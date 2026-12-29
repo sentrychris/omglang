@@ -42,6 +42,7 @@ Working with text. [More](str.md)
 - [`str.center(s: String, width: Int, ch: String := " "): String`](str.md#center): `s` in the middle of `width` characters.
 - [`str.wrap(s: String, width: Int): String`](str.md#wrap): `s` in lines of at most `width` characters, broken between words.
 - [`str.chars(s: String): [String]`](str.md#chars): The characters of a text as a list.
+- [`str.quoted(s: String): String`](str.md#quoted): `s` as it is written in a program: in quotes, with `\n` for the end of a line.
 - [`str.reverse(s: String): String`](str.md#reverse): `s` from its end to its beginning.
 - [`str.index_of(s: String, sub: String): Int`](str.md#index_of): Where `sub` begins in `s`, or -1.
 - [`str.last_index_of(s: String, sub: String): Int`](str.md#last_index_of): Where the last `sub` in `s` begins, or -1.
@@ -124,8 +125,8 @@ Queues in which the most urgent comes first, and the largest few of many. [More]
 - [`heap.make_min_heap(): Dict`](heap.md#make_min_heap): A queue for numbers or texts in which the smallest comes first.
 - [`heap.make_max_heap(): Dict`](heap.md#make_max_heap): A queue for numbers or texts in which the greatest comes first.
 - [`heap.heap_sort(xs: List): List`](heap.md#heap_sort): The items of a list in order, as a new list.
-- [`heap.nlargest(xs: List, k: Int): List`](heap.md#nlargest): The `k` greatest of a list, the greatest first.
-- [`heap.nsmallest(xs: List, k: Int): List`](heap.md#nsmallest): The `k` smallest of a list, the smallest first.
+- [`heap.nlargest(xs: List, k: Int, key_fn: Proc | Dict | None := none): List`](heap.md#nlargest): The `k` greatest of a list, the greatest first: numbers, texts, or lists of those, of which the second counts when the first are equal.
+- [`heap.nsmallest(xs: List, k: Int, key_fn: Proc | Dict | None := none): List`](heap.md#nsmallest): The `k` smallest of a list, the smallest first, or those for which `key_fn` gives the least.
 
 ## std/math
 
@@ -163,6 +164,24 @@ More to calculate with. [More](math.md)
 - [`math.stddev(xs: List): Float`](math.md#stddev): The square root of the variance, which is in the same unit as the numbers.
 - [`math.make_rng(seed: Int): Dict`](math.md#make_rng): Numbers that look like chance and are the same each time for the same `seed`.
 
+## std/decimal
+
+Exact numbers with digits behind the point, for money and everything else that is counted in tens. [More](decimal.md)
+
+- [`decimal.Decimal(n: Int, places: Int, big: List?)`](decimal.md#decimal): An exact number.
+- [`round(places: Int := 0, way: String := "half_even"): Decimal`](decimal.md#decimalround): Rounded to so many places behind the point.
+- [`divide(by: Decimal | Int, places: Int, way: String := "half_even"): Decimal`](decimal.md#decimaldivide): Divided by a number, and rounded once, to so many places.
+- [`fixed(places: Int, group: String := "", point: String := "."): String`](decimal.md#decimalfixed): A text with exactly so many places, for people.
+- [`places(): Int`](decimal.md#decimalplaces): How many digits it has behind the point.
+- [`abs(): Decimal`](decimal.md#decimalabs): The same number without its sign.
+- [`sign(): Int`](decimal.md#decimalsign): -1 for a number below 0, 1 for one above, and 0 for 0.
+- [`to_int(): Int`](decimal.md#decimalto_int): The same number as an Int.
+- [`to_data(): String`](decimal.md#decimalto_data): Its text, which is what JSON, YAML and others write for it, without zeros at the end.
+- [`to_float(): Float`](decimal.md#decimalto_float): The Float that is nearest to it.
+- [`decimal.of(value: String | Int | Decimal): Decimal`](decimal.md#of): The number that a text, an Int or another Decimal stands for.
+- [`decimal.from_float(value: Float | Int): Decimal`](decimal.md#from_float): The number that a Float is shown as, with the fewest digits that mean this Float.
+- [`decimal.share(amount: String | Int | Decimal, weights: List, places: Int): [Decimal]`](decimal.md#share): An amount in parts that are as large as `weights` say, each with so many places, without losing or winning anything: together they are the amount.
+
 ## std/random
 
 Numbers, choices and words that nobody can foresee. [More](random.md)
@@ -176,6 +195,22 @@ Numbers, choices and words that nobody can foresee. [More](random.md)
 - [`random.shuffle(xs: List): List`](random.md#shuffle): The items of a list in any order, as a new list.
 - [`random.sample(xs: List, n: Int): List`](random.md#sample): `n` items of a list, each at most once, in any order.
 - [`random.token(n: Int := 32): String`](random.md#token): A word of `n` small letters and digits that nobody can guess: for a password, a link that is only for some, the number of a session.
+
+## std/uuid
+
+Names for things that nobody else gives to another thing, made without asking anybody (UUID, RFC 9562). [More](uuid.md)
+
+- [`uuid.v4(): String`](uuid.md#v4): A UUID of chance alone: 122 bits.
+- [`uuid.v7(): String`](uuid.md#v7): A UUID that begins with the time.
+- [`uuid.v5(space: String, name: String): String`](uuid.md#v5): The UUID of a name: always the same for the same `space` and `name`.
+- [`uuid.DNS`](uuid.md#dns): The spaces of RFC 9562 for names of computers and for addresses.
+- [`uuid.URL`](uuid.md#url)
+- [`uuid.parse(text: String): String`](uuid.md#parse): A UUID that somebody wrote, in the form that this module makes.
+- [`uuid.is_valid(text: String): Bool`](uuid.md#is_valid): Is it a UUID in the usual form, with hyphens, in small or large letters?
+- [`uuid.version(text: String): Int`](uuid.md#version): Which kind it is: 4, 5, 7 or one of the others.
+- [`uuid.time_of(text: String): Int`](uuid.md#time_of): When a `v7` was made, in milliseconds since 1970.
+- [`uuid.bytes_of(text: String): Bytes`](uuid.md#bytes_of): Its 16 bytes, for files and databases that keep them so.
+- [`uuid.from_bytes(b: Bytes): String`](uuid.md#from_bytes): The UUID with these 16 bytes.
 
 ## std/regex
 
@@ -315,7 +350,7 @@ Reading and writing piece by piece. [More](io.md)
 
 Taking paths of files apart and putting them together. [More](path.md)
 
-- [`path.is_abs(p: String): Bool`](path.md#is_abs): Does this path begin at the top, with `/`, `\` or a drive such as `C:/`?
+- [`path.is_abs(p: String): Bool`](path.md#is_abs): Does this path begin at the top, with `/`?
 - [`path.normalize(p: String): String`](path.md#normalize): The same path written in the shortest way: without `.`, `..`, doubled separators and one at the end.
 - [`path.join(a: String, b: String): String`](path.md#join): Two parts of a path put together.
 - [`path.join_all(parts: [String]): String`](path.md#join_all): Any number of parts put together.
@@ -331,6 +366,7 @@ Taking paths of files apart and putting them together. [More](path.md)
 
 What a program is told on the command line. [More](cli.md)
 
+- [`cli.warn(text: String)`](cli.md#warn): A line for the person who started the program: a warning, a mistake, how far it is.
 - [`cli.Program(name: String, about: String := "", version: String? := none)`](cli.md#program): A program, or one of its commands: `cli.Program("tasks", "Keep a list of things to do", "1.0")`.
 - [`flag(name: String, help: String := "", options: Dict := {})`](cli.md#programflag): Something that is switched on by its name: `--loud`.
 - [`option(name: String, help: String := "", options: Dict := {})`](cli.md#programoption): Something with a value: `--port 8080`.
@@ -391,7 +427,7 @@ What a program tells about its work, for whoever runs it. [More](log.md)
 The settings of a program: what is usual, a file, and the environment, which wins. [More](config.md)
 
 - [`config.Value(kind: String | Dict, options: Dict)`](config.md#value): What is known about one setting.
-- [`config.value(kind: String, options: Dict := {}): Value`](config.md#value): One setting of a shape, when its usual value does not say enough.
+- [`config.value(kind: String, options: Dict := {}): Value`](config.md#value-1): One setting of a shape, when its usual value does not say enough.
 - [`config.load(shape: Dict, options: Dict := {}): Dict`](config.md#load): The settings of a program, as a dict that looks like the shape.
 - [`config.show(shape: Dict, settings: Dict): Dict`](config.md#show): The settings with `***` in place of each secret that is not empty, to write them into a log.
 - [`config.describe(shape: Dict, env: String? := none): String`](config.md#describe): A text for people with all settings, one in a line, for `--help`: the name, the variable of the environment when `env` is given, what is needed, what is usual, and `about`.
@@ -417,7 +453,7 @@ Checks for your own programs. [More](test.md)
 - [`test.approx(actual: Int | Float, expected: Int | Float, eps: Int | Float := 0.000000001, label := none)`](test.md#approx): Do two numbers differ by `eps` at most?
 - [`test.raises(fn: Proc | Dict, kind: String := "", label := none): String`](test.md#raises): Does calling `fn` raise an error of this kind, or any if none is named?
 - [`test.skip(why: String)`](test.md#skip): Leave the test that is running, because it cannot be done here.
-- [`test.run(module: Dict, only: String := "", all: Bool := false): Dict`](test.md#run): Run the tests of a module: each proc whose name begins with `test_`, or only those with `only` in their names.
+- [`test.run(module: Dict, only: String := "", all: Bool := false, before: Proc? := none): Dict`](test.md#run): Run the tests of a module: each proc whose name begins with `test_`, or only those with `only` in their names.
 - [`test.suite(name: String): Dict`](test.md#suite): The other way, for a program that is its own test: a set of checks that are counted, and go on after one that does not hold.
 
 ## std/time
@@ -461,9 +497,32 @@ The rules of the world's time zones, for `std/time`. [More](zones.md)
 
 Reading and writing JSON (RFC 8259). [More](json.md)
 
-- [`json.parse(text: String)`](json.md#parse): The value that a text in JSON stands for.
+- [`json.parse(text: String, options: Dict := {})`](json.md#parse): The value that a text in JSON stands for.
 - [`json.stringify(val): String`](json.md#stringify): A value as JSON on one line, without blanks: to send, or for a file with one value on each line.
 - [`json.pretty(val, indent_spaces: Int := 2): String`](json.md#pretty): A value as JSON that people like to read: each thing on a line of its own, `indent_spaces` further in for each level.
+
+## std/yaml
+
+The settings of many other programs, and any data that people should be able to read (YAML 1.2). [More](yaml.md)
+
+- [`yaml.parse(text: String, options: Dict := {})`](yaml.md#parse): The value in a text.
+- [`yaml.parse_all(text: String, options: Dict := {}): List`](yaml.md#parse_all): A list with the value of each document in a text.
+- [`yaml.stringify(value): String`](yaml.md#stringify): The text for a value: a line for each key and each item, in their order, with two spaces for each level.
+- [`yaml.stringify_all(values: List): String`](yaml.md#stringify_all): The text for several documents, each behind a line `---`.
+
+## std/toml
+
+Settings that people write by hand (TOML 1.0). [More](toml.md)
+
+- [`toml.parse(text: String): Dict`](toml.md#parse): The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for `[[name]]`.
+- [`toml.stringify(tbl): String`](toml.md#stringify): A dict as TOML, that `parse` makes the same dict of: first what is simple, then a `[section]` for each dict in it and `[[name]]` for each dict of a list.
+
+## std/ini
+
+Settings in lines with `name = value` below `[section]`, as many programs have them. [More](ini.md)
+
+- [`ini.parse(text: String, options: Dict := {}): Dict`](ini.md#parse): The settings: names above the first section stand in the dict itself, and each section is a dict in it.
+- [`ini.stringify(settings: Dict): String`](ini.md#stringify): The text for settings: first what stands in the dict itself, then a section for each dict in it.
 
 ## std/csv
 
@@ -482,20 +541,6 @@ Tables as text, as spreadsheets save and open them (CSV, RFC 4180). [More](csv.m
 - [`csv.parse_with_delim(text: String, delim: String): [[String]]`](csv.md#parse_with_delim): The rows of a table with `delim` between the fields.
 - [`csv.parse_dicts_with_delim(text: String, delim: String): [{String}]`](csv.md#parse_dicts_with_delim): As `parse_dicts`, with `delim` between the fields.
 - [`csv.stringify_with_delim(rows: [List], delim: String): String`](csv.md#stringify_with_delim): As `stringify`, with `delim` between the fields.
-
-## std/toml
-
-Settings that people write by hand (TOML 1.0). [More](toml.md)
-
-- [`toml.parse(text: String): Dict`](toml.md#parse): The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for `[[name]]`.
-- [`toml.stringify(tbl): String`](toml.md#stringify): A dict as TOML, that `parse` makes the same dict of: first what is simple, then a `[section]` for each dict in it and `[[name]]` for each dict of a list.
-
-## std/ini
-
-Settings in lines with `name = value` below `[section]`, as many programs have them. [More](ini.md)
-
-- [`ini.parse(text: String, options: Dict := {}): Dict`](ini.md#parse): The settings: names above the first section stand in the dict itself, and each section is a dict in it.
-- [`ini.stringify(settings: Dict): String`](ini.md#stringify): The text for settings: first what stands in the dict itself, then a section for each dict in it.
 
 ## std/crypto
 
@@ -544,12 +589,48 @@ HTML, read as a browser reads it. [More](html.md)
 - [`html.SCHEMES`](html.md#schemes)
 - [`html.clean(source: String, options: Dict := {}): String`](html.md#clean): HTML from somebody else, a comment or a mail, with nothing left in it but what is allowed: no scripts, no styles, nothing that happens on a click, and only addresses that are harmless.
 
+## std/xml
+
+XML, read and written: feeds, maps of sites, drawings, answers of older services, and the files inside of documents. [More](xml.md)
+
+- [`xml.Reader(source: String | List | Int | Dict, options: Dict := {})`](xml.md#reader): Goes through XML from the front to the end, in any size: a file, a connection, bytes.
+- [`next(): String?`](xml.md#readernext): Go on to what comes next.
+- [`get(name: String, other: Any := none): Any`](xml.md#readerget): The value of an attribute of the element that began just now, or `other`.
+- [`attributes(): {String}`](xml.md#readerattributes): All attributes of the element that began just now.
+- [`text(): String`](xml.md#readertext): The text that it stands at, "" at a start or an end.
+- [`read_text(): String`](xml.md#readerread_text): All the text in the element that began just now, also that of the elements in it, up to its end.
+- [`read(): Element`](xml.md#readerread): The element that began just now with all that is in it, up to its end.
+- [`skip()`](xml.md#readerskip): Go to the end of the element that began just now.
+- [`line(): Int`](xml.md#readerline): The line in which what it stands at begins, from 1 on.
+- [`close()`](xml.md#readerclose): Closes the file, when a path was given.
+- [`xml.Element(name: String, attributes: Dict? := none, children: List | String | Element := [])`](xml.md#element): An element with all that is in it. parse() makes them, and a program can make its own.
+- [`get(name: String, other: Any := none): Any`](xml.md#elementget): The value of an attribute, or `other` when there is none of that name.
+- [`text(): String`](xml.md#elementtext): All the text in it, also that of the elements in it.
+- [`find(way: String): Element?`](xml.md#elementfind): The first element in this one that a way leads to, or none.
+- [`find_all(way: String): [Element]`](xml.md#elementfind_all): All elements in this one that a way leads to, in the order of the file.
+- [`text_at(way: String, other: Any := none): Any`](xml.md#elementtext_at): The text of the first element that a way leads to, or `other` when there is none.
+- [`add(child: Element | String): Element`](xml.md#elementadd): Put an element or a text into this one, at its end.
+- [`xml(options: Dict := {}): String`](xml.md#elementxml): The element as XML, without `<?xml ...?>` in front of it.
+- [`xml.parse(text: String | List, options: Dict := {}): Element`](xml.md#parse): The tree of a text: its outermost element.
+- [`xml.each(source: String | List | Int | Dict, way: String, fn: Proc | Dict, options: Dict := {})`](xml.md#each): Reads XML of any size and calls `fn` with each element that `way` leads to, one after the other, without keeping them.
+- [`xml.stringify(e: Element, options: Dict := {}): String`](xml.md#stringify): An element with all that is in it as a file: a text that parse() reads again as the same.
+- [`xml.Writer(target: String | List | Int | Dict | None := none, options: Dict := {})`](xml.md#writer): Writes XML from the front to the end, for a file that is larger than the memory, or without a tree.
+- [`start(name: String, attributes: Dict? := none)`](xml.md#writerstart): Begin an element.
+- [`text(s: String)`](xml.md#writertext): A text in the element that is open.
+- [`end()`](xml.md#writerend): End the element that was begun last.
+- [`element(name: String, attributes: Dict? := none, text: String := "")`](xml.md#writerelement): An element with nothing but a text in it, or with nothing at all.
+- [`comment(text: String)`](xml.md#writercomment): A comment.
+- [`add(e: Element | String)`](xml.md#writeradd): An element with all that is in it, or a text.
+- [`xml(): String`](xml.md#writerxml): All that was written, with the elements ended that are still open.
+- [`flush()`](xml.md#writerflush): Pass on to the file what was written so far.
+- [`close()`](xml.md#writerclose): End all elements that are still open, and close the file.
+
 ## std/template
 
 Texts with places to fill in, for web pages, mails and configuration files. [More](template.md)
 
 - [`template.Safe(text: String, sure: Bool := true)`](template.md#safe): HTML that is right as it is: `text` is not escaped. safe() makes one.
-- [`template.safe(text: String): Safe`](template.md#safe): A text that is HTML already, for the data of a template: it is written as it is.
+- [`template.safe(text: String): Safe`](template.md#safe-1): A text that is HTML already, for the data of a template: it is written as it is.
 - [`template.Template(text: String, options: Dict)`](template.md#template): A template that was read. compile() and Loader.load() make them.
 - [`render(data: Dict := {}): String`](template.md#templaterender): The text with everything filled in.
 - [`template.compile(text: String, options: Dict := {}): Template`](template.md#compile): Read a template, to fill it in later and perhaps many times.
@@ -678,7 +759,7 @@ A web server: pages, files and services for other programs. [More](http.md)
 - [`http.parse_http_date(s: String): Int`](http.md#parse_http_date): The other way, in seconds since 1970; -1 when it is no such date.
 - [`http.reason(status: Int): String`](http.md#reason): What a status is called.
 - [`http.server(options: Dict := {}): Server`](http.md#server): A server, which does nothing until `listen()`.
-- [`http.Server(loop_)`](http.md#server): What `server` gives.
+- [`http.Server(loop_)`](http.md#server-1): What `server` gives.
 - [`get(pattern: String, handler: Proc): Bool`](http.md#serverget): Answers GET, and HEAD, for the paths of a pattern.
 - [`post(pattern: String, handler: Proc): Bool`](http.md#serverpost): Answers POST, as `get` does GET.
 - [`put(pattern: String, handler: Proc): Bool`](http.md#serverput): Answers PUT, as `get` does GET.
@@ -737,7 +818,7 @@ Connections that nobody on the way can read or change (TLS 1.3 and 1.2). [More](
 - [`tls.Server(options: Dict)`](tls.md#server): What a server needs for all its connections, with the files read.
 - [`engine(): servers.Server`](tls.md#serverengine): The engine for one client, for programs that move the bytes themselves.
 - [`start(c): Connection`](tls.md#serverstart): The secure connection to a client that came.
-- [`tls.server(options: Dict): Server`](tls.md#server): The settings of a server.
+- [`tls.server(options: Dict): Server`](tls.md#server-1): The settings of a server.
 - [`tls.self_signed(names: [String] := ["localhost", "127.0.0.1", "::1"], days: Int := 365): Dict`](tls.md#self_signed): A certificate for these names and addresses, and its key, to try things out with.
 
 ## std/net
@@ -840,12 +921,12 @@ Programs with windows: buttons, texts, lists, tables, menus and dialogs. [More](
 - [`ui.Area(name: String, text: String := "", fn: Proc? := none)`](ui.md#area): Many lines to type into, otherwise as a `Field`.
 - [`ui.List(name, items := [], fn := none)`](ui.md#list): A list of texts of which one can be chosen; with `many` several.
 - [`ui.Table(name, columns, rows := [], fn := none)`](ui.md#table): Rows of values below the names of columns, which are made with `column`.
-- [`ui.column(title: String, width: Int := 0): Dict`](ui.md#column): A column of a `Table`: its name, and how wide it is, 0 for what is left over.
+- [`ui.column(title: String, width: Int := 0): Dict`](ui.md#column-1): A column of a `Table`: its name, and how wide it is, 0 for what is left over.
 - [`ui.MenuBar(menus: [List])`](ui.md#menubar): The menus at the top of a window: `ui.MenuBar([["File", items], ["Help", items]])`.
 - [`ui.item(text: String, key: String := "", fn: Proc? := none): Dict`](ui.md#item): Something in a menu: its text, a key that does the same, such as "Ctrl+S" or "" for none, and what it does.
 - [`ui.tick(text: String, on: Bool, fn: Proc): Dict`](ui.md#tick): Something in a menu that is on or off.
 - [`ui.more(text: String, items: [Dict] | Proc): Dict`](ui.md#more): A menu in a menu.
-- [`ui.line(): Dict`](ui.md#line): A line between the items of a menu.
+- [`ui.line(): Dict`](ui.md#line-1): A line between the items of a menu.
 - [`ui.message(win, title: String, says: String, kind: String := "info"): Dict`](ui.md#message): Tell something in a dialog.
 - [`ui.confirm(win, title: String, says: String, yes: String, danger: Bool, fn: Proc): Dict`](ui.md#confirm): Ask whether to do something.
 - [`ui.prompt(win, title: String, name: String, start: String, yes: String, fn: Proc): Dict`](ui.md#prompt): Ask for a line of text.
@@ -867,13 +948,48 @@ Programs with windows: buttons, texts, lists, tables, menus and dialogs. [More](
 - [`ui.use_wishes(): Bool`](ui.md#use_wishes): The scale and the theme from the environment, once more.
 - [`ui.save_picture(win, path: String)`](ui.md#save_picture): Save what a window shows as a picture.
 
+## std/tasks
+
+Do several things at once: answer many connections, wait for several programs, stop what takes too long. [More](tasks.md)
+
+- [`tasks.Task(work, scope, group)`](tasks.md#task): What `start` gives: a task that runs or has ended.
+- [`result()`](tasks.md#taskresult): What its proc has returned.
+- [`cancel()`](tasks.md#taskcancel): Tells it to end: a CancelledError is raised where it waits.
+- [`tasks.Group(owner)`](tasks.md#group): What `group` hands to its proc, to start tasks with.
+- [`start(work: Proc | Dict): Dict`](tasks.md#groupstart): A new task that does `work()`.
+- [`cancel()`](tasks.md#groupcancel): Ends all its tasks, and its proc where that waits the next time.
+- [`tasks.group(work: Proc | Dict)`](tasks.md#group-1): Does `work(g)`, which starts tasks with `g.start`, and returns what that returns, once all the tasks have ended.
+- [`tasks.within(ms: Int, work: Proc | Dict)`](tasks.md#within): Does `work()` and returns what that returns, if it takes at most so many milliseconds.
+- [`tasks.shielded(ms: Int, work: Proc | Dict)`](tasks.md#shielded): The same for what still has to be done after the task was cancelled, such as telling the other side: `work()` can wait once more, for so many milliseconds.
+- [`tasks.pause()`](tasks.md#pause): Lets the others go on that can.
+- [`tasks.current()`](tasks.md#current): The task that runs, or `none` outside of tasks.
+- [`tasks.until_interrupted()`](tasks.md#until_interrupted): Waits until somebody wants the program to end: with Ctrl-C, or the system.
+- [`tasks.map(items: List, work: Proc | Dict, most: Int := 100): List`](tasks.md#map): Does `work(item)` for all of them, at most so many at a time, and returns the results in the order of the items.
+- [`tasks.first(works: List)`](tasks.md#first): Does all of these at once and returns what the first to end returns; the others are cancelled.
+- [`tasks.serve(listener: Int, handler: Proc | Dict, options: Dict := {})`](tasks.md#serve): Accepts connections and does `handler(connection)` in a task for each, for ever; closes the connection when that has ended.
+- [`tasks.Channel(room: Int := 0)`](tasks.md#channel): Hands values from one task to another.
+- [`send(value)`](tasks.md#channelsend): Puts a value in, and waits while there is no room.
+- [`more(): Bool`](tasks.md#channelmore): Is there a value, now or later?
+- [`receive()`](tasks.md#channelreceive): The oldest value; waits until there is one.
+- [`close()`](tasks.md#channelclose): Nothing more will be sent.
+- [`tasks.Lock(most: Int := 1)`](tasks.md#lock): For what only one task may do at a time, or only so many: `l.hold(work)` does `work()` when it is its turn, and lets the next one in when that has ended, also with an error.
+- [`hold(work: Proc | Dict)`](tasks.md#lockhold): Does `work()` when it is its turn, and returns what that returns.
+- [`take()`](tasks.md#locktake): Waits for its turn, and keeps the others out until somebody calls `give()`.
+- [`give()`](tasks.md#lockgive): Lets the next one in.
+
 ## std/workers
 
 Spread work over the processors of the machine. [More](workers.md)
 
 - [`workers.count(): Int`](workers.md#count): How many processors this program may use.
-- [`workers.map(work: Proc | Dict, items: List): List`](workers.md#map): What `work` makes of each item, in their order.
-- [`workers.map_with(work: Proc | Dict, items: List, options: Dict): List`](workers.md#map_with): The same with options: `workers`, how many copies, at most one for each item, and `classes`, those of the objects in the results.
+- [`workers.map(items: List | Proc | Dict, work: Proc | Dict | List): List`](workers.md#map): What `work` makes of each item, in their order.
+- [`workers.map_with(items: List | Proc | Dict, work: Proc | Dict | List, options: Dict): List`](workers.md#map_with): The same with options: `workers`, how many copies, at most one for each item, and `classes`, those of the objects in the results.
+- [`workers.crew(work: Proc | Dict, copies: Int? := none, classes: List := []): Dict`](workers.md#crew): Copies of this program that stay and wait for work: one for each processor, or `copies` of them.
+- [`workers.Crew(work: Proc | Dict, copies: Int? := none, classes: List := [])`](workers.md#crew-1): What `crew` gives.
+- [`ask(item)`](workers.md#crewask): What `work(item)` returns, done by one of the copies; waits until one is free.
+- [`map(items: List): List`](workers.md#crewmap): What `work` makes of each item, in their order.
+- [`close()`](workers.md#crewclose): The copies end; those that work do so when they are ready.
+- [`workers.copies(work: Proc | Dict, n: Int? := none)`](workers.md#copies): Does `work(i)` in several copies of this program at once, with 0, 1, 2 and so on for `i`: one for each processor, or `n` of them.
 
 ## std/ffi
 
@@ -907,11 +1023,11 @@ Calling libraries that are written in C, and the memory they work with. [More](f
 - [`ffi.Callback(sig, fn)`](ffi.md#callback): A proc that C can call, at the address `ptr`: what `ffi.callback` gives.
 - [`free()`](ffi.md#callbackfree): C may not call it any more.
 - [`ffi.open(path: String): Library`](ffi.md#open): Load a library: a name that the system finds, or a path.
-- [`ffi.buffer(size: Int): Buffer`](ffi.md#buffer): Memory of so many bytes, all zero.
+- [`ffi.buffer(size: Int): Buffer`](ffi.md#buffer-1): Memory of so many bytes, all zero.
 - [`ffi.from_bytes(b: List): Buffer`](ffi.md#from_bytes): Memory with these bytes in it.
 - [`ffi.from_cstr(s: String): Buffer`](ffi.md#from_cstr): Memory with a text in it as C has them, with a zero byte at its end.
 - [`ffi.from_wstr(s: String): Buffer`](ffi.md#from_wstr): Memory with a text in it as functions of Windows want them whose names end with `W`.
 - [`ffi.struct_def(fields: List): Struct`](ffi.md#struct_def): A `struct`, from a list of its fields in their order: `[name, kind]`, or `[name, kind, count]` for an array.
-- [`ffi.callback(sig: String, fn: Proc | Dict): Callback`](ffi.md#callback): A proc for a function that wants the address of one.
+- [`ffi.callback(sig: String, fn: Proc | Dict): Callback`](ffi.md#callback-1): A proc for a function that wants the address of one.
 - [`ffi.is_windows(): Bool`](ffi.md#is_windows): Is this Windows?
 - [`ffi.libc(): Library`](ffi.md#libc): The C library of the system: `msvcrt.dll` on Windows, and what every program is linked with elsewhere.
