@@ -1,4 +1,4 @@
-<!-- Translated from English page 42234efd. -->
+<!-- Translated from English page 694a5e80. -->
 
 # Textverarbeitung
 
@@ -28,8 +28,12 @@ LibreOffice (`.odt`) und öffnet reinen Text. Die Seiten sehen so aus, wie sie a
 - `Ctrl+Shift+V`: fügt nur den Text ein, ohne sein Aussehen
 - `F9`: die Überschriften an der Seite. Wählen Sie eine, um dorthin zu gehen
 - `Ctrl+F10`: Zeichen für Leerzeichen und Absätze
+- `Ctrl+Shift+M`: ein Kommentar zu dem, was ausgewählt ist, oder zum Wort beim Textzeiger
+- `Ctrl+Shift+E`: was Sie von jetzt an ändern, ist nur ein Vorschlag
+- `F8`, `Shift+F8`: der nächste Kommentar oder Vorschlag, und der vorige
+- `Shift+F9`: alle Kommentare und Vorschläge an der Seite
 - `Ctrl++`, `Ctrl+-`: größer, kleiner
-- `F6`: vom Text zu den Werkzeugen und zurück
+- `F6`: vom Text zu dem, was um ihn herum ist, eins nach dem anderen, und zurück
 - `Escape`: zurück zum Text, aus einer Fußnote oder vom Kopf der Seite
 
 ## Formatvorlagen
@@ -68,11 +72,29 @@ Spalten, um sie breiter zu machen. `Tab` in der letzten Zelle fügt eine Zeile a
 Zwei Klicks darauf fragen, wo es steht: in der Zeile wie ein Buchstabe oder neben dem Text. Schreiben
 Sie dort auch, was es zeigt, für Leser, die es nicht sehen können.
 
+## Kommentare und Vorschläge
+
+„Neuer Kommentar …“ im Menü „Überarbeiten“ sagt etwas über den Text, ohne ihn zu ändern. Die Kommentare
+stehen an der Seite. Man kann auf sie antworten, und „Erledigt“ ist für die, bei denen nichts mehr zu
+tun ist.
+
+„Änderungen vorschlagen“ im selben Menü ist für Texte, über die jemand anders entscheidet. Was Sie
+schreiben, ist dann unterstrichen, was Sie wegnehmen, ist durchgestrichen, und ein Strich am Rand der
+Seite zeigt, wo das ist. Wer das Dokument bekommt, geht mit `F8` von einem Vorschlag zum nächsten und
+wählt „Annehmen“ oder „Ablehnen“. Das geht mit Buchstaben, Absätzen und Zeilen von Tabellen. Wie etwas
+aussieht, ändert sich dagegen sofort.
+
+Kommentare werden nie gedruckt. Gibt es Vorschläge, fragt das Fenster, ob sie auf dem Papier zu sehen
+sein sollen oder ob es so aussehen soll, als hätten Sie alle angenommen. Vorschläge, die ein anderes
+Programm versteckt hat, sind hier zu sehen.
+
+„Ihr Name …“ ist der Name, der bei alldem steht.
+
 ## Dokumente anderer Programme
 
-Andere Programme können Dinge, die dieses nicht kann: Kommentare, Änderungen, die jemand
-vorgeschlagen hat, Zeichnungen. Wenn ein Dokument etwas davon hat, sagt es eine Zeile über der Seite,
-und „Was das ist …“ zählt es auf. Es ist noch in der Datei, bis Sie sie speichern.
+Andere Programme können Dinge, die dieses nicht kann: Zeichnungen, Diagramme, Felder zum Ausfüllen. Wenn
+ein Dokument etwas davon hat, sagt es eine Zeile über der Seite, und „Was das ist …“ zählt es auf. Es
+ist noch in der Datei, bis Sie sie speichern.
 
 Wenn etwas verloren ginge, nennt das Fenster es vor dem Speichern. Speichern Sie dann eine Kopie unter
 einem anderen Namen, und die erste Datei bleibt, wie sie ist.
@@ -94,5 +116,5 @@ nächste Mal öffnen. Speichern Sie es dann, wenn Sie es behalten wollen.
 
 ## Was es noch nicht kann
 
-Es prüft Ihre Rechtschreibung nicht. Es hat keine Kommentare und schreibt nicht auf, wer was geändert
-hat. Dokumente aus der Zeit vor 2007 (`.doc`) und Dokumente mit einem Passwort lassen sich nicht öffnen.
+Es prüft Ihre Rechtschreibung nicht. Dokumente aus der Zeit vor 2007 (`.doc`) und Dokumente mit einem
+Passwort lassen sich nicht öffnen.

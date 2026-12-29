@@ -26,8 +26,12 @@ It opens and saves the files of Microsoft Word since 2007 (`.docx`) and of Libre
 - `Ctrl+Shift+V`: pastes only the text, without its looks
 - `F9`: the headings at the side. Choose one to go there
 - `Ctrl+F10`: signs for spaces and paragraphs
+- `Ctrl+Shift+M`: a comment about what is selected, or about the word with the caret
+- `Ctrl+Shift+E`: what you change from now on is only suggested
+- `F8`, `Shift+F8`: the next comment or suggestion, and the one before
+- `Shift+F9`: all comments and suggestions at the side
 - `Ctrl++`, `Ctrl+-`: larger, smaller
-- `F6`: from the text to the tools, and back
+- `F6`: from the text to what is around it, one after the other, and back
 - `Escape`: back to the text, from a footnote or from the top of the page
 
 ## Styles
@@ -66,11 +70,29 @@ to make them wider. `Tab` in the last cell adds a row.
 it ask where it stands: in the line like a letter, or beside the text. Write there also
 what it shows, for readers who cannot see it.
 
+## Comments and suggestions
+
+"New comment..." in the menu "Review" says something about the text without changing it.
+The comments stand at the side. They can be answered, and "Done" is for those that need
+nothing more.
+
+"Suggest changes" in the same menu is for texts that somebody else decides about. What
+you write is underlined then, what you take away is struck out, and a line at the edge of
+the page shows where. Whoever gets the document goes from one suggestion to the next with
+`F8` and chooses "Accept" or "Refuse". This works for letters, paragraphs and rows of
+tables. A change of how something looks is made at once.
+
+Comments are never printed. When there are suggestions, the window asks whether the paper
+is to show them, or to look as if you had accepted all of them. Suggestions that another
+program has hidden are seen here.
+
+"Your name..." is the name that stands with all of this.
+
 ## Documents of other programs
 
-Other programs can do things that this one cannot: comments, changes that somebody has
-suggested, drawings. When a document has some of them, a line over the page says so, and
-"What they are..." lists them. They are still in the file until you save it.
+Other programs can do things that this one cannot: drawings, charts, fields to fill in.
+When a document has some of them, a line over the page says so, and "What they are..."
+lists them. They are still in the file until you save it.
 
 When something would be lost, the window names it before it saves. Save a copy under
 another name then, and the first file stays as it is.
@@ -92,6 +114,5 @@ Save it then if you want to keep it.
 
 ## What it cannot do yet
 
-It does not check your spelling. It has no comments, and it does not write down who
-changed what. Documents from before 2007 (`.doc`) and documents with a password cannot be
-opened.
+It does not check your spelling. Documents from before 2007 (`.doc`) and documents with a
+password cannot be opened.
