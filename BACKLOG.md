@@ -10,7 +10,7 @@ one lane touch the same files, so they run one after another.
 
 | Lane | Touches | Rule |
 | ---- | ------- | ---- |
-| L, language | `src/`, `bin/`, `std/`, `vscode/` | One thread at a time: `bin/` is a committed binary and two rebuilds cannot be merged ([ADR 3](docs/adr/0003-one-writer-for-src-and-bin.md)) |
+| L, language | `src/`, `bin/`, `std/`, `vscode/` | Several at once, but one thread joins all changes to `src/` and builds `bin/`: it is a committed binary, and two rebuilds cannot be merged ([ADR 3](docs/adr/0003-one-writer-for-src-and-bin.md)). The others send commits without `bin/`. What programs can see needs a decision first |
 | K, kernel | `tools/os/kernel/` except drivers in files of their own | One thread at a time |
 | D, drivers | A new file each in `tools/os/kernel/`, and one call from `main.omg` | Several at once |
 | G, desktop | `tools/desktop/`, one folder or file for each item | Several at once. Ordinary OMG programs, written and tested on Linux ([ADR 4](docs/adr/0004-the-desktop-is-programs.md)) |
@@ -32,19 +32,17 @@ what they had taken on 2026-12-29 says so.
 
 ## Next
 
-What is being done in each lane, and what to take if nobody has it:
+**The language comes first since 29 December 2026** ([milestone 8](ROADMAP.md#8-a-language-for-production)).
+The other lanes rest: what is there gets repairs, and nobody starts anything new in them. Their
+items stay in the list for later, and "taken" there means that the last of it is being handed over.
 
 | Lane | Being done | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
-| L | L51, L52, L53 | Nothing: all changes to `src/` go through one thread, which rebuilds `bin/` for the others |
-| K | K52, then K51; disks of Macs (K64) | K63: what is left of checking disks |
-| D | Wi-Fi (K50), Bluetooth (D8) | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
-| G | G49, G54, G66, G67, G68, G70, G71 | G61, G65 and G69: what PDF documents, mail and the calendar still lack |
-| I | | I9 needs a person: no update can be published without a key |
-| T | T29, T30, T31, T38 | T39 |
+| L | L51 to L53, L57, L60 to L68 | L59, L24, L31, L33: small ones |
+| T | shorter test runs (T37) | |
 
-**Numbers.** New items take the next free one: L60, K67, D9, G72, I14, T42, P3.
-Those below them that are not in this list are given out. New decisions: 74, or
+**Numbers.** New items take the next free one: L69, K67, D9, G73, I14, T42, P3.
+Those below them that are not in this list are given out. New decisions: 84, or
 the next free one when the pull request goes in.
 
 ## What only a person can do
@@ -66,6 +64,15 @@ the next free one when the pull request goes in.
 | L51 | M | taken | **A debugger for OMG programs**: stops, steps, what calls what, and what is in the variables; for the terminal, and for editors |
 | L52 | M | taken | **Faster compiled programs**, each step measured with the programs in `benchmarks/` |
 | L53 | M | taken | **Mistakes in the compiler**: programs made at random have to do the same on the VM and in all three back ends |
+| L60 | M | taken | **OMG easy to learn** ([milestone 8](ROADMAP.md#8-a-language-for-production)): a guide from the first program on, a reference made from `std/` itself, better first steps |
+| L61 | L | taken | **Types for everything that has a name**: fields, procs, lists of something, interfaces, names for types; checked before running, and used for speed |
+| L62 | L | taken | **Several things at once**: tasks that wait beside each other, time limits, stopping them, and work on all processors |
+| L63 | L | taken | **The standard library**: one style, databases, logging, and what else real programs need |
+| L64 | L | taken | **HTTP, TLS, WebSockets and compression in `std/`**, from what `tools/` has. The cryptography needs a review by somebody else before anybody should bet on it (K29) |
+| L65 | L | taken | **What the language lacks**: generators, operators for classes, big integers |
+| L66 | M | taken | **Packages for the public**: `omg-pkg` over the web, and a public place for them. Opening one needs an account, so a person |
+| L67 | M | taken | **Windows, macOS and ARM as good as Linux on x86-64**, with tests on real machines |
+| L68 | M | taken | **What the language promises**: a specification, a test for each sentence of it, what may change between versions, and when 1.0 comes |
 | L57 | S | open; written | **What `omg-lsp` lacks**: tried on Windows, its help page in the other languages, and the VS Code extension using it in place of the server of its own |
 | L59 | S | open | **`udp_open` for one address only** (`connect`), so that the system keeps others out. `tools/names/real.omg` then uses it |
 | L24 | S | mostly finished | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own. Not measured again since large tables became data |
@@ -110,6 +117,7 @@ server, types and clicks, and compares pictures.
 | G54 | M | taken | **Films, what is left**: files of camcorders and television (`.mts`, `.ts`) with H.264 that is interlaced, and MPEG-2; subtitles of television (DVB); sound in DTS; VP8 and H.265 on several processors ([media](docs/handoff/media.md)). The high tones of HE-AAC are there, and in no build by default ([ADR 69](docs/adr/0069-the-high-tones-of-he-aac-are-left-out-of-builds.md)) |
 | G70 | M | taken | **What the word processor still lacks** ([limits](tools/apps/writer/README.md#limits)): checking of spelling, drawings and charts kept, cropping in the window; one look at its files in Word (needs somebody who has it) |
 | G71 | M | taken | **What the spreadsheet still lacks** ([limits](tools/apps/sheets/README.md)): looks that depend on values, rules for what can be typed, charts, pictures, pivot tables, `LET` and `LAMBDA`, looks when cells are copied between two windows; one look at its files in Excel (needs somebody who has it) |
+| G72 | M | open | **What stops somebody who comes from Windows or a Mac**, from ten minutes with the system in QEMU: a stick that is plugged in shows nothing (a phone does), and "Eject" is only in the menu of the right button; the desktop is empty, nothing is pinned, and nobody says that the circle is the list of programs; no folders in a new home; "Software" has no source to add; nobody asks for the time zone; the launcher is one list by the alphabet; a wired network is not in the bar; Films, Documents and Pictures open empty without a button "Open…"; "Open with" lists all programs |
 | G69 | M | open | **What calendar and contacts still lack**: tasks (`VTODO` is kept and not shown), reminders of birthdays, printing a calendar, the free times of others, other guests for one time of a repeating event only. Google needs OAuth 2 (P2) |
 | G66 | L | taken | **An editor for programs**: projects, completion, mistakes while one types, and the debugger (L51) in it |
 | G65 | S | mostly finished | **Mail, what is left** ([mail](tools/mail/README.md#what-is-not-there)): looking for keys at the servers of an address (WKD), whether a certificate was taken back, invitations that are signed |
