@@ -84,6 +84,9 @@ larger changes are listed; the pull requests have the rest.
   Starting from a stick with a BIOS takes 139 commands to read instead of 2,938.
 - D3. Sound, microphones and webcams also work on USB controllers from before xHCI (EHCI, OHCI, UHCI).
   All of this was tried with QEMU's and imitated devices only, never with a real one.
+- L57. A language server written in OMG, `omg-lsp` ([guide](tools/lsp/README.md)): any editor
+  that speaks the Language Server Protocol shows mistakes while one types, completes, explains,
+  finds, renames, lays out and colours, without Node. `omg-fmt` lays out as `omg --fmt` does.
 - T28. In the web browser each page runs in a process of its own that has no
   rights: it cannot open a file, reach the network or start a program, and the
   cookies of other sites are not in it. So a mistake in the reader of a script, a
