@@ -159,9 +159,18 @@ proc put(cal, what) {
         set_due(t, what.due)
     }
     if has_key(what, "rule") { ical.set(c, "RRULE", what.rule == "" ? none : lines.line("RRULE", what.rule)) }
-    # a rule counts from the start, so there has to be one
+    # A rule counts from the start, so there has to be one. A new rule is made for the days when
+    # the task is due: it cannot count from another day.
     alloc now := open(cal)
-    if now.rule != "" and now.start == none and now.due != none { ical.set(c, "DTSTART", ical.time_line("DTSTART", now.due)) }
+    alloc other := has_key(what, "rule") and what.rule != t.rule and now.start != now.due
+    if now.rule != "" and now.due != none and (now.start == none or other) {
+        if before == none { before := before_of(now) }
+        if ical.has(c, "DURATION") {
+            ical.drop(c, "DURATION")
+            ical.set(c, "DUE", ical.time_line("DUE", now.due))
+        }
+        ical.set(c, "DTSTART", ical.time_line("DTSTART", now.due))
+    }
     if before != none and before != before_of(open(cal)) { set_before(open(cal), before) }
     return c
 }
@@ -209,9 +218,10 @@ proc tick(t, yes, now) {
     alloc next := yes ? time_after(t, now) : none
     if next != none {
         alloc before := before_of(t)
-        set_due(own, next.due)
+        if next.start != none { ical.set(c, "DTSTART", ical.time_line("DTSTART", next.start)) }
+        if next.due != none and not ical.has(c, "DURATION") { ical.set(c, "DUE", ical.time_line("DUE", next.due)) }
         ical.set(c, "RRULE", lines.line("RRULE", next.rule))
-        set_before(open(cal), before)
+        if next.due != none and before != before_of(open(cal)) { set_before(open(cal), before) }
         # what other programs have written about the reminder that was seen
         for k in c.kids { if k.name == "VALARM" { ical.drop(k, "ACKNOWLEDGED") } }
         yes := false
@@ -222,28 +232,47 @@ proc tick(t, yes, now) {
     event.touch(c, {rule: ""})
     return ical.add_zones(cal)
 }
-# {due, rule}: when it is due after this time, and the rule from then on; none when it is not.
+# {start, due, rule}: the next time that is still to come when this one is done, and the rule from
+# then on; none when there is none. The rule counts from the start, as RFC 5545 has it, and the
+# task is due as long after each start as it is after this one. `start` is none for one that only
+# has a day when it is due. Single times that were added (RDATE) are passed over: the rule would
+# count from them afterwards.
 proc time_after(t, now) {
-    if t.rule == "" or t.due == none { return none }
+    alloc first := t.start ?? t.due
+    if t.rule == "" or first == none { return none }
     alloc r := repeat.read(t.rule)
     if r == none { return none }
-    # an event that begins when the task is due knows all about rules
+    # an event that begins with the task knows all about rules
     alloc like := ical.copy(t.c)
     like.name := "VEVENT"
     like.kids := []
-    for name in ["DTSTART", "DUE", "DTEND", "DURATION", "RECURRENCE-ID"] { ical.drop(like, name) }
-    ical.set(like, "DTSTART", ical.time_line("DTSTART", t.due))
+    for name in ["DTSTART", "DUE", "DTEND", "DURATION", "RECURRENCE-ID", "RDATE"] { ical.drop(like, name) }
+    ical.set(like, "DTSTART", ical.time_line("DTSTART", first))
     alloc e := event.open({**t.cal, kids: [*[k for k in t.cal.kids if k.name == "VTIMEZONE"], like]})
     if e == none { return none }
-    alloc first := ical.moment(t.due)
+    proc due_for(start) {
+        if t.due == none { return start }
+        # of a day and an hour, one moves by whole days like the other
+        alloc by := start.wall - first.wall
+        return {**t.due, wall: t.due.wall + (t.due.day and not first.day ? (start.wall // DAY - first.wall // DAY) * DAY : by)}
+    }
+    alloc last := t.due ?? first
     # a day that has begun counts as this time
-    alloc from := t.due.day ? zone.moment((zone.wall(now, "") // DAY + 1) * DAY, "") : now + 1
-    if from <= first { from := first + 1 }
-    alloc o := event.next(e, from)
+    alloc from := last.day ? zone.moment((zone.wall(now, "") // DAY + 1) * DAY, "") : now + 1
+    # the starts from here on can be due then
+    alloc low := from - (ical.moment(last) - ical.moment(first)) - DAY * 1000
+    alloc this := ical.moment(first)
+    if low <= this { low := this + 1 }
+    alloc o := none
+    for days in [40, 400, 4000, 40000] {
+        o := lists.find(event.between(e, low, low + days * DAY * 1000, MOST), proc(o) { return o.from > this and ical.moment(due_for(o.start)) >= from })
+        if o != none { break }
+    }
     if o == none { return none }
     if r.count != none {
-        r.count -= length(event.between(e, first, o.from, MOST))
+        # those that were left out (EXDATE) count too
+        r.count -= length(repeat.between(e.rule, first.wall, first.wall, o.start.wall, repeat.STEPS))
         if r.count < 1 { return none }
     }
-    return {due: o.start, rule: repeat.write(r)}
+    return {start: t.start == none ? none : o.start, due: t.due == none ? none : due_for(o.start), rule: repeat.write(r)}
 }
