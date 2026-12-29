@@ -60,7 +60,6 @@ fm_window() {
     local pid=$!
     sleep 2
     assert_eq "the program opens a window" "running" "$(kill -0 $pid 2>/dev/null && printf 'running')$(cat "$FM_W/window.txt")"
-    kill $pid 2>/dev/null
-    wait $pid 2>/dev/null
+    stop_program $pid
 }
 with_display fm_window

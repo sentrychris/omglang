@@ -139,8 +139,7 @@ $(cat "$TMPDIR_TEST/http.log")"
         fail "answers 404 for a missing file, and is still running ($label)" "status: '$code'
 $(cat "$TMPDIR_TEST/http.log")"
     fi
-    kill "$pid" 2>/dev/null
-    wait "$pid" 2>/dev/null
+    stop_program "$pid"
 }
 
 if command -v curl >/dev/null 2>&1; then
