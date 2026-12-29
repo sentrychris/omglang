@@ -12,6 +12,10 @@ place to try something.
 - `--build IN OUT`: a program for this machine; `--target windows-x64` one for
   Windows, `--debug` one that debuggers can look into, and `--steps` one in
   which they see every variable at every line
+- `--build --many LIST OUT`: several programs in one file, which is much smaller
+  than one for each when they share much. LIST has a name and a source on each
+  line; the program is the one whose name the file, or a link to it, has when it
+  is started
 - `-e CODE`: runs what stands here
 - `--check FILE`: looks for mistakes, and does not run it
 - `--fmt FILE`: puts a source in order; `--check` before the name only looks
