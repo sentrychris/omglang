@@ -29,6 +29,7 @@
 #   trouble   a disk that fills up, a battery that runs down, and no memory left
 #   light     how bright the screen is, and that it is dark when nobody is there
 #   phones    a camera and phones on USB
+#   agenda    what the month of the clock shows of the calendars, and the way into them
 #   print     pictures of the screen and of a window with the key Print
 #   memory    windows, messages and the calendar 40 times: it gives all back
 #
@@ -61,6 +62,7 @@ ds_run() {
     printf '# mine\npinned = ["echo"]\n\n[keys]\np = "paint"\n' > "$at/home/.config/omg/desktop.toml"
     ds_app echo Echo "Says what it hears" "$DS/bin/echo Echo 300 200 66AA88 $at/echo" ""
     ds_app paint Paint "Draws pictures" "$DS/bin/paint Paint 200 150 CC8800 $at/paint" "talk;"
+    [ "$1" != memory ] || ds_app calendar Calendar "" "$DS/bin/other" ""
     ds_app bad "Bad end" "Ends with an error" "/bin/sh -c \"exit 3\"" ""
     if [ "$1" = crash ]; then
         # What starts with every login, once, also when the shell starts twice: one of ours,
@@ -162,6 +164,7 @@ else
         ds_build lamp tests/desktop-shell/lamp.omg &
         ds_build shots tests/desktop-shell/shots.omg &
         ds_build air tests/wifi/serving.omg &
+        ds_build omg-agenda tools/calendar/agenda.omg &
         wait)"
 
     # one program under three names, since a window says whose it is
@@ -179,7 +182,7 @@ else
     assert_eq "every program has an entry and a picture" "all of them" \
         "$("$OMG_NATIVE" tests/desktop-shell/entries.omg "$DS/icons" 2>&1)"
 
-    for name in launcher bar messages settings follow volume light watched wireless songs keyboards typing language keys crash reports leave silent trouble phones print memory; do ds_run $name & done
+    for name in launcher bar messages settings follow volume light watched wireless songs keyboards typing language keys crash reports leave silent trouble phones print agenda memory; do ds_run $name & done
     wait
     ds_check launcher "the launcher finds programs and starts them"
     ds_check bar "the bar shows windows, and its menus and the logo key work"
@@ -204,6 +207,7 @@ else
     ds_check trouble "a disk that is nearly full, a battery that is nearly empty, and no memory left"
     ds_check phones "a phone that is plugged in is offered to be looked into"
     ds_check print "the key Print saves pictures of the screen and of a window"
+    ds_check agenda "the clock shows what comes next, and opens the calendar"
     # 40 windows were 160 KB, before what is made for each was given back
     assert_eq "windows, messages and the calendar leave no memory behind" "window message calendar " \
         "$(awk 'NR > 1 { printf "%s ", $2 - last < 100 ? $1 : $1 " +" $2 - last " KB" } { last = $2 }' "$DS/memory/memory")"
