@@ -17,12 +17,18 @@ runtime makes up for it, not the program. A difference that stays is written dow
 that can be caught. What that means for what programs can see now:
 
 - *Terminals.* `pty_spawn`, `pty_read`, `pty_write`, `pty_resize`, `pty_close` and `process_start` with
-  `pty` work on Windows with its pseudo consoles, from Windows 10 1809 on. Before that they raise the ValueError
-  they always did. What is read is what Windows makes of the program's output: the same screen,
+  `pty` work on Windows with its pseudo consoles, which came with Windows 10 1809 (October 2018). The runtime
+  asks for them when they are needed, so a program starts on older versions too, and `pty_*` raises
+  the ValueError there that it always did (`SystemError.Unsupported` once kinds have parts). What is read is what Windows makes of the program's output: the same screen,
   not the same bytes. When the program has ended, the terminal does too, as on Unix.
 - *Typed letters* are UTF-8 on every system: `stdin_readline`, `stdin_read_key` and what reads handle 0.
 - *Enter* is `"\n"` (10) for `stdin_read_key` in raw mode everywhere. It was `"\r"` (13) on Windows. Programs that
-  took both go on working.
+  took both go on working. The other keys with a number of their own are the same everywhere as well: Ctrl-C
+  is 3, Ctrl-D 4, Ctrl-Z 26, Tab 9 and Backspace 127, and none of them ends or stops the program in raw mode.
+  Outside of it Ctrl-C ends the program (or is counted by `interrupted()`), and the end of the input is Ctrl-D, on Windows
+  Ctrl-Z and Enter.
+- *A program in a terminal of its own hears Ctrl-C* also when the one that started it does not. Windows would
+  hand that on.
 - *`executable_path()`* is the file at the end of a link on every system, so a program finds what lies
   beside it when it was started through one.
 - *`macos-x64`* is a target of `--build` like the other five, and the one that is meant on such a Mac.
