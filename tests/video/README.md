@@ -128,6 +128,13 @@ packets with their times, length and sum, and the sums of the pictures.
 `ts_test.omg FOLDER` compares them, jumps in them, and reads 60 of which pieces are lost, wrong or too many. `--make FILE`
 writes what it finds, which was compared with ffprobe and ffmpeg (for MPEG-2 with the one that has our transform, see above).
 
+`odd_test.omg` makes its recordings itself. Their pictures and sound cannot be decoded, but each says at which moment it was
+made, so the test knows whether the reader gives the right time, and whether after a jump both rows begin where they should.
+In them single times are wrong by 3 seconds to 5 hours, recordings were joined or a piece was cut out, the
+film is 24 or 30 hours long, or its end is still empty. Others ask for very much with few bytes: a table that changes 600 times
+and names 264 rows, 160,000 pictures of 25 bytes, 20,000 sets of parameters. With `--few` it does only what
+is quick on every way to run it.
+
 ## VP8
 
 `vp8/` has 27 tiny films, 1 to 40 pixels wide and high, and `sums.txt` the Adler-32 of
