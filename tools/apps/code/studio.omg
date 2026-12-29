@@ -122,6 +122,7 @@ class Studio extends editor.Editor {
     alloc same_timer := 0
     alloc stamp := ""              # when git last wrote something
     alloc first_part := 0          # how wide the side is while nobody has pulled at it
+    alloc follow := {id: -1, line: -1}   # a line that is followed while others change; -1: it has changed itself
     alloc quiet := false           # nothing is a step of its own while this is true
 
     # `o` has `root` ("" for none), `state` (a folder, "" for none),
@@ -226,7 +227,7 @@ class Studio extends editor.Editor {
         self.win.shortcut("Ctrl+`", proc() { self.there_and_back() })
         self.server.on_problems := proc(p, list) { self.take_diagnostics(p, list) }
         self.server.on_state := proc() { self.server_changed() }
-        self.server.on_edit := proc(edits) { return self.apply_edits(edits) }
+        self.server.on_edit := proc(edits) { return self.apply_edits(edits, none, "") }
         self.debugger.on_state := proc() { self.debug_changed() }
         self.debugger.on_output := proc(which, text) { self.output.say(utf8.cps(text)) }
         self.debugger.on_refused := proc(text) { self.debug_refused(text) }
@@ -548,10 +549,12 @@ class Studio extends editor.Editor {
     proc forget_problems(docs) { return self.server.works() ? none : super.forget_problems(docs) }
 
     # Save all files that have a name, and the one that is shown in any
-    # case. Then `then`.
+    # case. Then `then`. One that another program has removed and that nobody has
+    # changed here is not written again: git takes files away with a branch.
     proc with_all_saved(then) {
         alloc here := self.doc()
         for d in self.docs {
+            if d.gone and d.only_gone and d.code.edit.is_changed() == false { continue }
             if d.kind == "file" and d.path != "" and (d.is_changed() or d.gone or d.how.time == 0 and d.id == here.id) {
                 return self.save(d, proc() { return self.with_all_saved(then) })
             }
@@ -563,6 +566,7 @@ class Studio extends editor.Editor {
     proc lines_moved(d, line, old, new) {
         super.lines_moved(d, line, old, new)
         alloc lines := d.code.edit.lines
+        if self.follow.id == d.id and line <= self.follow.line { self.follow.line := line + old <= self.follow.line ? self.follow.line + new - old : -1 }
         if d.told != "" {
             alloc out := []
             for i in line..line + new {
@@ -775,8 +779,8 @@ class Studio extends editor.Editor {
         for d in self.docs {
             alloc now := folders.moved_path(d.path, p, to)
             if d.path == "" or now == d.path { continue }
+            # when it was read stays: another program may have changed it since
             d.path := now
-            d.how.time := editor.time_of(now)
             d.guess_language()
             self.meet(d)
         }
@@ -808,13 +812,18 @@ class Studio extends editor.Editor {
         alloc lines := edit.split_lines(f.cps)
         alloc list := fn(lines)
         if length(list) == 0 { return 0 }
-        files.store(p, applied(lines, list), {coding: f.coding, eol: f.eol, mixed: f.mixed, mark: f.mark, time: f.time})
+        files.replace(p, applied(lines, list), {coding: f.coding, eol: f.eol, mixed: f.mixed, mark: f.mark, time: f.time})
         return length(list)
     }
     # What the language server wants to have done: {changes: {uri: [{range, newText}, ...]}}.
-    proc apply_edits(edits) {
+    # Returns how many places that were; -1, and nothing is done, if its places are no
+    # longer right: when a text is not the one of `versions` (what server.versions() gave
+    # when it was asked; none for no look), or when `was` is not what stands there in a
+    # file on the disk ("" for no look).
+    proc apply_edits(edits, versions, was) {
         alloc by := has_key(edits, "changes") ? edits.changes : {}
         if has_key(edits, "documentChanges") { for c in edits.documentChanges { if has_key(c, "edits") { by[c.textDocument.uri] := c.edits } } }
+        for uri in by { if self.still_fits(rpc.path_of(uri), by[uri], versions, was) == false { return -1 } }
         alloc n := 0
         alloc wrong := []
         alloc written := []
@@ -835,6 +844,20 @@ class Studio extends editor.Editor {
         if length(written) > 0 { self.files_moved(written) }
         if length(wrong) > 0 { ui.message(self.win, "Some files were not written", list_join(wrong, "\n"), "error") }
         return n
+    }
+
+    proc still_fits(p, list, versions, was) {
+        alloc d := self.with_path(p)
+        if d != none { return versions == none or self.server.is_version(d.told, versions) }
+        if was == "" { return true }
+        alloc lines := []
+        try { lines := edit.split_lines(files.load(p).cps) } except e { return true }      # which is told later
+        for e in list {
+            alloc [from, to] := [server.place_of(e.range.start), server.place_of(e.range.end)]
+            if from[0] != to[0] or from[0] >= length(lines) or to[1] > length(lines[from[0]]) { return false }
+            if utf8.encode(lines[from[0]][from[1]:to[1]]) != was { return false }
+        }
+        return true
     }
 
     # --- what the language server is asked for ---
@@ -900,15 +923,30 @@ class Studio extends editor.Editor {
             ui.prompt(self.win, "Another name", say.fill("Another name for {1}", [was]), was, "Rename", proc(name) {
                 name := str.trim(name)
                 if name == was or name == "" { return none }
-                self.server.ask("rename", d.told, c, {newName: name}, proc(answer2) {
-                    if type_of(answer2) != 6 or has_key(answer2, "refused") {
-                        alloc why := type_of(answer2) == 6 ? answer2.refused : ""
-                        return ui.message(self.win, "It keeps its name", why == "" ? say.of("There is no name here") : why, "error")
-                    }
-                    alloc n := self.apply_edits(answer2)
-                    return self.tell(say.many(n, "Changed in one place", "Changed in {n} places", []), "text")
-                })
+                return self.rename_to(d, c, was, name, 20)
             })
+        })
+        return none
+    }
+    # Who goes on typing before the answer is there changes what it is about: then it is
+    # asked again a little later, `tries` times, where the name is by then.
+    proc rename_to(d, c, was, name, tries) {
+        alloc follow := {id: d.id, line: c[0]}
+        self.follow := follow
+        alloc versions := self.server.versions()
+        self.server.ask("rename", d.told, c, {newName: name}, proc(answer) {
+            alloc refused := type_of(answer) != 6 or has_key(answer, "refused")
+            alloc n := refused ? 0 : self.apply_edits(answer, versions, was)
+            if n >= 0 and refused == false { return self.tell(say.many(n, "Changed in one place", "Changed in {n} places", []), "text") }
+            if follow.line >= 0 and tries > 1 and (n < 0 or self.server.is_version(d.told, versions) == false) {
+                self.win.after(CALM, proc() {
+                    if follow.line >= 0 and d.told != "" { return self.rename_to(d, [follow.line, c[1]], was, name, tries - 1) }
+                    return ui.message(self.win, "It keeps its name", say.of("There is no name here"), "error")
+                })
+                return none
+            }
+            alloc why := refused and type_of(answer) == 6 ? answer.refused : ""
+            return ui.message(self.win, "It keeps its name", why == "" ? say.of("There is no name here") : why, "error")
         })
         return none
     }
@@ -919,11 +957,17 @@ class Studio extends editor.Editor {
         alloc c := d.code.edit.caret
         alloc raw := [p.raw for p in self.problems.of(d.path) if p.line <= c[0] and p.end >= c[0]]
         alloc spot := d.code.spot_of(c)
+        alloc versions := self.server.versions()
         self.server.request("textDocument/codeAction", {
             textDocument: {uri: rpc.uri_of(d.told)}, range: {start: server.position([c[0], 0]), end: server.position([c[0], length(d.code.edit.lines[c[0]])])}, context: {diagnostics: raw}
         }, "repair", proc(answer) {
             if type_of(answer) != 5 or length(answer) == 0 { return self.tell(say.of("There is no repair for this line"), "text") }
-            proc one(a) { return ui.item(a.title, "", proc() { if has_key(a, "edit") { self.apply_edits(a.edit) } }) }
+            if self.server.is_version(d.told, versions) == false { return self.repair() }
+            proc one(a) {
+                return ui.item(a.title, "", proc() {
+                    if has_key(a, "edit") and self.apply_edits(a.edit, versions, "") < 0 { self.tell(say.of("There is no repair for this line"), "text") }
+                })
+            }
             return menus.open_at(self.win, [one(a) for a in answer], spot[0], spot[1] + d.code.row_h())
         })
         return none
@@ -931,8 +975,11 @@ class Studio extends editor.Editor {
     proc format() {
         alloc d := self.doc()
         if self.server.works() == false or self.is_known(d) == false { return super.format() }
+        alloc versions := self.server.versions()
         self.server.ask("formatting", d.told, none, {options: {tabSize: length(d.code.unit), insertSpaces: d.code.unit[0] != 9}}, proc(answer) {
             if type_of(answer) != 5 { return self.tell(say.of("A program with a mistake in it cannot be formatted"), "danger") }
+            # somebody went on typing: then that is formatted too
+            if self.server.is_version(d.told, versions) == false { return self.doc().id == d.id ? self.format() : none }
             d.code.take_edits([[server.place_of(e.range.start), server.place_of(e.range.end), e.newText] for e in answer])
             return self.tell(length(answer) == 0 ? say.of("It is formatted already") : say.of("Formatted"), "text")
         })
