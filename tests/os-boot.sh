@@ -294,8 +294,10 @@ assert_contains "and with full-screen programs on it" "13 files" "$osb_build"
 # raw mode and can make any system call. That mode has no import, so what they
 # share is put in front of each.
 osb_add=()
-for osb_p in uproc ulocal ulinux ulinks usignals uavx ujobs uusers ufuzz uscreen ukmsg usound ucores; do
-    { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
+for osb_p in uproc ulocal ulinux ulinks usignals uavx ujobs uusers ufuzz uscreen ukmsg usound uhear ucores; do
+    { cat tests/fixtures/os/rawlib.omg
+      [ $osb_p = uhear ] && sed '1d; /^# === Playing/,$d' tests/fixtures/os/usound.omg
+      tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     osb_raw=$("$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" 2>&1)
     assert_contains "$osb_p, a program in raw mode, builds" "built: " "$osb_raw"
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
@@ -313,7 +315,7 @@ elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
     fail "a C program builds" "${CC:-cc} -static does not work here"
 fi
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/spawn" 2>&1)
-assert_contains "and with programs that start programs on it" "$((25 + osb_c)) files" "$osb_build"
+assert_contains "and with programs that start programs on it" "$((26 + osb_c)) files" "$osb_build"
 
 # With one that makes random system calls, for the machine of osb_storm.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ustorm.omg; } > "$OSB_W/ustorm.omg"
@@ -3742,6 +3744,31 @@ osb_notes() {
         END { print n - 1 }'
 }
 
+# osb_hear <name> <card of usb_card.omg, or ""> <what QEMU gets>: what uhear says about the
+# microphone of a machine, in the file <name>.said. Up to three machines, because a slow
+# computer has no time for one now and then, and then samples are missing.
+osb_hear() {
+    local name="$1" card="$2" try pid=""
+    shift 2
+    for try in 1 2 3; do
+        rm -f "$OSB_W/$name.sock"
+        osb_start "$name" "$OSB_W/spawn.img" -snapshot -M q35 "$@" -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+        osb_wait '^\[OMG-OS\] Console ready'
+        if [ -n "$card" ]; then
+            timeout $((OSB_TIMEOUT * 3)) "$OSB_W/usb_card" "$OSB_W/$name.sock" 24000 "$card" > "$OSB_W/$name.card" 2>&1 &
+            pid=$!
+            osb_wait "Test $card .*, sound"
+        fi
+        osb_type "uhear"
+        osb_wait '^\[TERM\] hearing done$'
+        osb_stop
+        [ -z "$pid" ] || kill "$pid" 2>/dev/null
+        osb_log="$OSB_LOG"
+        osb_shown uhear | sed '/^uhear (pid/d' > "$OSB_W/$name.said"
+        cmp -s "$OSB_W/$name.said" "$OSB_W/$name.want" && break
+    done
+}
+
 osb_part_sound() {
 section "OMG-OS: HD Audio"
 
@@ -3806,6 +3833,9 @@ done
 assert_eq "/dev/dsp answers as it should" "$(cat tests/fixtures/os/usound.expected)" "$osb_said"
 assert_eq "a note in each of four formats is heard, and two of a program and its child" "6" "$osb_heard"
 
+# The microphone of QEMU's card hears nothing, but it does that 48,000 times a second.
+sed 's/^it counts, .*/silence/' tests/fixtures/os/uhear.expected > "$OSB_W/hda-hears.want"
+(osb_hear hda-hears "" -device ich9-intel-hda -device hda-micro,audiodev=snd0 -audiodev none,id=snd0) &
 (osb_try hda-second "sound: the second of two cards, on an odd address" "$osb_img" "${osb_full[@]}" \
     "${osb_hda[@]}" -device ich9-intel-hda,id=h2 -device hda-micro,bus=h2.0,cad=7,audiodev=snd0 \
     -audiodev none,id=snd0) &
@@ -3829,6 +3859,7 @@ osb_wait '^\[TERM\] No sound card found; using the PC speaker'
 assert_eq "and the PC speaker takes over" "0" "$?"
 osb_stop
 wait
+assert_eq "/dev/dsp opened for reading is the microphone" "$(cat "$OSB_W/hda-hears.want")" "$(cat "$OSB_W/hda-hears.said")"
 osb_check hda-second
 osb_check hda-old
 assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "$OSB_W/hda-old.log")"
@@ -3884,8 +3915,8 @@ timeout $((OSB_TIMEOUT * 10)) "$OSB_W/usb_card" "$OSB_W/card.sock" 24000 "${card
 pid=$!
 osb_says "^recorder: plugged in" "$OSB_W/cards.txt"
 assert_eq "one card after the other is plugged in" "0" "$?"
-osb_wait 'Test recorder .*, not used$'
-assert_eq "one that only records is not used" "0" "$?"
+osb_wait 'Test recorder .*, sound$'
+assert_eq "one that only records is a card as well" "0" "$?"
 kill "$pid" 2>/dev/null
 wait "$pid" 2>/dev/null
 osb_stop
@@ -3896,6 +3927,21 @@ assert_eq "one that is good still plays after some that are not" "$(head -n 1 te
 assert_eq "and the program knows what it plays on, and when it is gone" "$(cat tests/fixtures/os/uplug.expected)" \
     "$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] uplug: //p' | head -n $((2 * ${#cards[@]} + 1)))"
 assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
+
+# The microphones of three of them. Each sample is one more than the one before, so none is
+# missing if that is so in the end, with one channel of 16 bits or two of 24. The recorder
+# has nothing to play on.
+local mic
+for mic in headset recorder meeting; do
+    sed "$([ $mic = recorder ] && echo '/^to play meanwhile/s/fine/-19/')" tests/fixtures/os/uhear.expected > "$OSB_W/hears-$mic.want"
+    (osb_hear "hears-$mic" $mic -device qemu-xhci,id=usb \
+        -chardev "socket,id=card,path=$OSB_W/hears-$mic.sock,server=on,wait=off" -device usb-redir,chardev=card,bus=usb.0) &
+done
+wait
+for mic in headset recorder meeting; do
+    assert_eq "the microphone of a $mic on USB is heard, every sample" \
+        "$(cat "$OSB_W/hears-$mic.want")" "$(cat "$OSB_W/hears-$mic.said")"
+done
 
 # A program plays for six seconds through the sound server. A headset is plugged in after
 # one, and pulled out when it has heard two of them.
