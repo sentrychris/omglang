@@ -7980,7 +7980,8 @@ static void omg_sock_prepare(omg_sock_t fd) {
 }
 
 static int omg_no_answer = 0;      /* The last name was not found because no server said anything about it. */
-static int omg_no_lookup = 0;      /* ... or because this program has no file, no memory left to ask: errno. */
+static int omg_no_lookup = 0;      /* ... or because this program has no file, no memory left to ask, or no right to: errno. */
+static int omg_confined = 0;       /* After process_confine(). */
 
 /* Resolve "host:port" via getaddrinfo, suitable for either AI_PASSIVE
  * (listen/bind) or active (connect). Caller owns the returned addrinfo
@@ -8003,6 +8004,8 @@ static struct addrinfo *omg_resolve_addr(const char *host, int port, int passive
     omg_no_answer = rc == EAI_AGAIN;
     /* glibc says "no such name" when it cannot open its files. */
     omg_no_lookup = rc != 0 && (errno == EMFILE || errno == ENFILE || errno == ENOMEM) ? errno : 0;
+    /* A C library says of a program that may not ask what comes to its mind. */
+    if (rc != 0 && omg_confined) omg_no_lookup = EPERM;
     if (rc != 0) return NULL;
     return res;
 }
@@ -10819,6 +10822,7 @@ static Value omg_builtin_process_confine(void) {
 #else
     if (why) omg_fail("ProcessError", why, "process_confine");
 #endif
+    omg_confined = 1;
     return omg_none();
 }
 
