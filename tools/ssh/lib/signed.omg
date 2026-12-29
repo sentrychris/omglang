@@ -1,0 +1,167 @@
+;;;omg
+
+# tools/ssh/lib/signed.omg: signatures of texts and files with the keys of ssh, as
+# `ssh-keygen -Y` makes them (PROTOCOL.sshsig of OpenSSH), and who may sign as whom
+#
+#     alloc sum := signed.sum_of("sha512", bytes)
+#     signed.make(key, "git", "sha512", sum)              # what goes into a .sig file
+#     alloc s := signed.read(text)                        # {blob, space, hash, alg, signature}
+#     signed.is_right(s, sum)
+#     signed.signers(lines, "allowed", now, warn)         # the entries that count at this moment
+#
+# Not the text is signed but its sum, together with a word for what the signature is
+# meant ("git", "file"). So nobody can show a signed commit as a signed mail.
+#
+# Keys on a stick that is touched (sk-...) and certificates are not known here.
+
+import "../../lib/digests.omg" as digests
+import "authorized.omg" as authorized
+import "keys.omg" as keys
+import "known.omg" as known
+import "wire.omg" as wire
+
+alloc MAGIC := "SSHSIG"
+alloc BEGIN := "-----BEGIN SSH SIGNATURE-----"
+alloc END := "-----END SSH SIGNATURE-----"
+alloc SUMS := ["sha512", "sha256"]
+
+proc sum_of(kind, b) {
+    alloc s := digests.of(kind)
+    s.add(b, 0, length(b))
+    return s.end()
+}
+
+# What the key signs.
+proc _signed(space, hash, sum) { return wire.Out().plain(MAGIC).text(space).text("").text(hash).text(sum).bytes() }
+
+proc make(key, space, hash, sum) {
+    alloc o := wire.Out().plain(MAGIC).number(1).text(key.blob()).text(space).text("").text(hash)
+    alloc all := wire.base64(o.text(key.sign(key.algs()[0], _signed(space, hash, sum))).bytes())
+    alloc out := [BEGIN]
+    alloc at := 0
+    loop at < length(all) {
+        append(out, all[at:at + 70])
+        at += 70
+    }
+    return list_join(out + [END], "\n") + "\n"
+}
+
+# A signature from its text. One that makes no sense raises.
+proc read(text) {
+    alloc from := str_find(text, BEGIN)
+    if from != 0 { raise("there is no signature in it") }
+    alloc to := str_find(text, "\n" + END)
+    if to < 0 { raise("the signature has no end") }
+    alloc b := wire.from_base64(list_join([l for l in known.lines(text[length(BEGIN):to])], ""))
+    if b == none { raise("the signature is damaged") }
+    alloc i := wire.In(b)
+    if i.left() < 10 or bytes_to_string(i.plain(6)) != MAGIC { raise("the signature is damaged") }
+    alloc version := i.number()
+    if version != 1 { raise(f"signatures of version {version} are not known here") }
+    alloc s := {blob: i.text(), space: i.words(), hash: none, alg: none, signature: none}
+    i.text()                                                    # for later versions
+    s.hash := i.words()
+    s.signature := i.text()
+    if i.left() > 0 { raise("the signature is damaged") }
+    if not (s.hash in SUMS) { raise(f"the sum {wire.harmless(s.hash)} is not known here") }
+    s.alg := wire.In(s.signature).words()
+    keys.kind_of(s.blob)
+    return s
+}
+
+# Did the key sign what has this sum?
+proc is_right(s, sum) { return keys.verify(s.alg, s.blob, s.signature, _signed(s.space, s.hash, sum)) }
+
+# --- who may sign ---------------------------------------------------------------------------
+
+# The entries of a file of allowed signers that count at the moment `now` (ms), each as
+# {names, spaces, blob}:
+#
+#     ada@example.org,*@office.example namespaces="git",valid-before="20300101" ssh-ed25519 AAAA...
+#
+# `warn` hears of lines that make no sense. `only`: a key; lines with others are passed over.
+proc signers(text, file, now, only, warn) {
+    alloc out := []
+    for n, line in known.lines(text) {
+        alloc at := 0
+        loop at < length(line) and (line[at] == " " or line[at] == "\t" or line[at] == "\r") { at += 1 }
+        if at == length(line) or line[at] == "#" { continue }
+        alloc quoted := line[at] == "\""
+        if quoted { at += 1 }
+        alloc from := at
+        loop at < length(line) and (quoted ? line[at] != "\"" : line[at] != " " and line[at] != "\t") { at += 1 }
+        alloc e := authorized.entry(line[at + (quoted ? 1 : 0):])
+        if e == none {
+            warn(f"{file}:{n + 1}: there is no key in this line")
+            continue
+        }
+        if only != none and e.blob != only { continue }
+        alloc r := {names: line[from:at], spaces: none, blob: e.blob}
+        alloc [since, until, wrong, others] := [none, none, "", false]
+        for o in e.options {
+            alloc cut := str_find(o, "=")
+            alloc name := known.str_lower(cut < 0 ? o : o[:cut])
+            alloc value := cut < 0 ? "" : o[cut + 1:]
+            if name == "namespaces" and value != "" and r.spaces == none {
+                r.spaces := value
+            } elif name == "valid-after" {
+                since := authorized.moment(value, true)
+                if since == none { wrong := "valid-after is no time" }
+            } elif name == "valid-before" {
+                until := authorized.moment(value, true)
+                if until == none { wrong := "valid-before is no time" }
+            } elif name == "cert-authority" {
+                others := true                                  # this key signs only certificates
+            } else {
+                wrong := f"the option {wire.harmless(name)} is not known"
+            }
+        }
+        if wrong == "" and since != none and until != none and until <= since { wrong := "it ends before it begins" }
+        if wrong == "" and since != none and now < since { wrong := "the key did not count yet at that time" }
+        if wrong == "" and until != none and now > until { wrong := "the key did not count any more at that time" }
+        if wrong != "" { warn(f"{file}:{n + 1}: {wrong}") }
+        if wrong == "" and not others { append(out, r) }
+    }
+    return out
+}
+
+# May it be used for this?
+proc is_for(entry, space) { return entry.spaces == none or known.fits_exactly(wire.split(entry.spaces), space) }
+
+# Is the name one of those that the entry stands for?
+proc is_named(entry, name) { return known.fits_exactly(wire.split(entry.names), name) }
+
+# --- keys that do not count any more --------------------------------------------------------
+
+alloc LIST := "SSHKRL\n\0"
+
+# Is the key in a list of revoked ones? That is a file with one key in each line, or one that
+# `ssh-keygen -k` of OpenSSH has made. A list that cannot be read raises.
+proc is_revoked(b, blob) {
+    if length(b) < 8 or bytes_to_string(b[:8]) != LIST {
+        for line in known.lines(bytes_to_string(b)) {
+            alloc w := keys.words(line)
+            if length(w) == 0 or w[0][0] == "#" { continue }
+            alloc k := keys.of_words(w)
+            if k == none { raise("there is a line without a key in the list of revoked keys") }
+            if k.blob == blob { return true }
+        }
+        return false
+    }
+    alloc i := wire.In(b)
+    i.plain(8)
+    if i.number() != 1 { raise("this list of revoked keys is of a kind that is not known here") }
+    i.plain(24)                                                 # its number, when it was made, and nothing
+    i.text()
+    i.text()
+    loop i.left() > 0 {
+        alloc kind := i.byte()
+        alloc part := wire.In(i.text())
+        # 1 has certificates, and 4 a signature under the list
+        if kind == 1 or kind == 4 { continue }
+        if kind != 2 and kind != 3 and kind != 5 { raise("this list of revoked keys is of a kind that is not known here") }
+        alloc wanted := kind == 2 ? blob : sum_of(kind == 3 ? "sha1" : "sha256", blob)
+        loop part.left() > 0 { if part.text() == wanted { return true } }
+    }
+    return false
+}

@@ -62,6 +62,64 @@ assert_eq "it can be changed" "$(cut -d' ' -f1,2 "$W/two.pub")" "$("$KG" -y -P '
 "$KG" -q -t ed25519 -N '' -C 'three' -f "$W/three" < /dev/null
 "$KG" -q -t ed25519 -N '' -C 'the computer' -f "$W/host" < /dev/null
 
+# === Signatures of files ====================================================
+# tests/ssh/signed has keys (the halves that everybody may know), signatures and lists of
+# revoked keys that OpenSSH 9.6 has made.
+section "SSH: signatures of files"
+SIGNED="$REPO_ROOT/tests/ssh/signed"
+kinds="ed25519 rsa-3072 ecdsa-256 ecdsa-384 ecdsa-521"
+for kind in $kinds; do echo "$kind@example.org $(cut -d' ' -f1,2 "$SIGNED/$kind.pub")"; done > "$W/signers"
+# about <option>... : what is said about the text, and how it ends
+about() { "$KG" -Y "$@" < "$SIGNED/text" 2>&1; echo "$?"; }
+for kind in $kinds; do
+    assert_eq "OpenSSH's signature with $kind" "Good \"file\" signature for $kind@example.org with $(echo "${kind%-*}" | tr a-z A-Z) key $("$KG" -l -f "$SIGNED/$kind.pub" | cut -d' ' -f2)
+0" "$(about verify -f "$W/signers" -I "$kind@example.org" -n file -s "$SIGNED/$kind.sig")"
+    assert_eq "whose it is" "$kind@example.org" "$("$KG" -Y find-principals -f "$W/signers" -s "$SIGNED/$kind.sig" 2>&1)"
+done
+# refused <what> <the words> <option>...
+refused() {
+    local what="$1" words="$2" got
+    shift 2
+    got="$(about "$@")"
+    if [[ "$got" == *"$words"* && "$got" != *Good* && "$got" != *$'\n'0 ]]; then pass "$what"; else fail "$what" "$got"; fi
+}
+refused "somebody else" "does not sign with this key" verify -f "$W/signers" -I rsa-3072@example.org -n file -s "$SIGNED/ed25519.sig"
+refused "for another purpose" "is a signature for file" verify -f "$W/signers" -I ed25519@example.org -n git -s "$SIGNED/ed25519.sig"
+refused "a revoked key" "revoked" verify -f "$W/signers" -r "$SIGNED/revoked-keys" -I ed25519@example.org -n file -s "$SIGNED/ed25519.sig"
+refused "one that is revoked by its sum" "revoked" verify -f "$W/signers" -r "$SIGNED/revoked-sums" -I ecdsa-256@example.org -n file -s "$SIGNED/ecdsa-256.sig"
+refused "one that is in a list of keys" "revoked" verify -f "$W/signers" -r "$SIGNED/rsa-3072.pub" -I rsa-3072@example.org -n file -s "$SIGNED/rsa-3072.sig"
+refused "a list of revoked keys that is not there" "No such file" verify -f "$W/signers" -r "$W/none" -I ed25519@example.org -n file -s "$SIGNED/ed25519.sig"
+assert_contains "another key is not revoked with them" "Good" "$(about verify -f "$W/signers" -r "$SIGNED/revoked-keys" -I ecdsa-256@example.org -n file -s "$SIGNED/ecdsa-256.sig")"
+assert_eq "a changed text" "Could not verify signature.
+255" "$(echo changed | "$KG" -Y verify -f "$W/signers" -I ed25519@example.org -n file -s "$SIGNED/ed25519.sig" 2> /dev/null; echo $?)"
+for kind in $kinds; do
+    # one letter in the middle of the numbers, and the end cut off
+    at=$(($(wc -l < "$SIGNED/$kind.sig") - 2))
+    sed "${at}s/^\(.\{9\}\)A/\1B/; ${at}s/^\(.\{9\}\)[^AB]/\1A/" "$SIGNED/$kind.sig" > "$W/changed.sig"
+    sed "${at}d" "$SIGNED/$kind.sig" > "$W/short.sig"
+    for part in changed short; do refused "$kind, $part" "ssh-keygen: " verify -f "$W/signers" -I "$kind@example.org" -n file -s "$W/$part.sig"; done
+done
+{
+    echo "# who may sign"
+    echo "*@example.org,!eve@example.org namespaces=\"git,file\" $(cat "$SIGNED/ed25519.pub")"
+    echo "old valid-before=\"20200101\" $(cat "$SIGNED/ed25519.pub")"
+    echo "new valid-after=\"20300101\" $(cat "$SIGNED/ed25519.pub")"
+    echo "mail namespaces=\"mail\" $(cat "$SIGNED/ed25519.pub")"
+    echo "ca cert-authority $(cat "$SIGNED/ed25519.pub")"
+} > "$W/rules"
+assert_contains "a pattern for names" "Good" "$(about verify -f "$W/rules" -I ada@example.org -n file -s "$SIGNED/ed25519.sig")"
+for name in eve@example.org old new mail ca; do refused "the list keeps out $name" "does not sign with this key" verify -f "$W/rules" -I "$name" -n file -s "$SIGNED/ed25519.sig"; done
+assert_contains "a key that counted at that time" "Good" "$(about verify -f "$W/rules" -O verify-time=20191231 -I old -n file -s "$SIGNED/ed25519.sig")"
+assert_contains "without a list" "Good \"git\" signature with ED25519 key" "$(about check-novalidate -n git -s "$SIGNED/sha256.sig")"
+
+cp "$SIGNED/text" "$W/text"
+assert_eq "a signature of our own" "0" "$("$KG" -q -Y sign -f "$W/one" -n file "$W/text" 2>&1; echo $?)"
+echo "me $(cat "$W/one.pub")" > "$W/me"
+assert_contains "it is good" "Good \"file\" signature for me" "$(about verify -f "$W/me" -I me -n file -s "$W/text.sig")"
+assert_eq "the same again" "$(cat "$W/text.sig")" "$("$KG" -q -Y sign -f "$W/one" -n file - < "$W/text" 2>&1)"
+assert_eq "one that is there is not lost" "$(cat "$W/text.sig")" "$("$KG" -q -Y sign -f "$W/one" -n other "$W/text" < /dev/null > /dev/null 2>&1; cat "$W/text.sig")"
+assert_contains "it does not sign with RSA" "ssh-keygen: " "$("$KG" -Y sign -f "$SIGNED/rsa-3072.pub" -n file "$W/me" < /dev/null 2>&1)"
+
 # === The Service ============================================================
 # ssh_begin <name> [setting...]: a sshd with these settings. PORT is where it is.
 ssh_begin() {
@@ -311,6 +369,10 @@ else
     assert_eq "its scp, there and back" "" "$(within 60 scp -q -rp $O -P "$HERE" "$W/tree" "127.0.0.1:$W/there2" 2>&1; within 60 scp -q -rp $O -P "$HERE" "127.0.0.1:$W/there2" "$W/back2" 2>&1; diff -r "$W/tree" "$W/back2" 2>&1)"
     if command -v ssh-keygen > /dev/null; then
         assert_eq "it reads our keys" "$(cut -d' ' -f1,2 "$W/two.pub")" "$(ssh-keygen -y -P 'a new one' -f "$W/two" 2>&1 | cut -d' ' -f1,2)"
+        # signatures of files, there and back
+        ssh-keygen -q -Y sign -f "$W/one" -n other - < "$W/text" > "$W/theirs.sig" 2> /dev/null
+        assert_contains "ours takes its signature" "Good" "$("$KG" -Y verify -f "$W/me" -I me -n other -s "$W/theirs.sig" < "$W/text" 2>&1)"
+        assert_contains "it takes ours" "Good \"file\" signature for me" "$(ssh-keygen -Y verify -f "$W/me" -I me -n file -s "$W/text.sig" < "$W/text" 2>&1)"
         # keys that ours only check
         for kind in rsa:3072 ecdsa:256 ecdsa:384 ecdsa:521; do
             ssh-keygen -q -t "${kind%:*}" -b "${kind#*:}" -N '' -f "$W/${kind/:/-}" < /dev/null
