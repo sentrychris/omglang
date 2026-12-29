@@ -131,8 +131,12 @@ alloc typed := false            # has it got a type written in it?
 # Statements at the left margin that the strict reading was in when it
 # failed, by their place in the text: a statement of its own that starts there
 # fails in the same way. Without this, ten thousand open brackets in one file
-# would each mean a walk to its end.
+# would each mean a walk to its end. One between parentheses need not fail on
+# its own, since what a line end means there depends on whether they are
+# closed. So a few of those are read all the same.
 alloc known := {}
+alloc MOST_TRIES := 20
+alloc tries := 0
 alloc within := []
 
 proc kind_at(i: Int): String {
@@ -548,6 +552,7 @@ proc expression_in(b: Bytes, zero: Int, from: Int, to: Int): List? {
     text := b
     base := zero
     known := {}
+    tries := 0
     lexer.begin(b, zero, from, to)
     [kinds, words, starts, ends] := lexer.tokens()
     stop := FAR
@@ -858,12 +863,14 @@ proc strict_statement(out: List) {
     alloc margin := at_margin(here)
     if margin {
         alloc place := "" + (base + starts[here])
-        if has_key(known, place) {
-            alloc [error, zero, seen] := known[place]
+        if has_key(known, place) and not known[place][3] and tries < MOST_TRIES {
+            tries += 1
+        } elif has_key(known, place) {
+            alloc [error, zero, seen, _, token] := known[place]
             alloc by := zero - base
-            fail_with({**error, start: error.start + by, end: error.end + by, mark: error.mark + by, index: FAR, seen: seen})
+            fail_with({**error, start: error.start + by, end: error.end + by, mark: error.mark + by, index: FAR, seen: seen, token: token})
         }
-        append(within, place)
+        append(within, [place, here])
     }
     append(out, statement())
     if margin { list_pop(within) }
@@ -1309,19 +1316,36 @@ proc holds_code(from: Int, to: Int): Bool {
     return false
 }
 
+alloc CLOSE := 40               # bytes
+# Has the reading ended at one of the three tokens behind number `i`?
+proc fails_behind(i: Int): Bool {
+    if not has_key(failure, "token") { return failure.index > i and failure.index <= i + 3 }
+    # That was when another statement was read (`known`), which had other numbers.
+    if failure.token <= base + starts[i] or failure.token == FAR { return false }
+    loop length(kinds) <= i + 3 and kinds[-1] != "EOF" { lexer.more() }
+    return failure.token <= base + starts[i + 3 < length(kinds) ? i + 3 : length(kinds) - 1]
+}
+
 # The place of a string whose closing quote has been forgotten, or of such a
 # comment, or -1. The string has then taken lines of code with it, up to the
 # next quote, and what stood in that string is read as code.
 proc forgotten(): Int {
-    alloc bad := lexer.findings().errors
+    # Errors a little behind the statement can tell, too, but no others: how far
+    # somebody has read before is chance.
+    alloc limit := FAR
+    if stop < FAR {
+        limit := starts[stop] + CLOSE
+        loop starts[-1] < limit and kinds[-1] != "EOF" { lexer.more() }
+    }
+    alloc bad := [e for e in lexer.findings().errors if e.start < limit]
     for e in bad {
-        if e.what == "Unterminated block comment starting" { return e.start }
+        if e.what == "Unterminated block comment starting" and (stop == FAR or e.start < starts[stop]) { return e.start }
     }
     for i, k in kinds {
         if (k == "STR" or k == "FSTR") and holds_code(starts[i], ends[i]) {
             alloc after := base + ends[i]
             alloc next_byte := after < length(text) ? text[after] : 0
-            alloc close := failure.index > i and failure.index <= i + 3 or length(bad) > 0 and bad[0].start < ends[i] + 40
+            alloc close := fails_behind(i) or length(bad) > 0 and bad[0].start < ends[i] + CLOSE
             if not closed_string(i) or close or lexer.is_alnum(next_byte) or next_byte == 34 { return starts[i] }
         }
         if stop < FAR and i >= stop { break }
@@ -1339,7 +1363,10 @@ proc start_reading(from: Int, code: Int) {
 proc begin(b: Bytes) {
     text := b
     known := {}
+    tries := 0
+    lexer.remember(true)
 }
+proc finish() { lexer.remember(false) }
 
 # The piece that starts at `from`. `code` is behind the header, if one is there.
 proc read_chunk(from: Int, code: Int): Chunk {
@@ -1369,7 +1396,17 @@ proc read_chunk(from: Int, code: Int): Chunk {
         fine := false
         exact := failure
         if has_key(exact, "seen") { seen := exact.seen }
-        for place in within { known[place] := [exact, from, length(text) + 1] }
+        alloc token := has_key(exact, "token") ? exact.token : (exact.index < length(starts) ? from + starts[exact.index] : FAR)
+        alloc open := 0
+        alloc i := 0
+        for [place, index] in within {
+            loop i < index {
+                if kinds[i] == "LPAREN" or kinds[i] == "LBRACK" { open += 1 }
+                elif kinds[i] == "RPAREN" or kinds[i] == "RBRACK" { open -= 1 }
+                i += 1
+            }
+            known[place] := [exact, from, length(text) + 1, open == 0, token]
+        }
     }
     alloc found := lexer.findings()
     for e in found.errors { if from + e.start < chunk.end { fine := false } }
@@ -1409,6 +1446,8 @@ proc mend(chunk: Chunk, code: Int) {
     } else {
         chunk.exact := exact
     }
+    # `forgotten` may have looked further than the strict reading.
+    if lexer.findings().seen > chunk.seen { chunk.seen := lexer.findings().seen }
     mending := true
     imported := []
     strays := 0
@@ -1444,6 +1483,10 @@ proc mend(chunk: Chunk, code: Int) {
         }
         lexical := [error, *lexical]
     }
+    # The patient reading ends where the next statement begins. An operator
+    # at the end of the line above it takes its first name with it, and only
+    # behind that is something wrong.
+    if length(errors) == 0 and chunk.exact != none { errors := [chunk.exact] }
     chunk.lexical := length(lexical) > 0
     chunk.errors := [plain(e) for e in chunk.lexical ? lexical : errors]
     if chunk.exact != none { chunk.exact := plain(chunk.exact) }
