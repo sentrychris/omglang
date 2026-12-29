@@ -15,6 +15,11 @@ larger changes are listed; the pull requests have the rest.
   lets nobody in without OAuth 2, which is not there.
   - `omg-keys` keeps passwords for programs in an encrypted file, which opens with the login
     ([ADR 61](docs/adr/0061-passwords-that-programs-keep.md)).
+- G65, first part. Mail finds words in the texts of the mails that are on this computer
+  without asking the server; several words may stand anywhere in a mail, and quotation marks
+  keep them together (`mail -w WORDS` in the terminal). An account can have several addresses,
+  and an answer goes out from the one that the mail was written to. Rules put new mails into
+  folders, mark them as read or give them a star.
 - T24. The web browser shows pages inside of pages (`<iframe>`, `<frameset>`), as logins, payments,
   films and maps need them. Each has a process of its own without rights, so the page around cannot
   see what is typed into the one inside, nor the other way. Scripts of both talk with
