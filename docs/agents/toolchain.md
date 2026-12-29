@@ -450,6 +450,31 @@ can call them: `omg_func_table.get("name").fn(...)`. The VM runs programs as the
 are. A new instruction needs its line in `STACK_EFFECTS`; without it more stays
 than has to.
 
+### Small procs without a call: `src/backends/small.omg`
+
+The first thing that `mg_setup` does with a program for machine code, on both
+processors ([ADR 109](../adr/0109-small-procs-without-a-call.md)). `choose` picks
+the calls, `small_one` gets a proc ready with the small ones in it, `put` writes
+its code in place of a call. A proc that is called nowhere after that is left out.
+
+- The variables of such a proc are `proc:variable` in the caller. An argument that
+  is a constant, or a variable that nothing in between can change (`stands`), needs
+  none. Behind the code comes `LET_GO` for the others, so when a proc ends, nothing in a
+  variable with a `:` is left, unless an error was caught in it. With a `;` it
+  belongs to a call that was the last thing the caller did, and ends with it.
+- Where several ways through the code meet, the answer is in the variable `proc:`,
+  if values of the caller wait on the stack; those are read after it.
+- A place (`mg_places`) whose file has a number behind the last of `mg_files` stands for
+  row `file - length(mg_files)` of `mg_calls`: `[proc, its file, file and place of the
+  call]`, or -1 and 0 if the caller was gone by then. `gen_tables` writes these
+  rows for the traceback, `hosted_map` for `--profile`. Use `rt_trace_deep` and
+  `rt_trace_line` for a place, never the file of a row as it is.
+- An instruction that is new goes into `FITS` with about how much machine code
+  it makes, if it may stand in a small proc. One that jumps goes into `JUMPS`, too, and in
+  both cases `names_fit`, `stands` and `sets` have to hold for it: whatever can change
+  a variable of the file is in `RUNS`, or a builtin that is not in `quick`.
+- With `--debug`, and in the build that counts steps, all calls stay.
+
 ### What is certain: `src/backends/kinds.omg`
 
 Machine code and C both ask it. `start(...)` goes over the whole program
