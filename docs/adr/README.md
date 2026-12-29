@@ -75,6 +75,7 @@ replaced it.
 | [90](0090-a-place-is-a-line-and-a-column.md) | A place is a line and a column in one number, and each instruction has the place of what fails in it | accepted; built |
 | [93](0093-kinds-of-errors-have-parts.md) | A kind of error can have parts, and errors of the system say what they are | accepted; the compiler has it, the runtimes follow |
 | [95](0095-a-name-that-nothing-declares.md) | A name that nothing declares is an error before the program runs | accepted; built |
+| [97](0097-patterns-as-everywhere-else.md) | Patterns mean what they mean everywhere else, and take a text apart | accepted; built, tested |
 | [98](0098-the-name-of-a-builtin-is-a-value.md) | The name of a builtin is a value, as that of a proc is | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
