@@ -30,7 +30,8 @@ in `work` is an error of `map`: a RuntimeError with the number of the
 item and what was wrong, for the first item that has one.
 
 `crew` starts copies that stay, for work that comes one piece after the other. `copies` is for servers: each
-copy answers connections, and another one takes the place of one that crashes.
+copy answers connections, and another one takes the place of one that crashes. Such a server can also become a newer
+version of itself while people use it.
 
 Where programs cannot copy themselves (JavaScript, through C on Windows,
 and on Windows after `ffi_open`), and with one worker, the work is done here,
@@ -46,7 +47,9 @@ one item after the other, with the same result.
 | [`Crew.ask`](#crewask) | What `work(item)` returns, done by one of the copies; waits until one is free. |
 | [`Crew.map`](#crewmap) | What `work` makes of each item, in their order. |
 | [`Crew.close`](#crewclose) | The copies end; those that work do so when they are ready. |
+| [`listen`](#listen) | The listening socket for this address, as `tcp_listen(host, port)` gives it. |
 | [`copies`](#copies) | Does `work(i)` in several copies of this program at once, with 0, 1, 2 and so on for `i`: one for each processor, or `n` of them. |
+| [`leaving`](#leaving) | Is this a copy that is to take no more work, since the program is to end or a later version does the work? |
 
 ## count
 
@@ -141,17 +144,31 @@ close()
 
 The copies end; those that work do so when they are ready.
 
+## listen
+
+```omg
+workers.listen(host: String, port: Int): Int
+```
+
+The listening socket for this address, as `tcp_listen(host, port)` gives it. When somebody has handed one to this
+program, it is that one: its former version (`renew` of `copies`), or systemd, which opens the sockets of a service
+that has a `.socket` file. There the address in that file counts.
+
+```omg
+alloc listener := workers.listen("0.0.0.0", 8080)
+```
+
 ## copies
 
 ```omg
-workers.copies(work: Proc | Dict, n: Int? := none)
+workers.copies(work: Proc | Dict, n: Int? := none, options: Dict := {})
 ```
 
 Does `work(i)` in several copies of this program at once, with 0, 1, 2 and so on for `i`: one for each
 processor, or `n` of them. For servers, which share a listening socket:
 
 ```omg
-alloc listener := tcp_listen("0.0.0.0", 8080)
+alloc listener := workers.listen("0.0.0.0", 8080)
 workers.copies(proc(i) { tasks.serve(listener, talk) })
 ```
 
@@ -164,3 +181,30 @@ second, five times in a row, ends all, with a RuntimeError.
 
 When the program is asked to end (Ctrl-C, or by the system), `work` is cancelled in all copies where it waits, as
 by `std/tasks`, and `copies` returns when they have ended, after ten seconds at most. They also end when this program is no longer there.
+To let them finish what they have begun, say how long that may take, with `leave_ms`.
+
+The options are a dict with any of these:
+
+- `leave_ms`: when the program is asked to end, the copies first stop listening where `listen` listens, and have so
+  many milliseconds for the connections that they have. Whoever asks twice does not want to wait: then it ends as above.
+- `renew`: a signal, such as `"HUP"`, at which this program is started once more, from its file as it is then. So it can be a new
+  version, and it reads its settings again. As soon as that one calls `copies` in its turn, it does the work: it is
+  handed the sockets that `listen` gave, and nobody who connects is turned away. The copies here leave as above, with
+  30 seconds if `leave_ms` does not say otherwise. If the new one ends before it has come so far, because its settings are
+  wrong perhaps, that is said on standard error, and nothing has changed. This program stays for as long as a
+  later version works, with the same number, so what has started it need not know of all this. On Windows there
+  are no such signals, and nothing happens.
+- `command`: what to start then, a list as for `process_start`. Without it, it is this program as it was called.
+
+```omg
+workers.copies(serve, workers.count(), {renew: "HUP", leave_ms: 10000})
+```
+
+## leaving
+
+```omg
+workers.leaving(): Bool
+```
+
+Is this a copy that is to take no more work, since the program is to end or a later version does the work? A server that
+keeps connections open for more requests asks this after each answer, and hangs up if so.
