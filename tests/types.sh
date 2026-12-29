@@ -28,6 +28,8 @@ types_marks flow.omg "flow.omg garage.omg"
 types_marks right.omg right.omg
 types_marks operators.omg operators.omg
 types_marks copies.omg copies.omg
+types_marks shapes.omg shapes.omg
+types_marks late.omg late.omg
 "$OMG_NATIVE" --check tests/types/wrong.omg >/dev/null 2>&1
 assert_eq "a wrong type makes --check fail" 1 $?
 
