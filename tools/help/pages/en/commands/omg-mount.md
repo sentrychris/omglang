@@ -1,8 +1,9 @@
 # omg-mount
 
-Shows the files on a disk of Windows or Linux. They can only be read.
+Shows the files on a disk of Windows or Linux. Those of Windows can be changed, if you want that.
 
     admin omg-mount [OPTION]... DISK [DIRECTORY]
+    admin omg-mount --write DISK [DIRECTORY]
     omg-mount --look DISK
     omg-mount --list DISK [DIRECTORY]
     omg-mount --get DISK PATH FILE
@@ -15,6 +16,8 @@ It reads NTFS, ext4, ext3, ext2, btrfs, FAT and exFAT, also on LVM and on disks 
 LUKS have encrypted. For those it asks for the password or the recovery key, each time.
 In the desktop, [Files](../programs/files.md) does all this with sticks and disks by itself.
 
+- `--write`: files can be changed, on a disk with NTFS that is not encrypted. If its files are there
+  already, to be read, they change over, as soon as no program uses them
 - `--look`: only say what is on it, as JSON
 - `--list`: only show what is in a directory there
 - `--get`: copy one file from it
@@ -26,10 +29,18 @@ In the desktop, [Files](../programs/files.md) does all this with sticks and disk
 - `--talk`: for other programs that ask in a window
 - `--language CODE`: the language of what it says to such a program, such as `de`
 
-When Windows was only asleep, its latest changes are not on the disk yet. It says so.
+When Windows was only asleep, its latest changes are not on the disk yet. It says so, and then
+nothing can be changed there. Restart Windows once instead of shutting it down, or hold Shift while
+you click Shut down. A disk that was pulled out while something was written to it has to be checked by
+Windows first.
+
+**Writing is new.** Windows has checked many disks that were changed like this, but all of them were
+made for that. Have a copy of what is important. Before a disk is pulled out, `umount` has to have
+ended without an error.
 
 ## Examples
 
     admin omg-mount /dev/sda3
+    admin omg-mount --write /dev/sdb1
     admin omg-mount --list /dev/sda3 /Users
     admin omg-mount --get /dev/sda3 /Users/ada/letter.txt letter.txt

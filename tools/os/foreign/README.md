@@ -2,7 +2,7 @@
 
 In the desktop, a USB stick with files of Windows (NTFS) or Linux (ext4, ext3, ext2, btrfs) shows them by itself, in the file manager and in `/media`, to who is logged in and nobody else. "Eject" lets go of it, and logging out does, too. The disks of the computer itself are in the file manager as well, and ask for the password of somebody who may change the system. If Windows (BitLocker) or Linux (LUKS) has encrypted a disk, the desktop asks for its recovery key or password, each time, and does not store it. For all others, and without the desktop, there is a command:
 
-`omg-mount` shows the files on such a disk in a directory. They can only be read. It is an ordinary program: the kernel passes on what others ask of the files, and `omg-mount` answers.
+`omg-mount` shows the files on such a disk in a directory. They can only be read, but those of Windows can be changed when somebody asks for that ([below](#changing-files-of-windows)). It is an ordinary program: the kernel passes on what others ask of the files, and `omg-mount` answers.
 
 **It has never seen a real disk, nor all of the disk of a computer with Windows or Linux on it.** What it was tried with is [at the end](#what-it-was-tried-with).
 
@@ -17,6 +17,7 @@ $ ls /mnt/Users
 | ------- | ------------ |
 | `omg-mount DISK DIR` | Shows the files of a partition, like `/dev/sda3`, in a directory. Only for root. `umount DIR` or `umount /dev/sda3` ends it |
 | `omg-mount DISK` | The same in `/media`, under the name of the disk, on OMG OS. It says where |
+| `omg-mount --write DISK [DIR]` | Lets programs change the files, too, if that is possible. Otherwise it says why not. If they are there already to be read, they change over, once no program uses them |
 | `omg-mount --look DISK` | Says what is on it, as JSON: the kind, its name, its size, and what somebody should know about it |
 | `omg-mount --list DISK [DIR]` | Lists a directory without mounting anything |
 | `omg-mount --get DISK PATH FILE` | Copies one file from it |
@@ -59,6 +60,21 @@ A file whose contents it cannot get gives an error, never zeros or something wro
 
 Absolute links on a disk of Windows lead to the same disk, wherever it is mounted, and those to other drives lead nowhere. Large and small letters are different in names, as they are on Linux. Attributes, streams beside the contents, and who may read what on a disk of Windows are not shown. set-user-ID bits are left out.
 
+## Changing files of Windows
+
+In the file manager, "Allow changes..." in the menu of a stick or disk with NTFS does it, after a question, and `omg-mount --write` without the desktop. Why nobody gets it without asking is [decision 47](../../../docs/adr/0047-writing-to-disks-of-windows.md).
+
+**It is new. Windows found nothing wrong with the disks that were changed like this, but all of them were made for that. Nobody has tried it with a disk that somebody works with.**
+
+It works on disks with NTFS that are not encrypted. Files and directories can be made, written, made longer and shorter, renamed, moved and removed, get other times, and be marked so that nobody writes to them. A disk is only read when
+
+- Windows is asleep on it, or it was pulled out while something was written to it. Windows has to look at it first;
+- something on it is damaged, or it has a switch against writing.
+
+While something is being changed the disk is marked as "to be checked". That goes away one second after the last change, or after ten seconds with changes all the time, and at `umount`, which waits for it. So if the power fails, Windows checks the disk the next time that it sees it, and until then nothing can be changed here either.
+
+What cannot be done there: links, other owners and permissions (what is made gets those of its directory, as in Windows), names with any of `\ : * ? " < > |` or a dot or a space at the end, and changing files that Windows has encrypted by itself, packed with `compact /exe` or left in the cloud. Compressed files are written without compressing what is new. Large and small letters are different, but two names that differ only in them cannot be in one directory. When the list of all files (`$MFT`) is in very many pieces, the disk can be "full" for new files before it is.
+
 ## How it works
 
 | File | What it does |
@@ -68,6 +84,9 @@ Absolute links on a disk of Windows lead to the same disk, wherever it is mounte
 | [`ext4.omg`](ext4.omg), [`journal.omg`](journal.omg) | Reads ext4 and the older two, and their journal |
 | [`btrfs.omg`](btrfs.omg) | Reads btrfs |
 | [`ntfs.omg`](ntfs.omg), [`lznt1.omg`](lznt1.omg) | Reads NTFS, and what it compresses |
+| [`change.omg`](change.omg) | Answers the kernel for files that can be changed, and says when all has to be on the disk |
+| [`ntfs_write.omg`](ntfs_write.omg) | Changes NTFS. The rules that keep a disk whole are at its top |
+| [`ntfs_bits.omg`](ntfs_bits.omg), [`ntfs_tree.omg`](ntfs_tree.omg), [`ntfs_rights.omg`](ntfs_rights.omg) | Which clusters are free, the sorted names of directories, and who may do what with a new file |
 | [`fat.omg`](fat.omg) | Reads FAT and exFAT |
 | [`bitlocker.omg`](bitlocker.omg), [`luks.omg`](luks.omg), [`lvm.omg`](lvm.omg) | Make a disk out of what is inside of one |
 | [`open.omg`](open.omg) | Finds out what is on a disk, and what is in that, and asks for a key |
@@ -75,7 +94,7 @@ Absolute links on a disk of Windows lead to the same disk, wherever it is mounte
 
 Why it is a program and not a part of the kernel is [decision 30](../../../docs/adr/0030-filesystems-as-programs.md).
 
-A disk can have been made to do harm. So the part of `omg-mount` that looks at what is on it has no rights. It is a process of its own that runs as nobody, and has the disk, open for reading, `/dev/fuse`, and two pipes. The part that runs as root opens the disk but reads nothing of it. `--look`, `--list` and `--get` do the same when root starts them.
+A disk can have been made to do harm. So the part of `omg-mount` that looks at what is on it has no rights. It is a process of its own that runs as nobody, and has the disk, open for reading, `/dev/fuse`, and two pipes. With `--write` it has the disk open for writing as well, and nothing else: OMG OS lets it write only inside of this volume. The part that runs as root opens the disk but reads nothing of it. `--look`, `--list` and `--get` do the same when root starts them.
 
 What opens an encrypted disk goes from the terminal or the window through the part that runs as root to the one without rights, over a pipe. That one works out the key of the disk and has it in its memory until the disk is let go. It is written nowhere, and is in no argument, no log and nothing below `/proc`. Whoever guesses has to pay for each try what Windows or Linux wanted: about a second with BitLocker, and with LUKS as long as the disk says. Ubuntu wants 1 GiB of memory for each password. That takes about half a minute here, and 2 GiB.
 
@@ -99,6 +118,10 @@ Every error is a `panic` whose text begins with `damaged:`, `encrypted:`, `not s
 
 The part `foreign` of `tests/os-boot.sh` does it on OMG OS: eight of the disks have to show the same files, and so do three that are encrypted. One more is on a stick that is pulled out. `tests/os-sticks.sh` has some in the whole system with its desktop: on sticks beside others, and with BitLocker on a stick and on a disk of the computer. [`ufuse.omg`](../../../tests/fixtures/os/ufuse.omg) is a small filesystem with nothing behind it. It has to print the same on Linux and on OMG OS, and then hangs, dies, gives wrong answers and gives random ones. More of those, on OMG OS: `ufuse mad SEED ROUNDS`.
 
+What writes to NTFS is tested by [`ntfs_test.omg`](../../../tests/foreign/ntfs_test.omg): it makes random changes and compares all files with what they should be, then [`ntfs_check.omg`](../../../tests/foreign/ntfs_check.omg) looks at every record, index and cluster. Damaged disks are changed as well, which may only give errors. Through the kernel, random calls have to give the same as on an ordinary disk, on Linux and on OMG OS. On GitHub [`windows.ps1`](../../../tests/foreign/windows.ps1) does this on Windows, with disks that Windows has made: `chkdsk` has to find nothing, and Windows has to see the same files. By hand: `ntfs_test random IMAGE SEED COUNT`. What `chkdsk` has corrected is in `System Volume Information\Chkdsk` on the disk, in more words than on the screen.
+
+`tests/os-sticks.sh` changes a stick from the desktop and ejects it, changes a disk before somebody logs out, and once more right before the machine is switched off.
+
 ## What it was tried with
 
 By hand, beside the tests above. "The same" is every name, time and content.
@@ -112,8 +135,8 @@ None of these came from a computer that somebody works with.
 
 ## Not there yet
 
-- Writing. Windows and Linux both have programs to read other disks, so files can go the other way on a stick with exFAT.
-- BitLocker with a key that only the chip of the computer has (TPM), without a recovery key.
+- Writing to disks of Linux, and to NTFS in BitLocker, LUKS or LVM. Files can go the other way on a stick with exFAT.
+- BitLocker with a key that only the chip of the computer has (TPM), without a recovery key. The chip gives it only to the Windows that it was made for.
 - LUKS with other ciphers than AES, with a file for a key, or with its header on another disk. LVM with volumes on several disks, thin ones, snapshots and RAID.
 - btrfs with files spread over several disks (RAID0, 10, 5, 6). After a crash, what programs had saved in the last half minute (the tree that Linux calls the log) is missing, and it says so.
 - XFS, and APFS of Macs.
