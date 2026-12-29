@@ -40,10 +40,13 @@ import "gaps.omg" as gaps
 import "guides.omg" as guides
 import "layout.omg" as layout
 import "marks.omg" as marks
+import "minimap.omg" as minimap
 import "mouse.omg" as mouse
 import "options.omg" as settings
 import "paint.omg" as painting
+import "roll.omg" as roll
 import "row.omg" as rows
+import "sections.omg" as sections
 import "wrap.omg" as wrap
 import "../../lib/utf8.omg" as utf8
 
@@ -63,6 +66,7 @@ class Editor extends core.Widget {
     alloc focusable := true
     alloc plain_keys := true
     alloc clips := true
+    alloc covers := true
     alloc model := none
     alloc selections := [[0, 0, 0, 0]]
     alloc options := {}                # the settings that begin with "editor.", for the language of the model, without that beginning
@@ -130,6 +134,9 @@ class Editor extends core.Widget {
         self.zones := gaps.Zones(self)
         self.overlays := gaps.Overlays(self)
         self.bars := bars.Bars(self)
+        self.small := minimap.Small(self)
+        self.glide := roll.Glide(self)
+        self.sections := sections.Sections(self)
         self.read_options()
     }
 
@@ -185,6 +192,8 @@ class Editor extends core.Widget {
         self.spare := []
         self.widest := 0.0
         self.box := none
+        self.small.forget()
+        self.sections.stir(0)
         self.changed()
         if self.win != none and self.w > 0 { self.lay_out() }
         return none
@@ -217,6 +226,9 @@ class Editor extends core.Widget {
         }
         self.catching := 0
         self.bars.timer := 0
+        self.small.stop()
+        self.sections.stop()
+        self.glide.stop()
         self.pull := none
         return super.detach()
     }
@@ -245,6 +257,8 @@ class Editor extends core.Widget {
         self.zones.change([], self.zones.list)
         self.lines.reset(model == none ? 1 : model.line_count())
         self.marks.forget()
+        self.small.forget()
+        self.sections.list := []
         self.stop := none
         if model != none {
             alloc bag := event.Bag()
@@ -282,17 +296,22 @@ class Editor extends core.Widget {
             alloc rows := self.lines.row_count()
             self.break_marked()
             if self.lines.row_count() != rows { last := self.lines.n }
+            self.small.stir(first, last)
+            self.fit_small()
         }
         self.settle()
         if last >= first {
             self.damage_lines(first, last)
             if self.box != none { self.damage_real(self.real_x() + self.box.bar, self.y, self.box.bar_w, self.h) }
+            self.small.damage()
         }
         return none
     }
     alloc had_texts := false
     # Colours of lines first to last are known now; none: of all.
     proc tokens_changed(range) {
+        if self.sections.timer == 0 { self.sections.stir(1000) }
+        if range == none { self.small.forget() } else { self.small.stir(range[0], range[1]) }
         if range == none or self.box == none or self.lines.blocks != none { return self.damage() }
         alloc [first, last] := self.seen()
         if range[1] >= first and range[0] <= last { self.damage_lines(range[0], range[1]) }
@@ -323,12 +342,21 @@ class Editor extends core.Widget {
             self.break_rest()
         }
         if self.lines.n != self.model.line_count() { self.lines.reset(self.model.line_count()) }
+        self.fit_small()
         if self.box != none and self.digits != length("" + self.lines.n) { self.measure() }
         self.back_to(at)
+        alloc same_rows := was[3] == self.lines.row_count() and was[4] == self.lines.n
+        self.small.stir(list[length(list) - 1][0], same_rows ? list[0][0] + list[0][2] - 1 : self.lines.n)
+        self.sections.stir(250)
         # only what is another now is drawn again
-        alloc first := list[length(list) - 1][0]
-        if was != [self.top, self.left, self.wide, self.lines.row_count(), self.lines.n, self.box] { if was[0] == self.top and was[1] == self.left and was[5] == self.box { self.damage_lines(first, self.lines.n) } else { self.damage() } } else {
-            self.damage_lines(first, list[0][0] + list[0][2] - 1)
+        if was[0] != self.top or was[1] != self.left or was[5] != self.box { self.damage() } elif self.box != none {
+            alloc first := list[length(list) - 1][0]
+            alloc last := was[2:5] == [self.wide, self.lines.row_count(), self.lines.n] ? list[0][0] + list[0][2] - 1 : self.lines.n
+            # empty lines have the guides of what is around them
+            alloc [top_line, end_line] := self.seen()
+            loop first > top_line and self.guides().indent(first - 1) < 0 { first -= 1 }
+            loop last < end_line and self.guides().indent(last + 1) < 0 { last += 1 }
+            self.damage_lines(first, last)
         }
         self.set_selections([self.carried(s, e.changes) for s in self.selections], "model")
         self.on_layout.fire(self)
@@ -347,7 +375,7 @@ class Editor extends core.Widget {
             self.damage_real(self.real_x() + self.box.bar, self.y, self.box.bar_w, self.h)
         }
         if y1 <= 0 or y0 >= self.h { return none }
-        return self.damage_real(self.real_x() + self.box.left, self.y + y0, self.box.right - self.box.left, y1 - y0)
+        return self.damage_real(self.real_x() + self.box.left, self.y + y0, self.box.edge - self.box.left, y1 - y0)
     }
     proc carried(s, changes) {
         alloc a := [s[0], s[1]]
@@ -373,6 +401,7 @@ class Editor extends core.Widget {
         self.hang := self.next_hang
         self.next_hang := none
         if reason != "model" and (length(self.folds.list) > 0) { for s in list { if self.lines.is_hidden(s[2]) { self.folds.show(s[2]) } } }
+        self.reason := reason
         self.lit := true
         self.start_blinking()
         self.settle()
@@ -384,11 +413,44 @@ class Editor extends core.Widget {
     proc damage_selections(was: [[Int]]) {
         alloc list := self.selections
         if self.box == none or length(was) != length(list) { return self.damage() }
-        for i, s in list { if s[2] != was[i][2] or s[0] != was[i][0] { return self.damage() } }
-        # corners of the rows beside it can change
-        for s2 in list { self.damage_lines(util.most(0, s2[2] - 1), s2[2] + 1 < self.lines.n ? s2[2] + 1 : s2[2]) }
+        if self.box.mini != none and was != list {
+            alloc any := false
+            for l in [was, list] { for one in l { if one[0] != one[2] or one[1] != one[3] { any := true } } }
+            if any { self.small.damage() }
+        }
+        if was != list and (length(list) > 20 or type_of(self.options.lineNumbers) != 4 or self.options.lineNumbers not in ["on", "off"]) { return self.damage() }
+        # with the rows beside it, where corners can change
+        proc light(a, b) {
+            alloc [from, to] := a < b ? [a, b] : [b, a]
+            return self.damage_lines(util.most(0, from - 1), util.least(to + 1, self.lines.n - 1))
+        }
+        alloc moved := false
+        for i, s in list {
+            alloc w := was[i]
+            if s[2] != w[2] { moved := true }
+            if s[0] == w[0] and s[1] == w[1] and (s[0] != s[2] or w[0] != w[2]) { light(s[2], w[2]) } else {
+                light(s[0], s[2])
+                if w[0] != s[0] or w[2] != s[2] { light(w[0], w[2]) }
+            }
+            if s[2] != w[2] and (s[0] != s[2] or s[1] != s[3] or w[0] != w[2] or w[1] != w[3]) {
+                # the light of a line goes when something is selected, and comes back
+                light(s[0], s[0])
+                light(w[0], w[0])
+            }
+        }
+        if moved { self.damage_real(self.real_x() + self.box.bar, self.y, self.box.bar_w, self.h) }
+        return self.damage_guides()
+    }
+    # The guide of the block with the caret stands out.
+    proc damage_guides() {
+        if not self.options["guides.indentation"] or self.options["guides.highlightActiveIndentation"] == false { return none }
+        alloc [first, last] := self.seen()
+        alloc now := self.guides().active(util.between(self.caret()[0], 0, self.model.line_count() - 1), first, last)
+        alloc was := self.shown_block
+        if now != was { for r in [was, now] { if r[2] > 0 { self.damage_lines(r[0], r[1]) } } }
         return none
     }
+    alloc shown_block := [0, -1, 0]
     proc caret(): [Int] { return self.selections[0][2:] }
 
     # Change the text at several places and say where the selections are then (none: they move with the text).
@@ -443,6 +505,9 @@ class Editor extends core.Widget {
             alloc at := self.anchor()
             self.measure()
             self.back_to(at)
+            alloc w := self.waiting
+            self.waiting := none
+            if w != none { self.show_range(self.model.valid_range(w[0]), w[1]) }
             self.on_layout.fire(self)
         } else { self.settle() }
         return none
@@ -468,6 +533,11 @@ class Editor extends core.Widget {
             self.break_rest()
         }
         return none
+    }
+    # The small picture may be as high as the editor, and then its letters follow how many rows there are.
+    proc fit_small() {
+        if self.box == none or self.box.mini == none or self.options["minimap.size"] == "proportional" or self.box.rows == self.lines.row_count() { return none }
+        return self.measure()
     }
     alloc wrap_how := none
     proc breaks_of(i: Int) {
@@ -545,6 +615,7 @@ class Editor extends core.Widget {
             }
             if any {
                 self.lines_serial += 1
+                self.fit_small()
                 self.back_to(at)
                 self.damage()
             }
@@ -572,7 +643,10 @@ class Editor extends core.Widget {
         alloc was := self.top
         self.put_top(at)
         self.settle()
-        if self.top != was { self.on_scroll.fire(self) }
+        if self.top != was {
+            self.glide.shift(self.top - was)
+            self.on_scroll.fire(self)
+        }
         return none
     }
     proc keep_place(fn: Proc) {
@@ -599,7 +673,11 @@ class Editor extends core.Widget {
                 y := it.y + self.lines.row_h
             }
         }
-        self.wide := ceil(self.widest + (self.cols > 0 ? 0 : self.options.scrollBeyondLastColumn * self.face.adv + self.box.bar_w))
+        alloc wide := ceil(self.widest + (self.cols > 0 ? 0 : self.options.scrollBeyondLastColumn * self.face.adv + self.box.bar_w))
+        if wide != self.wide {
+            self.wide := wide
+            self.bars.damage()
+        }
         self.left := util.between(self.left, 0, util.most(0, self.wide - (self.box.right - self.box.text)))
         if length(self.zones.list) > 0 { self.zones.place() }
         if length(self.overlays.list) > 0 { self.overlays.place() }
@@ -620,6 +698,8 @@ class Editor extends core.Widget {
         return self.keep_place(proc() {
             self.lines.set_hidden(list)
             self.known_guides := none
+            self.small.forget()
+            self.fit_small()
             # carets do not stay where nobody sees them
             alloc out := []
             alloc any := false
@@ -840,6 +920,7 @@ class Editor extends core.Widget {
 
     proc clock(): Int { return self.win == none ? clock_ms() : self.win.now() }
     proc roll_to(at: Int) {
+        if not self.glide.at_work { self.glide.stop() }
         if self.box == none {
             self.top := util.most(0, at)
             return none
@@ -856,7 +937,7 @@ class Editor extends core.Widget {
         if self.left == was { return none }
         return self.rolled()
     }
-    proc scroll_by(y: Int) { return self.roll_to(self.top + y) }
+    proc scroll_by(y: Int) { return self.glide_to(self.glide.goal()[0] + y) }
     # All editors get larger or smaller letters.
     proc zoom_by(n: Int) {
         zoom.level := util.between(zoom.level + n, -5, 20)
@@ -865,6 +946,7 @@ class Editor extends core.Widget {
     proc rolled() {
         self.settle()
         self.bars.wake()
+        self.small.wake()
         self.damage()
         self.on_scroll.fire(self)
         return none
@@ -875,37 +957,39 @@ class Editor extends core.Widget {
         if y0 < self.top { self.roll_to(y0) }
         return none
     }
-    # Scroll so that a place can be seen: "near" (as little as it takes), "center", "top", or "center-if-far".
-    proc show_place(p: [Int], how: String) {
+    # Scroll so that a place can be seen: "near" (as little as it takes), "center", "center-if-far", "top", ... see roll.omg.
+    proc show_place(p: [Int], how: String) { return self.show_range([*p, *p], how) }
+    proc show_range(r: [Int], how: String) {
         if self.model == none { return none }
-        if self.lines.is_hidden(p[0]) { self.folds.show(p[0]) }
+        for line in [r[0], r[2]] { if self.lines.is_hidden(line) { self.folds.show(line) } }
         if self.box == none {
-            self.waiting := [p, how]
+            self.waiting := [r, how]
             return none
         }
-        if self.cols > 0 { self.know_line(p[0]) }
-        alloc h := self.lines.row_h
-        alloc s := self.content_spot(p)
-        alloc y := s[1]
-        alloc around := util.least(self.options.cursorSurroundingLines, util.most(0, (self.h // h - 1) // 2)) * h
-        alloc seen := y >= self.top and y + h <= self.top + self.h
-        if how == "center" or how == "center-if-far" and not seen { self.roll_to(y - (self.h - h) // 2) } elif how == "top" { self.roll_to(y) } else {
-            alloc bottom := self.wide > self.box.right - self.box.text ? self.box.flat_h : 0
-            self.roll_into(util.most(0, y - around), y + h + util.most(around, bottom))
-        }
-        # to the side
-        alloc room := self.box.right - self.box.text - self.box.bar_w
-        alloc x0 := util.most(0, floor(s[0]) - theme.px(30))
-        alloc x1 := ceil(s[0] + s[2]) + theme.px(self.options.revealHorizontalRightPadding)
-        if x1 > self.left + room {
-            self.widest := util.most(self.widest, s[0])
-            self.roll_x(x1 - room)
-        }
-        if x0 < self.left { self.roll_x(x0) }
-        return none
+        if self.cols > 0 { self.know_line(r[0]) }
+        return roll.reveal(self, [r], how, "", false, true)
     }
     alloc waiting := none
-    proc reveal_caret() { return self.show_place(self.caret(), "near") }
+    # What commands do at the end: all carets are to be seen, or the only one.
+    proc reveal_caret() {
+        if self.model == none { return none }
+        alloc list := self.selections
+        if length(list) == 1 or self.box == none {
+            alloc p := self.caret()
+            if self.box == none or self.lines.is_hidden(p[0]) { return self.show_place(p, "near") }
+            if self.cols > 0 { self.know_line(p[0]) }
+            return roll.reveal(self, [[*p, *p]], "near", self.reason, false, true)
+        }
+        return roll.reveal(self, [self.ordered(s) for s in list], "near", self.reason, true, true)
+    }
+    alloc reason := ""
+    # Scroll there, gently when the settings say so.
+    proc glide_to(top: Int) { return self.glide.go(top, self.glide.goal()[1]) }
+    # Something stands further right than all letters that were seen.
+    proc widen(x: Int) {
+        self.widest := util.most(self.widest, x - (self.cols > 0 ? 0 : self.options.scrollBeyondLastColumn * self.face.adv + self.box.bar_w)) * 1.0
+        return self.settle()
+    }
     proc spot() { return self.model == none ? [self.x, self.y, self.w, self.h] : self.spot_of(self.caret()) }
 
     # Where one was, to come back to after a restart.
@@ -926,7 +1010,10 @@ class Editor extends core.Widget {
         if self.stop_tokens == none and self.model.tokens != none { self.watch_tokens() }
         return painting.paint(self)
     }
-    proc sides_paint(x: Int) { return self.bars.paint(x) }
+    proc sides_paint(x: Int) {
+        self.small.paint(x)
+        return self.bars.paint(x)
+    }
     proc guides(): Dict {
         if self.known_guides == none {
             alloc off_side := false

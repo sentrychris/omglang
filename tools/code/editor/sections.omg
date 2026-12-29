@@ -1,0 +1,213 @@
+;;;omg
+
+# tools/code/editor/sections.omg
+#
+# The headings that the small picture of a text shows: comments like
+#
+#     // MARK: Reading           # MARK: - Writing          <!-- MARK: Footer -->
+#
+# with "-" for a line above it, and regions with a name (#region Helpers), where the language says how a region begins.
+
+import "std/str" as str
+import "../../browser/js/matcher.omg" as matcher
+import "../base/util.omg" as util
+import "../text/scan.omg" as scan
+
+alloc USUAL := "\\bMARK:\\s*(?<separator>-?)\\s*(?<label>.*)$"
+alloc MOST := 50 * 1024 * 1024         # no headings in texts that are longer
+
+class Sections {
+    alloc list := []                   # [{line, text, ruled}, ...] from top to bottom
+    alloc timer := 0
+    alloc old := true
+    proc init(editor) { self.editor := editor }
+
+    # Something has changed: look again a little later.
+    proc stir(ms: Int) {
+        alloc e := self.editor
+        self.old := true
+        if e.win == none { return none }
+        if self.timer != 0 { e.win.cancel(self.timer) }
+        self.timer := e.win.after(ms, proc() {
+            self.timer := 0
+            if self.old and e.model != none and e.box != none and e.box.mini != none { self.look() }
+        })
+        return none
+    }
+    proc stop() {
+        if self.timer != 0 and self.editor.win != none { self.editor.win.cancel(self.timer) }
+        self.timer := 0
+        return none
+    }
+    proc look() {
+        alloc e := self.editor
+        alloc o := e.options
+        self.old := false
+        alloc was := self.list
+        alloc config := has_key(e.services, "languages") ? e.services.languages.config(e.model.language) : {}
+        self.list := find(e.model, {
+            marks: o["minimap.showMarkSectionHeaders"] ? o["minimap.markSectionHeaderRegex"] : "",
+            region: o["minimap.showRegionSectionHeaders"] ? util.at(config, ["folding", "markers", "start"], none) : none,
+            comment: util.at(config, ["comments", "blockComment"], none)
+        })
+        if self.list != was { e.small.damage() }
+        return none
+    }
+}
+
+# how: {marks: the expression for marks, or "", region: that for the beginning of a region, or none, comment: ["/*", "*/"] or none}
+proc find(m, how: Dict): [Dict] {
+    if m.buffer.size > MOST { return [] }
+    alloc out := []
+    if how.region != none { regions(m, how.region, out) }
+    if how.marks != "" { marks(m, how.marks, how.comment, out) }
+    # in the order of the text
+    alloc sorted := []
+    for h in out {
+        alloc i := length(sorted)
+        loop i > 0 and sorted[i - 1].line > h.line { i -= 1 }
+        if i == length(sorted) { append(sorted, h) } else { sorted := [*sorted[:i], h, *sorted[i:]] }
+    }
+    return sorted
+}
+# Lines that have these letters: [line, ...]. Only letters of ASCII without a new line.
+proc lines_with(m, word: String): [Int] {
+    alloc w := to_bytes(string_bytes(word))
+    alloc n := length(w)
+    alloc b: Bytes := m.bytes()
+    alloc out := []
+    alloc at := 0
+    alloc end := length(b)
+    # the last letter is looked for, because that is a rare one in "MARK:"
+    loop true {
+        at := scan.next(b, w[n - 1], at, end)
+        if at < 0 { break }
+        if at >= n - 1 and b[at - n + 1] == w[0] and b[at - n + 1:at + 1] == w {
+            alloc line := m.place(at)[0]
+            append(out, line)
+            if line + 1 >= m.line_count() { break }
+            at := m.offset([line + 1, 0])
+        } else { at += 1 }
+    }
+    return out
+}
+proc compiled(source: String, flags: String): List? {
+    try { return matcher.compile(source, flags) } except { return none }
+    return none
+}
+proc matched(p: List, text: String): [Int]? {
+    try {
+        alloc r := matcher.search(p, text, 0, false)
+        return r == false ? none : r
+    } except { return none }
+    return none
+}
+proc in_comment(m, line: Int, column: Int): Bool {
+    alloc t := m.tokens
+    if t == none or not has_key(t, "kind_at") { return true }
+    return t.kind_at([line, column]) == "comment"
+}
+
+proc marks(m, source: String, comment, out: [Dict]) {
+    if str.trim(source) == "" { return none }
+    alloc usual := source == USUAL
+    alloc p := compiled(source, "")
+    if p == none { return none }
+    alloc names := groups_of(source)
+    alloc from := 0
+    alloc lines := usual ? lines_with(m, "MARK:") : none
+    for i in lines ?? 0..m.line_count() {
+        if m.line_length(i) > 5000 { continue }
+        alloc text := m.line_text(i)
+        alloc r := matched(p, text)
+        if r == none { continue }
+        proc part(name) {
+            alloc k := names[name] ?? 0
+            return k == 0 or k * 2 + 1 >= length(r) or r[k * 2] < 0 ? "" : text[r[k * 2]:r[k * 2 + 1]]
+        }
+        alloc label := part("label")
+        alloc ruled := part("separator")
+        if type_of(comment) == 5 and length(comment) == 2 {
+            alloc k2 := names["separator"] ?? names["label"] ?? 0
+            alloc start := k2 > 0 and r[k2 * 2] >= 0 ? r[k2 * 2] : r[1]
+            if is_open(text[:start], comment[0], comment[1]) {
+                alloc cut := without_end(label, ruled, comment[1])
+                label := cut[0]
+                ruled := cut[1]
+            }
+        }
+        if label == "" and ruled == "" or not in_comment(m, i, length(string_bytes(text[:r[0]]))) { continue }
+        append(out, {line: i, text: label, ruled: ruled != ""})
+    }
+    return none
+}
+# Which number the groups with a name have in an expression.
+proc groups_of(source: String): Dict {
+    alloc out := {}
+    alloc n := 0
+    alloc i := 0
+    alloc inside := false
+    loop i < length(source) {
+        alloc c := source[i]
+        if c == "\\" { i += 1 } elif c == "[" { inside := true } elif c == "]" { inside := false } elif c == "(" and not inside {
+            if source[i + 1:i + 2] != "?" { n += 1 } elif source[i + 2:i + 3] == "<" and source[i + 3:i + 4] not in ["=", "!"] {
+                n += 1
+                alloc end := i + 3
+                loop end < length(source) and source[end] != ">" { end += 1 }
+                out[source[i + 3:end]] := n
+            }
+        }
+        i += 1
+    }
+    return out
+}
+# Is a comment of the kind /* */ still open at the end of this?
+proc is_open(text: String, open: String, close: String): Bool {
+    alloc yes := false
+    alloc at := 0
+    loop true {
+        alloc i := str_find(text[at:], yes ? close : open)
+        if i < 0 { return yes }
+        at += i + length(yes ? close : open)
+        yes := not yes
+    }
+    return yes
+}
+proc ends_with(s: String, end: String): Bool { return length(s) >= length(end) and s[length(s) - length(end):] == end }
+proc trim_end(s: String): String {
+    alloc n := length(s)
+    loop n > 0 and s[n - 1] in " \t\r" { n -= 1 }
+    return s[:n]
+}
+# [label, ruled] without the end of the comment they are in.
+proc without_end(label: String, ruled: String, close: String): [String] {
+    alloc short := trim_end(label)
+    if ends_with(short, close) { return [trim_end(short[:length(short) - length(close)]), ruled] }
+    if length(short) < length(close) and ends_with(ruled + short, close) { return ["", str.trim((ruled + short)[:length(ruled + short) - length(close)])] }
+    return [label, ruled]
+}
+
+proc regions(m, source, out: [Dict]) {
+    alloc text := type_of(source) == 6 ? source["pattern"] ?? "" : source
+    if type_of(text) != 4 or text == "" { return none }
+    alloc p := compiled(text, type_of(source) == 6 and "i" in (source["flags"] ?? "") ? "i" : "")
+    if p == none { return none }
+    # nearly every language calls it by one of these words, and then only few lines have to be looked at
+    alloc lines := none
+    for word in ["region", "Region", "editor-fold"] { if str_find(text, word) >= 0 { lines := [*(lines ?? []), *lines_with(m, word)] } }
+    if lines == none and m.line_count() > 50000 { return none }
+    alloc group := groups_of(text)["label"] ?? 0
+    for i in lines ?? 0..m.line_count() {
+        if m.line_length(i) > 5000 { continue }
+        alloc line := m.line_text(i)
+        alloc r := matched(p, line)
+        if r == none { continue }
+        alloc label := group > 0 and r[group * 2] >= 0 ? line[r[group * 2]:r[group * 2 + 1]] : line[r[1]:]
+        label := str.trim(label)
+        alloc ruled := label[:1] == "-"
+        loop label[:1] == "-" { label := label[1:] }
+        loop length(label) > 0 and label[-1:] == "-" { label := label[:-1] }
+        if label != "" or ruled { append(out, {line: i, text: label, ruled: ruled}) }
+    }
+    return none
+}

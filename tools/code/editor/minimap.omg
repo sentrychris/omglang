@@ -1,0 +1,738 @@
+;;;omg
+
+# tools/code/editor/minimap.omg
+#
+# The small picture of the whole text at the side, as VS Code has it: letters one or two pixels wide in the colours of the text, what is selected and marked,
+# headings (sections.omg), and the part that the window shows, to be dragged. Where it is and how large its letters are is in box.omg.
+#
+# The lines are drawn in strips of 32 rows, which are kept: scrolling draws only what comes into sight. Where the picture is as high as the
+# editor ("fill" and "fit") it is one picture, drawn as large as its letters are and then brought to the size that it has on the screen.
+
+import "../../draw/canvas.omg" as canvas
+import "../../draw/font.omg" as letters
+import "../../lib/utf8.omg" as utf8
+import "../../ui/theme.omg" as theme
+import "../base/util.omg" as util
+import "../work/look.omg" as look
+import "marks.omg" as marks
+import "tiny.omg" as tiny
+
+alloc STRIP := 32
+alloc SIDE := 8                        # pixels left of the letters, for changes
+alloc LINGER := 500                    # ms that its slider stays after scrolling
+alloc FADE := 100                      # ms that this takes to go
+alloc HIDE := 500                      # and the picture itself, when it hides
+
+class Small {
+    alloc strips := {}                 # number -> {pic, a, b: the first and last row in it, as [line, sub]}
+    alloc spare := []
+    alloc whole := none                # {inner, pic, dirty}, see above
+    alloc made := 0                    # rows that were drawn, for tests
+    alloc held := none                 # while it is dragged: {y, top, look}
+    alloc over := false                # the pointer is over it, or over its slider
+    alloc on_thumb := false
+    alloc until := 0                   # its slider is seen until then
+    alloc last := none                 # what was seen the last time, see look()
+    alloc glow := 0.0                  # how much one sees of the slider, 0 to 1
+    alloc shade := 0.0                 # and of all of it, when it hides by itself
+    alloc timer := 0
+    alloc list := none                 # the marks that show here: [[range, colour, at the side], ...], the lowest first
+    alloc list_key := none
+    alloc late := 0
+    proc init(editor) { self.editor := editor }
+
+    proc box(): Dict? { return self.editor.box == none ? none : self.editor.box.mini }
+
+    # --- what is drawn ---
+
+    # All is another now.
+    proc forget() {
+        self.strips := {}
+        self.whole := none
+        self.last := none
+        return none
+    }
+    # Lines first to last look different; behind the end: all from there on.
+    proc stir(first: Int, last: Int) {
+        if self.box() == none { return none }
+        alloc open := last >= self.editor.lines.n
+        for k, s in self.strips { if s.b[0] >= first and (open or s.a[0] <= last) { s.a := [-1, 0] } }
+        if self.whole != none {
+            alloc d := self.whole.dirty
+            self.whole.dirty := d == none ? [first, last] : [util.least(d[0], first), util.most(d[1], last)]
+        }
+        return self.damage()
+    }
+    proc damage() {
+        alloc e := self.editor
+        alloc m := self.box()
+        if m == none or e.win == none { return none }
+        return e.damage_real(e.real_x() + m.x, e.y, m.w, e.h)
+    }
+
+    # Which rows are seen, and where the slider is: {first: the row at its top, pad: empty rows above, count: how many there are, y, h: of the
+    # slider, moves: is there one, ratio: pixels of the slider for one of the text, step: every how many rows one is shown, or 0}
+    proc look(): Dict {
+        alloc e := self.editor
+        alloc m := e.box.mini
+        alloc l := e.lines
+        alloc o := e.options
+        alloc rows := l.row_count()
+        alloc row_h := l.row_h
+        alloc h := e.h
+        alloc all := e.full_h()
+        alloc top := e.top
+        alloc tail := theme.px(o["padding.bottom"])
+        alloc pad := l.head // row_h
+        if m.fits {
+            alloc p := self.without_gaps(top, all)
+            top := p[0]
+            all := p[1]
+            alloc long := rows * row_h + l.head + tail + (o.scrollBeyondLastLine ? util.most(0, h - row_h - tail) : 0)
+            alloc high := util.most(1, h * h // long)
+            alloc room := util.most(0, h - high)
+            alloc ratio := all > h ? room / (all - h) : 0.0
+            alloc count := m.samples ? shown_rows(rows, h, l.head, tail, row_h, o.scrollBeyondLastLine) : rows
+            return {first: 0, pad: pad, count: util.least(count, m.h // m.row), y: floor(top * ratio + 0.5), h: high, moves: room > 0 and all > h, ratio: ratio, top: top, all: all, step: m.samples ? rows / count : 0.0}
+        }
+        # the row at the top; a gap there belongs to the row below it
+        alloc it := l.at(top)
+        alloc gaps := it.zone != none
+        if gaps { it := l.at(it.y + it.zone.px) }
+        alloc start := l.row_of(it.line) + it.sub
+        alloc end := l.at(top + h - 1)
+        gaps := gaps or end.zone != none or l.zones_before(end.line) != l.zones_before(it.line)
+        alloc last := l.row_of(end.line) + end.sub
+        alloc page := h / row_h
+        alloc high2 := floor((gaps and last < rows - 1 ? last - start + 1 : page) * m.row)
+        alloc below := util.most(tail // row_h, o.scrollBeyondLastLine ? page - 1 : 0)
+        alloc room2 := below > 0 ? (pad + rows + below - page - 1) * m.row : util.most(0, (pad + rows) * m.row - high2)
+        room2 := util.least(h - high2, room2)
+        alloc ratio2 := all > h ? room2 / (all - h) : 0.0
+        alloc fit := h // m.row
+        if fit >= pad + rows + below { return {first: 0, pad: pad, count: rows, y: floor(top * ratio2 + 0.5), h: high2, moves: room2 > 0 and all > h, ratio: ratio2, top: top, all: all, step: 0.0} }
+        alloc from := start > 0 ? start + 1 + pad : util.most(1, top / row_h)
+        alloc first := util.most(1, floor(from - top * ratio2 / m.row))
+        alloc empty := 0
+        if first < pad {
+            empty := pad - first + 1
+            first := 1
+        } else { first := util.most(1, first - pad) }
+        first -= 1
+        # part of a row at the top must not make it go the other way
+        alloc was := self.last
+        if was != none and was.all == all and was.rows == rows {
+            if was.top > top {
+                first := util.least(first, was.first)
+                empty := util.most(empty, was.pad)
+            } elif was.top < top {
+                first := util.most(first, was.first)
+                empty := util.least(empty, was.pad)
+            }
+        }
+        alloc part := util.between(top - it.y, 0, row_h) / row_h
+        alloc y := top >= l.head ? (start - first + empty + part) * m.row : top / l.head * (empty + part) * m.row
+        alloc out := {first: first, pad: empty, count: util.least(rows - first, fit - empty), y: floor(y + 0.5), h: high2, moves: true, ratio: ratio2, top: top, all: all, step: 0.0, rows: rows}
+        self.last := out
+        return out
+    }
+    # Where the text is scrolled to, and how high it is, as if there were no gaps in it.
+    proc without_gaps(top: Int, all: Int): [Int] {
+        alloc e := self.editor
+        alloc l := e.lines
+        alloc plain := l.row_count() * l.row_h + l.head
+        alloc real := l.height()
+        alloc high := all - real + plain
+        if high <= e.h or real == plain { return [top, all] }
+        alloc at := top
+        if top >= real { at := plain + top - real } elif top >= l.head {
+            alloc it := l.at(top)
+            alloc part := 0
+            if it.zone != none { it := l.at(it.y + it.zone.px) } else { part := util.between(top - it.y, 0, l.row_h) }
+            at := (l.row_of(it.line) + it.sub) * l.row_h + l.head + part
+        }
+        return [util.least(at, high - e.h), high]
+    }
+    # And back again.
+    proc with_gaps(at: Int, all: Int): Int {
+        alloc e := self.editor
+        alloc l := e.lines
+        alloc plain := l.row_count() * l.row_h + l.head
+        alloc real := l.height()
+        alloc high := all - real + plain
+        if high <= e.h or real == plain { return at }
+        alloc most := util.most(0, all - e.h)
+        if at >= high - e.h { return most }
+        if at < l.head { return util.most(0, at) }
+        if at >= plain { return util.least(most, real + at - plain) }
+        alloc row := util.between((at - l.head) // l.row_h, 0, l.row_count() - 1)
+        alloc p := l.line_at(row)
+        return util.least(most, l.top_of(p[0]) + p[1] * l.row_h + (at - l.head) % l.row_h)
+    }
+    # Which row the k-th one of the picture is.
+    proc row_shown(k: Int, v: Dict): Int {
+        if v.step == 0 { return k }
+        if k == 0 { return 0 }
+        alloc rows := self.editor.lines.row_count()
+        return k >= v.count - 1 ? rows - 1 : util.least(rows - 1, util.most(0, floor(k * v.step + v.step / 2 + 0.5) - 1))
+    }
+
+    # --- the lines ---
+
+    # What all of them need: see tiny.omg for the letters.
+    proc ink(): Dict {
+        alloc e := self.editor
+        alloc m := e.box.mini
+        alloc o := e.options
+        alloc bg := look.over(look.c["minimap.background"] ?? 0, look.c["editor.background"])
+        alloc light := look.now.type in ["light", "hcLight"]
+        alloc opacity := (look.c["minimap.foregroundOpacity"] ?? 0xFF000000) >> 24 & 255
+        alloc size := m.scale
+        alloc drawn := 2 * size
+        alloc base := (o["minimap.renderCharacters"] ? 2 : 3) * size
+        alloc shades := o["minimap.renderCharacters"] ? tiny.letters_for(size, light, opacity, o.fontFamily) : bytes_repeat(floor(0.5 * opacity * 256 / 255 + 0.5), 96 * 2 * size * size)
+        alloc tokens := e.model.tokens
+        return {bg: bg, shades: shades, size: size, high: m.row == 1 ? 1 : drawn, down: m.row > base ? (m.row - base) // 2 : 0, tab: e.tab_size(), color: look.c["editor.foreground"], tokens: tokens,
+            palette: tokens == none ? none : tokens.palette ?? none}
+    }
+    # The letters of a row into the pixels of a picture that is `wide` pixels wide, from pixel row y on.
+    proc draw_row(out: Bytes, wide: Int, y: Int, row: [Int], ink: Dict) {
+        alloc e := self.editor
+        alloc line := row[0]
+        alloc n := e.model.line_length(line)
+        if n == 0 { return none }
+        self.made += 1
+        alloc from := 0
+        alloc to := n
+        alloc at := [SIDE, 0]
+        if e.cols > 0 {
+            alloc how := e.lines.breaks(line)
+            if how != none {
+                if row[1] > 0 {
+                    from := how.at[row[1] - 1]
+                    at := [SIDE + how.indent * ink.size, how.indent]
+                }
+                if row[1] < length(how.at) { to := how.at[row[1]] }
+            }
+        }
+        # no more of it than there is room for
+        alloc most := (wide // ink.size + 1) * 4
+        if to - from > most { to := from + most }
+        alloc b: Bytes := n > 4000 ? e.model.buffer.part(line, 0, line, to) : e.model.line(line)
+        alloc toks := ink.tokens == none ? [] : ink.tokens.line(line)
+        alloc end := wide - ink.size
+        alloc i := from
+        alloc texts := e.marks.has_texts ? e.marks.texts[line] ?? none : none
+        if texts != none { for t in texts {
+            if t.at < i or t.at > to or t.at == from and row[1] > 0 { continue }
+            i := self.pieces(out, wide, y, b, i, t.at, toks, at, ink, end)
+            alloc own := to_bytes(string_bytes(t.how.text))
+            put(out, wide, y, own, 0, length(own), at, ink, marks.color_of(t.how.color ?? none, ink.color), end)
+        } }
+        self.pieces(out, wide, y, b, i, to, toks, at, ink, end)
+        return none
+    }
+    proc pieces(out, wide, y, b, i: Int, to: Int, toks: List, at: [Int], ink: Dict, end: Int): Int {
+        alloc k := 0
+        alloc n := length(toks)
+        loop k < n and i < to and at[0] <= end {
+            alloc stop := util.least(toks[k], to)
+            if stop > i {
+                put(out, wide, y, b, i, stop, at, ink, ink.palette == none ? ink.color : ink.palette[toks[k + 1]] ?? ink.color, end)
+                i := stop
+            }
+            k += 3
+        }
+        if i < to and at[0] <= end { put(out, wide, y, b, i, to, at, ink, ink.color, end) }
+        return to
+    }
+    # Rows a to b of the picture that begins with row `first`.
+    proc strip(k: Int, m: Dict, ink: Dict): Dict {
+        alloc l := self.editor.lines
+        alloc rows := l.row_count()
+        alloc a := l.line_at(k * STRIP)
+        alloc b := l.line_at(util.least(rows, (k + 1) * STRIP) - 1)
+        alloc s := self.strips[k] ?? none
+        if s != none and s.a == a and s.b == b { return s }
+        if s == none { s := length(self.spare) > 0 ? list_pop(self.spare) : {pic: canvas.make(m.w, STRIP * m.row), a: a, b: b} }
+        if s.pic.w != m.w or s.pic.h != STRIP * m.row { s.pic := canvas.make(m.w, STRIP * m.row) }
+        s.a := a
+        s.b := b
+        alloc before := canvas.target(s.pic)
+        canvas.clip(0, 0, m.w, STRIP * m.row)
+        canvas.fill(0, 0, m.w, STRIP * m.row, ink.bg)
+        canvas.target(before)
+        for i in 0..STRIP {
+            alloc row := k * STRIP + i
+            if row >= rows { break }
+            self.draw_row(s.pic.px, m.w, i * m.row + ink.down, l.line_at(row), ink)
+        }
+        self.strips[k] := s
+        return s
+    }
+    # The picture that is as high as the editor.
+    proc all_of_it(m: Dict, v: Dict, h: Int): Dict {
+        alloc l := self.editor.lines
+        alloc wide := floor(m.w * m.more + 0.5)
+        alloc key := [wide, m.w, m.h, h, m.row, m.scale, l.row_count(), v.pad]
+        alloc p := self.whole
+        if p == none or p.key != key {
+            p := {inner: canvas.make(wide, m.h), key: key, dirty: [0, l.n], pic: none}
+            if wide != m.w or m.h != h { p.pic := canvas.make(m.w, h) } else { p.pic := p.inner }
+            self.whole := p
+        }
+        if p.dirty == none { return p }
+        alloc [from, to] := p.dirty
+        p.dirty := none
+        alloc ink := self.ink()
+        # which rows of the picture have these lines
+        alloc a := 0
+        alloc b := v.count - 1
+        if from > 0 { a := self.first_with(l.row_of(util.least(from, l.n - 1)), v) }
+        if to < l.n { b := util.least(b, self.first_with(l.row_of(to) + l.rows_of(to), v)) }
+        alloc y0 := a == 0 ? 0 : (a + v.pad) * m.row
+        alloc y1 := b >= v.count - 1 ? m.h : (b + 1 + v.pad) * m.row
+        alloc before := canvas.target(p.inner)
+        canvas.clip(0, y0, wide, y1)
+        canvas.fill(0, y0, wide, y1 - y0, ink.bg)
+        canvas.target(before)
+        for k in a..=b { self.draw_row(p.inner.px, wide, (k + v.pad) * m.row + ink.down, l.line_at(self.row_shown(k, v)), ink) }
+        if wide != m.w or m.h != h {
+            alloc by := h / m.h
+            resize(p.inner, p.pic, util.most(0, floor(y0 * by) - 1), util.least(h, ceil(y1 * by) + 1))
+        }
+        return p
+    }
+    # The first row of the picture that shows this row, or one below it.
+    proc first_with(row: Int, v: Dict): Int {
+        if v.step == 0 { return util.least(row, v.count - 1) }
+        return util.between(floor(row / v.step) - 1, 0, v.count - 1)
+    }
+
+    # --- on the screen ---
+
+    proc paint(x: Int) {
+        alloc e := self.editor
+        alloc m := e.box.mini
+        if m == none { return none }
+        alloc left := x + m.x
+        alloc bg := look.over(look.c["minimap.background"] ?? 0, look.c["editor.background"])
+        alloc hides := e.options["minimap.autohide"]
+        alloc seen := hides == "none" ? 1.0 : self.shade
+        if seen == 0 { return canvas.fill(left, e.y, m.w, e.h, look.c["editor.background"]) }
+        alloc clip := canvas.get_clip()
+        if clip[2] <= left - theme.px(6) or clip[0] >= left + m.w { return none }
+        alloc v := self.look()
+        canvas.clip(util.most(clip[0], left), util.most(clip[1], e.y), util.least(clip[2], left + m.w), util.least(clip[3], e.y + e.h))
+        alloc size := m.row * 1.0          # of a row on the screen
+        if m.fits {
+            canvas.fill(left, e.y, m.w, e.h, bg)
+            canvas.paste(self.all_of_it(m, v, e.h).pic, left, e.y)
+            if not m.samples { size := m.row * e.h / m.h }
+        } else {
+            alloc ink := self.ink()
+            alloc rows := v.first + v.count
+            alloc keep := {}
+            if v.pad > 0 { canvas.fill(left, e.y, m.w, v.pad * m.row, bg) }
+            for k in v.first // STRIP..=(rows - 1) // STRIP {
+                alloc s := self.strip(k, m, ink)
+                keep[k] := s
+                canvas.paste(s.pic, left, e.y + (k * STRIP - v.first + v.pad) * m.row)
+            }
+            for k2, s2 in self.strips { if not has_key(keep, int(k2)) and length(self.spare) < 4 { append(self.spare, s2) } }
+            self.strips := keep
+            if v.pad > 0 and v.first % STRIP > 0 { canvas.fill(left, e.y, m.w, v.pad * m.row, bg) }
+            alloc end := (v.pad + v.count) * m.row
+            if end < e.h { canvas.fill(left, e.y + end, m.w, e.h - end, bg) }
+        }
+        self.paint_marks(left, m, v, size)
+        self.paint_sections(left, m, v, size, bg)
+        if v.moves {
+            alloc glow := e.options["minimap.showSlider"] == "always" or self.held != none ? 1.0 : self.glow
+            if glow > 0 {
+                alloc color := look.c[self.held != none ? "minimapSlider.activeBackground" : (self.on_thumb ? "minimapSlider.hoverBackground" : "minimapSlider.background")]
+                canvas.fill(left, e.y + v.y, m.w, v.h, look.faded(color, glow))
+            }
+        }
+        if seen < 1 { canvas.fill(left, e.y, m.w, e.h, look.faded(look.c["editor.background"], 1.0 - seen)) }
+        canvas.clip(clip[0], clip[1], clip[2], clip[3])
+        # the text goes on under it
+        if e.options["minimap.side"] == "right" and e.left + e.box.right - e.box.text < e.wide {
+            for i in 0..theme.px(6) { canvas.fill(left - 1 - i, e.y, 1, e.h, look.faded(0xFF000000, 0.05 * (1 - i / theme.px(6)) * seen)) }
+        }
+        return none
+    }
+    # The pixels where columns begin and end on a row: [from, to] of what a range has there.
+    proc piece(r: [Int], row: [Int], m: Dict): [Float]? {
+        alloc e := self.editor
+        alloc how := e.cols > 0 ? e.lines.breaks(row[0]) : none
+        alloc from := how == none or row[1] == 0 ? 0 : how.at[row[1] - 1]
+        alloc to := how == none or row[1] >= length(how.at) ? e.model.line_length(row[0]) : how.at[row[1]]
+        alloc a := r[0] == row[0] ? util.most(r[1], from) : from
+        alloc b := r[2] == row[0] ? util.least(r[3], to) : to
+        if a > b { return none }
+        alloc most := ceil(m.w / m.char) + 1
+        alloc start := how == none or row[1] == 0 ? 0 : how.indent
+        alloc bytes: Bytes := e.model.buffer.part(row[0], from, row[0], util.least(b, from + most * 4))
+        alloc x0 := columns(bytes, a - from, e.tab_size(), most) + start
+        alloc x1 := columns(bytes, b - from, e.tab_size(), most) + start
+        return [SIDE + x0 * m.char, SIDE + x1 * m.char]
+    }
+    proc row_in(p: [Int], v: Dict): Int {
+        alloc l := self.editor.lines
+        alloc row := l.row_of(util.least(p[0], l.n - 1))
+        if self.editor.cols > 0 and not l.is_hidden(p[0]) {
+            alloc how := l.breaks(p[0])
+            if how != none { for c in how.at { if c <= p[1] { row += 1 } } }
+        }
+        return v.step == 0 ? row - v.first : util.least(v.count - 1, floor(row / v.step))
+    }
+    proc known_marks(): List {
+        alloc e := self.editor
+        e.marks.know()
+        alloc key := [e.look_key, e.marks.serial, e.marks.moves]
+        if self.list_key == key { return self.list }
+        self.list_key := key
+        alloc by := {}
+        alloc heights := []
+        for m in e.marks.list {
+            alloc color := marks.color_of(m[1].minimap ?? none, 0)
+            if color == 0 { continue }
+            alloc z := m[1].z ?? 0
+            if not has_key(by, z) {
+                by[z] := []
+                alloc i := length(heights)
+                loop i > 0 and heights[i - 1] > z { i -= 1 }
+                heights := [*heights[:i], z, *heights[i:]]
+            }
+            append(by[z], [m[0], color, (m[1].minimap_at ?? "inline") == "gutter"])
+        }
+        self.list := []
+        for z2 in heights { self.list := length(self.list) == 0 ? by[z2] : [*self.list, *by[z2]] }
+        return self.list
+    }
+    proc paint_marks(left: Int, m: Dict, v: Dict, size: Float) {
+        alloc e := self.editor
+        alloc l := e.lines
+        alloc top := e.y + v.pad * size
+        alloc lit := {}                    # rows that have a light already: that of the selection counts before others
+        proc band(k, color) {
+            alloc y := floor(top + k * size)
+            return canvas.fill(left + SIDE, y, m.w - SIDE, util.most(1, floor(top + (k + 1) * size) - y), color)
+        }
+        # what is on the screen, as lines
+        alloc from := l.line_at(self.row_shown(v.first, v))[0]
+        alloc to := l.line_at(self.row_shown(v.first + v.count - 1, v))[0]
+        alloc found := []
+        alloc pick := look.c["minimap.selectionHighlight"] ?? 0
+        if pick != 0 {
+            for s in e.selections {
+                if s[0] == s[2] and s[1] == s[3] { continue }
+                alloc r := e.ordered(s)
+                if r[2] < from or r[0] > to { continue }
+                alloc a := util.most(0, self.row_in([r[0], r[1]], v))
+                alloc b := util.least(v.count - 1, self.row_in([r[2], r[3]], v))
+                for k in a..=b { lit[k] := true }
+                for k2 in a..b { band(k2, look.faded(pick, 0.5)) }
+                append(found, [r, pick, false, a, b])
+            }
+        }
+        alloc list := self.known_marks()
+        alloc n := length(found)
+        for d in list {
+            alloc r2 := d[0]
+            if r2[2] < from or r2[0] > to { continue }
+            append(found, [r2, d[1], d[2], util.most(0, self.row_in([r2[0], r2[1]], v)), util.least(v.count - 1, self.row_in([r2[2], r2[3]], v))])
+        }
+        alloc i := length(found) - 1
+        loop i >= n {
+            alloc f := found[i]
+            if not f[2] {
+                for k3 in f[3]..=f[4] { if not has_key(lit, k3) {
+                    lit[k3] := true
+                    band(k3, look.faded(f[1], 0.5))
+                } }
+            }
+            i -= 1
+        }
+        for f2 in found {
+            for k4 in f2[3]..=f2[4] {
+                alloc y := floor(top + k4 * size)
+                alloc high := util.most(1, floor(top + (k4 + 1) * size) - y)
+                if f2[2] {
+                    canvas.fill(left + 2, y, 2, high, f2[1])
+                    continue
+                }
+                alloc row := l.line_at(self.row_shown(v.first + k4, v))
+                alloc p := self.piece(f2[0], row, m)
+                if p == none or p[0] >= m.w { continue }
+                canvas.fill(left + floor(p[0]), y, util.least(m.w, ceil(p[1])) - floor(p[0]), high, f2[1])
+            }
+        }
+        return none
+    }
+    proc paint_sections(left: Int, m: Dict, v: Dict, size: Float, bg: Int) {
+        alloc e := self.editor
+        alloc list := e.sections.list
+        if length(list) == 0 { return none }
+        alloc o := e.options
+        alloc px := o["minimap.sectionHeaderFontSize"] * theme.now.scale
+        alloc gap := o["minimap.sectionHeaderLetterSpacing"]
+        alloc f := section_font(px)
+        alloc color := look.c["editor.foreground"]
+        alloc next := -100000.0
+        for s in list {
+            if s.line >= e.lines.n or e.lines.is_hidden(s.line) { continue }
+            alloc k := self.row_in([s.line, 0], v)
+            if k < 0 or k >= v.count { continue }
+            alloc y := e.y + (k + v.pad) * size
+            if s.text != "" {
+                y := util.most(y, next)
+                next := y + px * 1.5
+                canvas.fill(left, floor(y), m.w, floor(px * 1.5 + 0.5), look.faded(bg | 0xFF000000, 0.7))
+                alloc x := left + SIDE + 0.0
+                for cp in fitted(f, utf8.cps(s.text), gap, m.w - SIDE) {
+                    canvas.text(f, [cp], 0, 1, floor(x + 0.5), floor(y + px + 0.5), color)
+                    x += letters.advance(f, cp) + gap
+                }
+            }
+            if s.ruled { canvas.fill(left, floor(y + 2), m.w, 1, look.faded(color, 0.4)) }
+        }
+        return none
+    }
+
+    # --- coming and going ---
+
+    # The text was scrolled: the slider is seen for a while.
+    proc wake() {
+        if self.box() == none { return none }
+        self.until := self.editor.clock() + LINGER
+        self.glow := 1.0
+        if self.editor.options["minimap.autohide"] == "scroll" { self.shade := 1.0 }
+        return self.stir_light()
+    }
+    proc set_over(over: Bool, on_thumb: Bool) {
+        if over == self.over and on_thumb == self.on_thumb { return none }
+        self.over := over
+        self.on_thumb := on_thumb
+        self.damage()
+        return self.stir_light()
+    }
+    # Something may have to fade: step by step until it is as it should be.
+    proc stir_light() {
+        alloc e := self.editor
+        if self.timer != 0 or e.win == none { return none }
+        alloc wait := self.until - e.clock()
+        self.timer := e.win.after(wait > 0 and self.glow == 1 and self.shade in [0, 1] and not self.over ? wait + 1 : 16, proc() {
+            self.timer := 0
+            if e.win == none or self.box() == none { return none }
+            alloc fresh := e.clock() < self.until
+            alloc on := self.over or fresh or self.held != none
+            alloc hides := e.options["minimap.autohide"]
+            alloc shown := self.held != none or (hides == "scroll" ? fresh or self.over and self.shade > 0 : self.over)
+            alloc was := [self.glow, self.shade]
+            self.glow := util.between(self.glow + (on ? 16 : -16) / FADE, 0.0, 1.0)
+            self.shade := util.between(self.shade + (shown ? 16 : -16) / HIDE, 0.0, 1.0)
+            if was != [self.glow, self.shade] { self.damage() }
+            if was != [self.glow, self.shade] or fresh { self.stir_light() }
+            return none
+        })
+        return none
+    }
+    proc stop() {
+        if self.editor.win != none { for t in [self.timer, self.late] { if t != 0 { self.editor.win.cancel(t) } } }
+        self.timer := 0
+        self.late := 0
+        return none
+    }
+
+    # --- the mouse: y is counted from the top of the editor ---
+
+    proc at_thumb(y: Int): Bool {
+        alloc v := self.look()
+        return v.moves and y >= v.y and y < v.y + v.h
+    }
+    proc press(y: Int) {
+        alloc e := self.editor
+        alloc m := self.box()
+        alloc v := self.look()
+        if self.at_thumb(y) or m.fits {
+            self.held := {y: y, top: e.top, look: v}
+            if m.fits and not self.at_thumb(y) and v.moves {
+                # as if the slider were held in its middle
+                self.held.y := v.y + v.h // 2
+                self.drag(y)
+            }
+            return self.damage()
+        }
+        alloc row := util.between(y // m.row + v.first - v.pad, 0, e.lines.row_count() - 1)
+        alloc p := e.lines.line_at(row)
+        return e.glide_to(e.lines.top_of(p[0]) + p[1] * e.lines.row_h - (e.h - e.lines.row_h) // 2)
+    }
+    proc drag(y: Int) {
+        alloc e := self.editor
+        alloc d := self.held
+        if d == none { return none }
+        if y == d.y or d.look.ratio == 0 { return e.roll_to(d.top) }
+        alloc to := floor(d.look.top + (y - d.y) / d.look.ratio + 0.5)
+        return e.roll_to(self.box().fits ? self.with_gaps(to, e.full_h()) : to)
+    }
+    proc release() {
+        self.held := none
+        self.until := self.editor.clock()
+        self.damage()
+        return self.stir_light()
+    }
+}
+
+# How many rows a picture has that shows only some of them.
+proc shown_rows(rows, h, head, tail, row_h, beyond): Int {
+    alloc below := util.most(tail // row_h, beyond ? h / row_h - 1 : 0)
+    return util.most(1, floor(rows * h / (head // row_h + rows + below)))
+}
+
+# Letters b[i:to] in a colour. at: [the pixel where the next one goes, how many there were], for the next call.
+proc put(out: Bytes, wide: Int, y: Int, b: Bytes, i: Int, to: Int, at: [Int], ink: Dict, color: Int, end: Int) {
+    alloc shades: Bytes := ink.shades
+    alloc size: Int := ink.size
+    alloc high: Int := ink.high
+    alloc tab: Int := ink.tab
+    alloc bg: Int := ink.bg
+    alloc x := at[0]
+    alloc n := at[1]
+    alloc bg2 := bg & 0xFF00FF
+    alloc bg1 := bg >> 8 & 0xFF
+    alloc c2 := color & 0xFF00FF
+    alloc c1 := color >> 8 & 0xFF
+    alloc cell := size * size * 2
+    loop i < to {
+        alloc c := b[i]
+        i += 1
+        if c == 32 {
+            x += size
+            n += 1
+            continue
+        }
+        if c == 9 {
+            alloc by := tab - n % tab
+            n += by
+            x += by * size
+            continue
+        }
+        alloc times := 1
+        alloc k := c - 32
+        if c >= 0x80 {
+            # one of UTF-8: the number of the character, and how many places VS Code gives it
+            alloc more := c >= 0xF0 ? 3 : (c >= 0xE0 ? 2 : 1)
+            alloc cp := c & 0x3F >> more
+            loop more > 0 and i < to {
+                cp := cp << 6 | b[i] & 0x3F
+                i += 1
+                more -= 1
+            }
+            if cp >= 0x10000 { times := 2 } elif cp >= 0x2E80 and cp <= 0xD7AF or cp >= 0xF900 and cp <= 0xFAFF or cp >= 0xFF01 and cp <= 0xFF5E { times := 2 }
+            k := size <= 2 ? (cp - 32 + 96) % 96 : 95
+        } elif k < 0 { k := size <= 2 ? k + 96 : 95 }
+        n += 1
+        loop times > 0 {
+            if x > end {
+                at[0] := x
+                at[1] := n
+                return none
+            }
+            alloc s := k * cell
+            alloc d := (y * wide + x) * 4
+            for r in 0..high {
+                alloc q := d
+                for w in 0..size {
+                    alloc a := shades[s]
+                    s += 1
+                    if a != 0 {
+                        alloc rest := 256 - a
+                        alloc two := c2 * a + bg2 * rest >> 8
+                        out[q] := two & 255
+                        out[q + 1] := c1 * a + bg1 * rest >> 8
+                        out[q + 2] := two >> 16 & 255
+                    }
+                    q += 4
+                }
+                d += wide * 4
+            }
+            x += size
+            times -= 1
+        }
+    }
+    at[0] := x
+    at[1] := n
+    return none
+}
+# How many places there are before byte `to`, but no more than `most`.
+proc columns(b: Bytes, to: Int, tab: Int, most: Int): Int {
+    alloc n := 0
+    alloc i := 0
+    alloc end := to < length(b) ? to : length(b)
+    loop i < end and n < most {
+        alloc c := b[i]
+        i += 1
+        if c == 9 { n += tab - n % tab } elif c < 0x80 { n += 1 } elif c >= 0xC0 {
+            alloc cp := c >= 0xF0 ? 0x10000 : (c >= 0xE0 and i + 1 < length(b) ? (c & 15) << 12 | (b[i] & 63) << 6 | b[i + 1] & 63 : 0x80)
+            n += cp >= 0x10000 or cp >= 0x2E80 and cp <= 0xD7AF or cp >= 0xF900 and cp <= 0xFAFF or cp >= 0xFF01 and cp <= 0xFF5E ? 2 : 1
+        }
+    }
+    return n
+}
+
+# Rows y0 to y1 of a picture `to` from one that is a little larger or smaller: each pixel from the four that lie around its middle.
+proc resize(from: Dict, to: Dict, y0: Int, y1: Int) {
+    alloc a: Bytes := from.px
+    alloc b: Bytes := to.px
+    alloc [w, h] := [to.w, to.h]
+    alloc [sw, sh] := [from.w, from.h]
+    # for each column: which two, and how much of the second, in parts of 256
+    alloc xs := []
+    alloc parts := []
+    for x in 0..w {
+        alloc p := (x + 0.5) * sw / w - 0.5
+        alloc i := util.between(floor(p), 0, sw - 1)
+        append(xs, i * 4)
+        append(parts, i + 1 < sw ? util.between(floor((p - i) * 256 + 0.5), 0, 256) : 0)
+    }
+    for y in y0..y1 {
+        alloc q := (y + 0.5) * sh / h - 0.5
+        alloc j := util.between(floor(q), 0, sh - 1)
+        alloc v := j + 1 < sh ? util.between(floor((q - j) * 256 + 0.5), 0, 256) : 0
+        alloc one := j * sw * 4
+        alloc two := v > 0 ? one + sw * 4 : one
+        alloc d := y * w * 4
+        for x2 in 0..w {
+            alloc s := xs[x2]
+            alloc u := parts[x2]
+            alloc r := u > 0 ? 4 : 0
+            for k in 0..3 {
+                alloc up := a[one + s + k] * (256 - u) + a[one + s + r + k] * u
+                alloc down := a[two + s + k] * (256 - u) + a[two + s + r + k] * u
+                b[d + k] := up * (256 - v) + down * v >> 16
+            }
+            d += 4
+        }
+    }
+    return none
+}
+
+alloc section_fonts := {}
+proc section_font(px: Int | Float): Dict {
+    if not has_key(section_fonts, px) { section_fonts[px] := letters.sized(theme.font("body").face, px, false, false) }
+    return section_fonts[px]
+}
+# A heading that is too long loses its middle, as in VS Code.
+proc fitted(f: Dict, cps: [Int], gap: Int | Float, room: Int): [Int] {
+    alloc w := 0.0
+    for cp in cps { w += letters.advance(f, cp) + gap }
+    alloc dots := letters.advance(f, 0x2026) + gap
+    if w <= room or w <= dots { return cps }
+    alloc most := floor((room - dots) / (w / length(cps))) - 1
+    if most < 1 { return [0x2026] }
+    alloc half := ceil(most / 2)
+    loop half > 0 and cps[half - 1] in [32, 9] { half -= 1 }
+    return [*cps[:half], 0x2026, *cps[length(cps) - (most - half):]]
+}
