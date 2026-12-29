@@ -32,7 +32,7 @@ A version is X.Y.Z, as for [packages](0011-packages.md).
 | Part | Promise |
 | ---- | ------- |
 | The language | What [the specification](../spec/README.md) says |
-| Builtins, and the names of `std/` | Names, the order of parameters, default values, what comes back, and the kinds of errors that the documentation names |
+| Builtins, and the names of `std/` | Names, the order of parameters, from 1.0 on their names too ([86](README.md)), default values, what comes back, and the kinds of errors that the documentation names |
 | The command `omg` | Its options, and that it ends with 0 or not. What it prints for people is not promised; `omg --version` has the number |
 | The style of `omg --fmt` ([104](README.md)) | A file that is in it stays in it with every Z. A new Y may change the style, and the changelog says so |
 | Files | What `value_to_bytes` writes can be read by every later version, and so can `omg.toml` and `omg.lock` |
@@ -59,7 +59,8 @@ Nothing is promised about these. Whoever uses them has to look at each new versi
 2. **Nothing changes its meaning without a word.** A line may stop to compile, or raise where it did
    not. It may not go on and do something else. Where the meaning of a form has to change, there is a
    version in between in which it is an error. Only for how a value is shown there can be none: that changes once,
-   before 1.0 and in one version ([80](0080-operators-for-classes.md), [103](0103-texts-in-lists-are-in-quotes.md)).
+   before 1.0 and in one version ([80](0080-operators-for-classes.md), [103](0103-texts-in-lists-are-in-quotes.md),
+   [115](0115-none-is-shown-as-none.md)).
 3. **What goes away is outdated first.** It keeps working, is marked with what to write in its
    place, and `omg --check` names each line that uses it. Before 1.0 it goes away with the next Y at
    the earliest, and what `std/` has marked goes away only with 1.0, all at once. From 1.0 on it stays
