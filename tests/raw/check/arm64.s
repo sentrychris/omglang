@@ -122,3 +122,128 @@ sync:
   b.lo 1b
   dsb ish
   isb
+# From here on what CASES in arm64.omg ask for, in the same order.
+# Two loads side by side.
+  ldp x8, x2, [x7, #16]
+  ldp x8, x2, [x7, #16]
+  ldr x7, [x7, #16]
+  ldr x2, [x7, #24]
+  ldp x7, x2, [x7, #16]
+  ldr x8, [x7, #16]
+  ldr x8, [x7, #24]
+  ldr x8, [x7, #16]
+  ldr x2, [x7, #32]
+  ldr x8, [x7, #16]
+  ldr x2, [x19, #24]
+  ldr x8, [x7, #16]
+  ldr x2, [x7, #24]
+  ldp x8, x2, [x7, #504]
+  ldr x8, [x7, #512]
+  ldr x2, [x7, #520]
+  ldp x8, x2, [x7, #16]
+  ldr x19, [x7, #32]
+  stp x7, x2, [x7, #16]
+  str x7, [x7, #16]
+  ldr x2, [x7, #24]
+# The loads of a register that was only moved.
+  ldr x7, [x19, #8]
+  mov x7, x19
+  ldr x2, [x7, #8]
+# Comparisons and jumps.
+  cbz x8, 1f
+1: cbnz x7, 1f
+1: cmp x7, #0
+  b.lt 1f
+1: cmp x7, #1
+  b.eq 1f
+1: tst x8, x7
+  b.eq 1f
+1: cmp x7, #0
+  mov x8, x7
+  b.eq 1f
+1: cbz x7, .
+  cmp x7, #0
+  b.lt .
+# A result goes where it is wanted.
+  lsl x19, x8, #3
+  adds x19, x8, x7
+  ldp x19, x2, [x7, #8]
+  adds x8, x8, x7
+  str x8, [x29]
+  mov x19, x8
+  adds x8, x8, x7
+  mov x19, x8
+  mov x19, x7
+# Variables far down.
+  ldur x8, [x29, #-256]
+  sub x14, x29, #4096
+  ldr x2, [x14, #3832]
+  str x7, [x14]
+  sub x14, x29, #8192
+  ldr x7, [x14, #4088]
+  sub x14, x29, #4096
+  ldr x7, [x14]
+  sub x14, x29, #4096
+  str x8, [x14, #3584]
+  blr x8
+  sub x14, x29, #4096
+  str x8, [x14, #3584]
+  sub x14, x29, #4096
+  str x8, [x14, #3584]
+# The place of an item.
+  add x16, x7, x8, lsl #4
+  ldr x2, [x16, #8]
+  ldr x19, [x16, #24]
+  add x16, x7, x8, lsl #4
+  ldr x2, [x16, #8]
+  adds x8, x8, #1
+  add x16, x7, x8, lsl #4
+  ldr x2, [x16, #8]
+  add x16, x7, x8, lsl #4
+  ldr x7, [x16, #8]
+  add x16, x7, x8, lsl #4
+  ldr x2, [x16, #8]
+  add x16, x7, x8, lsl #4
+  ldr x2, [x16, #8]
+  blr x19
+  add x16, x7, x8, lsl #4
+  ldr x2, [x16, #8]
+  add x16, x7, x8, lsl #4
+  ldr x2, [x16, #8]
+  svc #0
+  mov x8, x0
+  add x16, x7, x8, lsl #4
+  ldr x2, [x16, #8]
+  add x16, x20, x8, lsl #4
+  ldr x2, [x16, #8]
+  str x2, [x20, #-8]!
+  add x16, x20, x8, lsl #4
+  ldr x2, [x16, #8]
+# Two words that are pushed.
+  ldp x15, x17, [x7]
+  stp x15, x17, [x20, #-16]!
+  ldr x17, [x7, #16]
+  str x17, [x20, #-8]!
+  ldp x15, x17, [x20, #16]
+  stp x15, x17, [x20, #-16]!
+  str x8, [x20, #-8]!
+  ldr x17, [x20]
+  str x17, [x20, #-8]!
+  ldr x17, [x7, #8]
+  str x17, [x20, #-8]!
+  ldr x17, [x20]
+  str x17, [x20, #-8]!
+# Global data.
+  ldr x8, [x28, #32760]
+  str x8, [x28]
+  ldr x17, [x28, #64]
+  adds x17, x17, #1
+  str x17, [x28, #64]
+  add x8, x28, #4095
+# The upper bits of these addresses are put in when the program is linked.
+  .inst 0x90000010
+  ldr x8, [x16]
+  .inst 0x90000010
+  ldr x8, [x16]
+  .inst 0x90000008
+  add x8, x8, #0
