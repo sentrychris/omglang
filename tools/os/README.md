@@ -223,6 +223,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/cores.omg`](kernel/cores.omg) | More than one processor core: starts the others, waits for the kernel lock, and passes work and the clock from one core to another ([Processor Cores](#processor-cores)) |
 | [`tools/os/kernel/random.omg`](kernel/random.omg) | Random numbers nobody can predict, for what a network must not be able to guess: `RDRAND` where the CPU has it and the timing of interrupts, stretched with ChaCha20 (no outside review) |
 | [`tools/os/kernel/msi.omg`](kernel/msi.omg) | Interrupts that PCI devices send as messages (MSI, MSI-X), and waiting for them: a task that waits for a disk sleeps, and the driver goes on by looking when they get lost |
+| [`tools/os/kernel/irqs.omg`](kernel/irqs.omg) | How often each device has interrupted which processor core: `/proc/interrupts` and the line `intr` of `/proc/stat` |
 | [`tools/os/kernel/ahci.omg`](kernel/ahci.omg) | SATA disks behind AHCI controllers: every port of every controller, DMA with 28-bit and 48-bit sector numbers, retries, and recovery when a disk stops answering |
 | [`tools/os/kernel/hda.omg`](kernel/hda.omg) | HD Audio, the sound of PCs made after 2004: 48,000 Hz 16-bit stereo to every analog output of the first codec that has one, for the kernel's own notes and for a program. Fed from the timer tick, so it needs no interrupt. Tested in QEMU, and its way through a codec against the published descriptions of about 1,000 real ones, but never on real hardware. Left out: HDMI and digital outputs, recording, more than two channels, muting the loudspeakers when headphones are plugged in, and what only one maker's laptops need |
 | [`tools/os/kernel/pcm.omg`](kernel/pcm.omg) | What all sound cards have in common: which there are, and for each a ring of samples between a program and the hardware |
@@ -265,6 +266,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/crypt.omg`](kernel/crypt.omg) | Encrypted partitions as disks, `/dev/crypt`, and the system that waits for its password |
 | [`tools/os/kernel/aes.omg`](kernel/aes.omg) | AES-256-XTS, with the processor's instructions or without them |
 | [`tools/os/kernel/blockdev.omg`](kernel/blockdev.omg) | Disks and partitions as files (`/dev/sda`, `/dev/nvme0n1p2`), and what `/proc/partitions` and `/sys/block` say about them |
+| [`tools/os/kernel/blocktree.omg`](kernel/blocktree.omg) | Disks and partitions in `/sys/block`, `/sys/class/block` and `/sys/dev/block`, as `lsblk` reads them |
 | [`tools/os/kernel/e1000.omg`](kernel/e1000.omg) | Intel gigabit Ethernet driver: 82540EM, 82545EM, 82544GC, 82574L and the ones in Intel's chipsets, interrupt driven, 128 receive and 256 send buffers |
 | [`tools/os/kernel/igb.omg`](kernel/igb.omg) | The same for Intel's cards with several queues: 82576, I210, I350 and others |
 | [`tools/os/kernel/realtek.omg`](kernel/realtek.omg) | Realtek's: RTL8139C+, RTL8169, RTL8168 and others |
@@ -317,6 +319,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/timers.omg`](kernel/timers.omg) | Timers that a program can wait for like for a file (`timerfd`), and those that send it a signal (`timer_create`) |
 | [`tools/os/kernel/limits.omg`](kernel/limits.omg) | What a program may use at most (`setrlimit`), and the table of its open files |
 | [`tools/os/kernel/cputime.omg`](kernel/cputime.omg) | How long programs have used the processor, to the cycle: `getrusage`, `times`, the clocks for it, and the timers of `setitimer` that go by it |
+| [`tools/os/kernel/usage.omg`](kernel/usage.omg) | What programs have used besides time: page faults, memory at most, bytes read and written, turns; for `getrusage`, `wait4`, `/proc/N/io` and `status` |
 | [`tools/os/kernel/users.omg`](kernel/users.omg) | Users and groups: who a program runs as, what the permissions of a file allow it, and the system calls about both |
 | [`tools/os/kernel/signal.omg`](kernel/signal.omg) | Signals: sending them, holding them back, and what each does |
 | [`tools/os/kernel/handlers.omg`](kernel/handlers.omg) | Handlers for signals: the way into one and back, a stack of its own for it, faults that become signals, and alarms |
@@ -341,6 +344,9 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/efi.omg`](kernel/efi.omg) | The variables of a UEFI firmware as files in `/sys/firmware/efi/efivars`: calling the firmware from a running kernel, and what may be written there |
 | [`tools/os/kernel/procfs.omg`](kernel/procfs.omg) | The files in `/proc`, and the counting of processor time and load for them |
 | [`tools/os/kernel/procfd.omg`](kernel/procfd.omg) | The open files and the memory of a program in `/proc/N/fd` and `/proc/N/maps`, and `/dev/fd`, `/dev/stdin` and so on |
+| [`tools/os/kernel/progfs.omg`](kernel/progfs.omg) | More about a program: how its files were opened (`/proc/N/fdinfo`), and how much of each area of its memory is there (`smaps`, `smaps_rollup`) |
+| [`tools/os/kernel/machine.omg`](kernel/machine.omg) | Files in `/proc` about the machine: `diskstats`, `vmstat`, `locks`, `filesystems`, `devices`, `swaps`, `modules` |
+| [`tools/os/kernel/cputree.omg`](kernel/cputree.omg) | How the processor is made, in `/sys/devices/system`: which cores are threads of one, caches and who shares them, the memory as one node |
 | [`tools/os/kernel/nettab.omg`](kernel/nettab.omg) | Those of them that tell about the network: open sockets, routes, neighbours, addresses |
 | [`tools/os/kernel/counters.omg`](kernel/counters.omg) | And about what has happened there how often, for `netstat -s`, `nstat` and `ss -s` |
 | [`tools/os/kernel/sysctl.omg`](kernel/sysctl.omg) | The settings of the network that root can change in `/proc/sys/net` |
