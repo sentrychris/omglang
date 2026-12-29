@@ -875,11 +875,21 @@ proc unwind(i) {
 # The iterator in register r is left before its end.
 proc close_iterator(r, asynchronous) {
     if asynchronous {
-        emit3(OP_ACLOSE, r, 0)
-        emit1(OP_AWAIT)
-        return emit1(OP_POP)
+        return leave_iterator(r, 0)
     }
     return emit3(OP_ITERCLOSE, r, 0)
+}
+
+# Asks an asynchronous iterator to end, and waits for it when it had to be
+# asked: one that has ended by itself takes no time.
+proc leave_iterator(r, why) {
+    emit3(OP_ACLOSE, r, why)
+    alloc waits := jump(OP_DEFAULT)
+    alloc past := jump(OP_JMP)
+    patch(waits)
+    emit1(OP_AWAIT)
+    emit1(OP_POP)
+    return patch(past)
 }
 
 # What happens to the iterator in register r when an error comes: the error
@@ -891,11 +901,12 @@ proc iterator_broken(r, asynchronous) {
         emit2(OP_SETR, kept)
         emit1(OP_POP)
         alloc wrong := jump(OP_TRY)
-        emit3(OP_ACLOSE, r, 1)
-        emit1(OP_AWAIT)
+        leave_iterator(r, 1)
         emit1(OP_ENDTRY)
+        alloc past := jump(OP_JMP)
         patch(wrong)
         emit1(OP_POP)
+        patch(past)
         emit2(OP_GETR, kept)
     } else {
         emit3(OP_ITERCLOSE, r, 1)
@@ -1324,7 +1335,7 @@ proc assign_expr(n) {
         } else {
             expr(n[3])
             emit1(OP_DUP)
-            store_to(t, false)
+            store_to(t, false, false)
         }
         return true
     }
@@ -1419,10 +1430,44 @@ proc assign_expr(n) {
     return true
 }
 
+# Is this part of a pattern a property, perhaps with a value for when there is none?
+proc has_place(t) {
+    return t[0] == N_ASSIGN ? has_place(t[2]) : t[0] == N_MEMBER or t[0] == N_INDEX
+}
+
+# A pattern looks which object, and which property of it, a value is for before
+# it fetches the value. Gives the registers that hold them for store_to(), or
+# false for a name or a pattern.
+proc place_of(t) {
+    if not has_place(t) {
+        return false
+    }
+    if t[0] == N_ASSIGN {
+        return place_of(t[2])
+    }
+    if of_super(t) {
+        super_key(t)
+    } else {
+        expr(t[1])
+    }
+    alloc held := new_reg()
+    emit2(OP_SETR, held)
+    emit1(OP_POP)
+    if t[0] == N_MEMBER or of_super(t) {
+        return [held]
+    }
+    expr(t[2])
+    alloc key := new_reg()
+    emit2(OP_SETR, key)
+    emit1(OP_POP)
+    return [held, key]
+}
+
 # Give the top of the stack to a target (a name, a property, or a
 # pattern that takes it apart), and drop it. With `declaring`, names
-# are made in the innermost scope if they are not there yet.
-proc store_to(t, declaring) {
+# are made in the innermost scope if they are not there yet. `place` is what
+# place_of() gave for this target, or false.
+proc store_to(t, declaring, place) {
     alloc k := t[0]
     if k == N_ID {
         if declaring {
@@ -1439,18 +1484,31 @@ proc store_to(t, declaring) {
         store(t[1])
         emit1(OP_POP)
     } elif of_super(t) {
-        super_key(t)
+        if place == false {
+            super_key(t)
+        } else {
+            emit2(OP_GETR, place[0])
+        }
         emit1(OP_SWAP)
         emit1(OP_SETSUPEREL)
         emit1(OP_POP)
     } elif k == N_MEMBER {
-        expr(t[1])
+        if place == false {
+            expr(t[1])
+        } else {
+            emit2(OP_GETR, place[0])
+        }
         emit1(OP_SWAP)
         set_member(t[2])
         emit1(OP_POP)
     } elif k == N_INDEX {
-        expr(t[1])
-        expr(t[2])
+        if place == false {
+            expr(t[1])
+            expr(t[2])
+        } else {
+            emit2(OP_GETR, place[0])
+            emit2(OP_GETR, place[1])
+        }
         emit1(OP_ROT3)
         emit1(OP_SETEL)
         emit1(OP_POP)
@@ -1462,7 +1520,7 @@ proc store_to(t, declaring) {
             expr(t[3])
         }
         patch(j)
-        store_to(t[2], declaring)
+        store_to(t[2], declaring, place)
     } elif k == N_ARR {
         alloc r := new_reg()
         emit1(OP_GETITER)
@@ -1475,11 +1533,13 @@ proc store_to(t, declaring) {
                 emit2(OP_ITERVAL, r)
                 emit1(OP_POP)
             } elif el[0] == N_SPREAD {
+                alloc to := place_of(el[1])
                 emit2(OP_ITERREST, r)
-                store_to(el[1], declaring)
+                store_to(el[1], declaring, to)
             } else {
+                alloc to := place_of(el)
                 emit2(OP_ITERVAL, r)
-                store_to(el, declaring)
+                store_to(el, declaring, to)
             }
         }
         emit3(OP_ITERCLOSE, r, 0)
@@ -1488,21 +1548,37 @@ proc store_to(t, declaring) {
         iterator_broken(r, false)
         patch(past)
     } elif k == N_OBJ {
+        # What the rest leaves out: names, and the registers with keys that are
+        # worked out.
         alloc seen := []
+        alloc worked := []
+        alloc has_rest := length(t[1]) > 0 and t[1][length(t[1]) - 1][0] == 3
         for p in t[1] {
             if p[0] == 3 {
-                emit2(OP_OBJREST, kany(seen))
-                store_to(p[2], declaring)
+                alloc to := place_of(p[2])
+                emit2(OP_OBJREST, kany([seen, worked]))
+                store_to(p[2], declaring, to)
             } else {
+                alloc to := false
                 emit1(OP_DUP)
                 if p[3] {
                     expr(p[1])
+                    if has_rest or has_place(p[2]) {
+                        emit1(OP_TOKEY)
+                    }
+                    if has_rest {
+                        alloc kr := new_reg()
+                        emit2(OP_SETR, kr)
+                        append(worked, kr)
+                    }
+                    to := place_of(p[2])
                     emit1(OP_GETEL)
                 } else {
+                    to := place_of(p[2])
                     emit2(OP_GETP, kstr(p[1]))
                     append(seen, p[1])
                 }
-                store_to(p[2], declaring)
+                store_to(p[2], declaring, to)
             }
         }
         emit1(OP_POP)
@@ -1777,8 +1853,27 @@ proc expr(n) {
         }
         if op == "delete" {
             alloc t := n[2]
-            if t[0] == N_OPTCHAIN {
+            if t[0] == N_OPTCHAIN and (t[1][0] == N_MEMBER or t[1][0] == N_INDEX) {
+                # delete a?.b: true when there is no a
+                alloc old := OPTS
+                OPTS := []
                 t := t[1]
+                expr(t[1])
+                if t[3] {
+                    opt_jump(OP_OPTJ)
+                }
+                if t[0] == N_MEMBER {
+                    emit2(OP_DELP, kstr(t[2]))
+                } else {
+                    expr(t[2])
+                    emit1(OP_DELEL)
+                }
+                alloc past := jump(OP_JMP)
+                patch_all(OPTS)
+                OPTS := old
+                emit1(OP_POP)
+                emit1(OP_TRUE)
+                return patch(past)
             }
             if t[0] == N_MEMBER {
                 expr(t[1])
@@ -2064,7 +2159,7 @@ proc block(stmts, has_fn, param) {
         if param == false {
             emit1(OP_POP)
         } else {
-            store_to(param, false)
+            store_to(param, false, false)
         }
     }
     hoist_functions(stmts)
@@ -2102,7 +2197,7 @@ proc var_statement(s) {
                 settled(names, false)
             }
             FIRST := kind != "var"
-            store_to(t, false)
+            store_to(t, false, false)
             FIRST := false
             if kind == "const" {
                 settled(names, true)
@@ -2270,7 +2365,7 @@ proc for_each(s, labels, is_of) {
             declare_in(nm, si)
         }
     }
-    store_to(target, false)
+    store_to(target, false, false)
     if kind == "const" {
         settled(pattern_names(target, []), true)
     }
@@ -2639,13 +2734,13 @@ proc function(n, name) {
         alloc p3 := params[i]
         if p3[0] != N_ID {
             emit2(OP_GETR, i)
-            store_to(p3, true)
+            store_to(p3, true, false)
         }
         i := i + 1
     }
     if rest != false {
         emit2(OP_REST, np)
-        store_to(rest, true)
+        store_to(rest, true, false)
         flags := flags | 512
     }
     alloc names := SC[si][0]
