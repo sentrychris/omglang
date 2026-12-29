@@ -955,12 +955,18 @@ try {
     emit e
 } except e: ConfigError | IndexError | Unheard {
     emit e
+} except e: FileError | FileError.NotFond | NetEror.Refused | Data | Dta {
+    emit e
 }
+if false { raise("Data.Lost", "x") }
 EOF
 chk_kinds_out=$("$OMG_NATIVE" --check "$TMPDIR_TEST/chk-kinds.omg" 2>&1 | tr -d '\r') && true
 assert_eq "--check names kinds of errors that are misspelt, and no others" \
     "line 8: nothing raises 'KeyEror': did you mean 'KeyError'?
-line 8: nothing raises 'ConfigEror': did you mean 'ConfigError'?" \
+line 8: nothing raises 'ConfigEror': did you mean 'ConfigError'?
+line 12: nothing raises 'FileError.NotFond': did you mean 'FileError.NotFound'?
+line 12: nothing raises 'NetEror.Refused': did you mean 'NetError.Refused'?
+line 12: nothing raises 'Dta': did you mean 'Data'?" \
     "$(printf '%s\n' "$chk_kinds_out" | sed 's/^File "[^"]*", //')"
 assert_exit_code "--check fails because of them" 1 \
     "$OMG_NATIVE" --check "$TMPDIR_TEST/chk-kinds.omg"
