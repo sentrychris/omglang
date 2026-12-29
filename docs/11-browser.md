@@ -1930,8 +1930,9 @@ Chromium's answer beside them.
 - **In JavaScript**: no `Intl.DateTimeFormat`, no resizable or shared
   `ArrayBuffer`, no `Atomics`. `toLocaleString()` of a date takes no notice of the language. An array has no holes, a string counts characters and not UTF-16
   units (so `.` in a regular expression without the flag `u` is a whole emoji),
-  and dates are in UTC. A proxy of a function traps calls and
-  `new` only. `eval` runs its text at the top level and does not see
+  and dates are in UTC. A proxy
+  believes what its traps say, also where the standard has it look whether that can be. Items of an
+  array are always writable, unless the whole array is frozen. `eval` runs its text at the top level and does not see
   the variables of the function that calls it. An error is known by its line, not by its column.
   Setting `arguments[0]` does not change the parameter. Many programs that
   the standard calls wrong are run all the same.
