@@ -27,6 +27,7 @@
 #   leave     out of the desktop, with a window that does not close
 #   silent    a program that does not answer: waiting, and ending it
 #   trouble   a disk that fills up, a battery that runs down, and no memory left
+#   damage    disks that the kernel has found damage on
 #   light     how bright the screen is, and that it is dark when nobody is there
 #   phones    a camera and phones on USB
 #   print     pictures of the screen and of a window with the key Print
@@ -76,6 +77,10 @@ ds_run() {
         echo old > "$at/trouble/var/log/crash/2026-12-26-105959-$(id -u)-old.23.txt"
         gzip -dc tests/crash/stopped.core.gz > "$at/core"
         ds_app logs Logs "Read the report" "$DS/bin/do.sh $at logs %f" ""
+    fi
+    if [ "$1" = damage ]; then
+        ds_app terminal Terminal "Types commands" "$DS/bin/do.sh $at terminal" ""
+        echo "Categories=System;TerminalEmulator;" >> "$at/data/applications/terminal.desktop"
     fi
     printf '#!/bin/sh\necho $$ > "%s/pid"\nexec "%s/bin/omg-shell" --outline "%s/said"\n' "$at" "$DS" "$at" > "$at/session"
     chmod +x "$at/session"
@@ -179,7 +184,7 @@ else
     assert_eq "every program has an entry and a picture" "all of them" \
         "$("$OMG_NATIVE" tests/desktop-shell/entries.omg "$DS/icons" 2>&1)"
 
-    for name in launcher bar messages settings follow volume light watched wireless songs keyboards typing language keys crash reports leave silent trouble phones print memory; do ds_run $name & done
+    for name in launcher bar messages settings follow volume light watched wireless songs keyboards typing language keys crash reports leave silent trouble damage phones print memory; do ds_run $name & done
     wait
     ds_check launcher "the launcher finds programs and starts them"
     ds_check bar "the bar shows windows, and its menus and the logo key work"
@@ -202,6 +207,7 @@ else
     ds_check leave "logging out asks about a window that does not close"
     ds_check silent "a program that does not answer can be ended"
     ds_check trouble "a disk that is nearly full, a battery that is nearly empty, and no memory left"
+    ds_check damage "a disk that should be checked, or that takes nothing any more"
     ds_check phones "a phone that is plugged in is offered to be looked into"
     ds_check print "the key Print saves pictures of the screen and of a window"
     # 40 windows were 160 KB, before what is made for each was given back

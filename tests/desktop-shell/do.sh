@@ -54,6 +54,15 @@ case $2 in
         [ -n "$rss" ] && echo "$3 $rss" >> "$DIR/memory" ;;
     # bytes in all and free, files in all and free
     disk) echo "$3 $4 $5 $6" > "$DIR/trouble/disks.new" && mv "$DIR/trouble/disks.new" "$DIR/trouble/disks" ;;
+    # what the kernel says of disks that are not whole: three words for each
+    omgfs)
+        shift 2
+        printf '%s %s %s\n' "$@" > "$DIR/trouble/omgfs.new"
+        mv "$DIR/trouble/omgfs.new" "$DIR/trouble/omgfs" ;;
+    # may the user check a disk?
+    admin) if [ "$3" = yes ]; then : > "$DIR/trouble/omgfs.admin"; else rm "$DIR/trouble/omgfs.admin"; fi ;;
+    # the terminal of the damage script: what it was told to run
+    terminal) shift 2; echo "$*" > "$DIR/terminal" ;;
     # KiB in all and free
     meminfo) printf 'MemTotal: %s kB\nMemFree: 5 kB\nMemAvailable: %s kB\n' "$3" "$4" > "$DIR/trouble/meminfo.new" && mv "$DIR/trouble/meminfo.new" "$DIR/trouble/meminfo" ;;
     # starve PROGRAM [PID KB]: the kernel ends it, as nothing is left
