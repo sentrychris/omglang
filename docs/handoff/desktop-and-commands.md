@@ -239,6 +239,26 @@ console disk. It does not exercise account creation.
 - Left: checking of spelling, drawings and charts, cropping in the window. All
   pictures of a long document stay in memory as pixels once they were seen (`paint.pixels`).
 
+**Spreadsheet** (`tools/sheet`, `tools/apps/sheets`, [decision 54](../adr/0054-a-spreadsheet.md))
+- A wrong number in a table is the worst fault, because nobody notices it. A function that is new or changed needs lines
+  in `tests/sheet/formulas.txt` with the answers of LibreOffice, or of mathematics in `chances.py`. Where Excel says
+  something else than LibreOffice, Excel counts, and `ours.txt` says why.
+- Whatever changes a cell goes through `Work.step` of `book.omg`. `book_test --random` finds what does not: after each
+  step everything is undone and has to be as it was.
+- `lost` is a promise to the user, as in the word processor. `strange.omg` has the sentences.
+- A cell is empty (`none`), or has a Float, a String, a Bool or an error, never an Int: `1 == 1.0`, but two trees
+  of formulas with them are not the same.
+- Rows and columns of a dict are texts once they are keys (`{3: x}` gives `"3"` back): `grid.numbers_in`.
+- Looks for whole rows and columns are looks of those, not of a million cells (`change_look`). Anything that goes over all
+  cells of an area has to end where the sheet has something in it (`extent`).
+- After a change to a reader or writer, run `files_test --random` and `--damage` with many more books, and a few hundred
+  books of LibreOffice's tests through both ([how](../../tests/sheet/README.md#other-peoples-files)).
+- Tests never open a dialog for files: a random user in Arabic once wrote beside its folder, because the test knew
+  that dialog by its English name. `Desk.pick` stands in for it.
+- No file of it was opened in Excel. Whoever has Excel should do that first.
+- Left: looks that depend on values, rules for what can be typed, charts, pictures, pivot tables, `LET` and
+  `LAMBDA`, looks when copying between windows.
+
 ## What comes next
 
 Most useful first. None of it is begun unless it says so.

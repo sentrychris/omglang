@@ -129,6 +129,7 @@ and a page shows what can be read of it.
 | `rules.omg` | how a field wants numbers and days to be shown and typed, and which sums it is made of: read from the scripts that the usual programs write, without running them |
 | `marks.omg`, `changes.omg` | notes: writing, changing and removing them; the steps of all that is changed, pages too |
 | `bind.omg` | a new document out of pages of one or several others |
+| `whole.omg` | a new document written from nothing, with fonts of every kind that `tools/draw` reads: for programs that save what they show as PDF |
 | `signing.omg`, `signed.omg` | putting a signature into a document; whether one is right, and what was changed after it |
 
 `cmap_data.omg` (Adobe's maps for Chinese, Japanese and Korean),
