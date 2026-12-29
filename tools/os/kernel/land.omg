@@ -1,0 +1,687 @@
+# tools/os/kernel/land.omg
+#
+# Programs that shut themselves in (raw-mode x86-64), with Linux's calls for that (Landlock):
+# before a program looks at something that a stranger has made, it says which files and which
+# ports of TCP it will still need, and whoever takes it over gets to no others. No right is
+# needed for it, and there is no way back.
+#
+# landlock_create_ruleset says what the rules are about, for example reading files and
+# making directories: that is allowed from then on only where a rule says so. A rule
+# (landlock_add_rule) allows it for a file, or a directory and all that is in it, or for a port.
+# What the rules are not about stays as it is. landlock_restrict_self puts the thread that calls
+# it under the rules, and with it all that it starts later.
+#
+# Rules add up: a thread can put itself under more of them, and each set has to allow
+# something. A set that somebody is under does not change any more, whatever happens to the
+# descriptor that it came from.
+#
+# What is asked is how a file was reached: a rule for one directory says nothing about another
+# name of the same file elsewhere. So the way up begins at the directory in which the name was
+# found. What was open before stays open, and with it all that can be done by a descriptor,
+# except that a file that was opened under rules is not cut off if they do not allow it.
+#
+# Something that moves from one directory to another (LAND_REFER) must not come to where more
+# can be done with it than before, or the rules could be got round by moving files about.
+#
+# On Linux 6.8 this is version 4, and so it is here. Not there: ioctl for devices (5), signals
+# and sockets with abstract names (6), and saying what was refused (7).
+
+alloc LAND_RUN         := 1               # what can be allowed: execve,
+alloc LAND_WRITE       := 2               # opening a file to write to it,
+alloc LAND_READ        := 4               # or to read,
+alloc LAND_LIST        := 8               # opening a directory,
+alloc LAND_NO_DIR      := 0x10            # removing a directory,
+alloc LAND_NO_FILE     := 0x20            # or something else,
+alloc LAND_NEW_CHAR    := 0x40            # and making something new
+alloc LAND_NEW_DIR     := 0x80
+alloc LAND_NEW_FILE    := 0x100
+alloc LAND_NEW_SOCKET  := 0x200
+alloc LAND_NEW_PIPE    := 0x400
+alloc LAND_NEW_BLOCK   := 0x800
+alloc LAND_NEW_LINK    := 0x1000
+alloc LAND_REFER       := 0x2000          # another directory for something
+alloc LAND_CUT         := 0x4000          # truncate
+alloc LAND_FILES       := 0x7FFF
+alloc LAND_FILE        := LAND_RUN | LAND_WRITE | LAND_READ | LAND_CUT     # those that a file can have
+
+alloc LAND_BIND        := 1               # and for ports
+alloc LAND_CONNECT     := 2
+alloc LAND_PORTS       := 3
+
+alloc LAND_VERSION     := 4
+# Mistakes that Linux had and has repaired, by their numbers from 1, which are not here either:
+# sockets of other kinds taken for TCP (1), directories that are outside of what is mounted (3),
+# what overlayfs leaves behind for a removed file (4), and sets that are not about files, which
+# were in the way of moving some (5).
+alloc LAND_REPAIRED    := 0x1D
+alloc LAND_DEEPEST     := 16              # sets that one thread can be under
+alloc LAND_MOST        := 16384           # rules in one set
+alloc LAND_PORT        := 1 << 60         # what a rule is about: this and a port, or a node
+
+alloc Land := __layout({
+    before: "Land",                       # the set that the thread was under already, or 0
+    users: 8,                             # threads, newer sets and descriptors that have it
+    files: 8,                             # what it is about
+    ports: 8,
+    rules: 8,                             # LandRules in the order of `what`
+    count: 8,
+    room: 8,
+    made: "LandMade",                     # and those for what is on no disk
+    next: "Land", last: "Land"            # all there are: land_all
+})
+alloc LandRule := __layout({ what: 8, may: 8 })
+alloc LandMade := __layout({
+    next: "LandMade",
+    may: 8,
+    born: 8,                              # P_BORN of the program, if it is one's in /proc
+    len: 8                                # of its path, which is behind this
+})
+
+alloc land_all         := 0               # changed with interrupts off; to look through it: land_after
+
+# === Sets of Rules ==========================================================
+
+proc land_new(files, ports) {
+    alloc l := Land(kcalloc(__sizeof(Land)))
+    if l == 0 { return 0 }
+    l.users := 1
+    l.files := files
+    l.ports := ports
+    alloc flags := hal_irq_save()
+    l.next := land_all
+    if land_all != 0 { __poke64(land_all + Land.last, l) }
+    land_all := l
+    hal_irq_restore(flags)
+    return l
+}
+
+proc land_keep(l) {
+    if l != 0 {
+        l := Land(l)
+        alloc flags := hal_irq_save()
+        l.users += 1
+        hal_irq_restore(flags)
+    }
+    return l
+}
+
+proc land_drop(l) {
+    loop l != 0 {
+        l := Land(l)
+        alloc flags := hal_irq_save()
+        l.users -= 1
+        alloc last := l.users == 0
+        if last {
+            if l.next != 0 { __poke64(l.next + Land.last, l.last) }
+            if l.last != 0 { __poke64(l.last + Land.next, l.next) } else { land_all := l.next }
+        }
+        hal_irq_restore(flags)
+        if last == 0 { return 0 }
+        alloc m := LandMade(l.made)
+        loop m != 0 {
+            alloc after := m.next
+            kfree(m)
+            m := LandMade(after)
+        }
+        kfree(l.rules)
+        alloc before := l.before
+        kfree(l)
+        l := before
+    }
+    return 0
+}
+
+# The set after `l` of all there are, or the first one if `l` is 0. It stays until it is handed
+# over here again, though whoever is under it may end meanwhile.
+proc land_after(l) {
+    alloc flags := hal_irq_save()
+    alloc next := Land(l == 0 ? land_all : Land(l).next)
+    if next != 0 { next.users += 1 }
+    hal_irq_restore(flags)
+    land_drop(l)
+    return next
+}
+
+# The place of the rule about `what`, or where it would have to be. With the filesystem's lock,
+# if the set can still change.
+proc land_place(l, what) {
+    l := Land(l)
+    alloc from := 0
+    alloc to := l.count
+    loop from < to {
+        alloc mid := (from + to) >> 1
+        if LandRule(l.rules)[mid].what < what { from := mid + 1 } else { to := mid }
+    }
+    return from
+}
+
+# What the rule about it allows, if there is one.
+proc land_says(l, what) {
+    l := Land(l)
+    alloc i := land_place(l, what)
+    if i == l.count { return 0 }
+    alloc r := LandRule(l.rules)[i]
+    return r.what == what ? r.may : 0
+}
+
+# Allow `may` for it, besides what is allowed already. Returns 0 or an error.
+proc land_allow(l, what, may) {
+    l := Land(l)
+    alloc i := land_place(l, what)
+    if i < l.count {
+        alloc r := LandRule(l.rules)[i]
+        if r.what == what {
+            r.may := r.may | may
+            return 0
+        }
+    }
+    if l.count == LAND_MOST { return 0 - E2BIG }
+    if l.count == l.room {
+        alloc room := max2(l.room * 2, 8)
+        alloc more := kmalloc(room * __sizeof(LandRule))
+        if more == 0 { return 0 - ENOMEM }
+        __memcpy(more, l.rules, l.count * __sizeof(LandRule))
+        kfree(l.rules)
+        l.rules := more
+        l.room := room
+    }
+    alloc k := l.count
+    loop k > i {
+        alloc to := LandRule(l.rules)[k]
+        to.what := LandRule(l.rules)[k - 1].what
+        to.may := LandRule(l.rules)[k - 1].may
+        k -= 1
+    }
+    alloc new := LandRule(l.rules)[i]
+    new.what := what
+    new.may := may
+    l.count += 1
+    return 0
+}
+
+# Which program it is (P_BORN) whose directory in /proc the first `n` bytes of a path are in:
+# another one can have its number later. 0 for other paths.
+proc land_born(path, n) {
+    if n < 7 or cstr_starts_omg(path, "/proc/") == 0 { return 0 }
+    alloc pid := pid_parse(path + 6)
+    if pid <= 0 { return 0 }
+    alloc flags := hal_irq_save()
+    alloc q := proc_find(pid)
+    alloc born := q == 0 ? -1 : __peek64(__peek64(q + P_LEAD) + P_BORN)
+    hal_irq_restore(flags)
+    return born
+}
+
+proc land_made_find(l, path, n) {
+    alloc m := LandMade(Land(l).made)
+    loop m != 0 {
+        if m.len == n {
+            if __memcmp(m + __sizeof(LandMade), path, n) == 0 and m.born == land_born(path, n) { return m }
+        }
+        m := LandMade(m.next)
+    }
+    return 0
+}
+
+proc land_allow_made(l, path, may) {
+    l := Land(l)
+    alloc n := list_trim(path, cstr_len(path))
+    alloc m := LandMade(land_made_find(l, path, n))
+    if m != 0 {
+        m.may := m.may | may
+        return 0
+    }
+    alloc many := 0
+    m := LandMade(l.made)
+    loop m != 0 {
+        many += 1
+        m := LandMade(m.next)
+    }
+    if many >= LAND_MOST >> 4 { return 0 - E2BIG }
+    m := LandMade(kmalloc(__sizeof(LandMade) + n + 1))
+    if m == 0 { return 0 - ENOMEM }
+    m.may := may
+    m.born := land_born(path, n)
+    m.len := n
+    __memcpy(m + __sizeof(LandMade), path, n)
+    __poke8(m + __sizeof(LandMade) + n, 0)
+    m.next := l.made
+    l.made := m
+    return 0
+}
+
+# One more set with the same rules, for a thread that is under `before` already. Or 0.
+proc land_copy(l, before) {
+    l := Land(l)
+    alloc c := Land(land_new(l.files, l.ports))
+    if c == 0 { return 0 }
+    if l.count > 0 {
+        c.rules := kmalloc(l.count * __sizeof(LandRule))
+        if c.rules == 0 {
+            land_drop(c)
+            return 0
+        }
+        __memcpy(c.rules, l.rules, l.count * __sizeof(LandRule))
+        c.count := l.count
+        c.room := l.count
+    }
+    alloc m := LandMade(l.made)
+    loop m != 0 {
+        alloc size := __sizeof(LandMade) + m.len + 1
+        alloc k := LandMade(kmalloc(size))
+        if k == 0 {
+            land_drop(c)
+            return 0
+        }
+        __memcpy(k, m, size)
+        k.next := c.made
+        c.made := k
+        m := LandMade(m.next)
+    }
+    c.before := land_keep(before)
+    return c
+}
+
+# === What Goes Away =========================================================
+
+# Volume k is no more. Its number, and so those of its files, can be another one's later.
+proc land_volume(k) {
+    fs_enter()
+    alloc l := Land(land_after(0))
+    loop l != 0 {
+        alloc i := land_place(l, k << NODE_SHIFT)
+        loop i < l.count {
+            alloc r := LandRule(l.rules)[i]
+            if r.what >> NODE_SHIFT != k { break }
+            r.may := 0
+            i += 1
+        }
+        l := Land(land_after(l))
+    }
+    return fs_leave()
+}
+
+# FAT and disks that programs look after forget files that nobody uses, and give them other
+# numbers when they come back. The next one after `idx` on that volume that a rule is about,
+# or 0. With the filesystem's lock.
+proc land_next_on(k, idx) {
+    alloc best := 0
+    alloc l := Land(land_after(0))
+    loop l != 0 {
+        alloc i := land_place(l, (k << NODE_SHIFT) + idx + 1)
+        if i < l.count {
+            alloc what := LandRule(l.rules)[i].what
+            if what >> NODE_SHIFT == k and (best == 0 or (what & NODE_MASK) < best) { best := what & NODE_MASK }
+        }
+        l := Land(land_after(l))
+    }
+    return best
+}
+
+proc land_is_about(node) {
+    return land_all != 0 and land_next_on(node >> NODE_SHIFT, (node & NODE_MASK) - 1) == node & NODE_MASK
+}
+
+# === Files ==================================================================
+
+# What set `l` asks about. Whether something may change its directory it always asks, if it is
+# about files at all.
+proc land_about(l) {
+    alloc files := Land(l).files
+    return files == 0 ? 0 : files | LAND_REFER
+}
+
+# What of `want` no rule of the set allows on the way from `node` up to the root. A file was
+# found in directory `by`; -1 is for "the one that it is in". With the filesystem's lock.
+proc land_lacks(l, node, by, want) {
+    alloc steps := 0
+    want := want & land_about(l)
+    loop want != 0 {
+        if node_is_made(node) { return land_lacks_made(l, 0, node, want) }
+        want := want & ~land_says(l, node)
+        if want == 0 or node == FS_ROOT { return want }
+        steps += 1
+        if steps > DEEPEST { return want }
+        if node == shm_root { return land_lacks_made(l, omg_cstr("/dev"), 0, want) }
+        if by >= 0 and fs_is_dir(node) == 0 { node := by } else { node := fs_up_now(node) }
+        by := -1
+        if node < 0 { return want }
+    }
+    return 0
+}
+
+# The same for what is on no disk: `path`, or if that is 0 the directory with this number.
+proc land_lacks_made(l, path, node, want) {
+    want := want & land_about(l)
+    if want == 0 { return 0 }
+    alloc room := 0
+    if path == 0 {
+        room := kmalloc(PATH_MAX)
+        if room == 0 { return want }
+        made_path(node, room)
+        path := room
+    }
+    alloc n := list_trim(path, cstr_len(path))
+    loop n > 0 and want != 0 {
+        alloc m := LandMade(land_made_find(l, path, n))
+        if m != 0 { want := want & ~m.may }
+        loop n > 0 and __peek8(path + n - 1) != 47 { n -= 1 }
+        n -= 1                                  # without the slash
+    }
+    kfree(room)
+    return want & ~land_says(l, FS_ROOT)
+}
+
+# May the program that makes this call do `want` with something that it found in directory `by`?
+# 0 or an error.
+proc land_may(node, by, want) {
+    alloc p := proc_current()
+    if p == 0 { return 0 }
+    alloc l := Land(__peek64(p + P_LAND))
+    loop l != 0 {
+        if land_lacks(l, node, by, want) != 0 { return 0 - EACCES }
+        l := Land(l.before)
+    }
+    return 0
+}
+
+# What making something with this mode needs.
+proc land_new_kind(kind, mode) {
+    if kind == ENT_DIR { return LAND_NEW_DIR }
+    if kind == ENT_LINK { return LAND_NEW_LINK }
+    alloc type := mode & MODE_TYPE
+    if type == MODE_PIPE { return LAND_NEW_PIPE }
+    if type == MODE_SOCKET { return LAND_NEW_SOCKET }
+    if type == 0 or type == MODE_FILE { return LAND_NEW_FILE }
+    return LAND_NEW_CHAR | LAND_NEW_BLOCK
+}
+
+# May it make that in directory `dir`?
+proc land_make(dir, kind, mode) {
+    if proc_current() == 0 { return 0 }
+    return land_may(dir, -1, land_new_kind(kind, mode))
+}
+
+proc land_gone(node) {
+    return fs_node_kind(node) == ENT_DIR ? LAND_NO_DIR : LAND_NO_FILE
+}
+
+alloc LAND_ONE_MORE    := 0               # `node` gets a name in another directory, too
+alloc LAND_MOVES       := 1               # it moves there, in place of `there` if that is not -1,
+alloc LAND_SWAPS       := 2               # or that comes to where it was
+
+# 0 if the program may do that, or an error: -EACCES if it is not even allowed what it takes to
+# remove one and make the other, and else -EXDEV, after which programs copy.
+proc land_move(old_dir, node, new_dir, there, how) {
+    alloc p := proc_current()
+    if p == 0 { return 0 }
+    alloc l := Land(__peek64(p + P_LAND))
+    if l == 0 { return 0 }
+    alloc from := 0                             # what is needed where it was,
+    alloc to := land_new_kind(fs_node_kind(node), fs_mode(node))        # and where it goes
+    if how == LAND_SWAPS { from := land_new_kind(fs_node_kind(there), fs_mode(there)) }
+    if how != LAND_ONE_MORE {
+        from := from | land_gone(node)
+        if there >= 0 { to := to | land_gone(there) }
+    }
+    if old_dir == new_dir { return land_may(new_dir, -1, from | to) }
+    from := from | LAND_REFER
+    to := to | LAND_REFER
+    alloc r := 0
+    loop l != 0 {
+        alloc all := land_about(l)
+        alloc old_lacks := land_lacks(l, old_dir, -1, all)
+        alloc new_lacks := land_lacks(l, new_dir, -1, all)
+        if (((from & old_lacks) | (to & new_lacks)) & ~LAND_REFER) != 0 { return 0 - EACCES }
+        if ((from & old_lacks) | (to & new_lacks)) != 0 { r := 0 - EXDEV }
+        # Nothing may be allowed there that is not allowed here.
+        if land_gains(l, node, old_lacks, new_lacks) { r := 0 - EXDEV }
+        if how == LAND_SWAPS and land_gains(l, there, new_lacks, old_lacks) { r := 0 - EXDEV }
+        l := Land(l.before)
+    }
+    return r
+}
+
+# Whether more can be done with `node` when it is not allowed `after` any more instead of
+# `before`, going by the rules for directories. A rule for itself stays with it.
+proc land_gains(l, node, before, after) {
+    alloc counts := fs_node_kind(node) == ENT_DIR ? LAND_FILES : LAND_FILE
+    return (before & ~land_says(l, node) & ~after & counts) != 0
+}
+
+# What opening something with these flags needs.
+proc land_wants(flags, is_dir) {
+    if is_dir { return LAND_LIST }
+    alloc how := flags & O_ACCMODE
+    if how == O_RDONLY { return LAND_READ }
+    if how == O_WRONLY { return LAND_WRITE }
+    return how == O_RDWR ? LAND_READ | LAND_WRITE : 0
+}
+
+# Descriptor `d` is about to be one for a file or directory. Is that allowed? 0 or an error.
+# It also remembers how the file was found, and whether it can be cut off.
+proc land_open(d, node, by, flags, made) {
+    alloc is_dir := fs_is_dir(node)
+    if is_dir == 0 { __poke64(d + FD_BY, by + 1) }
+    alloc p := proc_current()
+    if p == 0 { return 0 }
+    if __peek64(p + P_LAND) == 0 { return 0 }
+    alloc r := land_may(node, by, land_wants(flags, is_dir))
+    if r != 0 or is_dir { return r }
+    if land_may(node, by, LAND_CUT) != 0 {
+        if (flags & O_TRUNC) != 0 and made == 0 { return 0 - EACCES }
+        __poke64(d + FD_WHOLE, 1)
+    }
+    return 0
+}
+
+# The same for what is on no disk.
+proc land_open_made(p, path, want) {
+    alloc l := Land(__peek64(p + P_LAND))
+    if l == 0 { return 0 }
+    alloc r := 0
+    fs_enter()
+    loop l != 0 and r == 0 {
+        if land_lacks_made(l, path, 0, want) != 0 { r := 0 - EACCES }
+        l := Land(l.before)
+    }
+    fs_leave()
+    return r
+}
+
+# Whether some set of rules is about that at all. For message queues, which are in no
+# directory that a rule could be about.
+proc land_asks(p, want) {
+    alloc l := Land(__peek64(p + P_LAND))
+    loop l != 0 {
+        if (land_about(l) & want) != 0 { return 1 }
+        l := Land(l.before)
+    }
+    return 0
+}
+
+# The directory in which an open file was found, or the one that it is in now if that is not
+# known any more. With the filesystem's lock.
+proc fd_by(d, node) {
+    alloc f := File(fd_object(d))
+    if f != 0 {
+        if fs_links(node) == 0 { return f.last_dir - 1 }
+        if fs_links(node) > 1 and __peek64(d + FD_BY) > 0 { return __peek64(d + FD_BY) - 1 }
+    }
+    return fs_up_now(node)
+}
+
+# May a thread under rules mount something, or change what is mounted? Not if they are about
+# files: a rule says where a file is.
+proc land_may_mount(p) {
+    alloc l := Land(__peek64(p + P_LAND))
+    loop l != 0 {
+        if l.files != 0 { return 0 }
+        l := Land(l.before)
+    }
+    return 1
+}
+
+# === Ports and Other Programs ===============================================
+
+# May the program use this port to be called at (LAND_BIND), or to call somebody (LAND_CONNECT)?
+# 0 or an error. The rules do not change.
+proc land_port(p, port, want) {
+    alloc l := Land(__peek64(p + P_LAND))
+    loop l != 0 {
+        if (l.ports & want & ~land_says(l, LAND_PORT | port)) != 0 { return 0 - EACCES }
+        l := Land(l.before)
+    }
+    return 0
+}
+
+# The same for what a program hands over as an address for a socket of the internet, with the
+# errors that Linux has for one that is none. It is still in the program's memory, where another
+# thread can change it: the port that is taken in the end has to be asked about once more.
+proc land_address(p, d, uaddr, len, want) {
+    if __peek64(p + P_LAND) == 0 or sock_is_stream(d) == 0 { return 0 }
+    alloc asks := 0
+    alloc l := Land(__peek64(p + P_LAND))
+    loop l != 0 {
+        asks := asks | l.ports
+        l := Land(l.before)
+    }
+    if asks == 0 { return 0 }
+    len := to_int(len)
+    if len < 0 or len > 128 { return 0 - EINVAL }
+    alloc at := __peek64(p + P_BUF)
+    __memset(at, 0, 8)
+    if copy_from_user(__peek64(p + P_AS), at, uaddr, len) == 0 { return 0 - EFAULT }
+    if len < 2 { return 0 - EINVAL }
+    alloc family := __peek16(at)
+    if family != AF_UNSPEC and family != AF_INET and family != AF_INET6 { return 0 }
+    if len < (family == AF_INET6 ? 24 : 16) { return 0 - EINVAL }
+    if family == AF_UNSPEC {
+        if want == LAND_CONNECT { return 0 }    # it ends a connection
+        if __peek32(at + 4) != 0 { return 0 - EAFNOSUPPORT }
+    } elif (family == AF_INET6) != (sock_is_six(d) != 0) {
+        return 0 - EINVAL
+    }
+    return land_port(p, __peek8(at + 2) << 8 | __peek8(at + 3), want)
+}
+
+# Whether thread q is under all the rules that p is under. Else p could have it do what it may
+# not do itself. Interrupts are off, or q cannot end.
+proc land_covers(p, q) {
+    alloc mine := __peek64(p + P_LAND)
+    if mine == 0 { return 1 }
+    alloc l := Land(__peek64(q + P_LAND))
+    loop l != 0 {
+        if l == mine { return 1 }
+        l := Land(l.before)
+    }
+    return 0
+}
+
+# === The Calls ==============================================================
+
+alloc FD_LAND          := 35              # FD_FILE: a Land
+
+proc sys_land_new(p, uattr, size, flags) {
+    flags := flags & 0xFFFFFFFF
+    if flags != 0 {
+        if uattr != 0 or size != 0 { return 0 - EINVAL }
+        if flags == 1 { return LAND_VERSION }
+        return flags == 2 ? LAND_REPAIRED : 0 - EINVAL
+    }
+    if uattr == 0 { return 0 - EFAULT }
+    if __ult(size, 8) { return 0 - EINVAL }
+    if __ult(PAGE_SIZE, size) { return 0 - E2BIG }
+    alloc buf := __peek64(p + P_BUF)
+    __memset(buf, 0, 16)
+    if copy_from_user(__peek64(p + P_AS), buf, uattr, size) == 0 { return 0 - EFAULT }
+    alloc i := 16
+    loop i < size {                             # of a newer kernel, which this program knows
+        if __peek8(buf + i) != 0 { return 0 - E2BIG }
+        i += 1
+    }
+    alloc files := __peek64(buf)
+    alloc ports := __peek64(buf + 8)
+    if (files & ~LAND_FILES) != 0 or (ports & ~LAND_PORTS) != 0 { return 0 - EINVAL }
+    if files == 0 and ports == 0 { return 0 - ENOMSG }
+    alloc l := land_new(files, ports)
+    if l == 0 { return 0 - ENOMEM }
+    alloc fd := fd_open(p, FD_LAND, O_RDWR | O_CLOEXEC, l)
+    if fd < 0 { land_drop(l) }
+    return fd
+}
+
+# The rules behind a descriptor, or an error.
+proc land_get(p, fd) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 { return 0 - EBADF }
+    return __peek64(d + FD_KIND) == FD_LAND ? __peek64(d + FD_FILE) : 0 - EBADFD
+}
+
+proc sys_land_rule(p, fd, kind, urule, flags) {
+    if (flags & 0xFFFFFFFF) != 0 { return 0 - EINVAL }
+    alloc l := Land(land_get(p, fd))
+    if l < 0 { return l }
+    kind := kind & 0xFFFFFFFF
+    if kind != 1 and kind != 2 { return 0 - EINVAL }
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, urule, kind == 1 ? 12 : 16) == 0 { return 0 - EFAULT }
+    alloc may := __peek64(buf)
+    if may == 0 { return 0 - ENOMSG }
+    if (may & ~(kind == 1 ? l.files : l.ports)) != 0 { return 0 - EINVAL }
+    alloc r := 0
+    if kind == 2 {
+        if __ult(65535, __peek64(buf + 8)) { return 0 - EINVAL }
+        fs_enter()
+        r := land_allow(l, LAND_PORT | __peek64(buf + 8), may)
+        fs_leave()
+        return r
+    }
+    alloc d := fd_any(p, __peek32(buf + 8))
+    if d == 0 { return 0 - EBADF }
+    fs_enter()
+    alloc what := __peek64(d + FD_KIND)
+    alloc is_dir := what == FD_DIR or what == FD_LIST
+    alloc node := what == FD_DIR or fd_object(d) != 0 ? fd_node(d) : -1
+    r := 0 - EBADFD
+    if node_is_made(node) {
+        made_path(node, buf)
+    } elif node < 0 {
+        # Something that the kernel makes. What has no path at all is not to be had like this.
+        __poke8(buf, 0)
+        if fd_object(d) == 0 { procfd_path(d, buf) }
+    }
+    if is_dir == 0 and (may & ~LAND_FILE) != 0 and (node >= 0 or __peek8(buf) == 47) {
+        r := 0 - EINVAL
+    } elif node >= 0 and node_is_made(node) == 0 {
+        r := fs_vol_of(node) == 0 ? 0 - EBADFD : land_allow(l, node, may)
+    } elif __peek8(buf) == 47 {
+        r := land_allow_made(l, buf, may)
+    }
+    fs_leave()
+    return r
+}
+
+proc sys_land_enter(p, fd, flags) {
+    if (__peek64(p + P_SAYS) & SAYS_NO_MORE) == 0 and user_can(p, CAP_SYS_ADMIN) == 0 { return 0 - EPERM }
+    if (flags & 0xFFFFFFFF) != 0 { return 0 - EINVAL }
+    alloc l := Land(land_get(p, fd))
+    if l < 0 { return l }
+    alloc deep := 0
+    alloc k := Land(__peek64(p + P_LAND))
+    loop k != 0 {
+        deep += 1
+        k := Land(k.before)
+    }
+    if deep >= LAND_DEEPEST { return 0 - E2BIG }
+    fs_enter()
+    alloc new := land_copy(l, __peek64(p + P_LAND))
+    fs_leave()
+    if new == 0 { return 0 - ENOMEM }
+    # Others look at it with interrupts off: land_covers.
+    alloc flags_were := hal_irq_save()
+    alloc old := __peek64(p + P_LAND)
+    __poke64(p + P_LAND, new)
+    hal_irq_restore(flags_were)
+    return land_drop(old)                       # `new` has it as well
+}
