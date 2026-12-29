@@ -69,6 +69,7 @@ echo example.com/x | ./browser - # the address from the standard input, where ot
 | `--verbose` | Say on the terminal how long each step took. |
 | `--zoom N` | Pages N times as large. |
 | `--keys "Tab Shift+Tab x"` | For testing, with `--screenshot` or `--dump`: press these keys when the page is there, by the names that scripts have for them. |
+| `--memory MB` | For testing: [limit pages](#a-page-that-wants-too-much-memory) as on a computer with so much memory. |
 | `--collect-always` | For testing: free the objects scripts no longer reach at every chance, not when enough have gathered. |
 
 | Key | What it does |
@@ -359,6 +360,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `page.omg` | 6,300 | The process of a page: loading what belongs to it, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
 | `pages.omg`, `link.omg`, `door.omg` | 490 | Starting and ending these processes; what the two say to each other, and how it goes over. |
 | `guard.omg` | 390 | What a page may say and what it gets: every question of it is answered here. |
+| `memory.omg` | 70 | [How much memory](#a-page-that-wants-too-much-memory) pages may have. |
 | `pane.omg`, `confine.omg` | 170 | The page's end of the line, its picture; giving up the rights. |
 | `own.omg` | 40 | The pages of the browser itself, and when something goes wrong. |
 | `reach.omg` | 320 | A page without a mouse: the order of Tab, and where a text stands. |
@@ -500,7 +502,9 @@ more headers are put into what it returns.
   request to the same host.
 - Bodies with a `Content-Length`, in chunks, or ended by the server
   closing; gzip, deflate and Brotli unpacked. Servers are told of Brotli only
-  over HTTPS and on this computer, as in other browsers.
+  over HTTPS and on this computer, as in other browsers. A body may have
+  256 MB, counted after unpacking. What is saved as a file is unpacked piece
+  by piece as it is written, up to 1 GB.
 - Redirects followed, up to twenty in a row, with the method changed
   to GET where the status says so.
 - Cookies as RFC 6265bis has them: `Domain`, `Path`, `Secure`,
@@ -1543,9 +1547,7 @@ window works all the time. All that promises have to do after a script
 counts as a part of it, and so does what the engine does by itself for
 long, such as making a key from a password.
 
-Memory has limits as well. The scripts of a page may take half of what the
-computer has, and never more than 4 GB; one that wants more is stopped the
-same way. This is known on Linux and OMG OS only, from `/proc/self/statm`. A
+Memory has limits as well, see [below](#a-page-that-wants-too-much-memory). A
 string has at most 268,435,456 characters and an array 50,000,000 items on
 every system. A script that wants more gets a `RangeError`.
 
@@ -1554,6 +1556,40 @@ between them (`forEach`, `sort`, a getter, `toJSON`), 1,500 are the most, or
 750 where the method itself has to clean up after an error. Then comes a
 `RangeError` that scripts can catch. An element of the page is at most 512
 deep, as in Chromium: what would be deeper stands beside it.
+
+### A page that wants too much memory
+
+A page is written by somebody else, and must not be able to stop the programs of the user. So
+there are three limits, one behind the other ([memory.omg](../tools/browser/memory.omg)):
+
+| What | Has at most | What happens then |
+| ---- | ----------- | ----------------- |
+| The scripts of a page | half of the computer's memory, and no more than 4 GB | They are stopped, as one that does not end is. The page stays |
+| All pages of a window together, those in frames too | three quarters of it, and no more than 6 GB | The one that has the most is ended, and its place says why. F5 loads it again |
+| The process of one page | half as much again, counted in addresses, not in what is used | The kernel gives it no more, and it ends |
+
+The first is asked by the page itself, now and then while a script runs. The second is seen by the
+browser, which looks at its pages once a second, and ten times when they grow fast. The third is set before
+the page has read its first byte, and it cannot take it back, whatever becomes of it.
+
+A page also goes first when the computer has no memory left: the kernel then ends the program with the
+most, and a page counts as if it had three tenths of all memory on top (`oom_score_adj` 300). An editor with
+a text that is not saved is worth more than a page that can be loaded again.
+
+The largest page that we know, the [HTML standard](https://html.spec.whatwg.org/) in one piece with
+16 MB of text, takes 4.2 GB, so a computer with less than about 6 GB does not show it.
+
+The limits hold on Linux and OMG OS. On macOS and Windows nobody can say how much a page has, and
+only the scripts have limits, those of the engine.
+
+**The browser's own process** has the user's things in it, so it must not grow for a page either:
+
+- An answer has at most 256 MB, also after it was unpacked: a few kilobytes can stand for a thousand
+  times as many. A file that is saved goes to the disk piece by piece, and may unpack to 1 GB.
+- A page that does not take its answers gets no more from the network until it has. One that goes on asking until 500 MB
+  wait for it is ended, and so is one whose requests are waiting with more than that to send.
+- A window remembers its last 50 places, as Chromium does, and an address of at most 2 MB. All `sessionStorage` of
+  a window together has 200 MB.
 
 ### What has been run
 

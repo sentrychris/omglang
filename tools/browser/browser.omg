@@ -35,6 +35,7 @@
 #     --profile DIR       remember things in this folder (profile.omg)
 #     --downloads DIR     save files in this folder (saving.omg)
 #     --verbose           say how long each step took
+#     --memory MB         for testing: as if the computer had so much of it (memory.omg)
 #     --collect-always    for testing: free the objects scripts no longer
 #                         reach at every chance, not when enough gathered
 #     --zoom N            pages N times as large
@@ -110,6 +111,7 @@ import "family.omg" as family
 import "hands.omg" as hands
 import "wires.omg" as wires
 import "turns.omg" as turns
+import "memory.omg" as memory
 import "link.omg" as link
 import "page.omg" as sheet
 import "../lang/say.omg" as say
@@ -804,7 +806,8 @@ proc heard(p, m, size) {
         case "frame" { take_frame(p, m[1], m[2], m[3], m[4]) }
         case "rows" { take_rows(p, m[1], m[2], m[3], m[4]) }
         case "ask" { answer_page(p, m, size) }
-        case "may" { may[f"{p.no} {m[1]}"] := m[2] }
+        # (whoever says it unasked says it to nobody)
+        case "may" { if m[1] == questions { may[f"{p.no} {m[1]}"] := m[2] } }
         case "title" {
             if is_top(p) {
                 is_called(m[1][:1000])
@@ -904,7 +907,7 @@ proc heard(p, m, size) {
             turned := true
             if not goes_already() and (is_top(p) or is_fresh(p) and may_lead_window(p)) {
                 by_page := true
-                if m[1] < 0 { go_back() } else { go_forward() }
+                go_to_entry(m[1])
                 by_page := false
             }
         }
@@ -992,8 +995,9 @@ proc is_fresh(p) {
 # The process of the page has ended, or says what no page says.
 proc broke(p, why) {
     alloc words := pages.last_words(p)
+    alloc reason := why == TOO_MUCH ? "much" : why == "" ? pages.reason(p, words) : ""
     if verbose or headless { emit f"browser: the page has ended{why == "" ? "" : f" ({pages.plain(why[:200])})"}{words == "" ? "" : ": " + words}" }
-    if not is_top(p) { return frame_broke(family.frame_of(p)) }
+    if not is_top(p) { return frame_broke(family.frame_of(p), reason) }
     pages.end(p)
     stop_wishes("page")
     fallen += 1
@@ -1012,7 +1016,7 @@ proc broke(p, why) {
     alloc on_way := loading or pending != false or length(steps) > 0
     steps := []
     at := shown_at
-    show({bytes: string_bytes(own.error(page_url, say.of("Something went wrong inside of this page, and it was ended."))), charset: "utf-8", address: page_url, policy: site.USUAL,
+    show({bytes: string_bytes(own.error(page_url, end_of_page(reason))), charset: "utf-8", address: page_url, policy: site.USUAL,
         says: own.RULES, boxes: [], from: "", back: none, failed: true, own: true, w: at >= 0 ? past[at][2] : net.ask("page", "")}, 1, 0)
     if on_way {
         at := aim
@@ -1022,6 +1026,40 @@ proc broke(p, why) {
 }
 
 alloc fallen := 0                    # how many pages have done so, one after the other
+alloc TOO_MUCH := "it takes too much memory"
+
+# For the user (see pages.reason).
+proc end_of_page(reason) {
+    if reason == "much" { return say.of("This page took more memory than a page may have, and it was ended.") }
+    if reason == "none" { return say.of("This page was ended, probably because the computer had no memory left.") }
+    return say.of("Something went wrong inside of this page, and it was ended.")
+}
+
+# How much memory do the pages have together? When that is too much, the one that has the most
+# goes. A look takes 20 microseconds for each of them, and when they grow fast the next one comes soon.
+alloc weighed := {at: 0, pages: 0, wait: 0}
+proc weigh() {
+    alloc now := clock_ms()
+    if now - weighed.at < weighed.wait { return none }
+    alloc all := 0
+    alloc most := 0
+    alloc largest := none
+    for p in family.all() {
+        if not is_on(p) { continue }
+        alloc n := memory.of(p.pid)
+        all += n
+        if n > most {
+            most := n
+            largest := p
+        }
+    }
+    weighed := {at: now, pages: all, wait: all - weighed.pages > memory.for_pages() // 32 ? 100 : 1000}
+    if all > memory.for_pages() {
+        weighed.wait := 0
+        broke(largest, TOO_MUCH)
+    }
+    return none
+}
 
 # --- what a page asks for
 
@@ -1040,19 +1078,42 @@ proc answer_page(p, m, size) {
         case "reach" { page_reaches(p, number, more[0], more[1], more[2]) }
         case "fetch" {
             append(wanted, [p, number, more[0], more[1], size, none])
-            alloc sizes := [one[4] for one in wanted if length(one) == 6 and one[0].no == p.no]
-            alloc much := 0
-            for one in sizes { much += one }
-            if length(sizes) > 1000 or much > link.MOST { return broke(p, "it wants too much") }
+            if wants_too_much(p) { return broke(p, "it wants too much") }
         }
     }
     return true
 }
 
+# What pages ask for waits here until its turn comes, with what they want to send. Has this one asked for
+# too much, or do all of them together send too much with what it has asked for last?
+proc wants_too_much(p) {
+    alloc n := 0
+    alloc its := 0
+    alloc all := 0
+    for one in wanted {
+        if length(one) != 6 { continue }
+        all += one[4]
+        if one[0].no == p.no {
+            n += 1
+            its += one[4]
+        }
+    }
+    return n > 1000 or its > link.MOST or all > wires.BURDEN and wanted[length(wanted) - 1][4] >= 100_000
+}
+
+# Which of the things that pages want from the network comes next, or -1. A page that has not
+# taken what it got before has to wait: that is all in our memory.
+proc next_wish() {
+    for i, one in wanted {
+        if length(one) == 5 or not is_on(one[0]) or wires.is_free(one[0]) { return i }
+    }
+    return -1
+}
+
 # The next thing from the network, for a page.
-proc serve() {
-    alloc [p, number, address, about] := wanted[0][:4]
-    alloc one := list_pop(wanted, 0)
+proc serve(which) {
+    alloc [p, number, address, about] := wanted[which][:4]
+    alloc one := list_pop(wanted, which)
     if length(one) == 5 { return serve_frame(one[0], one[1], one[2], one[3], one[4]) }
     if not is_on(p) { return false }
     alloc w := guard.request(p, about, proc(hop) { return ask_rules(p, number, hop) })
@@ -1451,13 +1512,13 @@ proc tell_holder(f, loaded) {
 }
 
 # The process of the page in a frame has ended, or says what no page says.
-proc frame_broke(f) {
+proc frame_broke(f, reason) {
     alloc address := f.page.address
     family.empty(f)
     stop_frame(f)
     f.broken += 1
     if f.broken > 3 { return frame_is_empty(f) }
-    return show_in_frame(f, frame_error(address, say.of("Something went wrong inside of this page, and it was ended.")))
+    return show_in_frame(f, frame_error(address, end_of_page(reason)))
 }
 
 # --- what pages say to one another
@@ -1895,8 +1956,8 @@ proc show(d, how, scroll_to) {
         at := shown_at
         list_truncate(past, at + 1)
         append(past, [d.address, 0, once_more(d.w)])
-        if length(past) > MOST_ENTRIES { list_pop(past, 0) }
         at := length(past) - 1
+        forget_first()
     } elif at >= 0 {
         past[at][0] := d.address
         past[at][2] := once_more(d.w)
@@ -2055,8 +2116,9 @@ proc work() {
         load(next[0], next[1], next[2], next[3])
         return true
     }
-    if length(wanted) > 0 {
-        serve()
+    alloc which := next_wish()
+    if which >= 0 {
+        serve(which)
         return true
     }
     if length(to_save) > 0 and not busy {
@@ -2246,8 +2308,9 @@ proc hear_of(all, name, message) {
     proc still() { return [p for p in all if is_on(p) and not has_key(p.said, name)] }
     loop length(still()) > 0 {
         tick()
-        if length(wanted) > 0 {
-            serve()
+        alloc which := next_wish()
+        if which >= 0 {
+            serve(which)
             for p in all { p.last := clock_ms() }
         } elif length(still()) > 0 {
             wait_for_page()
@@ -2451,16 +2514,21 @@ proc same_page(address) {
     list_truncate(past, at + 1)
     append(past, [address, 0, past[at][2]])
     at += 1
-    if length(past) > MOST_ENTRIES {
-        # a script can have any number of them. The page has to know where it is now
-        list_pop(past, 0)
-        at -= 1
-        tell(["entries", [at, length(past)]])
-    }
     shown_at := at
+    forget_first()
     return true
 }
-alloc MOST_ENTRIES := 50             # of the history of this window, as in Chromium
+
+# A script can make any number of entries. As in others, a window keeps the last 50.
+alloc PAST_MOST := 50
+proc forget_first() {
+    if length(past) <= PAST_MOST or length(steps) > 0 { return none }
+    past := past[length(past) - PAST_MOST:]
+    alloc by := at + 1 - length(past)
+    at -= by
+    shown_at := u.max(shown_at - by, 0)
+    return none
+}
 
 # Go to an entry of the history. When the page on show has made it, that page
 # can do it without being loaded: it says so, see stepped().
@@ -2472,7 +2540,7 @@ proc go_to_entry(by) {
     at += by
     came := "back_forward"
     step_by_page := by_page
-    if not by_page { asked_at := clock_ms() }
+    asked_at := by_page ? -1 : clock_ms()
     alloc p := url.parse(past[at][0])
     if busy or page.link.open == false or p == false or not guard.may_move(page, past[at][0]) {
         return load_entry()
@@ -3205,6 +3273,7 @@ proc handle(ev) {
 # while it waits, which is what keeps the window alive during a download.
 proc tick() {
     hear()
+    weigh()
     if length(steps) > 0 and clock_ms() - stepping > 2000 {
         load_entry()                 # the page does not answer
     }
@@ -3388,7 +3457,7 @@ proc main() {
     alloc folder := ""
     alloc into := ""
     alloc w := net.ask("page", "")
-    alloc for_pages := {verbose: false, console: false, scripting: true, collect_always: false, script_limit: 60_000, seen: true, bare: false, saves: true}
+    alloc for_pages := {verbose: false, console: false, scripting: true, collect_always: false, script_limit: 60_000, seen: true, bare: false, saves: true, memory: 0}
     alloc i := 1
     loop i < length(args) {
         alloc a := args[i]
@@ -3450,6 +3519,10 @@ proc main() {
         } elif a == "--script-limit" and i + 1 < length(args) {
             for_pages.script_limit := u.to_int(args[i + 1], for_pages.script_limit)
             silence := for_pages.script_limit
+            i += 1
+        } elif a == "--memory" and i + 1 < length(args) {
+            for_pages.memory := u.to_int(args[i + 1], 0) * 1_000_000
+            memory.set(for_pages.memory)
             i += 1
         } elif a == "--page-only" {
             page_only := true
