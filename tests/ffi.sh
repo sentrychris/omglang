@@ -6,7 +6,7 @@
 #   - `std/ffi.omg` OOP wrapper (`Library`, `Buffer`, `Struct`, `StructInstance`, `Callback`)
 #   - live calls & callbacks into freshly compiled C shared libraries (`.dll` / `.so`) and `qsort`
 #   - `examples/ffi_demo.omg` & `examples/win32_window.omg` end-to-end showcases
-#   - catchable `ValueError` in JavaScript output and, on Linux, on the VM.
+#   - `SystemError.Unsupported` in JavaScript output and, on Linux, on the VM.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -338,7 +338,7 @@ TypeError
 ValueError
 TypeError"
 
-section "FFI: JavaScript backend (all 10 builtins raise catchable ValueError)"
+section "FFI: JavaScript backend (all 10 builtins raise SystemError.Unsupported)"
 
 if [ -n "$FFI_HAS_NODE" ]; then
     cat > "$TMPDIR_TEST/ffi_js_errors.omg" <<'EOF'
@@ -371,17 +371,17 @@ check(proc() { ffi_callback_free(1) })
 EOF
     if "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/ffi_js_errors.omg" "$TMPDIR_TEST/ffi_js_errors.js" >/dev/null 2>&1; then
         js_got=$(node "$TMPDIR_TEST/ffi_js_errors.js" 2>&1 | ffi_norm)
-        assert_eq "JS backend raises catchable ValueError for all 10 ffi_* builtins" \
-            "ValueError
-ValueError
-ValueError
-ValueError
-ValueError
-ValueError
-ValueError
-ValueError
-ValueError
-ValueError" "$js_got"
+        assert_eq "JS backend raises SystemError.Unsupported for all 10 ffi_* builtins" \
+            "SystemError.Unsupported
+SystemError.Unsupported
+SystemError.Unsupported
+SystemError.Unsupported
+SystemError.Unsupported
+SystemError.Unsupported
+SystemError.Unsupported
+SystemError.Unsupported
+SystemError.Unsupported
+SystemError.Unsupported" "$js_got"
     else
         fail "JS backend emit-js for ffi_js_errors.omg" "failed to emit JS"
     fi
@@ -673,7 +673,7 @@ emit ffi_call(ffi_sym(libc, "strlen"), "i64:str", ["hello"])
 emit "before"
 ffi_call(ffi_sym(libc, "puts"), "i32:str", ["from C"])
 emit "after"
-try { ffi_open("libnot-there.so") } except e { emit e[0:length("ValueError: ffi_open: cannot load 'libnot-there.so': ")] }
+try { ffi_open("libnot-there.so") } except e { emit e[0:length("SystemError: ffi_open: cannot load 'libnot-there.so': ")] }
 try { ffi_sym(libc, "not_there") } except e { emit err_kind(e) }
 emit [length(args), args[-1]]
 # What is left in C's buffers is written when the program ends.
@@ -685,8 +685,8 @@ EOF
 before
 from C
 after
-ValueError: ffi_open: cannot load 'libnot-there.so': 
-ValueError
+SystemError: ffi_open: cannot load 'libnot-there.so': 
+SystemError.NotFound
 [2, one]
 the end 3"
     if [ -n "$FFI_LIBRARIES" ]; then
@@ -704,12 +704,12 @@ the end 3"
         assert_eq "C's buffers are written after an error too" "the end 1" "$got"
     else
         got=$("$OMG_NATIVE" "$TMPDIR_TEST/ffi_libc.omg" 2>&1; echo " $?")
-        assert_eq "no C library here: a ValueError that can be caught" "ValueError
+        assert_eq "no C library here: an error that can be caught" "SystemError.Unsupported
  4" "$got"
     fi
     if omg_linux; then
         got=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/ffi_libc.omg" 2>&1; echo " $?")
-        assert_eq "the VM has no C library: a ValueError that can be caught" "ValueError
+        assert_eq "the VM has no C library: an error that can be caught" "SystemError.Unsupported
  4" "$got"
     else
         got=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/ffi_libc.omg" one 2>&1; echo " $?")
@@ -842,7 +842,7 @@ proc check(f) {
     }
 }
 
-# Nonexistent shared library raises ValueError.
+# No such library.
 check(proc() { ffi.open("/no/such/omg_missing_lib_12345.so") })
 
 alloc lib := ffi.open(args[1])
@@ -853,7 +853,7 @@ alloc fp1 := lib.sym("omg_add_i32")
 alloc fp2 := lib.sym("omg_add_i32")
 emit fp1 != 0 and fp1 == fp2
 
-# Missing symbol raises ValueError.
+# No such name in it.
 check(proc() { lib.sym("omg_no_such_symbol_xyz") })
 
 # Direct lib.call()
@@ -930,10 +930,10 @@ EOF
 
         ffi_assert_dl_paths "compiled C shared library (0..6 args, floats, strings, NULL, struct ABI, zero-copy bytes)" \
             "$TMPDIR_TEST/ffi_clib_test.omg" \
-            "ValueError
+            "SystemError
 true
 true
-ValueError
+SystemError.NotFound
 42
 42
 -42 17 60000
