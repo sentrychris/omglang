@@ -10,14 +10,16 @@
 #     radio.tune(channel, then)        listen and speak there from now on, then call then()
 #     radio.network(net)               the access point that we belong to, or none
 #     radio.joined(id, fast)           it has taken us, under this number. `fast` is what we can
-#                                      do together with 802.11n (frames.fast), or none
+#                                      do together with 802.11n and 802.11ac (frames.fast), or none
 #     radio.send(frame, rate, then)    one frame of 802.11 as it is. `rate` is a place in
 #                                      frames.RATES, or none when the radio shall choose, which
 #                                      it can when there is a `fast`; then(true or false):
 #                                      whether somebody has acknowledged it, none when nobody
 #                                      knows
-#     radio.on := station              and it calls heard(frame, channel, strength)
-#     radio.able                       what it can do with 802.11n (frames.ht), or none. Then it has
+#     radio.on := station              and it calls heard(frame, channel, strength), and allowed()
+#                                      when it may use other channels than before
+#     radio.able                       what it can do with 802.11n and 802.11ac (frames.says), or
+#                                      none. With it, it has
 #     radio.pace, radio.hears_at       how fast it sends, and how fast the last frame for us was,
 #                                      in Mbit/s
 #     radio.changed(fast)              the access point does it another way from now on
@@ -46,6 +48,7 @@
 # Nothing here waits. Whoever has the loop calls tick() when wait() milliseconds are over.
 
 import "std/bytes" as bytes
+import "std/dict" as dict
 import "ccmp.omg" as ccmp
 import "frames.omg" as frames
 import "heaps.omg" as heaps
@@ -88,9 +91,10 @@ class Station {
         self.looks := jobs.Jobs()       # and to looking around
         self.count := [0 for i in 0..17]        # of the frames that we send
         self.last := {}                 # the last frame of each kind of traffic that has come
-        self.fast := none               # what we do with 802.11n
+        self.fast := none               # what we do with 802.11n and 802.11ac
         self.heaps := list_repeat(none, 16)     # and those kinds that come many at a time
-        self.slow := {}                 # access points, by address, with which that did not work
+        self.slow := {}                 # access points, by address, with which that did not work:
+                                        # 1 without 802.11ac, 2 without 802.11n too
         self.pair := none
         self.all := {}
         self.proofs := {}
@@ -247,11 +251,13 @@ class Station {
         self.state := "auth"
         self.pace := rates.Pace(net)
         self.able := self.radio.able
-        if has_key(self.slow, bytes.to_hex(net.address)) {
-            self._tell("without 802.11n, because nothing came back with it")
-            self.able := none
+        alloc less := dict.get(self.slow, bytes.to_hex(net.address), 0)
+        if self.able != none and less > 0 {
+            self._tell(f"without {less == 1 ? "802.11ac" : "802.11n"}, because nothing came back with it")
+            self.able := less == 1 ? {**self.able, high: 0} : none
         }
-        self.able := frames.fast(net.ht, net.ht_now, net.wmm, self.able, net.channel) == none ? none : self.able
+        alloc best := frames.fast(net, net.wmm, self.able, net.channel)
+        if best == none { self.able := none } elif best.high == 0 { self.able := {**self.able, high: 0} }
         self.token := none
         self.sae := none
         self.pmk := none
@@ -340,7 +346,7 @@ class Station {
             if self.sae != none and self.sae.direct { self.said := self.said + frames.element(frames.E_RSNX, to_bytes([0x20])) }
             more := self.said
         }
-        if self.able != none { more := more + frames.ht(self.able, net.channel, net.ht_now) }
+        if self.able != none { more := more + frames.says(self.able, net) }
         if net.wmm { more := more + frames.element(frames.E_VENDOR, frames.WMM + to_bytes([0, 1, 0])) }
         alloc shared := frames.rates_shared(net.rates)[0]
         return self._ask(proc() { return self._plain(frames.assoc(self.radio.address, net.address, net.private, net.name, shared, more), none) })
@@ -353,8 +359,12 @@ class Station {
         if status != 0 { return self._fail(_reason(status), "refused") }
         self._stop_asking()
         alloc all := frames.elements(f, 30)
-        self.fast := frames.fast(frames.find(all, frames.E_HT), frames.find(all, frames.E_HT_NOW), self.net.wmm, self.able, self.net.channel)
-        if self.fast != none { self._tell(f"802.11n, {self.fast.side == 0 ? 20 : 40} MHz") }
+        self.fast := frames.fast(frames.ways(all), self.net.wmm, self.able, self.net.channel)
+        if self.fast != none {
+            self._tell(f"{self.fast.high == 0 ? "802.11n" : "802.11ac"}, {20 << frames.width(self.fast)} MHz")
+            # Why not 802.11ac? Here is what it says of that.
+            if self.fast.high == 0 and self.net.vht_now != none and self.net.channel > 14 { self._tell(f"802.11ac there is {bytes.to_hex(self.net.vht_now[:5])}") }
+        }
         self.radio.joined(bytes.read_u16_le(f, 28) & 0x3FFF, self.fast)
         self.seen := jobs.now()
         if self.way == none { return self._up() }
@@ -420,10 +430,10 @@ class Station {
     proc _watch() {
         self.watching := self.at(1000, proc() {
             alloc now := jobs.now()
-            # Cards and access points can disagree about 802.11n, and then everything looks well
-            # and nothing gets through. We join once more, and do without it here.
+            # Cards and access points can disagree about 802.11n and 802.11ac, and then everything
+            # looks well and nothing gets through. We join once more, and do with less here.
             if self.fast != none and self.unanswered >= UNANSWERED[0] and now - self.answered_at > UNANSWERED[1] {
-                self.slow[bytes.to_hex(self.net.address)] := true
+                self.slow[bytes.to_hex(self.net.address)] := self.fast.high == 0 ? 2 : 1
                 return self._fail("the access point does not answer", "away")
             }
             if self.scan == none and (now - self.seen > SILENT or now - self.said_at > IDLE) {
@@ -587,6 +597,9 @@ class Station {
         return self._on_manage(f, false, ours)
     }
 
+    # We ask the radio for its channels each time.
+    proc allowed() { return none }
+
     proc _on_network(f, channel, strength) {
         alloc n := frames.network(f, channel, strength)
         # It says itself where it is, and anybody can say anything. We cannot go there.
@@ -615,13 +628,17 @@ class Station {
         return none
     }
 
-    # The access point uses two channels now, or only one, or others have to be told more. Not
-    # more than once in a second, because anybody can say that in its name.
+    # The access point uses more channels now, or fewer, or others have to be told more. Not more
+    # than once in a second, because anybody can say that in its name. Whether it does 802.11ac at
+    # all was agreed when we joined.
     proc _changes(n, now) {
-        alloc new := frames.fast(n.ht, n.ht_now, true, self.able, self.net.channel)
-        if new == none or new.side == self.fast.side and new.guard == self.fast.guard or now - self.fast_at < 1000 { return none }
+        alloc new := frames.fast(n, true, self.able, self.net.channel)
+        if new == none or now - self.fast_at < 1000 { return none }
+        alloc four := new.four and self.fast.high != 0
+        if new.side == self.fast.side and four == self.fast.four and new.guard == self.fast.guard { return none }
         self.fast_at := now
         self.fast.side := new.side
+        self.fast.four := four
         self.fast.guard := new.guard
         return self.radio.changed(self.fast)
     }
@@ -638,9 +655,10 @@ class Station {
             # knows of it. We look for it there and join again.
             if (e[1] < 15) != (self.net.channel < 15) { return self._fail("the access point does not answer", "away") }
             self.net.channel := e[1]
-            # It says there which channel belongs to it as well.
+            # It says there which channels belong to it as well.
             if self.fast != none {
                 self.fast.side := 0
+                self.fast.four := false
                 self.fast_at := 0
             }
             if self.scan != none {
