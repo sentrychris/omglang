@@ -43,6 +43,8 @@ cat > "$OSS_W/small.toml" <<'EOF'
 [files]
 "etc/readme" = "tools/init/README.md"
 EOF
+printf 'tea;3\nmilk;4\n' > "$OSS_W/shop.csv"
+"$OMG_NATIVE" tools/apps/sheets/sheets.omg --to "$OSS_W/shop.xlsx" "$OSS_W/shop.csv"
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list "$OSS_W/small.toml" --size 24 --when 1798535220 \
     --add tests/unix/files.sh=extra "$OSS_W/small" 2>&1)
 assert_eq "a disk is built from a list" "0" "$?"
@@ -128,7 +130,7 @@ for ((oss_i = 0; oss_i < 200; oss_i++)); do [ -f "$OSS_W/dates/port" ] && break;
 "$OMG_NATIVE" --build tests/fixtures/os/usb_wifi.omg "$OSS_W/usb_wifi" > /dev/null
 "$OMG_NATIVE" --build tests/wifi/point.omg "$OSS_W/wifi-point" > /dev/null
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --add "$OSS_W/time.toml=etc/time.toml" \
-    --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/typist=check/typist" --add "$OSS_W/hang=check/hang" --add "$OSS_W/shared=check/shared" --add "$OSS_W/shared.script=check/shared.script" --add "$OSS_W/eat=check/eat" --add tests/pdf/files/paper.pdf=check/paper.pdf --add "$OSS_W/form.pdf=check/form.pdf" --add tests/writer/files/letter.docx=check/letter.docx --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
+    --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/typist=check/typist" --add "$OSS_W/hang=check/hang" --add "$OSS_W/shared=check/shared" --add "$OSS_W/shared.script=check/shared.script" --add "$OSS_W/eat=check/eat" --add tests/pdf/files/paper.pdf=check/paper.pdf --add "$OSS_W/form.pdf=check/form.pdf" --add tests/writer/files/letter.docx=check/letter.docx --add "$OSS_W/shop.xlsx=check/shop.xlsx" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
     --add tests/crash/stopped=check/stopped --add "$OSS_W/mail.toml=check/mail.toml" \
     "$OSS_W/os" 2>&1)
@@ -328,6 +330,13 @@ oss_keys shift-h e l l o spc ctrl-s
 oss_check "letter written" "what is written there is saved"
 oss_keys ctrl-q
 oss_check "letter closed" "and closing it asks nothing"
+oss_check table "the spreadsheet opens a table"
+oss_keys down down a l l tab alt-equal ret
+echo "screendump $OSS_W/table.ppm" 2> /dev/null >&9
+oss_keys ctrl-s
+oss_check "table written" "a sum of its cells is saved"
+oss_keys ctrl-q
+oss_check "table closed" "and closing it asks nothing"
 oss_check letters "the file manager opens another folder"
 oss_keys ctrl-a ctrl-c ctrl-v
 oss_check copied "it copies a file"
@@ -503,6 +512,9 @@ oss_file home/ada/letter.docx > "$OSS_W/letter.docx"
 "$OMG_NATIVE" tools/apps/writer/convert.omg tests/writer/files/letter.docx "$OSS_W/before.txt" > /dev/null 2>&1
 "$OMG_NATIVE" tools/apps/writer/convert.omg "$OSS_W/letter.docx" "$OSS_W/after.txt" > /dev/null 2>&1
 assert_eq "the letter has it, and all that it had" "$(sed '1s/^/Hello /' "$OSS_W/before.txt")" "$(cat "$OSS_W/after.txt")"
+oss_file home/ada/shop.xlsx > "$OSS_W/shop.xlsx"
+assert_eq "the table has the sum, as a formula, and all that it had" "Formulas tea,3 milk,4 all,7" \
+    "$("$OMG_NATIVE" tools/apps/sheets/sheets.omg --anyway --to "$OSS_W/after.csv" "$OSS_W/shop.xlsx" 2>&1 | grep -o Formulas) $(tr '\r\n' '  ' < "$OSS_W/after.csv" | tr -s ' ' | sed 's/ $//')"
 assert_eq "the picture is of the whole screen, and hers" "1024x768 ada" \
     "$(oss_file check/screen.png | od -An -tu1 -j 16 -N 8 | awk '{ print $3 * 256 + $4 "x" $7 * 256 + $8 }') $(oss_file check/pictures | awk '{ print $3 }')"
 assert_eq "the commands about files do what GNU's do on Linux" "" \
