@@ -105,6 +105,25 @@ diskutil apfs addVolume "$c" APFS Two; diskutil apfs addVolume "$c" APFSX Secret
 for v in One Two Secret; do sudo diskutil enableOwnership "/Volumes/$v"; (cd "/Volumes/$v" && quiet; if [ $v = Two ]; then python3 "$here/play.py" 9 120 .; else fill; fi); sync; list "/Volumes/$v" "several-$v"; done > "$OUT/several.log" 2>&1
 diskutil apfs listCryptoUsers "$c"; diskutil unmountDisk "$dev"; diskutil unmountDisk force "$c"; drop "$dev"; save several
 
+# Core Storage, as Macs had it from 2011 to 2017
+diskutil cs
+group() { diskutil cs list | grep "Logical Volume Group" | tail -1 | grep -o "[-0-9A-F]*$"; }
+volume() { diskutil cs list | grep "Logical Volume [-0-9A-F]*$" | tail -1 | grep -o "[-0-9A-F]*$"; }
+core() {
+    local how=$1 dev i; mkfile -n 300m "$W/core-$how.img"; dev=$(attach "$W/core-$how.img"); diskutil partitionDisk "$dev" GPT JHFS+ "Core $how" 100%; sleep 1
+    case $how in
+        new) diskutil unmountDisk "$dev"; diskutil cs create "Group" "${dev}s1"; printf 'größe 1' | diskutil cs createVolume "$(group)" jhfs+ "Core $how" 100% -stdinpassphrase ;;
+        plain) diskutil unmountDisk "$dev"; diskutil cs create "Group" "${dev}s1"; diskutil cs createVolume "$(group)" jhfs+ "Core $how" 100% ;;
+        changed) (cd "/Volumes/Core $how" && quiet; fill); printf 'größe 1' | diskutil cs convert "/Volumes/Core $how" -stdinpassphrase ;;
+        back) (cd "/Volumes/Core $how" && quiet; fill); diskutil cs convert "/Volumes/Core $how" ;;
+    esac
+    sleep 3; sudo diskutil enableOwnership "/Volumes/Core $how"
+    case $how in new|plain) (cd "/Volumes/Core $how" && quiet; fill) ;; esac
+    for i in $(seq 40); do diskutil cs list | grep -q "Conversion Progress: *[0-9]" || break; sleep 3; done
+    sync; diskutil cs list; list "/Volumes/Core $how" "core-$how"; diskutil unmountDisk "$dev"; diskutil unmount "/Volumes/Core $how"; diskutil cs list | head -5; drop "$dev"; save "core-$how"
+}
+for h in new plain changed back; do core $h; done > "$OUT/core.log" 2>&1
+
 # the disk of this Mac itself, read by us beside what it says: only counts and names are kept
 csrutil status; diskutil apfs list
 store=$(diskutil info -plist / | plutil -extract APFSPhysicalStores.0.APFSPhysicalStore raw -)
