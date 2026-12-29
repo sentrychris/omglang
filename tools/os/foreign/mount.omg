@@ -9,8 +9,12 @@
 # unless it is to be changed, and /dev/fuse. That part says what it has found, and answers the
 # kernel once root has mounted the disk. Without root there are no rights to lose, and it is all
 # one program.
+#
+# A btrfs can be on several disks. The part without rights says so, root's part looks for the others,
+# asks one more such program about each, and starts the first once more with all of them.
 
 import "std/json" as json
+import "std/list" as lists
 import "std/str" as str
 import "../../lang/say.omg" as lang
 import "../../unix/lib/cmd.omg" as cmd
@@ -18,6 +22,7 @@ import "../../unix/lib/secret.omg" as hidden
 import "change.omg" as change
 import "disk.omg" as disk
 import "open.omg" as opening
+import "others.omg" as places
 import "serve.omg" as serve
 
 alloc USAGE := "Usage: omg-mount DISK [DIR]        show the files on a disk in a directory
@@ -39,6 +44,9 @@ encrypted it. You are asked for it each time, and it is not stored.
                    and it says why. One whose files are there already to be read changes over
   --owner UID:GID  everything belongs to this user, who may read all of it
   --stay           do not go on in the background
+  --with DISK      this one has more of the same files, for btrfs on several disks. Without
+                   it omg-mount looks for them: beside a stick on other sticks, and beside a
+                   disk of the computer on its others
   --key FILE       open an encrypted disk with a file that Windows has made for that (.BEK)
   --input          read the password from the input, without asking
   --talk           for other programs: say as JSON what is needed, and read a line
@@ -102,13 +110,14 @@ proc secret_for(o, says) {
 }
 
 # Root's part talks with the one without rights, which has the disk: hear() gives a line from it,
-# or "" at the end, and tell(line) goes to it. Returns what that says when the disk is open.
+# or "" at the end, and tell(line) goes to it. Returns what that says when the disk is open, or when
+# it wants others.
 proc opened(o, hear, tell) {
     loop true {
         alloc line := hear()
         if line == "" { panic(lang.of("the part that reads the disk has ended")) }
         alloc said := json.parse(line)
-        if "fault" in said { panic(said.fault) }
+        if "fault" in said and wanted(said) == none { panic(said.fault) }
         if not ("wrong" in said) { return said }
         tell(json.stringify(secret_for(o, said)) + "\n")
     }
@@ -123,6 +132,77 @@ proc asking(say) {
         return json.parse(line)
     }
 }
+
+# --- files on several disks ---------------------------------------------------------------
+
+# What a disk says about the others that it belongs to, or none: {id, number, disks, made}.
+proc wanted(said) { return "wants" in said ? said.wants : none }
+
+# The paths of those others, as many as there are. ask(path) says which one it is, like wanted().
+proc others_of(o, path, wants, ask) {
+    alloc named := length(o.with) > 0
+    if wants == none {
+        if named { panic(f"the files on {path} are all on this disk") }
+        return []
+    }
+    alloc found := []
+    for p in named ? o.with : places.beside(path) {
+        alloc one := none
+        try { one := ask(p) } except e { if named { panic(disk.reason(e)) } }
+        if one != none and one.id == wants.id { append(found, {path: p, number: one.number, made: one.made}) } elif named { panic(f"{p} has nothing of the files on {path}") }
+    }
+    # An old copy of one can be there, too.
+    found := lists.sort_by(found, proc(a, b) { return b.made - a.made })
+    alloc out := []
+    alloc has := {}
+    has[wants.number] := true
+    for f in found {
+        if f.number in has { continue }
+        has[f.number] := true
+        append(out, f.path)
+    }
+    return out
+}
+
+# start(disks) gives {p, hear, tell} of the part without rights, with those disks beside the first one.
+# Returns [the same, what it said].
+proc started(o, path, start) {
+    alloc run := start([])
+    alloc said := opened(o, run.hear, run.tell)
+    alloc others := others_of(o, path, wanted(said), which_one)
+    if length(others) > 0 {
+        tcp_close(run.p.stdin)
+        process_wait(run.p.process, -1)
+        run := start(others)
+        said := opened(o, run.hear, run.tell)
+    }
+    if "fault" in said { panic(said.fault) }
+    return [run, said]
+}
+
+# What such a program without rights says about another disk.
+proc which_one(path) {
+    alloc how := {stdin: "null", stderr: "pipe", dir: "/", fds: disks_for([path])}
+    if user_ids().uid == 0 { how.user := NOBODY }
+    alloc p := process_start([myself(), "--read", path, sizes_of([path]), "--which"], how)
+    alloc line := _line(p.stderr)
+    process_wait(p.process, -1)
+    return line == "" ? none : wanted(json.parse(line))
+}
+
+# How it gets its disks: the first is number 3, and the others begin at 6. It hears how large they are.
+alloc FIRST_OTHER := 6
+proc disks_for(paths) {
+    alloc out := {}
+    for i, path in paths { out[f"{i == 0 ? 3 : FIRST_OTHER + i - 1}"] := file_open(path, "rb") }
+    return out
+}
+proc sizes_of(paths) { return list_join([f"{disk.size_of(p)}" for p in paths], ",") }
+proc with_others(d, sizes) {
+    for i in 1..length(sizes) { append(d.others, disk.open_handle(file_open(f"/dev/fd/{FIRST_OTHER + i - 1}", "rb"), sizes[i])) }
+    return d
+}
+proc _sizes(text) { return [int(n) for n in str.split(text, ",")] }
 
 # The number of what is at a path, without following links.
 proc find(fs, path) {
@@ -225,7 +305,7 @@ proc look_at(d, path) {
 proc look(what, d, path, rest, ask, ready, take) {
     if what == "--look" { return look_at(d, path) }
     alloc fs := opening.open(d, path, ask)
-    ready()
+    if not ready() { return none }
     if what == "--list" { list(fs, length(rest) > 0 ? rest[0] : "/") } else { copy(fs, rest[0], take) }
     return none
 }
@@ -233,7 +313,11 @@ proc look(what, d, path, rest, ask, ready, take) {
 proc look_alone(o, what, path, rest) {
     alloc w := what == "--get" ? Writer(rest[1]) : none
     try {
-        look(what, disk.open_file(path), path, rest, proc(says) { return secret_for(o, says) }, proc() { return none }, proc(b) { return w.take(b) })
+        alloc d := disk.open_file(path)
+        if what != "--look" {
+            d.others := [disk.open_file(p) for p in others_of(o, path, opening.wants(d), proc(p) { return opening.wants(disk.open_file(p)) })]
+        }
+        look(what, d, path, rest, proc(says) { return secret_for(o, says) }, proc() { return true }, proc(b) { return w.take(b) })
     } except e {
         if w == none { panic(disk.reason(e)) }
         w.failed(disk.reason(e))
@@ -245,10 +329,18 @@ proc look_alone(o, what, path, rest) {
 # contents of files through its stdout.
 proc look_as_root(o, what, path, rest) {
     alloc copies := what == "--get"
-    alloc how := {stdin: "pipe", stderr: "pipe", dir: "/", user: NOBODY, fds: {"3": file_open(path, "rb")}, env: speaks()}
-    if copies { how.stdout := "pipe" }
-    alloc p := process_start([myself(), "--read", path, f"{disk.size_of(path)}", what, *rest], how)
-    if what != "--look" { opened(o, proc() { return _line(p.stderr) }, proc(line) { return tcp_write(p.stdin, line) }) }
+    alloc start := proc(others) {
+        alloc paths := [path, *others]
+        alloc how := {stdin: "pipe", stderr: "pipe", dir: "/", user: NOBODY, fds: disks_for(paths), env: speaks()}
+        if copies { how.stdout := "pipe" }
+        alloc p := process_start([myself(), "--read", path, sizes_of(paths), what, *rest], how)
+        return {p: p, hear: proc() { return _line(p.stderr) }, tell: proc(line) { return tcp_write(p.stdin, line) }}
+    }
+    alloc p := none
+    if what == "--look" { p := start([]).p } else {
+        p := started(o, path, start)[0].p
+        tcp_write(p.stdin, "go on\n")
+    }
     alloc w := copies ? Writer(rest[1]) : none
     if copies {
         # The first byte says that there is a file, even if it is empty.
@@ -393,18 +485,22 @@ proc mount_at(o, path, dir) {
     }
     if dir[:1] != "/" { panic("the directory needs its whole path, from / on") }
     if not is_dir(dir) { panic(f"there is no directory {dir}") }
-    alloc size := disk.size_of(path)
-    alloc fds := {"3": file_open(path, "rb")}
+    alloc to := none
     alloc locked := false                           # a stick can have a switch for that
-    if o.write { try { fds["5"] := file_open(path, "rb+") } except e { locked := true } }
+    if o.write { try { to := file_open(path, "rb+") } except e { locked := true } }
     if locked and was != none { panic(lang.of("This disk is protected against writing.")) }
     alloc h := file_open("/dev/fuse", "rb+")
-    fds["4"] := h
     alloc uid := o.owner == none ? "" : f"{o.owner[0]}:{o.owner[1]}"
-    alloc how := {stdin: "pipe", stdout: "pipe", stderr: "null", group: true, dir: "/", fds: fds, env: speaks()}
-    if user_ids().uid == 0 { how.user := NOBODY }
-    alloc p := process_start([myself(), "--serve", path, f"{size}", uid, o.stay ? "tell" : "", has_key(fds, "5") ? "write" : ""], how)
-    alloc said := opened(o, proc() { return _line(p.stdout) }, proc(line) { return tcp_write(p.stdin, line) })
+    alloc [run, said] := started(o, path, proc(others) {
+        alloc paths := [path, *others]
+        alloc fds := {**disks_for(paths), "4": h}
+        if to != none { fds["5"] := to }
+        alloc how := {stdin: "pipe", stdout: "pipe", stderr: "null", group: true, dir: "/", fds: fds, env: speaks()}
+        if user_ids().uid == 0 { how.user := NOBODY }
+        alloc p := process_start([myself(), "--serve", path, sizes_of(paths), uid, o.stay ? "tell" : "", to != none ? "write" : ""], how)
+        return {p: p, hear: proc() { return _line(p.stdout) }, tell: proc(line) { return tcp_write(p.stdin, line) }}
+    })
+    alloc p := run.p
     if was != none { let_go(was, p, said) }
     alloc owner := o.owner ?? [0, 0]
     # OMG OS lets a volume go when everything is written. Linux waits for that when it knows that
@@ -453,17 +549,19 @@ proc _line(pipe) {
 # --- the part without rights ------------------------------------------------------------
 
 # It has the disk as descriptor 3 and /dev/fuse as 4, and the disk once more as 5, to write to it.
-proc answer_for(path, size, owner, tell, to_write) {
-    alloc [fs, d] := [none, none]
+proc answer_for(path, sizes, owner, tell, to_write) {
+    alloc [fs, d, wants] := [none, none, none]
     try {
-        d := to_write ? disk.open_both(file_open("/dev/fd/3", "rb"), file_open("/dev/fd/5", "wb"), size) : disk.open_handle(file_open("/dev/fd/3", "rb"), size)
+        alloc h := file_open("/dev/fd/3", "rb")
+        d := with_others(to_write ? disk.open_both(h, file_open("/dev/fd/5", "wb"), sizes[0]) : disk.open_handle(h, sizes[0]), sizes)
+        if length(sizes) == 1 { wants := opening.wants(d) }
         fs := opening.open(d, path, asking(proc(line) { emit line }))
     } except e {
-        emit json.stringify({fault: disk.reason(e)})
+        emit json.stringify({fault: disk.reason(e), wants: wants})
         return none
     }
     alloc writes := to_write and fs.writes
-    emit json.stringify({**json.parse(about(fs)), writes: writes, more: fs.more == "" ? "" : "-" + fs.more})
+    emit json.stringify({**json.parse(about(fs)), writes: writes, more: fs.more == "" ? "" : "-" + fs.more, wants: wants})
     alloc line := stdin_readline()                  # when it is mounted, and where
     if line == false or line == "" { return none }
     alloc dir := json.parse(line).at
@@ -477,18 +575,24 @@ proc answer_for(path, size, owner, tell, to_write) {
     return writes ? change.run(fs, how, h, to, ready) : serve.Server(fs, how).run(h, to, ready)
 }
 
-proc look_for(path, size, what, rest) {
+proc look_for(path, sizes, what, rest) {
     alloc err := file_open("/dev/stderr", "w")
     alloc say := proc(line) { return file_write(err, line + "\n") }
+    alloc wants := none
     try {
+        alloc d := with_others(disk.open_handle(file_open("/dev/fd/3", "rb"), sizes[0]), sizes)
+        if length(sizes) == 1 { wants := opening.wants(d) }
+        if what == "--which" { return say(json.stringify({wants: wants})) }
         alloc o := {out: none, ready: what == "--look"}
-        # It is open: nobody has to answer any more.
+        # It is open. If the files are on other disks, too, somebody has to say that this is all.
         alloc ready := proc() {
-            if not o.ready { say("{}") }
+            if o.ready { return true }
+            say(json.stringify({wants: wants}))
             o.ready := true
-            return none
+            alloc line := stdin_readline()
+            return line != false and line != ""
         }
-        look(what, disk.open_handle(file_open("/dev/fd/3", "rb"), size), path, rest, asking(say), ready, proc(b) {
+        look(what, d, path, rest, asking(say), ready, proc(b) {
             if o.out == none {
                 o.out := file_open("/dev/stdout", "wb")
                 file_write(o.out, string_bytes("+"))
@@ -496,7 +600,7 @@ proc look_for(path, size, what, rest) {
             return file_write(o.out, b)
         })
     } except e {
-        say(json.stringify({fault: disk.reason(e)}))
+        say(json.stringify({fault: disk.reason(e), wants: wants}))
         exit(1)
     }
     return none
@@ -512,10 +616,10 @@ proc _owner(text) {
 proc main(words) {
     if length(words) > 0 and words[0] in ["--serve", "--read"] { lang.use("") }
     if length(words) == 6 and words[0] == "--serve" {
-        return answer_for(words[1], int(words[2]), words[3] == "" ? none : _owner(words[3]), words[4] != "", words[5] != "")
+        return answer_for(words[1], _sizes(words[2]), words[3] == "" ? none : _owner(words[3]), words[4] != "", words[5] != "")
     }
-    if length(words) > 3 and words[0] == "--read" { return look_for(words[1], int(words[2]), words[3], words[4:]) }
-    alloc o := {what: "", rest: [], owner: none, stay: false, key: "", input: false, talk: false, asked: 0, write: false}
+    if length(words) > 3 and words[0] == "--read" { return look_for(words[1], _sizes(words[2]), words[3], words[4:]) }
+    alloc o := {what: "", rest: [], owner: none, with: [], stay: false, key: "", input: false, talk: false, asked: 0, write: false}
     alloc i := 0
     loop i < length(words) {
         alloc w := words[i]
@@ -530,6 +634,9 @@ proc main(words) {
             o.input := true
         } elif w == "--talk" {
             o.talk := true
+        } elif w == "--with" and i < length(words) {
+            append(o.with, words[i])
+            i += 1
         } elif w == "--key" and i < length(words) {
             o.key := words[i]
             i += 1
