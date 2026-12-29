@@ -1,4 +1,4 @@
-<!-- Translated from English page 400ccea1. -->
+<!-- Translated from English page a9a9cec5. -->
 
 # Configuración
 
@@ -15,7 +15,8 @@ red y las personas.
   velocidad va el puntero. Solo para uno que dice dónde están los dedos
 - **Fecha y hora**: quién pone en hora el reloj, servidores de la red o usted, 24 o 12 horas, y su
   lugar
-- **Sonido**: a qué volumen, para todo y para cada programa que suena
+- **Sonido**: a qué volumen, para todo y para cada programa que suena; a qué volumen está el
+  micrófono, cuál es y qué programas están escuchando
 - **Red**: cómo está conectado el equipo, y las redes inalámbricas; la dirección viene del
   router, o la escribe usted
 - **Cortafuegos**: quién puede llamar a este equipo, y a quién se ha rechazado últimamente. «Dejar entrar…» hace

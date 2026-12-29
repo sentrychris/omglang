@@ -1,4 +1,4 @@
-<!-- Translated from English page b5eb81be. -->
+<!-- Translated from English page db183d46. -->
 
 # Kiedy coś nie działa
 
@@ -49,6 +49,13 @@ Strona „Sieć” w ustawieniach mówi, co wie komputer. W terminalu:
 
 Czy jest wyciszony? Na pasku jest znak z głośnikiem, a w nim suwak dla każdego programu. Jeśli znaku nie ma, nie znaleziono karty
 dźwiękowej albo usługa się zakończyła: `service log sound` mówi, dlaczego, a `admin service restart sound` uruchamia ją znowu.
+
+## Inni mnie nie słyszą
+
+Naciśnij „Wypróbuj mikrofon” na stronie „Dźwięk” w ustawieniach i mów: wskaźnik obok musi się poruszać. Jeśli prawie się nie
+rusza, przesuń suwak nad nim w prawo. Jeśli jest kilka mikrofonów, wybierz właściwy. Niektóre zestawy słuchawkowe mają własny
+wyłącznik. Dopóki jakiś program nasłuchuje, na pasku przy krawędzi ekranu jest czerwony mikrofon, a kliknięcie go mówi, który to
+program.
 
 ## Złe litery
 
