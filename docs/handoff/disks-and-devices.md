@@ -27,13 +27,14 @@ Also there, or in the pull requests that are open on 2026-12-26:
 | Sound over USB, volume keys, `/dev/bus/usb` | [tools/os](../../tools/os/README.md) |
 | Recording, with HD Audio and on USB | [tools/os](../../tools/os/README.md#programs) |
 | Files of cameras (PTP) and phones (MTP), also in the file manager | [tools/usb](../../tools/usb/README.md), [folders](../../tools/folders/README.md), [file manager](../../tools/apps/files/README.md) |
+| Webcams: photos, the window "Camera" | [tools/camera](../../tools/camera/README.md) |
 | Printers on USB without a driver (IPP over USB) | [tools/print](../../tools/print/README.md) |
 | Scanning on the network and on USB (eSCL), passwords, copies; certificates that printers and scanners sign themselves | [tools/scan](../../tools/scan/README.md) |
 
-No camera, phone, printer or scanner was ever near the last three. The imitated ones behave oddly in
+No camera, phone, printer or scanner was ever near the last four. The imitated ones behave oddly in
 the ways that libmtp, libgphoto2, ipp-usb and sane-airscan make allowances for. When a real one
 does something new, teach it to the imitation first: `tests/fixtures/os/usb_media.omg` and
-`usb_printer.omg`, `tests/print/printer.omg`, `tests/scan/scanner.omg`.
+`usb_printer.omg`, `usb_webcam.omg`, `tests/print/printer.omg`, `tests/scan/scanner.omg`.
 
 ## Making the stick's files
 
@@ -71,7 +72,7 @@ with Secure Boot off. What its owner said in the window "First try", and what th
 | Clock | 360 days slow after the start, right once the network was there |
 | Sound | Left and right heard, codec 10EC0897 |
 | Battery, cable | Read, and followed for 18 minutes. It lost 6% in 8 minutes in which nothing much ran. What was written against that ([K48](kernel.md#how-deeply-the-processor-sleeps-k48)) has not run there yet |
-| USB | The stick; the camera and Bluetooth are seen and have no driver |
+| USB | The stick. The camera (322E:2103, USB 2.0, one of those that need no driver of their own) was seen before there was [a driver](../../tools/camera/README.md) for such cameras, which has not been tried there yet. Bluetooth is seen and has no driver |
 | Disk | An NVMe disk (Intel SSDPEKNU512GZ) and its partitions are read. From the stick of the first tries nothing is written to it. It is what the system was installed on, see below |
 | Switching off | Works. Sleep and the lid were not tried |
 
@@ -105,7 +106,9 @@ weeks, after an update, or when the battery runs empty while it writes.
 - Disks on USB that take several commands at a time (UASP): only tried with
   [QEMU's and imitated ones](../../tools/os/README.md#fast-usb-disks). One that gets into trouble goes
   on the older way, and the log says `goes on without UASP`.
-- No driver at all: volumes of a RAID, sound over HDMI, sound over USB on EHCI, OHCI and UHCI.
+- Webcams: only tried with [imitated ones](../../tests/camera/README.md). `camera show` says what
+  one can do. Cameras that are not on USB (Intel's IPU6) have no driver.
+- No driver at all: Bluetooth, volumes of a RAID, sound over HDMI, sound over USB on EHCI, OHCI and UHCI.
 
 ## Rules that are easy to break
 

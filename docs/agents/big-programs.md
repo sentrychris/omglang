@@ -846,6 +846,21 @@ kernel leaves something is in the part `panic` of `os-boot`.
   of `tests/os-boot.sh`. Docs: its [`README.md`](../../tools/usb/README.md),
   [`tests/usb/README.md`](../../tests/usb/README.md).
 
+## Webcams: `tools/camera/`
+
+`omg-camera` is the window, and the command when it is called `camera`
+([its README](../../tools/camera/README.md)). Suite: `tests/run.sh camera`, with
+cameras that do not exist. The part `webcam` of `tests/os-boot.sh` has one of them
+at the kernel.
+
+- `lib/uvc.omg` reads descriptors, `lib/camera.omg` speaks with the camera and never
+  waits, `lib/view.omg` is the window. Pictures are put together in
+  `tools/usb/raw/talk.omg` (`film`), which `tests/usb/films.omg` tries.
+- What a real camera does and ours does not belongs into
+  `tests/fixtures/os/usb_webcam.omg` first, as a new mood.
+- What `camera.omg` says goes to the command as it is; the window has whole sentences
+  for each of them in `WHY` (`lib/view.omg`), and the suite `lang` compares the two.
+
 ## Wireless networks: `tools/wifi/`
 
 `omg-wifi`, a service that drives an adapter on USB, joins networks and gives
