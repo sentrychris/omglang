@@ -64,7 +64,7 @@ osc_start() {
 osc_said() {
     local quiet=0 size=0 now
     while [ "$quiet" -lt $((OSC_TIMEOUT * 10)) ]; do
-        if grep -q "test: $1: .*" "$OSC_LOG"; then
+        if whole_lines "$OSC_LOG" | grep -q "test: $1: .*"; then
             sed -n "s/.*test: $1: *//p" "$OSC_LOG" | head -n 1 | tr -d '\r'
             return 0
         fi
