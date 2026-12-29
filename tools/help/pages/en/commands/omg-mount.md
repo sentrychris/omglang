@@ -49,7 +49,8 @@ Linux. It says how many disks are there.
 
 If a disk of a Mac has several volumes, each is a directory. Some can be encrypted and others not: with an
 empty password you only see the others. The disk inside of a newer Mac (since about 2018) can only be read by
-that Mac.
+that Mac, and one that an older Mac started from while it was encrypted (FileVault, 2011 to 2017) cannot be read
+here yet. Sticks and external disks can.
 
 The backups on a disk of Time Machine are in its directory `Time Machine`, one for each time. Macs also keep
 some older states of their own files. They are in `.snapshots`, which `ls` and the file manager only show when you
