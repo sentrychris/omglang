@@ -43,7 +43,7 @@ What is being done in each lane, and what to take if nobody has it:
 | I | | I9 needs a person: no update can be published without a key |
 | T | T29, T30, T31, T38 | |
 
-**Numbers.** New items take the next free one: L57, K66, D9, G68, I14, T39, P3.
+**Numbers.** New items take the next free one: L58, K66, D9, G68, I14, T39, P3.
 Those below them that are not in this list are given out. New decisions: 67, or
 the next free one when the pull request goes in.
 
@@ -71,6 +71,7 @@ the next free one when the pull request goes in.
 | L54 | M | taken | **`omg --check` follows values through the whole program**, also where no types are written |
 | L55 | S | taken | **Errors that say what was probably meant**, for a wrong name of a variable, a proc or a member |
 | L56 | S | taken | **Large programs on macOS**: `omg FILE` interprets a program of more than about 4 MB of machine code without a word, 100 times slower, because omg's own heap fills all the memory that is within reach of its code (`native_place(): no memory within reach`). A repair was tried on a Mac and goes in with the next change to `src/` |
+| L57 | S | open; written | **What `omg-lsp` lacks**: tried on Windows, its help page in the other languages, and the VS Code extension using it in place of the server of its own |
 | L22 | S | open, put off | **Memory after a caught error, in C builds.** Machine code gives everything back. Through C the variables of the procs that were left stay in memory: 111 to 1,081 bytes for each error. A trial with `__attribute__((cleanup))`, `-fexceptions` and `_Unwind_ForcedUnwind` works with gcc and clang, not with MinGW. It costs 5 µs for an error instead of 0.16, and clang takes 160 s for `omg` instead of 130 |
 | L24 | S | mostly finished | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own. Not measured again since large tables became data |
 | L31 | S | open | **Dead keys in windows of the runtime.** On other X servers `´` and `e` make `e` in a program that uses `window_open`. Windows of the toolkit have them, and so does everything on the desktop of OMG |
