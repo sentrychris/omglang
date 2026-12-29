@@ -26,7 +26,7 @@ machines() {
     done
 }
 some="$(machines ubuntu-latest 3), $(machines windows-latest 3)"
-rest="$(machines ubuntu-24.04-arm 2), $(machines macos-latest 3)"
+rest="$(machines ubuntu-24.04-arm 2), $(machines macos-latest 2)"
 all="[$some, $rest]"
 some="[$some]"
 if [ "${1:-}" = --rest ]; then echo "[$rest]"; exit 0; fi

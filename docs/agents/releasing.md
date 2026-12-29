@@ -77,7 +77,8 @@ pre-release.
 ## When it goes wrong
 
 - *The job for macOS is cancelled after 15 minutes:* GitHub had no machine for it.
-  Start the failed jobs again; for 0.2.0 it took three times.
+  In the workflow CI it starts again by itself; in this one, start the failed jobs again.
+  For 0.2.0 it took three times.
 - *Nothing is published yet:* start the failed run again if the fault was
   not in the commit. Otherwise delete the tag
   (`git push origin :vX.Y.Z`), mend it on `main`, and tag again.
