@@ -37,7 +37,7 @@ What is being done in each lane, and what to take if nobody has it:
 | Lane | Being done | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
 | L | L37, then L46; L51 to L56 beside them | Nothing: all changes to `src/` go through one thread, which rebuilds `bin/` for the others |
-| K | K52, then K51; keys for the brightness (K48); disks of Macs (K64); holes that an attack finds (K65) | K63: what is left of checking disks |
+| K | K52, then K51; disks of Macs (K64); holes that an attack finds (K65) | K63: what is left of checking disks |
 | D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
 | G | G49, G54, G62, G63, G64, G66, G67 | G61 and G65: what PDF documents and mail still lack |
 | I | | I9 needs a person: no update can be published without a key |
@@ -84,7 +84,7 @@ the next free one when the pull request goes in.
 | K63 | S | open | **What is left of checking disks**: the installer's "Repair" repairs damaged files by itself, and a notice in the desktop when the kernel says that a disk should be checked |
 | K51 | S | open, after K52 | **Load, beside Linux, what is left**: fio and pgbench on OMG OS and on Linux in the same machine. stress-ng is done ([how](docs/handoff/kernel.md#how-to-test)) |
 | K52 | M | taken | **Calls that Linux has and OMG OS not**: a few small ones ([list](docs/handoff/kernel.md#what-comes-next-in-this-order)), extended attributes, `io_uring`, landlock, futexes with priority inheritance, seccomp filters that ask another program, times of reading. What programs have used, `/proc`, `/sys`, holes in files and the size of pipes are done |
-| K48 | M | taken | **Longer on the battery.** Deep idle states and the processor's speed are done, on an imitated processor only ([ADR 58](docs/adr/0058-how-deeply-a-processor-sleeps.md)). Left: keys for the brightness, and what a real notebook says: `admin omg-power compare` with the cable out, eight minutes. [The first laptop](docs/handoff/disks-and-devices.md#the-first-laptop) lost 6% of its battery in 8 minutes in which it did next to nothing |
+| K48 | M | waits for a notebook | **Longer on the battery.** Deep idle states, the processor's speed and the brightness of the screen are done, with imitated hardware only ([ADR 58](docs/adr/0058-how-deeply-a-processor-sleeps.md), [power](tools/power/README.md)). Left is what a real notebook says: `admin omg-power compare` with the cable out, eight minutes, and whether its keys and its screen do it; then `_DSM` of the device LPS0. [The first laptop](docs/handoff/disks-and-devices.md#the-first-laptop) lost 6% of its battery in 8 minutes in which it did next to nothing |
 | K40 | L | taken; reading (XFS came last), and writing to NTFS and ext4, are finished | **Disks of other systems**: those of Windows (NTFS, BitLocker) and with ext4, ext3 and ext2 can be changed ([ADR 48](docs/adr/0048-writing-to-disks-of-windows.md), [ADR 52](docs/adr/0052-writing-to-disks-of-linux.md)), tried with no disk of a person. btrfs is read as Linux would after a crash, and on several disks (RAID0, 1, 10, 5, 6). Left: writing to btrfs and XFS. Dropped: unlocking BitLocker with the chip in the computer, which gives the key only to the Windows that it was made for |
 | K64 | M | taken | **Disks of Macs**: reading APFS and HFS+ |
 | K65 | M | taken | **An attack on the running system**, as somebody with an account or a program without rights would try it. What it finds is repaired, with a test |
