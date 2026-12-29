@@ -143,8 +143,14 @@ proc rt_big_asked(size) {
     return 0
 }
 
+# Room that is put aside for what is said when there is no memory left. No page of it is
+# used before that, so it costs a program nothing but addresses.
+alloc LAST_ROOM := 65536
+alloc rt_last_room := 0
+
 proc rt_heap_init() {
-    rt_bins := os_alloc(4096)
+    rt_bins := os_alloc(4096 + LAST_ROOM)
+    rt_last_room := rt_bins + 4096
     return 0
 }
 
@@ -1110,6 +1116,11 @@ proc rt_collect() {
         return 0
     }
     alloc room := (holders * 8 + 4095) & -4096
+    if room > 0 and not os_has_room(room) {
+        # No memory for this either. The program goes on without, as far as it gets.
+        rt_count_all()
+        return 0
+    }
     alloc bottom := 0
     if room > 0 {
         bottom := os_alloc(room)
@@ -2668,40 +2679,66 @@ proc rt_trace_line(pc) {
 
 alloc TRACEBACK_HEAD := "Traceback (most recent call last):\n"
 
+alloc rt_where_else := 0       # says it for a program inside of this one (at_no_memory)
+
+# There is no memory left. That is no error that an `except` could take: it would
+# have none for what it does either. The program ends, and says where it was.
+proc rt_out_of_memory() {
+    # Not even for that, or before there was a heap.
+    if rt_last_room == 0 { os_die("out of memory\n") }
+    rt_heap_ptr := rt_last_room
+    rt_heap_end := rt_last_room + LAST_ROOM - 16
+    rt_last_room := 0
+    rt_out_flush()
+    if rt_err != 0 { __poke64(rt_err + 8, 0) }
+    if rt_where_else { __icall0(rt_where_else) }
+    rt_traceback(__rbp(), 0)
+    rt_err_line("out of memory")
+    return os_exit(1)
+}
+
 # `known`: is it an error that comes again, with its places in rt_trail?
 proc rt_traceback(bp, known) {
     rt_buf_str(rt_err_buf(), TRACEBACK_HEAD)
-    # Collect the return addresses that are lines, innermost first.
-    alloc depth := 0
-    alloc p := bp
-    loop p != 0 {
-        depth := depth + 1
-        p := __peek64(p)
-    }
-    alloc pcs := rt_alloc(depth * 8 + 8)
+    # The return addresses that are lines, innermost first. Of those that are not shown
+    # none is kept: there can be a million, and no memory for them. So behind the innermost
+    # is a ring with the outermost.
+    alloc pcs := rt_alloc((2 * TRACE_ENDS + 1) * 8)
     alloc last := known == 1 ? 0 - 1 : 0
+    alloc near := TRACE_ENDS - last
     alloc code_end := __peek32(rt_prog_at + 96)
-    depth := 0
-    p := bp
+    alloc depth := 0
+    alloc co := Co(rt_co_now)
+    alloc p := bp
     loop p != 0 {
         alloc pc := __peek64(p + 8) - 1
         if rt_trace_row(pc) != 0 {
-            __poke64(pcs + depth * 8, pc)
+            __poke64(pcs + (depth < near ? depth : near + (depth - near) % TRACE_ENDS) * 8, pc)
             depth := depth + 1
         }
         # Where it is raised again. In a proc of the compiler's own that is no line.
         if last < 0 and __ult(pc - rt_code_at, code_end) { last := depth }
         p := __peek64(p)
+        # A coroutine has a stack of its own. Who ran it stands still on another one.
+        if p == 0 and co != 0 {
+            co := co.back
+            if co != 0 { p := __peek64(co.sp + 8) }
+        }
     }
     # Outermost first. The one that is raised again is in the trail.
     if last < 0 { last := 0 }
-    alloc more := depth - last - 2 * TRACE_ENDS
+    alloc more := depth - near - TRACE_ENDS
     alloc i := depth
     loop i > last {
         i := i - 1
-        if i < last + TRACE_ENDS or i >= depth - TRACE_ENDS {
-            rt_trace_line(__peek64(pcs + i * 8))
-        } elif i == last + TRACE_ENDS {
+        if i < near or i >= depth - TRACE_ENDS {
+            rt_trace_line(__peek64(pcs + (i < near ? i : near + (i - near) % TRACE_ENDS) * 8))
+            # When there is no memory left the text is not to become long.
+            if rt_last_room == 0 and __peek64(rt_err + 8) > 4096 {
+                os_say(__peek64(rt_err), __peek64(rt_err + 8))
+                __poke64(rt_err + 8, 0)
+            }
+        } elif i == near {
             rt_buf_str(rt_err_buf(), "  ... ")
             rt_buf_int(rt_err_buf(), more)
             rt_buf_str(rt_err_buf(), more == 1 ? " more call ...\n" : " more calls ...\n")

@@ -119,23 +119,36 @@ fi
 # it, every way: the line, the column and all calls of the traceback.
 section "Conformance: where errors are"
 
-PLACES=tests/places/errors.omg
-places_ways=(interpreter "'$OMG_NATIVE' --vm $PLACES")
-[ "$(omg_default_target)" = c ] || places_ways+=(run "'$OMG_NATIVE' $PLACES")
-"$OMG_NATIVE" --build "$PLACES" "$CONF_DIR/places" >/dev/null 2>&1
-places_ways+=(AOT "'$CONF_DIR/places'")
-if [ "$(omg_default_target)" != c ] && [ -n "$(omg_c_compiler)" ]; then
-    "$OMG_NATIVE" --build --target c "$PLACES" "$CONF_DIR/places_c" >/dev/null 2>&1
-    places_ways+=("AOT through C" "'$CONF_DIR/places_c'")
-fi
-if command -v node >/dev/null 2>&1; then
-    "$OMG_NATIVE" --emit-js "$PLACES" "$CONF_DIR/places.js" >/dev/null 2>&1
-    places_ways+=(JavaScript "node '$CONF_DIR/places.js'")
-fi
-out=$("$OMG_NATIVE" tests/places/compare.omg "$PLACES" "${places_ways[@]}" 2>&1 | tr -d '\r')
+# ways_of FILE NAME ARGUMENT: all ways to run FILE, in places_ways: a name and a command each. In
+# JavaScript the command has ARGUMENT.
+ways_of() {
+    places_ways=(interpreter "'$OMG_NATIVE' --vm $1")
+    [ "$(omg_default_target)" = c ] || places_ways+=(run "'$OMG_NATIVE' $1")
+    "$OMG_NATIVE" --build "$1" "$CONF_DIR/$2" >/dev/null 2>&1
+    places_ways+=(AOT "'$CONF_DIR/$2'")
+    if [ "$(omg_default_target)" != c ] && [ -n "$(omg_c_compiler)" ]; then
+        "$OMG_NATIVE" --build --target c "$1" "$CONF_DIR/$2_c" >/dev/null 2>&1
+        places_ways+=("AOT through C" "'$CONF_DIR/$2_c'")
+    fi
+    if command -v node >/dev/null 2>&1; then
+        "$OMG_NATIVE" --emit-js "$1" "$CONF_DIR/$2.js" >/dev/null 2>&1
+        places_ways+=(JavaScript "node '$CONF_DIR/$2.js' $3")
+    fi
+}
+
+ways_of tests/places/errors.omg places ""
+out=$("$OMG_NATIVE" tests/places/compare.omg tests/places/errors.omg "${places_ways[@]}" 2>&1 | tr -d '\r')
 case "$out" in
     *" 0 wrong") pass "each error is where it is marked ($out)" ;;
     *) fail "each error is where it is marked" "$(head -n 40 <<< "$out")" ;;
+esac
+
+section "Conformance: no memory left"
+ways_of tests/places/memory.omg memory texts
+out=$("$OMG_NATIVE" tests/places/compare.omg --lines tests/places/memory.omg "${places_ways[@]}" 2>&1 | tr -d '\r')
+case "$out" in
+    *" 0 wrong") pass "the program ends and says where that was ($out)" ;;
+    *) fail "the program ends and says where that was" "$(head -n 40 <<< "$out")" ;;
 esac
 
 # === In a coroutine ===================================================
