@@ -28,7 +28,7 @@ fichiers sont dans `/media`. Avant de la retirer, cliquez là sur son nom avec l
 et choisissez « Éjecter » : un message dit quand tout est écrit.
 
 Les clés et les cartes mémoire sont en FAT32 ou en exFAT, que le système sait lire et écrire. Les
-fichiers de Windows (NTFS) et de Linux (ext4, btrfs) ne peuvent qu’être lus. Ceux de Windows peuvent
+fichiers de Windows (NTFS) et de Linux (ext4, btrfs, XFS) ne peuvent qu’être lus. Ceux de Windows peuvent
 être modifiés après un clic sur « Autoriser les modifications... », dans le même menu que
 « Éjecter ». Si une clé est chiffrée, le bureau demande son mot de passe.
 

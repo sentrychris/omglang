@@ -27,7 +27,7 @@ Dateien sind in `/media`. Bevor Sie ihn herausziehen, klicken Sie dort mit der r
 auf seinen Namen und wählen „Auswerfen“: Eine Nachricht sagt, wann alles geschrieben ist.
 
 Sticks und Speicherkarten haben FAT32 oder exFAT, die gelesen und geschrieben werden. Dateien
-von Windows (NTFS) und Linux (ext4, btrfs) lassen sich nur lesen. Die von Windows lassen sich
+von Windows (NTFS) und Linux (ext4, btrfs, XFS) lassen sich nur lesen. Die von Windows lassen sich
 ändern, nachdem Sie im selben Menü wie „Auswerfen“ „Änderungen erlauben...“ gewählt haben. Wenn
 ein Stick verschlüsselt ist, fragt der Desktop nach seinem Passwort.
 
