@@ -11,7 +11,8 @@
 # names as the end. The descriptors of an endpoint are a ring here, so adding work means to
 # move the end.
 #
-# Not here: sound (isochronous transfers).
+# With sound and webcams a descriptor is marked with the millisecond that it is for, and the
+# controller waits for that (old_iso.omg).
 
 # === Registers (BAR 0) ======================================================
 
@@ -35,6 +36,7 @@ alloc OH_PORTS         := 0x54
 
 alloc OH_BY_FOUR       := 0x003           # of five turns four are for control
 alloc OH_TIMES_ON      := 0x004
+alloc OH_TIMED_ON      := 0x008           # at the end of those lists, for sound
 alloc OH_CONTROL_ON    := 0x010
 alloc OH_BULK_ON       := 0x020
 alloc OH_STATE         := 0x0C0
@@ -71,6 +73,7 @@ alloc ED_NEXT          := 12
 
 alloc ED_LOW           := 0x2000
 alloc ED_SKIP          := 0x4000
+alloc ED_TIMED         := 0x8000          # its pieces are of the other kind, 32 bytes
 alloc ED_HALTED        := 1               # in ED_HEAD
 alloc ED_TOGGLE        := 2
 
@@ -87,6 +90,12 @@ alloc OT_QUIET         := 0x00E00000      # no interrupt
 alloc OT_TOGGLE        := 0x02000000      # is in bit 24, not with the endpoint
 alloc OT_NOT_DONE      := 0xF0000000
 
+# Of a piece with a time, 32 bytes. The first half has the same fields, but for the page
+# instead of OT_AT. Then come 16 bits for each of up to 8 packets, and we have one: where it
+# begins, and later how it went.
+alloc OT_PACKETS       := 16
+alloc OT_UNTOUCHED     := 0xE000
+
 # In the page of an endpoint.
 alloc OH_SETUPS        := 128
 alloc OH_ROWS          := 1024
@@ -97,25 +106,35 @@ proc oh_reg(hc) {
 }
 
 proc oh_row(e, place) {
-    return OldEnd(e).rows + place * 16
+    return OldEnd(e).rows + place * OldEnd(e).stride
 }
 
 # === An Endpoint ============================================================
 
 proc oh_open(e) {
     e := OldEnd(e)
-    if e.kind == 1 { return 0 }
     e.hard := e.page
     e.setups := e.page + OH_SETUPS
     e.rows := e.page + OH_ROWS
+    e.stride := 16
     e.places := OH_PLACES
     return e.kind != 3 or uo_take_time(e, uo_slow_load(e)) != 0
+}
+
+proc oh_open_timed(e) {
+    e := OldEnd(e)
+    e.hard := e.page
+    e.rows := e.page + OH_ROWS
+    e.stride := 32
+    e.places := OH_PLACES
+    return uo_take_time(e, uo_slow_load(e))
 }
 
 # In the middle of a piece the toggle is there, and with the endpoint only when it is done.
 proc oh_toggle(e) {
     e := OldEnd(e)
     alloc head := __peek32(e.hard + ED_HEAD)
+    if e.kind == 1 { return 0 }
     if e.kind != 0 and (head & -16) != __peek32(e.hard + ED_TAIL) {
         alloc chars := __peek32(phys_to_virt(head & -16) + OT_CHARS)
         if (chars & OT_TOGGLE) != 0 { return (chars >> 23) & ED_TOGGLE }
@@ -129,6 +148,7 @@ proc oh_aim(e, anew) {
     alloc way := e.kind == 0 ? 0 : (e.inward != 0 ? 2 : 1)
     alloc chars := e.address | (__lsr(e.number, 1) << 7) | (way << 11) | (e.packet << 16)
     if e.speed == USB_LOW { chars := chars | ED_LOW }
+    if e.kind == 1 { chars := chars | ED_TIMED }
     __poke32(e.hard + ED_CHARS, chars)
     __poke32(e.hard + ED_HEAD, virt_to_phys(oh_row(e, e.first)) | toggle)
     return __poke32(e.hard + ED_TAIL, virt_to_phys(oh_row(e, uo_place(e, e.count))))
@@ -157,6 +177,48 @@ proc oh_put(e, place, what, inward, toggle, len) {
     return __poke32(row + OT_CHARS, chars)
 }
 
+# One packet for the millisecond `when`.
+proc oh_put_timed(e, place, len, when) {
+    e := OldEnd(e)
+    alloc row := oh_row(e, place)
+    alloc from := __peek64(uo_at)
+    alloc part := PAGE_SIZE - (from & (PAGE_SIZE - 1))
+    alloc end := len <= part ? from + len - 1 : __peek64(uo_at + 8) + len - part - 1
+    if len == 0 {
+        # Where nothing begins must be behind its end, on one page.
+        from := virt_to_phys(e.page) + 1
+        end := from - 1
+    }
+    __poke32(row + OT_AT, from & -4096)
+    __poke32(row + OT_END, end)
+    __poke32(row + OT_NEXT, virt_to_phys(oh_row(e, place + 1 == e.places ? 0 : place + 1)))
+    __poke32(row + OT_PACKETS, OT_UNTOUCHED | (from & (PAGE_SIZE - 1)) | (OT_UNTOUCHED << 16))
+    __poke32(row + OT_PACKETS + 4, 0xE000E000)
+    __poke32(row + OT_PACKETS + 8, 0xE000E000)
+    __poke32(row + OT_PACKETS + 12, 0xE000E000)
+    __poke32(row + OT_CHARS, OT_NOT_DONE | OT_QUIET | (when & 0xFFFF))
+    return 1
+}
+
+proc oh_seen_timed(e, place) {
+    e := OldEnd(e)
+    alloc row := oh_row(e, place)
+    alloc code := __lsr(__peek32(row + OT_CHARS), 28)
+    if code >= 14 or (__peek32(e.hard + ED_HEAD) & -16) == virt_to_phys(row) { return -1 }
+    alloc packet := __peek32(row + OT_PACKETS) & 0xFFFF
+    alloc len := OldPiece(uo_piece(e, place)).len
+    uo_left := len
+    if packet >= OT_UNTOUCHED { return CC_MISSED }
+    code := packet >> 12
+    if code == 0 or code == 9 {
+        uo_left := e.inward != 0 ? max2(len - (packet & 0x7FF), 0) : 0
+        return CC_OK
+    }
+    if code == 8 { return CC_BABBLE }
+    if code == 12 or code == 13 { return CC_BAD_DATA }
+    return CC_LOST
+}
+
 proc oh_go(e) {
     e := OldEnd(e)
     __mfence()
@@ -167,7 +229,7 @@ proc oh_go(e) {
 # There is something new for the list that the endpoint is on.
 proc oh_new(e) {
     e := OldEnd(e)
-    if e.kind == 3 { return 1 }
+    if (e.kind & 1) != 0 { return 1 }
     __mfence()
     return __poke32(oh_reg(e.hc) + OH_COMMAND, e.kind == 0 ? OH_NEW_CONTROL : OH_NEW_BULK)
 }
@@ -217,10 +279,11 @@ proc oh_partly(e) {
 # === The Lists ==============================================================
 
 # Each list begins with an endpoint that is skipped: 63 for the branches, then one for control
-# and one for bulk.
+# and one for bulk. Those with a time for each packet are behind one more, which is the end of
+# all branches, as the controller wants it.
 proc oh_front(e) {
     e := OldEnd(e)
-    alloc n := e.kind == 3 ? uo_branch(e.level, e.branch) : (e.kind == 0 ? UO_BRANCHES : UO_BRANCHES + 1)
+    alloc n := e.kind == 3 ? uo_branch(e.level, e.branch) : UO_BRANCHES + (e.kind == 0 ? 0 : (e.kind == 1 ? 2 : 1))
     return OldHost(__peek64(e.hc + HC_OWN)).lists + n * 16
 }
 
@@ -239,7 +302,7 @@ proc oh_list(e) {
 proc oh_unlist(e) {
     e := OldEnd(e)
     alloc regs := oh_reg(e.hc)
-    alloc on := e.kind == 3 ? 0 : (e.kind == 0 ? OH_CONTROL_ON : OH_BULK_ON)
+    alloc on := (e.kind & 1) != 0 ? 0 : (e.kind == 0 ? OH_CONTROL_ON : OH_BULK_ON)
     alloc flags := hal_irq_save()
     __poke32(e.hard + ED_CHARS, __peek32(e.hard + ED_CHARS) | ED_SKIP)
     __poke32(regs + OH_CONTROL, __peek32(regs + OH_CONTROL) & ~on)
@@ -362,10 +425,11 @@ proc oh_start(hc) {
     __memset(own.table, 0, PAGE_SIZE)
     __memset(own.loads, 0, 32 * 4)
     alloc i := 0
-    loop i < UO_BRANCHES + 2 {
+    loop i < UO_BRANCHES + 3 {
         __poke32(own.lists + i * 16 + ED_CHARS, ED_SKIP)
         i += 1
     }
+    __poke32(own.lists + ED_NEXT, virt_to_phys(own.lists + (UO_BRANCHES + 2) * 16))
     alloc level := 1
     loop level < UO_LEVELS {
         alloc b := 0
@@ -390,7 +454,7 @@ proc oh_start(hc) {
     __poke32(regs + OH_STATUS, 0x7FFFFFFF)
     __poke32(regs + OH_INTR_OFF, 0xFFFFFFFF)
     # It has to work within 2 ms after the reset.
-    __poke32(regs + OH_CONTROL, (__peek32(regs + OH_CONTROL) & OH_WAKES) | OH_BY_FOUR | OH_TIMES_ON | OH_CONTROL_ON | OH_BULK_ON | OH_WORKS)
+    __poke32(regs + OH_CONTROL, (__peek32(regs + OH_CONTROL) & OH_WAKES) | OH_BY_FOUR | OH_TIMES_ON | OH_TIMED_ON | OH_CONTROL_ON | OH_BULK_ON | OH_WORKS)
     alloc longest := __udiv(6 * (interval - 210), 7)
     __poke32(regs + OH_INTERVAL, ((__peek32(regs + OH_INTERVAL) & 0x80000000) ^ 0x80000000) | (longest << 16) | interval)
     __poke32(regs + OH_LISTS_START, __udiv(interval * 9, 10))
