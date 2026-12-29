@@ -88,14 +88,29 @@ bytecode without `Bytes` is the same as before. `--check` knows for most builtin
 take a list of bytes, and [tables.omg](../../tests/types/tables.omg) compares that with what
 they do.
 
+### Types in the toolchain
+
+L37. Nearly every proc in `src/` says what it takes and gives. What a type may be was written down by
+a compiler that notes the kind of each argument and result while the suites run, compared with what
+`kinds.omg` proves, and then tried: the omg with types makes the same bytes of the programs in this
+repository as the one without, and says nothing new about damaged ones. Rules that came out of it:
+
+- A proc that gives nothing has no result type. Neither has one that gives what a proc it was handed gives.
+- `false` often stands for "there is none" in the compiler. Write `Bool | List` then, and look at
+  where the variable starts: `alloc x := false ... return x` is not seen by `--check`.
+- What holds values of the guest in `vm.omg` has no type.
+- An empty case in a syntax tree is `false`, a target can be a name or a pattern: `Bool | String | List`.
+
+omg became 327 kB smaller (4.6 %) and as fast as before.
+
 ## Next, in this order
 
-1. L37. Add types to the shared libraries in `tools/lib` and `tools/ui` and to
-   the toolchain. Start with a module and check the programs that import it.
+1. L37 goes on in `tools/lib` and then `tools/ui`. Start with a module and check the programs that
+   import it.
 2. Of the 1,800 `except` blocks in the repository nearly all take every error. Where one means a
    missing key or a missing file, say so.
 3. Errors at run time name a line and no column. Fields of classes cannot have types
-   ([ADR 13](../adr/0013-optional-types.md)). `src/` has few types itself.
+   ([ADR 13](../adr/0013-optional-types.md)).
 4. Workers on Windows (`std/workers` works one after the other there). Compression, TLS and HTTP are
    in `tools/lib`, not in `std/`.
 5. Speed: `rt_index` with a dict and a text, `length(self.x)`, `list_pop` and `has_key` in place,
