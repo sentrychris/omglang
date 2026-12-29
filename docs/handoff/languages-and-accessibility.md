@@ -1,6 +1,6 @@
 # Languages, accessibility and packages: where this work stands
 
-As of 2026-12-26. It covers text in
+As of 2026-12-29. It covers text in
 every direction, the screen reader and its voice, Braille displays, input
 methods, the desktop in 19 languages including English, the help window, and packages with the
 Software program. How each part works stands in its own guide; this page has
@@ -15,7 +15,8 @@ what the guides do not say.
 | Input methods, the list of emoji | `tools/typing/README.md`, `tests/typing/README.md` | [21](../adr/0021-input-methods-in-the-program.md) | `typing` |
 | Texts, dates, sorting in 18 languages besides English | `tools/lang/README.md` | [26](../adr/0026-the-desktop-in-other-languages.md) | `lang` |
 | Help pages, `man`, F1 | `tools/help/README.md` | | `help` |
-| Packages, `omg-pkg`, Software | `docs/13-packages.md`, `docs/14-keeping-a-list.md` | [11](../adr/0011-packages.md), [46](../adr/0046-programs-for-everybody.md), [81](../adr/0081-packages-for-everybody.md) | `pkg`, `software`; `tests/pkg/web.sh` by hand |
+| Reading scans | `tools/ocr/README.md` | [66](../adr/0066-reading-scans.md) | `ocr`, `scan`, `documents` |
+| Packages, `omg-pkg`, Software | `docs/13-packages.md` | [11](../adr/0011-packages.md), [46](../adr/0046-programs-for-everybody.md) | `pkg`, `software` |
 
 ## What a new program with a window has to do
 
@@ -52,6 +53,17 @@ what the guides do not say.
 - The screen that asks for the password of an encrypted disk speaks all languages
   ([how](../../tools/os/crypt/README.md#the-parts)), but nothing reads it aloud, and no Braille display works there. Letters
   of a typed password that Inter does not have, such as Hebrew ones, are boxes when somebody has them shown.
+- Reading scans (`tools/ocr`, item G67). [What it cannot do](../../tools/ocr/README.md#limits) stands in its guide:
+  handwriting, Japanese and Chinese from top to bottom, TIFF. What would help most, in this order:
+  - Pages that are pale, noisy or full of unknown words take 5 to 20 seconds, because all scripts and
+    sides are tried one after the other (`_script` and `_language` in `read.omg`). Trying them at the same
+    time would cost nothing in quality.
+  - The order of what is read on pages of magazines with many photos (`layout.omg`).
+  - Copying the words of a photo in Pictures. The reader can do it, the window has no way to it.
+  - More languages. `ocr -L` lists what there is; Tesseract has networks for 100 more
+    (`make_models.omg` takes the lists of words out of a file, and `languages.omg` needs a line).
+  - It was measured with few pages in most scripts, and most of them are old: whoever has scans of today's letters
+    with their text should measure again. No real scanner has been tried with it.
 - Bluetooth displays, and those with a protocol of their own. Braille displays
   on USB that speak HID work on Linux and on OMG OS, at the login screen too; `tests/os-system.sh`
   plugs an imitated one into QEMU.
