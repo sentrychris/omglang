@@ -154,7 +154,9 @@ classes (multiples of 16 up to 1024 bytes, powers of two above) and
 header. Small classes are carved from chunks obtained from the system
 (`mmap` on Linux, `VirtualAlloc` on Windows); a block of 256 KiB or
 more is mapped and unmapped on its own, up to a sixteenth larger than
-asked for.
+asked for. On Windows the runtime chooses the addresses itself, from a random
+one between 16 and 24 TiB on, so that a copy of the program finds them free
+([decision 71](adr/0071-copies-on-windows.md)).
 
 Memory is reclaimed by reference counting, strings included. A value
 in a variable or on the operand stack owns one count; moving a value
