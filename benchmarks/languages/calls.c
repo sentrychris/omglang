@@ -6,6 +6,6 @@ static int64_t fib(int64_t n) {
 
 int main(int argc, char **argv) {
     char answer[32];
-    sprintf(answer, "%ld", (long)fib(size(argc, argv, 32)));
+    sprintf(answer, "%lld", (long long)fib(size(argc, argv, 32)));
     finish(answer);
 }
