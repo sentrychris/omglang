@@ -950,6 +950,19 @@ in the open" "$(br_bank http://bank.test; br_bank https://bank.test; br_bank htt
     assert_eq "files come over HTTPS, and to a page from there in no other way" "not saved: the page came over HTTPS, and this would not
 not saved: the page came over HTTPS, and this would not
 packed" "$(cat "$BR_W/leads.txt"; ls "$BR_W/safe")"
+
+    # The proxy answers in the place of the server, before anything is encrypted.
+    for br_c in curl wget; do "$OMG_NATIVE" --build tools/unix/$br_c.omg "$BR_W/$br_c" >/dev/null 2>&1; done
+    br_way() {
+        br_bank "https://bank.test$1" | tr '\n' ' '
+        echo
+        "$BR_W/curl" -sS -x 127.0.0.1:$BR_PORT --cacert "$BR_W/bank.pem" "https://bank.test$1/account" 2>&1; echo " $?"
+        https_proxy=http://127.0.0.1:$BR_PORT "$BR_W/wget" -t 1 -qO- --ca-certificate "$BR_W/bank.pem" "https://bank.test$1/account" 2>&1; echo " $?"
+    }
+    assert_eq "the browser, curl and wget get through a proxy to a server" "safe 
+safe 0
+safe 0" "$(br_way "")"
+    assert_eq "... and believe nothing that the proxy itself says in its name" "" "$(br_way :444 | grep -E 'forged|safe| 0$')"
     kill $br_pid $br_proxy 2>/dev/null
     wait $br_pid $br_proxy 2>/dev/null
     BR_TLS_PORT=$((BR_TLS_PORT + 1))
