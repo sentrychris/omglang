@@ -370,6 +370,17 @@ What a program tells about its work, for whoever runs it. [More](log.md)
 - [`log.with(fields: Dict, level: String? := none): Logger`](log.md#with): A logger that writes these fields in each line, for one module or one request.
 - [`log.enabled(level: String): Bool`](log.md#enabled): Is a line of this level written?
 
+## std/config
+
+The settings of a program: what is usual, a file, and the environment, which wins. [More](config.md)
+
+- [`config.Value(kind: String | Dict, options: Dict)`](config.md#value): What is known about one setting.
+- [`config.value(kind: String, options: Dict := {}): Value`](config.md#value): One setting of a shape, when its usual value does not say enough.
+- [`config.load(shape: Dict, options: Dict := {}): Dict`](config.md#load): The settings of a program, as a dict that looks like the shape.
+- [`config.show(shape: Dict, settings: Dict): Dict`](config.md#show): The settings with `***` in place of each secret that is not empty, to write them into a log.
+- [`config.describe(shape: Dict, env: String? := none): String`](config.md#describe): A text for people with all settings, one in a line, for `--help`: the name, the variable of the environment when `env` is given, what is needed, what is usual, and `about`.
+- [`config.parse_env(text: String): {String}`](config.md#parse_env): The variables of a file such as `.env`, which many programs read:
+
 ## std/errors
 
 Taking an error apart. [More](errors.md)
