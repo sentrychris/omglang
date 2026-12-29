@@ -571,6 +571,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-flex-nested.txt)" "$(br_page tests/browser/pages/js/flex-nested.html)"
     assert_eq "currentcolor is inherited as this word, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-own-colours.txt)" "$(br_page tests/browser/pages/js/own-colours.html)"
+    assert_eq "pictures in shadow trees: they come like any other" \
+        "$(tr -d '\r' < tests/browser/want/js-shadows-pictures.txt)" "$(br_page tests/browser/pages/js/shadows-pictures.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \
