@@ -1174,6 +1174,91 @@ assert_contains "--test on the interpreter" "5 test(s): 2 passed, 2 failed, 1 sk
 printf ';;;omg\nimport "std/test" as test\nproc test_x() { test.eq(1, 1 }\n' > "$TMPDIR_TEST/test_procs/broken_test.omg"
 assert_contains "--test on a file that is not written correctly" "FAIL  broken_test.omg (" "$(test_procs --test broken_test.omg)"
 
+# === omg --cover =========================================================
+section "Driver: omg --cover"
+
+mkdir -p "$TMPDIR_TEST/cover/parts" "$TMPDIR_TEST/cover/packages/other"
+cat > "$TMPDIR_TEST/cover/parts/area.omg" <<'EOF'
+;;;omg
+proc area(shape, factor := 1) {
+    if shape.kind == "circle" { return 3 * shape.r * shape.r }
+    if shape.kind == "square" {
+        defer emit "square"
+        return shape.side * shape.side * factor
+    }
+    try {
+        raise("ValueError", "no shape: " + shape.kind)
+    } except e: KeyError {
+        emit "never"
+    }
+}
+class Counter {
+    proc init() { self.n := 0 }
+    proc more() {
+        self.n += 1
+
+        return self
+    }
+}
+if false { emit "is not compiled" }
+EOF
+printf ';;;omg\nproc other() { return 1 }\nemit other()\n' > "$TMPDIR_TEST/cover/packages/other/other.omg"
+cat > "$TMPDIR_TEST/cover/main.omg" <<'EOF'
+;;;omg
+import "parts/area.omg" as a
+import "packages/other/other.omg" as other
+import "std/str" as str
+emit str.upper("a") + a.area({kind: "square", side: 3})
+if length(args) > 1 { exit(int(args[1])) }
+a.area({kind: "line"})
+emit "not reached"
+EOF
+cat > "$TMPDIR_TEST/cover/area_test.omg" <<'EOF'
+;;;omg
+import "parts/area.omg" as a
+import "std/test" as test
+proc test_square() { test.eq(a.area({kind: "square", side: 3}), 9) }
+proc test_line() { test.raises(proc() { a.area({kind: "line"}) }, "ValueError") }
+EOF
+printf ';;;omg\nimport "parts/area.omg" as a\nemit a.Counter().more().n\n' > "$TMPDIR_TEST/cover/more_test.omg"
+cover_here() {
+    (cd "$TMPDIR_TEST/cover" && "$OMG_NATIVE" "$@" 2>&1; echo "exit code $?") | tr -d '\r' | sed -E 's/[0-9]+ ms/N ms/'
+}
+cover_expected='1
+square
+A9
+  ran  statements  file
+  60%         3/5  main.omg
+                   never ran: 7-8
+  41%        5/12  parts/area.omg
+                   never ran: 3:33, 8-19
+  47%        8/17  all 2 files'
+assert_eq "--cover says which statements never ran" "$cover_expected
+exit code 5" "$(cover_here --cover main.omg 5)"
+assert_eq "--cover on the interpreter" "$cover_expected
+exit code 0" "$(cover_here --vm --cover main.omg 0)"
+cover_out=$(cover_here --cover main.omg)
+assert_contains "--cover of a program that an error ends" "ValueError: no shape: line" "$cover_out"
+assert_contains "and what ran until then" "  58%        7/12  parts/area.omg" "$cover_out"
+assert_eq "--test --cover adds up what all tests ran" "square
+  PASS  area_test.omg (2 tests, N ms)
+1
+  PASS  more_test.omg (N ms)
+---
+3 test(s): 3 passed, 0 failed (N ms)
+
+  ran  statements  file
+  83%       10/12  parts/area.omg
+                   never ran: 3:33, 11
+omg --cover: 83 percent ran, and 90 were asked for
+exit code 1" "$(cover_here --test --cover --at-least 90 --lcov lines.info)"
+assert_eq "--lcov writes the lines for other programs" "DA:3,0 DA:4,1 DA:5,1 DA:6,1 DA:8,1 DA:9,1 DA:11,0 DA:15,1 DA:17,1 DA:19,1 DA:22,1 LF:11 LH:9 end_of_record" \
+    "$(tr -d '\r' < "$TMPDIR_TEST/cover/lines.info" | grep -v '^SF:.*area.omg$' | tr '\n' ' ' | sed 's/ $//')"
+assert_contains "--cover --std tells of the library too" "/std/str.omg" "$(cover_here --cover --std main.omg 0 | tr '\\' '/')"
+assert_eq "--cover of a program that does not compile has no report" "1 exit code 1" \
+    "$(printf ';;;omg\nemit (1\n' > "$TMPDIR_TEST/cover/broken.omg"; cover_here --cover broken.omg | grep -c SyntaxError) $(cover_here --cover broken.omg | tail -n 1)"
+assert_contains "--cover needs a program" "usage: omg --cover" "$(cover_here --cover --at-least)"
+
 assert_exit_code "--test on missing path → exit 1" 1 \
     "$OMG_NATIVE" --test "$TMPDIR_TEST/no_such_test_dir"
 
