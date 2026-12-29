@@ -48,12 +48,35 @@ File "shop.omg", line 15: `-` does not work for List and Int
 File "shop.omg", line 21: Basket has no field or method 'totl' (did you mean 'total'?)
 ```
 
-It works out what each variable can hold from everything that is stored
-into it, and from [types](03-language-tour.md#types-where-you-want-them)
-where they are written. Where it does not know, it says nothing, so a
-report is worth reading: the line fails every time it runs (or it puts
-something into a `[Int]` that is no Int, which nothing tests later).
-The more parameters have a type, the more it finds.
+It follows every value through the whole program, from the line that makes
+it through calls, fields, lists and dicts to the lines that use it, in all
+files together. Types need not be written for that. In this program, two
+lines are reported:
+
+```omg
+class Basket {
+    proc init() { self.items := [] }
+    proc add(name, price) { append(self.items, {name: name, price: price}) }
+}
+proc total(basket) {
+    alloc sum := 0
+    for item in basket.items { sum += item.prize }     # nothing puts 'prize' into this dict
+    return sum
+}
+alloc b := Basket()
+b.add("tea", 3)
+b.add("milk")                                          # add() takes 2 arguments, not 1
+emit total(b)
+```
+
+What it says is worth reading: the line fails each time it runs (or it puts
+something into a `[Int]` that is no Int, which nothing tests later). It says
+nothing about a line that can be right for one of the values that get there,
+about a field that only some of the objects have, about what comes from files
+and other programs, and about a proc that this program never calls. To have a
+proc looked at that nothing calls yet, write [types](03-language-tour.md#types-where-you-want-them)
+for its parameters. In a file that is imported, a line behind a test may be
+meant for other programs, so less is said there.
 
 A syntax error comes with its line, the column (`12:18` is line 12,
 column 18, counted in characters) and often a hint. Errors further down
