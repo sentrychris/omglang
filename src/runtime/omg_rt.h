@@ -618,8 +618,10 @@ static void omg_trail_note(const OmgStr *full, int depth) {
  * innermost, and says how many there are between them. As in the other runtimes. */
 #define OMG_TRACE_ENDS 20
 
+#define OMG_TRACEBACK_HEAD "Traceback (most recent call last):\n"
+
 static void omg_emit_traceback(const char *fullmsg) {
-    omg_err_text("Traceback (most recent call last):\n");
+    omg_err_text(OMG_TRACEBACK_HEAD);
     /* Top-level entry: where main called the outermost frame from. */
     if (omg_frame_top > 0) {
         const OmgFrame *first = &omg_frame_stack[0];
@@ -2449,6 +2451,24 @@ static Value omg_builtin_error_trail_back(Value text, Value places) {
     omg_trail.n = places.v.y->len / (int)sizeof(OmgFrame);
     omg_trail.of = text.v.s;
     return omg_bool(0);
+}
+
+/* traceback(): what an uncaught error would have shown of the one that was
+ * caught last, from the proc with the `try` on, and without its text. "" when
+ * there was none. It is written where that is, and taken out of there. */
+static Value omg_builtin_traceback(void) {
+    size_t before = omg_err.len;
+    if (omg_trail.n > 0) omg_err_text(OMG_TRACEBACK_HEAD);
+    for (int i = 0; i < omg_trail.n; i++) {
+        const OmgFrame *f = &omg_trail.at[i];
+        omg_trace_line(f->call_file_idx, f->call_line, f->name);
+    }
+    char *buf;
+    size_t n = omg_err.len - before;
+    OmgStr *s = omg_str_alloc_raw(n, OMG_STR_CHARS_UNSET, &buf);
+    if (n > 0) memcpy(buf, omg_err.p + before, n);
+    omg_err.len = before;
+    return omg_str_from_obj(s);
 }
 
 /* The value as something a byte list can hold, or an error. */
@@ -12332,6 +12352,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "fork") == 0)              return omg_builtin_fork();
         if (strcmp(n, "tcp_pair") == 0)          return omg_builtin_tcp_pair();
         if (strcmp(n, "interrupted") == 0)       return omg_builtin_interrupted();
+        if (strcmp(n, "traceback") == 0)         return omg_builtin_traceback();
     }
     if (argc == 1) {
         if (strcmp(n, "print") == 0)           return omg_builtin_print(a[0]);

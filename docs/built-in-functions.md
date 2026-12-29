@@ -144,6 +144,7 @@ name on the command line is in the list `args`, and [`std/cli`](std/cli.md) read
 | `panic(msg)` / `raise(msg)` | raise a `RuntimeError` with this text |
 | `raise(kind, msg)` | raise an error of another kind: `raise("ValueError", "too long")`. Any name will do |
 | `raise()` | in an `except` block: raise again what was caught |
+| `traceback()` | in an `except` block: where the error came from, the text that would have been printed if nothing had caught it, without its last line |
 | `exit_with_error(msg)` | write the text to the error output and end the program with exit code 1. Nothing catches that |
 
 ```omg
