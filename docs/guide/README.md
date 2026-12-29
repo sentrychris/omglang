@@ -19,7 +19,7 @@ different here.
 | [8. Files and data](08-files-and-data.md) | Read a folder of bank statements and add them up |
 | 9 and 10 | A web service, and data from other computers: these pages come with `std/http` and `std/fetch`, which are being made. Until then, [the HTTP server](../09-http-server.md) |
 | [11. A program with a window](11-window.md) | Buttons, fields and a picture that you draw |
-| [12. Classes](12-classes.md) | Values and what can be done with them in one place, and several kinds of a thing |
+| [12. Classes](12-classes.md) | Values and what can be done with them in one place, several kinds of a thing, and what `+` means for them |
 | [13. A project](13-project.md) | Who owes whom after a trip: several files, tests, and a program to give away |
 | [14. Where next](14-where-next.md) | Speed, packages, C, web pages, and the rest of the manual |
 

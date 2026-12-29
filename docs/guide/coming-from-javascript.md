@@ -117,8 +117,9 @@ emit [3, 20, 100] == [100, 20, 3]       # false
 
 - `omg --build program.omg program` makes one file that runs without Node, on a computer that
   has nothing of it.
-- A misspelt name is an error before the program begins. `omg --check` finds wrong calls and
-  fields that are not there in the whole program, and types may be written where you want them.
+- A misspelt name, or a call with a wrong number of values, is an error before the program begins. `omg --check`
+  finds fields that are not there and wrong kinds of values in the whole program, and types may be written where
+  you want them. They are tested when the program runs, too.
 - One program is everything: `--fmt` is prettier, `--test` a test runner, `--profile` a
   profiler, [`omg-pkg`](../13-packages.md) is npm.
 - `omg --emit-js program.omg program.js` turns your program into JavaScript when you need it in
