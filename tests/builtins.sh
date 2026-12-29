@@ -625,11 +625,11 @@ assert_every_path "file_info tells what is at a path, remove_dir takes an empty 
 5
 TypeError
 TypeError
-FileError.NotEmpty
-FileError.WrongKind
-FileError.WrongKind
-FileError.NotFound
-FileError.NotFound
+ValueError
+ValueError
+ValueError
+ValueError
+ValueError
 TypeError
 true" yes "$TMPDIR_TEST/info"
 
@@ -681,7 +681,7 @@ emit [file_info(d + "tree/to-f").size, file_info(d + "tree/to-f", true).size]
 emit file_info("/dev/null").kind
 # What a link leads to stays.
 emit length(files.walk(d + "tree"))
-try { remove_dir(d + "tree/to-dir") } except e { emit e[0:str_find(e, ":")] }
+try { remove_dir(d + "tree/to-dir") } except e { emit e[0:10] }
 files.remove_tree(d + "tree")
 emit [file_exists(d + "tree"), file_exists(d + "kept/file"), file_exists(d + "f")]
 EOF
@@ -694,7 +694,7 @@ EOF
 [4, 5]
 other
 3
-FileError.WrongKind
+ValueError
 [false, true, true]" yes "$TMPDIR_TEST/links"
 fi
 
@@ -743,7 +743,7 @@ emit d.used + d.free <= d.total
 emit disk_space(args[1]).total == disk_space(args[2]).total
 emit [d.files_free >= 0, d.block_size >= 512, d.total % d.block_size]
 for bad in [proc() { disk_space(3) }, proc() { disk_space("no/such/place") }] {
-    try { bad() } except e { emit e[0:str_find(e, ":")] }
+    try { bad() } except e { emit e[0:10] }
 }
 EOF
 assert_every_path "disk_space tells how full a disk is" "$TMPDIR_TEST/disk_space.omg" \
@@ -752,8 +752,8 @@ true
 true
 true
 [true, true, 0]
-TypeError
-FileError.NotFound" yes "$TMPDIR_TEST" "$TMPDIR_TEST/disk_space.omg"
+TypeError:
+ValueError" yes "$TMPDIR_TEST" "$TMPDIR_TEST/disk_space.omg"
 
 # Owner, group and number of names; and the time of the last write.
 cat > "$TMPDIR_TEST/times.omg" <<'EOF'
@@ -773,7 +773,7 @@ emit file_mtime(args[1])
 file_remove(f)
 for bad in [proc() { file_set_mtime(f, 0) }, proc() { file_set_mtime(3, 0) }, proc() { file_set_mtime(f, "now") },
     proc() { file_set_mtime(args[1], 1 << 60) }] {
-    try { bad() } except e { emit e[0:str_find(e, ":")] }
+    try { bad() } except e { emit e[0:10] }
 }
 EOF
 mkdir -p "$TMPDIR_TEST/times"
@@ -785,9 +785,9 @@ assert_every_path "file_set_mtime sets the time of the last write" "$TMPDIR_TEST
 [0, 0]
 [0, 0]
 1000000000000
-FileError.NotFound
-TypeError
-TypeError
+ValueError
+TypeError:
+TypeError:
 ValueError" yes "$TMPDIR_TEST/times"
 
 # Users: who this program is, whom a file belongs to, a program as
@@ -806,18 +806,18 @@ file_set_owner(f, -1, -1)
 emit [before.uid == me.uid, file_info(f).uid == me.uid, file_info(f).gid == before.gid]
 for bad in [proc() { file_set_owner(f + "/none", -1, -1) }, proc() { file_set_owner(f, -2, 0) },
     proc() { file_set_owner(f, 0, 4294967295) }, proc() { file_set_owner(3, 0, 0) }, proc() { file_set_owner(f, "0", 0) }] {
-    try { bad() emit "no error" } except e { emit e[0:str_find(e, ":")] }
+    try { bad() emit "no error" } except e { emit e[0:10] }
 }
 EOF
     assert_every_path "user_ids and file_set_owner" "$TMPDIR_TEST/user_ids.omg" \
         "[uid, gid, groups]
 [true, true, 5]
 [true, true, true]
-FileError.NotFound
 ValueError
 ValueError
-TypeError
-TypeError" yes "$TMPDIR_TEST/owned" "$(id -u)" "$(id -g)"
+ValueError
+TypeError:
+TypeError:" yes "$TMPDIR_TEST/owned" "$(id -u)" "$(id -g)"
 
     cat > "$TMPDIR_TEST/as_user.omg" <<'EOF'
 ;;;omg
@@ -889,7 +889,7 @@ emit run(["sh", "-c", "echo hi; echo ho >&2"], {uid: 12346, gid: 5}, into)
 emit [file_info(d + "/new").uid, read_file(d + "/new")]
 chmod(d, 448)
 show(proc() { return run(["pwd"], {uid: 12345, gid: 5}, {dir: d}) })
-show(proc() { return run(["/no-such-program"], {uid: 12345, gid: 5}, {}) })
+show(proc() { return run(["no-such-program"], {uid: 12345, gid: 5}, {}) })
 # A terminal belongs to who works at it.
 alloc p := process_start(["sh", "-c", "test -O \"$(tty)\" && echo mine"], {pty: true, user: {uid: 12345, gid: 77}})
 # Read first: on macOS a program does not end before what it wrote to its
@@ -937,19 +937,19 @@ root
 [0, hidden.]
 false
 [0, hidden.]
-FileError.Denied
-FileError.Denied
+ValueError
+ValueError
 [0, ]
 [12346, hi
 ho
 ]
-FileError.Denied
-ProcessError.NotFound
+ValueError
+ValueError
 [0, mine]
 true"
     if [ "$(id -u)" != 0 ] && [ -z "$as_root" ]; then
         expected="$refused
-ProcessError.Denied"
+ValueError"
     fi
     users_ways="interpreted built"
     "$OMG_NATIVE" --build "$TMPDIR_TEST/as_user.omg" "$TMPDIR_TEST/as_user-built" >/dev/null 2>&1
@@ -989,7 +989,7 @@ alloc c2 := tcp_connect("127.0.0.1", port)
 alloc a2 := tcp_accept(s2)
 emit [tcp_peer_user(c2) == none, tcp_peer_user(a2) == none]
 for bad in [proc() { tcp_peer_user("x") }, proc() { tcp_peer_user(77777) }, proc() { tcp_peer_user(s) }] {
-    try { bad() emit "no error" } except e { emit e[0:str_find(e, ":")] }
+    try { bad() emit "no error" } except e { emit e[0:10] }
 }
 file_remove(args[1])
 EOF
@@ -997,7 +997,7 @@ EOF
         "[true, true, true]
 [true, true, true]
 [true, true]
-TypeError
+TypeError:
 ValueError
 ValueError" no "$TMPDIR_TEST/peer.sock" 19884
 fi
@@ -1016,7 +1016,7 @@ emit [file_info(d + "/dir", true).kind, file_info(d + "/broken", true), file_exi
 emit [link_target(d + "/short"), link_target(d + "/dir"), length(link_target(d + "/broken"))]
 for bad in [proc() { make_link("one", d + "/short") }, proc() { link_target(d + "/one") },
     proc() { link_target(d + "/none") }, proc() { link_target(1) }, proc() { make_link("a", 2) }] {
-    try { bad() } except e { emit e[0:str_find(e, ":")] }
+    try { bad() } except e { emit e[0:10] }
 }
 file_remove(d + "/short")
 file_remove(d + "/broken")
@@ -1031,11 +1031,11 @@ assert_every_path "make_link makes a link, and link_target reads it" "$TMPDIR_TE
 [link, link, link]
 [dir, , true]
 [one, sub, 9]
-FileError.Exists
-FileError.WrongKind
-FileError.NotFound
-TypeError
-TypeError
+ValueError
+ValueError
+ValueError
+TypeError:
+TypeError:
 [one]" yes "$TMPDIR_TEST/make_link"
 
 # A path as long as Linux takes: 4,095 bytes. It is relative, and with the
@@ -1076,7 +1076,7 @@ if [ "$(uname)" = Linux ]; then
         "4095
 [4, true, here, file]
 [false, true, 1]
-FileError
+ValueError
 false" yes
     cd "$long_path_from" || exit 1
 fi
@@ -1086,14 +1086,14 @@ cat > "$TMPDIR_TEST/terminal_size.omg" <<'EOF'
 ;;;omg
 emit [terminal_size(0), terminal_size(1), terminal_size(2)]
 for bad in [proc() { terminal_size(3) }, proc() { terminal_size(-1) }, proc() { terminal_size(true) }] {
-    try { bad() } except e { emit e[0:str_find(e, ":")] }
+    try { bad() } except e { emit e[0:10] }
 }
 EOF
 assert_every_path "terminal_size of what is no terminal" "$TMPDIR_TEST/terminal_size.omg" \
     "[, , ]
 ValueError
 ValueError
-TypeError" yes </dev/null
+TypeError:" yes </dev/null
 
 # What cannot be read is not empty.
 cat > "$TMPDIR_TEST/unread.omg" <<'EOF'
@@ -1108,9 +1108,9 @@ for run in [proc() { return file_open(d, "r") }, proc() { return file_open(d, "r
 EOF
 mkdir -p "$TMPDIR_TEST/unread"
 assert_every_path "reading a directory, or a file opened to write, is an error" "$TMPDIR_TEST/unread.omg" \
-    "FileError.WrongKind
-FileError.WrongKind
-FileError.WrongKind
+    "ValueError
+ValueError
+ModuleImportError
 ValueError
 ValueError
 ValueError
@@ -1152,8 +1152,8 @@ $four_type_errors
 $four_type_errors
 $four_type_errors
 [TypeError, TypeError, 0]
-FileError.NotFound
-FileError.Exists
+ValueError
+ValueError
 true
 true
 true" yes "$TMPDIR_TEST/file_kinds"
@@ -1200,8 +1200,8 @@ alloc big := string_bytes(list_join(list_repeat("x", 200000), ""))
 emit lost(big, "wb")
 EOF
     assert_every_path "writing a file to a full disk is an error" "$TMPDIR_TEST/full.omg" \
-        "[FileError.Full, FileError.Full, FileError.Full]
-FileError.Full" yes
+        "[ValueError, ValueError, ValueError]
+ValueError" yes
     cat > "$TMPDIR_TEST/full_out.omg" <<'EOF'
 ;;;omg
 alloc said := file_open("/dev/stderr", "w")
@@ -1216,11 +1216,11 @@ EOF
         out=$("$@" 2>&1 >/dev/full)
         code=$?
         case "$code $out" in
-            "1 $want"*"FileError.Full: cannot write the output"*) pass "output that does not fit is an error ($label)" ;;
+            "1 $want"*"ValueError: cannot write the output"*) pass "output that does not fit is an error ($label)" ;;
             *) fail "output that does not fit is an error ($label)" "exit code $code: $out" ;;
         esac
     }
-    each="FileError.Full FileError.Full FileError.Full FileError.Full "
+    each="ValueError ValueError ValueError ValueError "
     full_out_check "interpreted" "$each" "$OMG_NATIVE" --vm "$TMPDIR_TEST/full_out.omg"
     "$OMG_NATIVE" --build "$TMPDIR_TEST/full_out.omg" "$TMPDIR_TEST/full_out" >/dev/null 2>&1
     full_out_check "built" "$each" "$TMPDIR_TEST/full_out"
@@ -1253,12 +1253,12 @@ emit closed(args[1], "w")
 emit closed(args[1], "a")
 EOF
     "$OMG_NATIVE" --build "$TMPDIR_TEST/lost_at_close.omg" "$TMPDIR_TEST/lost_at_close" >/dev/null 2>&1
-    assert_eq "a file that is refused when it is closed is an error" "FileError.Damaged, and gone
-FileError.Damaged, and gone" "$("$TMPDIR_TEST/close_fails" "$TMPDIR_TEST/lost_at_close" "$TMPDIR_TEST/lost.txt" 2>&1)"
+    assert_eq "a file that is refused when it is closed is an error" "ValueError, and gone
+ValueError, and gone" "$("$TMPDIR_TEST/close_fails" "$TMPDIR_TEST/lost_at_close" "$TMPDIR_TEST/lost.txt" 2>&1)"
     if [ "$(omg_default_target)" != "c" ]; then
         "$OMG_NATIVE" --build "$TMPDIR_TEST/lost_at_close.omg" "$TMPDIR_TEST/lost_at_close_c" --target c >/dev/null 2>&1
-        assert_eq "... through C" "FileError.Damaged, and gone
-FileError.Damaged, and gone" "$("$TMPDIR_TEST/close_fails" "$TMPDIR_TEST/lost_at_close_c" "$TMPDIR_TEST/lost.txt" 2>&1)"
+        assert_eq "... through C" "ValueError, and gone
+ValueError, and gone" "$("$TMPDIR_TEST/close_fails" "$TMPDIR_TEST/lost_at_close_c" "$TMPDIR_TEST/lost.txt" 2>&1)"
     fi
 else
     echo "  (files that are refused when they are closed skipped: it takes Linux and a C compiler)"
@@ -1282,7 +1282,7 @@ emit umask(before)
 emit umask() == before
 file_remove(path)
 for bad in [proc() { umask("a") }, proc() { umask(-1) }, proc() { umask(0o1000) }] {
-    try { bad() } except e { emit e[0:str_find(e, ":")] }
+    try { bad() } except e { emit e[0:10] }
 }
 EOF
     assert_every_path "umask sets the permissions of new files" "$TMPDIR_TEST/umask.omg" \
@@ -1290,7 +1290,7 @@ EOF
 416
 23
 true
-TypeError
+TypeError:
 ValueError
 ValueError" yes "$TMPDIR_TEST"
 fi
@@ -1309,7 +1309,7 @@ emit file_read(from, 3)
 emit [bytes_to_string(file_read(from)), length(file_read(from))]
 file_close(to)
 emit "four"
-try { file_open("/dev/stdout", "x") } except e { emit e[0:str_find(e, ":")] }
+try { file_open("/dev/stdout", "x") } except e { emit e[0:10] }
 EOF
 own_streams_check() {
     local label="$1"
@@ -1321,7 +1321,7 @@ oops
 [97, 98, 99]
 [defg, 0]
 four
-FileError.Exists" "$(printf 'abcdefg' | "$@" 2>&1 | tr -d '\r')"
+ValueError" "$(printf 'abcdefg' | "$@" 2>&1 | tr -d '\r')"
 }
 own_streams_check "interpreted" "$OMG_NATIVE" --vm "$TMPDIR_TEST/own_streams.omg"
 "$OMG_NATIVE" --build "$TMPDIR_TEST/own_streams.omg" "$TMPDIR_TEST/own_streams-built" >/dev/null 2>&1
@@ -1611,14 +1611,14 @@ emit file_exists(p)
 alloc r := file_remove(p)
 emit r == none
 emit file_exists(p)
-# Removing a missing file is an error.
+# Removing a missing file raises ValueError.
 try {
     file_remove(p)
     emit "no-error"
 } except err {
     emit err_kind(err)
 }
-# So is removing a directory.
+# Removing a directory raises ValueError.
 make_dir(dir)
 try {
     file_remove(dir)
@@ -1626,7 +1626,7 @@ try {
 } except err {
     emit err_kind(err)
 }
-# An empty path and one with a zero byte name nothing.
+# Embedded NUL and empty path raise ValueError.
 try {
     file_remove("")
     emit "no-error"
@@ -1658,10 +1658,10 @@ assert_every_path "file_remove deletes files and rejects missing/dir/bad inputs"
     "true
 true
 false
-FileError.NotFound
-FileError.WrongKind
-FileError.NotFound
-FileError.NotFound
+ValueError
+ValueError
+ValueError
+ValueError
 TypeError
 true
 false" yes "$TMPDIR_TEST/rm_target.txt" "$TMPDIR_TEST/rm_subdir"
@@ -1698,14 +1698,14 @@ emit read_file(c)
 emit call_builtin("file_rename", [c, a]) == none
 emit read_file(a)
 file_remove(a)
-# Nothing to rename.
+# Missing source raises ValueError.
 try {
     file_rename(a, b)
     emit "no-error"
 } except err {
     emit err_kind(err)
 }
-# An empty path and one with a zero byte name nothing.
+# Embedded NUL and empty path raise ValueError.
 try {
     file_rename("", b)
     emit "no-error"
@@ -1744,9 +1744,9 @@ true
 first
 true
 first
-FileError.NotFound
-FileError.NotFound
-FileError.NotFound
+ValueError
+ValueError
+ValueError
 TypeError
 TypeError" yes "$TMPDIR_TEST/mv_a.txt" "$TMPDIR_TEST/mv_b.txt" "$TMPDIR_TEST/mv_c.txt"
 

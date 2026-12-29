@@ -21,7 +21,7 @@ mkdir -p "$WORK/bin" "$WORK/tools" "$WORK/run/bin"
 
 section "Shell: interpreted"
 
-if [ -n "$OMG_WINDOWS" ]; then
+if [ "$(omg_default_target)" = "windows-x64" ]; then
     echo "  (skipped: the shell does not run on Windows)"
     return 0 2>/dev/null || exit 0
 fi

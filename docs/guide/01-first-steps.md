@@ -3,30 +3,30 @@
 ## Get OMG
 
 OMG is one program, `omg`. It runs your programs, makes finished applications out of them,
-and needs nothing else on your computer. One line gets it. On Linux and macOS, in a terminal:
+and needs nothing else on your computer.
+
+<!-- omg: not tested -->
+```console
+$ git clone https://github.com/sentrychris/omglang
+$ cd omglang
+$ bin/omg --version
+```
+
+This is all on Linux and on Windows (there it is `bin\omg.exe`) with an ordinary PC
+processor. For a Mac, or Linux on ARM, [the quickstart](../01-quickstart.md) has the one
+command that is needed besides. Without git, take the file for your system from the
+[releases](https://github.com/sentrychris/omglang/releases).
+
+So that you can type `omg` in any folder, put the folder `bin` into your `PATH`. On Linux
+and macOS this line does it, and in `~/.profile` it does it for good:
 
 <!-- omg: not tested -->
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sentrychris/omglang/main/scripts/install.sh | sh
+export PATH="$HOME/omglang/bin:$PATH"
 ```
 
-On Windows, in PowerShell:
-
-<!-- omg: not tested -->
-```powershell
-irm https://raw.githubusercontent.com/sentrychris/omglang/main/scripts/install.ps1 | iex
-```
-
-Then open a new terminal, so that it knows where `omg` is:
-
-```console
-$ omg --version
-...
-```
-
-The same line again gets a newer version. [The quickstart](../01-quickstart.md) says where it
-goes, how to take it away, and what else there is: packages for Linux, other versions, and
-the repository itself, which has `omg` in it, ready to run.
+On Windows: Settings, search for "environment variables", choose `Path`, New, and enter the
+folder.
 
 ## Try something
 

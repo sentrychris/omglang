@@ -57,7 +57,10 @@ lands in all four in one change, with a test that runs on all four.
 8. `src/backends/kinds.omg`: `BUILTINS` if it always gives the same kind,
    `READERS` if it keeps nothing of what it is given. Without either it is
    taken to do anything, which is right but slower. One that calls a proc
-   it is given must be said there, as `ffi_callback` is.
+   it is given must be said there, as `ffi_callback` is. One during which
+   other procs of the program can run belongs in `RUNS_PROCS` of
+   `backend.omg`, and never in `MG_LOOKING` of `native-x64.omg`. A `bi_*`
+   proc may not store into its parameters: the caller gives them back.
 9. The editor: an entry in `vscode/server/src/builtins.ts` and the name
    in the builtin list of `vscode/syntaxes/omg.tmLanguage.json`. CI's
    *VS Code extension* job fails until both match `cc_builtins`. Then
@@ -246,10 +249,15 @@ fixed ports (19876 to 19882): do not run two copies at once.
   `NAME.expected`.
 - `tests/conformance/fail/NAME.omg` has a `# expect: Kind` line, must
   print `NAME.expected` and then die with that error kind. An optional
-  `NAME.traceback` lists the `File "...", line N, in PROC` frames it
+  `NAME.traceback` lists the `File "...", line N, column M, in PROC` frames it
   must show, and `  ... N more calls ...` where it leaves some out (leave
   the file out when tail calls are involved).
 - Only error kinds are compared, never wording.
+- Where an error is belongs to the language: `tests/places/errors.omg` has
+  small programs that fail at a letter that is marked in them, and every
+  back end has to name that line and column. New syntax that can fail at run
+  time gets a case there, and one in `tests/places/cases.omg` for the places
+  of its instructions.
 - The driver is `tests/conformance/check.sh`, sourced by
   `tests/conformance.sh`. Write `.expected` by hand from what the
   program must print, not by copying a run.
@@ -308,10 +316,8 @@ it alone.
   failures (stack limits, clang strictness).
 - A window without a screen: `Xvfb :99 -screen 0 1280x900x24 &` and
   `DISPLAY=:99`. More in [big-programs.md](big-programs.md).
-- Keys, on Linux, macOS and a real Windows: `tests/process/console_test.omg` types them
-  into programs that have a terminal of their own. In Wine that cannot work.
-- Wine 9 can stop with "free(): invalid pointer" before the program starts when the
-  environment is large: `env -i HOME="$HOME" PATH="$PATH" wine f.exe`.
+- Raw-mode keyboard input on a real Windows console cannot be tested
+  automatically; say so instead of claiming it works.
 
 ## Bootstrapping from nothing
 

@@ -3,44 +3,9 @@
 OMG on every system, and its commands. If you have never used OMG, begin with
 [first steps](guide/01-first-steps.md) in the guide and come back when you need more.
 
-## Installing
+## Prerequisites
 
-On Linux and macOS:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/sentrychris/omglang/main/scripts/install.sh | sh
-```
-
-On Windows 10 and 11, in PowerShell:
-
-```powershell
-irm https://raw.githubusercontent.com/sentrychris/omglang/main/scripts/install.ps1 | iex
-```
-
-Both take the archive for your computer from the newest
-[release](https://github.com/sentrychris/omglang/releases), compare it with its checksum, and
-need no administrator. `omg` is on the PATH of every terminal that you open afterwards. The same
-line again gets a newer version.
-
-| | Linux and macOS | Windows |
-| --- | --- | --- |
-| Where it goes | `~/.omg`, and a link in `~/.local/bin` | `%LOCALAPPDATA%\Programs\omg` |
-| The PATH | one line in the file of your shell, if `~/.local/bin` is not on it | the one of your user |
-| Another version | `... \| sh -s -- --version 0.2.0` | `& ([scriptblock]::Create((irm ADDRESS))) -Version 0.2.0` |
-| Take it away | `... \| sh -s -- --uninstall` | `& ([scriptblock]::Create((irm ADDRESS))) -Uninstall` |
-
-[The](../scripts/install.sh) [scripts](../scripts/install.ps1) say at their top what else
-they can do. Releases after 0.3.0 also have packages for Linux, which put `omg` into
-`/usr/bin` for everybody on the computer:
-
-```sh
-sudo apt install ./omglang_VERSION_amd64.deb        # Debian, Ubuntu
-sudo dnf install ./omglang-VERSION.x86_64.rpm       # Fedora, openSUSE (zypper)
-```
-
-## From the repository
-
-On Linux and Windows (x86-64) nothing has to be there. A native `omg` is checked into
+On Linux and Windows (x86-64): none. A native `omg` is checked into
 `bin/` (`bin/omg` and `bin\omg.exe`), and it is the whole toolchain. It
 runs programs, builds them into executables and rebuilds itself, with
 no C compiler, no linker and no other language installed.
@@ -48,7 +13,7 @@ no C compiler, no linker and no other language installed.
 On Windows the commands on this page are `bin\omg.exe ...`.
 [08-windows.md](08-windows.md) has the Windows specifics.
 
-On Linux on 64-bit ARM and on Macs nothing is needed
+On Linux on 64-bit ARM and on Macs with Apple's processors nothing is needed
 either, but their `omg` is not in `bin/`: see [Linux on ARM](#linux-on-arm) and
 [macOS](#macos). On other systems OMG goes through C, so you need a C compiler
 (`cc`): see [Other systems](#other-systems).
@@ -99,7 +64,8 @@ omg --build foo.omg foo   # Build a standalone executable
 | `omg -e 'emit 2 ** 10'` | Evaluate an inline snippet          | runs           | quick one-liners       |
 | `omg --check foo.omg` | Static-check names, module calls and kinds of values (no run) | diagnostics | catch typos and wrong types before running |
 | `omg --fmt [--check] foo.omg` | Format source files (`--check` exits 1 on diff) | formatted `.omg` | keep code tidy / CI |
-| `omg --test [path...]` | Discover and run `*_test.omg` files  | pass/fail summary | run test suites     |
+| `omg --test [path...]` | Run the procs `test_*` of `*_test.omg` files | pass/fail summary | run tests |
+| `omg --cover foo.omg` | The same, and say which statements never ran | report on stderr | find what no test looks at |
 | `omg foo.omg`  | Compile + run in-process (no temp files)      | runs   | dev loop               |
 | `omg --compile foo.omg foo.omgb` | Save bytecode             | `.omgb` file   | distribute portable bc |
 | `omg --build foo.omg foo`        | Full AOT                  | native executable | ship a binary       |
@@ -157,7 +123,8 @@ Without `--target` you get a program for the system you are on.
 MinGW-w64 on Windows). It is how OMG reaches systems the machine-code
 back end does not cover, and a second opinion on it where it does.
 `CC` names another compiler and `CFLAGS` more options for it, behind the
-`-O3` it always gets: `CC=clang CFLAGS="-O1 -g" omg --build calc.omg calc --target c`.
+`-O3` it always gets: `CC=clang CFLAGS="-O1 -g" omg --build calc.omg calc --target c`. With
+`-O0` procs that call each other at their end without limit run out of stack.
 
 ## Standard library imports
 
@@ -187,15 +154,17 @@ omg --check foo.omg
 omg --fmt foo.omg
 omg --fmt --check foo.omg
 
-# Discover and run *_test.omg test suites
+# Run the tests: each proc in a *_test.omg file whose name begins with test_
 omg --test [path...]
+omg --test --only share [path...]    # those with "share" in their names
+omg --test --cover [path...]         # and say which statements no test ran
 
 # Run without building
 omg foo.omg [args...]
 
 # Build an executable (for this system, or name another)
 omg --build foo.omg [out_name]
-omg --build foo.omg [out_name] --target windows-x64     # or windows-arm64, linux-x64, linux-arm64, macos-arm64, macos-x64
+omg --build foo.omg [out_name] --target windows-x64     # or linux-x64, linux-arm64, macos-arm64, macos-x64
 omg --build --many list out     # several programs in one file (below)
 
 # Just compile to bytecode (skip execution)
@@ -259,16 +228,6 @@ There it goes to `bin/omg`, and does all that it does on x86-64:
 `scripts/build.sh` rebuilds it, with nothing else installed. The kernel may
 have pages of 4, 16 or 64 KB.
 
-## Windows on ARM
-
-A laptop with a Snapdragon processor, or Windows in a virtual machine on a Mac: `omg.exe` for x86-64 runs
-there, because Windows translates it. One for the processor itself starts sooner and is faster. The line at the
-top of this page installs that one, `omg-VERSION-windows-arm64.zip` of a release has it, and any `omg` makes it:
-
-```sh
-bin/omg --build src/omg.omg omg-arm64.exe --target windows-arm64
-```
-
 ## macOS
 
 On a Mac it is the same: take `omg-VERSION-macos-arm64.tar.gz` of a release for one of
@@ -279,15 +238,14 @@ one of Intel's (macOS 10.15 or later), or make one wherever `omg` runs.
 bin/omg --build src/omg.omg omg-mac --target macos-arm64     # or macos-x64
 ```
 
-As `bin/omg` it does all that it does on Linux, and `scripts/build.sh` rebuilds
-it. No Xcode and no C compiler are needed. What
+As `bin/omg` it does all that it does on Linux but show windows and play sound,
+and `scripts/build.sh` rebuilds it. No Xcode and no C compiler are needed. What
 it builds is signed as Apple's linker signs a program, without a name, and
 runs on any such Mac. A Mac with an Apple processor also runs what was built
 for Intel's, through Rosetta.
 
 macOS stops a program without a name that a *browser* has downloaded, `omg`
-from a release as well (not what the line at the top of this page installs). This tells it
-that you want this one:
+from a release as well. This tells it that you want this one:
 
 ```sh
 xattr -d com.apple.quarantine bin/omg
@@ -295,8 +253,8 @@ xattr -d com.apple.quarantine bin/omg
 
 ## Other systems
 
-The machine-code back end covers Linux, macOS and Windows on x86-64 and 64-bit
-ARM. Anywhere else `omg` is built through C, and `--build`
+The machine-code back end covers Linux and macOS on x86-64 and 64-bit ARM, and
+Windows on x86-64. Anywhere else `omg` is built through C, and `--build`
 there goes through the C compiler too. You need a first `omg` to start
 from, and there are two ways to get one.
 

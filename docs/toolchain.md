@@ -37,9 +37,9 @@ the territory.
 | `--build` (native executable)     | nothing                        | a C compiler (`cc`)         |
 | Rebuild `omg` itself              | nothing                        | a C compiler (`cc`)         |
 
-The machine-code back end covers Linux, macOS and Windows on x86-64 and 64-bit
-ARM. Any `omg` can write for each of them with `--target linux-x64`, `linux-arm64`,
-`windows-x64`, `windows-arm64`, `macos-arm64` or `macos-x64`, whatever system it runs on. `--target c` goes
+The machine-code back end covers x86-64 on Linux, macOS and Windows and 64-bit
+ARM on Linux and macOS. Any `omg` can write for each of them with `--target
+linux-x64`, `windows-x64`, `linux-arm64`, `macos-arm64` or `macos-x64`, whatever system it runs on. `--target c` goes
 through C instead, and is the default wherever the machine-code back
 end has nothing to offer. [08-windows.md](08-windows.md) has the
 Windows details and the short list of things that behave differently

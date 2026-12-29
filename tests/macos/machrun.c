@@ -787,12 +787,10 @@ FN(getaddrinfo) {
 FN(freeaddrinfo) { USED; for (maddrinfo *m = (maddrinfo *)a; m;) { maddrinfo *n = m->next; free(m); m = n; } return 0; }
 
 /* --- libraries --- */
-#include "cocoa.h"
 static void *stdout_p;
 FN(dlopen) {
     USED;
     if (b != 2) stop("dlopen %lx", b);
-    if (a && !strncmp((char *)a, "/System/Library/Frameworks/", 27)) return 1;
     return (L)dlopen(a && !strcmp((char *)a, "/usr/lib/libSystem.B.dylib") ? "libc.so.6" : (char *)a, RTLD_NOW);
 }
 FN(dlsym) {
@@ -802,7 +800,6 @@ FN(dlsym) {
         return (L)&stdout_p;
     }
     if (a == 0) stop("dlsym(0)");
-    if (a == -2 && cocoa_find((char *)b)) return cocoa_find((char *)b);
     return (L)dlsym(a == -2 ? RTLD_DEFAULT : (void *)a, (char *)b);
 }
 FN(dlclose) { USED; return ret(dlclose((void *)a)); }

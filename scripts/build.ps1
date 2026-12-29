@@ -29,8 +29,8 @@
 #     gcc -O3 omg.c -o bin\omg.exe -static -lm -lws2_32
 
 param(
-    [ValidateSet('windows-x64', 'windows-arm64', 'c')]
-    [string]$Target = $(if ($env:PROCESSOR_IDENTIFIER -like 'ARM*') { 'windows-arm64' } else { 'windows-x64' })
+    [ValidateSet('windows-x64', 'c')]
+    [string]$Target = 'windows-x64'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -72,7 +72,7 @@ function Test-CanDo([string]$Exe, [string]$Flag) {
         return $false
     }
 }
-$Needs = $Target
+$Needs = '--target'
 if ($Target -eq 'c') { $Needs = '--emit-c' }
 
 if (Test-CanDo $OmgExe $Needs) {
@@ -128,9 +128,9 @@ try {
         # what gets installed.
         New-Item -ItemType Directory -Force -Path "$Work/stage1/x64" | Out-Null
         Copy-Item -Force "$SrcDir/runtime/x64/*.omg" "$Work/stage1/x64/"
-        & $Omg[0] @OmgArgs --build "$SrcDir/omg.omg" "$Work/stage1/omg.exe" --target $Target | Out-Null
+        & $Omg[0] @OmgArgs --build "$SrcDir/omg.omg" "$Work/stage1/omg.exe" --target windows-x64 | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "omg --build failed (exit code $LASTEXITCODE)" }
-        & "$Work/stage1/omg.exe" --build "$SrcDir/omg.omg" "$Work/omg-new.exe" --target $Target | Out-Null
+        & "$Work/stage1/omg.exe" --build "$SrcDir/omg.omg" "$Work/omg-new.exe" --target windows-x64 | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "the rebuilt omg failed to build itself (exit code $LASTEXITCODE)" }
     }
 

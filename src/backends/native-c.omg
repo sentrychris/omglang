@@ -142,6 +142,7 @@ alloc row_vars := {}        # its parameters and variables: name -> place
 alloc row_most := 0         # the longest row so far
 alloc holds := []           # what matters for OMG_HOLD, in the order of the code (say_held)
 alloc holds_some := false   # is there ever something held?
+alloc handlers := []        # where the errors of each `try` go, in the proc that is written now
 alloc in_row := []          # the slots of the stack whose value the row has
 
 proc row_start(names: [String], only: Bool) {
@@ -297,6 +298,7 @@ proc builtin_c_name(name: String, argc: Int): String {
     if name == "bytes_repeat"    and argc == 2 { return "omg_builtin_bytes_repeat" }
     if name == "bytes_shared"    and argc == 1 { return "omg_builtin_bytes_shared" }
     if name == "error_trail"     and argc == 0 { return "omg_builtin_error_trail" }
+    if name == "error_taken"     and argc == 1 { return "omg_builtin_error_taken" }
     if name == "error_trail_back" and argc == 2 { return "omg_builtin_error_trail_back" }
     if name == "shared_make"     and argc == 1 { return "omg_builtin_shared_make" }
     if name == "shared_open"     and argc == 1 { return "omg_builtin_shared_open" }
@@ -383,6 +385,7 @@ proc builtin_c_name(name: String, argc: Int): String {
     if name == "exit"            and argc == 1 { return "omg_builtin_exit" }
     if name == "getpid"          and argc == 0 { return "omg_builtin_getpid" }
     if name == "executable_path" and argc == 0 { return "omg_builtin_executable_path" }
+    if name == "traceback"       and argc == 0 { return "omg_builtin_traceback" }
     if name == "env_get"         and argc == 1 { return "omg_builtin_env_get" }
     if name == "subprocess"      and argc == 1 { return "omg_builtin_subprocess" }
     if name == "process_start"   and argc == 2 { return "omg_builtin_process_start" }
@@ -480,6 +483,8 @@ proc builtin_c_name(name: String, argc: Int): String {
     if name == "ffi_callback"    and argc == 2 { return "omg_builtin_ffi_callback" }
     if name == "ffi_callback_free" and argc == 1 { return "omg_builtin_ffi_callback_free" }
 
+    if name == "co_make" or name == "co_run" { return "omg_builtin_" + name + "_" + argc }
+    if name == "co_fail" or name == "co_value" or name == "co_rest" or name == "co_wait" { return "omg_builtin_" + name }
     panic("native-c: builtin '" + name + "' (argc=" + argc + ") not implemented yet")
 }
 
@@ -494,7 +499,8 @@ alloc BUILTIN_INT_SET := freeze({
 })
 
 alloc BUILTIN_BOOL_SET := freeze({
-    has_key: true, _omg_has: true, file_exists: true, is_dir: true, dict_delete: true
+    has_key: true, _omg_has: true, file_exists: true, is_dir: true, dict_delete: true,
+    co_run: true, co_fail: true
 })
 
 alloc BUILTIN_FLOAT_SET := freeze({
@@ -870,7 +876,7 @@ proc analyze_program(code: [List], funcs: {List}, func_info: {Dict}, globals: {B
             alloc arg := code[pc][1]
             if (op == "CALL" or op == "TCALL") and has_key(funcs, arg) {
                 cal[arg] := true
-            } elif op == "CALL" or op == "TCALL" or op == "CALL_VALUE" or op == "CALL_METHOD" or (op == "BUILTIN" and (arg[0] == "ffi_call" or arg[0] == "call_builtin")) {
+            } elif op == "CALL" or op == "TCALL" or op == "CALL_VALUE" or op == "CALL_METHOD" or (op == "BUILTIN" and has_key(be.RUNS_PROCS, arg[0])) {
                 unk := true
             }
         }
@@ -1703,24 +1709,11 @@ proc emit_c_for_instr_classic(instr: List, next: List, ctx: Dict, file: Int, lin
         return (has_row ? "    OMG_HOLD(sp - 1);\n" : "") + "    { Value v = stack[--sp]; int t = omg_truthy(v); omg_dec(v); if (!t) omg_panic(\"AssertionError\", \"assertion failed\"); }\n"
     }
     if op == "SETUP_EXCEPT" {
-        alloc out := "    {\n"
-        out := out + "        OmgBlock *omg_b = (OmgBlock *)malloc(sizeof(OmgBlock));\n"
-        out := out + "        if (!omg_b) { fprintf(stderr, \"out of memory\\n\"); exit(1); }\n"
-        out := out + "        omg_b->saved_sp = sp;\n"
-        out := out + "        omg_b->row = omg_row;\n"
-        out := out + "        omg_b->saved_frame_top = omg_frame_top;\n"
-        out := out + "        omg_block_push(omg_b);\n"
-        out := out + "        if (setjmp(omg_b->jb) != 0) {\n"
-        out := out + "            sp = omg_b->saved_sp;\n"
-        out := out + "            free(omg_b);\n"
-        out := out + "            stack[sp++] = omg_pending_error;\n"
-        out := out + "            goto " + label_for(arg) + ";\n"
-        out := out + "        }\n"
-        out := out + "    }\n"
-        return out
+        handlers := handlers + [arg]
+        return f"    omg_block_open(&omg_jb, {length(handlers)}, sp, omg_row);\n"
     }
     if op == "POP_BLOCK" {
-        return "    { OmgBlock *b = omg_block_take(); if (b) free(b); }\n"
+        return "    omg_block_close();\n"
     }
     if op == "RAISE" {
         return "    { Value m = stack[--sp]; omg_raise(" + arg + ", m); }\n"
@@ -1869,7 +1862,18 @@ proc classic_can_fail(instr: List, ctx: Dict): Bool {
     return var_is_global_in_ctx(instr[1], ctx) == false or has_key(ctx["analysis"]["glob_always_init"], instr[1]) == false
 }
 
+# Where the errors of a proc's `try` blocks arrive: one setjmp for all of them,
+# at the start, and the number of the block says which handler is meant. With a
+# setjmp for each `try` gcc needs minutes for a hundred of them: its time grows
+# much faster than their number.
+proc catch_errors(): String {
+    if length(handlers) == 0 { return "" }
+    alloc cases := [f"        case {k + 1}: goto {label_for(at)};\n" for k, at in handlers]
+    return "    jmp_buf omg_jb;\n    if (setjmp(omg_jb) != 0) {\n        sp = omg_caught_sp;\n        stack[sp++] = omg_pending_error;\n        switch (omg_caught) {\n" + list_join(cases, "") + "        }\n    }\n"
+}
+
 proc emit_body_classic(code: [List], body_start: Int, body_end: Int, ctx: Dict): String {
+    handlers := []
     alloc out := be.buf_new()
     alloc targets := be.collect_jump_targets(code, body_start, body_end)
     alloc src_lines := ctx["src_lines"]
@@ -1906,7 +1910,7 @@ proc emit_body_classic(code: [List], body_start: Int, body_end: Int, ctx: Dict):
         }
         i := i + 1
     }
-    return be.buf_join(out)
+    return catch_errors() + be.buf_join(out)
 }
 
 # === Fast scalar-temporary optimizing emitter =============================
@@ -3158,7 +3162,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
             } else {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
-                if bname == "ffi_call" or bname == "call_builtin" {
+                if has_key(be.RUNS_PROCS, bname) {
                     mat_non_imm_borrows(out, base, st_kind, st_src, st_imm, st_has_const, used_sv)
                 }
                 alloc bcf := builtin_c_name(bname, bargc)
@@ -3207,7 +3211,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
                     be.buf_add(out, "sv" + base + " = _r; }\n")
                     st_kind[base] := SK_VAL
                 }
-                if bname == "ffi_call" or bname == "call_builtin" {
+                if has_key(be.RUNS_PROCS, bname) {
                     last_line := -1
                     if in_fn and is_uniform and my_can_panic {
                         be.buf_add(out, "    omg_current_file_idx = " + fn_fi + ";\n")
@@ -3538,7 +3542,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
             mat_borrows_of_var(out, d, c_var(target), st_kind, st_src, st_imm, st_has_const, used_sv)
             be.buf_add(out, emit_make_func(arg, ctx))
         } elif op == "POP_BLOCK" {
-            be.buf_add(out, "    { OmgBlock *b = omg_block_take(); if (b) free(b); }\n")
+            be.buf_add(out, "    omg_block_close();\n")
         } else {
             panic("native-c: opcode '" + op + "' not implemented in fast emitter")
         }
@@ -3970,9 +3974,13 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
 
     rows_on := false
     row_most := 0
+    alloc coroutines := false
     for instr in code {
-        # What a callback does wrong ends in the runtime, as with a `try`.
-        if instr[0] == "SETUP_EXCEPT" or instr[0] == "BUILTIN" and instr[1][0] == "ffi_callback" { rows_on := true }
+        alloc name := instr[0] == "BUILTIN" ? instr[1][0] : ""
+        if name == "co_make" { coroutines := true }
+        # What a callback does wrong ends in the runtime, as with a `try`, and so does what
+        # a coroutine does; one that is dropped where it stands gives back what is in its rows.
+        if instr[0] == "SETUP_EXCEPT" or name == "ffi_callback" or name == "co_make" { rows_on := true }
     }
 
     alloc all_func_names := dict_keys(funcs)
@@ -3982,6 +3990,7 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
     alloc out := be.buf_new()
     be.buf_add(out, "/* Generated by src/backends/native-c.omg from " + source_path + " */\n\n")
     be.buf_add(out, more_params())
+    if coroutines { be.buf_add(out, "#define OMG_COROUTINES 1\n") }
     be.buf_add(out, runtime_header)
     be.buf_add(out, "\n")
 

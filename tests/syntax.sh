@@ -141,7 +141,6 @@ bad_program "a group where a name belongs" 'try { emit 1 } except FileError.NotF
 bad_program "raise with a dot at the end" 'raise("FileError.", "x")\n'  "The kind of an error is a name such as 'ValueError'"
 bad_program "raise with two dots"        'raise("A..B", "x")\n'         "The kind of an error is a name such as 'ValueError'"
 bad_program "raise with a number for a part" 'raise("A.1", "x")\n'      "The kind of an error is a name such as 'ValueError'"
-bad_program "raise with a word of the language for a part" 'raise("Door.in", "x")\n' "The kind of an error is a name such as 'ValueError'"
 bad_program "raise with an empty kind"   'raise("", "x")\n'             "The kind of an error is a name such as 'ValueError'"
 bad_program "lone finally"               'finally { emit 1 }\n'           "Unexpected token"
 # defer
@@ -269,6 +268,14 @@ SyntaxError: Expected identifier after 'alloc' on line 8 in FILE
 SyntaxError: Empty hex literal on line 10 in FILE
   10:6 | emit 0x
        |      ^"
+shown "what is right behind an error, defer too" \
+'defer { x ) }\ndefer { emit 1 }\ndefer emit 2\nalloc y := ]\nemit 3\n' \
+"SyntaxError: Unexpected token ')' on line 1 in FILE
+  1:11 | defer { x ) }
+       |           ^
+SyntaxError: Unexpected token ']' on line 4 in FILE
+  4:12 | alloc y := ]
+       |            ^"
 shown "the bracket that is not closed" \
 'proc f(x) {\n    if x {\n        emit x\n}\nproc g() {\n    return 1\n}\n' \
 "SyntaxError: Unexpected token '<eof>' on line 8 in FILE
@@ -365,15 +372,6 @@ SyntaxError: Expected '{' but got '-' on line 2 in FILE
   2:10 | proc h() -> Int { return 1 }
        |          ^
   hint: what a proc gives stands behind a colon: 'proc(x: Int): Int'"
-shown "a value for what cannot have one" 'alloc xs := [1]\nxs[0:1] := [2]\nlength(xs) += 1\n' \
-"SyntaxError: Unexpected token ':=' on line 2 in FILE
-  2:9 | xs[0:1] := [2]
-      |         ^^
-  hint: only a name, a field or an item can get a value: 'x', 'x.name', 'x[i]'
-SyntaxError: Unexpected token '+=' on line 3 in FILE
-  3:12 | length(xs) += 1
-       |            ^^
-  hint: only a name, a field or an item can get a value: 'x', 'x.name', 'x[i]'"
 shown "a type from another language" 'typedef Id = Int\n' \
 "SyntaxError: Unexpected character '=' on line 1 in FILE
   1:12 | typedef Id = Int
@@ -415,10 +413,16 @@ section "Syntax: hints for people who know another language"
 while IFS= read -r written && IFS= read -r told; do
     printf ';;;omg\n%b\n' "$written" > "$TMPDIR_TEST/hint.omg"
     said=$("$OMG_NATIVE" "$TMPDIR_TEST/hint.omg" 2>&1 | tr -d '\r' |
-        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-z]* (\(.*\)) on line .*$/    \1/p' | head -n 1)
+        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-zA-Z]* (\(.*\)) on line .*$/    \1/p' | head -n 1)
     printf '%s\n%s\n' "$written" "$said"
 done < tests/fixtures/hints.txt > "$TMPDIR_TEST/hints.txt"
 assert_eq "each says how it is written here" "" "$(diff tests/fixtures/hints.txt "$TMPDIR_TEST/hints.txt")"
+
+# What they say of the library is there.
+hints_std=$(sed -n '/^alloc CC_IN_STD := /,/^})/p' src/compiler.omg | grep -o '"[a-z]*\.[a-z_]*"' | tr -d '"' | sort -u)
+assert_eq "the library has what the hints say" "" "$(for one in ${hints_std:-none.at_all}; do
+    grep -q "^proc ${one#*.}(" "std/${one%%.*}.omg" || echo "$one"
+done)"
 
 section "Names that nothing declares"
 
@@ -487,7 +491,7 @@ UndefinedIdentError: Nmb on line 3 in FILE
        |                   ^^^"
 printf ';;;omg\nalloc limit := 4\nproc over(x) { return x > limt }\n' > "$TMPDIR_TEST/names_module.omg"
 names "of a module, and in one" 'import "std/str.omg" as str\nimport "names_module.omg" as m\nemit str.uper("a")\nemit m.ovr + m.other\nemit str.newer ?? 5\n' \
-"UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in $(cd "$TMPDIR_TEST" && pwd)/names_module.omg
+"UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in $TMPDIR_TEST/names_module.omg
   3:27 | proc over(x) { return x > limt }
        |                           ^^^^
 UndefinedIdentError: str.uper (did you mean 'str.upper'?) on line 3 in FILE

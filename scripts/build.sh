@@ -23,9 +23,6 @@
 #     omg --build src/omg.omg omg-mac --target macos-arm64
 #     omg --build src/omg.omg omg-mac --target macos-x64      # Intel's processors
 #
-# Windows on ARM runs the omg.exe for x86-64 that is checked in, and this
-# replaces it with one for ARM.
-#
 # On every other system the build goes through C and needs a C compiler
 # installed as `cc`:
 #
@@ -71,11 +68,7 @@ case "$(uname -sm)" in
     "Linux aarch64") TARGET=linux-arm64 ;;
     "Darwin arm64") TARGET=macos-arm64 ;;
     "Darwin x86_64") TARGET=macos-x64 ;;
-    MINGW*|MSYS*)
-        # Git Bash is a program for x86-64, also on a computer with ARM.
-        TARGET=windows-x64
-        case "$PROCESSOR_IDENTIFIER" in ARM*) TARGET=windows-arm64 ;; esac
-        ;;
+    MINGW*x86_64|MSYS*x86_64) TARGET=windows-x64 ;;
 esac
 if [ "$1" = "--target" ]; then
     case "$2" in

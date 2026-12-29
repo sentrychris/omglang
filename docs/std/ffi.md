@@ -114,8 +114,8 @@ Load the shared library at `path` via `ffi_open`.
 sym(name)
 ```
 
-The address of a function or a variable of the library. SystemError.NotFound if it has none
-of that name.
+The address of a function or a variable of the library. A ValueError if it has none of
+that name.
 
 ## Library.call
 
@@ -331,7 +331,7 @@ need.
 ffi.open(path: String): Library
 ```
 
-Load a library: a name that the system finds, or a path. SystemError.NotFound if there is none.
+Load a library: a name that the system finds, or a path. A ValueError if there is none.
 
 ```omg
 alloc z := ffi.open("libz.so.1")
