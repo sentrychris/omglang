@@ -77,9 +77,10 @@ done
 assert_eq "each command of git help -a answers -h" "" "$(
     "$OURS" help -a | sed -n 's/^ \{2,\}\([a-z][a-z-]*\) .*/\1/p' > "$TMPDIR_TEST/all"
     if [ "$(wc -l < "$TMPDIR_TEST/all")" -lt 100 ]; then echo "the help names only $(wc -l < "$TMPDIR_TEST/all")"; fi
-    # -h of these five is an option like any other
-    grep -vx 'grep\|ls-remote\|mailsplit\|rev-parse\|upload-archive' "$TMPDIR_TEST/all" | while read -r one; do
+    while read -r one; do
         "$OURS" "$one" -h < /dev/null 2>&1 | grep -q '^usage: git' || echo "$one"
-    done)"
+        # and outside of a repository, or in one that is not used
+        (cd / && "$OURS" "$one" -h < /dev/null 2>&1 | grep -q '^usage: git') || echo "$one, outside"
+    done < "$TMPDIR_TEST/all")"
 
 end_suite
