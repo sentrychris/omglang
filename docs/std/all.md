@@ -490,6 +490,20 @@ Asking web servers for something, and sending them something (HTTP and HTTPS). [
 - [`fetch.open(method: String, address: String, options: Dict := {}): Answer`](fetch.md#open): Gives the answer as soon as its first lines are there, for what is too large for the memory or never ends.
 - [`fetch.save(address: String, path: String, options: Dict := {}): Answer`](fetch.md#save): Saves what is at an address as a file.
 
+## std/websocket
+
+Connections over which both sides send messages at any time, as web pages have them (WebSockets, RFC 6455). [More](websocket.md)
+
+- [`websocket.Engine(is_client: Bool, options: Dict := {})`](websocket.md#engine): The protocol alone, without a connection: it takes the bytes that came and gives the bytes to send.
+- [`websocket.Socket(c, engine: engines.Engine, options: Dict, name: String, place: String, early: Bytes)`](websocket.md#socket): A WebSocket that is open.
+- [`receive(ms: Int? := none)`](websocket.md#socketreceive): The next message: a String or Bytes, or `none` when the other side has closed; `code` and `reason` then say why.
+- [`send(message: String | List | Proc)`](websocket.md#socketsend): Sends a message: a String as a text, a list of numbers as bytes.
+- [`ping()`](websocket.md#socketping): Asks the other side whether it is there.
+- [`close(code: Int := 1000, reason: String := "")`](websocket.md#socketclose): Ends it.
+- [`websocket.connect(address: String, options: Dict := {}): Socket`](websocket.md#connect): Opens a WebSocket at an address that begins with ws:// or wss://, which is the one over TLS.
+- [`websocket.handshake(request: Dict, options: Dict := {}): Dict`](websocket.md#handshake): Says whether a request may become a WebSocket, and what to answer: the server's side of the beginning without a connection, for servers that read requests themselves.
+- [`websocket.accept(c, request: Dict? := none, options: Dict := {}): Socket`](websocket.md#accept): The server's side: makes a WebSocket of a connection that came.
+
 ## std/net
 
 Connections to other programs, on this computer and on others (TCP). [More](net.md)

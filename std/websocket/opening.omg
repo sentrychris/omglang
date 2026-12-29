@@ -1,0 +1,229 @@
+;;;omg
+
+# std/websocket/opening.omg: a part of std/websocket, nothing is promised about it.
+#
+# The request and the answer in HTTP with which a WebSocket begins (RFC 6455, section 4), and what
+# both sides agree on about packing in them (RFC 7692).
+
+import "../bytes.omg" as bytes
+import "../crypto.omg" as crypto
+import "../str.omg" as str
+import "../fetch/wire.omg" as wires
+
+alloc _GUID := "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+alloc OFFER := "permessage-deflate; client_max_window_bits"
+alloc MOST_HEAD := 65536            # bytes of a request
+
+# What has to come back for this key: whoever sends it understood what was asked.
+proc proof(key: String): String { return bytes.base64_encode(crypto.hash("sha1", key + _GUID)) }
+
+proc new_key(): String { return bytes.base64_encode(random_bytes(16)) }
+
+proc _is_key(text: String): Bool {
+    if length(text) != 24 { return false }
+    try { return length(bytes.base64_decode(text)) == 16 } except _: ValueError { return false }
+}
+
+# The words in "chat, superchat".
+proc words(text: String): [String] {
+    return [w for w in [str.trim(part) for part in str.split(text, ",")] if w != ""]
+}
+
+# "a; b=1; c=\"2\", d" as [["a", {b: "1", c: "2"}], ["d", {}]], or none when it is not written
+# as it should be. A parameter without a value has none, and one that stands there twice is wrong.
+proc extensions(text: String): List? {
+    alloc out := []
+    alloc b := string_bytes(text)
+    alloc n := length(b)
+    alloc at := 0
+    alloc blanks := proc() {
+        loop at < n and (b[at] == 32 or b[at] == 9) { at += 1 }
+        return none
+    }
+    alloc word := proc() {
+        blanks()
+        alloc from := at
+        loop at < n and wires.TOKEN[b[at]] { at += 1 }
+        alloc w := bytes_to_string(b[from:at])
+        blanks()
+        return w
+    }
+    loop true {
+        alloc name := word()
+        if name == "" { return none }
+        alloc params := {}
+        loop at < n and b[at] == 59 {
+            at += 1
+            alloc key := word()
+            if key == "" or has_key(params, key) { return none }
+            params[key] := none
+            if at < n and b[at] == 61 {
+                at += 1
+                blanks()
+                alloc quoted := at < n and b[at] == 34
+                if quoted { at += 1 }
+                alloc value := word()
+                if quoted {
+                    if at == n or b[at] != 34 { return none }
+                    at += 1
+                    blanks()
+                }
+                if value == "" { return none }
+                params[key] := value
+            }
+        }
+        append(out, [name, params])
+        if at == n { return out }
+        if b[at] != 44 { return none }
+        at += 1
+    }
+}
+
+# The 9 of "9", or -1 when it is not from 8 to 15.
+proc _bits(text: String?): Int {
+    return text in ["8", "9", "10", "11", "12", "13", "14", "15"] ? int(text) : -1
+}
+
+# What a server says to what a client offers about packing: [the header, {reach, keeps}] for the
+# first offer that it can take, or none. `reach` is how far back we may copy from, and `keeps`
+# whether the other side copies from earlier messages. We ask for none of that, because it
+# would cost memory for each connection as long as it is open.
+proc agree(offer: String): List? {
+    for [name, params] in extensions(offer) ?? [] {
+        if name != "permessage-deflate" { continue }
+        alloc good := true
+        alloc reach := 32768
+        alloc says := "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+        for key, value in params {
+            if key == "server_no_context_takeover" or key == "client_no_context_takeover" {
+                if value != none { good := false }
+            } elif key == "client_max_window_bits" {
+                if value != none and _bits(value) < 0 { good := false }
+            } elif key == "server_max_window_bits" {
+                if _bits(value) < 0 { good := false } else {
+                    reach := 1 << _bits(value)
+                    says += f"; server_max_window_bits={value}"
+                }
+            } else {
+                good := false
+            }
+        }
+        if good { return [says, {reach: reach, keeps: false}] }
+    }
+    return none
+}
+
+# What a client makes of the server's answer to OFFER: {reach, keeps}, none for no packing, or a
+# text that says what is wrong with it.
+proc agreed(answer: String): Dict? | String {
+    if str.trim(answer) == "" { return none }
+    alloc list := extensions(answer)
+    if list == none or length(list) != 1 or list[0][0] != "permessage-deflate" { return "the server wants to go on in a way that nobody offered: " + wires.shown(string_bytes(answer), 100) }
+    alloc out := {reach: 32768, keeps: true}
+    for key, value in list[0][1] {
+        if key == "server_no_context_takeover" and value == none {
+            out.keeps := false
+        } elif key == "client_no_context_takeover" and value == none {
+            continue                    # we never do that
+        } elif key == "client_max_window_bits" and _bits(value) > 0 {
+            out.reach := 1 << _bits(value)
+        } elif key != "server_max_window_bits" or _bits(value) < 0 {
+            return "the server packs in a way that nobody offered: " + wires.shown(string_bytes(answer), 100)
+        }
+    }
+    return out
+}
+
+proc _header(request: Dict, name: String): String { return has_key(request.headers, name) ? request.headers[name] : "" }
+
+# May a page from `origin` talk to us? `allowed` is a list of origins, with "*" for all, or none:
+# then only pages of the server that was asked for.
+proc is_welcome(origin: String, host: String, allowed: [String]?): Bool {
+    origin := str.to_lower(origin)
+    if allowed != none {
+        for one in allowed { if one == "*" or str.trim_suffix(str.to_lower(one), "/") == origin { return true } }
+        return false
+    }
+    for [scheme, port] in [["http://", ":80"], ["https://", ":443"]] {
+        if not str.starts_with(origin, scheme) { continue }
+        alloc from := origin[length(scheme):]
+        host := str.to_lower(host)
+        return from != "" and str.trim_suffix(from, port) == str.trim_suffix(host, port)
+    }
+    return false
+}
+
+proc _reply(status: Int, reason: String, headers: [String], text: String): Bytes {
+    alloc body := string_bytes(text)
+    alloc lines := [f"HTTP/1.1 {status} {reason}", *headers]
+    if status != 101 {
+        for line in ["Content-Type: text/plain; charset=utf-8", f"Content-Length: {length(body)}", "Connection: close"] { append(lines, line) }
+    }
+    return string_bytes(list_join(lines, "\r\n") + "\r\n\r\n") + body
+}
+
+# The answer to what is no request at all.
+proc refusal(): Bytes { return _reply(400, "Bad Request", [], "this is no request for a WebSocket\n") }
+
+# Judges a request: {ok, status, reply, why, protocol, deflate}, see `handshake` in std/websocket.
+proc judge(request: Dict, origins: [String]?, protocols: [String], packs: Bool): Dict {
+    alloc no := proc(status, reason, headers, why) {
+        return {ok: false, status: status, reply: _reply(status, reason, headers, why + "\n"), why: why, protocol: none, deflate: none}
+    }
+    alloc origin := _header(request, "origin")
+    if request.method != "GET" { return no(405, "Method Not Allowed", ["Allow: GET"], "a WebSocket begins with GET") }
+    if not wires.says(_header(request, "upgrade"), "websocket") or not wires.says(_header(request, "connection"), "upgrade") {
+        return no(426, "Upgrade Required", ["Upgrade: websocket", "Sec-WebSocket-Version: 13"], "here is a WebSocket, and no page")
+    }
+    if _header(request, "sec-websocket-version") != "13" { return no(426, "Upgrade Required", ["Upgrade: websocket", "Sec-WebSocket-Version: 13"], "only version 13 of WebSockets is known here") }
+    if not _is_key(_header(request, "sec-websocket-key")) { return no(400, "Bad Request", [], "the key of the WebSocket is not as it should be") }
+    if has_key(request.headers, "origin") and not is_welcome(origin, _header(request, "host"), origins) { return no(403, "Forbidden", [], "pages from this origin may not come here") }
+    alloc lines := ["Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Accept: " + proof(request.headers["sec-websocket-key"])]
+    alloc wanted := words(_header(request, "sec-websocket-protocol"))
+    alloc protocol := none
+    for name in protocols {
+        if name in wanted {
+            protocol := name
+            append(lines, "Sec-WebSocket-Protocol: " + name)
+            break
+        }
+    }
+    alloc deal := packs ? agree(_header(request, "sec-websocket-extensions")) : none
+    if deal != none { append(lines, "Sec-WebSocket-Extensions: " + deal[0]) }
+    return {ok: true, status: 101, reply: _reply(101, "Switching Protocols", lines, ""), why: "", protocol: protocol, deflate: deal == none ? none : deal[1]}
+}
+
+# Reads a request from a connection: [{method, path, headers}, the bytes behind it].
+proc read_request(c): List {
+    alloc b := to_bytes([])
+    alloc end := -1
+    loop end < 0 {
+        alloc more := c.read(4096)
+        if length(more) == 0 { raise("NetError.Closed", "the connection ended before a request came") }
+        alloc from := length(b) > 3 ? length(b) - 3 : 0
+        b := b + more
+        loop from + 3 < length(b) {
+            if b[from] == 13 and b[from + 1] == 10 and b[from + 2] == 13 and b[from + 3] == 10 {
+                end := from
+                break
+            }
+            from += 1
+        }
+        if end < 0 and length(b) > MOST_HEAD { raise("NetError.Http", "the request is too long") }
+    }
+    alloc bad := proc(l) { raise("NetError.Http", f"what came is no request of HTTP: {wires.shown(string_bytes(l), 60)}") }
+    for x in b[:end] { if x < 32 and x != 9 and x != 13 and x != 10 or x == 127 { bad("a control character") } }
+    alloc text := wires.is_utf8(b[:end]) ? bytes_to_string(b[:end]) : list_join([chr(x) for x in b[:end]], "")
+    alloc lines := str.split(text, "\r\n")
+    alloc first := str.split(lines[0], " ")
+    if length(first) != 3 or not wires.is_token(first[0]) or first[1][:1] != "/" or first[2] != "HTTP/1.1" { bad(lines[0]) }
+    alloc headers := {}
+    for l in lines[1:] {
+        alloc colon := str_find(l, ":")
+        if colon < 1 or not wires.is_token(l[:colon]) or "\n" in l or "\r" in l { bad(l) }
+        alloc name := str.to_lower(l[:colon])
+        alloc value := str.trim(l[colon + 1:])
+        headers[name] := has_key(headers, name) ? headers[name] + ", " + value : value
+    }
+    return [{method: first[0], path: first[1], headers: headers}, b[end + 4:]]
+}
