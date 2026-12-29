@@ -41,7 +41,7 @@ What is being done in each lane, and what to take if nobody has it:
 | D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
 | G | G54, G60 to G64, G66 | |
 | I | | I9 needs a person: no update can be published without a key |
-| T | T24, T29, T30, T31, T36 | |
+| T | T29, then T30 and T31: `Intl`, several requests at once, what else pages ask for | T38: scripts reach into frames of their own site |
 
 **Numbers.** New items take the next free one: L57, K66, D8, G68, I14, T39, P3.
 Those below them that are not in this list are given out. New decisions: 67, or
@@ -127,8 +127,10 @@ Only I9 is open, and needs a person (above).
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| T29 | M | taken | **`Intl` for scripts**, half done on the branch `claude/project-thread-2auooj`, whose guide says what is missing ([browser](docs/handoff/browser.md)). Without it nodejs.org and archive.org stop |
+| T29 | M | begun | **`Intl` for scripts**, half done on the branch `claude/project-thread-2auooj`, whose guide says what is missing ([browser](docs/handoff/browser.md)). Without it nodejs.org and archive.org stop |
 | T24 | M | taken | **Frames**: a page inside a page, kept apart as ADR 17 asks. Many logins and all payments use them |
-| T30 | S | taken | **Several requests at once.** A page with 50 pictures waits for each |
-| T31 | M | taken | **What else pages ask for**: workers, animations, `BigInt`, HTTP/2 |
+| T30 | S | open | **Several requests at once.** A page with 50 pictures waits for each |
+| T31 | M | open | **What else pages ask for**: workers, canvas, animations, `BigInt`, HTTP/2 |
 | T36 | M | taken | **`<canvas>`** with its 2D context for scripts |
+| T37 | S | taken | **Shorter test runs on GitHub**, and no checks that fail by chance |
+| T38 | M | open | **Scripts reach into frames of their own site**: `contentDocument`, `frameElement`, an empty frame that a script writes into. Pages of one site then share a process ([ADR 53](docs/adr/0053-a-page-in-a-frame-is-a-page-of-its-own.md)), and the engine needs several global objects |

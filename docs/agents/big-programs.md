@@ -200,6 +200,7 @@ bin/omg --build tools/browser/js/run.omg jsrun
 | Part | Files |
 | ---- | ----- |
 | the browser: window, address bar, network, files, which page is on show, its own pages (history, bookmarks, files) | `browser.omg` |
+| pages inside of pages (ADR 53) | in the browser: `family.omg` (who is in whom, one picture of all), `hands.omg` (whose the mouse and keys are), `wires.omg` (message ports), "frame" in `browser.omg`; in the page: `framed.omg` (`<iframe>`), `others.omg` (`parent`, `contentWindow`), `posts.omg` (values as bytes) |
 | the page: loading what belongs to it, forms, the mouse and keys, what scripts ask of the window | `page.omg` |
 | between the two | `pages.omg` (starting and ending the processes), `link.omg` and `door.omg` (how messages go over), `pane.omg` (the page's end), **`guard.omg` (what a page may say, and what it gets)**, `confine.omg`, `own.omg` |
 | other windows, which are other programs; files that are saved; what is kept on the disk | `windows.omg`, `saving.omg`, `profile.omg` |
@@ -224,6 +225,11 @@ Things to know before changing it:
   `pane.ask()` or `pane.fetch()`, or open it before `confine.now()`. A new message or question needs
   a line in `guard.omg`, an answer that does no harm to the user when somebody evil asks, and
   a lie in `tests/browser/pages/js/lies/`.
+- **A window can have several pages, each with a process** ([ADR 53](../adr/0053-a-page-in-a-frame-is-a-page-of-its-own.md)).
+  In `browser.omg` `page` is the one of the window; what a message is about is `p`, whose `p.no` names it in `family.omg`. What only the page of
+  the window may do needs a look at which it is. What asks for the click of a user asks for one in that page.
+- Every other page is a stranger, one of the same site too. `posts.omg` reads bytes that a
+  process sent which may no longer be ours: kinds, sizes, dates, and numbers that refer to others are checked there.
 - **The browser's process never parses what a page brought along**: no HTML, no CSS, no
   pictures, no fonts. It passes bytes on.
 - The JavaScript heap is a list of records indexed by Int handles, with
