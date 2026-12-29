@@ -1,0 +1,62 @@
+# 68. Bluetooth is two programs, and the one that listens to strangers does not keep a key
+
+Accepted, December 2026. It goes on from [decision 37](0037-wifi-as-a-program.md) and
+[decision 50](0050-what-strangers-send-has-no-rights.md), which did the same for Wi-Fi.
+
+## Context
+
+The first laptop with OMG OS had one part without a driver: Bluetooth, in Intel's card for wireless
+networks. An adapter does little by itself. The computer looks around, pairs, keeps the keys, and
+speaks five protocols before a key on a keyboard is a key. All of these take apart what anybody
+within ten metres sends, before anybody has said who they are. Other systems had their worst faults
+in just that, and in the kernel (BlueBorne in 2017, BleedingTooth in 2020).
+
+What is worth something here is small: the keys of the devices, and the way to the keyboard. Whoever
+has a key can be that keyboard, or read what is typed on it.
+
+## Decision
+
+**Nothing of Bluetooth is in the kernel** but two things that serve others as well: root can write keys
+to `/dev/input/event0`, as it could write movements to `event1` already, and whoever has that open
+hears of the light of Caps Lock.
+
+**Two programs.** `omg-bluetooth --worker` has all the protocols (`lib/host.omg` and what belongs to it). It runs as
+the user `bluetooth` and calls `process_confine()`, so that it has two pipes and nothing else. The service has the adapter,
+the files, the socket for programs and the two files for keys and movements.
+
+**The worker has no keys.** Each device that the computer knows has a number that is made up anew each time
+the worker begins, and stands where the key would be. When the worker tells the adapter to use "that key", the service
+puts the real one in. A new key of classic Bluetooth comes from the
+adapter and stays in the service. With Bluetooth LE the computer works it out itself: the worker does that while a
+person pairs, hands it over, and gets such a number in its place.
+
+**The service passes on only orders that it knows**, each as long as it has to be. Adapters have orders that write
+into their own memory, and a chip on USB is a computer of its own.
+
+**A person pairs.** The worker says "this one wants to be known", and that counts only while somebody
+has asked for just this one. Nothing is paired because the other side wants it, also not without a number ("Just
+Works").
+
+**Whoever sits at the computer decides**, without a password of the system, as with Wi-Fi.
+
+## Why not something else
+
+- **In the kernel**, as Linux has the lower half. It is fast enough without: a keyboard says something 100 times
+  a second at most, and sound over Bluetooth is 40 kB a second.
+- **One program for each device.** The adapter is one, and most of what goes wrong does so before it is
+  clear which device is speaking.
+- **The keys in the worker**, and only the file in the service. It would be simpler by a table. But then a fault
+  in one of the five protocols gives away all keyboards, also those that are not there, and for good.
+- **A list of what a keyboard may type.** Nobody can tell a stranger's typing from that of the owner.
+
+## Consequences
+
+- Somebody who takes the worker over can type, move the mouse and tell lies about devices, until it ends. They cannot
+  get at files, the network, or the keys of devices that were paired before.
+- What is new between the two needs a check of its form in `lib/apart.omg`, and a new order for the adapter a line
+  in the table there.
+- A device that is paired without a number can have somebody in between, if that somebody is there at this moment.
+  The list says which ones were compared (`sure`).
+- Keyboards on Bluetooth do nothing before the services run: not in the firmware, not in the boot menu, not
+  for the password of an encrypted disk.
+- On 29 December 2026 all of this has only met Google's Bumble, and adapters and devices that programs imitate.

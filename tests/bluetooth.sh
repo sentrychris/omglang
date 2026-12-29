@@ -242,6 +242,7 @@ fi
 assert_eq "when it makes a mistake the log says where, and the service begins again" "Stick: Traceback (most recent call last):
 Stick: RuntimeError: the service says something that is not known: 99
 Stick: the part that speaks with devices has ended
+Stick: version 9, maker 65535, takes 8 packets of 1021 bytes, and 6 of 251 for LE
 Stick: ready, classic and LE, knows 1 devices
 Stick: device 1 (keyboard): here" "$(sed -n '/Traceback/,$p' "$BT_W/mistake/log" | grep -v '  File ')"
 assert_eq "adapters that refuse their program, say nothing more, or have it already" "" "$(diff tests/bluetooth/moods.expected "$BT_W/moods.out")"

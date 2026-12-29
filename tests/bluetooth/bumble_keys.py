@@ -185,7 +185,7 @@ async def classic(port):
                 keyboard.virtual_cable_unplug()
         while True:
             await asyncio.sleep(1)
-            if keyboard.l2cap_intr_channel:
+            if keyboard.l2cap_intr_channel and 'plug' not in WORDS:
                 for number, message in TYPED:
                     keyboard.send_data(bytes([number]) + message)
 
