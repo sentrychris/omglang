@@ -1,0 +1,453 @@
+;;;omg
+# What programs have used and what /proc says about them: page faults, memory at most, bytes
+# read and written, turns, areas of memory (smaps), open files (fdinfo), locks, and the size of
+# pipes. tests/os-boot.sh runs this on OMG-OS and on Linux: both
+# must print the same, so it says whether a number is right, and not what it is.
+
+alloc K := 1024
+alloc PAGE := 4096
+alloc usage := 0                        # two struct rusage
+alloc page := 0                         # 64 KiB for files of /proc
+alloc page_n := 0
+
+alloc MAXRSS := 32                      # places in struct rusage
+alloc MINFLT := 64
+alloc MAJFLT := 72
+alloc NVCSW := 128
+alloc NIVCSW := 136
+
+proc usage_of(who, at) { return __syscall(98, who, at, 0, 0, 0, 0) }
+proc map(n) { return __syscall(9, 0, n, 3, 0x22, -1, 0) }
+proc unmap(at, n) { return __syscall(11, at, n, 0, 0, 0, 0) }
+
+proc touch(at, n) {
+    alloc i := 0
+    loop i < n {
+        __poke8(at + i, 1)
+        i := i + PAGE
+    }
+    return n
+}
+
+# How much a number of the program's own usage has grown since the last look.
+proc before() { return usage_of(0, usage) }
+proc grown(what) {
+    usage_of(0, usage + 144)
+    return __peek64(usage + 144 + what) - __peek64(usage + what)
+}
+
+# === Files of /proc =========================================================
+
+proc load(path) {
+    alloc fd := open(path, 0)
+    page_n := 0
+    if fd < 0 { return fd }
+    loop 1 {
+        alloc n := read(fd, page + page_n, 60 * K - page_n)
+        if n <= 0 { break }
+        page_n := page_n + n
+    }
+    __poke8(page + page_n, 0)
+    close(fd)
+    return page_n
+}
+
+# Whether the text at `at` starts with the one at `s`: how long that is, or 0.
+proc starts(at, s) {
+    alloc i := 0
+    loop __peek8(s + i) != 0 {
+        if __peek8(at + i) != __peek8(s + i) { return 0 }
+        i := i + 1
+    }
+    return i
+}
+
+# Behind the name that a line starts with, from `from` on, or 0.
+proc line_from(from, name) { return line_at(from, text(name)) }
+
+# The same for a name with a zero at its end.
+proc line_at(from, name) {
+    alloc at := from
+    loop __peek8(at) != 0 {
+        alloc n := starts(at, name)
+        if n != 0 { return at + n }
+        loop __peek8(at) != 10 and __peek8(at) != 0 { at := at + 1 }
+        if __peek8(at) == 10 { at := at + 1 }
+    }
+    return 0
+}
+
+proc number_at(at, base) {
+    alloc n := 0
+    loop __peek8(at) == 32 or __peek8(at) == 9 { at := at + 1 }
+    loop 1 {
+        alloc c := __peek8(at)
+        alloc digit := 99
+        if c >= 48 and c <= 57 { digit := c - 48 }
+        if c >= 97 and c <= 102 { digit := c - 87 }
+        if digit >= base { break }
+        n := n * base + digit
+        at := at + 1
+    }
+    return n
+}
+
+# The number behind a name in the file that was loaded, or -1.
+proc field(name) {
+    alloc at := line_from(page, name)
+    if at == 0 { return -1 }
+    return number_at(at, 10)
+}
+
+proc field_in(path, name) {
+    if load(path) < 0 { return -2 }
+    return field(name)
+}
+
+# The number that is all of a file.
+proc number_of(path) {
+    if load(path) < 0 { return -2 }
+    return number_at(page, 10)
+}
+
+# === Memory =================================================================
+
+proc faults() {
+    alloc at := map(256 * K)
+    before()
+    touch(at, 256 * K)
+    got("64 new pages are 64 faults or a few more", grown(MINFLT) >= 64 and grown(MINFLT) < 80)
+    before()
+    touch(at, 256 * K)
+    got("and none when they are there", grown(MINFLT) < 8)
+    got("none of them read a disk", grown(MAJFLT))
+    unmap(at, 256 * K)
+}
+
+proc most() {
+    alloc at := map(40 * K * K)
+    touch(at, 40 * K * K)
+    before()
+    got("40 MiB, counted in KiB", __peek64(usage + MAXRSS) >= 40 * K and __peek64(usage + MAXRSS) < 48 * K)
+    unmap(at, 40 * K * K)
+    got("the most stays when they are gone", grown(MAXRSS) < 100)
+    load(text("/proc/self/status"))
+    got("VmHWM says the same", field("VmHWM:") >= field("VmRSS:") + 39 * K)
+    got("VmPeak too", field("VmPeak:") >= field("VmSize:") + 40 * K)
+    # A child has its own, and its parent gets to know it.
+    before()
+    alloc child := new_child()
+    if child == 0 {
+        at := map(64 * K * K)
+        touch(at, 64 * K * K)
+        quit(0)
+    }
+    __memset(usage + 288, 0, 144)
+    __syscall(61, child, mem + 256, 0, usage + 288, 0, 0)
+    got("what wait4 says about the child", __peek64(usage + 288 + MAXRSS) >= 64 * K)
+    got("its faults", __peek64(usage + 288 + MINFLT) >= 100)
+    usage_of(-1, usage + 288)
+    got("the most of all children", __peek64(usage + 288 + MAXRSS) >= 64 * K)
+    got("their faults", __peek64(usage + 288 + MINFLT) >= 100)
+    got("the parent's own most is as before", grown(MAXRSS) < 1000)
+    got("somebody else's usage", usage_of(5, usage))
+    got("to a bad address", usage_of(0, 8))
+}
+
+proc turns() {
+    before()
+    sleep(5)
+    sleep(5)
+    got("two sleeps are two turns given away", grown(NVCSW) >= 2 and grown(NVCSW) < 10)
+    # Two that want the same core take it from each other.
+    __poke64(mem + 256, 1)
+    __syscall(203, 0, 8, mem + 256, 0, 0, 0)
+    alloc child := new_child()
+    if child == 0 { loop 1 { } }
+    before()
+    alloc until := now() + 300
+    loop now() < until { }
+    got("and with two on one core some are taken", grown(NIVCSW) > 0)
+    kill(child, 9)
+    wait_for(child, 0)
+    alloc given := field_in(text("/proc/self/status"), "voluntary_ctxt_switches:")
+    sleep(5)
+    got("status counts them", field_in(text("/proc/self/status"), "voluntary_ctxt_switches:") > given)
+    got("those that were taken", field("nonvoluntary_ctxt_switches:") > 0)
+}
+
+proc now() {
+    __syscall(228, 1, mem + 320, 0, 0, 0, 0)
+    return __peek64(mem + 320) * 1000 + __peek64(mem + 328) // 1000000
+}
+
+# === Reading and Writing ====================================================
+
+# Whether the file has no disk: on Linux this may run in a tmpfs.
+proc in_memory(fd) {
+    __syscall(138, fd, mem + 256, 0, 0, 0, 0)
+    return __peek64(mem + 256) == 0x1021994
+}
+
+proc moved() {
+    alloc fd := open(text("used.tmp"), 0x242)
+    load(text("/proc/self/io"))
+    alloc got_in := field("rchar:")
+    alloc put_out := field("wchar:")
+    alloc reads := field("syscr:")
+    alloc writes := field("syscw:")
+    alloc disk := field("write_bytes:")
+    alloc took := page_n
+    write(fd, page + 32 * K, 20 * K)
+    __syscall(18, fd, page + 32 * K, 100, 0, 0, 0)
+    __syscall(17, fd, page + 32 * K, 5000, 0, 0, 0)
+    read(fd, page + 32 * K, 5000)           # at the end: nothing
+    read(77, page + 32 * K, 5000)
+    __syscall(74, fd, 0, 0, 0, 0, 0)
+    load(text("/proc/self/io"))
+    got("bytes that were read", field("rchar:") - got_in - took)
+    got("and written", field("wchar:") - put_out)
+    # The two for the file of the last look are among them.
+    got("calls that read", field("syscr:") - reads - 2)
+    got("and that write", field("syscw:") - writes)
+    got("bytes for the disk", field("write_bytes:") - disk >= 20 * K or in_memory(fd))
+    close(fd)
+    got("of somebody who is not there", load(text("/proc/99999999/io")))
+}
+
+# === Areas ==================================================================
+
+proc hex(v) {
+    alloc shift := 60
+    loop shift > 0 and __lsr(v, shift) == 0 { shift := shift - 4 }
+    alloc at := mem + 600
+    loop shift >= 0 {
+        alloc d := __lsr(v, shift) & 15
+        if d > 9 { d := d + 39 }
+        __poke8(at, 48 + d)
+        at := at + 1
+        shift := shift - 4
+    }
+    __poke8(at, 0)
+    return mem + 600
+}
+
+# The area that starts at `at` and what smaps says about it.
+proc area(name, at) {
+    if load(text("/proc/self/smaps")) < 0 { return got("smaps", -1) }
+    alloc from := line_at(page, hex(at))
+    if from == 0 { return got("the area", -1) }
+    say(name)
+    area_field(from, "Size:")
+    area_field(from, "Rss:")
+    area_field(from, "Shared_Clean:")
+    area_field(from, "Shared_Dirty:")
+    area_field(from, "Private_Clean:")
+    area_field(from, "Private_Dirty:")
+    area_field(from, "Anonymous:")
+    say_end()
+    return 0
+}
+
+proc area_field(from, name) {
+    say(" ")
+    say(name)
+    alloc at := line_from(from, name)
+    say_dec(at == 0 ? -1 : number_at(at, 10))
+    return 0
+}
+
+proc areas() {
+    # Between two that are closed, so that it stays alone.
+    alloc at := map(64 * K)
+    __syscall(10, at, 16 * K, 0, 0, 0, 0)
+    __syscall(10, at + 48 * K, 16 * K, 0, 0, 0, 0)
+    at := at + 16 * K
+    touch(at, 20 * K)
+    area("mine alone", at)
+    alloc ends := mem + 256
+    __syscall(22, ends, 0, 0, 0, 0, 0)
+    alloc child := new_child()
+    if child == 0 {
+        __poke8(at, 2)
+        area("one page of it changed by a child", at)
+        write(__peek32(ends + 4), at, 1)
+        sleep(60000)
+        quit(0)
+    }
+    read(__peek32(ends), mem + 300, 1)
+    area("the same for its parent", at)
+    kill(child, 9)
+    wait_for(child, 0)
+    area("when the child is gone", at)
+    alloc whole := field_in(text("/proc/self/smaps_rollup"), "Rss:")
+    got("the sum has all areas", whole > 24 and whole <= field_in(text("/proc/self/status"), "VmHWM:") + 64)
+    close(__peek32(ends))
+    close(__peek32(ends + 4))
+}
+
+# === Open Files =============================================================
+
+proc opened() {
+    close(9)
+    alloc fd := open(text("used.tmp"), 0x80402)       # to read and write, at its end, not for execve
+    __syscall(33, fd, 9, 0, 0, 0, 0)
+    __syscall(8, fd, 123, 0, 0, 0, 0)
+    load(text("/proc/self/fdinfo/9"))
+    got("where it stands", field("pos:"))
+    alloc at := line_from(page, "flags:")
+    got("how it was opened", number_at(at, 8) & ~0x8000)
+    got("the mount that it is on", field("mnt_id:") > 0)
+    # Bytes 10 to 19, for writing.
+    __memset(mem + 256, 0, 32)
+    __poke16(mem + 256, 1)
+    __poke64(mem + 264, 10)
+    __poke64(mem + 272, 10)
+    got("a lock", __syscall(72, fd, 6, mem + 256, 0, 0, 0))
+    lock_line("in fdinfo", text("/proc/self/fdinfo/9"), "lock:\t")
+    got("and one for all of it", __syscall(73, fd, 5, 0, 0, 0, 0))
+    got("they are in the list", listed_locks())
+    __syscall(73, fd, 8, 0, 0, 0, 0)
+    close(9)                                    # and with it goes the lock of the program
+    got("one that is closed", load(text("/proc/self/fdinfo/9")))
+    got("and no lock is left", listed_locks())
+    close(fd)
+}
+
+# The first lock in a file: all but its number, the program and the file.
+proc lock_line(name, path, front) {
+    load(path)
+    alloc at := line_from(page, front)
+    if at == 0 { return got(name, -1) }
+    say(name)
+    say(":")
+    alloc words := 0
+    loop __peek8(at) != 10 and __peek8(at) != 0 {
+        loop __peek8(at) == 32 { at := at + 1 }
+        alloc keep := words != 0 and words != 4 and words != 5
+        if keep { say_c(32) }
+        loop __peek8(at) != 32 and __peek8(at) != 10 and __peek8(at) != 0 {
+            if keep { say_c(__peek8(at)) }
+            at := at + 1
+        }
+        words := words + 1
+    }
+    say_end()
+    return 0
+}
+
+# How many locks of this program /proc/locks has. Linux can leave one out while others come
+# and go, so it is asked until it says the same twice.
+proc listed_locks() {
+    alloc n := listed_now()
+    alloc tries := 0
+    loop tries < 20 {
+        alloc again := listed_now()
+        if again == n { break }
+        n := again
+        tries := tries + 1
+    }
+    return n
+}
+
+proc listed_now() {
+    load(text("/proc/locks"))
+    alloc n := 0
+    alloc at := page
+    loop __peek8(at) != 0 {
+        # The PID is the word behind READ or WRITE.
+        if starts(at, text("READ ")) != 0 or starts(at, text("WRITE ")) != 0 {
+            loop __peek8(at) != 32 { at := at + 1 }
+            n := n + (number_at(at, 10) == my_pid())
+        }
+        at := at + 1
+    }
+    return n
+}
+
+# === Pipes ==================================================================
+
+proc size(fd, n) { return __syscall(72, fd, 1031, n, 0, 0, 0) }
+
+alloc sent := 0
+alloc come := 0
+
+# 4096 more bytes, each of which says how many came before it.
+proc stream(into) {
+    alloc i := 0
+    loop i < 4096 {
+        __poke8(page + i, (sent + i) * 7 + (sent + i) // 251)
+        i := i + 1
+    }
+    alloc n := write(into, page, 4096)
+    if n != 4096 { got("a pipe with room", n) }
+    sent := sent + n
+    return n
+}
+
+proc streamed(from, n) {
+    n := read(from, page, n)
+    alloc right := 0
+    alloc i := 0
+    loop i < n {
+        right := right + (__peek8(page + i) == (((come + i) * 7 + (come + i) // 251) & 0xFF))
+        i := i + 1
+    }
+    come := come + n
+    got("bytes from the pipe", n)
+    return got("as they were sent", right)
+}
+
+proc pipes() {
+    __syscall(22, mem + 256, 0, 0, 0, 0, 0)
+    alloc from := __peek32(mem + 256)
+    alloc into := __peek32(mem + 260)
+    __syscall(72, into, 4, 0x801, 0, 0, 0)
+    got("the usual size of a pipe", __syscall(72, into, 1032, 0, 0, 0, 0))
+    got("as much as goes in", write(into, page, 60 * K) + write(into, page, 60 * K))
+    got("smaller than what is in it", size(into, 4096))
+    got("twice as large", size(from, 100000))
+    got("then there is room again", write(into, page, 60 * K))
+    alloc total := 0
+    loop total < 100 * K { total := total + read(from, page, 50 * K) }
+    got("almost empty, and small", size(into, 20000))
+    got("the size of the end to read from", __syscall(72, from, 1032, 0, 0, 0, 0))
+    got("the largest for everybody", number_of(text("/proc/sys/fs/pipe-max-size")))
+    got("a size of what is no pipe", size(77, 4096))
+    # What is in it stays in order, also when it goes around the end of the ring.
+    __syscall(72, from, 4, 0x800, 0, 0, 0)
+    loop read(from, page, 60 * K) > 0 { }
+    got("no size", size(into, 0))
+    size(into, 8192)
+    stream(into)
+    streamed(from, 2500)
+    stream(into)
+    streamed(from, 2596)
+    stream(into)
+    got("larger with bytes around its end", size(into, 65536))
+    stream(into)
+    streamed(from, 7000)
+    got("and smaller", size(into, 4096))
+    streamed(from, 60 * K)
+    close(into)
+    close(from)
+}
+
+proc main(sp) {
+    raw_start()
+    usage := map(PAGE)
+    page := map(64 * K)
+    touch(page, 64 * K)
+    touch(usage, PAGE)
+    faults()
+    most()
+    turns()
+    moved()
+    areas()
+    opened()
+    pipes()
+    __syscall(87, text("used.tmp"), 0, 0, 0, 0, 0)
+    say("used done")
+    say_end()
+    quit(0)
+}
