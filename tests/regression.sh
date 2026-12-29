@@ -509,7 +509,7 @@ assert_eq "it is not in the program, and it is when the module is used as a valu
 
 # === Several programs, one process ========================================
 section "Regression: a program is compiled the same after another one"
-SEVERAL="tests/raw/memory.omg tests/conformance/indexing.omg tests/conformance/values.omg $(cd "$REPO_ROOT" && ls tests/conformance/*.omg | awk 'NR % 7 == 0') tests/raw/layouts.omg"
+SEVERAL="tests/raw/memory.omg tests/conformance/indexing.omg tests/conformance/values.omg tests/conformance/default_values.omg tests/conformance/typed_fields.omg $(cd "$REPO_ROOT" && ls tests/conformance/*.omg | grep -v 'default_values\|typed_fields' | awk 'NR % 7 == 0') tests/raw/layouts.omg"
 # (built first: on macOS `omg` interprets a program as large as this one, which takes
 # 13 minutes instead of seconds)
 # shellcheck disable=SC2086
