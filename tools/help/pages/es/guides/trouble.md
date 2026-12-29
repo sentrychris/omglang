@@ -47,6 +47,15 @@ La página «Red» de la configuración dice lo que el ordenador sabe. En el ter
 - Una página no se abre por su nombre, pero otras sí: lo que falta es el servidor, no su red.
 - Otros no pueden llegar a un programa de aquí: necesita una regla, vea [La red](network.md).
 
+## Un teclado o un ratón con Bluetooth no se conecta
+
+Mantenga pulsado su botón de Bluetooth, o el de encendido, hasta que parpadee una luz: solo
+entonces lo pueden encontrar otros. Después pulse «Buscar dispositivos» en la página «Bluetooth»
+de los ajustes. La misma página dice si el adaptador del equipo no funciona, y por qué. Si el
+dispositivo ha estado después con otro equipo, elija «Olvidar…» y conéctelo de nuevo. La
+contraseña de un disco cifrado se pide antes de que haya Bluetooth: para eso hace falta el teclado
+del equipo, o uno con cable.
+
 ## No hay sonido
 
 ¿Está silenciado? La barra tiene un signo con un altavoz, y en él un control para cada programa. Si no está
