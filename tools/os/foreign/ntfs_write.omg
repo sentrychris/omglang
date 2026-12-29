@@ -77,6 +77,8 @@ alloc IS_COMPRESSED := 0x00FF           # flags of an attribute
 alloc IS_SPARSE := 0x8000
 alloc AT_READONLY := ntfs.AT_READONLY   # and of a file
 alloc AT_ARCHIVE := 0x20                # to be saved by the next backup
+alloc AT_SPARSE := 0x200
+alloc AT_REPARSE := 0x400
 alloc AT_ENCRYPTED := 0x4000
 alloc AT_DIR := 0x1000_0000
 alloc IN_USE := 1                       # of a record
@@ -177,6 +179,14 @@ proc _coded(runs, i, room) {
     return [out, i]
 }
 
+# A part without any bytes needs no clusters.
+proc _go_near(a) {
+    dict_delete(a, "runs")
+    a.far := false
+    a.value := to_bytes([])
+    a.indexed := 0
+    return none
+}
 proc _end_of(runs) { return length(runs) == 0 ? 0 : runs[-1][0] + runs[-1][2] }
 
 # Puts [where, count] behind the others, as one with the last if it goes on there.
@@ -1230,15 +1240,16 @@ class Writer extends ntfs.Ntfs {
         alloc id := self.part(f, OBJECT_ID, "")
         if id != none and not id.far and length(id.value) >= 16 { self._take_from("$ObjId", "$O", [u32(id.value, i * 4) for i in 0..4]) }
         alloc link := self.part(f, REPARSE, "")
-        if link != none {
-            alloc tag := u32(self.get_part(link, 0, 4), 0)
-            self._take_from("$Reparse", "$R", [tag, f.k & 0xFFFF_FFFF, f.k >> 32 | f.records[0].seq << 16])
-        }
+        if link != none { self._take_link(f, link) }
         for a in f.parts { if a.far { self._free_runs(a.runs) } }
         self._free_runs(f.list)
         for r in f.records { self._free_record(r.k) }
         if f.k in self.stale { dict_delete(self.stale, f.k) }
         return none
+    }
+    proc _take_link(f, link) {
+        alloc tag := u32(self.get_part(link, 0, 4), 0)
+        return self._take_from("$Reparse", "$R", [tag, f.k & 0xFFFF_FFFF, f.k >> 32 | f.records[0].seq << 16])
     }
     proc _take_from(file, name, key) {
         alloc nr := self.look(FILE_EXTEND, file)
@@ -1361,11 +1372,48 @@ class Writer extends ntfs.Ntfs {
         self._is_ours(nr)
         alloc node := self._node(nr)
         if node.kind == "dir" { refuse(EISDIR) }
-        if node.kind != "file" or node.reparse != 0 { refuse(EOPNOTSUPP) }
+        if node.kind != "file" or node.reparse != 0 and node.packed == none { refuse(EOPNOTSUPP) }
         alloc f := self._load(nr)
         alloc a := self.part(f, DATA, "")
         if a != none and a.flags & ntfs.IS_ENCRYPTED != 0 { refuse(EACCES) }
         if a != none and a.flags & IS_COMPRESSED > 1 { refuse(EOPNOTSUPP) }
+        return f
+    }
+
+    # The same right before they are changed. A file that Windows has packed as its own programs is then
+    # unpacked, as Windows does it, too. Of more than `most` bytes nobody has any use.
+    proc _to_change(nr, most) {
+        alloc f := self._load_file(nr)
+        alloc link := self.part(f, REPARSE, "")
+        if link == none { return f }
+        alloc a := self.part(f, DATA, "")
+        if a == none or not a.far { damaged(f"the compressed file {f.k}") }
+        alloc size := a.size < most ? a.size : most
+        self._need(self._clusters(size) + 64)
+        # If something is wrong in it, it stays as it is. So it is read twice.
+        for write in [false, true] {
+            if write {
+                a.flags := a.flags & ~IS_SPARSE
+                a.unit := 0
+                a.runs := []
+                a.size := size
+                a.valid := size
+                self._more(a, size)
+            }
+            alloc at := 0
+            loop at < size {
+                alloc b := self.read(nr, at, size - at < AT_ONCE ? size - at : AT_ONCE)
+                if write { self._put_runs(a.runs, at, b) }
+                at += length(b)
+            }
+        }
+        if size == 0 { _go_near(a) } else { self._put_zeros(a.runs, size, _end_of(a.runs) * self.cluster) }
+        self._take_link(f, link)
+        self.drop_part(f, link)
+        alloc packed := self.part(f, DATA, ntfs.OWN_WAY)
+        if packed != none { self.drop_part(f, packed) }
+        alloc v := self.part(f, STANDARD, "").value
+        put32(v, 0x20, u32(v, 0x20) & ~(AT_REPARSE | AT_SPARSE))
         return f
     }
 
@@ -1392,6 +1440,7 @@ class Writer extends ntfs.Ntfs {
             alloc end := at + length(b)
             if at < 0 or end > 1 << 44 { refuse(EFBIG) }
             if length(b) == 0 { return none }
+            f := self._to_change(nr, 1 << 62)
             alloc a := self.part(f, DATA, "")
             if a == none { a := self.add_part(f, DATA, "", to_bytes([])) }
             if not a.far {
@@ -1539,6 +1588,7 @@ class Writer extends ntfs.Ntfs {
         return self._change(proc() {
             alloc f := self._load_file(nr)
             if size < 0 or size > 1 << 44 { refuse(EFBIG) }
+            f := self._to_change(nr, size)
             alloc a := self.part(f, DATA, "")
             if a == none { a := self.add_part(f, DATA, "", to_bytes([])) }
             if size == a.size { return self._written(f) }
@@ -1587,12 +1637,7 @@ class Writer extends ntfs.Ntfs {
                 }
                 a.size := size
             }
-            if size == 0 and not holes {
-                dict_delete(a, "runs")
-                a.far := false
-                a.value := to_bytes([])
-                a.indexed := 0
-            }
+            if size == 0 and not holes { _go_near(a) }
             return self._written(f)
         })
     }
