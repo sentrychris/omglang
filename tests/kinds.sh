@@ -33,7 +33,7 @@ if "$OMG_NATIVE" --build tests/kinds/watch.omg "$KINDS_DIR/watch" >"$KINDS_DIR/b
     corpus_place "$KINDS_DIR/place"
     for kinds_file in tests/conformance/*.omg; do
         [ "$(basename "$kinds_file")" != deep_values.omg ] || continue
-        while [ "$(jobs -rp | wc -l)" -ge 4 ]; do wait -n; done
+        while [ "$(jobs -rp | wc -l)" -ge 4 ]; do wait_for_one; done
         kinds_watch "$kinds_file" &
     done
     wait

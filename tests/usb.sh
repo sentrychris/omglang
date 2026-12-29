@@ -37,7 +37,7 @@ usb_try() {
     echo "rc $?" >> "$out"
 }
 usb_all_done() {
-    while [ "$(jobs -rp | wc -l)" -ge "$1" ]; do wait -n; done
+    while [ "$(jobs -rp | wc -l)" -ge "$1" ]; do wait_for_one; done
 }
 usb_said() { grep 'WRONG\|rror\|^rc [1-9]' "$WORK/$1.txt" | head -5; }
 
