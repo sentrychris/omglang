@@ -1,0 +1,509 @@
+;;;omg
+
+# tools/lsp/navigation.omg
+#
+# From a name to where it is declared, to every place that uses it, and to
+# another name; what is in a file (outline, folding, links) and in all of them
+# (workspace symbols).
+#
+# A place is [path, from, to] here, in bytes.
+
+import "std/path" as path
+import "analysis.omg" as analysis
+import "lexer.omg" as lexer
+import "place.omg" as place
+import "render.omg" as render
+import "semantic.omg" as semantic
+import "space.omg" as space
+import "words.omg" as words
+
+# What is at a place, if it is a name: [the target (analysis.omg), what it means (infer.omg)].
+proc at_place(files, file, at: Int): List? {
+    alloc here := place.Spot(file, at)
+    alloc hit := here.name()
+    if hit == none { return none }
+    alloc m := files.infer.meaning(here.chunk, hit[2])
+    return m == none ? none : [[here.zero + hit[0], here.zero + hit[1], hit[4]], m]
+}
+
+proc place_of(sym): List { return [sym.chunk.file.path, sym.chunk.start + sym.start, sym.chunk.start + sym.end] }
+
+proc definition(files, file, at: Int): List? {
+    alloc hit := at_place(files, file, at)
+    if hit != none {
+        alloc [name, m] := hit
+        if m.k == "sym" {
+            # From the alias of an import it goes on to the file.
+            if m.sym.kind == "import" and name[2] {
+                alloc to := files.module_of(m.sym)
+                if to != none { return [to.path, 0, 0] }
+            }
+            return place_of(m.sym)
+        }
+        if m.k == "field" { return [m.field.chunk.file.path, m.field.chunk.start + m.field.start, m.field.chunk.start + m.field.end] }
+        return none
+    }
+    for [_, from, to, target] in links(files, file) { if at >= from - 1 and at <= to + 1 { return [target, 0, 0] } }
+    return none
+}
+
+# --- all places of a name ---
+
+proc same_symbol(a, b): Bool {
+    return a.id == b.id or a.name == b.name and a.chunk.start + a.start == b.chunk.start + b.start and a.chunk.file.path == b.chunk.file.path
+}
+proc same_field(a, b): Bool { return a.chunk.start + a.start == b.chunk.start + b.start and a.chunk.file.path == b.chunk.file.path }
+
+# Every use of what `m` means: [path, from, to, is it written?, is it the
+# declaration?]. In the file `only`, or if that is none, in all that can see it.
+proc uses_of(files, m: Dict, only): [List] {
+    alloc is_field := m.k == "field"
+    if not is_field and m.k != "sym" { return [] }
+    alloc one := is_field ? m.field : m.sym
+    alloc home := one.chunk.file
+    alloc name := one.name
+    alloc is_member := not is_field and (one.kind == "method" or one.kind == "field")
+    alloc out := []
+    if only == none or only.path == home.path {
+        alloc zero := one.chunk.start
+        if is_field {
+            append(out, [home.path, zero + one.start, zero + one.end, true, true])
+        } elif one.global {
+            for c in home.doc.chunks {
+                alloc uses := home.found(c).uses
+                if has_key(uses, name) { for [from, to, write, decl] in uses[name].refs { append(out, [home.path, c.start + from, c.start + to, write, decl]) } }
+            }
+        } else {
+            for [from, to, write, decl] in one.refs { append(out, [home.path, zero + from, zero + to, write, decl]) }
+        }
+        if is_field or is_member { through_values(files, home, one, is_field, out) }
+    }
+    if only != none {
+        if only.path != home.path { through_values(files, only, one, is_field, out) }
+        return out
+    }
+    if is_field or one.exported or one.global and home.raw or is_member and one.owner != none and one.owner.exported {
+        # Files can be read and dropped again while this goes on, so nothing is
+        # kept of them but places.
+        for other in files.files_with(name, home.path) {
+            files.breathe()
+            alloc file := other == home.path ? none : files.get(other)
+            if file != none { through_values(files, file, one, is_field, out) }
+        }
+    }
+    return out
+}
+
+# The places in `file` where the value in front of the dot says that it is this one.
+proc through_values(files, file, one, is_field: Bool, out: List) {
+    alloc name := one.name
+    alloc raw := file.raw
+    for c in file.doc.chunks {
+        for [from, to, target, _, _, write] in file.found(c).targets {
+            alloc what := target[0]
+            if not (what == "member" or what == "super_member") or target[2] != name {
+                if not raw or not (what == "unresolved" or what == "raw") or target[1] != name { continue }
+            }
+            alloc m := files.infer.meaning(c, target)
+            if m == none { continue }
+            if is_field {
+                if m.k != "field" or not same_field(m.field, one) or same_place(m.field, file, c.start + from) { continue }
+            } elif m.k != "sym" or not same_symbol(m.sym, one) { continue }
+            append(out, [file.path, c.start + from, c.start + to, write, false])
+        }
+    }
+}
+proc same_place(field, file, at: Int): Bool { return field.chunk.file.path == file.path and field.chunk.start + field.start == at }
+
+proc references(files, file, at: Int, with_declaration: Bool): [List] {
+    alloc hit := at_place(files, file, at)
+    if hit == none { return [] }
+    return [u for u in uses_of(files, hit[1], none) if with_declaration or not u[4]]
+}
+# The same in this file only: [from, to, is it written?]
+proc highlights(files, file, at: Int): [List] {
+    alloc hit := at_place(files, file, at)
+    return hit == none ? [] : [[u[1], u[2], u[3]] for u in uses_of(files, hit[1], file)]
+}
+
+# --- another name ---
+
+# [from, to, the name] of what would be renamed, or none.
+proc prepare_rename(files, file, at: Int): List? {
+    alloc hit := at_place(files, file, at)
+    if hit == none or not (hit[1].k == "sym" or hit[1].k == "field") { return none }
+    alloc [from, to, _] := hit[0]
+    alloc text := file.doc.text_of(from, to)
+    # A key in quotes is a string, not a name.
+    return analysis.is_identifier(text) ? [from, to, text] : none
+}
+
+# {path: [[from, to]]}, or what stands against it.
+proc rename(files, file, at: Int, name: String): Dict | String {
+    if not analysis.is_identifier(name) { return f"'{name}' is not a valid name: use letters, digits and underscores, not starting with a digit." }
+    if has_key(lexer.KEYWORDS, name) { return f"'{name}' is a keyword." }
+    alloc hit := at_place(files, file, at)
+    if hit == none or not (hit[1].k == "sym" or hit[1].k == "field") { return "This cannot be renamed." }
+    alloc uses := uses_of(files, hit[1], none)
+    if hit[1].k == "sym" {
+        alloc problem := taken(files, hit[1].sym, uses, name)
+        if problem != none { return problem }
+    }
+    alloc out := {}
+    alloc seen := {}
+    for [where, from, to, _, _] in uses {
+        alloc key := f"{from} {where}"
+        if has_key(seen, key) { continue }
+        seen[key] := true
+        alloc f := files.get(where)
+        if f == none or not analysis.is_identifier(f.doc.text_of(from, to)) { continue }
+        if not has_key(out, where) { out[where] := [] }
+        append(out[where], [from, to])
+    }
+    return out
+}
+
+# The new name must not mean something already where the old one is used:
+# the program would still compile, and do something else.
+proc taken(files, sym, uses: [List], name: String): String? {
+    if sym.kind == "method" or sym.kind == "field" {
+        alloc cls := sym.owner == none ? none : files.infer.members_of(sym.owner)
+        if cls == none { return none }
+        alloc names := sym.static_ ? [cls.statics] : [cls.methods, cls.declared]
+        for one in names {
+            if has_key(one, name) and not same_symbol(one[name], sym) { return f"'{name}' is already declared on class '{cls.sym.name}'." }
+        }
+        return none
+    }
+    alloc home := sym.chunk.file
+    for u in uses {
+        if u[0] != home.path { continue }
+        alloc target := place.Spot(home, u[1]).lookup(name)
+        if target[0] == "builtin" or target[0] == "raiser" { return f"'{name}' is a builtin." }
+        if target[0] == "reserved" { return f"'{name}' is a built-in global." }
+        if target[0] == "sym" or target[0] == "global" {
+            alloc other := target[0] == "sym" ? target[1] : home.globals[name].sym
+            if not same_symbol(other, sym) { return f"'{name}' is already in use here (declared on line {home.doc.line_of(place_of(other)[1]) + 1})." }
+        }
+    }
+    return none
+}
+
+# --- outline ---
+
+# The kinds of symbols, as the protocol numbers them.
+alloc MODULE := 2
+alloc CLASS := 5
+alloc METHOD := 6
+alloc FIELD := 8
+alloc FUNCTION := 12
+alloc VARIABLE := 13
+alloc CONSTANT := 14
+
+proc variable(name: String): Int { return semantic.is_constant(name) ? CONSTANT : VARIABLE }
+
+# {name, detail, kind, from, to, name_from, name_to, children}
+proc entry(zero: Int, name: List, detail: String?, kind: Int, s: List, children: [Dict]): Dict {
+    return {name: name[3], detail: detail, kind: kind, from: zero + s[1], to: zero + s[2], name_from: zero + name[1], name_to: zero + name[2], children: children}
+}
+proc names_of(params: List): String { return "(" + list_join([p[3] for p in params], ", ") + ")" }
+
+proc outline(file): [Dict] {
+    alloc out := []
+    for c in file.doc.chunks { outline_of(c, c.statements, true, out) }
+    return out
+}
+proc outline_of(chunk, statements: List, top: Bool, out: List) {
+    alloc zero := chunk.start
+    proc inside(block: List): [Dict] {
+        alloc children := []
+        outline_of(chunk, block[3], false, children)
+        return children
+    }
+    for s in statements {
+        alloc tag := s[0]
+        if tag == "func" {
+            append(out, entry(zero, s[3], names_of(s[4]), FUNCTION, s, inside(s[6])))
+        } elif tag == "class" {
+            alloc children := []
+            for m in s[5] {
+                alloc start := m[-1] ? "static" : ""
+                if m[0] == "method" {
+                    append(children, entry(zero, m[3], start + (start == "" ? "" : " ") + names_of(m[4]), METHOD, m, inside(m[6])))
+                } else {
+                    append(children, entry(zero, m[3], start == "" ? none : start, FIELD, m, []))
+                }
+            }
+            append(out, entry(zero, s[3], s[4] == none ? none : "extends " + render.source(chunk, s[4]), CLASS, s, children))
+        } elif tag == "if" {
+            outline_of(chunk, s[4][3], top, out)
+            if s[5] != none { outline_of(chunk, s[5][0] == "block" ? s[5][3] : [s[5]], top, out) }
+        } elif tag == "match" {
+            for arm in s[4] { outline_of(chunk, arm[4][3], top, out) }
+            if s[5] != none { outline_of(chunk, s[5][3], top, out) }
+        } elif tag == "loop" {
+            outline_of(chunk, s[4][3], top, out)
+        } elif tag == "for" {
+            outline_of(chunk, s[6][3], top, out)
+        } elif tag == "try" {
+            outline_of(chunk, s[3][3], top, out)
+            for h in s[4] { outline_of(chunk, h[5][3], top, out) }
+            if s[5] != none { outline_of(chunk, s[5][3], top, out) }
+        } elif top and tag == "decl" {
+            append(out, entry(zero, s[3], none, variable(s[3][3]), s, []))
+        } elif top and tag == "destr_decl" {
+            for name in analysis.pattern_names(s[3]) { append(out, entry(zero, name, none, variable(name[3]), s, [])) }
+        } elif top and tag == "import" {
+            append(out, entry(zero, s[5], s[3], MODULE, s, []))
+        }
+    }
+}
+
+# --- all files ---
+
+alloc MOST_SYMBOLS := 2000
+alloc OUTLINES := {}            # path -> [mtime, size, what declared_in() found]
+
+# Do the letters of `query` come in `name` in that order? Small letters for both.
+proc fits(name: String, query: Bytes): Bool {
+    if length(query) == 0 { return true }
+    alloc i := 0
+    for c in string_bytes(name) {
+        if c >= 65 and c <= 90 { c += 32 }
+        if c == query[i] {
+            i += 1
+            if i == length(query) { return true }
+        }
+    }
+    return false
+}
+
+# What every file declares at its top level: [name, kind, path, line, character,
+# behind the name]. Names are plain letters, so characters are bytes here.
+proc workspace_symbols(files, query: String): [List] {
+    alloc wanted := string_bytes(query)
+    for i, c in wanted { if c >= 65 and c <= 90 { wanted[i] := c + 32 } }
+    alloc names := {}
+    for name in files.entries { if files.is_open(name) { names[name] := true } }
+    for name in files.files() { names[name] := true }
+    alloc out := []
+    for name in names {
+        for [text, kind, line, character] in declared_by(files, name) {
+            if fits(text, wanted) {
+                append(out, [text, kind, name, line, character, character + length(text)])
+                if length(out) >= MOST_SYMBOLS { return out }
+            }
+        }
+    }
+    return out
+}
+proc declared_by(files, name: String): [List] {
+    if files.is_open(name) {
+        alloc out := []
+        alloc file := files.entries[name].file
+        for one in file.globals {
+            alloc sym := file.globals[one].sym
+            if sym.kind == "proc" or sym.kind == "var" or sym.kind == "class" {
+                alloc at := sym.chunk.start + sym.start
+                alloc line := file.doc.line_of(at)
+                append(out, [one, kind_of(sym.kind, one), line, place.width(file.doc.b, file.doc.starts[line], at)])
+            }
+        }
+        return out
+    }
+    alloc info := space.info_of(name)
+    if info == none or info.size > space.MOST_BYTES { return [] }
+    if not has_key(OUTLINES, name) or OUTLINES[name][0] != info.mtime or OUTLINES[name][1] != info.size {
+        files.breathe()
+        alloc b := space.read(name)
+        OUTLINES[name] := [info.mtime, info.size, b == none ? [] : declared_in(b)]
+    }
+    return OUTLINES[name][2]
+}
+proc kind_of(kind: String, name: String): Int { return kind == "proc" ? FUNCTION : (kind == "class" ? CLASS : variable(name)) }
+
+# What a text declares at its left margin, without reading it as a program:
+# there can be thousands of files. [name, kind, line, character]
+proc declared_in(b: Bytes): [List] {
+    alloc out := []
+    alloc seen := {}
+    alloc n := length(b)
+    alloc i := 0
+    alloc line := 0
+    alloc start := true         # at the start of a line?
+    loop i < n {
+        alloc c := b[i]
+        if c == 10 {
+            line += 1
+            start := true
+            i += 1
+            continue
+        }
+        if start and (c == 112 or c == 97 or c == 99) {
+            alloc from := i
+            loop i < n and b[i] >= 97 and b[i] <= 122 { i += 1 }
+            alloc word := bytes_to_string(b[from:i])
+            if (word == "proc" or word == "alloc" or word == "class") and i < n and b[i] == 32 {
+                loop i < n and b[i] == 32 { i += 1 }
+                alloc many := word == "alloc" and i < n and b[i] == 91
+                alloc depth := 0
+                loop i < n {
+                    if many and (b[i] == 91 or b[i] == 93 or b[i] == 32 or b[i] == 44) {
+                        depth += b[i] == 91 ? 1 : (b[i] == 93 ? -1 : 0)
+                        i += 1
+                        if depth == 0 { break }
+                        continue
+                    }
+                    if not lexer.is_alpha(b[i]) { break }
+                    alloc at := i
+                    loop i < n and lexer.is_alnum(b[i]) { i += 1 }
+                    alloc name := bytes_to_string(b[at:i])
+                    if name != "_" and not has_key(seen, name) {
+                        seen[name] := true
+                        append(out, [name, kind_of(word, name), line, at - from])
+                    }
+                    if not many { break }
+                }
+            }
+            start := false
+            continue
+        }
+        start := false
+        if c == 34 {
+            # A string can go over many lines, and code can stand in it.
+            i += 1
+            loop i < n and b[i] != 34 {
+                if b[i] == 92 { i += 1 }
+                if i < n and b[i] == 10 { line += 1 }
+                i += 1
+            }
+        } elif c == 35 {
+            loop i + 1 < n and b[i + 1] != 10 { i += 1 }
+        } elif c == 47 and i + 1 < n and b[i + 1] == 42 {
+            i += 2
+            loop i + 1 < n and not (b[i] == 42 and b[i + 1] == 47) {
+                if b[i] == 10 { line += 1 }
+                i += 1
+            }
+            i += 1
+        }
+        i += 1
+    }
+    return out
+}
+
+# --- folding and links ---
+
+class Folds {
+    alloc out := []             # [first line, last line, "comment", "imports" or ""]
+    alloc zero := 0             # of the chunk
+    proc init(doc) { self.doc := doc }
+
+    proc line(at: Int): Int { return self.doc.line_of(self.zero + at) }
+    proc add(from: Int, to: Int, kind: String) { if to > from { append(self.out, [from, to, kind]) } }
+
+    proc fold(from: Int, to: Int, closed: Bool) {
+        # The `}` at the end stays in sight.
+        self.add(self.line(from), self.line(to > from ? to - 1 : from) - (closed ? 1 : 0), "")
+    }
+    proc block(b: List?) {
+        if b == none { return none }
+        self.fold(b[1], b[2], b[4])
+        self.each(b[3])
+    }
+    proc each(statements: List) {
+        alloc from := -1        # imports one below the other
+        alloc last := -1
+        for s in statements {
+            if s[0] == "import" {
+                last := self.line(s[1])
+                if from < 0 { from := last }
+                continue
+            }
+            if from >= 0 { self.add(from, last, "imports") }
+            from := -1
+            self.statement(s)
+        }
+        if from >= 0 { self.add(from, last, "imports") }
+    }
+    proc statement(s: List) {
+        alloc tag := s[0]
+        if tag == "func" or tag == "for" { self.block(s[6]) }
+        elif tag == "loop" { self.block(s[4]) }
+        elif tag == "if" {
+            self.block(s[4])
+            if s[5] != none { if s[5][0] == "block" { self.block(s[5]) } else { self.statement(s[5]) } }
+        } elif tag == "match" {
+            self.fold(s[1], s[2], s[2] > s[1] and self.doc.b[self.zero + s[2] - 1] == 125)
+            for arm in s[4] { self.block(arm[4]) }
+            self.block(s[5])
+        } elif tag == "class" {
+            self.fold(s[1], s[2], s[6])
+            for m in s[5] { if m[0] == "method" { self.block(m[6]) } }
+        } elif tag == "try" {
+            self.block(s[3])
+            for h in s[4] { self.block(h[5]) }
+            self.block(s[5])
+        } else {
+            # A list or a dict over several lines.
+            self.add(self.line(s[1]), self.line(s[2]) - 1, "")
+        }
+    }
+}
+
+proc folding(file): [List] {
+    alloc doc := file.doc
+    alloc folds := Folds(doc)
+    alloc from := -1            # imports are statements of their own, each in its chunk
+    alloc last := -1
+    for c in doc.chunks {
+        folds.zero := c.start
+        for s in c.statements {
+            if s[0] == "import" {
+                last := doc.line_of(c.start + s[1])
+                if from < 0 { from := last }
+                continue
+            }
+            if from >= 0 { folds.add(from, last, "imports") }
+            from := -1
+            folds.statement(s)
+        }
+    }
+    if from >= 0 { folds.add(from, last, "imports") }
+    for c in doc.chunks { fold_comments(doc, c, folds.out) }
+    return folds.out
+}
+# A block comment, or several lines with `#` one below the other.
+proc fold_comments(doc, chunk, out: List) {
+    alloc zero := chunk.start
+    alloc from := -1
+    alloc last := -1
+    for c in chunk.comments {
+        alloc line := doc.line_of(zero + c[0])
+        if c[2] {
+            alloc end := doc.line_of(zero + c[1])
+            if end > line { append(out, [line, end, "comment"]) }
+            line := -1
+        } elif not lexer.is_blank_in(doc.b, doc.starts[line], zero + c[0]) {
+            line := -1
+        }
+        if line >= 0 and line == last + 1 and from >= 0 { last := line } else {
+            if last > from and from >= 0 { append(out, [from, last, "comment"]) }
+            from := line
+            last := line
+        }
+    }
+    if last > from and from >= 0 { append(out, [from, last, "comment"]) }
+}
+
+# The paths of imports that lead to a file: [the path as it is written, from, to, where it leads]
+proc links(files, file): [List] {
+    alloc out := []
+    for c in file.doc.chunks {
+        for s in file.found(c).imports {
+            alloc to := files.import_path(file.path, s[3])
+            if to != none and files.is_file(to) { append(out, [s[3], c.start + s[4][1] + 1, c.start + s[4][2] - 1, to]) }
+        }
+    }
+    return out
+}
