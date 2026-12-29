@@ -390,7 +390,8 @@ of it. Use it for new programs instead of drawing buttons by hand.
 ## Desktop applications: `tools/apps/`
 
 Programs for everyday work, on the toolkit: the text editor in
-[`edit/`](../../tools/apps/edit/README.md), the terminal in
+[`edit/`](../../tools/apps/edit/README.md), the editor for projects in
+[`code/`](../../tools/apps/code/README.md), the terminal in
 [`term/`](../../tools/apps/term/README.md) and the file manager in
 [`files/`](../../tools/apps/files/README.md). Their READMEs say what each
 file is for.
@@ -413,7 +414,9 @@ file is for.
   `files/jobs.omg`; after a change there, run the tests with many more
   random jobs, also as somebody who is not root
   ([how](../../tests/files/README.md)).
-- Suites: `tests/run.sh edit term files settings`.
+- `code/` is `edit/` with a project around it: a change of `edit/editor.omg` or `edit/syntax.omg` is
+  one of both, so run the suite `code` as well.
+- Suites: `tests/run.sh edit code term files settings`.
 
 ## Desktop: `tools/desktop/`
 

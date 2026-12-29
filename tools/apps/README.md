@@ -8,6 +8,7 @@ so they look and work alike.
 | --- | --- |
 | [`calculator/`](calculator/README.md) | a calculator with exact numbers, functions and other bases |
 | [`edit/`](edit/README.md) | a text editor, for people and for programmers |
+| [`code/`](code/README.md) | an editor for projects in OMG, with a debugger and git |
 | [`term/`](term/README.md) | a terminal, for a shell and for programs like nano and vim (Linux) |
 | [`installer/`](installer/README.md) | puts OMG OS on a disk, on OMG OS itself |
 | [`settings/`](settings/README.md) | the settings of the desktop: look, keyboard, date and time, sound |
