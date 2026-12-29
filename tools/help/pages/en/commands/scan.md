@@ -18,6 +18,8 @@ If there is paper in the feeder, all of it is scanned. Otherwise it is what lies
 - `-p PAPER`: how large the page is: `a4`, `letter`, `legal`, `a5`, `a6`, `photo`, `card`,
   `a3`, or in mm like `100x150`; `all` is all that the scanner can do
 - `-t DEGREES`: turns the pages to the right, by `90`, `180` or `270`
+- `-w`: reads the words on the pages and saves them in the PDF, so that they can be searched. Pages that
+  are not upright are turned, unless there is `-t`
 - `-m`: more than one page from the glass. It asks before each of them
 - `-f`: overwrites files that are there already. Without it they stay, and pictures whose
   numbers are taken get a name like `letter 2-1.jpg`
@@ -37,5 +39,5 @@ If they cannot be saved, for example because the disk is full, it says where the
     scan -c -n 3
     scan -c -s both -P office contract.pdf
 
-[scanners](scanners.md) says which scanners there are. There is a [window](../programs/scan.md)
+[ocr](ocr.md) reads pages that were scanned before. [scanners](scanners.md) says which scanners there are. There is a [window](../programs/scan.md)
 too, where you see the pages before you save them.

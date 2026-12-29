@@ -1,4 +1,4 @@
-<!-- Translated from English page 79096dbc. -->
+<!-- Translated from English page 72336665. -->
 
 # Scannen
 
@@ -31,6 +31,16 @@ afbeeldingen krijgen nummers. Dat kiest u waar u de naam schrijft.
 `Escape` stopt de scanner. Als die niet scant, sluit het het venster, en vraagt eerst of er pagina’s zijn
 die u niet hebt opgeslagen.
 
+## De woorden
+
+‘De woorden kunnen worden gezocht’ is aangevinkt. De woorden op elke pagina worden gelezen als
+die gescand is, en opgeslagen in de pdf, waar niemand ze ziet. Zo vindt u de brief later terug
+op wat erin staat, kunt u eruit kopiëren en kunt u hem laten voorlezen. Een pagina die verkeerd
+om in de scanner lag, wordt gedraaid.
+
+Dit gebeurt op uw computer. Er wordt niets ergens heen gestuurd. Handschrift wordt niet gelezen,
+en in JPEG- en PNG-afbeeldingen is geen plaats voor woorden.
+
 ## Kopieën
 
 ‘Afdrukken…’ of `Ctrl+P` geeft de pagina’s aan het venster dat [afdrukt](print.md). Daar kiest u de
@@ -55,4 +65,5 @@ Die een eigen stuurprogramma nodig hebben, werken niet.
 - ‘Een scanner toevoegen…’ neemt zijn adres. De scanner toont het in zijn menu, meestal onder ‘Netwerk’
 - Aan een USB-kabel kan het een paar seconden duren tot hij er is
 
-In de terminal zijn er de opdrachten [scan](../commands/scan.md) en [scanners](../commands/scanners.md).
+In de terminal zijn er de opdrachten [scan](../commands/scan.md) en
+[scanners](../commands/scanners.md). [ocr](../commands/ocr.md) leest afbeeldingen die u al hebt.
