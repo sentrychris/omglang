@@ -470,6 +470,7 @@ static const char *omg_value_to_bytes(Value v, char *buf, size_t bufsize, size_t
 static const char *omg_value_to_cstr(Value v, char *buf, size_t bufsize);
 static void omg_bytes_done(Value v, const char *text);
 static inline void omg_dec(Value v);
+static inline void omg_inc(Value v);
 
 /* === Source map + call-frame stack ========================================
  * For Python-style tracebacks. The transpiler emits a `omg_src_files`
@@ -663,16 +664,49 @@ static void omg_emit_traceback(const char *fullmsg) {
  * block stack. RAISE / runtime panics longjmp to the most recent block.
  * POP_BLOCK pops on clean exit.
  *
- * Caveat: longjmp across C function boundaries unwinds the C stack,
- * which means refcounted locals in callers between the try and the raise
- * leak. The same is true of values that were on the operand stack above
- * `saved_sp` when the panic happened. Both are documented limitations
- * for the native path; the OMG VM itself doesn't suffer from them
- * because it has full control of every frame.
+ * longjmp leaves the C frames in between as they are, and with them what
+ * their variables and temporaries own. So in a program with a `try` a proc
+ * keeps those not in C variables but in a row of its own (OMG_ROW), and
+ * omg_throw gives back what is in the rows of the procs that end.
  */
+
+/* The head of a row. After it come the parameters and variables of the
+ * proc, which are values all the time, and then what its expressions work
+ * with. Of that, `held` says what is there now: a bit for each, or with
+ * OMG_ROW_COUNTS in `temps` how many from the first on. It has to be right
+ * wherever an error can come from, and says what the proc owns there: what
+ * a call takes over is no longer part of it. The rows lie one after the
+ * other; none has its address in the C stack, so `return f(x)` can still
+ * be a jump. */
+typedef struct OmgRow {
+    uint32_t vars;
+    uint32_t temps;
+    uint64_t held;
+} OmgRow;
+
+#define OMG_ROW_HEAD ((sizeof(OmgRow) + sizeof(Value) - 1) / sizeof(Value))
+#define OMG_ROW_COUNTS (1u << 31)
+static Value *omg_rows = NULL;          /* where the next row goes */
+static Value *omg_rows_end = NULL;      /* procs that start a row behind it are too deep */
+static Value *omg_args = NULL;          /* the arguments of the last call by value */
+
+/* In a proc: omg_row is what follows the head of its row. */
+#define OMG_ROW_NEW() (omg_rows + OMG_ROW_HEAD)
+#define OMG_ROW(VARS, TEMPS, HOW) \
+    do { \
+        OmgRow *row_ = (OmgRow *)omg_row - 1; \
+        row_->vars = (VARS); \
+        row_->temps = (TEMPS) | (HOW); \
+        row_->held = 0; \
+        omg_rows = omg_row + (VARS) + (TEMPS); \
+    } while (0)
+#define OMG_HOLD(WHAT) (((OmgRow *)omg_row - 1)->held = (uint64_t)(WHAT))
+#define OMG_ROW_END() (omg_rows = omg_row - OMG_ROW_HEAD)
 
 typedef struct OmgBlock {
     int saved_sp;
+    Value *saved_rows;     /* omg_rows at try-entry */
+    Value *row;            /* omg_row of the proc with the `try`, or NULL */
     int saved_frame_top;   /* depth of omg_frame_stack at try-entry */
     int saved_frame_dropped; /* omg_frame_dropped at try-entry */
     jmp_buf jb;
@@ -696,6 +730,7 @@ static void omg_block_push(OmgBlock *b) {
         omg_block_max = more;
     }
     b->saved_frame_dropped = omg_frame_dropped;
+    b->saved_rows = omg_rows;
     omg_block_stack[omg_block_top++] = b;
 }
 
@@ -718,6 +753,8 @@ static OmgStr *omg_format_error_n(const char *prefix, const char *msg, size_t lm
     return s;
 }
 
+static void omg_give_back(OmgBlock *b);
+
 /* Centralised "raise this error" routine (length-aware, NUL-safe). If a
  * try block is active, longjmp to its handler; otherwise print the
  * formatted message to stderr and exit with status 1 (mirroring the OMG
@@ -728,6 +765,7 @@ OMG_NORETURN static void omg_throw(OmgStr *full) {
         omg_pending_error = omg_str_from_obj(full);
         OmgBlock *b = omg_block_stack[--omg_block_top];
         omg_trail_note(full, b->saved_frame_top);
+        omg_give_back(b);
         omg_again = 0;
         /* Restore the frame stack to its depth at SETUP_EXCEPT so a
          * later uncaught panic doesn't include frames pushed inside
@@ -835,6 +873,25 @@ OMG_NORETURN static void omg_stack_overflow(int file, int line) {
     omg_panic("RuntimeError", "maximum recursion depth exceeded");
 }
 
+/* Room for the rows of as many procs as the C stack has room for: each
+ * needs some of both. Only what is used is ever there. `most` is the length
+ * of the longest row; procs without a check of their own call each other
+ * less deep than 24 of those. */
+static void omg_rows_start(int most) {
+    size_t spare = ((size_t)most + OMG_ROW_HEAD) * 24;
+    size_t n = (size_t)64 * 1024 * 1024 / sizeof(Value);
+    while (!(omg_rows = (Value *)malloc((n + spare) * sizeof(Value)))) {
+        if (n < 4096) { fprintf(stderr, "out of memory\n"); exit(1); }
+        n /= 2;
+    }
+    omg_rows_end = omg_rows + n;
+}
+
+#define OMG_ROW_CHECK(file, line) \
+    do { \
+        if (__builtin_expect(omg_rows > omg_rows_end, 0)) omg_stack_overflow(file, line); \
+    } while (0)
+
 #define OMG_STACK_CHECK(file, line) \
     do { \
         if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < omg_stack_limit, 0)) omg_stack_overflow(file, line); \
@@ -852,8 +909,8 @@ static const char *omg_kind_prefix(int kind) {
     }
 }
 
-/* RAISE handler: stringify the popped value, drop it, and panic with the
- * caller-supplied error-kind prefix. Doesn't return. */
+/* RAISE handler: stringify the value and panic with the caller-supplied
+ * error-kind prefix. The value stays the caller's. Doesn't return. */
 OMG_NORETURN static void omg_raise(int kind, Value msg) {
     char buf[64];
     size_t mlen = 0;
@@ -863,8 +920,7 @@ OMG_NORETURN static void omg_raise(int kind, Value msg) {
     omg_again = kind == 6 && msg.tag == OMG_STR && msg.v.s == omg_trail.of;
     OmgStr *full = omg_again ? msg.v.s : kind >= 6 ? omg_str_n(m, mlen).v.s : omg_format_error_n(omg_kind_prefix(kind), m, mlen);
     omg_bytes_done(msg, m);
-    if (omg_again) omg_throw(full);
-    omg_dec(msg);
+    if (omg_again) omg_inc(msg);
     omg_throw(full);
 }
 
@@ -928,6 +984,35 @@ static inline void omg_assign(Value *slot, Value v) {
     Value old = *slot;
     *slot = v;
     omg_dec(old);
+}
+
+/* An error goes to the `try` b: give back what the procs own that end, and
+ * what the one with the `try` was working with since. */
+OMG_NOINLINE static void omg_give_back(OmgBlock *b) {
+    Value *row = b->saved_rows, *end = omg_rows;
+    while (row < end) {
+        row += OMG_ROW_HEAD;
+        OmgRow head = ((OmgRow *)row)[-1];
+        uint32_t temps = head.temps & ~OMG_ROW_COUNTS;
+        for (uint32_t i = 0; i < head.vars; i++) omg_dec(row[i]);
+        row += head.vars;
+        for (uint32_t i = 0; i < temps && head.held; i++) {
+            if (head.temps & OMG_ROW_COUNTS) {
+                if (i == head.held) break;
+                omg_dec(row[i]);
+            } else {
+                if (head.held & 1) omg_dec(row[i]);
+                head.held >>= 1;
+            }
+        }
+        row += temps;
+    }
+    omg_rows = b->saved_rows;
+    if (b->row) {
+        OmgRow *head = (OmgRow *)b->row - 1;
+        row = b->row + head->vars;
+        for (uint64_t i = (uint64_t)b->saved_sp; i < head->held; i++) omg_dec(row[i]);
+    }
 }
 
 /* Truthiness rules mirror OMG: 0, 0.0, "", false, None, [], {} are
@@ -2140,6 +2225,10 @@ static void omg_cell_set(Value cell, Value v) {
  * compiler), and that call site has just pushed a traceback frame for
  * the callee; drop it so the error is reported at the call, as on the
  * VMs. */
+static void omg_drop_args(int argc) {
+    if (omg_block_top > 0) for (int i = 0; i < argc; i++) omg_dec(omg_args[i]);
+}
+
 OMG_NORETURN static void omg_arity_error(const char *name, int least, int most, int got) {
     omg_frame_pop();
     if (least < most) {
@@ -2344,9 +2433,11 @@ static Value omg_builtin_error_trail_back(Value text, Value places) {
 /* The value as something a byte list can hold, or an error. */
 static unsigned char omg_byte_check(Value v) {
     if (v.tag != OMG_INT) {
-        char buf[64];
-        omg_panicf("TypeError", "a byte list holds whole numbers from 0 to 255, not %s",
-                   omg_value_to_cstr(v, buf, sizeof(buf)));
+        char buf[64], text[440];
+        const char *whole = omg_value_to_cstr(v, buf, sizeof(buf));
+        snprintf(text, sizeof(text), "%s", whole);
+        omg_bytes_done(v, whole);
+        omg_panicf("TypeError", "a byte list holds whole numbers from 0 to 255, not %s", text);
     }
     if (v.v.i < 0 || v.v.i > 255) {
         omg_panicf("ValueError", "a byte list holds whole numbers from 0 to 255, not %lld",
@@ -2540,7 +2631,12 @@ static Value omg_builtin_to_bytes(Value x) {
     v.tag = OMG_BYTES;
     v.v.y = omg_bytes_alloc(x.v.l->len);
     for (int i = 0; i < x.v.l->len; i++) {
-        v.v.y->data[i] = omg_byte_check(x.v.l->items[i]);
+        Value item = x.v.l->items[i];
+        if (item.tag != OMG_INT || (uint64_t)item.v.i > 255) {
+            omg_dec(v);
+            omg_byte_check(item);       /* says what is wrong with it */
+        }
+        v.v.y->data[i] = (unsigned char)item.v.i;
     }
     v.v.y->len = x.v.l->len;
     return v;
@@ -3061,6 +3157,7 @@ static void omg_dict_set_val(OmgDict *d, Value key, Value v) {
         omg_dict_put(d, idx, buf, klen, h, v);
         return;
     }
+    if (d->frozen) omg_panic("FrozenWriteError", "Imported modules are read-only");
     const char *k = omg_value_to_bytes(key, buf, sizeof(buf), &klen);
     omg_dict_set_n(d, k, klen, v);
     omg_bytes_done(key, k);
@@ -3127,6 +3224,11 @@ static Value omg_bound_call(Value *captured, int cap_count, int argc,
     (void)cap_count;
     (void)a31;
     OmgClosure *m = captured[1].v.c;
+    if (__builtin_expect(argc >= m->nparams || argc < m->nparams - 1 - m->optional, 0)) {
+        /* Here, where omg_args has what there is to give back. */
+        omg_drop_args(argc);
+        omg_arity_error(m->name, m->nparams - 1 - m->optional, m->nparams - 1, argc);
+    }
     omg_inc(captured[0]);
     return m->fn(m->captured, m->cap_count, argc + 1, captured[0],
                  a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15,
@@ -3159,14 +3261,18 @@ static Value omg_builtin_method_self(Value p) {
     return p.v.c->captured[0];
 }
 
+OMG_NORETURN static void omg_no_key(OmgDict *d, const char *key, size_t klen) {
+    const char *of = omg_class_name(d);
+    if (of) omg_panicf("KeyError", "%s has no field or method '%.*s'", of, (int)klen, key);
+    omg_panicf("KeyError", "\"Key '%.*s' not found\"", (int)klen, key);
+}
+
 static Value omg_dict_get_nh(OmgDict *d, const char *key, size_t klen, uint64_t h) {
     int idx = omg_dict_find_nh(d, key, klen, h);
     if (idx < 0) {
         OmgClosure *m = omg_method_of(d, key, klen, h);
         if (m) return omg_bind(d, m);
-        const char *of = omg_class_name(d);
-        if (of) omg_panicf("KeyError", "%s has no field or method '%.*s'", of, (int)klen, key);
-        omg_panicf("KeyError", "\"Key '%.*s' not found\"", (int)klen, key);
+        omg_no_key(d, key, klen);
     }
     /* Caller takes ownership; dict's slot keeps its own. */
     Value v = d->entries[idx].val;
@@ -3180,10 +3286,11 @@ static Value omg_dict_get_n(OmgDict *d, const char *key, size_t klen) {
 
 /* What calling a dict calls: what is under its "__call__" key (up to 16
  * hops), an object's "__call__" method, or what makes instances of a
- * class. Takes ownership of `callee` and returns an owned value that is
+ * class. `callee` stays the caller's; returns an owned value that is
  * not a dict. Any other dict, and a chain that is longer, is a TypeError. */
 static Value omg_unwrap_callable(Value callee) {
     int hops = 0;
+    omg_inc(callee);
     while (callee.tag == OMG_DICT) {
         if (hops >= 16) {
             omg_dec(callee);
@@ -3966,7 +4073,16 @@ OMG_NOINLINE static Value omg_index_slow(Value base, Value idx) {
             }
         }
         const char *k = omg_value_to_bytes(idx, buf, sizeof(buf), &klen);
-        Value found = omg_dict_get_n(base.v.d, k, klen);
+        uint64_t h = omg_str_hash_n(k, klen);
+        if (omg_dict_find_nh(base.v.d, k, klen, h) < 0 && !omg_method_of(base.v.d, k, klen, h)) {
+            /* As much of the text as an error has room for: the text goes first. */
+            char text[512];
+            size_t n = klen < sizeof(text) ? klen : sizeof(text);
+            memcpy(text, k, n);
+            omg_bytes_done(idx, k);
+            omg_no_key(base.v.d, text, n);
+        }
+        Value found = omg_dict_get_nh(base.v.d, k, klen, h);
         omg_bytes_done(idx, k);
         return found;
     }
@@ -4500,7 +4616,6 @@ static Value omg_builtin_bits_to_float(Value v) {
 /* === panic / raise builtins ============================================== */
 
 static Value omg_builtin_raise(Value v) {
-    omg_inc(v);
     omg_raise(0, v);
     return omg_none(); /* unreachable */
 }
@@ -4924,7 +5039,14 @@ static int64_t omg_os_tell(FILE *fp) {
 static int64_t omg_os_read(FILE *fp, void *p, size_t n) {
     if (n > 1073741824) n = 1073741824;
 #ifdef _WIN32
-    return _read(_fileno(fp), p, (unsigned int)n);
+    /* Not _read(): once at the end of a file, some versions of it say "the
+     * end" for ever, also when the file has grown. */
+    DWORD got = 0;
+    if (ReadFile((HANDLE)_get_osfhandle(_fileno(fp)), p, (DWORD)n, &got, NULL)) return got;
+    DWORD why = GetLastError();
+    if (why == ERROR_BROKEN_PIPE || why == ERROR_HANDLE_EOF) return 0;
+    errno = why == ERROR_ACCESS_DENIED || why == ERROR_INVALID_HANDLE ? EBADF : EIO;
+    return -1;
 #else
     ssize_t got;
     do { got = read(fileno(fp), p, n); } while (got < 0 && errno == EINTR);
@@ -9649,9 +9771,22 @@ static void omg_io_option(OmgIo *io, int i, const char *name, Value v) {
  * to have. */
 typedef struct { int number, fd; } OmgGiven;
 
+/* What the options of a program made that is about to start. An error in
+ * them, or after them, leaves it here for the next one to free. */
+static OmgGiven *omg_left_fds = NULL;
+static uint32_t *omg_left_groups = NULL;
+
+static void omg_free_options(void) {
+    free(omg_left_fds);
+    free(omg_left_groups);
+    omg_left_fds = NULL;
+    omg_left_groups = NULL;
+}
+
 static OmgGiven *omg_fds_option(Value v, int *count) {
     OmgDict *d = v.v.d;
     OmgGiven *out = (OmgGiven *)malloc(((size_t)d->used + 1) * sizeof(OmgGiven));
+    omg_left_fds = out;
     if (!out) { fprintf(stderr, "out of memory\n"); exit(1); }
     int n = 0;
     for (int i = 0; i < d->used; i++) {
@@ -9722,7 +9857,7 @@ static void omg_user_option(OmgUser *u, OmgDict *d) {
     if (!uid || !gid) omg_panicf("ValueError", "%s: user needs uid and gid", omg_start_name);
     int n = groups ? groups->len : 0;
     for (int i = 0; i < n; i++) omg_id_number(groups->items[i]);
-    u->groups = (uint32_t *)malloc(((size_t)n + 1) * sizeof(uint32_t));
+    omg_left_groups = u->groups = (uint32_t *)malloc(((size_t)n + 1) * sizeof(uint32_t));
     if (!u->groups) { fprintf(stderr, "out of memory\n"); exit(1); }
     for (int i = 0; i < n; i++) u->groups[i] = omg_id_number(groups->items[i]);
     u->n = n;
@@ -10206,6 +10341,7 @@ static uint64_t omg_signal_set(const OmgList *l) {
 static Value omg_process_begin(Value v, Value options, int here) {
     if (options.tag != OMG_DICT) omg_panicf("TypeError", "%s() expects (argv: [str], options: dict)", omg_start_name);
     free(omg_argv_of(v, omg_start_name));
+    omg_free_options();
     OmgList *l = v.v.l;
     static const char *const names[3] = { "stdin", "stdout", "stderr" };
     OmgIo io[3];
@@ -10275,6 +10411,9 @@ static Value omg_process_begin(Value v, Value options, int here) {
         /* Nobody would be there for our ends of them. */
         omg_panicf("ValueError", "%s: a program that takes the place of this one has no pipes and no terminal of its own", omg_start_name);
     }
+    int h = 0;
+    while (h < OMG_MAX_PROCS && omg_proc_table[h].used) h++;
+    if (h == OMG_MAX_PROCS) omg_panicf("ValueError", "%s: too many processes that nobody waited for", omg_start_name);
     opt.here = here;
     if (pty) {
         if (io[0].kind != OMG_IO_SHARE || io[1].kind != OMG_IO_SHARE || io[2].kind != OMG_IO_SHARE) {
@@ -10307,17 +10446,13 @@ static Value omg_process_begin(Value v, Value options, int here) {
         opt.env = own_env.v.d;
     }
     if (opt.front && !opt.group) opt.group = 1;
-    int h = 0;
-    while (h < OMG_MAX_PROCS && omg_proc_table[h].used) h++;
-    if (h == OMG_MAX_PROCS) omg_panicf("ValueError", "%s: too many processes that nobody waited for", omg_start_name);
     fflush(stdout);
     fflush(stderr);
     omg_proc_t p = 0;
     int64_t pid = 0;
     OmgStartError err = { "", "", 0 };
     int ok = omg_process_launch(l, io, &opt, &p, &pid, &err);
-    free(opt.fds);
-    free(opt.user.groups);
+    omg_free_options();
 #ifndef _WIN32
     if (pty) {
         close(slave);
@@ -11296,10 +11431,8 @@ static OMG_NOINLINE void omg_ffi_cb_exec_inner(
     int64_t *out_gp, double *out_f64, float *out_f32
 ) {
     Value callee = fn_keep;
-    omg_inc(callee);
-    if (callee.tag == OMG_DICT) {
-        callee = omg_unwrap_callable(callee);
-    }
+    if (callee.tag == OMG_DICT) callee = omg_unwrap_callable(callee);
+    else omg_inc(callee);
     OmgFn omg_fn = NULL;
     Value *omg_cap = NULL;
     int omg_capn = 0;
@@ -11339,6 +11472,10 @@ static OMG_NOINLINE void omg_ffi_cb_exec_inner(
     }
 
     Value n = omg_none();
+    Value *const omg_row = OMG_ROW_NEW();
+    omg_row[0] = callee;
+    OMG_ROW(1, 0, 0);
+    omg_args = ca;
     omg_frame_push(omg_call_name, omg_current_file_idx, omg_current_line);
     Value res = omg_fn(omg_cap, omg_capn, (int)argc,
                        ca[0], ca[1], ca[2], ca[3], ca[4], ca[5],
@@ -11346,6 +11483,7 @@ static OMG_NOINLINE void omg_ffi_cb_exec_inner(
                        n, n, n, n, n, n, n, n, n, n,
                        n, n, n, n, n, n OMG_MORE_NONE);
     omg_frame_pop();
+    OMG_ROW_END();
     omg_dec(callee);
 
     if (ret_kind == OMG_FFI_VOID) {
@@ -11448,6 +11586,7 @@ static void omg_ffi_cb_invoke(
 
     OmgBlock cb_block;
     cb_block.saved_sp = 0;
+    cb_block.row = NULL;
     cb_block.saved_frame_top = omg_frame_top;
     omg_block_push(&cb_block);
     if (setjmp(cb_block.jb) != 0) {
@@ -11863,11 +12002,10 @@ static Value omg_builtin_ffi_callback(Value sig, Value fn) {
     }
 
     /* Validate callability and static arity upfront. */
+    if (!omg_rows) omg_rows_start(0);
     Value unwrapped = fn;
-    omg_inc(unwrapped);
-    if (unwrapped.tag == OMG_DICT) {
-        unwrapped = omg_unwrap_callable(unwrapped);
-    }
+    if (unwrapped.tag == OMG_DICT) unwrapped = omg_unwrap_callable(unwrapped);
+    else omg_inc(unwrapped);
     if (unwrapped.tag == OMG_CLOSURE) {
         int exp = unwrapped.v.c->nparams, least = exp - unwrapped.v.c->optional;
         const char *cname = unwrapped.v.c->name ? unwrapped.v.c->name : "<closure>";
