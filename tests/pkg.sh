@@ -269,6 +269,70 @@ good "what is known about one" "versions: 1.0.0 (withdrawn: it is not round), 1.
 pkg w/net search SHAP
 same "searching" "$out" "shapes 2.0.0 (web)"
 
+# --- over https ------------------------------------------------------------
+
+# With openssl's test server, and certificates made on the spot. Not on
+# Windows, where starting and stopping it from here is not dependable.
+if [ -z "$OMG_WINDOWS" ] && command -v openssl >/dev/null 2>&1; then
+    PKG_TLS=""
+    trap 'kill $PKG_SERVER $PKG_TLS 2>/dev/null' EXIT
+    # `tls_server NAME ADDRESS DIR`: its certificate is NAME.pem, for
+    # ADDRESS. Leaves the port in $tls_port.
+    tls_server() {
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+            -keyout "$PKG_W/$1.key" -out "$PKG_W/$1.pem" -subj "/CN=$1" -addext "subjectAltName=$2" >/dev/null 2>&1
+        local try
+        for try in 1 2 3 4 5 6; do
+            tls_port=$((20000 + RANDOM % 12000))
+            (cd "$3" && exec openssl s_server -accept "$tls_port" "${@:4}" -quiet -cert "$PKG_W/$1.pem" -key "$PKG_W/$1.key") >/dev/null 2>&1 < /dev/null &
+            PKG_TLS="$PKG_TLS $!"
+            sleep 0.5
+            kill -0 $! 2>/dev/null && return 0
+        done
+    }
+    mkdir -p "$PKG_W/w/tls" "$PKG_W/away"
+    tls_server known IP:127.0.0.1 "$PKG_W/src" -WWW
+    tls_known=$tls_port
+    tls_server elsewhere DNS:example.org "$PKG_W/src" -WWW
+    tls_elsewhere=$tls_port
+    # What this one has are whole answers: that it is all on the server without https.
+    for f in key.pub packages.signed; do
+        printf 'HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:%s/%s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$PKG_PORT" "$f" > "$PKG_W/away/$f"
+    done
+    tls_server away IP:127.0.0.1 "$PKG_W/away" -HTTP
+    tls_away=$tls_port
+
+    pkg w/net source remove web
+    pkg w/tls source add safe https://127.0.0.1:$tls_known
+    bad "a certificate that nobody has signed is not believed" "cannot be fetched"
+    [[ "$out" == *"certificate"* ]] && pass "and it says that this is why" || fail "and it says that this is why" "$out"
+    cat "$PKG_W/known.pem" "$PKG_W/elsewhere.pem" "$PKG_W/away.pem" > "$PKG_W/trusted.pem"
+    export SSL_CERT_FILE="$PKG_W/trusted.pem"
+    pkg w/tls source add safe https://127.0.0.1:$tls_elsewhere
+    bad "nor one that is for another server" "cannot be fetched"
+    pkg w/tls source add safe https://127.0.0.1:$tls_away
+    bad "nor a server that sends us to one without https" "anybody could change it"
+    pkg w/tls source add safe https://127.0.0.1:$tls_away --key "$pkg_key"
+    bad "also when the key is known" "anybody could change it"
+    pkg w/tls source add safe https://127.0.0.1:$tls_known
+    good "over https the key can come from the source" "$pkg_key"
+    rm -rf "$XDG_CACHE_HOME/omg/packages/files" "$XDG_CACHE_HOME/omg/packages/lists"
+    pkg w/tls install shapes@1.2 --from safe
+    good "and packages come from there" "shapes 1.2.0 is installed"
+    same "whole" "$("$PKG_BIN/shapes" | tr -d '\r')" "a red circle"
+    unset SSL_CERT_FILE
+    rm -rf "$XDG_CACHE_HOME/omg/packages/files"
+    pkg w/tls install shapes@1.2 --from safe
+    bad "the certificate is looked at each time" "certificate"
+    pkg w/tls uninstall shapes
+    pkg w/tls source remove safe
+    pkg w/tls source add web http://127.0.0.1:$PKG_PORT --key "$pkg_key"
+    kill $PKG_TLS 2>/dev/null
+    trap 'kill $PKG_SERVER 2>/dev/null' EXIT
+else
+    echo "  (https skipped: no openssl)"
+fi
+
 # --- somebody who changes what is on the way -------------------------------
 
 pkg_archive="$PKG_W/src/packages/colors-1.0.0.tar.gz"
