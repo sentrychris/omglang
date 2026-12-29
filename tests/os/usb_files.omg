@@ -1,5 +1,5 @@
-# USB devices for programs (tools/os/kernel/usb_files.omg and usb_calls.omg) as a Linux
-# program: programs, the USB task and a controller that this file imitates take turns
+# USB devices for programs (tools/os/kernel/usb_files.omg, usb_iso.omg and usb_calls.omg) as
+# a Linux program: programs, the USB task and a controller that this file imitates take turns
 # wherever interrupts are on.
 #
 #   usb_files ROUNDS SEED
@@ -13,7 +13,8 @@
 #
 # What is checked: that all bytes arrive in their order and none is lost or comes twice,
 # that each transfer comes back once and with the right answer, that nobody waits for ever,
-# and that all memory is given back and not used after that.
+# and that all memory is given back and not used after that. Isochronous packets may get lost,
+# but only with a reason, and what comes has to be right and in order.
 
 alloc Task := __layout({
     stack: 8, state: 8, chan: 8, until: 8, irqs: 8, room: 8, entry: 8
@@ -35,7 +36,12 @@ alloc End := __layout({
     pos: 8,                                 # bytes so far since the device was plugged in,
     log: 8,                                 # and what they were, if they are for the device
     seen: 8,                                # so many of them programs know about
-    unsure: 8                               # some went to nobody
+    unsure: 8,                              # some went to nobody
+    burst: 8,                               # isochronous: so many packets more at once,
+    turn: 8,                                # so many have gone over the bus,
+    heard: 8,                               # what programs have heard of last,
+    broken: 8,                              # and it was stopped, or something got lost
+    only: 8, by: 8                          # the file that asks here, and that heard last
 })
 alloc LOG_MOST         := 1 << 22
 
@@ -48,14 +54,17 @@ alloc OPENS            := 4
 
 alloc Wish := __layout({
     state: 8, open: 8, number: 8, start: 8, len: 8, inward: 8, flags: 8, answer: 8,
-    nowhere: 8                              # its data is to go where nothing is
+    nowhere: 8,                             # its data is to go where nothing is
+    packets: 8                              # so many isochronous packets, or 0
 })
 alloc WISHES           := 48
 alloc NOT_ASKED        := 0
 alloc ASKING           := 1               # the call has not come back yet
 alloc ASKED            := 2
 alloc CAME_FIRST       := 3               # somebody has taken it before that
-alloc WISH_MOST        := 1 << 18         # room for the data of each
+alloc WISH_MOST        := 1 << 18         # room for the data of each,
+alloc RECORD_MOST      := 1 << 11         # and for its record
+alloc SAY_MOST         := 160             # and list of packets
 
 alloc P_AS             := 0
 alloc P_BUF            := 8
@@ -102,6 +111,14 @@ alloc said_phone       := 0               # 1: no printer or camera is in it, 2:
 alloc another          := 0               # after a reset the device was another one
 
 alloc transfers        := 0
+alloc packets_right    := 0               # isochronous, each the one after that before
+alloc packets_later    := 0               # with some lost in between
+alloc packets_out      := 0
+alloc packets_said     := 0
+alloc longest_packet   := 0
+alloc film             := 0               # programs like the isochronous endpoints most
+alloc alone_all        := 0               # there is one program only in this round
+alloc packets_failed   := 0
 alloc moved_bytes      := 0
 alloc called_off       := 0
 alloc failed           := 0
@@ -335,6 +352,7 @@ proc serve(n) {
     if (control & 1) != e.cycle {
         if e.chain != 0 { wrong("a transfer without its end") }
         e.bell := 0
+        if is_iso(n) { tell(n, 0, (n & 1) != 0 ? CC_FULL : CC_DRY, 0) }
         return 0
     }
     alloc kind := __lsr(control, 10) & 63
@@ -345,6 +363,7 @@ proc serve(n) {
         if (control & TRB_TOGGLE) != 0 { e.cycle := e.cycle ^ 1 }
         return 1
     }
+    if is_iso(n) { return serve_packet(n, e, trb, control) }
     alloc len := (control & TRB_IDT) != 0 ? 8 : __peek32(trb + 8) & 0x1FFFF
     if plugged == 0 or (rough != 0 and pick(80) == 0) {
         return halt(n, plugged == 0 ? 4 : (pick(2) == 0 ? CC_STALL : 3 + pick(2)), len)
@@ -393,6 +412,111 @@ proc serve(n) {
     if (control & TRB_IOC) != 0 { tell(n, trb, CC_OK, 0) }
     if e.chain == 0 { e.sent := 0 }
     return step_over(e) + 1
+}
+
+proc is_iso(n) {
+    alloc kind := __lsr(__peek32(context(n) + 4), 3) & 7
+    return n > 1 and (kind == 1 or kind == 5)
+}
+
+# The record that comes after `trb`, which may be on the other side of the link.
+proc behind_it(e, trb, step) {
+    trb += 16
+    alloc control := __peek32(trb + 12)
+    if (__lsr(control, 10) & 63) != TRB_LINK { return trb }
+    if (control & 0x10) == 0 { wrong("the link does not say whether the transfer goes on") }
+    if step != 0 { __poke64(e + End.cycle, __peek64(e + End.cycle) ^ 1) }
+    return trb & -4096
+}
+
+# What byte `i` of packet `turn` is, in both directions: its number, and then anything.
+proc packet_byte(turn, i) {
+    return i < 4 ? __lsr(turn, i * 8) & 255 : __peek8(bytes + __umod(turn * 977 + i, BYTES))
+}
+
+# One isochronous packet, which can be several on the bus and has one record or more. It is
+# done at once, comes to nothing, or is too late, and the next one has its turn.
+proc serve_packet(n, e, trb, control) {
+    e := End(e)
+    if (__lsr(control, 10) & 63) != TRB_ISOCH { wrong("no isochronous record") }
+    if (control & TRB_SOON) == 0 { wrong("a packet for a certain time") }
+    measure(e, trb)
+    alloc whole := e.whole
+    alloc on_bus := max2(__udiv(whole + e.packet - 1, e.packet), 1)
+    if on_bus > e.burst + 1 { wrong("a packet is too long for one interval") }
+    if (__lsr(control, 7) & 3) != 0 { wrong("a packet has several bursts") }
+    if (__lsr(control, 16) & 15) != on_bus - 1 { wrong("how long its burst is") }
+    alloc inward := n & 1
+    alloc lost := plugged == 0 ? 1 : (rough != 0 and pick(30) == 0 ? 1 + pick(3) : 0)
+    alloc has := whole
+    if inward != 0 and pick(3) == 0 { has := pick(whole + 1) }
+    alloc turn := e.turn
+    if lost != 0 {
+        failed += 1
+        e.broken := 1
+    } elif inward == 0 {
+        turn := 0
+    }
+    if inward != 0 or lost != 0 { e.turn := e.turn + 1 }
+    alloc done := 0
+    alloc told := lost
+    alloc silent := 0
+    loop 1 {
+        alloc len := __peek32(trb + 8) & 0x1FFFF
+        alloc size := lost != 0 ? 0 : max2(min2(len, has - done), 0)
+        if (control & 1) != e.cycle { wrong("half of a packet is there") }
+        alloc after := (control & 0x10) == 0 ? 0 : on_bus - __udiv(done + len, e.packet)
+        if __lsr(__peek32(trb + 8), 17) & 31 != min2(after, 31) { wrong("how many packets are to follow in a packet") }
+        if len > 0 and (__peek64(trb) & 4095) + len > 4096 { wrong("a record goes over the end of a page") }
+        alloc i := 0
+        loop i < size {
+            if inward != 0 {
+                __poke8(__peek64(trb) + i, packet_byte(turn, done + i))
+            } else {
+                if done + i < 4 { turn := turn | (__peek8(__peek64(trb) + i) << ((done + i) * 8)) }
+                if done + i >= 4 and __peek8(__peek64(trb) + i) != packet_byte(turn, done + i) {
+                    return wrong("a packet goes out with other bytes")
+                }
+            }
+            i += 1
+        }
+        done += len
+        # Some say that a packet was short with the record that is full, some with the next.
+        alloc ends := (control & 0x10) == 0
+        if told == 0 and (has < done or (has == done and has < whole and pick(2) == 0)) {
+            if (control & 4) == 0 { wrong("nobody would hear that there was less") }
+            tell(n, trb, CC_SHORT, done - has)
+            told := 1
+        } elif lost != 0 and (ends or pick(2) == 0) and lost < 4 {
+            if lost == 1 { tell(n, trb, 3 + pick(2), len) }
+            if lost == 2 { tell(n, trb, 23, len) }
+            if lost == 3 {
+                tell(n, 0, 23, 0)               # it does not say which one
+                silent := 1
+            }
+            lost := 4
+        } elif told != 0 and silent == 0 and ends and pick(2) == 0 {
+            tell(n, trb, pick(2) == 0 ? CC_OK : CC_SHORT, len)
+        } elif told == 0 and ends {
+            if (control & TRB_IOC) == 0 { wrong("nobody would hear of a packet") }
+            tell(n, trb, CC_OK, 0)
+        }
+        if ends { break }
+        trb := behind_it(e, trb, 1)
+        control := __peek32(trb + 12)
+        if (__lsr(control, 10) & 63) != TRB_NORMAL { wrong("a packet goes on with another record") }
+    }
+    e.at := trb + 16
+    moved_bytes += has
+    if inward == 0 and lost == 0 {
+        packets_out += 1
+        if whole >= 4 {
+            # What was stopped comes from its beginning again.
+            if turn <= e.turn and e.turn > 0 and e.broken == 0 { wrong("packets go out in another order") }
+            e.turn := turn
+        }
+    }
+    return 1
 }
 
 # How long all of it is that belongs together.
@@ -574,6 +698,7 @@ proc obey(param, what, n) {
 # It stops, perhaps in the middle of a transfer, and says where.
 proc stop_there(n, e) {
     e := End(e)
+    e.broken := 1
     alloc control := __peek32(e.at + 12)
     alloc kind := __lsr(control, 10) & 63
     if (control & 1) != e.cycle {
@@ -597,7 +722,7 @@ proc stop_there(n, e) {
         e.chain := 0
         return 0
     }
-    if kind == TRB_NORMAL or kind == TRB_DATA {
+    if kind == TRB_NORMAL or kind == TRB_DATA or kind == TRB_ISOCH {
         if e.sent > 0 or pick(2) == 0 { tell(n, e.at, CC_STOPPED, (__peek32(e.at + 8) & 0x1FFFF) - e.done) }
     } elif e.sent > 0 or pick(2) == 0 {
         tell(n, e.at, CC_STOPPED_THERE, pick(100))
@@ -614,6 +739,8 @@ proc begin(n, input) {
     e.at := __peek64(from + 8) & -16
     e.cycle := __peek64(from + 8) & 1
     e.packet := __lsr(__peek32(from + 4), 16)
+    e.burst := __lsr(__peek32(from + 4), 8) & 255
+    e.broken := 1
     e.bell := 0
     e.done := 0
     e.sent := 0
@@ -648,7 +775,13 @@ proc configure(input) {
         if (__lsr(add, n) & 1) != 0 {
             if state_of(n) != OFF { wrong("an endpoint is there twice") }
             alloc kind := __lsr(__peek32(input + (n + 1) * 32 + 4), 3) & 7
-            if kind != 2 and kind != 3 and kind != 6 and kind != 7 { wrong("an endpoint of another kind") }
+            alloc how := __peek32(input + (n + 1) * 32 + 4)
+            if kind == 0 or kind == 4 { wrong("an endpoint of another kind") }
+            if (kind & 3) == 1 {
+                if (how & 6) != 0 { wrong("an isochronous endpoint is to try again") }
+                if __lsr(__peek32(input + (n + 1) * 32 + 16), 16) != __lsr(how, 16) * ((__lsr(how, 8) & 255) + 1) { wrong("how much comes in an interval") }
+                if (__lsr(__peek32(input + (n + 1) * 32), 8) & 3) != 0 { wrong("several bursts") }
+            }
             if (kind > 4) != ((n & 1) != 0) { wrong("an endpoint goes the wrong way") }
             begin(n, input)
         }
@@ -686,10 +819,14 @@ proc say_endpoint(at, address, kind) {
     alloc speed := __peek64(device + UD_SPEED)
     alloc packet := speed > USB_HIGH ? 1024 : (speed == USB_HIGH ? 512 : 8 << pick(4))
     if kind == 3 { packet := 1 + pick(packet) }
+    if kind == 1 {
+        packet := speed > USB_HIGH ? 1024 : 1 + pick(speed == USB_HIGH ? 1024 : 1023)
+        if speed == USB_HIGH { packet := packet | (pick(3) << 11) }
+    }
     __poke64(at, 7 | (5 << 8) | (address << 16) | (kind << 24) | (packet << 32) | ((1 + pick(9)) << 48))
     at += 7
     if speed > USB_HIGH {
-        __poke64(at, 6 | (0x30 << 8) | (pick(16) << 16))
+        __poke64(at, 6 | (0x30 << 8) | (pick(16) << 16) | (kind == 1 and pick(9) == 0 ? 1 << 24 : 0))
         at += 6
     }
     return at
@@ -716,6 +853,9 @@ proc describe() {
     }
     at := say_endpoint(at, 0x84, 3)
     at := say_endpoint(at, 0x05, 3)
+    at := say_interface(at, 1, 1, 255)
+    at := say_endpoint(at, 0x87, 1)
+    at := say_endpoint(at, 0x08, 1)
     at := say_interface(at, 2, 0, 3)
     at := say_endpoint(at, 0x86, 3)
     at := say_interface(at, 3, 0, said_phone == 0 ? 6 : 2)
@@ -803,6 +943,7 @@ proc usb_task_here() {
     task_new(3, program_here)
     task_new(4, program_here)
     living := 1 + pick(3)
+    alone_all := living == 1
     if living < 3 { __poke64(task(4) + Task.state, FREE) }
     if living < 2 { __poke64(task(3) + Task.state, FREE) }
     loop living > 0 or device != 0 or uf_jobs != 0 {
@@ -826,8 +967,8 @@ proc usb_task_here() {
 
 proc open_of(n) { return Open(opens + n * __sizeof(Open)) }
 proc wish_of(n) { return Wish(wishes + n * __sizeof(Wish)) }
-proc record_of(n) { return user + n * 64 }
-proc data_of(n) { return user + 4096 + n * WISH_MOST }
+proc record_of(n) { return user + n * RECORD_MOST }
+proc data_of(n) { return user + (1 << 17) + n * WISH_MOST }
 proc this_program() { return programs + (me - 2) * P_SIZE }
 proc small_room() { return data_of(WISHES + me) }
 
@@ -881,6 +1022,7 @@ proc let_go(n) {
         alloc w := Wish(wish_of(i))
         if w.state != NOT_ASKED and w.open == n {
             __poke64(end_of(w.number) + End.unsure, 1)
+            __poke64(end_of(w.number) + End.broken, 1)
             w.state := NOT_ASKED
         }
         i += 1
@@ -903,7 +1045,9 @@ proc is_one_of(r, a, b, c, d, e, f) {
 
 # An endpoint that there may be.
 proc some_address() {
-    alloc which := pick(12)
+    alloc which := film != 0 and pick(4) > 0 ? 12 + pick(4) : pick(16)
+    if which > 13 { return 0x87 }
+    if which > 11 { return which == 13 ? 0x87 : 0x08 }
     if which < 3 { return 0x81 }
     if which < 6 { return 0x02 }
     if which == 6 { return 0x83 }
@@ -1036,6 +1180,7 @@ proc do_control(n) {
 # Whether an error can be, as things are.
 proc fine_error(n, r) {
     alloc f := UsbFile(__peek64(open_of(n) + Open.d + FD_FILE))
+    if r == 0 - EMSGSIZE { return longest_packet > 0 ? 0 : wrong("no packet is too long") }
     if r == 0 - ENODEV or r == 0 - ESHUTDOWN { return f.dev == 0 ? 0 : wrong("no device, but it is there") }
     if r == 0 - ENOMEM { return scarce != 0 ? 0 : wrong("no memory, but there is some") }
     if r == 0 - EINTR { return called_away(this_program()) ? 0 : wrong("nobody has called this program away") }
@@ -1095,14 +1240,28 @@ proc do_submit(n) {
     w.flags := pick(4) == 0 ? 0x41 : 0
     w.nowhere := pick(200) == 0 and some_nowhere() == 0
     w.answer := 0
-    __memset(at, 0, 64)
+    w.packets := 0
+    __memset(at, 0, RECORD_MOST)
     __poke8(at + URB_TYPE, control ? URB_CONTROL : ((address & 0x7F) > 2 and (address & 15) != 15 ? URB_INTERRUPT : URB_BULK))
     __poke8(at + URB_ENDPOINT, address)
     __poke32(at + URB_FLAGS, w.flags)
     __poke64(at + URB_BUFFER, w.nowhere != 0 ? 4096 : data)
     __poke32(at + URB_LENGTH, control ? w.len + 8 : w.len)
     __poke32(at + URB_SIGNAL, pick(5) == 0 ? 10 : 0)
-    if control {
+    alloc iso := control == 0 and address & 15 == 7 + (w.inward ^ 1)
+    if iso {
+        w.len := fill_packets(w, at, data, w.nowhere == 0)
+        __poke8(at + URB_TYPE, URB_ISO)
+        if pick(30) == 0 {
+            __poke8(at + URB_TYPE, URB_BULK)
+            w.packets := 0
+        }
+        # What comes for several files comes to each in order, and with gaps.
+        alloc e := End(end_of(w.number))
+        if e.only == 0 { e.only := n + 1 }
+        if e.only != n + 1 { e.broken := 1 }
+        if pick(30) == 0 { __poke32(at + URB_PACKETS, pick(3) * 70) }
+    } elif control {
         alloc has := pick(3) == 0 ? pick(w.len + 200) : w.len
         w.answer := min2(has, w.len)
         w.start := w.start & 0xFFFF
@@ -1120,11 +1279,97 @@ proc do_submit(n) {
     alloc r := ioctl(n, 0x8038550A, at)
     if r == 0 {
         transfers += 1
+        if iso and damaged == 0 and (__peek8(at + URB_TYPE) != URB_ISO or __peek32(at + URB_PACKETS) == 0) { wrong("transfers of the wrong kind are taken") }
         w.state := w.state == CAME_FIRST ? NOT_ASKED : ASKED
         return 0
     }
     w.state := NOT_ASKED
+    if r == 0 - EMSGSIZE and alone_all {
+        alloc e := End(end_of(w.number))
+        if iso == 0 or longest_packet <= e.packet * (e.burst + 1) { wrong("a transfer is too long, but it is not") }
+    }
     return r == 0 - EFAULT ? 0 : fine_error(n, r)
+}
+
+# A list of isochronous packets, and what is in them when they go out: each has its number.
+# Returns how long all of them are.
+proc fill_packets(w, at, data, write) {
+    w := Wish(w)
+    w.packets := 1 + pick(pick(4) == 0 ? SAY_MOST : 24)
+    alloc e := End(end_of(w.number))
+    alloc fits := e.packet == 0 ? 1000 : e.packet * (e.burst + 1)
+    alloc longest := pick(40) == 0 ? fits + 1 : (pick(2) == 0 ? fits : 1 + pick(fits))
+    if w.packets * longest > WISH_MOST { longest := WISH_MOST // w.packets }
+    __poke32(at + URB_PACKETS, w.packets)
+    alloc same := pick(2)
+    alloc n := 0
+    alloc i := 0
+    longest_packet := 0
+    loop i < w.packets {
+        alloc length := same != 0 ? longest : pick(longest + 1)
+        packets_said += 1
+        longest_packet := max2(longest_packet, length)
+        __poke32(at + URB_SIZE + i * 12, length)
+        __poke32(at + URB_SIZE + i * 12 + 4, 0x5555)
+        __poke32(at + URB_SIZE + i * 12 + 8, 0x5555)
+        alloc k := 0
+        loop k < length and write {
+            __poke8(data + n + k, w.inward != 0 ? 0xEE : packet_byte(packets_said, k))
+            k += 1
+        }
+        n += length
+        i += 1
+    }
+    return n
+}
+
+# What the kernel says about each packet, and what has come in it.
+proc look_at_packets(i, status, moved) {
+    alloc w := Wish(wish_of(i))
+    alloc list := record_of(i) + URB_SIZE
+    alloc e := End(end_of(w.number))
+    if __peek32(record_of(i) + URB_PACKETS) != w.packets { return wrong("another number of packets") }
+    alloc place := 0
+    alloc sum := 0
+    alloc errors := 0
+    alloc k := 0
+    loop k < w.packets {
+        alloc length := __peek32(list + k * 12)
+        alloc got := __peek32(list + k * 12 + 4)
+        alloc r := __peek32(list + k * 12 + 8)
+        if r != 0 { r -= 1 << 32 }
+        if got > length { return wrong("a packet has more than there was room for") }
+        if r != 0 {
+            errors += 1
+            packets_failed += 1
+            if got != 0 { wrong("a packet that has come to nothing has something in it") }
+            if r != 0 - EXDEV and r != 0 - EPROTO and r != 0 - EOVERFLOW { wrong("a packet has an error that nobody knows") }
+            if status == 0 and rough == 0 and plugged != 0 { wrong("a packet is lost without a reason") }
+        } elif w.inward == 0 {
+            if got != length { wrong("a packet has gone out in part") }
+        } elif got >= 4 {
+            alloc at := data_of(i) + place
+            alloc turn := __peek32(at)
+            alloc b := 0
+            loop b < got {
+                if __peek8(at + b) != packet_byte(turn, b) { return wrong("a packet has other bytes in it") }
+                b += 1
+            }
+            if alone_all and turn < e.heard and e.by == w.open { wrong("an older packet comes after a newer one") }
+            if turn == e.heard { packets_right += 1 } else { packets_later += 1 }
+            if turn != e.heard and alone_all and e.broken == 0 { wrong("a packet is missing") }
+            e.heard := turn + 1
+            e.by := w.open
+        } elif e.heard > 0 and e.by == w.open {
+            e.heard := e.heard + 1              # too short for its number
+        }
+        sum += got
+        place += length
+        k += 1
+    }
+    if sum != moved { wrong("the packets are not as long as all of it") }
+    if status == 0 and errors != __peek32(record_of(i) + URB_ERRORS) { wrong("how many packets have come to nothing") }
+    return 0
 }
 
 proc some_nowhere() {
@@ -1143,6 +1388,7 @@ proc lost_one(n) {
         alloc w := Wish(wish_of(i))
         if w.open == n and w.nowhere != 0 and (w.state == ASKED or w.state == ASKING) {
             __poke64(end_of(w.number) + End.unsure, 1)
+            __poke64(end_of(w.number) + End.broken, 1)
             w.state := w.state == ASKING ? CAME_FIRST : NOT_ASKED
             return 1
         }
@@ -1177,7 +1423,7 @@ proc do_reap(n, wait) {
         show("reaping", r)
         return wrong("nothing is over, with a strange answer")
     }
-    alloc i := __peek64(at) - user >> 6
+    alloc i := __peek64(at) - user >> 11
     if i < 0 or i >= WISHES { return wrong("something comes back that nobody has asked for") }
     alloc w := Wish(wish_of(i))
     if w.open != n or (w.state != ASKED and w.state != ASKING) { return wrong("something comes back twice, or to somebody else") }
@@ -1188,16 +1434,18 @@ proc do_reap(n, wait) {
     if moved > w.len { wrong("more than there was room for") }
     if status == 0 or status == 0 - EREMOTEIO {
         alloc want := w.number == 1 and w.inward != 0 ? w.answer : w.len
-        if w.number == 1 or w.inward == 0 {
+        if w.packets == 0 and (w.number == 1 or w.inward == 0) {
             if moved != want { wrong("it is over, but not all of it was moved") }
         }
-        if (status != 0) != ((w.flags & 1) != 0 and w.inward != 0 and moved < w.len) { wrong("whether it is an error that there was less") }
+        if (status != 0) != ((w.flags & 1) != 0 and w.packets == 0 and w.inward != 0 and moved < w.len) { wrong("whether it is an error that there was less") }
     } elif status == 0 - ENOENT {
         called_off += 1
     } elif status != 0 - ESHUTDOWN and rough == 0 and plugged != 0 and damaged == 0 {
         wrong("a transfer has failed without a reason")
     }
-    if w.number != 1 {
+    if w.packets != 0 {
+        look_at_packets(i, status, moved)
+    } elif w.number != 1 {
         compare(w.number, w.inward, data_of(i), moved)
     } elif w.inward != 0 and __memcmp(data_of(i) + 8, bytes + w.start, moved) != 0 {
         wrong("a request brings other data")
@@ -1248,8 +1496,9 @@ proc do_other(n) {
         return fine_or(n, ioctl(n, 0x80045510, at))
     }
     if what < 7 {
+        if film != 0 and pick(9) > 0 { return 0 }
         nobody_is_sure()
-        __poke32(at, pick(2) * 3)
+        __poke32(at, pick(2) == 0 ? 1 : pick(2) * 3)
         __poke32(at + 4, pick(9) == 0 ? pick(256) : pick(2))
         return fine_or(n, ioctl(n, 0x80085504, at))
     }
@@ -1318,6 +1567,11 @@ proc program_here() {
             uf_open(p, DEV_USB + (1 << 7) + 2, pick(30) > 0 ? 2 : 0)
         }
         if n < 0 { continue }
+        if film == 1 and (__peek64(open_of(n) + Open.d + FD_FLAGS) & 3) != 0 {
+            film := 2
+            __poke64(small_room(), 1 | (1 << 32))
+            fine_or(n, ioctl(n, 0x80085504, small_room()))
+        }
         alloc what := pick(20)
         if (__peek64(open_of(n) + Open.d + FD_FLAGS) & 3) == 0 {
             if ioctl(n, 0x550B, user) != 0 - EPERM { wrong("something is done with a file that is only to be read") }
@@ -1467,6 +1721,7 @@ proc one_round() {
     damaged := rough != 0 and pick(6) == 0
     uf_wanted := 0
     alloc early := pick(3) == 0
+    film := pick(3) == 0
     busy_with_news := 1
     plug()
     busy_with_news := 0
@@ -1594,6 +1849,10 @@ proc main(stack) {
     show("transfers", transfers)
     show("of them called off", called_off)
     show("errors of the controller", failed)
+    show("packets as they came", packets_right)
+    show("with some lost before", packets_later)
+    show("packets that went out", packets_out)
+    show("packets come to nothing", packets_failed)
     show("KiB moved", moved_bytes >> 10)
     show("faults", faults)
     return faults > 0
