@@ -37,14 +37,14 @@ What is being done in each lane, and what to take if nobody has it:
 | Lane | Being done | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
 | L | L37, then L46 | One thread at a time, so nothing until those are in |
-| K | K52, then K58 | The same |
+| K | K52, then K58; disks of Linux (K40) | The same |
 | D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
-| G | G53, G54 | G55: the timers of pages in the browser go wrong when the clock is set. Then G51: what the PDF documents still lack |
-| I | | I13, pictures of programs in sources. I9 needs a person: no update can be published without a key |
+| G | G54, G59, G60, the rest of G55 | G51: what the PDF documents still lack |
+| I | | I9 needs a person: no update can be published without a key |
 | T | T24: a page inside a page, which many logins and all payments use | T30: a page with 50 pictures waits for each |
 
-**Numbers.** New items take the next free one: L51, K63, D8, G60, I14, T36, P2.
-Those below them that are not in this list are given out. New decisions: 50, or
+**Numbers.** New items take the next free one: L51, K63, D8, G61, I14, T36, P2.
+Those below them that are not in this list are given out. New decisions: 52, or
 the next free one when the pull request goes in.
 
 ## What only a person can do
@@ -106,6 +106,7 @@ server, types and clicks, and compares pictures.
 | G54 | M | taken | **Films**: AV1 films made at random; AVIF photos; VP9 with 10 bits; the upper half of HE-AAC; chapters; subtitles that are pictures ([media](docs/handoff/media.md)) |
 | G55 | S | open | **Waiting by the time of day, what is left**: the browser and [the handheld](docs/handoff/handheld.md). Set forward, all timers of a page are due at once; set back, they stand still for as long. The desktop, its applications, the services and the web server go by `clock_ms()` ([why](docs/agents/pitfalls.md#values-and-types)); `grep -rn 'time_ms()' tools/browser tools/rg35xxsp` shows the others. The browser's cookies, its cache and its history want the time of day |
 | G59 | M | open | **Films larger than HD.** On four processors a film of 3840x2160 shows 16 pictures of 24 in a second, and one of 1920x1080 25 of 60 on a screen of 3840x2160 ([measured](docs/engineering/2026-12-29-pictures-to-the-screen.md)). Decoding the first takes all four for 31 a second, with nothing left for the window. For the second the window and its server need 20 ms each for a picture. Decoded pictures could lie in shared memory from the start |
+| G60 | L | taken | **A mail program**: reading and writing mail over IMAP and SMTP, with TLS, kept apart as the browser's pages are |
 | G27 | S | mostly finished | **`lex`, `yacc` and `m4`**, if somebody misses them |
 
 ## Installing
