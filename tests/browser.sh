@@ -589,6 +589,18 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-window-told.txt)" "$(br_page tests/browser/pages/js/window-told.html)"
     assert_eq "links that bring no rules are told of, and change none, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-links-early.txt)" "$(br_page tests/browser/pages/js/links-early.html)"
+    assert_eq "what @scope reaches and what weighs more there, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-scopes.txt)" "$(br_page tests/browser/pages/js/scopes.html)"
+    assert_eq "rules of @scope as scripts see them, and @supports at-rule(), as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-scopes-rules.txt)" "$(br_page tests/browser/pages/js/scopes-rules.html)"
+    assert_eq "@scope without a start, in shadow trees, and when names change, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-scopes-changed.txt)" "$(br_page tests/browser/pages/js/scopes-changed.html)"
+    assert_eq "random rules in @scope, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-scopes-random.txt)" "$(br_page tests/browser/pages/js/scopes-random.html)"
+    assert_eq "custom properties that are inherited and that are not, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-own-layers.txt)" "$(br_page tests/browser/pages/js/own-layers.html)"
+    assert_eq "an element that becomes a container is measured when a script asks, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-containers-late.txt)" "$(br_page tests/browser/pages/js/containers-late.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \
