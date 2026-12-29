@@ -101,7 +101,6 @@ sh_window() {
     sleep 2
     out=$(kill -0 $pid 2>/dev/null && echo running; cat "$SH_W/out.txt")
     assert_eq "omg-sheets opens a window and goes on" "running" "$out"
-    kill $pid 2>/dev/null
-    wait $pid 2>/dev/null
+    stop_program $pid
 }
 with_display sh_window
