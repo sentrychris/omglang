@@ -224,7 +224,7 @@ version=${version%.zip}
 echo "== OMG OS"
 boots "omg-os-$version" 512M '^init: desktop: up after' "it boots, its self-test passes, and the desktop comes up"
 
-same "the licences that have to go with it are there" "AV1-PATENTS.txt iwlwifi-LICENSE.txt mt7601u-LICENSE.txt" "$(ls "$WORK/omg-os-$version/licenses" 2>&1 | xargs)"
+same "the licences that have to go with it are there" "AV1-PATENTS.txt ibt-LICENSE.txt iwlwifi-LICENSE.txt mt7601u-LICENSE.txt" "$(ls "$WORK/omg-os-$version/licenses" 2>&1 | xargs)"
 
 echo "== The kernel of OMG OS"
 boots "omg-os-kernel-$version" 128M '^\[SELFTEST\] RESULT PASS' "it boots, and its self-test passes"
