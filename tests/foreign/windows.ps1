@@ -31,7 +31,18 @@ function Part($text) {
 function Make($disk, $mb, $unit) {
   Part "create vdisk file=$disk maximum=$mb type=fixed`nselect vdisk file=$disk`nattach vdisk`ncreate partition primary`nformat fs=ntfs label=Test unit=$unit quick`nassign letter=X"
 }
-function Detach($disk) { Part "select vdisk file=$disk`ndetach vdisk" }
+# Now and then diskpart says "already detached" of a disk that still has its letter: its service has
+# just started and does not know of it yet. So the file says when it is over: nobody else has it open.
+function Detach($disk) {
+  "select vdisk file=$disk`ndetach vdisk" | Set-Content -Encoding ascii "$dir\part.txt"
+  $said = diskpart /s "$dir\part.txt"
+  foreach ($i in 1..60) {
+    try { [IO.File]::Open($disk, "Open", "ReadWrite", "None").Close(); return } catch { }
+    if ($i % 5 -eq 0) { Dismount-DiskImage -ImagePath $disk -ErrorAction SilentlyContinue | Out-Null }
+    Start-Sleep -Milliseconds 500
+  }
+  Wrong "detaching" $said
+}
 function Attach($disk) {
   Part "select vdisk file=$disk`nattach vdisk`nselect partition 1`nassign letter=X"
   Open

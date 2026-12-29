@@ -212,7 +212,10 @@ assert_eq "a script does not fill the history" "1" "$(br_history about:history |
 br_again --wait 2500 "$(br_site w0.flood.test "" "const n = +new URLSearchParams(location.search).get('n')
 if (n < 40) location.href = 'http://w' + (n + 1) % 9 + '.flood.test' + location.pathname + location.search.replace(/&n=.*/, '') + '&n=' + (n + 1)
 else console.log('there')")" >/dev/null
-assert_eq "... nor by going from page to page" "2" "$(br_history about:history | grep -o '<a href="http://[a-z0-9.]*flood\.test' | wc -l | tr -d ' ')"
+br_c=$(br_history about:history | grep -o '<a href="http://[a-z0-9.]*flood\.test' | wc -l | tr -d ' ')
+# (the one of before, and at most two for all of these: a slow machine needs more than ten seconds for
+# the forty, and what a page does by itself after ten seconds counts as one more, but no more than one)
+assert_eq "... nor by going from page to page" "yes" "$([ "$br_c" = 2 ] || [ "$br_c" = 3 ] && echo yes || echo "$br_c of them")"
 assert_contains "... and does not push others out" "Page of big.test" "$(br_history about:history)"
 br_history about:forget-everything >/dev/null
 assert_eq "everything is forgotten" " | {} | {}" "$(br_again "$br_then")"
