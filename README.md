@@ -1363,6 +1363,18 @@ and others). It can do what the extension's server can, and also shows what
 bin/omg --build tools/lsp/lsp.omg omg-lsp
 ```
 
+### Debugger
+
+[`tools/debugger`](tools/debugger/README.md) goes through a program line by line, on Linux and
+OMG OS on x86-64: breakpoints, steps, variables and expressions, and it stops where an error is
+raised. It is a command, and with `--dap` the debugger of an editor:
+
+```sh
+bin/omg --build tools/debugger/debug.omg omg-debug
+bin/omg --build --raw tools/debugger/raw/trace.omg omg-trace
+./omg-debug hello.omg
+```
+
 ---
 
 ## What's in this repo
