@@ -312,7 +312,8 @@ math.atan(1) == math.PI / 4                # true
 math.atan2(y: Int | Float, x: Int | Float): Float
 ```
 
-The angle of the point (x, y), from -PI to PI. `y` comes first.
+The angle of the point (x, y), from -PI to PI. `y` comes first. A `y` of -0.0 is just
+below the x axis, an `x` of -0.0 just left of the y axis.
 
 ```omg
 math.atan2(1, 0) == math.PI / 2            # true
