@@ -62,6 +62,7 @@
 #define DE_END 0x01400000u
 #define DMA 0x03002000u
 #define CODEC 0x05096000u
+#define PWM 0x0300A000u
 
 typedef struct {
     MachineState parent;
@@ -83,6 +84,9 @@ typedef struct {
     FILE *sound;
     char *sound_file;
     uint32_t level[9];                  /* what the outside does to the pins */
+    uint32_t panel_was, panel_word;     /* its pins as last seen, the bits that came so far */
+    int panel_bits;
+    bool panel_awake, panel_shows, panel_deaf;
     char *memory, *wrong, *speed;
 } Sp;
 
@@ -91,6 +95,8 @@ DECLARE_INSTANCE_CHECKER(Sp, SP, TYPE_SP)
 
 static inline uint32_t rd(Sp *s, uint32_t a) { return ldl_le_p(s->reg + (a - DEV_BASE)); }
 static inline void wr(Sp *s, uint32_t a, uint32_t v) { stl_le_p(s->reg + (a - DEV_BASE), v); }
+/* The light behind the screen: its channel runs, and is up for a part of the time. */
+static inline bool lit(Sp *s) { return (rd(s, PWM + 0x40) & 1) && (rd(s, PWM + 0x64) & 0xffff); }
 
 /* === The power chip ======================================================= */
 
@@ -112,7 +118,20 @@ static void memory_volts(void);
 static bool dram_kind(Sp *s);
 
 static int pmic_event(I2CSlave *i, enum i2c_event e) { PMIC(i)->count = 0; return 0; }
-static uint8_t pmic_recv(I2CSlave *i) { Pmic *p = PMIC(i); return p->regs[p->ptr++]; }
+/* The current from the battery is made up, so that a test sees which parts are off: 90
+ * for all that is always on, 120 for the light, 80 for the picture, 80 for a processor
+ * that runs faster than 1 GHz. */
+static uint8_t pmic_recv(I2CSlave *i)
+{
+    Sp *s = SP(qdev_get_machine());
+    Pmic *p = PMIC(i);
+    if (p->ptr == 0xca) {
+        int most = 90 + lit(s) * 120 + (rd(s, TCON_LCD) >> 31) * 80 + ((rd(s, CCU) >> 8 & 0xff) >= 42) * 80;
+        p->regs[0xca] = most >> 8;
+        p->regs[0xcb] = most;
+    }
+    return p->regs[p->ptr++];
+}
 static int pmic_send(I2CSlave *i, uint8_t v)
 {
     Pmic *p = PMIC(i);
@@ -131,6 +150,8 @@ static void pmic_init(Object *o)
     p->regs[0x00] = 0x08;       /* there is a battery */
     p->regs[0x20] = 0x01;       /* switched on by its key */
     p->regs[0xa4] = 77;         /* percent */
+    p->regs[0xc4] = 3900 >> 8;  /* millivolts */
+    p->regs[0xc5] = 3900 & 0xff;
 }
 static void pmic_class(ObjectClass *c, const void *d)
 {
@@ -269,6 +290,41 @@ static void pin_set(Sp *s, int b, int p, int v)
     pin_irq(s, b);
 }
 
+/* === The panel ============================================================
+ *
+ * Port I: 8 select, 9 clock, 10 data, 14 reset (0: it is held), 15 its power. It takes
+ * words of nine bits, the first one says whether the other eight are data. Without power
+ * or in reset it forgets all; it shows a picture when it has been told how to work
+ * (some data), to wake up (0x11) and to show (0x29). */
+
+static void panel_pins(Sp *s)
+{
+    uint32_t now = 0;
+    for (int p = 8; p < 16; p++) if (pin_mode(s, 8, p) == 1) now |= rd(s, PIO + 8 * 0x24 + 0x10) & 1u << p;
+    uint32_t was = s->panel_was, up = now & ~was;
+    s->panel_was = now;
+    if ((now >> 14 & 3) != 3) {
+        if ((was >> 14 & 3) != (now >> 14 & 3)) qemu_log_mask(LOG_GUEST_ERROR, "panel: %s\n", now >> 15 & 1 ? "in reset" : "without power");
+        s->panel_awake = s->panel_shows = false;
+        s->panel_deaf = true;
+        return;
+    }
+    if (now >> 8 & 1) { s->panel_bits = s->panel_word = 0; return; }
+    if (!(up >> 9 & 1) || ++s->panel_bits > 9) return;
+    s->panel_word = s->panel_word << 1 | (now >> 10 & 1);
+    if (s->panel_bits < 9) return;
+    if (s->panel_word >> 8) { s->panel_deaf = false; return; }
+    switch (s->panel_word) {
+    case 0x10: s->panel_awake = false; break;
+    case 0x11: s->panel_awake = !s->panel_deaf; break;
+    case 0x28: s->panel_shows = false; break;
+    case 0x29: s->panel_shows = true; break;
+    default: return;
+    }
+    qemu_log_mask(LOG_GUEST_ERROR, "panel: told 0x%02x, %s and %s\n", s->panel_word, s->panel_awake ? "awake" : "asleep",
+                  s->panel_shows ? "shows" : "shows nothing");
+}
+
 /* === Screen =============================================================== */
 
 /* The display engine can be reached when its clocks run, its reset has ended
@@ -303,7 +359,9 @@ static void sp_draw(void *o)
         d = qemu_console_surface(s->con);
     }
     memset(surface_data(d), 0, surface_stride(d) * 480);
-    if (rd(s, TCON_LCD) >> 31 && !(de_open(s) && rd(s, DE_TOP + 0x100) & 1)) {
+    if (!s->panel_awake || !s->panel_shows || !lit(s)) {
+        /* It sleeps, or has no light behind it. */
+    } else if (rd(s, TCON_LCD) >> 31 && !(de_open(s) && rd(s, DE_TOP + 0x100) & 1)) {
         uint32_t *px = surface_data(d);         /* the timing runs, nobody has a picture: blue */
         for (int i = 0; i < 480 * (int)surface_stride(d) / 4; i++) px[i] = 0x0000ff;
     } else if (rd(s, TCON_LCD) >> 31)
@@ -420,6 +478,7 @@ static void sp_write(void *o, hwaddr off, uint64_t val, unsigned size)
     }
     if (a == DMA + 0x10 || a == DMA + 0x14) { wr(s, a, old & ~v); dma_irq(s); return; }
     wr(s, a, v);
+    if (a >= PIO + 8 * 0x24 && a <= PIO + 8 * 0x24 + 0x10) panel_pins(s);
     if (a >= DMA + 0x100 && a < DMA + 0x500 && (a & 0x3f) == 0 && (v & ~old & 1)) dma_start(s, (a - DMA - 0x100) / 0x40);
     if (a == DMA || a == DMA + 4) dma_irq(s);
     if (a == NMI + 4) pmic_irq();
@@ -453,6 +512,8 @@ static void sp_key(DeviceState *dev, QemuConsole *src, InputEvent *e)
     int q = qemu_input_key_value_to_qcode(k->key);
     /* 54 degrees, and 100 while H is held down. */
     if (q == Q_KEY_CODE_H) for (int i = 0; i < 4; i++) wr(s, 0x050704c0 + 4 * i, k->down ? 2107 : 2675);
+    /* Each J takes 4 % out of the battery. */
+    if (q == Q_KEY_CODE_J && k->down) PMIC(s->pmic)->regs[0xa4] -= MIN(4, PMIC(s->pmic)->regs[0xa4]);
     /* The power key is at the power chip, which notes both ends of a press. */
     if (q == Q_KEY_CODE_F12) { PMIC(s->pmic)->regs[0x49] |= k->down ? 0x02 : 0x01; pmic_irq(); }
     for (int i = 0; i < ARRAY_SIZE(map); i++)

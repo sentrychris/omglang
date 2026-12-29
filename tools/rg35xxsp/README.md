@@ -55,7 +55,7 @@ ones to see whether it helps. The source stands beside each value.
 | What | Value | From |
 | ---- | ----- | ---- |
 | memory | LPDDR4 1.1 V, LPDDR3 1.2 V, both 672 MHz | ROCKNIX's two builds of U-Boot for this handheld |
-| processor | up to 1416 MHz at 1.1 V, if the chip's fuses allow it | Linux, `sun50i-h616-cpu-opp.dtsi` |
+| processor | up to 1416 MHz at 1.1 V, if the chip's fuses allow it; asleep 480 MHz at 0.9 V | Linux, `sun50i-h616-cpu-opp.dtsi`; ROCKNIX's copy of it names 480 MHz for sleep |
 | charging | 1024 mA, 4.2 V, no sensor for the battery's heat | Linux, `sun50i-h700-anbernic-rg35xx-2024.dts` |
 
 The loader finds out by training which kind of memory is there and notes it in
@@ -65,11 +65,25 @@ register `0x07000114`. U-Boot then sets 1.1 V for both, as its device tree says;
 
 ### Lid, power key and battery
 
-Closing the lid makes the handheld dark, quiet and slow; it does not sleep yet, with
-neither system. After ten minutes, and with the power key, the program saves the game and
-switches off. The same happens when nobody presses a button for ten minutes: the log of a
-real one showed the list of games lit for two hours, for a fifth of the battery. The
-program keeps the place in the game (`save/omgos/carry_on.state`), and the next start goes
+With the lid closed the handheld sleeps, with both systems (`omg_bare_rest.h`). At once the
+light and the sound go off and the game stands still; after three seconds the panel loses
+its power and the chip stops making a picture; after six the processor goes down to 480 MHz
+at 0.9 V. The green light blinks every five seconds: it sleeps and is not off. Opening the
+lid brings the picture back in half a second (measured in the emulated handheld). The same
+happens when nobody presses a button for ten minutes, and then any button goes on: the log
+of a real one showed the list of games lit for two hours, for a fifth of the battery.
+
+After four hours, when sleeping has used a tenth of the battery, or with the power key, the
+program saves the game and switches off.
+
+The memory and the clocks stay on. ROCKNIX has a deeper sleep for this chip, with a part of
+its own in the firmware, in which the memory looks after itself. It was not taken: its makers
+measured [2.5 to 3.3 % of the battery in an hour with it and 3 to 3.5 % without](https://github.com/ROCKNIX/distribution/pull/3316),
+and it had not run with LPDDR3 there, which the tried handheld has. What sleeping costs here
+nobody has measured. The log has it: a line `asleep` with what the power chip measures after
+each step, and a line `awake` with the battery before and after.
+
+The program keeps the place in the game (`save/omgos/carry_on.state`), and the next start goes
 on there, once. From 5 % of the battery on it keeps the place every two minutes. When the
 save has changed since, the place is dropped: the save counts.
 
@@ -96,7 +110,8 @@ runs ahead unseen until its save is finished, five seconds of its time at most, 
 gets that, and the game stands again where it was left. `X.sav.bak` is the save from
 before the game was started, `X.sav.before-fault` the one from before the emulator had a
 fault: nobody knows what a game does after that.
-`tests/run.sh handheld-saves` tries all this with a folder as the card.
+`tests/run.sh handheld-saves` tries all this with a folder as the card, and the sleep with
+a folder as `/sys`.
 
 Build it on Linux (packages: see the beginning of the script):
 
