@@ -34,6 +34,7 @@ A version is X.Y.Z, as for [packages](0011-packages.md).
 | The language | What [the specification](../spec/README.md) says |
 | Builtins, and the names of `std/` | Names, the order of parameters, default values, what comes back, and the kinds of errors that the documentation names |
 | The command `omg` | Its options, and that it ends with 0 or not. What it prints for people is not promised; `omg --version` has the number |
+| The style of `omg --fmt` ([104](README.md)) | A file that is in it stays in it with every Z. A new Y may change the style, and the changelog says so |
 | Files | What `value_to_bytes` writes can be read by every later version, and so can `omg.toml` and `omg.lock` |
 
 Nothing is promised about these. Whoever uses them has to look at each new version:
