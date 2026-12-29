@@ -440,6 +440,9 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `subtle.omg` | 990 | `crypto.subtle`: the keys of scripts and what they may be used for. |
 | `around.omg` | 690 | What a window has around its document: `navigator`, `screen`, `performance`, `matchMedia()` and more. |
 | `rects.omg` | 110 | `DOMRect`: where something is, as scripts are told. |
+| `sketch.omg` | 1,310 | `<canvas>` for scripts: the 2D context, gradients, patterns, `Path2D`, `ImageData`, `ImageBitmap`, `OffscreenCanvas`. |
+| `matrix.omg` | 450 | `DOMMatrix` and `DOMPoint`. |
+| `../draw/board.omg`, `sheet.omg` | 1,670 | What a canvas is drawn with: a matrix, a clip and a path on a picture that can be seen through, and the 26 ways to put colours together. |
 | `rows.omg` | 250 | Tables for scripts: rows, cells, `insertRow()` and the like. |
 | `checks.omg` | 650 | What is wrong with a field: `required`, `pattern`, `min`, dates, addresses. |
 | `forms.omg` | 510 | What a form sends: which fields count, their values, and how all of it is written for the server. |
@@ -1476,6 +1479,30 @@ click, a script asking for a size), not after every change: only the
 styles of the changed elements and what is below them are worked out
 again.
 
+### Drawing on a `<canvas>`
+
+`getContext("2d")` gives all that the HTML standard has for paths, boxes, lines
+with caps, joins and dashes, clips, gradients (straight, round and around a
+point), patterns, shadows, pictures, text, transforms, `globalAlpha`, all 26
+values of `globalCompositeOperation`, single pixels (`ImageData`), `Path2D`,
+`ImageBitmap` and `OffscreenCanvas`; `toDataURL()` and `toBlob()` write PNG,
+whatever kind is asked for, as the standard allows. Missing are `filter`,
+`fontStretch`, `fontVariantCaps`, `fontKerning`, `textRendering` and `lang`, which are not there at all, so
+that a page which looks for them sees it. `getContext("webgl")` and the like
+give `null`.
+
+A canvas is a list of bytes in the page's process (`sheet.omg`). The page is not
+laid out again when something is drawn on it, only painted. It has at most 32,767
+pixels on a side and 67,108,864 in all (256 MB); a larger one draws nothing, and
+`toDataURL()` says `data:,`, as in Chromium for its own limit.
+
+A picture of another site may be drawn, but from then on the canvas
+gives its pixels to nobody (`SecurityError`), and neither does what is made
+from it: a pattern, an `ImageBitmap`, another canvas. What counts is
+where the picture came from in the end and by which way, not only its address; one that
+was fetched with `crossorigin`, and allowed, can be read. Pictures from files count as another
+site's.
+
 ### Memory
 
 Objects scripts no longer reach are freed by a collector at the end
@@ -1798,6 +1825,14 @@ where a server sends it on, says so to the script that asked, and runs no
 scripts where it cannot keep them shut in. What was done with scripts beyond the
 suite is under [What has been run](#what-has-been-run).
 
+What scripts draw on a `<canvas>` is compared with Chromium in three ways: what
+the objects say and which mistakes they name (seven pages), 70 paths at 17,500 points, and
+drawings made up at random, pixel by pixel (`tests/browser/sketches.js`). A
+pixel counts as different when one of its parts is off by more than 40 of 255. Of 275 such
+drawings of eleven kinds 0.2% of the pixels were; most of these are at the edges of lines
+thinner than a pixel (1.3%) and of letters (0.4%). The suite has 132 drawings with
+Chromium's answer beside them.
+
 ## What is not there
 
 - **In JavaScript**: no `BigInt`, no `Intl`, no resizable or shared
@@ -1808,7 +1843,7 @@ suite is under [What has been run](#what-has-been-run).
   the variables of the function that calls it. An error is known by its line, not by its column.
   Setting `arguments[0]` does not change the parameter. Many programs that
   the standard calls wrong are run all the same.
-- **For scripts in a page**: no canvas, WebSocket, workers, service
+- **For scripts in a page**: on a `<canvas>` no WebGL and no filters; no WebSocket, workers, service
   workers or IndexedDB. `crypto.subtle` has no Ed25519 and no X25519, and
   no AES keys of 192 bits (as Chromium). There is one registry of elements that
   scripts define, not one for a part of the page; `formStateRestoreCallback` is never called, and the
