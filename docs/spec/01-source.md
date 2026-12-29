@@ -160,7 +160,7 @@ stand that can stand elsewhere, texts and line ends too.
 ;;;omg
 alloc name := "Ada"
 emit f"{name} has {2 + 3} {"apples"}, {{really}}"       # Ada has 5 apples, {really}
-emit f"{f"{name}!"}{none}"      # Ada!
+emit f"{f"{name}!"}{none}"      # Ada!none
 ```
 
 ```omg

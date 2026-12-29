@@ -95,6 +95,7 @@ replaced it.
 | [106](0106-what-becomes-an-error-before-1-0.md) | What becomes an error before 1.0 (texts as numbers, `int(none)`, `0 ** -1`, leaving a `finally`), and what stays | accepted; built, tested |
 | [107](0107-a-wrong-number-of-values.md) | A call with a wrong number of arguments is an error before the program runs | accepted; built, tested |
 | [108](0108-an-import-runs-where-it-is-reached.md) | A file runs where an import of it is first reached | accepted; built, tested |
+| [115](0115-none-is-shown-as-none.md) | `none` is shown as the word `none`, and is no key of a Dict | accepted; built, tested |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

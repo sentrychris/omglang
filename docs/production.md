@@ -138,7 +138,6 @@ and of `tests/kept` do.
 
 | Today | Better | Where it stands |
 | ----- | ------ | --------------- |
-| `"total: " + none` is `"total: "`, and `emit none` prints an empty line | `none` as a word, or a TypeError for `+` | open |
 | Nobody has looked at the names of the parameters in `std/`, and with [ADR 86](adr/README.md) callers can use them | One look at all of them, since they stay from 1.0 on | open, once ADR 86 is built |
 
 What was on this list and stays as it is, with the reasons: [ADR 106](adr/0106-what-becomes-an-error-before-1-0.md#what-stays).
