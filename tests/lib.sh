@@ -475,6 +475,14 @@ side_by_side() {
     rm -rf "$dir"
 }
 
+# wait_for_one: until one of the programs in the background may have ended. The bash of
+# macOS is from 2007 and cannot wait for just one: it looks again a tenth of a second later.
+if ( : & wait -n ) 2> /dev/null; then
+    wait_for_one() { wait -n; }
+else
+    wait_for_one() { sleep 0.1; }
+fi
+
 # keep_logs <directory> <name>: with OMG_TEST_LOGS=<where>, copy the logs that
 # something that failed wrote in <directory>, and pictures of screens, to <where>/<name>, before they are
 # deleted with everything else. CI hands them out.
