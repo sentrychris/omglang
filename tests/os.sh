@@ -991,7 +991,7 @@ section "OMG-OS: the filesystem"
 kernel_files() {
     cat tests/raw/lib.omg
     sed -n '/^# === String & Number Utilities/,/^# === Kernel Command Line/p' tools/os/kernel/hal.omg
-    for file in ${2:-kinds writes checksum fstree fsfree held fsents fsdisk files fs fat exfat memfs fuse fuse_change fuse_dev mount}; do
+    for file in ${2:-kinds writes checksum fstree fsfree held fsents fsattrs fsdisk files atimes fs fat exfat memfs fuse fuse_change fuse_dev mount}; do
         cat "tools/os/kernel/$file.omg"
     done
     [ -n "${2:-}" ] || cat tests/os/writer.omg
@@ -1144,7 +1144,7 @@ fi
     kernel_procs privileges CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID CAPS_LAST CAPS_ALL \
         CAPS_NOW user_can
     kernel_procs syscall O_NOATIME S_IFREG S_IFDIR S_IFLNK DIRENT_NAME DIR_VOLUMES OPEN_GO_ON dir_next dir_type \
-        dir_ino sys_open_look sys_open_locked sys_open_file file_move file_fill file_set_len file_cut stat_fill stat_time stat_give stat_entry \
+        dir_ino sys_open_look sys_open_node sys_open_locked sys_open_file file_move file_fill file_set_len file_cut stat_fill stat_time stat_give stat_entry stat_unsaved \
         dirent_put dir_look dir_read sys_fsync
     kernel_procs dev open_wants
     kernel_procs linux utimes_set
@@ -1162,6 +1162,41 @@ else
     assert_eq "the pairs of calls finish successfully" "0" "$?"
     assert_contains "also when two calls are made at the same time, in every order" \
         "all is as it should be" "$(tail -n 3 <<< "$fuse_out")"
+fi
+
+# === The Network ============================================================
+section "OMG-OS: the network and strangers"
+
+# The kernel's own code for the network, without a card. What the settings of /proc/sys have
+# to do with other things is left out.
+kernel_net() {
+    cat tests/raw/lib.omg
+    sed -n '/^# === String & Number Utilities/,/^# === Kernel Command Line/p' tools/os/kernel/hal.omg
+    sed '/^# === The Files/,$d' tools/os/kernel/text.omg
+    sed -e '/knob_one("unix\//,/knob_add("kernel\/domainname"/d' -e '/^# The setting that the file is about/,$d' tools/os/kernel/sysctl.omg
+    for file in checksum ifaces routes routes6 rules net ip sockets counters icmp rawip bpf packet packet_ring ip6 nd \
+        groups frag tcp tcp_memory tcp_cookie tcp_loss tcp_rate tcp_pace tcp_speed tcp_bbr tcp_info tcp_urgent \
+        tcp_stamps dns dhcp netcfg firewall; do
+        # how often a segment that is on its way is looked at is counted
+        sed 's/^proc seg_at(sk, i) {$/alloc seg_looks := 0\n&\n    seg_looks += 1/' "tools/os/kernel/$file.omg"
+    done
+    sed -n -e '/^alloc SOCK_PIECE /p' -e '/^# === Pieces =/,/^# === Sending =/p' tools/os/kernel/sockmsg.omg
+    sed -n '/^alloc fenced /,/^# === Memory ===/p' tests/os/around.omg
+    cat tests/os/net_around.omg tests/os/net.omg
+}
+kernel_net > "$OS_W/net.omg"
+net_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/net.omg" "$OS_W/net" 2>&1)
+if [ "$(file_magic "$OS_W/net")" != 7f454c46 ]; then
+    fail "tests/os/net.omg builds" "$net_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "tests/os/net.omg builds (not run here)"
+else
+    net_out=$("$OS_W/net" 2>&1)
+    assert_contains "what packets of a stranger could once do they cannot any more" "ok what was possible once" "$net_out"
+    for seed in 1 2 3 4; do
+        net_out=$("$OS_W/net" 4000 $seed 2>&1)
+        assert_contains "any packets at all do no harm (seed $seed)" "ok any packet at all" "$net_out"
+    done
 fi
 
 # === Custom --kernel Mode ====================================================

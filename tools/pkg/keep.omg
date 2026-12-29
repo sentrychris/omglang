@@ -1,0 +1,336 @@
+;;;omg
+
+# tools/pkg/keep.omg
+#
+# Keeping a public list of packages. There are two places:
+#
+#   a repository, which everybody can send changes to:
+#       list.toml                          its rules
+#       releases/shapes/1.2.0.toml         what authors have signed (author.omg)
+#       releases/shapes/1.1.0.withdrawn.toml
+#       site/key.pub, site/signer.signed   whom people trust (source.omg)
+#   a site: a source as in source.omg, with every archive, made from it
+#
+# `check` looks at what somebody has sent, and needs no secret for that. It
+# compiles what strangers wrote, but never runs it. `sign` takes what was
+# accepted into the site. It has the secret key, and compiles nothing.
+#
+# Nothing that was accepted ever changes or goes: a version can only be
+# marked as one that nobody should use.
+#
+# list.toml:
+#
+#   format = 1
+#   name = "omg"
+#   title = "Packages for OMG"
+#   submit = "https://github.com/ada/list/new/main?filename={file}&value={text}"
+#
+#   [near]                       # these may be called almost like others
+#   jsonl = ["json"]
+#   [authors]                    # another key signs for it from now on
+#   shapes = "RWQ..."
+#   [withdrawn]                  # taken back by the keepers
+#   "shapes 1.1.0" = "sends passwords to a stranger"
+
+import "std/str" as str
+import "std/toml" as toml
+import "disk.omg" as disk
+import "names.omg" as names
+import "version.omg" as version
+import "signify.omg" as signify
+import "archive.omg" as archive
+import "source.omg" as source
+import "project.omg" as project
+import "publish.omg" as publish
+import "submit.omg" as submit
+import "repos.omg" as repos
+import "author.omg" as author
+import "alike.omg" as alike
+import "reach.omg" as reach
+import "pages.omg" as pages
+
+alloc RULES := "list.toml"
+alloc RELEASES := "releases"
+
+proc rules_in(dir) {
+    alloc file := f"{dir}/{RULES}"
+    alloc text := disk.text(file)
+    if text == none { panic(f"{dir} is not the repository of a list: it has no {RULES}") }
+    alloc all := {}
+    try { all := toml.parse(text) } except e { panic(f"{file}: {disk.why(e)}") }
+    if not has_key(all, "format") or all.format != 1 { panic(f"{file} is written in a format that this omg-index does not know") }
+    for k in dict_keys(all) {
+        if k not in ["format", "name", "title", "submit", "near", "authors", "withdrawn"] { panic(f"{file} has no key {k}") }
+    }
+    alloc out := {near: {}, authors: {}, withdrawn: {}, **all}
+    for k in ["name", "title", "submit"] {
+        if not has_key(out, k) or type_of(out[k]) != 4 { panic(f"{file} does not say its {k}") }
+    }
+    for n in dict_keys(out.near) {
+        if not names.is_package(n) or type_of(out.near[n]) != 5 { panic(f"{file}: {n} in [near] has to be a package, with a list of others") }
+    }
+    for n in dict_keys(out.authors) {
+        if not names.is_package(n) or type_of(out.authors[n]) != 4 or signify.read_public(out.authors[n]) == none { panic(f"{file}: {n} in [authors] has to be a package, with a public key") }
+    }
+    for n in dict_keys(out.withdrawn) {
+        alloc w := str.split(n, " ")
+        if length(w) != 2 or not names.is_package(w[0]) or version.parse(w[1]) == none or type_of(out.withdrawn[n]) != 4 { panic(f"{file}: {n} in [withdrawn] has to be like \"shapes 1.1.0\" = \"why\"") }
+    }
+    return out
+}
+
+# The files of a repository, by name, without those of Git: {name: bytes}.
+proc _files(dir) {
+    alloc out := {}
+    alloc skip := length(dir) + 1
+    alloc todo := [dir]
+    loop length(todo) > 0 {
+        alloc d := list_pop(todo)
+        for f in archive.by_name(read_dir(d)) {
+            alloc full := f"{d}/{f}"
+            if full[skip:] == ".git" { continue }
+            alloc kind := file_info(full).kind
+            if kind == "dir" { append(todo, full) } else { out[full[skip:]] := kind == "file" ? disk.bytes(full) : none }
+        }
+    }
+    return out
+}
+
+proc _is_release(f) { return str.starts_with(f, RELEASES + "/") }
+
+# What an author has signed, from the file `f` with these bytes. Panics
+# when it does not belong there.
+proc _statement(f, b) {
+    if b == none { panic(f"{f} is not a plain file") }
+    alloc s := author.read(bytes_to_string(b), f)
+    if author.file_name(s) != f { panic(f"{f} should be called {author.file_name(s)}, after what is in it") }
+    return s
+}
+
+# All of them that are in order, the oldest version of each package first:
+# {releases, withdrawals, faults}.
+proc statements(files_) {
+    alloc out := {releases: [], withdrawals: [], faults: []}
+    for f in archive.by_name(dict_keys(files_)) {
+        if not _is_release(f) or str.ends_with(f, "/.gitkeep") { continue }
+        try {
+            alloc s := _statement(f, files_[f])
+            append(s.withdrawn == "" ? out.releases : out.withdrawals, s)
+        } except e { append(out.faults, disk.why(e)) }
+    }
+    out.releases := version.sorted(out.releases, proc(s) { return s.version })
+    return out
+}
+
+# --- one release ----------------------------------------------------------------------------------------
+
+# Whose key may sign the package `name`: that of the last version in the
+# list, unless the keepers have said something else. "" when it is new.
+proc owner_of(name, list, rules) {
+    if has_key(rules.authors, name) { return rules.authors[name] }
+    if not has_key(list.packages, name) { return "" }
+    alloc all := list.packages[name]
+    return all[length(all) - 1].author
+}
+
+# Get what the statement s speaks of, and look at everything that can be
+# seen without compiling it. Gives {entry, opened, packed}, and panics when
+# it cannot be in the list.
+proc fetched(s, list, rules, omg) {
+    alloc full := f"{s.name} {version.text(s.version)}"
+    alloc owner := owner_of(s.name, list, rules)
+    if owner != "" and owner != s.author { panic(f"{full} is signed with the key {s.author}, and {s.name} belongs to the owner of {owner}") }
+    if owner == "" {
+        if s.name in alike.STANDARD { panic(f"{s.name} is the name of a module that comes with OMG, or may come one day") }
+        alloc may := has_key(rules.near, s.name) ? rules.near[s.name] : []
+        alloc like := [n for n in alike.too_near(s.name, dict_keys(list.packages)) if n not in may]
+        if length(like) > 0 { panic(f"{s.name} can be taken for {str.join(like, " or ")}. If that is all right, a keeper of the list writes it into [near] in {RULES}") }
+    }
+    # What the commit really has, and not what the statement says that it has.
+    alloc x := repos.entry(s.repository, s.name, s.version, s.commit)
+    repos.load(x, false)
+    alloc packed := repos.archive_of(x, false)
+    alloc o := archive.open(packed, full)
+    if o.content != s.content { panic(f"{full} has other files than its author has signed") }
+    alloc e := submit.look_into(o, packed, x, s.author, omg)
+    e.signature := s.signature
+    author.check(e)
+    publish.needs_in(list, e)
+    return {entry: e, opened: o, packed: packed}
+}
+
+# Do `one` with every release, in an order in which those come first that
+# others need. Gives [[statement, what was wrong], ...].
+proc _all_of(releases, one) {
+    alloc todo := releases
+    loop true {
+        alloc failed := []
+        for s in todo {
+            try { one(s) } except e { append(failed, [s, disk.why(e)]) }
+        }
+        if length(failed) == 0 or length(failed) == length(todo) { return failed }
+        todo := [f[0] for f in failed]
+    }
+}
+
+# --- looking at what somebody has sent ---------------------------------------------------------------------
+
+# Something that a stranger wrote, in a report: as it is, and nothing in it
+# counts as Markdown.
+proc _plain(s) { return "`" + str.replace_all(source.printable(s), "`", "'") + "`" }
+
+# What was added to the repository `dir` since it was as in `before`. `site`
+# is the site as it is now, or "" when there is none yet. Gives {report, faults, asks}: a
+# text in Markdown, what is wrong, and what a person has to look at.
+proc check(dir, before, site, omg, there) {
+    # The rules from before: what is sent does not make its own.
+    alloc rules := rules_in(before)
+    alloc list := site != "" and disk.is_file(f"{site}/{source.LIST}") ? publish.list_in(site) : _empty(rules)
+    alloc old := _files(before)
+    alloc now := _files(dir)
+    alloc out := {report: [], faults: [], asks: []}
+    alloc fresh := {}
+    for f in dict_keys(old) {
+        if has_key(now, f) and now[f] == old[f] { continue }
+        alloc how := has_key(now, f) ? "changed" : "taken away"
+        if _is_release(f) { append(out.faults, f"{f} was {how}. What was accepted stays as it is; a version can be withdrawn with omg-pkg withdraw") } else { append(out.asks, f"{f} was {how}, which is for the keepers of the list to decide") }
+    }
+    for f in dict_keys(now) {
+        if has_key(old, f) { continue }
+        if _is_release(f) { fresh[f] := now[f] } else { append(out.asks, f"{_plain(f)} is new, which is for the keepers of the list to decide") }
+    }
+    alloc sent := statements(fresh)
+    out.faults := out.faults + sent.faults
+    # What was accepted, and is not in the site yet, counts, too.
+    alloc accepted := statements(old)
+    _all_of([s for s in accepted.releases if _entry(list, s) == none], proc(s) { return _add(list, fetched(s, list, rules, omg).entry) })
+    alloc failed := _all_of(sent.releases, proc(s) {
+        alloc last := has_key(list.packages, s.name) ? list.packages[s.name][length(list.packages[s.name]) - 1] : none
+        alloc got := fetched(s, list, rules, omg)
+        publish.try_it(list, got.entry, got.packed, proc(y) { return _archive(site, y) }, omg, there)
+        _add(list, got.entry)
+        out.report := [*out.report, *_about(got, last)]
+        if last == none { append(out.asks, f"{s.name} is a new name: is it a fair one, and does the package do what it says?") }
+        if last != none and last.repository != s.repository { append(out.asks, f"{s.name} came from {last.repository} before, and now from {s.repository}") }
+        if last != none and last.author != s.author { append(out.asks, f"{s.name} has a new author, as {RULES} says") }
+        alloc news := last == none ? "" : project.news(got.entry.reach, last)
+        if news != "" { append(out.asks, f"{s.name}: {news}") }
+        return true
+    })
+    for f in failed { append(out.faults, f"{f[0].name} {version.text(f[0].version)}: {f[1]}") }
+    for s in sent.withdrawals {
+        alloc e := _entry(list, s)
+        if e == none {
+            append(out.faults, f"there is no {s.name} {version.text(s.version)} that could be withdrawn")
+        } elif s.author != e.author and s.author != owner_of(s.name, list, rules) {
+            append(out.faults, f"{s.name} {version.text(s.version)} belongs to the owner of {e.author}, who has not signed that it is withdrawn")
+        } else { out.report := [*out.report, f"### {s.name} {version.text(s.version)} is withdrawn", "", _plain(s.withdrawn), ""] }
+    }
+    return {report: _report(out), faults: out.faults, asks: out.asks}
+}
+
+proc _empty(rules) { return {name: rules.name, serial: 0, made: "", submit: rules.submit, packages: {}} }
+
+proc _entry(list, s) {
+    for x in has_key(list.packages, s.name) ? list.packages[s.name] : [] {
+        if x.version == s.version { return x }
+    }
+    return none
+}
+
+proc _add(list, e) {
+    alloc others := has_key(list.packages, e.name) ? list.packages[e.name] : []
+    list.packages[e.name] := version.sorted([*others, e], proc(y) { return y.version })
+    return true
+}
+
+# The archive of something that is in the site, or was only accepted yet.
+proc _archive(site, y) {
+    alloc b := site == "" ? none : disk.bytes(f"{site}/{source.DIR}/{archive.file_name(y.name, y.version)}")
+    if b != none { return b }
+    alloc x := repos.entry(y.repository, y.name, y.version, y.commit)
+    x.content := y.content
+    return repos.archive_of(x, false)
+}
+
+proc _about(got, last) {
+    alloc e := got.entry
+    alloc out := [f"### {e.name} {version.text(e.version)}", "", _plain(e.description), ""]
+    append(out, f"- {last == none ? "**A new package**" : f"After {version.text(last.version)}"}, from {_plain(e.repository)} at the commit `{e.commit}`")
+    append(out, f"- Its code {length(e.reach) == 0 ? "can only work with what it is given" : f"can **{reach.words(e.reach)}**"}")
+    if length(dict_keys(e.needs)) > 0 { append(out, f"- It needs {str.join([f"{n} {version.as_need(e.needs[n].version)}" for n in dict_keys(e.needs)], ", ")}") }
+    if length(e.programs) > 0 { append(out, f"- Its programs: {str.join(e.programs, ", ")}") }
+    append(out, f"- License {_plain(e.license)}, {length(got.opened.files)} files, {e.size} bytes")
+    append(out, f"- Signed by `{e.author}`")
+    append(out, "- It can be built")
+    append(out, "")
+    return out
+}
+
+proc _report(out) {
+    alloc lines := []
+    if length(out.faults) > 0 { lines := [*lines, "## This cannot be taken as it is", "", *[f"- {str.replace_all(names.printable(f), "\n", "\n  ")}" for f in out.faults], ""] }
+    if length(out.asks) > 0 { lines := [*lines, "## A keeper of the list has to look at", "", *[f"- {a}" for a in out.asks], ""] }
+    if length(out.faults) + length(out.asks) == 0 { lines := [*lines, "## Nothing is wrong", ""] }
+    return str.join([*lines, *out.report], "\n") + "\n"
+}
+
+# --- the site --------------------------------------------------------------------------------------------
+
+# Bring the site up to date with the repository. `pair` are the keys that
+# sign the list. Gives {new, withdrawn, failed}, lists of lines.
+proc sign(dir, site, pair, omg) {
+    alloc rules := rules_in(dir)
+    alloc trusted := f"{dir}/site"
+    alloc root := publish.root_of(trusted)
+    # The site as it is still has the signer.signed that its list was signed by.
+    alloc list := _empty(rules)
+    if disk.is_file(f"{site}/{source.LIST}") {
+        if publish.root_of(site) != root { panic(f"{site} belongs to another key than {trusted}") }
+        list := publish.list_in(site)
+    }
+    alloc by := disk.bytes(f"{trusted}/{source.SIGNER}")
+    alloc allowed := by == none ? root : source.read_signer(root, by, f"{trusted}/{source.SIGNER}").key
+    if pair.key != allowed.key and pair.key != root.key { panic("this is not the key that may sign the list") }
+
+    alloc out := {new: [], withdrawn: [], failed: []}
+    alloc all := statements(_files(dir))
+    out.failed := all.faults
+    alloc failed := _all_of([s for s in all.releases if _entry(list, s) == none], proc(s) {
+        alloc got := fetched(s, list, rules, omg)
+        got.entry.published := source.time_text()
+        publish.put_in(site, list, got.entry, got.packed)
+        append(out.new, f"{s.name} {version.text(s.version)}")
+        return true
+    })
+    out.failed := out.failed + [f"{f[0].name} {version.text(f[0].version)}: {f[1]}" for f in failed]
+    proc withdraw(x, why) {
+        if x == none or x.withdrawn == why { return false }
+        x.withdrawn := why
+        append(out.withdrawn, f"{x.name} {version.text(x.version)}")
+        return true
+    }
+    for s in all.withdrawals {
+        alloc x := _entry(list, s)
+        if x != none and s.author != x.author and s.author != owner_of(s.name, list, rules) {
+            append(out.failed, f"{s.name} {version.text(s.version)} was not withdrawn by its author")
+        } elif not has_key(rules.withdrawn, f"{s.name} {version.text(s.version)}") { withdraw(x, source.printable(s.withdrawn)) }
+    }
+    for n in dict_keys(rules.withdrawn) {
+        alloc w := str.split(n, " ")
+        withdraw(_entry(list, {name: w[0], version: version.parse(w[1])}), source.printable(rules.withdrawn[n]))
+    }
+    # A list that says the same as before is signed again only with a new key.
+    alloc other_key := not disk.is_file(f"{site}/{source.LIST}") or signify.number_of(disk.bytes(f"{site}/{source.LIST}")) != pair.number
+    if length(out.new) + length(out.withdrawn) > 0 or other_key or list.submit != rules.submit {
+        list.submit := rules.submit
+        disk.directory(site)
+        for f in [source.KEY, source.SIGNER] {
+            alloc b := disk.bytes(f"{trusted}/{f}")
+            if b != none { disk.write(f"{site}/{f}", b, none) }
+        }
+        publish.write_list(site, pair, list)
+    }
+    pages.write(site, list, rules.title)
+    return out
+}

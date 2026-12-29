@@ -52,10 +52,10 @@ count:
 | `Port`, `ListenAddress`, `HostKey` | 22, all, `/etc/ssh/ssh_host_ed25519_key` | may be there several times; the first start makes the key |
 | `PasswordAuthentication`, `PubkeyAuthentication` | yes | |
 | `PermitRootLogin` | `prohibit-password` | or `yes`, `no` |
-| `AllowUsers`, `DenyUsers`, `AllowGroups`, `DenyGroups` | everybody | names, with `*` and `?` |
+| `AllowUsers`, `DenyUsers`, `AllowGroups`, `DenyGroups` | everybody | names, with `*` and `?`, without `@` and a computer; all lines count together |
 | `AuthorizedKeysFile`, `StrictModes` | `.ssh/authorized_keys`, yes | `%u`, `%h` and `%U` are the user |
 | `AllowTcpForwarding`, `GatewayPorts` | yes, no | |
-| `MaxAuthTries`, `LoginGraceTime`, `MaxStartups` | 6, 60 s, 10 | |
+| `MaxAuthTries`, `LoginGraceTime`, `MaxStartups` | 6, 60 s, 10 | of those who are not in yet, one address may have half; when all places are taken, the address with the most gives one away |
 | `PerSourcePenalties` | yes | 5 seconds for each wrong password; with more than 15 left an address is not heard |
 | `ClientAliveInterval` | 300 s | three times without an answer end a connection |
 | `Banner`, `ForceCommand`, `Subsystem` | none, none, `sftp internal-sftp` | |
@@ -65,7 +65,9 @@ something that is not done. `sshd -t` only looks at the settings.
 
 In front of a key in `authorized_keys` there may be `restrict`, `command="..."`,
 `from="..."`, `expiry-time="..."`, `no-pty`, `pty`, `no-port-forwarding` and
-`port-forwarding`. With any other word there the key does not count.
+`port-forwarding`. With any other word there the key does not count. `from` has addresses,
+patterns of them and networks (`10.0.0.0/8`), also with a `!` in front, but no names of
+computers.
 
 What happens is in `/var/log/sshd.log`: who came from where with which key, and who was not
 let in.

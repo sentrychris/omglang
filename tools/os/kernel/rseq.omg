@@ -1,0 +1,267 @@
+;;;omg
+# OMG-OS kernel: pieces of code that begin again (rseq), and barriers for the threads of a
+# program (membarrier). Both let programs keep something for each processor without a lock.
+#
+# A thread names a place in its memory, the area. The kernel writes there which processor it
+# is on, before it goes on after another task had its turn. The thread writes there which piece
+# of its code it is in. If it has to leave the processor in that piece, or a signal's handler
+# comes, it goes on at another place that belongs to the piece, and mostly begins again: so
+# what the piece had read is still true when its last instruction writes.
+#
+# All that happens on the way back to ring 3 (rseq_on_return, from proc_on_return), with
+# interrupts off. What it needs of the program's memory may still have to be read from a file,
+# which cannot be done there. Then the program is sent to address 0, and what comes of that
+# brings the page (rseq_fault). The debuggers, handlers and core files never see that address.
+
+alloc RSEQ_START       := 0               # the processor, for the beginning of a piece
+alloc RSEQ_CPU         := 4               # the processor, or -1 when nobody keeps it
+alloc RSEQ_PIECE       := 8               # where it says about the piece that it is in, or 0
+alloc RSEQ_WISHES      := 16              # has to be 0
+alloc RSEQ_NODE        := 20
+alloc RSEQ_NUMBER      := 24              # different for all threads of a program that run at a time
+alloc RSEQ_KNOWN       := 28              # so far the kernel knows it: AT_RSEQ_FEATURE_SIZE
+alloc RSEQ_BYTES       := 32
+
+alloc PIECE_KIND       := 0               # these have to be 0
+alloc PIECE_WISHES     := 4
+alloc PIECE_START      := 8               # the first instruction
+alloc PIECE_LENGTH     := 16
+alloc PIECE_ELSE       := 24              # where it goes on. The word before that is the sign
+alloc PIECE_BYTES      := 32
+
+alloc rseq_to          := 0               # rseq_leave: where the program goes on. Interrupts are off
+
+proc sys_rseq(p, at, len, flags, sign) {
+    len := len & 0xFFFFFFFF
+    flags := flags & 0xFFFFFFFF
+    sign := sign & 0xFFFFFFFF
+    alloc has := __peek64(p + P_RSEQ)
+    if (flags & 1) != 0 {
+        if flags != 1 or has == 0 or has != at or len != __peek64(p + P_RSEQ_LEN) { return 0 - EINVAL }
+        if sign != __peek64(p + P_RSEQ_SIGN) { return 0 - EPERM }
+        alloc space := __peek64(p + P_AS)
+        alloc buf := __peek64(p + P_BUF)
+        __memset(buf, 0, 16)
+        __poke32(buf + RSEQ_CPU, -1)
+        if copy_to_user(space, at, buf, 8) == 0 or copy_to_user(space, at + RSEQ_NODE, buf + 8, 8) == 0 {
+            return 0 - EFAULT
+        }
+        __poke64(p + P_RSEQ, 0)
+        return 0
+    }
+    if flags != 0 { return 0 - EINVAL }
+    if has != 0 {
+        if has != at or len != __peek64(p + P_RSEQ_LEN) { return 0 - EINVAL }
+        return sign != __peek64(p + P_RSEQ_SIGN) ? 0 - EPERM : 0 - EBUSY
+    }
+    if len < RSEQ_BYTES or (at & (RSEQ_BYTES - 1)) != 0 { return 0 - EINVAL }
+    if __ult(USER_END - len, at) { return 0 - EFAULT }
+    __poke64(p + P_RSEQ_LEN, len)
+    __poke64(p + P_RSEQ_SIGN, sign)
+    __poke64(p + P_RSEQ_SEEN, -1)               # before it goes on
+    __poke64(p + P_RSEQ, at)
+    return 0
+}
+
+# A child with memory of its own has what its parent has there.
+proc rseq_copy(c, p) {
+    __poke64(c + P_RSEQ, __peek64(p + P_RSEQ))
+    __poke64(c + P_RSEQ_LEN, __peek64(p + P_RSEQ_LEN))
+    __poke64(c + P_RSEQ_SIGN, __peek64(p + P_RSEQ_SIGN))
+    return __poke64(c + P_RSEQ_SEEN, -1)
+}
+
+# How often another task had its turn on its processor.
+proc rseq_turns(p) {
+    return __peek64(p + P_USED + USED_GAVE) + __peek64(p + P_USED + USED_TAKEN)
+}
+
+# The smallest number that no other thread of the program has that is on a processor now.
+# Interrupts are off, on a computer with several processors that means the kernel's lock.
+proc rseq_number(p) {
+    alloc space := __peek64(p + P_AS)
+    if __peek64(space + AS_THREADS) == 0 { return 0 }
+    alloc taken := 0
+    alloc c := 0
+    loop c < core_count {
+        if c != core_self() {
+            alloc q := __peek64(sched_slot_ptr(__peek64(core_row(c) + CO_TASK)) + TASK_PROC)
+            if q != 0 {
+                if __peek64(q + P_AS) == space and __peek64(q + P_RSEQ) != 0 { taken := taken | (1 << __peek64(q + P_RSEQ_NUMBER)) }
+            }
+        }
+        c += 1
+    }
+    alloc n := 0
+    loop (taken & (1 << n)) != 0 { n += 1 }
+    return n
+}
+
+# From a program's memory without waiting, as user_put_now. rseq_lacks is what is not there.
+alloc rseq_lacks       := 0
+
+proc rseq_get(space, to, uva, n) {
+    alloc done := 0
+    loop done < n {
+        alloc page := as_page(space, uva + done, UVM_READ)
+        if page == 0 {
+            rseq_lacks := uva + done
+            return 0 - uvm_why(TASK_OOM)
+        }
+        alloc off := (uva + done) & 4095
+        alloc part := min2(n - done, PAGE_SIZE - off)
+        __memcpy(to + done, page + off, part)
+        done += part
+    }
+    return 1
+}
+
+# Where a program that has left the processor at `ip` goes on: rseq_to. The result is 1; or 0
+# when the memory does not say what it has to, which ends the program; or -1 when some of it
+# is not there and rseq_fault has to bring it.
+proc rseq_leave(p, ip) {
+    rseq_to := ip
+    alloc space := __peek64(p + P_AS)
+    alloc at := __peek64(p + P_RSEQ)
+    __poke64(p + P_RSEQ_SEEN, -1)
+    __poke64(p + P_RSEQ_WRITES, 1)
+    rseq_lacks := at
+    alloc page := as_page(space, at, UVM_WRITE)
+    if page == 0 {
+        __poke64(p + P_RSEQ_LACKS, at)
+        return 0 - uvm_why(TASK_OOM)
+    }
+    alloc area := page + (at & 4095)
+    alloc said := __peek64(area + RSEQ_PIECE)
+    if said != 0 {
+        alloc r := rseq_piece(p, space, area, said, ip)
+        if r != 1 {
+            __poke64(p + P_RSEQ_WRITES, 0)
+            __poke64(p + P_RSEQ_LACKS, rseq_lacks)
+            return r
+        }
+        __poke64(area + RSEQ_PIECE, 0)
+    }
+    alloc number := rseq_number(p)
+    __poke64(p + P_RSEQ_NUMBER, number)
+    __poke32(area + RSEQ_START, core_self())
+    __poke32(area + RSEQ_CPU, core_self())
+    __poke32(area + RSEQ_NODE, 0)
+    __poke32(area + RSEQ_NUMBER, number)
+    __poke64(p + P_RSEQ_SEEN, rseq_turns(p))
+    return 1
+}
+
+proc rseq_piece(p, space, area, said, ip) {
+    alloc buf := __peek64(p + P_BUF)            # free while the program runs
+    alloc r := rseq_get(space, buf, said, PIECE_BYTES)
+    if r != 1 { return r }
+    alloc start := __peek64(buf + PIECE_START)
+    alloc length := __peek64(buf + PIECE_LENGTH)
+    alloc other := __peek64(buf + PIECE_ELSE)
+    if __peek32(buf + PIECE_KIND) != 0 or __ult(start, USER_END) == 0 or __ult(other, USER_END) == 0 { return 0 }
+    if __ult(start + length, USER_END) == 0 or __ult(start + length, start) or __ult(other - start, length) { return 0 }
+    alloc wishes := __peek32(buf + PIECE_WISHES) | __peek32(area + RSEQ_WISHES)
+    r := rseq_get(space, buf, other - 4, 4)
+    if r != 1 { return r }
+    if __peek32(buf) != __peek64(p + P_RSEQ_SIGN) { return 0 }
+    if __ult(ip - start, length) {
+        if wishes != 0 { return 0 }
+        rseq_to := other
+    }
+    return 1
+}
+
+# The program of `frame` is about to go on, and has an area. Interrupts are off.
+proc rseq_on_return(p, frame) {
+    if __peek64(p + P_RSEQ_SEEN) == rseq_turns(p) { return 0 }
+    klock_have()
+    alloc r := rseq_leave(p, __peek64(frame + IFRAME_RIP))
+    if r == 0 { return signal_ends(__peek64(p + P_LEAD), p, SIGSEGV, SI_KERNEL, 0, 0, 0, 0) }
+    if r < 0 { __poke64(p + P_RSEQ_BACK, rseq_to + 1) }
+    return __poke64(frame + IFRAME_RIP, r < 0 ? 0 : rseq_to)
+}
+
+# It was sent to address 0, and comes from there: it is where it was before that.
+proc rseq_is_back(p, frame) {
+    __poke64(frame + IFRAME_RIP, __peek64(p + P_RSEQ_BACK) - 1)
+    return __poke64(p + P_RSEQ_BACK, 0)
+}
+
+# The same in a fault. The result is the address of the page that was not there, as if the
+# program had touched it.
+proc rseq_fault(p, frame) {
+    rseq_is_back(p, frame)
+    __poke64(frame + IFRAME_ERR, __peek64(p + P_RSEQ_WRITES) != 0 ? 6 : 4)
+    return __peek64(p + P_RSEQ_LACKS)
+}
+
+# For a debugger: struct ptrace_rseq_configuration, 24 bytes.
+proc rseq_say(p, buf) {
+    __memset(buf, 0, 24)
+    if __peek64(p + P_RSEQ) != 0 {
+        __poke64(buf, __peek64(p + P_RSEQ))
+        __poke32(buf + 8, __peek64(p + P_RSEQ_LEN))
+        __poke32(buf + 12, __peek64(p + P_RSEQ_SIGN))
+    }
+    return 24
+}
+
+# === Barriers ===============================================================
+
+# The commands of membarrier. Those for one program have to be asked for before, with the
+# next bit.
+alloc BAR_ALL          := 1               # what runs anywhere
+alloc BAR_ALL_ASKED    := 2               # what runs anywhere and has asked for it
+alloc BAR_ASK_ALL      := 4
+alloc BAR_OWN          := 8               # the threads of this program
+alloc BAR_CODE         := 32              # and none knows old code
+alloc BAR_PIECES       := 128             # and none is still in the same piece
+alloc BAR_ASKED        := 512             # what was asked for
+alloc BAR_ASKS         := 16 | 64 | 256
+alloc BAR_KNOWN        := 1023
+
+proc sys_membarrier(p, command, flags, cpu) {
+    command := to_int(command)
+    flags := flags & 0xFFFFFFFF
+    if flags != 0 and (flags != 1 or command != BAR_PIECES) { return 0 - EINVAL }
+    cpu := flags == 0 ? -1 : to_int(cpu)
+    alloc space := __peek64(p + P_AS)
+    alloc asked := __peek64(space + AS_BARRIERS)
+    if command == 0 { return BAR_KNOWN }
+    if command == BAR_ASKED { return (asked & (64 | 256)) != 0 ? asked | 16 : asked }     # as Linux has it
+    if command == BAR_ALL or command == BAR_ALL_ASKED { return barrier_on_all(0, -1, 0) }
+    if command == BAR_ASK_ALL or (command & BAR_ASKS) == command {
+        alloc irq := hal_irq_save()
+        __poke64(space + AS_BARRIERS, __peek64(space + AS_BARRIERS) | command)
+        return hal_irq_restore(irq)
+    }
+    if command != BAR_OWN and command != BAR_CODE and command != BAR_PIECES { return 0 - EINVAL }
+    if (asked & (command << 1)) == 0 { return 0 - EPERM }
+    if command == BAR_CODE { cpu_cpuid_reg(1, 0, 0) }       # this one goes back without an interrupt
+    if flags != 0 and (cpu < 0 or cpu >= core_count) { return 0 }
+    return barrier_on_all(space, cpu, command == BAR_PIECES)
+}
+
+# See to it that all others that run now, or those with this memory, or those on one
+# processor, were interrupted once. That is a barrier for each of them. Who does not run now
+# gets one on the way back to a processor. Interrupts are on.
+proc barrier_on_all(space, cpu, pieces) {
+    alloc c := 0
+    loop c < core_count {
+        alloc flags := hal_irq_save()
+        alloc row := core_row(c)
+        alloc q := __peek64(sched_slot_ptr(__peek64(row + CO_TASK)) + TASK_PROC)
+        alloc wants := c != core_self() and q != 0 and (cpu < 0 or c == cpu)
+        if wants and space != 0 { wants := __peek64(q + P_AS) == space }
+        alloc before := __peek64(row + CO_FORGOT)
+        if wants {
+            if pieces != 0 { __poke64(q + P_RSEQ_SEEN, -1) }
+            core_ask(c, ASK_FORGET)
+        }
+        hal_irq_restore(flags)
+        loop wants and __peek64(row + CO_FORGOT) == before { __pause() }
+        c += 1
+    }
+    return 0
+}

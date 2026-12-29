@@ -55,7 +55,7 @@ ones to see whether it helps. The source stands beside each value.
 | What | Value | From |
 | ---- | ----- | ---- |
 | memory | LPDDR4 1.1 V, LPDDR3 1.2 V, both 672 MHz | ROCKNIX's two builds of U-Boot for this handheld |
-| processor | up to 1416 MHz at 1.1 V, if the chip's fuses allow it | Linux, `sun50i-h616-cpu-opp.dtsi` |
+| processor | up to 1416 MHz at 1.1 V, if the chip's fuses allow it; asleep 480 MHz at 0.9 V | Linux, `sun50i-h616-cpu-opp.dtsi`; ROCKNIX's copy of it names 480 MHz for sleep |
 | charging | 1024 mA, 4.2 V, no sensor for the battery's heat | Linux, `sun50i-h700-anbernic-rg35xx-2024.dts` |
 
 The loader finds out by training which kind of memory is there and notes it in
@@ -65,16 +65,51 @@ register `0x07000114`. U-Boot then sets 1.1 V for both, as its device tree says;
 
 ### Lid, power key and battery
 
-Closing the lid makes the handheld dark, quiet and slow; it does not sleep yet, with
-neither system. After ten minutes, and with the power key, the program saves the game and
-switches off. The same happens when nobody presses a button for ten minutes: the log of a
-real one showed the list of games lit for two hours, for a fifth of the battery. The
-program keeps the place in the game (`save/omgos/carry_on.state`), and the next start goes
+With the lid closed the handheld sleeps, with both systems (`omg_bare_rest.h`). At once the
+light and the sound go off and the game stands still; after three seconds the panel loses
+its power and the chip stops making a picture; after six the processor goes down to 480 MHz
+at 0.9 V. The green light blinks every five seconds: it sleeps and is not off. Opening the
+lid brings the picture back in half a second (measured in the emulated handheld). The same
+happens when nobody presses a button for ten minutes, and then any button goes on: the log
+of a real one showed the list of games lit for two hours, for a fifth of the battery.
+
+After four hours, when sleeping has used a tenth of the battery, or with the power key, the
+program saves the game and switches off.
+
+The memory and the clocks stay on. ROCKNIX has a deeper sleep for this chip, with a part of
+its own in the firmware, in which the memory looks after itself. It was not taken: its makers
+measured [2.5 to 3.3 % of the battery in an hour with it and 3 to 3.5 % without](https://github.com/ROCKNIX/distribution/pull/3316),
+and it had not run with LPDDR3 there, which the tried handheld has. What sleeping costs here
+nobody has measured. The log has it: a line `asleep` with what the power chip measures after
+each step, and a line `awake` with the battery before and after.
+
+The program keeps the place in the game (`save/omgos/carry_on.state`), and the next start goes
 on there, once. From 5 % of the battery on it keeps the place every two minutes. When the
 save has changed since, the place is dropped: the save counts.
 
 A card that is pulled out during a game can be put back, and what was not saved
 meanwhile is saved then.
+
+### A stick or a keyboard at the USB-C socket
+
+With an adapter for USB sticks in the USB-C socket at the bottom, the one for charging, the
+handheld gives power there. Games from a stick show up in the list while the list is on the
+screen, marked USB: those at the top of the stick, in the folders there, and up to four
+folders deeper in `Roms`, `GB`, `GBC` and `GBA`. A game is read whole before it starts, so the
+stick can be pulled out while it runs, and saves always go to the card. Nothing is written to
+a stick. The small Linux knows FAT, exFAT, NTFS and ext4, OMG OS's own kernel FAT, exFAT and
+its own OMGFS; sticks with FAT32 were tried here. A keyboard works as the buttons do, with the keys in the [table](#controls) below.
+
+The first program looks once a second what there is (`bare_sticks` in `omg_bare_first.h`) and
+puts each stick into `/mnt/usb`. For the own kernel `tools/os/kernel/arm/usbport.omg` switches
+the socket: a pin says that an adapter is there, then the power chip makes 5 V out of the
+battery and the wires go from the part for charging to the controllers. All values are from
+Linux (`phy-sun4i-usb.c` with ROCKNIX's patches, `ccu-sun50i-h616.c`).
+
+**No real handheld has done this yet.** It was tried with sticks and a keyboard in the emulated
+one, which has the same switches but no cables, no real power and no cache. Game pads have not been
+tried, and the own kernel has no driver for them. The battery has to feed what is plugged in,
+also while the handheld sleeps.
 
 ### Saves
 
@@ -96,7 +131,8 @@ runs ahead unseen until its save is finished, five seconds of its time at most, 
 gets that, and the game stands again where it was left. `X.sav.bak` is the save from
 before the game was started, `X.sav.before-fault` the one from before the emulator had a
 fault: nobody knows what a game does after that.
-`tests/run.sh handheld-saves` tries all this with a folder as the card.
+`tests/run.sh handheld-saves` tries all this with a folder as the card, and the sleep with
+a folder as `/sys`.
 
 Build it on Linux (packages: see the beginning of the script):
 
@@ -126,7 +162,8 @@ While a game runs, `omgos_sp.omg` adds its state to a history every six pictures
 (`tools/gb/history.omg`, which keeps only what differs; 64 MB). L2 shows them in the other
 direction, three times as fast.
 **Mix Pictures** shows what flickers in every other picture as the slow screens of the
-consoles did (`tools/gb/blend.omg`).
+consoles did (`tools/gb/blend.omg`). On the card `omg_bare_mix.h` does that while it copies the
+picture, with the same result, dot by dot, and a fifth of the memory to go through.
 
 What is chosen in the menus, the volume, the brightness and the last game are in
 `save/omgos/settings.txt`, a name and a value in each line. The layer below the program
@@ -141,11 +178,11 @@ memory, and `Game.cht` with cheats. Which of those are on is in `save/omgos/KEY.
 The kernel in `tools/os/kernel` is written in [raw mode](../../docs/12-raw-mode.md). For
 this processor it is written as C, as `omg --emit-c --raw` does it, and clang makes the
 machine code. `tests/run.sh os-arm` starts it in QEMU's general ARM machine with one, two
-and four cores, and compares what 16 programs print with what they print on Linux.
+and four cores, and compares what 23 programs print with what they print on Linux.
 
 What the kernel has of its own on ARM is in `tools/os/kernel/arm`: `build.sh` there joins
 it with the files that x86-64 has as well. It runs the same program as the small Linux
-does, with games, sound, saves and the second to fourth core. It runs on a real RG35XXSP
+does, with games, sound, saves, sticks and the second to fourth core. It runs on a real RG35XXSP
 since 2026-12-26 and was as fast there as the small Linux: the same 200 pictures took it
 2.73 ms each in Pokemon Emerald and 2.09 ms in Pokemon Gold, and the small Linux 2.73 and
 2.10. It has run for minutes, not for days, so it is the second system on the card

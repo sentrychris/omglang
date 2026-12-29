@@ -1,0 +1,423 @@
+;;;omg
+
+# tools/mail/lib/vault.omg: the process that has the user's keys open
+#
+# Only `omg-mail --vault` sees the secrets of keys. The windows ask it to open, to check, to
+# sign and to encrypt, and it works beside them, because some of that takes a second. It keeps
+# keys open until the window goes that has started it. Nothing that it has opened is written to
+# the disk.
+#
+#     alloc v := vault.Vault(win, args)               # it is started when something is asked for
+#     v.ask({do: "open", meets: true}, mail, proc(a, b) { ... })
+#
+# Commands do the same in their own process: Keeper(...).work(what, b) gives [answer, bytes].
+#
+# What it can be asked for, each with some bytes or none, and what it answers:
+#     {do: "open", meets}                             the mail as it is to be shown; {found}: see sealed.omg
+#     {do: "unlock", print, password, keeps}          {}
+#     {do: "seal", how, sign: print or "", to: none or [addresses], me}      the mail as it is sent
+#     {do: "can", addresses}                          {can: [{address, pgp, smime}]}: "" or why not
+#     {do: "own"}                                     {own: [...]}: seals.omg, without the keys
+#     {do: "make", name, mail, password, keeps}       {one}: "" for one that only the keyring knows
+#     {do: "take", password, new, keeps}              {one}, or {people: [...]}: keys of others in this file
+#     {do: "copy", print, password}                   the file
+#     {do: "public", print}                           the file
+#     {do: "drop", print}                             {}
+#     {do: "known"}                                   {known: [...]}
+#     {do: "keep", address, how}                      {}: this file is the key of somebody
+#     {do: "confirm" | "change" | "refuse" | "forget", address, how, print, yes}      {}
+# An answer has `why` when it did not work. "locked" and `key` say that a password is needed.
+#
+# Each message is a line of JSON, and as many bytes behind it as its `size` says.
+
+import "../../apps/documents/signatures.omg" as signatures
+import "../../browser/x509.omg" as x509
+import "../../keys/ask.omg" as keys
+import "../../lang/say.omg" as say
+import "../../lib/cms.omg" as cms
+import "../../lib/envelope.omg" as envelope
+import "../../lib/own.omg" as own
+import "../../pgp/keys.omg" as pgp
+import "../../pgp/packets.omg" as packets
+import "known.omg" as known
+import "seals.omg" as seals
+import "sealed.omg" as sealed
+import "write.omg" as write
+import "std/bytes" as bytes
+import "std/json" as json
+import "std/str" as str
+
+alloc NOTHING := to_bytes([])
+
+class Keeper {
+    proc init(folder, now) {
+        self.own := seals.Seals(folder)
+        self.known := known.Known(folder)
+        self.now := now              # proc: seconds since 1970
+        self.tried := {}             # the keyring was asked for these already
+    }
+    proc close() { return self.known.close() }
+
+    proc work(what, b) {
+        try {
+            alloc a := self.do_it(what, b)
+            return type_of(a) == type_of([]) ? a : [a, NOTHING]
+        } except e { return [{why: seals.why(e)}, NOTHING] }
+    }
+    proc do_it(what, b) {
+        match what["do"] {
+            case "open" {
+                alloc [v, mail] := sealed.open(b, {own: self.own, known: self.known, now: self.now(), meets: what.meets, unlock: proc(k) { return self.by_itself(k) }})
+                return [{found: v}, mail]
+            }
+            case "unlock" {
+                alloc k := self.of(what.print)
+                self.own.unlock(k, what.password)
+                if what.keeps { self.remember(k, what.password) }
+                return {}
+            }
+            case "seal" { return self.seal(what, b) }
+            case "can" { return {can: [self.can(x) for x in what.addresses]} }
+            case "own" { return {own: [brief(k) for k in self.own.list(self.now())]} }
+            case "make" {
+                alloc word := what.password == "" ? fresh_password() : what.password
+                alloc k := self.own.make({name: what.name, mail: what.mail}, word, self.now())
+                # without the keyring nobody would ever know it
+                if what.password == "" and not self.remember(k, word) {
+                    self.own.remove(k)
+                    raise(say.of("the keyring does not open"))
+                }
+                self.own.unlock(k, word)
+                if what.password != "" and what.keeps { self.remember(k, word) }
+                return {one: brief(k)}
+            }
+            case "take" { return self.take(what, b) }
+            case "copy" {
+                alloc k := self.of(what.print)
+                self.opened(k)
+                return [{}, self.own.copy(k, what.password)]
+            }
+            case "public" { return [{}, self.own.public(self.of(what.print))] }
+            case "drop" {
+                self.own.remove(self.of(what.print))
+                keys.drop(seals.seal_of(what.print))
+                return {}
+            }
+            case "known" { return {known: [self.told(k) for k in self.known.all()]} }
+            case "keep" {
+                for k in self.in_file(b) { if [x for x in k.mails if str.to_lower(x) == str.to_lower(what.address)] != [] { self.known.take(what.address, k.how, k, self.now()) } }
+                return {}
+            }
+            case "confirm" {
+                self.known.confirm(what.address, what.how, what.print, what.yes)
+                alloc k := self.known.one(what.address, what.how)
+                # what is known of a certificate counts for documents, too
+                if what.how == "smime" and k != none and k.print == what.print { if what.yes { self.own.docs.know(k.data) } else { self.own.docs.forget(k.data) } }
+                return {}
+            }
+            case "change" { self.known.change(what.address, what.how) }
+            case "refuse" { self.known.refuse(what.address, what.how) }
+            case "forget" { self.known.drop(what.address, what.how) }
+            else { raise("nobody knows what that is") }
+        }
+        return {}
+    }
+
+    proc of(print) { return self.own.one(print, self.now()) ?? raise(say.of("this key is not there any more")) }
+    # With the password that the keyring has. True when it is open.
+    proc by_itself(k) {
+        if self.own.secret(k) != none { return true }
+        if has_key(self.tried, k.print) { return false }
+        self.tried[k.print] := true
+        alloc word := keys.get(seals.seal_of(k.print))
+        if word == none { return false }
+        try { self.own.unlock(k, word) } except e { return false }
+        return true
+    }
+    proc remember(k, password) {
+        # say: "Key of {1}"
+        return keys.put(seals.seal_of(k.print), password, say.fill("Key of {1}", [k.mails == [] ? k.name : k.mails[0]]))
+    }
+    proc opened(k) {
+        if not self.by_itself(k) { raise("locked") }
+        return self.own.secret(k)
+    }
+
+    # Which keys there are to write to somebody: "" where there is one, or "none", "over", "gone", "early",
+    # "other" (it cannot be used here).
+    proc can(address) {
+        alloc out := {address: address, pgp: "none", smime: "none", sure: false, other: false}
+        for how in ["pgp", "smime"] {
+            alloc k := self.known.one(address, how)
+            if k == none { continue }
+            out[how] := self.fits(how, k)
+            if k.sure { out.sure := true }
+            if k.other != none { out.other := true }
+        }
+        # to oneself
+        for k in self.own.list(self.now()) { if k.reads and k.state == "" and seals.is_his(k, address) { out[k.how] := "" } }
+        return out
+    }
+    proc fits(how, k) {
+        alloc now := self.now()
+        if how == "pgp" {
+            alloc all := pgp.read(k.data)
+            if all == [] { return "other" }
+            alloc state := pgp.state(all[0], now)
+            return state != "" ? state : pgp.for_secrets(all[0], now) == none ? "other" : ""
+        }
+        alloc c := x509.parse(k.data)
+        if c == false or not envelope.takes(c) { return "other" }
+        return now < c.not_before ? "early" : now > c.not_after ? "over" : ""
+    }
+    proc told(k) {
+        return {address: k.address, how: k.how, print: k.print, name: k.name, since: k.since, sure: k.sure, state: self.fits(k.how, k), other: k.other == none ? none : {print: k.other.print, name: k.other.name, since: k.other.since}}
+    }
+
+    proc seal(what, b) {
+        alloc now := self.now()
+        alloc all := self.own.list(now)
+        alloc secret := none
+        if what.sign != "" {
+            alloc k := self.of(what.sign)
+            if not self.by_itself(k) { return {why: "locked", key: brief(k)} }
+            secret := self.own.secret(k)
+        }
+        alloc readers := none
+        if what.to != none {
+            readers := []
+            alloc there := {}
+            proc add(print, key) {
+                if not has_key(there, print) { append(readers, key) }
+                there[print] := true
+            }
+            for address in what.to {
+                alloc mine := [k for k in all if k.how == what.how and k.reads and k.state == "" and seals.is_his(k, address)]
+                if mine != [] {
+                    add(mine[0].print, mine[0].key)
+                    continue
+                }
+                alloc k := self.known.one(address, what.how)
+                if k == none or self.fits(what.how, k) != "" { raise(say.fill("there is no key for {1}", [address])) }
+                add(k.print, what.how == "pgp" ? pgp.read(k.data)[0] : x509.parse(k.data))
+            }
+            # and oneself, to be able to read it again
+            for k in all { if k.how == what.how and k.reads and k.state == "" and seals.is_his(k, what.me) { add(k.print, k.key) } }
+            if readers == [] { raise(say.of("there is no key of yours to encrypt it for")) }
+        }
+        return [{}, sealed.seal(b, {how: what.how, sign: secret, readers: readers, now: now})]
+    }
+
+    # A file: keys of others, or one of one's own.
+    proc take(what, b) {
+        alloc people := self.in_file(b)
+        if people != [] { return {people: people_of(people)} }
+        alloc new := what.new
+        # one without a password gets one from the keyring, if there is one
+        if new == "" and keys.state() == "open" { new := fresh_password() }
+        alloc bare := false
+        alloc k := none
+        try { k := self.own.take(b, what.password, "", self.now()) } except e {
+            if seals.why(e) != seals.BARE or new == "" { raise(e) }
+            bare := true
+            k := self.own.take(b, what.password, new, self.now())
+        }
+        if bare and what.new == "" {
+            if not self.remember(k, new) { raise(say.of("the keyring does not open")) }
+        } elif what.keeps { self.remember(k, bare ? new : what.password) }
+        if has_key(self.tried, k.print) { dict_delete(self.tried, k.print) }
+        self.own.unlock(k, bare ? new : what.password)
+        return {one: brief(k)}
+    }
+    # The keys in a file, when there is no secret in it: [{how, print, name, mails, data, ids, by}].
+    proc in_file(b) {
+        alloc out := []
+        if seals.is_pgp(b) {
+            alloc all := pgp.read(b)
+            for k in all { if pgp.has_secret(k) { return [] } }
+            if all == [] { raise(seals.NONE) }
+            for k in all[:200] {
+                alloc ids := []
+                for p in k.parts { ids := ids + [p.key.print, packets.hex(p.key.id)] }
+                append(out, {how: "pgp", print: k.print, name: k.people == [] ? "" : signatures.in_line(k.people[0].name, 80), mails: [p.mail for p in k.people if p.mail != ""], data: pgp.write(k, "", ""), ids: ids, by: ""})
+            }
+            return out
+        }
+        alloc ders := x509.pem_certs(b)
+        if ders == [] { ders := [b] }
+        for der in ders[:200] {
+            alloc c := x509.parse(der)
+            if c == false { continue }
+            append(out, {how: "smime", print: cms.fingerprint(der), name: signatures.name_of(cms.person(c)), mails: cms.mails(c), data: der, ids: [], by: ""})
+        }
+        return out
+    }
+}
+proc people_of(list) { return [{how: k.how, print: k.print, name: k.name, mails: k.mails} for k in list] }
+proc brief(k) {
+    alloc out := {}
+    for name in ["how", "print", "name", "mails", "since", "until", "state", "signs", "reads", "by"] { out[name] := k[name] }
+    return out
+}
+# 160 bits, as nobody could guess them.
+proc fresh_password() {
+    alloc letters := "abcdefghijklmnopqrstuvwxyz234567"
+    return list_join([letters[c & 31] for c in random_bytes(32)], "")
+}
+
+# --- the line between the two ----------------------------------------------------------------------
+
+class Wire {
+    proc init(from, to) {
+        self.from := from
+        self.to := to
+        self.parts := []             # what has come and belongs to nothing yet
+        self.head := none            # a message whose bytes are still coming
+        self.have := 0
+        self.gone := false
+    }
+    proc say(what, b) {
+        alloc head := string_bytes(json.stringify({**what, size: length(b)}) + "\n")
+        for x in [head, b] {
+            alloc sent := 0
+            loop sent < length(x) { sent += tcp_write(self.to, x, sent) }
+        }
+        return none
+    }
+    # [message, bytes] when a whole one is there, or none. It waits for `ms` at most; negative: until one comes.
+    proc hear(ms) {
+        loop not self.gone {
+            alloc one := self.next()
+            if one != none { return one }
+            if length(tcp_poll([self.from], [], ms)[0]) == 0 { return none }
+            alloc b := NOTHING
+            try { b := tcp_read(self.from, 1_000_000) } except e { }
+            if length(b) == 0 { self.gone := true } else {
+                append(self.parts, b)
+                self.have += length(b)
+            }
+        }
+        return none
+    }
+    proc next() {
+        if self.head == none {
+            alloc last := self.parts == [] ? NOTHING : self.parts[-1]
+            if not 10 in last { return none }
+            alloc all := bytes.concat(self.parts)
+            alloc at := 0
+            loop all[at] != 10 { at += 1 }
+            self.head := json.parse(bytes_to_string(all[:at]))
+            self.parts := [all[at + 1:]]
+            self.have := length(all) - at - 1
+        }
+        if self.have < self.head.size { return none }
+        alloc all := bytes.concat(self.parts)
+        alloc out := [self.head, all[:self.head.size]]
+        self.head := none
+        self.parts := [all[length(out[1]):]]
+        self.have := length(self.parts[0])
+        return out
+    }
+}
+
+# `omg-mail --vault`
+proc serve() {
+    try { signal_action("PIPE", "ignore") } except e { }
+    alloc keeper := Keeper(signatures.folder(), proc() { return time_ms() // 1000 })       # time of day: keys have an end
+    alloc wire := Wire(file_open("/dev/stdin", "rb"), file_open("/dev/stdout", "wb"))
+    loop true {
+        alloc m := wire.hear(-1)
+        if m == none { break }
+        alloc [a, b] := keeper.work(m[0], m[1])
+        try { wire.say(a, b) } except e { break }
+    }
+    return keeper.close()
+}
+
+# The window's side: one question after the other.
+class Vault {
+    proc init(win, args) {
+        self.wins := [win]           # whichever of them is there hears the answer
+        self.args := args
+        self.wire := none
+        self.p := none
+        self.queue := []             # {what, b, fn}
+        self.busy := none            # the one that is being answered
+    }
+    # Another window that asks. It can be there longer than the first one.
+    proc also(win) {
+        self.wins := [*[w for w in self.wins if not w.ended], win]
+        return self.wire == none ? none : self.listen(win)
+    }
+    # fn(answer, bytes). When the process has ended in between, the answer is {why}. What comes back
+    # is for forget().
+    proc ask(what, b, fn) {
+        alloc q := {what: what, b: b, fn: fn}
+        append(self.queue, q)
+        self.go_on()
+        return q
+    }
+    # Nobody wants this answer any more.
+    proc forget(q) {
+        q.fn := none
+        return none
+    }
+    proc go_on() {
+        if self.busy != none or self.queue == [] { return none }
+        loop self.queue != [] and self.queue[0].fn == none { list_pop(self.queue, 0) }
+        if self.queue == [] { return none }
+        self.busy := list_pop(self.queue, 0)
+        try {
+            if self.wire == none { self.start() }
+            self.wire.say(self.busy.what, self.busy.b)
+        } except e { return self.broken() }
+        return none
+    }
+    proc start() {
+        alloc me := own.again(self.args) ?? raise("it cannot start itself")
+        self.p := process_start([*me, "--vault"], {stdin: "pipe", stdout: "pipe", stderr: "null"})
+        self.wire := Wire(self.p.stdout, self.p.stdin)
+        for w in self.wins { if not w.ended { self.listen(w) } }
+        return none
+    }
+    proc listen(win) {
+        alloc wire := self.wire
+        return win.hear(wire.from, proc() {
+            if self.wire != wire { return none }
+            loop true {
+                alloc m := wire.hear(0)
+                if m == none { break }
+                self.answered(m[0], m[1])
+                if self.wire != wire { return none }
+            }
+            return wire.gone ? self.broken() : none
+        })
+    }
+    proc answered(a, b) {
+        alloc was := self.busy
+        self.busy := none
+        if was != none and was.fn != none {
+            alloc fn := was.fn
+            fn(a, b)
+        }
+        return self.go_on()
+    }
+    # It has ended by itself. The next question starts another one.
+    proc broken() {
+        self.end()
+        # say: "the part of this program that has your keys has ended by itself"
+        return self.answered({why: say.of("the part of this program that has your keys has ended by itself")}, NOTHING)
+    }
+    proc end() {
+        alloc p := self.p
+        self.p := none
+        self.wire := none
+        if p == none { return none }
+        for w in self.wins { w.deaf(p.stdout) }
+        try { tcp_close(p.stdin) } except e { }
+        try { tcp_close(p.stdout) } except e { }
+        try { process_stop(p.process, true) } except e { }
+        try { process_wait(p.process, -1) } except e { }
+        return none
+    }
+}

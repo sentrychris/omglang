@@ -136,6 +136,24 @@ assert_eq "again under this name: those that are there stay" "scan: $O/p-1.png i
 $O/p 2-1.png to $O/p 2-2.png: 2 pages" "$(echo 2 > "$W/all/paper"; "$SCAN" -r 75 "$O/p.png" 2>&1 | grep -v "^scan: page")"
 assert_eq "too many dots for PNG: it says so before paper moves" "scan: Fine: A page with so many dots is too large for a PNG picture. PDF and JPEG have room for it. 0" \
     "$("$SCAN" -d fine -r 1200 "$O/fine.png" 2>&1) $(grep -c "^POST" "$W/fine/log")"
+echo letter > "$W/all/mood"
+echo 2 > "$W/all/paper"
+assert_eq "with -w the words are read, whatever language they are in" "scan: page 1: 210 x 297 mm, 200 dpi, gray
+scan: page 2: 210 x 297 mm, 200 dpi, gray
+scan: page 1: 5 lines read
+scan: page 2: 5 lines read
+$O/letter.pdf: 2 pages" "$("$SCAN" -w -r 200 "$O/letter.pdf" 2>&1)"
+echo wrong > "$W/all/mood"
+assert_eq "a sheet that lies the wrong way round is turned" "scan: page 1: 5 lines read, turned by 180 degrees  [0 0 595.08 841.68] /Rotate 180" \
+    "$("$SCAN" -w -r 200 "$O/wrong.pdf" 2>&1 | grep -v -e mm -e "1 page$") $(pages_of "$O/wrong.pdf")"
+assert_eq "unless somebody says how" " [0 0 595.08 841.68]" "$("$SCAN" -q -w -t 0 -r 200 "$O/as-is.pdf"; pages_of "$O/as-is.pdf")"
+echo > "$W/all/mood"
+assert_eq "words need a PDF" "scan: -w is for a PDF, a picture has no place for words" "$("$SCAN" -w "$O/letter.png" 2>&1 | head -n 1)"
+if command -v pdftotext > /dev/null; then
+    assert_contains "others find them too" "Visitors can climb the stairs every Sunday between two and five." "$(pdftotext "$O/letter.pdf" - | tr '\n' ' ')"
+    assert_contains "in every language" "Mörtel gemischt oder Suppe gebracht haben. Am Sonntag kann man" "$(pdftotext "$O/letter.pdf" - | tr '\n' ' ')"
+    assert_contains "and on a page that was turned" "The lamp on the north pier was lit again on Tuesday." "$(pdftotext "$O/wrong.pdf" - | tr '\n' ' ')"
+fi
 mkdir "$O/folder.pdf"
 assert_contains "what cannot be saved is not thrown away" "; the page is in $W/tmp/scan-" "$("$SCAN" -f -q "$O/folder.pdf" 2>&1)"
 assert_eq "but there for whoever wants it" "1.jpg" "$(ls "$W/tmp"/scan-*)"
@@ -220,6 +238,9 @@ for way in digest sha; do
     assert_eq "one that nobody can read ($way)" "t.pdf: 3 pages" "$(who $way 3)"
     assert_eq "is right at once, also when the scanner wants its newest word" "2 0" "$(grep -c . "$W/questions") $(grep -c "wrong password" "$T/log")"
 done
+answers ada engine
+assert_eq "one that nobody could read is not sent so that everybody can" "scan: others in this network could read the password, because the scanner does not encrypt it
+scan: The scanner does not take this password. x3 0" "$(who "digest turns" 0 | uniq -c | sed 's/^ *1 //; s/^ *\([0-9]*\) \(.*\)/\2 x\1/') $(grep -c "for all to read" "$T/log")"
 answers ada motor ada engine
 assert_eq "a wrong one, and then the right one" "scan: The scanner does not take this password.
 t.pdf: 1 page" "$(who digest 0)"
@@ -418,8 +439,7 @@ show_window() {
     pid=$!
     sleep 2
     assert_eq "the program opens its window and goes on" "running" "$(kill -0 $pid 2> /dev/null && echo running; cat "$W/window.out")"
-    kill $pid 2> /dev/null
-    wait $pid 2> /dev/null
+    stop_program $pid
 }
 with_display show_window
 assert_eq "the window leaves nothing behind" "" "$(ls "$W/tmp")"

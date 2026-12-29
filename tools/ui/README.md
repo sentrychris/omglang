@@ -73,19 +73,22 @@ same as when the user chooses.
 | --- | --- |
 | `Button(text, fn)` | nothing. `primary` (Enter pushes it), `danger`, `flat`, `icon`, `icon_size`, `upright` (the icon stands above the text) |
 | `Check(text, on, fn)`, `Switch(text, on, fn)` | whether it is on |
+| `Toggle(text, on, fn)` | the same, as a button of a tool bar that stays down while it is on |
 | `Radio(name, options, at, fn)`, `Choice(name, options, at, fn)` | the number of the one chosen, from 0. `set_options(texts)` of a radio gives them other words. A `Choice` with `enter_opens: false` leaves Enter to the button in colour |
 | `Slider(name, low, high, at, fn)` | the value. `step`, `shows` (value to text) |
 | `Field(name, text, fn)` | the field; `text()`, `set_text(s)`. `hint`, `icon`, `limit`, `secret`, `readonly`, `set_bad(s)` (what is wrong with the text, "" for nothing), `on_enter` |
-| `Number(name, low, high, at, fn)` | the number. `step` |
+| `Number(name, low, high, at, fn)` | the number. `step`; `whole: true` leaves out what is behind the point |
 | `Area(name, text, fn)` | the area, for many lines. `wrap`, `numbers`, `tabs`, `kind`; `inks` (colours for parts of a line), `marks` (colours behind them), `sign` (a line that something is wrong with), `way: "left"` for lines that all begin at the left, whatever they are written in, `framed: false` where it fills a window |
-| `List(name, items, fn)` | the list; `at` is the row chosen, `many` allows several (`picks()`), `on_open` is for two clicks or Enter |
+| `List(name, items, fn)` | the list; `at` is the row chosen, `many` allows several (`picks()`), `on_open` is for two clicks or Enter, `on_remove` for the key Delete |
 | `Table(name, columns, rows, fn)` | the same, with heads that sort: numbers as they are, texts as a dictionary does; see `column()`. `main` is the column that says what a row is (0), the others are grey; `set_columns(columns)` for others, and rows that fit them right after |
 | `MenuBar([["File", items], ...])` | nothing |
 
 Items of a menu are `item(text, key, fn)`, `tick(text, on, fn)`,
 `more(text, items)` and `line()`. The keys written in a bar, such as
 `"Ctrl+S"`, work whether its menu is open or not. Where a menu depends
-on what is going on, give a proc that returns the items. Every widget
+on what is going on, give a proc that returns the items. A menu whose title is
+one word for two things in English is `[say.meant("the looks of a text", "Format"), items, true]`:
+`true` says that the title is translated already. Every widget
 can have a `menu` for the right mouse button: items as well, or a proc.
 
 Dialogs return at once, and what comes after the answer goes into the
@@ -93,6 +96,12 @@ proc: `message(win, title, text, kind)`,
 `confirm(win, title, text, yes, danger, fn)`,
 `prompt(win, title, name, start, yes, fn)`, and
 `dialog(win, title, widget, buttons, on_cancel)` for anything else.
+
+Colours: `choose_color(win, [x, y, w, h], now, none_text, fn)` opens a
+table of them beside that place, with a way to any other one. They are
+numbers like `0xD9302C`, and -1 is none, which can be chosen when
+`none_text` says what that means ("Automatic"). Each has a name for those
+who do not see it: `colors.name_of(c)`.
 
 Files: `open_file(win, options, fn)`, `save_file(win, options, fn)` and
 `choose_folder(win, options, fn)` give `fn` a path. The options are a
@@ -120,6 +129,10 @@ each class.
 - `win.hear(handle, fn)` calls it as soon as another program or a connection
   has said something that can be read there, and until then the window
   sleeps; `win.deaf(handle)` ends that.
+- `win.feed(handle, is_full, fn)` is for what is written there and can be more
+  than a pipe holds: while `is_full()` says that some is left, `fn` is called
+  whenever there is room. A program that only writes on when it has heard
+  something can wait for ever, because the other side waits for the rest.
 - `win.after(ms, fn)` and `win.every(ms, fn)` call a proc later;
   `win.cancel(id)` takes it back. A program does its work there or
   between its own calls of `win.turn()`, which is what `run()` repeats.
@@ -129,6 +142,8 @@ each class.
   `OMG_THEME` before the window is made, and on OMG's desktop from the
   settings while the program runs.
 - `win.copy(text)` and `win.paste()` are the clipboard.
+- `win.mouse_held` says which of `core.SHIFT` and its like were down when a button of the mouse was pressed or let go or
+  the mouse moved, and `win.wheel_held` when its wheel was turned.
 - `win.set_focus(widget)` gives the keyboard to a widget.
 - `win.to_front()` brings the window before those of other programs, for
   when the user has asked for it somewhere else. Only on an X server.
@@ -152,7 +167,8 @@ each class.
 - `win.may_close := proc() { ... }` is asked when the user closes the
   window. It can say false, ask them something in a dialog, and close it
   later with `win.shut_by_user()`. `win.on_close` is called when it is
-  gone.
+  gone, also when nobody was asked: the desktop has crashed, or the
+  connection to it broke. What is not saved has to be kept there.
 - `win.help := "programs/files"` is the page that F1 opens in
   [the help](../apps/help/README.md). `win.run()` sets it to the one with
   the name of the program, so most programs need not. A window that is
@@ -373,6 +389,7 @@ again. [`drag.omg`](drag.omg) says the rest.
 | [`drag.omg`](drag.omg), [`xdnd.omg`](xdnd.omg) | what is dragged from one widget to another, and from one program to another |
 | [`menus.omg`](menus.omg), [`dialogs.omg`](dialogs.omg) | menus, choices, dialogs |
 | [`files.omg`](files.omg) | a table that shows a folder; asking for a file |
+| [`colors.omg`](colors.omg) | asking for a colour |
 | [`screen.omg`](screen.omg), [`xwindow.omg`](xwindow.omg) | where a window is shown: in one of the runtime, or on an X server |
 | [`gallery/`](gallery/gallery.omg) | everything in one window |
 

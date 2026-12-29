@@ -25,7 +25,10 @@ alloc FD_COUNT         := 21              # FD_FILE: a number, see eventfd below
 alloc EP_FIRST         := 0               # its entries, by EE_ALL
 alloc EP_QUEUE         := 8               # those that may be ready, by EE_QUEUE: sockets.omg
 alloc EP_INSIDE        := 32              # how many entries of other lists name this one
-alloc EP_SIZE          := 40
+alloc EP_FILE          := 40              # its open file, once it has an entry
+alloc EP_WALK          := 48              # the last walk that came by, and what it found: epoll_walk
+alloc EP_FOUND         := 56
+alloc EP_SIZE          := 64
 
 alloc EE_ALL           := 0
 alloc EE_SAME          := 16              # the entries for one open file, from its FD_WATCHED
@@ -54,10 +57,15 @@ alloc EPOLL_KNOWN      := 0xF00027DF
 alloc EPOLL_EVENT      := 12              # the size of struct epoll_event,
 alloc EPOLL_DATA       := 4               # and where its second half begins
 alloc EPOLL_AT_ONCE    := 1024            # so many events in one call
-alloc EPOLL_DEEP       := 5               # lists in lists
+alloc EPOLL_DEEP       := 5               # lists in lists, from the outermost to the innermost
 
 alloc epoll_chains     := 0               # made in proc_init
 alloc epoll_entries    := 0               # how many there are in all lists
+
+# There can be a great many ways from one list to another, with only a few lists in between. So
+# whoever goes through lists in lists takes the next number, leaves it in each that is done, and
+# goes into none that has it. Interrupts are off from the first to the last.
+alloc epoll_walk       := 0
 
 proc sys_epoll_create(p, flags) {
     if (flags & (-1 ^ O_CLOEXEC)) != 0 {
@@ -131,26 +139,60 @@ proc epoll_can(d) {
         alloc dev := __peek64(d + FD_FILE)
         return dev == DEV_KMSG or dev == DEV_RANDOM
     }
-    if kind == FD_LINK or kind == FD_MADE_LINK { return 0 }
     return kind != FD_DISK and kind != FD_DIR and kind != FD_LIST and kind != FD_BLOCK and kind != FD_TEXT and kind != FD_SCREEN and kind != FD_RAW
 }
 
-# How deep lists lie in the one of `d`, itself included. More than EPOLL_DEEP if
-# `other` is one of them, because then the two would be in each other.
-proc epoll_depth(d, other, so_far) {
+# How many lists lie in each other from the one of `d` inwards, itself included. More than
+# EPOLL_DEEP if `other` is one of them, because then the two would be in each other.
+proc epoll_depth(d, other) {
     if __peek64(d + FD_KIND) != FD_EPOLL {
-        return so_far
+        return 0
     }
-    if d == other or so_far >= EPOLL_DEEP {
+    if d == other {
         return EPOLL_DEEP + 1
     }
-    alloc deepest := so_far + 1
-    alloc e := __peek64(__peek64(d + FD_FILE) + EP_FIRST)
+    alloc ep := __peek64(d + FD_FILE)
+    if __peek64(ep + EP_WALK) == epoll_walk {
+        return __peek64(ep + EP_FOUND)
+    }
+    alloc deepest := 0
+    alloc e := __peek64(ep + EP_FIRST)
     loop e != 0 {
-        deepest := max2(deepest, epoll_depth(__peek64(e + EE_FILE), other, so_far + 1))
+        deepest := max2(deepest, epoll_depth(__peek64(e + EE_FILE), other))
         e := __peek64(e + EE_ALL)
     }
-    return deepest
+    __poke64(ep + EP_WALK, epoll_walk)
+    __poke64(ep + EP_FOUND, deepest + 1)
+    return deepest + 1
+}
+
+# And how many outwards from the one of `d`, without itself.
+proc epoll_above(d) {
+    alloc ep := __peek64(d + FD_FILE)
+    if __peek64(ep + EP_WALK) == epoll_walk {
+        return __peek64(ep + EP_FOUND)
+    }
+    alloc most := 0
+    alloc e := __peek64(d + FD_WATCHED)
+    loop e != 0 {
+        most := max2(most, epoll_above(__peek64(__peek64(e + EE_EP) + EP_FILE)) + 1)
+        e := __peek64(e + EE_SAME)
+    }
+    __poke64(ep + EP_WALK, epoll_walk)
+    __poke64(ep + EP_FOUND, most)
+    return most
+}
+
+# Whether `to` can be put into the list of `d`. Both ways count: somebody can begin with the
+# outermost list, and what follows events from list to list calls itself for each.
+proc epoll_fits(to, d) {
+    if __peek64(to + FD_KIND) != FD_EPOLL {
+        return 1
+    }
+    epoll_walk += 1
+    alloc inwards := epoll_depth(to, d)
+    epoll_walk += 1
+    return inwards + epoll_above(d) < EPOLL_DEEP
 }
 
 proc sys_epoll_ctl(p, epfd, op, fd, uevent) {
@@ -202,11 +244,12 @@ proc epoll_change(p, d, op, to, fd, want, data, new) {
     if op == 1 {
         if e != 0 {
             r := 0 - EEXIST
-        } elif epoll_depth(to, d, 0) >= EPOLL_DEEP {
+        } elif epoll_fits(to, d) == 0 {
             r := 0 - ELOOP
         } else {
             e := new
             __poke64(e + EE_EP, ep)
+            __poke64(ep + EP_FILE, d)
             __poke64(e + EE_FILE, to)
             __poke64(e + EE_FD, fd)
             chain_put(ep + EP_FIRST, e, EE_ALL)
@@ -324,8 +367,13 @@ proc epoll_watch(e) {
 
 # Something has happened to `object`: whoever watches it, and wants one of the bits `news`,
 # may be ready. Of the entries that are EPOLL_ALONE no more are told than it takes to wake
-# somebody.
+# somebody. A list in several others is told once.
 proc epoll_tell(object, news) {
+    epoll_walk += 1
+    return epoll_pass_on(object, news)
+}
+
+proc epoll_pass_on(object, news) {
     alloc w := __peek64(epoll_chain(object))
     alloc enough := 0
     loop w != 0 {
@@ -336,7 +384,10 @@ proc epoll_tell(object, news) {
             alloc ep := __peek64(e + EE_EP)
             if __peek64(e + EE_QUEUE + 8) == 0 { queue_join(ep + EP_QUEUE, e, EE_QUEUE) }
             if sched_wake_one(ep) != 0 and alone { enough := 1 }
-            if __peek64(ep + EP_INSIDE) != 0 { epoll_tell(ep, POLL_IN) }
+            if __peek64(ep + EP_INSIDE) != 0 and __peek64(ep + EP_WALK) != epoll_walk {
+                __poke64(ep + EP_WALK, epoll_walk)
+                epoll_pass_on(ep, POLL_IN)
+            }
         }
         w := __peek64(w + WA_NEXT)
     }

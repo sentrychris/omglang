@@ -923,6 +923,20 @@ present): a `finally` block always executes on normal exit, after
 `except`, before re-raising an uncaught error (preserving its exact
 error kind), and on `return`, `break`, or `continue`.
 
+`defer` does the same without a level more, for what has to be closed when the
+block ends:
+
+```omg
+;;;omg
+
+proc first_line(path) {
+    alloc f := file_open(path, "r")
+    defer file_close(f)         # whether it returns or fails
+    alloc all := file_read(f)
+    return all[:str_find(all, "\n")]
+}
+```
+
 You can raise your own errors with `panic`:
 
 ```omg
@@ -1309,10 +1323,10 @@ The [`vscode/`](vscode/) directory holds a VS Code extension:
   for your own procs and variables (it shows the comment above them),
 - **completion** and **signature help**, including the members of imported
   modules and dicts,
-- **errors as you type**, worded as `omg` words them: the language server
-  runs a port of the compiler's lexer and parser, plus checks for what the
+- **errors as you type**, worded as `omg` words them, plus what the
   compiler leaves to run time (wrong argument counts, undefined names,
-  assignment without `alloc`, broken imports),
+  assignment without `alloc`, broken imports, values that cannot work),
+- **a debugger**: F9 for a breakpoint, F5 to start,
 - go to definition, find references and rename across files, an outline,
   and a formatter for indentation,
 - syntax and semantic highlighting, two colour themes (OMG Dark and OMG
@@ -1331,19 +1345,15 @@ code --install-extension omg-language-support.vsix --force
 ```
 
 It needs nothing else installed: the language server is part of the
-extension. Only the run and build commands need the `omg` binary, which
-they find in `bin/` or on your `PATH`.
-
-Its tests (`npm test` in `vscode/`) compare the language server with the
-compiler: the builtin list, the syntax errors, and every example shown
-in a hover. See [`vscode/README.md`](vscode/README.md).
+extension, the one below, compiled to JavaScript. Only running, building and
+debugging need the `omg` binary, which they find in `bin/` or on your
+`PATH`. See [`vscode/README.md`](vscode/README.md).
 
 ### Other editors
 
-[`tools/lsp`](tools/lsp/README.md) is a language server written in OMG, for
+[`tools/lsp`](tools/lsp/README.md) is the language server, written in OMG, for
 every editor that knows the Language Server Protocol (Neovim, Emacs, Vim, Helix
-and others). It can do what the extension's server can, and also shows what
-`omg --check` finds:
+and others). The README there says what to write into their settings:
 
 ```sh
 bin/omg --build tools/lsp/lsp.omg omg-lsp
@@ -1353,8 +1363,9 @@ bin/omg --build tools/lsp/lsp.omg omg-lsp
 
 [`tools/debugger`](tools/debugger/README.md) goes through a program line by line: breakpoints,
 steps, variables and expressions, and it stops where an error is raised. On Linux and OMG OS on
-x86-64 the program runs as machine code, on Windows, macOS and ARM in the bytecode interpreter. It
-is a command, and with `--dap` the debugger of an editor:
+x86-64 the program runs as machine code, on Windows, macOS and ARM in the bytecode interpreter.
+VS Code uses it through the extension. It is a command, and with `--dap` the debugger of any
+editor:
 
 ```sh
 bin/omg --build tools/debugger/debug.omg omg-debug
@@ -1420,7 +1431,7 @@ omglang/
 │   └── apps/            the applications
 ├── web/             two pages that forward old playground links to the site
 ├── docs/            the manual: quickstart, language tour, architecture, extending, Windows
-└── vscode/          VS Code extension (highlighting, themes, language server)
+└── vscode/          VS Code extension (highlighting, themes, what starts the server and the debugger)
 ```
 
 Some interesting starting points:
@@ -1474,7 +1485,7 @@ Some interesting starting points:
   a paged on-disk format, a recursive-descent SQL parser, and a SQLite-style
   REPL. See [`tools/db/README.md`](tools/db/README.md).
 - [`tools/video/`](tools/video/): a **video player** written in OMG: an MP4
-  reader, an H.264 decoder that matches ffmpeg bit for bit, an AAC
+  reader, decoders for H.264, MPEG-2, VP8, VP9 and AV1, an AAC
   decoder for the sound, a window opened by speaking X11 (Linux) or
   calling user32 (Windows) directly, and sound sent to PulseAudio or
   PipeWire (Linux) or winmm (Windows) the same way, with no library in
@@ -1496,9 +1507,10 @@ Some interesting starting points:
 - [`tools/desktop/`](tools/desktop/): the **desktop** of OMG OS: a window
   server, a shell with a bar, a launcher and messages, a sound server. It
   also runs in a window on Linux. The [applications](tools/apps/README.md)
-  are an editor, one for projects in OMG with a debugger and git, a terminal, a file manager, a system monitor, a picture
-  viewer, a calculator, one that shows what takes room on a disk, and the
-  settings. See
+  are an editor, one for projects in OMG with a debugger and git, a word
+  processor, a spreadsheet, a terminal, a file manager, a system monitor,
+  a picture viewer, a calculator, one that shows what takes room on a disk,
+  and the settings. See
   [`tools/desktop/README.md`](tools/desktop/README.md).
 - [`tools/doom/`](tools/doom/): **OMG-DOOM: Neon Citadel** — a pure-OMG
   3D textured raycaster FPS engine with OOP enemies, multi-floor levels,
@@ -1587,9 +1599,12 @@ compares what is in `bin/` with its source on your computer.
 
 [MIT](LICENSE), for all that was written for OMG. What comes from others is not under that
 licence, but under its own, which lies beside it: the fonts, words of some languages, test
-data, and [the files of MediaTek and Intel for Wi-Fi chips](tools/wifi/firmware/README.md)
+data, [the files of MediaTek and Intel for Wi-Fi chips](tools/wifi/firmware/README.md)
 ([MediaTek's licence](tools/wifi/firmware/mt7601u-LICENSE.txt),
-[Intel's](tools/wifi/firmware/iwlwifi-LICENSE.txt)).
+[Intel's](tools/wifi/firmware/iwlwifi-LICENSE.txt)), [Intel's file for Bluetooth](tools/bluetooth/firmware/README.md)
+([its licence](tools/bluetooth/firmware/ibt-LICENSE.txt)), and
+[the networks that read scans](tools/ocr/models/README.md), which come from Tesseract
+([Apache License 2.0](tools/ocr/models/LICENSE.txt)).
 
 The AV1 decoder was written for OMG, but the MIT licence says nothing about the patents of
 those who made AV1. They let everybody use them under

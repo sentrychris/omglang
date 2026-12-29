@@ -1,4 +1,4 @@
-<!-- Translated from English page d597b93e. -->
+<!-- Translated from English page 04d210e5. -->
 
 # 文档
 
@@ -41,6 +41,14 @@
 
 旁边有所有批注的列表。保存文档时，批注会保留在文档中，因此其他人也能看到。
 
+## 扫描的页面
+
+扫描的页面是一张图片。您翻到这一页后，窗口很快就会识别其中的文字。之后您可以选择并复制它们，屏幕阅读器也会读出来。搜索时会识别所有页面，每页需要一两秒。
+
+“页面”菜单里的“使扫描的页面可以搜索”把这些文字写入文档中看不见的地方，让其他程序也能找到它们。保存文档即可保留。
+
+能识别印刷的文字，不能识别手写的文字。质量差的复印件会有错误：请把姓名和数字与图片核对。
+
 ## 页面
 
 `F9`显示所有页面的小图，“页面”菜单里有可以对它们做的事。单击选择一页，按住`Ctrl`或`Shift`选择多页，然后旋转、移动或删除它们。您也可以用鼠标把它们拖到别的位置，或按`Alt+Up`、`Alt+Down`和`Delete`。`Ctrl+Z`可以撤销。
@@ -71,4 +79,4 @@
 
 它不能更改页面上的内容。卡片上的密钥不能用于签名。
 
-在终端中，[pdftotext](../commands/pdftotext.md)写出文档的文字，[pdfinfo](../commands/pdfinfo.md)说明关于它的信息，[pdftoppm](../commands/pdftoppm.md)把页面变成图片。[pdfunite](../commands/pdfunite.md)合并文档，[pdfseparate](../commands/pdfseparate.md)把一个文档拆成单页。
+在终端中，[pdftotext](../commands/pdftotext.md)写出文档的文字，[pdfinfo](../commands/pdfinfo.md)说明关于它的信息，[pdftoppm](../commands/pdftoppm.md)把页面变成图片。[pdfunite](../commands/pdfunite.md)合并文档，[pdfseparate](../commands/pdfseparate.md)把一个文档拆成单页。[ocr](../commands/ocr.md)识别扫描的页面。

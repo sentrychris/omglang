@@ -1,0 +1,791 @@
+;;;omg
+
+# tools/video/ts.omg
+#
+# Reads the files of television and camcorders: MPEG transport streams (.ts, .mts,
+# .m2ts), as they come from an aerial, a camera's card or a Blu-ray disc.
+#
+#     import "ts.omg" as ts
+#     alloc f := ts.open(src)          # a source of tools/audio/source.omg; false: it is something else
+#
+# and then as film.omg says it, which is where most programs should go.
+#
+# Such a file is made to be joined at any moment, and to be sent where some of it gets
+# lost. It is a row of pieces of 188 bytes (192 with a clock in front of each, 204 with
+# numbers to repair them), each with a number that says to what it belongs. Tables that
+# come again and again say what those numbers are. There is no front that knows how
+# long the film is, no list of the places where pictures begin, and nothing says how
+# large a picture is. So this is looked for:
+#
+#   - how long it is: by the last time in the file;
+#   - a moment: by halving the file again and again, and from there back to a picture
+#     that needs no other;
+#   - where the clock jumps, because somebody has joined two recordings: by looking at
+#     some places in the file, and by halving between two that do not fit.
+#
+# Times in the file are 33 bits with 90,000 in a second, so they begin anew after 26
+# hours, which can happen in any recording.
+#
+# With several programs in a file only the first that has pictures is read.
+
+import "std/list" as lists
+import "streams.omg" as streams
+
+alloc MASK := (1 << 33) - 1
+alloc SECOND := 90000
+alloc MANY := 1024                      # so many pieces are read at once
+alloc PROBE := 12 << 20                 # bytes in which everything has to be said once
+alloc PLACES := 16                      # so many times is looked for jumps of the clock
+alloc MOST_JUMPS := 500
+
+# From a time to a later one, less than nothing if it is an earlier one.
+proc between(a, b) {
+    alloc d := b - a & MASK
+    return d >= 1 << 32 ? d - (1 << 33) : d
+}
+
+alloc SUMS := []
+# The sum over a table, which is 0 if nothing in it is wrong.
+proc sum_of(b) {
+    if length(SUMS) == 0 {
+        for i in 0..256 {
+            alloc v := i << 24
+            for k in 0..8 { v := v & 0x80000000 == 0 ? v << 1 : (v << 1 ^ 0x104C11DB7) }
+            append(SUMS, v)
+        }
+    }
+    alloc sum := 0xFFFFFFFF
+    for c in b { sum := (sum << 8 & 0xFFFFFFFF) ^ SUMS[sum >> 24 ^ c] }
+    return sum
+}
+
+# [how large a piece is, where the first begins], or false.
+proc shape(b) {
+    for size in [188, 192, 204] {
+        for from in 0..size {
+            alloc many := 0
+            alloc p := from
+            loop p < length(b) and b[p] == 0x47 {
+                many += 1
+                p += size
+            }
+            if many >= 8 or many >= 2 and p >= length(b) { return [size, from] }
+        }
+    }
+    return false
+}
+
+# --- what is in it ----------------------------------------------------------------------------
+
+# The kinds that have a number of their own: [kind, format, how streams.omg reads it].
+alloc TYPES := {
+    "1": ["video", "mpeg1", "mpeg2"], "2": ["video", "mpeg2", "mpeg2"], "16": ["video", "mpeg4", ""], "27": ["video", "h264", "h264"],
+    "36": ["video", "hevc", ""], "51": ["video", "H.266", ""], "66": ["video", "AVS", ""], "234": ["video", "VC-1", ""],
+    "3": ["sound", "mp2", "mpeg"], "4": ["sound", "mp2", "mpeg"], "15": ["sound", "aac", "aac"], "17": ["sound", "aac", "latm"],
+    "129": ["sound", "ac3", "ac3"], "135": ["sound", "eac3", "ac3"], "138": ["sound", "dts", ""]
+}
+# Blu-ray discs and camcorders have others.
+alloc DISC := {
+    "128": ["sound", "pcm", "pcm"], "130": ["sound", "dts", ""], "131": ["sound", "ac3", "ac3"], "132": ["sound", "eac3", "ac3"],
+    "133": ["sound", "dts", ""], "134": ["sound", "dts", ""], "161": ["sound", "eac3", "ac3"], "162": ["sound", "dts", ""], "144": ["words", "pgs", "pgs"]
+}
+# And those of television in Europe say it beside the number.
+alloc TAGS := {
+    "106": ["sound", "ac3", "ac3"], "122": ["sound", "eac3", "ac3"], "123": ["sound", "dts", ""], "124": ["sound", "aac", "aac"],
+    "89": ["words", "dvbsub", "dvbsub"]
+}
+alloc NAMES := {"AC-3": ["sound", "ac3", "ac3"], "EAC3": ["sound", "eac3", "ac3"], "HEVC": ["video", "hevc", ""], "DTS1": ["sound", "dts", ""], "DTS2": ["sound", "dts", ""], "DTS3": ["sound", "dts", ""]}
+
+# What stands beside something in a table, as [number, bytes].
+proc notes(b, p, end) {
+    alloc out := []
+    loop p + 2 <= end {
+        alloc to := p + 2 + b[p + 1]
+        if to > end { break }
+        append(out, [b[p], b[p + 2:to]])
+        p := to
+    }
+    return out
+}
+proc name_in(list) {
+    for n in list { if n[0] == 5 and length(n[1]) >= 4 { return bytes_to_string(n[1][0:4]) } }
+    return ""
+}
+
+# One row of a program, as its table says it: a dict, or false if it is nothing for us.
+proc entry(number, pid, list, disc) {
+    alloc known := false
+    alloc type := f"{number}"
+    alloc name := name_in(list)
+    if disc and has_key(DISC, type) { known := DISC[type] } elif has_key(TYPES, type) { known := TYPES[type] } elif number == 6 {
+        if has_key(NAMES, name) { known := NAMES[name] } else {
+            alloc more := false
+            for n in list {
+                if known == false and has_key(TAGS, f"{n[0]}") { known := TAGS[f"{n[0]}"] }
+                if n[0] != 10 { more := true }
+            }
+            # nothing is said: perhaps it is sound, which is seen at its first bytes
+            if known == false and not more { known := ["guess", "", ""] }
+        }
+    }
+    if known == false { return false }
+    alloc out := {pid: pid, kind: known[0], format: known[1], reader: known[2], codec: name != "" ? name : f"type {number}", language: "", config: to_bytes([]), chosen: true, forced: false, name: "", core: disc and number == 131}
+    for n in list {
+        alloc d := n[1]
+        if n[0] == 10 and length(d) >= 4 {
+            out.language := letters(d)
+            # for people who hear or see badly
+            if d[3] == 2 or d[3] == 3 { out.chosen := false }
+        } elif n[0] == 0x59 and length(d) >= 8 {
+            out.language := letters(d)
+            out.config := d[4:8] + d[3:4]
+        }
+    }
+    return out
+}
+proc letters(b) {
+    alloc out := ""
+    for c in b[0:3] {
+        c := c | 32
+        if c < 97 or c > 122 { return "" }
+        out := out + bytes_to_string(to_bytes([c]))
+    }
+    return out == "und" ? "" : out
+}
+
+# --- the rows ------------------------------------------------------------------------------------
+
+# Puts the pieces of one row together: they are parts of parcels, each of which has a
+# front with the time, and most often one picture or a few frames of sound.
+class Parcels {
+    proc init(about) {
+        self.about := about
+        self.pid := about.pid
+        self.stream := streams.of(about.reader == "" ? about.format : about.reader)
+        self.room := bytes_repeat(0, 1 << 16)
+        self.track := 0
+        self.wanted := true
+        self.first := none             # its first time
+        self.pieces := 0
+        self.holes := 0
+        self.forget()
+    }
+    proc forget() {
+        self.n := 0
+        self.open := false
+        self.need := 0                 # its bytes, -1: nobody says it, 0: not known yet
+        self.place := 0
+        self.count := -1               # the number of the last piece
+        self.before := none            # what was in it
+        self.last := none              # the last time, in microseconds of the film
+        self.stream.forget()
+        return none
+    }
+    # Some tables say the wrong kind of sound. Its first two bytes know better.
+    proc look(a, b) {
+        alloc kind := a == 0x0B and b == 0x77 ? "ac3" : a == 0x56 and b & 0xE0 == 0xE0 ? "latm" : a == 0xFF and b & 0xF6 == 0xF0 ? "aac" : a == 0xFF and b & 0xE0 == 0xE0 ? "mpeg" : ""
+        alloc now := self.about
+        if kind != "" and (now.kind == "guess" or now.kind == "sound" and now.reader != "" and now.reader != "pcm" and now.reader != kind) {
+            now.kind := "sound"
+            now.reader := kind
+            self.stream := streams.of(kind)
+        }
+        return none
+    }
+}
+
+# --- the file ----------------------------------------------------------------------------------------
+
+class File {
+    alloc title := ""
+    alloc length := 0
+    alloc chapters := []
+
+    proc init(src, step, zero) {
+        self.src := src
+        self.step := step
+        self.zero := zero
+        self.tracks := []
+        self.rows := []                # Parcels, of all programs until one is chosen
+        self.tables := {}              # by the number of their row: {b, n, last}
+        self.programs := {}            # by the number of the row with their table: its number
+        self.program := -1             # the one that is read
+        self.what := list_repeat(0, 8192)      # 0 nothing, 1 the table of programs, 2 of a program, from 3 on `rows`
+        self.what[0] := 1
+        self.parts := [[0, 0, 0]]      # where the clock jumps: from which place on, a time there, and when that is
+        self.part := 0
+        self.reference := none         # the row whose times say where in the film we are
+        self.hidden := 0               # pieces that only somebody with a key can read
+        self.queue := []
+        self.head := 0
+        self.start(0)
+    }
+
+    # Go on at this byte.
+    proc start(at) {
+        self.at := at < self.zero ? self.zero : self.zero + (at - self.zero) // self.step * self.step
+        self.over := false
+        self.queue := []
+        self.head := 0
+        for r in self.rows { r.forget() }
+        for key in dict_keys(self.tables) { self.tables[key].n := 0 }
+        self.part := 0
+        return none
+    }
+
+    # --- tables ---
+
+    # A piece of a table. When it is whole and not the same as before, it is read.
+    proc table(pid, b, p, end, first) {
+        alloc key := f"{pid}"
+        if not has_key(self.tables, key) { self.tables[key] := {b: bytes_repeat(0, 0), n: 0, last: none} }
+        alloc t := self.tables[key]
+        if first {
+            p += 1 + b[p]
+            if p >= end { return none }
+            t.b := b[p:end]
+            t.n := 1
+        } elif t.n == 1 { t.b := t.b + b[p:end] } else { return none }
+        loop length(t.b) >= 3 and t.b[0] != 0xFF {
+            alloc size := 3 + ((t.b[1] & 15) << 8 | t.b[2])
+            if length(t.b) < size { return none }
+            alloc s := t.b[0:size]
+            t.b := t.b[size:]
+            if size < 12 or s == t.last or sum_of(s) != 0 { continue }
+            # only what is true now
+            if s[5] & 1 == 0 { continue }
+            if pid == 0 and s[0] == 0 { self.read_programs(s) } elif s[0] == 2 { self.read_program(pid, s) } else { continue }
+            t.last := s
+        }
+        t.n := 0
+        return none
+    }
+
+    proc read_programs(s) {
+        alloc found := {}
+        alloc p := 8
+        loop p + 8 <= length(s) {
+            alloc number := s[p] << 8 | s[p + 1]
+            alloc pid := (s[p + 2] & 31) << 8 | s[p + 3]
+            if number != 0 and self.what[pid] < 3 { found[f"{pid}"] := number }
+            p += 4
+        }
+        if self.program >= 0 {
+            # the one that was chosen, or if there is only another one: that
+            alloc same := [k for k in dict_keys(found) if found[k] == self.program]
+            if length(same) == 0 and length(dict_keys(found)) == 1 {
+                same := dict_keys(found)
+                self.program := found[same[0]]
+            }
+            if length(same) == 0 { return none }
+            found := {}
+            found[same[0]] := self.program
+        }
+        for i in 0..8192 { if self.what[i] == 2 { self.what[i] := 0 } }
+        self.programs := found
+        for k in dict_keys(found) { self.what[int(k)] := 2 }
+        return none
+    }
+
+    proc read_program(pid, s) {
+        alloc number := s[3] << 8 | s[4]
+        if not has_key(self.programs, f"{pid}") or self.programs[f"{pid}"] != number { return none }
+        alloc end := length(s) - 4
+        alloc p := 12 + ((s[10] & 15) << 8 | s[11])
+        if p > end { return none }
+        alloc disc := self.step == 192 or name_in(notes(s, 12, p)) == "HDMV"
+        alloc found := []
+        loop p + 5 <= end {
+            alloc to := p + 5 + ((s[p + 3] & 15) << 8 | s[p + 4])
+            if to > end { break }
+            alloc e := entry(s[p], (s[p + 1] & 31) << 8 | s[p + 2], notes(s, p + 5, to), disc)
+            if e != false and self.what[e.pid] != 1 and self.what[e.pid] != 2 { append(found, e) }
+            p := to
+        }
+        alloc ours := [r for r in self.rows if r.about.program == number]
+        if self.program >= 0 or length(ours) > 0 { return self.moved(found, ours) }
+        for e in found {
+            if self.what[e.pid] != 0 or length(self.rows) > 200 { continue }
+            e.program := number
+            append(self.rows, Parcels(e))
+            self.what[e.pid] := 2 + length(self.rows)
+        }
+        return none
+    }
+
+    # The table of the program has changed: a row may have another number now.
+    proc moved(found, rows) {
+        alloc here := [e.pid for e in found]
+        alloc ours := [r.pid for r in rows]
+        for i, r in self.rows {
+            if r.pid in here or not r.pid in ours { continue }
+            for e in found {
+                if e.pid in ours or e.kind != r.about.kind or e.reader != r.about.reader or e.language != r.about.language { continue }
+                if self.what[r.pid] == 3 + i { self.what[r.pid] := 0 }
+                r.forget()
+                r.pid := e.pid
+                self.what[e.pid] := 3 + i
+                append(ours, e.pid)
+                break
+            }
+        }
+        return none
+    }
+
+    # --- pieces ---
+
+    # Reads on. False at the end of the file.
+    proc pump(many) {
+        alloc b := self.src.bytes(self.at, self.step * many)
+        alloc n := length(b)
+        alloc step := int(self.step)
+        alloc what := self.what
+        alloc p := 0
+        loop p + 188 <= n {
+            if b[p] != 0x47 {
+                p := after(b, p + 1, n, step)
+                continue
+            }
+            alloc h := b[p + 1]
+            alloc pid := (h & 31) << 8 | b[p + 2]
+            alloc w := what[pid]
+            # one with a mark of its own, but none at its end, has lost bytes or got some
+            if w > 0 and h & 0x80 == 0 and (p + step >= n or b[p + step] == 0x47 or p + 2 * step >= n or b[p + 2 * step] == 0x47) { self.piece(b, p, w, pid) }
+            p += step
+        }
+        if p == 0 or n < self.step * many {
+            for r in self.rows {
+                self.parcel(r)
+                r.stream.finish()
+                self.collect(r)
+            }
+            self.over := true
+            return false
+        }
+        self.at += p
+        return true
+    }
+
+    proc piece(b, p, w, pid) {
+        alloc first := b[p + 1] & 0x40 != 0
+        alloc c := b[p + 3]
+        alloc q := p + 4
+        alloc end := p + 188
+        alloc jump := false
+        if c & 0x20 != 0 {
+            jump := b[q] > 0 and b[q + 1] & 0x80 != 0
+            q += 1 + b[q]
+        }
+        if c & 0x10 == 0 or q >= end { return none }
+        if c & 0xC0 != 0 {
+            self.hidden += 1
+            return none
+        }
+        if w < 3 { return self.table(pid, b, q, end, first) }
+        alloc r := self.rows[w - 3]
+        r.pieces += 1
+        c := c & 15
+        alloc last := r.count
+        r.count := c
+        if last >= 0 and c != (last + 1 & 15) and not jump and (r.holes < 8 or r.holes * 8 < r.pieces) {
+            # one that is sent twice is no mistake
+            if c == last and r.before == b[p + 1:p + 48] { return none }
+            r.holes += 1
+            self.parcel(r)
+            r.stream.hole(first)
+        }
+        r.before := b[p + 1:p + 48]
+        if first {
+            self.parcel(r)
+            r.open := true
+            r.place := self.at + p
+        }
+        if not r.open { return none }
+        # of a row that nobody wants only the times are read
+        if not r.wanted and r.n >= 64 { return none }
+        alloc count := end - q
+        if r.n + count > length(r.room) {
+            alloc more := bytes_repeat(0, 2 * length(r.room))
+            bytes_copy(r.room, 0, more, 0, r.n)
+            r.room := more
+        }
+        bytes_copy(b, q, r.room, r.n, count)
+        r.n += count
+        if r.need == 0 and r.n >= 6 {
+            alloc size := r.room[4] << 8 | r.room[5]
+            r.need := size == 0 ? -1 : 6 + size
+            if r.room[0] != 0 or r.room[1] != 0 or r.room[2] != 1 {
+                r.open := false
+                r.n := 0
+            }
+        }
+        if r.need > 0 and r.n >= r.need or r.n > streams.MOST { self.parcel(r) }
+        return none
+    }
+
+    # A parcel has ended.
+    proc parcel(r) {
+        alloc b := r.room
+        alloc n := r.need > 0 and r.need < r.n ? r.need : r.n
+        alloc whole := r.open and n >= 9
+        r.n := 0
+        r.need := 0
+        r.open := false
+        if not whole { return none }
+        # rows without a front of their own: to fill the room, or for others
+        if b[3] < 0xBD or b[3] == 0xBE or b[3] == 0xBF { return none }
+        alloc from := 9 + b[8]
+        if from > n { return none }
+        alloc [at, order] := stamps(b, from)
+        if r.about.core and sub_row(b, from) != 0x76 { return none }
+        alloc t := none
+        if at != none {
+            if r.first == none { r.first := at }
+            t := self.when(r, order, r.place)
+            at := t + between(order, at) * 100 // 9
+        }
+        if r.wanted {
+            if r.stream.info == none and from + 2 <= n { r.look(b[from], b[from + 1]) }
+            r.stream.take(b, from, n, at, t, r.place)
+            self.collect(r)
+        }
+        return none
+    }
+
+    proc collect(r) {
+        for p in r.stream.taken() {
+            if r.track > 0 and r.wanted { append(self.queue, {track: r.track, at: p.at, long: p.long, key: p.key, data: p.data, skip: 0, place: p.place, fresh: p.fresh}) }
+        }
+        return none
+    }
+
+    # --- the clock ---
+
+    proc in_part(k, t) {
+        alloc d := t - self.parts[k][1] & MASK
+        if d >= MASK - (1 << 31) { d -= MASK + 1 }
+        return self.parts[k][2] + d * 100 // 9
+    }
+
+    # When that is, in microseconds of the film.
+    proc when(r, t, place) {
+        alloc k := self.part
+        loop k + 1 < length(self.parts) and self.parts[k + 1][0] <= place { k += 1 }
+        self.part := k
+        alloc us := self.in_part(k, t)
+        if r.last != none and (us < r.last - 1000000 or us > r.last + 10000000) {
+            # around a jump the rows do not change at the same place
+            for other in [k - 1, k + 1] {
+                if other < 0 or other >= length(self.parts) { continue }
+                alloc v := self.in_part(other, t)
+                if v >= r.last - 1000000 and v <= r.last + 10000000 { return v }
+            }
+            if r == self.reference and length(self.parts) < MOST_JUMPS {
+                # nobody has seen this one before
+                alloc at := r.last + r.stream.long
+                alloc more := at - us
+                for j in k + 1..length(self.parts) { self.parts[j][2] += more }
+                self.parts := self.parts[0:k + 1] + [[place, t, at]] + self.parts[k + 1:]
+                self.length += more // 1000
+                self.part := k + 1
+                us := at
+            }
+        }
+        if r.about.kind != "words" { r.last := us }
+        return us
+    }
+
+    # The times of a row between two places, [place, time] each, only the first with `one`.
+    proc times(r, from, to, one) {
+        alloc out := []
+        alloc at := from <= self.zero ? self.zero : self.zero + (from - self.zero) // self.step * self.step
+        alloc step := int(self.step)
+        loop at < to {
+            alloc b := self.src.bytes(at, step * 256)
+            alloc n := length(b)
+            alloc p := 0
+            loop p + 188 <= n {
+                if b[p] != 0x47 {
+                    p := after(b, p + 1, n, step)
+                    continue
+                }
+                alloc h := b[p + 1]
+                alloc pid := (h & 31) << 8 | b[p + 2]
+                if self.what[pid] == 1 or self.what[pid] == 2 { self.piece(b, p, self.what[pid], pid) } elif pid == r.pid and h & 0xC0 == 0x40 and b[p + 3] & 0xD0 == 0x10 {
+                    alloc q := p + 4 + (b[p + 3] & 0x20 != 0 ? 1 + b[p + 4] : 0)
+                    if q + 9 <= p + 188 and b[q] == 0 and b[q + 1] == 0 and b[q + 2] == 1 and q + 9 + b[q + 8] <= p + 188 {
+                        alloc t := stamps(b[q:p + 188], 9 + b[q + 8])[1]
+                        if t != none {
+                            if at + p >= to { return out }
+                            append(out, [at + p, t])
+                            if one { return out }
+                        }
+                    }
+                }
+                p += step
+            }
+            if p == 0 or n < step * 256 { break }
+            at += p
+        }
+        return out
+    }
+    proc near(r, from, to) {
+        alloc found := self.times(r, from, to, true)
+        return length(found) > 0 ? found[0] : none
+    }
+
+    # How long the film is, and where its clock jumps.
+    proc survey() {
+        alloc r := self.reference
+        alloc size := self.src.size
+        alloc marks := []
+        alloc first := self.near(r, 0, size)
+        if first == none { return none }
+        alloc jumps := []
+        if size < 4 << 20 {
+            marks := [first]
+            self.jumps(first, [size, 0], 0, jumps)
+        } else {
+            marks := [first]
+            for i in 1..PLACES {
+                alloc m := self.near(r, size // PLACES * i, size // PLACES * (i + 1))
+                if m != none and m[0] > marks[length(marks) - 1][0] { append(marks, m) }
+            }
+        }
+        # the last time
+        alloc end := none
+        alloc back := 1 << 20
+        loop end == none {
+            alloc all := self.times(r, size > back ? size - back : 0, size, false)
+            if length(all) > 0 { end := all[length(all) - 1] }
+            if back >= size { break }
+            back := back * 4
+        }
+        if size >= 4 << 20 and end != none and end[0] > marks[length(marks) - 1][0] {
+            append(marks, end)
+            # what is usual here
+            alloc paces := []
+            for i in 1..length(marks) {
+                alloc d := between(marks[i - 1][1], marks[i][1])
+                if d > 0 { append(paces, d / (marks[i][0] - marks[i - 1][0])) }
+            }
+            alloc pace := length(paces) == 0 ? 0.0 : lists.sort(paces)[length(paces) // 2]
+            for i in 1..length(marks) { self.jumps(marks[i - 1], marks[i], pace, jumps) }
+        }
+        for j in jumps {
+            alloc at := self.in_part(length(self.parts) - 1, j[2]) + r.stream.long
+            append(self.parts, [j[0], j[1], at])
+        }
+        if end != none { self.length := (self.in_part(length(self.parts) - 1, end[1]) + r.stream.long) // 1000 }
+        return none
+    }
+
+    # Finds jumps between two places: [place, the time there, the time before].
+    proc jumps(from, to, pace, out) {
+        alloc wide := to[0] - from[0]
+        if length(out) >= MOST_JUMPS or wide <= 0 { return none }
+        alloc small := wide <= 1 << 20 or pace == 0
+        if not small {
+            alloc d := between(from[1], to[1])
+            if d >= 0 and d < 10 * SECOND + 4 * pace * wide { return none }
+            alloc middle := self.near(self.reference, from[0] + wide // 2, to[0])
+            if middle != none and middle[0] > from[0] and middle[0] < to[0] {
+                self.jumps(from, middle, pace, out)
+                return self.jumps(middle, to, pace, out)
+            }
+            if wide > 1 << 25 { return none }
+        }
+        alloc before := from
+        alloc all := self.times(self.reference, from[0] + self.step, to[0] + self.step, false)
+        for t in all {
+            alloc d := between(before[1], t[1])
+            if (d < -SECOND or d > 10 * SECOND) and length(out) < MOST_JUMPS { append(out, [t[0], t[1], before[1]]) }
+            before := t
+        }
+        return none
+    }
+
+    # --- what film.omg asks for ---
+
+    # Looks at the front of the file: what is in it, and when it begins.
+    proc begin() {
+        self.start(0)
+        alloc most := self.zero + PROBE
+        loop self.at < most and self.pump(MANY) {
+            if length(self.rows) == 0 { continue }
+            alloc all := true
+            for r in self.rows {
+                if r.about.kind == "guess" ? r.first == none and self.at < 1 << 21 : r.about.kind != "words" and r.stream.info == none and r.about.reader != "" { all := false }
+            }
+            if all { break }
+        }
+        alloc chosen := none
+        for kind in ["video", "sound", "words"] {
+            for r in self.rows {
+                if chosen == none and r.about.kind == kind and (r.stream.info != none or r.first != none and (r.about.reader == "" or kind == "words")) { chosen := r.about.program }
+            }
+        }
+        if chosen == none {
+            if self.hidden > 0 { raise("film: it is encrypted") }
+            return false
+        }
+        self.program := chosen
+        alloc rows := []
+        for kind in ["video", "sound", "words"] {
+            for r in self.rows {
+                if r.about.program != chosen or r.about.kind != kind { continue }
+                if kind != "words" and r.first == none { continue }
+                # nothing of it could be read, so nobody could play it
+                if kind == "sound" and r.stream.info == none { continue }
+                append(rows, r)
+            }
+        }
+        for i in 0..8192 { if self.what[i] > 2 { self.what[i] := 0 } }
+        for key in dict_keys(self.programs) { if self.programs[key] != chosen { self.what[int(key)] := 0 } }
+        self.rows := rows
+        for i, r in rows {
+            self.what[r.pid] := 3 + i
+            r.track := i + 1
+            alloc t := {**r.about, id: i + 1}
+            alloc s := r.stream.info
+            if s != none {
+                # those of subtitles have their own, and what is in a row is more certain than what the table says
+                for name in dict_keys(s) { if name != "config" or length(s.config) > 0 { t[name] := s[name] } }
+            }
+            append(self.tracks, t)
+        }
+        self.reference := rows[0]
+        # The film begins with the first picture that can be seen. What is heard before that
+        # is before the film.
+        self.parts := [[0, rows[0].first, 0]]
+        if rows[0].about.kind == "video" and rows[0].about.reader != "" {
+            self.want([1])
+            self.start(0)
+            loop length(self.queue) == 0 and self.at < most and self.pump(256) { }
+            alloc wait := length(self.queue) > 0 ? self.queue[0].at : 0
+            # a jump that came up meanwhile is found again by the survey
+            self.parts := [[0, rows[0].first + wait * 9 // 100 & MASK, 0]]
+        }
+        self.survey()
+        self.want([])
+        self.start(0)
+        return true
+    }
+
+    proc want(ids) {
+        for r in self.rows { r.wanted := r.track in ids }
+        return none
+    }
+
+    proc next() {
+        loop self.head >= length(self.queue) {
+            if self.over { return false }
+            self.queue := []
+            self.head := 0
+            self.pump(MANY)
+        }
+        alloc p := self.queue[self.head]
+        self.queue[self.head] := none
+        self.head += 1
+        return p
+    }
+
+    proc seek(ms) {
+        alloc us := ms * 1000
+        alloc r := none
+        for kind in ["words", "sound", "video"] { for x in self.rows { if x.wanted and x.about.kind == kind and (r == none or r.about.kind != kind) { r := x } } }
+        if r == none or r.about.kind == "words" { r := self.reference }
+        self.start(0)
+        if us <= 0 { return none }
+        alloc k := 0
+        loop k + 1 < length(self.parts) and self.parts[k + 1][2] <= us { k += 1 }
+        alloc low := self.parts[k][0]
+        # right after a jump of the clock the picture may still be one from before it
+        alloc floor := self.parts[k > 0 ? k - 1 : 0][0]
+        alloc high := k + 1 < length(self.parts) ? self.parts[k + 1][0] : self.src.size
+        loop high - low > 65536 {
+            alloc middle := low + (high - low) // 2
+            alloc m := self.near(r, middle, high)
+            if m == none or self.in_part(k, m[1]) > us { high := middle } else { low := m[0] > low ? m[0] : middle }
+        }
+        # the last one in what is left
+        for t in self.times(r, low, high, false) { if self.in_part(k, t[1]) <= us { low := t[0] } }
+        if r.about.kind == "video" and r.about.reader != "" { low := self.key_before(r, low, floor, us) }
+        self.start(low)
+        return none
+    }
+
+    # Where the last picture is that needs no other and is shown at `us` or before.
+    proc key_before(r, place, floor, us) {
+        alloc wanted := [x.wanted for x in self.rows]
+        for x in self.rows { x.wanted := x == r }
+        r.stream.looking := true
+        alloc best := -1
+        alloc end := place + 1
+        alloc back := 1 << 20
+        try {
+            loop best < 0 and end > floor {
+                alloc from := end - back > floor ? end - back : floor
+                self.start(from)
+                alloc going := true
+                loop going {
+                    going := self.pump(256)
+                    for p in self.queue {
+                        if p.key and p.at <= us and p.place >= from and p.place < end { best := p.place }
+                        if p.place >= end { going := false }
+                    }
+                    self.queue := []
+                    if self.at > end + (4 << 20) { going := false }
+                }
+                end := from
+                back := back * 2
+            }
+        } finally {
+            r.stream.looking := false
+            for i, x in self.rows { x.wanted := wanted[i] }
+        }
+        return best < 0 ? floor : best
+    }
+
+    proc measure() { return self.length }
+    proc close() { return self.src.close() }
+}
+
+# Where the next piece begins behind something that is none.
+proc after(b, p, n, step) {
+    loop p < n {
+        if b[p] == 0x47 and (p + step >= n or b[p + step] == 0x47) and (p + 2 * step >= n or b[p + 2 * step] == 0x47) { return p }
+        p += 1
+    }
+    return n
+}
+
+# When a parcel is shown and when it is decoded, from its front; none where it does not say it.
+proc stamps(b, end) {
+    alloc f := b[7] >> 6
+    if f < 2 or end < 14 { return [none, none] }
+    alloc at := stamp(b, 9)
+    return [at, f == 3 and end >= 19 ? stamp(b, 14) : at]
+}
+proc stamp(b, p) { return (b[p] >> 1 & 7) << 30 | b[p + 1] << 22 | b[p + 2] >> 1 << 15 | b[p + 3] << 7 | b[p + 4] >> 1 }
+
+# On discs two rows of sound can have the same number: which of them is this?
+proc sub_row(b, end) {
+    if b[3] != 0xFD or b[7] & 1 == 0 { return -1 }
+    alloc f := b[7]
+    alloc p := 9 + [0, 0, 5, 10][f >> 6] + (f & 0x20 != 0 ? 6 : 0) + (f & 0x10 != 0 ? 3 : 0) + (f & 8 != 0 ? 1 : 0) + (f & 4 != 0 ? 1 : 0) + (f & 2 != 0 ? 2 : 0)
+    if p >= end { return -1 }
+    f := b[p]
+    p += 1 + (f & 0x80 != 0 ? 16 : 0)
+    if f & 0x40 != 0 and p < end { p += 1 + b[p] }
+    p += (f & 0x20 != 0 ? 2 : 0) + (f & 0x10 != 0 ? 2 : 0)
+    if f & 1 == 0 or p + 1 >= end { return -1 }
+    return b[p + 1] & 0x7F
+}
+
+proc open(src) {
+    alloc s := shape(src.bytes(0, 204 * 40))
+    if s == false { return false }
+    alloc f := File(src, s[0], s[1])
+    return f.begin() ? f : false
+}

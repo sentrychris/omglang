@@ -17,7 +17,9 @@ import "../../tools/folders/lib/smb/ntlm.omg" as ntlm
 import "../../tools/folders/lib/smb/shares.omg" as shares
 import "../../tools/folders/lib/smb/sums.omg" as sums
 import "../../tools/folders/lib/smb/wire.omg" as wire
+import "../../tools/folders/lib/steady.omg" as steady
 import "../../tools/folders/lib/tree.omg" as tree
+import "../../tools/lib/fuse.omg" as fuse
 import "std/json" as json
 
 alloc of_hex := pk.hex_bytes
@@ -238,6 +240,7 @@ proc of_shares() {
     alloc b := enumerated([["photos", 0, "Our photos 语"], ["C$", 0x80000000, "Default share"], ["IPC$", 0x80000003, ""], ["laser", 1, "A printer"],
         ["Größe", 0, none], ["old$", 0, ""], ["../x", 0, ""], ["odd", 0, ""]])
     same("folders that a computer shares", [["photos", "Our photos 语"], ["Größe", ""], ["odd", ""]], [[s.name, s.note] for s in shares.listed(b)])
+    same("a note says nothing to the terminal", ["a?]0;x? smb://nas/other ?[2J"], [s.note for s in shares.listed(enumerated([["photos", 0, "a\x1b]0;x\x07\nsmb://nas/other \u009b[2J"]]))])
     same("no folders", 0, length(shares.listed(enumerated([]))))
     # cut off, and with other numbers in it: an error, or names that can be one
     alloc bad := 0
@@ -321,7 +324,78 @@ proc of_unplugging(dir) {
     check("the directory was used again while umount ran", phone, camera, [2, true, true])
 }
 
+# --- servers that make no sense ------------------------------------------------------------------------
+
+# What the kernel gets as the answer to "what is there with this name?": [error, size, blocks].
+proc looked(dir, about) {
+    make_dir(dir)
+    alloc request := to_bytes([42, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1]) + bytes_repeat(0, 23) + to_bytes([97, 0])
+    alloc h := file_open(dir + "/request", "wb")
+    file_write(h, request)
+    file_close(h)
+    alloc [from, to] := [file_open(dir + "/request", "rb"), file_open(dir + "/answer", "wb")]
+    # as it comes from the other computer: later, and not while the kernel is asking
+    alloc then := none
+    fuse.Kernel(from, to, {trouble: none, look: proc(id, name, t) { then := t }}).take()
+    alloc raised := trouble(proc() { return then(0, about) })
+    file_close(from)
+    file_close(to)
+    h := file_open(dir + "/answer", "rb")
+    alloc b := file_read(h, 1000)
+    file_close(h)
+    if raised != "nothing" or length(b) < 16 { return [raised, length(b)] }
+    return [fuse.u32(b, 4), length(b) < 144 ? none : fuse.u64(b, 64), length(b) < 144 ? none : fuse.u64(b, 72)]
+}
+proc of_odd_files(dir) {
+    alloc a := {id: 2, kind: "file", size: 1025, mode: 0o644, uid: 0, gid: 0, links: 1, atime: 0, mtime: 0, ctime: 0, keep: 1000}
+    same("a file and its room on the disk", [0, 1025, 3], looked(dir, a))
+    same("a file as large as numbers go", [0, 0x7FFFFFFFFFFFFFFF, 1 << 54], looked(dir, {**a, size: 0x7FFFFFFFFFFFFFFF}))
+    same("what cannot be said to the kernel is an error, and no silence", [0xFFFFFFFF - fuse.EIO + 1, none, none], looked(dir, {**a, kind: "nonsense"}))
+    return none
+}
+
+# A server with one file about which it says something that ends the connection, each time.
+proc of_poison() {
+    alloc logins := 0
+    alloc s := steady.Steady(proc(on) {
+        logins += 1
+        alloc asked := []
+        alloc new := true
+        return {
+            files: {about: proc(path, then) { append(asked, [path, then]) }},
+            asks: proc() { return length(asked) > 0 },
+            wants: proc() { return [[], [], 0] },
+            end: proc() { return none },
+            turn: proc(r, w) {
+                if new {
+                    new := false
+                    return on.begun(0)
+                }
+                alloc now := asked
+                asked := []
+                for [path, then] in now {
+                    if path == "poison" { return on.lost("the server's answer makes no sense", true) }
+                    then(0, {kind: "file", size: 1, mtime: 0})
+                }
+                return none
+            }
+        }
+    }, {begun: proc() { return none }, failed: proc(why) { return none }, state: proc(up, why) { return none }})
+    s.turn([], [])
+    alloc got := []
+    s.about("poison", proc(fault, a) { append(got, fault) })
+    for i in 0..5000 { if length(got) == 0 { s.turn([], []) } }
+    same("a question that ends the connection each time is an error at last", [fuse.EIO], got)
+    same("and that takes only some logins", true, logins < 12)
+    s.about("good", proc(fault, a) { append(got, fault) })
+    for i in 0..100 { if length(got) == 1 { s.turn([], []) } }
+    same("the others have their answers after it", [fuse.EIO, 0], got)
+    return none
+}
+
 of_unplugging(args[1])
+of_odd_files(args[1] + "-odd")
+of_poison()
 of_sums()
 of_login()
 of_names()

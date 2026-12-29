@@ -1,0 +1,2012 @@
+# What can somebody do to OMG OS who can only send it packets? This is the kernel's own code
+# for the network as a Linux program: see net_around.omg for what stands in for the rest.
+#
+#     net ROUNDS SEED
+#
+# First one test for each thing that was possible once. Then random packets: right ones of
+# every kind that the kernel knows, to and from sockets that are open, and then cut, longer
+# than they say, changed in one place, again, late, or in pieces that lie over each other.
+# Nothing outside of its memory may be touched, nothing may take long, no memory of the kernel
+# may be in what it sends, every byte of a stream has to be in its place, and in the end all
+# memory has to be back.
+
+alloc US               := 0x0A000002      # 10.0.0.2/24
+alloc GATE             := 0x0A000001
+alloc NAMES            := 0x08080808      # the name server
+alloc FAR              := 0xC6336401      # 198.51.100.1
+
+alloc fr               := 0               # where a frame is made
+alloc outs             := 0               # the last frames that were sent:
+alloc OUTS             := 256             # so many,
+alloc OUT_SIZE         := 2048            # each with its length in front
+alloc out_n            := 0               # all since the start
+alloc saw              := 0               # a proc that looks at each of them, or 0
+alloc meanwhile        := 0               # one that is called while somebody waits, or 0
+
+proc out_at(i) { return outs + (i & (OUTS - 1)) * OUT_SIZE }
+
+proc wire_out(frame, len) {
+    # Memory that was just given out is full of these, so nobody has written there.
+    alloc i := 0
+    alloc row := 0
+    loop i < len {
+        row := __peek8(frame + i) == 0xCC ? row + 1 : 0
+        if row == 6 { die("WRONG: what is sent has memory of the kernel in it") }
+        i += 1
+    }
+    if meanwhile == strangers {
+        if get_be16(frame + 12) == 0x0800 and __peek8(frame + 23) == 6 { stream_goes(frame + 34, get_be16(frame + 16) - 20, 0) }
+        if get_be16(frame + 12) == 0x86DD and __peek8(frame + 20) == 6 { stream_goes(frame + 54, get_be16(frame + 18), 1) }
+    }
+    alloc at := out_at(out_n)
+    __poke64(at, len)
+    __memcpy(at + 8, frame, len)
+    out_n += 1
+    if saw != 0 { __icall2(saw, at + 8, len) }
+    return 1
+}
+
+proc say(text) {
+    put(text)
+    return put_char(10)
+}
+
+proc expect(ok, text) {
+    if ok { return 1 }
+    put("WRONG: ")
+    return die(text)
+}
+
+# --- Sending to the Kernel --------------------------------------------------------------
+
+# A frame arrives. Behind it is nothing.
+proc arrives(frame, len) {
+    alloc p := kmalloc(len)
+    __memcpy(p, frame, len)
+    net_acquire()
+    net_input(p, len)
+    net_release()
+    return kfree(p)
+}
+
+# What sys/netd does all the time.
+proc net_round() {
+    pit_ticks += 1
+    if meanwhile != 0 { __icall0(meanwhile) }
+    net_acquire()
+    lo_poll()
+    if pit_ticks % 10 == 0 {
+        arp_tick()
+        mg_tick(net_cable())
+        nd_tick(net_cable())
+        a4_tick()
+        way_tick()
+        fr_tick()
+    }
+    if pit_ticks % 100 == 0 { sk_reap() }
+    pace_run()
+    tcp_tick()
+    pkr_tick()
+    net_release()
+    return 0
+}
+
+proc rounds(n) {
+    loop n > 0 {
+        net_round()
+        n -= 1
+    }
+    return 0
+}
+
+# The sum of the Internet, one word after the other.
+proc add16(sum, p, n) {
+    loop n > 1 {
+        sum += get_be16(p)
+        p += 2
+        n -= 2
+    }
+    if n == 1 { sum += __peek8(p) << 8 }
+    return sum
+}
+
+proc end16(sum) {
+    loop sum > 0xFFFF { sum := (sum & 0xFFFF) + __lsr(sum, 16) }
+    return sum ^ 0xFFFF
+}
+
+proc ether(type) {
+    __memcpy(fr, net_mac, 6)
+    __poke32(fr + 6, 0x12005452)
+    __poke16(fr + 10, 0x0100)
+    return put_be16(fr + 12, type)
+}
+
+# The header of IPv4 in front of `len` bytes that are at fr + 34 already, and the sum of what
+# they are. Returns how long the frame is.
+proc ip4_make(proto, src, dst, len) {
+    ether(0x0800)
+    alloc h := fr + 14
+    __poke8(h, 0x45)
+    __poke8(h + 1, 0)
+    put_be16(h + 2, 20 + len)
+    put_be16(h + 4, pick(65536))
+    put_be16(h + 6, 0)
+    __poke8(h + 8, proto == 2 ? 1 : 64)
+    __poke8(h + 9, proto)
+    put_be16(h + 10, 0)
+    put_be32(h + 12, src)
+    put_be32(h + 16, dst)
+    put_be16(h + 10, end16(add16(0, h, 20)))
+    sum_set(proto, h + 20, len, add16(proto + len, h + 12, 8))
+    return 34 + len
+}
+
+proc ip6_make(proto, src, dst, len, hops) {
+    ether(0x86DD)
+    alloc h := fr + 14
+    put_be32(h, 0x60000000)
+    put_be16(h + 4, len)
+    __poke8(h + 6, proto)
+    __poke8(h + 7, hops)
+    addr_copy(h + 8, src)
+    addr_copy(h + 24, dst)
+    sum_set(proto == 58 ? 158 : proto, h + 40, len, add16(proto + len, h + 8, 32))
+    return 54 + len
+}
+
+# `sum` is that of the addresses.
+proc sum_set(proto, p, len, sum) {
+    alloc at := -1
+    if proto == 6   { at := 16 }
+    if proto == 17  { at := 6 }
+    if proto == 158 { at := 2 }
+    if proto == 1 or proto == 2 {
+        at := 2
+        sum := 0
+    }
+    if at < 0 or len < at + 2 { return 0 }
+    put_be16(p + at, 0)
+    return put_be16(p + at, end16(add16(sum, p, len)))
+}
+
+proc udp_make(src, sport, dst, dport, len) {
+    alloc u := fr + 34
+    put_be16(u, sport)
+    put_be16(u + 2, dport)
+    put_be16(u + 4, 8 + len)
+    return ip4_make(17, src, dst, 8 + len)
+}
+
+# A segment without options, with `len` bytes of data that are at fr + 54.
+proc tcp_make(src, sport, dst, dport, seq, ack, flags, len) {
+    return tcp_make_with(0, src, sport, dst, dport, seq, ack, flags, len)
+}
+
+# The first `options` of these bytes, 4 to 40, are options.
+proc tcp_make_with(options, src, sport, dst, dport, seq, ack, flags, len) {
+    alloc t := fr + 34
+    put_be16(t, sport)
+    put_be16(t + 2, dport)
+    put_be32(t + 4, seq)
+    put_be32(t + 8, ack)
+    __poke8(t + 12, 0x50 + (options << 2))
+    __poke8(t + 13, flags)
+    put_be16(t + 14, 65535)
+    put_be16(t + 18, 0)
+    return ip4_make(6, src, dst, 20 + len)
+}
+
+alloc FIN              := 1
+alloc SYN              := 2
+alloc RST              := 4
+alloc ACK              := 16
+
+# The last frame of this protocol of IPv4 that was sent since frame `from`, or 0.
+proc sent4(from, proto) {
+    alloc i := out_n
+    loop i > from and i > out_n - OUTS {
+        i -= 1
+        alloc f := out_at(i) + 8
+        if get_be16(f + 12) == 0x0800 and __peek8(f + 23) == proto { return f }
+    }
+    return 0
+}
+
+# --- A Machine on the Network -----------------------------------------------------------
+
+alloc addr_a           := 0               # addresses to work with
+alloc addr_b           := 0
+
+proc start() {
+    fr := sys_mmap(0x20000, -1, 0x22)
+    outs := sys_mmap(OUTS * OUT_SIZE, -1, 0x22)
+    addr_a := sys_mmap(4096, -1, 0x22)
+    addr_b := addr_a + 16
+    fenced := 1
+    expect(ip_init() and fw_init(), "the network starts")
+    fw_state := 0                           # as on a disk without rules: everybody may call
+    net_ready := 1
+    net_mac := kcalloc(8)
+    card_start(0, net_mac)
+    net_present := 1
+    net_irq_line := CARD_BY_MESSAGE
+    rt6_card_on(NET_IFACE)
+    cfg_now := kcalloc(CFG_SIZE)
+    rounds(300)                             # until our IPv6 address is ours
+    ip_configure(US, 0xFFFFFF00, GATE, NAMES, MADE_DHCP)
+    arp_heard(GATE)
+    return 0
+}
+
+# Somebody on the line says which address he has.
+proc arp_heard(ip) {
+    ether(0x0806)
+    alloc p := fr + 14
+    put_be32(p, 0x00010800)
+    put_be32(p + 4, 0x06040001)
+    __memcpy(p + 8, fr + 6, 6)
+    put_be32(p + 14, ip)
+    __memset(p + 18, 0, 6)
+    put_be32(p + 24, US)
+    __memset(p + 28, 0, 18)
+    return arrives(fr, 60)
+}
+
+# --- What Was Possible Once -------------------------------------------------------------
+
+# A header that says that it is longer than the packet: what is behind the packet is not ours.
+proc test_short() {
+    alloc n := 5
+    loop n <= 15 {
+        ip4_make(17, FAR, US, 0)
+        __poke8(fr + 14, 0x40 | n)
+        put_be16(fr + 24, 0)
+        put_be16(fr + 24, end16(add16(0, fr + 14, n * 4)))
+        arrives(fr, 34)
+        n += 1
+    }
+    return 0
+}
+
+# Somebody calls port 80. Returns our end of the connection. Its numbers begin with `seq`.
+proc called_by(listener, src, sport, seq) {
+    alloc from := out_n
+    arrives(fr, tcp_make(src, sport, US, 80, seq, 0, SYN, 0))
+    alloc f := sent4(from, 6)
+    expect(f != 0, "a call is answered")
+    arrives(fr, tcp_make(src, sport, US, 80, seq + 1, get_be32(f + 38) + 1, ACK, 0))
+    alloc sk := stream_accept(listener, 0)
+    expect(sk > 0, "a call arrives")
+    return sk
+}
+
+proc listens(port) {
+    alloc sk := stream_open(SPEAKS_BOTH)
+    expect(sk > 0 and stream_bind(sk, addr_any, port) == 0 and stream_listen(sk, 100) == 0, "a socket listens")
+    return sk
+}
+
+# How many of 150 calls in the middle of a connection of his own get an answer, after one
+# packet that seems to come from somebody else.
+proc challenges(src, sport) {
+    rounds(100)
+    arrives(fr, tcp_make(src, sport, US, 80, 1, 0, SYN, 0))
+    alloc from := out_n
+    alloc i := 0
+    loop i < 150 {
+        arrives(fr, tcp_make(FAR, 2000, US, 80, 1, 0, SYN, 0))
+        i += 1
+    }
+    alloc many := 0
+    loop from < out_n {
+        alloc f := out_at(from) + 8
+        if __peek8(f + 23) == 6 and get_be32(f + 30) == FAR and get_be16(f + 36) == 2000 { many += 1 }
+        from += 1
+    }
+    return many
+}
+
+# Whether two others are connected, and what their numbers are, could be read from how many
+# answers to forged packets were left for him who asks (CVE-2016-5696).
+proc test_challenges() {
+    alloc l := listens(80)
+    alloc his := called_by(l, FAR + 1, 1000, 5000)
+    alloc own := called_by(l, FAR, 2000, 7000)
+    expect(challenges(FAR + 1, 1000) == challenges(FAR + 1, 1001), "nobody can count whether others are connected")
+    stream_close(his)
+    stream_close(own)
+    stream_close(l)
+    return rounds(200)
+}
+
+proc count_unreachable(from) {
+    alloc many := 0
+    loop from < out_n {
+        alloc f := out_at(from) + 8
+        if get_be16(f + 12) == 0x0800 and __peek8(f + 23) == 1 and __peek8(f + 34) == 3 { many += 1 }
+        from += 1
+    }
+    return many
+}
+
+# The same with the messages that nobody is at a port. With a fixed number of them, somebody
+# finds out with forged packets which port waits for an answer of DNS (CVE-2020-25705).
+proc test_unreachable() {
+    alloc least := 1000
+    alloc most := 0
+    alloc all := 0
+    alloc i := 0
+    loop i < 40 {
+        rounds(10)
+        alloc from := out_n
+        alloc k := 0
+        loop k < 30 {
+            arrives(fr, udp_make(FAR, 9, US, 20000 + k, 0))
+            k += 1
+        }
+        alloc n := count_unreachable(from)
+        least := min2(least, n)
+        most := max2(most, n)
+        all += n
+        i += 1
+    }
+    expect(all >= 200 and all <= 600, "about 100 messages in a second say that nobody is there")
+    return expect(most - least >= 5, "nobody knows how many of them are left")
+}
+
+# What a router with this address says: for how many seconds it is one, which network this is,
+# and a name server that is there for so long.
+proc router_says(last, seconds, server, lasts) {
+    alloc p := fr + 54
+    ether(0x86DD)
+    __memset(p, 0, 80)
+    __poke8(p, 134)
+    __poke8(p + 4, 64)
+    put_be16(p + 6, seconds)
+    put_be16(p + 16, 0x0101)                # his Ethernet address
+    __memcpy(p + 18, fr + 6, 6)
+    put_be32(p + 24, 0x030440C0)            # 2001:db8:5::/64
+    put_be32(p + 28, 1800)
+    put_be32(p + 32, 1800)
+    put_be32(p + 40, 0x20010DB8)
+    put_be16(p + 44, 5)
+    alloc n := 56
+    if server != 0 {
+        put_be16(p + 56, 0x1903)
+        put_be32(p + 60, lasts)
+        put_be32(p + 64, 0x20010DB8)
+        put_be32(p + 76, server)
+        n := 80
+    }
+    addr_near(addr_a, last)
+    addr_copy(addr_b, addr_a)
+    put_be32(addr_b, 0xFF020000)
+    __poke64(addr_b + 8, 0)
+    put_be32(addr_b + 12, 1)
+    n := ip6_make(58, addr_a, addr_b, n, 255)
+    put_be32(fr, 0x33330000)
+    put_be16(fr + 4, 1)
+    return arrives(fr, n)
+}
+
+proc addr_near(a, last) {
+    __poke64(a, 0)
+    put_be16(a, 0xFE80)
+    put_be32(a + 8, 0)
+    return put_be32(a + 12, last)
+}
+
+alloc dns_frame        := 0               # the question that waits, or 0
+alloc dns_size         := 0
+alloc dns_tries        := 0               # how many there were
+alloc dns_ports        := 0               # how many of them came from the port before
+alloc dns_last         := 0
+alloc dns_silent       := 0               # and how often a stranger found out where it waits
+
+proc dns_sees(f, len) {
+    alloc six := get_be16(f + 12) == 0x86DD
+    alloc u := f + (six ? 54 : 34)
+    if __peek8(f + (six ? 20 : 23)) != 17 or get_be16(u + 2) != 53 { return 0 }
+    dns_tries += 1
+    dns_ports += get_be16(u) == dns_last
+    dns_last := get_be16(u)
+    dns_frame := f
+    dns_size := len
+    return 0
+}
+
+# An answer to the question in dns_frame: 192.0.2.`last`, from this address.
+proc dns_says(src, last) {
+    alloc six := get_be16(dns_frame + 12) == 0x86DD
+    alloc head := six ? 54 : 34
+    alloc u := fr + head
+    alloc n := dns_size - head
+    __memcpy(u, dns_frame + head, n)
+    put_be16(u, 53)
+    put_be16(u + 2, dns_last)
+    put_be16(u + 10, 0x8180)
+    put_be16(u + 14, 1)
+    alloc a := u + n
+    put_be16(a, 0xC00C)
+    put_be32(a + 2, 0x00010001)
+    put_be32(a + 6, 0)
+    put_be16(a + 10, 4)
+    put_be32(a + 12, 0xC0000200 + last)
+    n += 16
+    put_be16(u + 4, n)
+    addr_copy(addr_b, dns_frame + 22)
+    return arrives(fr, six ? ip6_make(17, src, addr_b, n, 64) : ip4_make(17, src, US, n))
+}
+
+# While a program waits for the first answer, a stranger looks for the port, and then says
+# something of his own. The second question gets its answer.
+proc dns_is_probed() {
+    if dns_frame == 0 { return 0 }
+    if dns_tries == 1 {
+        if get_be16(dns_frame + 12) == 0x0800 {
+            alloc from := out_n
+            arrives(fr, udp_make(FAR, 53, US, dns_last, 0))
+            dns_silent += count_unreachable(from) == 0
+            dns_says(FAR, 66)
+        } else {
+            addr_near(addr_a, 0x66)
+            dns_says(addr_a, 66)
+        }
+    } elif get_be16(dns_frame + 12) == 0x0800 {
+        dns_says(NAMES, 7)
+    } else {
+        addr_copy(addr_a, dns_frame + 38)
+        dns_says(addr_a, 7)
+    }
+    dns_frame := 0
+    return 0
+}
+
+# And without counting: the port that waits did not say that nobody is there.
+proc test_dns_port() {
+    alloc six := 0
+    loop six < 2 {
+        rounds(20)
+        dns_tries := 0
+        dns_ports := 0
+        saw := dns_sees
+        meanwhile := dns_is_probed
+        alloc r := dns_lookup(omg_cstr(six ? "six.example.com" : "example.com"), addr_a + 256, SPEAKS_4)
+        saw := 0
+        meanwhile := 0
+        expect(dns_silent == 0, "a port that waits for DNS looks like all the others")
+        expect(r == 0 and addr_v4(addr_a + 256) == 0xC0000207, "the name server is heard, and nobody else")
+        expect(dns_tries == 2 and dns_ports == 0, "each question comes from another port")
+        # The same with a server that has only an address on our own line, as routers have.
+        net_dns := 0
+        router_says(0x99, 1800, 0, 0)
+        addr_near(addr_a, 0x99)
+        ip6_dns_set(addr_a, ND_FOREVER)
+        six += 1
+    }
+    net_dns := NAMES
+    ip6_dns_drop(0)
+    return 0
+}
+
+# The numbers of our packets counted all that we send, to whomever: so a third could see
+# whether somebody answers us (a port scan in the name of this machine), and how busy it is.
+proc test_numbers() {
+    alloc near := 0
+    alloc i := 0
+    loop i < 40 {
+        alloc id := 0
+        alloc k := 0
+        loop k < 2 {
+            alloc from := out_n
+            put_be32(fr + 34, 0x08000000)
+            put_be32(fr + 38, i)
+            arrives(fr, ip4_make(1, FAR, US, 8))
+            alloc f := sent4(from, 1)
+            expect(f != 0, "an echo comes back")
+            if k == 1 and ((get_be16(f + 18) - id) & 0xFFFF) < 1000 { near += 1 }
+            id := get_be16(f + 18)
+            k += 1
+        }
+        i += 1
+    }
+    return expect(near < 10, "nobody can count what we send")
+}
+
+# A name server that is there for ever, if a router says so, was as good as one that a person
+# has chosen: it stayed when the computer came into another network.
+proc test_server_stays() {
+    router_says(0x99, 1800, 0x53, 0xFFFFFFFF)
+    expect(ip6_dns_count == 1, "a router names a name server")
+    cable := 0
+    rounds(20)
+    cable := 1
+    rounds(70 * pit_hz)
+    return expect(ip6_dns_count == 0, "a name server of another network is not asked for ever")
+}
+
+# Places for routers are few, and a few packets were enough to fill them for good: they were
+# not even free again when the time of a router was over.
+proc test_many_routers() {
+    alloc way := 0
+    loop way < 2 {
+        alloc i := 0
+        loop i < 4 {
+            router_says(0x100 + i, way == 0 ? 1 : 65535, 0, 0)
+            i += 1
+        }
+        rounds(200)
+        router_says(0x99, 1800, 0, 0)
+        # Nobody is there in the second round, and we find out when we want to send something.
+        put_be32(addr_a, 0x20010DB8)
+        __memset(addr_a + 4, 0, 12)
+        alloc sk := udp_open(0, SPEAKS_6)
+        i := 0
+        loop way == 1 and i < 20 {
+            udp_send(sk, addr_a, 9, fr, 10)
+            rounds(500)
+            router_says(0x99, 1800, 0, 0)
+            put_be32(addr_a, 0x20010DB8)
+            __memset(addr_a + 4, 0, 12)
+            i += 1
+        }
+        udp_close(sk)
+        addr_near(addr_a, 0x99)
+        expect(r6_find(addr_a) != 0, "the router that is there is known, whoever else has said to be one")
+        nd_forget()
+        rounds(400)
+        way += 1
+    }
+    return 0
+}
+
+# The same with places for name servers.
+proc test_many_servers() {
+    alloc i := 0
+    loop i < 20 {
+        router_says(0x99, 1800, 0x100 + i, 0xFFFFFFFE)
+        i += 1
+    }
+    rounds(1)
+    router_says(0x99, 1800, 0x53, 1800)
+    addr_copy(addr_a, ip6_dns)
+    put_be32(addr_a + 12, 0x53)
+    i := 0
+    loop i < ip6_dns_count and addr_same(ip6_dns + i * 16, addr_a) == 0 { i += 1 }
+    expect(i < ip6_dns_count, "the name server that is there is known, whatever others have said")
+    nd_forget()
+    return rounds(400)
+}
+
+# A router says how long packets may be on this line.
+proc router_says_size(mtu) {
+    alloc p := fr + 54
+    __memset(p, 0, 24)
+    __poke8(p, 134)
+    __poke8(p + 4, 64)
+    put_be16(p + 6, 1800)
+    put_be16(p + 16, 0x0501)
+    put_be32(p + 20, mtu)
+    addr_near(addr_a, 0x99)
+    __memset(addr_b, 0, 16)
+    put_be32(addr_b, 0xFF020000)
+    put_be32(addr_b + 12, 1)
+    return arrives(fr, ip6_make(58, addr_a, addr_b, 24, 255))
+}
+
+# A segment to port 80 from the router, from its port 1000. It takes 1440 bytes at once.
+proc tcp6_arrives(seq, ack, flags) {
+    alloc t := fr + 54
+    alloc head := flags == SYN ? 24 : 20
+    __memset(t, 0, 20)
+    put_be16(t, 1000)
+    put_be16(t + 2, 80)
+    put_be32(t + 4, seq)
+    put_be32(t + 8, ack)
+    __poke8(t + 12, head << 2)
+    __poke8(t + 13, flags)
+    put_be16(t + 14, 65535)
+    put_be32(t + 20, 0x020405A0)
+    addr_near(addr_a, 0x99)
+    alloc e := a6_table
+    loop get_be16(e + A6_ADDR) != 0xFE80 { e += A6_SIZE }
+    addr_copy(addr_b, e + A6_ADDR)
+    return arrives(fr, ip6_make(6, addr_a, addr_b, head, 64))
+}
+
+# How long packets may be got less while a connection had nothing on its way. It went on with
+# segments that were too long now, a hundred times a second, and none was ever sent: neither
+# did the program get anywhere, nor did the connection end when nobody held it any more.
+proc test_shorter_line() {
+    router_says(0x99, 1800, 0, 0)
+    rounds(5 * pit_hz)                      # until our addresses are ours
+    alloc l := listens(80)
+    alloc before := __peek64(sk_all + QU_COUNT)
+    tcp6_arrives(5000, 0, SYN)
+    alloc f := out_at(out_n - 1) + 8
+    expect(__peek8(f + 20) == 6, "a call is answered with IPv6")
+    tcp6_arrives(5001, get_be32(f + 58) + 1, ACK)
+    alloc sk := stream_accept(l, 0)
+    expect(sk > 0, "a call arrives with IPv6")
+    router_says_size(1280)
+    alloc from := out_n
+    expect(stream_send(sk, outs, 3000, 0) == 3000, "a program sends")
+    stream_close(sk)
+    rounds(10)
+    alloc some := 0
+    loop from < out_n {
+        f := out_at(from) + 8
+        if __peek8(f + 20) == 6 and __peek64(f - 8) > 1000 { some += 1 }
+        from += 1
+    }
+    expect(some > 0, "what a program sends goes out when the line takes less than before")
+    alloc i := 0
+    loop i < 40 {
+        rounds(5 * pit_hz)
+        router_says_size(1280)
+        i += 1
+    }
+    expect(__peek64(sk_all + QU_COUNT) == before, "a connection ends when nobody holds it and nobody answers")
+    stream_close(l)
+    nd_forget()
+    return rounds(400)
+}
+
+# When a neighbour does not answer, the socket is told that has sent what waited for him. It
+# was looked for with the ports behind the header, but a raw socket sends what has none.
+proc test_nothing_lost() {
+    alloc sk := raw_open(SPEAKS_6, 6)
+    addr_near(addr_a, 0x77)
+    expect(sk > 0 and raw_send(sk, 0, addr_a, 0, fr, 0) == 0, "a raw socket sends nothing at all")
+    rounds(10 * pit_hz)
+    udp_close(sk)
+    return 0
+}
+
+# --- What an Acknowledgement Costs ------------------------------------------------------
+
+alloc ACKS             := 4000
+alloc their_port       := 3000            # of the last connection
+
+# One that says which parts of ours have arrived, `n` of them: they are at addr_a, as pairs
+# of numbers that count from `una`. Returns how often a segment was looked at for it.
+proc parts_arrive(una, n) {
+    alloc o := fr + 54
+    put_be32(o, n == 0 ? 0x01010101 : 0x01010500 | (2 + n * 8))
+    alloc i := 0
+    loop i < n * 2 {
+        put_be32(o + 4 + i * 4, una + __peek64(addr_a + i * 8))
+        i += 1
+    }
+    alloc len := tcp_make_with(4 + n * 8, FAR, their_port, US, 80, 9001, una, ACK, 4 + n * 8)
+    alloc before := seg_looks
+    arrives(fr, len)
+    return seg_looks - before
+}
+
+# A connection of a stranger with `most` segments on their way, each with 536 bytes. With
+# `parts` he can say which of them have arrived.
+proc much_on_its_way(l, most, parts) {
+    their_port += 1
+    alloc from := out_n
+    alloc o := fr + 54
+    put_be32(o, 0x02040218)                 # at most 536 bytes in one,
+    put_be32(o + 4, parts ? 0x04020303 : 0x01010303)
+    put_be32(o + 8, 0x08010101)             # and a window that is 256 times as large
+    arrives(fr, tcp_make_with(12, FAR, their_port, US, 80, 9000, 0, SYN, 12))
+    alloc f := sent4(from, 6)
+    expect(f != 0, "a call with options is answered")
+    alloc una := get_be32(f + 38) + 1
+    arrives(fr, tcp_make(FAR, their_port, US, 80, 9001, una, ACK, 0))
+    alloc sk := stream_accept(l, 0)
+    expect(sk > 0, "a call with options arrives")
+    tk_set(sk, TK_TX_MOST, TCP_BUF_MOST)
+    tk_set(sk, TK_SND_WND, TCP_BUF_MOST)
+    tk_set(sk, TK_CWND, TCP_BUF_MOST)
+    alloc sent := 0
+    loop tk(sk, TK_SEG_COUNT) < most {
+        tk_set(sk, TK_PACE_NEXT, 0)
+        if stream_put(sk, 0, outs, 536 * 40, 0, 0) <= 0 { rounds(1) }
+        sent += 1
+        expect(sent < 100000, "much can be on its way")
+    }
+    return sk
+}
+
+proc hangs_up(sk, una) {
+    arrives(fr, tcp_make(FAR, their_port, US, 80, 9001, una, RST, 0))
+    return stream_close(sk)
+}
+
+proc part(i, from, to) {
+    __poke64(addr_a + i * 16, from * 536)
+    return __poke64(addr_a + i * 16 + 8, to * 536)
+}
+
+# Parts by chance, and some time between them. What is lost goes out again, more follows, and
+# after each acknowledgement the kernel has to know the same as somebody who looks at everything.
+proc some_parts(sk, times) {
+    loop times > 0 {
+        times -= 1
+        alloc una := tk(sk, TK_SND_UNA)
+        alloc all := __udiv(seq_diff(tk(sk, TK_SND_NXT), una), 536)
+        alloc n := 1 + pick(3)
+        alloc i := 0
+        alloc near := pick(all + 1)
+        loop i < n {
+            alloc from := one(2) ? pick(all + 1) : min2(near + pick(20), all)
+            part(i, from, min2(from + 1 + pick(one(3) ? 1000 : 6), all))
+            i += 1
+        }
+        if one(20) { una := una + pick(min2(all, 300) + 1) * 536 - one(4) * pick(100) }
+        if seq_diff(una, tk(sk, TK_SND_UNA)) < 0 { una := tk(sk, TK_SND_UNA) }
+        parts_arrive(una, n)
+        segments_are_well(sk)
+        extra_us += pick(3000)
+        if extra_us > 6000 {
+            tk_set(sk, TK_CWND, pick(TCP_BUF_MOST) + 3000)
+            tk_set(sk, TK_SND_WND, TCP_BUF_MOST)
+            extra_us := 0
+            rounds(one(10) ? 1 + pick(40) : 1)
+            stream_put(sk, 0, outs, 536 * pick(200), 0, 0)
+            segments_are_well(sk)
+        }
+    }
+    return 0
+}
+
+# Somebody who sends many acknowledgements, which cost him nothing, may not have the kernel
+# look at everything that is on its way for each of them.
+proc test_work() {
+    ip_configure(US, 0xFFFFFF00, GATE, NAMES, MADE_DHCP)
+    arp_heard(GATE)
+    alloc l := listens(80)
+    alloc most := 4000
+    alloc sk := much_on_its_way(l, most, 1)
+    alloc una := tk(sk, TK_SND_UNA)
+    alloc i := 0
+    alloc n := 0
+    # All but the first has arrived, and that is said again and again, in two ways.
+    loop i < ACKS {
+        if i & 1 { part(0, most - 2, most - 1) } else { part(0, 1, most - 1) }
+        n += parts_arrive(una, 1)
+        i += 1
+    }
+    expect(n < ACKS * 100, "what was said before costs little")
+    hangs_up(sk, una)
+    # Every other one has, and is said by itself.
+    sk := much_on_its_way(l, most, 1)
+    una := tk(sk, TK_SND_UNA)
+    n := 0
+    i := 0
+    loop i < most // 2 - 4 {
+        part(0, 2 * i + 1, 2 * i + 2)
+        n += parts_arrive(una, 1)
+        i += 1
+    }
+    expect(n < SEG_LOOKS + ACKS * 50, "gaps cost little")
+    segments_are_well(sk)
+    hangs_up(sk, una)
+    # The same for somebody who cannot say which parts have arrived. He says that he waits, and
+    # then that he has got one byte more.
+    sk := much_on_its_way(l, most, 0)
+    una := tk(sk, TK_SND_UNA)
+    n := 0
+    i := 0
+    loop i < ACKS {
+        if i % 200 == 199 { una += 1 }
+        n += parts_arrive(una, 0)
+        i += 1
+    }
+    expect(n < ACKS * 50, "waiting costs little")
+    segments_are_well(sk)
+    hangs_up(sk, una)
+    sk := much_on_its_way(l, 1000, 1)
+    some_parts(sk, 3000)
+    hangs_up(sk, tk(sk, TK_SND_UNA))
+    stream_close(l)
+    return rounds(400)
+}
+
+proc dhcp_starts() {
+    cfg_text := kcalloc(CFG_MAX)
+    cfg_other := kcalloc(CFG_MAX)
+    dhcp_init()
+    addr_card := net_card_no
+    return cfg_take()
+}
+
+alloc dhcp_asked       := 0
+
+proc dhcp_sees(f, len) {
+    if get_be16(f + 12) != 0x0800 or __peek8(f + 23) != 17 or get_be16(f + 36) != 67 { return 0 }
+    dhcp_asked += 1
+    return expect(dhcp_asked < 50, "nobody is asked for an address all the time")
+}
+
+alloc dhcp_begins      := 0
+
+proc dhcp_is_woken() {
+    if pit_ticks == dhcp_begins + 500 { dhcp_look := 1 }
+    if pit_ticks > dhcp_begins + 3000 { net_hands_off := 1 }
+    return 0
+}
+
+# A computer that had no address yet when it went to sleep: afterwards it asked for one as
+# fast as it could and did not wait for the answer.
+proc test_dhcp_woken() {
+    dhcp_starts()
+    dhcp_begins := pit_ticks
+    saw := dhcp_sees
+    meanwhile := dhcp_is_woken
+    dhcp_acquire()
+    saw := 0
+    meanwhile := 0
+    net_hands_off := 0
+    expect(dhcp_asked >= 4, "somebody is asked for an address again")
+    return udp_close(dhcp_sk)
+}
+
+# --- Any Packet at All --------------------------------------------------------------------
+#
+# While a program makes calls at random, strangers send packets. Most of them are nearly right:
+# they come from who a socket talks to, and their numbers fit, because what is nonsense goes no
+# further than the first look at it.
+
+alloc HOLDS            := 24              # so many sockets has the program,
+alloc held             := 0               # and here they are, or 0
+alloc held_kind        := 0
+alloc read_to          := 0               # what it reads goes here, and is not looked at
+alloc late             := 0               # frames that will come later:
+alloc LATE             := 16              # so many, each with its length in front
+alloc came             := 0               # how many frames have arrived
+alloc sent_some        := 0               # and how many answers of each kind there were
+alloc heap_most        := 0
+alloc checked_out      := 0               # bytes of streams that were looked at
+alloc checked_in       := 0
+
+proc one(n) { return pick(n) == 0 }
+
+# A number that somebody could have forgotten to think of.
+proc odd_number() {
+    alloc kind := pick(6)
+    if kind == 0 { return 0 }
+    if kind == 1 { return 0xFFFFFFFF }
+    if kind == 2 { return pick(20) }
+    if kind == 3 { return (1 << pick(33)) - pick(2) }
+    if kind == 4 { return 0x7FFFFFF0 + pick(32) }
+    return pick(4294967296)
+}
+
+proc junk(p, n) {
+    alloc fill := one(3) ? 0 : 255
+    loop n > 0 {
+        __poke8(p, pick(256) & fill)
+        p += 1
+        n -= 1
+    }
+    return 0
+}
+
+# In every stream the byte with this number is always the same one. So it can be seen whether
+# each has its place, in what we send and in what a program reads.
+proc stream_byte(seq) {
+    seq := seq & 0xFFFFFFFF
+    return ((seq * 31) ^ __lsr(seq, 7)) & 255
+}
+
+proc stream_fill(p, seq, n) {
+    alloc i := 0
+    loop i < n {
+        __poke8(p + i, stream_byte(seq + i))
+        i += 1
+    }
+    return n
+}
+
+proc stream_check(p, seq, n, text) {
+    alloc i := 0
+    loop i < n {
+        if __peek8(p + i) != stream_byte(seq + i) { die(text) }
+        i += 1
+    }
+    return n
+}
+
+# The same for a segment that we send, at t, if it is from a connection.
+proc stream_goes(t, len, six) {
+    if len <= 20 { return 0 }               # a raw socket may say TCP and send anything
+    alloc head := __lsr(__peek8(t + 12), 4) * 4
+    if len <= head or get_be16(t + 2) == 53 { return 0 }
+    alloc here := addr_a + 1056
+    alloc there := here + 16
+    addr_set_v4(here, get_be32(t - 8))
+    addr_set_v4(there, get_be32(t - 4))
+    if six { __memcpy(here, t - 32, 32) }
+    alloc sk := sk_first()
+    loop sk != 0 {
+        if tk(sk, SK_KIND) == SK_TCP and tk(sk, SK_LPORT) == get_be16(t) and tk(sk, SK_RPORT) == get_be16(t + 2) {
+            if addr_same(here, sk + SK_LADDR) and addr_same(there, sk + SK_RADDR) {
+                checked_out += len - head
+                return stream_check(t + head, get_be32(t + 4), len - head, "WRONG: a segment has other bytes than the program sent")
+            }
+        }
+        sk := sk_after(sk)
+    }
+    return 0
+}
+
+# Who sends, for IPv4.
+proc who4() {
+    alloc kind := pick(40)
+    if kind == 0 { return US }
+    if kind == 1 { return 0x7F000001 }
+    if kind == 2 { return 0 }
+    if kind == 3 { return 0xFFFFFFFF }
+    if kind == 4 { return 0xE0000001 }
+    if kind == 5 { return 0x0A0000FF }
+    if kind < 12 { return GATE }
+    if kind < 14 { return NAMES }
+    if kind < 20 { return 0x0A000003 + pick(40) }
+    return FAR + pick(6)
+}
+
+# Our own address, mostly, or one that others have too.
+proc to4() {
+    if pick(12) > 0 { return US }
+    alloc kind := pick(6)
+    if kind == 0 { return 0x0A0000FF }
+    if kind == 1 { return 0xFFFFFFFF }
+    if kind == 2 { return 0xE0000001 }
+    if kind == 3 { return 0xE1020304 }
+    if kind == 4 { return 0x7F000001 }
+    return 0x0A000007
+}
+
+# The same for IPv6, put at `a`.
+proc who6(a) {
+    alloc kind := pick(40)
+    __memset(a, 0, 16)
+    if kind == 0 { return ours6(a) }
+    if kind == 1 { return __poke8(a + 15, 1) }
+    if kind == 2 { return 0 }
+    if kind == 3 { return put_be32(a, 0xFF020000) }
+    if kind == 4 { return addr_set_v4(a, FAR) }
+    if kind < 25 { return addr_near(a, 0x99 + pick(6)) }
+    put_be32(a, 0x20010DB8)
+    put_be16(a + 4, 5 + pick(2))
+    return put_be32(a + 12, 1 + pick(8))
+}
+
+proc ours6(a) {
+    alloc n := pick(4)
+    alloc e := a6_table
+    loop e < a6_table + a6_room {
+        if __peek64(e + A6_STATE) != 0 {
+            addr_copy(a, e + A6_ADDR)
+            if n == 0 { return 0 }
+            n -= 1
+        }
+        e += A6_SIZE
+    }
+    return 0
+}
+
+proc to6(a) {
+    __memset(a, 0, 16)
+    if pick(8) > 0 { return ours6(a) }
+    put_be32(a, 0xFF020000)
+    alloc kind := pick(4)
+    if kind == 0 { return __poke8(a + 15, 1) }
+    if kind == 1 { return put_be32(a + 12, 0x01020304) }
+    ours6(a)
+    put_be32(a, 0xFF020000)                 # ff02::1:ffxx:xxxx, the group for one address
+    put_be32(a + 4, 0)
+    put_be32(a + 8, 1)
+    return __poke8(a + 12, 0xFF)
+}
+
+# A connection, or 0. Of what the kernel still has, not only of what the program has.
+proc some_connection() {
+    alloc n := pick(12)
+    alloc found := 0
+    alloc sk := sk_first()
+    loop sk != 0 {
+        if tk(sk, SK_KIND) == SK_TCP {
+            if tk(sk, TK_STATE) >= TS_SYN_SENT {
+                found := sk
+                if n == 0 { return sk }
+                n -= 1
+            }
+        }
+        sk := sk_after(sk)
+    }
+    return found
+}
+
+# --- What Is in Them ---
+#
+# Each of these puts the packet behind the IP header at p and returns how long it is. Who it
+# is from and to is in from_a and to_a then.
+
+alloc from_a           := 0
+alloc to_a             := 0
+
+proc some_options(o, sk, call) {
+    alloc at := o
+    if pick(6) > 0 {
+        # What everybody says: how long segments are and so on in a call, and later the time.
+        if call {
+            put_be32(at, 0x02040000 | (one(4) ? pick(65536) : 1460))
+            put_be32(at + 4, 0x01030300 | pick(10))
+            put_be16(at + 8, 0x0402)
+            at += 10
+        }
+        if call ? one(2) : (sk != 0 ? tk(sk, TK_STAMPS) != 0 : 0) {
+            put_be16(at, 0x080A)
+            put_be32(at + 2, sk == 0 ? 1000 + pit_ticks * 10 : max2(tk(sk, TK_STAMP), 1000) + pick(3))
+            put_be32(at + 6, sk == 0 ? 0 : tcp_ms() + tk(sk, TK_STAMP_BASE) - pick(50))
+            at += 10
+        }
+        if one(3) { return some_filling(o, at) }
+    }
+    loop at < o + 40 and pick(5) > 0 {
+        alloc kind := pick(10)
+        alloc left := o + 40 - at
+        if kind == 0 { __poke8(at, 1) at += 1 continue }
+        if kind == 1 { __poke8(at, 0) at += 1 continue }
+        if left < 10 { break }
+        if kind == 2 {
+            put_be16(at, 0x0204)
+            put_be16(at + 2, one(3) ? pick(65536) : 1460)
+            at += 4
+        } elif kind == 3 {
+            put_be16(at, 0x0303)
+            __poke8(at + 2, one(3) ? pick(256) : pick(15))
+            at += 3
+        } elif kind == 4 {
+            put_be16(at, 0x0402)
+            at += 2
+        } elif kind < 7 {
+            put_be16(at, 0x080A)
+            alloc stamp := sk == 0 ? 1 : tk(sk, TK_STAMP) + pick(3)
+            put_be32(at + 2, one(10) ? odd_number() : stamp)
+            put_be32(at + 6, one(10) ? odd_number() : (sk == 0 ? 0 : tcp_ms() + tk(sk, TK_STAMP_BASE) - pick(50)))
+            at += 10
+        } elif kind < 9 {
+            # What has arrived beyond a gap: between what we have sent and nobody has, mostly.
+            alloc n := min2(1 + pick(4), __udiv(left - 2, 8))
+            __poke8(at, 5)
+            __poke8(at + 1, one(12) ? pick(256) : 2 + n * 8)
+            at += 2
+            loop n > 0 {
+                alloc una := sk == 0 ? pick(1000) : tk(sk, TK_SND_UNA)
+                alloc out := sk == 0 ? 1000 : max2(seq_diff(tk(sk, TK_SND_MAX), una), 1)
+                alloc a := one(10) ? odd_number() : una + pick(out + 1) - one(10) * pick(3000)
+                put_be32(at, a)
+                put_be32(at + 4, one(10) ? odd_number() : a + pick(4000))
+                at += 8
+                n -= 1
+            }
+        } else {
+            __poke8(at, pick(256))
+            __poke8(at + 1, one(2) ? pick(8) : pick(left))
+            at += max2(min2(__peek8(at + 1), left), 2)
+        }
+    }
+    return some_filling(o, at)
+}
+
+proc some_filling(o, at) {
+    loop ((at - o) & 3) != 0 {
+        __poke8(at, one(20) ? pick(256) : 1)
+        at += 1
+    }
+    return at - o
+}
+
+proc some_segment(p, six) {
+    alloc sk := some_connection()
+    alloc flags := ACK
+    alloc seq := pick(3000)
+    alloc ack := pick(3000)
+    alloc data := one(3) ? pick(1400) : 0
+    put_be16(p, 1024 + pick(8))
+    put_be16(p + 2, one(20) ? pick(100) : 80)
+    if one(8) { sk := 0 }
+    if sk != 0 { if addr_is_v4(sk + SK_RADDR) == six { sk := 0 } }
+    if sk == 0 {
+        flags := one(4) ? pick(64) : SYN
+    } else {
+        addr_copy(from_a, sk + SK_RADDR)
+        addr_copy(to_a, sk + SK_LADDR)
+        put_be16(p, tk(sk, SK_RPORT))
+        put_be16(p + 2, tk(sk, SK_LPORT))
+        seq := tk(sk, TK_RCV_NXT)
+        if one(3) { seq := seq + pick(30000) - pick(3000) }
+        if one(30) { seq := odd_number() }
+        alloc out := seq_diff(tk(sk, TK_SND_MAX), tk(sk, TK_SND_UNA))
+        ack := tk(sk, TK_SND_UNA) + pick(max2(out, 0) + 1)
+        if one(3) { ack := tk(sk, TK_SND_MAX) }
+        if one(30) { ack := odd_number() }
+        if tk(sk, TK_STATE) == TS_SYN_SENT {
+            flags := SYN | ACK
+            seq := pick(4294967296)
+        }
+        if one(200) { flags := flags | FIN }
+        if one(12) { flags := flags | 32 }
+        if one(2000) { flags := flags | RST }
+        if one(100) { flags := pick(256) & ~RST }
+    }
+    alloc opts := pick(8) > 0 ? some_options(p + 20, sk, (flags & SYN) != 0) : 0
+    put_be32(p + 4, seq)
+    put_be32(p + 8, ack)
+    __poke8(p + 12, (5 + __lsr(opts, 2)) << 4)
+    __poke8(p + 13, flags)
+    put_be16(p + 14, one(6) ? pick(3) * 400 : pick(65536))
+    put_be16(p + 18, pick(30))
+    alloc at := p + 20 + opts
+    if sk != 0 and dns_frame != 0 {
+        if tk(sk, SK_RPORT) == 53 {
+            # DNS with TCP: before the answer is how long it is.
+            alloc made := fr + 0x8000
+            data := max2(some_names(made, six) - 8, 0)
+            put_be16(at, one(10) ? pick(65536) : data)
+            __memcpy(at + 2, made + 8, data)
+            return 22 + opts + data
+        }
+    }
+    stream_fill(at, seq + ((flags & SYN) != 0), data)
+    return 20 + opts + data
+}
+
+proc some_datagram(p, six) {
+    if dns_frame != 0 and one(2) { return some_names(p, six) }
+    if six == 0 and one(4) { return some_lease(p) }
+    alloc n := one(4) ? pick(1400) : pick(80)
+    alloc port := pick(6)
+    put_be16(p, one(2) ? 53 : 7777)
+    put_be16(p + 2, port == 0 ? 68 : (port == 1 ? pick(65536) : 5554 + port))
+    if port == 0 { put_be16(p, 67) }
+    put_be16(p + 4, one(20) ? pick(3000) : 8 + n)
+    junk(p + 8, n)
+    return 8 + n
+}
+
+# An answer to the last question of the kernel for a name, from the server that it asked.
+proc some_names(p, six) {
+    alloc was := get_be16(dns_frame + 12) == 0x86DD
+    if was != six { return 0 }
+    alloc head := six ? 54 : 34
+    if six {
+        addr_copy(from_a, dns_frame + 38)
+        addr_copy(to_a, dns_frame + 22)
+    } else {
+        addr_set_v4(from_a, get_be32(dns_frame + 30))
+        addr_set_v4(to_a, US)
+    }
+    alloc n := dns_size - head
+    __memcpy(p, dns_frame + head, n)
+    put_be16(p, 53)
+    put_be16(p + 2, dns_last)
+    put_be16(p + 10, one(4) ? pick(65536) | 0x8000 : 0x8180)
+    alloc many := pick(8)
+    put_be16(p + 14, one(6) ? pick(65536) : many)
+    loop many > 0 and n < 1200 {
+        many -= 1
+        # The name: that of the question, one that leads to somewhere, or a long one.
+        alloc kind := pick(6)
+        if kind < 3 { put_be16(p + n, 0xC00C) n += 2 }
+        if kind == 3 { put_be16(p + n, 0xC000 | pick(n)) n += 2 }
+        if kind > 3 {
+            alloc parts := pick(10)
+            loop parts > 0 {
+                alloc size := pick(64)
+                __poke8(p + n, size)
+                junk(p + n + 1, size)
+                n += 1 + size
+                parts -= 1
+            }
+            __poke8(p + n, 0)
+            n += 1
+        }
+        alloc type := one(3) ? 5 : (one(2) ? 1 : 28)
+        put_be32(p + n, (type << 16) | 1)
+        put_be32(p + n + 4, one(3) ? odd_number() : 1)
+        alloc size := type == 5 ? 2 : (type == 1 ? 4 : 16)
+        put_be16(p + n + 8, one(20) ? pick(3000) : size)
+        junk(p + n + 10, 16)
+        if type == 5 { put_be16(p + n + 10, 0xC000 | (one(2) ? 12 : pick(n))) }
+        n += 10 + size
+    }
+    put_be16(p + 4, n)
+    return one(10) ? pick(n) : n
+}
+
+# What a server says who gives out addresses.
+proc some_lease(p) {
+    addr_set_v4(from_a, GATE)
+    addr_set_v4(to_a, one(2) ? 0xFFFFFFFF : US)
+    put_be16(p, 67)
+    put_be16(p + 2, 68)
+    alloc b := p + 8
+    __memset(b, 0, 240)
+    __poke8(b, 2)
+    put_be32(b + 4, one(20) ? pick(65536) : dhcp_xid)
+    put_be32(b + 16, one(8) ? who4() : US + 1)
+    __memcpy(b + 28, net_mac, 6)
+    put_be32(b + 236, 0x63825363)
+    alloc n := 240
+    put_be16(b + n, 0x3501)
+    __poke8(b + n + 2, one(10) ? pick(256) : (one(2) ? 2 : 5))
+    put_be16(b + n + 3, 0x3604)
+    put_be32(b + n + 5, GATE)
+    put_be16(b + n + 9, 0x0104)
+    put_be32(b + n + 11, one(10) ? odd_number() : 0xFFFFFF00)
+    n += 15
+    alloc more := pick(8)
+    loop more > 0 {
+        alloc code := pick(3) * 48 + pick(12)
+        alloc size := one(3) ? pick(256) : 4
+        if n + size > 1100 { break }
+        __poke8(b + n, code)
+        __poke8(b + n + 1, size)
+        junk(b + n + 2, size)
+        n += 2 + size
+        more -= 1
+    }
+    if one(2) {
+        __poke8(b + n, 255)
+        n += 1
+    }
+    if one(8) { n := pick(n) }
+    put_be16(p + 4, 8 + n)
+    return 8 + n
+}
+
+# A packet that we have sent goes back in a message about it, sometimes cut or changed.
+proc something_of_ours(p, six) {
+    alloc tries := 0
+    loop tries < 8 and out_n > 0 {
+        alloc at := out_at(out_n - 1 - pick(min2(out_n, 200)))
+        if get_be16(at + 20) == (six ? 0x86DD : 0x0800) {
+            alloc n := min2(__peek64(at) - 14, one(3) ? 28 + pick(100) : 1200)
+            __memcpy(p, at + 22, n)
+            if one(6) { __poke8(p + pick(n), pick(256)) }
+            if six { addr_copy(to_a, p + 8) } else { addr_set_v4(to_a, get_be32(p + 12)) }
+            return n
+        }
+        tries += 1
+    }
+    junk(p, 60)
+    return 60
+}
+
+proc some_message4(p) {
+    alloc kind := pick(8)
+    junk(p, 8)
+    if kind < 3 {
+        __poke8(p, one(3) ? 0 : 8)
+        __poke8(p + 1, 0)
+        junk(p + 8, 100)
+        return 8 + pick(1000)
+    }
+    if kind == 7 {
+        __poke8(p, pick(20))
+        return 8 + pick(60)
+    }
+    __poke8(p, one(4) ? pick(20) : 3)
+    __poke8(p + 1, one(2) ? 4 : pick(16))
+    put_be16(p + 6, one(2) ? 1200 + pick(400) : pick(65536))
+    return 8 + something_of_ours(p + 8, 0)
+}
+
+proc some_groups4(p) {
+    alloc n := pick(4)
+    __poke8(p, one(4) ? pick(256) : 0x11)
+    __poke8(p + 1, pick(256))
+    put_be32(p + 4, one(2) ? 0 : 0xE1020304)
+    __poke8(p + 8, pick(256))
+    __poke8(p + 9, pick(256))
+    put_be16(p + 10, one(4) ? pick(65536) : n)
+    junk(p + 12, n * 4)
+    return one(2) ? 8 : 12 + n * 4
+}
+
+# Options of neighbours and routers.
+proc some_hints(o) {
+    alloc n := 0
+    loop pick(4) > 0 and n < 600 {
+        alloc at := o + n
+        alloc kind := pick(7)
+        alloc size := 1
+        junk(at, 40)
+        if kind < 2 { __poke8(at, 1 + kind) }
+        if kind == 2 or kind == 6 {
+            size := 4
+            __poke8(at, 3)
+            __poke8(at + 2, one(4) ? pick(256) : 64)
+            __poke8(at + 3, pick(4) << 6)
+            put_be32(at + 4, one(3) ? odd_number() : 1800)
+            put_be32(at + 8, one(3) ? odd_number() : 1800)
+            if one(10) == 0 {
+                put_be32(at + 16, 0x20010DB8)
+                put_be32(at + 20, pick(12) << 16)
+            }
+        }
+        if kind == 3 {
+            __poke8(at, 5)
+            put_be32(at + 4, 1200 + pick(400))
+        }
+        if kind == 4 {
+            size := 1 + pick(8)
+            __poke8(at, 25)
+            put_be32(at + 4, odd_number())
+            junk(at + 8, size * 8)
+        }
+        __poke8(at + 1, one(25) ? pick(256) : size)
+        n += size * 8
+    }
+    return n
+}
+
+proc some_message6(p) {
+    alloc kind := pick(12)
+    junk(p, 64)
+    if kind < 2 {
+        put_be16(p, one(3) ? 0x8100 : 0x8000)
+        return 8 + pick(1000)
+    }
+    if kind < 5 {
+        __poke8(p, one(8) ? pick(256) : 1 + pick(4))
+        __poke8(p + 1, pick(8))
+        put_be32(p + 4, one(2) ? 1200 + pick(400) : odd_number())
+        return 8 + something_of_ours(p + 8, 1)
+    }
+    if kind == 5 {
+        __poke8(p, 130 + pick(3))
+        if one(2) { __memset(p + 8, 0, 16) }
+        put_be16(p + 26, one(4) ? pick(65536) : pick(3))
+        return one(2) ? 24 : 28 + pick(4) * 16
+    }
+    if kind < 8 {
+        put_be16(p, 0x8600)
+        put_be16(p + 6, one(3) ? pick(65536) : 1800)
+        return 16 + some_hints(p + 16)
+    }
+    # Who has this address, he has it, and there is a better way to there.
+    alloc type := 135 + pick(3)
+    put_be16(p, type << 8)
+    if one(2) { ours6(p + 8) } else { who6(p + 8) }
+    if type == 137 {
+        who6(p + 24)
+        return 40 + some_hints(p + 40)
+    }
+    return 24 + some_hints(p + 24)
+}
+
+# --- And How They Come ---
+
+proc arrives_now(frame, len) {
+    came += 1
+    if (came & 255) == 0 { __syscall(37, 20, 0, 0, 0, 0, 0) }       # nothing takes so many seconds
+    arrives(frame, len)
+    if heap_bytes > heap_most { heap_most := heap_bytes }
+    return 0
+}
+
+# How long the headers of a piece are, or 0: this is a whole packet. Two pieces can be changed
+# so that the sum of both is right again. That happens to be so once in some million frames,
+# and a stream has other bytes then. So only their headers are changed.
+alloc heads            := 0
+alloc whole_no         := 4
+
+# The number of a packet in pieces. Several have the same, but not segments, whose pieces
+# could fit together too.
+proc some_id(proto) {
+    if proto != 6 { return pick(4) }
+    whole_no += 1
+    return whole_no & 0xFFFF
+}
+
+# It arrives, or later, or twice, and is changed on the way.
+proc comes(len) {
+    alloc how := pick(16)
+    if how < 2 {
+        alloc at := how == 0 ? pick(len) : 14 + pick(60)
+        if heads != 0 { at := pick(heads) }
+        __poke8(fr + at, pick(256))
+    }
+    if how == 2 { len := 14 + pick(len - 13) }
+    if how == 3 { junk(fr + len, 100) len := min2(len + pick(100), 1518) }
+    if how == 4 { arrives_now(fr, len) }
+    len := min2(len, 1518)
+    alloc at := late + pick(LATE) * OUT_SIZE
+    if one(4) {
+        alloc was := __peek64(at)
+        if was != 0 { arrives_now(at + 8, was) }
+        __poke64(at, len)
+        __memcpy(at + 8, fr, len)
+        return 0
+    }
+    return arrives_now(fr, len)
+}
+
+# What is at fr + 14 goes out with IPv4, sometimes in pieces.
+proc comes4(proto, len) {
+    alloc src := addr_v4(from_a)
+    alloc dst := addr_v4(to_a)
+    if pick(8) > 0 { return comes(ip4_make(proto, src, dst, len)) }
+    # The whole packet lies somewhere else, and its pieces are cut from it in any order.
+    alloc whole := fr + 0x10000
+    ip4_make(proto, src, dst, len)
+    __memcpy(whole, fr + 34, len)
+    alloc id := some_id(proto)
+    alloc left := 1 + pick(8)
+    alloc size := 8 + (pick(len + 8) & (-8))
+    loop left > 0 {
+        alloc at := one(3) ? pick(len + 1) & (-8) : (pick(__udiv(len, size) + 1) * size)
+        alloc n := min2(size, len - at)
+        if one(20) { at := pick(8192) * 8 }
+        if n > 0 {
+            alloc h := fr + 14
+            ip4_make(proto, src, dst, n)
+            __memcpy(fr + 34, whole + min2(at, len), n)
+            put_be16(h + 4, id)
+            put_be16(h + 6, __lsr(at, 3) | (at + n < len) * 0x2000)
+            put_be16(h + 10, 0)
+            put_be16(h + 10, end16(add16(0, h, 20)))
+            heads := 34
+            comes(34 + n)
+        }
+        left -= 1
+    }
+    heads := 0
+    return 0
+}
+
+proc pieces6(proto, len, whole, hops) {
+    alloc id := some_id(proto)
+    alloc left := 1 + pick(8)
+    alloc size := 8 + (pick(len + 8) & (-8))
+    loop left > 0 {
+        alloc at := one(3) ? pick(len + 1) & (-8) : (pick(__udiv(len, size) + 1) * size)
+        alloc n := min2(size, len - at)
+        alloc more := at + n < len
+        if one(20) { at := pick(8192) * 8 }
+        if n > 0 {
+            ip6_make(44, from_a, to_a, n + 8, hops)
+            put_be16(fr + 54, proto << 8)
+            put_be16(fr + 56, at | more)
+            put_be32(fr + 58, id)
+            __memcpy(fr + 62, whole + min2(at, len), n)
+            heads := 62
+            comes(62 + n)
+        }
+        left -= 1
+    }
+    heads := 0
+    return 0
+}
+
+# With IPv6, sometimes with headers in between and in pieces.
+proc comes6(proto, len) {
+    alloc hops := one(20) ? pick(256) : 255
+    if proto == 58 and __peek8(fr + 54) == 130 { hops := 1 }
+    if pick(6) > 0 { return comes(ip6_make(proto, from_a, to_a, len, hops)) }
+    # Sums are about what is behind all headers.
+    ip6_make(proto, from_a, to_a, len, hops)
+    alloc whole := fr + 0x10000
+    __memcpy(whole, fr + 54, len)
+    if one(2) { return pieces6(proto, len, whole, hops) }
+    alloc next := proto
+    alloc extra := pick(5)
+    alloc before := 0
+    loop extra > 0 {
+        alloc size := 8 * (1 + pick(3))
+        alloc kind := pick(5)
+        alloc type := kind == 0 ? 0 : (kind == 1 ? 43 : (kind == 2 ? 44 : 60))
+        if type == 44 { size := 8 }
+        alloc h := whole - before - size
+        junk(h, size)
+        __poke8(h, next)
+        if type == 44 {
+            alloc id := some_id(proto)
+            put_be16(h + 2, one(4) ? pick(65536) : pick(2))
+            put_be32(h + 4, id)
+        } else {
+            __poke8(h + 1, one(20) ? pick(256) : __lsr(size, 3) - 1)
+            if pick(4) > 0 {                # with options that make sense
+                __poke8(h + 2, 1)
+                __poke8(h + 3, size - 4)
+            }
+        }
+        next := type
+        before += size
+        extra -= 1
+    }
+    alloc all := min2(len + before, 1460)
+    __memcpy(fr + 54, whole - before, all)
+    alloc h := fr + 14
+    put_be16(h + 4, one(20) ? pick(3000) : all)
+    __poke8(h + 6, next)
+    return comes(54 + all)
+}
+
+proc some_packet() {
+    alloc kind := pick(20)
+    if kind == 0 {
+        ether(0x0806)
+        alloc p := fr + 14
+        put_be32(p, 0x00010800)
+        put_be32(p + 4, 0x06040000 + 1 + pick(2))
+        junk(p + 8, 38)
+        if pick(6) > 0 { __memcpy(p + 8, fr + 6, 6) }
+        put_be32(p + 14, who4())
+        put_be32(p + 24, to4())
+        if one(3) { __memset(fr, 0xFF, 6) }
+        return comes(60)
+    }
+    if kind == 1 {
+        ether(pick(65536))
+        junk(fr + 14, 200)
+        return comes(14 + pick(200))
+    }
+    alloc six := one(2)
+    alloc proto := kind < 11 ? 6 : (kind < 14 ? 17 : (six ? 58 : 1))
+    alloc p := fr + (six ? 54 : 34)
+    if six {
+        who6(from_a)
+        to6(to_a)
+    } else {
+        addr_set_v4(from_a, who4())
+        addr_set_v4(to_a, to4())
+    }
+    alloc len := 0
+    if proto == 6 { len := some_segment(p, six) }
+    if proto == 17 { len := some_datagram(p, six) }
+    if proto == 58 { len := some_message6(p) }
+    if proto == 1 {
+        len := some_message4(p)
+        if one(4) {
+            proto := 2
+            len := some_groups4(p)
+            addr_set_v4(to_a, one(2) ? 0xE0000001 : 0xE1020304)
+        }
+    }
+    if one(40) { proto := pick(256) }
+    return six ? comes6(proto, min2(len, 1450)) : comes4(proto, min2(len, 1470))
+}
+
+alloc asks_until       := 0               # when somebody else looks after our address again
+
+proc strangers() {
+    alloc n := pick(6)
+    loop n > 0 {
+        some_packet()
+        n -= 1
+    }
+    # Their machines are found again soon.
+    if one(50) { arp_heard(GATE) }
+    if asks_until != 0 {
+        if one(500) { dhcp_look := 1 }
+        if pit_ticks > asks_until { net_hands_off := 1 }
+    }
+    return 0
+}
+
+# --- The Program ---
+
+alloc H_LISTENS        := 1
+alloc H_STREAM         := 2
+alloc H_DATAGRAMS      := 3
+alloc H_RAW            := 4
+alloc H_PING           := 5
+alloc H_PACKETS        := 6
+
+proc hold(kind, sk) {
+    if sk <= 0 { return 0 }
+    alloc i := 0
+    loop i < HOLDS {
+        if __peek64(held + i * 8) == 0 {
+            __poke64(held + i * 8, sk)
+            __poke64(held_kind + i * 8, kind)
+            __poke64(sk + SK_IN_FILE, 1)
+            if kind >= H_DATAGRAMS and one(4) { some_filter(sk) }
+            if one(2) {
+                alloc says := SKO_SAY_WHY | SKO_SAY_WHY6 | SKO_NO_SUM6_IN | SKO_SAY_TIME | SKO_KEEP | SKO_THIN | SKO_LINGER
+                __poke64(sk + SK_OPTIONS, __peek64(sk + SK_OPTIONS) | (says & (pick(1 << 20) << 28 | pick(1 << 28))))
+                if kind == H_STREAM {
+                    tk_set(sk, TK_KEEP_IDLE, 1 + pick(500))
+                    tk_set(sk, TK_KEEP_EVERY, 1 + pick(500))
+                }
+            }
+            return 1
+        }
+        i += 1
+    }
+    return let_go(kind, sk)
+}
+
+# A filter that looks at any place of what comes, there or not.
+proc some_filter(sk) {
+    alloc prog := addr_a + 2048
+    alloc code := prog + 64
+    alloc n := 1 + pick(12)
+    __memset(prog, 0, 64)
+    __poke16(prog, n)
+    __poke64(prog + 8, code)
+    alloc i := 0
+    loop i < n {
+        alloc size := pick(3) * 8
+        alloc kind := pick(5)
+        __poke64(code + i * 8, 0)
+        __poke16(code + i * 8, kind < 2 ? 0x20 + size : (kind == 2 ? 0x40 + size : (kind == 3 ? 0xB1 : 0x07)))
+        alloc at := one(2) ? pick(100) : pick(1600)
+        if one(3) { at := 0xFFE00000 + pick(2) * 0x100000 + pick(200) - pick(2) * 40 }
+        if one(6) { at := odd_number() }
+        __poke32(code + i * 8 + 4, at)
+        i += 1
+    }
+    __poke16(code + n * 8 - 8, one(2) ? 0x16 : 0x06)
+    return bpf_attach(prog, sk, prog, 16)
+}
+
+proc let_go(kind, sk) {
+    if kind == H_LISTENS or kind == H_STREAM { return stream_close(sk) }
+    if kind == H_PACKETS { return packet_close(sk) }
+    return udp_close(sk)
+}
+
+# Somebody to talk to, at `a`.
+proc somebody(a, six) {
+    if six == 0 { return addr_set_v4(a, one(2) ? FAR + pick(6) : 0x0A000003 + pick(8)) }
+    put_be32(a, 0x20010DB8)
+    __poke64(a + 4, 0)
+    put_be16(a + 4, 5 + pick(2))
+    put_be32(a + 12, 1 + pick(8))
+    if one(2) { addr_near(a, 0x99 + pick(6)) }
+    return a
+}
+
+proc opens() {
+    alloc kind := 1 + pick(8)
+    alloc a := addr_a + 512
+    alloc six := one(2)
+    if kind == H_LISTENS {
+        alloc l := stream_open(SPEAKS_BOTH)
+        if l < 0 { return 0 }
+        tk_set(l, TK_WAY, pick(3))
+        if stream_bind(l, addr_any, 80) != 0 or stream_listen(l, pick(6)) != 0 { return stream_close(l) }
+        return hold(kind, l)
+    }
+    if kind == H_DATAGRAMS {
+        alloc u := udp_open(one(2) ? 5555 + pick(4) : 0, six ? SPEAKS_6 : SPEAKS_4)
+        if u < 0 { return 0 }
+        if one(3) { udp_connect(u, somebody(a, six), one(2) ? 53 : 7777) }
+        if one(3) {
+            net_acquire()
+            if six {
+                put_be32(a, 0xFF020000)
+                __memset(a + 4, 0, 8)
+                put_be32(a + 12, 0x01020304)
+            } else {
+                addr_set_v4(a, 0xE1020304)
+            }
+            mg_join(u, a, 0)
+            net_release()
+        }
+        return hold(kind, u)
+    }
+    if kind == H_RAW { return hold(kind, six ? raw_open(SPEAKS_6, one(2) ? 58 : 6) : raw_open(SPEAKS_4, one(2) ? 1 : 17)) }
+    if kind == H_PING { return hold(kind, icmp_open(six ? SPEAKS_6 : SPEAKS_4)) }
+    if kind == H_PACKETS { return hold(kind, packet_open(one(2) ? SOCK_DGRAM : SOCK_RAW, 3)) }
+    alloc sk := stream_open(six ? SPEAKS_6 : SPEAKS_4)
+    if sk < 0 { return 0 }
+    __poke64(sk + SK_IN_FILE, 1)
+    tk_set(sk, TK_WAY, pick(3))
+    alloc r := stream_connect(sk, somebody(a, six), 1024 + pick(8), pick(3) * 20)
+    if r != 0 and r != NET_EINPROGRESS { return stream_close(sk) }
+    return hold(H_STREAM, sk)
+}
+
+# One call.
+proc acts() {
+    alloc i := pick(HOLDS)
+    alloc sk := __peek64(held + i * 8)
+    alloc kind := __peek64(held_kind + i * 8)
+    alloc a := addr_a + 512
+    if sk == 0 { return opens() }
+    if one(kind == H_STREAM ? 60 : 30) {
+        __poke64(held + i * 8, 0)
+        return let_go(kind, sk)
+    }
+    alloc wait := one(8) ? pick(30) : 0
+    if kind == H_LISTENS { return hold(H_STREAM, stream_accept(sk, wait)) }
+    if kind == H_STREAM {
+        if one(40) { return stream_shutdown(sk) }
+        if one(40) { return stream_leave(sk) }
+        if one(20) { return stream_urgent(sk, one(2)) }
+        if one(20) { return tk_set(sk, TK_NODELAY, one(2)) }
+        alloc size := 1 + pick(one(4) ? 100000 : 3000)
+        if one(2) {
+            alloc next := tk(sk, TK_SND_UNA) + tk(sk, TK_TX_LEN) + (tk(sk, TK_STATE) < TS_ESTABLISHED)
+            stream_fill(read_to, next, size)
+            return stream_put(sk, 0, read_to, size, wait, one(20) ? pick(8) : 0)
+        }
+        alloc got := stream_recv(sk, read_to, size * 2, wait)
+        if got > 0 {
+            checked_in += got
+            stream_check(read_to, tcp_read_at(sk) - got, got, "WRONG: a program reads other bytes than were sent")
+        }
+        return got
+    }
+    alloc six := __peek64(sk + SK_SPEAKS) == SPEAKS_6
+    if kind == H_PACKETS or one(2) { return udp_recv(sk, read_to, 1 + pick(70000), 0, wait) }
+    if one(6) and kind != H_PING {
+        alloc why := why_next(sk)
+        return why > 0 ? kfree(why) : 0
+    }
+    somebody(a, six)
+    alloc n := one(5) ? pick(60000) : pick(1500)
+    if kind == H_DATAGRAMS { return udp_send(sk, a, one(2) ? 53 : 7777, read_to, n) }
+    __poke64(read_to, six ? 0x80 : 8)
+    if kind == H_PING { return icmp_send_with(sk, 0, a, read_to, n) }
+    return raw_send(sk, 0, a, 0, read_to, n)
+}
+
+# A firewall, for some of the runs. More is answered without.
+proc some_rules() {
+    alloc text := addr_a + 3072
+    cstr_copy_omg(text, "in allow ping from network\nin ignore udp 7000-60000\nin allow tcp 80\n", 512)
+    cstr_cat_omg(text, "in refuse tcp from 2001:db8:5::/48\nout refuse udp 7777 to 198.51.100.0/30\n", 512)
+    if one(2) { cstr_cat_omg(text, "in ignore\n", 512) }
+    fw_rules := kcalloc(FW_RULES * RU_SIZE)
+    fw_count := fw_parse(text, fw_rules)
+    expect(fw_count >= 5, "the rules of the firewall make sense")
+    fw_outs := 1
+    fw_state := 1
+    return 0
+}
+
+# What has to be so whatever has come.
+# What a connection knows of the segments on their way, looked at one by one. The kernel does
+# not do that, so nothing may be missing in what lets it pass over them.
+proc segments_are_well(sk) {
+    alloc n := tk(sk, TK_SEG_COUNT)
+    alloc flagged := 0
+    alloc arrived := 0
+    alloc lost := 0
+    alloc gone := 0
+    alloc upto := -1
+    alloc time := tk(sk, TK_RACK_TIME)
+    alloc i := 0
+    loop i < n {
+        alloc e := seg_at(sk, i)
+        alloc flags := __peek32(e + SG_FLAGS)
+        alloc end := __peek32(e + SG_END)
+        flagged += flags != 0
+        arrived += (flags & SGF_SACKED) != 0
+        lost += (flags & SGF_LOST) != 0
+        if (flags & (SGF_SACKED | SGF_LOST)) != 0 { gone += seg_len(e) }
+        expect((flags & SGF_SACKED) == 0 or (flags & SGF_LOST) == 0, "what has arrived is not lost")
+        expect(i == 0 or __peek32(seg_at(sk, i - 1) + SG_END) == __peek32(e + SG_SEQ), "segments have no gaps")
+        if upto >= 0 {
+            expect(seq_diff(end, upto) > 0 or (flags & SGF_SACKED) != 0, "all has arrived that is passed over")
+        }
+        if tk(sk, TK_SACK_OK) != 0 {
+            if (flags & SGF_SACKED) != 0 and (upto < 0 or seq_diff(__peek64(e + SG_UPTO), upto) > 0) { upto := __peek64(e + SG_UPTO) }
+            if (flags & SGF_LOST) != 0 { expect(seq_diff(__peek32(e + SG_SEQ), tk(sk, TK_LOST_FROM)) >= 0, "nothing lost is passed over") }
+            if (flags & (SGF_SACKED | SGF_LOST)) == 0 and __peek64(e + SG_TIME) < time {
+                expect(tk(sk, TK_LOSS_AT) != 0, "somebody looks again for what may be lost")
+            }
+        }
+        i += 1
+    }
+    expect(flagged == tk(sk, TK_SEG_FLAGGED) and arrived == tk(sk, TK_SEG_SACKED), "segments that have arrived are counted")
+    return expect(lost == tk(sk, TK_SEG_LOST) and gone == tk(sk, TK_SEG_GONE), "and those that are lost")
+}
+
+proc all_is_well() {
+    alloc sk := sk_first()
+    alloc many := 0
+    loop sk != 0 {
+        many += 1
+        if tk(sk, SK_KIND) == SK_TCP {
+            alloc una := tk(sk, TK_SND_UNA)
+            alloc out := seq_diff(tk(sk, TK_SND_MAX), una)
+            alloc next := seq_diff(tk(sk, TK_SND_NXT), una)
+            expect(tk(sk, TK_RX_LEN) >= 0 and tk(sk, TK_RX_LEN) <= max2(tk(sk, TK_RX_SIZE), 0), "what waits to be read has its place")
+            expect(tk(sk, TK_TX_LEN) >= 0 and tk(sk, TK_TX_LEN) <= max2(tk(sk, TK_TX_SIZE), 0), "what waits to be sent has its place")
+            expect(tk(sk, TK_STATE) < TS_SYN_SENT or (out >= 0 and next >= 0 and next <= out), "numbers of what was sent are in order")
+            expect(tk(sk, TK_GAPS) >= 0 and tk(sk, TK_GAPS) <= 16, "there are few gaps")
+            if tk(sk, TK_STATE) >= TS_ESTABLISHED { segments_are_well(sk) }
+        } else {
+            expect(tk(sk, SK_RX_COUNT) >= 0 and tk(sk, SK_RX_BYTES) >= 0 and tk(sk, SK_RX_BYTES) <= 2 * UDP_QUEUE_MAX, "few datagrams wait")
+            expect((tk(sk, SK_RX_COUNT) == 0) == (tk(sk, SK_RX_HEAD) == 0), "datagrams are counted")
+        }
+        sk := sk_after(sk)
+    }
+    return expect(many == __peek64(sk_all + QU_COUNT), "sockets are counted")
+}
+
+proc test_anything(times) {
+    held := sys_mmap(4096, -1, 0x22)
+    held_kind := held + 2048
+    read_to := sys_mmap(0x40000, -1, 0x22)
+    late := sys_mmap(LATE * OUT_SIZE, -1, 0x22)
+    from_a := addr_a + 1024
+    to_a := addr_a + 1040
+    meanwhile := strangers
+    if one(3) { some_rules() }
+    loop times > 0 {
+        times -= 1
+        acts()
+        all_is_well()
+        if one(3) { net_round() }
+        if one(300) { rounds(pick(2000)) }
+        if one(100) {
+            saw := dns_sees
+            dns_forget()
+            dns_lookup(omg_cstr("example.com"), addr_a + 256, one(2) ? SPEAKS_4 : SPEAKS_6)
+            saw := 0
+            dns_frame := 0
+        }
+        if one(1500) {
+            asks_until := pit_ticks + 500 + pick(5000)
+            if dhcp_acquire() { dhcp_keep() }
+            asks_until := 0
+            net_hands_off := 0
+            ip_configure(US, 0xFFFFFF00, GATE, NAMES, MADE_DHCP)
+            arp_heard(GATE)
+        }
+    }
+    meanwhile := 0
+    fw_state := 0
+    if fw_rules != 0 { kfree(fw_rules) }
+    fw_rules := 0
+    # The program ends. What others have left here has to be gone soon.
+    alloc i := 0
+    loop i < HOLDS {
+        alloc sk := __peek64(held + i * 8)
+        if sk != 0 { let_go(__peek64(held_kind + i * 8), sk) }
+        i += 1
+    }
+    return 0
+}
+
+# --- All of It --------------------------------------------------------------------------
+
+proc number_at(p) {
+    alloc v := 0
+    loop __peek8(p) != 0 {
+        v := v * 10 + __peek8(p) - 48
+        p += 1
+    }
+    return v
+}
+
+# The connections that are still there, and how long the pieces of memory are that nobody has
+# given back: that says what they are.
+proc what_is_left(since) {
+    alloc sk := sk_first()
+    loop sk != 0 {
+        show("a socket of kind", tk(sk, SK_KIND))
+        show("  state", tk(sk, TK_STATE))
+        show("  bytes to send", tk(sk, TK_TX_LEN))
+        show("  times it was sent", tk(sk, TK_RTX_TRIES))
+        show("  ticks until the next", tk(sk, TK_RTX_AT) - pit_ticks)
+        sk := sk_after(sk)
+    }
+    alloc i := 0
+    alloc shown := 0
+    loop i < FENCE_SLOTS and shown < 40 {
+        if __peek64(fence_sizes + i * 16) > since {
+            put_int(__peek64(fence_sizes + i * 16 + 8))
+            put_char(32)
+            shown += 1
+        }
+        i += 1
+    }
+    return put_char(10)
+}
+
+# A frame from a program that gives it as a list of two pieces. While the kernel is at it,
+# another thread makes the second one shorter: `after` so many copies, or never with 0.
+proc frame_in_pieces(sk, p, list, after) {
+    __poke64(list + 24, 700)
+    thread_puts_at := list + 24
+    thread_puts := 1
+    thread_waits := after
+    alloc r := packet_send(p, sk, list, 2, 1, 0, 0)
+    thread_waits := 0
+    return r
+}
+
+# What a program gives as a list, it can change until the kernel has read it for the last
+# time. Then nothing goes out: what is missing would be what was in the kernel's memory.
+proc test_changing_list() {
+    alloc p := kcalloc(P_BUF + 8)
+    __poke64(p + P_BUF, kcalloc(4096))
+    alloc bytes := kcalloc(1500)
+    alloc list := kcalloc(32)
+    __memset(bytes, 0x55, 1500)
+    __poke64(list, bytes)
+    __poke64(list + 8, 100)
+    __poke64(list + 16, bytes + 100)
+    alloc sk := packet_open(SOCK_RAW, 0x88B5)
+    tk_set(sk, PK_CARD, NET_IFACE)
+    alloc from := out_n
+    expect(frame_in_pieces(sk, p, list, 0) == 800 and out_n == from + 1, "a frame in two pieces goes out")
+    # The lengths are read with the first two copies, and the bytes with four more.
+    alloc after := 2
+    loop after <= 4 {
+        from := out_n
+        expect(frame_in_pieces(sk, p, list, after) == 0 - EFAULT, "a list that gets shorter is a mistake")
+        expect(out_n == from, "and nothing goes out")
+        after += 1
+    }
+    expect(frame_in_pieces(sk, p, list, 5) == 800, "later it does not matter")
+    packet_close(sk)
+    kfree(list)
+    kfree(bytes)
+    kfree(__peek64(p + P_BUF))
+    return kfree(p)
+}
+
+proc main(stack) {
+    start()
+    if __peek64(stack) < 3 {
+        test_short()
+        test_challenges()
+        test_unreachable()
+        test_dns_port()
+        test_numbers()
+        test_server_stays()
+        test_many_routers()
+        test_many_servers()
+        test_shorter_line()
+        test_nothing_lost()
+        test_dhcp_woken()
+        test_work()
+        test_changing_list()
+        say("ok what was possible once")
+        return 0
+    }
+    # Room for what the machine says to itself stays once it is there.
+    alloc sk := udp_open(0, SPEAKS_BOTH)
+    udp_send(sk, addr_self, 9, fr, 10)
+    udp_close(sk)
+    rounds(100)
+    dhcp_starts()
+    bpf_words := kcalloc(BPF_WORDS * 4)
+    alloc before := heap_out
+    alloc since := fence_at
+    luck := number_at(__peek64(stack + 24))
+    rng_state := luck * 7919
+    test_anything(number_at(__peek64(stack + 16)))
+    show("frames came", came)
+    show("frames went", out_n)
+    show("most memory", heap_most)
+    show("bytes sent", checked_out)
+    show("bytes read", checked_in)
+    udp_close(dhcp_sk)
+    rounds(100000)
+    net_acquire()
+    nd_forget()
+    net_release()
+    rounds(1000)
+    show("left", heap_out - before)
+    if heap_out > before { what_is_left(since) }
+    expect(heap_out <= before, "all memory comes back")
+    # What is counted wrong adds up, until the kernel thinks that nothing is left.
+    expect(tcp_memory == 0 and __peek64(tcp_late + QU_COUNT) == 0, "and is counted right for TCP")
+    expect(fr_bytes == 0 and fr_count == 0, "and for packets in pieces")
+    alloc l := listens(80)
+    ip_configure(US, 0xFFFFFF00, GATE, NAMES, MADE_DHCP)
+    arp_heard(GATE)
+    called_by(l, FAR, 2000, 7000)
+    say("ok any packet at all")
+    return 0
+}

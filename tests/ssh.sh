@@ -253,6 +253,15 @@ wait $FORWARD 2> /dev/null
 printf 'Host first\n HostName 127.0.0.1\n Port %s\nHost second\n HostName 127.0.0.1\n Port %s\n ProxyJump first\nHost *\n IdentityFile %s\n UserKnownHostsFile %s\n BatchMode yes\n' \
     "$HERE" "$HERE" "$W/one" "$W/known" > "$W/config"
 assert_eq "over another computer, by the settings" "there" "$(within 40 "$W/bin/ssh" -F "$W/config" second 'echo there' < /dev/null 2>&1)"
+# The address of a repository or a link may have somebody else's words in it.
+printf 'Host *.example\n    ProxyCommand echo %%h %%r >&2\n' > "$W/proxy"
+through() { (cd "$W" && within 30 "$W/bin/ssh" -F "$W/proxy" "$@" true < /dev/null 2>&1 | head -1); }
+assert_eq "names go into the command for the way there" "a-1.example DOMAINada" "$(through -l 'DOMAIN\ada' a-1.example)"
+through '$(touch made).example' > /dev/null
+through 'a;touch made;.example' > /dev/null
+through -l '`touch made`' a.example > /dev/null
+through $'x\ntouch made #@a.example' > /dev/null
+assert_eq "but no commands of their own" "" "$(ls "$W/made" 2> /dev/null)"
 
 section "SSH: who gets in, and what they may do"
 # ssh_with <options before the key> <ssh's arguments...>
@@ -294,7 +303,16 @@ kill $SSH_PID
 ssh_again -o "DenyUsers $USER" -o "StrictModes no"
 assert_eq "somebody who is not wanted" "255" "$($T -p "$PORT" 127.0.0.1 true < /dev/null > /dev/null 2>&1; echo $?)"
 kill $SSH_PID
-for wrong in "Nonsense yes" "PermitEmptyPasswords yes" "PermitRootLogin maybe" "MaxAuthTries many" "Port 99999" "Match User ada"; do
+ssh_again -o "DenyUsers somebody-else" -o "DenyUsers $USER" -o "StrictModes no"
+assert_eq "nor when that is in a second line" "255" "$($T -p "$PORT" 127.0.0.1 true < /dev/null > /dev/null 2>&1; echo $?)"
+kill $SSH_PID
+# Whoever may only do one thing can still write their own list of keys.
+ssh_again -o "ForceCommand echo only this" -o "StrictModes no"
+echo "command=\"echo what I want\" $(cat "$W/one.pub")" > "$W/keys/mine"
+assert_eq "the command of the computer counts before that of a key" "only this" "$($T -p "$PORT" 127.0.0.1 id < /dev/null 2> /dev/null)"
+cat "$W/one.pub" > "$W/keys/mine"
+kill $SSH_PID
+for wrong in "Nonsense yes" "PermitEmptyPasswords yes" "PermitRootLogin maybe" "MaxAuthTries many" "Port 99999" "Match User ada" "DenyUsers ada eve@10.0.0.1" "DenyGroups a,b"; do
     echo "$wrong" > "$W/wrong.conf"
     assert_eq "a setting that makes no sense: $wrong" "1" "$("$W/bin/sshd" -t -f "$W/wrong.conf" -h "$W/host" > "$W/out" 2>&1; echo $?)"
 done
@@ -303,6 +321,41 @@ section "SSH: callers who mean no good"
 ssh_begin small "LoginGraceTime 2" "MaxStartups 6"
 assert_eq "ten who say nothing from one address" "3 taken, and not for long" "$(within 60 "$W/helper" silent "$PORT" 10)"
 assert_eq "and then others get in again" "in" "$($T -p "$PORT" 127.0.0.1 'echo in' < /dev/null 2> /dev/null)"
+kill $SSH_PID
+if command -v python3 > /dev/null; then
+    ssh_begin full "MaxStartups 4"
+    python3 -c '
+import socket, sys, time
+held = []
+for i in range(4):
+    s = socket.socket()
+    s.bind((f"127.0.1.{i % 2 + 1}", 0))
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+    s.recv(5)
+    held.append(s)
+print("all places are taken", flush=True)
+time.sleep(30)' "$PORT" > "$W/held" 2>&1 &
+    holder=$!
+    tries=0
+    until [ -s "$W/held" ] || [ $tries -ge 200 ]; do sleep 0.05; tries=$((tries + 1)); done
+    assert_eq "two addresses that say nothing do not keep a third one out" "all places are taken, in" \
+        "$(cat "$W/held"), $($T -p "$PORT" 127.0.0.1 'echo in' < /dev/null 2> /dev/null)"
+    kill $holder $SSH_PID
+fi
+assert_eq "the time does not tell which names there are" "late, late" "$(within 30 "$W/helper" unknown "$HERE" "$USER" nobody-like-that)"
+# The service listens with root's rights for those who want ports of this computer.
+ssh_begin wide "GatewayPorts yes"
+assert_eq "nobody has it listen at a place in the files" "yes no no yes" "$(within 30 "$W/helper" listen "$PORT" "$W/one" 127.0.0.1 "unix:$W/socket" "$W/socket" localhost)$(ls "$W/socket" 2> /dev/null)"
+kill $SSH_PID
+ssh_begin words "PerSourcePenalties no"
+# The work for a password grows with the square of its length. Who cannot read /etc/shadow
+# takes none, and ends the connection.
+assert_eq "a password of 25,000 letters keeps nobody busy" "soon" "$(within 60 "$W/helper" login "$PORT" nobody-like-that password 25000 | sed 's/.*, //')"
+within 60 "$W/helper" login "$PORT" $'eve\nroot is in from 10.0.0.1:22, with a password' other 1 > /dev/null
+within 60 "$W/helper" login "$PORT" "$(printf '%0100000d' 0)" other 1 > /dev/null
+assert_eq "nobody writes lines of their own into the log" "eve?root is in from 10.0.0.1:22, with a password from 127.0.0.1 was not let in (other)" \
+    "$(grep 'root is in' "$W/words.log" | sed 's/\(127.0.0.1\):[0-9]*/\1/')"
+assert_eq "nor long ones" "" "$(grep '.\{1000\}' "$W/words.log" | cut -c1-100)"
 kill $SSH_PID
 assert_eq "150 who say broken things" "some got in" "$(within 300 "$W/helper" broken "$HERE" "$W/one" 1 150)"
 # On a busy computer some of them are still busy with the last words of those. While they are,

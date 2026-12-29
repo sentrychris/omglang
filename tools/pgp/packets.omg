@@ -1,0 +1,275 @@
+;;;omg
+
+# tools/pgp/packets.omg
+#
+# What OpenPGP is written in (RFC 9580, and RFC 4880 before it): packets, their numbers, and the
+# letters that a mail can carry them in.
+#
+#     for a in packets.unarmored(b) { emit a.kind }     # "MESSAGE", "PUBLIC KEY BLOCK", "SIGNATURE"
+#     for p in packets.read(a.data) { emit p.tag }      # {tag, body}
+#     alloc b := packets.write(packets.LITERAL, body)
+#     packets.armored("MESSAGE", b)
+#
+# What makes no sense raises BROKEN.
+
+import "std/str" as str
+
+alloc BROKEN := "what stands there is damaged"
+
+alloc SESSION := 1             # the key of a message, encrypted for one key
+alloc SIGNATURE := 2
+alloc SESSION_2 := 3           # the same with a password
+alloc ONE_PASS := 4            # says in front of a message which signature stands behind it
+alloc SECRET := 5
+alloc PUBLIC := 6
+alloc SECRET_SUB := 7
+alloc PACKED := 8
+alloc SEALED_OLD := 9          # without any proof that nobody changed it
+alloc LITERAL := 11
+alloc USER := 13
+alloc PUBLIC_SUB := 14
+alloc PICTURE := 17
+alloc SEALED := 18
+alloc SEALED_GNU := 20         # GnuPG's own
+
+alloc MANY := 20_000           # packets in one message
+
+# --- packets ----------------------------------------------------------------------------------
+
+proc read(b) {
+    alloc out := []
+    alloc at := 0
+    loop at < length(b) {
+        if (b[at] & 0x80) == 0 or length(out) > MANY { raise(BROKEN) }
+        alloc tag := b[at] & 0x3F
+        if (b[at] & 0x40) == 0 {
+            # the old way: the tag has four bits, and two say how long the length is
+            alloc how := tag & 3
+            tag >>= 2
+            alloc end := length(b)
+            at += 1
+            if how < 3 {
+                alloc wide := [1, 2, 4][how]
+                end := at + wide + number(b, at, wide)
+                at += wide
+            }
+            if end > length(b) { raise(BROKEN) }
+            append(out, {tag: tag, body: b[at:end]})
+            at := end
+            continue
+        }
+        at += 1
+        alloc parts := []
+        loop true {
+            alloc [size, next, more] := _size(b, at)
+            if next + size > length(b) { raise(BROKEN) }
+            append(parts, b[next:next + size])
+            at := next + size
+            if not more { break }
+        }
+        append(out, {tag: tag, body: length(parts) == 1 ? parts[0] : together(parts)})
+    }
+    return out
+}
+# [how long, where it begins, whether another part follows]
+proc _size(b, at) {
+    if at >= length(b) { raise(BROKEN) }
+    alloc n := b[at]
+    if n < 192 { return [n, at + 1, false] }
+    if n < 224 { return [(n - 192) * 256 + number(b, at + 1, 1) + 192, at + 2, false] }
+    if n < 255 { return [1 << (n & 31), at + 1, true] }
+    return [number(b, at + 1, 4), at + 5, false]
+}
+proc write(tag, body) { return to_bytes([0xC0 | tag]) + size(length(body)) + body }
+proc size(n) {
+    if n < 192 { return to_bytes([n]) }
+    if n < 8384 { return to_bytes([(n - 192 >> 8) + 192, (n - 192) & 255]) }
+    return to_bytes([255]) + big(n, 4)
+}
+
+proc together(parts) {
+    alloc n := 0
+    for p in parts { n += length(p) }
+    alloc out := bytes_repeat(0, n)
+    alloc at := 0
+    for p in parts {
+        bytes_copy(p, 0, out, at, length(p))
+        at += length(p)
+    }
+    return out
+}
+
+# --- numbers ----------------------------------------------------------------------------------
+
+proc number(b, at, count) {
+    if at + count > length(b) { raise(BROKEN) }
+    alloc v := 0
+    for i in at..at + count { v := (v << 8) | b[i] }
+    return v
+}
+proc big(v, count) { return to_bytes([(v >> (8 * (count - 1 - i))) & 255 for i in 0..count]) }
+
+# `count` bytes at a place, and where the next ones begin.
+proc piece(b, at, count) {
+    if at + count > length(b) { raise(BROKEN) }
+    return [b[at:at + count], at + count]
+}
+# A large number, highest byte first and without zeros in front, and what follows it.
+proc large(b, at) {
+    alloc bits := number(b, at, 2)
+    return piece(b, at + 2, (bits + 7) // 8)
+}
+proc put_large(b) {
+    alloc i := 0
+    loop i < length(b) and b[i] == 0 { i += 1 }
+    if i == length(b) { return to_bytes([0, 0]) }
+    alloc top := b[i]
+    alloc bits := (length(b) - i) * 8
+    loop top < 128 {
+        top <<= 1
+        bits -= 1
+    }
+    return big(bits, 2) + b[i:]
+}
+# With zeros in front again.
+proc filled(b, count) {
+    if length(b) > count { raise(BROKEN) }
+    return length(b) == count ? b : bytes_repeat(0, count - length(b)) + b
+}
+alloc DIGITS := "0123456789ABCDEF"
+proc hex(b) { return list_join([DIGITS[v >> 4] + DIGITS[v & 15] for v in b], "") }
+
+# --- as text ----------------------------------------------------------------------------------
+
+alloc DASHES := string_bytes("-----BEGIN PGP ")
+
+# Each block that stands there: {kind, data, from, to}. The sum behind it is not looked at: it
+# protects nothing, and some leave it out (RFC 9580, 6.1).
+proc unarmored(b) {
+    alloc out := []
+    alloc at := 0
+    loop at < length(b) and length(out) < 100 {
+        alloc from := _find(b, DASHES, at)
+        if from < 0 { break }
+        at := from + length(DASHES)
+        if from > 0 and b[from - 1] != 10 { continue }
+        alloc line := _line(b, at)
+        alloc kind := str.trim(bytes_to_string(_plain(b[at:line[0]])))
+        if length(kind) < 5 or kind[-5:] != "-----" { continue }
+        kind := kind[:-5]
+        # a signed text begins like this too, but is no block
+        if kind == "SIGNED MESSAGE" { continue }
+        # lines about it, up to an empty one
+        alloc p := line[1]
+        loop p < length(b) {
+            alloc l := _line(b, p)
+            alloc empty := true
+            for i in p..l[0] { if b[i] != 32 and b[i] != 9 and b[i] != 13 { empty := false } }
+            p := l[1]
+            if empty { break }
+        }
+        alloc end := _find(b, string_bytes("-----END PGP "), p)
+        if end < 0 { break }
+        append(out, {kind: kind, data: _from_letters(b, p, end), from: from, to: _line(b, end)[1]})
+        at := end
+    }
+    return out
+}
+proc _plain(b) { return to_bytes([c < 128 ? c : 63 for c in b[:200]]) }
+# Base64, up to the line with the sum, which begins with "=".
+proc _from_letters(b, at, end) {
+    if length(VALUES) == 0 {
+        VALUES := bytes_repeat(64, 256)
+        for i in 0..64 { VALUES[ascii(LETTERS[i])] := i }
+    }
+    alloc values := VALUES
+    alloc out := bytes_repeat(0, (end - at) // 4 * 3 + 3)
+    alloc n := 0
+    alloc v := 0
+    alloc have := 0
+    loop at < end {
+        alloc c := b[at]
+        at += 1
+        alloc x := values[c]
+        if x == 64 {
+            if c == 61 { break }
+            continue
+        }
+        v := (v << 6 | x) & 0xFFFFFF
+        have += 1
+        if have == 4 {
+            out[n] := v >> 16
+            out[n + 1] := (v >> 8) & 255
+            out[n + 2] := v & 255
+            n += 3
+            have := 0
+        }
+    }
+    if have == 1 { raise(BROKEN) }
+    if have > 1 {
+        v <<= 6 * (4 - have)
+        out[n] := (v >> 16) & 255
+        out[n + 1] := (v >> 8) & 255
+        n += have - 1
+    }
+    return out[:n]
+}
+alloc LETTERS := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+alloc VALUES := to_bytes([])
+proc _letters(b) {
+    alloc codes := string_bytes(LETTERS)
+    alloc n := length(b)
+    alloc out := bytes_repeat(61, (n + 2) // 3 * 4 + (n + 47) // 48 * 2)
+    alloc to := 0
+    alloc at := 0
+    loop at < n {
+        alloc v := (b[at] << 16) | ((at + 1 < n ? b[at + 1] : 0) << 8) | (at + 2 < n ? b[at + 2] : 0)
+        out[to] := codes[v >> 18]
+        out[to + 1] := codes[(v >> 12) & 63]
+        if at + 1 < n { out[to + 2] := codes[(v >> 6) & 63] }
+        if at + 2 < n { out[to + 3] := codes[v & 63] }
+        to += 4
+        at += 3
+        if at % 48 == 0 or at >= n {
+            out[to] := 13
+            out[to + 1] := 10
+            to += 2
+        }
+    }
+    return out
+}
+# [where the line ends, where the next one begins]
+proc _line(b, at) {
+    alloc i := at
+    loop i < length(b) and b[i] != 10 { i += 1 }
+    return [i, i < length(b) ? i + 1 : i]
+}
+proc _find(b, what, at) {
+    alloc last := length(b) - length(what)
+    alloc first := what[0]
+    loop at <= last {
+        if b[at] == first {
+            alloc i := 1
+            loop i < length(what) and b[at + i] == what[i] { i += 1 }
+            if i == length(what) { return at }
+        }
+        at += 1
+    }
+    return -1
+}
+
+proc armored(kind, b) {
+    return string_bytes(f"-----BEGIN PGP {kind}-----\r\n\r\n") + _letters(b) + string_bytes("=") + _letters(big(_sum(b), 3)) + string_bytes(f"-----END PGP {kind}-----\r\n")
+}
+# The sum behind it, which older programs want to see (CRC-24).
+proc _sum(b) {
+    alloc c := 0xB704CE
+    for v in b {
+        c ^= v << 16
+        for bit in 0..8 {
+            c <<= 1
+            if (c & 0x1000000) != 0 { c ^= 0x1864CFB }
+        }
+    }
+    return c
+}

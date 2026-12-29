@@ -2,65 +2,17 @@
 
 import { before, test } from 'node:test';
 import * as assert from 'node:assert/strict';
-import * as fs from 'node:fs';
-import * as path from 'node:path';
 
-import * as oniguruma from 'vscode-oniguruma';
 import * as textmate from 'vscode-textmate';
 
-const VSCODE = path.resolve(__dirname, '..', '..');
-const REPO = path.resolve(VSCODE, '..');
+import * as colours from './colours';
 
 let grammar: textmate.IGrammar;
 let markdown: textmate.IGrammar;
 
-before(async () => {
-    const wasm = fs.readFileSync(require.resolve('vscode-oniguruma/release/onig.wasm'));
-    await oniguruma.loadWASM(wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength) as ArrayBuffer);
-    const files: Record<string, string> = {
-        'source.omg': 'omg.tmLanguage.json',
-        'markdown.omg.codeblock': 'omg.markdown-injection.tmLanguage.json'
-    };
-    const registry = new textmate.Registry({
-        onigLib: Promise.resolve({
-            createOnigScanner: (patterns: string[]) => new oniguruma.OnigScanner(patterns),
-            createOnigString: (s: string) => new oniguruma.OnigString(s)
-        }),
-        loadGrammar: async (scope: string) => {
-            if (scope === 'text.html.markdown') {
-                // A stand-in for VS Code's Markdown grammar: plain text for the injection to land in.
-                return textmate.parseRawGrammar(JSON.stringify({ scopeName: scope, patterns: [] }), 'markdown.json');
-            }
-            const file = files[scope];
-            if (!file) return null;
-            const p = path.join(VSCODE, 'syntaxes', file);
-            return textmate.parseRawGrammar(fs.readFileSync(p, 'utf8'), p);
-        },
-        getInjections: (scope: string) => (scope === 'text.html.markdown' ? ['markdown.omg.codeblock'] : undefined)
-    });
-    grammar = (await registry.loadGrammar('source.omg')) as textmate.IGrammar;
-    markdown = (await registry.loadGrammar('text.html.markdown')) as textmate.IGrammar;
-});
+before(async () => { ({ grammar, markdown } = await colours.grammars()); });
 
-interface Tok {
-    line: number;
-    text: string;
-    scopes: string;
-}
-
-function tokenize(source: string, g: textmate.IGrammar = grammar): Tok[] {
-    const out: Tok[] = [];
-    let stack = textmate.INITIAL;
-    source.split('\n').forEach((line, i) => {
-        const r = g.tokenizeLine(line, stack);
-        for (const t of r.tokens) {
-            const text = line.slice(t.startIndex, t.endIndex);
-            if (text.trim() !== '') out.push({ line: i + 1, text, scopes: t.scopes.slice(1).join(' ') });
-        }
-        stack = r.ruleStack;
-    });
-    return out;
-}
+const tokenize = (source: string, g: textmate.IGrammar = grammar): colours.Tok[] => colours.tokenize(source, g);
 
 /** The scopes of the nth token whose text is exactly `text`. */
 function scopeOf(source: string, text: string, nth = 1): string {
@@ -231,7 +183,8 @@ test('types', () => {
 });
 
 test('kinds of errors', () => {
-    const src = 'try { f() } except err: KeyError | Lost { emit {a: err} } except { raise() }';
+    const src = 'try { f() } except err: KeyError | Lost | FileError.NotFound { emit {a: err} } except { raise() }';
+    has(src, 'FileError.NotFound', 'entity.name.type');
     has(src, 'except', 'keyword.control.exception');
     has(src, 'err', 'variable.other.readwrite');
     has(src, 'KeyError', 'entity.name.type');
@@ -300,29 +253,6 @@ test('what OMG does not have is marked', () => {
     has('emit a || b', '||', 'invalid.illegal');
     has('emit !a', '!', 'invalid.illegal');
     has('emit 1;', ';', 'invalid.illegal');
-});
-
-test('nothing in the repository is marked invalid', () => {
-    const files: string[] = [];
-    const walk = (dir: string): void => {
-        for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
-            if (d.name === 'node_modules' || d.name === '.git' || d.name === 'target') continue;
-            const p = path.join(dir, d.name);
-            if (d.isDirectory()) walk(p);
-            else if (d.name.endsWith('.omg')) files.push(p);
-        }
-    };
-    walk(REPO);
-    assert.ok(files.length > 100);
-    const bad: string[] = [];
-    for (const p of files) {
-        const rel = path.relative(REPO, p).split(path.sep).join('/');
-        if (rel.includes('conformance/fail/') || rel.startsWith('tests/syntax/')) continue;
-        for (const t of tokenize(fs.readFileSync(p, 'utf8'))) {
-            if (t.scopes.includes('invalid.')) bad.push(rel + ':' + t.line + ' ' + JSON.stringify(t.text));
-        }
-    }
-    assert.deepEqual(bad.slice(0, 20), []);
 });
 
 test('OMG inside a Markdown code fence', () => {

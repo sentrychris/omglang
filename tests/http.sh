@@ -79,8 +79,7 @@ http_wait_exit() {
 
 http_stop() {
     [ -n "$HTTP_PID" ] || return 0
-    kill "$HTTP_PID" 2>/dev/null
-    wait "$HTTP_PID" 2>/dev/null
+    stop_program "$HTTP_PID"
     HTTP_PID=""
 }
 
@@ -363,6 +362,11 @@ EOF
     assert_contains "Expect: 100-continue is told to go on" "HTTP/1.1 100 Continue" "$out"
     assert_contains "and the body is then read" "hello" "$(printf '%s\n' "$out" | tail -n 2)"
     assert_contains "requests are written to the access log" '"GET /hello/world HTTP/1.1" 200 13' "$(cat "$HTTP_W/app.log")"
+    # What a client sends may be put into a note about it: with a line of its own, and with
+    # signs that colour a terminal, one of them (U+009B) not in ASCII.
+    http_code "http://127.0.0.1:$HTTP_PORT/later/x%0A10.0.0.9%20says%20hello%1B%5B31m%C2%9B0m%C3%BC" >/dev/null
+    assert_eq "a client cannot write a line of its own into the log" "" "$(grep '^10.0.0.9' "$HTTP_W/app.log")"
+    assert_contains "nor speak to a terminal" 'GET /later/x\x0A10.0.0.9 says hello\x1B[31m\x9B0mü failed' "$(cat "$HTTP_W/app.log")"
 
     # === Limits and timeouts ==============================================
     section "HTTP: limits and timeouts"
@@ -423,8 +427,7 @@ EOF
             assert_contains "and listen() returns to the program" "stopped" "$(tail -n 1 "$HTTP_W/strict.log")"
             assert_eq "new connections are refused once it has" "000" "$(http_code -m 2 "$strict/hello/x")"
         else
-            kill "$strict_pid" 2>/dev/null
-            wait "$strict_pid" 2>/dev/null
+            stop_program "$strict_pid"
         fi
         HTTP_PID=""
     fi

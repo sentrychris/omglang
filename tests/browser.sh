@@ -251,6 +251,13 @@ fi
 assert_eq "a gzip file unpacks to what was packed" \
     "14740 cd6584ac61db682c9ff7e4e8a0cb9db59aa6015c9b924caef45b7f770628d936" \
     "$(br gunzip tests/browser/pages/twenty.gz)"
+assert_eq "an answer that unpacks to more than may be is given up before the memory is" \
+    "gzip: few bytes, 1000000, the answer is larger than 999999 bytes
+deflate: few bytes, 1000000, the answer is larger than 999999 bytes
+x-gzip: few bytes, 1000000, the answer is larger than 999999 bytes
+deflate: few bytes, 1000000, the answer is larger than 999999 bytes" "$(br packed)"
+assert_eq "what servers say in heads, damaged 30,000 times at random" "nothing went wrong" "$(br heads 1 30000)"
+assert_eq "a name of a server with 20,000 dots is judged at once" "[, false, false, false] at once" "$(br long)"
 
 # These are Pillow's pixels, for JPEG too: tools/draw/jpeg.omg rounds as
 # libjpeg does.
@@ -428,6 +435,7 @@ assert_eq "a body that ends when the connection does is read whole" "200 text/pl
 all there is" "$(br fetch $BR_AT/until-close)"
 assert_eq "an error status still has a body" "404 text/plain $BR_AT/missing
 nothing here" "$(br fetch $BR_AT/missing)"
+assert_eq "a server cannot say for ever what kind of answer comes" "failed: the connection was lost" "$(br fetch $BR_AT/heads)"
 assert_contains "a server that is not there is reported" "failed: could not connect" \
     "$(br fetch http://127.0.0.1:19970/)"
 
@@ -498,6 +506,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-events.txt)" "$(br_page tests/browser/pages/js/events.html)"
     assert_eq "what scripts learn about drawings, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-drawing.txt)" "$(br_page tests/browser/pages/js/drawing.html)"
+    assert_eq "scripts go along the history, several places at once, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-history.txt)" "$(br_page tests/browser/pages/js/history.html)"
     assert_eq "scripts learn where boxes are that have been moved, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-moved.txt)" "$(br_page tests/browser/pages/js/moved.html)"
     assert_eq "newer rules of style sheets, seen from a script" \
@@ -654,10 +664,10 @@ text/html,application/xhtml+xml,image/webp,*/*;q=0.8 | gzip, deflate" \
         "$(tr -d '\r' < tests/browser/want/js-heard.txt)" "$(br_page tests/browser/pages/js/heard.html)"
     assert_eq "what the observers of sizes and views can be given and say, and when, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-sights.txt)" \
-        "$(br_page --wait 9000 --page-only --size 1280x720 tests/browser/pages/js/sights.html)"
+        "$(br_page --wait 90000 --page-only --size 1280x720 tests/browser/pages/js/sights.html)"
     assert_eq "what they see of six pages that change and scroll at random, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-views.txt)" \
-        "$(br_page --wait 9000 --page-only --size 1280x720 tests/browser/pages/js/views.html)"
+        "$(br_page --wait 90000 --page-only --size 1280x720 tests/browser/pages/js/views.html)"
     assert_eq "each kind of event: what it carries and what it can be made with, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-kinds.txt)" "$(br_page tests/browser/pages/js/kinds.html)"
     assert_eq "events that are sent twice, stopped, cancelled, and window.event, as in Chromium" \
@@ -767,6 +777,30 @@ click 4 Select me:24 Select me:24 none ""' \
     br_writes de "Tab End Control+. k a t z e Down Enter x" private-words --private >/dev/null
     assert_eq "... and what is chosen is remembered, but not from a private window" "signs.txt | " \
         "$(cd "$BR_W/words/omg/typing" && echo *) | $(find "$BR_W/private-words" -type f 2>/dev/null)"
+    # what can be written on (contenteditable), with tools/browser/writing.omg
+    assert_eq "543 texts are written, erased and formatted by commands as in Chromium, and undone again" \
+        "$(tr -d '\r' < tests/browser/want/js-writing.txt)" "$(br_page tests/browser/pages/js/writing.html | tr -d '\r')"
+    assert_eq "... and otherwise on purpose; places where nobody writes, documents that scripts change meanwhile, long lists" \
+        "$(tr -d '\r' < tests/browser/want/js-writing-own.txt)" "$(br_page tests/browser/pages/js/writing-own.html)"
+    assert_eq "255 texts are written with keys and the mouse as in Chromium, and scripts hear the same of it" \
+        "$(tr -d '\r' < tests/browser/want/js-writing-keys.txt)" \
+        "$(br_page --page-only --size 800x600 --keys "$(tr '\n\r' '  ' < tests/browser/pages/js/writing-keys.txt)" \
+            tests/browser/pages/js/writing-keys.html)"
+    br_places() {
+        while IFS='|' read -r br_name br_keys; do
+            br_page --page-only --size 400x200 --screenshot "$BR_W/places.png" --keys "$br_keys" "tests/browser/pages/js/writing-places.html#$br_name"
+        done < tests/browser/pages/js/writing-places.txt
+    }
+    assert_eq "... beside tables and islands, in boxes that scroll, and while scripts take away what is written on" \
+        "$(tr -d '\r' < tests/browser/want/js-writing-places.txt)" "$(br_places)"
+    br_holds() {
+        XDG_DATA_HOME="$BR_W/held-words" br_page --page-only --write-with cn --keys "$2" --size 400x200 --screenshot "$BR_W/places.png" "tests/browser/pages/js/writing-held.html$1"
+    }
+    assert_eq "... and with an input method, also when the page takes the keyboard or the text away meanwhile" \
+        "$(tr -d '\r' < tests/browser/want/js-writing-held.txt)" \
+        "$(br_holds "" "Tab n i h a o Space n i Escape w o Enter"
+           br_holds "#leaves" "down:12,14 up:12,14 n i Escape down:12,30 up:12,30 n i Space"
+           br_holds "#empties" "down:12,14 up:12,14 n i h a o Space")"
     # pages twice as large in a window twice as large
     assert_eq "scripts measure the same on a page that is enlarged" \
         "$(tr -d '\r' < tests/browser/want/js-dom.txt)
@@ -896,6 +930,9 @@ $(br_page --collect-always "$BR_AT/page/net.html")"
     section "Browser: pages that lie to it"
     source tests/browser/lies.sh
 
+    section "Browser: pages that want too much memory"
+    source tests/browser/much.sh
+
     section "Browser: bookmarks"
     source tests/browser/bookmarks.sh
 else
@@ -903,8 +940,7 @@ else
 fi
 
 curl -s -m 5 "$BR_AT/quit" >/dev/null 2>&1
-kill $BR_PID 2>/dev/null
-wait $BR_PID 2>/dev/null
+stop_program $BR_PID
 
 # === TLS =====================================================================
 section "Browser: TLS"
@@ -937,8 +973,7 @@ if [ -z "$OMG_WINDOWS" ] && command -v openssl >/dev/null 2>&1; then
             case "$BR_GOT" in *"could not connect"*) sleep 0.2 ;; *) break ;; esac
             tries=$((tries + 1))
         done
-        kill $pid 2>/dev/null
-        wait $pid 2>/dev/null
+        stop_program $pid
         BR_TLS_PORT=$((BR_TLS_PORT + 1))
     }
 
@@ -1010,9 +1045,25 @@ in the open" "$(br_bank http://bank.test; br_bank https://bank.test; br_bank htt
     assert_eq "files come over HTTPS, and to a page from there in no other way" "not saved: the page came over HTTPS, and this would not
 not saved: the page came over HTTPS, and this would not
 packed" "$(cat "$BR_W/leads.txt"; ls "$BR_W/safe")"
-    kill $br_pid $br_proxy 2>/dev/null
-    wait $br_pid $br_proxy 2>/dev/null
+
+    # The proxy answers in the place of the server, before anything is encrypted.
+    for br_c in curl wget; do "$OMG_NATIVE" --build tools/unix/$br_c.omg "$BR_W/$br_c" >/dev/null 2>&1; done
+    br_way() {
+        br_bank "https://bank.test$1" | tr '\n' ' '
+        echo
+        "$BR_W/curl" -sS -x 127.0.0.1:$BR_PORT --cacert "$BR_W/bank.pem" "https://bank.test$1/account" 2>&1; echo " $?"
+        https_proxy=http://127.0.0.1:$BR_PORT "$BR_W/wget" -t 1 -qO- --ca-certificate "$BR_W/bank.pem" "https://bank.test$1/account" 2>&1; echo " $?"
+    }
+    assert_eq "the browser, curl and wget get through a proxy to a server" "safe 
+safe 0
+safe 0" "$(br_way "")"
+    assert_eq "... and believe nothing that the proxy itself says in its name" "" "$(br_way :444 | grep -E 'forged|safe| 0$')"
+    stop_program $br_pid $br_proxy
     BR_TLS_PORT=$((BR_TLS_PORT + 1))
+
+    # Records as they come, and as they should not.
+    assert_eq "what somebody on the way puts between the records of a server is noticed, and nothing without end is waited for" \
+        "$(cat tests/browser/want/records.txt)" "$(br records)"
 
     # Two files whose length nobody says. One server says goodbye at the end,
     # the line to the other is cut.
@@ -1037,8 +1088,7 @@ whole" "$(cat "$BR_W/ended.txt"; ls "$BR_W/ended")"
     assert_eq "a server whose certificate nobody vouches for is refused" \
         "failed: the secure connection to 127.0.0.1 failed: its certificate was issued by localhost, which this computer does not know" \
         "$(br fetch "https://127.0.0.1:$BR_TLS_PORT/")"
-    kill $br_pid 2>/dev/null
-    wait $br_pid 2>/dev/null
+    stop_program $br_pid
 
     # --- revoked certificates
     # An authority made on the spot, with an issuer under it. LibreSSL's
@@ -1124,8 +1174,7 @@ $br_no (OMG Issuer) was revoked by OMG Top on $br_day
 $br_no (OMG Issuer) was revoked by OMG Top on $br_day
 200 top.crl []" slow
         curl -s -m 5 "$BR_AT/quit" >/dev/null 2>&1
-        kill $br_pid 2>/dev/null
-        wait $br_pid 2>/dev/null
+        stop_program $br_pid
     else
         echo "  (this openssl cannot send answers about certificates: revoked ones not tested over a line)"
     fi

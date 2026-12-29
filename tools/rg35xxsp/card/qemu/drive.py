@@ -12,11 +12,14 @@ pictures. The steps, one after the other:
   key:NAME       press and let go: z=A x=B f3=X f4=Y q=L1 e=R1 p=L2 tab=R2 ret=START
                  backspace=SELECT f1=MENU f12=POWER equal,minus=volume up,down,left,right
   down:NAME up:NAME   hold and let go; l is the lid (down:l closes it)
+                 h held down makes the chip 100 degrees hot, each j takes 4 % out of the battery
   shot:NAME.png  a picture of the screen
   hmp:COMMAND    a command of QEMU's monitor: "eject -f sd0", "change sd0 CARD.img raw"
 
 A new card first asks "Can you read this?": down:q down:e sleep:2 up:q up:e answers that.
 With MACHINE=chips=lpddr3 in the environment it has the other kind of memory.
+"hmp:qom-set /machine adapter true" plugs an adapter into its USB-C socket, with what QEMU
+options in EXTRA have put there (-device usb-kbd,bus=usb-bus.0); false pulls it out.
 """
 import json
 import os
@@ -35,7 +38,7 @@ if os.path.exists(where):
 serial = os.path.join(out, "serial.txt")
 machine = ",".join(["rg35xxsp"] + ([os.environ["MACHINE"]] if os.environ.get("MACHINE") else []))
 run = subprocess.Popen([qemu, "-M", machine, "-drive", f"if=sd,index=0,format=raw,file={card}", "-display", "none",
-                        "-serial", f"file:{serial}", "-qmp", f"unix:{where},server,nowait"])
+                        "-serial", f"file:{serial}", "-qmp", f"unix:{where},server,nowait", *os.environ.get("EXTRA", "").split()])
 link = socket.socket(socket.AF_UNIX)
 for _ in range(50):
     try:

@@ -7,7 +7,8 @@
 # command line (pkg.omg) and the window (tools/apps/software) begin here.
 #
 # Sources are kept in ~/.config/omg/packages.toml, and those for everybody
-# on the computer in /etc/omg/packages.toml:
+# on the computer in /etc/omg/packages.toml; those that a release brings are
+# beside this program, in packages.toml:
 #
 #   [sources]
 #   home = { url = "https://example.org/omg", key = "RWT..." }
@@ -25,6 +26,8 @@ import "signify.omg" as signify
 import "source.omg" as source
 import "project.omg" as project
 import "programs.omg" as programs
+import "repos.omg" as repos
+import "alike.omg" as alike
 
 # --- the toolchain --------------------------------------------------------------------------------
 
@@ -45,13 +48,14 @@ proc find_omg() {
     return ""
 }
 
-# Its version, or none. "omg-native-build: v0.2.0"
+# Its version, or none. "omg 0.4.0", and before 0.4.0 "omg-native-build: v0.3.0"
 proc omg_version(omg) {
     if omg == "" { return none }
     try {
         alloc r := process.run([omg, "--version"], {})
         for word in str.split(str.trim(r.stdout), " ") {
-            if length(word) > 1 and word[0] == "v" and version.parse(word[1:]) != none { return version.parse(word[1:]) }
+            alloc known := version.parse(str.starts_with(word, "v") ? word[1:] : word)
+            if known != none { return known }
         }
     } except { }
     return none
@@ -65,11 +69,13 @@ proc need_omg() {
 
 # --- sources that are known -------------------------------------------------------------------------
 
-# For everybody on this computer, and one's own.
+# What came with this program, for everybody on this computer, and one's own.
 proc settings_file() { return f"{disk.config()}/packages.toml" }
 
 proc known_sources() {
-    return {**sources_in("/usr/share/omg/packages.toml"), **sources_in("/etc/omg/packages.toml"), **sources_in(settings_file())}
+    alloc own := executable_path()
+    alloc given := own == false ? {} : sources_in(f"{path.dirname(str.replace_all(own, "\\", "/"))}/packages.toml")
+    return {**given, **sources_in("/usr/share/omg/packages.toml"), **sources_in("/etc/omg/packages.toml"), **sources_in(settings_file())}
 }
 
 proc sources_in(file) {
@@ -127,15 +133,20 @@ proc which(sources, lists, name, from) {
         return from
     }
     alloc have := [n for n in dict_keys(lists) if has_key(lists[n].packages, name)]
-    if length(have) == 0 { panic(f"there is no package {name} in {str.join(dict_keys(lists), " or ")}") }
+    if length(have) == 0 {
+        alloc all := {}
+        for n in dict_keys(lists) { all := {**all, **lists[n].packages} }
+        alloc meant := alike.meant(name, dict_keys(all))
+        panic(f"there is no package {name} in {str.join(dict_keys(lists), " or ")}{length(meant) == 0 ? "" : f"; did you mean {str.join(meant, " or ")}?"}")
+    }
     if length(have) > 1 { panic(f"{name} is in {str.join(have, " and in ")}; say which one with --from {have[0]}") }
     return have[0]
 }
 
-# The same in the list of one source. Panics when it is not there.
-proc newest_in(list, s, name, wanted) {
+# As `settled` below, in the list of one source. Panics when it is not there.
+proc settled_in(list, s, name, wanted) {
     if not has_key(list.packages, name) { panic(lang.fill("there is no package {1} in {2}", [name, s.name])) }
-    return newest(list.packages[name], wanted, name)
+    return settled(list.packages[name], wanted, name)
 }
 
 # The newest version in a list that is asked for with "", "1", "1.2" or
@@ -156,6 +167,24 @@ proc newest(all, wanted, name) {
     }
     if best == none { panic(f"there is no {name}{wanted == "" ? "" : " " + wanted}{last == "" ? f"; there are {str.join([version.text(x.version) for x in all], ", ")}" : last}") }
     return best
+}
+
+# Most packages that do harm are found within hours. So what came out in the
+# last three days is not taken by itself while there is an older version
+# that will do. Whoever wants it names it exactly: shapes@1.2.3.
+alloc WAIT := 3 * 24 * 60 * 60 * 1000
+
+proc is_young(x) { return x.published > source.time_text(WAIT) }
+
+# As `newest`, but with that in mind: {x, note}, where `note` says what
+# there is to know about it, or is "".
+proc settled(all, wanted, name) {
+    alloc x := newest(all, wanted, name)
+    if version.parse(wanted) != none or not is_young(x) { return {x: x, note: ""} }
+    alloc full := f"{name} {version.text(x.version)}"
+    alloc old := [y for y in all if y.withdrawn == "" and not is_young(y) and (wanted == "" or version.fits(y.version, version.parse_need(wanted)))]
+    if length(old) == 0 { return {x: x, note: f"{full} came out on {str.replace(x.published[:16], "T", " at ", 1)} UTC, and nobody can have used it for long"} }
+    return {x: old[length(old) - 1], note: f"{full} came out on {str.replace(x.published[:16], "T", " at ", 1)} UTC. It is left alone for three days, in case something is wrong with it; {name}@{version.text(x.version)} takes it now"}
 }
 
 # A source at `where`, as seen from the directory `dir`, with the key, or,
@@ -203,15 +232,38 @@ proc again() {
 # --- installing -------------------------------------------------------------------------------------
 
 # Install the newest version of a package that is not withdrawn, or the
-# newest that `wanted` allows. `options`: from, offline, and instead, a
-# proc as for `programs.install`.
-# Gives {version, programs, kept}.
+# newest that `wanted` allows. `options`: from, offline, new_author, and
+# instead, a proc as for `programs.install`.
+# Gives {name, version, programs, kept, news}.
 proc install(to, name, wanted, options, say) {
     alloc sources := known_sources()
     alloc lists := lists_of(sources, options.from, options.offline)
     alloc from := which(sources, lists, name, options.from)
-    alloc x := newest(lists[from].packages[name], wanted, name)
+    alloc c := settled(lists[from].packages[name], wanted, name)
+    alloc x := c.x
+    if c.note != "" { say(c.note) }
+    return _installed(programs.install(to, sources[from], lists[from], x, how(options), say), x)
+}
+
+proc _installed(r, x) { return {name: x.name, version: x.version, programs: r.programs, kept: r.kept, news: r.news} }
+
+# What programs.install wants to know: `options` and the toolchain.
+proc how(options) {
     alloc omg := need_omg()
-    alloc r := programs.install(to, sources[from], lists[from], x, {offline: options.offline, instead: options.instead, apart: false, omg: omg, version: omg_version(omg)}, say)
-    return {version: x.version, programs: r.programs, kept: r.kept}
+    return {offline: options.offline, instead: options.instead, apart: false, omg: omg, version: omg_version(omg), new_author: options.new_author}
+}
+
+# The same for the package in the Git repository `url`.
+proc install_from(to, url, wanted, options, say) {
+    say(f"looking into {url}")
+    alloc x := repos.newest(url, wanted)
+    return _installed(programs.install_repo(to, x, _lists_for(options.offline), how(options), say), x)
+}
+
+# What a repository needs without saying from where may be in any source.
+proc _lists_for(offline) {
+    alloc sources := known_sources()
+    alloc out := {sources: sources, lists: {}}
+    for n in dict_keys(sources) { out.lists[n] := source.list_of(sources[n], offline).packages }
+    return out
 }

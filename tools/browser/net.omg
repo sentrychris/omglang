@@ -40,7 +40,8 @@ alloc pool := {}               # "https://host:port" -> connections waiting to b
 alloc proxy := false           # [host, port] of an HTTP proxy to go through
 alloc TIMEOUT := 30000
 alloc MOST_BODY := 0x1000_0000 # the longest body that is read
-alloc MOST_LINES := 2000       # of the headers of one answer
+alloc MOST_LINES := 2000       # of the headers of one answer,
+alloc MOST_HEAD := 1_000_000   # and characters in them: those of one name are put together, again for each line
 alloc MOVED := [301, 302, 303, 307, 308]
 
 # The languages to ask sites for: that of this program, then English. Only
@@ -384,6 +385,12 @@ proc open_once(p, lists, ms) {
                 break
             }
         }
+        if c.pos < length(c.buf) {
+            # The server says nothing before we do. What is here already would
+            # be read later as its answer, and nobody has signed that.
+            io.close(h)
+            return {err: "the proxy put something in the place of the server's answer"}
+        }
     }
     if p.scheme == "https" {
         alloc t := tls.connect(h, host)
@@ -589,6 +596,7 @@ proc read_answer(c, method, save) {
     alloc cookies := []
     alloc version := ""
     alloc lines := 0
+    alloc size := 0
     loop true {
         alloc line := read_line(c)
         if line == false {
@@ -606,6 +614,10 @@ proc read_answer(c, method, save) {
             alloc hl := read_line(c)
             lines += 1
             if hl == false or lines > MOST_LINES {
+                return false
+            }
+            size += length(hl)
+            if size > MOST_HEAD {
                 return false
             }
             if hl == "" {
@@ -1138,7 +1150,7 @@ proc fetch(address, w) {
         if why != "" {
             return failure(address, why)
         }
-        alloc data := unpacked(r)
+        alloc data := unpacked(r, MOST_BODY)
         if type_of(data) != 5 {
             return failure(address, data)
         }
@@ -1155,27 +1167,42 @@ proc fetch(address, w) {
     return failure(address, say.of("the site keeps sending the browser somewhere else"))
 }
 
-# The most that a Brotli file may hold.
-alloc LARGEST := 1 << 30
+# How the server has packed a body: "gzip", "deflate", "br", something else, or "" if it has not.
+proc packed_how(r) {
+    alloc enc := has_key(r.headers, "content-encoding") ? u.lower(u.trim(r.headers["content-encoding"])) : ""
+    return length(r.body) == 0 or enc == "identity" or files.as_sent ? "" : enc == "x-gzip" ? "gzip" : enc
+}
 
 # The body of an answer as it was before the server packed it, or why that
-# is not to be had.
-proc unpacked(r) {
-    alloc enc := has_key(r.headers, "content-encoding") ? u.lower(u.trim(r.headers["content-encoding"])) : ""
-    if length(r.body) == 0 or enc == "" or enc == "identity" or files.as_sent {
-        return r.body
-    }
+# is not to be had. It may be as large as one that is not packed, and no larger: a few
+# thousand bytes can stand for a thousand times as many, and this is the process with the
+# user's things in it, which must not end for a page.
+proc unpacked(r, most) {
+    alloc how := packed_how(r)
+    if how == "" { return r.body }
     alloc plain := false
-    if enc == "gzip" or enc == "x-gzip" {
-        plain := zip.gunzip(r.body)
-    } elif enc == "deflate" {
-        plain := zip.deflated(r.body)
-    } elif enc == "br" {
-        plain := brotli.unpack(r.body, LARGEST)
+    if how in ["gzip", "deflate"] {
+        plain := zip.unpack_most(r.body, how, most)
+    } elif how == "br" {
+        plain := brotli.unpack_most(r.body, most)
     } else {
-        return say.fill("the site packed the page in a way the browser does not know ({1})", [enc])
+        return say.fill("the site packed the page in a way the browser does not know ({1})", [how])
     }
+    if plain == none { return say.fill("the answer is larger than {1} bytes", [most]) }
     return plain == false ? say.of("the page arrived damaged") : plain
+}
+
+# The same for a file, which can be larger than what is kept in memory: write(bytes) gets
+# one piece after the other. "" if that was all, or why not.
+proc unpack_to(r, write) {
+    alloc how := packed_how(r)
+    if how in ["gzip", "deflate"] {
+        return zip.unpack_to(r.body, how, proc(out, from, to) { return write(out[from:to]) }) ? "" : say.of("the page arrived damaged")
+    }
+    alloc plain := unpacked(r, MOST_BODY)
+    if type_of(plain) != 5 { return plain }
+    write(plain)
+    return ""
 }
 
 # Close every connection kept for later.

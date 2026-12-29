@@ -34,6 +34,7 @@ Keep top-level code small: declare globals, define procs, call
 calls and closures that behave; top-level names are globals that every
 proc shares and that cannot be declared twice.
 
+<!-- omg: not on a page -->
 ```omg
 ;;;omg
 # usage: omg main.omg FILE
@@ -293,7 +294,7 @@ proc parse_port(text) {
             raise("ValueError", "port out of range: " + text)
         }
         return p
-    } except e: TypeError | ValueError {    # int() raises a TypeError for "http"
+    } except e: ValueError {        # int() raises one for "http" as well
         emit "bad port (" + e + ")"
         return false
     }

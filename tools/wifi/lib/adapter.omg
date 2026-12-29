@@ -15,6 +15,7 @@
 #     on.up(), on.down(why, how)      from the station
 
 import "std/bytes" as bytes
+import "std/dict" as dict
 import "std/str" as str
 import "../../usb/lib/devices.omg" as devices
 import "../../usb/lib/link.omg" as link
@@ -30,8 +31,8 @@ alloc CHIPS := [
 ]
 
 # Those inside the computer. Which file such a card needs only it knows itself: needs(card)
-# returns {why, name, source, fits, about}, where `why` says why there is no driver for it, or
-# "", and `about` is for the log.
+# returns {why, name, source, fits, about, also}, where `why` says why there is no driver for it,
+# or "", `about` is for the log, and `also` a second file that it needs, or none.
 alloc CARDS := [
     {name: "Intel wireless card", devices: intel.DEVICES, radio: intel.Radio, needs: intel.needs, memory: intel.MEMORY},
 ]
@@ -63,6 +64,20 @@ proc name_of(found) {
     return name == "" ? found.chip.name : f"{name} ({found.chip.name})"
 }
 
+# The files that an adapter needs, first its program: {files, needs, why}. If one is missing or of
+# no use, `needs` is what is said about that one, and `why` what is wrong with it.
+proc files_of(needs, read) {
+    alloc out := []
+    for one in [needs, dict.get(needs, "also", none)] {
+        if one == none { break }
+        alloc b := read(one.name)
+        alloc why := b == none ? "a file of its maker is missing" : one.fits(b)
+        if why != "" { return {files: [], needs: one, why: b == none ? why : f"{one.name}: {why}"} }
+        append(out, b)
+    }
+    return {files: out, needs: needs, why: ""}
+}
+
 # A card on PCI, in the place of a link.Link.
 class Slot {
     proc init(card, radio) {
@@ -80,7 +95,7 @@ class Slot {
 class Adapter {
     # `use` has {talk, tap, station: how these programs are called, user: whom the last one runs
     # as, or none, card: the name of the network card, firmware: those files, firmware.omg,
-    # failures: 0, which the adapters count up}.
+    # failures: [0, 0, 0], which the adapters count up}.
     proc init(found, use, on) {
         self.use := use
         self.on := on
@@ -91,12 +106,12 @@ class Adapter {
         self.link := none
         self.saving := false
         if found.card != none { return self._inside(found) }
-        alloc code := self._file(found.needs)
-        if code == none { return none }
+        alloc files := self._files(found)
+        if files == none { return none }
         alloc make := found.chip.radio
         self.link := link.Link(use.talk, found.device.path, {
             begun: proc(said) {
-                self.radio := make(self.link, code, self)
+                self.radio := make(self.link, files[0], self)
                 return self.radio.start()
             },
             lost: proc(why) { return self._gone(link.why(why), why == link.GONE ? "unplugged" : "broken") },
@@ -113,17 +128,23 @@ class Adapter {
             return self._gone(_said(e), "broken")
         }
         if found.needs.about != "" { self.on.note(found.needs.about) }
-        alloc code := found.needs.why == "" ? self._file(found.needs) : none
-        if code == none {
+        if found.needs.why != "" {
             card.close()
-            return found.needs.why == "" ? none : self._gone(found.needs.why, "foreign")
+            return self._gone(found.needs.why, "foreign")
+        }
+        alloc files := self._files(found)
+        if files == none {
+            card.close()
+            return none
         }
         alloc make := found.chip.radio
-        self.radio := make(card, code, self)
+        self.radio := make(card, files[0], self)
+        self.radio.product := found.card.device
+        if length(files) > 1 { self.radio.values := files[1] }
         # A slow card is better than none.
-        if self.use.failures >= PATIENCE {
-            self.radio.plain := true
-            self.on.note("it has failed with 802.11n, so it is used without that until the next start")
+        self.radio.without := without(self.use.failures)
+        for i, what in ["the cipher in the card", "802.11ac", "802.11n"] {
+            if self.radio.without[i] { self.on.note(f"it has failed with {what}, so it is used without that until the next start") }
         }
         self.link := Slot(card, self.radio)
         if found.limits != none { self.limit(found.limits) }
@@ -146,12 +167,13 @@ class Adapter {
     }
     # Whether it does.
     proc saves() { return self.saving and self.radio != none and self.radio.can_save }
-    # What the file of its maker says. If it is of no use, this is over, and that is none.
-    proc _file(needs) {
-        alloc code := self.use.firmware.read(needs.name)
-        alloc why := code == none ? "a file of its maker is missing" : needs.fits(code)
-        if why == "" { return code }
-        self._gone(code == none ? why : f"{needs.name}: {why}", "firmware")
+    # What the files of its maker say. If one is of no use, this is over, and that is none.
+    proc _files(found) {
+        alloc got := files_of(found.needs, self.use.firmware.read)
+        # Whoever asks what is missing hears about that one.
+        found.needs := got.needs
+        if got.why == "" { return got.files }
+        self._gone(got.why, "firmware")
         return none
     }
 
@@ -165,7 +187,7 @@ class Adapter {
         return self.on.ready(self)
     }
     proc broken(why) {
-        if not self.over and self.station != none and self.station.fast != none { self.use.failures += 1 }
+        if not self.over and self.station != none { count(self.use.failures, self.station) }
         return self._gone(why, "broken")
     }
 
@@ -231,3 +253,12 @@ proc _said(e) {
     alloc at := str.index_of(e, ": ")
     return at < 0 ? e : e[at + 2:]
 }
+
+# A card that fails again and again perhaps only fails with something that it need not do: its
+# cipher, 802.11ac, and 802.11n at all. One of them after the other, and only what it did then.
+proc count(failures, station) {
+    alloc did := station.locks ? 0 : (station.fast == none ? -1 : (station.fast.high != 0 ? 1 : 2))
+    if did >= 0 { failures[did] := failures[did] + 1 }
+    return failures
+}
+proc without(failures) { return [n >= PATIENCE for n in failures] }

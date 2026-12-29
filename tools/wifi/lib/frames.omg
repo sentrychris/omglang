@@ -56,6 +56,8 @@ alloc E_HT_NOW := 61
 alloc E_SIDE := 62                      # after a move: on which side the second channel is
 alloc E_MMIE := 76                      # proves a frame for everybody
 alloc E_CAPS := 127
+alloc E_VHT := 191                      # the same two for 802.11ac
+alloc E_VHT_NOW := 192
 alloc E_VENDOR := 221
 alloc E_RSNX := 244
 
@@ -123,8 +125,8 @@ alloc WMM := to_bytes([0x00, 0x50, 0xF2, 2])
 
 # What an access point says about itself, in a beacon or when it is asked:
 #   {address, name (bytes), hidden, channel, every, private, short (what 802.11g waits between frames), rates, wmm, country, rsn (security.omg reads it),
-#    rsnx, ht, ht_now, strength}, or none when it is no such frame. `hidden` is none when the
-#    frame does not tell whether it hides its name.
+#    rsnx, strength, and what ways() finds}, or none when it is no such frame. `hidden` is none
+#    when the frame does not tell whether it hides its name.
 proc network(f, channel, strength) {
     if length(f) < 36 or (f[0] != BEACON and f[0] != PROBE_ANSWER) { return none }
     alloc all := elements(f, 36)
@@ -144,17 +146,23 @@ proc network(f, channel, strength) {
         every: bytes.read_u16_le(f, 32), private: f[34] & 0x10 != 0, short: f[35] & 4 != 0,
         rates: rates_of(all), wmm: find_vendor(all, WMM) != none,
         country: country != none and length(country) >= 3 ? country : none,
-        rsn: find(all, E_RSN), rsnx: find(all, E_RSNX),
-        ht: find(all, E_HT), ht_now: now, strength: strength,
+        rsn: find(all, E_RSN), rsnx: find(all, E_RSNX), strength: strength, **ways(all),
     }
 }
 
-# In units of 500 kbit/s; the highest bit says that everybody in the network must know it.
+# What it says about 802.11n and 802.11ac: what it can do, and how things are now.
+proc ways(all) { return {ht: find(all, E_HT), ht_now: find(all, E_HT_NOW), vht: find(all, E_VHT), vht_now: find(all, E_VHT_NOW)} }
+
+# In units of 500 kbit/s; the highest bit says that everybody in the network must know it. Each
+# only once: the two elements have room for 510, and what we say of ourselves has not.
 proc rates_of(all) {
     alloc out := to_bytes([])
+    alloc there := bytes_repeat(0, 128)
     for which in [E_RATES, E_MORE_RATES] {
-        alloc r := find(all, which)
-        if r != none { out := out + r }
+        for r in find(all, which) ?? [] {
+            if there[r & 0x7F] == 0 { append(out, r) }
+            there[r & 0x7F] := 1
+        }
     }
     return out
 }
@@ -174,46 +182,103 @@ proc rates_shared(theirs) {
     return [out, fine]
 }
 
-# --- 802.11n ------------------------------------------------------------------------
+# --- 802.11n and 802.11ac -----------------------------------------------------------
 
-# How long the two elements about it are.
+# How long the two elements about each of them are.
 alloc HT := 26
 alloc HT_NOW := 22
+alloc VHT := 12
+alloc VHT_NOW := 5
 
-# On which side of a channel the one is that belongs to it, on 5 GHz: 1 behind it, -1 before it.
-# A radio that is told to use others may give up.
+# Which channels of 5 GHz belong together. On which side of a channel the one is that goes with
+# it: 1 behind it, -1 before it. And the number in the middle of the four that it is one of. A
+# radio that is told to use others may give up.
 proc _beside(channel) { return (channel - (channel < 149 ? 36 : 149)) // 4 % 2 == 0 ? 1 : -1 }
+proc middle(channel) {
+    alloc first := channel < 149 ? 36 : 149
+    return first + (channel - first) // 16 * 16 + 6
+}
 
-# What we say of ourselves, to an access point with the element `now`. `able` is the radio's:
-# {wide: the channels where it may use the one beside it too, heap, gap (as in `fast` below)}.
-# One antenna, both short pauses between the parts of a frame, and at most 3839 bytes in one.
-proc ht(able, channel, now) {
+# What we say of ourselves, to an access point `n` (as network() says). `able` is the radio's:
+#   wide    the channels where it may use the one beside it too,
+#   four    and those where it may use four at once
+#   high    the rates that it has with 802.11ac, as in fast() below, or 0 when it has none
+#   code    whether it knows the better one of two ways to repair what arrives damaged (LDPC)
+#   heap, gap                as in fast(), for what it takes with 802.11n
+#   two     whether it has two antennas, for two frames at the same time
+# All short pauses between the parts of a frame, and at most 3839 bytes in one, or 3895 with
+# 802.11ac.
+proc says(able, n) {
     alloc b := bytes_repeat(0, HT)
-    alloc wide := channel in able.wide and now[1] & 3 in [0, _beside(channel) & 3]
-    b[0] := 0x0C | 0x20 | (wide ? 0x42 : 0)
+    alloc wide := n.channel in able.wide and n.ht_now[1] & 3 in [0, _beside(n.channel) & 3]
+    # Both antennas always listen (0x0C), and can send the same (0x80).
+    b[0] := 0x0C | 0x20 | (able.code ? 1 : 0) | (wide ? 0x42 : 0) | (able.two ? 0x80 : 0)
     b[1] := 0x01                        # it hears what is sent twice, from two antennas
     b[2] := able.heap | able.gap << 2
     b[3] := 0xFF
-    return element(E_HT, b)
+    if able.two { b[4] := 0xFF }
+    if able.high == 0 or n.vht == none or n.channel < 15 { return element(E_HT, b) }
+    # Up to a megabyte at once, and with one antenna, that it is always the same. Nothing about
+    # sending in one direction (beamforming), for which the card would have to answer questions
+    # about the air.
+    alloc v := bytes.u32_le((able.code ? 0x10 : 0) | 0x20 | 0x100 | 7 << 23 | (able.two ? 0x80 : 3 << 28))
+    alloc most := able.high > 0x1FF ? 2 : (able.high > 0xFF ? 1 : 0)
+    alloc rates := bytes.u16_le(0xFFF0 | (able.two ? most : 3) << 2 | most)
+    return element(E_HT, b) + element(E_VHT, v + rates + to_bytes([0, 0]) + rates + to_bytes([0, 0]))
 }
 
-# What this access point and our radio can do together, or none for 802.11g and what was before:
-#   rates   MCS 0 to 7, a bit for each
+# What an access point `n` (as ways() says) and our radio can do together on a channel, or none
+# for 802.11g and what was before:
+#   rates   MCS 0 to 7 of 802.11n, a bit for each
+#   high    MCS 0 to 9 of 802.11ac, a bit for each, or 0 when it is only 802.11n
+#   rates_2, high_2    the same for two frames at once, from two antennas to two, or 0
+#   both    whether it understands one that both antennas send
 #   side    0 for one channel of 20 MHz, 1 when the next one belongs to it, -1 the one before
-#   short   whether it understands the short pause, bit 0 with one channel, bit 1 with two
-#   heap    how much it takes at once: 8191 bytes, or 2, 4 or 8 times as much for 1, 2 or 3
+#   four    whether it is even four of them, the ones around middle(channel)
+#   short   whether it understands the short pause, bit 0 with one channel, bit 1 with two, bit 2
+#           with four
+#   heap    how much it takes at once: 8191 bytes, or 2, 4 or 8 times as much for 1, 2 or 3, and
+#           so on, up to 7 with 802.11ac
 #   gap     and the pause that it wants between two frames of that, 0 for none to 7 for 16 us
 #   guard   how others in the network have to be told that somebody speaks: 0 not at all, or as
 #           in the element, 1 to 3
+#   code    whether we may send with LDPC
 # It has to know sorts of traffic as well, because the numbers of the frames go by them.
-proc fast(ht, now, wmm, able, channel) {
+proc fast(n, wmm, able, channel) {
+    alloc [ht, now] := [n.ht, n.ht_now]
     if able == none or not wmm or ht == none or now == none or length(ht) < HT or length(now) < HT_NOW or ht[3] == 0 { return none }
     alloc side := 0
     if ht[0] & 2 != 0 and now[1] & 4 != 0 and channel in able.wide and now[0] == channel {
         side := now[1] & 3 == _beside(channel) & 3 ? _beside(channel) : 0
     }
-    return {rates: ht[3], side: side, short: ht[0] >> 5 & 3, heap: ht[2] & 3, gap: ht[2] >> 2 & 7, guard: now[2] & 3}
+    alloc out := {
+        rates: ht[3], high: 0, side: side, four: false, short: ht[0] >> 5 & 3, heap: ht[2] & 3, gap: ht[2] >> 2 & 7, guard: now[2] & 3,
+        code: able.code and ht[0] & 1 != 0,
+        rates_2: 0, high_2: 0, both: able.two and ht[1] & 3 != 0,
+    }
+    # To save power it can listen with one antenna, and switch the other one on when it is told
+    # before. We do not tell it.
+    alloc two := able.two and ht[0] >> 2 & 3 == 3
+    if two { out.rates_2 := ht[4] }
+    alloc [v, now] := [n.vht, n.vht_now]
+    if able.high == 0 or channel < 15 or v == none or now == none or length(v) < VHT or length(now) < VHT_NOW or v[4] & 3 == 3 { return out }
+    # Those that use eight channels say it in one of two ways, and ours are four of them. The
+    # older way names the middle of all eight.
+    alloc far := now[1] - middle(channel)
+    if now[0] != 0 { out.four := side != 0 and channel in able.four and (now[0] in [1, 3] ? far == 0 : now[0] == 2 and far in [-8, 8]) }
+    # Whoever says that he does 802.11ac is spoken to on all channels that the access point uses.
+    # Where we cannot use them, or where what it says does not fit together, 802.11n is better.
+    if now[0] != 0 ? not out.four : side == 0 and n.ht_now[1] & 3 != 0 and n.ht_now[1] & 4 != 0 { return out }
+    out.high := able.high & [0xFF, 0x1FF, 0x3FF][v[4] & 3]
+    if two { out.high_2 := able.high & [0xFF, 0x1FF, 0x3FF, 0][v[4] >> 2 & 3] }
+    if able.two and v[1] & 7 != 0 { out.both := true }
+    out.heap := v[2] >> 7 | (v[3] & 3) << 1
+    if v[0] & 0x20 != 0 { out.short := out.short | 4 }
+    if able.code and v[0] & 0x10 != 0 { out.code := true }
+    return out
 }
+# How many channels that are: 0 for one, 1 for two, 2 for four.
+proc width(fast) { return fast == none or fast.side == 0 ? 0 : (fast.four ? 2 : 1) }
 
 # --- frames that we send ------------------------------------------------------------
 

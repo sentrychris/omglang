@@ -23,6 +23,8 @@ alloc WORDS := {
     denygroups: "", persourcepenalties: "yes", banner: "none", forcecommand: "none", subsystem: "sftp internal-sftp"
 }
 alloc MANY := ["port", "listenaddress", "hostkey"]
+# All lines with one of these count together, as if they were one.
+alloc LISTS := ["allowusers", "denyusers", "allowgroups", "denygroups"]
 # These say what is so here anyway.
 alloc FIXED := {permitemptypasswords: ["no"], x11forwarding: ["no"], usepam: ["no"], kbdinteractiveauthentication: ["no"], allowagentforwarding: ["no"],
     compression: ["no"], printmotd: ["no"], permittunnel: ["no"], usedns: ["no"], hostbasedauthentication: ["no"], permituserenvironment: ["no"],
@@ -68,6 +70,8 @@ proc settings(o) {
         if word in MANY {
             if not has_key(of, word) { of[word] := [] }
             append(of[word], value)
+        } elif word in LISTS and has_key(of, word) {
+            of[word] := of[word] + " " + value
         } elif not has_key(of, word) {
             of[word] := value
         }
@@ -110,7 +114,13 @@ proc settings(o) {
     alloc files := config.words(get("subsystem"))
     if length(files) != 2 or files[0] != "sftp" { cmd.fail("the only subsystem is sftp") }
     alloc own := executable_path()
-    alloc lists := [config.words(get(w)) for w in ["allowusers", "denyusers", "allowgroups", "denygroups"]]
+    alloc lists := [config.words(get(w)) for w in LISTS]
+    # OpenSSH also has ada@10.0.0.1. That would fit nobody here, and keep nobody out.
+    for list in lists {
+        for n in list {
+            for c in n { if c in ["@", ",", "/"] { cmd.fail(f"{n} is no name of a user or a group: only names with blanks between them can be let in or kept out here") } }
+        }
+    }
     alloc ports := has_key(of, "port") ? of.port : ["22"]
     # 0 is any port that is free; the line in the log says which
     for p in ports { if p != "0" and config.port(p) == none { cmd.fail(f"there is no port {p}") } }
@@ -223,25 +233,48 @@ proc round(s, listeners) {
     return none
 }
 
+proc count(waits, from) {
+    alloc n := 0
+    for c in waits { if c.from == from { n += 1 } }
+    return n
+}
+
+# Is there room for one more who is not in yet? A few addresses that say nothing must not
+# keep all others out either: when all places are taken, the address with the most of them
+# loses the one that has waited longest, if it has more than the new one.
+proc room(s, waits, same) {
+    if length(waits) < s.most { return true }
+    # those who were told to leave may still have to finish something
+    if length([c for c in st.children if c.leaves]) >= s.most { return false }
+    alloc first := none
+    alloc most := same
+    for c in waits {
+        alloc n := count(waits, c.from)
+        if n > most {
+            most := n
+            first := c
+        }
+    }
+    if first == none { return false }
+    first.leaves := true
+    try { process_signal(first.pid, "TERM") } except e { }
+    return true
+}
+
 proc caller(s, l, listeners) {
     alloc h := none
     try { h := tcp_accept(l) } except e { return none }
     alloc from := origin(tcp_peer(h))
-    alloc unknown := 0
-    alloc same := 0
-    for c in st.children {
-        if not c.in_ {
-            unknown += 1
-            if c.from == from { same += 1 }
-        }
-    }
+    alloc waits := [c for c in st.children if not c.in_ and not c.leaves]
+    alloc same := count(waits, from)
     # One address must not keep all others out.
-    if unknown >= s.most or same >= (s.most + 1) // 2 or has_key(st.bad, from) and st.bad[from] > clock_ms() + 15000 {
+    if same >= (s.most + 1) // 2 or has_key(st.bad, from) and st.bad[from] > clock_ms() + 15000 or length(st.children) >= s.most and not room(s, waits, same) {
         tcp_close(h)
         return none
     }
     alloc [ours, theirs] := tcp_pair()
-    if fork() == 0 {
+    alloc pid := fork()
+    if pid == 0 {
         tcp_close(ours)
         for x in listeners { tcp_close(x) }
         for c in st.children { tcp_close(c.pipe) }
@@ -255,7 +288,7 @@ proc caller(s, l, listeners) {
     }
     tcp_close(theirs)
     tcp_close(h)
-    append(st.children, {pipe: ours, from: from, in_: false})
+    append(st.children, {pipe: ours, from: from, in_: false, pid: pid, leaves: false})
     return none
 }
 

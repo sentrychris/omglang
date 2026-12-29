@@ -1,0 +1,391 @@
+;;;omg
+
+# tools/pgp/message.omg
+#
+# Messages of OpenPGP: encrypted for the owners of keys, and signed.
+#
+#     alloc b := message.seal(text, [key, key], own, now)         # own: who signs, or none
+#     message.open(b, [own])          # {text, whole, signs: [...]}, or none: it is not for these
+#     alloc sig := message.sign(text, own, now)                   # beside it
+#     message.check(text, message.signs(sig), [her key])          # [{state, key, made}, ...]
+#
+# Keys are those of keys.omg. Nothing here is text yet: packets.armored() makes it so.
+#
+# `whole` says that nobody on the way changed it. Without that nothing is given back at all, but
+# for messages from before 2003 that have no such proof: those are refused.
+
+import "../browser/aead.omg" as aead
+import "../browser/ciphers.omg" as aes
+import "../browser/pairs.omg" as pairs
+import "../browser/pk.omg" as pk
+import "../lib/bz2.omg" as bz2
+import "../lib/curve25519.omg" as curve25519
+import "../lib/deflate.omg" as deflate
+import "../lib/inflate.omg" as inflate
+import "ciphers.omg" as ciphers
+import "keys.omg" as keys
+import "packets.omg" as packets
+
+alloc CHANGED := "somebody has changed it, or it is damaged"
+alloc NO_PROOF := "nothing in it shows that nobody has changed it"
+alloc OTHER := "it is encrypted in a way that is not known here"
+alloc LARGE := "it is too large"
+alloc MOST := 200_000_000              # bytes that come out of a packed message
+alloc DEEP := 8
+
+# --- the key of a message -----------------------------------------------------------------------
+
+# Mixed into the key around a key, so that it is good for this one only.
+proc _bound(k) { return to_bytes([length(k.oid)]) + k.oid + to_bytes([keys.ECDH, length(k.way)]) + k.way + string_bytes("Anonymous Sender    ") + pk.hex_bytes(_low(k.print)) }
+proc _low(hex) { return list_join([c >= "A" and c <= "F" ? chr(ascii(c) + 32) : c for c in hex], "") }
+proc _around(k, secret) {
+    alloc alg := ciphers.hash_name(k.way[1])
+    alloc size := ciphers.key_size(k.way[2])
+    if alg == "" or size == 0 { raise(OTHER) }
+    return ciphers.hash(alg, [to_bytes([0, 0, 0, 1]), secret, _bound(k)])[:size]
+}
+proc _sum(b) {
+    alloc n := 0
+    for v in b { n += v }
+    return packets.big(n & 0xFFFF, 2)
+}
+proc _agreed(k, theirs) {
+    if k.curve == "x25519" {
+        alloc s := curve25519.agree(k.secret, theirs)
+        return s == bytes_repeat(0, 32) ? false : s
+    }
+    alloc point := pairs.point_from(k.curve, theirs)
+    return point == false ? false : pairs.agree(k.secret, point)
+}
+
+# Who it is for: {id or print, alg, body, new}, or none when that is not known here.
+proc _reader(b) {
+    alloc version := packets.number(b, 0, 1)
+    if version == 3 { return {id: b[1:9], print: "", alg: packets.number(b, 9, 1), body: b[10:], new: false} }
+    if version != 6 { return none }
+    alloc n := packets.number(b, 1, 1)
+    return {id: none, print: n == 0 ? "" : packets.hex(b[3:2 + n]), alg: packets.number(b, 2 + n, 1), body: b[3 + n:], new: true}
+}
+proc _is_hidden(r) { return r.print == "" and (r.id == none or r.id == bytes_repeat(0, 8)) }
+proc _is_for(r, k) { return k.alg == r.alg and (_is_hidden(r) or (r.id != none ? r.id == k.id : r.print == k.print)) }
+
+# [cipher, key], or false. For a new kind of message the cipher stands elsewhere, and is 0 here.
+proc _session(r, k) {
+    alloc b := r.body
+    if k.alg == keys.X25519 {
+        alloc [once, at] := packets.piece(b, 0, 32)
+        alloc n := packets.number(b, at, 1)
+        alloc alg := r.new ? 0 : packets.number(b, at + 1, 1)
+        alloc sealed := b[at + (r.new ? 1 : 2):at + 1 + n]
+        alloc secret := _agreed(k, once)
+        if secret == false { return false }
+        alloc key := aes.unwrap(aes.hkdf("sha256", once + k.point + secret, to_bytes([]), string_bytes("OpenPGP X25519"), 16), sealed)
+        return key == false ? false : [alg, key]
+    }
+    alloc plain := false
+    if k.alg == keys.RSA {
+        alloc [x, end] := packets.large(b, 0)
+        if length(x) > length(k.n) { return false }
+        x := packets.filled(x, length(k.n))
+        if pk.geq(pairs.number(x), pairs.number(k.n)) { return false }
+        alloc all := pairs.rsa_secret(k.secret, x)
+        # 0, 2, chance without a 0, 0, and then it
+        if all == false or all[0] != 0 or all[1] != 2 { return false }
+        alloc i := 2
+        loop i < length(all) and all[i] != 0 { i += 1 }
+        if i < 10 or i >= length(all) { return false }
+        plain := all[i + 1:]
+    } else {
+        alloc [point, at] := packets.large(b, 0)
+        alloc [sealed, end] := packets.piece(b, at + 1, packets.number(b, at, 1))
+        if k.curve == "x25519" {
+            if length(point) != 33 or point[0] != 0x40 { return false }
+            point := point[1:]
+        }
+        alloc secret := _agreed(k, point)
+        plain := secret == false ? false : aes.unwrap(_around(k, secret), sealed)
+        if plain == false or length(plain) == 0 { return false }
+        # filled up with as many bytes as each of them says
+        alloc n := plain[length(plain) - 1]
+        if n == 0 or n > length(plain) { return false }
+        for v in plain[length(plain) - n:] { if v != n { return false } }
+        plain := plain[:length(plain) - n]
+    }
+    alloc from := r.new ? 0 : 1
+    if length(plain) < from + 18 { return false }
+    alloc key := plain[from:length(plain) - 2]
+    return _sum(key) == plain[length(plain) - 2:] ? [r.new ? 0 : plain[0], key] : false
+}
+
+proc _packet_for(k, key) {
+    alloc sealed := none
+    if k.alg == keys.X25519 {
+        alloc own := random_bytes(32)
+        alloc once := curve25519.agree_public(own)
+        alloc secret := curve25519.agree(own, k.point)
+        if secret == bytes_repeat(0, 32) { raise(OTHER) }
+        alloc wrapped := aes.wrap(aes.hkdf("sha256", once + k.point + secret, to_bytes([]), string_bytes("OpenPGP X25519"), 16), key)
+        sealed := once + to_bytes([length(wrapped) + 1, 9]) + wrapped
+    } else {
+        alloc plain := to_bytes([9]) + key + _sum(key)
+        if k.alg == keys.RSA {
+            alloc room := length(k.n) - length(plain) - 3
+            alloc chance := random_bytes(room)
+            for i in 0..room { loop chance[i] == 0 { chance[i] := random_bytes(1)[0] } }
+            sealed := packets.put_large(pairs.rsa_open({n: k.n, e: k.e}, to_bytes([0, 2]) + chance + to_bytes([0]) + plain))
+        } else {
+            # always as long as the longest: nobody has to see which cipher it is
+            alloc more := 40 - length(plain)
+            plain := plain + bytes_repeat(more, more)
+            alloc once := none
+            alloc secret := none
+            if k.curve == "x25519" {
+                alloc own := random_bytes(32)
+                once := to_bytes([0x40]) + curve25519.agree_public(own)
+                secret := curve25519.agree(own, k.point)
+                if secret == bytes_repeat(0, 32) { raise(OTHER) }
+            } else {
+                alloc own := pairs.new_ec(k.curve)
+                once := own.point
+                secret := pairs.agree(own, k.point)
+                if secret == false { raise(OTHER) }
+            }
+            alloc wrapped := aes.wrap(_around(k, secret), plain)
+            sealed := packets.put_large(once) + to_bytes([length(wrapped)]) + wrapped
+        }
+    }
+    return packets.write(packets.SESSION, to_bytes([3]) + k.id + to_bytes([k.alg]) + sealed)
+}
+
+# --- reading ------------------------------------------------------------------------------------
+
+# Which of these keys can open it, as far as it says so itself: [key, ...].
+proc whose(b, own) {
+    alloc out := []
+    for p in packets.read(b) {
+        if p.tag != packets.SESSION { continue }
+        alloc r := none
+        try { r := _reader(p.body) } except e { continue }
+        for k in own {
+            alloc fits := false
+            for x in k.parts { if _is_for(r, x.key) { fits := true } }
+            if fits and not k.print in [x.print for x in out] { append(out, k) }
+        }
+    }
+    return out
+}
+# `own`: keys with their secrets. What cannot be opened raises CHANGED, NO_PROOF or OTHER.
+proc open(b, own) {
+    alloc readers := []
+    alloc body := none
+    for p in packets.read(b) {
+        if p.tag == packets.SESSION {
+            alloc r := none
+            try { r := _reader(p.body) } except e { }
+            if r != none { append(readers, r) }
+        }
+        if p.tag in [packets.SEALED, packets.SEALED_GNU, packets.SEALED_OLD] {
+            body := p
+            break
+        }
+        # not encrypted at all
+        if p.tag in [packets.PACKED, packets.LITERAL, packets.ONE_PASS, packets.SIGNATURE] { return _inside(b) }
+    }
+    if body == none { raise(packets.BROKEN) }
+    alloc found := false
+    alloc why := ""
+    for r in readers[:200] {
+        for k in own {
+            for p in k.parts {
+                if p.key.secret == none or not _is_for(r, p.key) { continue }
+                alloc key := false
+                try { key := _session(r, p.key) } except e { if not _is_hidden(r) { raise(e) } }
+                if key == false {
+                    # one that does not say whom it is for is tried with each key
+                    if not _is_hidden(r) { found := true }
+                    continue
+                }
+                found := true
+                alloc text := none
+                try { text := _opened(body, key) } except e { why := _reason(e) }
+                if text != none { return _inside(text) }
+            }
+        }
+    }
+    if why != "" { raise(why) }
+    return found ? raise(CHANGED) : none
+}
+proc _opened(p, session) {
+    alloc [alg, key] := session
+    if p.tag == packets.SEALED_OLD { raise(NO_PROOF) }
+    alloc b := p.body
+    alloc version := packets.number(b, 0, 1)
+    if p.tag == packets.SEALED and version == 1 {
+        if ciphers.key_size(alg) != length(key) { raise(OTHER) }
+        alloc text := ciphers.cfb(key, bytes_repeat(0, 16), b[1:], false)
+        alloc n := length(text)
+        # 18 bytes of chance in front, and behind it a hash of all
+        if n < 40 or text[14:16] != text[16:18] or text[n - 22] != 0xD3 or text[n - 21] != 0x14 { raise(CHANGED) }
+        if not aes.same(ciphers.hash("sha1", [text[:n - 20]]), text[n - 20:]) { raise(CHANGED) }
+        return text[18:n - 22]
+    }
+    alloc way := packets.number(b, 2, 1)
+    alloc chunk := packets.number(b, 3, 1)
+    if not way in [2, 3] or chunk > 22 { raise(OTHER) }
+    alloc text := false
+    if p.tag == packets.SEALED and version == 2 {
+        alloc size := ciphers.key_size(b[1])
+        if size != length(key) { raise(OTHER) }
+        alloc head := to_bytes([0xD2, 2, b[1], way, chunk])
+        alloc once := way == 2 ? 7 : 4
+        alloc made := aes.hkdf("sha256", key, b[4:36], head, size + once)
+        text := ciphers.open_pieces(way, made[:size], b[36:], 1 << (chunk + 6), proc(i) { return made[size:] + packets.big(i, 8) }, proc(i) { return head })
+    } elif p.tag == packets.SEALED_GNU and version == 1 {
+        if ciphers.key_size(b[1]) != length(key) { raise(OTHER) }
+        alloc head := to_bytes([0xD4, 1, b[1], way, chunk])
+        alloc wide := way == 2 ? 15 : 12
+        alloc first := b[4:4 + wide]
+        alloc pieces := none
+        proc number_of(i) {
+            alloc v := first[:]
+            for j, x in packets.big(i, 8) { v[wide - 8 + j] := v[wide - 8 + j] ^ x }
+            return v
+        }
+        alloc last := 0
+        # the number of a piece stands in its proof as well
+        proc more(i) {
+            if i >= 0 { last := i + 1 }
+            return head + packets.big(i >= 0 ? i : last, 8)
+        }
+        text := ciphers.open_pieces(way, key, b[4 + wide:], 1 << (chunk + 6), number_of, more)
+    } else { raise(OTHER) }
+    return text == false ? raise(CHANGED) : text
+}
+
+proc _reason(e) {
+    alloc text := f"{e}"
+    return length(text) > 14 and text[:14] == "RuntimeError: " ? text[14:] : packets.BROKEN
+}
+
+# What is in a message that is not encrypted, or not any more: {text, name, whole, signs}.
+proc _inside(b) {
+    alloc out := {text: none, name: "", signs: []}
+    _unpack(b, out, [MOST], 0)
+    if out.text == none { raise(packets.BROKEN) }
+    return out
+}
+proc _unpack(b, out, left, deep) {
+    if deep > DEEP { raise(packets.BROKEN) }
+    for p in packets.read(b) {
+        match p.tag {
+            case packets.PACKED { _unpack(_unpacked(p.body, left), out, left, deep + 1) }
+            case packets.LITERAL {
+                # two texts in one: which of them was meant?
+                if out.text != none { raise(packets.BROKEN) }
+                alloc [name, at] := packets.piece(p.body, 2, packets.number(p.body, 1, 1))
+                if at + 4 > length(p.body) { raise(packets.BROKEN) }
+                out.text := p.body[at + 4:]
+            }
+            case packets.SIGNATURE { try { append(out.signs, keys.signature(p.body)) } except e { append(out.signs, none) } }
+            else { }
+        }
+    }
+    return out
+}
+proc _unpacked(b, left) {
+    alloc way := packets.number(b, 0, 1)
+    if way == 0 { return b[1:] }
+    alloc out := []
+    proc take(some, from, to) {
+        left[0] -= to - from
+        if left[0] < 0 { raise(LARGE) }
+        append(out, some[from:to])
+    }
+    if way in [1, 2] {
+        if inflate.stream(b, way == 1 ? 1 : 3, proc() { return to_bytes([]) }, take) == false { raise(packets.BROKEN) }
+    } elif way == 3 { bz2.unpack(b[1:], none, take) } else { raise(OTHER) }
+    return packets.together(out)
+}
+
+# --- signatures -----------------------------------------------------------------------------------
+
+# Those that stand in a file of their own.
+proc signs(b) {
+    alloc out := []
+    for p in packets.read(b) {
+        if p.tag == packets.SIGNATURE { try { append(out, keys.signature(p.body)) } except e { append(out, none) } }
+    }
+    return out
+}
+# For each: {state, key, made, id}. "right"; "wrong": the text is not what was signed; "missing": the
+# key is not among these; "unknown": of a kind that is not known here; "over": it does not count
+# any more, or the key was not valid then.
+proc check(text, list, those) {
+    alloc out := []
+    for s in list[:20] {
+        if s == none or not s.type in [0, 1] {
+            append(out, {state: "unknown", key: none, made: 0, id: ""})
+            continue
+        }
+        alloc one := {state: "missing", key: none, made: s.made, id: s.print != none ? s.print : s.id != none ? packets.hex(s.id) : ""}
+        for k in those {
+            for p in k.parts {
+                if one.key != none or not keys.is_by(s, p.key) { continue }
+                one.key := k
+                # SHA-1 can be imitated for texts
+                one.state := s.hash == "" or s.hash == "sha1" ? "unknown" : not keys.is_right(s, p.key, s.type == 1 ? _lines(text) : text) ? "wrong" : (p.flags & keys.SIGN) == 0 ? "wrong" : "right"
+                if one.state != "right" { continue }
+                if k.gone or s.until != 0 and s.made + s.until < s.made or k.until != 0 and s.made > k.until or p.until != 0 and s.made > p.until or s.made < p.key.made { one.state := "over" }
+            }
+        }
+        append(out, one)
+    }
+    return out
+}
+# Each line ends in CR LF, however it came.
+proc _lines(b) {
+    alloc more := 0
+    for i, c in b { if c == 10 and (i == 0 or b[i - 1] != 13) { more += 1 } }
+    if more == 0 { return b }
+    alloc out := bytes_repeat(0, length(b) + more)
+    alloc at := 0
+    for i, c in b {
+        if c == 10 and (i == 0 or b[i - 1] != 13) {
+            out[at] := 13
+            at += 1
+        }
+        out[at] := c
+        at += 1
+    }
+    return out
+}
+proc sign(text, own, now) {
+    alloc k := keys.for_signing(own, now)
+    if k == none { raise("this key cannot sign") }
+    return packets.write(packets.SIGNATURE, keys.sign(k, 0, text, to_bytes([]), now))
+}
+proc hash_of(own, now) { return keys.for_signing(own, now).curve in ["p384", "p521"] ? "sha512" : "sha256" }
+
+# --- encrypting --------------------------------------------------------------------------------------
+
+proc seal(text, readers, own, now) {
+    alloc inner := packets.write(packets.LITERAL, to_bytes([98, 0, 0, 0, 0, 0]) + text)
+    if own != none {
+        alloc k := keys.for_signing(own, now)
+        if k == none { raise("this key cannot sign") }
+        alloc sig := keys.sign(k, 0, text, to_bytes([]), now)
+        inner := packets.together([packets.write(packets.ONE_PASS, to_bytes([3, 0, sig[3], k.alg]) + k.id + to_bytes([1])), inner, packets.write(packets.SIGNATURE, sig)])
+    }
+    alloc key := random_bytes(32)
+    alloc out := []
+    for r in readers {
+        alloc k := keys.for_secrets(r, now)
+        if k == none { raise("nothing can be encrypted for this key") }
+        append(out, _packet_for(k, key))
+    }
+    alloc chance := random_bytes(16)
+    alloc all := packets.together([chance, chance[14:], inner, to_bytes([0xD3, 0x14])])
+    all := all + ciphers.hash("sha1", [all])
+    append(out, packets.write(packets.SEALED, to_bytes([1]) + ciphers.cfb(key, bytes_repeat(0, 16), all, true)))
+    return packets.together(out)
+}

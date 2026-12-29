@@ -2227,13 +2227,102 @@ proc parse_block(i: Int): List {
     alloc j := expect("LBRACE", i)
     j := skip_newlines(j)
     alloc stmts := []
+    alloc open := []            # each `defer` so far: [what stands before it, its block, line]
     loop tok_kind(j) != "RBRACE" {
-        alloc r := parse_stmt(j)
-        append(stmts, r[0])
-        j := skip_newlines(r[1])
+        if is_defer(j) {
+            alloc d := parse_defer(j, "RBRACE")
+            append(open, [stmts, d[0], tok_line(j)])
+            stmts := []
+            j := d[1]
+        } else {
+            alloc r := parse_stmt(j)
+            append(stmts, r[0])
+            j := skip_newlines(r[1])
+        }
     }
     cc_block_depth := cc_block_depth - 1
-    return [["block", stmts, line], j + 1]
+    if length(open) == 0 { return [["block", stmts, line], j + 1] }
+    # What follows a `defer` is a `try` that has it as its `finally`.
+    alloc all := []
+    for [before, last, at] in open { all := all + before + [["defer", last, at]] }
+    all := all + stmts
+    alloc k := length(open) - 1
+    loop k >= 0 {
+        alloc [before, last, at] := open[k]
+        stmts := before + [["try", ["block", stmts, at], false, false, last, at]]
+        k := k - 1
+    }
+    alloc block := ["block", stmts, line]
+    append(parse_written, [block, ["block", all, line]])
+    return [block, j + 1]
+}
+
+# --- defer ---
+#
+# `defer S` does S when the block it stands in ends, however that happens. A name
+# `defer` can still be used: it is this word only where a statement begins and another
+# one could begin behind it on the same line, which was never of use.
+alloc parse_deferred := false       # is the parser inside of one?
+
+alloc DEFER_NOT := ["ALLOC", "FUNC", "CLASS", "IMPORT", "RETURN", "BREAK", "CONTINUE"]
+alloc DEFER_START := ["ID", "LBRACE", "EMIT", "FACTS", "IF", "MATCH", "LOOP", "FOR", "TRY", "SELF", "SUPER"] + DEFER_NOT
+
+proc is_defer(i: Int): Bool {
+    return tok_kind(i) == "ID" and tok_val(i) == "defer" and tok_kind(i + 1) in DEFER_START
+}
+
+# Returns the block of a `defer` and where the next statement begins. `end` is what
+# ends the block that it stands in.
+proc parse_defer(i: Int, end: String): List {
+    alloc k := tok_kind(i + 1)
+    if k in DEFER_NOT or is_defer(i + 1) {
+        syntax_error("'" + (k == "ID" ? "defer" : tok_describe(k)) + "' cannot be deferred", i + 1)
+    }
+    alloc around := parse_deferred
+    alloc loops := parse_loops
+    parse_deferred := true
+    parse_loops := 0
+    alloc r := []
+    if k == "LBRACE" {
+        r := parse_block(i + 1)
+    } else {
+        cc_block_depth := cc_block_depth + 1
+        alloc s := parse_stmt(i + 1)
+        cc_block_depth := cc_block_depth - 1
+        r := [["block", [s[0]], tok_line(i)], s[1]]
+    }
+    parse_deferred := around
+    parse_loops := loops
+    alloc next := skip_newlines(r[1])
+    if tok_kind(next) == end {
+        syntax_error("Nothing follows this 'defer' in its block, so it would run at once", i)
+    }
+    return [r[0], next]
+}
+
+# `defer` at the top level of a file. A `try` around the rest would hide from other files
+# what is declared in it, so this is one with nothing in it that stays open until the file
+# ends. defers_nested() makes the other form of it, for who follows what a program does.
+proc open_try(last: List, line: Int): List {
+    alloc node := ["try", ["block", [], line, "open"], false, false, last, line]
+    append(parse_written, [node, ["defer", last, line]])
+    return node
+}
+
+proc is_open_try(node: List): Bool {
+    return node[0] == "try" and length(node[1]) == 4
+}
+
+proc defers_nested(stmts: [List]): [List] {
+    alloc i := 0
+    loop i < length(stmts) {
+        if is_open_try(stmts[i]) {
+            alloc node := stmts[i]
+            return stmts[0:i] + [["try", ["block", defers_nested(stmts[i + 1:]), node[5]], false, false, node[4], node[5]]]
+        }
+        i := i + 1
+    }
+    return stmts
 }
 
 # The block of a proc. It runs when somebody calls it, so an `except` around it
@@ -2241,11 +2330,14 @@ proc parse_block(i: Int): List {
 proc parse_body(i: Int): List {
     alloc around := parse_handlers
     alloc loops := parse_loops
+    alloc deferred := parse_deferred
     parse_handlers := []
     parse_loops := 0
+    parse_deferred := false
     alloc r := parse_block(i)
     parse_handlers := around
     parse_loops := loops
+    parse_deferred := deferred
     return r
 }
 
@@ -2261,7 +2353,9 @@ proc parse_loop_body(i: Int): List {
 
 # The parser says so, because the compiler leaves out the branches that never run.
 proc in_a_loop(what: String, i: Int) {
-    if parse_loops == 0 { syntax_error("'" + what + "' outside of loop", i) }
+    if parse_loops == 0 {
+        syntax_error(parse_deferred ? "'" + what + "' cannot lead out of a 'defer'" : "'" + what + "' outside of loop", i)
+    }
 }
 
 # The `except` blocks that the parser is in, from the outside in: the name of the
@@ -2288,9 +2382,14 @@ alloc cc_kinds_caught := []
 alloc cc_kinds_raised := {}
 alloc cc_kinds_unknown := false
 
-# The kinds of errors that the runtimes raise.
+# The kinds of errors that the runtimes raise. The last four are what the system refuses,
+# and say with a second part what it was: `FileError.NotFound`.
 alloc ERROR_KINDS := ["RuntimeError", "SyntaxError", "TypeError", "ValueError", "IndexError", "KeyError",
-    "ZeroDivisionError", "AssertionError", "UndefinedIdentError", "FrozenWriteError", "ModuleImportError"]
+    "ZeroDivisionError", "AssertionError", "UndefinedIdentError", "FrozenWriteError", "ModuleImportError",
+    "FileError", "NetError", "ProcessError", "SystemError"]
+alloc SYSTEM_KINDS := ["FileError", "NetError", "ProcessError", "SystemError"]
+alloc SYSTEM_PARTS := ["NotFound", "Exists", "Denied", "WrongKind", "NotEmpty", "Full", "Busy", "OtherDisk", "Limit",
+    "Refused", "Closed", "Unreachable", "Timeout", "Damaged", "Unsupported"]
 
 proc raise_again(name: Bool | String, line: Int): List {
     return ["call", ["id", "_omg_raise_again", line], [["id", name, line]], line]
@@ -2302,8 +2401,10 @@ proc raise_again(name: Bool | String, line: Int): List {
 #     except err: KeyError | IndexError { A }
 #     except other { B }
 #
-# is what `except X { if X[0:9] == "KeyError:" or ... { err is X, A } else { other is X,
-# B } }` would be, so nothing behind the parser knows more. Without the last one
+# is what `except X { if X[0:8] == "KeyError" and X[8] in ":." or ... { err is X, A } else
+# { other is X, B } }` would be, so nothing behind the parser knows more. Behind a kind stands
+# a colon, or a dot and what it is more exactly: `except err: FileError` takes
+# FileError.NotFound too. Without the last one
 # the `else` raises the error again. X is a variable of the parser, "__err_" and a
 # number, which the program cannot change; `raise()` reads it too. A lone
 # `except err` without one has no need of it.
@@ -2334,8 +2435,16 @@ proc parse_excepts(i: Int): List {
                 if tok_kind(j) != "ID" {
                     syntax_error("Expected the name of a kind of error", j)
                 }
-                append(wanted, tok_val(j))
-                append(cc_kinds_caught, [tok_val(j), parse_file(), tok_line(j)])
+                alloc kind := tok_val(j)
+                loop tok_kind(j + 1) == "DOT" {
+                    if tok_kind(j + 2) != "ID" {
+                        syntax_error("Expected the name of a kind of error", j + 2)
+                    }
+                    kind := kind + "." + tok_val(j + 2)
+                    j := j + 2
+                }
+                append(wanted, kind)
+                append(cc_kinds_caught, [kind, parse_file(), tok_line(j)])
                 j := j + 1
             }
         }
@@ -2361,8 +2470,10 @@ proc parse_excepts(i: Int): List {
         }
         alloc test := false
         for kind in wanted {
-            alloc front := ["slice", ["id", own, at], ["num", 0, at], ["num", length(kind) + 1, at], at]
-            alloc one := ["bin", "eq", front, ["str", kind + ":", at], at]
+            alloc n := length(kind)
+            alloc front := ["slice", ["id", own, at], ["num", 0, at], ["num", n, at], at]
+            alloc behind := ["in", ["index", ["id", own, at], ["num", n, at], at], ["str", ":.", at], at]
+            alloc one := ["bin", "and", ["bin", "eq", front, ["str", kind, at], at], behind, at]
             test := test == false ? one : ["bin", "or", test, one, at]
         }
         rest := test == false ? body : ["if", test, body, rest, at]
@@ -2692,6 +2803,7 @@ proc parse_stmt(i: Int): List {
         return [["func", name, pr[0], body[0], line], body[1]]
     }
     if k == "RETURN" {
+        if parse_deferred { syntax_error("'return' cannot lead out of a 'defer'", i) }
         alloc nk := tok_kind(i + 1)
         if nk == "NL" or nk == "RBRACE" or nk == "EOF" or tok_line(i + 1) > line {
             return [["return", ["none", line], line], i + 1]
@@ -2873,9 +2985,16 @@ proc parse_stmt(i: Int): List {
 proc parse_program(file: String, tokens: [List]): [List] {
     set_parse_state(file, tokens)
     parse_handlers := []
+    parse_deferred := false
     alloc i := skip_newlines(0)
     alloc stmts := []
     loop tok_kind(i) != "EOF" {
+        if is_defer(i) {
+            alloc d := parse_defer(i, "EOF")
+            append(stmts, open_try(d[0], tok_line(i)))
+            i := d[1]
+            continue
+        }
         alloc r := parse_stmt(i)
         append(stmts, r[0])
         i := skip_newlines(r[1])
@@ -3049,6 +3168,9 @@ alloc cc_given_names := {}
 
 # The procs and classes that earlier inputs of the REPL made: {name: true}.
 alloc cc_known_procs := {}
+
+# For the REPL, which completes them.
+proc words_of_the_language(): [String] { return dict_keys(CC_KEYWORDS) + cc_builtins }
 
 # Builtin names: calls to these become BUILTIN.
 alloc cc_builtins := [
@@ -3253,18 +3375,21 @@ proc compile_raise(name: String, kind: Int, args: [List]): Bool {
     return false
 }
 
-# Letters, digits and _, and no digit in front: what can stand behind `except err:`.
+# Names with dots between them: what can stand behind `except err:`. A name has letters, digits
+# and _, and no digit in front.
 proc cc_is_kind_name(text: String): Bool {
+    alloc first := true
     alloc i := 0
     loop i < length(text) {
         alloc c := ascii(text[i])
         alloc letter := (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
-        if letter == false and (i == 0 or c < 48 or c > 57) {
+        if letter == false and (first or c != 46 and (c < 48 or c > 57)) {
             return false
         }
+        first := c == 46
         i := i + 1
     }
-    return i > 0
+    return first == false
 }
 
 proc cc_is_reserved(name: String): Bool {
@@ -5627,6 +5752,96 @@ proc cc_emit_slice_step_helper() {
     append(cc_pending_funcs, ["__omg_slice_step", ["o", "s", "e", "st"], hcode, hlines, 0])
 }
 
+# The operands of `a ?? b ?? c`, however they are bracketed.
+proc cc_operands_of(node: List, into: List): List {
+    if node[0] != "coalesce" {
+        append(into, node)
+        return into
+    }
+    alloc chain := []
+    loop node[0] == "coalesce" {
+        append(chain, node[2])
+        node := node[1]
+    }
+    append(into, node)
+    alloc k := length(chain) - 1
+    loop k >= 0 {
+        cc_operands_of(chain[k], into)
+        k := k - 1
+    }
+    return into
+}
+
+# The first operand that is not none, or the last. What is not there counts as none:
+# when the last step of an operand is `[key]` or `.name`, it is asked for first.
+proc cc_compile_coalesce(node: List): Bool {
+    alloc line := node[3]
+    alloc parts := cc_operands_of(node, [])
+    alloc value := "__qq_" + cc_next_tmp()
+    cc_declare_local(value)
+    alloc found := []           # jumps to the end, each when an operand is not none
+    alloc k := 0
+    loop k < length(parts) - 1 {
+        alloc absent := cc_compile_or_absent(parts[k])
+        cc_current_line := line
+        cc_emit(["STORE_LOCAL", cc_resolve_store(value)])
+        cc_emit(["LOAD", cc_resolve_load(value)])
+        cc_emit_simple("PUSH_NONE")
+        cc_emit_simple("EQ")
+        append(found, cc_placeholder("JUMP_IF_FALSE"))
+        if absent != -1 { cc_patch(absent, length(cc_code)) }
+        k := k + 1
+    }
+    compile_expr(parts[k])
+    cc_current_line := line
+    cc_emit(["STORE_LOCAL", cc_resolve_store(value)])
+    for jump in found { cc_patch(jump, length(cc_code)) }
+    cc_emit(["LOAD", cc_resolve_load(value)])
+    return false
+}
+
+# Puts the value of an operand of `??` on the stack. Gives the place of the jump that is
+# taken when there is nothing where its last step looks, or -1 when there is none.
+proc cc_compile_or_absent(node: List): Int {
+    if (node[0] != "index" and node[0] != "dot") or cc_is_of_module(node) {
+        compile_expr(node)
+        return -1
+    }
+    alloc key := node[0] == "dot" ? ["str", node[2], cc_node_line(node)] : node[2]
+    # What works out the key may give the name of the base another value.
+    alloc base := cc_kept_for_twice(node[1], cc_can_come_twice(key))
+    key := cc_kept_for_twice(key, true)
+    compile_expr(base)
+    compile_expr(key)
+    cc_current_line := cc_node_line(node)
+    cc_emit(["BUILTIN", ["_omg_has", 2]])
+    alloc absent := cc_placeholder("JUMP_IF_FALSE")
+    compile_expr([node[0], base, node[0] == "dot" ? node[2] : key, cc_node_line(node)])
+    return absent
+}
+
+# `name.member`, where name is an import: that it has the member is known already.
+proc cc_is_of_module(node: List): Bool {
+    if node[0] != "dot" or node[1][0] != "id" or has_key(cc_static_imports, node[1][1]) == false { return false }
+    alloc name := node[1][1]
+    return cc_in_function_scope(name) == false and cc_enclosing_nested_key(name) == false and cc_lookup_comp_var(name) == false
+}
+
+proc cc_can_come_twice(node: List): Bool {
+    return node[0] == "id" or node[0] == "self" or cc_const_val(node, CONST_DEEP) != false
+}
+
+# Something that can be compiled twice and is worked out once: the node itself, when it
+# is a name or a constant, or a variable that has its value from here on.
+proc cc_kept_for_twice(node: List, as_it_is: Bool): List {
+    if as_it_is and cc_can_come_twice(node) { return node }
+    compile_expr(node)
+    alloc name := "__qk_" + cc_next_tmp()
+    cc_declare_local(name)
+    cc_emit(["STORE_LOCAL", cc_resolve_store(name)])
+    return ["id", name, cc_node_line(node)]
+}
+
 # Walk over the AST node and emit code; expressions push exactly one value.
 
 proc compile_expr(node: List): Bool {
@@ -5843,22 +6058,7 @@ proc compile_expr(node: List): Bool {
             cc_emit_const(lv)
             return false
         }
-        alloc qline := node[3]
-        alloc qtmp := "__qq_" + cc_next_tmp()
-        compile_expr(node[1])
-        cc_current_line := qline
-        cc_declare_local(qtmp)
-        cc_emit(["STORE_LOCAL", cc_resolve_store(qtmp)])
-        cc_emit(["LOAD", cc_resolve_load(qtmp)])
-        cc_emit_simple("PUSH_NONE")
-        cc_emit_simple("EQ")
-        alloc jf_qdone := cc_placeholder("JUMP_IF_FALSE")
-        compile_expr(node[2])
-        cc_current_line := qline
-        cc_emit(["STORE", cc_resolve_store(qtmp)])
-        cc_patch(jf_qdone, length(cc_code))
-        cc_emit(["LOAD", cc_resolve_load(qtmp)])
-        return false
+        return cc_compile_coalesce(node)
     }
     if kind == "list_comp" {
         return cc_compile_comp(node, false)
@@ -7512,6 +7712,7 @@ proc compile_import(path: String, alias: String, line: Int) {
         # procs are here all the same.
         for ex in exports {
             if ex[1] == "func" { cc_emit(["MAKE_FUNC", prefix + ex[0]]) }
+            if ex[1] == "given" { cc_make_if_unset(prefix + ex[0]) }
         }
     }
     loop i < ne {
@@ -7527,6 +7728,20 @@ proc compile_import(path: String, alias: String, line: Int) {
     if length(cc_local_scopes) == 1 and has_key(cc_safe_aliases, alias) {
         cc_static_imports[alias] := [prefix, func_exports, cc_safe_aliases[alias]]
     }
+}
+
+# A proc whose name is given another value somewhere has perhaps got that one already,
+# if the code of its module has run. So it is made only when nothing is there.
+proc cc_make_if_unset(name: String) {
+    alloc unset := cc_placeholder("SETUP_EXCEPT")
+    cc_emit(["LOAD", name])
+    cc_emit_simple("POP")
+    cc_emit_simple("POP_BLOCK")
+    alloc there := cc_placeholder("JUMP")
+    cc_patch(unset, length(cc_code))
+    cc_emit_simple("POP")
+    cc_emit(["MAKE_FUNC", name])
+    cc_patch(there, length(cc_code))
 }
 
 proc cc_tree_of(resolved: String): [List] {
@@ -7699,7 +7914,7 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
             }
         }
         if s[0] == "func" {
-            append(exports, [s[1], has_key(given, s[1]) ? "value" : "func"])
+            append(exports, [s[1], has_key(given, s[1]) ? "given" : "func"])
         }
         i := i + 1
     }
@@ -7737,6 +7952,8 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
     alloc saved_method_ctx := cc_method_ctx
     alloc saved_top_classes := cc_top_class_names
     alloc saved_type_scopes := cc_type_scopes
+    alloc saved_defers := cc_open_defers
+    cc_open_defers := []
     cc_current_prefix := prefix
     cc_current_file   := resolved
     cc_current_file_idx := cc_intern_file(resolved)
@@ -7770,6 +7987,10 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
         if cc_many {
             # Others may want what is imported here, and not this file.
             cc_load_for_procs(ast[i], true)
+            if is_open_try(ast[i]) {
+                # From here on nothing of others can come between.
+                for later in ast[i:] { cc_load_for_procs(later, true) }
+            }
             cc_many_begin(cc_many_group[resolved])
         } elif cc_block_imports {
             cc_load_for_procs(ast[i], false)
@@ -7777,6 +7998,8 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
         compile_stmt(ast[i])
         i := i + 1
     }
+    cc_close_defers()
+    cc_open_defers := saved_defers
     cc_type_scopes := saved_type_scopes
     cc_top_class_names := saved_top_classes
     cc_method_ctx := saved_method_ctx
@@ -8010,6 +8233,41 @@ proc cc_compile_finally_copy(fin_body: List, compiled_flag: [Bool], above: Dict)
     cc_local_scopes[top] := scope
     compiled_flag[0] := true
     cc_skip_top_dup_check := saved_skip
+}
+
+# The end of a `try` with a `finally`: the block for when nothing went wrong, and the
+# one for an error, which goes on behind it. The SETUP_EXCEPT is at `setup`.
+proc cc_finish_finally(setup: Int, fin_body: List, compiled_flag: [Bool], above: Dict, line: Int) {
+    # A `return` or `break` at the end of the body has a copy of the block too: with
+    # another line between them a debugger knows that these are two.
+    cc_current_line := line
+    cc_emit_simple("POP_BLOCK")
+    cc_compile_finally_copy(fin_body, compiled_flag, above)
+    alloc j_fin_end := cc_placeholder("JUMP")
+    cc_patch(setup, length(cc_code))
+    alloc fin_err_var := "__fin_e_" + cc_next_tmp()
+    cc_current_line := line
+    cc_declare_local(fin_err_var)
+    cc_emit(["STORE_LOCAL", cc_resolve_store(fin_err_var)])
+    cc_emit_keep_trail(fin_err_var)
+    cc_compile_finally_copy(fin_body, compiled_flag, above)
+    cc_current_line := line
+    cc_emit_reraise(fin_err_var)
+    cc_patch(j_fin_end, length(cc_code))
+    cc_declare_all_in(fin_body)
+}
+
+# What `defer` at the top level of this file still has to do, see open_try():
+# [the SETUP_EXCEPT, its block, line].
+alloc cc_open_defers := []
+
+# The file ends here. The last one comes first.
+proc cc_close_defers() {
+    loop length(cc_open_defers) > 0 {
+        alloc [setup, last, line] := list_pop(cc_open_defers)
+        cc_try_depth := cc_try_depth - 1
+        cc_finish_finally(setup, last, [false], cc_local_scopes[-1], line)
+    }
 }
 
 # An error that a handler may raise again keeps the places it came through, in a
@@ -9154,6 +9412,11 @@ proc compile_stmt(stmt: List): Bool {
         alloc fin_body := stmt[4]
         alloc again := length(stmt) > 6
         alloc try_line := stmt[-1]
+        if is_open_try(stmt) {
+            append(cc_open_defers, [cc_placeholder("SETUP_EXCEPT"), fin_body, try_line])
+            cc_try_depth := cc_try_depth + 1
+            return false
+        }
         if fin_body == false {
             alloc handler_idx := cc_placeholder("SETUP_EXCEPT")
             # Track open SETUP_EXCEPT so any return/break/tail-call in the
@@ -9194,23 +9457,7 @@ proc compile_stmt(stmt: List): Bool {
         }
         cc_try_depth := cc_try_depth - 1
         cc_finally_stack := cc_finally_stack[0:length(cc_finally_stack) - 1]
-        # A `return` or `break` at the end of the body has a copy of the block too: with
-        # another line between them a debugger knows that these are two.
-        cc_current_line := try_line
-        cc_emit_simple("POP_BLOCK")
-        cc_compile_finally_copy(fin_body, compiled_flag, above)
-        alloc j_fin_end := cc_placeholder("JUMP")
-        cc_patch(outer_handler_idx, length(cc_code))
-        alloc fin_err_var := "__fin_e_" + cc_next_tmp()
-        cc_current_line := try_line
-        cc_declare_local(fin_err_var)
-        cc_emit(["STORE_LOCAL", cc_resolve_store(fin_err_var)])
-        cc_emit_keep_trail(fin_err_var)
-        cc_compile_finally_copy(fin_body, compiled_flag, above)
-        cc_current_line := try_line
-        cc_emit_reraise(fin_err_var)
-        cc_patch(j_fin_end, length(cc_code))
-        cc_declare_all_in(fin_body)
+        cc_finish_finally(outer_handler_idx, fin_body, compiled_flag, above, try_line)
         return false
     }
     if kind == "func" {
@@ -9897,6 +10144,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     cc_pending_funcs := []
     cc_funcs := []
     cc_break_stack := []
+    cc_open_defers := []
     # Seed the top-level scope dict from `known_globals` without mutating
     # the caller's list.
     alloc top_scope := {}
@@ -9975,6 +10223,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
         compile_stmt(ast[i])
         i := i + 1
     }
+    cc_close_defers()
     if cc_many {
         for path in cc_many_files {
             if cc_find_loaded(path) == false { cc_load_module(path, path, 0) }
@@ -10359,6 +10608,18 @@ proc compile_source_with_globals(text: String, file_path: String, known_globals:
     return [cc_decode_floats(compiled[0]), compiled[1], compiled[2], compiled[3]]
 }
 
+# Reads a text that is one expression and nothing besides, for the REPL, which shows the
+# value of one. Raises a SyntaxError where it is none.
+proc read_expression(text: String, file_path: String) {
+    set_parse_state(file_path, tokenize(text, file_path))
+    parse_only_expression()
+}
+
+proc parse_only_expression() {
+    alloc i := skip_newlines(parse_expr(skip_newlines(0))[1])
+    if tok_kind(i) != "EOF" { syntax_error("Unexpected token '" + tok_describe(tok_kind(i)) + "'", i) }
+}
+
 # === What was probably meant ================================================
 #
 # A name that nothing defines is an UndefinedIdentError when the program comes
@@ -10390,6 +10651,14 @@ alloc CC_OTHER_WAYS := freeze({
     "throw": "an error is raised with raise(\"what went wrong\")", "error": "an error is raised with raise(\"what went wrong\")",
     "assert": "it is written 'facts CONDITION'", "sum": "the module std/list.omg has a sum",
     "sorted": "the module std/list.omg has a sort", "sort": "the module std/list.omg has a sort"
+})
+# The same for words that begin a line in another language. `let x := 5` is the name
+# `let` and then `x := 5` to the parser.
+alloc CC_OTHER_WORDS := freeze({
+    "const": "a variable is made with 'alloc name := value'", "let": "a variable is made with 'alloc name := value'",
+    "var": "a variable is made with 'alloc name := value'", "val": "a variable is made with 'alloc name := value'",
+    "elseif": "the next condition of an 'if' is written 'elif'", "elsif": "the next condition of an 'if' is written 'elif'",
+    "pass": "an empty block is written '{ }'"
 })
 alloc CC_STD := ["bytes", "cli", "crypto", "csv", "dict", "ffi", "files", "heap", "json", "list", "math", "path",
     "process", "regex", "set", "str", "test", "time", "toml", "url", "workers", "zones"]
@@ -10445,6 +10714,7 @@ proc cc_meant(name: String, lists: [[String]], called: Bool): String {
         if called and has_key(CC_OTHER_WAYS, name) { return " (" + CC_OTHER_WAYS[name] + ")" }
         if called and has_key(CC_OTHER_PROCS, name) { other := CC_OTHER_PROCS[name] }
         elif has_key(CC_OTHER_NAMES, name) { other := CC_OTHER_NAMES[name] }
+        elif called == false and has_key(CC_OTHER_WORDS, name) { return " (" + CC_OTHER_WORDS[name] + ")" }
         elif called == false and name in CC_STD {
             return " (missing: import \"std/" + name + ".omg\" as " + name + ")"
         } else { other := cc_nearest(name, known) }
@@ -10543,6 +10813,8 @@ proc cc_hint_for(name: String, op: String, at: Int, code: [List], funcs: [List],
     return op == "STORE" ? " (a new variable is made with alloc " + bare + " := ...)" : ""
 }
 
+alloc CC_MANY_UNKNOWN := 200
+
 # Give the names in this finished program that nothing defines what was probably
 # meant. `funcs` is a list of [name, params, address, file].
 proc say_what_was_meant(code: [List], funcs: [List]) {
@@ -10579,13 +10851,16 @@ proc say_what_was_meant(code: [List], funcs: [List]) {
         loop end > 0 and f[0][end] >= "0" and f[0][end] <= "9" { end -= 1 }
         if end > 0 and f[0][end] == "$" and has_key(number, f[0][:end]) { made_in[number[f[0]]] := made_in[number[f[0][:end]]] }
     }
+    # Each one is compared with all that there are, so the first ones have to do.
+    alloc left := CC_MANY_UNKNOWN
     at := 0
     for i in 0..length(code) {
         if begins[i] != 0 { at := begins[i] }
         alloc op := code[i][0]
         if op == "LOAD" or op == "STORE" or op == "CALL" or op == "TCALL" {
             alloc name := code[i][1]
-            if has_key(own[at], name) == false and has_key(own[0], name) == false and has_key(number, name) == false {
+            if left > 0 and has_key(own[at], name) == false and has_key(own[0], name) == false and has_key(number, name) == false {
+                left -= 1
                 alloc hint := cc_hint_for(name, op, at, code, funcs, own, made_in)
                 if hint != "" { code[i] := [op, name + hint] }
             }
@@ -10617,6 +10892,7 @@ proc compile_reset() {
     parse_written := []
     parse_handlers := []
     parse_loops := 0
+    parse_deferred := false
     cc_block_depth := 0
     cc_block_imports := false
     cc_many := false
@@ -10763,7 +11039,7 @@ proc chk_undefined(what: String, name: String, line: Int, stored: Bool) {
         i -= 1
     }
     append(lists, cc_names_of(dict_keys(chk_file_top_names), ""))
-    alloc hint := cc_meant(name, lists, what == "function")
+    alloc hint := length(chk_diags) < CC_MANY_UNKNOWN ? cc_meant(name, lists, what == "function") : ""
     if hint == "" and stored { hint := " (a new variable is made with alloc " + name + " := ...)" }
     chk_error(line, "undefined " + what + " '" + name + "'" + hint)
 }
@@ -11269,11 +11545,7 @@ proc chk_unit(file_path: String, ast: [List]) {
         i := i + 1
     }
     chk_scopes := [top_scope]
-    i := 0
-    loop i < n {
-        chk_stmt(ast[i])
-        i := i + 1
-    }
+    for stmt in defers_nested(ast) { chk_stmt(stmt) }
 }
 
 # Run full compilation checks plus static name/arity verification across
@@ -11286,14 +11558,34 @@ proc checked_units(): [List] {
     return chk_units
 }
 
+# All kinds of errors there are in a program that raises those of `raised`, as the keys of a dict:
+# they, what stands before a dot in one of them, and what the runtimes raise.
+proc kinds_there(raised: {Any}): {Bool} {
+    alloc out := {}
+    for kind in ERROR_KINDS { out[kind] := true }
+    for kind in raised {
+        alloc dot := str_find(kind, ".")
+        loop dot >= 0 {
+            out[kind[0:dot]] := true
+            dot := str_find(kind, ".", dot + 1)
+        }
+        out[kind] := true
+    }
+    for kind in SYSTEM_KINDS {
+        for part in SYSTEM_PARTS { out[kind + "." + part] := true }
+    }
+    return out
+}
+
 # The kinds of errors that the program checked last catches and nothing in it raises,
 # [name, file, line]. None if it raises some whose names only turn up while it runs.
 proc never_raised(): List {
-    return [c for c in cc_kinds_caught if not (cc_kinds_unknown or c[0] in ERROR_KINDS or has_key(cc_kinds_raised, c[0]))]
+    alloc there := kinds_there(cc_kinds_raised)
+    return [c for c in cc_kinds_caught if not (cc_kinds_unknown or has_key(there, c[0]))]
 }
 
 proc known_kinds(): List {
-    return ERROR_KINDS + dict_keys(cc_kinds_raised)
+    return dict_keys(kinds_there(cc_kinds_raised))
 }
 
 proc check_file(in_path: String): [String] {

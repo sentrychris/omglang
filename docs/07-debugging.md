@@ -14,7 +14,7 @@ problems second.
 | The same program another way | `omg foo.omg` against `omg --build foo.omg`, `--target c`, `--emit-js` |
 | C source      | `omg --emit-c foo.omg foo.c`                         |
 | JS source     | `omg --emit-js foo.omg foo.js`                       |
-| Line by line | `omg-debug foo.omg`                                  |
+| Line by line | F5 in VS Code, or `omg-debug foo.omg`                |
 | Native binary | `omg --build --debug`, then gdb or perf; strace      |
 | Where the time goes | `omg --profile foo.omg`                        |
 
@@ -116,8 +116,11 @@ Breakpoint 1: total, shop.omg:10
 `next`, `step`, `out` and `go` go on, `vars` and `where` show the variables and the
 calls, and an expression by itself shows its value. When nothing catches an error, it stops
 where that happens, with all variables still there. `help` lists the rest, and so does its
-[help page](../tools/help/pages/en/commands/omg-debug.md). Editors use the same through
-`omg-debug --dap`.
+[help page](../tools/help/pages/en/commands/omg-debug.md).
+
+In VS Code, with [the extension](../vscode/README.md#debugging), it is F9 for a breakpoint and
+F5 to start. The extension looks for `omg-debug` beside `omg`; in this repository it finds the
+source, and nothing has to be built. Other editors use the same through `omg-debug --dap`.
 
 On Linux on x86-64 and on OMG OS the program runs as machine code. On Windows, macOS and Linux
 on ARM the bytecode interpreter runs it, with the same commands and the same stops; it is slower then,
@@ -373,10 +376,13 @@ compiler's allowlist (`cc_builtins` in `compiler.omg`), the runtime's
 depends on which. [05-extending.md](05-extending.md) lists all of
 them under "Adding a new builtin".
 
-### `KeyError: "Key 'foo' not found"`
+### `KeyError: Key 'foo' not found`
 
 You did `dict["foo"]` (or `dict.foo`) on a dict that doesn't have that key. For an
 object it is `KeyError: Shape has no field or method 'foo'`.
+
+When it is all right that the key is missing, say what to take then:
+`dict["foo"] ?? 0`. Only the last step may be missing.
 
 If this happens during *code generation* (`omg --build` or `--emit-c`
 errors out with this), it usually means the back end doesn't recognize

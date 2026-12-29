@@ -63,6 +63,16 @@ proc open(cal) {
     }
     return e.main == none and length(e.others) == 0 ? none : e
 }
+# The moment by which a part is known. One that makes no sense stays with the older ones.
+proc moment_in(c, zones) {
+    alloc id := ical.at(c, "RECURRENCE-ID", zones)
+    return id == none ? -(1 << 60) : ical.moment(id)
+}
+# Only those parts for single times stay of whose moment `fn` says so.
+proc only_parts(own, fn) {
+    own.cal.kids := [c for c in own.cal.kids if c.name != "VEVENT" or c == own.main or fn(moment_in(c, own.zones))]
+    return none
+}
 proc version(c) { return repeat.whole(ical.value(c, "SEQUENCE", "0")) ?? 0 }
 
 # How long one takes: {days, seconds}, or with `clock` as well: so much later on the clock. A
@@ -140,9 +150,14 @@ proc between(e, from, to, most) {
         } else {
             # A day more on both sides, for clocks and for changes of the time
             alloc reach := size(e.long) + DAY
-            for x in e.others { if x.future { reach += abs(x.start.wall - x.id.wall) + size(x.long) } }
+            alloc ahead := DAY
+            for x in e.others {
+                if not x.future { continue }
+                reach += abs(x.start.wall - x.id.wall) + size(x.long)
+                ahead += abs(x.start.wall - x.id.wall)
+            }
             alloc low := zone.wall(from, start.zone) - reach
-            alloc high := zone.wall(to, start.zone) + reach
+            alloc high := zone.wall(to, start.zone) + ahead
             if e.rule != none {
                 for w in repeat.between(e.rule, start.wall, low, high, most < MOST ? most + length(e.off) + length(e.off_days) + length(e.others) + 100 : MOST) { offer({**start, wall: w}, none) }
             } else {
@@ -162,7 +177,7 @@ proc between(e, from, to, most) {
 # The time with this id, or none.
 proc at_id(e, id) {
     alloc ms := ical.moment(id)
-    for x in e.others { if x.ms == ms and not x.future { return time_of(e, x.c, x.id, x.start, x.long, none) } }
+    for x in e.others { if x.ms == ms and (not x.future or e.main == none) { return time_of(e, x.c, x.id, x.start, x.long, none) } }
     if e.main == none { return none }
     alloc reach := 0
     for x in e.others { if x.future { reach += abs(x.start.wall - x.id.wall) } }
@@ -198,15 +213,23 @@ proc alarms_of(o) {
             ms := ical.moment(t)
         }
         append(out, {ms: ms, o: o, a: a})
-        alloc more := repeat.whole(ical.value(a, "REPEAT", "0")) ?? 0
-        alloc by := ical.duration(ical.value(a, "DURATION", ""))
-        if by != none and more > 0 { for i in 1..=(more < 20 ? more : 20) { append(out, {ms: ms + i * (by.days * DAY + by.seconds) * 1000, o: o, a: a}) } }
+        alloc [more, by] := again_of(a)
+        for i in 1..=more { append(out, {ms: ms + i * by, o: o, a: a}) }
     }
     return out
 }
 proc as_hours(t) { return {**t, day: false} }
+# How often it comes once more, and after how many ms.
+proc again_of(a) {
+    alloc more := repeat.whole(ical.value(a, "REPEAT", "0")) ?? 0
+    alloc by := ical.duration(ical.value(a, "DURATION", ""))
+    return by == none or more < 1 ? [0, 0] : [more < 20 ? more : 20, (by.days * DAY + by.seconds) * 1000]
+}
+# Is it at a moment of its own, whenever the event is?
+proc is_fixed(a) { return ical.duration(ical.value(a, "TRIGGER", "")) == none }
 
-# How long before, at most, and how long after it something reminds of an event, in ms.
+# How long before, at most, and how long after it something reminds of an event, in ms. Those
+# with a moment of their own are not among them.
 proc reach_of(e) {
     alloc before := 0
     alloc after := 0
@@ -216,8 +239,8 @@ proc reach_of(e) {
             alloc d := ical.duration(ical.value(a, "TRIGGER", ""))
             if d == none { continue }
             alloc ms := (d.days * DAY + d.seconds) * 1000
-            alloc by := ical.duration(ical.value(a, "DURATION", "")) ?? {days: 0, seconds: 0}
-            alloc last := ms + (repeat.whole(ical.value(a, "REPEAT", "0")) ?? 0) * (by.days * DAY + by.seconds) * 1000
+            alloc [more, by] := again_of(a)
+            alloc last := ms + more * by
             if -ms > before { before := -ms }
             if last > after { after := last }
         }
@@ -235,19 +258,31 @@ proc due(e, from, to) {
     alloc [before, after] := reach_of(e)
     alloc out := []
     alloc said := {}
+    proc offer(x, key) {
+        if x.ms <= from or x.ms > to or has_key(said, key) { return none }
+        said[key] := true
+        append(out, x)
+        return none
+    }
     for o in between(e, from - after - 2 * DAY * 1000, to + before + 2 * DAY * 1000, MOST) {
         if o.off { continue }
-        for x in alarms_of(o) {
-            # a fixed moment belongs to the first one only
-            alloc fixed := ical.duration(ical.value(x.a, "TRIGGER", "")) == none
-            alloc key := fixed ? f"{x.ms}" : f"{x.ms} {o.from}"
-            if x.ms > from and x.ms <= to and not has_key(said, key) {
-                said[key] := true
-                append(out, x)
-            }
-        }
+        for x in alarms_of(o) { if not is_fixed(x.a) { offer(x, f"{x.ms} {o.from}") } }
     }
+    # A moment of its own can be years away from the event. Of one that repeats it is once for all.
+    proc fixed(o) {
+        if o.off { return none }
+        for x in alarms_of(o) { if is_fixed(x.a) and x.ms > from and x.ms <= to { offer({**x, o: ical.has(o.c, "RECURRENCE-ID") ? o : meant(e, x.ms) ?? o}, f"{x.ms}") } }
+        return none
+    }
+    for x in e.others { if not x.future { fixed(time_of(e, x.c, x.id, x.start, x.long, none)) } }
+    if e.main != none { fixed(time_of(e, e.main, e.start, e.start, e.long, none)) }
     return lists.sort_by(out, proc(a, b) { return a.ms - b.ms })
+}
+# Which time of an event is meant by a reminder at this moment: the next one, or none.
+proc meant(e, ms) {
+    if not repeats(e) { return none }
+    for o in between(e, ms, ms + 400 * DAY * 1000, 50) { if o.from >= ms and not o.off and not ical.has(o.c, "RECURRENCE-ID") { return o } }
+    return none
 }
 
 # === Changing ===============================================================
@@ -285,7 +320,11 @@ proc put(c, what, zones) {
     # another program may have the same text with its looks; that would be the old one now
     if has_key(what, "notes") { if lines_differ(c, what.notes) { ical.drop(c, "X-ALT-DESC") } }
     if has_key(what, "link") { ical.set(c, "URL", what.link == "" ? none : lines.line("URL", what.link)) }
-    if has_key(what, "start") { ical.set(c, "DTSTART", ical.time_line("DTSTART", what.start)) }
+    if has_key(what, "start") {
+        # at nine in the morning of the day is no time for one that has an hour now
+        if of_day(c) and not what.start.day { c.kids := [k for k in c.kids if not is_simple(k, true) or is_simple(k, false)] }
+        ical.set(c, "DTSTART", ical.time_line("DTSTART", what.start))
+    }
     if has_key(what, "end") {
         ical.drop(c, "DURATION")
         ical.set(c, "DTEND", ical.time_line("DTEND", what.end))
@@ -301,16 +340,18 @@ proc is_hidden(c) { return str.to_upper(ical.value(c, "CLASS", "PUBLIC")) in ["P
 proc is_free(c) { return str.to_upper(ical.value(c, "TRANSP", "")) == "TRANSPARENT" }
 
 # The reminders that are so many seconds before the start and show something, the longest first.
-proc is_simple(a) {
+# Of a whole day also those on that day, with less than none: -32400 is nine in the morning.
+proc is_simple(a, whole) {
     alloc l := ical.first(a, "TRIGGER")
     if a.name != "VALARM" or l == none or str.to_upper(ical.value(a, "ACTION", "DISPLAY")) == "EMAIL" { return false }
     alloc d := ical.duration(l.value)
-    return d != none and str.to_upper(lines.param(l, "RELATED", "START")) == "START" and d.days * DAY + d.seconds <= 0
+    return d != none and str.to_upper(lines.param(l, "RELATED", "START")) == "START" and d.days * DAY + d.seconds <= (whole ? DAY - 1 : 0)
 }
+proc of_day(c) { return length(str.trim(ical.value(c, "DTSTART", ""))) == 8 }
 proc before_of(c) {
     alloc out := []
     for a in c.kids {
-        if not is_simple(a) { continue }
+        if not is_simple(a, of_day(c)) { continue }
         alloc d := ical.duration(ical.value(a, "TRIGGER", ""))
         alloc s := -(d.days * DAY + d.seconds)
         if not (s in out) { append(out, s) }
@@ -319,7 +360,7 @@ proc before_of(c) {
 }
 proc set_before(c, list) {
     alloc words := title(c)
-    alloc kids := [k for k in c.kids if not is_simple(k)]
+    alloc kids := [k for k in c.kids if not is_simple(k, of_day(c))]
     for s in list {
         alloc a := ical.component("VALARM")
         alloc d := s % DAY == 0 and s > 0 ? {days: -(s // DAY), seconds: 0} : {days: 0, seconds: -s}
@@ -330,11 +371,16 @@ proc set_before(c, list) {
     return c
 }
 
-proc touch(c) {
+# Reminders, and whether others may see it, are a matter of whoever has the event. A guest who
+# sets a reminder has no new version of it: the next one of the host has to count as newer.
+proc is_private(what) { return lists.all(dict_keys(what), proc(k) { return k in ["before", "hidden", "free"] }) }
+
+proc touch(c, what) {
     alloc now := lines.line("DTSTAMP", ical.utc(time_ms()))
-    ical.set(c, "DTSTAMP", now)
     ical.set(c, "LAST-MODIFIED", lines.line("LAST-MODIFIED", now.value))
-    ical.set(c, "SEQUENCE", lines.line("SEQUENCE", f"{version(c) + 1}"))
+    if is_private(what) { return c }
+    ical.set(c, "DTSTAMP", now)
+    ical.set(c, "SEQUENCE", lines.line("SEQUENCE", f"{version(c) < 999_999_999 ? version(c) + 1 : version(c)}"))
     return c
 }
 
@@ -354,7 +400,10 @@ proc whole_what(what, start, long) {
 
 # All of them. Those that were changed on their own, and those that were left out, move with
 # the others when only the hour is another one. When the rule is, those stay that still fit.
-proc change(e, what) {
+proc change(e, what) { return change_all(e, what, none) }
+# `seen` is {ms, what}, or none: the time that somebody saw while typing, and what they have typed
+# for it. It is for the part that this time has of its own, if it has one.
+proc change_all(e, what, seen) {
     if e.main == none { return change_one(e, e.others[0].id, what) }
     what := whole_what(what, e.start, e.long)
     if has_key(what, "start") and not has_key(what, "rule") and e.rule != none and what.start != e.start {
@@ -363,51 +412,99 @@ proc change(e, what) {
     return again(e, proc(own) {
         alloc main := own.main
         put(main, what, own.zones)
-        touch(main)
+        touch(main, what)
+        for x in own.others {
+            x.typed := seen != none and x.ms == seen.ms and not x.future
+            if not x.typed { continue }
+            put(x.c, whole_what({k: v for k, v in seen.what if k != "rule"}, x.start, x.long), own.zones)
+            touch(x.c, what)
+        }
         if not repeats(own) { return none }
         alloc new := has_key(what, "start") ? what.start : own.start
         alloc moved := new != own.start
         alloc other_rule := has_key(what, "rule") and changed_rule(e, what.rule)
-        if not moved and not other_rule { return none }
-        alloc by := new.wall - own.start.wall
-        proc shifted(t) {
-            alloc w := t.zone == own.start.zone or t.day ? t.wall : zone.wall(ical.moment(t), own.start.zone)
-            if new.day { return {wall: (w + by) // DAY * DAY, zone: "", day: true} }
-            return {wall: own.start.day ? w + new.wall % DAY + (by // DAY) * DAY : w + by, zone: new.zone, day: false}
+        alloc long := has_key(what, "end") ? long_between(new, what.end) : own.long
+        # one that was only given other words is as long as the others, and stays so
+        proc long_for(x) { return new.day != x.start.day or size(x.long) == size(own.long) ? long : x.long }
+        if not moved and not other_rule {
+            for x in own.others { if not x.typed and x.start == x.id and size(long) != size(own.long) and long_for(x) == long { put(x.c, {end: ical.later(x.start, long)}, own.zones) } }
+            return none
         }
-        alloc now := open({**own.cal, kids: [k for k in own.cal.kids if k.name != "VEVENT" or k == main or not ical.has(k, "RECURRENCE-ID")]})
+        alloc by_days := (new.wall // DAY - own.start.wall // DAY) * DAY
+        alloc by_clock := new.wall - own.start.wall - by_days
+        proc wall_of(t) { return t.day or t.zone == own.start.zone ? t.wall : zone.wall(ical.moment(t), own.start.zone) }
+        # by so many days, and to the new hour
+        proc shifted_by(t, days) {
+            # a whole day that is left out stays one
+            if t.day { return new.day or not own.start.day ? {wall: t.wall + days, zone: "", day: true} : {wall: t.wall + days + new.wall % DAY, zone: new.zone, day: false} }
+            return new.day ? {wall: wall_of(t) // DAY * DAY + days, zone: "", day: true} : {wall: wall_of(t) + by_clock + days, zone: new.zone, day: false}
+        }
+        proc shifted(t) { return shifted_by(t, by_days) }
+        # the times that were added come along
+        if moved {
+            alloc more := ical.times(main, "RDATE", own.zones)
+            ical.drop(main, "RDATE")
+            for [t, end] in more { append(main.props, period_line(shifted(t), t, new.day ? none : end)) }
+        }
+        alloc now := open({**own.cal, kids: [k for k in own.cal.kids if k.name != "VEVENT" or k == main]})
         now.off := {}
         now.off_days := {}
         now.others := []
-        proc fits(t) { return at_id(now, t) != none }
-        alloc offs := [shifted(t[0]) for t in ical.times(main, "EXDATE", own.zones)]
+        proc fits(t) { return t.day and not new.day ? is_on(now, t) : at_id(now, t) != none }
+        # Where one of the old times is now, or none. When "Monday and Wednesday" becomes "Tuesday
+        # and Wednesday", the Wednesdays stay where they are (repeat.moved).
+        alloc several := e.rule != none and length(lists.unique([d[1] for d in e.rule.byday])) > 1
+        proc placed(t) {
+            alloc stays := several and time.weekday_of(wall_of(t) // DAY) != time.weekday_of(own.start.wall // DAY)
+            alloc to := shifted_by(t, stays ? 0 : by_days)
+            if fits(to) { return to }
+            if stays or by_days == 0 { return none }
+            to := shifted_by(t, 0)
+            return fits(to) ? to : none
+        }
+        alloc offs := [placed(t[0]) for t in ical.times(main, "EXDATE", own.zones)]
         ical.drop(main, "EXDATE")
-        for t in offs { if fits(t) { append(main.props, ical.time_line("EXDATE", t)) } }
+        for t in offs { if t != none { append(main.props, ical.time_line("EXDATE", t)) } }
         alloc gone := []
         for x in own.others {
-            alloc t := shifted(x.id)
-            if not fits(t) { append(gone, x.c) continue }
+            alloc t := placed(x.id)
+            if t == none { append(gone, x.c) continue }
             alloc l := ical.time_line("RECURRENCE-ID", t)
             if x.future { l.params.RANGE := ["THISANDFUTURE"] }
             ical.set(x.c, "RECURRENCE-ID", l)
             # one that was only given other words moves too
-            if x.start.wall == x.id.wall and x.start.zone == x.id.zone {
-                put(x.c, {start: t, end: ical.later(t, new.day == x.start.day ? (has_key(what, "end") ? long_between(new, what.end) : x.long) : long_between(new, what.end))}, own.zones)
-            }
+            if not x.typed and x.start.wall == x.id.wall and x.start.zone == x.id.zone { put(x.c, {start: t, end: ical.later(t, long_for(x))}, own.zones) }
         }
         if length(gone) > 0 { own.cal.kids := [k for k in own.cal.kids if not lists.any(gone, proc(g) { return same(g, k) })] }
         return none
     })
 }
+# Does one of its times begin on this day?
+proc is_on(e, t) {
+    alloc from := zone.moment(t.wall, e.start.zone)
+    for o in between(e, from - DAY * 1000, from + 2 * DAY * 1000, MOST) { if o.id.wall // DAY == t.wall // DAY { return true } }
+    return false
+}
+# A line RDATE. With an end it is a period, as long as it was: `t` and `end` are the old ones.
+proc period_line(new, t, end) {
+    alloc l := ical.time_line("RDATE", new)
+    if end == none { return l }
+    l.params.VALUE := ["PERIOD"]
+    l.value := l.value + "/" + ical.duration_out({days: 0, seconds: (ical.moment(end) - ical.moment(t)) // 1000})
+    return l
+}
 # The rule when it begins at another time: its days move with it, and so does its end, or the
 # last one would be lost when they are later in the day.
 proc moved_rule(e, new) {
     alloc r := repeat.moved(e.rule, e.start.wall, new.wall)
+    if new.day { for part in ["byhour", "byminute", "bysecond"] { r[part] := [] } }
     if r.until != "" and r.last != none {
-        alloc w := e.rule.last + new.wall - e.start.wall
+        # "until the third" is a day, whatever the hour is
+        alloc by_day := new.day or e.start.day or length(e.rule.until) == 8
+        alloc w := e.rule.last + (by_day ? (new.wall // DAY - e.start.wall // DAY) * DAY : new.wall - e.start.wall)
         if new.day { r.until := ical.written({wall: w, zone: "", day: true}) }
         else {
-            if e.start.day or length(e.rule.until) == 8 { w := w - w % DAY + DAY - 1 }
+            if by_day { w := w - w % DAY + DAY - 1 }
             r.until := new.zone == "" ? ical.written({wall: w, zone: "", day: false}) : ical.utc(zone.moment(w, new.zone))
         }
     }
@@ -436,7 +533,7 @@ proc change_one(e, id, what) {
         for x in own.others {
             if x.ms == ms and not x.future {
                 put(x.c, w, own.zones)
-                touch(x.c)
+                touch(x.c, w)
                 return none
             }
         }
@@ -444,7 +541,7 @@ proc change_one(e, id, what) {
         for name in ["RRULE", "RDATE", "EXDATE", "EXRULE", "RECURRENCE-ID", "CREATED"] { ical.drop(c, name) }
         append(c.props, ical.time_line("RECURRENCE-ID", id_like(e, id)))
         put(c, {start: o.start, end: o.end, **w}, own.zones)
-        touch(c)
+        touch(c, w)
         append(own.cal.kids, c)
         return none
     })
@@ -461,14 +558,14 @@ proc remove_one(e, id) {
         alloc left := [x for x in e.others if x.ms != ms]
         if length(left) == 0 { return none }
         alloc cal := ical.copy(e.cal)
-        cal.kids := [c for c in cal.kids if c.name != "VEVENT" or ical.moment(ical.at(c, "RECURRENCE-ID", e.zones)) != ms]
+        cal.kids := [c for c in cal.kids if c.name != "VEVENT" or moment_in(c, e.zones) != ms]
         return cal
     }
     if not repeats(e) { return none }
     alloc cal := again(e, proc(own) {
-        own.cal.kids := [c for c in own.cal.kids if c.name != "VEVENT" or not ical.has(c, "RECURRENCE-ID") or str.to_upper(lines.param(ical.first(c, "RECURRENCE-ID"), "RANGE", "")) != "" or ical.moment(ical.at(c, "RECURRENCE-ID", own.zones)) != ms]
+        own.cal.kids := [c for c in own.cal.kids if c.name != "VEVENT" or not ical.has(c, "RECURRENCE-ID") or str.to_upper(lines.param(ical.first(c, "RECURRENCE-ID"), "RANGE", "")) != "" or moment_in(c, own.zones) != ms]
         append(own.main.props, ical.time_line("EXDATE", id_like(e, id)))
-        touch(own.main)
+        touch(own.main, {rule: ""})
         return none
     })
     # nothing left of it
@@ -482,64 +579,80 @@ proc rule_before(e, id) {
     alloc r := {**e.rule}
     r.count := none
     alloc t := {**e.start, wall: w - (e.start.day ? DAY : 1)}
-    r.until := e.start.day ? ical.written(t) : e.start.zone == "" ? ical.written(t) : ical.utc(ical.moment(t))
+    if e.start.day or e.start.zone == "" { r.until := ical.written(t) } else {
+        # in the hour that a clock leaves out, a second earlier is an hour later on the wall
+        alloc ms := ical.moment(t)
+        loop zone.wall(ms, e.start.zone) >= w { ms -= 1_800_000 }
+        r.until := ical.utc(ms)
+    }
     return repeat.write(r)
 }
 
 # None from this time on. none: nothing is left.
 proc remove_from(e, id) {
     alloc ms := ical.moment(id)
-    if e.main == none or ms <= ical.moment(e.start) { return none }
+    if e.main == none {
+        # only some times of an event that others have
+        if not lists.any(e.others, proc(x) { return x.ms < ms }) { return none }
+        alloc cal := ical.copy(e.cal)
+        cal.kids := [c for c in cal.kids if c.name != "VEVENT" or moment_in(c, e.zones) < ms]
+        return cal
+    }
+    if ms <= ical.moment(e.start) { return none }
     return again(e, proc(own) {
-        own.cal.kids := [c for c in own.cal.kids if c.name != "VEVENT" or not ical.has(c, "RECURRENCE-ID") or ical.moment(ical.at(c, "RECURRENCE-ID", own.zones)) < ms]
+        only_parts(own, proc(at) { return at < ms })
         if own.rule != none { ical.set(own.main, "RRULE", lines.line("RRULE", rule_before(own, id))) }
         for name in ["RDATE", "EXDATE"] {
             alloc keep := [t for t in ical.times(own.main, name, own.zones) if ical.moment(t[0]) < ms]
             ical.drop(own.main, name)
-            for [t, end] in keep {
-                if end == none { append(own.main.props, ical.time_line(name, t)) continue }
-                alloc l := ical.time_line(name, t)
-                l.params.VALUE := ["PERIOD"]
-                l.value := ical.written(t) + "/" + ical.duration_out({days: 0, seconds: (ical.moment(end) - ical.moment(t)) // 1000})
-                append(own.main.props, l)
-            }
+            for [t, end] in keep { append(own.main.props, name == "RDATE" ? period_line(t, t, end) : ical.time_line(name, t)) }
         }
-        touch(own.main)
+        touch(own.main, {rule: ""})
         return none
     })
+}
+
+# What somebody has typed for the time `o`, for a series that begins at `start`: as much earlier
+# or later as they are apart. One that was moved on its own does not take the others along.
+proc from_seen(what, o, start) {
+    alloc by := start.wall - o.start.wall
+    alloc w := {**what}
+    for k in ["start", "end"] { if by != 0 and has_key(w, k) and w[k].day == start.day and w[k].zone == start.zone and o.start.zone == start.zone { w[k] := {**w[k], wall: w[k].wall + by} } }
+    return w
 }
 
 # This time and all later ones: [what is left of the old one or none, the new one].
 proc change_from(e, id, what) {
     alloc ms := ical.moment(id)
-    if e.main == none or ms <= ical.moment(e.start) { return [none, change(e, what)] }
     alloc o := at_id(e, id)
     if o == none { return [e.cal, none] }
+    if e.main == none { return [none, change_one(e, id, what)] }
+    if ms <= ical.moment(e.start) { return [none, change_all(e, from_seen(what, o, e.start), {ms: ms, what: what})] }
     alloc from := id_like(e, id)
     alloc rest := again(e, proc(own) {
         alloc uid := new_uid()
-        own.cal.kids := [c for c in own.cal.kids if c.name != "VEVENT" or not ical.has(c, "RECURRENCE-ID") or ical.moment(ical.at(c, "RECURRENCE-ID", own.zones)) >= ms]
+        only_parts(own, proc(at) { return at >= ms })
         for c in own.cal.kids { if c.name == "VEVENT" { ical.set(c, "UID", lines.line("UID", uid)) } }
+        # The rest begins with the next time by its rule: one that was added on another day would
+        # make every Monday a Wednesday.
+        alloc begin := from
+        if own.rule != none {
+            alloc w := repeat.next(own.rule, own.start.wall, from.wall)
+            if w == none { ical.drop(own.main, "RRULE") } else { begin := {**from, wall: w} }
+        }
         # a rule that counts: those before are used up
-        if own.rule != none and own.rule.count != none {
+        if own.rule != none and own.rule.count != none and ical.has(own.main, "RRULE") {
             alloc used := length(repeat.between(own.rule, own.start.wall, own.start.wall, from.wall, 100000))
             ical.set(own.main, "RRULE", lines.line("RRULE", repeat.write({**own.rule, count: own.rule.count - used})))
         }
-        put(own.main, {start: from, end: ical.later(from, own.long)}, own.zones)
+        put(own.main, {start: begin, end: ical.later(begin, own.long)}, own.zones)
         for name in ["RDATE", "EXDATE"] {
-            alloc keep := [t[0] for t in ical.times(own.main, name, own.zones) if ical.moment(t[0]) >= ms]
+            alloc keep := [t for t in ical.times(own.main, name, own.zones) if ical.moment(t[0]) >= ms]
             ical.drop(own.main, name)
-            for t in keep { append(own.main.props, ical.time_line(name, t)) }
+            for [t, end] in keep { append(own.main.props, name == "RDATE" ? period_line(t, t, end) : ical.time_line(name, t)) }
         }
         return none
     })
-    # what is moved or changed is so from there on; this time itself may have been changed before
     alloc fresh := open(rest)
-    alloc w := {**what}
-    if has_key(w, "start") {
-        # the start that somebody typed is that of the time that they saw
-        alloc by := w.start.wall - o.start.wall
-        if w.start.day == from.day and w.start.zone == from.zone and o.start.wall != from.wall { w.start := {**w.start, wall: from.wall + by} }
-    }
-    return [remove_from(e, id), change(fresh, w)]
+    return [remove_from(e, id), change_all(fresh, from_seen(what, o, fresh.start), {ms: ms, what: what})]
 }

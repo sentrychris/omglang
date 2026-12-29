@@ -50,6 +50,16 @@ Die Seite „Netzwerk“ der Einstellungen sagt, was der Computer weiß. Im Term
 - Andere erreichen ein Programm hier nicht: Es braucht eine Regel, siehe
   [Das Netzwerk](network.md).
 
+## Ein Gerät mit Bluetooth verbindet sich nicht
+
+Halten Sie ihre Bluetooth-Taste oder die Einschalttaste gedrückt, bis ein Licht blinkt: Erst dann
+können andere sie finden. Wählen Sie dann „Geräte suchen“ auf der Seite „Bluetooth“ der
+Einstellungen. Dieselbe Seite sagt auch, wenn der Adapter des Computers nicht funktioniert, und
+warum. War das Gerät seither mit einem anderen Computer verbunden, wählen Sie „Vergessen …“ und
+verbinden Sie es neu. Nach dem Passwort einer verschlüsselten Platte wird gefragt, bevor es
+Bluetooth gibt: Dafür braucht es die Tastatur des Computers oder eine mit Kabel.
+Kopfhörer, die mit einem Telefon verbunden sind, antworten anderen oft nicht: Trennen Sie sie zuerst dort.
+
 ## Kein Ton
 
 Ist er stumm geschaltet? Die Leiste hat ein Zeichen mit einem Lautsprecher und darin einen Regler für

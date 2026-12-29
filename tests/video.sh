@@ -71,12 +71,30 @@ for clip in tests/video/clips/*.mp4; do
         "$(frames_of "$TMPDIR_TEST/mp4info" "$clip" --frames)"
 done
 
+# Pictures that are made of two fields, as camcorders and television have them: single
+# fields, frames and frames that mix both, in every order (tests/video/README.md).
+fields_wrong=""
+fields_many=0
+for film in tests/video/fields/*.264; do
+    fields_many=$((fields_many + 1))
+    [ "$(frames_of "$TMPDIR_TEST/mp4info" "$film" --frames)" = "$(tr -d '\r' < "$film.frames")" ] || fields_wrong="$fields_wrong $(basename "$film")"
+done
+assert_eq "17 films made of fields decode to the pictures ffmpeg gets" "17:" "$fields_many:$fields_wrong"
+
 # A raw High profile stream with B pictures: there is no file around it
 # to say when each picture is shown, so the decoder must put them in
 # order itself.
 want=$(tr -d '\r' < tests/video/bframes.h264.frames)
 assert_eq "a raw stream with B pictures comes out in the order it is shown" "$want" \
     "$(frames_of "$TMPDIR_TEST/mp4info" tests/video/bframes.h264 --frames)"
+
+# Files of 50 bytes that ask for all the memory there is: pictures of 64000
+# x 64000, and 999 pictures that are kept.
+said_of() { (ulimit -v 3000000 2>/dev/null; "$TMPDIR_TEST/mp4info" "$1" --frames 2>&1) | tr -d '\r' | tail -n 1; }
+printf '\x00\x00\x00\x01\x67\x42\x00\x33\xda\x00\x0f\xa0\x00\x1f\x41\x90\x00\x00\x00\x01\x68\xce\x38\x80\x00\x00\x00\x01\x65\x88\x84\x93\xc0\x00\x00\x00\x01\x41\x9a\x22\x00\x00\x03\x03\xd0\x90\x06' > "$TMPDIR_TEST/huge.h264"
+printf '\x00\x00\x00\x01\x67\x42\x00\x33\xd8\x03\xe8\x10\x99\x00\x00\x00\x01\x68\xce\x38\x80\x00\x00\x00\x01\x65\x88\x84\x93\xc0\x00\x00\x00\x01\x41\x9a\x22\x11\x80' > "$TMPDIR_TEST/many.h264"
+assert_eq "a picture of 64000x64000 in 47 bytes is not made room for" "RuntimeError: h264: a picture of 64000x64000" "$(said_of "$TMPDIR_TEST/huge.h264")"
+assert_eq "... nor are 999 pictures that are kept" "RuntimeError: h264: a film that keeps 999 pictures" "$(said_of "$TMPDIR_TEST/many.h264")"
 
 # === VP8 and VP9 ==============================================================
 section "Video: VP8 and VP9 decoders (tools/video/vp8.omg, vp9.omg)"
@@ -124,6 +142,61 @@ if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js tests/video/web_test.omg "$TMPDIR_TEST/web_test.js" >/dev/null 2>&1
     assert_eq "random films decode to the pictures libvpx gets (as JavaScript)" "$web_want" \
         "$(web_films node "$TMPDIR_TEST/web_test.js")"
+fi
+
+# === MPEG-2 and MPEG-1, and recordings ========================================
+section "Video: films of television and camcorders (tools/video/mpeg2.omg, ts.omg)"
+
+# Films made at random with the sums of ffmpeg's pictures, and damaged ones; then recordings
+# (.ts, .m2ts): what is in them, their pictures, jumps, and lost or wrong pieces.
+assert_eq "omg --check finds nothing wrong" "" \
+    "$("$OMG_NATIVE" --check tests/video/mpeg2/mpeg2_test.omg 2>&1; "$OMG_NATIVE" --check tests/video/ts/ts_test.omg 2>&1)"
+assert_eq "nothing makes the busiest loops slow" "" "$("$OMG_NATIVE" tests/video/certain.omg tools/apps/films/decode.omg \
+    m2_look m2_take m2_start m2_columns_none m2_columns_short m2_columns_long m2_rows m2_flat m2_numbers_of m2_turn m2_bring \
+    m2_plane m2_move m2_half_vector m2_vector m2_direction m2_alone m2_slice m2_outside m2_order 2>&1 | tr -d '\r')"
+tv_libs="-lm -ldl"
+[ -n "$OMG_WINDOWS" ] && tv_libs="-static -lm -lws2_32"
+# The ways to run them have nothing to do with each other.
+(
+    "$OMG_NATIVE" --build tests/video/mpeg2/mpeg2_test.omg "$TMPDIR_TEST/mpeg2_test" >/dev/null 2>&1
+    "$TMPDIR_TEST/mpeg2_test" tests/video/mpeg2 > "$TMPDIR_TEST/tv-mpeg2.txt" 2>&1
+) &
+(
+    "$OMG_NATIVE" --build tests/video/ts/ts_test.omg "$TMPDIR_TEST/ts_test" >/dev/null 2>&1
+    "$TMPDIR_TEST/ts_test" tests/video/ts > "$TMPDIR_TEST/tv-ts.txt" 2>&1
+) &
+(
+    "$OMG_NATIVE" --vm tests/video/mpeg2/mpeg2_test.omg tests/video/mpeg2 --few 2
+    "$OMG_NATIVE" --vm tests/video/ts/ts_test.omg tests/video/ts --few latm
+) > "$TMPDIR_TEST/tv-vm.txt" 2>&1 &
+if [ -n "$(omg_c_compiler)" ]; then
+    (
+        "$OMG_NATIVE" --emit-c tests/video/mpeg2/mpeg2_test.omg "$TMPDIR_TEST/mpeg2_test.c"
+        # shellcheck disable=SC2086
+        "$(omg_c_compiler)" -O0 -w "$TMPDIR_TEST/mpeg2_test.c" -o "$TMPDIR_TEST/mpeg2_test-c" $tv_libs
+        "$TMPDIR_TEST/mpeg2_test-c" tests/video/mpeg2 > "$TMPDIR_TEST/tv-c.txt" 2>&1
+    ) >/dev/null 2>&1 &
+fi
+if command -v node >/dev/null 2>&1; then
+    (
+        "$OMG_NATIVE" --emit-js tests/video/mpeg2/mpeg2_test.omg "$TMPDIR_TEST/mpeg2_test.js"
+        node "$TMPDIR_TEST/mpeg2_test.js" tests/video/mpeg2 --few 14 > "$TMPDIR_TEST/tv-js.txt" 2>&1
+    ) >/dev/null 2>&1 &
+fi
+wait
+assert_eq "MPEG-2 and MPEG-1 decode to the pictures ffmpeg gets, damaged films end well (built)" \
+    "PASS: 14 films, 93 pictures, 150 damaged films" "$(tr -d '\r' < "$TMPDIR_TEST/tv-mpeg2.txt")"
+assert_eq "recordings hold what they should, whatever is missing (built)" "PASS: 5 recordings, 60 broken ones" \
+    "$(tr -d '\r' < "$TMPDIR_TEST/tv-ts.txt")"
+assert_eq "... and interpreted" "PASS: 2 films, 13 pictures, 6 damaged films
+PASS: 1 recordings, 3 broken ones" "$(tr -d '\r' < "$TMPDIR_TEST/tv-vm.txt")"
+if [ -n "$(omg_c_compiler)" ]; then
+    assert_eq "MPEG-2 and MPEG-1 decode to the pictures ffmpeg gets (through C)" \
+        "PASS: 14 films, 93 pictures, 150 damaged films" "$(tr -d '\r' < "$TMPDIR_TEST/tv-c.txt")"
+fi
+if command -v node >/dev/null 2>&1; then
+    assert_eq "MPEG-2 and MPEG-1 decode to the pictures ffmpeg gets (as JavaScript)" \
+        "PASS: 14 films, 93 pictures, 6 damaged films" "$(tr -d '\r' < "$TMPDIR_TEST/tv-js.txt")"
 fi
 
 # === AV1 ======================================================================
@@ -540,6 +613,5 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 if [ -n "$sound_pid" ]; then
-    kill "$sound_pid" 2>/dev/null
-    wait "$sound_pid" 2>/dev/null
+    stop_program "$sound_pid"
 fi

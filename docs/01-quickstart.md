@@ -70,6 +70,7 @@ omg --build foo.omg foo   # Build a standalone executable
 
 ## A bigger example
 
+<!-- omg: not on a page -->
 ```omg
 ;;;omg
 
@@ -201,9 +202,10 @@ ln -s desktop calculator
 
 `args[0]` is that name, and everything else is as in an executable of its own. Only
 the files that the program imports run at its start, each after those
-that it imports itself, and once. Two things differ. An `import` in a block or a proc is carried out before
-the statement at the top level that it is in, whether the program gets to it or not. And
-two files that do not import each other may run in another order than when the program is
+that it imports itself, and once. Two things differ. An `import` in a block or a proc is
+carried out before the statement at the top level that it is in, whether the program gets
+to it or not, and a `try` around it does not catch what goes wrong in that file. And two
+files that do not import each other may run in another order than when the program is
 built by itself. Both matter only for files that do something when they are
 imported, other than giving names to values. `--target` and `--debug` work as always.
 

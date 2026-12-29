@@ -21,7 +21,10 @@
 # Not decoded: the Main, SSR and LTP profiles (refused by name), and the
 # extra layer of HE-AAC ("spectral band replication"): such a file
 # plays, at half its sampling rate and without the top half of its
-# frequencies. info().sbr says when the file declares that layer.
+# frequencies. info().sbr says when the file declares that layer, and
+# has_upper(sample) whether there is one in this sample, because not every
+# file declares it. What decodes it is heaac.omg, which calls sounds() and
+# mix() here, and which OMG does not come with (docs/10-video.md, "Patents").
 #
 # The arithmetic is floating point, but only + - * / and sqrt are used,
 # which give the same bits everywhere; the sines the tables need are
@@ -381,6 +384,7 @@ proc fail(msg) {
 # number, so that a read of up to 25 bits is one list access.
 
 alloc br_w := list_repeat(0, 2048)
+alloc br_last := 0             # so many of them may be something else than 0
 alloc br_pos := 0              # in bits
 alloc br_end := 0
 
@@ -388,14 +392,19 @@ proc br_load(data, from) {
     alloc n := length(data)
     if length(br_w) < n + 8 {
         br_w := list_repeat(0, n * 2 + 8)
+        br_last := 0
     }
     alloc w := br_w
-    w[n] := 0
-    w[n + 1] := 0
-    w[n + 2] := 0
-    w[n + 3] := 0
+    # Behind the end are zeros, and not what a longer packet left there: one that is
+    # damaged gives the same each time.
+    alloc i := n
+    loop i < br_last {
+        w[i] := 0
+        i += 1
+    }
+    br_last := n
     alloc acc := 0
-    alloc i := n - 1
+    i := n - 1
     loop i >= from {
         acc := (acc >> 8) | (data[i] << 24)
         w[i] := acc
@@ -417,6 +426,12 @@ proc br_bits(n) {
     alloc p := br_pos
     br_pos := p + n
     return (br_w[p >> 3] >> (32 - n - (p & 7))) & ((1 << n) - 1)
+}
+
+proc br_at() { return br_pos }
+proc br_skip(n) {
+    br_pos += n
+    return none
 }
 
 # A table for decoding a prefix code of up to 24 bits, eight bits at a
@@ -728,6 +743,7 @@ alloc cfg_ri := 4              # index into RATES
 alloc cfg_rate := 44100
 alloc cfg_channels := 0        # as the header counts them; 0 = see the stream
 alloc cfg_sbr := false
+alloc cfg_upper := 0           # the sampling rate with that layer, if it is said
 alloc chans := []              # the state of each channel, in the order they first arrive
 alloc kinds := []              # of each: 0 a channel alone, 1 the left of a pair, 2 the right, 3 low frequency effects
 alloc slots := {}              # "kind of element:its tag" -> the number of its (first) channel
@@ -812,6 +828,7 @@ proc set_asc(asc) {
     init()
     br_load(asc, 0)
     cfg_sbr := false
+    cfg_upper := 0
     cfg_type := read_object_type()
     alloc r := read_rate()
     cfg_ri := r[0]
@@ -820,7 +837,7 @@ proc set_asc(asc) {
     if cfg_type == 5 or cfg_type == 29 {
         # HE-AAC said outright: the rate of the extra layer, then what is underneath
         cfg_sbr := true
-        read_rate()
+        cfg_upper := read_rate()[1]
         cfg_type := read_object_type()
     }
     if cfg_type == 1 {
@@ -854,6 +871,9 @@ proc set_asc(asc) {
         if br_bits(11) == 0x2B7 {
             if read_object_type() == 5 and br_bit() == 1 {
                 cfg_sbr := true
+                if br_end - br_pos >= 4 {
+                    cfg_upper := read_rate()[1]
+                }
             }
         }
     }
@@ -924,7 +944,7 @@ proc info() {
     if out > 2 {
         out := 2
     }
-    return {rate: cfg_rate, channels: cfg_channels, out_channels: out, sbr: cfg_sbr, block: 1024}
+    return {rate: cfg_rate, channels: cfg_channels, out_channels: out, sbr: cfg_sbr, upper: cfg_upper, block: 1024}
 }
 
 proc new_channel() {
@@ -1857,13 +1877,21 @@ proc read_pair() {
         }
         apply_intensity(l, r, ms_mask, ms == 1)
     }
-    return none
+    return n
 }
 
 # One sample of the track: a block of 1024 moments for every channel.
 # Returns them as 16-bit numbers, left and right alternating when there
 # is more than one channel.
 proc decode(data) {
+    return mix(sounds(data, none), 1024, false)
+}
+
+# The channels of a block one by one, each as 1024 numbers that are not rounded yet;
+# they are overwritten by the next block. `upper` is none, or a proc that gets the extra
+# layer of HE-AAC: upper(channel, crc, end) reads it from this module's reader, from
+# where that stands to at most the bit `end`. `channel` is the (first) one it is for.
+proc sounds(data, upper) {
     if not ready {
         fail("decode() before set_config()")
     }
@@ -1871,6 +1899,7 @@ proc decode(data) {
     for c in chans {
         c.live := false
     }
+    alloc latest := -1
     loop true {
         if br_pos + 3 > br_end {
             break
@@ -1881,11 +1910,12 @@ proc decode(data) {
         }
         if id == 0 or id == 3 {
             # a channel alone, or the low frequency effects
-            alloc ch := chans[slot_of(id, br_bits(4))]
+            latest := slot_of(id, br_bits(4))
+            alloc ch := chans[latest]
             ch.live := true
             read_channel(ch, false)
         } elif id == 1 {
-            read_pair()
+            latest := read_pair()
         } elif id == 2 {
             fail("coupling channels are not supported")
         } elif id == 4 {
@@ -1908,7 +1938,14 @@ proc decode(data) {
             if count == 0x0F {
                 count += br_bits(8) - 1
             }
-            br_pos += 8 * count
+            alloc end := br_pos + 8 * count
+            if upper != none and latest >= 0 and count > 0 and end <= br_end {
+                alloc kind := br_bits(4)
+                if kind == 13 or kind == 14 {
+                    upper(latest, kind == 14, end)
+                }
+            }
+            br_pos := end
         }
         if br_pos > br_end {
             fail("a block that ends in the middle of something")
@@ -1932,7 +1969,20 @@ proc decode(data) {
             }
         }
     }
-    return mix(n)
+    return [c.out for c in chans]
+}
+
+# Whether a packet has the extra layer of HE-AAC with it. Everything before is forgotten.
+proc has_upper(data) {
+    alloc seen := [false]
+    try {
+        sounds(data, proc(channel, crc, end) {
+            seen[0] := true
+            return none
+        })
+    } except e { }
+    reset()
+    return seen[0]
 }
 
 proc to_16(v) {
@@ -1949,41 +1999,43 @@ proc to_16(v) {
 # One channel comes out alone; two as they are; more are mixed down to
 # two: a channel sent alone goes to both sides, pairs after the first
 # go to their own side, both at 0.707, and the low frequency effects
-# are left out.
-proc mix(n) {
+# are left out. `long`: how many moments there are; `sides`: the two are left and right
+# although they came as one channel.
+proc mix(sounds, long, sides) {
+    alloc n := length(sounds)
     if n == 1 {
-        alloc a := chans[0].out
-        alloc pcm := list_repeat(0, 1024)
+        alloc a := sounds[0]
+        alloc pcm := list_repeat(0, long)
         alloc i := 0
-        loop i < 1024 {
+        loop i < long {
             pcm[i] := to_16(a[i])
             i += 1
         }
         return pcm
     }
-    alloc pcm := list_repeat(0, 2048)
-    if n == 2 and kinds[0] == 1 {
-        alloc a := chans[0].out
-        alloc b := chans[1].out
+    alloc pcm := list_repeat(0, 2 * long)
+    if n == 2 and (sides or kinds[0] == 1) {
+        alloc a := sounds[0]
+        alloc b := sounds[1]
         alloc i := 0
-        loop i < 1024 {
+        loop i < long {
             pcm[2 * i] := to_16(a[i])
             pcm[2 * i + 1] := to_16(b[i])
             i += 1
         }
         return pcm
     }
-    alloc left := list_repeat(0.0, 1024)
-    alloc right := list_repeat(0.0, 1024)
+    alloc left := list_repeat(0.0, long)
+    alloc right := list_repeat(0.0, long)
     alloc total := 0.0
     alloc pairs := 0
     alloc c := 0
     loop c < n {
-        alloc src := chans[c].out
+        alloc src := sounds[c]
         alloc weight := 0.7071067811865476
         alloc i := 0
         if kinds[c] == 0 {
-            loop i < 1024 {
+            loop i < long {
                 left[i] := left[i] + src[i] * weight
                 right[i] := right[i] + src[i] * weight
                 i += 1
@@ -1999,7 +2051,7 @@ proc mix(n) {
                 pairs += 1
                 total += weight
             }
-            loop i < 1024 {
+            loop i < long {
                 side[i] := side[i] + src[i] * weight
                 i += 1
             }
@@ -2010,7 +2062,7 @@ proc mix(n) {
         total := 1.0
     }
     alloc i := 0
-    loop i < 1024 {
+    loop i < long {
         pcm[2 * i] := to_16(left[i] / total)
         pcm[2 * i + 1] := to_16(right[i] / total)
         i += 1
@@ -2033,3 +2085,6 @@ proc channel(c) {
 proc channels_decoded() {
     return length(chans)
 }
+
+# What channel c is: 0 alone, 1 the left of a pair, 2 the right, 3 low frequency effects.
+proc kind_of(c) { return kinds[c] }

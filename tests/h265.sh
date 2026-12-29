@@ -23,6 +23,8 @@ assert_eq "omg --check finds nothing wrong" "" "$(
     for f in tests/video/h265/h265_test.omg tests/video/h265/quick.omg tests/video/h265/programs_test.omg tests/video/heic/heic_test.omg; do
         "$OMG_NATIVE" --check "$f" 2>&1
     done)"
+assert_eq "nothing that OMG comes with has the decoder in it" "tools/apps/films/hevc.omg tools/apps/pictures/heic.omg " \
+    "$(grep -rlE --include='*.omg' '"([^"]*/)?(h265[a-z]*|heic|hevc)\.omg"' src std tools examples | grep -vE '^tools/video/(h265[a-z]*|heic)\.omg$' | LC_ALL=C sort | tr '\n' ' ')"
 # The loops of the decoder are only quick while the compiler knows for certain what
 # their variables hold.
 assert_eq "nothing makes its busiest loops slow" "" "$("$OMG_NATIVE" tests/video/certain.omg tools/apps/films/hevc.omg \

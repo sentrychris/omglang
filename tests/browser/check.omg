@@ -38,8 +38,13 @@
 #   check.omg image FILE [OUT]     size and checksum of a decoded picture
 #                                  (and its RGBA bytes into OUT)
 #   check.omg gunzip FILE          checksum of what a .gz file holds
+#   check.omg packed               what comes of small answers that hold a lot
+#   check.omg heads SEED TIMES     do damaged lines of a head go wrong in what reads them?
+#   check.omg long                 how quickly names with many dots are judged
 #   check.omg sum FILE             checksum of a file
 #   check.omg fonts                is there a font to measure text with?
+#   check.omg records              what is made of the records of a TLS server, and
+#                                  of those that somebody on the way puts in between
 #   check.omg fetch URL [AUTHORITIES]
 #                                  status, type and body of an address
 #   check.omg how AUTHORITIES URL...
@@ -75,9 +80,11 @@ import "../../tools/draw/image.omg" as image
 import "../../tools/lib/inflate.omg" as inflate
 import "../../tools/browser/net.omg" as net
 import "../../tools/browser/names.omg" as host_names
+import "../../tools/lib/deflate.omg" as deflate
 import "../../tools/browser/breaks.omg" as breaks
 import "../../tools/browser/cookies.omg" as cookies
 import "../../tools/browser/https.omg" as https
+import "../../tools/browser/logins.omg" as logins
 import "../../tools/browser/profile.omg" as profile
 import "../../tools/browser/saving.omg" as saving
 import "../../tools/lib/keep.omg" as keep
@@ -1452,12 +1459,163 @@ proc marked(root) {
     return 0
 }
 
+# A million bytes, packed in the ways that servers have, when that many may come out and when
+# it is one too many.
+proc packed() {
+    alloc much := bytes_repeat(0, 1_000_000)
+    for how, b in {gzip: deflate.gzip(much), deflate: deflate.zlib(much), "x-gzip": deflate.gzip(much), "deflate ": deflate.raw(much)} {
+        alloc got := [net.unpacked({headers: {"content-encoding": how}, body: b}, most) for most in [1_000_000, 999_999]]
+        emit f"{u.trim(how)}: {length(b) < 10_000 ? "few" : "many"} bytes, {type_of(got[0]) == 5 ? length(got[0]) : got[0]}, {type_of(got[1]) == 5 ? length(got[1]) : got[1]}"
+    }
+    return 0
+}
+
+# Whatever a server says is read in the process of the browser: a mistake there would end all
+# of it. Prints the lines that make one, which are the same for the same seed.
+proc heads(seed, times) {
+    proc below(n) {
+        seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        return (seed >> 8) % n
+    }
+    alloc at := url.parse("https://www.example.com/a/b?c")
+    alloc readers := [
+        ["Digest realm=\"a, \\\"b\", qop=\"auth,auth-int\", nonce=x, algorithm=SHA-256, stale=true, Basic realm=\"c\"", proc(s) { return logins.best(s) }],
+        ["__Host-a=b; Domain=.example.com; Path=/a; Max-Age=100; Expires=Wed, 30 Dec 2026 23:59:60 GMT; Secure; HttpOnly; SameSite=Lax", proc(s) { return cookies.set(at, s, false, 3) }],
+        ["max-age=\"31536000\"; includeSubDomains; preload", proc(s) { return https.hear(at, s) }],
+        ["attachment; filename=\"a \\\"b\".txt\"; filename*=UTF-8''%e2%82%ac%20rates.txt", proc(s) { return saving.name_for({"content-disposition": s, "content-type": "text/plain"}, "", url.to_string(at)) }],
+        ["text/html; charset=\"utf-8\"; boundary=a", proc(s) { return [saving.type_in({"content-type": s}), charsets.name_of(charsets.label_in(s))] }],
+        ["//u:p@xn--mnchen-3ya.[::ffff:1.2.3.4].0x7f.1:81/a/../%2e%2f?b#c", proc(s) { return url.resolve(url.to_string(at), s) }]
+    ]
+    alloc wrong := 0
+    for i in 0..times {
+        alloc [line, reads] := readers[i % length(readers)]
+        alloc b := string_bytes(line)
+        for k in 0..1 + below(3) {
+            alloc [from, n] := [below(length(b) + 1), below(6)]
+            alloc other := [to_bytes([]), to_bytes([below(256)]), b[from:from + n], string_bytes(["\"", "\\", "=", ";", ",", "%", ".", "/", "@", " ", "\t", "-", "9999999999999999999", "[", ":", "ü"][below(16)])][below(4)]
+            b := below(20) == 0 ? b[:from] : b[:from] + other + b[from + below(2) * n:]
+        }
+        alloc text := bytes_to_string(b)
+        try { reads(text) } except e {
+            wrong += 1
+            if wrong < 10 { emit f"{e}: {text}" }
+        }
+    }
+    emit wrong == 0 ? "nothing went wrong" : f"{wrong} times something went wrong"
+    return 0
+}
+
+proc long_names() {
+    alloc began := clock_ms()
+    alloc p := url.parse("http://" + list_join(list_repeat("a.", 20_000), "") + "com/")
+    alloc said := [host_names.owned(p.host), https.must(p.host), https.must("a." + p.host + "bank"), site.same_site(p, url.parse("http://x.com/"))]
+    emit f"{said} {clock_ms() - began < 1000 ? "at once" : "late"}"
+    return 0
+}
+
+# Both ends of a TLS 1.3 connection right after the handshake.
+proc secured() {
+    alloc out := []
+    alloc [ours, theirs] := [bytes_repeat(1, 32), bytes_repeat(2, 32)]
+    for h in tcp_pair() {
+        alloc t := tls.nothing_said(h, "site.test", none)
+        t.version := 13
+        t.cipher := "aes"
+        t.key_len := 16
+        t.c_ap := ours
+        t.s_ap := theirs
+        t.wr := tls.keys13(t, ours)
+        t.rd := tls.keys13(t, theirs)
+        [ours, theirs] := [theirs, ours]
+        append(out, t)
+    }
+    return out
+}
+
+# A server says something, and the line is closed. What does the reader get?
+proc heard(name, speak) {
+    for take in [tls.read, tls.read_now] {
+        alloc [here, there] := secured()
+        # another process, because the line does not hold as much as some have to say
+        alloc speaker := fork()
+        if speaker == 0 {
+            tcp_close(here.h)
+            try { speak(there) } except e { }
+            tcp_close(there.h)
+            exit(0)
+        }
+        tcp_close(there.h)
+        alloc got := []
+        loop true {
+            alloc b := take(here)
+            if b == none {
+                sleep_ms(1)              # nothing yet
+                continue
+            }
+            if b == false or length(b) == 0 {
+                append(got, b == false ? tls.error() : here.goodbye ? "goodbye" : "cut off")
+                break
+            }
+            append(got, bytes_to_string(b))
+        }
+        tcp_close(here.h)
+        emit f"{name}: {list_join(got, ", ")}"
+    }
+}
+
+proc records() {
+    signal_action("CHLD", "ignore")
+    alloc half := string_bytes("half")
+    alloc bye := to_bytes([1, 0])
+    alloc open := proc(t, kind, b) { tcp_write(t.h, to_bytes([kind, 3, 3, 0, length(b)]) + b) }
+    alloc many := proc(t, n, kind, b) { for i in 0..n { tls.write_record(t, kind, b) } }
+    heard("a server that has said all", proc(t) {
+        tls.write(t, half)
+        tls.write_record(t, 21, bye)
+    })
+    heard("one that is cut off", proc(t) { tls.write(t, half) })
+    heard("a goodbye that anybody could have written", proc(t) {
+        tls.write(t, half)
+        open(t, 21, bye)
+    })
+    heard("a new key that anybody could have written", proc(t) {
+        tls.write(t, half)
+        open(t, 22, to_bytes([24, 0, 0, 1, 0]))
+    })
+    heard("the dummy of the handshake, too late", proc(t) {
+        tls.write(t, half)
+        open(t, 20, to_bytes([1]))
+    })
+    heard("a new key", proc(t) {
+        tls.write(t, half)
+        tls.write_record(t, 22, to_bytes([24, 0, 0, 1, 0]))
+        t.c_ap := tls.expand_label(t.hash, t.c_ap, "traffic upd", to_bytes([]), 32)
+        t.wr := tls.keys13(t, t.c_ap)
+        tls.write(t, half)
+        tls.write_record(t, 21, bye)
+    })
+    heard("some records without anything", proc(t) {
+        for i in 0..5 {
+            many(t, 400, 23, to_bytes([]))
+            tls.write(t, half)
+        }
+        tls.write_record(t, 21, bye)
+    })
+    heard("records without anything and without end", proc(t) { many(t, 1000, 23, to_bytes([])) })
+    heard("tickets without end, all in one record", proc(t) { tls.write_record(t, 22, bytes_repeat(0, 4000)) })
+    heard("a message without end", proc(t) { tls.write_record(t, 22, to_bytes([4, 255, 255, 255])) })
+    return 0
+}
+
 proc main() {
-    if length(args) < 3 and (length(args) < 2 or not (args[1] in ["fonts", "authorities", "door"])) {
+    if length(args) < 3 and (length(args) < 2 or not (args[1] in ["fonts", "authorities", "door", "packed", "long", "records"])) {
         emit "usage: check.omg crypto|cert|authorities|url|dom|boxes|marked|image|gunzip|sum|fetch ..."
         return 2
     }
     alloc what := args[1]
+    if what == "packed" { return packed() }
+    if what == "long" { return long_names() }
+    if what == "heads" { return heads(int(args[2]), int(args[3])) }
     if what == "fonts" {
         # can text be measured on this machine at all?
         if font.pick(["sans-serif"], 16, false, false) == false {
@@ -1469,6 +1627,9 @@ proc main() {
     }
     if what == "crypto" {
         return crypto(args[2])
+    }
+    if what == "records" {
+        return records()
     }
     if what == "whole" {
         return whole(args[2])

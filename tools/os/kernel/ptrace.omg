@@ -30,11 +30,10 @@ alloc PT_CS_IS         := 0x33                    # what these are on Linux: deb
 alloc PT_SS_IS         := 0x2B                    # program of 64 bits by it
 alloc PT_USER_SIZE     := 912                     # struct user
 
+
 alloc NT_PRSTATUS      := 1
 alloc NT_PRFPREG       := 2
 alloc NT_X86_XSTATE    := 0x202
-
-alloc AUDIT_X86_64     := 0xC000003E
 
 # === Who May ================================================================
 
@@ -284,6 +283,17 @@ proc pt_set(t, i, value) {
     return 0
 }
 
+# Argument i of the system call that it is in, its stack pointer, and what the call has returned.
+proc pt_argument(t, i) {
+    if i == 0 { return pt_get(t, 14) }
+    if i == 1 { return pt_get(t, 13) }
+    if i == 2 { return pt_get(t, 12) }
+    if i == 3 { return pt_get(t, 7) }
+    return pt_get(t, i == 4 ? 9 : 8)
+}
+proc pt_stack(t) { return pt_get(t, 19) }
+proc pt_result(t) { return pt_get(t, 10) }
+
 # === Debug Registers ========================================================
 
 alloc PT_DEBUG         := 848                     # where they are in struct user
@@ -342,6 +352,7 @@ proc pt_changed(t) {
         return 0                                # syscall_dispatch looks at them
     }
     alloc again := tr.call >= 0 and call_was_cut(__peek64(tr.frame + IFRAME_RAX))
+    if again == 0 { __poke64(t + P_UNTIL, 0) }
     return __poke64(t + P_AGAIN, again ? tr.call + 1 : 0)
 }
 
@@ -399,6 +410,37 @@ proc pt_set_fpu(t, at, all) {
     }
     __memcpy(area, at, FX_MAGIC)
     return __poke32(area + 28, may)
+}
+
+# === All of One Kind ========================================================
+#
+# PTRACE_GETREGSET knows the registers by kinds, which core files have too.
+
+# How many bytes registers of this kind have, 0 if this processor has none of them, or an error.
+# There can be less than all, but always a multiple of regset_unit.
+proc regset_size(type) {
+    if type == NT_PRSTATUS { return PT_REGS * 8 }
+    if type == NT_PRFPREG { return 512 }
+    if type == NT_X86_XSTATE { return fpu_parts != 0 ? fpu_size : 0 }
+    return 0 - EINVAL
+}
+
+proc regset_unit(type) { return 8 }
+
+proc regset_get(t, type, at) {
+    if type == NT_PRSTATUS { return pt_get_all(t, at) }
+    return pt_get_fpu(t, at, type == NT_X86_XSTATE)
+}
+
+# The first n bytes at `at` are new, and there is room for the others behind them.
+proc regset_set(t, type, at, n) {
+    if type == NT_PRSTATUS { return pt_set_all(t, at, n) }
+    alloc size := regset_size(type)
+    if n < size {                               # what is not said stays
+        if type == NT_X86_XSTATE { return 0 - EFAULT }
+        __memcpy(at + n, __peek64(t + P_FX) + n, size - n)
+    }
+    return pt_set_fpu(t, at, type == NT_X86_XSTATE)
 }
 
 # === ptrace =================================================================
@@ -524,32 +566,18 @@ proc trace_regset(p, pid, type, uiov, writes) {
     }
     alloc base := __peek64(buf)
     alloc n := __peek64(buf + 8)
-    alloc size := PT_REGS * 8
-    if type == NT_PRFPREG { size := 512 }
-    if type == NT_X86_XSTATE { size := fpu_parts != 0 ? fpu_size : 0 }
-    if type != NT_PRSTATUS and size == PT_REGS * 8 { return 0 - EINVAL }
+    alloc size := regset_size(type)
     if size == 0 { return 0 - ENODEV }
-    if (n & 7) != 0 { return 0 - EINVAL }
+    if size < 0 { return size }
+    if (n & (regset_unit(type) - 1)) != 0 { return 0 - EINVAL }
     if __ult(size, n) { n := size }
     if writes {
-        if type == NT_X86_XSTATE and n != size { return 0 - EFAULT }
         if copy_from_user(space, buf, base, n) == 0 { return 0 - EFAULT }
     }
     alloc flags := hal_irq_save()
     alloc t := trace_held(p, pid)
     alloc r := t < 0 ? t : 0
-    if r == 0 {
-        if writes == 0 {
-            if type == NT_PRSTATUS { pt_get_all(t, buf) } else { pt_get_fpu(t, buf, type == NT_X86_XSTATE) }
-        } elif type == NT_PRSTATUS {
-            r := pt_set_all(t, buf, n)
-        } else {
-            if n < size {                       # what is not said stays
-                __memcpy(buf + n, __peek64(t + P_FX) + n, size - n)
-            }
-            r := pt_set_fpu(t, buf, type == NT_X86_XSTATE)
-        }
-    }
+    if r == 0 { r := writes ? regset_set(t, type, buf, n) : regset_get(t, type, buf) }
     hal_irq_restore(flags)
     if r < 0 {
         return r
@@ -565,24 +593,23 @@ proc trace_regset(p, pid, type, uiov, writes) {
 proc trace_call_info(t, at) {
     alloc tr := Trace(__peek64(t + P_TRACE))
     __memset(at, 0, 88)
-    __poke32(at + 4, AUDIT_X86_64)
+    __poke32(at + 4, SC_ARCH)
     __poke64(at + 8, pt_get(t, PT_RIP))
-    __poke64(at + 16, pt_get(t, 19))
+    __poke64(at + 16, pt_stack(t))
     alloc filtered := tr.place == AT_EVENT and tr.status == (SIGTRAP | (EVENT_SECCOMP << 8))
     if tr.place == AT_ENTRY or filtered {
         __poke8(at, filtered ? 3 : 1)
-        __poke64(at + 24, tr.call)
-        __poke64(at + 32, pt_get(t, 14))
-        __poke64(at + 40, pt_get(t, 13))
-        __poke64(at + 48, pt_get(t, 12))
-        __poke64(at + 56, pt_get(t, 7))
-        __poke64(at + 64, pt_get(t, 9))
-        __poke64(at + 72, pt_get(t, 8))
+        __poke64(at + 24, call_told(tr.call))
+        alloc i := 0
+        loop i < 6 {
+            __poke64(at + 32 + i * 8, pt_argument(t, i))
+            i += 1
+        }
         if filtered { __poke32(at + 80, tr.message) }
         return filtered ? 84 : 80
     }
     if tr.place == AT_EXIT {
-        alloc r := pt_get(t, 10)
+        alloc r := pt_result(t)
         __poke8(at, 2)
         __poke64(at + 24, r)
         __poke8(at + 32, r < 0 and r >= -4095)
@@ -607,27 +634,7 @@ proc trace_do(p, t, what, addr, data, buf) {
         }
         return 0
     }
-    if what == 12 { return pt_get_all(t, buf) }                 # GETREGS
-    if what == 13 { return pt_set_all(t, buf, PT_REGS * 8) }    # SETREGS
-    if what == 14 { return pt_get_fpu(t, buf, 0) }              # GETFPREGS
-    if what == 15 { return pt_set_fpu(t, buf, 0) }              # SETFPREGS
-    if what == 3 {                                              # PEEKUSER
-        if (addr & 7) != 0 or addr < 0 or addr >= PT_USER_SIZE { return 0 - EIO }
-        alloc value := 0
-        if addr < PT_REGS * 8 { value := pt_get(t, addr // 8) }
-        if addr >= PT_DEBUG { value := debug_get(t, (addr - PT_DEBUG) // 8) }
-        __poke64(buf, value)
-        return 8
-    }
-    if what == 6 {                                              # POKEUSER
-        if (addr & 7) != 0 or addr < 0 or addr >= PT_USER_SIZE { return 0 - EIO }
-        if addr >= PT_DEBUG { return debug_set(t, (addr - PT_DEBUG) // 8, data) }
-        if addr >= PT_REGS * 8 { return data == 0 ? 0 : 0 - EIO }
-        if pt_can(addr // 8, data) == 0 { return 0 - EIO }
-        pt_set(t, addr // 8, data)
-        return pt_changed(t)
-    }
-    if what == 0x4200 or what == 21 {                           # SETOPTIONS
+    if what == 0x4200 or what == OLD_SET_OPTIONS {              # SETOPTIONS
         if (data & (-1 ^ TRACE_OPTIONS)) != 0 { return 0 - EINVAL }
         tr.options := data
         return 0
@@ -661,6 +668,40 @@ proc trace_do(p, t, what, addr, data, buf) {
         return 8
     }
     if what == 0x420E { return trace_call_info(t, buf) }        # GET_SYSCALL_INFO
+    if what == 0x420F { return rseq_say(t, buf) }               # GET_RSEQ_CONFIGURATION
+    return trace_do_old(t, what, addr, data, buf)
+}
+
+# The requests that not every processor has: they are from before PTRACE_GETREGSET.
+alloc OLD_SET_OPTIONS  := 21
+
+# How much comes from the caller with one of them.
+proc trace_old_brings(what) {
+    if what == 13 { return PT_REGS * 8 }
+    return what == 15 ? 512 : 0
+}
+
+proc trace_do_old(t, what, addr, data, buf) {
+    if what == 12 { return pt_get_all(t, buf) }                 # GETREGS
+    if what == 13 { return pt_set_all(t, buf, PT_REGS * 8) }    # SETREGS
+    if what == 14 { return pt_get_fpu(t, buf, 0) }              # GETFPREGS
+    if what == 15 { return pt_set_fpu(t, buf, 0) }              # SETFPREGS
+    if what == 3 {                                              # PEEKUSER
+        if (addr & 7) != 0 or addr < 0 or addr >= PT_USER_SIZE { return 0 - EIO }
+        alloc value := 0
+        if addr < PT_REGS * 8 { value := pt_get(t, addr // 8) }
+        if addr >= PT_DEBUG { value := debug_get(t, (addr - PT_DEBUG) // 8) }
+        __poke64(buf, value)
+        return 8
+    }
+    if what == 6 {                                              # POKEUSER
+        if (addr & 7) != 0 or addr < 0 or addr >= PT_USER_SIZE { return 0 - EIO }
+        if addr >= PT_DEBUG { return debug_set(t, (addr - PT_DEBUG) // 8, data) }
+        if addr >= PT_REGS * 8 { return data == 0 ? 0 : 0 - EIO }
+        if pt_can(addr // 8, data) == 0 { return 0 - EIO }
+        pt_set(t, addr // 8, data)
+        return pt_changed(t)
+    }
     return 0 - EIO
 }
 
@@ -676,9 +717,7 @@ proc sys_ptrace(p, what, pid, addr, data) {
     # What comes with it.
     alloc buf := __peek64(p + P_BUF)
     alloc space := __peek64(p + P_AS)
-    alloc n := 0
-    if what == 13 { n := PT_REGS * 8 }
-    if what == 15 { n := 512 }
+    alloc n := trace_old_brings(what)
     if what == 0x4203 { n := SIGINFO_SIZE }
     if what == 0x420B { n := 8 }
     if n > 0 {
@@ -693,7 +732,7 @@ proc sys_ptrace(p, what, pid, addr, data) {
         return r
     }
     alloc size := r
-    if what == 0x420E {                         # it says how much it wants, and hears how much there is
+    if what == 0x420E or what == 0x420F {       # it says how much it wants, and hears how much there is
         if __ult(addr, size) { size := addr }
     } else {
         r := 0

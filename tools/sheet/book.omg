@@ -1,0 +1,814 @@
+;;;omg
+
+# tools/sheet/book.omg
+#
+# What people do with a book of sheets, one step at a time, and each step can be undone:
+#
+#     alloc w := book.Work()
+#     alloc id := w.first()
+#     w.enter(id, 0, 0, "12.50")
+#     w.enter(id, 1, 0, "=A1*2")
+#     w.run()                               # or calc.start() and calc.step() for a window
+#     w.shown(id, 1, 0)                     # "25"
+#     w.undo()
+#
+# Areas are [r0, c0, r1, c1], both ends included; one of whole columns goes down to the last
+# row there can be. What cannot be done raises a "SheetError" with a sentence for the user
+# (told()), a formula that makes no sense a "FormulaError" (formula.told()), and then nothing
+# has changed.
+#
+# The cells themselves are in grid.omg, moving them about in moving.omg, copying in
+# clip.omg, sorting and filters in sorting.omg.
+
+import "std/str" as str
+import "calc.omg" as calc
+import "format.omg" as format
+import "formula.omg" as formula
+import "functions.omg" as functions
+import "grid.omg" as grid
+import "looks.omg" as looks
+import "typed.omg" as typed
+import "values.omg" as v
+
+alloc LONGEST := 32767                       # letters in a cell, as in Excel
+alloc MOST_STEPS := 200
+alloc HOLD := 200_000                      # cells that get a look one by one so that all behind them can have one together
+alloc MOST_COST := 40_000_000                # cells kept for undoing
+alloc DOWN := v.ROWS - 1
+alloc RIGHT := v.COLUMNS - 1
+
+proc not_too_many(a) { return (a[2] - a[0] + 1) * (a[3] - a[1] + 1) > HOLD * 20 ? cannot("These are too many cells to change at once.") : none }
+proc cannot(says, more := "") { raise("SheetError", more == "" ? says : f"{says}\n{more}") }
+# The sentence of a SheetError and what goes into its {1}.
+proc told(e) {
+    alloc s := e[length("SheetError: "):]
+    alloc at := str_find(s, "\n")
+    return at < 0 ? [s, ""] : [s[:at], s[at + 1:]]
+}
+
+class Work {
+    proc init() {
+        self.book := grid.new_book()
+        self.done := []                      # steps, the last one behind
+        self.undone := []
+        self.serial := 0                     # each step has a number, and
+        self.saved := 0                      # this one is in the file
+        self.now := 0
+        self.font := "Liberation Sans"       # of cells that say nothing else
+        self.size := 10
+        self.about := {}                     # title, author and the like, as in tools/lib/parts.omg
+        self.strange := {}                   # what the file had that is not known here: strange.omg
+        self.csv := none                     # how a file of plain text was written: csv.omg
+        self.kind := ""                      # what kind of file it came from: files.omg
+        self.active := none                  # the sheet that was open when it was saved
+        self.inside := false                 # a step goes on
+    }
+    # The first sheet, made if there is none.
+    proc first(name := "Sheet1") {
+        if length(self.book.order) == 0 { self.book.add_sheet(name) }
+        self.book.enter()
+        return self.book.order[0]
+    }
+    proc about_sheet(id) { return self.book.sheets[id].about }
+    proc run() { return calc.run(self.book) }
+
+    # --- steps ---
+
+    # Do something as one step. When it fails nothing has happened.
+    proc step(says, fn) {
+        self.book.enter()
+        if self.inside { return fn() }
+        if self.book.run != none { calc.give_up(self.book) }
+        self.inside := true
+        self.book.begin(says)
+        alloc good := false
+        alloc result := none
+        try {
+            result := fn()
+            good := true
+        } finally {
+            self.inside := false
+            alloc step := self.book.end()
+            if good { self.keep(step) } else { self.book.turn_back(step) }
+        }
+        return result
+    }
+    proc keep(step) {
+        self.serial += 1
+        self.undone := []
+        append(self.done, [step, self.now, self.serial])
+        self.now := self.serial
+        alloc cost := 0
+        alloc k := length(self.done) - 1
+        loop k >= 0 {
+            cost += self.done[k][0].cost
+            if cost > MOST_COST and k < length(self.done) - 1 or length(self.done) - k > MOST_STEPS { break }
+            k -= 1
+        }
+        if k >= 0 { self.done := self.done[k + 1:] }
+        return none
+    }
+    proc can_undo() { return length(self.done) > 0 ? self.done[-1][0].says : none }
+    proc can_redo() { return length(self.undone) > 0 ? self.undone[-1][0].says : none }
+    proc undo() {
+        if length(self.done) == 0 { return false }
+        self.book.enter()
+        if self.book.run != none { calc.give_up(self.book) }
+        alloc [step, before, after] := list_pop(self.done)
+        append(self.undone, [self.book.turn_back(step), before, after])
+        self.now := before
+        return true
+    }
+    proc redo() {
+        if length(self.undone) == 0 { return false }
+        self.book.enter()
+        if self.book.run != none { calc.give_up(self.book) }
+        alloc [step, before, after] := list_pop(self.undone)
+        append(self.done, [self.book.turn_back(step), before, after])
+        self.now := after
+        return true
+    }
+    proc is_changed() { return self.now != self.saved }
+    proc was_saved() {
+        self.saved := self.now
+        return none
+    }
+    # Forget all steps: after a file was read.
+    proc begin_here() {
+        self.done := []
+        self.undone := []
+        self.saved := self.now
+        return none
+    }
+
+    # --- reading ---
+
+    proc value(id, r, c) { return grid.value(id, r, c) }
+    proc formula(id, r, c) { return grid.formula_at(id, r, c) }
+    # The number of the look that a cell has, whoever gave it: itself, its row or its column.
+    proc look_id(id, r, c) {
+        alloc k := grid.look_at(id, r, c)
+        return k >= 0 ? k : line_look(self.book.sheets[id].about, r, c)
+    }
+    proc look(id, r, c) { return self.book.looks[self.look_id(id, r, c)] }
+    proc code(id, r, c) { return looks.code_of(self.look(id, r, c)) }
+    # What the cell shows when there is room enough.
+    proc shown(id, r, c, room := 11) {
+        alloc x := grid.value(id, r, c)
+        return x == none ? "" : format.shown(x, self.code(id, r, c), room)[0]
+    }
+    # What stands in the line for editing.
+    proc text(id, r, c) {
+        alloc f := grid.formula_at(id, r, c)
+        if f != none { return self.formula_text(f) }
+        alloc x := grid.value(id, r, c)
+        if type_of(x) == 4 and self.would_change(x, self.code(id, r, c)) { return "'" + x }
+        return typed.shown(x, self.code(id, r, c))
+    }
+    # Is a text something else when it is typed again?
+    proc would_change(s, code) {
+        if s == "" or format.kind(code) == "text" { return false }
+        if s[0] in ["'", "="] { return true }
+        return typed.read(s) != none or str.to_upper(s) in ["TRUE", "FALSE"] or has_key(v.ERRORS, str.to_upper(s)) or s[0] in ["+", "-"]
+    }
+    proc way(kind := "typed") {
+        alloc b := self.book
+        return formula.way(kind, kind == "typed" ? typed.point() : ".", proc(x) { return x == none ? none : (type_of(x) == 2 ? b.name_of(x) : b.sheet_named(x)) })
+    }
+    proc formula_text(f, way := none) {
+        if way == none { way := self.way() }
+        if f[10] != "" { return "=" + (str.starts_with(f[10], "of:") ? f[10][3:] : f[10]) }
+        alloc tree := f[3][0]
+        if f[9] == 0 and way.kind == "typed" and is_dynamic(self.book, tree, f[0]) { tree := explicit(self.book, tree, f[0]) }
+        return "=" + formula.print(tree, f[1], f[2], way)
+    }
+
+    # The sheet that is open: `active`, unless it is gone since then.
+    proc open_sheet() {
+        if self.active != none and self.active in self.book.order { return self.active }
+        alloc shown := self.shown_sheets()
+        return length(shown) > 0 ? shown[0] : self.book.order[0]
+    }
+    # How far the sheet is in use, [rows, columns], at least 1 and 1.
+    proc used(id, with_looks := false) {
+        alloc [rows, columns] := grid.extent(id, with_looks)
+        return [rows < 1 ? 1 : rows, columns < 1 ? 1 : columns]
+    }
+    # An area without the part where nothing is.
+    proc clipped(id, a, with_looks := false) {
+        alloc [rows, columns] := self.used(id, with_looks)
+        return [a[0], a[1], a[2] < rows ? a[2] : (rows - 1 > a[0] ? rows - 1 : a[0]), a[3] < columns ? a[3] : (columns - 1 > a[1] ? columns - 1 : a[1])]
+    }
+    # The merged area that a cell is in, or none.
+    proc merge_at(id, r, c) {
+        for m in self.book.sheets[id].about.merges { if r >= m[0] and r <= m[2] and c >= m[1] and c <= m[3] { return m } }
+        return none
+    }
+
+    # --- may it be changed? ---
+
+    proc may_change(id, areas) {
+        alloc about := self.about_sheet(id)
+        for a in areas {
+            if about.locked != none and not self.all_open(id, a) { cannot("This sheet is protected.") }
+            self.arrays_whole(id, a)
+        }
+        return none
+    }
+    proc all_open(id, a) {
+        alloc b := self.clipped(id, a, true)
+        # behind what is in use rows and columns say it
+        if a[2] > b[2] or a[3] > b[3] { return false }
+        for r in b[0]..=b[2] { for c in b[1]..=b[3] { if not looks.has(self.look(id, r, c), "open") { return false } } }
+        return true
+    }
+    # Parts of a formula that fills several cells cannot be changed.
+    proc arrays_whole(id, a) {
+        self.each_formula(id, a, proc(f, r, c) {
+            if f[7] * f[8] > 1 and f[9] in [1, 3] and not inside([f[1], f[2], f[1] + f[7] - 1, f[2] + f[8] - 1], a) {
+                cannot("One formula fills {1}. It can only be changed as a whole.", v.area_name(f[1], f[2], f[1] + f[7] - 1, f[2] + f[8] - 1))
+            }
+        })
+        return none
+    }
+    proc each_formula(id, a, fn) {
+        for c in a[1]..=a[3] {
+            if c >= length(grid.tables[id]) { break }
+            alloc column := grid.tables[id][c]
+            if column == none or column[2] == 0 { continue }
+            for k in a[0] >> 7..length(column[0]) {
+                if k * 128 > a[2] { break }
+                alloc piece := column[0][k]
+                if piece == none or piece[4] == 0 { continue }
+                for i, f in piece[1][:] {
+                    alloc r := k * 128 + i
+                    if f != none and r >= a[0] and r <= a[2] { fn(f, r, c) }
+                }
+            }
+        }
+        return none
+    }
+
+    # --- writing into cells ---
+
+    # What somebody has typed into a cell. `whole` is for Ctrl+Shift+Enter: one formula for all of
+    # the area [r, c, r1, c1].
+    proc enter(id, r, c, text) { return self.enter_many(id, [[r, c, r, c]], text, [r, c]) }
+    # The same into all of these cells. Formulas are meant as if they stood at `from`.
+    proc enter_many(id, areas, text, from) {
+        return self.step("Typing", proc() {
+            self.may_change(id, areas)
+            alloc x := self.meant(id, from[0], from[1], text)
+            for a in areas {
+                alloc b := a[2] == DOWN or a[3] == RIGHT ? self.clipped(id, a) : a
+                not_too_many(b)
+                for r in b[0]..=b[2] { for c in b[1]..=b[3] { self.write(id, r, c, x) } }
+            }
+        })
+    }
+    proc enter_array(id, a, text) {
+        return self.step("Typing", proc() {
+            self.may_change(id, [a])
+            if text == "" or text[0] != "=" { return self.enter_many(id, [a], text, a) }
+            alloc tree := formula.parse(text[1:], a[0], a[1], self.way())
+            for m in self.about_sheet(id).merges { if touch(m, a) { cannot("Merged cells cannot be filled by one formula.") } }
+            self.book.put_formula(id, a[0], a[1], self.book.code_of(tree), 1, a[2] - a[0] + 1, a[3] - a[1] + 1)
+        })
+    }
+    # A text as [what it is, value or code, format]: "value" or "formula".
+    proc meant(id, r, c, text) {
+        if length(text) > LONGEST { cannot("A cell can hold 32,767 letters, and this is more.") }
+        alloc code := self.code(id, r, c)
+        alloc plain := code == "" or code == "General"
+        if text == "" { return ["value", none, none] }
+        if text[0] == "=" and length(text) > 1 {
+            alloc tree := formula.parse(text[1:], r, c, self.way())
+            return ["formula", self.book.code_of(tree), plain ? self.likely(tree, id, r, c) : none, is_dynamic(self.book, tree, id) ? 2 : (is_strange(tree) ? 3 : 0)]
+        }
+        if text[0] == "'" { return ["value", text[1:], none] }
+        if format.kind(code) == "text" { return ["value", text, none] }
+        alloc known := typed.read(text)
+        if known != none {
+            alloc [x, form] := known
+            alloc kind := format.kind(code)
+            if kind == "percent" and form == none { return ["value", x / 100.0, none] }
+            if form != none and (plain or format.is_moment(format.kind(form)) and not format.is_moment(kind)) { return ["value", x, form] }
+            return ["value", x, none]
+        }
+        alloc big := str.to_upper(str.trim(text))
+        if big == "TRUE" or big == "FALSE" { return ["value", big == "TRUE", none] }
+        if has_key(v.ERRORS, big) { return ["value", v.ERRORS[big], none] }
+        if text[0] in ["+", "-"] {
+            # as in "+B2*3", if that is about cells
+            try {
+                alloc tree := formula.parse(text[0] == "+" ? text[1:] : text, r, c, self.way())
+                alloc cells := [0]
+                formula.each(tree, proc(t) { if t[0] in [formula.CELL, formula.CELLS] { cells[0] += 1 } })
+                if cells[0] > 0 { return ["formula", self.book.code_of(tree), plain ? self.likely(tree, id, r, c) : none, is_dynamic(self.book, tree, id) ? 2 : 0] }
+            } except _: FormulaError { }
+        }
+        return ["value", text, none]
+    }
+    proc write(id, r, c, x) {
+        if x[0] == "formula" { self.book.put_formula(id, r, c, x[1], x[3]) } else { self.book.put(id, r, c, x[1]) }
+        if x[2] != none { self.give_code(id, r, c, x[2]) }
+        if x[0] == "value" and type_of(x[1]) == 4 and "\n" in x[1] and not looks.has(self.look(id, r, c), "wrap") {
+            self.book.put_look(id, r, c, looks.number(self.book, looks.with(self.look(id, r, c), {wrap: true})))
+        }
+        return none
+    }
+    proc give_code(id, r, c, code) {
+        return self.book.put_look(id, r, c, looks.number(self.book, looks.with(self.look(id, r, c), {code: code})))
+    }
+    # The format that somebody would want for the result of a formula, or none.
+    proc likely(tree, id, r, c) {
+        alloc code := self.likely_code(tree, id, r, c, 0)
+        return code == "" ? none : code
+    }
+    proc likely_code(t, id, r, c, deep) {
+        alloc k := t[0]
+        if deep > 12 { return "" }
+        if k == formula.CELL or k == formula.CELLS {
+            alloc fixed := k == formula.CELL ? t[4] : t[6]
+            alloc sheet := t[1] == formula.OWN ? id : t[1]
+            if type_of(sheet) == 5 or not self.book.is_there(sheet) { return "" }
+            alloc row := (fixed & formula.ROW) != 0 ? t[2] : t[2] + r
+            alloc column := (fixed & formula.COLUMN) != 0 ? t[3] : t[3] + c
+            if row < 0 or column < 0 { return "" }
+            alloc code := self.code(sheet, row, column)
+            return format.kind(code) == "text" ? "" : code
+        }
+        if k == formula.PERCENT { return "" }
+        if k in [formula.ROUND, formula.MINUS, formula.PLUS, formula.ONE] { return self.likely_code(t[1], id, r, c, deep + 1) }
+        if k in [formula.SUM, formula.LESS, formula.TIMES, formula.OVER] {
+            alloc a := self.likely_code(t[1], id, r, c, deep + 1)
+            alloc b := self.likely_code(t[2], id, r, c, deep + 1)
+            alloc x := format.kind(a)
+            alloc y := format.kind(b)
+            if k == formula.LESS and x in ["date", "date time"] and y in ["date", "date time"] { return x == "date" and y == "date" ? "" : "[h]:mm" }
+            if format.is_moment(x) or format.is_moment(y) {
+                if k == formula.TIMES or k == formula.OVER { return "" }
+                # a date and a time are both of them
+                if x == "date" and y == "time" or x == "time" and y == "date" { return "<date time>" }
+                return format.is_moment(x) and x != "elapsed" or not format.is_moment(y) ? a : b
+            }
+            if k == formula.OVER { return x == "currency" and y != "currency" ? a : "" }
+            if k == formula.TIMES { return x == "currency" ? a : (y == "currency" ? b : (x == "percent" and y == "percent" ? a : "")) }
+            if x == "currency" or y == "currency" { return x == "currency" ? a : b }
+            return a != "" ? (x == "percent" and y != "percent" ? "" : a) : (y == "percent" ? "" : b)
+        }
+        if k == formula.CALL {
+            alloc name := formula.entries[t[1]][0]
+            if has_key(LIKELY, name) { return LIKELY[name] == "money" ? typed.money() : LIKELY[name] }
+            alloc args := t[2]
+            if name in ["SUM", "MIN", "MAX", "AVERAGE", "MEDIAN", "MODE", "ROUND", "ROUNDUP", "ROUNDDOWN", "MROUND", "ABS", "LARGE", "SMALL", "INDEX", "SUBTOTAL", "IFERROR", "IFNA", "STDEV", "TRIMMEAN"] and length(args) > 0 {
+                alloc at := name == "SUBTOTAL" and length(args) > 1 ? 1 : 0
+                alloc code := self.likely_code(args[at], id, r, c, deep + 1)
+                return name == "SUM" and format.is_moment(format.kind(code)) ? (format.kind(code) in ["time", "elapsed"] ? "[h]:mm:ss" : "") : code
+            }
+            if name in ["IF", "SUMIF", "SUMIFS", "AVERAGEIF", "AVERAGEIFS", "MINIFS", "MAXIFS", "XLOOKUP", "VLOOKUP", "LOOKUP"] and length(args) > 1 {
+                if name == "VLOOKUP" or name == "LOOKUP" { return "" }
+                alloc at := name == "IF" ? 1 : (name in ["SUMIF", "AVERAGEIF", "XLOOKUP"] ? (length(args) > 2 ? 2 : 0) : 0)
+                return self.likely_code(args[at], id, r, c, deep + 1)
+            }
+        }
+        return ""
+    }
+
+    # Everything that is in cells goes, but not what they look like.
+    proc clear(id, areas) {
+        return self.step("Delete", proc() {
+            self.may_change(id, areas)
+            for a in areas { self.empty(id, a) }
+        })
+    }
+    proc empty(id, a) {
+        alloc b := self.clipped(id, a)
+        alloc t := grid.tables[id]
+        for c in b[1]..=b[3] {
+            if c >= length(t) { break }
+            if t[c] == none { continue }
+            alloc pieces := t[c][0]
+            for k in b[0] >> 7..=b[2] >> 7 {
+                if k >= length(pieces) { break }
+                alloc piece := pieces[k]
+                if piece == none { continue }
+                for i in 0..128 {
+                    alloc r := k * 128 + i
+                    if r >= b[0] and r <= b[2] and (piece[0][i] != none or piece[1] != none and piece[1][i] != none) { self.book.put(id, r, c, none) }
+                }
+            }
+        }
+        return none
+    }
+    proc set_value(id, r, c, x) {
+        return self.step("Typing", proc() {
+            self.may_change(id, [[r, c, r, c]])
+            self.book.put(id, r, c, x)
+        })
+    }
+
+    # --- looks ---
+
+    # Change what cells look like: `change` as for looks.with(), or a proc(look, r, c) that gives
+    # such a change; r and c are -1 where it is about all of a column or a row.
+    proc set_look(id, areas, change, says := "Looks") {
+        return self.step(says, proc() {
+            if self.about_sheet(id).locked != none { cannot("This sheet is protected.") }
+            for a in areas { self.change_look(id, a, change) }
+        })
+    }
+    proc change_look(id, a, change) {
+        alloc b := self.book
+        alloc about := self.about_sheet(id)
+        alloc cache := {}
+        alloc fixed := type_of(change) == 6
+        proc other(k, r, c) {
+            if not fixed { return looks.number(b, looks.with(b.looks[k], change(b.looks[k], r, c))) }
+            if not has_key(cache, k) { cache[k] := looks.number(b, looks.with(b.looks[k], change)) }
+            return cache[k]
+        }
+        # All of columns or rows, or the rest of them behind some cells: they have a look of their own, and
+        # only the cells there that have one too are changed one by one. The cells before them that would
+        # look different now get the look that they had for themselves.
+        proc hold(r1, c1, rows, columns) {
+            if rows * columns > HOLD { return false }
+            for r in r1..r1 + rows { for c in c1..c1 + columns { if grid.look_at(id, r, c) < 0 { b.put_look(id, r, c, self.look_id(id, r, c)) } } }
+            return true
+        }
+        alloc down := a[2] - a[0] + 1
+        alloc over := a[3] - a[1] + 1
+        alloc known := [c for c in grid.numbers_in(about.column_looks) if c >= 0]
+        alloc corner := a[2] == DOWN and a[3] == RIGHT and a[0] <= HOLD // 4 and a[1] < over
+        alloc tall := not corner and a[2] == DOWN and a[0] < down and hold(0, a[1], a[0], over)
+        alloc wide := not corner and not tall and a[3] == RIGHT and a[1] < over and down <= HOLD and hold(a[0], 0, down, a[1])
+        if (corner ? a[0] : down) * (corner or wide ? length(known) : tall ? 0 : over) > HOLD * 20 { cannot("These are too many cells to change at once.") }
+        if corner or tall or wide {
+            alloc rows := about.row_looks
+            alloc columns := about.column_looks
+            alloc usual := has_key(columns, -1) ? columns[-1] : 0
+            if corner {
+                alloc new_rows := {**rows}
+                for r in grid.numbers_in(rows) {
+                    if r < a[0] { continue }
+                    hold(r, 0, 1, a[1])
+                    new_rows[r] := other(rows[r], r, -1)
+                }
+                for r in 0..a[0] {
+                    if has_key(rows, r) { continue }
+                    for c in known { hold(r, c, 1, 1) }
+                    new_rows[r] := usual
+                }
+                alloc new := {**columns}
+                for c in 0..a[1] { if not has_key(columns, c) { new[c] := usual } }
+                for c in known { if c >= a[1] { new[c] := other(columns[c], -1, c) } }
+                new[-1] := other(usual, -1, -1)
+                about.row_looks := new_rows
+                about.column_looks := new
+            } elif tall {
+                alloc new := {**columns}
+                for c in a[1]..=a[3] { new[c] := other(has_key(columns, c) ? columns[c] : usual, -1, c) }
+                for r in grid.numbers_in(rows) { if r >= a[0] { hold(r, a[1], 1, over) } }
+                about.column_looks := new
+            } else {
+                alloc new := {**rows}
+                for r in a[0]..=a[2] {
+                    # where columns look like something each cell of the row says it itself
+                    if not has_key(rows, r) { for c in known { hold(r, c, 1, 1) } }
+                    new[r] := other(has_key(rows, r) ? rows[r] : usual, r, -1)
+                }
+                about.row_looks := new
+            }
+            alloc t := grid.tables[id]
+            for c in a[1]..=a[3] {
+                if c >= length(t) { break }
+                if t[c] == none { continue }
+                for k in a[0] >> 7..length(t[c][0]) {
+                    if k * 128 > a[2] { break }
+                    alloc piece := t[c][0][k]
+                    if piece == none or piece[2] == none { continue }
+                    for i in 0..128 {
+                        alloc r := k * 128 + i
+                        if piece[2][i] >= 0 and r >= a[0] and r <= a[2] { b.put_look(id, r, c, other(piece[2][i], r, c)) }
+                    }
+                }
+            }
+            return none
+        }
+        for r in a[0]..=a[2] { for c in a[1]..=a[3] { b.put_look(id, r, c, other(self.look_id(id, r, c), r, c)) } }
+        return none
+    }
+    # Lines around cells. `where` says which: "all", "around", "inside", "none", "left", "right",
+    # "top", "bottom".
+    proc set_lines(id, areas, where, line) {
+        return self.step("Borders", proc() {
+            for a in areas {
+                alloc b := a[2] == DOWN or a[3] == RIGHT ? self.clipped(id, a, true) : a
+                self.change_look(id, b, proc(look, r, c) {
+                    alloc out := {}
+                    proc side(name, outer, wanted) {
+                        if where == "none" { out[name] := none } elif where == "all" or where == "around" and outer or where == "inside" and not outer or where == wanted and outer { out[name] := line }
+                        return none
+                    }
+                    side("left", c == b[1], "left")
+                    side("right", c == b[3], "right")
+                    side("top", r == b[0], "top")
+                    side("bottom", r == b[2], "bottom")
+                    return out
+                })
+                if where == "none" {
+                    # those that the cells around them have on this side go too
+                    if b[0] > 0 { self.change_look(id, [b[0] - 1, b[1], b[0] - 1, b[3]], {bottom: none}) }
+                    if b[2] < DOWN { self.change_look(id, [b[2] + 1, b[1], b[2] + 1, b[3]], {top: none}) }
+                    if b[1] > 0 { self.change_look(id, [b[0], b[1] - 1, b[2], b[1] - 1], {right: none}) }
+                    if b[3] < RIGHT { self.change_look(id, [b[0], b[3] + 1, b[2], b[3] + 1], {left: none}) }
+                }
+            }
+        })
+    }
+
+    # Something about the sheet that is in new_facts() of grid.omg.
+    proc set_about(id, says, change) {
+        return self.step(says, proc() {
+            alloc about := self.about_sheet(id)
+            for k in dict_keys(change) { about[k] := change[k] }
+            if has_key(change, "hidden_rows") or has_key(change, "filtered") { self.book.rows_changed() }
+        })
+    }
+    # The width of columns, or the height of rows; none for the usual one.
+    proc set_size(id, rows, from, to, size) {
+        return self.step(rows ? "Row height" : "Column width", proc() {
+            alloc about := self.about_sheet(id)
+            alloc new := {**(rows ? about.heights : about.widths)}
+            alloc all := to - from >= (rows ? DOWN : RIGHT)
+            if all {
+                new := {}
+                if rows { about.height := size ?? 0 } else { about.width := size ?? 80 }
+            } else {
+                for k in from..=to { if size == none { dict_delete(new, k) } else { new[k] := size } }
+            }
+            if rows { about.heights := new } else { about.widths := new }
+        })
+    }
+    proc set_hidden(id, rows, from, to, yes) {
+        return self.step(yes ? "Hide" : "Show", proc() {
+            alloc about := self.about_sheet(id)
+            alloc new := {**(rows ? about.hidden_rows : about.hidden_columns)}
+            if yes {
+                if to - from > 100_000 { cannot("So many cannot be hidden.") }
+                for k in from..=to { new[k] := true }
+            } else {
+                for k in grid.numbers_in(new) { if k >= from and k <= to { dict_delete(new, k) } }
+            }
+            if rows { about.hidden_rows := new } else { about.hidden_columns := new }
+            if rows { self.book.rows_changed() }
+        })
+    }
+
+    # Cells that are one from now on: only the first one keeps what is in it.
+    proc merge(id, a) {
+        return self.step("Merge cells", proc() {
+            self.may_change(id, [a])
+            if a[0] == a[2] and a[1] == a[3] { cannot("Select the cells that become one first.") }
+            self.each_formula(id, a, proc(f, r, c) { if f[7] * f[8] > 1 { cannot("One formula fills {1}. It can only be changed as a whole.", v.area_name(f[1], f[2], f[1] + f[7] - 1, f[2] + f[8] - 1)) } })
+            alloc about := self.about_sheet(id)
+            alloc first := none
+            alloc b := self.clipped(id, a)
+            for r in b[0]..=b[2] {
+                for c in b[1]..=b[3] {
+                    if first == none and (grid.value(id, r, c) != none or grid.formula_at(id, r, c) != none) { first := [r, c] }
+                }
+            }
+            # the first that there is, as other programs do
+            if first != none and (first[0] != a[0] or first[1] != a[1]) {
+                alloc f := grid.formula_at(id, first[0], first[1])
+                if f != none { self.book.put_formula(id, a[0], a[1], f[3], f[9], 1, 1, f[10], grid.value(id, first[0], first[1])) } else { self.book.put(id, a[0], a[1], grid.value(id, first[0], first[1])) }
+                self.book.put_look(id, a[0], a[1], self.look_id(id, first[0], first[1]))
+            }
+            for r2 in b[0]..=b[2] { for c2 in b[1]..=b[3] { if (r2 != a[0] or c2 != a[1]) and (grid.value(id, r2, c2) != none or grid.formula_at(id, r2, c2) != none) { self.book.put(id, r2, c2, none) } } }
+            about.merges := [*[m for m in about.merges if not touch(m, a)], a]
+        })
+    }
+    proc unmerge(id, a) {
+        return self.step("Split cells", proc() {
+            if self.about_sheet(id).locked != none { cannot("This sheet is protected.") }
+            alloc about := self.about_sheet(id)
+            about.merges := [m for m in about.merges if not touch(m, a)]
+        })
+    }
+    # How many cells beside the first one would lose what is in them by merging.
+    proc lost_by_merging(id, a) {
+        alloc n := 0
+        alloc b := self.clipped(id, a)
+        for r in b[0]..=b[2] { for c in b[1]..=b[3] { if grid.value(id, r, c) != none { n += 1 } } }
+        return n > 1 ? n - 1 : 0
+    }
+
+    proc set_note(id, r, c, text) {
+        return self.step("Note", proc() {
+            alloc about := self.about_sheet(id)
+            alloc new := {**about.notes}
+            if text == "" { dict_delete(new, grid.place(r, c)) } else { new[grid.place(r, c)] := text }
+            about.notes := new
+        })
+    }
+    proc set_link(id, r, c, address) {
+        return self.step("Link", proc() {
+            alloc about := self.about_sheet(id)
+            alloc new := {**about.links}
+            if address == "" { dict_delete(new, grid.place(r, c)) } else { new[grid.place(r, c)] := address }
+            about.links := new
+        })
+    }
+
+    # --- sheets and names ---
+
+    proc check_name(name, id) {
+        if str.trim(name) == "" { cannot("A sheet needs a name.") }
+        if length(name) > 31 { cannot("The name of a sheet can have 31 letters.") }
+        for c in name { if c in ["\\", "/", "?", "*", "[", "]", ":"] { cannot("The name of a sheet cannot have a {1} in it.", c) } }
+        if name[0] == "'" or name[length(name) - 1] == "'" { cannot("The name of a sheet cannot have a {1} in it.", "'") }
+        alloc other := self.book.sheet_named(name)
+        if other != none and other != id { cannot("There is a sheet with this name already.") }
+        return none
+    }
+    # A name that no sheet has: "Sheet2", or "Sheet2 (2)" for a copy.
+    proc free_name(stem, first := 1) {
+        alloc k := first
+        loop true {
+            alloc name := str_find(stem, "{1}") >= 0 ? str.replace_all(stem, "{1}", f"{k}") : (k == 1 ? stem : f"{stem[:26]} ({k})")
+            if self.book.sheet_named(name) == none { return name }
+            k += 1
+        }
+    }
+    proc add_sheet(name, at := -1) {
+        return self.step("New sheet", proc() {
+            self.check_name(name, none)
+            return self.book.add_sheet(name, at)
+        })
+    }
+    proc rename_sheet(id, name) {
+        return self.step("Rename sheet", proc() {
+            self.check_name(name, id)
+            alloc about := self.about_sheet(id)
+            about.name := name
+            self.book.all_dirty()
+        })
+    }
+    proc move_sheet(id, to) {
+        return self.step("Move sheet", proc() {
+            alloc rest := [x for x in self.book.order if x != id]
+            to := to < 0 ? 0 : (to > length(rest) ? length(rest) : to)
+            self.book.order := [*rest[:to], id, *rest[to:]]
+            self.book.all_dirty()
+        })
+    }
+    proc shown_sheets() { return [id for id in self.book.order if not self.about_sheet(id).hidden] }
+    proc hide_sheet(id, yes) {
+        return self.step(yes ? "Hide sheet" : "Show sheet", proc() {
+            if yes and length(self.shown_sheets()) < 2 { cannot("One sheet has to stay.") }
+            alloc about := self.about_sheet(id)
+            about.hidden := yes
+        })
+    }
+
+    # `sheet` is none for a name that is good in all of the book.
+    proc set_name(name, text, sheet, r := 0, c := 0) {
+        return self.step("Names", proc() {
+            if not formula.is_name(name) { cannot("\"{1}\" cannot be the name of cells.", name) }
+            alloc tree := formula.parse(str.starts_with(text, "=") ? text[1:] : text, r, c, self.way())
+            self.put_name(name, tree, sheet, false)
+        })
+    }
+    proc put_name(name, tree, sheet, hidden) {
+        alloc key := (sheet == none ? "" : f"{sheet}!") + str.to_upper(name)
+        alloc new := {**self.book.names}
+        new[key] := {name: name, tree: tree, sheet: sheet, hidden: hidden}
+        self.book.names := new
+        return self.book.names_changed()
+    }
+    proc remove_name(key) {
+        return self.step("Names", proc() {
+            alloc new := {**self.book.names}
+            dict_delete(new, key)
+            self.book.names := new
+            self.book.names_changed()
+        })
+    }
+}
+
+# --- areas ----------------------------------------------------------------------------------------
+
+proc touch(a, b) { return a[0] <= b[2] and b[0] <= a[2] and a[1] <= b[3] and b[1] <= a[3] }
+# Is all of a in b?
+proc inside(a, b) { return a[0] >= b[0] and a[2] <= b[2] and a[1] >= b[1] and a[3] <= b[3] }
+proc line_look(about, r, c) {
+    if has_key(about.row_looks, r) { return about.row_looks[r] }
+    if has_key(about.column_looks, c) { return about.column_looks[c] }
+    return has_key(about.column_looks, -1) ? about.column_looks[-1] : 0
+}
+
+# --- formulas that give several values --------------------------------------------------------------
+
+alloc LIKELY := {
+    TODAY: "<date>", DATE: "<date>", DATEVALUE: "<date>", EDATE: "<date>", EOMONTH: "<date>", WORKDAY: "<date>", "WORKDAY.INTL": "<date>", EASTERSUNDAY: "<date>",
+    NOW: "<date time>", TIME: "<time>", TIMEVALUE: "<time>",
+    PMT: "money", PV: "money", FV: "money", IPMT: "money", PPMT: "money", NPV: "money", CUMIPMT: "money", CUMPRINC: "money", SLN: "money", DB: "money", DDB: "money", SYD: "money", VDB: "money",
+    IRR: "0.00%", XIRR: "0.00%", MIRR: "0.00%", RATE: "0.00%", EFFECT: "0.00%", NOMINAL: "0.00%"
+}
+# Functions whose result is several values, or can be some.
+alloc MANY := {}
+for name in ["TRANSPOSE", "MMULT", "MINVERSE", "MUNIT", "FREQUENCY", "LINEST", "LOGEST", "TREND", "GROWTH", "MODE.MULT", "FILTER", "SORT", "SORTBY", "UNIQUE", "SEQUENCE", "RANDARRAY", "VSTACK", "HSTACK", "TOROW", "TOCOL",
+    "WRAPROWS", "WRAPCOLS", "TAKE", "DROP", "CHOOSEROWS", "CHOOSECOLS", "EXPAND", "TEXTSPLIT", "XLOOKUP", "INDEX", "OFFSET", "INDIRECT"] { MANY[name] := true }
+alloc THROUGH := ["IF", "IFS", "IFERROR", "IFNA", "CHOOSE", "SWITCH"]
+
+# Can this come to more than one value?
+proc several(book, t, sheet, deep := 0) {
+    alloc k := t[0]
+    if k == formula.CELLS or k == formula.SPAN or k == formula.CROSS or k == formula.SPILLED { return true }
+    if k == formula.LIST { return t[1] * t[2] > 1 }
+    if k <= formula.CELL or k == formula.FAR or k == formula.STRANGE or k == formula.ONE or k == formula.BOTH { return false }
+    if k == formula.NAMED {
+        alloc name := book.named(t[1], length(t) > 2 ? t[2] : sheet)
+        return name != none and name.tree != none and deep < 8 and several(book, name.tree, sheet, deep + 1)
+    }
+    if k == formula.CALL {
+        alloc e := formula.entries[t[1]]
+        if has_key(MANY, e[0]) { return true }
+        alloc through := e[0] in THROUGH
+        for i, a in t[2] {
+            if (through or kind_of(e, i) in [118, 101]) and several(book, a, sheet, deep) { return true }
+        }
+        return false
+    }
+    return several(book, t[1], sheet, deep) or length(t) > 2 and several(book, t[2], sheet, deep)
+}
+proc kind_of(e, i) {
+    alloc kinds := e[3]
+    if length(kinds) == 0 { return 0 }
+    if i < length(kinds) { return kinds[i] }
+    alloc again := e[6]
+    return kinds[length(kinds) - again + (i - length(kinds)) % again]
+}
+# Is there a place in it that takes one value and is given an area, as in SUM(A1:A3*2)? Then
+# all of it has to be worked out as lists, although it comes to one value itself.
+proc in_lists(book, t, sheet, deep := 0) {
+    alloc k := t[0]
+    if k == formula.NAMED {
+        alloc name := book.named(t[1], length(t) > 2 ? t[2] : sheet)
+        return name != none and name.tree != none and deep < 8 and in_lists(book, name.tree, sheet, deep + 1)
+    }
+    if k == formula.ROUND { return in_lists(book, t[1], sheet, deep) }
+    if k in [formula.MINUS, formula.PLUS, formula.PERCENT] { return several(book, t[1], sheet, deep) or in_lists(book, t[1], sheet, deep) }
+    if k >= formula.SUM {
+        for a in t[1:3] { if several(book, a, sheet, deep) or in_lists(book, a, sheet, deep) { return true } }
+        return false
+    }
+    if k != formula.CALL { return false }
+    alloc e := formula.entries[t[1]]
+    for i, a2 in t[2] {
+        if takes_lists(e, i) { continue }
+        if takes_one(e, i) and several(book, a2, sheet, deep) or in_lists(book, a2, sheet, deep) { return true }
+    }
+    return false
+}
+# How a function wants its argument number i: as one value, or always as a list.
+proc takes_one(e, i) {
+    if e[0] in THROUGH { return i == 0 or e[0] == "IFS" and i % 2 == 0 }
+    return kind_of(e, i) in [118, 101]
+}
+proc takes_lists(e, i) { return kind_of(e, i) in [97, 119] }
+# A formula that somebody has typed: does it need as many cells as it has values, or lists inside?
+proc is_dynamic(book, tree, sheet) { return several(book, tree, sheet) or in_lists(book, tree, sheet) }
+# Can one that has a single value be written for older programs, which do not know such formulas?
+proc is_simple(book, tree, sheet) {
+    if in_lists(book, tree, sheet) { return false }
+    alloc young := [false]
+    formula.each(tree, proc(t) {
+        if t[0] == formula.SPILLED { young[0] := true }
+        if t[0] == formula.CALL and has_key(MANY, formula.entries[t[1]][0]) and formula.entries[t[1]][0] not in ["INDEX", "OFFSET", "INDIRECT", "XLOOKUP"] { young[0] := true }
+    })
+    return not young[0]
+}
+# The same with an @ where only the value beside the formula is taken, as it is in files of older
+# programs. So it means the same when it is typed again. `given` is for what a function gets
+# that can take all of it.
+proc explicit(book, t, sheet, given := false) {
+    alloc k := t[0]
+    if k == formula.CELLS or k == formula.SPAN or k == formula.NAMED or k == formula.CROSS { return not given and several(book, t, sheet) ? [formula.ONE, t] : t }
+    if k == formula.CALL {
+        alloc e := formula.entries[t[1]]
+        alloc through := e[0] in THROUGH
+        alloc new := [k, t[1], [takes_lists(e, i) ? a : explicit(book, a, sheet, not takes_one(e, i) and (given or not through)) for i, a in t[2]]]
+        return has_key(MANY, e[0]) and not given ? [formula.ONE, new] : new
+    }
+    if k == formula.ROUND { return [k, explicit(book, t[1], sheet, given)] }
+    if k == formula.MINUS or k == formula.PLUS or k == formula.PERCENT { return [k, explicit(book, t[1], sheet)] }
+    if k >= formula.SUM { return [k, explicit(book, t[1], sheet), explicit(book, t[2], sheet)] }
+    return t
+}
+proc is_strange(tree) {
+    alloc found := [false]
+    formula.each(tree, proc(t) { if t[0] == formula.STRANGE or t[0] == formula.FAR { found[0] := true } })
+    return found[0]
+}

@@ -31,7 +31,7 @@ General rules for all of them:
 | `tools/json.omg`, `base64.omg`, `tmpl.omg`, `md2html.omg` | format tools |
 | `tools/nano.omg` | a terminal editor (raw-mode keyboard, a sidebar) |
 | `tools/dev/omg-fmt.omg`, `omg-bundle.omg`, `omg-deps.omg` | formatter, import inliner, import tree |
-| `tools/lsp/` | `omg-lsp`, the language server: what an editor wants to know about programs in OMG. Its lexer and tree (`lexer.omg`, `tree.omg`) keep exact places and survive broken code; new syntax goes there too, and a new builtin needs `node tools/lsp/make_words.mjs`. Formatting for everybody is in `format.omg`. See its [README](../../tools/lsp/README.md). Suite: `tests/run.sh lsp` |
+| `tools/lsp/` | `omg-lsp`, the language server: what an editor wants to know about programs in OMG. Its lexer and tree (`lexer.omg`, `tree.omg`) keep exact places and survive broken code; new syntax goes there too, and what is said about a new builtin into `words.omg`. The VS Code extension carries it, compiled to JavaScript (`embedded.omg`). Formatting for everybody is in `format.omg`. See its [README](../../tools/lsp/README.md). Suite: `tests/run.sh lsp` |
 | `tools/debugger/` | `omg-debug`, the debugger, as a command and for editors (DAP), with `omg-trace` in raw mode, which holds the program. It knows the layout of values and some names of the runtime: a change there needs one here. See its [README](../../tools/debugger/README.md). Suite: `tests/run.sh debugger` |
 | `tools/dev/http-bench.omg` | HTTP load generator |
 | `tools/lib/lib.omg` | shared helpers: `split_lines`, `trim`, `starts_with`, `contains`, `sort_strings`, `parse_int`, `path_split`, ... |
@@ -45,6 +45,7 @@ General rules for all of them:
 | `tools/lib/charset_guess.omg` | which old character set a text without a mark is in, for the editor and the names in zip files. `charset_letters.omg` is made by `make_letters.omg` |
 | `tools/lib/xml.omg` | reads XML of any size, one step at a time, with namespaces, and writes it. No DTDs. Other programs have small readers of their own for what printers, scanners and drawings say |
 | `tools/lib/parts.omg` | documents of Word, Excel and LibreOffice as packages: their parts, what leads where, macros, passwords, title and author; and writing them |
+| `tools/lib/saving.omg` | writes a document that somebody works on: the old one is whole until the new one is on the disk, links stay links |
 | `tools/lib/kinds.omg` | what a file is by its bytes: words for people, and a mime type |
 | `tools/lib/own.omg` | how a program starts itself once more, for a second process that does the long or risky part |
 | `tools/lib/keep.omg` | names and values on the disk that survive a crash and that several running programs share; only the owner can read them |
@@ -92,10 +93,10 @@ read by the built one and back).
 ## Video and sound: `tools/video/`
 
 - `film.omg` opens any film and hands out packets; behind it `mp4.omg` (MP4 and
-  MOV, also in pieces) and `mkv.omg` (Matroska, WebM). `words.omg` reads
+  MOV, also in pieces), `mkv.omg` (Matroska, WebM) and `ts.omg` with `streams.omg` (recordings of television and camcorders). `words.omg` reads
   subtitles, `tools/audio/packets.omg` the sound of a track, `colour.omg` makes
   pixels of a picture, `hdr.omg` what a usual screen can show of HDR. `h264.omg` (H.264 Baseline, Main and High decoder, 8-bit
-  4:2:0 progressive, bit-exact with ffmpeg), `vp8.omg` (VP8, bit-exact with libvpx;
+  4:2:0, also interlaced, bit-exact with ffmpeg), `mpeg2.omg` (MPEG-2 and MPEG-1; every proc in it begins with `m2_`), `vp8.omg` (VP8, bit-exact with libvpx;
   the half of it that WebP pictures need too is `tools/draw/vp8.omg`), `vp9.omg` (VP9 with
   8, 10 and 12 bits, bit-exact with libvpx, in seven files `vp9*.omg`), `av1film.omg` (AV1, bit-exact with
   dav1d for all films that were tried, in twelve files `av1*.omg`), `decoder.omg` (all
@@ -110,6 +111,8 @@ read by the built one and back).
   with may import them ([why](../10-video.md#patents)): the film player and the picture
   viewer start `omg-films-hevc` and `omg-pictures-heic` if somebody built these. Suite
   of its own: `h265`.
+- HE-AAC is apart in the same way: `heaac.omg` with `sbr.omg`, `sbrtables.omg` and `ps.omg`. The players start
+  `omg-sound-heaac` (`tools/audio/heaac.omg`) if somebody built it. Suite of its own: `heaac`.
 - Uses byte lists heavily; `bytes_copy` for motion compensation. The loops over
   samples take eight at a time, and they are fast only if the compiler joins the
   eight loads and stores: it does if it is certain that the list is a byte list and
@@ -129,7 +132,7 @@ read by the built one and back).
 
 ## Music files: `tools/audio/`
 
-- `audio.omg` opens any kind: MP3, FLAC, Ogg Vorbis, Opus, AAC and Apple
+- `mp2.omg` is the sound of television, for films only. `audio.omg` opens any kind of music file: MP3, FLAC, Ogg Vorbis, Opus, AAC and Apple
   Lossless in MP4 files, WAV, AIFF. `tags.omg` reads titles and covers.
 - Only `+ - * /` in the arithmetic, so every back end gives the same numbers
   and `tests/audio/*/list.txt` keeps sums of them.
@@ -203,6 +206,7 @@ bin/omg --build tools/browser/js/run.omg jsrun
 | ---- | ----- |
 | the browser: window, address bar, network, files, which page is on show, its own pages (history, bookmarks, files) | `browser.omg` |
 | pages inside of pages (ADR 53) | in the browser: `family.omg` (who is in whom, one picture of all), `hands.omg` (whose the mouse and keys are), `wires.omg` (message ports), "frame" in `browser.omg`; in the page: `framed.omg` (`<iframe>`), `others.omg` (`parent`, `contentWindow`), `posts.omg` (values as bytes) |
+| scripts that reach into frames of their own site (ADR 63) | in the page: `near.omg` (objects of another page), `moved.omg` (nodes that go there); in the browser: `turns.omg` (whose turn it is) |
 | the page: loading what belongs to it, forms, the mouse and keys, what scripts ask of the window | `page.omg` |
 | between the two | `pages.omg` (starting and ending the processes), `link.omg` and `door.omg` (how messages go over), `pane.omg` (the page's end), **`guard.omg` (what a page may say, and what it gets)**, `confine.omg`, `own.omg` |
 | other windows, which are other programs; files that are saved; what is kept on the disk | `windows.omg`, `saving.omg`, `profile.omg` |
@@ -213,6 +217,7 @@ bin/omg --build tools/browser/js/run.omg jsrun
 | TLS and crypto | `tls.omg`, `sha.omg`, `aead.omg`, `pk.omg` (curves, RSA, big numbers), `x509.omg`, `revoked.omg` (CRLs, stapled OCSP), `roots.omg` (generated by `mkroots.omg`) |
 | documents | `html.omg`, `tree.omg` (the parser), `entities.omg`, `css.omg`, `tokens.omg`, `grammar.omg`, `shorts.omg`, `selectors.omg`, `rules.omg` (what is right and how it is written), `sums.omg` (`calc()`), `moves.omg` (`transform`), `computed.omg` (`getComputedStyle`), `queries.omg` (media queries) |
 | elements for scripts | `faces.omg` (interfaces and their properties), `lists.omg` (lists that are alive), `rows.omg` (tables), `children.omg` and `attrs.omg` (changing the tree and its attributes), `inner.omg` (`innerText`), `images.omg` (what scripts hear of an `<img>`), `sketch.omg` and `matrix.omg` (`<canvas>`, `DOMMatrix`), `watch.omg` (MutationObserver), `walk.omg` (TreeWalker, NodeIterator), `customs.omg` and `internals.omg` (customElements), `flat.omg` and `shadows.omg` (shadow trees), `happen.omg` (events and their ways), `styles.omg`, `sheets.omg`, `blocks.omg` (style sheets), `frames.omg` (requestAnimationFrame, ResizeObserver, IntersectionObserver), `checks.omg` (what is wrong with a field), `blobs.omg` (Blob, File, FileReader) |
+| selecting and writing | `chosen.omg` (what is selected, as one sees it), `ranges.omg` (the same for scripts), `reach.omg` (Tab and the caret), `typed.omg` (keys in fields), `writing.omg` (`contenteditable`: keys and `execCommand()` change the document), `compose.omg` (input methods) |
 | forms | `forms.omg` (what they send), `picker.omg` (the dialog for files; `panel.omg` has the window that the browser's dialogs are in); sending starts at `send()` in `page.omg` |
 | the mouse, `:hover` and the like | `mouse.omg` (events for scripts), `states.omg` (what sheets ask about); `in_state()` in `page.omg` works out styles again |
 | layout | `layout.omg` (blocks, lines, floats, positions), `flex.omg`, `grid.omg` with `tracks.omg`, `tables.omg`, `align.omg` (sharing out room), `controls.omg` (how controls look), `menus.omg` (which options are chosen), `counters.omg` (numbers of lists, `content`, quotation marks), `rolls.omg` (boxes that scroll, what sticks) |
@@ -232,6 +237,9 @@ Things to know before changing it:
   the window may do needs a look at which it is. What asks for the click of a user asks for one in that page.
 - Every other page is a stranger, one of the same site too. `posts.omg` reads bytes that a
   process sent which may no longer be ours: kinds, sizes, dates, and numbers that refer to others are checked there.
+- **Every change that writing makes goes through the five procs under "changes" in `writing.omg`**, or it cannot be
+  taken back. After each event the document may be another one: ask `is_there()` and `can_write()` again. Compare with Chromium by
+  steps made up at random; `tests/browser/pages/js/writing.html` keeps the cases.
 - **The browser's process never parses what a page brought along**: no HTML, no CSS, no
   pictures, no fonts. It passes bytes on.
 - The JavaScript heap is a list of records indexed by Int handles, with
@@ -300,9 +308,12 @@ Things to know before changing it:
 
 ## Packages: `tools/pkg/`
 
-`omg-pkg`: packages for projects, and programs to install. The guide is
-[`docs/13-packages.md`](../13-packages.md), the reasons are in
-[decision record 11](../adr/0011-packages.md).
+`omg-pkg`: packages for projects, and programs to install; `omg-index`: a
+public list of packages. The guides are
+[`docs/13-packages.md`](../13-packages.md) and
+[`docs/14-keeping-a-list.md`](../14-keeping-a-list.md), the reasons are in the
+decision records [11](../adr/0011-packages.md) and
+[81](../adr/0081-packages-for-everybody.md).
 
 | File | What it does |
 | ---- | ------------ |
@@ -312,6 +323,11 @@ Things to know before changing it:
 | `archive.omg` | packing, and reading archives that nobody vouches for |
 | `signify.omg`, `../lib/ed25519.omg` | keys and signed files as OpenBSD's `signify` has them |
 | `source.omg`, `publish.omg` | using a source, and running one |
+| `git.omg`, `repos.omg` | reading a Git repository over https, and packages that are one |
+| `reach.omg` | what the code of a package can do outside of the program |
+| `author.omg`, `submit.omg` | what authors sign; `publish` and `withdraw` for a public list |
+| `alike.omg` | names that can be taken for others |
+| `index.omg`, `keep.omg`, `pages.omg`, `list/` | `omg-index`: checking what people send, signing, the pages to look through, the files of a new list |
 | `resolve.omg`, `project.omg` | which versions; `omg.lock` and `packages/` |
 | `programs.omg` | installing, upgrading, taking away |
 
@@ -320,11 +336,14 @@ Things to know before changing it:
 - Nothing that somebody made is overwritten. What `omg-pkg` put there it
   knows by its hash (`packages/NAME/.omg-package`,
   `share/omg-pkg/NAME.toml`).
+- What is fetched from a stranger has a limit before it is unpacked: bytes,
+  files, depth. A new way in needs one, too.
 - An archive is the same bytes for the same files, forever: published
   hashes depend on it. A change in `archive.pack` or in
   `tools/lib/deflate.omg` gives other hashes to what is packed from then
   on, so `publish` of an unchanged version would be refused.
-- Suite: `tests/run.sh pkg`.
+- Suite: `tests/run.sh pkg`. `tests/pkg/web.sh` does the same with real
+  repositories on the internet, and is not part of any run.
 
 ## Drawing library: `tools/draw/`
 
@@ -414,9 +433,12 @@ file is for.
   `files/jobs.omg`; after a change there, run the tests with many more
   random jobs, also as somebody who is not root
   ([how](../../tests/files/README.md)).
+- The spreadsheet (`sheets/`) is a window over [`tools/sheet/`](../../tools/sheet/README.md), which has the cells,
+  formulas and files. Cells change only through a `Work` of `book.omg`, or undo and the working out miss it. What a
+  reader of files skips has to be counted (`strange.add`), so that people are told before it is lost.
 - `code/` is `edit/` with a project around it: a change of `edit/editor.omg` or `edit/syntax.omg` is
   one of both, so run the suite `code` as well.
-- Suites: `tests/run.sh edit code term files settings`.
+- Suites: `tests/run.sh edit code term files settings sheet`.
 
 ## Desktop: `tools/desktop/`
 
@@ -461,6 +483,22 @@ bin/omg --build tools/desktop/shell/shell.omg omg-shell
   every line of it is tested: `tests/run.sh reader`
   ([how](../../tests/reader/README.md)).
 - Suites: `tests/run.sh desktop desktop-shell reader`.
+
+## Reading scans: `tools/ocr/`
+
+What makes text out of pictures of text ([its README](../../tools/ocr/README.md)).
+
+- The networks in `models/` are those of Tesseract, byte for byte, without the lists of words. They are
+  not ours to change; their licence lies beside them.
+- `net.omg` counts like Tesseract, in whole numbers. When the network itself seems to be wrong, give the
+  same strip to `tesseract --psm 13` before you look for a mistake there: nearly always it is
+  the line (`layout.omg`) or its height (`_even_out`).
+- A rule in `layout.omg` that helps one page harms another one. Real pages decide, many of them, and some that
+  nobody has looked at while writing the rule. Their collections are not in the repository, because
+  not everybody may pass them on; the README says where they come from.
+- `found`, what reading a page gives, goes between processes as JSON. Only plain values belong
+  into it.
+- Suite: `tests/run.sh ocr`. Its pages are made by `tests/ocr/page.omg`.
 
 ## The voice: `tools/speech/`
 
@@ -568,13 +606,36 @@ Passwords are in [`tools/keys/`](../../tools/keys/README.md) ([ADR 61](../adr/00
 - A folder, its name and a subject are what a stranger wrote. In a window `as_is` keeps them from being translated; the command
   sends them through `clean()`, so that they do nothing to a terminal.
 - A mail in HTML gets nothing from outside. A new question of the page process has to be refused in `sight.omg`, and its default is no.
+- Only `omg-mail --vault` has secrets of keys ([ADR 67](../adr/0067-signed-and-encrypted-mails.md)). What was encrypted is never written to the disk as it is, and what
+  belongs to a signed or encrypted mail is shown without anything that stood around it. Ask what the other half of the mail could be whenever you
+  change `sealed.omg`: that is how other programs were fooled. Then `tests/mail/vault.py PROGRAM FOLDER 2500` with a few values of `SEED`.
 - Errors that a user sees are texts of `say.fill`, raised with one of the kinds `MailLine` (try again later), `MailServer` (it says
   something that makes no sense), `MailRefused` (it does not want this), `MailLogin`, `MailCertificate`. The postman decides by the
   kind what he does next.
 - An invitation does nothing before the user pushes a button: no entry, no answer, no word to the sender.
 - Other programs send through `lib/hand.omg`. Keep what it takes as it is: the calendar uses it.
 - New oddities of real servers belong into `server.py` first, as something that `--without` leaves out or as a mood.
-- Suite: `tests/run.sh mail keys`. `tests/mail/window.omg FOLDER OMG-KEYS PICTURES` saves what the window looks like.
+- Suite: `tests/run.sh mail keys`. `tests/mail/window.omg FOLDER OMG-KEYS PICTURES` saves what the window looks like,
+  and `sealing.omg` what it looks like with keys.
+
+## Calendar and contacts: `tools/calendar/`, `tools/apps/calendar/`, `tools/apps/contacts/`
+
+[`tools/calendar/README.md`](../../tools/calendar/README.md) lists the parts and the rules, and [ADR 56](../adr/0056-calendars-are-files-that-programs-share.md) says why
+they are cut like that.
+
+- **Never near an account of a person**, as with mail. `sync_test.omg` runs against any server of your own; Radicale and Xandikos come
+  with `pip`, SabreDAV with `composer`.
+- Read the RFC before you change a rule: 5545 (events), 5546 and 6047 (invitations), 6350 (cards), 4791, 6352 and 6578 (servers), 6638 (the times of others).
+  `tests/calendar/compare.py` says where two other programs see it otherwise.
+- A change is made in the lines of a file (`ical.set`, `card.with`). A new file made out of our fields would lose what others have
+  put there.
+- Only `service.omg` talks to servers. A window that waits for one is a mistake.
+- Times are `{wall, zone, day}`: what a clock on the wall shows, whose clock, and whether only the day counts. `zone.moment` makes ms of
+  them. Never add 86,400,000 ms for a day.
+- Every rule and every text of a file can come from somebody who means harm: count the steps, and show texts with `as_is`.
+- The mail program uses `invite.omg` and `book.omg`, the desktop's bar `omg-agenda --glance`. Keep what they take and give.
+- Suite: `tests/run.sh calendar`. After a change in the windows let somebody do anything in them:
+  `HOME=/tmp/empty OMG_FONTS=tools/draw/fonts ./window_test FOLDER --random SEED 2000`.
 
 ## The editor vi: `tools/vi/`
 
@@ -679,6 +740,8 @@ Scanning ([`tools/scan/`](../../tools/scan/README.md)):
 - `web.omg` believes a certificate that no authority has signed only if `st.knows` says so.
   For printers and scanners that is `tools/print/lib/trust.omg`; do not use it for anything
   outside the house.
+- The words on a page are read by `tools/ocr/apart.omg`, which starts the program again as
+  `PROGRAM --words`. A program that uses it calls `apart.serve(args)` first of all.
 - New oddities of real scanners belong into `tests/scan/scanner.omg` as a mood first.
 - Suite: `tests/run.sh scan`. No real scanner was ever near it.
 
@@ -888,6 +951,26 @@ the kernel a network card ([its README](../../tools/wifi/README.md),
   what a real chip would not survive, it writes a line with `complaint:`.
 - `client.omg` is for all programs that want to know or do something, also
   the desktop (`tools/desktop/wireless.omg`, for the bar and the settings).
+
+## Bluetooth: `tools/bluetooth/`
+
+`omg-bluetooth`, a service with keyboards and mice, for adapters on USB
+([its README](../../tools/bluetooth/README.md),
+[ADR 0068](../adr/0068-bluetooth-in-two-programs.md)). Suite: `tests/run.sh bluetooth`.
+
+- It is built like Wi-Fi: a program without rights reads what strangers send
+  (`lib/apart.omg`), and the service checks each of its messages. It never gets
+  a key. A new command for the adapter has to be in the table there.
+- Nothing in `lib/` waits or asks for the time except through
+  `tools/wifi/lib/jobs.omg`.
+- Lengths that come from the air: take a part with `hci.part`, which raises when
+  it is not all there. A slice (`b[4:8]`) is cut silently.
+- `tests/bluetooth/devices.expected` is a story of what happens. Write it again after a
+  change that is meant, and read the difference. Then
+  `hostile.omg SEED 45` with a few new seeds.
+- Our imitated devices agree with us also where both are wrong. What concerns
+  the protocols is tried against Bumble too
+  ([how](../../tests/bluetooth/README.md#against-bumble)).
 
 ## Game Boy, Game Boy Color & Game Boy Advance emulator: `tools/gb/`
 

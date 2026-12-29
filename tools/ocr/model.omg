@@ -1,0 +1,329 @@
+;;;omg
+
+# tools/ocr/model.omg
+#
+# Reads the file of a trained network, as Tesseract 4 and 5 keep them
+# (NAME.traineddata), and gives its layers and its letters.
+#
+#     alloc m := model.read(bytes, "Latin")
+#     m.height               # how many dots high a line has to be
+#     m.steps                # the layers after the first two, for net.omg
+#     m.letters[code]        # what comes out of it means
+#
+# Of such a file only three parts are used: the network itself, its letters, and
+# which numbers stand for a letter ("recoder": a Chinese character is up to five
+# numbers, so that a few hundred outputs are enough for thousands of characters).
+# Networks have to be of the "fast" kind, whose weights are whole numbers from
+# -127 to 127, and built like all of those are:
+#
+#     a line of gray dots, 36 or 48 high
+#     3x3 dots -> 16 numbers (tanh), of which the largest of 3x3 are kept
+#     an LSTM that goes down each column and keeps what it knows at the end
+#     LSTMs that go along the line, some from right to left
+#     one output for each letter, and one for "nothing here"
+#
+# Anybody can put a file there, so nothing in it is believed.
+
+alloc PARTS := 24
+alloc NETWORK := 17
+alloc LETTERS := 21
+alloc CODES := 22
+
+alloc MOST_OUT := 4096                 # outputs of a layer
+alloc MOST_LETTERS := 100000
+alloc LONGEST_CODE := 9
+
+# Three rows of weights are in one Int, 21 bits for each. That is room for the sum of 64
+# products of numbers from -127 to 127 (net.omg).
+alloc LANE := 21
+
+class Layer {
+    # `kind`: "corner" (3x3 dots), "down", "along", "back", "out".
+    proc init(kind, ni, no) {
+        self.kind := kind
+        self.ni := ni
+        self.no := no
+        self.cols := 0
+        self.threes := 0               # rows / 3
+        self.weights := []             # threes * cols Ints
+        self.scales := []              # one for each row
+    }
+}
+
+class Model {
+    proc init(name) {
+        self.name := name
+        self.height := 0
+        self.corner := none
+        self.down := none
+        self.steps := []
+        self.outputs := 0
+        self.nothing := 0              # the output that means "nothing here"
+        self.letters := []             # strings
+        self.codes := []               # of each letter its list of outputs
+    }
+}
+
+proc _bad(why) { raise("ValueError", f"not a network that can be used: {why}") }
+
+class Reader {
+    proc init(b, at, end) {
+        self.b := b
+        self.at := at
+        self.end := end
+    }
+
+    proc need(n) {
+        if n < 0 or n > self.end - self.at { _bad("it ends too early") }
+    }
+
+    proc byte() {
+        self.need(1)
+        self.at += 1
+        return self.b[self.at - 1]
+    }
+
+    proc small() {
+        alloc v := self.byte()
+        return v > 127 ? v - 256 : v
+    }
+
+    proc number() {
+        self.need(4)
+        alloc b := self.b
+        alloc p := self.at
+        self.at += 4
+        alloc v := b[p] | b[p + 1] << 8 | b[p + 2] << 16 | b[p + 3] << 24
+        return v >= 1 << 31 ? v - (1 << 32) : v
+    }
+
+    # A count of things that take `each` bytes at least.
+    proc count(each) {
+        alloc n := self.number()
+        if n < 0 or n * each > self.end - self.at { _bad("it says that it is longer than it is") }
+        return n
+    }
+
+    proc real() {
+        self.need(8)
+        alloc v := 0
+        for i in 0..8 { v |= self.b[self.at + i] << (8 * i) }
+        self.at += 8
+        return bits_to_float(v)
+    }
+
+    proc text() {
+        alloc n := self.count(1)
+        alloc s := bytes_to_string(self.b[self.at:self.at + n])
+        self.at += n
+        return s
+    }
+}
+
+# Where the parts of the file are: number -> [from, to].
+proc _parts(b) {
+    alloc r := Reader(b, 0, length(b))
+    alloc n := r.number()
+    if n < 1 or n > 64 { _bad("it does not begin as such a file does") }
+    alloc starts := []
+    for i in 0..n {
+        alloc low := r.number()
+        alloc high := r.number()
+        if low < 0 { low += 1 << 32 }
+        append(starts, high < 0 ? -1 : high << 32 | low)
+    }
+    alloc found := {}
+    for i, from in starts {
+        if from < 0 { continue }
+        alloc to := length(b)
+        for other in starts { if other > from and other < to { to := other } }
+        if from > length(b) { _bad("a part of it is missing") }
+        found[i] := [from, to]
+    }
+    return found
+}
+
+# The weights of `gates` matrices one below the other, `no` rows each and `ni` + 1
+# columns, of which the last is added as it is.
+proc _weights(r, layer, gates, ni, no) {
+    alloc cols := ni + 1
+    alloc rows := gates * no
+    alloc threes := (rows + 2) // 3
+    alloc packed := list_repeat(0, threes * cols)
+    alloc scales := []
+    for g in 0..gates {
+        alloc mode := r.byte()
+        if mode & 1 == 0 or mode & 128 == 0 { _bad("its weights are not whole numbers") }
+        if r.number() != no or r.number() != cols { _bad("a layer does not fit the one before it") }
+        r.byte()
+        r.need(no * cols)
+        _pack(r.b, r.at, packed, g * no, no, cols)
+        r.at += no * cols
+        alloc have := r.count(8)
+        if have < no { _bad("scales are missing") }
+        for i in 0..have {
+            alloc v := r.real()
+            if not (v > -1000.0 and v < 1000.0) { _bad("a scale is no number") }
+            if i < no { append(scales, v / 127.0) }
+        }
+    }
+    loop length(scales) < threes * 3 { append(scales, 0.0) }
+    layer.cols := cols
+    layer.threes := threes
+    layer.weights := packed
+    layer.scales := scales
+}
+
+proc _pack(b, from, packed, first, rows, cols) {
+    for i in 0..rows {
+        alloc row := first + i
+        alloc o := (row // 3) * cols
+        alloc shift := row % 3 * LANE
+        alloc p := from + i * cols
+        for k in 0..cols {
+            alloc v := b[p + k]
+            if v > 127 { v -= 256 }
+            packed[o + k] := packed[o + k] + (v << shift)
+        }
+    }
+}
+
+# One layer and those in it: a list of Layers, in the order in which they work.
+proc _layers(r, deep) {
+    if deep > 8 { _bad("too many layers in one another") }
+    if r.small() != 0 { _bad("it is older than Tesseract 4") }
+    alloc kind := r.text()
+    r.byte()
+    r.byte()
+    alloc flags := r.number()
+    alloc ni := r.number()
+    alloc no := r.number()
+    r.number()
+    r.text()
+    if ni < 1 or ni > MOST_OUT or no < 1 or no > MOST_OUT { _bad("a layer of an impossible size") }
+    if kind == "Series" or kind == "RTLReversed" or kind == "XYTranspose" {
+        alloc n := r.count(20)
+        alloc all := []
+        for i in 0..n { for l in _layers(r, deep + 1) { append(all, l) } }
+        if flags & 64 != 0 { for i in 0..r.count(4) { r.number() } }
+        if kind == "Series" { return all }
+        if length(all) != 1 { _bad("a turned part has more than one layer") }
+        if kind == "RTLReversed" {
+            if all[0].kind != "along" { _bad("a layer that cannot be turned") }
+            all[0].kind := "back"
+        } elif all[0].kind != "summary" { _bad("a layer that cannot be tipped over") } else { all[0].kind := "down" }
+        return all
+    }
+    alloc layer := Layer(kind, ni, no)
+    if kind == "Input" {
+        alloc shape := [r.number() for i in 0..5]
+        layer.kind := "input"
+        layer.no := shape[1]
+        if shape[3] != 1 { _bad("it wants coloured pictures") }
+    } elif kind == "Convolve" {
+        if r.number() != 1 or r.number() != 1 { _bad("corners of another size than 3x3") }
+        layer.no := ni * 9
+    } elif kind == "Maxpool" {
+        if r.number() != 3 or r.number() != 3 { _bad("it keeps another part than one of nine") }
+        layer.no := ni
+    } elif kind == "LSTM" or kind == "SummLSTM" {
+        if r.number() != ni + no { _bad("an LSTM of another kind") }
+        _weights(r, layer, 4, ni + no, no)
+        layer.kind := kind == "LSTM" ? "along" : "summary"
+    } elif kind == "Tanh" or kind == "Softmax" {
+        _weights(r, layer, 1, ni, no)
+    } else { _bad("a layer of an unknown kind") }
+    return [layer]
+}
+
+proc _letters(b, from, to) {
+    alloc lines := split(bytes_to_string(b[from:to]), "\n")
+    alloc n := _whole(lines[0])
+    if n < 3 or n > MOST_LETTERS or n >= length(lines) { _bad("its letters are missing") }
+    alloc all := []
+    for i in 1..=n {
+        alloc s := split(lines[i], " ")[0]
+        # Three have a name and no letter: the blank, and two that stand for nothing.
+        if s == "NULL" { s := " " } elif s == "Joined" or s[0:8] == "|Broken|" { s := "" }
+        append(all, s)
+    }
+    return all
+}
+
+proc split(s, by) {
+    alloc out := []
+    alloc p := 0
+    loop true {
+        alloc q := str_find(s, by, p)
+        if q < 0 { break }
+        append(out, s[p:q])
+        p := q + length(by)
+    }
+    append(out, s[p:])
+    return out
+}
+
+proc _whole(s) {
+    alloc n := 0
+    alloc any := false
+    for c in s {
+        if c < "0" or c > "9" { break }
+        n := n * 10 + ascii(c) - 48
+        any := true
+        if n > MOST_LETTERS { break }
+    }
+    return any ? n : -1
+}
+
+proc read(b, name) {
+    alloc parts := _parts(b)
+    for p in [NETWORK, LETTERS, CODES] {
+        if not has_key(parts, p) { _bad("it has no network of the kind that Tesseract 4 and 5 use") }
+    }
+    alloc m := Model(name)
+    alloc r := Reader(b, parts[NETWORK][0], parts[NETWORK][1])
+    alloc all := _layers(r, 0)
+    r.text()                           # what it was made with
+    r.number()
+    r.number()
+    r.number()
+    m.nothing := r.number()
+
+    if length(all) < 6 { _bad("layers are missing") }
+    for i, kind in ["input", "Convolve", "Tanh", "Maxpool", "down"] {
+        if all[i].kind != kind { _bad("its layers are in another order") }
+    }
+    m.height := all[0].no
+    if m.height < 12 or m.height > 96 { _bad("lines of an impossible height") }
+    m.corner := all[2]
+    m.corner.kind := "corner"
+    m.down := all[4]
+    alloc width := m.down.no
+    if m.corner.ni != 9 or m.down.ni != m.corner.no { _bad("a layer does not fit the one before it") }
+    for i in 5..length(all) {
+        alloc l := all[i]
+        alloc last := i == length(all) - 1
+        if l.ni != width or last != (l.kind == "Softmax") or not last and l.kind != "along" and l.kind != "back" {
+            _bad("a layer does not fit the one before it")
+        }
+        if last { l.kind := "out" }
+        width := l.no
+        append(m.steps, l)
+    }
+    m.outputs := width
+    if m.nothing < 0 or m.nothing >= width { _bad("it has no output for nothing") }
+
+    m.letters := _letters(b, parts[LETTERS][0], parts[LETTERS][1])
+    r := Reader(b, parts[CODES][0], parts[CODES][1])
+    alloc n := r.count(5)
+    if n > length(m.letters) { _bad("more codes than letters") }
+    for i in 0..n {
+        r.byte()
+        alloc long := r.number()
+        if long < 1 or long > LONGEST_CODE { _bad("a code of an impossible length") }
+        alloc code := [r.number() for k in 0..long]
+        for c in code { if c < 0 or c >= width { _bad("a letter without an output") } }
+        append(m.codes, code)
+    }
+    return m
+}

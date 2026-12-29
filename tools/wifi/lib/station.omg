@@ -9,15 +9,18 @@
 #     radio.channels                   the numbers of those it can use
 #     radio.tune(channel, then)        listen and speak there from now on, then call then()
 #     radio.network(net)               the access point that we belong to, or none
-#     radio.joined(id, fast)           it has taken us, under this number. `fast` is what we can
-#                                      do together with 802.11n (frames.fast), or none
+#     radio.joined(id, fast, proofs)   it has taken us, under this number. `fast` is what we can
+#                                      do together with 802.11n and 802.11ac (frames.fast), or none,
+#                                      and `proofs` whether frames about the connection have one
 #     radio.send(frame, rate, then)    one frame of 802.11 as it is. `rate` is a place in
 #                                      frames.RATES, or none when the radio shall choose, which
 #                                      it can when there is a `fast`; then(true or false):
 #                                      whether somebody has acknowledged it, none when nobody
 #                                      knows
-#     radio.on := station              and it calls heard(frame, channel, strength)
-#     radio.able                       what it can do with 802.11n (frames.ht), or none. Then it has
+#     radio.on := station              and it calls heard(frame, channel, strength), and allowed()
+#                                      when it may use other channels than before
+#     radio.able                       what it can do with 802.11n and 802.11ac (frames.says), or
+#                                      none. With it, it has
 #     radio.pace, radio.hears_at       how fast it sends, and how fast the last frame for us was,
 #                                      in Mbit/s
 #     radio.changed(fast)              the access point does it another way from now on
@@ -35,6 +38,17 @@
 #                                      and call then() at the end. It may be in a network
 #                                      meanwhile, and looks after that by itself
 #     radio.enough()                   come to the end of that soon
+#     radio.locks                      whether it can do the cipher (CCMP). Then it has
+#     radio.key(which, sort, key, first, then)    a key to do that with, 16 bytes, or none: forget
+#                                      the one with this number. `sort`: 0 for the two of us, 1 the
+#                                      same and also for frames about the connection, 2 for
+#                                      everybody, 3 for proofs. What it locks has numbers after
+#                                      `first`. then(whether it has the key)
+#     radio.send(frame, rate, then, true)    it locks this one, which has the mark PROTECTED. And
+#                                      with heard(frame, channel, strength, opened) it says that it
+#                                      has opened one: `opened` is 1, or for one of several that
+#                                      came in one frame which of them it is. The number behind the
+#                                      header is still there
 #
 # The one that uses the station gives it `on`:
 #
@@ -46,6 +60,7 @@
 # Nothing here waits. Whoever has the loop calls tick() when wait() milliseconds are over.
 
 import "std/bytes" as bytes
+import "std/dict" as dict
 import "ccmp.omg" as ccmp
 import "frames.omg" as frames
 import "heaps.omg" as heaps
@@ -65,11 +80,14 @@ alloc AT_HOME := 120                    # for so long
 alloc PARTING := 10                     # so long a frame needs to be gone, before we change the channel
 alloc SILENT := 3000                    # without a beacon the access point is asked,
 alloc CHANGING := 3000                  # an old key still opens frames for this long
+alloc FIRST := 1 << 16                  # frames that we may lock until the card says that it does
+alloc FAR := 1 << 44                    # and more than that it never does
 alloc IDLE := 20000                     # and it hears of us at least that often
 alloc OLD := 20000                      # what we know of a network after that long means nothing
 alloc KEPT := 256                       # networks that we remember, whatever somebody makes up
 alloc MISSING := 100                    # so long we wait for one frame when others have come after it
 alloc UNANSWERED := [10, 20000]         # that many frames and ms, and nothing has come back
+alloc UNPROVEN := 5000                  # when the cipher of the network card is new
 
 alloc NOBODY := to_bytes([0, 0, 0, 0, 0, 0])
 
@@ -78,6 +96,7 @@ class Station {
         self.radio := radio
         self.on := on
         self.nets := {}                 # by address: what frames.network says, and when
+        self.forgot := false            # some of them had to go (_make_room)
         self.net := none                # the one that we are in or on our way into
         self.state := "off"             # "off", "auth", "assoc", "keys", "up"
         self.channel := 0
@@ -88,12 +107,17 @@ class Station {
         self.looks := jobs.Jobs()       # and to looking around
         self.count := [0 for i in 0..17]        # of the frames that we send
         self.last := {}                 # the last frame of each kind of traffic that has come
-        self.fast := none               # what we do with 802.11n
+        self.fast := none               # what we do with 802.11n and 802.11ac
         self.heaps := list_repeat(none, 16)     # and those kinds that come many at a time
-        self.slow := {}                 # access points, by address, with which that did not work
+        self.slow := {}                 # access points, by address, with which that did not work:
+                                        # 1 without 802.11ac, 2 without 802.11n too
         self.pair := none
         self.all := {}
         self.proofs := {}
+        self.card := {}                 # the keys that the network card has, by their numbers
+        self.alone := {}                # access points with which its cipher did not work,
+        self.proven := false            # it does with this one,
+        self.doubt := false             # or perhaps not
         self.asks := none               # "are we still in?"
         self.stats := {sent: 0, got: 0, bad: 0, twice: 0}
         self.story := none              # what has happened since we began to join, for the log
@@ -247,11 +271,13 @@ class Station {
         self.state := "auth"
         self.pace := rates.Pace(net)
         self.able := self.radio.able
-        if has_key(self.slow, bytes.to_hex(net.address)) {
-            self._tell("without 802.11n, because nothing came back with it")
-            self.able := none
+        alloc less := dict.get(self.slow, bytes.to_hex(net.address), 0)
+        if self.able != none and less > 0 {
+            self._tell(f"without {less == 1 ? "802.11ac" : "802.11n"}, because nothing came back with it")
+            self.able := less == 1 ? {**self.able, high: 0} : none
         }
-        self.able := frames.fast(net.ht, net.ht_now, net.wmm, self.able, net.channel) == none ? none : self.able
+        alloc best := frames.fast(net, net.wmm, self.able, net.channel)
+        if best == none { self.able := none } elif best.high == 0 { self.able := {**self.able, high: 0} }
         self.token := none
         self.sae := none
         self.pmk := none
@@ -266,6 +292,7 @@ class Station {
         alloc direct := net.rsnx != none and length(net.rsnx) > 0 and net.rsnx[0] & 0x20 != 0
         self.sae := sae.Sae(self.secret.text, net.name, self.radio.address, net.address, direct)
         self.step := 1
+        self.tokens := 0
         return self._ask(proc() { return self._auth(3, 1, direct ? 126 : 0, self.sae.commit(self.token)) })
     }
     proc _auth(how, step, status, body) {
@@ -311,7 +338,9 @@ class Station {
             if status == 76 {
                 # It is busy, and wants to see first whether we are really there.
                 alloc token := self.sae.token(body)
-                if token == none { return none }
+                if token == none or self.tokens == TRIES { return none }
+                # One that wants another one each time would keep us from all others for ever.
+                self.tokens += 1
                 self.token := token
                 return self._ask(proc() { return self._auth(3, 1, self.sae.direct ? 126 : 0, self.sae.commit(self.token)) })
             }
@@ -340,7 +369,7 @@ class Station {
             if self.sae != none and self.sae.direct { self.said := self.said + frames.element(frames.E_RSNX, to_bytes([0x20])) }
             more := self.said
         }
-        if self.able != none { more := more + frames.ht(self.able, net.channel, net.ht_now) }
+        if self.able != none { more := more + frames.says(self.able, net) }
         if net.wmm { more := more + frames.element(frames.E_VENDOR, frames.WMM + to_bytes([0, 1, 0])) }
         alloc shared := frames.rates_shared(net.rates)[0]
         return self._ask(proc() { return self._plain(frames.assoc(self.radio.address, net.address, net.private, net.name, shared, more), none) })
@@ -353,9 +382,13 @@ class Station {
         if status != 0 { return self._fail(_reason(status), "refused") }
         self._stop_asking()
         alloc all := frames.elements(f, 30)
-        self.fast := frames.fast(frames.find(all, frames.E_HT), frames.find(all, frames.E_HT_NOW), self.net.wmm, self.able, self.net.channel)
-        if self.fast != none { self._tell(f"802.11n, {self.fast.side == 0 ? 20 : 40} MHz") }
-        self.radio.joined(bytes.read_u16_le(f, 28) & 0x3FFF, self.fast)
+        self.fast := frames.fast(frames.ways(all), self.net.wmm, self.able, self.net.channel)
+        if self.fast != none {
+            self._tell(f"{self.fast.high == 0 ? "802.11n" : "802.11ac"}, {20 << frames.width(self.fast)} MHz{(self.fast.high == 0 ? self.fast.rates_2 : self.fast.high_2) == 0 ? "" : ", two antennas"}")
+            # Why not 802.11ac? Here is what it says of that.
+            if self.fast.high == 0 and self.net.vht_now != none and self.net.channel > 14 { self._tell(f"802.11ac there is {bytes.to_hex(self.net.vht_now[:5])}") }
+        }
+        self.radio.joined(bytes.read_u16_le(f, 28) & 0x3FFF, self.fast, self.way != none and self.way.protect)
         self.seen := jobs.now()
         if self.way == none { return self._up() }
         self.state := "keys"
@@ -382,6 +415,7 @@ class Station {
         alloc old := self.pair
         self.pair := ccmp.Key(key, 0)
         self.before := old
+        self._hand(0)
         if old != none {
             self.at(CHANGING, proc() {
                 if self.before == old { self.before := none }
@@ -394,13 +428,107 @@ class Station {
         alloc k := self.way.all == security.TKIP ? tkip.Key(key, which) : ccmp.Key(key, which)
         for i in 0..17 { k.seen[i] := number }
         self.all[f"{which}"] := k
-        return none
+        return self._hand(which)
     }
     proc give_proofs(which, key, number) {
         alloc k := ccmp.Key(key, which)
         k.seen[16] := number
         self.proofs[f"{which}"] := k
+        return self._hand(which)
+    }
+
+    # --- the cipher in the network card ---
+
+    # A card that can do the cipher takes that work from the processor, and only with the keys can
+    # it ask by itself whether many frames may come at a time where such questions are locked.
+    # It gets them when we are in, and until it says that it has them we go on as before.
+    proc _hand(which) {
+        if not self.radio.locks or self.way == none or self.way.all != security.CCMP or self.state != "up" { return none }
+        if has_key(self.alone, bytes.to_hex(self.net.address)) { return none }
+        alloc [name, key] := [f"{which}", self._key(which)]
+        # It has another one, or had. When it has none any more this is done again.
+        if has_key(self.card, name) { return self._take_back(which) }
+        if key == none or which == 0 and self.doubt { return none }
+        # An access point that begins again and again, and never comes to a new key, costs FAR
+        # numbers each time, and there are only 48 bits.
+        if key.sent >= 8 * FAR { return none }
+        alloc c := {key: key, sure: false, gone: false, at: 0}
+        self.card[name] := c
+        # No number may be there twice. So the card begins far behind ours.
+        key.until := key.sent + FIRST
+        return self.radio.key(which, self._sort(which), key.bytes, key.until, proc(fine) {
+            c.sure := fine
+            c.at := jobs.now()
+            if not fine {
+                key.until := none
+                if dict.get(self.card, name, none) == c { dict_delete(self.card, name) }
+            }
+            return none
+        })
+    }
+    proc _key(which) { return which == 0 ? self.pair : dict.get(which > 3 ? self.proofs : self.all, f"{which}", none) }
+    # What the radio calls that.
+    proc _sort(which) { return which > 3 ? 3 : (which > 0 ? 2 : (self.way.protect ? 1 : 0)) }
+    # It gives a key back, and gets the one of then after a while. What it opens until it has done
+    # that is with the old one. Later nobody could tell with which, and a high number of the old one
+    # would close the door for the low ones of the new one.
+    proc _take_back(which) {
+        alloc c := self.card[f"{which}"]
+        if c.gone { return none }
+        c.gone := true
+        # Which number the card has come to nobody knows.
+        c.key.sent := c.key.sent + FAR
+        c.key.until := none
+        self.radio.key(which, self._sort(which), none, 0, none)
+        self.at(CHANGING, proc() {
+            dict_delete(self.card, f"{which}")
+            return self._hand(which)
+        })
         return none
+    }
+    # The access point begins to change the key of us two, and from its next answer on it can use
+    # the new one, while the card would still open everything with the old one.
+    proc renews() { return has_key(self.card, "0") ? self._take_back(0) : none }
+    # The card and the access point can disagree about the cipher as well. Then we do it again, and
+    # when something comes back after that we know.
+    proc _doubts(now) {
+        if self.proven or not self._card_locks() or self.unanswered < UNANSWERED[0] { return none }
+        alloc since := self.card["0"].at
+        if since < self.answered_at { since := self.answered_at }
+        if now - since <= UNPROVEN { return none }
+        self.doubt := true
+        self.on.note("nothing comes back since the card does the cipher, so it does not do that for now")
+        return self._take_back(0)
+    }
+    proc _answered() {
+        self.unanswered := 0
+        self.answered_at := self.seen
+        if self.proven { return none }
+        if self._card_locks() {
+            # Shortly after it has got the key it can be the answer to something from before.
+            self.proven := self.seen - self.card["0"].at > 500
+        } elif self.doubt and not has_key(self.alone, bytes.to_hex(self.net.address)) {
+            self.alone[bytes.to_hex(self.net.address)] := true
+            self.on.note("now something does, so with this access point the card does no cipher until the next start")
+        }
+        return none
+    }
+    # A frame, and whether the card is to lock it with this key. Otherwise we have done it, or it
+    # needs none. Or none, if there is no number left for it.
+    proc _lock(key, f) {
+        if key == none { return [f, false] }
+        alloc c := has_key(self.card, "0") ? self.card["0"] : none
+        if c != none and c.key == key and c.sure and not c.gone {
+            f[1] := f[1] | frames.PROTECTED
+            return [f, true]
+        }
+        if key.until != none and key.sent + 1 >= key.until { return none }
+        return [ccmp.lock(key, f), false]
+    }
+    proc _send_with(key, f, rate, then) {
+        alloc x := self._lock(key, f)
+        if x == none { return then == none ? none : then(false) }
+        return x[1] ? self.radio.send(x[0], rate, then, true) : self.radio.send(x[0], rate, then)
     }
 
     proc _up() {
@@ -411,6 +539,10 @@ class Station {
         self.fast_at := self.seen
         self.unanswered := 0
         self.answered_at := self.seen
+        if self.pair != none {
+            self._hand(0)
+            for all in [self.all, self.proofs] { for k in dict_keys(all) { self._hand(int(k)) } }
+        }
         self._watch()
         self._soon(AT_HOME)
         return self.on.up()
@@ -420,10 +552,11 @@ class Station {
     proc _watch() {
         self.watching := self.at(1000, proc() {
             alloc now := jobs.now()
-            # Cards and access points can disagree about 802.11n, and then everything looks well
-            # and nothing gets through. We join once more, and do without it here.
+            self._doubts(now)
+            # Cards and access points can disagree about 802.11n and 802.11ac, and then everything
+            # looks well and nothing gets through. We join once more, and do with less here.
             if self.fast != none and self.unanswered >= UNANSWERED[0] and now - self.answered_at > UNANSWERED[1] {
-                self.slow[bytes.to_hex(self.net.address)] := true
+                self.slow[bytes.to_hex(self.net.address)] := self.fast.high == 0 ? 2 : 1
                 return self._fail("the access point does not answer", "away")
             }
             if self.scan == none and (now - self.seen > SILENT or now - self.said_at > IDLE) {
@@ -436,6 +569,7 @@ class Station {
         })
         return none
     }
+    proc _card_locks() { return has_key(self.card, "0") and self.card["0"].sure and not self.card["0"].gone }
     proc _null(sleeps, then) {
         return self._plain(frames.null(self.radio.address, self.net.address, sleeps), proc(there) {
             if there { self.seen := jobs.now() }
@@ -448,11 +582,11 @@ class Station {
     proc leave() {
         self.wish += 1
         if self.state == "off" { return none }
-        alloc bye := {frame: self._locked(frames.gone(self.radio.address, self.net.address, 3)), rate: self.pace.lowest, channel: self.net.channel}
+        alloc bye := {key: self._managing(), frame: self._number(frames.gone(self.radio.address, self.net.address, 3), 16), rate: self.pace.lowest, channel: self.net.channel}
         # The access point only hears it on its own channel. In the middle of a look that is
         # where we go next. A radio that looks by itself comes back when it is told to.
         if self.scan != none and self.radio.looks { self.radio.enough() }
-        if self.scan != none and not self.radio.looks { self.scan.bye := bye } else { self.radio.send(bye.frame, bye.rate, none) }
+        if self.scan != none and not self.radio.looks { self.scan.bye := bye } else { self._send_with(bye.key, bye.frame, bye.rate, none) }
         self._end()
         self._soon(0)
         return none
@@ -462,7 +596,7 @@ class Station {
         alloc bye := self.scan.bye
         self.scan.bye := none
         return self._tune(bye.channel, proc() {
-            self.radio.send(bye.frame, bye.rate, none)
+            self._send_with(bye.key, bye.frame, bye.rate, none)
             return self.looks.at(PARTING, then)
         })
     }
@@ -483,6 +617,9 @@ class Station {
         self.before := none
         self.all := {}
         self.proofs := {}
+        self.card := {}                 # the radio forgets them with the network
+        self.proven := false
+        self.doubt := false
         self.shake := none
         self.last := {}
         self.fast := none
@@ -531,11 +668,8 @@ class Station {
     proc _plain(f, then) { return self.radio.send(self._number(f, 16), self.net == none or self.pace == none ? 0 : self.pace.lowest, then) }
 
     # A frame about the connection: locked, where both sides do that.
-    proc _manage(f) { return self.radio.send(self._locked(f), self.pace.lowest, none) }
-    proc _locked(f) {
-        self._number(f, 16)
-        return self.pair != none and self.way != none and self.way.protect ? ccmp.lock(self.pair, f) : f
-    }
+    proc _manage(f) { return self._send_with(self._managing(), self._number(f, 16), self.pace.lowest, none) }
+    proc _managing() { return self.way != none and self.way.protect ? self.pair : none }
 
     # An Ethernet frame of the computer. Returns whether it is on its way.
     proc send(e) {
@@ -546,16 +680,13 @@ class Station {
     proc _data(us, ap, to, e, key) {
         alloc sort := self.net.wmm ? _sort(e) : -1
         alloc f := self._number(frames.from_ethernet(e, us, ap, sort), sort < 0 ? 16 : sort)
-        if key != none { f := ccmp.lock(key, f) }
         self.said_at := jobs.now()
         self.stats.sent += 1
+        if length(to) > 0 and sort < 1 { self.unanswered += 1 }
         # Only ordinary traffic goes the fast way.
-        if self.fast != none and length(to) > 0 and sort == 0 {
-            self.unanswered += 1
-            return self.radio.send(f, none, none)
-        }
+        if self.fast != none and length(to) > 0 and sort == 0 { return self._send_with(key, f, none, none) }
         alloc rate := length(to) == 0 ? self.pace.lowest : self.pace.rate(length(f))
-        return self.radio.send(f, rate, proc(there) {
+        return self._send_with(key, f, rate, proc(there) {
             if length(to) > 0 { return self.pace.went(rate, there) }
             self._tell(there ? "arrived" : "lost")
             if there { self.arrived += 1 }
@@ -565,19 +696,21 @@ class Station {
 
     # --- hearing --------------------------------------------------------------------
 
-    proc heard(f, channel, strength) {
+    # `opened`: 0, or the radio has opened a frame that was locked, with a key that it has from us.
+    # Then it is 1, or which one it was of several in one frame.
+    proc heard(f, channel, strength, opened := 0) {
         alloc head := frames.header(f)
         if head == 0 { return none }
         alloc us := self.radio.address
         alloc ours := f[4:10] == us
         if not ours and f[4] & 1 == 0 { return none }
         if f[10:16] == us { return none }
-        if f[0] & 0x0C == 8 { return self._on_data(f, head, ours) }
+        if f[0] & 0x0C == 8 { return self._on_data(f, head, ours, opened) }
         if f[0] == frames.BEACON or f[0] == frames.PROBE_ANSWER { return self._on_network(f, channel, strength) }
         if self.net == none or f[10:16] != self.net.address { return none }
         if f[1] & frames.PROTECTED != 0 {
             if self.pair == none or self.way == none or not self.way.protect { return none }
-            f := ccmp.open(self.pair, f, 16)
+            f := opened > 0 ? self._look_up(f, head, 0, 16, opened) : ccmp.open(self.pair, f, 16)
             if f == none {
                 self.stats.bad += 1
                 return none
@@ -586,6 +719,9 @@ class Station {
         }
         return self._on_manage(f, false, ours)
     }
+
+    # We ask the radio for its channels each time.
+    proc allowed() { return none }
 
     proc _on_network(f, channel, strength) {
         alloc n := frames.network(f, channel, strength)
@@ -600,7 +736,11 @@ class Station {
             if n.hidden == true and length(old.name) > 0 { n.name := old.name }
             if n.hidden == none { n.hidden := old.hidden }
             n.strength := now - old.at < 2000 ? (old.strength * 3 + strength) // 4 : strength
-        } elif length(dict_keys(self.nets)) >= KEPT { return none }
+            n["times"] := old.times + 1
+        } else {
+            n["times"] := 1
+            if length(self.nets) >= KEPT and not self._make_room() { return none }
+        }
         n["kind"] := security.kind(n)
         n["fault"] := security.fault(n)
         self.nets[key] := n
@@ -615,13 +755,28 @@ class Station {
         return none
     }
 
-    # The access point uses two channels now, or only one, or others have to be told more. Not
-    # more than once in a second, because anybody can say that in its name.
+    # Somebody makes up networks, a new one in each frame, and there is no place for a real one. That one
+    # is heard again. So one goes that was heard only once, the oldest of them, if there is any.
+    proc _make_room() {
+        alloc [oldest, at] := [none, 0]
+        for k, n in self.nets { if n.times == 1 and (oldest == none or n.at < at) { [oldest, at] := [k, n.at] } }
+        if oldest == none { return false }
+        dict_delete(self.nets, oldest)
+        self.forgot := true
+        return true
+    }
+
+    # The access point uses more channels now, or fewer, or others have to be told more. Not more
+    # than once in a second, because anybody can say that in its name. Whether it does 802.11ac at
+    # all was agreed when we joined.
     proc _changes(n, now) {
-        alloc new := frames.fast(n.ht, n.ht_now, true, self.able, self.net.channel)
-        if new == none or new.side == self.fast.side and new.guard == self.fast.guard or now - self.fast_at < 1000 { return none }
+        alloc new := frames.fast(n, true, self.able, self.net.channel)
+        if new == none or now - self.fast_at < 1000 { return none }
+        alloc four := new.four and self.fast.high != 0
+        if new.side == self.fast.side and four == self.fast.four and new.guard == self.fast.guard { return none }
         self.fast_at := now
         self.fast.side := new.side
+        self.fast.four := four
         self.fast.guard := new.guard
         return self.radio.changed(self.fast)
     }
@@ -638,9 +793,10 @@ class Station {
             # knows of it. We look for it there and join again.
             if (e[1] < 15) != (self.net.channel < 15) { return self._fail("the access point does not answer", "away") }
             self.net.channel := e[1]
-            # It says there which channel belongs to it as well.
+            # It says there which channels belong to it as well.
             if self.fast != none {
                 self.fast.side := 0
+                self.fast.four := false
                 self.fast_at := 0
             }
             if self.scan != none {
@@ -721,7 +877,7 @@ class Station {
         if self.fast == none or sort > 7 or how & 2 == 0 { return answer(37) }
         self._end_heap(sort)
         # Put into its place now: frames may come before the answer of the radio.
-        alloc h := heaps.Heap(first, size, proc(f) { return self._open_up(f, frames.header(f), true) })
+        alloc h := heaps.Heap(first, size, proc(x) { return self._open_up(x[0], frames.header(x[0]), true, x[1]) })
         self.heaps[sort] := h
         return self.radio.heap(sort, first, size, proc(does) {
             if h.over { return none }
@@ -747,8 +903,8 @@ class Station {
         return h == none ? none : h.skip(first)
     }
     # When something is missing we do not wait for it for ever.
-    proc _in_order(h, f) {
-        if not h.put(frames.number(f), f) { self.stats.twice += 1 }
+    proc _in_order(h, f, opened) {
+        if not h.put(frames.number(f), [f, opened]) { self.stats.twice += 1 }
         return self._wait_for(h)
     }
     proc _wait_for(h) {
@@ -762,13 +918,13 @@ class Station {
         return none
     }
 
-    proc _on_data(f, head, ours) {
+    proc _on_data(f, head, ours, opened) {
         if self.net == none or f[1] & 3 != frames.FROM_AP or f[10:16] != self.net.address { return none }
         if self.state != "keys" and self.state != "up" { return none }
         self.seen := jobs.now()
         if f[0] & 0x40 != 0 { return none }                 # nothing in it
         alloc sort := frames.traffic(f)
-        if ours and f[0] & 0x80 != 0 and self.heaps[sort] != none { return self._in_order(self.heaps[sort], f) }
+        if ours and f[0] & 0x80 != 0 and self.heaps[sort] != none { return self._in_order(self.heaps[sort], f, opened) }
         # The same frame again, because the access point has not heard that we have it.
         alloc mark := f[22] | (f[23] << 8)
         alloc key := ours ? f"{f[0] & 0x80 != 0 ? sort : 16}" : "all"
@@ -777,16 +933,16 @@ class Station {
             return none
         }
         self.last[key] := mark
-        return self._open_up(f, head, ours)
+        return self._open_up(f, head, ours, opened)
     }
-    proc _open_up(f, head, ours) {
+    proc _open_up(f, head, ours, opened) {
         alloc sort := frames.traffic(f)
         # Access points do not send frames in pieces unless somebody has told them to. And what
         # belongs together cannot be told for certain (CVE-2020-24587).
         if frames.piece(f) != 0 or f[1] & frames.MORE != 0 { return self._bad() }
         alloc locked := f[1] & frames.PROTECTED != 0
         if locked {
-            f := self._open(f, head, ours, sort)
+            f := self._open(f, head, ours, sort, opened)
             if f == none { return self._bad() }
         }
         for e in frames.to_ethernet(f, head) {
@@ -806,10 +962,7 @@ class Station {
             # send us something in the name of the access point.
             if not ours and e[0] & 1 == 0 { continue }
             self.stats.got += 1
-            if ours {
-                self.unanswered := 0
-                self.answered_at := self.seen
-            }
+            if ours { self._answered() }
             self.on.ethernet(e)
         }
         return none
@@ -818,8 +971,16 @@ class Station {
         self.stats.bad += 1
         return none
     }
-    proc _open(f, head, ours, sort) {
+    # What the card has opened, without the number, if that is not an old one.
+    proc _look_up(f, head, which, sort, opened) {
+        if not has_key(self.card, f"{which}") { return none }
+        alloc k := self.card[f"{which}"].key
+        if which == 0 { self.opened_with := k }
+        return ccmp.opened(k, f, sort, opened)
+    }
+    proc _open(f, head, ours, sort, opened) {
         if self.way == none { return none }
+        if opened > 0 { return length(f) < head + 8 ? none : self._look_up(f, head, ours ? 0 : f[head + 3] >> 6, ours ? sort : 0, opened) }
         if ours {
             if self.pair == none { return none }
             self.opened_with := self.pair

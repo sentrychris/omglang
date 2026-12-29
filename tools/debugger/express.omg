@@ -52,30 +52,34 @@ proc is_far(x): Bool { return type_of(x) == 6 and x is Far }
 proc is_own(x): Bool { return type_of(x) == 6 and (x is Far or x is Module or x is Code) }
 
 # All of a list or a dict here, so that something can be done with it.
-proc near(s, x) {
-    alloc left := [MOST]
-    return near_in(s, x, left, 0)
-}
-proc near_in(s, x, left: List, depth: Int) {
-    if type_of(x) == 5 { return is_plain_list(x) ? x : [near_in(s, y, left, depth + 1) for y in x] }
+proc near(s, x) { return near_in(s, x, [MOST], 0, false) }
+# The same, to be compared: objects of two classes are never equal, whatever is in them.
+proc to_compare(s, x) { return near_in(s, x, [MOST], 0, true) }
+alloc CLASS := "\x00class"                # no program has a key with this name
+proc near_in(s, x, left: List, depth: Int, with_class: Bool) {
+    if type_of(x) == 5 { return is_plain_list(x) ? x : [near_in(s, y, left, depth + 1, with_class) for y in x] }
     if type_of(x) == 6 and not is_own(x) {
         alloc out := {}
-        for k, y in x { out[k] := near_in(s, y, left, depth + 1) }
+        for k, v in x { out[k] := near_in(s, v, left, depth + 1, with_class) }
         return out
     }
     if not is_far(x) { return x }
     alloc r := s.reading
     if r.is_here { return x.value[0] }
     alloc tag := x.value[1]
-    if tag == values.CLOSURE { return x }
+    if tag == values.CLOSURE { return with_class ? [CLASS, x.value] : x }
     alloc n := r.many(x.value)
     left[0] := left[0] - n
     if left[0] < 0 or depth > 50 { wrong(f"there is too much in it: more than {MOST} values") }
     alloc parts := r.parts(x.value, 0, n)
     if tag == values.BYTES { return to_bytes([p.value[0] for p in parts]) }
-    if tag == values.LIST { return [p.value[1] == values.UNSET ? none : near_in(s, fetched(s, p.value, p.place), left, depth + 1) for p in parts] }
+    if tag == values.LIST { return [p.value[1] == values.UNSET ? none : near_in(s, fetched(s, p.value, p.place), left, depth + 1, with_class) for p in parts] }
     alloc out := {}
-    for p in parts { out[p.name] := near_in(s, fetched(s, p.value, p.place), left, depth + 1) }
+    for p in parts { out[p.name] := near_in(s, fetched(s, p.value, p.place), left, depth + 1, with_class) }
+    if with_class {
+        alloc cls := r.class_value(x.value)
+        if cls != none { out[CLASS] := cls[0] }
+    }
     return out
 }
 proc is_plain_list(x): Bool {
@@ -154,6 +158,7 @@ class Place {
             alloc found := none
             for [n, value, place] in s.locals(self.frame) { if n == name and (found == none or value[1] != values.UNSET) { found := [value, place] } }
             if found != none { return found }
+            if s.is_around(self.frame.routine, name) { wrong(f"{name} of the proc around this one is not kept for it: nothing in it uses {name}") }
         }
         for file in self.files() { for [n, value, place] in s.globals(file) { if n == name { return [value, place] } } }
         return none
@@ -194,8 +199,7 @@ class Place {
         }
         if what == "ternary" { return self.value(self.is_true(self.value(node[3])) ? node[4] : node[5]) }
         if what == "coalesce" {
-            alloc x := none
-            try { x := self.value(node[3]) } except _: KeyError { }
+            alloc x := self.perhaps(node[3])
             return x == none ? self.value(node[4]) : x
         }
         if what == "list" {
@@ -243,6 +247,20 @@ class Place {
         wrong("a debugger cannot work out this kind of expression")
     }
 
+    # What is left of `??`: none also when the last step finds nothing.
+    proc perhaps(node: List) {
+        if node[0] == "dot" {
+            alloc x := self.value(node[3])
+            try { return self.member(x, node[4][3]) } except _: KeyError { return none }
+        }
+        if node[0] == "index" {
+            alloc x := self.value(node[3])
+            alloc i := self.value(node[4])
+            try { return self.item(x, i) } except _: KeyError | IndexError { return none }
+        }
+        return self.value(node)
+    }
+
     proc is_true(x): Bool {
         if is_far(x) and x.value[1] != values.CLOSURE { return self.s.reading.many(x.value) > 0 or self.s.reading.class_of(x.value) != "" }
         return is_own(x) or (x ? true : false)
@@ -286,23 +304,16 @@ class Place {
     }
 
     proc both(op: String, a: List, b: List) {
-        if op == "and" {
-            alloc x := self.value(a)
-            return self.is_true(x) ? self.value(b) : x
-        }
-        if op == "or" {
-            alloc x := self.value(a)
-            return self.is_true(x) ? x : self.value(b)
-        }
+        if op == "and" { return self.is_true(self.value(a)) and self.is_true(self.value(b)) }
+        if op == "or" { return self.is_true(self.value(a)) or self.is_true(self.value(b)) }
         alloc x := self.value(a)
         alloc y := self.value(b)
         if op == "is" or op == "is_not" { return self.is_a(x, y) == (op == "is") }
         if op == "in" or op == "not_in" { return self.has(y, x) == (op == "in") }
         if (op == "eq" or op == "ne") and is_far(x) and is_far(y) and self.s.reading.same(x.value, y.value) { return op == "eq" }
+        if op == "eq" or op == "ne" { return (to_compare(self.s, x) == to_compare(self.s, y)) == (op == "eq") }
         x := near(self.s, x)
         y := near(self.s, y)
-        if op == "eq" { return x == y }
-        if op == "ne" { return x != y }
         if op == "lt" { return x < y }
         if op == "le" { return x <= y }
         if op == "gt" { return x > y }
@@ -335,7 +346,7 @@ class Place {
     }
     proc has(xs, x): Bool {
         if is_far(xs) and xs.value[1] == values.DICT { return type_of(x) == 4 and self.s.reading.under(xs.value, x) != none }
-        return near(self.s, x) in near(self.s, xs)
+        return to_compare(self.s, x) in to_compare(self.s, xs)
     }
 
     proc member(x, name: String) {

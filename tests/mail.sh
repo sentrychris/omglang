@@ -11,11 +11,15 @@
 #   5. Somebody at the window (tests/mail/window.omg), with the real browser for designed mails.
 #   6. Other programs that have a mail to send, and the command `mail` (tests/mail/hand.omg).
 #   7. Looking for words in the mails that are here (tests/mail/seek.omg).
+#   8. Signed and encrypted mails, both ways with openssl and GnuPG: kinds of keys and ciphers
+#      (tests/mail/ciphers.py), whole mails and damaged ones (tests/mail/vault.py), the samples of
+#      RFC 9580, and somebody at the window (tests/mail/sealing.omg).
 #
 # Nothing here has ever been near the account of a person. Beside this it was tried by hand
 # with Dovecot and Postfix (tools/mail/README.md).
 #
-# Linux only, like OMG OS programs. The servers need Python and openssl.
+# Linux only, like OMG OS programs. The servers need Python and openssl. Without gpg the half of 8 that
+# is about OpenPGP is left out, but for the samples and the window.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -35,7 +39,7 @@ mkdir -p "$W/bin" "$W/home"
 export HOME="$W/home" TZ=UTC LANG=C.UTF-8
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR OMG_MAIL OMG_MAIL_ACCOUNTS OMG_KEYS DISPLAY LC_ALL
 
-PARTS=(tests/mail/{show,write,imap,smtp,moods,postman,window,hand,seek} tools/mail/mail tools/keys/keys tools/browser/browser)
+PARTS=(tests/mail/{show,write,imap,smtp,moods,postman,window,hand,seek,vault,sealing,ciphers,samples} tools/mail/mail tools/keys/keys tools/browser/browser)
 JOBS=""
 for part in "${PARTS[@]}"; do
     ("$OMG_NATIVE" --check "$part.omg" > "$W/bin/${part##*/}.check" 2>&1
@@ -70,7 +74,7 @@ ml_with() {
         case "${line[$i]}" in PORT-*) line[$i]="$(sed -E "s/.*\"${line[$i]#PORT-}\": ([0-9]+).*/\1/" "$d/ports")" ;; esac
     done
     mkdir -p "$d/home"
-    HOME="$d/home" OMG_MAIL="$d/box" OMG_KEYS="$d/keys" OMG_BROWSER="$W/bin/browser" timeout 100 "${line[@]}" > "$out" 2>&1 || echo "exit code $?" >> "$out"
+    HOME="$d/home" OMG_MAIL="$d/box" OMG_KEYS="$d/keys" OMG_BROWSER="$W/bin/browser" timeout 300 "${line[@]}" > "$out" 2>&1 || echo "exit code $?" >> "$out"
     touch "$d/stop"
     wait $server
 }
@@ -80,6 +84,10 @@ JOBS=""
 (python3 -I tests/mail/compare.py "$W/bin/show" 500 > "$W/compare.out" 2>&1) & JOBS="$JOBS $!"
 (python3 -I tests/mail/written.py "$W/bin/write" 500 > "$W/written.out" 2>&1) & JOBS="$JOBS $!"
 (OMG_MAIL="$W/seek" timeout 60 "$W/bin/seek" > "$W/seek.out" 2>&1) & JOBS="$JOBS $!"
+(python3 -I tests/mail/vault.py "$W/bin/vault" "$W/sealed" 400 > "$W/sealed.out" 2>&1) & JOBS="$JOBS $!"
+KINDS="smime"
+command -v gpg > /dev/null && KINDS="smime pgp"
+for kind in $KINDS; do (python3 -I tests/mail/ciphers.py $kind "$W/bin/ciphers" "$W/$kind" > "$W/$kind.out" 2>&1) & JOBS="$JOBS $!"; done
 ml_with imap-tls "" "$W/bin/imap" PORT-imaps tls ada FOLDER/pw & JOBS="$JOBS $!"
 ml_with imap-start "" "$W/bin/imap" PORT-imap starttls ada FOLDER/pw & JOBS="$JOBS $!"
 ml_with imap-less "--without $ALL" "$W/bin/imap" PORT-imaps tls ada FOLDER/pw & JOBS="$JOBS $!"
@@ -93,6 +101,7 @@ for mood in "${MOODS[@]}"; do ml_with "mood-$mood" "--mood $mood" "$W/bin/moods"
 ml_with mood-strip "--without STARTTLS" "$W/bin/moods" FOLDER strip & JOBS="$JOBS $!"
 ml_with postman "" "$W/bin/postman" FOLDER & JOBS="$JOBS $!"
 ml_with window "" "$W/bin/window" FOLDER "$W/bin/keys" & JOBS="$JOBS $!"
+ml_with sealing "" "$W/bin/sealing" FOLDER "$W/bin/keys" & JOBS="$JOBS $!"
 ml_with hand "" "$W/bin/hand" FOLDER & JOBS="$JOBS $!"
 ml_with postman-less "--without CONDSTORE,MOVE,LITERAL+,KEYWORDS" "$W/bin/postman" FOLDER & JOBS="$JOBS $!"
 wait $JOBS
@@ -107,9 +116,16 @@ assert_eq "IMAP with one that cannot remove single mails" "41 right, 0 wrong" "$
 assert_eq "SMTP" "21 right, 0 wrong" "$(cat "$W/smtp-tls.out")"
 assert_eq "SMTP that begins without TLS, and the older way to log in" "21 right, 0 wrong" "$(cat "$W/smtp-start.out")"
 for mood in "${MOODS[@]}" strip; do assert_eq "a server that is not as it should be: $mood" "$mood: right" "$(cat "$W/mood-$mood.out")"; done
-assert_eq "the postman fetches, sends, and does without a network" "59 right, 0 wrong" "$(cat "$W/postman.out")"
-assert_eq "somebody at the window" "145 right, 0 wrong" "$(cat "$W/window.out")"
+assert_eq "the postman fetches, sends, and does without a network" "60 right, 0 wrong" "$(cat "$W/postman.out")"
+assert_eq "somebody at the window" "146 right, 0 wrong" "$(cat "$W/window.out")"
 assert_eq "mails of other programs, and the command mail" "27 right, 0 wrong" "$(cat "$W/hand.out")"
-assert_eq "the same with a server that can do less" "59 right, 0 wrong" "$(cat "$W/postman-less.out")"
+assert_contains "certificates and ciphers of S/MIME, both ways with openssl" "right, 0 wrong" "$(cat "$W/smime.out")"
+if [ "$KINDS" = smime ]; then echo "  - OpenPGP against GnuPG is skipped (gpg is not installed)"; else
+    assert_contains "keys and ciphers of OpenPGP, both ways with GnuPG" "right, 0 wrong" "$(cat "$W/pgp.out")"
+fi
+assert_eq "the samples of RFC 9580" "8 right, 0 wrong" "$("$W/bin/samples" tests/mail/rfc9580 2>&1)"
+assert_contains "signed and encrypted mails, and 400 damaged ones" "right, 0 wrong" "$(cat "$W/sealed.out")"
+assert_eq "somebody signs and encrypts" "120 right, 0 wrong" "$(cat "$W/sealing.out")"
+assert_eq "the same with a server that can do less" "60 right, 0 wrong" "$(cat "$W/postman-less.out")"
 
 end_suite

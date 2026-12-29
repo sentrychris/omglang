@@ -48,6 +48,7 @@ lg_build() {
 }
 assert_eq "all programs build" "" "$(
     lg_build users_test tests/login/users_test.omg &
+    lg_build ours_test tests/login/ours_test.omg &
     lg_build asker tests/login/asker.omg &
     lg_build power tests/login/power.omg &
     lg_build typist tests/login/typist.omg &
@@ -64,6 +65,13 @@ assert_eq "all programs build" "" "$(
     lg_build settings tools/apps/settings/settings.omg &
     lg_build echo tests/desktop/echo.omg &
     wait)"
+
+mkdir "$LG/ours"
+assert_eq "a directory for everybody belongs to root, whoever was there first" "when nothing is there: dir 1777
+when it is there: dir 1777, 0 put away
+a link: dir 1777, 1 put away, what it leads to is still dir 755
+a file: dir 1777, 2 put away
+a directory of somebody else: dir 1777 with 0 files, 3 put away" "$("$LG/bin/ours_test" "$LG/ours" 2>&1)"
 
 # lg_same <file> <what>
 lg_same() {
@@ -237,9 +245,9 @@ lg_same crypt "passwords are kept as Linux keeps them"
 lg_same files "people and groups are added, changed and removed"
 assert_eq "nobody else can read the passwords" "600 644 644" \
     "$(cd "$LG/files/etc" && stat -c %a shadow passwd group | tr '\n' ' ' | sed 's/ $//')"
-assert_eq "and the files of Windows and Linux on the computer's own disks" \
-    '[{name: nvme0n1p3, system: Windows, encrypted: false, size: 536870912000}, {name: nvme0n1p4, system: backup, encrypted: false, size: 21474836480}, {name: sdb, system: Linux, encrypted: false, size: 1073741824000}, {name: sde, system: Windows, encrypted: true, size: 1073741824000}, {name: sdf, system: Linux, encrypted: true, size: 1073741824000}, {name: sdg, system: Linux, encrypted: false, size: 1073741824000}, {name: sdh, system: fedora, encrypted: false, size: 1073741824000}, {name: sdi, system: rocky, encrypted: false, size: 1073741824000}]
-8 of them closed again' "$("$LG/bin/users_test" disks 2>&1)"
+assert_eq "and the files of Windows, Linux and Macs on the computer's own disks" \
+    '[{name: nvme0n1p3, system: Windows, encrypted: false, size: 536870912000}, {name: nvme0n1p4, system: backup, encrypted: false, size: 21474836480}, {name: sdb, system: Linux, encrypted: false, size: 1073741824000}, {name: sde, system: Windows, encrypted: true, size: 1073741824000}, {name: sdf, system: Linux, encrypted: true, size: 1073741824000}, {name: sdg, system: Linux, encrypted: false, size: 1073741824000}, {name: sdh, system: fedora, encrypted: false, size: 1073741824000}, {name: sdi, system: rocky, encrypted: false, size: 1073741824000}, {name: sdj, system: macOS, encrypted: false, size: 1073741824000}, {name: sdk, system: macOS, encrypted: false, size: 1073741824000}, {name: sdl, system: macOS, encrypted: false, size: 1073741824000}]
+11 of them closed again' "$("$LG/bin/users_test" disks 2>&1)"
 assert_eq "it finds the sticks that are plugged in" '[/media/MY STICK, /media/back\slash, /media/LARGE]' "$("$LG/bin/users_test" sticks 2>&1)"
 lg_same service "the service does what it may do, and nothing else"
 assert_eq "what had their passwords is gone when they are" "0" "$(sort -u "$LG/service/dead")"

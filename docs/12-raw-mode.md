@@ -15,6 +15,7 @@ machine code for x86-64 or [64-bit ARM](#on-64-bit-arm), or
 `omg --build --raw` turns a raw-mode file into a Linux executable with
 nothing in it but what the program reaches:
 
+<!-- omg: not on a page -->
 ```omg
 ;;;omg
 alloc STR_BYTES := 16       # where a string keeps its length in bytes
@@ -156,7 +157,7 @@ start and the interrupts that are written in assembler. Call
   `__fadd` and the rest.
 - The name of a proc, used as a value, is its address.
 - `for i in a..b` works. Lists, dicts, builtins, closures, `emit`,
-  `try`, `raise` and `import` do not exist here and are refused when the
+  `try`, `defer`, `raise` and `import` do not exist here and are refused when the
   program is built. `.field` and `[i]` work on an address with a
   [layout](#layouts). A program in several files is joined into one
   before it is compiled, as `build_os.omg` does.
@@ -185,6 +186,7 @@ one jump.
 A layout says what is where in a piece of memory, so that a program can
 write `t.state` and not `__peek32(t + TASK_STATE)`:
 
+<!-- omg: not on a page -->
 ```omg
 ;;;omg
 alloc NAME_MAX := 24

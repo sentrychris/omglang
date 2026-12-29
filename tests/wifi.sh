@@ -16,7 +16,7 @@ mkdir -p "$WF_W"
 
 section "Wi-Fi: ciphers and keys"
 
-for wf_p in vectors networks apart intel limits serving point; do
+for wf_p in vectors networks strangers apart intel limits serving point; do
     build_for_test "tests/wifi/$wf_p.omg" "$WF_W/$wf_p" > "$WF_W/$wf_p.log" 2>&1 || fail "$wf_p.omg builds" "$(tail -n 5 "$WF_W/$wf_p.log")"
 done
 build_for_test tools/wifi/wifi.omg "$WF_W/omg-wifi" > "$WF_W/omg-wifi.log" 2>&1 || fail "omg-wifi builds" "$(tail -n 5 "$WF_W/omg-wifi.log")"
@@ -35,8 +35,27 @@ assert_eq "that for the MT7601U is as its maker gave it away" \
     "4511b1d840e22aea2bf5fdca419c91c0d94cbfb291b9ac4f8be6d9100d1a7046" "$(wf_sum tools/wifi/firmware/mt7601u.bin)"
 assert_eq "and so is its licence" \
     "8568352b57f3574f9d5b2753cdb7c6e5eb2b79e82fbb9c9ba6566947467ef508" "$(wf_sum tools/wifi/firmware/mt7601u-LICENSE.txt)"
-WF_INTEL=tools/wifi/firmware/iwlwifi-QuZ-a0-jf-b0-77.ucode
-assert_eq "that for Intel's cards too" "6b9013d1c9987042ad6a62e28a8e142c8a1f0348d783176a290be549d8902262" "$(wf_sum "$WF_INTEL")"
+WF_INTEL=tools/wifi/firmware
+while read -r wf_is wf_kind; do
+    assert_eq "that for Intel's cards, $wf_kind, too" "$wf_is" "$(wf_sum "tools/wifi/firmware/iwlwifi-$wf_kind")"
+done << 'END'
+6b9013d1c9987042ad6a62e28a8e142c8a1f0348d783176a290be549d8902262 QuZ-a0-jf-b0-77.ucode
+8f1b9bb98739a402d8414b7855b2c42256550ede329d06947d0f431f538dde77 QuZ-a0-hr-b0-77.ucode
+c7fb1927e212139f866caeea7994b6ca201c28f70164b37add9072a0ba1be131 Qu-b0-jf-b0-77.ucode
+5e53c77a19f0cfabe039541bad814f90f47a6fec75ca6e3274610167c25897de Qu-b0-hr-b0-77.ucode
+e4a8cd2e56a522187ee151c1ced152a5e705fd9a138423ad202ff75ba4062b43 Qu-c0-jf-b0-77.ucode
+71bfd1f64299dcc32a6b3ff068a3b7c189f56a78d9d90add4b79cd463506700e Qu-c0-hr-b0-77.ucode
+19db22bb74427b2be3490ea3dcd19f1a4f1821233c9bfdec822be5a10cf8d335 cc-a0-77.ucode
+c86038dcddaeb00451df4629728aee23d3050f5a8bf0b8f6f185a841210ed1fe ty-a0-gf-a0-89.ucode
+1d9aaf7c2d5bae0cf974a2297164b220473e631bee5aca3453cc2a6959743799 ty-a0-gf-a0.pnvm
+7423e128e22ee9a6b6b3167de7e1e7977a3f03313d7d928557a1ca7cc30ac019 so-a0-gf-a0-89.ucode
+7340883f82bf6151c7494b32c73aefc690817b1fd3f67c39fd54070ac8f30345 so-a0-gf-a0.pnvm
+97ecb332b21f2a40fc0b8510a1502a9d5945cca4c5151aaf6662078759fcbf76 so-a0-hr-b0-89.ucode
+ae917df64eb5b155cbefff3c147c6f8fa9a30c9ab523fa31782234337be3bad0 so-a0-jf-b0-77.ucode
+1a9534cd510417d8902c05083b9c3c4d65b1f8472e276fc4e0ed125fd3e293f1 ma-b0-gf-a0-89.ucode
+dde106c5d6f7bf2757de753d84d18be82ad09863f27483deab0e424c2b80ac99 ma-b0-gf-a0.pnvm
+9b7e3cd303b98fb7d9a9b0cc28db4ab43facc7255ec6d57a83f1b161082f8cfa ma-b0-hr-b0-89.ucode
+END
 assert_eq "with its licence" "16d5040c7cf851fc693b7542e20870935b99802533ea1bfd231c377a2305e5c5" "$(wf_sum tools/wifi/firmware/iwlwifi-LICENSE.txt)"
 
 # Each has a clock of its own, so they do not disturb each other.
@@ -45,9 +64,14 @@ assert_eq "with its licence" "16d5040c7cf851fc693b7542e20870935b99802533ea1bfd23
 # With the station as a program of its own, as in the service, it has to be the same.
 "$WF_W/networks" "$WF_W/known-apart.json" --apart > "$WF_W/networks-apart.raw" 2>&1 &
 "$WF_W/networks" "$WF_W/known-intel-apart.json" --intel "$WF_INTEL" --apart > "$WF_W/networks-intel-apart.raw" 2>&1 &
+# And with a newer card, which has two antennas.
+"$WF_W/networks" "$WF_W/known-intel-two.json" --intel "$WF_INTEL" --two --apart > "$WF_W/networks-intel-two.raw" 2>&1 &
+# Or an AX211, which starts in another way and has a newer program. It says once more than others.
+"$WF_W/networks" "$WF_W/known-intel-later.json" --intel "$WF_INTEL" --two --later --apart 2>&1 | grep -v ' s  values for its radio: 2 parts for ' > "$WF_W/networks-intel-later.raw" &
 # And with a card that sleeps between beacons, but for a tenth of a second here and there.
 "$WF_W/networks" "$WF_W/known-intel-saves.json" --intel "$WF_INTEL" --saves > "$WF_W/networks-intel-saves.raw" 2>&1 &
 "$WF_W/apart" "$WF_INTEL" > "$WF_W/apart.raw" 2>&1 &
+"$WF_W/strangers" "$WF_INTEL" > "$WF_W/strangers.raw" 2>&1 &
 "$WF_W/intel" "$WF_INTEL" > "$WF_W/intel.raw" 2>&1 &
 "$WF_W/limits" tests/wifi/limits.aml > "$WF_W/limits.raw" 2>&1 &
 wait
@@ -68,6 +92,10 @@ wf_compare() {
 section "Wi-Fi: into networks, out of them, and back"
 wf_compare networks
 
+# Access points and frames that are made for harm.
+section "Wi-Fi: strangers nearby"
+wf_compare strangers
+
 # The driver for Intel's cards, and a card that looks for networks by itself.
 section "Wi-Fi: the same with a card inside the computer"
 wf_compare networks-intel
@@ -81,6 +109,8 @@ assert_eq "and while the card sleeps between beacons" "" "$(diff <(wf_times test
 section "Wi-Fi: the same with the station as a program without rights"
 wf_compare networks networks-apart
 wf_compare networks-intel networks-intel-apart
+wf_compare networks-intel networks-intel-two
+wf_compare networks-intel networks-intel-later
 wf_compare apart
 
 if [ "$(omg_default_target)" != windows-x64 ]; then

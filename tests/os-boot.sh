@@ -296,7 +296,7 @@ assert_contains "and with full-screen programs on it" "13 files" "$osb_build"
 # raw mode and can make any system call. That mode has no import, so what they
 # share is put in front of each.
 osb_add=()
-for osb_p in uproc ulocal ulinux ulinks usignals uavx ujobs uusers ufuzz uscreen ukmsg usound uhear ucores; do
+for osb_p in uproc ulocal ulinux ulinks usignals uavx ujobs uusers ufuzz udents uscreen ukmsg usound uhear ucores; do
     { cat tests/fixtures/os/rawlib.omg
       [ $osb_p = uhear ] && sed '1d; /^# === Playing/,$d' tests/fixtures/os/usound.omg
       tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
@@ -317,7 +317,7 @@ elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
     fail "a C program builds" "${CC:-cc} -static does not work here"
 fi
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/spawn" 2>&1)
-assert_contains "and with programs that start programs on it" "$((26 + osb_c)) files" "$osb_build"
+assert_contains "and with programs that start programs on it" "$((27 + osb_c)) files" "$osb_build"
 
 # With one that makes random system calls, for the machine of osb_storm.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ustorm.omg; } > "$OSB_W/ustorm.omg"
@@ -334,13 +334,13 @@ assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps uused upids ufull useals usplice umore ulog utty; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps uused upids ufull useals usplice umore ulog utty ulend uattrs uatimes uhandles upath uopen2 urseq utmpfs; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "45 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "53 files" "$osb_build"
 
 # With one that looks after hardware, for that of osb_part_acpi, and one that leaves
 # something behind for the firmware, for osb_part_uefi.
@@ -764,6 +764,8 @@ osb_spawn() {
     osb_expect "and those for users and permissions" "uusers" '^\[TERM\] users done$'
     osb_expect "an ordinary program cannot break out by fuzzing the system calls with hostile arguments" \
         "ufuzz" '^\[TERM\] ufuzz done rounds 12$'
+    osb_expect "getdents leaves no stale bytes behind a directory entry's name" \
+        "udents" '^\[TERM\] dents ok$'
     osb_expect "a link that image.omg made leads to its file" "cat bin/by-link" '^\[TERM\] ;;;omg$'
     if [ "$osb_c" -eq 1 ]; then
         osb_expect "a C program with its C library runs" "uclib" '^\[TERM\] the end$'
@@ -1096,7 +1098,7 @@ osb_part_spawn() {
 section "OMG-OS: programs that start programs"
 osb_spawn > "$OSB_W/spawn.res"
 osb_log="$OSB_W/spawn.log"
-osb_report spawn $((23 + osb_c))
+osb_report spawn $((24 + osb_c))
 
 osb_ran=(uproc ulocal ulinux ulinks usignals uavx ujobs)
 if [ "$osb_c" -eq 1 ]; then osb_ran+=(uclib); fi
@@ -1712,11 +1714,11 @@ section "OMG-OS: USB sticks"
 # commands, and after that QEMU can keep a stick that was unplugged, and its node.
 cp "$osb_img" "$OSB_W/stick.img"
 cp "$OSB_W/other.img" "$OSB_W/other2.img"
-cp "$OSB_W/zero.img" "$OSB_W/empty6.img"
+cp "$OSB_W/zero.img" "$OSB_W/empty-stick.img"
 osb_start stick - -M q35 "${osb_audio[@]}" "${osb_full[@]}" -device qemu-xhci,id=usb \
     -blockdev "driver=raw,node-name=stick,file.driver=file,file.locking=off,file.filename=$OSB_W/stick.img" \
     -blockdev "driver=raw,node-name=again,file.driver=file,file.locking=off,file.filename=$OSB_W/stick.img" \
-    -blockdev "driver=raw,node-name=empty,file.driver=file,file.filename=$OSB_W/empty6.img" \
+    -blockdev "driver=raw,node-name=empty,file.driver=file,file.filename=$OSB_W/empty-stick.img" \
     -device usb-storage,id=st1,drive=stick,bus=usb.0,bootindex=0 \
     -drive "if=none,id=old,format=raw,snapshot=off,file=$OSB_W/other2.img" -device ide-hd,drive=old,bus=ide.0
 osb_wait '^\[OMG-OS\] Console ready'
@@ -1743,17 +1745,17 @@ osb_type "write back.txt and it can be written to"
 osb_wait '^\[TERM\] Saved' 2
 assert_eq "and new ones are saved" "0" "$?"
 osb_stop
-cmp -s "$OSB_W/other.img" "$OSB_W/other2.img" && cmp -s "$OSB_W/zero.img" "$OSB_W/empty6.img"
+cmp -s "$OSB_W/other.img" "$OSB_W/other2.img" && cmp -s "$OSB_W/zero.img" "$OSB_W/empty-stick.img"
 assert_eq "nothing was written to an empty stick or to an older system on a SATA disk" "0" "$?"
 
 # A card reader. What is saved must not end up on whatever card is in it now.
 cp "$osb_img" "$OSB_W/card.img"
-cp "$OSB_W/zero.img" "$OSB_W/empty7.img"
+cp "$OSB_W/zero.img" "$OSB_W/empty-card.img"
 osb_start card - -M q35 "${osb_full[@]}" -device qemu-xhci,id=usb -device usb-bot,id=reader,bus=usb.0 \
     -drive "if=none,id=card,format=raw,file=$OSB_W/card.img" \
     -device scsi-hd,removable=on,drive=card,bus=reader.0,scsi-id=0,lun=0
 osb_wait '^\[OMG-OS\] Console ready'
-osb_monitor "change card $OSB_W/empty7.img raw"
+osb_monitor "change card $OSB_W/empty-card.img raw"
 osb_type "write lost.txt gone"
 osb_wait '^\[TERM\] Error writing'
 assert_eq "with another card in the reader nothing is reported as saved" "0" "$?"
@@ -1766,7 +1768,7 @@ osb_wait '^\[TERM\] The files on the USB disk can be used now' && osb_type "writ
     && osb_wait '^\[TERM\] Saved'
 assert_eq "with the old card files are saved again" "0" "$?"
 osb_stop
-cmp -s "$OSB_W/zero.img" "$OSB_W/empty7.img"
+cmp -s "$OSB_W/zero.img" "$OSB_W/empty-card.img"
 assert_eq "and nothing was written to the other one" "0" "$?"
 
 osb_failing stick "USB port 1" usb-storage,drive=os,bus=usb.0,port=1 -device qemu-xhci,id=usb
@@ -2253,7 +2255,7 @@ osb_choose() {
     cp --sparse=always "$OSB_W/choose/$([ "$how" = large ] && echo large || echo disk).img" "$d/disk.img"
     for word in "$@"; do
         case "$word" in
-            [01]=*) "$OSB_W/record" new "$d/record" $(printf '%s' "${word#*=}" | tr , ' ')
+            [01]=*) "$OSB_W/choose/record" new "$d/record" $(printf '%s' "${word#*=}" | tr , ' ')
                 osb_sector "$d" "$d/record" $((16 + 16 * ${word%%=*})) ;;
             hurt?) dd if="$d/disk.img" of="$d/record" bs=512 skip=$((2064 + 16 * ${word#hurt})) count=1 status=none
                 printf '\001' | dd of="$d/record" bs=1 seek=100 conv=notrunc status=none
@@ -2302,7 +2304,7 @@ osb_choose() {
     osb_stop
     printf '%s: %s, %s\n' "$name" \
         "$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[OMG-OS\] This is system \([12]\)$/\1/p; s/^\[OMG-OS\] This is system \([12]\), on trial for \([0-9]*\) .*/\1 \2/p; s/^\[BOOT\] FATAL: there is no system.*/none/p' | head -n 1)" \
-        "$("$OSB_W/record" show "$d/disk.img")" > "$OSB_W/choose/$how-$name.res"
+        "$("$OSB_W/choose/record" show "$d/disk.img")" > "$OSB_W/choose/$how-$name.res"
     rm -rf "$d"
 }
 
@@ -2324,10 +2326,10 @@ osb_sector() {
 osb_part_choose() {
 section "OMG-OS: which of two systems is started"
 "$OMG_NATIVE" --build tools/os/install/install.omg "$OSB_W/install-tool" >/dev/null 2>&1
-"$OMG_NATIVE" --build tests/fixtures/os/record.omg "$OSB_W/record" >/dev/null 2>&1
 mkdir -p "$OSB_W/choose"
+"$OMG_NATIVE" --build tests/fixtures/os/record.omg "$OSB_W/choose/record" >/dev/null 2>&1
 "$OSB_W/install-tool" --from "$osb_img" --image "$OSB_W/choose/disk.img" --size 200M >/dev/null 2>&1
-assert_eq "a disk is made" "1 0 0 0 0" "$("$OSB_W/record" show "$OSB_W/choose/disk.img")"
+assert_eq "a disk is made" "1 0 0 0 0" "$("$OSB_W/choose/record" show "$OSB_W/choose/disk.img")"
 # The same in slot 2, and no record.
 dd if="$OSB_W/choose/disk.img" of="$OSB_W/choose/disk.img" bs=1M skip=9 seek=17 count=8 conv=notrunc status=none
 osb_sector "$OSB_W/choose" /dev/zero 16
@@ -2336,7 +2338,7 @@ if [ -n "$osb_ovmf" ]; then
     # That is always at the same place, so what changes one changes the other.
     "$OMG_NATIVE" --build tests/fixtures/os/locked.omg "$OSB_W/locked" >/dev/null 2>&1
     "$OSB_W/locked" install "$osb_img" "$OSB_W/choose/large.img" "" 4096
-    assert_eq "and one with sectors of 4096 bytes" "1 0 0 0 0" "$("$OSB_W/record" show "$OSB_W/choose/large.img")"
+    assert_eq "and one with sectors of 4096 bytes" "1 0 0 0 0" "$("$OSB_W/choose/record" show "$OSB_W/choose/large.img")"
     dd if="$OSB_W/choose/disk.img" of="$OSB_W/choose/large.img" bs=1M skip=17 seek=17 count=8 conv=notrunc status=none
 fi
 
@@ -2436,7 +2438,7 @@ osb_comes() {
 
 osb_record_is() {
     local got
-    got=$("$OSB_W/record" show "$2")
+    got=$("$OSB_W/update/record" show "$2")
     [ "$got" = "$3" ] && printf 'ok\t%s\n' "$1" || printf 'no\t%s: %s\n' "$1" "$got"
 }
 
@@ -2568,7 +2570,7 @@ osb_part_update() {
 section "OMG-OS: updates that can be undone"
 osb_d="$OSB_W/update"
 osb_updaters "$osb_d"
-"$OMG_NATIVE" --build tests/fixtures/os/record.omg "$OSB_W/record" >/dev/null 2>&1
+"$OMG_NATIVE" --build tests/fixtures/os/record.omg "$osb_d/record" >/dev/null 2>&1
 
 # A kernel that stops the processor before it can say why, and one that panics later.
 for osb_p in dead panic; do
@@ -3090,6 +3092,14 @@ osb_last() {
         umore) echo "more done" ;;
         ulog) echo "log done" ;;
         utty) echo "tty done" ;;
+        ulend*) echo "lending done" ;;
+        uattrs*) echo "attributes done" ;;
+        uatimes*) echo "times done" ;;
+        uhandles*) echo "handles done" ;;
+        upath*) echo "names done" ;;
+        uopen2*) echo "ways done" ;;
+        utmpfs*) echo "mounts done" ;;
+        urseq*) echo "pieces done" ;;
         *) echo "the end" ;;
     esac
 }
@@ -3203,7 +3213,29 @@ wait
 # Without a network, whose lines in the kernel's log come when they like.
 (osb_same log_one ulog 2 -nic none) &
 wait
-local osb_p
+(osb_same lend_one ulend 1 -cpu max) &
+(osb_same lend_four ulend 2 -M q35 -smp 4) &
+(osb_same lend_storm "ulend storm 1 60" 4 -cpu max -smp 2) &
+(osb_same attrs_one uattrs 2) &
+(osb_same attrs_shm "uattrs /dev/shm" 2 -cpu max -smp 2) &
+(osb_same atimes_one uatimes 2 -cpu max) &
+(osb_same atimes_shm "uatimes /dev/shm" 2 -smp 2) &
+wait
+# Each in a directory that it makes, on the disk and in memory.
+(osb_same handles_disk "uhandles /d" 2) &
+(osb_same handles_shm "uhandles /dev/shm" 2 -smp 2) &
+(osb_same path_disk "upath /d" 2 -cpu max -smp 2) &
+(osb_same path_shm "upath /dev/shm" 2) &
+wait
+(osb_same open2_disk "uopen2 /d" 2 -cpu max) &
+(osb_same open2_shm "uopen2 /dev/shm" 2 -smp 2) &
+(osb_same tmpfs_one "utmpfs /d" 2 -smp 2) &
+(osb_same tmpfs_others "utmpfs /d /bin/upath" 1) &
+wait
+(osb_same rseq_one urseq 1) &
+(osb_same rseq_four urseq 3 -M q35 -cpu max -smp 4) &
+wait
+local osb_p osb_n
 for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync ucopy uareas utrace useccomp uipc uowntime uused ufull useals usplice umore utty; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
 done
@@ -3218,6 +3250,35 @@ cp tests/fixtures/os/udumps.expected "$OSB_W/udumps.linux"
 osb_as_linux udumps dumps_one:2 dumps_four:3
 cp tests/fixtures/os/upids.expected "$OSB_W/upids.linux"
 osb_as_linux upids pids_one:2
+cp tests/fixtures/os/ulend.expected "$OSB_W/ulend.linux"
+osb_as_linux ulend lend_one:1 lend_four:2
+osb_log="$OSB_W/lend_storm.log"
+assert_eq "programs that are killed while they have locks that lend, or wait for one, 4 times" \
+    "4 mistakes = 0" "$(osb_shown "ulend storm 1 60" | grep -v "^lending done" | sort | uniq -c | sed 's/^ *//')"
+assert_eq "no fault was the kernel's: lend_storm" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$osb_log")"
+cp tests/fixtures/os/uattrs.expected "$OSB_W/uattrs.linux"
+osb_as_linux uattrs attrs_one:2
+cp tests/fixtures/os/uatimes.expected "$OSB_W/uatimes.linux"
+osb_as_linux uatimes atimes_one:2
+for osb_p in attrs atimes; do
+    osb_log="$OSB_W/${osb_p}_shm.log"
+    assert_eq "$osb_p of files in memory, 2 times" "$(cat "tests/fixtures/os/u$osb_p.expected"{,})" "$(osb_shown "u$osb_p /dev/shm")"
+    assert_eq "no fault was the kernel's: ${osb_p}_shm" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$osb_log")"
+done
+for osb_p in handles path open2; do
+    for osb_n in disk:/d shm:/dev/shm; do
+        osb_log="$OSB_W/${osb_p}_${osb_n%:*}.log"
+        assert_eq "the same as on Linux: u$osb_p ${osb_n#*:}, 2 times" "$(cat "tests/fixtures/os/u$osb_p.expected"{,})" "$(osb_shown "u$osb_p ${osb_n#*:}")"
+        assert_eq "no fault was the kernel's: u$osb_p ${osb_n#*:}" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$osb_log")"
+    done
+done
+osb_log="$OSB_W/tmpfs_one.log"
+assert_eq "directories in memory as on Linux: utmpfs /d, 2 times" "$(cat tests/fixtures/os/utmpfs.expected{,})" "$(osb_shown "utmpfs /d")"
+assert_eq "no fault was the kernel's: utmpfs /d" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$osb_log")"
+osb_log="$OSB_W/tmpfs_others.log"
+assert_eq "and in such a directory all of upath" "$(cat tests/fixtures/os/upath.expected; printf 'it = 0\nout = 0\nmounts done\n')" "$(osb_shown "utmpfs /d /bin/upath")"
+cp tests/fixtures/os/urseq.expected "$OSB_W/urseq.linux"
+osb_as_linux urseq rseq_one:1 rseq_four:3
 osb_as_linux uowntime owntime_one:2 owntime_two:2
 osb_as_linux ufull full_two:2 full_four:2
 # nor this one, which uses up all of the memory.
@@ -3707,14 +3768,20 @@ section "OMG-OS: a broken kernel is caught"
 
 # The scheduler never switches tasks away on a timer tick, and ring 0
 # ignores read-only pages. The second one forgets the SSE registers of the
-# task it switches to.
+# task it switches to. They are built from a source of their own: other parts
+# build from the common one at the same time, and later.
+rm -rf "$OSB_W/wrong"
+mkdir -p "$OSB_W/wrong"
+cp "$OSB_W/build_os" "$OSB_W/wrong/build_os"
+cp -r tools/os/kernel tools/os/efi "$OSB_W/wrong/"
 sed 's/ahead <= far \* tsc_per_us/0 == 0/' \
-    tools/os/kernel/mem_sched.omg > "$OSB_W/kernel/mem_sched.omg"
+    tools/os/kernel/mem_sched.omg > "$OSB_W/wrong/kernel/mem_sched.omg"
 sed 's/ | CR0_WP//' \
-    tools/os/kernel/vmm.omg > "$OSB_W/kernel/vmm.omg"
-"$OSB_W/build_os" "$OSB_W/broken" >/dev/null 2>&1
-sed 's/^ *cpu_fxrstor(.*$//' tools/os/kernel/mem_sched.omg > "$OSB_W/kernel/mem_sched.omg"
-"$OSB_W/build_os" "$OSB_W/broken2" >/dev/null 2>&1
+    tools/os/kernel/vmm.omg > "$OSB_W/wrong/kernel/vmm.omg"
+"$OSB_W/wrong/build_os" "$OSB_W/broken" >/dev/null 2>&1
+cp tools/os/kernel/vmm.omg "$OSB_W/wrong/kernel/vmm.omg"
+sed 's/^ *cpu_fxrstor(.*$//' tools/os/kernel/mem_sched.omg > "$OSB_W/wrong/kernel/mem_sched.omg"
+"$OSB_W/wrong/build_os" "$OSB_W/broken2" >/dev/null 2>&1
 osb_start broken "$OSB_W/broken.img" -snapshot \
     -fw_cfg "name=opt/omgos/cmdline,string=selftest=full"
 osb_wait '^\[SELFTEST\] RESULT'
@@ -4259,7 +4326,9 @@ for kind in ohci uhci ehci; do
         timeout $((OSB_TIMEOUT * 4)) "$OSB_W/old-usb_card" "$OSB_W/oldcards-$kind.sock" 24000 ${cards[$kind]} recorder \
             > "$OSB_W/oldcards-$kind.txt" 2>&1 &
         osb_says "^recorder: plugged in" "$OSB_W/oldcards-$kind.txt"
+        # It has to be gone before the machine is: else it may say that nobody has set up the recorder.
         kill $!
+        wait $! 2>/dev/null
         osb_stop
     ) &
 done
@@ -4267,7 +4336,7 @@ wait
 for kind in ohci uhci ehci; do
     assert_eq "cards on ${kind^^}, and each hears every sample" \
         "$(for what in ${cards[$kind]}; do grep "^$what:" tests/fixtures/os/usb_card.expected; done)" \
-        "$(sed '/: plugged in$/d' "$OSB_W/oldcards-$kind.txt")"
+        "$(sed '/: plugged in$/d; /^recorder:/d' "$OSB_W/oldcards-$kind.txt")"
 done
 
 # Their microphones, where no sample may be missing.
@@ -4775,7 +4844,7 @@ done
 "$OMG_NATIVE" --build tests/foreign/ext4_test.omg "$osb_d/ext" >/dev/null 2>&1
 osb_add=(--add "$osb_d/mount=bin/umount")
 for osb_p in ufuse ufwrite mount omg-mount uforeign calls; do osb_add+=(--add "$osb_d/$osb_p=bin/$osb_p"); done
-for osb_p in ext4 inline ext2 crash clusters ntfs asleep btrfs xfs-crash; do
+for osb_p in ext4 inline ext2 crash clusters ntfs asleep btrfs xfs-crash apfs hfs-crash; do
     gzip -dc "tests/foreign/disks/$osb_p.img.gz" > "$osb_d/$osb_p.img"
     # Users and groups have 16 bits here. Who does not fit in there is nobody.
     sed 's/:70000 /:65534 /' "tests/foreign/disks/$osb_p.txt" > "$osb_d/$osb_p.txt"
@@ -4803,7 +4872,7 @@ osb_add+=(--add "$osb_d/key.BEK=want/key" --add tests/foreign/disks/exfat.txt=wa
 gzip -dc tests/foreign/disks/btrfs-raid5.pack.gz > "$osb_d/raid.pack"
 "$osb_d/raid" unpack "$osb_d/raid.pack" "$osb_d"
 osb_build=$("$OSB_W/build_os" --size 40 "${osb_add[@]}" "$osb_d/os" 2>&1)
-assert_contains "an image with programs for that" "29 files" "$osb_build"
+assert_contains "an image with programs for that" "31 files" "$osb_build"
 cp "$osb_d/ntfs.img" "$osb_d/changed.img"
 cp "$osb_d/ext4.img" "$osb_d/changed4.img"
 
@@ -4834,7 +4903,9 @@ osb_start foreign "$osb_d/os.img" -M q35 -smp 2 -nic none -fw_cfg "name=opt/omgo
     -drive "if=none,id=d17,format=raw,snapshot=on,file=$osb_d/1.img" -device virtio-blk-pci,drive=d17 \
     -drive "if=none,id=d18,format=raw,snapshot=on,file=$osb_d/2.img" -device virtio-blk-pci,drive=d18 \
     -drive "if=none,id=d19,format=raw,snapshot=on,file=$osb_d/3.img" -device virtio-blk-pci,drive=d19 \
-    -drive "if=none,id=d20,format=raw,snapshot=on,file=$osb_d/4.img" -device usb-storage,id=st4,drive=d20,bus=usb.0
+    -drive "if=none,id=d20,format=raw,snapshot=on,file=$osb_d/4.img" -device usb-storage,id=st4,drive=d20,bus=usb.0 \
+    -drive "if=none,id=d21,format=raw,snapshot=on,file=$osb_d/apfs.img" -device virtio-blk-pci,drive=d21 \
+    -drive "if=none,id=d22,format=raw,snapshot=on,file=$osb_d/hfs-crash.img" -device virtio-blk-pci,drive=d22
 osb_wait '^\[OMG-OS\] Console ready'
 
 # osb_printed <command> <last line>: run it, and show what it has printed on the terminal
@@ -4870,6 +4941,9 @@ assert_eq "nor does a stick get disks of the computer" "omg-mount: not supported
     "$(osb_printed "omg-mount /dev/$osb_last /mnt" "omg-mount: ")"
 assert_eq "one with XFS, after a crash" "xfs: all $(wc -l < tests/foreign/disks/xfs-crash.txt) are the same
 mounts done, 0 left" "$(osb_printed "uforeign mounts /mnt vdg-xfs" "mounts done")"
+assert_eq "two of a Mac, the older one after a crash" "apfs: all $(wc -l < tests/foreign/disks/apfs.txt) are the same
+hfs: all $(wc -l < tests/foreign/disks/hfs-crash.txt) are the same
+mounts done, 0 left" "$(osb_printed "uforeign mounts /mnt vdl-apfs vdm-hfs" "mounts done")"
 
 assert_eq "without saying where, they are in /media, each of them once" "$(cat tests/fixtures/os/uforeign.media)" \
     "$(osb_printed "uforeign media vda vdb" "media done" | grep -v PLAIN)"
@@ -4884,13 +4958,24 @@ assert_eq "random calls give the same on an NTFS as on an ordinary disk" "umount
 cp "$osb_d/changed.img" "$osb_d/after.img"
 assert_eq "after umount everything is on the disk, and nothing is wrong with it" "the same
 all is well" "$("$osb_d/ntfs" same "$osb_d/after.img" x "$osb_d/ordinary" 2>&1; "$osb_d/ntfs" check "$osb_d/after.img" 2>&1)"
-# And an ext4, which can do all that an ordinary disk can.
-mkdir "$osb_d/ordinary4"
-assert_eq "random calls give the same on an ext4 as on an ordinary disk" "umount: , 0 left" \
-    "$(osb_printed "uforeign calls vdh /mnt 8 1500" "umount: " | diff <(cd "$osb_d/ordinary4" && "$osb_d/calls" 8 1500 2>&1 | sed 's/Größe 語/Gr??e ?/g') - | sed -n '/^[0-9]/d; s/^> //; 1,8p')"
+# And an ext4, which can do all that an ordinary disk can. The calls take rights away as well, which
+# does not keep root out there. So it has to be root here, too.
+osb_root=no
+[ "$(id -u)" != 0 ] || osb_root=""
+if [ "$osb_root" = no ] && [ -n "${CI:-}" ] && sudo -n true 2>/dev/null; then osb_root="sudo -n"; fi
+osb_said=$(osb_printed "uforeign calls vdh /mnt 8 1500" "umount: ")
 cp "$osb_d/changed4.img" "$osb_d/after4.img"
-assert_eq "and nothing is wrong with it either" "the same
-well" "$("$osb_d/ext" same "$osb_d/after4.img" x "$osb_d/ordinary4" 2>&1; ! command -v e2fsck >/dev/null || e2fsck -fn "$osb_d/after4.img" >"$osb_d/e2fsck.out" 2>&1 && echo well || head -8 "$osb_d/e2fsck.out")"
+if [ "$osb_root" = no ]; then
+    echo "  (random calls on an ext4 are not compared with an ordinary disk: that needs root)"
+else
+    mkdir "$osb_d/ordinary4"
+    assert_eq "random calls give the same on an ext4 as on an ordinary disk" "umount: , 0 left" \
+        "$(diff <($osb_root sh -c "cd '$osb_d/ordinary4' && '$osb_d/calls' 8 1500" 2>&1 | sed 's/Größe 語/Gr??e ?/g') <(printf '%s\n' "$osb_said") | sed -n '/^[0-9]/d; s/^> //; 1,8p')"
+    assert_eq "and the files are the same afterwards" "the same" "$($osb_root "$osb_d/ext" same "$osb_d/after4.img" x "$osb_d/ordinary4" 2>&1)"
+    $osb_root rm -rf "$osb_d/ordinary4"
+fi
+assert_eq "and nothing is wrong with it either" "well" \
+    "$(! command -v e2fsck >/dev/null || e2fsck -fn "$osb_d/after4.img" >"$osb_d/e2fsck.out" 2>&1 && echo well || head -8 "$osb_d/e2fsck.out")"
 
 osb_type "omg-mount /dev/sdg /mnt"
 osb_type "uforeign there /mnt"
@@ -4928,6 +5013,10 @@ for osb_p in $OSB_PARTS; do case "$OSB_ALONE" in *" $osb_p "*) ;; *) OSB_BESIDE=
 [ -z "$OSB_BESIDE" ] || side_by_side osb_part $OSB_BESIDE
 for osb_p in $OSB_PARTS; do case "$OSB_ALONE" in *" $osb_p "*) osb_part "$osb_p" ;; esac; done
 [ -z "$OSB_BESIDE" ] || show_times "part of it" "$SIDE_TIMES"
+# A part that needs another kernel makes a directory for it. In the common one it would give
+# that kernel to all parts that build after it.
+assert_eq "no part has changed the source that all of them build from" "" \
+    "$(diff -rq tools/os/kernel "$OSB_W/kernel"; diff -rq tools/os/efi "$OSB_W/efi")"
 assert_eq "no line was waited for in vain" "" "$(cat "$OSB_W/in-vain" 2>/dev/null)"
 
 trap - PIPE

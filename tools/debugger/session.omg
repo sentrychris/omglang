@@ -21,9 +21,12 @@ import "tables.omg" as tables
 import "values.omg" as values
 import "express.omg" as express
 
-alloc TRAP := 0x3A7E51C09D6B             # no memory is ever there, and no program has this number
-alloc FARTHEST := 4096                   # so far a call at the end of a proc moves its way back
+# The last page that an address of 47 bits can name. Linux never has memory there, OMG OS
+# neither, and no program has this number by chance: it is looked for on the stack.
+# raw/trace.omg has the same.
+alloc TRAP := 0x7FFFFFFFF010
 alloc INT3 := 0xCC
+alloc MOST_ARGUMENTS := 256               # that a call is thought to have
 
 alloc SIGINT := 2
 alloc SIGTRAP := 5
@@ -58,7 +61,7 @@ class Session extends engine.Engine {
         self.base := 0                   # what has to be added to addresses in the file
         self.foreign := false            # has it become another program?
         self.planted := {}               # address -> the byte that belongs there
-        self.traps := []                 # [place on the stack, the address that belongs there]
+        self.traps := []                 # [place on the stack, the address that belongs there, is it of the inner call?]
         self.step := none
         self.pausing := false
         self.signal := 0                 # to hand on when it goes on
@@ -233,47 +236,49 @@ class Session extends engine.Engine {
         alloc step := self.step
         self.traps := []
         if step == none or step.held { return none }
-        if step.inner != none { self.trap(step.inner - 8) }
-        self.trap(step.cfa - 8)
+        if step.inner != none { self.trap(step.inner - 8, true) }
+        self.trap(step.cfa - 8, false)
     }
-    proc trap(place: Int) {
+    proc trap(place: Int, inner: Bool) {
         alloc back := self.machine.word(self.pid, place)
         if back == 0 or back == TRAP { return none }
         self.machine.write(self.pid, place, address_bytes(TRAP))
-        append(self.traps, [place, back])
+        append(self.traps, [place, back, inner])
     }
     # The stack as it should be.
-    #
-    # Where a proc ends with a call, the one that it calls takes its place on the stack, and when
-    # that has more arguments or fewer the way back lies elsewhere. The highest one is meant:
-    # further down it can have been left behind.
     proc lift_traps() {
-        alloc traps := self.traps
-        self.traps := []
-        alloc sp := self.registers[machine.RSP]
+        if length(self.traps) == 0 { return none }
+        alloc moved := self.lift_from(self.pid, self.registers[machine.RSP])
         alloc step := self.step
-        alloc end := none
-        alloc i := length(traps)
-        loop i > 0 {                             # the outer one first
-            i -= 1
-            alloc [place, back] := traps[i]
-            alloc from := place - FARTHEST > sp ? place - FARTHEST : sp
-            alloc to := place + FARTHEST
-            if end != none and end < to { to := end }
-            alloc b: Bytes := self.machine.read(self.pid, from, to - from)
-            alloc k := length(b) // 8 - 1
-            loop k >= 0 and tables.u64(b, 8 * k) != TRAP { k -= 1 }
-            if k < 0 { continue }
-            alloc now := from + 8 * k
-            end := now
-            self.machine.write(self.pid, now, address_bytes(back))
-            if now == place or step == none { continue }
-            if step.cfa == place + 8 {
-                step.cfa := now + 8
-                step.base := now - 8
+        if moved != 0 and step != none {
+            # The step is about the frame of the other proc now.
+            if self.traps[0][2] { step.inner += moved } else {
+                step.cfa += moved
+                step.base += moved
             }
-            if step.inner == place + 8 { step.inner := now + 8 }
         }
+        self.traps := []
+    }
+    # A proc that ends with a call (`return f(x)`) leaves its frame to the other one. With
+    # more or fewer arguments the way back is in another place then: so the traps are looked
+    # for around where they were put. Only the innermost can have moved, and not past the
+    # next one, because the proc of that one waits. Returns how far. When there are several,
+    # the lower ones are where it was before.
+    proc lift_from(pid: Int, sp: Int): Int {
+        alloc m := self.machine
+        alloc moved := 0
+        for i, [place, back, _] in self.traps {
+            alloc from := i > 0 ? place : machine.greatest(sp & -8, place - 16 * MOST_ARGUMENTS)
+            alloc to := i > 0 ? place + 8 : place + 16 * MOST_ARGUMENTS
+            if i == 0 and length(self.traps) > 1 { to := machine.least(to, self.traps[1][0]) }
+            alloc b := m.read(pid, from, to - from)
+            for k in 0..length(b) // 8 {
+                if machine.get64(b, 8 * k) != TRAP { continue }
+                m.write(pid, from + 8 * k, address_bytes(back))
+                if i == 0 { moved := from + 8 * k - place }
+            }
+        }
+        return moved
     }
 
     # --- what happens ---
@@ -407,8 +412,9 @@ class Session extends engine.Engine {
         alloc m := self.machine
         if self.children["" + pid] == 1 {
             for at, byte in self.planted { m.send(machine.WRITE, pid, int(at), 0, to_bytes([byte])) }
-            for [place, back] in self.traps { m.send(machine.WRITE, pid, place, 0, address_bytes(back)) }
             m.all_answers()
+            alloc regs := length(self.traps) > 0 ? m.registers(pid) : none
+            if regs != none { self.lift_from(pid, regs[machine.RSP]) }
         }
         m.let_go(pid)
         dict_delete(self.children, "" + pid)

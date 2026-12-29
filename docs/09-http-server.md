@@ -332,6 +332,9 @@ time taken added:
 127.0.0.1 - - [13/Nov/2026:02:46:38 +0000] "GET /hello/world HTTP/1.1" 200 13 0ms
 ```
 
+Control characters in a line are written as `\x0A`, because what a client
+has sent may be in it.
+
 `app.stats()` gives `{connections, accepted, requests, draining}`.
 
 ## Stopping

@@ -173,6 +173,8 @@ if n == 23 { emit zz }
 if n == 24 { emit ages.cleo }
 if n == 25 { for x in 5 { emit x } }
 if n == 26 { try { emit ages.adda } except e { panic(e) } }
+if n == 27 { let x := 5 }
+if n == 28 { print(5) }
 EOF
 cat > "$TMPDIR_TEST/meant.expected" <<'EOF'
 UndefinedIdentError: totel (did you mean 'total'?)
@@ -187,10 +189,10 @@ UndefinedIdentError: width (did you mean 'self.width'?)
 UndefinedIdentError: area (did you mean 'self.area'?)
 KeyError: Shape has no field or method 'widht' (did you mean 'width'?)
 KeyError: Shape has no field or method 'aera' (did you mean 'area'?)
-KeyError: "Key 'is_prim' not found" (did you mean 'is_prime'?)
-KeyError: "Key 'adda' not found" (did you mean 'ada'?)
-KeyError: "Key 'bbo' not found" (did you mean 'bob'?)
-KeyError: "Key 'keys' not found" (it is written dict_keys(d))
+KeyError: Key 'is_prim' not found (did you mean 'is_prime'?)
+KeyError: Key 'adda' not found (did you mean 'ada'?)
+KeyError: Key 'bbo' not found (did you mean 'bob'?)
+KeyError: Key 'keys' not found (it is written dict_keys(d))
 TypeError: a List has no field or method 'push' (it is written append(xs, value))
 TypeError: a String has no field or method 'length' (it is written length(s))
 TypeError: a String has no field or method 'nothing'
@@ -198,13 +200,15 @@ UndefinedIdentError: cuont (did you mean 'count'?)
 UndefinedIdentError: limt (did you mean 'limit'?)
 UndefinedIdentError: ovr (did you mean 'over'?)
 UndefinedIdentError: zz
-KeyError: "Key 'cleo' not found"
+KeyError: Key 'cleo' not found
 TypeError: an Int has no length and nothing to go through
-RuntimeError: KeyError: "Key 'adda' not found"
+RuntimeError: KeyError: Key 'adda' not found
+UndefinedIdentError: let (a variable is made with 'alloc name := value')
+TypeError: print() expects a string (emit writes any value)
 EOF
 "$OMG_NATIVE" --compile "$TMPDIR_TEST/meant.omg" "$TMPDIR_TEST/meant.omgb"
 for way in "" --vm; do
-    for meant_i in $(seq 26); do
+    for meant_i in $(seq 28); do
         meant_what=$TMPDIR_TEST/meant.omg
         # In a program that is compiled for later the names have it as well.
         [ $((meant_i % 5)) = 0 ] && meant_what=$TMPDIR_TEST/meant.omgb
@@ -499,6 +503,7 @@ proc count(what) { append(calls, what) return length(calls) }
 class Box { proc init(v) { self.v := v } proc get() { return self.v } }
 EOF
 cat > "$MANY/first.omg" <<'EOF'
+defer emit label + " ends"
 import "lib/shared.omg" as shared
 alloc label := "first"
 proc main() { return [label, shared.table["two"], shared.count(label), shared.Box(7).get()] }
@@ -536,6 +541,7 @@ many_says() {
 }
 many_wanted='shared begins
 [first, 2, 1, 7, x]
+first ends
 exit 0
 own begins
 shared begins
@@ -557,7 +563,7 @@ assert_eq "each program in it does what it does, and nothing of the others" "$ma
 if [ -z "$OMG_WINDOWS" ] && [ -z "${OMG_NATIVE_WRAPPED:-}" ]; then
     ln -s all "$MANY/first"
     ln -s all "$MANY/second"
-    assert_eq "a link to it is the program whose name that has" "[first, 2, 1, 7, a]" "$("$MANY/first" a | tail -n 1)"
+    assert_eq "a link to it is the program whose name that has" "[first, 2, 1, 7, a]" "$("$MANY/first" a | grep 7)"
     assert_eq "with the arguments it would have" "[second, 1, 1]" "$("$MANY/second" | tail -n 1)"
 fi
 assert_contains "without a name it says which there are" "first, second, third" "$("$MANY/all" 2>&1)"
@@ -674,6 +680,20 @@ made_twice() {
 }
 for target in linux-x64 linux-arm64 macos-arm64 windows-x64; do
     made_twice "$target" "main-$target.exe" --build --target "$target"
+done
+# A conditional jump of ARM reaches a megabyte. The beginning of this one, what is outside of its procs, is
+# longer and has no other jump in it, behind which the compiler would find a place for a longer way.
+awk 'BEGIN {
+    print ";;;omg\nproc more(n) {\n    if n < 0 { return more(n + 2) }\n    return n + 1\n}\nalloc n := 0\nalloc all := []"
+    for (i = 0; i < 3000; i++) { s = "all := ["; for (k = 0; k < 30; k++) s = s "n * " k ", "; print s "more(n)]" }
+    print "emit f\"{length(all)} {all[29]} {all[30]}\"\nemit more(-1)"
+}' > "$TMPDIR_TEST/long.omg"
+for target in linux-arm64 macos-arm64; do
+    assert_eq "$target: a program that begins with more than a megabyte in one piece is built" "" \
+        "$("$OMG_NATIVE" --build "$TMPDIR_TEST/long.omg" "$TMPDIR_TEST/long-$target" --target "$target" 2>&1 | grep -v '^built: ')"
+    [ "$target" != "$default_target" ] ||
+        assert_eq "$target: and runs" "31 0 1
+2" "$("$TMPDIR_TEST/long-$target" 2>&1)"
 done
 made_twice "--compile" main.omgb --compile
 made_twice "--emit-c"  main.c    --emit-c
@@ -941,12 +961,18 @@ try {
     emit e
 } except e: ConfigError | IndexError | Unheard {
     emit e
+} except e: FileError | FileError.NotFond | NetEror.Refused | Data | Dta {
+    emit e
 }
+if false { raise("Data.Lost", "x") }
 EOF
 chk_kinds_out=$("$OMG_NATIVE" --check "$TMPDIR_TEST/chk-kinds.omg" 2>&1 | tr -d '\r') && true
 assert_eq "--check names kinds of errors that are misspelt, and no others" \
     "line 8: nothing raises 'KeyEror': did you mean 'KeyError'?
-line 8: nothing raises 'ConfigEror': did you mean 'ConfigError'?" \
+line 8: nothing raises 'ConfigEror': did you mean 'ConfigError'?
+line 12: nothing raises 'FileError.NotFond': did you mean 'FileError.NotFound'?
+line 12: nothing raises 'NetEror.Refused': did you mean 'NetError.Refused'?
+line 12: nothing raises 'Dta': did you mean 'Data'?" \
     "$(printf '%s\n' "$chk_kinds_out" | sed 's/^File "[^"]*", //')"
 assert_exit_code "--check fails because of them" 1 \
     "$OMG_NATIVE" --check "$TMPDIR_TEST/chk-kinds.omg"

@@ -21,6 +21,10 @@ bin/omg --build tools/apps/documents/documents.omg omg-documents
   are. Capitals count only when that is asked for.
 - **Select and copy** text with the mouse, by letters, words (twice) or
   lines (three times), over several pages, and all of it with Ctrl+A.
+- **Scans**: a page that is only a picture is read a moment after somebody has come to it, and
+  a search reads all of them. Then its words can be found, selected, copied and read aloud like others
+  ([`tools/ocr`](../../ocr/README.md)). That changes nothing in the document; "Make scanned pages
+  searchable" (Pages) writes them into it, behind the picture.
 - **Fill in forms**: text, boxes to tick, lists. Tab goes from field to field,
   Ctrl+Z takes back, the button of a form that clears it does so. Ctrl+S saves
   that in the file, and the window asks before anything is lost. Every other
@@ -65,6 +69,7 @@ too. One that starts a program or runs a script does nothing.
 | `view.omg` | the pages themselves, the small ones and the chapters |
 | `fields.omg` | what lies over a field of a form while somebody fills it in |
 | `read.omg` | the process that reads and draws, and how the window talks to it |
+| [`../../ocr/apart.omg`](../../ocr/apart.omg) | one more process, which `read.omg` starts for pages that are pictures |
 | `notes.omg` | notes: their names and colours, the list at the side, lines while they are drawn |
 | `stamp.omg` | asking a service for the time of a signature, in a process of its own |
 | `sign.omg`, `signatures.omg` | the dialogs for signing; the user's own signatures and those they know, and what is said about one |

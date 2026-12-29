@@ -138,7 +138,21 @@ proc _codes(lens: [Int], from: Int, n: Int, bits: Int, meaning: Int): [Int] {
 # is how large the result is expected to be (0 when unknown).
 # Returns [bytes, where the stream ended], or false if it is broken.
 proc inflate(src: [Int], pos: Int, hint: Int): Bool | List {
-    return _run({src: src, at: pos, more: none}, hint, none, false, false)
+    return _run({src: src, at: pos, more: none, most: none}, hint, none, false, false)
+}
+
+# The same when it is known that `size` bytes have to come out, as in a pack
+# of Git: false when there are more or fewer. So a few bytes from a stranger
+# cannot stand for more than all memory.
+proc exactly(src: [Int], pos: Int, size: Int): Bool | List {
+    alloc s := {src: src, at: pos, more: none, most: size, over: false}
+    try {
+        alloc r := _run(s, size, none, false, false)
+        return r == false or length(r[0]) != size ? false : r
+    } except {
+        if s.over { return false }
+        raise()
+    }
 }
 
 # The same for what does not fit into memory. `more()` gives the next bytes
@@ -147,7 +161,7 @@ proc inflate(src: [Int], pos: Int, hint: Int): Bool | List {
 # afterwards. Returns [bytes, position], where whatever follows the stream
 # begins, or false if it is broken.
 proc stream(src: [Int], pos: Int, more: Proc, take: Proc): Bool | List {
-    return _run({src: src, at: pos, more: more}, ROOM, take, false, false)
+    return _run({src: src, at: pos, more: more, most: none}, ROOM, take, false, false)
 }
 
 alloc WINDOW := 32768                  # how far back a copy can reach
@@ -189,14 +203,23 @@ proc _fill(w: [Int], from: Int, to: Int, s: Dict): Int {
     return have
 }
 
-# Room for `add` more bytes after the first `op` in `out`: a longer list.
-proc _grown(out: [Int], op: Int, add: Int): [Int] {
-    alloc bigger := bytes_repeat(0, (op + add) * 2 + SLACK)
+# Room for `add` more bytes after the first `op` in `out`: a longer list. It ends there when
+# `s.most` is not enough.
+proc _grown(s: Dict, out: [Int], op: Int, add: Int): [Int] {
+    alloc size := (op + add) * 2
+    if s.most != none and size > s.most {
+        size := s.most | 0             # (an Int for certain: this is in the way of the inner loop)
+        if op + add > size {
+            s.over := true
+            raise("ValueError: more than was allowed")
+        }
+    }
+    alloc bigger := bytes_repeat(0, size + SLACK)
     bytes_copy(out, 0, bigger, 0, op)
     return bigger
 }
 
-# `s` is the source: {src, at: where to go on in it, more}. With `part`, the
+# `s` is the source: {src, at: where to go on in it, more, most: how many bytes may come out of it, or none}. With `part`, the
 # bytes may end anywhere, where the data is broken too, and the result is [bytes, how
 # many of them count]. With `few` as well, no more than `hint` of them are wanted.
 proc _run(s: Dict, hint: Int, take: Proc?, part: Bool, few: Bool): Bool | List {
@@ -206,6 +229,7 @@ proc _run(s: Dict, hint: Int, take: Proc?, part: Bool, few: Bool): Bool | List {
     hint |= 0
     alloc there := length(s.src) - (s.at | 0)
     alloc cap := hint > 0 ? hint : there * 4 + 1024
+    if s.most != none and cap > s.most { cap := s.most | 0 }
     alloc out := bytes_repeat(0, cap + SLACK)
     alloc op := 0
     alloc kept := 0                    # so much at the start of `out` was given away already
@@ -261,7 +285,7 @@ proc _run(s: Dict, hint: Int, take: Proc?, part: Bool, few: Bool): Bool | List {
             alloc len := w[p] | w[p + 1] << 8
             p += 4
             if take == none and op + len > cap {
-                out := _grown(out, op, len)
+                out := _grown(s, out, op, len)
                 cap := length(out) - SLACK
             }
             loop len > 0 {
@@ -434,7 +458,7 @@ proc _run(s: Dict, hint: Int, take: Proc?, part: Bool, few: Bool): Bool | List {
                 if op >= cap {
                     if few { return [out, op] }
                     if take == none {
-                        out := _grown(out, op, 0)
+                        out := _grown(s, out, op, 1)
                         cap := length(out) - SLACK
                     } else {
                         take(out, kept, op)
@@ -490,7 +514,7 @@ proc _run(s: Dict, hint: Int, take: Proc?, part: Bool, few: Bool): Bool | List {
             if op + len > cap {
                 if few { return [out, op] }
                 if take == none {
-                    out := _grown(out, op, len)
+                    out := _grown(s, out, op, len)
                     cap := length(out) - SLACK
                 } else {
                     take(out, kept, op)
@@ -562,7 +586,7 @@ proc first(src: [Int], n: Int): List {
         return [[], 0]
     }
     # room for the longest copy that begins before the end
-    alloc r := _run({src: src, at: 2, more: none}, n + 1024, none, true, true)
+    alloc r := _run({src: src, at: 2, more: none, most: none}, n + 1024, none, true, true)
     return [r[0], r[1] < n ? r[1] : n]
 }
 
@@ -601,8 +625,15 @@ proc _gzip_data(src: [Int]): Int {
 # The same as inflate(), but of a broken stream what came out before the place
 # where it breaks, as bytes: some PDF documents end too early.
 proc rescued(src: [Int], pos: Int, hint: Int): [Int] {
-    alloc r := _run({src: src, at: pos, more: none}, hint, none, true, false)
+    alloc r := _run({src: src, at: pos, more: none, most: none}, hint, none, true, false)
     return length(r[0]) == r[1] ? r[0] : r[0][:r[1]]
+}
+
+# How long the content of a gzip file is, as its last four bytes say. 0 when that is no help.
+proc _gzip_size(src) {
+    alloc n := length(src)
+    alloc size := src[n - 4] | (src[n - 3] << 8) | (src[n - 2] << 16) | (src[n - 1] << 24)
+    return size > 0x1000_0000 ? 0 : size
 }
 
 # The content of a gzip file, or false.
@@ -611,13 +642,7 @@ proc gunzip(src: [Int]): Bool | [Int] {
     if p < 0 {
         return false
     }
-    alloc n := length(src)
-    # the last four bytes say how long the content is
-    alloc size := src[n - 4] | (src[n - 3] << 8) | (src[n - 2] << 16) | (src[n - 1] << 24)
-    if size > 0x1000_0000 {
-        size := 0
-    }
-    alloc r := inflate(src, p, size)
+    alloc r := inflate(src, p, _gzip_size(src))
     if r == false {
         return false
     }
@@ -628,50 +653,52 @@ proc gunzip(src: [Int]): Bool | [Int] {
 # small one can stand for a thousand times as many.
 proc gunzip_most(src: [Int], most: Int): Bool | [Int] {
     alloc p := _gzip_data(src)
-    if p < 0 {
-        return false
-    }
-    alloc st := {out: bytes_repeat(0, most < ROOM ? most : ROOM), n: 0, over: false}
-    alloc take := proc(b, from, to) {
-        alloc n := st.n + to - from
-        if n > most {
-            st.over := true
-            raise("too large")
-        }
-        if n > length(st.out) {
-            alloc bigger := bytes_repeat(0, n * 2 < most ? n * 2 : most)
-            bytes_copy(st.out, 0, bigger, 0, st.n)
-            st.out := bigger
-        }
-        bytes_copy(b, from, st.out, st.n, to - from)
-        st.n := n
-        return none
-    }
-    try {
-        if stream(src, p, proc() { return to_bytes([]) }, take) == false {
-            return false
-        }
-    } except {
-        if st.over {
-            return false
-        }
-        raise()
-    }
-    return st.out[:st.n]
+    alloc b := p < 0 ? false : _up_to(src, p, _gzip_size(src), most)
+    return b == none ? false : b
 }
 
-# What "Content-Encoding: deflate" sends: a zlib stream by the book,
-# a bare deflate stream from servers that never read it.
-proc deflated(src) {
-    if length(src) >= 2 and (src[0] & 0x0F) == 8 and ((src[0] << 8) | src[1]) % 31 == 0 {
-        alloc r := zlib(src, 0)
-        if r != false {
-            return r
-        }
+# What a server has packed ("gzip" or "deflate"): false if it is broken, and none if it is
+# more than `most` bytes.
+proc unpack_most(src, how, most) {
+    if how == "gzip" {
+        alloc p := _gzip_data(src)
+        return p < 0 ? false : _up_to(src, p, _gzip_size(src), most)
     }
-    alloc r2 := inflate(src, 0, 0)
-    if r2 == false {
-        return false
-    }
-    return r2[0]
+    alloc b := _is_zlib(src) ? _up_to(src, 2, 0, most) : false
+    if b != false and b != none { return b }
+    alloc bare := _up_to(src, 0, 0, most)
+    return bare == false ? b : bare
 }
+
+# The same for a file that is written meanwhile: take(out, from, to) gets each piece, as in
+# stream(). Returns whether all of it came out.
+proc unpack_to(src, how, take) {
+    alloc none_left := proc() { return to_bytes([]) }
+    if how == "gzip" {
+        alloc p := _gzip_data(src)
+        return p >= 0 and stream(src, p, none_left, take) != false
+    }
+    if not _is_zlib(src) { return stream(src, 0, none_left, take) != false }
+    # (a stream that only looks like one is broken soon, before a first piece is full)
+    alloc st := {some: false}
+    alloc whole := stream(src, 2, none_left, proc(out, from, to) {
+        st.some := true
+        return take(out, from, to)
+    }) != false
+    return whole or not st.some and stream(src, 0, none_left, take) != false
+}
+
+# What the stream at `pos` holds: false if it is broken, none if that is more than `most` bytes.
+proc _up_to(src, pos, hint, most) {
+    alloc s := {src: src, at: pos, more: none, most: most, over: false}
+    try {
+        alloc r := _run(s, hint, none, false, false)
+        return r == false ? false : r[0]
+    } except {
+        if s.over { return none }
+        raise()
+    }
+}
+
+# Does it begin like a zlib stream?
+proc _is_zlib(src) { return length(src) >= 2 and (src[0] & 0x0F) == 8 and ((src[0] << 8) | src[1]) % 31 == 0 }

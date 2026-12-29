@@ -46,13 +46,29 @@ Translations were not read by native speakers.
   `service log wifi`. Most likely to be wrong are values that the imitation does not check: transmit
   power, calibration, how strong a signal is.
 - It works against the real hostapd (imitated air) with WPA2, WPA3 and without a password. Intel's
-  cards do 802.11n since 29 December 2026, so far only with the imitated card; the MT7601U still has
-  the rates of 802.11g (54 Mbit/s). Next: how fast the real 9461 is (`omg-wifi` says it, and the line
-  `after a minute` in the log), then other chips (RTL8188EU, AR9271, MT7612U), OWE.
+  cards do 802.11n and 802.11ac (up to 433 Mbit/s in the air) since 29 December 2026, so far only with
+  the imitated card, and the card does the cipher since the same day; the MT7601U still has the rates of 802.11g (54 Mbit/s).
+- Since 29 December there are also the AX101 and AX201 beside processors of the 10th and 11th generation, and the
+  AX200, with two antennas (867 Mbit/s) and seven files instead of one. **No real one has been tried.** Linux's
+  driver takes the imitated ones for real and gives them the same orders. When somebody has one: `wifi.log`
+  names the kind (`kind 354, radio 10a100` is an AX201, `kind 340` an AX200, `radio …105…` a 9560,
+  which has two antennas as well), and `802.11ac, 80 MHz, two antennas` in the story of a try says that it works
+  as it should.
+- The AX210, the AX211 and everything beside processors of the 12th generation and later came the same day
+  (`kind 420` is an AX210, `kind 370` or `430` with `radio …10d…` an AX211). They start in another way, need a
+  newer file and most a second one with values for their radio: "The newer cards" in
+  [`tools/wifi/README.md`](../../tools/wifi/README.md). **No real one has been tried**, but Linux 7.3.11 works
+  with the imitated ones without any change, and what it tells them was compared with ours. In a log look for
+  `values for its radio: 2 parts for …`. `the file has none for …` means a card that is not in Intel's file.
+  `why` in `needs()` of `lib/intel.omg` is what somebody with a later card reads (BE200, `radio … 10e…`).
+- Next: how fast the real 9461 is (`omg-wifi` says it, and the line
+  `after a minute` in the log), then 802.11ax, which all cards from the AX200 on can do, other chips (RTL8188EU, AR9271, MT7612U), OWE.
 - What reads frames of strangers is a program without rights since the same day (`omg-wifi
   --station`, [decision 50](../adr/0050-what-strangers-send-has-no-rights.md)). A new thing that the
   station wants from a radio, or the keeper from the station, needs a message in `lib/apart.omg` and
-  a check of its form there. `networks.omg --apart` finds what was forgotten.
+  a check of its form there. `networks.omg --apart` finds what was forgotten. (A card that finds out
+  in which country it is has other channels then. The station did not hear of it at first, and was
+  thrown out as soon as it spoke of one that was gone.)
 - Heavy traffic in both directions stopped Wi-Fi for good until 29 December 2026, also in 0.2.0 and in what
   is on the first laptop: `omg-tap` waited for the service and the service for `omg-tap`. `flood` in
   `os-net` tries that.
@@ -79,6 +95,13 @@ Translations were not read by native speakers.
 - A clock never goes back, on no core, nor between the page and the call. Whoever changes how a
   clock goes calls `vdso_close()` first. `pit_ticks` can rise by 100 at once: compare with `>=`.
   `net_life()` also counts the time that the computer sleeps, for leases and routers.
+- The kernel itself reads packets of strangers. After a change to its network code try a few hundred
+  seeds of `tests/os/net.omg` (built by the `os` suite; `net 6000 SEED` takes about a second and
+  is the same each time). A new kind of packet or socket gets a place in `some_packet` or `opens`.
+- A limit or a counter that all connections share must not show in what one stranger gets: he
+  learns from it what others do. Tables that strangers can fill make room for whom we heard last.
+- The other side also decides how many packets it sends and what they say. None may cost as much as all that a
+  connection has: `test_work` in `tests/os/net.omg` counts how often a segment is looked at.
 - What reads messages from strangers has no rights (`names`), or is an ordinary program. The logic
   of names, clock and Wi-Fi touches no clock and no socket, but asks `world`; the tests have a
   made-up one, where an hour takes a second. New ideas go there first.
@@ -171,7 +194,10 @@ certificate they made themselves.
 ## What I would do next
 
 1. Try a real computer: a wired card first, then a stick with an MT7601U.
-2. Measure 802.11n on the real Intel card; then a second chip.
+2. Measure 802.11ac on the real Intel card, and look whether it does the cipher: the log says so when it
+   was given up (`nothing comes back since the card does the cipher`, `it has failed with`). How keys
+   go to the card and back is in [`tools/wifi/README.md`](../../tools/wifi/README.md#the-cipher-in-the-card);
+   whoever changes `_hand` or `_take_back` in `station.omg` has to think of the numbers first. Then a second chip.
 3. The time servers of pool.ntp.org want an application from whoever gives out a system
    (ntppool.org/vendors). `timed` asks `time.cloudflare.com` until somebody has done that.
 4. The runtime of OMG could read the clock from the page too (now it makes the call).

@@ -12,9 +12,10 @@
 # In ~/.local/share/omg/calendars/<folder>/ and ~/.local/share/omg/contacts/<folder>/:
 #
 #     about.toml           name, color, and where it comes from (sync.omg)
-#     NAME.ics, NAME.vcf   one event, or one person, as RFC 4791 and 6352 have them on servers
+#     NAME.ics, NAME.vcf   one event, one task, or one person, as RFC 4791 and 6352 have them on
+#                          servers
 #     .server/             what the server had when both were the same (sync.omg)
-#     .gone/               what a server has removed, for 30 days
+#     .gone/               what a server or a file of others has removed or replaced, for 30 days
 #
 # This is how other programs keep them as well (vdirsyncer, khal, khard), so nothing is locked in
 # here, and a file that somebody copies into the folder is there. Several programs work with it at
@@ -26,10 +27,14 @@ import "../lib/utf8.omg" as utf8
 import "card.omg" as card
 import "event.omg" as event
 import "ical.omg" as ical
+import "lines.omg" as lines
 import "merge.omg" as merge
+import "task.omg" as task
 import "zone.omg" as zone
 import "std/crypto" as crypto
 import "std/files" as files
+import "std/json" as json
+import "std/list" as lists
 import "std/path" as path
 import "std/str" as str
 import "std/toml" as toml
@@ -56,7 +61,7 @@ proc make_all(dir) {
     return none
 }
 # While many files are written, the disk is only waited for at the end.
-alloc st := {many: false}
+alloc st := {many: false, calm: 5000}      # calm: ms after a change in which somebody may still be writing
 proc in_one_go(work) {
     if st.many { return work() }
     st.many := true
@@ -93,7 +98,7 @@ proc file_name(uid, kind) {
 }
 # Can this be the name of a file in the folder, also when a server has given it?
 proc is_name(name, kind) {
-    if length(name) > 200 or name == "" or name[0] == "." or not str.ends_with(name, ENDS[kind]) { return false }
+    if length(string_bytes(name)) > 200 or name == "" or name[0] == "." or not str.ends_with(name, ENDS[kind]) { return false }
     for c in name { if c == "/" or c == "\\" or c < " " { return false } }
     return true
 }
@@ -103,17 +108,30 @@ class Shelf {
         self.kind := kind
         self.dir := dir
         self.id := path.basename(dir)
-        self.items := {}                   # name -> {name, text, cal or card, event, trouble}
+        self.items := {}                   # name -> {name, text, cal or card, event, task, trouble, several}
+        self.pruned := none                # when .gone/ was last looked through
         self.seen := {}                    # name -> what the file was like: its time, size and number
         self.when := none                  # and the folder
         self.checked := -(1 << 40)
         self.about := {}
+        self.broken := false               # is there an about.toml that nobody can read?
+        self.there := is_dir(dir)
         self.look_about()
+    }
+    # The folder for what is written. One that was there and is gone was taken away by somebody,
+    # and a change to an event in it does not bring it back.
+    proc make_folder() {
+        if is_dir(self.dir) { self.there := true return none }
+        if self.there { raise("ValueError", f"{self.dir} is not there any more") }
+        make_all(self.dir)
+        self.there := true
+        return none
     }
     proc look_about() {
         alloc file := path.join(self.dir, "about.toml")
         alloc about := {}
-        try { about := toml.parse(utf8.clean(whole(file))) } except e { }
+        self.broken := false
+        try { about := toml.parse(utf8.clean(whole(file))) } except e { self.broken := file_info(file) != none }
         self.about := about
         self.name := text(about, "name", self.id)
         self.color := is_color(text(about, "color", "")) ? about.color : COLORS[sum_of(self.id) % length(COLORS)]
@@ -124,14 +142,20 @@ class Shelf {
     }
     # Where it comes from, "" for one that is only here; and one that the server has no more.
     proc address() { return text(self.about, "address", "") }
+    proc is_quiet() { return has_key(self.about, "quiet") and self.about.quiet == true }   # no reminders
     proc is_lost() { return has_key(self.about, "lost") and self.about.lost == true }
+    # Can something new be put into it: "VEVENT" or "VTODO"? Many servers have calendars for
+    # events and lists for tasks, and do not take one for the other.
+    proc takes(what) { return not self.readonly and not self.is_lost() and (not has_key(self.about, "takes") or type_of(self.about.takes) != type_of([]) or self.about.takes == [] or what in self.about.takes) }
 
     # Changes what is known about the whole of it: {name: "Work"}. none takes something away.
     proc set_about(what) {
         self.look_about()
+        # somebody has made a mistake in it. The address of a server in it would be lost
+        if self.broken { raise("ValueError", f"{path.join(self.dir, "about.toml")} cannot be read") }
         alloc about := {**self.about}
         for k, v in what { if v == none { if has_key(about, k) { dict_delete(about, k) } } else { about[k] := v } }
-        make_all(self.dir)
+        self.make_folder()
         save(path.join(self.dir, "about.toml"), toml.stringify(about))
         return self.look_about()
     }
@@ -192,14 +216,29 @@ class Shelf {
         if new.trouble { raise("ValueError", "there is no event and no person in it") }
         if name == "" {
             alloc old := self.by_uid(new.uid)
-            name := old != none ? old.name : file_name(new.uid, self.kind)
+            if old == none and file_info(path.join(self.dir, file_name(new.uid, self.kind))) != none {
+                self.look()
+                old := self.by_uid(new.uid)
+            }
+            name := old != none ? old.name : self.new_name(new.uid)
             new.name := name
         }
         if not is_name(name, self.kind) { raise("ValueError", f"no name for a file here: {name}") }
-        make_all(self.dir)
+        self.make_folder()
         save(path.join(self.dir, name), said)
         self.items[name] := new
         self.mark(name)
+        return name
+    }
+    # A name for something new. Others give their files names as they like, so the first one that
+    # we think of can be that of another event.
+    proc new_name(uid) {
+        alloc name := file_name(uid, self.kind)
+        alloc n := 1
+        loop file_info(path.join(self.dir, name)) != none {
+            name := file_name(crypto.sha256_hex(f"{uid} {n}")[:32], self.kind)
+            n += 1
+        }
         return name
     }
     proc remove(name) {
@@ -213,20 +252,73 @@ class Shelf {
     # Writes what somebody has made of `was`, when it may have changed in the meantime.
     proc put_over(name, was, said) {
         self.look()
+        self.part(name)
         alloc now := has_key(self.items, name) ? self.items[name].text : was
+        # it was made of the first of several, which have files of their own by now
+        if now != was and item(self.kind, name, was, string_bytes(was)).several { was := first_of(self.kind, was) }
         return self.put(name, now == was ? said : merge.both(self.kind, was, said, now))
+    }
+    # A file with several events or people in it, as somebody has copied it here from elsewhere.
+    # Whatever is said about a file is about one of them, so all but the first get files of their
+    # own. Returns whether it was such a one.
+    proc part(name) {
+        if not has_key(self.items, name) or not self.items[name].several { return false }
+        alloc list := units(self.kind, self.items[name].text)
+        if length(list) < 2 { return false }
+        alloc names := {i.uid: n for n, i in self.items if n != name}
+        in_one_go(proc() {
+            for x in list[1:] {
+                # two with the same number: nobody can tell which one it is, so both stay
+                if x.uid == list[0].uid { if x.text != list[0].text { self.put("", with_uid(self.kind, x.text, event.new_uid())) } } else { take_one(self, names, x) }
+            }
+            return self.put(name, list[0].text)
+        })
+        return true
+    }
+    # The same for all of them that nobody is writing any more, and that no server has like this.
+    # Whoever looks at all of it all the time does this.
+    proc part_all() {
+        if self.readonly { return false }
+        alloc any := false
+        for name in dict_keys(self.items) {
+            if not has_key(self.items, name) or not self.items[name].several or file_info(path.join(self.dir, ".server/" + name)) != none { continue }
+            alloc info := file_info(path.join(self.dir, name))
+            if info == none or time_ms() - info.ctime < st.calm { continue }    # time of day: beside that of the file
+            if self.part(name) { any := true }
+        }
+        return any
     }
     # Takes one away that somebody else has removed. For a month it can still be found in .gone/.
     proc put_away(name) {
         if not is_name(name, self.kind) or file_info(path.join(self.dir, name)) == none { return self.remove(name) }
+        alloc to := self.place_in_gone(name)
+        file_rename(path.join(self.dir, name), to)
+        return self.remove(name)
+    }
+    # The same for one that is about to be replaced.
+    proc lay_aside(name) {
+        if not is_name(name, self.kind) or file_info(path.join(self.dir, name)) == none { return none }
+        save(self.place_in_gone(name), whole(path.join(self.dir, name)))
+        return none
+    }
+    # Where something with this name goes there. What went there before under the same name stays.
+    proc place_in_gone(name) {
         alloc dir := path.join(self.dir, ".gone")
         make_all(dir)
-        for old in read_dir(dir) {
-            alloc info := file_info(path.join(dir, old))
-            if info != none and info.kind == "file" and time_ms() - info.ctime > KEPT { file_remove(path.join(dir, old)) }    # time of day: beside that of the file
+        if self.pruned == none or clock_ms() - self.pruned > 3_600_000 {
+            self.pruned := clock_ms()
+            for old in read_dir(dir) {
+                alloc info := file_info(path.join(dir, old))
+                if info != none and info.kind == "file" and time_ms() - info.ctime > KEPT { file_remove(path.join(dir, old)) }    # time of day: beside that of the file
+            }
         }
-        file_rename(path.join(self.dir, name), path.join(dir, name))
-        return self.remove(name)
+        alloc stem := name[:length(name) - length(ENDS[self.kind])]
+        alloc n := 2
+        loop file_info(path.join(dir, name)) != none {
+            name := f"{stem} {n}{ENDS[self.kind]}"
+            n += 1
+        }
+        return path.join(dir, name)
     }
     proc mark(name) {
         alloc info := file_info(path.join(self.dir, name), true)
@@ -236,24 +328,32 @@ class Shelf {
 }
 
 proc item(kind, name, said, b) {
-    alloc out := {name: name, text: said, uid: "", cal: none, event: none, card: none, trouble: false}
+    alloc out := {name: name, text: said, uid: "", cal: none, event: none, task: none, card: none, trouble: false, several: false}
     try {
         if kind == "contacts" {
             alloc cards := card.read(b)
             if length(cards) == 0 { return {**out, trouble: true} }
-            return {**out, card: cards[0], uid: card.uid(cards[0])}
+            return {**out, card: cards[0], uid: card.uid(cards[0]), several: length(cards) > 1}
         }
-        for cal in ical.read(b) {
-            if cal.name != "VCALENDAR" { continue }
-            alloc e := event.open(cal)
-            alloc uid := ""
+        alloc cals := [c for c in ical.read(b) if c.name == "VCALENDAR"]
+        if cals != [] {
+            alloc cal := lists.find(cals, proc(c) { return lists.any(c.kids, is_one) }) ?? cals[0]
+            alloc head := lists.find(cal.kids, is_one)
+            alloc uid := head == none ? "" : ical.value(head, "UID", "")
+            proc is_other(k) { return is_one(k) and k != head and (uid == "" or ical.value(k, "UID", "") != uid) }
+            # what belongs to others is not looked at here, and Shelf.part() gives it files of its own
+            alloc several := lists.any(cals, proc(c) { return c != cal ? lists.any(c.kids, is_one) : lists.any(c.kids, is_other) })
+            if several { cal := {**cal, kids: [k for k in cal.kids if not is_other(k)]} }
             for c in cal.kids { if c.name != "VTIMEZONE" and uid == "" { uid := ical.value(c, "UID", "") } }
-            # tasks and notes have no event, and are kept all the same
-            return {**out, cal: cal, event: e, uid: uid}
+            alloc e := event.open(cal)
+            # notes (VJOURNAL) are neither, and are kept all the same
+            return {**out, cal: cal, event: e, task: e == none ? task.open(cal) : none, uid: uid, several: several}
         }
     } except e { }
     return {**out, trouble: true}
 }
+
+proc is_one(c) { return c.name in ["VEVENT", "VTODO", "VJOURNAL"] }
 
 proc text(d, name, usual) { return has_key(d, name) and type_of(d[name]) == 4 ? d[name] : usual }
 proc is_color(s) {
@@ -298,20 +398,56 @@ proc make(kind, about) {
 }
 # Takes away all of it, for good.
 proc destroy(s) {
-    if s.dir == "" or path.dirname(s.dir) != place(s.kind) { return none }
-    files.remove_tree(s.dir)
+    if s.dir == "" or path.dirname(s.dir) != place(s.kind) or not is_dir(s.dir) { return none }
+    # All of it is gone at once. If its files went one by one, a program that brings it in step
+    # with a server at this moment would take them away there too.
+    alloc dir := path.join(path.dirname(s.dir), f".gone-{s.id}-{list_join([f"{x:02x}" for x in random_bytes(4)], "")}")
+    file_rename(s.dir, dir)
+    files.remove_tree(dir)
     return none
 }
 
-# The first one that can be written to; there is always one afterwards.
+# The first one that something new can be put into; there is always one afterwards.
 proc usual(kind, name) {
-    for s in all(kind) { if not s.readonly { return s } }
+    for s in all(kind) { if s.takes("VEVENT") { return s } }
     return make(kind, {name: name})
+}
+# The same for tasks. Where all others are for events alone there is a list for them, `tasks`.
+proc for_tasks(name, tasks) {
+    alloc list := all("calendars")
+    for s in list { if s.takes("VTODO") { return s } }
+    return make("calendars", list == [] ? {name: name} : {name: tasks, takes: ["VTODO"]})
+}
+
+# === What the user wants ====================================================
+
+# How the windows are to look, and what other programs have to know as well: `birthday_before`
+# are the reminders of birthdays, in seconds before the day (service.omg), `birthdays` whether
+# they are shown. {} when there is nothing that can be read.
+proc wishes_file(kind) { return path.join(place(kind), ".window.json") }
+proc wishes(kind) {
+    try {
+        alloc s := json.parse(utf8.clean(whole(wishes_file(kind))))
+        return type_of(s) == type_of({}) ? s : {}
+    } except e { return {} }
+}
+proc wish(kind, what) {
+    try {
+        make_all(place(kind))
+        save(wishes_file(kind), json.stringify({**wishes(kind), **what}))
+    } except e { }
+    return none
+}
+# The reminders of birthdays; what somebody else has written there may be anything.
+proc birthday_reminders() {
+    alloc s := wishes("calendars")
+    if not has_key(s, "birthday_before") or type_of(s.birthday_before) != type_of([]) or has_key(s, "birthdays") and s.birthdays == false { return [] }
+    return [n for n in s.birthday_before if type_of(n) == type_of(0) and n > -86400 and n <= 60 * 86400][:5]
 }
 
 # === Files with many of them ================================================
 
-# The events of a file, each with all that belongs to it: [{uid, text}]. Some files, such as
+# The events and tasks of a file, each with all that belongs to it: [{uid, text}]. Some files, such as
 # those from Google, have a whole calendar in one.
 proc events_in(data) {
     alloc out := []
@@ -319,7 +455,7 @@ proc events_in(data) {
         if cal.name != "VCALENDAR" { continue }
         alloc by := {}
         for c in cal.kids {
-            if not (c.name in ["VEVENT", "VTODO", "VJOURNAL"]) { continue }
+            if not is_one(c) { continue }
             alloc uid := ical.value(c, "UID", "")
             if uid == "" {
                 # the same file read twice must not give two of them
@@ -345,33 +481,68 @@ proc people_in(data) {
     }
     return out
 }
-# Puts all of a file into a shelf. {new, changed, same}: how many of each.
+proc units(kind, data) { return kind == "calendars" ? events_in(data) : people_in(data) }
+# The text with only the first of them in it, and the same one with another number.
+proc first_of(kind, said) {
+    alloc list := units(kind, said)
+    return length(list) == 0 ? said : list[0].text
+}
+proc with_uid(kind, said, uid) {
+    alloc c := kind == "contacts" ? card.read(said)[0] : ical.read(said)[0]
+    for k in kind == "contacts" ? [c] : [k for k in c.kids if is_one(k)] { ical.set(k, "UID", lines.line("UID", uid)) }
+    return ical.write(c)
+}
+
+# How new a version is: [the highest SEQUENCE of its parts, when it was changed the last time].
+proc age(kind, said) {
+    alloc [n, stamp] := [0, ""]
+    alloc parts := kind == "contacts" ? card.read(said) : lists.flatten([[k for k in c.kids if is_one(k)] for c in ical.read(said)])
+    for c in parts {
+        alloc [v, s] := [kind == "contacts" ? 0 : event.version(c), merge.stamp_of(c)]
+        if v > n { n := v }
+        if s > stamp { stamp := s }
+    }
+    return [n, stamp]
+}
+proc is_older(a, b) { return a[0] != b[0] ? a[0] < b[0] : a[1] < b[1] }
+
+# Puts all of a file into a shelf. {new, changed, same, older}: how many of each. An older version
+# than the one that is here does not take its place, and what is replaced is kept in .gone/.
 proc take_in(s, data) {
     s.look()
-    alloc out := {new: 0, changed: 0, same: 0}
-    alloc names := {}
-    for name, i in s.items { names[i.uid] := name }
+    alloc out := {new: 0, changed: 0, same: 0, older: 0}
+    alloc names := {i.uid: name for name, i in s.items}
     in_one_go(proc() {
-        for x in s.kind == "calendars" ? events_in(data) : people_in(data) {
-            alloc name := has_key(names, x.uid) ? names[x.uid] : ""
-            if name != "" and s.items[name].text == x.text { out.same += 1 continue }
-            names[x.uid] := s.put(name == "" ? file_name(x.uid, s.kind) : name, x.text)
-            if name == "" { out.new += 1 } else { out.changed += 1 }
-        }
+        for x in units(s.kind, data) { out[take_one(s, names, x)] += 1 }
         return none
     })
     return out
 }
+# One of them. `names` says in which file which number is. Returns what became of it.
+proc take_one(s, names, x) {
+    alloc name := has_key(names, x.uid) ? names[x.uid] : ""
+    if name == "" {
+        names[x.uid] := s.put(s.new_name(x.uid), x.text)
+        return "new"
+    }
+    s.part(name)
+    alloc now := s.items[name].text
+    if now == x.text { return "same" }
+    if is_older(age(s.kind, x.text), age(s.kind, now)) { return "older" }
+    s.lay_aside(name)
+    s.put(name, x.text)
+    return "changed"
+}
 # All of a shelf as one file.
 proc give_out(s) {
     s.look()
-    if s.kind == "contacts" { return list_join([i.text for name, i in s.items if i.card != none], "") }
+    if s.kind == "contacts" { return list_join([str.trim(i.text) + "\r\n" for name, i in s.items if i.card != none], "") }
     alloc cal := event.empty_calendar()
     append(cal.props, {group: "", name: "X-WR-CALNAME", params: {}, value: ical.text_out(s.name)})
     alloc zones := {}
     alloc rest := []
     for name, i in s.items {
-        for c in i.cal == none ? [] : i.cal.kids {
+        for c in i.several ? lists.flatten([c.kids for c in ical.read(i.text) if c.name == "VCALENDAR"]) : i.cal == none ? [] : i.cal.kids {
             # the zones that we know are described anew, from the first event on
             if c.name != "VTIMEZONE" { append(rest, c) }
             elif zone.known(ical.value(c, "TZID", ""), none) == "" { zones[ical.value(c, "TZID", "")] := c }

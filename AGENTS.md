@@ -121,9 +121,11 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
    a `bin/` that cannot rebuild the `src/` beside it.
 5. **Tests compare error kinds, never wording.** The text after
    `ValueError:` differs between back ends on purpose.
-6. **Leave the VS Code extension (`vscode/`) alone** unless the task is
-   about it, except for the two lists a new builtin must be added to
-   ([below](docs/agents/changing-omg.md#a-new-builtin)).
+6. **The VS Code extension (`vscode/`) knows nothing about OMG** but the
+   colours in its grammar. All the rest is `tools/lsp`, which it carries as
+   JavaScript, and `tools/debugger`
+   ([ADR 91](docs/adr/0091-one-language-server.md)). A new builtin goes into
+   `tools/lsp/words.omg` and the grammar ([below](docs/agents/changing-omg.md#a-new-builtin)).
 7. **Not to bring back:** the `omgc`, `omgcc` and `omgjs` binaries,
    `package.sh`, the `omglang-native` repository, committed web
    bundles. Their jobs are `omg --compile`, `--emit-c`, `--emit-js` and
@@ -152,17 +154,19 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `tools/os/` | OMG OS: kernel and drivers in raw mode, builder, installer |
 | `tools/desktop/`, `tools/ui/`, `tools/draw/`, `tools/apps/`, `tools/speech/`, `tools/typing/` | Its desktop: window server, shell, sound server, screen reader; the toolkit; the drawing library; the applications; the voice; Chinese, Japanese and Korean from the keyboard |
 | `tools/init/`, `tools/login/`, `tools/shell/`, `tools/unix/`, `tools/backup/`, `tools/power/` | Its first program, users and passwords, the command shell, commands, backups, batteries and lids |
+| `tools/sheet/` | Books of sheets: cells, 497 functions, undo, `.xlsx`, `.ods` and `.csv`, for the spreadsheet in `tools/apps/sheets/` |
 | `tools/lsp/`, `tools/debugger/` | For who writes programs in OMG: the language server and the debugger, for editors and as commands |
 | `tools/usb/` | Files of cameras and phones on USB |
 | `tools/camera/` | Webcams: the driver as a program, the command `camera` and the window |
 | `tools/touchpad/` | Touchpads of notebooks on I2C, as a program: the controller, HID over I2C, what fingers mean |
+| `tools/bluetooth/` | Keyboards and mice on Bluetooth, as a program: the adapter, HCI, pairing, HID |
 | `tools/wifi/` | Wireless networks, as a program: the adapter, 802.11, WPA2 and WPA3 |
 | `tools/` | Other large programs in OMG: HTTP server, SQL database, video player, readers for music files (`tools/audio`), web browser with its own JavaScript engine and TLS, the `nano` editor |
 | `docs/` | The human manual, numbered `01` to `12`; `docs/adr/` decisions, `docs/engineering/` dated notes |
 | `benchmarks/` | Two runners, 13 programs and a set of micro-benchmarks, and results worth keeping |
 | `ROADMAP.md`, `BACKLOG.md`, `STATUS.md`, `ARCHITECTURE.md`, `CHANGELOG.md` | The [engineering records](docs/adr/0001-engineering-records.md) |
 | `rust/` | Frozen Rust runtime. Do not touch |
-| `vscode/` | VS Code extension (TypeScript) |
+| `vscode/` | VS Code extension: the colours, the themes, and what starts the language server and the debugger (TypeScript) |
 | `web/` | Two pages that forward to the playground on the product site |
 
 ## Read next

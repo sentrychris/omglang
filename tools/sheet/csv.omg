@@ -1,0 +1,380 @@
+;;;omg
+
+# tools/sheet/csv.omg
+#
+# Tables as plain text, .csv and .tsv: a line for each row, and a comma, a semicolon or a tab
+# between the cells. Such a file says nothing about itself, so guess() has a look at it, and a
+# program can let the user correct what it has found:
+#
+#     alloc b := read_bytes("prices.csv")
+#     alloc how := csv.guess(b)                 # {charset, between, point, ...}
+#     alloc w := csv.read(b, how, "prices")
+#     csv.write(w, id, how)                     # bytes
+#
+# Only what is surely a number or a date becomes one. "007" and "+49 123" stay texts, "1.10" keeps
+# its zero, and nothing in such a file is ever a formula.
+
+import "std/bytes" as bytes
+import "std/str" as str
+import "../lang/say.omg" as say
+import "../lib/charset.omg" as charset
+import "../lib/charset_guess.omg" as charset_guess
+import "../lib/utf8.omg" as utf8
+import "book.omg" as book
+import "format.omg" as format
+import "grid.omg" as grid
+import "loading.omg" as loading
+import "looks.omg" as looks
+import "typed.omg" as typed
+import "values.omg" as v
+
+alloc BETWEEN := [",", ";", "\t", "|"]
+
+# What is usual where the user lives, for a new file.
+proc usual() {
+    alloc comma := say.decimal() == ","
+    return {charset: "UTF-8", mark: false, between: comma ? ";" : ",", point: comma ? "," : ".", quote: "\"", line: "\r\n"}
+}
+proc guess(b) {
+    alloc how := usual()
+    if length(b) == 0 { return how }
+    alloc marked := charset_guess.marked(b)
+    how.mark := marked[1] > 0
+    how.charset := marked[1] > 0 ? marked[0] : charset_of(b[:length(b) < 1048576 ? length(b) : 1048576])
+    alloc text := decoded(b[:length(b) < 262144 ? length(b) : 262144], how)
+    how.line := str.contains(text, "\r\n") ? "\r\n" : "\n"
+    if str.starts_with(text, "sep=") and length(text) > 5 { return {**how, between: text[4], point: point_of(text, text[4])} }
+    # the sign that stands equally often in each line, outside of quotes
+    alloc best := -1.0
+    for sign in BETWEEN {
+        alloc rows := cut(string_bytes(text), ascii(sign), 200)
+        if length(rows) > 1 and length(b) > 262144 { list_pop(rows) }
+        alloc sizes := {}
+        for row in rows { if length(row) > 1 or row[0] != "" { sizes[length(row)] := has_key(sizes, length(row)) ? sizes[length(row)] + 1 : 1 } }
+        alloc most := 0
+        alloc wide := 1
+        alloc all := 0
+        for n in dict_keys(sizes) {
+            all += sizes[n]
+            if sizes[n] > most or sizes[n] == most and int(n) > wide {
+                most := sizes[n]
+                wide := int(n)
+            }
+        }
+        if wide < 2 { continue }
+        alloc points := 1.0 * most / all + (wide > 2 ? 0.05 : 0.0)
+        if points > best + 0.0001 {
+            best := points
+            how.between := sign
+        }
+    }
+    if best < 0.0 { how.between := "," }
+    how.point := point_of(text, how.between)
+    return how
+}
+# The decimal sign: a comma can only be one when it does not separate the cells.
+proc point_of(text, between) {
+    alloc commas := 0
+    alloc points := 0
+    for row in cut(string_bytes(text), ascii(between), 500) {
+        for s in row {
+            alloc at := str.last_index_of(s, ",")
+            alloc at2 := str.last_index_of(s, ".")
+            if length(s) > 24 or at < 0 and at2 < 0 { continue }
+            alloc digits := 0
+            alloc odd := false
+            for c in s { if c >= "0" and c <= "9" { digits += 1 } elif c not in [",", ".", "-", "+", " ", "'"] { odd := true } }
+            if odd or digits == 0 or at2 >= 0 and str.index_of(s, ".") != at2 and at < 0 { continue }
+            # with three digits behind it it can be either
+            if at > at2 and length(s) - at != 4 { commas += 1 } elif at2 > at and length(s) - at2 != 4 { points += 1 }
+        }
+    }
+    if commas != points { return commas > points ? "," : "." }
+    return between == "," ? "." : say.decimal()
+}
+proc charset_of(b) {
+    alloc wide := charset_guess.in_twos(b)
+    if wide != "" { return wide }
+    alloc plain := true
+    for c in b { if c >= 0x80 { plain := false } }
+    if plain { return "UTF-8" }
+    alloc set := charset.open("UTF-8")
+    # the end may be in the middle of a letter
+    if charset.decode(set, b, 0, length(b), []) >= length(b) - 3 { return "UTF-8" }
+    alloc list := charset_guess.sets(b, charset_guess.language_of(say.locale()), charset_guess.FILE)
+    return length(list) > 0 ? list[0] : "WINDOWS-1252"
+}
+proc decoded(b, how) {
+    if how.mark { b := b[charset_guess.marked(b)[1]:] }
+    alloc text := how.charset == "UTF-8" ? utf8.clean(b) : utf8.encode(charset.to_points(charset.open(how.charset), b))
+    return "\0" in text ? str.replace_all(text, "\0", "") : text
+}
+
+# The cells of each row, at most `most` rows with -1 for all.
+proc cut(b: Bytes, sign: Int, most: Int) {
+    alloc rows := []
+    alloc row := []
+    alloc i := 0
+    alloc n := length(b)
+    alloc open := false
+    if n == 0 { return rows }
+    loop true {
+        alloc s := none
+        # blanks in front of a cell in quotes do not belong to it, nor those behind it
+        alloc k := i
+        loop k < n and b[k] == 32 { k += 1 }
+        if k < n and b[k] == 34 and not open {
+            alloc out := []
+            alloc at := k + 1
+            alloc from := at
+            alloc odd := false               # there was one in the middle that is not written twice
+            loop at < n {
+                if b[at] != 34 {
+                    if odd and b[at] == 10 { break }
+                    at += 1
+                    continue
+                }
+                if at + 1 < n and b[at + 1] == 34 {
+                    append(out, bytes_to_string(b[from:at + 1]))
+                    at += 2
+                    from := at
+                    continue
+                }
+                k := at + 1
+                loop k < n and b[k] == 32 { k += 1 }
+                if k >= n or b[k] == sign or b[k] == 10 or b[k] == 13 {
+                    append(out, bytes_to_string(b[from:at]))
+                    s := list_join(out, "")
+                    i := k
+                    break
+                }
+                odd := true
+                at += 1
+            }
+            # none closes it: it is a sign as any other, and so are all that follow
+            if at >= n { open := true }
+        }
+        if s == none {
+            alloc from := i
+            loop i < n and b[i] != sign and b[i] != 10 and b[i] != 13 { i += 1 }
+            s := from == i ? "" : bytes_to_string(b[from:i])
+        } elif "\r" in s { s := str.replace_all(str.replace_all(s, "\r\n", "\n"), "\r", "\n") }
+        append(row, s)
+        if i < n and b[i] == sign {
+            i += 1
+            continue
+        }
+        append(rows, row)
+        row := []
+        if i < n and b[i] == 13 { i += 1 }
+        if i < n and b[i] == 10 { i += 1 }
+        if i >= n or most >= 0 and length(rows) >= most { return rows }
+    }
+}
+
+# A cell as [value, format]. `how.texts` makes everything a text.
+proc meant(s: String, how) {
+    alloc n := length(s)
+    if n == 0 { return [none, ""] }
+    if (s[0] == " " or s[n - 1] == " ") and n < 60 {
+        # blanks around a number mean nothing, and those around a text stay
+        alloc inner := str.trim(s)
+        alloc [x, code] := inner == "" ? ["", ""] : meant(inner, how)
+        return type_of(x) == 4 or type_of(x) == 1 ? [s, ""] : [x, code]
+    }
+    return bare(s, how)
+}
+proc bare(s: String, how) {
+    alloc b := string_bytes(s)
+    alloc n := length(b)
+    if n > 40 or b[n - 1] < 32 or b[0] < 32 or has_key(how, "texts") and how.texts { return [s, ""] }
+    alloc c := b[0]
+    if n == 1 and (c < 48 or c > 57) { return [s, ""] }
+    if c == 35 and has_key(v.ERRORS, s) { return [v.ERRORS[s], ""] }
+    if not (c >= 48 and c <= 57 or c == 45 or c == 46 or c == 44 or c == 40 or c >= 128 or c == 36 or c == 43) {
+        if n < 6 {
+            alloc big := str.to_upper(s)
+            if big == "TRUE" { return [true, ""] }
+            if big == "FALSE" { return [false, ""] }
+        }
+        return [s, ""]
+    }
+    # the simplest ones, which are most of them
+    alloc i := c == 45 ? 1 : 0
+    alloc point := -1
+    alloc digits := 0
+    alloc sign := ascii(how.point)
+    loop i < n {
+        if b[i] >= 48 and b[i] <= 57 { digits += 1 } elif b[i] == sign and point < 0 { point := i } else { break }
+        i += 1
+    }
+    alloc start := c == 45 ? 1 : 0
+    if i == n and digits > 0 {
+        # zeros in front are of a number that is a name: 007
+        if b[start] == 48 and n - start > 1 and point != start + 1 { return [s, ""] }
+        # more digits than a number can have here
+        if digits > 15 and point < 0 or point == n - 1 { return [s, ""] }
+        alloc x := float(sign == 46 ? s : str.replace_all(s, how.point, "."))
+        return [x, point >= 0 and b[n - 1] == 48 ? "0." + str.repeat("0", n - 1 - point) : ""]
+    }
+    if c == 43 or b[start] == 48 and start + 1 < n and b[start + 1] >= 48 and b[start + 1] <= 57 and str_find(s, "-") < 0 and str_find(s, "/") < 0 and str_find(s, ".") < 0 and str_find(s, ":") < 0 { return [s, ""] }
+    alloc r := how.point == say.decimal() ? typed.read(s) : (typed.number(s, how.point, how.point == "." ? "," : ".") ?? typed.moment(s))
+    if r == none { return [s, ""] }
+    alloc kind := format.kind(r[1] ?? "")
+    if format.is_moment(kind) {
+        # "1-2" or "May 5" may be anything; a date in a table has a year, and a time a colon
+        alloc parts := 0
+        for x2 in b { if x2 == 45 or x2 == 47 or x2 == 46 or x2 == 58 { parts += 1 } }
+        if parts < 2 and not (kind in ["time", "elapsed"] and str.contains(s, ":")) { return [s, ""] }
+    }
+    # 1e5 is a number only with a point or a sign in it, since 12E3 can be the name of a thing
+    if kind == "scientific" and point < 0 and str_find(s, "+") < 0 and str_find(s, "-") < 0 { return [s, ""] }
+    return [r[0], r[1] ?? ""]
+}
+
+proc read(b, how, name) {
+    alloc w := book.Work()
+    alloc id := w.first(name)
+    alloc text := decoded(b, how)
+    alloc rows := cut(string_bytes(text), ascii(how.between), -1)
+    if length(rows) > 0 and length(rows[0]) > 0 and str.starts_with(rows[0][0], "sep") and (rows[0][0] == "sep=" or rows[0][0] == "sep=" + how.between) { rows := rows[1:] }
+    alloc cut_off := false
+    alloc looks_of := {"": -1}
+    alloc widths := []
+    for r, row in rows {
+        if r > book.DOWN {
+            cut_off := true
+            break
+        }
+        if (r & 255) == 0 { loading.breathe(w) }
+        for c, s in row {
+            if s == "" { continue }
+            if c > book.RIGHT {
+                cut_off := true
+                break
+            }
+            alloc [x, code] := meant(s, how)
+            w.book.put(id, r, c, x)
+            if code != "" {
+                if not has_key(looks_of, code) { looks_of[code] := looks.number(w.book, {code: code}) }
+                w.book.put_look(id, r, c, looks_of[code])
+            }
+            if type_of(x) == 4 and "\n" in x { w.book.put_look(id, r, c, looks.number(w.book, {wrap: true})) }
+            loop length(widths) <= c { append(widths, 0) }
+            if r < 1000 and length(s) > widths[c] { widths[c] := length(s) }
+        }
+    }
+    # columns as wide as what is in them, since the file cannot say it
+    alloc sizes := {}
+    for c2, n in widths { if n > 11 { sizes[c2] := (n > 40 ? 40 : n) * 7 + 10 } }
+    alloc about := w.about_sheet(id)
+    about.widths := sizes
+    if cut_off { w.strange["cut"] := true }
+    w.csv := how
+    w.active := id
+    w.begin_here()
+    return w
+}
+
+# --- writing ------------------------------------------------------------------------------------------
+
+alloc MOST := 200_000_000                    # cells, empty ones too: a separator for each
+
+# One sheet. Numbers are written with all of their digits, and dates in the way that everybody reads alike,
+# 2026-12-29.
+proc write(w, id, how) {
+    w.book.enter()
+    alloc [rows, columns] := grid.extent(id)
+    if rows * columns > MOST { book.cannot("The last cell of this sheet is {1}: too far away for a .csv file.", v.cell_name(rows - 1, columns - 1)) }
+    alloc out := []
+    alloc pieces := []
+    alloc size := 0
+    # rows that are empty are written many at once
+    alloc parts := grid.parts(id)
+    alloc bare := str.repeat(how.between, columns < 1 ? 0 : columns - 1) + how.line
+    alloc skip := 0
+    for r in 0..rows {
+        if skip > 0 {
+            skip -= 1
+            continue
+        }
+        if r & 127 == 0 and r + 128 <= rows and length(parts[r >> 7]) == 0 {
+            append(pieces, encoded(list_join(out, "") + str.repeat(bare, 128), how))
+            loading.breathe(w)
+            out := []
+            size := 0
+            skip := 127
+            continue
+        }
+        # rows are as long as they need to be, but not shorter than the first one
+        alloc row := []
+        for c in 0..columns { append(row, quoted(as_text(grid.value(id, r, c), w.code(id, r, c), how), how)) }
+        alloc line := list_join(row, how.between) + how.line
+        append(out, line)
+        size += length(line)
+        if size > 65536 {
+            append(pieces, encoded(list_join(out, ""), how))
+            loading.breathe(w)
+            out := []
+            size := 0
+        }
+    }
+    append(pieces, encoded(list_join(out, ""), how))
+    return bytes.concat(how.mark ? [encoded("\u{feff}", how), *pieces] : pieces)
+}
+# Letters that the old set does not have become a question mark: fits() says before whether there are any.
+proc encoded(s, how) {
+    if how.charset == "UTF-8" { return string_bytes(s) }
+    alloc set := charset.open(how.charset)
+    alloc points := utf8.cps(s)
+    alloc out := []
+    alloc at := 0
+    loop at < length(points) {
+        at := charset.encode(set, points, at, out)
+        if at < length(points) {
+            charset.encode(set, [63], 0, out)
+            at += 1
+        }
+    }
+    charset.finish(set, out)
+    return to_bytes(out)
+}
+proc quoted(s, how) {
+    alloc b := string_bytes(s)
+    alloc n := length(b)
+    if n == 0 { return s }
+    alloc sign := ascii(how.between)
+    alloc odd := b[0] == 32 or b[n - 1] == 32
+    for c in b { if c == sign or c == 34 or c == 10 or c == 13 { odd := true } }
+    return odd ? "\"" + str.replace_all(s, "\"", "\"\"") + "\"" : s
+}
+proc as_text(x, code, how) {
+    alloc k := type_of(x)
+    if k == 0 { return "" }
+    if k == 4 { return x }
+    if k == 1 { return x ? "TRUE" : "FALSE" }
+    if k == 5 { return x[1] }
+    alloc kind := format.kind(code)
+    alloc s := ""
+    if format.is_moment(kind) and format.is_date(x) and (x >= 0.0 or kind != "time") {
+        alloc t := format.parts_of(x)
+        if kind == "elapsed" { return format.show(x, t.ms != 0 ? "[h]:mm:ss.000" : "[h]:mm:ss") }
+        alloc time := t.ms != 0 ? format.show(x, "hh:mm:ss.000") : (t.second != 0 or kind == "time" ? format.show(x, "hh:mm:ss") : format.show(x, "hh:mm"))
+        if kind == "time" and t.days == 0 { return time }
+        alloc day := f"{t.year:04}-{t.month:02}-{t.day:02}"
+        return kind == "date" and time == "00:00" ? day : day + " " + time
+    }
+    if kind == "percent" {
+        s := v.plain_number(v.number_from(typed.shifted(x, 2))) + "%"
+    } else {
+        s := v.plain_number(x)
+        # 3.50 stays 3.50 if that is all there is to it
+        alloc places := format.places(code)
+        if kind in ["number", "currency"] and places > 0 and places < 10 and str_find(s, "e") < 0 and str_find(s, "E") < 0 {
+            alloc at := str_find(s, ".")
+            alloc have := at < 0 ? 0 : length(s) - at - 1
+            if have < places { s := (at < 0 ? s + "." : s) + str.repeat("0", places - have) }
+        }
+    }
+    return how.point == "." ? s : str.replace_all(s, ".", how.point)
+}

@@ -1,9 +1,10 @@
-<!-- Translated from English page b3a687d9. -->
+<!-- Translated from English page fea30589. -->
 
 # Film
 
 Riproduce film con il loro suono e i sottotitoli: file che finiscono in `.mp4`, `.mov`, `.mkv` o
 `.webm`.
+Anche registrazioni della televisione e di videocamere: `.ts`, `.mts` e `.m2ts`.
 
 Ne apra uno con due clic in [File](files.md), lo lasci cadere sulla finestra, o prema `Ctrl+O`.
 Quando riapre un film, continua da dove si era fermato.
@@ -39,5 +40,5 @@ Molti film hanno dei capitoli. Gli spazi vuoti nella linea sotto l’immagine mo
 - `Home`: l’inizio
 - `Q`: chiude la finestra
 
-Conosce immagini in H.264, VP8, VP9 e AV1, e suono in AAC, AC-3, MP3, Opus, Vorbis e FLAC. Le canzoni sono
+Conosce immagini in H.264, MPEG-2, VP8, VP9 e AV1, e suono in AAC, AC-3, MP3, MP2, Opus, Vorbis e FLAC. Le canzoni sono
 per [Musica](music.md).

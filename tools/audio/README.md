@@ -24,10 +24,12 @@ audio.close(song)
 | File | What it reads |
 | ---- | ------------- |
 | `audio.omg` | any of them: `open(path, quick)`, `kind(song)`, `close(song)` |
+| `mp2.omg` | MP2 and MP1, the sound of television, for [the films](../../docs/10-video.md); files of their own (`.mp2`) are not opened |
 | `mp3.omg` | MP3: MPEG 1, 2 and 2.5, layer III, any rate and way to join channels, without the silence that encoders put in front |
 | `flac.omg` | FLAC, 4 to 32 bits, up to eight channels |
 | `ogg.omg`, with `vorbis.omg`, `opus.omg` (`silk.omg`, `celt.omg`, `odds.omg`) | Ogg Vorbis and Opus, also several songs one after the other in a file |
 | `m4a.omg`, with `alac.omg` | MP4 files with AAC-LC or Apple Lossless, and bare AAC (`.aac`). The AAC decoder and the MP4 reader are those of the film player (`tools/video`) |
+| `beside.omg`, `heaac.omg` | all of HE-AAC, if somebody has built the program for it: see below |
 | `dolby.omg`, with `ac3.omg` | AC-3 and E-AC-3 (Dolby Digital, Dolby Digital Plus), as files and in films, any number of channels mixed to two as the file says it |
 | `wav.omg` | WAV and AIFF: whole and floating point numbers, A-law and mu-law |
 | `tags.omg` | title, artists, album, genre, year, number, cover, loudness: ID3, APE, the comments of FLAC, Vorbis and Opus, MP4, RIFF and AIFF |
@@ -60,9 +62,12 @@ and `seek(moment)`.
 - The channels that E-AC-3 adds for seven loudspeakers and more: the six that every
   such file has are played, which hold all of the sound. Nor what E-AC-3 can say to take away the noise in front
   of sudden sounds.
-- HE-AAC sounds muffled: its upper half of the pitches is not made
-  (`aac.omg` says so in `info().sbr`).
-- MP2, WMA, APE, Musepack, WavPack, DSD, FLAC in Ogg, ADPCM in WAV files, and
+- HE-AAC sounds muffled: its upper half of the pitches is made only by a program of its own, because
+  [patents](../../docs/10-video.md#patents) cover it, and nothing here comes with that
+  ([decision 69](../../docs/adr/0069-the-high-tones-of-he-aac-are-left-out-of-builds.md)).
+  `bin/omg --build tools/audio/heaac.omg omg-sound-heaac` makes it; put it beside the player or into a folder of `PATH`.
+  `beside.omg` starts it, and `kind(song)` says "HE-AAC" then. Tests: `tests/run.sh heaac`.
+- Files in MP2 (films have it), WMA, APE, Musepack, WavPack, DSD, FLAC in Ogg, ADPCM in WAV files, and
   MP4 files in fragments.
 - Of more than 16 bits the upper 16 are played.
 

@@ -68,6 +68,66 @@ same as a border for "less than nothing"), and some are in what x264 never write
 The same can be done after a large change of the decoder: make many clips, compare all
 of them, and see which mistakes nobody would notice.
 
+## Pictures made of two fields
+
+`fields/` has 17 raw H.264 films as camcorders and television make them. The eleven whose names begin with `fld`
+come from `fields/make.py FOLDER FROM TO`, which writes films at random: pictures of one field, of two, and those
+that mix both, in any order, every way to cut a square, references to fields and frames of all kinds in lists that are
+put in another order, long-term ones, weights, all kinds of direct prediction. No encoder at hand writes single
+fields. The six with an `x` are interlaced films of libx264 with settings picked at random; they have what
+the others leave out, the numbers of the transform and the arithmetic coder.
+
+1,200 and 237 of them were the same as from ffmpeg 6.1.1, with two things to know:
+
+- **`ffmpeg -threads 1`**: with several threads it gives other pictures for some of these films, and not always the same ones;
+- in the second field of a B picture that is built from the first, it reads for direct prediction what lay there before.
+  `make.py` leaves that out.
+
+Of 600 small mistakes in the lines that are new for fields, 436 changed one of 260 films, and these 17 notice all of them.
+The others are mostly in what is only for damaged films or for several processors, or only make a buffer larger.
+
+## MPEG-2 and MPEG-1
+
+`mpeg2/make.py OUT SEED [old]` writes a film at random that uses what the standard allows for 4:2:0: pictures of one and of
+two fields, all kinds of motion, both scans and both tables of codes, matrices, vectors that hide errors. `old` is
+MPEG-1. 14 are checked in (`2-SEED.pk`, `1-SEED.pk`: each picture with its length in front), and `sums.txt` has the Adler-32
+of each picture, all three planes one after the other. The standard leaves open how exactly the transform is
+rounded, so two right decoders differ a little. This one was therefore compared in four ways:
+
+- **The transform alone, with the exact formula**: `python3 mpeg2/exact.py` follows IEEE 1180, which says how good
+  a transform has to be. It is never more than 1 beside, for about one sample in a thousand; the mean square error is 0.0011,
+  and 0.02 are allowed. `mpeg2_test.omg` looks that the decoder's quicker way has the same results as the sums in there.
+- **Films of an encoder, with ffmpeg 6.1.1 as it is** (`-idct faani`, which calculates with fractions): eight films of
+  ffmpeg's encoder, 800 pictures. No sample is more than 2 beside, and at most 0.24 % differ at all. The same holds for
+  three real recordings of television from ffmpeg's test files (`scte20.ts`, `mpeg2_field_encoding.ts`, `mp3ac325-4864-small.ts`,
+  246 pictures), but for two pictures of which a part is missing: each decoder fills holes in its own way.
+- **Random films, with ffmpeg repaired in three places**, but with its own transform: 240 films, 1,853 pictures, no
+  sample more than 1 beside. Random films go to limits that encoders stay away from, and there ffmpeg 6.1.1 does not do
+  what the standard says: it does not limit the numbers of a block to -2048 to 2047, does not leave a 0 as it is in
+  MPEG-1, and takes vectors in whole samples for halves where a B picture of MPEG-1 leaves out squares. As it is, it differs
+  a lot in such films. Nobody has told its makers.
+- **Random films, with this repaired ffmpeg and our own transform in it**, written plainly: 1,000 films, all the same. That
+  finds every mistake outside of the transform, and says nothing about the transform.
+
+`sums.txt` comes from the last of these. Of 500 small mistakes in the decoder, 399 changed one of 181 films, or stopped it, and these 14 notice all of those. `mpeg2_test.omg` also decodes damaged films twice, with
+others in between: the same must come out.
+
+## Recordings
+
+`ts/` has five recordings made with ffmpeg, and beside each what a reader has to find in it: how long it is, its tracks, all
+packets with their times, length and sum, and the sums of the pictures.
+
+| File | What it is |
+| ---- | ---------- |
+| `camera.m2ts` | as from a camcorder: pieces of 192 bytes, interlaced H.264, AC-3 |
+| `wrap.ts` | interlaced MPEG-2 and MP2 in German; the clock starts anew in the middle, as it does every 26 hours |
+| `joined.ts` | two recordings one behind the other, so the clock jumps by five minutes; H.264 and AAC |
+| `latm.ts` | AAC packed as European stations do (LATM) |
+| `subtitles.ts` | MPEG-2 with the subtitles of television |
+
+`ts_test.omg FOLDER` compares them, jumps in them, and reads 60 of which pieces are lost, wrong or too many. `--make FILE`
+writes what it finds, which was compared with ffprobe and ffmpeg (for MPEG-2 with the one that has our transform, see above).
+
 ## VP8
 
 `vp8/` has 27 tiny films, 1 to 40 pixels wide and high, and `sums.txt` the Adler-32 of
@@ -324,6 +384,14 @@ The eleven were chosen from 80 as above: of 869 mistakes in `drawn.omg`, 559 cha
 notice all of those. The others change nothing, or only for damaged files, or are in what makes a picture smaller and
 larger; for that `films_test.omg` has checks of its own.
 
+Television sends subtitles as pictures too. `drawn/television.py FOLDER FROM TO` makes films with those (DVB, by ETSI
+EN 300 743) and what has to be seen when: regions, objects used several times, all ways to pack rows, colours that change.
+3,400 came out as expected, 1,120 pictures of 300 films were the same as from ffmpeg 6.1.1, and so were the 66 of a real
+recording. With `FFMPEG=1` it leaves out what ffmpeg does in another way: a colour that "changes nothing" shifts what follows, a
+last short colour is ignored, and an object that no region shows ends the packet. Pictures packed as in PNG
+(`object_coding_method` 2) are only in our own films; ffmpeg does not read them. `drawn/television/` has eleven,
+chosen as above: of 569 small mistakes 485 were noticed by any film, and these eleven notice all of those.
+
 ## Sound
 
 | File | What it is |
@@ -357,3 +425,55 @@ a = np.fromfile('ours.raw', '<i2').astype(int)
 b = np.fromfile('theirs.raw', '<i2').astype(int)
 print(len(a), len(b), abs(a - b).max())"     # 79872 79872 1
 ```
+
+## HE-AAC
+
+`heaac/` has 36 tiny files, and `heaac_test.omg` does with them what `web_test.omg` does with the films
+above: every block has to have the sum that is written down, and damaged files have to sound the same twice. [`../heaac.sh`](../heaac.sh) is a
+suite of its own, because [OMG does not come with this decoder](../../docs/10-video.md#patents).
+
+`make.omg` writes such files. The AAC with the lower half of the pitches comes from a file, and what is said about the upper half is drawn: headers, how a
+block is divided, codes, loudness, noise, tones, the stereo of version 2. Its first lines list what can be asked for.
+
+```sh
+ffmpeg -f lavfi -i "aevalsrc=0.05*(random(0)-0.5)+0.01*sin(2*PI*t*1700):s=24000:d=2" \
+    -c:a aac -b:a 20k -cutoff 12000 -aac_pns 0 core.aac      # one channel; for version 2 it has to be one
+bin/omg --build tests/video/heaac/make.omg make
+bin/omg --build tests/video/heaac/heaac_test.omg heaac_test
+./make core.aac 1.aac 1 40                                   # seed 1, 40 blocks
+./make core.aac 2.aac 2 40 ps                                # version 2
+./heaac_test --sums 1.aac 2.aac 1.aac:jump
+./heaac_test tests/video/heaac --broken 1 10000              # damaged ones
+```
+
+The sums are what our decoder gives, after it had been compared without rounding. About 1,000 files made at random, with
+18 kinds of AAC in them, were compared with ffmpeg 6.1.1. That differs from the standard (ISO/IEC 14496-3), or from
+Fraunhofer's decoder (fdk-aac 2.0.2) where the standard can be read in two ways, in places that no usual file shows, and was changed there for this:
+
+- Single tones stay at their pitch when the bands change. ffmpeg keeps the number of the band.
+- Two channels that are coupled share how much less tonal their bands are made, but only for the bands that there are.
+- When a header turns the smoothing of the loudness on, the blocks before it count.
+- The lowest bands of version 2 are mirrored, and so is the way from one set of numbers to the next, at both of its ends.
+- A block that says nothing about the two sides goes on with the numbers from before. The phases are smoothed in any case, there are none
+  if the header does not promise them, and none are left over from a header with 34 groups. The echo of bands that are no longer there fades by itself.
+- What makes the copies less tonal is worked out with 64 bits.
+
+Then all but a dozen were the same: no block was more than a five-thousandth of its loudness away. The dozen has 44100 or 48000 in the AAC and bands
+without any sound, which are made up to 100,000 times louder, and the rounding of ffmpeg's 32 bits with them. That it is the rounding was tried with AAC
+of clear tones, where 34 of 72 files differ by up to a two-hundredth: when a ten-millionth of the loudest band is added to our own
+bands by chance, our sound changes in the same blocks by as much. All 71
+files of the standard's conformance set whose names begin with `al_sbr` came out the same too, and so did five for which ffmpeg's own tests
+have the sound of the reference decoder (at most 1.5 of 32,768 away), and 12 files of Fraunhofer's encoder in all three decoders.
+Ubuntu's copy of Fraunhofer's library refuses HE-AAC; ours was built from its source.
+
+The bands themselves were compared in another 306 files with a header in every block, 18,000 of them. `heaac_test.omg` works out the
+bands of 18,432 headers and compares the sum of all.
+
+The 36 were chosen from 450 as [the clips of H.264](#clips-at-random) were, with one small mistake at a time: they notice 733 of 796. The
+other 63 were read one by one. They change nothing, or only what is done with damaged files. One showed what the random files left out, namely clicks out of silence, for which a rule
+of the standard is made; three files have them now. A name
+in `sums.txt` may have a word behind it. `:half` is the same file with the word that its rate is not to be doubled, `:late` is without its
+first two blocks and so without a header, and `:jump` begins again in the middle after its end.
+
+`clip.mp4`, `clip.mkv`, `v1.m4a` and `v2.aac` are for `programs_test.omg`, which plays them with the parts of OMG Music and OMG Films, with and without
+the program that they start. The pictures are those of `../clip.mp4`, the sound is from `make.omg`.

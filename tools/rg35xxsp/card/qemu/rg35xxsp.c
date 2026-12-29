@@ -29,6 +29,9 @@
 #include "hw/sd/allwinner-sdhost.h"
 #include "hw/sd/sd.h"
 #include "hw/timer/allwinner-a10-pit.h"
+#include "hw/usb.h"
+#include "hw/usb/hcd-ehci.h"
+#include "hw/usb/hcd-ohci.h"
 #include "hw/watchdog/allwinner-wdt.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
@@ -62,6 +65,11 @@
 #define DE_END 0x01400000u
 #define DMA 0x03002000u
 #define CODEC 0x05096000u
+#define PWM 0x0300A000u
+#define USB_PHY 0x05100400u
+#define USB_EHCI 0x05101000u
+#define USB_OHCI 0x05101400u
+#define USB_PMU 0x05101800u
 
 typedef struct {
     MachineState parent;
@@ -71,6 +79,9 @@ typedef struct {
     AWI2CState r_i2c;
     AwWdtState wdt;
     AwA10PITState pit;
+    EHCISysBusState ehci;
+    OHCISysBusState ohci;
+    bool usb_power;
     MemoryRegion sram, dev, fold_col, fold_row;
     uint8_t *reg;                       /* every register, as written */
     BlockBackend *card;
@@ -83,7 +94,11 @@ typedef struct {
     FILE *sound;
     char *sound_file;
     uint32_t level[9];                  /* what the outside does to the pins */
+    uint32_t panel_was, panel_word;     /* its pins as last seen, the bits that came so far */
+    int panel_bits;
+    bool panel_awake, panel_shows, panel_deaf;
     char *memory, *wrong, *speed;
+    bool adapter;                       /* plugged in from the start */
 } Sp;
 
 #define TYPE_SP MACHINE_TYPE_NAME("rg35xxsp")
@@ -91,6 +106,8 @@ DECLARE_INSTANCE_CHECKER(Sp, SP, TYPE_SP)
 
 static inline uint32_t rd(Sp *s, uint32_t a) { return ldl_le_p(s->reg + (a - DEV_BASE)); }
 static inline void wr(Sp *s, uint32_t a, uint32_t v) { stl_le_p(s->reg + (a - DEV_BASE), v); }
+/* The light behind the screen: its channel runs, and is up for a part of the time. */
+static inline bool lit(Sp *s) { return (rd(s, PWM + 0x40) & 1) && (rd(s, PWM + 0x64) & 0xffff); }
 
 /* === The power chip ======================================================= */
 
@@ -112,7 +129,20 @@ static void memory_volts(void);
 static bool dram_kind(Sp *s);
 
 static int pmic_event(I2CSlave *i, enum i2c_event e) { PMIC(i)->count = 0; return 0; }
-static uint8_t pmic_recv(I2CSlave *i) { Pmic *p = PMIC(i); return p->regs[p->ptr++]; }
+/* The current from the battery is made up, so that a test sees which parts are off: 90
+ * for all that is always on, 120 for the light, 80 for the picture, 80 for a processor
+ * that runs faster than 1 GHz. */
+static uint8_t pmic_recv(I2CSlave *i)
+{
+    Sp *s = SP(qdev_get_machine());
+    Pmic *p = PMIC(i);
+    if (p->ptr == 0xca) {
+        int most = 90 + lit(s) * 120 + (rd(s, TCON_LCD) >> 31) * 80 + ((rd(s, CCU) >> 8 & 0xff) >= 42) * 80;
+        p->regs[0xca] = most >> 8;
+        p->regs[0xcb] = most;
+    }
+    return p->regs[p->ptr++];
+}
 static int pmic_send(I2CSlave *i, uint8_t v)
 {
     Pmic *p = PMIC(i);
@@ -131,6 +161,8 @@ static void pmic_init(Object *o)
     p->regs[0x00] = 0x08;       /* there is a battery */
     p->regs[0x20] = 0x01;       /* switched on by its key */
     p->regs[0xa4] = 77;         /* percent */
+    p->regs[0xc4] = 3900 >> 8;  /* millivolts */
+    p->regs[0xc5] = 3900 & 0xff;
 }
 static void pmic_class(ObjectClass *c, const void *d)
 {
@@ -269,6 +301,83 @@ static void pin_set(Sp *s, int b, int p, int v)
     pin_irq(s, b);
 }
 
+/* === The panel ============================================================
+ *
+ * Port I: 8 select, 9 clock, 10 data, 14 reset (0: it is held), 15 its power. It takes
+ * words of nine bits, the first one says whether the other eight are data. Without power
+ * or in reset it forgets all; it shows a picture when it has been told how to work
+ * (some data), to wake up (0x11) and to show (0x29). */
+
+static void panel_pins(Sp *s)
+{
+    uint32_t now = 0;
+    for (int p = 8; p < 16; p++) if (pin_mode(s, 8, p) == 1) now |= rd(s, PIO + 8 * 0x24 + 0x10) & 1u << p;
+    uint32_t was = s->panel_was, up = now & ~was;
+    s->panel_was = now;
+    if ((now >> 14 & 3) != 3) {
+        if ((was >> 14 & 3) != (now >> 14 & 3)) qemu_log_mask(LOG_GUEST_ERROR, "panel: %s\n", now >> 15 & 1 ? "in reset" : "without power");
+        s->panel_awake = s->panel_shows = false;
+        s->panel_deaf = true;
+        return;
+    }
+    if (now >> 8 & 1) { s->panel_bits = s->panel_word = 0; return; }
+    if (!(up >> 9 & 1) || ++s->panel_bits > 9) return;
+    s->panel_word = s->panel_word << 1 | (now >> 10 & 1);
+    if (s->panel_bits < 9) return;
+    if (s->panel_word >> 8) { s->panel_deaf = false; return; }
+    switch (s->panel_word) {
+    case 0x10: s->panel_awake = false; break;
+    case 0x11: s->panel_awake = !s->panel_deaf; break;
+    case 0x28: s->panel_shows = false; break;
+    case 0x29: s->panel_shows = true; break;
+    default: return;
+    }
+    qemu_log_mask(LOG_GUEST_ERROR, "panel: told 0x%02x, %s and %s\n", s->panel_word, s->panel_awake ? "awake" : "asleep",
+                  s->panel_shows ? "shows" : "shows nothing");
+}
+
+/* === The USB socket =======================================================
+ *
+ * `qom-set /machine adapter true` plugs in an adapter with what -device has put on the bus
+ * usb-bus.0. The controllers can be reached when their clocks run and their resets have
+ * ended. They see the devices when the socket gives power and belongs to them, and the part
+ * that carries the bits is awake. */
+
+static void usb_reach(Sp *s)
+{
+    uint32_t gate = rd(s, CCU + 0xa8c), clock = rd(s, CCU + 0xa70);
+    memory_region_set_enabled(sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->ehci), 0), gate >> 4 & gate >> 20 & 1);
+    memory_region_set_enabled(sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->ohci), 0), gate & gate >> 16 & clock >> 31 & 1);
+}
+
+static void usb_look(Sp *s)
+{
+    bool adapter = s->level[8] >> 4 & 1;
+    bool gives = pin_mode(s, 8, 16) == 1 && (rd(s, PIO + 8 * 0x24 + 0x10) >> 16 & 1) && (PMIC(s->pmic)->regs[0x19] >> 4 & 1);
+    bool awake = (rd(s, CCU + 0xa70) >> 29 & 3) == 3 && (rd(s, CCU + 0xa78) >> 29 & 3) == 3
+        && !(rd(s, USB_PHY + 0x10) & 8) && !(rd(s, USB_PMU + 0x10) & 8) && !(rd(s, 0x05310810) & 8);
+    bool ours = !(rd(s, USB_PHY + 0x20) & 1) && (rd(s, USB_PMU) & 0x701) == 0x701 && (rd(s, USB_PHY) >> 14 & 3) == 2;
+    bool now = adapter && gives && awake && ours;
+    if (now != s->usb_power)
+        qemu_log_mask(LOG_GUEST_ERROR, "usb: devices %s (adapter %d, power %d, awake %d, routed %d)\n",
+                      now ? "work" : "are off", adapter, gives, awake, ours);
+    s->usb_power = now;
+    USBBus *bus = USB_BUS(qdev_get_child_bus(DEVICE(&s->ehci), "usb-bus.0"));
+    USBPort *p;
+    QTAILQ_FOREACH(p, &bus->used, next) {
+        if (!p->dev || p->dev->attached == now) continue;
+        if (now) usb_device_attach(p->dev, &error_abort); else usb_device_detach(p->dev);
+    }
+}
+
+static bool get_adapter(Object *o, Error **e) { return SP(o)->adapter; }
+static void set_adapter(Object *o, bool v, Error **e)
+{
+    Sp *s = SP(o);
+    s->adapter = v;
+    if (s->spi[57]) pin_set(s, 8, 4, v); else s->level[8] = deposit32(s->level[8], 4, 1, v);
+}
+
 /* === Screen =============================================================== */
 
 /* The display engine can be reached when its clocks run, its reset has ended
@@ -291,6 +400,7 @@ static void vsync(void *o)
     }
     /* `eject -f sd0` in the monitor pulls the card out, `change sd0 FILE raw` puts it in. */
     pin_set(s, 5, 6, !s->card || !blk_is_inserted(s->card));
+    usb_look(s);
     timer_mod(s->vsync, now + NANOSECONDS_PER_SECOND / 60);
 }
 
@@ -303,7 +413,9 @@ static void sp_draw(void *o)
         d = qemu_console_surface(s->con);
     }
     memset(surface_data(d), 0, surface_stride(d) * 480);
-    if (rd(s, TCON_LCD) >> 31 && !(de_open(s) && rd(s, DE_TOP + 0x100) & 1)) {
+    if (!s->panel_awake || !s->panel_shows || !lit(s)) {
+        /* It sleeps, or has no light behind it. */
+    } else if (rd(s, TCON_LCD) >> 31 && !(de_open(s) && rd(s, DE_TOP + 0x100) & 1)) {
         uint32_t *px = surface_data(d);         /* the timing runs, nobody has a picture: blue */
         for (int i = 0; i < 480 * (int)surface_stride(d) / 4; i++) px[i] = 0x0000ff;
     } else if (rd(s, TCON_LCD) >> 31)
@@ -420,12 +532,14 @@ static void sp_write(void *o, hwaddr off, uint64_t val, unsigned size)
     }
     if (a == DMA + 0x10 || a == DMA + 0x14) { wr(s, a, old & ~v); dma_irq(s); return; }
     wr(s, a, v);
+    if (a >= PIO + 8 * 0x24 && a <= PIO + 8 * 0x24 + 0x10) panel_pins(s);
     if (a >= DMA + 0x100 && a < DMA + 0x500 && (a & 0x3f) == 0 && (v & ~old & 1)) dma_start(s, (a - DMA - 0x100) / 0x40);
     if (a == DMA || a == DMA + 4) dma_irq(s);
     if (a == NMI + 4) pmic_irq();
     if (a >= PIO + 0x200 && a < PIO + 0x320 && (a & 0x1f) == 0x10) pin_irq(s, (a - PIO - 0x200) / 0x20);
     if (a == TCON_LCD + 4) qemu_set_irq(s->spi[64], v >> 31 && v >> 15 & 1);
     if (a >= DRAM_CTL + 0x200 && a < DRAM_CTL + 0x220) dram_fold(s);
+    if (a == CCU + 0xa8c || a == CCU + 0xa70) usb_reach(s);
     if (a == CPUCFG)
         for (int i = 1; i < 4; i++)
             if ((v & ~old) >> i & 1)
@@ -453,6 +567,8 @@ static void sp_key(DeviceState *dev, QemuConsole *src, InputEvent *e)
     int q = qemu_input_key_value_to_qcode(k->key);
     /* 54 degrees, and 100 while H is held down. */
     if (q == Q_KEY_CODE_H) for (int i = 0; i < 4; i++) wr(s, 0x050704c0 + 4 * i, k->down ? 2107 : 2675);
+    /* Each J takes 4 % out of the battery. */
+    if (q == Q_KEY_CODE_J && k->down) PMIC(s->pmic)->regs[0xa4] -= MIN(4, PMIC(s->pmic)->regs[0xa4]);
     /* The power key is at the power chip, which notes both ends of a press. */
     if (q == Q_KEY_CODE_F12) { PMIC(s->pmic)->regs[0x49] |= k->down ? 0x02 : 0x01; pmic_irq(); }
     for (int i = 0; i < ARRAY_SIZE(map); i++)
@@ -472,6 +588,9 @@ static void sp_reset(void *o)
     memcpy(keep, s->reg + (RTC - DEV_BASE), sizeof keep);
     memset(s->reg, 0, DEV_SIZE);
     memcpy(s->reg + (RTC - DEV_BASE), keep, sizeof keep);
+    wr(s, USB_PHY + 0x10, 8); wr(s, USB_PMU + 0x10, 8); wr(s, 0x05310810, 8);       /* asleep */
+    wr(s, USB_PHY + 0x20, 1);
+    usb_reach(s);
     for (int b = 0; b < 9; b++)                 /* pins sleep until told otherwise */
         for (int i = 0; i < 4; i++) wr(s, PIO + b * 0x24 + i * 4, 0x77777777);
     for (int i = 0; i < 4; i++) wr(s, 0x050704c0 + 4 * i, 2675);     /* 54 degrees */
@@ -502,6 +621,7 @@ static void sp_init(MachineState *m)
     for (int i = 0; i < 9; i++) s->level[i] = ~0u;
     s->level[5] &= ~(1u << 6);                  /* a card is in the slot */
     s->level[8] &= ~(1u << 3);                  /* no headphones */
+    set_adapter(OBJECT(m), s->adapter, NULL);
 
     for (int i = 0; i < 4; i++) {
         Object *c = object_new(ARM_CPU_TYPE_NAME("cortex-a53"));
@@ -586,6 +706,18 @@ static void sp_init(MachineState *m)
     sysbus_realize(SYS_BUS_DEVICE(&s->wdt), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->wdt), 0, 0x03009000 + 0xa0, 1);
 
+    object_initialize_child(OBJECT(m), "ehci", &s->ehci, TYPE_PLATFORM_EHCI);
+    object_property_set_bool(OBJECT(&s->ehci), "companion-enable", true, &error_fatal);
+    sysbus_realize(SYS_BUS_DEVICE(&s->ehci), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->ehci), 0, USB_EHCI);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->ehci), 0, s->spi[26]);
+    object_initialize_child(OBJECT(m), "ohci", &s->ohci, TYPE_SYSBUS_OHCI);
+    object_property_set_str(OBJECT(&s->ohci), "masterbus", "usb-bus.0", &error_fatal);
+    object_property_set_uint(OBJECT(&s->ohci), "num-ports", 1, &error_fatal);
+    sysbus_realize(SYS_BUS_DEVICE(&s->ohci), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->ohci), 0, USB_OHCI, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->ohci), 0, s->spi[27]);
+
     s->con = graphic_console_init(NULL, 0, &sp_gfx, s);
     qemu_input_handler_register(DEVICE(s->cpu[0]), &sp_input);
     s->vsync = timer_new_ns(QEMU_CLOCK_VIRTUAL, vsync, s);
@@ -621,6 +753,7 @@ static void sp_class(ObjectClass *c, const void *d)
     object_class_property_add_str(c, "sound", get_sound, set_sound);
     object_class_property_add_str(c, "speed", get_speed, set_speed);
     object_class_property_add_str(c, "wrong", get_wrong, set_wrong);
+    object_class_property_add_bool(c, "adapter", get_adapter, set_adapter);
 }
 
 static const TypeInfo sp_types[] = {

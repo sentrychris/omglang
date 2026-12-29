@@ -37,6 +37,7 @@ static int bare_open_screen(void) {
     if (!b->mem) return 0;
     bare.stop = 0;
     bare_say("screen %d by %d", w, h);
+    bare_screen(1);                         /* if the program stopped while it slept */
     bare_brightness(75);
     return 1;
 }
@@ -66,9 +67,8 @@ static void bare_open_mixer(void) { bare_set_volume(bare_snd.volume); }
 
 static void bare_give(const char *path, int value) {
     char text[16];
-    int n = snprintf(text, sizeof text, "%d", value), fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (fd < 0 || write(fd, text, (size_t)n) != n) bare_say("cannot set %s: %s", path, strerror(errno));
-    if (fd >= 0) close(fd);
+    snprintf(text, sizeof text, "%d", value);
+    bare_put(path, text);
 }
 
 static void bare_set_volume(int step) { bare_give("/sys/class/sound/card0/volume", step * 10); }
@@ -118,6 +118,9 @@ static int bare_light_is = 75;
 
 static void bare_light(int on) { bare_give("/sys/class/backlight/panel/brightness", on ? bare_light_is : 0); }
 
+/* As Linux has it for screens without DRM: 4 is without power (FB_BLANK_POWERDOWN). */
+static void bare_screen(int on) { bare_put("/sys/class/graphics/fb0/blank", on ? "0" : "4"); }
+
 static void bare_brightness(int percent) {
     bare_light_is = percent;
     bare_light(1);
@@ -165,6 +168,7 @@ static void bare_facts(const char *path) {
         "/proc/version", "/proc/cmdline", "/proc/cpuinfo", "/proc/meminfo", "/proc/stat",
         "/proc/partitions", "/proc/mounts", "/proc/asound/card0/pcm0p/sub0/status",
         "/sys/class/power_supply/battery/capacity", "/sys/class/power_supply/battery/status",
+        "/sys/class/power_supply/battery/voltage_now", "/sys/class/power_supply/battery/current_now",
         "/sys/devices/system/cpu/online", NULL };
     for (int i = 0; files[i]; i++) bare_copy_out(f, files[i]);
     fflush(f);
@@ -176,6 +180,34 @@ static char bare_volumes[2][300];       /* where the kernel has put the cards */
 
 /* The launcher knows the cards as /mnt/mmc and /mnt/sdcard. */
 static void bare_last_time(const char *base) { (void)base; }
+
+/* Whether what is at /media/... is a card and no stick. /proc/mounts says which disk it is,
+ * and the kernel calls those in the two slots "SD slot 1 NAME" (arm/sdmmc.omg). */
+static int bare_is_card(const char *dir) {
+    char line[512], path[128], model[32] = "";
+    FILE *f = fopen("/proc/mounts", "re");
+    while (f && fgets(line, sizeof line, f)) {
+        char *at = strchr(line, ' '), *end = at ? strchr(at + 1, ' ') : NULL;
+        if (!end || strncmp(line, "/dev/", 5) != 0) continue;
+        *at++ = 0;
+        *end = 0;
+        char *to = at;                  /* a blank in a name is written \040 */
+        for (char *c = at; *c; c++) {
+            if (c[0] == '\\' && c[1] && c[2] && c[3]) { *to++ = (char)((c[1] - '0') * 64 + (c[2] - '0') * 8 + c[3] - '0'); c += 3; }
+            else *to++ = *c;
+        }
+        *to = 0;
+        if (strcmp(at, dir) != 0) continue;
+        char *name = line + 5;
+        name[strcspn(name, "0123456789")] = 0;
+        snprintf(path, sizeof path, "/sys/block/%.32s/device/model", name);
+        FILE *m = fopen(path, "re");
+        if (m) { if (!fgets(model, sizeof model, m)) model[0] = 0; fclose(m); }
+        break;
+    }
+    if (f) fclose(f);
+    return strncmp(model, "SD slot ", 8) == 0;
+}
 
 /* The kernel puts a card that comes back at the same place. */
 static void bare_card_again(void) { }
@@ -192,7 +224,7 @@ static int bare_mount_card(void) {
             snprintf(dir, sizeof dir, "/media/%s", e->d_name);
             snprintf(mark, sizeof mark, "%s/omgos/card.txt", dir);
             int which = access(mark, F_OK) != 0;
-            if (bare_volumes[which][0]) continue;
+            if (bare_volumes[which][0] || !bare_is_card(dir)) continue;
             snprintf(bare_volumes[which], sizeof bare_volumes[which], "%s", dir);
             const char *as = which ? "/mnt/sdcard" : BARE_CARD;
             if (symlink(dir, as) < 0) bare_say("cannot make %s: %s", as, strerror(errno));
@@ -206,6 +238,28 @@ static int bare_mount_card(void) {
     }
     return bare_volumes[0][0] != 0;
 }
+
+/* The kernel brings up sticks beside the cards. */
+static void bare_find_sticks(void) {
+    DIR *d = opendir("/media");
+    struct dirent *e;
+    while (d && (e = readdir(d)) != NULL) {
+        char dir[300];
+        if (e->d_name[0] == '.') continue;
+        snprintf(dir, sizeof dir, "/media/%s", e->d_name);
+        if (!bare_is_card(dir)) bare_stick_seen(e->d_name);
+    }
+    if (d) closedir(d);
+}
+
+static int bare_stick_open(const char *name, const char *dir) {
+    char at[300];
+    snprintf(at, sizeof at, "/media/%s", name);
+    mkdir(BARE_STICKS, 0755);
+    return symlink(at, dir) == 0;
+}
+
+static void bare_stick_close(const char *dir) { unlink(dir); }
 
 static void bare_begin(void) {
     mkdir("/tmp", 0777);

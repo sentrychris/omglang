@@ -53,11 +53,15 @@ static void bare_say(const char *fmt, ...) {
     va_end(ap);
 }
 
+static long bare_megahertz(void);
+
 static int64_t bare_us(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
+
+#include "omg_bare_mix.h"
 
 /* === Screen =============================================================== */
 
@@ -98,6 +102,7 @@ static void bare_show_buffer(BareBuffer *b);
 static void bare_close_screen(void);
 static void bare_brightness(int percent);
 static void bare_light(int on);
+static void bare_screen(int on);                /* the panel and all that makes its picture; back when it shows one */
 static void bare_open_mixer(void);
 static void bare_set_volume(int step);          /* 0 to 10 */
 static int bare_open_pcm(int rate, int channels);
@@ -143,6 +148,7 @@ static void bare_line(uint32_t *out, const uint32_t *in, const BareSteps *x) {
 
 static void bare_hud(uint32_t *mem, int stride);
 static void bare_note_frame(int w);
+static void bare_cost_skip(int64_t us);
 static void bare_read_cmdline(void);
 static int bare_option(const char *name, char *to, size_t room);
 static void bare_ask_screen(void);
@@ -242,13 +248,12 @@ static struct {
 
 #define BARE_MAX_INPUTS 16
 #define BARE_QUEUE 64
-#ifndef BARE_LEFT_ALONE                          /* a test does not wait that long */
-#define BARE_LEFT_ALONE 600                     /* seconds without a button until it is dark */
-#define BARE_DARK 600                           /* and from then until it is off */
-#endif
 
 static struct {
     int fd[BARE_MAX_INPUTS], count;
+    int number[BARE_MAX_INPUTS];                            /* of /dev/input/event */
+    unsigned char down[BARE_MAX_INPUTS][(KEY_MAX + 8) / 8]; /* what is held there, a bit each */
+    int64_t looked;         /* for new ones, when */
     struct { int down; const char *name; } q[BARE_QUEUE];
     int head, len;
     int menu, start, escape, lid;
@@ -293,17 +298,27 @@ static const char *bare_button(int code) {
     return NULL;
 }
 
-static void bare_open_inputs(void) {
-    bare_in.opened = bare_in.touched = bare_us();
+/* A keyboard can be plugged in at any time. */
+static void bare_find_inputs(void) {
     for (int i = 0; i < 32 && bare_in.count < BARE_MAX_INPUTS; i++) {
         char path[32], name[80] = "?";
+        int have = 0;
+        for (int k = 0; k < bare_in.count; k++) have |= bare_in.number[k] == i;
+        if (have) continue;
         snprintf(path, sizeof path, "/dev/input/event%d", i);
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
         ioctl(fd, EVIOCGNAME(sizeof name), name);
         bare_say("input %s: %s", path, name);
+        memset(bare_in.down[bare_in.count], 0, sizeof bare_in.down[0]);
+        bare_in.number[bare_in.count] = i;
         bare_in.fd[bare_in.count++] = fd;
     }
+}
+
+static void bare_open_inputs(void) {
+    bare_in.opened = bare_in.touched = bare_us();
+    bare_find_inputs();
 }
 
 static void bare_push(int down, const char *name) {
@@ -383,53 +398,43 @@ static void bare_key(int code, int down) {
     bare_push(down, name);
 }
 
-/* The lid is closed, or nobody has pressed a button for ten minutes: dark, quiet and
- * waiting, so the battery lasts. After ten more, or with the power key while the lid
- * is closed, the program is asked to end, which saves the game. With the lid open any
- * button goes on, and does nothing else. */
-static void bare_wait_dark(void) {
-    bare_light(0);
-    int sound = bare_snd.open && !bare_snd.paused;
-    if (sound) bare_stop_pcm();
-    int64_t begin = bare_us();
-    int off = 0, on = 0;
-    while (!on && !off) {
-        struct pollfd p[BARE_MAX_INPUTS];
-        for (int i = 0; i < bare_in.count; i++) p[i] = (struct pollfd){ .fd = bare_in.fd[i], .events = POLLIN };
-        poll(p, (nfds_t)bare_in.count, 1000);
-        for (int i = 0; i < bare_in.count; i++) {
-            struct input_event ev;
-            while (read(bare_in.fd[i], &ev, sizeof ev) == (ssize_t)sizeof ev) {
-                if (ev.type == EV_SW && ev.code == SW_LID) {
-                    if (bare_in.lid && !ev.value) on = 1;
-                    bare_in.lid = ev.value;
-                }
-                if (ev.type == EV_KEY && ev.value == 0) bare_key(ev.code, 0);
-                if (ev.type != EV_KEY || ev.value != 1) continue;
-                if (!bare_in.lid) on = 1;
-                else if (ev.code == KEY_POWER) off = 1;
-                if (ev.code == BTN_MODE) bare_in.used = 1;      /* no menu when it is let go */
-            }
-        }
-        if (bare_us() - begin > BARE_DARK * 1000000LL) off = !on;
-    }
-    bare_in.touched = bare_us();
-    if (off) bare_push(-1, NULL);
-    if (sound) bare_start_pcm();
-    bare_light(1);
+#include "omg_bare_rest.h"
+
+/* What was held on a keyboard that has been pulled out is let go. */
+static void bare_input_gone(int i) {
+    bare_say("input /dev/input/event%d is gone", bare_in.number[i]);
+    for (int code = 0; code <= KEY_MAX; code++)
+        if (bare_in.down[i][code / 8] >> code % 8 & 1) bare_key(code, 0);
+    close(bare_in.fd[i]);
+    int last = --bare_in.count;
+    bare_in.fd[i] = bare_in.fd[last];
+    bare_in.number[i] = bare_in.number[last];
+    memcpy(bare_in.down[i], bare_in.down[last], sizeof bare_in.down[0]);
 }
 
 static void bare_read_inputs(void) {
     int was = bare_in.lid;
+#ifndef OMG_BARE_OS                     /* there all keyboards are one */
+    if (bare_us() - bare_in.looked > 1000000) {
+        bare_in.looked = bare_us();
+        bare_find_inputs();
+    }
+#endif
     for (int i = 0; i < bare_in.count; i++) {
         struct input_event ev[32];
-        ssize_t n;
+        ssize_t n = 0;
         while (bare_in.len < BARE_QUEUE - 40 && (n = read(bare_in.fd[i], ev, sizeof ev)) > 0) {
             for (size_t k = 0; k < (size_t)n / sizeof ev[0]; k++) {
-                if (ev[k].type == EV_KEY && ev[k].value != 2) bare_key(ev[k].code, ev[k].value);
-                if (ev[k].type == EV_SW && ev[k].code == SW_LID) bare_in.lid = ev[k].value;
+                int code = ev[k].code;
+                if (ev[k].type == EV_KEY && ev[k].value != 2 && code <= KEY_MAX) {
+                    unsigned char *at = &bare_in.down[i][code / 8], bit = (unsigned char)(1 << code % 8);
+                    *at = ev[k].value ? *at | bit : *at & ~bit;
+                    bare_key(code, ev[k].value);
+                }
+                if (ev[k].type == EV_SW && code == SW_LID) bare_in.lid = ev[k].value;
             }
         }
+        if (n < 0 && errno == ENODEV) bare_input_gone(i--);
     }
     int alone = bare_in.held == 0 && bare_us() - bare_in.touched > BARE_LEFT_ALONE * 1000000LL;
     /* The program hears of it first: what the game has just saved goes to the card. */
@@ -466,6 +471,7 @@ static Value omg_builtin_window_open(Value t, Value w, Value h) {
     if (!bare_open_screen()) omg_panic("ValueError", "window_open: there is no screen");
     bare_open_inputs();
     bare_ask_screen();
+    bare_put(BARE_SPEED, "performance");            /* if it stopped while it slept */
     if (pthread_create(&bare.thread, NULL, bare_show, NULL) != 0) omg_panic("ValueError", "window_open: no second thread");
     bare_open_mixer();
     bare.open = 1;
@@ -488,11 +494,17 @@ static Value omg_builtin_window_draw(Value win, Value pixels, Value w) {
     }
     const Value *in = pixels.v.l->items;
     uint32_t *out = bare.pic[0];
-    int bad = 0;
-    for (int i = 0; i < n; i++) {
-        bad |= in[i].tag != OMG_INT;
-        out[i] = (uint32_t)in[i].v.i & 0xFFFFFFu;
+    int bad = 0, wide = (int)w.v.i;
+    /* Only games are mixed, not menus. What was before a menu does not count behind it. */
+    int mixes = bare_mixer.how != BARE_MIX_OFF && (wide == 160 || wide == 240) && n <= BARE_MIX_DOTS;
+    for (int y = 0; y < n; y += wide) {
+        for (int i = y; i < y + wide; i++) {
+            bad |= in[i].tag != OMG_INT;
+            out[i] = (uint32_t)in[i].v.i & 0xFFFFFFu;
+        }
+        if (mixes) bare_mix_dots(out + y, y, wide);
     }
+    bare_mixer.fresh = !mixes;
     if (bare.pic_new) bare.dropped++;
     bare.pic_w = (int)w.v.i;
     bare.pic_h = n / (int)w.v.i;
@@ -541,7 +553,8 @@ static Value omg_builtin_window_close(Value win) {
 }
 
 /* "OMG_HUD:fps|message" is written over the game, "OMG_SET:volume 7" and "OMG_SET:light 8"
- * are what the player chose the last time; other titles go nowhere. */
+ * are what the player chose the last time, "OMG_SET:mix 1" is how the pictures of a game are
+ * mixed from now on (omg_bare_mix.h); other titles go nowhere. */
 static Value omg_builtin_window_title(Value win, Value title) {
     bare_check_win(win, "window_title()");
     if (title.tag != OMG_STR) omg_panic("TypeError", "window_title() expects (window, title: str)");
@@ -550,6 +563,7 @@ static Value omg_builtin_window_title(Value win, Value title) {
         int to;
         if (sscanf(s + 8, "volume %d", &to) == 1) bare_volume(to);
         if (sscanf(s + 8, "light %d", &to) == 1) bare_set_light(to);
+        if (sscanf(s + 8, "mix %d", &to) == 1) bare_mix_start(to);
         return omg_none();
     }
     if (omg_str_len(title) < 8 || memcmp(s, "OMG_HUD:", 8) != 0) return omg_none();
@@ -655,6 +669,17 @@ static Value omg_builtin_audio_close(Value a) {
     bare_snd.open = 0;
     return omg_none();
 }
+
+/* USB sticks: the launcher finds each as a folder in here, and looks there for games. This
+ * runs in the first program, not in the one that plays: finding out what a slow stick
+ * holds must not cost a picture. */
+#define BARE_STICKS "/mnt/usb"
+#define BARE_MAX_STICKS 8
+
+static struct { char name[64]; int there, on; } bare_stick[BARE_MAX_STICKS];
+
+static void bare_stick_seen(const char *name);
+static long bare_number(const char *path);
 
 #ifdef OMG_BARE_OS
 #include "omg_bare_os.h"

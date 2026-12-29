@@ -5,7 +5,10 @@
 //   js-keys.txt, js-choose.txt, js-edges.txt
 //       while the keys in pages/js/keys.txt are pressed on pages/js/keys.html,
 //       and so on; "down:20,35", "move:20,35" and "up:20,35" are the mouse
-//   js-focus.txt, js-select.txt, js-ranges.txt
+//   js-writing-keys.txt
+//       the same in a smaller window (js-writing-places.txt, -held.txt and
+//       -own.txt are not from Chromium)
+//   js-focus.txt, js-select.txt, js-ranges.txt, js-writing.txt
 //       for the pages of these names alone
 //
 // Needs Playwright (https://playwright.dev) with its Chromium, and the
@@ -53,6 +56,8 @@ const pages = path.join(__dirname, 'pages', 'js');
   for (const name of ['keys', 'choose', 'edges']) {
     save('js-' + name + '.txt', await said(name + '.html', page => press(page, name + '.txt')));
   }
+  save('js-writing-keys.txt', await said('writing-keys.html', page => press(page, 'writing-keys.txt'), 800, 600));
+  save('js-writing.txt', await said('writing.html', page => page.waitForTimeout(2000)));
   for (const name of ['select', 'ranges']) {
     save('js-' + name + '.txt', await said(name + '.html', page => page.waitForTimeout(500), 600, 700));
   }

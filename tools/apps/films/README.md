@@ -1,7 +1,7 @@
 # OMG Films
 
-Plays the films on your disk: MP4, MOV, Matroska (`.mkv`) and WebM files, with
-sound, subtitles and chapters.
+Plays the films on your disk: MP4, MOV, Matroska (`.mkv`) and WebM files, and recordings of
+television and camcorders (`.ts`, `.mts`, `.m2ts`), with sound, subtitles and chapters.
 
 ```sh
 bin/omg --build tools/apps/films/films.omg omg-films
@@ -10,24 +10,27 @@ bin/omg --build tools/apps/films/films.omg omg-films
 ./omg-films --full holiday.mkv        # on all of the screen
 ```
 
-- **Pictures** in H.264, which is what cameras, phones and most files have, and in
-  VP8, VP9 and AV1, as films from the web, in the colours the film names, turned as the
+- **Pictures** in H.264, which is what cameras, phones and most files have, in MPEG-2, as
+  much of television, and in VP8, VP9 and AV1, as films from the web, in the colours the film names, turned as the
   phone was held, in any size of the window.
 - **Pictures in H.265** (HEVC), which iPhones and newer cameras write, only if somebody
   has built the program for them, because [patents](../../../docs/10-video.md#patents) cover
   it: `bin/omg --build tools/apps/films/hevc.omg omg-films-hevc`, beside `omg-films` or in
   `PATH`. Films with HDR are made fit for a usual screen.
-- **Sound** in AAC, AC-3 and E-AC-3 (Dolby Digital), MP3, Opus, Vorbis, FLAC, Apple
+- **Sound** in AAC, AC-3 and E-AC-3 (Dolby Digital), MP3, MP2, Opus, Vorbis, FLAC, Apple
   Lossless or not packed at all. More than two channels are mixed to two.
   The button with three lines has the other sound tracks of a film.
+- **The high tones of HE-AAC**, which films with little room for sound have, only if somebody
+  has built the program for them, for the same reason as with H.265:
+  `bin/omg --build tools/audio/heaac.omg omg-sound-heaac`. Without it such films sound dull.
 - **Subtitles** in the film, and those in files beside it that begin with its
   name: for `Holiday.mkv` the files `Holiday.srt`, `Holiday.en.srt`,
   `Holiday.de.ass`, `Holiday.vtt`. They are shown by themselves if the film
   speaks another language than the user and they are in the user's. Any other
   file can be dropped on the window. Bold, italic and coloured letters and places
   on the screen are kept, and there are four sizes.
-- **Subtitles that are pictures**, as Blu-ray discs (PGS) and DVDs (VobSub) have them, in
-  the film or beside it: `Holiday.sup`, `Holiday.idx` with `Holiday.sub`. They lie where
+- **Subtitles that are pictures**, as Blu-ray discs (PGS), DVDs (VobSub) and television (DVB)
+  have them, in the film or, but for the last, beside it: `Holiday.sup`, `Holiday.idx` with `Holiday.sub`. They lie where
   the disc has them, also when the black borders of the film have been cut off, and go up
   when the buttons lie over the film. The four sizes are for them too, the colour is
   theirs.
@@ -136,9 +139,12 @@ that costs nothing.
 - Films in VP9 with more colour than half as much each way (its profiles 1 and 3).
 - VP8 and H.265 on more than one processor, and AV1 in 1920x1080 at full speed on fewer than three or
   four: see [how fast they are](../../../docs/10-video.md#how-fast-it-is).
-- DTS, which some films from discs have for sound; the upper half of HE-AAC.
-- Subtitles that are pictures from television (DVB, in `.ts` files); the movements and shapes
-  that SubStation can draw.
+- DTS, which some films from discs have for sound.
+- Guessing the rows between those of a field: where something moves quickly in an interlaced film, its edges
+  look like a comb.
+- The rest of television and discs: program streams (`.mpg`, `.vob`), H.265 in a `.ts` file, MPEG-2 in
+  4:2:2, teletext.
+- The movements and shapes that SubStation can draw.
 - Matroska files whose chapters say that parts of the film are played in another order: they are played
   from front to back. Chapters inside of chapters stand in one row with the others.
 - Playlists, films from the network, discs.

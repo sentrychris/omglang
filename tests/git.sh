@@ -33,6 +33,15 @@ assert_eq "omg --check finds nothing wrong" "" "$("$OMG_NATIVE" --check tools/un
 assert_eq "git builds" "" "$("$OMG_NATIVE" --build tools/unix/git.omg "$OURS" 2>&1 > /dev/null)"
 assert_eq "ssh-keygen builds, which signs for it" "" "$("$OMG_NATIVE" --build tools/ssh/ssh-keygen.omg "$TMPDIR_TEST/ssh-keygen" 2>&1 > /dev/null)"
 
+assert_eq "all of git sees the same host in an address" "https://one.example/x.git: one.example
+https://ada@one.example:8443/x.git: one.example:8443
+https://ada:a%2Fb@one.example/x.git: one.example
+https://one.example?@two.example/x.git: one.example
+https://one.example#@two.example/x.git: one.example
+https://one.example/@two.example/x.git: one.example
+https://a@b@one.example/x.git: one.example
+https://ada@one.example?@two.example/x.git: one.example" "$("$OMG_NATIVE" tests/git/hosts.omg 2>&1)"
+
 # the same keys each time, so that what is signed has the same name each time
 KEYS="$TMPDIR_TEST/keys"
 mkdir -p "$KEYS"

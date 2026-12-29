@@ -6,6 +6,9 @@ kernel has of its own on ARM. This page has what those two do not say.
 
 ## State
 
+Work on the handheld ended on 2026-12-29 with the version of 19:00 UTC, which has everything on
+this page. The next step is to read its logs once somebody has played with it.
+
 - A card starts the handheld by itself, without Anbernic's system. It has two starts with the
   same program and the same games and saves: a small Linux (the normal one), and OMG OS's own
   kernel (SELECT held while switching on, or chosen on the page SYSTEM, which writes
@@ -18,10 +21,12 @@ kernel has of its own on ARM. This page has what those two do not say.
 - In the emulated handheld a save was whole at each of 1,247 moments at which the power was cut,
   the card was pulled out and put back in a game, and the own kernel was stopped in several
   ways: the small Linux came each time and wrote down why.
-- Tested in the emulated handheld and not yet seen on the real one: going back with L2,
-  settings that stay, brightness with MENU and the volume keys, colors of a Game Boy Color
-  for old games, mixing of what flickers, patches and cheats, and that it gets dark when
-  nobody presses a button for ten minutes and switches off after ten more.
+- The version of the morning of 29 December, with going back, settings that stay and mixing,
+  was played on the real one with the own kernel as the normal start: "very
+  smoothly", four starts without a crash in the logs.
+- Tested in the emulated handheld and not yet seen on the real one: patches and cheats, mixing
+  while the picture is copied, sleep with the lid closed or when nobody presses a button for
+  ten minutes, and games from a USB stick and keyboards. What sleeping costs is not known.
 
 ## Build the card, and update one
 
@@ -52,15 +57,21 @@ tools/rg35xxsp/card/build.sh /tmp/card program    # after changes to our own pro
   [`card/qemu/drive.py`](../../tools/rg35xxsp/card/qemu/drive.py) with a copy of
   `whole-card.img`. The real one has LPDDR3: `MACHINE=chips=lpddr3`. More than three machines
   on four processors at once make keys come too early for what is on the screen.
-- It shows that the parts fit together. It does not show speed, heat, sound or a missing memory
-  barrier: the kernel for ARM orders every access as x86-64 does (`RAW_ORDERED` in `raw_rt.h`).
+- A stick at its USB-C socket: `-drive if=none,id=s,file=STICK,format=raw -device
+  usb-storage,bus=usb-bus.0,drive=s`, plugged in with `qom-set /machine adapter true` at the
+  monitor and pulled out with `false`; `adapter=on` in `MACHINE` has it there from the start.
+  What the socket lacks to work is in the log (`usb: ...`).
+- It shows that the parts fit together. It does not show speed, heat, sound, a missing memory
+  barrier (the kernel for ARM orders every access as x86-64 does: `RAW_ORDERED` in `raw_rt.h`)
+  or memory that a USB controller reads before the cache has written it.
 - A fault that comes only now and then: `-icount shift=0,sleep=off -rtc
   base=2026-01-01,clock=vm` with one core makes it come at the same place each time.
 
 ## When something goes wrong on the real one
 
 `omgos/logs/start-NNN-program.txt` has a line every ten seconds with the time of a picture, what
-came late, sound that ran dry, clock and temperature; `-kernel.txt` what the kernel said, and
+came late, sound that ran dry, clock and temperature, and two for each sleep (`asleep`, `awake`);
+`-kernel.txt` what the kernel said, and
 `-crash.txt` the last words of the own one. Look for `FAILED`, `crash`, `Charger`, `measured`,
 `loaded in`. An empty file `omgos/measure-own` or `measure-linux` makes the next start with
 that system measure itself once.
@@ -88,16 +99,60 @@ What is saved after that is on the card and whole.
 - The image for all card sizes (`omg-os-rg35xxsp.zip`); the tried card was made for its size.
 - The other memory and the other screen, any other H700 handheld, and HDMI.
 - Charging from empty to full: the log covers about a minute, 69 % and 36 to 44 degrees.
-- Hours of playing with the own kernel, which is why it is on trial and not the normal start.
-- What the list under "State" says of the version from 29 December.
+- Hours of playing in one go with the own kernel. On a new card it is not the normal start.
+- What the last line under "State" says.
 
 ## What is missing, in the order that seems best
 
-1. Read `start-NNN-program.txt` of the version from 29 December once it was on the real one.
-2. Sleep with the lid closed. Neither start has it: the screen is dark, the game stands still, and
-   it switches off after ten minutes.
+1. Read `start-NNN-program.txt` of the last version once it was on the real one (from start 034
+   on): lines with `asleep`, `awake`, `battery`, `stick`.
+2. See in the same log what sleeping costs: the battery before and after, and what the power
+   chip measures after each step (as in Linux raw, nobody has said where its 0 is). If the own
+   kernel uses more than Linux, stop the clocks of the card's controller while nobody uses it,
+   which Linux does and the own kernel does not; that is the largest difference left between
+   the registers of both (traced with `-d unimp`).
 3. Make the own kernel the normal start once it has run for hours.
-4. For ARM: `usercopy.omg` (`usercopy_can` returns 0), `ptrace`, core files and the report of
-   `laststop.omg`, which know the registers of x86-64 only, seccomp (its filters would have to
-   see ARM's numbers of the calls); USB; accesses that are ordered only
-   where the kernel needs it.
+4. USB on a real one: an adapter with a stick. `start-NNN-kernel.txt` should have `USB socket:
+   gives power, there is an adapter`, then the stick. If the adapter is not seen, compare pin PI4
+   with Linux's `gpio-260 usb0_id_det` in `start-NNN-machine.txt`.
+5. For ARM: network cards on USB; accesses that are ordered only where the kernel needs it; `clone3` and `rseq`,
+   which x86-64 does not have either (C libraries do without).
+
+## What a picture costs
+
+The version that was played on the real one on 29 December took 8.7 to 9.7 ms for each picture in a
+game, the one before it 5.3 to 7.9; there are 16.7. Some of its pictures came late, which going
+back with L2 explains: it shows each for 33 ms, and the log counts 25 as late.
+
+To find out where the time goes without the handheld, the emulated one counts instructions
+(`-icount shift=0`), and its cores are asked some thousand times where they are (`info
+registers`), which the symbols of `omgos-own` and `kernel.elf` turn into procs. HYPER STAR
+ADVANCE, 600 pictures, in ms of work for each:
+
+| | |
+| --- | --- |
+| before going back and mixing were there | 3.8 |
+| with both | 5.2 |
+| mixing done in `omg_bare_mix.h` while the picture is copied | 4.1 |
+
+The rest of the difference is the state that is kept every six pictures: about 1.3 million
+instructions, most of them in `between` of `tools/gb/history.omg`. This says nothing about the
+real one's memory, which is slower than an emulator's. See there in `start-NNN-program.txt`.
+
+## Debuggers, filters and core files on ARM
+
+`kernel/arm/debug.omg` has all of it, and `kernel/arm/copy.omg` the copying from and to programs.
+They are in the kernel on the card, where nothing uses them.
+
+- `tests/os-arm/trace.c`, `filters.c` and `cores.c` say what they find, and the `.expected` beside
+  each is what Linux 7.3.5 for ARM said in the same machine of QEMU. `tests/os-arm/record.sh`
+  records them again, and says how to build that Linux.
+- gdb 16.3 and strace 6.13 of Debian 13 for ARM ran on it unmodified (2026-12-29, by hand, in QEMU):
+  breakpoints, watchpoints, steps, threads, calling a function, writing and reading core files.
+- The kernel works with the numbers of x86-64 for system calls. What a program, a filter or a
+  debugger sees goes through `call_told` and `call_known`. A call that the kernel does not know has
+  a number from `CALL_STRANGE` on, so that a filter can still tell which one it was.
+- In x0 are the first argument and the result. `IFRAME_RDI` keeps the argument.
+- A debugger never sees a call that a signal has cut short: Linux for ARM has set the program back
+  in front of it by then. `trace_shown` does that, and `trace_shown_no_more` takes it back.
+- After a step over `svc` Linux says twice that it is behind it, we once. The test allows for that.

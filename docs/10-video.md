@@ -36,6 +36,7 @@ five that give it sound, then the video tools built on them.
 - [Decoding H.265](#decoding-h265)
 - [Colours](#colours)
 - [Decoding AAC](#decoding-aac)
+- [Decoding HE-AAC](#decoding-he-aac)
 - [How fast it is](#how-fast-it-is)
 - [How it is tested](#how-it-is-tested)
 - [Patents](#patents)
@@ -467,8 +468,9 @@ themselves, to listen to or to compare with another decoder's.
 
 ## Films of any kind
 
-`tools/video/film.omg` opens MP4, MOV, Matroska and WebM files in one way, and
-hands out what is in them as packets: a time, how long it is shown, the bytes.
+`tools/video/film.omg` opens MP4, MOV, Matroska and WebM files and recordings of
+television and camcorders (`.ts`, `.mts`, `.m2ts`) in one way, and hands out what is
+in them as packets: a time, how long it is shown, the bytes.
 
 ```omg
 import "film.omg" as film
@@ -503,9 +505,10 @@ d.close()
 | ---- | ------------ |
 | `film.omg` | the first of the two. Its first lines list what a track and a packet hold |
 | `mkv.omg` | Matroska and WebM: a tree of elements, in which the packets of all tracks lie one after the other. It is read from front to back, and a jump uses the list of places that most files have |
+| `ts.omg`, `streams.omg` | [recordings of television and camcorders](#recordings-of-television-and-camcorders) |
 | `words.omg` | subtitles: SubRip, WebVTT, SubStation, and those of MP4 files; from a file or a track |
-| `drawn.omg` | [subtitles that are pictures](#subtitles-that-are-pictures): those of Blu-ray and DVD, from a file or a track |
-| [`tools/audio/packets.omg`](../tools/audio/README.md) | the sound of a track: AAC, MP3, Opus, Vorbis, FLAC, Apple Lossless, AC-3 and E-AC-3, and samples that are not packed |
+| `drawn.omg` | [subtitles that are pictures](#subtitles-that-are-pictures): those of Blu-ray and DVD, from a file or a track, and those of television |
+| [`tools/audio/packets.omg`](../tools/audio/README.md) | the sound of a track: AAC, MP3, MP2, Opus, Vorbis, FLAC, Apple Lossless, AC-3 and E-AC-3, and samples that are not packed |
 
 `f.chapters` lists where the chapters begin, `{at, names}` with a name for each language,
 and `f.called(chapter, "de", "DE")` gives the one to show. Matroska has them in an element
@@ -516,6 +519,28 @@ Times are in microseconds and begin where the film does, whatever the file count
 from. What lies before 0 is only needed by what comes after it. No reader believes
 a file: sizes are held against what is there, and a broken file is read as far as
 it makes sense or refused with an error.
+
+### Recordings of television and camcorders
+
+What an antenna receives, and what many camcorders and Blu-ray discs hold, is not a file with a
+list of what is in it but a stream that anybody can begin to read anywhere: pieces of 188 bytes
+(in `.m2ts` and `.mts` with four more in front), each with the number of the row it belongs to,
+and every now and then a table that says what the rows are. `ts.omg` puts the pieces of each row
+together, `streams.omg` finds in it where a picture or a block of sound begins.
+
+- **There is no list of places.** How long the film is comes from the first and the last time in
+  it. A jump halves the file until it is near, and looks back for a picture that needs no other.
+- **The clock jumps**: it starts anew after 26 hours, and wherever two recordings were put one
+  behind the other. The times are looked at in 16 places when the file is opened, and where they
+  do not fit, the place is searched. What follows gets times that go on.
+- **Pieces are missing**, in the best of recordings. They are numbered from 0 to 15, so that
+  shows. With H.264 the film goes on at the next picture that needs none of what is lost; with
+  MPEG-2 the pictures are shown with what is there, and the holes are closed within half a second.
+- Of several programs in one stream the first with something to play is taken. What is encrypted
+  is refused with an error that says so.
+
+It reads H.264, MPEG-2 and MPEG-1, AAC, MP2, MP3, AC-3 and E-AC-3, and the subtitles of
+television (DVB).
 
 ### Subtitles that are pictures
 
@@ -537,6 +562,10 @@ alloc cues := drawn.read("holiday.idx", 0)      # or of a file: .sup, .idx with 
   the even rows and then the odd ones, and a list of orders with the times at which it comes
   and goes. The size of the screen and the sixteen colours are lines of text, as in an
   `.idx` file.
+- **Television** (DVB) divides the screen into regions, each with colours of its own (4, 16 or
+  256), and puts objects into them, which can come again later. Rows are packed in three ways,
+  first those of the upper field and then those of the lower one. A page is shown until the next
+  one comes or its time is over. They are only read from a film (`track.format` is `"dvbsub"`).
 
 A picture stays packed until it is shown: `drawn.pixels(piece)` unpacks it into one Int for
 each pixel, with 16 bits each for blue, green, red and how much it covers, the colours
@@ -547,11 +576,12 @@ How it was compared is in the [guide to its tests](../tests/video/README.md#subt
 
 ## Decoding H.264
 
-`tools/video/h264.omg`, 6,600 lines, decodes the three profiles of
+`tools/video/h264.omg`, 7,700 lines, decodes the three profiles of
 H.264 that video is usually made in: Baseline, Main and High. That
 covers what cameras, phones, screen recorders and `ffmpeg` write by
-default, as long as it is progressive (not interlaced) and 8 bits a
-sample in 4:2:0, which is nearly always.
+default, and [interlaced films](#pictures-made-of-two-fields) as television
+and camcorders have them, as long as it is 8 bits a sample in 4:2:0, which
+is nearly always.
 
 | Proc | Does |
 | ---- | ---- |
@@ -617,6 +647,21 @@ the smoothing of edges and the prediction from neighbours are written like that.
 compiler makes one load out of `b[i] | b[i + 1] << 8 | ... | b[i + 7] << 56`, and
 one store out of eight, so this is still ordinary OMG.
 
+### Pictures made of two fields
+
+Television used to send 50 or 60 half pictures a second, each with every other row: a field.
+Camcorders and many stations still do. H.264 can code them in three ways, and mix these from one
+picture to the next: each field as a picture of its own, where the second may be built from the
+first; both together; or both together with a choice for every two macroblocks, one above the
+other, whether they hold the rows as they lie or one of them the upper and the other the lower
+field. The last one (MBAFF) is what most stations use, and changes nearly everything that looks
+at a neighbour: prediction, the likelihoods of the arithmetic coder, motion, and the smoothing
+of edges.
+
+`decode` returns a picture when both of its fields are there. Both are shown at once, though
+they are from different moments, so an edge that moves quickly looks like a comb. Guessing the
+rows between those of one field, as television sets do, is not here yet.
+
 ### On several processors
 
 `tools/video/team.omg` decodes one film with several copies of the program (`fork`):
@@ -652,6 +697,22 @@ not, `t.gone` says so, and the film player goes on with one process. Pictures on
 faster when several are given out before the first is waited for; `t.deep` says how
 many. `team.can()` is false where programs cannot be copied: in JavaScript, and through
 C on Windows. There a film is decoded by one.
+
+## Decoding MPEG-2 and MPEG-1
+
+`tools/video/mpeg2.omg`, 1,500 lines, has the same procs as `h264.omg`. MPEG-2 is what television and
+DVDs were made in, and older camcorders; MPEG-1 came before it. It decodes what they use: pictures of
+one or two fields, all kinds of motion, 8 bits in 4:2:0. What studios use, 4:2:2, and streams
+in several layers are refused by name.
+
+There is one thing that the standard leaves open: how exactly the transform is rounded. The film may
+look a little different with every decoder, until the next picture that needs no other. This one
+calculates with so many bits that about one sample in a thousand is 1 beside the exact formula, and none
+more, which is far better than the standard asks for.
+
+Television loses bits all the time, so a hole in a picture is no error here: it is filled with what was
+there in the picture before, and `mpeg2.fault()` says what was missing. A picture of 1920x1080 takes
+about 9.5 ms on one processor of a cloud machine.
 
 ## Decoding VP8
 
@@ -1017,6 +1078,47 @@ last bit of a sample. This one uses only `+ - * /` and `sqrt`, which
 every processor rounds the same way, and works out its own sines for
 the tables, so it gives the same samples through every back end.
 
+## Decoding HE-AAC
+
+HE-AAC is for files that have little room for sound: radio on the web, long films, speech. The AAC in it has half the sampling rate and
+so only the lower half of the pitches. Beside it stand a few hundred bytes a second that say how to make the upper half. Version 2
+goes on in the same way: there is one channel, and a few numbers say how to make two of it.
+
+`aac.omg` plays the AAC inside and steps over the rest, so such a file sounds dull. `tools/video/heaac.omg` makes all of it.
+**Nothing else in OMG or OMG OS needs this decoder or comes with it built**, because owners of [patents](#patents) sell licences for such
+programs ([decision 69](adr/0069-the-high-tones-of-he-aac-are-left-out-of-builds.md)). OMG Music and OMG Films start a
+program called `omg-sound-heaac` for these files if there is one beside them or in `PATH`. To have it:
+
+```sh
+bin/omg --build tools/audio/heaac.omg omg-sound-heaac
+```
+
+The decoder is used as `aac.omg` is, and gives 2048 moments for a sample, always for two channels:
+
+```omg
+import "heaac.omg" as heaac
+
+heaac.set_config(esds_bytes)
+alloc about := heaac.info()             # {rate, channels, out_channels, block}
+alloc pcm := heaac.decode(sample)
+```
+
+What happens to a block, after `aac.omg` has made its 1024 moments:
+
+1. **Bands.** A bank of filters cuts the sound into 32 bands of pitches, and each band into 32 slots in time.
+2. **Copies** (`sbr.omg`). The upper bands become copies of lower ones; the file says which. What is a clear tone below is
+   mostly hiss above, so each copy is made less tonal, as much as the file wants.
+3. **Loudness.** For a few parts of the block and for each group of upper bands, the file says how loud it was in the original. The copies are
+   brought to that, and get noise and single tones where the original had some that the copies lack.
+4. **Two channels of one** (`ps.omg`, version 2). For 10, 20 or 34 groups of pitches the file says how much louder it is on one side,
+   and how alike the two sides are. What is not alike is taken from an echo of the sound, made with a chain of filters.
+5. **Back to a wave.** A bank with 64 bands makes sound of all of them, at twice the sampling rate of the AAC, or at the same rate if the file
+   says so.
+
+A block of 43 ms takes about 1 ms on one core of a cloud machine, with version 2 or without. After a jump the sound is right from the
+second block on if the file is of version 1; the echo of version 2 needs up to five. A block that is damaged is silent above, or has
+the same sound on both sides, until the file has said again what it needs. Blocks with 960 moments, which digital radio (DAB+) uses, are not decoded.
+
 ## How fast it is
 
 Built with `omg --build`, on one core of a cloud machine with a 2.1 GHz Xeon, in
@@ -1167,11 +1269,18 @@ into the decoder one at a time, and these seven noticed every one that the 160 d
 ([how](../tests/video/README.md)). The rest of the mistakes, 20, changed nothing that
 can be seen, or are in what x264 never writes.
 
-All of those came from one encoder, x264. Three things it never writes
-are therefore decoded by code that has not met a stream: weights sent
-for a prediction from two pictures, motion derived per 4x4 block
-(streams that say so in their header), and macroblocks sent as plain
-samples under CABAC.
+x264 does not write everything. Of the 195 films that the makers of the standard collected for such tests
+(as far as ffmpeg's own tests use them), 169 come out as from ffmpeg and 26 are refused with an error that names the
+reason: colour at more than 4:2:0, more than 8 bits, slice groups, switching slices. Films
+[made at random](../tests/video/README.md#pictures-made-of-two-fields) mix pictures of one field and of two, which no encoder at hand does:
+1,200 of them came out as from ffmpeg, and so did 237 interlaced ones of x264. 17 small ones are checked in.
+
+MPEG-2 and MPEG-1 were compared in the same way: 1,000 films [made at random](../tests/video/README.md#mpeg-2-and-mpeg-1)
+have the same pictures as from an ffmpeg that was repaired in three places and has our transform. With its own transform,
+no sample of 240 films was more than 1 beside; and no sample of 800 pictures of its encoder more than 2, with ffmpeg as it is. Of recordings,
+every packet, its time and the first one after a jump are as ffprobe finds them, and 166 films of the official set
+come out the same when they are put into a `.ts` file. Recordings with lost, wrong and added pieces are read to
+their end, 1,600 of them right before this was checked in.
 
 VP8 is just as exact. The 17 test films of the standard come out as from ffmpeg, and
 so do films made at random that use all of the format, which an encoder does not
@@ -1222,6 +1331,12 @@ JavaScript all reproduce those exactly. Not met in any of those files:
 noise substitution in a band that is also coded as sum and difference,
 and a channel layout described inside the stream.
 
+HE-AAC was compared with ffmpeg 6.1 and with Fraunhofer's own decoder (fdk-aac 2.0.2): 71 files of the standard's conformance set, 12 of
+Fraunhofer's encoder, and about 1,000 [made at random](../tests/video/README.md#he-aac), which use everything the format allows. ffmpeg had to be
+changed in twelve places first, because it differs from the standard or from Fraunhofer's decoder there. Then all files came out the same but for a dozen of
+the random ones, which make a band without any sound up to 100,000 times louder, and the rounding of ffmpeg's numbers with it.
+36 small ones are checked in.
+
 The sound builtins are tested like the window: with PulseAudio
 installed, the tests start a server of their own that plays into
 nothing, and a program writes two seconds of sound, watches the count
@@ -1246,12 +1361,15 @@ before you sell or give away a product with these decoders.
 | Format | What is said about it |
 | ------ | --------------------- |
 | H.264 | [Via LA](https://www.via-la.com/licensing-programs/avc-h-264/) sells licences for programs too. For each company the first 100,000 decoders and encoders a year cost nothing, the next ones 0.20 dollars each. A [list that volunteers keep](https://meta.wikimedia.org/wiki/Have_the_patents_for_H.264_MPEG-4_AVC_expired_yet%3F) says that the last patents have ended everywhere but in Brazil, Malaysia and the United States, there in 2030 and 2031 |
+| MPEG-2 | [Via LA](https://www.via-la.com/licensing-2/mpeg-2/mpeg-2-patent-list/), which sells the licences, writes that patents are only active in Malaysia. The last one of the United States [ended in February 2018](https://gigazine.net/gsc_news/en/20180215-mpeg2-patent-expired) |
 | H.265 | Several groups of owners sell licences. One of them, [Access Advance](https://accessadvance.com/licensing-programs/hevc-advance/), [writes](https://www.businesswire.com/news/home/20260121430948/en) of more than 29,000 patents. By [its overview](https://accessadvance.com/wp-content/uploads/2025/07/HEVC-Advance-Program-Overview-July-2026.pdf) of July 2026 it licenses decoders in "devices, software or through Cloud Based Services", and a program that is sold costs up to 1.33 dollars each. We found nothing there about programs that are given away. So neither OMG nor OMG OS comes with this decoder built |
 | VP8, VP9 | Google, which made them, [gives its own patents away](https://www.webmproject.org/license/additional/) for the programs that Google distributes. OMG's decoders are other programs. [Sisvel](https://sisvel.com/licensing-programmes/audio-and-video-coding-decoding/video-coding-platform) sells licences for patents of 18 other owners that it says VP9 needs |
 | AV1 | The [companies that made it](https://aomedia.org/license/patent-license/) give their patents free of charge to everybody who gives his own in return, does not sue over AV1, and puts the text of that licence beside the program. So [it lies beside OMG's decoder](../tools/video/AV1-PATENTS.txt), unchanged, and is on every disk of OMG OS. Give it away too with any program that has this decoder in it. Sisvel sells [licences for AV1](https://sisvel.com/licensing-programmes/audio-and-video-coding-decoding/video-coding-platform-av1) too, for patents of others, for products that are sold to people |
-| AAC | Via LA sells licences for it too. By [Wikipedia](https://en.wikipedia.org/wiki/Advanced_Audio_Coding#Licensing_and_patents) those who make decoders need one, and the last patent on its list for the plain format ends in 2028. Others say that the patents for AAC-LC, the only kind that is decoded here, have [ended in the United States](https://en.wikipedia.org/wiki/Fraunhofer_FDK_AAC) |
+| AAC | [Via LA](https://www.via-la.com/licensing-programs/aac/) sells licences for it too. By [Wikipedia](https://en.wikipedia.org/wiki/Advanced_Audio_Coding#Licensing_and_patents) those who make decoders need one, and the last patent on its list for the plain format ends in 2028. Others say that the patents for AAC-LC, the only kind that is decoded here by default, have [ended in the United States](https://en.wikipedia.org/wiki/Fraunhofer_FDK_AAC) |
+| HE-AAC | The same licence of [Via LA](https://www.via-la.com/licensing-programs/aac/) is for both versions of it. It is needed by "manufacturers or developers of end-user encoder and/or decoder products", and costs up to 0.98 dollars each. A [volunteer sorted its list](https://forum.doom9.org/showthread.php?p=2027886) in February 2026 by the day on which the patents end, as far as they may be about version 1: the last ones of the United States in December 2028, one in Brazil in 2035. We checked neither that nor which of them a decoder needs. Ubuntu's copy of Fraunhofer's library refuses HE-AAC. So neither OMG nor OMG OS comes with [this decoder](#decoding-he-aac) built |
 | AC-3, E-AC-3 | The last patents are reported to have ended in [March 2017](https://gigazine.net/gsc_news/en/20170321-ac-3-patent-expired) and in [January 2026](https://www.phoronix.com/news/Dolby-Digital-Plus-E-AC3-2026) |
 | MP3 | Its owners [stopped selling licences](https://www.iis.fraunhofer.de/en/ff/amm/consumer-electronics/mp3.html) in April 2017 |
+| MP2 | We found no word of an owner about it alone. The [programme for MPEG audio](https://www.sisvel.com/licensing-programmes/legacy-programs/mpeg-audio/) has ended, and [Wikipedia](https://en.wikipedia.org/wiki/MPEG-1_Audio_Layer_II) calls its patents expired |
 
 Some systems leave such decoders out: Fedora [took H.264, H.265 and VC-1 out](https://www.phoronix.com/news/Fedora-Disable-Bad-VA-API)
 of its graphics drivers in 2022. Each decoder here is a few files of its own, and
@@ -1259,9 +1377,12 @@ of its graphics drivers in 2022. Each decoder here is a few files of its own, an
 
 ## What is not there
 
-- **The rarer kinds of H.264.** Interlaced video (television formats),
-  more than 8 bits a sample, and colour at full resolution (4:2:2 and
-  4:4:4) are refused by name: `h264: interlaced video is not
+- **Films without combs.** The two fields of an interlaced picture are shown together,
+  though they are from different moments.
+- **The rest of television and discs**: program streams (`.mpg`, `.vob`), H.265 in a `.ts`
+  file, teletext, MPEG-2 in 4:2:2.
+- **The rarer kinds of H.264.** More than 8 bits a sample, and colour at full
+  resolution (4:2:2 and 4:4:4) are refused by name: `h264: only 8-bit video is
   supported`. So are a few features of the Baseline and Extended
   profiles that hardly any encoder uses (slice groups, data
   partitioning, switching slices).
@@ -1273,8 +1394,8 @@ of its graphics drivers in 2022. Each decoder here is a few files of its own, an
 - **Other sound.** DTS tracks are named and not played, and `play` knows
   only AAC. Of AAC, the Main, SSR and LTP profiles are refused by name. HE-AAC,
   which low bit rate files use, carries its top octave in an extra
-  layer that is not decoded: such a file plays, at half its sampling
-  rate, sounding dull.
+  layer that is decoded only if somebody has [built the program for it](#decoding-he-aac). Otherwise such a
+  file plays at half its sampling rate, sounding dull; `play` always plays it so.
 - **Sound without a sound server.** On Linux the runtime speaks to
   PulseAudio or PipeWire; a machine with neither (bare ALSA) plays
   the pictures only.

@@ -6,6 +6,96 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- `d["port"] ?? 8080`, `opts.color ?? "red"` and `args[1] ?? "."` give the second value when the key, the field
+  or the index is not there. **`??` no longer raises a KeyError or an IndexError for its last step.**
+- L65, first part. `defer file_close(f)` or `defer { ... }` does something when the block it stands in
+  ends, whether at its last line, with `return`, `break` or `continue`, or by an error; the last one is
+  done first ([ADR 85](docs/adr/0085-defer.md)).
+- L71, first part. Kinds of errors can have parts: `raise("FileError.NotFound", text)`, and
+  `except err: FileError` takes them all. No builtin raises such a kind yet
+  ([ADR 93](docs/adr/0093-kinds-of-errors-have-parts.md)).
+- **`int("x")` and `float("x")` raise a ValueError, no longer a TypeError.**
+- L60, first part. The REPL shows the value of an expression, and a line can be edited: arrow keys, the
+  lines typed before, and Tab for names. `omg --version` says `omg 0.3.0`. There are hints for `const`,
+  `let`, `var`, `elseif`, `pass` and backticks.
+- L54. `omg --check` follows values through the whole program, also where no types are written: a
+  field that no object there has, a key that nothing puts into a dict, too few arguments for a proc
+  that is called through a variable, an operator for kinds that it does not take. It says only what
+  fails for everything that can get to a line. It also names a class in a type that does not exist,
+  also inside of `[...]` and `{...}`.
+- L55. Errors say what was probably meant (`Key 'nmae' not found (did you mean 'name'?)`), also for words
+  of other languages, a missing `self.` and a module that is not imported. Errors about kinds say
+  which kind there was. Tracebacks show the line of the source under each place, and 40 places at most.
+- L46. A traceback stays whole when a handler catches other errors.
+- L37. The toolchain, `tools/lib` and `tools/ui` have types.
+- L52, first part. Faster compiled programs, the least of five runs each: the browser's JavaScript engine
+  180 ms in place of 207, a page in the browser 770 in place of 823, `md2html` 35.4 in place of 39.5.
+  Keys of dicts are found by code written by hand, and a loop takes for granted what an interpreter
+  keeps in its variables.
+- L52, second part. `self.text := self.text + more` and `xs[i] += more` no longer copy the whole text
+  (100,000 letters 4 ms in place of 151). Large lists grow without being copied (six million numbers
+  about 40 ms in place of 120), 400 pictures of 3 MB one after another take 50 ms in place of 380, and
+  unpacking gzip 15.7 % fewer instructions. On 64-bit ARM a GBA game takes 16.2 % fewer
+  instructions, scripts 8.1, films 5.8: counted in QEMU, not timed on an ARM processor.
+- L52, third part. What is only looked at, as in `grid[y][x]` or `length(o.name)`, is not counted any
+  more: multiplying matrices 80 ms in place of 94, trees 202 in place of 228, a page in the browser 595
+  in place of 621 (the least of seven runs). Programs are about 2 % smaller.
+- L38. Programs on Windows can copy themselves (`fork()`), as on Linux and macOS: `std/workers` shares
+  work among all processors, and `tcp_pair()` and shared memory work. Tested in Wine; a copy takes
+  about 75 ms there ([ADR 71](docs/adr/0071-copies-on-windows.md)).
+- L58. `omg --build --many LIST OUT` builds several programs into one file, which is then the one whose
+  name it was started with. The 75 programs of OMG OS take 114 MB like that, and 466 by themselves
+  (the system does not use it yet). Every program is about 5.5 % smaller, because its table of lines is
+  ([ADR 72](docs/adr/0072-several-programs-in-one-file.md)).
+- L22. Programs that are built through C give back all memory after a caught error, as machine code does.
+- `omg --build --steps` builds a program that a debugger can go through line by line, with its variables.
+- L53, first part. Mistakes in the compiler, found with programs made at random. These gave wrong
+  results without a word:
+  - Of two procs with one name in different branches always the last one ran. **A name that is declared
+    twice at the top level is a SyntaxError now, whatever declares it.**
+  - After `f := memo(f)` every call of `f` went on calling the old proc.
+  - In machine code and C, a proc with the name of a variable or of an import.
+  - A closure in a loop that ends with another loop kept the variable of the last turn.
+  - A call above a proc that stands in an `if` was not checked for its number of arguments, and could
+    damage the stack.
+  - `math.atan(-0.0)` and `math.atan2` with a -0.0 gave the angle of the other side.
+  - JavaScript: two handles that write to one file lost each other's lines, and a file that nobody
+    closed stayed empty. Through C others did not see what was written until `file_close`.
+- L56. On macOS `omg FILE` ran large programs on the interpreter without a word. Two of them with a small job
+  take 2 and 3 seconds now, and did not finish in 10 before.
+- An imported file, or an import, can be called `args` without taking the program's arguments away.
+- `iconv` knows its long options, `git COMMAND -h` works outside of a repository, and `omg --fmt` leaves a
+  comment under the one that it goes on with.
+- G63. A word processor, `omg-writer`: text with styles, lists, tables, pictures, notes, headers,
+  columns and pages, with undo, printing and PDF. It opens and saves `.docx` and `.odt`; what a
+  document has and it cannot keep (drawings, charts, formulas) it
+  names when it opens the file and again before it saves. Macros are neither run nor kept
+  ([guide](tools/apps/writer/README.md), [ADR 55](docs/adr/0055-a-word-processor.md)). Its pages were
+  compared with those of LibreOffice over 3,033 of its test documents: 95 of 100 have as many. No file of
+  it has been opened in Word.
+  - Carlito and Caladea come with it, fonts as wide as Calibri and Cambria (3 MB).
+- At the first start of OMG OS, Enter after the name goes on to the password. It made the user at once,
+  without a password and without a word.
+- G70, first part. The word processor keeps comments and suggested changes of `.docx` and `.odt`, and
+  makes them: a menu "Review", a list beside the pages, `F8` from one to the next, accept or refuse one or
+  all. Paper and PDF show suggestions only when the user wants that. What a file has no place for is said
+  before it is saved ([guide](tools/apps/writer/README.md#comments-and-suggested-changes)).
+- G62. A spreadsheet, `omg-sheets`, with 497 functions, undo, sorting, filters, notes, printing and PDF.
+  It opens and saves `.xlsx`, `.ods` and `.csv`, and names what a file has that it cannot keep
+  (charts, pictures, pivot tables) before it saves. Macros are never run
+  ([guide](tools/apps/sheets/README.md), [the engine](tools/sheet/README.md),
+  [ADR 54](docs/adr/0054-a-spreadsheet.md)). 758 test files of LibreOffice were saved here and shown there:
+  99.4 % of 397,000 cells look the same. No file of it has been opened in Excel.
+- G64. A calendar and an address book ([guide](tools/calendar/README.md)): the windows Calendar (month,
+  week, day, list) and Contacts, and the command `omg-agenda`. Events repeat, in the time zones of other
+  places too, and one time, the later ones or all can be changed. Reminders come as messages of the
+  desktop, also while no window is open, and the month of the clock in the bar shows what there is.
+  Files with `.ics` and `.vcf` are read and written, and calendars published on the web can be
+  subscribed to. Both keep in step with servers over CalDAV and CardDAV and work without a network: a
+  change on both sides is joined field by field
+  ([ADR 56](docs/adr/0056-calendars-are-files-that-programs-share.md)). Mail finds addresses in the same
+  address books, and invitations go through both programs. Google and Microsoft cannot be kept in step
+  with, and no account of a real provider has been tried.
 - G60. A mail program: `omg-mail` with a window and `mail` for the terminal. It reads and
   sends over IMAP and SMTP, always encrypted, works without a connection and catches up later,
   finds the servers of an address, shows threads, and answers invitations. A mail that is
@@ -20,6 +110,15 @@ larger changes are listed; the pull requests have the rest.
   keep them together (`mail -w WORDS` in the terminal). An account can have several addresses,
   and an answer goes out from the one that the mail was written to. Rules put new mails into
   folders, mark them as read or give them a star.
+- G65. Mail signs, encrypts, opens and checks mails, with certificates (S/MIME) and with keys of
+  OpenPGP, in the window and in the terminal (`mail -E`, `-S`, `-P`). It makes a key or takes one
+  from a file, sends it along, keeps the keys that come with mails, and says when a different one
+  comes from an address. Above a mail stands who has signed it, or what is wrong; what was changed
+  on the way is not shown. Drafts and mails that wait lie encrypted on the disk
+  ([ADR 67](docs/adr/0067-signed-and-encrypted-mails.md)). Compared in both directions with GnuPG and
+  openssl; nobody outside of the project has checked the encryption.
+  - `tools/pgp` reads and writes keys and messages of OpenPGP (RFC 9580 and 4880),
+    `tools/lib/envelope.omg` encrypted envelopes for certificates (CMS).
 - T24. The web browser shows pages inside of pages (`<iframe>`, `<frameset>`), as logins, payments,
   films and maps need them. Each has a process of its own without rights, so the page around cannot
   see what is typed into the one inside, nor the other way. Scripts of both talk with
@@ -68,6 +167,37 @@ larger changes are listed; the pull requests have the rest.
   than HD catch up when they are late.
   - Repaired: in VP9 a rare wrong picture after a small change of size, and 4 MB of memory that were
     kept after each jump in a film of 1920x1080.
+- G54. All of HE-AAC can be played, high tones and the stereo of version 2: 71 files of the standard,
+  12 of Fraunhofer's encoder and 1,000 made at random as from ffmpeg and Fraunhofer's decoder. Like
+  H.265 it is in no build by default
+  ([ADR 69](docs/adr/0069-the-high-tones-of-he-aac-are-left-out-of-builds.md)): the players start
+  `omg-sound-heaac` if somebody has built it.
+  - Repaired: a damaged AAC packet could give another error each time.
+- K52. Locks can lend priority: when an urgent program waits for a lock, the one that has it runs as
+  urgently until it gives it back (`PTHREAD_PRIO_INHERIT`, robust ones as well). Programs can wait for
+  up to 128 locks at once (`futex_waitv`), and the newest calls of that kind (`futex_wait`,
+  `futex_wake`, `futex_requeue`) are there. Wine and newer versions of glibc ask for these.
+  - The kernel says which code gives a page of memory back twice, instead of handing it to two programs.
+- K65. The attack on OMG OS by agents of this project is finished
+  ([note](docs/engineering/2026-12-29-attack-on-omg-os.md)). The 20 repairs that mattered most are in
+  0.3.0. These are the others, about 40, each with a test. It is no review from outside (K29).
+  - Network: strangers can no longer find out what other connections do, from which port a name is
+    asked for, or how much the computer sends. Name servers and routers that are gone make room for
+    those that are there, a connection goes on when a router says that packets must be shorter, and a
+    computer that wakes without an address gets one.
+  - SSH server: a few silent callers do not keep others out, the time of an answer does not say who
+    exists, and a list of keys behind a link is judged where it lies.
+  - TLS: nothing that comes in the clear counts after the keys are there, and a server that sends
+    nothing for ever is given up, so `curl -m` ends in time.
+  - Wi-Fi: made-up networks do not hide the real one, and a new key for everybody begins at the right
+    number.
+  - Browser, archives, films, documents, editor: files and answers that need very much time or memory
+    are given up early. On Windows the file manager asks before it opens a link or an installer.
+  - Folders of other computers and phones go on after an answer that makes no sense.
+  - Services: a time zone in somebody's settings is a name and never a file, one user cannot take all
+    places at the services for power, Wi-Fi and planned tasks, and the folder of the window servers'
+    sockets is always root's.
+  - An acknowledgement of TCP costs the kernel little, however much is on its way.
 - D3. Webcams on USB: a driver, the command `camera`, and a window "Camera" with a preview, photos,
   a timer and the camera's settings ([guide](tools/camera/README.md)). Programs can use isochronous
   transfers of USB devices for it. The drawing library writes JPEG files.
@@ -84,6 +214,9 @@ larger changes are listed; the pull requests have the rest.
   Starting from a stick with a BIOS takes 139 commands to read instead of 2,938.
 - D3. Sound, microphones and webcams also work on USB controllers from before xHCI (EHCI, OHCI, UHCI).
   All of this was tried with QEMU's and imitated devices only, never with a real one.
+- L57. A language server written in OMG, `omg-lsp` ([guide](tools/lsp/README.md)): any editor
+  that speaks the Language Server Protocol shows mistakes while one types, completes, explains,
+  finds, renames, lays out and colours, without Node. `omg-fmt` lays out as `omg --fmt` does.
 - T28. In the web browser each page runs in a process of its own that has no
   rights: it cannot open a file, reach the network or start a program, and the
   cookies of other sites are not in it. So a mistake in the reader of a script, a
@@ -98,6 +231,13 @@ larger changes are listed; the pull requests have the rest.
 - K50. Intel's wireless cards sleep between beacons while the computer runs on its
   battery; `omg-wifi saving battery|always|never` changes that. Tried with an imitated card
   only, which gets the same orders from Linux's driver.
+- K50. Intel's Wi-Fi cards do 802.11ac, with up to 433 Mbit/s in the air in place of 150,
+  where the access point and the country allow four channels at once. When nothing gets
+  through that way, the next try is without it. So far only with an imitated card.
+- K50. Intel's Wi-Fi cards encrypt and open the frames themselves. The processor needs 1 to 3 µs for
+  a frame of 1,400 bytes in place of 33 to 52 (one core of a server at 2.3 GHz), and with WPA3 many
+  frames go out at a time, too. When a card does it wrong, the program does it as before. Tried with
+  an imitated card only.
 - K40. Files on disks of Windows (NTFS, also inside of BitLocker) can be changed:
   "Allow changes..." in Files, or `omg-mount --write`
   ([ADR 48](docs/adr/0048-writing-to-disks-of-windows.md)). `chkdsk` finds nothing wrong
@@ -151,16 +291,20 @@ larger changes are listed; the pull requests have the rest.
     computer.
   - Whoever is woken while all cores compute has its turn after 1 ms, not after 10.
   - The filesystem goes on after a disk that could not be read for a moment.
-- The handheld gets dark after ten minutes without a button and switches off after ten more,
-  with the place in the game kept. The page SYSTEM chooses which of the two systems on the
-  card starts.
+- The handheld sleeps with its lid closed, and after ten minutes without a button: screen,
+  sound and light are off, and the processor runs at 480 MHz. It goes on where it was in half
+  a second (measured in the emulated handheld). After four hours, or a tenth of the battery,
+  it switches itself off, with the place in the game kept. The page SYSTEM chooses which of
+  the two systems on the card starts.
+- G49. On 64-bit ARM gdb, strace, seccomp filters and core files work as on Linux. Small system calls
+  that copy take about 30% fewer instructions there (647 in place of 921, counted in QEMU).
+  - Repaired, not only there: `/proc/N/maps` left out the zeros of a program (`.bss`) behind what its
+    file has, so core files written by gdb were not complete.
 - T37. The tests on GitHub run on more machines at once, each with a share of the suites, and
   the same files are not tested again after a merge
   ([ADR 57](docs/adr/0057-files-are-tested-once.md)). A pull request took 27 minutes and now takes
   about 17, when macOS has machines free.
 - Repaired, found by checks that failed now and then:
-  - `ssh`: of two that called a new server at once, one could say that the server had
-    another kind of key than before, and give up.
   - The browser left 3 MB of shared memory behind when it ended while a page did not do what
     pages do. macOS has 4 MB for all programs, so after two of these nobody got any.
   - Films stood still when there was shared memory for some of their pictures only, as on macOS.
@@ -205,6 +349,30 @@ and its console alone. A stick for a real PC is built from the source
   write a tree that is wrong in memory. A search looks at each key against all
   blocks above it, and cleaning up after a restart keeps its work on the disk
   when it cannot read the tree.
+- K65. A thread of the project tried to break in, and what it found first is repaired here. Most
+  of it was so in 0.2.0 too. Nobody outside the project has looked yet.
+  - The browser, `curl`, `wget` and `omg-pkg` believe nothing that a proxy says in the name
+    of an HTTPS server.
+  - The browser shows the address of the page that is on the screen, also while that page leads
+    somewhere else, and a script cannot put a name or a password into it.
+  - `git` agrees with itself about the host in an address, so a password goes to no other one.
+  - A Wi-Fi network that was joined with WPA3 is not joined with less, and one with a password
+    not without it, also when somebody chooses it in the list. Whoever has made their network
+    weaker forgets it first. Two kinds of frames that could end the Wi-Fi service no longer do.
+  - `sshd`: passwords longer than 1,024 bytes are refused at once; `ForceCommand` goes before
+    the command of a key; all lines with `DenyUsers` and its like count, also in Settings, and a
+    name that could keep nobody out is refused; `from=` knows networks, and what makes no sense there keeps
+    out; what a stranger says cannot look like a line of the log; it listens for others at
+    addresses only.
+  - `ssh` refuses names of computers and users with signs of a shell in them.
+  - A password for a scanner that nobody could read is not sent so that everybody can.
+  - A JPEG with a second head takes no more memory than its first one says, and a login question
+    without its last quote no longer ends the browser. In archives, a link cannot take the place of a folder whose name
+    differs only in capitals, on disks that take both for the same.
+  - The kernel: the limit for lists of `epoll` in each other counts in both directions, as on Linux, and
+    a message has no more in it than what the program gave. Before, a program without rights could
+    stop the computer, or see old memory of the kernel.
+  - These are the repairs that matter most. What else was found comes with the next version.
 - K62. Several programs that write much to one terminal at the same time, as
   `make -j` does, could stop the computer after 20 seconds. It has been like that in
   every version before.
@@ -215,6 +383,8 @@ and its console alone. A stick for a real PC is built from the source
 - `sshd` gives a terminal its settings before the program in it starts. A program
   that asks for a password could be faster on a busy computer, and what was typed
   was then shown.
+- Of two `ssh` that called a new server at the same moment, one could refuse to go on and
+  say that the server had another key than before.
 - On Windows, the browser could read an older value of a cookie, or of something else that
   pages keep, while another of its windows was removing a file of that store.
 - The screen reader says what a program adds to a line in a terminal once, whenever it

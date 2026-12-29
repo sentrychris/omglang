@@ -10,7 +10,7 @@ one lane touch the same files, so they run one after another.
 
 | Lane | Touches | Rule |
 | ---- | ------- | ---- |
-| L, language | `src/`, `bin/`, `std/`, `vscode/` | One thread at a time: `bin/` is a committed binary and two rebuilds cannot be merged ([ADR 3](docs/adr/0003-one-writer-for-src-and-bin.md)) |
+| L, language | `src/`, `bin/`, `std/`, `vscode/` | Several at once, but one thread joins all changes to `src/` and builds `bin/`: it is a committed binary, and two rebuilds cannot be merged ([ADR 3](docs/adr/0003-one-writer-for-src-and-bin.md)). The others send commits without `bin/`. What programs can see needs a decision first |
 | K, kernel | `tools/os/kernel/` except drivers in files of their own | One thread at a time |
 | D, drivers | A new file each in `tools/os/kernel/`, and one call from `main.omg` | Several at once |
 | G, desktop | `tools/desktop/`, one folder or file for each item | Several at once. Ordinary OMG programs, written and tested on Linux ([ADR 4](docs/adr/0004-the-desktop-is-programs.md)) |
@@ -32,19 +32,17 @@ what they had taken on 2026-12-29 says so.
 
 ## Next
 
-What is being done in each lane, and what to take if nobody has it:
+**The language comes first since 29 December 2026** ([milestone 8](ROADMAP.md#8-a-language-for-production)).
+The other lanes rest: what is there gets repairs, and nobody starts anything new in them. Their
+items stay in the list for later, and "taken" there means that the last of it is being handed over.
 
 | Lane | Being done | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
-| L | L37, then L46; L51 to L56 beside them | Nothing: all changes to `src/` go through one thread, which rebuilds `bin/` for the others |
-| K | K52, then K51; disks of Macs (K64); holes that an attack finds (K65) | K63: what is left of checking disks |
-| D | Wi-Fi (K50), Bluetooth (D8) | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
-| G | G49, G54, G62, G63, G64, G66, G67 | G61 and G65: what PDF documents and mail still lack |
-| I | | I9 needs a person: no update can be published without a key |
-| T | T29, T30, T31, T38 | |
+| L | L51 to L53, L57, L60 to L68 | L59, L24, L31, L33: small ones |
+| T | shorter test runs (T37) | |
 
-**Numbers.** New items take the next free one: L57, K66, D9, G68, I14, T39, P3.
-Those below them that are not in this list are given out. New decisions: 67, or
+**Numbers.** New items take the next free one: L69, K67, D9, G73, I14, T42, P3.
+Those below them that are not in this list are given out. New decisions: 84, or
 the next free one when the pull request goes in.
 
 ## What only a person can do
@@ -63,40 +61,43 @@ the next free one when the pull request goes in.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| L37 | M | taken; `std/` is finished | **Types in the toolchain itself.** `src/` has few, `tools/lib` and `tools/ui`, which most programs import, none |
-| L46 | S | taken, after L37 | **Keep the original traceback through nested handlers.** If cleanup catches another error, `raise()` can point at the handler. Keep the frames of the outer error on all four back ends, even when the two errors have identical text. See the [reproducer](docs/handoff/language.md#nested-handlers). |
 | L51 | M | taken | **A debugger for OMG programs**: stops, steps, what calls what, and what is in the variables; for the terminal, and for editors |
 | L52 | M | taken | **Faster compiled programs**, each step measured with the programs in `benchmarks/` |
 | L53 | M | taken | **Mistakes in the compiler**: programs made at random have to do the same on the VM and in all three back ends |
-| L54 | M | taken | **`omg --check` follows values through the whole program**, also where no types are written |
-| L55 | S | taken | **Errors that say what was probably meant**, for a wrong name of a variable, a proc or a member |
-| L56 | S | taken | **Large programs on macOS**: `omg FILE` interprets a program of more than about 4 MB of machine code without a word, 100 times slower, because omg's own heap fills all the memory that is within reach of its code (`native_place(): no memory within reach`). A repair was tried on a Mac and goes in with the next change to `src/` |
-| L22 | S | open, put off | **Memory after a caught error, in C builds.** Machine code gives everything back. Through C the variables of the procs that were left stay in memory: 111 to 1,081 bytes for each error. A trial with `__attribute__((cleanup))`, `-fexceptions` and `_Unwind_ForcedUnwind` works with gcc and clang, not with MinGW. It costs 5 µs for an error instead of 0.16, and clang takes 160 s for `omg` instead of 130 |
+| L60 | M | taken | **OMG easy to learn** ([milestone 8](ROADMAP.md#8-a-language-for-production)): a guide from the first program on, a reference made from `std/` itself, better first steps |
+| L61 | L | taken | **Types for everything that has a name**: fields, procs, lists of something, interfaces, names for types; checked before running, and used for speed |
+| L62 | L | taken | **Several things at once**: tasks that wait beside each other, time limits, stopping them, and work on all processors |
+| L63 | L | taken | **The standard library**: one style, databases, logging, and what else real programs need |
+| L64 | L | taken | **HTTP, TLS, WebSockets and compression in `std/`**, from what `tools/` has. The cryptography needs a review by somebody else before anybody should bet on it (K29) |
+| L65 | L | taken | **What the language lacks**: generators, operators for classes, big integers |
+| L66 | M | taken | **Packages for the public**: `omg-pkg` over the web, and a public place for them. Opening one needs an account, so a person |
+| L67 | M | taken | **Windows, macOS and ARM as good as Linux on x86-64**, with tests on real machines |
+| L68 | M | taken | **What the language promises**: a specification, a test for each sentence of it, what may change between versions, and when 1.0 comes |
+| L57 | S | open; written | **What `omg-lsp` lacks**: tried on Windows, its help page in the other languages, and the VS Code extension using it in place of the server of its own |
+| L59 | S | open | **`udp_open` for one address only** (`connect`), so that the system keeps others out. `tools/names/real.omg` then uses it |
 | L24 | S | mostly finished | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own. Not measured again since large tables became data |
+| L38 | S | mostly finished | **A profiler that sees into shared libraries.** The other half, workers on Windows, is there |
 | L31 | S | open | **Dead keys in windows of the runtime.** On other X servers `´` and `e` make `e` in a program that uses `window_open`. Windows of the toolkit have them, and so does everything on the desktop of OMG |
 | L33 | S | Windows is finished, for gdb | **Debug information for macOS**, and lines for the runtime's own procs. Visual Studio's debugger reads another format and was not tried |
-| L38 | S | open | **Workers on Windows**, where a program cannot be copied: a new one that is given its work. And a profiler that sees into shared libraries |
 
 ## OMG OS
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| K63 | S | open | **What is left of checking disks**: the installer's "Repair" repairs damaged files by itself, and a notice in the desktop when the kernel says that a disk should be checked |
+| K63 | S | open | **What is left of checking disks**: the installer's "Repair" repairs damaged files by itself. When a disk takes no writes from the start, nobody can log in or switch off: `init` can then make directories in memory (`mount -t tmpfs`, finished) for `/run` and `/tmp`, see [the handover](docs/handoff/disks-and-devices.md#checking-and-repairing-a-disk-k58). The desktop says when a disk should be checked |
 | K51 | S | open, after K52 | **Load, beside Linux, what is left**: fio and pgbench on OMG OS and on Linux in the same machine. stress-ng is done ([how](docs/handoff/kernel.md#how-to-test)) |
-| K52 | M | taken | **Calls that Linux has and OMG OS not**: a few small ones ([list](docs/handoff/kernel.md#what-comes-next-in-this-order)), extended attributes, `io_uring`, landlock, futexes with priority inheritance, seccomp filters that ask another program, times of reading. What programs have used, `/proc`, `/sys`, holes in files and the size of pipes are done |
+| K52 | M | taken | **Calls that Linux has and OMG OS not**: a few small ones ([list](docs/handoff/kernel.md#what-comes-next-in-this-order)), extended attributes and times of reading (both written), `io_uring`, landlock, `rseq`, `name_to_handle_at`, seccomp filters that ask another program. What programs have used, `/proc`, `/sys`, holes in files, sealed files, `splice`, terminals and locks that lend priority are done |
 | K48 | M | waits for a notebook | **Longer on the battery.** Deep idle states, the processor's speed and the brightness of the screen are done, with imitated hardware only ([ADR 58](docs/adr/0058-how-deeply-a-processor-sleeps.md), [power](tools/power/README.md)). Left is what a real notebook says: `admin omg-power compare` with the cable out, eight minutes, and whether its keys and its screen do it; then `_DSM` of the device LPS0. [The first laptop](docs/handoff/disks-and-devices.md#the-first-laptop) lost 6% of its battery in 8 minutes in which it did next to nothing |
-| K40 | L | taken; reading (XFS came last), and writing to NTFS and ext4, are finished | **Disks of other systems**: those of Windows (NTFS, BitLocker) and with ext4, ext3 and ext2 can be changed ([ADR 48](docs/adr/0048-writing-to-disks-of-windows.md), [ADR 52](docs/adr/0052-writing-to-disks-of-linux.md)), tried with no disk of a person. btrfs is read as Linux would after a crash, and on several disks (RAID0, 1, 10, 5, 6). Left: writing to btrfs and XFS. Dropped: unlocking BitLocker with the chip in the computer, which gives the key only to the Windows that it was made for |
-| K64 | M | taken | **Disks of Macs**: reading APFS and HFS+ |
-| K65 | M | taken | **An attack on the running system**, as somebody with an account or a program without rights would try it. What it finds is repaired, with a test |
+| K40 | L | open; reading (those of Macs came last), and writing to NTFS and ext4, are finished | **Disks of other systems**: those of Windows (NTFS, BitLocker) and with ext4, ext3 and ext2 can be changed ([ADR 48](docs/adr/0048-writing-to-disks-of-windows.md), [ADR 52](docs/adr/0052-writing-to-disks-of-linux.md)), tried with no disk of a person. btrfs is read as Linux would after a crash, and on several disks (RAID0, 1, 10, 5, 6). Disks of Macs can be read (K64): APFS, HFS+, FileVault 2 from before APFS, older states and Time Machine. Left: writing to btrfs, XFS and to disks of Macs. Dropped: unlocking BitLocker with the chip in the computer, which gives the key only to the Windows that it was made for |
 
 ### Drivers
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| K50 | M | open; two kinds of chips are finished | **Wi-Fi, faster and with more chips.** Intel's cards do 802.11n and sleep between beacons on the battery, so far only with an imitated card: see how fast the real one is, and whether its battery lasts longer. Then 802.11n for the MT7601U (54 Mbit/s at most), RTL8188EU, AR9271 or MT7612U ([decision](docs/adr/0037-wifi-as-a-program.md)) |
+| K50 | M | open; two kinds of chips are finished | **Wi-Fi, faster and with more chips.** Intel's cards do 802.11n and 802.11ac (up to 433 Mbit/s in the air), sleep between beacons on the battery and do the cipher themselves, so far only with an imitated card: see how fast the real one is, and whether its battery lasts longer. Then 802.11n for the MT7601U (54 Mbit/s at most), RTL8188EU, AR9271 or MT7612U ([decision](docs/adr/0037-wifi-as-a-program.md)) |
 | D2 | S | the driver and its settings are finished | **Touchpads on I2C**, which most notebooks have ([guide](tools/touchpad/README.md)). One real one works, an ELAN1200. Each user has settings for it, and two fingers also scroll to the sides, which nobody has tried on a real one. Then: controllers of other makers, touch screens |
 | D3 | M | taken | **What is left of USB and VMD**: sound, microphones and webcams work on controllers from before xHCI too, tried with imitated devices. Recording works with imitated devices (HD Audio and USB, `record`, the sound server); it needs somebody with a real microphone. The settings have a page for microphones, and the bar a sign while somebody records or uses a camera. Disks behind Intel's VMD have a driver (`tools/os/kernel/vmd.omg`) that only an imitated one has tried: it needs a report from a real computer. Webcams on USB have a driver, a command and a window for photos ([guide](tools/camera/README.md)); it needs a real one, then recording films with sound. A window that records sound is missing |
-| D8 | L | taken | **Bluetooth**, the last part of the first laptop without a driver: a program of its own and no part of the kernel, like the one for Wi-Fi; first keyboards and mice, then headphones, with a page in the settings |
+| D8 | L | taken | **Bluetooth**, the last part of the first laptop without a driver. Keyboards, mice and headphones work with imitated adapters and with Google's Bumble ([guide](tools/bluetooth/README.md)), with a page in the settings; they need somebody with a real adapter. Missing: microphones of headsets, and the files for adapters of other makers than Intel |
 | D7 | M | open | **Old printers and scanners that need a driver**: most that only scan and have only USB. Somebody needs one to try. And printers that want a password: a job waits when nobody is there to ask ([printing](tools/print/README.md#limits)) |
 
 ## Desktop
@@ -110,14 +111,16 @@ server, types and clicks, and compares pictures.
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
 | G41 | M | open | **What the Game Boy emulators still lack**: the exact timing of the Advance's cartridges (232 of mGBA's checks fail, mGBA itself fails 252), two rare cartridges, infrared ([list](tools/gb/ACCURACY.md)) |
-| G49 | M | taken | **The handheld**: sleep with the lid closed; its own kernel as the normal start once it has run for hours; on ARM no `ptrace`, core files, seccomp or USB ([handheld](docs/handoff/handheld.md)) |
+| G49 | M | taken | **The handheld**: what its sleep costs of the battery, from the log of the real one; its own kernel as the normal start once it has run for hours; on ARM no USB ([handheld](docs/handoff/handheld.md)) |
 | G61 | M | open | **PDF documents, what is left**: keys on cards and sticks for signing (they speak PKCS #15 or PIV over CCID; needs a reader driver), lists of authorities that vouch for people ([documents](docs/handoff/desktop-and-commands.md)) |
-| G54 | M | taken | **Films**: the upper half of HE-AAC. Done: AV1 and VP9 on several processors, AV1 films made at random, AVIF photos, chapters, subtitles that are pictures, VP9 with 10 and 12 bits ([media](docs/handoff/media.md)) |
-| G62 | L | taken | **A spreadsheet**: formulas, and CSV, `.xlsx` and `.ods` read and written |
-| G63 | L | taken | **A word processor**: styles, lists, tables, pictures and pages; `.docx` and `.odt` read and written |
-| G64 | L | taken | **A calendar and an address book**: events that repeat, reminders, iCalendar, vCard, CalDAV and CardDAV |
+| G54 | M | open | **Films, what is left**: interlaced films without combs at moving edges; sound in DTS; VP8 and H.265 on several processors; program streams (`.mpg`, `.vob`), H.265 in `.ts` files, MPEG-2 in 4:2:2, teletext; `.mp2` files in the music player ([media](docs/handoff/media.md)). The high tones of HE-AAC are there, and in no build by default ([ADR 69](docs/adr/0069-the-high-tones-of-he-aac-are-left-out-of-builds.md)) |
+| G70 | M | open | **What the word processor still lacks** ([limits](tools/apps/writer/README.md#limits)): checking of spelling (begun: dictionaries of Hunspell are read and words suggested, without a window or tests; not in the repository yet), drawings and charts kept, cropping in the window, a limit for pictures that stay in memory as pixels; one look at its files in Word (needs somebody who has it) |
+| G71 | M | taken | **What the spreadsheet still lacks** ([limits](tools/apps/sheets/README.md)): looks that depend on values, rules for what can be typed, charts, pictures, pivot tables, `LET` and `LAMBDA`, looks when cells are copied between two windows; one look at its files in Excel (needs somebody who has it) |
+| G72 | M | open | **What stops somebody who comes from Windows or a Mac**, from ten minutes with the system in QEMU: a stick that is plugged in shows nothing (a phone does), and "Eject" is only in the menu of the right button; the desktop is empty, nothing is pinned, and nobody says that the circle is the list of programs; no folders in a new home; "Software" has no source to add; nobody asks for the time zone; the launcher is one list by the alphabet; a wired network is not in the bar; Films, Documents and Pictures open empty without a button "Open…"; "Open with" lists all programs |
+| G68 | L | begun, on a branch | **A program for presentations**: `.pptx` and `.odp` are read and drawn, `.pptx` is written, with tests. There is no window yet, and `.odp` cannot be written ([where it lies](docs/HANDOFF.md#what-is-not-on-main)) |
+| G69 | M | open | **What calendar and contacts still lack**: tasks (`VTODO` is kept and not shown), reminders of birthdays, printing a calendar, the free times of others, other guests for one time of a repeating event only. Google needs OAuth 2 (P2) |
 | G66 | L | taken | **An editor for programs**: projects, completion, mistakes while one types, and the debugger (L51) in it |
-| G65 | M | begun | **Mail, what is left** ([mail](tools/mail/README.md#what-is-not-there)): mails that are encrypted or signed (PGP, S/MIME) |
+| G65 | S | mostly finished | **Mail, what is left** ([mail](tools/mail/README.md#what-is-not-there)): looking for keys at the servers of an address (WKD), whether a certificate was taken back, invitations that are signed |
 | G67 | M | taken | **Reading the words in scanned pages**, so that PDF documents and pictures from the scanner can be searched and copied from |
 | G27 | S | mostly finished | **`lex`, `yacc` and `m4`**, if somebody misses them |
 
@@ -132,4 +135,5 @@ Only I9 is open, and needs a person (above).
 | T29 | M | taken | **`Intl` for scripts**, half done on the branch `claude/project-thread-2auooj`, whose guide says what is missing ([browser](docs/handoff/browser.md)). Without it nodejs.org and archive.org stop |
 | T30 | S | taken | **Several requests at once.** A page with 50 pictures waits for each |
 | T31 | M | taken | **What else pages ask for**: workers, animations, `BigInt`, HTTP/2 |
-| T38 | M | taken | **Scripts reach into frames of their own site**: `contentDocument`, `frameElement`, an empty frame that a script writes into. Pages of one site then share a process ([ADR 53](docs/adr/0053-a-page-in-a-frame-is-a-page-of-its-own.md)), and the engine needs several global objects |
+| T39 | S | open | **A limit for the memory of a page's process** in the browser: a page can have as much as the computer gives ([browser](docs/handoff/browser.md)) |
+| T40 | M | taken | **Typing on pages where they can be written on** (`contenteditable`, `designMode`): the caret in rich text, `beforeinput` and `input`, `execCommand` as Chromium does it. The editors of mail and of blogs (CKEditor, TinyMCE) start and carry out their commands since scripts reach into frames, but nobody can type in them. Done when a user at a window writes, corrects and formats a text in both, as in Chromium |

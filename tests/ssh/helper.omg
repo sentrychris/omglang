@@ -8,6 +8,10 @@
 #         Ctrl-X, and "size R C" changes the size of the terminal.
 #     helper socks PORT HOST PORT        what a server says first, by way of a SOCKS proxy
 #     helper silent PORT COUNT           calls and says nothing: how many calls are taken
+#     helper login PORT NAME METHOD LENGTH
+#         logs in as NAME with a password of so many letters: what becomes of it
+#     helper unknown PORT NAME...        a key that nobody knows, as each of these: is the answer late?
+#     helper listen PORT KEY PLACE...    asks for listeners at these places over there, and says yes or no
 #     helper broken PORT KEY SEED COUNT [in]
 #         calls sshd COUNT times and says things that are wrong or odd: before there are
 #         keys, while it logs in with the key, and afterwards; with "in" only
@@ -97,6 +101,90 @@ proc silent() {
     return none
 }
 
+# Over a connection: says what `first(link)` answers as soon as there are keys. Then
+# `next(m)` gets each message, until it answers true.
+proc talk(port, first, next) {
+    alloc h := tcp_connect("127.0.0.1", port, 5000)
+    alloc l := link.Link(link.CLIENT, {algs: keys.ALGS, trust: proc(blob, alg) { return true }})
+    alloc over := false
+    try {
+        loop not over {
+            if first != none and l.ready() {
+                for m in first(l) { l.send(m) }
+                first := none
+            }
+            for p in l.out { tcp_write(h, p) }
+            l.out := []
+            alloc b := tcp_read(h, 65536)
+            if length(b) == 0 { break }
+            l.feed(b)
+            loop not over {
+                alloc m := l.next()
+                if m == none { break }
+                over := next(m)
+            }
+        }
+    } except e { }
+    tcp_close(h)
+    return over
+}
+
+proc login() {
+    alloc long := to_bytes([120 for i in 0..int(args[5])])
+    alloc begun := clock_ms()
+    alloc got := "the end of the connection"
+    talk(int(args[2]), proc(l) {
+        return [wire.Out().byte(5).text("ssh-userauth").bytes(), wire.Out().byte(50).text(args[3]).text("ssh-connection").text(args[4]).truth(false).text(long).bytes()]
+    }, proc(m) {
+        if m[0] == 51 or m[0] == 52 { got := m[0] == 51 ? "no" : "yes" }
+        return m[0] == 51 or m[0] == 52
+    })
+    emit f"{got}, " + (clock_ms() - begun < 10000 ? "soon" : f"after {clock_ms() - begun} ms")
+    return none
+}
+
+# What somebody sends who logs in with a key.
+proc with_key(l, key) {
+    alloc m := wire.Out().byte(50).text(user_name()).text("ssh-connection").text("publickey").truth(true).text("ssh-ed25519").text(key.blob())
+    alloc sum := wire.Out().text(l.id).plain(m.bytes()).bytes()
+    return [wire.Out().byte(5).text("ssh-userauth").bytes(), m.text(key.sign("ssh-ed25519", sum)).bytes()]
+}
+
+proc unknown() {
+    alloc key := keys.create("nobody knows it")
+    alloc said := []
+    for name in args[3:] {
+        alloc over := none
+        alloc begun := 0
+        talk(int(args[2]), proc(l) {
+            over := l
+            return [wire.Out().byte(5).text("ssh-userauth").bytes()]
+        }, proc(m) {
+            if m[0] == 6 {
+                begun := clock_ms()
+                over.send(wire.Out().byte(50).text(name).text("ssh-connection").text("publickey").truth(false).text("ssh-ed25519").text(key.blob()).bytes())
+            }
+            if m[0] == 51 { append(said, clock_ms() - begun >= 18 ? "late" : f"after {clock_ms() - begun} ms") }
+            return m[0] == 51
+        })
+    }
+    emit list_join(said, ", ")
+    return none
+}
+
+proc listen() {
+    alloc key := keys.of_file(read_file(args[3]), none)
+    alloc said := []
+    talk(int(args[2]), proc(l) {
+        return with_key(l, key) + [wire.Out().byte(80).text("tcpip-forward").truth(true).text(place).number(0).bytes() for place in args[4:]]
+    }, proc(m) {
+        if m[0] == 81 or m[0] == 82 { append(said, m[0] == 81 ? "yes" : "no") }
+        return length(said) == length(args) - 4
+    })
+    emit list_join(said, " ")
+    return none
+}
+
 # --- broken messages ------------------------------------------------------------------------
 
 alloc st := {r: 0}
@@ -168,18 +256,16 @@ proc one(port, key, only_in) {
             l.out := []
             if stage == 0 and l.ready() {
                 stage := 1
-                say(wire.Out().byte(5).text("ssh-userauth").bytes(), when == 1 and some(4) == 0)
-                alloc m := wire.Out().byte(50).text(user_name()).text("ssh-connection").text("publickey").truth(true).text("ssh-ed25519").text(key.blob())
-                alloc sum := wire.Out().text(l.id).plain(m.bytes()).bytes()
-                m.text(key.sign("ssh-ed25519", sum))
+                alloc [hello, m] := with_key(l, key)
+                say(hello, when == 1 and some(4) == 0)
                 if when == 1 {
                     alloc n := some(5)
                     loop n > 0 {
-                        say(m.bytes(), true)
+                        say(m, true)
                         n -= 1
                     }
                 }
-                l.send(m.bytes())
+                l.send(m)
                 continue
             }
             if stage == 2 {
@@ -238,5 +324,8 @@ match args[1] {
     case "terminal" { terminal() }
     case "socks" { socks() }
     case "silent" { silent() }
+    case "login" { login() }
+    case "unknown" { unknown() }
+    case "listen" { listen() }
     case "broken" { broken() }
 }

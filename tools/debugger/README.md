@@ -85,8 +85,9 @@ dap.configurations.omg = {
 }
 ```
 
-This has not been tried in Neovim; the tests are an editor of their own
-([tests/debugger](../../tests/debugger/README.md)).
+This has not been tried in Neovim. In VS Code [the extension](../../vscode/README.md#debugging)
+does all of it, tried in a real one by [a script](../../vscode/test/real/try.mjs); the tests
+here are an editor of their own ([tests/debugger](../../tests/debugger/README.md)).
 
 ## How it works
 
@@ -115,14 +116,18 @@ in memory at every line, with its kind
 parent or get leave from the system. So a program of 9 KB does that, and talks
 with the debugger through a socket: records of five words, answers in the same order, news in
 between. One question and answer take about 50 millionths of a second. When the debugger
-dies, the program that it had started ends, and one that it had only taken hold of runs on.
+dies, the program that it had started ends, and one that it had only taken hold of runs on:
+omg-trace remembers what was there before a breakpoint, and puts it back. (Only `kill -9` of
+omg-trace itself leaves them in it, and the program ends at the next one.)
 
 **Steps.** Nothing goes one instruction at a time, which would make the program a
 hundred thousand times slower. For `next` there is a breakpoint at the beginning of every
 statement of the proc, and the address on the stack that it goes back to is replaced by one
-where no program can be, so that its end is noticed. (Where a proc ends with a call, that one takes its place and
-can move this address; it is looked for then.) If the proc calls itself, the
-breakpoints go away until that call is back. For `step` they are also at the beginning of every
+where no program can be, so that its end is noticed. If the proc calls itself, the
+breakpoints go away until that call is back. A proc that ends with a call (`return f(x)`) leaves
+its frame to the other one, and with more or fewer arguments the address to go back to moves: so
+it is looked for around where it was. `next` at such a `return` goes on to whoever called the
+proc, as at any other, or to the first statement of the same proc if it goes round like a loop. For `step` they are also at the beginning of every
 proc of the project. So a step over a call that computes for a minute takes that minute
 and not more.
 
