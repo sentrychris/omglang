@@ -23,7 +23,8 @@ mkdir -p /tmp/cases && /tmp/cases_test --write /tmp/omg-trace /tmp/cases tests/d
 
 ## Programs at random
 
-`programs.omg` makes a program with procs that call each other and themselves, loops, errors,
+`programs.omg` makes a program with procs that call each other and themselves, also as the last
+thing that they do and with other numbers of arguments, loops, errors,
 `finally`, objects, and closures, and the same program once more with a line before each
 statement that writes where it is and what is in its variables. The debugger goes through the
 first one with `step` and has to be at the same places with the same values as the second one

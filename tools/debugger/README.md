@@ -91,7 +91,10 @@ dies, the program that it had started ends, and one that it had only taken hold 
 hundred thousand times slower. For `next` there is a breakpoint at the beginning of every
 statement of the proc, and the address on the stack that it goes back to is replaced by one
 where no program can be, so that its end is noticed. If the proc calls itself, the
-breakpoints go away until that call is back. For `step` they are also at the beginning of every
+breakpoints go away until that call is back. A proc that ends with a call (`return f(x)`) leaves
+its frame to the other one, and with more or fewer arguments the address to go back to moves: so
+it is looked for around where it was. `next` at such a `return` goes on to whoever called the
+proc, as at any other, or to the first statement of the same proc if it goes round like a loop. For `step` they are also at the beginning of every
 proc of the project. So a step over a call that computes for a minute takes that minute
 and not more.
 

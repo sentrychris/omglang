@@ -27,8 +27,12 @@ import "values.omg" as values
 import "source.omg" as source
 import "express.omg" as express
 
-alloc TRAP := 0x10                       # no memory is ever there
+# The last page that an address of 47 bits can name. Linux never has memory there, OMG OS
+# neither, and no program has this number by chance: it is looked for on the stack.
+# raw/trace.omg has the same.
+alloc TRAP := 0x7FFFFFFFF010
 alloc INT3 := 0xCC
+alloc MOST_ARGUMENTS := 256               # that a call is thought to have
 
 alloc SIGINT := 2
 alloc SIGTRAP := 5
@@ -117,7 +121,7 @@ class Session {
         self.everywhere := false         # does `into` go into the standard library, too?
         self.root := ""                  # files under this folder are the person's own
         self.planted := {}               # address -> the byte that belongs there
-        self.traps := []                 # [place on the stack, the address that belongs there]
+        self.traps := []                 # [place on the stack, the address that belongs there, is it of the inner call?]
         self.step := none
         self.pausing := false
         self.signal := 0                 # to hand on when it goes on
@@ -508,22 +512,49 @@ class Session {
         alloc step := self.step
         self.traps := []
         if step == none or step.held { return none }
-        if step.inner != none { self.trap(step.inner - 8) }
-        self.trap(step.cfa - 8)
+        if step.inner != none { self.trap(step.inner - 8, true) }
+        self.trap(step.cfa - 8, false)
     }
-    proc trap(place: Int) {
+    proc trap(place: Int, inner: Bool) {
         alloc back := self.machine.word(self.pid, place)
         if back == 0 or back == TRAP { return none }
         self.machine.write(self.pid, place, address_bytes(TRAP))
-        append(self.traps, [place, back])
+        append(self.traps, [place, back, inner])
     }
     # The stack as it should be.
     proc lift_traps() {
         if length(self.traps) == 0 { return none }
-        for t in self.traps {
-            if self.machine.word(self.pid, t[0]) == TRAP { self.machine.write(self.pid, t[0], address_bytes(t[1])) }
+        alloc moved := self.lift_from(self.pid, self.registers[machine.RSP])
+        alloc step := self.step
+        if moved != 0 and step != none {
+            # The step is about the frame of the other proc now.
+            if self.traps[0][2] { step.inner += moved } else {
+                step.cfa += moved
+                step.base += moved
+            }
         }
         self.traps := []
+    }
+    # A proc that ends with a call (`return f(x)`) leaves its frame to the other one. With
+    # more or fewer arguments the way back is in another place then: so the traps are looked
+    # for around where they were put. Only the innermost can have moved, and not past the
+    # next one, because the proc of that one waits. Returns how far. When there are several,
+    # the lower ones are where it was before.
+    proc lift_from(pid: Int, sp: Int): Int {
+        alloc m := self.machine
+        alloc moved := 0
+        for i, [place, back, _] in self.traps {
+            alloc from := i > 0 ? place : machine.greatest(sp & -8, place - 16 * MOST_ARGUMENTS)
+            alloc to := i > 0 ? place + 8 : place + 16 * MOST_ARGUMENTS
+            if i == 0 and length(self.traps) > 1 { to := machine.least(to, self.traps[1][0]) }
+            alloc b := m.read(pid, from, to - from)
+            for k in 0..length(b) // 8 {
+                if machine.get64(b, 8 * k) != TRAP { continue }
+                m.write(pid, from + 8 * k, address_bytes(back))
+                if i == 0 { moved := from + 8 * k - place }
+            }
+        }
+        return moved
     }
 
     # --- what happens ---
@@ -645,8 +676,9 @@ class Session {
         alloc m := self.machine
         if self.children["" + pid] == 1 {
             for at, byte in self.planted { m.send(machine.WRITE, pid, int(at), 0, to_bytes([byte])) }
-            for [place, back] in self.traps { m.send(machine.WRITE, pid, place, 0, address_bytes(back)) }
             m.all_answers()
+            alloc regs := length(self.traps) > 0 ? m.registers(pid) : none
+            if regs != none { self.lift_from(pid, regs[machine.RSP]) }
         }
         m.let_go(pid)
         dict_delete(self.children, "" + pid)
@@ -691,8 +723,8 @@ class Session {
                 step.landing := 0
                 step.held := false
                 # The step may have left where the error was caught in the meantime.
-            } elif step.kind == "into" and (base != step.base or here == self.first_of(step.routine)) {
-                if base == step.base or self.is_entry(here) { return self.stopped("step", "") }
+            } elif step.kind == "into" and (self.is_entry(here) or base == step.base and here == self.first_of(step.routine)) {
+                return self.stopped("step", "")
             }
             if step.inner == none and step.kind != "out" and base == step.base and list_has(self.rows_for(step.routine), here) {
                 return self.stopped("step", "")
