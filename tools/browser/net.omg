@@ -104,6 +104,8 @@ alloc PER_SERVER := 6
 alloc AT_ONCE := 100                 # requests on one connection with HTTP/2,
 alloc ENOUGH := 20                   # and so many are enough for one server. If it wants fewer it gets more connections
 alloc MOST_TRIES := 3                # for a request that servers say they have not looked at
+alloc SCARCE := 10                   # so many are not many
+alloc SLOW := 3000                   # ms for getting to a server
 alloc MOMENT := 300                  # ms to wait for the first connection before there are more
 alloc MOST_LINES := 32               # to all servers
 alloc fewer := {most: MOST_LINES}    # the same, when a proxy does not take so many
@@ -328,9 +330,9 @@ proc find_ways() {
             opening[x.key] -= 1      # that one is for it
         } elif length([l for l in own if l.no > x.after and (l.most >= ENOUGH or l.most == 0 and is_first(l))]) > 0 {
             stuck[x.key] := true     # it has room for all, now or later
-        } elif length(own) >= PER_SERVER or not has_room() {
+        } elif length(own) >= PER_SERVER or not has_room() or is_doubtful(x, own) {
             stuck[x.key] := true
-            if x.after > 0 or length(own) < PER_SERVER { end_idle() }
+            if x.after > 0 or not has_room() and length(own) < PER_SERVER { end_idle(asked) }
         } else {
             open(x)
             found := true
@@ -347,11 +349,30 @@ proc is_first(l) { return l.secure and may_be.h2 and (has_key(speaks, l.server) 
 
 proc has_room() { return length(lines) < fewer.most and carriers.room() > SPARE_LINES }
 
-# Close the connection that nobody has used for the longest time, to have room for another.
-proc end_idle() {
+# Does one that is on the way to the server of x have to do for now? Servers that never answer could take the
+# room of all others: so when there is not much left, or when a server takes long, it gets no second one before it is there.
+proc is_doubtful(x, own) {
+    alloc on_the_way := [l for l in own if l.most == 0]
+    return length(on_the_way) > 0 and (carriers.room() < SPARE_LINES + SCARCE and not has_key(quick, x.p.host) or clock_ms() - on_the_way[0].since > SLOW)
+}
+
+# Close the connection that nobody has used for the longest time, to have room for another. Or one that is on the way, when none
+# of the requests in `asked` waits for it (its page is gone, say), or when it is not the only one to a server that takes long.
+proc end_idle(asked) {
     alloc oldest := none
     for l in lines {
         if l.most > 0 and not l.ends and length(l.busy) == 0 and (oldest == none or l.since < oldest.since) { oldest := l }
+    }
+    if oldest == none {
+        alloc seen := {}
+        for l in lines {
+            if l.most > 0 or l.ends { continue }
+            if has_key(seen, l.key) and clock_ms() - l.since > SLOW or length([1 for x in asked if x.key == l.key and not x.over]) == 0 {
+                oldest := l
+                break
+            }
+            seen[l.key] := true
+        }
     }
     if oldest != none { end_line(oldest) }
     return oldest != none
@@ -370,6 +391,17 @@ proc open(x) {
     l.line := carriers.start(job_for(x.p, x.server, TIMEOUT, false), {get: get_list, shelf: none})
     if l.line == none { drop(l) }
     return none
+}
+
+# Have a connection to the server of `address` ready, for what will soon be asked for as `w` says.
+proc prepare(address, w) {
+    alloc p := url.parse(address)
+    if p == false or not site.is_web(p) { return false }
+    secured(w, p)
+    alloc key := f"{url.origin(p)} {part_of(w, p, w.credentials == "include" or is_own(w, p))}"
+    if site.refusal(w.kind, w.page, p, false) != "" or not has_room() or length([1 for x in [*lines, *queue] if x.key == key]) > 0 { return false }
+    open({p: p, key: key, server: url.origin(p)})
+    return true
 }
 
 proc drop(l) {
@@ -436,12 +468,14 @@ proc hear(l, m) {
             if m[1].good != "" { good[l.server] := [m[1].good, now] }
         }
         case "shut" {
+            alloc is_ended := l.ends      # (by us)
             drop(l)
-            has_failed(l, m[1], m[2])
+            if not is_ended { has_failed(l, m[1], m[2]) }
         }
         case "over" {
+            alloc is_ended := l.ends
             drop(l)
-            if l.most == 0 { has_failed(l, "lost", false) }
+            if l.most == 0 and not is_ended { has_failed(l, "lost", false) }
             for no in l.busy { lost(l.busy[no], l, "lost", l.busy[no].headed) }
         }
         case "last" { l.ends := true }

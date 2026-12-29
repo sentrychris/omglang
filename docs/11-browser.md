@@ -534,7 +534,7 @@ asked for early gives the page nothing that it could not have had later: its
 rules are looked at when the request goes out and again when the parser gets there,
 and a page hears of what was refused only if it did need it. What nobody
 has needed when the page is there is thrown away, but for what a
-`<link rel="preload">` names.
+`<link rel="preload">` names. For a `<link rel="preconnect">` a connection is made ahead of time.
 
 `net.omg` decides what goes next. Style sheets and scripts that hold up the
 page go before what scripts ask for, then pictures that can be seen, then the others.
@@ -552,6 +552,10 @@ there, so the others wait for that, 300 ms at most. A connection is kept for
 a minute after its last request. Requests that say who the user is (with cookies) and those that do not never
 share one, nor do those of pages from different sites: a server can see that
 all of one connection comes from one person.
+
+A server that never answers must not take the place of others. When few connections are left it gets one instead
+of six until it is there, and the same after three seconds in any case. Connections on the way for a page that is
+gone make room for the next one.
 
 A request goes out once more on another connection when the one it was sent on had been used before and
 ended without a word, as servers close those that nobody uses. Its method makes no
@@ -2050,7 +2054,7 @@ Chromium's answer beside them.
   other browsers have dropped too), it is not told which request matters
   more (they are sent in that order instead), and one connection is not used for two names that a certificate has.
   `Link:` headers are not looked at (`preload`, `preconnect`), nor what a server says before
-  its answer (`103 Early Hints`). `<link rel="preconnect">` and `"dns-prefetch"` do nothing.
+  its answer (`103 Early Hints`). `<link rel="dns-prefetch">` does nothing.
 - **In TLS**: no way to find out that a certificate was revoked when its
   authority's lists cannot be reached or it has none; no certificate
   policies, no session resumption, no client certificates, and arithmetic whose time

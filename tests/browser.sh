@@ -900,6 +900,17 @@ load" "$(br_page --downloads "$BR_W/broken-off" --proxy 127.0.0.1:$BR_PORT http:
         "$(br_page --proxy 127.0.0.1:$BR_PORT "http://www.example.com/page/order.html?from=1000&count=30&most=6" | grep -v '^Could not load the script')"
     assert_eq "what scripts hear of an answer while it comes, and when that is cut off or takes too long, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-arriving.txt)" "$(br_page "$BR_AT/page/arriving.html")"
+    assert_eq "a connection is there before anybody needs it, where the page asks for that" "in the page: 0
+put in by a script: 2
+used: 0
+that one was for requests without cookies: 1
+and there it is: 1
+for nobody: 0
+not without end: true
+end" "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/soon.html)"
+    assert_eq "servers that never answer keep nothing from others, nor from the next page" "beside them: true
+here after a moment: true
+end" "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/holes.html)"
     # The page waits for three seconds, and the connection has ended long before: then nobody has anything to do.
     br_c=$(TIMEFORMAT='%U %S'; { time br_page "$BR_AT/say/waits?h=$(printf 'Connection:close' | od -An -v -tx1 | tr -d ' \n' | sed 's/../%&/g')&h=Content-Type:text/html&b=%3Cscript%3EsetTimeout(()=%3Econsole.log('still%20here'),3000)%3C/script%3E"; } 2>&1)
     assert_eq "a page that nothing comes for any more takes no time" "still here, for less than a second" \
