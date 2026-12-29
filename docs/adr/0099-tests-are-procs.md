@@ -37,6 +37,11 @@ went. `test.suite` stays.
 **`--only TEXT`** runs those with this text in their names, and **`--all`** says what passed too. The last line keeps
 its form, `6 test(s): 3 passed, 2 failed`, because scripts read it. It counts tests now, and not files.
 
+**What did not come to its end has failed.** A test that calls `exit(0)` ends the process of its file, and everything behind it with it; the
+exit code alone would make that a green run. And one that never ends would hold up all others without a word. So each file notes which test runs. If the process ends
+meanwhile, that test has failed and is named. If a test takes longer than `--timeout SECONDS`, 600 when nothing is said and 0 for no limit, it is stopped
+and named; after 10 seconds a line says that it is still running.
+
 **The toolchain knows only which procs are tests.** Running them and saying how it went is a proc of
 `std/test`, `run(module)`, in OMG, which any program can call with a module of its own. Each file runs in a
 process of its own, so that one that crashes or never closes a file does not harm the others.

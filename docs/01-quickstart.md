@@ -215,6 +215,7 @@ omg --fmt --check foo.omg
 omg --test [path...]
 omg --test --only share [path...]    # those with "share" in their names
 omg --test --cover [path...]         # and say which statements no test ran
+omg --test --timeout 5 [path...]     # stop a test that takes longer than 5 seconds (600)
 
 # Run without building
 omg foo.omg [args...]
