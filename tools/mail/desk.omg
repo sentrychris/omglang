@@ -29,6 +29,7 @@ import "lib/attempt.omg" as attempt
 import "lib/leads.omg" as leads
 import "lib/message.omg" as message
 import "lib/outbox.omg" as outbox
+import "lib/rules.omg" as rules
 import "lib/seek.omg" as seek
 import "lib/sight.omg" as sight
 import "lib/store.omg" as store
@@ -36,6 +37,7 @@ import "list.omg" as list
 import "reading.omg" as reading
 import "setup.omg" as setup
 import "signs.omg" as signs
+import "sorting.omg" as sorting
 import "words.omg" as words
 import "writing.omg" as writing
 import "std/files" as files
@@ -138,6 +140,11 @@ class Desk {
         for a in list {
             alloc p := has_key(self.posts, a.id) ? self.posts[a.id] : {account: a, box: store.Box(a.id), talk: none, state: {state: "works", why: ""}, asks: false, kept: false}
             now[a.id] := p
+            if p.account != a and p.talk != none and same_servers(p.account, a) {
+                # no need to log in again for another name or rule
+                p.account := a
+                self.tell(p, {"do": "changed"})
+            }
             if p.account != a or p.talk == none {
                 p.account := a
                 self.hang_up(p, true)
@@ -610,7 +617,51 @@ class Desk {
     }
     proc move(uids, to) {
         if uids == [] or to == self.here.path { return none }
-        return self.go_on(proc() { self.box().ask({"do": "move", folder: self.here.path, uids: uids, to: to}) })
+        return self.go_on(proc() {
+            alloc f := self.box().folder(to)
+            # no rule takes it away again
+            if f != none and f.use == "inbox" { rules.settle(self.box(), self.here.path, uids) }
+            self.box().ask({"do": "move", folder: self.here.path, uids: uids, to: to})
+        })
+    }
+
+    # === rules ===============================================================
+
+    # The folders that a rule can put mails into.
+    proc targets(id) { return [{path: x.path, name: x.name} for x in self.places if x.id == id and x.may and not x.out and x.use != "inbox" and x.use != "drafts"] }
+    proc rules_of(id) {
+        return sorting.ask(self.win, {rules: self.posts[id].account.rule, folders: self.targets(id)}, proc(list, also_now) { return self.take_rules(id, list, also_now ? list : []) })
+    }
+    # A new one, for mails like the one on show.
+    proc rule_like() {
+        alloc id := self.shown.id
+        alloc from := message.people(self.reading.m, "From")
+        return sorting.make(self.win, {rule: {**sorting.NEW, from: from == [] ? "" : from[0].address}, folders: self.targets(id)}, proc(r) {
+            return self.take_rules(id, [*self.posts[id].account.rule, r], [r])
+        })
+    }
+    # `at_once`: those that also count for what is in the inbox now.
+    proc take_rules(id, list, at_once) {
+        try { accounts.put({**self.posts[id].account, rule: list}) } except e { return self.say(errors.sentence(e)) }
+        self.take_accounts(accounts.all())
+        if at_once == [] { return none }
+        alloc box := self.posts[id].box
+        alloc inbox := box.used_as("inbox")
+        if inbox == none { return none }
+        alloc l := box.list(inbox.path)
+        l.look()
+        alloc some := []
+        for k in l.names() {
+            # who asks for it means all of them
+            alloc e := l.get(k)
+            alloc r := rules.first(at_once, e)
+            if r != none { append(some, [r, int(k)]) }
+        }
+        if some == [] { return none }
+        rules.apply(box, inbox.path, some)
+        self.act(id)
+        self.fill_places()
+        return self.here != none and self.here.id == id and self.here.path == inbox.path ? self.fill_mails() : none
     }
     proc archive() {
         alloc a := self.real() ? self.box().used_as("archive") : none
@@ -662,7 +713,14 @@ class Desk {
         alloc f := self.box().folder(self.here.path)
         return ui.prompt(self.win, "Rename the folder", "Name", f.name, "Rename", proc(name) {
             alloc t := str.trim(name)
-            return t == "" or t == f.name ? none : self.folder_asks({how: "rename", path: f.path, to: imap.to_wire(t)}, "The folder could not be renamed: {1}")
+            if t == "" or t == f.name { return none }
+            alloc id := self.here.id
+            return self.ask(self.posts[id], {"do": "folder", how: "rename", path: f.path, to: imap.to_wire(t)}, proc(m) {
+                if m.why != "" { return self.say(say.fill("The folder could not be renamed: {1}", [m.why])) }
+                # rules that put mails into it go on doing so
+                alloc now := rules.renamed(self.posts[id].account.rule, f.path, imap.to_wire(t), f.sign ?? "")
+                return now == self.posts[id].account.rule ? none : self.take_rules(id, now, [])
+            })
         })
     }
     # say: "The folder could not be made: {1}", "The folder could not be renamed: {1}", "The folder could not be removed: {1}"
@@ -686,7 +744,7 @@ class Desk {
         if self.shown != none { out := [*out, ui.item("Save the mail as…", "Ctrl+S", proc() { self.save_mail() }), ui.item("Print…", "Ctrl+P", proc() { self.print() }), ui.line()] }
         for id in self.order {
             alloc a := self.posts[id].account
-            append(out, ui.more(a.address, [ui.item("Settings…", "", proc() { self.set_up(a) }), ui.item("Remove…", "", proc() { self.drop_account(a) })]))
+            append(out, ui.more(a.address, [ui.item("Settings…", "", proc() { self.set_up(a) }), ui.item("Rules for new mails…", "", proc() { self.rules_of(a.id) }), ui.item("Remove…", "", proc() { self.drop_account(a) })]))
         }
         return [*out, ui.item("Another account…", "", proc() { self.set_up(none) }), ui.line(), ui.item("Quit", "Ctrl+Q", proc() { self.win.shut_by_user() })]
     }
@@ -712,6 +770,7 @@ class Desk {
         if p != none { out := [*out, ui.line(), ui.item("Add the sender to the contacts", "", proc() {
             try { book.keep(p.name, p.address) } except e { self.say(errors.sentence(e)) }
         })] }
+        if self.shown != none and self.here.use == "inbox" { append(out, ui.item("Sort mails like this one…", "", proc() { self.rule_like() })) }
         alloc others := self.conversation()
         if others != [] { out := [*out, ui.line(), ui.more("In the same conversation", others)] }
         return out
@@ -787,6 +846,11 @@ class Desk {
     # === writing =============================================================
 
     proc accounts() { return [self.posts[id].account for id in self.order] }
+    proc own_addresses() {
+        alloc out := []
+        for a in self.accounts() { out := out + accounts.addresses(a) }
+        return out
+    }
     proc writer(what) {
         alloc id := has_key(what, "id") ? what.id : self.here != none ? self.here.id : self.order[0]
         return writing.open({
@@ -803,8 +867,11 @@ class Desk {
     proc answer(how) {
         if self.shown == none or self.here == none or self.here.out { return none }
         alloc place := self.shown
-        alloc own := [str.to_lower(a.address) for a in self.accounts()]
+        alloc own := [str.to_lower(x) for x in self.own_addresses()]
         alloc what := writing.answer_to(self.reading.m, self.reading.c, self.reading.words(), how, own, self.o.hours)
+        # from the address that it was written to
+        alloc m := self.reading.m
+        what.from := accounts.its_own(self.posts[place.id].account, [*message.people(m, "From"), *message.people(m, "To"), *message.people(m, "Cc"), *message.people(m, "Delivered-To")]) ?? ""
         # what follows when it is sent
         what.then := [{"do": "mark", folder: place.path, uids: [place.uid], flags: [how == "on" ? "$Forwarded" : "\\Answered"], on: true}]
         return self.writer({**what, id: place.id})
@@ -904,7 +971,7 @@ class Desk {
             on_link: proc(address) { self.lead(win, address) }, on_status: on_status,
             on_file: proc(file, open) { self.take_file(win, file, open) }, on_files: proc(all) { self.take_files(win, all) },
             reads: proc() { return win.host != none and win.host.reader() != 0 }, hours: self.o.hours,
-            me: proc() { return [self.posts[id].account.address for id in self.order] },
+            me: proc() { return self.own_addresses() },
             from: proc(which) { return self.answers_from(which) }, send: proc(which, what) { return self.send_answer(which, what) }
         })
     }
@@ -919,7 +986,7 @@ class Desk {
     }
     proc send_answer(which, what) {
         alloc a := self.answers_from(which)
-        outbox.put(self.posts[a.id].box, a, {to: what.to, subject: what.subject, text: what.words, event: {ics: what.ics, method: what.method}}, [])
+        outbox.put(self.posts[a.id].box, {**a, address: accounts.its_own(a, [{address: what.from}]) ?? a.address}, {to: what.to, subject: what.subject, text: what.words, event: {ics: what.ics, method: what.method}}, [])
         self.act(a.id)
         return say.fill("Your answer goes to {1}.", [what.to[0].address])
     }
@@ -1018,6 +1085,9 @@ class Desk {
         return leads.end()
     }
 }
+
+# Is only something else another one, which the postman can be told?
+proc same_servers(a, b) { return a.imap == b.imap and a.smtp == b.smtp and a.user == b.user }
 
 # say: "The connections to your mail servers are encrypted, and nothing is sent when a server cannot show who it is. Mails are shown without running anything in them and without fetching anything from elsewhere. But this program and its encryption were made as part of OMG, and nobody outside of that project has checked them yet. Do not use it for what must stay secret at any price."
 alloc SAFETY := "The connections to your mail servers are encrypted, and nothing is sent when a server cannot show who it is. Mails are shown without running anything in them and without fetching anything from elsewhere. But this program and its encryption were made as part of OMG, and nobody outside of that project has checked them yet. Do not use it for what must stay secret at any price."
