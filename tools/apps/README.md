@@ -16,6 +16,7 @@ so they look and work alike.
 | [`logs/`](logs/README.md) | a log viewer, which shows new lines as they come |
 | [`monitor/`](monitor/README.md) | a system monitor: processes, processors, memory, network, disks |
 | [`space/`](space/README.md) | what takes room on a disk, and the bin |
+| [`planned/`](planned/README.md) | reminders and commands at set times, and what became of them |
 | [`sticks/`](sticks/README.md) | USB sticks: opening encrypted ones, ejecting, erasing; on OMG OS itself |
 | [`tryout/`](tryout/README.md) | "First try": what works on a computer that OMG OS was started on from a stick, asked and written down |
 | [`backup/`](backup/README.md) | Backups on a USB stick: making them, by themselves too, and getting files back from any version |

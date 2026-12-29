@@ -1,0 +1,83 @@
+;;;omg
+
+# tools/apps/planned/link.omg
+#
+# How the window talks to the service that does things at set times, crond.omg, without
+# ever waiting for it: the answer goes to a proc.
+#
+#     alloc l := link.Link(win, "/run/cron/socket")
+#     l.ask({"do": "table"}, proc(r) { ... })
+#
+# What can be asked is at the top of tools/cron/crond.omg. Each request has a connection of
+# its own. When the service does not answer, r.ok is false and r.away true.
+
+import "std/json" as json
+
+alloc PATIENCE := 10000              # ms
+
+class Link {
+    proc init(win, address) {
+        self.win := win
+        self.address := address
+        self.open := []              # connections that wait for an answer
+    }
+
+    proc ask(request, fn) {
+        alloc c := {h: none, out: string_bytes(json.stringify(request) + "\n"), text: to_bytes([]), fn: fn, late: none}
+        try {
+            c.h := tcp_connect("unix:" + self.address, 0)
+            tcp_nonblocking(c.h, true)
+        } except e {
+            # as with all others, the answer comes after this has returned
+            return self.win.after(0, proc() { return fn(away()) })
+        }
+        append(self.open, c)
+        c.late := self.win.after(PATIENCE, proc() { return self.over(c, away()) })
+        self.win.hear(c.h, proc() { return self.hear(c) })
+        return self.say(c)
+    }
+
+    # A long table does not fit in at once.
+    proc say(c) {
+        if c.h == none { return none }
+        try { c.out := c.out[tcp_write(c.h, c.out):] } except e { return self.over(c, away()) }
+        return length(c.out) > 0 ? self.win.after(20, proc() { return self.say(c) }) : none
+    }
+
+    # The service ends the connection behind its answer.
+    proc hear(c) {
+        try {
+            loop true {
+                alloc more := tcp_read(c.h, 65536)
+                if type_of(more) == 1 { return none }
+                if length(more) == 0 { break }
+                c.text := c.text + more
+            }
+            alloc r := json.parse(bytes_to_string(c.text))
+            return self.over(c, type_of(r) == 6 and has_key(r, "ok") ? r : away())
+        } except e {
+            return self.over(c, away())
+        }
+    }
+
+    proc over(c, r) {
+        if c.h == none { return none }
+        self.win.deaf(c.h)
+        self.win.cancel(c.late)
+        tcp_close(c.h)
+        c.h := none
+        self.open := [o for o in self.open if o.h != none]
+        alloc fn := c.fn
+        return fn(r)
+    }
+
+    proc close() {
+        for c in self.open[:] {
+            c.fn := proc(r) { }
+            self.over(c, away())
+        }
+        return none
+    }
+}
+
+proc away() { return {ok: false, away: true, why: "the service does not answer"} }

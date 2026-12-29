@@ -1,0 +1,476 @@
+;;;omg
+
+# tests/planned/planned_test.omg
+#
+# Tests of tools/apps/planned without a window on a screen: how it reads and writes a
+# crontab and the log, and all of it with the mouse and the keys of a user, together with a
+# service of our own (tools/cron/crond.omg), whose clock stands still until it is moved.
+#
+#     planned_test DIR CROND        an empty directory, and the built service
+
+import "std/str" as str
+import "std/test" as test
+import "../../tools/apps/planned/link.omg" as link
+import "../../tools/apps/planned/log.omg" as log
+import "../../tools/apps/planned/tasks.omg" as tasks
+import "../../tools/apps/planned/window.omg" as window
+import "../../tools/apps/planned/words.omg" as words
+import "../../tools/lib/clock.omg" as clock
+import "../../tools/ui/core.omg" as core
+import "../../tools/ui/ui.omg" as ui
+import "../settings/user.omg" as user
+
+alloc t := test.suite("planned")
+alloc dir := args[1]
+alloc socket := dir + "/run/cron/socket"
+alloc now := [0]                     # of the service and the window
+alloc ticks := [1000]                # the clock that the window sleeps by
+
+proc same(what, got, want) { return t.eq(got, want, what) }
+proc holds(what, yes) { return t.check(yes, what) }
+
+proc write(path, text) {
+    alloc h := file_open(path + ".new", "wb")
+    file_write(h, string_bytes(text))
+    file_close(h)
+    return file_rename(path + ".new", path)
+}
+# It is 2035-03-05, a Monday, and so late from now on.
+proc it_is(day, hour, minute) {
+    now[0] := clock.moment_of(2035, 3, day, hour, minute)
+    return write(dir + "/clock", f"{now[0]}\n0.1\n")
+}
+
+# --- the table --------------------------------------------------------------------------
+
+alloc TABLE := "# minute hour day month weekday command
+#
+#   30 9 * * mon-fri   sh ~/bin/report.sh     at half past nine, on weekdays
+
+PATH = /bin:/usr/bin
+# Tidy up
+0 18 * * fri sh tidy.sh
+#*/10 * * * *  date >> ~/times
+@daily cat%one\\%%two
+WHO=Ada
+5 4 1-7 * 1 odd
+5 4 9 * * month
+7 * * * * past
+0,30 * * * * half
+# Off for a while
+#@reboot start
+0 0 1 1 * year
+1 2 * * 1-5 work
+@hourly hour
+#this is no task
+0 25 * * * wrong
+"
+
+proc test_table() {
+    alloc list := tasks.read(TABLE)
+    same("what is a task", [[x.name, x.on, x.times, x.command] for x in list], [
+        ["Tidy up", true, "0 18 * * fri", "sh tidy.sh"], ["", false, "*/10 * * * *", "date >> ~/times"], ["", true, "@daily", "cat"], ["", true, "5 4 1-7 * 1", "odd"],
+        ["", true, "5 4 9 * *", "month"], ["", true, "7 * * * *", "past"], ["", true, "0,30 * * * *", "half"], ["Off for a while", false, "@reboot", "start"],
+        ["", true, "0 0 1 1 *", "year"], ["", true, "1 2 * * 1-5", "work"], ["", true, "@hourly", "hour"]
+    ])
+    same("in words", [words.often(x.how, "24") for x in list], [
+        "Friday at 18:00", "Every 10 minutes", "Once a day, no matter when", "5 4 1-7 * 1", "Day 9 of each month at 04:05", "Every hour, 7 minutes past",
+        "Every 30 minutes", "When the computer starts", "0 0 1 1 *", "Monday to Friday at 02:01", "@hourly"
+    ])
+    same("the variables above it", [list[0].env, list[3].env], [{"PATH": "/bin:/usr/bin"}, {"PATH": "/bin:/usr/bin", "WHO": "Ada"}])
+    same("what is given to it", list[2].input, "one%\ntwo\n")
+    for how in [
+        {kind: "days", hour: 7, minute: 5, days: tasks.ALL}, {kind: "days", hour: 0, minute: 0, days: tasks.WORK}, {kind: "days", hour: 23, minute: 59, days: tasks.WEEKEND},
+        {kind: "days", hour: 1, minute: 2, days: [false, false, true, false, true, false, false]}, {kind: "month", hour: 3, minute: 4, day: 31},
+        {kind: "hour", minute: 0}, {kind: "hour", minute: 59}, *[{kind: "minutes", step: n} for n in tasks.STEPS], *[{kind: "word", word: w[0]} for w in words.WORDS]
+    ] {
+        alloc line := tasks.times_of(how)
+        same(f"there and back: {line}", tasks.read(line + " x")[0].how, how)
+    }
+
+    alloc new := {name: "New", on: true, how: {kind: "hour", minute: 5}, command: "date +%F", input: none}
+    same("one more", tasks.put("", none, new), "# New\n5 * * * * date +\\%F\n")
+    same("behind a comment", tasks.put("# so", none, new), "# so\n\n# New\n5 * * * * date +\\%F\n")
+    same("without a name it does not get one", tasks.read(tasks.put("# so\n", none, {**new, name: ""}))[0].name, "")
+    for i, x in list {
+        alloc without := tasks.put(TABLE, x, none)
+        alloc left := tasks.read(without)
+        same(f"without number {i}", [[l.name, l.raw] for l in left], [[l.name, l.raw] for l in [*list[:i], *list[i + 1:]]])
+        same("and one line less, or two", length(str.split(TABLE, "\n")) - length(str.split(without, "\n")), x.name == "" ? 1 : 2)
+        alloc other := tasks.read(tasks.put(TABLE, x, new))
+        same("another one in its place", [[l.name, l.command] for l in other], [[l.name, l.command] for l in [*list[:i], new, *list[i + 1:]]])
+        alloc switched := tasks.switched(TABLE, x)
+        same("switched", tasks.read(switched)[i].on, not x.on)
+        same("and back", tasks.switched(switched, tasks.read(switched)[i]), TABLE)
+        same("written again it is the same task", [tasks.read(tasks.put(TABLE, x, x))[i].how, tasks.read(tasks.put(TABLE, x, x))[i].input], [x.how, x.input])
+    }
+    same("the last one", tasks.put("# A\n@daily x\n", tasks.read("# A\n@daily x\n")[0], none), "")
+    for text in ["simple", "it's 5% of 'that'", "\\", "", "''", "a\\'b"] { same(f"a reminder: {text}", tasks.reminds(tasks.reminder(text)), text) }
+    for line in ["notify-send x", tasks.REMIND + "x", tasks.REMIND + "'a' 'b'", tasks.REMIND + "'a", tasks.REMIND + "'"] { same(f"none: {line}", tasks.reminds(line), none) }
+    same("times that can be typed", [tasks.timed(x) != none for x in ["5 4 * * *", "@daily", "5 4 * *", "5 4 * * * x", "61 * * * *", "", "x", "# 4 * * *"]], [true, true, false, false, false, false, false, false])
+    return none
+}
+
+# --- the log ----------------------------------------------------------------------------
+
+proc test_log() {
+    alloc all := log.entries("    the end of one before\n2035-03-05 09:30:04 done after 4.1 s: sh a: b\n    12 pages\n        and more\n2035-03-05 09:31:00 ended with 7 after 1 h 5 min: job 12, # Name\n2035-03-05 10:00:00 cannot be started, No such file or directory: nothing\n2035-03-05 10:01:00 not done, because 32 others are running: x\nnonsense\n", "UTC")
+    clock.use("UTC")
+    same("what became of them, the latest first", [[l.how, l.code, l.why, l.took, l.title, l.wrote] for l in all], [
+        ["too many", 0, "", "", "x", ""], ["no start", 0, "No such file or directory", "", "nothing", ""], ["ended", "7", "", "1 h 5 min", "# Name", ""],
+        ["done", 0, "", "4.1 s", "sh a: b", "12 pages\n    and more"]
+    ])
+    same("and when", all[3].ms, clock.moment_of(2035, 3, 5, 9, 30) + 4000)
+    same("in another zone", log.entries("2035-03-05 09:30:04 done after 4.1 s: x", "Asia/Tokyo")[0].ms, clock.moment_of(2035, 3, 5, 0, 30) + 4000)
+    alloc l := log.Log(dir + "/some.log", "UTC")
+    holds("no log", l.look() and length(l.all) == 0 and not l.look())
+    write(dir + "/some.log", "2035-03-05 09:30:04 done after 4.1 s: x\n")
+    holds("one", l.look() and length(l.all) == 1 and not l.look())
+    write(dir + "/some.log.1", str.repeat("2035-03-04 09:30:04 done after 4.1 s: a command that is somewhat longer\n", 9000))
+    holds("the end of the one before", l.look() and length(l.all) > 5000 and length(l.all) < 9000 and l.all[0].title == "x")
+    clock.use("")
+    return none
+}
+
+# --- a user, and a service --------------------------------------------------------------
+
+alloc service := {made: none}
+
+proc start_service() {
+    for d in ["/etc", "/run", "/var", "/var/spool", "/var/log", "/home", "/home/ada"] { make_dir(dir + d) }
+    write(dir + "/etc/passwd", f"ada:x:{user_ids().uid}:{user_ids().gid}:Ada:/home/ada:/bin/sh\n")
+    write(dir + "/etc/group", f"ada:x:{user_ids().gid}:\n")
+    service.made := process_start([args[2], "--root", dir, "--same-user", "--clock", dir + "/clock"], {env: {"TZ": "UTC"}, stdout: "null"})
+    alloc end := clock_ms() + 10000
+    loop not file_exists(socket) and clock_ms() < end { sleep_ms(10) }
+    return none
+}
+proc stop_service() {
+    process_kill(service.made.pid, false)
+    return process_wait(service.made.process, 10000)
+}
+
+proc open(address) {
+    alloc win := ui.Window("Planned tasks", 760, 620)
+    win.clock := proc() { return ticks[0] }
+    alloc l := link.Link(win, address)
+    alloc v := window.Planned(win, {
+        ask: proc(request, fn) { return l.ask(request, fn) }, log_of: proc(name) { return log.Log(f"{dir}/var/log/cron/{name}.log", "UTC") },
+        home: dir + "/home/ada", hours: proc() { return "24" }, now: proc() { return now[0] }
+    })
+    v.link := l
+    win.show(v.root)
+    rest(v)
+    return v
+}
+# Until everything has been answered.
+proc rest(v) {
+    alloc end := clock_ms() + 10000
+    loop true {
+        ticks[0] += 1
+        v.win.tick()
+        if length(v.link.open) == 0 and not v.asking or clock_ms() > end { break }
+        sleep_ms(1)
+    }
+    return v.win.tick()
+}
+# The service has done something, which the window sees at its next look.
+proc until(v, what, yes) {
+    alloc end := clock_ms() + 10000
+    loop not yes() and clock_ms() < end {
+        sleep_ms(20)
+        ticks[0] += window.LOOK
+        rest(v)
+    }
+    return holds(what, yes())
+}
+proc push(v, name) {
+    holds(f"there is a button {name}", user.click(v, "button", name))
+    return rest(v)
+}
+proc pick(v, name, what) {
+    holds(f"there is a choice {name}", user.click(v, "combobox", name))
+    return holds(f"with {what}", user.click(v, "menuitem", what))
+}
+proc type(v, name, text) {
+    alloc d := user.find(v.win.describe(), "textbox", name)
+    if d == none { d := user.find(v.win.describe(), "spinbutton", name) }
+    if d == none { return holds(f"there is a field {name}", false) }
+    v.win.handle(["down", d.rect[0] + 8, d.rect[1] + d.rect[3] // 2, 1])
+    v.win.handle(["up", d.rect[0] + 8, d.rect[1] + d.rect[3] // 2, 1])
+    return user.type(v, v.win.focused, text)
+}
+proc says(v, text) { return user.said(v, text) }
+proc rows(v) { return [r[:4] for r in v.table.rows] }
+proc choose(v, what) {
+    for i, r in v.table.rows { if r[0] == what { v.table.choose(i, 0) } }
+    return holds(f"{what} is in the list", v.table.at >= 0 and v.table.rows[v.table.at][0] == what)
+}
+proc their_table() {
+    alloc path := dir + "/var/spool/cron/tables/ada"
+    return file_exists(path) ? read_file(path) : none
+}
+# Somebody else changes the table.
+proc other_table(v, text) {
+    alloc answer := [none]
+    v.link.ask({"do": "save", "text": text}, proc(r) { answer[0] := r.ok })
+    loop answer[0] == none { v.win.tick() }
+    return holds("another program writes the table", answer[0])
+}
+
+proc test_user() {
+    it_is(5, 9, 58)
+    start_service()
+    alloc v := open(socket)
+    clock.use("UTC")
+    same("nothing is planned", rows(v), [])
+    holds("and nothing can be done about nothing", not v.changing.usable() and not v.removing.usable() and not v.switching.usable() and v.adding.usable())
+
+    # a reminder, in the next full hour
+    push(v, "Add…")
+    holds("it is for a reminder, once, today", says(v, "combobox \"What\" = A reminder") and says(v, "combobox \"How often\" = Once") and says(v, "combobox \"Day\" = Today"))
+    push(v, "Add")
+    holds("which needs a text", says(v, "There is no text"))
+    type(v, "Text", "Water Ada's plants")
+    push(v, "Add")
+    same("it waits", rows(v), [["Reminder: Water Ada's plants", "Once", "Today 10:00", ""]])
+    same("and is chosen", v.table.at, 0)
+
+    # a command, on some days
+    push(v, "Add…")
+    pick(v, "What", "A command")
+    pick(v, "How often", "On days of the week")
+    type(v, "Command", "echo 100%; exit 3")
+    type(v, "Name", "Report")
+    type(v, "Hour", "9")
+    type(v, "Minute", "59")
+    holds("it says when that is", says(v, "The next time: Today 09:59."))
+    for d in ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] { user.click(v, "checkbox", d) }
+    holds("no day is not enough", says(v, "Choose a day."))
+    push(v, "Add")
+    holds("the dialog stays", length(v.win.layers) == 2)
+    user.click(v, "checkbox", "Monday")
+    user.click(v, "checkbox", "Wednesday")
+    push(v, "Add")
+    same("it is in the table", their_table(), "# Report\n59 9 * * mon,wed echo 100\\%; exit 3\n")
+    same("and in the list, what comes first at the top", rows(v), [["Report", "Mo, We at 09:59", "Today 09:59", ""], ["Reminder: Water Ada's plants", "Once", "Today 10:00", ""]])
+    same("the new one is chosen", v.table.at, 0)
+
+    # it is done
+    it_is(5, 9, 59)
+    until(v, "it was done", proc() { return length(v.done.rows) == 1 })
+    same("the list says when, and that it failed", rows(v)[1], ["Report", "Mo, We at 09:59", "2035-03-07 09:59", "Today 09:59 (failed)"])
+    v.pages.turn_to(1)
+    v.done.choose(0, 0)
+    rest(v)
+    same("what became of it", v.done.rows[0][:3], ["Today 09:59", "Report", "Failed with code 3"])
+    holds("with what it wrote", says(v, "It wrote:") and v.wrote.text() == "100%")
+    v.pages.turn_to(0)
+
+    # another time, and another table meanwhile
+    choose(v, "Report")
+    push(v, "Change…")
+    holds("the dialog knows it", says(v, "\"Name\" = Report") and says(v, "\"Command\" = echo 100%; exit 3") and says(v, "checkbox \"Wednesday\" [checked]"))
+    pick(v, "How often", "Every few minutes")
+    pick(v, "How many minutes", "20")
+    type(v, "Command", "echo twenty")
+    other_table(v, "@reboot echo boot\n" + their_table())
+    push(v, "Save")
+    same("both changes are there", their_table(), "@reboot echo boot\n# Report\n*/20 * * * * echo twenty\n")
+    choose(v, "Report")
+    push(v, "Change…")
+    other_table(v, "@reboot echo boot\n")
+    push(v, "Save")
+    holds("one that has gone meanwhile is not put back", says(v, "This task is not in the table any more."))
+    push(v, "OK")
+    same("and nothing was changed", their_table(), "@reboot echo boot\n")
+
+    # off and on
+    choose(v, "echo boot")
+    push(v, "Turn off")
+    same("switched off", [their_table(), rows(v)[1][:3]], ["#@reboot echo boot\n", ["echo boot", "When the computer starts", "Turned off"]])
+    push(v, "Turn on")
+    same("and on", their_table(), "@reboot echo boot\n")
+
+    # once from again and again, and the other way round
+    push(v, "Change…")
+    pick(v, "How often", "Once")
+    pick(v, "Day", "Another day")
+    type(v, "Day", "31")
+    pick(v, "Month", "April")
+    holds("there is no such day", says(v, "April 2035 has 30 days"))
+    push(v, "Save")
+    holds("so it is not taken", length(v.win.layers) == 2)
+    type(v, "Day", "1")
+    type(v, "Hour", "23")
+    type(v, "Minute", "5")
+    push(v, "Save")
+    same("it is no longer in the table, but a job", [their_table(), rows(v)[1]], [none, ["echo boot", "Once", "2035-04-01 23:05", ""]])
+    same("still chosen", v.table.at, 1)
+    choose(v, "Reminder: Water Ada's plants")
+    push(v, "Change…")
+    pick(v, "How often", "As in a crontab")
+    type(v, "Times", "7 7 * *")
+    push(v, "Save")
+    holds("four fields are too few", says(v, "These are no times of a crontab"))
+    type(v, "Times", "7  7 30 2 *")
+    holds("this makes sense, but there is no such day", says(v, "That never comes."))
+    type(v, "Times", "7  7 * * *")
+    push(v, "Save")
+    same("and the other way", their_table(), "7 7 * * * notify-send --wait --stay -- 'Water Ada'\\''s plants'\n")
+    same("the job has gone", [r[:3] for r in rows(v)], [["Reminder: Water Ada's plants", "Every day at 07:07", "Tomorrow 07:07"], ["echo boot", "Once", "2035-04-01 23:05"]])
+
+    # now
+    choose(v, "echo boot")
+    push(v, "Do it now")
+    holds("it has begun", says(v, "“echo boot” has begun."))
+    until(v, "it was done now", proc() { return length(v.done.rows) == 2 and v.done.rows[0][1] == "echo boot" })
+    same("and will be done again", length(v.table.rows), 2)
+    other_table(v, "WHO=Ada\n0 0 * * * cat; echo $WHO%hello%you\n")
+    until(v, "the table of somebody else", proc() { return v.table.rows[0][0] == "cat; echo $WHO" })
+    choose(v, "cat; echo $WHO")
+    push(v, "Do it now")
+    until(v, "with what it reads, and its variables", proc() { return length(v.done.rows) == 3 and v.done.rows[0][3].wrote == "hello\nyou\nAda" })
+
+    # away
+    push(v, "Remove…")
+    holds("it asks", says(v, "Remove this task?"))
+    push(v, "Cancel")
+    holds("and leaves it", length(v.table.rows) == 2)
+    push(v, "Remove…")
+    push(v, "Remove")
+    same("only the variable is left", their_table(), "WHO=Ada\n")
+    push(v, "Remove…")
+    push(v, "Remove")
+    same("and no job", length(v.table.rows), 0)
+
+    # one with several lines, from `at`
+    v.o.ask({"do": "add", "time": clock.moment_of(2035, 3, 6, 8, 0), "queue": "a", "commands": "# Two\necho one\necho two\n", "env": {"X": "y"}, "dir": "/", "umask": 63}, proc(r) { })
+    rest(v)
+    v.look()
+    rest(v)
+    choose(v, "Two")
+    push(v, "Change…")
+    holds("its lines are shown", says(v, "\"Command\" = echo one; echo two"))
+    pick(v, "How often", "Every hour")
+    push(v, "Save")
+    holds("they do not fit into a table", says(v, "This one has several lines"))
+    pick(v, "How often", "Once")
+    type(v, "Hour", "10")
+    push(v, "Save")
+    alloc job := [none]
+    v.o.ask({"do": "job", "number": v.list[0].job.number}, proc(r) { job[0] := r.job })
+    rest(v)
+    same("all else is as it was", [job[0].commands, job[0].env, job[0].dir, job[0].umask, job[0].time], ["# Two\necho one\necho two\n", {"X": "y"}, "/", 63, clock.moment_of(2035, 3, 6, 10, 0)])
+
+    # it begins while somebody thinks about it
+    v.o.ask({"do": "add", "time": now[0] + 60000, "queue": "a", "commands": "echo soon\n", "env": {}, "dir": "/", "umask": 18}, proc(r) { })
+    rest(v)
+    v.look()
+    rest(v)
+    choose(v, "echo soon")
+    it_is(5, 10, 5)
+    until(v, "it has gone", proc() { return v.table.rows[0][0] == "Two" })
+    same("the next one is chosen", v.table.at, 0)
+
+    # who has another zone
+    make_dir(dir + "/home/ada/.config")
+    make_dir(dir + "/home/ada/.config/omg")
+    write(dir + "/home/ada/.config/omg/desktop.toml", "zone = \"Asia/Tokyo\"\n")
+    until(v, "in Tokyo", proc() {
+        # the service reads that file only now and then
+        now[0] += 60000
+        write(dir + "/clock", f"{now[0]}\n0.1\n")
+        return v.table.rows[0][2] == "Tomorrow 19:00"
+    })
+    file_remove(dir + "/home/ada/.config/omg/desktop.toml")
+
+    # the service ends
+    stop_service()
+    ticks[0] += window.LOOK
+    rest(v)
+    holds("it says so", says(v, "The service that does things at set times does not answer."))
+    holds("and nothing can be done", not v.adding.usable() and not v.changing.usable() and length(v.table.rows) == 0)
+    start_service()
+    ticks[0] += window.LOOK
+    rest(v)
+    holds("and it goes on by itself", v.adding.usable() and length(v.table.rows) == 1 and not says(v, "does not answer"))
+    return v
+}
+
+# With the keys alone, as tests/os-system.sh does it on the whole system.
+proc test_keys(v) {
+    proc press(names) {
+        for k in names { v.win.handle(k == "shift-tab" ? ["key", "tab", core.SHIFT] : ["key", k, 0]) }
+        return rest(v)
+    }
+    v.win.set_focus(v.table)
+    # past the heads of the columns
+    press(["tab", "tab", "enter"])
+    holds("the dialog is open", says(v, "dialog \"A new task\""))
+    press([*user.letters("Feed the cat"), "tab", "tab", "down", "shift-tab", "shift-tab", "enter"])
+    holds("Enter adds it", not says(v, "dialog"))
+    alloc e := v.entry()
+    same("it is chosen", [e.what, tasks.reminds(e.job.title)], ["Reminder: Feed the cat", "Feed the cat"])
+    same("for tomorrow", words.day_of(e.next), words.day_of(now[0]) + 1)
+    # past Change and Remove: a job cannot be turned off
+    press(["tab", "tab", "tab", "enter"])
+    holds("and done now", says(v, "“Reminder: Feed the cat” has begun."))
+    same("the one for tomorrow is still chosen", v.entry().key, e.key)
+    press(["shift-tab", "enter"])
+    holds("it asks", says(v, "Remove this task?"))
+    # Cancel is what Enter would push
+    press(["tab", "enter"])
+    return same("it is gone", [x.key == e.key for x in v.list if x.key == e.key], [])
+}
+
+# Somebody who presses anything.
+proc test_random(v, steps, seed) {
+    alloc roll := [seed]
+    proc any(n) {
+        roll[0] := (roll[0] * 1103515245 + 12345) & 0x7FFFFFFF
+        return (roll[0] >> 8) % n
+    }
+    alloc KEYS := ["up", "down", "down", "enter", "enter", "tab", "tab", "space", "space", "escape", "left", "right", "home", "end", "a", "5", "*", "%", "'", "backspace"]
+    for i in 0..steps {
+        if any(4) == 0 {
+            alloc [x, y] := [any(760), any(620)]
+            v.win.handle(["down", x, y, any(8) == 0 ? 3 : 1])
+            v.win.handle(["up", x, y, 1])
+        } else {
+            v.win.handle(["key", KEYS[any(length(KEYS))], any(10) == 0 ? core.SHIFT : 0])
+        }
+        if any(3) == 0 { rest(v) }
+        if any(200) == 0 { it_is(5 + any(20), any(24), any(60)) }
+        if i % 100 == 99 {
+            loop length(v.win.layers) > 1 { v.win.handle(["key", "escape", 0]) }
+            ticks[0] += window.LOOK
+            rest(v)
+            alloc text := their_table()
+            alloc shown := length([e for e in v.list if e.task != none])
+            if v.raw != text or shown != length(tasks.read(text ?? "")) { return holds(f"the window shows what there is, after {i} steps from {seed}", false) }
+        }
+    }
+    return holds(f"it shows what there is, after {steps} steps from {seed}", true)
+}
+
+proc main() {
+    if args[length(args) - 3] == "--random" {
+        it_is(5, 9, 58)
+        start_service()
+        test_random(open(socket), int(args[length(args) - 1]), int(args[length(args) - 2]))
+        return none
+    }
+    test_table()
+    test_log()
+    alloc used := test_user()
+    test_keys(used)
+    test_random(used, 1500, 7)
+    # nobody there from the beginning
+    alloc v := open(dir + "/nothing")
+    return holds("without a service it says so", says(v, "does not answer"))
+}
+try { main() } finally {
+    if service.made != none { same("the service ends when it is told to", stop_service(), 0) }
+}
+t.finish()

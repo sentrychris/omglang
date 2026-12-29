@@ -1,0 +1,401 @@
+;;;omg
+
+# tools/apps/planned/window.omg
+#
+# What the window about planned tasks shows and does, apart from planned.omg so that
+# tests/planned/planned_test.omg can drive it with no window on a screen:
+#
+#     alloc v := window.Planned(win, {
+#         ask: proc(request, fn) { ... },      # talks to the service, see link.omg
+#         log_of: proc(name) { ... },          # the log.Log of this user
+#         home: "/home/ada", hours: proc() { return "24" }, now: time_ms
+#     })
+#     win.show(v.root)
+#
+# Two things are in one list: the lines of the crontab, which are done again and again, and
+# the jobs of `at`, which are done once.
+
+import "std/list" as lists
+import "std/str" as str
+import "../../cron/table.omg" as table
+import "../../lang/say.omg" as say
+import "../../lib/clock.omg" as clock
+import "../../ui/ui.omg" as ui
+import "asking.omg" as asking
+import "tasks.omg" as tasks
+import "words.omg" as words
+
+alloc LOOK := 5000                   # ms between looks whether something is different
+alloc ENTRY := 4                     # behind the columns of a row: what it is about
+# say this
+alloc AWAY := "The service that does things at set times does not answer. Nothing can be planned until it runs."
+# What the service says when it refuses.
+# say these
+alloc WHYS := ["1000 jobs are waiting already", "these commands are too long: put them into a file, and run that"]
+
+class Planned {
+    alloc raw := none                # the table as the service has it, none without one
+    alloc jobs := []
+    alloc list := []                 # what is shown, as entry_of() and job_of() make it
+    alloc zone := ""
+    alloc log := none                # what became of the tasks, once it is known whose they are
+    alloc known := false             # has the service answered yet?
+    alloc asking := false
+    alloc again := false             # look once more when the answer is there
+    alloc before := none             # after something was added: what there was, so that the new one can be chosen
+
+    proc init(win, o) {
+        self.win := win
+        self.o := o
+        self.trouble := ui.set(ui.paragraph(""), {color: "danger", role: "alert"})
+        self.trouble.show(false)
+        self.pages := ui.set(ui.Tabs([["Planned", self.make_plan()], ["Done lately", self.make_done()]]), {grow: 1})
+        self.root := ui.set(ui.Column([self.trouble, self.pages]), {pad: 14, gap: 10})
+        self.fill()
+        self.look()
+        win.every(LOOK, proc() { return self.look() })
+    }
+
+    # --- what is planned ---
+
+    proc make_plan() {
+        self.table := ui.set(ui.Table("Planned tasks", [ui.column("What", 0), ui.column("When", 210), ui.column("Next time", 140), ui.column("Last time", 175)], [], proc(t) { return self.chosen() }), {
+            grow: 1, empty: say.of("Nothing is planned"), on_open: proc(t) { return self.change() }
+        })
+        for c in self.table.columns { c.sorts := false }
+        self.table.menu := proc() {
+            alloc e := self.entry()
+            return e == none ? [ui.item("Add…", "", proc() { return self.add() })] : [
+                ui.item("Change…", "", proc() { return self.change() }),
+                ui.item("Do it now", "", proc() { return self.do_now() }),
+                *(e.task == none ? [] : [ui.item(e.task.on ? "Turn off" : "Turn on", "", proc() { return self.switch() })]),
+                ui.line(), ui.item("Remove…", "", proc() { return self.remove() })
+            ]
+        }
+        self.adding := ui.set(ui.Button("Add…", proc() { return self.add() }), {icon: "plus"})
+        self.changing := ui.Button("Change…", proc() { return self.change() })
+        self.switching := ui.Button("Turn off", proc() { return self.switch() })
+        self.removing := ui.Button("Remove…", proc() { return self.remove() })
+        self.doing := ui.Button("Do it now", proc() { return self.do_now() })
+        self.told := ui.set(ui.paragraph(""), {color: "muted", kind: "small", role: "status"})
+        self.told.show(false)
+        return ui.set(ui.Column([
+            self.table, self.told,
+            ui.set(ui.Row([self.adding, self.changing, self.switching, self.removing, ui.Space(), self.doing]), {gap: 8})
+        ]), {gap: 10, pad: 2})
+    }
+
+    proc entry() { return self.table.at >= 0 and self.table.at < length(self.list) ? self.table.rows[self.table.at][ENTRY] : none }
+
+    proc chosen() {
+        alloc e := self.known ? self.entry() : none
+        self.adding.enable(self.known)
+        for b in [self.changing, self.removing, self.doing] { b.enable(e != none and not e.runs) }
+        self.switching.enable(e != none and e.task != none)
+        alloc text := say.of(e != none and e.task != none and not e.task.on ? "Turn on" : "Turn off")
+        if text != self.switching.text { self.switching.set_text(text) }
+        return none
+    }
+
+    # Ask the service, and look into the log.
+    proc look() {
+        if self.asking {
+            self.again := true
+            return none
+        }
+        self.asking := true
+        return self.o.ask({"do": "table"}, proc(r) {
+            if not r.ok { return self.gone() }
+            if self.log == none { self.log := self.o.log_of(r.name) }
+            self.raw := r.text
+            self.zone := r.zone
+            return self.o.ask({"do": "jobs"}, proc(r) {
+                if not r.ok { return self.gone() }
+                self.jobs := r.jobs
+                self.known := true
+                return self.heard()
+            })
+        })
+    }
+    proc gone() {
+        self.known := false
+        self.raw := none
+        self.jobs := []
+        return self.heard()
+    }
+    proc heard() {
+        self.asking := false
+        if self.known == self.trouble.shown {
+            self.trouble.set_text(self.known ? "" : say.of(AWAY))
+            self.trouble.show(not self.known)
+        }
+        self.fill()
+        if self.again {
+            self.again := false
+            self.look()
+        }
+        return none
+    }
+
+    proc fill() {
+        clock.use(self.zone)
+        # what has ended is no longer among the jobs, and may have been when they were asked for
+        if self.log != none and self.log.look() { self.again := true }
+        alloc now := self.o.now()
+        alloc hours := self.o.hours()
+        alloc list := [*[job_of(j) for j in self.jobs], *[entry_of(t, now) for t in tasks.read(self.raw ?? "")]]
+        self.list := in_order(list)
+        alloc rows := [[e.what, e.runs ? say.of("Running now") : self.when_of(e, hours), self.next_of(e, now, hours), self.last_of(e, now, hours), e] for e in self.list]
+        alloc texts := [r[:ENTRY] for r in rows]
+        if texts != [r[:ENTRY] for r in self.table.rows] {
+            alloc was := self.entry()
+            alloc place := self.table.at
+            self.table.set_rows(rows)
+            for k in 1..ENTRY { self.table.fit(k) }
+            alloc at := -1
+            for i, e in self.list { if was != none and e.key == was.key and at < 0 { at := i } }
+            for i, e in self.list {
+                if self.before != none and not (e.key in self.before) {
+                    at := i
+                    self.before := none
+                }
+            }
+            # what is chosen has gone, or is another one now: the next one takes its place
+            if at < 0 and place >= 0 { at := place < length(rows) ? place : length(rows) - 1 }
+            self.table.set_at(at)
+        } else {
+            # the same to look at, and it can still be another line of the table
+            for i, r in rows { self.table.rows[i][ENTRY] := r[ENTRY] }
+        }
+        self.chosen()
+        return self.fill_done(now, hours)
+    }
+    proc when_of(e, hours) {
+        if e.job != none { return say.of(is_batch(e.job.queue) ? "Once there is little to do" : "Once") }
+        return words.often(e.task.how, hours)
+    }
+    proc next_of(e, now, hours) {
+        if e.task != none and not e.task.on { return say.of("Turned off") }
+        return e.next == none ? "" : words.moment(e.next, now, hours)
+    }
+    proc last_of(e, now, hours) {
+        alloc l := e.task == none or self.log == none ? none : self.log.last(e.task.command)
+        if l == none { return "" }
+        alloc when := words.moment(l.ms, now, hours)
+        return l.how == "done" ? when : say.fill("{1} (failed)", [when])
+    }
+
+    # --- doing something about it ---
+
+    proc tell(title, r) {
+        if has_key(r, "away") { self.look() }
+        return ui.message(self.win, title, has_key(r, "away") ? say.of(AWAY) : say.sentence(say.of(r.why)), "warning")
+    }
+
+    # Another table: `make` gets the text and the task `old` in it, which can be none, and
+    # returns the new text. When somebody else has changed the table meanwhile, it is asked
+    # again with that one, as long as `old` is still in it.
+    proc keep(old, make, fn) {
+        # say: "The tasks could not be changed", "This task is not in the table any more. Another program has changed it."
+        alloc title := "The tasks could not be changed"
+        alloc text := self.raw ?? ""
+        alloc t := none
+        if old != none {
+            for each in tasks.read(text) { if key_of(each) == key_of(old) and (t == none or each.at == old.at) { t := each } }
+            if t == none {
+                self.look()
+                return ui.message(self.win, title, "This task is not in the table any more. Another program has changed it.", "warning")
+            }
+        }
+        alloc new := make(text, t)
+        alloc request := str.trim(new) == "" ? {"do": "remove"} : {"do": "save", "text": new}
+        request.was := self.raw
+        return self.o.ask(request, proc(r) {
+            if r.ok {
+                self.raw := str.trim(new) == "" ? none : new
+                self.look()
+                return fn()
+            }
+            if not has_key(r, "changed") { return self.tell(title, r) }
+            return self.o.ask({"do": "table"}, proc(r) {
+                if not r.ok { return self.tell(title, r) }
+                self.raw := r.text
+                return self.keep(old, make, fn)
+            })
+        })
+    }
+
+    # A job, `j` with time, commands, env, dir and umask.
+    proc add_job(j, fn) {
+        # say: "The task could not be planned"
+        return self.o.ask({"do": "add", "time": j.time, "queue": "a", "commands": j.commands, "env": j.env, "dir": j.dir, "umask": j.umask}, proc(r) {
+            self.look()
+            return r.ok ? fn() : self.tell("The task could not be planned", r)
+        })
+    }
+    proc new_job(time, commands) {
+        return {time: time, commands: commands, env: self.zone == "" ? {} : {"TZ": self.zone}, dir: self.o.home, umask: 0o022}
+    }
+    # All of a job. It can have begun meanwhile.
+    proc whole(e, fn) {
+        # say: "This task has begun already"
+        return self.o.ask({"do": "job", "number": e.job.number}, proc(r) {
+            if r.ok { return fn(r.job) }
+            self.look()
+            return has_key(r, "away") ? self.tell("The tasks could not be changed", r) : self.say_so(say.of("This task has begun already"))
+        })
+    }
+    proc say_so(text) {
+        self.told.set_text(text)
+        return self.told.show(text != "")
+    }
+
+    proc add() { return self.known ? asking.ask(self.win, self.about(none, none), proc(new) { return self.take(none, new) }) : none }
+    proc about(task, job) { return {task: task, job: job, now: self.o.now, hours: self.o.hours()} }
+
+    proc change() {
+        alloc e := self.entry()
+        if not self.known or e == none or e.runs { return none }
+        if e.task != none { return asking.ask(self.win, self.about(e.task, none), proc(new) { return self.take(e, new) }) }
+        return self.whole(e, proc(job) {
+            return asking.ask(self.win, self.about(none, job), proc(new) { return self.take({**e, whole: job}, new) })
+        })
+    }
+
+    # `new` in place of `old`, an entry or none. What takes the place of something is there
+    # before that is taken away: nothing is lost when only half of it can be done.
+    proc take(old, new) {
+        self.say_so("")
+        self.before := [e.key for e in self.list]
+        alloc line := old == none ? none : old.task
+        if new.time == none {
+            return self.keep(line, proc(text, t) { return tasks.put(text, t, new) }, proc() { return self.drop(old) })
+        }
+        alloc job := old != none and old.job != none ? {**old.whole, time: new.time, commands: new.commands} : self.new_job(new.time, new.commands)
+        return self.add_job(job, proc() {
+            return line == none ? self.drop(old) : self.keep(line, proc(text, t) { return tasks.put(text, t, none) }, proc() { })
+        })
+    }
+    proc drop(old) {
+        if old == none or old.job == none { return none }
+        return self.o.ask({"do": "drop", "number": old.job.number}, proc(r) { return self.look() })
+    }
+
+    proc switch() {
+        alloc e := self.entry()
+        if e == none or e.task == none { return none }
+        return self.keep(e.task, proc(text, t) { return tasks.switched(text, t) }, proc() { })
+    }
+
+    proc remove() {
+        alloc e := self.entry()
+        if e == none or e.runs { return none }
+        return ui.confirm(self.win, "Remove this task?", say.fill("“{1}” is not done any more.", [e.what]), "Remove", true, proc() {
+            return e.job != none ? self.drop(e) : self.keep(e.task, proc(text, t) { return tasks.put(text, t, none) }, proc() { })
+        })
+    }
+
+    # Once more, as a job of its own.
+    proc do_now() {
+        alloc e := self.entry()
+        if e == none or e.runs { return none }
+        alloc begun := proc() { return self.say_so(say.fill("“{1}” has begun. What becomes of it is under Done lately.", [e.what])) }
+        if e.job != none { return self.whole(e, proc(job) { return self.add_job({**job, time: self.o.now()}, begun) }) }
+        alloc t := e.task
+        # the log has the first line, and that is to be the command
+        alloc job := self.new_job(self.o.now(), (t.input == none ? "" : f"# {t.command}\n") + tasks.alone(t))
+        job.env := {**job.env, **t.env}
+        return self.add_job(job, begun)
+    }
+
+    # --- what was done ---
+
+    proc make_done() {
+        self.done := ui.set(ui.Table("Done lately", [ui.column("When", 150), ui.column("What", 0), ui.column("How it went", 190)], [], proc(t) { return self.show_wrote() }), {
+            main: 1, empty: say.of("Nothing was done yet")
+        })
+        for c in self.done.columns { c.sorts := false }
+        self.went := ui.set(ui.paragraph(""), {role: "status"})
+        self.wrote := ui.set(ui.Area("What it wrote", "", none), {readonly: true, kind: "code", grow: 1})
+        self.below := ui.set(ui.Column([self.went, self.wrote]), {gap: 8, pad: 4})
+        self.below.show(false)
+        return ui.set(ui.Split(self.done, self.below), {upright: true, part: 0.6})
+    }
+
+    proc fill_done(now, hours) {
+        alloc all := self.log == none ? [] : self.log.all
+        alloc names := {}
+        for e in self.list { if e.task != none and e.task.name != "" { names[e.task.command] := e.task.name } }
+        alloc rows := [[words.moment(l.ms, now, hours), has_key(names, l.title) ? names[l.title] : what_of(l.title), went(l), l] for l in all]
+        if [r[:3] for r in rows] == [r[:3] for r in self.done.rows] { return none }
+        # The one that is chosen moves down when others come.
+        alloc was := self.done.at < 0 or self.done.at >= length(self.done.rows) ? none : self.done.rows[self.done.at][3]
+        self.done.set_rows(rows)
+        alloc at := -1
+        for i, l in all { if was != none and l.ms == was.ms and l.title == was.title and at < 0 { at := i } }
+        self.done.set_at(at)
+        return self.show_wrote()
+    }
+
+    proc show_wrote() {
+        alloc l := self.done.at < 0 or self.done.at >= length(self.done.rows) ? none : self.done.rows[self.done.at][3]
+        self.below.show(l != none)
+        if l == none { return none }
+        alloc says := [say.ended(went(l))]
+        if l.how == "no start" { append(says, say.sentence(l.why)) }
+        if l.took != "" { append(says, say.fill("It took {1}.", [span(l.took)])) }
+        if l.how != "no start" and l.how != "too many" { append(says, say.of(l.wrote == "" ? "It wrote nothing." : "It wrote:")) }
+        self.went.set_text(say.together(says))
+        self.wrote.set_text(l.wrote)
+        return self.wrote.show(l.wrote != "")
+    }
+}
+
+# --- entries ------------------------------------------------------------------------------
+#
+# {key, what, next, task, job, runs}: either `task` or `job` is none.
+
+proc is_batch(queue) { return queue == "b" or (queue >= "A" and queue <= "Z") }
+
+# What a command does, as far as it says so.
+proc what_of(command) {
+    alloc text := tasks.reminds(command)
+    if text != none { return say.fill("Reminder: {1}", [text]) }
+    return str.starts_with(command, "# ") ? str.trim(command[2:]) : command
+}
+
+proc key_of(t) { return t.name + "\n" + t.raw }
+
+proc entry_of(t, now) {
+    return {key: key_of(t), what: t.name == "" ? what_of(t.command) : t.name, next: t.on ? table.next(t.task, now) : none, task: t, job: none, runs: false}
+}
+proc job_of(j) {
+    return {key: f"{j.number}", what: what_of(j.title), next: j.runs or is_batch(j.queue) ? none : j.time, task: none, job: j, runs: j.runs}
+}
+# What runs comes first, then what is next, and at the end what has no time or is off.
+proc in_order(list) {
+    alloc keyed := [[e.runs ? 0 : e.next != none ? 1 : e.task == none ? 2 : e.task.on ? 3 : 4, e.next ?? 0, i, e] for i, e in list]
+    return [k[3] for k in lists.sort_by(keyed, proc(a, b) {
+        for i in 0..3 { if a[i] != b[i] { return a[i] < b[i] ? -1 : 1 } }
+        return 0
+    })]
+}
+
+# How something ended.
+proc went(l) {
+    match l.how {
+        case "done" { return say.of("Done") }
+        case "ended" { return say.fill("Failed with code {1}", [l.code]) }
+        case "no start" { return say.of("Could not be started") }
+        else { return say.of("Left out: too many at once") }
+    }
+}
+
+# "1 h 5 min" as the service writes it, in this language.
+proc span(text) {
+    # say: "{1} s", "{1} min", "{1} h"
+    alloc parts := str.split(text, " ")
+    alloc out := []
+    for i in 0..length(parts) // 2 { append(out, say.fill("{1} " + parts[i * 2 + 1], [say.number(parts[i * 2])])) }
+    return list_join(out, " ")
+}
