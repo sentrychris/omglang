@@ -48,7 +48,8 @@ alloc FEEDS := 60 * 60_000             # at a calendar that is published as a fi
 alloc FINDS := 6 * 3600_000            # and for calendars that are new on a server
 alloc AGAIN := 3 * 60_000              # after a line that broke
 alloc SOON := 2000                     # ms after a change here
-alloc LONGEST := 10 * 60_000           # ms without a word, after which the second program is ended
+alloc LONGEST := 12 * 60_000           # ms without a word, after which the second program is ended
+alloc ALIVE := 10_000                  # ms after which that one says that it is still at work
 alloc LOOK := 15_000                   # ms between looks at the calendars on the disk
 alloc AHEAD := 3600_000                # ms for which reminders are worked out at once
 alloc LATE := 86_400_000               # ms after which nobody wants to be reminded any more
@@ -106,6 +107,7 @@ class Service {
         self.found := {}                   # id -> when its calendars were looked for
         self.child := none
         self.job := []
+        self.longest := LONGEST
         self.told := {}                    # id -> what the user knows is wrong with it
         try {
             alloc m := json.parse(utf8.clean(store.whole(memory())))
@@ -158,6 +160,7 @@ class Service {
         if now < self.done - AHEAD { self.done := now self.until := 0 }
         if now >= self.until {
             self.until := now + AHEAD
+            self.remember()
             self.plan := []
             for id, s in self.shelves {
                 if s.is_quiet() { continue }
@@ -167,9 +170,12 @@ class Service {
         }
         alloc due := []
         loop length(self.plan) > 0 and self.plan[0].ms <= now { append(due, list_pop(self.plan, 0)) }
-        if length(due) == 0 { return none }
-        # what is over since yesterday needs no words
-        due := [x for x in due if x.o.to > now - LATE or x.o.from > now - LATE]
+        if length(due) == 0 {
+            # What is written down from now on, with a time for its reminder that has passed, was
+            # not missed. A little is left for what was written a moment ago.
+            if now - 4 * LOOK > self.done { self.done := now - 4 * LOOK }
+            return none
+        }
         alloc late := [x for x in due if now - x.ms > 10 * 60_000]
         if length(late) > MOST_LATE {
             due := [x for x in due if now - x.ms <= 10 * 60_000]
@@ -269,14 +275,15 @@ class Service {
         alloc said := c.t.hear()
         if said != [] { c.heard := clock_ms() }
         for r in said ?? [] {
+            if has_key(r, "alive") { continue }
             self.job := [j for j in self.job if name_of(j) != r.id]
             self.next[r.id] := clock_ms() + (r.kind == "DavLine" ? AGAIN : r.feed ? FEEDS : ROUND)
             self.set_state(r.id, {kind: r.kind, why: r.why, strange: r.strange, trouble: r.trouble})
             if r.kind != "" and has_key(self.found, r.id) { dict_delete(self.found, r.id) }
             self.looked := none
         }
-        alloc hung := said != none and clock_ms() - c.heard > LONGEST
-        if hung { process_kill(c.p.process) }
+        alloc hung := said != none and clock_ms() - c.heard > self.longest
+        if hung { try { process_stop(c.p.process, true) } except e { } }
         if said != none and not hung { return none }
         try { process_wait(c.p.process, -1) } except e { }
         for j in self.job {
@@ -355,11 +362,12 @@ class Service {
             loop not self.over {
                 alloc rest := self.turn()
                 if self.over { break }
-                tcp_poll([self.door, *[t.h for t in self.talks], *(self.child == none ? [] : [self.child.p.stdout])], [], rest)
+                # one that has gone while we spoke to it has no line any more
+                tcp_poll([self.door, *[t.h for t in self.talks if t.h != none], *(self.child == none ? [] : [self.child.p.stdout])], [], rest)
             }
         } finally {
             self.remember()
-            if self.child != none { try { process_kill(self.child.p.process) } except e { } }
+            if self.child != none { try { process_stop(self.child.p.process, true) } except e { } }
             talk.shut_door(self.door, place())
         }
         return none
@@ -383,28 +391,39 @@ proc on_desktop(m) {
 
 # === the second program ======================================================
 
-# `job` as wanted() makes it. Calls tell({id, feed, kind, why, strange, trouble, added, lost}).
+# `job` as wanted() makes it. Calls tell({id, feed, kind, why, strange, trouble, added, lost}),
+# and in between, when it takes long, tell({alive: true}).
 proc fetch(job, tell) {
+    alloc said := [clock_ms()]
+    proc alive() {
+        if clock_ms() - said[0] < ALIVE { return none }
+        said[0] := clock_ms()
+        return tell({alive: true})
+    }
     for j in job {
         alloc r := {id: name_of(j), feed: has_key(j, "feed"), kind: "", why: "", strange: none, trouble: [], added: [], lost: []}
-        alloc d := r.feed ? dav.Dav({user: "", password: ""}) : dav.Dav({user: j.account.user, password: j.password})
+        alloc d := dav.Dav({alive: alive, user: r.feed ? "" : j.account.user, password: r.feed ? "" : j.password})
+        # has somebody taken the account away while we ask its server?
+        alloc known := not r.feed and is_account(j.account.id)
         try {
             if r.feed {
                 alloc s := store.one("calendars", j.feed)
                 if s != none { sync.feed(s, d) }
             } else {
+                d.trusts(j.account.address)
                 for m in has_key(j, "make") ? j.make : [] {
                     try { make(d, j.account, m) } except e: DavServer | DavGone { append(r.trouble, f"{m.name}: {sync.why(e)}") }
                 }
                 if j.find {
-                    alloc got := sync.account(j.account, d)
+                    alloc got := sync.account(j.account, d, proc() { return not known or is_account(j.account.id) })
+                    r.trouble := r.trouble + [x.why for x in got.trouble]
                     r.added := got.added
                     r.lost := got.lost
                 }
                 for kind in ["calendars", "contacts"] {
                     for s in store.all(kind) {
                         if s.account != j.account.id or s.is_lost() { continue }
-                        try { r.trouble := r.trouble + [f"{s.name}: {x.why}" for x in sync.shelf(s, d).trouble][:20] } except e: DavServer | DavGone {
+                        try { r.trouble := r.trouble + [f"{s.name}: {x.why}" for x in sync.shelf(s, d).trouble][:20] } except e: DavLogin | DavCertificate | DavLine { raise() } except e {
                             # one of several calendars that makes trouble does not hold up the others
                             append(r.trouble, f"{s.name}: {sync.why(e)}")
                         }
@@ -424,6 +443,7 @@ proc fetch(job, tell) {
     }
     return none
 }
+proc is_account(id) { try { return accounts.one(id) != none } except e { return true } }
 proc make(d, account, m) {
     alloc home := d.find(account.address).homes[m.kind]
     if home == "" { raise("DavServer", say.of("this server lets nobody make a new one")) }
