@@ -122,7 +122,8 @@ Without `--target` you get a program for the system you are on.
 MinGW-w64 on Windows). It is how OMG reaches systems the machine-code
 back end does not cover, and a second opinion on it where it does.
 `CC` names another compiler and `CFLAGS` more options for it, behind the
-`-O3` it always gets: `CC=clang CFLAGS="-O1 -g" omg --build calc.omg calc --target c`.
+`-O3` it always gets: `CC=clang CFLAGS="-O1 -g" omg --build calc.omg calc --target c`. With
+`-O0` procs that call each other at their end without limit run out of stack.
 
 ## Standard library imports
 
