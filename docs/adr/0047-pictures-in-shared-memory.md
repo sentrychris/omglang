@@ -24,6 +24,13 @@ picture of a window moves into shared memory when a part of it of 256 KB or more
 second time. Before the next drawing the toolkit waits until the server has taken the last
 picture. Smaller parts go through the socket, as nobody has to wait for those.
 
+**A picture that fills its window can be lent.** Since G59 a program can say, in a byte of the
+request that the protocol leaves unused, that the server may show the picture from where it is.
+Then the server makes no copy, and says that it has taken the picture only when the next one
+comes, or when something else is drawn into the window. The toolkit says so when it has memory for
+two pictures. Other programs and other servers do not know of that byte, and for them nothing
+changes: a program with one picture would wait for ever.
+
 **Without it everything looks the same.** A server without the extension, on another computer or of
 another user, or a system that gives no memory (Windows has none of this kind, macOS 4 MB at
 most): then pictures are sent as before.
@@ -54,6 +61,8 @@ program of somebody else could otherwise name memory that it may not see, and ha
 - A program of the same user can name the memory of another one and have it shown in its own window, as with
   every X server. It could look into that program anyway. A program that gave up its rights
   ([ADR 45](0045-a-program-gives-up-its-rights.md)) must not have a connection to the server.
+- What a program lends can change under the server's eyes. That shows a picture that is half drawn, in
+  the window of that program and nowhere else.
 - Films keep two more pictures of the window's size, so that one can be filled while the server takes the
   other.
 - Programs that open their window with `window_open` still send pictures through the socket: that is in
