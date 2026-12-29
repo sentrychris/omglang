@@ -100,12 +100,12 @@ section "Tools: who waits goes by a clock that nobody sets"
 # time_ms() is the time of day. Somebody sets it, or a server on the network does, and then a
 # wait of a second takes an hour or none at all: for that there is clock_ms(). Who counts with
 # the time of day because that is meant says why: "# time of day: ...". tests/desktop.sh is
-# stricter with the desktop. Not here: git, where all times are dates; the browser and the handheld, which
-# are still to be done (G55 in BACKLOG.md); programs that are only started to measure something.
+# stricter with the desktop. Not here: git, where all times are dates, and
+# programs that are only started to measure something.
 day_waits='time_ms\(\) [-+<>]|[-+<>]=? time_ms\(\)|(until|deadline|since|began|start|started|heard|looked|asked|due|t0) := time_ms\(\)'
 assert_eq "nobody waits by the time of day" "" \
     "$(grep -rnE --include='*.omg' "$day_waits" tools | grep -v -e '# time of day: ' -e '^[^:]*:[0-9]*: *#' |
-        grep -vE '^tools/(git|browser|rg35xxsp|omggpt|video)/')"
+        grep -vE '^tools/(git|omggpt|video)/')"
 
 # === The HTTP server answers a request ====================================
 # The command-line server, started the way a person would start it.
