@@ -1,0 +1,232 @@
+;;;omg
+
+# tools/apps/documents/signatures.omg
+#
+# Signatures as the document viewer shows them: the user's own ones, which are kept as files with a
+# password, the ones of others that the user has said they know, and what is said about those in a
+# document. tools/pdf/signed.omg finds out whether they are right.
+#
+#     alloc store := signatures.Store(signatures.folder())
+#     store.own()                          # [{file, name, mail, der, print}, ...]
+#     alloc k := store.open(one, password) # {key, certs}; raises p12.LOCKED for another password
+#     store.known()                        # certificates: of the user, and those they know
+#
+# The folder has for each of one's own NAME.p12, which only the user can read, and NAME.crt, its
+# certificate, so that its name can be shown without the password. In known/ are certificates of
+# others, also of authorities, that somebody has put there.
+
+import "std/bytes" as bytes
+import "std/path" as path
+import "std/str" as str
+import "../../browser/x509.omg" as x509
+import "../../lang/say.omg" as say
+import "../../lib/clock.omg" as clock
+import "../../lib/cms.omg" as cms
+import "../../lib/p12.omg" as p12
+
+alloc YEARS := 10                      # how long one that is made here is valid
+alloc LARGE := 1_000_000               # bytes of a file with a key
+alloc MANY := 500                      # files that are looked at
+
+proc folder() {
+    alloc own := env_get("OMG_SIGNATURES")
+    if own != none and own != "" { return path.normalize(own) }
+    for [name, below] in [["LOCALAPPDATA", "omg"], ["XDG_DATA_HOME", "omg"], ["HOME", ".local/share/omg"]] {
+        alloc base := env_get(name)
+        if base != none and base != "" { return path.join(path.normalize(base), below + "/signatures") }
+    }
+    return ""
+}
+
+proc bytes_in(p) {
+    alloc h := file_open(p, "rb")
+    try { return file_read(h, LARGE) } finally { file_close(h) }
+}
+
+class Store {
+    proc init(folder) { self.folder := folder }
+
+    proc list(below, ends) {
+        alloc at := path.join(self.folder, below)
+        alloc out := []
+        try { for name in read_dir(at) { if length(name) > 4 and str.to_lower(name[-4:]) in ends { append(out, path.join(at, name)) } } } except e { }
+        return out[:MANY]
+    }
+    # One's own.
+    proc own() {
+        alloc out := []
+        for p in self.list("", [".crt"]) {
+            alloc key := p[:-4] + ".p12"
+            if not file_exists(key) { continue }
+            for one in _certs(p) {
+                append(out, {file: key, der: one.der, name: name_of(cms.person(one)), mail: cms.person(one).mail, print: cms.fingerprint(one.der)})
+                break
+            }
+        }
+        return out
+    }
+    proc open(one, password) { return p12.read(bytes_in(one.file), password) }
+    # Another one of one's own, from a file that has the format of .p12. It keeps its password.
+    proc take(b, password) {
+        alloc k := p12.read(b, password)
+        if length(k.certs) == 0 { raise(p12.NONE) }
+        return self.keep(k.certs[0], b)
+    }
+    proc make(who, password, now) {
+        alloc key := cms.new_key()
+        # some minutes ago: other clocks may be slow
+        alloc cert := cms.new_cert(key, who, now - 600, now + YEARS * 366 * 86400)
+        return self.keep(cert, p12.make(key, [cert], password, who.name))
+    }
+    proc keep(der, b) {
+        for one in self.own() { if one.der == der { return one } }
+        alloc name := cms.fingerprint(der)[:16]
+        self.ready("")
+        alloc was := umask(63)                     # 0o077: nobody else may read it
+        try { _put(path.join(self.folder, name + ".p12"), b) } finally { umask(was) }
+        _put(path.join(self.folder, name + ".crt"), der)
+        for one in self.own() { if one.der == der { return one } }
+        raise("it could not be kept")
+    }
+    proc remove(one) {
+        file_remove(one.file)
+        return file_remove(one.file[:-4] + ".crt")
+    }
+    proc ready(below) {
+        if self.folder == "" { raise("there is no place for it") }
+        for p in [self.folder, path.join(self.folder, below)] {
+            if not file_exists(p) {
+                make_dir(p)
+                chmod(p, 0o700)
+            }
+        }
+        return none
+    }
+
+    # --- those of others ---
+
+    proc known() {
+        alloc out := [one.der for one in self.own()]
+        for p in self.list("known", [".crt", ".cer", ".der", ".pem"]) { for c in _certs(p) { append(out, c.der) } }
+        return out
+    }
+    proc know(der) {
+        self.ready("known")
+        return _put(path.join(self.folder, "known/" + cms.fingerprint(der)[:32] + ".crt"), der)
+    }
+    proc forget(der) {
+        for p in self.list("known", [".crt", ".cer", ".der", ".pem"]) {
+            alloc list := _certs(p)
+            if length(list) == 1 and list[0].der == der { file_remove(p) }
+        }
+        return none
+    }
+}
+# What is in a file: bytes, or the same as text (PEM).
+proc _certs(p) {
+    alloc out := []
+    try {
+        alloc b := bytes_in(p)
+        alloc ders := [b]
+        if length(b) > 10 and b[0] != 0x30 {
+            ders := []
+            alloc parts := str.split(bytes_to_string(b), "-----BEGIN CERTIFICATE-----")
+            for part in parts[1:] { append(ders, to_bytes(bytes.base64_decode(list_join([c for c in str.split(part, "-----END")[0] if not c in "\r\n \t"], "")))) }
+        }
+        for der in ders {
+            alloc c := x509.parse(der)
+            if c != false { append(out, c) }
+        }
+    } except e { }
+    return out
+}
+proc _put(p, b) {
+    alloc h := file_open(f"{p}.{getpid()}", "wb")
+    try { file_write(h, b) } finally { file_close(h) }
+    return file_rename(f"{p}.{getpid()}", p)
+}
+
+# --- what is said ------------------------------------------------------------------------------------
+
+proc name_of(who) { return who == none ? "" : in_line(who.name != "" ? who.name : who.organisation != "" ? who.organisation : who.mail, 80) }
+# What somebody else has written into a certificate or a signature: in one line, and not endless.
+proc in_line(s, most) {
+    alloc out := str.trim(list_join([_is_plain(ascii(c)) ? c : " " for c in s[:most * 4]], ""))
+    return length(out) > most ? out[:most - 1] + "…" : out
+}
+# No control characters, and none that turn the direction of what stands behind them.
+proc _is_plain(c) { return c >= 32 and not (c >= 127 and c < 160) and not (c >= 0x2028 and c <= 0x202E) and not (c >= 0x2066 and c <= 0x2069) and c != 0x200E and c != 0x200F and c != 0x61C }
+
+# The number of a certificate, to compare it over the telephone.
+proc number(print) { return list_join([print[i:i + 4] for i in 0..length(print) if i % 4 == 0], " ") }
+
+proc moment(ms) {
+    alloc t := clock.local(ms)
+    return [say.date(t, "long"), say.time(t, "24")]
+}
+proc who(s) { return s.name == "" ? say.of("somebody") : s.name }
+
+# What was done to the document after it, one sentence for each.
+# say: "After that, fields were filled in.", "After that, notes were written or changed."
+# say: "After that, the document was signed again.", "After that, something else was changed in the document."
+alloc AFTER := {
+    filled: "After that, fields were filled in.", notes: "After that, notes were written or changed.",
+    signed: "After that, the document was signed again.", other: "After that, something else was changed in the document."
+}
+proc later(s) {
+    if s.state != "right" or s.whole { return [] }
+    if s.after == none { return [say.of("Something was added to the file after that. It would take too long to find out what.")] }
+    if length(s.after) == 0 { return [say.of("What was added to the file after that changes nothing in the document.")] }
+    return [say.of(AFTER[k]) for k in s.after]
+}
+
+# In one line for all of them: [the sign, what is said]. [] when there are none.
+proc headline(list) {
+    alloc people := [s for s in list if not s.only_time]
+    if length(people) == 0 { return [] }
+    proc names(those) {
+        alloc out := []
+        for s in those { if not who(s) in out { append(out, who(s)) } }
+        return say.joined(out)
+    }
+    alloc bad := [s for s in people if s.state == "wrong"]
+    if length(bad) > 0 { return ["error", say.fill("The signature of {1} is not right: the document was changed, or it was never signed like this.", [names(bad)])] }
+    alloc changed := [s for s in people if s.state == "right" and (s.broken or s.after == none or "other" in s.after)]
+    if length(changed) > 0 { return ["warning", say.fill("{1} signed the document, but it was changed after that.", [names(changed)])] }
+    alloc unclear := [s for s in people if s.state != "right"]
+    if length(unclear) > 0 { return ["warning", say.fill("The signature of {1} is of a kind that cannot be checked here.", [names(unclear)])] }
+    # and what came after the last of them
+    alloc last := people[0]
+    for s in people { if s.end > last.end { last := s } }
+    alloc new := [s for s in people if s.trust == ""]
+    alloc says := length(new) > 0 ? say.fill("Signed with the name {1}. You have not said yet that you know this signature.", [names(new)]) : say.fill("Signed by {1}.", [names(people)])
+    return [length(new) > 0 ? "info" : "check", say.together([says, *later(last)])]
+}
+
+# All about one: [[how it is said, text], ...], "good", "bad", "careful" or "".
+proc details(s) {
+    alloc out := []
+    match s.state {
+        case "right" { append(out, ["good", s.only_time ? say.of("The document was there at this time, and what was in it then has not changed.") : say.of("The signature is right: what was signed has not changed.")]) }
+        case "wrong" { append(out, ["bad", say.of("The signature is not right: the document was changed, or it was never signed like this.")]) }
+        else { append(out, ["careful", say.of("The signature is of a kind that cannot be checked here, or it is damaged.")]) }
+    }
+    for text in later(s) { append(out, [s.broken or s.after == none or "other" in s.after ? "careful" : "", text]) }
+    if s.broken { append(out, ["bad", say.of("The signature does not allow that.")]) }
+    if s.at != 0 {
+        alloc when := moment(s.at)
+        append(out, ["", s.clock == "" ? say.fill("Signed on {1} at {2}, by the clock of the signer.", when) : s.sure ? say.fill("Signed on {1} at {2}. {3} has confirmed the time.", [*when, s.clock]) : say.fill("Signed on {1} at {2}. {3} has confirmed the time, but nobody here knows whether that is true.", [*when, s.clock])])
+    }
+    if s.reason != "" { append(out, ["", say.about(say.of("Reason"), s.reason)]) }
+    if s.place != "" { append(out, ["", say.about(say.of("Place"), s.place)]) }
+    if s.der == "" { return out }
+    if s.own { append(out, ["good", say.of("This is one of your own signatures.")]) } elif s.trust == "known" { append(out, ["good", say.of("You have said that you know this signature.")]) } elif s.trust == "led" {
+        append(out, ["good", say.fill("{1} vouches for the name. You have said that you know them.", [s.over])])
+    } else { append(out, ["careful", s.by == s.name ? say.of("Nobody else vouches for the name. Anybody can make a signature with any name.") : say.fill("{1} vouches for the name, but nobody here knows whether that is true.", [s.by])]) }
+    if not s.fits { append(out, ["careful", say.of("The signature was not valid at that time: it was too early, or too late.")]) }
+    if not s.people { append(out, ["careful", say.of("It was not made for signing documents.")]) }
+    if s.weak { append(out, ["careful", say.of("It is made in an old way that is not safe any more: somebody with a lot of money could imitate it.")]) }
+    if s.mail != "" { append(out, ["", say.about(say.of("Mail"), s.mail)]) }
+    append(out, ["", say.about(say.of("Number"), number(s.print))])
+    return out
+}
