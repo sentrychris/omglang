@@ -61,7 +61,7 @@ Kinds that you meet often:
 
 | | |
 | --- | --- |
-| `ValueError` | The kind of value is right, but not this one: `list.min([])` |
+| `ValueError` | The kind of value is right, but not this one: `int("twelve")` |
 | `TypeError` | A value of the wrong kind: `length(5)` |
 | `KeyError` | A dict has no such key |
 | `IndexError` | A list or a text has no such place |
@@ -79,6 +79,27 @@ proc work() {
     } finally {
         emit "lights off"
     }
+}
+emit work()
+```
+
+```output
+lights on
+working
+lights off
+done
+```
+
+`defer` says the same in the line behind the one that makes it necessary. What stands behind
+it is done when the block ends, however it ends:
+
+```omg
+;;;omg
+proc work() {
+    emit "lights on"
+    defer emit "lights off"
+    emit "working"
+    return "done"
 }
 emit work()
 ```
@@ -109,23 +130,47 @@ try {
 }
 ```
 
-The kind may be one of your own: `raise("SoldOutError", "no apples left")`.
+The kind may be one of your own: `raise("SoldOutError", "no apples left")`. With a dot it gets
+parts, for whoever wants to know more exactly:
+
+```omg
+;;;omg
+proc order(fruit) {
+    if fruit == "kiwis" { raise("OrderError.Unknown", f"we never have {fruit}") }
+    raise("OrderError.SoldOut", f"no {fruit} left")
+}
+
+for fruit in ["kiwis", "apples"] {
+    try {
+        order(fruit)
+    } except err: OrderError.SoldOut {
+        emit f"Try again tomorrow: {err}"
+    } except err: OrderError {          # all the others
+        emit err
+    }
+}
+```
+
+```output
+OrderError.Unknown: we never have kiwis
+Try again tomorrow: OrderError.SoldOut: no apples left
+```
 
 For somebody who uses your program, a traceback is no help. When they made the mistake,
 `exit_with_error("tasks: there is no task 9")` ends the program with this one line.
 
 ## Is it there?
 
-Most of the time no error is needed. Ask first, or use a proc that gives `none`:
+Most of the time no error is needed. Ask first, say with `??` what to take when there is
+nothing, or use a proc that gives `none`:
 
 ```omg
 ;;;omg
-import "std/dict" as dict
 import "std/str" as str
 
 alloc settings := {width: "80"}
 alloc width := str.to_int(settings.width, 100)
-alloc height := str.to_int(dict.get(settings, "height", ""), 40)
+alloc height := str.to_int(settings.height ?? "", 40)
 emit f"{width} by {height}"             # 80 by 40
 emit file_exists("no such file")        # false
 ```
