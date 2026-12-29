@@ -17,6 +17,8 @@
 #     natural = true     # what is on the screen goes where the fingers go
 #     speed = 5          # from 1 to 10
 #     typing = true      # what touches it while somebody types does not count
+#
+# Whoever has logged in can want something else: see wishes.omg.
 
 import "std/bytes" as bytes
 import "std/dict" as dict
@@ -27,10 +29,13 @@ import "../power/client.omg" as client
 import "../power/hardware.omg" as hardware
 import "hand.omg" as hand
 import "service.omg" as service
+import "wishes.omg" as wishes
 
 alloc SETTINGS         := "/etc/touchpad.toml"
 alloc POWER            := "/run/power"
 alloc STATE            := "/run/touchpad"
+alloc DOOR             := "/run/touchpad.sock"
+alloc LOGGED_IN        := "/run/login"    # with a socket for who sits at the computer, by number
 alloc MOUSE            := "/dev/input/event1"
 alloc KEYBOARD         := "/dev/input/event0"
 alloc PCI              := "/sys/bus/pci/devices"
@@ -42,6 +47,7 @@ alloc EV_SYN           := 0
 alloc EV_KEY           := 1
 alloc EV_REL           := 2
 alloc REL_WHEEL        := 8
+alloc REL_HWHEEL       := 6
 alloc BTN_LEFT         := 0x110
 
 # Shift, Ctrl, Alt and the key with the logo: they go together with a click.
@@ -59,8 +65,7 @@ proc settings() {
         alloc given := toml.parse(text)
         for name, usual in hand.USUAL {
             alloc v := dict.get(given, name, usual)
-            alloc fits := name == "speed" ? type_of(v) == 2 and v >= 1 and v <= 10 : type_of(v) == type_of(usual)
-            if fits { out[name] := v } else { emit f"{SETTINGS}: {name} " + (name == "speed" ? "goes from 1 to 10" : "can be true or false") }
+            if hand.fits(name, v) { out[name] := v } else { emit f"{SETTINGS}: {name} " + (name == "speed" ? "goes from 1 to 10" : "can be true or false") }
         }
     } except e { emit f"{SETTINGS}: {e}" }
     return out
@@ -117,7 +122,7 @@ class Mouse {
         self.down := 0
     }
 
-    proc act(dx, dy, wheel, buttons) {
+    proc act(dx, dy, wheel, buttons, side) {
         alloc out := to_bytes([])
         proc add(kind, code, value) {
             alloc b := bytes_repeat(0, RECORD)
@@ -131,6 +136,7 @@ class Mouse {
         if dx != 0 { add(EV_REL, 0, dx) }
         if dy != 0 { add(EV_REL, 1, dy) }
         if wheel != 0 { add(EV_REL, REL_WHEEL, wheel) }
+        if side != 0 { add(EV_REL, REL_HWHEEL, side) }
         # 1 is the left button, 2 the right one and 4 the one in the middle, here and there.
         for i in 0..3 {
             alloc bit := 1 << i
@@ -163,7 +169,9 @@ proc serve() {
     alloc keyboard := none
     try { keyboard := file_open(KEYBOARD, "rb") } except e { }
     alloc st := {asked: false, shown: none, since: clock_ms()}
-    alloc pads := service.Service(world(), settings(), proc(dx, dy, wheel, buttons) { return mouse.act(dx, dy, wheel, buttons) })
+    alloc usual := settings()
+    alloc pads := service.Service(world(), usual, proc(dx, dy, wheel, buttons, side) { return mouse.act(dx, dy, wheel, buttons, side) })
+    alloc wanted := none
     alloc feed := client.Feed(POWER, false)
 
     proc hear(m) {
@@ -184,7 +192,8 @@ proc serve() {
         alloc wait := pads.turn()
         if pads.shown() != (st.shown ?? []) or (st.shown == none and pads.answered) {
             st.shown := pads.shown()
-            show(st.shown)
+            show(st.shown, usual)
+            if wanted == none and st.shown != [] { wanted := listen() }
         }
         if st.shown == [] {
             emit "there is no touchpad on a bus of the board"
@@ -195,11 +204,12 @@ proc serve() {
             return none
         }
         if (not there or st.shown == none) and (wait < 0 or wait > 1000) { wait := 1000 }
-        alloc listens := feed.handles() + (keyboard == none or pads.list == [] ? [] : [keyboard])
+        alloc listens := feed.handles() + (keyboard == none or pads.list == [] ? [] : [keyboard]) + (wanted == none ? [] : wanted.handles())
         if listens == [] {
             sleep_ms(wait)
         } else {
             alloc ready := tcp_poll(listens, [], wait)[0]
+            if wanted != none and wanted.turn(ready) { pads.use({**usual, **wanted.now()}) }
             if keyboard != none and keyboard in ready {
                 alloc b := tcp_read(keyboard, 64 * RECORD)
                 if length(b) == 0 {
@@ -211,11 +221,19 @@ proc serve() {
     }
 }
 
-# For the command. A whole file at once, or none.
-proc show(list) {
+proc listen() {
+    try {
+        return wishes.Wishes(DOOR, proc(user) { return user != none and (user.uid == 0 or file_exists(f"{LOGGED_IN}/{user.uid}")) })
+    } except e { emit f"{DOOR}: {e}" }
+    return none
+}
+
+# For the command and the window with the settings: which there are, and how they are when nobody
+# wants something else. A whole file at once, or none.
+proc show(list, usual) {
     try {
         alloc h := file_open(STATE + ".new", "w")
-        try { file_write(h, json.stringify(list) + "\n") } finally { file_close(h) }
+        try { file_write(h, json.stringify({touchpads: list, usual: usual}) + "\n") } finally { file_close(h) }
         file_rename(STATE + ".new", STATE)
     } except e { emit f"{STATE}: {e}" }
     return none
@@ -227,7 +245,7 @@ proc tell() {
     if not file_exists(STATE) { exit_with_error("omg-touchpad: the service for this does not run") }
     alloc h := file_open(STATE, "r")
     alloc list := none
-    try { list := json.parse(file_read(h)) } finally { file_close(h) }
+    try { list := json.parse(file_read(h)).touchpads } finally { file_close(h) }
     if list == [] { emit "this computer has no touchpad that needs this. One on PS/2 or USB works without" }
     for t in list { emit f"{t.id == "" ? t.name : t.id}: " + (t.works ? t.what : (t.what == "" ? "is being looked for" : "does not work: " + t.what)) }
     return none

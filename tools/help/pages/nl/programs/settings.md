@@ -1,4 +1,4 @@
-<!-- Translated from English page 049a1ab5. -->
+<!-- Translated from English page 827b4017. -->
 
 # Instellingen
 
@@ -10,6 +10,8 @@ geluid, het netwerk en de mensen.
   brailleleesregels, hulp bij toetsen en muis
 - **Taal**: die van het bureaublad, 19 in totaal
 - **Toetsenbord**: wat er op uw toetsen staat, en programma’s die de logotoets start
+- **Touchpad**: of kort aantikken een klik is, welke kant twee vingers op scrollen, en hoe snel de
+  aanwijzer gaat. Alleen voor een touchpad dat zegt waar de vingers zijn
 - **Datum en tijd**: 24 of 12 uur, en uw plaats
 - **Geluid**: hoe hard, voor alles en voor elk programma dat iets afspeelt
 - **Netwerk**: hoe de computer verbonden is, en de draadloze netwerken; het adres komt van de

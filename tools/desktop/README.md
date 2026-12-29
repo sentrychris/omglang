@@ -392,6 +392,10 @@ contracted = false               # with the short forms of English and German
 braille_view = false             # and a picture of it at the top of the screen
 sticky    = false                # Shift, Ctrl and Alt one after the other with keys
 pad       = false                # the number pad moves the pointer
+touch_tap = true                 # a short touch of the touchpad is a click
+touch_natural = true             # what is on the screen goes where two fingers go
+touch_speed = 5                  # how fast it moves the pointer, 1 to 10
+touch_typing = true              # what touches it while somebody types does not count
 steady    = 0                    # ms after which the same key counts again, to 1000
 pinned    = []                   # in the bar, by the names of their files: ["browser"]
 clock     = "24"                 # or "12"
@@ -406,6 +410,10 @@ t = "terminal"                   # start this program
 ```
 
 A key that is wrong is passed over, and a message says why.
+
+The four about the touchpad are for [`omg-touchpad`](../touchpad/README.md). The window
+server tells it those that the user has set; one that is left out is as
+`/etc/touchpad.toml` has it for this computer.
 
 Without `scale` the desktop takes what suits the screen. Screens say how
 many millimetres they are wide; one with about 100 dots to an inch gets

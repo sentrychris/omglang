@@ -34,6 +34,10 @@ chipset, and programs cannot wait for one.
 
 **The gestures are few and fixed**: moving, tapping, dragging, scrolling, pressing.
 
+**Each user's settings come from their window server**, over a socket, and last as long as that
+is connected (added on 29 December 2026). The service does not read files of users as root, and
+need not know who is at the screen: the last one who said something is.
+
 ## Why not something else
 
 - **In the kernel**, as in Linux. It would have to run the tables, or be told by a program

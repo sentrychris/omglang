@@ -213,6 +213,12 @@ A widget that draws shades and lines of its own takes its colours from
 is true, because a shade alone says little there. `shade()` in `core.omg`
 does both.
 
+`wheel(turn, x, y)` is asked when the wheel turns over a widget, and
+`slide(turn, x, y)` when two fingers on a touchpad go to the side: 1 is a step
+to the right, in the direction of reading. Who answers `false` leaves it to
+the widget around it. A `Rolling` does both. A wheel with Shift is a `slide` where
+something can go to the side, which a widget says with `sideways()`.
+
 A game wants to know how long a key stays down. A widget with `holds: true` is
 asked with `key_down(name, held, code)` first, once for each key, and what it
 says true to is no letter and no shortcut any more. `key_up(name, code)` follows

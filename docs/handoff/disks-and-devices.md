@@ -207,7 +207,8 @@ out of memory does not use up those retries.
 
 1. A report from the first installed laptop after some weeks, sleep and an update there, and tries
    from the stick on other PCs.
-2. Touchpads of other makers, and a page for them in the settings.
+2. Touchpads of other makers. Scrolling to the sides and the page in the settings are written and
+   were tried with imitated touchpads only: ask how they do on the first laptop.
 3. Sound over USB on the older controllers (transfers that keep time: `eh_open` and the others
    refuse kind 1), and interrupts for them instead of asking a hundred times a second.
 4. USB 3 hubs, Intel VMD, updates from the network.

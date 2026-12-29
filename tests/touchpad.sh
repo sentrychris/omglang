@@ -41,6 +41,11 @@ tp_same "which ones are in the tables, where they are, and what is switched on f
     tables tests/touchpad/notebook.aml
 tp_same "19 kinds of touchpads on a controller that is watched, odd and broken ones too" driver
 tp_same "moving, clicking, dragging, scrolling, palms, and typing" hand
+# Sockets with a name, and who is at the other end, are for Linux.
+if omg_linux; then
+    export OMG_TOUCHPAD="$TP_W/touchpad.sock"
+    tp_same "who has logged in can want it otherwise, until they leave" wishes
+fi
 tp_same "3,000 damaged descriptions do no harm" hurt 0 3000
 
 assert_eq "the program is without mistakes that the compiler sees" "" \

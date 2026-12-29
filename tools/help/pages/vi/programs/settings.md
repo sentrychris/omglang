@@ -1,4 +1,4 @@
-<!-- Translated from English page 049a1ab5. -->
+<!-- Translated from English page 827b4017. -->
 
 # Cài đặt
 
@@ -10,6 +10,8 @@ dùng.
 - **Ngôn ngữ**: ngôn ngữ của màn hình, có 19 thứ tiếng
 - **Bàn phím**: những gì in trên phím của bạn, và các chương trình mà phím biểu trưng khởi
   chạy
+- **Bàn di chuột**: chạm nhanh có phải là bấm không, hai ngón tay cuộn theo hướng nào, và con trỏ
+  đi nhanh đến đâu. Chỉ dành cho loại báo được vị trí các ngón tay
 - **Ngày và giờ**: 24 hay 12 giờ, và nơi bạn ở
 - **Âm thanh**: độ lớn, cho mọi thứ và cho từng chương trình phát tiếng
 - **Mạng**: máy tính được nối mạng ra sao, và các mạng không dây; địa chỉ đến từ bộ định tuyến,
