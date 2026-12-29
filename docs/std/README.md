@@ -107,5 +107,6 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 
 | Module | What it is for |
 | --- | --- |
+| [`std/tasks`](tasks.md) | Do several things at once: answer many connections, wait for several programs, stop what takes too long. |
 | [`std/workers`](workers.md) | Spread work over the processors of the machine. |
 | [`std/ffi`](ffi.md) | Calling libraries that are written in C, and the memory they work with. |

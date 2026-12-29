@@ -19,7 +19,13 @@ list inside a loop (use a dict or [`std/set`](../std/set.md)), and a text that g
 letter (put the pieces into a list, and `list_join` them at the end).
 
 For work that can be shared out, [`std/workers`](../std/workers.md) uses all processors of the
-computer: `workers.map(work, items)`.
+computer: `workers.map(items, work)`.
+
+## Several things at once
+
+A server answers many people, and a program that fetches ten pages need not wait for one after
+the other. [`std/tasks`](../std/tasks.md) does that; [the language tour](../03-language-tour.md#several-things-at-once)
+shows how.
 
 ## Programs of others, in C
 
