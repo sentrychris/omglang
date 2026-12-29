@@ -6,16 +6,40 @@
 #   scan -s both -g contract.pdf    both sides, in gray
 #   scan -m -r 200 book.pdf         one page after the other from the glass
 #   scan -r 600 -p photo cat.jpg
+#   scan -c -n 2                    copies: prints what it has scanned, twice
 
 import "../lib/clock.omg" as clock
+import "../print/ask.omg" as printing
+import "../print/lib/choose.omg" as choose
+import "../print/lib/queue.omg" as queue
 import "../unix/lib/cmd.omg" as cmd
+import "lib/asking.omg" as asking
 import "lib/escl.omg" as escl
 import "lib/find.omg" as find
 import "lib/paper.omg" as paper
 import "lib/save.omg" as save
 import "lib/stack.omg" as stack
+import "std/path" as path
 
-alloc USAGE := "[-d SCANNER] [-s glass|feeder|both] [-r DPI] [-p PAPER] [-t DEGREES] [-fgmq] [FILE]"
+alloc USAGE := "[-d SCANNER] [-s glass|feeder|both] [-r DPI] [-p PAPER] [-t DEGREES] [-fgmq] [-c [-P PRINTER] [-n COPIES]] [FILE]"
+
+# {name, both} of the printer for copies, before paper moves. `both` is whether it can print
+# on both sides.
+proc printer(name) {
+    if not printing.is_here() { cmd.fail(f"there is no {printing.NAME} on this machine, which prints") }
+    try {
+        alloc p := choose.printer(name)
+        return {name: p.name, both: "two-sided-long-edge" in queue.meet(p.uri).sides}
+    } except e { cmd.fail(f"it cannot be printed: {cmd.why(e)}") }
+}
+# With lp, which says the number of the job. It is ours, and not the one of another system.
+proc copy(p, file, title, o, both) {
+    alloc words := [printing.program(), "--as", "lp", "-d", p.name, "-t", title, "-n", o.n ?? "1", "-o", f"sides={both ? "two-sided-long-edge" : "one-sided"}"]
+    if o.g > 0 { words := words + ["-o", "color=no"] }
+    if o.q > 0 { append(words, "-s") }
+    if process_wait(process_start(words + ["--", file], {stdin: "null"}).process, -1) != 0 { raise("it was not printed") }
+    return none
+}
 
 # "Scan 2026-12-26.pdf", and the next time "Scan 2026-12-26 2.pdf".
 proc new_name() {
@@ -31,7 +55,7 @@ proc goes_on(n) {
 }
 
 proc main() {
-    alloc o := cmd.options("d:s:r:p:t:fgmq", {scanner: "d", source: "s", resolution: "r", paper: "p", turn: "t", force: "f", gray: "g", more: "m", quiet: "q"})
+    alloc o := cmd.options("d:s:r:p:t:fgmqcP:n:", {scanner: "d", source: "s", resolution: "r", paper: "p", turn: "t", force: "f", gray: "g", more: "m", quiet: "q", copy: "c", printer: "P", copies: "n"})
     if length(o.rest) > 1 { cmd.bad_usage("one file is enough: a PDF takes all pages, and pictures get numbers") }
     alloc source := o.s
     if source != none and not (source in [escl.GLASS, escl.FEEDER, escl.BOTH]) { cmd.bad_usage(f"the source is glass, feeder or both, not {source}") }
@@ -43,17 +67,22 @@ proc main() {
         if source == none { source := escl.GLASS }
         if not cmd.is_terminal(0) { cmd.bad_usage("-m asks before each page, and there is nobody to ask") }
     }
-    # What is wrong with the file is said before paper moves.
+    if o.c == 0 and (o.P != none or o.n != none) { cmd.bad_usage("-P and -n are for copies, with -c") }
+    if o.n != none and not (cmd.number(o.n, "a number of copies") in 1..1000) { cmd.bad_usage("copies can be 1 to 999") }
+    # What is wrong with the file is said before paper moves. Who copies need not want one.
+    alloc saves := o.c == 0 or length(o.rest) > 0
     alloc file := length(o.rest) == 0 ? new_name() : o.rest[0]
     alloc kind := save.kind_of(file)
     if kind == none { cmd.fail(f"{file}: the name has to end in .pdf, .jpg or .png") }
-    if o.f == 0 and file_exists(file) { cmd.fail(f"{file} is there already; -f overwrites it") }
-    if not is_dir(cmd.above(file)) { cmd.fail(f"there is no folder {cmd.above(file)}") }
+    if saves and o.f == 0 and file_exists(file) { cmd.fail(f"{file} is there already; -f overwrites it") }
+    if saves and not is_dir(cmd.above(file)) { cmd.fail(f"there is no folder {cmd.above(file)}") }
+    alloc paper_goes := o.c == 0 ? none : printer(o.P)
 
     alloc s := none
     alloc to := none
     try {
         to := find.meant(o.d)
+        asking.begin(to.name)
         s := escl.look(to.uri)
     } except e { cmd.fail(to == none ? cmd.why(e) : f"{to.name}: {cmd.why(e)}") }
     interrupted()
@@ -77,15 +106,23 @@ proc main() {
     alloc names := []
     try {
         # what was good is kept, also when paper got stuck behind it
-        if length(pages) > 0 {
+        if length(pages) > 0 and saves {
             # How many there are, and so the numbers in the names, nobody knew before.
             alloc to_file := o.f > 0 ? file : save.free(file, kind, length(pages))
             if to_file != file { cmd.warn(f"{[name for name in save.names(file, kind, length(pages)) if file_exists(name)][0]} is there already and stays") }
             names := save.all(pages, to_file, kind)
         }
+        if length(pages) > 0 and paper_goes != none and interrupted() == 0 {
+            alloc both := source == escl.BOTH and paper_goes.both
+            if source == escl.BOTH and not both { cmd.warn(f"{paper_goes.name} prints on one side only") }
+            alloc pdf := path.join(folder, "copy.pdf")
+            alloc title := path.stem(file)
+            save.whole(pdf, proc(out) { return save.pdf(pages, title, out) })
+            copy(paper_goes, pdf, title, o, both)
+        }
     } except e {
         # Nobody puts fifty sheets in again because a disk was full.
-        cmd.fail(f"{file}: {cmd.why(e)}; the {length(pages) == 1 ? "page is" : "pages are"} in {folder}")
+        cmd.fail(f"{saves and length(names) == 0 ? f"{file}: " : ""}{cmd.why(e)}; the {length(pages) == 1 ? "page is" : "pages are"} in {folder}")
     }
     stack.clear(folder)
     if o.q == 0 and length(names) > 0 { cmd.line(f"{names[0]}{length(names) > 1 ? f" to {names[length(names) - 1]}" : ""}: {length(pages)} {length(pages) == 1 ? "page" : "pages"}") }

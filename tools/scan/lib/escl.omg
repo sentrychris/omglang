@@ -14,10 +14,16 @@
 #
 # An address is escl://HOST/eSCL for a scanner on the network. One on USB is
 # escl+usb://NAME/eSCL: the service of tools/print/usb looks after it like after a printer,
-# because it is nearly always one as well.
+# because it is nearly always one as well. With escls:// it speaks TLS, and some send
+# everybody there who comes without: trust.omg of tools/print knows their certificates.
+#
+# A scanner that wants a password gets it from st.logins, or from whoever st.asks asks. It is
+# never written down.
 
 import "../../print/lib/ipp.omg" as ipp
+import "../../print/lib/trust.omg" as trust
 import "../../unix/lib/cmd.omg" as cmd
+import "../../unix/lib/login.omg" as login
 import "../../unix/lib/web.omg" as web
 import "xml.omg" as xml
 import "std/list" as lists
@@ -40,7 +46,13 @@ alloc st := {
     quiet: 30_000,                      # until something comes, when it is asked about itself
     page: 180_000,                      # and while it scans: the lamp has to warm up, and 1200 dpi take long
     busy: 60_000,                       # how long to wait for others who scan, and for it to wake up
-    again: 1000                         # and how often to ask
+    again: 1000,                        # and how often to ask
+
+    safer: {},                          # addresses that led to TLS, and where
+    at: none,                           # who was asked last, as web.omg says it
+    open: false,                        # and whether others can hear the password that it wants
+    logins: {},                         # by "host:port": {user, password, challenge, count}
+    asks: none                          # proc(again, open), who knows it: [user, password] or none
 }
 alloc MOST_WORDS := 4 << 20             # bytes that it says about itself
 alloc MOST_PAGE := 1 << 30              # bytes of a page
@@ -68,8 +80,11 @@ alloc WORDS := {
     cancelled: "It was cancelled at the scanner.",
     failed: "The scanner gave up.",
     nothing: "The scanner sent no page.",
-    password: "The scanner wants a password, which this cannot give it.",
-    secure: "The scanner only speaks over TLS, with a certificate that nobody has signed.",
+    password: "The scanner wants a password.",
+    refused: "The scanner does not take this password.",
+    way: "The scanner wants a password in a way that is not known here.",
+    bare: "The scanner wants the password without TLS, which it had before. It is not sent.",
+    changed: "The scanner shows another certificate than before.",
     picture: "The scanner sent something that is no picture.",
     unplugged: "The scanner is not plugged in, or switched off.",
     other: "What answers there is no scanner.",
@@ -95,6 +110,8 @@ proc place(uri) {
     } else {
         raise(f"{uri} is no address of a scanner, those begin with {NETWORK}")
     }
+    # It would stand in the list of processes, and in scanners.toml.
+    if p.user != none { raise("no name and no password belong in the address of a scanner, it asks for them") }
     p.query := ""
     if p.path == "/" { p.path := "/eSCL" }
     if not str.ends_with(p.path, "/") { p.path := p.path + "/" }
@@ -111,8 +128,49 @@ proc socket(uri) {
 
 # One question. `path` begins with a / or is what comes behind the address of the scanner.
 proc ask(uri, method, path, body, quiet) {
-    alloc p := place(uri)
-    p.path := path[:1] == "/" ? path : p.path + path
+    alloc fresh := false                # does the login fit to what it has said just now?
+    loop true {
+        alloc p := place(has_key(st.safer, uri) ? st.safer[uri] : uri)
+        p.path := path[:1] == "/" ? path : p.path + path
+        alloc name := place_of(p)
+        alloc mine := has_key(st.logins, name) ? st.logins[name] : none
+        alloc a := send(p, uri, method, body, quiet, mine)
+        alloc where := a.header("location") ?? ""
+        if a.status in web.MOVED and p.scheme == "http" and str.starts_with(str.to_lower(where), "https:") {
+            drop(a)
+            st.safer[uri] := safer(uri, where)
+            continue
+        }
+        if a.status != 401 { return a }
+        alloc c := login.best(a)
+        drop(a)
+        if c == none { raise(WORDS.way) }
+        st.open := p.scheme == "http" and not on_usb(uri) and login.is_open(c)
+        if mine != none and not fresh {
+            # It may only want its newest word to be used.
+            fresh := true
+            mine.challenge := c
+            mine.count := 0
+            continue
+        }
+        if mine != none { dict_delete(st.logins, name) }
+        if st.asks == none { raise(mine == none ? WORDS.password : WORDS.refused) }
+        alloc who := st.asks(mine != none, st.open)
+        if who == none { raise(WORDS.password) }
+        st.logins[name] := {user: who[0], password: who[1], challenge: c, count: 0}
+        fresh := true
+    }
+}
+proc place_of(p) { return f"{web.plain_host(p)}:{p.port}" }
+
+# Where it can be reached with TLS, after it has said so.
+proc safer(uri, where) {
+    alloc [old, new] := [place(uri), web.address(where)]
+    # It is asked where it was all the time: the name that it has for itself may lead nowhere.
+    return f"{SECURE}{old.host}{new.port == 443 ? "" : f":{new.port}"}{old.path[:-1]}"
+}
+
+proc send(p, uri, method, body, quiet, mine) {
     alloc q := web.question(method, p)
     # a scanner is in the house, and no proxy leads there
     q.via := none
@@ -123,19 +181,17 @@ proc ask(uri, method, path, body, quiet) {
         q.size := length(body)
         append(q.headers, ["Content-Type", "text/xml"])
     }
+    if mine != none and mine.challenge != none {
+        # Somebody in between could say that there is no TLS any more.
+        if p.scheme == "http" and login.is_open(mine.challenge) and has_key(trust.hosts(), web.plain_host(p)) { raise(WORDS.bare) }
+        mine.count += 1
+        q.auth := login.answer(mine.challenge, mine.user, mine.password, method, p.path, mine.count, login.random_word())
+    }
     web.st.connect := st.connect
     web.st.quiet := quiet
-    alloc a := web.ask(q)
-    if a.status == 401 {
-        a.done()
-        raise(WORDS.password)
-    }
-    alloc where := a.header("location") ?? ""
-    if a.status in web.MOVED and str.starts_with(str.to_lower(where), "https:") {
-        a.done()
-        raise(WORDS.secure)
-    }
-    return a
+    st.at := p
+    trust.begin()
+    try { return web.ask(q) } except e { raise(trust.st.changed ? WORDS.changed : f"{e}") }
 }
 # All that it answers.
 proc body(a, most) {
@@ -162,7 +218,8 @@ proc drop(a) {
 
 # === what it can do =========================================================
 
-# {uri, name, id, version, sources}. Raises when nobody answers, or it is no scanner.
+# {uri, name, id, version, sources}. Raises when nobody answers, or it is no scanner. `uri` is
+# where it wants to be asked, which can be another address than the one that was given.
 proc look(uri) {
     alloc a := ask(uri, "GET", "ScannerCapabilities", none, st.quiet)
     if a.status != 200 {
@@ -172,7 +229,7 @@ proc look(uri) {
     alloc said := body(a, MOST_WORDS)
     alloc top := none
     try { top := xml.read(said) } except e { raise(WORDS.other) }
-    return read(uri, top)
+    return read(has_key(st.safer, uri) ? st.safer[uri] : uri, top)
 }
 
 proc read(uri, top) {
