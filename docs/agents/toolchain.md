@@ -395,6 +395,14 @@ re-entrant callback wrapper that invokes the VM interpreter on each
 native C call-in (supporting `qsort`, Win32 `WndProc`, `EnumWindows`,
 and C event hooks).
 
+The debugger works with it on systems where it cannot hold machine code
+(`tools/debugger/guest.omg`). `VM_LOOK` (256, so it is in no file) stands in
+`vm_code` where the debugger wants to be asked, with the instruction that
+belongs there inside it; `vm_watch` says who is asked. `vm_state` hands out
+the machine's own lists, `vm_run_for` is `run` for so many instructions, and
+`vm_at_error` hears of an error before anything is taken off the stacks.
+Nothing of that costs a program that is not debugged anything.
+
 ## The back ends
 
 All take parsed bytecode from `src/bytecode.omg` and share
