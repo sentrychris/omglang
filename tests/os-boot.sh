@@ -3757,7 +3757,7 @@ osb_hear() {
         osb_start "$name" "$OSB_W/spawn.img" -snapshot -M q35 "$@" -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
         osb_wait '^\[OMG-OS\] Console ready'
         if [ -n "$card" ]; then
-            timeout $((OSB_TIMEOUT * 3)) "$OSB_W/usb_card" "$OSB_W/$name.sock" 24000 "$card" > "$OSB_W/$name.card" 2>&1 &
+            timeout $((OSB_TIMEOUT * 3)) "${osb_card:-$OSB_W/usb_card}" "$OSB_W/$name.sock" 24000 "$card" > "$OSB_W/$name.card" 2>&1 &
             pid=$!
             osb_wait "Test $card .*, sound"
         fi
@@ -4256,15 +4256,15 @@ local -A cards=([ohci]="headset desk odd mono old" [uhci]="headset desk mono stu
 for kind in ohci uhci ehci; do
     (
         # shellcheck disable=SC2046,SC2086
-        osb_start "oldcards-$kind" "$OSB_W/oldsound-os.img" -snapshot -M q35 -audiodev none,id=snd0 ${!kind} \
-            -fw_cfg "name=opt/omgos/cmdline,string=console=serial" $(old_redir "oldcards-$kind")
+        osb_start "oldcards-$kind" "$OSB_W/oldsound-os.img" -snapshot "${osb_hda[@]}" ${!kind} \
+            -device hda-output,audiodev=snd0 -audiodev none,id=snd0 -fw_cfg "name=opt/omgos/cmdline,string=console=serial" $(old_redir "oldcards-$kind")
         osb_wait '^\[OMG-OS\] Console ready'
-        osb_type "uplug 0 24000"
+        osb_type "uplug 1 24000"
         osb_wait '^\[TERM\] uplug: ready'
         # shellcheck disable=SC2086
-        timeout $((OSB_TIMEOUT * 4)) "$OSB_W/old-usb_card" "$OSB_W/oldcards-$kind.sock" 24000 ${cards[$kind]} headset \
+        timeout $((OSB_TIMEOUT * 4)) "$OSB_W/old-usb_card" "$OSB_W/oldcards-$kind.sock" 24000 ${cards[$kind]} recorder \
             > "$OSB_W/oldcards-$kind.txt" 2>&1 &
-        osb_says "^headset: plugged in" "$OSB_W/oldcards-$kind.txt" "$([ $kind = ehci ] && echo 1 || echo 2)"
+        osb_says "^recorder: plugged in" "$OSB_W/oldcards-$kind.txt"
         kill $!
         osb_stop
     ) &
@@ -4277,6 +4277,7 @@ for kind in ohci uhci ehci; do
 done
 
 # Their microphones, where no sample may be missing.
+local osb_card="$OSB_W/old-usb_card"
 for kind in ohci uhci ehci; do
     cp tests/fixtures/os/uhear.expected "$OSB_W/oldhears-$kind.want"
     # shellcheck disable=SC2086
@@ -4288,10 +4289,9 @@ for kind in ohci uhci ehci; do
     assert_eq "a microphone on ${kind^^} is heard, every sample" "$(cat "$OSB_W/oldhears-$kind.want")" "$(cat "$OSB_W/oldhears-$kind.said")"
 done
 
-# A webcam at 480 Mbit/s, and one at 12.
+# A webcam at 480 Mbit/s with 8,000 packets a second, and one at 12.
 for kind in ehci ohci uhci; do
-    what=webcam
-    [ $kind = ehci ] || what=webcam:slow
+    what=webcam:$([ $kind = ehci ] && echo quick || echo slow)
     (
         # shellcheck disable=SC2046,SC2086
         osb_start "oldeye-$kind" "$OSB_W/oldsound-os.img" -snapshot -m 512M -M q35 ${!kind} \
@@ -4308,7 +4308,7 @@ for kind in ehci ohci uhci; do
 done
 wait
 for kind in ehci ohci uhci; do
-    assert_eq "the pictures of a webcam on ${kind^^}" "webcam$([ $kind = ehci ] || echo :slow): ok" "$(cat "$OSB_W/oldeye-$kind.said")"
+    assert_eq "the pictures of a webcam on ${kind^^}" "webcam:$([ $kind = ehci ] && echo quick || echo slow): ok" "$(cat "$OSB_W/oldeye-$kind.said")"
 done
 assert_eq "nothing else went wrong" "" "$(grep -h 'PANIC\|BUG' "$OSB_W"/old{dsp,cards,hears,eye}-*.log)"
 }
