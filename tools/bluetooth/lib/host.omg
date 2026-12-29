@@ -19,7 +19,11 @@
 #   paired(id, why, how)      getting to know it has ended, with why == "" when it went well
 #   keep(device)              to be remembered: what h.begin() gets. Also when something about it has changed
 #   changed(id, state)        {state, battery, why} of one that we know: "away", "joins", "here"
-#   acted(id, what)           somebody has pressed a key or moved a mouse: hid.omg
+#   acted(id, what)           somebody has pressed a key or moved a mouse: hid.omg. Also a button on headphones
+#   runs(id, yes)             whether time passes for headphones: h.play(id, sound) and lib/stream.omg
+#   late(id, ms)              how long it takes until one hears something with them
+#   loud(id, volume)          0 to 127, when somebody has turned the volume there. -1: that is only their own business.
+#                             h.loud(id, volume) sets it
 #   note(text)                for the log
 #
 # A device is {id, kind, name, what, ...}. `id` is its address and `kind` "classic", "public" or
@@ -41,6 +45,7 @@ import "std/dict" as dict
 import "std/list" as list
 import "../../wifi/lib/jobs.omg" as clock
 import "att.omg" as att
+import "buttons.omg" as buttons
 import "hci.omg" as hci
 import "input.omg" as input
 import "known.omg" as known_of
@@ -48,6 +53,8 @@ import "l2cap.omg" as l2cap
 import "sdp.omg" as sdp
 import "secrets.omg" as secrets
 import "smp.omg" as smp
+import "sound.omg" as sound
+import "stream.omg" as stream
 
 alloc LOOK_CLASSIC := 4                 # times 1.28 s, one after the other as long as somebody looks,
 alloc LOOK_LE := 4000                   # ms
@@ -66,6 +73,8 @@ alloc PAUSE := 250                      # ms until one that has said that it is 
 alloc PAUSE_MOST := 8000                # up to this,
 alloc PAUSE_LOST := 60000               # or this, when it did not know our key
 alloc SCANS := 2000                     # and until the adapter is asked to listen again when it did not want to
+alloc OFTEN := [0x60, 0x30]             # how often it listens for LE devices, in steps of 0.625 ms, and how long then,
+alloc SELDOM := [0x320, 0x18]           # and while something plays, which needs the radio
 alloc SHORTEST := 7                     # bytes in a key of classic Bluetooth, as the specification has it
 
 alloc ANYBODY := to_bytes([0x33, 0x8B, 0x9E])           # "whoever is there"
@@ -95,7 +104,7 @@ class Host {
         self.rests := false             # the computer sleeps
         self.looks := false             # somebody looks for devices
         self.phase := ""                # what the radio does for that: "classic", "le" or ""
-        self.scans := none              # none, "all" for everything that is near, "known" for those we know,
+        self.scans := none              # none, "all" for everything that is near, "known" or "seldom" for those we know,
         self.scans_again := none        # and what tries it again
         self.dialing := none            # the link that LE is connecting. There can be only one,
         self.paging := none             # and one for classic Bluetooth: many adapters refuse a second
@@ -283,7 +292,7 @@ class Host {
         if not self.works { return none }
         alloc want := none
         if self.dialing == none and self.phase == "le" { want := "all" }
-        elif self.dialing == none and self.phase == "" and not self.rests and self.le and self._missing() { want := "known" }
+        elif self.dialing == none and self.phase == "" and not self.rests and self.le and self._missing() { want := self._plays() ? "seldom" : "known" }
         if want == self.scans { return none }
         alloc before := self.scans
         self.scans := want
@@ -291,7 +300,7 @@ class Host {
         if want == none { return none }
         # In steps of 0.625 ms: how often it listens, and how long. Asking for the rest of what a device has
         # to say is for looking only, because each question costs the device something.
-        alloc how := want == "all" ? [1, 0x60, 0x50] : [0, 0x60, 0x30]
+        alloc how := want == "all" ? [1, 0x60, 0x50] : [0, *(want == "seldom" ? SELDOM : OFTEN)]
         self.hci.ask(hci.LE_SCAN_HOW, to_bytes([how[0]]) + bytes.u16_le(how[1]) + bytes.u16_le(how[2]) + to_bytes([0, 0]))
         return self.hci.ask(hci.LE_SCAN, to_bytes([1, 0]), proc(s, b) {
             if s == 0 or self.scans != want { return none }
@@ -302,6 +311,10 @@ class Host {
             self.scans_again := self.jobs.at(SCANS, proc() { return self._turn_radio() })
             return none
         })
+    }
+    proc _plays() {
+        for l in self.links { if l.plays { return true } }
+        return false
     }
     proc _missing() {
         for id, d in self.known { if d.kind != "classic" and not self.states[id].rests and self._link(id) == none { return true } }
@@ -366,7 +379,9 @@ class Host {
     proc _tell_near() {
         alloc now := clock.now()
         for id in dict_keys(self.near) { if now - self.near[id].at > FORGET { dict_delete(self.near, id) } }
-        alloc out := [{id: d.id, name: d.name, what: d.what, strength: d.strength, known: has_key(self.known, d.id)} for d in [self.near[id] for id in dict_keys(self.near)]]
+        # Many headphones are there twice, and with LE they do nothing that we know.
+        alloc heard := [d.name for id, d in self.near if d.kind == "classic" and d.what == "sound"]
+        alloc out := [{id: d.id, name: d.name, what: d.what, strength: d.strength, known: has_key(self.known, d.id)} for id, d in self.near if d.kind == "classic" or d.name == "" or not (d.name in heard)]
         return self.on.found(list.sort_by(out, proc(a, b) { return b.strength - a.strength }))
     }
     # `about` is what it has said about itself: read_about().
@@ -590,6 +605,11 @@ class Host {
         match code {
             case hci.E_LE { return self._le_event(b[0], b[1:]) }
             case hci.E_GONE { return b[0] == 0 ? self._gone(bytes.read_u16_le(b, 1), b[3]) : none }
+            case hci.E_NAPS {
+                alloc l := self._by_handle(bytes.read_u16_le(b, 1))
+                if l != none and b[0] == 0 { l.naps := b[3] != 0 }
+                return none
+            }
             case hci.E_ENCRYPTED {
                 alloc l := self._by_handle(bytes.read_u16_le(b, 1))
                 return l == none ? none : l.is_encrypted(b[0], b[3] != 0)
@@ -753,11 +773,11 @@ class Host {
     # Somebody with LE says that they are there.
     proc _heard(kind, random, address, more, strength) {
         alloc id := hci.address_of(address, 0)
-        if not (self.scans in ["known", "all"]) or self.dialing != none { return none }
+        if not (self.scans in ["known", "seldom", "all"]) or self.dialing != none { return none }
         alloc about := read_about(more, 0)
         # 0 and 1 can be called. Those that we know are not made to wait until nobody looks any more, but one that lets everybody
         # find it then is there for a person who wants to begin anew with it.
-        if kind <= 1 and id != self.wanted and (self.scans == "known" or not about.open) {
+        if kind <= 1 and id != self.wanted and (self.scans != "all" or not about.open) {
             alloc d := self._who(id, random, address)
             # It may have another address than the last time, and is called at this one.
             if d != none and d.id != self.wanted and self._is_missing(d.id) { return self._call({id: d.id, kind: random == 1 ? "random" : "public", called: id}, false) }
@@ -776,6 +796,17 @@ class Host {
             if d.kind != "classic" and dict.get(d, "irk", none) != none and secrets.is_from(secrets.turned(d.irk), turned) { return d }
         }
         return none
+    }
+
+    # --- headphones ---
+
+    proc play(id, b) {
+        alloc l := self._link(id)
+        return l == none or l.sound == none ? none : l.sound.play(b)
+    }
+    proc loud(id, volume) {
+        alloc l := self._link(id)
+        return l == none or l.sound == none ? none : l.sound.loud(volume)
     }
 
     # Caps Lock and Num Lock, for the lights of keyboards.
@@ -808,6 +839,9 @@ class Link {
         self.table := none              # LE
         self.smp := none
         self.input := none
+        self.sound := none
+        self.plays := false             # something, just now
+        self.naps := false              # it listens only now and then, which saves its battery
         self.proves := false
         self.encrypted := false
         self.settled := false
@@ -827,8 +861,8 @@ class Link {
         self.channels := l2cap.Channels(pipe, le, host.jobs)
         if not self.pairs { self.watch := host.jobs.at(SETTLES, proc() { return self.settled ? none : self.close("it does not answer") }) }
         if le { return self._begin_le() }
-        self.channels.serve(l2cap.SDP, sdp.server([]))
-        for psm in [input.PSM_CONTROL, input.PSM_MESSAGES] { self.channels.serve(psm, proc(ch) { return none }) }
+        self.channels.serve(l2cap.SDP, sdp.server(sound.records()))
+        for psm in [input.PSM_CONTROL, input.PSM_MESSAGES, stream.PSM, buttons.PSM] { self.channels.serve(psm, proc(ch) { return none }) }
         # Whoever calls has to show who they are, and mostly begins with that at once. Two that want
         # the same at the same time are in each other's way.
         self.channels.waits := proc() { return self._prove() }
@@ -871,6 +905,8 @@ class Link {
         self.over := true
         for job in [self.watch, self.later] { if job != none { self.host.jobs.off(job) } }
         if self.input != none { self.input.end() }
+        if self.sound != none { self.sound.end() }
+        self.plays := false
         if self.smp != none { self.smp.over(why) }
         if self.table != none { self.table.end() }
         if self.channels != none { self.channels.end(why) }
@@ -1008,7 +1044,9 @@ class Link {
         alloc near := dict.get(host.near, self.id, none)
         alloc shape := d == none ? none : dict.get(d, "shape", none)
         alloc what := d == none ? (near == none ? "other" : near.what) : d.what
-        if what in ["keyboard", "mouse", "other"] { self._input(shape) } else { self._ready(what, none) }
+        if what in ["keyboard", "mouse", "other"] { self._input(shape) } elif what == "sound" and self.kind == "classic" { self._sound(shape) } else {
+            return self._failed("this computer has no use for it", "useless")
+        }
         # Whoever has called may have been waiting for a channel since before we knew who that is. By now
         # somebody is there for it.
         return self.channels.settle(true)
@@ -1032,8 +1070,32 @@ class Link {
         # With what we know already it was ready before we had it.
         return shape != none and self.settled and self.kind != "classic" ? self._ready(self.input.reader.is_keyboard() ? "keyboard" : "mouse", shape) : none
     }
+    proc _sound(shape) {
+        alloc host := self.host
+        self.sound := sound.Sound(self.channels, shape, not self.incoming, {
+            ready: proc(shape) { return self._ready("sound", shape) },
+            runs: proc(yes) {
+                self._speaks(yes)
+                return self.over ? none : host.on.runs(self.id, yes)
+            },
+            late: proc(ms) { return self.over ? none : host.on.late(self.id, ms) },
+            volume: proc(v) { return self.over ? none : host.on.loud(self.id, v) },
+            pressed: proc(code, down) { return host.on.acted(self.id, {keys: [[code, down]], dx: 0, dy: 0, wheel: 0, side: 0, buttons: 0}) },
+            note: proc(text) { return host.on.note(text) },
+            failed: proc(why) { return self._failed(why, "useless") },
+        })
+        return none
+    }
+    # As long as something plays it must not nap, and nobody else gets much of the radio.
+    proc _speaks(yes) {
+        self.plays := yes
+        if self.over { return none }
+        self.host.hci.ask(hci.LINK_POLICY, bytes.u16_le(self.handle) + bytes.u16_le(yes ? 1 : 5))
+        if yes and self.naps { self.host.hci.ask(hci.WAKE, bytes.u16_le(self.handle)) }
+        return self.host._turn_radio()
+    }
     proc _ready(what, shape) {
-        if self.over or self.input == none and shape != none { return none }
+        if self.over or self.input == none and self.sound == none and shape != none { return none }
         alloc host := self.host
         if self.pairs {
             alloc near := dict.get(host.near, self.id, {name: ""})
