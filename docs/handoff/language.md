@@ -69,6 +69,12 @@ somebody has it; `shared_open` looks at its mode (`SHM_DEST`) and refuses. A nam
 ends, because the list that came back stays in a variable that nobody sees. In a proc
 they go with the proc. That is so with all lists that are taken apart like this.
 
+L50. A window that holds such bytes and knows itself is let go of when the runtime looks for circles, and
+it looks when enough bytes were asked for. Shared bytes come from the system, past the places that count
+(`rt_big_asked`, `omg_block`), so their makers count them: `rt_bytes_at` and the drop in `core.omg`,
+`omg_bytes_shared`, `omg_segment` and `omg_unshare` in `omg_rt.h`. Memory that comes into the runtime by
+another way needs the same.
+
 L48. `process_confine()` ([ADR 45](../adr/0045-a-program-gives-up-its-rights.md)). `random_bytes`
 through C opened `/dev/urandom` each time, which fails then: it asks `getrandom` now. qemu-aarch64
 has no seccomp, so the filter for ARM is tried on GitHub's ARM machines only.
