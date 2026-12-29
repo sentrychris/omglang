@@ -7,8 +7,8 @@
 #   files.sh <directory> [times]
 #
 # In the directory are the programs files, few (the same with hashes that are often equal
-# and few entries in a block of the tree), tree and rules
-# (tests/fixtures/os/omgfs-rules.omg). With `times` there are that many times as many runs:
+# and few entries in a block of the tree), tree, rules and rescue
+# (tests/fixtures/os/omgfs-rules.omg and omgfs-rescue.omg). With `times` there are that many times as many runs:
 # 10 takes some minutes, and is for whoever has changed the filesystem.
 #
 # Prints "ok <what>" for each part, or what was wrong.
@@ -133,8 +133,23 @@ each_other() {
     done_with "both read the same" "$bad"
 }
 
+repaired() {
+    local bad=0 image images=0
+    ./rescue 1 "$((TIMES * 60))" repaired > rescue.txt 2>&1 || bad=1
+    grep -q "^omgfs-rescue ok" rescue.txt || { echo "omgfs-rescue: $(tail -n 8 rescue.txt)"; bad=1; }
+    done_with "repaired disks" "$bad"
+    bad=0
+    for image in repaired*.img; do
+        [ -e "$image" ] || continue
+        images=$((images + 1))
+        same "$image" || bad=1
+    done
+    [ "$images" -gt 20 ] || { echo "only $images repaired disks"; bad=1; }
+    done_with "both read the same on repaired disks" "$bad"
+}
+
 (random; bounds; others; each_other) > one.txt 2>&1 &
-cuts > two.txt 2>&1 &
+(cuts; repaired) > two.txt 2>&1 &
 special > three.txt 2>&1 &
 faults > four.txt 2>&1
 wait
