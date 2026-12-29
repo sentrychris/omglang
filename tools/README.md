@@ -30,6 +30,8 @@ tools/
 ├── apps/        desktop applications: a text editor, a terminal, a system monitor, a log viewer, what takes room on a disk, a picture viewer, a calculator, installing programs
 ├── backup/      omg-backup: older versions of files on a USB stick
 ├── print/       printing: lp and its friends, a window that shows the pages, a queue
+├── mail/        a mail program with a window, and the command mail
+├── keys/        omg-keys: passwords that programs keep, encrypted
 ├── folders/     folders of other computers (SFTP, SMB) as if they were on this one
 ├── shell/       a command shell: pipes, jobs, history, completion
 ├── gb/          OMG Boy: Game Boy (DMG), Game Boy Color (GBC), and Game Boy Advance (GBA) emulator
@@ -118,6 +120,8 @@ Larger, demo-quality programs that compose the smaller tools.
 | `draw/canvas.omg` | The drawing library, for any program with a window: text in TrueType fonts with kerning, shapes with smooth edges, shadows, pointers, PNG, JPEG, GIF and WebP pictures. Comes with free fonts, so that a window has the same pixels on every machine. See [`draw/README.md`](draw/README.md). |
 | `desktop/sound/soundd.omg` | A sound server for OMG OS that also runs on Linux: plays several programs at once, each with a volume, by answering the PulseAudio commands that the `audio_` builtins send. `desktop/sound/volume.omg` lists what is playing and sets volumes. See [`desktop/sound/README.md`](desktop/sound/README.md). |
 | `names/namesd.omg` | Finds the addresses behind names for all programs on OMG OS: asks name servers and remembers what they say, and finds the computers on the same network under names such as `laptop.local`, as they find this one (multicast DNS). `namesd status`, `namesd find NAME`, `namesd list`. See [`names/README.md`](names/README.md). |
+| `mail/mail.omg` | A mail program (IMAP, SMTP): a window with folders, a list and the mail, windows to write in, invitations, and under the name `mail` a command for scripts. Mails lie on this computer and can be read and written without a network. Designed mails are drawn by a process without rights that gets nothing from outside. See [`mail/README.md`](mail/README.md). |
+| `keys/keys.omg` | `omg-keys` keeps passwords for programs, encrypted with the password that somebody logs in with. See [`keys/README.md`](keys/README.md). |
 | `print/print.omg` | Printing on network and USB printers without drivers (IPP): a window with the pages as they will be, and under other names the commands `lp`, `lpstat`, `cancel` and `printers`. Draws texts, pictures and PDF files itself, writes PDF, and has a queue that waits for printers that are away. See [`print/README.md`](print/README.md). |
 | `scan/scan.omg` | Scanning with network and USB scanners without drivers (eSCL): a window with the pages before they are saved, and under other names the commands `scan` and `scanners`. Writes PDF, JPEG and PNG. See [`scan/README.md`](scan/README.md). |
 | `folders/folder.omg` | Folders of other computers: `omg-folder open smb://nas/photos` or `sftp://ada@nas/srv/music`, and every program can use them below `/net`. SMB 2 and 3 for Windows, Samba and boxes with disks, SFTP for computers with SSH; `--window` finds the ones on the network. Runs on Linux and OMG OS. See [`folders/README.md`](folders/README.md). |
