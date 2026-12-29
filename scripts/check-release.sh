@@ -121,6 +121,31 @@ if out=$(omg-pkg new greeter 2>&1 && omg-pkg new --program party 2>&1 && cd part
 else
     bad "omg-pkg makes packages, and uses them" "$out"
 fi
+# The language server answers an editor, and knows the standard library beside it.
+cat > ask.omg <<'OMG'
+;;;omg
+import "std/json" as json
+import "std/process" as process
+proc message(m: Dict): String {
+    alloc text := json.stringify({jsonrpc: "2.0", **m})
+    return f"Content-Length: {length(to_bytes(text))}\r\n\r\n{text}"
+}
+alloc doc := {uri: "file:///nowhere/a.omg", languageId: "omg", version: 1, text: ";;;omg\nimport \"std/list\" as list\nemit list.reverse([1, 2])\n"}
+alloc said := process.run(args[1:], {timeout_ms: 60000, input: message({id: 1, method: "initialize", params: {rootUri: none, capabilities: {}}}) +
+    message({method: "initialized", params: {}}) + message({method: "textDocument/didOpen", params: {textDocument: doc}}) +
+    message({id: 2, method: "textDocument/hover", params: {textDocument: doc, position: {line: 2, character: 12}}}) +
+    message({id: 3, method: "shutdown"}) + message({method: "exit"})})
+emit f"{said.code} {str_find(said.stdout, "proc reverse(") > 0}"
+OMG
+same "omg-lsp tells an editor what a name is" "0 true" "$(omg ask.omg omg-lsp 2>&1 | tr -d '\r')"
+if [ "$KIND" = linux-x64 ]; then
+    printf ';;;omg\nproc twice(amount) {\n    return amount * 2\n}\nemit twice(21)\n' > steps.omg
+    out=$(omg-debug --go -b twice -c amount -c go steps.omg 2>&1 </dev/null)
+    case "$out" in
+        *"does not let this user"*) echo "  (omg-debug: no program may hold another one here)" ;;
+        *) same "omg-debug stops in a proc and shows a variable" "yes" "$(case "$out" in *21*42*) echo yes ;; *) echo "$out" ;; esac)" ;;
+    esac
+fi
 if omg examples/hello_world.omg >example.log 2>&1; then ok "examples/hello_world.omg runs"; else bad "examples/hello_world.omg runs" "$(cat example.log)"; fi
 
 # The rest is the same on every system, so it is enough where the tools

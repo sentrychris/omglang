@@ -1,7 +1,7 @@
 #!/bin/bash
 # Make the files of a release in dist/, from the last commit:
 #
-#   omg-VERSION-linux-x64.tar.gz      omg and omg-pkg for Linux on x86-64
+#   omg-VERSION-linux-x64.tar.gz      omg, omg-pkg, omg-lsp and omg-debug for Linux
 #   omg-VERSION-linux-arm64.tar.gz    omg for Linux on 64-bit ARM
 #   omg-VERSION-macos-arm64.tar.gz    omg for macOS on Apple's processors
 #   omg-VERSION-windows-x64.zip       omg.exe for Windows on x86-64
@@ -83,18 +83,32 @@ bin/omg --build src/omg.omg "$WORK/omg-arm64" --target linux-arm64
 # Its name is part of its signature.
 mkdir "$WORK/macos"
 bin/omg --build src/omg.omg "$WORK/macos/omg" --target macos-arm64
-echo "== omg-pkg"
-mkdir "$WORK/pkg"
-for system in linux-x64 linux-arm64 macos-arm64 windows-x64; do
-    mkdir "$WORK/pkg/$system"
-    case "$system" in windows-*) name=omg-pkg.exe ;; *) name=omg-pkg ;; esac
-    bin/omg --build tools/pkg/pkg.omg "$WORK/pkg/$system/$name" --target "$system"
-done
-# Where omg itself is made from C, omg-pkg is bytecode, which any omg runs.
-mkdir "$WORK/pkg/c"
-bin/omg --compile tools/pkg/pkg.omg "$WORK/pkg/c/omg-pkg.omgb"
-printf '#!/bin/sh\nhere=$(dirname "$0")\nexec "$here/omg" "$here/omg-pkg.omgb" "$@"\n' > "$WORK/pkg/c/omg-pkg"
-chmod +x "$WORK/pkg/c/omg-pkg"
+echo "== The programs beside omg"
+for system in linux-x64 linux-arm64 macos-arm64 windows-x64 c; do mkdir -p "$WORK/beside/$system"; done
+# beside NAME SOURCE [SYSTEM...]: a program that lies beside omg, for all systems or for these.
+beside() {
+    local name="$1" source="$2" system exe
+    shift 2
+    [ $# -gt 0 ] || set -- linux-x64 linux-arm64 macos-arm64 windows-x64 c
+    for system in "$@"; do
+        exe=
+        case "$system" in
+            # Where omg itself is made from C, this is bytecode, which any omg runs.
+            c)
+                bin/omg --compile "$source" "$WORK/beside/c/$name.omgb"
+                printf '#!/bin/sh\nhere=$(dirname "$0")\nexec "$here/omg" "$here/%s.omgb" "$@"\n' "$name" > "$WORK/beside/c/$name"
+                chmod +x "$WORK/beside/c/$name"
+                continue ;;
+            windows-*) exe=.exe ;;
+        esac
+        bin/omg --build "$source" "$WORK/beside/$system/$name$exe" --target "$system"
+    done
+}
+beside omg-pkg tools/pkg/pkg.omg
+beside omg-lsp tools/lsp/lsp.omg
+# The debugger, and what holds the program for it, where both work.
+beside omg-debug tools/debugger/debug.omg linux-x64
+bin/omg --build --raw tools/debugger/raw/trace.omg "$WORK/beside/linux-x64/omg-trace"
 
 # What every archive of omg holds beside omg itself: it reads these from
 # the folder it is in.
@@ -103,7 +117,7 @@ folder() {
     local dir="$WORK/omg-$VERSION-$1"
     mkdir -p "$dir/bin"
     cp -R bin/std bin/x64 bin/omg_rt.h bin/raw_rt.h bin/omg_rt.js "$dir/bin/"
-    cp "$WORK/pkg/$1/"* tools/pkg/packages.toml "$dir/bin/"
+    cp "$WORK/beside/$1/"* tools/pkg/packages.toml "$dir/bin/"
     cp -R examples "$dir/"
     cp LICENSE CHANGELOG.md "$dir/"
     echo "$dir"
@@ -111,12 +125,15 @@ folder() {
 
 # readme DIR HOW-TO-START: the README of an archive.
 readme() {
+    local debugger=
+    [ ! -e "$1/bin/omg-debug" ] || debugger=" \`omg-debug\` goes through a program line by line."
     cat > "$1/README.md" <<EOF_README
 # OMG $VERSION
 
 OMG is a small programming language. This folder has \`omg\`, which runs
-programs, builds them into executables and is the whole toolchain, and
-\`omg-pkg\`, which gets packages that others have written.
+programs, builds them into executables and is the whole toolchain,
+\`omg-pkg\`, which gets packages that others have written, and \`omg-lsp\`,
+the language server for your editor.$debugger
 
 $2
 
@@ -129,9 +146,11 @@ omg --build examples/hello_world.omg hello   # make it an executable
 omg                                     # try things out line by line
 omg --help
 omg-pkg --help                          # packages for your projects
+omg-lsp --help                          # what your editor starts
 \`\`\`
 
 - The manual: <$WEB/tree/v$VERSION/docs>
+- What to write into the settings of an editor: <$WEB/blob/v$VERSION/tools/lsp/README.md#editors>
 - What is new: [CHANGELOG.md](CHANGELOG.md)
 - The source, and where to report a problem: <$WEB>
 EOF_README
@@ -177,7 +196,7 @@ macOS does not start programs that a browser has downloaded unless Apple knows
 who made them. This tells it that you want this one:
 
 \`\`\`sh
-xattr -d com.apple.quarantine bin/omg bin/omg-pkg
+xattr -d com.apple.quarantine bin/omg bin/omg-pkg bin/omg-lsp
 \`\`\`"
 
 echo "== Windows x86-64"
