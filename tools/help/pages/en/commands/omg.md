@@ -10,7 +10,8 @@ Without anything it reads what you type and says what comes out: a good
 place to try something.
 
 - `--build IN OUT`: a program for this machine; `--target windows-x64` one for
-  Windows, `--debug` one that debuggers can look into
+  Windows, `--debug` one that debuggers can look into, and `--steps` one in
+  which they see every variable at every line
 - `-e CODE`: runs what stands here
 - `--check FILE`: looks for mistakes, and does not run it
 - `--fmt FILE`: puts a source in order; `--check` before the name only looks
