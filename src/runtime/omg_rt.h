@@ -2421,6 +2421,21 @@ static int omg_room(int64_t n) {
     return n < 0 ? 0 : (int)n;
 }
 
+/* A program asks for n items of `size` bytes each at once. The number may have come
+ * from anywhere, so what cannot be had is an error, not the end of the program. Large
+ * blocks are asked for and given back, which takes a thousandth of the time it takes to
+ * fill them. */
+static void omg_no_room(const char *what, int64_t n) {
+    omg_panicf("SystemError.Limit", "%s(): there is no memory for %lld items", what, (long long)n);
+}
+static void omg_ask_room(const char *what, int64_t n, size_t size) {
+    if (n > INT32_MAX || (uint64_t)n > SIZE_MAX / size) omg_no_room(what, n);
+    if ((size_t)n * size < 16777216) return;
+    void *volatile p = malloc((size_t)n * size);        /* volatile: or no compiler would ask */
+    if (!p) omg_no_room(what, n);
+    free(p);
+}
+
 /* Twice as much, or as much as there can be. */
 static int omg_room_more(int cap, int least) {
     if (cap == INT32_MAX) omg_room((int64_t)cap + 1);
@@ -2490,7 +2505,8 @@ static Value omg_list_repeat(Value item, Value count) {
                    "list_repeat() count must be non-negative, got %lld",
                    (long long)count.v.i);
     }
-    int n = omg_room(count.v.i);
+    omg_ask_room("list_repeat", count.v.i, sizeof(Value));
+    int n = (int)count.v.i;
     Value v;
     v.tag = OMG_LIST;
     v.v.l = omg_list_alloc(n);
@@ -2696,19 +2712,19 @@ static int omg_bytes_len(OmgBytes *b) { return b ? b->len : 0; }
 /* Bytes that copies of the program have together (bytes_shared) have the
  * number of bytes of their pages, less than 0, as `cap`. They cannot move, or
  * the others would not see them any more, so there can never be more or fewer
- * of them. */
+ * of them. NULL: there is not so much memory. */
 static OmgBytes *omg_bytes_shared(int len) {
-    OmgBytes *b = omg_bytes_alloc(0);
     int size = len > INT32_MAX - 4095 ? INT32_MAX : (len + 4095) & -4096;
     if (size == 0) size = 4096;
 #ifdef _WIN32
-    b->data = (unsigned char *)calloc((size_t)size, 1);   /* there are no copies here */
-    if (!b->data) { fprintf(stderr, "out of memory\n"); exit(1); }
+    void *p = calloc((size_t)size, 1);   /* there are no copies here */
+    if (!p) return NULL;
 #else
     void *p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED | OMG_MAP_ANON, -1, 0);
-    if (p == MAP_FAILED) { fprintf(stderr, "out of memory\n"); exit(1); }
-    b->data = (unsigned char *)p;
+    if (p == MAP_FAILED) return NULL;
 #endif
+    OmgBytes *b = omg_bytes_alloc(0);
+    b->data = (unsigned char *)p;
     b->len = len;
     b->cap = -size;
     omg_block(0, (size_t)size);
@@ -2873,6 +2889,7 @@ static Value omg_builtin_bytes_repeat(Value item, Value count) {
                    (long long)count.v.i);
     }
     unsigned char c = omg_byte_check(item);
+    omg_ask_room("bytes_repeat", count.v.i, 1);
     Value v;
     v.tag = OMG_BYTES;
     v.v.y = omg_bytes_alloc(count.v.i);
@@ -2892,10 +2909,11 @@ static Value omg_builtin_bytes_shared(Value count) {
                    "bytes_shared() count must be non-negative, got %lld",
                    (long long)count.v.i);
     }
-    if (count.v.i > INT32_MAX) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (count.v.i > INT32_MAX) omg_no_room("bytes_shared", count.v.i);
     Value v;
     v.tag = OMG_BYTES;
     v.v.y = omg_bytes_shared((int)count.v.i);
+    if (!v.v.y) omg_no_room("bytes_shared", count.v.i);
     return v;
 }
 
