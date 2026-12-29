@@ -791,6 +791,16 @@ $(br_page --page-only --size 2176x1436 --zoom 2 tests/browser/pages/js/events.ht
         "$(tr -d '\r' < tests/browser/want/js-matches.txt)" "$(br_page tests/browser/pages/js/matches.html)"
     assert_eq "capitals of single languages, names of languages, normal forms, which name comes first, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-letters.txt)" "$(br_page tests/browser/pages/js/letters.html)"
+    assert_eq "scripts ask what is in the name of a language and what is usual there, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-intl-locale.txt)" "$(br_page tests/browser/pages/js/intl-locale.html)"
+    assert_eq "scripts sort texts in the order of a language, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-intl-collate.txt)" "$(br_page tests/browser/pages/js/intl-collate.html)"
+    assert_eq "scripts cut texts into characters, words and sentences, also Thai and Japanese, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-intl-segment.txt)" "$(br_page tests/browser/pages/js/intl-segment.html)"
+    assert_eq "scripts write durations in 57 languages, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-intl-duration.txt)" "$(br_page tests/browser/pages/js/intl-duration.html)"
+    assert_eq "scripts write numbers, prices, lists and names in many languages, and find the form of a word, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-intl-numbers.txt)" "$(br_page tests/browser/pages/js/intl-numbers.html)"
     assert_eq "innerText of 157 small pages and 795 made up at random, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-inner.txt)" "$(br_page tests/browser/pages/js/inner.html)"
     assert_eq "URL, links and location, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-addresses.txt)" \

@@ -1236,10 +1236,25 @@ Capital and small letters are right for all alphabets, with the rules of
 Greek (whose capitals lose their accents), Turkish, Azerbaijani and
 Lithuanian when a script asks `toLocaleUpperCase("el")` or an element says
 `lang="el"`; `text-transform: capitalize` knows the Dutch `ij` too.
-`localeCompare()` puts texts in the order that Unicode and CLDR give for all
-languages together: `a`, `A`, `á`, `b`, digits before letters, Latin letters
-before Greek ones. What one language does otherwise, such as the Swedish `å`
-after `z`, it does not know.
+
+With `Intl` a script writes numbers, prices, units, lists, "in 3 days", durations and
+the names of countries as a language does, in 441 languages and countries: `NumberFormat`,
+`ListFormat`, `RelativeTimeFormat`, `DurationFormat`, `DisplayNames`, and `PluralRules` for the
+form of a word that goes with a number (219 languages). `Locale` takes the name of a
+language apart, and `toLocaleString()` of numbers and lists goes the same way.
+`DateTimeFormat` is [not there](#what-is-not-there).
+
+`Collator` and `localeCompare()` put texts in the order of a language: in Swedish `å` comes
+after `z`, in German `ä` stands with `a`, or with `ae` as in a phone book, and Chinese
+characters go by their sound or their strokes. 5,000 names are sorted in 50 to 200
+thousandths of a second. `Segmenter` cuts a text into characters as a reader sees them, words and
+sentences, by the rules of Unicode 17. Thai, Lao, Khmer, Burmese, Chinese and Japanese are
+written without blanks; there words are found with the lists of Chromium.
+
+The data come from Unicode's CLDR and take 1.9 MB of the program, packed, and 1 MB of the fonts
+beside it. A language is unpacked when a script first asks for it.
+[`tools/browser/intl/`](../tools/browser/intl/README.md) says which file does what, how the data are
+made, and what is different from Chromium.
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
@@ -1247,11 +1262,13 @@ after `z`, it does not know.
 | `compile.omg` | 2,890 | From the tree to code for the stack machine. |
 | `core.omg` | 6,520 | Values, objects, the loop that runs the code, the collector. |
 | `lib_base.omg` | 1,830 | `Object`, `Function`, `Symbol`, the errors, `JSON`, `Reflect`, `Proxy`. |
-| `lib_array.omg`, `lib_string.omg` | 3,110 | `Array`; `String`, `Number`, `Math`. |
+| `lib_array.omg`, `lib_string.omg` | 2,980 | `Array`; `String`, `Number`, `Math`. |
 | `pattern.omg` | 1,020 | Reading a regular expression, and what is wrong with it. |
 | `matcher.omg` | 1,110 | The program for one, and the machine that runs it. |
 | `lib_regexp.omg` | 790 | `RegExp`, and what `match`, `replace` and `split` do with one. |
-| `collate.omg` | 210 | Which of two names comes first: `localeCompare()`. |
+| `lib_intl.omg` | 770 | `Intl`: `NumberFormat`, `PluralRules`, `ListFormat`, `RelativeTimeFormat`, `DisplayNames`. What languages do is in [`../intl/`](../tools/browser/intl/README.md). |
+| `lib_locale.omg`, `lib_collate.omg`, `lib_segment.omg`, `lib_duration.omg` | 850 | `Intl.Locale`; `Intl.Collator` and `localeCompare()`; `Intl.Segmenter`; `Intl.DurationFormat`. |
+| `lib_local.omg` | 100 | `toLocaleString()` of numbers and lists. |
 | `lib_coll.omg`, `lib_typed.omg` | 1,970 | `Map`, `Set` and the weak ones, `Date`; `ArrayBuffer`, typed arrays, `DataView`, `TextEncoder`. |
 | `lib_iter.omg` | 320 | What every iterator can do: `map`, `filter`, `take` and so on. |
 | `lib_new.omg` | 560 | What came since 2023, such as `toSorted()`, `Object.groupBy()` and sets that are compared, and what is there for old pages. |
@@ -1794,8 +1811,14 @@ Regular expressions were compared with Chromium too: the characters of all
 questions about the methods, and 170,000 patterns made up at random, each
 tried on texts made up at random. No difference was left but for the limits
 above. The same holds for the capitals and small letters of every character,
-8,000 random texts in Greek, Turkish and Lithuanian, and 20,000 random pairs
-for `localeCompare()`.
+and 8,000 random texts in Greek, Turkish and Lithuanian.
+
+`Intl` was compared with Chromium in all of its languages. 48,966 characters come in the same
+order in each of 88 ways to sort, 16,000 random texts and 52,000 lines of Thai, Chinese and the like are
+cut at the same places but for one, and of 30,000 random numbers 49 end in another digit: they have 16
+digits or more, and Chromium rounds them with floating-point numbers. In some languages, such as Kazakh
+and Uzbek, Chromium has no words for units or lists and writes English; this browser has
+them. The [whole list](../tools/browser/intl/README.md#compared-with-chromium) is with the files.
 
 Shadow trees were compared on 600 pages made up at random, with trees in
 trees, slots in slots, styles from inside and outside, and changes by a script
@@ -1835,8 +1858,8 @@ Chromium's answer beside them.
 
 ## What is not there
 
-- **In JavaScript**: no `BigInt`, no `Intl`, no resizable or shared
-  `ArrayBuffer`. An array has no holes, a string counts characters and not UTF-16
+- **In JavaScript**: no `BigInt`, no `Intl.DateTimeFormat`, no resizable or shared
+  `ArrayBuffer`. `toLocaleString()` of a date takes no notice of the language. An array has no holes, a string counts characters and not UTF-16
   units (so `.` in a regular expression without the flag `u` is a whole emoji),
   and dates are in UTC. A proxy of a function traps calls and
   `new` only. `eval` runs its text at the top level and does not see

@@ -20,6 +20,12 @@ which say where a line may end ([`words.omg`](../words.omg)). They come from
 [ICU](https://icu.unicode.org) 79.1, the library of Unicode
 ([`words-LICENSE.txt`](words-LICENSE.txt)).
 
+`words-web.data` is for scripts in the web browser, which may ask where words end
+(`Intl.Segmenter`): 316,000 words of Chinese and Japanese with how rare they are, and
+the shorter lists of Lao and Khmer that Chromium has. It is made from the copy of ICU in
+Chromium by [`mksegments.js`](../../../tests/browser/mksegments.js)
+([`words-web-LICENSE.txt`](words-web-LICENSE.txt)). Without the file such text stays in one piece there.
+
 A Han character looks a little different in China, Taiwan, Japan and
 Korea: this font has the forms of China for all of them.
 

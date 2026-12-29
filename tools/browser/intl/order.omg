@@ -1,0 +1,609 @@
+;;;omg
+
+# tools/browser/intl/order.omg
+#
+# Which of two texts comes first for a person: what `Intl.Collator` and localeCompare() ask, by the
+# "Unicode Collation Algorithm" (UTS 10) with the order and the rules of languages from Unicode's
+# Common Locale Data Repository, as ICU and with it Chromium have them.
+#
+#     alloc way := order.way("sv", "standard", {})
+#     order.compare(way, "zebra", "ärta")      # -1: in Swedish, ä comes after z
+#
+# Every text becomes a row of elements, mostly one for each character. An element is a number with
+# three weights: the letter (p), its marks (s), its case and form (t). Texts are compared by the
+# first of all elements, then by the second, then by the third: "a" < "A" < "á" < "b". Elements for
+# marks have no p, and 0 does not count at all.
+#
+# order_data.omg has the elements, which tests/browser/mkcollate.js wrote: one table for all
+# languages, and what single ones have otherwise. A table is unpacked when a text needs it. Texts of
+# ASCII, which are most, are compared without making elements.
+
+import "../../../std/bytes.omg" as std_bytes
+import "../../lib/brotli.omg" as brotli
+import "../classes.omg" as classes
+import "../letters.omg" as letters
+import "../util.omg" as u
+import "./order_data.omg" as data
+
+# An element: p << 26 | s << 10 | t << 2 | case, which is 0 for small, 1 for mixed and 2 for capital.
+alloc USUAL := data.COMMON << 10 | data.COMMON_THIRD << 2
+
+# --- the tables -------------------------------------------------------------------------------------
+
+# A table is a list with 256 entries for each 256 characters, or none. An entry is
+#
+#     none         a Han character or one that is not assigned, by its number
+#     an Int       one element
+#     a list       several
+#     a dict       {rows: [[what stands before, what behind, elements], ...]}: it depends on the characters
+#                  around it, the longest first. The last is the one for the character alone.
+alloc PAGES := 0x300           # characters above U+2FFFF are Han, not assigned, or do not count
+
+alloc ROOT := list_repeat(none, PAGES)
+alloc LOADED := [false, false, false, false]
+
+# What is being unpacked, and how far. A number has seven bits at a time, the lowest first.
+alloc bytes: Bytes := bytes_repeat(0, 0)
+alloc at := 0
+alloc letter := 0              # the p of the element before
+
+proc number() {
+    alloc v := bytes[at]
+    at += 1
+    if v < 128 {
+        return v
+    }
+    v := v & 127
+    alloc by := 7
+    loop bytes[at] > 127 {
+        v := v | (bytes[at] & 127) << by
+        by += 7
+        at += 1
+    }
+    at += 1
+    return v | bytes[at - 1] << by
+}
+
+# One that may be below zero is doubled, and odd when it is.
+proc step() {
+    alloc v := number()
+    return (v & 1) == 1 ? -1 - (v >> 1) : v >> 1
+}
+
+proc element() {
+    alloc third := number()
+    if (third & 1) == 0 {
+        return number() << 10 | third >> 1
+    }
+    letter += step()
+    return letter << 26 | number() << 10 | third >> 1
+}
+
+proc elements(count) { return count == 1 ? element() : count == 0 ? 0 : [element() for i in 0..count] }
+
+# Puts what a table has into `pages`. False when there is no such table.
+proc unpack(name, pages) {
+    alloc packed := data.table(name)
+    if packed == none {
+        return false
+    }
+    bytes := brotli.unpack(std_bytes.base64_decode(packed[1]), packed[0])
+    at := 0
+    letter := 0
+    alloc end := length(bytes)
+    alloc c := -1
+    loop at < end {
+        c += 1 + step()
+        alloc kind := number()
+        alloc entry := none
+        if (kind & 3) == 0 {
+            entry := elements(kind >> 2)
+        } else {
+            alloc rows := []
+            for i in 0..number() {
+                alloc front := [number() for k in 0..number()]
+                alloc behind := [number() for k in 0..number()]
+                append(rows, [front, behind, elements(number())])
+            }
+            entry := {rows: rows}
+        }
+        if c >> 8 < PAGES {
+            if pages[c >> 8] == none {
+                pages[c >> 8] := list_repeat(none, 256)
+            }
+            pages[c >> 8][c & 255] := entry
+        }
+    }
+    bytes := bytes_repeat(0, 0)
+    return true
+}
+
+# 256 characters as all languages begin with them.
+proc root_page(n) {
+    alloc piece := n < 6 ? 0 : n < 0x30 ? 1 : n < 0x100 ? 2 : 3
+    if not LOADED[piece] {
+        LOADED[piece] := true
+        unpack(f"{piece}", ROOT)
+    }
+    return ROOT[n]
+}
+
+# --- the order of a language ------------------------------------------------------------------------
+
+alloc ORDERS := {}             # {"sv/standard": what order_of() made}
+alloc NOTHING := list_repeat(none, 256)
+
+# {pages: its table, own: only what it has otherwise, moved: where its scripts stand, han: what is added to
+# Han characters for that, backwards, first, skip: what its rules say}
+proc order_of(name) {
+    if has_key(ORDERS, name) {
+        return ORDERS[name]
+    }
+    alloc says := has_key(data.SAYS, name) ? data.SAYS[name] : {}
+    alloc own := list_repeat(none, PAGES)
+    unpack(name, own)
+    alloc order := {pages: list_repeat(none, PAGES), own: own, moved: has_key(says, "moved") ? says.moved : [], han: 0,
+        backwards: has_key(says, "backwards"), first: has_key(says, "first") ? says.first : "false", skip: has_key(says, "skip")}
+    order.han := (moved_to(order, data.FIRST_HAN << 26) >> 26) - data.FIRST_HAN
+    ORDERS[name] := order
+    return order
+}
+
+# An element where the order of scripts puts it.
+proc moved_to(order, e) {
+    alloc p := e >> 26
+    if p > 0 {
+        for row in order.moved {
+            if p < row[0] {
+                return e + (row[1] << 26)
+            }
+        }
+    }
+    return e
+}
+
+proc entry_moved(order, entry) {
+    alloc kind := type_of(entry)
+    if kind == 2 {
+        return moved_to(order, entry)
+    }
+    if kind == 5 {
+        return [moved_to(order, e) for e in entry]
+    }
+    return kind == 6 ? {rows: [[row[0], row[1], entry_moved(order, row[2])] for row in entry.rows]} : none
+}
+
+# 256 characters as a language has them, made when the first of them is asked for.
+proc page(order, n) {
+    if n >= PAGES {
+        return NOTHING
+    }
+    if order.pages[n] == none {
+        alloc all := root_page(n) ?? NOTHING
+        alloc own := order.own[n]
+        if own != none {
+            all := [e ?? all[i] for i, e in own]
+        }
+        order.pages[n] := length(order.moved) == 0 ? all : [entry_moved(order, e) for e in all]
+    }
+    return order.pages[n]
+}
+
+# --- from a text to elements --------------------------------------------------------------------------
+
+# The value of a digit of any script, -1 for all else. The digits of each script stand
+# in a row that begins with its zero.
+proc digit(c) {
+    if c < 0x660 {
+        return c >= 48 and c <= 57 ? c - 48 : -1
+    }
+    alloc all := classes.of_kind("Nd")
+    alloc [low, high] := [0, length(all) >> 1]
+    loop low < high {
+        alloc middle := (low + high) >> 1
+        if c < all[2 * middle] {
+            high := middle
+        } elif c > all[2 * middle + 1] {
+            low := middle + 1
+        } else {
+            return (c - all[2 * middle]) % 10
+        }
+    }
+    return -1
+}
+
+# A Han character by its number, block by block, and behind all others what is not assigned, in two halves.
+proc by_number(order, out, c) {
+    if c == 0xE0001 or c >= 0xE0020 and c < 0xE0080 or c >= 0xE0100 and c < 0xE01F0 {
+        return none
+    }
+    alloc n := data.FIRST_HAN + order.han
+    for [from, to] in data.HAN_ROWS {
+        if c >= from and c <= to {
+            append(out, n + c - from << 26 | USUAL)
+            return none
+        }
+        n += to - from + 1
+    }
+    append(out, data.UNASSIGNED + (c >> 12) << 26 | USUAL)
+    append(out, (c & 0xFFF) + 1 << 26)
+}
+
+# Does what stands before the i-th character end with `front`?
+proc stands_before(cps, i, front) {
+    alloc from := i - length(front)
+    return from >= 0 and cps[from:i] == front
+}
+
+# The elements of the i-th character with those around it, and how many behind it belong to it. Marks further on
+# that do are taken out of `cps`.
+proc around(cps, i, rows) {
+    alloc n := length(cps)
+    alloc found := none
+    for row in rows {
+        alloc many := length(row[1])
+        if i + many < n and (many == 0 or cps[i + 1:i + 1 + many] == row[1]) and stands_before(cps, i, row[0]) {
+            found := row
+            break
+        }
+    }
+    if found == none {
+        return [none, 0]
+    }
+    # a mark behind others may belong to it, if those do not sit on the same side
+    alloc behind := found[1]
+    alloc k := i + 1 + length(behind)
+    alloc from := k
+    alloc before := 0
+    loop k < n and cps[k] >= 0x300 {
+        alloc side := letters.class_of(cps[k])
+        if side == 0 {
+            break
+        }
+        alloc longer := none
+        if side != before {
+            alloc wanted := behind + [cps[k]]
+            for row in rows {
+                if row[1] == wanted and stands_before(cps, i, row[0]) {
+                    longer := row
+                    break
+                }
+            }
+        }
+        if longer == none {
+            before := side
+            k += 1
+        } else {
+            found := longer
+            behind := wanted
+            list_pop(cps, k)
+            n -= 1
+        }
+    }
+    return [found[2], from - i - 1]
+}
+
+proc add_all(out, entry) {
+    if type_of(entry) == 2 {
+        append(out, entry)
+    } else {
+        for e in entry {
+            append(out, e)
+        }
+    }
+}
+
+# A number: how many digits it has, and those, in portions of 254 as ICU does it.
+proc add_number(out, digits) {
+    alloc n := length(digits)
+    alloc i := 0
+    loop i < n {
+        loop i < n - 1 and digits[i] == 0 {
+            i += 1
+        }
+        alloc end := u.min(n, i + 254)
+        append(out, data.NUMBERS + end - i << 26 | USUAL)
+        loop i < end {
+            append(out, data.NUMBERS + 256 + digits[i] << 26 | USUAL)
+            i += 1
+        }
+    }
+}
+
+proc elements_of(way, text) {
+    alloc order := way.order
+    alloc pages := order.pages
+    alloc cps := letters.normal([ascii(ch) for ch in text], false, false)
+    alloc out := []
+    alloc i := 0
+    loop i < length(cps) {
+        alloc c := cps[i]
+        if way.numbers and digit(c) >= 0 {
+            alloc digits := []
+            loop i < length(cps) and digit(cps[i]) >= 0 {
+                append(digits, digit(cps[i]))
+                i += 1
+            }
+            add_number(out, digits)
+            continue
+        }
+        alloc entry := (c >> 8 < PAGES and pages[c >> 8] != none ? pages[c >> 8] : page(order, c >> 8))[c & 255]
+        alloc kind := type_of(entry)
+        if kind == 2 {
+            append(out, entry)
+        } elif kind == 5 {
+            add_all(out, entry)
+        } elif kind == 6 {
+            alloc [found, skip] := around(cps, i, entry.rows)
+            if found == none {
+                by_number(order, out, c)
+            } else {
+                add_all(out, found)
+            }
+            i += skip
+        } else {
+            by_number(order, out, c)
+        }
+        i += 1
+    }
+    return way.skip ? without_signs(out) : out
+}
+
+# Without spaces and punctuation, and the marks on them.
+proc without_signs(elements) {
+    alloc out := []
+    alloc sign := false
+    for e in elements {
+        alloc p := e >> 26
+        if p > 0 {
+            sign := p <= data.LAST_VARIABLE
+        }
+        if not sign {
+            append(out, e)
+        }
+    }
+    return out
+}
+
+# --- comparing ------------------------------------------------------------------------------------------
+
+alloc KEPT := 400_000          # how many characters the texts have together whose elements are kept
+
+# How to compare. how: level: 1 to compare letters only, 2 marks as well, 3 all; sizes: letters and whether they
+# are capital; numbers: whether 9 comes before 10; skip: whether spaces and punctuation do not count, none
+# for what the language has; first: "upper", "lower" or "false", what comes first of letters that differ in
+# nothing else, none for what the language has. All as Intl.Collator has it.
+proc way(name, kind, how) {
+    alloc order := order_of(table_of(name, kind))
+    alloc made := {order: order, level: 3, sizes: false, numbers: false, skip: none, first: none, **how}
+    made.skip := made.skip ?? order.skip
+    made.first := made.first ?? order.first
+    made.keys := {}            # {text: [its first weights as a text, its elements]}
+    made.room := KEPT
+    made.letters := none       # for ASCII: the first weights and the third
+    made.thirds := none
+    return made
+}
+
+# The third weight of an element with the case, so that the smaller comes first.
+proc third(way, e) {
+    alloc [t, size] := [e >> 2 & 255, e & 3]
+    if way.first == "false" or t == 0 {
+        return t
+    }
+    # marks with a third weight alone come behind all others
+    return (e >> 10 == 0 ? 3 + size : way.first == "upper" ? 2 - size : size) << 8 | t
+}
+
+# The weights of ASCII: -1 for what depends on its neighbours.
+proc set_quick(way) {
+    alloc all := page(way.order, 0)
+    alloc usual := root_page(0)[97] >> 10 & 0xFFFF       # the second weight of a letter without a mark
+    way.letters := list_repeat(0, 128)
+    way.thirds := list_repeat(0, 128)
+    for c in 0..128 {
+        alloc e := all[c]
+        if type_of(e) == 6 {
+            # neighbours that are not of ASCII do not matter: such texts are not compared here
+            alloc near := [row for row in e.rows if is_ascii(row[0]) and is_ascii(row[1])]
+            e := length(near) == 1 ? near[0][2] : none
+        }
+        if type_of(e) != 2 or e != 0 and (e >> 26 == 0 or (e >> 10 & 0xFFFF) != usual) {
+            way.letters[c] := -1       # as the y in Lithuanian, which is an i with a mark
+        } elif not (way.skip and e >> 26 <= data.LAST_VARIABLE) {
+            way.letters[c] := e >> 26
+            way.thirds[c] := way.sizes ? (way.first == "upper" ? 2 - (e & 3) : e & 3) : way.level == 3 ? third(way, e) : 0
+        }
+    }
+}
+
+proc is_ascii(cps) {
+    for c in cps {
+        if c > 127 {
+            return false
+        }
+    }
+    return true
+}
+
+proc is_digit(b) { return b >= 48 and b <= 57 }
+
+# Two texts of ASCII: -1, 0 or 1, or 2 when they are to be looked at as a whole.
+proc quick(way, a: Bytes, b: Bytes) {
+    alloc first := way.letters
+    alloc thirds := way.thirds
+    alloc n := length(a)
+    alloc m := length(b)
+    alloc i := 0
+    alloc k := 0
+    alloc later := 0
+    loop true {
+        # the next letter on both sides that counts
+        alloc x := 0
+        alloc y := 0
+        loop x == 0 and i < n {
+            if a[i] > 127 {
+                return 2
+            }
+            x := first[a[i]]
+            i += 1
+        }
+        loop y == 0 and k < m {
+            if b[k] > 127 {
+                return 2
+            }
+            y := first[b[k]]
+            k += 1
+        }
+        if x < 0 or y < 0 {
+            return 2
+        }
+        if x != y or x == 0 {
+            # a mark may follow that makes another letter of this one
+            if i < n and a[i] > 127 or k < m and b[k] > 127 {
+                return 2
+            }
+            if x == y {
+                return later
+            }
+            return way.numbers and (x > 0 and is_digit(a[i - 1]) or y > 0 and is_digit(b[k - 1])) ? 2 : x < y ? -1 : 1
+        }
+        if later == 0 and thirds[a[i - 1]] != thirds[b[k - 1]] {
+            later := thirds[a[i - 1]] < thirds[b[k - 1]] ? -1 : 1
+        }
+    }
+}
+
+# A weight as UTF-8 has characters: what is larger comes later, byte by byte.
+proc put_weight(out, w) {
+    if w < 0x80 {
+        append(out, w)
+    } elif w < 0x800 {
+        append(out, 0xC0 | w >> 6)
+        append(out, 0x80 | w & 63)
+    } elif w < 0xD000 {
+        append(out, 0xE0 | w >> 12)
+        append(out, 0x80 | w >> 6 & 63)
+        append(out, 0x80 | w & 63)
+    } else {
+        w += 0x3000            # from U+D800 to U+DFFF there are no characters
+        append(out, 0xF0 | w >> 18)
+        append(out, 0x80 | w >> 12 & 63)
+        append(out, 0x80 | w >> 6 & 63)
+        append(out, 0x80 | w & 63)
+    }
+}
+
+# [the first weights of a text, as a text; its elements]
+proc key(way, text) {
+    if has_key(way.keys, text) {
+        return way.keys[text]
+    }
+    alloc all := elements_of(way, text)
+    alloc first := bytes_repeat(0, 0)
+    for e in all {
+        if e >> 26 > 0 {
+            put_weight(first, e >> 26)
+        }
+    }
+    alloc made := [bytes_to_string(first), all]
+    if length(text) < KEPT >> 4 and text[:2] != "__" {      # "__class__" would make an object of the dict
+        way.room -= length(text) + 8
+        if way.room < 0 {
+            way.keys := {}
+            way.room := KEPT
+        }
+        way.keys[text] := made
+    }
+    return made
+}
+
+proc compared(a, b) {
+    for i in 0..length(a) {
+        if i == length(b) {
+            return 1
+        }
+        if a[i] != b[i] {
+            return a[i] < b[i] ? -1 : 1
+        }
+    }
+    return length(a) < length(b) ? -1 : 0
+}
+
+# The weights of the marks. French in Canada looks at the last ones first.
+proc marks(way, all) {
+    alloc out := [e >> 10 & 0xFFFF for e in all if (e >> 10 & 0xFFFF) > 0]
+    return way.order.backwards ? out[::-1] : out
+}
+
+# -1, 0 or 1.
+proc compare(way, a, b) {
+    if a == b {
+        return 0
+    }
+    if way.letters == none {
+        set_quick(way)
+    }
+    alloc soon := quick(way, string_bytes(a), string_bytes(b))
+    if soon < 2 {
+        return soon
+    }
+    alloc one := key(way, a)
+    alloc other := key(way, b)
+    if one[0] != other[0] {
+        return one[0] < other[0] ? -1 : 1
+    }
+    alloc said := 0
+    if way.level >= 2 {
+        said := compared(marks(way, one[1]), marks(way, other[1]))
+    }
+    if said == 0 and way.sizes {
+        said := compared([e & 3 for e in one[1] if e >> 26 > 0], [e & 3 for e in other[1] if e >> 26 > 0])
+        said := way.first == "upper" ? 0 - said : said
+    }
+    if said == 0 and way.level == 3 {
+        said := compared([third(way, e) for e in one[1] if (e & 1023) > 0], [third(way, e) for e in other[1] if (e & 1023) > 0])
+    }
+    return said
+}
+
+# The table of a language that available() gave, for "standard", "search" or one of kinds().
+proc table_of(name, kind) {
+    alloc lang := u.split(name, "-")[0]
+    for one in [name, name[:7], lang == "nb" ? "no" : lang, "root"] {
+        if data.table(one + "/" + kind) != none {
+            return one + "/" + kind
+        }
+    }
+    return "root/standard"
+}
+
+# What Chinese is sorted by when nobody says: how it sounds, or strokes in Taiwan and Hong Kong.
+proc usual_kind(name) {
+    alloc parts := u.split(name, "-")
+    return parts[0] != "zh" ? "standard" : "Hant" in parts or parts[length(parts) - 1] in ["TW", "HK", "MO"] ? "stroke" : "pinyin"
+}
+
+# --- what there is ----------------------------------------------------------------------------------------
+
+# All kinds that some language has, beside the usual one and the one for searching.
+proc kinds() { return data.KINDS }
+
+# Those of a language, whose name is given in pieces as tags.omg has them.
+proc kinds_of(t) { return [k for k in data.KINDS if not has_key(data.KINDS_OF, k) or t.lang in data.KINDS_OF[k]] }
+
+# The longest beginning of a name in which we can sort, "" when there is none.
+proc available(name) {
+    loop name != "" {
+        if name in data.LOCALES {
+            return name
+        }
+        alloc parts := u.split(name, "-")
+        alloc n := length(parts) - 1
+        if n > 1 and length(parts[n - 1]) == 1 {
+            n -= 1
+        }
+        name := list_join(parts[:u.max(n, 0)], "-")
+    }
+    return ""
+}
