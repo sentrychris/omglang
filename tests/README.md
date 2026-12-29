@@ -44,9 +44,10 @@ changed the list of ignored signals in the Linux reference for `usignals`.
 For the kernel comparisons use a Linux host that allows the system calls
 being compared. A container can deny a call before Linux checks its arguments.
 
-A suite that takes longer than 25 minutes (`OMG_TEST_LIMIT`, in seconds)
-is ended and counts as failed, with what it had printed and what it was
-doing. In a suite, `within SECONDS COMMAND...` does the same for one
+A suite that takes longer than 25 minutes (`OMG_TEST_LIMIT`, in seconds), or
+in which no check got done for 15 (`OMG_TEST_STILL`), is ended and counts as
+failed, with what it had printed and what it was doing. When several run, the
+log says every five minutes which ones are at work. In a suite, `within SECONDS COMMAND...` does the same for one
 command: use it for programs that wait for others.
 
 What a suite writes is deleted at the end. With `OMG_TEST_LOGS=DIR` the logs

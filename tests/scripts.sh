@@ -189,6 +189,9 @@ side_item() {
         skips) pass "seven"; end_suite; fail "eight" ;;
         slow) sleep 0.5; pass "five" ;;
         hangs) pass "six"; echo "$(sh -c 'sleep 60; echo' | cat)" ;;
+        slowly) for side_n in 1 2 3 4 5 6 7 8 9 10; do sleep 1; pass "seven"; done ;;
+        below) OMG_TEST_JOBS=1 side_by_side side_item hangs good ;;
+        aside) OMG_TEST_JOBS=2 side_by_side side_item slowly good ;;
     esac
 }
 # 1 when Ctrl-C (signal 2, bit 1) is ignored. Only Linux tells.
@@ -201,7 +204,7 @@ side_signals() {
 side_counts() {
     (
         unset GITHUB_ACTIONS
-        TEST_COUNT=0 PASS_COUNT=0 FAIL_COUNT=0 FAILED_TESTS=""
+        TEST_COUNT=0 PASS_COUNT=0 FAIL_COUNT=0 FAILED_TESTS="" SIDE_REPORT=""
         side_by_side side_item "$@" > "$TMPDIR_TEST/side.out"
         echo "$TEST_COUNT tests, $PASS_COUNT passed, $FAIL_COUNT failed$FAILED_TESTS"
     )
@@ -222,6 +225,19 @@ assert_eq "one that hangs is ended, and the others go on" \
     "$(OMG_TEST_LIMIT=2 OMG_TEST_JOBS=1 side_counts hangs good)"
 assert_eq "what it did is shown" "six yes" \
     "$(sed -n 's/^  [^ ]* \(six\).*/\1/p' "$TMPDIR_TEST/side.out") $(grep -q 'sleep' "$TMPDIR_TEST/side.out" && echo yes)"
+# Slow ones, all at the same time. `slowly` says something each second for ten.
+mkdir "$TMPDIR_TEST/still-1" "$TMPDIR_TEST/still-2" "$TMPDIR_TEST/still-3"
+(TMPDIR_TEST="$TMPDIR_TEST/still-1"; OMG_TEST_STILL=7 OMG_TEST_TELL=2 OMG_TEST_JOBS=2 side_counts slowly hangs > "$TMPDIR_TEST/said") &
+(TMPDIR_TEST="$TMPDIR_TEST/still-2"; OMG_TEST_STILL=7 side_counts below > "$TMPDIR_TEST/said") &
+(TMPDIR_TEST="$TMPDIR_TEST/still-3"; OMG_TEST_STILL=8 side_counts aside > "$TMPDIR_TEST/said") &
+wait
+assert_eq "one that stands still is ended, but not one that is slow" \
+    '11 tests, 10 passed, 1 failed\n  - hangs was ended after 7 seconds without a check' "$(cat "$TMPDIR_TEST/still-1/said")"
+assert_eq "meanwhile it says which ones are at work" "(at work after N minutes: slowly, hangs)" \
+    "$(sed -n 's/after [0-9]* minutes/after N minutes/; s/^ *\((at work .*\)/\1/p' "$TMPDIR_TEST/still-1/side.out" | head -n 1)"
+assert_eq "the one that stands still is named, not the one that it is in" \
+    '3 tests, 2 passed, 1 failed\n  - hangs was ended after 6 seconds without a check' "$(cat "$TMPDIR_TEST/still-2/said")"
+assert_eq "one that waits for what is below it does not stand still" "12 tests, 12 passed, 0 failed" "$(cat "$TMPDIR_TEST/still-3/said")"
 
 section "A command that has to come to an end (within in tests/lib.sh)"
 
