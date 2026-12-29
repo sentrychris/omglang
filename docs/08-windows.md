@@ -105,7 +105,7 @@ places where Windows shows through.
 | Sockets | The `tcp_*` builtins, `tcp_poll` included, behave as elsewhere, so the [HTTP server](09-http-server.md) serves many connections at once here too. |
 | A window | The `window_` builtins work as on Linux. An executable that uses them imports `user32.dll` and `gdi32.dll` beside `kernel32.dll`; others do not. While the user drags or resizes a window the program waits inside `window_poll`. See [10-video.md](10-video.md). |
 | Sound | The `audio_` builtins work as on Linux, through the `waveOut` functions of `winmm.dll`, which only an executable that uses them imports. See [10-video.md](10-video.md#sound). |
-| `pty_spawn`, `process_start` with `pty` | Raise `ProcessError.Unsupported`. `pty_write` is a `ValueError`, since there is no such handle. `pty_read` returns `false`; `pty_close` does nothing, nor does `pty_resize` for such a handle; for 0, 1 and 2 it is a `ValueError`. |
+| `pty_spawn` and what goes with it, `process_start` with `pty` | Work from Windows 10 1809 on; before that they raise `ProcessError.Unsupported`. Windows draws what the program writes and sends on what has changed on its screen, so escape sequences arrive in Windows' words and not in the program's, and not always one for one. When the program has ended, `pty_read` still gives what is left, then `false`; what the program itself has started and left running ends with the terminal. `pty_resize` for 0, 1 and 2 is `SystemError.Unsupported`. |
 | `terminal_settings` | Raises `SystemError.Unsupported`: a console has other settings. `terminal_size` knows the console by 0, 1 and 2, not by a path. |
 | Paths | `/` and `\` both work as separators, and `C:\dir` and `\\server\share` are absolute. `current_dir` and `executable_path()` are spelled the way Windows spells them, with backslashes. |
 | Files | Always bytes. Nothing turns `\n` into `\r\n` on the way out or back on the way in, for files or for standard input and output. |
@@ -113,7 +113,7 @@ places where Windows shows through.
 | Console | Output is UTF-8 and ANSI escape sequences are switched on, so colours and cursor movement work in the classic console as well as in Windows Terminal. The console's previous code page is put back when the program ends. |
 | `subprocess(argv)` | The program is looked up on `PATH`, with `.exe` added if needed. Arguments are quoted the way Windows programs expect to parse them. A batch file needs `["cmd", "/c", "script.bat"]`. |
 | `process_start`, `process_stop` | As `subprocess()`. Windows has no way to ask a program to end that every program hears, so `process_stop` ends it at once; the exit code is 143, or 137 with `force`, as on Linux. With `group: true` the program gets a console process group of its own, which Ctrl-C does not reach and Ctrl-Break does. There are no descriptors above 2 to hand on, so a handle in `fds` raises ValueError. |
-| `process_signal`, `process_event`, `signal_action`, `signals_seen`, `terminal_group` | Windows has no signals. `process_signal` knows `"TERM"` and `"KILL"`, which end a process at once, and `"0"`, which looks whether it is there; any other raises `ProcessError.Unsupported`. `process_event` only tells that a program has ended. Nothing can be ignored or counted, and `terminal_group()` is `none`; so a number as `group`, and `ignore`, raise `ProcessError.Unsupported` in `process_start`, and `foreground` is `group: true`. |
+| `process_signal`, `process_event`, `signal_action`, `signals_seen`, `terminal_group` | Windows has no signals. `process_signal` knows `"TERM"` and `"KILL"`, which end a process at once, and `"0"`, which looks whether it is there; any other raises `ProcessError.Unsupported`. `process_event` only tells that a program has ended. Nothing can be ignored, and nothing counted but Ctrl-C, which `signals_seen()` calls `"INT"` once `interrupted()` was called. `terminal_group()` is `none`; so a number as `group`, and `ignore`, raise `ProcessError.Unsupported` in `process_start`, and `foreground` is `group: true`. |
 | `process_exec` | Windows cannot put a program in the place of another. This one starts it, does nothing but wait, and ends with its exit code; so it has another number, and both are there. |
 | `process_confine`, `shared_make`, `shared_open`, `shared_remove` | Raise `Unsupported`. A program cannot give up its rights here while it runs, and memory for programs that were started apart is not there yet. |
 | `process_nice`, `process_limit`, `make_fifo`, `disk_sync` | Raise `Unsupported`: there is nothing like them. |
@@ -191,6 +191,6 @@ tests/run.sh
 `node` on `PATH` adds the JavaScript checks, and `gcc` adds the ones
 for `--target c`; both are skipped without them.
 
-One thing the automated tests cannot reach is the raw-mode keyboard
-(`stdin_set_raw`, `stdin_read_key`), which needs a real console and a
-person pressing keys. The games in `examples/games/` are the test.
+`tests/process/console_test.omg` types lines, letters of several languages, arrows and
+Ctrl-C into programs that have a console of their own. Wine has too little of such consoles,
+so there it is skipped.
