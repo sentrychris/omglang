@@ -317,7 +317,8 @@ Bool against an Int and raises TypeError.
 - **Exponentiation (`a ** b`)**: same semantics as `pow(a, b)` — returns
   an Int when both operands are Ints and `b >= 0` (raising `ValueError`
   on 64-bit signed overflow), else a Float (`2 ** -1` is `0.5`,
-  `9.0 ** 0.5` is `3.0`). Right-associative (`2 ** 3 ** 2` is `512`).
+  `9.0 ** 0.5` is `3.0`). `0 ** -1` is a ZeroDivisionError, `(-8) ** 0.5`
+  a ValueError. Right-associative (`2 ** 3 ** 2` is `512`).
 - **Ranges (`a..b` / `a..=b`)**: `a..b` is half-open `[a, b)` and
   `a..=b` is closed `[a, b]`. Both bounds must be Ints (`TypeError`
   otherwise); empty ranges yield `[]`; ranges cannot be chained
