@@ -1,0 +1,421 @@
+;;;omg
+
+# tools/calendar/card.omg: cards of people (.vcf, vCard 2.1, 3.0 and 4.0)
+#
+#     alloc cards := card.read(bytes)         # [{name: "VCARD", props, kids}]
+#     alloc f := card.fields(cards[0])        # what is on it, see below
+#     card.write(card.with(cards[0], f))      # the text again, with what was changed in f
+#     card.fresh({name: "Ada Lovelace", emails: [{value: "ada@example.org", kind: "work"}]})
+#
+# What is on a card:
+#     name                                    as a whole, which is what others see
+#     first, last, middle, before, behind     its parts ("Dr." is before, "Jr." behind)
+#     nick, firm, unit, job, notes, groups (a list of texts)
+#     emails, phones, links                   [{value, kind, label, at}]
+#     places                                  [{box, extra, street, city, region, code, country, kind, label, at}]
+#     birthday                                {year, month, day} or none; year is 0 when nobody says
+#     photo                                   {kind: "image/jpeg", data: bytes}, {link} or none
+#
+# `kind` is "home", "work", "mobile", "fax", "main" or "" for another one, and `label` what
+# somebody has written for it instead. `at` is the line on the card that it is from, -1 for a
+# new one, so that whatever else is said there stays. All lines that are not understood stay too.
+#
+# Old cards (2.1, from phones and old Outlooks) are read as if they were 3.0.
+
+import "../browser/charsets.omg" as charsets
+import "event.omg" as event
+import "ical.omg" as ical
+import "lines.omg" as lines
+import "repeat.omg" as repeat
+import "std/bytes" as bytes
+import "std/list" as lists
+import "std/str" as str
+import "std/time" as time
+
+alloc KINDS := ["home", "work", "mobile", "fax", "main", ""]
+alloc LABELS := {home: "Home", work: "Work", mobile: "Mobile", main: "Main"}
+alloc PHOTO_MOST := 16 << 20
+
+proc read(data) { return [modern(c) for c in ical.read(data) if c.name == "VCARD"] }
+proc write(c) { return ical.write(c) }
+
+proc version(c) { return ical.value(c, "VERSION", "3.0") }
+
+# --- old ones ----------------------------------------------------------------------------------
+
+proc modern(c) {
+    if version(c) != "2.1" { return c }
+    alloc props := []
+    for l in c.props {
+        if l.name == "VERSION" {
+            append(props, lines.line("VERSION", "3.0"))
+            continue
+        }
+        alloc how := str.to_upper(lines.param(l, "ENCODING", ""))
+        alloc set := lines.param(l, "CHARSET", "")
+        alloc params := {**l.params}
+        for name in ["ENCODING", "CHARSET"] { if has_key(params, name) { dict_delete(params, name) } }
+        alloc value := l.value
+        if how in ["BASE64", "B"] {
+            params.ENCODING := ["b"]
+            value := str.replace_all(str.replace_all(value, " ", ""), "\t", "")
+        } else {
+            # in 2.1 a comma is a comma, and only ; is written with a \ in front
+            alloc parts := [part_of(p, how == "QUOTED-PRINTABLE", set) for p in raw_pieces(value)]
+            value := list_join(parts, ";")
+        }
+        append(props, {**l, params: params, value: value})
+    }
+    c.props := props
+    return c
+}
+proc raw_pieces(s) {
+    alloc out := []
+    alloc now := ""
+    for i, p in str.split(s, ";") {
+        now := i > 0 and str.ends_with(now, "\\") and now != "" ? now[:length(now) - 1] + "\x01" + p : p
+        if i > 0 and str.contains(now, "\x01") { out[length(out) - 1] := now } else { append(out, now) }
+    }
+    return [str.replace_all(p, "\x01", ";") for p in out]
+}
+proc part_of(p, quoted, set) {
+    alloc text := p
+    if quoted {
+        alloc b := unquoted(p)
+        text := bytes_to_string(charsets.text_of(b, set == "" ? (charsets.is_utf8(b) ? "UTF-8" : "windows-1252") : set, ""))
+    }
+    return ical.text_out(text)
+}
+proc unquoted(s) {
+    alloc b: Bytes := string_bytes(s)
+    alloc out := to_bytes([])
+    alloc i := 0
+    loop i < length(b) {
+        if b[i] == 61 and i + 2 < length(b) + 0 and hex_of(b[i + 1]) >= 0 and hex_of(b[i + 2]) >= 0 {
+            append(out, hex_of(b[i + 1]) * 16 + hex_of(b[i + 2]))
+            i += 3
+        } else {
+            append(out, b[i])
+            i += 1
+        }
+    }
+    return out
+}
+proc hex_of(c) { return c >= 48 and c <= 57 ? c - 48 : c >= 65 and c <= 70 ? c - 55 : c >= 97 and c <= 102 ? c - 87 : -1 }
+
+# --- what is on it -----------------------------------------------------------------------------
+
+proc is_group(c) { return str.to_lower(ical.value(c, "KIND", ical.value(c, "X-ADDRESSBOOKSERVER-KIND", ""))) == "group" }
+proc uid(c) { return ical.value(c, "UID", "") }
+
+proc parts_of(c, name, many) {
+    alloc l := ical.first(c, name)
+    alloc parts := l == none ? [] : ical.pieces(l.value, ";")
+    loop length(parts) < many { append(parts, "") }
+    return [str.trim(str.replace_all(p, "\n", " ")) for p in parts]
+}
+
+proc types_of(l) {
+    alloc out := []
+    for t in has_key(l.params, "TYPE") ? l.params.TYPE : [] { for x in str.split(str.to_lower(t), ",") { append(out, str.trim(x)) } }
+    return out
+}
+proc kind_of(l) {
+    alloc t := types_of(l)
+    if "fax" in t { return "fax" }
+    if "cell" in t or "mobile" in t or "iphone" in t { return "mobile" }
+    if "main" in t { return "main" }
+    if "work" in t { return "work" }
+    if "home" in t { return "home" }
+    return ""
+}
+# The name that somebody gave it, as Apple's and Google's programs write it.
+proc label_of(c, l) {
+    if l.group == "" { return "" }
+    for x in c.props {
+        if x.name == "X-ABLABEL" and str.to_lower(x.group) == str.to_lower(l.group) {
+            alloc t := ical.text_in(x.value)
+            return str.starts_with(t, "_$!<") and str.ends_with(t, ">!$_") ? t[4:length(t) - 4] : t
+        }
+    }
+    return ""
+}
+proc known_label(label) {
+    for k, l in LABELS { if str.to_lower(label) == str.to_lower(l) { return k } }
+    return none
+}
+
+proc values(c, name) {
+    alloc out := []
+    for i, l in c.props {
+        if l.name != name { continue }
+        alloc value := str.trim(ical.text_in(l.value))
+        if name == "TEL" and str.starts_with(str.to_lower(value), "tel:") { value := value[4:] }
+        if name == "EMAIL" and str.starts_with(str.to_lower(value), "mailto:") { value := value[7:] }
+        if value == "" { continue }
+        alloc label := label_of(c, l)
+        alloc kind := kind_of(l)
+        if label != "" and known_label(label) != none {
+            kind := known_label(label)
+            label := ""
+        }
+        append(out, {value: value, kind: kind, label: label, at: i})
+    }
+    # the one that is liked best comes first
+    return lists.sort_by(out, proc(a, b) { return rank(c.props[a.at]) - rank(c.props[b.at]) })
+}
+proc rank(l) {
+    if "pref" in types_of(l) { return 0 }
+    alloc n := repeat.whole(lines.param(l, "PREF", ""))
+    return n == none ? 1000 : n
+}
+
+proc date_of(text) {
+    alloc t := str.trim(text)
+    alloc at := str_find(t, "T")
+    if at > 0 { t := t[:at] }
+    alloc year := 0
+    if t[:2] == "--" { t := t[2:] }
+    elif length(t) >= 8 and repeat.whole(t[:4]) != none {
+        year := repeat.whole(t[:4])
+        t := t[4:]
+    } else { return none }
+    t := str.replace_all(t, "-", "")
+    alloc [m, d] := [repeat.whole(t[:2]), repeat.whole(t[2:])]
+    if length(t) != 4 or m == none or d == none or m < 1 or m > 12 or d < 1 or d > time.days_in(year == 0 ? 2024 : year, m) { return none }
+    return {year: year, month: m, day: d}
+}
+proc birthday(c) {
+    alloc l := ical.first(c, "BDAY")
+    if l == none { return none }
+    alloc out := date_of(l.value)
+    # Apple writes a year that is none
+    if out != none and (f"{out.year}" == lines.param(l, "X-APPLE-OMIT-YEAR", "") or out.year < 1605) { out.year := 0 }
+    return out
+}
+
+proc photo(c) {
+    alloc l := ical.first(c, "PHOTO")
+    if l == none or l.value == "" or length(l.value) > PHOTO_MOST { return none }
+    alloc value := str.trim(l.value)
+    alloc how := str.to_lower(lines.param(l, "ENCODING", ""))
+    try {
+        if how == "b" or how == "base64" {
+            alloc type := [t for t in types_of(l) if t in ["jpeg", "jpg", "png", "gif", "webp"]]
+            alloc data := bytes.base64_decode(str.replace_all(value, " ", ""))
+            return {kind: length(type) == 0 ? look(data) : type[0] == "jpg" ? "image/jpeg" : "image/" + type[0], data: data}
+        }
+        if str.to_lower(value[:5]) == "data:" {
+            alloc comma := str_find(value, ",")
+            alloc data := bytes.base64_decode(value[comma + 1:])
+            return {kind: look(data), data: data}
+        }
+    } except e { return none }
+    return {link: value}
+}
+proc look(b) {
+    if length(b) > 3 and b[0] == 0x89 and b[1] == 80 { return "image/png" }
+    if length(b) > 3 and b[0] == 71 and b[1] == 73 { return "image/gif" }
+    if length(b) > 12 and b[0] == 82 and b[8] == 87 { return "image/webp" }
+    return "image/jpeg"
+}
+
+# What to call somebody whose card has no name as a whole.
+proc name_of(c) {
+    alloc fn := str.trim(str.replace_all(ical.words(c, "FN", ""), "\n", " "))
+    if fn != "" { return fn }
+    alloc n := parts_of(c, "N", 5)
+    alloc out := joined([n[3], n[1], n[2], n[0], n[4]])
+    if out != "" { return out }
+    for name in ["NICKNAME", "ORG", "EMAIL", "TEL"] {
+        out := parts_of(c, name, 1)[0]
+        if out != "" { return out }
+    }
+    return ""
+}
+proc joined(parts) { return list_join([p for p in parts if p != ""], " ") }
+
+proc fields(c) {
+    alloc n := parts_of(c, "N", 5)
+    alloc org := parts_of(c, "ORG", 2)
+    alloc places := []
+    for i, l in c.props {
+        if l.name != "ADR" { continue }
+        alloc p := ical.pieces(l.value, ";")
+        loop length(p) < 7 { append(p, "") }
+        if list_join(p[:7], "") == "" { continue }
+        alloc label := label_of(c, l)
+        alloc kind := kind_of(l)
+        if label != "" and known_label(label) != none {
+            kind := known_label(label)
+            label := ""
+        }
+        append(places, {box: p[0], extra: p[1], street: p[2], city: p[3], region: p[4], code: p[5], country: p[6], kind: kind, label: label, at: i})
+    }
+    alloc groups := []
+    for l in ical.all(c, "CATEGORIES") { for g in ical.list_in(l.value) { if str.trim(g) != "" and not (str.trim(g) in groups) { append(groups, str.trim(g)) } } }
+    return {
+        name: name_of(c), last: n[0], first: n[1], middle: n[2], before: n[3], behind: n[4], nick: ical.words(c, "NICKNAME", ""), firm: org[0], unit: org[1],
+        job: ical.words(c, "TITLE", ""), notes: ical.words(c, "NOTE", ""), groups: groups, emails: values(c, "EMAIL"), phones: values(c, "TEL"), links: values(c, "URL"),
+        places: places, birthday: birthday(c), photo: photo(c)
+    }
+}
+
+# What the card is found by: its words and numbers, in one text.
+proc whole_text(f) {
+    alloc all := [f.name, f.nick, f.firm, f.unit, f.job, f.notes, *f.groups]
+    for list in [f.emails, f.phones, f.links] { for x in list { append(all, x.value) } }
+    for p in f.phones { append(all, digits_of(p.value)) }
+    for p in f.places { for k in ["street", "extra", "city", "region", "code", "country"] { append(all, p[k]) } }
+    return list_join([a for a in all if a != ""], "\n")
+}
+proc digits_of(s) { return list_join([c for c in s if c >= "0" and c <= "9" or c == "+"], "") }
+
+# --- changing it -------------------------------------------------------------------------------
+
+proc fresh(f) {
+    alloc c := ical.component("VCARD")
+    c.props := [lines.line("VERSION", "3.0"), lines.line("PRODID", "-//OMG//Contacts//EN"), lines.line("UID", event.new_uid())]
+    return with(c, {**blank(), **f})
+}
+proc blank() {
+    return {name: "", last: "", first: "", middle: "", before: "", behind: "", nick: "", firm: "", unit: "", job: "", notes: "", groups: [], emails: [], phones: [], links: [], places: [], birthday: none, photo: none}
+}
+
+# The card with what is in `f`. Only what differs from the card is written anew.
+proc with(card, f) {
+    alloc c := ical.copy(card)
+    alloc old := fields(c)
+    f := {**old, **f}
+    alloc name := str.trim(f.name)
+    alloc parts := [f.last, f.first, f.middle, f.before, f.behind]
+    if name == "" { name := joined([f.before, f.first, f.middle, f.last, f.behind]) }
+    if name == "" { name := f.nick }
+    if name == "" { name := f.firm }
+    for list in [f.emails, f.phones] { if name == "" and length(list) > 0 { name := list[0].value } }
+    if list_join(parts, "") == "" and name != "" { parts := guessed(name) }
+    if name != ical.words(c, "FN", "") { ical.set_words(c, "FN", name) }
+    if not ical.has(c, "FN") { append(c.props, lines.line("FN", "")) }
+    if parts != parts_of(c, "N", 5)[:5] or not ical.has(c, "N") { ical.set(c, "N", keep_params(c, "N", list_join([ical.text_out(p) for p in parts], ";"))) }
+    if f.firm != old.firm or f.unit != old.unit {
+        alloc org := parts_of(c, "ORG", 2)
+        org[0] := f.firm
+        org[1] := f.unit
+        loop length(org) > 1 and org[length(org) - 1] == "" { list_pop(org) }
+        ical.set(c, "ORG", org == [""] ? none : keep_params(c, "ORG", list_join([ical.text_out(p) for p in org], ";")))
+    }
+    for [key, line] in [["nick", "NICKNAME"], ["job", "TITLE"], ["notes", "NOTE"]] { if f[key] != old[key] { ical.set_words(c, line, f[key]) } }
+    if f.groups != old.groups { ical.set(c, "CATEGORIES", f.groups == [] ? none : lines.line("CATEGORIES", list_join([ical.text_out(g) for g in f.groups], ","))) }
+    if f.birthday != old.birthday { ical.set(c, "BDAY", f.birthday == none ? none : birthday_line(c, f.birthday)) }
+    if f.photo != old.photo { ical.set(c, "PHOTO", f.photo == none ? none : photo_line(c, f.photo)) }
+    alloc gone := {}
+    alloc new := []
+    for [key, line] in [["emails", "EMAIL"], ["phones", "TEL"], ["links", "URL"], ["places", "ADR"]] {
+        if f[key] == old[key] { continue }
+        alloc kept := [x.at for x in f[key] if x.at >= 0]
+        for x in old[key] { if not (x.at in kept) { gone[f"{x.at}"] := true } }
+        for x in f[key] {
+            alloc value := key == "places" ? list_join([ical.text_out(x[k]) for k in ["box", "extra", "street", "city", "region", "code", "country"]], ";") : key == "links" ? x.value : ical.text_out(x.value)
+            alloc before := lists.find(old[key], proc(o) { return o.at == x.at })
+            if x.at >= 0 and before != none and before != false {
+                if before == x { continue }
+                alloc l := old_line(card, c, x.at)
+                l.value := value
+                if before.kind != x.kind or before.label != x.label { set_kind(c, l, x, line) }
+            } else {
+                alloc l := lines.line(line, value)
+                if line == "EMAIL" and version(c) == "3.0" { l.params.TYPE := ["INTERNET"] }
+                append(new, [l, x, line])
+            }
+        }
+    }
+    # by what they were: the places in c.props are those of `card` until here, for those lines
+    alloc out := []
+    for i, l in c.props { if not (i < length(card.props) and is_gone(card, c, i, gone)) { append(out, l) } }
+    c.props := out
+    for [l, x, line] in new {
+        append(c.props, l)
+        set_kind(c, l, x, line)
+    }
+    alloc labels := {}
+    for l in c.props { if l.name != "X-ABLABEL" and l.group != "" { labels[str.to_lower(l.group)] := true } }
+    c.props := [l for l in c.props if l.name != "X-ABLABEL" or l.group == "" or has_key(labels, str.to_lower(l.group))]
+    if c.props != card.props { ical.set(c, "REV", lines.line("REV", ical.utc(time_ms()))) }
+    return c
+}
+# Lines with one value may have come or gone in the meantime, so a line is known by its number
+# on the old card, and looked for on the new one.
+proc old_line(card, c, at) {
+    alloc want := card.props[at]
+    alloc nth := 0
+    for i in 0..at { if card.props[i].name == want.name { nth += 1 } }
+    for l in c.props { if l.name == want.name { if nth == 0 { return l } nth -= 1 } }
+    return want
+}
+proc is_gone(card, c, i, gone) {
+    alloc name := c.props[i].name
+    if not (name in ["EMAIL", "TEL", "URL", "ADR"]) { return false }
+    alloc nth := 0
+    for k in 0..i { if c.props[k].name == name { nth += 1 } }
+    for k, l in card.props { if l.name == name { if nth == 0 { return has_key(gone, f"{k}") } nth -= 1 } }
+    return false
+}
+
+# Without the parts nobody can sort by the last name. The last word is right most often.
+proc guessed(name) {
+    if str.contains(name, ",") {
+        alloc at := str_find(name, ",")
+        return [str.trim(name[:at]), str.trim(name[at + 1:]), "", "", ""]
+    }
+    alloc words := [w for w in str.split(name, " ") if w != ""]
+    if length(words) < 2 { return ["", name, "", "", ""] }
+    return [words[length(words) - 1], list_join(words[:length(words) - 1], " "), "", "", ""]
+}
+proc keep_params(c, name, value) {
+    alloc l := ical.first(c, name)
+    if l == none { return lines.line(name, value) }
+    alloc params := {**l.params}
+    # what it is sorted by was made for the old name
+    if has_key(params, "SORT-AS") { dict_delete(params, "SORT-AS") }
+    return {**l, params: params, value: value}
+}
+
+proc set_kind(c, l, x, line) {
+    alloc types := [t for t in types_of(l) if not (t in ["home", "work", "cell", "mobile", "iphone", "fax", "main", "voice"])]
+    alloc type := x.kind == "mobile" ? "cell" : x.kind == "main" and line != "TEL" ? "" : x.kind
+    if x.label == "" and type != "" { append(types, type) }
+    if length(types) == 0 { if has_key(l.params, "TYPE") { dict_delete(l.params, "TYPE") } } else { l.params.TYPE := [str.to_upper(t) for t in types] }
+    # a label lives in a line of its own, tied to this one by the group
+    if l.group != "" {
+        alloc others := [o for o in c.props if str.to_lower(o.group) == str.to_lower(l.group) and o.name == "X-ABLABEL"]
+        if x.label != "" and length(others) > 0 {
+            others[0].value := ical.text_out(x.label)
+            return none
+        }
+        if x.label == "" and length(others) > 0 {
+            alloc group := str.to_lower(l.group)
+            c.props := [o for o in c.props if not (str.to_lower(o.group) == group and o.name == "X-ABLABEL")]
+        }
+    }
+    if x.label == "" { return none }
+    if l.group == "" {
+        alloc n := 1
+        alloc used := [str.to_lower(o.group) for o in c.props]
+        loop f"item{n}" in used { n += 1 }
+        l.group := f"item{n}"
+    }
+    append(c.props, {group: l.group, name: "X-ABLABEL", params: {}, value: ical.text_out(x.label)})
+    return none
+}
+
+proc birthday_line(c, b) {
+    alloc md := f"{b.month:02}-{b.day:02}"
+    if b.year != 0 { return version(c) == "4.0" ? lines.line("BDAY", f"{b.year:04}{b.month:02}{b.day:02}") : lines.with("BDAY", {VALUE: ["DATE"]}, f"{b.year:04}-{md}") }
+    # 3.0 has no way to say that nobody knows the year; this one most programs understand
+    return version(c) == "4.0" ? lines.line("BDAY", f"--{b.month:02}{b.day:02}") : lines.with("BDAY", {"VALUE": ["DATE"], "X-APPLE-OMIT-YEAR": ["1604"]}, f"1604-{md}")
+}
+proc photo_line(c, p) {
+    if has_key(p, "link") { return lines.with("PHOTO", {VALUE: ["URI"]}, p.link) }
+    alloc text := bytes.base64_encode(p.data)
+    return version(c) == "4.0" ? lines.line("PHOTO", f"data:{p.kind};base64,{text}") : lines.with("PHOTO", {ENCODING: ["b"], TYPE: [str.to_upper(p.kind[6:])]}, text)
+}
