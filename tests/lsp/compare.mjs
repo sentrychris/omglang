@@ -192,6 +192,7 @@ function read(file) {
     if (!texts.has(file)) {
         const source = fs.readFileSync(file, 'utf8');
         texts.set(file, options.broken ? spoil(source) : source);
+        if (options.keep) fs.mkdirSync(options.keep, { recursive: true });
         if (options.keep) fs.writeFileSync(path.join(options.keep, path.basename(file)), texts.get(file));
     }
     return texts.get(file);
