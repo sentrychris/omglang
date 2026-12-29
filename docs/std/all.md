@@ -380,13 +380,25 @@ Addresses of the web, taken apart and put together. [More](url.md)
 
 Checksums, and proof that a message is from somebody who knows a secret. [More](crypto.md)
 
-- [`crypto.sha256(data: List | String): List`](crypto.md#sha256): The SHA-256 (FIPS 180-4) of a text or of bytes: 32 bytes.
+- [`crypto.hash(name: String, data: List | String): Bytes`](crypto.md#hash): The digest `name` of `data`, as bytes.
+- [`crypto.hash_hex(name: String, data: List | String): String`](crypto.md#hash_hex): The same in hexadecimal digits, as `md5sum`, `sha1sum` and the others write it.
+- [`crypto.sha256(data: List | String): Bytes`](crypto.md#sha256): The SHA-256 (FIPS 180-4) of a text or of bytes: 32 bytes.
 - [`crypto.sha256_hex(data: List | String): String`](crypto.md#sha256_hex): The same as 64 hexadecimal digits, as `sha256sum` writes it.
-- [`crypto.hmac_sha256(key: List | String, data: List | String): List`](crypto.md#hmac_sha256): The HMAC-SHA256 (RFC 2104) of `data`: 32 bytes that only somebody can make who knows `key`, which is a secret of 32 bytes by chance.
+- [`crypto.Digest(name: String, options: Dict := {})`](crypto.md#digest): A digest of data that comes in pieces: a large file, or what goes over a line.
+- [`add(data: List | String, from: Int := 0, to: Int | None := none)`](crypto.md#digestadd): Takes `data`, or the part of it from the place `from` up to `to`, which is not in it.
+- [`end(): Bytes`](crypto.md#digestend): The digest of all that has come until now, as bytes.
+- [`end_hex(): String`](crypto.md#digestend_hex): The same in hexadecimal digits.
+- [`copy(): Digest`](crypto.md#digestcopy): A second one that has taken the same until now.
+- [`crypto.hmac(name: String, key: List | String, data: List | String): Bytes`](crypto.md#hmac): The HMAC (RFC 2104) of `data`: bytes that only somebody can make who knows `key`.
+- [`crypto.hmac_hex(name: String, key: List | String, data: List | String): String`](crypto.md#hmac_hex): The same in hexadecimal digits.
+- [`crypto.hmac_sha256(key: List | String, data: List | String): Bytes`](crypto.md#hmac_sha256): The HMAC-SHA256 of `data`: 32 bytes that only somebody can make who knows `key`, which is a secret of 32 bytes by chance.
 - [`crypto.hmac_sha256_hex(key: List | String, data: List | String): String`](crypto.md#hmac_sha256_hex): The same as 64 hexadecimal digits.
-- [`crypto.crc32(data: List | String): Int`](crypto.md#crc32): The CRC-32 of zip, gzip and PNG: a number from 0 to 4294967295.
-- [`crypto.fnv1a_64(data: List | String): Int`](crypto.md#fnv1a_64): FNV-1a with 64 bits, a quick number to sort things into groups by.
 - [`crypto.constant_time_eq(a: List | String, b: List | String): Bool`](crypto.md#constant_time_eq): Are they the same bytes?
+- [`crypto.hkdf_extract(name: String, salt: List | String, key: List | String): Bytes`](crypto.md#hkdf_extract): The first half of HKDF (RFC 5869): what is by chance in `key`, which may be long and uneven, gathered in one digest named `name`.
+- [`crypto.hkdf_expand(name: String, key: List | String, info: List | String, count: Int): Bytes`](crypto.md#hkdf_expand): The second half of HKDF: `count` bytes made from `key`, which is what `hkdf_extract` gave.
+- [`crypto.pbkdf2(name: String, password: List | String, salt: List | String, turns: Int, count: Int): Bytes`](crypto.md#pbkdf2): PBKDF2 (RFC 8018): a key of `count` bytes from a password, by hashing again and again.
+- [`crypto.crc32(data: List | String, sum: Int := 0): Int`](crypto.md#crc32): The CRC-32 of zip, gzip and PNG: a number from 0 to 4294967295.
+- [`crypto.fnv1a_64(data: List | String): Int`](crypto.md#fnv1a_64): FNV-1a with 64 bits, a quick number to sort things into groups by.
 
 ## std/ui
 
