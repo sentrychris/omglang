@@ -355,6 +355,9 @@ if [ "$(br fonts)" = "found" ]; then
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/dark.html --page-only --size 800x309 --screenshot "$BR_W/dark.png" >/dev/null 2>&1
     assert_eq "controls and pages in the dark look as in Chromium" "21 parts, 0 differ" \
         "$(br alike "$BR_W/dark.png" tests/browser/shown/dark.png 133 103 1.5)"
+    OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/columns.html --page-only --size 800x412 --screenshot "$BR_W/columns.png" >/dev/null 2>&1
+    assert_eq "text in columns, and boxes that go on in the next one, look as in Chromium" "28 parts, 0 differ" \
+        "$(br alike "$BR_W/columns.png" tests/browser/shown/columns.png 133 103 1.5)"
 
     # Letters filled with a gradient, behind other things in the same line:
     # as if those were empty.
@@ -616,6 +619,14 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-table-lines.txt)" "$(br_page tests/browser/pages/js/table-lines.html)"
     assert_eq "any text is a colour in old attributes" \
         "$(tr -d '\r' < tests/browser/want/js-old-colours.txt)" "$(br_page tests/browser/pages/js/old-colours.html)"
+    assert_eq "properties of columns are read, told and written" \
+        "$(tr -d '\r' < tests/browser/want/js-columns-words.txt)" "$(br_page tests/browser/pages/js/columns-words.html)"
+    assert_eq "boxes stand in columns" \
+        "$(tr -d '\r' < tests/browser/want/js-columns-boxes.txt)" "$(br_page tests/browser/pages/js/columns-boxes.html)"
+    assert_eq "orphans and widows" \
+        "$(tr -d '\r' < tests/browser/want/js-columns-lines.txt)" "$(br_page tests/browser/pages/js/columns-lines.html)"
+    assert_eq "columns with everything in them" \
+        "$(tr -d '\r' < tests/browser/want/js-columns-mixed.txt)" "$(br_page tests/browser/pages/js/columns-mixed.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \

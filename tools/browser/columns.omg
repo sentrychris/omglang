@@ -1,0 +1,653 @@
+;;;omg
+
+# tools/browser/columns.omg
+#
+# Text in columns (`column-count`, `column-width`): what is in a block is laid out as one
+# long strip that is as wide as a column, then the strip is cut, and its parts are
+# moved beside each other.
+#
+#     columns.in_columns(st)                    # does a style want any?
+#     columns.lay_out(box, cw, inner, limit)    # how high it came out
+#
+# The strip can be cut between lines and between blocks, and anywhere in what is empty.
+# Where several stand beside each other, as with floats, they are one piece.
+# How high the columns are is found as Chromium finds it: they begin with an equal share, and
+# grow by the least that makes a difference until there are not too many.
+#
+# A box that goes on in the next column stays one box. It has `cuts`, [x, y, w, h, first,
+# last] of each part, counted from its own corner, which is that of the first; paint.omg
+# draws and tells those. `ruled` of the box with the columns says where the lines
+# between them are.
+#
+# Not here: columns in columns are not cut, nor is what scrolls, and of rows of a grid
+# only whole ones go to the next column.
+
+import "css.omg" as css
+
+alloc K_BLOCK := 1
+alloc K_INLINE := 2
+alloc K_TEXT := 3
+alloc K_BR := 4
+alloc K_TABLE := 6
+alloc K_GROUP := 7
+alloc K_ROW := 8
+alloc K_FLEX := 9
+alloc K_GRID := 10
+
+alloc lay := false
+alloc lay_blocks := false
+alloc lay_inline := false
+alloc new_fc := false
+alloc clear_of := false
+
+proc begin(procs) {
+    lay := procs.lay
+    lay_blocks := procs.lay_blocks
+    lay_inline := procs.lay_inline
+    new_fc := procs.new_fc
+    clear_of := procs.fc_clear
+}
+
+proc max(a, b) { return a > b ? a : b }
+proc min(a, b) { return a < b ? a : b }
+
+proc in_columns(st) { return css.get(st, "column-count") != "auto" or css.get(st, "column-width") != "auto" }
+
+proc gap_of(st, cw) { return has_key(st, "column-gap") ? max(0, css.resolve(st["column-gap"], cw)) : css.get(st, "font-size") }
+
+# [how many there are, how wide each is, how far apart] in this room
+proc shares(st, cw) {
+    alloc gap := gap_of(st, cw)
+    alloc many := css.get(st, "column-count")
+    alloc wide := css.get(st, "column-width")
+    alloc n := many
+    if wide != "auto" {
+        n := max(1, floor((cw + gap) / (max(1, wide) + gap)))
+        n := many == "auto" ? n : min(n, many)
+    }
+    return [n, max(0, (cw - gap * (n - 1)) / (n * 1.0)), gap]
+}
+
+# How narrow and how wide a box likes to be whose content likes to be `least` and `most`.
+proc wishes(st, least, most) {
+    alloc gap := gap_of(st, 0)
+    alloc wide := css.get(st, "column-width")
+    alloc n := css.get(st, "column-count")
+    if n == "auto" {
+        return [min(least, wide), max(most, wide)]
+    }
+    alloc between := gap * (n - 1)
+    return wide == "auto" ? [least * n + between, most * n + between] : [min(least, wide), max(most, wide) * n + between]
+}
+
+# --- the strip ------------------------------------------------------------------------------------
+#
+# A piece is [0 top, 1 bottom, 2 may it be cut (LATE: only if it is too high), 3 does the page want
+# a column to begin with it, 4 its margin above, 5 is a cut before it to be avoided, 6 its bottom
+# without the frames of the boxes that end with it, 7 which line it is of how many: [index,
+# count, orphans, widows], or false, 8 where the floats end that begin beside it].
+
+alloc pieces := []
+alloc LATE := 2
+alloc FAR := 1000000000
+
+proc piece(top, bottom, soft, starts, above) {
+    append(pieces, [top, max(top, bottom), soft, starts, above, false, max(top, bottom), false, top])
+}
+
+alloc floats := []             # [top, bottom] of each
+
+proc in_flow(k) { return k.kind != K_TEXT and k.kind != K_BR and k.kind != K_INLINE and k.kind <= K_GRID and k.pos != "absolute" and k.pos != "fixed" }
+
+proc avoids(word) { return word == "avoid" or word == "avoid-column" }
+
+# Is this box never cut, whatever happens?
+proc is_whole(box) {
+    alloc st := box.st
+    if css.get(st, "overflow-x") != "visible" or css.get(st, "overflow-y") != "visible" or in_columns(st) {
+        return true
+    }
+    if box.kind == K_TABLE {
+        return css.get(st, "border-collapse") == "collapse"
+    }
+    return box.moves != false or has_key(box, "mark") or has_key(box, "legend") or has_key(box, "dots") or box.kind != K_BLOCK and box.kind != K_FLEX and box.kind != K_GRID and box.kind != K_GROUP
+}
+
+# What "break-before" and "break-after" of a box come to: those of what is first or last in it are
+# meant for the box itself.
+alloc head := "auto"
+alloc tail := "auto"
+
+proc stronger(a, b) { return a == "column" or b == "column" ? "column" : avoids(a) or avoids(b) ? "avoid" : "auto" }
+
+# The pieces of what is in a box whose corner is at y in the strip
+proc collect(box, y) {
+    alloc from := length(pieces)
+    alloc begins_with := "auto"
+    alloc ends_with := "auto"
+    if box.ifc {
+        alloc lines := has_key(box, "lines") ? box.lines : []
+        alloc first := css.get(box.st, "orphans")
+        alloc last := css.get(box.st, "widows")
+        for i, line in lines {
+            alloc top := y + line[0]
+            alloc bottom := top + line[1]
+            for fr in line[3] {
+                if fr[0] == 3 {
+                    top := min(top, y + fr[1].y)
+                    bottom := max(bottom, y + fr[1].y + fr[1].h)
+                }
+            }
+            piece(top, bottom, false, false, 0)
+            pieces[length(pieces) - 1][7] := [i, length(lines), first, last]
+        }
+        floats_in(box, y)
+    } else {
+        for k in box.kids {
+            if not in_flow(k) {
+                continue
+            }
+            alloc st := k.st
+            alloc at := length(pieces)
+            alloc top := y + k.y
+            head := "auto"
+            tail := "auto"
+            if k.kind == K_ROW {
+                # (what is in a row may be higher than it)
+                alloc low := top + k.h
+                for c in k.kids {
+                    low := max(low, top + c.y + c.h)
+                }
+                piece(top, low, false, false, 0)
+            } elif k.fl != "none" {
+                append(floats, [top - k.mt, top + k.h])
+                continue
+            } elif box.kind == K_GRID or box.kind == K_FLEX and css.get(box.st, "flex-direction") != "column" or is_whole(k) {
+                piece(top, top + k.h, false, false, k.mt)
+            } else {
+                collect(k, top)
+                if length(pieces) == at {
+                    continue
+                }
+                pieces[at][4] := k.bt == 0 and k.pt == 0 ? max(pieces[at][4], k.mt) : k.mt
+            }
+            if avoids(css.get(st, "break-inside")) {
+                for i in at..length(pieces) {
+                    pieces[i][5] := pieces[i][5] or i > at
+                    pieces[i][2] := pieces[i][2] == false ? false : LATE
+                }
+            }
+            alloc before := stronger(css.get(st, "break-before"), head)
+            if at == from {
+                begins_with := before
+            } else {
+                before := stronger(before, ends_with)
+                pieces[at][3] := pieces[at][3] or before == "column"
+                pieces[at][5] := pieces[at][5] or before == "avoid"
+            }
+            ends_with := stronger(css.get(st, "break-after"), tail)
+        }
+    }
+    head := begins_with
+    tail := ends_with
+    # its frame belongs to what is first and last in it, and what is empty can be cut
+    alloc bottom := y + box.h
+    if length(pieces) == from {
+        if box.h > 0 {
+            piece(y, bottom, true, false, 0)
+        }
+        return true
+    }
+    pieces[from][0] := min(pieces[from][0], y)
+    alloc last := pieces[length(pieces) - 1]
+    alloc frame := box.bb + box.pb
+    if box.kind == K_TABLE {
+        # (the room below its last row gets lost at the end of a column)
+        last[1] += frame
+    } elif last[1] < bottom - frame - 0.02 {
+        piece(last[1], bottom, true, false, 0)
+    } else {
+        last[1] := max(last[1], bottom)
+    }
+    return true
+}
+
+proc floats_in(box, y) {
+    for k in box.kids {
+        if k.kind == K_INLINE {
+            floats_in(k, y)
+        } elif in_flow(k) and k.fl != "none" {
+            append(floats, [y + k.y - k.mt, y + k.y + k.h])
+        }
+    }
+}
+
+# In the order in which they stand, and those beside each other as one
+proc sorted() {
+    alloc list := pieces
+    pieces := []
+    alloc i := 1
+    loop i < length(list) and list[i][0] >= list[i - 1][0] { i += 1 }
+    if i < length(list) {
+        list := by_top(list)
+    }
+    for p in list {
+        alloc last := length(pieces) > 0 ? pieces[length(pieces) - 1] : false
+        if last != false and p[0] < last[1] - 0.02 and not p[3] {
+            last[1] := max(last[1], p[1])
+            last[6] := max(last[6], p[6])
+            last[2] := last[2] == false or p[2] == false ? false : max(last[2] == true ? 1 : last[2], p[2] == true ? 1 : p[2])
+            last[7] := last[7] == false ? p[7] : last[7]
+        } elif p[1] > p[0] or p[3] {
+            append(pieces, p)
+        }
+    }
+}
+
+# A float has to fit where the piece beside which it begins does, but what is beside its
+# lower part may go on in the next column.
+proc hang_floats() {
+    alloc at := 0
+    for f in length(floats) > 1 ? by_top(floats) : floats {
+        loop at < length(pieces) and pieces[at][1] <= f[0] + 0.02 { at += 1 }
+        if at < length(pieces) {
+            pieces[at][8] := max(pieces[at][8], f[1])
+        } else {
+            piece(f[0], f[1], false, false, 0)
+        }
+    }
+    floats := []
+}
+
+proc by_top(list) {
+    if length(list) < 2 {
+        return list
+    }
+    alloc half := length(list) // 2
+    alloc a := by_top(list[:half])
+    alloc b := by_top(list[half:])
+    alloc out := []
+    alloc i := 0
+    for p in a {
+        loop i < length(b) and b[i][0] < p[0] {
+            append(out, b[i])
+            i += 1
+        }
+        append(out, p)
+    }
+    return out + b[i:]
+}
+
+# --- where it is cut --------------------------------------------------------------------------------
+
+alloc bad := false             # is something in a column that does not fit?
+alloc short := 0               # how much higher the columns had to be for the next thing to fit
+
+# How good is a cut before piece i in a column that begins with piece s: 3 nothing speaks against
+# it, 2 it leaves too few lines alone, 1 the page asks to avoid it
+proc appeal(i, s) {
+    alloc p := pieces[i]
+    if p[5] {
+        return 1
+    }
+    if p[7] != false and p[7][0] > 0 {
+        alloc [at, count, first, last] := p[7]
+        if min(at, i - s) < first or count - at < last {
+            return 2
+        }
+    }
+    return 3
+}
+
+# Where each column begins, if they are so high: [place in the strip, does the page want it]
+proc cut_at(high) {
+    alloc starts := [[0, false]]
+    alloc from := 0
+    alloc room := high + 0.02
+    alloc s := 0
+    short := -1
+    bad := false
+    alloc i := 0
+    alloc n := length(pieces)
+    loop i < n {
+        alloc p := pieces[i]
+        if p[3] and i > s {
+            from := p[0] - max(0, p[4])
+            s := i
+            append(starts, [from, true])
+        }
+        alloc low := max(p[1], min(p[8], from + (i == s ? high : FAR)))
+        if low - from <= room {
+            i += 1
+            continue
+        }
+        if p[2] == false or p[2] == LATE and p[1] - p[0] <= room {
+            alloc more := low - from - high
+            short := short < 0 ? more : min(short, more)
+            if i == s {
+                # too high for any
+                bad := true
+                i += 1
+                continue
+            }
+            alloc best := i
+            alloc good := appeal(i, s)
+            alloc j := i - 1
+            loop j > s and good < 3 {
+                alloc its := appeal(j, s)
+                if its > good {
+                    best := j
+                    good := its
+                }
+                j -= 1
+            }
+            bad := bad or good == 1
+            if good == 2 and p[7] != false and p[7][0] > 0 {
+                # as many lines go to the next column as it wants, if enough are left here
+                alloc [at, count, first, last] := p[7]
+                best := i - max(0, at - max(count - last, at - min(at, i - s) + first))
+            }
+            s := best
+            i := best
+            from := pieces[best][0]
+            append(starts, [from, false])
+            continue
+        }
+        # it is cut where the column ends
+        if p[0] - from >= room {
+            from := p[0]
+            append(starts, [from, false])
+        }
+        loop p[1] - from > room and high > 0.5 and length(starts) < 10000 {
+            alloc more := p[1] - from - high
+            short := short < 0 ? more : min(short, more)
+            from += high
+            append(starts, [from, false])
+        }
+        s := i
+        i += 1
+    }
+    return starts
+}
+
+# How high columns are that share what is in the strip. The page may have said where some begin.
+proc fair(n, total) {
+    alloc runs := []
+    alloc from := 0
+    alloc tallest := 0
+    alloc top := 0
+    for i, p in pieces {
+        if p[3] and i > 0 {
+            append(runs, [p[0] - max(0, p[4]) - from, 1])
+            from := p[0] - max(0, p[4])
+        }
+        alloc joined := i > 0 and p[5]
+        if i > 0 and p[7] != false and p[7][0] > 0 {
+            alloc [at, count, first, last] := p[7]
+            joined := joined or at < first or count - at < last and count >= first + last
+        }
+        top := joined ? top : p[0]
+        tallest := p[2] == true ? tallest : max(tallest, p[6] - top)
+    }
+    append(runs, [total - from, 1])
+    alloc left := n - length(runs)
+    loop left > 0 {
+        alloc most := 0
+        for i, r in runs {
+            most := r[0] / r[1] > runs[most][0] / runs[most][1] ? i : most
+        }
+        runs[most][1] += 1
+        left -= 1
+    }
+    alloc high := tallest
+    for r in runs {
+        high := max(high, ceil(r[0] * 64.0 / r[1] - 0.01) / 64.0)
+    }
+    return high
+}
+
+# How high they are that only end where the page says it
+proc longest(total) {
+    alloc starts := [s[0] for s in cut_at(FAR)] + [total]
+    alloc most := 0
+    for i in 1..length(starts) {
+        most := max(most, starts[i] - starts[i - 1])
+    }
+    return most
+}
+
+proc balanced(n, total, limit) {
+    alloc high := fair(n, total)
+    alloc rounds := 0
+    loop limit == false or high < limit {
+        alloc starts := cut_at(high)
+        if not bad and length(starts) <= max(n, length([1 for s in starts if s[1]]) + 1) or short <= 0 {
+            break
+        }
+        rounds += 1
+        # (a long list need not be right to the pixel)
+        high += rounds > 60 ? max(short, high / 100) : short
+    }
+    return limit == false ? high : min(high, limit)
+}
+
+# --- moving it ----------------------------------------------------------------------------------------
+
+alloc begins := []             # where the columns begin in the strip
+alloc step := 0                # from one column to the next
+alloc tall := 0
+
+proc column_at(y) {
+    alloc a := 0
+    alloc b := length(begins) - 1
+    loop a < b {
+        alloc mid := (a + b + 1) // 2
+        if begins[mid][0] <= y + 0.02 { a := mid } else { b := mid - 1 }
+    }
+    return a
+}
+
+# How far what is at y in the strip is moved
+proc way_of(y) {
+    alloc i := column_at(y)
+    return [step * i, 0 - begins[i][0]]
+}
+
+# Move what is in a box whose corner was at y in the strip and which has moved by `gone`.
+proc spread(box, y, gone) {
+    if has_key(box, "memo") {
+        # the next time it is to be laid out as one again
+        dict_delete(box, "memo")
+    }
+    if box.ifc {
+        for line in has_key(box, "lines") ? box.lines : [] {
+            alloc to := way_of(y + line[0])
+            shift_line(line, to[0] - gone[0], to[1] - gone[1])
+        }
+        for e in has_key(box, "empties") ? box.empties : [] {
+            alloc to := way_of(y + e[1])
+            for at in [0, 2] { e[at] += to[0] - gone[0] }
+            for at in [1, 4] { e[at] += to[1] - gone[1] }
+        }
+    }
+    spread_kids(box, y, gone)
+}
+
+proc shift_line(line, dx, dy) {
+    if dx == 0 and dy == 0 {
+        return false
+    }
+    line[0] += dy
+    line[2] += dy
+    if length(line) > 4 {
+        line[4] += dx
+    }
+    for fr in line[3] {
+        if fr[0] == 1 {
+            fr[1] += dx
+            fr[2] += dy
+        } elif fr[0] == 2 {
+            fr[1] += dx
+            fr[2] += dx
+            fr[3] += dy
+            fr[4] += dy
+        } else {
+            fr[1].x += dx
+            fr[1].y += dy
+        }
+    }
+    return true
+}
+
+proc spread_kids(box, y, gone) {
+    for k in box.kids {
+        if k.kind == K_TEXT or k.kind == K_BR {
+            continue
+        }
+        if k.kind == K_INLINE {
+            spread_kids(k, y, gone)
+            continue
+        }
+        if has_key(k, "sy") {
+            alloc to := way_of(y + k.sy)
+            k.sx += to[0] - gone[0]
+            k.sy += to[1] - gone[1]
+        }
+        if not in_flow(k) or box.ifc and k.fl == "none" {
+            # (what stands in a line has moved with that)
+            continue
+        }
+        alloc top := y + k.y
+        alloc to := way_of(top)
+        k.x += to[0] - gone[0]
+        k.y += to[1] - gone[1]
+        if has_key(k, "end") {
+            dict_delete(k, "end")
+        }
+        cut_box(k, top)
+        if has_key(k, "cuts") {
+            if k.kind == K_ROW or is_whole(k) or box.kind == K_GRID or box.kind == K_FLEX and css.get(box.st, "flex-direction") != "column" {
+                dict_delete(k, "cuts")
+            } else {
+                spread(k, top, to)
+            }
+        }
+    }
+}
+
+# The parts of a box from `top` on, if it goes on in the next column
+proc cut_box(k, top) {
+    if has_key(k, "cuts") {
+        dict_delete(k, "cuts")
+    }
+    alloc first := column_at(top)
+    alloc last := column_at(max(top, top + k.h - 0.04))
+    if last <= first {
+        return false
+    }
+    alloc x0 := step * first
+    alloc y0 := top - begins[first][0]
+    k.cuts := []
+    for i in first..last + 1 {
+        alloc from := i == first ? y0 : 0
+        alloc to := i == last ? top + k.h - begins[i][0] : max(tall, from)
+        if k.kind == K_TABLE {
+            to := max(from, min(to, tall))
+        }
+        append(k.cuts, [step * i - x0, from - y0, k.w, to - from, i == first, i == last])
+    }
+    return true
+}
+
+# --- the whole ------------------------------------------------------------------------------------------
+
+proc spans(k) { return in_flow(k) and k.fl == "none" and css.get(k.st, "column-span") == "all" }
+
+# Put what is in the box into its columns, in a room cw wide. `inner` is its height if that is
+# known, else false, and `limit` the most it may be, or false.
+proc lay_out(box, cw, inner, limit) {
+    alloc st := box.st
+    alloc [n, wide, gap] := shares(st, cw)
+    alloc cx := box.bl + box.pl
+    alloc cy := box.bt + box.pt
+    alloc rtl := css.is_rtl(st)
+    alloc all := box.kids
+    alloc high := 0
+    box.ruled := []
+    # what goes across all columns ends those before it
+    alloc parts := [[]]
+    if not box.ifc {
+        for k in all {
+            if spans(k) {
+                append(parts, k)
+                append(parts, [])
+            } else {
+                append(parts[length(parts) - 1], k)
+            }
+        }
+    } else {
+        parts := [all]
+    }
+    if inner != false {
+        limit := limit == false ? inner : min(limit, inner)
+    }
+    for i, part in parts {
+        if type_of(part) == 6 {
+            lay(part, cw, inner, 0, false, false, 0, 0, new_fc())
+            part.x := cx + part.ml
+            high += part.mt
+            part.y := cy + high
+            high += part.h + part.mb
+            continue
+        }
+        if length(part) == 0 {
+            continue
+        }
+        alloc last := i == length(parts) - 1
+        alloc fill := last and css.get(st, "column-fill") == "auto"
+        box.kids := part
+        alloc room := limit == false ? false : max(1, limit - high)
+        high += one_strip(box, [n, wide, gap], inner, fill, room, cx + (rtl ? cw - wide : 0), cy + high, rtl)
+        box.kids := all
+    }
+    return high
+}
+
+proc one_strip(box, share, inner, fill, room, cx, cy, rtl) {
+    alloc [n, wide, gap] := share
+    alloc fc := new_fc()
+    alloc total := box.ifc ? lay_inline(box, wide, inner, cx, 0, 0, 0, fc) : lay_blocks(box, wide, inner, cx, 0, 0, 0, fc)
+    if fc.any {
+        total := max(total, clear_of(fc, "both"))
+    }
+    pieces := []
+    alloc frame := [box.h, box.bb, box.pb]
+    box.h := 0
+    box.bb := 0
+    box.pb := 0
+    collect(box, 0)
+    box.h := frame[0]
+    box.bb := frame[1]
+    box.pb := frame[2]
+    sorted()
+    hang_floats()
+    if length(pieces) > 0 {
+        total := max(total, pieces[length(pieces) - 1][1])
+    }
+    tall := fill ? (inner != false ? room : room == false ? longest(total) : min(room, longest(total))) : balanced(n, total, room)
+    begins := cut_at(tall)
+    pieces := []
+    step := rtl ? 0 - wide - gap : wide + gap
+    # (all of it is moved down to where the columns are)
+    alloc memo := has_key(box, "memo") ? box.memo : false
+    spread(box, 0, [0, 0 - cy])
+    if memo != false {
+        box.memo := memo
+    }
+    if css.get(box.st, "column-rule-style") != "none" and css.get(box.st, "column-rule-width") > 0 {
+        for i in 1..length(begins) {
+            append(box.ruled, [cx + step * i + (rtl ? wide + gap / 2.0 : 0 - gap / 2.0), cy, tall])
+        }
+    }
+    return tall
+}

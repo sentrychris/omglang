@@ -181,4 +181,4 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 logins write into an empty frame. 2. A review of `guard.omg`,
 `site.omg`, `net.omg`, `tls.omg`, `cookies.omg` by somebody who did not write them. 3. `Intl` with time zones. 4. Several
 requests at once: a page with 50 pictures waits for each. 5. Rights for a page on Windows: a token without any
-and a job object, which `process_start` cannot give yet. 6. Text in SVG, text in columns, animations that go by scrolling.
+and a job object, which `process_start` cannot give yet. 6. `subgrid`, animations that go by scrolling.

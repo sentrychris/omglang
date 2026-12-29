@@ -413,6 +413,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `layout.omg` | 5,560 | Where everything goes: blocks, lines, floats, what is placed by position; from the left or from the right. |
 | `flex.omg`, `grid.omg`, `tables.omg` | 3,190 | Flex boxes, grids and tables. |
 | `align.omg`, `tracks.omg` | 620 | How room is shared out; columns, rows and lines of a grid. |
+| `columns.omg` | 650 | Text in columns: how high they are, and where what stands in them is cut. |
 | `rolls.omg` | 510 | Boxes that scroll: how much there is in them, how far each is moved, what sticks. |
 | `controls.omg` | 360 | How buttons, fields, menus, sliders and bars look, and how large they are. |
 | `menus.omg` | 200 | Which lines a menu has, and which of them are chosen. |
@@ -846,6 +847,7 @@ comes out a little different from other browsers.
 | Drawings | what SVG adds: `fill`, `stroke` and its parts, `clip-path: url()`, `mask`, `filter: url()`, `marker` and the others, from attributes and from style sheets |
 | Lists and tables | `list-style` (every style with a name, texts, pictures), `counter-reset`, `counter-set`, `counter-increment`, `quotes`, `border-collapse`, `border-spacing`, `caption-side`, `table-layout` |
 | Flexbox | `flex` and its parts, `flex-direction`, `flex-wrap`, `justify-content`, `align-items`, `align-self`, `align-content`, `order`, `gap` |
+| Columns | `columns`, `column-count`, `column-width`, `column-gap`, `column-rule` and its parts, `column-fill`, `column-span`, `break-before`, `break-after`, `break-inside` with their older names, `orphans`, `widows` |
 | Grid | `grid` and `grid-template` with all their parts (`repeat()`, `fr`, `minmax()`, `fit-content()`, names of lines, areas), `grid-auto-columns`, `-rows` and `-flow`, `grid-column`, `grid-row`, `grid-area`, `gap`, the alignments of flex boxes and `justify-items`, `justify-self`, `place-items` and the like |
 
 The logical names (`margin-inline-start`, `padding-inline`,
@@ -927,6 +929,14 @@ with `accent-color` is drawn as in the other half if one could not see its mark 
   items on the lines they ask for or in the first free place (`dense`
   too), items over several columns and rows, and rows and columns that
   are added when the template has too few.
+- **Text in columns** (`columns.omg`): everything is laid out as one long
+  column first, and then cut into pieces that go beside each other. The
+  height is what the tallest piece that cannot be cut needs, or the whole
+  divided by the number of columns, and grows until the pieces have room.
+  Lines, pictures, rows of tables and boxes that cut off what is in them
+  stay whole, `break-before`, `break-after` and `break-inside`, `orphans`
+  and `widows` are heeded, and `column-span: all` ends the columns above
+  it. A box that is cut has no border at the cut.
 - **The page itself**: `<html>` is a box like others and may have
   margins, a width and a frame. Its background, or that of `<body>` if it
   has none, is painted behind the whole window.
@@ -1485,7 +1495,7 @@ change writes the text of the sheet anew, and the cascade reads that. The
 texts are those of Chromium, down to spaces and to which short property is
 put together from its parts. A sheet from another site cannot be read
 unless that site allows it. `el.style` shows only properties that this
-browser knows, so a script that looks for `"columnCount" in el.style`
+browser knows, so a script that looks for `"zoom" in el.style`
 learns the truth.
 
 What a page sends (`posts.omg`) is copied at that moment, with
@@ -2006,7 +2016,9 @@ Chromium's answer beside them.
 - **In CSS**: no `zoom`;
   in `@container` no `scroll-state()`; no perspective; what is scaled up is enlarged as a
   picture, letters too; no `border-image`; a background with `fixed` moves with its box; no
-  `subgrid`, no text in columns (`column-count`), no vertical writing;
+  `subgrid`, no vertical writing; text in columns has one row of them (no `column-height`),
+  a gradient behind a box that is cut begins anew in each column, and grids and flex boxes
+  are cut between their rows only;
   `scroll-behavior`, `scroll-snap-type` and `scroll-margin` change
   nothing, scripts cannot scroll a text area or the lines of a menu, and
   how far a box was scrolled is forgotten when you leave a page.
