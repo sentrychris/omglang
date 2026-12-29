@@ -8,6 +8,8 @@
 #   3. Servers that break or do not mean well (tests/mail/moods.omg).
 #   4. The postman, who fetches and sends for the window and the commands
 #      (tests/mail/postman.omg).
+#   5. Somebody at the window (tests/mail/window.omg), with the real browser for designed mails.
+#   6. Other programs that have a mail to send, and the command `mail` (tests/mail/hand.omg).
 #
 # Nothing here has ever been near the account of a person. Beside this it was tried by hand
 # with Dovecot and Postfix (tools/mail/README.md).
@@ -32,7 +34,7 @@ mkdir -p "$W/bin" "$W/home"
 export HOME="$W/home" TZ=UTC LANG=C.UTF-8
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR OMG_MAIL OMG_MAIL_ACCOUNTS OMG_KEYS DISPLAY LC_ALL
 
-PARTS=(tests/mail/{show,write,imap,smtp,moods,postman})
+PARTS=(tests/mail/{show,write,imap,smtp,moods,postman,window,hand} tools/mail/mail tools/browser/browser)
 JOBS=""
 for part in "${PARTS[@]}"; do
     ("$OMG_NATIVE" --check "$part.omg" > "$W/bin/${part##*/}.check" 2>&1
@@ -44,6 +46,9 @@ for part in "${PARTS[@]}"; do
     assert_eq "omg --check finds nothing wrong with $part" "" "$(cat "$W/bin/${part##*/}.check")"
     assert_contains "$part builds" "built" "$(cat "$W/bin/${part##*/}.build")"
 done
+
+mv "$W/bin/mail" "$W/bin/omg-mail"
+ln -s omg-mail "$W/bin/mail"
 
 if ! command -v python3 > /dev/null || ! command -v openssl > /dev/null; then
     echo "  - the rest is skipped (it needs python3 and openssl)"
@@ -64,7 +69,7 @@ ml_with() {
         case "${line[$i]}" in PORT-*) line[$i]="$(sed -E "s/.*\"${line[$i]#PORT-}\": ([0-9]+).*/\1/" "$d/ports")" ;; esac
     done
     mkdir -p "$d/home"
-    HOME="$d/home" OMG_MAIL="$d/box" timeout 100 "${line[@]}" > "$out" 2>&1 || echo "exit code $?" >> "$out"
+    HOME="$d/home" OMG_MAIL="$d/box" OMG_BROWSER="$W/bin/browser" timeout 100 "${line[@]}" > "$out" 2>&1 || echo "exit code $?" >> "$out"
     touch "$d/stop"
     wait $server
 }
@@ -85,6 +90,8 @@ MOODS=(usual inject full unsure cut silent garbage huge deep)
 for mood in "${MOODS[@]}"; do ml_with "mood-$mood" "--mood $mood" "$W/bin/moods" FOLDER $mood & JOBS="$JOBS $!"; done
 ml_with mood-strip "--without STARTTLS" "$W/bin/moods" FOLDER strip & JOBS="$JOBS $!"
 ml_with postman "" "$W/bin/postman" FOLDER & JOBS="$JOBS $!"
+ml_with window "" "$W/bin/window" FOLDER & JOBS="$JOBS $!"
+ml_with hand "" "$W/bin/hand" FOLDER & JOBS="$JOBS $!"
 ml_with postman-less "--without CONDSTORE,MOVE,LITERAL+" "$W/bin/postman" FOLDER & JOBS="$JOBS $!"
 wait $JOBS
 
@@ -98,6 +105,8 @@ assert_eq "SMTP" "21 right, 0 wrong" "$(cat "$W/smtp-tls.out")"
 assert_eq "SMTP that begins without TLS, and the older way to log in" "21 right, 0 wrong" "$(cat "$W/smtp-start.out")"
 for mood in "${MOODS[@]}" strip; do assert_eq "a server that is not as it should be: $mood" "$mood: right" "$(cat "$W/mood-$mood.out")"; done
 assert_eq "the postman fetches, sends, and does without a network" "52 right, 0 wrong" "$(cat "$W/postman.out")"
+assert_eq "somebody at the window" "76 right, 0 wrong" "$(cat "$W/window.out")"
+assert_eq "mails of other programs, and the command mail" "23 right, 0 wrong" "$(cat "$W/hand.out")"
 assert_eq "the same with a server that can do less" "52 right, 0 wrong" "$(cat "$W/postman-less.out")"
 
 end_suite
