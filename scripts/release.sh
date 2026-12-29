@@ -87,6 +87,17 @@ for kind in macos-arm64 macos-x64; do
     bin/omg --build src/omg.omg "$WORK/$kind/omg" --target "$kind"
 done
 
+# std/ui is made of many files, which lie in tools/ beside std/ as in the
+# repository, with fonts for the text of windows. For letters that these
+# do not have, a program takes the fonts of its system.
+mkdir -p "$WORK/ui/std" "$WORK/ui/tools/draw/fonts"
+cp std/ui.omg "$WORK/ui/std/"
+bin/omg scripts/imports.omg std/ui.omg | grep '^tools/' | while read -r file; do
+    mkdir -p "$WORK/ui/$(dirname "$file")"
+    cp "$file" "$WORK/ui/$file"
+done
+cp tools/draw/fonts/{Inter,LiberationSans,LiberationMono}-*.ttf tools/draw/fonts/{Inter,Liberation}-LICENSE.txt "$WORK/ui/tools/draw/fonts/"
+
 # What every archive of omg holds beside omg itself: it reads these from
 # the folder it is in.
 # folder NAME: start one, and print its path.
@@ -94,6 +105,7 @@ folder() {
     local dir="$WORK/$1"
     mkdir -p "$dir/bin"
     cp -R bin/std bin/x64 bin/omg_rt.h bin/raw_rt.h bin/omg_rt.js "$dir/bin/"
+    cp -R "$WORK/ui/." "$dir/bin/"
     cp -R examples "$dir/"
     cp LICENSE CHANGELOG.md "$dir/"
     echo "$dir"
