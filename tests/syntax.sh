@@ -518,6 +518,13 @@ names "of a module, in what is never compiled" 'import "std/str" as str\nif fals
 UndefinedIdentError: str.gone_b on line 3 in FILE
   3:34 | proc f() { return true ? 1 : str.gone_b(1) }
        |                                  ^^^^^^"
+names "beside a name that looks like one of raw mode" 'emit 1\n__typo(3)\nemit totel\n' \
+"UndefinedIdentError: __typo on line 2 in FILE
+  2:1 | __typo(3)
+      | ^^^^^^
+UndefinedIdentError: totel on line 3 in FILE
+  3:6 | emit totel
+      |      ^^^^^"
 names "of a module, in what is never compiled" 'import "std/math" as math\nif false { emit math.gone_a }\nproc f() { if false { return math.gone_b(1) } }\nif false { emit [math.gone for math in []] }\n' \
 "UndefinedIdentError: math.gone_a on line 2 in FILE
   2:22 | if false { emit math.gone_a }
