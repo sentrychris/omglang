@@ -1,4 +1,4 @@
-<!-- Translated from English page 0f64cedc. -->
+<!-- Translated from English page ea59f828. -->
 
 # Wzrok, słuch i ręce
 
@@ -40,6 +40,12 @@ Na nowym komputerze czytnik pomaga też w pierwszych krokach: naciśnij te klawi
 - `Ctrl+Shift+H`: lista nagłówków; `Enter` przechodzi do jednego z nich
 - `F7`: kursor na stronie, którym strzałki poruszają się po tekście
 - `H`, `Shift+H`, `1` do `6`: z kursorem, do następnego nagłówka, do poprzedniego, do następnego na tym poziomie
+
+### Listy na papierze
+
+Ze skanerem komputer przeczyta Ci list. Otwórz [Skanowanie](../programs/scan.md), zeskanuj
+stronę i przejdź do niej klawiszem `Tab`: czytnik ekranu mówi, co jest na niej napisane. To samo
+robi z plikami PDF, które są tylko obrazami, w programie [Dokumenty](../programs/documents.md).
 
 ## Bez myszy
 

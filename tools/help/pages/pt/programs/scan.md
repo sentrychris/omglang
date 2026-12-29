@@ -1,4 +1,4 @@
-<!-- Translated from English page 79096dbc. -->
+<!-- Translated from English page 72336665. -->
 
 # Digitalizar
 
@@ -30,6 +30,16 @@ várias recebem números. Isso se escolhe onde se escreve o nome.
 `Escape` para o scanner. Quando ele não está digitalizando, fecha a janela, e antes pergunta se há
 páginas que você não salvou.
 
+## As palavras
+
+“As palavras podem ser pesquisadas” está marcado. As palavras de cada página são lidas depois
+que ela é digitalizada, e salvas no PDF, onde ninguém as vê. Assim você pode encontrar a carta
+mais tarde pelo que ela diz, copiar dela e ouvi-la em voz alta. Uma página que estava ao
+contrário no scanner é girada.
+
+Isso acontece no seu computador. Nada é enviado a lugar nenhum. O que é escrito à mão não é
+lido, e nas imagens JPEG e PNG não há lugar para palavras.
+
 ## Cópias
 
 “Imprimir…” ou `Ctrl+P` passa as páginas para a janela que [imprime](print.md). Lá você escolhe a
@@ -55,3 +65,4 @@ que precisam de um driver próprio não funcionam.
 - Em um cabo USB pode levar alguns segundos até ele aparecer
 
 No terminal há os comandos [scan](../commands/scan.md) e [scanners](../commands/scanners.md).
+[ocr](../commands/ocr.md) lê imagens que você já tem.
