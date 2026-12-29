@@ -1,0 +1,187 @@
+;;;omg
+
+# tools/code/git/askpass.omg
+#
+# git and ssh ask for names, passwords and passphrases through a program (GIT_ASKPASS, SSH_ASKPASS), and for the words of a commit through an
+# editor (GIT_EDITOR). This is that program: the editor started again. It asks the window that started git, over a socket that only this user
+# can open, and gives back what was answered. An answer goes through the pipes of git and is written down nowhere, also not in the log.
+#
+#     alloc a := askpass.Server(wb)
+#     a.env()                         # for git: what makes it ask here
+#     a.close()
+
+import "std/json" as json
+import "std/files" as files
+import "std/path" as path
+import "std/str" as str
+import "../base/run.omg" as run
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "say.omg" as say
+
+alloc HERE := "OMG_CODE_ASK"           # where the window listens, in the environment of git
+alloc WORD := "OMG_CODE_ASK_WORD"      # what tells it that it was asked by a git of its own
+alloc QUIET := "OMG_CODE_ASK_QUIET"    # nobody is to be asked: a fetch that nobody wished
+alloc LONGEST := 1000000
+
+# --- the program that git starts --------------------------------------------------------------------
+
+# Was this program started by git as the one that asks? Then it is given one word, which is no file.
+proc is_asked(words: [String]): Bool { return env_get(HERE) != none and length(words) == 1 and words[0][:1] != "-" and not file_exists(words[0]) }
+
+proc talk(what: Dict): String? {
+    alloc where := env_get(HERE) ?? ""
+    alloc h := none
+    try {
+        h := where[:5] == "unix:" ? tcp_connect(where, 0) : tcp_connect("127.0.0.1", int(where))
+    } except { return none }
+    alloc out := string_bytes(json.stringify({**what, word: env_get(WORD) ?? ""}) + "\n")
+    alloc at := 0
+    loop at < length(out) { at += tcp_write(h, out, at) }
+    alloc got := []
+    loop true {
+        alloc b := tcp_read(h, 65536)
+        if length(b) == 0 { break }
+        append(got, bytes_to_string(b))
+    }
+    tcp_close(h)
+    try { return json.parse(list_join(got, "")).answer } except { return none }
+}
+proc serve_ask(words: [String]) {
+    if env_get(QUIET) != none { exit(1) }
+    alloc a := talk({ask: words[0]})
+    if a == none { exit(1) }
+    emit a
+    return none
+}
+proc serve_editor(words: [String]) {
+    if length(words) == 0 or talk({edit: path.is_abs(words[0]) ? words[0] : path.join(current_dir, words[0])}) != "saved" { exit(1) }
+    return none
+}
+
+# --- the window ------------------------------------------------------------------------------------------
+
+class Server {
+    alloc listener := none
+    alloc where := ""
+    alloc folder := ""
+    alloc word := ""
+    alloc asked := []                  # questions that wait for the one that is open
+    alloc open := false
+
+    proc init(wb) {
+        self.wb := wb
+        self.word := list_join([f"{b:02x}" for b in random_bytes(24)], "")
+        try {
+            if util.WINDOWS {
+                self.listener := tcp_listen("127.0.0.1", 0)
+                alloc at := tcp_local(self.listener)
+                self.where := at[str_find(at, ":") + 1:]
+            } else {
+                self.folder := files.temp_dir("omg-code")
+                chmod(self.folder, 448)
+                self.where := "unix:" + path.join(self.folder, "ask")
+                self.listener := tcp_listen(self.where, 0)
+            }
+        } except e {
+            wb.output.channel("Git").line(f"git cannot ask for passwords here: {e}")
+            self.listener := none
+            return none
+        }
+        wb.win.hear(self.listener, proc() { self.accept() })
+    }
+    proc accept() {
+        alloc h := none
+        try { h := tcp_accept(self.listener) } except { return none }
+        alloc got := []
+        alloc size := 0
+        self.wb.win.hear(h, proc() {
+            alloc b := bytes_repeat(0, 0)
+            try { b := tcp_read(h, 65536) } except { }
+            size += length(b)
+            append(got, bytes_to_string(b))
+            if length(b) > 0 and b[-1] != 10 and size < LONGEST { return none }
+            self.wb.win.deaf(h)
+            alloc m := none
+            try { m := json.parse(list_join(got, "")) } except { }
+            if type_of(m) != 6 or m.word != self.word { return tcp_close(h) }
+            return self.answer(m, proc(a) {
+                try {
+                    alloc out := string_bytes(json.stringify({answer: a}))
+                    alloc at := 0
+                    loop at < length(out) { at += tcp_write(h, out, at) }
+                } except { }
+                tcp_close(h)
+            })
+        })
+        return none
+    }
+    proc answer(m, fn) {
+        if has_key(m, "edit") { return self.edit(m.edit, fn) }
+        append(self.asked, [m.ask ?? "", fn])
+        return self.next()
+    }
+    proc next() {
+        if self.open or length(self.asked) == 0 { return none }
+        self.open := true
+        alloc [says, fn] := self.asked[0]
+        self.asked := self.asked[1:]
+        proc done(a) {
+            fn(a)
+            self.open := false
+            return self.next()
+        }
+        # Is this the computer that it says it is?
+        if str_find(says, "(yes/no") >= 0 {
+            alloc parts := says[:str_find(says, "(yes/no")]
+            return say.ask(self.wb, "Do you trust this computer?", parts, ["Yes"], proc(a) { done(a == "Yes" ? "yes" : "no") })
+        }
+        alloc lower := str.to_lower(says[:60])
+        loop length(says) > 0 and says[-1] in [" ", ":", "\n"] { says := says[:length(says) - 1] }
+        # all but a name is a secret
+        return say.line(self.wb, "Git: " + says, "", str_find(lower, "username") < 0, done)
+    }
+    # A file that git wants to have written, and waits until its tab is closed.
+    proc edit(file, fn) {
+        alloc uri := uris.of_path(file)
+        alloc wb := self.wb
+        alloc p := wb.editors.open(uri, {pinned: true, focus: true})
+        if p == none { return fn(none) }
+        alloc stop := none
+        stop := wb.editors.on_close.on(proc(e) {
+            if wb.editors.find(uri) != none { return none }
+            stop()
+            return fn("saved")
+        })
+        return none
+    }
+    # What git gets in its environment, so that it asks here.
+    proc env(): Dict {
+        if self.listener == none { return {} }
+        alloc own := run.own("git-editor")
+        alloc out := {}
+        out[HERE] := self.where
+        out[WORD] := self.word
+        # it has to be one word: a program that was not built (omg code.omg) is several, and then nobody can be asked
+        if length(own) == 3 {
+            out := {**out, GIT_ASKPASS: own[0], SSH_ASKPASS: own[0], SSH_ASKPASS_REQUIRE: "force"}
+            if env_get("DISPLAY") == none { out["DISPLAY"] := ":0" }
+        }
+        return out
+    }
+    # The same, for a commit whose message is written in a tab.
+    proc editor(): String { return list_join(["'" + quoted(w) + "'" for w in run.own("git-editor")], " ") }
+    proc close() {
+        if self.listener == none { return none }
+        self.wb.win.deaf(self.listener)
+        tcp_close(self.listener)
+        self.listener := none
+        if self.folder != "" { try { files.remove_tree(self.folder) } except { } }
+        return none
+    }
+}
+proc quoted(w: String): String {
+    alloc out := ""
+    for c in w { out += c == "'" ? "'\\''" : c }
+    return out
+}

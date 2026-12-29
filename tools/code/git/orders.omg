@@ -1,0 +1,1184 @@
+;;;omg
+
+# tools/code/git/orders.omg
+#
+# What the user can tell git to do: every command `git.*`, with its questions, as VS Code has them. Which menus they are in is in contributes.omg.
+#
+# A command can be about many things: a source control, rows of its view, a group of them, an address, or nothing, and then it is about the file
+# or the repository in use. aim() finds out.
+
+import "std/path" as path
+import "std/str" as str
+import "std/regex" as regex
+import "std/time" as time
+import "std/files" as files
+import "../../ui/files.omg" as chooser
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "repo.omg" as repo
+import "parse.omg" as parse
+import "model.omg" as model
+import "links.omg" as links
+import "say.omg" as say
+
+alloc SKIPS := ["untracked", "ignored"]
+
+# "3 days ago"
+proc ago(ms: Int): String {
+    alloc s := (time_ms() - ms) // 1000
+    if s < 30 { return "now" }
+    for each in [[31536000, "yr"], [2592000, "mo"], [604800, "wk"], [86400, "day"], [3600, "hr"], [60, "min"]] {
+        if s >= each[0] {
+            alloc n := s // each[0]
+            return f"{n} {each[1]}{n == 1 ? "" : "s"} ago"
+        }
+    }
+    return f"{s} secs ago"
+}
+# What a branch may be called: what git does not take becomes the character of git.branchWhitespaceChar.
+proc clean_name(name: String, by: String): String {
+    alloc s := str.trim(name)
+    loop s[:1] == "-" { s := s[1:] }
+    return regex.replace_all("^\\.|/\\.|\\.\\.|~|\\^|:|/$|\\.lock$|\\.lock/|\\\\|\\*|\\s|\\.$|\\[|\\]$", s, by)
+}
+
+class Orders {
+    proc init(wb, m: model.Model) {
+        self.wb := wb
+        self.model := m
+        self.made := {}
+        self.add_all()
+    }
+    proc set(id: String) { return self.wb.settings.get("git." + id) }
+    proc put(id: String, value) { return self.wb.settings.set("git." + id, value, "user", "") }
+    proc on(id: String, fn: Proc) {
+        self.made[id] := proc(args) { return fn(self.aim(args)) }
+        return none
+    }
+
+    # --- what it is about -------------------------------------------------------------------------
+
+    # {hold: or none, files: resources, uri: "" or an address, more: what came behind, given: was anything named?}
+    proc aim(args): Dict {
+        alloc out := {hold: none, files: [], uri: "", more: none, given: false, item: none, raw: args}
+        proc one(v) {
+            if type_of(v) == 5 {
+                for x in v { one(x) }
+                return none
+            }
+            if type_of(v) == 4 {
+                if out.uri == "" { out.uri := v } else { out.more := v }
+                return none
+            }
+            if type_of(v) != 6 { return none }
+            if has_key(v, "group") and has_key(v, "kind") {
+                append(out.files, v)
+                out.hold := v.hold
+            } elif has_key(v, "groups") and has_key(v, "scm") { if has_key(v, "hold") { out.hold := v.hold } } elif has_key(v, "r") and has_key(v, "g_tree") { out.hold := v } elif has_key(v, "about") {
+                # a row of a view: the menu names it and all that are chosen
+                out.item := v
+                one(v.about)
+            } elif has_key(v, "item") and has_key(v, "items") {
+                out.item := v.item
+                one(v.items)
+            } elif has_key(v, "uri") and has_key(v, "widget") { out.uri := v.uri } else { out.more := v }
+            out.given := true
+            return none
+        }
+        one(args)
+        if out.hold == none and out.uri != "" { out.hold := self.model.of_uri(out.uri) }
+        return out
+    }
+    # The repository that is meant; with several, and none named, the user says which.
+    proc with_hold(a: Dict, fn: Proc) {
+        if a.hold != none { return fn(a.hold) }
+        alloc all := self.model.holds
+        if length(all) == 0 {
+            self.wb.notify.info("There are no available repositories", [])
+            return none
+        }
+        if length(all) == 1 { return fn(all[0]) }
+        alloc first := none
+        alloc p := self.wb.editors.active
+        if p != none { first := self.model.of_uri(p.uri) }
+        if first == none { first := self.model.active() }
+        alloc order := [*(first == none ? [] : [first]), *[h for h in all if first == none or h.top != first.top]]
+        self.wb.quick.pick([{text: h.r.name(), detail: h.head_name() + " - " + h.top, icon: "repo", hold: h} for h in order], {hint: "Choose a repository", sort: false}, proc(it) { return it == none ? none : fn(it.hold) })
+        return none
+    }
+    # The files that are meant: the rows, or the one in use.
+    proc files_of(a: Dict, groups: [String]): [Dict] {
+        if length(a.files) > 0 { return [f for f in a.files if f.group in groups] }
+        alloc uri := a.uri
+        if uri == "" {
+            alloc p := self.wb.editors.active
+            if p == none { return [] }
+            uri := p.uri
+        }
+        alloc h := self.model.of_uri(uri)
+        if h == none { return [] }
+        alloc where := uri[:4] == "git:" ? model.version_of(uri).path : uris.to_path(uri)
+        for g in groups { for f2 in {merge: h.merge, index: h.index, workingTree: h.tree, untracked: h.untracked}[g] { if f2.path == where { return [f2] } } }
+        return []
+    }
+    # fn(hold, resources) for each repository in turn.
+    proc by_hold(list: [Dict], fn: Proc) {
+        # by their folders: two of them must not be compared, they know each other
+        alloc tops := {}
+        for f in list { tops[f.hold.top] := f.hold }
+        for top, h in tops { fn(h, [f2 for f2 in list if f2.hold.top == top]) }
+        return none
+    }
+
+    # --- when it goes wrong ---------------------------------------------------------------------------
+
+    # Tells what went wrong. Returns whether all is well.
+    proc fine(r: Dict): Bool {
+        if r.code == 0 { return true }
+        alloc wb := self.wb
+        alloc log := {title: "Open Git Log", run: proc() { self.model.log.show(false) }}
+        alloc show := {title: "Show Changes", run: proc() { wb.commands.run("workbench.view.scm", none) }}
+        alloc out := bytes_to_string(r.stdout[:20000])
+        alloc whole := {title: "Show Command Output", run: proc() { self.show_text("git output", list_join([w for w in r.words], " ") + "\n\n" + r.stderr + out) }}
+        proc error(text, more) { return wb.notify.error(text, more) }
+        match r.kind {
+            case "DirtyWorkTree" { error("Please clean your repository working tree before checkout.", [log, whole]) }
+            case "PushRejected" { error("Can't push refs to remote. Try running \"Pull\" first to integrate your changes.", [{title: "Pull", run: proc() { wb.commands.run("git.pull", none) }}, log, whole]) }
+            case "ForcePushWithLeaseRejected", "ForcePushWithLeaseIfIncludesRejected" { error("Can't force push refs to remote. The tip of the remote-tracking branch has been updated since the last checkout. Try running \"Pull\" first to pull the latest changes from the remote branch first.", [log, whole]) }
+            case "Conflict" {
+                if length(r.words) > 0 and "cherry-pick" in r.words { wb.notify.warn("There were merge conflicts while cherry picking the changes. Resolve the conflicts before committing them.", [show]) } elif "stash" in r.words {
+                    wb.notify.warn("There are merge conflicts while applying the stash. Please resolve them before committing your changes.", [show])
+                } else { wb.notify.warn("There are merge conflicts. Please resolve them before committing your changes.", [show]) }
+            }
+            case "UnmergedChanges" { wb.notify.warn("There are merge conflicts. Please resolve them before committing your changes.", [show]) }
+            case "AuthenticationFailed" {
+                alloc at := str_find(r.stderr, "for '")
+                alloc where := at < 0 ? "" : r.stderr[at + 5:]
+                error(at < 0 ? "Failed to authenticate to git remote." : f"Failed to authenticate to git remote:\n\n{where[:str_find(where, "'")]}", [log, whole])
+            }
+            case "NoUserNameConfigured" { error("Make sure you configure your \"user.name\" and \"user.email\" in git.", [{title: "Configure...", run: proc() { self.name_user() }}, log]) }
+            case "EmptyCommitMessage" { wb.notify.info("Commit operation was cancelled due to empty commit message.", []) }
+            case "CherryPickEmpty" { wb.notify.info("The changes are already present in the current branch.", []) }
+            case "NoGit" { error("Git was not found. Install it, or say in the setting \"git.path\" where it is.", []) }
+            case "RepositoryIsLocked" { error("Another git process seems to be running in this repository. Wait for it, or remove the file index.lock in its .git folder if there is none.", [log, whole]) }
+            else {
+                alloc says := repo.says(r)
+                error(says == "" ? "Git error" : "Git: " + says, [log, whole])
+            }
+        }
+        return false
+    }
+    proc told(): Proc { return proc(r) { self.fine(r) } }
+    # A text without a file, to look at.
+    proc show_text(name: String, text: String) { return self.wb.commands.run("_code.showText", [name, text]) }
+    # Who writes the commits: asked for and given to git for all repositories.
+    proc name_user() {
+        alloc wb := self.wb
+        wb.quick.input({hint: "Your name", says: "Commits carry the name of who made them (user.name)"}, proc(name) {
+            if (name ?? "") == "" { return none }
+            wb.quick.input({hint: "you@example.com", says: "And an address of e-mail (user.email)"}, proc(mail) {
+                if (mail ?? "") == "" { return none }
+                alloc g := self.model.git
+                g.start(".", ["config", "--global", "user.name", name], {}, proc(r) {
+                    if self.fine(r) { g.start(".", ["config", "--global", "user.email", mail], {}, self.told()) }
+                })
+                return none
+            })
+            return none
+        })
+        return none
+    }
+
+    # --- into the index and out of it ---------------------------------------------------------------------
+
+    proc add_files() {
+        alloc wb := self.wb
+        self.on("git.stage", proc(a) {
+            alloc list := self.files_of(a, ["workingTree", "untracked", "merge"])
+            if length(list) == 0 { return none }
+            return self.stage_all_of(list)
+        })
+        self.on("git.stageFile", proc(a) { return self.stage_all_of(self.files_of(a, ["workingTree", "untracked", "merge"])) })
+        self.on("git.stageAll", proc(a) { return self.with_hold(a, proc(h) {
+            alloc list := [*h.tree, *h.untracked]
+            # a conflict is not solved by staging all the rest
+            if length(h.merge) > 0 {
+                return self.fights(h.merge, proc(solved) { return length(solved) + length(list) == 0 ? none : self.stage(h, [f.name for f in [*solved, *list]]) })
+            }
+            return self.set("untrackedChanges") == "mixed" and length(list) > 0 ? h.r.add_all(false, self.told()) : self.stage(h, [f.name for f in h.tree])
+        }) })
+        self.on("git.stageAllTracked", proc(a) { return self.with_hold(a, proc(h) { return self.stage(h, [f.name for f in h.tree if f.kind not in SKIPS]) }) })
+        self.on("git.stageAllUntracked", proc(a) { return self.with_hold(a, proc(h) { return self.stage(h, [f.name for f in [*h.tree, *h.untracked] if f.kind in SKIPS]) }) })
+        self.on("git.stageAllMerge", proc(a) { return self.with_hold(a, proc(h) { return self.fights(h.merge, proc(solved) { return self.stage(h, [f.name for f in solved]) }) }) })
+        self.on("git.unstage", proc(a) { return self.by_hold(self.files_of(a, ["index"]), proc(h, list) { return h.r.unstage(names_of(list), self.told()) }) })
+        self.on("git.unstageFile", proc(a) { return self.by_hold(self.files_of(a, ["index"]), proc(h, list) { return h.r.unstage(names_of(list), self.told()) }) })
+        self.on("git.unstageAll", proc(a) { return self.with_hold(a, proc(h) { return h.r.unstage_all(self.told()) }) })
+        self.on("git.clean", proc(a) { return self.discard(self.files_of(a, ["workingTree", "untracked"])) })
+        self.on("git.cleanAll", proc(a) { return self.with_hold(a, proc(h) { return self.discard(h.tree) }) })
+        self.on("git.cleanAllTracked", proc(a) { return self.with_hold(a, proc(h) { return self.discard([f for f in h.tree if f.kind not in SKIPS]) }) })
+        self.on("git.cleanAllUntracked", proc(a) { return self.with_hold(a, proc(h) { return self.discard([f for f in [*h.tree, *h.untracked] if f.kind in SKIPS]) }) })
+        self.on("git.ignore", proc(a) { return self.by_hold(self.files_of(a, ["workingTree", "untracked"]), proc(h, list) { return self.ignore(h, [f.name for f in list]) }) })
+        self.on("_git.ignoreFolder", proc(a) { return self.ignore(a.hold, [a.uri + "/"]) })
+        self.on("git.rename", proc(a) {
+            alloc uri := a.uri != "" ? a.uri : (wb.editors.active == none ? "" : wb.editors.active.uri)
+            alloc h := self.model.of_uri(uri)
+            if h == none { return none }
+            alloc p := uris.to_path(uri)
+            alloc name := h.r.inside(p)
+            wb.quick.input({hint: "New name", value: name, says: "Please provide the new path, from the folder of the repository"}, proc(to) {
+                if (to ?? "") == "" or to == name { return none }
+                return h.r.order("Move", ["mv", "--", name, to], {}, proc(r) { if self.fine(r) { wb.editors.open(uris.of_path(h.r.whole(to)), {}) } })
+            })
+            return none
+        })
+        self.on("git.delete", proc(a) {
+            alloc uri := a.uri != "" ? a.uri : (wb.editors.active == none ? "" : wb.editors.active.uri)
+            alloc h := self.model.of_uri(uri)
+            if h == none { return none }
+            alloc name := h.r.inside(uris.to_path(uri))
+            return say.warn(wb, f"Are you sure you want to delete '{path.basename(name)}'?", "It is removed from the folder and, with the next commit, from the repository.", ["Delete"], proc(yes) { if yes != none { h.r.remove([name], false, self.told()) } })
+        })
+        return none
+    }
+    proc stage(h, names: [String]) { return length(names) == 0 ? none : h.r.add(names, false, self.told()) }
+    proc stage_all_of(list: [Dict]) {
+        alloc fights := [f for f in list if f.group == "merge"]
+        alloc rest := [f for f in list if f.group != "merge"]
+        return self.fights(fights, proc(solved) { return self.by_hold([*rest, *solved], proc(h, some) { return self.stage(h, names_of(some)) }) })
+    }
+    # Files in conflict can be staged when it is solved, or when the user says so. Those that one side has deleted are kept or deleted.
+    proc fights(list: [Dict], fn: Proc) {
+        alloc solved := []
+        alloc open := []
+        alloc gone := []
+        for f in list {
+            if f.kind in ["deleted-by-them", "deleted-by-us"] { append(gone, f) } elif f.kind in ["both-modified", "both-added"] and not has_marks(f.path) { append(solved, f) } else { append(open, f) }
+        }
+        proc next() {
+            if length(gone) == 0 { return fn(solved) }
+            alloc f := gone[0]
+            gone := gone[1:]
+            alloc theirs := f.kind == "deleted-by-them"
+            return say.ask(self.wb, f"File \"{path.basename(f.path)}\" was deleted by {theirs ? "them" : "us"} and modified by {theirs ? "us" : "them"}.\n\nWhat would you like to do?", "", [theirs ? "Keep Our Version" : "Keep Their Version", "Delete File"], proc(answer) {
+                if answer == none { return none }
+                if answer == "Delete File" { return f.hold.r.remove([f.name], false, proc(r) { if self.fine(r) { next() } }) }
+                append(solved, f)
+                return next()
+            })
+        }
+        if length(open) == 0 { return next() }
+        return say.warn(self.wb, length(open) > 1 ? f"Are you sure you want to stage {length(open)} files with merge conflicts?" : f"Are you sure you want to stage {path.basename(open[0].path)} with merge conflicts?", "", ["Yes"], proc(yes) {
+            if yes == none { return none }
+            solved := [*solved, *open]
+            return next()
+        })
+    }
+    # Back to what git has; files that it does not know go into the trash or away.
+    proc discard(list: [Dict]) {
+        alloc wb := self.wb
+        alloc known := [f for f in list if f.kind not in SKIPS]
+        alloc new := [f for f in list if f.kind in SKIPS]
+        if length(list) == 0 { return none }
+        alloc trash := self.set("discardUntrackedChangesToTrash") != false and has_key(wb.files, "operate")
+        proc one(l) { return path.basename(l[0].path) }
+        alloc lost := "This is IRREVERSIBLE!\nYour current working set will be FOREVER LOST if you proceed."
+        proc go(some) {
+            alloc rest := [f for f in some if f.kind in SKIPS]
+            self.by_hold([f for f in some if f.kind not in SKIPS], proc(h, l) {
+                alloc subs := [f.name for f in l if f.sub != ""]
+                alloc plain := [f.name for f in l if f.sub == ""]
+                if length(plain) > 0 { h.r.checkout_files(plain, "", proc(r) { self.after_discard(l, r) }) }
+                if length(subs) > 0 { h.r.turn("SubmoduleUpdate", proc(done) { h.r.many(["submodule", "update"], subs, done) }, self.told()) }
+            })
+            if length(rest) == 0 { return none }
+            if trash { return wb.files.operate([{"delete": f.uri, trash: true} for f in rest], {label: "Discard Changes"}, proc(e) {
+                if (e ?? "") != "" { wb.notify.error(e, []) }
+                for f in rest { f.hold.r.refresh() }
+            }) }
+            return self.by_hold(rest, proc(h, l) { return h.r.clean([f.name for f in l], self.told()) })
+        }
+        alloc says := ""
+        alloc detail := ""
+        alloc yes := ""
+        if length(new) > 0 {
+            alloc single := length(new) == 1
+            says := single ? f"Are you sure you want to DELETE the following untracked file: '{one(new)}'?" : f"Are you sure you want to DELETE the {length(new)} untracked files?"
+            detail := trash ? (single ? "You can restore this file from the Trash." : "You can restore these files from the Trash.") : (single ? "This is IRREVERSIBLE!\nThis file will be FOREVER LOST if you proceed." : "This is IRREVERSIBLE!\nThese files will be FOREVER LOST if you proceed.")
+            yes := trash ? "Move to Trash" : (single ? "Delete File" : f"Delete All {length(new)} Files")
+        }
+        if length(known) == 0 { return say.warn(wb, says, detail, [yes], proc(a) { return a == none ? none : go(new) }) }
+        if length(new) > 0 {
+            alloc only := length(known) == 1 ? "Discard 1 Tracked File" : f"Discard All {length(known)} Tracked Files"
+            alloc also := length(known) == 1 ? f"Are you sure you want to discard changes in '{one(known)}'?" : f"Are you sure you want to discard ALL changes in {length(known)} files?"
+            return say.warn(wb, says, f"{trash ? detail + "\n\n" : ""}{also}\n\n{lost}", [f"Discard All {length(list)} Files", only], proc(a) { return a == none ? none : go(a == only ? known : list) })
+        }
+        alloc single2 := length(known) == 1
+        if length([f for f in known if f.kind != "deleted"]) == 0 {
+            return say.ask(wb, single2 ? f"Are you sure you want to restore '{one(known)}'?" : f"Are you sure you want to restore ALL {length(known)} files?", "", [single2 ? "Restore File" : f"Restore All {length(known)} Files"], proc(a) { return a == none ? none : go(known) })
+        }
+        return say.warn(wb, single2 ? f"Are you sure you want to discard changes in '{one(known)}'?" : f"Are you sure you want to discard ALL changes in {length(known)} files?", lost, [single2 ? "Discard File" : f"Discard All {length(known)} Files"], proc(a) { return a == none ? none : go(known) })
+    }
+    # An open text that was changed on the disk by that is read again, also when it had changes of its own: they were to go.
+    proc after_discard(list, r) {
+        if not self.fine(r) { return none }
+        for f in list {
+            alloc m := self.wb.files.get(f.uri)
+            if m != none { self.wb.files.revert(m) }
+        }
+        return none
+    }
+    proc ignore(h, names: [String]) {
+        alloc wb := self.wb
+        alloc file := h.r.whole(".gitignore")
+        alloc uri := uris.of_path(file)
+        alloc was := ""
+        try { if file_exists(file) { was := read_file(file) } } except { }
+        alloc end := str_find(was, "\r\n") >= 0 ? "\r\n" : "\n"
+        alloc text := was
+        if text != "" and text[-1:] != "\n" { text += end }
+        # a name is a pattern there: what has a meaning loses it
+        for n in names {
+            alloc s := ""
+            for c in n { s += c in ["\\", "*", "?", "["] ? "\\" + c : c }
+            if s[-1:] == " " { s := s[:length(s) - 1] + "\\ " }
+            text += "/" + s + end
+        }
+        alloc m := wb.files.get(uri)
+        if m != none and m.is_dirty() {
+            m.edit([{range: [m.line_count() - 1, m.line_size(m.line_count() - 1), m.line_count() - 1, m.line_size(m.line_count() - 1)], text: text[length(was):]}])
+            return none
+        }
+        try { files.save(file, string_bytes(text)) } except e {
+            wb.notify.error(f"Could not write {file}: {e}", [])
+            return none
+        }
+        h.r.refresh()
+        return wb.editors.open(uri, {preview: true})
+    }
+
+    # --- commits ----------------------------------------------------------------------------------------------
+
+    proc add_commits() {
+        alloc kinds := {
+            commit: {}, commitAmend: {amend: true}, commitSigned: {signoff: true}, commitStaged: {all: false}, commitStagedSigned: {all: false, signoff: true}, commitStagedAmend: {all: false, amend: true},
+            commitAll: {all: true}, commitAllSigned: {all: true, signoff: true}, commitAllAmend: {all: true, amend: true}, commitEmpty: {empty: true}
+        }
+        for name, how in kinds {
+            self.on("git." + name, proc(a) { return self.with_hold(a, proc(h) { return self.commit(h, {**how, after: type_of(a.more) == 6 ? a.more.after ?? none : none}) }) })
+            self.on(f"git.{name}NoVerify", proc(a) { return self.with_hold(a, proc(h) { return self.commit(h, {**how, no_verify: true}) }) })
+        }
+        self.on("git.undoCommit", proc(a) { return self.with_hold(a, proc(h) { return self.undo(h) }) })
+        self.on("git.restoreCommitTemplate", proc(a) { return self.with_hold(a, proc(h) { return h.source.set_value(template_of(h)) }) })
+        self.on("git.commitMessageAccept", proc(a) {
+            alloc p := self.wb.editors.active
+            return p == none ? none : p.save({reason: "explicit"}, proc(ok) { if ok { self.wb.editors.close(p, proc(x) { }) } })
+        })
+        self.on("git.commitMessageDiscard", proc(a) {
+            alloc p := self.wb.editors.active
+            if p == none or p.editor == none { return none }
+            alloc m := p.editor.model
+            alloc last := m.line_count() - 1
+            m.edit([{range: [0, 0, last, m.line_size(last)], text: ""}])
+            return p.save({reason: "explicit"}, proc(ok) { if ok { self.wb.editors.close(p, proc(x) { }) } })
+        })
+        return none
+    }
+    # The questions before a commit, one after the other, and then it. how: all, amend, signoff, empty, no_verify, after ("", "push", "sync" or none: as the setting says).
+    proc commit(h, how: Dict) {
+        alloc wb := self.wb
+        alloc r := h.r
+        alloc yes := how
+        alloc smart := self.set("enableSmartCommit") == true
+        alloc wants_editor := false
+        alloc steps := []
+        proc next() {
+            if length(steps) == 0 { return none }
+            alloc fn := steps[0]
+            steps := steps[1:]
+            return fn()
+        }
+        # files that are not saved
+        append(steps, proc() {
+            alloc ask := self.set("promptToSaveFilesBeforeCommit") ?? "always"
+            if ask in ["never", false] or (yes.empty ?? false) { return next() }
+            alloc dirty := [m for m in wb.files.dirty() if r.inside(uris.to_path(m.uri)) != none and uris.to_path(m.uri) != ""]
+            alloc staged := [f.path for f in h.index]
+            if ask == "staged" or length(h.index) > 0 { dirty := [m for m in dirty if uris.to_path(m.uri) in staged] }
+            if length(dirty) == 0 { return next() }
+            return say.ask(wb, length(dirty) == 1 ? f"The following file has unsaved changes which won't be included in the commit if you proceed: {path.basename(uris.to_path(dirty[0].uri))}.\n\nWould you like to save it before committing?" : f"There are {length(dirty)} unsaved files.\n\nWould you like to save them before committing?", "", ["Save All & Commit Changes", "Commit Changes"], proc(a) {
+                if a == none { return none }
+                if a == "Commit Changes" { return next() }
+                return self.save_all(dirty, proc() {
+                    alloc again := [r.inside(uris.to_path(m.uri)) for m in dirty if uris.to_path(m.uri) in staged]
+                    return length(again) == 0 ? next() : r.add(again, false, proc(x) { return self.fine(x) ? next() : none })
+                })
+            })
+        })
+        # nothing is staged: all of it?
+        append(steps, proc() {
+            alloc none_staged := length(h.index) == 0
+            alloc merged := (r.merging or r.rebasing or r.picking) and length(h.merge) == 0
+            if length(h.tree) > 0 and none_staged and not smart and not has_key(yes, "all") and not (yes.amend ?? false) and not (yes.empty ?? false) and not merged {
+                if self.set("suggestSmartCommit") == false { return none }
+                return say.ask(wb, "There are no staged changes to commit.\n\nWould you like to stage all your changes and commit them directly?", "", ["Yes", "Always", "Never"], proc(a) {
+                    if a == none { return none }
+                    if a == "Never" { return self.put("suggestSmartCommit", false) }
+                    if a == "Always" { self.put("enableSmartCommit", true) }
+                    yes.all := true
+                    return next()
+                })
+            }
+            if smart and not has_key(yes, "all") { yes.all := none_staged and not merged and not (yes.amend ?? false) and not (yes.empty ?? false) }
+            return next()
+        })
+        # nothing at all
+        append(steps, proc() {
+            alloc only := self.set("smartCommitChanges") == "tracked"
+            alloc have := length(h.index) > 0 or (yes.all ?? false) and length([f for f in [*h.tree, *(only ? [] : h.untracked)] if not only or f.kind not in SKIPS]) > 0
+            if have or (yes.amend ?? false) or (yes.empty ?? false) or r.merging or r.rebasing or r.picking { return next() }
+            alloc make := "Create Empty Commit"
+            return wb.notify.info("There are no changes to commit.", [{title: make, run: proc() {
+                yes.empty := true
+                return next()
+            }}])
+        })
+        append(steps, proc() {
+            if not (yes.empty ?? false) or not (how.empty ?? false) or self.set("confirmEmptyCommits") == false { return next() }
+            return say.ask(wb, "Are you sure you want to create an empty commit?", "", ["Yes", "Yes, Don't Show Again"], proc(a) {
+                if a == none { return none }
+                if a != "Yes" { self.put("confirmEmptyCommits", false) }
+                return next()
+            })
+        })
+        append(steps, proc() {
+            if not (yes.no_verify ?? false) { return next() }
+            if self.set("allowNoVerifyCommit") != true { return wb.notify.error("Commits without verification are not allowed, please enable them with the \"git.allowNoVerifyCommit\" setting.", []) }
+            return self.sure("confirmNoVerifyCommit", "You are about to commit your changes without verification, this skips pre-commit hooks and can be undesirable.\n\nAre you sure to continue?", next)
+        })
+        # what problems the files have
+        append(steps, proc() {
+            if self.set("diagnosticsCommitHook.enabled") != true { return next() }
+            alloc bad := self.problems_of(length(h.index) > 0 ? h.index : [*h.tree, *h.untracked])
+            if length(bad) == 0 { return next() }
+            return say.ask(wb, length(bad) == 1 ? f"The following file has unresolved diagnostics: '{path.basename(bad[0])}'.\n\nHow would you like to proceed?" : f"There are {length(bad)} files that have unresolved diagnostics.\n\nHow would you like to proceed?", "", ["Commit Anyway", "View Problems"], proc(a) {
+                if a == "Commit Anyway" { return next() }
+                if a != none { wb.commands.run("workbench.actions.view.problems", none) }
+                return none
+            })
+        })
+        append(steps, proc() {
+            alloc ask := self.set("branchProtectionPrompt") ?? "alwaysPrompt"
+            if not self.model.is_protected(h, r.branch) or ask == "alwaysCommit" { return next() }
+            proc another() { return self.name_branch(h, "", proc(name) { return name == none ? none : r.make_branch(name, true, "", proc(x) { return self.fine(x) ? next() : none }) }) }
+            if ask == "alwaysCommitToNewBranch" { return another() }
+            return say.ask(wb, "You are trying to commit to a protected branch. How would you like to proceed?", "", ["Commit to a New Branch", "Commit Anyway"], proc(a) { return a == none ? none : (a == "Commit Anyway" ? next() : another()) })
+        })
+        # the message: from the field, or asked for
+        alloc message := h.source.value
+        append(steps, proc() {
+            if str.trim(message) != "" or (yes.amend ?? false) or r.rebasing { return next() }
+            if self.set("useEditorAsCommitInput") != false {
+                wants_editor := true
+                return next()
+            }
+            return wb.quick.input({hint: r.branch == "" ? "Commit message" : f"Message (commit on \"{r.branch}\")", says: "Please provide a commit message"}, proc(text) {
+                if str.trim(text ?? "") == "" { return none }
+                message := text
+                return next()
+            })
+        })
+        append(steps, proc() { return self.commit_now(h, message, yes, wants_editor) })
+        return next()
+    }
+    proc commit_now(h, message: String, how: Dict, in_editor: Bool) {
+        alloc wb := self.wb
+        alloc r := h.r
+        alloc back := h.source.value
+        proc done(x) {
+            if not self.fine(x) { return none }
+            wb.scm.remember(h.source, message)
+            if h.source.value == back { h.source.set_value(template_of(h)) }
+            alloc after := how.after ?? none
+            if after == none {
+                after := self.set("postCommitCommand") ?? "none"
+                if self.set("rememberPostCommitCommand") == true and has_key(self.model.after_commit, h.top) { after := self.model.after_commit[h.top] }
+            } elif self.set("rememberPostCommitCommand") == true {
+                self.model.after_commit[h.top] := after
+                wb.storage.of_folder.set("git.after_commit", self.model.after_commit)
+            }
+            if self.set("closeDiffOnOperation") == true { wb.commands.run("git.closeAllDiffEditors", none) }
+            if after == "push" { return wb.commands.run("git.push", [h.source]) }
+            if after == "sync" { return wb.commands.run("git.sync", [h.source]) }
+            return none
+        }
+        proc go() {
+            if r.rebasing {
+                return message != "" ? r.turn("RebaseContinue", proc(end) {
+                    # what the message says now goes into the commit that is made
+                    return r.go(["commit", "--quiet", "--allow-empty-message", "--file", "-"], {input: message}, proc(x) {
+                        return x.code != 0 and x.kind != "NothingToCommit" ? end(x) : r.go(["rebase", "--continue"], {env: {GIT_EDITOR: "true"}}, end)
+                    })
+                }, done) : r.rebase_continue(done)
+            }
+            alloc env := {}
+            if in_editor {
+                if self.model.asks == none { self.model.wishes() }
+                if self.model.asks != none { env.GIT_EDITOR := self.model.asks.editor() }
+            }
+            return r.commit(message, {
+                amend: how.amend ?? false, signoff: (how.signoff ?? false) or self.set("alwaysSignOff") == true, empty: how.empty ?? false, no_verify: how.no_verify ?? false, editor: in_editor,
+                verbose: in_editor and self.set("verboseCommit") == true, sign: self.set("enableCommitSigning") == true ? true : none, env: env, all: false
+            }, done)
+        }
+        if not (how.all ?? false) { return go() }
+        # all: the files that git does not know come in too, unless they are kept apart
+        alloc only := self.set("smartCommitChanges") == "tracked" or self.set("untrackedChanges") != "mixed"
+        return r.add_all(only, proc(x) { return self.fine(x) ? go() : none })
+    }
+    proc save_all(models, fn) {
+        if length(models) == 0 { return fn() }
+        return self.wb.files.save(models[0], {reason: "explicit"}, proc(ok) { return ok ? self.save_all(models[1:], fn) : none })
+    }
+    proc problems_of(list): [String] {
+        alloc wants := self.set("diagnosticsCommitHook.sources") ?? {}
+        alloc order := {error: 1, warning: 2, information: 3, hint: 4, "none": 0}
+        alloc out := []
+        for f in list {
+            alloc n := 0
+            for m in self.wb.markers.of(f.uri) {
+                alloc from := wants[m.source ?? ""] ?? wants["*"] ?? "none"
+                if (order[m.severity ?? "error"] ?? 1) <= (order[from] ?? 0) { n += 1 }
+            }
+            if n > 0 { append(out, f.path) }
+        }
+        return out
+    }
+    # A question that need not come again.
+    proc sure(id: String, says: String, fn: Proc) {
+        if self.set(id) == false { return fn() }
+        return say.warn(self.wb, says, "", ["OK", "OK, Don't Ask Again"], proc(a) {
+            if a == none { return none }
+            if a != "OK" { self.put(id, false) }
+            return fn()
+        })
+    }
+    proc undo(h) {
+        alloc r := h.r
+        if r.oid == "" { return self.wb.notify.warn("Can't undo because HEAD doesn't point to any commit.", []) }
+        return r.log({most: 1}, proc(list, x) {
+            if list == none or length(list) == 0 { return self.fine(x) }
+            alloc c := list[0]
+            proc go() { return r.undo_commit(proc(y) { if self.fine(y) { h.source.set_value(c.message) } }) }
+            if length(c.parents) < 2 { return go() }
+            return say.warn(self.wb, "The last commit was a merge commit. Are you sure you want to undo it?", "", ["Undo merge commit"], proc(a) { return a == none ? none : go() })
+        })
+    }
+
+    # --- branches and tags ----------------------------------------------------------------------------------------
+
+    # The rows of a picker. kinds: ["head", "remote", "tag"].
+    proc rows_of(h, refs: [Dict], kinds: [String], skip_current: Bool): [Dict] {
+        alloc r := h.r
+        alloc out := []
+        alloc details := self.set("showReferenceDetails") != false
+        alloc short := self.set("commitShortHashLength") ?? 7
+        for kind in kinds {
+            alloc some := [x for x in refs if x.type == kind and not (skip_current and (x.current or x.type == "remote" and x.name == r.upstream))]
+            if length(some) == 0 { continue }
+            append(out, {kind: "line", text: {head: "branches", remote: "remote branches", tag: "tags"}[kind]})
+            for x in some {
+                alloc id := x.commit[:short]
+                alloc far := x.type == "head" and (x.ahead > 0 or x.behind > 0) ? f"{x.behind}↓ {x.ahead}↑ • " : ""
+                append(out, {
+                    text: x.name, icon: kind == "head" ? (self.model.is_protected(h, x.name) ? "lock" : "git-branch") : (kind == "remote" ? "cloud" : "tag"), ref: x,
+                    detail: details ? far + ago(x.time) : (kind == "head" ? id : (kind == "remote" ? f"Remote branch at {id}" : f"Tag at {id}")), note: details ? f"{x.author} • {id} • {x.subject}" : ""
+                })
+            }
+        }
+        return out
+    }
+    proc pick_ref(h, kinds: [String], how: Dict, fn: Proc) {
+        return h.r.refs([{head: "refs/heads", remote: "refs/remotes", tag: "refs/tags"}[k] for k in kinds], self.set("branchSortOrder") ?? "committerdate", proc(list, x) {
+            alloc rows := [*(how.first ?? []), *self.rows_of(h, list, kinds, how.skip_current ?? false), *(how.last ?? [])]
+            if length(rows) == 0 { rows := [{text: how.nothing ?? "This repository has no branches.", icon: "info"}] }
+            return self.wb.quick.pick(rows, {hint: how.hint, sort: false}, proc(it) { return it == none or not has_key(it, "ref") and not has_key(it, "what") ? none : fn(it) })
+        })
+    }
+    # Ask for the name of a new branch.
+    proc name_branch(h, start: String, fn: Proc) {
+        alloc by := self.set("branchWhitespaceChar") ?? "-"
+        alloc rule := self.set("branchValidationRegex") ?? ""
+        return h.r.refs(["refs/heads"], "", proc(list, x) {
+            alloc names := [b.name for b in list]
+            return self.wb.quick.input({hint: "Branch name", value: start != "" ? start : (self.set("branchPrefix") ?? ""), says: "Please provide a new branch name", check: proc(text) {
+                alloc name := clean_name(text, by)
+                if name in names { return f"Branch \"{name}\" already exists" }
+                if rule != "" {
+                    alloc fits := true
+                    try { fits := regex.find(rule, name) != none } except { }
+                    if not fits { return f"Branch name needs to match regex: {rule}" }
+                }
+                return ""
+            }}, proc(text) {
+                alloc name := clean_name(text ?? "", by)
+                return name == "" ? fn(none) : fn(name)
+            })
+        })
+    }
+    proc new_branch(h, start: String, from: String) { return self.name_branch(h, start, proc(name) { return name == none ? none : h.r.make_branch(name, true, from, self.told()) }) }
+
+    proc add_branches() {
+        self.on("git.checkout", proc(a) { return self.with_hold(a, proc(h) { return type_of(a.more) == 4 ? self.go_to(h, {type: "", name: a.more, commit: a.more}, false) : self.checkout(h, false) }) })
+        self.on("git.checkoutDetached", proc(a) { return self.with_hold(a, proc(h) { return self.checkout(h, true) }) })
+        self.on("git.branch", proc(a) { return self.with_hold(a, proc(h) { return self.new_branch(h, "", "") }) })
+        self.on("git.branchFrom", proc(a) { return self.with_hold(a, proc(h) { return self.pick_from(h) }) })
+        self.on("git.deleteBranch", proc(a) { return self.with_hold(a, proc(h) { return self.pick_ref(h, ["head"], {hint: "Select a branch to delete", skip_current: true}, proc(it) { return self.delete_branch(h, it.ref) }) }) })
+        self.on("git.deleteRemoteBranch", proc(a) { return self.with_hold(a, proc(h) { return self.pick_ref(h, ["remote"], {hint: "Select a remote branch to delete", skip_current: true}, proc(it) { return self.delete_branch(h, it.ref) }) }) })
+        self.on("git.renameBranch", proc(a) { return self.with_hold(a, proc(h) { return h.r.branch == "" ? none : self.name_branch(h, h.r.branch, proc(name) { return name == none or name == h.r.branch ? none : h.r.rename_branch(name, self.told()) }) }) })
+        self.on("git.merge", proc(a) { return self.with_hold(a, proc(h) { return self.pick_ref(h, ["head", "remote", "tag"], {hint: "Select a branch or tag to merge from", skip_current: true}, proc(it) { return h.r.merge(it.ref.name, self.told()) }) }) })
+        self.on("git.mergeAbort", proc(a) { return self.with_hold(a, proc(h) { return h.r.merge_abort(self.told()) }) })
+        self.on("git.rebaseAbort", proc(a) { return self.with_hold(a, proc(h) { return h.r.rebasing ? h.r.rebase_abort(self.told()) : self.wb.notify.info("No rebase in progress.", []) }) })
+        self.on("git.rebase", proc(a) { return self.with_hold(a, proc(h) {
+            alloc first := h.r.upstream == "" ? [] : [{text: h.r.upstream, detail: "(upstream)", icon: "cloud", ref: {name: h.r.upstream}}]
+            return self.pick_ref(h, ["head", "remote"], {hint: "Select a branch to rebase onto", skip_current: true, first: first}, proc(it) { return h.r.rebase(it.ref.name, self.told()) })
+        }) })
+        self.on("git.createTag", proc(a) { return self.with_hold(a, proc(h) { return self.new_tag(h, "") }) })
+        self.on("git.deleteTag", proc(a) { return self.with_hold(a, proc(h) { return self.pick_ref(h, ["tag"], {hint: "Select a tag to delete", nothing: "This repository has no tags."}, proc(it) { return h.r.delete_tag(it.ref.name, self.told()) }) }) })
+        self.on("git.deleteRemoteTag", proc(a) { return self.with_hold(a, proc(h) { return self.pick_remote(h, "Select a remote to delete a tag from", false, proc(remote) {
+            return h.r.go_ask(["ls-remote", "--tags", remote], proc(x) {
+                if not self.fine(x) { return none }
+                alloc rows := []
+                for l in parse.lines_of(x.stdout) {
+                    alloc at := str_find(l, "\trefs/tags/")
+                    if at > 0 and l[-3:] != "^{}" { append(rows, {text: l[at + 11:], detail: f"Remote tag at {l[:self.set("commitShortHashLength") ?? 7]}", icon: "tag", tag: l[at + 11:]}) }
+                }
+                if length(rows) == 0 { return self.wb.notify.info(f"Remote \"{remote}\" has no tags.", []) }
+                return self.wb.quick.pick(rows, {hint: "Select a remote tag to delete", sort: false}, proc(it) { return it == none ? none : h.r.push({remote: remote, name: "refs/tags/" + it.tag, delete: true}, self.told()) })
+            })
+        }) }) })
+        self.on("git.cherryPick", proc(a) { return self.with_hold(a, proc(h) { return self.wb.quick.input({hint: "Commit Hash", says: "Please provide the commit hash"}, proc(id) { return str.trim(id ?? "") == "" ? none : h.r.cherry_pick(str.trim(id), self.told()) }) }) })
+        self.on("git.cherryPickAbort", proc(a) { return self.with_hold(a, proc(h) { return h.r.cherry_pick_abort(self.told()) }) })
+        return none
+    }
+    proc new_tag(h, ref: String) {
+        return self.wb.quick.input({hint: "Tag name", says: "Please provide a tag name"}, proc(name) {
+            alloc tag := clean_name(name ?? "", "-")
+            if tag == "" { return none }
+            return self.wb.quick.input({hint: "Message", says: "Please provide a message to annotate the tag"}, proc(text) { return text == none ? none : h.r.tag(tag, text, ref, self.told()) })
+        })
+    }
+    proc pick_from(h) {
+        return self.pick_ref(h, ["head", "remote", "tag"], {hint: "Select a ref to create the branch from", first: [{text: "HEAD", detail: h.r.oid[:7], icon: "git-commit", ref: {name: "HEAD"}}]}, proc(it) { return self.new_branch(h, "", it.ref.name) })
+    }
+    # "Git: Checkout to..."
+    proc checkout(h, detached: Bool) {
+        alloc wish := self.set("checkoutType") ?? ["local", "remote", "tags"]
+        if type_of(wish) != 5 { wish := wish == "all" ? ["local", "remote", "tags"] : [wish] }
+        alloc kinds := [{local: "head", remote: "remote", tags: "tag"}[k] ?? "head" for k in wish if not (detached and k == "tags")]
+        if length(kinds) == 0 { kinds := ["head", "remote", "tag"] }
+        alloc first := detached ? [] : [{text: "Create new branch...", icon: "add", what: "new"}, {text: "Create new branch from...", icon: "add", what: "from"}, {text: "Checkout detached...", icon: "debug-disconnect", what: "detached"}]
+        return self.pick_ref(h, kinds, {hint: detached ? "Select a branch to checkout in detached mode" : "Select a branch or tag to checkout", first: first}, proc(it) {
+            alloc what := it.what ?? ""
+            if what == "new" { return self.new_branch(h, "", "") }
+            if what == "from" { return self.pick_from(h) }
+            if what == "detached" { return self.checkout(h, true) }
+            return self.go_to(h, it.ref, detached)
+        })
+    }
+    # Check a branch, tag or commit out. Changes that are in the way can be put aside.
+    proc go_to(h, ref: Dict, detached: Bool) {
+        alloc r := h.r
+        proc go(force, fn) {
+            alloc finish := proc(x) { return x.code == 0 and self.set("pullBeforeCheckout") == true and r.upstream != "" ? r.pull({}, fn) : fn(x) }
+            if ref.type == "remote" and not detached {
+                # the branch here that follows it, or a new one
+                alloc mine := ""
+                for name, t in r.tracked { if t.remote == ref.remote and ref.remote + "/" + t.name == ref.name { mine := name } }
+                return mine != "" ? r.checkout(mine, {force: force}, finish) : r.checkout(ref.name, {track: true, force: force}, fn)
+            }
+            return r.checkout(detached ? ref.commit : ref.name, {detach: detached, force: force}, ref.type == "head" ? finish : fn)
+        }
+        return go(false, proc(x) {
+            if x.code == 0 { return none }
+            if x.kind == "WorktreeBranchAlreadyUsed" { return self.wb.notify.warn(f"Branch \"{ref.name}\" is already checked out in another worktree.", []) }
+            if x.kind not in ["DirtyWorkTree", "LocalChangesOverwritten"] { return self.fine(x) }
+            return say.ask(self.wb, "Your local changes would be overwritten by checkout.", "", ["Stash & Checkout", "Migrate Changes", "Force Checkout"], proc(a) {
+                if a == none { return none }
+                if a == "Force Checkout" { return self.sure_force(proc() { return go(true, self.told()) }) }
+                return r.stash("", true, false, proc(y) {
+                    if not self.fine(y) { return none }
+                    return go(false, proc(z) {
+                        if not self.fine(z) { return none }
+                        return a == "Migrate Changes" ? r.stash_do("pop", 0, false, self.told()) : none
+                    })
+                })
+            })
+        })
+    }
+    proc sure_force(fn) { return say.warn(self.wb, "Are you sure you want to discard ALL changes?", "This is IRREVERSIBLE!\nYour current working set will be FOREVER LOST if you proceed.", ["Force Checkout"], proc(a) { return a == none ? none : fn() }) }
+    proc delete_branch(h, ref: Dict) {
+        if ref.current ?? false { return self.wb.notify.info("The active branch cannot be deleted.", []) }
+        if ref.type == "remote" {
+            alloc name := ref.name[length(ref.remote) + 1:]
+            return say.warn(self.wb, f"Are you sure you want to delete the branch \"{name}\" of \"{ref.remote}\"?", "It is deleted there, for everybody.", ["Delete Remote Branch"], proc(a) { return a == none ? none : h.r.push({remote: ref.remote, name: "refs/heads/" + name, delete: true}, self.told()) })
+        }
+        return h.r.delete_branch(ref.name, false, proc(x) {
+            if x.kind != "BranchNotFullyMerged" { return self.fine(x) }
+            return say.warn(self.wb, f"The branch \"{ref.name}\" is not fully merged. Delete anyway?", "", ["Delete Branch"], proc(a) { return a == none ? none : h.r.delete_branch(ref.name, true, self.told()) })
+        })
+    }
+
+    # --- other computers -----------------------------------------------------------------------------------------------
+
+    proc pick_remote(h, hint: String, adds: Bool, fn: Proc) {
+        alloc list := h.r.remotes
+        if length(list) == 1 and not adds { return fn(list[0].name) }
+        if length(list) == 0 and not adds { return self.wb.notify.warn("Your repository has no remotes.", []) }
+        return self.wb.quick.pick([*[{text: m.name, detail: m.fetch, icon: "cloud", remote: m.name} for m in list], *(adds ? [{text: "Add a new remote...", icon: "add", remote: ""}] : [])], {hint: hint, sort: false}, proc(it) {
+            if it == none { return none }
+            return it.remote != "" ? fn(it.remote) : self.add_remote(h, fn)
+        })
+    }
+    proc add_remote(h, fn: Proc) {
+        return self.wb.quick.input({hint: "Repository URL", says: "Provide repository URL"}, proc(url) {
+            if str.trim(url ?? "") == "" { return none }
+            alloc names := [m.name for m in h.r.remotes]
+            return self.wb.quick.input({hint: "Remote name", value: "origin" in names ? "" : "origin", says: "Please provide a remote name", check: proc(text) {
+                alloc name := clean_name(text, "-")
+                return name == "" and text != "" ? "Remote name format invalid" : (name in names ? f"Remote \"{name}\" already exists." : "")
+            }}, proc(text) {
+                alloc name := clean_name(text ?? "", "-")
+                if name == "" { return none }
+                return h.r.add_remote(name, str.trim(url), proc(x) { return self.fine(x) ? h.r.fetch({remote: name}, proc(y) {
+                    # an empty one, or one that is not there yet, can still be pushed to
+                    return fn(name)
+                }) : none })
+            })
+        })
+    }
+    proc no_remotes(h, what: String): Bool {
+        if length(h.r.remotes) > 0 { return false }
+        self.wb.notify.warn(what, [])
+        return true
+    }
+    # Is the branch here made of the same commits as over there, but others? Then a pull makes a mess.
+    proc if_not_rebased(h, fn: Proc) {
+        alloc r := h.r
+        if self.set("ignoreRebaseWarning") == true or r.branch == "" or r.upstream == "" { return fn() }
+        return r.ask(["log", "--oneline", "--cherry", r.branch + "..." + r.branch + "@{upstream}", "--"], {quiet: true}, proc(x) {
+            if x.code != 0 or bytes_to_string(x.stdout[:1]) != "=" { return fn() }
+            return say.ask(self.wb, f"It looks like the current branch \"{r.branch}\" might have been rebased. Are you sure you still want to pull into it?", "", ["Pull", "Always Pull"], proc(a) {
+                if a == none { return none }
+                if a == "Always Pull" { self.put("ignoreRebaseWarning", true) }
+                return fn()
+            })
+        })
+    }
+    # how: {rebase, remote, branch}
+    proc pull(h, how: Dict, fn: Proc) {
+        alloc r := h.r
+        alloc t := r.tracked[r.branch] ?? {remote: "", name: ""}
+        alloc full := {rebase: false, remote: t.remote == "." ? "" : t.remote, branch: t.name, tags: self.set("pullTags") != false, autostash: self.set("autoStash") == true, **how}
+        proc go() { return self.if_not_rebased(h, proc() { return r.pull(full, proc(x) {
+            if x.kind == "Diverged" {
+                return say.ask(self.wb, f"There are new commits on \"{full.remote}/{full.branch}\" and on \"{r.branch}\". How are they to be put together?", "Merge makes a commit that joins both. Rebase puts yours behind the others, as new commits. The setting pull.rebase of git (false or true) answers it for all times.", ["Merge", "Rebase"], proc(a) {
+                    return a == none ? none : r.pull({**full, rebase: a == "Rebase", merge: a == "Merge"}, fn)
+                })
+            }
+            if x.kind != "TagConflict" { return fn(x) }
+            return self.replace_tags(h, x, full.remote, proc() { return r.pull(full, fn) })
+        }) }) }
+        return self.set("fetchOnPull") == true ? r.fetch({all: true}, proc(x) { return x.code == 0 ? go() : fn(x) }) : go()
+    }
+    # Tags that are others over there.
+    proc replace_tags(h, x, remote, fn) {
+        alloc names := []
+        for l in parse.lines_of(string_bytes(x.stderr)) {
+            alloc at := str_find(l, "[rejected]")
+            if at >= 0 and str_find(l, "would clobber existing tag") > 0 { append(names, str.words(l[at + 10:])[0]) }
+        }
+        proc go() { return h.r.order("Fetch", ["fetch", "--force", remote, *[f"refs/tags/{n}:refs/tags/{n}" for n in names]], {}, proc(y) { return self.fine(y) ? fn() : none }) }
+        if self.set("replaceTagsWhenPull") == true { return go() }
+        return say.ask(self.wb, f"Unable to pull from remote repository due to conflicting tag(s): {list_join(names, ", ")}. Would you like to resolve the conflict by replacing the local tag(s)?", "", ["Replace Local Tag(s)", "Always Replace Local Tag(s)"], proc(a) {
+            if a == none { return none }
+            if a != "Replace Local Tag(s)" { self.put("replaceTagsWhenPull", true) }
+            return go()
+        })
+    }
+    proc push(h, how: Dict) {
+        alloc r := h.r
+        if length(r.remotes) == 0 {
+            return self.wb.notify.warn("Your repository has no remotes configured to push to.", [{title: "Add Remote", run: proc() { self.add_remote(h, proc(name) { }) }}])
+        }
+        proc go(force) {
+            if how.follow_tags ?? false { return r.push({follow_tags: true, force: force}, self.told()) }
+            if how.tags ?? false { return r.push({tags: true, remote: (r.tracked[r.branch] ?? {remote: r.remotes[0].name}).remote, force: force}, self.told()) }
+            if r.branch == "" { return self.wb.notify.warn("Please check out a branch to push to a remote.", []) }
+            if how.to ?? false {
+                return self.pick_remote(h, f"Pick a remote to publish the branch \"{r.branch}\" to:", true, proc(remote) { return r.push({remote: remote, name: r.branch, force: force}, self.told()) })
+            }
+            if r.upstream == "" {
+                proc publish() { return self.publish(h) }
+                if self.wb.storage.get("git.confirm_publish", true) == false { return publish() }
+                return say.ask(self.wb, f"The branch \"{r.branch}\" has no remote branch. Would you like to publish this branch?", "", ["OK", "OK, Don't Ask Again"], proc(a) {
+                    if a == none { return none }
+                    if a != "OK" { self.wb.storage.set("git.confirm_publish", false) }
+                    return publish()
+                })
+            }
+            alloc t := r.tracked[r.branch]
+            return r.push({remote: t.remote, name: f"{r.branch}:{t.name}", force: force}, self.told())
+        }
+        if not (how.force ?? false) { return go("") }
+        if self.set("allowForcePush") != true { return self.wb.notify.error("Force push is not allowed, please enable it with the \"git.allowForcePush\" setting.", []) }
+        alloc kind := self.set("useForcePushWithLease") == false ? "force" : (self.set("useForcePushIfIncludes") == false ? "lease" : "includes")
+        return self.sure("confirmForcePush", "You are about to force push your changes, this can be destructive and could inadvertently overwrite changes made by others.\n\nAre you sure to continue?", proc() { return go(kind) })
+    }
+    proc publish(h) {
+        alloc r := h.r
+        if r.branch == "" { return self.wb.notify.warn("Please check out a branch to push to a remote.", []) }
+        if length(r.remotes) == 0 {
+            return self.wb.notify.warn("Your repository has no remotes configured to publish to.", [{title: "Add Remote", run: proc() { self.add_remote(h, proc(name) { return r.push({remote: name, name: r.branch, upstream: true}, self.told()) }) }}])
+        }
+        proc go(remote) { return r.push({remote: remote, name: r.branch, upstream: true}, self.told()) }
+        return length(r.remotes) == 1 ? go(r.remotes[0].name) : self.pick_remote(h, f"Pick a remote to publish the branch \"{r.branch}\" to:", true, go)
+    }
+    proc sync(h, rebase: Bool) {
+        alloc r := h.r
+        if r.branch == "" { return none }
+        if r.upstream == "" { return self.push(h, {}) }
+        alloc t := r.tracked[r.branch] ?? {remote: "", name: ""}
+        alloc there := none
+        for m in r.remotes { if m.name == t.remote { there := m } }
+        alloc read_only := there != none and there.read_only
+        proc go() {
+            # what is pushed is known when the pull is done
+            return self.pull(h, {rebase: rebase}, proc(x) {
+                if not self.fine(x) or read_only { return none }
+                return r.turn("Sync", proc(done) {
+                    return r.go(["rev-list", "--count", f"refs/remotes/{r.upstream}..HEAD"], {quiet: true}, proc(y) {
+                        if y.code == 0 and repo.first_line(bytes_to_string(y.stdout)) == "0" { return done(y) }
+                        return r.go(["push", *(self.set("followTagsWhenSync") == true ? ["--follow-tags"] : []), t.remote, f"{r.branch}:{t.name}"], {}, done)
+                    })
+                }, self.told())
+            })
+        }
+        if read_only or self.set("confirmSync") == false { return go() }
+        return self.sure("confirmSync", f"This action will pull and push commits from and to \"{t.remote}/{t.name}\".", go)
+    }
+    proc add_far() {
+        alloc nothing := "This repository has no remotes configured to fetch from."
+        alloc no_pull := "Your repository has no remotes configured to pull from."
+        self.on("git.fetch", proc(a) { return self.with_hold(a, proc(h) {
+            if self.no_remotes(h, nothing) { return none }
+            if length(h.r.remotes) == 1 { return h.r.fetch({}, self.told()) }
+            return self.wb.quick.pick([*[{text: m.name, detail: m.fetch, icon: "cloud", how: {remote: m.name}} for m in h.r.remotes], {kind: "line", text: ""}, {text: "Fetch all remotes", icon: "cloud-download", how: {all: true}}], {hint: "Select a remote to fetch", sort: false}, proc(it) { return it == none ? none : h.r.fetch(it.how, self.told()) })
+        }) })
+        self.on("git.fetchPrune", proc(a) { return self.with_hold(a, proc(h) { return self.no_remotes(h, nothing) ? none : h.r.fetch({prune: true}, self.told()) }) })
+        self.on("git.fetchAll", proc(a) { return self.with_hold(a, proc(h) { return self.no_remotes(h, nothing) ? none : h.r.fetch({all: true}, self.told()) }) })
+        self.on("git.fetchRef", proc(a) { return self.with_hold(a, proc(h) { return self.no_remotes(h, nothing) ? none : h.r.fetch({}, self.told()) }) })
+        self.on("git.pull", proc(a) { return self.with_hold(a, proc(h) { return self.no_remotes(h, no_pull) ? none : self.pull(h, {}, self.told()) }) })
+        self.on("git.pullRef", proc(a) { return self.with_hold(a, proc(h) { return self.no_remotes(h, no_pull) ? none : self.pull(h, {}, self.told()) }) })
+        self.on("git.pullRebase", proc(a) { return self.with_hold(a, proc(h) { return self.no_remotes(h, no_pull) ? none : self.pull(h, {rebase: true}, self.told()) }) })
+        self.on("git.pullFrom", proc(a) { return self.with_hold(a, proc(h) {
+            if self.no_remotes(h, no_pull) { return none }
+            return self.pick_remote(h, "Pick a remote to pull the branch from", false, proc(remote) {
+                return h.r.refs([f"refs/remotes/{remote}/"], "", proc(list, x) {
+                    return self.wb.quick.pick([{text: b.name, detail: b.commit[:7], icon: "cloud", ref: b} for b in list], {hint: "Pick a branch to pull from"}, proc(it) { return it == none ? none : self.pull(h, {remote: remote, branch: it.ref.name[length(remote) + 1:]}, self.told()) })
+                })
+            })
+        }) })
+        self.on("git.push", proc(a) { return self.with_hold(a, proc(h) { return self.push(h, {}) }) })
+        self.on("git.pushRef", proc(a) { return self.with_hold(a, proc(h) { return self.push(h, {}) }) })
+        self.on("git.pushForce", proc(a) { return self.with_hold(a, proc(h) { return self.push(h, {force: true}) }) })
+        self.on("git.pushTo", proc(a) { return self.with_hold(a, proc(h) { return self.push(h, {to: true}) }) })
+        self.on("git.pushToForce", proc(a) { return self.with_hold(a, proc(h) { return self.push(h, {to: true, force: true}) }) })
+        self.on("git.pushTags", proc(a) { return self.with_hold(a, proc(h) { return self.push(h, {tags: true}) }) })
+        self.on("git.pushWithTags", proc(a) { return self.with_hold(a, proc(h) { return self.push(h, {follow_tags: true}) }) })
+        self.on("git.pushWithTagsForce", proc(a) { return self.with_hold(a, proc(h) { return self.push(h, {follow_tags: true, force: true}) }) })
+        self.on("git.sync", proc(a) { return self.with_hold(a, proc(h) { return self.sync(h, self.set("rebaseWhenSync") == true) }) })
+        self.on("git.syncRebase", proc(a) { return self.with_hold(a, proc(h) { return self.sync(h, true) }) })
+        self.on("git.publish", proc(a) { return self.with_hold(a, proc(h) { return self.publish(h) }) })
+        self.on("git.addRemote", proc(a) { return self.with_hold(a, proc(h) { return self.add_remote(h, proc(name) { }) }) })
+        self.on("git.removeRemote", proc(a) { return self.with_hold(a, proc(h) {
+            if self.no_remotes(h, "Your repository has no remotes.") { return none }
+            return self.wb.quick.pick([{text: m.name, detail: m.fetch, icon: "cloud"} for m in h.r.remotes], {hint: "Pick a remote to remove"}, proc(it) { return it == none ? none : h.r.remove_remote(it.text, self.told()) })
+        }) })
+        return none
+    }
+
+    # --- stashes ---------------------------------------------------------------------------------------------------------
+
+    proc add_stashes() {
+        self.on("git.stash", proc(a) { return self.with_hold(a, proc(h) { return self.stash(h, false, false) }) })
+        self.on("git.stashIncludeUntracked", proc(a) { return self.with_hold(a, proc(h) { return self.stash(h, true, false) }) })
+        self.on("git.stashStaged", proc(a) { return self.with_hold(a, proc(h) { return self.stash(h, false, true) }) })
+        for each in [["git.stashPop", "Pick a stash to pop", "pop"], ["git.stashApply", "Pick a stash to apply", "apply"], ["git.stashDrop", "Pick a stash to drop", "drop"], ["git.stashView", "Pick a stash to view", "view"]] {
+            alloc [id, hint, what] := each
+            self.on(id, proc(a) { return self.with_hold(a, proc(h) { return h.r.stash_list(proc(list, x) {
+                if length(list) == 0 { return self.wb.notify.info("There are no stashes in the repository.", []) }
+                return self.wb.quick.pick([{text: f"#{s.index}: {s.text}", detail: list_join([w for w in [s.branch, ago(s.time)] if w != ""], " • "), stash: s} for s in list], {hint: hint, sort: false}, proc(it) { return it == none ? none : self.with_stash(h, it.stash, what) })
+            }) }) })
+        }
+        for each2 in [["git.stashPopLatest", "pop"], ["git.stashApplyLatest", "apply"]] {
+            alloc [id2, what2] := each2
+            self.on(id2, proc(a) { return self.with_hold(a, proc(h) { return h.r.stash_list(proc(list, x) { return length(list) == 0 ? self.wb.notify.info("There are no stashes in the repository.", []) : self.with_stash(h, list[0], what2) }) }) })
+        }
+        self.on("git.stashDropAll", proc(a) { return self.with_hold(a, proc(h) { return h.r.stash_list(proc(list, x) {
+            alloc n := length(list)
+            if n == 0 { return self.wb.notify.info("There are no stashes in the repository.", []) }
+            return say.warn(self.wb, f"Are you sure you want to drop ALL stashes? There {n == 1 ? "is 1 stash" : f"are {n} stashes"} that will be subject to pruning, and MAY BE IMPOSSIBLE TO RECOVER.", "", ["Yes"], proc(yes) { return yes == none ? none : h.r.stash_clear(self.told()) })
+        }) }) })
+        return none
+    }
+    proc with_stash(h, s: Dict, what: String) {
+        if what == "view" { return self.wb.commands.run("_git.viewStash", [h, s]) }
+        if what != "drop" { return h.r.stash_do(what, s.index, false, self.told()) }
+        return say.warn(self.wb, f"Are you sure you want to drop the stash: {s.text}?", "", ["Yes"], proc(yes) { return yes == none ? none : h.r.stash_do("drop", s.index, false, self.told()) })
+    }
+    proc stash(h, untracked: Bool, staged: Bool) {
+        alloc wb := self.wb
+        alloc r := h.r
+        if staged and length(h.index) == 0 { return wb.notify.info("There are no staged changes to stash.", []) }
+        alloc some := [f for f in h.tree if untracked or f.kind not in SKIPS]
+        if not staged and length(some) + length(h.index) + (untracked ? length(h.untracked) : 0) == 0 { return wb.notify.info("There are no changes to stash.", []) }
+        proc go() {
+            alloc start := self.set("useCommitInputAsStashMessage") == true ? h.source.value : ""
+            return wb.quick.input({hint: "Stash message", value: start, says: "Optionally provide a stash message"}, proc(text) {
+                if text == none { return none }
+                return r.stash(str.trim(text), untracked, staged, proc(x) {
+                    if x.code != 0 and str_find(x.stderr, "You do not have the initial commit yet") >= 0 { return wb.notify.info("The repository does not have any commits. Please make an initial commit before creating a stash.", []) }
+                    return self.fine(x)
+                })
+            })
+        }
+        alloc ask := self.set("promptToSaveFilesBeforeStash") ?? "always"
+        if ask == "never" { return go() }
+        alloc dirty := [m for m in wb.files.dirty() if uris.to_path(m.uri) != "" and r.inside(uris.to_path(m.uri)) != none]
+        if ask == "staged" or length(h.index) > 0 { dirty := [m for m in dirty if uris.to_path(m.uri) in [f.path for f in h.index]] }
+        if length(dirty) == 0 { return go() }
+        return say.ask(wb, length(dirty) == 1 ? f"The following file has unsaved changes which won't be included in the stash if you proceed: {path.basename(uris.to_path(dirty[0].uri))}.\n\nWould you like to save it before stashing?" : f"There are {length(dirty)} unsaved files.\n\nWould you like to save them before stashing?", "", ["Save All & Stash", "Stash Anyway"], proc(a) {
+            return a == none ? none : (a == "Stash Anyway" ? go() : self.save_all(dirty, go))
+        })
+    }
+
+    # --- repositories -----------------------------------------------------------------------------------------------------------
+
+    proc add_repositories() {
+        alloc wb := self.wb
+        alloc m := self.model
+        self.on("git.refresh", proc(a) { return self.with_hold(a, proc(h) { return h.r.refresh() }) })
+        self.on("git.init", proc(a) { return self.start_repository(length(wb.folders) == 1 or type_of(a.raw) == 5 and length(a.raw) > 0 and a.raw[0] == true) })
+        self.on("git.openRepository", proc(a) {
+            if a.uri != "" { return m.open_with(uris.to_path(a.uri) == "" ? a.uri : uris.to_path(a.uri), true) }
+            return chooser.choose_folder(wb.win, {title: "Open Repository", folder: length(wb.folders) > 0 ? wb.folders[0] : files.home()}, proc(p) {
+                alloc top := repo.top_of(p)
+                return top == "" ? wb.notify.warn(f"\"{p}\" is not in a Git repository.", []) : m.open_with(top, true)
+            })
+        })
+        self.on("git.close", proc(a) { return self.with_hold(a, proc(h) { return m.close(h, true) }) })
+        self.on("git.closeOtherRepositories", proc(a) { return self.with_hold(a, proc(h) { for o in [x for x in m.holds if x.top != h.top] { m.close(o, true) } }) })
+        self.on("git.reopenClosedRepositories", proc(a) {
+            if length(m.closed) == 0 { return wb.notify.info("There are no closed repositories.", []) }
+            return wb.quick.pick([{text: path.basename(p), detail: p, icon: "repo", top: p} for p in m.closed], {hint: "Pick a repository to reopen", many: true}, proc(list) { for it in list ?? [] { m.open_with(it.top, true) } })
+        })
+        self.on("git.openRepositoriesInParentFolders", proc(a) {
+            if length(m.parents) == 1 { return m.open_parent(m.parents[0]) }
+            return wb.quick.pick([{text: path.basename(p), detail: p, icon: "repo", top: p} for p in m.parents], {hint: "Pick a repository to open", many: true}, proc(list) { for it in list ?? [] { m.open_parent(it.top) } })
+        })
+        self.on("git.manageUnsafeRepositories", proc(a) {
+            if length(m.unsafe) == 0 { return none }
+            return wb.quick.pick([{text: path.basename(u.top), detail: u.top, icon: "warning", top: u.top} for u in m.unsafe], {hint: "Pick a repository to mark as safe and open"}, proc(it) {
+                if it == none { return none }
+                return say.warn(wb, f"Do you trust the owner of \"{it.top}\"?", "Its settings can start programs in your name. Git will be told that it is safe (safe.directory in your own .gitconfig).", ["Mark as Safe and Open"], proc(yes) { return yes == none ? none : m.add_safe(it.top, self.told()) })
+            })
+        })
+        self.on("git.clone", proc(a) { return self.clone(a.uri, false) })
+        self.on("git.cloneRecursive", proc(a) { return self.clone(a.uri, true) })
+        self.on("git.showOutput", proc(a) { return m.log.show(true) })
+        self.on("git.revealInExplorer", proc(a) { return length(a.files) == 0 ? none : wb.commands.run("revealInExplorer", [a.files[0].uri]) })
+        for s in ["linux", "mac", "windows"] { self.on("git.revealFileInOS." + s, proc(a) { return length(a.files) == 0 ? none : wb.commands.run("revealFileInOS", [a.files[0].uri]) }) }
+        self.on("git.createWorktree", proc(a) { return self.with_hold(a, proc(h) { return self.new_worktree(h) }) })
+        self.on("git.deleteWorktree", proc(a) { return self.with_hold(a, proc(h) { return h.r.worktrees(proc(list, x) {
+            alloc rows := [{text: path.basename(w.path), detail: list_join([w.detached ? "detached" : w.branch, w.commit[:7]], " • "), note: w.path, icon: "worktree", tree: w} for w in list if not w.main]
+            return length(rows) == 0 ? wb.notify.info("This repository has no worktrees.", []) : wb.quick.pick(rows, {hint: "Select a worktree to delete"}, proc(it) { return it == none ? none : self.delete_worktree(h, it.tree.path) })
+        }) }) })
+        self.on("git.deleteWorktree2", proc(a) { return self.with_hold(a, proc(h) {
+            alloc main := m.hold_at(path.dirname(h.r.place.common))
+            return main == none ? wb.notify.error("You cannot delete the worktree you are currently in. Please switch to the main repository first.", []) : self.delete_worktree(main, h.top)
+        }) })
+        self.on("git.openWorktree", proc(a) { return self.with_hold(a, proc(h) { return wb.commands.run("vscode.openFolder", [uris.of_path(h.top), {forceReuseWindow: true}]) }) })
+        self.on("git.openWorktreeInNewWindow", proc(a) { return self.with_hold(a, proc(h) { return wb.commands.run("vscode.openFolder", [uris.of_path(h.top), {forceNewWindow: true}]) }) })
+        self.on("git.migrateWorktreeChanges", proc(a) { return self.with_hold(a, proc(h) { return h.r.worktrees(proc(list, x) {
+            alloc rows := [{text: path.basename(w.path), detail: w.path, icon: "worktree", tree: w} for w in list if w.path != h.top]
+            return length(rows) == 0 ? wb.notify.info("This repository has no worktrees.", []) : wb.quick.pick(rows, {hint: "Select a worktree to migrate changes from"}, proc(it) { return it == none ? none : self.migrate(h, it.tree.path) })
+        }) }) })
+        return none
+    }
+    proc start_repository(here: Bool) {
+        alloc wb := self.wb
+        proc make(folder) {
+            alloc g := self.model.git
+            alloc branch := self.set("defaultBranchName") ?? "main"
+            return g.start(folder, ["init", *(branch != "" and g.at_least("2.28") ? ["-b", branch] : [])], {}, proc(r) {
+                if not self.fine(r) { return none }
+                if folder in wb.folders or length([f for f in wb.folders if folder[:length(f) + 1] == f + "/"]) > 0 { return self.model.open_with(folder, true) }
+                return wb.notify.info("Would you like to open the initialized repository?", [{title: "Open Repository", run: proc() { wb.commands.run("vscode.openFolder", [uris.of_path(folder)]) }}, {title: "Open in New Window", run: proc() { wb.commands.run("vscode.openFolder", [uris.of_path(folder), {forceNewWindow: true}]) }}])
+            })
+        }
+        if here and length(wb.folders) > 0 { return make(wb.folders[0]) }
+        proc choose() {
+            return chooser.choose_folder(wb.win, {title: "Initialize Repository", folder: length(wb.folders) > 0 ? wb.folders[0] : files.home()}, proc(p) {
+                if p != files.home() { return make(p) }
+                return say.warn(wb, "This will create a Git repository in your home folder. Are you sure you want to continue?", p, ["Initialize Repository"], proc(yes) { return yes == none ? none : make(p) })
+            })
+        }
+        if length(wb.folders) == 0 { return choose() }
+        return wb.quick.pick([*[{text: path.basename(f), detail: f, icon: "folder", folder: f} for f in wb.folders], {text: "Choose Folder...", icon: "folder-opened", folder: ""}], {hint: "Pick workspace folder to initialize git repo in", sort: false}, proc(it) { return it == none ? none : (it.folder == "" ? choose() : make(it.folder)) })
+    }
+    # Get a repository from somewhere: from where, to where, how far it is, and what then.
+    proc clone(from: String, recursive: Bool) {
+        alloc wb := self.wb
+        proc go(url) {
+            alloc start := self.set("defaultCloneDirectory") ?? ""
+            if start[:1] == "~" { start := files.home() + start[1:] }
+            return chooser.choose_folder(wb.win, {title: "Select as Repository Destination", folder: start != "" and is_dir(start) ? start : files.home()}, proc(parent) {
+                alloc name := repository_name(url)
+                alloc to := path.join(parent, name)
+                alloc k := 1
+                loop file_exists(to) and k < 100 {
+                    to := path.join(parent, f"{name}-{k}")
+                    k += 1
+                }
+                return self.clone_to(url, to, recursive)
+            })
+        }
+        if from != "" { return go(from) }
+        return wb.quick.input({hint: "Provide repository URL", says: "https://..., git@...:... or a folder"}, proc(url) { return str.trim(url ?? "") == "" ? none : go(str.trim(url)) })
+    }
+    proc clone_to(url: String, to: String, recursive: Bool) {
+        alloc wb := self.wb
+        alloc g := self.model.git
+        alloc p := none
+        alloc stopped := false
+        alloc note := wb.notify.progress(f"Cloning git repository \"{repo.shown([url])}\"...", proc() {
+            stopped := true
+            if p != none { p.kill() }
+        })
+        alloc rest := ""
+        p := g.start(path.dirname(to), ["clone", str_find(url, " ") >= 0 and str_find(url, "://") > 0 ? str.replace_all(url, " ", "%20") : url, to, "--progress", *(recursive ? ["--recursive"] : [])], {env: self.model.wishes(), hear: proc(b) { }, complain: proc(text) {
+            rest := (rest + text)[-400:]
+            alloc at := progress_of(rest)
+            if at != none { note.update({part: at}) }
+        }}, proc(r) {
+            note.close()
+            if stopped {
+                # half of a repository is of no use, and it was made just now
+                try { if file_exists(to) { files.remove_tree(to) } } except { }
+                return none
+            }
+            if not self.fine(r) { return none }
+            alloc open := {title: "Open", run: proc() { wb.commands.run("vscode.openFolder", [uris.of_path(to)]) }}
+            alloc new := {title: "Open in New Window", run: proc() { wb.commands.run("vscode.openFolder", [uris.of_path(to), {forceNewWindow: true}]) }}
+            alloc add := {title: "Add to Workspace", run: proc() { wb.commands.run("_workbench.addFolder", [to]) }}
+            alloc what := self.set("openAfterClone") ?? "prompt"
+            if what == "always" or what == "whenNoFolderOpen" and length(wb.folders) == 0 { return open.run() }
+            if what == "alwaysNewWindow" { return new.run() }
+            return wb.notify.info(length(wb.folders) > 0 ? "Would you like to open the repository, or add it to the current workspace?" : "Would you like to open the repository?", length(wb.folders) > 0 ? [open, new, add] : [open, new])
+        })
+        return none
+    }
+    proc new_worktree(h) {
+        alloc wb := self.wb
+        proc where(branch, from) {
+            alloc name := str.replace_all(branch, "/", "-")
+            alloc start := path.join(path.dirname(h.top), h.r.kind == "worktree" ? name : f"{path.basename(h.top)}.worktrees/{name}")
+            return wb.quick.input({hint: "Worktree path", value: start, says: "Please provide a worktree path", check: proc(p) { return file_exists(p) ? f"There is already something at \"{p}\"." : "" }}, proc(p) {
+                if (p ?? "") == "" { return none }
+                return h.r.order("Worktree", ["worktree", "add", *(from == "" ? [] : ["-b", branch, "--no-track"]), p, from == "" ? branch : from], {}, proc(r) {
+                    return self.fine(r) ? wb.notify.info(f"The worktree \"{path.basename(p)}\" is there.", [{title: "Open Worktree in New Window", run: proc() { wb.commands.run("vscode.openFolder", [uris.of_path(p), {forceNewWindow: true}]) }}]) : none
+                })
+            })
+        }
+        return self.pick_ref(h, ["head", "remote", "tag"], {hint: "Select a branch or tag to create the new worktree from", first: [{text: "Create new branch...", icon: "add", what: "new"}]}, proc(it) {
+            if (it.what ?? "") == "new" or (it.ref.current ?? false) { return self.name_branch(h, "", proc(name) { return name == none ? none : where(name, "HEAD") }) }
+            return where(it.ref.name, "")
+        })
+    }
+    proc delete_worktree(h, p: String) {
+        return h.r.order("Worktree", ["worktree", "remove", p], {}, proc(r) {
+            if r.kind != "WorktreeContainsChanges" { return self.fine(r) }
+            return say.warn(self.wb, "The worktree contains modified or untracked files. Do you want to force delete?", p, ["Force Delete"], proc(yes) { return yes == none ? none : h.r.order("Worktree", ["worktree", "remove", "--force", p], {}, self.told()) })
+        })
+    }
+    # What was changed in another worktree comes here, by a stash: they have them in common.
+    proc migrate(h, from: String) {
+        return say.ask(self.wb, "Proceed with migrating changes to the current repository?", f"This will apply the worktree's changes to this repository and discard changes in the worktree.\nThis is IRREVERSIBLE!\n\n{from}", ["Proceed"], proc(yes) {
+            if yes == none { return none }
+            return h.r.turn("Stash", proc(done) {
+                return h.r.go(["-C", from, "stash", "push", "-u"], {}, proc(r) { return r.code != 0 or r.kind == "NoLocalChanges" or str_find(bytes_to_string(r.stdout), "No local changes") >= 0 ? done(r) : h.r.go(["stash", "pop"], {}, done) })
+            }, self.told())
+        })
+    }
+
+    proc add_all() {
+        self.add_files()
+        self.add_commits()
+        self.add_branches()
+        self.add_far()
+        self.add_stashes()
+        return self.add_repositories()
+    }
+}
+
+# --- small things ------------------------------------------------------------------------------------------------------------------
+
+# A renamed file is two names for git.
+proc names_of(list: [Dict]): [String] {
+    alloc out := []
+    for f in list {
+        append(out, f.name)
+        if f.from != "" and f.kind != "index-copied" { append(out, f.hold.r.inside(f.from)) }
+    }
+    return out
+}
+proc has_marks(p: String): Bool {
+    try {
+        for l in files.lines(p) { if l[:8] in ["<<<<<<< ", ">>>>>>> "] or l == "=======" { return true } }
+    } except { }
+    return false
+}
+# The name of the folder for a repository from there.
+proc repository_name(url: String): String {
+    alloc s := uris.decode(url)
+    loop s[-1:] in ["/", "\\"] { s := s[:length(s) - 1] }
+    alloc i := length(s)
+    loop i > 0 and s[i - 1] not in ["/", "\\", ":"] { i -= 1 }
+    s := s[i:]
+    if s[-4:] == ".git" { s := s[:length(s) - 4] }
+    return s == "" ? "repository" : s
+}
+# How far a clone is, from 0 to 1, by the last that it said.
+proc progress_of(text: String): Float? {
+    alloc best := none
+    for each in [["Counting objects:", 0.0, 0.1], ["Compressing objects:", 0.1, 0.1], ["Receiving objects:", 0.2, 0.4], ["Resolving deltas:", 0.6, 0.4]] {
+        alloc at := str.last_index_of(text, each[0])
+        if at < 0 { continue }
+        alloc n := 0
+        alloc i := at + length(each[0])
+        loop i < length(text) and text[i] == " " { i += 1 }
+        loop i < length(text) and text[i] >= "0" and text[i] <= "9" {
+            n := n * 10 + int(text[i])
+            i += 1
+        }
+        if i < length(text) and text[i] == "%" { best := each[1] + each[2] * n / 100.0 }
+    }
+    return best
+}
+# The text of commit.template.
+proc template_of(h): String {
+    alloc p := h.r.config["commit.template"] ?? ""
+    if p == "" { return "" }
+    if p[:1] == "~" { p := files.home() + p[1:] }
+    try { return model.without_notes(read_file(path.is_abs(p) ? p : path.join(h.top, p))) } except { return "" }
+}

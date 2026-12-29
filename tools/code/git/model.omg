@@ -1,0 +1,635 @@
+;;;omg
+
+# tools/code/git/model.omg
+#
+# The repositories that are open in the window: they are looked for in the folders and around the files that are open, watched, and shown as
+# source controls (scm.omg), as colours and letters in the explorer, and in the status bar. What the user can do with them is in git.omg.
+#
+#     wb.git.of("/home/ada/hello/a.omg")          # the repository that a path is in, or none
+#     wb.git.on_change.on(proc(h) { ... })          # something about this one is different; none: there are others
+
+import "std/path" as path
+import "std/str" as str
+import "std/time" as time
+import "std/json" as json
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "repo.omg" as repo
+import "parse.omg" as parse
+import "askpass.omg" as askpass
+
+# kind -> [letter, words, colour, struck out?, after its name in a comparison]
+alloc KINDS := {
+    "index-modified": ["M", "Index Modified", "stageModified", false, " (Index)"],
+    "modified": ["M", "Modified", "modified", false, " (Working Tree)"],
+    "index-added": ["A", "Index Added", "added", false, " (Index)"],
+    "index-deleted": ["D", "Index Deleted", "stageDeleted", true, " (Deleted)"],
+    "deleted": ["D", "Deleted", "deleted", true, " (Deleted)"],
+    "index-renamed": ["R", "Index Renamed", "renamed", false, " (Index)"],
+    "index-copied": ["C", "Index Copied", "renamed", false, " (Index)"],
+    "untracked": ["U", "Untracked", "untracked", false, " (Untracked)"],
+    "ignored": ["I", "Ignored", "ignored", false, " (Ignored)"],
+    "intent-to-add": ["A", "Intent to Add", "added", false, " (Intent to add)"],
+    "intent-to-rename": ["R", "Intent to Rename", "renamed", false, " (Working Tree)"],
+    "type-changed": ["T", "Type Changed", "modified", false, " (Type changed)"],
+    "both-deleted": ["!", "Conflict: Both Deleted", "conflicting", true, ""],
+    "added-by-us": ["!", "Conflict: Added By Us", "conflicting", false, " (Working Tree)"],
+    "deleted-by-them": ["!", "Conflict: Deleted By Them", "conflicting", true, " (Theirs)"],
+    "added-by-them": ["!", "Conflict: Added By Them", "conflicting", false, " (Working Tree)"],
+    "deleted-by-us": ["!", "Conflict: Deleted By Us", "conflicting", true, " (Ours)"],
+    "both-added": ["!", "Conflict: Both Added", "conflicting", false, " (Working Tree)"],
+    "both-modified": ["!", "Conflict: Both Modified", "conflicting", false, " (Working Tree)"]
+}
+proc color_of(kind: String): String { return "gitDecoration." + KINDS[kind][2] + "ResourceForeground" }
+
+# "git:/home/ada/a.omg?{"path":"/home/ada/a.omg","ref":"HEAD"}", percent-encoded as VS Code does it: menus ask for parts of it.
+proc uri_of(p: String, ref: String): String {
+    alloc q := "{\"path\":" + json_text(p) + ",\"ref\":" + json_text(ref) + "}"
+    return "git:" + uris.encode(p) + "?" + str.replace_all(uris.encode(q), ",", "%2C")
+}
+proc json_text(s: String): String {
+    alloc out := "\""
+    for c in s { out += c == "\"" or c == "\\" ? "\\" + c : (c == "\n" ? "\\n" : (c == "\t" ? "\\t" : (c == "\r" ? "\\r" : c))) }
+    return out + "\""
+}
+
+# One repository in the window.
+class Hold {
+    alloc merge := []                  # resources: {path, from, kind, group, uri, letter, tip, color, strike, state}
+    alloc index := []
+    alloc tree := []
+    alloc untracked := []
+    alloc template := ""               # what git puts into the message of a new commit
+    alloc told := false                # that it is very large
+    alloc auto := 0                    # when it was fetched last
+    proc init(model, r: repo.Repository) {
+        self.model := model
+        self.r := r
+        self.wb := model.wb
+        self.top := r.top
+        self.source := self.wb.scm.add({id: "git", label: "Git", root: r.top, name: r.name(), context: r.kind, icon: r.kind == "worktree" ? "worktree" : (r.kind == "submodule" ? "archive" : "repo")})
+        self.source.hold := self
+        alloc s := self.source
+        self.g_merge := s.group({id: "merge", label: "Merge Changes", hide_when_empty: true})
+        self.g_index := s.group({id: "index", label: "Staged Changes", hide_when_empty: true})
+        self.g_tree := s.group({id: "workingTree", label: "Changes"})
+        self.g_untracked := s.group({id: "untracked", label: "Untracked Changes", hide_when_empty: true})
+        s.accept := {command: "git.commit", args: [s]}
+        s.original := proc(uri) { return self.original(uri) }
+        self.stops := [
+            r.on_change.on(proc(e) { return (e.gone ?? false) ? model.close(self, false) : self.take() }),
+            r.on_running.on(proc(name) { return model.running(self, name) })
+        ]
+    }
+    proc close() {
+        for stop in self.stops { stop() }
+        self.r.close()
+        self.source.remove()
+        return none
+    }
+    # What a file is compared with while it is edited: the index, when it is in there.
+    proc original(uri: String): String? {
+        alloc p := uris.to_path(uri)
+        alloc name := p == "" ? none : self.r.inside(p)
+        if name == none or name == "" { return none }
+        for u in self.untracked { if u.path == p { return none } }
+        for t in self.tree { if t.path == p and t.kind in ["untracked", "ignored"] { return none } }
+        # a conflict: with our side
+        for m in self.merge { if m.path == p { return uri_of(p, "~2") } }
+        return uri_of(p, "")
+    }
+    # The files that status has named, by groups.
+    proc take() {
+        alloc wb := self.wb
+        alloc r := self.r
+        alloc set := proc(id) { return wb.settings.get("git." + id) }
+        alloc apart := set("untrackedChanges") ?? "mixed"
+        if r.problem != none { return self.model.failed(self) }
+        self.merge := []
+        self.index := []
+        self.tree := []
+        self.untracked := []
+        alloc source := self.source
+        proc one(list, group, kind, f) {
+            alloc k := KINDS[kind]
+            alloc p := r.whole(f.path)
+            append(list, {
+                path: p, from: f.from == "" ? "" : r.whole(f.from), name: f.path, kind: kind, group: group, uri: uris.of_path(p), letter: k[0], tip: k[1], color: "gitDecoration." + k[2] + "ResourceForeground",
+                strike: k[3], state: r.kind == "worktree" ? "worktree" : "", sub: f.sub, hold: self
+            })
+            return none
+        }
+        for f in r.files {
+            if f.x == "?" {
+                if apart != "hidden" { one(apart == "separate" ? self.untracked : self.tree, apart == "separate" ? "untracked" : "workingTree", "untracked", f) }
+                continue
+            }
+            if f.x == "!" { continue }
+            alloc fight := parse.CONFLICTS[f.x + f.y] ?? none
+            if fight != none {
+                one(self.merge, "merge", fight, f)
+                continue
+            }
+            if f.x != "." { one(self.index, "index", parse.IN_INDEX[f.x] ?? "index-modified", f) }
+            # the old name of a file belongs to that side of it on which it was given up
+            if f.y != "." { one(self.tree, "workingTree", parse.IN_TREE[f.y] ?? "modified", f.y in ["R", "C"] ? f : {**f, from: ""}) }
+        }
+        self.g_merge.resources := self.merge
+        self.g_index.resources := self.index
+        self.g_index.hide_when_empty := set("alwaysShowStagedChangesResourceGroup") != true
+        self.g_tree.resources := self.tree
+        self.g_untracked.resources := self.untracked
+        alloc badge := set("countBadge") ?? "all"
+        alloc n := length(self.merge) + length(self.index) + length(self.tree) + length(self.untracked)
+        if badge == "off" { n := 0 } elif badge == "tracked" { n := length(self.merge) + length(self.index) + length([t for t in self.tree if t.kind != "untracked"]) }
+        source.count := n
+        alloc merge_words := path.join(r.place.git, "MERGE_MSG")
+        if (r.merging or r.picking or r.reverting) and source.value == "" and file_exists(merge_words) {
+            try { source.set_value(without_notes(read_file(merge_words))) } except { }
+        }
+        self.dress()
+        return self.model.changed(self)
+    }
+    proc head_name(): String { return self.r.branch != "" ? self.r.branch : (self.tag_name() != "" ? self.tag_name() : self.r.oid[:8]) }
+    proc tag_name(): String { return self.r.branch == "" and has_key(self, "tag_of") and self.tag_of[0] == self.r.oid ? self.tag_of[1] : "" }
+    proc is_dirty(): Bool { return length(self.merge) + length(self.index) + length([t for t in self.tree if t.kind != "untracked"]) > 0 }
+
+    # The hint, the big button and what stands in the status bar.
+    proc dress() {
+        alloc wb := self.wb
+        alloc r := self.r
+        alloc s := self.source
+        alloc key := wb.keys.label("scm.acceptInput")
+        if key == "" { key := "Ctrl+Enter" }
+        s.hint := r.branch != "" ? f"Message ({key} to commit on \"{r.branch}\")" : f"Message ({key} to commit)"
+        s.busy := length(dict_keys(r.running)) > 0
+        s.action := self.button()
+        s.status := self.in_status_bar()
+        return none
+    }
+    proc wants_button(what: String): Bool {
+        alloc how := self.wb.settings.get("git.showActionButton") ?? {}
+        return type_of(how) == 6 ? how[what] ?? true : how == true
+    }
+    proc button(): Dict? {
+        alloc r := self.r
+        alloc s := self.source
+        if r.known == false { return none }
+        alloc args := [s]
+        alloc changes := length(self.merge) + length(self.index) + length(self.tree) + length([u for u in self.untracked])
+        alloc committing := r.is_running("Commit")
+        alloc syncing := r.is_running("Push") or r.is_running("Pull") or r.is_running("Fetch") or r.is_running("Sync")
+        alloc spin := "$(sync~spin) "
+        proc commit() {
+            if not self.wants_button("commit") { return none }
+            alloc able := length(self.merge) == 0 and (changes > 0 or r.merging or r.picking) and not committing and not r.is_running("RebaseContinue")
+            if r.rebasing { return {command: "git.commit", args: args, title: (r.is_running("RebaseContinue") ? spin : "$(check) ") + "Continue", tip: "Continue Rebase", enabled: length(self.merge) == 0 and not r.is_running("RebaseContinue"), more: []} }
+            if r.merging { return {command: "git.commit", args: args, title: (committing ? spin : "$(check) ") + "Continue", tip: committing ? "Continuing Merge..." : "Continue Merge", enabled: able, more: []} }
+            alloc after := self.wb.settings.get("git.postCommitCommand") ?? "none"
+            if (self.wb.settings.get("git.rememberPostCommitCommand") ?? false) and has_key(self.model.after_commit, r.top) { after := self.model.after_commit[r.top] }
+            alloc title := after == "push" ? "Commit & Push" : (after == "sync" ? "Commit & Sync" : "Commit")
+            alloc where := r.branch == "" ? "" : f" on \"{r.branch}\""
+            alloc more := [[{title: "Commit", command: "git.commit", args: [s, {after: ""}]}, {title: "Commit (Amend)", command: "git.commitAmend", args: args}]]
+            if length(r.remotes) > 0 { append(more, [{title: "Commit & Push", command: "git.commit", args: [s, {after: "push"}]}, {title: "Commit & Sync", command: "git.commit", args: [s, {after: "sync"}]}]) }
+            return {command: "git.commit", args: args, title: (committing ? spin : "$(check) ") + title, tip: committing ? f"Committing Changes{where}..." : f"{title == "Commit" ? "Commit Changes" : (title == "Commit & Push" ? "Commit & Push Changes" : "Commit & Synchronize Changes")}{where}", enabled: able, more: more}
+        }
+        proc publish() {
+            if not self.wants_button("publish") or r.branch == "" or r.oid == "" or has_key(r.tracked, r.branch) and r.upstream != "" or r.merging or r.rebasing { return none }
+            if length(r.remotes) == 0 { return none }
+            return {command: "git.publish", args: args, title: (syncing ? spin : "$(cloud-upload) ") + "Publish Branch", tip: syncing ? f"Publishing Branch \"{r.branch}\"..." : f"Publish Branch \"{r.branch}\"", enabled: not syncing, more: []}
+        }
+        proc sync() {
+            if not self.wants_button("sync") or r.upstream == "" or r.ahead + r.behind == 0 or r.merging or r.rebasing { return none }
+            alloc rebase := self.wb.settings.get("git.rebaseWhenSync") == true
+            alloc numbers := (r.behind > 0 ? f" {r.behind}$(arrow-down)" : "") + (r.ahead > 0 ? f" {r.ahead}$(arrow-up)" : "")
+            return {command: rebase ? "git.syncRebase" : "git.sync", args: args, title: (syncing ? spin : "$(sync) ") + "Sync Changes" + numbers, tip: syncing ? "Synchronizing Changes..." : self.sync_tip(), enabled: not syncing, more: []}
+        }
+        if changes == 0 and not r.merging and not r.rebasing and not r.picking {
+            alloc p := publish()
+            if p != none { return p }
+            p := sync()
+            if p != none { return p }
+        }
+        return commit()
+    }
+    proc sync_tip(): String {
+        alloc r := self.r
+        alloc from := r.upstream
+        if r.ahead > 0 and r.behind > 0 { return f"Pull {r.behind} and push {r.ahead} commits between {r.branch} and {from}" }
+        if r.behind > 0 { return f"Pull {r.behind} commits from {from}" }
+        if r.ahead > 0 { return f"Push {r.ahead} commits to {from}" }
+        return "Synchronize Changes"
+    }
+    proc in_status_bar(): [Dict] {
+        alloc r := self.r
+        alloc s := self.source
+        alloc out := []
+        if r.known == false { return out }
+        alloc icon := r.rebasing ? "git-branch" : (r.branch == "" ? (self.tag_name() != "" ? "tag" : "git-commit") : "git-branch")
+        if self.model.is_protected(self, r.branch) { icon := "lock" } elif r.branch != "" {
+            if length(self.merge) > 0 { icon := "git-branch-conflicts" } elif length(self.index) > 0 { icon := "git-branch-staged-changes" } elif length([t for t in self.tree if t.kind != "untracked"]) > 0 { icon := "git-branch-changes" }
+        }
+        alloc going := r.is_running("Checkout") or r.is_running("CreateBranch")
+        alloc name := self.head_name()
+        alloc more := r.rebasing ? " (Rebasing)" : (r.merging ? " (Merging)" : "")
+        append(out, {name: "checkout", command: "git.checkout", args: [s], title: f"$({going ? "loading~spin" : icon}) {name}{more}", tip: f"{name}{length(self.model.holds) > 1 ? " - " + r.name() : ""}, Checkout Branch/Tag..."})
+        if length(r.remotes) == 0 and not self.model.can_publish() { return out }
+        alloc syncing := r.is_running("Push") or r.is_running("Pull") or r.is_running("Fetch") or r.is_running("Sync")
+        if r.branch != "" and r.upstream != "" {
+            alloc text := r.ahead + r.behind > 0 ? f" {r.behind}$(arrow-down) {r.ahead}$(arrow-up)" : ""
+            append(out, {name: "sync", command: self.wb.settings.get("git.rebaseWhenSync") == true ? "git.syncRebase" : "git.sync", args: [s], title: (syncing ? "$(sync~spin)" : "$(sync)") + text, tip: syncing ? "Synchronizing Changes..." : self.sync_tip()})
+        } elif r.branch != "" and r.oid != "" and length(r.remotes) > 0 {
+            append(out, {name: "sync", command: "git.publish", args: [s], title: syncing ? "$(sync~spin)" : "$(cloud-upload)", tip: syncing ? "Publishing Branch..." : "Publish Branch"})
+        }
+        return out
+    }
+}
+# A message of git without the lines that are only for the reader.
+proc without_notes(text: String): String {
+    alloc out := []
+    for l in str.split_lines(text) { if l[:1] != "#" { append(out, l) } }
+    return str.trim(list_join(out, "\n"))
+}
+
+class Model {
+    alloc holds := []
+    alloc after_commit := {}           # top -> "", "push" or "sync": what the button did last
+    alloc parents := []                # repositories around the open folder, which wait for a word of the user
+    alloc unsafe := []                 # those that belong to somebody else: [{top, says}]
+    alloc looked := {}                 # folder -> true: no need to look there again
+    alloc state := "uninitialized"
+    alloc missing_words := ""
+    alloc items := []                  # in the status bar
+
+    proc init(wb) {
+        self.wb := wb
+        self.on_change := event.Event()        # a Hold, or none
+        self.on_order := event.Event()         # {hold, name}
+        self.log := wb.output.channel("Git")
+        self.asks := none
+        self.git := repo.Git(wb.win, {
+            setting: proc(id) { return wb.settings.get(id) },
+            trusted: proc() { return wb.context.get("isWorkspaceTrusted") == true },
+            wishes: proc() { return self.wishes() }
+        })
+        self.git.on_line.on(proc(l) { self.log.line(stamped(l.text, l.bad)) })
+        self.closed := wb.storage.of_folder.get("git.closed", [])
+        self.after_commit := wb.storage.of_folder.get("git.after_commit", {})
+        wb.context.set("git.state", self.state)
+        wb.context.set("git.missing", false)
+        self.count()
+        self.status_later := util.Later(wb.win, 20, proc() { self.show_status() })
+        self.colors_later := util.Later(wb.win, 30, proc() { self.show_colors() })
+    }
+    proc set(id: String) { return self.wb.settings.get("git." + id) }
+    # What the environment of git has when the user has ordered something: it may ask, and start hooks.
+    proc wishes(): Dict {
+        if self.set("useIntegratedAskPass") == false { return {} }
+        if self.asks == none { self.asks := askpass.Server(self.wb) }
+        return self.asks.env()
+    }
+    proc begin() {
+        alloc wb := self.wb
+        if self.set("enabled") == false {
+            self.state := "initialized"
+            wb.context.set("git.state", self.state)
+            return none
+        }
+        self.git.find(proc() {
+            wb.context.set("git.missing", not self.git.is_there())
+            if not self.git.is_there() {
+                self.state := "initialized"
+                wb.context.set("git.state", self.state)
+                if self.set("ignoreMissingGitWarning") != true {
+                    wb.notify.warn("Git not found. Install it or configure it using the \"git.path\" setting.", [
+                        {title: "Open Settings", run: proc() { wb.commands.run("workbench.action.openSettings", ["git.path"]) }}, {title: "Show Git Output", run: proc() { self.log.show(false) }},
+                        {title: "Don't Show Again", run: proc() { wb.settings.set("git.ignoreMissingGitWarning", true, "user", "") }}
+                    ])
+                }
+                return none
+            }
+            if self.git.is_old() and self.set("ignoreLegacyWarning") != true {
+                wb.notify.warn(f"You seem to have git \"{self.git.version}\" installed. The editor works best with git >= {repo.OLDEST}.", [{title: "Don't Show Again", run: proc() { wb.settings.set("git.ignoreLegacyWarning", true, "user", "") }}])
+            }
+            wb.context.set("gitVersion2.35", self.git.at_least("2.35"))
+            return self.scan()
+        })
+        self.beat := wb.win.every(1000, proc() { self.tick() })
+        return none
+    }
+
+    # --- where repositories are ------------------------------------------------------------------------
+
+    proc scan() {
+        alloc wb := self.wb
+        alloc how := self.set("autoRepositoryDetection")
+        for f in wb.folders { self.try_folder(f, true) }
+        for more in self.set("scanRepositories") ?? [] {
+            for f2 in path.is_abs(more) ? [""] : wb.folders { self.open(f2 == "" ? more : path.normalize(path.join(f2, more))) }
+        }
+        if how in [true, "subFolders"] {
+            alloc deep := self.set("repositoryScanMaxDepth") ?? 1
+            alloc leave := self.set("repositoryScanIgnoredFolders") ?? ["node_modules"]
+            for f3 in wb.folders { self.scan_below(f3, deep, leave) }
+        }
+        for p in wb.editors.pages() { self.look_at(p.uri) }
+        self.state := "initialized"
+        wb.context.set("git.state", self.state)
+        return self.count()
+    }
+    proc scan_below(folder, deep, leave) {
+        if deep == 0 { return none }
+        alloc names := []
+        try { names := read_dir(folder) } except { return none }
+        for n in names {
+            if n == ".git" or n in leave { continue }
+            alloc p := path.join(folder, n)
+            alloc i := file_info(p)
+            if i == none or i.kind != "dir" { continue }
+            if file_exists(path.join(p, ".git")) { self.open(p) }
+            self.scan_below(p, deep - 1, leave)
+        }
+        return none
+    }
+    # The repository a folder is in. One that begins further up than the open folder is only opened when the user wants that.
+    proc try_folder(folder: String, asks: Bool) {
+        alloc top := repo.top_of(folder)
+        if top == "" { return none }
+        alloc within := top == folder
+        for f in self.wb.folders { if top == f or top[:length(f) + 1] == f + "/" { within := true } }
+        if within { return self.open(top) }
+        alloc how := self.set("openRepositoryInParentFolders") ?? "prompt"
+        if how == "always" { return self.open(top) }
+        if how == "never" or top in self.parents or self.hold_at(top) != none { return none }
+        append(self.parents, top)
+        self.count()
+        if asks and how == "prompt" {
+            self.wb.notify.info("A Git repository was found in the parent folders of the workspace or the open file(s). Would you like to open the repository?", [
+                {title: "Yes", run: proc() { self.open_parent(top) }}, {title: "Always", run: proc() {
+                    self.wb.settings.set("git.openRepositoryInParentFolders", "always", "user", "")
+                    self.open_parent(top)
+                }}, {title: "Never", run: proc() { self.wb.settings.set("git.openRepositoryInParentFolders", "never", "user", "") }}
+            ])
+        }
+        return none
+    }
+    proc open_parent(top: String) {
+        self.parents := [p for p in self.parents if p != top]
+        self.count()
+        return self.open(top)
+    }
+    # A file that was opened may be in a repository that is not in the folder.
+    proc look_at(uri: String) {
+        alloc p := uris.to_path(uri)
+        if p == "" or self.set("autoRepositoryDetection") not in [true, "openEditors"] or self.git.is_there() == false { return none }
+        alloc folder := path.dirname(p)
+        if has_key(self.looked, folder) { return none }
+        self.looked[folder] := true
+        return self.of(p) == none or repo.top_of(folder) != self.of(p).top ? self.try_folder(folder, true) : none
+    }
+    proc hold_at(top: String): Hold? {
+        for h in self.holds { if h.top == top { return h } }
+        return none
+    }
+    # The repository that a path is in: the innermost.
+    proc of(p: String): Hold? {
+        alloc best := none
+        for h in self.holds { if h.r.inside(p) != none and (best == none or length(h.top) > length(best.top)) { best := h } }
+        return best
+    }
+    proc of_uri(uri: String): Hold? {
+        alloc p := uri[:4] == "git:" ? version_of(uri).path : uris.to_path(uri)
+        return p == "" ? none : self.of(p)
+    }
+    # `again`: also one that was closed by the user.
+    proc open(top: String) { return self.open_with(top, false) }
+    proc open_with(top: String, again: Bool) {
+        if self.hold_at(top) != none { return self.hold_at(top) }
+        # the same folder under another name
+        alloc real := repo.real(top)
+        for h0 in self.holds { if repo.real(h0.top) == real { return h0 } }
+        if again == false and top in self.closed { return none }
+        for x in self.set("ignoredRepositories") ?? [] { if repo.real(path.is_abs(x) ? x : path.join(length(self.wb.folders) > 0 ? self.wb.folders[0] : "", x)) == real { return none } }
+        if repo.places(top) == none { return none }
+        if again and top in self.closed {
+            self.closed := [c for c in self.closed if c != top]
+            self.wb.storage.of_folder.set("git.closed", self.closed)
+        }
+        alloc h := Hold(self, repo.Repository(self.git, top))
+        append(self.holds, h)
+        self.count()
+        h.r.refresh()
+        self.on_change.fire(none)
+        return h
+    }
+    # by_user: it stays closed until it is asked for.
+    proc close(h: Hold, by_user: Bool) {
+        if by_user {
+            append(self.closed, h.top)
+            self.wb.storage.of_folder.set("git.closed", self.closed)
+        }
+        self.holds := [x for x in self.holds if x.top != h.top]
+        h.close()
+        self.count()
+        self.status_later.call()
+        self.colors_later.call()
+        return self.on_change.fire(none)
+    }
+    proc count() {
+        alloc c := self.wb.context
+        c.set("gitOpenRepositoryCount", length(self.holds))
+        c.set("git.parentRepositoryCount", length(self.parents))
+        c.set("git.unsafeRepositoryCount", length(self.unsafe))
+        c.set("git.closedRepositoryCount", length(self.closed))
+        return none
+    }
+
+    # --- what happens to them -----------------------------------------------------------------------------
+
+    # status could not be read
+    proc failed(h: Hold) {
+        alloc r := h.r.problem
+        if r.kind == "NotASafeGitRepository" {
+            if h.top not in [u.top for u in self.unsafe] { append(self.unsafe, {top: h.top, says: r.stderr}) }
+            self.close(h, false)
+            return self.wb.notify.warn(f"The Git repository in \"{h.top}\" is potentially unsafe: the folder is owned by someone other than the current user.", [{title: "Manage Unsafe Repositories", run: proc() { self.wb.commands.run("git.manageUnsafeRepositories", none) }}])
+        }
+        if r.kind == "NotAGitRepository" { return self.close(h, false) }
+        self.git.complain(f"{h.top}: {repo.says(r)}")
+        h.dress()
+        return self.changed(h)
+    }
+    proc changed(h: Hold) {
+        alloc r := h.r
+        if r.more and not h.told {
+            h.told := true
+            self.wb.notify.warn(f"The git repository at \"{r.top}\" has too many active changes, only a subset of Git features will be enabled.", [
+                *(length([f for f in r.files if f.path[:13] == "node_modules/"]) > 0 ? [{title: "Add \"node_modules\" to .gitignore", run: proc() { self.wb.commands.run("_git.ignoreFolder", [h, "node_modules"]) }}] : []),
+                {title: "Don't Show Again", run: proc() { self.wb.settings.set("git.ignoreLimitWarning", true, "folder", "") }}
+            ])
+        }
+        # which submodules are there, and which tag a commit without a branch has
+        if not has_key(h, "inner") or h.inner != r.config_stamp() {
+            h.inner := r.config_stamp()
+            if self.set("detectSubmodules") != false {
+                r.submodules(proc(list) { for m in list[:self.set("detectSubmodulesLimit") ?? 10] { if file_exists(path.join(r.whole(m.path), ".git")) { self.open(r.whole(m.path)) } } })
+            }
+        }
+        if r.branch == "" and r.oid != "" and (not has_key(h, "tag_of") or h.tag_of[0] != r.oid) {
+            h.tag_of := [r.oid, ""]
+            r.refs(["refs/tags"], "", proc(list, r2) {
+                for t in list { if t.commit == h.tag_of[0] { h.tag_of := [t.commit, t.name] } }
+                h.dress()
+                self.show(h)
+            })
+        }
+        self.fetch_sometimes(h)
+        return self.show(h)
+    }
+    proc show(h: Hold) {
+        h.source.changed()
+        self.status_later.call()
+        self.colors_later.call()
+        return self.on_change.fire(h)
+    }
+    proc running(h: Hold, name: String) {
+        alloc any := false
+        for x in self.holds { for n in dict_keys(x.r.running) { if n not in ["FetchQuiet"] { any := true } } }
+        self.wb.context.set("operationInProgress", any)
+        h.dress()
+        h.source.changed()
+        self.status_later.call()
+        return self.on_order.fire({hold: h, name: name})
+    }
+    # Every second: did somebody else do something in .git? And now and then: in the files.
+    proc tick() {
+        if self.set("autorefresh") == false { return none }
+        for h in self.holds {
+            h.r.look()
+            if h.r.closed { continue }
+            # so seldom that it takes a fiftieth of the time at most
+            alloc wait := util.most(3000, h.r.took * 50)
+            if not has_key(h, "last") { h.last := clock_ms() }
+            if clock_ms() - h.last > wait {
+                h.last := clock_ms()
+                h.r.refresh()
+            }
+            self.fetch_sometimes(h)
+        }
+        return none
+    }
+    proc touched(p: String) {
+        alloc h := self.of(p)
+        if h == none or self.set("autorefresh") == false { return none }
+        if not has_key(h, "soon") { h.soon := util.Later(self.wb.win, 100, proc() { h.r.refresh() }) }
+        return h.soon.soon()
+    }
+    proc fetch_sometimes(h: Hold) {
+        alloc how := self.set("autofetch")
+        if how in [none, false] or length(h.r.remotes) == 0 or h.r.busy or clock_ms() - h.auto < (self.set("autofetchPeriod") ?? 180) * 1000 { return none }
+        h.auto := clock_ms()
+        return h.r.fetch({all: how == "all", prune: self.set("pruneOnFetch") == true, quiet: true, env: {OMG_CODE_ASK_QUIET: "1"}}, proc(r) { })
+    }
+    # Branches that nobody should commit to: git.branchProtection.
+    proc is_protected(h: Hold, name: String): Bool {
+        if name == "" { return false }
+        for p in self.set("branchProtection") ?? [] { if type_of(p) == 4 and p != "" and path.matches(name, p) { return true } }
+        return false
+    }
+    proc can_publish(): Bool { return false }
+
+    # --- where it is seen ---------------------------------------------------------------------------------------
+
+    # The branch and the numbers of the repository in use.
+    proc active(): Hold? {
+        alloc s := self.wb.scm.active
+        if s != none and has_key(s, "hold") { return s.hold }
+        return length(self.holds) > 0 ? self.holds[0] : none
+    }
+    proc show_status() {
+        alloc h := self.active()
+        for i in self.items { i.remove() }
+        self.items := []
+        if h == none { return none }
+        for k, s in h.in_status_bar() { append(self.items, self.wb.status.add({id: "status.scm." + k, side: "left", priority: 10000 - k, text: s.title, tip: s.tip, command: s.command, args: s.args, name: k == 0 ? "Git: Checkout" : "Git: Sync"})) }
+        alloc c := self.wb.context
+        c.set("gitMergeInProgress", h.r.merging)
+        c.set("gitRebaseInProgress", h.r.rebasing)
+        c.set("gitCherryPickInProgress", h.r.picking)
+        c.set("gitFreshRepository", h.r.oid == "")
+        alloc all := 0
+        for x in self.wb.scm.sources { all += x.count }
+        alloc badge := self.wb.settings.get("scm.countBadge") ?? "all"
+        self.wb.views.badge("workbench.view.scm", badge == "off" ? 0 : (badge == "focused" ? h.source.count : all), f"Source Control - {all} pending changes")
+        return none
+    }
+    # Letters and colours in the explorer and on tabs.
+    proc show_colors() {
+        alloc deco := {}
+        alloc fights := []
+        alloc index := []
+        alloc tree := []
+        alloc wants := self.set("decorations.enabled") != false
+        for h in self.holds {
+            for list in [h.index, h.untracked, h.tree, h.merge] {
+                for f in list {
+                    alloc d := {color: f.color, badge: f.letter, tip: f.tip, strike: f.strike, weight: f.group == "merge" ? 4 : (f.kind == "untracked" ? 1 : 2), bubble: f.letter != "D" and f.sub == ""}
+                    if f.from != "" and f.kind == "index-renamed" { deco[f.from] := {**d, badge: "D", strike: true} }
+                    deco[f.path] := d
+                }
+            }
+            for m in h.merge { append(fights, m.uri) }
+            for i in h.index { append(index, i.path) }
+            for t in h.tree { append(tree, t.path) }
+            for u in h.untracked { append(tree, u.path) }
+        }
+        alloc c := self.wb.context
+        c.set("git.mergeChanges", fights)
+        self.changed_paths := {index: index, tree: tree}
+        self.look_at_active()
+        if has_key(self.wb, "decorations") { self.wb.decorations.set("git", wants ? deco : {}) }
+        return none
+    }
+    # What menus want to know of the file in use.
+    proc look_at_active() {
+        alloc c := self.wb.context
+        alloc p := self.wb.editors.active
+        alloc f := p == none ? "" : uris.to_path(p.uri)
+        alloc have := has_key(self, "changed_paths") ? self.changed_paths : {index: [], tree: []}
+        c.set("git.activeResourceHasUnstagedChanges", f != "" and f in have.tree)
+        c.set("git.activeResourceHasStagedChanges", f != "" and f in have.index)
+        c.set("scmActiveResourceHasChanges", f != "" and (f in have.tree or f in have.index))
+        return none
+    }
+    # The folder that git would call its own.
+    proc add_safe(top: String, fn: Proc) {
+        return self.git.start(path.dirname(top), ["config", "--global", "--add", "safe.directory", top], {}, proc(r) {
+            if r.code == 0 {
+                self.unsafe := [u for u in self.unsafe if u.top != top]
+                self.count()
+                self.open_with(top, true)
+            }
+            return fn(r)
+        })
+    }
+    proc leave() {
+        if has_key(self, "beat") { self.wb.win.cancel(self.beat) }
+        self.git.leave()
+        if self.asks != none { self.asks.close() }
+        return none
+    }
+}
+# "2026-12-29 23:14:05.123 [info] text", as VS Code writes logs.
+proc stamped(text: String, bad: Bool): String {
+    return f"{time.format(time_ms(), "%F %T.%L")} [{bad ? "error" : "info"}] {text}"
+}
+# {path, ref} of a git: URI
+proc version_of(uri: String): Dict {
+    alloc at := str_find(uri, "?")
+    if at < 0 { return {path: uris.decode(uri[4:]), ref: ""} }
+    try {
+        alloc q := json.parse(uris.decode(uri[at + 1:]))
+        return {path: q.path, ref: q.ref ?? ""}
+    } except { return {path: "", ref: ""} }
+}
