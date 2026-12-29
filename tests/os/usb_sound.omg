@@ -1,6 +1,6 @@
 # Does the driver for sound through USB find its way through what a device says about
 # itself, and does it stay where it may be when that is nonsense? tests/os.sh puts
-# tools/os/kernel/pcm.omg and usb_sound.omg in front of this file, with the numbers from
+# tools/os/kernel/pcm.omg, usb_sound.omg and usb_mic.omg in front of this file, with the numbers from
 # usb.omg and xhci.omg, and usb_around.omg, and builds a Linux program of it. Here are a
 # controller that looks at each transfer, and devices with random damage.
 #
@@ -20,6 +20,7 @@ alloc synth_mix_buf    := 0
 alloc asks             := 0               # requests in this round
 alloc plays            := 0               # rounds that came to playing
 alloc transfers        := 0
+alloc records          := 0               # rounds that came to recording
 
 proc interrupt() {
     if pulling == 0 or pick(3) > 0 { return 0 }
@@ -43,6 +44,7 @@ proc text_dec(t, n) { return 0 }
 proc text_say(t, text) { return 0 }
 
 proc usb_open(dev, endpoint, kind, size, burst, exponent, ring, again) {
+    if kind == 5 and (endpoint & 1) == 0 or kind == 1 and (endpoint & 1) != 0 { wrong("an endpoint in the other direction") }
     if endpoint < 2 or endpoint > 31 or size > 1024 * 2 - 1 or burst > 3 or exponent > 18 { wrong("an endpoint that cannot be") }
     return honest != 0 or pick(10) > 0
 }
@@ -92,7 +94,9 @@ proc look(ua, trb, inward) {
         return length
     }
     if length > ua_fits(ua) { return wrong("more than the endpoint takes in an interval") }
-    if length % ua_frame(ua) != 0 { return wrong("a part of a frame") }
+    if __peek64(ua + UA_HEARS) != 0 {
+        if length != ua_fits(ua) { return wrong("less than a microphone may send") }
+    } elif length % ua_frame(ua) != 0 { return wrong("a part of a frame") }
     if at < __peek64(ua + UA_BUFS) or at + length > __peek64(ua + UA_BUFS) + __peek64(ua + UA_BUFS_LEN) { return wrong("a transfer from another place") }
     alloc packets := (__lsr(control, 16) & 15) + 1
     if length > packets * __peek64(ua + UA_PACKET) or (packets > 1 and length <= (packets - 1) * __peek64(ua + UA_PACKET)) { return wrong("the number of packets") }
@@ -174,6 +178,121 @@ proc play(ua) {
     return 1
 }
 
+# === A Microphone ===========================================================
+
+# Frame number i of what the microphone hears, as the card's format has it, and as the
+# device sends it: a line that goes up and down, and as much below 0 on the other side.
+proc sound_at(ear, i) {
+    alloc v := i & 0xFFFF
+    if v >= 0x8000 { v := 0xFFFF - v }
+    alloc r := __peek64(ear + UA_CHANNELS) > 1 ? (0 - v) & 0xFFFF : v
+    return v | (r << 16)
+}
+
+proc send_frame(ear, to, i) {
+    alloc wide := __peek64(ear + UA_BYTES)
+    alloc frame := sound_at(ear, i)
+    alloc c := 0
+    loop c < __peek64(ear + UA_CHANNELS) {
+        alloc b := 0
+        loop b < wide - 2 {
+            __poke8(to + b, pick(256))
+            b += 1
+        }
+        __poke16(to + wide - 2, c == 0 ? frame & 0xFFFF : (c == 1 ? __lsr(frame, 16) : pick(1 << 16)))
+        to += wide
+        c += 1
+    }
+    return to
+}
+
+# Record for a while. The program fetches some now and then, and what it gets has to be what
+# the microphone has heard, whatever became of single transfers in between.
+proc hear(ua) {
+    alloc ear := __peek64(ua + UA_EAR)
+    alloc card := __peek64(ua + UA_CARD)
+    alloc e := __peek64(ear + UA_CARD)
+    alloc plain := __peek64(ear + UA_RATE) == PCM_RATE
+    alloc ring := ear + UA_RING
+    alloc fetched := room(PAGE_SIZE, 3)
+    records += 1
+    __poke64(e + SC_RING, dma_alloc(EAR_RING))
+    ua_tick()
+    if __peek64(ear + UA_COUNT) != 0 { return wrong("it listens although nobody wants to hear") }
+    pcm_start(e)
+    alloc at := 0
+    alloc sent := 0                             # frames
+    alloc got := 0                              # frames that must come out again
+    alloc next := 0                             # the number of the first of them
+    alloc round := 0
+    loop round < 40 {
+        ua_tick()
+        alloc waiting := __peek64(ear + UA_COUNT)
+        if waiting != __peek64(ear + UA_MOST) or waiting >= __peek64(ear + UA_PLACES) { return wrong("too few or too many transfers wait for sound") }
+        alloc n := pick(waiting + 1)
+        alloc quiet := 0
+        loop n > 0 {
+            alloc trb := __peek64(ring + XR_TRBS) + at * 16
+            alloc length := look(ear, trb, 0)
+            alloc frames := pick(__udiv(length, ua_frame(ear)) + 1)
+            if honest != 0 { frames := min2(ua_needs(ear, __peek64(ear + UA_RATE)), __udiv(length, ua_frame(ear))) }
+            alloc cc := honest != 0 ? CC_SHORT : ending()
+            alloc to := __peek64(trb)
+            alloc i := 0
+            loop i < frames {
+                to := send_frame(ear, to, sent)
+                sent += 1
+                i += 1
+            }
+            # Of some the controller says nothing. The next event is about them, too.
+            quiet := honest == 0 and pick(20) == 0 and n > 1
+            if quiet == 0 {
+                alloc have := __peek64(e + SC_HAVE)
+                ua_on_transfer(ua, ua_number(ear, UA_ADDRESS), trb, cc, length - frames * ua_frame(ear) - (honest == 0 and pick(200) == 0 ? pick(1 << 18) : 0))
+                alloc came := __udiv(__peek64(e + SC_HAVE) - have, PCM_FRAME)
+                if plain and honest != 0 and came != frames { return wrong("not every frame arrives") }
+                if came > (frames + __udiv(ua_fits(ear), ua_frame(ear))) * 6 + 6 { return wrong("more frames than there can be") }
+            }
+            at := __umod(at + 1, __peek64(ear + UA_PLACES))
+            n -= 1
+        }
+        if plain and honest != 0 {
+            alloc bytes := ear_take(e, fetched, pick(PAGE_SIZE + 1))
+            alloc j := 0
+            loop j < bytes {
+                if __peek32(fetched + j) != sound_at(ear, next) { return wrong("another sound than it was") }
+                next += 1
+                j += PCM_FRAME
+            }
+        } elif pick(4) == 0 {
+            ear_take(e, fetched, PAGE_SIZE)
+        }
+        if pick(20) == 0 { ua_on_transfer(ua, ua_number(ear, UA_ADDRESS), 0, CC_FULL, 0) }
+        if pick(20) == 0 { ua_on_transfer(ua, ua_number(ear, UA_ADDRESS), pick(1 << 30), pick(40), pick(100)) }
+        round += 1
+    }
+    if plain == 0 and honest != 0 {
+        # As many as the time that it took, give or take the last one.
+        alloc due := __udiv(sent * PCM_RATE, __peek64(ear + UA_RATE))
+        alloc made := __udiv(__peek64(e + SC_HAVE), PCM_FRAME) + __peek64(e + SC_LOST)
+        if __peek64(e + SC_HEAD) == 0 and (made < due - 8 or made > due + 8) { wrong("not as long as it was") }
+    }
+    if honest != 0 or pick(3) > 0 {
+        pcm_stop(e)
+        return 0
+    }
+    # From here on it does not answer. Playing goes on.
+    round := 0
+    loop round < UA_STUCK + 60 and __peek64(card + SC_EAR) != 0 {
+        __poke64(card + SC_HAVE, 0)
+        __poke64(ua + UA_STILL, 0)
+        ua_tick()
+        round += 1
+    }
+    if __peek64(card + SC_EAR) != 0 { wrong("a microphone that does not answer is not given up") }
+    return 0
+}
+
 # === One Device =============================================================
 
 proc plug(config, length, say) {
@@ -191,7 +310,9 @@ proc plug(config, length, say) {
     alloc ua := __peek64(device + UD_SOUND)
     if say != 0 {
         if r != 1 {
-            put(r == 0 ? "nothing to play on\n" : "does not work\n")
+            put(r == 0 ? "no sound card\n" : "does not work\n")
+        } elif __peek64(ua + UA_ADDRESS) == 0 {
+            put("nothing to play on\n")
         } else {
             put("setting ")
             put_int(__peek64(ua + UA_SETTING))
@@ -207,11 +328,32 @@ proc plug(config, length, say) {
             put_int(__peek64(ua + UA_STEPS))
             put(" units\n")
         }
+        if r == 1 and __peek64(ua + UA_EAR) != 0 {
+            alloc ear := __peek64(ua + UA_EAR)
+            put("    and records: setting ")
+            put_int(__peek64(ear + UA_SETTING))
+            put(" of interface ")
+            put_int(__peek64(ear + UA_IFACE))
+            put(", ")
+            put_int(__peek64(ear + UA_RATE))
+            put(" Hz, ")
+            put_int(__peek64(ear + UA_CHANNELS))
+            put(" x ")
+            put_int(__peek64(ear + UA_BYTES))
+            put(" bytes, ")
+            put_int(__peek64(ear + UA_STEPS))
+            put(" units\n")
+        }
     }
     if asks > UA_ASKED_MOST { wrong("it asks too much") }
     if r == 1 {
-        plays += 1
-        if play(ua) == 0 {
+        alloc over := 0
+        if __peek64(ua + UA_EAR) != 0 and __peek64(__peek64(ua + UA_EAR) + UA_CARD) != 0 { hear(ua) }
+        if __peek64(ua + UA_ADDRESS) != 0 {
+            plays += 1
+            over := play(ua)
+        }
+        if over == 0 {
             ua_about(0, __peek64(ua + UA_CARD))
             ua_forget(device)
         }
@@ -279,6 +421,7 @@ proc main(stack) {
     }
     honest := 0
     plays := 0
+    records := 0
     transfers := 0
     alloc work := room(4 * PAGE_SIZE, 3)
     loop rounds > 0 {
@@ -296,7 +439,9 @@ proc main(stack) {
         rounds -= 1
     }
     put_int(plays)
-    put(" of them play, with ")
+    put(" of them play and ")
+    put_int(records)
+    put(" record, with ")
     put_int(transfers)
     put(" transfers, ")
     put_int(faults)

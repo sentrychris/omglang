@@ -1,0 +1,118 @@
+# tools/os/kernel/usb_mic.omg
+#
+# Recording through USB: the microphone of a headset, one that stands on the desk, that of
+# a camera. usb_sound.omg has found it in what the device says about itself, in the same
+# way as the loudspeakers, and has switched it on. Its loudness stays as the maker has it.
+#
+# A device sends what it has heard in every interval of the bus, by its own clock, so it can
+# be a frame more or less each time. While a program listens, the timer tick keeps 40 ms of
+# transfers waiting for that, and the event of each says how much came. Other rates and
+# formats become the card's own here: 48,000 frames a second, 16 bits, left and right.
+#
+# A device with a microphone and nothing to play on is a card as well (SC_MUTE).
+
+# Look out for what the microphone sends, one interval more. With `tell`, the controller
+# interrupts when that is there, so that its list of events is read often enough.
+proc ua_ask_sound(ear, tell) {
+    alloc place := __peek64(ear + UA_RING + XR_AT)
+    alloc length := ua_fits(ear)
+    alloc packets := __udiv(length + __peek64(ear + UA_PACKET) - 1, __peek64(ear + UA_PACKET))
+    trb_put(ear + UA_RING, virt_to_phys(ua_place(ear, place)), length, (TRB_ISOCH << 10) | TRB_SOON | ((packets - 1) << 16) | TRB_IOC | (tell != 0 ? 0 : 0x200))
+    if __peek64(ear + UA_COUNT) == 0 { __poke64(ear + UA_OLDEST, place) }
+    __poke64(ear + UA_COUNT, __peek64(ear + UA_COUNT) + 1)
+    return 0
+}
+
+# Every hundredth of a second, with interrupts off. `card` is what the microphone belongs to.
+proc ua_hear(ear, card) {
+    alloc e := __peek64(ear + UA_CARD)
+    if e == 0 { return 0 }
+    alloc still := __peek64(ear + UA_COUNT) > 0 ? __peek64(ear + UA_STILL) + 1 : 0
+    __poke64(ear + UA_STILL, still)
+    if still > UA_STUCK {
+        ser_puts("[OMG-OS] USB: a microphone does not answer any more")
+        ser_nl()
+        __poke64(ear + UA_CARD, 0)
+        return snd_deaf(card)
+    }
+    if __peek64(e + SC_STARTED) == 0 or rest_by != 0 { return 0 }
+    alloc added := 0
+    loop __peek64(ear + UA_COUNT) < __peek64(ear + UA_MOST) {
+        # Every 8 ms.
+        ua_ask_sound(ear, __umod(__peek64(ear + UA_RING + XR_AT), __peek64(ear + UA_GROUP) * 8) == 0)
+        added += 1
+    }
+    if added > 0 { ua_bell(ear, UA_ADDRESS) }
+    return 0
+}
+
+# One of these transfers has ended. Those before it that nobody has said anything about are
+# lost. After an error the endpoint goes on with the next interval.
+proc ua_on_heard(ear, trb, cc, left) {
+    __poke64(ear + UA_STILL, 0)
+    if cc == CC_DRY or cc == CC_FULL { return 1 }
+    alloc places := __peek64(ear + UA_PLACES)
+    alloc place := (trb - virt_to_phys(__peek64(ear + UA_RING + XR_TRBS))) >> 4
+    if place < 0 or place >= places { return 1 }
+    alloc done := place - __peek64(ear + UA_OLDEST)
+    if done < 0 { done += places }
+    if done >= __peek64(ear + UA_COUNT) { return 1 }
+    __poke64(ear + UA_OLDEST, place + 1 == places ? 0 : place + 1)
+    __poke64(ear + UA_COUNT, __peek64(ear + UA_COUNT) - done - 1)
+    alloc n := ua_fits(ear) - left
+    if (cc != CC_OK and cc != CC_SHORT) or left < 0 or n < 0 {
+        done += 1
+        n := 0
+    }
+    __poke64(ear + UA_LOST, __peek64(ear + UA_LOST) + done)
+    if __peek64(ear + UA_CARD) != 0 { ua_heard(ear, ua_place(ear, place), __udiv(n, ua_frame(ear))) }
+    return 1
+}
+
+# One channel is for both sides, and of more than two these are the first.
+proc ua_frame_from(ear, from) {
+    alloc wide := __peek64(ear + UA_BYTES)
+    alloc l := __peek16(from + wide - 2)
+    return l | ((__peek64(ear + UA_CHANNELS) > 1 ? __peek16(from + 2 * wide - 2) : l) << 16)
+}
+
+# Hand on `count` frames of the device, in the card's format.
+proc ua_heard(ear, from, count) {
+    alloc e := __peek64(ear + UA_CARD)
+    alloc work := __peek64(ear + UA_WORK)
+    alloc rate := __peek64(ear + UA_RATE)
+    alloc frame := ua_frame(ear)
+    alloc where := __peek64(ear + UA_BETWEEN)
+    alloc before := __peek64(ear + UA_AFTER)
+    alloc made := 0
+    alloc i := 0
+    loop i < count {
+        alloc now := ua_frame_from(ear, from + i * frame)
+        if rate == PCM_RATE {
+            __poke32(work + made, now)
+            made += PCM_FRAME
+        } else {
+            # A straight line from the frame before to this one.
+            loop where < PCM_RATE {
+                alloc l := ua_side(before, 0)
+                alloc r := ua_side(before, 16)
+                l += (ua_side(now, 0) - l) * where // PCM_RATE
+                r += (ua_side(now, 16) - r) * where // PCM_RATE
+                __poke32(work + made, (l & 0xFFFF) | ((r & 0xFFFF) << 16))
+                made += PCM_FRAME
+                where += rate
+            }
+            where -= PCM_RATE
+        }
+        before := now
+        # The slowest rate makes 6 frames of one.
+        if made > UA_WORK_LEN - 8 * PCM_FRAME {
+            ear_put(e, work, made)
+            made := 0
+        }
+        i += 1
+    }
+    __poke64(ear + UA_BETWEEN, where)
+    __poke64(ear + UA_AFTER, before)
+    return ear_put(e, work, made)
+}

@@ -1,10 +1,11 @@
 # Does the HD Audio driver find its way through a codec? QEMU's codecs have a pin
 # right behind each converter, and those on real boards have mixers and selectors
-# in between. tests/os.sh puts that part of tools/os/kernel/hda.omg in front of this
+# in between. tests/os.sh puts that part of tools/os/kernel/hda.omg and hda_in.omg in front of this
 # file, with tests/raw/lib.omg, and builds a program of it. Here are the codec's
 # side of the talk, a few codecs wired like the usual ones, and a check that
 # follows the sound from each output back to a converter that plays. The last ones
-# have sockets, where headphones are plugged in and pulled out.
+# have sockets, where headphones are plugged in and pulled out, and microphones, whose
+# sound is followed from the converter that records back to the pin, with how loud it gets.
 
 # A widget: what it answers, then what it has been told.
 alloc W_CAPS    := 0
@@ -24,7 +25,9 @@ alloc W_IN_ON   := 112      # a bit for each input whose amplifier is open
 alloc W_POWER   := 120      # 1: full power
 alloc W_PLUGGED := 128      # 1: something is in this socket
 alloc W_SENSED  := 136      # what the codec says about it
-alloc W_SIZE    := 144
+alloc W_OUT_GAIN := 144     # how the two amplifiers are set
+alloc W_IN_GAIN := 152
+alloc W_SIZE    := 160
 
 alloc widgets   := 0
 alloc guest_on  := 0
@@ -97,14 +100,14 @@ proc hda_ask(node, command) {
     if verb == 0x70C { __poke64(w + W_EAPD, arg) }
     if __lsr(command, 16) == 2 { __poke64(w + W_FORMAT, command & 0xFFFF) }
     if __lsr(command, 16) == 3 {
-        # An amplifier: open when it is not muted, left and right, at 0 dB.
-        alloc param := W_AMP_OUT
-        if (command & 0x4000) != 0 { param := W_AMP_IN }
-        alloc owner := widget(1)
-        if (__peek64(w + W_CAPS) & 8) != 0 { owner := w }
-        alloc open := (command & 0x3000) == 0x3000 and (command & 0xFF) == (__peek64(owner + param) & 0x7F)
-        if (command & 0x8000) != 0 { __poke64(w + W_OUT_ON, open) }
+        # An amplifier: open when it is not muted, left and right.
+        alloc open := (command & 0x3080) == 0x3000
+        if (command & 0x8000) != 0 {
+            __poke64(w + W_OUT_ON, open)
+            __poke64(w + W_OUT_GAIN, command & 0x7F)
+        }
         if (command & 0x4000) != 0 {
+            if open { __poke64(w + W_IN_GAIN, command & 0x7F) }
             alloc bit := 1 << (__lsr(command, 8) & 0x0F)
             alloc on := __peek64(w + W_IN_ON) & (-1 ^ bit)
             if open { on := on | bit }
@@ -144,7 +147,22 @@ proc input_of(w, i) {
     return 0
 }
 
-# Does this widget put out what the stream carries?
+# How much louder an amplifier makes it, in quarters of a decibel. One that is set to more
+# than it has is broken.
+proc gain_of(w, has, param, set) {
+    if (__peek64(w + W_CAPS) & has) == 0 { return 0 }
+    alloc owner := w
+    if (__peek64(w + W_CAPS) & 8) == 0 { owner := widget(1) }
+    alloc says := __peek64(owner + param)
+    alloc now := __peek64(w + set)
+    if now > max2(__lsr(says, 8) & 0x7F, says & 0x7F) { return 100_000 }
+    return (now - (says & 0x7F)) * ((__lsr(says, 16) & 0x7F) + 1)
+}
+
+proc max2(a, b) { return a > b ? a : b }
+proc min2(a, b) { return a < b ? a : b }
+
+# Does this widget put out what the stream carries, as loud as it is?
 proc sounds(node, depth) {
     alloc w := widget(node)
     alloc caps := __peek64(w + W_CAPS)
@@ -152,6 +170,8 @@ proc sounds(node, depth) {
     if node == 0 or depth > 6 { return 0 }
     if (caps & 0x400) != 0 and __peek64(w + W_POWER) == 0 { return 0 }
     if (caps & 4) != 0 and __peek64(w + W_OUT_ON) == 0 { return 0 }
+    if gain_of(w, 4, W_AMP_OUT, W_OUT_GAIN) != 0 { return 0 }
+    if kind != 4 and __peek64(w + W_IN_ON) != 0 and gain_of(w, 2, W_AMP_IN, W_IN_GAIN) != 0 { return 0 }
     if kind == 0 {
         return __peek64(w + W_FORMAT) == 0x11 and __peek64(w + W_STREAM) == 0x10
     }
@@ -167,6 +187,56 @@ proc sounds(node, depth) {
         i += 1
     }
     return 0
+}
+
+alloc loud := 0             # the sum of the amplifiers on the way that `hears` found
+
+# Which pins this widget hears: a bit for each. `more` is what the amplifiers between it and
+# the converter do.
+proc hears(node, depth, more) {
+    alloc w := widget(node)
+    alloc caps := __peek64(w + W_CAPS)
+    alloc kind := __lsr(caps, 20) & 0x0F
+    if node == 0 or depth > 6 { return 0 }
+    if (caps & 0x400) != 0 and __peek64(w + W_POWER) == 0 { return 0 }
+    if kind == 4 {
+        if (__peek64(w + W_CONTROL) & 0x20) == 0 { return 0 }
+        if (caps & 2) != 0 and (__peek64(w + W_IN_ON) & 1) == 0 { return 0 }
+        loud := more + gain_of(w, 2, W_AMP_IN, W_IN_GAIN)
+        return 1 << node
+    }
+    if kind == 1 and depth > 0 { return 0 }
+    if depth > 0 and (caps & 4) != 0 {
+        if __peek64(w + W_OUT_ON) == 0 { return 0 }
+        more += gain_of(w, 4, W_AMP_OUT, W_OUT_GAIN)
+    }
+    more += gain_of(w, 2, W_AMP_IN, W_IN_GAIN)
+    alloc pins := 0
+    alloc i := 0
+    loop i < 16 {
+        alloc from := input_of(w, i)
+        if from == 0 { break }
+        alloc open := kind == 2 or input_of(w, 1) == 0 or __peek64(w + W_CHOICE) == i + 1
+        if (caps & 2) != 0 and (__peek64(w + W_IN_ON) & (1 << i)) == 0 { open := 0 }
+        if open != 0 { pins := pins | hears(from, depth + 1, more) }
+        i += 1
+    }
+    return pins
+}
+
+# What is recorded: by one converter, and nobody else has that stream.
+proc recorded() {
+    alloc pins := 0
+    alloc node := 2
+    loop node < 64 {
+        alloc w := widget(node)
+        if (__lsr(__peek64(w + W_CAPS), 20) & 0x0F) == 1 and __peek64(w + W_STREAM) == 0x20 {
+            if pins != 0 { return -1 }
+            if __peek64(w + W_FORMAT) == 0x11 { pins := hears(node, 0, 0) }
+        }
+        node += 1
+    }
+    return pins
 }
 
 # === Codecs =================================================================
@@ -295,6 +365,121 @@ proc sockets() {
     return plug("nothing", 0x1B, 0, 1, both | back)
 }
 
+# === Microphones ============================================================
+
+# The driver looks `times` times with this level. Is it recording from `pin`, `gain` quarters of
+# a decibel louder than it comes in? The steps of the amplifiers are 3 of those.
+proc record(name, level, times, pin, gain) {
+    loop times > 0 {
+        hda_hear(level)
+        times -= 1
+    }
+    loud := 0
+    alloc pins := recorded()
+    put(name)
+    if pins == 1 << pin and loud <= gain and loud > gain - 3 {
+        put(": ok\n")
+        return 1
+    }
+    put(": WRONG, a bit for each pin that is recorded: ")
+    put_int(pins)
+    put(", so loud: ")
+    put_int(loud)
+    put("\n")
+    return 0
+}
+
+# Converters 8 and 9 behind a mixer each, which take from all pins. `wide` lists have the
+# built-in microphone, a socket for one, a line input, and the socket for headphones.
+proc with_microphones(can, config) {
+    laptop(0x0000373C, 0x04211020)
+    has(0x08, 0x0010051B, 1, 0x23)
+    __poke64(widget(0x08) + W_AMP_IN, 0x80023F17)
+    has(0x09, 0x0010051B, 1, 0x22)
+    __poke64(widget(0x09) + W_AMP_IN, 0x80023F17)
+    has(0x22, 0x0020010B, 5, 0x141B1A1918)
+    has(0x23, 0x0020010B, 5, 0x141B1A1918)
+    pin(0x18, 0x0040058F, 2, 0x0D0C, can, config)
+    pin(0x19, 0x0040058F, 0, 0, 0x00003724, 0x90A70130)
+    __poke64(widget(0x18) + W_AMP_IN, 0x00270300)
+    return __poke64(widget(0x19) + W_AMP_IN, 0x00270300)
+}
+
+proc count_inputs(name, want) {
+    hda_codec_open()
+    put(name)
+    if hda_inputs == want { return put(": ok\n") }
+    put(": WRONG, ")
+    put_int(hda_inputs)
+    return put("\n")
+}
+
+proc microphones() {
+    alloc both := (1 << 0x14) | (1 << 0x1B)
+    laptop(0x0000373C, 0x04211020)
+    count_inputs("nothing to record with", 0)
+
+    with_microphones(0x0000373C, 0x04A11040)
+    count_inputs("two microphones", 2)
+    record("the built-in one", 50, 1, 0x19, 80)
+    put_int(__peek64(widget(0x19) + W_CONTROL))         # as an input, with its voltage
+    put(" ")
+    put_int(__peek64(widget(0x18) + W_CONTROL))
+    put(" control\n")
+    alloc before := asked
+    hda_hear(50)
+    put_int(asked - before)
+    put(" question while recording\n")
+    record("louder", 90, 1, 0x19, 200)
+    record("as loud as it goes", 100, 1, 0x19, 230)
+    record("softer", 24, 1, 0x19, 2)
+    record("nearly nothing", 1, 1, 0x19, -66)
+    __poke64(widget(0x18) + W_PLUGGED, 1)
+    record("one that is plugged in", 50, 1, 0x18, 80)
+    put_int(__peek64(widget(0x19) + W_CONTROL))         # and the other one is off
+    put(" off\n")
+    deaf := 1
+    __poke64(widget(0x18) + W_PLUGGED, 0)
+    record("no answer, no change", 50, 3, 0x18, 80)
+    deaf := 0
+    record("pulled out", 50, 1, 0x19, 80)
+    check_heard("and it still plays", 0, 0, both)
+
+    # The socket has to be told to look. Something was in there from the start.
+    with_microphones(0x0000373E, 0x04A11040)
+    __poke64(widget(0x18) + W_PLUGGED, 1)
+    count_inputs("a socket that must look", 2)
+    record("it has looked", 50, 1, 0x18, 80)
+    __poke64(widget(0x18) + W_PLUGGED, 0)
+    record("and again", 50, 2, 0x19, 80)
+
+    # Nobody knows what is in the socket: the built-in one it is. Without one, the socket.
+    with_microphones(0x0000373C, 0x04A11140)
+    count_inputs("a socket that says nothing", 2)
+    record("rather the built-in one", 50, 1, 0x19, 80)
+    __poke64(widget(0x19) + W_CONFIG, 0x411111F0)
+    count_inputs("only that socket", 1)
+    record("better than nothing", 50, 1, 0x18, 80)
+
+    # A desktop PC with a line input and a microphone, behind a selector and a converter
+    # that chooses. The converter's own list has a digital pin as well.
+    laptop(0x0000373C, 0x04211020)
+    has(0x10, 0x0010011B, 2, 0x111D)
+    __poke64(widget(0x10) + W_AMP_IN, 0x80023F17)
+    has(0x11, 0x0030010D, 2, 0x1518)
+    __poke64(widget(0x11) + W_AMP_OUT, 0x80051F1F)
+    pin(0x18, 0x00400401, 0, 0, 0x00001724, 0x01A19030)
+    pin(0x15, 0x00400401, 0, 0, 0x00000024, 0x01813040)
+    pin(0x1D, 0x00400601, 0, 0, 0x00000020, 0x01C46150)
+    count_inputs("a line input", 2)
+    __poke64(widget(0x15) + W_PLUGGED, 1)
+    record("the line is not made louder", 50, 1, 0x15, 0)
+    put_int(__peek64(widget(0x15) + W_CONTROL))         # nor does it get a voltage
+    put(" line\n")
+    __poke64(widget(0x18) + W_PLUGGED, 1)
+    return record("a microphone comes first", 50, 1, 0x18, 78)
+}
+
 proc main() {
     widgets := __syscall(9, 0, 1 << 20, 3, 0x22, -1, 0)
     heap := widgets + (1 << 19)
@@ -366,5 +551,6 @@ proc main() {
     pin(0x10, 0x00400101, 2, 0x0B0A, 0x00000010, 0x90170110)
     check("a circle", 0, 0)
     sockets()
+    microphones()
     return 0
 }
