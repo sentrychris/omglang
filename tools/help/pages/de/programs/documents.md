@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c1bbcd8. -->
+<!-- Translated from English page d597b93e. -->
 
 # Dokumente
 
@@ -55,6 +55,20 @@ um sie zu entfernen.
 Eine Liste aller Notizen steht an der Seite. Sie bleiben im Dokument, wenn Sie es speichern, sodass auch
 andere sie sehen.
 
+## Seiten
+
+`F9` zeigt kleine Bilder aller Seiten, und im Menü „Seiten“ steht, was man mit ihnen machen kann. Wählen Sie eine mit
+einem Klick, mehrere mit `Ctrl` oder `Shift`, und drehen, verschieben oder entfernen Sie sie. Sie können sie auch mit
+der Maus an eine andere Stelle ziehen oder `Alt+Up`, `Alt+Down` und `Delete` drücken. `Ctrl+Z` nimmt es zurück.
+
+„Anderes Dokument einfügen …“ setzt alle Seiten einer anderen PDF-Datei hinter die, die Sie gewählt haben. „Diese
+Seiten speichern unter …“ macht aus ihnen ein eigenes Dokument.
+
+Wenn Sie speichern, sind entfernte Seiten aus der Datei verschwunden, mit allem, was darauf war.
+
+Die Seiten eines Dokuments, das jemand unterschrieben hat, müssen bleiben, wie sie sind. Sie können trotzdem einige
+davon als eigenes Dokument speichern, ohne die Unterschrift.
+
 ## Unterschreiben
 
 „Unterschreiben …“ im Menü „Datei“ setzt Ihre Unterschrift in das Dokument. Klicken Sie dorthin, wo sie
@@ -70,6 +84,13 @@ Jeder kann irgendeinen Namen in eine Unterschrift schreiben. Jede Unterschrift h
 Sie die Person danach, zum Beispiel am Telefon, und vergleichen Sie die beiden. Sagen Sie dann, dass Sie
 diese Unterschrift kennen. Ob jemand die eigene zurückgezogen hat, wird nicht geprüft.
 
+Ein Dienst im Internet kann bestätigen, wann Sie unterschrieben haben, sodass andere nicht Ihrer Uhr glauben müssen.
+Kreuzen Sie „Die Zeit von einem Dienst bestätigen lassen“ an, und schreiben Sie darunter seine Adresse, wie die
+Zertifizierungsstelle sie nennt. Der Dienst bekommt eine Zahl und erfährt nichts über das Dokument.
+
+Manche Dokumente legen fest, welche Felder nach einer Unterschrift bleiben müssen, wie sie sind. Das Fenster sagt es
+Ihnen, bevor Sie unterschreiben, und danach kann hier niemand mehr diese Felder ändern.
+
 ## Ohne Gefahr zu öffnen
 
 Ein Dokument kann von irgendjemandem kommen. Nichts darin wird je ausgeführt, und eines, das
@@ -78,9 +99,9 @@ nach einer Frage, die seine Adresse zeigt.
 
 ## Was es noch nicht kann
 
-Es ändert nicht, was auf den Seiten steht oder welche Seiten es gibt. Mit Schlüsseln auf Karten kann man
-nicht unterschreiben.
+Es ändert nicht, was auf den Seiten steht. Mit Schlüsseln auf Karten kann man nicht unterschreiben.
 
 Im Terminal schreibt [pdftotext](../commands/pdftotext.md) den Text eines Dokuments,
-[pdfinfo](../commands/pdfinfo.md) sagt, was darüber bekannt ist, und
-[pdftoppm](../commands/pdftoppm.md) macht Bilder seiner Seiten.
+[pdfinfo](../commands/pdfinfo.md) sagt, was darüber bekannt ist, und [pdftoppm](../commands/pdftoppm.md) macht Bilder
+seiner Seiten. [pdfunite](../commands/pdfunite.md) fügt Dokumente zusammen, und
+[pdfseparate](../commands/pdfseparate.md) zerlegt eines.

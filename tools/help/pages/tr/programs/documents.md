@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c1bbcd8. -->
+<!-- Translated from English page d597b93e. -->
 
 # Belgeler
 
@@ -48,6 +48,20 @@ sözcükler ve çizim. Renkleri de o değiştirir. Seçmek için bir nota tıkla
 
 Bütün notların listesi yandadır. Belgeyi kaydettiğinizde belgede kalırlar, böylece başkaları da onları görür.
 
+## Sayfalar
+
+`F9` bütün sayfaların küçük resimlerini gösterir, “Sayfalar” menüsünde de onlarla yapılabilecekler vardır. Birini
+tıklayarak, birkaçını `Ctrl` ya da `Shift` ile seçin, sonra döndürün, taşıyın ya da kaldırın. Onları fareyle başka bir
+yere sürükleyebilir ya da `Alt+Up`, `Alt+Down` ve `Delete` tuşlarına basabilirsiniz. `Ctrl+Z` bunu geri alır.
+
+“Başka bir belge ekle…” başka bir PDF dosyasının bütün sayfalarını seçtiklerinizin arkasına koyar. “Bu sayfaları farklı
+kaydet…” onlardan ayrı bir belge yapar.
+
+Kaydettiğinizde, kaldırdığınız sayfalar üzerlerindeki her şeyle birlikte dosyadan silinmiş olur.
+
+Birinin imzaladığı bir belgenin sayfaları olduğu gibi kalmalıdır. Yine de bazılarını imza olmadan ayrı bir belge olarak
+kaydedebilirsiniz.
+
 ## İmzalama
 
 “Dosya” menüsündeki “İmzala…” imzanızı belgeye koyar. Olması gereken yere tıklayın ya da `Enter` tuşuna basın. İlk
@@ -62,6 +76,13 @@ Bir imzaya herkes herhangi bir ad yazabilir. Her imzanın bir numarası vardır:
 telefonla, ve ikisini karşılaştırın. Sonra bu imzayı tanıdığınızı söyleyin. Birinin imzasını geri çekip çekmediği
 denetlenmez.
 
+İnternetteki bir hizmet ne zaman imzaladığınızı onaylayabilir, böylece başkalarının sizin saatinize inanması gerekmez.
+“Zamanı bir hizmete onaylat” kutusunu işaretleyin ve altına adresini, sertifika kurumunun belirttiği gibi yazın. Hizmet
+bir sayı alır ve belge hakkında hiçbir şey öğrenmez.
+
+Bazı belgeler, bir imzadan sonra hangi alanların olduğu gibi kalması gerektiğini belirler. Pencere bunu siz imzalamadan
+önce söyler ve sonrasında burada kimse bu alanları değiştiremez.
+
 ## Açması güvenli
 
 Bir belge herhangi birinden gelebilir. İçindeki hiçbir şey hiçbir zaman çalıştırılmaz ve hasarlı ya da zarar vermek için
@@ -70,8 +91,9 @@ sonra açılır.
 
 ## Henüz yapamadıkları
 
-Sayfalarda ne olduğunu ya da hangi sayfaların bulunduğunu değiştirmez. Kartlardaki anahtarlar imzalamak için
-kullanılamaz.
+Sayfalarda ne olduğunu değiştirmez. Kartlardaki anahtarlar imzalamak için kullanılamaz.
 
 Terminalde [pdftotext](../commands/pdftotext.md) bir belgenin metnini yazar, [pdfinfo](../commands/pdfinfo.md) onun
 hakkında bilinenleri söyler, [pdftoppm](../commands/pdftoppm.md) ise sayfalarının resimlerini yapar.
+[pdfunite](../commands/pdfunite.md) belgeleri birleştirir, [pdfseparate](../commands/pdfseparate.md) ise birini
+sayfalarına ayırır.
