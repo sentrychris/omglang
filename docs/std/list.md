@@ -41,8 +41,10 @@ one back. What is built into the language is not here: `length(xs)`, `append(xs,
 | [`unique`](#unique) | Each item once, where it comes first. |
 | [`range`](#range) | The whole numbers from `start` up to `stop`, without that one, in steps. |
 | [`sum`](#sum) | All items added up, and 0 for an empty list. |
-| [`min_val`](#min_val) | The least item. |
-| [`max_val`](#max_val) | The greatest item. |
+| [`min`](#min) | The least item. |
+| [`max`](#max) | The greatest item. |
+| [`min_val`](#min_val) | The same as `min`. |
+| [`max_val`](#max_val) | The same as `max`. |
 | [`min_on`](#min_on) | The item for which `key_fn` gives the least. |
 | [`max_on`](#max_on) | The item for which `key_fn` gives the most. |
 | [`sort`](#sort) | The items in order, the smallest first, or the greatest first if `down` is true. |
@@ -388,17 +390,40 @@ All items added up, and 0 for an empty list.
 list.sum([1, 2, 3.5])                  # 6.5
 ```
 
+## min
+
+```omg
+list.min(xs: List)
+```
+
+The least item. An empty list has none, which is a ValueError.
+
+```omg
+list.min([4, 2, 7])                # 2
+```
+
+## max
+
+```omg
+list.max(xs: List)
+```
+
+The greatest item.
+
+```omg
+list.max([4, 2, 7])                # 7
+list.max([])                       # ValueError
+```
+
 ## min_val
 
 ```omg
 list.min_val(xs: List)
 ```
 
-The least item. An empty list has none, which is a ValueError.
+The same as `min`.
 
-```omg
-list.min_val([4, 2, 7])                # 2
-```
+Outdated since 0.4.0: use list.min(xs).
 
 ## max_val
 
@@ -406,12 +431,9 @@ list.min_val([4, 2, 7])                # 2
 list.max_val(xs: List)
 ```
 
-The greatest item.
+The same as `max`.
 
-```omg
-list.max_val([4, 2, 7])                # 7
-list.max_val([])                       # ValueError
-```
+Outdated since 0.4.0: use list.max(xs).
 
 ## min_on
 
