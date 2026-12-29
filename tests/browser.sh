@@ -575,6 +575,10 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-shadows-pictures.txt)" "$(br_page tests/browser/pages/js/shadows-pictures.html)"
     assert_eq "BMP, ICO and AVIF pictures: which one, how large, every dot, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-old-pictures.txt)" "$(br_page tests/browser/pages/js/old-pictures.html)"
+    assert_eq "document.all is there and passes for undefined" \
+        "$(tr -d '\r' < tests/browser/want/js-all-there.txt)" "$(br_page tests/browser/pages/js/all-there.html)"
+    assert_eq "element.hidden: what the values of scripts mean" \
+        "$(tr -d '\r' < tests/browser/want/js-hidden-values.txt)" "$(br_page tests/browser/pages/js/hidden-values.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \
