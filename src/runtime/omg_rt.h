@@ -6935,6 +6935,29 @@ static void omg_sig_release(uint64_t ignore, int fresh) {
     }
 }
 
+/* A child that only becomes another program needs no copy of our memory, which takes the longer
+ * the more of it there is. On Linux it borrows ours, and we stand still until it is that program or
+ * has ended. What it stores is stored for us too, so it stores nothing that matters. Nor may it run our
+ * signal handlers: all signals wait until it has put them away (omg_quick_child). */
+#ifdef __linux__
+#define OMG_VFORK vfork
+#else
+#define OMG_VFORK fork
+#endif
+static sigset_t omg_quick_mask;
+
+static void omg_quick_begin(void) {
+    sigset_t all;
+    sigfillset(&all);
+    sigprocmask(SIG_SETMASK, &all, &omg_quick_mask);
+}
+
+static void omg_quick_over(void) {      /* in both of them */
+    int e = errno;
+    sigprocmask(SIG_SETMASK, &omg_quick_mask, NULL);
+    errno = e;
+}
+
 /* Before and after that in a process that wants to become the program itself:
  * when it cannot, every signal is again what it was made here. */
 static void omg_sig_keep(struct sigaction *kept) {
@@ -7169,7 +7192,9 @@ static Value omg_builtin_subprocess(Value v) {
     fcntl(report[0], F_SETFD, FD_CLOEXEC);
     fcntl(report[1], F_SETFD, FD_CLOEXEC);
 
-    pid_t pid = fork();
+    omg_quick_begin();
+    pid_t pid = OMG_VFORK();
+    if (pid != 0) omg_quick_over();
     if (pid < 0) {
         int e = errno;
         close(report[0]);
@@ -7179,8 +7204,8 @@ static Value omg_builtin_subprocess(Value v) {
     }
     if (pid == 0) {
         /* Child: exec replaces this process. */
-        close(report[0]);
         omg_sig_release(0, 0);
+        omg_quick_over();
         omg_exec(argv);
         int e = errno;
         ssize_t w = write(report[1], &e, sizeof(e));
@@ -11486,6 +11511,40 @@ static int omg_become(const OmgUser *u) {
 #endif
 }
 
+/* Our environment with the changes in `env`, in one piece of memory. setenv() would change it for
+ * ourselves. */
+static char **omg_env_with(const OmgDict *env) {
+    extern char **environ;
+    size_t names = 1, bytes = 0, n = 0;
+    for (char **e = environ; e && *e; e++) names++;
+    for (int i = 0; i < env->used; i++) {
+        const OmgDictEntry *e = &env->entries[i];
+        if (!e->key || e->val.tag != OMG_STR) continue;
+        names++;
+        bytes += strlen(e->key) + strlen(e->val.v.s->data) + 2;
+    }
+    char **out = (char **)malloc(names * sizeof(char *) + bytes);
+    if (!out) { fprintf(stderr, "out of memory\n"); exit(1); }
+    char *text = (char *)(out + names);
+    for (char **e = environ; e && *e; e++) {
+        size_t len = strcspn(*e, "=");
+        int changed = 0;
+        for (int i = 0; i < env->used && !changed; i++) {
+            const char *key = env->entries[i].key;
+            changed = key && strncmp(key, *e, len) == 0 && key[len] == 0;
+        }
+        if (!changed) out[n++] = *e;
+    }
+    for (int i = 0; i < env->used; i++) {
+        const OmgDictEntry *e = &env->entries[i];
+        if (!e->key || e->val.tag != OMG_STR) continue;
+        out[n++] = text;
+        text += sprintf(text, "%s=%s", e->key, e->val.v.s->data) + 1;
+    }
+    out[n] = NULL;
+    return out;
+}
+
 /* Wait until the child has become its program, which closes the pipe rd: 0.
  * Or until it has written there why it cannot: 1. Ctrl-Z halts a child that
  * has the terminal but is not the program yet: then nothing would ever
@@ -11516,15 +11575,15 @@ static int omg_start_wait(int rd, void *report, size_t size, pid_t child) {
 
 /* In the process that is to become the program: do what the options say, and
  * run it. Comes back only when something went wrong, with errno and what it
- * was about in `report`. */
-static void omg_start_program(char **argv, OmgIo *io, const OmgStartOptions *opt, int *report) {
+ * was about in `report`. A child that is `quick` borrows the memory of its parent. */
+static void omg_start_program(char **argv, OmgIo *io, const OmgStartOptions *opt, int quick, int *report) {
     const char *dir = opt->dir;
     const OmgUser *user = opt->user.set ? &opt->user : NULL;
-    OmgDict *env = opt->env;
     OmgGiven *fds = opt->fds;
     int nfds = opt->nfds;
     report[0] = report[1] = 0;
     omg_sig_release(opt->ignore, opt->group == 2);
+    if (quick) omg_quick_over();
     if (user) {
         /* The terminal belongs to who works at it. */
         if (opt->group == 2 && fchown(io[0].child, user->uid, (gid_t)-1) != 0) errno = 0;
@@ -11569,12 +11628,6 @@ static void omg_start_program(char **argv, OmgIo *io, const OmgStartOptions *opt
         if (fds[i].fd < 0) close(fds[i].number);
         else dup2(fds[i].fd, fds[i].number);
     }
-    for (int i = 0; env && i < env->used; i++) {
-        OmgDictEntry *e = &env->entries[i];
-        if (!e->key) continue;
-        if (e->val.tag == OMG_STR) setenv(e->key, e->val.v.s->data, 1);
-        else unsetenv(e->key);
-    }
     if (dir && chdir(dir) != 0) {
         report[0] = errno;
         report[1] = 1;
@@ -11589,20 +11642,14 @@ static void omg_start_program(char **argv, OmgIo *io, const OmgStartOptions *opt
  * session: nobody can go back to those. */
 static void omg_start_here(char **argv, OmgIo *io, const OmgStartOptions *opt, int top, int *report) {
     int n = 3 + opt->nfds, raw = omg_raw_on;
-    OmgDict *env = opt->env;
     int *kept = (int *)malloc((size_t)n * 2 * sizeof(int));
-    char **former = env ? (char **)calloc((size_t)env->used + 1, sizeof(char *)) : NULL;
     static struct sigaction signals[OMG_SIGNALS];
     struct termios settings;
-    if (!kept || (env && !former)) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!kept) { fprintf(stderr, "out of memory\n"); exit(1); }
     for (int i = 0; i < n; i++) {
         int number = i < 3 ? i : opt->fds[i - 3].number;
         kept[2 * i + 1] = fcntl(number, F_GETFD);
         kept[2 * i] = fcntl(number, F_DUPFD_CLOEXEC, top + 1);
-    }
-    for (int i = 0; env && i < env->used; i++) {
-        const char *v = env->entries[i].key ? getenv(env->entries[i].key) : NULL;
-        if (v && !(former[i] = strdup(v))) { fprintf(stderr, "out of memory\n"); exit(1); }
     }
     int place = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     omg_sig_keep(signals);
@@ -11610,14 +11657,7 @@ static void omg_start_here(char **argv, OmgIo *io, const OmgStartOptions *opt, i
         tcgetattr(0, &settings);
         omg_raw_leave();
     }
-    omg_start_program(argv, io, opt, report);
-    for (int i = 0; env && i < env->used; i++) {
-        if (!env->entries[i].key) continue;
-        if (former[i]) setenv(env->entries[i].key, former[i], 1);
-        else unsetenv(env->entries[i].key);
-        free(former[i]);
-    }
-    free(former);
+    omg_start_program(argv, io, opt, 0, report);
     if (place >= 0) {
         if (fchdir(place) != 0) errno = 0;
         close(place);
@@ -11691,16 +11731,31 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
     int rd = omg_above(ends[0], 2), wr = omg_above(ends[1], top);
     int here[2] = {0, 0};
     pid_t child = -1;
-    if (opt->here) omg_start_here(argv, io, opt, top, here);
-    else child = fork();
+    /* One that gets the terminal can be halted before it is the program, and one that becomes
+     * another user opens files first: these have a copy of our memory. */
+    int quick = !user && opt->group != 2 && !opt->front;
+    extern char **environ;
+    char **usual = environ, **changed = env ? omg_env_with(env) : NULL;
+    if (changed) environ = changed;
+    if (opt->here) {
+        omg_start_here(argv, io, opt, top, here);
+    } else if (quick) {
+        omg_quick_begin();
+        child = OMG_VFORK();
+        if (child != 0) omg_quick_over();
+    } else {
+        child = fork();
+    }
     if (child == 0) {
         int report[2];
-        omg_start_program(argv, io, opt, report);
+        omg_start_program(argv, io, opt, quick, report);
         ssize_t w = write(wr, report, sizeof(report));
         (void)w;
         _exit(127);
     }
     int e = errno;
+    environ = usual;
+    free(changed);
     close(wr);
     free(argv);
     for (int i = 0; i < nfds; i++) if (fds[i].fd >= 0) close(fds[i].fd);
