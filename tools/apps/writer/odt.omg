@@ -150,7 +150,30 @@ class Flat {
     proc read(name) { return self.b }
     proc type_of(name) { return "" }
     proc about() { return {} }
+    proc unread() { return [] }
     proc close() { return none }
+}
+# Parts that belong to something that has been counted when the text was read, that say nothing about the document,
+# or that LibreOffice makes anew.
+alloc PARTS := ["mimetype", "meta-inf/", "meta.xml", "settings.xml", "styles.xml", "manifest.rdf", "thumbnails/", "configurations2/", "pictures/", "objectreplacements/", "object ", "obj", "basic/", "dialogs/", "scripts/", "fonts/", "layout-cache"]
+proc is_known(name) {
+    alloc low := str.to_lower(name)
+    if str.ends_with(low, "/") { return true }
+    for x in PARTS { if str.starts_with(low, x) { return true } }
+    return false
+}
+
+# As many letters as may be made of what is written once: 20,000 cells, or so many spaces.
+alloc MOST_REPEATED := 400_000
+alloc CELL := 20
+# What cells are worth with all that is in them.
+proc size_of(cells) {
+    alloc n := 0
+    for c in cells {
+        n += CELL
+        for b in c.blocks { if b.kind == "table" { for row in b.rows { n += size_of(row.cells) } } else { n += CELL // 2 + length(b.text) // 10 } }
+    }
+    return n
 }
 
 class Reader {
@@ -183,6 +206,19 @@ class Reader {
         self.seated := {}                        # those that have been about a letter
         self.asked := {}                         # comment -> the name of the one that it answers
         self.ending := none                      # the names of comments that say where their text ends
+        self.room := MOST_REPEATED               # what may still be there more than once because the file says so
+    }
+    # How many of something there will be: `n` are asked for, and each is as much as `size` letters. A few bytes can
+    # ask for millions of cells or spaces, also in tables that are in others. What is too much is left out.
+    proc repeated(n, size) {
+        if n < 2 { return 1 }
+        alloc most := self.room // size + 1
+        if n > most {
+            if size >= CELL { self.loses("tables") }
+            n := most
+        }
+        self.room -= (n - 1) * size
+        return n
     }
     proc loses(kind) {
         self.lost[kind] := (has_key(self.lost, kind) ? self.lost[kind] : 0) + 1
@@ -209,6 +245,14 @@ class Reader {
         for _, l in self.doc.lists { for lv in l.levels { dict_delete(lv, "adds") } }
         alloc about := self.p.about()
         alloc said := {**parts.ABOUT, **self.doc.about, **about}
+        for n in self.p.unread() { if not is_known(n) { self.loses("other") } }
+        # what somebody says about the document in words of their own
+        if self.p.has("meta.xml") {
+            try {
+                alloc r := xml.Reader(self.p.read("meta.xml"), SPACES)
+                loop r.next() != xml.DONE { if r.kind == xml.START and r.name == "meta:user-defined" and str.trim(r.whole()) != "" { self.loses("other") } }
+            } except _: XmlError | DocumentError { }
+        }
         self.doc := model.with_part(self.doc, "about", {**said, author: (said.author ?? "") == "" ? said.changed_by : said.author})
         return self.doc
     }
@@ -238,6 +282,7 @@ class Reader {
         r.kids(proc(name) {
             alloc known := {"dc:title": "title", "dc:subject": "subject", "dc:description": "description", "meta:initial-creator": "author", "dc:creator": "changed_by", "dc:language": "language"}
             if has_key(known, name) { about[known[name]] := r.whole() }
+            if name == "meta:user-defined" and str.trim(r.whole()) != "" { self.loses("other") }
         })
         self.doc.about := {**parts.ABOUT, **about}
         return none
@@ -1009,6 +1054,7 @@ class Reader {
             }
             case "office:annotation-end" { self.comment_ends(r, none) }
             case "office:change-info" { }
+            case "text:bookmark", "text:bookmark-start", "text:reference-mark", "text:reference-mark-start" { append(self.names_before, r.get("text:name", "")) }
             case "text:numbered-paragraph" {
                 self.loses("numbers")
                 self.blocks(r, out, body)
@@ -1020,12 +1066,13 @@ class Reader {
                 self.inline(r, name, b, {})
                 self.waiting := [*self.waiting, b]
             }
-            case "text:soft-page-break", "text:sequence-decls", "text:variable-decls", "text:user-field-decls", "text:dde-connection-decls", "text:alphabetical-index-auto-mark-file", "text:bookmark", "text:bookmark-start", "text:bookmark-end", "office:event-listeners", "table:named-expressions", "table:database-ranges" { }
+            case "text:soft-page-break", "text:sequence-decls", "text:variable-decls", "text:user-field-decls", "text:dde-connection-decls", "text:alphabetical-index-auto-mark-file", "text:bookmark-end", "text:reference-mark-end", "office:event-listeners", "table:named-expressions", "table:database-ranges" { }
             else { self.loses("other") }
         }
         return none
     }
     alloc waiting := []                          # what stands on a page, until there is a paragraph
+    alloc names_before := []                     # and where a link can lead to
     proc text_section(r, out, body) {
         alloc key := "section " + r.get("text:style-name", "")
         alloc s := has_key(self.autos, key) ? self.autos[key] : none
@@ -1263,6 +1310,8 @@ class Reader {
         }
         if name == "" { name := "Normal" }
         alloc b := self.new_builder()
+        b.names := self.names_before
+        self.names_before := []
         if body {
             for w in self.waiting { self.take(b, w) }
             self.waiting := []
@@ -1440,7 +1489,7 @@ class Reader {
                 b.looks := before
             }
             case "text:s" {
-                self.add(b, list_repeat(32, within(r.int("text:c", 1), 1, 5000)))
+                self.add(b, list_repeat(32, self.repeated(within(r.int("text:c", 1), 1, 5000), 1)))
                 b.blank := false
             }
             case "text:tab" {
@@ -1461,7 +1510,7 @@ class Reader {
                 b.looks := before
             }
             case "text:bookmark", "text:bookmark-start", "text:reference-mark", "text:reference-mark-start" { append(b.names, r.get("text:name", "")) }
-            case "text:bookmark-end", "text:reference-mark-end", "text:soft-page-break", "text:toc-mark", "text:toc-mark-start", "text:toc-mark-end", "text:bibliography-mark-end" { }
+            case "text:bookmark-end", "text:reference-mark-end", "text:soft-page-break", "text:toc-mark-end" { }
             case "text:change-start", "text:change-end" { self.inserted(r, name) }
             case "text:change" {
                 alloc there := self.gone(r)
@@ -1470,7 +1519,7 @@ class Reader {
                 self.within_change(there, proc(r) { self.blocks(r, blocks, false) })
                 if length(blocks) == 1 and blocks[0].kind == "para" { self.take(b, {**blocks[0], behind: []}) } elif length(blocks) > 0 { append(b.gaps, [length(b.text), blocks]) }
             }
-            case "text:alphabetical-index-mark", "text:alphabetical-index-mark-start", "text:user-index-mark", "text:user-index-mark-start" { self.loses("index marks") }
+            case "text:toc-mark", "text:toc-mark-start", "text:alphabetical-index-mark", "text:alphabetical-index-mark-start", "text:user-index-mark", "text:user-index-mark-start" { self.loses("index marks") }
             case "text:alphabetical-index-mark-end", "text:user-index-mark-end" { }
             case "text:note" { self.note(r, b) }
             case "office:annotation" { self.comment(r, b) }
@@ -1655,6 +1704,9 @@ class Reader {
                 case "draw:object" { t.other := t.other == "" ? "objects" : t.other }
                 case "draw:object-ole", "draw:applet", "draw:plugin", "draw:floating-frame" { t.other := "objects" }
                 case "draw:image-map" { self.loses("links") }
+                case "draw:contour-polygon", "draw:contour-path" { self.loses("outlines") }
+                case "draw:glue-point" { }
+                else { self.loses("other") }
             }
         })
         if t.box != none {
@@ -1798,7 +1850,7 @@ class Reader {
                     alloc key := "table-column " + r.get("table:style-name", "")
                     alloc more := has_key(self.autos, key) ? self.autos[key].more : {}
                     alloc w := has_key(more, "style:column-width") ? points(more["style:column-width"], 0.0) : 0.0
-                    for _ in 0..within(r.int("table:number-columns-repeated", 1), 1, 200) { append(t.widths, within(w, 0.0, 3168.0)) }
+                    for _ in 0..self.repeated(within(r.int("table:number-columns-repeated", 1), 1, 200), 1) { append(t.widths, within(w, 0.0, 3168.0)) }
                 }
                 case "table:table-columns", "table:table-column-group", "table:table-header-columns", "table:table-rows", "table:table-row-group" { self.table_parts(r, t) }
                 case "table:table-header-rows" {
@@ -1843,7 +1895,7 @@ class Reader {
                 }
                 alloc c := self.cell(r)
                 c.span := span
-                for _ in 0..again {
+                for _ in 0..self.repeated(again, size_of([c])) {
                     append(cells, {**c, id: model.number()})
                     if down > 1 { t.over[f"{x[0]}"] := [down - 1, span, c] }
                     x[0] += span
@@ -1860,6 +1912,7 @@ class Reader {
             if length(change) > 0 { seen(cells) }
         }
         alloc fixed := points(get("style:row-height", ""), 0.0)
+        times := times > 1 ? self.repeated(times, size_of(cells)) : 1
         for _ in 0..times {
             append(t.rows, {
                 **model.row(times == 1 ? cells : [{**c, id: model.number()} for c in cells]), high: within(fixed > 0 ? fixed : points(get("style:min-row-height", ""), 0.0), 0.0, 1584.0), exact: fixed > 0, head: t.heads,
