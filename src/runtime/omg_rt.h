@@ -3598,11 +3598,219 @@ static void omg_gcm_tag(uint8_t *c, int64_t count) {
     omg_xor_bytes(c + OMG_CTX_CHAIN, work, 16);
 }
 
+/* ChaCha20 and Poly1305 (RFC 8439). In the context: the key, how many bytes were only proved,
+ * and for the tag the sum, the first half of the key for it (both in five parts of 26 bits)
+ * and the second. */
+enum { OMG_CTX_SECRET = 32, OMG_CTX_PROVED = 64, OMG_CTX_POLY = 72, OMG_CHACHA_CTX = 128 };
+
+/* `OMG_LANES` blocks at once: each step is done for all of them, which compilers know how to join. */
+#define OMG_LANES 4
+#define OMG_CHACHA_STEP(a, b, d, bits) \
+    for (int i = 0; i < OMG_LANES; i++) x[a][i] += x[b][i]; \
+    for (int i = 0; i < OMG_LANES; i++) x[d][i] ^= x[a][i]; \
+    for (int i = 0; i < OMG_LANES; i++) x[d][i] = x[d][i] << bits | x[d][i] >> (32 - bits);
+#define OMG_CHACHA_QUARTER(a, b, c, d) \
+    OMG_CHACHA_STEP(a, b, d, 16) OMG_CHACHA_STEP(c, d, b, 12) OMG_CHACHA_STEP(a, b, d, 8) OMG_CHACHA_STEP(c, d, b, 7)
+
+/* What four blocks become. `add`: with what they began with, as always but for HChaCha20. */
+static void omg_chacha_blocks(const uint8_t *c, uint32_t number, uint8_t *out, int add) {
+    uint32_t x[16][OMG_LANES], first[16][OMG_LANES];
+    for (int w = 0; w < 16; w++) {
+        uint32_t v = w < 4 ? omg_le32((const uint8_t *)"expand 32-byte k" + 4 * w)
+                   : w < 12 ? omg_le32(c + OMG_CTX_SECRET + 4 * (w - 4))
+                   : w == 12 ? number : omg_le32(c + OMG_CTX_COUNT + 4 * (w - 12));
+        for (int i = 0; i < OMG_LANES; i++) first[w][i] = v + (w == 12 ? (uint32_t)i : 0);
+    }
+    memcpy(x, first, sizeof x);
+    for (int round = 0; round < 10; round++) {
+        OMG_CHACHA_QUARTER(0, 4, 8, 12) OMG_CHACHA_QUARTER(1, 5, 9, 13)
+        OMG_CHACHA_QUARTER(2, 6, 10, 14) OMG_CHACHA_QUARTER(3, 7, 11, 15)
+        OMG_CHACHA_QUARTER(0, 5, 10, 15) OMG_CHACHA_QUARTER(1, 6, 11, 12)
+        OMG_CHACHA_QUARTER(2, 7, 8, 13) OMG_CHACHA_QUARTER(3, 4, 9, 14)
+    }
+    for (int i = 0; i < OMG_LANES; i++) {
+        for (int w = 0; w < 16; w++) omg_put_le32(out + 64 * i + 4 * w, x[w][i] + (add ? first[w][i] : 0));
+    }
+    omg_wipe(x, sizeof x);
+    omg_wipe(first, sizeof first);
+}
+
+static void omg_chacha_over(uint8_t *c, uint8_t *p, int64_t count) {
+    uint8_t made[64 * OMG_LANES];
+    uint32_t number = omg_le32(c + OMG_CTX_COUNT);
+    for (int64_t left = count; left > 0; left -= (int64_t)sizeof made, p += sizeof made) {
+        int64_t some = left < (int64_t)sizeof made ? left : (int64_t)sizeof made;
+        omg_chacha_blocks(c, number, made, 1);
+        omg_xor_bytes(p, made, some);
+        number += (uint32_t)((some + 63) / 64);
+    }
+    omg_put_le32(c + OMG_CTX_COUNT, number);
+    omg_wipe(made, sizeof made);
+}
+
+static void omg_poly_begin(uint8_t *c, const uint8_t *key) {
+    uint32_t poly[10] = {0}, *r = poly + 5;
+    r[0] = omg_le32(key) & 0x3FFFFFF;
+    r[1] = omg_le32(key + 3) >> 2 & 0x3FFFF03;
+    r[2] = omg_le32(key + 6) >> 4 & 0x3FFC0FF;
+    r[3] = omg_le32(key + 9) >> 6 & 0x3F03FFF;
+    r[4] = omg_le32(key + 12) >> 8 & 0x00FFFFF;
+    memcpy(c + OMG_CTX_POLY, poly, 40);
+    memcpy(c + OMG_CTX_POLY + 40, key + 16, 16);
+    omg_wipe(poly, sizeof poly);
+}
+
+/* `n` blocks more; `above` is the 1 that stands above each, or 0 for one that has it in it. */
+static void omg_poly_blocks(uint8_t *c, const uint8_t *p, int64_t n, uint32_t above) {
+    const uint32_t low = 0x3FFFFFF;
+    uint32_t h[5], r[5], more[5];
+    memcpy(h, c + OMG_CTX_POLY, 20);
+    memcpy(r, c + OMG_CTX_POLY + 20, 20);
+    /* What is above 130 bits counts five times. */
+    for (int i = 0; i < 5; i++) more[i] = r[i] * 5;
+    for (; n > 0; n--, p += 16) {
+        uint64_t h0 = h[0] + (omg_le32(p) & low), h1 = h[1] + (omg_le32(p + 3) >> 2 & low);
+        uint64_t h2 = h[2] + (omg_le32(p + 6) >> 4 & low), h3 = h[3] + (omg_le32(p + 9) >> 6);
+        uint64_t h4 = h[4] + (omg_le32(p + 12) >> 8 | above << 24);
+        uint64_t d0 = h0 * r[0] + h1 * more[4] + h2 * more[3] + h3 * more[2] + h4 * more[1];
+        uint64_t d1 = h0 * r[1] + h1 * r[0] + h2 * more[4] + h3 * more[3] + h4 * more[2];
+        uint64_t d2 = h0 * r[2] + h1 * r[1] + h2 * r[0] + h3 * more[4] + h4 * more[3];
+        uint64_t d3 = h0 * r[3] + h1 * r[2] + h2 * r[1] + h3 * r[0] + h4 * more[4];
+        uint64_t d4 = h0 * r[4] + h1 * r[3] + h2 * r[2] + h3 * r[1] + h4 * r[0];
+        d1 += d0 >> 26; d2 += d1 >> 26; d3 += d2 >> 26; d4 += d3 >> 26;
+        d0 = (d0 & low) + (d4 >> 26) * 5;
+        h[0] = (uint32_t)d0 & low;
+        h[1] = ((uint32_t)d1 & low) + (uint32_t)(d0 >> 26);
+        h[2] = (uint32_t)d2 & low;
+        h[3] = (uint32_t)d3 & low;
+        h[4] = (uint32_t)d4 & low;
+    }
+    memcpy(c + OMG_CTX_POLY, h, 20);
+    omg_wipe(h, sizeof h);
+    omg_wipe(r, sizeof r);
+    omg_wipe(more, sizeof more);
+}
+
+/* The bytes with zeros behind them up to a whole block; or, for `one`, with a 1 first. */
+static void omg_poly_bytes(uint8_t *c, const uint8_t *p, int64_t count, int one) {
+    omg_poly_blocks(c, p, count / 16, 1);
+    if (count % 16) {
+        uint8_t last[17] = {0};
+        memcpy(last, p + count / 16 * 16, (size_t)(count % 16));
+        if (one) last[count % 16] = 1;
+        omg_poly_blocks(c, last, 1, !one);
+        omg_wipe(last, sizeof last);
+    }
+}
+
+static void omg_poly_end(uint8_t *c) {
+    const uint32_t low = 0x3FFFFFF;
+    uint32_t h[5], g[5], over = 0;
+    memcpy(h, c + OMG_CTX_POLY, 20);
+    for (int turn = 0; turn < 2; turn++) {
+        for (int i = 0; i < 5; i++) { h[i] += over; over = h[i] >> 26; h[i] &= low; }
+        over *= 5;
+    }
+    h[0] += over;
+    /* Five more: is it 2 ** 130 then, that is it, without what is above. */
+    over = 5;
+    for (int i = 0; i < 5; i++) { g[i] = h[i] + over; over = g[i] >> 26; g[i] &= low; }
+    for (int i = 0; i < 5; i++) h[i] ^= (h[i] ^ g[i]) & (0 - over);
+    uint32_t words[4] = {h[0] | h[1] << 26, h[1] >> 6 | h[2] << 20, h[2] >> 12 | h[3] << 14, h[3] >> 18 | h[4] << 8};
+    uint64_t sum = 0;
+    for (int i = 0; i < 4; i++) {
+        sum = (sum >> 32) + words[i] + omg_le32(c + OMG_CTX_POLY + 40 + 4 * i);
+        omg_put_le32(c + OMG_CTX_CHAIN + 4 * i, (uint32_t)sum);
+    }
+    omg_wipe(c + OMG_CTX_POLY, 56);
+    omg_wipe(h, sizeof h);
+    omg_wipe(g, sizeof g);
+    omg_wipe(words, sizeof words);
+}
+
+static void omg_chacha_tag(uint8_t *c, int64_t count) {
+    uint8_t sizes[16];
+    uint64_t proved;
+    memcpy(&proved, c + OMG_CTX_PROVED, 8);
+    for (int i = 0; i < 8; i++) {
+        sizes[i] = (uint8_t)(proved >> 8 * i);
+        sizes[8 + i] = (uint8_t)((uint64_t)count >> 8 * i);
+    }
+    omg_poly_blocks(c, sizes, 1, 1);
+    omg_poly_end(c);
+}
+
+static int omg_other_tag(const uint8_t *c, const uint8_t *tag) {
+    uint8_t differs = 0;
+    for (int i = 0; i < 16; i++) differs |= tag[i] ^ c[OMG_CTX_CHAIN + i];
+    return differs != 0;
+}
+
+static Value omg_chacha(int64_t op, OmgBytes *state, OmgBytes *data, int64_t f, int64_t size) {
+    int64_t n = data->len;
+    uint8_t *c = state->data, *p;
+    int fits = state->len == OMG_CHACHA_CTX && f >= 0 && size >= 0 && f <= n && size <= n - f && op <= 26;
+    if (fits) {
+        if (op == 20) fits = size == 32;
+        /* The number of a block has 32 bits. */
+        if (op == 21) fits = size / 64 + (size % 64 != 0) <= 0x100000000 - (int64_t)omg_le32(c);
+        if (op == 23 || op == 24) fits = n - f - size >= 16 && size <= 0x3FFFFFFFC0;
+    }
+    if (!fits) omg_panic("ValueError", "_omg_cipher(): this does not fit together");
+    p = data->data + f;
+    switch (op) {
+        case 20:
+            memset(c, 0, OMG_CHACHA_CTX);
+            memcpy(c + OMG_CTX_SECRET, p, 32);
+            break;
+        case 21: omg_chacha_over(c, p, size); break;
+        case 22: {
+            /* The key for the tag is the block with the number 0. */
+            uint8_t made[64 * OMG_LANES];
+            uint64_t proved = (uint64_t)size;
+            omg_chacha_blocks(c, 0, made, 1);
+            omg_poly_begin(c, made);
+            omg_wipe(made, sizeof made);
+            memcpy(c + OMG_CTX_PROVED, &proved, 8);
+            omg_poly_bytes(c, p, size, 0);
+            break;
+        }
+        case 23:
+            omg_put_le32(c, 1);
+            omg_chacha_over(c, p, size);
+            omg_poly_bytes(c, p, size, 0);
+            omg_chacha_tag(c, size);
+            memcpy(p + size, c + OMG_CTX_CHAIN, 16);
+            break;
+        case 24:
+            omg_poly_bytes(c, p, size, 0);
+            omg_chacha_tag(c, size);
+            if (omg_other_tag(c, p + size)) return omg_int(0);
+            omg_put_le32(c, 1);
+            omg_chacha_over(c, p, size);
+            break;
+        case 25:
+            omg_poly_begin(c, c + OMG_CTX_SECRET);
+            omg_poly_bytes(c, p, size, 1);
+            omg_poly_end(c);
+            break;
+        default: {
+            uint8_t made[64 * OMG_LANES];
+            omg_chacha_blocks(c, omg_le32(c), made, 0);
+            memcpy(c + OMG_CTX_SECRET, made, 16);
+            memcpy(c + OMG_CTX_SECRET + 16, made + 48, 16);
+            omg_wipe(made, sizeof made);
+        }
+    }
+    return omg_int(1);
+}
+
 static Value omg_builtin_cipher(Value what, Value state, Value data, Value from, Value count) {
     if (what.tag != OMG_INT || state.tag != OMG_BYTES || data.tag != OMG_BYTES || from.tag != OMG_INT || count.tag != OMG_INT) {
         omg_panic("TypeError", "_omg_cipher() expects (int, byte list, byte list, int, int)");
     }
     int64_t n = data.v.y->len, f = from.v.i, size = count.v.i, op = what.v.i & 255;
+    if (op >= 20) return omg_chacha(op, state.v.y, data.v.y, f, size);
     uint8_t *c = state.v.y->data, *p;
     int fits = state.v.y->len == OMG_AES_CTX && f >= 0 && size >= 0 && f <= n && size <= n - f;
     if (fits) {
@@ -3635,15 +3843,12 @@ static Value omg_builtin_cipher(Value what, Value state, Value data, Value from,
             omg_gcm_tag(c, size);
             memcpy(p + size, c + OMG_CTX_CHAIN, 16);
             break;
-        default: {
-            uint8_t differs = 0;
+        default:
             omg_ghash(c, p, size);
             omg_gcm_tag(c, size);
-            for (int i = 0; i < 16; i++) differs |= p[size + i] ^ c[OMG_CTX_CHAIN + i];
-            if (differs) return omg_int(0);
+            if (omg_other_tag(c, p + size)) return omg_int(0);
             omg_put_be32(c + OMG_CTX_COUNT + 12, 2);
             omg_aes_count(c, p, size);
-        }
     }
     return omg_int(1);
 }
