@@ -398,6 +398,24 @@ fi
 $fg_root umount "$fg_dir"
 fg_gone "$FG_W/write.img"
 assert_eq "and afterwards nothing is wrong with the disk" "all is well" "$("$FG_W/ntfs" check "$FG_W/write.img")"
+# One whose files are there already, only to be read.
+$fg_root "$FG_W/omg-mount" --owner 12345:77 "$FG_W/write.img" "$fg_dir"
+$fg_root tail -f "$fg_dir/tiny" > /dev/null 2>&1 &
+fg_tail=$!
+until $fg_root ls -l /proc/[0-9]*/fd 2> /dev/null | grep -q "$fg_dir/tiny"; do sleep 0.1; done
+assert_eq "--write: not while a program uses its files" "omg-mount: Something still uses its files. 12345:77 400" \
+    "$($fg_root "$FG_W/omg-mount" --write "$FG_W/write.img" 2>&1) $($fg_root stat -c '%u:%g %a' "$fg_dir/tiny")"
+$fg_root pkill -f -- "tail -f $fg_dir/tiny"
+wait "$fg_tail" 2> /dev/null
+assert_eq "then in the same directory, for the same user" " 12345:77 600 over" \
+    "$($fg_root "$FG_W/omg-mount" --write "$FG_W/write.img" 2>&1) $($fg_root stat -c '%u:%g %a' "$fg_dir/tiny") $($fg_root sh -c "echo over > $fg_dir/over; cat $fg_dir/over")"
+$fg_root umount "$fg_dir"
+fg_gone "$FG_W/write.img"
+assert_eq "nothing is wrong with it" "all is well" "$("$FG_W/ntfs" check "$FG_W/write.img")"
+# One that cannot be changed stays as it was.
+$fg_root "$FG_W/omg-mount" "$FG_W/ext4.img" "$fg_dir"
+assert_eq "nor one of Linux" "omg-mount: Files on this disk can only be read here. tiny" "$($fg_root "$FG_W/omg-mount" --write "$FG_W/ext4.img" 2>&1) $($fg_root cat "$fg_dir/tiny")"
+$fg_root umount "$fg_dir"
 # As after a power cut: the mark that it is being changed stays, and only Windows can look at it.
 $fg_root "$FG_W/omg-mount" --write "$FG_W/write.img" "$fg_dir"
 $fg_root sh -c "echo cut > $fg_dir/cut"
