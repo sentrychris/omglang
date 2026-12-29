@@ -6,7 +6,7 @@
 #   - `std/ffi.omg` OOP wrapper (`Library`, `Buffer`, `Struct`, `StructInstance`, `Callback`)
 #   - live calls & callbacks into freshly compiled C shared libraries (`.dll` / `.so`) and `qsort`
 #   - `examples/ffi_demo.omg` & `examples/win32_window.omg` end-to-end showcases
-#   - catchable `ValueError` in JavaScript output and, on Linux, on the VM.
+#   - `SystemError.Unsupported` in JavaScript output and, on Linux, on the VM.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -17,12 +17,9 @@ FFI_DEFAULT_TARGET="$(omg_default_target)"
 FFI_HAS_NODE=""
 command -v node >/dev/null 2>&1 && FFI_HAS_NODE=1
 
-# Can programs that omg makes without a C compiler load libraries here, and
-# how does `omg` run one that does?
+# Can programs that omg makes without a C compiler load libraries here?
 FFI_LIBRARIES=1
-FFI_RUN=--vm
 if omg_linux; then
-    FFI_RUN=""
     FFI_LIBRARIES=""
     case "$FFI_DEFAULT_TARGET" in
         *-x64) ffi_linkers="/lib64/ld-linux-x86-64.so.2 /lib/ld-musl-x86_64.so.1" ;;
@@ -93,6 +90,13 @@ ffi_assert_native_paths() {
     fi
 }
 
+# Can they load what the C compiler here makes? On Windows on ARM that may be one for
+# x86-64, whose programs run there as well.
+FFI_OWN_LIBRARIES="$FFI_LIBRARIES"
+if [ "$FFI_DEFAULT_TARGET" = windows-arm64 ] && [ -n "$FFI_CC" ]; then
+    case "$("$FFI_CC" -dumpmachine 2>/dev/null)" in aarch64*) ;; *) FFI_OWN_LIBRARIES="" ;; esac
+fi
+
 # Run a program that calls `ffi_open` across every backend that supports
 # dynamic library loading on this host:
 #   - Windows x64: VM, native x64 `--build`, and `--target c` (if CC present)
@@ -106,14 +110,15 @@ ffi_assert_dl_paths() {
 
     if [ -n "$FFI_LIBRARIES" ]; then
         ran=1
-        # The VM of Linux is part of a static program, which has no C
-        # library: there it is machine code that runs.
-        got=$("$OMG_NATIVE" $FFI_RUN "$src" "$@" 2>&1); rc=$?
-        got=$(printf '%s' "$got" | ffi_norm)
-        if [ "$rc" != 0 ] || [ "$got" != "$expected" ]; then
-            problems="$problems
-      run${FFI_RUN:+ with $FFI_RUN} (rc=$rc): $(printf '%q' "$got")"
-        fi
+        local how
+        for how in "" --vm; do
+            got=$("$OMG_NATIVE" $how "$src" "$@" 2>&1); rc=$?
+            got=$(printf '%s' "$got" | ffi_norm)
+            if [ "$rc" != 0 ] || [ "$got" != "$expected" ]; then
+                problems="$problems
+      run${how:+ with $how} (rc=$rc): $(printf '%q' "$got")"
+            fi
+        done
 
         if "$OMG_NATIVE" --build "$src" "$stem-built" >/dev/null 2>&1; then
             got=$(ffi_run_bin "$stem-built" "$@" 2>&1); rc=$?
@@ -338,7 +343,7 @@ TypeError
 ValueError
 TypeError"
 
-section "FFI: JavaScript backend (all 10 builtins raise catchable ValueError)"
+section "FFI: JavaScript backend (all 10 builtins raise SystemError.Unsupported)"
 
 if [ -n "$FFI_HAS_NODE" ]; then
     cat > "$TMPDIR_TEST/ffi_js_errors.omg" <<'EOF'
@@ -371,17 +376,17 @@ check(proc() { ffi_callback_free(1) })
 EOF
     if "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/ffi_js_errors.omg" "$TMPDIR_TEST/ffi_js_errors.js" >/dev/null 2>&1; then
         js_got=$(node "$TMPDIR_TEST/ffi_js_errors.js" 2>&1 | ffi_norm)
-        assert_eq "JS backend raises catchable ValueError for all 10 ffi_* builtins" \
-            "ValueError
-ValueError
-ValueError
-ValueError
-ValueError
-ValueError
-ValueError
-ValueError
-ValueError
-ValueError" "$js_got"
+        assert_eq "JS backend raises SystemError.Unsupported for all 10 ffi_* builtins" \
+            "SystemError.Unsupported
+SystemError.Unsupported
+SystemError.Unsupported
+SystemError.Unsupported
+SystemError.Unsupported
+SystemError.Unsupported
+SystemError.Unsupported
+SystemError.Unsupported
+SystemError.Unsupported
+SystemError.Unsupported" "$js_got"
     else
         fail "JS backend emit-js for ffi_js_errors.omg" "failed to emit JS"
     fi
@@ -673,7 +678,7 @@ emit ffi_call(ffi_sym(libc, "strlen"), "i64:str", ["hello"])
 emit "before"
 ffi_call(ffi_sym(libc, "puts"), "i32:str", ["from C"])
 emit "after"
-try { ffi_open("libnot-there.so") } except e { emit e[0:length("ValueError: ffi_open: cannot load 'libnot-there.so': ")] }
+try { ffi_open("libnot-there.so") } except e { emit e[0:length("SystemError: ffi_open: cannot load 'libnot-there.so': ")] }
 try { ffi_sym(libc, "not_there") } except e { emit err_kind(e) }
 emit [length(args), args[-1]]
 # What is left in C's buffers is written when the program ends.
@@ -685,8 +690,8 @@ EOF
 before
 from C
 after
-ValueError: ffi_open: cannot load 'libnot-there.so': 
-ValueError
+SystemError: ffi_open: cannot load 'libnot-there.so': 
+SystemError.NotFound
 [2, one]
 the end 3"
     if [ -n "$FFI_LIBRARIES" ]; then
@@ -700,20 +705,31 @@ the end 3"
             got=$("$TMPDIR_TEST/ffi_libc_debug" one 2>&1; echo " $?")
             assert_eq "libc in an executable with debug information" "$ffi_wanted" "$got"
         fi
+        got=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/ffi_libc.omg" one 2>&1; echo " $?")
+        assert_eq "libc on the VM" "$ffi_wanted" "$got"
+        "$OMG_NATIVE" --compile "$TMPDIR_TEST/ffi_libc.omg" "$TMPDIR_TEST/ffi_libc.omgb"
+        got=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/ffi_libc.omgb" one 2>&1; echo " $?")
+        assert_eq "libc on the VM, compiled before" "$ffi_wanted" "$got"
+        # On Linux omg becomes another program for that, which has no file. A
+        # program that starts itself again asks for this path all the same.
+        got=$(printf 'alloc h := ffi_open("%s")\nh != none\nexecutable_path()\n' "$FFI_LIBC" | "$OMG_NATIVE" 2>&1 | grep '^>>>' | sed 's/^\(>>> \)*//' | sed 1q)
+        assert_eq "a library in the REPL" "true" "$got"
+        if omg_linux; then
+            got=$(printf 'executable_path()\n' | "$OMG_NATIVE" 2>&1 | grep '^>>> "' | tr -d '">')
+            assert_eq "where omg is, asked in the REPL" " $("$OMG_NATIVE" -e 'emit executable_path()')" "$got"
+            got=$("$OMG_NATIVE" -e 'if false { ffi_open("x") } emit executable_path()')
+            assert_eq "where omg is, asked beside a library" "$("$OMG_NATIVE" -e 'emit executable_path()')" "$got"
+        fi
+        if [ "$FFI_DEFAULT_TARGET" = linux-x64 ] || [ "$FFI_DEFAULT_TARGET" = windows-x64 ]; then
+            got=$("$OMG_NATIVE" --profile "$TMPDIR_TEST/ffi_libc.omg" one 2>/dev/null; echo " $?")
+            assert_eq "libc in a program that is profiled" "$ffi_wanted" "$got"
+        fi
         got=$("$TMPDIR_TEST/ffi_libc" panic 2>/dev/null | tail -1; echo " ${PIPESTATUS[0]}")
         assert_eq "C's buffers are written after an error too" "the end 1" "$got"
     else
         got=$("$OMG_NATIVE" "$TMPDIR_TEST/ffi_libc.omg" 2>&1; echo " $?")
-        assert_eq "no C library here: a ValueError that can be caught" "ValueError
+        assert_eq "no C library here: an error that can be caught" "SystemError.Unsupported
  4" "$got"
-    fi
-    if omg_linux; then
-        got=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/ffi_libc.omg" 2>&1; echo " $?")
-        assert_eq "the VM has no C library: a ValueError that can be caught" "ValueError
- 4" "$got"
-    else
-        got=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/ffi_libc.omg" one 2>&1; echo " $?")
-        assert_eq "libc on the VM" "$ffi_wanted" "$got"
     fi
 fi
 
@@ -842,7 +858,7 @@ proc check(f) {
     }
 }
 
-# Nonexistent shared library raises ValueError.
+# No such library.
 check(proc() { ffi.open("/no/such/omg_missing_lib_12345.so") })
 
 alloc lib := ffi.open(args[1])
@@ -853,7 +869,7 @@ alloc fp1 := lib.sym("omg_add_i32")
 alloc fp2 := lib.sym("omg_add_i32")
 emit fp1 != 0 and fp1 == fp2
 
-# Missing symbol raises ValueError.
+# No such name in it.
 check(proc() { lib.sym("omg_no_such_symbol_xyz") })
 
 # Direct lib.call()
@@ -928,12 +944,12 @@ check(proc() { lib.call("omg_zero", "i32:", []) })
 check(proc() { lib.bind("omg_zero", "i32:") })
 EOF
 
-        ffi_assert_dl_paths "compiled C shared library (0..6 args, floats, strings, NULL, struct ABI, zero-copy bytes)" \
+        FFI_LIBRARIES="$FFI_OWN_LIBRARIES" ffi_assert_dl_paths "compiled C shared library (0..6 args, floats, strings, NULL, struct ABI, zero-copy bytes)" \
             "$TMPDIR_TEST/ffi_clib_test.omg" \
-            "ValueError
+            "SystemError
 true
 true
-ValueError
+SystemError.NotFound
 42
 42
 -42 17 60000
@@ -1215,6 +1231,46 @@ ffi_assert_native_paths "numbers in use in a loop survive a callback from C" \
     "true
 [337, 4826, 23079, 36941, 96432449]"
 
+# Whole numbers and fractions in any order, all that a signature can have.
+cat > "$TMPDIR_TEST/ffi_cb_mixed.omg" <<'EOF'
+;;;omg
+proc through(sig, f, args) {
+    alloc cb := ffi_callback(sig, f)
+    alloc given := ffi_call(cb, sig, args)
+    ffi_callback_free(cb)
+    return given
+}
+emit through("f64:i32,f32,str,f64,u8,f32", proc(a, b, c, d, e, f) { emit [a, b, c, d, e, f] return b * d }, [-7, 0.5, "seven", 1e100, 255, -2.25])
+emit through("f32:f64,ptr,f32", proc(a, b, c) { emit [a, b, c] return a + b + c }, [0.25, 4096, 1.5])
+emit through("str:f32,f32,f32,f32,f32,f64", proc(a, b, c, d, e, f) { return f"{a} {b} {c} {d} {e} {f}" }, [1, 2.5, 3, 4.5, 5, 6.125])
+emit through("i8:f64,i64,f64,i64,f64,i64", proc(a, b, c, d, e, f) { emit [a, b, c, d, e, f] return -128 }, [1.5, 9000000000000000000, 2.5, -1, 3.5, 0])
+through("void:f32,i16", proc(a, b) { emit [a, b] }, [-0.125, -32768])
+# All that there can be at once.
+proc adds(n) { return ffi_callback("f64:f64", proc(x) { return x + n }) }
+alloc many := [adds(n) for n in 0..64]
+alloc sum := 0.0
+for cb in many { sum += ffi_call(cb, "f64:f64", [0.5]) }
+emit sum
+for cb in many { ffi_callback_free(cb) }
+EOF
+
+# Windows passes a fraction in the register of its place, and what goes through C
+# has procs there for the usual signatures only (docs/agents/known-issues.md).
+ffi_cc_kept="$FFI_CC"
+[ -z "$OMG_WINDOWS" ] || FFI_CC=""
+ffi_assert_native_paths "whole numbers and fractions in any order in a callback, 64 of them at once" \
+    "$TMPDIR_TEST/ffi_cb_mixed.omg" \
+    "[-7, 0.5, seven, 1e+100, 255, -2.25]
+5e+99
+[0.25, 4096, 1.5]
+4097.75
+1.0 2.5 3.0 4.5 5.0 6.125
+[1.5, 9000000000000000000, 2.5, -1, 3.5, 0]
+-128
+[-0.125, -32768]
+2048.0"
+FFI_CC="$ffi_cc_kept"
+
 section "FFI: real C qsort() with OMG capturing closure comparator"
 
 cat > "$TMPDIR_TEST/ffi_cb_qsort.omg" <<'EOF'
@@ -1340,6 +1396,13 @@ OMG_EXPORT void omg_cb_void_loop(void (*fn)(int32_t), int32_t n) {
 
 OMG_EXPORT int32_t omg_cb_reenter(int32_t (*fn)(int32_t), int32_t depth) {
     return fn(depth);
+}
+
+/* Takes a megabyte of stack for each n. */
+OMG_EXPORT int32_t omg_deep(int32_t n) {
+    volatile char room[1 << 20];
+    for (int32_t i = 0; i < (1 << 20); i += 1024) room[i] = (char)n;
+    return n == 0 ? 0 : omg_deep(n - 1) + (room[1024] == (char)n);
 }
 
 OMG_EXPORT int32_t omg_cb_throw(int32_t (*fn)(int32_t), int32_t x) {
@@ -1505,7 +1568,7 @@ proc main() {
 main()
 EOF
 
-        ffi_assert_dl_paths "C callbacks: 0..6 args, floats, str, void, __call__, 6-deep re-entrancy, exceptions" \
+        FFI_LIBRARIES="$FFI_OWN_LIBRARIES" ffi_assert_dl_paths "C callbacks: 0..6 args, floats, str, void, __call__, 6-deep re-entrancy, exceptions" \
             "$TMPDIR_TEST/ffi_cb_clib_test.omg" \
             "123
 42
@@ -1527,6 +1590,87 @@ RuntimeError
 ZeroDivisionError
 Own.KindWithANameThatIsLongerThanSixtyThreeLettersBecauseThatWasOnceTheMost: text: 1
 118" "$FFI_CBLIB_PATH"
+
+        # A coroutine has a stack of a megabyte. C gets the large one of the program,
+        # in callbacks too, and nobody can stand still on top of it.
+        cat > "$TMPDIR_TEST/ffi_coroutines.omg" <<'EOF'
+;;;omg
+alloc lib := ffi_open(args[1])
+alloc deep := ffi_sym(lib, "omg_deep")
+alloc call := ffi_sym(lib, "omg_cb_call1")
+proc deeper(n) { return ffi_call(deep, "i32:i32", [n]) }
+proc back(work) { return ffi_callback("i32:i32", work) }
+proc through_c(fn, x) { return ffi_call(call, "i32:ptr,i32", [fn, x]) }
+proc all_of(work) {
+    alloc c := co_make(work)
+    alloc out := []
+    loop co_run(c) { append(out, co_value(c)) }
+    append(out, co_value(c))
+    return out
+}
+emit deeper(6)
+emit all_of(proc() { co_rest(deeper(6)) return deeper(7) })
+
+alloc more := back(proc(x) { return x + deeper(3) })
+emit all_of(proc() { co_rest(through_c(more, 5)) return "end" })
+
+# In the callback a coroutine that calls C again, once from another one and once from the program.
+alloc sums := back(proc(x) {
+    alloc inner := co_make(proc() { co_rest(deeper(x)) co_rest(through_c(more, 1)) })
+    alloc n := 0
+    loop co_run(inner) { n += co_value(inner) }
+    return n
+})
+emit all_of(proc() { return through_c(sums, 5) })
+emit through_c(sums, 5)
+
+# One that was begun in a callback goes on after C has come back.
+alloc kept := none
+alloc keeps := back(proc(x) {
+    kept := co_make(proc() { co_rest(deeper(2)) co_rest(deeper(4)) })
+    co_run(kept)
+    return co_value(kept)
+})
+emit all_of(proc() { return through_c(keeps, 5) })
+co_run(kept)
+emit co_value(kept)
+
+# Nobody can stand still in there, and after the error all goes on.
+alloc rests := back(proc(x) { co_rest(1) return x })
+try { all_of(proc() { return through_c(rests, 5) }) } except err { emit err[0:12] }
+alloc waits := back(proc(x) {
+    alloc inner := co_make(proc() { co_wait(1) })
+    co_run(inner)
+    return co_value(inner)
+})
+alloc task := co_make(proc() {
+    try { through_c(waits, 5) } except err { emit err[0:12] }
+    emit co_wait(5)
+    return "fine"
+}, "owner")
+emit [co_run(task), co_value(task)]
+emit [co_run(task, "went on"), co_value(task)]
+EOF
+        # ("run" interprets where there is no machine code)
+        for ffi_way in run "$(omg_default_target)" c; do
+            ffi_co() { "$OMG_NATIVE" "$TMPDIR_TEST/ffi_coroutines.omg" "$FFI_CBLIB_PATH"; }
+            if [ "$ffi_way" != run ]; then
+                "$OMG_NATIVE" --build "$TMPDIR_TEST/ffi_coroutines.omg" "$TMPDIR_TEST/ffi_coroutines_$ffi_way" --target "$ffi_way" >/dev/null 2>&1
+                ffi_co() { "$TMPDIR_TEST/ffi_coroutines_$ffi_way" "$FFI_CBLIB_PATH"; }
+            fi
+            assert_eq "C that takes seven megabytes of stack, called by coroutines ($ffi_way)" "6
+[6, 7]
+[8, end]
+[9]
+9
+[2]
+4
+RuntimeError
+RuntimeError
+[true, 5]
+went on
+[false, fine]" "$(ffi_co 2>&1 | tr -d '\r')"
+        done
     fi
 else
     echo "  skip  compiled C callback library tests (no C compiler found)"

@@ -20,7 +20,7 @@ emit term.paint("done", "bold green")
 | --- | --- |
 | [`is_terminal`](#is_terminal) | Is this stream a terminal, and not a file or a pipe? |
 | [`size`](#size) | How many rows and columns of text fit into the terminal: 24 and 80 where there is none. |
-| [`colours`](#colours) | Does `paint` give colours? |
+| [`use_color`](#use_color) | Does `paint` give colours? |
 | [`paint`](#paint) | A text in a colour. |
 | [`plain`](#plain) | A text without colours and other commands for the terminal. |
 | [`width`](#width) | How many columns a text takes in a terminal. |
@@ -55,17 +55,17 @@ How many rows and columns of text fit into the terminal: 24 and 80 where there i
 term.size().columns > 0                    # true
 ```
 
-## colours
+## use_color
 
 ```omg
-term.colours(on: Bool? := none): Bool
+term.use_color(on: Bool? := none): Bool
 ```
 
 Does `paint` give colours? Without an argument it only says so. `true` and `false`
 switch them on and off, for an option such as `--no-color`.
 
 ```omg
-term.colours(false)
+term.use_color(false)
 term.paint("late", "red")                  # "late"
 ```
 
@@ -80,7 +80,7 @@ A text in a colour. `how` is one or more of: `black`, `red`, `green`, `yellow`, 
 text, and `bold`, `dim`, `italic`, `underline`, `inverse`, `strike`.
 
 ```omg
-term.colours(true)
+term.use_color(true)
 term.paint("late", "bold red")             # "\x1b[1;31mlate\x1b[0m"
 term.paint("late", "loud")                 # ValueError
 ```
@@ -134,10 +134,10 @@ term.table(rows: List, options: Dict := {}): String
 
 Rows of values as a text in columns. The first row is the heading. Columns in which all
 is numbers stand on the right. In place of rows a list of dicts will do: its keys are
-the heading then.
+the heading then. An end of a line within a value becomes a blank.
 
 ```omg
-term.colours(false)
+term.use_color(false)
 term.table([["name", "age"], ["Ada", 36], ["Bo", 9]])
     # "name  age\nAda    36\nBo      9"
 term.table([{name: "Ada", age: 36}])       # "name  age\nAda    36"

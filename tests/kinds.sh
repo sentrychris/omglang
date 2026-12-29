@@ -28,11 +28,11 @@ kinds_watch() {
 
 if "$OMG_NATIVE" --build tests/kinds/watch.omg "$KINDS_DIR/watch" >"$KINDS_DIR/build.log" 2>&1; then
     pass "the watcher builds"
-    # Four at a time. A call behind each instruction makes deep_values, which
-    # goes through millions of them, take minutes.
+    # Four at a time. A call behind each instruction makes deep_values and
+    # stdlib_long, which go through millions of them, take minutes.
     corpus_place "$KINDS_DIR/place"
     for kinds_file in tests/conformance/*.omg; do
-        [ "$(basename "$kinds_file")" != deep_values.omg ] || continue
+        case $(basename "$kinds_file") in deep_values.omg | stdlib_long.omg) continue ;; esac
         while [ "$(jobs -rp | wc -l)" -ge 4 ]; do wait_for_one; done
         kinds_watch "$kinds_file" &
     done
@@ -47,3 +47,42 @@ if "$OMG_NATIVE" --build tests/kinds/watch.omg "$KINDS_DIR/watch" >"$KINDS_DIR/b
 else
     fail "the watcher builds" "$(tail -n 5 "$KINDS_DIR/build.log")"
 fi
+
+section "Kinds: questions for classes with operators"
+
+# A class can say what `+` means (ADR 80), and then the program asks in front of every
+# `+` if there is an object. Where kinds.omg sees that there is none, nobody asks.
+# Prints how many questions there are in the proc of a program that has the parameter n.
+asks_of() {
+    "$OMG_NATIVE" --emit-js "$1" "$KINDS_DIR/asks.js" >/dev/null
+    awk '/^function omg_p[0-9]*\(v_n\)/{inside = 1; seen = 1} inside && /omg_has_object\(/{n += 1} /^}/{inside = 0} END {print seen ? n + 0 : "no such proc"}' "$KINDS_DIR/asks.js"
+}
+cat > "$KINDS_DIR/asks.omg" <<'OMG'
+;;;omg
+class V {
+    proc init(x) { self.x := x }
+    proc __add__(o) { return V(self.x + o.x) }
+    proc __eq__(o) { return self.x == o.x }
+    proc __str__() { return "V" }
+    proc __getitem__(i) { return self.x }
+}
+proc sum(n) {
+    alloc all := [i * 2 for i in 0..n]
+    alloc table := {a: 1.5}
+    alloc text := ""
+    alloc s := 0
+    for i in 0..n {
+        s := s + all[i] + table["a"]
+        if all[i] == 4 { text := text + "x" + i }
+    }
+    emit text
+    return s
+}
+emit sum(10)
+OMG
+assert_eq "no question among numbers, texts and lists of them" "0" "$(asks_of "$KINDS_DIR/asks.omg")"
+sed -i.bak 's/alloc s := 0/alloc s := n > 100 ? V(1) : 0/' "$KINDS_DIR/asks.omg"
+assert_eq "one for each sum that an object can be in" "2" "$(asks_of "$KINDS_DIR/asks.omg")"
+# What a program without such a class becomes is not touched at all.
+kinds_asks=$("$OMG_NATIVE" --disasm tests/conformance/oop.omg | grep -c 'HasObject\|__omg_op_\|__omg_method')
+assert_eq "none in a program without a class with operators" "0" "$kinds_asks"

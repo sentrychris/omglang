@@ -26,6 +26,8 @@ types_marks() {
 types_marks wrong.omg wrong.omg
 types_marks flow.omg "flow.omg garage.omg"
 types_marks right.omg right.omg
+types_marks operators.omg operators.omg
+types_marks copies.omg copies.omg
 "$OMG_NATIVE" --check tests/types/wrong.omg >/dev/null 2>&1
 assert_eq "a wrong type makes --check fail" 1 $?
 
@@ -38,7 +40,7 @@ types_check() {
 for types_file in src/omg.omg tools/browser/browser.omg std/*.omg examples/*.omg tests/*/*_test.omg \
     $(find tools -name '*.omg' -not -path 'tools/os/kernel/*' -exec grep -lE '^main\(' {} +); do
     case "$types_file" in tests/process/*) continue ;; esac
-    while [ "$(jobs -rp | wc -l)" -ge "${OMG_TEST_JOBS:-4}" ]; do wait -n; done
+    while [ "$(jobs -rp | wc -l)" -ge "${OMG_TEST_JOBS:-4}" ]; do wait_for_one; done
     types_check "$types_file" &
 done
 wait
@@ -49,7 +51,7 @@ section "Types: the tables behind it"
 
 # What operators and builtins take, against what they do take.
 types_tables="tests/types/tables.omg"
-types_answer="tables: 1621 compared, 0 wrong"
+types_answer="tables: 1625 compared, 0 wrong"
 assert_eq "as machine code" "$types_answer" "$("$OMG_NATIVE" $types_tables README.md 2>&1 | tr -d '\r')"
 assert_eq "on the VM" "$types_answer" "$("$OMG_NATIVE" --vm $types_tables README.md 2>&1 | tr -d '\r')"
 if command -v node >/dev/null 2>&1; then

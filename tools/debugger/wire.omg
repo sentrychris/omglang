@@ -1,0 +1,112 @@
+;;;omg
+
+# tools/debugger/wire.omg
+#
+# The line between the debugger (interpreter.omg) and the process in which the
+# program is interpreted (guest.omg): a socket on this machine, on which each says
+# lists of values to the other.
+#
+#     alloc l := wire.Link(handle)
+#     l.say(["go", "over", 3])
+#     alloc m := l.hear(-1)          what the other has said, none when the time is up
+#     l.gone                         is there nobody any more?
+#
+# The debugger says:
+#
+#   ["plan", {breaks, errors, everywhere, root}]    from now on
+#   ["go", kind, base]          kind: "go", "over", "into", "out"; the last three from that frame
+#   ["pause"], ["free"], ["end"]
+#   ["ask", what, ...]          only while the program stands; Guest.answer knows them
+#
+# and hears:
+#
+#   ["here", secret, pid]       first of all
+#   ["told", yes, answer]       to "ask"; if not `yes`, the text of the error
+#   ["stopped", {why, text, breaks, passing, result, seen, gone}]
+#   ["log", {text, file, line, seen, gone}]
+#   ["ending", code]            it will end with this exit code
+#   ["becoming"], ["stayed"]    it is about to become another program (process_exec); it has not
+#
+# `seen` says how often each breakpoint was met, `gone` which ones were meant for once, both
+# by the number that the plan gives them.
+
+import "../lsp/rpc.omg" as rpc
+import "express.omg" as express
+
+alloc HEAD := 4
+
+class Link {
+    alloc gone := false
+    proc init(handle: Int) {
+        self.handle := handle
+        self.pieces := []                # what has come and was not read
+        self.held := 0
+        self.need := HEAD                # so many bytes are needed before it is worth a look
+    }
+
+    proc say(message: List) {
+        if self.gone { return none }
+        alloc b := value_to_bytes(message, CLASSES)
+        alloc n := length(b)
+        try { rpc.write_all(self.handle, to_bytes([n & 255, n >> 8 & 255, n >> 16 & 255, n >> 24 & 255]) + b) } except _ { self.gone := true }
+    }
+
+    # Is there something that was read already?
+    proc has_more(): Bool { return self.held >= self.need }
+
+    proc hear(ms: Int): List? {
+        alloc until := clock_ms() + ms
+        loop not self.gone {
+            if self.has_more() {
+                alloc m := self.next()
+                if m != none { return m }
+                continue
+            }
+            alloc left := ms < 0 ? -1 : until - clock_ms()
+            if ms >= 0 and left < 0 { left := 0 }
+            if length(tcp_poll([self.handle], [], left)[0]) == 0 {
+                # A signal ends the waiting, too.
+                if ms >= 0 and clock_ms() >= until or ms < 0 { return none }
+                continue
+            }
+            self.take()
+        }
+        return none
+    }
+
+    proc take() {
+        alloc some := []
+        try { some := tcp_read(self.handle, 1048576) } except _ { }
+        if length(some) == 0 { self.gone := true } else {
+            append(self.pieces, to_bytes(some))
+            self.held += length(some)
+        }
+    }
+    proc next(): List? {
+        alloc b: Bytes := length(self.pieces) == 1 ? self.pieces[0] : rpc.joined(self.pieces, self.held)
+        self.pieces := [b]
+        alloc size := HEAD + (b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24)
+        if length(b) < size {
+            self.need := size
+            return none
+        }
+        self.pieces := length(b) > size ? [b[size:]] : []
+        self.held -= size
+        self.need := HEAD
+        try { return bytes_to_value(b[HEAD:size], CLASSES) } except _ {
+            # Whoever writes such things is not the one that was started.
+            self.gone := true
+            return none
+        }
+    }
+
+    proc close() {
+        if self.handle != none { tcp_close(self.handle) }
+        self.handle := none
+        self.gone := true
+    }
+}
+
+# What an expression can give, see express.omg. Their contents are numbers here, by which
+# the other side knows them.
+alloc CLASSES := [express.Far, express.Module, express.Code]

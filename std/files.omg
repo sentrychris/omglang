@@ -22,19 +22,21 @@ proc _is_real_dir(path) {
 }
 
 # The path of everything below the folder `dir`, each folder before what is in it, by
-# name.
+# name. A folder that this user may not look into is a FileError. With `true` as
+# `leave_out` such a one is there and what is in it is not.
 #
 #     make_dir("trip/photos")
 #     files.save("trip/plan.txt", "leave at 8")
 #     files.walk("trip")                         # ["trip/photos", "trip/plan.txt"]
-proc walk(dir: String): [String] {
+proc walk(dir: String, leave_out: Bool := false): [String] {
     alloc out := []
     alloc todo := [dir]
     loop length(todo) > 0 {
         alloc here := list_pop(todo)
         if here != dir { append(out, here) }
         if here == dir or _is_real_dir(here) {
-            alloc names := read_dir(here)
+            alloc names := []
+            try { names := read_dir(here) } except e: FileError { if here == dir or not leave_out { raise() } }
             alloc i := length(names) - 1
             loop i >= 0 {
                 append(todo, here + "/" + names[i])
@@ -47,10 +49,10 @@ proc walk(dir: String): [String] {
 
 alloc _WINDOWS := env_get("OS") == "Windows_NT"
 
-# Remove whatever is at `path`: a file, a link, or a folder with everything in it.
-# Nothing there is fine. Below `path` every name is looked up in the folder that is open
-# for it, so nobody who puts a link in the way meanwhile can have something elsewhere
-# removed.
+# Remove whatever is at `path`: a file, a link, or a folder with everything in it. It does
+# not ask, and there is no way back. Nothing there is fine. Below `path` every name is
+# looked up in the folder that is open for it, so nobody who puts a link in the way
+# meanwhile can have something elsewhere removed.
 #
 #     make_dir("build/objects")
 #     files.remove_tree("build")
@@ -82,15 +84,8 @@ proc _parent_and_name(path) {
     return [at == 0 ? "." : path[0:at], name]
 }
 
-# Write a whole file: a text, or a byte list. Whatever happens meanwhile, a full disk,
-# a power cut or another program that reads it, there is either all of `data` at `path`
-# or what was there before; and once this returns, the disk has it. The permissions
-# stay. The owner stays only if this program may give files away: otherwise it is who
-# runs it. Of a link the file that it leads to is replaced.
-#
-#     files.save("notes.txt", "milk\nbread\n")
-#     read_file("notes.txt")                     # "milk\nbread\n"
-proc save(path: String, data: List | String) {
+# The file that a path means, through all links, and what is there: [path, file_info].
+proc _through_links(path) {
     alloc links := 0
     alloc was := file_info(path)
     loop was != none and was.kind == "link" {
@@ -101,10 +96,24 @@ proc save(path: String, data: List | String) {
         path := _is_absolute(to) or place == none ? to : place[0] + "/" + to
         was := file_info(path)
     }
+    return [path, was]
+}
+
+# Write a whole file: a text, or a byte list. Whatever happens meanwhile, a full disk,
+# a power cut or another program that reads it, there is either all of `data` at `path`
+# or what was there before; and once this returns, the disk has it. The permissions
+# stay. The owner stays only if this program may give files away: otherwise it is who
+# runs it. Of a link the file that it leads to is replaced.
+#
+#     files.save("notes.txt", "milk\nbread\n")
+#     read_file("notes.txt")                     # "milk\nbread\n"
+proc save(path: String, data: List | String) {
+    alloc was := none
+    [path, was] := _through_links(path)
     alloc parts := _parent_and_name(path)
     if parts == none or was != none and was.kind != "file" {
         file_close(file_open(path, "rb+"))         # raises for a directory
-        raise("ValueError", f"cannot replace '{path}': it is no file")
+        raise("FileError.WrongKind", f"cannot replace '{path}': it is no file")
     }
     alloc folder := open_dir(parts[0])
     alloc new := [folder, f".{parts[1]}.{getpid()}.new"]
@@ -135,6 +144,20 @@ proc save(path: String, data: List | String) {
     }
 }
 
+# One list of bytes out of several.
+proc _joined(pieces) {
+    if length(pieces) == 1 { return pieces[0] }
+    alloc size := 0
+    for p in pieces { size += length(p) }
+    alloc out := bytes_repeat(0, size)
+    alloc at := 0
+    for p in pieces {
+        bytes_copy(p, 0, out, at, length(p))
+        at += length(p)
+    }
+    return out
+}
+
 # Add a text or bytes to the end of a file. It is made if it is not there.
 #
 #     files.save("log.txt", "one\n")
@@ -149,10 +172,11 @@ proc add_to(path: String, data: List | String) {
 #
 #     files.save("names.txt", "Ada\nBo\n")
 #     files.lines("names.txt")                   # ["Ada", "Bo"]
-proc lines(path: String): [String] { return str.split_lines(read_file(path)) }
+proc lines(path: String): [String] { return str.split_lines(bytes_to_string(read_bytes(path))) }
 
 # Give `fn` one line after the other. The file is never in memory as a whole, so it may
-# have any size. When `fn` returns false, that was the last one.
+# have any size; only a single line has to fit. When `fn` returns false, that was the last
+# one.
 #
 #     alloc longest := ""
 #     files.save("words.txt", "to\nbelieve\nor\n")
@@ -163,25 +187,24 @@ proc lines(path: String): [String] { return str.split_lines(read_file(path)) }
 proc each_line(path: String, fn: Proc | Dict) {
     alloc h := file_open(path, "rb")
     try {
-        alloc rest := to_bytes([])
+        # What may go on in the next piece waits: a line without its end, and a "\r" that is
+        # the last byte.
+        alloc waiting := []
         loop true {
             alloc piece := file_read(h, 65536)
-            alloc last := length(piece) == 0
-            alloc b := length(rest) == 0 ? piece : rest + piece
-            # What may go on in the next piece waits: a line without its end, and "\r" alone.
-            alloc end := length(b)
-            if not last {
-                loop end > 0 and b[end - 1] != 10 { end -= 1 }
-                if end == 0 {
-                    rest := b
-                    continue
-                }
+            alloc size := length(piece)
+            alloc end := size
+            loop end > 0 and piece[end - 1] != 10 and (piece[end - 1] != 13 or end == size) { end -= 1 }
+            if size > 0 and end == 0 {
+                append(waiting, piece)
+                continue
             }
-            for line in str.split_lines(bytes_to_string(b[:end])) {
+            append(waiting, piece[:end])
+            for line in str.split_lines(bytes_to_string(_joined(waiting))) {
                 if fn(line) == false { return none }
             }
-            if last { return none }
-            rest := b[end:]
+            if size == 0 { return none }
+            waiting := end < size ? [piece[end:]] : []
         }
     } finally { file_close(h) }
 }
@@ -195,59 +218,178 @@ proc read_bytes(path: String): Bytes {
     try { return file_read(h) } finally { file_close(h) }
 }
 
-# Copy a file, or a folder with everything in it. A file that is there already is
-# replaced. Permissions and links are copied, owners and times are not.
+# Copy a file, or a folder with everything in it. A file that is there already is replaced as
+# a whole, and what a folder has besides stays.
+#
+# Permissions are copied, but not those that lend somebody's rights to a program (set-user-ID).
+# Owners and times are not. Until all is there, only this user can look into new folders.
+# Links in a folder stay links, and none that is in the way is followed: a file replaces it,
+# and for a folder it is an error. Of `from` and `to` themselves it is what they lead to that
+# counts.
 #
 #     files.save("a.txt", "hello")
 #     files.copy("a.txt", "b.txt")
 #     read_file("b.txt")                         # "hello"
 proc copy(from: String, to: String) {
-    alloc at := file_info(from)
-    if at == none { raise("ValueError", f"files.copy: there is no '{from}'") }
-    if at.kind == "link" { return make_link(link_target(from), to) }
-    if at.kind == "dir" {
-        # Looked up before the first copy is made: `to` may be a folder in `from`.
-        alloc all := walk(from)
-        alloc folders := [[to, at.mode]]
-        make_dir(to)
-        for p in all {
-            alloc new := to + p[length(from):]
-            alloc its := file_info(p)
-            if its != none and its.kind == "dir" {
-                make_dir(new)
-                append(folders, [new, its.mode])
-            } else {
-                copy(p, new)
-            }
-        }
-        # In the end, the inner ones first: nothing can be put into some of them then.
-        loop length(folders) > 0 {
-            alloc [folder, mode] := list_pop(folders)
-            chmod(folder, mode)
-        }
-        return none
-    }
-    if at.kind != "file" { raise("ValueError", f"files.copy: '{from}' is no file") }
-    alloc there := file_info(to, true)
-    if there != none and there.dev == at.dev and there.inode == at.inode and at.inode != 0 {
+    alloc at := file_info(from, true)
+    if at == none { raise("FileError.NotFound", f"files.copy: there is no '{from}'") }
+    if at.kind == "dir" { return _copy_folder(from, at, to) }
+    if at.kind != "file" { raise("FileError.WrongKind", f"files.copy: '{from}' is no file") }
+    alloc was := none
+    [to, was] := _through_links(to)
+    if was != none and was.dev == at.dev and was.inode == at.inode and at.inode != 0 {
         raise("ValueError", f"files.copy: '{from}' and '{to}' are the same file")
     }
-    alloc h := file_open(from, "rb")
-    try {
-        alloc out := file_open(to, "wb", at.mode)
+    alloc parts := _parent_and_name(to)
+    if parts == none or was != none and was.kind != "file" { raise("FileError.WrongKind", f"files.copy: '{to}' is there, and is no file") }
+    alloc folder := open_dir(parts[0])
+    try { _copy_file(from, at, folder, parts[1]) } finally { file_close(folder) }
+}
+
+# Copy the file `from`, a path or [folder, name], to the name `name` in an open folder: a new
+# one beside it takes its place, so nobody ever sees half a file, or more than of `from`.
+proc _copy_file(from, at, folder, name) {
+    alloc was := file_info([folder, name])
+    alloc new := [folder, f".{name}.{getpid()}.new"]
+    if file_info(new) != none { file_remove(new) }     # of a program that ended early
+    if at.kind == "link" {
+        make_link(link_target(from), new)
+    } else {
+        alloc h := file_open(from, "rb")
         try {
-            loop true {
-                alloc piece := file_read(h, 65536)
-                if length(piece) == 0 { break }
-                file_write(out, piece)
+            alloc out := file_open(new, "xb", 0o600)
+            try {
+                loop true {
+                    alloc piece := file_read(h, 65536)
+                    if length(piece) == 0 { break }
+                    file_write(out, piece)
+                }
+            } finally { file_close(out) }
+            if was != none and was.kind == "file" {
+                # Whose the file was, it stays, if this program may give files away.
+                alloc its := file_info(new)
+                if its.uid != was.uid or its.gid != was.gid {
+                    try { file_set_owner(new, was.uid, was.gid) } except e { }
+                }
             }
-        } finally { file_close(out) }
-    } finally { file_close(h) }
-    chmod(to, at.mode)
+            chmod(new, at.mode & 0o777)
+        } except e {
+            if file_info(new) != none { file_remove(new) }
+            raise()
+        } finally { file_close(h) }
+    }
+    try {
+        # Windows replaces no link.
+        if was != none and was.kind == "link" { file_remove([folder, name]) }
+        file_rename(new, [folder, name])
+    } except e {
+        file_remove(new)
+        raise()
+    }
+}
+
+# A folder that is `parts` below the open one `top`. No link on the way is followed.
+proc _open_below(top, parts) {
+    alloc here := open_dir([top, "."])
+    for name in parts {
+        alloc above := here
+        try { here := open_dir([above, name]) } finally { file_close(above) }
+    }
+    return here
+}
+
+# [[parts, mode, [[name, file_info], ...]], ...]: every folder of the open one `top`, itself
+# with the parts [], each before those that are in it, and what else is in it.
+proc _all_folders(top, mode, shown) {
+    alloc out := []
+    alloc todo := [[[], mode]]
+    loop length(todo) > 0 {
+        alloc [parts, its_mode] := list_pop(todo)
+        alloc here := _open_below(top, parts)
+        try {
+            alloc others := []
+            for name in read_dir([here, "."]) {
+                alloc its := file_info([here, name])
+                if its == none { continue }                 # gone meanwhile
+                if its.kind == "dir" {
+                    append(todo, [parts + [name], its.mode])
+                } elif its.kind in ["file", "link"] {
+                    append(others, [name, its])
+                } else {
+                    raise("FileError.WrongKind", f"files.copy: '{list_join([shown] + parts + [name], "/")}' is no file")
+                }
+            }
+            append(out, [parts, its_mode, others])
+        } finally { file_close(here) }
+    }
+    return out
+}
+
+proc _copy_folder(from, at, to) {
+    alloc source := open_dir(from)
+    alloc target := none
+    # [parts, mode] of the folders that get their permissions in the end.
+    alloc made := []
+    try {
+        # All of it is looked up before the first copy is made: `to` may be a folder in `from`.
+        alloc all := _all_folders(source, at.mode, from)
+        for [parts, mode, others] in all {
+            alloc above := none
+            alloc into := none
+            alloc here := none
+            try {
+                if length(parts) == 0 {
+                    _private(proc() { make_dir(to) })
+                    target := open_dir(to)
+                    into := open_dir([target, "."])
+                } else {
+                    above := _open_below(target, parts[:-1])
+                    alloc place := [above, parts[-1]]
+                    alloc was := file_info(place)
+                    if was != none and was.kind != "dir" {
+                        raise("FileError.WrongKind", f"files.copy: '{list_join([to] + parts, "/")}' is there, and is no folder")
+                    }
+                    if was == none { _private(proc() { make_dir(place) }) }
+                    into := open_dir(place)
+                }
+                # One that was there is never open to more people than it was, or `from` is.
+                alloc its := file_info([into, "."])
+                alloc narrow := its.mode & mode & 0o777 | 0o700
+                if its.mode != narrow { chmod([into, "."], narrow) }
+                append(made, [parts, mode & 0o777])
+                here := _open_below(source, parts)
+                for [name, info] in others {
+                    alloc there := file_info([into, name])
+                    if there != none and there.kind not in ["file", "link"] {
+                        raise("FileError.WrongKind", f"files.copy: '{list_join([to] + parts + [name], "/")}' is there, and is no file")
+                    }
+                    _copy_file([here, name], info, into, name)
+                }
+            } finally {
+                for h in [above, into, here] { if h != none { file_close(h) } }
+            }
+        }
+    } finally {
+        # The inner ones first: some cannot be changed any more then. After an error too.
+        loop length(made) > 0 {
+            alloc [parts, mode] := list_pop(made)
+            alloc folder := _open_below(target, parts)
+            try { chmod([folder, "."], mode) } finally { file_close(folder) }
+        }
+        if target != none { file_close(target) }
+        file_close(source)
+    }
+}
+
+# Call `fn`, and what it makes is for this user alone.
+proc _private(fn) {
+    alloc was := umask(0o077)
+    try { fn() } finally { umask(was) }
 }
 
 # Everything below the folder `dir` whose name looks like `pattern`: `*` stands for any
-# characters, `?` for one, `[a-c]` for one of these.
+# characters, `?` for one, `[a-c]` for one of these. Folders that this user may not look
+# into are left out.
 #
 #     make_dir("bank/old")
 #     files.save("bank/may.csv", "")
@@ -255,7 +397,15 @@ proc copy(from: String, to: String) {
 #     files.save("bank/read.me", "")
 #     files.matching("bank", "*.csv")            # ["bank/may.csv", "bank/old/april.csv"]
 proc matching(dir: String, pattern: String): [String] {
-    return [p for p in walk(dir) if path.matches(path.basename(p), pattern)]
+    return [p for p in walk(dir, true) if path.matches(_last_name(p), pattern)]
+}
+
+# What is behind the last "/". (`path.basename` takes "\\" for one too, and that can be
+# part of a name where the system is not Windows.)
+proc _last_name(p) {
+    alloc at := length(p)
+    loop at > 0 and p[at - 1] != "/" { at -= 1 }
+    return p[at:]
 }
 
 # A new empty folder for files that nobody needs for long, which only this user can
@@ -266,17 +416,22 @@ proc matching(dir: String, pattern: String): [String] {
 #     files.remove_tree(dir)
 #     is_dir(dir)                                # false
 proc temp_dir(name: String := "omg"): String {
-    alloc top := env_get("TMPDIR") ?? env_get("TEMP") ?? "/tmp"
+    alloc top := _env("TMPDIR") ?? _env("TEMP") ?? "/tmp"
     if length(top) > 1 and (top[-1] == "/" or top[-1] == "\\") { top := top[:-1] }
     alloc out := f"{top}/{name}-{list_join([f"{b:02x}" for b in random_bytes(12)], "")}"
-    alloc was := umask(63)                             # 0o077: nobody else
-    try { make_dir(out) } finally { umask(was) }
+    _private(proc() { make_dir(out) })
     return out
 }
 
 # The folder of the user who runs this program.
 proc home(): String {
-    return env_get("HOME") ?? env_get("USERPROFILE") ?? "."
+    return _env("HOME") ?? _env("USERPROFILE") ?? "."
+}
+
+# What the system says under this name, or none. One that is there and empty says nothing.
+proc _env(name) {
+    alloc value := env_get(name)
+    return value == "" ? none : value
 }
 
 # The folder in which the program `name` keeps what it has to remember, as it is usual
@@ -286,12 +441,13 @@ proc home(): String {
 proc data_dir(name: String): String {
     alloc top := ""
     if _WINDOWS {
-        top := env_get("APPDATA") ?? home()
+        top := _env("APPDATA") ?? home()
     } elif is_dir("/System/Library") and is_dir(home() + "/Library") {
         top := home() + "/Library/Application Support"
     } else {
-        top := env_get("XDG_DATA_HOME") ?? ""
-        if top == "" { top := home() + "/.local/share" }
+        top := _env("XDG_DATA_HOME")
+        # The rules for it say that one that does not begin at the root is no answer.
+        if top == none or not _is_absolute(top) { top := home() + "/.local/share" }
     }
     alloc out := top + "/" + name
     make_dir(out)

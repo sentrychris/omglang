@@ -37,6 +37,11 @@ conf_run() {
         vm)
             "$OMG_NATIVE" --vm "$f" >"$CONF_DIR/out" 2>"$CONF_DIR/err"
             CONF_RC=$? ;;
+        covered)
+            # What `omg --cover` starts.
+            "$OMG_NATIVE" --covered "$CONF_DIR/ran" --std "$f" >"$CONF_DIR/out" 2>"$CONF_DIR/err"
+            CONF_RC=$?
+            [ -s "$CONF_DIR/ran.ran" ] || CONF_RC=9 ;;
         aot)
             # A build failure leaves its log where the caller looks.
             rm -f "$CONF_DIR/prog"
@@ -88,6 +93,9 @@ corpus vm "interpreter"
 section "Conformance: AOT"
 corpus aot "AOT"
 
+section "Conformance: watched by omg --cover"
+corpus covered "watched"
+
 # The C back end is the route to every system the x86-64 one does not
 # cover, and a second opinion on it where it does.
 section "Conformance: AOT through C"
@@ -106,7 +114,7 @@ else
     echo "  (skipped: node not installed)"
 fi
 
-# === Where an error is ================================================
+# === Where an error is =========================================
 # Some ninety programs in one that end with an error, each at the letter that is marked in
 # it, every way: the line, the column and all calls of the traceback.
 section "Conformance: where errors are"
@@ -129,6 +137,42 @@ case "$out" in
     *" 0 wrong") pass "each error is where it is marked ($out)" ;;
     *) fail "each error is where it is marked" "$(head -n 40 <<< "$out")" ;;
 esac
+=======
+# === In a coroutine ===================================================
+# Each program once more, as the body of a proc: called as it is, and in a coroutine
+# that stands still at the start of every proc and block (inside.awk). What it has on
+# its stack, in `try` blocks and in variables that are shared must all be there when it goes
+# on. Programs that do not fit into a proc are left out: classes with static fields, procs
+# that are used above where they stand. (deep_values is about how deep a stack is.) Through C, which
+# has to compile each, it is every fourth, and with OMG_TEST_EVERY=1 all of them.
+section "Conformance: in a coroutine that stands still all the time"
+INSIDE_WAYS="run vm aot_c js"
+[ "$(omg_default_target)" != c ] || INSIDE_WAYS="run js"
+[ -n "$(omg_c_compiler)" ] || INSIDE_WAYS="run vm js"
+command -v node >/dev/null 2>&1 || INSIDE_WAYS="${INSIDE_WAYS% js}"
+inside_a_coroutine() {
+    local name way
+    CONF_DIR="$TMPDIR_TEST" name="$(basename "$1" .omg)"
+    ln -s "$REPO_ROOT/tests/conformance/modules" "$CONF_DIR/modules" 2>/dev/null
+    [ -e "$CONF_DIR/modules/util.omg" ] || cp -r tests/conformance/modules "$CONF_DIR/"
+    awk -v direct="$CONF_DIR/direct.omg" -v standing="$CONF_DIR/standing.omg" -f tests/conformance/inside.awk "$1"
+    conf_run run "$CONF_DIR/direct.omg"
+    if grep -q "^SyntaxError\|^UndefinedIdentError\|^ModuleImportError" "$CONF_DIR/err"; then return; fi
+    tr -d '\r' < "$CONF_DIR/out" > "$CONF_DIR/expected"
+    echo "exit code $CONF_RC" >> "$CONF_DIR/expected"
+    for way in $INSIDE_WAYS; do
+        if [ "$way" = aot_c ] && [ -z "${OMG_TEST_EVERY:-}" ] && [ $((${#name} % 4)) != 0 ]; then continue; fi
+        rm -f "$CONF_DIR/out"
+        CFLAGS=-O0 conf_run "$way" "$CONF_DIR/standing.omg"
+        echo "exit code $CONF_RC" >> "$CONF_DIR/out"
+        assert_eq "$name ($way)" "" "$(tr -d '\r' < "$CONF_DIR/out" | diff "$CONF_DIR/expected" - | head -n 5)$(
+            [ "$CONF_RC" -lt 2 ] || tail -n 3 "$CONF_DIR/err")"
+    done
+}
+INSIDE_BEFORE=$TEST_COUNT
+side_by_side inside_a_coroutine $(ls tests/conformance/*.omg tests/conformance/fail/*.omg | grep -v "/coroutine\|/deep_values")
+assert_eq "most programs could be tried that way" "yes" \
+    "$([ $((TEST_COUNT - INSIDE_BEFORE)) -gt $((95 * $(echo ${INSIDE_WAYS/aot_c/} | wc -w))) ] && echo yes)"
 
 # === Native-only behaviour ============================================
 section "Conformance: native stack limits"

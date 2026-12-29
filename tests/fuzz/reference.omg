@@ -164,6 +164,18 @@ proc kind_of(err) {
     return err[0:i]
 }
 
+# The error of `work()`, or "".
+proc error_of(work) {
+    try {
+        work()
+    } except err: CancelledError {
+        return err
+    } except err {
+        return err
+    }
+    return ""
+}
+
 # Raise `err`, a caught error, once more.
 proc reraise(err) {
     alloc k := kind_of(err)
@@ -262,18 +274,16 @@ proc test_type(frame, type, value) {
         return none
     }
     alloc classes := [c[1] == false ? eval(frame, c[0]) : of_file(c[0], c[1]) for c in all[1]]
-    if (all[0] >> type_of(value)) & 1 == 1 or (all[0] & 256 != 0 and is_byte_list(value)) or (all[0] & 512 != 0 and type_of(value) == 6 and (is_class(value) or has_name(value, "__call__"))) {
-        promise(value, type, rf_file)
-        return none
-    }
-    if type_of(value) == 6 {
-        for c in classes {
-            if is_instance(value, c) {
-                return none
-            }
-        }
-    }
-    type_error("not of the type")
+    if fits(all[0], classes, value) == false { type_error("not of the type") }
+    promise(value, type, rf_file)
+}
+
+proc fits(kinds, classes, value) {
+    if (kinds >> type_of(value)) & 1 == 1 or (kinds & 256 != 0 and is_byte_list(value)) { return true }
+    if type_of(value) != 6 { return false }
+    if kinds & 512 != 0 and (is_class(value) or has_name(value, "__call__")) { return true }
+    for c in classes { if is_instance(value, c) { return true } }
+    return false
 }
 
 # Its kinds, and its classes with the names of types opened: [node, path], where the
@@ -411,7 +421,7 @@ proc is_same_callable(a, b) {
     if type_of(a) != type_of(b) { return false }
     if type_of(a) == 7 { return a == b }
     if is_class(a) or is_class(b) { return is_class(a) and is_class(b) and same_object(a, b) }
-    return is_same(a, b)
+    return same(a, b)
 }
 
 proc signatures(type, file, depth) {
@@ -581,6 +591,9 @@ proc mark_names(node, above) {
         above[node[1]] := true
         above["proc " + node[1]] := true
         mark(node, {**above})
+        for field in node[3] + node[4] {
+            if length(field) > 3 { mark_names(field[2][1], above) }
+        }
         for field in node[4] {
             mark_names(field[1], above)
         }
@@ -859,8 +872,9 @@ proc methods_of(v) {
 }
 
 # Methods taken as values: [the value, object, method]. Two of them are
-# equal when the method is the same and the objects are equal.
+# equal when the method is the same and the objects are equal, for which no class is asked.
 alloc rf_bound := []
+alloc rf_no_class := false
 
 proc bind_method(obj, method) {
     proc bound(argv) {
@@ -880,13 +894,16 @@ proc lookup(d, name) {
         if is_object(d) and name == "__class__" {
             return d[CLASS_OF]
         }
+        if name == "__name__" and is_class(d) {
+            return d["__rf_class__"].name
+        }
     }
     return d[name]
 }
 
 proc has_name(d, name) {
     if type_of(name) != 4 {
-        needs_text(name)
+        name := "" + shown(name)
     } elif is_object(d) {
         return has_key(d, name) or name == "__class__" or (name != "init" and has_key(methods_of(d), name))
     }
@@ -898,6 +915,73 @@ proc keys_of(d) {
         give_up("looking inside a class")
     }
     return [k == CLASS_OF ? "__class__" : k for k in dict_keys(d)]
+}
+
+# --- Types of fields (ADR 75, step 2) ---------------------------------------
+#
+# A class has the types of its fields, {name: [[kinds, classes, type, file], ...]}: a
+# value has to fit what the class says and what each one above it says.
+#
+# A class that is further down in the same block is not there yet. For each block that
+# has got to a class: {names: the lists of classes that wait for one, top: is it a file}.
+alloc rf_ahead := []
+
+proc classes_ahead(statements, top) {
+    append(rf_ahead, {names: {s[1]: [] for s in statements if s[0] == "class"}, top: top})
+}
+
+proc class_is_there(name, cls) {
+    alloc ahead := rf_ahead[-1].names
+    for list in ahead[name] ?? [] { append(list, cls) }
+    if has_key(ahead, name) { dict_delete(ahead, name) }
+}
+
+proc types_of_fields(frame, name, fields, methods, inherited) {
+    alloc all := {**inherited}
+    alloc own := []
+    for f in fields {
+        if length(f) < 4 { continue }
+        alloc type := opened(f[2], rf_file, 0)
+        if type[0] & 511 == 511 { continue }
+        alloc classes := []
+        for [node, path] in type[1] {
+            alloc names := rf_ahead[-1].names
+            if node[0] == "id" and has_key(names, node[1]) and (path == false or path == rf_file and rf_ahead[-1].top) {
+                append(names[node[1]], classes)
+            } else {
+                append(classes, path == false ? eval(frame, node) : of_file(node, path))
+            }
+        }
+        append(own, [f[0], [type[0], classes, f[2], rf_file, name + "." + f[0] + " must be " + f[2][4]]])
+    }
+    for m in methods {
+        if m[0] == "init" { continue }
+        for one in all[m[0]] ?? [] {
+            if one[0] & 128 == 0 { type_error(one[4] + ", not a method") }
+        }
+    }
+    for [field, one] in own {
+        for c in one[1] { is_instance(none, c) }
+        all[field] := (all[field] ?? []) + [one]
+    }
+    return all
+}
+
+proc test_field(types, name, value) {
+    for one in types[name] ?? [] {
+        if fits(one[0], one[1], value) == false { type_error(one[4] + ", not that") }
+        promise(value, one[2], one[3])
+    }
+}
+
+proc types_of_objects(cls) { return cls["__rf_class__"].types }
+
+proc is_class_or_below(cls, above) {
+    loop is_class(cls) {
+        if same_object(cls, above) { return true }
+        cls := cls["__rf_class__"].parent
+    }
+    return false
 }
 
 proc make_class(frame, stmt) {
@@ -918,20 +1002,22 @@ proc make_class(frame, stmt) {
         for s in parent["__rf_class__"].field_steps {
             append(field_steps, s)
         }
-        for name in parent["__rf_class__"].static_procs {
-            cls[name] := parent[name]
-        }
     }
     alloc static_procs := []
     if parent != false {
-        for name in parent["__rf_class__"].static_procs {
+        for name, value in parent {
+            if name in ["__rf_class__", "__call__"] { continue }
             append(static_procs, name)
         }
     }
     # The class is known by its own name inside its methods.
-    alloc info := {methods: methods, field_steps: field_steps, parent: parent, static_procs: static_procs}
+    alloc info := {name: stmt[1], methods: methods, field_steps: field_steps, parent: parent, static_procs: static_procs, types: {}, static_types: {}}
     cls["__rf_class__"] := info
     declare(frame, stmt[1], cls)
+    class_is_there(stmt[1], cls)
+    info.types := types_of_fields(frame, stmt[1], stmt[3], stmt[5], parent == false ? {} : parent["__rf_class__"].types)
+    info.static_types := types_of_fields(frame, stmt[1], stmt[4], [], parent == false ? {} : parent["__rf_class__"].static_types)
+    for name in static_procs { set_key(cls, name, parent[name]) }
     alloc captured := {}
     if frame.top == false {
         captured := visible(frame, stmt)
@@ -949,7 +1035,7 @@ proc make_class(frame, stmt) {
         methods[m[0]] := method(m)
     }
     for m in stmt[6] {
-        cls[m[0]] := make_proc("", m[1], m[2], captured, length(m) > 4 ? m[4] : false, frame.types)
+        set_key(cls, m[0], make_proc("", m[1], m[2], captured, length(m) > 4 ? m[4] : false, frame.types))
         append(static_procs, m[0])
     }
     append(field_steps, [stmt[3], captured, [m[0] for m in stmt[5]], at_home()])
@@ -969,7 +1055,7 @@ proc make_class(frame, stmt) {
             alloc init_frame := new_frame(s[1], {}, {})
             init_frame.cells["self"] := [obj]
             for f in s[0] {
-                obj[f[0]] := eval(init_frame, f[1])
+                if f[1] != false { set_key(obj, f[0], eval(init_frame, f[1])) }
             }
         }
         go_home(from)
@@ -979,7 +1065,7 @@ proc make_class(frame, stmt) {
     cls["__call__"] := construct
     # Static fields come last: they may make objects of this class.
     for f in stmt[4] {
-        cls[f[0]] := eval(frame, f[1])
+        if f[1] != false { set_key(cls, f[0], eval(frame, f[1])) }
     }
     return cls
 }
@@ -1061,14 +1147,15 @@ proc equal_by_class(a, b) {
     if type_of(a) == 0 or type_of(b) == 0 {
         return none
     }
-    if is_object(a) and is_object(b) and (answers(a, "__eq__") or answers(a, "__cmp__")) and is_same(a, b) {
+    if is_object(a) and is_object(b) and (answers(a, "__eq__") or answers(a, "__cmp__")) and same(a, b) {
         return true
     }
     for pair in [[a, b], [b, a]] {
         if answers(pair[0], "__eq__") {
             return ask_for(1, pair[0], "__eq__", [pair[1]])
         }
-        if answers(pair[0], "__cmp__") {
+        # Is one of them of the class of the other, or of one below it?
+        if answers(pair[0], "__cmp__") and is_object(pair[1]) and (is_instance(a, b[CLASS_OF]) or is_instance(b, a[CLASS_OF])) {
             alloc r := compared(pair[0], pair[1])
             return type_of(r) != 0 and r[0] == r[1]
         }
@@ -1076,26 +1163,10 @@ proc equal_by_class(a, b) {
     return none
 }
 
-# Are these two the same object, and not only equal ones? What is written into one
-# is in the other then.
-proc is_same(a, b) {
-    for pair in [[a, b], [b, a]] {
-        alloc is_open := true
-        try { pair[0]["__rf_mark__"] := true } except _: FrozenWriteError { is_open := false }
-        if is_open {
-            alloc yes := has_key(pair[1], "__rf_mark__")
-            dict_delete(pair[0], "__rf_mark__")
-            return yes
-        }
-    }
-    if a == b {
-        give_up("two frozen objects that may be the same one")
-    }
-    return false
-}
+alloc rf_around := []      # the lists and dicts that a text is just being made of
 
 # What stands for v in a text: an object with `__str__` is what that gives, also
-# inside of lists and dicts.
+# inside of lists and dicts. Another one is `Name {field: ...}`, a class `<class Name>`.
 proc shown(v) {
     if says_text(v, 0) == false {
         needs_text(v)
@@ -1105,12 +1176,15 @@ proc shown(v) {
     if answers(v, "__str__") {
         return ask_for(4, v, "__str__", [])
     }
-    if is_object(v) or is_class(v) {
-        needs_text(v)
+    if is_class(v) { return "<class " + v["__rf_class__"].name + ">" }
+    alloc name := is_object(v) ? v[CLASS_OF]["__rf_class__"].name + " " : ""
+    for one in rf_around {
+        if same(one, v) { return name + (t == 5 ? "[...]" : "{...}") }
     }
     if rf_depth > 100 {
         give_up("the text of something very deep")
     }
+    append(rf_around, v)
     rf_depth += 1
     alloc parts := []
     if t == 5 {
@@ -1122,21 +1196,22 @@ proc shown(v) {
         }
     } else {
         for k in dict_keys(v) {
-            append(parts, k + ": " + shown(v[k]))
+            if k != CLASS_OF { append(parts, k + ": " + shown(v[k])) }
         }
     }
     rf_depth -= 1
+    list_pop(rf_around)
     alloc text := list_join(parts, ", ")
-    return t == 5 ? "[" + text + "]" : "{" + text + "}"
+    return name + (t == 5 ? "[" + text + "]" : "{" + text + "}")
 }
 
-# Is there an object with `__str__` in v?
+# Is there an object or a class in v?
 proc says_text(v, depth) {
-    if answers(v, "__str__") {
+    if is_object(v) or is_class(v) {
         return true
     }
     alloc t := type_of(v)
-    if depth > 40 or is_object(v) or is_class(v) {
+    if depth > 40 {
         return false
     }
     if t == 5 {
@@ -1226,7 +1301,7 @@ proc equal_inside(a, b, depth) {
         give_up("comparing something very deep")
     }
     step()
-    alloc by_class := equal_by_class(a, b)
+    alloc by_class := rf_no_class ? none : equal_by_class(a, b)
     if by_class != none {
         return by_class
     }
@@ -1240,7 +1315,12 @@ proc equal_inside(a, b, depth) {
         }
         alloc x := bound_as(a)
         alloc y := bound_as(b)
-        return x != false and y != false and x[2] == y[2] and equal_inside(x[1], y[1], depth + 1)
+        if x == false or y == false or x[2] != y[2] { return false }
+        alloc outer := rf_no_class
+        rf_no_class := true
+        alloc yes := equal_inside(x[1], y[1], depth + 1)
+        rf_no_class := outer
+        return yes
     }
     if t == 5 {
         if length(a) != length(b) {
@@ -1333,7 +1413,7 @@ proc index_of(base, i) {
         if type_of(i) == 4 {
             return lookup(base, i)
         }
-        needs_text(i)
+        i := "" + shown(i)
     }
     return base[i]
 }
@@ -1347,8 +1427,18 @@ proc or_absent(frame, node) {
     if node[0] != "index" and node[0] != "dot" { return eval(frame, node) }
     alloc base := eval(frame, node[1])
     alloc at := node[0] == "dot" ? node[2] : eval(frame, node[2])
+    if node[0] == "index" and answers(base, "__getitem__") {
+        # What its method does not find is not there.
+        try {
+            return ask(base, "__getitem__", [at])
+        } except err {
+            if rf_abort == "" and is_one_of(kind_of("" + err), ["KeyError", "IndexError"]) { return none }
+            reraise("" + err)
+        }
+    }
     if type_of(base) == 6 {
-        return has_name(base, at) ? index_of(base, at) : none
+        if type_of(at) != 4 { at := "" + shown(at) }
+        return has_name(base, at) ? lookup(base, at) : none
     }
     if node[0] == "dot" { type_error("no attributes") }
     if type_of(at) == 2 and type_of(base) in [4, 5, 8] and (at >= length(base) or at < 0 - length(base)) { return none }
@@ -1385,7 +1475,7 @@ proc contains(needle, hay) {
     alloc t := type_of(hay)
     if t == 6 {
         if type_of(needle) != 4 {
-            needs_text(needle)
+            needle := "" + shown(needle)
         }
         return has_name(hay, "" + needle)
     }
@@ -1656,6 +1746,29 @@ proc printed(text) {
     rf_line := text
 }
 
+# Coroutines stand on those of the toolchain that built this: the others are compared with
+# it, and machine code with what the rest of the program says.
+alloc COROUTINES := ["co_make", "co_run", "co_fail", "co_value", "co_rest"]
+
+proc coroutine_step(name, argv) {
+    if name == "co_make" {
+        alloc work := argv[0]
+        if type_of(work) != 7 { type_error("no proc") }
+        return co_make(proc() { return call_value(work, []) })
+    }
+    if name == "co_value" { return co_value(argv[0]) }
+    # Each has its own calls and its own file.
+    alloc depth := rf_depth
+    alloc from := at_home()
+    alloc got := none
+    alloc failed := error_of(proc() { got := call_builtin(name, argv) })
+    if rf_abort != "" { raise("gave up: " + rf_abort) }
+    rf_depth := depth
+    go_home(from)
+    if failed != "" { reraise(failed) }
+    return got
+}
+
 proc call_builtin_checked(name, argv) {
     alloc count := length(argv)
     if name == "print" and count == 1 {
@@ -1669,16 +1782,29 @@ proc call_builtin_checked(name, argv) {
     if name == "has_key" and count == 2 {
         return has_name(argv[0], argv[1])
     }
+    if name in COROUTINES and count > 0 { return coroutine_step(name, argv) }
     if name == "length" and count == 1 and answers(argv[0], "__len__") {
-        return ask_for(2, argv[0], "__len__", [])
+        alloc n := ask_for(2, argv[0], "__len__", [])
+        if n < 0 { value_error("__len__ gave less than nothing") }
+        return n
+    }
+    if name == "pow" and count == 2 { return binary_op("pow", argv[0], argv[1]) }
+    if name == "same" and count == 2 and type_of(argv[0]) == 7 {
+        alloc x := bound_as(argv[0])
+        alloc y := bound_as(argv[1])
+        if x != false and y != false { return x[2] == y[2] and same(x[1], y[1]) }
     }
     if name == "dict_delete" and count == 2 and type_of(argv[1]) != 4 {
-        needs_text(argv[1])
+        argv[1] := "" + shown(argv[1])
+    }
+    if name == "dict_delete" and count == 2 and argv[1] == "__class__" and is_object(argv[0]) {
+        if length(types_of_objects(argv[0][CLASS_OF])) > 0 { type_error("the object has to keep its class") }
+        return call_builtin(name, [argv[0], CLASS_OF])
     }
     if name == "dict_keys" and count == 1 and is_object(argv[0]) {
         return keys_of(argv[0])
     }
-    if count > 0 and is_class(argv[0]) {
+    if count > 0 and is_class(argv[0]) and name != "type_of" {
         give_up("looking inside a class")
     }
     return check_size(call_builtin(name, argv))
@@ -1743,14 +1869,11 @@ proc eval_comprehension(frame, var1, var2, iter, cond, types, add) {
         }
         append(frame.comps, vars)
         append(frame.comp_types, types)
-        alloc failed := ""
-        try {
+        alloc failed := error_of(proc() {
             if cond == false or truthy(eval(frame, cond)) {
                 add()
             }
-        } except err {
-            failed := err
-        }
+        })
         list_pop(frame.comps)
         list_pop(frame.comp_types)
         if failed != "" {
@@ -1950,10 +2073,10 @@ proc eval_node(frame, node) {
                     give_up("looking inside a class")
                 }
                 for k, v in more {
-                    d[k] := v
+                    set_key(d, k == CLASS_OF ? "__class__" : k, v)
                 }
             } else {
-                d[pair[0]] := eval(frame, pair[1])
+                set_key(d, pair[0], eval(frame, pair[1]))
             }
         }
         return d
@@ -1972,9 +2095,9 @@ proc eval_node(frame, node) {
             alloc k := eval(frame, node[1])
             alloc v := eval(frame, node[2])
             if type_of(k) != 4 {
-                needs_text(k)
+                k := "" + shown(k)
             }
-            d[k] := v
+            set_key(d, k, v)
         }
         eval_comprehension(frame, node[3], node[4], node[5], node[6], length(node) > 8 ? node[8] : false, add_pair)
         return d
@@ -2134,16 +2257,20 @@ proc to_places(size, digits) {
 proc exec_block(frame, block) {
     alloc waiting := []
     alloc done := false
+    alloc blocks := length(rf_ahead)
     for stmt in block[1] {
         if stmt[0] == "defer" {
             append(waiting, stmt[1])
             continue
         }
-        done := waiting == [] ? exec(frame, stmt) : attempt(frame, ["block", [stmt], 0])
+        if stmt[0] == "class" and length(rf_ahead) == blocks { classes_ahead(block[1], false) }
+        proc go_on() { return exec(frame, stmt) }
+        done := waiting == [] ? exec(frame, stmt) : attempt_this(frame, go_on)
         if done != false {
             break
         }
     }
+    list_truncate(rf_ahead, blocks)
     loop waiting != [] {
         alloc last := attempt(frame, list_pop(waiting))
         if last != false {
@@ -2176,7 +2303,7 @@ proc set_index(base, i, value) {
     }
     if type_of(base) == 6 {
         if type_of(i) != 4 {
-            needs_text(i)
+            i := "" + shown(i)
         }
         set_key(base, i, value)
         return false
@@ -2186,11 +2313,22 @@ proc set_index(base, i, value) {
 
 # d[name] := value. An object given another class changes its methods.
 proc set_key(d, name, value) {
-    if name == "__class__" and is_object(d) {
+    if name == "__class__" and (is_object(d) or is_class(value)) and not is_class(d) {
+        if is_object(d) and length(types_of_objects(d[CLASS_OF])) > 0 and not is_class_or_below(value, d[CLASS_OF]) {
+            type_error("the object has to keep its class")
+        }
         if is_class(value) == false {
             give_up("an object whose class is something else")
         }
+        # A frozen one takes none, and says so first.
+        if has_key(d, CLASS_OF) { d[CLASS_OF] := d[CLASS_OF] }
+        for k, v in d { if k != CLASS_OF { test_field(types_of_objects(value), k, v) } }
         name := CLASS_OF
+    } elif is_object(d) {
+        if has_key(types_of_objects(d[CLASS_OF]), name) { test_field(types_of_objects(d[CLASS_OF]), name, value) }
+    } elif is_class(d) {
+        if name in ["__types__", "__static_types__"] { give_up("the types of a class") }
+        test_field(d["__rf_class__"].static_types, name, value)
     }
     d[name] := value
 }
@@ -2212,16 +2350,17 @@ proc attempt_this(frame, work) {
     alloc done := false
     alloc depth := length(frame.comps)
     alloc call_depth := rf_depth
+    alloc blocks := length(rf_ahead)
     alloc from := at_home()
-    try {
-        done := work()
-    } except err {
+    alloc failed := error_of(proc() { done := work() })
+    if failed != "" {
         if rf_abort != "" {
-            raise(err)
+            raise(failed)
         }
-        done := ["error", err]
+        done := ["error", failed]
     }
     list_truncate(frame.comps, depth)
+    list_truncate(rf_ahead, blocks)
     rf_depth := call_depth
     go_home(from)
     return done
@@ -2375,7 +2514,9 @@ proc exec_statement(frame, stmt) {
     if kind == "try" {
         alloc done := attempt(frame, stmt[1])
         if done != false and done[0] == "error" {
-            alloc handler := stmt[3] == false ? false : [stmt[2], [], stmt[3]]
+            # One without kinds lets a CancelledError pass.
+            alloc plain := stmt[3] != false and is_one_of(kind_of(done[1]), ["CancelledError"]) == false
+            alloc handler := plain ? [stmt[2], [], stmt[3]] : false
             for arm in arms_of(stmt) {
                 if is_one_of(kind_of(done[1]), arm[1]) {
                     handler := arm
@@ -2520,6 +2661,8 @@ proc run_file(statements) {
     # As in exec_block, but what is declared here is seen by other files.
     alloc waiting := []
     alloc done := false
+    alloc blocks := length(rf_ahead)
+    classes_ahead(statements, true)
     for stmt in statements {
         if stmt[0] == "defer" {
             append(waiting, stmt[1])
@@ -2541,6 +2684,7 @@ proc run_file(statements) {
             break
         }
     }
+    list_truncate(rf_ahead, blocks)
     loop waiting != [] {
         alloc last := attempt(frame, list_pop(waiting))
         if last != false {
@@ -2716,13 +2860,9 @@ proc run_with(globals, program, sources, step_limit) {
     rf_step_limit := step_limit
     rf_abort := ""
     rf_depth := 0
+    rf_ahead := []
     mark_imports(program, {})
-    alloc failed := ""
-    try {
-        run_file(program)
-    } except err {
-        failed := err
-    }
+    alloc failed := error_of(proc() { run_file(program) })
     return {out: rf_out, rest: rf_line, error: failed, abort: rf_abort, steps: rf_steps, alarms: rf_alarms, caught: rf_caught}
 }
 

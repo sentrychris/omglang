@@ -364,7 +364,22 @@ alloc [width: Int, height: Int] := [80, 24]
 
 `type` stands at the top level of a file, and other files write `shapes.Json` for one of a file
 that they import as `shapes`. As the lines above show, the names of a `for` and those that take a
-list apart can have types too.
+list apart can have types too. So can the fields of a class:
+
+```omg
+class Account {
+    alloc owner: String                 # no value to begin with
+    alloc cents: Int := 0
+    proc init(owner) { self.owner := owner }
+    proc pay(amount: Int) { self.cents += amount }
+}
+alloc account := Account("Ada")
+account.pay(500)
+emit account.cents                      # 500
+```
+
+Such a field holds what it says for as long as the object is there. Each store is tested, in the methods and
+from outside, so `account.cents := "all of it"` is a TypeError that says `Account.cents must be Int, not String`.
 
 Types are never needed, but what is written holds. This raises a
 TypeError that names the parameter, at the call and not three calls later:
@@ -382,7 +397,7 @@ items included. It also knows what operators and builtins take, so it
 finds `length(5)` in a program that has no types at all.
 
 Two decision records say why it is this way: [the first types](adr/0013-optional-types.md) and
-[types for whole programs](adr/0075-types-for-whole-programs.md), of which the first step is built.
+[types for whole programs](adr/0075-types-for-whole-programs.md), of which the first two steps are built.
 
 ## Classes & inheritance
 
@@ -464,6 +479,68 @@ Key properties:
   them, return them from procs, pass them to `|>`, or extend a dynamic
   base expression). Any class defining `proc __call__(...)` produces
   directly callable instances.
+
+### Operators for your own classes
+
+A class can say what `+`, `==`, `<`, `a[k]`, `for` and so on do with its
+objects, with methods that have the names of Python's:
+
+```omg
+class Money {
+    proc init(cents) { self.cents := cents }
+    proc __add__(other) { return Money(self.cents + other.cents) }
+    proc __mul__(times) { return Money(self.cents * times) }
+    proc __rmul__(times) { return self * times }       # for 3 * money
+    proc __cmp__(other) { return self.cents - other.cents }
+    proc __str__() { return f"{self.cents / 100:.2} EUR" }
+}
+
+alloc lunch := Money(1250)
+emit 2 * lunch + Money(99)             # 25.99 EUR
+emit f"{lunch} each, {[lunch, lunch]}" # 12.50 EUR each, [12.50 EUR, 12.50 EUR]
+emit lunch > Money(1000)               # true
+emit lunch == Money(1250)              # true
+```
+
+| Methods | For |
+| ------- | --- |
+| `__add__(other)` `__sub__` `__mul__` `__truediv__` `__floordiv__` `__mod__` `__pow__` | `+` `-` `*` `/` `//` `%` `**` (and `pow`) |
+| `__and__(other)` `__or__` `__xor__` `__lshift__` `__rshift__` | `&` `\|` `^` `<<` `>>` |
+| `__radd__(other)`, and an `r` in front of each of the others | the same when only the object on the right has a method; `other` is what stands on the left |
+| `__neg__()` `__invert__()` | `-a` `~a` |
+| `__eq__(other)`: a Bool | `==` `!=`, `match`, `x in list`, and objects in lists and dicts that are compared |
+| `__cmp__(other)`: a number below, at or above 0, or `none` | `<` `<=` `>` `>=`; without an `__eq__` also `==` for two objects of related classes |
+| `__str__()`: a String | `emit`, f-strings, `+` with a String, `raise`, keys of dicts, and objects in lists and dicts that become a text |
+| `__len__()`: an Int | `length(a)` |
+| `__getitem__(key)` `__setitem__(key, value)` | `a[key]` and `a[key] := value` |
+| `__contains__(x)`: a Bool | `x in a` |
+| `__iter__()`: something that `for` goes through | `for`, comprehensions, `[*a]`, and `x in a` if there is no `__contains__` |
+
+The object on the left is asked first, then the one on the right. With a
+String on either side `+` always makes a text. `a == none` asks nobody: no
+object is `none`. A method whose name begins and ends with `__` and that is
+not in this table (nor `__call__`) is an error, so that a slip is found at once.
+
+`__iter__` gives a list, a dict or a text to go through, or another object that
+has an `__iter__`:
+
+```omg
+class Deck {
+    proc init() { self.cards := ["ace", "king", "queen"] }
+    proc __iter__() { return self.cards }
+    proc __len__() { return length(self.cards) }
+    proc __getitem__(i) { return self.cards[i] }
+}
+alloc deck := Deck()
+for card in deck { emit card }         # ace, king, queen
+emit [length(deck), deck[-1], "king" in deck]      # [3, queen, true]
+```
+
+The [decision record](adr/0080-operators-for-classes.md) says why it is this way,
+and what a class cannot change.
+
+Without a `__str__` an object is shown with its fields, `Money {cents: 1250}`,
+and a class as `<class Money>`.
 
 See [`examples/oop_shapes.omg`](../examples/oop_shapes.omg) for a full
 runnable walkthrough.
@@ -677,7 +754,8 @@ moving the rest one level in.
 
 The error kinds you'll see: `RuntimeError`, `TypeError`, `ValueError`,
 `IndexError`, `KeyError`, `ZeroDivisionError`, `AssertionError`,
-`UndefinedIdentError`, `ModuleImportError`, `FrozenWriteError`, and those
+`UndefinedIdentError`, `ModuleImportError`, `FrozenWriteError`, those of the
+system (`FileError`, `NetError`, `ProcessError`, `SystemError`), and those
 that programs make themselves.
 
 An `except` can say which kinds it is for. The first one that fits runs, one
@@ -706,6 +784,44 @@ try {
 A kind can have parts, with a dot between them: `raise("ConfigError.Missing", text)`.
 Then `except err: ConfigError` takes it together with every other `ConfigError`, and
 `except err: ConfigError.Missing` that one alone.
+
+What the system refuses has such a kind. The first name says what it was about, the
+second what a program could do about it, in the same words on Linux, Windows and
+macOS:
+
+```omg
+proc notes(path) {
+    try {
+        return read_file(path)
+    } except _: FileError.NotFound {
+        return ""                       # the first time: there are none yet
+    }                                   # everything else goes on to whoever called
+}
+
+try {
+    alloc c := tcp_connect("127.0.0.1", 9, 2000)
+} except err: NetError.Refused | NetError.Timeout {
+    emit "nobody is there: try later"
+} except err: NetError {
+    emit "no way to get there: " + err
+}
+```
+
+| | |
+| - | - |
+| `FileError` | files, folders and disks: `.NotFound`, `.Exists`, `.Denied`, `.WrongKind`, `.NotEmpty`, `.Full`, `.Busy`, `.OtherDisk`, `.Limit`, `.Damaged` |
+| `NetError` | connections and names of computers: `.NotFound`, `.Refused`, `.Timeout`, `.Closed`, `.Unreachable`, `.Busy`, `.Denied` |
+| `ProcessError` | other programs: `.NotFound`, `.Denied`, `.WrongKind`, `.Limit` |
+| `SystemError` | the clock, terminals, windows, sound, foreign libraries |
+
+Each of them can also be `.Unsupported`: this system does not have it. What
+[each part means](agents/language.md#errors-of-the-system) is in the reference. A
+wrong argument, such as a file handle that is closed, stays a `ValueError`.
+
+One kind is not for an `except` without kinds: `CancelledError`, which tells
+work to end that others no longer wait for. It goes on through all blocks that do
+not name it, and `finally` runs on its way. Raise other kinds for errors of
+your own.
 
 **Uncaught** errors print a Python-style traceback to stderr — file,
 line, its text, and the chain of `proc` calls that led to the failure — before
@@ -863,7 +979,7 @@ The options of `process_start`, all of them optional:
 | `foreground` | `true` puts it in a group of its own and gives that the terminal: Ctrl-C and Ctrl-Z reach this program and not yours; see [Signals and job control](#signals-and-job-control) |
 | `session` | `true` puts it in a session of its own without a terminal, as a service: Ctrl-C does not reach it, and it cannot open `/dev/tty`. Not on Windows |
 | `ignore` | a list of signals that it does not hear, such as `["HUP"]`. Not on Windows |
-| `pty` | `true` or `[rows, columns]` gives it a terminal of its own instead of streams; see below. Not on Windows |
+| `pty` | `true` or `[rows, columns]` gives it a terminal of its own instead of streams; see below |
 | `user` | `{uid: 1000, gid: 1000, groups: [29, 44]}`: who it runs as. Only root may; see below. Not on Windows |
 | `fds` | a dict of more descriptors for it: numbers from 3 on, written as strings, and the handles it gets under them; `none` closes one that it would inherit. Not on Windows |
 
@@ -890,8 +1006,8 @@ end it at once.
 `process_kill(pid, force)` does the same to any process, by the number
 that `getpid()` and `pid` give, and `process_kill(-pid, force)` to every
 process of the group that began with that one (see `group`; not on
-Windows). It returns `false` when there is no such process, and raises a
-`ValueError` when the process belongs to somebody else.
+Windows). It returns `false` when there is no such process, and raises
+`ProcessError.Denied` when the process belongs to somebody else.
 
 With `pty` the program has a terminal of its own, as in a terminal
 window: 24 rows of 80 columns, or the size you name. The result then has
@@ -903,6 +1019,9 @@ is `xterm-256color` unless `env` says otherwise. `pty_spawn(argv)` is the
 short form, and gives only that end. `tcp_poll` waits for it together with
 connections and pipes, and `tcp_read` (an empty list once it is over),
 `tcp_write` and `tcp_close` take it too.
+
+On Windows it needs Windows 10 1809 or later, and what you read is what Windows makes of
+the program's output: the same screen, not always the same bytes.
 
 Two things are different on macOS. A program does not end while something
 it wrote to its terminal is still unread, so read until `false` before
@@ -984,7 +1103,7 @@ emit bytes_to_string(tcp_read(ours, 65536))    # 15 letters
 ```
 
 Everything it needs has to be open or read before. A system that cannot
-do it (Windows) raises a ValueError. Do not go on without it then, or say
+do it (Windows) raises `ProcessError.Unsupported`. Do not go on without it then, or say
 so to whoever uses the program.
 
 ### The settings of a terminal
@@ -1014,12 +1133,12 @@ A terminal is 0, 1 or 2 for the one behind standard input, output or
 errors, the `pty` of a program that was started, or a path such as
 `"/dev/tty"` or `"/dev/ttyS0"`. `terminal_size` takes the same, and so
 does `pty_resize(terminal, rows, columns)`, which gives it another size.
-The result is `none` for what is no terminal, and changing that is a
-`ValueError`.
+The result is `none` for what is no terminal, and changing that is
+`SystemError.WrongKind`.
 
 What is changed is changed for every program that uses the terminal, and
 stays when yours ends. (`stdin_set_raw` is undone then.) Windows has
-nothing like it: there `terminal_settings` is a `ValueError`.
+nothing like it: there `terminal_settings` raises `SystemError.Unsupported`.
 
 ### Signals and job control
 
@@ -1196,8 +1315,9 @@ Most programs only care that `args[1..]` are their user-supplied arguments;
 import "std/files" as files
 import "std/str" as str
 
-files.save("data.txt", "first\nsecond\n")
-emit str.split_lines(read_file("data.txt"))      # [first, second]
+alloc data := files.temp_dir() + "/data.txt"
+files.save(data, "first\nsecond\n")
+emit str.split_lines(read_file(data))            # [first, second]
 ```
 
 ### Sort

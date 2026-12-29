@@ -1,0 +1,666 @@
+;;;omg
+
+# tools/debugger/session.omg
+#
+# The engine for machine code (engine.omg says what an engine is): a program that
+# `omg --build --steps` has made for Linux on x86-64, held with ptrace.
+#
+#     alloc s := session.Session(program, tracer)
+#
+# How a step is made: the program is never made to go one instruction at a
+# time, which would take a hundred thousand times as long. It runs, and stops
+# where the next statement can begin: for that a breakpoint is put at every
+# statement of the proc that it is in, and instead of the address it goes back
+# to when the proc ends there is one, on the stack, where no program can be
+# (TRAP). When the proc calls itself, those of the inner call are not meant:
+# then the breakpoints go away until that call has come back.
+
+import "engine.omg" as engine
+import "machine.omg" as machine
+import "tables.omg" as tables
+import "values.omg" as values
+import "express.omg" as express
+
+# The last page that an address of 47 bits can name. Linux never has memory there, OMG OS
+# neither, and no program has this number by chance: it is looked for on the stack.
+# raw/trace.omg has the same.
+alloc TRAP := 0x7FFFFFFFF010
+alloc INT3 := 0xCC
+alloc MOST_ARGUMENTS := 256               # that a call is thought to have
+
+alloc SIGINT := 2
+alloc SIGTRAP := 5
+alloc SIGKILL := 9
+alloc SIGSEGV := 11
+alloc SIGSTOP := 19
+# Ends the program if it has not said what it wants to do then: worth a look before.
+alloc FATAL := freeze({"4": 1, "6": 1, "7": 1, "8": 1, "11": 1, "31": 1})
+
+# What `over`, `into` and `out` have begun.
+class Step {
+    proc init(kind, frame) {
+        self.kind := kind
+        self.routine := frame.routine
+        self.cfa := frame.cfa
+        self.base := frame.base
+        self.landing := 0                # where an error is caught that is on its way
+        self.held := false               # is it, so that nothing may be on the stack?
+        self.inner := none               # a call of the same proc in it: [place of the way back, cfa]
+    }
+}
+
+class Session extends engine.Engine {
+    # `helper` is how this program is started, `folder` one of its own; both for `command`.
+    proc init(program, tracer, folder := "", helper := none) {
+        super.init(program, tables.Tables(program))
+        self.tracer := tracer
+        self.folder := folder
+        self.helper := helper
+        self.listener := none
+        self.machine := none
+        self.base := 0                   # what has to be added to addresses in the file
+        self.foreign := false            # has it become another program?
+        self.planted := {}               # address -> the byte that belongs there
+        self.traps := []                 # [place on the stack, the address that belongs there, is it of the inner call?]
+        self.step := none
+        self.pausing := false
+        self.signal := 0                 # to hand on when it goes on
+        self.children := {}              # pid -> 1 fork, 2 vfork
+        self.early := {}                 # those that stopped before anybody said what they are
+        self.kept_frames := none
+        self.registers := none
+        self.hook := has_key(self.tables.symbols, "rt_throw_whole") ? self.tables.symbols["rt_throw_whole"] : 0
+    }
+
+    # --- the beginning and the end ---
+
+    # In a terminal of an editor the helper becomes the tracer (`hold` in debug.omg), which
+    # comes to us through this socket.
+    proc command(argv: List): List {
+        alloc place := self.folder + "/hold"
+        self.listener := tcp_listen("unix:" + place, 0)
+        return [*self.helper, "--hold", place, self.tracer, *argv]
+    }
+
+    # Starts the program; it stands before the first instruction. `how`: see machine.omg.
+    proc start(how: Dict) {
+        if has_key(how, "taken") {
+            try {
+                if length(tcp_poll([self.listener], [], 20000)[0]) == 0 { raise("ValueError", f"{self.program} was not started") }
+                how := {link: tcp_accept(self.listener)}
+            } finally { tcp_close(self.listener) }
+        }
+        self.machine := machine.Machine(self.tracer, how)
+        alloc news := self.machine.next(20000)
+        if news == none or news[0] == 0 {
+            self.close()
+            if news == none or news[1] >= 0 { raise("ValueError", f"{self.program} cannot be started") }
+            raise("ValueError", news[1] == -3 ? "there is no such process" : (news[1] == -1 ? "the system does not let this user look into it. On Linux root may, and others when 0 is in /proc/sys/kernel/yama/ptrace_scope. With --vm the interpreter runs the program, which needs no leave" : f"{self.program} cannot be held: error {0 - news[1]} of the system"))
+        }
+        alloc what := machine.What(news[1])
+        if not what.stopped {
+            self.close()
+            raise("ValueError", f"{self.program} cannot be started")
+        }
+        self.pid := news[0]
+        for name in ["stdin", "stdout", "stderr", "pty"] { self[name] := self.machine[name] }
+        self.base := machine.moved_by(self.pid, self.tables.entry)
+        self.has_stopped()
+    }
+
+    proc close() {
+        if self.machine != none { self.machine.close() }
+        self.machine := none
+        self.running := false
+        self.ended := true
+    }
+
+    # Ends the program.
+    proc kill() {
+        if self.machine == none or self.ended { return none }
+        self.machine.signal(self.pid, SIGKILL)
+        if not self.running { self.machine.go_on(self.pid, 0) }
+        self.running := true
+    }
+
+    # Leaves it to itself.
+    proc let_go() {
+        if self.machine == none or self.ended or self.running { return none }
+        for at, byte in self.planted { self.machine.write(self.pid, int(at), [byte]) }
+        self.planted := {}
+        self.machine.let_go(self.pid)
+        self.close()
+    }
+
+    # --- going on ---
+
+    proc go() { self.move(none) }
+    proc over(frame) { self.move(Step("over", frame)) }
+    proc into(frame) { self.move(Step("into", frame)) }
+    proc out(frame) { self.move(Step("out", frame)) }
+    proc move(step) {
+        self.step := step
+        self.run()
+    }
+
+    # Stops it wherever it is. The event comes later; it is another one than "pause" when the
+    # program stops by itself just then.
+    proc pause() {
+        if not self.running or self.pausing { return none }
+        self.pausing := true
+        self.machine.signal(self.pid, SIGSTOP)
+    }
+
+    # Does `change()`, which has to do with breakpoints, also while the program runs: then it
+    # is held for a moment. Returns the events that came meanwhile.
+    proc meanwhile(change: Proc): List {
+        alloc out := []
+        if self.ended or not self.running or self.pausing {
+            change()
+            return out
+        }
+        alloc step := self.step
+        self.pause()
+        loop true {
+            alloc e := self.wait(-1)
+            if e == none { return out }
+            if e.what == "log" {
+                append(out, e)
+                continue
+            }
+            if e.what == "stopped" and e.why == "pause" {
+                change()
+                self.step := step
+                self.run()
+                return out
+            }
+            if e.what == "stopped" { change() }
+            append(out, e)
+            return out
+        }
+    }
+
+    # Where there has to be a breakpoint now.
+    proc wanted(): Dict {
+        alloc out := {}
+        if self.foreign { return out }
+        alloc base := self.base
+        for b in self.breaks { if b.on { for at in b.at { out[at + base] := true } } }
+        alloc step := self.step
+        if self.hook != 0 and (self.errors != "none" or step != none) { out[self.hook + base] := true }
+        if step == none { return out }
+        if step.landing != 0 { out[step.landing] := true }
+        if step.held or step.inner != none { return out }
+        if step.kind != "out" { for at in self.rows_for(step.routine) { out[at + base] := true } }
+        if step.kind == "into" { for at in self.entries() { out[at + base] := true } }
+        return out
+    }
+
+    proc run() {
+        alloc m := self.machine
+        if self.step != none and self.hook != 0 and self.registers[machine.RIP] == self.hook + self.base { self.step_meets_error() }
+        alloc wanted := self.wanted()
+        # Everything on the way at once; the answers say what was there before.
+        alloc fresh := [at for at in numbers(wanted) if not has_key(self.planted, at)]
+        alloc old := [at for at in numbers(self.planted) if not has_key(wanted, at)]
+        m.forget()
+        for at in fresh { m.send(machine.READ, self.pid, at, 1, NOTHING) }
+        for i, answer in m.all_answers() { self.planted[fresh[i]] := length(answer[1]) == 1 ? answer[1][0] : 0x90 }
+        for at in fresh { m.send(machine.WRITE, self.pid, at, 0, BREAK) }
+        for at in old {
+            m.send(machine.WRITE, self.pid, at, 0, to_bytes([self.planted[at]]))
+            dict_delete(self.planted, at)
+        }
+        if length(fresh) + length(old) > 0 { m.all_answers() }
+        alloc here := self.registers[machine.RIP]
+        alloc signal := self.signal
+        self.signal := 0
+        self.running := true
+        self.kept_frames := none
+        self.registers := none
+        self.error := ""
+        if has_key(self.planted, here) {
+            alloc status := m.go_past(self.pid, here, self.planted[here])
+            if status != 0 {
+                # Something else came of that one instruction.
+                m.news := [[self.pid, status, 0], *m.news]
+                return none
+            }
+        }
+        self.set_traps()
+        m.go_on(self.pid, signal)
+    }
+
+    # Instead of the way back out of the proc of a step.
+    proc set_traps() {
+        alloc step := self.step
+        self.traps := []
+        if step == none or step.held { return none }
+        if step.inner != none { self.trap(step.inner - 8, true) }
+        self.trap(step.cfa - 8, false)
+    }
+    proc trap(place: Int, inner: Bool) {
+        alloc back := self.machine.word(self.pid, place)
+        if back == 0 or back == TRAP { return none }
+        self.machine.write(self.pid, place, address_bytes(TRAP))
+        append(self.traps, [place, back, inner])
+    }
+    # The stack as it should be.
+    proc lift_traps() {
+        if length(self.traps) == 0 { return none }
+        alloc moved := self.lift_from(self.pid, self.registers[machine.RSP])
+        alloc step := self.step
+        if moved != 0 and step != none {
+            # The step is about the frame of the other proc now.
+            if self.traps[0][2] { step.inner += moved } else {
+                step.cfa += moved
+                step.base += moved
+            }
+        }
+        self.traps := []
+    }
+    # A proc that ends with a call (`return f(x)`) leaves its frame to the other one. With
+    # more or fewer arguments the way back is in another place then: so the traps are looked
+    # for around where they were put. Only the innermost can have moved, and not past the
+    # next one, because the proc of that one waits. Returns how far. When there are several,
+    # the lower ones are where it was before.
+    proc lift_from(pid: Int, sp: Int): Int {
+        alloc m := self.machine
+        alloc moved := 0
+        for i, [place, back, _] in self.traps {
+            alloc from := i > 0 ? place : machine.greatest(sp & -8, place - 16 * MOST_ARGUMENTS)
+            alloc to := i > 0 ? place + 8 : place + 16 * MOST_ARGUMENTS
+            if i == 0 and length(self.traps) > 1 { to := machine.least(to, self.traps[1][0]) }
+            alloc b := m.read(pid, from, to - from)
+            for k in 0..length(b) // 8 {
+                if machine.get64(b, 8 * k) != TRAP { continue }
+                m.write(pid, from + 8 * k, address_bytes(back))
+                if i == 0 { moved := from + 8 * k - place }
+            }
+        }
+        return moved
+    }
+
+    # --- what happens ---
+
+    proc handles(): List { return [self.machine.link] }
+    proc patience(): Int { return self.later != none or length(self.machine.news) > 0 ? 0 : -1 }
+
+    # The next event, or none when nothing has happened for `ms`. Negative waits for ever.
+    proc wait(ms: Int) {
+        alloc until := clock_ms() + ms
+        if self.later != none {
+            alloc e := self.later
+            self.later := none
+            self.running := false
+            # Our signal is still to come.
+            if self.pausing { self.swallow := true }
+            self.pausing := false
+            return e
+        }
+        loop not self.ended {
+            alloc left := ms < 0 ? -1 : until - clock_ms()
+            alloc news := self.machine.next(left < 0 and ms >= 0 ? 0 : left)
+            if news == none { return none }
+            alloc e := self.look(news)
+            if e != none { return e }
+        }
+        return none
+    }
+
+    proc end(code: Int): engine.Event {
+        self.close()
+        alloc e := engine.Event("ended")
+        e.code := code
+        return e
+    }
+
+    # One piece of news from the machine. Returns an Event, or none: then it runs on.
+    proc look(news: List) {
+        alloc [pid, status, more] := news
+        if pid == 0 { return self.end(-1) }
+        alloc what := machine.What(status)
+        if pid != self.pid { return self.child(pid, what) }
+        if what.ended { return self.end(what.code) }
+        if what.killed { return self.end(128 + what.signal) }
+        self.has_stopped()
+        if what.event == 1 or what.event == 2 {
+            self.children["" + more] := what.event
+            if has_key(self.early, "" + more) {
+                dict_delete(self.early, "" + more)
+                self.free(more)
+            }
+            return self.again(0)
+        }
+        if what.event == 4 {
+            self.foreign := true
+            self.planted := {}
+            self.traps := []
+            self.step := none
+            self.run()
+            return engine.Event("changed")
+        }
+        alloc rip := self.registers[machine.RIP]
+        if what.signal == SIGTRAP and has_key(self.planted, rip - 1) {
+            self.registers[machine.RIP] := rip - 1
+            self.machine.set_registers(self.pid, self.registers)
+            return self.at_break(rip - 1)
+        }
+        if rip == TRAP and length(self.traps) > 0 {
+            alloc e := self.came_back()
+            # Another signal can be there before the fault is.
+            if what.signal != SIGSEGV {
+                if e == none { self.machine.signal(self.pid, what.signal) } elif what.signal != SIGSTOP { self.signal := what.signal }
+            }
+            return e
+        }
+        self.lift_traps()
+        if self.pausing and (what.signal == SIGSTOP or what.signal == SIGINT) {
+            self.pausing := false
+            if what.signal == SIGINT { self.swallow := true }
+            return self.stopped("pause", "")
+        }
+        if what.signal == SIGSTOP and self.swallow {
+            self.swallow := false
+            return self.again(0)
+        }
+        if what.signal == SIGINT { return self.stopped("pause", "") }
+        if what.signal == SIGTRAP { return self.again(0) }
+        self.signal := what.signal
+        if has_key(FATAL, "" + what.signal) and not self.foreign { return self.stopped("signal", machine.signal_name(what.signal)) }
+        return self.again(what.signal)
+    }
+    alloc swallow := false               # a SIGSTOP of ours is still to come
+
+    proc has_stopped() {
+        self.running := false
+        self.kept_frames := none
+        self.machine.forget()
+        self.registers := self.machine.registers(self.pid) ?? list_of_zeros(27)
+        self.reading := values.Memory(self.machine, self.pid)
+    }
+    proc again(signal: Int) {
+        self.lift_traps()
+        self.signal := signal
+        self.run()
+        return none
+    }
+    proc stopped(why: String, text: String): engine.Event {
+        self.lift_traps()
+        self.step := none
+        # It has stopped by itself first. Our signal is still to come.
+        if self.pausing { self.swallow := true }
+        self.pausing := false
+        alloc e := engine.Event("stopped")
+        e.why := why
+        e.text := text
+        return e
+    }
+
+    # A program that this one has started runs by itself. It got a copy of the memory, with the
+    # breakpoints in it.
+    proc child(pid: Int, what) {
+        if what.ended or what.killed { return none }
+        if not has_key(self.children, "" + pid) {
+            self.early["" + pid] := true
+            return none
+        }
+        self.free(pid)
+        return none
+    }
+    proc free(pid: Int) {
+        alloc m := self.machine
+        if self.children["" + pid] == 1 {
+            for at, byte in self.planted { m.send(machine.WRITE, pid, int(at), 0, to_bytes([byte])) }
+            m.all_answers()
+            alloc regs := length(self.traps) > 0 ? m.registers(pid) : none
+            if regs != none { self.lift_from(pid, regs[machine.RSP]) }
+        }
+        m.let_go(pid)
+        dict_delete(self.children, "" + pid)
+    }
+
+    proc at_break(at: Int) {
+        alloc here := at - self.base
+        self.lift_traps()
+        if here == self.hook and self.hook != 0 { return self.at_error() }
+        alloc [hit, trouble, log] := self.hits_at(here)
+        alloc stop := self.stop_there(at, here, hit, trouble)
+        if log == none { return stop == none ? self.again(0) : stop }
+        alloc e := self.log_event(log, here)
+        if stop == none { self.again(0) } else {
+            # First what the breakpoint writes, then that it stands.
+            self.later := stop
+            self.running := true
+        }
+        return e
+    }
+    alloc later := none
+    proc stop_there(at: Int, here: Int, hit: List, trouble: String) {
+        alloc step := self.step
+        if length(hit) > 0 {
+            self.stopped("break", "")
+            return self.break_event(hit, trouble)
+        }
+        if step == none { return none }
+        alloc base := self.registers[machine.RBP]
+        if step.landing == at {
+            step.landing := 0
+            step.held := false
+            # The step may have left where the error was caught in the meantime.
+        } elif step.kind == "into" and (self.is_entry(here) or base == step.base and here == self.first_of(step.routine)) {
+            return self.stopped("step", "")
+        }
+        if step.inner == none and step.kind != "out" and base == step.base and engine.list_has(self.rows_for(step.routine), here) {
+            return self.stopped("step", "")
+        }
+        if step.inner == none and base < step.base and step.kind != "out" {
+            # The proc has called itself: nothing until this call has come back.
+            step.inner := base + 16
+        }
+        return none
+    }
+
+    # A proc that a trap was set for has come back.
+    proc came_back() {
+        alloc sp := self.registers[machine.RSP]
+        # Its way back was under where the stack is now; the arguments were taken off, too.
+        alloc found := none
+        for t in self.traps { if t[0] < sp and (found == none or t[0] > found[0]) { found := t } }
+        if found == none { return self.stopped("signal", "SIGSEGV") }
+        self.registers[machine.RIP] := found[1]
+        self.machine.set_registers(self.pid, self.registers)
+        alloc step := self.step
+        self.traps := [t for t in self.traps if t[0] != found[0]]
+        self.lift_traps()
+        if step == none { return self.again(0) }
+        if step.inner != none and found[0] == step.inner - 8 {
+            step.inner := none
+            return self.again(0)
+        }
+        # The proc of the step is done.
+        alloc regs := self.registers
+        alloc result := [regs[machine.RAX], regs[machine.RDX] & 0xFFFFFFFF]
+        alloc all := self.frames(40)
+        if length(all) == 0 {
+            self.step := none
+            return self.again(0)
+        }
+        alloc next := all[0]
+        if next.innermost and next.line > 0 and not self.is_maker(next.routine) and (self.is_own(next.file) or not self.is_own(step.routine.file)) {
+            alloc e := self.stopped("step", "")
+            e.result := result
+            return e
+        }
+        # Whoever called it is not on show, such as sorting with a proc of the program: on to
+        # the next statement of the one that is.
+        for f in all {
+            if f.line > 0 and not self.is_maker(f.routine) and self.is_own(f.file) {
+                self.step := Step(step.kind == "into" ? "into" : "over", f)
+                return self.again(0)
+            }
+        }
+        self.step := none
+        return self.again(0)
+    }
+
+    # --- errors ---
+
+    # At the beginning of what raises an error: rt_throw_whole in the runtime.
+    proc at_error() {
+        alloc t := self.tables
+        alloc r := self.reading
+        alloc full := r.word(self.registers[machine.RSP] + 8)
+        alloc text := r.text(full, 4000)
+        # An error that a `finally` lets pass, or that is raised again, was seen before.
+        alloc again := r.word(self.base + t.symbols["rt_again"]) & 0xFFFFFFFF != 0 and r.word(self.base + t.symbols["rt_trail_of"]) == full
+        alloc top := r.word(self.base + t.symbols["rt_try_top"])
+        alloc entry := r.word(self.base + t.symbols["rt_try_base"]) + 24 * (top - 1)
+        if not again and self.errors != "none" {
+            if self.errors == "all" or top == 0 or not self.will_be_caught(text, self.handlers(top, entry)) {
+                alloc e := self.stopped("error", text)
+                self.error := text
+                return e
+            }
+        }
+        return self.again(0)
+    }
+
+    # It goes on where an error is raised, and that takes it out of procs without their coming
+    # back, or shows how it got there. So nothing may be on the stack until the error has landed.
+    proc step_meets_error() {
+        alloc t := self.tables
+        alloc r := self.reading
+        alloc step := self.step
+        alloc top := r.word(self.base + t.symbols["rt_try_top"])
+        if top == 0 {
+            self.step := none
+            return none
+        }
+        alloc entry := r.word(self.base + t.symbols["rt_try_base"]) + 24 * (top - 1)
+        alloc base := r.word(entry + 16)
+        if base > step.base {
+            # It is caught further out than where the step began.
+            step := none
+            for f in self.frames(100000) { if f.base == base { step := Step(self.step.kind == "into" ? "into" : "over", f) } }
+            self.step := step
+        } elif step.inner != none and base + 16 > step.inner { step.inner := none }
+        if step != none and base >= step.base {
+            step.landing := r.word(entry)
+            step.held := true
+        }
+    }
+
+    # How many handlers each frame has waiting, by its base.
+    proc handlers(top: Int, entry: Int): Dict {
+        alloc active := {}
+        for i in 0..top {
+            alloc base := self.reading.word(entry - 24 * i + 16)
+            active[base] := (has_key(active, base) ? active[base] : 0) + 1
+        }
+        return active
+    }
+
+    # --- frames ---
+
+    # The procs that are running, the innermost first, up to `most` of them. Those of the runtime
+    # are left out.
+    proc frames(most: Int): List {
+        if self.registers == none { return [] }
+        if self.kept_frames != none and (self.kept_frames[1] >= most or self.kept_frames[2]) {
+            return length(self.kept_frames[0]) > most ? self.kept_frames[0][:most] : self.kept_frames[0]
+        }
+        alloc t := self.tables
+        alloc regs := self.registers
+        alloc at := regs[machine.RIP] - self.base
+        alloc sp := regs[machine.RSP]
+        alloc bp := regs[machine.RBP]
+        alloc out := []
+        alloc look := at
+        alloc whole := false
+        loop length(out) < most {
+            alloc p := t.proc_at(look)
+            if p == none { whole := true break }
+            # The way is that at the instruction itself, not at the one before it, unless the
+            # call never comes back and was the last of its proc.
+            alloc way := t.way_at(at < p.to ? at : look)
+            alloc cfa := (way.register == tables.RBP_NO ? bp : sp) + way.distance
+            alloc f := engine.Frame(p, look, bp, cfa)
+            alloc place := look == at ? self.stands_at(at) : t.place_at(look)
+            if place != none {
+                f.file := place[0]
+                f.line := place[1]
+            }
+            f.innermost := look == regs[machine.RIP] - self.base
+            if p.file >= 0 and (f.line > 0 or p.line > 0) {
+                if f.line <= 0 { f.line := p.line }
+                append(out, f)
+            }
+            if not way.known { whole := true break }
+            alloc back := self.machine.word(self.pid, cfa - 8)
+            for trap in self.traps { if trap[0] == cfa - 8 { back := trap[1] } }
+            if way.frame_kept != 0 { bp := self.machine.word(self.pid, cfa - way.frame_kept) }
+            sp := cfa
+            if back == 0 { whole := true break }
+            at := back - self.base
+            look := at - 1                       # a call can be the last there is of a proc
+        }
+        self.kept_frames := [out, most, whole]
+        return out
+    }
+
+    # --- variables ---
+
+    # [variable, value or none, place of the value], of the proc that runs there: those that are
+    # there at this line, parameters first.
+    proc locals(frame): List {
+        alloc out := []
+        alloc seen := {}
+        for v in frame.routine.variables {
+            alloc name := engine.shown_name(v.name)
+            if name == "" { continue }
+            alloc place := self.reading.place_of(self.place_in(frame, v), v.boxed)
+            alloc value := place == 0 ? [0, values.UNSET] : self.reading.at(place)
+            append(out, [name, value, place])
+        }
+        return out
+    }
+    proc place_in(frame, v): Int { return v.fixed ? v.at + self.base : frame.base + 16 + v.at }
+
+    # The variables at the left margin of a file.
+    proc globals(file: Int): List {
+        alloc out := []
+        for v in self.tables.globals {
+            if v.file != file { continue }
+            alloc name := engine.shown_name(v.name)
+            if name == "" { continue }
+            alloc place := self.reading.place_of(v.at + self.base, v.boxed)
+            append(out, [name, place == 0 ? [0, values.UNSET] : self.reading.at(place), place])
+        }
+        return out
+    }
+
+    # Puts a value where one is.
+    proc put(place: Int, value) {
+        alloc words := express.plain_words(value)
+        if words == none { raise("ValueError", "only a number, true, false or none can be put there, or something that the program has") }
+        alloc b := bytes_repeat(0, 16)
+        machine.put64(b, 0, words[0])
+        machine.put64(b, 8, words[1])
+        # Whoever has it is counted. The old value is not let go: what it takes up stays taken.
+        if words[1] >= values.STR { self.machine.write(self.pid, words[0], address_bytes(self.reading.word(words[0]) + 1)) }
+        if not self.machine.write(self.pid, place, b) { raise("ValueError", "this cannot be written") }
+        self.kept_frames := none
+    }
+
+}
+
+alloc NOTHING := to_bytes([])
+alloc BREAK := to_bytes([INT3])
+proc address_bytes(at: Int): Bytes {
+    alloc b := bytes_repeat(0, 8)
+    machine.put64(b, 0, at)
+    return b
+}
+proc numbers(d: Dict): List { return [int(k) for k in dict_keys(d)] }
+proc list_of_zeros(n: Int): List { return [0 for _ in 0..n] }

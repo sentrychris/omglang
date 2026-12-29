@@ -5,6 +5,7 @@
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/fixtures/examples.sh"
 require_native_toolchain
 
 cd "$REPO_ROOT"
@@ -28,7 +29,7 @@ fi
 # Their commands are for a shell of Unix.
 manual_pages="$(ls docs/guide/*.md) README.md docs/01-quickstart.md docs/03-language-tour.md docs/04-pipeline.md
     docs/07-debugging.md docs/12-raw-mode.md docs/13-packages.md docs/built-in-functions.md
-    docs/agents/language.md docs/agents/pitfalls.md docs/agents/writing-programs.md"
+    docs/std/README.md docs/agents/language.md docs/agents/pitfalls.md docs/agents/writing-programs.md"
 
 manual_check() {
     if "$@" > "$MANUAL_W/$1" 2>&1; then echo ok > "$MANUAL_W/$1.ended"; fi
@@ -63,35 +64,8 @@ examples_js() {
     return $code
 }
 
-# The programs in examples/ that somebody could use, with what they print in
-# tests/fixtures/examples.expected. useful NAME COMMAND...: run all with this omg.
-useful() {
-    local work="$MANUAL_W/$1"
-    shift
-    mkdir -p "$work/files/deep"
-    printf 'the same' > "$work/files/a.txt"
-    printf 'the same' > "$work/files/deep/b.txt"
-    printf 'the sama' > "$work/files/c.txt"
-    printf 'water,el agua / agua\n' > "$work/words.csv"
-    {
-        "$@" examples/access_log.omg examples/data/access_log.txt --most 3
-        "$@" examples/access_log.omg - --day 2026-12-28 --most 1 < examples/data/access_log.txt
-        "$@" examples/access_log.omg nothing.txt
-        "$@" examples/duplicates.omg "$work/files"
-        "$@" examples/duplicates.omg "$work/files" --names "c*"
-        "$@" examples/site.omg examples/data/site "$work/site" --name Bread
-        cat "$work/site/index.html" "$work/site/loaf.html" "$work/site/trouble.html"
-        printf 'wine\nAGUA\n' | "$@" examples/flashcards.omg "$work/words.csv"
-        printf 'agua\n' | "$@" examples/flashcards.omg "$work/words.csv"
-        "$@" examples/flashcards.omg "$work/words.csv" < /dev/null
-        printf '{"Read": ["2026-12-28", "2026-12-27", "2026-12-25"], "Rest": []}' > "$work/habits.json"
-        "$@" examples/habits.omg --file "$work/habits.json" --today 2026-12-29 --picture "$work/habits.png"
-        od -An -c -j1 -N3 "$work/habits.png"
-    } 2>&1 | tr -d '\r' | sed "s|$work|WORK|g" > "$work/out"
-    diff tests/fixtures/examples.expected "$work/out"
-}
-useful_native() { useful useful-native "$OMG_NATIVE"; }
-useful_vm() { useful useful-vm "$OMG_NATIVE" --vm; }
+useful_native() { useful "$MANUAL_W/useful-native" "$OMG_NATIVE"; }
+useful_vm() { useful "$MANUAL_W/useful-vm" "$OMG_NATIVE" --vm; }
 
 manual_says() {
     case "$1" in

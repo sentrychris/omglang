@@ -66,8 +66,8 @@ corpus_place() {
 }
 
 # What `omg --build` writes when no --target is given: linux-x64,
-# linux-arm64, windows-x64, macos-arm64 or macos-x64 where omg writes machine code
-# itself, c where it goes through a C compiler (other systems, and any omg
+# linux-arm64, windows-x64, windows-arm64, macos-arm64 or macos-x64 where omg writes
+# machine code itself, c where it goes through a C compiler (other systems, and any omg
 # that was itself built through C). Its help text says which.
 omg_default_target() {
     "$OMG_NATIVE" --help 2>/dev/null | sed -n 's/.*(default here: \(.*\)).*/\1/p' | tr -d '\r'
@@ -241,7 +241,7 @@ assert_combined() {
 # skipped (the display of whoever runs the tests is left alone).
 with_display() {
     case "$(omg_default_target)" in
-        windows-x64)
+        windows-*)
             "$1"
             return
             ;;
@@ -391,6 +391,31 @@ end_tree() {
     done
 }
 
+# stop_program PID...: tell programs in the background to end, and wait until they have. One that
+# is still there after 20 seconds is ended by force, and that is a failed test. Not on Windows:
+# Git Bash asks a program there to end itself from a thread that it puts into it, and once in many
+# runs that thread never gets done. `kill` and `wait` alone then wait for as long as the suite may take.
+stop_program() {
+    local pid i win
+    kill "$@" 2>/dev/null
+    for pid in "$@"; do
+        for ((i = 0; i < 200; i++)); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        if [ "$i" = 200 ]; then
+            if [ -n "$OMG_WINDOWS" ]; then
+                echo "  (a program that was told to end did not, and was ended by force)"
+                win=$(cat "/proc/$pid/winpid" 2>/dev/null) && taskkill //F //PID "$win" >/dev/null 2>&1
+            else
+                fail "a program ends when it is told to" "$(ps -o args= -p "$pid" 2>/dev/null)"
+            fi
+            kill -9 "$pid" 2>/dev/null
+        fi
+        wait "$pid" 2>/dev/null
+    done
+}
+
 # `within SECONDS COMMAND...`: run a command that has to come to an end.
 # One that takes longer is ended, with what it started; the output says
 # so, and the exit code is 124. (macOS has no `timeout`.)
@@ -511,11 +536,11 @@ show_times() {
 # seconds_of <prefix> <name>...: "seconds name" for each, by tests/seconds.txt, those that
 # take longest first. One that is not in there counts as ten seconds. <prefix> can stand
 # before the names there, and so can the system for what takes another time on it: windows/
-# or macos/.
+# or macos/. OMG_TEST_SYSTEM asks for another system than this one: Darwin, Windows or Linux.
 seconds_of() {
     local prefix="$1" system="none/"
     shift
-    case "$(uname -s)" in Darwin) system="macos/" ;; MINGW* | MSYS* | CYGWIN*) system="windows/" ;; esac
+    case "${OMG_TEST_SYSTEM:-$(uname -s)}" in Darwin) system="macos/" ;; MINGW* | MSYS* | CYGWIN* | Windows) system="windows/" ;; esac
     printf '%s\n' "$@" | awk -v prefix="$prefix" -v system_="$system" '
         FILENAME != "-" { if ($0 !~ /^#/ && NF >= 2) takes[$2] = $1; next }
         NF { print ((prefix $0 in takes) ? takes[prefix $0] : (system_ $0 in takes) ? takes[system_ $0] : ($0 in takes) ? takes[$0] : 10), $0 }

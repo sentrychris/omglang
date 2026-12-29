@@ -625,11 +625,11 @@ assert_every_path "file_info tells what is at a path, remove_dir takes an empty 
 5
 TypeError
 TypeError
-ValueError
-ValueError
-ValueError
-ValueError
-ValueError
+FileError.NotEmpty
+FileError.WrongKind
+FileError.WrongKind
+FileError.NotFound
+FileError.NotFound
 TypeError
 true" yes "$TMPDIR_TEST/info"
 
@@ -681,7 +681,7 @@ emit [file_info(d + "tree/to-f").size, file_info(d + "tree/to-f", true).size]
 emit file_info("/dev/null").kind
 # What a link leads to stays.
 emit length(files.walk(d + "tree"))
-try { remove_dir(d + "tree/to-dir") } except e { emit e[0:10] }
+try { remove_dir(d + "tree/to-dir") } except e { emit e[0:str_find(e, ":")] }
 files.remove_tree(d + "tree")
 emit [file_exists(d + "tree"), file_exists(d + "kept/file"), file_exists(d + "f")]
 EOF
@@ -694,7 +694,7 @@ EOF
 [4, 5]
 other
 3
-ValueError
+FileError.WrongKind
 [false, true, true]" yes "$TMPDIR_TEST/links"
 fi
 
@@ -743,7 +743,7 @@ emit d.used + d.free <= d.total
 emit disk_space(args[1]).total == disk_space(args[2]).total
 emit [d.files_free >= 0, d.block_size >= 512, d.total % d.block_size]
 for bad in [proc() { disk_space(3) }, proc() { disk_space("no/such/place") }] {
-    try { bad() } except e { emit e[0:10] }
+    try { bad() } except e { emit e[0:str_find(e, ":")] }
 }
 EOF
 assert_every_path "disk_space tells how full a disk is" "$TMPDIR_TEST/disk_space.omg" \
@@ -752,8 +752,8 @@ true
 true
 true
 [true, true, 0]
-TypeError:
-ValueError" yes "$TMPDIR_TEST" "$TMPDIR_TEST/disk_space.omg"
+TypeError
+FileError.NotFound" yes "$TMPDIR_TEST" "$TMPDIR_TEST/disk_space.omg"
 
 # Owner, group and number of names; and the time of the last write.
 cat > "$TMPDIR_TEST/times.omg" <<'EOF'
@@ -773,7 +773,7 @@ emit file_mtime(args[1])
 file_remove(f)
 for bad in [proc() { file_set_mtime(f, 0) }, proc() { file_set_mtime(3, 0) }, proc() { file_set_mtime(f, "now") },
     proc() { file_set_mtime(args[1], 1 << 60) }] {
-    try { bad() } except e { emit e[0:10] }
+    try { bad() } except e { emit e[0:str_find(e, ":")] }
 }
 EOF
 mkdir -p "$TMPDIR_TEST/times"
@@ -785,9 +785,9 @@ assert_every_path "file_set_mtime sets the time of the last write" "$TMPDIR_TEST
 [0, 0]
 [0, 0]
 1000000000000
-ValueError
-TypeError:
-TypeError:
+FileError.NotFound
+TypeError
+TypeError
 ValueError" yes "$TMPDIR_TEST/times"
 
 # Users: who this program is, whom a file belongs to, a program as
@@ -806,18 +806,18 @@ file_set_owner(f, -1, -1)
 emit [before.uid == me.uid, file_info(f).uid == me.uid, file_info(f).gid == before.gid]
 for bad in [proc() { file_set_owner(f + "/none", -1, -1) }, proc() { file_set_owner(f, -2, 0) },
     proc() { file_set_owner(f, 0, 4294967295) }, proc() { file_set_owner(3, 0, 0) }, proc() { file_set_owner(f, "0", 0) }] {
-    try { bad() emit "no error" } except e { emit e[0:10] }
+    try { bad() emit "no error" } except e { emit e[0:str_find(e, ":")] }
 }
 EOF
     assert_every_path "user_ids and file_set_owner" "$TMPDIR_TEST/user_ids.omg" \
         "[uid, gid, groups]
 [true, true, 5]
 [true, true, true]
+FileError.NotFound
 ValueError
 ValueError
-ValueError
-TypeError:
-TypeError:" yes "$TMPDIR_TEST/owned" "$(id -u)" "$(id -g)"
+TypeError
+TypeError" yes "$TMPDIR_TEST/owned" "$(id -u)" "$(id -g)"
 
     cat > "$TMPDIR_TEST/as_user.omg" <<'EOF'
 ;;;omg
@@ -889,7 +889,7 @@ emit run(["sh", "-c", "echo hi; echo ho >&2"], {uid: 12346, gid: 5}, into)
 emit [file_info(d + "/new").uid, read_file(d + "/new")]
 chmod(d, 448)
 show(proc() { return run(["pwd"], {uid: 12345, gid: 5}, {dir: d}) })
-show(proc() { return run(["no-such-program"], {uid: 12345, gid: 5}, {}) })
+show(proc() { return run(["/no-such-program"], {uid: 12345, gid: 5}, {}) })
 # A terminal belongs to who works at it.
 alloc p := process_start(["sh", "-c", "test -O \"$(tty)\" && echo mine"], {pty: true, user: {uid: 12345, gid: 77}})
 # Read first: on macOS a program does not end before what it wrote to its
@@ -937,19 +937,19 @@ root
 [0, hidden.]
 false
 [0, hidden.]
-ValueError
-ValueError
+FileError.Denied
+FileError.Denied
 [0, ]
 [12346, hi
 ho
 ]
-ValueError
-ValueError
+FileError.Denied
+ProcessError.NotFound
 [0, mine]
 true"
     if [ "$(id -u)" != 0 ] && [ -z "$as_root" ]; then
         expected="$refused
-ValueError"
+ProcessError.Denied"
     fi
     users_ways="interpreted built"
     "$OMG_NATIVE" --build "$TMPDIR_TEST/as_user.omg" "$TMPDIR_TEST/as_user-built" >/dev/null 2>&1
@@ -989,7 +989,7 @@ alloc c2 := tcp_connect("127.0.0.1", port)
 alloc a2 := tcp_accept(s2)
 emit [tcp_peer_user(c2) == none, tcp_peer_user(a2) == none]
 for bad in [proc() { tcp_peer_user("x") }, proc() { tcp_peer_user(77777) }, proc() { tcp_peer_user(s) }] {
-    try { bad() emit "no error" } except e { emit e[0:10] }
+    try { bad() emit "no error" } except e { emit e[0:str_find(e, ":")] }
 }
 file_remove(args[1])
 EOF
@@ -997,7 +997,7 @@ EOF
         "[true, true, true]
 [true, true, true]
 [true, true]
-TypeError:
+TypeError
 ValueError
 ValueError" no "$TMPDIR_TEST/peer.sock" 19884
 fi
@@ -1016,7 +1016,7 @@ emit [file_info(d + "/dir", true).kind, file_info(d + "/broken", true), file_exi
 emit [link_target(d + "/short"), link_target(d + "/dir"), length(link_target(d + "/broken"))]
 for bad in [proc() { make_link("one", d + "/short") }, proc() { link_target(d + "/one") },
     proc() { link_target(d + "/none") }, proc() { link_target(1) }, proc() { make_link("a", 2) }] {
-    try { bad() } except e { emit e[0:10] }
+    try { bad() } except e { emit e[0:str_find(e, ":")] }
 }
 file_remove(d + "/short")
 file_remove(d + "/broken")
@@ -1031,12 +1031,191 @@ assert_every_path "make_link makes a link, and link_target reads it" "$TMPDIR_TE
 [link, link, link]
 [dir, , true]
 [one, sub, 9]
-ValueError
-ValueError
-ValueError
-TypeError:
-TypeError:
+FileError.Exists
+FileError.WrongKind
+FileError.NotFound
+TypeError
+TypeError
 [one]" yes "$TMPDIR_TEST/make_link"
+
+# files.copy: no rights that somebody has lent to a program, through no link in the way, twice.
+cat > "$TMPDIR_TEST/copy.omg" <<'EOF'
+;;;omg
+import "std/files" as files
+alloc d := files.temp_dir()
+proc at(name) { return d + "/" + name }
+proc mode(name) { return f"{file_info(at(name)).mode:o}" }
+proc err(fn) { try { fn() } except e { return str_find(e, " is there, and is no ") > 0 ? "in the way" : e[:10] } return "fine" }
+proc put(name, text) { files.save(at(name), text) }
+
+make_dir(at("su"))
+put("su/id", "x")
+chmod(at("su/id"), 0o4755)
+chmod(at("su"), 0o2750)
+files.copy(at("su"), at("su2"))
+files.copy(at("su/id"), at("id"))
+emit [mode("su2"), mode("su2/id"), mode("id")]
+
+make_dir(at("outside"))
+put("outside/x", "precious")
+chmod(at("outside"), 0o700)
+make_dir(at("t"))
+make_dir(at("s/sub"))
+put("s/sub/x", "new")
+make_link("../outside", at("t/sub"))
+emit [err(proc() { files.copy(at("s"), at("t")) }), read_file(at("outside/x")), mode("outside")]
+file_remove(at("t/sub"))
+put("s/x", "newer")
+make_link("../outside/x", at("t/x"))
+files.copy(at("s"), at("t"))
+emit [read_file(at("t/x")), file_info(at("t/x")).kind, read_file(at("t/sub/x")), read_file(at("outside/x"))]
+
+make_dir(at("a"))
+put("a/x", "one")
+make_link("x", at("a/link"))
+chmod(at("a/x"), 0o444)
+files.copy(at("a"), at("b"))
+put("b/more", "")
+put("a/x", "two")
+files.copy(at("a"), at("b"))
+emit [read_file(at("b/x")), mode("b/x"), link_target(at("b/link")), read_dir(at("b"))]
+emit [err(proc() { files.copy(at("a/x"), at("b")) }), err(proc() { files.copy(at("a"), at("b/x")) })]
+
+# The link that is named is what it leads to, those in a folder are links.
+make_link("a/x", at("now"))
+make_link("nowhere", at("dead"))
+files.copy(at("now"), at("t/now"))
+emit [file_info(at("t/now")).kind, file_info(at("b/link")).kind, err(proc() { files.copy(at("dead"), at("t/dead")) })]
+make_link("t/now", at("into"))
+put("a/x", "three")
+files.copy(at("a/x"), at("into"))
+emit [file_info(at("into")).kind, read_file(at("t/now")), read_dir(at("t"))]
+
+# As deep as a path can be long, with few folders open.
+alloc p := "deep"
+for i in 0..300 { p += "/d" }
+make_dir(at(p))
+put(p + "/f", "deep")
+files.copy(at("deep"), at("too"))
+emit read_file(at("too" + p[4:] + "/f"))
+files.remove_tree(d)
+EOF
+cat > "$TMPDIR_TEST/copy_private.omg" <<'EOF'
+;;;omg
+import "std/files" as files
+alloc d := files.temp_dir()
+proc at(name) { return d + "/" + name }
+proc mode(name) { return f"{file_info(at(name)).mode:o}" }
+make_dir(at("private/in"))
+files.save(at("private/a"), "secret")
+files.save(at("private/in/b"), "secret")
+chmod(at("private"), 0o711)
+chmod(at("private/in"), 0o700)
+make_dir(at("there"))
+chmod(at("there"), 0o777)
+
+# While it copies: a pipe in the place of a file that is read, so that it has to wait.
+make_fifo(at("pipe"), 0o600)
+try { files.copy(at("pipe"), at("x")) } except e { emit e[:11] }
+make_fifo(at("private/in/pipe"), 0o600)
+try { files.copy(at("private"), at("public")) } except e { emit e[-20:] }
+emit file_exists(at("public"))
+file_remove(at("private/in/pipe"))
+
+# A folder in the way of a file: what was made before has its permissions, and no more.
+make_dir(at("there/in/b"))
+try { files.copy(at("private"), at("there")) } except e { emit e[-15:] }
+emit [mode("there"), mode("there/in"), mode("there/a")]
+files.remove_tree(d)
+EOF
+if [ -z "$OMG_WINDOWS" ]; then
+    assert_every_path "files.copy: permissions, links, and what is there already" "$TMPDIR_TEST/copy.omg" \
+        "[750, 755, 755]
+[in the way, precious, 700]
+[newer, file, new, precious]
+[two, 444, x, [link, more, x]]
+[in the way, ValueError]
+[file, link, ValueError]
+[link, three, [now, sub, x]]
+deep" yes
+    for way in "" --vm; do
+        assert_eq "files.copy: private folders stay private ($way)" "ValueError:
+/in/pipe' is no file
+false
+ and is no file
+[711, 700, 644]" "$("$OMG_NATIVE" $way "$TMPDIR_TEST/copy_private.omg" 2>&1)"
+    done
+fi
+
+# A folder that is closed for this user. root may look into every one.
+if [ "$(uname -s)" = Linux ] && [ "$(id -u)" != 0 ]; then
+    cat > "$TMPDIR_TEST/closed.omg" <<'EOF'
+;;;omg
+import "std/files" as files
+import "std/str" as str
+alloc d := files.temp_dir()
+for name in ["a", "closed", "z"] {
+    make_dir(d + "/" + name)
+    files.save(d + "/" + name + "/x.csv", "")
+}
+chmod(d + "/closed", 0)
+proc short(paths) { return [str.replace(p, d + "/", "") for p in paths] }
+emit short(files.matching(d, "*.csv"))
+emit short(files.walk(d, true))
+try { files.walk(d) } except e: ValueError { emit str_find(e, "closed") > 0 }
+try { files.walk(d + "/closed", true) } except e: ValueError { emit "ValueError" }
+chmod(d + "/closed", 0o700)
+files.remove_tree(d)
+EOF
+    assert_eq "files.matching leaves out closed folders, files.walk only when it is told to" "[a/x.csv, z/x.csv]
+[a, a/x.csv, closed, z, z/x.csv]
+true
+ValueError" "$("$OMG_NATIVE" "$TMPDIR_TEST/closed.omg" 2>&1)"
+fi
+
+# A password as somebody types it, in a terminal: arrows and other keys that send
+# several characters are not in it, and the question goes to the terminal also where
+# the output goes into a file.
+if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
+    cat > "$TMPDIR_TEST/secret_asks.omg" <<'EOF'
+;;;omg
+import "std/term" as term
+emit [term.secret("Password:")]
+EOF
+    cat > "$TMPDIR_TEST/secret_types.omg" <<'EOF'
+;;;omg
+alloc [_, omg, way, program, out] := args
+for keys in [["ab\x1b[Dc\r"], ["\x1b[3~x\x1bOPy\x1b[1;5C\r"], ["a", "\x1b", "[b\r"], ["\x1b[", "15", "~z\r"], ["\u{fc}\u{fc}\x7f\x1b[[An\r"], ["wrong\x15right\r"], ["\x04"]] {
+    alloc h := pty_spawn(["sh", "-c", f"'{omg}' {way} '{program}' > '{out}'"])
+    alloc seen := ""
+    alloc end := clock_ms() + 20000
+    proc more() {
+        tcp_poll([h], [], 200)
+        alloc text := pty_read(h)
+        if text == false { return false }
+        seen := seen + text
+        return clock_ms() < end
+    }
+    loop str_find(seen, "Password: ") < 0 and more() { }
+    for some in keys {
+        pty_write(h, some)
+        if length(keys) > 1 { sleep_ms(300) }
+    }
+    loop more() { }
+    pty_close(h)
+    emit read_file(out)[:-1] + " " + (seen == "Password: \r\n" ? "asked" : seen)
+}
+EOF
+    for way in "" --vm; do
+        assert_eq "term.secret takes keys as they are meant${way:+ ($way)}" "[abc] asked
+[xy] asked
+[a[b] asked
+[z] asked
+[ün] asked
+[right] asked
+[] asked" "$("$OMG_NATIVE" "$TMPDIR_TEST/secret_types.omg" "$OMG_NATIVE" "$way" "$TMPDIR_TEST/secret_asks.omg" "$TMPDIR_TEST/secret_out" 2>&1)"
+    done
+fi
 
 # A path as long as Linux takes: 4,095 bytes. It is relative, and with the
 # current directory before it, it would be too long. macOS takes 1,023.
@@ -1076,7 +1255,7 @@ if [ "$(uname)" = Linux ]; then
         "4095
 [4, true, here, file]
 [false, true, 1]
-ValueError
+FileError
 false" yes
     cd "$long_path_from" || exit 1
 fi
@@ -1086,14 +1265,14 @@ cat > "$TMPDIR_TEST/terminal_size.omg" <<'EOF'
 ;;;omg
 emit [terminal_size(0), terminal_size(1), terminal_size(2)]
 for bad in [proc() { terminal_size(3) }, proc() { terminal_size(-1) }, proc() { terminal_size(true) }] {
-    try { bad() } except e { emit e[0:10] }
+    try { bad() } except e { emit e[0:str_find(e, ":")] }
 }
 EOF
 assert_every_path "terminal_size of what is no terminal" "$TMPDIR_TEST/terminal_size.omg" \
     "[, , ]
 ValueError
 ValueError
-TypeError:" yes </dev/null
+TypeError" yes </dev/null
 
 # What cannot be read is not empty.
 cat > "$TMPDIR_TEST/unread.omg" <<'EOF'
@@ -1108,9 +1287,9 @@ for run in [proc() { return file_open(d, "r") }, proc() { return file_open(d, "r
 EOF
 mkdir -p "$TMPDIR_TEST/unread"
 assert_every_path "reading a directory, or a file opened to write, is an error" "$TMPDIR_TEST/unread.omg" \
-    "ValueError
-ValueError
-ModuleImportError
+    "FileError.WrongKind
+FileError.WrongKind
+FileError.WrongKind
 ValueError
 ValueError
 ValueError
@@ -1152,8 +1331,8 @@ $four_type_errors
 $four_type_errors
 $four_type_errors
 [TypeError, TypeError, 0]
-ValueError
-ValueError
+FileError.NotFound
+FileError.Exists
 true
 true
 true" yes "$TMPDIR_TEST/file_kinds"
@@ -1200,8 +1379,8 @@ alloc big := string_bytes(list_join(list_repeat("x", 200000), ""))
 emit lost(big, "wb")
 EOF
     assert_every_path "writing a file to a full disk is an error" "$TMPDIR_TEST/full.omg" \
-        "[ValueError, ValueError, ValueError]
-ValueError" yes
+        "[FileError.Full, FileError.Full, FileError.Full]
+FileError.Full" yes
     cat > "$TMPDIR_TEST/full_out.omg" <<'EOF'
 ;;;omg
 alloc said := file_open("/dev/stderr", "w")
@@ -1216,11 +1395,11 @@ EOF
         out=$("$@" 2>&1 >/dev/full)
         code=$?
         case "$code $out" in
-            "1 $want"*"ValueError: cannot write the output"*) pass "output that does not fit is an error ($label)" ;;
+            "1 $want"*"FileError.Full: cannot write the output"*) pass "output that does not fit is an error ($label)" ;;
             *) fail "output that does not fit is an error ($label)" "exit code $code: $out" ;;
         esac
     }
-    each="ValueError ValueError ValueError ValueError "
+    each="FileError.Full FileError.Full FileError.Full FileError.Full "
     full_out_check "interpreted" "$each" "$OMG_NATIVE" --vm "$TMPDIR_TEST/full_out.omg"
     "$OMG_NATIVE" --build "$TMPDIR_TEST/full_out.omg" "$TMPDIR_TEST/full_out" >/dev/null 2>&1
     full_out_check "built" "$each" "$TMPDIR_TEST/full_out"
@@ -1229,9 +1408,8 @@ EOF
         full_out_check "through C" "$each" "$TMPDIR_TEST/full_out_c"
     fi
     if command -v node >/dev/null 2>&1; then
-        # Node says it only after the program.
         "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/full_out.omg" "$TMPDIR_TEST/full_out.js" >/dev/null 2>&1
-        full_out_check "JavaScript" "nothing nothing nothing nothing " node "$TMPDIR_TEST/full_out.js"
+        full_out_check "JavaScript" "$each" node "$TMPDIR_TEST/full_out.js"
     fi
 fi
 # A folder of another computer or device may take a file as a whole, and say only
@@ -1253,12 +1431,12 @@ emit closed(args[1], "w")
 emit closed(args[1], "a")
 EOF
     "$OMG_NATIVE" --build "$TMPDIR_TEST/lost_at_close.omg" "$TMPDIR_TEST/lost_at_close" >/dev/null 2>&1
-    assert_eq "a file that is refused when it is closed is an error" "ValueError, and gone
-ValueError, and gone" "$("$TMPDIR_TEST/close_fails" "$TMPDIR_TEST/lost_at_close" "$TMPDIR_TEST/lost.txt" 2>&1)"
+    assert_eq "a file that is refused when it is closed is an error" "FileError.Damaged, and gone
+FileError.Damaged, and gone" "$("$TMPDIR_TEST/close_fails" "$TMPDIR_TEST/lost_at_close" "$TMPDIR_TEST/lost.txt" 2>&1)"
     if [ "$(omg_default_target)" != "c" ]; then
         "$OMG_NATIVE" --build "$TMPDIR_TEST/lost_at_close.omg" "$TMPDIR_TEST/lost_at_close_c" --target c >/dev/null 2>&1
-        assert_eq "... through C" "ValueError, and gone
-ValueError, and gone" "$("$TMPDIR_TEST/close_fails" "$TMPDIR_TEST/lost_at_close_c" "$TMPDIR_TEST/lost.txt" 2>&1)"
+        assert_eq "... through C" "FileError.Damaged, and gone
+FileError.Damaged, and gone" "$("$TMPDIR_TEST/close_fails" "$TMPDIR_TEST/lost_at_close_c" "$TMPDIR_TEST/lost.txt" 2>&1)"
     fi
 else
     echo "  (files that are refused when they are closed skipped: it takes Linux and a C compiler)"
@@ -1282,7 +1460,7 @@ emit umask(before)
 emit umask() == before
 file_remove(path)
 for bad in [proc() { umask("a") }, proc() { umask(-1) }, proc() { umask(0o1000) }] {
-    try { bad() } except e { emit e[0:10] }
+    try { bad() } except e { emit e[0:str_find(e, ":")] }
 }
 EOF
     assert_every_path "umask sets the permissions of new files" "$TMPDIR_TEST/umask.omg" \
@@ -1290,7 +1468,7 @@ EOF
 416
 23
 true
-TypeError:
+TypeError
 ValueError
 ValueError" yes "$TMPDIR_TEST"
 fi
@@ -1309,7 +1487,7 @@ emit file_read(from, 3)
 emit [bytes_to_string(file_read(from)), length(file_read(from))]
 file_close(to)
 emit "four"
-try { file_open("/dev/stdout", "x") } except e { emit e[0:10] }
+try { file_open("/dev/stdout", "x") } except e { emit e[0:str_find(e, ":")] }
 EOF
 own_streams_check() {
     local label="$1"
@@ -1321,7 +1499,7 @@ oops
 [97, 98, 99]
 [defg, 0]
 four
-ValueError" "$(printf 'abcdefg' | "$@" 2>&1 | tr -d '\r')"
+FileError.Exists" "$(printf 'abcdefg' | "$@" 2>&1 | tr -d '\r')"
 }
 own_streams_check "interpreted" "$OMG_NATIVE" --vm "$TMPDIR_TEST/own_streams.omg"
 "$OMG_NATIVE" --build "$TMPDIR_TEST/own_streams.omg" "$TMPDIR_TEST/own_streams-built" >/dev/null 2>&1
@@ -1611,14 +1789,14 @@ emit file_exists(p)
 alloc r := file_remove(p)
 emit r == none
 emit file_exists(p)
-# Removing a missing file raises ValueError.
+# Removing a missing file is an error.
 try {
     file_remove(p)
     emit "no-error"
 } except err {
     emit err_kind(err)
 }
-# Removing a directory raises ValueError.
+# So is removing a directory.
 make_dir(dir)
 try {
     file_remove(dir)
@@ -1626,7 +1804,7 @@ try {
 } except err {
     emit err_kind(err)
 }
-# Embedded NUL and empty path raise ValueError.
+# An empty path and one with a zero byte name nothing.
 try {
     file_remove("")
     emit "no-error"
@@ -1658,10 +1836,10 @@ assert_every_path "file_remove deletes files and rejects missing/dir/bad inputs"
     "true
 true
 false
-ValueError
-ValueError
-ValueError
-ValueError
+FileError.NotFound
+FileError.WrongKind
+FileError.NotFound
+FileError.NotFound
 TypeError
 true
 false" yes "$TMPDIR_TEST/rm_target.txt" "$TMPDIR_TEST/rm_subdir"
@@ -1698,14 +1876,14 @@ emit read_file(c)
 emit call_builtin("file_rename", [c, a]) == none
 emit read_file(a)
 file_remove(a)
-# Missing source raises ValueError.
+# Nothing to rename.
 try {
     file_rename(a, b)
     emit "no-error"
 } except err {
     emit err_kind(err)
 }
-# Embedded NUL and empty path raise ValueError.
+# An empty path and one with a zero byte name nothing.
 try {
     file_rename("", b)
     emit "no-error"
@@ -1744,9 +1922,9 @@ true
 first
 true
 first
-ValueError
-ValueError
-ValueError
+FileError.NotFound
+FileError.NotFound
+FileError.NotFound
 TypeError
 TypeError" yes "$TMPDIR_TEST/mv_a.txt" "$TMPDIR_TEST/mv_b.txt" "$TMPDIR_TEST/mv_c.txt"
 

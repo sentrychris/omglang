@@ -98,11 +98,12 @@ that's a *compile-time* path concern, not a runtime one.)
 
 | Tool             | What it does |
 |------------------|--------------|
-| `dev/omg-fmt.omg`    | Formatter: four spaces a level and no blanks at the ends of lines, the same as `omg --fmt`, but to another file or the screen. Strings keep their contents. Idempotent. The work is done in `lsp/format.omg`. |
+| `dev/omg-fmt.omg`    | Formatter: the same as `omg --fmt`, but to another file or the screen, and also for a text that is no program yet. The work is done in `src/format.omg`. |
 | `dev/omg-bundle.omg` | Inlines `import` statements into a single self-contained `.omg` file. Top-level names from each imported module are mangled to `__alias__name` (including inside `f"..."` interpolations) and exposed via a `freeze({ ... })` namespace dict; calls like `math.is_prime(97)` continue to work because the dict holds first-class closures. |
 | `dev/omg-deps.omg`   | Prints the import graph of an OMG program as an indented tree, also into the packages of a project. Detects cycles, marks unreadable files. |
 | `lsp/lsp.omg` | `omg-lsp`, a language server for any editor that knows the Language Server Protocol: problems while typing, completion, words about names, declarations and uses, new names, formatting. [`lsp/README.md`](lsp/README.md) says how to tell yours about it. |
-| `pkg/pkg.omg` | `omg-pkg`: fetches the packages that a project names in `omg.toml`, chooses their versions, keeps them in `omg.lock`, builds and installs programs, and runs the signed directories that packages come from. The guide is [`docs/13-packages.md`](../docs/13-packages.md). |
+| `pkg/pkg.omg` | `omg-pkg`: fetches the packages that a project names in `omg.toml`, chooses their versions, keeps them in `omg.lock`, builds and installs programs, and runs the signed directories that packages come from. Packages can also be Git repositories, or come from a public list. The guide is [`docs/13-packages.md`](../docs/13-packages.md). |
+| `pkg/index.omg` | `omg-index`: for whoever keeps a public list of packages. Checks what people send, and signs it. The guide is [`docs/14-keeping-a-list.md`](../docs/14-keeping-a-list.md). |
 | `dev/http-bench.omg` | A load generator for HTTP servers (`-c` connections, `-n` requests or `-t` seconds): requests a second, failures, and how long answers took. A non-blocking client in one loop around `tcp_poll`. |
 
 ### Advanced

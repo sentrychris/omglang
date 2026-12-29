@@ -1,0 +1,194 @@
+;;;omg
+# tests/long/server.omg: a server that runs for a long time, and clients
+# that behave as clients do: they ask and go, stop in the middle, send
+# nonsense, never read the answer, or stay and say nothing.
+#
+#     omg --build tests/long/server.omg server && ./server SECONDS [PACE]
+#
+# PACE is how many ms a client waits between two calls (default 0). Once in
+# each tenth of the time the server writes down how much memory and how many
+# descriptors it has, and how long 100 calls took. At the end it says "steady" when the
+# second half looks like the first, and else what grew.
+
+import "std/json" as json
+import "std/errors" as errors
+
+alloc SECONDS := int(args[1])
+alloc PACE := length(args) > 2 ? int(args[2]) : 0
+alloc MOST := 64                                    # connections at once
+
+class Order {
+    proc init(name, count) {
+        self.name := name
+        self.count := count
+        self.lines := []
+        self.back := none
+    }
+    proc add(what) {
+        alloc line := {what: what, of: self}         # holds each other: the search has to find it
+        append(self.lines, line)
+        self.back := line
+        return length(self.lines)
+    }
+}
+
+# --- what the server does with a line -------------------------------------------------
+
+alloc seen := {}
+proc answer(line) {
+    alloc q := json.parse(line)
+    alloc o := Order(q.name, q.count)
+    for i in 0..q.count { o.add(q.name + i) }
+    alloc h := file_open("/dev/null", "w")
+    defer file_close(h)
+    file_write(h, line)
+    if q.count == 7 { raise("OrderError.Seven", "no sevens today") }
+    if q.count == 9 { return {error: errors.kind(q["nothing"])} }        # a KeyError
+    seen[q.name] := has_key(seen, q.name) ? seen[q.name] + 1 : 1
+    if length(seen) > 500 { seen := {} }
+    return {name: o.name, sum: length(o.lines), of: [x.what for x in o.lines]}
+}
+
+proc kb(what) {
+    for line in str_lines(read_file("/proc/self/status")) {
+        if line[:length(what)] == what {
+            alloc n := 0
+            for c in line { if c >= "0" and c <= "9" { n := n * 10 + int(c) } }
+            return n
+        }
+    }
+}
+proc str_lines(s) {
+    alloc out := []
+    loop true {
+        alloc at := str_find(s, "\n")
+        if at < 0 { return out }
+        append(out, s[:at])
+        s := s[at + 1:]
+    }
+}
+
+proc serve(l, until) {
+    tcp_nonblocking(l, true)
+    alloc open := {}
+    alloc counts := {calls: 0, errors: 0, gone: 0, conns: 0}
+    alloc notes := []
+    alloc next := clock_ms() + SECONDS * 100
+    alloc last := 0
+    alloc since := clock_ms()
+    proc drop(h) { dict_delete(open, h) tcp_close(h) }
+    loop clock_ms() < until {
+        alloc wait := [int(k) for k in dict_keys(open)]
+        alloc writers := [h for h in wait if length(open[h].out) > 0]
+        if length(wait) < MOST { append(wait, l) }
+        alloc [ready, free] := tcp_poll(wait, writers, 200)
+        for h in ready {
+            if h == l {
+                alloc c := tcp_accept(l)
+                if type_of(c) == 2 {
+                    tcp_nonblocking(c, true)
+                    open[c] := {text: "", out: to_bytes([])}
+                    counts.conns += 1
+                }
+                continue
+            }
+            alloc c := open[h]
+            try {
+                alloc b := tcp_read(h, 65536)
+                if length(b) == 0 { drop(h) continue }
+                c.text += bytes_to_string(b)
+                if length(c.text) > 200000 { raise("TooLong", "") }
+                loop true {
+                    alloc at := str_find(c.text, "\n")
+                    if at < 0 { break }
+                    alloc line := c.text[:at]
+                    c.text := c.text[at + 1:]
+                    alloc said := none
+                    try { said := answer(line) } except e { counts.errors += 1 said := {error: errors.kind(e)} }
+                    counts.calls += 1
+                    c.out += string_bytes(json.stringify(said) + "\n")
+                }
+            } except _: NetError | TooLong { counts.gone += 1 drop(h) }
+        }
+        for h in free {
+            if not has_key(open, h) { continue }
+            try {
+                alloc n := tcp_write(h, open[h].out)
+                open[h].out := open[h].out[n:]
+            } except _: NetError { counts.gone += 1 drop(h) }
+        }
+        if clock_ms() >= next {
+            append(notes, {rss: kb("VmRSS"), data: kb("VmData"), files: length(read_dir("/proc/self/fd")), open: length(open),
+                rate: (counts.calls - last) * 1000 // (clock_ms() - since)})
+            emit f"{length(notes)}/10: {notes[-1]} {counts}"
+            next += SECONDS * 100
+            last := counts.calls
+            since := clock_ms()
+        }
+    }
+    return notes
+}
+
+# --- the clients --------------------------------------------------------------------
+
+proc client(port, until) {
+    alloc state := getpid()
+    proc random(n) { state := (state * 1103515245 + 12345) & 2147483647 return (state >> 8) % n }
+    alloc idle := []
+    proc ask(h, count) {
+        alloc text := json.stringify({name: "n" + random(1000), count: count}) + "\n"
+        tcp_write(h, text)
+        alloc got := ""
+        loop str_find(got, "\n") < 0 {
+            alloc b := tcp_read(h, 65536)
+            if length(b) == 0 { return none }
+            got += bytes_to_string(b)
+        }
+        return got
+    }
+    loop clock_ms() < until {
+        if PACE > 0 { sleep_ms(PACE) }
+        try {
+            alloc h := tcp_connect("127.0.0.1", port, 5000)
+            match random(12) {
+                case 0 { tcp_write(h, "{\"name\": \"half") }                         # and gone
+                case 1 { tcp_write(h, "this is no JSON\n") tcp_read(h, 100) }
+                case 2 { tcp_write(h, json.stringify({name: "x", count: 2000}) + "\n") }  # never reads the answer
+                case 3 { append(idle, h) h := none }                               # stays, says nothing
+                case 4 { tcp_write(h, bytes_repeat(65, 300000)) }                     # no end of a line
+                else { for i in 0..1 + random(20) { ask(h, random(12)) } }
+            }
+            if h != none { tcp_close(h) }
+            if length(idle) > 5 { for x in idle { tcp_close(x) } idle := [] }
+        } except _: NetError { }
+    }
+    exit(0)
+}
+
+alloc l := tcp_listen("127.0.0.1", 0)
+alloc port := int(tcp_local(l)[10:])
+alloc until := clock_ms() + SECONDS * 1000
+alloc kids := []
+for i in 0..4 {
+    alloc p := fork()
+    if p == 0 { tcp_close(l) client(port, until) }
+    append(kids, p)
+}
+alloc notes := serve(l, until)
+proc enumerate_rates(notes) { return [[i + 1, notes[i].rate] for i in 0..length(notes)] }
+proc middle(what, from, to) {
+    alloc all := [n[what] for n in notes[from:to]]
+    alloc sum := 0
+    for x in all { sum += x }
+    return sum // length(all)
+}
+# The first tenth is the start, in which everything grows to its size.
+alloc wrong := []                                    # 4 MB more or less is how pages are taken
+for [what, room] in [["rss", 1.1], ["data", 1.1], ["files", 1.5]] {
+    alloc [a, b] := [middle(what, 1, 5), middle(what, 5, length(notes))]
+    if b > a * room + (what == "files" ? 20 : 4096) { append(wrong, f"{what}: {a}, later {b}") }
+}
+if middle("rate", 5, length(notes)) < middle("rate", 1, 5) * 0.7 { append(wrong, f"rate: {middle("rate", 1, 5)}, later {middle("rate", 5, length(notes))}") }
+for [n, rate] in enumerate_rates(notes) { if rate == 0 { append(wrong, f"no calls in part {n} of 10") } }
+for p in kids { process_kill(p, true) }
+emit length(wrong) == 0 ? "steady" : wrong

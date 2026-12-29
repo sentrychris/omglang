@@ -225,7 +225,7 @@ Bytes as text (hex, Base64), and numbers in files and packets. [More](bytes.md)
 
 Reading and writing files, and folders with everything in them. [More](files.md)
 
-- [`files.walk(dir: String): [String]`](files.md#walk): The path of everything below the folder `dir`, each folder before what is in it, by name.
+- [`files.walk(dir: String, leave_out: Bool := false): [String]`](files.md#walk): The path of everything below the folder `dir`, each folder before what is in it, by name.
 - [`files.remove_tree(path: String)`](files.md#remove_tree): Remove whatever is at `path`: a file, a link, or a folder with everything in it.
 - [`files.save(path: String, data: List | String)`](files.md#save): Write a whole file: a text, or a byte list.
 - [`files.add_to(path: String, data: List | String)`](files.md#add_to): Add a text or bytes to the end of a file.
@@ -274,7 +274,7 @@ Colours, tables and questions in a terminal. [More](term.md)
 
 - [`term.is_terminal(stream: Int := 1): Bool`](term.md#is_terminal): Is this stream a terminal, and not a file or a pipe?
 - [`term.size(): Dict`](term.md#size): How many rows and columns of text fit into the terminal: 24 and 80 where there is none.
-- [`term.colours(on: Bool? := none): Bool`](term.md#colours): Does `paint` give colours?
+- [`term.use_color(on: Bool? := none): Bool`](term.md#use_color): Does `paint` give colours?
 - [`term.paint(text: String, how: String): String`](term.md#paint): A text in a colour.
 - [`term.plain(text: String): String`](term.md#plain): A text without colours and other commands for the terminal.
 - [`term.width(text: String): Int`](term.md#width): How many columns a text takes in a terminal.
@@ -292,14 +292,30 @@ Colours, tables and questions in a terminal. [More](term.md)
 
 Run other programs, feed them, and keep what they say. [More](process.md)
 
-- [`process.pipeline(commands: [[String]], options: Dict): Dict`](process.md#pipeline): Run several programs at once, each reading what the one before it writes, as `a | b | c` does in a shell.
-- [`process.run(argv: [String], options: Dict): Dict`](process.md#run): Run one program and wait for it.
+- [`process.pipeline(commands: [[String]], options: Dict := {}): Dict`](process.md#pipeline): Run several programs at once, each reading what the one before it writes, as `a | b | c` does in a shell.
+- [`process.run(argv: [String], options: Dict := {}): Dict`](process.md#run): Run one program and wait for it.
+
+## std/errors
+
+Taking an error apart. [More](errors.md)
+
+- [`errors.kind(err: String): String`](errors.md#kind): The kind of an error with all its parts, `""` when the text does not begin with one.
+- [`errors.group(err: String): String`](errors.md#group): The first name of the kind.
+- [`errors.text(err: String): String`](errors.md#text): What happened, without the kind in front.
+- [`errors.is_kind(err: String, wanted: String): Bool`](errors.md#is_kind): Would `except _: wanted` take the error?
 
 ## std/test
 
 Checks for your own programs. [More](test.md)
 
-- [`test.suite(name: String): Dict`](test.md#suite): Begin a set of checks with this name.
+- [`test.eq(actual, expected, label := none)`](test.md#eq): Is this value `expected`?
+- [`test.ne(actual, unexpected, label := none)`](test.md#ne): Is this value anything but `unexpected`?
+- [`test.check(cond, label := none)`](test.md#check): Is `cond` true?
+- [`test.approx(actual: Int | Float, expected: Int | Float, eps: Int | Float := 0.000000001, label := none)`](test.md#approx): Do two numbers differ by `eps` at most?
+- [`test.raises(fn: Proc | Dict, kind: String := "", label := none): String`](test.md#raises): Does calling `fn` raise an error of this kind, or any if none is named?
+- [`test.skip(why: String)`](test.md#skip): Leave the test that is running, because it cannot be done here.
+- [`test.run(module: Dict, only: String := "", all: Bool := false): Dict`](test.md#run): Run the tests of a module: each proc whose name begins with `test_`, or only those with `only` in their names.
+- [`test.suite(name: String): Dict`](test.md#suite): The other way, for a program that is its own test: a set of checks that are counted, and go on after one that does not hold.
 
 ## std/time
 
@@ -344,7 +360,7 @@ Reading and writing JSON (RFC 8259). [More](json.md)
 
 - [`json.parse(text: String)`](json.md#parse): The value that a text in JSON stands for.
 - [`json.stringify(val): String`](json.md#stringify): A value as JSON on one line, without blanks: to send, or for a file with one value on each line.
-- [`json.pretty(val, indent_spaces: Int): String`](json.md#pretty): A value as JSON that people like to read: each thing on a line of its own, `indent_spaces` further in for each level.
+- [`json.pretty(val, indent_spaces: Int := 2): String`](json.md#pretty): A value as JSON that people like to read: each thing on a line of its own, `indent_spaces` further in for each level.
 
 ## std/csv
 

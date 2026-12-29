@@ -4278,7 +4278,9 @@ for kind in ohci uhci ehci; do
         timeout $((OSB_TIMEOUT * 4)) "$OSB_W/old-usb_card" "$OSB_W/oldcards-$kind.sock" 24000 ${cards[$kind]} recorder \
             > "$OSB_W/oldcards-$kind.txt" 2>&1 &
         osb_says "^recorder: plugged in" "$OSB_W/oldcards-$kind.txt"
+        # It has to be gone before the machine is: else it may say that nobody has set up the recorder.
         kill $!
+        wait $! 2>/dev/null
         osb_stop
     ) &
 done

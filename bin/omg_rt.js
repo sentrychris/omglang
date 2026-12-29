@@ -1063,23 +1063,33 @@ const _OMG_SURE = 9.2e18;
 function omg_low(a) {
     return typeof a === 'number' ? a | 0 : Number(BigInt.asIntN(32, _omg_big_operand(a, '&')));
 }
-function omg_low_add(a, b) {
+// `taken` is the place of the operator that takes the bits: what is no Int is wrong there.
+function _omg_low_of(r, taken) {
+    if (typeof r === 'number') return r | 0;
+    const before = omg_place;
+    omg_place = taken;
+    const low = omg_low(r);
+    omg_place = before;
+    return low;
+}
+function omg_low_add(a, b, taken) {
     if (typeof a === 'number' && typeof b === 'number') return (a | 0) + (b | 0) | 0;
-    return omg_low(omg_add(a, b));
+    return _omg_low_of(omg_add(a, b), taken);
 }
-function omg_low_sub(a, b) {
+function omg_low_sub(a, b, taken) {
     if (typeof a === 'number' && typeof b === 'number') return (a | 0) - (b | 0) | 0;
-    return omg_low(omg_sub(a, b));
+    return _omg_low_of(omg_sub(a, b), taken);
 }
-function omg_low_mul(a, b) {
+function omg_low_mul(a, b, taken) {
     if (typeof a === 'number' && typeof b === 'number') {
         const r = a * b;
         if (r < _OMG_SURE && r > -_OMG_SURE) return Math.imul(a, b);
     }
-    return omg_low(omg_mul(a, b));
+    return _omg_low_of(omg_mul(a, b), taken);
 }
-// The error of the addition is at `place`.
-function omg_low_mul_add(a, b, c, place) {
+// a * b + X: the place of the addition is `place`. The order is that of the arguments of
+// omg_low_mul with one more behind it.
+function omg_low_mul_add(a, b, place, c, taken) {
     if (typeof a === 'number' && typeof b === 'number' && typeof c === 'number') {
         const r = a * b;
         if (r < _OMG_SURE && r > -_OMG_SURE) return Math.imul(a, b) + (c | 0) | 0;
@@ -1088,18 +1098,18 @@ function omg_low_mul_add(a, b, c, place) {
     omg_place = place;
     const sum = omg_add(r, c);
     omg_place = before;
-    return omg_low(sum);
+    return _omg_low_of(sum, taken);
 }
-function omg_low_shl(a, b) {
+function omg_low_shl(a, b, taken) {
     if (typeof a === 'number' && b >= 0 && b < 32 && typeof b === 'number') return a << b;
-    return omg_low(omg_shl(a, b));
+    return _omg_low_of(omg_shl(a, b), taken);
 }
-function omg_low_shr(a, b) {
+function omg_low_shr(a, b, taken) {
     if (typeof a === 'number' && b >= 0 && b < 32 && typeof b === 'number') {
         if ((a | 0) === a) return a >> b;
         if ((a >>> 0) === a) return a >>> b | 0;
     }
-    return omg_low(omg_shr(a, b));
+    return _omg_low_of(omg_shr(a, b), taken);
 }
 
 // === Indexing / slicing ====================================================
@@ -2310,21 +2320,19 @@ function omg_disk_sync() {
     omg_panic('RuntimeError', 'disk_sync is not supported in the JS runtime');
 }
 
-// What was opened to append may only append on Windows. So the file is opened once more
-// by its name, if that still leads to the same one.
-function _omg_truncate_named(h, size) {
-    let other;
-    try {
-        other = _omg_fs.openSync(h.path, 'r+');
-        const a = _omg_fs.fstatSync(other, { bigint: true }), b = _omg_fs.fstatSync(h.made, { bigint: true });
-        if (a.ino !== b.ino || a.dev !== b.dev) return false;
-        _omg_fs.ftruncateSync(other, size);
-        return true;
-    } catch (e) {
-        return false;
-    } finally {
-        if (other !== undefined) _omg_fs.closeSync(other);
+// Windows lets a handle that was opened to append do that and nothing else.
+// The same file is opened once more there, to cut it.
+function _omg_cut(fd, size, h) {
+    if (!_omg_on_windows || h.own !== undefined || !h.mode.startsWith('a')) {
+        _omg_fs.ftruncateSync(fd, size);
+        return;
     }
+    const again = _omg_fs.openSync(h.path, 'r+');
+    try {
+        const [a, b] = [fd, again].map((f) => _omg_fs.fstatSync(f, { bigint: true }));
+        if (a.ino !== b.ino || a.dev !== b.dev) throw new Error('another file has its name now');
+        _omg_fs.ftruncateSync(again, size);
+    } finally { _omg_fs.closeSync(again); }
 }
 
 // file_truncate(handle, size): cut a file to that length, or make it that
@@ -2335,11 +2343,8 @@ function omg_file_truncate(handle, size) {
     }
     const h = _omg_file_of(handle, 'file_truncate');
     if (size < 0) omg_panic('ValueError', 'file_truncate: a file has no negative length');
-    try { _omg_fs.ftruncateSync(h.own !== undefined ? h.own : h.made, Number(size)); }
-    catch (e) {
-        if (_omg_on_windows && h.mode.startsWith('a') && _omg_truncate_named(h, Number(size))) return null;
-        omg_panic('ValueError', 'file_truncate: ' + ((e && e.code) || 'error'));
-    }
+    try { _omg_cut(h.own !== undefined ? h.own : h.made, Number(size), h); }
+    catch (e) { omg_panic('ValueError', 'file_truncate: ' + ((e && e.code) || 'error')); }
     return null;
 }
 

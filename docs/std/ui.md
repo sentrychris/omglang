@@ -16,8 +16,8 @@ win.show(ui.set(ui.Column([ui.labelled(name), greet]), {pad: 16, gap: 12}))
 win.run()
 ```
 
-A window looks the same on Linux, macOS and Windows and needs nothing else on the
-computer. It can be used from the keyboard alone.
+A window looks the same on Linux, macOS and Windows. Linux and Windows need nothing else
+for it, a Mac needs an X server such as XQuartz. It can be used from the keyboard alone.
 
 A window shows one widget, and that holds others: a `Column` or a `Row` of buttons,
 fields and texts. `ui.set(widget, {...})` changes how a widget is and gives it back.
@@ -111,6 +111,8 @@ Without these two it is as large as what it shows needs.
 - `show(widget)`: what is in it
 - `run()`: open it, and come back when it is closed
 - `quit()`: close it
+- `tick()`: draw what has changed and call what is due, without waiting: before
+  `save_picture`, and in tests
 - `set_title(text)`
 - `after(ms, fn)`, `every(ms, fn)`: call a proc later, once or again and again. They
   give a number with which `cancel(number)` stops it

@@ -9,8 +9,8 @@ These modules come with OMG. A program imports what it needs, under a name of it
 import "std/str" as str
 import "std/list" as list
 
-emit str.wrap("The quick brown fox jumps over the lazy dog.", 20)[0]    # The quick brown fox
-emit list.sort(["pear", "apple", "fig"])                                # [apple, fig, pear]
+emit str.pad_left("7", 3, "0")                # 007
+emit list.sort(["pear", "apple", "fig"])      # [apple, fig, pear]
 ```
 
 To look for something: [all of it on one page](all.md). What needs no import, such as `length`,
@@ -44,6 +44,7 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/cli`](cli.md) | What a program is told on the command line. |
 | [`std/term`](term.md) | Colours, tables and questions in a terminal. |
 | [`std/process`](process.md) | Run other programs, feed them, and keep what they say. |
+| [`std/errors`](errors.md) | Taking an error apart. |
 | [`std/test`](test.md) | Checks for your own programs. |
 
 ## Dates

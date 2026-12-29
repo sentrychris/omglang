@@ -38,13 +38,15 @@ The program has to be found, so either it is in a directory of `PATH` or its who
 path stands where `omg-lsp` is below. The first two were tried as they are here;
 the others follow what their manuals say.
 
-**Neovim** (tried with 0.9.5), in `init.lua`:
+**Neovim** (tried with 0.9.5: [`tests/lsp/neovim.sh`](../../tests/lsp/neovim.sh) does it again), in
+`init.lua`:
 
 ```lua
 vim.filetype.add({ extension = { omg = 'omg' } })
 vim.api.nvim_create_autocmd('FileType', {
   pattern = 'omg',
   callback = function()
+    vim.bo.expandtab, vim.bo.shiftwidth, vim.bo.commentstring = true, 4, '# %s'
     local top = vim.fs.find({ 'omg.toml', '.git' }, { upward = true })[1]
     vim.lsp.start({ name = 'omg-lsp', cmd = { 'omg-lsp' }, root_dir = top and vim.fs.dirname(top) or vim.fn.getcwd() })
   end,
@@ -83,8 +85,8 @@ roots = ["omg.toml"]
 language-servers = ["omg-lsp"]
 ```
 
-**VS Code** has an extension for OMG with a server of its own
-([`vscode/`](../../vscode/)), from which this one has learned.
+**VS Code** has [an extension for OMG](../../vscode/README.md) with this server in it,
+compiled to JavaScript. There is nothing to install or to configure.
 
 ### Settings
 
@@ -137,6 +139,8 @@ completion works in the middle of a line that is not finished.
 | File | What it is |
 | ---- | ---------- |
 | `lsp.omg` | The program: its options and the start |
+| `embedded.omg` | The way in for a program that has the server inside of it, as the VS Code extension has |
+| `pipes.omg` | All waiting, reading and writing, and starting the second process: by itself, or with procs that the program around it gives |
 | `server.omg` | Reads messages, keeps texts, answers, says when which problems are looked for |
 | `rpc.omg` | Messages with their lengths, addresses of files |
 | `answers.omg` | What is found, in the words of the protocol |
@@ -152,8 +156,7 @@ completion works in the middle of a line that is not finished.
 | `kinds.omg` | The second process, which looks at kinds of values with `src/types.omg` |
 | `semantic.omg` | Colours by meaning |
 | `render.omg` | What is shown about something, as Markdown |
-| `format.omg` | The formatter, also behind `tools/dev/omg-fmt.omg` |
-| `words.omg` | What is said about builtins, keywords and operators. **Generated**: change `vscode/server/src/builtins.ts` or `language.ts`, then run `node tools/lsp/make_words.mjs` |
+| `words.omg` | What is said about builtins, keywords and operators, written by hand |
 
 From the compiler it takes the tables of keywords, builtins and types, how an
 import is resolved, and the hints of `src/diagnostics.omg`. The lexer and the
@@ -161,9 +164,18 @@ parser are its own, since those of the compiler have no places in a line and sto
 first error; the tests hold both to the same first error on thousands of broken
 files.
 
-A new builtin goes into `vscode/server/src/builtins.ts` as before, and then
-`make_words.mjs` has to be run. New syntax needs `lexer.omg` and `tree.omg`, and
+A new builtin goes into `words.omg`, with an example. The suite runs that, and compares
+what it prints with what stands behind `# →`; an example that needs a network, a terminal or
+the like says `runs: false`. New syntax needs `lexer.omg` and `tree.omg`, and
 usually `analysis.omg`. The suite notices when any of it was forgotten.
+
+### As JavaScript
+
+`omg --emit-js` makes the same server for Node, and
+[`vscode/server/src/host.ts`](../../vscode/server/src/host.ts) runs it. The server goes
+straight on and waits where it has to, and Node cannot wait for a pipe. So it has a thread of its own, and
+the main thread has the pipes. The kinds of values are looked at in one more thread
+instead of a second process. The suite runs against it as well (`npm test` in `vscode/`).
 
 ## How fast
 
@@ -183,6 +195,16 @@ whole answer. One piece of text (`x`, ` + 1` or `(`) is typed at the end of some
 About one answer in a hundred takes longer, up to 90 ms, because memory is collected
 just then.
 
+As JavaScript in Node 22, measured in the same way on 2026-12-29:
+
+| | `src/compiler.omg` | `tools/browser/page.omg` |
+| - | - | - |
+| Problems after opening | 383 ms | 272 ms |
+| Problems after a change | 16 ms, 36 ms | 11 ms, 41 ms |
+| Colours after a change | 27 ms, 41 ms | 17 ms, 24 ms |
+| Completion after a change | 33 ms, 76 ms | 18 ms, 42 ms |
+| Memory | 286 MB | 341 MB |
+
 All uses of a name in this repository take 10 to 100 ms, a name that hundreds of files
 use up to two seconds.
 
@@ -200,20 +222,5 @@ use up to two seconds.
   dot in front, are left out.
 - The trees of files that are not open are kept for about 4 MB of text. While they are
   collected again the server can stand still for up to a tenth of a second.
-- It has been built and tested on Linux. The parts that differ on Windows
-  (addresses with a drive, pipes) are written for it but have not been tried there.
-
-## Beside the server of the VS Code extension
-
-The two were compared on all files of this repository, whole and broken at random
-([how](../../tests/lsp/README.md#beside-the-typescript-server)). In files without an error the problems are the
-same, but for three kinds that only this one finds: kinds of values, a variable that gets
-two different types, and a class with the name of a type. Otherwise this one says more in these cases:
-
-- In a file with a syntax error it shows all of them that it can tell apart, and
-  the other problems that are certain. The extension shows the first one.
-- It knows the members of what a call or an index gives back in more places, offers types
-  behind a `:`, and offers `else`, `elif`, `except` and `finally` only where one can
-  follow.
-- It finds uses through imports with `../` in them that the extension misses.
-- `in` and `as` have an explanation, and that of `proc` knows about default values.
+- Its tests pass on Linux (x86-64 and 64-bit ARM) and on Windows. Nobody has used it
+  with an editor on Windows, and on macOS it has not been tried at all.
