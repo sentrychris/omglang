@@ -85,8 +85,9 @@ Running `omg --check foo.omg` stops after parsing and runs the static
 checker (`check_file` in `compiler.omg`) across the entry file and every
 imported module, reporting undefined names and static-module export or
 argument-count mismatches without executing the program. When every name
-is right, `src/types.omg` reads the same trees and reports lines that
-cannot be right because of the kinds of their values.
+is right, `src/types.omg` and `src/flow.omg` read the same trees and report
+lines that cannot be right because of the kinds of their values: the first
+looks at each proc by itself, the second follows values from one to the next.
 
 ## Stage 3 — Bytecode (`.omgb`)
 
