@@ -1,0 +1,531 @@
+;;;omg
+
+# web/markdown.omg: Markdown as HTML, for the pages of the website
+#
+#   import "markdown.omg" as markdown
+#   alloc page := markdown.convert(read_file("docs/07-debugging.md"), {})
+#   emit page.title     # the first heading, as text
+#   emit page.html      # everything behind it
+#   emit page.heads     # [{level: 2, id: "tracebacks", html: "Tracebacks"}, ...]
+#
+# It reads what the pages in docs/ are written in, which is what GitHub
+# shows: headings, paragraphs, lists in lists, tables, quotes, code between
+# fences or set in, lines across, links, pictures, code, bold and slanted text. HTML in
+# a text is shown as it is written, not obeyed. Headings get the names that
+# GitHub gives them, so that a link to one leads there on both.
+#
+# The hooks are procs, and each may be left out:
+#
+#   link(href)          where a link leads instead
+#   code(lang, text, about)   the HTML of a block of code, or none for the usual
+#         one. `about.mark` is the text of a comment <!-- ... --> that stands
+#         right above, or "", and `about.output` that of a block ```output
+#         right behind it, or none.
+
+import "std/str" as str
+
+class Reader {
+    proc init(hooks) {
+        self.hooks := hooks
+        self.heads := []
+        self.ids := {}
+        self.title := none
+        self.mark := ""
+    }
+
+    # A name for a heading that no other has yet.
+    proc id_for(text) {
+        alloc id := heading_id(text)
+        alloc n := has_key(self.ids, id) ? self.ids[id] : 0
+        self.ids[id] := n + 1
+        return n == 0 ? id : f"{id}-{n}"
+    }
+
+    proc blocks(lines, tight) {
+        alloc out := []
+        alloc i := 0
+        alloc n := length(lines)
+        loop i < n {
+            alloc line := lines[i]
+            alloc bare := str.trim(line)
+            alloc mark := self.mark
+            if bare != "" { self.mark := "" }
+            if bare == "" {
+                i += 1
+            } elif bare[:4] == "<!--" {
+                alloc from := i
+                loop i < n and str_find(lines[i], "-->") < 0 { i += 1 }
+                self.mark := str.trim(str.replace_all(list_join(lines[from:i + 1], " ")[str_find(line, "<!--") + 4:], "-->", ""))
+                i += 1
+            } elif indent_of(line) >= 4 {
+                alloc text := []
+                loop i < n and (indent_of(lines[i]) >= 4 or str.trim(lines[i]) == "") {
+                    append(text, lines[i][4:])
+                    i += 1
+                }
+                append(out, self.code("", str.trim_right(list_join(text, "\n")), {mark: mark, output: none}))
+            } elif is_fence(bare) {
+                alloc block := read_fence(lines, i)
+                i := block.next
+                alloc output := none
+                alloc after := i
+                loop after < n and str.trim(lines[after]) == "" { after += 1 }
+                if block.lang == "omg" and after < n and str.trim(lines[after]) == "```output" {
+                    alloc said := read_fence(lines, after)
+                    output := said.text
+                    i := said.next
+                }
+                append(out, self.code(block.lang, block.text, {mark: mark, output: output}))
+            } elif head_level(bare) > 0 {
+                alloc level := head_level(bare)
+                alloc text := str.trim(str.trim_right(bare[level:]))
+                loop str.ends_with(text, "#") and str_find(text, " ") >= 0 { text := str.trim(text[:-1]) }
+                alloc html := self.inline(text)
+                if level == 1 and self.title == none {
+                    self.title := plain(html)
+                    self.id_for(self.title)
+                } else {
+                    alloc id := self.id_for(plain(html))
+                    append(self.heads, {level: level, id: id, html: html})
+                    append(out, f"<h{level} id=\"{escape(id)}\">{html}<a class=\"anchor\" href=\"#{escape(id)}\" aria-hidden=\"true\" tabindex=\"-1\">#</a></h{level}>")
+                }
+                i += 1
+            } elif is_rule(bare) {
+                append(out, "<hr />")
+                i += 1
+            } elif bare[0] == ">" {
+                alloc inner := []
+                loop i < n and str.trim(lines[i]) != "" and not starts_block(lines, i) or i < n and str.trim(lines[i])[:1] == ">" {
+                    alloc l := str.trim_left(lines[i])
+                    if l[:1] == ">" { l := l[1:2] == " " ? l[2:] : l[1:] }
+                    append(inner, l)
+                    i += 1
+                }
+                append(out, "<blockquote>\n" + self.blocks(inner, false) + "\n</blockquote>")
+            } elif marker(line) != none {
+                alloc list := self.list(lines, i)
+                append(out, list.html)
+                i := list.next
+            } elif is_table(lines, i) {
+                alloc rows := []
+                loop i < n and str.trim(lines[i]) != "" and str_find(lines[i], "|") >= 0 {
+                    append(rows, cells(lines[i]))
+                    i += 1
+                }
+                append(out, self.table(rows))
+            } else {
+                alloc text := [str.trim_left(line)]
+                i += 1
+                loop i < n and str.trim(lines[i]) != "" and not starts_block(lines, i) {
+                    append(text, str.trim_left(lines[i]))
+                    i += 1
+                }
+                alloc html := self.inline(str.trim_right(list_join(text, "\n")))
+                append(out, tight ? html : f"<p>{html}</p>")
+            }
+        }
+        return list_join(out, "\n")
+    }
+
+    proc code(lang, text, about) {
+        if has_key(self.hooks, "code") {
+            alloc html := self.hooks.code(lang, text, about)
+            if html != none { return html }
+        }
+        alloc out := f"<pre class=\"code\"><code>{escape(text)}</code></pre>"
+        return about.output == none ? out : out + f"\n<pre class=\"code\"><code>{escape(about.output)}</code></pre>"
+    }
+
+    proc list(lines, from) {
+        alloc first := marker(lines[from])
+        alloc items := []
+        alloc loose := false
+        alloc i := from
+        alloc n := length(lines)
+        loop i < n {
+            alloc at := marker(lines[i])
+            if at == none or at.ordered != first.ordered or at.indent > first.indent + 3 { break }
+            alloc item := [lines[i][at.width:]]
+            i += 1
+            alloc blank := false
+            loop i < n {
+                alloc line := lines[i]
+                if str.trim(line) == "" {
+                    blank := true
+                    append(item, "")
+                } elif indent_of(line) >= at.width {
+                    # A blank line between two parts of one item, not one that
+                    # stands inside of its code or of a list in it.
+                    if blank and indent_of(line) == at.width and marker(line) == none and not is_fence(str.trim(line)) { loose := true }
+                    append(item, line[at.width:])
+                    blank := false
+                } elif blank or marker(line) != none or starts_block(lines, i) {
+                    break
+                } else {
+                    append(item, str.trim_left(line))
+                }
+                i += 1
+            }
+            append(items, item)
+            if blank and i < n and marker(lines[i]) != none and marker(lines[i]).indent == first.indent and marker(lines[i]).ordered == first.ordered {
+                loose := true
+            }
+        }
+        alloc tag := first.ordered ? "ol" : "ul"
+        alloc start := first.ordered and first.number != 1 ? f" start=\"{first.number}\"" : ""
+        alloc html := [f"<li>{self.blocks(item, not loose)}</li>" for item in items]
+        return {html: f"<{tag}{start}>\n" + list_join(html, "\n") + f"\n</{tag}>", next: i}
+    }
+
+    proc table(rows) {
+        alloc sides := [side_of(c) for c in rows[1]]
+        alloc out := ["<div class=\"table-wrap\"><table>"]
+        proc row(cells, tag) {
+            alloc line := []
+            for i, side in sides {
+                append(line, f"<{tag}{side}>{self.inline(i < length(cells) ? cells[i] : "")}</{tag}>")
+            }
+            return "<tr>" + list_join(line, "") + "</tr>"
+        }
+        if list_join(rows[0], "") != "" { append(out, "<thead>" + row(rows[0], "th") + "</thead>") }
+        append(out, "<tbody>")
+        for r in rows[2:] { append(out, row(r, "td")) }
+        append(out, "</tbody></table></div>")
+        return list_join(out, "\n")
+    }
+
+    # ---- inside of a line ----
+
+    proc inline(s) {
+        alloc out := []
+        alloc i := 0
+        alloc n := length(s)
+        loop i < n {
+            alloc c := s[i]
+            if c == "\\" and i + 1 < n and s[i + 1] == "\n" {
+                append(out, "<br />\n")
+                i += 2
+            } elif c == "\\" and i + 1 < n and s[i + 1] in "\\`*_{}[]()<>#+-.!|~\"'$%&,/:;=?@^" {
+                append(out, escape(s[i + 1]))
+                i += 2
+            } elif c == "`" {
+                alloc ticks := run_of(s, i)
+                alloc end := code_end(s, i)
+                if end < 0 {
+                    append(out, s[i:i + ticks])
+                    i += ticks
+                } else {
+                    alloc text := str.replace_all(s[i + ticks:end - ticks], "\n", " ")
+                    if length(text) > 2 and text[0] == " " and text[-1] == " " { text := text[1:-1] }
+                    append(out, f"<code>{escape(text)}</code>")
+                    i := end
+                }
+            } elif c == "[" or c == "!" and i + 1 < n and s[i + 1] == "[" {
+                alloc at := c == "!" ? i + 1 : i
+                alloc close := bracket_end(s, at)
+                alloc target := close > 0 ? target_at(s, close) : none
+                if target != none {
+                    alloc href := has_key(self.hooks, "link") ? self.hooks.link(target.href) : target.href
+                    if c == "!" {
+                        append(out, f"<img src=\"{escape(href)}\" alt=\"{escape(plain(self.inline(s[at + 1:close - 1])))}\" loading=\"lazy\" />")
+                    } else {
+                        append(out, f"<a href=\"{escape(href)}\">{self.inline(s[at + 1:close - 1])}</a>")
+                    }
+                    i := target.next
+                } elif c == "[" and close > 0 and is_rule_name(s[i + 1:close - 1]) {
+                    # A rule of the specification: the first time it stands in
+                    # front of the rule, and later ones lead there.
+                    alloc name := s[i + 1:close - 1]
+                    alloc id := has_key(self.ids, name) ? "" : f" id=\"{name}\""
+                    self.ids[name] := 1
+                    append(out, f"<a class=\"rule\"{id} href=\"#{name}\">{name}</a>")
+                    i := close
+                } else {
+                    append(out, c)
+                    i += 1
+                }
+            } elif c == "<" and (s[i + 1:i + 9] == "https://" or s[i + 1:i + 8] == "http://") and str_find(s, ">", i) > 0 {
+                alloc end := str_find(s, ">", i)
+                append(out, f"<a href=\"{escape(s[i + 1:end])}\">{escape(s[i + 1:end])}</a>")
+                i := end + 1
+            } elif c == "h" and (s[i:i + 8] == "https://" or s[i:i + 7] == "http://") and (i == 0 or not str.is_alnum(s[i - 1])) {
+                alloc end := i
+                loop end < n and not str.is_space(s[end]) and s[end] != "<" { end += 1 }
+                loop s[end - 1] in ".,:;!?'\"*_~" or s[end - 1] == ")" and not "(" in s[i:end] { end -= 1 }
+                append(out, f"<a href=\"{escape(s[i:end])}\">{escape(s[i:end])}</a>")
+                i := end
+            } elif c == "*" or c == "_" {
+                alloc width := run_of(s, i) >= 2 ? 2 : 1
+                alloc end := strong_end(s, i, width)
+                if end < 0 {
+                    append(out, list_join([c for _ in 0..run_of(s, i)], ""))
+                    i += run_of(s, i)
+                } else {
+                    alloc tag := width == 2 ? "strong" : "em"
+                    append(out, f"<{tag}>{self.inline(s[i + width:end])}</{tag}>")
+                    i := end + width
+                }
+            } elif c == " " and s[i:i + 3] == "  \n" {
+                append(out, "<br />\n")
+                i += 3
+            } else {
+                append(out, escape(c))
+                i += 1
+            }
+        }
+        return list_join(out, "")
+    }
+}
+
+# ---- lines ----
+
+proc indent_of(line) {
+    return length(line) - length(str.trim_left(line))
+}
+
+proc is_fence(bare) {
+    return bare[:3] == "```" or bare[:3] == "~~~"
+}
+
+# The code between two fences. A fence in a list is set in, and its code with it.
+proc read_fence(lines, from) {
+    alloc bare := str.trim(lines[from])
+    alloc ticks := run_of(bare, 0)
+    alloc indent := indent_of(lines[from])
+    alloc out := []
+    alloc i := from + 1
+    loop i < length(lines) {
+        alloc line := str.trim(lines[i])
+        if line[:3] == bare[:3] and run_of(line, 0) >= ticks and run_of(line, 0) == length(line) { break }
+        append(out, lines[i][indent_of(lines[i]) < indent ? indent_of(lines[i]) : indent:])
+        i += 1
+    }
+    return {lang: str.split(str.trim(bare[ticks:]) + " ", " ")[0], text: list_join(out, "\n"), next: i + 1}
+}
+
+# 2 for "## Something", 0 for what is no heading.
+proc head_level(bare) {
+    alloc n := 0
+    loop n < length(bare) and bare[n] == "#" { n += 1 }
+    return n >= 1 and n <= 6 and n < length(bare) and bare[n] == " " ? n : 0
+}
+
+proc is_rule(bare) {
+    alloc c := bare[0]
+    if not c in "-*_" { return false }
+    alloc count := 0
+    for x in bare {
+        if x == c { count += 1 } elif x != " " { return false }
+    }
+    return count >= 3
+}
+
+# What a line of a list begins with: {ordered, number, indent, width}, or none.
+proc marker(line) {
+    alloc indent := indent_of(line)
+    alloc bare := line[indent:]
+    if length(bare) < 2 { return none }
+    if bare[0] in "-*+" and bare[1] == " " {
+        return {ordered: false, number: 0, indent: indent, width: indent + 1 + spaces(bare, 1)}
+    }
+    alloc n := 0
+    loop n < length(bare) and str.is_digit(bare[n]) { n += 1 }
+    if n == 0 or n > 9 or n + 1 >= length(bare) or not bare[n] in ".)" or bare[n + 1] != " " { return none }
+    return {ordered: true, number: int(bare[:n]), indent: indent, width: indent + n + 1 + spaces(bare, n + 1)}
+}
+
+# How many spaces stand there. More than four belong to code that is set in.
+proc spaces(s, from) {
+    alloc n := 0
+    loop from + n < length(s) and s[from + n] == " " { n += 1 }
+    return n > 4 ? 1 : n
+}
+
+# Whether something other than more text of a paragraph begins with this line.
+proc starts_block(lines, i) {
+    alloc bare := str.trim(lines[i])
+    if is_fence(bare) or head_level(bare) > 0 or bare[0] == ">" or bare[:4] == "<!--" or is_rule(bare) { return true }
+    alloc at := marker(lines[i])
+    return at != none and (not at.ordered or at.number == 1) or is_table(lines, i)
+}
+
+proc is_table(lines, i) {
+    if i + 1 >= length(lines) or str_find(lines[i], "|") < 0 { return false }
+    alloc below := str.trim(lines[i + 1])
+    if below == "" or not "|" in below or not "-" in below { return false }
+    for c in below {
+        if not c in "|-: " { return false }
+    }
+    return true
+}
+
+# The cells of a line of a table. A stroke in a cell is written \|, in code too.
+proc cells(line) {
+    alloc s := str.trim(line)
+    if s[:1] == "|" { s := s[1:] }
+    alloc out := []
+    alloc cell := []
+    alloc i := 0
+    loop i < length(s) {
+        if s[i] == "\\" and i + 1 < length(s) and s[i + 1] == "|" {
+            append(cell, "|")
+            i += 1
+        } elif s[i] == "|" {
+            append(out, str.trim(list_join(cell, "")))
+            cell := []
+        } else {
+            append(cell, s[i])
+        }
+        i += 1
+    }
+    alloc last := str.trim(list_join(cell, ""))
+    if last != "" { append(out, last) }
+    return out
+}
+
+proc side_of(cell) {
+    if cell[-1:] != ":" { return "" }
+    return cell[:1] == ":" ? " class=\"mid\"" : " class=\"num\""
+}
+
+# ---- inside of a line ----
+
+# How often the character at i is repeated there.
+proc run_of(s, i) {
+    alloc n := 0
+    loop i + n < length(s) and s[i + n] == s[i] { n += 1 }
+    return n
+}
+
+# Behind the end of the code that begins at i, or -1.
+proc code_end(s, i) {
+    alloc ticks := run_of(s, i)
+    alloc at := i + ticks
+    loop at < length(s) {
+        if s[at] != "`" {
+            at += 1
+        } elif run_of(s, at) == ticks {
+            return at + ticks
+        } else {
+            at += run_of(s, at)
+        }
+    }
+    return -1
+}
+
+# Behind the bracket that closes the one at i, or -1.
+proc bracket_end(s, i) {
+    alloc depth := 0
+    loop i < length(s) {
+        if s[i] == "\\" {
+            i += 1
+        } elif s[i] == "`" and code_end(s, i) > 0 {
+            i := code_end(s, i) - 1
+        } elif s[i] == "[" {
+            depth += 1
+        } elif s[i] == "]" {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    return -1
+}
+
+# "(where it leads)" at i: {href, next}, or none.
+proc target_at(s, i) {
+    if s[i:i + 1] != "(" { return none }
+    alloc depth := 0
+    alloc at := i
+    loop at < length(s) {
+        if s[at] == "(" { depth += 1 } elif s[at] == ")" {
+            depth -= 1
+            if depth == 0 { break }
+        }
+        at += 1
+    }
+    if at >= length(s) { return none }
+    alloc inner := str.trim(s[i + 1:at])
+    alloc blank := str_find(inner, " ")
+    if blank > 0 { inner := inner[:blank] }
+    if inner[:1] == "<" and inner[-1:] == ">" { inner := inner[1:-1] }
+    return {href: inner, next: at + 1}
+}
+
+# Where the stars or strokes at i are closed, or -1.
+proc strong_end(s, i, width) {
+    alloc c := s[i]
+    alloc n := length(s)
+    if i + width >= n or str.is_space(s[i + width]) { return -1 }
+    if c == "_" and i > 0 and str.is_alnum(s[i - 1]) { return -1 }
+    alloc at := i + width
+    loop at < n {
+        if s[at] == "\\" {
+            at += 2
+        } elif s[at] == "`" and code_end(s, at) > 0 {
+            at := code_end(s, at)
+        } elif s[at] == c {
+            alloc run := run_of(s, at)
+            alloc open := at + run < n and not str.is_space(s[at + run])
+            alloc closes := not str.is_space(s[at - 1]) and not (c == "_" and open and str.is_alnum(s[at + run]))
+            if closes and (run == width or run == 3) { return at + run - width }
+            at += run
+        } else {
+            at += 1
+        }
+    }
+    return -1
+}
+
+# Whether it is the name of a rule, like names.once.
+proc is_rule_name(s) {
+    if not "." in s or s[0] == "." or s[-1] == "." { return false }
+    for c in s {
+        if not (c >= "a" and c <= "z" or c >= "0" and c <= "9" or c in "._-") { return false }
+    }
+    return true
+}
+
+# ---- text and HTML ----
+
+proc escape(s) {
+    if not ("&" in s or "<" in s or ">" in s or "\"" in s) { return s }
+    alloc out := []
+    for c in s {
+        append(out, c == "&" ? "&amp;" : c == "<" ? "&lt;" : c == ">" ? "&gt;" : c == "\"" ? "&quot;" : c)
+    }
+    return list_join(out, "")
+}
+
+# The text of HTML that `inline` has made.
+proc plain(html) {
+    alloc out := []
+    alloc inside := false
+    for c in html {
+        if c == "<" { inside := true } elif c == ">" { inside := false } elif not inside { append(out, c) }
+    }
+    alloc s := list_join(out, "")
+    for [name, c] in [["&lt;", "<"], ["&gt;", ">"], ["&quot;", "\""], ["&amp;", "&"]] { s := str.replace_all(s, name, c) }
+    return s
+}
+
+# The name that GitHub gives a heading: small letters, a stroke for each
+# space, and no marks but strokes.
+proc heading_id(text) {
+    alloc out := []
+    for c in str.to_lower(text) {
+        if c == " " { append(out, "-") } elif str.is_alnum(c) or c in "-_" or ascii(c) > 0xbf { append(out, c) }
+    }
+    return list_join(out, "")
+}
+
+proc convert(text, hooks) {
+    alloc reader := Reader(hooks)
+    alloc html := reader.blocks(str.split(str.replace_all(text, "\r\n", "\n"), "\n"), false)
+    return {title: reader.title ?? "", html: html, heads: reader.heads}
+}
+
+# One line of text without a paragraph around it.
+proc convert_line(text, hooks) {
+    return Reader(hooks).inline(text)
+}
