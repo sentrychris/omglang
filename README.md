@@ -1334,6 +1334,17 @@ Its tests (`npm test` in `vscode/`) compare the language server with the
 compiler: the builtin list, the syntax errors, and every example shown
 in a hover. See [`vscode/README.md`](vscode/README.md).
 
+### Other editors
+
+[`tools/lsp`](tools/lsp/README.md) is a language server written in OMG, for
+every editor that knows the Language Server Protocol (Neovim, Emacs, Vim, Helix
+and others). It can do what the extension's server can, and also shows what
+`omg --check` finds:
+
+```sh
+bin/omg --build tools/lsp/lsp.omg omg-lsp
+```
+
 ---
 
 ## What's in this repo
