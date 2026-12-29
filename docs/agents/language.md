@@ -216,8 +216,8 @@ Rules:
 - `try` may have `except` blocks, `finally`, or both (`try`/`except`/
   `finally`). `except err: Kind | Kind` takes errors of these kinds only
   (there is no `except Kind`: a kind comes behind a name and a colon, and
-  `_` is a name). The first that fits runs. One without kinds takes all, so
-  it has to be the last. An error that none of them takes goes on, and is not
+  `_` is a name). The first that fits runs. One without kinds takes all but
+  `CancelledError`, so it has to be the last. An error that none of them takes goes on, and is not
   changed by that. A `finally` block always executes whether the `try` or
   `except` exits normally, raises an uncaught error (which is re-raised
   preserving its exact error kind), or transfers control via `return`,
@@ -726,8 +726,10 @@ OMG ships 21 zero-dependency pure-OMG standard library modules:
   the block has caught other errors in between.
   Elsewhere, also in a proc that is written in the block, it is a
   RuntimeError without a text.
-- `try`/`except e` catches everything, `except e: KeyError` errors of that
-  kind. `e` is a string: `"Kind: message"`. To look at the kind some other
+- `try`/`except e` catches everything but a `CancelledError`, `except e: KeyError`
+  errors of that kind. A `CancelledError` tells what runs to end, so it goes on through
+  every `except` that does not name it (`finally` runs). Raise other kinds for
+  errors of your own. `e` is a string: `"Kind: message"`. To look at the kind some other
   way compare the front, `e[0:9] == "KeyError:"`. Never compare the message.
 - `omg --check` says when an `except` is for a kind that nothing in the
   program raises and that is nearly one that is (`KeyEror`).

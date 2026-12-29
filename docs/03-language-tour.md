@@ -668,6 +668,11 @@ A kind can have parts, with a dot between them: `raise("ConfigError.Missing", te
 Then `except err: ConfigError` takes it together with every other `ConfigError`, and
 `except err: ConfigError.Missing` that one alone.
 
+One kind is not for an `except` without kinds: `CancelledError`, which tells
+work to end that others no longer wait for. It goes on through all blocks that do
+not name it, and `finally` runs on its way. Raise other kinds for errors of
+your own.
+
 **Uncaught** errors print a Python-style traceback to stderr — file,
 line, its text, and the chain of `proc` calls that led to the failure — before
 the program exits non-zero. Catching with `try`/`except` suppresses the
