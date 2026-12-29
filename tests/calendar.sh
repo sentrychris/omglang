@@ -113,6 +113,8 @@ unset OMG_SCALE OMG_THEME OMG_LANGUAGE
 # The programs themselves, on a screen that nobody sees: they take what they are given, and one
 # that is started again hands it to the one that is open.
 mkdir -p "$W/programs/home" "$W/programs/run"
+printf '#!/bin/sh\n{ echo "$@"; cat; } > "$OMG_OUTLINE-printed"\n' > "$W/bin/omg-print"
+chmod +x "$W/bin/omg-print"
 sed "s|TEST|$W/programs|g; s|BIN|$W/bin|g; s|HERE|$REPO_ROOT|g" tests/calendar/programs.script > "$W/programs/script"
 HOME="$W/programs/home" XDG_RUNTIME_DIR="$W/programs/run" OMG_AGENDA="$W/programs/run/agenda" OMG_OUTLINE="$W/programs/said" \
     "$W/bin/omg-desktop" --script "$W/programs/script" 2>&1 | grep -v "^DISPLAY=" > "$W/programs/out" &
@@ -160,6 +162,7 @@ cal_said "on the disk, addresses, invitations, times in words" "$W/invite.out"
 assert_eq "the command omg-agenda" "$(cat tests/calendar/command.txt)" "$(cat "$W/command.out")"
 assert_eq "a day that is none" "omg-calendar: 2027-02-30 is not a date such as 2027-03-05" "$("$W/bin/omg-calendar" --day 2027-02-30 2>&1)"
 assert_eq "the calendar and the contacts start, and take what they are given" "calendar contacts" "$(xargs < "$W/programs/out")"
+assert_eq "what is printed is a whole PDF file" "%PDF-1.7 %%EOF" "$(sed -n '2p;$p' "$W/programs/said-printed" | xargs)"
 cal_said "the calendar with the mouse and the keys" "$W/window/out"
 for n in 31 32; do cal_said "  and somebody who does anything" "$W/window-$n/out"; done
 cal_said "the contacts with the mouse and the keys" "$W/contacts/out"
