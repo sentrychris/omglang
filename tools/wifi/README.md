@@ -24,7 +24,7 @@ It drives the adapter, speaks IEEE 802.11 with the access points and does the en
 | --- | --- |
 | Inside the computer | Intel Wireless-AC 9461, 9462 and 9560 in notebooks with a processor of the 11th generation ("Tiger Lake", the device 8086:a0f0). 2.4 and 5 GHz. The same device can also be a Wi-Fi 6 AX201, which has another radio and does not work yet: `omg-wifi` says so then |
 | On USB | Sticks with the chip MediaTek MT7601U, which are small and cheap. 2.4 GHz only. When one is plugged in as the system starts, it is used and not the card inside |
-| How fast | Intel's cards with 802.11n: up to 150 Mbit/s in the air on two channels of 5 GHz, 72 on one (one antenna). **That was only tried with an imitated card**; the real one has worked with the older rates so far. The MT7601U with the rates of 802.11g, up to 54 Mbit/s. About half of such a number gets through |
+| How fast | Intel's cards with one antenna: up to 433 Mbit/s in the air with 802.11ac, on four channels of 5 GHz at once; up to 150 with 802.11n on two channels there, and 72 on 2.4 GHz. **That was only tried with an imitated card**; the real one has worked with the older rates so far. The MT7601U with the rates of 802.11g, up to 54 Mbit/s. About half of such a number gets through |
 | Saving power | Intel's cards sleep between beacons while the computer runs on its battery, see [below](#sleeping-between-beacons). **Only tried with an imitated card** |
 | Networks | Open, WPA2 and WPA3 with a password, WPA2 and WPA3 mixed. "WPA/WPA2" as well, where only the frames for everybody use the old cipher. Networks that hide their name |
 | Not | WEP and the first WPA, which protect nobody. Networks that want a name and a password for each person (802.1X, "enterprise"). "Enhanced open" (OWE). Being an access point |
@@ -111,9 +111,11 @@ To add a chip, write a radio as `station.omg` describes it and add it to `CHIPS`
 
 The program inside such a card does a good part of the work. It goes through the channels by itself when it is told to look for networks, comes back in between when we are in one, stays with an access point, sends a frame again until it has arrived, and knows what is allowed in which country. So a radio can say that it `looks` by itself, and then `station.omg` leaves that to it. It could do the ciphers too. Here `omg-wifi` does them, for these cards as for the others.
 
-802.11n is fast because of two things. The rates are higher, and on 5 GHz a second channel can go with the first. And up to 64 frames go out together and get one answer. When we send, the card does all of that: it finds the best rate, asks the access point whether it takes many at a time, and sends again what is missing. We only put ordinary traffic into a queue of its own, where the number of each frame has to be that of its place. When we receive, the access point asks *us*: the station answers, tells the card to write down what arrives (`radio.heap`), and puts the frames in order (`lib/heaps.omg`), because one that was sent again comes behind others.
+802.11n and 802.11ac are fast because of two things. The rates are higher, and on 5 GHz a second channel can go with the first, or with 802.11ac three more. And up to 64 frames go out together and get one answer. When we send, the card does all of that: it finds the best rate, asks the access point whether it takes many at a time, and sends again what is missing. We only put ordinary traffic into a queue of its own, where the number of each frame has to be that of its place. When we receive, the access point asks *us*: the station answers, tells the card to write down what arrives (`radio.heap`), and puts the frames in order (`lib/heaps.omg`), because one that was sent again comes behind others.
 
-Cards and access points can disagree about this, so there are two ways back. If ten frames get no answer and nothing has come for 20 seconds, the station joins once more and does without 802.11n at this access point. If the card itself fails twice while it does 802.11n, the service does without it until the next start.
+An access point says in its beacons how many channels it uses, in one way for 802.11n and in another for 802.11ac. `frames.fast` makes of it what both sides can do. Whoever says that he knows 802.11ac is spoken to on all channels that the access point uses. So we only say it when we can use them all: when the card may do that in this country (it says so when it is told the country), and when what the access point says of itself fits together. Otherwise it is 802.11n.
+
+Cards and access points can disagree about this, so there are ways back. If ten frames get no answer and nothing has come for 20 seconds, the station joins once more and does without 802.11ac at this access point, and if that was not it, without 802.11n. If the card itself fails twice while it does 802.11ac, the service does without it until the next start, and after two more times without 802.11n.
 
 An antenna in a notebook lies on somebody's lap. So the maker of the computer measures how strongly the card may send there, and writes that into the tables of the firmware (ACPI, methods `WRDS` and `WGDS`). The card does not know it and the driver has to tell it. `omg-wifi` asks [`omg-power`](../power/README.md), which can read those tables, before it starts such a card, and what they say is in the log:
 
@@ -125,7 +127,7 @@ The other line that is possible there is that the maker has set no limits. Those
 
 What is not there:
 
-- 802.11ac, which Intel's cards could do, and more than two channels at once. Two channels on 2.4 GHz are left out on purpose: there they are in the way of nearly everybody.
+- Eight channels at once, and sending in one direction ("beamforming"), which only helps with an access point that has several antennas. Two channels on 2.4 GHz are left out on purpose: there they are in the way of nearly everybody.
 - Sending many at a time where management frames are protected, as always with WPA3. The card asks for it by itself, and only our program has the key for the question. So sending is slower there; receiving is not. This is what we expect of a real card; nobody has seen it.
 - Saving power with an adapter on USB. It stays awake. While the computer sleeps it is in no network, whatever the adapter.
 - Other tables of the maker of the computer. `PPAG` would let the card send more than usual, and Linux only follows it on computers of some makers. `EWRD` has more sets of limits for programs that know where the computer lies. Linux also looks for the limits in variables of the firmware, where some newer computers have them; we do not.
@@ -162,8 +164,9 @@ It has no name, no address and nothing about the password. Networks have numbers
 | `4 key 1` | The first message of the handshake. `our key` or `another key` after it: some access points say which main key they mean, and it is ours or not. When it is not, the password is another one, or the network has one for each device |
 | `5 arrived`, `5 lost` | Our answer, and whether the access point has acknowledged it |
 | `6 key 3` | The third message: the access point has found our proof right |
-| `802.11n, 40 MHz` | We do 802.11n together, on two channels, or `20 MHz` on one. Without this it is the older way |
-| `without 802.11n, because nothing came back with it` | We were in with 802.11n, and nothing got through |
+| `802.11ac, 80 MHz` | We do 802.11ac together, on four channels, or `802.11n`, on two (`40 MHz`) or one (`20 MHz`). Without this it is the older way |
+| `802.11ac there is 012a000000` | It is 802.11n, although the access point knows 802.11ac: either this card may not use four channels there, or what the access point says does not fit together. This is what it says: the first byte is 0 for up to two channels and 1 for four or more, the second one the number in the middle of the four |
+| `without 802.11ac, because nothing came back with it` | We were in with 802.11ac, and nothing got through. The next time it can say the same of 802.11n |
 | `7000 thrown out: 15` | It has sent us away, with its reason |
 | `in`, `not in` | How it ended |
 
@@ -198,11 +201,11 @@ Then three programs belong together: the card, an access point, and QEMU, where 
 
 ```sh
 pci_wifi 7201 7202 tools/wifi/firmware/iwlwifi-QuZ-a0-jf-b0-77.ucode    # tests/fixtures/os/pci_wifi.omg
-point 7202 Home wpa2/wpa3 "a good password" 36 fast 1                    # tests/wifi/point.omg
+point 7202 Home wpa2/wpa3 "a good password" 36 faster 1                  # tests/wifi/point.omg
 qemu-system-x86_64 -M q35 ... -device qemu-xhci,addr=14.0,multifunction=on -device pci-wire,addr=14.3,port=7201
 ```
 
-In December 2026 this was run with OMG OS and with Linux 7.3.11, whose own driver takes the card for a Wireless-AC 9461 and works with it. What both drivers wrote to it, all orders and registers, was compared, and where ours differed without a reason it was corrected. Linux tells newer cards about networks with newer orders, and this one too. OpenBSD uses the older ones with the same file, and so do we. For the comparison Linux was made to use them as well, by one line (`iwl_mvm_has_mld_api`). With 802.11n both give the same orders in the same order now. The comparison showed one that we had wrong: that many frames come at a time is told to this file with an order of its own (`O_HEAP`), and the older way is for older files.
+In December 2026 this was run with OMG OS and with Linux 7.3.11, whose own driver takes the card for a Wireless-AC 9461 and works with it. What both drivers wrote to it, all orders and registers, was compared, and where ours differed without a reason it was corrected. Linux tells newer cards about networks with newer orders, and this one too. OpenBSD uses the older ones with the same file, and so do we. For the comparison Linux was made to use them as well, by one line (`iwl_mvm_has_mld_api`). With 802.11n and 802.11ac both give the same orders in the same order now, except that Linux takes longer frames. The comparison showed one that we had wrong: that many frames come at a time is told to this file with an order of its own (`O_HEAP`), and the older way is for older files. And one that both the driver and the imitation did not know: whether four channels are allowed is not only a mark of each channel, but also one in the answer about the country.
 
 With `-acpitable file=pci_wifi.aml`, made from [`pci_wifi.asl`](../../tests/fixtures/os/pci_wifi.asl), the computer has limits for the transmitter of this card. Linux and OMG OS tell them to the card with the same 44 and 32 bytes.
 
