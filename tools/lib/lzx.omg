@@ -1,0 +1,351 @@
+;;;omg
+
+# tools/lib/lzx.omg
+#
+# Unpacks LZX and XPRESS, with which Windows packs its own programs ("Compact OS", `compact /exe`)
+# and what is in its images for installing.
+#
+#     lzx.unpack(b, size)                # LZX, as it is in such files: at most 32768 bytes
+#     lzx.unpack_xpress(b, size)         # XPRESS with Huffman's codes: at most 65536 bytes
+#
+# Both say "this byte" or "so many bytes that were here so far back", in codes that are shorter for
+# what is frequent. XPRESS has one code for a piece. LZX has blocks, each with codes for
+# itself, remembers the last three distances, and writes the targets of calls in programs as places
+# rather than distances, because those are the same more often.
+#
+# After Microsoft's descriptions: [MS-XCA] 2.2 for XPRESS, and [MS-PATCH] 2 for LZX. That is a later kind of
+# LZX. Those of Windows' images are different in this: nothing goes over from one piece to the next, calls are
+# always written as places, a block is 32768 bytes long if its first bit says so and has its length in 16 bits otherwise,
+# and nothing is longer than 257 bytes.
+
+alloc FAST := 10                        # codes up to so many bits are looked up at once
+alloc MOST := 16                        # the longest code
+
+alloc WINDOW := 32768
+alloc SLOTS := 30                       # how many kinds of distances there are in so many bytes
+alloc MAIN := 256 + 8 * SLOTS
+alloc LENGTHS := 249
+alloc CALLS := 12_000_000               # as if every program had so many bytes
+
+# The first distance of a kind, and how many bits say which of them it is.
+alloc SLOT_BITS := [i < 4 ? 0 : i // 2 - 1 for i in 0..SLOTS]
+alloc SLOT_BASE := _bases(SLOT_BITS)
+
+proc _bases(bits) {
+    alloc out := []
+    alloc n := 0
+    for k in bits {
+        append(out, n)
+        n += 1 << k
+    }
+    return out
+}
+
+proc _wrong() {
+    panic("damaged: compressed data")
+    return none
+}
+
+# --- codes ---------------------------------------------------------------------------------
+
+# From how long the code of each symbol is, 0 for one that does not come: shorter ones are first, and
+# those of the same length in the order of their symbols. `quick` has for the next bits
+# symbol << 5 | length, or 0 when the code is longer than that (or there is none).
+class Code {
+    proc init(lengths) {
+        alloc count := list_repeat(0, MOST + 1)
+        for n in lengths { count[n] += 1 }
+        count[0] := 0
+        # Where the symbols of a length begin in `symbols`, and what the first code of it is.
+        alloc starts := list_repeat(0, MOST + 2)
+        alloc first := list_repeat(0, MOST + 2)
+        for n in 1..MOST + 1 {
+            starts[n + 1] := starts[n] + count[n]
+            first[n + 1] := (first[n] + count[n]) << 1
+            if first[n] + count[n] > 1 << n { _wrong() }
+        }
+        alloc symbols := list_repeat(0, starts[MOST + 1])
+        alloc next := starts[:]
+        for i, n in lengths {
+            if n > 0 {
+                symbols[next[n]] := i
+                next[n] += 1
+            }
+        }
+        alloc quick := []
+        for n in 1..FAST + 1 {
+            alloc many := 1 << (FAST - n)
+            for i in starts[n]..starts[n + 1] {
+                alloc e := symbols[i] << 5 | n
+                for _ in 0..many { append(quick, e) }
+            }
+        }
+        for _ in length(quick)..1 << FAST { append(quick, 0) }
+        self.quick := quick
+        self.count := count
+        self.starts := starts
+        self.first := first
+        self.symbols := symbols
+    }
+
+    # The same for a code that is longer, from the next 16 bits.
+    proc slow(bits) {
+        for n in FAST + 1..MOST + 1 {
+            alloc k := (bits >> (MOST - n)) - self.first[n]
+            if k >= 0 and k < self.count[n] { return self.symbols[self.starts[n] + k] << 5 | n }
+        }
+        return _wrong()
+    }
+}
+
+# Bits come in pairs of bytes, the lower byte first, and from the highest bit on. `have` of them are waiting
+# in `word`. Behind the end are zeros: it is the size of what comes out that says when it is over.
+class Bits {
+    proc init(b) {
+        self.b := b
+        self.at := 0
+        self.word := 0
+        self.have := 0
+    }
+
+    proc more() {
+        alloc [b, at] := [self.b, self.at]
+        self.word := (self.word << 16 | (at + 1 < length(b) ? b[at] | b[at + 1] << 8 : 0)) & 0xFFFF_FFFF_FFFF
+        self.have += 16
+        self.at := at + 2
+        return none
+    }
+
+    # The next n, at most 16.
+    proc take(n) {
+        if self.have < n { self.more() }
+        self.have -= n
+        return self.word >> self.have & (1 << n) - 1
+    }
+
+    proc symbol(code) {
+        if self.have < 16 { self.more() }
+        alloc bits := self.word >> (self.have - 16) & 0xFFFF
+        alloc e := code.quick[bits >> (MOST - FAST)]
+        if e == 0 { e := code.slow(bits) }
+        self.have -= e & 31
+        return e >> 5
+    }
+}
+
+# n bytes at `to` again that are `back` bytes in front of it. The two may overlap: then they repeat.
+proc _again(out, to, back, n) {
+    if back > to or to + n > length(out) { _wrong() }
+    if back >= n {
+        bytes_copy(out, to - back, out, to, n)
+        return none
+    }
+    for i in to..to + n { out[i] := out[i - back] }
+    return none
+}
+
+# --- XPRESS --------------------------------------------------------------------------------
+
+proc unpack_xpress(b, size) {
+    if length(b) < 256 or size > 65536 { _wrong() }
+    alloc lengths := []
+    for at in 0..256 {
+        append(lengths, b[at] & 15)
+        append(lengths, b[at] >> 4)
+    }
+    alloc code := Code(lengths)
+    alloc quick := code.quick
+    alloc out := bytes_repeat(0, size)
+    # There are always 16 bits waiting, because long lengths are between the bits, in whole
+    # bytes: where they are depends on how much has been read.
+    alloc end := length(b)
+    alloc [at, word, have, to] := [256, 0, 0, 0]
+    loop to < size {
+        loop have < 16 or at == 258 {
+            word := (word << 16 | (at + 1 < end ? b[at] | b[at + 1] << 8 : 0)) & 0xFFFF_FFFF_FFFF
+            have += 16
+            at += 2
+        }
+        alloc bits := word >> (have - 16) & 0xFFFF
+        alloc e := quick[bits >> (MOST - FAST)]
+        if e == 0 { e := code.slow(bits) }
+        have -= e & 31
+        e := e >> 5
+        if e < 256 {
+            out[to] := e
+            to += 1
+            continue
+        }
+        if have < 16 {
+            word := (word << 16 | (at + 1 < end ? b[at] | b[at + 1] << 8 : 0)) & 0xFFFF_FFFF_FFFF
+            have += 16
+            at += 2
+        }
+        alloc n := e & 15
+        alloc k := (e >> 4) & 15
+        if n == 15 {
+            if at >= end { _wrong() }
+            n := b[at] + 15
+            at += 1
+            if n == 270 {
+                if at + 2 > end { _wrong() }
+                n := b[at] | b[at + 1] << 8
+                at += 2
+                if n < 15 { _wrong() }          # with 0 comes a longer one, which is more than a piece has
+            }
+        }
+        have -= k
+        alloc back := (1 << k) | word >> have & (1 << k) - 1
+        _again(out, to, back, n + 3)
+        to += n + 3
+    }
+    return out
+}
+
+# --- LZX -----------------------------------------------------------------------------------
+
+# New lengths for the codes of symbols from..to. They are written as differences from those
+# of the block before, with a code of their own.
+proc _lengths(bits, lengths, from, to) {
+    alloc code := Code([bits.take(4) for _ in 0..20])
+    alloc at := from
+    loop at < to {
+        alloc what := bits.symbol(code)
+        alloc [n, many] := [0, 1]
+        if what == 17 { many := 4 + bits.take(4) } elif what == 18 { many := 20 + bits.take(5) } else {
+            if what == 19 {
+                many := 4 + bits.take(1)
+                what := bits.symbol(code)
+                if what > 16 { _wrong() }
+            }
+            n := (lengths[at] - what + 17) % 17
+        }
+        if at + many > to { _wrong() }
+        for i in at..at + many { lengths[i] := n }
+        at += many
+    }
+    return none
+}
+
+proc unpack(b, size) {
+    if size > WINDOW { _wrong() }
+    alloc out := bytes_repeat(0, size)
+    alloc bits := Bits(b)
+    alloc main := list_repeat(0, MAIN)
+    alloc long := list_repeat(0, LENGTHS)
+    alloc last := [1, 1, 1]
+    alloc to := 0
+    loop to < size {
+        alloc kind := bits.take(3)
+        alloc many := bits.take(1) == 1 ? WINDOW : bits.take(16)
+        if many == 0 or many > size - to { _wrong() }
+        if kind == 3 {
+            to := _plain(bits, out, to, many, last)
+        } elif kind == 1 or kind == 2 {
+            alloc low := kind == 2 ? Code([bits.take(3) for _ in 0..8]) : none
+            _lengths(bits, main, 0, 256)
+            _lengths(bits, main, 256, MAIN)
+            _lengths(bits, long, 0, LENGTHS)
+            _block(bits, out, to, to + many, last, [Code(main), Code(long), low])
+            to += many
+        } else { _wrong() }
+    }
+    _calls(out)
+    return out
+}
+
+# Bytes as they are, behind the three distances. They begin with a whole pair of bytes, and there is always
+# at least one bit in front of them that says nothing.
+proc _plain(bits, out, to, many, last) {
+    alloc b := bits.b
+    bits.at -= 2 * (bits.have // 16)
+    if bits.have % 16 == 0 { bits.at += 2 }
+    bits.have := 0
+    alloc at := bits.at
+    if at + 12 + many > length(b) { _wrong() }
+    for i in 0..3 { last[i] := b[at + 4 * i] | b[at + 4 * i + 1] << 8 | b[at + 4 * i + 2] << 16 | b[at + 4 * i + 3] << 24 }
+    bytes_copy(b, at + 12, out, to, many)
+    bits.at := at + 12 + many + many % 2
+    return to + many
+}
+
+proc _block(bits, out, to, stop, last, codes) {
+    alloc [code, long, low] := codes
+    alloc quick := code.quick
+    alloc b := bits.b
+    alloc end := length(b)
+    alloc [at, word, have] := [bits.at, bits.word, bits.have]
+    alloc [r0, r1, r2] := last
+    loop to < stop {
+        if have < 16 {
+            word := (word << 16 | (at + 1 < end ? b[at] | b[at + 1] << 8 : 0)) & 0xFFFF_FFFF_FFFF
+            have += 16
+            at += 2
+        }
+        alloc next := word >> (have - 16) & 0xFFFF
+        alloc e := quick[next >> (MOST - FAST)]
+        if e == 0 { e := code.slow(next) }
+        have -= e & 31
+        e := e >> 5
+        if e < 256 {
+            out[to] := e
+            to += 1
+            continue
+        }
+        bits.at := at
+        bits.word := word
+        bits.have := have
+        alloc n := (e & 7) + 2
+        if n == 9 { n += bits.symbol(long) }
+        alloc slot := (e - 256) >> 3
+        alloc back := r0
+        if slot == 1 {
+            back := r1
+            r1 := r0
+            r0 := back
+        } elif slot == 2 {
+            back := r2
+            r2 := r0
+            r0 := back
+        } elif slot > 2 {
+            alloc k := SLOT_BITS[slot]
+            back := SLOT_BASE[slot] - 2 + (low != none and k >= 3 ? (bits.take(k - 3) << 3) + bits.symbol(low) : bits.take(k))
+            r2 := r1
+            r1 := r0
+            r0 := back
+        }
+        at := bits.at
+        word := bits.word
+        have := bits.have
+        if n > stop - to or back < 1 { _wrong() }
+        _again(out, to, back, n)
+        to += n
+    }
+    bits.at := at
+    bits.word := word
+    bits.have := have
+    last[0] := r0
+    last[1] := r1
+    last[2] := r2
+    return none
+}
+
+# Behind each byte E8, which is a call in a program for Intel's processors, is where it leads. That was made
+# into a place in the piece, and is a distance again here.
+proc _calls(out) {
+    alloc [i, end] := [0, length(out) - 10]
+    loop i < end {
+        if out[i] != 0xE8 {
+            i += 1
+            continue
+        }
+        alloc v := out[i + 1] | out[i + 2] << 8 | out[i + 3] << 16 | out[i + 4] << 24
+        if v >= 0x8000_0000 { v -= 0x1_0000_0000 }
+        if v >= -i and v < CALLS {
+            v := v >= 0 ? v - i : v + CALLS
+            for k in 0..4 { out[i + 1 + k] := v >> (8 * k) & 255 }
+        }
+        i += 5
+    }
+    return none
+}
