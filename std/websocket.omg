@@ -123,6 +123,7 @@ class Socket {
         self._heard := clock_ms()
         self._asked := -1               # when we asked whether it is there, or -1
         self._writes := false
+        self._hears := false           # a task is in `receive`
         self._error := ""               # what every call says from now on
         c.timeout_ms := options.timeout_ms
         c.deadline := none
@@ -160,7 +161,9 @@ class Socket {
                 }
             }
             if until != none and (wait < 0 or until - now < wait) { wait := until > now ? until - now : 0 }
-            alloc came := self._c.waiting(wait)
+            self._hears := true
+            alloc came := false
+            try { came := self._c.waiting(wait) } finally { self._hears := false }
             if self._c == none { continue }     # another task has closed it meanwhile
             if came {
                 self._read()
@@ -179,6 +182,8 @@ class Socket {
     #     w.send(files.read_bytes("cat.png"))
     #     w.send(proc() { return file_read(f, 65536) })
     proc send(message: String | List | Proc) {
+        self._check()
+        self._look()
         self._check()
         alloc e := self._engine
         if type_of(message) != 7 {
@@ -226,6 +231,14 @@ class Socket {
         }
         self._error := ""
         return self._gone()
+    }
+
+    # Who only sends has to hear as well that the other side closes, or asks whether anybody is there.
+    # What comes stays for `receive`, and nothing more is read before it was taken.
+    proc _look() {
+        if self._hears or self._next < length(self._ready) or self._c == none { return none }
+        if self._c.waiting(0) { self._read() }
+        return none
     }
 
     proc _check() {
@@ -435,6 +448,52 @@ proc handshake(request: Dict, options: Dict := {}): Dict {
     h.engine := h.ok ? engines.Engine(false, {most: o.most, deflate: h.deflate}) : none
     dict_delete(h, "deflate")
     return h
+}
+
+# The answer of a server on [std/http](http.md) to a request for a WebSocket. When all is well, the
+# connection becomes one, and `work` gets the [Socket](#socket); when `work` ends, it is closed.
+#
+#     # (not run)
+#     app.get("/live", proc(req) {
+#         return websocket.answer(req, proc(w) {
+#             loop true {
+#                 alloc message := w.receive()
+#                 if message == none { break }
+#                 w.send("You said: " + message)
+#             }
+#         })
+#     })
+#
+# Each has a task of its own, so `work` may wait as long as it likes, and send to others. Hooks of
+# `before` run first, as for each request. A request that is none for a WebSocket, or
+# from a page of another site, gets the answer that says so, and `work` does not run. A visitor who
+# has gone is a NetError.Closed in `work`; you need not catch it. When the server stops, the
+# other side gets the code 1001, and `work` ends where it waits, with a CancelledError. The options
+# are those of [accept](#accept).
+#
+# The server has to run with `app.listen()`.
+proc answer(req: Dict, work: Proc, options: Dict := {}): Dict {
+    alloc o := _checked(options, [*_COMMON, "origins"])
+    alloc h := handshake(req, options)
+    if not h.ok {
+        alloc res := {status: h.status, headers: {"Content-Type": "text/plain; charset=utf-8"}, body: h.why + "\n"}
+        if h.status == 426 { res.headers := {**res.headers, "Upgrade": "websocket", "Sec-WebSocket-Version": "13"} }
+        if h.status == 405 { res.headers["Allow"] := "GET" }
+        return res
+    }
+    return {status: 101, reply: h.reply, take: proc(c, early: Bytes, at_the_end: Proc) {
+        alloc w := Socket(c, h.engine, o, req.peer, req.peer, early)
+        w.protocol := h.protocol
+        w.request := req
+        try { work(w) } except _: CancelledError {
+            at_the_end(1000, proc() { w.close(1001) })
+            raise()
+        } except {
+            w.close(1011)
+            raise()
+        }
+        w.close()
+    }}
 }
 
 # The server's side: makes a WebSocket of a connection that came.
