@@ -1,4 +1,4 @@
-<!-- Translated from English page 6239503d. -->
+<!-- Translated from English page 1004319d. -->
 
 # Máy ảnh
 
@@ -20,7 +20,7 @@ Cho thấy những gì webcam thấy, và chụp ảnh.
   phần lớn châu Á, 60 Hz ở Bắc Mỹ
 
 Máy ảnh bật chừng nào cửa sổ này còn mở, và tắt ngay khi bạn đóng nó. Không hình nào được giữ lại nếu bạn
-không chụp.
+không chụp. Chừng nào còn chương trình nào đó dùng máy ảnh, trên thanh có một máy ảnh màu đỏ.
 
 ## Khi không có hình
 
