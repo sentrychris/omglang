@@ -6,6 +6,10 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- K30. Started from a BIOS, OMG OS has the size that the screen says it has, as it
+  does from UEFI. It was always 1024x768. When the graphics card cannot show that size
+  it is the largest one of the same shape, and the desktop knows how large the screen
+  is in millimetres, for the size of its letters.
 - G55. When the clock is set, as at the start of a computer whose own clock
   is wrong, programs wait no longer and no shorter for that: messages stay
   for as long as they should, a program that is asked to end has its time,

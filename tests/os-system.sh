@@ -131,7 +131,7 @@ oss_start() {
     OSS_LOG="$OSS_W/$1.log"
     shift
     : > "$OSS_LOG"
-    "$OSS_QEMU" -m 256M -display none -vga std -drive "format=raw,file=$OSS_W/os.img" "$@" \
+    "$OSS_QEMU" -m 256M -display none -vga std -global VGA.xres=1024 -global VGA.yres=768 -drive "format=raw,file=$OSS_W/os.img" "$@" \
         -serial "file:$OSS_LOG" -serial null -serial null -monitor stdio < "$OSS_W/monitor" > "${OSS_LOG%.log}-qemu.out" 2>&1 &
     OSS_PID=$!
     exec 9> "$OSS_W/monitor"
