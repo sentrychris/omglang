@@ -44,7 +44,7 @@ machines() {
 # one of those did not get through all of it when there were two.
 boot() { BOOTS+=("{\"name\": \"$1\", \"logs\": \"$2\", \"boot\": \"$3\", \"suites\": \"$4\"}"); }
 boots() {
-    local whole="handheld-card os-arm os-system os-unix os-install os-sticks os-stick os-backup os-check os-self os-net os-ssh os-processors"
+    local whole="handheld-card os-arm os-system os-unix os-develop os-install os-sticks os-stick os-backup os-check os-self os-net os-ssh os-processors"
     boot "OMG-OS boots (QEMU), 1/2" os-boot-1 1/2 "os-boot"
     boot "OMG-OS boots (QEMU), 2/2" os-boot-2 2/2 "os os-boot"
     boot "OMG OS with its programs (QEMU), 1/2" os-programs-1 "" "--part 1/2 $whole"
