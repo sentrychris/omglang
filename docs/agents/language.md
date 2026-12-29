@@ -45,7 +45,7 @@ For a gentler tour with more prose, see
 | String | `"double quotes only"`, `f"hi {name}"`, may span lines. UTF-8, indexed by code point on all back ends (a source file that is not UTF-8 is a SyntaxError; `bytes_to_string` checks nothing); embedded NUL (`\0` / `chr(0)`) is preserved everywhere. Immutable | 4 |
 | List | `[1, "a", [2]]`, spread `[*a, *b]`, trailing comma allowed. Shared by reference | 5 |
 | Byte list | No literal: `bytes_repeat(0, n)`, `to_bytes(x)`. A list that holds only Ints 0..255, one byte each | 5 |
-| Dict | `{name: 1, "two words": 2}`, spread `{**d1, **d2}`. Keys are identifiers or string literals, always strings at run time. Insertion ordered. Shared by reference. Classes and class instances are dicts (a dict carrying `"__call__"` is callable) | 6 |
+| Dict | `{name: 1, "two words": 2}`, spread `{**d1, **d2}`. Keys are identifiers, words of the language (`{if: 1}`) or string literals, always strings at run time. Insertion ordered. Shared by reference. Classes and class instances are dicts (a dict carrying `"__call__"` is callable) | 6 |
 | Frozen dict | `freeze(d)`: read only, shallowly | 6 |
 | Proc | A top-level, nested, or anonymous `proc(...) { ... }`, or a closure | 7 |
 
@@ -86,8 +86,11 @@ there is no `e`, `%` or `_`. The fill character cannot be a bracket, a
 quote or `#`. An unknown format is a SyntaxError; a value that does not fit
 (`f"{"a":x}"`) a TypeError, and a negative width a ValueError.
 
-How values print with `emit`: strings without quotes, also inside
-lists (`[1, a, [2], {k: v}]`); none as nothing; an object as its class and
+How values print with `emit`, and what text `+` and f-strings make of them:
+strings as they are and none as nothing, but inside a list, dict or object as
+they are written in a program (`[1, "a", none, {k: "v", "two words": 2}]`, with
+`\"`, `\\`, `\n`, `\t`, `\r` and `\xNN` in the quotes). `"" + [x]` is the way to a
+quoted text, `list_join(xs, ", ")` to one without quotes. An object is its class and
 fields (`P {x: 1}`) or what its `__str__` gives, a class as `<class P>`, a proc
 as `<proc>`; floats with the fewest
 digits that read back as the same number, in plain decimal from `0.0001`

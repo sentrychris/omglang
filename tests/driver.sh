@@ -25,7 +25,7 @@ EOF
 # === Mode 1: omg <file.omg> ============================================
 section "Driver: omg <file.omg>"
 
-expected="args: [$TMPDIR_TEST/fixture.omg, foo, bar]
+expected="args: [\"$TMPDIR_TEST/fixture.omg\", \"foo\", \"bar\"]
 len: 3
 square(7) = 49"
 assert_stdout "compile and run with forwarded args" "$expected" \
@@ -50,7 +50,7 @@ section "Driver: omg <file.omgb>"
 
 # Compile fixture once, then run via the bytecode path.
 "$OMG_NATIVE" --compile "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture.omgb" >/dev/null
-expected="args: [$TMPDIR_TEST/fixture.omgb, x, y]
+expected="args: [\"$TMPDIR_TEST/fixture.omgb\", \"x\", \"y\"]
 len: 3
 square(7) = 49"
 assert_stdout "run precompiled bytecode" "$expected" \
@@ -59,11 +59,11 @@ assert_stdout "run precompiled bytecode" "$expected" \
 # === Machine code in memory, and omg --vm ==============================
 section "Driver: omg --vm"
 
-assert_stdout "--vm forwards arguments too" "args: [$TMPDIR_TEST/fixture.omg, x, y]
+assert_stdout "--vm forwards arguments too" "args: [\"$TMPDIR_TEST/fixture.omg\", \"x\", \"y\"]
 len: 3
 square(7) = 49" \
     "$OMG_NATIVE" --vm "$TMPDIR_TEST/fixture.omg" x y
-assert_stdout "--vm runs bytecode" "args: [$TMPDIR_TEST/fixture.omgb, x, y]
+assert_stdout "--vm runs bytecode" "args: [\"$TMPDIR_TEST/fixture.omgb\", \"x\", \"y\"]
 len: 3
 square(7) = 49" \
     "$OMG_NATIVE" --vm "$TMPDIR_TEST/fixture.omgb" x y
@@ -86,7 +86,7 @@ emit outer()
 EOF
 for way in "" --vm; do
     ways_out=$(echo "from stdin" | "$OMG_NATIVE" $way "$TMPDIR_TEST/ways.omg" a b 2>"$TMPDIR_TEST/ways.err") && ways_rc=0 || ways_rc=$?
-    assert_eq "omg ${way:-file.omg}: output, arguments and stdin" "[3, true, from stdin]" "$ways_out"
+    assert_eq "omg ${way:-file.omg}: output, arguments and stdin" '[3, true, "from stdin"]' "$ways_out"
     assert_eq "omg ${way:-file.omg}: an uncaught error → exit 1" "1" "$ways_rc"
     assert_eq "omg ${way:-file.omg}: the traceback" "line 10, column 6, in <top-level>
 line 7, column 18, in outer
@@ -339,7 +339,7 @@ is_executable "$TMPDIR_TEST/fixture-aot" && pass "--build produces an executable
 # first argument is its own path, which Windows spells its own way
 # (see assert_program_path), so that line is checked separately.
 aot_out=$("$TMPDIR_TEST/fixture-aot" p q 2>/dev/null)
-aot_self=$(printf '%s\n' "$aot_out" | sed -n '1s/^args: \[\(.*\), p, q\]$/\1/p')
+aot_self=$(printf '%s\n' "$aot_out" | sed -n '1s/^args: \["\(.*\)", "p", "q"\]$/\1/p' | sed 's/\\\\/\\/g')
 assert_program_path "AOT binary sees its own path and arguments" \
     "$TMPDIR_TEST/fixture-aot" "$aot_self"
 assert_eq "AOT binary produces correct output" \
@@ -532,14 +532,14 @@ many_says() {
     done | tr -d '\r'
 }
 many_wanted='shared begins
-[first, 2, 1, 7, x]
+["first", 2, 1, 7, "x"]
 first ends
 exit 0
 own begins
 shared begins
 of the second
 not yet
-[second, 1, 2]
+["second", 1, 2]
 exit 3
 third
 Traceback (most recent call last):
@@ -555,8 +555,8 @@ assert_eq "each program in it does what it does, and nothing of the others" "$ma
 if [ -z "$OMG_WINDOWS" ] && [ -z "${OMG_NATIVE_WRAPPED:-}" ]; then
     ln -s all "$MANY/first"
     ln -s all "$MANY/second"
-    assert_eq "a link to it is the program whose name that has" "[first, 2, 1, 7, a]" "$("$MANY/first" a | grep 7)"
-    assert_eq "with the arguments it would have" "[second, 1, 1]" "$("$MANY/second" | tail -n 1)"
+    assert_eq "a link to it is the program whose name that has" '["first", 2, 1, 7, "a"]' "$("$MANY/first" a | grep 7)"
+    assert_eq "with the arguments it would have" '["second", 1, 1]' "$("$MANY/second" | tail -n 1)"
 fi
 assert_contains "without a name it says which there are" "first, second, third" "$("$MANY/all" 2>&1)"
 assert_exit_code "and that is an error" 1 "$MANY/all" fourth
@@ -736,7 +736,7 @@ section "Driver: one stage at a time"
     fail "--compile didn't produce output"
 
 # `omg foo.omgb` runs the bytecode directly, with nothing written to disk.
-expected_vm="args: [$TMPDIR_TEST/fixture-direct.omgb, hi]
+expected_vm="args: [\"$TMPDIR_TEST/fixture-direct.omgb\", \"hi\"]
 len: 2
 square(7) = 49"
 assert_stdout "omg runs .omgb in-process" "$expected_vm" \
@@ -776,7 +776,7 @@ fi
 # And the resulting binary runs correctly. Its own path is checked
 # apart from the rest, as for the --build fixture above.
 direct_out=$("$TMPDIR_TEST/fixture-direct" z 2>/dev/null)
-direct_self=$(printf '%s\n' "$direct_out" | sed -n '1s/^args: \[\(.*\), z\]$/\1/p')
+direct_self=$(printf '%s\n' "$direct_out" | sed -n '1s/^args: \["\(.*\)", "z"\]$/\1/p' | sed 's/\\\\/\\/g')
 assert_program_path "binary built from --emit-c output sees its own path" \
     "$TMPDIR_TEST/fixture-direct" "$direct_self"
 assert_eq "binary built from --emit-c output runs" \

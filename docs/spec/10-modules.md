@@ -16,7 +16,7 @@ class Square { proc init(a) { self.a := a } }
 ;;;omg
 import "shapes.omg" as shapes
 emit [shapes.area(3), shapes.Square(2).a]       # [9, 2]
-emit dict_keys(shapes)          # [sides, area, Square]
+emit dict_keys(shapes)          # ["sides", "area", "Square"]
 shapes.area := none             # FrozenWriteError
 ```
 

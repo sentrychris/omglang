@@ -121,7 +121,7 @@ else
     dt_run keyboards "$DT/server"
     assert_eq "keyboards: what the server says" "" "$(cat "$DT/keyboards.out")"
     assert_eq "keyboards: what the program was told" "$(cat tests/desktop/typed.expected)" "$(dt_told "$DT/ktwo")"
-    assert_eq "keyboards: and the one behind it" "$(printf '%s\n' "[key, e, 0]" "[keyup, e, 0]" "[close]")" "$(dt_told "$DT/kone")"
+    assert_eq "keyboards: and the one behind it" "$(printf '%s\n' '["key", "e", 0]' '["keyup", "e", 0]' '["close"]')" "$(dt_told "$DT/kone")"
 
     dt_run access "$DT/server"
     assert_eq "without a mouse, or good eyes: what the server says" "$(cat tests/desktop/access.expected)" "$(cat "$DT/access.out")"

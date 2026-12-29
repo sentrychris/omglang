@@ -4297,6 +4297,51 @@ static void omg_out_puts(OmgOut *o, const char *s) {
     omg_out_write(o, s, strlen(s));
 }
 
+/* A String as it is written in a program. */
+static void omg_out_quoted(OmgOut *out, const char *p, size_t n) {
+    size_t from = 0;            /* not written yet */
+    omg_out_write(out, "\"", 1);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c >= 32 && c != '"' && c != '\\' && c != 127) continue;
+        char as[8];
+        int len = 2;
+        as[0] = '\\';
+        switch (c) {
+            case '\n': as[1] = 'n'; break;
+            case '\t': as[1] = 't'; break;
+            case '\r': as[1] = 'r'; break;
+            case '"': case '\\': as[1] = (char)c; break;
+            default: len = snprintf(as, sizeof(as), "\\x%02x", (unsigned)c); break;
+        }
+        omg_out_write(out, p + from, i - from);
+        omg_out_write(out, as, (size_t)len);
+        from = i + 1;
+    }
+    omg_out_write(out, p + from, n - from);
+    omg_out_write(out, "\"", 1);
+}
+
+/* A key as it can stand in a program: without quotes when it is a word. */
+static void omg_out_key(OmgOut *out, const char *p, size_t n) {
+    int word = n > 0 && !(p[0] >= '0' && p[0] <= '9');
+    for (size_t i = 0; word && i < n; i++) {
+        char c = p[i];
+        word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    }
+    if (word) omg_out_write(out, p, n);
+    else omg_out_quoted(out, p, n);
+}
+
+static void omg_out_value(OmgOut *out, Value v);
+
+/* What a List or Dict holds: as it is written in a program (ADR 103). */
+static void omg_out_inside(OmgOut *out, Value v) {
+    if (v.tag == OMG_STR) omg_out_quoted(out, v.v.s->data, v.v.s->len);
+    else if (v.tag == OMG_NONE) omg_out_write(out, "none", 4);
+    else omg_out_value(out, v);
+}
+
 static void omg_out_value(OmgOut *out, Value v) {
     char buf[64];
     switch (v.tag) {
@@ -4313,7 +4358,7 @@ static void omg_out_value(OmgOut *out, Value v) {
             omg_out_write(out, "[", 1);
             for (int i = 0; i < v.v.l->len; i++) {
                 if (i) omg_out_write(out, ", ", 2);
-                omg_out_value(out, v.v.l->items[i]);
+                omg_out_inside(out, v.v.l->items[i]);
             }
             omg_out_write(out, "]", 1);
             omg_print_depth--;
@@ -4349,9 +4394,9 @@ static void omg_out_value(OmgOut *out, Value v) {
                 if (!e->key || (name && e->klen == 9 && memcmp(e->key, "__class__", 9) == 0)) continue;
                 if (!first) omg_out_write(out, ", ", 2);
                 first = 0;
-                omg_out_write(out, e->key, e->klen);
+                omg_out_key(out, e->key, e->klen);
                 omg_out_write(out, ": ", 2);
-                omg_out_value(out, e->val);
+                omg_out_inside(out, e->val);
             }
             omg_out_write(out, "}", 1);
             omg_print_depth--;
