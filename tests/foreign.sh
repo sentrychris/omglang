@@ -166,7 +166,7 @@ all are: damaged: none of its first blocks is whole
 the volume is: damaged: one of its volumes
 and now: true
 [Older states of these files are in the folder .snapshots, which lists do not show.]
-[8, by hand:1, 2026-12-24-101500, com.apple.TimeMachine.2026-12-24-101500.backup], in a list: false
+[its number, by hand:1, 2026-12-24-101500, com.apple.TimeMachine.2026-12-24-101500.backup], in a list: false
 2026-12-24-101500: true
 by hand:1: true
 each file has its number: true
@@ -188,7 +188,7 @@ a link that nobody had written yet: link, 0 bytes
 after a crash: nothing
 when nobody knew of the newest changes: true
 or only of the first: true
-the last of them is damaged: nothing, older
+the last of them is damaged: nothing, not the newest
 in the middle: This disk was not ejected on the Mac, and its journal cannot be used. The latest changes are missing here." \
     "$("$FG_W/test" hfs "$FG_W/hfs.img" "$FG_W/hfs-crash.img" 2>&1 | tr -d '\r')"
 assert_eq "what Apple's own program has packed is unpacked" "158 bytes: true, and one more: damaged: compressed data
@@ -353,6 +353,17 @@ done
 # --- the command, without mounting anything ---
 
 fg_mount() { "$FG_W/omg-mount" "$@" 2>&1 | tr -d '\r'; }
+# Three volumes of a Mac. One of them is encrypted.
+gzip -dc "$FG_DISKS/apfs-several.pack.gz" > "$FG_W/several.pack"
+mkdir "$FG_W/several"
+"$FG_W/raid" unpack "$FG_W/several.pack" "$FG_W/several"
+assert_eq "an APFS with three volumes, one is encrypted: every file is the same" "" \
+    "$("$FG_W/test" list "$FG_W/several/1.img" "größe 1" 2>&1 | tr -d '\r' | grep '^/.*/' | LC_ALL=C sort | diff "$FG_DISKS/apfs-several.txt" - | head -8)"
+assert_eq "--look says so, with the hint" '{"kind":"apfs","label":"Secret"|"notes":["The hint for its password is: how large"],"locked":true,"ways":["password"],"ids":[],"optional":true}' \
+    "$(fg_mount --look "$FG_W/several/1.img" | sed 's/,"size.*"free":0,/|/')"
+assert_eq "without its password the others are there" "One/ Two/ One/ Two/" "$({ echo | fg_mount --input --list "$FG_W/several/1.img"; fg_mount --list "$FG_W/several/1.img" < /dev/null; } | awk '{ printf "%s%s", s, $2; s = " " }')"
+assert_eq "a wrong one opens nothing" "omg-mount: encrypted: That is not its password." "$(echo Größe 1 | fg_mount --input --list "$FG_W/several/1.img")"
+
 # The first byte is wrong, so only the second copy of what is in front of the files is right.
 cp "$FG_W/luks-2018.img" "$FG_W/luks-hurt.img"
 printf X | dd of="$FG_W/luks-hurt.img" bs=1 conv=notrunc 2> /dev/null
