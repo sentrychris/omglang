@@ -1,0 +1,246 @@
+;;;omg
+
+# omg-keys: the passwords that programs keep for whoever is logged in
+#
+#     omg-keys                      what is kept, without the passwords
+#     omg-keys open                 where nobody has opened it at the login
+#     omg-keys get mail/9f31c2a7    one of them
+#     omg-keys drop mail/9f31c2a7
+#     omg-keys password             another password for it
+#
+# This is also the program behind it (--serve), which has the open file (ring.omg) in its memory
+# and answers other programs (ask.omg). The login service starts it with the session and hands
+# it the password through a pipe, and the new one when somebody changes it. When the password
+# was changed by somebody else, an administrator, the file still has the old one: then it is
+# shut until somebody says the old one or gives up what is in it.
+
+import "../lib/own.omg" as own
+import "../lib/talk.omg" as talk
+import "../unix/lib/cmd.omg" as cmd
+import "../unix/lib/secret.omg" as secret
+import "ask.omg" as keys
+import "ring.omg" as ring
+import "std/json" as json
+import "std/str" as str
+
+cmd.st.usage := "[list]\n       omg-keys open|close|password\n       omg-keys get|drop NAME
+
+The passwords that programs keep for you, for mail servers for example. They are in
+~/.local/share/omg/keys.json, encrypted, and open when you log in with your password.
+
+  list       says what is kept, without the passwords (also with no word at all)
+  open       opens them where that did not happen at the login: over ssh, or after somebody
+             else has given you another password. Asks for the password that they have
+  close      nobody gets one any more until they are opened again
+  get        prints one
+  drop       forgets one
+  password   gives them another password. At the desktop, changing yours does that"
+
+# === the service =============================================================
+
+class Service {
+    proc init(door) {
+        self.door := door
+        self.talks := []
+        self.r := none
+        self.wish := none               # the password of the login, while the file has another
+        self.over := false
+    }
+
+    proc begin(password) {
+        alloc file := ring.place()
+        if not file_exists(file) {
+            self.r := ring.make(file, password)
+            return none
+        }
+        try { self.r := ring.open(file, password) } except e: KeysBroken { }
+        if self.r == none { self.wish := password }
+        return none
+    }
+
+    proc answer(m) {
+        match m["do"] {
+            case "state" { return {ok: true, state: self.r == none ? "shut" : "open"} }
+            case "open" {
+                if self.r != none { return {ok: true} }
+                try { self.r := ring.open(ring.place(), m.password) } except e: KeysBroken { return {ok: false, why: e[12:]} }
+                if self.r == none { return {ok: false, why: "That is not the password"} }
+                if self.wish != none { self.r.lock_with(self.wish) }
+                self.wish := none
+                return {ok: true}
+            }
+            case "fresh" {
+                if self.wish == none { return {ok: false, why: "It is open"} }
+                # not thrown away: somebody may remember
+                file_rename(ring.place(), ring.place() + ".old")
+                self.begin(self.wish)
+                self.wish := none
+                return {ok: true}
+            }
+            case "close" {
+                self.over := true
+                return {ok: true}
+            }
+            else { }
+        }
+        if self.r == none { return {ok: false, why: "shut"} }
+        match m["do"] {
+            case "get" {
+                alloc i := self.r.get(m.name)
+                return i == none ? {ok: false, why: "There is none with that name"} : {ok: true, value: i.value}
+            }
+            case "put" {
+                self.r.put(m.name, {value: m.value, label: m.label, when: time_ms()})      # time of day: when it was kept
+                return {ok: true}
+            }
+            case "drop" { return self.r.drop(m.name) ? {ok: true} : {ok: false, why: "There is none with that name"} }
+            case "names" { return {ok: true, names: [{name: n, label: i.label, when: i.when} for n, i in self.r.items]} }
+            case "change" {
+                # whoever sits down at an open session must not take it over
+                if ring.open(ring.place(), m.old) == none { return {ok: false, why: "That is not the password"} }
+                self.r.lock_with(m.new)
+                return {ok: true}
+            }
+            else { return {ok: false, why: "What?"} }
+        }
+    }
+
+    # `from` is the pipe of the login service, or none.
+    proc run(from) {
+        tcp_nonblocking(self.door, true)
+        loop not self.over {
+            alloc ready := tcp_poll([self.door, *(from == none ? [] : [from.h]), *[t.h for t in self.talks]], [], -1)[0]
+            if self.door in ready {
+                alloc h := -1
+                try { h := tcp_accept(self.door) } except e { }
+                if h >= 0 {
+                    alloc who := none
+                    try { who := tcp_peer_user(h) } except e { }
+                    if who == none or who.uid != user_ids().uid or length(self.talks) > 50 { tcp_close(h) } else {
+                        tcp_nonblocking(h, true)
+                        append(self.talks, talk.Talk(h))
+                    }
+                }
+            }
+            for t in self.talks {
+                for m in t.hear() ?? [] {
+                    alloc a := {ok: false, why: "What?"}
+                    try { a := self.answer(m) } except e { a := {ok: false, why: cmd.why(e)} }
+                    t.say(a)
+                }
+            }
+            self.talks := [t for t in self.talks if t.h != none]
+            if from != none {
+                alloc said := from.hear()
+                if said == none { return none }          # the session is over
+                for m in said { try { self.told(m) } except e { } }
+            }
+        }
+        return none
+    }
+    # From the login service: it knows that the new password is the right one.
+    proc told(m) {
+        if m["do"] != "change" { return none }
+        if self.r != none { self.r.lock_with(m.new) } else { self.wish := m.new }
+        return none
+    }
+}
+
+# `stays`: also without whoever has started it.
+proc serve(stays) {
+    # what is in here must not lie on the disk when it crashes
+    try { process_limit("core", 0, 0) } except e { }
+    if keys.place() == "" { cmd.fail("there is no place for the socket, because XDG_RUNTIME_DIR is not set") }
+    alloc input := file_open("/dev/fd/0", "rb")
+    alloc from := talk.Talk(input)
+    alloc first := []
+    loop first == [] {
+        tcp_poll([input], [], -1)
+        first := from.hear()
+        if first == none { return none }
+    }
+    if keys.state() != "" { cmd.fail("it runs already") }
+    try { file_remove(keys.place()) } except e { }
+    # who comes before it is open waits
+    alloc before := umask(0o077)
+    alloc door := tcp_listen("unix:" + keys.place(), 0)
+    umask(before)
+    alloc s := Service(door)
+    s.begin(first[0].password)
+    try { s.run(stays ? none : from) } finally { try { file_remove(keys.place()) } except e { } }
+    return none
+}
+
+# === the command =============================================================
+
+proc asked(what) {
+    alloc a := keys.ask(what)
+    if a == none { cmd.fail("nothing is open: `omg-keys open` does that") }
+    if not a.ok { cmd.fail(a.why == "shut" ? "they are shut, with an older password of yours: `omg-keys open` asks for it" : str.to_lower(a.why[0]) + a.why[1:]) }
+    return a
+}
+proc twice(question) {
+    alloc p := secret.ask(question)
+    if p == "" { cmd.fail("it needs a password") }
+    if secret.ask("The same again: ") != p { cmd.fail("these were two different ones") }
+    return p
+}
+
+proc open() {
+    alloc state := keys.state()
+    if state == "open" { return cmd.line("They are open.") }
+    if state == "shut" {
+        asked({"do": "open", password: secret.ask("The password that you had before: ")})
+        return none
+    }
+    if keys.place() == "" { cmd.fail("there is no place for the socket, because XDG_RUNTIME_DIR is not set") }
+    alloc p := none
+    if file_exists(ring.place()) {
+        p := secret.ask("Password: ")
+        if ring.open(ring.place(), p) == none { cmd.fail("that is not the password") }
+    } else { p := twice("A password for your passwords: ") }
+    alloc me := own.again(args)
+    if me == none { cmd.fail("this program cannot start itself") }
+    alloc child := process_start([*me, "--serve", "--stay"], {stdin: "pipe", stdout: "null", stderr: "null", session: true})
+    alloc b := string_bytes(json.stringify({password: p}) + "\n")
+    alloc at := 0
+    loop at < length(b) { at += tcp_write(child.stdin, b, at) }
+    tcp_close(child.stdin)
+    alloc start := clock_ms()
+    loop keys.state() == "" {
+        if clock_ms() - start > 20000 { cmd.fail("the program that keeps them does not start") }
+        sleep_ms(20)
+    }
+    return none
+}
+
+proc main() {
+    alloc words := args[1:]
+    if words == ["--serve"] or words == ["--serve", "--stay"] { return serve(length(words) == 2) }
+    if length(words) == 1 and words[0] in ["-h", "--help"] { cmd.help() }
+    if words == [] or words == ["list"] {
+        alloc names := asked({"do": "names"}).names
+        if names == [] { return cmd.line("Nothing is kept.") }
+        for n in names { cmd.line(f"{cmd.pad_right(n.name, 24)}  {n.label}") }
+        return none
+    }
+    if words == ["open"] { return open() }
+    if words == ["close"] {
+        asked({"do": "close"})
+        return none
+    }
+    if words == ["password"] {
+        asked({"do": "names"})
+        alloc old := secret.ask("The password now: ")
+        asked({"do": "change", old: old, new: twice("The new one: ")})
+        return none
+    }
+    if length(words) == 2 and words[0] == "get" { return cmd.line(asked({"do": "get", name: words[1]}).value) }
+    if length(words) == 2 and words[0] == "drop" {
+        asked({"do": "drop", name: words[1]})
+        return none
+    }
+    cmd.bad_usage(words[0] in ["get", "drop"] ? "which one?" : f"what is '{words[0]}'?")
+}
+
+cmd.run("omg-keys", main)

@@ -1,0 +1,120 @@
+;;;omg
+
+# tools/keys/ring.omg: the file with the passwords that programs keep for somebody
+#
+#     alloc r := ring.make(file, password)          # a new one, open
+#     r := ring.open(file, password)                # none when it is not the password
+#     r.put("mail/9f31c2a7", {value: "...", label: "Mail for ada@example.org"})
+#     emit r.get("mail/9f31c2a7").value
+#     r.lock_with(new_password)
+#
+# ~/.local/share/omg/keys.json:
+#
+#     {"omg-keys": 1, "salt": "..", "memory": 32768, "passes": 3, "key": "..", "items": ".."}
+#
+# `items` is all that is kept, as JSON, sealed with ChaCha20-Poly1305 and a key of 32 random
+# bytes. `key` is that key, sealed with one that Argon2id makes from the password. So another
+# password changes only `key`, and who has a copy of the file has to try passwords, each of
+# which takes 32 MiB and some tenths of a second. In front of what is sealed are the 12 random
+# bytes of its nonce; everything is written anew with each change.
+#
+# It keeps out who gets hold of the file: from a disk, a backup, another user of the computer.
+# It does not keep apart the programs of one user.
+
+import "../browser/aead.omg" as aead
+import "../lib/argon2.omg" as argon2
+import "../lib/keep.omg" as keep
+import "std/bytes" as bytes
+import "std/files" as files
+import "std/json" as json
+import "std/path" as path
+
+alloc MEMORY := 32768                   # KiB
+alloc PASSES := 3
+alloc MOST := 1048576                   # KiB that a file may ask for
+
+proc place() {
+    alloc own := env_get("OMG_KEYS_FILE") ?? ""
+    if own != "" { return own }
+    alloc base := env_get("XDG_DATA_HOME") ?? ""
+    if base != "" { return path.join(base, "omg/keys.json") }
+    alloc home := env_get("HOME") ?? ""
+    return home == "" ? "" : path.join(home, ".local/share/omg/keys.json")
+}
+
+proc seal(key, what, plain) {
+    alloc nonce := random_bytes(12)
+    return bytes.to_hex(nonce + aead.seal(aead.new("chacha", key), nonce, string_bytes("omg-keys 1 " + what), plain))
+}
+# The bytes, or none when they were sealed with another key or are not whole.
+proc unseal(key, what, text) {
+    alloc b := to_bytes(bytes.from_hex(text))
+    if length(b) < 28 { return none }
+    alloc out := aead.open(aead.new("chacha", key), b[:12], string_bytes("omg-keys 1 " + what), b[12:])
+    return out == false ? none : out
+}
+proc key_from(password, d) { return argon2.id(string_bytes(password), to_bytes(bytes.from_hex(d.salt)), d.passes, d.memory, 1, 32) }
+
+proc read(file) {
+    alloc d := none
+    try { d := json.parse(read_file(file)) } except e { raise("KeysBroken", f"{file} cannot be read: {e}") }
+    alloc good := type_of(d) == type_of({}) and has_key(d, "omg-keys")
+    if good and d["omg-keys"] != 1 { raise("KeysBroken", f"{file} is from a newer version") }
+    if good { for name in ["salt", "memory", "passes", "key", "items"] { if not has_key(d, name) { good := false } } }
+    if not good or type_of(d.memory) != type_of(1) or type_of(d.passes) != type_of(1) or d.memory < 8 or d.memory > MOST or d.passes < 1 or d.passes > 100 { raise("KeysBroken", f"{file} is damaged") }
+    return d
+}
+
+proc open(file, password) {
+    alloc d := read(file)
+    alloc key := unseal(key_from(password, d), "key", d.key)
+    if key == none { return none }
+    alloc items := unseal(key, "items", d.items)
+    if items == none { raise("KeysBroken", f"{file} is damaged") }
+    return Ring(file, d, key, json.parse(bytes_to_string(items)))
+}
+proc make(file, password) {
+    alloc r := Ring(file, {"omg-keys": 1, salt: "", memory: MEMORY, passes: PASSES, key: "", items: ""}, random_bytes(32), {})
+    r.lock_with(password)
+    return r
+}
+
+class Ring {
+    proc init(file, d, key, items) {
+        self.file := file
+        self.d := d
+        self.key := key
+        self.items := items
+    }
+    proc get(name) { return has_key(self.items, name) ? self.items[name] : none }
+    proc put(name, item) {
+        self.items[name] := item
+        self.save()
+    }
+    proc drop(name) {
+        if not has_key(self.items, name) { return false }
+        dict_delete(self.items, name)
+        self.save()
+        return true
+    }
+    # From now on it is opened with this password.
+    proc lock_with(password) {
+        self.d.salt := bytes.to_hex(random_bytes(16))
+        self.d.memory := MEMORY
+        self.d.passes := PASSES
+        self.d.key := seal(key_from(password, self.d), "key", self.key)
+        self.save()
+    }
+    proc save() {
+        self.d.items := seal(self.key, "items", string_bytes(json.stringify(self.items)))
+        make_all(path.dirname(self.file))
+        keep.in_private(proc() { files.save(self.file, json.stringify(self.d) + "\n") })
+    }
+}
+
+proc make_all(dir) {
+    if dir == "" or dir == "/" or is_dir(dir) { return none }
+    make_all(path.dirname(dir))
+    try { keep.in_private(proc() { make_dir(dir) }) } except e { if not is_dir(dir) { raise(f"{dir} cannot be made: {e}") } }
+    return none
+}
