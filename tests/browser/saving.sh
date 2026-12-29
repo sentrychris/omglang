@@ -176,6 +176,13 @@ a page that does not want what the mouse does otherwise
 AAAA00
 a slider that keeps the mouse
 a button that is off, and the other buttons of the mouse" "$(br_at_window pointing start)"
+    assert_eq "popovers and dialogs go away with a click beside them and with Escape, as in Chromium" "a button opens a menu, out of what would cut it off and above all others
+a click in it changes nothing, one beside it closes it
+one that closes only when a script or a button says so
+Escape closes the other
+the button that opened it closes it
+a dialog with all of the page behind glass
+... and a click there closes it" "$(br_at_window popping start)"
     assert_eq "boxes that scroll go with the wheel, keys and their bars, as the page hears" "the box inside first, then the one around it, then the page
 a box that keeps it to itself
 a page may keep the wheel for itself

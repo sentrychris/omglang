@@ -345,6 +345,9 @@ if [ "$(br fonts)" = "found" ]; then
         --screenshot "$BR_W/lines.png" >/dev/null 2>&1
     assert_eq "lines under text look as in Chromium" "35 parts, 0 differ" \
         "$(br alike "$BR_W/lines.png" tests/browser/shown/lines.png 133 103 1.5)"
+    "$BR_W/browser" tests/browser/shown/ontop.html --page-only --size 800x309 --screenshot "$BR_W/ontop.png" >/dev/null 2>&1
+    assert_eq "popovers and dialogs stand above the page as in Chromium" "21 parts, 0 differ" \
+        "$(br alike "$BR_W/ontop.png" tests/browser/shown/ontop.png 133 103 1.5)"
 
     # Letters filled with a gradient, behind other things in the same line:
     # as if those were empty.
@@ -536,6 +539,10 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-containers.txt)" "$(br_page tests/browser/pages/js/containers.html)"
     assert_eq "what scripts hear of the lines under text" \
         "$(tr -d '\r' < tests/browser/want/js-text-lines.txt)" "$(br_page tests/browser/pages/js/text-lines.html)"
+    assert_eq "popovers: open and shut, one closes another, the events, and buttons that do it without a script, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-popovers.txt)" "$(br_page tests/browser/pages/js/popovers.html)"
+    assert_eq "dialogs, their events and where the keyboard goes; <details> that share a name, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-dialogs.txt)" "$(br_page tests/browser/pages/js/dialogs.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \

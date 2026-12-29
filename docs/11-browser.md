@@ -88,7 +88,7 @@ echo example.com/x | ./browser - # the address from the standard input, where ot
 | Alt+Left, Backspace | Back. |
 | Alt+Right | Forward. |
 | F5, Ctrl+R | Load the page again. |
-| Escape | Stop (also a [script that does not end](#scripts-that-do-not-end)), or leave the field being typed in. |
+| Escape | Stop (also a [script that does not end](#scripts-that-do-not-end)), or leave the field being typed in; on a page with scripts it is for them, and closes the menu or dialog that stands open on top. |
 | Arrows, Space, PageUp, PageDown, Home, End | Scroll the page, or the [box that scrolls](#layout) around what was clicked last. The mouse wheel does that with what is below the pointer, with Shift from side to side, as two fingers on a touchpad do, and the scroll bars do too. |
 | Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V | [Select](#selecting-and-copying) everything, copy, cut, paste: on the page, in a field, in the address bar. |
 | Ctrl+Shift+H | The headings of the page in a list. Enter goes to one. |
@@ -400,6 +400,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `styles.omg`, `sheets.omg` | 1,020 | What scripts can do with these: `element.style`, `document.styleSheets`, rules, `new CSSStyleSheet()`. |
 | `queries.omg` | 410 | Media queries: reading them, whether they hold, how they are written. |
 | `underlines.omg` | 340 | The lines under, over and through text: where they are, how they look, and the room they leave for letters. |
+| `popovers.omg` | 640 | What a page shows on top of all else: popovers, `<dialog>`, the buttons that open and close them, and what a click elsewhere or Escape does to them. |
 | `containers.omg` | 160 | Container queries: the same for the box around an element. |
 | `sums.omg` | 610 | `calc()` and the other functions that count, and the units. |
 | `computed.omg` | 630 | What scripts are told about the style of an element. |
@@ -1983,7 +1984,8 @@ Chromium's answer beside them.
   `scroll-behavior`, `scroll-snap-type` and `scroll-margin` change
   nothing, scripts cannot scroll a text area or the lines of a menu, and
   how far a box was scrolled is forgotten when you leave a page.
-- **In HTML**: no `<object>` and `<embed>`.
+- **In HTML**: no `<object>` and `<embed>`. The Tab key can leave a modal dialog; a popover cannot stand
+  beside what it belongs to by the rules of the page alone (`anchor-name`, `position-area`), only by its script.
 - **In the window**: no tabs, no menu for the right button. What is
   copied is text without its look, and what is selected cannot be pulled
   elsewhere with the mouse. Pages and pictures are not cached on disk.
