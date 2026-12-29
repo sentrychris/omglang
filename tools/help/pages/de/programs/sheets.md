@@ -1,4 +1,4 @@
-<!-- Translated from English page dff7d79a. -->
+<!-- Translated from English page b4959e02. -->
 
 # Tabellenkalkulation
 
@@ -80,6 +80,26 @@ Spalte stehen.
 „Zeilen und Spalten fixieren“ im Menü „Ansicht“ hält fest, was über und neben der Zelle steht, in der
 Sie sind. So bleiben die Namen der Spalten stehen, wenn Sie nach unten gehen.
 
+## Bedingte Formatierung
+
+Die Farbe einer Zelle kann davon abhängen, was in ihr steht: Rot für alles, was unter null liegt, oder
+Grün für die zehn größten Werte. Wählen Sie die Zellen aus, und klicken Sie im Menü „Format“ unter
+„Bedingte Formatierung“ auf „Neu …“. Dort sagen Sie, wann sie gilt und wie die Zellen dann aussehen.
+Wenn sich ein Wert ändert, ändert sich auch seine Farbe. Im selben Menü gibt es außerdem:
+
+- „Farben vom kleinsten bis zum größten Wert“: kleine Werte bekommen eine Farbe, große eine andere,
+  und alle übrigen eine dazwischen
+- „Balken je nach Wert“: in jeder Zelle ein Balken, der umso länger ist, je größer der Wert ist
+- „Kleine Bilder“: ein Pfeil, eine Ampel oder eine Flagge zeigt, wie groß der Wert ist
+
+Mit einer Formel kann die Farbe von einer anderen Zelle abhängen. Für die Zellen `A2` bis `D9` färbt
+`=$C2>100` eine ganze Zeile, wenn der Wert in ihrer Spalte `C` größer als 100 ist. Die Formel ist die
+für die erste Zelle, und die anderen verwenden die Zellen neben sich, wie beim Kopieren.
+
+„Alle auf diesem Blatt …“ listet sie auf, damit Sie sie ändern oder entfernen können. Wenn für eine
+Zelle zwei gelten, hat die obere Vorrang; „Nach oben verschieben“ und „Nach unten verschieben“
+ändern die Reihenfolge.
+
 ## Drucken
 
 „Seite …“ im Menü „Datei“ hat das Papier, das, was oben und unten auf jeder Seite steht, und Zeilen,
@@ -113,6 +133,6 @@ Speichern Sie sie dann, wenn Sie sie behalten wollen.
 
 ## Was es noch nicht kann
 
-Es zeichnet keine Diagramme, zeigt keine Bilder und hat keine Pivot-Tabellen. Farben, die vom Wert
-einer Zelle abhängen, und Regeln dafür, was eingegeben werden darf, werden nicht gezeigt. Tabellen aus
-der Zeit vor 2007 (`.xls`) und Tabellen mit einem Passwort lassen sich nicht öffnen.
+Es zeichnet keine Diagramme, zeigt keine Bilder und hat keine Pivot-Tabellen. Regeln dafür, was
+eingegeben werden darf, kennt es nicht. Tabellen aus der Zeit vor 2007 (`.xls`) und Tabellen mit einem
+Passwort lassen sich nicht öffnen.

@@ -1,4 +1,4 @@
-<!-- Translated from English page dff7d79a. -->
+<!-- Translated from English page b4959e02. -->
 
 # Arkusz kalkulacyjny
 
@@ -75,6 +75,26 @@ podsuwa ona teksty, które już są w kolumnie.
 „Zablokuj wiersze i kolumny” w menu „Widok” zatrzymuje na miejscu to, co jest nad komórką, w której jesteś, i
 obok niej, żeby nazwy kolumn było widać także wtedy, gdy idziesz w dół.
 
+## Formatowanie warunkowe
+
+Kolor komórki może zależeć od tego, co w niej jest: czerwony dla wszystkiego poniżej zera albo
+zielony dla dziesięciu największych wartości. Zaznacz komórki, a potem w menu „Format” wybierz
+„Formatowanie warunkowe” i „Nowy…”. Tam określasz, kiedy formatowanie obowiązuje i jak wyglądają
+wtedy komórki. Gdy zmienia się wartość, zmienia się też jej kolor. W tym samym menu są jeszcze:
+
+- „Kolory od najmniejszej do największej wartości”: małe wartości mają jeden kolor, duże inny, a
+  pozostałe któryś pomiędzy nimi
+- „Paski zależne od wartości”: w każdej komórce pasek, tym dłuższy, im większa wartość
+- „Małe obrazy”: strzałka, światło lub flaga pokazuje, jak duża jest wartość
+
+Dzięki formule kolor może zależeć od innej komórki. Dla komórek od `A2` do `D9` formuła `=$C2>100`
+koloruje cały wiersz, gdy wartość w jego kolumnie `C` jest większa niż 100. To formuła dla pierwszej
+komórki, a pozostałe używają komórek obok siebie, tak jak przy kopiowaniu.
+
+„Wszystko w tym arkuszu…” pokazuje listę wszystkich formatowań, żeby można było je zmienić albo
+usunąć. Gdy dla komórki obowiązują dwa, pierwszeństwo ma to, które stoi wyżej; „Przenieś w górę” i
+„Przenieś w dół” zmieniają ich kolejność.
+
 ## Drukowanie
 
 „Strona…” w menu „Plik” ma papier, to, co stoi u góry i u dołu każdej strony, oraz wiersze, które wracają na
@@ -106,6 +126,5 @@ kalkulacyjny będzie tu znowu przy następnym otwarciu programu. Zapisz go wtedy
 
 ## Czego jeszcze nie umie
 
-Nie rysuje wykresów, nie pokazuje obrazów i nie ma tabel przestawnych. Kolory zależne od wartości komórki i
-reguły określające, co można wpisać, nie są pokazywane. Arkuszy kalkulacyjnych sprzed 2007 roku (`.xls`) ani
-arkuszy z hasłem nie można otworzyć.
+Nie rysuje wykresów, nie pokazuje obrazów i nie ma tabel przestawnych. Nie zna reguł określających, co można
+wpisać. Arkuszy kalkulacyjnych sprzed 2007 roku (`.xls`) ani arkuszy z hasłem nie można otworzyć.
