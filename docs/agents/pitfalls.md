@@ -96,9 +96,10 @@ them are in [language.md](language.md).
 
 ## Values and types
 
-- `d["x"] ?? 0` is not a default for a missing key: `d["x"]` raises
-  KeyError before `??` looks at it. `??` replaces `none` only. Use
-  `has_key(d, "x") ? d["x"] : 0`, or `get(d, "x", 0)` of `std/dict`.
+- `d["x"] ?? 0` is 0 when there is no such key, but only the last step may
+  find nothing: `d["x"]["y"] ?? 0` raises KeyError when "x" is missing.
+  Write `(d["x"] ?? {})["y"] ?? 0`. In 0.2.0 and before `??` replaced
+  `none` only.
 - Tell kinds apart with `type_of(v)` (0 none, 1 bool, 2 int, 3 float,
   4 string, 5 list or byte list, 6 dict, 7 proc). Old code uses
   `v[0:0] == ""` to spot strings and `x == false` to tell `false` from
