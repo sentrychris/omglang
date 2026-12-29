@@ -1,0 +1,183 @@
+;;;omg
+
+# tools/ocr/apart.omg
+#
+# Reads pages in another process, for a program with a window that goes on meanwhile:
+#
+#     alloc a := apart.Apart(own.again(args), proc(id, found) { ... })
+#     a.ask("page 3", gray, how)               # as for read.omg; several one after the other
+#     loop a.busy() { a.step(20) }             # 20 ms at a time
+#     a.stop()
+#
+# That is the same program, started as "PROGRAM --words" (its main() has to call serve() first).
+# It gets the picture and nothing else. `found` is none when it could not be read.
+#
+# Without a way to start the program again the page is read here, by step().
+
+import "std/json" as json
+import "std/workers" as workers
+import "ink.omg" as ink
+import "read.omg" as reading
+
+alloc MOST := 60_000_000               # dots of a page
+alloc LONG := 50_000_000               # bytes of an answer
+
+# --- the one that reads ----------------------------------------------------------------------------
+
+proc _line(b, from) {
+    for i in from..length(b) { if b[i] == 10 { return i } }
+    return -1
+}
+
+# Did the program start like that? Then this returns when nobody wants more.
+proc serve(args) {
+    if length(args) != 2 or args[1] != "--words" { return false }
+    alloc from := file_open("/dev/stdin", "rb")
+    alloc out := file_open("/dev/stdout", "wb")
+    alloc rest := to_bytes([])
+    loop true {
+        # A line that says what comes, and the dots.
+        alloc parts := []
+        alloc end := _line(rest, 0)
+        loop end < 0 {
+            alloc b := tcp_read(from, 65536)
+            if length(b) == 0 { return true }
+            alloc was := length(rest)
+            rest := rest + b
+            end := _line(rest, was)
+        }
+        alloc m := json.parse(bytes_to_string(rest[:end]))
+        alloc dots := bytes_repeat(0, m.w * m.h)
+        alloc at := length(rest) - end - 1 < length(dots) ? length(rest) - end - 1 : length(dots)
+        bytes_copy(rest, end + 1, dots, 0, at)
+        rest := rest[end + 1 + at:]
+        loop at < length(dots) {
+            alloc b := tcp_read(from, 1048576)
+            if length(b) == 0 { return true }
+            alloc more := length(b) < length(dots) - at ? length(b) : length(dots) - at
+            bytes_copy(b, 0, dots, at, more)
+            at += more
+            if more < length(b) { rest := b[more:] }
+        }
+        alloc found := none
+        try { found := reading.gray_page(ink.Gray(m.w, m.h, dots), m.how) } except e { }
+        alloc b := string_bytes(json.stringify({id: m.id, found: found}) + "\n")
+        alloc sent := 0
+        loop sent < length(b) { sent += tcp_write(out, b, sent) }
+    }
+}
+
+# --- the one that asks -----------------------------------------------------------------------------
+
+# Leaves a processor for the window, if there are several.
+proc usual() {
+    alloc how := reading.usual()
+    alloc many := workers.count()
+    how.workers := many > 1 ? many - 1 : 1
+    return how
+}
+
+class Apart {
+    # helper: how to start this program again, or none. on(id, found).
+    proc init(helper, on) {
+        self.helper := helper
+        self.on := on
+        self.p := none
+        self.waiting := []             # [id, gray, how], the first is the one that is being read
+        self.is_sent := false
+        self.rest := []                # pieces of the answer
+        self.size := 0
+    }
+    proc busy() { return length(self.waiting) > 0 }
+
+    proc ask(id, gray, how) {
+        if gray.w * gray.h > MOST or gray.w < 1 or gray.h < 1 { raise("ValueError", "a page of this size cannot be read") }
+        append(self.waiting, [id, gray, how])
+        return self.send()
+    }
+    proc send() {
+        if self.is_sent or length(self.waiting) == 0 or self.helper == none { return none }
+        alloc [id, gray, how] := self.waiting[0]
+        try {
+            if self.p == none { self.p := process_start([*self.helper, "--words"], {stdin: "pipe", stdout: "pipe", stderr: "null"}) }
+            self.is_sent := true
+            for b in [string_bytes(json.stringify({id: id, w: gray.w, h: gray.h, how: how}) + "\n"), gray.dots] {
+                alloc sent := 0
+                loop sent < length(b) { sent += tcp_write(self.p.stdin, b, sent) }
+            }
+        } except e { self.lost() }
+        return none
+    }
+    # The next one, or it has ended: then there is no answer for this page, and it starts once more for the next.
+    proc answer(found) {
+        alloc id := self.waiting[0][0]
+        self.waiting := self.waiting[1:]
+        self.is_sent := false
+        self.on(id, found)
+        return self.send()
+    }
+    proc lost() {
+        self.end()
+        return self.answer(none)
+    }
+
+    # What it can be waited for with tcp_poll, besides other things.
+    proc ends() { return self.p == none or not self.is_sent ? [] : [self.p.stdout] }
+
+    proc step(ms) {
+        if length(self.waiting) == 0 { return false }
+        if self.helper == none {
+            alloc [id, gray, how] := self.waiting[0]
+            alloc found := none
+            try { found := reading.gray_page(gray, how) } except e { }
+            self.answer(found)
+            return self.busy()
+        }
+        if not self.is_sent { self.send() }
+        if self.p == none { return self.busy() }
+        alloc until := clock_ms() + ms
+        loop self.is_sent {
+            alloc left := until - clock_ms()
+            if length(tcp_poll([self.p.stdout], [], left < 0 ? 0 : left)[0]) == 0 { break }
+            alloc b := to_bytes([])
+            try { b := tcp_read(self.p.stdout, 1048576) } except e { }
+            if length(b) == 0 or self.size > LONG {
+                self.lost()
+                break
+            }
+            append(self.rest, b)
+            self.size += length(b)
+            if b[length(b) - 1] != 10 { continue }
+            alloc all := to_bytes([])
+            for x in self.rest { all := all + x }
+            self.rest := []
+            self.size := 0
+            alloc m := none
+            try { m := json.parse(bytes_to_string(all)) } except e { }
+            if m == none or m.id != self.waiting[0][0] { self.lost() } else { self.answer(m.found) }
+        }
+        return self.busy()
+    }
+
+    proc end() {
+        alloc p := self.p
+        self.p := none
+        self.rest := []
+        self.size := 0
+        self.is_sent := false
+        if p == none { return none }
+        # A program that does not want to hear of its processes has nothing to wait for.
+        try {
+            process_stop(p.process, true)
+            process_wait(p.process, -1)
+        } except e { }
+        tcp_close(p.stdout)
+        tcp_close(p.stdin)
+        return none
+    }
+    # Nothing more is wanted, also not what was asked for.
+    proc stop() {
+        self.waiting := []
+        return self.end()
+    }
+}
