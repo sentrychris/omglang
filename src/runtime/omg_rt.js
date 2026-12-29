@@ -2636,6 +2636,12 @@ const _omg_builtins = {
     audio_played: omg_audio_played,
     audio_pause: omg_audio_pause,
     audio_close: omg_audio_close,
+    co_make: omg_co_make,
+    co_run: omg_co_run,
+    co_fail: omg_co_fail,
+    co_value: omg_co_value,
+    co_rest: omg_co_rest,
+    co_wait: omg_co_wait,
     ffi_open: omg_ffi_open,
     ffi_sym: omg_ffi_sym,
     ffi_call: omg_ffi_call,
@@ -2656,6 +2662,14 @@ const _omg_builtins = {
 // nothing. Synchronous sleep in Node is faked with a busy wait on
 // Date.now(); fine for short pauses (50-100 ms frame ticks) and avoids
 // needing Atomics + SharedArrayBuffer.
+
+function omg_no_coroutines() { omg_panic('RuntimeError', 'coroutines are not here yet in the JS runtime'); }
+function omg_co_make(_work, _owner) { omg_no_coroutines(); }
+function omg_co_run(_c, _value) { omg_no_coroutines(); }
+function omg_co_fail(_c, _text) { omg_no_coroutines(); }
+function omg_co_value(_c) { omg_no_coroutines(); }
+function omg_co_rest(_value) { omg_no_coroutines(); }
+function omg_co_wait(_what) { omg_no_coroutines(); }
 
 // time_zone(): where this machine is, as the variable TZ would say it.
 function omg_time_zone() {
@@ -3087,7 +3101,7 @@ function omg_call_builtin(name, args) {
 _omg_builtins.call_builtin = omg_call_builtin;
 // How many of them may be left out, where that is any.
 const _omg_builtins_spare = new Map([
-    ['binary', 1], ['bytes_to_value', 1], ['file_info', 1], ['file_open', 1], ['file_read', 1],
+    ['binary', 1], ['bytes_to_value', 1], ['co_make', 1], ['co_run', 1], ['file_info', 1], ['file_open', 1], ['file_read', 1],
     ['file_set_times', 1], ['list_pop', 1], ['process_limit', 2], ['process_nice', 1],
     ['signal_action', 1], ['str_find', 1], ['tcp_connect', 1], ['tcp_write', 1],
     ['terminal_group', 1], ['terminal_settings', 1], ['umask', 1], ['value_to_bytes', 1]
