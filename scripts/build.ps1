@@ -108,7 +108,7 @@ try {
     if (Test-Path 'std') {
         if (Test-Path "$BinDir/std") { Remove-Item -Recurse -Force "$BinDir/std" }
         New-Item -ItemType Directory -Force -Path "$BinDir/std" | Out-Null
-        Copy-Item -Force 'std/*.omg' "$BinDir/std/" -Exclude 'ui.omg'    # see build.sh
+        Copy-Item -Recurse -Force 'std/*' "$BinDir/std/" -Exclude 'ui.omg'    # see build.sh
     }
 
     $OmgArgs = @()

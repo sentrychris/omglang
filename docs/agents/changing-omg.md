@@ -226,6 +226,7 @@ the others. A suite for a new program also goes into the list `PROGRAMS` there.
 | `archives` | tar, zip, gzip, bzip2, xz and Zstandard: archives of other programs, trees at random there and back, archives made to do harm, damage at every byte |
 | `calculator` | the calculator: sums and functions against Python, its keys, a random user, sums as arguments |
 | `keep` | `tools/lib/keep.omg`: a store cut off, damaged, and shared by several programs at once |
+| `library` | the modules of `std/`, each with its own program in `tests/library/`, in every way to run it; some beside another program that does the same |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
 | `macos` | machine code for macOS on Linux: the corpus, `tests/process` and `omg` itself in a stand-in for macOS (needs `gcc-aarch64-linux-gnu` and `qemu-user`); on a Mac the signature |
 | `scripts` | the rule for what a pull request is tested with; the runner's way of running tests side by side; the compile cache of the macOS job |
