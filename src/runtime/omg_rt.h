@@ -138,6 +138,10 @@ __asm__(
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>  /* _NSGetExecutablePath */
 #endif
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+#define OMG_KQUEUE
+#include <sys/event.h>
+#endif
 #include <sys/ioctl.h>    /* TIOCSWINSZ */
 #include <fcntl.h>        /* fcntl */
 #include <sys/file.h>     /* flock */
@@ -146,6 +150,7 @@ __asm__(
 #include <sys/shm.h>      /* shmget for shared_make */
 #ifdef __linux__
 #include <sys/timex.h>    /* adjtimex */
+#include <sys/epoll.h>
 #include <stddef.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -15426,6 +15431,13 @@ static Value omg_builtin_ffi_callback_free(Value ptr) {
 enum { OMG_CO_NEW, OMG_CO_RESTS, OMG_CO_RUNS, OMG_CO_ENDED, OMG_CO_FAILED };
 enum { OMG_CO_WORK, OMG_CO_OWNER, OMG_CO_VALUE, OMG_CO_HOLDS };
 
+/* A task that waits for one descriptor of which the system tells: see omg_watch(). */
+typedef struct OmgWait {
+    struct OmgWait *next, *before;      /* of the same descriptor */
+    struct OmgCo *task;
+    int fd, want;
+} OmgWait;
+
 typedef struct OmgCo {
     Value holds[OMG_CO_HOLDS];  /* its proc, its owner, and the value that goes in or out */
     OmgSpot spot;
@@ -15446,6 +15458,7 @@ typedef struct OmgCo {
     const char *other, *want;
     int waits;                  /* so many; 0 when it is not in the list of those that wait */
     struct OmgCo *wait_next, *wait_before;
+    OmgWait *watches, watch;    /* or one for each of them instead: then it is not in that list */
     void *owns;                 /* memory of the builtin that waits, for when it never goes on */
     /* The variables of the runtime that belong to a stack, while another one runs. */
     Value *rows, *rows_end;
@@ -15919,11 +15932,147 @@ static Value omg_builtin_co_wait(Value until) {
 }
 
 /* --- waiting for the system ---
- * All tasks that wait for files are in one list, and co_ready() asks the system about all
- * of them. */
+ * Each descriptor that a task has waited for is told to the system once (epoll, kqueue), and it
+ * speaks up when something changes there. That is enough because everybody tries first, and waits
+ * only when there is nothing. A report too many does no harm: whoever is woken tries again.
+ *
+ * On Windows, and for files that the system does not watch, the tasks are in a list, and
+ * co_ready() asks the system about all of them each time. */
 static OmgCo *omg_waiting = NULL, *omg_waiting_last = NULL;
 static int omg_waiting_n = 0;           /* so many things */
+static int omg_watching = 0;            /* so many tasks wait for the others */
 static Value omg_co_can_go = { 0 };     /* the owners of those that can go on, a list, or no list */
+
+static void omg_co_can(OmgCo *c);
+
+#if defined(__linux__) || defined(OMG_KQUEUE)
+#define OMG_WATCHES
+typedef struct {
+    OmgWait *first, *last;
+    int told;                           /* does the system know it? */
+} OmgKnown;
+static OmgKnown *omg_known = NULL;      /* by its number */
+static int omg_known_room = 0;
+static int omg_queue = -1;
+
+static int omg_watch_tell(int fd) {
+    if (omg_queue < 0) {
+#ifdef OMG_KQUEUE
+        omg_queue = kqueue();
+        if (omg_queue >= 0) fcntl(omg_queue, F_SETFD, FD_CLOEXEC);
+#else
+        omg_queue = epoll_create1(EPOLL_CLOEXEC);
+#endif
+        if (omg_queue < 0) return 0;
+    }
+#ifdef OMG_KQUEUE
+    /* One for reading and one for writing; one end of a pipe has only one of them. A file on a disk
+     * would have to wait at its end. */
+    struct kevent change;
+    struct stat what;
+    int known = 0;
+    if (fstat(fd, &what) != 0 || S_ISREG(what.st_mode)) return 0;
+    EV_SET(&change, fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0);
+    known |= kevent(omg_queue, &change, 1, NULL, 0, NULL) == 0;
+    EV_SET(&change, fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, 0);
+    known |= kevent(omg_queue, &change, 1, NULL, 0, NULL) == 0;
+    return known;
+#else
+    struct epoll_event event;
+    memset(&event, 0, sizeof(event));
+    event.events = EPOLLET | EPOLLRDHUP | EPOLLIN | EPOLLOUT;
+    event.data.fd = fd;
+    return epoll_ctl(omg_queue, EPOLL_CTL_ADD, fd, &event) == 0 || errno == EEXIST;
+#endif
+}
+
+/* This one waits. 0 when the system does not watch its file. */
+static int omg_watch(OmgWait *w) {
+    if (w->fd < 0) return 0;
+    if (w->fd >= omg_known_room) {
+        int room = omg_known_room * 2 + 256;
+        while (room <= w->fd) room *= 2;
+        omg_known = (OmgKnown *)realloc(omg_known, (size_t)room * sizeof(OmgKnown));
+        if (!omg_known) { fprintf(stderr, "out of memory\n"); exit(1); }
+        memset(omg_known + omg_known_room, 0, (size_t)(room - omg_known_room) * sizeof(OmgKnown));
+        omg_known_room = room;
+    }
+    OmgKnown *k = &omg_known[w->fd];
+    if (!k->told && !(k->told = omg_watch_tell(w->fd))) return 0;
+    w->next = NULL;
+    w->before = k->last;
+    if (k->last) k->last->next = w; else k->first = w;
+    k->last = w;
+    return 1;
+}
+
+static void omg_unwatch(OmgWait *w) {
+    OmgKnown *k = &omg_known[w->fd];
+    if (w->before) w->before->next = w->next; else k->first = w->next;
+    if (w->next) w->next->before = w->before; else k->last = w->before;
+}
+
+/* All that task c waits for. 0, and nothing has happened, when that is not possible. */
+static int omg_watch_all(OmgCo *c, omg_sock_t *socks, const char *want, int n) {
+    c->watches = n == 1 ? &c->watch : (OmgWait *)malloc((size_t)n * sizeof(OmgWait));
+    if (!c->watches) { fprintf(stderr, "out of memory\n"); exit(1); }
+    for (int i = 0; i < n; i++) {
+        OmgWait *w = &c->watches[i];
+        w->task = c;
+        w->fd = socks[i];
+        w->want = want[i];
+        if (omg_watch(w)) continue;
+        while (i-- > 0) omg_unwatch(&c->watches[i]);
+        if (c->watches != &c->watch) free(c->watches);
+        c->watches = NULL;
+        return 0;
+    }
+    return 1;
+}
+
+/* Those that wait for fd to be read (1), written (2) or both (3) can go on. */
+static void omg_watch_can(int fd, int can) {
+    if (fd < 0 || fd >= omg_known_room) return;
+    for (OmgWait *w = omg_known[fd].first; w;) {
+        if (w->want & can) {
+            omg_co_can(w->task);        /* which takes all that it waits for away */
+            w = omg_known[fd].first;
+        } else w = w->next;
+    }
+}
+
+/* Wait up to `ms` milliseconds for all of them (below 0: for ever). */
+static void omg_watched(int64_t ms) {
+    if (ms > 2147483647) ms = 2147483647;
+#ifdef OMG_KQUEUE
+    struct kevent events[256];
+    struct timespec time;
+    time.tv_sec = (time_t)(ms / 1000);
+    time.tv_nsec = (long)(ms % 1000) * 1000000;
+    int n = kevent(omg_queue, NULL, 0, events, 256, ms < 0 ? NULL : &time);
+    for (int i = 0; i < n; i++) omg_watch_can((int)events[i].ident, events[i].filter == EVFILT_READ ? 1 : 2);
+#else
+    struct epoll_event events[256];
+    int n = epoll_wait(omg_queue, events, 256, (int)ms);
+    for (int i = 0; i < n; i++) {
+        uint32_t what = events[i].events;
+        omg_watch_can(events[i].data.fd, (what & (EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP) ? 1 : 0) | (what & (EPOLLOUT | EPOLLERR | EPOLLHUP) ? 2 : 0));
+    }
+#endif
+}
+
+/* In a copy of the program: what the system knows is what the first one waits for. */
+static void omg_watch_forget(void) {
+    if (omg_queue < 0) return;
+#ifndef OMG_KQUEUE
+    close(omg_queue);                   /* a copy does not get a kqueue */
+#endif
+    omg_queue = -1;
+    free(omg_known);
+    omg_known = NULL;
+    omg_known_room = 0;
+}
+#endif
 
 static int omg_in_task(void) { return omg_co_task != NULL; }
 static void omg_co_owns(void *memory) { if (omg_co_task) omg_co_task->owns = memory; }
@@ -15937,9 +16086,19 @@ static void omg_co_look(void) {
 }
 
 static void omg_co_waits_over(OmgCo *c) {
-    if (c->wait_before) c->wait_before->wait_next = c->wait_next; else omg_waiting = c->wait_next;
-    if (c->wait_next) c->wait_next->wait_before = c->wait_before; else omg_waiting_last = c->wait_before;
-    omg_waiting_n -= c->waits;
+#ifdef OMG_WATCHES
+    if (c->watches) {
+        for (int i = 0; i < c->waits; i++) omg_unwatch(&c->watches[i]);
+        if (c->watches != &c->watch) free(c->watches);
+        c->watches = NULL;
+        omg_watching--;
+    } else
+#endif
+    {
+        if (c->wait_before) c->wait_before->wait_next = c->wait_next; else omg_waiting = c->wait_next;
+        if (c->wait_next) c->wait_next->wait_before = c->wait_before; else omg_waiting_last = c->wait_before;
+        omg_waiting_n -= c->waits;
+    }
     c->waits = 0;
     Value shell;
     shell.tag = OMG_CLOSURE;
@@ -15960,11 +16119,17 @@ static int omg_co_stands(omg_sock_t *socks, const char *other, const char *want,
         c->other = other;
         c->want = want;
         c->waits = n;
-        c->wait_next = NULL;
-        c->wait_before = omg_waiting_last;
-        if (omg_waiting_last) omg_waiting_last->wait_next = c; else omg_waiting = c;
-        omg_waiting_last = c;
-        omg_waiting_n += n;
+#ifdef OMG_WATCHES
+        if (omg_watch_all(c, socks, want, n)) omg_watching++;
+        else
+#endif
+        {
+            c->wait_next = NULL;
+            c->wait_before = omg_waiting_last;
+            if (omg_waiting_last) omg_waiting_last->wait_next = c; else omg_waiting = c;
+            omg_waiting_last = c;
+            omg_waiting_n += n;
+        }
         Value shell;
         shell.tag = OMG_CLOSURE;
         shell.v.c = c->shell;
@@ -15999,6 +16164,16 @@ static void omg_co_can(OmgCo *c) {
 /* This one is closed now. Its number can be that of another file soon, and who waits for it
  * goes on and finds out. */
 static void omg_co_closed(omg_sock_t fd, int other) {
+#ifdef OMG_WATCHES
+    if (fd >= 0 && fd < omg_known_room) {
+        omg_known[fd].told = 0;
+        while (omg_known[fd].first) {
+            OmgCo *c = omg_known[fd].first->task;
+            for (int i = 0; i < c->waits; i++) if (c->socks[i] == fd) c->socks[i] = OMG_SOCK_NONE;
+            omg_co_can(c);
+        }
+    }
+#endif
     for (OmgCo *c = omg_waiting, *next; c; c = next) {
         int lost = 0;
         next = c->wait_next;
@@ -16017,6 +16192,10 @@ static void omg_co_closed(omg_sock_t fd, int other) {
  * anything. (On top of a call of C it cannot; then that is so the next time.) */
 static void omg_co_forked(void) {
     while (omg_waiting) omg_co_waits_over(omg_waiting);
+#ifdef OMG_WATCHES
+    for (int i = 0; i < omg_known_room; i++) while (omg_known[i].first) omg_co_waits_over(omg_known[i].first->task);
+    omg_watch_forget();
+#endif
     omg_dec(omg_co_can_go);
     omg_co_can_go = omg_none();
     if (!omg_co_task) return;
@@ -16037,18 +16216,20 @@ static int omg_co_sleeps(int64_t ms) {
 static Value omg_builtin_co_ready(Value ms) {
     if (ms.tag != OMG_INT) omg_panic("TypeError", "co_ready() expects milliseconds");
     if (omg_co_task) omg_panic("RuntimeError", "co_ready() in a task");
-    if (!omg_waiting && omg_co_can_go.tag != OMG_LIST) {
+    if (!omg_waiting && !omg_watching && omg_co_can_go.tag != OMG_LIST) {
         if (ms.v.i < 0) return omg_none();
         fflush(stdout);
         if (ms.v.i > 0) omg_os_sleep_ms(ms.v.i);
         return omg_list_new();
     }
+    int wait = omg_co_can_go.tag != OMG_LIST && ms.v.i != 0;
+    if (wait) fflush(stdout);
     if (omg_waiting) {
         static omg_sock_t *socks = NULL;
         static char *other, *want, *ready;
         static int room = 0;
         int n = 0;
-        if (omg_waiting_n > room) {
+        if (omg_waiting_n + 1 > room) {
             room = omg_waiting_n * 2 + 64;
             free(socks);
             socks = (omg_sock_t *)malloc((size_t)room * (sizeof(omg_sock_t) + 3));
@@ -16063,8 +16244,14 @@ static Value omg_builtin_co_ready(Value ms) {
             memcpy(want + n, c->want, (size_t)c->waits);
             n += c->waits;
         }
-        int wait = omg_co_can_go.tag != OMG_LIST && ms.v.i != 0;
-        if (wait) fflush(stdout);
+#ifdef OMG_WATCHES
+        /* The queue of the others can be waited for like a file. */
+        if (omg_watching) {
+            socks[n] = omg_queue;
+            other[n] = 1;
+            want[n++] = 1;
+        }
+#endif
         if (omg_poll_many(socks, other, want, ready, n, wait ? ms.v.i : 0, 0) < 0) {
             /* Each finds out for itself what is wrong. */
             if (wait) omg_os_sleep_ms(1);
@@ -16078,7 +16265,11 @@ static Value omg_builtin_co_ready(Value ms) {
             n += c->waits;
             if (some) omg_co_can(c);
         }
+        wait = 0;
     }
+#ifdef OMG_WATCHES
+    if (omg_watching) omg_watched(wait ? ms.v.i : 0);
+#endif
     Value out = omg_co_can_go.tag == OMG_LIST ? omg_co_can_go : omg_list_new();
     omg_co_can_go = omg_none();
     return out;
