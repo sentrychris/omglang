@@ -20,7 +20,7 @@ mkdir -p "$FG_W"
 FG_DISKS=$PWD/tests/foreign/disks
 
 assert_eq "omg --check finds nothing wrong with them" "" "$("$OMG_NATIVE" --check tools/os/foreign/mount.omg 2>&1)"
-for fg_pair in "tests/foreign/foreign_test.omg test" "tests/foreign/lock.omg lock" "tests/foreign/linux.omg linux" "tests/foreign/ntfs_test.omg ntfs" "tests/foreign/ext4_test.omg ext" "tools/os/foreign/mount.omg omg-mount"; do
+for fg_pair in "tests/foreign/foreign_test.omg test" "tests/foreign/lock.omg lock" "tests/foreign/linux.omg linux" "tests/foreign/ntfs_test.omg ntfs" "tests/foreign/ext4_test.omg ext" "tests/foreign/raid_test.omg raid" "tools/os/foreign/mount.omg omg-mount"; do
     read -r fg_file fg_name <<< "$fg_pair"
     if build_for_test "$fg_file" "$FG_W/$fg_name" > /dev/null 2>&1; then
         pass "$fg_file builds"
@@ -64,6 +64,42 @@ for fg_name in $FG_ALL; do "$FG_W/test" short "$FG_W/$fg_name.img" 2>&1 | tr -d 
 wait
 assert_eq "and still is when next to nothing of a disk is remembered" "" \
     "$(for n in $FG_ALL; do diff -q "$FG_W/$n.got" "$FG_W/$n.short" > /dev/null || echo "$n"; done)"
+
+# Files on several disks. Only those in /plain have no sums, so nobody can see that they are damaged.
+fg_raid() {
+    gzip -dc "$FG_DISKS/btrfs-$1.pack.gz" > "$FG_W/$1.pack"
+    "$FG_W/raid" list "$FG_W/$1.pack" 2>&1 | tr -d '\r' > "$FG_W/$1.got"
+    "$FG_W/raid" look "$FG_W/$1.pack" "$2" "${OMG_FOREIGN_SEED:-1}" 2>&1 | tr -d '\r' > "$FG_W/$1.looked"
+}
+for fg_pair in "raid0 0" "raid10 1" "raid5 1" "raid6 2"; do
+    # shellcheck disable=SC2086
+    fg_raid $fg_pair &
+done
+wait
+for fg_name in raid0 raid10 raid5 raid6; do
+    assert_eq "a btrfs on several disks, as $fg_name: every file is the same" "" "$(diff "$FG_DISKS/btrfs-$fg_name.txt" "$FG_W/$fg_name.got" 2>&1 | head -8)"
+done
+assert_eq "raid0, without some of its disks or with wrong bytes: errors, and nothing wrong" "in any order: all
+without one: some
+without two: some
+one is damaged: some, /plain can be wrong
+one is old: some" "$(cat "$FG_W/raid0.looked")"
+assert_eq "raid10: one can be missing" "in any order: all
+without one: all
+without two: some
+one is damaged: some, /plain can be wrong
+one is old: all" "$(cat "$FG_W/raid10.looked")"
+assert_eq "raid5: one can be missing" "in any order: all
+without one: all
+without two: none
+one is damaged: some, /plain can be wrong
+one is old: all" "$(cat "$FG_W/raid5.looked")"
+assert_eq "raid6: two can be missing" "in any order: all
+without one: all
+without two: all
+two are damaged: some, /plain can be wrong
+two are old: all" "$(cat "$FG_W/raid6.looked")"
+
 assert_eq "it says when Windows is only asleep" "1" "$("$FG_W/test" notes "$FG_W/asleep.img" 2>&1 | grep -c '^Windows is only asleep')"
 assert_eq "and nothing when all is well" "" "$(for n in ${FG_ALL/asleep/}; do "$FG_W/test" notes "$FG_W/$n.img" 2>&1; done)"
 
@@ -530,6 +566,38 @@ assert_eq "nothing is wrong with it" "all is well" "$("$FG_W/ntfs" check "$FG_W/
 $fg_root "$FG_W/omg-mount" "$FG_W/btrfs.img" "$fg_dir"
 assert_eq "nor one with btrfs" "omg-mount: Files on this disk can only be read here. tiny" "$($fg_root "$FG_W/omg-mount" --write "$FG_W/btrfs.img" 2>&1) $($fg_root cat "$fg_dir/root/tiny")"
 $fg_root umount "$fg_dir"
+# Files on several disks, which somebody has to name when they are in files.
+"$FG_W/raid" unpack "$FG_W/raid5.pack" "$FG_W"
+fg_with="--with $FG_W/4.img --with $FG_W/2.img"
+# shellcheck disable=SC2086
+assert_eq "a btrfs on four disks, one of them is missing" "Only 3 of the 4 disks of this btrfs are here. What is only on the others cannot be read." \
+    "$($fg_root "$FG_W/omg-mount" $fg_with "$FG_W/3.img" "$fg_dir" 2>&1)"
+assert_eq "every file is the same through the kernel" "" \
+    "$($fg_root "$FG_W/test" tree "$fg_dir" 2>&1 | diff "$FG_DISKS/btrfs-raid5.txt" - | head -8)"
+$fg_root umount "$fg_dir"
+# shellcheck disable=SC2086
+assert_eq "without mounting, and what does not belong together" "6  tiny
+omg-mount: $FG_W/btrfs.img has nothing of the files on $FG_W/3.img
+omg-mount: the files on $FG_W/btrfs.img are all on this disk
+omg-mount: not supported: this is on another disk of this btrfs, or on several of them" \
+    "$($fg_root "$FG_W/omg-mount" --list $fg_with "$FG_W/3.img" /a 2>&1 | sed -n 's/^ *//; /tiny/p'
+    $fg_root "$FG_W/omg-mount" --list --with "$FG_W/btrfs.img" "$FG_W/3.img" 2>&1
+    $fg_root "$FG_W/omg-mount" --list --with "$FG_W/3.img" "$FG_W/btrfs.img" 2>&1
+    $fg_root "$FG_W/omg-mount" --list "$FG_W/3.img" 2>&1)"
+# As devices they are found.
+fg_loops=()
+for fg_nr in 1 2 3 4; do
+    fg_loop=$($fg_root losetup -f --show "$FG_W/$fg_nr.img" 2> /dev/null) || break
+    fg_loops+=("$fg_loop")
+done
+if [ "${#fg_loops[@]}" = 4 ]; then
+    assert_eq "the other disks are found" "0" "$($fg_root "$FG_W/omg-mount" "${fg_loops[1]}" "$fg_dir" 2>&1; $fg_root "$FG_W/test" tree "$fg_dir" 2>&1 | diff "$FG_DISKS/btrfs-raid5.txt" - | grep -c '^[<>]')"
+    $fg_root umount "$fg_dir"
+    fg_gone "${fg_loops[1]}"
+else
+    echo "  (skipped: finding the other disks needs loop devices)"
+fi
+for fg_loop in "${fg_loops[@]}"; do $fg_root losetup -d "$fg_loop"; done
 # One that is encrypted needs its key again, and with a wrong one it stays as it was.
 "$FG_W/lock" "$FG_W/ntfs.img" "$FG_W/bit-write.img" 32772 512 password=hello "file=$FG_W/write.BEK"
 $fg_root "$FG_W/omg-mount" --key "$FG_W/write.BEK" "$FG_W/bit-write.img" "$fg_dir"
