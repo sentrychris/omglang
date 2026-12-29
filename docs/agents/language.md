@@ -698,6 +698,9 @@ OMG ships 21 zero-dependency pure-OMG standard library modules:
 - `raise(kind, msg)` raises an error of that kind, a string: one of the
   kinds below or any other name (`raise("ConfigError", "no port")`). Nothing
   declares a kind. A literal that is no name is a SyntaxError.
+- **A kind can have parts**, with dots between them: `raise("ConfigError.Missing", msg)`.
+  `except e: ConfigError` takes it as well as any other `ConfigError`, and
+  `except e: ConfigError.Missing` only that one and what is below it.
 - `raise()` in an `except` block raises what was caught again with the
   same kind and text. The traceback keeps the original location, also when
   the block has caught other errors in between.

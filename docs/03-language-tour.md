@@ -622,6 +622,10 @@ try {
 }
 ```
 
+A kind can have parts, with a dot between them: `raise("ConfigError.Missing", text)`.
+Then `except err: ConfigError` takes it together with every other `ConfigError`, and
+`except err: ConfigError.Missing` that one alone.
+
 **Uncaught** errors print a Python-style traceback to stderr — file,
 line, its text, and the chain of `proc` calls that led to the failure — before
 the program exits non-zero. Catching with `try`/`except` suppresses the
