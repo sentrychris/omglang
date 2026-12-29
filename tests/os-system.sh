@@ -138,10 +138,11 @@ assert_eq "the disk is built" "0" "$?"
 [ -e "$OSS_W/os.img" ] || { echo "$oss_said" | tail -n 20; kill "$OSS_PRINTER"; end_suite; }
 # Where a program or a file of others is, the licence that lets us give it away has to be too.
 for path in $(cd tools/wifi/firmware && for f in *.bin *.ucode *-LICENSE.txt; do echo "tools/wifi/firmware/$f:usr/lib/firmware/$f"; done) \
+    tools/bluetooth/firmware/ibt-17-16-1.sfi:usr/lib/firmware/intel/ibt-17-16-1.sfi tools/bluetooth/firmware/ibt-LICENSE.txt:usr/lib/firmware/intel/ibt-LICENSE.txt \
     tools/video/AV1-PATENTS.txt:usr/share/licenses/av1/PATENTS.txt; do
     oss_image get "$OSS_W/os.img" "${path#*:}" "$OSS_W/got" > /dev/null 2>&1 && cmp "${path%:*}" "$OSS_W/got" || echo "${path#*:}"
 done > "$OSS_W/missing" 2>&1
-assert_eq "the files for Wi-Fi chips and the licences are on it, unchanged" "" "$(cat "$OSS_W/missing")"
+assert_eq "the files for chips that speak by radio and the licences are on it, unchanged" "" "$(cat "$OSS_W/missing")"
 
 mkfifo "$OSS_W/monitor"
 
@@ -537,7 +538,7 @@ assert_eq "it says what it is" "OMG-OS" "$(oss_file check/uname.out)"
 oss_reads=
 [ ${#oss_dots[@]} = 0 ] || oss_reads="ada:omg-reader "
 assert_eq "each program runs as who it should" \
-    "ada:edit ada:omg-agenda ada:omg-desktop ada:omg-keys ${oss_reads}ada:omg-shell ${oss_reads:+ada:omg-usb-talk }ada:settings names:namesd printers:omg-usb-news printers:omg-usb-printer root:crond root:init root:namesd root:omg-login root:omg-power root:omg-wifi root:timed sound:soundd" \
+    "ada:edit ada:omg-agenda ada:omg-desktop ada:omg-keys ${oss_reads}ada:omg-shell ${oss_reads:+ada:omg-usb-talk }ada:settings names:namesd printers:omg-usb-news printers:omg-usb-printer root:crond root:init root:namesd root:omg-bluetooth root:omg-login root:omg-power root:omg-wifi root:timed sound:soundd" \
     "$(oss_file check/running | grep -v 'sys/\| ps$\| sh$\| as$\| sleep$' | sed 's/  */:/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "the service for names runs, and all programs ask it" "Others on the network find this computer as bare.local.
 Name servers: 10.0.2.3
