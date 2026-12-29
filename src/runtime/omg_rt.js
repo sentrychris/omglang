@@ -1717,7 +1717,8 @@ function _need_fs(name) {
 }
 
 // (A page has no `process`.)
-const _omg_on_windows = typeof process !== 'undefined' && process.platform === 'win32';
+const _omg_platform = typeof process !== 'undefined' ? process.platform : 'none';
+const _omg_on_windows = _omg_platform === 'win32';
 const _omg_separator = _omg_on_windows ? '\\' : '/';
 
 // What a program gives for a path: a text, or [folder, name] for a name in a
@@ -1758,7 +1759,7 @@ function omg_open_dir(path) {
     try {
         if (!_omg_look(p).isDirectory()) throw new Error('not a directory');
         const c = _omg_fs.constants;
-        if (process.platform === 'linux' && _omg_fs.existsSync('/proc/self/fd')) {
+        if (_omg_platform === 'linux' && _omg_fs.existsSync('/proc/self/fd')) {
             const O_PATH = 0o10000000;
             h.made = _omg_fs.openSync(p.at, O_PATH | c.O_DIRECTORY | (p.held ? c.O_NOFOLLOW : 0));
             h.folder = '/proc/self/fd/' + h.made;
