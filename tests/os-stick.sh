@@ -116,6 +116,7 @@ ost_stop() {
     kill -0 "$OST_PID" 2>/dev/null && ost_tell quit
     exec 9>&-
     wait "$OST_PID" 2>/dev/null
+    kernel_mistakes "$OST_LOG"
 }
 ost_tail() { tail -n 25 "$OST_LOG" | tr -d '\r' | cut -c1-200; }
 ost_read() { mtype -i "$OST_P/$1.stick@@1M" "::$2" 2>/dev/null | tr -d '\r'; }

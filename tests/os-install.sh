@@ -85,6 +85,7 @@ osi_quit() {
     kill -0 "$OSI_PID" 2> /dev/null && echo quit 2> /dev/null >&9
     exec 9>&-
     wait "$OSI_PID" 2> /dev/null
+    kernel_mistakes "$OSI_LOG"
 }
 
 # osi_keys <key...>: press keys, by QEMU's names for them

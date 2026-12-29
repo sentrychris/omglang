@@ -94,7 +94,7 @@ assert_contains "with less to save there is room" "Version 2: $((osa_files + 1))
 wait "$OSA_PID"
 exec 9>&-
 assert_contains "the machine switches itself off" "all services have stopped" "$(tail -n 5 "$OSA_LOG")"
-assert_eq "no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$OSA_LOG")"
+assert_eq "no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]\|BUG:' "$OSA_LOG")"
 
 # The partitions begin at 1 MiB.
 for name in small little; do

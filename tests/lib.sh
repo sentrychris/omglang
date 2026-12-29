@@ -169,6 +169,13 @@ assert_eq() {
     fi
 }
 
+# `kernel_mistakes <log>`: the kernel of OMG OS says when it notices a mistake of its own,
+# memory given back twice or a filesystem used without its lock, and goes on. So nothing
+# else may show it. Called when a machine has stopped.
+kernel_mistakes() {
+    ! grep -aq "BUG:" "$1" || fail "the kernel finds no mistake of its own" "$(grep -a -A 1 "BUG:" "$1" | head -n 8)"
+}
+
 # `assert_contains <name> <substring> <haystack>` — pass if substring is in haystack.
 assert_contains() {
     local name="$1" needle="$2" haystack="$3"

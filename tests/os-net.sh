@@ -90,7 +90,7 @@ osn_report() {
         fail "the test ran to its end" "$(tail -n 5 "$run.out") $(cat "$run.qemu") $(tail -n 5 "$run.log" | tr -d '\r')"
     fi
     assert_eq "no task was stopped and nothing panicked" "" \
-        "$(grep '^\[FAULT\] .* in task \|^\[PANIC\]' "$run.log" | tr -d '\r')"
+        "$(grep '^\[FAULT\] .* in task \|^\[PANIC\]\|BUG:' "$run.log" | tr -d '\r')"
 }
 
 if ! command -v "$OSN_QEMU" >/dev/null 2>&1; then
@@ -1020,7 +1020,7 @@ else
     echo "  (no openssl here: https is not tested)"
 fi
 assert_eq "no program failed, and nothing panicked" "" \
-    "$(grep '^\[TERM\] FAIL\|^\[TERM\] Traceback\|^\[FAULT\] .* in task [^d]\|^\[PANIC\]' "$OSN_LOG" | tr -d '\r')"
+    "$(grep '^\[TERM\] FAIL\|^\[TERM\] Traceback\|^\[FAULT\] .* in task [^d]\|^\[PANIC\]\|BUG:' "$OSN_LOG" | tr -d '\r')"
 kill "$osn_http" 2>/dev/null
 wait "$osn_http" 2>/dev/null
 
@@ -1044,7 +1044,7 @@ assert_eq "its clock is about 90 seconds fast" "yes" \
 osn_clock_off=$(($(date -u -d "$(osn_clock_says '^20..-..-.. ..:..:..$' | sed -n 2p)" +%s) - $(cat "$OSN_W/clock.now")))
 assert_eq "date says what it is on this computer" "yes" "$([ "${osn_clock_off#-}" -le 2 ] && echo yes || echo "$osn_clock_off s off")"
 assert_eq "no task was stopped and nothing panicked" "" \
-    "$(grep '^\[FAULT\] .* in task \|^\[PANIC\]' "$OSN_W/clock.log" | tr -d '\r')"
+    "$(grep '^\[FAULT\] .* in task \|^\[PANIC\]\|BUG:' "$OSN_W/clock.log" | tr -d '\r')"
 
 section "OMG-OS: an address set by hand, and one that somebody else has"
 osn_report peer_addr e1000
@@ -1150,7 +1150,7 @@ assert_eq "addresses that every line has (fe80::) belong to one card, as on Linu
 assert_eq "a card that a program is can be the computer's connection" \
     "$(cat tests/os-net/uoutside.expected)" "$(sed -n 's/^\[TERM\] out /out /p' "$OSN_W/alone.log" | tr -d '\r')"
 assert_eq "wild messages, calls and packets do no harm to the network" "wild speaks to itself 100 100" \
-    "$(sed -n 's/^\[TERM\] wild speaks/wild speaks/p' "$OSN_W/alone.log" | tr -d '\r'; grep '^\[PANIC\]\|^\[FAULT\]' "$OSN_W/alone.log" | head -n 3)"
+    "$(sed -n 's/^\[TERM\] wild speaks/wild speaks/p' "$OSN_W/alone.log" | tr -d '\r'; grep '^\[PANIC\]\|BUG:\|^\[FAULT\]' "$OSN_W/alone.log" | head -n 3)"
 assert_eq "and what they have made gives its memory back" "wild round 1" \
     "$(sed -n 's/^\[TERM\] \(wild round 1\): .* than after the first \(.*\)$/\1 \2/p' "$OSN_W/alone.log" | tr -d '\r' | awk '$4 < 256 { print $1, $2, $3 }')"
 
@@ -1179,7 +1179,7 @@ assert_eq "each network has given it an address, which it gives up with the netw
 assert_eq "a machine without any card uses the first one that somebody plugs in" "4 sent, 4 answered" \
     "$(tr -d '\r' < "$OSN_W/first.log" | sed -n 's/^\[TERM\] \(4 sent, [0-9]* answered\).*/\1/p')"
 assert_eq "the phone hears that the machine is still there" "1" "$(grep -c '^ok' "$OSN_W/phone.usb")"
-assert_eq "and nothing panicked" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$OSN_W/phone.log")"
+assert_eq "and nothing panicked" "" "$(grep '^\[FAULT\]\|^\[PANIC\]\|BUG:' "$OSN_W/phone.log")"
 
 section "OMG-OS: a wireless network"
 osn_said() { tr -d '\r' < "$1" | sed -n "$2"; }
@@ -1198,7 +1198,7 @@ has the new keys for everybody
 is in" "$(osn_said "$OSN_W/wifi.point" 's/.*\(has .*\|is in\)$/\1/p')"
 assert_eq "and the adapters find nothing wrong with their driver" "0 complaints
 0 complaints" "$(cat "$OSN_W"/wifi.*.usb | sed -n 's/.*\(complaint: .*\|[0-9][0-9]* complaints\)$/\1/p')"
-assert_eq "nor does anything panic" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$OSN_W/wifi.log")"
+assert_eq "nor does anything panic" "" "$(grep '^\[FAULT\]\|^\[PANIC\]\|BUG:' "$OSN_W/wifi.log")"
 
 section "OMG-OS: several network cards, and one that does not interrupt"
 osn_cards() { grep '^\[OMG-OS\] Network: \|^\[NET\] address fe80\|answered' "$OSN_W/$1.log" | tr -d '\r' | sed 's/^\[[^ ]* //; s/, fastest.*//; s/ irq=[0-9][0-9]*/ irq/'; }
@@ -1211,7 +1211,7 @@ address fe80::5054:ff:fe00:1/64
 4 sent, 4 answered" "$(osn_cards cables)"
 assert_eq "a card whose interrupts get lost is looked at instead" "1 3" \
     "$(grep -c 'WARN: the interrupts of the network card get lost' "$OSN_W/deaf.log") $(grep -c '^\[TERM\] 4 sent, 4 answered' "$OSN_W/deaf.log")"
-assert_eq "and nothing panicked" "" "$(cat "$OSN_W/cables.log" "$OSN_W/deaf.log" | grep '^\[FAULT\]\|^\[PANIC\]')"
+assert_eq "and nothing panicked" "" "$(cat "$OSN_W/cables.log" "$OSN_W/deaf.log" | grep '^\[FAULT\]\|^\[PANIC\]\|BUG:')"
 
 section "OMG-OS: computers find each other by their names (tools/names)"
 osn_named() { sed -n "s/^\[TERM\] $2/$3/p" "$OSN_W/names-$1.log" | tr -d '\r' | tail -n 1; }
@@ -1222,5 +1222,5 @@ assert_eq "and the command" "two.local  $osn_two" "$(osn_named one '\(two.local 
 assert_eq "/etc/resolv.conf names the service while it runs, and then the server again" "127.0.0.53 10.0.2.3" \
     "$(osn_named one 'nameserver \(.*\)' '\1') $(osn_named two 'nameserver \(.*\)' '\1')"
 assert_eq "who goes says so" "no such name" "$(osn_named one 'two.local: \(no such name\)' '\1')"
-assert_eq "and nothing panicked" "" "$(cat "$OSN_W/names-one.log" "$OSN_W/names-two.log" | grep '^\[FAULT\]\|^\[PANIC\]\|Traceback')"
+assert_eq "and nothing panicked" "" "$(cat "$OSN_W/names-one.log" "$OSN_W/names-two.log" | grep '^\[FAULT\]\|^\[PANIC\]\|BUG:\|Traceback')"
 fi
