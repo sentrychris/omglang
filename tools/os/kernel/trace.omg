@@ -49,7 +49,8 @@ alloc Trace := __layout({
 alloc TRACE_INFO       := __sizeof(Trace)     # struct siginfo
 alloc TRACE_KEPT       := TRACE_INFO + 128    # its frame, once the way out is in that
 alloc TRACE_DEBUG      := TRACE_KEPT + IFRAME_SIZE        # debug registers 0 to 7, 8 bytes each
-alloc TRACE_SIZE       := TRACE_DEBUG + 64
+alloc DEBUG_SIZE       := 64
+alloc TRACE_SIZE       := TRACE_DEBUG + DEBUG_SIZE
 
 alloc TRACE_RUNS       := 0
 alloc TRACE_STANDS     := 1
@@ -179,7 +180,7 @@ proc debug_forget(t) {
     }
     __poke64(s + TASK_DEBUG, 0)
     alloc tr := __peek64(t + P_TRACE)
-    if tr != 0 { __memset(tr + TRACE_DEBUG, 0, 64) }
+    if tr != 0 { __memset(tr + TRACE_DEBUG, 0, DEBUG_SIZE) }
     if __peek64(t + P_SLOT) == sched_self() { debug_load(core_here(), 0) }
     return 0
 }
@@ -211,17 +212,56 @@ proc debug_code(p, frame) {
     return (why & DEBUG_BP_BITS) != 0 ? 4 : 1   # TRAP_HWBKPT, TRAP_BRKPT
 }
 
+# === One Step ===============================================================
+#
+# The processor stops a program after each instruction as long as there is a flag among those in
+# its frame. If the program has set that itself, it is not ours.
+
+# Thread tr.thread, whose registers are in `frame`, does not run now, or it is this one.
+proc step_begin(tr, frame) {
+    tr := Trace(tr)
+    alloc flags := __peek64(frame + IFRAME_RFLAGS)
+    if (flags & FLAG_TF) != 0 { return 0 }
+    __poke64(frame + IFRAME_RFLAGS, flags | FLAG_TF)
+    tr.stepping := 1
+    return 0
+}
+
+# No more of them, for this thread.
+proc step_end(tr, frame) {
+    tr := Trace(tr)
+    if tr.stepping == 0 { return 0 }
+    __poke64(frame + IFRAME_RFLAGS, __peek64(frame + IFRAME_RFLAGS) & (-1 ^ FLAG_TF))
+    tr.stepping := 0
+    return 0
+}
+
+# A system call was the step. The processor would only stop after the next instruction, so the
+# signal comes from here.
+proc step_told(p, frame) {
+    return signal_thread(p, SIGTRAP, 1, 0, 0, __peek64(frame + IFRAME_RIP))     # TRAP_BRKPT
+}
+
 # === Stopping ===============================================================
+
+# The other one is about to see the registers of p, which stops at `place` on its way to ring 3.
+# What a call that was cut short looks like there is not the same on all processors.
+proc trace_shown(p, frame, tr, place) { return 0 }
+
+# And p gets a signal that it has a handler for.
+proc trace_shown_no_more(p, frame, tr) { return 0 }
+
+# It sees them at the beginning of call `nr`, where Linux has this in place of the result.
+proc trace_call_seen(frame, nr) { return __poke64(frame + IFRAME_RAX, 0 - ENOSYS) }
 
 # Thread p stops here, with its registers in `frame`, and `status` is what wait says of it.
 # `code` is that of its siginfo, or 0 when there is none, or already one. This does not wait.
 proc trace_tell(p, frame, status, place, code) {
     alloc tr := Trace(__peek64(p + P_TRACE))
-    if tr.stepping != 0 {
-        __poke64(frame + IFRAME_RFLAGS, __peek64(frame + IFRAME_RFLAGS) & (-1 ^ FLAG_TF))
-        tr.stepping := 0
-    }
-    if __peek64(frame + IFRAME_VEC) != VEC_SYSCALL { tr.call := -1 }
+    step_end(tr, frame)
+    # A program that has just begun in the place of another one is still in execve.
+    if __peek64(frame + IFRAME_VEC) != VEC_SYSCALL and place != AT_EXIT and status != (SIGTRAP | (EVENT_EXEC << 8)) { tr.call := -1 }
+    trace_shown(p, frame, tr, place)
     tr.frame := frame
     tr.status := status
     tr.place := place
@@ -275,7 +315,7 @@ proc trace_call_begins(p, frame, nr) {
     if tr.by == 0 or tr.how != GO_TO_CALL {
         return nr
     }
-    __poke64(frame + IFRAME_RAX, 0 - ENOSYS)
+    trace_call_seen(frame, nr)
     tr.message := 1                             # PTRACE_EVENTMSG_SYSCALL_ENTRY
     trace_stop(p, frame, trace_call_status(tr), AT_ENTRY, trace_call_status(tr))
     return trace_call_now(p)
@@ -300,11 +340,9 @@ proc trace_call_ends(p, frame, nr, r) {
         tr.message := 2
         trace_stop(p, frame, trace_call_status(tr), AT_EXIT, trace_call_status(tr))
     } elif tr.stepping != 0 {
-        # The instruction was the step. The processor would only trap after the next one.
         alloc flags := hal_irq_save()
-        __poke64(frame + IFRAME_RFLAGS, __peek64(frame + IFRAME_RFLAGS) & (-1 ^ FLAG_TF))
-        tr.stepping := 0
-        signal_thread(p, SIGTRAP, 1, 0, 0, __peek64(frame + IFRAME_RIP))    # TRAP_BRKPT
+        step_end(tr, frame)
+        step_told(p, frame)
         hal_irq_restore(flags)
     }
     return __peek64(frame + IFRAME_RAX)
@@ -482,10 +520,7 @@ proc trace_go(tr, how, sig) {
     tr := Trace(tr)
     tr.how := how
     tr.signal := sig
-    if how == GO_STEP and (__peek64(tr.frame + IFRAME_RFLAGS) & FLAG_TF) == 0 {
-        __poke64(tr.frame + IFRAME_RFLAGS, __peek64(tr.frame + IFRAME_RFLAGS) | FLAG_TF)
-        tr.stepping := 1
-    }
+    if how == GO_STEP { step_begin(tr, tr.frame) }
     tr.state := TRACE_RUNS
     return sched_wake_slot(__peek64(tr.thread + P_SLOT))
 }
@@ -548,9 +583,7 @@ proc trace_on_return(p, frame) {
     }
     tr.place := AT_NOTHING
     if tr.by == 0 {
-        if tr.stepping != 0 {
-            __poke64(frame + IFRAME_RFLAGS, __peek64(frame + IFRAME_RFLAGS) & (-1 ^ FLAG_TF))
-        }
+        step_end(tr, frame)
         trace_free(tr)
         return 0
     }
@@ -604,13 +637,11 @@ proc trace_deliver(p, frame, tr) {
         __poke32(info + 20, tr.from_uid)
     }
     alloc stepping := tr.stepping
-    if stepping != 0 {
-        __poke64(frame + IFRAME_RFLAGS, __peek64(frame + IFRAME_RFLAGS) & (-1 ^ FLAG_TF))
-        tr.stepping := 0
-    }
+    step_end(tr, frame)
     if (__peek64(p + P_BLOCKED) & sig_bit(sig)) != 0 {
         signal_thread(p, sig, to_int(__peek32(info + 8)), __peek32(info + 16), __peek32(info + 20), __peek64(info + 24))
     } elif (caught_by(p) & sig_bit(sig)) != 0 {
+        trace_shown_no_more(p, frame, tr)
         alloc r := handler_enter(p, frame, sig, info)
         if r < 0 {
             return 0
@@ -624,10 +655,7 @@ proc trace_deliver(p, frame, tr) {
         signal_usual(p, sig, info)
     }
     tr.signal := 0
-    if stepping != 0 {
-        __poke64(frame + IFRAME_RFLAGS, __peek64(frame + IFRAME_RFLAGS) | FLAG_TF)
-        tr.stepping := 1
-    }
+    if stepping != 0 { step_begin(tr, frame) }
     return 1
 }
 
