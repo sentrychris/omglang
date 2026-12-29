@@ -60,6 +60,11 @@ case "$fi_out" in
     "PASS [films]"*) pass "somebody who does anything to a film that three decode" ;;
     *) fail "somebody who does anything to a film that three decode" "$(printf '%s\n' "$fi_out" | tail -n 25 | cut -c 1-1500)" ;;
 esac
+fi_out=$(env -u OMG_SCALE -u OMG_THEME OMG_FONTS=tools/draw/fonts OMG_FILMS_LARGE=1 HOME="$FI_W/home" "$FI_W/films_test" "$FI_W/files" --engine 9 $([ -n "$QUICK" ] && echo 60 || echo 300) 2>&1 | tr -d '\r')
+case "$fi_out" in
+    "PASS [films]"*) pass "the same with pictures that lie in shared memory" ;;
+    *) fail "the same with pictures that lie in shared memory" "$(printf '%s\n' "$fi_out" | tail -n 25 | cut -c 1-1500)" ;;
+esac
 
 if [ "$(omg_default_target)" != linux-x64 ]; then
     echo "  (the program on a desktop is not run here: that needs Linux on x86-64)"
