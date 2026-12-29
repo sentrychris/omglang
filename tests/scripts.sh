@@ -59,11 +59,21 @@ assert_eq "what stands for what" " all>all all>some all>language some>some langu
 
 section "Machines for a branch that somebody tries (scripts/ci-try.sh)"
 
-ci_try() { GITHUB_RUN_NUMBER="${ci_run:-3}" "$REPO_ROOT/scripts/ci-try.sh" "$@" 2>&1; }
+ci_try() { OMG_TRY_BUSY="${ci_busy:-}" GITHUB_RUN_NUMBER="${ci_run:-3}" "$REPO_ROOT/scripts/ci-try.sh" "$@" 2>&1; }
 assert_eq "a branch that is tried, on systems that somebody names" \
-    '[{"os": "windows-latest", "what": "kinds repl", "part": "1/1", "line": "1/1, line 1", "suites": "kinds repl"},{"os": "macos-latest", "what": "kinds repl", "part": "1/1", "line": "1/1", "suites": "kinds repl"}]' "$(ci_try "windows mac" "kinds repl")"
+    '[{"os": "windows-latest", "what": "kinds repl", "part": "1/1", "line": "line 4", "suites": "kinds repl"},{"os": "macos-latest", "what": "kinds repl", "part": "1/1", "line": "1/1", "suites": "kinds repl"}]' "$(ci_try "windows mac" "kinds repl")"
 assert_eq "Intel Macs of two kinds, by turns" "macos-15-intel macos-26-intel" "$(for ci_run in 7 8; do ci_try intel-mac repl | cut -d '"' -f 4; done | xargs)"
-assert_eq "Windows on ARM" '[{"os": "windows-11-arm", "what": "ffi", "part": "1/1", "line": "1/1, line 3", "suites": "ffi"}]' "$(ci_run=5 ci_try windows-arm ffi)"
+assert_eq "Windows on ARM" '[{"os": "windows-11-arm", "what": "ffi", "part": "1/1", "line": "line 2", "suites": "ffi"}]' "$(ci_run=5 ci_try windows-arm ffi)"
+ci_lines() { ci_try "$@" | grep -o '"line": "[^"]*"' | cut -d '"' -f 4 | xargs; }
+assert_eq "the line with the fewest in it" "line 2" \
+    "$(ci_busy=$(printf 'windows-latest, line %s\n' 1 2 3 3 4 5 1) ci_run=5 ci_lines windows ffi)"
+assert_eq "two machines for one try stand in two lines" "line 1 line 2" "$(ci_busy="ubuntu-24.04-arm, line 2" ci_run=4 ci_lines arm language)"
+assert_eq "other systems have lines of their own" "line 1" "$(ci_busy="windows-latest, line 1" ci_run=2 ci_lines arm ffi)"
+mkdir -p "$TMPDIR_TEST/ci-other/tests"
+cp "$REPO_ROOT/tests/run.sh" "$TMPDIR_TEST/ci-other/tests/"
+echo "500 windows/repl" > "$TMPDIR_TEST/ci-other/tests/seconds.txt"
+assert_eq "the seconds of another repository" "short line 4" \
+    "$(for ci_other in "$REPO_ROOT" "$TMPDIR_TEST/ci-other"; do OMG_TRY_REPO="$ci_other" ci_try windows repl | sed 's/.*"line": "\([^"]*\)".*/\1/'; done | xargs)"
 assert_eq "a suite that only that branch has" '[{"os": "ubuntu-24.04-arm", "what": "something-new", "part": "1/1", "line": "short", "suites": "something-new"}]' "$(ci_try arm something-new)"
 assert_eq "all that a group has, on two machines" "$("$REPO_ROOT/tests/run.sh" --list language | sort)" \
     "$(ci_try windows language | grep -o '"suites": "[^"]*"' | cut -d '"' -f 4 | tr ' ' '\n' | sort)"
