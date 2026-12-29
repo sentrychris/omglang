@@ -1,4 +1,4 @@
-<!-- Translated from English page 5e8328f0. -->
+<!-- Translated from English page 6ee67917. -->
 
 # La red
 
@@ -19,8 +19,8 @@ redes que hay aquí; elija la suya, escriba su contraseña, y desde entonces el 
 «Olvidar» hace que olvide la red y la contraseña. La página «Red» de la configuración tiene la misma lista, y en
 el terminal es [omg-wifi](../commands/omg-wifi.md).
 
-- El ordenador conoce por ahora dos clases: las Intel Wireless-AC 9461, 9462 y 9560 dentro de portátiles con un
-  procesador Intel de 11.ª generación, y adaptadores USB con el chip MT7601U. **Una 9461 de verdad se ha conectado
+- El ordenador conoce por ahora dos clases: las Intel Wireless-AC 9461, 9462 y 9560, AX101 y AX201 dentro de portátiles
+  con un procesador Intel de 10.ª u 11.ª generación y la AX200 en cualquier ordenador, y adaptadores USB con el chip MT7601U. **Una 9461 de verdad se ha conectado
   hasta ahora a una red**, el punto de acceso de un teléfono; nadie ha probado un adaptador USB. Cuéntenos, por
   favor, cómo ha ido con el suyo.
 - Las dos necesitan un archivo de su fabricante. OMG OS lo tiene, así que no hay nada que hacer.

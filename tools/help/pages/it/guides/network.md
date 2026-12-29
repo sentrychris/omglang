@@ -1,4 +1,4 @@
-<!-- Translated from English page 5e8328f0. -->
+<!-- Translated from English page 6ee67917. -->
 
 # La rete
 
@@ -18,8 +18,8 @@ Con una scheda o un adattatore Wi-Fi che OMG OS conosce c’è un segno nella ba
 scelga la Sua, scriva la sua password, e da allora il computer si collega da solo. «Dimentica» gli fa dimenticare la rete e la
 password. La pagina «Rete» delle impostazioni ha lo stesso elenco, e nel terminale è [omg-wifi](../commands/omg-wifi.md).
 
-- Finora il computer ne conosce due tipi: le Intel Wireless-AC 9461, 9462 e 9560 dentro i portatili con un processore
-  Intel di undicesima generazione, e gli adattatori USB con il chip MT7601U. **Una vera 9461 si è collegata finora a una
+- Finora il computer ne conosce due tipi: le Intel Wireless-AC 9461, 9462 e 9560, AX101 e AX201 dentro i portatili con
+  un processore Intel di decima o undicesima generazione e la AX200 in qualsiasi computer, e gli adattatori USB con il chip MT7601U. **Una vera 9461 si è collegata finora a una
   rete**, il punto di accesso di un telefono; nessuno ha provato un adattatore USB. Ci dica, per favore, come è andata con
   il Suo.
 - Entrambi hanno bisogno di un file del loro produttore. OMG OS lo ha, quindi non c’è nulla da fare.
