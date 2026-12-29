@@ -4630,6 +4630,7 @@ alloc TAG_INT := 0
 alloc TAG_FLOAT := 1
 alloc TAG_BOOL := 2
 alloc TAG_NONE := 3
+alloc TAG_ABSENT := 7       # what .get says when there is nothing: no value has it
 alloc TAG_UNSET := 4
 alloc TAG_STR := 8
 alloc TAG_LIST := 9
@@ -7491,7 +7492,7 @@ proc mg_helper(name: String, ops: [List], extras: [List], rty: Int): Bool {
         }
         pushed := pushed + 8
     }
-    x_call(rw_need(name))
+    x_call(rw_need(name == "rt_store_index" ? ".store" : name))
     if (name in MG_NO_RAISE) == false {
         # Under the operands, and those themselves, but for rt_raise, which
         # has given back its own.
@@ -7535,7 +7536,7 @@ proc mg_helper(name: String, ops: [List], extras: [List], rty: Int): Bool {
 }
 
 # Runtime procs of two operands that have a front written by hand (gen_lookup).
-alloc MG_IN_REGS := {rt_index: ".index", bi_has_key: ".has", bi__omg_has: ".there"}
+alloc MG_IN_REGS := {rt_index: ".index", bi_has_key: ".has", bi__omg_has: ".there", rt_get_any: ".get"}
 
 # The same for one of those: it gets the first operand in RCX with its tag in RAX,
 # and the second in RDI and RDX. The result is in RAX:RDX.
@@ -9761,6 +9762,18 @@ proc mg_compare_letter(cc: Int, jop: String, target: Int, e: List, off: Int, let
     return false
 }
 
+# The kinds of the two values on top say what their comparison gives.
+proc mg_compared_already(yes: Bool, jop: String, target: Int, nstk: Int): Bool {
+    if nstk > 0 { x_alu_ri(ALU_ADD, RSP, 16 * nstk) }
+    mg_forget(2)
+    if jop == "" {
+        mg_push([VK_BOOL, yes ? 1 : 0])
+    } elif yes == (jop == "JUMP_IF_TRUE") {
+        x_jmp(target)
+    }
+    return false
+}
+
 # Is the entry `e` none? That is in its tag.
 proc mg_compare_none(op: String, jop: String, target: Int, e: List, off: Int, nstk: Int): Bool {
     mg_tag_cmp(e, off, TAG_NONE)
@@ -9893,10 +9906,11 @@ proc mg_compare(op: String, jop: String, target: Int): Bool {
 
     if is_eq and l[0] != r[0] and (l[0] == VK_NONE or r[0] == VK_NONE) {
         alloc e := l[0] == VK_NONE ? r : l
-        alloc held := e[0] == VK_STK or e[0] == VK_ACC
-        if mg_ty(e) == TY_ANY and (held or e[0] == VK_VAR) or mg_ty(e) == TY_NOHEAP and held {
+        alloc ty := mg_ty(e)
+        if (ty == TY_ANY or ty == TY_NOHEAP) and (e[0] == VK_STK or e[0] == VK_ACC or e[0] == VK_VAR) {
             return mg_compare_none(op, jop, target, e, l[0] == VK_NONE ? offs[2] : offs[1], nstk)
         }
+        if ty == TY_INT or ty == TY_FLOAT or ty == TY_BOOL { return mg_compared_already(op == "NE", jop, target, nstk) }
     }
 
     # Float-Float comparisons when at least one side is statically TY_FLOAT.
@@ -11180,6 +11194,30 @@ proc mg_kind_test(i: Int, hi: Int, jl: {Int}): Int {
     return mg_code[i + 3][0] in ["JUMP_IF_FALSE", "JUMP_IF_TRUE"] ? 4 : 3
 }
 
+# `a[k] ?? b` asks whether there is something and then takes it. Is the question at `i`
+# followed by the jump and by an INDEX of the same two variables? Then both are one search.
+# (A constant key has better ways: mg_get_field.)
+proc mg_is_get(i: Int, lo: Int, hi: Int, jl: {Int}): Bool {
+    if i - 2 < lo or i + 4 >= hi or mg_code[i + 1][0] != "JUMP_IF_FALSE" or mg_code[i + 4][0] != "INDEX" { return false }
+    for k in 1..5 { if has_key(jl, i + k) { return false } }
+    for k in [2, 3] {
+        if mg_code[i + k][0] != "LOAD" or mg_code[i + k - 4][0] != "LOAD" or mg_code[i + k][1] != mg_code[i + k - 4][1] { return false }
+    }
+    return has_key(jl, i) == false and has_key(jl, i - 1) == false
+}
+
+# What the container has there, or on to the instruction `absent`.
+proc mg_get_or(absent: Int) {
+    mg_flush_canon(2)
+    mg_land()
+    mg_generic("rt_get_any", 2, [], TY_ANY)
+    x_alu_ri(ALU_CMP, RDX, TAG_ABSENT)
+    mg_forget(1)
+    x_jcc(CC_E, mg_to(absent))
+    mg_edge(absent)
+    mg_push_acc(TY_ANY)
+}
+
 # Is the kind of the value on top the one with the number `kind`? As
 # mg_compare, with `op` EQ or NE.
 proc mg_compare_kind(kind: Int, op: String, jop: String, jt: Int) {
@@ -12076,6 +12114,11 @@ proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
                 if many == 4 { mg_jt := mg_code[i + 3][1] }
                 mg_compare_kind(mg_code[i + 1][1], mg_code[i + 2][0], many == 4 ? mg_code[i + 3][0] : "", many == 4 ? mg_jt : -1)
                 i := i + many
+                continue
+            }
+            if arg[0] == "_omg_has" and mg_is_get(i, lo, hi, jl) {
+                mg_get_or(mg_code[i + 1][1])
+                i := i + 5
                 continue
             }
             mg_builtin(arg[0], arg[1])
@@ -13480,11 +13523,12 @@ proc gen_drop_stubs_arm() {
 #
 # What is rare they leave to the runtime: keys that are neither texts nor numbers,
 # methods, keys that are missing, and containers that are none.
-alloc GEN_LOOKUPS := [".find", ".has", ".there", ".index", ".method", ".fields"]
-alloc GEN_RARE := {".has": "bi_has_key", ".there": "bi__omg_has", ".index": "rt_index_any"}
+alloc GEN_LOOKUPS := [".find", ".has", ".there", ".index", ".get", ".store", ".method", ".fields"]
+alloc GEN_RARE := {".has": "bi_has_key", ".there": "bi__omg_has", ".index": "rt_index_any", ".get": "rt_get_any"}
 alloc GEN_METHOD_WAYS := 512                       # METHOD_WAYS there, see rt_method_way()
 alloc GEN_HASH_NUMBER := 4611686018427387904       # HASH_NUMBER in runtime/x64/core.omg
 alloc GEN_SECOND := 2177342782468422677            # and rt_second_place()
+alloc GEN_UNDERSCORES := 24415                     # UNDERSCORES
 
 proc gen_lookup(name: String) {
     alloc label := rw_labels[name]
@@ -13504,6 +13548,7 @@ proc gen_lookup(name: String) {
         gen_leaf_ret()
         return
     }
+    if name == ".store" { return gen_store() }
     if name == ".method" { return gen_find_method() }
     if name == ".fields" { return gen_find_fields() }
     alloc no_dict := x_new_label()
@@ -13524,33 +13569,24 @@ proc gen_lookup(name: String) {
     gen_found(name)
     gen_find_on(find)
     x_bind(missing)
+    alloc none_there := name == ".get" ? [RDX, TAG_ABSENT] : [RAX, 0]
     if name != ".index" {
         alloc object := x_new_label()
         x_load(RAX, RCX, 48)
         x_shr_i(RAX, 62)
         x_alu_ri(ALU_CMP, RAX, 1)      # PLAIN in core.omg
         x_jcc(CC_NE, object)           # it may have a method of that name
-        x_mov_ri(RAX, 0)
+        x_mov_ri(none_there[0], none_there[1])
         gen_leaf_ret()
         x_bind(object)
     }
     x_mov_ri(RDX, TAG_STR)
     x_jmp(call)
 
-    # A number that has fewer than 57 bits: rt_number_hash().
     x_bind(no_text)
     x_test_rr(RDX, RDX)
     x_jcc(CC_NE, call)
-    x_mov_rr(RSI, RDI)
-    x_sar_i(RSI, 56)
-    x_alu_ri(ALU_ADD, RSI, 1)
-    x_alu_ri(ALU_CMP, RSI, 1)
-    x_jcc(CC_A, call)
-    x_mov_rr(RDX, RDI)
-    x_shl_i(RDX, 2)
-    x_shr_i(RDX, 2)
-    x_mov_ri(RSI, GEN_HASH_NUMBER)
-    x_alu_rr(ALU_OR, RDX, RSI)
+    gen_number_hash(call)
     find := gen_find(true, false, no_number)
     gen_found(name)
     gen_find_on(find)
@@ -13558,7 +13594,7 @@ proc gen_lookup(name: String) {
     if name == ".index" {
         x_mov_ri(RDX, TAG_INT)
     } else {
-        x_mov_ri(RAX, 0)
+        x_mov_ri(none_there[0], none_there[1])
         gen_leaf_ret()
     }
     if name == ".has" {
@@ -13589,7 +13625,7 @@ proc gen_lookup(name: String) {
         x_load_x(RAX, RAX, RSI, 3, 0)
         x_mov_ri(RDX, TAG_STR)
         gen_leaf_ret()
-    } elif name == ".there" {
+    } elif name != ".has" {
         x_jmp(any)
         x_bind(no_dict)
         x_alu_ri(ALU_CMP, RAX, TAG_LIST)
@@ -13598,8 +13634,13 @@ proc gen_lookup(name: String) {
         x_jcc(CC_NE, any)
         x_alu_rm(ALU_CMP, RDI, RCX, 8)
         x_jcc(CC_AE, any)
-        x_mov_ri(RAX, 1)
-        gen_leaf_ret()
+        if name == ".get" {
+            x_load(RSI, RCX, 24)
+            x_mov_rr(RAX, RDI)
+            x_shl_i(RAX, 4)
+            x_lea_x(RAX, RSI, RAX, 0, 16)
+        }
+        gen_found(name)
     }
     x_bind(any)
     if x_arm { gen_put_link() }
@@ -13609,7 +13650,7 @@ proc gen_lookup(name: String) {
     x_push(RDX)
     x_push(RDI)
     x_call(rw_need(GEN_RARE[name]))
-    if name == ".index" { x_load(RDX, BSS, rw_global("rt_tag")) }
+    if name == ".index" or name == ".get" { x_load(RDX, BSS, rw_global("rt_tag")) }
     x_leave()
     x_ret()
 
@@ -13631,6 +13672,64 @@ proc gen_lookup(name: String) {
     }
     x_mov_ri(RDX, TAG_STR)
     x_jmp(again)
+}
+
+# What rt_store_index() does with a dict that has the key, a text or a number: the new value
+# goes where the old one is, or rt_store_new() makes room for it. All else it hands on to there,
+# with its arguments, which are on the machine stack.
+proc gen_store() {
+    alloc any := x_new_label()
+    alloc number := x_new_label()
+    alloc args := x_arm ? 0 : 8
+    x_alu_mi(ALU_CMP, RSP, args + 40, TAG_DICT)
+    x_jcc(CC_NE, any)
+    x_load(RCX, RSP, args + 32)
+    x_load32(RAX, RCX, 48)
+    x_test_rr(RAX, RAX)
+    x_jcc(CC_NE, any)                       # it is frozen, or somebody has noted its methods
+    x_load(RDI, RSP, args + 16)
+    x_load(RDX, RSP, args + 24)
+    x_alu_ri(ALU_CMP, RDX, TAG_STR)
+    x_jcc(CC_NE, number)
+    x_load(RDX, RDI, 24)
+    x_test_rr(RDX, RDX)
+    x_jcc(CC_E, any)                        # nobody has asked for the hash yet
+    x_load16(RAX, RDI, 32)
+    x_alu_ri(ALU_CMP, RAX, GEN_UNDERSCORES)
+    x_jcc(CC_E, any)                        # perhaps "__class__"
+    alloc fresh := x_new_label()
+    alloc text_at := gen_find(false, true, fresh)
+    gen_store_there(args)
+    gen_find_on(text_at)
+    x_bind(fresh)
+    gen_pass_on("rt_store_new")
+
+    x_bind(number)
+    x_test_rr(RDX, RDX)
+    x_jcc(CC_NE, any)
+    gen_number_hash(any)
+    alloc number_at := gen_find(true, false, any)
+    gen_store_there(args)
+    gen_find_on(number_at)
+    x_bind(any)
+    gen_pass_on("rt_store_index")
+}
+
+# On to that proc of the runtime, which finds everything as if it had been called.
+proc gen_pass_on(name: String) {
+    if x_arm { arm.pass_on(rw_need(name)) } else { x_jmp(rw_need(name)) }
+}
+
+# The value for the entry that ends at RAX.
+proc gen_store_there(args: Int) {
+    x_lea(RDI, RAX, -16)
+    x_load(RAX, RSP, args)
+    x_load(RDX, RSP, args + 8)
+    x_alu_ri(ALU_CMP, RDX, 8)
+    alloc plain := x_jcc_short(CC_B)
+    x_inc_m(RAX, 0)
+    x_patch_short(plain)
+    x_jmp(mg_stub_swap)
 }
 
 # What rt_method_prep() does when rt_method_ways has the shape and the name.
@@ -13733,7 +13832,7 @@ proc gen_put_link() {
 
 # What they say about the entry before RAX.
 proc gen_found(name: String) {
-    if name != ".index" {
+    if name != ".index" and name != ".get" {
         x_mov_ri(RAX, 1)
         return gen_leaf_ret()
     }
@@ -13744,6 +13843,20 @@ proc gen_found(name: String) {
     x_inc_m(RAX, 0)
     x_patch_short(plain)
     gen_leaf_ret()
+}
+
+# RDX := the hash of the number in RDI, as rt_number_hash(). `longer`: it has more than 57 bits.
+proc gen_number_hash(longer: Int) {
+    x_mov_rr(RSI, RDI)
+    x_sar_i(RSI, 56)
+    x_alu_ri(ALU_ADD, RSI, 1)
+    x_alu_ri(ALU_CMP, RSI, 1)
+    x_jcc(CC_A, longer)
+    x_mov_rr(RDX, RDI)
+    x_shl_i(RDX, 2)
+    x_shr_i(RDX, 2)
+    x_mov_ri(RSI, GEN_HASH_NUMBER)
+    x_alu_rr(ALU_OR, RDX, RSI)
 }
 
 # RAX := the end of the entry with the hash RDX in the dict RCX, whose key is the
