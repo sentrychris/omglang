@@ -9,7 +9,9 @@ cameras that are programs. **No real camera has been tried** (2026-12-29).
 | [`stand_in.omg`](stand_in.omg) | a webcam and `omg-usb-talk` in one program: no kernel, no USB |
 | [`../fixtures/os/usb_webcam.omg`](../fixtures/os/usb_webcam.omg) | the camera itself, and its moods. The boot tests have it behind QEMU's USB controller (`usb-redir`) |
 | [`../fixtures/os/webcam_picture.omg`](../fixtures/os/webcam_picture.omg) | its pictures: bars of colour with a number, so that every one can be told from the others |
-| `ends.expected` | what is said when there are no pictures. `CAMERA_KEEP=1 tests/camera.sh` writes it again |
+| [`command_test.omg`](command_test.omg) | the command `camera` with these cameras; `command.expected` is what it says |
+| [`view_test.omg`](view_test.omg) | the window without a screen. `LOOK=FOLDER` leaves pictures of it, and with a seed and a number of steps somebody presses anything |
+| `ends.expected` | what is said when there are no pictures. `CAMERA_KEEP=1 tests/run.sh camera` writes it and `command.expected` again |
 
 How the numbers were compared:
 
