@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """A mail server for tests: IMAP and SMTP, everything in memory, for "ada" and "bob".
 
-    python3 -I tests/mail/server.py FOLDER [--without WORD,WORD] [--mood WORD]
+    python3 -I tests/mail/server.py FOLDER [--without WORD,WORD] [--mood WORD] [--password WORD]
 
 Makes a key and a certificate in FOLDER with openssl, starts, and writes FOLDER/ports:
 {"imaps": .., "imap": .., "smtps": .., "smtp": .., "plain": .., "sum": ".."}. imap and smtp begin
-unencrypted and know STARTTLS, "plain" is IMAP without any TLS. The password is in FOLDER/pw. It ends when FOLDER/stop is there or when its input ends.
+unencrypted and know STARTTLS, "plain" is IMAP without any TLS. The password is in FOLDER/pw. It ends when FOLDER/stop is there, or FOLDER is gone.
 
 --without leaves out what a server can do besides: UIDPLUS, MOVE, IDLE, CONDSTORE, LITERAL+,
 SASL-IR, SPECIAL-USE, AUTH=PLAIN, STARTTLS. Moods, for servers that do not mean well or break:
@@ -421,6 +421,7 @@ def serve(sock, work):
 
 
 def main():
+    global PASSWORD
     d, rest = sys.argv[1], sys.argv[2:]
     without, mood, host = [], "", "127.0.0.1"
     while rest:
@@ -428,6 +429,7 @@ def main():
         if k == "--without": without = rest.pop(0).split(",")
         elif k == "--mood": mood = rest.pop(0)
         elif k == "--listen": host = rest.pop(0)
+        elif k == "--password": PASSWORD = rest.pop(0)
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", d + "/key.pem", "-out", d + "/cert.pem", "-days", "30",
                     "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -451,7 +453,7 @@ def main():
     with open(d + "/pw.sum", "w") as f: json.dump(ports["sum"], f)
     with open(d + "/ports.new", "w") as f: json.dump(ports, f)
     os.rename(d + "/ports.new", d + "/ports")
-    while not os.path.exists(d + "/stop") and os.getppid() != 1: time.sleep(.2)
+    while os.path.isdir(d) and not os.path.exists(d + "/stop") and os.getppid() != 1: time.sleep(.2)
 
 
 main()
