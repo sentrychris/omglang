@@ -68,6 +68,22 @@ larger changes are listed; the pull requests have the rest.
   than HD catch up when they are late.
   - Repaired: in VP9 a rare wrong picture after a small change of size, and 4 MB of memory that were
     kept after each jump in a film of 1920x1080.
+- D3. Webcams on USB: a driver, the command `camera`, and a window "Camera" with a preview, photos,
+  a timer and the camera's settings ([guide](tools/camera/README.md)). Programs can use isochronous
+  transfers of USB devices for it. The drawing library writes JPEG files.
+- D3. Programs can record: from a microphone that is built in or plugged into a socket (HD Audio), and
+  from one on USB. The sound server records for several programs at a time, only for who sits at the
+  computer, and PulseAudio's `parecord` works. New: the command `record`, `volume mics`, `volume mic`,
+  and microphones on the page Sound of the settings, with a bar to try them.
+- D3. The desktop's bar shows a sign while a program records or uses a camera, and a recording can be
+  ended there. It does not say which program has the camera.
+- D3. The loudspeakers are silent while headphones are plugged in (`sound=all` on the kernel's command
+  line switches that off).
+- D3. USB disks that know UASP get up to three commands at a time, and go on the older way when that
+  gets into trouble. In QEMU, reading 1 MiB takes 12.7 ms instead of 14.4 the older way and 18 before.
+  Starting from a stick with a BIOS takes 139 commands to read instead of 2,938.
+- D3. Sound, microphones and webcams also work on USB controllers from before xHCI (EHCI, OHCI, UHCI).
+  All of this was tried with QEMU's and imitated devices only, never with a real one.
 - T28. In the web browser each page runs in a process of its own that has no
   rights: it cannot open a file, reach the network or start a program, and the
   cookies of other sites are not in it. So a mistake in the reader of a script, a
