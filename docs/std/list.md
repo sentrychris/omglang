@@ -441,8 +441,8 @@ Outdated since 0.4.0: use list.max(xs).
 list.min_on(xs: List, key_fn: Proc | Dict)
 ```
 
-The item for which `key_fn` gives the least. Of several the first; of an empty list
-`none`.
+The item for which `key_fn` gives the least. Of several the first; an empty list has
+none, which is a ValueError.
 
 ```omg
 list.min_on(["pear", "fig", "apple"], length)      # "fig"
@@ -454,7 +454,8 @@ list.min_on(["pear", "fig", "apple"], length)      # "fig"
 list.max_on(xs: List, key_fn: Proc | Dict)
 ```
 
-The item for which `key_fn` gives the most.
+The item for which `key_fn` gives the most. Of several the first; an empty list has none,
+which is a ValueError.
 
 ```omg
 list.max_on(["pear", "fig", "apple"], length)      # "apple"
