@@ -53,7 +53,7 @@ DISK can be a file with a partition in it. It runs on Linux too, with FUSE.
 | **HFS+** | What Macs had from 1998 until 2017, and what is still on many of their older disks, on most of Time Machine's from before 2020, and in disk images. "Mac OS Extended", with and without a journal, with large and small letters the same or not. What the journal says has to be done after a crash is done in memory. Files with several names, also directories with several, as Time Machine makes them, and what macOS has compressed. There are no checksums on such a disk: damage is only seen when something makes no sense |
 | **What Macs encrypted before APFS** | FileVault 2 and Core Storage, of 2011 to 2017: sticks, external disks and those of Time Machine. The password opens them. Of a disk that the Mac itself starts from, what opens it is on another partition ("Recovery HD"), and that is not supported |
 | **LVM** | Volumes that lie on this disk, in one or many pieces. If only one has files, they are shown, otherwise each is a directory. A note names those that it cannot read |
-| **NTFS** | Clusters of 512 bytes to 2 MiB, sectors of 512 to 4096, files in many pieces, compressed files, files with holes, several names of one file, symbolic links, junctions, and the links of Linux in Windows (WSL) |
+| **NTFS** | Clusters of 512 bytes to 2 MiB, sectors of 512 to 4096, files in many pieces, compressed files, also in the way in which Windows packs its own programs ("Compact OS", `compact /exe`: XPRESS and LZX), files with holes, several names of one file, symbolic links, junctions, and the links of Linux in Windows (WSL) |
 | **A Windows that is only asleep** | That is what "Shut down" does since Windows 8. The files are shown, with a note, because the latest changes are only in the memory that Windows has saved |
 | **FAT, exFAT** | FAT12, FAT16, FAT32 and exFAT inside of something else. The kernel has its own for ordinary ones, which can write |
 | **BitLocker** | Disks and sticks (To Go) of Windows 7 to 11, with AES-XTS and AES-CBC, with or without the diffuser. The recovery key, a password or a file with the key opens them. So does nothing at all as long as Windows has not locked the disk yet, which it does when somebody signs in with a Microsoft account |
@@ -65,7 +65,7 @@ A file whose contents it cannot get gives an error, never zeros or something wro
 | ---- | ----- |
 | A file that Windows or Linux has encrypted by itself | `EACCES`: it is encrypted |
 | Files that Windows or macOS keeps in the cloud, or that were moved to an archive; files of an XFS that are on its second disk ("realtime") | `ENOMEDIUM`: they are not here |
-| Files that Windows has packed for itself (`compact /exe`), that a server has deduplicated, or that some other program looks after; a directory with more than a million names; files of a btrfs that are on a disk of it that is not here; files that macOS has compressed with something that Apple has not described (LZBITMAP) | `EOPNOTSUPP` |
+| Files that a server has deduplicated, whose contents Windows 8.1 has left in an image (WIMBoot), or that some other program looks after; a directory with more than a million names; files of a btrfs that are on a disk of it that is not here; files that macOS has compressed with something that Apple has not described (LZBITMAP) | `EOPNOTSUPP` |
 | Damage, and a name in a directory of Windows that is older than the file it leads to | `EIO` |
 
 Absolute links on a disk of Windows lead to the same disk, wherever it is mounted, and those to other drives lead nowhere. Large and small letters are different in names, as they are on Linux. Names on an HFS+ have accents as characters of their own, and here they are put on their letters. A name that has a `/` on the Mac has a `:` here, as in the Mac's own terminal. Attributes, streams beside the contents, and who may read what on a disk of Windows are not shown. set-user-ID bits are left out.
@@ -87,7 +87,7 @@ It works with NTFS, also when BitLocker has encrypted it. Then the recovery key 
 
 While something is being changed the disk is marked as "to be checked". That goes away one second after the last change, or after ten seconds with changes all the time, and at `umount`, which waits for it. So if the power fails, Windows checks the disk the next time that it sees it, and until then nothing can be changed here either.
 
-What cannot be done there: links, other owners and permissions (what is made gets those of its directory, as in Windows), names with any of `\ : * ? " < > |` or a dot or a space at the end, and changing files that Windows has encrypted by itself, packed with `compact /exe` or left in the cloud. Compressed files are written without compressing what is new. Large and small letters are different, but two names that differ only in them cannot be in one directory. When the list of all files (`$MFT`) is in very many pieces, the disk can be "full" for new files before it is.
+What cannot be done there: links, other owners and permissions (what is made gets those of its directory, as in Windows), names with any of `\ : * ? " < > |` or a dot or a space at the end, and changing files that Windows has encrypted by itself or left in the cloud. Compressed files are written without compressing what is new, and one that Windows has packed as its own programs is unpacked first, as Windows does it. Large and small letters are different, but two names that differ only in them cannot be in one directory. When the list of all files (`$MFT`) is in very many pieces, the disk can be "full" for new files before it is.
 
 ### On disks of Linux
 
@@ -113,7 +113,7 @@ What cannot be done there: pipes, sockets and devices, changing the mode of a fi
 | [`older.omg`](older.omg) | Shows older states of a volume as directories |
 | [`hfs.omg`](hfs.omg), [`hfs_log.omg`](hfs_log.omg) | Reads HFS+, and what is only in its journal |
 | [`xfs.omg`](xfs.omg), [`xfs_log.omg`](xfs_log.omg) | Reads XFS, and what is only in its log |
-| [`ntfs.omg`](ntfs.omg), [`lznt1.omg`](lznt1.omg) | Reads NTFS, and what it compresses |
+| [`ntfs.omg`](ntfs.omg), [`lznt1.omg`](lznt1.omg) | Reads NTFS, and what it compresses (with [`lzx.omg`](../../lib/lzx.omg) for what Windows packs as its own programs) |
 | [`change.omg`](change.omg) | Answers the kernel for files that can be changed, and says when all has to be on the disk |
 | [`ntfs_write.omg`](ntfs_write.omg) | Changes NTFS. The rules that keep a disk whole are at its top |
 | [`ntfs_bits.omg`](ntfs_bits.omg), [`ntfs_tree.omg`](ntfs_tree.omg), [`ntfs_rights.omg`](ntfs_rights.omg) | Which clusters are free, the sorted names of directories, and who may do what with a new file |
