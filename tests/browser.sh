@@ -585,6 +585,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-hidden-values.txt)" "$(br_page tests/browser/pages/js/hidden-values.html)"
     assert_eq "documents in XML are read and written" \
         "$(tr -d '\r' < tests/browser/want/js-xml-text.txt)" "$(br_page tests/browser/pages/js/xml-text.html)"
+    assert_eq "what descriptors say of the window, and other functions that scripts take, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-window-told.txt)" "$(br_page tests/browser/pages/js/window-told.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \
@@ -888,6 +890,8 @@ $(br_page --page-only --size 2176x1436 --zoom 2 tests/browser/pages/js/events.ht
     # the same server for more
     assert_eq "fetch, XMLHttpRequest, cookies and added scripts as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-net.txt)" "$(br_page "$BR_AT/page/net.html")"
+    assert_eq "cookieStore: cookies one by one, and who hears of them, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-cookies-kept.txt)" "$(br_page "$BR_AT/page/cookies-kept.html")"
     # the same server as a proxy that plays three sites
     assert_eq "what the scripts of one site get from another, and what the servers hear, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-sites.txt)" \

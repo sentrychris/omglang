@@ -111,8 +111,7 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 - The marks of "find" do not move with a box that is scrolled afterwards.
 - What scripts no longer reach is freed when 100,000 new objects are there, and an element counts as one of them although it takes
   about 4 KB with its style. A script that made 300,000 `<div>` and threw them away had 540 MB at its highest.
-- No password for a proxy (407). `showModal()` does not lie above everything.
-  No `document.evaluate`.
+- No password for a proxy (407). No `document.evaluate`.
 - Letters that a font draws as one (fi) stay two, but for the words that a font of icons draws as a picture.
 
 ## Working on it

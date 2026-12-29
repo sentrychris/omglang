@@ -449,8 +449,9 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `subtle.omg` | 990 | `crypto.subtle`: the keys of scripts and what they may be used for. |
 | `around.omg` | 690 | What a window has around its document: `navigator`, `screen`, `performance`, `matchMedia()` and more. |
 | `beside.omg` | 630 | More of the same, in a small way: `navigator.storage` and `locks`, `Notification`, `trustedTypes`, subtitles. |
-| `papers.omg` | 180 | Documents of XML for scripts: `DOMParser`, `createDocument()`, `XMLSerializer`, and how names count in them. |
-| `xml.omg` | 670 | Reads XML into a tree, up to the first mistake, and writes a tree as XML. |
+| `cookiestore.omg` | 200 | `cookieStore`: cookies one by one, with what the jar knows of them, and "change". |
+| `papers.omg` | 270 | Documents of XML for scripts: `DOMParser`, `createDocument()`, `XMLSerializer`, and how names count in them. |
+| `xml.omg` | 930 | Reads XML into a tree, up to the first mistake, and writes a tree as XML. |
 | `drawn.omg` | 810 | What elements of drawings say in numbers: `baseVal`, `getCTM()`, `createSVGPoint()`, where the letters of a text are. |
 | `rects.omg` | 110 | `DOMRect`: where something is, as scripts are told. |
 | `sketch.omg` | 1,310 | `<canvas>` for scripts: the 2D context, gradients, patterns, `Path2D`, `ImageData`, `ImageBitmap`, `OffscreenCanvas`. |
@@ -1961,7 +1962,8 @@ Chromium's answer beside them.
   `innerHTML = ...` reads HTML, and no entities are known but those that a document makes itself. There is no
   `document.evaluate()` and no `rejectionhandled` event. Requests are carried out one at a
   time while the page waits. There are no `storage` events: a page finds
-  what another window has put into `localStorage`, but is not told. Windows cannot
+  what another window has put into `localStorage`, but is not told; `cookieStore` too tells only of cookies that the scripts of the page change.
+  `performance` knows no other files than the page. Windows cannot
   reach each other (`opener`).
 - **In frames**: a script cannot reach into the document of a frame, not even of its own site
   (`contentDocument` is `null`, `frameElement` too). Only a frame without an address has a document for the page around it, and
