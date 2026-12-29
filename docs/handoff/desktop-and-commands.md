@@ -32,6 +32,8 @@ console disk. It does not exercise account creation.
   Dovecot, Postfix and a server of our own were on the same machine.
 - Signed and encrypted mails with somebody who uses Thunderbird or Outlook. GnuPG and openssl
   have read them and written some.
+- [The calendar and the contacts](../../tools/calendar/README.md) with an account of a real provider, with invitations from and to Outlook
+  and Google, and in step with a telephone. Radicale, Xandikos and SabreDAV were on the same machine.
 - `git daemon` in a network that strangers reach. Broken, slow and very many requests
   were tried on one computer.
 - The login, `admin` and the locked screen by an attacker from outside. Two
@@ -163,6 +165,15 @@ console disk. It does not exercise account creation.
   without installing them (`apt-get download`, `dpkg -x`).
 - In `os-system` Ada gets and sends mails, and her password for them opens after the
   restart with the one that she logs in with.
+
+**Calendar and contacts**
+- The rules are in [big programs](../agents/big-programs.md), the reasons in
+  [ADR 56](../adr/0056-calendars-are-files-that-programs-share.md).
+- Try a change in `dav.omg` or `sync.omg` with real servers too, each on this machine and with several seeds of
+  `sync_test.omg --random`. Servers need not give a mark (ETag) for what they were just sent, and may keep another
+  text than that (`tests/calendar/server.py --without etag`).
+- `--check` does not see that a widget has no attribute of a name, or that an attribute hides a method.
+  Both fail only when the line runs, so every dialog has a test that opens it.
 
 **Commands**
 - Compare after every change: `tests/unix/compare.py` makes up calls and asks
