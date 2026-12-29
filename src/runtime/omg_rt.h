@@ -5871,6 +5871,12 @@ static int omg_os_mkdir(int at, const char *path) {
      * path it need not be EEXIST. */
     int saved = errno;
     if (omg_os_is_dir(at, path)) return 0;
+#ifndef _WIN32
+    /* Who gave up its rights on macOS hears that the name is taken, and may
+     * not look by what. */
+    struct stat st;
+    if (saved == EEXIST && fstatat(at, path, &st, 0) != 0 && errno == EPERM) saved = EPERM;
+#endif
     errno = saved;
     return -1;
 }
