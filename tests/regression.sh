@@ -495,6 +495,18 @@ log_together() {
 if [ "$(omg_default_target)" != c ]; then log_together "$(omg_default_target)"; fi
 if [ -n "$(omg_c_compiler)" ]; then log_together c; fi
 
+# === a class that nobody uses ==========================================
+# A class of a module stayed in every program that imports it, with all its
+# methods and what they call: a program that wants one digest of std/crypto had
+# all of them, 309 kB in place of 95.
+
+section "Regression: a class that nobody uses is left out"
+
+"$OMG_NATIVE" --emit-c tests/conformance/needed_classes.omg "$TMPDIR_TEST/classes.c" >/dev/null 2>&1
+"$OMG_NATIVE" --emit-c tests/conformance/needed_classes_all.omg "$TMPDIR_TEST/classes_all.c" >/dev/null 2>&1
+assert_eq "it is not in the program, and it is when the module is used as a value" "0 1" \
+    "$(grep -c 'nobody calls this' "$TMPDIR_TEST/classes.c") $(grep -c 'nobody calls this' "$TMPDIR_TEST/classes_all.c")"
+
 # === Several programs, one process ========================================
 section "Regression: a program is compiled the same after another one"
 SEVERAL="tests/raw/memory.omg tests/conformance/indexing.omg tests/conformance/sure_kinds.omg tests/conformance/typed_parents.omg tests/conformance/typed_fields.omg tests/conformance/values.omg $(cd "$REPO_ROOT" && ls tests/conformance/*.omg | awk 'NR % 7 == 0') tests/raw/layouts.omg"
