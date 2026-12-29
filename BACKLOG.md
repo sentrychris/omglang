@@ -32,19 +32,17 @@ what they had taken on 2026-12-29 says so.
 
 ## Next
 
-What is being done in each lane, and what to take if nobody has it:
+**The language comes first since 29 December 2026** ([milestone 8](ROADMAP.md#8-a-language-for-production)).
+The other lanes rest: what is there gets repairs, and nobody starts anything new in them. Their
+items stay in the list for later, and "taken" there means that the last of it is being handed over.
 
 | Lane | Being done | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
-| L | L51, L52, L53 | Nothing: all changes to `src/` go through one thread, which rebuilds `bin/` for the others |
-| K | K52, then K51; disks of Macs (K64) | K63: what is left of checking disks |
-| D | Wi-Fi (K50), Bluetooth (D8) | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
-| G | G49, G54, G62, G63, G64, G66, G67, G68 | G61 and G65: what PDF documents and mail still lack |
-| I | | I9 needs a person: no update can be published without a key |
-| T | T29, T30, T31, T38 | T39 |
+| L | L52, L53, L60 to L68, L71, L74, L75 | L59, L24, L31, L33: small ones |
+| T | shorter test runs (T37) | |
 
-**Numbers.** New items take the next free one: L60, K67, D9, G72, I14, T42, P3.
-Those below them that are not in this list are given out. New decisions: 74, or
+**Numbers.** New items take the next free one: L76, K67, D9, G73, I14, T44, P3.
+Those below them that are not in this list are given out. New decisions: 103, or
 the next free one when the pull request goes in.
 
 ## What only a person can do
@@ -63,10 +61,20 @@ the next free one when the pull request goes in.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| L51 | M | taken | **A debugger for OMG programs**: stops, steps, what calls what, and what is in the variables; for the terminal, and for editors |
-| L52 | M | taken | **Faster compiled programs**, each step measured with the programs in `benchmarks/` |
+| L52 | M | taken | **Faster compiled programs**, each step measured with the programs in `benchmarks/`, and [beside other languages](benchmarks/README.md#beside-other-languages) |
 | L53 | M | taken | **Mistakes in the compiler**: programs made at random have to do the same on the VM and in all three back ends |
-| L57 | S | open; written | **What `omg-lsp` lacks**: tried on Windows, its help page in the other languages, and the VS Code extension using it in place of the server of its own |
+| L60 | M | taken | **OMG easy to learn** ([milestone 8](ROADMAP.md#8-a-language-for-production)). The [guide](docs/guide/README.md) and the pages of the library are there. Next: pages about the web, when HTTP is in `std/`, and what newcomers stumble over |
+| L61 | L | taken | **Types for everything that has a name** ([decision 75](docs/adr/0075-types-for-whole-programs.md)). Names for types and types of procs are there; next: fields, lists of something, interfaces; checked before running, and used for speed |
+| L62 | L | taken | **Several things at once**: tasks that wait beside each other, time limits, stopping them, and work on all processors |
+| L63 | L | taken | **The standard library**: one style, databases, logging, and what else real programs need |
+| L64 | L | taken | **HTTP, TLS, WebSockets and compression in `std/`**, from what `tools/` has. The cryptography needs a review by somebody else before anybody should bet on it (K29) |
+| L65 | L | taken | **What the language lacks**: generators, operators for classes, big integers |
+| L66 | M | taken | **Packages for the public**: `omg-pkg` takes them from Git repositories and publishes to a public list. The list itself is left: a repository `omg-packages` and two keys, which only the owner can make ([steps](docs/14-keeping-a-list.md)). Later, if somebody needs it: a list is fetched whole each time (12 MB at 20,000 versions), limits at run time on what a package may do, packages in a folder of a repository |
+| L67 | M | taken | **Windows, macOS and ARM as good as Linux on x86-64**, with tests on real machines. Macs with Intel processors have machine code; next: terminals and installers on Windows, windows and sound on macOS, Windows on ARM |
+| L68 | M | taken | **What the language promises**: a specification, a test for each sentence of it, what may change between versions, and when 1.0 comes |
+| L71 | M | taken | **Kinds of errors with parts** ([decision 93](docs/adr/0093-kinds-of-errors-have-parts.md)): `FileError.NotFound`, `NetError.Refused`. The compiler has them; the builtins and `std/` have to say which it was |
+| L74 | S | taken | **`omg --test` runs each proc whose name begins with `test_`**, and says what was expected and what came |
+| L75 | S | taken | **`omg --cover`**: which lines of a program its tests have run |
 | L59 | S | open | **`udp_open` for one address only** (`connect`), so that the system keeps others out. `tools/names/real.omg` then uses it |
 | L24 | S | mostly finished | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own. Not measured again since large tables became data |
 | L38 | S | mostly finished | **A profiler that sees into shared libraries.** The other half, workers on Windows, is there |
