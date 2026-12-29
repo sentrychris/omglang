@@ -87,10 +87,14 @@ nothing 0" "$(cat "$BR_W/waits.txt")"
 br_lives 3500 "$(br_site one.test $'\nSet-Cookie: id=old; Max-Age=100' 'let n = 0; setInterval(() => { document.title = "Title " + n++ }, 50)
 setTimeout(() => console.log(document.cookie), 3300)')" > "$BR_W/waits.txt" &
 br_pid=$!
-sleep 1.5
-br_lives 0 "$(br_site one.test $'\nSet-Cookie: id=new' 'console.log(document.cookie)')" > "$BR_W/new.txt"
 br_known() { "$BR_W/browser" --dump --profile "$BR_W/two" "$1" 2>&1 | tr -d '\r'; }
-br_seen=$(br_known about:history | sed 's/<p /\n&/g' | sed -n 's/.*>Title.*href="\(about:forget-page[^"]*\)".*/\1/p')
+# The page is there when the history has it. That takes two seconds on a slow computer.
+for br_i in {1..60}; do
+    br_seen=$(br_known about:history | sed 's/<p /\n&/g' | sed -n 's/.*>Title.*href="\(about:forget-page[^"]*\)".*/\1/p')
+    [ -z "$br_seen" ] || break
+    sleep 0.1
+done
+br_lives 0 "$(br_site one.test $'\nSet-Cookie: id=new' 'console.log(document.cookie)')" > "$BR_W/new.txt"
 br_known "$br_seen" >/dev/null
 wait $br_pid
 assert_eq "a login that does not last is there for all windows, until the last one is closed" "id=new
