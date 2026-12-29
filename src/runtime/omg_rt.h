@@ -4075,11 +4075,23 @@ static void omg_out_value(OmgOut *out, Value v) {
             break;
         }
         case OMG_DICT: {
+            /* An object is `P {x: 1}`, and a class `<class P>`. */
+            const char *name = omg_class_name(v.v.d);
+            if (!name && omg_dict_find_n(v.v.d, "__omg_class__", 13) >= 0) {
+                int at = omg_dict_find_n(v.v.d, "__name__", 8);
+                if (at >= 0 && v.v.d->entries[at].val.tag == OMG_STR) {
+                    omg_out_puts(out, "<class ");
+                    omg_out_value(out, v.v.d->entries[at].val);
+                    omg_out_write(out, ">", 1);
+                    break;
+                }
+            }
+            if (name) { omg_out_puts(out, name); omg_out_write(out, " ", 1); }
             if (!omg_print_enter(v.v.d)) { omg_out_puts(out, "{...}"); break; }
             omg_out_write(out, "{", 1);
             for (int i = 0, first = 1; i < v.v.d->used; i++) {
                 OmgDictEntry *e = &v.v.d->entries[i];
-                if (!e->key) continue;
+                if (!e->key || (name && e->klen == 9 && memcmp(e->key, "__class__", 9) == 0)) continue;
                 if (!first) omg_out_write(out, ", ", 2);
                 first = 0;
                 omg_out_write(out, e->key, e->klen);
