@@ -64,11 +64,11 @@ conf_run() {
     esac
 }
 
-# Coroutines are in machine code only so far. The others say so.
+# The interpreter and JavaScript have no coroutines so far, and say so.
 lacks_coroutines() {
     case "$1" in
-        vm|aot_c|js) ;;
-        aot) [ "$(omg_default_target)" = c ] || return 1 ;;
+        vm|js) ;;
+        run) [ "$(omg_default_target)" = c ] || return 1 ;;
         *) return 1 ;;
     esac
 }
