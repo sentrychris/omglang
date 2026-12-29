@@ -184,6 +184,13 @@ not a box that hides what is too long
 keys go to what was clicked last, and out from there
 the thumb of a bar goes with the mouse, and beside it a click goes on by a page
 two fingers on a touchpad go across too" "$(br_at_window rolling start)"
+    assert_eq "back and forward between entries that a page has made" "twice at once
+an entry that gets another address when one comes there, and the others keep theirs
+loading the page again while it is busy with going back
+http://one.test/page/stepping.html?second" "$(br_at_window stepping start)"
+    assert_eq "a magnifier goes along with the keyboard, from link to link" "2.0 times, 550x380 at 4,149
+2.0 times, 550x380 at 0,0
+2.0 times, 550x380 at 485,320" "$(br_at_window magnified start)"
     assert_eq "scripts that take long or for ever: nothing is lost, and Escape ends them" "what the user does while a script runs is not lost
 the user is told that one does not end
 Escape ends it, and with it all scripts of the page
