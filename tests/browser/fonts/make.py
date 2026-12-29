@@ -7,6 +7,8 @@
 #   greek, cyr     Greek ones, 1.7 wide, and Cyrillic ones, 1.8 wide
 #   tall           with a line of 2.3 times the size
 #   var            its weight slides from 100 to 900 and its width from 50 to 200
+#   icons          letters 0.5 wide, but "home" is one box 1.5 wide and "arrow_back" one
+#                  2.5 wide and lower, as in fonts of icons; "ff" is one 0.8 wide
 import os
 import sys
 
@@ -24,12 +26,23 @@ def box(width, height):
     return pen.glyph()
 
 
-def make(name, width, letters, rise=800, drop=-200, gap=0, axes=None):
+def make(name, width, letters, rise=800, drop=-200, gap=0, axes=None, words=None):
     fb = FontBuilder(1000, isTTF=True)
-    fb.setupGlyphOrder(['.notdef', 'space', 'a'])
-    fb.setupCharacterMap({c: 'space' if c in (32, 160) else 'a' for c in letters})
-    fb.setupGlyf({'.notdef': box(width, 700), 'space': TTGlyphPen(None).glyph(), 'a': box(width, 600)})
-    fb.setupHorizontalMetrics({'.notdef': (width, 50), 'space': (width, 0), 'a': (width, 50)})
+    # words that become one shape need letters that differ
+    words = words or {}
+    own = sorted({c for word in words for c in word})
+    whole = ['_'.join(f'u{ord(c)}' for c in word) for word in words]
+    fb.setupGlyphOrder(['.notdef', 'space', 'a', *(f'u{ord(c)}' for c in own), *whole])
+    fb.setupCharacterMap({c: 'space' if c in (32, 160) else f'u{c}' if chr(c) in own else 'a' for c in letters})
+    fb.setupGlyf({'.notdef': box(width, 700), 'space': TTGlyphPen(None).glyph(), 'a': box(width, 600),
+                  **{f'u{ord(c)}': box(width, 600) for c in own},
+                  **{name: box(*size) for name, size in zip(whole, words.values())}})
+    fb.setupHorizontalMetrics({'.notdef': (width, 50), 'space': (width, 0), 'a': (width, 50),
+                               **{f'u{ord(c)}': (width, 50) for c in own},
+                               **{name: (size[0], 50) for name, size in zip(whole, words.values())}})
+    if words:
+        fb.addOpenTypeFeatures('feature liga {' + ' '.join(
+            f"sub {' '.join(f'u{ord(c)}' for c in word)} by {name};" for word, name in zip(words, whole)) + '} liga;')
     fb.setupHorizontalHeader(ascent=rise, descent=drop, lineGap=gap)
     fb.setupNameTable({'familyName': name, 'styleName': 'Regular', 'uniqueFontIdentifier': name, 'fullName': name,
                        'psName': name, 'version': '1.0'})
@@ -55,3 +68,4 @@ make('greek', 1700, [32, *range(0x370, 0x400)])
 make('cyr', 1800, range(0x400, 0x460))
 make('tall', 1000, LATIN, 1500, -500, 300)
 make('var', 500, LATIN, axes=[('wght', 100, 400, 900, 500), ('wdth', 50, 100, 200, 1000)])
+make('icons', 500, LATIN, words={'home': (1500, 600), 'arrow_back': (2500, 300), 'ff': (800, 600)})
