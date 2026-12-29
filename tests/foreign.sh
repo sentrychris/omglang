@@ -1,5 +1,5 @@
 #!/bin/bash
-# Disks of Linux (ext4, ext3, ext2, btrfs) and Windows (NTFS, FAT, exFAT, BitLocker), which
+# Disks of Linux (ext4, ext3, ext2, btrfs, XFS) and Windows (NTFS, FAT, exFAT, BitLocker), which
 # tools/os/foreign reads.
 #
 # The disks in tests/foreign/disks were made by the real Linux, ntfs-3g, exfat-fuse and mtools, with
@@ -38,6 +38,9 @@ fg_what() {
         clusters) echo "the same with checksums, and with clusters of blocks" ;;
         btrfs) echo "a btrfs with subvolumes, a snapshot and packed files" ;;
         btrfs-old) echo "a btrfs with everything twice, small nodes and other sums" ;;
+        xfs) echo "an XFS as Linux makes it today" ;;
+        xfs-crash) echo "an XFS after a crash, with changes that are only in its log" ;;
+        xfs-old) echo "the same of the kind from before 2014, without checksums" ;;
         ntfs) echo "an NTFS" ;;
         asleep) echo "an NTFS with clusters of 512 bytes, whose Windows is asleep" ;;
         fat12) echo "a floppy disk with FAT12" ;;
@@ -47,7 +50,7 @@ fg_what() {
         exfat-4k) echo "an exFAT on a disk with sectors of 4096 bytes" ;;
     esac
 }
-FG_ALL="ext4 inline ext2 crash clusters btrfs btrfs-old ntfs asleep fat12 fat16 fat32 exfat exfat-4k"
+FG_ALL="ext4 inline ext2 crash clusters btrfs btrfs-old xfs xfs-crash xfs-old ntfs asleep fat12 fat16 fat32 exfat exfat-4k"
 for fg_name in $FG_ALL; do
     gzip -dc "$FG_DISKS/$fg_name.img.gz" > "$FG_W/$fg_name.img"
     "$FG_W/test" list "$FG_W/$fg_name.img" 2>&1 | tr -d '\r' > "$FG_W/$fg_name.got" &
@@ -85,6 +88,24 @@ without its files: not supported: this is the image of a btrfs without its files
 half changed: not supported: btrfstune had begun to change this btrfs, and has not finished
 too large: damaged: it is larger than the disk
 blocks: damaged: the size of a block" "$("$FG_W/test" btrfs "$FG_W/btrfs-old.img" 2>&1 | tr -d '\r')"
+assert_eq "what is wrong or strange on an XFS" "as it is: nothing
+something new: not supported: this XFS has something new in it that is not known here (0x100)
+damage that Linux has found: Linux has found damage on this disk. Some files may be damaged or missing.
+the log elsewhere: The journal of this disk is on another one. If Linux was not shut down, its latest changes are missing here.
+a new version: not supported: this XFS is newer than those that are known here
+a very old one: not supported: this XFS is of a kind that Linux has not made since 2002
+too large: damaged: it is larger than the disk
+blocks: damaged: the size of a block
+a file: no error
+on a disk for that: not here: this file is on another disk
+another number: damaged: inode N
+behind the end: damaged: something lies behind the end
+a wrong sum: damaged: inode N
+its last record: [Linux was not shut down, and its journal ends in the middle. Its latest changes may be missing here.]
+the first that is needed: [Linux was not shut down, and its journal ends in the middle. Its latest changes may be missing here.]
+records: true
+with more in it than there is: [Linux was not shut down, and its journal is damaged. Its latest changes are missing here.]" \
+    "$("$FG_W/test" xfs "$FG_W/xfs.img" "$FG_W/xfs-crash.img" 2>&1 | tr -d '\r')"
 assert_eq "what is wrong or strange on an NTFS" "notes: 0
 Windows is only asleep or was not shut down properly
 closed: 0
@@ -280,9 +301,16 @@ wait
 for fg_name in btrfs btrfs-old; do
     assert_eq "$fg_name: wrong trees with sums that are right" "only errors" "$(tr -d '\r' < "$FG_W/$fg_name.nodes")"
 done
-for fg_name in ext4 btrfs ntfs fat32 exfat; do "$FG_W/test" ask "$FG_W/$fg_name.img" 1 20000 > "$FG_W/$fg_name.asked" 2>&1 & done
+for fg_name in xfs xfs-crash; do
+    "$FG_W/test" sums "$FG_W/$fg_name.img" "${OMG_FOREIGN_SEED:-1}" "${OMG_FOREIGN_TIMES:-300}" > "$FG_W/$fg_name.sums" 2>&1 &
+done
 wait
-for fg_name in ext4 btrfs ntfs fat32 exfat; do
+for fg_name in xfs xfs-crash; do
+    assert_eq "$fg_name: wrong inodes, directories and a wrong log with sums that are right" "only errors" "$(tr -d '\r' < "$FG_W/$fg_name.sums")"
+done
+for fg_name in ext4 btrfs xfs ntfs fat32 exfat; do "$FG_W/test" ask "$FG_W/$fg_name.img" 1 20000 > "$FG_W/$fg_name.asked" 2>&1 & done
+wait
+for fg_name in ext4 btrfs xfs ntfs fat32 exfat; do
     assert_eq "$fg_name: questions with nonsense in them" "answers and errors" "$(tr -d '\r' < "$FG_W/$fg_name.asked")"
 done
 
@@ -333,7 +361,7 @@ fg_gone() {
     return 1
 }
 
-for fg_name in ext4 crash btrfs asleep; do
+for fg_name in ext4 crash btrfs xfs-crash asleep; do
     fg_said=$($fg_root "$FG_W/omg-mount" "$FG_W/$fg_name.img" "$fg_dir" 2>&1)
     assert_eq "$fg_name is mounted" "$([ "$fg_name" = asleep ] && echo "Windows is only asleep" || :)" "${fg_said%%,*}"
     # Links of Windows are where the disk is. The kernel counts the length of a link itself.
