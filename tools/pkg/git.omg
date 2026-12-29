@@ -1,0 +1,399 @@
+;;;omg
+
+# tools/pkg/git.omg
+#
+# Reading Git repositories over HTTPS, as far as packages need it: which
+# tags there are, and the files of one commit. Nothing of this needs git on
+# this computer, and nothing is kept: what comes is unpacked in memory.
+#
+#     alloc at := git.look("https://github.com/ada/shapes")
+#     at.tags["v1.2.0"]                 # the commit that it names
+#     git.files(at, commit)             # [[path, kind, bytes], ...]
+#
+# It speaks version 2 of Git's protocol, and the one before with servers
+# that know only that (gitprotocol-v2, gitprotocol-http, gitformat-pack).
+# A server is asked for one commit without what came before it.
+#
+# Every object is called by its SHA-1, which is worked out here again. So a
+# commit that is known beforehand brings the files that belong to it, or
+# none, whoever is asked. SHA-1 alone does not keep out somebody who made
+# two commits with the same one, which is why omg.lock has the SHA-256 of
+# the files, too.
+
+import "std/str" as str
+import "../browser/io.omg" as io
+import "../browser/net.omg" as net
+import "../browser/url.omg" as urls
+import "../git/ids.omg" as ids
+import "../git/packs.omg" as packs
+import "../lib/inflate.omg" as inflate
+import "../lib/ways.omg" as ways
+import "names.omg" as names
+
+alloc AGENT := "git/2.43 omg-pkg"            # some servers talk only to what begins like this
+alloc MOST_REFS := 33_554_432                # 32 MB: about 400,000 tags
+alloc MOST_PACK := 134_217_728               # 128 MB
+alloc MOST := 268_435_456                    # and unpacked 256 MB
+alloc MOST_OBJECTS := 100_000
+alloc MOST_PATH := 4096
+alloc LONGEST := 600_000                   # ms for one answer: a server could send a byte now and then for ever
+alloc MOST_DEPTH := 60                       # of folders, and of differences to differences
+
+# Why `address` cannot be that of a repository, or "".
+proc fault(address) {
+    for c in string_bytes(address) {
+        if c <= 32 or c > 126 { return "it has blanks, or characters that are not in ASCII" }
+    }
+    alloc p := urls.parse(address)
+    if p == false or p.host == "" { return "it is not an address" }
+    if str.contains(address, "@") or str.contains(address, "?") or str.contains(address, "#") { return "it has a name, a question or a part in it" }
+    if p.scheme == "https" { return "" }
+    if p.scheme == "http" and p.host in ["localhost", "127.0.0.1", "[::1]"] { return "" }
+    return "it has to begin with https://, or anybody on the way could change what comes"
+}
+
+# The same address however it was written.
+proc plain(address) {
+    loop str.ends_with(address, "/") { address := address[:length(address) - 1] }
+    return str.ends_with(address, ".git") ? address[:length(address) - 4] : address
+}
+
+# --- asking ---------------------------------------------------------------------------------------
+
+# By when everything has to be there, by clock_ms(), or 0: for whoever has others
+# waiting (keep.omg).
+alloc st := {until: 0}
+
+proc _ask(address, body, most) {
+    ways.prepare(address)
+    net.fetch_files(AGENT, most)
+    alloc wish := net.ask("page", "")
+    append(wish.headers, ["Git-Protocol", "version=2"])
+    if body != none {
+        wish.method := "POST"
+        wish.body := body
+        append(wish.headers, ["Content-Type", "application/x-git-upload-pack-request"])
+    }
+    alloc left := false
+    wish.may := proc(to, first) {
+        left := to.scheme != "https" and not (to.scheme == "http" and str.starts_with(address, "http://"))
+        return not left
+    }
+    alloc time := st.until == 0 ? LONGEST : st.until - clock_ms()
+    if time <= 0 { panic(f"{address} was not asked any more: there was no time left") }
+    io.stop_after(time < LONGEST ? time : LONGEST)
+    alloc r := net.fetch(address, wish)
+    alloc late := io.is_stopped()
+    io.stop_after(0)
+    if late { panic(f"{address} takes too long to answer") }
+    if left { panic(f"{address} leads to an address without https, and on the way there anybody could change it") }
+    if r.status == 0 { panic(f"{address} cannot be fetched: {r.error}") }
+    return r
+}
+
+# --- lines ----------------------------------------------------------------------------------------
+
+alloc FLUSH := 0
+alloc DELIM := 1
+
+# What comes in lines that say how long they are: a proc that gives the
+# next one, as bytes, or 0 and 1 for the signs between them, or none when
+# there is no more.
+proc _lines(b) {
+    alloc at := 0
+    return proc() {
+        if at + 4 > length(b) { return none }
+        alloc n := 0
+        for i in at..at + 4 {
+            alloc v := ids.value(b[i])
+            if v < 0 { panic("the server does not speak as Git does") }
+            n := n << 4 | v
+        }
+        if n < 4 {
+            at += 4
+            return n
+        }
+        if at + n > length(b) { panic("what the server sent is cut off") }
+        alloc line := b[at + 4:at + n]
+        at += n
+        return line
+    }
+}
+
+proc _is_text(line) { return type_of(line) == 5 }
+
+proc _text(line) {
+    alloc s := bytes_to_string(line)
+    return str.ends_with(s, "\n") ? s[:length(s) - 1] : s
+}
+
+proc _line(text) {
+    alloc n := length(string_bytes(text)) + 5
+    return f"{n:04x}{text}\n"
+}
+
+# --- what there is --------------------------------------------------------------------------------
+
+# A repository: {address, base, two, can, tags}. `tags` has the commit for
+# each name. Panics when there is none.
+proc look(address) {
+    alloc tail := "/info/refs?service=git-upload-pack"
+    alloc r := _ask(plain(address) + tail, none, MOST_REFS)
+    alloc at := {address: address, base: plain(address), two: false, can: "", tags: {}}
+    # Where it is now, so that what is asked next goes there at once.
+    if str.ends_with(r.url, tail) { at.base := r.url[:length(r.url) - length(tail)] }
+    if r.status in [401, 403, 404, 410] { panic(f"there is no repository at {address} that everybody can read (the server says {r.status})") }
+    if r.status != 200 { panic(f"{address} cannot be read: the server says {r.status}") }
+    if not has_key(r.headers, "content-type") or not str.starts_with(r.headers["content-type"], "application/x-git-upload-pack-advertisement") {
+        panic(f"{address} is no Git repository")
+    }
+    alloc next := _lines(r.body)
+    alloc line := next()
+    if _is_text(line) and str.starts_with(_text(line), "# service=") {
+        next()
+        line := next()
+    }
+    if _is_text(line) and _text(line) == "version 2" {
+        at.two := true
+        loop true {
+            line := next()
+            if not _is_text(line) { break }
+            alloc said := _text(line)
+            if str.starts_with(said, "object-format=") and said != "object-format=sha1" { panic(f"{address} names its commits with SHA-256, which omg-pkg cannot read") }
+        }
+        alloc wish := _line("command=ls-refs") + "0001" + _line("peel") + _line("ref-prefix refs/tags/") + "0000"
+        next := _lines(_answer(at, wish, MOST_REFS))
+        loop true {
+            line := next()
+            if not _is_text(line) { break }
+            alloc words := str.split(_text(line), " ")
+            if length(words) < 2 or not ids.is_id(words[0]) { panic(f"{address} says something about its tags that makes no sense") }
+            _tag(at, words[1], words[0])
+            for w in words[2:] {
+                if str.starts_with(w, "peeled:") { _tag(at, words[1], w[7:]) }
+            }
+        }
+        return at
+    }
+    # The older way: all names at once, and what the server can behind the first.
+    loop _is_text(line) {
+        alloc said := _text(line)
+        alloc zero := str_find(said, "\0")
+        if zero >= 0 {
+            at.can := said[zero + 1:]
+            said := said[:zero]
+        }
+        alloc words := str.split(said, " ")
+        if length(words) != 2 or not ids.is_id(words[0]) { panic(f"{address} says something about its tags that makes no sense") }
+        # behind an annotated tag comes what it names, as NAME^{}
+        _tag(at, str.ends_with(words[1], "^" + "{}") ? words[1][:length(words[1]) - 3] : words[1], words[0])
+        line := next()
+    }
+    return at
+}
+
+proc _tag(at, ref, id) {
+    if str.starts_with(ref, "refs/tags/") and ids.is_id(id) { at.tags[ref[10:]] := id }
+    return true
+}
+
+proc _answer(at, wish, most) {
+    alloc r := _ask(at.base + "/git-upload-pack", string_bytes(wish), most)
+    if r.status != 200 { panic(f"{at.address} cannot be read: the server says {r.status}") }
+    return r.body
+}
+
+# --- the files of a commit --------------------------------------------------------------------------
+
+# [[path, kind, bytes], ...] with kind "file", "link" or "other"; the last
+# has no bytes. In the order in which Git keeps them.
+proc files(at, commit) {
+    if not ids.is_id(commit) { panic(f"{names.printable(commit)} is not a commit") }
+    alloc objects := _objects(_pack(at, commit), at.address)
+    alloc top := _object(objects, commit, "commit", at.address)
+    alloc first := str_find(bytes_to_string(top[:length(top) < 100 ? length(top) : 100]), "\n")
+    alloc line := first < 0 ? "" : bytes_to_string(top[:first])
+    if not str.starts_with(line, "tree ") or not ids.is_id(line[5:]) { panic(f"the commit {commit} of {at.address} has no files") }
+    alloc out := []
+    _walk(objects, line[5:], "", 0, out, at.address, {n: 0})
+    return out
+}
+
+proc _object(objects, id, kind, address) {
+    if not has_key(objects, id) { panic(f"{address} did not send {id}, which belongs to what was asked for") }
+    if objects[id][0] != kind { panic(f"{address} has {id} as a {objects[id][0]}, where a {kind} belongs") }
+    return objects[id][1]
+}
+
+# `folders`: {n}, how many there were. The same one can be in others again and
+# again, so few objects can be more folders than anybody could look at.
+proc _walk(objects, id, before, depth, out, address, folders) {
+    folders.n += 1
+    if depth > MOST_DEPTH or folders.n > MOST_OBJECTS { panic(f"{address} has too many folders in each other") }
+    alloc b := _object(objects, id, "tree", address)
+    alloc p := 0
+    loop p < length(b) {
+        alloc blank := p
+        loop blank < length(b) and b[blank] != 32 { blank += 1 }
+        alloc end := blank
+        loop end < length(b) and b[end] != 0 { end += 1 }
+        if end + 21 > length(b) { panic(f"a folder in {address} is damaged") }
+        alloc mode := bytes_to_string(b[p:blank])
+        alloc name := bytes_to_string(b[blank + 1:end])
+        # No file of a package is called like that, but this is what is
+        # looked at to find out, so the parts have to stay apart.
+        if name == "" or str.contains(name, "/") { panic(f"a folder in {address} is damaged") }
+        # A name is copied into the path of everything below it.
+        if length(before) + end - blank > MOST_PATH { panic(f"{address} has a file with a name that is too long") }
+        alloc what := ids.at(b, end + 1)
+        p := end + 21
+        alloc full := before + name
+        if length(out) > MOST_OBJECTS { panic(f"{address} has too many files") }
+        match mode {
+            case "40000" { _walk(objects, what, full + "/", depth + 1, out, address, folders) }
+            case "100644", "100755", "100664" { append(out, [full, "file", _object(objects, what, "blob", address)]) }
+            case "120000" { append(out, [full, "link", none]) }
+            else { append(out, [full, "other", none]) }
+        }
+    }
+    return true
+}
+
+# The pack with everything that belongs to one commit.
+proc _pack(at, commit) {
+    alloc said := none
+    if at.two {
+        said := _answer(at, _line("command=fetch") + "0001" + _line("no-progress") + _line("ofs-delta") + _line("want " + commit) + _line("deepen 1") + _line("done") + "0000", MOST_PACK)
+    } else {
+        alloc with := [c for c in ["side-band-64k", "ofs-delta", "no-progress", "shallow"] if c in str.split(at.can, " ")]
+        if not ("shallow" in with and "side-band-64k" in with) { panic(f"the server of {at.address} is too old") }
+        said := _answer(at, _line(f"want {commit} {str.join(with, " ")}") + _line("deepen 1") + "0000" + _line("done"), MOST_PACK)
+    }
+    alloc next := _lines(said)
+    alloc parts := []
+    alloc size := 0
+    alloc begun := not at.two
+    loop true {
+        alloc line := next()
+        if line == none { break }
+        if not _is_text(line) { continue }
+        if length(line) == 0 { continue }
+        if not begun {
+            alloc word := _text(line)
+            begun := word == "packfile"
+            if str.starts_with(word, "ERR ") { panic(f"{at.address} does not give out {commit}: {names.printable(word[4:])}") }
+            continue
+        }
+        if line[0] == 1 {
+            append(parts, line[1:])
+            size += length(line) - 1
+        } elif line[0] == 3 {
+            panic(f"{at.address} does not give out {commit}: {names.printable(str.trim(bytes_to_string(line[1:])))}")
+        } elif line[0] != 2 {
+            alloc word := _text(line)
+            if str.starts_with(word, "ERR ") { panic(f"{at.address} does not give out {commit}: {names.printable(word[4:])}") }
+        }
+    }
+    if size == 0 { panic(f"{at.address} does not have the commit {commit}") }
+    return packs.joined(parts, size)
+}
+
+# What is in a pack: {id: [kind, bytes]}.
+proc _objects(b, address) {
+    proc bad(why) {
+        panic(f"what came from {address} is damaged: {why}")
+        return none
+    }
+    if length(b) < 32 or bytes_to_string(b[:4]) != "PACK" or packs.four(b, 4) != 2 { bad("it is no pack") }
+    alloc end := length(b) - 20
+    if ids.sum([b[:end]]) != b[end:] { bad("its checksum is wrong") }
+    alloc count := packs.four(b, 8)
+    if count > MOST_OBJECTS { panic(f"{address} has too many files") }
+    alloc out := {}
+    alloc by_place := {}
+    alloc waiting := {}                      # by name: what is only a difference to it
+    alloc total := 0
+
+    proc weigh(n) {
+        total += n
+        if total > MOST { panic(f"{address} is larger than 256 MB") }
+        return true
+    }
+    # What a difference makes out of `base`. It says how much that will be, and
+    # a short one can be a great deal.
+    proc applied(base, d) {
+        alloc size := -1
+        try { size := packs.number(d, packs.number(d, 0)[1])[0] } except { }
+        if size < 0 { bad("a difference that makes no sense") }
+        weigh(size)
+        try { return packs.applied(base, d) } except { bad("a difference that makes no sense") }
+    }
+    # Keep an object, and those that waited for it.
+    proc keep(kind, content, place) {
+        alloc todo := [[kind, content, place, 0]]
+        loop length(todo) > 0 {
+            alloc [k, c, at_, depth] := list_pop(todo)
+            alloc id := ids.at(ids.sum([string_bytes(f"{k} {length(c)}\0"), c]), 0)
+            out[id] := [k, c]
+            by_place[at_] := id
+            if not has_key(waiting, id) { continue }
+            if depth > MOST_DEPTH * 4 { bad("its differences go on for too long") }
+            for w in waiting[id] {
+                append(todo, [k, applied(c, w[0]), w[1], depth + 1])
+            }
+            dict_delete(waiting, id)
+        }
+        return true
+    }
+
+    alloc p := 12
+    for i in 0..count {
+        alloc from := p
+        if p + 2 > end { bad("it ends too early") }
+        alloc c := b[p]
+        p += 1
+        alloc kind := c >> 4 & 7
+        alloc size := c & 15
+        alloc shift := 4
+        loop c >= 128 and p < end and shift < 40 {
+            c := b[p]
+            p += 1
+            size |= (c & 127) << shift
+            shift += 7
+        }
+        alloc base := ""
+        if kind == packs.BY_PLACE {
+            c := b[p]
+            p += 1
+            alloc back := c & 127
+            loop c >= 128 and p < end and back < 1 << 40 {
+                c := b[p]
+                p += 1
+                back := back + 1 << 7 | c & 127
+            }
+            # Git puts an object behind the one that it differs from.
+            if not has_key(by_place, from - back) { bad("a difference to nothing") }
+            base := by_place[from - back]
+        } elif kind == packs.BY_NAME {
+            if p + 20 > end { bad("it ends too early") }
+            base := ids.at(b, p)
+            p += 20
+        } elif kind < 1 or kind > 4 { bad("there is something unknown in it") }
+        if size > MOST { panic(f"{address} is larger than 256 MB") }
+        weigh(size)
+        # two bytes before what is packed, and a checksum of four behind it
+        alloc r := inflate.exactly(b, p + 2, size)
+        if r == false { bad("something in it cannot be unpacked") }
+        p := r[1] + 4
+        if kind <= 4 {
+            keep(packs.KINDS[kind], r[0], from)
+        } elif has_key(out, base) {
+            keep(out[base][0], applied(out[base][1], r[0]), from)
+        } else {
+            if not has_key(waiting, base) { waiting[base] := [] }
+            append(waiting[base], [r[0], from])
+        }
+    }
+    if length(dict_keys(waiting)) > 0 { bad("a difference to something that is not there") }
+    return out
+}

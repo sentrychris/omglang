@@ -1,0 +1,130 @@
+;;;omg
+
+# tools/pkg/author.omg
+#
+# What authors sign. A list of packages is signed by whoever keeps it, and
+# that vouches for the list; it does not say that a package is from the
+# person who wrote the one before. So authors sign every version
+# themselves, with a key that never leaves their computer:
+#
+#   untrusted comment: verify with shapes.pub
+#   RWQ...
+#   format = 1
+#   name = "shapes"
+#   version = "1.2.0"
+#   repository = "https://github.com/ada/shapes"
+#   commit = "8f3a..."              # the commit of its tag
+#   content = "9f86..."             # the SHA-256 of its files (archive.omg)
+#   author = "RWQ..."               # the key that this is signed with
+#
+# This is a file for `signify -V -e`, too. A list has the same facts with
+# the signature, and whoever gets the package puts the text together again
+# and looks at it once more. So whoever keeps a list, or has stolen the key
+# of one, can hold a package back, but cannot make one of somebody else.
+#
+# To say that nobody should use a version any more, there is the same with
+# `withdrawn = "why"` in place of the repository, the commit and the content.
+
+import "std/str" as str
+import "std/toml" as toml
+import "std/url" as url
+import "disk.omg" as disk
+import "names.omg" as names
+import "version.omg" as version
+import "manifest.omg" as manifest
+import "signify.omg" as signify
+import "git.omg" as git
+
+alloc FORMAT := 1
+alloc MOST := 8192                 # bytes of such a file
+
+proc _is_hex(s, size) {
+    if type_of(s) != 4 or length(s) != size { return false }
+    for c in string_bytes(s) {
+        if not (c >= 48 and c <= 57 or c >= 97 and c <= 102) { return false }
+    }
+    return true
+}
+
+# The text that is signed. `x` has name, version and author, and either
+# repository, commit and content, or withdrawn.
+proc text_for(x) {
+    alloc out := [f"format = {FORMAT}", f"name = \"{x.name}\"", f"version = \"{version.text(x.version)}\""]
+    if x.withdrawn != "" {
+        append(out, f"withdrawn = {manifest.quoted(x.withdrawn)}")
+    } else {
+        for k in ["repository", "commit", "content"] { append(out, f"{k} = \"{x[k]}\"") }
+    }
+    append(out, f"author = \"{x.author}\"")
+    return list_join(out, "\n") + "\n"
+}
+
+# The same as a file, signed with a pair of keys.
+proc signed(pair, x) {
+    x.author := signify.line(pair)
+    return bytes_to_string(signify.signed(pair, x.name, text_for(x)))
+}
+
+# What such a file says: {name, version, repository, commit, content,
+# withdrawn, author, signature}. Panics when it is not signed by the author
+# that it names, or not written in the one way that there is.
+proc read(text, where) {
+    if length(text) > MOST { panic(f"{where} is too long") }
+    for c in string_bytes(text) {
+        if c != 10 and (c < 32 or c > 126) { panic(f"{where} has characters that are not in ASCII, or not the ends of lines that it had") }
+    }
+    alloc lines := str.split(text, "\n")
+    if length(lines) < 3 { panic(f"{where} is not signed") }
+    alloc body := str.join(lines[2:], "\n")
+    alloc all := {}
+    try { all := toml.parse(body) } except e { panic(f"{where} cannot be read: {disk.why(e)}") }
+    proc word(key) {
+        if not has_key(all, key) or type_of(all[key]) != 4 { panic(f"{where} does not say its {key}") }
+        return all[key]
+    }
+    if not has_key(all, "format") or all.format != FORMAT { panic(f"{where} is written in a format that this omg-pkg does not know") }
+    alloc out := {name: word("name"), version: version.parse(word("version")), repository: "", commit: "", content: "", withdrawn: "", author: word("author"), signature: lines[1]}
+    if not names.is_package(out.name) { panic(f"{where}: no package can be called {names.printable(out.name)}") }
+    if out.version == none { panic(f"{where} has no proper version") }
+    if has_key(all, "withdrawn") {
+        out.withdrawn := word("withdrawn")
+        if str.trim(out.withdrawn) == "" { panic(f"{where} does not say why") }
+    } else {
+        for k in ["repository", "commit", "content"] { out[k] := word(k) }
+        alloc fault := git.fault(out.repository)
+        if fault != "" or git.plain(out.repository) != out.repository { panic(f"{where}: the repository cannot be {names.printable(out.repository)}{fault == "" ? "" : ": " + fault}") }
+        if not _is_hex(out.commit, 40) or not _is_hex(out.content, 64) { panic(f"{where} has no proper commit or content") }
+    }
+    # Nothing is in there that is not looked at.
+    if body != text_for(out) { panic(f"{where} is not written like what omg-pkg publish writes") }
+    vouched(out, where)
+    return out
+}
+
+# Is this signed by the author that it names? Panics when not.
+proc vouched(x, where) {
+    alloc public := signify.read_public(x.author)
+    if public == none or signify.line(public) != x.author { panic(f"{where}: its author is no public key") }
+    if not signify.holds(public, string_bytes(text_for(x)), x.signature) {
+        panic(f"{where} is not signed by the author that it names: somebody changed it, or it is damaged")
+    }
+    return true
+}
+
+# The same for the entry of a list that names an author.
+proc check(x) {
+    if x.author == "" { return true }
+    alloc y := {name: x.name, version: x.version, repository: x.repository, commit: x.commit, content: x.content, withdrawn: "", author: x.author, signature: x.signature}
+    return vouched(y, f"{x.name} {version.text(x.version)}")
+}
+
+# Where the file for x belongs in the repository of a list.
+proc file_name(x) { return f"releases/{x.name}/{version.text(x.version)}{x.withdrawn == "" ? "" : ".withdrawn"}.toml" }
+
+# An address where the file only has to be sent, from what a list says for
+# that: "https://github.com/ada/list/new/main?filename={file}&value={text}".
+proc address(submit, file, text) {
+    # a / may stay as it is behind the ?, and is easier to read
+    alloc name := str.replace_all(url.encode_component(file), "%2F", "/")
+    return str.replace_all(str.replace_all(submit, "{file}", name), "{text}", url.encode_component(text))
+}
