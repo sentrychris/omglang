@@ -593,3 +593,18 @@ if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/long_row.omg" "$TMPDIR_TEST/long_row.js" >/dev/null
     assert_stdout "1500 tests of one name as JavaScript, with a small stack" "1500" node --stack-size=400 "$TMPDIR_TEST/long_row.js"
 fi
+
+# Machine code kept what a proc works with in a table with 4096 places, and a list
+# that is written out has all its items there before it is made.
+{
+    echo 'proc table(n) { return ['
+    seq -s ', ' 1 9000
+    echo '][n] }'
+    echo 'alloc names := {'
+    for k in $(seq 3000); do echo "    k$k: $k,"; done
+    echo '}'
+    echo 'emit table(8999) + length(names) + names.k3000'
+} > "$TMPDIR_TEST/long_list.omg"
+assert_stdout "a list of 9000 items and a dict of 3000 that are written out, on the VM" "15000" "$OMG_NATIVE" --vm "$TMPDIR_TEST/long_list.omg"
+"$OMG_NATIVE" --build "$TMPDIR_TEST/long_list.omg" "$TMPDIR_TEST/long_list" >/dev/null 2>&1
+assert_stdout "... in a build" "15000" "$TMPDIR_TEST/long_list"
