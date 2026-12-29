@@ -1,0 +1,585 @@
+;;;omg
+
+# tools/apps/slides/to_drawing.omg: writing DrawingML, the part of .pptx that says how things look
+#
+#     alloc d := to_drawing.Pen(w, near)
+#     d.look("p:spPr", s)                        # place, outline, fill, line and shadow
+#     d.text("p:txBody", s.text)
+#
+# w is a Writer of xml.omg, and near knows what this part leads to: near.picture(pic) gives the id for a picture, and
+# near.link(to) [id, action] for a link, or none. All is written in the order that the standard asks for
+# (ISO 29500-1, chapters 20 and 21): PowerPoint opens nothing else. It is the other side of drawing.omg.
+
+import "std/str" as str
+import "../../lib/utf8.omg" as utf8
+import "../writer/model.omg" as words
+import "drawing.omg" as drawing
+import "geometry.omg" as geometry
+import "model.omg" as model
+
+proc emu(v) { return int(floor(within(v, -2.0e8, 2.0e8) * 12700 + 0.5)) }
+# Lengths that may not be below nothing.
+proc size(v) { return v <= 0 ? 0 : emu(v) }
+proc pct(v) { return int(floor(v * 100000 + 0.5)) }
+proc turn(a) { return int(floor((a - 360 * floor(a / 360)) * 60000 + 0.5)) % 21600000 }
+proc hex(v) { return f"{v & 0xFFFFFF:06X}" }
+proc on(v) { return v ? 1 : 0 }
+proc within(v, a, b) { return v < a ? a : v > b ? b : v }
+alloc BARE := ["comp", "gray", "inv", "gamma", "invGamma"]
+alloc UNDER := {"none": "none", single: "sng", double: "dbl", thick: "heavy", dotted: "dotted", dashed: "dash", wave: "wavy"}
+alloc DASHES := ["solid", "dot", "dash", "lgDash", "dashDot", "lgDashDot", "lgDashDotDot", "sysDash", "sysDot", "sysDashDot", "sysDashDotDot"]
+alloc FIELD := "{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}"
+
+class Pen {
+    proc init(w, near) {
+        self.w := w
+        self.near := near
+    }
+
+    # --- colours and fills ---
+
+    proc tint(t) {
+        alloc themed := has_key(t, "of")
+        if themed and t.of == "text" { t := {of: "tx1", change: t.change} }
+        alloc name := themed ? "a:schemeClr" : "a:srgbClr"
+        alloc notes := {val: themed ? t.of : hex(t.rgb)}
+        if length(t.change) == 0 { return self.w.one(name, notes) }
+        self.w.open(name, notes)
+        for [what, v] in t.change { self.w.one("a:" + what, what in BARE ? {} : {val: has_key(drawing.CHANGES, what) ? int(floor(v * drawing.CHANGES[what] + 0.5)) : pct(v)}) }
+        return self.w.close()
+    }
+    proc solid(t) {
+        self.w.open("a:solidFill", {})
+        self.tint(t)
+        return self.w.close()
+    }
+    proc fill(f) {
+        alloc w := self.w
+        match f.kind {
+            case "none" { w.one("a:noFill", {}) }
+            case "group" { w.one("a:grpFill", {}) }
+            case "solid" { self.solid(f.tint) }
+            case "gradient" {
+                w.open("a:gradFill", {rotWithShape: on(not has_key(f, "with_shape") or f.with_shape)})
+                w.open("a:gsLst", {})
+                for [at, t] in f.stops {
+                    w.open("a:gs", {pos: pct(within(at, 0.0, 1.0))})
+                    self.tint(t)
+                    w.close()
+                }
+                w.close()
+                if f.way == "linear" { w.one("a:lin", {ang: turn(f.angle), scaled: on(f.scaled)}) } else {
+                    w.open("a:path", {path: f.way in ["circle", "rect", "shape"] ? f.way : "circle"})
+                    self.sides("a:fillToRect", f.to)
+                    w.close()
+                }
+                w.close()
+            }
+            case "pattern" {
+                w.open("a:pattFill", {prst: f.name})
+                w.open("a:fgClr", {})
+                self.tint(f.fore)
+                w.close()
+                w.open("a:bgClr", {})
+                self.tint(f.back)
+                w.close()
+                w.close()
+            }
+            case "picture" { self.blip("a:blipFill", f) }
+            else { }
+        }
+        return none
+    }
+    proc sides(name, v) {
+        alloc out := {}
+        for k, side in ["l", "t", "r", "b"] { if v[k] != 0 { out[side] := pct(v[k]) } }
+        return self.w.one(name, out)
+    }
+    # A picture that fills something. f: {pic, crop, stretch, tile, alpha, more}.
+    proc blip(name, f) {
+        alloc w := self.w
+        w.open(name, name == "a:blipFill" ? {rotWithShape: 1} : {})
+        alloc [id, drawn] := f.pic == none ? [none, none] : self.near.picture(f.pic)
+        w.open("a:blip", {"r:embed": id})
+        if f.alpha < 1 { w.one("a:alphaModFix", {amt: pct(f.alpha)}) }
+        if has_key(f, "more") { for m in f.more { self.changed_picture(m) } }
+        if drawn != none {
+            w.open("a:extLst", {})
+            w.open("a:ext", {uri: "{96DAC541-7B7A-43D3-8B79-37D633B846F1}"})
+            w.one("asvg:svgBlip", {"xmlns:asvg": "http://schemas.microsoft.com/office/drawing/2016/SVG/main", "r:embed": drawn})
+            w.close()
+            w.close()
+        }
+        w.close()
+        if f.crop != none { self.sides("a:srcRect", f.crop) }
+        if has_key(f, "tile") and f.tile != none {
+            alloc t := f.tile
+            w.one("a:tile", {tx: emu(t.x), ty: emu(t.y), sx: pct(t.sx), sy: pct(t.sy), flip: t.flip, algn: t.at})
+        } else {
+            w.open("a:stretch", {})
+            self.sides("a:fillRect", f.stretch ?? [0.0, 0.0, 0.0, 0.0])
+            w.close()
+        }
+        return w.close()
+    }
+    proc changed_picture(m) {
+        alloc w := self.w
+        match m[0] {
+            case "gray" { w.one("a:grayscl", {}) }
+            case "two" { w.one("a:biLevel", {thresh: pct(m[1])}) }
+            case "light" { w.one("a:lum", {bright: pct(m[1]), contrast: pct(m[2])}) }
+            case "tones" {
+                w.open("a:duotone", {})
+                self.tint(m[1])
+                self.tint(m[2])
+                w.close()
+            }
+            case "one" {
+                w.open("a:clrChange", {})
+                for k, name in ["a:clrFrom", "a:clrTo"] {
+                    w.open(name, {})
+                    self.tint(m[k + 1])
+                    w.close()
+                }
+                w.close()
+            }
+            else { }
+        }
+        return none
+    }
+
+    # --- lines and shadows ---
+
+    proc line(name, l) {
+        alloc w := self.w
+        w.open(name, {w: has_key(l, "w") ? size(within(l.w, 0.0, 1584.0)) : none, cap: has_key(l, "cap") ? l.cap : none, cmpd: has_key(l, "compound") ? l.compound : none})
+        if has_key(l, "fill") and l.fill != none and l.fill.kind != "picture" { self.fill(l.fill) }
+        if has_key(l, "dash") {
+            if type_of(l.dash) == 5 {
+                w.open("a:custDash", {})
+                for k in 0..length(l.dash) // 2 { w.one("a:ds", {d: pct(l.dash[2 * k]), sp: pct(l.dash[2 * k + 1])}) }
+                w.close()
+            } elif l.dash in DASHES { w.one("a:prstDash", {val: l.dash}) }
+        }
+        if has_key(l, "join") {
+            if l.join == "miter" { w.one("a:miter", {lim: 800000}) } else { w.one(l.join == "bevel" ? "a:bevel" : "a:round", {}) }
+        }
+        for [key, tip] in [["head", "a:headEnd"], ["tail", "a:tailEnd"]] { if has_key(l, key) and l[key] != none { self.tip(tip, l[key]) } }
+        return w.close()
+    }
+    proc tip(name, t) {
+        alloc known := ["none", "triangle", "stealth", "diamond", "oval", "arrow"]
+        proc wide(v) { return v in ["sm", "med", "lg"] ? v : type_of(v) in [2, 3] ? v < 2.5 ? "sm" : v < 4 ? "med" : "lg" : "med" }
+        return self.w.one(name, t.kind == "none" ? {type: "none"} : {type: t.kind in known ? t.kind : "triangle", w: wide(t.w), len: wide(t.long)})
+    }
+    proc shadow(s) {
+        alloc w := self.w
+        if has_key(s, "off") { return w.one("a:effectLst", {}) }
+        w.open("a:effectLst", {})
+        alloc far := sqrt(s.dx * s.dx + s.dy * s.dy)
+        w.open("a:outerShdw", {
+            blurRad: size(s.soft), dist: size(far), dir: far == 0 ? 0 : turn(geometry.angle(s.dy, s.dx) / 60000), sx: s.sx == 1 ? none : pct(s.sx), sy: s.sy == 1 ? none : pct(s.sy),
+            algn: s.at, rotWithShape: on(s.with_shape)
+        })
+        self.tint(s.tint)
+        w.close()
+        return w.close()
+    }
+
+    # --- places and outlines ---
+
+    # inner: how places in a group count, [x, y, w, h], or none.
+    proc place(name, p, inner) {
+        alloc w := self.w
+        w.open(name, {rot: turn(p.turn) == 0 ? none : turn(p.turn), flipH: p.flip_x ? 1 : none, flipV: p.flip_y ? 1 : none})
+        w.one("a:off", {x: emu(p.x), y: emu(p.y)})
+        w.one("a:ext", {cx: size(p.w), cy: size(p.h)})
+        if inner != none {
+            w.one("a:chOff", {x: emu(inner[0]), y: emu(inner[1])})
+            w.one("a:chExt", {cx: size(inner[2]), cy: size(inner[3])})
+        }
+        return w.close()
+    }
+    proc outline(g, w0, h0) {
+        alloc w := self.w
+        if has_key(g, "odf") and str.starts_with(g.odf.type, "ooxml-") and geometry.is_known(g.odf.type[6:]) {
+            # LibreOffice has it from here
+            alloc r := geometry.read(geometry.recipe_of(g.odf.type[6:]))
+            alloc numbers := {}
+            for k, name in r.order { if has_key(g.numbers, f"{k}") { numbers[name] := g.numbers[f"{k}"] } }
+            if not (g.odf.mirror[0] or g.odf.mirror[1]) { g := {preset: g.odf.type[6:], numbers: numbers} }
+        }
+        if has_key(g, "preset") {
+            w.open("a:prstGeom", {prst: geometry.is_known(g.preset) ? g.preset : "rect"})
+            w.open("a:avLst", {})
+            for name, v in g.numbers { w.one("a:gd", {name: name, fmla: f"val {int(floor(v + 0.5))}"}) }
+            w.close()
+            return w.close()
+        }
+        w.open("a:custGeom", {})
+        if has_key(g, "recipe") { self.recipe(g) } else { self.drawn(geometry.made(g, w0, h0), w0, h0) }
+        return w.close()
+    }
+    # One of its own, with its sums.
+    proc recipe(g) {
+        alloc w := self.w
+        alloc r := geometry.read(g.recipe)
+        w.open("a:avLst", {})
+        for name in r.order { w.one("a:gd", {name: name, fmla: f"val {int(has_key(g.numbers, name) ? g.numbers[name] : r.numbers[name])}"}) }
+        w.close()
+        w.open("a:gdLst", {})
+        for s in r.sums { if length(s) > 1 { w.one("a:gd", {name: s[0], fmla: list_join(s[1:], " ")}) } }
+        w.close()
+        proc said(v) { return v == "-" ? none : v }
+        w.open("a:ahLst", {})
+        for h in r.handles {
+            w.open(h[0] == "xy" ? "a:ahXY" : "a:ahPolar", h[0] == "xy" ? {gdRefX: said(h[1]), minX: said(h[2]), maxX: said(h[3]), gdRefY: said(h[4]), minY: said(h[5]), maxY: said(h[6])} : {gdRefR: said(h[1]), minR: said(h[2]), maxR: said(h[3]), gdRefAng: said(h[4]), minAng: said(h[5]), maxAng: said(h[6])})
+            w.one("a:pos", {x: h[7], y: h[8]})
+            w.close()
+        }
+        w.close()
+        w.open("a:cxnLst", {})
+        for s in r.sites {
+            w.open("a:cxn", {ang: s[0]})
+            w.one("a:pos", {x: s[1], y: s[2]})
+            w.close()
+        }
+        w.close()
+        w.one("a:rect", {l: r.text[0], t: r.text[1], r: r.text[2], b: r.text[3]})
+        w.open("a:pathLst", {})
+        for o in r.outlines {
+            w.open("a:path", {w: said(o[0]), h: said(o[1]), fill: said(o[2]), stroke: said(o[3])})
+            alloc i := 4
+            alloc steps := {M: ["a:moveTo", 1], L: ["a:lnTo", 1], C: ["a:cubicBezTo", 3], Q: ["a:quadBezTo", 2]}
+            loop i < length(o) {
+                alloc c := o[i]
+                i += 1
+                if c == "Z" { w.one("a:close", {}) } elif c == "A" {
+                    if i + 4 > length(o) { break }
+                    w.one("a:arcTo", {wR: o[i], hR: o[i + 1], stAng: o[i + 2], swAng: o[i + 3]})
+                    i += 4
+                } elif has_key(steps, c) {
+                    alloc [name, many] := steps[c]
+                    if i + 2 * many > length(o) { break }
+                    w.open(name, {})
+                    for k in 0..many { w.one("a:pt", {x: o[i + 2 * k], y: o[i + 2 * k + 1]}) }
+                    w.close()
+                    i += 2 * many
+                }
+            }
+            w.close()
+        }
+        return w.close()
+    }
+    # Any other: its outline as it is now, which grows with the box.
+    proc drawn(m, w0, h0) {
+        alloc w := self.w
+        alloc wide := size(w0) < 1 ? 1 : size(w0)
+        alloc high := size(h0) < 1 ? 1 : size(h0)
+        w.one("a:avLst", {})
+        w.open("a:gdLst", {})
+        alloc t := m.text
+        for [name, side, v, all] in [["tl", "w", t[0], wide], ["tt", "h", t[1], high], ["tr", "w", t[2], wide], ["tb", "h", t[3], high]] { w.one("a:gd", {name: name, fmla: f"*/ {side} {emu(v)} {all}"}) }
+        w.close()
+        w.one("a:ahLst", {})
+        w.one("a:cxnLst", {})
+        w.one("a:rect", {l: "tl", t: "tt", r: "tr", b: "tb"})
+        w.open("a:pathLst", {})
+        for p in m.paths {
+            alloc how := p.fill
+            if type_of(how) == 2 { how := how == 0 ? "norm" : how >= 30 ? "lighten" : how > 0 ? "lightenLess" : how <= -30 ? "darken" : "darkenLess" }
+            w.open("a:path", {w: wide, h: high, fill: how == "norm" ? none : how, stroke: p.line ? none : 0})
+            for s in p.steps {
+                match s[0] {
+                    case "M", "L" {
+                        w.open(s[0] == "M" ? "a:moveTo" : "a:lnTo", {})
+                        w.one("a:pt", {x: emu(s[1]), y: emu(s[2])})
+                        w.close()
+                    }
+                    case "C" {
+                        w.open("a:cubicBezTo", {})
+                        for k in 0..3 { w.one("a:pt", {x: emu(s[2 * k + 1]), y: emu(s[2 * k + 2])}) }
+                        w.close()
+                    }
+                    else { w.one("a:close", {}) }
+                }
+            }
+            w.close()
+        }
+        return w.close()
+    }
+
+    # <p:spPr>: what a shape says itself. effects: XML for what stands behind the line, none for that of s.shadow.
+    proc look(name, s, effects) {
+        alloc w := self.w
+        w.open(name, {})
+        if s.place != none { self.place("a:xfrm", s.place, none) }
+        if s.geo != none { self.outline(s.geo, s.place == none ? 72.0 : s.place.w, s.place == none ? 72.0 : s.place.h) } elif s.place != none and s.ph == none { self.outline({preset: "rect", numbers: {}}, 1.0, 1.0) }
+        if s.fill != none { self.fill(s.fill) }
+        if s.line != none { self.line("a:ln", s.line) }
+        if effects != none { w.raw(effects) } elif s.shadow != none { self.shadow(s.shadow) }
+        return w.close()
+    }
+    proc style(name, st) {
+        alloc w := self.w
+        w.open(name, {})
+        for [key, tag] in [["line", "a:lnRef"], ["fill", "a:fillRef"], ["effect", "a:effectRef"], ["font", "a:fontRef"]] {
+            alloc one := has_key(st, key) ? st[key] : key == "font" ? ["none", none] : [0, none]
+            w.open(tag, {idx: one[0]})
+            if one[1] != none { self.tint(one[1]) }
+            w.close()
+        }
+        return w.close()
+    }
+
+    # --- text ---
+
+    proc text(name, t) {
+        alloc w := self.w
+        w.open(name, {})
+        self.box(t.box)
+        self.levels("a:lstStyle", t.levels)
+        alloc any := false
+        words.each_para(t.blocks, proc(p) {
+            any := true
+            self.paragraph(p)
+        })
+        if not any { w.one("a:p", {}) }
+        return w.close()
+    }
+    proc box(b) {
+        alloc w := self.w
+        proc said(key) { return has_key(b, key) ? b[key] : none }
+        proc length_said(key) { return has_key(b, key) ? emu(b[key]) : none }
+        proc flag(key) { return has_key(b, key) ? on(b[key]) : none }
+        alloc stand := said("stand")
+        w.open("a:bodyPr", {
+            rot: has_key(b, "turn") ? turn(b.turn) : none, vertOverflow: said("over"), vert: said("way"), wrap: has_key(b, "wrap") ? (b.wrap ? "square" : "none") : none,
+            lIns: length_said("left"), tIns: length_said("top"), rIns: length_said("right"), bIns: length_said("bottom"),
+            numCol: has_key(b, "cols") ? within(b.cols, 1, 16) : none, spcCol: has_key(b, "gap") ? size(b.gap) : none,
+            anchor: stand == none ? none : stand == "center" ? "ctr" : stand == "bottom" ? "b" : "t", anchorCtr: flag("middle"), upright: flag("upright")
+        })
+        if has_key(b, "bend") and b.bend != "" {
+            w.open("a:prstTxWarp", {prst: b.bend})
+            w.open("a:avLst", {})
+            if has_key(b, "bend_by") { for name, v in b.bend_by { w.one("a:gd", {name: name, fmla: f"val {int(floor(v + 0.5))}"}) } }
+            w.close()
+            w.close()
+        }
+        if has_key(b, "fit") {
+            if b.fit == "text" { w.one("a:normAutofit", {fontScale: has_key(b, "scale") and b.scale != none and b.scale < 1 ? pct(b.scale) : none, lnSpcReduction: has_key(b, "less") and b.less > 0 ? pct(b.less) : none}) } else { w.one(b.fit == "shape" ? "a:spAutoFit" : "a:noAutofit", {}) }
+        }
+        return w.close()
+    }
+    # Nine levels, each with what it says.
+    proc levels(name, list) {
+        alloc w := self.w
+        alloc any := false
+        if list != none { for l in list { if length(l.looks) > 1 or length(l.shape) > 1 { any := true } } }
+        if not any { return w.one(name, {}) }
+        w.open(name, {})
+        for k, l in list { if length(l.looks) > 1 or length(l.shape) > 1 { self.about_paragraph(f"a:lvl{k + 1}pPr", l.shape, l.looks, none) } }
+        return w.close()
+    }
+    proc about_paragraph(name, s, looks, level) {
+        alloc w := self.w
+        alloc rtl := has_key(s, "rtl") and s.rtl
+        alloc align := none
+        if has_key(s, "align") { align := s.align == "center" ? "ctr" : s.align == "both" ? "just" : s.align == "left" or s.align == (rtl ? "end" : "start") ? "l" : "r" }
+        w.open(name, {
+            marL: has_key(s, "left") ? size(within(s.left, 0.0, 4000.0)) : none, marR: has_key(s, "right") ? size(within(s.right, 0.0, 4000.0)) : none, lvl: level,
+            indent: has_key(s, "first") ? emu(within(s.first, -4000.0, 4000.0)) : none, algn: align, defTabSz: has_key(s, "tab_size") ? size(s.tab_size) : none, rtl: has_key(s, "rtl") ? on(s.rtl) : none
+        })
+        if has_key(s, "line") {
+            w.open("a:lnSpc", {})
+            if s.line[1] == 0 { w.one("a:spcPct", {val: pct(within(s.line[0], 0.0, 132.0))}) } else { w.one("a:spcPts", {val: int(within(s.line[0], 0.0, 1584.0) * 100 + 0.5)}) }
+            w.close()
+        }
+        for [key, tag] in [["before", "a:spcBef"], ["after", "a:spcAft"]] { if has_key(s, key) {
+            w.open(tag, {})
+            if s[key] < 0 { w.one("a:spcPct", {val: pct(within(0 - s[key], 0.0, 132.0))}) } else { w.one("a:spcPts", {val: int(within(s[key], 0.0, 1584.0) * 100 + 0.5)}) }
+            w.close()
+        } }
+        if has_key(s, "sign_ink") {
+            if has_key(s.sign_ink, "of") and s.sign_ink.of == "text" { w.one("a:buClrTx", {}) } else {
+                w.open("a:buClr", {})
+                self.tint(s.sign_ink)
+                w.close()
+            }
+        }
+        if has_key(s, "sign_size") {
+            if s.sign_size < 0 { w.one("a:buSzPts", {val: int(within(0 - s.sign_size, 1.0, 4000.0) * 100 + 0.5)}) } elif s.sign_size == 1 { w.one("a:buSzTx", {}) } else { w.one("a:buSzPct", {val: pct(within(s.sign_size, 0.25, 4.0))}) }
+        }
+        if has_key(s, "sign_font") { if s.sign_font in ["+text", ""] { w.one("a:buFontTx", {}) } else { w.one("a:buFont", {typeface: s.sign_font}) } }
+        if has_key(s, "sign") {
+            match s.sign.kind {
+                case "bullet" { w.one("a:buChar", {char: s.sign.text}) }
+                case "number" { w.one("a:buAutoNum", {type: s.sign.how, startAt: s.sign.start == 1 ? none : within(s.sign.start, 1, 32767)}) }
+                case "picture" {
+                    w.open("a:buBlip", {})
+                    w.one("a:blip", {"r:embed": self.near.picture(s.sign.pic)[0]})
+                    w.close()
+                }
+                else { w.one("a:buNone", {}) }
+            }
+        }
+        if has_key(s, "tabs") {
+            w.open("a:tabLst", {})
+            for k, t in s.tabs { if k < 32 { w.one("a:tab", {pos: emu(t[0]), algn: t[1] == "center" ? "ctr" : t[1] == "right" ? "r" : t[1] == "point" ? "dec" : "l"}) } }
+            w.close()
+        }
+        if length(looks) > 1 { self.letters("a:defRPr", looks) }
+        return w.close()
+    }
+    proc letters(name, l) {
+        alloc w := self.w
+        alloc lift := none
+        if has_key(l, "lift") { lift := l.lift == "up" ? 30000 : l.lift == "down" ? -25000 : 0 } elif has_key(l, "rise") and l.rise != 0 and has_key(l, "size") { lift := pct(l.rise / l.size) }
+        w.open(name, {
+            lang: has_key(l, "lang") and l.lang != "" ? l.lang : none, sz: has_key(l, "size") ? int(within(l.size, 1.0, 4000.0) * 100 + 0.5) : none, b: has_key(l, "bold") ? on(l.bold) : none, i: has_key(l, "italic") ? on(l.italic) : none,
+            u: has_key(l, "under") and has_key(UNDER, l.under) ? UNDER[l.under] : none, strike: has_key(l, "strike") ? (l.strike ? "sngStrike" : "noStrike") : none,
+            kern: has_key(l, "kern") ? int(within(l.kern, 0.0, 4000.0) * 100 + 0.5) : none, cap: has_key(l, "caps") ? l.caps : none, spc: has_key(l, "space") ? int(floor(within(l.space, -4000.0, 4000.0) * 100 + 0.5)) : none, baseline: lift
+        })
+        if has_key(l, "edge") and l.edge != none { self.line("a:ln", l.edge) }
+        if has_key(l, "fill") and l.fill != none { self.fill(l.fill) } elif has_key(l, "ink") and l.ink != none { self.solid(l.ink) }
+        if has_key(l, "back") and l.back != none and l.back >= 0 {
+            w.open("a:highlight", {})
+            w.one("a:srgbClr", {val: hex(l.back)})
+            w.close()
+        }
+        alloc face := has_key(l, "face") ? l.face : has_key(l, "font") ? l.font : none
+        if face != none { w.one("a:latin", {typeface: face}) }
+        if has_key(l, "east") { w.one("a:ea", {typeface: l.east}) } elif face != none and str.starts_with(face, "+m") { w.one("a:ea", {typeface: face[:3] + "-ea"}) }
+        if face != none { w.one("a:cs", {typeface: str.starts_with(face, "+m") ? face[:3] + "-cs" : face}) }
+        if has_key(l, "link") and l.link != none and l.link != "" {
+            alloc to := self.near.link(l.link)
+            if to != none {
+                w.open("a:hlinkClick", {"r:id": to[0], action: to[1]})
+                if has_key(l, "link_own") { w.raw("<a:extLst><a:ext uri=\"{A12FA001-AC4F-418D-AE19-62706E023703}\"><ahyp:hlinkClr xmlns:ahyp=\"http://schemas.microsoft.com/office/drawing/2018/hyperlinkcolor\" val=\"tx\"/></a:ext></a:extLst>") }
+                w.close()
+            }
+        }
+        return w.close()
+    }
+    proc paragraph(p) {
+        alloc w := self.w
+        alloc level := int(drawing.number(p.style, 1.0)) - 1
+        w.open("a:p", {})
+        if length(p.shape) > 1 or level > 0 { self.about_paragraph("a:pPr", p.shape, words.PLAIN, level > 0 ? within(level, 0, 8) : none) }
+        alloc at := 0
+        for [end, l] in p.runs {
+            alloc from := at
+            proc letters_to(to) {
+                if to <= from { return none }
+                w.open("a:r", {})
+                self.letters("a:rPr", l)
+                w.leaf("a:t", {}, utf8.encode(p.text[from:to]))
+                return w.close()
+            }
+            loop at < end {
+                alloc c := p.text[at]
+                if c == words.LINE or c == words.THING {
+                    letters_to(at)
+                    from := at + 1
+                    if c == words.LINE {
+                        w.open("a:br", {})
+                        self.letters("a:rPr", l)
+                        w.close()
+                    } else { self.thing(l) }
+                }
+                at += 1
+            }
+            letters_to(end)
+        }
+        if length(p.mark) > 1 or length(p.text) == 0 { self.letters("a:endParaRPr", p.mark) }
+        return w.close()
+    }
+    proc thing(l) {
+        alloc t := words.thing_of(l)
+        if t == none or t.kind != "field" { return none }
+        alloc type := t.what == "page" ? "slidenum" : t.what in ["date", "time"] ? (has_key(t, "code") and str.starts_with(t.code, "datetime") ? t.code : t.what == "date" ? "datetime1" : "datetime12") : has_key(t, "code") ? t.code : ""
+        alloc says := has_key(t, "says") and t.says != "" ? t.says : t.what == "page" ? "‹#›" : ""
+        alloc w := self.w
+        if type == "" {
+            # nothing works it out there, so it is what it says now
+            if says == "" { return none }
+            w.open("a:r", {})
+            self.letters("a:rPr", l)
+            w.leaf("a:t", {}, says)
+            return w.close()
+        }
+        w.open("a:fld", {id: FIELD, type: type})
+        self.letters("a:rPr", l)
+        w.leaf("a:t", {}, says)
+        return w.close()
+    }
+
+    # --- tables ---
+
+    proc table(t, look) {
+        alloc w := self.w
+        w.open("a:tbl", {})
+        w.open("a:tblPr", {
+            rtl: has_key(t, "rtl") and t.rtl ? 1 : none, firstRow: look.first_row ? 1 : none, firstCol: look.first_col ? 1 : none, lastRow: look.last_row ? 1 : none, lastCol: look.last_col ? 1 : none,
+            bandRow: look.bands ? 1 : none, bandCol: look.band_cols ? 1 : none
+        })
+        if look.fill != none { self.fill(look.fill) }
+        if look.id != "" { w.leaf("a:tableStyleId", {}, look.id) }
+        w.close()
+        w.open("a:tblGrid", {})
+        for v in t.widths { w.one("a:gridCol", {w: size(v)}) }
+        w.close()
+        for r, row in t.rows {
+            w.open("a:tr", {h: size(row.high)})
+            alloc x := 0
+            for c, cell in row.cells {
+                alloc deep := cell.down == 0 ? 1 : depth(t, r, x)
+                for k in 0..cell.span {
+                    # what is covered is there as well, and says so
+                    w.open("a:tc", {rowSpan: k == 0 and deep > 1 ? deep : none, gridSpan: k == 0 and cell.span > 1 ? cell.span : none, hMerge: k > 0 ? 1 : none, vMerge: cell.down == 0 ? 1 : none})
+                    if k == 0 and cell.down != 0 {
+                        w.open("a:txBody", {})
+                        w.one("a:bodyPr", {})
+                        w.one("a:lstStyle", {})
+                        words.each_para(cell.blocks, proc(p) { self.paragraph(p) })
+                        w.close()
+                        self.cell(cell)
+                    } else {
+                        w.raw("<a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody>")
+                        if k == 0 { self.cell(cell) } else { w.one("a:tcPr", {}) }
+                    }
+                    w.close()
+                }
+                x += cell.span
+            }
+            w.close()
+        }
+        return w.close()
+    }
+    proc cell(c) {
+        alloc w := self.w
+        alloc pads := has_key(c, "pads") and c.pads != none ? c.pads : [none, none, none, none]
+        proc room(k) { return pads[k] == none ? none : emu(pads[k]) }
+        w.open("a:tcPr", {
+            marL: room(3), marR: room(1), marT: room(0), marB: room(2), vert: has_key(c, "way") ? c.way : none, anchor: c.stand == "center" ? "ctr" : c.stand == "bottom" ? "b" : none
+        })
+        if has_key(c, "lines") { for [side, name] in [["left", "a:lnL"], ["right", "a:lnR"], ["top", "a:lnT"], ["bottom", "a:lnB"], ["down", "a:lnTlToBr"], ["up", "a:lnBlToTr"]] { if has_key(c.lines, side) { self.line(name, c.lines[side]) } } }
+        if has_key(c, "fill") and c.fill != none { self.fill(c.fill) }
+        return w.close()
+    }
+}
+# How many rows a cell covers that begins in row r at column x.
+proc depth(t, r, x) {
+    alloc n := 1
+    loop r + n < length(t.rows) {
+        alloc at := 0
+        alloc goes := false
+        for c in t.rows[r + n].cells {
+            if at == x and c.down == 0 { goes := true }
+            at += c.span
+        }
+        if not goes { break }
+        n += 1
+    }
+    return n
+}

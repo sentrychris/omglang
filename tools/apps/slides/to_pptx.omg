@@ -1,0 +1,990 @@
+;;;omg
+
+# tools/apps/slides/to_pptx.omg: our presentations as files of PowerPoint (.pptx)
+#
+#     alloc b := to_pptx.written(deck)
+#
+# One that came from such a file is that file again, with other parts where something has changed: a slide that
+# nobody touched is the same byte for byte, a shape that nobody touched is the same XML, and of one that was moved only
+# its place is new. So nothing is lost that this program knows nothing of. See `from` in pptx.omg.
+#
+# What is written new is ISO 29500-1 in its transitional form, with every element in the order that the standard asks
+# for.
+
+import "std/str" as str
+import "../../lib/parts.omg" as parts
+import "../../lib/xml.omg" as xml
+import "../writer/model.omg" as words
+import "model.omg" as model
+import "ready.omg" as ready
+import "to_drawing.omg" as to_drawing
+
+alloc OFFICE := "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+alloc STRICT := "http://purl.oclc.org/ooxml/"
+alloc TYPE := "application/vnd.openxmlformats-officedocument.presentationml."
+alloc THEME := "application/vnd.openxmlformats-officedocument.theme+xml"
+alloc MC := "http://schemas.openxmlformats.org/markup-compatibility/2006"
+alloc P14 := "http://schemas.microsoft.com/office/powerpoint/2010/main"
+alloc ENDS := {"image/png": "png", "image/jpeg": "jpeg", "image/jpg": "jpg", "image/gif": "gif", "image/svg+xml": "svg", "image/bmp": "bmp", "image/tiff": "tiff", "image/x-emf": "emf", "image/x-wmf": "wmf"}
+alloc HEAD := "<p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>"
+# What several slides can lead to at the same time; everything else belongs to one of them.
+alloc SHARED := ["image", "media", "video", "audio", "slideLayout", "slideMaster", "notesMaster", "theme", "tableStyles", "font"]
+# Ways to come that PowerPoint has always known.
+alloc MOVES := ["blinds", "checker", "circle", "comb", "cover", "cut", "diamond", "dissolve", "fade", "newsflash", "plus", "pull", "push", "random", "randomBar", "split", "strips", "wedge", "wheel", "wipe", "zoom"]
+
+proc written(deck) { return Writer(deck).all() }
+
+class Writer {
+    proc init(deck) {
+        self.deck := deck
+        alloc own := has_key(deck, "origin") and deck.origin != none and deck.origin.kind == "pptx"
+        self.origin := own ? deck.origin : none
+        self.out := parts.Changes(own ? deck.origin.p : parts.Nothing("pptx"))
+        self.texts := {}                         # parts of the origin that were read again
+        self.media := {}                         # number of a picture -> its part
+        self.names := {}                         # id of a slide, layout or master -> its part
+        self.part := ""                          # what is being written,
+        self.w := none
+        self.d := none                           # with what,
+        self.nums := {}                          # the numbers of its shapes by their ids,
+        self.renamed := {}                       # and by those that they had
+        self.around := {}                        # what prefixes mean in it
+        alloc strict := own and has_key(deck.origin, "main") and str.starts_with(deck.origin.main, STRICT)
+        alloc base := strict ? STRICT : "http://schemas.openxmlformats.org/"
+        self.spaces := strict ? {a: base + "drawingml/main", r: base + "officeDocument/relationships", p: base + "presentationml/main"} :
+            {a: base + "drawingml/2006/main", r: base + "officeDocument/2006/relationships", p: base + "presentationml/2006/main"}
+        self.known := {}                         # and what we call them
+        for k, v in self.spaces { self.known[v] := k }
+        self.known[MC] := "mc"
+        self.known[P14] := "p14"
+        self.rels := strict ? base + "officeDocument/relationships/" : OFFICE + "/"
+    }
+
+    proc all() {
+        alloc deck := self.deck
+        self.main := self.origin == none ? "ppt/presentation.xml" : self.origin.p.main
+        if self.origin == none { self.begin() }
+        self.name_all()
+        for id in deck.order { self.master(deck.masters[id]) }
+        for id, l in deck.layouts { if self.is_used(l) { self.layout(l) } }
+        for s in deck.slides { self.slide(s) }
+        self.presentation()
+        self.show()
+        self.about()
+        if self.origin != none { self.out.sweep() }
+        return self.out.bytes()
+    }
+    proc is_used(l) { return has_key(self.deck.masters, l.master) and l.id in self.deck.masters[l.master].layouts }
+
+    # --- parts and what they lead to ---
+
+    proc relate(part, kind, to, outside := false) {
+        alloc list := self.out.leads(part)
+        alloc type := str.contains(kind, ":") ? kind : self.rels + kind
+        alloc taken := {}
+        for [id, t, there, out] in list {
+            if t == type and there == to and out == outside { return id }
+            taken[id] := true
+        }
+        alloc n := length(list) + 1
+        loop has_key(taken, f"rId{n}") { n += 1 }
+        self.out.relations(part, [*list, [f"rId{n}", type, to, outside]])
+        return f"rId{n}"
+    }
+    proc leads_to(part, kind) {
+        for [id, type, to, outside] in self.out.leads(part) { if str.ends_with(type, "/" + kind) and not outside { return [id, to] } }
+        return none
+    }
+    proc without(part, kind) { return self.out.relations(part, [l for l in self.out.leads(part) if not str.ends_with(l[1], "/" + kind)]) }
+    # Everything of one of its own parts gets its old name again; of two that come from the same one the first does.
+    proc name_all() {
+        alloc taken := {}
+        proc give(thing, begin) {
+            alloc from := self.from_of(thing)
+            if from != none and not has_key(taken, from.part) {
+                taken[from.part] := true
+                self.names[f"{thing.id}"] := from.part
+                return none
+            }
+            alloc name := self.out.free(begin, "xml")
+            # so that nobody else gets it
+            self.out.put(name, to_bytes([]), "")
+            self.names[f"{thing.id}"] := name
+            return none
+        }
+        for untouched in [true, false] {
+            for list in [[[m, "ppt/slideMasters/slideMaster"] for _, m in self.deck.masters], [[l, "ppt/slideLayouts/slideLayout"] for _, l in self.deck.layouts if self.is_used(l)], [[s, "ppt/slides/slide"] for s in self.deck.slides]] {
+                for [thing, begin] in list {
+                    if has_key(self.names, f"{thing.id}") { continue }
+                    alloc from := self.from_of(thing)
+                    if not untouched or from != none and from.v == thing.v { give(thing, begin) }
+                }
+            }
+        }
+        return none
+    }
+    # Where a thing comes from, when that is what we write into.
+    proc from_of(thing) { return self.origin != none and has_key(thing, "from") and thing.from != none and has_key(thing.from, "at") and self.origin.p.has(thing.from.part) and (not has_key(thing.from, "of") or thing.from.of == self.origin.p.main) ? thing.from : none }
+    proc bytes_of(part) {
+        if not has_key(self.texts, part) { self.texts[part] := xml.in_utf8(self.origin.p.read(part)) }
+        return self.texts[part]
+    }
+
+    # --- what is taken over ---
+
+    # A piece as it was, fit for where it goes now, or none. own: the number of the shape that is named in it first.
+    proc piece(from, name, own := 0) {
+        if from == none or not has_key(from.at, name) or from.at[name] < 0 { return none }
+        alloc b := self.bytes_of(from.part)
+        alloc at := from.at[name]
+        alloc raw := b[at:xml.end_of(b, at)]
+        alloc other := from.part != self.part
+        alloc moved := false
+        for old, new in self.renamed { if old != f"{new}" { moved := true } }
+        if own > 0 and has_key(from.was, "num") and own != from.was.num { moved := true }
+        if other or moved { raw := self.fitted(raw, from, other, own) }
+        return self.explained(raw, from.spaces)
+    }
+    # The prefixes that mean something else around it now are explained by itself.
+    proc explained(raw, spaces) {
+        alloc says := bytes_to_string(raw)
+        alloc end := 1
+        loop not (raw[end] in [32, 9, 10, 13, 47, 62]) { end += 1 }
+        alloc r := xml.Reader(raw, {})
+        r.step()
+        alloc own := {}
+        for i in 0..r.many { own[bytes_to_string(raw[r.said[i * 4]:r.said[i * 4 + 1]])] := true }
+        alloc more := ""
+        for prefix, address in spaces {
+            if prefix == "xml" or has_key(self.around, prefix) and self.around[prefix] == address { continue }
+            alloc name := prefix == "" ? "xmlns" : "xmlns:" + prefix
+            if has_key(own, name) or prefix != "" and not str.contains(says, prefix + ":") and not str.contains(says, "\"" + prefix) { continue }
+            more := more + f" {name}=\"{xml.safe_value(address)}\""
+        }
+        return more == "" ? raw : raw[:end] + string_bytes(more) + raw[end:]
+    }
+    # The same with other numbers of shapes and, from another part, other names for what it leads to.
+    proc fitted(raw, from, other, own) {
+        alloc links := self.origin.p.relations(from.part)
+        alloc r := xml.Reader(raw, self.known)
+        r.prefixes := {**from.spaces}
+        alloc out := []
+        alloc at := 0
+        proc instead(i, s) {
+            append(out, raw[at:r.said[i * 4 + 2]])
+            append(out, string_bytes(xml.safe_value(s)))
+            at := r.said[i * 4 + 3]
+            return none
+        }
+        # every way that something is said in, not only the one that we understand
+        loop r.step() != xml.DONE {
+            if r.kind != xml.START { continue }
+            for i in 0..r.many {
+                alloc name := r.named(r.said[i * 4], r.said[i * 4 + 1], 1)
+                alloc v := r.value(i)
+                if other and str.starts_with(name, "r:") and has_key(links, v) { instead(i, self.carried(links[v], from.part)) } elif name == "id" and r.name in ["p:cNvPr", "a:stCxn", "a:endCxn"] or name in ["spid", "shapeId"] {
+                    if own > 0 and r.name == "p:cNvPr" {
+                        instead(i, f"{own}")
+                        own := 0
+                    } elif has_key(self.renamed, v) { instead(i, f"{self.renamed[v]}") }
+                }
+            }
+        }
+        append(out, raw[at:])
+        alloc all := to_bytes([])
+        for b in out { all := all + b }
+        return all
+    }
+    # The part leads to this as well now.
+    proc carried(l, part) {
+        if l.outside { return self.relate(self.part, l.type, l.to, true) }
+        if l.kind == "slide" { return self.relate(self.part, l.type, self.is_there(l.to) ? l.to : self.part) }
+        if l.kind in SHARED or not self.origin.p.has(l.to) { return self.relate(self.part, l.type, l.to) }
+        alloc to := self.copied(l.to, 0)
+        if l.kind == "diagramData" { self.with_drawing(part, l.to, to) }
+        return self.relate(self.part, l.type, to)
+    }
+    # The data of a diagram knows its drawing by the name that the slide has for it.
+    proc with_drawing(part, from, to) {
+        alloc b := self.bytes_of(self.origin.p.real(from))
+        alloc r := xml.Reader(b, {})
+        alloc links := self.origin.p.relations(part)
+        loop r.step() != xml.DONE {
+            if r.kind != xml.START { continue }
+            for i in 0..r.many {
+                if bytes_to_string(b[r.said[i * 4]:r.said[i * 4 + 1]]) != "relId" or not has_key(links, r.value(i)) { continue }
+                alloc l := links[r.value(i)]
+                if l.outside or not self.origin.p.has(l.to) { continue }
+                alloc id := self.relate(self.part, l.type, self.copied(l.to, 0))
+                self.out.put(to, edited(b, [[r.said[i * 4 + 2], r.said[i * 4 + 3], string_bytes(id)]]), self.origin.p.type_of(from))
+                return none
+            }
+        }
+        return none
+    }
+    proc is_there(part) {
+        for s in self.deck.slides { if self.names[f"{s.id}"] == part { return true } }
+        return false
+    }
+    # A part of its own with the same in it, and all that belongs to it.
+    proc copied(name, deep) {
+        name := self.origin.p.real(name)
+        alloc dot := str.last_index_of(name, ".")
+        alloc begin := name[:dot]
+        loop length(begin) > 0 and begin[-1:] >= "0" and begin[-1:] <= "9" { begin := begin[:-1] }
+        alloc to := self.out.free(begin, name[dot + 1:])
+        self.out.put(to, self.origin.p.read(name), self.origin.p.type_of(name))
+        alloc list := []
+        for id, l in self.origin.p.relations(name) { append(list, [id, l.type, l.outside or l.kind in SHARED or deep > 4 or not self.origin.p.has(l.to) ? l.to : self.copied(l.to, deep + 1), l.outside]) }
+        if length(list) > 0 { self.out.relations(to, list) }
+        return to
+    }
+
+    # --- pictures and links ---
+
+    # [id of the picture, id of the drawing that it is made from, or none]
+    proc picture(pic) {
+        if pic.type == "image/svg+xml" or not has_key(ENDS, pic.type) {
+            # PowerPoint shows an ordinary picture, and those that can draw it do that
+            alloc plain := has_key(pic, "other") and pic.other != none ? pic.other : ready.as_png(pic)
+            if plain == none { return [self.stored(pic), none] }
+            return [self.stored(plain), pic.type == "image/svg+xml" ? self.stored(pic) : none]
+        }
+        return [self.stored(pic), none]
+    }
+    proc stored(pic) {
+        alloc key := f"{pic.v}"
+        if not has_key(self.media, key) {
+            if has_key(pic, "part") and self.origin != none and self.origin.p.has(pic.part) and self.origin.p.main == pic.of { self.media[key] := pic.part } else {
+                alloc end := has_key(ENDS, pic.type) ? ENDS[pic.type] : "bin"
+                self.media[key] := self.out.free("ppt/media/image", end)
+                self.out.put(self.media[key], pic.bytes, "")
+            }
+        }
+        return self.relate(self.part, "image", self.media[key])
+    }
+    # [id, action], or none when it leads nowhere.
+    proc link(to) {
+        if str.starts_with(to, "#slide ") {
+            for s in self.deck.slides { if f"#slide {s.id}" == to { return [self.relate(self.part, "slide", self.names[f"{s.id}"]), "ppaction://hlinksldjump"] } }
+            return none
+        }
+        alloc jump := {"#next": "nextslide", "#previous": "previousslide", "#first": "firstslide", "#last": "lastslide", "#end": "endshow"}
+        if has_key(jump, to) { return ["", "ppaction://hlinkshowjump?jump=" + jump[to]] }
+        return to == "" or to[0] == "#" ? none : [self.relate(self.part, "hyperlink", to, true), none]
+    }
+
+    # --- slides, layouts and masters ---
+
+    # A part begins: `name` its root element, with what its origin says at the root.
+    proc open(part, name, from, notes) {
+        self.part := part
+        self.w := xml.Writer(none)
+        self.d := to_drawing.Pen(self.w, self)
+        self.around := {**self.spaces}
+        alloc out := {f"xmlns:{k}": v for k, v in self.spaces}
+        if from != none {
+            alloc r := xml.Reader(self.bytes_of(from.part), self.known)
+            loop r.next() != xml.START { }
+            for prefix, address in r.prefixes {
+                if prefix in ["", "xml"] or has_key(self.around, prefix) { continue }
+                self.around[prefix] := address
+                out["xmlns:" + prefix] := address
+            }
+            # some prefixes that need not be known
+            if r.has("mc:Ignorable") {
+                alloc list := [p for p in str.split(r.get("mc:Ignorable", ""), " ") if p != "" and has_key(self.around, p) and self.around[p] == r.prefixes[p]]
+                alloc mc := [p for p, address in self.around if address == MC]
+                if length(list) > 0 and length(mc) > 0 { out[mc[0] + ":Ignorable"] := str.join(list, " ") }
+            }
+            for k, v in r.notes() { if not str.contains(k, ":") { out[k] := v } }
+        }
+        for k, v in notes { out[k] := v }
+        self.w.open(name, out)
+        return none
+    }
+    # The part is written when it says something else than before.
+    proc finish(type) {
+        alloc b := self.w.bytes()
+        self.out.put(self.part, b, type)
+        # what it does not lead to any more
+        alloc says := bytes_to_string(b)
+        alloc list := [l for l in self.out.leads(self.part) if str.contains(says, f"\"{l[0]}\"") or not (l[1][str.last_index_of(l[1], "/") + 1:] in LOOSE)]
+        # what a diagram looks like is only known by its data
+        alloc diagrams := [l for l in list if str.ends_with(l[1], "/diagramData")]
+        self.out.relations(self.part, length(diagrams) > 0 ? list : [l for l in list if not str.ends_with(l[1], "/diagramDrawing")])
+        return none
+    }
+    # Slides that come from the same part share nothing that belongs to one of them.
+    proc begin_leads(thing, from) {
+        if from == none or self.names[f"{thing.id}"] == from.part { return none }
+        self.out.relations(self.part, [])
+        return none
+    }
+    proc raw_or(from, name, same, fn) {
+        alloc raw := same ? self.piece(from, name) : none
+        if raw != none { self.w.raw(raw) } else { fn() }
+        return none
+    }
+    proc said_at_first(from, key, thing) { return from != none and from.was != none and has_key(from.was, key) and from.was[key] == thing[key] }
+
+    # What they all have: <p:cSld>.
+    proc common(thing, from) {
+        alloc w := self.w
+        self.thing := thing
+        self.number(thing)
+        w.open("p:cSld", {name: thing.name == "" ? none : thing.name})
+        self.raw_or(from, "in p:bg", self.said_at_first(from, "back", thing), proc() {
+            alloc b := thing.back
+            if b == none { return none }
+            w.open("p:bg", {})
+            if b.kind == "theme" {
+                w.open("p:bgRef", {idx: b.n})
+                if b.tint != none { self.d.tint(b.tint) }
+                w.close()
+            } else {
+                w.open("p:bgPr", {})
+                self.d.fill(b)
+                w.one("a:effectLst", {})
+                w.close()
+            }
+            return w.close()
+        })
+        w.open("p:spTree", {})
+        alloc first := self.piece(from, "p:nvGrpSpPr", 1)
+        alloc second := self.piece(from, "p:grpSpPr")
+        if first != none and second != none {
+            w.raw(first)
+            w.raw(second)
+        } else { w.raw(HEAD) }
+        for s in thing.shapes { self.shape(s) }
+        w.close()
+        for name in ["p:custDataLst", "p:controls", "p:extLst"] {
+            alloc raw := self.piece(from, "in " + name)
+            if raw != none { w.raw(raw) }
+        }
+        return w.close()
+    }
+    # Every shape has a number of its own on its slide, the one that it had if it can.
+    proc number(thing) {
+        self.nums := {}
+        self.renamed := {}
+        alloc taken := {"0": true, "1": true}
+        alloc most := 1
+        model.each(thing.shapes, proc(s) {
+            if s.num > 1 and not has_key(taken, f"{s.num}") {
+                taken[f"{s.num}"] := true
+                self.nums[f"{s.id}"] := s.num
+                if s.num > most { most := s.num }
+            }
+        })
+        model.each(thing.shapes, proc(s) {
+            if not has_key(self.nums, f"{s.id}") {
+                most += 1
+                self.nums[f"{s.id}"] := most
+            }
+            alloc from := self.from_of(s)
+            if from != none and from.was != none { self.renamed[f"{from.was.num}"] := self.nums[f"{s.id}"] }
+        })
+        return none
+    }
+    proc map(from, thing) {
+        alloc w := self.w
+        self.raw_or(from, "p:clrMapOvr", self.said_at_first(from, "map", thing), proc() {
+            w.open("p:clrMapOvr", {})
+            if thing.map == none { w.one("a:masterClrMapping", {}) } else { w.one("a:overrideClrMapping", thing.map) }
+            return w.close()
+        })
+        return none
+    }
+    proc rest(from) {
+        alloc raw := self.piece(from, "p:extLst")
+        if raw != none { self.w.raw(raw) }
+        return none
+    }
+
+    proc slide(s) {
+        alloc from := self.from_of(s)
+        alloc part := self.names[f"{s.id}"]
+        alloc own := from != none and from.part == part
+        alloc layout := self.names[f"{s.layout}"]
+        self.part := part
+        if own and from.v == s.v {
+            alloc now := self.leads_to(part, "slideLayout")
+            # links to slides that are gone lead here now: they have to lead somewhere
+            alloc list := self.out.leads(part)
+            alloc lost := false
+            for l in list { if str.ends_with(l[1], "/slide") and not l[3] and not self.is_there(self.origin.p.real(l[2]) ?? l[2]) { lost := true } }
+            if lost { self.out.relations(part, [str.ends_with(l[1], "/slide") and not l[3] and not self.is_there(self.origin.p.real(l[2]) ?? l[2]) ? [l[0], l[1], part, false] : l for l in list]) }
+            if now != none and (self.origin.p.real(now[1]) ?? now[1]) == layout { return none }
+        }
+        if not own { self.out.relations(part, []) }
+        if self.leads_to(part, "slideLayout") == none or (self.leads_to(part, "slideLayout")[1]) != layout {
+            self.without(part, "slideLayout")
+            self.relate(part, "slideLayout", layout)
+        }
+        self.open(part, "p:sld", from, {showMasterSp: s.with_master ? none : 0, show: s.hidden ? 0 : none})
+        self.common(s, from)
+        self.map(from, s)
+        self.raw_or(from, "p:transition", self.said_at_first(from, "move", s), proc() { return self.move(s.move) })
+        if s.steps != none { self.steps(s, from) }
+        self.rest(from)
+        self.finish(TYPE + "slide+xml")
+        self.notes(s, from, own)
+        return none
+    }
+    proc move(m) {
+        if m == none { return none }
+        alloc w := self.w
+        alloc kind := m.kind in MOVES ? m.kind : m.kind == "none" ? "" : "fade"
+        alloc notes := {spd: m.ms >= 1200 ? "slow" : m.ms >= 750 ? "med" : none, advClick: m.click ? none : 0, advTm: m.after}
+        proc one(more) {
+            w.open("p:transition", {**notes, **more})
+            if kind != "" { w.one("p:" + kind, kind in ["blinds", "checker", "comb", "randomBar"] ? {dir: m.way in ["horz", "vert"] ? m.way : none} : kind == "split" ? {orient: m.way in ["horz", "vert"] ? m.way : none} : kind in ["fade", "cut"] ? {thruBlk: m.way == "black" ? 1 : none} : kind == "zoom" ? {dir: m.way in ["in", "out"] ? m.way : none} : m.way != "" and kind in ["cover", "pull", "push", "strips", "wipe"] ? {dir: m.way} : {}) }
+            return w.close()
+        }
+        w.open("mc:AlternateContent", {"xmlns:mc": MC})
+        w.open("mc:Choice", {"xmlns:p14": P14, Requires: "p14"})
+        one({"p14:dur": m.ms})
+        w.close()
+        w.open("mc:Fallback", {})
+        one({})
+        w.close()
+        return w.close()
+    }
+    # What moves on a slide stays, as long as all that moves is there.
+    proc steps(s, from) {
+        alloc raw := self.piece(from, "p:timing")
+        if raw == none { return none }
+        alloc r := xml.Reader(raw, {})
+        alloc there := {}
+        for _, n in self.nums { there[f"{n}"] := true }
+        alloc whole := true
+        loop r.step() != xml.DONE { if r.kind == xml.START and r.has("spid") and not has_key(there, r.get("spid", "")) { whole := false } }
+        if whole { self.w.raw(raw) }
+        return none
+    }
+
+    proc layout(l) {
+        alloc from := self.from_of(l)
+        alloc part := self.names[f"{l.id}"]
+        alloc own := from != none and from.part == part
+        alloc master := self.names[f"{l.master}"]
+        alloc now := own ? self.leads_to(part, "slideMaster") : none
+        if own and from.v == l.v and now != none and now[1] == master { return none }
+        if not own { self.out.relations(part, []) }
+        if now == none or now[1] != master {
+            self.without(part, "slideMaster")
+            self.relate(part, "slideMaster", master)
+        }
+        self.open(part, "p:sldLayout", from, {type: l.kind in KINDS ? l.kind : none, preserve: 1, showMasterSp: l.with_master ? none : 0})
+        self.common(l, from)
+        self.map(from, l)
+        for name in ["p:transition", "p:timing", "p:hf"] {
+            alloc raw := self.piece(from, name)
+            if raw != none { self.w.raw(raw) }
+        }
+        self.rest(from)
+        return self.finish(TYPE + "slideLayout+xml")
+    }
+    proc master(m) {
+        alloc from := self.from_of(m)
+        alloc part := self.names[f"{m.id}"]
+        alloc own := from != none and from.part == part
+        alloc w := none
+        if own and from.v == m.v and from.layouts == m.layouts { return none }
+        if not own { self.out.relations(part, []) }
+        self.open(part, "p:sldMaster", from, {})
+        w := self.w
+        self.common(m, from)
+        self.raw_or(from, "p:clrMap", self.said_at_first(from, "map", m), proc() { return w.one("p:clrMap", m.map) })
+        alloc known := self.layout_ids()
+        w.open("p:sldLayoutIdLst", {})
+        alloc wanted := {}
+        for id in m.layouts {
+            alloc name := self.names[f"{id}"]
+            wanted[name] := true
+            alloc rel := self.relate(part, "slideLayout", name)
+            if not has_key(known, name) { known[name] := self.next_id() }
+            w.one("p:sldLayoutId", {id: known[name], "r:id": rel})
+        }
+        w.close()
+        for name in ["p:transition", "p:timing", "p:hf"] {
+            alloc raw := self.piece(from, name)
+            if raw != none { w.raw(raw) } elif name == "p:hf" and has_key(m, "shows") { w.one("p:hf", {k: v ? none : 0 for k, v in m.shows}) }
+        }
+        self.raw_or(from, "p:txStyles", self.said_at_first(from, "styles", m), proc() {
+            w.open("p:txStyles", {})
+            for [key, name] in [["title", "p:titleStyle"], ["body", "p:bodyStyle"], ["other", "p:otherStyle"]] { self.d.levels(name, m.styles[key]) }
+            return w.close()
+        })
+        self.rest(from)
+        self.finish(TYPE + "slideMaster+xml")
+        self.out.relations(part, [l for l in self.out.leads(part) if not str.ends_with(l[1], "/slideLayout") or has_key(wanted, l[2])])
+        if own and from.was.theme.id == m.theme.id { return none }
+        alloc theme := own and has_key(from, "theme") and from.theme != none ? from.theme : none
+        if theme == none {
+            theme := self.out.free("ppt/theme/theme", "xml")
+            self.relate(part, "theme", theme)
+        }
+        self.part := theme
+        self.out.put(theme, self.themed(m.theme, own ? from : none), THEME)
+        return none
+    }
+    # A theme with other colours and fonts is the same in everything else.
+    proc themed(t, from) {
+        if from == none or from.theme == none { return ready.theme(t, self) }
+        alloc was := from.was.theme
+        if [t.fills, t.lines, t.shades, t.backs] != [was.fills, was.lines, was.shades, was.backs] { return ready.theme(t, self) }
+        alloc b := self.bytes_of(from.theme)
+        alloc r := xml.Reader(b, self.known)
+        alloc edits := []
+        loop r.step() != xml.DONE { if r.kind == xml.START and r.name in ["a:clrScheme", "a:fontScheme"] {
+            alloc w := piece_writer()
+            if r.name == "a:clrScheme" and t.colors != was.colors { ready.colors(w, t) } elif r.name == "a:fontScheme" and t.fonts != was.fonts { ready.fonts(w, t) } else { continue }
+            append(edits, [r.begins(), xml.end_of(b, r.begins()), self.explained(w.bytes(), self.spaces)])
+        } }
+        return length(edits) == 0 ? b : edited(b, edits)
+    }
+    # The numbers that layouts have, in all masters; those of new ones come after them.
+    proc layout_ids() {
+        if has_key(self, "ids") { return self.ids }
+        self.ids := {}
+        self.last := 2147483647
+        if self.origin == none { return self.ids }
+        proc look(part) {
+            alloc links := self.origin.p.relations(part)
+            alloc r := xml.Reader(self.bytes_of(part), self.known)
+            loop r.next() != xml.DONE {
+                if r.kind == xml.START and r.name in ["p:sldLayoutId", "p:sldMasterId"] {
+                    alloc n := r.int("id", 0)
+                    if n > self.last { self.last := n }
+                    if r.name == "p:sldLayoutId" and has_key(links, r.get("r:id", "")) { self.ids[self.origin.p.real(links[r.get("r:id", "")].to) ?? ""] := n }
+                }
+            }
+            return none
+        }
+        look(self.main)
+        for id in self.origin.was.masters { if has_key(self.deck.masters, id) and self.from_of(self.deck.masters[id]) != none { look(self.deck.masters[id].from.part) } }
+        return self.ids
+    }
+    proc next_id() {
+        self.layout_ids()
+        self.last += 1
+        return self.last
+    }
+
+    # --- notes ---
+
+    proc notes(s, from, own) {
+        alloc same := self.said_at_first(from, "notes", s)
+        if own and same or not own and length(s.notes) == 0 { return none }
+        alloc part := self.part
+        if own and has_key(from, "notes") and has_key(from, "notes_at") and from.notes_at != none {
+            alloc b := self.bytes_of(from.notes)
+            alloc w := self.text_alone(from.notes, s.notes)
+            self.out.put(from.notes, b[:from.notes_at] + w + b[xml.end_of(b, from.notes_at):], self.origin.p.type_of(from.notes))
+            return none
+        }
+        if length(s.notes) == 0 { return none }
+        self.without(part, "notesSlide")
+        alloc name := self.out.free("ppt/notesSlides/notesSlide", "xml")
+        self.relate(name, "notesMaster", self.notes_master())
+        self.relate(name, "slide", part)
+        self.relate(part, "notesSlide", name)
+        self.open(name, "p:notes", none, {})
+        alloc w := self.w
+        w.open("p:cSld", {})
+        w.open("p:spTree", {})
+        w.raw(HEAD)
+        w.raw("<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Slide Image Placeholder 1\"/><p:cNvSpPr><a:spLocks noGrp=\"1\" noRot=\"1\" noChangeAspect=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"sldImg\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp>")
+        w.raw("<p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Notes Placeholder 2\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/>")
+        self.d.text("p:txBody", {box: {}, levels: none, blocks: s.notes})
+        w.raw("</p:sp>")
+        w.close()
+        w.close()
+        w.raw("<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>")
+        self.finish(TYPE + "notesSlide+xml")
+        self.part := part
+        return none
+    }
+    # A <p:txBody> for a part of which nothing else changes.
+    proc text_alone(part, blocks) {
+        alloc back := [self.part, self.w, self.d, self.around]
+        self.part := part
+        self.w := xml.Writer(none)
+        self.w.parts := []
+        self.d := to_drawing.Pen(self.w, self)
+        self.w.open("p:txBody", {f"xmlns:{k}": v for k, v in self.spaces})
+        self.w.one("a:bodyPr", {})
+        self.w.one("a:lstStyle", {})
+        words.each_para(blocks, proc(p) { self.d.paragraph(p) })
+        alloc out := self.w.bytes()
+        self.part := back[0]
+        self.w := back[1]
+        self.d := back[2]
+        self.around := back[3]
+        return out
+    }
+    proc notes_master() {
+        alloc one := self.leads_to(self.main, "notesMaster")
+        if one != none { return one[1] }
+        alloc name := self.out.free("ppt/notesMasters/notesMaster", "xml")
+        alloc theme := self.out.free("ppt/theme/theme", "xml")
+        self.out.put(theme, ready.theme(model.theme(), self), THEME)
+        self.relate(name, "theme", theme)
+        self.out.put(name, ready.notes_master(self.deck, self.spaces), TYPE + "notesMaster+xml")
+        self.relate(self.main, "notesMaster", name)
+        return name
+    }
+
+    # --- shapes ---
+
+    proc shape(s) {
+        alloc from := self.from_of(s)
+        if from != none and from.v == s.v and same_place(from.was.place, s.place) {
+            alloc raw := self.piece(from, "", self.nums[f"{s.id}"])
+            if raw != none { return self.w.raw(raw) }
+        }
+        match s.kind {
+            case "group" { return self.group(s, from) }
+            case "picture" { return self.pictured(s, from, s.picture) }
+            case "table" { return self.framed(s, from) }
+            case "line" { return self.joined(s, from) }
+            case "other" {
+                if from != none and has_key(from.at, "graphic") { return self.framed(s, from) }
+                alloc pic := has_key(s, "picture") and s.picture != none ? s.picture : ready.drawn(self.deck, self.thing, s)
+                return pic == none ? none : self.pictured(s, from, pic)
+            }
+            else { }
+        }
+        alloc w := self.w
+        w.open("p:sp", {useBgFill: has_key(s, "sees_back") ? 1 : none})
+        self.called("p:nvSpPr", "p:cNvSpPr", s, from, {txBox: has_key(s, "box") ? 1 : none})
+        self.look("p:spPr", s, from)
+        self.style(s, from)
+        if s.text != none {
+            alloc raw := from != none and from.was.text == s.text ? self.piece(from, "text") : none
+            if raw != none { w.raw(raw) } else { self.d.text("p:txBody", s.text) }
+        }
+        return self.ended(from)
+    }
+    proc ended(from) {
+        alloc raw := self.piece(from, "more")
+        if raw != none { self.w.raw(raw) }
+        return self.w.close()
+    }
+    # What a shape is called, what it leads to, and which placeholder it is.
+    proc called(name, second, s, from, notes) {
+        alloc w := self.w
+        alloc was := from == none ? none : from.was
+        w.open(name, {})
+        alloc raw := was != none and was.name == s.name and was.says == s.says and was.link == s.link and was.hidden == s.hidden ? self.piece(from, "nv", self.nums[f"{s.id}"]) : none
+        if raw != none { w.raw(raw) } else {
+            w.open("p:cNvPr", {id: self.nums[f"{s.id}"], name: s.name == "" ? f"{NAMES[s.kind]} {self.nums[f"{s.id}"]}" : s.name, descr: s.says == "" ? none : s.says, hidden: s.hidden ? 1 : none})
+            alloc to := s.link == none or s.link == "" ? none : self.link(s.link)
+            if to != none { w.one("a:hlinkClick", {"r:id": to[0], action: to[1]}) }
+            w.close()
+        }
+        raw := s.kind == "line" ? none : self.piece(from, "locks")
+        if raw != none { w.raw(raw) } else {
+            w.open(second, notes)
+            if s.kind == "line" and has_key(s, "ends") { for k, tag in ["a:stCxn", "a:endCxn"] {
+                alloc e := s.ends[k]
+                if e != none and has_key(self.nums, f"{e.id}") { w.one(tag, {id: self.nums[f"{e.id}"], idx: e.site}) }
+            } }
+            if s.ph != none { w.one(second == "p:cNvPicPr" ? "a:picLocks" : second == "p:cNvGraphicFramePr" ? "a:graphicFrameLocks" : "a:spLocks", {noGrp: 1}) }
+            w.close()
+        }
+        raw := was != none and was.ph == s.ph ? self.piece(from, "own") : none
+        if raw != none { w.raw(raw) } else {
+            w.open("p:nvPr", {})
+            if s.ph != none { w.one("p:ph", {type: s.ph.type == "obj" ? none : s.ph.type, orient: has_key(s.ph, "upright") ? "vert" : none, sz: s.ph.size == "full" ? none : s.ph.size, idx: s.ph.idx == 0 ? none : s.ph.idx}) }
+            w.close()
+        }
+        return w.close()
+    }
+    proc look(name, s, from) {
+        alloc w := self.w
+        alloc was := from == none ? none : from.was
+        if was != none and same_place(was.place, s.place) and was.geo == s.geo and was.fill == s.fill and was.line == s.line and was.shadow == s.shadow {
+            alloc raw := self.piece(from, "look")
+            if raw != none { return w.raw(raw) }
+        }
+        return self.d.look(name, s, was != none and was.shadow == s.shadow ? self.effects(from) : none)
+    }
+    # Shadows and all that we only keep, as it was, or none.
+    proc effects(from) {
+        alloc out := none
+        for name in ["a:effectLst", "a:effectDag", "a:scene3d", "a:sp3d"] {
+            alloc raw := self.piece(from, name)
+            if raw != none { out := out == none ? raw : out + raw }
+        }
+        return out
+    }
+    proc style(s, from) {
+        if s.style == none { return none }
+        self.raw_or(from, "style", self.said_at_first(from, "style", s), proc() { return self.d.style("p:style", s.style) })
+        return none
+    }
+    proc joined(s, from) {
+        self.w.open("p:cxnSp", {})
+        self.called("p:nvCxnSpPr", "p:cNvCxnSpPr", s, from, {})
+        self.look("p:spPr", s, from)
+        self.style(s, from)
+        return self.ended(from)
+    }
+    proc pictured(s, from, pic) {
+        alloc w := self.w
+        alloc was := from == none ? none : from.was
+        w.open("p:pic", {})
+        self.called("p:nvPicPr", "p:cNvPicPr", s, from, {})
+        alloc crop := has_key(s, "crop") ? s.crop : none
+        alloc raw := was != none and has_key(was, "picture") and was.picture == pic and (has_key(was, "crop") ? was.crop : none) == crop and (has_key(was, "more") ? was.more : none) == (has_key(s, "more") ? s.more : none) ? self.piece(from, "picture") : none
+        if raw != none { w.raw(raw) } else { self.d.blip("p:blipFill", {pic: pic, crop: crop, stretch: none, alpha: has_key(s, "alpha") ? s.alpha : 1.0, more: has_key(s, "more") ? s.more : []}) }
+        self.look("p:spPr", s.geo == none and s.ph == none ? {**s, geo: {preset: "rect", numbers: {}}} : s, from)
+        self.style(s, from)
+        return self.ended(from)
+    }
+    proc group(s, from) {
+        alloc w := self.w
+        w.open("p:grpSp", {})
+        self.called("p:nvGrpSpPr", "p:cNvGrpSpPr", s, from, {})
+        w.open("p:grpSpPr", {})
+        # places in it count in a way of its own
+        alloc inner := has_key(s, "inner") ? s.inner : [s.place.x, s.place.y, s.place.w, s.place.h]
+        self.d.place("a:xfrm", s.place, inner)
+        if s.fill != none { self.d.fill(s.fill) }
+        alloc more := from != none and from.was.shadow == s.shadow ? self.effects(from) : none
+        if more != none { w.raw(more) } elif s.shadow != none { self.d.shadow(s.shadow) }
+        w.close()
+        alloc kx := s.place.w > 0 and inner[2] > 0 ? inner[2] / s.place.w : 1.0
+        alloc ky := s.place.h > 0 and inner[3] > 0 ? inner[3] / s.place.h : 1.0
+        for k in s.kids { self.shape(has_key(s, "inner") ? model.moved(k, s.place.x, s.place.y, kx, ky, inner[0], inner[1], true) : k) }
+        return self.ended(from)
+    }
+    proc framed(s, from) {
+        alloc w := self.w
+        alloc was := from == none ? none : from.was
+        w.open("p:graphicFrame", {})
+        self.called("p:nvGraphicFramePr", "p:cNvGraphicFramePr", s, from, {})
+        self.d.place("p:xfrm", s.place ?? model.whole(self.deck, self.deck.slides[0], s).place, none)
+        alloc raw := s.kind != "table" or was != none and was.table == s.table and was.table_look == s.table_look ? self.piece(from, "graphic") : none
+        if raw != none { w.raw(raw) } else {
+            w.open("a:graphic", {})
+            w.open("a:graphicData", {uri: "http://schemas.openxmlformats.org/drawingml/2006/table"})
+            self.d.table(s.table, s.table_look)
+            w.close()
+            w.close()
+        }
+        return self.ended(from)
+    }
+
+    # --- the presentation ---
+
+    # What every new one has.
+    proc begin() {
+        self.relate("", "officeDocument", self.main)
+        self.out.put("ppt/tableStyles.xml", string_bytes(xml.HEAD + f"<a:tblStyleLst xmlns:a=\"{self.spaces.a}\" def=\"" + "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}\"/>"), TYPE + "tableStyles+xml")
+        self.out.put("ppt/viewProps.xml", string_bytes(xml.HEAD + f"<p:viewPr xmlns:a=\"{self.spaces.a}\" xmlns:p=\"{self.spaces.p}\"/>"), TYPE + "viewProps+xml")
+        return none
+    }
+    proc presentation() {
+        alloc deck := self.deck
+        alloc main := self.main
+        # ids of slides: the old ones, and new ones after the last of them
+        alloc ids := {}
+        alloc last := 255
+        if self.origin != none { for part, [n, _] in self.origin.ids {
+            ids[part] := n
+            if n > last { last := n }
+        } }
+        alloc order := [self.names[f"{s.id}"] for s in deck.slides]
+        alloc masters := [self.names[f"{id}"] for id in deck.order]
+        if self.origin != none {
+            alloc was := self.origin.was
+            if was.slides == order and [has_key(deck.masters, id) for id in was.masters] == [true for _ in masters] and was.w == deck.w and was.h == deck.h and was.first == deck.first and (self.leads_to(main, "notesMaster") == none) == (not has_key(self.origin.at, "p:notesMasterIdLst")) { return none }
+        }
+        for part in order { if not has_key(ids, part) {
+            last += 1
+            ids[part] := last
+        } }
+        alloc known := self.layout_ids()
+        proc of_slides() {
+            alloc w := piece_writer()
+            w.open("p:sldIdLst", {})
+            for part in order { w.one("p:sldId", {id: ids[part], "r:id": self.relate(main, "slide", part)}) }
+            return w.bytes()
+        }
+        proc of_masters() {
+            alloc w := piece_writer()
+            w.open("p:sldMasterIdLst", {})
+            for part in masters { w.one("p:sldMasterId", {id: self.next_id(), "r:id": self.relate(main, "slideMaster", part)}) }
+            return w.bytes()
+        }
+        proc of_notes() {
+            alloc one := self.leads_to(main, "notesMaster")
+            if one == none { return to_bytes([]) }
+            alloc w := piece_writer()
+            w.open("p:notesMasterIdLst", {})
+            w.one("p:notesMasterId", {"r:id": one[0]})
+            return w.bytes()
+        }
+        alloc gone := [id for id, l in self.main_leads() if l.kind == "slide" and not ((self.origin.p.real(l.to) ?? l.to) in order)]
+        if self.origin == none {
+            self.relate(main, "tableStyles", "ppt/tableStyles.xml")
+            self.relate(main, "viewProps", "ppt/viewProps.xml")
+            self.part := main
+            self.w := xml.Writer(none)
+            alloc w := self.w
+            w.open("p:presentation", {**{f"xmlns:{k}": v for k, v in self.spaces}, firstSlideNum: deck.first == 1 ? none : deck.first, saveSubsetFonts: 1})
+            w.raw(of_masters())
+            w.raw(of_notes())
+            w.raw(of_slides())
+            w.one("p:sldSz", {cx: to_drawing.emu(deck.w), cy: to_drawing.emu(deck.h)})
+            w.one("p:notesSz", {cx: 6858000, cy: 9144000})
+            self.d := to_drawing.Pen(w, self)
+            alloc any := false
+            for l in deck.text { if length(l.looks) > 1 or length(l.shape) > 1 { any := true } }
+            if any { self.d.levels("p:defaultTextStyle", deck.text) }
+            self.out.put(main, w.bytes(), TYPE + "presentation.main+xml")
+            return none
+        }
+        alloc b := self.bytes_of(main)
+        alloc at := self.origin.at
+        alloc edits := []
+        proc instead(name, bytes, before) {
+            if has_key(at, name) { append(edits, [at[name], xml.end_of(b, at[name]), bytes]) } elif length(bytes) > 0 { for next in before { if has_key(at, next) {
+                append(edits, [at[next], at[next], bytes])
+                break
+            } } }
+            return none
+        }
+        if [has_key(deck.masters, id) for id in self.origin.was.masters] != [true for _ in masters] { instead("p:sldMasterIdLst", of_masters(), ["p:notesMasterIdLst", "p:handoutMasterIdLst", "p:sldIdLst", "p:sldSz", "p:notesSz"]) }
+        if not has_key(at, "p:notesMasterIdLst") { instead("p:notesMasterIdLst", of_notes(), ["p:handoutMasterIdLst", "p:sldIdLst", "p:sldSz", "p:notesSz"]) }
+        instead("p:sldIdLst", of_slides(), ["p:sldSz", "p:notesSz"])
+        if self.origin.was.w != deck.w or self.origin.was.h != deck.h {
+            alloc w := piece_writer()
+            w.one("p:sldSz", {cx: to_drawing.emu(deck.w), cy: to_drawing.emu(deck.h)})
+            instead("p:sldSz", w.bytes(), ["p:notesSz"])
+        }
+        for name in ["p:custShowLst", "p:extLst"] { if has_key(at, name) { append(edits, [at[name], xml.end_of(b, at[name]), self.lists_of_slides(b[at[name]:xml.end_of(b, at[name])], gone, order, ids)]) } }
+        self.out.put(main, edited(b, edits), self.origin.p.type_of(main))
+        self.out.relations(main, [l for l in self.out.leads(main) if not (l[0] in gone) and (not str.ends_with(l[1], "/slideMaster") or (self.origin.p.real(l[2]) ?? l[2]) in masters)])
+        return none
+    }
+    proc main_leads() { return self.origin == none ? {} : self.origin.p.relations(self.main) }
+    # Shows of some slides, and the parts that slides are divided into: without those that are gone, and with new ones
+    # where the one before them is.
+    proc lists_of_slides(raw, gone, order, ids) {
+        alloc r := xml.Reader(raw, self.known)
+        r.prefixes := {**self.main_spaces()}
+        alloc edits := []
+        alloc known := {f"{ids[part]}": true for part in order}
+        alloc was := {}                          # id of a slide -> number of its section
+        alloc sections := []                     # [from, to] of what is in each of them
+        loop r.step() != xml.DONE {
+            if r.kind != xml.START { continue }
+            alloc begin := r.begins()
+            if r.name == "p:sld" and r.get("r:id", "") in gone { append(edits, [begin, xml.end_of(raw, begin), to_bytes([])]) }
+            if r.name == "p14:sldIdLst" { append(sections, [begin, xml.end_of(raw, begin), bytes_to_string(raw[r.open[-1][1]:r.open[-1][2]])]) }
+            if r.name == "p14:sldId" and length(sections) > 0 { was[r.get("id", "")] := length(sections) - 1 }
+        }
+        if length(sections) > 0 {
+            alloc lists := [[] for _ in sections]
+            alloc now := 0
+            for part in order {
+                alloc id := f"{ids[part]}"
+                if has_key(was, id) and was[id] > now { now := was[id] }
+                append(lists[now], id)
+            }
+            for k, [from, to, name] in sections {
+                alloc one := str.replace_all(name, "sldIdLst", "sldId")
+                append(edits, [from, to, string_bytes(f"<{name} xmlns{str.contains(name, ":") ? ":" + name[:str_find(name, ":")] : ""}=\"{P14}\">" + list_join([f"<{one} id=\"{id}\"/>" for id in lists[k]], "") + f"</{name}>")])
+            }
+        }
+        return edited(raw, edits)
+    }
+    proc main_spaces() {
+        alloc r := xml.Reader(self.bytes_of(self.main), {})
+        loop r.next() != xml.START { }
+        return r.prefixes
+    }
+
+    # How it is shown, <p:showPr>.
+    proc show() {
+        alloc now := self.deck.settings
+        alloc again := has_key(now, "again") and now.again
+        alloc by_hand := has_key(now, "by_hand") and now.by_hand
+        if self.origin != none and self.origin.was.settings == now or self.origin == none and not again and not by_hand and false { return none }
+        alloc text := f"<p:showPr xmlns:p=\"{self.spaces.p}\"" + (again ? " loop=\"1\"" : "") + (by_hand ? " useTimings=\"0\"" : "") + "><p:present/></p:showPr>"
+        alloc one := self.leads_to(self.main, "presProps")
+        if one != none and self.origin != none {
+            alloc b := self.bytes_of(self.origin.p.real(one[1]))
+            alloc r := xml.Reader(b, self.known)
+            alloc edits := []
+            loop r.step() != xml.DONE { if r.kind == xml.START and r.name == "p:showPr" { append(edits, [r.begins(), xml.end_of(b, r.begins()), string_bytes(text)]) } }
+            if length(edits) > 0 {
+                self.out.put(one[1], edited(b, edits), self.origin.p.type_of(one[1]))
+                return none
+            }
+        }
+        self.out.put("ppt/presProps.xml", string_bytes(xml.HEAD + f"<p:presentationPr xmlns:p=\"{self.spaces.p}\">{text}</p:presentationPr>"), TYPE + "presProps+xml")
+        self.relate(self.main, "presProps", "ppt/presProps.xml")
+        return none
+    }
+    proc about() {
+        if self.origin != none and self.origin.was.about == self.deck.about { return none }
+        alloc core := self.leads_to("", "core-properties")
+        self.out.put(core == none ? "docProps/core.xml" : core[1], parts.core_of({**parts.ABOUT, **self.deck.about}), "application/vnd.openxmlformats-package.core-properties+xml")
+        if core == none { self.relate("", "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties", "docProps/core.xml") }
+        if self.origin == none {
+            self.out.put("docProps/app.xml", parts.extended_of({**parts.ABOUT, **self.deck.about}), "application/vnd.openxmlformats-officedocument.extended-properties+xml")
+            self.relate("", "extended-properties", "docProps/app.xml")
+        }
+        return none
+    }
+}
+
+alloc NAMES := {shape: "Shape", line: "Connector", picture: "Picture", table: "Table", group: "Group", other: "Object"}
+# Of these a slide needs only the ones that it speaks of.
+alloc LOOSE := ["image", "media", "video", "audio", "hyperlink", "slide", "chart", "chartEx", "oleObject", "package", "diagramData", "diagramLayout", "diagramQuickStyle", "diagramColors", "control", "customXml"]
+alloc KINDS := [
+    "title", "tx", "twoColTx", "tbl", "txAndChart", "chartAndTx", "dgm", "chart", "txAndClipArt", "clipArtAndTx", "titleOnly", "blank", "txAndObj", "objAndTx", "objOnly", "obj", "txAndMedia", "mediaAndTx", "objOverTx", "txOverObj",
+    "txAndTwoObj", "twoObjAndTx", "twoObjOverTx", "fourObj", "vertTx", "clipArtAndVertTx", "vertTitleAndTx", "vertTitleAndTxOverChart", "twoObj", "objAndTwoObj", "twoObjAndObj", "cust", "secHead", "twoTxTwoObj", "objTx", "picTx"
+]
+# Whether two places are the same in the numbers of a file.
+proc same_place(a, b) {
+    if a == b { return true }
+    if a == none or b == none or a.turn != b.turn or a.flip_x != b.flip_x or a.flip_y != b.flip_y { return false }
+    for k in ["x", "y", "w", "h"] { if abs(a[k] - b[k]) > 0.0002 { return false } }
+    return true
+}
+# For a piece: XML without a head.
+proc piece_writer() {
+    alloc w := xml.Writer(none)
+    w.parts := []
+    return w
+}
+# The same bytes with [from, to, instead] put into them.
+proc edited(b, edits) {
+    alloc order := edits[:]
+    # they are few
+    for i in 1..length(order) {
+        alloc k := i
+        loop k > 0 and order[k - 1][0] > order[k][0] {
+            alloc one := order[k]
+            order[k] := order[k - 1]
+            order[k - 1] := one
+            k -= 1
+        }
+    }
+    alloc out := to_bytes([])
+    alloc at := 0
+    for [from, to, instead] in order {
+        if from < at { continue }
+        out := out + b[at:from] + instead
+        at := to
+    }
+    return out + b[at:]
+}
