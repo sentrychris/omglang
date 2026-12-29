@@ -55,7 +55,9 @@ Then:
   same as once;
 - on the VM, as machine code, through C and as JavaScript it prints what
   `reference.omg` says it prints, with the same exit code and the same
-  kind of error at the end.
+  kind of error at the end;
+- when it ends with an error, all of them name the same calls in the
+  traceback, with the same lines and columns.
 
 What the language is about to get is written only if you ask for it with
 `--with`, so that programs for the present toolchain stay what they are:
