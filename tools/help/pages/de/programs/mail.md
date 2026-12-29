@@ -1,4 +1,4 @@
-<!-- Translated from English page c6ba4d26. -->
+<!-- Translated from English page 8109f095. -->
 
 # E-Mail
 
@@ -90,6 +90,29 @@ wieder da, wenn Sie das Programm das nächste Mal öffnen.
 Eine E-Mail, die der Server ablehnt, bleibt unter „Wartet auf den Versand“, mit dem Grund. Öffnen
 Sie sie, um sie zu ändern, und schicken Sie sie noch einmal ab.
 
+## Unterschriebene und verschlüsselte E-Mails
+
+Eine unterschriebene E-Mail zeigt, von wem sie ist und dass niemand sie geändert hat. Eine
+verschlüsselte können nur die Empfänger lesen; jede andere kann jeder lesen, der unterwegs einen
+Server betreibt. Für beides brauchen Sie einen Schlüssel: „Ihre Schlüssel …“ im Menü „Datei“,
+unter Ihrer Adresse, erstellt einen oder holt einen aus einer Datei. Das kann ein Zertifikat Ihrer
+Firma sein (S/MIME) oder ein Schlüssel aus einem anderen Programm (OpenPGP).
+
+- „Unterschreiben“, wenn Sie eine E-Mail schreiben: Ihr Schlüssel geht mit, damit andere
+  verschlüsselt antworten können
+- „Verschlüsseln“: Dafür braucht es einen Schlüssel von allen Empfängern. Er kommt mit einer
+  E-Mail, die sie unterschrieben haben, oder aus einer Datei, mit „Schlüssel von anderen …“ im
+  Menü „Datei“
+- Über einer unterschriebenen E-Mail steht, wer sie unterschrieben hat oder was nicht stimmt.
+  „Einzelheiten …“ sagt mehr
+- Jeder kann einen Schlüssel mit jedem Namen erstellen. Um sicher zu sein, fragen Sie den Besitzer
+  nach der Nummer, zum Beispiel am Telefon, und vergleichen Sie sie: „Die Nummer vergleichen …“
+- „Eine Kopie speichern …“, bei Ihren Schlüsseln: Ohne Ihren Schlüssel kann niemand die für Sie
+  verschlüsselten E-Mails lesen, auch Sie nicht
+
+Wer wem schreibt und wann, können andere trotzdem sehen. „Suchen“ findet nicht, was in
+verschlüsselten E-Mails steht.
+
 ## Was nicht gezeigt wird
 
 - Bilder, die nicht in der E-Mail selbst sind, werden nie geholt: Der Absender sähe sonst, wann
@@ -100,8 +123,8 @@ Sie sie, um sie zu ändern, und schicken Sie sie noch einmal ab.
   anderer sein als der der Seite: Lesen Sie den in der Frage
 - Eine Datei, die ein Programm sein könnte, wird von hier aus nicht geöffnet. Sie können sie
   speichern, wenn Sie wissen, wer sie warum geschickt hat
-- Verschlüsselte E-Mails (PGP, S/MIME) lassen sich nicht lesen, und Signaturen werden nicht
-  geprüft
+- Eine verschlüsselte E-Mail, die unterwegs geändert wurde, wird nicht gezeigt, und auch keine für
+  einen Schlüssel, den Sie nicht haben. Stattdessen steht das da
 
 ## Ist es sicher?
 
