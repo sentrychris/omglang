@@ -227,6 +227,7 @@ the others. A suite for a new program also goes into the list `PROGRAMS` there.
 | `monitor` | the system monitor and the log viewer: a made-up `/proc`, logs that change, a random user, their windows |
 | `pictures` | the picture viewer: scaling, damaged files, its helper process, a random user, its window |
 | `archives` | tar, zip, gzip, bzip2, xz and Zstandard: archives of other programs, trees at random there and back, archives made to do harm, damage at every byte |
+| `pack` | `std/deflate`, `std/zlib`, `std/gzip`, `std/zstd` against zlib, libzstd, the commands `gzip` and `zstd`, and node: both ways, in pieces, damaged data |
 | `calculator` | the calculator: sums and functions against Python, its keys, a random user, sums as arguments |
 | `sheet` | the spreadsheet: formulas against LibreOffice and mpmath, what people do with a book and its undo, files there and back, damaged ones, every entry of its menus, a random user |
 | `keep` | `tools/lib/keep.omg`: a store cut off, damaged, and shared by several programs at once |
