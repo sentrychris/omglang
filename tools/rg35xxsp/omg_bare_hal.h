@@ -61,6 +61,8 @@ static int64_t bare_us(void) {
     return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
 
+#include "omg_bare_mix.h"
+
 /* === Screen =============================================================== */
 
 #define BARE_BUFFERS 3
@@ -455,11 +457,17 @@ static Value omg_builtin_window_draw(Value win, Value pixels, Value w) {
     }
     const Value *in = pixels.v.l->items;
     uint32_t *out = bare.pic[0];
-    int bad = 0;
-    for (int i = 0; i < n; i++) {
-        bad |= in[i].tag != OMG_INT;
-        out[i] = (uint32_t)in[i].v.i & 0xFFFFFFu;
+    int bad = 0, wide = (int)w.v.i;
+    /* Only games are mixed, not menus. What was before a menu does not count behind it. */
+    int mixes = bare_mixer.how != BARE_MIX_OFF && (wide == 160 || wide == 240) && n <= BARE_MIX_DOTS;
+    for (int y = 0; y < n; y += wide) {
+        for (int i = y; i < y + wide; i++) {
+            bad |= in[i].tag != OMG_INT;
+            out[i] = (uint32_t)in[i].v.i & 0xFFFFFFu;
+        }
+        if (mixes) bare_mix_dots(out + y, y, wide);
     }
+    bare_mixer.fresh = !mixes;
     if (bare.pic_new) bare.dropped++;
     bare.pic_w = (int)w.v.i;
     bare.pic_h = n / (int)w.v.i;
@@ -508,7 +516,8 @@ static Value omg_builtin_window_close(Value win) {
 }
 
 /* "OMG_HUD:fps|message" is written over the game, "OMG_SET:volume 7" and "OMG_SET:light 8"
- * are what the player chose the last time; other titles go nowhere. */
+ * are what the player chose the last time, "OMG_SET:mix 1" is how the pictures of a game are
+ * mixed from now on (omg_bare_mix.h); other titles go nowhere. */
 static Value omg_builtin_window_title(Value win, Value title) {
     bare_check_win(win, "window_title()");
     if (title.tag != OMG_STR) omg_panic("TypeError", "window_title() expects (window, title: str)");
@@ -517,6 +526,7 @@ static Value omg_builtin_window_title(Value win, Value title) {
         int to;
         if (sscanf(s + 8, "volume %d", &to) == 1) bare_volume(to);
         if (sscanf(s + 8, "light %d", &to) == 1) bare_set_light(to);
+        if (sscanf(s + 8, "mix %d", &to) == 1) bare_mix_start(to);
         return omg_none();
     }
     if (omg_str_len(title) < 8 || memcmp(s, "OMG_HUD:", 8) != 0) return omg_none();
