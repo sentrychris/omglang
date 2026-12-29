@@ -713,13 +713,13 @@ function omg_quoted(s) {
     return '"' + s.replace(/["\\\x00-\x1f\x7f]/g, (c) => OMG_ESCAPED[c] || '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0')) + '"';
 }
 function omg_inside(v, seen) {
-    return v === null ? 'none' : typeof v === 'string' ? omg_quoted(v) : omg_to_string(v, seen);
+    return typeof v === 'string' ? omg_quoted(v) : omg_to_string(v, seen);
 }
 
 // Mirrors omg_rt.h's omg_value_to_cstr / omg_print_value. Used by
 // `emit` and by string concatenation when one side is non-string.
 function omg_to_string(v, seen) {
-    if (v === null) return '';
+    if (v === null) return 'none';
     if (typeof v === 'boolean') return v ? 'true' : 'false';
     if (typeof v === 'string') return v;
     if (typeof v === 'number' || typeof v === 'bigint') return v.toString();
@@ -1276,6 +1276,7 @@ function _omg_index_others(base, idx) {
         return base.a[_norm_idx(idx, base.n, 'list')];
     }
     if (base instanceof Map) {
+        if (idx === null) omg_panic('KeyError', 'none is no key');
         const key = (typeof idx === 'string') ? idx : omg_to_string(idx);
         return omg_dict_get(base, key);
     }
@@ -1305,6 +1306,12 @@ function omg_index_set(base, idx, val) {
     _omg_index_set_others(base, idx, val);
 }
 
+// The key that a value is in a store. `none` is none.
+function _omg_key(d, k) {
+    if (k === null && d.__omg_frozen !== true) omg_panic('TypeError', 'none is no key');
+    return omg_to_string(k);
+}
+
 function _omg_index_set_others(base, idx, val) {
     if (Array.isArray(base)) {
         if (!omg_is_int(idx)) _omg_bad_index(base, idx);
@@ -1319,7 +1326,7 @@ function _omg_index_set_others(base, idx, val) {
         return;
     }
     if (base instanceof Map) {
-        const key = (typeof idx === 'string') ? idx : omg_to_string(idx);
+        const key = (typeof idx === 'string') ? idx : _omg_key(base, idx);
         if (base.__omg_frozen !== undefined || key.charCodeAt(0) === 95) _omg_guard(base, key, val);
         base.set(key, val);
         return;
@@ -1759,7 +1766,7 @@ function omg_dict_keys(d) {
 // and non-dict containers cleanly return false, so that any value can
 // be asked without a try/except around it.
 function omg_has_key(d, k) {
-    if (!(d instanceof Map)) return false;
+    if (!(d instanceof Map) || k === null) return false;
     const key_str = (typeof k === 'string') ? k : omg_to_string(k);
     return d.has(key_str) || omg_method_of(d, key_str) !== null;
 }
@@ -1787,6 +1794,7 @@ function omg_dict_delete(d, k) {
     if (d.__omg_frozen === true) {
         omg_panic('FrozenWriteError', 'cannot delete from a frozen dict');
     }
+    if (k === null) return false;
     const key = (typeof k === 'string') ? k : omg_to_string(k);
     if (d.__omg_frozen !== undefined || d.__omg_gives !== undefined) _omg_may_go(d, key);
     return d.delete(key);

@@ -111,6 +111,7 @@ replaced it.
 | [111](0111-exact-decimal-numbers.md) | Exact decimal numbers: a class in std/decimal that never rounds by itself | accepted; built, tested |
 | [113](0113-yaml-as-its-standard-says.md) | YAML is read as version 1.2 of its standard says, and never guessed | accepted; built, tested |
 | [114](0114-an-object-says-what-is-written-for-it.md) | An object says itself what is written for it, with `to_data()` | accepted; built, tested |
+| [115](0115-none-is-shown-as-none.md) | `none` is shown as the word `none`, and is no key of a Dict | accepted; built, tested |
 | [117](0117-words-in-the-terminal.md) | `omg --doc` says what something does | accepted; built, tested |
 | [118](0118-a-uuid-is-a-text.md) | A UUID is a text | accepted; built, tested |
 | [121](0121-texts-that-are-not-utf-8.md) | Texts that are not UTF-8 are read by std/charset, and nothing is guessed unasked | accepted; built, tested |
