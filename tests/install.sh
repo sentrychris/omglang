@@ -116,22 +116,23 @@ in_windows() {
     fi
     out=$(in_run -From "$IN_W/damaged" -NoPath)
     assert_contains "$shell: a damaged archive is refused" "is not what SHA256SUMS says" "$out"
-    # While it runs its file cannot be replaced.
+    # While it runs its file cannot be deleted, but another can take its place.
     "$to/bin/omg.exe" -e 'sleep_ms(20000)' &
     local busy=$!
     sleep 1
     out=$(in_run -From "$IN_W/release-9.1.0" -NoPath)
-    assert_contains "$shell: an omg that is running stops it" "omg is running. Close what uses it" "$out"
+    assert_contains "$shell: while omg runs a version can take its place" "Installed: $IN_SAYS" "$out"
+    assert_eq "$shell: and the one that runs goes on" "yes" "$(kill -0 "$busy" 2>/dev/null && echo yes)"
     stop_program "$busy" 2>/dev/null || kill "$busy" 2>/dev/null
     wait "$busy" 2>/dev/null
-    assert_eq "$shell: what was there still works" "Hello, World!" "$("$to/bin/omg.exe" "$to/examples/hello_world.omg" | tr -d '\r')"
+    assert_eq "$shell: the new one works" "Hello, World!" "$("$to/bin/omg.exe" "$to/examples/hello_world.omg" | tr -d '\r')"
     out=$(in_run -Uninstall)
     assert_contains "$shell: it takes all away" "omg is gone." "$out"
     assert_eq "$shell: the folder too, and the PATH is as it was" "gone $before" "$([ -e "$to" ] && ls "$to" || echo gone) $(in_user_path)"
     mkdir -p "$to"
     echo mine > "$to/file"
     out=$(in_run -From "$IN_W/release-9.1.0" -NoPath)
-    assert_contains "$shell: a folder of somebody else's stays" "holds files that this script has not put there" "$out"
+    assert_contains "$shell: a folder of somebody else's stays" "is there and holds files that" "$out"
     # As from the web: `irm ... | iex` has no options, so by its text.
     rm -r "$to"
     out=$("$shell" -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Get-Content -Raw scripts/install.ps1))) -From '$IN_W/release-9.1.0' -To '$to' -NoPath; 'and goes on'" 2>&1 | tr -d '\r')

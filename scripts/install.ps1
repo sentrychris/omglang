@@ -57,26 +57,43 @@ param(
         [Environment]::SetEnvironmentVariable('OMG_INSTALLER', '1', 'User')
         [Environment]::SetEnvironmentVariable('OMG_INSTALLER', $null, 'User')
     }
-    function Split-UserPath { @((Get-UserPath) -split ';' | Where-Object { $_ -ne '' }) }
     function Test-SameFolder([string]$a, [string]$b) {
-        [Environment]::ExpandEnvironmentVariables($a).TrimEnd('\') -eq $b.TrimEnd('\')
+        $a -ne '' -and [Environment]::ExpandEnvironmentVariables($a).TrimEnd('\') -eq $b.TrimEnd('\')
     }
 
-    # Away with what an earlier run has put there, and only that.
-    function Remove-Installed {
+    # A folder of our own in $root, for what comes and for what goes.
+    function New-WorkFolder {
+        $path = Join-Path $root ('new-' + [IO.Path]::GetRandomFileName())
+        New-Item -ItemType Directory -Path $path | Out-Null
+        $path
+    }
+    # Away with what an earlier run has put there, and only that. While omg runs,
+    # its file cannot be deleted, but it can move, and the program goes on.
+    function Move-Installed([string]$to) {
         foreach ($name in 'bin', 'examples', 'README.md', 'LICENSE', 'CHANGELOG.md') {
             $path = Join-Path $root $name
-            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+            if (Test-Path -LiteralPath $path) { Move-Item -LiteralPath $path -Destination $to }
         }
+    }
+    # Those of earlier runs too, whose omg has ended by now.
+    function Remove-WorkFolders {
+        Get-ChildItem -LiteralPath $root -Directory -Filter 'new-*' |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     if ($Uninstall) {
         if (-not (Test-Path -LiteralPath $mark)) { throw "There is nothing in $root that this script has put there." }
-        try { Remove-Installed } catch { throw "Something in $root is in use. Close what runs omg, and try again. ($_)" }
-        Remove-Item -LiteralPath $mark
-        if (@(Get-ChildItem -LiteralPath $root -Force).Count -eq 0) { Remove-Item -LiteralPath $root }
-        else { Write-Host "Left $root, which holds other files." }
-        $now = @(Split-UserPath)
+        try { Move-Installed (New-WorkFolder) } catch { throw "Something in $root is in use. Close what runs omg, and try again. ($_)" }
+        Remove-WorkFolders
+        $left = @(Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -ne 'installed-by-script' })
+        if ($left.Count -eq 0) { Remove-Item -LiteralPath $root -Recurse -Force }
+        elseif (@($left | Where-Object { $_.Name -like 'new-*' }).Count -gt 0) {
+            Write-Host "omg is still running somewhere. Once it has ended, -Uninstall takes away what is left in $root."
+        } else {
+            Remove-Item -LiteralPath $mark
+            Write-Host "Left $root, which holds other files."
+        }
+        $now = @((Get-UserPath) -split ';')
         $rest = @($now | Where-Object { -not (Test-SameFolder $_ $bin) })
         if ($rest.Count -ne $now.Count) { Set-UserPath ($rest -join ';') }
         Write-Host 'omg is gone.'
@@ -105,8 +122,8 @@ param(
     }
     New-Item -ItemType Directory -Force -Path $root | Out-Null
     New-Item -ItemType File -Force -Path $mark | Out-Null
-    $work = Join-Path $root ('new-' + [IO.Path]::GetRandomFileName())
-    New-Item -ItemType Directory -Path $work | Out-Null
+    Remove-WorkFolders
+    $work = New-WorkFolder
     try {
         # SHA256SUMS names the files, and with them the version.
         $sums = Join-Path $work 'SHA256SUMS'
@@ -134,13 +151,12 @@ param(
         $says = & (Join-Path $new 'bin\omg.exe') --version
         if ($LASTEXITCODE -ne 0) { throw "The omg.exe of $name does not run here." }
 
-        # The folder of the version before moves away as a whole. If a program in
-        # it is running, Windows says no, and all is still as it was.
-        if (Test-Path -LiteralPath $bin) {
-            try { Move-Item -LiteralPath $bin -Destination (Join-Path $work 'before') }
-            catch { throw "omg is running. Close what uses it (an editor, perhaps), and try again. Nothing was changed. ($_)" }
-        }
-        Remove-Installed
+        # The folder of the version before moves away as a whole, bin first. If
+        # something holds it, all is still as it was.
+        $before = Join-Path $work 'before'
+        New-Item -ItemType Directory -Path $before | Out-Null
+        try { Move-Installed $before }
+        catch { throw "Something in $root is in use. Close it (an editor, a terminal), and try again. ($_)" }
         foreach ($item in Get-ChildItem -LiteralPath $new -Force) {
             # The omg.exe that has just run may still be held by what looks for viruses.
             for ($try = 1; ; $try++) {
@@ -149,16 +165,19 @@ param(
             }
         }
     } finally {
+        # What is still running stays there until the next time.
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     Write-Host "Installed: $says"
     Write-Host "  $bin\omg.exe"
-    $on = @(Split-UserPath | Where-Object { Test-SameFolder $_ $bin }).Count -gt 0
+    $on = @((Get-UserPath) -split ';' | Where-Object { Test-SameFolder $_ $bin }).Count -gt 0
     if ($NoPath) {
         if (-not $on) { Write-Host "$bin is not on your PATH." }
     } elseif (-not $on) {
-        Set-UserPath ((@(Split-UserPath) + $bin) -join ';')
+        # So that -Uninstall finds it as it was: with a ; at the end or without.
+        $now = Get-UserPath
+        Set-UserPath $(if ($now -eq '') { $bin } elseif ($now.EndsWith(';')) { "$now$bin;" } else { "$now;$bin" })
         Write-Host "Added $bin to your PATH. Terminals that are open now do not know it yet, but this one does."
     }
     if (@($env:Path -split ';' | Where-Object { $_ -and (Test-SameFolder $_ $bin) }).Count -eq 0) { $env:Path = "$env:Path;$bin" }
