@@ -68,8 +68,8 @@ Then:
    the file `omg-signer-1.sec`, both lines. Then delete that file.
 3. *Settings, Pages*: for *Source* choose *GitHub Actions*.
 4. *Settings, Rules, Rulesets, New branch ruleset* for the default branch:
-   require a pull request, require the status check `Is it all right?`,
-   and block force pushes.
+   require a pull request, require the status check `Is it all right?` and
+   that branches are up to date before merging, and block force pushes.
 5. *Actions, Publish, Run workflow*. When it is green, the list is there:
 
    ```sh
@@ -88,8 +88,13 @@ beside `omg-pkg` in every release.
 `omg-pkg publish` leads people to a page of GitHub that makes a pull
 request with one file, `releases/NAME/VERSION.toml`. Somebody who sends
 something for the first time has to wait until you press *Approve and
-run*: look first whether other files than those in `releases/` were
-changed.
+run*.
+
+**Look under *Files changed* first, every time.** There has to be one new
+file in `releases/`, and nothing else. The check itself is a file of the
+repository, so whoever changes it can make it say that all is well. A
+pull request that changes anything besides is only for people whom you
+would give the list to.
 
 The check then fetches the package from its repository, looks at the
 signature and at everything that `omg-pkg publish` has looked at already,
@@ -105,7 +110,8 @@ compiles it without running it, and writes a report. It shows it under
 If all is well, merge it. Minutes later it is in the list. If `Publish`
 fails for one package, for instance because its repository cannot be
 reached, all others are published, and it is tried again the next time.
-You can also start it by hand.
+A repository has two minutes to send a package. You can also start it by
+hand.
 
 Nobody can change or take away what was accepted, and the check says so
 when somebody tries. If you have accepted something by mistake, withdraw it.
@@ -152,7 +158,9 @@ omg tools/pkg/index.omg signer .
 This makes a new `omg-signer-2.sec`. Put its text into the secret
 `OMG_INDEX_KEY`, delete the file, and commit the changed
 `site/signer.signed`. Whoever gets the list from then on does not believe
-the old key any more. When you forget it, `omg-pkg` refuses the list after
+the old key any more. `Publish` compares the list with `releases/` each
+time, and with a new key it looks into every archive again: what nobody
+has accepted is taken out, and it says what that was. When you forget it, `omg-pkg` refuses the list after
 400 days and says why.
 
 **What a thief can do.** With the key of the machine and a way to change

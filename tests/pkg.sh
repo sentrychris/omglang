@@ -440,7 +440,7 @@ pkg w/net source remove again
 pkg w/net source add web http://127.0.0.1:$PKG_PORT --key "$pkg_key"
 rm -rf "$PKG_W/after"
 cp -a "$HOME/.local" "$PKG_W/after"
-pkg_tree() { (cd "$1" && find . -type f | sort | xargs cksum); }
+pkg_tree() { (cd "$1" && find . -type f | LC_ALL=C sort | xargs cksum); }
 
 # Cut the upgrade off after each of its steps: some of the files in their
 # places, the others still aside. The next omg-pkg has to finish it.
