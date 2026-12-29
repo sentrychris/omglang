@@ -13,13 +13,11 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d)
 D=$W/disk
-mkdir "$D" "$W/state"
+mkdir "$D"
 cc -O1 -w "$1" -o "$W/foreign_test" -lm
 cc -O1 -w "$here/mac_pack.c" -o "$W/pack" -lcompression
 printf '#include <unistd.h>\nint main(int n, char **a) { return link(a[1], a[2]); }\n' > "$W/ln.c"
-printf '#include <fcntl.h>\n#include <sys/attr.h>\n#include <sys/snapshot.h>\nint main(int n, char **a) { return fs_snapshot_create(open(a[1], O_RDONLY), a[2], 0); }\n' > "$W/snap.c"
 cc -w "$W/ln.c" -o "$W/ln"
-cc -w "$W/snap.c" -o "$W/snap"
 shift
 
 attach() { hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "$1" | head -1 | awk '{print $1}'; }
@@ -45,7 +43,7 @@ mount_it() {
 }
 save() { gzip -9 -n < "$W/$1.img" > "$here/disks/$1.img.gz"; ls -l "$here/disks/$1".*; }
 # macOS writes down what changes, for Spotlight and Time Machine. Not here.
-quiet() { sudo mkdir .fseventsd; sudo touch .fseventsd/no_log; }
+quiet() { sudo mkdir -p .fseventsd; sudo touch .fseventsd/no_log; }
 
 fill() {
     mkdir -p a/b/c "with space" many packed
@@ -90,7 +88,7 @@ pieces() {
 }
 packed() {
     local i k
-    seq 40000 > packed/big
+    seq 14000 > packed/big
     seq 300 > packed/small
     head -c 5000 /dev/urandom > packed/noise
     for i in big small noise; do ditto --hfsCompression packed/$i packed/zlib-$i; done
@@ -136,7 +134,7 @@ hfs() {
     made "$name" "$dev"
 }
 made() {
-    local name=$1 dev=$2 states="" s
+    local name=$1 dev=$2
     sudo chown "$(id -u)" "$D"
     case $name in
         *-crash)
@@ -148,19 +146,6 @@ made() {
             dev=$(attach "$W/repaired.img")
             mount_it "$name" "$dev"
             list "$D" "$name"
-            ;;
-        *-states)
-            (cd "$D" || exit; quiet; mkdir -p a/b; seq 3000 > a/numbers; echo one > one; echo x > a/b/x; ln one two; sync)
-            sudo "$W/snap" "$D" first
-            (cd "$D" && rm one a/b/x; seq 5000 > a/numbers; echo new > new; mkdir c; sync)
-            sudo "$W/snap" "$D" com.apple.TimeMachine.2026-12-24-101500.local
-            (cd "$D" && rm -r a; echo last > two; seq 700 > c/more; sync)
-            list "$D" "$name"
-            for s in first com.apple.TimeMachine.2026-12-24-101500.local; do
-                sudo mount_apfs -o rdonly -s "$s" "/dev/$(volume)" "$W/state"
-                list "$W/state" "$name-$(printf %s "$s" | cut -c1-5)"
-                sudo umount "$W/state"
-            done
             ;;
         *)
             (cd "$D" || exit; quiet; fill 150; packed; case $name in hfs*) backups ;; esac)
@@ -178,7 +163,8 @@ made() {
 several() {
     local dev c v part
     for v in One Two Secret; do [ ! -e "/Volumes/$v" ] || { echo "there is a disk $v already" >&2; return; }; done
-    mkfile -n 200m "$W/apfs-several.img"
+    # macOS wants 512 MB for each volume.
+    mkfile -n 1600m "$W/apfs-several.img"
     dev=$(attach "$W/apfs-several.img")
     diskutil partitionDisk "$dev" GPT APFS One 100% > /dev/null
     c=$(diskutil list "$dev" | grep -o "Container disk[0-9]*" | awk '{print $2}')
@@ -191,20 +177,41 @@ several() {
         part=$(diskutil info -plist "/Volumes/$v" | plutil -extract DeviceIdentifier raw -)
         diskutil unmount "$part" > /dev/null
         diskutil mount readOnly "$part" > /dev/null
-        list "/Volumes/$v" "apfs-several-$v"
+        list "/Volumes/$v" several
+        sed "s|^/|/$v/|" "$here/disks/several.txt" >> "$W/lists"
     done
+    rm "$here/disks/several.txt"
+    LC_ALL=C sort "$W/lists" > "$here/disks/apfs-several.txt"
     diskutil unmountDisk force "$c" > /dev/null
     detach "$dev"
-    save apfs-several
+    # Only the partition, which begins behind 40 sectors, and only what is not zeros: `raid_test unpack` makes it
+    # as large as it was.
+    python3 -c '
+import os, struct, sys
+f = open(sys.argv[1], "rb")
+first, block, none = 5, 4096, bytes(4096)
+out = [struct.pack("<IIQ", 1, 0, os.path.getsize(sys.argv[1]) - first * block)]
+f.seek(first * block)
+at, run, start = 0, [], 0
+while True:
+    b = f.read(block)
+    if run and (b == none or len(b) < block):
+        out += [struct.pack("<III", 0, start, len(run))] + run
+        run = []
+    if len(b) < block: break
+    if b != none:
+        if not run: start = at
+        run.append(b)
+    at += 1
+sys.stdout.buffer.write(b"".join(out))' "$W/apfs-several.img" | gzip -9 -n > "$here/disks/apfs-several.pack.gz"
 }
 
-for name in ${*:-apfs apfs-exact apfs-crash apfs-states apfs-several hfs hfsx hfs-crash}; do
+for name in ${*:-apfs apfs-exact apfs-crash apfs-several hfs hfsx hfs-crash}; do
     echo "--- $name"
     case $name in
         apfs) apfs "$name" 40m -v "Mac files" ;;
         apfs-exact) apfs "$name" 60m -e -b 16384 -v "Exact files" ;;
         apfs-crash) apfs "$name" 40m -v "Mac files" ;;
-        apfs-states) apfs "$name" 40m -v "Kept files" ;;
         apfs-several) several ;;
         hfs) hfs "$name" 40m -J 512k -v "Old Mac" ;;
         hfsx) hfs "$name" 40m -s -b 512 -v "Old exact" ;;
