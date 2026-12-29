@@ -1145,6 +1145,71 @@ false
     done
 fi
 
+# std/path: what separates the parts of a path is up to the system. It takes the variable OS
+# for that, so both ways can be tried on every one.
+cat > "$TMPDIR_TEST/path_ways.omg" <<'EOF'
+;;;omg
+import "std/path" as path
+for p in ["\\a", "C:/a", "C:\\a", "C:a", "C:", ":a", "a\\b/", "\\\\pc\\share\\x"] {
+    emit [p, path.is_abs(p), path.normalize(p), path.dirname(p), path.basename(p), path.split_parts(p)]
+}
+emit [path.normalize("C:\\foo\\bar\\..\\baz\\"), path.join("C:\\a", "b\\..\\c"), path.join("C:", "foo"), path.join("d", "one\\"), path.join("d", "\\x"), path.join("d", "..\\x")]
+emit [path.dirname("C:/"), path.basename("C:/"), path.with_ext("a.b\\c", "d"), path.stem("a\\b.c"), path.ext("a.b\\c")]
+EOF
+assert_eq "std/path on Windows: \\ separates, and there are drives" '["\\a", true, "/a", "/", "a", ["/", "a"]]
+["C:/a", true, "C:/a", "C:/", "a", ["C:/", "a"]]
+["C:\\a", true, "C:/a", "C:/", "a", ["C:/", "a"]]
+["C:a", false, "C:a", "C:", "a", ["C:", "a"]]
+["C:", false, "C:", "C:", "", ["C:"]]
+[":a", false, ":a", ".", ":a", [":a"]]
+["a\\b/", false, "a/b", "a", "b", ["a", "b"]]
+["\\\\pc\\share\\x", true, "//pc/share/x", "//pc/share/", "x", ["//pc/share/", "x"]]
+["C:/foo/baz", "C:/a/c", "C:foo", "d/one", "/x", "x"]
+["C:/", "", "a.b/c.d", "b", ""]' "$(OS=Windows_NT "$OMG_NATIVE" "$TMPDIR_TEST/path_ways.omg" 2>&1 | tr -d '\r')"
+assert_eq "std/path elsewhere: \\ and : are letters of a name" '["\\a", false, "\\a", ".", "\\a", ["\\a"]]
+["C:/a", false, "C:/a", "C:", "a", ["C:", "a"]]
+["C:\\a", false, "C:\\a", ".", "C:\\a", ["C:\\a"]]
+["C:a", false, "C:a", ".", "C:a", ["C:a"]]
+["C:", false, "C:", ".", "C:", ["C:"]]
+[":a", false, ":a", ".", ":a", [":a"]]
+["a\\b/", false, "a\\b", ".", "a\\b", ["a\\b"]]
+["\\\\pc\\share\\x", false, "\\\\pc\\share\\x", ".", "\\\\pc\\share\\x", ["\\\\pc\\share\\x"]]
+["C:\\foo\\bar\\..\\baz\\", "C:\\a/b\\..\\c", "C:/foo", "d/one\\", "d/\\x", "d/..\\x"]
+[".", "C:", "a.d", "a\\b", ".b\\c"]' "$(OS=other "$OMG_NATIVE" "$TMPDIR_TEST/path_ways.omg" 2>&1 | tr -d '\r')"
+
+# Files with such names, found with read_dir, are the ones that std/path and std/files open.
+cat > "$TMPDIR_TEST/path_names.omg" <<'EOF'
+;;;omg
+import "std/files" as files
+import "std/list" as list
+import "std/path" as path
+alloc d := files.temp_dir()
+make_dir(d + "/in")
+for name in ["one", "one\\", "two\\three", "..\\up", "C:", "C:x", "\\"] { files.save(d + "/in/" + name, "of " + name) }
+make_dir(d + "/in/a\\b")
+files.save(d + "/in/a\\b/c\\", "deep")
+alloc names := list.sort(read_dir(d + "/in"))
+emit length(names)
+for name in names {
+    alloc p := path.join(d + "/in", name)
+    if p != d + "/in/" + name { emit ["another path", p] }
+    if path.basename(p) != name or path.dirname(p) != d + "/in" { emit ["taken apart", p] }
+    if file_info(p).kind == "file" and read_file(p) != "of " + name { emit ["another file", p] }
+}
+files.copy(d + "/in", d + "/out")
+emit [p[length(d):] for p in files.walk(d + "/out", true)] == [str_find(p, "/in") == 0 ? "/out" + p[3:] : p for p in [q[length(d):] for q in files.walk(d + "/in", true)]]
+emit [p[length(d):] for p in files.matching(d + "/out", "*\\")]
+files.remove_tree(d + "/in")
+emit [file_exists(d + "/in"), length(read_dir(d + "/out"))]
+files.remove_tree(d)
+EOF
+if [ -z "$OMG_WINDOWS" ]; then
+    assert_every_path "files with \\ and : in their names" "$TMPDIR_TEST/path_names.omg" '8
+true
+["/out/\\", "/out/a\\b/c\\", "/out/one\\"]
+[false, 8]' yes
+fi
+
 # A folder that is closed for this user. root may look into every one.
 if [ "$(uname -s)" = Linux ] && [ "$(id -u)" != 0 ]; then
     cat > "$TMPDIR_TEST/closed.omg" <<'EOF'
