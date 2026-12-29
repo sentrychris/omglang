@@ -1,7 +1,8 @@
 # Films
 
 Plays films with their sound and subtitles: files that end with `.mp4`, `.mov`,
-`.mkv` or `.webm`.
+`.mkv` or `.webm`. It plays recordings of television and of camcorders
+too: `.ts`, `.mts` and `.m2ts`.
 
 Open one with two clicks in [Files](files.md), drop it on the window, or press
 `Ctrl+O`. When you open a film again, it goes on where you stopped.
@@ -39,5 +40,5 @@ has them all with their names.
 - `Home`: the beginning
 - `Q`: closes the window
 
-It knows pictures in H.264, VP8, VP9 and AV1, and sound in AAC, AC-3, MP3, Opus,
-Vorbis and FLAC. Songs are for [Music](music.md).
+It knows pictures in H.264, MPEG-2, VP8, VP9 and AV1, and sound in AAC, AC-3,
+MP3, MP2, Opus, Vorbis and FLAC. Songs are for [Music](music.md).
