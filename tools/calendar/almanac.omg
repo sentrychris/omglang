@@ -6,6 +6,7 @@
 #     if a.look() { ... }                         # something is different now
 #     for x in a.days(first, last) { ... }        # what there is on these days (since 1970)
 #     for x in a.tasks(false) { ... }             # what there is to do, also without a day
+#     a.short                                     # days() has left something out: there was too much
 #     a.find("tea")                               # what has these words in it, the next time of each
 #
 # One of them is {key, kind, s, item, o, title, color, first, last, from, to, long, mine}: `key`
@@ -22,6 +23,7 @@ import "busy.omg" as busy
 import "card.omg" as card
 import "event.omg" as event
 import "ical.omg" as ical
+import "repeat.omg" as repeat
 import "invite.omg" as invite
 import "store.omg" as store
 import "task.omg" as task
@@ -47,6 +49,7 @@ class Almanac {
         self.me := []                # the addresses of the user
         self.reach := {}             # "calendar/file" -> [text, low, high]: when it can happen at all
         self.known := {}             # the same key -> the answer of the user
+        self.short := false
     }
 
     # Looks at the disk. True when something is different.
@@ -85,24 +88,23 @@ class Almanac {
         alloc from := zone.moment(first * DAY, "")
         alloc to := zone.moment((last + 1) * DAY, "")
         alloc out := []
-        for s in self.shelves {
-            if s.hidden { continue }
+        alloc shown := [s for s in self.shelves if not s.hidden]
+        for s in shown {
             for name, i in s.items {
                 if i.task != none and i.task.o != none and not i.task.off {
                     alloc x := self.job(s, i)
                     if x.first <= last and x.last >= first { append(out, x) }
                 }
-                if i.event == none { continue }
-                # one that goes wrong, whatever a stranger has written into it, does not take the
-                # others along
-                try {
-                    alloc reach := self.reach_of(s, i)
-                    if reach[1] >= to or reach[2] < from { continue }
-                    alloc things := [self.thing(s, i, o) for o in event.between(i.event, from, to, MOST)]
-                    for x in things { append(out, x) }
-                } except e { }
             }
         }
+        # a year on paper has more in it than a month
+        self.short := each_event(shown, last - first > 100 ? 3 * event.LOOK : event.LOOK, proc(s, i, purse) {
+            alloc reach := self.reach_of(s, i)
+            if reach[1] >= to or reach[2] < from { return none }
+            alloc things := [self.thing(s, i, o) for o in event.among(i.event, from, to, MOST, purse)]
+            for x in things { append(out, x) }
+            return none
+        })
         if self.birthdays { out := [*out, *birthdays(self.births, first, last)] }
         return in_order([x for x in out if x.first <= last and x.last >= first])
     }
@@ -170,22 +172,18 @@ class Almanac {
     # with this UID.
     proc busy(uid, from, to) {
         alloc out := []
-        for s in self.shelves {
-            if s.account == "" and s.address() != "" { continue }
-            for name, i in s.items {
-                if i.event == none or uid != "" and i.uid == uid { continue }
-                try {
-                    alloc reach := self.reach_of(s, i)
-                    if reach[1] >= to or reach[2] < from { continue }
-                    for o in event.between(i.event, from, to, MOST) {
-                        alloc mine := self.answer_in(o.c)
-                        if o.off or mine == "no" or event.is_free(o.c) { continue }
-                        alloc [a, b] := [zone.moment(when.here(o.start), ""), zone.moment(when.here(o.end), "")]
-                        if b > a and a < to and b > from { append(out, {from: a, to: b, sure: not (mine in ["open", "maybe"]) and str.to_upper(ical.value(o.c, "STATUS", "")) != "TENTATIVE"}) }
-                    }
-                } except e { }
+        each_event([s for s in self.shelves if s.account != "" or s.address() == ""], event.LOOK, proc(s, i, purse) {
+            if uid != "" and i.uid == uid { return none }
+            alloc reach := self.reach_of(s, i)
+            if reach[1] >= to or reach[2] < from { return none }
+            for o in event.among(i.event, from, to, MOST, purse) {
+                alloc mine := self.answer_in(o.c)
+                if o.off or mine == "no" or event.is_free(o.c) { continue }
+                alloc [a, b] := [zone.moment(when.here(o.start), ""), zone.moment(when.here(o.end), "")]
+                if b > a and a < to and b > from { append(out, {from: a, to: b, sure: not (mine in ["open", "maybe"]) and str.to_upper(ical.value(o.c, "STATUS", "")) != "TENTATIVE"}) }
             }
-        }
+            return none
+        })
         return busy.joined(out)
     }
 
@@ -195,6 +193,7 @@ class Almanac {
         alloc words := [order.plain(w) for w in str.split(typed, " ") if str.trim(w) != ""]
         if words == [] { return [] }
         alloc out := []
+        alloc purse := event.purse(event.LOOK)
         for s in self.shelves {
             for name, i in s.items {
                 if i.event == none and i.task == none or length(out) >= FOUND { continue }
@@ -204,7 +203,7 @@ class Almanac {
                     if i.task != none { append(out, self.job(s, i)) continue }
                     alloc o := none
                     if event.repeats(i.event) { o := event.next(i.event, now) }
-                    if o == none { for each in event.between(i.event, now - FOR_EVER // 1000, now, MOST) { o := each } }
+                    if o == none { for each in event.among(i.event, now - FOR_EVER // 1000, now, MOST, purse) { o := each } }
                     if o == none { o := event.next(i.event, now) }
                     if o != none { append(out, self.thing(s, i, o)) }
                 } except e { }
@@ -218,6 +217,33 @@ class Almanac {
         for x in list { if x.key == key { return x } }
         return none
     }
+}
+
+# Calls fn(s, i, purse) for each event of these calendars, and returns whether there was more
+# than `look` times by rules in them. A calendar of a stranger with too many leaves the others
+# their part, and in each those that come once a day or less are before all others.
+proc each_event(shelves, look, fn) {
+    alloc short := false
+    alloc left := look
+    proc one(s, i, purse) {
+        # one that goes wrong, whatever a stranger has written into it, does not take the others
+        # along
+        try { fn(s, i, purse) } except e { }
+        return none
+    }
+    for k, s in shelves {
+        alloc purse := event.purse(left // (length(shelves) - k))
+        left -= purse.left
+        alloc fast := []
+        for name, i in s.items {
+            if i.event == none { continue }
+            if i.event.rule != none and repeat.is_fast(i.event.rule) { append(fast, i) } else { one(s, i, purse) }
+        }
+        for i in fast { one(s, i, purse) }
+        if purse.short { short := true }
+        if purse.left > 0 { left += purse.left }
+    }
+    return short
 }
 
 # Those of a whole day first, the longer ones before the shorter.
