@@ -39,6 +39,9 @@
 #                         the same with the lists of a Core Storage
 #   mac IMAGE             small things that go wrong on an APFS
 #   hfs IMAGE CRASHED     small things that go wrong on an HFS+, and in the journal of one that was not ejected
+#   harm IMAGE...         disks that somebody has made to do harm (harm_apfs.py, harm_hfs.py): what comes of
+#                         each, and at once
+#   cut IMAGE             the pieces of files that Windows has packed, with their end missing
 #   unpacked              what Apple's own program has packed (LZFSE and LZVN), and what is rare in LZX
 #   sums IMAGE SEED N     the same with the inodes, the directories, the trees and the log of an XFS
 #
@@ -56,8 +59,11 @@ import "../../tools/os/foreign/ext4.omg" as ext4
 import "../../tools/os/foreign/fat.omg" as fat
 import "../../tools/os/foreign/hfs.omg" as hfs
 import "../../tools/os/foreign/hfs_log.omg" as hfs_log
+import "../../tools/os/foreign/corestorage.omg" as corestorage
+import "../../tools/os/foreign/apfs_packed.omg" as packed
 import "../../tools/os/foreign/luks.omg" as luks
 import "../../tools/os/foreign/lvm.omg" as lvm
+import "../../tools/lib/deflate.omg" as deflate
 import "../../tools/lib/long_names.omg" as long_names
 import "../../tools/os/foreign/ntfs.omg" as ntfs
 import "../../tools/os/foreign/open.omg" as opening
@@ -1229,6 +1235,17 @@ proc of_hfs(path, crashed) {
     alloc nr := fs.look(fs.root, "far")
     emit f"a link that nobody had written yet: {fs.info(nr).kind}, {length(fs.target(nr))} bytes"
 
+    alloc packs := [nr for [_, nr, _] in fs.list(fs.look(fs.root, "packed")) if "packed" in fs.info(nr)]
+    # The attribute that says how a file is packed has another name everywhere.
+    name := hfs._utf16("com.apple.decmpfs")
+    alloc p := bytes.find(b, name, 0)
+    loop p >= 0 {
+        b[p + length(name) - 1] += 1
+        p := bytes.find(b, name, p)
+    }
+    fs := hfs.open(of_bytes(b))
+    emit f"{length(packs)} packed files that nothing is known of: {length([nr for nr in packs if error_of(proc() { return fs.info(nr) }) == f"damaged: the compressed file {nr}"])} errors"
+
     # One that was not ejected: without its journal, and with one that has more than its first sector knows of
     b := file_read(file_open(crashed, "rb"))
     alloc whole := all(b)
@@ -1262,7 +1279,25 @@ proc of_hfs(path, crashed) {
     b[place] := b[place] ^ 1
     ends(end)
     b[at + lists[1] + 9] := b[at + lists[1] + 9] ^ 1
-    emit f"in the middle: {said(b)}"
+    alloc lost := said(b)
+    emit f"in the middle: {lost}"
+    b[at + lists[1] + 9] := b[at + lists[1] + 9] ^ 1
+    # One wrong bit somewhere in each block that it has
+    alloc [blocks, noticed] := [0, 0]
+    for list in lists[:length(lists) - 1] {
+        alloc place := list + u32(b, at + 32)
+        for i in 1..disk.u16(b, at + list + 2) {
+            alloc n := u32(b, at + list + 24 + 16 * i)
+            alloc p := place + blocks * 997 % n
+            if p >= size { p -= size - 512 }
+            b[at + p] := b[at + p] ^ (1 << blocks % 8)
+            if said(b) == lost { noticed += 1 }
+            b[at + p] := b[at + p] ^ (1 << blocks % 8)
+            blocks += 1
+            place += n
+        }
+    }
+    emit f"in a block: {noticed == blocks and blocks > 100 ? "the same each time" : f"noticed in {noticed} of {blocks}"}"
     return none
 }
 
@@ -1285,6 +1320,90 @@ proc unpacked() {
         b := b + to_bytes([head >> 16 & 255, head >> 24, head & 255, head >> 8 & 255, *[k % 4 == 0 ? 1 : 0 for k in 0..12]]) + string_bytes(part) + bytes_repeat(0, length(part) % 2)
     }
     emit f"{bytes_to_string(lzx.unpack(b, 11))}, and one more: {error_of(proc() { return length(lzx.unpack(b, 12)) })}"
+    # What zlib has packed has a sum at the end.
+    alloc plain := string_bytes(list_join([f"{i * i} " for i in 0..3000], ""))
+    b := deflate.zlib(plain)
+    alloc noticed := 0
+    for i in 0..400 {
+        alloc at := 2 + i * 7919 % (length(b) - 2)
+        b[at] := b[at] ^ (1 << i % 8)
+        if error_of(proc() { return packed._unpacked("4", b, length(plain)) == plain ? panic("the same") : none }) != "no error" { noticed += 1 }
+        b[at] := b[at] ^ (1 << i % 8)
+    }
+    emit f"zlib: {packed._unpacked("4", b, length(plain)) == plain}, with something behind it: {packed._unpacked("4", b + to_bytes([0, 0]), length(plain)) == plain}, without its sum: {packed._unpacked("4", b[:length(b) - 4], length(plain)) == plain}, other contents without an error for one wrong bit: {400 - noticed}"
+    return none
+}
+
+# Windows' own pieces, each whole and with its end missing. Bits that are not there count as zeros, and it has to be noticed
+# when some of them were used.
+proc cut(path) {
+    alloc fs := ntfs.Ntfs(disk.open_file(path))
+    alloc [pieces, right, short, wrong] := [0, 0, 0, 0]
+    for dir in ["lzx", "xpress4k", "xpress8k", "xpress16k"] {
+        alloc unpack := dir == "lzx" ? lzx.unpack : lzx.unpack_xpress
+        for [name, nr, _] in fs.list(fs.look(fs.root, dir)) {
+            alloc node := fs._node(nr)
+            if node.packed == none { continue }
+            alloc size := node.packed[0]
+            alloc s := fs._stream(fs._parts_of(nr), ntfs.DATA, ntfs.OWN_WAY)
+            alloc many := (node.size + size - 1) // size
+            alloc table := (many - 1) * 4
+            for k in 0..many {
+                alloc from := k == 0 ? 0 : u32(fs._contents("x", s, (k - 1) * 4, 4), 0)
+                alloc to := k == many - 1 ? s.size - table : u32(fs._contents("x", s, k * 4, 4), 0)
+                alloc gives := k == many - 1 ? node.size - k * size : size
+                if to - from == gives { continue }
+                pieces += 1
+                alloc b := fs._contents("x", s, table + from, to - from)
+                alloc plain := unpack(b, gives)
+                if plain == fs.read(nr, k * size, gives) { right += 1 }
+                for n in [1, 2, 3, 4, 8, 64, 256] {
+                    if n + 300 >= length(b) { continue }
+                    short += 1
+                    try { if unpack(b[:length(b) - n], gives) != plain { wrong += 1 } } except e { }
+                }
+            }
+        }
+    }
+    emit f"{pieces > 100 and right == pieces ? "all pieces are right" : f"{right} of {pieces} are right"}, and {short > 500 ? wrong : f"only {short}, {wrong}"} that end too early give something else without an error"
+    return none
+}
+
+proc harm(paths) {
+    for path in paths {
+        alloc t := clock_ms()
+        alloc out := []
+        try {
+            alloc fs := open_disk(file_of(path), none)
+            for n in fs.notes { append(out, n) }
+            for [name, nr, kind] in fs.list(fs.root) {
+                append(out, name)
+                alloc i := fs.info(nr)
+                if kind == "file" { fs.read(nr, 0, 1) }
+            }
+            alloc older := fs.look(fs.root, ".snapshots")
+            if older != none { for [name, _, _] in fs.list(older) { append(out, name) } }
+        } except e { append(out, disk.reason(e)) }
+        # Generous: it is hours or for ever otherwise.
+        emit f"{str.replace_all(str.split(path, "/")[-1], ".img", "")}: {list_join(out, " ")}{clock_ms() - t > 20_000 ? f" AFTER {clock_ms() - t} ms" : ""}"
+    }
+    # Of a Core Storage: a list that goes on in itself, and a ring in which each block begins a group of all blocks.
+    alloc more := bytes_repeat(0, 8192)
+    disk.put16(more, 10, corestorage.IS_MORE_TEXT)
+    disk.put32(more, 64, 7)
+    disk.put32(more, 72, 1)
+    alloc b := bytes_repeat(0, 8192)
+    disk.put16(b, 10, corestorage.IS_FAMILY)
+    disk.put32(b, 96, 7)
+    for [at, n] in [[104, 16 * 1_048_576], [108, 16 * 1_048_576], [112, 200], [116, 1]] { disk.put32(b, at, n) }
+    emit f"a list in itself: {error_of(proc() { return corestorage._read({by: {"7": more}, newest: []}, b, 104) })}"
+    alloc g := bytes_repeat(0, 8192)
+    disk.put16(g, 10, corestorage.IS_GROUP)
+    disk.put32(g, 16, 5)
+    disk.put32(g, 108, 30_000)
+    alloc t := clock_ms()
+    alloc whole := corestorage._is_whole([g for _ in 0..30_000], [i for i in 0..30_000])
+    emit f"groups in groups: {whole}{clock_ms() - t > 20_000 ? f" AFTER {clock_ms() - t} ms" : ""}"
     return none
 }
 
@@ -1392,6 +1511,8 @@ if what == "xfs" { of_xfs(args[2], args[3]) }
 if what == "mac" { of_mac(args[2]) }
 if what == "hfs" { of_hfs(args[2], args[3]) }
 if what == "unpacked" { unpacked() }
+if what == "cut" { cut(args[2]) }
+if what == "harm" { harm(args[2:]) }
 if what == "sums" { sums(args[2], int(args[4])) }
 if what == "locked" { locked(args[2]) }
 if what == "keys" { keys(args[2], length(args) > 5 ? args[5] : none, int(args[4])) }
