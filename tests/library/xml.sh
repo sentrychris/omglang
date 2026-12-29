@@ -29,7 +29,9 @@ def element(deep):
 
 def document():
     s = R.choice(["", "", '<?xml version="1.0"?>', '<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n', "<!-- x -->", "\ufeff",
-                  '<!DOCTYPE a [<!ENTITY e "E1">]>'])
+                  '<!DOCTYPE a [<!ENTITY e "E1">]>',
+                  '<!DOCTYPE a [<!ENTITY e "E1"><!ATTLIST a b CDATA "x &e; &#9;y" item NMTOKENS "  p  q " a-b (k|l) #IMPLIED>' +
+                  '<!ATTLIST b xmlns:x CDATA "u:z" x:a CDATA #FIXED "1" _c.1 CDATA #REQUIRED><!ATTLIST a b CDATA "2" é ID \'&lt;\'>]>'])
     b = (s + '<r xmlns:x="u:x" xmlns:y="u:y">' + element(0) + "</r>" + R.choice(["", "\n", "<!--e-->", "<?z?>"])).encode()
     # What stands in front is left as it is: there std/xml takes a little more, and says so.
     front = len(s.encode())

@@ -234,6 +234,8 @@ Bytes as text (hex, Base64), and numbers in files and packets. [More](bytes.md)
 - [`bytes.from_hex(s: String): List`](bytes.md#from_hex): The bytes that hexadecimal digits stand for, large or small ones.
 - [`bytes.base64_encode(b: List | String, url: Bool := false): String`](bytes.md#base64_encode): Bytes in Base64 (RFC 4648), with `=` at the end where it is needed: letters and digits that pass where only text may, four for three bytes.
 - [`bytes.base64_decode(s: String, url: Bool := false): List`](bytes.md#base64_decode): The bytes that a text in Base64 stands for.
+- [`bytes.utf8_error(b: List | String, from: Int := 0): Int`](bytes.md#utf8_error): Where bytes stop being a text in UTF-8: the place of the first one that cannot stand there, or -1 when all of them are a text.
+- [`bytes.utf8_text(b: List | String): String`](bytes.md#utf8_text): The text that bytes are in UTF-8, with the sign U+FFFD, a question mark in a black diamond, in place of what is none, as browsers show it.
 - [`bytes.read_u16_le(b: List, off: Int): Int`](bytes.md#read_u16_le): The number in the 2 bytes from `off` on, lowest first.
 - [`bytes.read_u16_be(b: List, off: Int): Int`](bytes.md#read_u16_be): The number in the 2 bytes from `off` on, highest first.
 - [`bytes.read_u32_le(b: List, off: Int): Int`](bytes.md#read_u32_le): The number in the 4 bytes from `off` on, lowest first.

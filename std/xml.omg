@@ -22,7 +22,9 @@
 # **From strangers.** Nothing is ever loaded: no other file and no address. Of a DTD at the
 # front of the file only short texts are taken, `<!ENTITY name "text">`. An entity that is
 # made of others, that has elements in it or that lies somewhere else is a ValueError when it
-# is used, so a small file cannot become a large one. The other rules in a DTD are passed over.
+# is used, so a small file cannot become a large one. Of the rules for attributes, `<!ATTLIST ...>`,
+# the usual values are taken: an element without an attribute that has one gets it. All other
+# rules in a DTD are passed over.
 #
 # **Names** are as they are written in the file, with their prefix: "dc:creator". Whoever
 # wrote the file chose that prefix, and only the address behind it says what is meant. So a
@@ -151,6 +153,11 @@ proc _shown(b: Bytes, from: Int, to: Int): String {
     return bytes_to_string(to_bytes(_clean(b[from:to - from > 40 ? from + 40 : to]))) + (to - from > 40 ? "..." : "")
 }
 
+proc _short_name(name: String | Bytes): String {
+    alloc b: Bytes := type_of(name) == 4 ? string_bytes(name) : name
+    return _shown(b, 0, length(b))
+}
+
 # The same with U+FFFD for all that is no UTF-8 and for letters that XML does not have.
 proc _clean(b: Bytes): Bytes {
     alloc at := 0
@@ -206,6 +213,7 @@ proc _put(out: Bytes, k: Int, c: Int): Int {
 alloc _XML := "http://www.w3.org/XML/1998/namespace"
 alloc _XMLNS := "http://www.w3.org/2000/xmlns/"
 alloc _READ := {names: none, comments: false, blanks: true, deepest: 1000, entities: none}
+alloc _DEEPEST := 10_000                # elements inside of one another that are gone through
 alloc _MOST_ATTRIBUTES := 10_000        # of one element
 alloc _MOST_ADDED := 8_388_608          # bytes that the entities of a file may add to it
 alloc _NONE := to_bytes([])
@@ -295,6 +303,9 @@ class Reader {
     alloc _scopes: List := []           # [deep, prefixes, elements, attributes] from before an element changed them
     alloc _entities: Dict? := none      # name: its bytes, or false for one that is not taken
     alloc _added: Int := 0
+    # What a DTD says about the attributes of an element: [[name, value or none, is it any text?]].
+    alloc _usual: Dict? := none
+    alloc _blame: Int := -1             # where an error in such a name is shown
 
     proc init(source: String | List | Int | Dict, options: Dict := {}) {
         self._begin("xml.Reader", dict.options(options, _READ, "xml.Reader"))
@@ -487,7 +498,7 @@ class Reader {
         alloc at := self._at
         if at >= n {
             if not self._last { return 0 }
-            if self.deep > 0 { self._fail(at, f"<{bytes_to_string(self._open[-1].bytes)}> does not end") }
+            if self.deep > 0 { self._fail(at, f"<{_short_name(self._open[-1].bytes)}> does not end") }
             if self._root == 0 { self._fail(at, "there is no element in it") }
             self.kind := ""
             return 2
@@ -517,7 +528,7 @@ class Reader {
             self._at := end
             return 3
         }
-        if end >= n { self._fail(n, f"<{bytes_to_string(self._open[-1].bytes)}> does not end") }
+        if end >= n { self._fail(n, f"<{_short_name(self._open[-1].bytes)}> does not end") }
         if not self._blanks and kinds[b[at]] & _BLANK != 0 {
             alloc i := at
             loop i < end and kinds[b[i]] & _BLANK != 0 { i += 1 }
@@ -605,7 +616,7 @@ class Reader {
     proc _entity(name: String, at: Int, b: Bytes, end: Int): Bytes {
         alloc told := self._entities == none ? none : dict.get(self._entities, name)
         if told == none { self._fail(at, f"&{_shown(b, at + 1, end)}; is explained nowhere") }
-        if told == false { self._fail(at, f"&{name}; stands for more than a short text, which is not taken") }
+        if told == false { self._fail(at, f"&{_short_name(name)}; stands for more than a short text, which is not taken") }
         self._added += length(told)
         if self._added > _MOST_ADDED { self._fail(at, "its entities make it too large") }
         return told
@@ -623,7 +634,7 @@ class Reader {
         if self.deep == 0 { self._fail(from - 2, "an element ends that did not begin") }
         alloc known := self._open[-1]
         if not _same(b, from, to, known.bytes) {
-            self._fail(from - 2, f"</{_shown(b, from, to)}> stands where <{bytes_to_string(known.bytes)}> has to end")
+            self._fail(from - 2, f"</{_shown(b, from, to)}> stands where <{_short_name(known.bytes)}> has to end")
         }
         self._at := at + 1
         return self._leave()
@@ -781,22 +792,34 @@ class Reader {
         if self.deep >= self._deepest { self._fail(from - 1, f"more than {self._deepest} elements are inside of one another") }
         self._first := false
         self._root := 1
-        if spaces { self._new_scope(b, many) }
+        alloc written := many
+        alloc more := none
+        if self._usual != none {
+            alloc rows := dict.get(self._usual, bytes_to_string(b[from:to]))
+            if rows != none {
+                more := self._with_usual(b, rows, many, from)
+                many += length(more)
+                for name in more { if length(name) >= 5 and _same(name, 0, 5, _WORD_XMLNS) { spaces := true } }
+            }
+        }
+        if more != none { self._blame := from }
+        if spaces { self._new_scope(b, written, more) }
         for i in 0..many {
-            alloc w := self._word(b, said[i * 4], said[i * 4 + 1], true)
+            alloc w := i < written ? self._word(b, said[i * 4], said[i * 4 + 1], true) : self._word(more[i - written], 0, length(more[i - written]), true)
             self._words[i] := w
             if many < 9 {
-                for j in 0..i { if self._words[j].key == w.key { self._fail(said[i * 4], f"the attribute '{w.name}' is there twice") } }
+                for j in 0..i { if self._words[j].key == w.key { self._fail(said[i * 4], f"the attribute '{_short_name(w.name)}' is there twice") } }
             }
         }
         if many >= 9 {
             alloc all := {}
             for i in 0..many {
                 alloc key := self._words[i].key
-                if has_key(all, key) { self._fail(said[i * 4], f"the attribute '{self._words[i].name}' is there twice") }
+                if has_key(all, key) { self._fail(said[i * 4], f"the attribute '{_short_name(self._words[i].name)}' is there twice") }
                 all[key] := true
             }
         }
+        self._blame := -1
         alloc own := self._word(b, from, to, false)
         append(self._open, own)
         self.name := own.name
@@ -808,22 +831,54 @@ class Reader {
         self._at := at + 1
         return 1
     }
-    # The element says what prefixes mean.
-    proc _new_scope(b: Bytes, many: Int) {
+    # Behind the attributes of an element those that it does not have, with their usual values. Gives
+    # their names. Of a value that is no free text the blanks count only between two words.
+    proc _with_usual(b: Bytes, rows: List, many: Int, from: Int): [Bytes] {
+        alloc said := self._said
+        alloc names := []
+        for [name, value, free] in rows {
+            alloc at := -1
+            for i in 0..many { if _same(b, said[i * 4], said[i * 4 + 1], name) { at := i } }
+            if at >= 0 {
+                if not free { self._meant[at] := _words_of(self._value(at)) }
+                continue
+            }
+            if value == none { continue }
+            alloc i := many + length(names)
+            if i >= length(self._words) {
+                if i >= _MOST_ATTRIBUTES { self._fail(from - 1, "an element has too many attributes") }
+                for _ in 0..4 { append(said, 0) }
+                append(self._words, none)
+                append(self._meant, none)
+            }
+            # (an error at one of them is shown at the element)
+            said[i * 4] := from
+            self._meant[i] := value
+            append(names, name)
+            self._added += length(name) + length(value)
+            if self._added > _MOST_ADDED { self._fail(from, "the usual values of its attributes make it too large") }
+        }
+        return names
+    }
+    # The element says what prefixes mean. `more`: the names of the attributes behind `many`, which are
+    # not in b.
+    proc _new_scope(b: Bytes, many: Int, more: List?) {
         append(self._scopes, [self.deep, self._prefixes, self._elements, self._attributes])
         self._prefixes := {**self._prefixes}
         self._elements := none
         self._attributes := none
-        for i in 0..many {
-            alloc a: Int := self._said[4 * i]
-            alloc z: Int := self._said[4 * i + 1]
-            if not _same(b, a, a + 5, _WORD_XMLNS) or z > a + 5 and b[a + 5] != 58 { continue }
-            alloc w := self._new_word(b, a, z, true)
+        for i in 0..many + (more == none ? 0 : length(more)) {
+            alloc at: Int := self._said[4 * i]
+            alloc a := i < many ? at : 0
+            alloc z: Int := i < many ? self._said[4 * i + 1] : length(more[i - many])
+            alloc text: Bytes := i < many ? b : more[i - many]
+            if z < a + 5 or not _same(text, a, a + 5, _WORD_XMLNS) or z > a + 5 and text[a + 5] != 58 { continue }
+            alloc w := self._new_word(text, a, z, true)
             alloc address := self._value(i)
             if w.prefix == "xmlns" or w.prefix == "xml" and address != _XML or w.prefix != "xml" and address in [_XML, _XMLNS] {
-                self._fail(a, f"'{w.name}' has a meaning that cannot be changed")
+                self._fail(at, f"'{_short_name(w.name)}' has a meaning that cannot be changed")
             }
-            if address == "" and w.prefix != "" { self._fail(a, f"'{w.name}' says nothing") }
+            if address == "" and w.prefix != "" { self._fail(at, f"'{_short_name(w.name)}' says nothing") }
             self._prefixes[w.prefix] := address
         }
     }
@@ -853,6 +908,7 @@ class Reader {
         if why != "" { self._fail(from, why) }
         alloc w := _Word()
         w.bytes := b[from:to]
+        if self._blame >= 0 { from := self._blame }
         alloc written := bytes_to_string(w.bytes)
         w.name := written
         w.key := written
@@ -860,7 +916,7 @@ class Reader {
         alloc prefix := colon < 0 ? "" : written[:colon]
         alloc bare := colon < 0 ? written : written[colon + 1:]
         if prefix == "xmlns" or attribute and written == "xmlns" {
-            if not attribute { self._fail(from, f"an element cannot be called '{written}'") }
+            if not attribute { self._fail(from, f"an element cannot be called '{_short_name(written)}'") }
             w.prefix := prefix == "" ? "" : bare
             w.space := _XMLNS
             return w
@@ -868,7 +924,7 @@ class Reader {
         # an attribute without a prefix belongs to its element, and to no address
         if prefix == "" and (attribute or not has_key(self._prefixes, "")) { return w }
         if not has_key(self._prefixes, prefix) {
-            self._fail(from, f"nothing explains the prefix of '{written}', as xmlns:{prefix}=\"...\" would")
+            self._fail(from, f"nothing explains the prefix of '{_short_name(written)}', as xmlns:{_short_name(prefix)}=\"...\" would")
         }
         w.space := self._prefixes[prefix]
         w.key := w.space + "}" + bare
@@ -947,16 +1003,15 @@ class Reader {
     # What stands in the [ ] of a <!DOCTYPE. Of it the short texts are taken.
     proc _rules(b: Bytes, at: Int, n: Int): Int {
         alloc kinds: Bytes := self._texts
-        alloc known := self._entities == none ? {} : {**self._entities}
+        # All of it is read again when something is still to come: a second time changes nothing.
+        if self._entities == none { self._entities := {} }
+        alloc known := self._entities
         alloc all := true
         loop true {
             at := self._over(b, at, n)
             if at >= n { return -1 }
             alloc c := b[at]
-            if c == 93 {
-                self._entities := known
-                return at + 1
-            }
+            if c == 93 { return at + 1 }
             if c == 37 {
                 # Rules from elsewhere: whatever comes behind may have another meaning, so it is not taken.
                 alloc end := bytes_find(b, 59, at)
@@ -1000,10 +1055,88 @@ class Reader {
                 end += 1
             }
             if end >= n { return -1 }
-            if entity { self._rule(b, at + 8, end, all ? known : {}) }
+            if entity { self._rule(b, at + 8, end, all ? known : {}) } elif _same(b, at, at + 9, to_bytes("<!ATTLIST")) { self._notes(b, at + 9, end, all) }
             at := end + 1
         }
     }
+    # <!ATTLIST element name type usual ...>, from behind the word to its >.
+    proc _notes(b: Bytes, from: Int, end: Int, taken: Bool) {
+        alloc at := self._apart(b, from, end)
+        alloc to := self._named(b, at, end)
+        alloc element := bytes_to_string(b[at:to])
+        alloc rows := []
+        loop self._over(b, to, end) < end {
+            at := self._apart(b, to, end)
+            to := self._named(b, at, end)
+            alloc name := b[at:to]
+            at := self._apart(b, to, end)
+            to := at
+            loop to < end and b[to] >= 65 and b[to] <= 90 { to += 1 }
+            alloc type := bytes_to_string(b[at:to])
+            if type == "NOTATION" { at := self._apart(b, to, end) }
+            if b[at] == 40 { to := self._choice(b, at, end) } elif not type in ["CDATA", "ID", "IDREF", "IDREFS", "ENTITY", "ENTITIES", "NMTOKEN", "NMTOKENS"] { self._fail(at, "this is no type of an attribute") }
+            at := self._apart(b, to, end)
+            if b[at] == 35 {
+                to := at + 1
+                loop to < end and b[to] >= 65 and b[to] <= 90 { to += 1 }
+                alloc word := bytes_to_string(b[at + 1:to])
+                if word == "REQUIRED" or word == "IMPLIED" {
+                    append(rows, [name, none, type == "CDATA"])
+                    continue
+                }
+                if word != "FIXED" { self._fail(at, "this is no rule for an attribute") }
+                at := self._apart(b, to, end)
+            }
+            if b[at] != 34 and b[at] != 39 { self._fail(at, "a value has to stand in quotes") }
+            to := bytes_find(b, b[at], at + 1)
+            if taken {
+                alloc value := self._plain(b, at + 1, to, _LOOK | _LINE | _HIGH | _NEVER, true)
+                append(rows, [name, type == "CDATA" ? value : _words_of(value), type == "CDATA"])
+            }
+            to += 1
+        }
+        if not taken { return none }
+        if self._usual == none { self._usual := {} }
+        if not has_key(self._usual, element) { self._usual[element] := [] }
+        # The first rule for an attribute counts.
+        alloc there := self._usual[element]
+        alloc seen := {bytes_to_string(row[0]): true for row in there}
+        for row in rows {
+            alloc name := bytes_to_string(row[0])
+            if has_key(seen, name) { continue }
+            seen[name] := true
+            append(there, row)
+        }
+    }
+    # Behind the blanks, of which there has to be one, and something behind them.
+    proc _apart(b: Bytes, at: Int, end: Int): Int {
+        alloc to := self._over(b, at, end)
+        if to == end { self._fail(at, "a rule of the DTD ends too early") }
+        if to == at { self._fail(at, "a blank is missing") }
+        return to
+    }
+    # Behind a name.
+    proc _named(b: Bytes, at: Int, end: Int): Int {
+        alloc to := at
+        loop to < end and self._texts[b[to]] & _NAME != 0 { to += 1 }
+        alloc why := _no_name(b, at, to, true)
+        if why != "" { self._fail(at, why) }
+        return to
+    }
+    # Behind (one | two | three).
+    proc _choice(b: Bytes, at: Int, end: Int): Int {
+        loop true {
+            alloc word := self._over(b, at + 1, end)
+            alloc to := word
+            loop to < end and self._texts[b[to]] & _NAME != 0 { to += 1 }
+            if to == word { self._fail(word, "a word is missing") }
+            at := self._over(b, to, end)
+            if at == end { self._fail(word, "a ) is missing") }
+            if b[at] == 41 { return at + 1 }
+            if b[at] != 124 { self._fail(at, "a | is missing") }
+        }
+    }
+
     # <!ENTITY name "text">, from behind the word to its >.
     proc _rule(b: Bytes, from: Int, end: Int, known: Dict) {
         alloc kinds: Bytes := self._texts
@@ -1066,6 +1199,11 @@ class Reader {
                 continue
             }
             if c == 60 { short := false }
+            if c == 13 {
+                # Lines end in one way.
+                if b[i + 1] == 10 { i += 1 }
+                c := 10
+            }
             text[k] := c
             k += 1
             i += 1
@@ -1074,6 +1212,9 @@ class Reader {
         if not other and not has_key(known, called) { known[called] := short ? text[:k] : false }
     }
 }
+
+# The words of a value with one blank between them.
+proc _words_of(value: String): String { return str_find(value, " ") < 0 ? value : list_join([word for word in str.split(value, " ") if word != ""], " ") }
 
 # The number of a &#...; or -1.
 proc _number(b: Bytes, from: Int, to: Int): Int {
@@ -1190,10 +1331,14 @@ proc _in_utf8(from: io.Reader, who: String): Dict {
         if length(b) < n { break }
     }
     alloc end := bytes_find(b, _ASKS)
-    if end < 0 { return from }
+    if end < 0 {
+        # Nobody writes so much there, but what it says about the bytes may not be passed over.
+        if length(b) >= 300 and bytes_find(b, to_bytes("encoding")) >= 0 { raise("ValueError", f"{who}: the <?xml at the front of the file does not end") }
+        return from
+    }
     alloc set := _head(b[5:end])[1]
     alloc known := set == "" ? 0 : dict.get(_SETS, _small(set))
-    if known == none { raise("ValueError", f"{who}: the file is in {set}, which is not known here") }
+    if known == none { raise("ValueError", f"{who}: the file is in '{_short_name(set)}', which is not known here") }
     if known == 3 { raise("ValueError", f"{who}: the file says that it is in {set}, and it is not") }
     return known == 0 ? from : _Other(from, known, who)
 }
@@ -1308,6 +1453,7 @@ class Element {
         alloc out := []
         alloc open := [[self.children, 0]]
         loop length(open) > 0 {
+            _look_deep(open, "Element.text")
             alloc last := open[-1]
             if last[1] == length(last[0]) {
                 list_pop(open)
@@ -1367,6 +1513,10 @@ class Element {
         return stringify(self, {**o, declaration: dict.get(options, "declaration", false)})
     }
 }
+# An element can be put into itself, and then nothing that goes through it would end.
+proc _look_deep(open: List, who: String) {
+    if length(open) > _DEEPEST { raise("ValueError", f"xml.{who}: more than {_DEEPEST} elements are inside of one another. Is one of them inside of itself?") }
+}
 proc _is_aside(e: Element): Bool { return e.name == "#comment" or e.name == "#instruction" }
 
 # The parts of a way: [names, which are **].
@@ -1412,6 +1562,7 @@ proc _find(e: Element, way: String, first: Bool): [Element] {
     alloc done := 1 << length(parts)
     alloc open := [[e.children, 0, _behind(parts, 1)]]
     loop length(open) > 0 {
+        _look_deep(open, "Element.find")
         alloc last := open[-1]
         if last[1] == length(last[0]) {
             list_pop(open)
@@ -1712,6 +1863,7 @@ class Writer {
         alloc open := [[self._children(e), 0]]
         if not self._begin(e) { return none }
         loop length(open) > 0 {
+            _look_deep(open, "Writer")
             alloc last := open[-1]
             if last[1] == length(last[0]) {
                 list_pop(open)
