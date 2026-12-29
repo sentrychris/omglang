@@ -123,7 +123,7 @@ nothing, and lists and dicts as JSON. A block sees the names of the loop around 
 | | |
 | --- | --- |
 | [`Safe`](#safe) | HTML that is right as it is: `text` is not escaped. safe() makes one. |
-| [`safe`](#safe) | A text that is HTML already, for the data of a template: it is written as it is. |
+| [`safe`](#safe-1) | A text that is HTML already, for the data of a template: it is written as it is. |
 | [`Template`](#template) | A template that was read. compile() and Loader.load() make them. |
 | [`Template.render`](#templaterender) | The text with everything filled in. |
 | [`compile`](#compile) | Read a template, to fill it in later and perhaps many times. |
