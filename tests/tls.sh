@@ -189,8 +189,10 @@ ts_stop
 
 if ts_there go && (cd tests/tls && GOFLAGS=-mod=mod GO111MODULE=off go build -o "$TS_W/others" others.go) > "$TS_W/go.log" 2>&1; then
     ts_start "$TS_W/serve.log" ready "$TS_W/serve" 22003 -1 "{$(ts_key p256),\"protocols\":[\"http/1.1\"]}"
-    assert_eq "Go's client and our server, with X25519MLKEM768 as well, and much data" \
-        "$(for ts_v in "1.3 mlkem" "1.3 x25519" "1.3 p256" "1.3 p384" "1.3 p521" "1.2 x25519" "1.2 p256" "1.2 p384" "1.2 p521"; do
+    ts_mlkem="1.3 mlkem"
+    [ "$("$TS_W/others" mlkem)" = true ] || { ts_mlkem=""; echo "  (X25519MLKEM768 against Go: skipped, Go has it from 1.24 on)"; }
+    assert_eq "Go's client and our server, ${ts_mlkem:+with X25519MLKEM768 as well, and }much data" \
+        "$(for ts_v in ${ts_mlkem:+"$ts_mlkem"} "1.3 x25519" "1.3 p256" "1.3 p384" "1.3 p521" "1.2 x25519" "1.2 p256" "1.2 p384" "1.2 p521"; do
             for ts_c in false true; do echo "TLS $ts_v $ts_c: http/1.1 true"; done; done)" \
         "$("$TS_W/others" client "$TS_PKI" 22003 2>&1)"
     assert_eq "Go's client comes back with our tickets" "hallo <nil> false
@@ -204,16 +206,18 @@ hallo <nil> true" "$("$TS_W/others" again "$TS_PKI" 22003 2>&1)"
         echo "$* | $(within 10 "$TS_W/ask" site.test@127.0.0.1 22004 "{\"ca\":\"$TS_PKI/ca.pem\",\"protocols\":[\"h2\"]$options}" hallo ${TS_TIMES:-1} 2>&1 | tr '\n' ' ')| $(tail -n 1 "$TS_W/go.log")"
         ts_stop
     }
-    assert_eq "our client and Go's server" "p256 mlkem 1.3 | TLS 1.3, ChaCha20-Poly1305, protocol h2 hallo | TLS 1.3 site.test 0 false
+    ts_group="${ts_mlkem:+mlkem}"
+    ts_group="${ts_group:-x25519}"
+    assert_eq "our client and Go's server" "p256 $ts_group 1.3 | TLS 1.3, ChaCha20-Poly1305, protocol h2 hallo | TLS 1.3 site.test 0 false
 rsa x25519 1.3 | TLS 1.3, ChaCha20-Poly1305, protocol h2 hallo | TLS 1.3 site.test 0 false
 p384 p521 1.3 | TLS 1.3, ChaCha20-Poly1305, protocol h2 hallo | TLS 1.3 site.test 0 false
-p256 mlkem 1.3 visitor | TLS 1.3, ChaCha20-Poly1305, protocol h2 hallo | TLS 1.3 site.test 1 false
+p256 $ts_group 1.3 visitor | TLS 1.3, ChaCha20-Poly1305, protocol h2 hallo | TLS 1.3 site.test 1 false
 rsa p384 1.2 visitor | TLS 1.2, ChaCha20-Poly1305, protocol h2 hallo | TLS 1.2 site.test 1 false
 p256 x25519 1.3 | TLS 1.3, ChaCha20-Poly1305, protocol h2 hallo TLS 1.3, ChaCha20-Poly1305, protocol h2, with a ticket hallo | TLS 1.3 site.test 0 true" "$(
-        ts_goes "" p256 mlkem 1.3
+        ts_goes "" p256 $ts_group 1.3
         ts_goes "" rsa x25519 1.3
         ts_goes "" p384 p521 1.3
-        ts_goes ",$(ts_key visitor)" p256 mlkem 1.3 visitor
+        ts_goes ",$(ts_key visitor)" p256 $ts_group 1.3 visitor
         ts_goes ",$(ts_key visitor-rsa)" rsa p384 1.2 visitor
         TS_TIMES=2 ts_goes "" p256 x25519 1.3)"
 fi
