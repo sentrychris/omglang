@@ -11,7 +11,8 @@ has tried, and what comes next.
 - Unmodified and with the same output as on Linux, by hand: Python, git, Perl, Ruby, PHP, gcc,
   clang, Go, Rust, gdb, strace, tmux, ffmpeg, Redis, nginx, PostgreSQL, Node.js 22, OpenJDK 21,
   tcpdump, nmap. Those files are too large, or GPL, so no suite has them. The Open POSIX test suite
-  (1,640 programs) differs in one: access times stay as with `noatime`.
+  (1,640 programs) differed in one, about access times. They are kept since then, and nobody has
+  run that suite again.
 - **One real PC runs this**, [a laptop](disks-and-devices.md#the-first-laptop). All else was seen in
   QEMU, some in Bochs. In particular nobody has tried on real machines: whether the protection
   against Meltdown, Spectre 2 and MDS holds (`apart.omg`, `guesses.omg`; no emulator can show that
@@ -155,7 +156,7 @@ Files of the kernel
   repeating a run, read what it waited for.
 - Not there: io_uring, landlock, SCHED_DEADLINE, seccomp filters that ask
   another program, hardware watchdogs, `reboot` as a call
-  (programs write to `/proc/sysrq-trigger`), access times.
+  (programs write to `/proc/sysrq-trigger`).
 - `fallocate` sets no blocks aside (ZFS answers the same way), so a disk can still become full while
   a program writes where it has asked for room.
 - The third number of `/proc/N/statm` (`SHR` in `top`) is 0, `/proc/diskstats` has the counts of
@@ -225,7 +226,7 @@ Files of the kernel
 1. On [the first laptop](disks-and-devices.md#the-first-laptop), which runs it: the last words and
    sleep.
 2. fio and pgbench beside Linux. stress-ng is done (K51).
-3. Calls that are missing (K52). Next: the time of the last access, 303 and
+3. Calls that are missing (K52). Next: 303 and
    304 (`name_to_handle_at`), `rseq`, landlock, io_uring. Then `clone` with `CLONE_VM` alone, and
    `/proc/N/pagemap`. Hardly anybody asks for 153 to 156, 163, 167, 168, 171, 216, 236 to 239, 308
    and 451. Known small differences: `KCMP_EPOLL_TFD`, `syslog` 6 to 8, and `openat2` say that they

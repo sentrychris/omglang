@@ -267,6 +267,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/fsattrs.omg`](kernel/fsattrs.omg) | Extended attributes on those volumes: small things that programs keep with a file, each under a name |
 | [`tools/os/kernel/fsdisk.omg`](kernel/fsdisk.omg) | OMGFS volumes as a whole: mounting, room, commits, and what happens when the disk refuses one |
 | [`tools/os/kernel/files.omg`](kernel/files.omg) | Open files with their pages in memory: reading ahead, writing to new blocks, and giving memory back |
+| [`tools/os/kernel/atimes.omg`](kernel/atimes.omg) | When files were used last: what counts as use, and how it gets to the disk without making it write each time |
 | [`tools/os/kernel/fs.omg`](kernel/fs.omg) | Files and directories for programs and the rest of the kernel, on whatever volume they are: paths, links, names, removing and renaming |
 | [`tools/os/kernel/fs_test.omg`](kernel/fs_test.omg) | The self-test of the filesystem |
 | [`tools/os/kernel/fat.omg`](kernel/fat.omg) | FAT32, FAT16 and FAT12, for disks that other systems use too: the order in which changes are written, long names, and directories, which are read when somebody looks into them |
@@ -827,7 +828,7 @@ What makes up root's power are 41 single rights, the capabilities of Linux, and 
 
 Only root can mount disks, write to `/proc/sysrq-trigger`, `/proc/sys/vm/drop_caches`, `/proc/sys/vm/overcommit_memory`, `/proc/sys/kernel/panic`, `/proc/sys/kernel/watchdog_thresh`, `/proc/sys/kernel/yama/ptrace_scope`, the settings in `/proc/sys/net` and `/dev/kmsg`, and listen on ports below 1024. The screen, the keyboard and the mouse are for root and group 44, a new pseudo terminal for the user who made it. The kernel does not know the names of users and groups; programs look them up in `/etc/passwd` and `/etc/group`. There are no limits on how much memory, disk or processor time a user may take, and no access control lists.
 
-The time of the last change of a file is kept with nanoseconds, from the year 1697 to 2242. The time of the last access is not kept.
+The time of the last change of a file is kept with nanoseconds, from the year 1697 to 2242. When a file was read last is kept as on Linux with `relatime`: again when it was changed since, or after a day, so that reading alone hardly makes a disk write. The new time waits in memory until something else is written to that disk, for `sync`, unmounting or the end. `mount` knows `noatime`, `nodiratime`, `strictatime` and `relatime`, also with `remount`, and a program can open a file of its user with `O_NOATIME`. On FAT and exFAT it is not kept.
 
 ### Disks From Other Systems
 
