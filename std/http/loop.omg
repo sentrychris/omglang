@@ -30,6 +30,7 @@ alloc PIECES := 64             # and after so many it is somebody else's turn,
 alloc PACKED_PIECES := 4       # or after so many that had to be packed
 alloc LINGER_MS := 500
 alloc LINGER_BYTES := 1_048_576
+alloc FIRST_MS := 500          # for a first request, once the server is about to stop
 
 alloc OPTIONS := {
     host: "127.0.0.1",
@@ -66,6 +67,19 @@ proc options_of(given: Dict): Dict {
     if o.hosts != none { o.hosts := [text.lower(name) for name in o.hosts] }
     if o.max_connections_per_address == none { o.max_connections_per_address := (o.max_connections + 3) // 4 }
     return o
+}
+
+# The lines of a traceback without the first, and without the server's own way to the program.
+proc _of_program(trace: String): [String] {
+    alloc all := [line for line in text.split(trace, "\n") if line != ""][1:]
+    alloc from := 0
+    for i, line in all {
+        if not text.starts_with(line, "  File ") { continue }
+        from := i
+        if str_find(line, "loop.omg\", line ") < 0 and str_find(line, "routes.omg\", line ") < 0 { return all[i:] }
+        if str_find(line, ", in Loop.") < 0 and str_find(line, ", in Routes.") < 0 { return all[i:] }
+    }
+    return all[from:]
 }
 
 # Is this an answer, as handlers give it?
@@ -155,6 +169,7 @@ class Loop {
         self.running := false
         self.draining := false
         self.drain_deadline := 0
+        self.last_look := false         # is there somebody to look at before the server stops?
         self.accept_after := 0          # no accepting before this time (after it failed)
         self.interrupts := 0
         self.requests := 0
@@ -186,8 +201,25 @@ class Loop {
         return none
     }
 
-    # Something that whoever runs the server should hear about.
+    # Something that whoever runs the server may want to know.
     proc note(message: String) { return self.log(f"http: {message}") }
+
+    # Something is wrong with the program or with this computer. Without a proc for the log it goes
+    # to the error output, also when nobody wants a line for each request. After the message come
+    # the lines of a traceback, when there is one.
+    proc trouble(message: String, trace: String := "") {
+        alloc lines := [text.printable(f"http: {message}")]
+        if trace != "" { lines += [text.printable(line) for line in _of_program(trace)] }
+        if type_of(self.o.log) != 1 {
+            for line in lines { self.o.log(line) }
+            return none
+        }
+        try {
+            alloc err := file_open("/dev/stderr", "a")
+            defer file_close(err)
+            file_write(err, list_join(lines, "\n") + "\n")
+        } except _ { }
+    }
 
     # --- connections -----------------------------------------------------------------------
 
@@ -562,14 +594,14 @@ class Loop {
             try {
                 alloc changed := hook(c.req, res)
                 if _is_answer(changed) { res := changed }
-            } except e { self.note(f"an after hook failed: {e}") }
+            } except e { self.trouble(f"an after hook failed: {e}", traceback()) }
         }
         if not _is_answer(res) {
-            self.note(f"the handler for {c.req.method} {c.req.path} returned no response")
+            self.trouble(f"the handler for {c.req.method} {c.req.path} returned no response")
             res := answers.error_page(500)
         }
         try { self._send(c, res) } except e {
-            self.note(f"cannot send the response for {c.req.method} {c.req.path}: {e}")
+            self.trouble(f"cannot send the response for {c.req.method} {c.req.path}: {e}", traceback())
             try { self._send(c, answers.error_page(has_key(res, "file") ? 403 : 500)) } except _ { return self.close(c) }
         }
         self._pump(c)
@@ -605,7 +637,7 @@ class Loop {
                 alloc said := e[str_find(e, ":") + 1:]
                 res := {status: 400, headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}, body: text.trim(said) + "\n"}
             } else {
-                self.note(f"{req.method} {req.path} failed: {e}")
+                self.trouble(f"{req.method} {req.path} failed: {e}", traceback())
                 res := answers.error_page(500)
             }
             alloc on_error := self.on_error
@@ -613,9 +645,11 @@ class Loop {
                 try {
                     alloc custom := on_error(req, e)
                     if _is_answer(custom) { res := custom }
-                } except e2 { self.note(f"the error handler failed too: {e2}") }
+                } except e2 { self.trouble(f"the error handler failed too: {e2}", traceback()) }
             }
         }
+        # That took its time, which the log should show.
+        self.clock()
         # The handler may have answered already through respond(), or the connection may be gone.
         if c.state != WAITING or c.serial != req.serial { return none }
         if type_of(res) == 6 and has_key(res, "pending") { return none }
@@ -746,7 +780,7 @@ class Loop {
             if not c.tls_ready and c.tls.ready {
                 c.tls_ready := true
                 c.since := self.now
-                c.deadline := self.now + self.o.idle_timeout_ms
+                c.deadline := self.now + (self.draining ? FIRST_MS : self.o.idle_timeout_ms)
             }
         } except e {
             self.note(f"TLS with {c.peer}: {e}")
@@ -828,7 +862,7 @@ class Loop {
         } elif c.state == BODY or c.state == CHUNKED {
             self._fail(c, 408, "the request body took too long")
         } elif c.state == WAITING {
-            self.note(f"{c.req.method} {c.req.path} was never answered")
+            self.trouble(f"{c.req.method} {c.req.path} was never answered")
             c.close_after := true
             self._respond(c, answers.error_page(503, "the server took too long to answer"))
         } else {
@@ -878,7 +912,7 @@ class Loop {
             try { h := tcp_accept(self.listener) } except e {
                 # Out of descriptors, most likely. Leave the rest in the system's queue and try again
                 # shortly.
-                self.note(f"cannot accept a connection: {e}")
+                self.trouble(f"cannot accept a connection: {e}")
                 self.accept_after := self.now + 100
                 return none
             }
@@ -898,7 +932,7 @@ class Loop {
                     # It may be a proxy, and then somebody has to know. Once a minute is enough.
                     if self.now >= self.tell_after {
                         self.tell_after := self.now + 60_000
-                        self.note(f"{whose} has {self.addresses[whose]} connections, and more are turned away (max_connections_per_address)")
+                        self.trouble(f"{whose} has {self.addresses[whose]} connections, and more are turned away (max_connections_per_address)")
                     }
                     continue
                 }
@@ -914,17 +948,41 @@ class Loop {
         }
     }
 
-    # Stop taking connections; the ones with a request in flight finish it.
+    # Stop taking connections; the ones with a request in flight finish it. What has already come
+    # in is a request in flight too, also when nobody has read it yet, or a new version of a
+    # program would cost some of its visitors an answer: the next turn looks for those.
     proc drain(within_ms: Int) {
         if self.draining { return false }
-        self.draining := true
-        self.drain_deadline := self.now + within_ms
-        self._stop_listening()
-        for c in self.conns {
-            if c == none { continue }
-            if c.state == HEAD and c.started == 0 { self.close(c) } else { c.close_after := true }
+        if self.listener != none {
+            # Whom the system has let in already does not know that nobody would come.
+            alloc rounds := self.o.max_connections // 64 + 1
+            alloc before := -1
+            loop rounds > 0 and self.listener != none and before != self.accepted {
+                before := self.accepted
+                self._accept()
+                rounds -= 1
+            }
         }
+        self._stop_listening()
+        self.draining := true
+        self.last_look := true
+        self.drain_deadline := self.now + within_ms
+        for c in self.conns { if c != none { c.close_after := true } }
         return true
+    }
+
+    # Close the connections that have nothing to ask. One that has never asked anything may be
+    # about to, and gets a moment.
+    proc _close_idle() {
+        self.last_look := false
+        for c in self.conns {
+            if c == none or c.state != HEAD or c.started != 0 { continue }
+            if c.served > 0 {
+                self.close(c)
+            } elif c.deadline > self.now + FIRST_MS {
+                c.deadline := self.now + FIRST_MS
+            }
+        }
     }
 
     proc _stop_listening() {
@@ -947,7 +1005,7 @@ class Loop {
             alloc t := self.timers[id]
             alloc work := t[1]
             if t[2] > 0 { t[0] := self.now + t[2] } else { dict_delete(self.timers, id) }
-            try { work() } except e { self.note(f"a timer failed: {e}") }
+            try { work() } except e { self.trouble(f"a timer failed: {e}", traceback()) }
         }
     }
 
@@ -970,7 +1028,7 @@ class Loop {
                 self.note(self.nconns == 0 ? "stopping" : f"stopping: {self.nconns} connection(s) still busy; interrupt again to stop at once")
             }
         }
-        if self.draining and (self.nconns == 0 or now >= self.drain_deadline) {
+        if self.draining and (self.nconns == 0 or now >= self.drain_deadline and not self.last_look) {
             self.halt()
             return false
         }
@@ -998,7 +1056,7 @@ class Loop {
         for _, t in self.timers { if t[0] < wake { wake := t[0] } }
         if self.draining and self.drain_deadline < wake { wake := self.drain_deadline }
         alloc wait := wake - now
-        if wait < 0 or length(self.ready) > 0 { wait := 0 }
+        if wait < 0 or length(self.ready) > 0 or self.last_look { wait := 0 }
 
         alloc got := tcp_poll(reads, writes, wait)
         now := self.clock()
@@ -1027,6 +1085,7 @@ class Loop {
                 }
             }
         }
+        if self.last_look { self._close_idle() }
         # Last, so that nobody gets the handle of a connection that was just looked at.
         if knocks and self.listener != none { self._accept() }
         if now >= wake {
@@ -1049,7 +1108,8 @@ class Loop {
     proc send(req: Dict, data): Bool {
         alloc c := self.of(req)
         if c == none or c.state != STREAM { return false }
-        if c.packer != none { data := c.packer.add(to_bytes(data)) + c.packer.flush() }
+        if type_of(data) == 5 or c.packer != none { data := to_bytes(data) }
+        if c.packer != none { data := c.packer.add(data) + c.packer.flush() }
         self._queue_body(c, data, type_of(data) == 4 ? text.byte_length(data) : length(data))
         self._pump(c)
         return c.state == STREAM
