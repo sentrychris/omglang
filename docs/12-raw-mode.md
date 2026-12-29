@@ -106,7 +106,7 @@ aarch64-linux-gnu-gcc -O2 -w -ffreestanding -fno-builtin -fno-strict-aliasing \
   `__peek`, `__poke` and global variable keeps that order on ARM too. Use
   it for a program with threads that was written for x86-64.
 - Not there: `__fsin` and the others that need a C library (`__fcos`,
-  `__ftan`, `__flog`, `__fpow` and the three with `_turns`), `__unwind`,
+  `__ftan`, `__flog`, `__fpow` and the three with `_turns`), `__unwind`, `__switch`,
   calls of Windows and C functions, and what only a kernel for x86-64
   does (ports, control and model-specific registers, descriptor tables).
   These are errors when the C is written. `__fxsave`, `__fxrstor`,
@@ -297,6 +297,7 @@ proc lock(p) {
 | `__icall0(f)` ... `__icall6(f, ...)`, `__icall8`, `__icall10` | call the proc at an address |
 | `__rsp()` `__rbp()` | the stack and frame pointers |
 | `__unwind(rsp, rbp, to, rdx, rax)` | set those registers and jump |
+| `__switch(save, sp, start)` | go over to another stack: writes to the word at `save` where this one stands, and goes on where `sp`, such a word, stands. With a `start` that is not 0 `sp` is the top of a new stack, and `start` the address of a proc that is called there and never returns |
 | `__sym("name")` | the address of something the back end lays out: `code`, `data`, `bss` in a program; `kernel_code`, `kernel_data`, `kernel_bss`, `isr_table`, `isr_common` in a kernel image |
 | `__brk()` | a breakpoint (`int3`) |
 
