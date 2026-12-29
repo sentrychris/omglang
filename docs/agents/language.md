@@ -118,6 +118,7 @@ proc near(a, b := 10, c := a + b) {   # default values, for the last parameters
     return [a, b, c]    # worked out by each call that leaves them out
 }
 near(1)                 # [1, 10, 11]; near(1, 2) gives [1, 2, 3]
+proc third(_, _, a) { return a }      # `_` for what is not used; other names only once
 
 if x < 2 {
     emit "small"
