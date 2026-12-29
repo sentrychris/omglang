@@ -351,6 +351,23 @@ Run other programs, feed them, and keep what they say. [More](process.md)
 - [`process.run(argv: [String], options: Dict := {}): Dict`](process.md#run): Run one program and wait for it.
 - [`process.text(argv: [String], options: Dict := {}): String`](process.md#text): What a program says, without the ends of lines behind it, as `$(...)` in a shell.
 
+## std/log
+
+What a program tells about its work, for whoever runs it. [More](log.md)
+
+- [`log.Logger(place: Dict, fields: Dict := {}, level: String? := none)`](log.md#logger): What writes lines that all have some fields.
+- [`with(fields: Dict, level: String? := none): Logger`](log.md#loggerwith): A logger with these fields as well, and with a level of its own if one is given.
+- [`enabled(level: String): Bool`](log.md#loggerenabled): Is a line of this level written?
+- [`close()`](log.md#loggerclose): Closes the file of `log.open`.
+- [`log.setup(options: Dict := {})`](log.md#setup): Say what is written, how and where.
+- [`log.open(options: Dict): Logger`](log.md#open): A second log, which has nothing to do with the first, such as one line for each request of a server.
+- [`log.debug(message: String, fields: Dict := {})`](log.md#debug): What only somebody who looks for a mistake wants to know.
+- [`log.info(message: String, fields: Dict := {})`](log.md#info): What happened, and was to be expected.
+- [`log.warn(message: String, fields: Dict := {})`](log.md#warn): What somebody should look at, although it went on.
+- [`log.error(message: String, fields: Dict := {})`](log.md#error): What did not work.
+- [`log.with(fields: Dict, level: String? := none): Logger`](log.md#with): A logger that writes these fields in each line, for one module or one request.
+- [`log.enabled(level: String): Bool`](log.md#enabled): Is a line of this level written?
+
 ## std/errors
 
 Taking an error apart. [More](errors.md)
