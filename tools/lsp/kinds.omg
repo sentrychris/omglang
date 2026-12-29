@@ -1,0 +1,304 @@
+;;;omg
+
+# tools/lsp/kinds.omg
+#
+# What `omg --check` finds out about the kinds of values (src/types.omg), for
+# texts that nobody has saved yet.
+#
+# This looks at a whole program again and again until nothing new turns up, which
+# takes a second for a very large one. So it is done by a second process of the same
+# program (`omg-lsp --kinds`), and the server goes on answering meanwhile. The two
+# talk through pipes: four bytes that say how long it is, then a value as
+# value_to_bytes makes it.
+#
+#     question  {number, root, texts: {path: text of a file that is open}}
+#     answer    {number, root, files: [paths], problems: [[path, line, text]]}
+#
+# The second process keeps the trees of files that have not changed, and ends
+# when nobody has asked for a minute.
+
+import "../../src/compiler.omg" as cc
+import "../../src/diagnostics.omg" as dg
+import "../../src/types.omg" as types
+import "../lib/own.omg" as own
+import "rpc.omg" as rpc
+import "space.omg" as space
+
+alloc IDLE := 60000             # ms
+
+# --- pieces of a pipe ---
+
+class Line {
+    alloc open := true
+    proc init(input, output) {
+        self.input := input
+        self.output := output
+        self.b := bytes_repeat(0, 0)
+    }
+    proc send(value) {
+        alloc b := value_to_bytes(value)
+        alloc n := length(b)
+        rpc.write_all(self.output, to_bytes([n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255, *b]))
+    }
+    # Read what is there. It waits if there is nothing.
+    proc take() {
+        alloc some := bytes_repeat(0, 0)
+        try { some := tcp_read(self.input, 1 << 20) } except e { }
+        if length(some) == 0 { self.open := false } else { self.b := to_bytes(self.b + some) }
+    }
+    # The next value, or none if it is not all there.
+    proc next() {
+        alloc b := self.b
+        if length(b) < 4 { return none }
+        alloc n := b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]
+        if length(b) < 4 + n { return none }
+        self.b := to_bytes(b[4 + n:])
+        return bytes_to_value(b[4:4 + n])
+    }
+}
+
+# --- the second process ---
+
+class Unit {
+    alloc text := none          # of an open file
+    alloc mtime := 0            # and of one on the disk
+    alloc size := 0
+    alloc ast := none           # none if it cannot be read
+    alloc imports := []
+    alloc caught := []          # [kind, line] of each `except e: Kind`
+    alloc raised := {}
+    alloc raises_any := false   # is there a raise(kind, message) with a kind that is worked out?
+    alloc used := 0
+}
+
+# What a file imports, wherever that stands.
+proc find_imports(node, out: [String]) {
+    if type_of(node) != 5 or length(node) == 0 { return none }
+    if type_of(node[0]) == 4 and node[0] == "import" and length(node) == 4 {
+        append(out, node[1])
+        return none
+    }
+    for one in node { find_imports(one, out) }
+}
+# The kinds of errors that are caught and raised, as the parser of the compiler
+# notes them for a whole program.
+proc find_kinds(unit, tokens: [List]) {
+    alloc n := length(tokens)
+    for i, t in tokens {
+        if t[0] == "EXCEPT" and i + 3 < n and tokens[i + 1][0] == "ID" and tokens[i + 2][0] == "COLON" {
+            alloc j := i + 2
+            loop j + 1 < n and (tokens[j][0] == "COLON" or tokens[j][0] == "PIPE") {
+                j += 1
+                loop tokens[j][0] == "NL" { j += 1 }
+                if tokens[j][0] == "ID" { append(unit.caught, [tokens[j][1], tokens[j][2]]) }
+                j += 1
+            }
+        } elif t[0] == "ID" and t[1] == "raise" and i + 3 < n and tokens[i + 1][0] == "LPAREN" and (i == 0 or tokens[i - 1][0] != "DOT") {
+            if tokens[i + 2][0] == "STR" and tokens[i + 3][0] == "COMMA" {
+                unit.raised[tokens[i + 2][1]] := true
+            } elif has_two(tokens, i + 2) { unit.raises_any := true }
+        }
+    }
+}
+# Is there a comma before the `)` that ends the arguments from token `i` on?
+proc has_two(tokens: [List], i: Int): Bool {
+    alloc depth := 0
+    loop i < length(tokens) {
+        alloc kind := tokens[i][0]
+        if kind == "LPAREN" or kind == "LBRACK" or kind == "LBRACE" { depth += 1 }
+        if kind == "RPAREN" or kind == "RBRACK" or kind == "RBRACE" {
+            if depth == 0 { return false }
+            depth -= 1
+        }
+        if kind == "COMMA" and depth == 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+class Checker {
+    alloc units := {}
+    alloc turn := 0
+
+    proc unit(name: String, texts: Dict) {
+        alloc known := has_key(self.units, name) ? self.units[name] : none
+        alloc open := has_key(texts, name)
+        alloc info := open ? none : space.info_of(name)
+        if not open and (info == none or info.kind != "file") { return none }
+        if known != none and (open ? known.text == texts[name] : known.text == none and known.mtime == info.mtime and known.size == info.size) { return known }
+        alloc out := Unit()
+        self.units[name] := out
+        alloc text := ""
+        if open {
+            text := texts[name]
+            out.text := text
+        } else {
+            out.mtime := info.mtime
+            out.size := info.size
+            try { text := read_file(name) } except e { return out }
+        }
+        try {
+            alloc tokens := cc.tokenize(text, name)
+            out.ast := cc.parse_program(name, tokens)
+            find_imports(out.ast, out.imports)
+            find_kinds(out, tokens)
+        } except e { out.ast := none }
+        return out
+    }
+
+    # The problems of the program that starts in `root`.
+    proc check(root: String, texts: Dict): Dict {
+        self.turn += 1
+        alloc all := {}
+        alloc wrong := false
+        alloc waiting := [root]
+        alloc units := []
+        loop length(waiting) > 0 {
+            alloc name := list_pop(waiting, 0)
+            if has_key(all, name) { continue }
+            all[name] := true
+            alloc unit := self.unit(name, texts)
+            if unit == none { continue }
+            unit.used := self.turn
+            if unit.ast == none {
+                wrong := true
+                continue
+            }
+            append(units, [name, unit.ast])
+            for raw in unit.imports { append(waiting, cc.cc_resolve_import_path(raw, name)) }
+        }
+        alloc problems := []
+        # With a file that cannot be read nothing is known for certain.
+        if not wrong {
+            for said in types.check(units) {
+                alloc one := parts_of(said)
+                if one != none { append(problems, one) }
+            }
+            self.misspelt(units, problems)
+        }
+        for name in dict_keys(self.units) { if self.units[name].used < self.turn - 8 { dict_delete(self.units, name) } }
+        return {files: dict_keys(all), problems: problems}
+    }
+
+    # Kinds of errors in an `except` that nothing raises, and that are nearly
+    # the name of one that is there (misspelt_kinds in src/diagnostics.omg).
+    proc misspelt(units: [List], problems: [List]) {
+        alloc raised := {}
+        for name in cc.ERROR_KINDS { raised[name] := true }
+        for [name, _] in units {
+            alloc unit := self.units[name]
+            if unit.raises_any { return none }
+            for kind in unit.raised { raised[kind] := true }
+        }
+        for [name, _] in units {
+            for [kind, line] in self.units[name].caught {
+                if has_key(raised, kind) { continue }
+                for known in raised {
+                    if dg.nearly(kind, known) {
+                        append(problems, [name, line, f"nothing raises '{kind}': did you mean '{known}'?"])
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+# `File "a.omg", line 3: text` as [path, line, text].
+proc parts_of(said: String): List? {
+    if said[:6] != "File \"" { return none }
+    alloc end := str_find(said, "\", line ", 6)
+    alloc colon := str_find(said, ": ", end)
+    if end < 0 or colon < 0 { return none }
+    return [said[6:end], int(said[end + 8:colon]), said[colon + 2:]]
+}
+
+# The second process: answer until the first one has gone.
+proc serve() {
+    alloc line := Line(file_open("/dev/stdin", "rb"), file_open("/dev/stdout", "wb"))
+    alloc checker := Checker()
+    loop true {
+        alloc question := line.next()
+        if question == none {
+            if not line.open or length(tcp_poll([line.input], [], IDLE)[0]) == 0 { return none }
+            line.take()
+            continue
+        }
+        alloc answer := {files: [], problems: []}
+        try { answer := checker.check(question.root, question.texts) } except e { complain(f"kinds of values: {e}") }
+        answer.number := question.number
+        answer.root := question.root
+        line.send(answer)
+    }
+}
+proc complain(text: String) {
+    try {
+        alloc h := file_open("/dev/stderr", "wb")
+        file_write(h, string_bytes(f"omg-lsp: {text}\n"))
+        file_close(h)
+    } except e { }
+}
+
+# --- the first process ---
+
+class Helper {
+    alloc line := none
+    alloc process := none
+    alloc asked := none         # the question that is being answered
+    alloc number := 0
+    alloc failed := 0           # how often it could not be started, or ended in the middle of something
+
+    # `folder` is where the second process runs: beside a `std/`, if there is one.
+    proc start(folder: String): Bool {
+        alloc command := own.again(args)
+        if command == none or self.failed > 2 { return false }
+        try {
+            alloc p := process_start([*command, "--kinds"], {stdin: "pipe", stdout: "pipe", dir: folder})
+            self.process := p.process
+            self.line := Line(p.stdout, p.stdin)
+            return true
+        } except e { self.failed += 1 }
+        return false
+    }
+    proc is_busy(): Bool { return self.asked != none }
+    # The handles to wait for.
+    proc handles(): [Int] { return self.line == none ? [] : [self.line.input] }
+
+    proc ask(folder: String, root: String, texts: Dict, about): Bool {
+        if self.line == none and not self.start(folder) { return false }
+        self.number += 1
+        self.asked := about
+        try { self.line.send({number: self.number, root: root, texts: texts}) } except e {
+            self.gone()
+            return false
+        }
+        return true
+    }
+    # Something has come: [the answer, what the question was about], or none.
+    proc hear(): List? {
+        self.line.take()
+        alloc answer := self.line.next()
+        if answer != none {
+            alloc about := self.asked
+            self.asked := none
+            return answer.number == self.number ? [answer, about] : none
+        }
+        if not self.line.open { self.gone() }
+        return none
+    }
+    proc gone() {
+        # Without a question it has only gone to rest.
+        if self.asked != none { self.failed += 1 }
+        self.asked := none
+        self.stop()
+    }
+    proc stop() {
+        if self.line == none { return none }
+        for h in [self.line.input, self.line.output] { try { tcp_close(h) } except e { } }
+        try {
+            process_stop(self.process, true)
+            process_wait(self.process, 1000)
+        } except e { }
+        self.line := none
+    }
+}
