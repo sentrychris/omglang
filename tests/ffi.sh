@@ -93,6 +93,13 @@ ffi_assert_native_paths() {
     fi
 }
 
+# Can they load what the C compiler here makes? On Windows on ARM that may be one for
+# x86-64, whose programs run there as well.
+FFI_OWN_LIBRARIES="$FFI_LIBRARIES"
+if [ "$FFI_DEFAULT_TARGET" = windows-arm64 ] && [ -n "$FFI_CC" ]; then
+    case "$("$FFI_CC" -dumpmachine 2>/dev/null)" in aarch64*) ;; *) FFI_OWN_LIBRARIES="" ;; esac
+fi
+
 # Run a program that calls `ffi_open` across every backend that supports
 # dynamic library loading on this host:
 #   - Windows x64: VM, native x64 `--build`, and `--target c` (if CC present)
@@ -928,7 +935,7 @@ check(proc() { lib.call("omg_zero", "i32:", []) })
 check(proc() { lib.bind("omg_zero", "i32:") })
 EOF
 
-        ffi_assert_dl_paths "compiled C shared library (0..6 args, floats, strings, NULL, struct ABI, zero-copy bytes)" \
+        FFI_LIBRARIES="$FFI_OWN_LIBRARIES" ffi_assert_dl_paths "compiled C shared library (0..6 args, floats, strings, NULL, struct ABI, zero-copy bytes)" \
             "$TMPDIR_TEST/ffi_clib_test.omg" \
             "SystemError
 true
@@ -1552,7 +1559,7 @@ proc main() {
 main()
 EOF
 
-        ffi_assert_dl_paths "C callbacks: 0..6 args, floats, str, void, __call__, 6-deep re-entrancy, exceptions" \
+        FFI_LIBRARIES="$FFI_OWN_LIBRARIES" ffi_assert_dl_paths "C callbacks: 0..6 args, floats, str, void, __call__, 6-deep re-entrancy, exceptions" \
             "$TMPDIR_TEST/ffi_cb_clib_test.omg" \
             "123
 42
