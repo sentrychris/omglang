@@ -33,7 +33,7 @@ before that.
 
 A file does not say in which character set it is. One of 26 old ones is
 guessed from its letters and from the language of the user, by
-[`charset_guess.omg`](../../lib/charset_guess.omg). In texts of 41 languages
+[`std/charset/guess.omg`](../../../std/charset/guess.omg). In texts of 41 languages
 it was right for each of 89 whole ones, for 98.7 % of single paragraphs,
 and for 93 % of single lines from a program's window, some of which have
 only one letter that ASCII lacks. (The texts and paragraphs were from the

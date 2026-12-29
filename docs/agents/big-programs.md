@@ -41,8 +41,7 @@ General rules for all of them:
 | `tools/lib/archives.omg` | whole archives for programs with a window. Under it `packed.omg` (unpacks gzip, bzip2, xz and Zstandard: `gz.omg`, `bz2.omg`, `xz.omg`, `zstd.omg`), `tar.omg`, `zip.omg`, and `place.omg`, which keeps what comes out inside one directory |
 | `tools/lib/lzo.omg` | unpacks LZO1X, which btrfs has |
 | `tools/lib/aes.omg`, `xts.omg`, `cbc.omg`, `argon2.omg`, `pbkdf2.omg`, `sha256.omg` | what encrypted disks need. For files and passwords of our own use `std/crypto` and `tools/lib/crypt.omg` |
-| `tools/lib/charset.omg` | about 60 character sets to Unicode and back, a piece at a time. `charset_tables.omg` is made by `make_charsets.omg` |
-| `tools/lib/charset_guess.omg` | which old character set a text without a mark is in, for the editor and the names in zip files. `charset_letters.omg` is made by `make_letters.omg` |
+| `tools/lib/make_charsets.omg`, `make_letters.omg` | make the tables of `std/charset`. Programs here that read files in pieces of their own use its parts, `std/charset/sets.omg` and `guess.omg` |
 | `tools/lib/xml.omg` | reads XML of any size, one step at a time, with namespaces, and writes it. No DTDs. Other programs have small readers of their own for what printers, scanners and drawings say |
 | `tools/lib/parts.omg` | documents of Word, Excel and LibreOffice as packages: their parts, what leads where, macros, passwords, title and author; and writing them |
 | `tools/lib/saving.omg` | writes a document that somebody works on: the old one is whole until the new one is on the disk, links stay links |
