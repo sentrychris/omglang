@@ -685,6 +685,9 @@ text/html,application/xhtml+xml,image/webp,*/*;q=0.8 | gzip, deflate" \
         "$(tr -d '\r' < tests/browser/want/js-motion-trees.txt)" "$(br_page tests/browser/pages/js/motion-trees.html)"
     assert_eq "events of transitions and animations: which, when and in which order, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-motion-events.txt)" "$(br_page tests/browser/pages/js/motion-events.html)"
+    assert_eq "window.event is there while an event is heard and not a moment longer, as in Chromium, also when memory is collected at every chance" \
+        "$(cat tests/browser/want/js-event-now.txt tests/browser/want/js-event-now.txt | tr -d '\r')" \
+        "$(br_page tests/browser/pages/js/event-now.html; br_page --collect-always tests/browser/pages/js/event-now.html)"
     assert_eq "what moves is painted alone, and the page looks as if all of it had been painted" \
         "nearly all painted in parts, 0 not as they should be" "$(br moving tests/browser/pages/moving.html 800)"
     # A page is shown as it is when what ends has ended. Nobody waits for what never ends.
