@@ -949,11 +949,13 @@ rgb(1, 1, 1)" "$(cat "$BR_W/linked/said")"
 $(tr -d '\r' < tests/browser/want/js-events.txt)
 $(tr -d '\r' < tests/browser/want/js-webs.txt)
 $(tr -d '\r' < tests/browser/want/js-handlers.txt)
+$(tr -d '\r' < tests/browser/want/js-motion-events.txt)
 $(tr -d '\r' < tests/browser/want/js-net.txt)" \
         "$(br_page --collect-always tests/browser/pages/js/dom.html)
 $(br_page --collect-always tests/browser/pages/js/events.html)
 $(br_page --collect-always tests/browser/pages/js/webs.html)
 $(br_page --collect-always tests/browser/pages/js/handlers.html)
+$(br_page --collect-always tests/browser/pages/js/motion-events.html)
 $(br_page --collect-always "$BR_AT/page/net.html")"
     assert_eq "with --no-js the scripts of a page do not run" "" \
         "$("$BR_W/browser" --no-js --console --dump tests/browser/pages/js/dom.html 2>&1 | tr -d '\r' | sed '/^<!DOCTYPE/,$d;/^<html>/,$d')"
