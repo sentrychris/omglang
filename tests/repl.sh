@@ -118,7 +118,7 @@ true" \
 emit 1 == 1 and
     2 == 2
 quit')"
-assert_contains "an empty line behind an operator" "SyntaxError: Unexpected token 'newline' on line 2" \
+assert_contains "an empty line behind an operator" "SyntaxError: Unexpected token 'newline' on line 1" \
     "$(run_repl 'emit 1 +
 
 emit 5
@@ -141,12 +141,9 @@ quit')"
 section "REPL: error recovery"
 
 # An undefined name triggers an error but the REPL keeps going.
-# Each turn compiles to its own chunk anchored at line 2 of <repl> (the
-# synthesized header takes line 1), and the new traceback format prepends
-# the `Traceback (most recent call last):` header + a single
-# `File "<repl>", line 2, in <top-level>` frame above the error.
+# Lines are counted from the first one that was typed for this turn.
 assert_eq "undefined name doesn't kill REPL" "Traceback (most recent call last):
-  File \"<repl>\", line 2, in <top-level>
+  File \"<repl>\", line 1, in <top-level>
 UndefinedIdentError: nope
 99" \
     "$(run_repl 'alloc keep := 99
@@ -156,7 +153,7 @@ quit')"
 
 # Division by zero is catchable in subsequent turns.
 assert_eq "div0 reported, REPL continues" "Traceback (most recent call last):
-  File \"<repl>\", line 2, in <top-level>
+  File \"<repl>\", line 1, in <top-level>
 ZeroDivisionError: integer division or modulo by zero
 hello" \
     "$(run_repl 'alloc x := 1 / 0
@@ -165,11 +162,11 @@ quit')"
 
 # After an error in a proc the next line is at the top level again.
 assert_eq "an error in a proc leaves the proc" "Traceback (most recent call last):
-  File \"<repl>\", line 2, in <top-level>
-  File \"<repl>\", line 3, in inner
+  File \"<repl>\", line 1, in <top-level>
+  File \"<repl>\", line 2, in inner
 ZeroDivisionError: integer division or modulo by zero
 Traceback (most recent call last):
-  File \"<repl>\", line 2, in <top-level>
+  File \"<repl>\", line 1, in <top-level>
 UndefinedIdentError: held" \
     "$(run_repl 'proc inner(held) {
     return 1 // held
@@ -180,7 +177,7 @@ quit')"
 
 # A variable keeps its type from one line to the next.
 assert_eq "a type holds on later lines" "Traceback (most recent call last):
-  File \"<repl>\", line 2, in <top-level>
+  File \"<repl>\", line 1, in <top-level>
 TypeError: n must be Int, not String
 4" \
     "$(run_repl 'alloc n: Int := 3
