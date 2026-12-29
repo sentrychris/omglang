@@ -27,6 +27,12 @@ password of somebody who may change the system.
 would be older than the disk; not when the disk is marked as "to be checked"; not when something
 does not fit together. Then the files are shown to be read, with a sentence that says why.
 
+**Inside of BitLocker it is the same.** Most new computers with Windows have encrypted disks. What is
+written there is encrypted as Windows does it, sector by sector, and only when Windows has finished
+encrypting all of the disk and the three lists of its keys say the same. Where those are, nothing is
+ever written: NTFS has to know these places as in use, or nothing can be changed. The key is asked
+for again, because nobody has kept it.
+
 **The mark comes first.** Before the first change the disk is marked as "to be checked", and the
 mark goes when everything is written: a second after the last change, ten seconds after the first
 at the latest, and at `umount`. If the power fails in between, Windows checks the disk by itself.
@@ -44,8 +50,6 @@ there is one way to do that and not one for each kind of change.
   many have been, this can be decided again.
 - **A journal that Windows understands.** Its format is not described, and a wrong one is worse
   than none. The price is a check by Windows after a power cut.
-- **In disks with BitLocker.** That is another layer that would have to write, and the disk of a
-  Windows that is only asleep is the usual case there. Later, if somebody needs it.
 
 ## Consequences
 
