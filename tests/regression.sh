@@ -502,6 +502,19 @@ assert_eq "with every back end" "$(echo $SEVERAL | wc -w | tr -d ' ') programs, 
     "$(cd "$REPO_ROOT" && "$OMG_NATIVE" --build tests/regression/several_programs.omg "$TMPDIR_TEST/several_programs" > /dev/null &&
         "$TMPDIR_TEST/several_programs" $SEVERAL 2>&1 | tail -5 | tr -d '\r')"
 
+# === Only a program that makes coroutines carries them ====================
+section "Regression: a program without coroutines has nothing of them"
+printf ';;;omg\nproc twice(work, x) { return work(work(x)) }\nemit twice(proc(x) { return x + 1 }, 1)\n' > "$TMPDIR_TEST/without.omg"
+printf ';;;omg\nalloc c := co_make(proc() { co_rest(3) })\nco_run(c)\nemit co_value(c)\n' > "$TMPDIR_TEST/with.omg"
+for co_name in without with; do
+    "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/$co_name.omg" "$TMPDIR_TEST/$co_name.js" > /dev/null
+    "$OMG_NATIVE" --emit-c "$TMPDIR_TEST/$co_name.omg" "$TMPDIR_TEST/$co_name.c" > /dev/null
+done
+assert_eq "the plain JavaScript has no generators" "0 of 1" \
+    "$(grep -c 'function\*\|omg_co_\|class OmgCo' "$TMPDIR_TEST/without.js") of $(grep -c 'class OmgCo' "$TMPDIR_TEST/with.js")"
+assert_eq "the plain C does not ask for stacks" "0 of 1" \
+    "$(grep -c '^#define OMG_COROUTINES' "$TMPDIR_TEST/without.c") of $(grep -c '^#define OMG_COROUTINES' "$TMPDIR_TEST/with.c")"
+
 # === Every operator with every kind of value ==============================
 # About 50,000 lines. Nothing says what they should be, only that each way
 # of running the program prints the same ones.
