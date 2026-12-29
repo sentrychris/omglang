@@ -98,7 +98,10 @@ Files: `open_file(win, options, fn)`, `save_file(win, options, fn)` and
 `choose_folder(win, options, fn)` give `fn` a path. The options are a
 dict, `{}` at least: `title`, `folder`, `name`, and
 `kinds: [["Text", [".txt", ".md"]], ["All files", []]]`. What is there
-already is only replaced after a question. The table in them is
+already is only replaced after a question. With `many: true` several files can
+be opened, and `fn` gets a list of paths. `check` is a proc that is given what
+`fn` would get, and returns `""` or why it will not do: that is said, and the
+dialog stays. `on_cancel` is called when there is no answer. The table in them is
 `files.Folder` in [`files.omg`](files.omg), for programs that show
 folders themselves.
 
@@ -362,7 +365,7 @@ again. [`drag.omg`](drag.omg) says the rest.
 | [`ui.omg`](ui.omg) | the names above |
 | [`theme.omg`](theme.omg) | colours, sizes, fonts |
 | [`core.omg`](core.omg) | what every widget has, and layout |
-| [`window.omg`](window.omg) | drawing, events, focus, timers, layers |
+| [`window.omg`](window.omg) | drawing, events, focus, timers, layers. A window whose dialogs lie over a picture that something else draws, and hang from a bar (`ledge`), is [the browser's](../browser/panel.omg) |
 | [`controls.omg`](controls.omg), [`icons.omg`](icons.omg) | labels, buttons, sliders, tabs; icons drawn from lines |
 | [`edit.omg`](edit.omg), [`text.omg`](text.omg) | text and its undo; the widgets that show it |
 | [`scroll.omg`](scroll.omg), [`lists.omg`](lists.omg) | scrolling; lists and tables |
