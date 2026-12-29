@@ -144,10 +144,10 @@ on a disk for that: not here: this file is on another disk
 another number: damaged: inode N
 behind the end: damaged: something lies behind the end
 a wrong sum: damaged: inode N
-its last record: [Linux was not shut down, and its journal ends in the middle. Its latest changes may be missing here.]
-the first that is needed: [Linux was not shut down, and its journal ends in the middle. Its latest changes may be missing here.]
+its last record: [\"Linux was not shut down, and its journal ends in the middle. Its latest changes may be missing here.\"]
+the first that is needed: [\"Linux was not shut down, and its journal ends in the middle. Its latest changes may be missing here.\"]
 records: true
-with more in it than there is: [Linux was not shut down, and its journal is damaged. Its latest changes are missing here.]" \
+with more in it than there is: [\"Linux was not shut down, and its journal is damaged. Its latest changes are missing here.\"]" \
     "$("$FG_W/test" xfs "$FG_W/xfs.img" "$FG_W/xfs-crash.img" 2>&1 | tr -d '\r')"
 assert_eq "what is wrong or strange on an APFS" "as it is: nothing
 on two disks: not supported: this is a Fusion drive, whose files are on two disks
@@ -330,12 +330,12 @@ server far: not supported: a part of this volume of LVM is on another disk
 server both: not supported: a part of this volume of LVM is on another disk
 server safe: not supported: a volume of LVM of the kind raid1
 server behind: damaged: what LVM has written about this disk
-Linux files: true, [The volume root is not shown (what is on it is nothing that omg-mount can read).]
+Linux files: true, [\"The volume root is not shown (what is on it is nothing that omg-mount can read).\"]
 numbers: [true, true, true], 4, true" "$("$FG_W/test" volumes "$FG_W/ext2.img" 2>&1 | tr -d '\r')"
-assert_eq "which volumes of LVM can be changed, and what is written gets where it belongs" "both: [root, home]
-one without WRITE: [root]
-one that is being moved: [root]
-one with a snapshot: [root]
+assert_eq "which volumes of LVM can be changed, and what is written gets where it belongs" "both: [\"root\", \"home\"]
+one without WRITE: [\"root\"]
+one that is being moved: [\"root\"]
+one with a snapshot: [\"root\"]
 one on top of the other: []
 one on top of what is hidden: []
 a group to be read: []
