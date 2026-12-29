@@ -20,23 +20,17 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const oniguruma = require('vscode-oniguruma');
 const textmate = require('vscode-textmate');
 
+// The editor of the tests talks to the server in out/ (npm run build).
 await build({
-    stdin: {
-        contents: `
-            export { registerBuiltinNames } from './server/src/analysis';
-            export { BUILTINS } from './server/src/builtins';
-            export { DEFAULT_DIAGNOSTICS, diagnose } from './server/src/diagnostics';
-            export { hover } from './server/src/features';
-            export { positionAt } from './server/src/lexer';
-            export { TOKEN_MODIFIERS, TOKEN_TYPES, semanticTokens } from './server/src/semantic';
-            export { Workspace, pathToUri } from './server/src/workspace';`,
-        resolveDir: root,
-        loader: 'ts'
-    },
-    bundle: true, platform: 'node', format: 'cjs', outfile: join(root, 'out', 'preview-lib.cjs'), logLevel: 'error'
+    entryPoints: [join(root, 'test', 'client.ts')], bundle: true, platform: 'node', format: 'cjs',
+    outfile: join(root, 'out', 'preview-client.cjs'), logLevel: 'error'
 });
-const server = require(join(root, 'out', 'preview-lib.cjs'));
-server.registerBuiltinNames(server.BUILTINS.map((b) => b.name));
+const { Client, uriOf } = require(join(root, 'out', 'preview-client.cjs'));
+const samplePath = join(root, 'sample', 'wordcount.omg');
+const uri = uriOf(samplePath);
+const server = new Client(join(root, 'out', 'server.js'));
+const { capabilities } = await server.begin(join(root, 'sample'));
+const { tokenTypes, tokenModifiers } = capabilities.semanticTokensProvider.legend;
 
 const wasm = readFileSync(require.resolve('vscode-oniguruma/release/onig.wasm'));
 await oniguruma.loadWASM(wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength));
@@ -89,19 +83,18 @@ function paint(source, grammar, colorMap) {
 }
 
 /** What the language server adds: the colour of each name by what it is. */
-function paintSemantic(painted, file, theme) {
+function paintSemantic(painted, data, theme) {
     const rules = Object.entries(theme.semanticTokenColors).map(([selector, value]) => {
         const [type, ...mods] = selector.split('.');
         return { type, mods, color: typeof value === 'string' ? value : value.foreground, italic: typeof value === 'object' && value.italic };
     });
-    const data = server.semanticTokens(file);
     let line = 0;
     let ch = 0;
     for (let i = 0; i < data.length; i += 5) {
         line += data[i];
         ch = data[i] === 0 ? ch + data[i + 1] : data[i + 1];
-        const type = server.TOKEN_TYPES[data[i + 3]];
-        const mods = server.TOKEN_MODIFIERS.filter((_, b) => data[i + 4] & (1 << b));
+        const type = tokenTypes[data[i + 3]];
+        const mods = tokenModifiers.filter((_, b) => data[i + 4] & (1 << b));
         const fits = rules.filter((r) => r.type === type && r.mods.every((m) => mods.includes(m)));
         fits.sort((a, b) => b.mods.length - a.mods.length);
         if (fits.length === 0) continue;
@@ -227,15 +220,18 @@ function page(theme, opts) {
     </div></body></html>`;
 }
 
-const samplePath = join(root, 'sample', 'wordcount.omg');
 const source = readFileSync(samplePath, 'utf8').replace(/\n$/, '');
 
-function analyse(text) {
-    const ws = new server.Workspace();
-    ws.setRoots([join(root, 'sample')]);
-    const uri = server.pathToUri(samplePath);
-    ws.open(uri, text);
-    return { ws, file: ws.get(uri) };
+/** Opens the text in the server: the colours of its names, and what is wrong with it. */
+let version = 0;
+async function analyse(text) {
+    version++;
+    const textDocument = { uri, languageId: 'omg', version, text };
+    if (version > 1) server.notify('textDocument/didClose', { textDocument: { uri } });
+    server.notify('textDocument/didOpen', { textDocument });
+    const problems = (await server.until('textDocument/publishDiagnostics', (p) => p.uri === uri && p.version === version)).diagnostics;
+    const { data } = await server.request('textDocument/semanticTokens/full', { textDocument: { uri } });
+    return { data, problems };
 }
 
 const { chromium } = require('playwright');
@@ -244,7 +240,7 @@ const browser = await chromium.launch();
 async function shoot(themeFile, out, make) {
     const theme = JSON.parse(readFileSync(join(root, 'themes', themeFile), 'utf8'));
     const { grammar, colorMap } = await grammarFor(theme);
-    const html = page(theme, make(theme, grammar, colorMap));
+    const html = page(theme, await make(theme, grammar, colorMap));
     const tab = await browser.newPage({ viewport: { width: 1036, height: 600 }, deviceScaleFactor: 2 });
     await tab.setContent(html);
     await tab.screenshot({ path: join(root, 'images', out), fullPage: true });
@@ -253,28 +249,28 @@ async function shoot(themeFile, out, make) {
 }
 
 // Dark: the file as it is, with the hover for has_key open.
-await shoot('omg-dark-color-theme.json', 'preview-dark.png', (theme, grammar, colorMap) => {
-    const { ws, file } = analyse(source);
+await shoot('omg-dark-color-theme.json', 'preview-dark.png', async (theme, grammar, colorMap) => {
+    const { data } = await analyse(source);
     const painted = paint(source, grammar, colorMap);
-    paintSemantic(painted, file, theme);
+    paintSemantic(painted, data, theme);
     paintBrackets(painted, theme);
-    const at = source.indexOf('has_key');
-    const pos = server.positionAt(file.lex.lineStarts, at + 2);
-    const h = server.hover(ws, file, pos);
-    return { painted, hover: { line: pos.line, character: pos.character - 2, html: markdownHtml(h.contents.value, grammar, colorMap, theme) } };
+    const line = painted.lines.findIndex((l) => l.includes('has_key'));
+    const character = painted.lines[line].indexOf('has_key');
+    const h = await server.request('textDocument/hover', { textDocument: { uri }, position: { line, character: character + 2 } });
+    return { painted, hover: { line, character, html: markdownHtml(h.contents.value, grammar, colorMap, theme) } };
 });
 
 // Light: two slips typed into the same file, and what the server says about them.
-await shoot('omg-light-color-theme.json', 'preview-light.png', (theme, grammar, colorMap) => {
+await shoot('omg-light-color-theme.json', 'preview-light.png', async (theme, grammar, colorMap) => {
     const slipped = source
         .replace('tally(text.lower(word))', 'tally(text.lower(word), 1)')
         .replace('emit word + "\\t" + counts[word]', 'emit word + "\\t" + count[word]');
-    const { ws, file } = analyse(slipped);
+    const { data, problems } = await analyse(slipped);
     const painted = paint(slipped, grammar, colorMap);
-    paintSemantic(painted, file, theme);
+    paintSemantic(painted, data, theme);
     paintBrackets(painted, theme);
-    const problems = server.diagnose(ws, file, server.DEFAULT_DIAGNOSTICS).filter((d) => d.severity <= 2);
-    return { painted, problems };
+    return { painted, problems: problems.filter((d) => d.severity <= 2) };
 });
 
 await browser.close();
+await server.end();
