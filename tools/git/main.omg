@@ -5,6 +5,7 @@
 # Its first words are for all commands (-C, -c, --git-dir and so on); the next
 # one is the command, or a name that the user has given to one.
 
+import "../lib/own.omg" as own
 import "../unix/lib/cmd.omg" as cmd
 import "attributes.omg" as attributes
 import "colours.omg" as colours
@@ -251,11 +252,115 @@ proc distance(a, b) {
     return row[length(b)]
 }
 
+# --- options before the name of the command ----------------------------------------------------------
+
+# `words` are those that only this program has to know, `env` what goes to the
+# programs too that it starts.
+alloc before := {words: [], env: {}}
+
+# Those that are kept in the environment.
+alloc KEPT := {"--literal-pathspecs": "GIT_LITERAL_PATHSPECS", "--glob-pathspecs": "GIT_GLOB_PATHSPECS", "--noglob-pathspecs": "GIT_NOGLOB_PATHSPECS", "--icase-pathspecs": "GIT_ICASE_PATHSPECS", "--no-replace-objects": "GIT_NO_REPLACE_OBJECTS"}
+
+proc give(name, value) {
+    alloc now := has_key(before.env, "GIT_CONFIG_PARAMETERS") ? before.env.GIT_CONFIG_PARAMETERS : env_get("GIT_CONFIG_PARAMETERS") ?? ""
+    before.env.GIT_CONFIG_PARAMETERS := now + (now == "" ? "" : " ") + config.give(name, value)
+}
+
+# Takes them from the front of `list` and returns the rest. In an `alias` are only
+# those that do not change where git works.
+proc options_of(list, alias) {
+    alloc at := 0
+    loop at < length(list) and list[at][:1] == "-" {
+        alloc w := list[at]
+        alloc from := at
+        at += 1
+        proc value(name) {
+            if w[:length(name) + 1] == name + "=" { return w[length(name) + 1:] }
+            if at >= length(list) {
+                say.err(f"no {name == "-c" ? "config string" : name == "--config-env" ? "config key" : "directory"} given for {name}\nusage: {USAGE}")
+                say.leave(129)
+            }
+            at += 1
+            return list[at - 1]
+        }
+        if w == "-c" {
+            alloc text := value("-c")
+            alloc eq := str_find(text, "=")
+            give(eq < 0 ? text : text[:eq], eq < 0 ? none : text[eq + 1:])
+            continue
+        }
+        if w[:12] == "--config-env" {
+            alloc text := value("--config-env")
+            alloc eq := length(text) - 1
+            loop eq > 0 and text[eq] != "=" { eq -= 1 }
+            if eq <= 0 { say.die(f"invalid config format: {text}") }
+            if eq == length(text) - 1 { say.die(f"missing environment variable name for configuration '{text[:eq]}'") }
+            alloc said := env_get(text[eq + 1:])
+            if said == none { say.die(f"missing environment variable '{text[eq + 1:]}' for configuration '{text[:eq]}'") }
+            give(text[:eq], said)
+            continue
+        }
+        if w == "-p" or w == "--paginate" { pager.wanted := true } elif w == "--exec-path" {
+            cmd.line("/bin")
+            say.leave(0)
+        } elif w == "--version" or w == "-v" {
+            version(list[at:])
+            say.leave(0)
+        } elif w == "--help" or w == "-h" {
+            cmd.text("usage: " + USAGE)
+            helping.put_all()
+            say.leave(0)
+        } elif w[:12] != "--exec-path=" {
+            if alias != none { say.die(f"alias '{alias}' changes environment variables.\nYou can use '!git' in the alias to do this") }
+            if has_key(KEPT, w) {
+                before.env[KEPT[w]] := "1"
+                continue
+            }
+            if w == "-C" {
+                alloc dir := value("-C")
+                if dir != "" {
+                    if not is_dir(repo.whole(dir)) { say.die(f"cannot change to '{dir}': No such file or directory") }
+                    repo.st.cwd := repo.whole(dir)
+                }
+            } elif w[:9] == "--git-dir" {
+                repo.st.asked := value("--git-dir")
+            } elif w[:11] == "--work-tree" {
+                repo.st.asked_work := value("--work-tree")
+            } elif w == "--bare" {
+                repo.st.bare := true
+            } elif w == "-P" or w == "--no-pager" {
+                pager.wanted := false
+            } elif w[:8] == "--above=" {
+                # for ourselves: this is a submodule at this path, and the user stands
+                # in the repository that it belongs to
+                repo.st.above := w[8:]
+            } elif w[:11] == "--standing=" {
+                repo.st.standing := w[11:]
+            } elif w != "--no-optional-locks" and w != "--no-advice" {
+                say.err(f"unknown option: {w}\nusage: {USAGE}")
+                say.leave(129)
+            }
+        }
+        before.words := [*before.words, *list[from:at]]
+    }
+    return list[at:]
+}
+
+# A program cannot change its own environment. So it starts once more, in the same
+# process, with what the options have put there.
+proc once_more(list) {
+    alloc env := before.env
+    before.env := {}
+    cmd.flush()
+    try { process_exec([*(own.again(args) ?? ["git"]), *before.words, *list], {env: env}) } except e { say.die(f"cannot start again: {cmd.why(e)}") }
+}
+
 proc run(list, depth) {
     alloc name := list[0]
     alloc rest := list[1:]
     if has_key(COMMANDS, name) {
         if length(rest) > 0 and rest[0] == "--help" { return run(["help", name], depth) }
+        if length(before.env) > 0 { once_more(list) }
         # settings are needed to know about the pager
         if repo.st.dir == none and not repo.find() { config.load(none, none) }
         start_pager(name)
@@ -274,14 +379,16 @@ proc run(list, depth) {
         if depth > 10 { say.die(f"alias loop detected: expansion of '{name}' does not terminate") }
         if alias[:1] == "!" {
             cmd.flush()
-            alloc more := {GIT_PREFIX: repo.st.prefix}
+            alloc more := {**before.env, GIT_PREFIX: repo.st.prefix}
             if repo.st.dir != none and (repo.st.asked != none or env_get("GIT_DIR") != none) { more.GIT_DIR := repo.st.dir }
             alloc made := process_start(["/bin/sh", "-c", alias[1:] + " \"$@\"", alias[1:], *rest], {dir: repo.st.work ?? repo.st.cwd, env: more})
             say.leave(process_wait(made.process, -1))
         }
         alloc parts := split(alias)
         if length(parts) == 0 { say.die(f"empty alias for {name}") }
-        return run([*parts, *rest], depth + 1)
+        alloc words := options_of([*parts, *rest], name)
+        if length(words) == 0 { say.die(f"empty alias for {name}") }
+        return run(words, depth + 1)
     }
     alloc list := alike(name)
     alloc how := config.get("help.autocorrect", "0")
@@ -304,78 +411,14 @@ proc main() {
     store.st.find_swaps := proc() { return repo.st.dir == none ? {} : {r[0][13:]: r[1] for r in refs.list("refs/replace/")} }
     if env_get("GIT_NO_REPLACE_OBJECTS") != none { store.st.plain := true }
     repo.start()
-    alloc list := args[1:]
-    alloc at := 0
-    loop at < length(list) and list[at][:1] == "-" {
-        alloc w := list[at]
-        at += 1
-        proc value(name) {
-            if w[:length(name) + 1] == name + "=" { return w[length(name) + 1:] }
-            if at >= length(list) {
-                say.err(f"no {name == "-C" ? "directory" : name == "--git-dir" or name == "--work-tree" ? "directory" : "config string"} given for {name}\nusage: {USAGE}")
-                say.leave(129)
-            }
-            at += 1
-            return list[at - 1]
-        }
-        if w == "-C" {
-            alloc dir := value("-C")
-            if dir != "" {
-                if not is_dir(repo.whole(dir)) { say.die(f"cannot change to '{dir}': No such file or directory") }
-                repo.st.cwd := repo.whole(dir)
-            }
-        } elif w == "-c" {
-            config.give(value("-c"))
-        } elif w[:12] == "--config-env" {
-            alloc text := value("--config-env")
-            alloc eq := length(text) - 1
-            loop eq > 0 and text[eq] != "=" { eq -= 1 }
-            config.give(text[:eq] + "=" + (env_get(text[eq + 1:]) ?? ""))
-        } elif w[:9] == "--git-dir" {
-            repo.st.asked := value("--git-dir")
-        } elif w[:11] == "--work-tree" {
-            repo.st.asked_work := value("--work-tree")
-        } elif w == "--bare" {
-            repo.st.bare := true
-        } elif w == "-p" or w == "--paginate" {
-            pager.wanted := true
-        } elif w == "-P" or w == "--no-pager" {
-            pager.wanted := false
-        } elif w[:8] == "--above=" {
-            # for ourselves: this is a submodule at this path, and the user stands
-            # in the repository that it belongs to
-            repo.st.above := w[8:]
-        } elif w[:11] == "--standing=" {
-            repo.st.standing := w[11:]
-        } elif w == "--no-replace-objects" {
-            store.st.plain := true
-        } elif w == "--literal-pathspecs" {
-            repo.st.literal := true
-        } elif w == "--no-optional-locks" or w == "--glob-pathspecs" or w == "--noglob-pathspecs" or w == "--icase-pathspecs" or w == "--no-advice" {
-            continue
-        } elif w == "--version" or w == "-v" {
-            version(list[at:])
-            say.leave(0)
-        } elif w[:12] == "--exec-path=" {
-            continue
-        } elif w == "--exec-path" {
-            cmd.line("/bin")
-            say.leave(0)
-        } elif w == "--help" or w == "-h" {
-            cmd.text("usage: " + USAGE)
-            helping.put_all()
-            say.leave(0)
-        } else {
-            say.err(f"unknown option: {w}\nusage: {USAGE}")
-            say.leave(129)
-        }
-    }
-    if at >= length(list) {
+    config.passed()
+    alloc list := options_of(args[1:], none)
+    if length(list) == 0 {
         cmd.text("usage: " + USAGE)
         helping.put_all()
         say.leave(1)
     }
-    try { run(list[at:], 0) } except e {
+    try { run(list, 0) } except e {
         # what nobody expected: nothing may stay locked behind it
         say.err(f"git: {cmd.why(e)}\n")
         say.leave(128)
