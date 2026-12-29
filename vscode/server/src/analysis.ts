@@ -1485,7 +1485,7 @@ class Walker {
             }
             if (doc?.maxArgs === 2 && e.args.length > 1) {
                 const kind = e.args[0];
-                if (kind.type === 'str' && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(kind.value)) {
+                if (kind.type === 'str' && !/^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*$/.test(kind.value)) {
                     f.diagnostics.push({
                         severity: 'error', code: 'syntax',
                         message: "The kind of an error is a name such as 'ValueError'",
