@@ -169,7 +169,7 @@ mac_all() {
     conformance_backend macos "$MAC_TARGET"
 
     section "Machine code for $MAC_TARGET, in a stand-in: programs that start others"
-    for name in process_test exec_test signals_test terminal_test address_test udp_test local_test std_test workers_test shared_test segments_test; do
+    for name in tasks_test process_test exec_test signals_test terminal_test address_test udp_test local_test std_test copies_test workers_test shared_test segments_test; do
         if ! mac_build "tests/process/$name.omg" "$MAC_D/$name" > "$MAC_W/log" 2>&1; then
             fail "$name builds for $MAC_TARGET" "$(cat "$MAC_W/log")"
             continue
