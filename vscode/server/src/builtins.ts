@@ -642,6 +642,27 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         see: ['value_to_bytes']
     }),
     b({
+        name: 'bytes_find',
+        category: 'Strings and collections',
+        signatures: ['bytes_find(b, what)', 'bytes_find(b, what, from)'],
+        params: [
+            { name: 'b', doc: 'The byte list to look in.' },
+            { name: 'what', doc: 'A byte as a number, a text, or a byte list.' },
+            { name: 'from', doc: 'Index to start from. Negative values count from the end.' }
+        ],
+        minArgs: 2, maxArgs: 3,
+        summary: 'First index where `what` stands in the byte list `b`, or `-1` if nowhere.',
+        details: 'Of a text its UTF-8 is looked for. An empty `what` is found at `from`.',
+        returns: 'An int index, or `-1`.',
+        returnType: 'int',
+        raises: [
+            'TypeError: `b` is not a byte list, or `what` is something else.',
+            'ValueError: `what` is a number that is no byte.'
+        ],
+        example: 'alloc b := to_bytes("one, two")\nemit bytes_find(b, 44)        # → 3\nemit bytes_find(b, "two")     # → 5\nemit bytes_find(b, "o", 1)    # → 7',
+        see: ['str_find', 'bytes_copy']
+    }),
+    b({
         name: 'bytes_copy',
         category: 'Strings and collections',
         signatures: ['bytes_copy(src, from, dst, to, count)'],
