@@ -1,0 +1,356 @@
+;;;omg
+
+# tests/foreign/ntfs_check.omg
+#
+# Whether an NTFS is all right, as strictly as Windows' own chkdsk and in some things more: each
+# record, where each file is, that no cluster has two owners and none is lost, that the names in
+# directories are in order and those of the files, and what the filesystem keeps in its lists.
+#
+#     alloc wrong := check.look(d, none)    # sentences, none when all is well
+#
+# Only the bytes of the disk count: nothing of what a writer remembers is asked.
+
+import "../../tools/os/foreign/disk.omg" as disk
+import "../../tools/os/foreign/ntfs.omg" as ntfs
+
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+alloc u48 := disk.u48
+alloc u64 := disk.u64
+alloc MOST := 40
+
+class Check extends ntfs.Ntfs {
+    # Sizes and times are in directories as well. Windows itself does not always put them right
+    # there. So `loose` has the files where they may be wrong, or is none when nothing is said of them.
+    proc init(d, loose) {
+        super.init(d)
+        self.loose := loose
+        self.found := {}                # those where they are
+        self.wrong := []
+        self.owner := {}
+        self.used := bytes_repeat(0, self.count)
+        self.named := {}
+        self.links := {}
+        alloc up := self._stretch(self._stream(self._parts_of(10), ntfs.DATA, ""), 0, 131072)
+        self.up := [u16(up, i * 2) for i in 0..65536]
+    }
+
+    proc say(text) {
+        if length(self.wrong) < MOST { append(self.wrong, text) }
+        return none
+    }
+
+    proc all() {
+        alloc n := self.table.size // self.record
+        alloc map := self._stretch(self._stream(self._parts_of(0), ntfs.BITMAP, ""), 0, (n + 7) // 8)
+        self.records := {}
+        for k in 0..n {
+            alloc b := self._stretch(self.table, k * self.record, self.record)
+            alloc in_use := map[k // 8] >> (k % 8) & 1 == 1
+            alloc there := false
+            if b[:4] == string_bytes("FILE") {
+                try { b := self._fixed(b, "FILE") } except e {
+                    self.say(f"record {k}: {e}")
+                    continue
+                }
+                there := u16(b, 0x16) & 1 == 1
+                if there and u32(b, 0x2C) != k and u16(b, 4) == 0x30 and (k < 16 or k > 23) { self.say(f"record {k} says it is {u32(b, 0x2C)}") }
+            }
+            if there != in_use and (there or k >= 24) { self.say(f"record {k}: in use {there}, but in the list {in_use}") }
+            if there { self.records[k] := b }
+        }
+        for k, b in self.records { self._record_is_right(int(k), b) }
+        for k, b in self.records { if u48(b, 0x20) == 0 { self._file(int(k), b) } }
+        for k, b in self.records {
+            if u48(b, 0x20) == 0 { continue }
+            if not (k in self.links) { self.say(f"record {k} belongs to {u48(b, 0x20)}, which does not know") }
+        }
+        for k, f in self.owner { if f.is_dir { self._directory(int(k), f) } }
+        self._all_named()
+        self._clusters()
+        self._lists()
+        self._first_ones()
+        return self.wrong
+    }
+
+    proc _record_is_right(k, b) {
+        alloc [at, end, before, ids] := [u16(b, 0x14), u32(b, 0x18), none, {}]
+        if end > self.record or u32(b, 0x1C) != self.record { self.say(f"record {k}: its length") }
+        loop u32(b, at) != 0xFFFF_FFFF {
+            alloc n := u32(b, at + 4)
+            if n < 24 or n % 8 != 0 or at + n > end - 8 { return self.say(f"record {k}: an attribute of {n} bytes at {at}") }
+            alloc [name, id] := [[u16(b, at + u16(b, at + 10) + i * 2) for i in 0..b[at + 9]], u16(b, at + 14)]
+            alloc this := {type: u32(b, at), up: [self.up[c] for c in name]}
+            if id in ids { self.say(f"record {k}: two attributes have the number {id}") }
+            ids[id] := true
+            if id >= u16(b, 0x28) { self.say(f"record {k}: attribute number {id} and the next is to be {u16(b, 0x28)}") }
+            if before != none and not _in_order(before, this) { self.say(f"record {k}: attribute {hex(this.type)} is behind {hex(before.type)}") }
+            before := this
+            if b[at + 8] == 0 {
+                alloc from := u16(b, at + 20)
+                if from % 8 != 0 or from < 24 + length(name) * 2 or from + u32(b, at + 16) > n { self.say(f"record {k}: where the value of {hex(this.type)} is") }
+                if (b[at + 22] == 1) != (this.type == 0x30) { self.say(f"record {k}: {hex(this.type)} in an index") }
+            }
+            at += n
+        }
+        if at + 8 != end { self.say(f"record {k} ends at {at + 8} and says {end}") }
+        return none
+    }
+
+    proc _file(k, b) {
+        alloc [all, list, far] := [[], none, []]
+        try {
+            alloc here := self._attributes(b, k)
+            for a in here { if a.type == ntfs.LIST { list := a } }
+            all := [[k, a] for a in here if a.type != ntfs.LIST]
+            if list != none {
+                alloc l := list.far ? self._whole(self._stream(here, ntfs.LIST, "")) : list.value
+                if list.far { append(far, ["its list", self._stream(here, ntfs.LIST, "")]) }
+                alloc [at, seen, before] := [0, {}, none]
+                loop at < length(l) {
+                    alloc n := u16(l, at + 4)
+                    alloc [type, first, other, id] := [u32(l, at), u64(l, at + 8), u48(l, at + 16), u16(l, at + 24)]
+                    alloc name := [u16(l, at + l[at + 7] + i * 2) for i in 0..l[at + 6]]
+                    if not (other in self.records) { return self.say(f"file {k}: its list names record {other}") }
+                    alloc r := self.records[other]
+                    if u16(r, 0x10) != u16(l, at + 22) { self.say(f"file {k}: record {other} is an older one") }
+                    if other != k {
+                        if u48(r, 0x20) != k or u16(r, 0x26) != u16(b, 0x10) { self.say(f"file {k}: record {other} belongs to {u48(r, 0x20)}") }
+                        self.links[other] := k
+                    }
+                    alloc mine := []
+                    for a in self._attributes(r, other) { if a.id == id and a.type == type and (a.far ? a.first : 0) == first and a.name == ntfs.utf8(l, at + l[at + 7], length(name)) { append(mine, a) } }
+                    if length(mine) != 1 { self.say(f"file {k}: {hex(type)} number {id} from {first} is not in record {other}") }
+                    seen[f"{other} {id}"] := true
+                    alloc this := {type: type, up: [self.up[c] for c in name]}
+                    if before != none and (not _in_order(before[0], this) or before[0] == this and before[1] >= first and type != 0x30) { self.say(f"file {k}: its list is not in order") }
+                    before := [this, first]
+                    if other != k { for a in mine { append(all, [other, a]) } }
+                    at += n
+                }
+                for r in [k, *[int(x) for x in dict_keys(self.links) if self.links[x] == k]] {
+                    for a in self._attributes(self.records[r], k) {
+                        if a.type != ntfs.LIST and not (f"{r} {a.id}" in seen) { self.say(f"file {k}: {hex(a.type)} in record {r} is not in its list") }
+                    }
+                }
+            }
+        } except e { return self.say(f"file {k}: {e}") }
+        alloc parts := [one[1] for one in all]
+        alloc f := {is_dir: u16(b, 0x16) & 2 != 0, parts: parts, seq: u16(b, 0x10), names: [], entries: 0, size: 0, room: 0}
+        for a in parts {
+            if a.type == 0x30 { append(f.names, a.value) }
+            if a.far and a.first == 0 {
+                try { append(far, [hex(a.type) + a.name, self._stream(parts, a.type, a.name)]) } except e { self.say(f"file {k}: {hex(a.type)} {a.name}: {e}") }
+            }
+        }
+        if length(f.names) != u16(b, 0x12) and k >= 24 { self.say(f"file {k} has {length(f.names)} names and says {u16(b, 0x12)}") }
+        if length([a for a in parts if a.type == 0x10]) != 1 { self.say(f"file {k} has no times") }
+        for [what, s] in far {
+            alloc [clusters, there] := [0, 0]
+            if what == "80$Bad" and k == 8 { continue }
+            for [first, where, n] in s.runs {
+                clusters := first + n
+                if where < 0 {
+                    if s.flags & 0x80FF == 0 { self.say(f"file {k}: {what} has a hole") }
+                    continue
+                }
+                there += n
+                for i in where..where + n {
+                    if self.used[i] != 0 { self.say(f"cluster {i} has two owners, and one is {what} of file {k}") }
+                    self.used[i] := 1
+                }
+            }
+            if s.valid > s.size { self.say(f"file {k}: {what} has more than its size") }
+            if (s.flags & 0x80FF == 0 or what == "its list") and s.size > clusters * self.cluster { self.say(f"file {k}: {what} is larger than its clusters") }
+            for a in parts {
+                if not a.far or a.first != 0 or hex(a.type) + a.name != what { continue }
+                if a.room != (a.flags & 0x80FF != 0 ? there : clusters) * self.cluster { self.say(f"file {k}: {what} says {a.room} for {there} of {clusters} clusters") }
+                f.room := a.type == 0x80 and a.name == "" ? a.room : f.room
+            }
+        }
+        alloc data := self._stream(parts, ntfs.DATA, "")
+        if data != none { f.size := data.size }
+        self.owner[k] := f
+        return none
+    }
+
+    # Every name in a directory, in order, and that all blocks in use hang in the tree.
+    proc _directory(k, f) {
+        try {
+            alloc root := self._stream(f.parts, ntfs.INDEX_ROOT, ntfs.NAMES)
+            if root == none { return self.say(f"directory {k} has no names") }
+            alloc r := self._whole(root)
+            alloc st := {blocks: self._stream(f.parts, ntfs.INDEX_BLOCKS, ntfs.NAMES), size: u32(r, 8), seen: {}, last: none, k: k, count: 0, depths: {}}
+            self._walk(st, r, 16, 0, length(r))
+            alloc bits := self._stream(f.parts, ntfs.BITMAP, ntfs.NAMES)
+            if (bits == none) != (st.blocks == none) { self.say(f"directory {k}: its blocks") }
+            if bits != none {
+                alloc map := self._whole(bits)
+                alloc n := 0
+                for i in 0..length(map) * 8 {
+                    if map[i // 8] >> (i % 8) & 1 == 0 { continue }
+                    n += 1
+                    if not (i in st.seen) { self.say(f"directory {k}: block {i} is in use, and nothing leads there") }
+                }
+                if n != length(st.seen) { self.say(f"directory {k}: {length(st.seen)} blocks, and {n} in use") }
+                if st.blocks.size % st.size != 0 { self.say(f"directory {k}: the size of its blocks") }
+            }
+        } except e { self.say(f"directory {k}: {e}") }
+        return none
+    }
+    proc _walk(st, b, head, depth, room) {
+        alloc [at, end] := [head + u32(b, head), head + u32(b, head + 4)]
+        alloc below := u32(b, head + 12) & 1 == 1
+        if end > length(b) or head + u32(b, head + 8) > room or u32(b, head + 4) > u32(b, head + 8) { self.say(f"directory {st.k}: the length of its names") }
+        alloc n := 0
+        loop true {
+            alloc [size, key, flags] := [u16(b, at + 8), u16(b, at + 10), u16(b, at + 12)]
+            if (flags & 1 == 1) != below { self.say(f"directory {st.k}: some have others below them") }
+            if at + size > end { return self.say(f"directory {st.k}: names behind the end") }
+            if below { self._below(st, u64(b, at + size - 8), depth) }
+            if flags & 2 != 0 {
+                if at + size != end { self.say(f"directory {st.k}: something behind the last name") }
+                if n == 0 and depth > 0 { self.say(f"directory {st.k}: a block without names") }
+                return none
+            }
+            n += 1
+            alloc item := b[at:at + size]
+            alloc units := [u16(item, 16 + 0x42 + i * 2) for i in 0..item[16 + 0x40]]
+            alloc this := {up: [self.up[c] for c in units], raw: units}
+            if st.last != none and _compare(st.last, this) >= 0 { self.say(f"directory {st.k}: {ntfs.utf8(item, 16 + 0x42, length(units))} is not in order") }
+            st.last := this
+            st.count += 1
+            self._entry(st.k, item)
+            at += size
+        }
+    }
+    proc _below(st, vcn, depth) {
+        alloc unit := self.cluster <= st.size ? self.cluster : 512
+        alloc i := vcn * unit // st.size
+        if vcn * unit % st.size != 0 or i in st.seen { return self.say(f"directory {st.k}: block {vcn} is used twice or is none") }
+        st.seen[i] := true
+        alloc b := self._fixed(self._stretch(st.blocks, i * st.size, st.size), "INDX")
+        if u64(b, 16) != vcn { self.say(f"directory {st.k}: block {vcn} says it is {u64(b, 16)}") }
+        return self._walk(st, b, 24, depth + 1, st.size)
+    }
+    proc _entry(dir, item) {
+        alloc k := u48(item, 0)
+        if not (k in self.owner) { return self.say(f"directory {dir} has a name for file {k}, which is not there") }
+        alloc f := self.owner[k]
+        if u16(item, 6) != f.seq { self.say(f"directory {dir}: a name is for an older file {k}") }
+        alloc v := item[16:16 + u16(item, 10)]
+        if u48(v, 0) != dir or u16(v, 6) != self.owner[dir].seq { self.say(f"directory {dir}: a name of file {k} says that it is in {u48(v, 0)}") }
+        alloc found := false
+        for name in f.names {
+            if name[0x40:] != v[0x40:] or name[:8] != v[:8] { continue }
+            found := true
+            if name != v { self._differs(k, f, f"directory {dir}: what it says of file {k} is not what that says") }
+        }
+        if not found { self.say(f"directory {dir}: file {k} does not have that name") }
+        if k >= ntfs.FIRST_USER {
+            alloc want := f.is_dir ? [0, 0] : [f.size, f.room == 0 and f.size > 0 ? (f.size + 7) // 8 * 8 : f.room]
+            if [u64(v, 48), u64(v, 40)] != want { self._differs(k, f, f"directory {dir}: file {k} has {want}, and it says {[u64(v, 48), u64(v, 40)]}") }
+            if (u32(v, 56) & 0x1000_0000 != 0) != f.is_dir { self._differs(k, f, f"directory {dir}: file {k} is a directory: {f.is_dir}") }
+        }
+        f.entries += 1
+        return none
+    }
+
+    proc _differs(k, f, text) {
+        alloc key := f"{k} {f.seq}"
+        self.found[key] := true
+        return self.loose == none or key in self.loose ? none : self.say(text)
+    }
+
+    proc _all_named() {
+        for k, f in self.owner {
+            if int(k) < 24 and int(k) > 11 { continue }
+            if f.entries != length(f.names) { self.say(f"file {k} has {length(f.names)} names, and {f.entries} are in directories") }
+            if length(f.names) == 0 { self.say(f"file {k} has no name") }
+        }
+        return none
+    }
+
+    proc _clusters() {
+        alloc bits := self._stretch(self._stream(self._parts_of(6), ntfs.DATA, ""), 0, (self.count + 7) // 8)
+        alloc [lost, taken] := [0, 0]
+        for i in 0..self.count {
+            alloc on := bits[i // 8] >> (i % 8) & 1
+            if on == self.used[i] { continue }
+            if on == 1 { lost += 1 } else { taken += 1 }
+        }
+        if lost > 0 { self.say(f"{lost} clusters are in use, and nobody has them") }
+        if taken > 0 { self.say(f"{taken} clusters are said to be free, and are not") }
+        return none
+    }
+
+    # Links and numbers of files are in lists of their own, and descriptions of who may do what.
+    proc _lists() {
+        try {
+            alloc extend := {}
+            for [name, nr, kind] in self.list(11) { extend[name] := nr & ntfs.RECORD }
+            for [file, index, type] in [["$Reparse", "$R", 0xC0], ["$ObjId", "$O", 0x40]] {
+                if not (file in extend) { continue }
+                alloc there := {}
+                for item in self._items(extend[file], index) {
+                    alloc nr := type == 0xC0 ? u48(item, 20) : u48(item, u16(item, 0))
+                    there[nr] := true
+                    if not (nr in self.owner) or length([a for a in self.owner[nr].parts if a.type == type]) == 0 { self.say(f"{file} names file {nr}, which has nothing like that") }
+                }
+                for k, f in self.owner { if length([a for a in f.parts if a.type == type]) > 0 and int(k) > 11 and not (k in there) { self.say(f"file {k} is missing in {file}") } }
+            }
+            alloc ids := {}
+            for item in self._items(9, "$SII") { ids[u32(item, 16)] := true }
+            for k, f in self.owner {
+                for a in f.parts {
+                    if a.type != 0x10 or length(a.value) < 72 { continue }
+                    if u32(a.value, 0x34) != 0 and not (u32(a.value, 0x34) in ids) { self.say(f"file {k}: who may use it is not known") }
+                }
+                if int(k) >= 24 and length([a for a in f.parts if a.type == 0x50 or a.type == 0x10 and length(a.value) >= 72]) == 0 { self.say(f"file {k} says nothing of who may use it") }
+            }
+        } except e { self.say(f"the lists: {e}") }
+        return none
+    }
+    # All items of an index that is no directory.
+    proc _items(nr, name) {
+        alloc [parts, out] := [self._parts_of(nr), []]
+        alloc root := self._whole(self._stream(parts, ntfs.INDEX_ROOT, name))
+        self._gather(root, 16, out)
+        alloc blocks := self._stream(parts, ntfs.INDEX_BLOCKS, name)
+        if blocks == none { return out }
+        alloc [size, map] := [u32(root, 8), self._whole(self._stream(parts, ntfs.BITMAP, name))]
+        for i in 0..blocks.size // size { if map[i // 8] >> (i % 8) & 1 == 1 { self._gather(self._fixed(self._stretch(blocks, i * size, size), "INDX"), 24, out) } }
+        return out
+    }
+    proc _gather(b, head, out) {
+        alloc at := head + u32(b, head)
+        loop u16(b, at + 12) & 2 == 0 {
+            append(out, b[at:at + u16(b, at + 8)])
+            at += u16(b, at + 8)
+        }
+        return none
+    }
+
+    proc _first_ones() {
+        alloc copy := u64(self.d.read(0, 512), 0x38) * self.cluster
+        for k in 0..4 { if self.d.read(copy + k * self.record, self.record) != self._stretch(self.table, k * self.record, self.record) { self.say(f"the copy of record {k} is different") } }
+        for a in self._parts_of(3) { if a.type == 0x70 and u16(a.value, 10) & 1 == 1 { self.say("it says that it has to be checked") } }
+        return none
+    }
+}
+
+proc _in_order(a, b) {
+    if a.type != b.type { return a.type < b.type }
+    return _less(a.up, b.up) <= 0
+}
+proc _less(a, b) {
+    for i in 0..(length(a) < length(b) ? length(a) : length(b)) { if a[i] != b[i] { return a[i] < b[i] ? -1 : 1 } }
+    return length(a) == length(b) ? 0 : (length(a) < length(b) ? -1 : 1)
+}
+proc _compare(a, b) {
+    alloc n := _less(a.up, b.up)
+    return n != 0 ? n : _less(a.raw, b.raw)
+}
+
+proc look(d, loose) { return Check(d, loose).all() }
+proc open(d, loose) { return Check(d, loose) }
