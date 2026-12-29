@@ -1768,6 +1768,89 @@ assert_eq "and nothing was written to the other one" "0" "$?"
 osb_failing stick "USB port 1" usb-storage,drive=os,bus=usb.0,port=1 -device qemu-xhci,id=usb
 }
 
+# === Disks that take several commands at a time =============================
+#
+# QEMU has such a disk (UASP). Its BIOS cannot start from there, so the kernel comes from
+# another one, which has no files. What such a disk can do wrong is in tests/os/usb_uas.omg.
+osb_part_uasp() {
+section "OMG-OS: USB disks that take several commands at a time"
+cp "$osb_img" "$OSB_W/uasp.img"
+cp "$osb_img" "$OSB_W/kernel.img"
+dd if=/dev/zero of="$OSB_W/kernel.img" bs=512 seek=4096 count=28672 conv=notrunc status=none
+local uas=(-device qemu-xhci,id=usb -device usb-uas,id=uas,bus=usb.0,port=1
+    -drive "if=none,id=kernel,format=raw,snapshot=on,file=$OSB_W/kernel.img" -device ide-hd,drive=kernel,bus=ide.0,bootindex=0)
+osb_start uasp - -M q35 -smp 2 "${osb_audio[@]}" "${osb_full[@]}" "${uas[@]}" \
+    -blockdev "driver=raw,node-name=disk,file.driver=file,file.locking=off,file.filename=$OSB_W/uasp.img" \
+    -blockdev "driver=raw,node-name=again,file.driver=file,file.locking=off,file.filename=$OSB_W/uasp.img" \
+    -device scsi-hd,id=hd1,bus=uas.0,drive=disk
+osb_wait '^\[OMG-OS\] Console ready'
+osb_verdict=$(osb_result "$OSB_LOG")
+case "$osb_verdict" in
+    *"RESULT PASS "*" fail=0 skip=0") pass "its files are there, self-test with nothing skipped: ${osb_verdict#*RESULT }" ;;
+    *) fail "its files are there, self-test with nothing skipped" "$osb_verdict $(osb_tail "$OSB_LOG")" ;;
+esac
+osb_type "write disk.txt on a disk"
+osb_wait '^\[TERM\] Saved' && osb_type "reboot" && osb_wait '^\[OMG-OS\] Console ready' 2 \
+    && osb_type "cat disk.txt" && osb_wait '^\[TERM\] on a disk$'
+assert_eq "a file outlasts a restart" "0" "$?"
+osb_monitor "device_del uas"
+osb_wait 'disk unplugged$'
+osb_type "write lost.txt gone"
+osb_wait '^\[TERM\] Error writing'
+assert_eq "without the disk nothing is reported as saved" "0" "$?"
+osb_plug "usb-uas,id=uas2,bus=usb.0,port=2" && osb_plug "scsi-hd,id=hd2,bus=uas2.0,drive=again" \
+    && osb_ask "qom-set /machine/peripheral/uas2 attached true"
+osb_wait '^\[TERM\] The files on the USB disk can be used now' && osb_type "write back.txt again" \
+    && osb_wait '^\[TERM\] Saved' 2
+assert_eq "and plugged in again it can be written to" "0" "$?"
+osb_stop
+assert_eq "it was not needed to do without UASP" "" "$(grep 'without UASP\|PANIC\|BUG' "$OSB_LOG")"
+assert_contains "nothing is wrong with its files" ", 0 problems" "$("$OSB_W/image" check "$OSB_W/uasp.img")"
+
+osb_failing uasp "USB port 1" scsi-hd,bus=uas.0,drive=os "${uas[@]}"
+
+# The disk of tests/fixtures/os/liar.omg knows the older way too, as real ones do. The first
+# does everything right, the second one falls silent while a file is copied, and the last one
+# never says anything, so that it is the older way from the second try on.
+if ! "$OSB_QEMU" -device help 2>/dev/null | grep -q '"usb-redir"'; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "QEMU has usb-redir" "OMG_OS_REQUIRE_QEMU is set and this QEMU cannot do that"
+    else
+        echo "  (skipped: this QEMU has no usb-redir)"
+    fi
+    return
+fi
+local liar="$OSB_W/uasp-liar" files="$OSB_W/uasp-files.img" how pid
+assert_contains "a disk with both ways builds" "built" "$("$OMG_NATIVE" --build tests/fixtures/os/liar.omg "$liar" 2>&1)"
+"$OMG_NATIVE" tests/fixtures/os/omgfs-disk.omg "$files" 1024 "$OSB_W/uasp-large" >/dev/null
+for how in uasp uaspdead uaspnever; do
+    (
+        cp "$osb_img" "$OSB_W/both-$how.img"
+        osb_start "both-$how" "$OSB_W/both-$how.img" -M q35 -device qemu-xhci,id=usb \
+            -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+            -chardev "socket,id=liar,path=$OSB_W/$how.sock,server=on,wait=off" -device usb-redir,chardev=liar,bus=usb.0
+        osb_wait '^\[OMG-OS\] Console ready'
+        timeout $((OSB_TIMEOUT * 4)) "$liar" "$OSB_W/$how.sock" "$files" 1500 "$how" > "$OSB_W/$how.txt" 2>&1 &
+        pid=$!
+        osb_wait '^\[TERM\] sdb, .* is at /media/sdb$' && osb_type "cp /media/sdb/docs/large copy" \
+            && osb_wait '^\[TERM\] Copied' && osb_type "shutdown" && osb_gone
+        osb_stop
+        kill "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+    ) &
+done
+wait
+for how in uasp uaspdead uaspnever; do
+    "$OSB_W/image" get "$OSB_W/both-$how.img" copy "$OSB_W/$how.copy" >/dev/null
+    cmp "$OSB_W/uasp-large" "$OSB_W/$how.copy"
+    assert_eq "$how: a file is copied from there" "0" "$?"
+    assert_contains "$how: and the disk was asked to use UASP" "setting 1" "$(cat "$OSB_W/$how.txt")"
+done
+assert_eq "only the one that falls silent goes on without UASP" "$OSB_W/both-uaspdead.log" \
+    "$(grep -l 'the disk goes on without UASP' "$OSB_W"/both-*.log)"
+assert_eq "nothing else went wrong" "" "$(grep -h 'PANIC\|BUG' "$OSB_W"/both-*.log)"
+}
+
 # === A stick that lies ======================================================
 #
 # tests/fixtures/os/liar.omg is the stick, which QEMU only passes on. One after the
@@ -4599,7 +4682,7 @@ osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
-OSB_PARTS="${OS_BOOT:-main programs spawn storm maps threads turns calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles pci phones usbprint braille panic broken}"
+OSB_PARTS="${OS_BOOT:-main programs spawn storm maps threads turns calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks uasp liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles pci phones usbprint braille panic broken}"
 # OS_BOOT_PART=1/2: only what the first of two computers does.
 [ -z "${OS_BOOT_PART:-}" ] || OSB_PARTS=$(part_of "$OS_BOOT_PART" os-boot/ $OSB_PARTS)
 OSB_PARTS=$(longest_first os-boot/ $OSB_PARTS)
