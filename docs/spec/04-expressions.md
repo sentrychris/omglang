@@ -249,7 +249,7 @@ emit [2.0 in [1, 2], "a" in {a: 1}, "ell" in "hello", 3 not in 0..3]    # [true,
 emit 1 in "123"                 # TypeError
 ```
 
-**[expressions.is]** `x is C` says whether `x` is an object of the class `C` or of one that extends it, and `is not` the opposite. What stands on the right has to be a class, or it is a TypeError.
+**[expressions.is]** `x is C` says whether `x` is an object of the class `C` or of one that extends it, and `is not` the opposite. What counts is the class itself, not a copy of it. What stands on the right has to be a class, or it is a TypeError.
 
 ```omg
 ;;;omg
