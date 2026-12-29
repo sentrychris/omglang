@@ -38,7 +38,11 @@ function Part($text) {
 }
 function Make($disk, $mb, $unit) {
   Part "create vdisk file=$disk maximum=$mb type=fixed`nselect vdisk file=$disk`nattach vdisk`ncreate partition primary`nformat fs=ntfs label=Test unit=$unit quick`nassign letter=X"
+  Filter
 }
+# What packs files as Windows' own programs, and shows them, is a filter above NTFS. On Windows Server it
+# looks at no disk but the first until somebody says so. Without it such files are zeros.
+function Filter() { if (-not (fltmc instances -v X: | Select-String "Wof")) { fltmc attach Wof X: | Out-Null } }
 # Now and then diskpart says "already detached" of a disk that still has its letter: its service has
 # just started and does not know of it yet. So the file says when it is over: nobody else has it open.
 function Detach($disk) {
@@ -55,6 +59,7 @@ function Attach($disk) {
   Part "select vdisk file=$disk`nattach vdisk`nselect partition 1`nassign letter=X"
   Open
   foreach ($i in 1..50) { if (Test-Path X:\) { break }; Start-Sleep -Milliseconds 200 }
+  Filter
 }
 
 # Windows encrypts it, all or only what is in use, and is asked for its password whenever it comes back.
@@ -139,11 +144,16 @@ function Change($seed) {
   }
 }
 
+function AllWays($disk) {
+  $said = & $program ways "$disk$key"
+  if (($said -split ", ").Count -ne 4) { Wrong "Windows has not packed files in all four ways" $said }
+}
 function Same($name, $disk) {
   $theirs = Tree | Sort-Object -CaseSensitive
   Detach $disk
   $different = Compare-Object -CaseSensitive $theirs (Ours $disk | Sort-Object -CaseSensitive)
   if ($different) { Wrong "$name files" ($different | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) }
+  AllWays $disk
   "$name`: $($theirs.Count) things. Packed: $(& $program ways $disk)"
   $theirs | Set-Content -Encoding utf8NoBOM "$dir\$name.txt"
 }
@@ -216,6 +226,7 @@ foreach ($kind in $kinds) {
   Fill
   if ($Locked) { Lock $kind[3] $kind[4] }
   Detach $disk
+  AllWays $disk
   Copy-Item $disk "$dir\first.vhd"
   foreach ($seed in 1..$seeds) {
     if ($seed % 4 -eq 1) { Copy-Item "$dir\first.vhd" $disk }
@@ -235,6 +246,7 @@ foreach ($kind in $kinds) {
       Attach $disk
     }
     foreach ($i in 1..50) { if (Test-Path X:\) { break }; Start-Sleep -Milliseconds 200 }
+    Filter
     $different = Compare-Object -CaseSensitive $ours (Tree | Sort-Object -CaseSensitive)
     if ($different) { Wrong "$name files" ($different | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) }
     Change $seed
