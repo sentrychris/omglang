@@ -104,7 +104,8 @@ emit [1, 2] + [3]               # [1, 2, 3]
 emit "ab" in ["ab", "cd"]       # true
 ```
 
-- `+` with a text makes a text of the other side.
+- `+` with a text makes a text of the other side. All other operators want numbers, and a text is
+  none: `"6" / 2` and `"-" * 40` are TypeErrors.
 - `and` and `or` give `true` or `false`, not one of the values. For a value in place of `none`
   there is `??`: `name ?? "nobody"`.
 - Keys of dicts are texts. `d[1]` and `d["1"]` are the same, and `d.name` is `d["name"]`.
