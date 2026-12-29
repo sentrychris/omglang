@@ -3707,14 +3707,20 @@ section "OMG-OS: a broken kernel is caught"
 
 # The scheduler never switches tasks away on a timer tick, and ring 0
 # ignores read-only pages. The second one forgets the SSE registers of the
-# task it switches to.
+# task it switches to. They are built from a source of their own: other parts
+# build from the common one at the same time, and later.
+rm -rf "$OSB_W/wrong"
+mkdir -p "$OSB_W/wrong"
+cp "$OSB_W/build_os" "$OSB_W/wrong/build_os"
+cp -r tools/os/kernel tools/os/efi "$OSB_W/wrong/"
 sed 's/ahead <= far \* tsc_per_us/0 == 0/' \
-    tools/os/kernel/mem_sched.omg > "$OSB_W/kernel/mem_sched.omg"
+    tools/os/kernel/mem_sched.omg > "$OSB_W/wrong/kernel/mem_sched.omg"
 sed 's/ | CR0_WP//' \
-    tools/os/kernel/vmm.omg > "$OSB_W/kernel/vmm.omg"
-"$OSB_W/build_os" "$OSB_W/broken" >/dev/null 2>&1
-sed 's/^ *cpu_fxrstor(.*$//' tools/os/kernel/mem_sched.omg > "$OSB_W/kernel/mem_sched.omg"
-"$OSB_W/build_os" "$OSB_W/broken2" >/dev/null 2>&1
+    tools/os/kernel/vmm.omg > "$OSB_W/wrong/kernel/vmm.omg"
+"$OSB_W/wrong/build_os" "$OSB_W/broken" >/dev/null 2>&1
+cp tools/os/kernel/vmm.omg "$OSB_W/wrong/kernel/vmm.omg"
+sed 's/^ *cpu_fxrstor(.*$//' tools/os/kernel/mem_sched.omg > "$OSB_W/wrong/kernel/mem_sched.omg"
+"$OSB_W/wrong/build_os" "$OSB_W/broken2" >/dev/null 2>&1
 osb_start broken "$OSB_W/broken.img" -snapshot \
     -fw_cfg "name=opt/omgos/cmdline,string=selftest=full"
 osb_wait '^\[SELFTEST\] RESULT'
@@ -4928,6 +4934,10 @@ for osb_p in $OSB_PARTS; do case "$OSB_ALONE" in *" $osb_p "*) ;; *) OSB_BESIDE=
 [ -z "$OSB_BESIDE" ] || side_by_side osb_part $OSB_BESIDE
 for osb_p in $OSB_PARTS; do case "$OSB_ALONE" in *" $osb_p "*) osb_part "$osb_p" ;; esac; done
 [ -z "$OSB_BESIDE" ] || show_times "part of it" "$SIDE_TIMES"
+# A part that needs another kernel makes a directory for it. In the common one it would give
+# that kernel to all parts that build after it.
+assert_eq "no part has changed the source that all of them build from" "" \
+    "$(diff -rq tools/os/kernel "$OSB_W/kernel"; diff -rq tools/os/efi "$OSB_W/efi")"
 assert_eq "no line was waited for in vain" "" "$(cat "$OSB_W/in-vain" 2>/dev/null)"
 
 trap - PIPE
