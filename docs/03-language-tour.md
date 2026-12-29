@@ -639,9 +639,8 @@ catchable with try/except. `exit_with_error("msg")` prints to stderr verbatim
 (no kind prefix) and exits 1; mostly used by `vm.omg`.
 
 `raise()` in an `except` block passes on the original error with its kind
-and message intact. The traceback shows where the error began. If the
-handler catches another error before calling `raise()`, the traceback can
-lose that location ([L46](handoff/language.md#nested-handlers)).
+and message intact. The traceback shows where the error began, also when the
+handler has caught other errors before it calls `raise()`.
 
 ```omg
 try {

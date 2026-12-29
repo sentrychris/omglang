@@ -49,15 +49,6 @@ up. On a Mac, `OMG_MAC_PROFILES=1000 tests/run.sh macos` repeats the two
 cases from the backlog, sleeping and writing 256 KiB, checking each exit,
 the output and the report. This is the count on GitHub.
 
-### Nested handlers
-
-L46. In a copy of [error_passed_on.omg](../../tests/conformance/fail/error_passed_on.omg),
-insert `try { raise("CleanupError", "ignored") } except { }` immediately
-before `raise()` in `again`. The VM, native, C and JavaScript all report
-`ConfigError`, but the traceback ends at `again` and omits `read`. Each
-runtime remembers the most recently caught error's frames. The outer
-handler needs its own copy. Check the frame list as well as the kind.
-
 ### Memory and rights of programs
 
 L47. `shared_make`, `shared_open` and `shared_remove` are segments of System V, because the X
