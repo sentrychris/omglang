@@ -153,7 +153,7 @@ Only a root that is a leaf can be without entries.
 | 2 | Small | 0 | All that is in the file, exactly as long as the file is. Only for files of up to 2004 bytes that have no kind 3. We make it for up to 1024 |
 | 3 | Stretch | Block of the file it begins at | Where a stretch of the file is: the first block (8), flags (4), how many blocks (4), and a checksum (4) for each. Flags are 0. At most 256 blocks, and none reaches over a multiple of 256 blocks of the file |
 | 4 | Name | Hash of the name | Something in this directory: its number (8), its type (1), length of its name (1), the name |
-| 5 | Attribute | Hash of its name | Length of its name (1), zero (1), of its value (2), the name, the value |
+| 5 | Attribute | Hash of its name and part | A part of an extended attribute: length of its name (1), which part it is, from 0 (1), how much of the value is here (2), the name, that much of the value |
 | 6 | Second name | Hash of directory and place | One more name of this file: the directory (8), and the place of the name there (8) |
 | 7 | Unfinished | A file's number | Of file 0. The file has no name any more, and is to be removed |
 
@@ -204,9 +204,25 @@ pipe.
 
 For a second name (kind 6), what is hashed are the 16 bytes of its contents.
 
+### Attributes
+
+The names of extended attributes have 1 to 255 bytes, any but zero, and begin with `user.`,
+`trusted.` or `security.` when programs make them. A value has up to 16384 bytes, and all
+names of one file together, each with a zero, up to 65536.
+
+What does not fit in one item is in several. Each has the whole name and its own number. An
+item of 2004 bytes, the most that there can be, has another one after it, which may be
+without any of the value. An item that is shorter is the last.
+
+The place is made as for names. For part 0 the name is hashed, for the others the name and
+one more byte, the number of the part.
+
 ### Times
 
 Seconds since 1970 in the lower 34 bits, and nanoseconds above.
+
+When a file was used can be older on the disk than what programs saw last: we write that
+only together with something else, and when the volume is unmounted.
 
 ## Removing a File
 
