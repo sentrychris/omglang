@@ -1,0 +1,952 @@
+;;;omg
+
+# tools/bluetooth/lib/host.omg
+#
+# The computer's side of Bluetooth: looks for devices, gets to know one when a person wants that, and
+# is there for those that it knows. It has an adapter that works (adapter.omg) and speaks to it
+# through hci.omg.
+#
+#     alloc h := host.Host(port, on, jobs)
+#     h.begin(known, "omg", 0x10C)        the devices that we know, our name and our class
+#
+# `on` has
+#
+#   ready(about)              {address, classic, le}: it works
+#   broken(why)               it does not, or not any more
+#   found(list)               what is near, while somebody looks: [{id, name, what, strength}, ...]
+#   ask(id, how, number)      a person has to say something: smp.omg has the ways. "pin" is the old one,
+#                             a number to be typed on the device
+#   paired(id, why, how)      getting to know it has ended, with why == "" when it went well
+#   keep(device)              to be remembered: what h.begin() gets
+#   changed(id, state)        {state, battery, why} of one that we know: "away", "joins", "here"
+#   acted(id, what)           somebody has pressed a key or moved a mouse: hid.omg
+#   note(text)                for the log
+#
+# A device is {id, kind, name, what, ...}. `id` is its address and `kind` "classic", "public" or
+# "random"; the last two are for Bluetooth LE. `what` is "keyboard", "mouse", "sound", "phone",
+# "computer" or "other".
+#
+# Who may what:
+#
+#   - Nobody gets to know this computer unless a person has asked for this device, now. A keyboard
+#     that says "I am your keyboard" types whatever it likes.
+#   - Nobody whom we do not know gets a connection, and nobody a channel before the connection is
+#     encrypted with the key that we have for this device.
+#   - When a device has lost its key, or somebody else has taken its address, we do not make a new one.
+#     The person is told, and can do that.
+
+import "std/bytes" as bytes
+import "std/dict" as dict
+import "std/list" as list
+import "../../wifi/lib/jobs.omg" as clock
+import "att.omg" as att
+import "hci.omg" as hci
+import "input.omg" as input
+import "l2cap.omg" as l2cap
+import "sdp.omg" as sdp
+import "secrets.omg" as secrets
+import "smp.omg" as smp
+
+alloc LOOK_CLASSIC := 4                 # times 1.28 s, one after the other as long as somebody looks,
+alloc LOOK_LE := 4000                   # ms
+alloc KEPT := 100                       # devices in the list of those that are near
+alloc FORGET := 30000                   # ms after which one is not near any more
+alloc CONNECTS := 12000                 # ms until a connection has to be there
+alloc SETTLES := 20000                  # and until it is encrypted
+alloc PAIRS := 90000                    # and until a person has done everything
+alloc AGAIN := 5000                     # ms until we try to reach a classic device again
+alloc SHORTEST := 7                     # bytes in a key of classic Bluetooth, as the specification has it
+
+alloc ANYBODY := to_bytes([0x33, 0x8B, 0x9E])           # "whoever is there"
+alloc COMPUTER := 0                     # who decides about time in a classic connection: we do
+
+class Host {
+    proc init(port, on, jobs) {
+        self.on := on
+        self.jobs := jobs
+        self.hci := hci.Hci(port, self, jobs)
+        self.known := {}                # by id
+        self.states := {}
+        self.near := {}
+        self.links := []
+        self.address := none
+        self.classic := false
+        self.le := false
+        self.works := false
+        self.rests := false             # the computer sleeps
+        self.looks := false             # somebody looks for devices
+        self.phase := ""                # what the radio does for that: "classic", "le" or ""
+        self.scans := none              # none, "all" for everything that is near, "known" for those we know
+        self.dialing := none            # the link that LE is connecting. There can be only one
+        self.wanted := none             # the id that a person wants to get to know
+        self.names := []                # classic devices whose name we have to ask for
+        self.asking := none
+        self.lights := [false, false]
+    }
+
+    # --- the beginning ---
+
+    proc begin(known, name, class_of_us) {
+        for d in known { self._remember(d) }
+        alloc st := {features: bytes_repeat(0, 8), le_room: [0, 0], room: [0, 0]}
+        alloc h := self.hci
+        # One that is asked for something that it does not know says so, and that is fine for most.
+        h.ask(hci.RESET, _none(), proc(s, b) { return s == 0 ? none : h._broken("it does not want to begin") })
+        h.ask(hci.READ_FEATURES, _none(), proc(s, b) {
+            if s == 0 and length(b) >= 8 { st.features := b[:8] }
+            self.classic := (st.features[4] & 0x20) == 0
+            self.le := (st.features[4] & 0x40) != 0
+            return none
+        })
+        h.ask(hci.READ_ADDRESS, _none(), proc(s, b) {
+            if s != 0 or length(b) < 6 { return h._broken("it has no address") }
+            self.address := b[:6]
+            return none
+        })
+        h.ask(hci.READ_ROOM, _none(), proc(s, b) {
+            if s == 0 and length(b) >= 5 { st.room := [bytes.read_u16_le(b, 3), bytes.read_u16_le(b, 0)] }
+            return none
+        })
+        h.ask(hci.EVENTS, bytes.from_hex("fffffbff07f8bf3d"))
+        h.ask(hci.LE_READ_ROOM, _none(), proc(s, b) {
+            if s == 0 and length(b) >= 3 { st.le_room := [b[2], bytes.read_u16_le(b, 0)] }
+            if st.room[0] == 0 and st.le_room[0] == 0 { return h._broken("it takes no data") }
+            h.has_room(st.room[0], st.room[1], st.le_room[0], st.le_room[1])
+            return self._begin(name, class_of_us, st.features)
+        })
+        return none
+    }
+    proc _begin(name, class_of_us, features) {
+        alloc h := self.hci
+        if self.le {
+            h.ask(hci.LE_EVENTS, bytes.from_hex("3f00000000000000"))
+            if self.classic { h.ask(hci.LE_HOST, to_bytes([1, 0])) }
+        }
+        if self.classic {
+            alloc b := string_bytes(name)[:200]
+            h.ask(hci.NAME, b + bytes_repeat(0, 248 - length(b)))
+            h.ask(hci.CLASS, bytes.u32_le(class_of_us)[:3])
+            h.ask(hci.SIMPLE_PAIRING, to_bytes([1]))
+            h.ask(hci.SECURE_HOST, to_bytes([1]))
+            h.ask(hci.INQUIRY_KIND, to_bytes([2]))
+            # They may sleep between two messages, which saves their batteries, and change who decides.
+            h.ask(hci.USUAL_POLICY, bytes.u16_le(5))
+        }
+        # When this has been answered, everything has.
+        return h.ask(hci.READ_VERSION, _none(), proc(s, b) {
+            self.works := true
+            self.on.ready({address: hci.address_of(self.address, 0), classic: self.classic, le: self.le})
+            for id in dict_keys(self.known) { self._state(id, "away", "") }
+            self._listen()
+            for id, d in self.known { if d.kind == "classic" { self._reach(id) } }
+            return self._turn_radio()
+        })
+    }
+    proc _none() { return to_bytes([]) }
+    proc end() {
+        self.works := false
+        for l in self.links { l.lost("the adapter is gone") }
+        self.links := []
+        return self.hci.end()
+    }
+    # From hci.omg.
+    proc broken(why) {
+        self.end()
+        return self.on.broken(why)
+    }
+
+    # --- those that we know ---
+
+    proc _remember(d) {
+        self.known[d.id] := d
+        if not has_key(self.states, d.id) { self.states[d.id] := {state: "away", battery: -1, why: "", rests: false} }
+        return none
+    }
+    proc _state(id, state, why) {
+        if not has_key(self.states, id) { return none }
+        alloc s := self.states[id]
+        s.state := state
+        s.why := why
+        return self.on.changed(id, {state: s.state, battery: s.battery, why: s.why})
+    }
+    proc forget(id) {
+        if not has_key(self.known, id) { return none }
+        dict_delete(self.known, id)
+        dict_delete(self.states, id)
+        alloc l := self._link(id)
+        if l != none { l.close("") }
+        self._listen()
+        return self._turn_radio()
+    }
+    # Somebody wants it here, or away.
+    proc connect(id) {
+        if not has_key(self.known, id) or not self.works { return none }
+        self.states[id].rests := false
+        if self._link(id) != none { return none }
+        if self.known[id].kind == "classic" { self._reach(id) }
+        return self._turn_radio()
+    }
+    proc leave(id) {
+        if not has_key(self.known, id) { return none }
+        self.states[id].rests := true
+        alloc l := self._link(id)
+        return l == none ? self._turn_radio() : l.close("")
+    }
+    proc _link(id) {
+        for l in self.links { if l.id == id { return l } }
+        return none
+    }
+    # Classic devices can only find us when we listen for them.
+    proc _listen() {
+        if not self.classic { return none }
+        alloc some := false
+        for id, d in self.known { if d.kind == "classic" { some := true } }
+        return self.hci.ask(hci.LISTEN, to_bytes([some and not self.rests ? 2 : 0]))
+    }
+    # Whether a classic device that we know is here: ask it once. Later it comes by itself.
+    proc _reach(id) {
+        if self._link(id) != none or self.rests or not self.classic or self.states[id].rests { return none }
+        return self._call(self.known[id], false)
+    }
+
+    # --- the computer sleeps ---
+
+    proc rest() {
+        self.rests := true
+        self.look(false)
+        self.stop_pairing()
+        for l in self.links { l.close("") }
+        self._listen()
+        return self._turn_radio()
+    }
+    proc awake() {
+        self.rests := false
+        self._listen()
+        for id, d in self.known { if d.kind == "classic" { self._reach(id) } }
+        return self._turn_radio()
+    }
+
+    # --- what the radio does ---
+
+    # One thing after the other: getting to know a device, looking for those that are near, and
+    # listening for those that we know. Connecting with LE is only possible while it does not listen.
+    proc _turn_radio() {
+        if not self.works { return none }
+        alloc want := none
+        if self.dialing == none and self.phase == "le" { want := "all" }
+        elif self.dialing == none and self.phase == "" and not self.rests and self.le and self._missing() { want := "known" }
+        if want == self.scans { return none }
+        alloc before := self.scans
+        self.scans := want
+        if before != none { self.hci.ask(hci.LE_SCAN, to_bytes([0, 0])) }
+        if want == none { return none }
+        # In steps of 0.625 ms: how often it listens, and how long. Asking for the rest of what a device has
+        # to say is for looking only, because each question costs the device something.
+        alloc how := want == "all" ? [1, 0x60, 0x50] : [0, 0x60, 0x30]
+        self.hci.ask(hci.LE_SCAN_HOW, to_bytes([how[0]]) + bytes.u16_le(how[1]) + bytes.u16_le(how[2]) + to_bytes([0, 0]))
+        return self.hci.ask(hci.LE_SCAN, to_bytes([1, 0]))
+    }
+    proc _missing() {
+        for id, d in self.known { if d.kind != "classic" and not self.states[id].rests and self._link(id) == none { return true } }
+        return false
+    }
+
+    proc look(yes) {
+        if yes == self.looks or yes and (not self.works or self.rests) { return none }
+        self.looks := yes
+        if yes {
+            self.near := {}
+            return self._phase()
+        }
+        if self.phase == "classic" { self.hci.ask(hci.INQUIRY_CANCEL, _none()) }
+        self.phase := ""
+        self.names := []
+        return self._turn_radio()
+    }
+    proc _phase() {
+        if not self.looks or not self.works or self.phase != "" { return none }
+        # A person who gets to know something wants that and not a longer list.
+        if self.wanted != none { return none }
+        return self._look_classic()
+    }
+    proc _look_classic() {
+        if not self.classic { return self._look_le() }
+        self.phase := "classic"
+        self._turn_radio()
+        return self.hci.ask(hci.INQUIRY, ANYBODY + to_bytes([LOOK_CLASSIC, 0]), proc(s, b) {
+            return s == 0 or self.phase != "classic" ? none : self._look_le()
+        })
+    }
+    proc _look_le() {
+        self._tell_near()
+        self.phase := "le"
+        if not self.le {
+            self.phase := ""
+            return self.jobs.at(1000, proc() { return self._phase() })
+        }
+        self._turn_radio()
+        return self.jobs.at(LOOK_LE, proc() {
+            if self.phase != "le" { return none }
+            self.phase := ""
+            self._turn_radio()
+            self._tell_near()
+            return self._phase()
+        })
+    }
+    # The names of classic devices that have not said theirs, one after the other.
+    proc _ask_names() {
+        if self.phase != "classic" { return none }
+        if self.names == [] {
+            self.phase := ""
+            return self._look_le()
+        }
+        self.asking := list_pop(self.names, 0)
+        return self.hci.ask(hci.ASK_NAME, hci.address_bytes(self.asking.id) + to_bytes([self.asking.page, 0]) + bytes.u16_le(self.asking.clock | 0x8000), proc(s, b) {
+            return s == 0 ? none : self._ask_names()
+        })
+    }
+
+    proc _tell_near() {
+        alloc now := clock.now()
+        for id in dict_keys(self.near) { if now - self.near[id].at > FORGET { dict_delete(self.near, id) } }
+        alloc out := [{id: d.id, name: d.name, what: d.what, strength: d.strength, known: has_key(self.known, d.id)} for d in [self.near[id] for id in dict_keys(self.near)]]
+        return self.on.found(list.sort_by(out, proc(a, b) { return b.strength - a.strength }))
+    }
+    # `about` is what it has said about itself: read_about().
+    proc _is_near(id, kind, strength, about, more) {
+        if not has_key(self.near, id) {
+            if length(dict_keys(self.near)) >= KEPT { return none }
+            self.near[id] := {id: id, kind: kind, name: "", what: "other", strength: strength, at: 0, page: 1, clock: 0}
+        }
+        alloc d := self.near[id]
+        d.at := clock.now()
+        d.strength := strength
+        if about.name != "" { d.name := about.name }
+        if about.what != "other" { d.what := about.what }
+        for k, v in more { d[k] := v }
+        return d
+    }
+
+    # --- getting to know one ---
+
+    proc pair(id) {
+        if not self.works or self.rests { return self.on.paired(id, "the adapter is not ready", "refused") }
+        if self.wanted != none { return self.on.paired(id, "it is getting to know another device", "refused") }
+        if not has_key(self.near, id) { return self.on.paired(id, "it is not near any more", "away") }
+        alloc d := self.near[id]
+        alloc old := self._link(id)
+        if old != none { old.close("") }
+        self.wanted := id
+        if self.phase == "classic" {
+            self.hci.ask(hci.INQUIRY_CANCEL, _none())
+            if self.asking != none { self.hci.ask(hci.ASK_NAME_CANCEL, hci.address_bytes(self.asking.id)) }
+        }
+        self.phase := ""
+        self._turn_radio()
+        self.watch := self.jobs.at(PAIRS, proc() { return self._paired(id, "it has taken too long", "silent") })
+        return self._call(d, true)
+    }
+    proc _paired(id, why, how) {
+        if self.wanted != id { return none }
+        self.wanted := none
+        self.jobs.off(self.watch)
+        alloc l := self._link(id)
+        if l != none {
+            l.pairs := false
+            if why != "" { l.close("") }
+        }
+        self.on.paired(id, why, how)
+        self._turn_radio()
+        return self._phase()
+    }
+    proc stop_pairing() { return self.wanted == none ? none : self._paired(self.wanted, "it was called off", "off") }
+    # What the person says: true or false, or a number.
+    proc answer(what) {
+        alloc l := self.wanted == none ? none : self._link(self.wanted)
+        return l == none ? none : l.answer(what)
+    }
+
+    # --- connecting ---
+
+    proc _call(d, pairs) {
+        alloc l := Link(self, d.id, d.kind, pairs)
+        l.address := hci.address_bytes(dict.get(d, "called", d.id))
+        append(self.links, l)
+        if not pairs { self._state(d.id, "joins", "") }
+        if d.kind == "classic" {
+            l.watch := self.jobs.at(CONNECTS, proc() { return self.hci.ask(hci.CONNECT_CANCEL, l.address) })
+            # Whichever kinds of packets there are, how it listens, and that it may decide about time.
+            return self.hci.ask(hci.CONNECT, l.address + bytes.u16_le(0xCC18) + to_bytes([dict.get(d, "page", 1), 0]) + bytes.u16_le(dict.get(d, "clock", 0) == 0 ? 0 : d.clock | 0x8000) + to_bytes([1]), proc(s, b) {
+                return s == 0 ? none : self._not_connected(l, s)
+            })
+        }
+        if self.dialing != none { return self._not_connected(l, 0x0C) }
+        self.dialing := l
+        self._turn_radio()
+        l.watch := self.jobs.at(CONNECTS, proc() { return self.hci.ask(hci.LE_CONNECT_CANCEL, _none()) })
+        # Listening all the time; then a message each 15 to 30 ms, at every chance, and gone after 5 s of silence.
+        alloc numbers := bytes.u16_le(0x60) + bytes.u16_le(0x60) + to_bytes([0, l.kind == "random" ? 1 : 0]) + l.address + to_bytes([0]) + bytes.u16_le(12) + bytes.u16_le(24) + bytes.u16_le(0) + bytes.u16_le(500) + bytes_repeat(0, 4)
+        return self.hci.ask(hci.LE_CONNECT, numbers, proc(s, b) { return s == 0 ? none : self._not_connected(l, s) })
+    }
+    proc _not_connected(l, status) {
+        self.jobs.off(l.watch)
+        if self.dialing == l { self.dialing := none }
+        self.links := [x for x in self.links if x != l]
+        if l.pairs { return self._paired(l.id, "it does not answer", "away") }
+        self._state(l.id, "away", "")
+        return self._turn_radio()
+    }
+    proc _connected(l, handle) {
+        self.jobs.off(l.watch)
+        if self.dialing == l { self.dialing := none }
+        l.begin(handle)
+        return self._turn_radio()
+    }
+    proc _gone(handle, reason) {
+        for l in self.links {
+            if l.handle != handle { continue }
+            self.links := [x for x in self.links if x.handle != handle]
+            self.hci.close(handle)
+            alloc why := l.why != none ? l.why : (reason == hci.WRONG_KEY or reason == hci.KEY_MISSING ? LOST_KEY : "")
+            l.lost(why == "" ? "the connection has ended" : why)
+            if l.pairs { return self._paired(l.id, why == "" ? "it has ended the connection" : why, "refused") }
+            # Trying again would not help. Only a person can.
+            if why == LOST_KEY and has_key(self.states, l.id) { self.states[l.id].rests := true }
+            self._state(l.id, "away", why)
+            self._turn_radio()
+            # It was too far away, or its battery is empty. One with LE is heard when it is there again.
+            if l.kind == "classic" and reason in [hci.TOO_LONG_SILENT, 0x22] { self.jobs.at(AGAIN, proc() { return has_key(self.known, l.id) and self.works ? self._reach(l.id) : none }) }
+            return none
+        }
+        return none
+    }
+
+    # --- events ---
+
+    proc event(code, b) {
+        # What is too short to be true is nothing.
+        try { self._event(code, b) } except e: IndexError { self.on.note(f"an event that makes no sense ({code})") }
+        return none
+    }
+    proc _by_address(b, at) {
+        alloc id := hci.address_of(b, at)
+        for l in self.links { if l.id == id and l.kind == "classic" { return l } }
+        return none
+    }
+    proc _by_handle(handle) {
+        for l in self.links { if l.handle == handle { return l } }
+        return none
+    }
+    proc _event(code, b) {
+        alloc h := self.hci
+        match code {
+            case hci.E_LE { return self._le_event(b[0], b[1:]) }
+            case hci.E_GONE { return b[0] == 0 ? self._gone(bytes.read_u16_le(b, 1), b[3]) : none }
+            case hci.E_ENCRYPTED {
+                alloc l := self._by_handle(bytes.read_u16_le(b, 1))
+                return l == none ? none : l.is_encrypted(b[0], b[3] != 0)
+            }
+            case hci.E_KEY_AGAIN {
+                alloc l := self._by_handle(bytes.read_u16_le(b, 1))
+                return l == none ? none : l.is_encrypted(b[0], b[0] == 0)
+            }
+
+            case hci.E_FOUND {
+                for i in 0..b[0] { self._found(b[1 + 14 * i:15 + 14 * i], -127, _none(), false) }
+                return none
+            }
+            case hci.E_FOUND_STRENGTH {
+                for i in 0..b[0] { self._found(b[1 + 14 * i:15 + 14 * i], _signed(b[14 + 14 * i]), _none(), true) }
+                return none
+            }
+            case hci.E_FOUND_MORE { return self._found(b[1:15], _signed(b[14]), b[15:], true) }
+            case hci.E_INQUIRY_DONE { return self._ask_names() }
+            case hci.E_NAME {
+                alloc id := hci.address_of(b, 1)
+                if b[0] == 0 and has_key(self.near, id) { self.near[id].name := _text(b[7:]) }
+                alloc l := self._by_address(b, 1)
+                if l != none and b[0] == 0 { l.has_name(_text(b[7:])) }
+                if self.asking != none and self.asking.id == id {
+                    self.asking := none
+                    return self._ask_names()
+                }
+                return none
+            }
+
+            case hci.E_WANTS {
+                # Somebody calls. Only sound for calls comes with another kind than 1, and we have none.
+                alloc id := hci.address_of(b, 0)
+                if b[9] == 1 and has_key(self.known, id) and self.known[id].kind == "classic" and not self.rests and not self.states[id].rests {
+                    alloc l := self._link(id)
+                    if l == none {
+                        l := Link(self, id, "classic", false)
+                        append(self.links, l)
+                    }
+                    l.incoming := true
+                    self._state(id, "joins", "")
+                    return h.ask(hci.ACCEPT, b[:6] + to_bytes([COMPUTER]))
+                }
+                return h.ask(hci.REJECT, b[:6] + to_bytes([0x0F]))
+            }
+            case hci.E_CONNECTED {
+                alloc l := self._by_address(b, 3)
+                if l == none { return b[0] == 0 ? h.ask(hci.DISCONNECT, b[1:3] + to_bytes([hci.BY_THEM])) : none }
+                return b[0] == 0 ? self._connected(l, bytes.read_u16_le(b, 1)) : self._not_connected(l, b[0])
+            }
+
+            # What the adapter asks while two classic devices get to know each other. By then the
+            # connection is there, and `pairs` says whether a person wants that.
+            case hci.E_WANTS_KEY {
+                alloc l := self._by_address(b, 0)
+                if l == none or l.pairs or not has_key(self.known, l.id) { return h.ask(hci.NO_KEY, b[:6]) }
+                return h.ask(hci.KEY_IS, b[:6] + self.known[l.id].key)
+            }
+            case hci.E_WANTS_ABILITY {
+                alloc l := self._by_address(b, 0)
+                if l == none or not l.pairs { return h.ask(hci.NO_ABILITY, b[:6] + to_bytes([0x18])) }
+                # It can show a number and be asked "yes or no", it knows no other way, and a person has to
+                # look if that is possible.
+                return h.ask(hci.ABILITY_IS, b[:6] + to_bytes([1, 0, 3]))
+            }
+            case hci.E_ABILITY {
+                alloc l := self._by_address(b, 0)
+                if l != none { l.can := b[6] }
+                return none
+            }
+            case hci.E_COMPARE {
+                alloc l := self._by_address(b, 0)
+                if l == none or not l.pairs { return h.ask(hci.NOT_CONFIRM, b[:6]) }
+                return l.compare(bytes.read_u32_le(b, 6))
+            }
+            case hci.E_WANTS_PASSKEY {
+                alloc l := self._by_address(b, 0)
+                if l == none or not l.pairs { return h.ask(hci.NO_PASSKEY, b[:6]) }
+                l.asks := "type"
+                return self.on.ask(l.id, "type", 0)
+            }
+            case hci.E_PASSKEY {
+                alloc l := self._by_address(b, 0)
+                if l == none or not l.pairs { return none }
+                l.sure := true
+                return self.on.ask(l.id, "show", bytes.read_u32_le(b, 6))
+            }
+            case hci.E_PIN {
+                alloc l := self._by_address(b, 0)
+                return l == none or not l.pairs ? h.ask(hci.NO_PIN, b[:6]) : l.pin()
+            }
+            case hci.E_NEW_KEY {
+                alloc l := self._by_address(b, 0)
+                # 3 is for looking into connections when somebody builds a device: everybody knows it.
+                if l != none and l.pairs and b[22] != 3 { l.key := b[6:22] }
+                return none
+            }
+            case hci.E_PAIRED {
+                alloc l := self._by_address(b, 1)
+                if l != none and b[0] != 0 { l.why := _why(b[0]) }
+                return none
+            }
+            case hci.E_AUTHENTICATED {
+                alloc l := self._by_handle(bytes.read_u16_le(b, 1))
+                return l == none ? none : l.is_authenticated(b[0])
+            }
+            else { }
+        }
+        return none
+    }
+
+    # `b`: address, how it listens, two bytes, its class and its clock; with a strength one byte less in between.
+    proc _found(b, strength, more, newer) {
+        if self.phase != "classic" { return none }
+        alloc id := hci.address_of(b, 0)
+        alloc at := newer ? 8 : 9
+        alloc class_of := b[at] | b[at + 1] << 8 | b[at + 2] << 16
+        alloc about := read_about(more, class_of)
+        alloc d := self._is_near(id, "classic", strength, about, {page: b[6], clock: bytes.read_u16_le(b, at + 3) & 0x7FFF})
+        if d != none and d.name == "" and length([n for n in self.names if n.id == id]) == 0 { append(self.names, d) }
+        return none
+    }
+
+    proc _le_event(code, b) {
+        match code {
+            case hci.L_FOUND {
+                alloc at := 1
+                for i in 0..b[0] {
+                    alloc n := b[at + 8]
+                    self._heard(b[at], b[at + 1] & 1, b[at + 2:at + 8], b[at + 9:at + 9 + n], _signed(b[at + 9 + n]))
+                    at += 10 + n
+                }
+                return none
+            }
+            case hci.L_CONNECTED {
+                alloc l := self.dialing
+                if l == none { return b[0] == 0 ? self.hci.ask(hci.DISCONNECT, b[1:3] + to_bytes([hci.BY_THEM])) : none }
+                return b[0] == 0 ? self._connected(l, bytes.read_u16_le(b, 1)) : self._not_connected(l, b[0])
+            }
+            case hci.L_PARAMETERS {
+                # A mouse wants to speak more often than others.
+                alloc v := [bytes.read_u16_le(b, 2 + 2 * i) for i in 0..4]
+                if not _sane(v[0], v[1], v[2], v[3]) { return self.hci.ask(hci.LE_PARAMETERS_NO, b[:2] + to_bytes([0x3B])) }
+                return self.hci.ask(hci.LE_PARAMETERS_YES, b[:10] + bytes_repeat(0, 4))
+            }
+            # Only who has called is asked for a key, and that is never the other one.
+            case hci.L_WANTS_KEY { return self.hci.ask(hci.LE_NO_KEY, b[:2]) }
+            else { }
+        }
+        return none
+    }
+    # Somebody with LE says that they are there.
+    proc _heard(kind, random, address, more, strength) {
+        alloc id := hci.address_of(address, 0)
+        if self.scans == "known" and self.dialing == none {
+            # 0 and 1 can be called.
+            if kind > 1 { return none }
+            alloc d := self._who(id, random, address)
+            if d == none or self.states[d.id].rests or self._link(d.id) != none { return none }
+            # It may have another address than the last time, and is called at this one.
+            return self._call({id: d.id, kind: random == 1 ? "random" : "public", called: id}, false)
+        }
+        if self.scans != "all" { return none }
+        alloc about := read_about(more, 0)
+        # 4 is the answer to our question, with the rest of what it has to say.
+        alloc d := kind == 4 and not has_key(self.near, id) ? none : self._is_near(id, random == 1 ? "random" : "public", strength, about, {})
+        if d != none and kind != 4 { d.calls := kind <= 1 }
+        return none
+    }
+    # Which of those that we know has this address now.
+    proc _who(id, random, address) {
+        if has_key(self.known, id) { return self.known[id].kind == "classic" ? none : self.known[id] }
+        for k, d in self.known { if d.kind != "classic" and dict.get(d, "stays", "") == id { return d } }
+        if not _passes(random, address) { return none }
+        alloc turned := secrets.turned(address)
+        for k, d in self.known {
+            if d.kind != "classic" and dict.get(d, "irk", none) != none and secrets.is_from(secrets.turned(d.irk), turned) { return d }
+        }
+        return none
+    }
+
+    # Caps Lock and Num Lock, for the lights of keyboards.
+    proc set_lights(caps, num) {
+        self.lights := [caps, num]
+        for l in self.links { if l.input != none { l.input.lights(caps, num) } }
+        return none
+    }
+}
+
+alloc LOST_KEY := "it does not know this computer any more"
+
+# --- a connection -------------------------------------------------------------------------------------
+
+class Link {
+    proc init(host, id, kind, pairs) {
+        self.host := host
+        self.id := id
+        self.kind := kind
+        self.address := hci.address_bytes(id)
+        self.pairs := pairs             # a person gets to know it
+        self.incoming := false
+        self.handle := -1
+        self.over := false
+        self.why := none                # why we have ended it. "": nothing was wrong
+        self.watch := none
+        self.channels := none
+        self.table := none              # LE
+        self.smp := none
+        self.input := none
+        self.encrypted := false
+        self.settled := false
+        self.can := -1                  # classic: what it can do for getting to know each other
+        self.key := none
+        self.sure := false
+        self.asks := ""                 # what the person is asked
+        self.name := ""
+        self.keys := none
+    }
+
+    proc begin(handle) {
+        alloc host := self.host
+        self.handle := handle
+        alloc le := self.kind != "classic"
+        alloc pipe := host.hci.open(handle, le, proc(number, b) { return self.over ? none : self.channels.heard(number, b) })
+        self.channels := l2cap.Channels(pipe, le, host.jobs)
+        if not self.pairs { self.watch := host.jobs.at(SETTLES, proc() { return self.settled ? none : self.close("it does not answer") }) }
+        if le { return self._begin_le() }
+        self.channels.serve(l2cap.SDP, sdp.server([]))
+        # Whoever calls has to show at once who they are.
+        for psm in [input.PSM_CONTROL, input.PSM_MESSAGES] { self.channels.serve(psm, proc(ch) { return none }) }
+        return host.hci.ask(hci.AUTHENTICATE, bytes.u16_le(handle), proc(s, b) { return s == 0 ? none : self.is_authenticated(s) })
+    }
+    proc close(why) {
+        if self.over { return none }
+        if self.why == none { self.why := why }
+        if self.handle >= 0 { return self.host.hci.ask(hci.DISCONNECT, bytes.u16_le(self.handle) + to_bytes([hci.BY_THEM])) }
+        return self.kind == "classic" ? self.host.hci.ask(hci.CONNECT_CANCEL, self.address) : self.host.hci.ask(hci.LE_CONNECT_CANCEL, to_bytes([]))
+    }
+    proc lost(why) {
+        if self.over { return none }
+        self.over := true
+        if self.watch != none { self.host.jobs.off(self.watch) }
+        if self.input != none { self.input.end() }
+        if self.smp != none { self.smp.over(why) }
+        if self.table != none { self.table.end() }
+        if self.channels != none { self.channels.end(why) }
+        return none
+    }
+    # Getting to know it has not worked.
+    proc _failed(why, how) {
+        self.why := why
+        if self.pairs { return self.host._paired(self.id, why, how) }
+        return self.close(why)
+    }
+
+    # --- classic ---
+
+    proc is_authenticated(status) {
+        if self.over or self.encrypted { return none }
+        if status != 0 {
+            if self.pairs { return self._failed(self.why ?? _why(status), status == hci.WRONG_KEY ? "number" : "refused") }
+            return self._failed(status == hci.WRONG_KEY or status == hci.KEY_MISSING ? LOST_KEY : _why(status), "refused")
+        }
+        return self.host.hci.ask(hci.ENCRYPT, bytes.u16_le(self.handle) + to_bytes([1]))
+    }
+    proc compare(number) {
+        # One that can neither show nor be asked cannot be compared with anything: 3 is that.
+        if self.can == 3 or self.can == 2 { return self.host.hci.ask(hci.CONFIRM, self.address) }
+        self.asks := "compare"
+        return self.host.on.ask(self.id, "compare", number)
+    }
+    # Before Bluetooth 2.1. Whoever has no keys has a number that cannot be changed, and it is nearly always this one.
+    proc pin() {
+        alloc d := dict.get(self.host.near, self.id, {what: "other"})
+        alloc pin := "0000"
+        if d.what == "keyboard" {
+            pin := f"{100000 + bytes.read_u32_le(random_bytes(4), 0) % 900000}"
+            self.sure := true
+            self.host.on.ask(self.id, "pin", int(pin))
+        }
+        return self.host.hci.ask(hci.PIN_IS, self.address + to_bytes([length(pin)]) + string_bytes(pin) + bytes_repeat(0, 16 - length(pin)))
+    }
+    proc answer(what) {
+        if self.smp != none { return self.smp.answer(what) }
+        alloc h := self.host.hci
+        alloc asks := self.asks
+        self.asks := ""
+        if asks == "compare" {
+            self.sure := what == true
+            if what != true { self.why := "the numbers were different" }
+            return h.ask(what == true ? hci.CONFIRM : hci.NOT_CONFIRM, self.address)
+        }
+        if asks == "type" {
+            alloc fits := type_of(what) == type_of(0) and what >= 0 and what < smp.DIGITS
+            self.sure := fits
+            return fits ? h.ask(hci.PASSKEY_IS, self.address + bytes.u32_le(what)) : h.ask(hci.NO_PASSKEY, self.address)
+        }
+        return what == none or what == false ? self.host.stop_pairing() : none
+    }
+    proc has_name(name) {
+        if name == "" { return none }
+        self.name := name
+        alloc known := self.host.known
+        if has_key(known, self.id) and not self.pairs and known[self.id].name == "" {
+            known[self.id].name := name
+            self.host.on.keep(known[self.id])
+        }
+        return none
+    }
+
+    # --- LE ---
+
+    proc _begin_le() {
+        alloc host := self.host
+        self.table := att.Table(proc(b) { return self.channels.send(4, b) }, host.jobs)
+        # Nothing that it says counts before the connection is encrypted.
+        self.channels.fixed(4, proc(b) { return self.encrypted ? self.table.heard(b) : none })
+        self.channels.fixed(6, proc(b) { return self._smp(b) })
+        self.channels.update := proc(least, most, latency, patience) {
+            if not _sane(least, most, latency, patience) { return false }
+            host.hci.ask(hci.LE_UPDATE, bytes.u16_le(self.handle) + bytes.u16_le(least) + bytes.u16_le(most) + bytes.u16_le(latency) + bytes.u16_le(patience) + bytes_repeat(0, 4))
+            return true
+        }
+        if not self.pairs {
+            alloc d := host.known[self.id]
+            return self._encrypt(d.key, d.ediv, d.rand)
+        }
+        self.smp := smp.Pairing(proc(b) { return self.channels.send(6, b) }, [0, host.address], [self.kind == "random" ? 1 : 0, self.address], {
+            ask: proc(how, number) { return host.on.ask(self.id, how, number) },
+            encrypt: proc(key, ediv, rand) { return self._encrypt(key, ediv, rand) },
+            done: proc(keys) {
+                self.keys := keys
+                self.smp := none
+                return self._trusted()
+            },
+            failed: proc(why, how) {
+                self.smp := none
+                return self._failed(why, how)
+            },
+        })
+        return self.smp.begin()
+    }
+    proc _smp(b) { return self.smp == none ? none : self.smp.heard(b) }
+    proc _encrypt(key, ediv, rand) {
+        return self.host.hci.ask(hci.LE_ENCRYPT, bytes.u16_le(self.handle) + rand + bytes.u16_le(ediv) + key, proc(s, b) {
+            return s == 0 ? none : self.is_encrypted(s, false)
+        })
+    }
+
+    # --- both ---
+
+    proc is_encrypted(status, on) {
+        if self.over { return none }
+        if status != 0 or not on {
+            # A connection that was encrypted and is not any more is somebody else's work.
+            return self._failed(status == hci.WRONG_KEY or status == hci.KEY_MISSING ? LOST_KEY : (self.encrypted ? "it speaks without encryption" : _why(status)), "refused")
+        }
+        if self.encrypted { return none }
+        self.encrypted := true
+        if self.kind != "classic" { return self.smp != none ? self.smp.encrypted() : self._trusted() }
+        # Somebody in between can talk both into a key that is as short as one byte.
+        return self.host.hci.ask(hci.READ_KEY_SIZE, bytes.u16_le(self.handle), proc(s, b) {
+            if s == 0 and length(b) >= 3 and b[2] < SHORTEST { return self._failed("its key is too short", "refused") }
+            if self.pairs and self.key == none { return self._failed("it has given no key", "strange") }
+            return self._trusted()
+        })
+    }
+    proc _trusted() {
+        alloc host := self.host
+        if self.over { return none }
+        self.settled := true
+        self.channels.settle(true)
+        alloc d := has_key(host.known, self.id) and not self.pairs ? host.known[self.id] : none
+        alloc near := dict.get(host.near, self.id, none)
+        alloc shape := d == none ? none : dict.get(d, "shape", none)
+        alloc what := d == none ? (near == none ? "other" : near.what) : d.what
+        if what in ["keyboard", "mouse", "other"] { return self._input(shape) }
+        return self._ready(what, none)
+    }
+    proc _input(shape) {
+        alloc on := {
+            ready: proc(shape) {
+                alloc keyboard := self.input == none ? false : self.input.reader.is_keyboard()
+                return self._ready(keyboard ? "keyboard" : "mouse", shape)
+            },
+            acted: proc(what) { return self.host.on.acted(self.id, what) },
+            battery: proc(percent) {
+                alloc s := dict.get(self.host.states, self.id, none)
+                if s == none or s.battery == percent { return none }
+                s.battery := percent
+                return self.host._state(self.id, s.state, s.why)
+            },
+            failed: proc(why) { return self._failed(why, "useless") },
+        }
+        self.input := self.kind == "classic" ? input.Classic(self.channels, shape, not self.incoming, on) : input.Le(self.table, shape, on)
+        # With what we know already it was ready before we had it.
+        return shape != none and self.settled and self.kind != "classic" ? self._ready(self.input.reader.is_keyboard() ? "keyboard" : "mouse", shape) : none
+    }
+    proc _ready(what, shape) {
+        if self.over or self.input == none and shape != none { return none }
+        alloc host := self.host
+        if self.pairs {
+            alloc near := dict.get(host.near, self.id, {name: ""})
+            alloc d := {id: self.id, kind: self.kind, name: near.name == "" ? self.name : near.name, what: what, shape: shape, sure: self.sure}
+            if self.kind == "classic" { d.key := self.key } else {
+                d.key := self.keys.key
+                d.ediv := self.keys.ediv
+                d.rand := self.keys.rand
+                d.irk := self.keys.irk
+                d.sure := self.keys.sure
+                # The address that stays, when this one is good for some minutes only.
+                if d.irk != none {
+                    d.stays := hci.address_of(self.keys.address[1], 0)
+                    if _passes(self.kind == "random" ? 1 : 0, self.address) {
+                        d.id := d.stays
+                        d.kind := self.keys.address[0] == 1 ? "random" : "public"
+                    }
+                }
+            }
+            alloc was := self.id
+            self.pairs := false
+            self.id := d.id
+            host._remember(d)
+            host.on.keep(d)
+            host._listen()
+            host.wanted := none
+            host.jobs.off(host.watch)
+            host._state(d.id, "here", "")
+            host.on.paired(was, "", "")
+            host._phase()
+        } else { host._state(self.id, "here", "") }
+        if self.input != none { self.input.lights(host.lights[0], host.lights[1]) }
+        return none
+    }
+}
+
+# --- what devices say about themselves ---------------------------------------------------------------
+
+# {name, what}, from the parts that they send before anybody has asked, and the class of a classic one.
+proc read_about(b, class_of) {
+    alloc out := {name: "", what: _by_class(class_of)}
+    alloc [at, whole] := [0, false]
+    loop at < length(b) and b[at] > 0 and at + b[at] < length(b) {
+        alloc [kind, v] := [b[at + 1], b[at + 2:at + 1 + b[at]]]
+        at += 1 + b[at]
+        if kind == 9 or kind == 8 and not whole {
+            out.name := _text(v)
+            whole := kind == 9
+        } elif kind == 0x19 and length(v) == 2 {
+            out.what := _by_look(bytes.read_u16_le(v, 0), out.what)
+        } elif (kind == 2 or kind == 3) and out.what == "other" {
+            for i in 0..length(v) // 2 {
+                alloc n := bytes.read_u16_le(v, 2 * i)
+                # The services for sound: classic, and those for hearing aids and LE Audio.
+                if n in [0x110B, 0x1108, 0x111E, 0xFDF0, 0x184E, 0x1850] { out.what := "sound" }
+            }
+        } elif kind == 0x0D and length(v) == 3 and class_of == 0 { out.what := _by_class(v[0] | v[1] << 8 | v[2] << 16) }
+    }
+    return out
+}
+proc _by_class(c) {
+    match c >> 8 & 31 {
+        case 1 { return "computer" }
+        case 2 { return "phone" }
+        case 4 { return "sound" }
+        case 5 { return (c & 0x40) != 0 ? "keyboard" : ((c & 0x80) != 0 ? "mouse" : "other") }
+        else { return "other" }
+    }
+}
+proc _by_look(n, otherwise) {
+    if n == 0x03C1 { return "keyboard" }
+    if n == 0x03C2 or n == 0x03C9 { return "mouse" }
+    match n >> 6 {
+        case 1 { return "phone" }
+        case 2 { return "computer" }
+        case 0x21, 0x22, 0x25, 0x29 { return "sound" }
+        else { return otherwise }
+    }
+}
+# A name of somebody whom we do not know, for people: until the first zero, and nothing that a terminal
+# would act on.
+proc _text(b) {
+    alloc n := 0
+    loop n < length(b) and b[n] != 0 { n += 1 }
+    alloc out := []
+    for c in bytes_to_string(b[:n > 248 ? 248 : n]) { append(out, c < " " or (c >= chr(127) and c < chr(160)) ? "?" : c) }
+    return list_join(out, "")
+}
+# Whether this is an address that a device has made from a key and changes every few minutes.
+proc _passes(random, address) { return random == 1 and address[5] >> 6 == 1 }
+proc _signed(v) { return v > 127 ? v - 256 : v }
+# A connection that speaks every 7.5 ms to 4 s, and is not forgotten before it has spoken.
+proc _sane(least, most, latency, patience) {
+    return least >= 6 and least <= most and most <= 3200 and latency <= 499 and patience >= 10 and patience <= 3200 and patience * 4 > (1 + latency) * most
+}
+proc _why(status) {
+    match status {
+        case 0x04, 0x02, 0x08 { return "it does not answer" }
+        case 0x05, 0x06 { return "the number was wrong" }
+        case 0x18, 0x25 { return "it does not want to be known now" }
+        case 0x13, 0x14, 0x15, 0x16 { return "it has ended the connection" }
+        case 0x09, 0x0D { return "there are too many connections" }
+        case 0x38 { return "it knows somebody else already" }
+        else { return f"something has gone wrong (number {status})" }
+    }
+}
+proc _none() { return to_bytes([]) }
