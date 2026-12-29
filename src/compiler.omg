@@ -3433,6 +3433,44 @@ proc cc_declares_proc(declared: Dict, name: String): Bool {
     return has_key(declared, name) and declared[name] == "proc"
 }
 
+# The name of a builtin is a value, too, as that of a proc is: `list.map(words, length)`.
+# It is a proc that calls the builtin, made at the program's start when something reads the
+# name. (No module has such a high number, and what is before the name is not shown.)
+alloc CC_BUILTIN_PART := "__mod_999999__"
+alloc cc_builtins_read := {}
+
+proc cc_names_a_builtin(name: String): Bool { return cc_is_builtin(name) or name == "panic" or name == "raise" }
+
+# Does this name, which is no variable of a proc, mean a builtin where it is read?
+proc cc_is_builtin_value(name: String): Bool {
+    if cc_names_a_builtin(name) == false or cc_names_open { return false }
+    if has_key(cc_file_top_names, name) or has_key(cc_local_scopes[0], name) { return false }
+    alloc own := length(cc_later_decls) - 1
+    return own < 0 or has_key(cc_later_decls[own], name) == false
+}
+
+proc cc_builtin_value(name: String): String {
+    cc_builtins_read[name] := true
+    return CC_BUILTIN_PART + name
+}
+
+# The procs for them, and the instructions with which the program begins.
+proc cc_make_builtin_values(top_scope: {Bool}): [List] {
+    alloc out := []
+    for name in cc_builtins_read {
+        alloc full := CC_BUILTIN_PART + name
+        if has_key(top_scope, full) { continue }          # an earlier line of the REPL made it
+        alloc counts := name == "panic" ? [1] : name == "raise" ? [1, 2] : has_key(cc_builtin_counts, name) ? cc_builtin_counts[name] : [1]
+        for n in counts {
+            alloc params := list_join(["abcde"[i] for i in 0..n], ", ")
+            alloc called := n == counts[-1] ? full : full + "$" + n
+            cc_emit_text_helper("proc " + full + "(" + params + ") { return " + name + "(" + params + ") }", called)
+        }
+        append(out, ["MAKE_FUNC", full])
+    }
+    return out
+}
+
 # How many arguments a builtin takes, where that is not one.
 alloc cc_builtin_counts := freeze({
     "getpid": [0], "executable_path": [0], "fork": [0],
@@ -4850,7 +4888,9 @@ alloc CC_FORMAT_HELPER := "proc __omg_format(v, width, digits, fill, side, plus,
     return list_join(list_repeat(fill, left), \"\") + text + list_join(list_repeat(fill, room - left), \"\")
 }"
 
-proc cc_emit_text_helper(text: String) {
+# Adds a proc to the program that is not in its text. `name` is what the bytecode calls it, if not
+# as it is written there.
+proc cc_emit_text_helper(text: String, name: String := "") {
     alloc saved_scopes := cc_local_scopes
     alloc saved_fidx := cc_current_file_idx
     alloc saved_line := cc_current_line
@@ -4861,7 +4901,7 @@ proc cc_emit_text_helper(text: String) {
     cc_current_prefix := ""
     alloc made := parse_program("", tokenize(text, ""))[0]
     alloc pair := compile_function_body(made[2], made[3], false, "")
-    append(cc_pending_funcs, [made[1], made[2], pair[0], list_repeat([0, 0], length(pair[0])), 0])
+    append(cc_pending_funcs, [name == "" ? made[1] : name, made[2], pair[0], list_repeat([0, 0], length(pair[0])), 0])
     cc_local_scopes := saved_scopes
     cc_current_file_idx := saved_fidx
     cc_current_line := saved_line
@@ -6527,6 +6567,10 @@ proc compile_node(node: List): Bool {
             return false
         }
         if cc_in_function_scope(node[1]) == false {
+            if cc_is_builtin_value(node[1]) {
+                cc_emit(["LOAD", cc_builtin_value(node[1])])
+                return false
+            }
             cc_check_no_type_name(node[1])
             cc_check_waiting(node[1])
             cc_check_declared(node[1], "LOAD")
@@ -10848,6 +10892,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     cc_file_top_names := cc_collect_top_names(ast)
     cc_tree := ast
     cc_unknown := []
+    cc_builtins_read := {}
     cc_class_now := false
     cc_given_names := cc_in_repl ? {} : cc_names_given(ast)
     cc_program_names := {args: true, module_file: true, current_dir: true}
@@ -10906,22 +10951,16 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     if cc_need_is_helper {
         cc_emit_is_helper()
     }
+    alloc pre_code := cc_make_builtin_values(top_scope)      # what the program begins with
     if cc_need_class_helpers {
         cc_emit_class_helpers()
         if has_key(top_scope, "__omg_cls_id_seq") == false {
-            alloc rebased := cc_rebase(cc_code, 2)
-            alloc pre_code := [["PUSH_INT", 0], ["STORE_LOCAL", "__omg_cls_id_seq"]]
-            alloc pre_lines := [[0, 0], [0, 0]]
-            alloc ri := 0
-            alloc rn := length(rebased)
-            loop ri < rn {
-                append(pre_code, rebased[ri])
-                append(pre_lines, cc_lines[ri])
-                ri := ri + 1
-            }
-            cc_code := pre_code
-            cc_lines := pre_lines
+            pre_code := pre_code + [["PUSH_INT", 0], ["STORE_LOCAL", "__omg_cls_id_seq"]]
         }
+    }
+    if length(pre_code) > 0 {
+        cc_code := pre_code + cc_rebase(cc_code, length(pre_code))
+        cc_lines := list_repeat([0, 0], length(pre_code)) + cc_lines
     }
     alloc final_code := cc_code
     alloc final_lines := cc_lines
@@ -11680,7 +11719,7 @@ proc chk_expr(node: List): Bool {
     }
     if kind == "id" {
         alloc name := node[1]
-        if chk_is_defined(name) == false {
+        if chk_is_defined(name) == false and cc_names_a_builtin(name) == false {
             chk_undefined("identifier", name, node[2], false)
         }
         return false
@@ -11742,8 +11781,7 @@ proc chk_expr(node: List): Bool {
         if target[0] == "id" {
             alloc alias := target[1]
             if chk_is_defined(alias) == false {
-                chk_undefined("identifier", alias, target[2], false)
-                return false
+                return chk_expr(target)
             }
             if has_key(chk_static_imports, alias) and chk_in_function_scope(alias) == false {
                 alloc info := chk_static_imports[alias]

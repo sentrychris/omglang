@@ -158,9 +158,15 @@ State lives in `cc_*` globals; `compile_reset` clears them.
   them with what was probably meant: names that are alike, what other
   languages call it (`CC_OTHER_NAMES`, `CC_OTHER_PROCS`), `self.`, the
   standard library, the variables of other procs. A new kind of node that
-  reads a name has to call these, and so has `chk_expr`. For raw mode and
-  the runtimes `leave_names_open()` turns it off
+  reads a name has to call these, and so has `chk_expr`. For raw mode
+  `leave_names_open()` turns it off, and so does a call of something that
+  begins with `__` and is not declared, as only raw mode has it
   ([decision 95](../adr/0095-a-name-that-nothing-declares.md)).
+- **The name of a builtin as a value** (`cc_builtin_value`): read where it
+  means nothing else, it is a proc `__mod_999999__length` that calls the
+  builtin. `cc_make_builtin_values` makes one for each name that was read,
+  from text, and begins the program with a `MAKE_FUNC` for it
+  ([decision 98](../adr/0098-the-name-of-a-builtin-is-a-value.md)).
   Keys, fields and methods are looked up when the error happens:
   `rt_near_key` and `rt_buf_way` in `core.omg`, and `vm_say_which` in the VM.
 - **Writer** `encode_instr`, `write_bytecode` (writes into a byte-list
