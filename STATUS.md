@@ -143,7 +143,7 @@ laptop, whose owner uses it.
 | JSON, Markdown, `nano` | 3 | `tools` suite |
 | Pulse, OMG-GPT, OMG-Craft | 3 | 119, 108 and 170 checks of their own, in the `apps` suite |
 | OMG-DOOM | 3 | 227 checks of its own in the `apps` suite, random games among them; its window and sound are not covered |
-| RG35XXSP edition | 2 | Starts from a card by itself and plays three games at full speed on one real device, also with OMG OS's own kernel; one version went through 8 starts there without a crash. `handheld-saves` and `handheld-card` on Linux: a save was whole at each of 1,249 moments at which the power was cut in the emulated one | What is on its card since 29 December (going back, kept settings, cheats, patches, getting dark) was only tried in the emulated one, and no other version of the device |
+| RG35XXSP edition | 2 | Starts from a card by itself and plays three games at full speed on one real device, also with OMG OS's own kernel; one version went through 8 starts there without a crash. `handheld-saves` and `handheld-card` on Linux: a save was whole at each of 1,249 moments at which the power was cut in the emulated one | What is on its card since 29 December (going back, kept settings, cheats, patches, getting dark, sleep with the lid closed) was only tried in the emulated one; what sleep costs of the battery is not known, and no other version of the device |
 
 ## The project itself
 
