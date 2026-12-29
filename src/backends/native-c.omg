@@ -153,17 +153,25 @@ proc c_var(name: String): String {
 # An error goes from where it happens to the `try` with a longjmp, past the C
 # functions in between. So in a program that has a `try`, what a proc owns
 # is also in a row (OMG_ROW in omg_rt.h), from which the runtime gives it back.
-# Procs with a `try` of their own have it only there: their C variables
-# would not outlive the longjmp. The others work with C variables and
-# write a copy to the row: of a variable when it changes, of what an
-# expression works with before something that can go wrong (hold). What is a
-# plain number in C, a program without `try` and procs in which nothing goes
-# wrong need none of this.
+# They work with C variables and write a copy to the row: of a variable when
+# it changes, of what an expression works with before something that can go
+# wrong (hold). What is a plain number in C, a program without `try` and procs
+# in which nothing goes wrong need none of this.
+#
+# A proc with a `try` of its own is two C functions. omg_d<n> fills the row,
+# calls setjmp and then omg_t<n>, which has the code. The longjmp ends omg_t<n>,
+# whose C variables are gone then, and omg_d<n> calls it again with the
+# number of the `try`: it takes the variables from the row, plain numbers too,
+# and goes on at the handler. So the C compiler never sees code of a program in
+# a function with a setjmp, where it can keep hardly anything in registers.
+#
+# What emit_body_classic writes has its variables nowhere but in the row.
 
 alloc rows_on := false      # does this program have a `try`?
 alloc has_row := false      # has the proc that is written now a row?
 alloc row_only := false     # and are its variables nowhere else?
 alloc row_vars := {}        # its parameters and variables: name -> place
+alloc row_numbers := {}     # those that are plain numbers in C: name -> the field of Value
 alloc row_most := 0         # the longest row so far
 alloc holds := []           # what matters for OMG_HOLD, in the order of the code (say_held)
 alloc holds_some := false   # is there ever something held?
@@ -174,12 +182,15 @@ proc row_start(names: [String], only: Bool) {
     has_row := true
     row_only := only
     row_vars := {}
+    row_numbers := {}
     for k, name in names { row_vars[name] := k }
 }
 
 proc row_none() {
     has_row := false
+    row_only := false
     row_vars := {}
+    row_numbers := {}
 }
 
 # The start of a proc with a row; the caller fills in the variables.
@@ -195,7 +206,8 @@ proc row_ready(temps: Int, how: String): String {
 
 # After a variable got another value: the copy of it.
 proc row_copy(name: String): String {
-    return row_only == false and has_key(row_vars, name) ? f" omg_row[{row_vars[name]}] = {be.var_name(name)};" : ""
+    if row_only or has_key(row_vars, name) == false { return "" }
+    return f" omg_row[{row_vars[name]}]{has_key(row_numbers, name) ? row_numbers[name] : ""} = {be.var_name(name)};"
 }
 
 # Which of the slots below d hold a value, as bits.
@@ -867,7 +879,7 @@ proc analyze_program(code: [List], funcs: {List}, func_info: {Dict}, globals: {B
         fn_targets[fname] := tgts
         alloc hd := length(info["captured_list"]) == 0 and info["self_name"] == false
         has_direct[fname] := hd
-        alloc co := hd and (f_try == false) and dres[0] and dres[2] <= MAX_SCALAR_DEPTH
+        alloc co := dres[0] and dres[2] <= MAX_SCALAR_DEPTH
         can_opt[fname] := co
 
         alloc uf := true
@@ -899,7 +911,7 @@ proc analyze_program(code: [List], funcs: {List}, func_info: {Dict}, globals: {B
     alloc main_depths := main_dres[1]
     alloc main_max_depth := main_dres[2]
     alloc main_targets := be.collect_jump_targets(code, 0, main_end)
-    alloc main_use_fast := main_has_try == false and main_dres[0] and main_max_depth <= MAX_SCALAR_DEPTH
+    alloc main_use_fast := main_dres[0] and main_max_depth <= MAX_SCALAR_DEPTH
 
     # --- 2. Which procs call which ---
     alloc fn_callees := {}
@@ -962,7 +974,7 @@ proc analyze_program(code: [List], funcs: {List}, func_info: {Dict}, globals: {B
         }
         local_ty[fname] := lmap
         local_always_init[fname] := linit
-        alloc rt := fast ? ty_of(kinds.given_by(fname), 0) : TY_ANY
+        alloc rt := fast and has_direct[fname] ? ty_of(kinds.given_by(fname), 0) : TY_ANY
         ret_ty[fname] := holds_value(rt) ? TY_ANY : rt
         fn_join_ty[fname] := fast ? join_types(fn_targets[fname], fn_depths[fname], info["body_start"]) : {}
     }
@@ -990,6 +1002,7 @@ proc analyze_program(code: [List], funcs: {List}, func_info: {Dict}, globals: {B
         main_max_depth: main_max_depth,
         main_targets: main_targets,
         main_use_fast: main_use_fast,
+        main_has_try: main_has_try,
         main_join_ty: main_use_fast ? join_types(main_targets, main_depths, 0) : {}
     }
 
@@ -1042,7 +1055,7 @@ proc analyze_program(code: [List], funcs: {List}, func_info: {Dict}, globals: {B
     i := 0
     loop i < nf {
         alloc fname := all_func_names[i]
-        alloc ssc := can_opt[fname] and acyclic_depth[fname] >= 0 and fn_max_depth[fname] <= MAX_SCALAR_DEPTH
+        alloc ssc := can_opt[fname] and has_direct[fname] and acyclic_depth[fname] >= 0 and fn_max_depth[fname] <= MAX_SCALAR_DEPTH
         skip_stack_check[fname] := ssc
         if ssc == false {
             can_panic[fname] := true
@@ -2018,6 +2031,7 @@ proc emit_drain_locals_fast(ctx: Dict): String {
         }
         j := j + 1
     }
+    for nm in info["captured_list"] { be.buf_add(out, "        omg_dec(" + c_var(nm) + ");\n") }
     return be.buf_join(out)
 }
 
@@ -2241,6 +2255,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
     alloc out := be.buf_new()
     holds := []
     holds_some := false
+    handlers := []
     in_row := list_repeat(false, nslots)
     alloc before := 0
     alloc last_file := -1
@@ -2270,6 +2285,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
             }
             be.buf_add(out, label_for(pc) + ":;\n")
             append(holds, ["label", pc])
+            for at in handlers { if at == pc { append(holds, ["call"]) } }
             for k in 0..d { in_row[k] := false }
             if is_uniform == false {
                 last_file := -1
@@ -2488,11 +2504,11 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
                     }
                 }
                 if always_set and vty == TY_INT {
-                    be.buf_add(out, "    " + cv + " = " + i64_expr_of_slot(d - 1, st_kind, st_src) + ";\n")
+                    be.buf_add(out, "    " + cv + " = " + i64_expr_of_slot(d - 1, st_kind, st_src) + ";" + row_copy(nm) + "\n")
                 } elif always_set and vty == TY_BOOL {
-                    be.buf_add(out, "    " + cv + " = " + bool_expr_of_slot(d - 1, st_kind, st_src) + ";\n")
+                    be.buf_add(out, "    " + cv + " = " + bool_expr_of_slot(d - 1, st_kind, st_src) + ";" + row_copy(nm) + "\n")
                 } elif always_set and vty == TY_FLOAT {
-                    be.buf_add(out, "    " + cv + " = " + f64_expr_of_slot(d - 1, st_kind, st_src) + ";\n")
+                    be.buf_add(out, "    " + cv + " = " + f64_expr_of_slot(d - 1, st_kind, st_src) + ";" + row_copy(nm) + "\n")
                 } else {
                     mat_to_val(out, d - 1, st_kind, st_src, st_imm, st_has_const, used_sv)
                     if nm == "current_dir" {
@@ -3623,6 +3639,12 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
             be.buf_add(out, emit_make_func(arg, ctx))
         } elif op == "POP_BLOCK" {
             be.buf_add(out, "    omg_block_close();\n")
+        } elif op == "SETUP_EXCEPT" {
+            # What waits on the stack is taken from the row again when there is an error.
+            for k in 0..d { mat_to_val(out, k, st_kind, st_src, st_imm, st_has_const, used_sv) }
+            hold(out, d, st_kind)
+            append(handlers, arg)
+            be.buf_add(out, f"    omg_block_open(omg_jb, {length(handlers)}, {d}, omg_row);\n")
         } else {
             panic("native-c: opcode '" + op + "' not implemented in fast emitter")
         }
@@ -3655,6 +3677,20 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
     }
 
     if has_row { say_held(out) }
+
+    # How omg_t<n> goes on after an error. The error is on top of the stack.
+    alloc catch := ""
+    for k, at in handlers {
+        alloc d := depths[at - lo]
+        catch += f"    case {k + 1}:"
+        for j in 0..d - 1 {
+            alloc want := ty_to_join_sk(join_ty[at][j])
+            alloc from := f"omg_row[{length(row_vars) + j}]"
+            catch += want == SK_INT ? f" iv{j} = {from}.v.i;" : want == SK_BOOL ? f" bv{j} = {from}.v.b;" : want == SK_FLOAT ? f" fv{j} = {from}.v.f;" : f" sv{j} = {from};"
+        }
+        catch += f" sv{d - 1} = omg_pending_error; goto {label_for(at)};\n"
+    }
+    if catch != "" { catch := "    switch (omg_at) {\n" + catch + "    }\n" }
 
     # Build declarations for ONLY the scalar temporaries actually referenced.
     alloc decls := be.buf_new()
@@ -3762,7 +3798,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
         be.buf_add(decls, ";\n")
     }
 
-    return [be.buf_join(decls), be.buf_join(out), temps]
+    return [be.buf_join(decls), catch + be.buf_join(out), temps]
 }
 
 # === Function & wrapper emission ==========================================
@@ -3857,6 +3893,7 @@ proc emit_direct_and_wrapper(name: String, code: [List], funcs: {List}, func_ind
         current_captured_set: captured_set,
         current_boxed_set: boxed_set,
         src_lines: src_lines,
+        code: code,
         analysis: analysis
     }
 
@@ -3866,24 +3903,15 @@ proc emit_direct_and_wrapper(name: String, code: [List], funcs: {List}, func_ind
         if has_key(info["params_set"], nm) { return pmap[nm] }
         return has_key(linit, nm) ? lmap[nm] : TY_ANY
     }
-    alloc values := [nm for nm in params + dict_keys(locals) if holds_value(type_of_name(nm))]
-
-    if rows_on and analysis["can_panic"][name] { row_start(values, fast == false) } else { row_none() }
-    alloc body_pair := []
-    if fast {
-        body_pair := emit_body_fast(code, body_start, body_end, ctx)
-        if has_row and length(values) == 0 and holds_some == false {
-            row_none()
-            body_pair := emit_body_fast(code, body_start, body_end, ctx)
-        }
-    }
 
     alloc out := be.buf_new()
     # --- 1. Direct-arity function omg_d<fidx> ---
+    alloc body := emit_proc_body(name, ctx, params + [nm for nm in dict_keys(locals) if has_key(info["params_set"], nm) == false], type_of_name)
+    be.buf_add(out, body[0])
     be.buf_add(out, "static " + rct + " " + c_direct_name(fidx) + "(" + (np == 0 ? "void" : ""))
     for p, pnm in params {
         # A parameter that moves into a cell or the row comes in under a name of its own.
-        alloc moves := has_key(boxed_set, pnm) or fast == false
+        alloc moves := has_key(boxed_set, pnm) or fast == false or row_only
         be.buf_add(out, (p > 0 ? ", " : "") + ty_to_ctype(type_of_name(pnm)) + " " + (moves ? "omg_a" + p : c_var(pnm)))
     }
     be.buf_add(out, ") {\n")
@@ -3891,48 +3919,19 @@ proc emit_direct_and_wrapper(name: String, code: [List], funcs: {List}, func_ind
     # An error in here has to find the arguments in the row.
     alloc checks := analysis["skip_stack_check"][name] ? "" : stack_check(code, src_lines, body_start, body_end)
     be.buf_add(out, has_row ? row_open() : checks)
-    alloc declare := has_row and row_only ? "    " : "    Value "
+    alloc declare := row_only ? "    " : "    Value "
     for p, pnm in params {
         if has_key(boxed_set, pnm) {
             be.buf_add(out, declare + c_var(pnm) + f" = omg_cell_new(omg_a{p});" + row_copy(pnm) + "\n")
-        } elif fast == false {
-            be.buf_add(out, declare + c_var(pnm) + f" = omg_a{p};\n")
+        } elif fast == false or row_only {
+            be.buf_add(out, declare + c_var(pnm) + " = " + box_ret_expr(type_of_name(pnm), f"omg_a{p}") + ";\n")
         } elif row_copy(pnm) != "" {
             be.buf_add(out, "   " + row_copy(pnm) + "\n")
         }
     }
     # Variables have unboxed C types where that is safe.
-    for nm in dict_keys(locals) {
-        alloc ty := type_of_name(nm)
-        if holds_value(ty) {
-            be.buf_add(out, declare + c_var(nm) + " = omg_unset();" + (row_copy(nm) == "" ? "" : f" omg_row[{row_vars[nm]}].tag = OMG_UNSET;") + "\n")
-        } else {
-            be.buf_add(out, "    " + ty_to_ctype(ty) + " " + c_var(nm) + " = " + (ty == TY_FLOAT ? "0.0" : "0") + ";\n")
-        }
-    }
-
-    if fast {
-        if emit_drain_locals_fast(ctx) != "" { be.buf_add(out, "    " + rct + (rct == "Value" ? " omg_rv = omg_none();\n" : " omg_rv = 0;\n")) }
-        be.buf_add(out, body_pair[0])
-        if has_row { be.buf_add(out, row_ready(body_pair[2], "0") + checks + (checks == "" ? "" : row_check(checks))) }
-        be.buf_add(out, body_pair[1])
-        # No proc gets here without a `return`, but the C compiler cannot know that.
-        if emit_drain_locals_fast(ctx) != "" {
-            be.buf_add(out, the_end(emit_drain_locals_fast(ctx)))
-        } elif rty == TY_INT or rty == TY_BOOL {
-            be.buf_add(out, "    return 0;\n}\n\n")
-        } elif rty == TY_FLOAT {
-            be.buf_add(out, "    return 0.0;\n}\n\n")
-        } else {
-            be.buf_add(out, "    return omg_none();\n}\n\n")
-        }
-    } else {
-        # With `try`, or with more on the stack than the other emitter takes.
-        be.buf_add(out, "    Value omg_rv = omg_none();\n" + classic_stack(stack_need(code, body_start, body_end, funcs), 256) + (has_row ? checks + row_check(checks) : ""))
-        be.buf_add(out, "    omg_current_file_idx = " + fn_file_idx + ";\n")
-        be.buf_add(out, emit_body_classic(code, body_start, body_end, ctx))
-        be.buf_add(out, the_end(emit_drain_locals_classic(ctx)))
-    }
+    for nm in dict_keys(locals) { be.buf_add(out, declare_variable(nm, type_of_name(nm))) }
+    be.buf_add(out, finish_proc(name, ctx, body, rct, checks, fn_file_idx))
 
     # --- 2. Thin OmgFn wrapper omg_p<fidx> ---
     be.buf_add(out, closure_head(fidx))
@@ -3976,41 +3975,6 @@ proc emit_closure_function(name: String, code: [List], funcs: {List}, func_index
     alloc boxed_set := info["boxed_set"]
     alloc captured_set := info["captured_set"]
 
-    if rows_on { row_start(params + dict_keys(locals) + captured_list, true) } else { row_none() }
-    alloc kind := has_row ? "    " : "    Value "
-
-    alloc out := be.buf_new()
-    be.buf_add(out, closure_head(fidx))
-    be.buf_add(out, "    (void)cap_count;\n")
-    be.buf_add(out, c_arity_check(name, np, funcs, func_index))
-    # An error in here has to find the arguments in the row.
-    alloc checks := stack_check(code, src_lines, body_start, body_end)
-    be.buf_add(out, has_row ? row_open() : checks)
-    if length(captured_list) == 0 {
-        be.buf_add(out, "    (void)captured;\n")
-    }
-    for p, nm in params {
-        be.buf_add(out, kind + c_var(nm) + (has_key(boxed_set, nm) ? f" = omg_cell_new(omg_a{p});\n" : f" = omg_a{p};\n"))
-    }
-    for nm in dict_keys(locals) {
-        if nm == info["self_name"] {
-            # A version with fewer arguments has the value of the whole one.
-            alloc full := be.full_version(name)
-            if full == false or has_key(funcs, full) == false { full := name }
-            alloc self_expr := "omg_closure_self(" + c_fn_name(func_index[full]) + ", \"" + c_escape(display_name_for(full)) + "\", " + length(funcs[full][0]) + ", captured, cap_count)"
-            if has_key(boxed_set, nm) {
-                self_expr := "omg_cell_new(" + self_expr + ")"
-            }
-            be.buf_add(out, kind + c_var(nm) + " = " + self_expr + ";\n")
-        } else {
-            be.buf_add(out, kind + c_var(nm) + " = omg_unset();\n")
-        }
-    }
-    for c, nm in captured_list {
-        be.buf_add(out, kind + c_var(nm) + " = captured[" + c + "]; omg_inc(" + c_var(nm) + ");\n")
-    }
-    be.buf_add(out, "    Value omg_rv = omg_none();\n" + classic_stack(stack_need(code, body_start, body_end, funcs), 256) + (has_row ? checks + row_check(checks) : ""))
-    be.buf_add(out, "    omg_current_file_idx = " + fn_file_idx + ";\n")
     alloc ctx := {
         funcs: funcs,
         func_index: func_index,
@@ -4021,11 +3985,145 @@ proc emit_closure_function(name: String, code: [List], funcs: {List}, func_index
         current_captured_set: captured_set,
         current_boxed_set: boxed_set,
         src_lines: src_lines,
+        code: code,
         analysis: analysis
     }
-    be.buf_add(out, emit_body_classic(code, body_start, body_end, ctx))
-    be.buf_add(out, the_end(emit_drain_locals_classic(ctx)))
+    alloc fast := analysis["use_fast_body"][name]
+    alloc pmap := analysis["param_ty"][name]
+    alloc lmap := analysis["local_ty"][name]
+    alloc linit := analysis["local_always_init"][name]
+    proc type_of_name(nm: String): Int {
+        if has_key(boxed_set, nm) or fast == false or has_key(captured_set, nm) or nm == info["self_name"] { return TY_ANY }
+        if has_key(info["params_set"], nm) { return pmap[nm] }
+        return has_key(linit, nm) ? lmap[nm] : TY_ANY
+    }
+
+    alloc body := emit_proc_body(name, ctx, params + [nm for nm in dict_keys(locals) if has_key(info["params_set"], nm) == false] + captured_list, type_of_name)
+    alloc kind := row_only ? "    " : "    Value "
+
+    alloc out := be.buf_new()
+    be.buf_add(out, body[0])
+    be.buf_add(out, closure_head(fidx))
+    be.buf_add(out, "    (void)cap_count;\n")
+    be.buf_add(out, c_arity_check(name, np, funcs, func_index))
+    # An error in here has to find the arguments in the row.
+    alloc checks := stack_check(code, src_lines, body_start, body_end)
+    be.buf_add(out, has_row ? row_open() : checks)
+    if length(captured_list) == 0 {
+        be.buf_add(out, "    (void)captured;\n")
+    }
+    for p, nm in params {
+        alloc ty := type_of_name(nm)
+        if has_key(boxed_set, nm) {
+            be.buf_add(out, kind + c_var(nm) + f" = omg_cell_new(omg_a{p});" + row_copy(nm) + "\n")
+        } elif row_only or holds_value(ty) {
+            be.buf_add(out, kind + c_var(nm) + f" = omg_a{p};" + row_copy(nm) + "\n")
+        } else {
+            be.buf_add(out, "    " + ty_to_ctype(ty) + " " + c_var(nm) + f" = omg_a{p}.v." + (ty == TY_INT ? "i" : ty == TY_BOOL ? "b" : "f") + ";\n")
+        }
+    }
+    for nm in dict_keys(locals) {
+        if nm == info["self_name"] {
+            # A version with fewer arguments has the value of the whole one.
+            alloc full := be.full_version(name)
+            if full == false or has_key(funcs, full) == false { full := name }
+            alloc self_expr := "omg_closure_self(" + c_fn_name(func_index[full]) + ", \"" + c_escape(display_name_for(full)) + "\", " + length(funcs[full][0]) + ", captured, cap_count)"
+            if has_key(boxed_set, nm) {
+                self_expr := "omg_cell_new(" + self_expr + ")"
+            }
+            be.buf_add(out, kind + c_var(nm) + " = " + self_expr + ";" + row_copy(nm) + "\n")
+        } else {
+            be.buf_add(out, declare_variable(nm, type_of_name(nm)))
+        }
+    }
+    for c, nm in captured_list {
+        be.buf_add(out, kind + c_var(nm) + " = captured[" + c + "]; omg_inc(" + c_var(nm) + ");" + row_copy(nm) + "\n")
+    }
+    be.buf_add(out, finish_proc(name, ctx, body, "Value", checks, fn_file_idx))
     return be.buf_join(out)
+}
+
+# A variable that has no value yet.
+proc declare_variable(nm: String, ty: Int): String {
+    if holds_value(ty) {
+        if row_only { return "    " + c_var(nm) + " = omg_unset();\n" }
+        return "    Value " + c_var(nm) + " = omg_unset();" + (row_copy(nm) == "" ? "" : f" omg_row[{row_vars[nm]}].tag = OMG_UNSET;") + "\n"
+    }
+    alloc zero := ty == TY_FLOAT ? "0.0" : "0"
+    if row_only { return "    " + c_var(nm) + " = " + box_ret_expr(ty, zero) + ";\n" }
+    return "    " + ty_to_ctype(ty) + " " + c_var(nm) + " = " + zero + ";\n"
+}
+
+# The code of a proc with these parameters and variables. It decides whether the proc has
+# a row, and what is in it, and leaves that for its caller. Gives what goes before the
+# C function of the proc (omg_t<n> if there is a `try`) and what emit_body_fast gave.
+proc emit_proc_body(name: String, ctx: Dict, names: [String], type_of_name): List {
+    alloc analysis := ctx["analysis"]
+    alloc info := ctx["func_info"][name]
+    alloc code := ctx["code"]
+    alloc fast := analysis["use_fast_body"][name]
+    alloc values := [nm for nm in names if holds_value(type_of_name(nm))]
+    row_none()
+    if fast == false {
+        if rows_on and analysis["can_panic"][name] { row_start(names, true) }
+        return ["", []]
+    }
+    if analysis["has_try"][name] == false {
+        if rows_on and analysis["can_panic"][name] { row_start(values, false) }
+        alloc pair := emit_body_fast(code, info["body_start"], info["body_end"], ctx)
+        if has_row and length(values) == 0 and holds_some == false {
+            row_none()
+            pair := emit_body_fast(code, info["body_start"], info["body_end"], ctx)
+        }
+        return ["", pair]
+    }
+
+    row_start(names, false)
+    for nm in names {
+        alloc ty := type_of_name(nm)
+        if holds_value(ty) == false { row_numbers[nm] := ty == TY_INT ? ".v.i" : ty == TY_BOOL ? ".v.b" : ".v.f" }
+    }
+    alloc pair := emit_body_fast(code, info["body_start"], info["body_end"], ctx)
+    alloc rct := ty_to_ctype(analysis["ret_ty"][name])
+    alloc out := be.buf_new()
+    be.buf_add(out, "OMG_NOINLINE static " + rct + " " + c_body_name(ctx["func_index"][name]) + "(Value *const omg_row, jmp_buf *const omg_jb, const int omg_at) {\n")
+    for k, nm in names {
+        be.buf_add(out, "    " + ty_to_ctype(type_of_name(nm)) + " " + c_var(nm) + f" = omg_row[{k}]" + (has_key(row_numbers, nm) ? row_numbers[nm] : "") + ";\n")
+    }
+    be.buf_add(out, "    " + rct + (rct == "Value" ? " omg_rv = omg_none();\n" : " omg_rv = 0;\n"))
+    be.buf_add(out, pair[0])
+    be.buf_add(out, pair[1])
+    be.buf_add(out, the_end(emit_drain_locals_fast(ctx)))
+    row_only := true
+    return [be.buf_join(out), pair]
+}
+
+# What follows the variables of a proc in its C function.
+proc finish_proc(name: String, ctx: Dict, body: List, rct: String, checks: String, fn_file_idx: Int): String {
+    alloc info := ctx["func_info"][name]
+    alloc code := ctx["code"]
+    if ctx["analysis"]["use_fast_body"][name] == false {
+        # With more on the stack than the other emitter takes.
+        return "    Value omg_rv = omg_none();\n" + classic_stack(stack_need(code, info["body_start"], info["body_end"], ctx["funcs"]), 256) + (has_row ? checks + row_check(checks) : "") +
+            "    omg_current_file_idx = " + fn_file_idx + ";\n" + emit_body_classic(code, info["body_start"], info["body_end"], ctx) + the_end(emit_drain_locals_classic(ctx))
+    }
+    alloc ready := has_row ? row_ready(body[1][2], "0") + checks + (checks == "" ? "" : row_check(checks)) : ""
+    if body[0] != "" { return ready + call_with_setjmp(c_body_name(ctx["func_index"][name])) }
+    alloc drain := emit_drain_locals_fast(ctx)
+    alloc out := drain != "" ? "    " + rct + (rct == "Value" ? " omg_rv = omg_none();\n" : " omg_rv = 0;\n") : ""
+    out := out + body[1][0] + ready + body[1][1]
+    # No proc gets here without a `return`, but the C compiler cannot know that.
+    if drain != "" { return out + the_end(drain) }
+    return out + "    return " + (rct == "Value" ? "omg_none()" : "0") + ";\n}\n\n"
+}
+
+proc c_body_name(idx: Int): String {
+    return "omg_t" + idx
+}
+
+# The end of the C function that calls the one with the code, first and after each error.
+proc call_with_setjmp(callee: String): String {
+    return "    jmp_buf omg_jb;\n    int omg_at = 0;\n    if (setjmp(omg_jb) != 0) omg_at = omg_caught;\n    return " + callee + "(omg_row, &omg_jb, omg_at);\n}\n\n"
 }
 
 # === Entry point ==========================================================
@@ -4101,7 +4199,7 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
     # their values there.
     alloc gkeys := dict_keys(globals)
     alloc gk_n := length(gkeys)
-    alloc shared := analysis["main_use_fast"] ? be.shared_globals(code, funcs, func_info) : {}
+    alloc shared := analysis["main_use_fast"] and analysis["main_has_try"] == false ? be.shared_globals(code, funcs, func_info) : {}
     alloc own := []
     alloc glob_always_init := analysis["glob_always_init"]
     alloc glob_ty := analysis["glob_ty"]
@@ -4116,7 +4214,7 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
         } elif has_key(glob_always_init, g) and glob_ty[g] == TY_FLOAT {
             line := "double " + c_var(g) + " = 0.0;\n"
         }
-        if analysis["main_use_fast"] and has_key(shared, g) == false and has_key(analysis["fixed"], g) == false {
+        if analysis["main_use_fast"] and analysis["main_has_try"] == false and has_key(shared, g) == false and has_key(analysis["fixed"], g) == false {
             append(own, line)
         } else {
             be.buf_add(out, "static " + line)
@@ -4163,6 +4261,8 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
     }
 
     # omg_main(): top-level code (0 .. main_end).
+    alloc before := out
+    out := be.buf_new()
     be.buf_add(out, "static int omg_main(int argc, char **argv) {\n")
     be.buf_add(out, "    (void)argc; (void)argv;\n")
     be.buf_add(out, "    omg_stack_init(__builtin_frame_address(0));\n")
@@ -4194,9 +4294,18 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
         current_captured_set: {},
         current_boxed_set: {},
         src_lines: src_lines,
+        code: code,
         analysis: analysis
     }
 
+    if analysis["main_use_fast"] and analysis["main_has_try"] {
+        # The code is in a function of its own, as in a proc with a `try`.
+        row_start([], false)
+        alloc mpair := emit_body_fast(code, 0, main_end, main_ctx)
+        be.buf_add(out, row_open() + row_ready(mpair[2], "0") + call_with_setjmp("omg_main_code"))
+        return be.buf_join(before) + "OMG_NOINLINE static int omg_main_code(Value *const omg_row, jmp_buf *const omg_jb, const int omg_at) {\n" +
+            mpair[0] + mpair[1] + "    return 0;\n}\n\n" + be.buf_join(out) + "int main(int argc, char **argv) { return omg_start(argc, argv, omg_main); }\n"
+    }
     if analysis["main_use_fast"] {
         for line in own { be.buf_add(out, "    " + line) }
         alloc mpair := emit_body_fast(code, 0, main_end, main_ctx)
@@ -4213,5 +4322,5 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
     be.buf_add(out, "    return 0;\n")
     be.buf_add(out, "}\n\n")
     be.buf_add(out, "int main(int argc, char **argv) { return omg_start(argc, argv, omg_main); }\n")
-    return be.buf_join(out)
+    return be.buf_join(before) + be.buf_join(out)
 }
