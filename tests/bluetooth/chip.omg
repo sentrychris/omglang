@@ -1,0 +1,97 @@
+;;;omg
+# An adapter as a computer sees it on USB: commands and events of the Host Controller Interface, and data. With `files` it is
+# a chip in one of Intel's wireless cards, which knows only how to take its program when it is switched on. It compares what
+# comes with the file there, byte for byte, and does the rest as an adapter of air.omg.
+#
+#     alloc c := chip.Chip(air, "00:11:22:33:44:55", "tools/bluetooth/firmware", on)
+#     c.command(b)          from the endpoint for control
+#     c.send(b)             from the one for data
+#
+# `on` has event(b), data(b), which also has the answers to parts of the program, and note(text). `mood` is "refuses" (its
+# program is not signed, it says), "runs" (the program is there from before) or "silent" (nothing comes after the program).
+
+import "std/bytes" as bytes
+import "../../tools/bluetooth/lib/hci.omg" as hci
+
+alloc ADDRESS := 264192                 # where the program in the file begins
+
+class Chip {
+    proc init(air, address, files, on, mood := "") {
+        self.air := air
+        self.on := on
+        self.files := files
+        self.mood := mood
+        self.a := air.adapter(address, {event: proc(b) { return on.event(b) }, data: proc(b) { return on.data(b) }})
+        self.fresh := files != "" and mood != "runs"
+        self.parts := [[], [], [], []]
+        self.count := 0
+        self.settings := []
+        self.busy := false              # it begins with its program
+    }
+    proc _file(name) {
+        alloc h := file_open(self.files + "/" + name, "rb")
+        try { return file_read(h, 1 << 22) } finally { file_close(h) }
+    }
+    proc _done(code, b) { return to_bytes([hci.E_DONE, 3 + length(b), 1]) + bytes.u16_le(code) + b }
+    proc _event(b) { return self.air.soon(proc() { return self.on.event(b) }) }
+
+    proc command(b) {
+        if self.files == "" { return self.a.command(b) }
+        if length(b) < 3 or length(b) != 3 + b[2] { return self.on.note(f"no command: {bytes.to_hex(b)}") }
+        alloc [code, p] := [bytes.read_u16_le(b, 0), b[3:]]
+        if self.busy { return self.on.note(f"a command while it starts: {code:04x}") }
+        match code {
+            case 0xFC05 { return self._event(self._done(code, to_bytes([0, 0x37, 0x11, 0x10, self.fresh ? 0x06 : 0x23, 0x01, 0x40, 0x12, 0x17, 0]))) }
+            case 0xFC0D {
+                if not self.fresh { return self.on.note("asks for what only a chip without a program says") }
+                return self._event(self._done(code, to_bytes([0, 1, 2, 3, 1, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 4, 20, 17, 0, 0])))
+            }
+            case 0xFC01 { return self._boot(p) }
+            case 0xFC8B {
+                if self.fresh { return self.on.note("settings before there is a program") }
+                append(self.settings, p)
+                return self._event(self._done(code, to_bytes([0, p[1], p[2]])))
+            }
+            case 0xFC52 {
+                self.on.note(self.settings == [] ? "no settings" : f"{length(self.settings)} settings, {bytes.equal(bytes.concat([to_bytes([]), *self.settings]), self._file("ibt-17-16-1.ddc")) ? "as in the file" : "NOT as in the file"}")
+                self.settings := []
+                return self._event(self._done(code, to_bytes([0])))
+            }
+            else {
+                if self.fresh { return self.on.note(f"a command before there is a program: {code:04x}") }
+                return self.a.command(b)
+            }
+        }
+    }
+
+    proc send(b) {
+        if self.files == "" or not self.fresh { return self.a.data(b) }
+        if length(b) < 5 or bytes.read_u16_le(b, 0) != 0xFC09 or b[2] != length(b) - 3 or b[3] > 3 { return self.on.note(f"no part of a program: {bytes.to_hex(b[:8])}") }
+        self.count += 1
+        append(self.parts[b[3]], b[4:])
+        alloc bad := self.mood == "refuses" and self.count == 5
+        # The answers come on the endpoint for data as well.
+        self.air.soon(proc() { return self.on.data(self._done(0xFC09, to_bytes([bad ? 1 : 0]))) })
+        if bad or self.mood == "silent" { return none }
+        # All of it is there: the chip looks at the signature now.
+        alloc file := self._file("ibt-17-16-1.sfi")
+        alloc n := 0
+        for p in self.parts { for x in p { n += length(x) } }
+        if n < length(file) - 4 { return none }
+        alloc [head, body, sign, key] := [bytes.concat([to_bytes([]), *p]) for p in self.parts]
+        alloc right := bytes.equal(head, file[:128]) and bytes.equal(key, file[128:384]) and bytes.equal(sign, file[388:644]) and bytes.equal(body, file[644:])
+        self.on.note(f"{self.count} parts, {n} bytes, {right ? "as in the file" : "NOT as in the file"}")
+        return self.air.jobs.at(30, proc() { return self.on.event(to_bytes([0xFF, 5, 6, right ? 0 : 1, 0x09, 0xFC, 0])) })
+    }
+
+    proc _boot(p) {
+        alloc at := length(p) == 8 ? bytes.read_u32_le(p, 4) : 0
+        if not self.fresh or at != ADDRESS or not bytes.equal(p[:4], to_bytes([0, 0, 0, 1])) { return self.on.note(f"starts in a strange way: {bytes.to_hex(p)}") }
+        self.busy := true
+        return self.air.jobs.at(150, proc() {
+            self.busy := false
+            self.fresh := false
+            return self.on.event(to_bytes([0xFF, 7, 2, 0, 0, 0, 0, 0, 0]))
+        })
+    }
+}
