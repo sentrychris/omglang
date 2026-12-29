@@ -81,7 +81,7 @@ is used again.
 | 56 | 8 | Files, links and others that are not directories. Those without a name do not count |
 | 64 | 8 | Directories, the root counted. Those without a name do not count |
 | 72 | 8 | When this was written |
-| 80 | 8 | Bit 0: something damaged was met, the checker should look |
+| 80 | 8 | Bit 0: something damaged was met, the checker ([`fsck`](check/README.md)) should look. It takes the bit away when everything is whole |
 | 512 | 4 each | Checksums of the blocks of this copy of the descriptors |
 | 4092 | 4 | Checksum |
 
