@@ -90,6 +90,27 @@ save has changed since, the place is dropped: the save counts.
 A card that is pulled out during a game can be put back, and what was not saved
 meanwhile is saved then.
 
+### A stick or a keyboard at the USB-C socket
+
+With an adapter for USB sticks in the USB-C socket at the bottom, the one for charging, the
+handheld gives power there. Games from a stick show up in the list while the list is on the
+screen, marked USB: those at the top of the stick, in the folders there, and up to four
+folders deeper in `Roms`, `GB`, `GBC` and `GBA`. A game is read whole before it starts, so the
+stick can be pulled out while it runs, and saves always go to the card. Nothing is written to
+a stick. The small Linux takes FAT, exFAT, NTFS and ext4, OMG OS's own kernel FAT, exFAT and
+its own OMGFS. A keyboard works as the buttons do, with the keys in the [table](#controls) below.
+
+The first program looks once a second what there is (`bare_sticks` in `omg_bare_first.h`) and
+puts each stick into `/mnt/usb`. For the own kernel `tools/os/kernel/arm/usbport.omg` switches
+the socket: a pin says that an adapter is there, then the power chip makes 5 V out of the
+battery and the wires go from the part for charging to the controllers. All values are from
+Linux (`phy-sun4i-usb.c` with ROCKNIX's patches, `ccu-sun50i-h616.c`).
+
+**No real handheld has done this yet.** It was tried with sticks and a keyboard in the emulated
+one, which has the same switches but no cables, no real power and no cache. Game pads have not been
+tried, and the own kernel has no driver for them. The battery has to feed what is plugged in,
+also while the handheld sleeps.
+
 ### Saves
 
 A handheld is switched off at any moment, and on the FAT of a card a rename is
@@ -157,11 +178,11 @@ memory, and `Game.cht` with cheats. Which of those are on is in `save/omgos/KEY.
 The kernel in `tools/os/kernel` is written in [raw mode](../../docs/12-raw-mode.md). For
 this processor it is written as C, as `omg --emit-c --raw` does it, and clang makes the
 machine code. `tests/run.sh os-arm` starts it in QEMU's general ARM machine with one, two
-and four cores, and compares what 16 programs print with what they print on Linux.
+and four cores, and compares what 23 programs print with what they print on Linux.
 
 What the kernel has of its own on ARM is in `tools/os/kernel/arm`: `build.sh` there joins
 it with the files that x86-64 has as well. It runs the same program as the small Linux
-does, with games, sound, saves and the second to fourth core. It runs on a real RG35XXSP
+does, with games, sound, saves, sticks and the second to fourth core. It runs on a real RG35XXSP
 since 2026-12-26 and was as fast there as the small Linux: the same 200 pictures took it
 2.73 ms each in Pokemon Emerald and 2.09 ms in Pokemon Gold, and the small Linux 2.73 and
 2.10. It has run for minutes, not for days, so it is the second system on the card
