@@ -32,6 +32,12 @@ larger changes are listed; the pull requests have the rest.
   hurry when the computer's clock is set, by a person or by the network.
 - I13. Programs have their pictures in Software before they are installed: a source
   carries them, and its signature vouches for them.
+- G51. PDF documents: mark text, write notes and draw on the pages; forms work out the
+  usual sums and show numbers and dates as their author wants, without running a
+  script; sign with a signature of your own or a `.p12` file, and see who has signed,
+  whether it is right and what was changed after it
+  ([ADR 51](docs/adr/0051-signatures-in-documents.md)).
+  - Repaired: some documents locked with AES-256 were taken for ones without a password.
 - G50. `git` signs commits and tags and checks signatures, with `gpg` or
   `ssh-keygen -Y`, which signs and checks files too. `git daemon` and `git shell`: a git
   of another computer clones from OMG OS over SSH and pushes to it. What is pushed waits
