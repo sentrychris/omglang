@@ -42,7 +42,8 @@ export function describeToken(kind: TokKind): string {
 /** The kinds of errors that the runtimes raise. */
 export const ERROR_KINDS: ReadonlySet<string> = new Set([
     'RuntimeError', 'SyntaxError', 'TypeError', 'ValueError', 'IndexError', 'KeyError', 'ZeroDivisionError',
-    'AssertionError', 'UndefinedIdentError', 'FrozenWriteError', 'ModuleImportError'
+    'AssertionError', 'UndefinedIdentError', 'FrozenWriteError', 'ModuleImportError',
+    'FileError', 'NetError', 'ProcessError', 'SystemError'
 ]);
 
 class ParseFail {
@@ -1336,7 +1337,16 @@ function runParser(all: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; exp
                                 if (kind(j) !== 'ID') {
                                     fail('Expected the name of a kind of error', j, 'Such as `except err: KeyError | IndexError { ... }`.');
                                 }
-                                kinds.push(name(j));
+                                const one = name(j);
+                                while (kind(j + 1) === 'DOT') {
+                                    if (kind(j + 2) !== 'ID') {
+                                        fail('Expected the name of a kind of error', j + 2, 'Such as `except err: FileError.NotFound { ... }`.');
+                                    }
+                                    one.name += '.' + name(j + 2).name;
+                                    one.end = name(j + 2).end;
+                                    j += 2;
+                                }
+                                kinds.push(one);
                                 j++;
                             }
                         }

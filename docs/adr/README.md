@@ -70,6 +70,7 @@ replaced it.
 | [69](0069-the-high-tones-of-he-aac-are-left-out-of-builds.md) | The high tones of HE-AAC are in the repository and in no build by default | accepted by the coordinator, the owner has not decided; built |
 | [71](0071-copies-on-windows.md) | Copies of a program on Windows: started anew, with the memory of the first | accepted; built, tested in Wine |
 | [72](0072-several-programs-in-one-file.md) | Several programs in one file, which looks at its name | accepted; built, tested |
+| [93](0093-kinds-of-errors-have-parts.md) | A kind of error can have parts, and errors of the system say what they are | accepted; the compiler has it, the runtimes follow |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

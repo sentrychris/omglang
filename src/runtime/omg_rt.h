@@ -11161,21 +11161,9 @@ static int omg_ffi_call_depth = 0;
 static int omg_ffi_cb_has_err = 0;
 static Value omg_ffi_cb_err = OMG_UNSET_INIT;
 
+/* The kind of the error is in front of its text already. */
 OMG_NORETURN static void omg_ffi_rethrow_full(Value full) {
-    if (full.tag == OMG_STR && full.v.s) {
-        const char *p = full.v.s->data;
-        size_t n = full.v.s->len;
-        for (size_t i = 0; i + 1 < n; i++) {
-            if (p[i] == ':' && p[i + 1] == ' ') {
-                char kind[64];
-                size_t kl = i < sizeof(kind) - 1 ? i : sizeof(kind) - 1;
-                memcpy(kind, p, kl);
-                kind[kl] = '\0';
-                omg_panic_n(kind, p + i + 2, n - i - 2);
-            }
-        }
-        omg_panic_n("RuntimeError", p, n);
-    }
+    if (full.tag == OMG_STR && full.v.s) omg_throw(full.v.s);
     omg_panic("RuntimeError", "callback error");
 }
 
