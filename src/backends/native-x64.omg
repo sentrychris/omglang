@@ -4628,6 +4628,7 @@ alloc mg_heads := {}           # loop head -> the facts the fast version assumes
 alloc mg_loop_end := {}        # loop head -> the last instruction that jumps back to it
 alloc mg_loop_kill := {}       # loop head -> slots the loop may leave something else in
 alloc mg_loop_kill_float := {} # loop head -> slots the loop may leave a non-float in
+alloc mg_loop_soft := {}       # loop head -> slots that hold what is a guess on every turn: the tag
 alloc mg_loop_guess := {}      # loop head -> slots worth testing before the loop
 alloc mg_loop_stored := {}     # loop head -> slots the loop stores into
 alloc mg_float_ranges := []    # flat [head, end] pairs of loops containing float ops
@@ -5522,7 +5523,7 @@ proc mg_label_facts(i: Int): Bool {
             if mg_loop_in[i] < 0 and has_key(mg_loop_slots[i], k[key][0]) == false {
                 continue
             }
-            if (tag == TAG_LIST or tag == TAG_BYTES) and has_key(mg_loop_stored[i], k[key][0]) == false {
+            if (tag == TAG_LIST or tag == TAG_BYTES) and (has_key(mg_loop_stored[i], k[key][0]) == false or (has_key(mg_loop_soft[i], key) and mg_loop_soft[i][key] == tag)) {
                 k2[key] := k[key]
             }
             if (tag == TAG_INT and has_key(kills, k[key][0]) == false) or (tag == TAG_FLOAT and has_key(fkills, k[key][0]) == false) {
@@ -5718,6 +5719,7 @@ alloc GK_FLOAT := 2
 alloc GK_OTHER := 3             # this and all above are no numbers
 alloc GK_BYTES := 4
 
+alloc mg_var_kinds := {}       # slot -> the GK_ of what is stored into it
 alloc mg_kinds := []           # instruction - lo -> the GK_ of the value it leaves
 alloc mg_makers := []          # instruction - lo -> who made its operands: [below, top]
 alloc MG_GK_PUSH := {
@@ -5738,6 +5740,10 @@ alloc MG_GK_ASKS := {
     LOAD: 1, NEG: 1, NOT: 1, EXPECT: 1, BUILTIN: 1, ADD: 1, SUB: 1, MUL: 1, MOD: 1, FLOOR_DIV: 1,
     BAND: 1, BOR: 1, BXOR: 1, SHL: 1, SHR: 1, LT: 1, LE: 1, GT: 1, GE: 1
 }
+# Which of its operands is one that has items, or whose kind is asked for: 0 the one
+# below, 1 the one on top. And what brings a value of any kind.
+alloc MG_GK_HOLDS := {INDEX: 0, STORE_INDEX: 0, SLICE: 0, ATTR: 1, has_key: 0, type_of: 1, dict_keys: 1, length: 1}
+alloc MG_GK_BRINGS := {INDEX: 1, ATTR: 1, CALL: 1, CALL_VALUE: 1, CALL_METHOD: 1, BUILTIN: 1}
 alloc MG_GK_ROOTS := {sqrt: 1, log: 1, sin: 1, cos: 1, tan: 1}
 
 # The kind of a value that is of one of these kinds (see parse_type).
@@ -5879,8 +5885,29 @@ proc mg_guess_kinds(lo: Int, hi: Int, targets: {Bool}, depths: [Int]): Bool {
         }
         i := i + 1
     }
+    # `alloc node := 0` says little about a variable that later gets what a list has
+    # or a proc returns, when its items are read or somebody asks what kind it is.
+    alloc vague := {}
+    alloc counted := {}        # slots that something is computed with
+    for k, m in mg_makers {
+        if m == false { continue }
+        alloc op := mg_code[lo + k][0]
+        if has_key(MG_GUESS, op) {
+            for by in m {
+                if has_key(loads, by) { counted[loads[by]] := true }
+            }
+        } elif op == "INDEX" and has_key(loads, m[1]) {
+            counted[loads[m[1]]] := true
+        }
+        alloc side := has_key(MG_GK_HOLDS, op) ? MG_GK_HOLDS[op] : op == "BUILTIN" and has_key(MG_GK_HOLDS, mg_code[lo + k][1][0]) ? MG_GK_HOLDS[mg_code[lo + k][1][0]] : -1
+        if side >= 0 and has_key(loads, m[side]) { vague[loads[m[side]]] := false }
+    }
+    for s in stores {
+        if (has_key(vague, s[1]) or has_key(counted, s[1]) == false) and (s[2] < 0 or mg_kinds[s[2] - lo] == GK_ANY and has_key(MG_GK_BRINGS, mg_code[s[2]][0])) { vague[s[1]] := true }
+    }
     # Forward, until nothing changes.
     alloc vars := {}
+    mg_var_kinds := vars
     alloc round := 0
     alloc more := true
     loop more and round < 8 {
@@ -5917,6 +5944,7 @@ proc mg_guess_kinds(lo: Int, hi: Int, targets: {Bool}, depths: [Int]): Bool {
         for s in stores {
             alloc kind := s[2] >= 0 ? mg_kinds[s[2] - lo] : GK_ANY
             alloc old := has_key(vars, s[1]) ? vars[s[1]] : GK_ANY
+            if has_key(vague, s[1]) and vague[s[1]] { continue }
             if kind == GK_ANY or old == GK_OTHER or old == kind or (old == GK_FLOAT and kind == GK_INT) {
                 continue
             }
@@ -5978,7 +6006,7 @@ proc mg_guess_kinds(lo: Int, hi: Int, targets: {Bool}, depths: [Int]): Bool {
             } elif op == "BUILTIN" and has_key(MG_GK_ROOTS, mg_code[i][1][0]) {
                 ask := GK_FLOAT
                 both := false
-            } elif has_key(loads, i) and own < GK_OTHER and own != GK_ANY and has_key(vars, loads[i]) == false {
+            } elif has_key(loads, i) and own < GK_OTHER and own != GK_ANY and has_key(vars, loads[i]) == false and (has_key(vague, loads[i]) and vague[loads[i]]) == false {
                 if has_key(vwant, loads[i]) == false {
                     vwant[loads[i]] := own
                     more := true
@@ -6019,11 +6047,15 @@ proc mg_guess_kinds(lo: Int, hi: Int, targets: {Bool}, depths: [Int]): Bool {
     return false
 }
 
+# What sources.omg says each INDEX and STORE_INDEX may work on, but for UNSURE.
+alloc mg_seq_kinds := {}
+
 # Note in mg_seq_at which INDEX and STORE_INDEX of [lo, hi) work on a list,
 # or on a byte list, as far as the program shows where that comes from. For
 # each: the tag, and the slot when it is a plain local variable, or false.
 proc mg_guess_seqs(lo: Int, hi: Int, depths: [Int], targets: {Bool}): Bool {
     mg_seq_at := {}
+    mg_seq_kinds := {}
     alloc i := lo
     loop i < hi {
         alloc op := mg_code[i][0]
@@ -6037,6 +6069,7 @@ proc mg_guess_seqs(lo: Int, hi: Int, depths: [Int], targets: {Bool}): Bool {
             }
             # A variable is often [] until it is given what it is for.
             kinds := kinds == sources.EMPTY ? sources.LISTS : kinds & ~sources.EMPTY
+            mg_seq_kinds[i] := kinds & ~sources.UNSURE
             # A file gives texts or bytes, and texts are not computed with.
             if kinds == (sources.BYTES | sources.TEXTS) and op == "INDEX" and mg_feeds_int(i, lo, hi, depths, targets) { kinds := sources.BYTES }
             if kinds == sources.LISTS or kinds == sources.BYTES {
@@ -6055,6 +6088,7 @@ proc mg_find_loops(lo: Int, hi: Int, targets: {Bool}, cover: [Int], depths: [Int
     mg_loop_end := {}
     mg_loop_kill := {}
     mg_loop_kill_float := {}
+    mg_loop_soft := {}
     mg_loop_guess := {}
     mg_loop_stored := {}
     mg_loop_uses := {}
@@ -6112,6 +6146,8 @@ proc mg_find_loops(lo: Int, hi: Int, targets: {Bool}, cover: [Int], depths: [Int
                     if op != "MAKE_FUNC" and prev_op == "LOAD" and mg_makers[k - lo] != false and mg_makers[k - lo][1] == k - 1 {
                         copied := mg_kinds[k - 1 - lo]
                     }
+                    # An item that is guessed to be an Int is one in the fast version.
+                    if prev_op == "INDEX" and has_key(mg_spec_index, k - 1) { prev_op := "NOT" }
                     if copied != GK_INT and (op == "MAKE_FUNC" or k == lo or has_key(targets, k) or has_key(MG_INTY, prev_op) == false) {
                         kills[disp] := true
                     }
@@ -6166,6 +6202,11 @@ proc mg_find_loops(lo: Int, hi: Int, targets: {Bool}, cover: [Int], depths: [Int
             }
             k := k + 1
         }
+        mg_loop_soft[t] := mg_find_soft(t, end, lo, stored, kills)
+        for disp, tag in mg_loop_soft[t] {
+            append(guesses, [int(disp), tag, -1])
+            if tag == TAG_INT { dict_delete(kills, disp) }
+        }
         mg_loop_kill[t] := kills
         mg_loop_kill_float[t] := fkills
         mg_loop_guess[t] := guesses
@@ -6178,6 +6219,115 @@ proc mg_find_loops(lo: Int, hi: Int, targets: {Bool}, cover: [Int], depths: [Int
     }
     return false
 }
+
+# What a loop takes from one turn to the next and stores into, from where nobody
+# can tell: the place in a program that an interpreter runs, the list that this is
+# in. When the way it is used says that such a variable has an Int, or a list, the
+# head of the loop takes that for granted, and each jump back to it tests what is
+# not known there. Returns the tags by slot. A variable that every turn stores into
+# before it reads it is none of these: nothing is asked of it at the head.
+proc mg_find_soft(t: Int, end: Int, lo: Int, stored: {Bool}, kills: {Bool}): {Int} {
+    alloc numbers := {}        # slots that are used as Ints
+    alloc no_int := {}         # in a way that speaks against it,
+    alloc no_seq := {}         # and against a list
+    alloc seqs := {}           # slot -> what sources.omg says of it
+    alloc solid := {}          # its items are stored or computed with, so it is no text
+    for k in t..=end {
+        alloc m := mg_makers[k - lo]
+        if m == false { continue }
+        alloc op := mg_code[k][0]
+        if op == "INDEX" or op == "STORE_INDEX" {
+            alloc slot := mg_loaded(m[0])
+            if slot != false and has_key(stored, slot) {
+                no_int[slot] := true
+                if op == "INDEX" and m[1] >= 0 and mg_code[m[1]][0] == "PUSH_STR" { no_seq[slot] := true }
+                if op == "STORE_INDEX" or has_key(mg_spec_index, k) { solid[slot] := true }
+                if has_key(mg_seq_kinds, k) {
+                    alloc can_be := mg_seq_kinds[k]
+                    seqs[slot] := has_key(seqs, slot) ? seqs[slot] | can_be : can_be
+                }
+            }
+            if op == "INDEX" {
+                slot := mg_loaded(m[1])
+                if slot != false and has_key(stored, slot) { numbers[slot] := true }
+            }
+        } elif has_key(MG_SOFT_INTS, op) {
+            for side in m {
+                alloc slot := mg_loaded(side)
+                if slot == false or has_key(stored, slot) == false { continue }
+                if MG_SOFT_INTS[op] == 1 or mg_kinds[k - lo] == GK_INT or (has_key(mg_var_kinds, slot) and mg_var_kinds[slot] == GK_INT) { numbers[slot] := true }
+                no_seq[slot] := true
+            }
+        } elif op == "ATTR" or op == "STORE_ATTR" or op == "BUILTIN" and mg_code[k][1][0] in ["type_of", "has_key", "dict_keys", "dict_delete"] {
+            alloc slot := mg_loaded(m[op == "ATTR" or op == "BUILTIN" and mg_code[k][1][1] == 1 ? 1 : 0])
+            if slot != false {
+                no_int[slot] := true
+                no_seq[slot] := true
+            }
+        }
+    }
+    alloc soft := {}
+    for slot in stored {
+        if has_key(numbers, slot) and has_key(no_int, slot) == false and (has_key(mg_var_kinds, slot) == false or mg_var_kinds[slot] == GK_INT) { soft[slot] := TAG_INT }
+    }
+    for slot, can_be in seqs {
+        if has_key(no_seq, slot) or has_key(mg_tags, slot) { continue }
+        if has_key(solid, slot) { can_be := can_be & ~sources.TEXTS }
+        if can_be == sources.LISTS { soft[slot] := TAG_LIST }
+        if can_be == sources.BYTES { soft[slot] := TAG_BYTES }
+    }
+    return length(soft) == 0 ? soft : mg_live_at(t, end, soft)
+}
+
+# The operators that take only Ints (1), and those that take Floats as well (2).
+alloc MG_SOFT_INTS := {BAND: 1, BOR: 1, BXOR: 1, SHL: 1, SHR: 1, NOT: 1, SUB: 2, MUL: 2, FLOOR_DIV: 2, MOD: 2, LT: 2, LE: 2, GT: 2, GE: 2}
+
+# The slot of the local variable that instruction i loads, or false.
+proc mg_loaded(i: Int): Bool | Int {
+    return i >= 0 and mg_code[i][0] == "LOAD" ? mg_plain_slot(mg_code[i][1]) : false
+}
+
+# Those of `soft` that the loop [t, end] can read before it stores into them.
+proc mg_live_at(t: Int, end: Int, soft: {Int}): {Int} {
+    alloc bits := {}
+    for slot in soft {
+        if length(bits) < 62 { bits[slot] := 1 << length(bits) }
+    }
+    alloc all := (1 << length(bits)) - 1
+    # For each instruction, which of them somebody who gets there from the head
+    # may not have stored into.
+    alloc left := list_repeat(0, end - t + 2)
+    left[0] := all
+    alloc read := 0
+    alloc more := true
+    loop more and read != all {
+        more := false
+        for i in t..=end {
+            alloc now := left[i - t]
+            if now == 0 { continue }
+            alloc op := mg_code[i][0]
+            if op == "LOAD" {
+                alloc slot := mg_plain_slot(mg_code[i][1])
+                if slot != false and has_key(bits, slot) { read := read | now & bits[slot] }
+            } elif op == "STORE" or op == "STORE_LOCAL" {
+                alloc slot := mg_plain_slot(mg_code[i][1])
+                if slot != false and has_key(bits, slot) { now := now & ~bits[slot] }
+            } elif has_key(MG_LEADS, op) {
+                for to in be.goes_to(mg_code[i]) {
+                    if to < t or to > end or left[to - t] | now == left[to - t] { continue }
+                    left[to - t] := left[to - t] | now
+                    if to <= i { more := true }
+                }
+                if MG_LEADS[op] == 0 { continue }
+            }
+            left[i + 1 - t] := left[i + 1 - t] | now
+        }
+    }
+    return {slot: soft[slot] for slot in bits if read & bits[slot] != 0}
+}
+
+# The instructions that lead elsewhere, and whether they can go on to the next.
+alloc MG_LEADS := {JUMP: 0, SWITCH: 0, JUMP_IF_FALSE: 1, JUMP_IF_TRUE: 1, SETUP_EXCEPT: 1, RET: 0, TCALL: 0, RAISE: 0, HALT: 0}
 
 alloc mg_uses := []            # instruction - lo -> the slot used as a number there, or false
 alloc mg_deep := []            # instruction - lo -> how many loops it is in
