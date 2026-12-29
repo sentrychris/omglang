@@ -76,6 +76,7 @@ replaced it.
 | [81](0081-packages-for-everybody.md) | Packages for everybody: Git repositories, and a list that needs no server | accepted; built, tested; the list is not set up |
 | [85](0085-defer.md) | `defer` does something when the block ends, whichever way | accepted; built, tested |
 | [90](0090-a-place-is-a-line-and-a-column.md) | A place is a line and a column in one number, and each instruction has the place of what fails in it | accepted; built |
+| [91](0091-one-language-server.md) | One language server for every editor; VS Code carries it as JavaScript | accepted; built, tested in VS Code and Neovim |
 | [93](0093-kinds-of-errors-have-parts.md) | A kind of error can have parts, and errors of the system say what they are | accepted; the compiler has it, the runtimes follow |
 | [94](0094-the-language-is-tested-first.md) | A change to the language is tested first with what it can break | accepted; built |
 | [95](0095-a-name-that-nothing-declares.md) | A name that nothing declares is an error before the program runs | accepted; built |
