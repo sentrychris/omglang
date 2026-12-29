@@ -100,16 +100,23 @@ and are handed one: `_bytes` in `deflate.omg`. That and the types made gzip 19 %
 and sha512sum 8 % (12 MB, the least of five runs). For SHA-256, CRC-32, xz and bzip2 it changed nothing
 that could be measured.
 
+`tools/ui` has 1,130, from what the programs of the desktop and their tests give it, and its widgets say
+what a program may hand them. Without a type are widgets themselves (a parameter can be any class),
+`lists.omg`, whose class `List` has the name of a type, and results that nobody asks for: `paint()`
+of one widget gave 0 and that of another nothing, because the last call in it did. What the tests did not
+show was found by looking for a comparison that the type rules out (`pad == "dots"` with `pad: Bool`),
+for a parameter that gets another kind later (`x += (w - tw) / 2` with `x: Int`), and for a `return` that
+hands on what another proc gives.
+
 ## Next, in this order
 
-1. L37 goes on in `tools/ui`. Start with a module and check the programs that import it.
-2. Of the 1,800 `except` blocks in the repository nearly all take every error. Where one means a
+1. Of the 1,800 `except` blocks in the repository nearly all take every error. Where one means a
    missing key or a missing file, say so.
-3. Errors at run time name a line and no column. Fields of classes cannot have types
+2. Errors at run time name a line and no column. Fields of classes cannot have types
    ([ADR 13](../adr/0013-optional-types.md)).
-4. Workers on Windows (`std/workers` works one after the other there). Compression, TLS and HTTP are
+3. Workers on Windows (`std/workers` works one after the other there). Compression, TLS and HTTP are
    in `tools/lib`, not in `std/`.
-5. Speed: `rt_index` with a dict and a text, `length(self.x)`, `list_pop` and `has_key` in place,
+4. Speed: `rt_index` with a dict and a text, `length(self.x)`, `list_pop` and `has_key` in place,
    growing in place for variables that closures share and for fields. Kernels for ARM
    go through C.
 
