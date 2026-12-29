@@ -11,10 +11,15 @@
 # happens.
 #
 # All windows of a program share one connection.
+#
+# Large pictures lie in memory that the server sees too, where that can be
+# (x11.share). Small parts go through the connection all the same: for those
+# nobody has to wait.
 
 import "../desktop/x11.omg" as x11
 import "../desktop/server/wire.omg" as w
 import "../desktop/compose.omg" as compose
+import "../draw/canvas.omg" as canvas
 import "screen.omg" as screen
 import "theme.omg" as theme
 import "xdnd.omg" as xdnd
@@ -29,7 +34,30 @@ alloc st := {
     reader: 0,                         # who reads the screen aloud (x11.reader)
     keyboard: "",                      # its name
     method: "",                        # the keyboard, while it writes with an input method
-    time: 0                            # when the user did something, as the server counts
+    time: 0,                           # when the user did something, as the server counts
+    shared: {}                         # memory that the server sees too, by its number: {id, px, busy}
+}
+alloc LARGE := 262144                  # bytes of pixels that are worth it
+
+# So many bytes of it, or none.
+proc share(n) {
+    alloc m := x11.share(st.x, n)
+    if m == none { return none }
+    m.busy := 0                        # pictures in it that the server has not taken yet
+    st.shared[m.id] := m
+    return m
+}
+proc unshare(m) {
+    dict_delete(st.shared, m.id)
+    return x11.unshare(st.x, m)
+}
+# Wait until the server has taken what is in it.
+proc taken(m) {
+    loop m.busy > 0 and st.x.open {
+        alloc e := x11.event(st.x, 2000)
+        if e == none { m.busy := 0 } else { deliver(e) }
+    }
+    return none
 }
 
 # Is there a server that we can talk to? Raises an error if not.
@@ -43,6 +71,7 @@ proc connect() {
     st.x := x
     st.keys := x11.keys(x)
     st.hosts := {}
+    st.shared := {}
     st.carry := none
     st.copied := none
     st.holder := x11.window(x, 0, 0, 1, 1, 0, x11.PROPERTIES)
@@ -91,6 +120,15 @@ class XWindow extends screen.Native {
     }
     # It comes up with its first picture, not before.
     proc draw(pic, parts) {
+        alloc large := [r for r in parts if (r[2] - r[0]) * (r[3] - r[1]) * 4 >= LARGE]
+        if length(large) > 0 { self.lay_open(pic) }
+        if has_key(pic, "memory") {
+            for r in large {
+                x11.put_shared(st.x, self.id, pic.memory, pic.w, pic.h, r, r[0], r[1])
+                pic.memory.busy += 1
+            }
+            parts := [r for r in parts if (r[2] - r[0]) * (r[3] - r[1]) * 4 < LARGE]
+        }
         put(self.id, pic, parts)
         if self.shown == false {
             self.shown := true
@@ -98,6 +136,27 @@ class XWindow extends screen.Native {
         }
         return none
     }
+    # The picture goes into shared memory when a large part of it is shown for the
+    # second time. While a user drags the border each one is shown only once.
+    proc lay_open(pic) {
+        if has_key(pic, "memory") { return none }
+        if not has_key(pic, "times") {
+            pic.times := 1
+            return none
+        }
+        alloc m := share(pic.w * pic.h * 4)
+        if m == none { return none }
+        canvas.move_to(pic, m.px)
+        pic.memory := m
+        if self.memory != none { unshare(self.memory) }
+        self.memory := m
+        self.laid := pic
+        return none
+    }
+    alloc memory := none                 # what the picture of the window is in
+    alloc laid := none                   # and that picture
+    proc ready() { return self.memory == none ? none : taken(self.memory) }
+
     proc poll() {
         # one that has gone still says so
         if length(self.events) == 0 and self.id != 0 { listen(0) }
@@ -121,8 +180,36 @@ class XWindow extends screen.Native {
     proc awake() { return x11.awake(st.x) }
     proc put(b, pw, ph, x, y) {
         if self.shown == false or self.id == 0 { return false }
+        alloc n := pw * ph * 4
+        if n != self.spare_size {
+            self.let_go()
+            self.spare_size := n
+        } elif n >= LARGE {
+            # of the two one can be filled while the server takes the other
+            if length(self.spare) < 2 {
+                alloc more := share(n)
+                if more != none { append(self.spare, more) }
+            }
+            if length(self.spare) > 0 {
+                alloc m := list_pop(self.spare, 0)
+                append(self.spare, m)
+                taken(m)
+                if self.id == 0 { return false }
+                bytes_copy(b, 0, m.px, 0, n)
+                x11.put_shared(st.x, self.id, m, pw, ph, [0, 0, pw, ph], x, y)
+                m.busy += 1
+                return true
+            }
+        }
         x11.put(st.x, self.id, b, pw, ph, x, y)
         return true
+    }
+    alloc spare_size := 0              # for the pixels of put(): two of these
+    alloc spare := none
+    proc let_go() {
+        for m in self.spare ?? [] { unshare(m) }
+        self.spare := []
+        return none
     }
     proc front() { return x11.wish(st.x, self.id, "_NET_ACTIVE_WINDOW", []) }
     proc attend(r) { return x11.set_numbers(st.x, self.id, "_OMG_FOCUS", "CARDINAL", [v & 0xFFFFFFFF for v in r]) }
@@ -163,6 +250,15 @@ class XWindow extends screen.Native {
         }
         if self.guest.dropped { self.guest.finish("") }
         x11.destroy(st.x, self.id)
+        if self.memory != none {
+            # whoever still has the picture shall not keep this memory with it
+            canvas.move_to(self.laid, bytes_repeat(0, length(self.memory.px)))
+            dict_delete(self.laid, "memory")
+            unshare(self.memory)
+            self.laid := none
+            self.memory := none
+        }
+        self.let_go()
         # what was copied here may just be asked for: give it before we go
         x11.settle(st.x)
         listen(0)
@@ -365,7 +461,15 @@ proc listen(ms) {
 }
 proc deliver(e) {
     alloc code := e[0] & 127
+    alloc id_ := x11.is_taken(st.x, e)
+    if id_ != 0 {
+        alloc m := has_key(st.shared, id_) ? st.shared[id_] : none
+        if m != none and m.busy > 0 { m.busy -= 1 }
+        return none
+    }
     if code == 0 {
+        # a picture for a window that has just gone: nobody will say that it was taken
+        for _, m in st.shared { m.busy := 0 }
         # an error, about something that has gone
         if e[10] == 2 { lost(w.u32(e, 4)) }
         return none

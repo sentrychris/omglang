@@ -96,7 +96,8 @@ proc connect_with(host, number, cookie) {
     alloc fd := host == "" ? tcp_connect(f"unix:/tmp/.X11-unix/X{number}", 0) : tcp_connect(host, 6000 + number)
     alloc x := {fd: fd, seq: 0, have: to_bytes([]),
         events: [], error: none, atoms: {}, ids: 0, base: 0, open: true, width: 0, height: 0, mm: 0,
-        root: 0, depth: 0, plain: false, pen: 0}
+        root: 0, depth: 0, plain: false, pen: 0,
+        here: host == "", shm: none}
     alloc method := string_bytes("MIT-MAGIC-COOKIE-1")
     alloc hello := bytes_repeat(0, 12)
     hello[0] := 108
@@ -583,10 +584,7 @@ proc put(x, id, data, pw, ph, left, top) {
 proc put_part(x, id, data, wide, part, left, top) {
     alloc pw := part[2] - part[0]
     alloc ph := part[3] - part[1]
-    if x.pen == 0 {
-        x.pen := fresh(x)
-        ask(x, 55, 0, words([x.pen, x.root, 0]))
-    }
+    alloc pen := pen_of(x)
     alloc rows := 262000 // (pw * 4)
     alloc y := 0
     loop y < ph {
@@ -598,7 +596,7 @@ proc put_part(x, id, data, wide, part, left, top) {
         b[1] := 2
         w.put16(b, 2, 6 + n * pw)
         w.put32(b, 4, id)
-        w.put32(b, 8, x.pen)
+        w.put32(b, 8, pen)
         w.put16(b, 12, pw)
         w.put16(b, 14, n)
         w.put16(b, 16, left & 65535)
@@ -618,6 +616,94 @@ proc put_part(x, id, data, wide, part, left, top) {
         y += n
     }
     return none
+}
+
+# X11 wants one for every picture, whatever it is.
+proc pen_of(x) {
+    if x.pen == 0 {
+        x.pen := fresh(x)
+        ask(x, 55, 0, words([x.pen, x.root, 0]))
+    }
+    return x.pen
+}
+
+# --- pictures in memory that the server sees too ---
+#
+# A large picture that goes through the connection is copied four times on
+# its way. In shared memory (MIT-SHM) the server takes it from where the
+# program has drawn it:
+#
+#     alloc m := x11.share(x, 640 * 480 * 4)
+#     if m != none {
+#         ... m.px is a byte list to draw into ...
+#         x11.put_shared(x, id, m, 640, 480, [0, 0, 640, 480], 0, 0)
+#     }
+#
+# After that nothing may be written into it until the server has taken the
+# picture. It says so with an event, for which is_taken() gives the memory.
+
+# So many bytes that both see, {id, px}, or none: a server on another
+# computer, one of another user, or one that cannot do it.
+proc share(x, n) {
+    if x.shm == none {
+        x.shm := false
+        if x.here {
+            alloc b := bytes_repeat(0, 4)
+            w.put16(b, 0, 7)
+            ask(x, 98, 0, b + padded(string_bytes("MIT-SHM")))
+            alloc r := answer(x)
+            if r != none and r[8] == 1 { x.shm := {op: r[9], done: r[10], most: 1 << 40} }
+        }
+    }
+    if x.shm == false or n >= x.shm.most { return none }
+    alloc made := none
+    try { made := shared_make(n) } except e { }
+    if made == none {
+        x.shm.most := n                # the system does not give so much
+        return none
+    }
+    alloc id := fresh(x)
+    ask(x, x.shm.op, 1, words([id, made[0], 0]))
+    alloc wrong := settle(x)
+    # both have it now, or it is of no use: either way nobody else needs its number
+    try { shared_remove(made[0]) } except e { }
+    if wrong != 0 or not x.open {
+        x.shm.most := 0                # and it will not take the next one either
+        return none
+    }
+    return {id: id, px: made[1]}
+}
+
+# The server lets go of it. The program does when it forgets it.
+proc unshare(x, m) { return ask(x, x.shm.op, 2, words([m.id])) }
+
+# Show the part [x0, y0, x1, y1] of the picture in `m`, which is wide x high
+# pixels, at (left, top) of a window.
+proc put_shared(x, id, m, wide, high, part, left, top) {
+    alloc pen := pen_of(x)
+    alloc b := bytes_repeat(0, 36)
+    w.put32(b, 0, id)
+    w.put32(b, 4, pen)
+    w.put16(b, 8, wide)
+    w.put16(b, 10, high)
+    w.put16(b, 12, part[0])
+    w.put16(b, 14, part[1])
+    w.put16(b, 16, part[2] - part[0])
+    w.put16(b, 18, part[3] - part[1])
+    w.put16(b, 20, left & 65535)
+    w.put16(b, 22, top & 65535)
+    b[24] := x.depth
+    b[25] := 2
+    b[26] := 1
+    w.put32(b, 28, m.id)
+    return ask(x, x.shm.op, 3, b)
+}
+
+# Is this the event that a shared picture was taken? Then the number of the memory
+# that it was in, otherwise 0.
+proc is_taken(x, e) {
+    if x.shm == none or x.shm == false { return 0 }
+    return (e[0] & 127) == x.shm.done ? w.u32(e, 12) : 0
 }
 
 # The screen as it was when the user pressed the key Print: [width, height,
