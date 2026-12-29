@@ -1,0 +1,443 @@
+;;;omg
+
+# tools/os/foreign/xfs.omg
+#
+# Reads XFS, which Red Hat's Linux and its relatives take when they are installed, and many
+# servers for the disks with their files. The rest of what a filesystem has to have here is said in
+# ext4.omg.
+#
+# The disk is divided into groups of the same size, and the number of a block has the group in its
+# upper bits. The number of a file says where its inode is. An inode has, in the room behind its
+# first fields, either what is in it (a small directory, a short link), a list of the pieces that it
+# is in, or the root of a tree with such lists. All numbers have their largest byte first.
+#
+# After a crash the last changes are only in the log. They are read from there, and nothing is
+# written (xfs_log.omg).
+#
+# What the numbers mean: "XFS Algorithms & Data Structures", the documentation of XFS.
+
+import "../../lang/say.omg" as say
+import "disk.omg" as disk
+import "xfs_log.omg" as log
+
+alloc be16 := disk.be16
+alloc be32 := disk.be32
+alloc u32 := disk.u32
+alloc damaged := disk.damaged
+
+alloc MAGIC := 0x5846_5342              # "XFSB"
+
+alloc IN_FTYPE := 0x1
+alloc IN_META_UUID := 0x4
+alloc IN_NEEDS_REPAIR := 0x10
+# Those, inodes that are made in parts of a chunk, times after 2038, very many pieces, files whose
+# contents were exchanged, and names of the directories above in the attributes of a file.
+alloc IN_KNOWN := 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80
+
+alloc LOCAL := 1                        # what an inode has in it
+alloc EXTENTS := 2
+alloc TREE := 3
+
+alloc IS_REALTIME := 1                  # flags of an inode
+alloc IS_BIGTIME := 8                   # and of the newer ones
+alloc IS_MANY := 16
+
+alloc KINDS := ["", "other", "other", "", "dir", "", "other", "", "file", "", "link", "", "other", "", "", ""]    # mode >> 12
+alloc TYPES := ["other", "file", "dir", "other", "other", "other", "other", "link"]                 # in a directory
+alloc NAMES_END := 1 << 35              # behind that a directory has only what finds a name faster
+alloc LARGEST_DIR := 256 * 1_048_576    # bytes
+alloc DEEPEST := 9
+alloc SECOND := 1_000_000_000
+
+# Is there one? Only the first look.
+proc is_at(d) { return d.size >= 65536 and be32(d.read(0, 4), 0) == MAGIC }
+proc open(d) { return Xfs(d) }
+
+proc be64(b, at) { return (be32(b, at) << 32) | be32(b, at + 4) }
+proc _signed(n) { return n >= 0x8000_0000 ? n - 0x1_0000_0000 : n }
+
+proc text_of(b) {
+    alloc n := 0
+    loop n < length(b) and b[n] != 0 { n += 1 }
+    return bytes_to_string(b[:n])
+}
+
+# Whether the checksum at `at` is that of all of `b` with zeros in its place.
+alloc NOTHING := to_bytes([0, 0, 0, 0])
+proc is_right(b, at) {
+    alloc c := disk.crc32c(disk.crc32c(0xFFFF_FFFF, b, 0, at), NOTHING, 0, 4)
+    return disk.crc32c(c, b, at + 4, length(b) - at - 4) ^ 0xFFFF_FFFF == u32(b, at)
+}
+
+proc _is_power(n) { return n > 0 and n & (n - 1) == 0 }
+
+class Xfs {
+    alloc kind := "xfs"
+
+    proc init(d) {
+        self.d := d
+        self.notes := []
+        self.newer := log.Newer()
+        self.dirs := disk.Names(disk.KEPT_NAMES)
+        self._take(d.read(0, 512))
+        if self.log_at == 0 {
+            append(self.notes, say.of("The journal of this disk is on another one. If Linux was not shut down, its latest changes are missing here."))
+        } else {
+            alloc found := log.replay(d, self._byte_of(self.log_at), self.log_blocks * self.block, proc(nr) { return self._old_inode(nr) }, self.inode_size, self.literal)
+            self.newer := found.newer
+            for n in found.notes { append(self.notes, n) }
+            # The first block can be newer, too: the disk may have been made larger.
+            if not self.newer.is_empty() { self._take(self._meta(0, 512)) }
+        }
+        if self.has & IN_NEEDS_REPAIR != 0 { append(self.notes, say.of("Linux has found damage on this disk. Some files may be damaged or missing.")) }
+    }
+
+    # What the first block says about the whole.
+    proc _take(sb) {
+        if be32(sb, 0) != MAGIC { panic("this is no XFS") }
+        alloc bits := be16(sb, 100)
+        alloc version := bits & 15
+        if version > 5 { panic("not supported: this XFS is newer than those that are known here") }
+        if version < 4 or bits & 0x2000 == 0 { panic("not supported: this XFS is of a kind that Linux has not made since 2002") }
+        alloc sector := be16(sb, 102)
+        if sector < 512 or sector > 32768 or not _is_power(sector) { damaged("its first block") }
+        self.sums := version == 5
+        if self.sums {
+            if sector > 512 { sb := self._meta(0, sector) }
+            # In the log there is none yet.
+            if not self.newer.has(0, sector) and not is_right(sb, 224) { damaged("its first block") }
+        }
+        self.has := self.sums ? be32(sb, 216) : 0
+        if self.has & ~IN_KNOWN != 0 { panic(f"not supported: this XFS has something new in it that is not known here (0x{hex(self.has & ~IN_KNOWN)})") }
+        self.block := be32(sb, 4)
+        if self.block < 512 or self.block > 65536 or sb[120] > 16 or self.block != 1 << sb[120] { damaged("the size of a block") }
+        self.inode_size := be16(sb, 104)
+        if self.inode_size < 256 or self.inode_size > 2048 or self.inode_size > self.block or sb[122] > 11 or self.inode_size != 1 << sb[122] { damaged("the size of an inode") }
+        self.per_block := self.block // self.inode_size
+        self.inode_bits := sb[120] - sb[122]
+        self.per_group := be32(sb, 84)
+        self.groups := be32(sb, 88)
+        self.group_bits := sb[124]
+        if self.groups == 0 or self.group_bits > 31 or self.per_group == 0 or self.per_group > 1 << self.group_bits { damaged("the size of a group") }
+        self.count := be64(sb, 8)
+        if self.count < 1 or self.count > self.groups * self.per_group or self.count > self.d.size // self.block { damaged("it is larger than the disk") }
+        self.size := self.count * self.block
+        alloc free := be64(sb, 144)
+        self.free := free < 0 or free > self.count ? 0 : free * self.block
+        if sb[192] > 7 or self.block << sb[192] > 65536 { damaged("the size of a block of a directory") }
+        self.dir_block := self.block << sb[192]
+        self.root := be64(sb, 56)
+        self.log_at := be64(sb, 48)
+        self.log_blocks := be32(sb, 96)
+        # Whether a directory says what kind of file each name is.
+        self.typed := self.sums ? self.has & IN_FTYPE != 0 : bits & 0x8000 != 0 and be32(sb, 200) & 0x200 != 0
+        self.id := self.has & IN_META_UUID != 0 ? sb[248:264] : sb[32:48]
+        self.label := text_of(sb[108:120])
+        self.nodes := disk.Memory(1024)
+        self.trees := disk.Memory(256)
+        self.literal := self.sums ? 176 : 100
+        return none
+    }
+
+    # --- blocks ---
+
+    # Where block `nr` is, whose upper bits are its group.
+    proc _byte_of(nr) {
+        alloc g := nr >> self.group_bits
+        alloc k := nr & ((1 << self.group_bits) - 1)
+        if nr < 0 or g >= self.groups or k >= self.per_group or g * self.per_group + k >= self.count { damaged("something lies behind the end") }
+        return (g * self.per_group + k) * self.block
+    }
+    # n bytes that are not the contents of a file: they can be newer in the log.
+    proc _meta(at, n) { return self.newer.over(at, self.d.read(at, n)) }
+
+    # --- inodes ---
+
+    proc _place_of(nr) {
+        alloc at := self._byte_of(nr >> self.inode_bits)
+        return at + (nr & (self.per_block - 1)) * self.inode_size
+    }
+    # As it is on the disk, for the log, or none: a new one may never have been written.
+    proc _old_inode(nr) {
+        alloc b := self.d.read(self._place_of(nr), self.inode_size)
+        return be16(b, 0) == 0x494E ? b : none
+    }
+
+    proc inode(nr) {
+        alloc known := self.nodes.get(nr)
+        if known != none { return known }
+        if nr < 1 or nr >> (self.inode_bits + self.group_bits) >= self.groups { damaged(f"there is no inode {nr}") }
+        alloc b := self.newer.inode(nr)
+        if b == none {
+            b := self.d.read(self._place_of(nr), self.inode_size)
+            if be16(b, 0) != 0x494E { damaged(f"inode {nr}") }
+            if self.sums and not is_right(b, 100) { damaged(f"inode {nr}") }
+        }
+        if self.sums and (b[4] != 3 or be64(b, 152) != nr or b[160:176] != self.id) or not self.sums and b[4] != 1 and b[4] != 2 { damaged(f"inode {nr}") }
+        alloc mode := be16(b, 2)
+        if mode == 0 { damaged(f"inode {nr} is not in use") }
+        alloc kind := KINDS[mode >> 12]
+        if kind == "" { damaged(f"the kind of inode {nr}") }
+        alloc size := be64(b, 56)
+        if size < 0 or size > 1 << 62 { damaged(f"the size of inode {nr}") }
+        alloc blocks := be64(b, 64)
+        if blocks < 0 or blocks > 1 << 50 { damaged(f"the size of inode {nr}") }
+        alloc more := self.sums ? be32(b, 124) : 0
+        # In ns 64 bits last from 1677 until 2262, and XFS goes on until 2486.
+        alloc time := proc(at) {
+            if more & IS_BIGTIME == 0 { return _signed(be32(b, at)) * SECOND + be32(b, at + 4) % SECOND }
+            # A number without a sign, of ns since 1901
+            alloc half := (be64(b, at) >> 1) & 0x7FFF_FFFF_FFFF_FFFF
+            alloc t := half // (SECOND // 2) - 0x8000_0000
+            return t > 9_200_000_000 ? 9_200_000_000 * SECOND : t * SECOND + half % (SECOND // 2) * 2 + (b[at + 7] & 1)
+        }
+        alloc end := b[82] == 0 ? self.inode_size : self.literal + b[82] * 8
+        if end > self.inode_size { damaged(f"inode {nr}") }
+        alloc room := b[self.literal:end]
+        alloc format := b[5]
+        if format > TREE or format == 0 and kind != "other" or format == LOCAL and (size > length(room) or kind == "file") { damaged(f"inode {nr}") }
+        alloc number := kind == "other" ? be32(room, 0) : 0
+        alloc [major, minor] := [(number >> 18) & 0x3FFF, number & 0x3FFFF]
+        return self.nodes.put(nr, {
+            nr: nr, kind: kind, mode: mode & 0xFFF, size: size, format: format, room: room, flags: be16(b, 90),
+            uid: be32(b, 8), gid: be32(b, 12), links: b[4] == 1 ? be16(b, 6) : be32(b, 16),
+            type: mode & 0xF000, rdev: (minor & 0xFF) | (major << 8) | ((minor & ~0xFF) << 12),
+            atime: time(32), mtime: time(40), ctime: time(48), blocks: blocks * (self.block // 512),
+            pieces: more & IS_MANY != 0 ? be64(b, 24) : be32(b, 76)
+        })
+    }
+
+    proc info(nr) { return self.inode(nr) }
+
+    # --- where the blocks of a file are ---
+
+    # From block `nr` of a file on, up to `n` that lie together: [where, how many], with -1 for
+    # blocks that are nowhere, which are read as zeros. So are those that nobody has written to yet.
+    proc run_of(node, nr, n) {
+        if node.format == EXTENTS {
+            if node.pieces * 16 > length(node.room) or node.pieces < 0 { damaged(f"where the blocks of inode {node.nr} are") }
+            return self._in_list(node, node.room, 0, node.pieces, nr, nr + n)
+        }
+        if node.format != TREE { damaged(f"inode {node.nr}") }
+        alloc b := node.room
+        alloc level := be16(b, 0)
+        alloc many := be16(b, 2)
+        # Behind the numbers there is as much room for each block below as there could be.
+        alloc [keys, most] := [4, (length(b) - 4) // 16]
+        alloc end := nr + n
+        if level < 1 or level > DEEPEST { damaged(f"where the blocks of inode {node.nr} are") }
+        loop level > 0 {
+            if many < 1 or many > most { damaged(f"where the blocks of inode {node.nr} are") }
+            # The last one that does not begin behind it.
+            alloc [low, high] := [0, many]
+            loop low < high {
+                alloc mid := (low + high) // 2
+                if be64(b, keys + mid * 8) <= nr { low := mid + 1 } else { high := mid }
+            }
+            if low < many and be64(b, keys + low * 8) < end { end := be64(b, keys + low * 8) }
+            if low == 0 { return [-1, end - nr] }
+            b := self._tree_block(node, be64(b, keys + most * 8 + (low - 1) * 8))
+            level -= 1
+            if be16(b, 4) != level { damaged(f"where the blocks of inode {node.nr} are") }
+            many := be16(b, 6)
+            keys := self.sums ? 72 : 24
+            most := (self.block - keys) // 16
+        }
+        if many > most { damaged(f"where the blocks of inode {node.nr} are") }
+        return self._in_list(node, b, keys, many, nr, end)
+    }
+
+    # A block of the tree that says where the blocks of a file are.
+    proc _tree_block(node, nr) {
+        alloc known := self.trees.get(nr)
+        if known != none { return known }
+        alloc at := self._byte_of(nr)
+        alloc b := self._meta(at, self.block)
+        alloc right := be32(b, 0) == (self.sums ? 0x424D_4133 : 0x424D_4150)       # "BMA3", "BMAP"
+        if right and self.sums { right := be64(b, 56) == node.nr and (self.newer.has(at, self.block) or is_right(b, 64)) }
+        if not right { damaged(f"where the blocks of inode {node.nr} are") }
+        return self.trees.put(nr, b)
+    }
+
+    # `many` pieces from `at` on. Each has 128 bits: whether nobody has written there yet, 54 for
+    # where in the file it begins, 52 for where on the disk, and 21 for how long it is.
+    proc _in_list(node, b, at, many, nr, end) {
+        alloc begin := proc(i) { return (be64(b, at + i * 16) >> 9) & 0x3F_FFFF_FFFF_FFFF }
+        alloc [low, high] := [0, many]
+        loop low < high {
+            alloc mid := (low + high) // 2
+            if begin(mid) <= nr { low := mid + 1 } else { high := mid }
+        }
+        if low < many and begin(low) < end { end := begin(low) }
+        if low == 0 { return [-1, end - nr] }
+        alloc e := at + (low - 1) * 16
+        alloc first := begin(low - 1)
+        alloc long := be64(b, e + 8) & 0x1F_FFFF
+        if nr >= first + long { return [-1, end - nr] }
+        if first + long < end { end := first + long }
+        if b[e] >= 0x80 { return [-1, end - nr] }
+        alloc where := ((be64(b, e) & 0x1FF) << 43) | ((be64(b, e + 8) >> 21) & 0x7FF_FFFF_FFFF)
+        # All of a piece is in one group.
+        self._byte_of(where + long - 1)
+        return [where + nr - first, end - nr]
+    }
+
+    # --- files ---
+
+    proc read(nr, at, n) {
+        alloc node := self.inode(nr)
+        if node.kind != "file" { panic("this is no file") }
+        if node.flags & IS_REALTIME != 0 { panic("not here: this file is on another disk") }
+        if at >= node.size or n <= 0 { return to_bytes([]) }
+        return self._read(node, at, n > node.size - at ? node.size - at : n, false)
+    }
+
+    # With `meta` it is part of the filesystem, and none when nothing is there.
+    proc _read(node, at, n, meta) {
+        alloc parts := []
+        alloc end := at + n
+        loop at < end {
+            alloc nr := at // self.block
+            alloc skip := at % self.block
+            alloc [where, run] := self.run_of(node, nr, (end - at + skip + self.block - 1) // self.block)
+            if run < 1 { damaged(f"where the blocks of inode {node.nr} are") }
+            alloc take := run * self.block - skip
+            if take > end - at { take := end - at }
+            if where < 0 {
+                if meta { return none }
+                append(parts, bytes_repeat(0, take))
+            } else {
+                alloc from := self._byte_of(where) + skip
+                append(parts, meta ? self._meta(from, take) : self.d.read(from, take))
+            }
+            at += take
+        }
+        return disk.joined(parts)
+    }
+
+    proc target(nr) {
+        alloc node := self.inode(nr)
+        if node.kind != "link" { panic("this is no link") }
+        if node.size > 1024 or node.size < 1 { damaged(f"the link {nr}") }
+        if node.format == LOCAL { return node.room[:node.size] }
+        if not self.sums { return self._read(node, 0, node.size, true) ?? damaged(f"the link {nr}") }
+        # Each piece has a head of its own.
+        alloc parts := []
+        alloc [k, left] := [0, node.size]
+        loop left > 0 {
+            alloc [where, run] := self.run_of(node, k, 65536 // self.block)
+            if where < 0 or run < 1 or k > 64 { damaged(f"the link {nr}") }
+            alloc at := self._byte_of(where)
+            alloc b := self._meta(at, run * self.block)
+            alloc long := be32(b, 8)
+            if be32(b, 0) != 0x5853_4C4D or be64(b, 32) != nr or long > length(b) - 56 or long < 1 or not self.newer.has(at, length(b)) and not is_right(b, 12) { damaged(f"the link {nr}") }
+            append(parts, b[56:56 + (long < left ? long : left)])
+            left -= long
+            k += run
+        }
+        return disk.joined(parts)
+    }
+
+    # --- directories ---
+
+    proc list(nr) {
+        alloc node := self.inode(nr)
+        if node.kind != "dir" { panic("this is no directory") }
+        alloc out := []
+        if node.format == LOCAL {
+            self._small(node, out)
+            return out
+        }
+        if node.size > LARGEST_DIR or node.size > NAMES_END or node.size % self.dir_block != 0 { damaged(f"the size of directory {nr}") }
+        alloc at := 0
+        loop at < node.size {
+            # Where all names are gone there is nothing any more.
+            alloc [where, run] := self.run_of(node, at // self.block, (node.size - at) // self.block)
+            if where < 0 {
+                if run < 1 { damaged(f"directory {nr}") }
+                alloc next := (at + run * self.block) // self.dir_block * self.dir_block
+                at := next > at ? next : at + self.dir_block
+                continue
+            }
+            self._names(node, at, out)
+            if length(out) > disk.MOST_NAMES { disk.too_many() }
+            at += self.dir_block
+        }
+        return out
+    }
+
+    proc _add(node, out, name, child, type) {
+        alloc text := bytes_to_string(name)
+        if str_find(text, "/") >= 0 or str_find(text, chr(0)) >= 0 { damaged("a name in a directory") }
+        if text != "." and text != ".." { append(out, [text, child, type < 8 ? TYPES[type] : "other"]) }
+        return none
+    }
+
+    # One that has room in its inode.
+    proc _small(node, out) {
+        alloc b := node.room[:node.size]
+        if length(b) < 6 { damaged(f"directory {node.nr}") }
+        # Numbers have 8 bytes if one of them needs that.
+        alloc wide := b[1] > 0 ? 8 : 4
+        alloc at := 2 + wide
+        for i in 0..b[0] {
+            if at + 3 > length(b) { damaged(f"directory {node.nr}") }
+            alloc n := b[at]
+            alloc type := self.typed ? 1 : 0
+            alloc last := at + 3 + n + type + wide
+            if n < 1 or last > length(b) { damaged(f"directory {node.nr}") }
+            self._add(node, out, b[at + 3:at + 3 + n], wide == 8 ? be64(b, last - 8) : be32(b, last - 4), type == 1 ? b[at + 3 + n] : 0)
+            at := last
+        }
+        return none
+    }
+
+    # The names in one block.
+    proc _names(node, from, out) {
+        alloc b := self._read(node, from, self.dir_block, true)
+        if b == none { damaged(f"directory {node.nr}") }
+        alloc what := be32(b, 0)
+        alloc [at, end] := [self.sums ? 64 : 16, self.dir_block]
+        alloc single := what == (self.sums ? 0x5844_4233 : 0x5844_3242)             # "XDB3", "XD2B"
+        if not single and what != (self.sums ? 0x5844_4433 : 0x5844_3244) { damaged(f"directory {node.nr}") }     # "XDD3", "XD2D"
+        if self.sums and (be64(b, 40) != node.nr or not self._is_newer(node, from) and not is_right(b, 4)) { damaged(f"directory {node.nr}") }
+        # If it is the only one, what finds a name faster is at its end.
+        if single {
+            alloc many := be32(b, end - 8)
+            if many > (end - at) // 8 { damaged(f"directory {node.nr}") }
+            end -= 8 + many * 8
+        }
+        loop at < end {
+            if be16(b, at) == 0xFFFF {
+                alloc n := be16(b, at + 2)
+                if n < 8 or n % 8 != 0 or at + n > end { damaged(f"directory {node.nr}") }
+                at += n
+                continue
+            }
+            if at + 16 > end { damaged(f"directory {node.nr}") }
+            alloc n := b[at + 8]
+            alloc type := self.typed ? 1 : 0
+            alloc size := (9 + n + type + 2 + 7) // 8 * 8
+            if n < 1 or at + size > end { damaged(f"directory {node.nr}") }
+            self._add(node, out, b[at + 9:at + 9 + n], be64(b, at), type == 1 ? b[at + 9 + n] : 0)
+            at += size
+        }
+        return none
+    }
+    # The sum of a block that is newer in the log is only made when Linux writes it.
+    proc _is_newer(node, from) {
+        if self.newer.is_empty() { return false }
+        for k in 0..self.dir_block // self.block { if self.newer.has(self._byte_of(self.run_of(node, from // self.block + k, 1)[0]), self.block) { return true } }
+        return false
+    }
+
+    proc look(nr, name) {
+        alloc names := self.dirs.get(nr)
+        if names == none {
+            names := {}
+            for [n, child, kind] in self.list(nr) { names[n] := child }
+            self.dirs.put(nr, names)
+        }
+        return name in names ? names[name] : none
+    }
+}
