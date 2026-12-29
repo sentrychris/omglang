@@ -71,6 +71,7 @@ omg --build foo.omg foo   # Build a standalone executable
 
 ## A bigger example
 
+<!-- omg: not on a page -->
 ```omg
 ;;;omg
 

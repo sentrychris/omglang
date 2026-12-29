@@ -1,18 +1,25 @@
 # The website
 
-<https://versyx.digital/omglang/>: eight pages, a playground, four programs that
-run in the page, and a film of OMG OS. State: it describes main at the commit
-that its page "What's new" names at the top.
+<https://versyx.digital/omglang/>: the language first, with a tour, the manual, a
+playground and a comparison with seven other languages; then what is written in
+OMG, with four programs that run in the page and a film of OMG OS. State: it
+describes main at the commit that its page "What's new" names at the top.
 
 ## Where it is
 
 The pages are not in this repository. They are the folder `public/omglang` of
-the repository behind versyx.digital, which Chris has. They are plain HTML, one
-stylesheet and scripts without a framework, and they are the source: nothing
-generates them. The header and the footer stand in all eight pages.
+the repository behind versyx.digital, which Chris has: plain HTML, one
+stylesheet and scripts without a framework.
 
-What the pages are made with is here, in [`web/`](../../web/README.md) and
-[`scripts/update-site.sh`](../../scripts/update-site.sh).
+| Pages | Where to change them |
+| ----- | -------------------- |
+| `manual/`, `assets/search.json` | here in `docs/`. [`web/pages.omg`](../../web/pages.omg) makes them |
+| `speed/`, and the bars on the front page | the text there by hand, all figures and `speed/source` by [`web/speed.omg`](../../web/speed.omg) |
+| the others | by hand, there |
+| head and foot of all pages | in the front page `index.html`. `web/pages.omg` copies them |
+| `assets/std/`, `assets/omg-web.js`, `omg-explorer.js` | [`scripts/update-site.sh`](../../scripts/update-site.sh) |
+
+What the pages are made with, and the tests, are in [`web/`](../../web/README.md).
 
 ## How it goes live
 
@@ -25,15 +32,18 @@ every file with what is live. To go back, revert the commit there.
 
 1. "What's new": add what a visitor would notice, with its pull request, and
    change the commit at the top.
-2. After a change of `src/`: `scripts/update-site.sh SITE`. It builds and tests
-   the playground, the explorer and the small desktop and copies them. Then open
+2. After a change of `src/`, `std/` or `docs/`: `scripts/update-site.sh SITE`. It
+   builds and tests the playground, the explorer and the small desktop, copies
+   them and the library, and makes the pages of the manual. Then open
    the small desktop on the page of OMG OS: `assets/omg-os-host.js` calls into
    the generated JavaScript, and changes of that back end have stopped it twice.
 3. When DOOM, the Game Boy emulator or OMG-GPT got better: `web/demos/build.sh`,
    the results into `assets/apps/`, and a new `BUILD` in `assets/omg-app-worker.js`.
 4. A new builtin: `BUILTINS` in `assets/site.js`, and the table on the page Learn.
 5. Figures: the four on the first page come from `benchmarks/run.sh`; change the
-   commit and the machine beside them. "The big picture" has lines of code, sizes
+   commit and the machine beside them. After the compiler got faster, measure
+   all languages again, on a machine that does nothing else, and give the result
+   to `web/speed.omg`. "The big picture" has lines of code, sizes
    and fib(35) in seven languages. Measure all bars of a chart on one machine.
 6. The tests in `web/tests`, and look at the pages in both themes and on a phone's
    width.
