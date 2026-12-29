@@ -5878,10 +5878,16 @@ static Value omg_builtin_clock_adjust(Value changes) {
 }
 
 /* sleep_ms(n): pause this process for n ms. Negative / zero is a no-op. */
+#ifdef OMG_COROUTINES
+static int omg_co_sleeps(int64_t ms);
+#endif
 static Value omg_builtin_sleep_ms(Value v) {
     if (v.tag != OMG_INT) omg_panic("TypeError", "sleep_ms() expects an int");
     int64_t n = v.v.i;
     if (n <= 0) return omg_none();
+#ifdef OMG_COROUTINES
+    if (omg_co_sleeps(n)) return omg_none();
+#endif
     omg_os_sleep_ms(n);
     return omg_none();
 }
@@ -12807,6 +12813,22 @@ static Value omg_builtin_co_wait(Value until) {
     return omg_co_back(omg_co_pause(until));
 }
 
+/* In a task others go on while it sleeps. */
+static int omg_co_sleeps(int64_t ms) {
+    if (!omg_co_task) return 0;
+    omg_dec(omg_builtin_co_wait(omg_int(omg_builtin_clock_ms().v.i + ms)));
+    return 1;
+}
+
+/* co_ready(ms): waits for what tasks wait for, but nothing is asked about here yet. */
+static Value omg_builtin_co_ready(Value ms) {
+    if (ms.tag != OMG_INT) omg_panic("TypeError", "co_ready() expects milliseconds");
+    if (omg_co_task) omg_panic("RuntimeError", "co_ready() in a task");
+    if (ms.v.i < 0) return omg_none();
+    if (ms.v.i > 0) omg_os_sleep_ms(ms.v.i);
+    return omg_list_new();
+}
+
 /* --- nobody holds it any more --- */
 
 /* Give back what the stack of one that stands still holds. */
@@ -12872,6 +12894,7 @@ static Value omg_builtin_co_fail(Value c, Value t) { (void)c; (void)t; return om
 static Value omg_builtin_co_value(Value c) { (void)c; return omg_co_none("co_value"); }
 static Value omg_builtin_co_rest(Value v) { (void)v; omg_panic("RuntimeError", "co_rest() outside of a coroutine"); }
 static Value omg_builtin_co_wait(Value v) { (void)v; omg_panic("RuntimeError", "co_wait() outside of a task"); }
+static Value omg_builtin_co_ready(Value v) { (void)v; omg_panic("RuntimeError", "co_ready() without tasks"); }
 #endif
 
 /* === Reflective dispatch ================================================== */
@@ -12898,6 +12921,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "co_value") == 0) return omg_builtin_co_value(a[0]);
         if (strcmp(n, "co_rest") == 0) return omg_builtin_co_rest(a[0]);
         if (strcmp(n, "co_wait") == 0) return omg_builtin_co_wait(a[0]);
+        if (strcmp(n, "co_ready") == 0) return omg_builtin_co_ready(a[0]);
         if (strcmp(n, "shared_make") == 0) return omg_builtin_shared_make(a[0]);
         if (strcmp(n, "shared_open") == 0) return omg_builtin_shared_open(a[0]);
         if (strcmp(n, "shared_remove") == 0) return omg_builtin_shared_remove(a[0]);

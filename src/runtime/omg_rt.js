@@ -3444,6 +3444,30 @@ function omg_go_wait(what) {
     return OMG_WAITS;
 }
 
+// A task that sleeps stands still, for whoever runs it.
+function omg_go_sleep(n) {
+    if (omg_co_task === null || !omg_is_int(n) || n <= 0) {
+        omg_is_gen = false;
+        return omg_sleep_ms(n);
+    }
+    const out = omg_co_slept(omg_go_wait(omg_clock_ms() + Number(n)));
+    omg_is_gen = true;
+    return out;
+}
+function* omg_co_slept(what) {
+    yield what;
+    return null;
+}
+
+// co_ready(ms): nothing here can wait for files.
+function omg_co_ready(ms) {
+    if (!omg_is_int(ms)) omg_panic('TypeError', 'co_ready() expects milliseconds');
+    if (omg_co_task !== null) omg_panic('RuntimeError', 'co_ready() in a task');
+    if (ms < 0) return null;
+    omg_sleep_ms(ms);
+    return [];
+}
+
 function* omg_co_yield(what) { return yield what; }
 function omg_go_builtin(name, args) {
     let out;
@@ -3457,6 +3481,7 @@ function omg_go_builtin(name, args) {
         omg_is_gen = true;
         return out;
     }
+    if (name === 'sleep_ms' && Array.isArray(args) && args.length === 1) return omg_go_sleep(args[0]);
     out = omg_call_builtin(name, args);
     omg_is_gen = false;
     return out;
@@ -3469,4 +3494,5 @@ Object.assign(_omg_builtins, {
     co_value: omg_co_value,
     co_rest: omg_co_rest,
     co_wait: omg_co_wait,
+    co_ready: omg_co_ready,
 });

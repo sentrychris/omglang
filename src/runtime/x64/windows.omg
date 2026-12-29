@@ -1785,6 +1785,17 @@ proc os_process_start(list, argv, io, dir, env, group, fds, user) {
 # without limit). Returns 1 with its exit code at `out`, 0 when it is
 # still running, or minus the error code.
 proc os_process_wait(p, timeout, out, all) {
+    if rt_co_task != 0 {
+        # In a task: a look now and then.
+        alloc until := timeout < 0 ? 0 : os_clock_ms() + timeout
+        alloc nap := 1
+        loop os_u32(__wincall2(__import("kernel32.dll!WaitForSingleObject"), p, 0)) == 258 {
+            if timeout >= 0 and os_clock_ms() >= until { break }
+            if rt_nap(nap) == 0 - E_STOPPED { return 0 - E_STOPPED }
+            if nap < 10 { nap := nap + 1 }
+        }
+        timeout := 0
+    }
     alloc limit := timeout
     if timeout < 0 {
         limit := 4294967295                # INFINITE
@@ -1904,6 +1915,7 @@ proc os_pipe_write(h, p, n, nowait) {
 }
 
 proc os_pipe_close(h) {
+    if rt_watched_n > 0 { rt_watch_over(h, 0) }
     __wincall1(__import("kernel32.dll!CloseHandle"), h)
     return 0
 }
@@ -2050,9 +2062,9 @@ proc os_fork_handles(on) {
         i := i + 1
     }
     i := 0
-    loop i < SOCKS_MAX and rt_socks != 0 {
-        if __peek64(rt_socks + i * 16) != 0 and rt_is_sock(__peek64(rt_socks + i * 16 + 8)) == 0 {
-            os_inherit(__peek64(rt_socks + i * 16) - 1, on)
+    loop i < rt_socks_room {
+        if __peek64(rt_socks + i * SOCK_SIZE) != 0 and rt_is_sock(__peek64(rt_socks + i * SOCK_SIZE + 8)) == 0 {
+            os_inherit(__peek64(rt_socks + i * SOCK_SIZE) - 1, on)
         }
         i := i + 1
     }
@@ -2076,8 +2088,8 @@ proc os_fork_handles(on) {
 proc os_fork_sockets(f, pid) {
     alloc n := 0
     alloc i := 0
-    loop i < SOCKS_MAX and rt_socks != 0 {
-        alloc e := rt_socks + i * 16
+    loop i < rt_socks_room {
+        alloc e := rt_socks + i * SOCK_SIZE
         if __peek64(e) != 0 and rt_is_sock(__peek64(e + 8)) {
             if f != 0 {
                 alloc info := Fork(f).sockets + n * FORK_SOCKET
@@ -3114,8 +3126,8 @@ proc os_pair_over(r) {
 proc os_hang_up() {
     if os_wsa_on and rt_socks != 0 {
         alloc h := 0
-        loop h < SOCKS_MAX {
-            alloc e := rt_socks + h * 16
+        loop h < rt_socks_room {
+            alloc e := rt_socks + h * SOCK_SIZE
             if __peek64(e) != 0 and rt_is_sock(__peek64(e + 8)) {
                 __wincall1(__import("ws2_32.dll!closesocket"), __peek64(e) - 1)
             }
@@ -3142,6 +3154,20 @@ proc os_tcp_accept(s) {
 # connection. 0, or minus the error code. (WSAPoll of older systems does
 # not tell about a connection that failed; select does.)
 proc os_connected(s, ms) {
+    if rt_co_task == 0 { return os_connected_in(s, ms) }
+    # In a task: a look now and then.
+    alloc until := os_clock_ms() + ms
+    alloc nap := 1
+    loop true {
+        alloc r := os_connected_in(s, 0)
+        if r != -10060 or (ms >= 0 and os_clock_ms() >= until) { return r }
+        if rt_nap(nap) == 0 - E_STOPPED { return 0 - E_STOPPED }
+        if nap < 10 { nap := nap + 1 }
+    }
+    return 0
+}
+
+proc os_connected_in(s, ms) {
     alloc sets := os_tmp(1056)             # two fd_sets of 520 bytes and a timeval
     __poke64(sets, 1)
     __poke64(sets + 8, s)
@@ -3193,14 +3219,15 @@ proc os_tcp_connect(host, port, ms) {
             result := os_sock_error()
         } else {
             result := s
-            if ms >= 0 {
+            alloc limited := ms >= 0 or rt_co_task != 0
+            if limited {
                 os_tcp_nonblocking(s, 1)
             }
             if os_u32(__wincall3(__import("ws2_32.dll!connect"), s, __peek64(ai + 32), __peek64(ai + 16))) != 0 {
                 result := os_sock_error()
-                if ms >= 0 and os_would_block(result) {
-                    alloc left := end - os_clock_ms()
-                    if left < 0 {
+                if limited and os_would_block(result) {
+                    alloc left := ms < 0 ? -1 : end - os_clock_ms()
+                    if left < 0 and ms >= 0 {
                         left := 0
                     }
                     result := os_connected(s, left)
@@ -3210,7 +3237,7 @@ proc os_tcp_connect(host, port, ms) {
                 }
             }
             if result == s {
-                if ms >= 0 {
+                if limited {
                     os_tcp_nonblocking(s, 0)
                 }
                 os_tcp_tune(s)
@@ -3261,6 +3288,7 @@ proc os_tcp_write(s, p, n) {
 }
 
 proc os_tcp_close(s) {
+    if rt_watched_n > 0 { rt_watch_over(s, 1) }
     __wincall1(__import("ws2_32.dll!closesocket"), s)
     return 0
 }
@@ -3511,13 +3539,11 @@ proc os_host_addresses(host) {
 alloc POLLRDNORM := 256
 alloc POLLWRNORM := 16
 alloc POLL_TROUBLE := 7        # POLLERR | POLLHUP | POLLNVAL
-alloc os_poll_others := 0      # where the second array starts
-alloc os_poll_socks := 0       # how many of the entries are sockets
+alloc os_poll_others := 0      # where the second array starts, of the one that is being filled
 
 # Bytes for an array of n entries.
 proc os_poll_size(n) {
     os_poll_others := (n + 1) * 16
-    os_poll_socks := 0
     return (n + 1) * 24
 }
 
@@ -3525,12 +3551,11 @@ proc os_poll_size(n) {
 # (2); `sock` says if it is a socket.
 proc os_poll_set(arr, i, s, want, sock) {
     alloc other := -1
-    if sock {
-        os_poll_socks := os_poll_socks + 1
-    } else {
+    if sock == 0 {
         other := s
         s := -1
     }
+    # What it is stays behind what happened, for os_poll_sock().
     __poke64(arr + os_poll_others + i * 8, other)
     __poke64(arr + i * 16, s)
     __poke64(arr + i * 16 + 8, 0)
@@ -3539,16 +3564,28 @@ proc os_poll_set(arr, i, s, want, sock) {
     } else {
         __poke16(arr + i * 16 + 8, POLLWRNORM)
     }
+    __poke16(arr + i * 16 + 12, sock)
     return 0
 }
 
-# Look at the entries that are not sockets: how many are ready.
+# What was put into entry i of n, and where it is. os_poll_lost: its file is not there any more.
+proc os_poll_entry(arr, i) { return arr + i * 16 }
+proc os_poll_fd(arr, i, n) { return __peek64(os_poll_sock(arr, i) ? arr + i * 16 : arr + (n + 1) * 16 + i * 8) }
+proc os_poll_want(arr, i) { return __peek16(arr + i * 16 + 8) == POLLRDNORM ? 1 : 2 }
+proc os_poll_sock(arr, i) { return __peek16(arr + i * 16 + 12) != 0 }
+proc os_poll_lost(entry) { return __poke16(entry + 14, 1) }
+
+# Look at the entries that are not sockets, or were lost: how many are ready.
 proc os_poll_look(arr, n) {
+    alloc others := arr + (n + 1) * 16
     alloc ready := 0
     alloc i := 0
     loop i < n {
-        alloc h := __peek64(arr + os_poll_others + i * 8)
-        if h != -1 {
+        alloc h := __peek64(others + i * 8)
+        if __peek16(arr + i * 16 + 14) != 0 {
+            __poke16(arr + i * 16 + 10, 4)         # POLLNVAL
+            ready := ready + 1
+        } elif h != -1 {
             alloc got := 0
             if __peek16(arr + i * 16 + 8) == POLLWRNORM {
                 got := POLLWRNORM
@@ -3587,8 +3624,17 @@ proc os_poll_look(arr, n) {
 # wait is taken in steps of a tenth of a second with a look at the
 # counter between them. WSAPoll also refuses an empty array, which
 # here is simply a sleep.
-proc os_poll_wait(arr, n, timeout) {
+proc os_poll_wait(arr, n, timeout) { return rt_poll(arr, n, timeout) }
+
+proc os_poll(arr, n, timeout) {
     alloc left := timeout
+    alloc socks := 0
+    alloc i := 0
+    loop i < n {
+        if __peek16(arr + i * 16 + 14) != 0 { __poke64(arr + i * 16, -1) }
+        socks := socks + (__peek64(arr + i * 16) != -1)
+        i := i + 1
+    }
     if left > 2147483647 {
         left := 2147483647
     }
@@ -3604,7 +3650,7 @@ proc os_poll_wait(arr, n, timeout) {
             step := 100
         }
         alloc others := 0
-        if os_poll_socks < n {
+        if socks < n {
             others := os_poll_look(arr, n)
             if others > 0 {
                 step := 0
@@ -3616,7 +3662,7 @@ proc os_poll_wait(arr, n, timeout) {
             }
         }
         alloc r := 0
-        if os_poll_socks == 0 {
+        if socks == 0 {
             if step < 0 {
                 step := 3600000
             }
@@ -4548,6 +4594,17 @@ proc os_profile_tick(b) {
         }
     }
 }
+
+# --- waiting for the files of many tasks (coroutines.omg) ----------------------------
+#
+# All of them are asked about each time: rt_watched_all().
+
+proc os_watches() { return 0 }
+proc os_watch(w) { return 0 }
+proc os_unwatch(w) { return 0 }
+proc os_watched(ms) { return 0 }
+proc os_names_aside(c) { return 0 }
+proc os_names_back(c) { return 0 }
 
 # --- stacks for coroutines (coroutines.omg) ------------------------------------
 #

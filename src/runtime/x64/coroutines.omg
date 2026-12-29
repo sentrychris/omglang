@@ -45,7 +45,11 @@ alloc Co := __layout({
     try_max: 8,
     ffi_depth: 8,
     ffi_err: 8,
-    next: "Co",                # in a list: of those to give back, or that wait for a file
+    next: "Co",                # in the list of those to give back
+    waits: 8,                  # of a task that waits for files: its Waits and how many,
+    waits_n: 8,
+    names: 8,                  # and what it keeps meanwhile: os_names_aside()
+    names_n: 8,
     # What is in use until its proc has ended: nothing on its stack says so.
     work: 8,                   # the proc that co_make() got,
     work_tag: 8,
@@ -250,6 +254,8 @@ proc rt_co_make(wt, w, ot, o, is_task) {
         os_stack_first(rt_co_main)
         rt_co_now := rt_co_main
         rt_co_drop := rt_co_gone
+        rt_co_poll := rt_co_polled
+        rt_co_await := rt_co_awaits
     }
     alloc c := Co(rt_alloc(CO_SIZE))
     __memset(c, 0, CO_SIZE)
@@ -378,16 +384,15 @@ proc bi_co_rest(t, v) {
 
 alloc HELD_TEXT := "nobody can wait in a proc that C or the runtime has called"
 
-# Can the task that runs be left standing here?
-proc rt_co_check() {
+# Can the task that runs not be left standing here?
+proc rt_co_held_here() {
     alloc c := Co(rt_co_now)
     alloc held := rt_co_held
     loop held == 0 and c != rt_co_task {
         c := c.back
         held := c.held
     }
-    if held { return rt_co_error("RuntimeError", HELD_TEXT) }
-    return 0
+    return held != 0
 }
 
 # The task stands still. `until` is for whoever runs it.
@@ -403,9 +408,217 @@ proc rt_co_pause(tag, until) {
 
 proc bi_co_wait(t, until) {
     if rt_co_task == 0 { return rt_co_error("RuntimeError", "co_wait() outside of a task") }
-    rt_co_check()
+    if rt_co_held_here() { return rt_co_error("RuntimeError", HELD_TEXT) }
     rt_inc(t, until)
     return rt_co_back(rt_co_pause(t, until))
+}
+
+# --- waiting for files -----------------------------------------------------------
+#
+# In a task the builtins that wait come here (rt_poll, rt_nap, rt_stand_by in builtins.omg). The
+# task has a Wait for each descriptor, and stands still until rt_co_can() takes them away
+# or it is told to go on for another reason. co_ready() asks the system about all of them.
+
+alloc Wait := __layout({
+    next: "Wait",              # of the same descriptor, or of all where the system
+    before: "Wait",            # is asked about all of them each time
+    fd: 8,
+    want: 8,                   # 1: to read, 2: to write
+    entry: 8,                  # what it was made from: an entry for os_poll
+    sock: 8,
+    got: 8,
+    task: "Co"
+})
+
+alloc rt_co_waiting := 0       # so many tasks wait for files
+alloc rt_co_list := 0          # the owners of those that can go on, a list, or 0
+
+# What os_poll() does, for the task that runs.
+proc rt_co_polled(p, n, ms) {
+    alloc c := Co(rt_co_task)
+    if c.fail != 0 { return 0 - E_STOPPED }
+    alloc r := n > 0 ? os_poll(p, n, 0) : 0
+    if r != 0 or ms == 0 { return r }
+    alloc until := ms < 0 ? -1 : os_clock_ms() + ms
+    loop true {
+        rt_co_awaits(p, n, until)
+        if c.fail != 0 { return 0 - E_STOPPED }
+        if n > 0 { r := os_poll(p, n, 0) }
+        if r != 0 or (until >= 0 and os_clock_ms() >= until) { return r }
+    }
+    return 0
+}
+
+# Stand still until one of these can be read or written, or until a moment (below 0: for ever).
+proc rt_co_awaits(p, n, until) {
+    alloc c := Co(rt_co_task)
+    if rt_co_held_here() {
+        c.fail := rt_str_concat("RuntimeError: ", HELD_TEXT)
+        return 0
+    }
+    if n > 0 {
+        c.waits := rt_alloc(n * __sizeof(Wait))
+        alloc i := 0
+        alloc waits := 1
+        loop i < n and waits {
+            alloc w := Wait(c.waits + i * __sizeof(Wait))
+            w.entry := os_poll_entry(p, i)
+            w.fd := os_poll_fd(p, i, n)
+            w.want := os_poll_want(p, i)
+            w.sock := os_poll_sock(p, i)
+            w.task := c
+            waits := os_watches() ? os_watch(w) : rt_watch(w)
+            i := i + waits
+        }
+        c.waits_n := i
+        rt_inc(T_CLOSURE, c.shell)               # who waits is in use
+        rt_co_waiting := rt_co_waiting + 1
+        if waits == 0 {
+            # The system cannot wait for this one: look again soon.
+            rt_co_waits_over(c, n)
+            until := os_clock_ms() + 5
+        }
+    }
+    os_names_aside(c)
+    rt_co_pause(T_INT, until)
+    os_names_back(c)
+    if c.waits != 0 { rt_co_waits_over(c, n) }
+    return 0
+}
+
+proc rt_co_waits_over(c, room) {
+    c := Co(c)
+    alloc i := 0
+    loop i < c.waits_n {
+        alloc w := c.waits + i * __sizeof(Wait)
+        if os_watches() { os_unwatch(w) } else { rt_unwatch(w) }
+        i := i + 1
+    }
+    rt_free(c.waits, room * __sizeof(Wait))
+    c.waits := 0
+    rt_co_waiting := rt_co_waiting - 1
+    rt_drop(T_CLOSURE, c.shell)
+    return 0
+}
+
+# Task c can go on.
+proc rt_co_can(c) {
+    c := Co(c)
+    if rt_co_list == 0 { rt_co_list := rt_list_new() }
+    alloc owner := __peek64(c.shell + C_CAPS + 8)
+    rt_inc(__peek64(owner + 16), __peek64(owner + 8))
+    rt_list_push(rt_co_list, __peek64(owner + 16), __peek64(owner + 8))
+    return rt_co_waits_over(c, c.waits_n)
+}
+
+# What this one waits for was closed. Its number can be that of another file soon.
+proc rt_co_closed(w) {
+    w := Wait(w)
+    os_poll_lost(w.entry)
+    return rt_co_can(w.task)
+}
+
+# Where the system has nothing better than os_poll(): all that wait are in one list, and it is
+# asked about all of them each time.
+alloc rt_watched := Wait(0)
+alloc rt_watched_last := Wait(0)
+alloc rt_watched_n := 0
+
+proc rt_watch(w) {
+    w := Wait(w)
+    w.next := 0
+    w.before := rt_watched_last
+    if rt_watched_last == 0 { rt_watched := w } else { rt_watched_last.next := w }
+    rt_watched_last := w
+    rt_watched_n := rt_watched_n + 1
+    return 1
+}
+
+proc rt_unwatch(w) {
+    w := Wait(w)
+    if w.before == 0 { rt_watched := w.next } else { w.before.next := w.next }
+    if w.next == 0 { rt_watched_last := w.before } else { w.next.before := w.before }
+    rt_watched_n := rt_watched_n - 1
+    return 0
+}
+
+proc rt_watched_all(ms) {
+    alloc n := rt_watched_n
+    alloc arr := rt_alloc(os_poll_size(n))
+    alloc w := rt_watched
+    alloc i := 0
+    loop i < n {
+        os_poll_set(arr, i, w.fd, w.want, w.sock)
+        w := w.next
+        i := i + 1
+    }
+    os_poll_wait(arr, n, ms)
+    w := rt_watched
+    i := 0
+    loop i < n {
+        w.got := os_poll_got(arr, i)
+        w := w.next
+        i := i + 1
+    }
+    rt_free(arr, os_poll_size(n))
+    w := rt_watched
+    loop w != 0 {
+        alloc c := w.task
+        alloc got := w.got
+        w := w.next
+        if got != 0 {
+            # Those of one task stand together.
+            loop w != 0 and w.task == c { w := w.next }
+            rt_co_can(c)
+        }
+    }
+    return 0
+}
+
+# The same for closing: does anybody wait for this one?
+proc rt_watch_over(fd, sock) {
+    alloc w := rt_watched
+    loop w != 0 {
+        alloc c := w.task
+        alloc over := w.fd == fd and w.sock == sock
+        if over { os_poll_lost(w.entry) }
+        w := w.next
+        if over {
+            loop w != 0 and w.task == c {
+                if w.fd == fd and w.sock == sock { os_poll_lost(w.entry) }
+                w := w.next
+            }
+            rt_co_can(c)
+        }
+    }
+    return 0
+}
+
+# co_ready(ms): waits up to so many milliseconds (below 0: for ever) for what tasks wait
+# for, and gives the owners of those that can go on; none when nobody waits for anything
+# and that would be for ever.
+proc bi_co_ready(t, ms) {
+    if t != T_INT { return rt_type_error("co_ready() expects milliseconds") }
+    if rt_co_task != 0 { return rt_co_error("RuntimeError", "co_ready() in a task") }
+    if rt_co_waiting == 0 and rt_co_list == 0 {
+        if ms < 0 {
+            rt_tag := T_NONE
+            return 0
+        }
+        if ms > 0 {
+            rt_out_flush()
+            os_sleep_ms(ms)
+        }
+    } elif rt_co_waiting != 0 {
+        if rt_co_list != 0 { ms := 0 }
+        if ms != 0 { rt_out_flush() }
+        if os_watches() { os_watched(ms) } else { rt_watched_all(ms) }
+    }
+    alloc out := rt_co_list
+    rt_co_list := 0
+    if out == 0 { out := rt_list_new() }
+    rt_tag := T_LIST
+    return out
 }
 
 # --- nobody holds it any more ---------------------------------------------------
