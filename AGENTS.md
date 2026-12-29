@@ -146,6 +146,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `src/compiler.omg` | Lexer, parser, code generator, `.omgb` writer. One file, no imports, no `try`, no closures, by design |
 | `src/vm.omg` | The bytecode interpreter behind `omg --vm`, the REPL and every system without x86-64 code |
 | `src/diagnostics.omg` | Shows a syntax error with its line, a marker and a hint, and finds the ones after it |
+| `src/format.omg` | The one style of OMG: `omg --fmt`, the language server and `tools/dev/omg-fmt.omg` ([ADR 104](docs/adr/0104-one-way-to-write-a-program.md)) |
 | `src/types.omg` | Finds wrong kinds of values for `omg --check`, from types that are written and from what is stored where |
 | `src/flow.omg` | The same for the whole program: follows every value from the line that makes it to those that use it |
 | `src/profile.omg` | Watches a program for `omg --profile` and writes the report |
