@@ -7,7 +7,7 @@ Makes a key and a certificate in FOLDER with openssl, starts, and writes FOLDER/
 {"imaps": .., "imap": .., "smtps": .., "smtp": .., "plain": .., "sum": ".."}. imap and smtp begin
 unencrypted and know STARTTLS, "plain" is IMAP without any TLS. The password is in FOLDER/pw. It ends when FOLDER/stop is there, or FOLDER is gone.
 
---without leaves out what a server can do besides: UIDPLUS, MOVE, IDLE, CONDSTORE, LITERAL+,
+--without leaves out what a server can do besides (KEYWORDS: marks with names of our own): UIDPLUS, MOVE, IDLE, CONDSTORE, LITERAL+,
 SASL-IR, SPECIAL-USE, AUTH=PLAIN, STARTTLS. Moods, for servers that do not mean well or break:
   inject    says more behind the OK of STARTTLS, unencrypted
   garbage   answers a FETCH with nonsense
@@ -48,6 +48,7 @@ class Folder:
 class World:
     def __init__(self, without, mood):
         self.can, self.mood = [c for c in CAN if c not in without], mood
+        self.keeps = "KEYWORDS" not in without      # marks that are not those of IMAP itself
         self.boxes = {u: {"INBOX": Folder(), "Drafts": Folder("\\Drafts"), "Sent": Folder("\\Sent"), "Trash": Folder("\\Trash"), "Junk": Folder("\\Junk")} for u in ("ada", "bob")}
         self.sent = []
 
@@ -234,12 +235,13 @@ class Imap:
         self.user[self.box(b)] = self.user.pop(self.box(a))
         return "OK renamed"
 
-    def do_SELECT(self, name, more=None, write=True):
+    def do_SELECT(self, name, how=None, write=True):
         f = self.user.get(self.box(name))
         self.here = None
         if not f: return "NO [NONEXISTENT] no such folder"
+        more = " \\*" if self.w.keeps else ""
         self.here, self.write, self.known = f, write, [(m.uid, m.seq) for m in f.mails]
-        self.l.say(f"* {len(f.mails)} EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] those\r\n"
+        self.l.say(f"* {len(f.mails)} EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft{more})] those\r\n"
                    f"* OK [UIDVALIDITY {f.valid}] ok\r\n* OK [UIDNEXT {f.next}] ok\r\n")
         if "CONDSTORE" in self.w.can: self.l.say(f"* OK [HIGHESTMODSEQ {f.seq}] ok\r\n")
         return "OK [READ-WRITE] open" if write else "OK [READ-ONLY] open"
@@ -285,6 +287,7 @@ class Imap:
 
     def do_UID_STORE(self, spec, how, flags):
         if not self.write: return "NO only to be read"
+        if not self.w.keeps and [x for x in flags if x[0] != "\\"]: return "NO no such marks here"
         for m in chosen(self.here, spec):
             new = m.flags | set(flags) if how[0] == "+" else m.flags - set(flags) if how[0] == "-" else set(flags)
             if new != m.flags: m.flags = new; self.changed(m)
@@ -380,7 +383,7 @@ def smtp(world, l):
         elif k.startswith("MAIL FROM:"):
             if not user: say("530 5.7.0 log in first"); continue
             frm, to = re.search(r"<(.*?)>", t)[1], []
-            say("452 4.3.1 no room left" if world.mood == "full" else "250 2.1.0 ok" if frm == user + "@example.org" else f"553 5.7.1 {frm} is not your address")
+            say("452 4.3.1 no room left" if world.mood == "full" else "250 2.1.0 ok" if frm == user + "@example.org" or user == "ada" and frm.lower() == "office@example.org" else f"553 5.7.1 {frm} is not your address")
         elif k.startswith("RCPT TO:"):
             a = re.search(r"<(.*?)>", t)[1]
             who, _, host = a.partition("@")

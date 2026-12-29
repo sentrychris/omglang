@@ -116,7 +116,7 @@ server, types and clicks, and compares pictures.
 | G63 | L | taken | **A word processor**: styles, lists, tables, pictures and pages; `.docx` and `.odt` read and written |
 | G64 | L | taken | **A calendar and an address book**: events that repeat, reminders, iCalendar, vCard, CalDAV and CardDAV |
 | G66 | L | taken | **An editor for programs**: projects, completion, mistakes while one types, and the debugger (L51) in it |
-| G65 | M | open | **Mail, what is left** ([mail](tools/mail/README.md#what-is-not-there)): rules that sort mails into folders, several addresses for one account, mails that are encrypted or signed (PGP, S/MIME), looking through the texts on this computer without a server |
+| G65 | M | begun | **Mail, what is left** ([mail](tools/mail/README.md#what-is-not-there)): mails that are encrypted or signed (PGP, S/MIME) |
 | G67 | M | taken | **Reading the words in scanned pages**, so that PDF documents and pictures from the scanner can be searched and copied from |
 | G27 | S | mostly finished | **`lex`, `yacc` and `m4`**, if somebody misses them |
 
