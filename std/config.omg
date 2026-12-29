@@ -303,27 +303,45 @@ proc _variable(prefix: String, path: String): String {
 # Can a variable of the environment give it?
 proc _fits(w: Value): Bool { return w.kind != "table" and type_of(w.of) == 4 }
 
-# All settings of a shape, as [path, Value].
-proc _leaves(shape: Dict, front: String, out: List): List {
+# All settings of a shape, as [names, Value]. A name can have a dot in it, so a path alone would not do.
+proc _leaves(shape: Dict, above: [String], out: List): List {
     for name, it in shape {
-        alloc w := _wish(it, front + name)
-        if w == none { _leaves(it, front + name + ".", out) } else { append(out, [front + name, w]) }
+        alloc names := above + [name]
+        alloc w := _wish(it, list_join(names, "."))
+        if w == none { _leaves(it, names, out) } else { append(out, [names, w]) }
     }
     return out
 }
 
-proc _put(into: Dict, path: String, v) {
-    alloc at := into
-    alloc from := 0
-    loop true {
-        alloc to := str_find(path, ".", from)
-        if to < 0 { break }
-        alloc name := path[from:to]
-        if not has_key(at, name) { at[name] := {} }
-        at := at[name]
-        from := to + 1
+proc _put(into: Dict, names: [String], v) {
+    for name in names[:-1] {
+        if not has_key(into, name) { into[name] := {} }
+        into := into[name]
     }
-    at[path[from:]] := v
+    into[names[-1]] := v
+}
+
+# Is anything in the shape secret?
+proc _has_secret(shape: Dict): Bool {
+    for name, it in shape {
+        alloc w := _wish(it, name)
+        if w == none ? _has_secret(it) : w.secret or type_of(w.of) == 6 and _has_secret(w.of) { return true }
+    }
+    return false
+}
+
+# What a parser says about a file, without the kind of the error. With a secret in the settings only the
+# place is told: what stands there can be the secret.
+proc _said(err: String, secret: Bool): String {
+    alloc text := err[str_find(err, ": ") + 2:]
+    if not secret { return text }
+    alloc end := str_find(text, "): ")
+    alloc place := end < 0 ? "" : text[:end + 1] + ": "
+    for word in [" at byte ", " at offset "] {
+        alloc at := str_find(text, word)
+        if at >= 0 and place == "" { place := f"byte {text[at + length(word):]}: " }
+    }
+    return place + "this cannot be read. (What stands there is not shown, because there are secrets among the settings)"
 }
 
 # A section [a.b] of an INI file is the table b in a.
@@ -350,7 +368,7 @@ proc _nested(given: Dict): Dict {
     return out
 }
 
-proc _read_file(path: String): List {
+proc _read_file(path: String, secret: Bool): List {
     alloc text := read_file(path)
     alloc dot := length(path) - 1
     loop dot > 0 and path[dot] != "." and path[dot] != "/" and path[dot] != "\\" { dot -= 1 }
@@ -360,9 +378,9 @@ proc _read_file(path: String): List {
         if ending == ".toml" { return [toml.parse(text), false] }
         if ending != ".json" { return [_nested(ini.parse(text)), true] }
         alloc got := json.parse(text)
-        if type_of(got) != 6 { raise("ConfigError", f"{path}: an object is needed, and not {_shown(got)}") }
+        if type_of(got) != 6 { raise("ConfigError", f"{path}: an object is needed" + (secret ? "" : f", and not {_shown(got)}")) }
         return [got, false]
-    } except err: ValueError { raise("ConfigError", f"{path}: {err[str_find(err, ": ") + 2:]}") }
+    } except err: ValueError { raise("ConfigError", f"{path}: {_said(err, secret)}") }
 }
 
 # The settings of a program, as a dict that looks like the shape. Later ones in this table win over those before:
@@ -392,26 +410,28 @@ proc load(shape: Dict, options: Dict := {}): Dict {
     alloc all := {}
     alloc files := [path for path in o.files if file_exists(path)]
     if o.file != none { files := [o.file] + files }
+    alloc secret := _has_secret(shape)
     for path in files {
-        alloc [given, plain] := _read_file(path)
+        alloc [given, plain] := _read_file(path, secret)
         _merge(load, shape, given, all, path, "", plain)
     }
     alloc prefix: String := o.env ?? ""
     if o.env != none or o.dotenv != none {
         alloc file := {}
         if o.dotenv != none and file_exists(o.dotenv) {
-            try { file := parse_env(read_file(o.dotenv)) } except err: ValueError { raise("ConfigError", f"{o.dotenv}: {err[str_find(err, ": ") + 2:]}") }
+            try { file := parse_env(read_file(o.dotenv)) } except err: ValueError { raise("ConfigError", f"{o.dotenv}: {_said(err, secret)}") }
         }
         alloc seen := {}
-        for [path, w] in _leaves(shape, "", []) {
+        for [names, w] in _leaves(shape, [], []) {
             if not _fits(w) { continue }
+            alloc path := list_join(names, ".")
             alloc name := _variable(prefix, path)
             if has_key(seen, name) { raise("ValueError", f"config.load: the variable {name} would be {seen[name]} and {path}") }
             seen[name] := path
             alloc real := o.env == none ? none : (o.variables == none ? env_get(name) : (has_key(o.variables, name) ? o.variables[name] : none))
             if real == none and not has_key(file, name) { continue }
             alloc got := _taken(load, w, real ?? file[name], real == none ? f"{o.dotenv}: {name}" : name, path, true)
-            _put(all, path, got)
+            _put(all, names, got)
         }
     }
     _merge(load, shape, _given(o.over), all, "", "", false)
@@ -460,11 +480,12 @@ proc describe(shape: Dict, env: String? := none): String {
     alloc rows := []
     alloc wide := 0
     alloc far := 0
-    for [path, w] in _leaves(shape, "", []) {
+    for [names, w] in _leaves(shape, [], []) {
+        alloc path := list_join(names, ".")
         alloc variable := env == none or not _fits(w) ? "" : _variable(env, path)
         if length(path) > wide { wide := length(path) }
         if length(variable) > far { far := length(variable) }
-        append(rows, [path, variable, _need(w) + (w.needed ? ", has to be given" : (w.usual == none or w.secret ? "" : f", usually {w.kind == "duration" ? texts.duration(w.usual) : (w.kind == "size" ? texts.size(w.usual) : _shown(w.usual))}")) + (w.about == "" ? "" : ": " + w.about)])
+        append(rows, [path, variable, _need(w) + (w.needed ? ", has to be given" : (w.usual == none or w.secret ? "" : f", usually {_usual(w)}")) + (w.about == "" ? "" : ": " + w.about)])
     }
     alloc out := ""
     for [path, variable, rest] in rows {
@@ -473,6 +494,14 @@ proc describe(shape: Dict, env: String? := none): String {
         out += rest + "\n"
     }
     return out
+}
+
+# What is usual, exactly: 1500 ms are no "1s".
+proc _usual(w: Value): String {
+    alloc v := w.usual
+    if w.kind == "duration" { return texts.to_duration(texts.duration(v)) == v ? texts.duration(v) : f"{v}ms" }
+    if w.kind == "size" { return texts.to_size(texts.size(v)) == v ? texts.size(v) : f"{v} B" }
+    return _shown(v)
 }
 
 proc _blanks(count: Int): String { return bytes_to_string(bytes_repeat(32, count)) }
