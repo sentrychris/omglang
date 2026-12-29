@@ -124,7 +124,7 @@ fi
 "$OMG_NATIVE" --build tests/fixtures/os/usb_wifi.omg "$OSS_W/usb_wifi" > /dev/null
 "$OMG_NATIVE" --build tests/wifi/point.omg "$OSS_W/wifi-point" > /dev/null
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --add "$OSS_W/time.toml=etc/time.toml" \
-    --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/typist=check/typist" --add "$OSS_W/hang=check/hang" --add "$OSS_W/shared=check/shared" --add "$OSS_W/shared.script=check/shared.script" --add "$OSS_W/eat=check/eat" --add tests/pdf/files/paper.pdf=check/paper.pdf --add "$OSS_W/form.pdf=check/form.pdf" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
+    --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/typist=check/typist" --add "$OSS_W/hang=check/hang" --add "$OSS_W/shared=check/shared" --add "$OSS_W/shared.script=check/shared.script" --add "$OSS_W/eat=check/eat" --add tests/pdf/files/paper.pdf=check/paper.pdf --add "$OSS_W/form.pdf=check/form.pdf" --add tests/writer/files/letter.docx=check/letter.docx --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
     --add tests/crash/stopped=check/stopped --add "$OSS_W/mail.toml=check/mail.toml" \
     "$OSS_W/os" 2>&1)
@@ -318,6 +318,12 @@ oss_keys tab a d a spc shift-l tab tab 1 2 3 tab spc ctrl-s
 oss_check filled "what is typed into the form is saved"
 oss_keys ctrl-q
 oss_check closed "and closing it asks nothing"
+oss_check letter "the word processor opens a document out of Word"
+echo "screendump $OSS_W/letter.ppm" 2> /dev/null >&9
+oss_keys shift-h e l l o spc ctrl-s
+oss_check "letter written" "what is written there is saved"
+oss_keys ctrl-q
+oss_check "letter closed" "and closing it asks nothing"
 oss_check letters "the file manager opens another folder"
 oss_keys ctrl-a ctrl-c ctrl-v
 oss_check copied "it copies a file"
@@ -451,6 +457,10 @@ oss_file home/ada/form.pdf > "$OSS_W/filled.pdf"
 assert_eq "the form has what was typed" "name: ada L code: 123 agree: yes" \
     "$("$OMG_NATIVE" tests/os-system/form.omg read "$OSS_W/filled.pdf" | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "and is still hers alone, with nothing left beside it" "-rw-r----- ada form.pdf" "$(oss_file check/form | awk '{ print $1, $3, $NF }')"
+oss_file home/ada/letter.docx > "$OSS_W/letter.docx"
+"$OMG_NATIVE" tools/apps/writer/convert.omg tests/writer/files/letter.docx "$OSS_W/before.txt" > /dev/null 2>&1
+"$OMG_NATIVE" tools/apps/writer/convert.omg "$OSS_W/letter.docx" "$OSS_W/after.txt" > /dev/null 2>&1
+assert_eq "the letter has it, and all that it had" "$(sed '1s/^/Hello /' "$OSS_W/before.txt")" "$(cat "$OSS_W/after.txt")"
 assert_eq "the picture is of the whole screen, and hers" "1024x768 ada" \
     "$(oss_file check/screen.png | od -An -tu1 -j 16 -N 8 | awk '{ print $3 * 256 + $4 "x" $7 * 256 + $8 }') $(oss_file check/pictures | awk '{ print $3 }')"
 assert_eq "the commands about files do what GNU's do on Linux" "" \
