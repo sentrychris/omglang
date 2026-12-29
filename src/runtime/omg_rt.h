@@ -5300,11 +5300,52 @@ static int64_t omg_os_time_ms(void) {
     return omg_os_time_us() / 1000;
 }
 
+#ifdef _WIN32
+static HANDLE omg_nap_timer = NULL;     /* INVALID_HANDLE_VALUE where there is none of this kind */
+static int omg_ticks_asked = 0;         /* was Windows asked for short ticks? */
+
+/* Sleep for some milliseconds. Sleep() counts in ticks, which are 15.6 ms
+ * long, so a short time takes a timer of high resolution, which Windows has
+ * since version 1803 of Windows 10. */
+static void omg_nap(DWORD ms) {
+    if (ms > 0 && ms < 1000 && !omg_nap_timer) {
+        typedef HANDLE(WINAPI *Make)(void *, const wchar_t *, DWORD, DWORD);
+        Make make = (Make)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CreateWaitableTimerExW");
+        /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS */
+        if (make) omg_nap_timer = make(NULL, NULL, 2, 0x1F0003);
+        if (!omg_nap_timer) omg_nap_timer = INVALID_HANDLE_VALUE;
+    }
+    if (ms == 0 || ms >= 1000 || omg_nap_timer == INVALID_HANDLE_VALUE) { Sleep(ms); return; }
+    LARGE_INTEGER rate, now, due;
+    QueryPerformanceFrequency(&rate);
+    QueryPerformanceCounter(&now);
+    /* It may be a moment too early. */
+    int64_t until = now.QuadPart + (int64_t)ms * rate.QuadPart / 1000;
+    while (now.QuadPart < until) {
+        due.QuadPart = -((until - now.QuadPart) * 10000000 / rate.QuadPart + 1);        /* from now on, in 100 ns */
+        SetWaitableTimer(omg_nap_timer, &due, 0, NULL, NULL, FALSE);
+        WaitForSingleObject(omg_nap_timer, INFINITE);
+        QueryPerformanceCounter(&now);
+    }
+}
+
+/* The calls that wait for sockets count in ticks as well, but these can be
+ * made 1 ms long, until the program ends. */
+static void omg_short_ticks(int64_t wait) {
+    if (wait <= 0 || wait >= 50 || omg_ticks_asked) return;
+    omg_ticks_asked = 1;
+    HMODULE winmm = LoadLibraryW(L"winmm.dll");
+    typedef UINT(WINAPI *Begin)(UINT);
+    Begin begin = winmm ? (Begin)(void *)GetProcAddress(winmm, "timeBeginPeriod") : NULL;
+    if (begin) begin(1);
+}
+#endif
+
 static void omg_os_sleep_ms(int64_t n) {
 #ifdef _WIN32
     while (n > 0) {
         DWORD step = n > 0x7fffffff ? 0x7fffffff : (DWORD)n;
-        Sleep(step);
+        omg_nap(step);
         n -= step;
     }
 #else
@@ -9680,23 +9721,24 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
     int64_t left = timeout.v.i;
     if (left > 2147483647) left = 2147483647;
 #ifdef _WIN32
-    /* select() with sets sized for this call: an fd_set is a count and
-     * an array, and Winsock reads as many entries as the count says. */
-    size_t set_bytes = sizeof(u_int) * 2 + sizeof(SOCKET) * (size_t)(n + 1);
-    fd_set *rs = (fd_set *)malloc(set_bytes), *ws = (fd_set *)malloc(set_bytes), *es = (fd_set *)malloc(set_bytes);
-    if (!rs || !ws || !es) { fprintf(stderr, "out of memory\n"); exit(1); }
+    WSAPOLLFD *fds = (WSAPOLLFD *)calloc((size_t)n + 1, sizeof(WSAPOLLFD));
+    if (!fds) { fprintf(stderr, "out of memory\n"); exit(1); }
     LONG seen = omg_interrupt_count;
     int others = 0, nap = 1;
-    for (int i = 0; i < n; i++) others += other[i];
+    for (int i = 0; i < n; i++) {
+        others += other[i];
+        fds[i].fd = other[i] ? INVALID_SOCKET : socks[i];   /* which it passes over */
+        fds[i].events = i < nr ? POLLRDNORM : POLLWRNORM;
+    }
     int64_t until = left > 0 ? omg_ticks() + left : 0;
     for (;;) {
-        /* Nothing wakes select when the user presses Ctrl-C, so once
+        /* Nothing wakes WSAPoll when the user presses Ctrl-C, so once
          * the program listens for that the wait goes in short steps. */
         int64_t step = left;
         if (omg_interrupt_armed && (step < 0 || step > 100)) step = 100;
         int got = 0, found = 0;
         if (others > 0) {
-            /* select takes sockets only, and nothing tells when a pipe
+            /* WSAPoll takes sockets only, and nothing tells when a pipe
              * has something to read, so the wait goes in short steps. */
             for (int i = 0; i < n; i++) {
                 if (!other[i]) continue;
@@ -9712,30 +9754,16 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
             if (nap < 10) nap++;
         }
         if (n == others) {
-            Sleep((DWORD)(step < 0 ? 3600000 : step));
+            omg_nap((DWORD)(step < 0 ? 3600000 : step));
         } else {
-            rs->fd_count = 0; ws->fd_count = 0; es->fd_count = 0;
-            for (int i = 0; i < n; i++) {
-                if (other[i]) continue;
-                if (i < nr) rs->fd_array[rs->fd_count++] = socks[i];
-                else ws->fd_array[ws->fd_count++] = socks[i];
-                es->fd_array[es->fd_count++] = socks[i];
-            }
-            struct timeval tv;
-            tv.tv_sec = (long)(step / 1000);
-            tv.tv_usec = (long)((step % 1000) * 1000);
-            got = select(0, rs, ws, es, step < 0 ? NULL : &tv);
+            omg_short_ticks(step);
+            got = WSAPoll(fds, (ULONG)n, step < 0 ? -1 : (int)step);
             if (got < 0) {
-                free(rs); free(ws); free(es); free(socks); free(other); free(ready);
+                free(fds); free(socks); free(other); free(ready);
                 omg_fail_sock("NetError", OMG_SOCK_ERROR(), "tcp_poll");
             }
             if (got > 0) {
-                for (int i = 0; i < n; i++) {
-                    if (other[i]) continue;
-                    fd_set *set = i < nr ? rs : ws;
-                    for (u_int k = 0; k < set->fd_count; k++) if (set->fd_array[k] == socks[i]) ready[i] = 1;
-                    for (u_int k = 0; k < es->fd_count; k++) if (es->fd_array[k] == socks[i]) ready[i] = 1;
-                }
+                for (int i = 0; i < n; i++) if (!other[i] && fds[i].revents) ready[i] = 1;
                 break;
             }
         }
@@ -9746,7 +9774,7 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
             if (left <= 0) break;
         }
     }
-    free(rs); free(ws); free(es);
+    free(fds);
 #else
     struct pollfd *fds = (struct pollfd *)calloc((size_t)n + 1, sizeof(struct pollfd));
     if (!fds) { fprintf(stderr, "out of memory\n"); exit(1); }
@@ -10196,6 +10224,7 @@ static Value omg_builtin_udp_recv(Value h, Value timeout) {
         one.fd = e->fd;
         one.events = POLLRDNORM;
         one.revents = 0;
+        omg_short_ticks(step);
         int got = WSAPoll(&one, 1, step < 0 ? -1 : (int)step);
         if (got != 0) {
             n = recvfrom(e->fd, (char *)buf, (int)most, 0, (struct sockaddr *)&from, &from_len);
