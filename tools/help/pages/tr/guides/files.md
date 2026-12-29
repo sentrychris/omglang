@@ -24,8 +24,9 @@ Bir USB bellek takıldıktan bir an sonra görünür: Dosyalar onu solda göster
 `/media` içindedir. Çıkarmadan önce orada adına sağ düğmeyle tıklayın ve “Çıkar” komutunu
 seçin: bir ileti her şeyin ne zaman yazıldığını söyler.
 
-Belleklerde ve bellek kartlarında FAT32 ya da exFAT vardır; bunlar hem okunur hem yazılır.
-Windows (NTFS) ve Linux (ext4, btrfs) dosyaları yalnızca okunabilir. Bellek şifreliyse masaüstü
+Belleklerde ve bellek kartlarında FAT32 ya da exFAT vardır; bunlar hem okunur hem yazılır. Windows
+(NTFS) ve Linux (ext4, btrfs) dosyaları yalnızca okunabilir. Windows dosyaları, “Çıkar” ile aynı
+menüdeki “Değişikliklere izin ver...” seçildikten sonra değiştirilebilir. Bellek şifreliyse masaüstü
 parolasını sorar.
 
 [USB bellekler](../programs/sticks.md) programı bir belleği siler ve şifreler.
