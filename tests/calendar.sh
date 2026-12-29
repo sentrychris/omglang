@@ -9,8 +9,9 @@
 #   4. Servers that break or do not mean well (tests/calendar/moods.omg).
 #
 #   5. The program in the background and the command, omg-agenda (tests/calendar/service_test.omg).
-#   6. The window, tools/apps/calendar, with the mouse and the keys of a user, one who does
-#      anything, and one who adds an account (tests/calendar/window_test.omg). For a longer hunt:
+#   6. The windows, tools/apps/calendar and tools/apps/contacts, with the mouse and the keys of a
+#      user, one who does anything, and one who adds an account (tests/calendar/window_test.omg,
+#      contacts_test.omg). For a longer hunt:
 #      HOME=/tmp/empty OMG_FONTS=tools/draw/fonts ./window_test FOLDER --random SEED STEPS
 #
 # Nothing here has ever been near the account of a person. Beside this it was compared by hand
@@ -36,10 +37,14 @@ mkdir -p "$W/bin" "$W/home"
 export HOME="$W/home" TZ=Europe/Berlin LANG=C.UTF-8
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR OMG_AGENDA OMG_CALENDARS OMG_CALENDAR_ACCOUNTS OMG_KEYS DISPLAY LC_ALL
 
-PARTS=(calendar_test invite_test sync_test moods service_test window_test)
+PARTS=(calendar_test invite_test sync_test moods service_test window_test contacts_test)
 "$OMG_NATIVE" --build tools/calendar/agenda.omg "$W/bin/omg-agenda" > "$W/bin/agenda.build" 2>&1 &
 JOBS="$!"
-"$OMG_NATIVE" --check tools/apps/calendar/calendar.omg > "$W/bin/calendar.check" 2>&1 &
+for each in calendar contacts; do
+    "$OMG_NATIVE" --check "tools/apps/$each/$each.omg" > "$W/bin/$each.check" 2>&1 &
+    JOBS="$JOBS $!"
+done
+"$OMG_NATIVE" --build tools/apps/contacts/contacts.omg "$W/bin/omg-contacts" > "$W/bin/contacts.build" 2>&1 &
 JOBS="$JOBS $!"
 for part in "${PARTS[@]}"; do
     ("$OMG_NATIVE" --check "tests/calendar/$part.omg" > "$W/bin/$part.check" 2>&1
@@ -47,7 +52,9 @@ for part in "${PARTS[@]}"; do
     JOBS="$JOBS $!"
 done
 wait $JOBS
-assert_eq "omg --check finds nothing wrong with the window" "" "$(cat "$W/bin/calendar.check")"
+for each in calendar contacts; do
+    assert_eq "omg --check finds nothing wrong with the window of the $each" "" "$(cat "$W/bin/$each.check")"
+done
 for part in "${PARTS[@]}"; do
     assert_eq "omg --check finds nothing wrong with $part" "" "$(cat "$W/bin/$part.check")"
     assert_contains "$part builds" "built" "$(cat "$W/bin/$part.build")"
@@ -97,10 +104,11 @@ JOBS="$JOBS $!"
 # only the fonts that come with OMG, and nobody's own scale or theme
 export OMG_FONTS="$REPO_ROOT/tools/draw/fonts"
 unset OMG_SCALE OMG_THEME OMG_LANGUAGE
-for words in "" "--random 31 1500" "--random 32 1500"; do
-    d="$W/window${words//[^0-9]/}"
+for words in "window" "window --random 31 1500" "window --random 32 1500" "contacts" "contacts --random 33 1500" "contacts --pictures $W/bin/omg-contacts"; do
+    set -- $words
+    d="$W/$1${3:+-${3##*/}}"
     mkdir -p "$d/files" "$d/home"
-    HOME="$d/home" "$W/bin/window_test" "$d/files" $words > "$d/out" 2>&1 &
+    HOME="$d/home" "$W/bin/$1_test" "$d/files" "${@:2}" > "$d/out" 2>&1 &
     JOBS="$JOBS $!"
 done
 if command -v python3 > /dev/null && command -v openssl > /dev/null; then
@@ -132,8 +140,11 @@ wait $JOBS
 cal_said "iCalendar, vCard, repetitions, time zones, and events changed at random" "$W/formats.out"
 cal_said "on the disk, addresses, invitations, times in words" "$W/invite.out"
 assert_eq "the command omg-agenda" "$(cat tests/calendar/command.txt)" "$(cat "$W/command.out")"
-cal_said "the window with the mouse and the keys" "$W/window/out"
-for n in 311500 321500; do cal_said "  and somebody who does anything" "$W/window$n/out"; done
+cal_said "the calendar with the mouse and the keys" "$W/window/out"
+for n in 31 32; do cal_said "  and somebody who does anything" "$W/window-$n/out"; done
+cal_said "the contacts with the mouse and the keys" "$W/contacts/out"
+cal_said "  and somebody who does anything" "$W/contacts-33/out"
+cal_said "  and pictures" "$W/contacts-omg-contacts/out"
 if [ -z "${KINDS+x}" ]; then
     echo "  - the rest is skipped (it needs python3 and openssl)"
     end_suite
