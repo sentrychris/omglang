@@ -666,7 +666,8 @@ else
         "no sense for it" "nobody can know" "a desktop PC" "something at the back" "and at the front" \
         "only the front" "nothing" \
         "nothing to record with" "two microphones" "the built-in one" "louder" "as loud as it goes" "softer" \
-        "nearly nothing" "one that is plugged in" "no answer, no change" "pulled out" "no answer half way there" "and it still plays" \
+        "nearly nothing" "one that is plugged in" "no answer, no change" "pulled out" "no answer half way there" "no answer to one command" \
+        "answered at last" "and plugged in once more" "and it still plays" \
         "a socket that must look" "it has looked" "and again" "a socket that says nothing" \
         "rather the built-in one" "only that socket" "better than nothing" "a line input" \
         "the line is not made louder" "a microphone comes first" \
