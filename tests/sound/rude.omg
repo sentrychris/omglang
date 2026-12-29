@@ -3,6 +3,7 @@
 # Programs that behave badly, against a running sound server.
 #
 #     rude manners PATH          one after the other, what each gets
+#     rude listeners PATH        the same for programs that record
 #     rude fuzz PATH N SEED      N conversations with damage in them
 
 import "../../tools/desktop/sound/wire.omg" as w
@@ -60,12 +61,31 @@ proc create(tag, format, channels, rate) {
     return w.sealed(b)
 }
 
+proc create_record(tag, format, channels, rate, step) {
+    alloc b := w.command(w.CREATE_RECORD, tag)
+    alloc at := length(b)
+    w.put_format(b, channels, rate)
+    b[at + 1] := format
+    append(b, 109)
+    append(b, channels)
+    w.put_bytes(b, bytes_repeat(0, channels))
+    w.put_u32(b, w.NONE)
+    w.put_no_text(b)
+    w.put_u32(b, w.NONE)
+    w.put_bool(b, false)
+    w.put_u32(b, step)
+    for i in 0..9 { w.put_bool(b, false) }
+    w.put_props(b, {"media.name": "ear"})
+    w.put_u32(b, w.NONE)
+    return w.sealed(b)
+}
+
 proc about(number, tag, channel) {
     alloc b := w.command(number, tag)
     w.put_u32(b, channel)
-    if number == w.STREAM_LATENCY {
+    if number == w.STREAM_LATENCY or number == w.RECORD_LATENCY {
         w.put_time(b, 1, 2)
-    } elif number == w.CORK_STREAM {
+    } elif number == w.CORK_STREAM or number == w.CORK_RECORD {
         w.put_bool(b, tag % 2 == 1)
     }
     return w.sealed(b)
@@ -100,7 +120,8 @@ proc read_n(h, n) {
 }
 
 # The answer to `tag`: "yes", "no 7", "closed" or "nothing". What the
-# server says of its own accord is counted in `seen`.
+# server says of its own accord is counted in `seen`, and so are the bytes
+# of a recording, as "sound", and its longest piece.
 proc answer(h, tag, seen) {
     loop true {
         alloc head := read_n(h, 20)
@@ -110,6 +131,11 @@ proc answer(h, tag, seen) {
         alloc body := read_n(h, w.u32_at(head, 0))
         if type_of(body) == 4 {
             return body
+        }
+        if w.u32_at(head, 4) != w.NONE {
+            seen.sound := (has_key(seen, "sound") ? seen.sound : 0) + length(body)
+            seen.piece := length(body)
+            continue
         }
         alloc r := w.reader(body, 0)
         alloc number := w.get_u32(r)
@@ -268,6 +294,71 @@ proc manners(path) {
     return none
 }
 
+# Programs that record, on a server with a microphone.
+proc listeners(path) {
+    alloc seen := {}
+    alloc h := open(path)
+    sent(h, create_record(2, 5, 2, 48000, w.NONE))
+    emit f"other samples: {answer(h, 2, seen)}"
+    sent(h, create_record(3, 3, 3, 48000, w.NONE))
+    emit f"three channels: {answer(h, 3, seen)}"
+    sent(h, create_record(4, 3, 1, 1000, w.NONE))
+    emit f"a rate of 1000: {answer(h, 4, seen)}"
+    sent(h, about(w.CORK_RECORD, 5, 0))
+    emit f"a recording that is not there: {answer(h, 5, seen)}"
+
+    # pieces shorter than there can be, and longer
+    sent(h, create_record(6, 3, 1, 8000, 1))
+    alloc said := answer(h, 6, seen)
+    sleep_ms(300)
+    sent(h, about(w.DELETE_RECORD, 7, 0))
+    emit f"pieces of one byte: {said}, {answer(h, 7, seen)}, they have {seen.piece}"
+    seen := {}
+    sent(h, create_record(8, 3, 1, 8000, 4_000_000_000))
+    said := answer(h, 8, seen)
+    sleep_ms(800)
+    sent(h, about(w.RECORD_LATENCY, 9, 0))
+    emit f"pieces of 4 GB: {said}, {answer(h, 9, seen)}, they have {seen.piece}"
+
+    # somebody takes it away: the recording goes, the program stays
+    alloc c := sound.connect(path)
+    for p in sound.recorders(c) {
+        emit f"on the list: {p.title}"
+        sent(h, about(w.KILL_OUTPUT, 10, p.id))
+    }
+    emit f"taken away: {answer(h, 10, seen)}, told so {has_key(seen, "65")}, left {length(sound.recorders(c))}"
+
+    # who never reads loses sound, and is there afterwards
+    sent(h, create_record(11, 3, 2, 192_000, w.NONE))
+    answer(h, 11, seen)
+    seen := {}
+    sleep_ms(2500)
+    sent(h, about(w.CORK_RECORD, 13, 0))
+    said := answer(h, 13, seen)
+    emit f"2.5 seconds not read: {said}, not all of them came {seen.sound < 1_920_000}"
+    seen := {}
+    sleep_ms(200)
+    sent(h, about(w.FLUSH_RECORD, 14, 0))
+    emit f"while it is held: {answer(h, 14, seen)}, sound {has_key(seen, "sound")}"
+    tcp_close(h)
+
+    # more recordings than there may be
+    h := open(path)
+    alloc i := 0
+    alloc last := "yes"
+    loop last == "yes" and i < 100 {
+        sent(h, create_record(20 + i, 3, 1, 8000, w.NONE))
+        last := answer(h, 20 + i, seen)
+        i += 1
+    }
+    emit f"recordings: more than 20 {i > 21}, then {last}"
+    tcp_close(h)
+    sleep_ms(100)
+    emit f"left when it is gone: {length(sound.recorders(c))}"
+    sound.close(c)
+    return none
+}
+
 # --- damage
 
 alloc state := 1
@@ -283,9 +374,13 @@ proc talk() {
     alloc rates := [8000, 11025, 44100, 48000, 96000]
     alloc parts := [hello(1), name(2), create(3, 3, channels, rates[random(5)])]
     alloc tag := 4
+    if random(3) == 0 {
+        append(parts, create_record(tag, 3, channels, rates[random(5)], random(5000)))
+        tag += 1
+    }
     alloc n := random(12)
     loop n > 0 {
-        alloc what := random(8)
+        alloc what := random(9)
         if what < 3 {
             append(parts, noise(0, random(9000)))
         } elif what == 3 {
@@ -296,6 +391,8 @@ proc talk() {
             append(parts, about(w.CORK_STREAM, tag, 0))
         } elif what == 6 {
             append(parts, about([w.FLUSH_STREAM, w.TRIGGER_STREAM, w.PREBUF_STREAM, w.DELETE_STREAM][random(4)], tag, 0))
+        } elif what == 7 {
+            append(parts, about([w.CORK_RECORD, w.FLUSH_RECORD, w.RECORD_LATENCY, w.DELETE_RECORD, w.OUTPUT_INFO][random(5)], tag, random(5)))
         } else {
             append(parts, about([w.SUBSCRIBE, w.CLIENT_INFO, w.INPUT_INFO][random(3)], tag, random(5)))
         }
@@ -380,6 +477,7 @@ proc main() {
     if args[1] == "manners" {
         return manners(args[2])
     }
+    if args[1] == "listeners" { return listeners(args[2]) }
     state := int(args[4])
     return fuzz(args[2], int(args[3]))
 }
