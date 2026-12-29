@@ -1016,19 +1016,24 @@ static const char *omg_win_part(unsigned long e) {
 }
 
 /* e is what GetLastError or WSAGetLastError says. */
+/* What the system says about an error of its own, in UTF-8. */
+static void omg_win_text(unsigned long e, char *text, int size) {
+    wchar_t wtext[256];
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, wtext, 256, NULL);
+    while (n > 0 && (wtext[n - 1] == L'\r' || wtext[n - 1] == L'\n' || wtext[n - 1] == L' ')) n--;
+    if (n == 256) n--;
+    wtext[n] = 0;
+    if (n == 0 || WideCharToMultiByte(CP_UTF8, 0, wtext, -1, text, size, NULL, NULL) <= 0) strcpy(text, "error");
+}
+
 OMG_NORETURN static void omg_fail_win(const char *group, unsigned long e, const char *fmt, ...) {
     char what[512], kind[64], text[512];
-    wchar_t wtext[256];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(what, sizeof(what), fmt, ap);
     va_end(ap);
     snprintf(kind, sizeof(kind), "%s%s", group, omg_win_part(e));
-    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, wtext, 256, NULL);
-    while (n > 0 && (wtext[n - 1] == L'\r' || wtext[n - 1] == L'\n' || wtext[n - 1] == L' ')) n--;
-    if (n == 256) n--;
-    wtext[n] = 0;
-    if (n == 0 || WideCharToMultiByte(CP_UTF8, 0, wtext, -1, text, (int)sizeof(text), NULL, NULL) <= 0) strcpy(text, "error");
+    omg_win_text(e, text, (int)sizeof(text));
     omg_panicf(kind, "%s: %s (os error %lu)", what, text, e);
 }
 #endif
@@ -1493,10 +1498,16 @@ static int omg_is_full(int e) {
     return e == ENOSPC || e == EFBIG;
 }
 
+#ifndef _WIN32
+static void omg_out_unread(void);
+#endif
+
 static void omg_out_failed(void) {
     int e = errno;
     clearerr(stdout);
-#ifdef _WIN32
+#ifndef _WIN32
+    if (e == EPIPE) omg_out_unread();
+#else
     /* Nobody reads it any longer, as in `prog | head -1`: other systems end a
      * program by a signal then. */
     if (e == EPIPE || (e == EINVAL && (_doserrno == ERROR_NO_DATA || _doserrno == ERROR_PIPE_NOT_CONNECTED))) exit(1);
@@ -5773,6 +5784,12 @@ static int omg_os_mkdir(int at, const char *path) {
      * path it need not be EEXIST. */
     int saved = errno;
     if (omg_os_is_dir(at, path)) return 0;
+#ifndef _WIN32
+    /* Who gave up its rights on macOS hears that the name is taken, and may
+     * not look by what. */
+    struct stat st;
+    if (saved == EEXIST && fstatat(at, path, &st, 0) != 0 && errno == EPERM) saved = EPERM;
+#endif
     errno = saved;
     return -1;
 }
@@ -6974,12 +6991,30 @@ static int omg_sig_change(int sig, int how) {
         omg_sig[sig].start = omg_sig[sig].how = sa.sa_handler == SIG_IGN ? OMG_SIG_IGNORE : OMG_SIG_USUAL;
     }
     int former = omg_sig[sig].how;
-    if (how < 0 || how == former) return former;
+    if (how < 0) return former;
+    if (how == former) {
+        omg_sig[sig].touched = 1;           /* the program wants it so */
+        return former;
+    }
     if (how == OMG_SIG_COUNT && omg_sig_pipe[0] < 0) omg_sig_pipe_make();
     if (omg_sig_act(sig, (OmgSigHow)how) != 0) return -1;
     omg_sig[sig].how = (unsigned char)how;
     omg_sig[sig].touched = 1;
     return former;
+}
+
+/* Nobody reads the output any longer, as in `prog | head -1`, and the signal
+ * that ends a program then did not: who started it has it ignored, as
+ * systemd does for services. A program that would write for ever must end all the
+ * same, unless it was the one that asked for that. */
+static void omg_out_unread(void) {
+    if (omg_sig[SIGPIPE].touched) return;
+    omg_sig_act(SIGPIPE, OMG_SIG_USUAL);
+    sigset_t only;
+    sigemptyset(&only);
+    sigaddset(&only, SIGPIPE);
+    sigprocmask(SIG_UNBLOCK, &only, NULL);
+    kill(getpid(), SIGPIPE);
 }
 
 /* In a child about to become another program: every signal is what it was
@@ -8243,6 +8278,14 @@ static Value omg_builtin_file_truncate(Value h, Value size) {
     if (ok) {
         ok = SetEndOfFile(file);
         DWORD why = GetLastError();
+        if (!ok && why == ERROR_ACCESS_DENIED) {
+            /* A file that was opened to append has the right to do that and no
+             * other, so the same file is opened once more to write. */
+            HANDLE again = ReOpenFile(file, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+            ok = again != INVALID_HANDLE_VALUE && SetFilePointerEx(again, end, NULL, FILE_BEGIN) && SetEndOfFile(again);
+            why = GetLastError();
+            if (again != INVALID_HANDLE_VALUE) CloseHandle(again);
+        }
         SetFilePointerEx(file, was, NULL, FILE_BEGIN);
         SetLastError(why);
     }
@@ -12282,14 +12325,17 @@ static Value omg_builtin_ffi_open(Value path) {
     }
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(path.v.s->data);
-    if (!w) omg_panic("SystemError.NotFound", "ffi_open: invalid UTF-8 path");
+    if (!w) omg_panic("SystemError", "ffi_open: invalid UTF-8 path");
     void *load[2] = {w, NULL};
     omg_on_first(omg_load, load);
     HMODULE h = (HMODULE)load[1];
     DWORD err = h ? 0 : GetLastError();
     free(w);
     if (!h) {
-        omg_fail_win("SystemError", err, "ffi_open: cannot load '%s'", path.v.s->data);
+        /* Not NotFound: a library that this one needs may be what is missing. */
+        char text[512];
+        omg_win_text(err, text, (int)sizeof(text));
+        omg_panicf("SystemError", "ffi_open: cannot load '%s': %s (os error %lu)", path.v.s->data, text, err);
     }
     return omg_int((int64_t)(uintptr_t)h);
 #else
