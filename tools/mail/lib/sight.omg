@@ -1,0 +1,467 @@
+;;;omg
+
+# tools/mail/lib/sight.omg
+#
+# Showing a mail that is written in HTML. Whoever sends a mail decides what is in it, so
+# nothing of it is read here: that is done by a process of the browser that has no rights
+# (`browser --page`, tools/browser/page.omg, docs/adr/0049-pages-without-rights.md). It gets
+# the mail, and gives pictures of it, or its words. It cannot reach the network or a file; it
+# can only ask, and what it asks is answered here:
+#
+#   - the pictures that came in the same mail it gets,
+#   - fonts of the system too,
+#   - everything else is refused, because fetching it would tell the sender that somebody is
+#     reading this mail, when, and from where. Such pictures are counted (`Frame.away`).
+#   - Scripts do not run, and forms go nowhere.
+#   - A link is handed to the program, which says where it leads before anything happens.
+#
+# What comes from that process may be said by the sender, so each message is looked at as if
+# it were. One process is for one mail, and ends with it.
+#
+#     sight.begin(true)                          # false without a window: only words are wanted
+#     alloc s := sight.Sight("The mail")         # a widget
+#     s.show_page(message.text(part), content.near)
+
+import "../../browser/pages.omg" as pages
+import "../../browser/door.omg" as door
+import "../../browser/link.omg" as link
+import "../../draw/canvas.omg" as canvas
+import "../../draw/font.omg" as font
+import "../../lib/own.omg" as own
+import "../../lib/reads.omg" as reads
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "message.omg" as message
+import "std/str" as str
+
+# The mail as a page has an address that leads nowhere (RFC 2606), and so have its pictures.
+alloc ADDRESS := "https://mail.invalid/"
+alloc RULES := "sandbox allow-popups; default-src 'none'; img-src * data:; style-src 'unsafe-inline' data:; font-src data:; form-action 'none'; base-uri 'none'"
+alloc MOST := 40_000_000             # bytes of HTML: longer ones are shown as text
+alloc FRESH := 5000                  # ms after a click in which a page can want to go somewhere
+
+alloc st := {program: none, begun: false}
+
+# Where the browser is: beside this program or in PATH, or in $OMG_BROWSER, for tests. "" if it
+# is not there, or cannot work like that here (Windows, where a page would keep all rights).
+proc program() {
+    if st.program == none { st.program := door.is_needed() ? "" : env_get("OMG_BROWSER") ?? first_of(["omg-browser", "browser"]) }
+    return st.program
+}
+proc first_of(names) {
+    for name in names {
+        alloc at := own.beside(name)
+        if at != "" { return at }
+    }
+    return ""
+}
+proc is_there() { return program() != "" }
+
+proc begin(seen) {
+    if st.begun or not is_there() { return none }
+    st.begun := true
+    alloc at := program()
+    return pages.begin({verbose: false, console: false, scripting: false, collect_always: false, script_limit: 1000, seen: seen, bare: true, saves: false},
+        str.ends_with(at, ".omg") ? [executable_path(), at] : [at])
+}
+
+# Nothing is to be shown any more: ends the process that waits for the next mail.
+proc end() { return st.begun ? pages.close() : none }
+
+# --- one mail in one process ------------------------------------------------------------------
+
+# `says` hears what is new: ["rows", w, h, from, to, picture], ["words", text], ["shown"], ["away", how many],
+# ["go", address], ["cursor", name], ["status", text], ["copy", text], ["leave"], ["over", why].
+class Frame {
+    proc init(w, h, says) {
+        self.says := says
+        self.page := pages.take(w, h)
+        self.open := self.page != none
+        self.parts := []             # the pictures that it can have
+        self.away := {}              # the addresses that it did not get
+        self.acted := -FRESH         # when the user last did something in it
+        self.ready := false
+    }
+
+    proc handle() { return self.page.link.from }
+
+    # Show this. `near` are the parts of the mail that it can speak of, {id: part}.
+    proc show(html, near) {
+        if not self.open { return self.over("the browser does not start") }
+        if length(html) > MOST { return self.over("it is too long") }
+        self.page.address := ADDRESS
+        self.tell(["show", {
+            bytes: self.with_parts(html, near), charset: "utf-8", address: ADDRESS, policy: "no-referrer", says: RULES, boxes: [], from: "", scroll: 0,
+            came: "navigate", zoom: 1.0, walking: false, sought: "", by_key: false, elsewhere: true, reader: 0, entries: [0, 1], called: "", mouse: none
+        }])
+        return true
+    }
+
+    # "cid:NAME" as addresses that a page can ask for.
+    proc with_parts(html, near) {
+        alloc b: Bytes := string_bytes(html)
+        alloc out := []
+        alloc from := 0
+        alloc at := 0
+        alloc n := length(b)
+        if length(dict_keys(near)) == 0 { return b }
+        loop at + 4 < n {
+            if b[at + 3] != 58 or (b[at] | 32) != 99 or (b[at + 1] | 32) != 105 or (b[at + 2] | 32) != 100 {
+                at += 1
+                continue
+            }
+            alloc end := at + 4
+            loop end < n and end - at < 1000 and not is_end(b[end]) { end += 1 }
+            alloc name := bytes_to_string(message.unescaped(str.replace_all(bytes_to_string(b[at + 4:end]), "&amp;", "&")))
+            if has_key(near, name) {
+                append(out, bytes_to_string(b[from:at]))
+                append(out, f"{ADDRESS}part/{length(self.parts)}")
+                append(self.parts, near[name])
+                from := end
+            }
+            at := end
+        }
+        append(out, bytes_to_string(b[from:]))
+        return string_bytes(list_join(out, ""))
+    }
+
+    proc tell(what) { return self.open and self.page.link.send(what) }
+
+    # What the user does. A click counts for a moment: only then can the page want something.
+    proc event(ev) {
+        if ev[0] in ["down", "up", "key"] { self.acted := clock_ms() }
+        return self.tell(ev)
+    }
+    proc is_fresh() {
+        alloc since := clock_ms() - self.acted
+        return since >= 0 and since < FRESH
+    }
+
+    # Take what has come.
+    proc hear() {
+        if not self.open { return false }
+        self.page.link.flush()
+        for m in self.page.link.take() {
+            if not self.open { return false }
+            self.heard(m)
+        }
+        if self.open and not self.page.link.open {
+            alloc why := self.page.link.why
+            alloc words := pages.last_words(self.page)
+            self.over(why != "" ? why : words != "" ? words : "the program that shows it has ended")
+        }
+        return self.open
+    }
+
+    proc heard(m) {
+        alloc says := self.says
+        match m[0] {
+            case "rows" { if link.looks(m, "iiii") { self.take_rows(m[1], m[2], m[3], m[4]) } }
+            case "frame" { if link.looks(m, "iiix") { self.take_frame(m[1], m[2], m[3], m[4]) } }
+            case "ask" {
+                if length(m) >= 3 and link.is_a(m[1], "i") { self.tell(["answer", m[1], self.answer(m[2:])]) }
+            }
+            case "go" { if link.looks(m, "sdi") { self.goes(m[1]) } }
+            case "on" { if link.looks(m, "sd") { self.tell(["stay"]) } }        # a page that leads on by itself does not
+            case "window" { if link.looks(m, "sdb") and m[3] { self.goes(m[1]) } }
+            case "write" { if link.looks(m, "s") { self.goes(m[1]) } }
+            case "copy" { if link.looks(m, "s") and self.is_fresh() { says(["copy", m[1]]) } }
+            case "choose" { self.tell(["files", none]) }
+            case "cursor" { if link.looks(m, "s") { says(["cursor", m[1]]) } }
+            # (before it is all there it only says what it is waiting for)
+            case "status" { if link.looks(m, "s") and self.ready { says(["status", m[1][:2000]]) } }
+            case "remark" { if link.looks(m, "s") { says(["status", m[1][:2000]]) } }
+            case "worded" { if link.looks(m, "s") { says(["words", m[1]]) } }
+            case "address" { says(["leave"]) }
+            case "done" {
+                if self.ready { return none }
+                self.ready := true
+                says(["shown"])
+                says(["away", length(dict_keys(self.away))])
+            }
+            else { }
+        }
+        return none
+    }
+
+    proc goes(address) {
+        alloc says := self.says
+        self.tell(["stay"])
+        if self.is_fresh() { says(["go", address[:20_000]]) }
+        return none
+    }
+
+    # What it asks for and can have.
+    proc answer(what) {
+        if what[0] in ["cookies", "paste"] { return "" }
+        if what[0] == "file" and link.looks(what, "s") { return fonts_only(what[1]) }
+        if what[0] == "storage" { return {} }
+        if what[0] == "fetch" and link.looks(what, "sd") { return self.fetched(what[1]) }
+        return none
+    }
+
+    proc fetched(address) {
+        alloc said := {status: 0, reason: "", error: "it is not in the mail", headers: {}, body: to_bytes([]), url: address, type: "error", referrer: ""}
+        if str.starts_with(address, ADDRESS + "part/") {
+            alloc at := message.number_of(address[length(ADDRESS) + 5:])
+            if at != none and at < length(self.parts) and str.starts_with(self.parts[at].kind, "image/") {
+                return {**said, status: 200, reason: "OK", error: "", headers: {"content-type": self.parts[at].kind}, body: message.bytes(self.parts[at]), type: "basic"}
+            }
+            return said
+        }
+        alloc fresh := not has_key(self.away, address)
+        if length(dict_keys(self.away)) < 10_000 { self.away[address] := true }
+        if fresh and self.ready {
+            alloc says := self.says
+            says(["away", length(dict_keys(self.away))])
+        }
+        return said
+    }
+
+    # Rows of the picture, in the memory that both have. It draws there again once it hears
+    # that we have them.
+    proc take_rows(w, h, from, to) {
+        alloc p := self.page
+        if w < 1 or h < 1 or w > 20000 or h > 20000 or p.room == none or 4 * w * h > length(p.room) or from < 0 or to < from or to > h {
+            return self.over("a picture that is none")
+        }
+        alloc says := self.says
+        says(["rows", w, h, from, to, p.room, from * 4 * w])
+        return self.tell(["taken"])
+    }
+    # The same through the pipe, where they have no such memory.
+    proc take_frame(w, h, from, b) {
+        if w < 1 or h < 1 or w > 20000 or h > 20000 or from < 0 or length(b) % (4 * w) != 0 or from + length(b) // (4 * w) > h {
+            return self.over("a picture that is none")
+        }
+        alloc says := self.says
+        return says(["rows", w, h, from, from + length(b) // (4 * w), b, 0])
+    }
+
+    # It cannot go on.
+    proc over(why) {
+        alloc says := self.says
+        self.close()
+        says(["over", why])
+        return false
+    }
+    proc close() {
+        self.open := false
+        if self.page != none { pages.end(self.page) }
+        self.page := none
+        return none
+    }
+}
+
+# Where an address in a text ends.
+proc is_end(c) { return c <= 32 or c == 34 or c == 39 or c == 41 or c == 60 or c == 62 or c == 92 }
+
+alloc known := {}
+proc fonts_only(path) {
+    if length(known) == 0 { for each in font.file_names() { known[each] := true } }
+    return has_key(known, path) ? reads.bytes(path) : none
+}
+
+# --- the words of a mail, without a window ----------------------------------------------------
+
+# What somebody reads in this HTML, with the addresses of links, or none when it takes longer than
+# `patience` ms or there is no browser.
+proc words(html, patience) {
+    if not is_there() { return none }
+    begin(false)
+    alloc got := {text: none, over: false}
+    alloc f := Frame(800, 600, proc(m) {
+        if m[0] == "words" { got.text := m[1] }
+        if m[0] == "over" { got.over := true }
+    })
+    f.show(html, {})
+    f.tell(["words"])
+    alloc until := clock_ms() + patience
+    loop got.text == none and not got.over and clock_ms() < until {
+        if f.page.link.is_full() { f.page.link.flush() }
+        f.page.link.wait(50)
+        f.hear()
+    }
+    f.close()
+    return got.text
+}
+
+# --- in a window ------------------------------------------------------------------------------
+
+# `on_link(address)`: the user has clicked on a link. `on_away(n)`: so many pictures did not come, because
+# they are elsewhere. `on_status(text)`: where the link under the pointer leads. `on_over(why)`: it cannot be shown.
+class Sight extends core.Widget {
+    alloc role := "document"
+    alloc focusable := true
+    alloc plain_keys := true
+    alloc frame := none
+    alloc on_link := none
+    alloc on_away := none
+    alloc on_status := none
+    alloc on_over := none
+    alloc on_shown := none
+
+    proc init(name) {
+        super.init()
+        self.name := name
+        self.its := none             # the picture
+        self.wants := none           # what to show as soon as there is a size, [html, near]
+        self.words := none           # who waits for the words
+        self.shape := "arrow"
+        self.ear := none
+    }
+
+    proc wide() { return [theme.px(80), theme.px(400)] }
+    proc tall(w) { return [theme.px(40), theme.px(300)] }
+
+    # Another mail. The one before goes, and its process with it.
+    proc show_page(html, near) {
+        self.clear()
+        self.wants := [html, near]
+        return self.begin()
+    }
+    proc begin() {
+        if self.wants == none or self.win == none or self.w < 1 or self.h < 1 { return none }
+        alloc [html, near] := self.wants
+        self.wants := none
+        alloc me := self
+        begin(true)
+        alloc f := Frame(self.w, self.h, proc(m) { return me.said(m) })
+        self.frame := f
+        if f.open {
+            self.ear := f.handle()
+            self.win.hear(self.ear, proc() { return f.hear() })
+        }
+        self.asked := [self.w, self.h]
+        f.show(html, near)
+        self.win.after(200, proc() { return me.prepare() })
+        return none
+    }
+    # The process for the next mail begins while the user reads this one.
+    proc prepare() {
+        if self.win != none and self.frame != none and self.w > 0 { pages.prepare(self.w, self.h) }
+        return none
+    }
+
+    proc clear() {
+        self.wants := none
+        self.quit()
+        self.its := none
+        self.words := none
+        self.shape := "arrow"
+        return self.damage()
+    }
+    proc quit() {
+        if self.ear != none and self.win != none { self.win.deaf(self.ear) }
+        self.ear := none
+        if self.frame != none { self.frame.close() }
+        self.frame := none
+        return none
+    }
+    proc detach() {
+        self.quit()
+        return super.detach()
+    }
+
+    proc said(m) {
+        match m[0] {
+            case "rows" { self.take(m) }
+            case "words" {
+                alloc fn := self.words
+                self.words := none
+                if fn != none { fn(m[1]) }
+            }
+            case "shown" { if self.on_shown != none { self.on_shown() } }
+            case "away" { if self.on_away != none { self.on_away(m[1]) } }
+            case "status" { if self.on_status != none { self.on_status(m[1]) } }
+            case "go" { if self.on_link != none { self.on_link(m[1]) } }
+            case "copy" { if self.win != none { self.win.copy(m[1]) } }
+            case "cursor" {
+                self.shape := m[1] in ["arrow", "hand", "text", "wait", "move"] ? m[1] : "arrow"
+                if self.win != none and self.hot { self.win.pointer_again(false) }
+            }
+            case "leave" { if self.win != none and self.focused() { self.win.step_focus(self.back ? -1 : 1) } }
+            case "over" {
+                self.quit()
+                if self.on_over != none { self.on_over(m[1]) }
+            }
+        }
+        return none
+    }
+    alloc back := false
+
+    # Rows of the picture come in: into one of our own, so that nothing changes while it is drawn.
+    proc take(m) {
+        alloc [w, h, from, to, b, at] := m[1:7]
+        if self.its == none or self.its.w != w or self.its.h != h {
+            if to - from < h and self.its == none and from > 0 { return none }
+            self.its := canvas.make(w, h)
+        }
+        bytes_copy(b, at, self.its.px, from * 4 * w, (to - from) * 4 * w)
+        if self.win != none and self.shown and to > from { self.win.damage_rect(self.x, self.y + from, self.x + self.w, self.y + to) }
+        return none
+    }
+
+    # The words of the mail, for `fn`; none when it is not on show.
+    proc ask_words(fn) {
+        if self.frame == none { return fn(none) }
+        self.words := fn
+        return self.frame.tell(["words"])
+    }
+
+    proc arrange() {
+        if self.wants != none { return self.begin() }
+        if self.frame != none and self.asked != [self.w, self.h] and self.w > 0 and self.h > 0 {
+            self.asked := [self.w, self.h]
+            self.frame.tell(["size", self.w, self.h])
+        }
+        return none
+    }
+    proc restyled() {
+        if self.frame != none { self.frame.tell(["look", theme.now.scale, theme.now.name]) }
+        return super.restyled()
+    }
+
+    proc paint() {
+        canvas.fill(self.x, self.y, self.w, self.h, self.its == none ? theme.color.surface : 0xFFFFFFFF)
+        if self.its == none { return none }
+        # a page is never in the mirror
+        alloc x := canvas.mirrored() ? canvas.other_side(self.x, self.w) : self.x
+        alloc turned := canvas.mirror(false)
+        canvas.paste(self.its, x, self.y)
+        canvas.mirror(turned)
+        if self.ringed() { canvas.frame(self.x, self.y, self.w, self.h, theme.px(2), theme.color.accent) }
+        return none
+    }
+
+    # --- the mouse and the keys -----------------------------------------------------------------
+
+    proc there(x, y) { return [(self.win.mirrored ? self.w - 1 - (x - self.x) : x - self.x), y - self.y] }
+    proc event(ev) { return self.frame != none and self.frame.event(ev) }
+
+    proc press(x, y, button, clicks, held) {
+        if button != 1 and button != 2 { return false }
+        self.event(["down", *self.there(x, y), button, held])
+        return true
+    }
+    proc drag(x, y) { return self.event(["move", *self.there(x, y)]) }
+    proc moved(x, y) { return self.event(["move", *self.there(x, y)]) }
+    proc release(x, y, button) { return self.event(["up", *self.there(x, y), button, 0]) }
+    proc wheel(turn, x, y) {
+        self.event(["wheel", *self.there(x, y), turn, 0])
+        return true
+    }
+    proc slide(turn, x, y) {
+        self.event(["slide", *self.there(x, y), self.win.mirrored ? 0 - turn : turn, 0])
+        return true
+    }
+    proc sideways() { return true }
+    proc pointer(x, y) { return self.shape }
+
+    proc key(name, held) {
+        if self.frame == none { return false }
+        if name == "escape" { return false }
+        self.back := name == "tab" and (held & core.SHIFT) != 0
+        return self.event(name == "tab" ? ["tab", self.back ? -1 : 1] : ["key", name, held])
+    }
+}
