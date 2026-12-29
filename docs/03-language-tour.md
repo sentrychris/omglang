@@ -524,6 +524,9 @@ emit [length(deck), deck[-1], "king" in deck]      # [3, queen, true]
 The [decision record](adr/0080-operators-for-classes.md) says why it is this way,
 and what a class cannot change.
 
+Without a `__str__` an object is shown with its fields, `Money {cents: 1250}`,
+and a class as `<class Money>`.
+
 See [`examples/oop_shapes.omg`](../examples/oop_shapes.omg) for a full
 runnable walkthrough.
 

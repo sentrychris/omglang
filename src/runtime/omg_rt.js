@@ -645,13 +645,19 @@ function omg_to_string(v, seen) {
         return out;
     }
     if (v instanceof Map) {
+        // An object is `P {x: 1}`, and a class `<class P>`.
+        const of = v.get('__class__');
+        const name = of instanceof Map ? of.get('__name__') : undefined;
+        const named = typeof name === 'string';
+        const before = named ? name + ' ' : '';
+        if (!named && v.has('__omg_class__') && typeof v.get('__name__') === 'string') return '<class ' + v.get('__name__') + '>';
         if (seen === undefined) seen = new Set();
-        if (seen.has(v)) return '{...}';
+        if (seen.has(v)) return before + '{...}';
         seen.add(v);
         const parts = [];
-        for (const [k, val] of v) parts.push(k + ': ' + omg_to_string(val, seen));
+        for (const [k, val] of v) if (!named || k !== '__class__') parts.push(k + ': ' + omg_to_string(val, seen));
         seen.delete(v);
-        return '{' + parts.join(', ') + '}';
+        return before + '{' + parts.join(', ') + '}';
     }
     if (v instanceof OmgBytes) return '[' + v.a.subarray(0, v.n).join(', ') + ']';
     if (v instanceof OmgProc) return '<proc>';

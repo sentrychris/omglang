@@ -87,7 +87,9 @@ quote or `#`. An unknown format is a SyntaxError; a value that does not fit
 (`f"{"a":x}"`) a TypeError, and a negative width a ValueError.
 
 How values print with `emit`: strings without quotes, also inside
-lists (`[1, a, [2], {k: v}]`); none as nothing; floats with the fewest
+lists (`[1, a, [2], {k: v}]`); none as nothing; an object as its class and
+fields (`P {x: 1}`) or what its `__str__` gives, a class as `<class P>`, a proc
+as `<proc>`; floats with the fewest
 digits that read back as the same number, in plain decimal from `0.0001`
 up to `1e+17` (`2.0`, `0.1`, `0.30000000000000004`), outside of that with
 an exponent (`1e-05`, `1e+20`), and `nan`, `inf`, `-inf`.
