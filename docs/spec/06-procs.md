@@ -23,7 +23,7 @@ emit "change"(1, 2)             # TypeError
 proc f(a, a) { return a }       # SyntaxError
 ```
 
-**[procs.count]** A call gives a value for each parameter, no more and no fewer, but for those with a default value. Otherwise it is a TypeError. Where the call names what it calls, it is a SyntaxError before the program runs, also in a line that is never reached: a proc by its name, `module.name` of a file that is imported at the top level, and a built-in function.
+**[procs.count]** A call gives a value for each parameter, no more and no fewer, but for those with a default value. Otherwise it is a TypeError. Where the call names what it calls, it is a SyntaxError before the program runs, also in a line that is never reached: a proc or a class by its name, `module.name` of a file that is imported at the top level, `super.init`, and a built-in function. Of a class that is so only when its name gets no other value and `init` is its own or that of a class above that is known in the same way.
 
 ```omg
 ;;;omg

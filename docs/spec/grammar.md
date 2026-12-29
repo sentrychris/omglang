@@ -210,7 +210,7 @@ A text can fit the grammar and be no program all the same. Each of these is a Sy
 | two parameters, or two members of a class, with one name | [procs.parameters](06-procs.md), [classes.members](07-classes.md) |
 | a parameter without a default value behind one that has one | [procs.defaults](06-procs.md) |
 | a nested proc that uses what the proc around it declares further down | [names.above](03-names.md) |
-| the wrong number of values for a proc that is known | [procs.count](06-procs.md) |
+| the wrong number of values for a proc or class that is known | [procs.count](06-procs.md) |
 | `self` and `super` outside of a class | [classes.self](07-classes.md) |
 | an `except` behind one that takes every error, or for a kind without a name in front of it | [errors.except](09-errors.md) |
 | `type` in a block, a type with the name of a kind of value, a type for `_` in a pattern, two types for one name | [types.names](08-types.md) |
