@@ -777,6 +777,30 @@ click 4 Select me:24 Select me:24 none ""' \
     br_writes de "Tab End Control+. k a t z e Down Enter x" private-words --private >/dev/null
     assert_eq "... and what is chosen is remembered, but not from a private window" "signs.txt | " \
         "$(cd "$BR_W/words/omg/typing" && echo *) | $(find "$BR_W/private-words" -type f 2>/dev/null)"
+    # what can be written on (contenteditable), with tools/browser/writing.omg
+    assert_eq "543 texts are written, erased and formatted by commands as in Chromium, and undone again" \
+        "$(tr -d '\r' < tests/browser/want/js-writing.txt)" "$(br_page tests/browser/pages/js/writing.html | tr -d '\r')"
+    assert_eq "... and otherwise on purpose; places where nobody writes, documents that scripts change meanwhile, long lists" \
+        "$(tr -d '\r' < tests/browser/want/js-writing-own.txt)" "$(br_page tests/browser/pages/js/writing-own.html)"
+    assert_eq "255 texts are written with keys and the mouse as in Chromium, and scripts hear the same of it" \
+        "$(tr -d '\r' < tests/browser/want/js-writing-keys.txt)" \
+        "$(br_page --page-only --size 800x600 --keys "$(tr '\n\r' '  ' < tests/browser/pages/js/writing-keys.txt)" \
+            tests/browser/pages/js/writing-keys.html)"
+    br_places() {
+        while IFS='|' read -r br_name br_keys; do
+            br_page --page-only --size 400x200 --screenshot "$BR_W/places.png" --keys "$br_keys" "tests/browser/pages/js/writing-places.html#$br_name"
+        done < tests/browser/pages/js/writing-places.txt
+    }
+    assert_eq "... beside tables and islands, in boxes that scroll, and while scripts take away what is written on" \
+        "$(tr -d '\r' < tests/browser/want/js-writing-places.txt)" "$(br_places)"
+    br_holds() {
+        XDG_DATA_HOME="$BR_W/held-words" br_page --page-only --write-with cn --keys "$2" --size 400x200 --screenshot "$BR_W/places.png" "tests/browser/pages/js/writing-held.html$1"
+    }
+    assert_eq "... and with an input method, also when the page takes the keyboard or the text away meanwhile" \
+        "$(tr -d '\r' < tests/browser/want/js-writing-held.txt)" \
+        "$(br_holds "" "Tab n i h a o Space n i Escape w o Enter"
+           br_holds "#leaves" "down:12,14 up:12,14 n i Escape down:12,30 up:12,30 n i Space"
+           br_holds "#empties" "down:12,14 up:12,14 n i h a o Space")"
     # pages twice as large in a window twice as large
     assert_eq "scripts measure the same on a page that is enlarged" \
         "$(tr -d '\r' < tests/browser/want/js-dom.txt)
