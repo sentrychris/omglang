@@ -66,6 +66,7 @@ replaced it.
 | [60](0060-pages-of-documents.md) | Pages of PDF documents: written anew when they change, never when somebody has signed; the time comes from a service that the user names | accepted; built |
 | [61](0061-passwords-that-programs-keep.md) | Passwords that programs keep: in an encrypted file that opens with the login | accepted; built |
 | [62](0062-mails-are-read-from-the-disk.md) | Mails are read from the disk, and one process for each account talks to the server | accepted; built, tried with made-up servers, Dovecot and Postfix only |
+| [xx](00xx-databases-of-pages.md) | Databases of pages: the page has them in memory, one process writes them down | accepted; built, on Linux |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

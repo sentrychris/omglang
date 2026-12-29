@@ -34,6 +34,20 @@ What is missing, in this order:
 
 ## What came last, and how far it was checked
 
+**IndexedDB** (2026-12-29, [xx](../adr/00xx-databases-of-pages.md)). `indexed.omg`, `keys.omg` and `shelf.omg` are the page's side; `stores.omg`, `keeper.omg` and
+`tapes.omg` the one that writes.
+
+- Compared with Chromium 3,600 programs made up at random (`indexed-random.html?seed=N&count=N&long=30`), a million lines: 13 differ. Ten times Chromium says
+  "Backend aborted error" of a `getAll()` that was open when an upgrade failed, three times it finds nothing in a new index whose store is removed at once. What 900 programs had left was compared
+  again after both browsers were started anew: no difference. The pages for the order of events, for wrong calls and for values (980 lines) are the same.
+- A window, its page or the keeper killed with `kill -9` at a random moment while it wrote, 190 times, and 80 times three windows that wrote at once, one after
+  the other as far as they had not ended before (in 110 of these the files were written anew all the time): always whole transactions, and everything that was said to be complete.
+  A power cut was not tried; `strict` asks the system to write (`file_sync`).
+- 470 files that were cut off, spoiled, or had something else in them with the right checksums, and 900 more in `tests/browser/shelves.omg`:
+  a page gets what was there before, or an error.
+- Not tried: Windows and macOS (there the keeper is a process like the others, and talks over a port of the machine), workers, a real login.
+- Left out: Cache Storage (`caches`).
+
 **What moves** (2026-12-29): transitions, `@keyframes`, the Web Animations API. How it works stands in
 [the guide](../11-browser.md#what-moves).
 
@@ -155,6 +169,11 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 
 ## Traps that cost hours
 
+- What is told to scripts leaves traces when a proc has more than one way out. `run_listeners()` in `dom.omg` left `window.event` as it was in one of three: a
+  site stopped with "0 is not indexable" long after, when the collector had taken the event. Where that message comes, ask first who still names the object.
+- Chromium started by Playwright does not keep frames of other sites apart (a switch turns that off), and without a folder for its profile
+  it lets only one transaction of a database run at a time. Compare databases with `launchPersistentContext(FOLDER)`.
+- `--dump --wait MS` ends as soon as nothing is left to do. A page that waits for another window needs a timer.
 - `==` on dicts compares what is in them. Two nodes are the same when their `nid` is.
 - Values that refer to each other in a ring are never freed. A box names the one around it by number.
 - An imported module is a frozen copy: ask for what changes through a proc.

@@ -185,7 +185,7 @@ read by the built one and back).
 
 ## Web browser: `tools/browser/`
 
-About 119,000 lines: HTTP/1.1 and HTTPS with TLS 1.3 and 1.2 written in
+About 123,000 lines: HTTP/1.1 and HTTPS with TLS 1.3 and 1.2 written in
 OMG, HTML and CSS parsing, layout, TrueType fonts read from the
 system, PNG/JPEG/GIF/WebP, painting, forms, history, and a JavaScript engine
 with a DOM.
@@ -214,6 +214,7 @@ bin/omg --build tools/browser/js/run.omg jsrun
 | documents | `html.omg`, `tree.omg` (the parser), `entities.omg`, `css.omg`, `tokens.omg`, `grammar.omg`, `shorts.omg`, `selectors.omg`, `rules.omg` (what is right and how it is written), `sums.omg` (`calc()`), `moves.omg` (`transform`), `computed.omg` (`getComputedStyle`), `queries.omg` (media queries) |
 | what moves | `motion.omg` (transitions and animations: `mover()` is called for each style that is worked out, `step()` for each picture, `show()` writes the styles), `tempo.omg` (easing, times), `tweens.omg` with `swings.omg`, `poses.omg` and `syntax.omg` (between two values), `players.omg` (for scripts); `stir()` in `paint.omg` paints it alone |
 | elements for scripts | `faces.omg` (interfaces and their properties), `lists.omg` (lists that are alive), `rows.omg` (tables), `children.omg` and `attrs.omg` (changing the tree and its attributes), `inner.omg` (`innerText`), `images.omg` (what scripts hear of an `<img>`), `sketch.omg` and `matrix.omg` (`<canvas>`, `DOMMatrix`), `watch.omg` (MutationObserver), `walk.omg` (TreeWalker, NodeIterator), `customs.omg` and `internals.omg` (customElements), `flat.omg` and `shadows.omg` (shadow trees), `happen.omg` (events and their ways), `styles.omg`, `sheets.omg`, `blocks.omg` (style sheets), `frames.omg` (requestAnimationFrame, ResizeObserver, IntersectionObserver), `checks.omg` (what is wrong with a field), `blobs.omg` (Blob, File, FileReader) |
+| databases of pages (IndexedDB, ADR xx) | in the page: `indexed.omg` (for scripts), `keys.omg` (keys as texts in the right order), `shelf.omg` (rows, transactions, undoing); at the other side: `stores.omg` (who has what open, rights, limits), `keeper.omg` (the process `browser --databases` that writes for all windows; a window's end of it), `tapes.omg` (the files) |
 | forms | `forms.omg` (what they send), `picker.omg` (the dialog for files; `panel.omg` has the window that the browser's dialogs are in); sending starts at `send()` in `page.omg` |
 | the mouse, `:hover` and the like | `mouse.omg` (events for scripts), `states.omg` (what sheets ask about); `in_state()` in `page.omg` works out styles again |
 | layout | `layout.omg` (blocks, lines, floats, positions), `flex.omg`, `grid.omg` with `tracks.omg`, `tables.omg`, `align.omg` (sharing out room), `controls.omg` (how controls look), `menus.omg` (which options are chosen), `counters.omg` (numbers of lists, `content`, quotation marks), `rolls.omg` (boxes that scroll, what sticks) |
@@ -233,6 +234,8 @@ Things to know before changing it:
   the window may do needs a look at which it is. What asks for the click of a user asks for one in that page.
 - Every other page is a stranger, one of the same site too. `posts.omg` reads bytes that a
   process sent which may no longer be ours: kinds, sizes, dates, and numbers that refer to others are checked there.
+- **What waits to be told to a script must be held for the collector.** `--collect-always` lets databases tell one thing at a
+  time and collects after each, which finds what nobody holds.
 - **The browser's process never parses what a page brought along**: no HTML, no CSS, no
   pictures, no fonts. It passes bytes on.
 - The JavaScript heap is a list of records indexed by Int handles, with

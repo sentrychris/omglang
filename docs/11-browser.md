@@ -248,6 +248,8 @@ When it is started again, the browser still has
   about 50 MiB for all names of one owner, and 500 MiB in all. What
   nobody has come back to for 400 days goes, and where there is too much
   what was not used for longest;
+- the databases of sites (IndexedDB), up to 50 MiB for each origin, 100 MiB for all
+  names of one owner, and 500 MiB in all. They go in the same way; one that is open stays;
 - where you have been in the last 90 days, 5,000 pages at most, and 1,000
   of one owner. Of the addresses that a page goes to by itself only the
   last is there. Ctrl+H shows it. A single page can be forgotten there, and so can everything.
@@ -270,6 +272,11 @@ megabytes again and again: they are written at 100 KB a second), and a power cut
 not yet written to the disk, on Linux up to half a minute. What was there
 before is not harmed by either.
 How that works is at the top of `tools/lib/keep.omg`.
+
+Databases are written at once, each transaction as a whole. When a page is told that one
+is complete the system has it, so a crash of the browser costs nothing of it, and a power cut
+the last seconds (nothing where the page asks for `durability: "strict"`). Several windows can use the same one
+at the same time. [ADR xx](adr/00xx-databases-of-pages.md) says how.
 
 `--private` and Ctrl+Shift+N start a browser that has none of it and leaves
 nothing but the files that you save.
@@ -438,6 +445,10 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `watch.omg` | 330 | `MutationObserver`: who hears of which change. |
 | `walk.omg` | 370 | `TreeWalker` and `NodeIterator`. |
 | `frames.omg` | 630 | What happens once for each picture that is drawn: `requestAnimationFrame()`, `ResizeObserver`, `IntersectionObserver`. |
+| `indexed.omg` | 1,800 | IndexedDB for scripts: databases, transactions and their turns, stores, indexes, cursors, requests and their events; `navigator.storage`. |
+| `keys.omg` | 320 | Its keys, as texts that stand in the right order; where a key is in a value. |
+| `shelf.omg` | 540 | A database in memory: sorted rows, transactions that can be undone, and what one has changed. |
+| `stores.omg`, `keeper.omg`, `tapes.omg` | 1,140 | The other side: who has which database open and may write, how much there may be; the process that all windows share for it; the files. |
 | `posts.omg` | 760 | Values that a page sends, and copies of them: `structuredClone()`, `MessageChannel`, `BroadcastChannel`, `postMessage()`; the same as bytes for another page. |
 | `framed.omg` | 300 | `<iframe>` and `<frame>` in the page around them: what they load, how large they are, when they are told `load`. |
 | `others.omg` | 180 | The window of another page as a script sees it: `parent`, `top`, `frames[0]`, `contentWindow`. |
@@ -1343,7 +1354,7 @@ made, and what is different from Chromium.
 
 `dom.omg` is the document as scripts know it: `document`, `window`,
 elements with their properties and methods, events, timers, `fetch`
-and `XMLHttpRequest`, `localStorage`, `history`, `location`,
+and `XMLHttpRequest`, `localStorage`, `indexedDB`, `history`, `location`,
 `getComputedStyle` (whose answers `computed.omg` writes) and the sizes
 of boxes. The elements are the same
 tree the parser made and the layout reads; a script holds an element
@@ -1455,6 +1466,13 @@ put together from its parts. A sheet from another site cannot be read
 unless that site allows it. `el.style` shows only properties that this
 browser knows, so a script that looks for `"columnCount" in el.style`
 learns the truth.
+
+**Databases** (IndexedDB). A page has a database that it opened in its own memory, and answers its scripts
+from there. A request is carried out when it is asked, if its transaction has its turn, and the script hears of it later, in the order
+in which it asked: transactions that wait for each other, those that end because nobody wants anything more of them, and those that fail,
+do as they do in Chromium. What a transaction has changed goes to a process of
+its own that writes for all windows ([ADR xx](adr/00xx-databases-of-pages.md)). A frame of another site has databases apart, one that
+is shut in (`sandbox`) has none, and what private windows and pages from files keep is gone when they close.
 
 What a page sends (`posts.omg`) is copied at that moment, with
 everything in it, so nobody sees later changes: this is what
@@ -1698,6 +1716,18 @@ with `--screenshot`, before and after (29 December 2026):
 
 Scrolling in a window shows 60 pictures a second with either.
 
+IndexedDB on the disk, records of five fields, beside Chromium on the same machine:
+
+| | This browser | Chromium |
+| - | ----------- | -------- |
+| 10,000 puts in one transaction | 0.46 s | 0.54 s |
+| 1,000 transactions of one put | 0.32 s | 0.32 s |
+| The same with `durability: "strict"` | 0.83 s | 0.59 s |
+| A cursor over 10,000 records | 0.17 s | 0.12 s |
+| 10,000 gets | 0.56 s | 0.23 s |
+| `getAll()` of 48,000 records, 48 MB | 0.09 s | 0.54 s |
+| Opening that database | 0.63 s | 0.02 s |
+
 ## How it is tested
 
 `tests/browser.sh` (run by `tests/run.sh browser`) builds
@@ -1936,7 +1966,7 @@ Chromium's answer beside them.
   Setting `arguments[0]` does not change the parameter. Many programs that
   the standard calls wrong are run all the same.
 - **For scripts in a page**: on a `<canvas>` no WebGL and no filters; no WebSocket, workers, service
-  workers or IndexedDB. `crypto.subtle` has no Ed25519 and no X25519, and
+  workers or Cache Storage (`caches`). `crypto.subtle` has no Ed25519 and no X25519, and
   no AES keys of 192 bits (as Chromium). There is one registry of elements that
   scripts define, not one for a part of the page; `formStateRestoreCallback` is never called, and the
   properties that name other elements for a screen reader
@@ -1944,7 +1974,9 @@ Chromium's answer beside them.
   no documents of XML: `DOMParser` reads them as HTML. There is no
   `rejectionhandled` event. Requests are carried out one at a
   time while the page waits. There are no `storage` events: a page finds
-  what another window has put into `localStorage`, but is not told. Windows cannot
+  what another window has put into `localStorage`, but is not told. In IndexedDB `-0` comes back
+  as `0`, a request that was open when an upgrade failed always ends with `AbortError`, and
+  `navigator.storage` has no files (`getDirectory()`) and never promises to keep something (`persist()` says no). Windows cannot
   reach each other (`opener`).
 - **In frames**: a script cannot reach into the document of a frame, not even of its own site or an empty one
   (`contentDocument` is `null`, `frameElement` too); sites that write into an empty frame go without. "Back" does not undo what was
