@@ -44,6 +44,7 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/cli`](cli.md) | What a program is told on the command line. |
 | [`std/term`](term.md) | Colours, tables and questions in a terminal. |
 | [`std/process`](process.md) | Run other programs, feed them, and keep what they say. |
+| [`std/errors`](errors.md) | Taking an error apart. |
 | [`std/test`](test.md) | Checks for your own programs. |
 
 ## Dates
