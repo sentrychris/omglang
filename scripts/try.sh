@@ -29,6 +29,7 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+me=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 cd "$(git rev-parse --show-toplevel)" || exit 2
 command -v gh > /dev/null || { echo "gh is not installed"; exit 2; }
 repo="${GITHUB_REPOSITORY:-$(git remote get-url origin | sed -E 's#\.git$##; s#^.*[:/]([^/]+/[^/]+)$#\1#')}"
@@ -59,8 +60,20 @@ if [ -z "$branch" ]; then
     [ "$there" = "$(git rev-parse HEAD)" ] || { echo "GitHub does not have your last commit: git push origin $branch"; exit 2; }
 fi
 [ ${#suites[@]} -gt 0 ] || suites=(language)
+# Which machines of Linux and Windows are needed is worked out here. Then they start at once, where they would
+# wait for another machine to say so, and when GitHub is busy each machine is a wait of its own.
+here="" commit=$(gh api "repos/$repo/commits/$branch" --jq .sha) || exit 1
+for system in $on; do
+    case "$system" in linux | windows | windows-arm) here="$here $system" ;; esac
+done
+if [ -n "$here" ] && tests/run.sh --list --part 1/1 repl > /dev/null 2>&1; then
+    here=$(GITHUB_RUN_NUMBER=$RANDOM OMG_TRY_REPO="$PWD" "$BASH" "$(dirname "$me")/ci-try.sh" "$here" "${suites[*]}") || exit 2
+else
+    here="[]"
+fi
 run=$(gh api -X POST "repos/$repo/actions/workflows/try.yml/dispatches" -f "ref=${OMG_TRY_REF:-main}" -F return_run_details=true \
-    -f "inputs[branch]=$branch" -f "inputs[systems]=$on" -f "inputs[suites]=${suites[*]}" --jq .workflow_run_id) || exit 1
+    -f "inputs[branch]=$branch" -f "inputs[systems]=$on" -f "inputs[suites]=${suites[*]}" \
+    -f "inputs[here]=$here" -f "inputs[commit]=$commit" --jq .workflow_run_id) || exit 1
 echo "$run" > "$last"
 echo "asked for ${suites[*]} on $on: https://github.com/$repo/actions/runs/$run"
 echo "in a quarter of an hour: scripts/try.sh --read"

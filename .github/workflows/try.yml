@@ -15,6 +15,12 @@ on:
       suites:
         description: Suites of tests/run.sh, or language, programs, everything
         default: language
+      here:
+        description: Leave this and the next as they are. scripts/try.sh fills in what it has worked out itself
+        default: "[]"
+      commit:
+        description: The commit for it
+        default: ""
 
 run-name: "Try ${{ inputs.branch }} on ${{ inputs.systems }}: ${{ inputs.suites }}"
 
@@ -31,10 +37,75 @@ defaults:
     shell: bash
 
 jobs:
-  # What to run, and bin/ from the source of the branch for all systems. Both in one job: when all
-  # machines are busy each job waits for its own.
+  # Linux and Windows make their omg from the source of the branch with the one that is checked in.
+  # When all machines are busy each job waits for its own, so this one waits for no other.
+  here:
+    name: ${{ matrix.os }}, ${{ matrix.what }} ${{ matrix.part }}
+    if: inputs.here != '[]'
+    # Not what the list says: some of GitHub's machines cost money.
+    runs-on: ${{ matrix.os == 'windows-latest' && 'windows-latest' || matrix.os == 'windows-11-arm' && 'windows-11-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    concurrency:
+      group: try-${{ matrix.os }}-${{ matrix.line }}
+      queue: max
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.here) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      # Twice: the first is made by an omg that does not know what the branch changes in it.
+      - run: scripts/build.sh && scripts/build.sh
+
+      - &version
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then bin/omg.exe --version; else bin/omg --version; fi
+
+      - &tools
+        name: gdb and qemu for ARM, for the checks that use them
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq --no-install-recommends gdb gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user gdb-multiarch || true
+
+      - &tests
+        name: Tests
+        env:
+          SUITES: ${{ matrix.suites }}
+        run: |
+          set -o pipefail
+          names=()
+          for suite in $SUITES; do
+            if [ -f "tests/$suite.sh" ]; then names+=("$suite"); else echo "no suite $suite in this commit"; fi
+          done
+          if [ ${#names[@]} = 0 ]; then echo "nothing to do"; exit 1; fi
+          OMG_TEST_TIMES="$RUNNER_TEMP/times" OMG_TEST_LOGS="$RUNNER_TEMP/logs" tests/run.sh "${names[@]}" 2>&1 | tee "$RUNNER_TEMP/tests.log"
+
+      # The end of the log, for scripts/try.sh and for whoever looks at the page.
+      - &failed
+        name: What failed
+        if: failure()
+        run: |
+          [ -f "$RUNNER_TEMP/tests.log" ] || exit 0
+          { echo '```'; sed -n '/tests failed/,$p' "$RUNNER_TEMP/tests.log" | head -n 100; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - &logs
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: logs-${{ matrix.os }}-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/tests.log
+            ${{ runner.temp }}/logs
+          retention-days: 7
+
+  # For the others: what to run, and bin/ from the source of the branch. Both in one job, for the
+  # same reason.
   pick:
     name: What to run, and omg for it
+    if: inputs.here == '[]' || contains(inputs.systems, 'mac') || contains(format(' {0} ', inputs.systems), ' arm ')
     runs-on: ubuntu-latest
     outputs:
       list: ${{ steps.pick.outputs.list }}
@@ -49,9 +120,17 @@ jobs:
           BRANCH: ${{ inputs.branch }}
           SYSTEMS: ${{ inputs.systems }}
           SUITES: ${{ inputs.suites }}
+          HERE: ${{ inputs.here }}
         run: |
           [[ "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "no such branch"; exit 1; }
           commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$BRANCH" --jq .sha)
+          if [ "$HERE" != "[]" ]; then
+            others=""
+            for system in $SYSTEMS; do
+              case "$system" in linux | windows | windows-arm) ;; *) others="$others $system" ;; esac
+            done
+            SYSTEMS=$others
+          fi
           list=$(scripts/ci-try.sh "$SYSTEMS" "$SUITES")
           echo "$commit: $list" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$list" != "[]" ]
@@ -130,38 +209,8 @@ jobs:
             echo "$PWD/scripts/cc-cache" >> "$GITHUB_PATH"
           fi
 
-      - run: |
-          if [ "$RUNNER_OS" = Windows ]; then bin/omg.exe --version; else bin/omg --version; fi
-
-      - name: gdb and qemu for ARM, for the checks that use them
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq || true
-          sudo apt-get install -y -qq --no-install-recommends gdb gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user gdb-multiarch || true
-
-      - name: Tests
-        env:
-          SUITES: ${{ matrix.suites }}
-        run: |
-          set -o pipefail
-          names=()
-          for suite in $SUITES; do
-            if [ -f "tests/$suite.sh" ]; then names+=("$suite"); else echo "no suite $suite in this commit"; fi
-          done
-          if [ ${#names[@]} = 0 ]; then echo "nothing to do"; exit 1; fi
-          OMG_TEST_TIMES="$RUNNER_TEMP/times" OMG_TEST_LOGS="$RUNNER_TEMP/logs" tests/run.sh "${names[@]}" 2>&1 | tee "$RUNNER_TEMP/tests.log"
-
-      # The end of the log, for scripts/try.sh and for whoever looks at the page.
-      - name: What failed
-        if: failure()
-        run: |
-          [ -f "$RUNNER_TEMP/tests.log" ] || exit 0
-          { echo '```'; sed -n '/tests failed/,$p' "$RUNNER_TEMP/tests.log" | head -n 100; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: logs-${{ matrix.os }}-${{ strategy.job-index }}
-          path: |
-            ${{ runner.temp }}/tests.log
-            ${{ runner.temp }}/logs
-          retention-days: 7
+      - *version
+      - *tools
+      - *tests
+      - *failed
+      - *logs
