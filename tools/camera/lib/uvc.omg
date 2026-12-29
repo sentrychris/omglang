@@ -1,0 +1,282 @@
+;;;omg
+# tools/camera/lib/uvc.omg: what a webcam says about itself, and what one says to it
+#
+#     for c in uvc.cameras(said, configuration) { emit c.sizes }
+#
+# `said` are the descriptors as the device has sent them. Nearly all webcams follow the same
+# standard, USB Video Class (UVC) 1.0 to 1.5, so none needs a driver of its own. Nothing here
+# talks to a device: that is camera.omg.
+#
+# A camera has two interfaces or more: one with what can be set (brightness, exposure ...), and
+# for each stream of pictures one with the formats and sizes, and with several settings, which
+# differ in how much of the bus they take. Descriptors come from the other side, so nothing in
+# them is taken for granted.
+
+import "std/bytes" as bytes
+import "std/list" as lists
+
+alloc VIDEO := 14
+alloc CONTROL := 1                      # subclasses
+alloc STREAMING := 2
+
+# Requests.
+alloc SET := 0x01
+alloc GET := 0x81
+alloc LEAST := 0x82
+alloc MOST := 0x83
+alloc STEP := 0x84
+alloc ABOUT := 0x86
+alloc USUAL := 0x87
+
+alloc PROBE := 1                        # what a stream is asked for, and
+alloc COMMIT := 2                       # what it is to do
+
+# The formats that we can read, by the first four letters of their name. The names go on with
+# the same twelve bytes for all of these.
+alloc FORMATS := {YUY2: "yuy2", UYVY: "uyvy", NV12: "nv12", I420: "i420", YV12: "yv12", Y800: "grey"}
+alloc BITS := {yuy2: 16, uyvy: 16, nv12: 12, i420: 12, yv12: 12, grey: 8}
+alloc NAME_ENDS := [0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]
+
+# What can be set: a name, the unit that has it, its number there, how many bytes it has,
+# whether it can be below 0, and the bit that says that this camera has it.
+alloc PICTURE := "picture"
+alloc LENS := "lens"
+alloc KNOBS := [
+    ["brightness", PICTURE, 2, 2, true, 0],
+    ["contrast", PICTURE, 3, 2, false, 1],
+    ["saturation", PICTURE, 7, 2, false, 3],
+    ["hue", PICTURE, 6, 2, true, 2],
+    ["sharpness", PICTURE, 8, 2, false, 4],
+    ["gamma", PICTURE, 9, 2, false, 5],
+    ["gain", PICTURE, 4, 2, false, 9],
+    ["backlight", PICTURE, 1, 2, false, 8],
+    ["mains", PICTURE, 5, 1, false, 10],
+    ["white-auto", PICTURE, 11, 1, false, 12],
+    ["white", PICTURE, 10, 2, false, 6],
+    ["exposure-auto", LENS, 2, 1, false, 1],
+    ["exposure", LENS, 4, 4, false, 3],
+    ["focus-auto", LENS, 8, 1, false, 17],
+    ["focus", LENS, 6, 2, false, 5],
+    ["zoom", LENS, 11, 2, false, 9],
+]
+
+# All cameras of a device: [{control, version, units, streams}, ...]. A stream is {interface,
+# address, bulk, sizes, settings}, a size {kind, format, frame, width, height, times, most} with
+# the `times` between two pictures in units of 100 ns, and a setting {number, bytes, packet,
+# every}: so many bytes in an interval, and `every` is how often that is, in microseconds.
+proc cameras(said, configuration) {
+    alloc out := []
+    alloc camera := none
+    alloc stream := none
+    alloc format := none
+    alloc cls := 0
+    alloc setting := none
+    alloc inside := false
+    for [kind, at, size] in pieces(said) {
+        if kind == 2 {
+            inside := size >= 9 and (configuration == 0 or said[at + 5] == configuration)
+            camera := none
+            stream := none
+            setting := none
+            cls := 0
+        }
+        if not inside { continue }
+        if kind == 4 and size >= 9 {
+            cls := said[at + 5] == VIDEO ? said[at + 6] : 0
+            alloc number := said[at + 2]
+            setting := none
+            if cls == CONTROL and said[at + 3] == 0 {
+                camera := {control: number, version: 0x100, units: [], streams: []}
+                append(out, camera)
+                stream := none
+            } elif cls == STREAMING and camera != none {
+                if stream == none or stream.interface != number {
+                    stream := {interface: number, address: 0, bulk: none, sizes: [], settings: []}
+                    append(camera.streams, stream)
+                    format := none
+                }
+                setting := {number: said[at + 3], bytes: 0, packet: 0, every: 125}
+            }
+        } elif kind == 0x24 and size >= 3 and cls == CONTROL and camera != none {
+            _unit(camera, said, at, size)
+        } elif kind == 0x24 and size >= 3 and cls == STREAMING and stream != none {
+            alloc what := said[at + 2]
+            if what == 1 and size >= 7 { stream.address := said[at + 6] }
+            if what in [4, 6, 0x10] { format := _format(said, at, size) }
+            if what in [5, 7] and format != none and format.frames == what { _frame(stream, format, said, at, size) }
+        } elif kind == 5 and size >= 7 and cls == STREAMING and setting != none {
+            _endpoint(stream, setting, said, at)
+        } elif kind == 0x30 and size >= 6 and cls == STREAMING and setting != none and setting.bytes > 0 {
+            # USB 3 says behind an endpoint how many packets there are in an interval.
+            setting.bytes := setting.packet * (said[at + 2] % 16 + 1)
+        }
+    }
+    for c in out { c.streams := [s for s in c.streams if s.address >= 128 and length(s.sizes) > 0 and (s.bulk != none or length(s.settings) > 0)] }
+    return [c for c in out if length(c.streams) > 0]
+}
+
+# [kind, where, how long] of each descriptor, as far as they make sense.
+proc pieces(said) {
+    alloc out := []
+    alloc at := 0
+    loop at + 2 <= length(said) and said[at] >= 2 and at + said[at] <= length(said) {
+        append(out, [said[at + 1], at, said[at]])
+        at += said[at]
+    }
+    return out
+}
+
+# What the interface for settings says: which units there are, and what can be set there.
+proc _unit(camera, said, at, size) {
+    alloc what := said[at + 2]
+    if what == 1 and size >= 5 { camera.version := bytes.read_u16_le(said, at + 3) }
+    alloc from := what == 5 ? 7 : 14
+    if what == 2 and (size < 15 or bytes.read_u16_le(said, at + 4) != 0x201) { return none }    # no camera at that end
+    if not (what in [2, 5]) or size <= from { return none }
+    alloc can := 0
+    for i in 0..said[at + from] { if from + 1 + i < size and i < 4 { can := can | (said[at + from + 1 + i] << (8 * i)) } }
+    append(camera.units, {number: said[at + 3], kind: what == 5 ? PICTURE : LENS, can: can})
+    return none
+}
+
+# {kind, number, frames}, where `frames` is the kind of descriptor for its sizes, or none when
+# we cannot read it.
+proc _format(said, at, size) {
+    alloc what := said[at + 2]
+    if what == 6 and size >= 5 { return {kind: "jpeg", number: said[at + 3], frames: 7} }
+    if what != 4 or size < 22 or said[at + 9:at + 21] != to_bytes(NAME_ENDS) { return none }
+    alloc name := list_join([chr(c >= 32 and c < 127 ? c : 63) for c in said[at + 5:at + 9]], "")
+    return has_key(FORMATS, name) ? {kind: FORMATS[name], number: said[at + 3], frames: 5} : none
+}
+
+proc _frame(stream, format, said, at, size) {
+    if size < 26 { return none }
+    alloc [w, h] := [bytes.read_u16_le(said, at + 5), bytes.read_u16_le(said, at + 7)]
+    alloc many := said[at + 25]
+    alloc times := []
+    if many == 0 and size >= 38 {
+        # Any time from the least to the most. The usual ones are enough.
+        alloc [least, most] := [bytes.read_u32_le(said, at + 26), bytes.read_u32_le(said, at + 30)]
+        times := [t for t in [166666, 333333, 400000, 666666, 1000000, 2000000] if t >= least and t <= most]
+        if length(times) == 0 { times := [least] }
+    } else {
+        for i in 0..many { if 30 + 4 * i <= size { append(times, bytes.read_u32_le(said, at + 26 + 4 * i)) } }
+    }
+    times := [t for t in times if t > 0]
+    if w < 16 or h < 16 or w > 8192 or h > 8192 or w * h > 40_000_000 or length(times) == 0 { return none }
+    # Two pixels, or four, have their colour together.
+    if not (format.kind in ["jpeg", "grey"]) and (w % 2 == 1 or h % 2 == 1) { return none }
+    alloc most := format.kind == "jpeg" ? bytes.read_u32_le(said, at + 17) : length_of(format.kind, w, h)
+    if format.kind == "jpeg" and (most < 4096 or most > 1 << 26) { most := w * h * 2 + 4096 }
+    append(stream.sizes, {kind: format.kind, format: format.number, frame: said[at + 3], width: w, height: h, times: lists.sort(times), most: most})
+    return none
+}
+proc length_of(kind, w, h) { return w * h * BITS[kind] // 8 }
+
+proc _endpoint(stream, setting, said, at) {
+    alloc address := said[at + 2]
+    alloc kind := said[at + 3] & 3
+    alloc size := bytes.read_u16_le(said, at + 4)
+    if address < 128 or (stream.address != 0 and address != stream.address) { return none }
+    if kind == 2 and setting.number == 0 and size & 0x7FF > 0 {
+        stream.bulk := size & 0x7FF
+    } elif kind == 1 and setting.bytes == 0 {
+        setting.packet := size & 0x7FF
+        setting.bytes := setting.packet * (((size >> 11) & 3) + 1)
+        setting.every := 125 << ((said[at + 6] < 1 ? 1 : said[at + 6] > 16 ? 16 : said[at + 6]) - 1)
+        if setting.bytes > 0 { append(stream.settings, setting) }
+    }
+    return none
+}
+
+# === What to Ask For ==========================================================================
+
+proc rate_of(time) { return 10_000_000 / time }
+
+# The sizes that a stream has, the largest first, each once: {width, height, rate}.
+proc choices(stream) {
+    alloc out := []
+    for s in stream.sizes {
+        alloc rate := rate_of(s.times[0])
+        alloc old := [o for o in out if o.width == s.width and o.height == s.height]
+        if length(old) == 0 { append(out, {width: s.width, height: s.height, rate: rate}) } elif old[0].rate < rate { old[0].rate := rate }
+    }
+    return lists.sort_by(out, proc(a, b) { return b.width * b.height - a.width * a.height })
+}
+
+# How to have pictures of about this size, `rate` or more of them in a second: [size, time].
+# Of several formats the one that is not compressed is taken if it is fast enough, because it
+# looks better and costs less to read. Only what takes less than `room` of the bus counts, if
+# that is not none (see load()); none when there is nothing.
+proc best(stream, width, height, rate, room) {
+    alloc out := none
+    alloc least := 0.0
+    for s in stream.sizes {
+        # How far away the size is counts most, then how slow it is, and then the format.
+        alloc fits := [t for t in s.times if room == none or load(s, t) < room]
+        if length(fits) == 0 { continue }
+        alloc time := fits[0]
+        for t in fits { if rate_of(t) >= rate - 0.5 { time := t } }
+        alloc bad := (abs(s.width - width) + abs(s.height - height)) * 100.0
+        alloc short := rate - rate_of(time)
+        if short > 0.5 { bad += (short > 15.0 ? 60.0 : 10.0) + short }
+        if s.kind == "jpeg" { bad += 5.0 }
+        if out == none or bad < least {
+            out := [s, time]
+            least := bad
+        }
+    }
+    return out
+}
+
+# About how many bytes a second its pictures are. JPEGs have a fifth or less.
+proc load(size, time) { return length_of(size.kind == "jpeg" ? "yuy2" : size.kind, size.width, size.height) / (size.kind == "jpeg" ? 5.0 : 1.0) * rate_of(time) }
+
+# How long the record is that says what a stream is to do.
+proc wish_length(version) { return version >= 0x150 ? 48 : version >= 0x110 ? 34 : 26 }
+
+proc wish(version, size, time) {
+    alloc b := bytes_repeat(0, wish_length(version))
+    b[0] := 1                               # the time between two pictures is what matters
+    b[2] := size.format
+    b[3] := size.frame
+    bytes.write_u32_le(b, 4, time)
+    return b
+}
+
+# The answer: {format, frame, time, most, payload}, or none.
+proc granted(b, size) {
+    if length(b) < 26 { return none }
+    alloc payload := bytes.read_u32_le(b, 22)
+    # Some fill the upper half with ones.
+    if payload >> 16 == 0xFFFF { payload := payload & 0xFFFF }
+    alloc most := bytes.read_u32_le(b, 18)
+    # There is no doubt how long a picture is that is not compressed, whatever the camera says.
+    if size.kind != "jpeg" or most < 4096 or most > 1 << 26 { most := size.most }
+    return {format: b[2], frame: b[3], time: bytes.read_u32_le(b, 4), most: most < size.most ? size.most : most, payload: payload}
+}
+
+# The settings of the interface that are enough for so many bytes in an interval, the one that
+# takes least of the bus first. When none is, the largest.
+proc settings_for(stream, payload) {
+    alloc all := lists.sort_by(stream.settings, proc(a, b) { return a.bytes * (1000000 // a.every) - b.bytes * (1000000 // b.every) })
+    alloc fine := [s for s in all if s.bytes >= payload]
+    return length(fine) > 0 ? fine : all[-1:]
+}
+
+# How to listen at an endpoint, for link.film. About 60 ms are always on their way, so that
+# nothing is lost when the computer has something else to do for a moment.
+proc listening(setting, most, same) {
+    # The kernel needs a record for each page, and has 254 for one transfer.
+    alloc packets := 8000 // setting.every
+    alloc room := 240 // ((setting.bytes + 4095) // 4096 + 1)
+    packets := packets > room ? room : packets
+    packets := packets > 128 ? 128 : packets < 1 ? 1 : packets
+    alloc transfers := (60000 + packets * setting.every - 1) // (packets * setting.every)
+    return {packets: packets, size: setting.bytes, packet: setting.packet, transfers: transfers < 4 ? 4 : transfers > 32 ? 32 : transfers, most: most, same: same}
+}
+proc listening_bulk(stream, payload, most, same) {
+    alloc size := payload < 64 ? 16384 : payload > 1 << 22 ? 1 << 22 : payload
+    alloc transfers := (1 << 22) // size
+    return {packets: 0, size: size, packet: stream.bulk, transfers: transfers < 2 ? 2 : transfers > 16 ? 16 : transfers, most: most, same: same}
+}
