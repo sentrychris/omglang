@@ -37,6 +37,11 @@ conf_run() {
         vm)
             "$OMG_NATIVE" --vm "$f" >"$CONF_DIR/out" 2>"$CONF_DIR/err"
             CONF_RC=$? ;;
+        covered)
+            # What `omg --cover` starts.
+            "$OMG_NATIVE" --covered "$CONF_DIR/ran" --std "$f" >"$CONF_DIR/out" 2>"$CONF_DIR/err"
+            CONF_RC=$?
+            [ -s "$CONF_DIR/ran.ran" ] || CONF_RC=9 ;;
         aot)
             # A build failure leaves its log where the caller looks.
             rm -f "$CONF_DIR/prog"
@@ -87,6 +92,9 @@ corpus vm "interpreter"
 
 section "Conformance: AOT"
 corpus aot "AOT"
+
+section "Conformance: watched by omg --cover"
+corpus covered "watched"
 
 # The C back end is the route to every system the x86-64 one does not
 # cover, and a second opinion on it where it does.

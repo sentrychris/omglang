@@ -92,6 +92,7 @@ replaced it.
 | [97](0097-patterns-as-everywhere-else.md) | Patterns mean what they mean everywhere else, and take a text apart | accepted; built, tested |
 | [98](0098-the-name-of-a-builtin-is-a-value.md) | The name of a builtin is a value, as that of a proc is | accepted; built |
 | [99](0099-tests-are-procs.md) | Tests are procs whose names begin with `test_` | accepted; built, tested |
+| [100](0100-which-statements-ran.md) | `omg --cover` counts statements, in the program itself | accepted; built, tested |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.
