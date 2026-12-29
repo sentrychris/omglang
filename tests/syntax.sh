@@ -176,6 +176,7 @@ bad_program "continue out of a defer"     'for i in 0..2 { defer { continue }\ne
 bad_program "return out of a finally"     'proc f() { try { emit 1 } finally { return 1 } }\n' "'return' cannot lead out of a 'finally'"
 bad_program "break out of a finally"      'loop true { try { emit 1 } finally { if true { break } } }\n' "'break' cannot lead out of a 'finally'"
 bad_program "continue out of a finally"   'for i in 0..2 { try { emit 1 } finally { continue } }\n' "'continue' cannot lead out of a 'finally'"
+bad_program "return behind an f-string in a finally" 'proc f() { try { emit 1 } finally { emit f"{1}"\nreturn 1 } }\n' "'return' cannot lead out of a 'finally'"
 bad_program "return out of a loop in a finally" 'proc f() { try { emit 1 } finally { for i in 0..2 { return i } } }\n' "'return' cannot lead out of a 'finally'"
 bad_program "a deferred alloc"            'defer alloc x := 1\nemit 2\n'     "'alloc' cannot be deferred"
 bad_program "a deferred return"           'proc f() { defer return 1\nemit 2 }\n' "'return' cannot be deferred"
