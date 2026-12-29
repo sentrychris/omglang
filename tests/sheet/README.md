@@ -1,7 +1,7 @@
 # Tests of the spreadsheet
 
 `tests/sheet.sh` builds and runs four programs at once, which test [`tools/sheet/`](../../tools/sheet/README.md) and
-[`tools/apps/sheets/`](../../tools/apps/sheets/README.md) without a window and without other programs. Then it runs
+[`tools/apps/sheets/`](../../tools/apps/sheets/README.md) without a window and without other programs. The formulas run on the VM and as JavaScript, too. Then it runs
 `omg-sheets` as a command, from one kind of file to another, and opens its window where there is a display.
 
 | | |
