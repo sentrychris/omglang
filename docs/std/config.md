@@ -73,6 +73,7 @@ One setting of a shape, when its usual value does not say enough. The kinds are:
 | `"duration"` | a text such as `"250ms"`, `"30s"`, `"1h 30m"`, `"7d"` | the same | Int, in milliseconds |
 | `"size"` | a number of bytes, or a text such as `"64 KiB"`, `"10 MB"` | the same | Int, in bytes |
 | `"list"` | a list | with commas: `a, b, c` | List |
+| `"table"` | a table whose names nobody knows before, such as a key for each customer | not there | Dict |
 
 and the options:
 
@@ -81,7 +82,7 @@ and the options:
 | `usual` | the value if nobody gives one. Without this option there has to be one. `none` is allowed |
 | `least`, `most` | limits for numbers, durations and sizes (these as texts, too), and for the length of texts and lists |
 | `among` | a list of the values that it can have |
-| `of` | for a list: the kind of its elements, or a shape for a list of tables |
+| `of` | for a list or a table: the kind of what is in it, `"text"` if left out, or a shape when these are tables |
 | `secret` | `true`: the value is in no error, and `config.show` hides it |
 | `about` | what it is for, shown by `config.describe` |
 
@@ -108,7 +109,7 @@ The settings of a program, as a dict that looks like the shape. Later ones in th
 | `variables` | a dict that is asked in place of the environment, for tests |
 | `over` | a dict with settings that win over all others, such as those of the command line. What is `none` in it was not given |
 
-A `{}` in the shape takes whatever a file has there. What is wrong is a ConfigError with a line for each
+A `{}` in the shape takes whatever a file has there, and `value("table")` says more about it. What is wrong is a ConfigError with a line for each
 setting; a file that cannot be read is a FileError.
 
 ```omg
