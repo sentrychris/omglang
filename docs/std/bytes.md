@@ -78,28 +78,33 @@ bytes.from_hex("0")                        # ValueError
 ## base64_encode
 
 ```omg
-bytes.base64_encode(b: List | String): String
+bytes.base64_encode(b: List | String, url: Bool := false): String
 ```
 
 Bytes in Base64 (RFC 4648), with `=` at the end where it is needed: letters and digits that
-pass where only text may, four for three bytes.
+pass where only text may, four for three bytes. With `true` as `url` it is the kind for
+addresses, names of files and tokens (JWT, PKCE): `-` and `_` in place of `+` and `/`, and no
+`=` at the end.
 
 ```omg
 bytes.base64_encode([255, 0])              # "/wA="
+bytes.base64_encode([255, 0], true)        # "_wA"
 ```
 
 ## base64_decode
 
 ```omg
-bytes.base64_decode(s: String): List
+bytes.base64_decode(s: String, url: Bool := false): List
 ```
 
 The bytes that a text in Base64 stands for. Blanks and line ends in it do not count; a
-letter that does not belong there, or an end that is missing, is a `ValueError`.
+letter that does not belong there, or an end that is missing, is a `ValueError`. With `true` as
+`url` it is the kind for addresses, in which there are no blanks, and `=` at the end may be missing.
 
 ```omg
 bytes_to_string(bytes.base64_decode("QWRh")) # "Ada"
 bytes.base64_decode("QWR")                 # ValueError
+bytes.base64_decode("_wA", true)           # to_bytes([255, 0])
 ```
 
 ## read_u16_le
