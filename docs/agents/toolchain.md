@@ -240,7 +240,7 @@ lines that run, against the lines that were never read here.
 Defined three times, in `src/compiler.omg` (writer), `src/vm.omg`
 (numeric dispatch) and `src/bytecode.omg` (string-tagged reader for the
 back ends). `tests/driver.sh` checks the three opcode tables agree.
-`BC_VERSION` is 512 (0.2.0).
+`BC_VERSION` is 513 (0.2.1).
 
 Container, little-endian:
 
@@ -249,7 +249,7 @@ Container, little-endian:
 u32 file_count   { u32 len, utf8 path }...
 u32 func_count   { str name, u32 nparams, str param..., u32 address, u32 file_index }...   sorted by name
 u32 code_length  { u8 opcode, operands }...
-u32 map_length   { u32 file_index, u32 line }...      one per instruction
+u32 map_length   { u32 file_index, u32 place }...     one per instruction: the line, and from bit 21 on the column
 ```
 
 Strings are `u32 len + UTF-8` inline; there is no constant pool.
@@ -863,8 +863,8 @@ instructions into expressions and statements and the jumps into `if`,
 `while` and `try` (a tree); `print_nodes` writes that out. Between two
 statements nothing is left on the operand stack but literals and the
 variables `_0`, `_1`, ... of its places, which is also where values are
-when ways meet. `omg_line` is only set before something that can raise:
-an expression knows the line it needs (`X_FIRST`) and the one it leaves
+when ways meet. `omg_place` (the number of an entry in `omg_places`) is only set
+before something that can raise: an expression knows the place it needs (`X_FIRST`) and the one it leaves
 (`X_LAST`). A proc as a value is an `OmgProc` of the runtime with its
 cells; a proc called by its name is a plain call of its function. Runs
 under node and in browsers.

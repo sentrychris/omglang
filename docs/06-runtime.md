@@ -538,8 +538,8 @@ capture itself: its captures are collected before it exists, and a
 closure that owned a reference to itself would never be freed.
 
 Args are passed inline rather than as an array, so cc -O3 can sibling-call
-optimize tail calls. There are 32 of them (`OMG_MAX_ARITY`), and the ones a proc
-does not use are `none`. Most OMG procs use ≤9; for a program with more than 32
+optimize tail calls. There are six of them (`OMG_MAX_ARITY`), and the ones a proc
+does not use are `none`. For a program with more than six
 somewhere the C back end writes that many into every such function (`c_width` in
 `native-c.omg`).
 
