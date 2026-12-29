@@ -58,6 +58,8 @@ emit 3 * Money(250) + Money(1)         # 7.51 EUR
   **An object is equal to itself and never to `none`; nobody is asked for that.** Testing for `none` is what
   programs do all the time.
 - **A String on either side of `+` makes a text**, as always. No `__add__` is asked then, only `__str__`.
+- An object whose class has no `__str__` is `Money {cents: 250}`, its class and its fields, and a class `<class Money>`. (Before, `emit`
+  wrote all that the class is made of as well.)
 - `a.name` is always a field or a method. `a["name"]` is too, unless the class has `__getitem__`.
 - `a[key] ?? other`: a KeyError or an IndexError of `__getitem__` says that nothing is there, and `none` does. It is asked once.
 - Not asked: slices, destructuring, truth (every object is true), `x in a..b`, `list_join` (it joins Strings), and what
