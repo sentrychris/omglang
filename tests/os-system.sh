@@ -497,7 +497,7 @@ if [ ${#oss_stick[@]} -gt 0 ]; then
         "$(oss_file check/stick.out | sed 's/^\(-rw[^ ]*\) .*/\1/' | tr '\n' ' ' | sed 's/ $//')"
     assert_eq "and she can write on it" "from Ada" "$(mcopy -n -i "$OSS_W/stick.img@@1M" ::/ada.txt - 2>&1)"
 fi
-assert_contains "she is told that the disk is nearly full" "MB of 66" "$(oss_file check/disk)"
+assert_contains "she is told that the disk is nearly full" "MB of 79" "$(oss_file check/disk)"
 assert_contains "and that a program has nearly all of the memory" "eat has the most" "$(oss_file check/memory)"
 assert_eq "programs that all others need would have to end last" "init 0 omg-login -900 omg-desktop -900 omg-shell -500 soundd -500 settings 0" \
     "$(oss_file check/ranks | tr '\n' ' ' | sed 's/ $//')"
