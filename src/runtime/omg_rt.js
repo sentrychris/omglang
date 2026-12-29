@@ -2144,6 +2144,35 @@ function _omg_remove(path, what, argc, remove) {
     return null;
 }
 
+// What is at a path: "dir", "other" (a link too), or "" for nothing.
+function _omg_there(path) {
+    try { return _omg_fs.lstatSync(path).isDirectory() ? 'dir' : 'other'; }
+    catch (e) { return ''; }
+}
+
+// Why nothing could be made at `path`. Windows says no more than that
+// something is wrong when it is a place below a file: that is not there.
+function _omg_place_why(path, e) {
+    if (!_omg_on_windows || e.code !== 'EINVAL') return e;
+    const folder = path.replace(/[^\/\\]*$/, '').slice(0, -1);
+    return folder && _omg_there(folder) !== 'dir' ? _omg_no('ENOENT', 'no such file or directory') : e;
+}
+
+// What has the new name already is replaced, as on other systems: a file by
+// a file and an empty folder by a folder. Windows would also put a folder
+// where a file is, and no folder where another is.
+function _omg_windows_rename(was, path) {
+    const what = _omg_there(was);
+    if (what === 'dir' && _omg_there(path) === 'other') throw _omg_no('ENOTDIR', 'not a directory');
+    try { _omg_fs.renameSync(was, path); }
+    catch (e) {
+        if (!what || !['EPERM', 'EACCES', 'EEXIST'].includes(e.code) || _omg_there(path) !== 'dir') throw e;
+        if (what !== 'dir') throw _omg_no('EISDIR', 'is a directory');
+        _omg_fs.rmdirSync(path);
+        _omg_fs.renameSync(was, path);
+    }
+}
+
 function omg_file_rename(old_path, new_path) {
     if (arguments.length !== 2) {
         omg_panic('TypeError', 'file_rename() expects 2 arguments');
@@ -2156,8 +2185,8 @@ function omg_file_rename(old_path, new_path) {
     if (typeof _omg_fs === 'undefined' || !_omg_fs || typeof _omg_fs.renameSync !== 'function') {
         omg_panic('FileError.Unsupported', 'file_rename() requires file I/O (node-only)');
     }
-    try { _omg_fs.renameSync(old_path, new_path); }
-    catch (e) { _omg_refused('FileError', "cannot rename '" + old_path + "'", e); }
+    try { (_omg_on_windows ? _omg_windows_rename : _omg_fs.renameSync)(old_path, new_path); }
+    catch (e) { _omg_refused('FileError', "cannot rename '" + old_path + "'", _omg_place_why(new_path, e)); }
     return null;
 }
 
@@ -2435,7 +2464,7 @@ function omg_make_hard_link(old, path) {
     const from = _omg_path_arg(old, expects).at;
     const to = _omg_path_arg(path, expects).at;
     try { _omg_fs.linkSync(from, to); }
-    catch (e) { _omg_refused('FileError', "make_hard_link: cannot make '" + to + "'", e); }
+    catch (e) { _omg_refused('FileError', "make_hard_link: cannot make '" + to + "'", _omg_place_why(to, e)); }
     return null;
 }
 
