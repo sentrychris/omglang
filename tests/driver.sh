@@ -661,14 +661,35 @@ if [ -z "$OMG_WINDOWS" ]; then
     "$TMPDIR_TEST/anew/p" < "$TMPDIR_TEST/anew.in" > "$TMPDIR_TEST/anew.out" &
     exec 9> "$TMPDIR_TEST/anew.in"
     printf ';;;omg\nemit "new"\n' > "$TMPDIR_TEST/anew.omg"
-    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew/p" > /dev/null
+    ln -s anew/q "$TMPDIR_TEST/anew-link"
+    ln -s p "$TMPDIR_TEST/anew/q"
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew-link" > /dev/null
+    assert_eq "a link to it stays one" "anew/q p" "$(readlink "$TMPDIR_TEST/anew-link" "$TMPDIR_TEST/anew/q" | tr '\n' ' ' | sed 's/ $//')"
+    rm "$TMPDIR_TEST/anew-link" "$TMPDIR_TEST/anew/q"
     assert_eq "a program that runs can be built again" "new" "$("$TMPDIR_TEST/anew/p" 2>&1)"
     exec 9>&-
     wait $!
     assert_eq "and goes on as it was" "0 old" "$? $(cat "$TMPDIR_TEST/anew.out")"
     (trap '' XFSZ; ulimit -f 4; "$OMG_NATIVE" --build "$REPO_ROOT/examples/hello_world.omg" "$TMPDIR_TEST/anew/p") > /dev/null 2>&1
     assert_eq "without room for the new one, the old one stays" "1 new p" "$? $("$TMPDIR_TEST/anew/p" 2>&1) $(ls -A "$TMPDIR_TEST/anew")"
+    # What is no file is written, and is as it was otherwise.
+    mkfifo -m 600 "$TMPDIR_TEST/anew.fifo"
+    wc -c < "$TMPDIR_TEST/anew.fifo" > "$TMPDIR_TEST/anew.out" &
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew.fifo" > /dev/null
+    wait $!
+    assert_eq "what is no file keeps its rights" "prw------- all" "$(ls -l "$TMPDIR_TEST/anew.fifo" | cut -c1-10) $([ "$(cat "$TMPDIR_TEST/anew.out")" -gt 10000 ] && echo all)"
 fi
+
+# Nothing goes over the program that it is made of.
+printf ';;;omg\nemit "mine"\n' > "$TMPDIR_TEST/mine.omg"
+cp "$TMPDIR_TEST/mine.omg" "$TMPDIR_TEST/mine.kept"
+for how in --build "--build --target c" --compile --emit-c --emit-js; do
+    mine=${how#--build}
+    [ "$mine" = "$how" ] && mine=""
+    out=$("$OMG_NATIVE" ${how%% *} "$TMPDIR_TEST/mine.omg" "$TMPDIR_TEST/../$(basename "$TMPDIR_TEST")/mine.omg" $mine 2>&1) && out="done: $out"
+    assert_contains "omg $how does not go over its own source" "is the program itself, so the result needs another name" "$out"
+done
+assert_eq "which stays as it was" "" "$(cmp "$TMPDIR_TEST/mine.omg" "$TMPDIR_TEST/mine.kept" 2>&1)"
 
 # === What a program that is made for later calls its files =============
 section "Driver: a built program does not say where it was made"
