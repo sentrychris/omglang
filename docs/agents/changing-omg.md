@@ -212,7 +212,7 @@ the others. A suite for a new program also goes into the list `PROGRAMS` there.
 | `power` | batteries, mains, lids, buttons and sleep (`tools/power`): the machine language in a computer's tables, a made-up notebook, damaged tables |
 | `crash` | reports of crashes (`tools/crash`): what the kernel has left is kept once, old reports go; programs that a signal has ended: why, and who had called whom |
 | `wifi` | wireless networks (`tools/wifi`): ciphers, joining and staying in networks among access points that are programs, the service and its command |
-| `bluetooth` | keyboards, mice and headphones on Bluetooth (`tools/bluetooth`): 39 situations with imitated adapters and devices, damaged messages, an adapter that needs its file from Intel, the service and its command |
+| `bluetooth` | keyboards, mice and headphones on Bluetooth (`tools/bluetooth`): 40 situations with imitated adapters and devices, damaged messages, an adapter that needs its file from Intel, the service and its command |
 | `files` | the file manager: random jobs that must lose nothing, the bin, undo, search, opening files, a random user, its window |
 | `monitor` | the system monitor and the log viewer: a made-up `/proc`, logs that change, a random user, their windows |
 | `pictures` | the picture viewer: scaling, damaged files, its helper process, a random user, its window |

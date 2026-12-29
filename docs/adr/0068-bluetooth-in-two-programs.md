@@ -41,7 +41,7 @@ Works").
 **Whoever sits at the computer decides**, without a password of the system, as with Wi-Fi.
 
 **Headphones are a sound card without a device.** The sound server asks the service for them on its socket and sends the sound
-there; the worker makes it small and sends it on time. Only the user `sound` may do that. The worker says how late
+there; the worker makes it small and sends it on time. Only the user `sound` and root may do that. The worker says how late
 the headphones are, and the sound server counts it in, so that programs which play films need to know nothing of Bluetooth.
 Their volume is that of the card. SBC is the only codec, because all headphones have to know it.
 
@@ -66,7 +66,10 @@ Their volume is that of the card. SBC is the only codec, because all headphones 
 - What is new between the two needs a check of its form in `lib/apart.omg`, and a new order for the adapter a line
   in the table there.
 - A device that is paired without a number can have somebody in between, if that somebody is there at this moment.
-  The list says which ones were compared (`sure`).
+  For keyboards, where there is something to read, the command and the settings say so when it is paired, and the list says it
+  from then on (`sure`). A device that had a number is not taken without one in its place, unless a person has forgotten it.
+- A classic device that calls is asked whether it has the key, also when it has switched the encryption on already. Whether it uses the
+  newer cipher (AES-CCM) after it was paired with the newer keys is not looked at.
 - Keyboards on Bluetooth do nothing before the services run: not in the firmware, not in the boot menu, not
   for the password of an encrypted disk.
 - On 29 December 2026 all of this has only met Google's Bumble, and adapters and devices that programs imitate.

@@ -69,7 +69,8 @@ send is not looked at. Stop it with Ctrl-C or SIGTERM.
 With `--out /dev/dsp` it plays on one card at a time and looks once a
 second for others (`/proc/asound/cards`). Programs notice nothing of a
 change: they go on playing, and what the old card had not played yet,
-less than a tenth of a second, is lost.
+less than a tenth of a second, is lost. With headphones on Bluetooth it is
+what is on its way to them, about a fifth of a second.
 
 - **A new card** that it has never seen is played on at once, because
   somebody has just plugged it in. It begins at half volume, or lower if
