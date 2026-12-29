@@ -15,6 +15,7 @@ tools/
 ├── unix/        the commands of OMG OS: ls, cat, cp, grep, sort, find, sed, awk and many more
 ├── *.omg        json, base64, tmpl, md2html, nano.omg (the terminal editor)
 ├── dev/         tools for working on OMG code: omg-fmt, omg-bundle, omg-deps, http-bench
+├── lsp/         omg-lsp: tells editors what is wrong in a program, and what its names mean
 ├── pkg/         omg-pkg: packages for projects, programs to install, and sources of both
 ├── db/          omgdb, a small SQL database
 ├── site/        a static-site generator, an HTTP server, an example web app and a sample site
@@ -100,6 +101,7 @@ that's a *compile-time* path concern, not a runtime one.)
 | `dev/omg-fmt.omg`    | Formatter: four spaces a level and no blanks at the ends of lines, the same as `omg --fmt`, but to another file or the screen. Strings keep their contents. Idempotent. The work is done in `lsp/format.omg`. |
 | `dev/omg-bundle.omg` | Inlines `import` statements into a single self-contained `.omg` file. Top-level names from each imported module are mangled to `__alias__name` (including inside `f"..."` interpolations) and exposed via a `freeze({ ... })` namespace dict; calls like `math.is_prime(97)` continue to work because the dict holds first-class closures. |
 | `dev/omg-deps.omg`   | Prints the import graph of an OMG program as an indented tree, also into the packages of a project. Detects cycles, marks unreadable files. |
+| `lsp/lsp.omg` | `omg-lsp`, a language server for any editor that knows the Language Server Protocol: problems while typing, completion, words about names, declarations and uses, new names, formatting. [`lsp/README.md`](lsp/README.md) says how to tell yours about it. |
 | `pkg/pkg.omg` | `omg-pkg`: fetches the packages that a project names in `omg.toml`, chooses their versions, keeps them in `omg.lock`, builds and installs programs, and runs the signed directories that packages come from. The guide is [`docs/13-packages.md`](../docs/13-packages.md). |
 | `dev/http-bench.omg` | A load generator for HTTP servers (`-c` connections, `-n` requests or `-t` seconds): requests a second, failures, and how long answers took. A non-blocking client in one loop around `tcp_poll`. |
 
@@ -146,7 +148,7 @@ Larger, demo-quality programs that compose the smaller tools.
 - `sort_strings(xs)` — in-place insertion sort
 - `trim(s)`, `starts_with(s, prefix)`
 - `hex_pad(n, width)`, `printable(byte)`, `parse_int(s)`
-- `is_ident_start(c)`, `is_ident_char(c)` — used by `omg-fmt`/`omg-bundle`/`omg-deps`
+- `is_ident_start(c)`, `is_ident_char(c)` — used by `omg-bundle`/`omg-deps`
 - `path_split(p)` — split into `[dir, base]`
 - `list_contains(xs, word)` — exact membership
 
@@ -201,7 +203,7 @@ in-place `append()`, `str_find()`, and linear-time `list_join()` to
 avoid quadratic string and list copying:
 
 - All text and format utilities (`hex.omg`, `base64.omg`, `json.omg`,
-  `md2html.omg`, `tmpl.omg`, `omg-fmt.omg`, `omg-bundle.omg`, `ssg.omg`)
+  `md2html.omg`, `tmpl.omg`, `omg-bundle.omg`, `ssg.omg`)
   accumulate output pieces in a list and join them in linear time with
   `list_join()`. `base64.omg` decode mode streams directly to disk.
 - `sort.omg` uses in-place insertion sort: `O(N²)` comparisons and swaps.
