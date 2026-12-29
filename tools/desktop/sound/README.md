@@ -104,10 +104,14 @@ sound card, or is a card that has nothing to play on.
   times 100 %, and is kept for each microphone like that of a card.
 - **Only root and who sits at the computer** may record on OMG OS, whose socket
   is open for all who may play (`--shared`): the login service has a folder in
-  `/run/login` for each person who is there. Without `--shared` the socket is
-  the owner's alone.
+  `/run/login` for each person who is there. A recording ends when they log
+  out, and nobody else can choose, mute or change a microphone. Without
+  `--shared` the socket is the owner's alone.
 - A program that does not fetch its recording loses pieces of it, a second
   behind, and nobody else does.
+- **The rates of all recordings together** are at most 768,000 a second, such as
+  16 at 48,000. More are refused, because converting them would cost the
+  server the time that it needs for playing.
 
 `record` writes WAV files. PulseAudio's `parecord` works too, and `record`
 works with PulseAudio.
