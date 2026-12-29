@@ -76,6 +76,8 @@ Something with a value: `--port 8080`. In `options` there may be
 - `short`: one letter, for `-p 8080`
 - `default`: the value when it is not given. Without it that is none.
 - `kind`: "text", "int" or "float". Left out it is that of the default value, or text.
+  "file" is the path of a file that is there, or `-` for what comes in, which `read`
+  gives as "/dev/stdin"; "folder" is that of a folder that is there
 - `choices`: a list of the values that are allowed
 - `many`: true if it may be given several times. The value is a list then.
 - `required`: true if it has to be given
