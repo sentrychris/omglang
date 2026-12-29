@@ -1032,7 +1032,7 @@ the thing called `name` in a folder that `open_dir` has opened. See
 | `disk_space(p)` | `{total, used, free, files, files_free, block_size}` for the disk that a path is on, in bytes; `free` is what this user can still write. `files` is how many files the disk can hold and `files_free` how many more it takes, both 0 where there is no such limit (Windows, some file systems). In JS only with Node 18.15 or later |
 | `umask()`, `umask(mask)` | the permissions that a new file does not get, as an Int; with an argument it sets them and returns the ones before. Always 0 on Windows |
 | `file_set_owner(p, uid, gid)` | whom a file belongs to; `-1` leaves one of them; a link itself, not what it leads to. Returns `none`. On Windows: FileError.Unsupported |
-| `chmod(p, mode)` | permission bits as an Int (`0o755`, or `493`); Windows only checks the file exists |
+| `chmod(p, mode)` | permission bits as an Int (`0o755`, or `493`); Windows keeps one of them, whether a file may be written |
 
 There is no `write_file`: open, write, close. What `file_write` returned
 from is in the file, for every program that looks, before `file_close`
