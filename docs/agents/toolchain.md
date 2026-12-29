@@ -326,7 +326,8 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   start of a body for each parameter with a type, before the store into a
   variable with one, and before RET. It is left out where `cc_kinds_of`
   sees that the value fits. A type with a class in it is tested by a proc
-  that the compiler adds, `__omg_expect`; procs the compiler adds have
+  that the compiler adds, `__omg_expect`, with the builtin `_omg_fits`, which `is` calls too;
+  procs the compiler adds have
   line 0, and tracebacks leave such lines out.
 - HAS_OBJECT looks at the values on top of the stack, leaves them there and
   pushes a Bool: is there an object among them, or a list or dict that could
