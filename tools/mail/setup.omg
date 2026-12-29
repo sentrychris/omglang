@@ -1,0 +1,229 @@
+;;;omg
+
+# tools/mail/setup.omg
+#
+# Setting up an account: who somebody is, which servers their address belongs to, and whether
+# these take the password. The password is sent to nobody before the user has seen the names
+# of the servers and pushed "Log in".
+#
+#     setup.ask(win, {account: none, args: args}, proc(account, password, keeps) { ... })
+
+import "../lang/errors.omg" as errors
+import "../lang/say.omg" as say
+import "../ui/dialogs.omg" as dialogs
+import "../ui/ui.omg" as ui
+import "asking.omg" as asking
+import "lib/accounts.omg" as accounts
+import "lib/attempt.omg" as attempt
+import "lib/line.omg" as line
+import "lib/write.omg" as write
+import "std/str" as str
+
+alloc SECURE := ["tls", "starttls"]
+
+# say: "This program is made for your own mail server or that of your provider. Its encryption was not checked by anybody outside of the OMG project yet."
+alloc NOTE := "This program is made for your own mail server or that of your provider. Its encryption was not checked by anybody outside of the OMG project yet."
+
+class Setup {
+    proc init(win, o, fn) {
+        self.win := win
+        self.o := o
+        self.fn := fn
+        self.old := o.account
+        self.job := none
+        self.layer := none
+        self.guess := none
+        self.for_domain := ""
+        alloc a := o.account
+        self.name := ui.set(ui.Field("Your name", a == none ? "" : a.name, none), {hint: "As others see it"})
+        self.address := ui.set(ui.Field("Address", a == none ? "" : a.address, proc(f) {
+            f.set_bad("")
+            self.tell("", "muted")
+            self.name_button()
+        }), {hint: "ada@example.org"})
+        self.secret := asking.secret()
+        # say: "Server for reading (IMAP)", "Port for reading", "Encryption for reading"
+        # say: "Server for sending (SMTP)", "Port for sending", "Encryption for sending"
+        self.imap := self.server("Server for reading (IMAP)", "Port for reading", "Encryption for reading", 993)
+        self.smtp := self.server("Server for sending (SMTP)", "Port for sending", "Encryption for sending", 465)
+        self.user := ui.set(ui.Field("User name", a == none ? "" : a.user, none), {})
+        self.signature := ui.set(ui.Area("Signature", a == none ? "" : a.signature, none), {rows_high: 3})
+        self.told := ui.set(ui.paragraph(""), {role: "status", as_is: true, widest: 480})
+        self.servers := ui.set(ui.Column([self.imap.all, self.smtp.all, ui.labelled(self.user)]), {gap: 10})
+        self.by_hand := ui.set(ui.Button("Enter the servers by hand", proc() { self.show_servers(true) }), {flat: true, align: "start"})
+        alloc top := [ui.form([self.name, self.address, self.secret.field]), self.secret.all]
+        if a != none { append(top, ui.labelled(self.signature)) }
+        self.all := ui.set(ui.Column([*top, self.by_hand, self.servers, self.told, ui.set(ui.paragraph(NOTE), {kind: "small", color: "muted", widest: 480})]), {gap: 12, width: 480})
+        self.show_servers(a != none)
+        if a != none { self.fill({imap: a.imap, smtp: a.smtp}) }
+        self.told.show(false)
+    }
+
+    proc server(title, says_port, says_secure, port) {
+        alloc host := ui.set(ui.Field(title, "", proc(f) { f.set_bad("") }), {grow: 1})
+        alloc number := ui.set(ui.Number(says_port, 1, 65535, port, none), {width: 90})
+        alloc secure := ui.set(ui.Choice(says_secure, ["TLS", "STARTTLS"], 0, none), {width: 130, enter_opens: false})
+        return {host: host, port: number, secure: secure, all: ui.set(ui.Column([ui.Label(title), ui.set(ui.Row([host, number, secure]), {gap: 8})]), {gap: 4})}
+    }
+    proc place_in(s) {
+        alloc host := str.to_lower(str.trim(s.host.text()))
+        # without encryption only on this computer itself, which is for tests
+        return {host: host, port: s.port.at, secure: SECURE[s.secure.at]}
+    }
+    proc fill(g) {
+        for [s, at] in [[self.imap, g.imap], [self.smtp, g.smtp]] {
+            if at == none { continue }
+            s.host.set_text(at.host)
+            s.port.set_at(at.port)
+            s.secure.set_at(at.secure == "starttls" ? 1 : 0)
+        }
+        return none
+    }
+    proc show_servers(yes) {
+        self.servers.show(yes)
+        self.by_hand.show(not yes)
+        return self.name_button()
+    }
+    proc domain() {
+        alloc t := str.trim(self.address.text())
+        return t[str.last_index_of(t, "@") + 1:]
+    }
+    # Only what says "Log in" sends the password.
+    proc name_button() {
+        if self.layer == none or self.old != none { return none }
+        return dialogs.button_of(self.layer, 1).set_text(say.of(self.servers.shown or self.for_domain != "" and self.domain() == self.for_domain ? "Log in" : "Go on"))
+    }
+    proc tell(text, color) {
+        self.told.color := color
+        self.told.set_text(text)
+        return self.told.show(text != "")
+    }
+
+    # The button: first the servers are looked for, and then it logs in.
+    proc push() {
+        if self.job != none { return false }
+        alloc address := ""
+        try { address := write.plain_address(str.trim(self.address.text())) } except e {
+            self.address.set_bad(errors.sentence(e))
+            self.tell(errors.sentence(e), "danger")
+            self.win.set_focus(self.address)
+            return false
+        }
+        alloc domain := address[str.last_index_of(address, "@") + 1:]
+        if not self.servers.shown and self.for_domain != domain {
+            self.look_for(domain)
+            return false
+        }
+        if self.secret.field.text() == "" {
+            if self.old != none and self.same_place() { return self.finish(address, "") }
+            self.secret.field.set_bad("The password is missing")
+            self.win.set_focus(self.secret.field)
+            return false
+        }
+        for s in [self.imap, self.smtp] {
+            if str.trim(s.host.text()) == "" {
+                self.show_servers(true)
+                s.host.set_bad("The name of the server is missing")
+                self.win.set_focus(s.host)
+                return false
+            }
+        }
+        self.log_in(address)
+        return false
+    }
+    # Only the name or the signature is another one: no need to log in for that.
+    proc same_place() {
+        return self.old.imap == {**self.place_in(self.imap), secure: self.old.imap.secure == "plain" ? "plain" : self.place_in(self.imap).secure} and
+            self.old.smtp == {**self.place_in(self.smtp), secure: self.old.smtp.secure == "plain" ? "plain" : self.place_in(self.smtp).secure} and self.old.user == str.trim(self.user.text())
+    }
+
+    proc start(what, heard) {
+        self.job := attempt.ask(self.win, self.o.args, what, proc(m) {
+            if m != none and has_key(m, "asks") { return self.tell(say.fill("Asking {1}…", [m.asks]), "muted") }
+            if self.job != none { self.job.stop() }
+            self.job := none
+            return heard(m)
+        })
+        return none
+    }
+
+    proc look_for(domain) {
+        self.tell(say.fill("Looking for the servers of {1}…", [domain]), "muted")
+        return self.start({"do": "guess", domain: domain}, proc(m) {
+            alloc g := m == none ? {imap: none, smtp: none, user: "%address%", elsewhere: false, hint: "", cannot: ""} : m.guess
+            self.guess := g
+            if g.cannot != "" { return self.tell(g.cannot, "danger") }
+            self.for_domain := domain
+            self.fill(g)
+            self.name_button()
+            alloc address := str.trim(self.address.text())
+            self.user.set_text(g.user == "%name%" ? address[:str.last_index_of(address, "@")] : address)
+            if g.imap == none or g.smtp == none {
+                self.show_servers(true)
+                self.tell(say.of("The servers were not found. Your provider says on its help pages what they are called."), "danger")
+                return self.win.set_focus(g.imap == none ? self.imap.host : self.smtp.host)
+            }
+            alloc says := [say.fill("Your mails are at {1} and are sent through {2}.", [g.imap.host, g.smtp.host])]
+            if g.elsewhere { append(says, say.of("These names do not belong to the same domain as your address, and nobody has proved that they are right. Go on only if you know them.")) }
+            if g.hint != "" { append(says, g.hint) }
+            append(says, say.of("“Log in” sends your password there."))
+            self.tell(list_join(says, " "), g.elsewhere ? "danger" : "text")
+            return self.secret.field.text() == "" ? self.win.set_focus(self.secret.field) : none
+        })
+    }
+
+    proc users(address) {
+        alloc user := str.trim(self.user.text())
+        if user == "" { user := address }
+        alloc name := address[:str.last_index_of(address, "@")]
+        return user == address ? [user, name] : [user]
+    }
+    proc log_in(address) {
+        alloc what := {"do": "try", imap: self.place_in(self.imap), smtp: self.place_in(self.smtp), users: self.users(address), password: self.secret.field.text()}
+        self.tell(say.fill("Asking {1}…", [what.imap.host]), "muted")
+        return self.start(what, proc(m) {
+            if m == none { return self.tell(say.of("The attempt has ended without an answer"), "danger") }
+            if has_key(m, "good") {
+                self.user.set_text(m.good)
+                self.finish(address, what.password)
+                return self.win.take_layer(self.layer)
+            }
+            if m.kind == "MailCertificate" and m.strange != none {
+                alloc at := m.bad == "imap" ? what.imap : what.smtp
+                return asking.trust(self.win, {host: at.host, port: at.port, sum: m.strange.sum, before: m.strange.before, strange: m.strange.why}, proc(yes) {
+                    if not yes { return self.tell(m.why, "danger") }
+                    line.trust(at.host, at.port, m.strange.sum)
+                    return self.log_in(address)
+                })
+            }
+            self.show_servers(true)
+            # say: "The server for reading: {1}", "The server for sending: {1}"
+            alloc says := say.fill(m.bad == "imap" ? "The server for reading: {1}" : "The server for sending: {1}", [m.why])
+            if m.kind == "MailLogin" and self.guess != none and self.guess.hint != "" { says := says + " " + self.guess.hint }
+            return self.tell(says, "danger")
+        })
+    }
+
+    proc finish(address, password) {
+        alloc a := {
+            id: self.old == none ? accounts.fresh_id() : self.old.id, name: str.trim(self.name.text()), address: address, user: str.trim(self.user.text()), signature: str.trim(self.signature.text()),
+            sent: self.old == none ? "copy" : self.old.sent, ahead: self.old == none ? 30 : self.old.ahead, imap: self.place_in(self.imap), smtp: self.place_in(self.smtp)
+        }
+        alloc fn := self.fn
+        fn(a, password, self.secret.keeps.on)
+        return true
+    }
+    proc stop() {
+        if self.job != none { self.job.stop() }
+        self.job := none
+        return none
+    }
+}
+
+proc ask(win, o, fn) {
+    alloc s := Setup(win, o, fn)
+    # say: "Set up your mail", "Your account", "Go on", "Save"
+    s.layer := ui.dialog(win, o.account == none ? "Set up your mail" : "Your account", s.all, [["Cancel", proc() { s.stop() return true }, ""], [o.account == none ? "Go on" : "Save", proc() { return s.push() }, "primary"]], proc() { return s.stop() })
+    win.set_focus(o.account == none ? s.name : s.secret.field)
+    return s
+}
