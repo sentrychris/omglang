@@ -249,6 +249,7 @@ fi
 assert_eq "a gzip file unpacks to what was packed" \
     "14740 cd6584ac61db682c9ff7e4e8a0cb9db59aa6015c9b924caef45b7f770628d936" \
     "$(br gunzip tests/browser/pages/twenty.gz)"
+assert_eq "what servers say in heads, damaged 30,000 times at random" "nothing went wrong" "$(br heads 1 30000)"
 
 # These are Pillow's pixels, for JPEG too: tools/draw/jpeg.omg rounds as
 # libjpeg does.
