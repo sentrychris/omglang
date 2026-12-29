@@ -110,6 +110,7 @@ BESIDE=(
     backup
     print
     scan
+    camera
     foreign
     gb
     gba
