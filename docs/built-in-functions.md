@@ -49,6 +49,8 @@ To split, trim, replace and compare texts: [`std/str`](std/str.md).
 | `pow(a, b)` | the same as `a ** b` |
 | `log(x)` | the natural logarithm |
 | `sin(x)` / `cos(x)` / `tan(x)` | of an angle in radians |
+| `add_wrap(a, b)` / `sub_wrap(a, b)` / `mul_wrap(a, b)` | `+`, `-` and `*` of whole numbers that never fail: what goes over 64 bits is dropped, as in C, Go and Java. For hashes and for random numbers |
+| `mul_high(a, b)` | what `mul_wrap` drops: the upper 64 bits of the product, both numbers taken as 0 to 2⁶⁴ - 1 |
 | `hex(n)` | a whole number in base 16: `hex(255)` is `ff` |
 | `binary(n)` / `binary(n, w)` | in base 2; with `w`, the last `w` digits, with zeros in front |
 | `float_bits(s)` | parse a float literal to its IEEE-754 i64 bit pattern |
@@ -62,6 +64,7 @@ emit round(2.5)                     # 2     ← to the even one of two that are 
 emit pow(2, 10)                     # 1024
 emit sqrt(2)                        # 1.4142135623730951
 emit hex(255)                       # ff
+emit add_wrap(9223372036854775807, 1)   # -9223372036854775808
 ```
 
 More of them, and chance: [`std/math`](std/math.md) and [`std/random`](std/random.md).

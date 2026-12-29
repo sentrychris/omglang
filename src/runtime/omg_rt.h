@@ -5254,6 +5254,30 @@ static Value omg_builtin_float_bits(Value v) {
     return omg_int(bits);
 }
 
+/* Whole numbers that wrap round, as registers do. mul_high: the upper 64 bits of the
+ * product of both without a sign. */
+static inline int64_t omg_add_wrap(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+static inline int64_t omg_sub_wrap(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
+static inline int64_t omg_mul_wrap(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
+static inline int64_t omg_mul_high(int64_t a, int64_t b) {
+#ifdef __SIZEOF_INT128__
+    return (int64_t)(uint64_t)(((unsigned __int128)(uint64_t)a * (uint64_t)b) >> 64);
+#else
+    uint64_t al = (uint32_t)a, ah = (uint64_t)a >> 32, bl = (uint32_t)b, bh = (uint64_t)b >> 32;
+    uint64_t low = al * bl, one = ah * bl + (low >> 32), two = al * bh + (uint32_t)one;
+    return (int64_t)(ah * bh + (one >> 32) + (two >> 32));
+#endif
+}
+#define OMG_WRAPS(name) \
+    static Value omg_builtin_##name(Value a, Value b) { \
+        if (a.tag != OMG_INT || b.tag != OMG_INT) omg_panic("TypeError", #name "() expects two integers"); \
+        return omg_int(omg_##name(a.v.i, b.v.i)); \
+    }
+OMG_WRAPS(add_wrap)
+OMG_WRAPS(sub_wrap)
+OMG_WRAPS(mul_wrap)
+OMG_WRAPS(mul_high)
+
 /* bits_to_float(i64) -> f64. */
 static Value omg_builtin_bits_to_float(Value v) {
     if (v.tag != OMG_INT) omg_panic("TypeError", "bits_to_float() expects an integer");
@@ -13970,6 +13994,10 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "ffi_callback_free") == 0) return omg_builtin_ffi_callback_free(a[0]);
     }
     if (argc == 2) {
+        if (strcmp(n, "add_wrap") == 0)        return omg_builtin_add_wrap(a[0], a[1]);
+        if (strcmp(n, "sub_wrap") == 0)        return omg_builtin_sub_wrap(a[0], a[1]);
+        if (strcmp(n, "mul_wrap") == 0)        return omg_builtin_mul_wrap(a[0], a[1]);
+        if (strcmp(n, "mul_high") == 0)        return omg_builtin_mul_high(a[0], a[1]);
         if (strcmp(n, "pow") == 0)        return omg_builtin_pow(a[0], a[1]);
         if (strcmp(n, "binary") == 0)     return omg_builtin_binary2(a[0], a[1]);
         if (strcmp(n, "has_key") == 0)    return omg_has_key(a[0], a[1]);
