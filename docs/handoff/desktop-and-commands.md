@@ -102,6 +102,12 @@ console disk. It does not exercise account creation.
   the owner can put a pipe or a link there in between, and the service
   stands still for everybody. `tools/lib/theirs.omg` reads it with a process of
   theirs and a limit of a second.
+- That holds for what a file of theirs says, too: a time zone in their settings is a name, never
+  a path (`has_zone` in `tools/lib/clock.omg`).
+- A folder of ours in one where everybody may write, as `/tmp/.X11-unix`, is made
+  with `tools/lib/ours.omg`, which looks whose it is.
+- A socket that everybody may open has places for each user, `tools/lib/places.omg`, so
+  that no program can keep all others out, and root last of all.
 - Who asks is told by the system (`tcp_peer_user` on a local socket), never by
   the request. There is no setuid bit, on purpose.
 - The shell ends a program by the property `_OMG_PROCESS`, which only the
