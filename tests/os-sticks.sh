@@ -224,7 +224,7 @@ assert_eq "empty.img: what Ada wrote is in there" "secret: a secret" \
 
 build_for_test tests/foreign/ntfs_test.omg "$OSK_W/ntfs" > /dev/null 2>&1
 cp "$OSK_W/windows.was" "$OSK_W/changed.img"
-cp "$OSK_W/windows.was" "$OSK_W/built-in.img"
+"$OSK_W/lock" "$OSK_W/windows.was" "$OSK_W/built-in.img" 32772 512 password=secret
 OSK_LOG="$OSK_W/os-sticks-again.log"
 : > "$OSK_LOG"
 OSK_HAS=()
@@ -232,10 +232,10 @@ osk_stick changed 1
 osk_disk built-in
 osk_start
 
-# osk_judge <image> <name> <text>: nothing is wrong with it, and this file is there
+# osk_judge <image> <name> <text> [password]: nothing is wrong with it, and this file is there
 osk_judge() {
-    assert_eq "$1.img: nothing is wrong with it" "all is well" "$("$OSK_W/ntfs" check "$OSK_W/$1.img" 2>&1 | head -n 5)"
-    assert_eq "$1.img: what was written is in there" "$3" "$("$OSK_W/mount" --get "$OSK_W/$1.img" "$2" "$OSK_W/got" 2>&1; cat "$OSK_W/got")"
+    assert_eq "$1.img: nothing is wrong with it" "all is well" "$("$OSK_W/ntfs" check "$OSK_W/$1.img${4:+#$4}" 2>&1 | head -n 5)"
+    assert_eq "$1.img: what was written is in there" "$3" "$(echo "${4:-}" | "$OSK_W/mount" --input --get "$OSK_W/$1.img" "$2" "$OSK_W/got" 2>&1; cat "$OSK_W/got")"
 }
 osk_again() {
     osk_check login "the machine starts again, with a stick and a disk of Windows" || return
@@ -261,7 +261,9 @@ osk_again() {
     osk_keys end ret
     osk_check "writing: her password" "the disk of the computer needs her password" || return
     osk_keys e n g i n e ret
-    osk_check "writing: a disk to be read" "and can only be read, too" || return
+    osk_check "writing: that of the disk" "and Windows has encrypted it" || return
+    osk_keys s e c r e t ret
+    osk_check "writing: a disk to be read" "it can only be read, too" || return
     osk_keys shift-tab shift-tab end shift-f10
     osk_check "writing: a menu for the disk" "it has the same line" || return
     osk_keys down ret
@@ -269,6 +271,8 @@ osk_again() {
     osk_keys ret
     osk_check "writing: her password again" "and it needs her password once more" || return
     osk_keys e n g i n e ret
+    osk_check "writing: and that of the disk" "and that of the disk, which nobody has kept" || return
+    osk_keys s e c r e t ret
     osk_check "writing: written to the disk, by Ada and nobody else" "then she can write to it, too" || return
     osk_keys meta_l
     sleep 1
@@ -283,5 +287,5 @@ osk_again
 osk_quit
 "$OMG_NATIVE" --build tools/os/foreign/mount.omg "$OSK_W/mount" > /dev/null
 osk_judge ejected /ada.txt "from Ada"
-osk_judge logged-out "/a/from Ada.txt" "before she left"
-osk_judge built-in /last.txt "at the last moment"
+osk_judge logged-out "/a/from Ada.txt" "before she left" secret
+osk_judge built-in /last.txt "at the last moment" secret
