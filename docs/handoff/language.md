@@ -133,6 +133,17 @@ Smaller things that are known and not repaired:
 - `omg FILE` does not give back a text or a byte list of 256 KiB and more that only the program's end
   frees.
 - `pty_write` to a closed terminal raises in machine code and returns -1 through C.
+- `--check` says of `alloc f := b[name]` and `f()` that an Int cannot be called, where `b: {Int}` is an object
+  that has such a method.
+- One call of a name with `__` that raw mode does not have turns off the look for names that nothing
+  declares; `--check` still finds them.
+- `module.name` inside a proc that has the `import` itself is not looked at before the program runs.
+- `P += 3` and `[P] := [1]` at the top level, where `P` is a type, fail when the program gets there, with a
+  hint that cannot be followed.
+- `std/regex` without case: a letter with more than two forms (`Σ σ ς`) finds one of the others only. A
+  pattern with thousands of different sets takes gigabytes. `{3}` with nothing before it is text.
+- The examples `access_log`, `duplicates` and `site` end with a traceback at a line without a date, a file
+  that may not be read, and a folder that is called `x.md`.
 
 ## What nobody has tried
 

@@ -18,6 +18,71 @@ larger changes are listed; the pull requests have the rest.
 - L60, first part. The REPL shows the value of an expression, and a line can be edited: arrow keys, the
   lines typed before, and Tab for names. `omg --version` says `omg 0.3.1`. There are hints for `const`,
   `let`, `var`, `elseif`, `pass` and backticks.
+- L69. Errors at run time say the column, not only the line, and put a mark under the place:
+  `File "a.omg", line 4, column 22, in f`, with `omg FILE`, `--vm`, built programs, through C and as
+  JavaScript ([ADR 90](docs/adr/0090-a-place-is-a-line-and-a-column.md)). **The format of `.omgb` files has
+  the version 0x000201: files made by an older omg have to be made again.**
+- L61, first part. Types have names: `type Json := None | Int | String | [Json] | {Json}`, for the file and for
+  those that import it. `proc(Int, String): Bool` is a type, and patterns, loops and comprehensions can have
+  types ([ADR 75](docs/adr/0075-types-for-whole-programs.md)). A typed variable in `for k: Int, v in x` is
+  tested, which it was not.
+- L51, L70. `omg-debug` goes through a program in OMG line by line: places to stop, steps, what called what, what is
+  in the variables, and changing them; for the terminal, and for editors that speak the Debug Adapter Protocol
+  ([guide](tools/debugger/README.md), [ADR 65](docs/adr/0065-a-debugger-of-our-own.md)). On Linux and OMG OS on x86-64
+  the program runs as machine code, and one that runs already can be taken hold of. On Windows, macOS and ARM, or with
+  `--vm`, the bytecode interpreter runs it, with the same commands
+  ([ADR 92](docs/adr/0092-the-debugger-on-every-system.md)).
+- L57. **VS Code has a debugger, and the same language server as every other editor**, written in OMG and carried as
+  JavaScript, so nothing has to be installed ([ADR 91](docs/adr/0091-one-language-server.md)). On a file of 10,700
+  lines problems come 16 ms after a key instead of 93, and it takes 286 MB instead of 5,400. It shows several syntax
+  errors at once, wrong kinds of values, and errors of a program that has run.
+- L66. [Packages](docs/13-packages.md) come straight from Git repositories: `omg-pkg add
+  https://github.com/ada/shapes`, or `install` for programs. A version is a tag like `v1.2.0`, and `omg.lock` keeps
+  the commit and the hash of the files. `omg-pkg publish` sends a package to a public list, signed by its author,
+  `withdraw` takes a version back, and `omg-index` keeps [such a list](docs/14-keeping-a-list.md) without a server.
+  **No public list is set up yet.** omg-pkg says what the code of a package can do outside of the program, and when a
+  new version can do more.
+  - `omg-pkg check` names versions in use that were withdrawn. A version from a public list that is less than three
+    days old is left alone while an older one will do, also one that a package needs.
+  - A package whose code imports files outside of itself, or a package that it does not name, is refused, and so is a
+    project whose `packages` is a link. `upgrade` also asks when something that a program needs has another author.
+- `omg-pkg`, `omg-lsp` and `omg-debug` lie beside `omg` in the releases.
+- Windows: a program that waits for a pipe and a connection at the same time hears of the pipe.
+- L60, second part. A [guide](docs/guide/README.md) from the first line to a window, a
+  [page for each module](docs/std/README.md) of the library with examples that the tests run, and
+  [all built-in functions](docs/built-in-functions.md) on one page.
+- L60. More in the library: `std/random.omg`, `std/term.omg`, `std/ui.omg`, and what everyday programs were
+  missing in str, list, dict, files, cli, math and set.
+- The name of a proc of the top level is a value above the proc, too: `table := {add: add}` can stand
+  above `proc add`.
+- `omg --build --target c` takes the compiler from `CC` and more options from `CFLAGS`. Programs made
+  through C are smaller (omg itself 6 % fewer lines of C), and calls of a value take about 40 % less time.
+- L72. **A name that nothing declares is an error before the program runs**: `emit totel` without a `totel`, also in
+  a line that never runs, in a type, and `module.name` where the module has no such name. All of them in all files
+  are shown at once, each with its place and what was probably meant. **A program with such a name in a line that it
+  never reached does not start any more.** `str.newer ?? older` still asks whether a module has a name
+  ([ADR 95](docs/adr/0095-a-name-that-nothing-declares.md)).
+- L73. The name of a builtin is a value, as that of a proc is: `list.map(words, length)`
+  ([ADR 98](docs/adr/0098-the-name-of-a-builtin-is-a-value.md)).
+- L67, first part. Macs with Intel processors: `omg --build --target macos-x64` makes programs for them without a C
+  compiler, and a release has an `omg` for them.
+- L60. `std/regex` is written anew ([ADR 97](docs/adr/0097-patterns-as-everywhere-else.md)): groups (`m.groups`, `m.named`),
+  counts (`{2,4}`), lazy repetitions, `\b`, ignoring case, `whole`, `escape`, and a proc as replacement. **Of several
+  matches at one place it takes the first way that works and no longer the longest** (`a|ab` finds `a` in `ab`). `{`
+  begins a count, `\b`, `\A`, `\z`, `\x41` and `\u0041` have a meaning, and unknown ones such as `\q` are a ValueError.
+- L60. Files and folders that have to be there as options of `std/cli`; examples that do something useful
+  (`access_log`, `site`, `duplicates`, `flashcards`, `habits`); hints for some 40 things that people write who come from
+  Python, JavaScript, C or Go. A release brings `std/ui`: a program with a window can be written, run and built from
+  the archive alone.
+- L52. Machine code finds a method that several kinds of objects have, and several fields of one object, together
+  ([ADR 96](docs/adr/0096-fields-of-one-object-are-found-together.md)): `nbody` takes 13 ms where it took 28, the benchmark with
+  objects 34 where it took 49. `a.b += c` and `a[i] += c` read what stands left of the dot or in the brackets once.
+- Repaired in machine code: `if q ? p == 1 : false or p { ... }` ran its block for an empty text, list or dict
+  and for `-0.0`.
+- `omg --check` counts a test of an item (`if type_of(rows[0]) == 6 { ... }`), and no longer calls `x.m()` wrong
+  where x is a `{Int}` that holds an object.
+- A traceback that leaves calls out counted one too many. `file_truncate()` works as JavaScript on Windows
+  for a file that was opened to append.
 - L54. `omg --check` follows values through the whole program, also where no types are written: a
   field that no object there has, a key that nothing puts into a dict, too few arguments for a proc
   that is called through a variable, an operator for kinds that it does not take. It says only what
