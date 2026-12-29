@@ -1,0 +1,306 @@
+;;;omg
+
+# tools/browser/framed.omg
+#
+# The frames of a page, as the page has them: its <iframe> elements. What is in
+# one is a page of its own in another process, which this one never sees, and
+# it is the browser that puts the pictures of the two together (family.omg). So
+# here is only which elements there are, what is to be loaded in them, how
+# large they are and where they show.
+#
+# An element that has a frame has its number in `inner`. Such an element is a node
+# of the page that can be seen; when it is taken out, the frame ends.
+
+import "util.omg" as u
+import "url.omg" as url
+import "net.omg" as net
+import "csp.omg" as csp
+import "pane.omg" as pane
+import "paint.omg" as paint
+import "moves.omg" as moves
+import "addresses.omg" as addresses
+import "../draw/canvas.omg" as gfx
+
+# number -> {node, name, box, loads: is something on its way there?, waits: for the user to be near, used: was there ever
+# something to load?, size}
+alloc held := {}
+alloc order := []                    # the numbers, the oldest first
+alloc L := {}                        # what page.omg lends: ask_for, in_page, said_of, base, happens, may_script, uid_of
+alloc spots := []                    # where they show: [number, x, y, w, h, x0, y0, x1, y1, what is above], see places() in family.omg
+alloc told := []                     # the same, as the browser knows it
+
+proc begin(lent) { L := lent }
+
+proc any() { return length(order) > 0 }
+proc is_frame(node) { return node != false and node.t == 1 and node.tag == "iframe" and not has_key(node, "ns") }
+proc number_of(node) { return has_key(node, "inner") ? node.inner : none }
+proc node_of(no) { return has_key(held, f"{no}") ? held[f"{no}"].node : false }
+# A script in there has given it another name.
+proc renamed(no, name) { if has_key(held, f"{no}") { held[f"{no}"].name := name } }
+proc numbers() { return order }
+proc nodes() { return [held[f"{no}"].node for no in order] }
+
+# The one of this name, or none.
+proc called(name) {
+    for no in order { if held[f"{no}"].name == name { return no } }
+    return none
+}
+
+# Does the page still wait for one of them? For those that wait to be seen it does not.
+alloc calm := false                  # was there nothing more to wait for when one was taken out?
+proc was_calm() { return calm }
+proc no_calm() { calm := false }     # (what was before does not count)
+proc is_waiting() { return length([no for no in order if held[f"{no}"].loads]) > 0 }
+
+# --- elements come and go -------------------------------------------------------------------------
+
+proc attribute(node, name) { return has_key(node.attrs, name) ? node.attrs[name] : "" }
+proc box_of(node) { return has_key(node.attrs, "sandbox") ? u.words(u.lower(node.attrs["sandbox"])) : none }
+
+proc arrives(node) {
+    if number_of(node) != none or not is_frame(node) { return none }
+    alloc no := pane.ask(["inner", attribute(node, "name"), box_of(node)], none)
+    if no == none { return none }
+    node.inner := no
+    L.uid_of(node)
+    held[f"{no}"] := {node: node, name: attribute(node, "name"), box: box_of(node), loads: false, waits: false, used: false, size: [0, 0]}
+    append(order, no)
+    # which of its pages this page allows there
+    pane.rules[f"{0 - no}"] := proc(to, first) { return csp.may_have("frame", to, node, first) }
+    # (one that has been loaded once waits no more, as in Chromium)
+    return lead(node, L.may_script() and not has_key(node, "led") and u.lower(u.trim(attribute(node, "loading"))) == "lazy")
+}
+
+proc leaves(node) {
+    alloc no := number_of(node)
+    if no == none { return none }
+    dict_delete(node, "inner")
+    dict_delete(held, f"{no}")
+    dict_delete(pane.rules, f"{0 - no}")
+    order := [n for n in order if n != no]
+    pane.tell(["drop", no])
+    if not is_waiting() { calm := true }
+    return none
+}
+
+# All that stand in the page, for one that nobody has read out element by element.
+proc survey(node) {
+    if node.t == 1 and node.tag == "iframe" { arrives(node) }
+    if node.t == 1 and (node.tag == "noscript" and L.may_script()) { return none }
+    if has_key(node, "shadow") { survey(node.shadow) }
+    for k in node.kids { if k.t == 1 { survey(k) } }
+    return none
+}
+
+proc changed(node, name) {
+    alloc no := number_of(node)
+    if no == none { return none }
+    alloc f := held[f"{no}"]
+    if name == "name" or name == "sandbox" {
+        f.name := attribute(node, "name")
+        f.box := box_of(node)
+        pane.tell(["named", no, f.name, f.box])
+    } elif name == "srcdoc" or name == "src" and not has_key(node.attrs, "srcdoc") {
+        lead(node, f.waits)
+    } elif name == "loading" and f.waits and u.lower(u.trim(attribute(node, "loading"))) != "lazy" {
+        lead(node, false)
+    }
+    return none
+}
+
+# --- what is loaded there ---------------------------------------------------------------------------
+
+# Load what the element says, or (`waits`) once the user is near.
+proc lead(node, waits) {
+    alloc no := node.inner
+    alloc f := held[f"{no}"]
+    f.waits := waits
+    if waits { return none }
+    node.led := true
+    alloc w := L.ask_for("page", node)
+    if has_key(node.attrs, "srcdoc") { return fill(no, "about:srcdoc", string_bytes(node.attrs["srcdoc"]), "text/html;charset=utf-8", w) }
+    alloc src := u.trim(attribute(node, "src"))
+    alloc address := src == "" ? "" : L.in_page(src)
+    alloc p := url.parse(address)
+    if p == false or p.scheme in ["about", "javascript"] {
+        # nothing is there, and that at once
+        if f.loads or f.used { go_to(no, "about:blank", w) } else { L.happens(node, "load") }
+        return none
+    }
+    return go_to(no, address, w)
+}
+
+# Have the browser load this address into a frame, one of this page or another one of the window.
+proc go_to(no, address, w) {
+    alloc f := has_key(held, f"{no}") ? held[f"{no}"] : none
+    if f != none {
+        f.waits := false
+        f.used := true
+        f.loads := true
+    }
+    alloc low := u.lower(address)
+    if u.starts_with(low, "blob:") or u.starts_with(low, "data:") {
+        if f == none { return none }
+        # it is here already, or in the address
+        if not csp.may_have("frame", url.parse(address), f.node, false) { return fill(no, "about:blank", to_bytes([]), "text/html", w) }
+        if low[0] == "b" {
+            alloc blob := addresses.blob_at(address)
+            return blob == none ? fill(no, "about:blank", to_bytes([]), "text/html", w) : fill(no, address, blob[0], blob[1], w)
+        }
+        alloc r := net.fetch_data(address, url.parse(address))
+        return fill(no, address, r.body, has_key(r.headers, "content-type") ? r.headers["content-type"] : "text/plain", w)
+    }
+    pane.tell(["lead", no, address, L.said_of(w)])
+    return none
+}
+
+# Something that this page has itself is to be shown there. It belongs to this page, and what this one may not do
+# that one may not do.
+proc fill(no, address, bytes, kind, w) {
+    alloc f := held[f"{no}"]
+    f.used := true
+    f.loads := true
+    pane.tell(["fill", no, address, {bytes: bytes, type: kind, says: csp.texts(), base: L.base(), policy: w.policy}])
+    return none
+}
+
+# The browser says that a page is there now, or that nothing comes of what was asked for.
+proc loaded(no, is_there) {
+    if not has_key(held, f"{no}") { return none }
+    alloc f := held[f"{no}"]
+    f.loads := false
+    if is_there { L.happens(f.node, "load") }
+    return none
+}
+
+# Those that waited until the user is near. True when some still do.
+proc wake(is_near) {
+    alloc still := false
+    for no in [*order] {
+        if not has_key(held, f"{no}") or not held[f"{no}"].waits { continue }
+        alloc node := held[f"{no}"].node
+        if has_key(node, "style") and is_near(node) { lead(node, false) } else { still := true }
+    }
+    return still
+}
+
+# --- how large they are, and where ---------------------------------------------------------------------
+
+proc whole(v) { return floor(v + 0.5) }
+
+# The page was laid out: the browser hears how large each of them is.
+proc measure(root) {
+    for no in order {
+        alloc f := held[f"{no}"]
+        alloc size := [0, 0]
+        if root != false and has_key(f.node, "uid") {
+            alloc r := paint.rect_of(root, f.node)
+            if r != false {
+                alloc [x, y, w, h] := r[8][:4]
+                size := [u.max(0, whole(x + w) - whole(x)), u.max(0, whole(y + h) - whole(y))]
+            }
+        }
+        if size != f.size {
+            f.size := size
+            pane.tell(["sized", no, *size])
+        }
+    }
+    return none
+}
+
+# Which frame shows at this place of the window. `node` is the element that is there. none when it is
+# another one, or only its border.
+proc at(node, x, y) {
+    if not is_frame(node) or number_of(node) == none { return none }
+    for one in spots { if one[0] == node.inner and x >= one[5] and y >= one[6] and x < one[7] and y < one[8] { return one[0] } }
+    return none
+}
+
+# The page is drawn, with nothing where its frames are. `draw` does that again, which is needed when something is above
+# one of them or it is not shown as it is: with black and with white in all frames. From these two
+# one can tell how much of a frame shows at each point, and what is there besides.
+proc place(root, sx, sy, more, draw) {
+    alloc list := []
+    alloc parts := []
+    alloc c := gfx.picture()
+    for one in paint.framed() {
+        alloc no := number_of(one.node)
+        if no == none { continue }
+        alloc at := one.at
+        alloc clip := one.clip
+        alloc plain := at != none and not one.over and not more
+        if at == none {
+            # it is turned, or goes through a filter
+            alloc r := paint.rect_of(root, one.node)
+            if r == false { continue }
+            alloc [x, y, w, h, matrix] := r[8][:5]
+            alloc around := matrix == false ? [x, y, x + w, y + h] : moves.around(matrix, x, y, x + w, y + h)
+            at := [whole(around[0]) - sx, whole(around[1]) - sy, whole(around[2]) - sx, whole(around[3]) - sy]
+            clip := [0, 0, c.w, c.h]
+        }
+        alloc [x0, y0] := [u.max(0, u.max(at[0], clip[0])), u.max(0, u.max(at[1], clip[1]))]
+        alloc [x1, y1] := [u.min(c.w, u.min(at[2], clip[2])), u.min(c.h, u.min(at[3], clip[3]))]
+        if x1 <= x0 or y1 <= y0 { continue }
+        append(list, [no, at[0], at[1], at[2] - at[0], at[3] - at[1], x0, y0, x1, y1, none])
+        append(parts, plain)
+    }
+    if false in parts {
+        alloc shown := c.px[:]
+        paint.fill_frames(0xFF000000)
+        draw()
+        alloc dark := gfx.picture().px[:]
+        paint.fill_frames(0xFFFFFFFF)
+        draw()
+        paint.fill_frames(none)
+        alloc out := []
+        for i, one in list {
+            if not parts[i] {
+                alloc over := above(dark, gfx.picture().px, c.w, one[5:9])
+                if over == HIDDEN { continue }
+                one[9] := over
+            }
+            append(out, one)
+        }
+        list := out
+        bytes_copy(shown, 0, gfx.picture().px, 0, length(shown))
+    }
+    spots := list
+    if list != told {
+        told := list
+        pane.tell(["places", list])
+        return true
+    }
+    return false
+}
+
+alloc HIDDEN := to_bytes([0])
+
+# What is above a frame in this part of the picture: colours and how solid that is, none for nothing and HIDDEN
+# when nothing of the frame shows.
+proc above(dark, light, wide, part) {
+    alloc [x0, y0, x1, y1] := part
+    alloc out: Bytes := bytes_repeat(0, 4 * (x1 - x0) * (y1 - y0))
+    alloc black: Bytes := dark
+    alloc white: Bytes := light
+    alloc k := 0
+    alloc some := false
+    alloc shows := false
+    for y in y0..y1 {
+        alloc at := 4 * (y * wide + x0)
+        for _ in x0..x1 {
+            # (a filter that turns colours round makes black lighter than white: then it shows, but as it is)
+            alloc solid := 255 - abs(white[at + 1] - black[at + 1])
+            if solid != 255 { shows := true }
+            if solid != 0 {
+                some := true
+                out[k] := black[at]
+                out[k + 1] := black[at + 1]
+                out[k + 2] := black[at + 2]
+                out[k + 3] := solid
+            }
+            at += 4
+            k += 4
+        }
+    }
+    return not shows ? HIDDEN : some ? out : none
+}
