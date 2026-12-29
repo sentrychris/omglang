@@ -618,9 +618,9 @@ EOF
 mkdir -p "$TMPDIR_TEST/info"
 assert_every_path "file_info tells what is at a path, remove_dir takes an empty directory away" \
     "$TMPDIR_TEST/file_info.omg" \
-    "[file, 5, true, 256]
-[dir, dir]
-[, , ]
+    "[\"file\", 5, true, 256]
+[\"dir\", \"dir\"]
+[none, none, none]
 5
 5
 TypeError
@@ -656,7 +656,7 @@ assert_every_path "std/files walks a directory and removes it" \
 /b/e
 /b/two
 /three
-[a]
+[\"a\"]
 true" yes "$TMPDIR_TEST/info"
 
 if [ -z "$OMG_WINDOWS" ]; then
@@ -688,9 +688,9 @@ EOF
     assert_every_path "file_info and links, permissions and devices" \
         "$TMPDIR_TEST/file_links.omg" \
         "416
-[link, file]
-[link, dir]
-[link, ]
+[\"link\", \"file\"]
+[\"link\", \"dir\"]
+[\"link\", none]
 [4, 5]
 other
 3
@@ -720,15 +720,15 @@ EOF
     stat_lines() {
         local name what
         for name in file again link pipe dir; do
-            what=""
-            [ "$name" = pipe ] && what=pipe
+            what='""'
+            [ "$name" = pipe ] && what='"pipe"'
             if [ "$(uname -s)" = Darwin ]; then
                 echo "[$(/usr/bin/stat -f '%d, %i, %b, %l, %a, %m, %c' "$TMPDIR_TEST/stat/$name"), $what, $(/usr/bin/stat -f %k "$TMPDIR_TEST/stat/$name")]"
             else
                 echo "[$(stat -c '%d, %i, %b, %h, %X, %Y, %Z' "$TMPDIR_TEST/stat/$name"), $what, $(stat -c %o "$TMPDIR_TEST/stat/$name")]"
             fi
         done
-        echo "[other, char, true]"
+        echo "[\"other\", \"char\", true]"
     }
     assert_every_path "file_info says what the system's stat says" "$TMPDIR_TEST/file_stat.omg" \
         "$(stat_lines)" yes "$TMPDIR_TEST/stat"
@@ -747,7 +747,7 @@ for bad in [proc() { disk_space(3) }, proc() { disk_space("no/such/place") }] {
 }
 EOF
 assert_every_path "disk_space tells how full a disk is" "$TMPDIR_TEST/disk_space.omg" \
-    "[total, used, free, files, files_free, block_size]
+    "[\"total\", \"used\", \"free\", \"files\", \"files_free\", \"block_size\"]
 true
 true
 true
@@ -810,7 +810,7 @@ for bad in [proc() { file_set_owner(f + "/none", -1, -1) }, proc() { file_set_ow
 }
 EOF
     assert_every_path "user_ids and file_set_owner" "$TMPDIR_TEST/user_ids.omg" \
-        "[uid, gid, groups]
+        "[\"uid\", \"gid\", \"groups\"]
 [true, true, 5]
 [true, true, true]
 FileError.NotFound
@@ -924,28 +924,26 @@ ValueError
 TypeError"
     proc_status=""
     [ -e /proc/self/status ] && proc_status="
-[0, Uid: 12345 12345 12345 12345.Gid: 77 77 77 77.Groups: 29 44 .]
-[0, Uid: 12345 12345 12345 12345.Gid: 77 77 77 77.Groups: .]"
+[0, \"Uid: 12345 12345 12345 12345.Gid: 77 77 77 77.Groups: 29 44 .\"]
+[0, \"Uid: 12345 12345 12345 12345.Gid: 77 77 77 77.Groups: .\"]"
     expected="$refused
 root
 [12345, 78]
 [12345, 79]
 [1, 12345]
-[0, 12345.77.]
-[0, 12345.77.]$proc_status
-[0, no.]
-[0, hidden.]
+[0, \"12345.77.\"]
+[0, \"12345.77.\"]$proc_status
+[0, \"no.\"]
+[0, \"hidden.\"]
 false
-[0, hidden.]
+[0, \"hidden.\"]
 FileError.Denied
 FileError.Denied
-[0, ]
-[12346, hi
-ho
-]
+[0, \"\"]
+[12346, \"hi\\nho\\n\"]
 FileError.Denied
 ProcessError.NotFound
-[0, mine]
+[0, \"mine\"]
 true"
     if [ "$(id -u)" != 0 ] && [ -z "$as_root" ]; then
         expected="$refused
@@ -1028,15 +1026,15 @@ EOF
 mkdir -p "$TMPDIR_TEST/make_link"
 assert_every_path "make_link makes a link, and link_target reads it" "$TMPDIR_TEST/make_link.omg" \
     "true
-[link, link, link]
-[dir, , true]
-[one, sub, 9]
+[\"link\", \"link\", \"link\"]
+[\"dir\", none, true]
+[\"one\", \"sub\", 9]
 FileError.Exists
 FileError.WrongKind
 FileError.NotFound
 TypeError
 TypeError
-[one]" yes "$TMPDIR_TEST/make_link"
+[\"one\"]" yes "$TMPDIR_TEST/make_link"
 
 # files.copy: no rights that somebody has lent to a program, through no link in the way, twice.
 cat > "$TMPDIR_TEST/copy.omg" <<'EOF'
@@ -1130,20 +1128,20 @@ files.remove_tree(d)
 EOF
 if [ -z "$OMG_WINDOWS" ]; then
     assert_every_path "files.copy: permissions, links, and what is there already" "$TMPDIR_TEST/copy.omg" \
-        "[750, 755, 755]
-[in the way, precious, 700]
-[newer, file, new, precious]
-[two, 444, x, [link, more, x]]
-[in the way, FileError.Exists]
-[file, link, FileError.NotFound]
-[link, three, [now, sub, x]]
+        "[\"750\", \"755\", \"755\"]
+[\"in the way\", \"precious\", \"700\"]
+[\"newer\", \"file\", \"new\", \"precious\"]
+[\"two\", \"444\", \"x\", [\"link\", \"more\", \"x\"]]
+[\"in the way\", \"FileError.Exists\"]
+[\"file\", \"link\", \"FileError.NotFound\"]
+[\"link\", \"three\", [\"now\", \"sub\", \"x\"]]
 deep" yes
     for way in "" --vm; do
         assert_eq "files.copy: private folders stay private ($way)" "FileError.WrongKind
 /in/pipe' is no file
 false
  and is no file
-[711, 700, 644]" "$("$OMG_NATIVE" $way "$TMPDIR_TEST/copy_private.omg" 2>&1)"
+[\"711\", \"700\", \"644\"]" "$("$OMG_NATIVE" $way "$TMPDIR_TEST/copy_private.omg" 2>&1)"
     done
 fi
 
@@ -1207,13 +1205,13 @@ for keys in [["ab\x1b[Dc\r"], ["\x1b[3~x\x1bOPy\x1b[1;5C\r"], ["a", "\x1b", "[b\
 }
 EOF
     for way in "" --vm; do
-        assert_eq "term.secret takes keys as they are meant${way:+ ($way)}" "[abc] asked
-[xy] asked
-[a[b] asked
-[z] asked
-[ün] asked
-[right] asked
-[] asked" "$("$OMG_NATIVE" "$TMPDIR_TEST/secret_types.omg" "$OMG_NATIVE" "$way" "$TMPDIR_TEST/secret_asks.omg" "$TMPDIR_TEST/secret_out" 2>&1)"
+        assert_eq "term.secret takes keys as they are meant${way:+ ($way)}" "[\"abc\"] asked
+[\"xy\"] asked
+[\"a[b\"] asked
+[\"z\"] asked
+[\"ün\"] asked
+[\"right\"] asked
+[none] asked" "$("$OMG_NATIVE" "$TMPDIR_TEST/secret_types.omg" "$OMG_NATIVE" "$way" "$TMPDIR_TEST/secret_asks.omg" "$TMPDIR_TEST/secret_out" 2>&1)"
     done
 fi
 
@@ -1253,7 +1251,7 @@ if [ "$(uname)" = Linux ]; then
     cd "$TMPDIR_TEST/long_path" || exit 1
     assert_every_path "a relative path of 4,095 bytes" "$TMPDIR_TEST/long_path.omg" \
         "4095
-[4, true, here, file]
+[4, true, \"here\", \"file\"]
 [false, true, 1]
 FileError
 false" yes
@@ -1269,7 +1267,7 @@ for bad in [proc() { terminal_size(3) }, proc() { terminal_size(-1) }, proc() { 
 }
 EOF
 assert_every_path "terminal_size of what is no terminal" "$TMPDIR_TEST/terminal_size.omg" \
-    "[, , ]
+    "[none, none, none]
 ValueError
 ValueError
 TypeError" yes </dev/null
@@ -1320,7 +1318,7 @@ emit attempt(proc() { return make_dir(d + "/a/b/c") })
 emit is_dir(d + "/a/b/c")
 EOF
 mkdir -p "$TMPDIR_TEST/file_kinds"
-four_type_errors="[TypeError, TypeError, TypeError, TypeError]"
+four_type_errors="[\"TypeError\", \"TypeError\", \"TypeError\", \"TypeError\"]"
 assert_every_path "file builtins test the kinds of their arguments" "$TMPDIR_TEST/file_kinds.omg" \
     "$four_type_errors
 $four_type_errors
@@ -1330,7 +1328,7 @@ $four_type_errors
 $four_type_errors
 $four_type_errors
 $four_type_errors
-[TypeError, TypeError, 0]
+[\"TypeError\", \"TypeError\", \"0\"]
 FileError.NotFound
 FileError.Exists
 true
@@ -1379,7 +1377,7 @@ alloc big := string_bytes(list_join(list_repeat("x", 200000), ""))
 emit lost(big, "wb")
 EOF
     assert_every_path "writing a file to a full disk is an error" "$TMPDIR_TEST/full.omg" \
-        "[FileError.Full, FileError.Full, FileError.Full]
+        "[\"FileError.Full\", \"FileError.Full\", \"FileError.Full\"]
 FileError.Full" yes
     cat > "$TMPDIR_TEST/full_out.omg" <<'EOF'
 ;;;omg
@@ -1497,7 +1495,7 @@ two
 three
 oops
 [97, 98, 99]
-[defg, 0]
+[\"defg\", 0]
 four
 FileError.Exists" "$(printf 'abcdefg' | "$@" 2>&1 | tr -d '\r')"
 }
@@ -1927,6 +1925,13 @@ FileError.NotFound
 FileError.NotFound
 TypeError
 TypeError" yes "$TMPDIR_TEST/mv_a.txt" "$TMPDIR_TEST/mv_b.txt" "$TMPDIR_TEST/mv_c.txt"
+
+section "Values inside lists are shown as they are written in a program"
+
+# Random ones, of all kinds and with every character that needs care (decision 103).
+"$OMG_NATIVE" tests/lists/shown.omg 500 1 "$TMPDIR_TEST/shown.omg"
+assert_every_path "what is shown of 500 values is a program that has them" "$TMPDIR_TEST/shown.omg" \
+    "$(cat "$TMPDIR_TEST/shown.omg.text")" yes
 
 section "Every builtin can be called by its name"
 

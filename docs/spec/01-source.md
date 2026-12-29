@@ -71,7 +71,7 @@ capital letters are different. The [words of the language](grammar.md#tokens) ar
 alloc Count_2 := 1
 alloc count_2 := 2
 alloc type := "both"
-emit [Count_2, count_2, type]   # [1, 2, both]
+emit [Count_2, count_2, type]   # [1, 2, "both"]
 ```
 
 ```omg
