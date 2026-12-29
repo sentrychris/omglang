@@ -1,0 +1,244 @@
+;;;omg
+# A server that is replaced by a later version of itself while people use it (std/workers: listen, renew).
+# Run by tests/process.sh, once for each way of running a program:
+#
+#   renew_test DIR COMMAND...
+
+import "std/tasks" as tasks
+import "std/workers" as workers
+
+alloc DIR := args[1]
+alloc COMMAND := args[2:]
+alloc HOW := args[length(args) - 1]
+alloc ON_WINDOWS := executable_path()[1:2] == ":"
+alloc failed := []
+
+proc check(what, got, want) {
+    if got == want {
+        emit "ok: " + what
+    } else {
+        emit f"NOT OK: {what}: got {got}, want {want}"
+        append(failed, what)
+    }
+}
+proc text_of(path) { return file_exists(path) ? read_file(path) : "" }
+proc write(path, text) {
+    alloc h := file_open(path + ".new", "w")
+    file_write(h, text)
+    file_close(h)
+    file_rename(path + ".new", path)
+}
+# Is it so within ten seconds?
+proc soon(is_so) {
+    for i in 0..1000 {
+        if is_so() { return true }
+        sleep_ms(10)
+    }
+    return false
+}
+
+# --- the server ----------------------------------------------------------------
+
+if HOW == "--serve" {
+    # What it answers is in a file, which it reads once, as it begins.
+    alloc mine := text_of(DIR + "/settings")
+    if mine == "wrong" { raise("ValueError", "these settings are wrong") }
+    alloc listener := workers.listen("127.0.0.1", 0)
+    alloc other := mine == "more" ? workers.listen("localhost", 0) : none
+    proc answer(c) {
+        loop true {
+            alloc asked := bytes_to_string(tcp_read(c, 100))
+            if asked == "" { break }
+            if asked == "slow" { sleep_ms(1000) }
+            tcp_write(c, asked == "copy" ? "" + getpid() : mine)
+            if workers.leaving() { break }
+        }
+    }
+    write(DIR + "/port", tcp_local(listener))
+    if other != none { write(DIR + "/other", tcp_local(other)) }
+    alloc told := file_open(DIR + "/begun", "a")
+    file_write(told, f"{getpid()}\n")
+    file_close(told)
+    alloc options := {renew: "HUP", leave_ms: 5000}
+    alloc command := args[2:length(args) - 1]
+    # The interpreter is not said in `args`.
+    if length(command) > 1 { options.command := [*command, *args[1:]] }
+    workers.copies(proc(i) {
+        tasks.group(proc(g) {
+            if other != none { g.start(proc() { tasks.serve(other, answer) }) }
+            tasks.serve(listener, answer)
+        })
+    }, 2, options)
+    emit "over: " + mine
+    exit(0)
+}
+
+# --- who uses it ---------------------------------------------------------------
+
+proc port_of(address) {
+    alloc at := length(address) - 1
+    loop address[at] != ":" { at -= 1 }
+    return int(address[at + 1:])
+}
+proc connect(file := "/port") {
+    return tcp_connect("127.0.0.1", port_of(text_of(DIR + file)))
+}
+proc say(c, what) {
+    tcp_write(c, what)
+    return bytes_to_string(tcp_read(c, 100))
+}
+proc ask(what, file := "/port") {
+    alloc c := connect(file)
+    try { return say(c, what) } finally { tcp_close(c) }
+}
+# The numbers of the versions that have begun.
+proc begun() {
+    alloc numbers := []
+    alloc n := 0
+    for c in text_of(DIR + "/begun") {
+        if c == "\n" {
+            append(numbers, n)
+            n := 0
+        } else { n := n * 10 + int(c) }
+    }
+    return numbers
+}
+
+proc test() {
+    write(DIR + "/settings", "one")
+    alloc err := file_open(DIR + "/errors", "w")
+    alloc p := process_start([*COMMAND, DIR, *COMMAND, "--serve"], {stdout: "pipe", stderr: err})
+    file_close(err)
+    try { use(p) } finally { process_kill(p.pid, true) }
+}
+
+proc use(p) {
+    alloc errors := DIR + "/errors"
+    check("it begins", soon(proc() { return text_of(DIR + "/port") != "" and length(begun()) == 1 }), true)
+    check("and answers", ask("who"), "one")
+    alloc count := {}
+    alloc lost := []
+    alloc more := true
+    alloc slow := []
+    alloc kept := connect()
+    check("a connection that stays", say(kept, "a"), "one")
+    tasks.group(proc(g) {
+        # Somebody asks all the time.
+        for i in 0..4 {
+            g.start(proc() {
+                loop more {
+                    try {
+                        alloc said := ask("who")
+                        count[said] := (has_key(count, said) ? count[said] : 0) + 1
+                    } except e { append(lost, e) }
+                    sleep_ms(1)
+                }
+            })
+        }
+        g.start(proc() { append(slow, ask("slow")) })
+        sleep_ms(200)
+
+        write(DIR + "/settings", "two")
+        process_signal(p.pid, "HUP")
+        check("a later version does the work", soon(proc() { return has_key(count, "two") }), true)
+        check("the former ones finish what they do", [soon(proc() { return length(slow) == 1 }), slow], [true, ["one"]])
+        check("one that stays gets an answer more", [say(kept, "a"), length(tcp_read(kept, 100))], ["one", 0])
+        tcp_close(kept)
+        count := {}
+        sleep_ms(100)
+        check("then only the later one answers", dict_keys(count), ["two"])
+
+        write(DIR + "/settings", "wrong")
+        process_signal(p.pid, "HUP")
+        check("one that cannot begin is said", soon(proc() { return "ended before it had begun" in text_of(errors) }), true)
+        check("why, too", "these settings are wrong" in text_of(errors), true)
+        count := {}
+        sleep_ms(100)
+        check("and the former one goes on", dict_keys(count), ["two"])
+
+        write(DIR + "/settings", "more")
+        process_signal(p.pid, "HUP")
+        check("one that listens in one more place", soon(proc() { return has_key(count, "more") }), true)
+        check("answers there", ask("who", "/other"), "more")
+
+        check("no question was lost", lost, [])
+
+        # It is started again when it crashes. Those whom it was answering then have lost their connection.
+        alloc numbers := begun()
+        process_signal(numbers[length(numbers) - 1], "KILL")
+        check("it is started again", soon(proc() { return length(begun()) > length(numbers) }), true)
+        check("and answers as before", soon(proc() {
+            try { return ask("who", "/other") == "more" } except _: NetError { return false }
+        }), true)
+        sleep_ms(100)
+        lost := []
+
+        write(DIR + "/settings", "four")
+        process_signal(p.pid, "HUP")
+        check("one place fewer", soon(proc() { return has_key(count, "four") }), true)
+        check("nobody listens there", soon(proc() {
+            try { ask("who", "/other") } except err: NetError { return "NetError.Refused" in err }
+            return false
+        }), true)
+        more := false
+    })
+    check("nor any here", lost, [])
+
+    # Those that have begun something finish it, when all is to end.
+    alloc said := []
+    alloc began := clock_ms()
+    tasks.group(proc(g) {
+        g.start(proc() { append(said, ask("slow")) })
+        sleep_ms(200)
+        process_signal(p.pid, "TERM")
+    })
+    check("the last question is answered", said, ["four"])
+    alloc out := bytes_to_string(tcp_read(p.stdout, 1000))
+    check("all ends in order", process_wait(p.process, 20000), 0)
+    check("and not only when time is over", clock_ms() - began < 4500, true)
+    loop true {
+        alloc some := bytes_to_string(tcp_read(p.stdout, 1000))
+        if some == "" { break }
+        out += some
+    }
+    check("each version came to its end", out, "over: two\nover: more\nover: four\nover: one\n")
+    if length(failed) > 0 { emit text_of(errors) }
+}
+
+# As systemd starts a service that has a .socket file: the listening socket is there already.
+proc test_systemd() {
+    alloc listener := tcp_listen("127.0.0.1", 0)
+    for file in ["port", "begun"] { file_remove(DIR + "/" + file) }
+    write(DIR + "/settings", "five")
+    alloc p := process_start(["/bin/sh", "-c", "LISTEN_PID=$$ exec \"$@\"", "sh", *COMMAND, DIR, *COMMAND, "--serve"],
+        {stdout: "null", fds: {"3": listener}, env: {LISTEN_FDS: "1"}})
+    alloc address := tcp_local(listener)
+    tcp_close(listener)
+    try {
+        check("a service begins", soon(proc() { return length(begun()) == 1 }), true)
+        check("it listens on the socket that was there", text_of(DIR + "/port"), address)
+        check("and answers there", ask("who"), "five")
+        write(DIR + "/settings", "six")
+        process_signal(p.pid, "HUP")
+        check("its later version, too", soon(proc() { return ask("who") == "six" }), true)
+        process_signal(p.pid, "TERM")
+        check("it ends", process_wait(p.process, 10000), 0)
+    } finally { process_kill(p.pid, true) }
+}
+
+# There are no such signals: nothing is renewed, and all else is as elsewhere.
+proc test_windows() {
+    alloc listener := workers.listen("127.0.0.1", 0)
+    alloc said := []
+    workers.copies(proc(i) { if i == 0 { tcp_write(tcp_connect("127.0.0.1", port_of(tcp_local(listener))), "here") } }, 2, {renew: "HUP", leave_ms: 100})
+    check("the copies run", bytes_to_string(tcp_read(tcp_accept(listener), 100)), "here")
+}
+
+for one in ON_WINDOWS ? [test_windows] : [test, test_systemd] {
+    try { one() } except e {
+        emit "NOT OK: an error: " + e
+        append(failed, e)
+    }
+}
+emit length(failed) == 0 ? "all passed" : "" + length(failed) + " failed"
+exit(length(failed) == 0 ? 0 : 1)

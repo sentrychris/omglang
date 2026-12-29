@@ -26,7 +26,8 @@
 # item and what was wrong, for the first item that has one.
 #
 # `crew` starts copies that stay, for work that comes one piece after the other. `copies` is for servers: each
-# copy answers connections, and another one takes the place of one that crashes.
+# copy answers connections, and another one takes the place of one that crashes. Such a server can also become a newer
+# version of itself while people use it.
 #
 # Where programs cannot copy themselves (JavaScript, through C on Windows,
 # and on Windows after `ffi_open`), and with one worker, the work is done here,
@@ -382,11 +383,82 @@ alloc _QUICK_MS := 1000                 # a copy that ends sooner has not really
 alloc _QUICK_ENDS := 5                  # so many of those in a row are too many
 alloc _LAST_MS := 10000                 # so long they have to end
 
+# --- sockets that are handed on
+#
+# To its next version a program hands its listening sockets as the numbers from 3 on, and behind them one over which
+# the two talk. The variable _HANDED has the names of the listening sockets, each in a line. What the new one says,
+# each in a line: "listen NAME", it needs one more and is to be started again with it; "uses NAME" for each that it
+# has taken; "ready", it does the work now. The former one says only "d": this one is to end in its turn.
+#
+# From systemd they are the numbers from 3 on too, with their count in LISTEN_FDS.
+
+alloc _HANDED := "OMG_LISTENING"
+alloc _program := executable_path()     # as it is at the start: later there can be another file
+alloc _open := []                       # {name, socket} of what `listen` has given
+alloc _found := none                    # the same, with `port`, of what was handed to us and nobody has asked for
+alloc _former := -1                     # the version before, or -1
+alloc _leaves := false                  # is this a copy that is to take no more work?
+
+# The listening socket for this address, as `tcp_listen(host, port)` gives it. When somebody has handed one to this
+# program, it is that one: its former version (`renew` of `copies`), or systemd, which opens the sockets of a service
+# that has a `.socket` file. There the address in that file counts.
+#
+#     # (not run)
+#     alloc listener := workers.listen("0.0.0.0", 8080)
+proc listen(host: String, port: Int): Int {
+    if _found == none { _take_over() }
+    alloc name := f"{port} {host}"
+    alloc at := -1
+    for i, one in _found { if one.name == name { at := i } }
+    # What systemd has opened has no name: the one with this port, or else the next.
+    if at < 0 { for i, one in _found { if at < 0 and one.name == "" and one.port == port { at := i } } }
+    if at < 0 { for i, one in _found { if at < 0 and one.name == "" { at := i } } }
+    if at < 0 and _former >= 0 {
+        # The former version opens it, so that it can hand it to those that come later, and starts this one again.
+        tcp_write(_former, f"listen {name}\n")
+        tcp_poll([_former], [], _LAST_MS)
+        raise("NetError", f"workers.listen: the former version does not open port {port} of '{host}'")
+    }
+    alloc socket := 0
+    if at < 0 { socket := tcp_listen(host, port) } else {
+        socket := _found[at].socket
+        _found := [one for i, one in _found if i != at]
+    }
+    append(_open, {name: name, socket: socket})
+    return socket
+}
+
+proc _take_over() {
+    _found := []
+    alloc names := env_get(_HANDED)
+    if names != none {
+        names := _lines(names)
+        # Programs that this one starts see the variable too, but get no sockets.
+        try { _former := tcp_connect(f"fd:{3 + length(names)}", 0) } except _: NetError { return none }
+        for i, name in names { append(_found, {name: name, port: 0, socket: tcp_listen(f"fd:{3 + i}", 0)}) }
+    } elif env_get("LISTEN_PID") == "" + getpid() {
+        for i in 0.._digits(env_get("LISTEN_FDS") ?? "") {
+            try {
+                alloc socket := tcp_listen(f"fd:{3 + i}", 0)
+                append(_found, {name: "", port: _port_of(tcp_local(socket)), socket: socket})
+            } except _: NetError { }        # not one that takes connections
+        }
+    }
+    return none
+}
+
+# The number behind the last colon; 0 for a socket that is a file.
+proc _port_of(address) {
+    alloc at := length(address)
+    loop at > 0 and address[at - 1] != ":" { at -= 1 }
+    return at == 0 ? 0 : _digits(address[at:])
+}
+
 # Does `work(i)` in several copies of this program at once, with 0, 1, 2 and so on for `i`: one for each
 # processor, or `n` of them. For servers, which share a listening socket:
 #
 #     # (not run)
-#     alloc listener := tcp_listen("0.0.0.0", 8080)
+#     alloc listener := workers.listen("0.0.0.0", 8080)
 #     workers.copies(proc(i) { tasks.serve(listener, talk) })
 #
 # The system gives each connection to one of them. What they work with is their own; they share
@@ -398,129 +470,320 @@ alloc _LAST_MS := 10000                 # so long they have to end
 #
 # When the program is asked to end (Ctrl-C, or by the system), `work` is cancelled in all copies where it waits, as
 # by `std/tasks`, and `copies` returns when they have ended, after ten seconds at most. They also end when this program is no longer there.
-proc copies(work: Proc | Dict, n: Int? := none) {
+# To let them finish what they have begun, say how long that may take, with `leave_ms`.
+#
+# The options are a dict with any of these:
+#
+# - `leave_ms`: when the program is asked to end, the copies first stop listening where `listen` listens, and have so
+#   many milliseconds for the connections that they have. Whoever asks twice does not want to wait: then it ends as above.
+# - `renew`: a signal, such as `"HUP"`, at which this program is started once more, from its file as it is then. So it can be a new
+#   version, and it reads its settings again. As soon as that one calls `copies` in its turn, it does the work: it is
+#   handed the sockets that `listen` gave, and nobody who connects is turned away. The copies here leave as above, with
+#   30 seconds if `leave_ms` does not say otherwise. If the new one ends before it has come so far, because its settings are
+#   wrong perhaps, that is said on standard error, and nothing has changed. This program stays for as long as a
+#   later version works, with the same number, so what has started it need not know of all this. On Windows there
+#   are no such signals, and nothing happens.
+# - `command`: what to start then, a list as for `process_start`. Without it, it is this program as it was called.
+#
+#     # (not run)
+#     workers.copies(serve, workers.count(), {renew: "HUP", leave_ms: 10000})
+proc copies(work: Proc | Dict, n: Int? := none, options: Dict := {}) {
+    for name in options {
+        if name not in ["renew", "leave_ms", "command"] { raise("ValueError", f"workers.copies: there is no option '{name}', only renew, leave_ms and command") }
+    }
     if n == none { n := count() }
     if n < 1 { raise("ValueError", "workers.copies: at least one copy") }
-    alloc all := [{number: i, socket: -1, pid: 0, began: 0, quick: 0, again: 0, said: ""} for i in 0..n]
-    alloc before := interrupted()
-    for one in all {
-        if _begin(one, all, work) == false {
-            if one.number > 0 { break }
-            work(0)                     # there are no copies on this system
-            return none
-        }
-    }
-    alloc last := -1                    # when those that are left are ended by force
-    try {
-        loop length([one for one in all if one.socket >= 0 or (last < 0 and one.again > 0)]) > 0 {
-            alloc now := clock_ms()
-            if last < 0 and interrupted() > before {
-                last := now + _LAST_MS
-                _tell_to_end(all)
-            }
-            if last >= 0 and now > last { break }
-            for one in all {
-                if last < 0 and one.again > 0 and one.again <= now and _begin(one, all, work) == false { one.again := now + 1000 }
-            }
-            alloc ready := tcp_poll([one.socket for one in all if one.socket >= 0], [], 100)[0]
-            for one in all {
-                if one.socket in ready { _hear(one, last < 0) }
-            }
-        }
-    } finally {
-        if length([one for one in all if one.socket >= 0]) > 0 {
-            if last < 0 {
-                _tell_to_end(all)
-                tasks.shielded(_LAST_MS, proc() {
-                    alloc until := clock_ms() + _LAST_MS - 500
-                    loop length([one for one in all if one.socket >= 0]) > 0 and clock_ms() < until {
-                        alloc ready := tcp_poll([one.socket for one in all if one.socket >= 0], [], 100)[0]
-                        for one in all {
-                            if one.socket in ready { _hear(one, false) }
-                        }
-                    }
-                })
-            }
-            for one in all {
-                if one.socket < 0 { continue }
-                tcp_close(one.socket)
-                try { process_kill(one.pid, true) } except _ { }
-            }
-        }
-    }
-    return none
+    if _found == none { _take_over() }
+    for one in _found { tcp_close(one.socket) }         # the new version does not listen there
+    _found := []
+    _Server(work, n, options).run()
 }
 
-proc _tell_to_end(all) {
-    for one in all {
-        if one.socket >= 0 { try { tcp_finish(one.socket) } except _ { } }
-    }
-}
+# Is this a copy that is to take no more work, since the program is to end or a later version does the work? A server that
+# keeps connections open for more requests asks this after each answer, and hangs up if so.
+proc leaving(): Bool { return _leaves }
 
-# Read what a copy says: at its end a letter, and with an "e" its error. Without a word it has crashed.
-proc _hear(one, more) {
-    alloc part := to_bytes([])
-    try { part := tcp_read(one.socket, 65536) } except _ { }
-    if length(part) > 0 {
-        one.said += bytes_to_string(part)
+class _Server {
+    proc init(work, n, options) {
+        self.work := work
+        self.all := [{number: i, socket: -1, pid: 0, began: 0, quick: 0, again: 0, said: "", until: -1} for i in 0..n]
+        self.renew := has_key(options, "renew") ? options.renew : none
+        self.leave_ms := has_key(options, "leave_ms") ? _of_leaving(options.leave_ms) : none
+        self.command := has_key(options, "command") ? options.command : none
+        self.works := true               # do the copies here do the work, or a later version?
+        self.versions := []              # those that run: {socket, process, pid, ready, said, uses, until}
+        self.leaves := false             # is all to end when the last connection has?
+        self.last := -1                  # when those that are left are ended by force
+    }
+
+    proc run() {
+        alloc asked := interrupted()
+        alloc action := none
+        if self.renew != none { try { action := signal_action(self.renew, "count") } except _: ProcessError.Unsupported { } }
+        for one in self.all {
+            if self.begin(one) == false {
+                if one.number > 0 { break }
+                self.work(0)                    # there are no copies on this system
+                return none
+            }
+        }
+        if _former >= 0 { self.tell_former(list_join([f"uses {one.name}\n" for one in _open], "") + "ready\n") }
+        try {
+            loop self.goes_on() {
+                alloc now := clock_ms()
+                if self.last < 0 and interrupted() > asked {
+                    asked := interrupted()
+                    if self.leave_ms != none and not self.leaves { self.leave() } else { self.end_all() }
+                }
+                # Only the first version starts others, so that it stays, whatever they do.
+                if action != none and self.renew in signals_seen() and self.last < 0 and not self.leaves and _former < 0 { self.start_version() }
+                if self.last >= 0 and now > self.last { break }
+                self.look_after(now)
+                self.hear(100)
+            }
+        } finally {
+            self.finish()
+            if action != none { signal_action(self.renew, action) }
+        }
         return none
     }
-    tcp_close(one.socket)
-    one.socket := -1
-    one.again := 0
-    if one.said == "r" { return none }
-    alloc why := one.said == "" ? "it crashed, was ended by force, or called exit()" : one.said[1:]
-    if one.said == "" { try { why += f" (exit code {process_wait(one.pid, 1000)})" } except _: ValueError | ProcessError { } }
-    one.quick := clock_ms() - one.began < _QUICK_MS ? one.quick + 1 : 0
-    _say(f"workers.copies: copy {one.number} has ended: {why}")
-    if more {
-        if one.quick == _QUICK_ENDS { raise("RuntimeError", f"workers.copies: copy {one.number} ended {_QUICK_ENDS} times as soon as it had begun: {why}") }
-        one.again := clock_ms() + (one.quick == 0 ? 1 : 50 << one.quick)
-    }
-}
 
-# Starts it. False when the system does not.
-proc _begin(one, all, work) {
-    alloc pair := none
-    alloc pid := -1
-    try {
-        pair := tcp_pair()
-        pid := fork()
-    } except _ { }
-    if pid == 0 {
-        _is_copy := true
-        tasks._apart(proc() {
-            alloc said := "r"
-            try {
-                tcp_close(pair[0])
-                for other in all { if other.socket >= 0 { tcp_close(other.socket) } }
-                tasks.group(proc(g) {
-                    # The other side says nothing. When it can be read, this is to end, or the program has.
-                    g.start(proc() {
-                        tcp_poll([pair[1]], [], -1)
+    proc goes_on() {
+        for one in self.all { if one.socket >= 0 or self.works and self.last < 0 and one.again > 0 { return true } }
+        return length(self.versions) > 0
+    }
+
+    # Ends those whose time is over, and starts again those that have crashed.
+    proc look_after(now) {
+        for one in self.all {
+            if one.socket >= 0 and one.until >= 0 and now > one.until { self.over(one) }
+            if self.works and self.last < 0 and one.again > 0 and one.again <= now and self.begin(one) == false { one.again := now + 1000 }
+        }
+        for one in self.versions { if one.until >= 0 and now > one.until { self.over(one) } }
+    }
+    # First it is told to end, and a second later it is ended.
+    proc over(one) {
+        if one.told {
+            try { process_kill(one.pid, true) } except _ { }
+        } else {
+            try { tcp_finish(one.socket) } except _ { }
+        }
+        one.told := true
+        one.until := clock_ms() + 1000
+    }
+
+    proc hear(ms) {
+        alloc sockets := [one.socket for one in self.all if one.socket >= 0] + [one.socket for one in self.versions]
+        if _former >= 0 and self.last < 0 { append(sockets, _former) }
+        alloc ready := tcp_poll(sockets, [], ms)[0]
+        for one in self.all { if one.socket in ready { self.hear_copy(one) } }
+        for one in self.versions { if one.socket in ready { self.hear_version(one) } }
+        if _former in ready {
+            if _read_some(_former) == "" { self.end_all() } elif not self.leaves { self.leave() }
+        }
+    }
+
+    # --- the end ---
+
+    proc end_all() {
+        self.last := clock_ms() + _LAST_MS + (length(self.versions) > 0 ? 2000 : 0)
+        for one in self.all { if one.socket >= 0 { try { tcp_finish(one.socket) } except _ { } } }
+        for one in self.versions { try { tcp_finish(one.socket) } except _ { } }
+    }
+
+    # Nobody takes more connections, and all end with the last one that they have.
+    proc leave() {
+        self.leaves := true
+        self.copies_leave()
+        for one in self.versions { if one.ready { self.let_leave(one) } else { self.forget(one) } }
+    }
+    proc copies_leave() {
+        self.works := false
+        for one in self.all { if one.socket >= 0 { self.let_leave(one) } }
+    }
+    proc let_leave(one) {
+        if one.until >= 0 { return none }
+        one.until := clock_ms() + (self.leave_ms ?? 30000)
+        try { tcp_write(one.socket, "d") } except _ { }
+    }
+
+    # After an error, or when time is over.
+    proc finish() {
+        if self.goes_on() and self.last < 0 {
+            self.end_all()
+            tasks.shielded(_LAST_MS, proc() {
+                loop self.goes_on() and clock_ms() < self.last - 500 { self.hear(100) }
+            })
+        }
+        for one in self.all + self.versions {
+            if one.socket < 0 { continue }
+            tcp_close(one.socket)
+            try { process_kill(one.pid, true) } except _ { }
+        }
+    }
+
+    # --- copies ---
+
+    # Read what a copy says: at its end a letter, and with an "e" its error. Without a word it has crashed.
+    proc hear_copy(one) {
+        alloc part := _read_some(one.socket)
+        if part != "" {
+            one.said += part
+            return none
+        }
+        tcp_close(one.socket)
+        one.socket := -1
+        one.again := 0
+        alloc code := none                      # asked for in any case, so that the system can forget the copy
+        try { code := process_wait(one.pid, 1000) } except _: ValueError | ProcessError { }
+        if one.said == "r" or one.until >= 0 { return none }
+        alloc why := one.said[1:]
+        if one.said == "" { why := "it crashed, was ended by force, or called exit()" + (code == none ? "" : f" (exit code {code})") }
+        one.quick := clock_ms() - one.began < _QUICK_MS ? one.quick + 1 : 0
+        _say(f"workers.copies: copy {one.number} has ended: {why}")
+        if self.last < 0 {
+            if one.quick == _QUICK_ENDS { raise("RuntimeError", f"workers.copies: copy {one.number} ended {_QUICK_ENDS} times as soon as it had begun: {why}") }
+            one.again := clock_ms() + (one.quick == 0 ? 1 : 50 << one.quick)
+        }
+        return none
+    }
+
+    # Starts it. False when the system does not.
+    proc begin(one) {
+        alloc pair := none
+        alloc pid := -1
+        try {
+            pair := tcp_pair()
+            pid := fork()
+        } except _ { }
+        if pid == 0 {
+            _is_copy := true
+            tasks._apart(proc() {
+                alloc said := "r"
+                try {
+                    for h in [pair[0], _former] + [other.socket for other in self.all + self.versions] { if h >= 0 { tcp_close(h) } }
+                    tasks.group(proc(g) {
+                        # When there is nothing more to read, this is to end, or the program has. A "d": it is to leave.
+                        g.start(proc() {
+                            loop _read_some(pair[1]) != "" {
+                                _leaves := true
+                                for own in _open { try { tcp_close(own.socket) } except _: ValueError { } }
+                            }
+                            g.cancel()
+                        })
+                        self.work(one.number)
                         g.cancel()
                     })
-                    work(one.number)
-                    g.cancel()
-                })
-            } except err {
-                said := "e" + err
-            } finally {
-                try { tcp_write(pair[1], said) } finally { exit(said == "r" ? 0 : 1) }
-            }
-        })
+                } except err {
+                    said := "e" + err
+                } finally {
+                    try { tcp_write(pair[1], said) } finally { exit(said == "r" ? 0 : 1) }
+                }
+            })
+        }
+        if pair != none { tcp_close(pair[1]) }
+        if pid < 0 {
+            if pair != none { tcp_close(pair[0]) }
+            return false
+        }
+        one.socket := pair[0]
+        one.pid := pid
+        one.began := clock_ms()
+        one.again := 0
+        one.said := ""
+        one.until := -1
+        one.told := false
+        return true
     }
-    if pair != none { tcp_close(pair[1]) }
-    if pid < 0 {
-        if pair != none { tcp_close(pair[0]) }
-        return false
+
+    # --- later versions of the program ---
+
+    proc start_version() {
+        # One that has not begun yet makes room.
+        for one in self.versions { if not one.ready { self.forget(one) } }
+        _open := [own for own in _open if tasks._is_closed(own.socket) == false]
+        alloc pair := tcp_pair()
+        try {
+            alloc fds := {}
+            for i, one in [*_open, {socket: pair[1]}] { fds["" + (3 + i)] := one.socket }
+            alloc p := process_start(self.command ?? _own_command(), {dir: current_dir, fds: fds, env: {OMG_LISTENING: list_join([one.name for one in _open], "\n")}})
+            append(self.versions, {socket: pair[0], process: p.process, pid: p.pid, ready: false, said: "", uses: [], until: -1, told: false})
+        } except err {
+            tcp_close(pair[0])
+            _say("workers.copies: the new version cannot be started: " + err)
+        } finally { tcp_close(pair[1]) }
     }
-    one.socket := pair[0]
-    one.pid := pid
-    one.began := clock_ms()
-    one.again := 0
-    one.said := ""
-    return true
+
+    proc hear_version(one) {
+        alloc part := _read_some(one.socket)
+        if part == "" { return self.version_ended(one) }
+        one.said += part
+        loop "\n" in one.said {
+            alloc end := str_find(one.said, "\n")
+            alloc line := one.said[:end]
+            one.said := one.said[end + 1:]
+            if line[:5] == "uses " { append(one.uses, line[5:]) }
+            if line == "ready" { self.version_begins(one) }
+            if line[:7] == "listen " { return self.one_more(one, line[7:]) }
+        }
+        return none
+    }
+
+    proc version_begins(one) {
+        if one.ready { return none }
+        one.ready := true
+        if self.works { self.copies_leave() }
+        for other in self.versions { if other.ready and other.pid != one.pid { self.let_leave(other) } }
+        for own in _open { if own.name not in one.uses { tcp_close(own.socket) } }
+        _open := [own for own in _open if own.name in one.uses]
+    }
+
+    # It listens where nobody has yet.
+    proc one_more(one, name) {
+        self.forget(one)
+        alloc space := str_find(name, " ")
+        try {
+            append(_open, {name: name, socket: tcp_listen(name[space + 1:], int(name[:space]))})
+        } except err {
+            _say("workers.copies: the new version did not begin, the former one goes on: " + err)
+            return none
+        }
+        return self.start_version()
+    }
+
+    proc version_ended(one) {
+        self.versions := [other for other in self.versions if other.pid != one.pid]
+        tcp_close(one.socket)
+        alloc code := process_wait(one.process, 5000)
+        if self.last >= 0 or self.leaves or one.until >= 0 or one.ready and code == 0 { return none }
+        if one.ready {
+            _say(f"workers.copies: the later version has ended (exit code {code}) and is started again")
+            self.start_version()
+        } else { _say(f"workers.copies: the new version ended before it had begun (exit code {code}), the former one goes on") }
+        return none
+    }
+
+    proc forget(one) {
+        self.versions := [other for other in self.versions if other.pid != one.pid]
+        tcp_close(one.socket)
+        try { process_kill(one.pid, true) } except _ { }
+        process_wait(one.process, 5000)
+    }
+
+    proc tell_former(text) { try { tcp_write(_former, text) } except _: NetError { } }
+}
+
+proc _of_leaving(leave_ms: Int): Int { return leave_ms }
+
+# This program as it was called.
+proc _own_command() {
+    alloc source := args[0][-4:] == ".omg"
+    return [_program, *(source ? args : args[1:])]
+}
+
+# What has come, "" at the end.
+proc _read_some(socket) {
+    try { return bytes_to_string(tcp_read(socket, 65536)) } except _: NetError { return "" }
 }
 
 proc _say(text: String) {
