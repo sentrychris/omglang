@@ -14,12 +14,12 @@ Keyboards and mice on Bluetooth: which ones this computer knows, and getting to 
 Without anything it says how the adapter is, and lists the devices that this computer knows. A
 DEVICE is meant by its name or by its address, such as `C4:0F:08:12:34:56`.
 
-- `look`: which devices are near and want to be found, until `Ctrl+C`. Most have to be told so:
-  hold their button for Bluetooth, or that for switching on, until a light blinks
+- `look`: which devices are near and want to be found, for two minutes or until `Ctrl+C`. Most have to
+  be told so: hold their button for Bluetooth, or that for switching on, until a light blinks
 - `pair DEVICE`: gets to know this one. A keyboard mostly wants a number, which is shown here and
   typed there, with Enter behind it. From then on it comes back by itself, also after a restart
 - `connect DEVICE`: this one shall be here now
-- `leave DEVICE`: not now, until somebody says `connect`
+- `leave DEVICE`: not now, until somebody says `connect` or the computer starts again
 - `forget DEVICE`: this computer does not know it any more. To use it again, it has to be paired anew
 - `off`: the radio stays off until somebody says `omg-bluetooth on`, also after a restart
 - `firmware FILE`: keeps the file of its maker that an adapter needs, see below
@@ -36,9 +36,12 @@ that programs imitate, among them Google's Bluetooth program Bumble.
   cannot be used
 - Adapters on USB; those inside of notebooks are on USB as well. An adapter from Intel, such as that of the
   Wireless-AC 9461, 9462 and 9560, needs a file of its maker. The one for these three, `ibt-17-16-1.sfi`,
-  comes with OMG OS, in `/usr/lib/firmware/intel`, with the licence of Intel beside it. For others
-  `omg-bluetooth` says which file is missing and where it is. Adapters of other makers work when they
-  need no file
+  comes with OMG OS, in `/usr/lib/firmware/intel`, with the licence of Intel beside it. For the
+  Wireless-AC 8260, 8265 and 9260 and the Wi-Fi 6 AX200 and AX201 `omg-bluetooth` says which file is
+  missing and where it is. Newer ones of Intel, such as the AX210, do not work yet. Adapters of other
+  makers work when they need no file
+- With two adapters the first one that works is used, so another one can be plugged in when that inside of
+  the computer does not work
 - Everything goes encrypted. A device that wants to speak without that is turned away
 
 The keys of the devices are in a file that only root may read. What strangers send by radio is read by a
