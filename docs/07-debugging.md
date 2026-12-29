@@ -17,6 +17,7 @@ problems second.
 | Line by line | F5 in VS Code, or `omg-debug foo.omg`                |
 | Native binary | `omg --build --debug`, then gdb or perf; strace      |
 | Where the time goes | `omg --profile foo.omg`                        |
+| What never ran | `omg --cover foo.omg`, `omg --test --cover`         |
 
 The most useful tool is the second-last idea in that table turned into
 a habit: **run the program another way**. There are four ways to run
@@ -516,6 +517,37 @@ Run under valgrind:
 omg --build foo.omg foo --target c
 valgrind --error-exitcode=1 ./foo
 ```
+
+## What never ran
+
+`omg --cover` runs a program as `omg` does and says which of its statements never ran. With `omg --test --cover`
+that is about all tests together, so it shows what none of them looks at:
+
+```sh
+omg --cover foo.omg [args...]
+omg --test --cover [path...]
+```
+
+```
+  ran  statements  file
+  60%         3/5  main.omg
+                   never ran: 7-8
+  83%       10/12  parts/area.omg
+                   never ran: 3:33, 11
+  76%       13/17  all 2 files
+```
+
+- `7-8` are lines of which no statement ran, with what stands between them. `3:33` is the statement at column 33 of line
+  3, where another statement did run: in `if shape.kind == "circle" { return 1 }` the `return`.
+- Declarations are not counted, and neither is what can never run, as in `if false { ... }`.
+- The standard library is left out (`--std` takes it in), and so are packages of others and, with `--test`, the
+  test files.
+- `--at-least 80` makes `omg` fail when less than 80 percent ran, for scripts.
+- `--lcov FILE` writes the lines in the format of lcov, which editors (Coverage Gutters in VS Code) and services such as
+  Codecov read.
+
+The report of `--cover` goes to standard error, and the exit code is the program's. It works on the interpreter
+(`omg --vm --cover`) too. A high number says that lines ran, not that somebody checked what they did.
 
 ## Performance
 
