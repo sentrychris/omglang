@@ -249,6 +249,9 @@ should be checked. The kernel says so only in its messages.
 - `chkdsk` says little on the screen. All that it has corrected is in a file on the disk itself:
   `tests/foreign/ntfs_test.omg chkdsk IMAGE` shows it. Copy a disk before `chkdsk /f`, or what was
   wrong is gone. A disk for Windows is a `.vhd` that `diskpart` attaches (`tests/foreign/windows.ps1`).
+- Windows packs files as its own programs (`compact /exe`) only where its filter "Wof" looks at the disk. On a
+  Windows Server that is `C:` alone until `fltmc attach Wof X:`, elsewhere `compact` does nothing, and says so
+  only on the screen. Where the filter is missing such files are zeros. `ntfs_test ways DISK` counts them.
 - The windows of the kernel's own terminal cannot wait for a program: `mkdir` and `cd` there do
   not work in a directory that `omg-mount` looks after. Tests need a program for that.
 - A disk that the kernel at hand cannot read, such as the older XFS: unpack Ubuntu's packages
