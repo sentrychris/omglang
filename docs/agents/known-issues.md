@@ -68,8 +68,6 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 
 ## macOS
 
-- Windows and sound are not there: `window_open` and `audio_open` raise
-  SystemError.Unsupported.
 - `omg --build --debug` and `--steps` are for Linux and Windows, raw programs
   for Linux.
 - What browsers download has to be let through by hand
