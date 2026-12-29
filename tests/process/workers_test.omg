@@ -5,6 +5,7 @@
 #   workers_test DIR COMMAND...
 
 import "std/list" as list
+import "std/tasks" as tasks
 import "std/workers" as workers
 
 alloc DIR := args[1]
@@ -128,13 +129,99 @@ proc test_handles() {
     tcp_close(pair[1])
 }
 
+class Point {
+    proc init(x, y) {
+        self.x := x
+        self.y := y
+    }
+}
+
+proc error_of(work) {
+    try { work() } except e { return e }
+    return none
+}
+
+proc kind_of(work) {
+    alloc e := error_of(work)
+    return e == none ? none : e[:str_find(e, ":")]
+}
+
+proc test_crew() {
+    alloc c := workers.crew(proc(what) {
+        if what == "who" { return getpid() }
+        if what == "end" { exit(3) }
+        if what == "error" { raise("KeyError", "tea") }
+        if what == "for ever" { loop true { } }
+        if what == "a proc" { return test_crew }
+        if what is Point { return Point(what.y, what.x) }
+        return what + what
+    }, 2, [Point])
+    alloc first := c.ask("who")
+    check("a crew stays", [c.ask("who") for _ in 0..10], list_repeat(first, 10))
+    check("... and is not this program", first != getpid(), true)
+    alloc large := list_join(list_repeat("abcdefgh", 50000), "")
+    check("large pieces", c.ask(large) == large + large, true)
+    alloc p := c.ask(Point(1, [2]))
+    check("objects", [p.x, p.y], [[2], 1])
+    check("its errors are raised here", error_of(proc() { c.ask("error") }), "KeyError: tea")
+    check("no procs come back", kind_of(proc() { c.ask("a proc") }), "TypeError")
+    check("... and none go there", kind_of(proc() { c.ask(test_crew) }), "TypeError")
+    check("one that ends", kind_of(proc() { c.ask("end") }), "RuntimeError")
+    check("... is replaced", [c.ask(3), c.ask(4), c.ask(5)], [6, 8, 10])
+    process_kill(c.ask("who"), true)
+    check("one that was ended while it had nothing to do", soon(proc() { try { return c.map([1, 2, 3, 4]) == [2, 4, 6, 8] } except _ { return false } }), true)
+    check("map gives its errors", error_of(proc() { c.map([1, 2, "error", 4]) }), "KeyError: tea")
+    check("map goes on", c.map(["a", 1, [2]]), ["aa", 2, [2, 2]])
+    # A crew in a task, and one that is made there.
+    check("in a task", tasks.group(proc(g) { return c.ask(21) }), 42)
+    check("made in a task", tasks.group(proc(g) {
+        alloc other := workers.crew(proc(x) { return x + 1 }, 1)
+        alloc out := [other.ask(1), other.ask(2)]
+        other.close()
+        return out
+    }), [2, 3])
+    c.close()
+    check("closed", kind_of(proc() { c.ask(1) }), "ValueError")
+    c.close()
+}
+
+# Procs of a server, without the server.
+proc test_servers() {
+    alloc base := DIR + "/server"
+    workers.copies(proc(i) { note(base + i, f"{i}") }, 3)
+    check("each copy does its part", [text_of(base + i) for i in 0..3], ["0", "1", "2"])
+    # The second time it stays long enough.
+    workers.copies(proc(i) {
+        note(base + "again", "x")
+        if text_of(base + "again") == "x" { exit(5) }
+    }, 1)
+    check("another one takes its place", text_of(base + "again"), "xx")
+    alloc said := error_of(proc() { workers.copies(proc(i) { note(base + "bad", "x") raise("KeyError", "tea") }, 1) })
+    check("one that cannot begin", [said[:12], str_find(said, "KeyError: tea") > 0], ["RuntimeError", true])
+    check("... was tried five times", text_of(base + "bad"), "xxxxx")
+    said := error_of(proc() {
+        tasks.within(ON_WINDOWS ? 3000 : 500, proc() {
+            workers.copies(proc(i) {
+                try {
+                    note(base + "long" + i, "begun")
+                    sleep_ms(60000)
+                } finally { note(base + "long" + i, " and ended") }
+            }, 2)
+        })
+    })
+    check("a server with a limit", said[:12], "TimeoutError")
+    check("... ends in order", [text_of(base + "long" + i) for i in 0..2], ["begun and ended", "begun and ended"])
+    check("no copies, no work", kind_of(proc() { workers.copies(proc(i) { }, 0) }), "ValueError")
+}
+
 alloc said := ""
 if ON_WINDOWS { try { for h in tcp_pair() { tcp_close(h) } } except e { said := e[0:10] } }
 if said != "" {
     check("no pairs through C on Windows", said, "ValueError")
     check("the work is done here", workers.map(proc(x) { return getpid() }, [1, 2]), [getpid(), getpid()])
+    check("that of a crew too", workers.crew(proc(x) { return getpid() + x }).map([1, 2]), [getpid() + 1, getpid() + 2])
 } else {
-    for test in [test_copies, test_ends, test_orphans, test_handles] {
+    for test in [test_copies, test_ends, test_orphans, test_handles, test_crew, test_servers] {
         try { test() } except e {
             emit "NOT OK: an error: " + e
             append(failed, e)

@@ -9904,6 +9904,10 @@ static void omg_kids_clear(void) {
 }
 #endif
 
+#ifdef OMG_COROUTINES
+static void omg_co_forked(void);
+#endif
+
 /* fork() — POSIX fork. Returns 0 in the child and the child's PID in
  * the parent (or panics on failure). */
 static Value omg_builtin_fork(void) {
@@ -9933,6 +9937,9 @@ static Value omg_builtin_fork(void) {
             omg_sig_pipe[0] = omg_sig_pipe[1] = -1;
             omg_sig_pipe_make();
         }
+#ifdef OMG_COROUTINES
+        omg_co_forked();
+#endif
     }
     return omg_int((int64_t)pid);
 #endif
@@ -12710,6 +12717,8 @@ static OmgCo *omg_co_of(Value v, const char *what) {
     return (OmgCo *)v.v.c->captured;
 }
 
+static OmgClosure *omg_co_copied;    /* after fork(), in the copy, the task that called it */
+
 /* Go on with it, with a value for the co_rest() at which it stands or an error to be
  * raised there; both are given away. True when it stands still once more, false when it
  * has ended. */
@@ -12747,6 +12756,10 @@ static Value omg_co_run(OmgCo *c, Value value, OmgStr *fail) {
     int more = c->state == OMG_CO_RESTS;
     if (!more) omg_stack_free(c);
     omg_dec(shell);
+    if (omg_co_copied == shell.v.c) {
+        omg_co_copied = NULL;
+        return omg_int(more);
+    }
     return omg_bool(more);
 }
 
@@ -12838,6 +12851,20 @@ static Value omg_builtin_co_wait(Value until) {
     omg_co_check();
     omg_inc(until);
     return omg_co_back(omg_co_pause(until));
+}
+
+/* fork() was called in a task, and this is the copy. The task stands still at once, and
+ * co_run() gives 1 instead of true, which tells whoever runs the tasks before the copy does
+ * anything. (On top of a call of C it cannot; then that is so the next time.) */
+static void omg_co_forked(void) {
+    if (!omg_co_task) return;
+    omg_co_copied = omg_co_task->shell;
+    int held = omg_co_held;
+    for (OmgCo *c = omg_co_now; !held && c != omg_co_task;) {
+        c = c->back;
+        held = c->held;
+    }
+    if (!held) omg_dec(omg_co_back(omg_co_pause(omg_int(0))));
 }
 
 /* In a task others go on while it sleeps. */
