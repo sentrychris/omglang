@@ -9443,7 +9443,8 @@ static Value omg_builtin_tcp_read(Value h, Value maxbytes) {
     if (maxbytes.tag != OMG_INT) omg_panic("TypeError", "tcp_read() expects an integer max_bytes");
     if (maxbytes.v.i < 0) omg_panic("ValueError", "tcp_read: max_bytes must be non-negative");
     OmgTcpEntry e = omg_stream_get(h.v.i, OMG_H_WRITE, "tcp_read");
-    size_t cap = (size_t)maxbytes.v.i;
+    /* No system hands out more than this in one go, whatever a program says it would take. */
+    size_t cap = maxbytes.v.i > 16777216 ? 16777216 : (size_t)maxbytes.v.i;
     if (cap == 0) return omg_bytes_from("", 0);
     unsigned char *buf = (unsigned char *)malloc(cap);
     if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
