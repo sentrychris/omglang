@@ -608,3 +608,18 @@ fi
 assert_stdout "a list of 9000 items and a dict of 3000 that are written out, on the VM" "15000" "$OMG_NATIVE" --vm "$TMPDIR_TEST/long_list.omg"
 "$OMG_NATIVE" --build "$TMPDIR_TEST/long_list.omg" "$TMPDIR_TEST/long_list" >/dev/null 2>&1
 assert_stdout "... in a build" "15000" "$TMPDIR_TEST/long_list"
+
+# The compiler looked for a constant in each part of an expression, from the whole
+# down: a sum of 45,000 terms took a minute.
+{
+    echo 'alloc x := 1'
+    printf 'emit x'
+    awk 'BEGIN { for (i = 1; i < 45000; i++) printf " + x" }'
+    echo
+} > "$TMPDIR_TEST/long_sum.omg"
+sum_from=$SECONDS
+"$OMG_NATIVE" --compile "$TMPDIR_TEST/long_sum.omg" "$TMPDIR_TEST/long_sum.omgb" >/dev/null 2>&1 &
+sum_pid=$!
+while kill -0 $sum_pid 2>/dev/null && [ $((SECONDS - sum_from)) -lt 30 ]; do sleep 0.2; done
+kill $sum_pid 2>/dev/null
+assert_stdout "a sum of 45,000 terms is compiled soon" "45000" "$OMG_NATIVE" --vm "$TMPDIR_TEST/long_sum.omgb"
