@@ -55,7 +55,7 @@ emit share(12, 0)               # 12
 ```
 
 Behind the name `err` and a colon stands the kind of error it is meant for. Errors of other
-kinds go on as if there were no `try`. That is what you want: a misspelt name is an error
+kinds go on as if there were no `try`. That is what you want: `share("cake", 4)` is an error
 too, and it should not be mistaken for a cake without guests. `err` is a text with the kind
 and the message.
 
@@ -180,8 +180,8 @@ emit file_exists("no such file")        # false
 ## Finding a mistake
 
 - Read the message from below, and look at the line it names.
-- `omg --check program.omg` finds misspelt names, wrong numbers of values in calls and values
-  of the wrong kind, without running anything.
+- `omg --check program.omg` finds calls with too few values or too many, fields that an object
+  does not have and values of the wrong kind, without running anything.
 - Put `emit f"here: {width}"` where you want to know what a variable holds.
 - `facts width > 0` ends the program with an AssertionError when it is not so. It says what
   you take for granted, and shows when you are wrong about it.

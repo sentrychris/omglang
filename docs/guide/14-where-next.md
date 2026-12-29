@@ -1,45 +1,7 @@
-# 12. Where next
+# 14. Where next
 
-You know enough now for most programs. This page has what is left of the language in short, and
+You know enough now for most programs. This page has a few things that you may need one day, and
 where to read on.
-
-## Classes
-
-When a dict has procs that belong to it, make a class. `self` is the object at hand, and needs
-not be named as a parameter:
-
-```omg
-;;;omg
-class Account {
-    alloc balance := 0
-
-    proc init(owner) { self.owner := owner }
-
-    proc pay_in(amount) {
-        if amount <= 0 { raise("ValueError", "nothing to pay in") }
-        self.balance += amount
-    }
-
-    proc text() { return f"{self.owner} has {self.balance}" }
-}
-
-class Savings extends Account {
-    alloc interest := 0.02
-
-    proc end_of_year() { self.pay_in(round(self.balance * self.interest)) }
-}
-
-alloc a := Savings("Ada")
-a.pay_in(500)
-a.end_of_year()
-emit a.text()                   # Ada has 510
-emit a is Account               # true
-```
-
-`alloc` in a class gives each object a value to begin with, and `init` runs when one is made.
-`extends` takes over everything from another class, and `super.text()` calls what a method there
-was before. Many OMG programs have no class at all. A dict is enough while it only holds
-values.
 
 ## Speed
 
@@ -66,8 +28,8 @@ without a compiler.
 
 ## Packages
 
-A program that others are to use, or a module, can be a package. `omg-pkg` finds, installs and
-publishes them: [Packages](../13-packages.md).
+Modules that others have written come as packages. `omg-pkg` finds, installs and publishes them:
+[Packages](../13-packages.md).
 
 ## In a web page
 
