@@ -68,6 +68,7 @@ BESIDE=(
     ui
     edit
     lsp
+    debugger
     term
     files
     settings
