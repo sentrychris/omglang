@@ -92,6 +92,7 @@ BESIDE=(
     films
     gameboy
     h265
+    heaac
     space
     planned
     tryout
