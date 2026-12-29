@@ -961,19 +961,24 @@ static const char *omg_win_part(unsigned long e) {
 }
 
 /* e is what GetLastError or WSAGetLastError says. */
+/* What the system says about an error of its own, in UTF-8. */
+static void omg_win_text(unsigned long e, char *text, int size) {
+    wchar_t wtext[256];
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, wtext, 256, NULL);
+    while (n > 0 && (wtext[n - 1] == L'\r' || wtext[n - 1] == L'\n' || wtext[n - 1] == L' ')) n--;
+    if (n == 256) n--;
+    wtext[n] = 0;
+    if (n == 0 || WideCharToMultiByte(CP_UTF8, 0, wtext, -1, text, size, NULL, NULL) <= 0) strcpy(text, "error");
+}
+
 OMG_NORETURN static void omg_fail_win(const char *group, unsigned long e, const char *fmt, ...) {
     char what[512], kind[64], text[512];
-    wchar_t wtext[256];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(what, sizeof(what), fmt, ap);
     va_end(ap);
     snprintf(kind, sizeof(kind), "%s%s", group, omg_win_part(e));
-    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, wtext, 256, NULL);
-    while (n > 0 && (wtext[n - 1] == L'\r' || wtext[n - 1] == L'\n' || wtext[n - 1] == L' ')) n--;
-    if (n == 256) n--;
-    wtext[n] = 0;
-    if (n == 0 || WideCharToMultiByte(CP_UTF8, 0, wtext, -1, text, (int)sizeof(text), NULL, NULL) <= 0) strcpy(text, "error");
+    omg_win_text(e, text, (int)sizeof(text));
     omg_panicf(kind, "%s: %s (os error %lu)", what, text, e);
 }
 #endif
@@ -5125,7 +5130,8 @@ static int omg_os_link_there(int at, const char *path) {
  * that this makes. */
 static FILE *omg_os_fopen(int at, const char *path, const char *mode, int allowed) {
 #ifdef _WIN32
-    if (omg_os_link_there(at, path)) { errno = mode[0] == 'x' ? EEXIST : EACCES; return NULL; }
+    if (omg_os_link_there(at, path)) { errno = mode[0] == 'x' ? EEXIST : ELOOP; return NULL; }
+    if (!path[0]) { errno = ENOENT; return NULL; }
     /* Always binary: text mode would rewrite line endings. */
     const wchar_t *wm = L"rb";
     if (mode[0] == 'w') wm = strchr(mode, '+') ? L"wb+" : L"wb";
@@ -7013,7 +7019,7 @@ static Value omg_builtin_file_open3(Value path, Value mode, Value allowed) {
     else if (fm[0] == 'x') errno = EEXIST;
     else fp = omg_os_own_stream(own, fm[0] != 'r');
 #ifdef _WIN32
-    if (!fp && errno == EACCES && omg_os_is_dir(at, full)) errno = EISDIR;
+    if (!fp && errno == EACCES && omg_os_is_dir(at, full)) errno = fm[0] == 'x' ? EEXIST : EISDIR;
 #endif
 #ifndef _WIN32
     /* Unix opens a directory to read, and then cannot read from it. */
@@ -7408,6 +7414,30 @@ static Value omg_builtin_file_set_times(Value path, Value read, Value written) {
     return omg_builtin_file_set_times4(path, read, written, omg_bool(1));
 }
 
+#ifdef _WIN32
+/* Is there a folder with this name? A link to one is none. */
+static int omg_real_dir(const char *path) {
+    DWORD a = omg_os_attrs(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY;
+}
+
+/* Why nothing could be made at `path`. Some calls say no more than that
+ * something is wrong when it is a place below a file: that is not there. */
+static DWORD omg_place_why(const char *path, DWORD why) {
+    size_t n = strlen(path);
+    if (why != ERROR_INVALID_PARAMETER) return why;
+    while (n > 0 && path[n - 1] != '/' && path[n - 1] != '\\') n--;
+    if (n < 2) return why;
+    char *folder = (char *)malloc(n);
+    if (!folder) return why;
+    memcpy(folder, path, n - 1);
+    folder[n - 1] = 0;
+    DWORD a = omg_os_attrs(folder);
+    free(folder);
+    return a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY) ? ERROR_PATH_NOT_FOUND : why;
+}
+#endif
+
 /* make_hard_link(old, new): one more name for a file, which is as much its
  * name as the first. For a link: for the link itself. */
 static Value omg_builtin_make_hard_link(Value old, Value path) {
@@ -7417,7 +7447,7 @@ static Value omg_builtin_make_hard_link(Value old, Value path) {
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(was), *wn = omg_os_wide(full);
     int ok = w && wn && CreateHardLinkW(wn, w, NULL);
-    DWORD e = GetLastError();
+    DWORD e = ok ? 0 : omg_place_why(full, GetLastError());
     free(w);
     free(wn);
     if (!ok) { SetLastError(e); omg_path_panic("make_hard_link: cannot make", at, full); }
@@ -7945,11 +7975,26 @@ static Value omg_builtin_file_rename(Value old_path, Value new_path) {
         free(wnew);
         omg_panicf("FileError.NotFound", "cannot rename '%s': invalid path", full_old);
     }
-    BOOL ok = MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING);
-    DWORD err = ok ? 0 : GetLastError();
+    /* What has the new name already is replaced, as on other systems: a file by a
+     * file and an empty folder by a folder. Windows would also put a folder where
+     * a file is, and no folder where another is. */
+    int folder = omg_real_dir(full_old);
+    DWORD there = folder ? omg_os_attrs(full_new) : INVALID_FILE_ATTRIBUTES;
+    DWORD err = 0;
+    if (there != INVALID_FILE_ATTRIBUTES && !(there & FILE_ATTRIBUTE_DIRECTORY)) err = ERROR_DIRECTORY;
+    else if (!MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING)) err = omg_place_why(full_new, GetLastError());
+    if ((err == ERROR_ACCESS_DENIED || err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) && omg_real_dir(full_new)) {
+        if (!folder) {
+            if (omg_os_attrs(full_old) != INVALID_FILE_ATTRIBUTES) err = 336;       /* ERROR_DIRECTORY_NOT_SUPPORTED */
+        } else if (!RemoveDirectoryW(wnew)) {
+            if (GetLastError() == ERROR_DIR_NOT_EMPTY) err = ERROR_DIR_NOT_EMPTY;
+        } else {
+            err = MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING) ? 0 : GetLastError();
+        }
+    }
     free(wnew);
     free(wold);
-    if (!ok) {
+    if (err) {
         omg_fail_win("FileError", err, "cannot rename '%s'", full_old);
     }
 #else
@@ -8309,6 +8354,15 @@ static int omg_unix_addr(Value host, OmgUnixAddr *sa, const char *what) {
 #define OMG_REFUSED()     (errno == ECONNREFUSED)
 #endif
 
+#ifdef _WIN32
+static int omg_win_there(const char *path) {
+    wchar_t *w = omg_os_wide(path);
+    int there = w && GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES;
+    free(w);
+    return there;
+}
+#endif
+
 /* A socket's file stays when its server ends. When nobody answers there,
  * it is one of those and makes way; any other file is not ours. */
 static int omg_unix_left_over(const OmgUnixAddr *sa) {
@@ -8399,6 +8453,15 @@ static Value omg_unix_listen(const OmgUnixAddr *sa, const char *host) {
         else errno = EADDRINUSE;
 #endif
     }
+#ifdef _WIN32
+    if (r != 0) {
+        /* Without the folder it is a "network that is down". */
+        char folder[sizeof(sa->path) + 4];
+        int e = WSAGetLastError();
+        snprintf(folder, sizeof(folder), "%s/..", sa->path);
+        WSASetLastError(omg_win_there(folder) ? e : ERROR_PATH_NOT_FOUND);
+    }
+#endif
     if (r == 0) r = listen(fd, 511);
 #ifndef _WIN32
     int e = errno;
@@ -8419,6 +8482,10 @@ static Value omg_unix_connect(const OmgUnixAddr *sa, const char *host) {
     if (connect(fd, (const struct sockaddr *)sa, OMG_UNIX_LEN) != 0) {
         int why = OMG_SOCK_ERROR();
         omg_sock_close(fd);
+#ifdef _WIN32
+        /* It says "refused" when there is no such file. */
+        if (!omg_win_there(sa->path)) why = ERROR_FILE_NOT_FOUND;
+#endif
         omg_fail_sock("NetError", why, "tcp_connect: cannot connect to '%s'", host);
     }
     omg_sock_prepare(fd);
@@ -10481,8 +10548,10 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
         if (!wcmd || !CreateProcessW(NULL, wcmd, NULL, NULL, TRUE,
                                        opt->group ? CREATE_NEW_PROCESS_GROUP : 0, NULL, wdir, &si, &pi)) {
             err->code = (long)GetLastError();
-            err->what = err->code == ERROR_DIRECTORY ? "cannot enter" : "cannot start";
-            err->name = err->code == ERROR_DIRECTORY ? dir : l->items[0].v.s->data;
+            /* ERROR_DIRECTORY, or what a name gives that cannot be one */
+            int there = !wdir || (err->code != ERROR_DIRECTORY && GetFileAttributesW(wdir) != INVALID_FILE_ATTRIBUTES);
+            err->what = there ? "cannot start" : "cannot enter";
+            err->name = there ? l->items[0].v.s->data : dir;
             ok = 0;
         } else {
             CloseHandle(pi.hThread);
@@ -11447,14 +11516,17 @@ static Value omg_builtin_ffi_open(Value path) {
     }
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(path.v.s->data);
-    if (!w) omg_panic("SystemError.NotFound", "ffi_open: invalid UTF-8 path");
+    if (!w) omg_panic("SystemError", "ffi_open: invalid UTF-8 path");
     void *load[2] = {w, NULL};
     omg_on_first(omg_load, load);
     HMODULE h = (HMODULE)load[1];
     DWORD err = h ? 0 : GetLastError();
     free(w);
     if (!h) {
-        omg_fail_win("SystemError", err, "ffi_open: cannot load '%s'", path.v.s->data);
+        /* Not NotFound: a library that this one needs may be what is missing. */
+        char text[512];
+        omg_win_text(err, text, (int)sizeof(text));
+        omg_panicf("SystemError", "ffi_open: cannot load '%s': %s (os error %lu)", path.v.s->data, text, err);
     }
     return omg_int((int64_t)(uintptr_t)h);
 #else
