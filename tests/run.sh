@@ -47,6 +47,7 @@ BESIDE=(
     video
     builtins
     driver
+    fmt
     repl
     syntax
     types
