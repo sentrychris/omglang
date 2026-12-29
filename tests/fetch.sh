@@ -89,8 +89,8 @@ if omg_linux && ft_there python3 && ft_there unshare && unshare -rm mount --bind
     if ft_start "$FT_W/deaf.log" python3 tests/fetch/deaf.py 21009 127.0.0.2 127.0.0.3; then
         ft_dial() { unshare -rm sh -c 'mount --bind "$0" /etc/hosts && exec "$@"' "$FT_W/hosts" "$FT_W/dial" "$@" 2>&1; }
         assert_eq "an address that says nothing costs 300 ms when the name has another one" "127.0.0.1:21009" "$(ft_dial two.test 21009 20000 290 5000)"
-        assert_eq "when none says anything it takes as long as was allowed" "TimeoutError: cannot connect to dead.test:21009: no answer in time" "$(ft_dial dead.test 21009 1200 1190 8000)"
-        assert_eq "one address gets all of the time" "TimeoutError: cannot connect to 127.0.0.2:21009: no answer in time" "$(ft_dial 127.0.0.2 21009 700 690 7000)"
+        assert_eq "when none says anything it takes as long as was allowed" "NetError.Timeout: cannot connect to dead.test:21009: no answer in time" "$(ft_dial dead.test 21009 1200 1190 8000)"
+        assert_eq "one address gets all of the time" "NetError.Timeout: cannot connect to 127.0.0.2:21009: no answer in time" "$(ft_dial 127.0.0.2 21009 700 690 7000)"
     fi
     ft_stop
 else
@@ -152,9 +152,9 @@ hello
 407
 hello
 3
-[TlsError, NetError]
+[NetError.Tls, NetError]
 [-1, true]
-[NetError, NetError]" "$(http_proxy=http://127.0.0.1:21005 https_proxy=127.0.0.1:21005 within 60 "$FT_W/proxies" $FT_ARGS 2>&1 | tr -d '\r')"
+[NetError, NetError.Refused]" "$(http_proxy=http://127.0.0.1:21005 https_proxy=127.0.0.1:21005 within 60 "$FT_W/proxies" $FT_ARGS 2>&1 | tr -d '\r')"
         assert_eq "what the first one was asked" "ready
 GET http://127.0.0.1:21003/hello?environment HTTP/1.1 | nobody
 GET http://127.0.0.1:21003/hello?named HTTP/1.1 | nobody
@@ -186,7 +186,7 @@ if ft_there python3; then
     until (exec 3<>/dev/tcp/127.0.0.1/21001) 2>/dev/null || [ $FT_TRIES -ge 100 ]; do sleep 0.1; FT_TRIES=$((FT_TRIES + 1)); done
     assert_eq "read, saved, and one that is not there" "café
 3000000
-HttpError
+NetError.Http
 false" "$(within 60 "$FT_W/files-test" http://127.0.0.1:21001 "$FT_W/files" 2>&1 | tr -d '\r')"
     assert_eq "what was saved is what was there" "" "$(cmp "$FT_W/www/big" "$FT_W/files/big" 2>&1)"
 else
