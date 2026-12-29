@@ -1,7 +1,8 @@
 # tools/os/kernel/pcm.omg
 #
 # What all sound cards have in common: a record for each, and the ring of samples
-# between the program that plays and the driver that takes them to the card.
+# between the program that plays and the driver that takes them to the card. A card with
+# a microphone has a second record for what it hears, with a ring in the other direction.
 #
 # Cards have numbers, as on Linux. The first is /dev/dsp, the next /dev/dsp1. One on
 # USB comes and goes (usb_sound.omg), and its number is given to the next one that
@@ -17,6 +18,8 @@ alloc SND_MOST         := 4               # cards
 alloc PCM_FRAME        := 4               # bytes: left, right
 alloc PCM_RATE         := 48_000
 alloc PCM_RING         := 32_768          # bytes: 170 ms
+alloc EAR_RING         := 131_072         # of a microphone, 680 ms: what is not fetched in
+                                          # time is lost, and the disk can take a moment
 alloc CHAN_SOUND       := 50              # there is room in one of the rings again
 
 alloc SC_NUMBER        := 0
@@ -44,7 +47,12 @@ alloc SC_RIGHT         := 144
 alloc SC_ID            := 152             # 16 bytes: a short name, as in /proc/asound/cards
 alloc SC_NAME          := 168             # 80 bytes: a name for people
 alloc SC_DRIVER        := 248             # the driver's own record of it, or 0
-alloc SC_SIZE          := 256
+alloc SC_EAR           := 256             # the record for what the card hears, or 0
+alloc SC_HEARS         := 264             # 1: this is such a record
+alloc SC_LOST          := 272             # of that one: frames that came when there was no room
+alloc SC_LEVEL         := 280             # and how loud it records, 0 to 100, usually 50
+alloc SC_MUTE          := 288             # of a card: it has only a microphone
+alloc SC_SIZE          := 296
 
 alloc SC_ID_MOST       := 16
 alloc SC_NAME_MOST     := 80
@@ -91,8 +99,26 @@ proc snd_add(kind, id_s, name) {
     return c
 }
 
+# The card has a microphone as well. Returns the record for it, or 0. It gets its ring when
+# a program wants to hear something.
+proc snd_add_ear(c) {
+    alloc e := kcalloc(SC_SIZE)
+    if e == 0 { return 0 }
+    __poke64(e + SC_HEARS, 1)
+    __poke64(e + SC_LEVEL, 50)
+    __poke64(e + SC_NUMBER, __peek64(c + SC_NUMBER))
+    __poke64(e + SC_KIND, __peek64(c + SC_KIND))
+    __poke64(c + SC_EAR, e)
+    return e
+}
+
+# Bytes of a record's ring.
+proc snd_ring_size(c) {
+    return __peek64(c + SC_HEARS) != 0 ? EAR_RING : PCM_RING
+}
+
 proc snd_free(c) {
-    dma_free(__peek64(c + SC_RING), PCM_RING)
+    if __peek64(c + SC_RING) != 0 { dma_free(__peek64(c + SC_RING), snd_ring_size(c)) }
     if __peek64(c + SC_PAGE) != 0 { kfree(__peek64(c + SC_PAGE)) }
     return kfree(c)
 }
@@ -100,6 +126,7 @@ proc snd_free(c) {
 # The card is gone. Whoever waits for room learns it from pcm_put. The driver must not
 # use the record afterwards.
 proc snd_gone(c) {
+    snd_deaf(c)
     alloc flags := hal_irq_save()
     __poke64(c + SC_GONE, 1)
     pcm_stop(c)
@@ -107,6 +134,16 @@ proc snd_gone(c) {
     alloc over := snd_over(c)
     hal_irq_restore(flags)
     if over { snd_free(c) }
+    return 0
+}
+
+# Only its microphone is gone. Whoever waits for samples learns it from dsp_read.
+proc snd_deaf(c) {
+    alloc flags := hal_irq_save()
+    alloc e := __peek64(c + SC_EAR)
+    __poke64(c + SC_EAR, 0)
+    hal_irq_restore(flags)
+    if e != 0 { snd_gone(e) }
     return 0
 }
 
@@ -125,7 +162,7 @@ proc snd_closed(c) {
 # other could find the same and free it as well.
 proc snd_over(c) {
     if __peek64(c + SC_GONE) == 0 or __peek64(c + SC_OPEN) != 0 { return false }
-    __poke64(snd_table + __peek64(c + SC_NUMBER) * 8, 0)
+    if __peek64(c + SC_HEARS) == 0 { __poke64(snd_table + __peek64(c + SC_NUMBER) * 8, 0) }
     return true
 }
 
@@ -189,6 +226,45 @@ proc pcm_waiting(c) {
     alloc n := __peek64(c + SC_HAVE) + __peek64(c + SC_MARK)
     hal_irq_restore(flags)
     return n
+}
+
+# === For Whoever Listens ====================================================
+#
+# pcm_start and pcm_stop work for the record of a microphone, too. Between the two the
+# driver has the card listen.
+
+# Fetch up to `bytes` bytes, whole frames, the oldest first. Returns how many there were.
+proc ear_take(e, to, bytes) {
+    alloc flags := hal_irq_save()               # or the driver could throw away what is copied
+    alloc n := min2(__peek64(e + SC_HAVE), bytes) & (0 - PCM_FRAME)
+    alloc ring := __peek64(e + SC_RING)
+    alloc head := __peek64(e + SC_HEAD)
+    alloc part := min2(n, EAR_RING - head)
+    __memcpy(to, ring + head, part)
+    __memcpy(to + part, ring, n - part)
+    __poke64(e + SC_HEAD, (head + n) & (EAR_RING - 1))
+    __poke64(e + SC_HAVE, __peek64(e + SC_HAVE) - n)
+    hal_irq_restore(flags)
+    return n
+}
+
+# For the driver, with interrupts off: `bytes` bytes more have been heard, whole frames and
+# less than the ring has room for. The oldest go when nobody has fetched them.
+proc ear_put(e, from, bytes) {
+    if __peek64(e + SC_STARTED) == 0 or bytes <= 0 { return 0 }
+    alloc over := __peek64(e + SC_HAVE) + bytes - EAR_RING
+    if over > 0 {
+        __poke64(e + SC_HEAD, (__peek64(e + SC_HEAD) + over) & (EAR_RING - 1))
+        __poke64(e + SC_HAVE, __peek64(e + SC_HAVE) - over)
+        __poke64(e + SC_LOST, __peek64(e + SC_LOST) + __udiv(over, PCM_FRAME))
+    }
+    alloc ring := __peek64(e + SC_RING)
+    alloc at := (__peek64(e + SC_HEAD) + __peek64(e + SC_HAVE)) & (EAR_RING - 1)
+    alloc part := min2(bytes, EAR_RING - at)
+    __memcpy(ring + at, from, part)
+    __memcpy(ring, from + part, bytes - part)
+    __poke64(e + SC_HAVE, __peek64(e + SC_HAVE) + bytes)
+    return pcm_news()
 }
 
 # === For the Drivers ========================================================
