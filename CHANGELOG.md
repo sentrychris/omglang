@@ -6,6 +6,14 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- G31. Windows are several times as fast on large screens. A window of
+  3840x2160 whose picture changes as a whole shows 50 pictures a second in
+  place of 7, one of 1920x1080 570 in place of 41. A film in HD with 24 or 30
+  pictures a second now shows all of them on a screen of 3840x2160; it was
+  ten a second ([measured](docs/engineering/2026-12-29-pictures-to-the-screen.md)).
+  Pictures are kept as the screen has them, large ones lie in memory that the
+  program and the window server share (MIT-SHM), and a film's pictures are
+  enlarged on several processors.
 - OMG OS is installed on [the first real PC](docs/handoff/disks-and-devices.md#the-first-laptop),
   a laptop, with its touchpad and its Wi-Fi.
 - K57. It did not get to its desktop there at first (Asus X1500E, Core

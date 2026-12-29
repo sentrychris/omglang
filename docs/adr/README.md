@@ -52,6 +52,7 @@ replaced it.
 | [43](0043-h265-is-left-out-of-builds.md) | H.265 is in the repository and in no build by default | accepted; built |
 | [44](0044-touchpads-as-a-program.md) | Touchpads on I2C belong to a program, which asks instead of waiting for interrupts | accepted; built, tried with one real one |
 | [45](0045-a-program-gives-up-its-rights.md) | A program gives up all its rights at once, or none | accepted; built, not on Windows |
+| [46](0046-pictures-in-shared-memory.md) | Large pictures lie in memory that the program and the window server share | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.
