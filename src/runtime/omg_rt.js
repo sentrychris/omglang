@@ -2538,6 +2538,12 @@ function omg_disk_space(path) {
     return out;
 }
 
+// system_authorities(): the certificates that the system trusts. JavaScript has no
+// way to ask for them.
+function omg_system_authorities() {
+    omg_panic('SystemError.Unsupported', 'system_authorities: a program in JavaScript cannot ask the system');
+}
+
 // user_ids(): the numbers of the user this program runs as and of the
 // groups it is in, as the system looks at them when it opens something.
 function omg_user_ids() {
@@ -2858,6 +2864,7 @@ const _omg_builtins = {
     make_fifo: omg_make_fifo,
     file_set_owner: omg_file_set_owner,
     user_ids: omg_user_ids,
+    system_authorities: omg_system_authorities,
     terminal_size: omg_terminal_size,
     terminal_settings: omg_terminal_settings,
     umask: omg_umask,

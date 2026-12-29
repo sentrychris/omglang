@@ -1112,6 +1112,7 @@ file_close(home)
 | `executable_path()` | path of the running native executable, `false` where there is none |
 | `interrupted()` | count of Ctrl-C / SIGTERM since the first call (which takes them over). On Windows closing the console, logging off and shutting down count too, and the program has five seconds left |
 | `random_bytes(n)` | `n` unpredictable bytes from the system, as a byte list |
+| `system_authorities()` | `{trusted, refused}`: the certificates that Windows and macOS trust as authorities for servers of TLS, and those that they refuse, as lists of byte lists (DER), in no order. What is refused goes before what is trusted. For `std/tls`; most programs want that. SystemError.Unsupported on Linux, where the list is a file, and in JavaScript |
 | `call_builtin(name, args)` | call a builtin by name with a list of up to 5 arguments |
 
 The builtins `co_make`, `co_run`, `co_fail`, `co_value`, `co_rest` and `co_wait` are for the standard
