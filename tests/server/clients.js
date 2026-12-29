@@ -1,5 +1,6 @@
 // Node's fetch and http with a server of std/http (same.omg). node clients.js PORT
 "use strict";
+const crypto = require("node:crypto");
 const http = require("node:http");
 const port = Number(process.argv[2]);
 const base = `http://127.0.0.1:${port}`;
@@ -21,6 +22,16 @@ async function main() {
     check("JSON", await r.json(), { a: "é" });
     const wrong = await fetch(base + "/json", { method: "POST", body: "{" });
     check("no JSON", [wrong.status, await wrong.text()], [400, "the body is no JSON\n"]);
+    const form = new FormData();
+    form.append("day", "mon");
+    form.append("day", "é\r\n--x");
+    form.append("a\"b\r\nc", "");
+    form.append("up", new Blob([new Uint8Array([0, 13, 10, 45, 45, 255])], { type: "image/png" }), "é \"1\".png");
+    form.append("up", new Blob([]), "empty");
+    const parts = await fetch(base + "/parts", { method: "POST", body: form });
+    const digest = (b) => crypto.createHash("sha256").update(Buffer.from(b)).digest("hex");
+    check("a form with files", await parts.json(), [{ day: ["mon", "é\r\n--x"], 'a"b\r\nc': [""] }, [
+        ["up", 'é "1".png', "image/png", 6, digest([0, 13, 10, 45, 45, 255])], ["up", "empty", "application/octet-stream", 0, digest([])]]]);
     const pieces = new ReadableStream({
         start(c) { for (const s of ["a", "b", "c"]) c.enqueue(new TextEncoder().encode(s)); c.close(); },
     });

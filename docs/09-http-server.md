@@ -11,6 +11,7 @@ A first program that uses it, step by step, is in [the guide](guide/README.md).
 - [A server with routes](#a-server-with-routes)
 - [Requests and answers](#requests-and-answers)
 - [When something is wrong](#when-something-is-wrong)
+- [Forms and what is sent with them](#forms-and-what-is-sent-with-them)
 - [Files](#files)
 - [Answering later, and in pieces](#answering-later-and-in-pieces)
 - [Before and after the routes](#before-and-after-the-routes)
@@ -100,16 +101,20 @@ everybody for that second, and one that has to wait should [answer later](#answe
 | `http.response(status, headers, body)` | just what you say |
 
 An answer is a dict, `{status: ..., headers: ..., body: ...}`, and can be changed like any other. A
-header with a list as its value is sent several times, which is for cookies:
+header with a list as its value is sent several times. `http.set_cookie` puts a cookie into an answer
+and gives the answer back:
 
 ```omg
 ;;;omg
 import "std/http" as http
 
-alloc r := http.text(200, "welcome back\n")
-r.headers["Set-Cookie"] := ["sid=31; HttpOnly; SameSite=Lax", "theme=dark"]
-emit r.headers["Content-Type"]    # text/plain; charset=utf-8
+alloc r := http.set_cookie(http.text(200, "welcome back\n"), "sid", "31", {max_age: 3600})
+emit r.headers["Set-Cookie"]    # sid=31; Path=/; Max-Age=3600; HttpOnly; SameSite=Lax
 ```
+
+So scripts of the page do not see it, and other sites cannot send it along with what they make a
+browser do. On a site with HTTPS say `secure: true` as well; all options are
+[in the reference](std/http.md#set_cookie).
 
 The server adds `Date`, `Server`, `Content-Length` and what the connection needs.
 
@@ -120,9 +125,10 @@ what cannot stand in an address.
 ## When something is wrong
 
 A handler that raises `BadRequest` tells the client: it is a 400 with that text, as plain text.
-`http.body_json` raises it as well, when the body is no JSON. Any other error is a mistake of the
-program: it is written to the terminal, the client gets a 500 that says nothing about it, and the
-next request is served as usual.
+`http.body_json` raises it as well, when the body is no JSON, and so does `http.body_text` when it is no
+UTF-8. Any other error is a mistake of the program: it is written to the error output with the lines
+it went through, the client gets a 500 that says nothing about it, and the next request is served
+as usual.
 
 <!-- file: add.omg -->
 <!-- omg: not on a page -->
@@ -158,7 +164,67 @@ $ curl -s -o /dev/null -w '%{http_code}' -d '[null]' http://127.0.0.1:8080/add
 500
 ```
 
+The last one is an error in `add.omg` itself, which says:
+
+```
+http: POST /add failed: TypeError: Cannot add a number and none
+  File "add.omg", line 9, column 27, in __anon_1
+    for n in given { sum += n }
+                         ^^
+```
+
 `app.on_error(proc(req, err) { ... })` is told about both kinds, and may give another answer.
+`traceback()` in it gives these lines.
+
+## Forms and what is sent with them
+
+`http.form(req)` has the fields of a form as a dict, and `http.form_all(req)` all values of each, for
+boxes to tick. Files come with a form that says `enctype="multipart/form-data"`, and
+`http.files(req)` has them:
+
+<!-- file: pictures.omg -->
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/files" as files
+import "std/http" as http
+import "std/random" as random
+
+alloc app := http.server({port: 8080, max_body_bytes: 20_000_000})
+app.get("/", proc(req) {
+    return http.html(200, "<form method=post action=/add enctype=multipart/form-data><input name=title><input type=file name=picture><button>Send</button></form>")
+})
+app.post("/add", proc(req) {
+    alloc title := http.get(http.form(req), "title", "")
+    alloc kept := 0
+    for file in http.files(req) {
+        if not (file.type in ["image/jpeg", "image/png"]) { raise("BadRequest", "only JPEG and PNG, please") }
+        make_dir("pictures")
+        files.save(f"pictures/{random.token()}", file.body)
+        kept += 1
+    }
+    return http.text(200, f"{title}: {kept} kept\n")
+})
+app.listen()
+```
+
+<!-- omg: goes on -->
+```console
+$ omg pictures.omg
+http: listening on http://127.0.0.1:8080
+```
+
+```console
+$ printf 'not really one' > cat.png
+$ curl -s -F title=Cat -F picture=@cat.png http://127.0.0.1:8080/add
+Cat: 1 kept
+$ curl -s -F picture=@pictures.omg http://127.0.0.1:8080/add
+only JPEG and PNG, please
+```
+
+The name of a file and its type are what the sender says, so the program above gives it a name of its
+own. The whole request is in memory while it is read: `max_body_bytes` is the limit, and the usual
+megabyte is little for pictures.
 
 ## Files
 
@@ -338,8 +404,8 @@ that is 512 MiB, if as many addresses as it takes send bodies at the same time.
 ## Stopping
 
 Ctrl-C, SIGTERM or `app.stop()` end a server in good order: nobody new comes in, connections
-without a request are closed, and what is being answered has 10 seconds (`shutdown_timeout_ms`, or
-`app.stop(ms)`) to finish. Then `app.listen()` returns, so that the program can save what it has to.
+without a request are closed, and requests that have come in, also those that nobody has looked at
+yet, have 10 seconds (`shutdown_timeout_ms`, or `app.stop(ms)`) to be answered. Then `app.listen()` returns, so that the program can save what it has to.
 A second Ctrl-C, or a second `stop()`, ends it at once. A handler that calls `app.stop()` still gets
 its own answer out.
 
@@ -351,10 +417,11 @@ A line for each request goes to the terminal, in the Common Log Format with the 
 127.0.0.1 - - [13/Nov/2026:02:46:38 +0000] "GET /hello/world HTTP/1.1" 200 13 0ms
 ```
 
-What begins with `http:` is from the server itself, such as an error in a handler. Control
-characters are written as `\x0A`, because what a stranger has sent may be in a line. The option
-`log: false` is for none, and `log: proc(line) { ... }` for a place of your own. `app.stats()` has the
-numbers of connections and requests.
+What begins with `http:` is from the server itself. Control characters are written as `\x0A`, because
+what a stranger has sent may be in a line. The option `log: false` is for none, and
+`log: proc(line) { ... }` for a place of your own. What is wrong with the program, such as an error in a
+handler, goes to the error output, also with `log: false`; a proc for the log gets it with all the rest.
+`app.stats()` has the numbers of connections and requests.
 
 ## What it does with the protocol
 
@@ -550,5 +617,6 @@ builtins work under Node, and the `tcp_*` and `udp_*` ones and
 
 - **HTTP/2 and HTTP/3.** A proxy in front (nginx, Caddy) can speak them for it.
 - **WebSockets on the same port.** `std/websocket` has a server of its own.
+- **More than 4,000 connections at once.** A program can have 4,096 connections, pipes and terminals open.
 - **More than one core.** It is one loop. To use more, run several on different ports behind a proxy.
-- **Files in forms** (`multipart/form-data`). Send a file as the body of a request.
+- **Files that come in pieces.** A body is read whole, in forms too, up to `max_body_bytes`.

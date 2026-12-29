@@ -509,12 +509,16 @@ A web server: pages, files and services for other programs. [More](http.md)
 - [`http.body_text(req: Dict): String`](http.md#body_text): The body as text.
 - [`http.body_json(req: Dict)`](http.md#body_json): The value that was sent as JSON.
 - [`http.form(req: Dict): {String}`](http.md#form): The fields of a form that a page has sent with POST.
+- [`http.form_all(req: Dict): {[String]}`](http.md#form_all): The same with all the values of each field, for boxes to tick and lists to choose several from.
+- [`http.files(req: Dict): [Dict]`](http.md#files): The files that a page has sent in a form with `enctype="multipart/form-data"`, each as `{field, name, type, body}`: the field of the form, the name that the file has there, what it is said to be, and its bytes.
 - [`http.cookies(req: Dict): {String}`](http.md#cookies): The cookies that came with the request.
+- [`http.set_cookie(res: Dict, name: String, value: String, options: Dict := {}): Dict`](http.md#set_cookie): Gives a cookie along with an answer, and gives the answer back.
 - [`http.get(d, key: String := "", other := none)`](http.md#get): `d[key]`, or `other` when there is no such key: for `req.query` and forms.
 - [`http.html_escape(s: String): String`](http.md#html_escape): Text so that it means nothing in HTML, also between quotes of either kind.
 - [`http.url_decode(s: String, plus: Bool := false): String`](http.md#url_decode): `%20` and the like back into what they stand for.
 - [`http.url_encode_path(s: String): String`](http.md#url_encode_path): A path so that it can stand in an address.
 - [`http.parse_query(s: String): {String}`](http.md#parse_query): What stands behind the `?` of an address, as a dict.
+- [`http.parse_query_all(s: String): {[String]}`](http.md#parse_query_all): The same with all the values of each name.
 - [`http.http_date(ms: Int): String`](http.md#http_date): A time as headers have it, from milliseconds since 1970.
 - [`http.parse_http_date(s: String): Int`](http.md#parse_http_date): The other way, in seconds since 1970; -1 when it is no such date.
 - [`http.reason(status: Int): String`](http.md#reason): What a status is called.
@@ -535,7 +539,7 @@ A web server: pages, files and services for other programs. [More](http.md)
 - [`listen(): Bool`](http.md#serverlisten): Serves until the server is stopped: by `stop`, by Ctrl-C or by SIGTERM.
 - [`start(): Bool`](http.md#serverstart): For programs that do something else as well: `start()` begins to listen, and each `poll(ms)` serves for up to so long.
 - [`poll(ms: Int): Bool`](http.md#serverpoll): Serves for up to `ms`, see `start`.
-- [`stop(within_ms: Int? := none): Bool`](http.md#serverstop): Ends the server in good order: nobody new comes in, connections without a request are closed, and requests that are being answered have `within_ms` (the option `shutdown_timeout_ms`) to finish.
+- [`stop(within_ms: Int? := none): Bool`](http.md#serverstop): Ends the server in good order: nobody new comes in, connections without a request are closed, and requests that have come in by now have `within_ms` (the option `shutdown_timeout_ms`) to be answered.
 - [`running(): Bool`](http.md#serverrunning): Is it running?
 - [`port(): Int`](http.md#serverport): The port, which is the real one after `start()` also with the option `port: 0`.
 - [`respond(req: Dict, res: Dict): Bool`](http.md#serverrespond): The answer to a request whose handler has returned `pending()`.
