@@ -3447,6 +3447,16 @@ alloc cc_file_top_names := {}
 # The names that this file gives a value with `:=` or `for`, see cc_names_given.
 alloc cc_given_names := {}
 
+# The classes of the top level whose names get no other value, of all files: {name in the program:
+# [what their init takes, or false without one, the class that they extend]}. That one is true when there
+# is none, and false as long as nobody knows which it is.
+alloc cc_class_inits := {}
+# The class that the class extends in which we are, if it is one of these. For `super.init`.
+alloc cc_class_above: Bool | String := false
+# The calls of these classes: [the name there, that in the program, how many arguments, file, place, the
+# statements of the file].
+alloc cc_objects_made := []
+
 # The procs and classes that earlier inputs of the REPL made: {name: true}.
 alloc cc_known_procs := {}
 
@@ -3648,6 +3658,38 @@ proc cc_counts_of(name: String): [Int] { return has_key(cc_builtin_counts, name)
 # nothing declares, all at once.
 proc cc_note_count(name: String, wanted: String, got: Int, place: Int) {
     append(cc_unknown, ["function '" + name + "' expects " + wanted + ", got " + got, "COUNT", cc_current_file, place, name, false, cc_tree])
+}
+
+# A call of a class runs its `init`, or that of the class above, which may stand further down or in a file
+# that is read later. So such calls are counted when all files have been read.
+proc cc_count_objects_made() {
+    for call in cc_objects_made {
+        alloc [name, cls, got, file, place, tree] := call
+        alloc takes := cc_init_takes(cls)
+        if takes != false and (got > takes[0] or got < takes[0] - takes[1]) {
+            append(cc_unknown, ["function '" + name + "' expects " + cc_expected_of(takes[0], takes[1]) + ", got " + got, "COUNT", file, place, name, false, tree])
+        }
+    }
+    cc_objects_made := []
+}
+
+# `name` is called with so many arguments: the class `cls`, if it is known.
+proc cc_note_object_made(name: String, cls: Bool | String, got: Int, place: Int) {
+    if cls != false { append(cc_objects_made, [name, cls, got, cc_current_file, place, cc_tree]) }
+}
+
+# What making an object of the class takes: [how many arguments, how many of them have a default value],
+# or false when nobody can say.
+proc cc_init_takes(cls: Bool | String): Bool | [Int] {
+    # A class that extends itself is no class, and an error when it is reached.
+    for _ in 0..length(cc_class_inits) {
+        if cls == false or has_key(cc_class_inits, cls) == false { return false }
+        alloc [takes, above] := cc_class_inits[cls]
+        if takes != false { return takes }
+        if above == true { return [0, 0] }
+        cls := above
+    }
+    return false
 }
 
 # The arguments of such a call, of which nothing will run: there may be more to say about them.
@@ -7261,6 +7303,7 @@ proc compile_node(node: List): Bool {
         alloc sp_var := cc_method_ctx[1]
         cc_emit(["LOAD", cc_resolve_load(sp_var)])
         if node[1] == "init" {
+            cc_note_object_made("super.init", cc_class_above, length(node[2]), node[3])
             cc_emit(["ATTR", "__init__"])
         } else {
             cc_emit(["ATTR", "__methods__"])
@@ -7586,6 +7629,7 @@ proc compile_node(node: List): Bool {
                 }
                 cc_check_waiting(cname)
                 if cc_is_value_binding(cname) == false { cc_check_declared(cname, "CALL") }
+                cc_note_object_made(cname, cc_class_named(callee), length(args), cc_current_line)
                 cc_emit(["LOAD", cc_resolve_load(cname)])
                 alloc n := length(args)
                 if cc_compile_args(args, nested_key) == nested_key and nested_key != false {
@@ -7610,6 +7654,8 @@ proc compile_node(node: List): Bool {
             cc_emit(["CALL", target])
             return false
         }
+        alloc class_called := cc_class_named(callee)
+        if class_called != false { cc_note_object_made(callee[1][1] + "." + callee[2], class_called, length(args), cc_current_line) }
         # value.name(...) looks the name up when it calls, so that a method
         # needs no value of its own.
         alloc is_method := callee[0] == "dot"
@@ -7983,7 +8029,7 @@ alloc cc_made_early := {}      # the procs that are there before the program get
 proc cc_collect_proc_arity(ast: [List]) {
     alloc seen := {}
     alloc early := cc_in_repl ? {} : cc_read_early(ast)
-    for s in cc_procs_of(ast) {
+    for s in cc_made_at_top(ast, "func") {
         alloc name: String := s[1]
         if has_key(seen, name) {
             panic("SyntaxError: '" + name + "' is already declared at the top level on line " + line_in(cc_node_line(s)) + " in " + cc_current_file)
@@ -8006,7 +8052,7 @@ proc cc_read_early(ast: [List]): {Bool} {
     for stmt in ast {
         if stmt[0] != "func" and stmt[0] != "import" { started := true }
         if started {
-            for s in cc_procs_of([stmt]) { behind[s[1]] := true }
+            for s in cc_made_at_top([stmt], "func") { behind[s[1]] := true }
         }
     }
     alloc early := {}
@@ -8032,36 +8078,64 @@ proc cc_find_reads(node: Any, names: {Bool}, found: {Bool}) {
     for part in node { cc_find_reads(part, names, found) }
 }
 
-# The procs of the top level of a file, also those in an `if` or a loop there.
-# What compile_stmt leaves out declares no proc.
-proc cc_procs_of(ast: [List]): [List] {
+# The procs ("func") or the classes ("class") of the top level of a file, also those in an `if` or a
+# loop there. What compile_stmt leaves out declares none.
+proc cc_made_at_top(ast: [List], what: String): [List] {
     alloc found := []
-    for s in ast { cc_find_procs(s, found) }
+    for s in ast { cc_find_made(s, what, found) }
     return found
 }
-proc cc_find_procs(s: Bool | List, found: [List]) {
+proc cc_find_made(s: Bool | List, what: String, found: [List]) {
     if s == false { return none }
     alloc kind := s[0]
-    if kind == "func" {
+    if kind == what {
         append(found, s)
     } elif kind == "block" {
-        for stmt in s[1] { cc_find_procs(stmt, found) }
+        for stmt in s[1] { cc_find_made(stmt, what, found) }
     } elif kind == "if" {
         alloc holds := cc_const_truthy(s[1])
-        if holds != 0 { cc_find_procs(s[2], found) }
-        if holds != 1 { cc_find_procs(s[3], found) }
+        if holds != 0 { cc_find_made(s[2], what, found) }
+        if holds != 1 { cc_find_made(s[3], what, found) }
     } elif kind == "match" {
-        for arm in s[2] { cc_find_procs(arm[1], found) }
-        cc_find_procs(s[3], found)
+        for arm in s[2] { cc_find_made(arm[1], what, found) }
+        cc_find_made(s[3], what, found)
     } elif kind == "loop" {
-        cc_find_procs(s[2], found)
+        cc_find_made(s[2], what, found)
     } elif kind == "for" {
-        cc_find_procs(s[3], found)
+        cc_find_made(s[3], what, found)
     } elif kind == "try" {
-        cc_find_procs(s[1], found)
-        cc_find_procs(s[3], found)
-        cc_find_procs(s[4], found)
+        cc_find_made(s[1], what, found)
+        cc_find_made(s[3], what, found)
+        cc_find_made(s[4], what, found)
     }
+}
+
+# What an object of each class of the top level takes, for calls that stand above it too. In the REPL a
+# later line can make another class of the name.
+proc cc_collect_inits(ast: [List]) {
+    if cc_in_repl and cc_current_prefix == "" { return none }
+    for s in cc_made_at_top(ast, "class") {
+        if has_key(cc_given_names, s[1]) { continue }
+        alloc takes: Bool | [Int] := false
+        for m in s[5] {
+            if m[0] == "init" { takes := [length(m[1]), length(m) > 4 and m[4] != false ? length(m[4][2]) : 0] }
+        }
+        cc_class_inits[cc_mangle(s[1])] := [takes, s[2] == false]
+    }
+}
+
+# The class of the top level, here or in an imported file, that this expression names, or false.
+proc cc_class_named(node: List): Bool | String {
+    alloc key := cc_static_member(node)
+    if node[0] == "id" {
+        alloc name: String := node[1]
+        if has_key(cc_top_class_names, name) == false or cc_in_function_scope(name) or cc_later_name(name) != false {
+            return false
+        }
+        if cc_enclosing_nested_key(name) != false or cc_lookup_comp_var(name) != false { return false }
+        key := cc_mangle(name)
+    }
+    return key != false and has_key(cc_class_inits, key) ? key : false
 }
 
 proc cc_set_arity(mangled: String, params: [String], sig: Bool | List) {
@@ -8100,8 +8174,10 @@ proc cc_takes(mangled: String, got: Int): Bool {
 # "2 arguments", "1 to 3 arguments"
 proc cc_expected(mangled: String): String {
     alloc most := cc_proc_arity[mangled]
-    if has_key(cc_proc_defaults, mangled) == false { return cc_counts_text([most]) }
-    return (most - length(cc_proc_defaults[mangled])) + " to " + most + " arguments"
+    return cc_expected_of(most, has_key(cc_proc_defaults, mangled) ? length(cc_proc_defaults[mangled]) : 0)
+}
+proc cc_expected_of(most: Int, optional: Int): String {
+    return optional == 0 ? cc_counts_text([most]) : (most - optional) + " to " + most + " arguments"
 }
 
 proc cc_find_loaded(resolved: String): Bool | List {
@@ -8828,14 +8904,17 @@ proc cc_build_export_dicts(exports: [[String]]): [Dict] {
 # back to dynamic `ATTR` + `CALL_VALUE` (preserving runtime errors for
 # missing attributes and wrong-arity calls).
 proc cc_resolve_static_import_call(callee: List, argc: Int): Bool | String {
-    if callee[0] != "dot" {
-        return false
-    }
-    alloc target := callee[1]
-    if target[0] != "id" {
-        return false
-    }
-    alloc alias := target[1]
+    alloc mangled := cc_static_member(callee)
+    if mangled == false or has_key(cc_static_imports[callee[1][1]][1], callee[2]) == false { return false }
+    if cc_lookup_proc_arity(mangled) == -1 { return false }
+    return cc_is_wrong_count(callee[1][1] + "." + callee[2], mangled, argc) ? false : mangled
+}
+
+# If the expression is `alias.member` and `alias` can only be a file that is imported at the
+# top level: the name that this member of the file has in the program. Otherwise false.
+proc cc_static_member(node: List): Bool | String {
+    if node[0] != "dot" or node[1][0] != "id" { return false }
+    alloc alias := node[1][1]
     if has_key(cc_static_imports, alias) == false {
         return false
     }
@@ -8849,13 +8928,7 @@ proc cc_resolve_static_import_call(callee: List, argc: Int): Bool | String {
     if info[2] != "always" and length(cc_local_scopes) > 1 {
         return false
     }
-    alloc member := callee[2]
-    if has_key(info[1], member) == false {
-        return false
-    }
-    alloc mangled := info[0] + member
-    if cc_lookup_proc_arity(mangled) == -1 { return false }
-    return cc_is_wrong_count(alias + "." + member, mangled, argc) ? false : mangled
+    return info[0] + node[2]
 }
 
 proc cc_is_std_import(p: String): Bool {
@@ -9398,6 +9471,7 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
     cc_top_class_names := cc_collect_top_classes_list(ast)
     cc_type_scopes := []
     cc_collect_proc_arity(ast)
+    cc_collect_inits(ast)
     cc_collect_file_types(ast)
     append(cc_ahead, cc_classes_of(ast))
     i := 0
@@ -10285,8 +10359,14 @@ proc cc_compile_class(stmt: List): Bool {
 
     # 1. Evaluate and validate parent class (in enclosing scope/context).
     alloc parent_var := false
+    alloc saved_above := cc_class_above
+    cc_class_above := false
     if parent_expr != false {
         parent_var := "__cls_p_" + cid
+        cc_class_above := cc_class_named(parent_expr)
+        if length(cc_local_scopes) == 1 and has_key(cc_class_inits, cc_mangle(cls_name)) {
+            cc_class_inits[cc_mangle(cls_name)][1] := cc_class_above
+        }
         compile_expr(parent_expr)
         cc_current_line := cc_place_on(parent_expr, line)
         cc_emit(["CALL", "__omg_check_parent"])
@@ -10573,6 +10653,7 @@ proc cc_compile_class(stmt: List): Bool {
 
     cc_method_ctx := saved_mctx
     cc_class_now := saved_class
+    cc_class_above := saved_above
     return false
 }
 
@@ -11864,6 +11945,9 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     cc_made_early := {}
     cc_proc_arity := {}
     cc_proc_defaults := {}
+    cc_class_inits := {}
+    cc_class_above := false
+    cc_objects_made := []
     # Everything below is per-compilation state too. Leaving it set
     # leaked one compile into the next when the compiler is used as a
     # library (the REPL): `alloc x` in a second turn was rejected as
@@ -11893,6 +11977,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     cc_for_depth := 0
     cc_top_class_names := cc_collect_top_classes_list(ast)
     cc_collect_proc_arity(ast)
+    cc_collect_inits(ast)
     cc_type_scopes := []
     cc_result_type := false
     if length(known_globals) == 0 {
@@ -11920,6 +12005,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
         }
         cc_many_end()
     }
+    cc_count_objects_made()
     # What checks a program tells of these itself, and of more.
     if cc_record_asts == false { cc_refuse_unknown() }
     cc_emit_simple("HALT")
@@ -12572,7 +12658,7 @@ proc cc_hint_for(name: String, how: String, there: [Dict], inside: Bool | List, 
     if hint != "" { return hint }
     alloc member := cc_nearest(name, [dict_keys(members)])
     if member != "" { return " (did you mean 'self." + member + "'?)" }
-    for p in cc_procs_of(tree) {
+    for p in cc_made_at_top(tree, "func") {
         if name in p[2] or has_key(cc_collect_declared(p[3], {}), name) {
             return " (only '" + p[1] + "' has a variable of that name)"
         }
@@ -12661,6 +12747,9 @@ proc compile_reset() {
     cc_top_level_declared := {}
     cc_proc_arity := {}
     cc_proc_defaults := {}
+    cc_class_inits := {}
+    cc_class_above := false
+    cc_objects_made := []
     cc_nested_procs := []
     cc_later_decls := []
     cc_own_names := []
@@ -12785,6 +12874,8 @@ proc chk_count(name: String, got: Int, line: Int) {
         if cc_builtin_takes(name, got) == false { cc_note_count(name, cc_counts_text(cc_counts_of(name)), got, line) }
     } elif cc_calls_value(name) == false {
         chk_proc_count(name, cc_resolve_call_name(name), got, line)
+    } else {
+        cc_note_object_made(name, cc_class_named(["id", name, line]), got, line)
     }
 }
 
@@ -13058,7 +13149,10 @@ proc chk_expr(node: List): Bool {
                     chk_no_export(alias, member, info[3], line)
                     return false
                 }
-                if chk_noting and has_key(info[1], member) { chk_proc_count(alias + "." + member, info[0] + member, n, line) }
+                if chk_noting {
+                    if has_key(info[1], member) { chk_proc_count(alias + "." + member, info[0] + member, n, line) }
+                    cc_note_object_made(alias + "." + member, cc_class_named(callee), n, line)
+                }
             }
             return false
         }
@@ -13286,7 +13380,7 @@ proc chk_unit(file_path: String, ast: [List]) {
     chk_tree := ast
     chk_file_top_names := cc_collect_top_names(ast)
     alloc top_scope := {}
-    for s in cc_procs_of(ast) { top_scope[s[1]] := true }
+    for s in cc_made_at_top(ast, "func") { top_scope[s[1]] := true }
     alloc safe_aliases := cc_find_safe_import_aliases(ast)
     chk_static_imports := {}
     alloc base_dir := path_dirname(file_path)
