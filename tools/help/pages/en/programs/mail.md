@@ -40,11 +40,23 @@ into the texts of the mails too.
 Mails that you have opened, and those of the last 30 days, are on this computer, and can be read
 without a network. What you do with them meanwhile is done at the server later.
 
+## Invitations
+
+A mail with an invitation shows what it is for, when and where, and asks "Yes", "Maybe" or "No".
+Your answer is sent to the one who invites you, and a yes or maybe stands in your calendar. You can
+change your answer later in the same mail. Until you push a button nothing is written down, and
+nobody hears that you have read it.
+
+When something is called off, or somebody answers an invitation of yours, one button brings your
+calendar up to date. If the mail comes from somebody else than the invitation does, that is
+said above the buttons.
+
 ## Writing
 
 `Ctrl+N` begins a mail, `Ctrl+R` answers the one on show, `Ctrl+Shift+R` answers all who got it, and
-`Ctrl+L` forwards it. While you type a name, people are offered whom you have had mails from or
-written to: `Down` and `Enter` take one.
+`Ctrl+L` forwards it. While you type a name, people are offered from your contacts, and those whom you have had
+mails from or written to: `Down` and `Enter` take one. "Add the sender to the contacts" in the menu
+"Mail" keeps somebody.
 
 - `Ctrl+Enter`: sends it. Without a network it waits, and is sent as soon as there is one
 - `Ctrl+S`: keeps it with your drafts. Open it there to go on with it

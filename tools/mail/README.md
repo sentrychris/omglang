@@ -42,6 +42,7 @@ Linux and OMG OS. On Windows and macOS it was never tried.
 | [`mail.omg`](mail.omg) | the program: a window, a command, a postman or a helper, by its name and arguments |
 | [`window.omg`](window.omg), [`desk.omg`](desk.omg) | one window program for each user; the main window |
 | [`list.omg`](list.omg), [`reading.omg`](reading.omg), [`writing.omg`](writing.omg) | the list, a mail on show, a window to write in |
+| [`invited.omg`](invited.omg) | the box with an invitation. What is in it, and the calendar, are the business of [`tools/calendar/invite.omg`](../calendar/invite.omg); names come from [`tools/calendar/book.omg`](../calendar/book.omg) |
 | [`setup.omg`](setup.omg), [`asking.omg`](asking.omg) | setting up an account; passwords and certificates |
 | [`command.omg`](command.omg) | `mail` |
 | [`lib/message.omg`](lib/message.omg), [`lib/write.omg`](lib/write.omg) | reads and writes mails (RFC 5322, MIME) |
@@ -89,7 +90,7 @@ would learn who has a mailbox where.
 - PGP and S/MIME: such mails say that they are encrypted or signed, and no more
 - Rules and filters, POP3, several addresses for one account, writing in HTML
 - A text that is looked for on this computer only: the server searches in texts
-- Invitations are found (`message.content(m).dates`) and can be sent (`lib/hand.omg`)
+- An invitation cannot be written here: that is done in the calendar, which sends it through `lib/hand.omg`
 
 ## Tests
 
