@@ -72,8 +72,8 @@ for f in omg_rt.h raw_rt.h omg_rt.js x64/core.omg x64/float.omg x64/elementary.o
 done
 
 # The standard library is copied as it is, so the two folders must hold
-# the same files.
-if ! std_diff=$(diff -r std bin/std 2>&1); then
+# the same files, but for ui.omg (see build.sh).
+if ! std_diff=$(diff -r -x ui.omg std bin/std 2>&1); then
     echo "bin/std differs from std:"
     printf '%s\n' "$std_diff" | grep -E '^(diff|Only in|Binary)' | sed 's/^/  /'
     stale=1
