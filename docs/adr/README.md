@@ -76,6 +76,7 @@ replaced it.
 | [93](0093-kinds-of-errors-have-parts.md) | A kind of error can have parts, and errors of the system say what they are | accepted; the compiler has it, the runtimes follow |
 | [94](0094-the-language-is-tested-first.md) | A change to the language is tested first with what it can break | accepted; built |
 | [95](0095-a-name-that-nothing-declares.md) | A name that nothing declares is an error before the program runs | accepted; built |
+| [98](0098-the-name-of-a-builtin-is-a-value.md) | The name of a builtin is a value, as that of a proc is | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

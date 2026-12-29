@@ -229,7 +229,8 @@ emit add5(7)              # 12
 
 Procs can be named (`proc add(a, b) { ... }`) or written inline as
 anonymous closure expressions (`proc(x) { return x * 2 }`), passed
-around as values, returned, and called via the result. Named nested
+around as values, returned, and called via the result. So can builtins, by their name:
+`list.map(words, length)`. Named nested
 procs capture from their enclosing scope the same way.
 
 A nested proc can call itself, and keeps what it captured while it does:
