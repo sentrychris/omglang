@@ -6,6 +6,12 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+## 0.3.1 (2026-12-30)
+
+- **`x is C`, and a parameter with a class for its type, are stricter about what a class is.** A dict made
+  by hand that has only a part of what a class has under `__class__` is none, and `is` says `false` where
+  it could end with a KeyError. Objects are what they were, also when they are written by hand
+  with the class itself: `{__class__: Dog, name: "Rex"}`.
 - G60. A mail program: `omg-mail` with a window and `mail` for the terminal. It reads and
   sends over IMAP and SMTP, always encrypted, works without a connection and catches up later,
   finds the servers of an address, shows threads, and answers invitations. A mail that is
