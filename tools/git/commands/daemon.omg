@@ -1,0 +1,528 @@
+;;;omg
+
+# tools/git/commands/daemon.omg: git daemon, a server for git://
+#
+# Anybody who can reach it may read what it gives away, without a password and
+# without encryption. So it gives away nothing by itself: a repository has to have the
+# file git-daemon-export-ok, or --export-all has to be said.
+#
+# One program listens. For each connection it starts itself once more, with the
+# connection as input and output (--serve). That one reads the line which says what is
+# wanted, looks whether it may be had, and starts upload-pack, receive-pack or
+# upload-archive for it. --inetd is the same for a connection that another program has
+# taken.
+
+import "../../lib/own.omg" as own
+import "../../lib/users.omg" as users
+import "../../unix/lib/cmd.omg" as cmd
+import "../addresses.omg" as addresses
+import "../config.omg" as config
+import "../locks.omg" as locks
+import "../options.omg" as options
+import "../repo.omg" as repo
+import "../say.omg" as say
+import "../store.omg" as store
+import "../talking.omg" as talking
+import "servers.omg" as servers
+
+alloc USAGE := "daemon [--verbose] [--syslog] [--export-all]
+           [--timeout=<n>] [--init-timeout=<n>] [--max-connections=<n>]
+           [--strict-paths] [--base-path=<path>] [--base-path-relaxed]
+           [--user-path | --user-path=<path>]
+           [--interpolated-path=<path>]
+           [--reuseaddr] [--pid-file=<file>]
+           [--(enable|disable|allow-override|forbid-override)=<service>]
+           [--access-hook=<path>] [--[no-]informative-errors]
+           [--inetd | [--listen=<host_or_ipaddr>] [--port=<n>]
+                      [--detach] [--user=<user> [--group=<group>]]]
+           [--log-destination=(stderr|syslog|none)]
+           [<directory>...]"
+
+alloc OPTIONS := "verbose syslog export-all timeout= init-timeout= max-connections= strict-paths base-path= base-path-relaxed user-path: interpolated-path= reuseaddr pid-file= enable= disable= allow-override= forbid-override= access-hook= informative-errors inetd listen= port= detach user= group= log-destination= serve started"
+
+alloc PORT := 9418
+# Somebody who connects and says nothing is not waited for for ever.
+alloc PATIENCE := 60
+alloc LONGEST := 1000
+
+# `on`: whether it is there; `asks`: whether the settings of a repository are asked.
+alloc services := {
+    "upload-pack": {on: true, asks: true, setting: "daemon.uploadpack"},
+    "upload-archive": {on: false, asks: true, setting: "daemon.uploadarch"},
+    "receive-pack": {on: false, asks: true, setting: "daemon.receivepack"}
+}
+
+alloc st := {o: none, log: "stderr", verbose: false, allowed: [], base: none, homes: none}
+
+proc run(words) {
+    alloc o := options.read(words, OPTIONS, USAGE)
+    st.o := o
+    st.allowed := o.rest
+    st.verbose := o.verbose == true
+    st.base := o.base_path
+    # "--user-path" alone is any folder of a user, with a value one below it
+    st.homes := o.user_path == true ? "" : o.user_path == false ? none : o.user_path
+    for [name, value] in o.given {
+        if name in ["enable", "disable", "allow-override", "forbid-override"] {
+            if type_of(value) != 4 or not has_key(services, value) { say.die(f"No such service {value}") }
+            if name == "enable" or name == "disable" { services[value].on := name == "enable" } else { services[value].asks := name == "allow-override" }
+        }
+    }
+    for name in ["timeout", "init-timeout", "max-connections", "port"] {
+        alloc v := o[store.replaced(name, "-", "_")]
+        if type_of(v) == 4 { if options.number(v, name) < 0 { say.die(f"invalid {name} '{v}'") } }
+    }
+    alloc quiet := o.inetd == true or o.detach == true
+    st.log := quiet ? "usual" : "stderr"
+    for [name, value] in o.given {
+        if name == "syslog" { st.log := value ? "syslog" : "stderr" }
+        if name == "log-destination" {
+            if not (value in ["syslog", "stderr", "none"]) { say.die(f"unknown log destination '{value}'") }
+            st.log := value
+        }
+    }
+    alloc logger := own.beside("logger")
+    if st.log == "syslog" and logger == "" { say.die("--syslog needs the program logger, which is not there") }
+    if st.log == "usual" { st.log := logger == "" ? "none" : "syslog" }
+    if st.log == "syslog" { st.logger := logger }
+
+    if o.inetd == true and (o.detach == true or type_of(o.user) == 4 or type_of(o.group) == 4) { say.die("--detach, --user and --group are incompatible with --inetd") }
+    if o.inetd == true and (type_of(o.port) == 4 or type_of(o.listen) == 4) { say.die("--listen= and --port= are incompatible with --inetd") }
+    if type_of(o.group) == 4 and type_of(o.user) != 4 { say.die("--group supplied without --user") }
+    if o.strict_paths == true and length(st.allowed) == 0 { say.die("option --strict-paths requires '<directory>' arguments") }
+    if type_of(st.base) == 4 { if not is_dir(st.base) { say.die(f"base-path '{st.base}' does not exist or is not a directory") } }
+    if o.serve == true or o.inetd == true { return serve() }
+    listen(words)
+}
+
+# --- what it tells ------------------------------------------------------------------------------------
+
+# Names of folders and hosts come from others: nothing of them may steer a terminal or
+# begin a new line.
+proc log(text, wrong) {
+    if st.log == "none" { return none }
+    # and nobody fills the disk with one line
+    if length(text) > LONGEST { text := text[:LONGEST] + "..." }
+    text := f"[{getpid()}] {store.replaced(say.harmless(text), "\n", "?")}"
+    if st.log == "stderr" { return cmd.to_stderr(text + "\n") }
+    try { process_wait(process_start([st.logger, "-t", "git-daemon", "-p", wrong ? "daemon.err" : "daemon.info", "--", text], {stdin: "null", stdout: "null", stderr: "null"}).process, 5000) } except e { }
+}
+
+proc tell(text) { if st.verbose { log(text, false) } }
+proc complain(text) { log(text, true) }
+
+# --- listening ----------------------------------------------------------------------------------------
+
+proc listen(words) {
+    alloc o := st.o
+    alloc as_user := somebody()
+    if o.detach == true and o.started != true { return detach(words) }
+    alloc port := type_of(o.port) == 4 ? int(o.port) : PORT
+    alloc doors := []
+    alloc why := none
+    if type_of(o.listen) == 4 {
+        for host in options.all(o, "listen") {
+            try { append(doors, tcp_listen(host, port)) } except e {
+                why := f"{host}: {cmd.why(e)}"
+                complain(f"unable to listen on {host}, port {port}: {cmd.why(e)}")
+            }
+        }
+    } else {
+        # "::" is for both kinds of addresses, where there are both
+        for host in ["::", "0.0.0.0"] { if length(doors) == 0 { try { append(doors, tcp_listen(host, port)) } except e { why := cmd.why(e) } } }
+    }
+    if length(doors) == 0 { say.die(f"unable to listen on port {port}: {why}") }
+    if type_of(o.pid_file) == 4 {
+        try { locks.save(repo.whole(o.pid_file), f"{getpid()}\n") } except e { say.die(f"unable to write '{o.pid_file}': {cmd.why(e)}") }
+    }
+    tell("Ready to rumble")
+    if o.started == true {
+        # whoever has started it waits for this word, and nobody for its end
+        cmd.text("ok\n")
+        cmd.flush()
+        file_close(1)
+    }
+    alloc again := [*(own.again(args) ?? ["git"]), "daemon", "--serve", *words]
+    alloc most := type_of(o.max_connections) == 4 ? int(o.max_connections) : 32
+    alloc children := []
+    signal_action("CHLD", "count")
+    loop true {
+        alloc ready := tcp_poll(doors, [], length(children) > 0 ? 1000 : -1)[0]
+        signals_seen()
+        children := living(children)
+        for door in ready {
+            alloc h := none
+            try { h := tcp_accept(door) } except e { continue }
+            alloc from := none
+            try { from := tcp_peer(h) } except e {
+                # it is gone already
+                tcp_close(h)
+                continue
+            }
+            alloc [host, number] := divided(from)
+            if most > 0 and length(children) >= most { children := room(children, owner(host), most) }
+            if most > 0 and length(children) >= most {
+                complain("Too many children, dropping connection")
+                tcp_close(h)
+                continue
+            }
+            alloc how := {stdin: h, stdout: h, group: true, env: {REMOTE_ADDR: host, REMOTE_PORT: number}}
+            if as_user != none { how.user := as_user }
+            if o.started == true { how.stderr := "null" }
+            try {
+                alloc p := process_start(again, how)
+                append(children, {process: p.process, pid: p.pid, host: owner(host)})
+            } except e { complain(f"unable to start: {cmd.why(e)}") }
+            tcp_close(h)
+        }
+    }
+}
+
+# "1.2.3.4:80" and "[2001:db8:0:0:0:0:0:1]:80" as the address and the port.
+proc divided(from) {
+    alloc at := addresses.last(from, ":")
+    return at < 0 ? [from, ""] : [from[:at], from[at + 1:]]
+}
+
+# Whom an address belongs to: of IPv6 the network, as one computer has many of them.
+proc owner(host) {
+    alloc parts := store.split(host, ":")
+    return length(parts) == 8 ? list_join(parts[:4], ":") : host
+}
+
+proc living(children) {
+    alloc out := []
+    for c in children {
+        alloc code := process_wait(c.process, 0)
+        if code == none { append(out, c) } else { tell(f"[{c.pid}] Disconnected{code == 0 ? "" : " (with error)"}") }
+    }
+    return out
+}
+
+# When all places are taken: whoever has most of them, and more than one, gives one
+# back, unless it is the one who wants another. A connection that has said what it
+# wants does not hear TERM and goes on.
+proc room(children, host, most) {
+    alloc count := {}
+    for c in children { count[c.host] := (has_key(count, c.host) ? count[c.host] : 0) + 1 }
+    alloc whose := none
+    for h, n in count { if n > 1 and (whose == none or n > count[whose]) { whose := h } }
+    if whose == none or whose == host { return children }
+    # the newest first: the older ones are the most likely to be at work
+    alloc list := [c for c in children if c.host == whose]
+    alloc until := clock_ms() + 1000
+    loop length(list) > 0 and length(children) >= most and clock_ms() < until {
+        alloc last := list_pop(list)
+        try { process_signal(0 - last.pid, "TERM") } except e { }
+        alloc wait := clock_ms() + 100
+        loop length(children) >= most and clock_ms() < wait {
+            sleep_ms(5)
+            children := living(children)
+        }
+    }
+    return children
+}
+
+# The user that connections are served by.
+proc somebody() {
+    alloc o := st.o
+    if type_of(o.user) != 4 { return none }
+    alloc db := users.read("")
+    alloc p := users.person(db, o.user) ?? (users.number(o.user) >= 0 ? users.with_uid(db, users.number(o.user)) : none)
+    if p == none { say.die(f"user not found: {o.user}") }
+    alloc groups := users.groups_of(db, p)
+    if type_of(o.group) == 4 {
+        alloc g := users.group(db, o.group) ?? (users.number(o.group) >= 0 ? users.with_gid(db, users.number(o.group)) : none)
+        if g == none { say.die(f"group not found: {o.group}") }
+        return {uid: p.uid, gid: g.gid, groups: [g.gid, *groups[1:]]}
+    }
+    return {uid: p.uid, gid: p.gid, groups: groups}
+}
+
+# Goes on without a terminal, and says before that whether it could begin.
+proc detach(words) {
+    alloc p := none
+    alloc said := []
+    try {
+        p := process_start([*(own.again(args) ?? ["git"]), "daemon", "--started", *words], {stdin: "null", stdout: "pipe", stderr: "stdout", session: true})
+        loop true {
+            alloc b := tcp_read(p.stdout, 4096)
+            append(said, b)
+            # at its end when it has failed
+            if length(b) == 0 or bytes_to_string(cmd.join(said))[-3:] == "ok\n" { break }
+        }
+        tcp_close(p.stdout)
+    } except e { say.die(f"cannot go on without a terminal: {cmd.why(e)}") }
+    alloc text := bytes_to_string(cmd.join(said))
+    if text[length(text) - 3:] == "ok\n" { return none }
+    say.err(text)
+    alloc code := process_wait(p.process, 5000)
+    say.leave(code == none or code == 0 ? 128 : code)
+}
+
+# --- one connection -----------------------------------------------------------------------------------
+
+proc serve() {
+    alloc o := st.o
+    alloc from := env_get("REMOTE_ADDR")
+    if from != none { tell(f"Connection from {from}:{env_get("REMOTE_PORT") ?? ""}") }
+    alloc wait := type_of(o.init_timeout) == 4 ? int(o.init_timeout) : type_of(o.timeout) == 4 and int(o.timeout) > 0 ? int(o.timeout) : PATIENCE
+    alloc b := first(wait)
+    if b == none { return leave("nothing came") }
+    # "git-upload-pack /a.git\n\0host=example.org:9418\0\0version=2\0"
+    alloc parts := cut(b)
+    alloc line := parts[0]
+    if line[length(line) - 1:] == "\n" { line := line[:length(line) - 1] }
+    alloc host := {name: "", port: ""}
+    alloc more := []
+    alloc extra := false
+    for w in parts[1:] {
+        if w == "" { extra := true } elif extra { append(more, w) } elif config.small(w[:5]) == "host=" {
+            host := host_of(w[5:])
+            tell(f"Extended attribute \"host\": {w[5:]}")
+        }
+    }
+    for w in more { tell(f"Extended attribute \"protocol\": {w}") }
+    for name in dict_keys(services) {
+        alloc begin := f"git-{name} "
+        if line[:length(begin)] == begin { return give(name, line[length(begin):], host, more) }
+    }
+    leave(f"Protocol error: '{line}'")
+}
+
+proc leave(text) {
+    complain(text)
+    say.leave(255)
+}
+
+# The first line, as long as it says that it is. Nothing behind it may be taken: that
+# is for the program that comes after this one.
+proc first(wait) {
+    alloc h := file_open("/dev/fd/0", "rb")
+    alloc end := clock_ms() + wait * 1000
+    proc some(n) {
+        alloc out := to_bytes([])
+        loop length(out) < n {
+            alloc left := end - clock_ms()
+            if wait > 0 { if left <= 0 or length(tcp_poll([h], [], left < 0 ? 0 : left)[0]) == 0 { return none } }
+            alloc b := []
+            try { b := tcp_read(h, n - length(out)) } except e { return none }
+            if length(b) == 0 { return none }
+            out := out + b
+        }
+        return out
+    }
+    alloc head := some(4)
+    if head == none { return none }
+    alloc n := 0
+    for c in head {
+        alloc v := c >= 48 and c <= 57 ? c - 48 : c >= 97 and c <= 102 ? c - 87 : c >= 65 and c <= 70 ? c - 55 : -1
+        if v < 0 { return none }
+        n := n << 4 | v
+    }
+    return n < 5 or n > talking.MOST + 4 ? none : some(n - 4)
+}
+
+# The words between the bytes 0.
+proc cut(b) {
+    alloc out := []
+    alloc from := 0
+    for i in 0..length(b) { if b[i] == 0 {
+        append(out, bytes_to_string(b[from:i]))
+        from := i + 1
+    } }
+    if from < length(b) { append(out, bytes_to_string(b[from:])) }
+    return length(out) == 0 ? [""] : out
+}
+
+# What the other side calls this computer. It becomes a part of a path, so it is made
+# harmless: no slashes, and no dot at its beginning.
+proc host_of(text) {
+    alloc name := text
+    alloc port := ""
+    if text[:1] == "[" and str_find(text, "]") > 0 {
+        alloc close := str_find(text, "]")
+        name := text[1:close]
+        if text[close + 1:close + 2] == ":" { port := text[close + 2:] }
+    } elif str_find(text, ":") >= 0 {
+        alloc at := str_find(text, ":")
+        name := text[:at]
+        port := text[at + 1:]
+    }
+    return {name: config.small(clean(name)), port: clean(port)}
+}
+
+proc clean(text) {
+    alloc out := ""
+    for c in text { if c != "/" and not (c == "." and out == "") { out += c } }
+    loop length(out) > 0 and out[length(out) - 1] == "." { out := out[:length(out) - 1] }
+    return out
+}
+
+# "no" to the other side. Which reason it was is told only with --informative-errors:
+# otherwise it could find out which folders there are.
+proc refuse(path, why) {
+    alloc line := talking.Line(none, proc(b) {
+        cmd.put(b)
+        cmd.flush()
+    }, none)
+    line.put(f"ERR {st.o.informative_errors == true ? why : "access denied or repository not exported"}: {path}")
+    line.send()
+    say.leave(255)
+}
+
+proc give(name, path, host, more) {
+    alloc s := services[name]
+    tell(f"Request {name} for '{path}'")
+    if not s.on and not s.asks {
+        complain(f"'{name}': service not enabled.")
+        refuse(path, "service not enabled")
+    }
+    alloc dir := place(path, host)
+    if dir == none { refuse(path, "no such repository") }
+    if st.o.export_all != true and not file_exists(dir + "/git-daemon-export-ok") {
+        complain(f"'{dir}': repository not exported.")
+        refuse(path, "repository not exported")
+    }
+    repo.open(dir, none)
+    if s.asks { s.on := config.yes(s.setting, s.on) }
+    if not s.on {
+        complain(f"'{name}': service not enabled for '{dir}'")
+        refuse(path, "service not enabled")
+    }
+    if type_of(st.o.access_hook) == 4 {
+        alloc no := asked(st.o.access_hook, dir, [name, dir, host.name, host.name, address(host), host.port])
+        if no != none { refuse(path, no) }
+    }
+    # a good one is not sent away for another
+    signal_action("TERM", "ignore")
+    alloc words := name == "upload-pack" ? [name, "--strict", f"--timeout={type_of(st.o.timeout) == 4 ? st.o.timeout : "0"}", dir] : [name, dir]
+    # settings that were given with -c count for it too, but not where this one works
+    alloc env := {GIT_PROTOCOL: length(more) == 0 ? none : list_join(more, ":")}
+    for n in dict_keys(addresses.OURS) { if n[:10] != "GIT_CONFIG" { env[n] := none } }
+    alloc p := none
+    cmd.flush()
+    try { p := process_start([executable_path(), *words], {env: env, stderr: "pipe", ignore: ["TERM"]}) } except e { leave(f"unable to run {name}: {cmd.why(e)}") }
+    # what it says goes to the log, line by line
+    alloc rest := ""
+    loop true {
+        alloc b := tcp_read(p.stderr, 4096)
+        if length(b) == 0 { break }
+        alloc lines := store.split(rest + bytes_to_string(b), "\n")
+        rest := lines[length(lines) - 1]
+        for l in lines[:length(lines) - 1] { complain(l) }
+        if length(rest) > 4096 {
+            complain(rest)
+            rest := ""
+        }
+    }
+    if rest != "" { complain(rest) }
+    say.leave(process_wait(p.process, -1))
+}
+
+# Where that repository is, or none when it may not be had. `path` was said by
+# somebody whom nobody knows.
+proc place(path, host) {
+    alloc o := st.o
+    if not is_plain(path) {
+        complain(f"'{path}': aliased")
+        return none
+    }
+    alloc at := path
+    alloc based := false
+    if path[0] == "~" {
+        if st.homes == none or o.strict_paths == true {
+            complain(f"'{path}': User-path not allowed")
+            return none
+        }
+        if st.homes != "" {
+            alloc slash := str_find(path, "/")
+            at := slash < 0 ? f"{path}/{st.homes}" : f"{path[:slash]}/{st.homes}{path[slash:]}"
+        }
+    } elif type_of(o.interpolated_path) == 4 and host.name != "" {
+        at := filled(o.interpolated_path, path, host)
+        if at == none {
+            complain(f"'{path}': unknown host")
+            return none
+        }
+        tell(f"Interpolated dir '{at}'")
+    } elif type_of(st.base) == 4 {
+        at := st.base + path
+        based := true
+    }
+    alloc dir := servers.find(at, o.strict_paths == true)
+    if dir == none and based and o.base_path_relaxed == true { dir := servers.find(path, o.strict_paths == true) }
+    if dir == none {
+        complain(f"'{at}' does not appear to be a git repository")
+        return none
+    }
+    if length(st.allowed) == 0 { return dir }
+    for a in st.allowed {
+        if dir == a { return dir }
+        # --strict-paths wants each one by name
+        if o.strict_paths != true and dir[:length(a)] == a and (a[length(a) - 1:] == "/" or dir[length(a)] == "/") { return dir }
+    }
+    complain(f"'{dir}': not in directory list")
+    return none
+}
+
+# From the top or from the folder of somebody with a name, and without "..", "." and
+# "//": otherwise one place would have many names, and the lists of the user would not
+# hold.
+proc is_plain(path) {
+    if path == "~" or path[:2] == "~/" { return false }
+    if path == "" or path[0] != "/" and path[0] != "~" { return false }
+    alloc parts := store.split(path[0] == "/" ? path[1:] : path, "/")
+    for i, p in parts { if p == "." or p == ".." or p == "" and i < length(parts) - 1 { return false } }
+    return true
+}
+
+# --interpolated-path: %H the name that we were called, %CH the full one, %IP the
+# address, %P the port, %D the path.
+proc filled(pattern, path, host) {
+    alloc out := ""
+    alloc i := 0
+    loop i < length(pattern) {
+        if pattern[i] != "%" {
+            out += pattern[i]
+            i += 1
+            continue
+        }
+        alloc two := pattern[i + 1:i + 3]
+        i += two == "CH" or two == "IP" ? 3 : 2
+        if two == "CH" { out += host.name } elif two == "IP" {
+            alloc a := address(host)
+            if a == "" { return none }
+            out += a
+        } elif two[:1] == "H" { out += host.name } elif two[:1] == "P" { out += host.port } elif two[:1] == "D" { out += path } elif two[:1] == "%" { out += "%" } else { out += pattern[i - 2:i] }
+    }
+    return out
+}
+
+proc address(host) {
+    if host.name == "" { return "" }
+    try { return dns_lookup(host.name)[0] } except e { return "" }
+}
+
+# The program of --access-hook: none when it says yes, otherwise its first line.
+proc asked(program, dir, words) {
+    alloc r := none
+    try {
+        alloc p := process_start([repo.whole(program), *words], {stdin: "null", stdout: "pipe", stderr: "null", dir: dir})
+        alloc said := []
+        loop true {
+            alloc b := tcp_read(p.stdout, 4096)
+            if length(b) == 0 { break }
+            if length(said) < 16 { append(said, b) }
+        }
+        tcp_close(p.stdout)
+        if process_wait(p.process, -1) == 0 { return none }
+        r := bytes_to_string(cmd.join(said))
+    } except e {
+        complain(f"daemon access hook '{program}' failed to start: {cmd.why(e)}")
+        return "service rejected"
+    }
+    alloc end := str_find(r, "\n")
+    alloc line := end < 0 ? r : r[:end]
+    return line == "" ? "service rejected" : line
+}
