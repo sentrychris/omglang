@@ -1,0 +1,222 @@
+;;;omg
+# What a copy of a program has (fork): all that the program had at that
+# moment, and what it does with it is its own affair. Run by tests/process.sh,
+# once for each way of running a program:
+#
+#   copies_test DIR COMMAND...
+
+alloc DIR := args[1]
+alloc failed := []
+
+proc check(what, got, want) {
+    if got == want {
+        emit "ok: " + what
+    } else {
+        emit f"NOT OK: {what}: got {got}, want {want}"
+        append(failed, what)
+    }
+    return none
+}
+
+# Do `work` in a copy, and give what it returns.
+proc in_copy(work) {
+    alloc [ours, theirs] := tcp_pair()
+    if fork() == 0 {
+        tcp_close(ours)
+        alloc said := none
+        try { said := work() } except e { said := f"an error: {e}" }
+        tcp_write(theirs, value_to_bytes(said, [Point]))
+        exit(0)
+    }
+    tcp_close(theirs)
+    alloc out := to_bytes([])
+    loop true {
+        alloc part := tcp_read(ours, 100000)
+        if length(part) == 0 { break }
+        out := out + part
+    }
+    tcp_close(ours)
+    return length(out) == 0 ? "nothing came" : bytes_to_value(out, [Point])
+}
+
+class Point {
+    proc init(x, y) {
+        self.x := x
+        self.y := y
+    }
+    proc sum() { return self.x + self.y }
+}
+
+proc test_memory() {
+    alloc list := [i * 3 for i in 0..100000]
+    alloc table := {("key " + i): [i] for i in 0..1000}
+    alloc text := list_join(list_repeat("abc", 300000), "")
+    alloc point := Point(3, 4.5)
+    alloc count := 0
+    proc more() { count += 1
+        return count }
+    more()
+    alloc said := in_copy(proc() {
+        append(list, 5)
+        table["key 7"] := "other"
+        return [length(list), list[99999], table["key 999"], length(text), text[899999], point.sum(), more(), point]
+    })
+    check("a copy has it all", said[:7], [100001, 299997, [999], 900000, "c", 7.5, 2])
+    check("... objects too", said[7].sum(), 7.5)
+    check("what it changes stays with it", [length(list), table["key 7"], count], [100000, [7], 1])
+    return none
+}
+
+# It goes on in the midst of things: deep in calls, in loops, in handlers.
+proc down(n) {
+    alloc here := n * 2
+    if n == 0 { return in_copy(proc() { return "at the bottom" }) }
+    alloc said := down(n - 1)
+    return n == 20000 ? [said, here] : said
+}
+proc climb(n) { return n == 0 ? fork() : climb(n - 1) + 0 }
+proc test_place() {
+    check("deep in calls", down(20000), ["at the bottom", 40000])
+    alloc [ours, theirs] := tcp_pair()
+    alloc sum := 0.5
+    alloc kept := []
+    for i in 0..5 {
+        try {
+            sum += i
+            if i == 3 {
+                alloc p := climb(5000)
+                append(kept, p == 0)
+                if p != 0 { break }
+            }
+            if i == 4 { raise("ValueError", f"{sum}") }
+        } except e: ValueError {
+            tcp_write(theirs, f"{e} {kept}")
+            exit(0)
+        }
+    }
+    check("in a loop and a handler", [bytes_to_string(tcp_read(ours, 100)), kept], ["ValueError: 10.5 [true]", [false]])
+    tcp_close(ours)
+    tcp_close(theirs)
+    return none
+}
+
+proc test_files() {
+    alloc h := file_open(DIR + "/both", "w")
+    file_write(h, "one ")
+    check("a copy writes on", in_copy(proc() {
+        file_write(h, "two ")
+        file_close(h)
+        return "written"
+    }), "written")
+    file_write(h, "three")
+    file_close(h)
+    check("... in the same file, at the same place", read_file(DIR + "/both"), "one two three")
+    # A pipe to another program, begun here and gone on with in a copy.
+    alloc p := process_start(args[2:] + ["--say"], {stdin: "pipe", stdout: "pipe"})
+    tcp_write(p.stdin, "from here, ")
+    alloc said := in_copy(proc() {
+        tcp_write(p.stdin, "from there")
+        tcp_close(p.stdin)
+        tcp_close(p.stdout)
+        return 1
+    })
+    tcp_close(p.stdin)
+    alloc out := ""
+    loop true {
+        alloc part := tcp_read(p.stdout, 1000)
+        if length(part) == 0 { break }
+        out := out + bytes_to_string(part)
+    }
+    tcp_close(p.stdout)
+    check("a pipe", [said, out, process_wait(p.process, -1)], [1, "from here, from there!", 0])
+    return none
+}
+
+proc test_sockets() {
+    # A copy answers a caller, as a server does.
+    alloc server := tcp_listen("127.0.0.1", 0)
+    alloc port := int(tcp_local(server)[10:])
+    alloc p := fork()
+    if p == 0 {
+        alloc c := tcp_accept(server)
+        alloc said := bytes_to_string(tcp_read(c, 100))
+        tcp_write(c, f"you said {said}")
+        exit(0)
+    }
+    alloc c := tcp_connect("127.0.0.1", port)
+    tcp_write(c, "hello")
+    check("a copy takes a call", bytes_to_string(tcp_read(c, 100)), "you said hello")
+    check("... and ends it in order", length(tcp_read(c, 100)), 0)
+    tcp_close(c)
+    tcp_close(server)
+    # Without waiting: that is so in the copy as well.
+    alloc [a, b] := tcp_pair()
+    tcp_nonblocking(a, true)
+    check("a socket that does not wait", in_copy(proc() { return tcp_read(a, 10) }), false)
+    tcp_close(a)
+    tcp_close(b)
+    return none
+}
+
+proc test_copies_of_copies() {
+    alloc trace := ["program"]
+    alloc said := in_copy(proc() {
+        append(trace, "copy")
+        return in_copy(proc() {
+            append(trace, "copy of the copy")
+            return in_copy(proc() { return trace + [f"{length(trace)}"] })
+        })
+    })
+    check("copies make copies", said, ["program", "copy", "copy of the copy", "3"])
+    check("numbers", in_copy(proc() { return getpid() }) != getpid(), true)
+    return none
+}
+
+proc test_many() {
+    alloc pairs := []
+    for i in 0..12 {
+        alloc pair := tcp_pair()
+        if fork() == 0 {
+            for p in pairs { tcp_close(p[0]) }
+            alloc mine := i
+            for k in 0..100000 { mine := (mine * 31 + k) % 1000003 }
+            tcp_write(pair[1], f"{i}: {mine}")
+            exit(0)
+        }
+        tcp_close(pair[1])
+        append(pairs, pair)
+    }
+    alloc got := [bytes_to_string(tcp_read(p[0], 100)) for p in pairs]
+    alloc want := []
+    for i in 0..12 {
+        alloc mine := i
+        for k in 0..100000 { mine := (mine * 31 + k) % 1000003 }
+        append(want, f"{i}: {mine}")
+    }
+    check("twelve at a time", got, want)
+    for p in pairs { tcp_close(p[0]) }
+    return none
+}
+
+if length(args) > 1 and args[length(args) - 1] == "--say" {
+    # What comes in goes out, with a mark at the end.
+    print(file_read(file_open("/dev/stdin", "r")) + "!")
+    exit(0)
+}
+
+alloc copies := true
+if executable_path()[1:2] == ":" { try { for h in tcp_pair() { tcp_close(h) } } except e { copies := false } }
+if copies {
+    for test in [test_memory, test_place, test_files, test_sockets, test_copies_of_copies, test_many] {
+        try { test() } except e {
+            emit "NOT OK: an error: " + e
+            append(failed, e)
+        }
+    }
+} else {
+    alloc said := ""
+    try { fork() } except e { said := e[0:10] }
+    check("no copies through C on Windows", said, "ValueError")
+}
+emit length(failed) == 0 ? "all passed" : f"{length(failed)} failed"
+exit(length(failed) == 0 ? 0 : 1)
