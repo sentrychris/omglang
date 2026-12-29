@@ -39,7 +39,8 @@ python=python3
 command -v python3 >/dev/null 2>&1 || python=python
 (cd "$WORK/files" && exec "$python" -m http.server "$PORT" --bind 127.0.0.1) >"$WORK/server.log" 2>&1 &
 SERVER=$!
-trap 'kill "$SERVER" 2>/dev/null; rm -rf "$WORK"' EXIT
+# On Windows the server may hold its folder a little longer than it lives.
+trap 'kill "$SERVER" 2>/dev/null; wait "$SERVER" 2>/dev/null; rm -rf "$WORK" 2>/dev/null || true' EXIT
 for _ in 1 2 3 4 5 6 7 8 9 10; do curl -fsS "$AT/SHA256SUMS" >/dev/null 2>&1 && break; sleep 1; done
 try "the lists for the package managers" scripts/packages.sh lists "$WORK/files" --at "$AT"
 LISTS=$WORK/files/publish
@@ -112,7 +113,8 @@ with_winget() {
     links=$(powershell.exe -NoProfile -Command '$env:Path = [Environment]::GetEnvironmentVariable("Path", "User") + ";" + [Environment]::GetEnvironmentVariable("Path", "Machine"); (Get-Command omg).Source' | tr -d '\r')
     echo "        $links"
     try "omg works" works "$(cygpath -u "$links")"
-    try "winget takes it away" winget uninstall --manifest "$(cygpath -w "$LISTS/winget")" --disable-interactivity
+    try "winget takes it away" winget uninstall --manifest "$(cygpath -w "$LISTS/winget")" \
+        --accept-source-agreements --disable-interactivity
 }
 
 with_scoop() {
