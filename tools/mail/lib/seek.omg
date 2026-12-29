@@ -1,0 +1,193 @@
+;;;omg
+
+# tools/mail/lib/seek.omg: looks for words in the mails that are on this computer
+#
+#     alloc w := seek.words("tea \"dear charles\"")         # as somebody types them
+#     if seek.are_in(w, seek.all_of(b)) { ... }             # b: a whole mail as bytes
+#     seek.through(box, "INBOX", w, proc(uids) { ... }, proc() { return false })
+#
+# A mail fits when each of the words is in it somewhere: in its text, in who wrote it and to
+# whom, in its subject or in the name of a file. Small and large letters are the same, and so
+# are those with and without an accent. What stands between quotes has to stand together.
+#
+# HTML is not drawn for that: its tags are left out, and what a style hides is found too.
+# Nothing is kept beside the mails. Reading them again is fast enough, and there is no second
+# copy of what they say that has to be deleted with them.
+
+import "../../browser/entities.omg" as entities
+import "../../lang/order.omg" as order
+import "message.omg" as message
+import "store.omg" as store
+import "std/str" as str
+
+alloc LONGEST := 2_000_000              # bytes of one text: nobody has written more
+alloc AT_ONCE := 50                     # mails between two reports
+
+# The words as they were typed, for a server.
+proc typed_words(typed) {
+    alloc out := []
+    for i, piece in str.split(typed, "\"") {
+        # a quote that is not closed yet is one that somebody is typing
+        for w in i % 2 == 1 ? [piece] : str.split(one_blank(piece), " ") {
+            alloc p := one_blank(w)
+            if p != "" and not (p in out) { append(out, p) }
+        }
+    }
+    return out
+}
+proc words(typed) {
+    alloc out := []
+    for w in typed_words(typed) {
+        alloc p := order.plain(w)
+        if p != "" and not (p in out) { append(out, p) }
+    }
+    return out
+}
+proc one_blank(t) { return str.join([w for w in str.split(str.replace_all(str.replace_all(t, "\n", " "), "\t", " "), " ") if w != ""], " ") }
+proc are_in(words, text) {
+    for w in words { if str_find(text, w) < 0 { return false } }
+    return true
+}
+
+# What the list knows of a mail (store.omg), as words() makes it.
+proc in_short(e) { return order.plain(str.join([e.b, *[p[0] + " " + p[1] for p in e.w], *[p[0] + " " + p[1] for p in e.t]], " \n ")) }
+
+# Everything that a mail says.
+proc all_of(b) {
+    alloc m := message.read(b)
+    alloc c := message.content(m)
+    alloc out := [message.said(m, "Subject")]
+    for name in ["From", "To", "Cc", "Reply-To"] { for p in message.people(m, name) { append(out, p.name + " " + p.address) } }
+    for s in c.shown {
+        if s.plain != none { append(out, start_of(message.text(s.plain))) } elif s.html != none { append(out, bare(start_of(message.text(s.html)))) }
+    }
+    for f in c.files { append(out, message.name_of(f)) }
+    return order.plain(one_blank(str.join(out, " \n ")))
+}
+proc start_of(t) { return length(t) > LONGEST ? t[:LONGEST] : t }
+
+# The words of a page. A tag that begins a new line parts two words, others do not.
+alloc INLINE := ["a", "abbr", "b", "big", "code", "em", "font", "i", "ins", "del", "mark", "s", "small", "span", "strike", "strong", "sub", "sup", "tt", "u", "wbr"]
+alloc UNSEEN := ["style", "script", "title", "template"]
+proc bare(page) {
+    alloc b := string_bytes(page)
+    alloc out := []
+    alloc n := length(b)
+    alloc from := 0
+    loop from < n {
+        alloc at := next_of(b, from, 60, 38)
+        if at > from { append(out, bytes_to_string(b[from:at])) }
+        if at >= n { break }
+        if b[at] == 38 {
+            alloc end := at + 1
+            loop end < n and end - at < 32 and is_name(b[end]) { end += 1 }
+            alloc closed := end < n and b[end] == 59
+            alloc cps := sign_of(bytes_to_string(b[at + 1:end]), closed)
+            append(out, cps == none ? "&" : str.join([chr(c) for c in cps], ""))
+            from := cps == none ? at + 1 : (closed ? end + 1 : end)
+            continue
+        }
+        if at + 1 < n and b[at + 1] == 33 {
+            # <!-- a comment -->, or <!DOCTYPE>
+            alloc is_comment := at + 3 < n and b[at + 2] == 45 and b[at + 3] == 45
+            from := after(b, at + 2, is_comment ? "-->" : ">")
+            continue
+        }
+        alloc start := at + 1
+        if start < n and b[start] == 47 { start += 1 }
+        alloc end2 := start
+        loop end2 < n and is_name(b[end2]) { end2 += 1 }
+        if end2 == start {
+            append(out, "<")
+            from := at + 1
+            continue
+        }
+        alloc name := str.to_lower(bytes_to_string(b[start:end2]))
+        from := tag_end(b, end2, n)
+        if name in UNSEEN and b[at + 1] != 47 { from := after(b, close_of(b, from, name), ">") }
+        if not (name in INLINE) { append(out, " ") }
+    }
+    return str.join(out, "")
+}
+proc is_name(c: Int): Bool { return c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 35 }
+proc next_of(b: Bytes, at: Int, one: Int, other: Int): Int {
+    alloc n := length(b)
+    loop at < n and b[at] != one and b[at] != other { at += 1 }
+    return at
+}
+# Behind the tag: ">" may stand in its quotes.
+proc tag_end(b: Bytes, at: Int, n: Int): Int {
+    alloc quote := 0
+    loop at < n {
+        alloc c := b[at]
+        if quote != 0 { if c == quote { quote := 0 } } elif c == 34 or c == 39 { quote := c } elif c == 62 { return at + 1 }
+        at += 1
+    }
+    return n
+}
+proc after(b: Bytes, at: Int, what: String): Int {
+    alloc w := string_bytes(what)
+    alloc n := length(b) - length(w)
+    loop at <= n {
+        alloc i := 0
+        loop i < length(w) and b[at + i] == w[i] { i += 1 }
+        if i == length(w) { return at + i }
+        at += 1
+    }
+    return length(b)
+}
+# Where "</style" begins, in letters of any size.
+proc close_of(b, at, name) {
+    alloc n := length(b)
+    loop at < n {
+        at := next_of(b, at, 60, 60)
+        if at + 2 + length(name) <= n and b[at + 1] == 47 and str.to_lower(bytes_to_string(b[at + 2:at + 2 + length(name)])) == name { return at }
+        at += 1
+    }
+    return n
+}
+proc sign_of(name, closed) {
+    if name == "" { return none }
+    if name[0] == "#" {
+        alloc hex := length(name) > 1 and name[1] in ["x", "X"]
+        alloc v := 0
+        for c in string_bytes(name[hex ? 2 : 1:]) {
+            alloc d := c >= 48 and c <= 57 ? c - 48 : (hex and c >= 97 and c <= 102 ? c - 87 : (hex and c >= 65 and c <= 70 ? c - 55 : -1))
+            if d < 0 { return none }
+            v := v * (hex ? 16 : 10) + d
+            if v > 0x10FFFF { return none }
+        }
+        return v == 0 or v >= 0xD800 and v < 0xE000 ? none : [v]
+    }
+    alloc cps := entities.lookup(name, closed)
+    return cps == false ? none : cps
+}
+
+# Goes through the mails of a folder that are on this computer, the newest first, and says
+# found(uids) now and then. Answers {looked, away}: how many were read, and how many are only
+# on the server. ends() says whether nobody wants to know any more.
+proc through(box, folder, words, found, ends) {
+    alloc l := box.list(folder)
+    l.look()
+    alloc uids := store.sorted([int(k) for k in l.names()])
+    alloc st := {looked: 0, away: 0}
+    alloc some := []
+    alloc i := length(uids)
+    loop i > 0 {
+        i -= 1
+        alloc e := l.get(f"{uids[i]}")
+        if e == none or "\\Deleted" in e.f { continue }
+        alloc b := box.mail(folder, uids[i])
+        if b == none { st.away += 1 } else {
+            st.looked += 1
+            if are_in(words, all_of(b)) { append(some, uids[i]) }
+        }
+        if (st.looked + st.away) % AT_ONCE == 0 {
+            if some != [] { found(some) }
+            some := []
+            if ends() { return st }
+        }
+    }
+    if some != [] { found(some) }
+    return st
+}
