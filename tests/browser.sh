@@ -587,6 +587,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-xml-text.txt)" "$(br_page tests/browser/pages/js/xml-text.html)"
     assert_eq "what descriptors say of the window, and other functions that scripts take, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-window-told.txt)" "$(br_page tests/browser/pages/js/window-told.html)"
+    assert_eq "links that bring no rules are told of, and change none, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-links-early.txt)" "$(br_page tests/browser/pages/js/links-early.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \
