@@ -106,6 +106,8 @@ Everything is in `src/`:
 | `backends/homes.omg`     | Which variables of a raw-mode proc live in registers. | `native-x64.omg` |
 | `backends/inline.omg`    | Puts small raw-mode procs in place of their calls. | `native-x64.omg` |
 | `backends/small.omg`     | Puts the code of small procs of ordinary programs in place of their calls. | `native-x64.omg` |
+| `backends/digests.omg`, `backends/ciphers.omg` | The inner loops of digests and ciphers as machine code, each for x86-64 and ARM from one description where that is possible. | `native-x64.omg` |
+| `backends/kernels.omg`   | What those two write their instructions with. It gives registers to the values of long rows of steps. | `digests.omg`, `ciphers.omg` |
 | `backends/rows.omg`      | Finds rows and trees of tests of one variable that can be one jump. | `kinds.omg`, `inline.omg`, `native-x64.omg` |
 | `backends/kinds.omg`     | What the variables, lists and results of a program can hold, worked out from all of it at once, and which lists never change their length. | `native-x64.omg`, `native-c.omg` |
 | `runtime/x64/*.omg` | The runtime for machine code, written in OMG: values, memory, NUL-safe UTF-8 strings, full Unicode `chr`/`ascii`, checked 64-bit integer math, floats, builtins (including `list_pop`, `list_truncate`, `dict_delete`, `str_find`, `list_join`), errors and `try`/`except` frame-unwind cleanup (`core`, `float`, `builtins`), one file per system for talking to it (`linux`, `windows`, and `macos` behind `linux`), and logarithms, powers and angles for ARM, which has no instructions for them (`elementary`). Compiled into every executable `--build` writes. | everything `native-x64.omg` produces |
