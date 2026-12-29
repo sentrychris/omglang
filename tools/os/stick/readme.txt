@@ -61,8 +61,9 @@ processor. Without a mouse: press the logo key, type wi-fi, press Enter, go down
 to Network, and from there with Tab to the list of networks.
 
 Not supported yet: other Wi-Fi, Bluetooth, touch screens, cameras, fingerprints,
-sound over HDMI, the graphics card's own speed, and disks behind Intel's RST or
-VMD.
+sound over HDMI, the graphics card's own speed, and disks that Intel's RST has
+made one volume of. Single disks behind Intel's VMD have a driver, but nobody
+has tried it on a real computer yet.
 
 
 What is on this stick

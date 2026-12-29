@@ -159,11 +159,11 @@ To find out how it gets on with a computer, start it [from a stick](stick/README
 
 `omgos.img` is a raw disk image with an MBR partition table that starts both ways: from a legacy BIOS (or a UEFI firmware's CSM), with VESA VBE 32bpp graphics, and from UEFI, through `\EFI\BOOT\BOOTX64.EFI` on its second partition. Secure Boot has to be off, because that file is not signed. A PC whose chipset has the old 8254 timer switched off, which is common with UEFI, gets its clock from the processor's own timer. UEFI has been tried in QEMU and on [one laptop](../../docs/handoff/disks-and-devices.md#the-first-laptop). Keyboards and mice can be on PS/2 or on USB, behind hubs too, if the PC has an xHCI (USB 3) controller, as nearly all have since about 2012; on older ones the BIOS may make a USB keyboard look like a PS/2 one. `lsusb` in the terminal lists what is plugged in. The USB driver has run in QEMU, and on that laptop with a stick; slow devices behind a USB 2.0 hub in particular are untested, because QEMU has no such hub. On an x86-64 machine, write `omgos.img` directly to a spare disk or USB flash drive (e.g., `dd if=omgos.img of=/dev/sdX bs=1M status=progress` on Linux — **double-check `/dev/sdX` carefully**, as writing to the wrong device destroys data!). If SB16 ISA hardware is not present, audio falls back seamlessly to the PC speaker.
 
-Files are kept on the disk that holds the image, if that is an IDE disk, a SATA disk whose controller is in AHCI or IDE mode, an NVMe disk, a USB stick or USB disk on [any USB controller](#usb-controllers), or a disk of a virtual machine, virtio or virtio SCSI. Their sectors can have 512 or [4096 bytes](#disks-with-sectors-of-4096-bytes), those of an IDE or SATA disk only 512. There is no driver for RAID mode yet: the system starts from it but shows no files and saves none. `lsdisk` in the terminal says what was found.
+Files are kept on the disk that holds the image, if that is an IDE disk, a SATA disk whose controller is in AHCI or IDE mode, an NVMe disk, a USB stick or USB disk on [any USB controller](#usb-controllers), or a disk of a virtual machine, virtio or virtio SCSI. Their sectors can have 512 or [4096 bytes](#disks-with-sectors-of-4096-bytes), those of an IDE or SATA disk only 512. The disk can also be [behind Intel's VMD](#disks-behind-intels-vmd). There is no driver for RAID: from a volume of several disks the system starts but shows no files and saves none. `lsdisk` in the terminal says what was found.
 
 A stick can be pulled out while the system runs. Then saving says that it failed, and once the stick is plugged in again, into any port, its files can be used as before. Wait until saving has finished before you pull it out. The same goes for the card in a card reader; what was going to the old card is never written to the new one. Of a reader with several slots only the first is used. Another stick with OMGFS on it takes the place of one that is gone, but a disk that was there all the time does not. When the system starts, it looks for its files on USB only if no other disk holds the same kernel, because sticks take a second or so to turn up.
 
-Other disks are only read, to see whether they hold OMGFS and how they are divided, until somebody [mounts](#disks-from-other-systems) them or [installs](#5-install-it-on-a-disk) on them. The partitions of USB sticks are mounted by themselves. `reboot` and `shutdown` let the disks finish first. The SATA, NVMe, USB and virtio drivers have so far run in QEMU only.
+Other disks are only read, to see whether they hold OMGFS and how they are divided, until somebody [mounts](#disks-from-other-systems) them or [installs](#5-install-it-on-a-disk) on them. The partitions of USB sticks are mounted by themselves. `reboot` and `shutdown` let the disks finish first. The drivers for NVMe and for USB have run on one laptop, those for SATA and virtio in QEMU only.
 
 ### 5. Install It on a Disk
 
@@ -228,6 +228,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/pcm.omg`](kernel/pcm.omg) | What all sound cards have in common: which there are, and for each a ring of samples between a program and the hardware |
 | [`tools/os/kernel/sound.omg`](kernel/sound.omg) | The sound cards as files for programs, `/dev/dsp`, `/dev/dsp1` and so on: who has one, other rates and formats, and the requests of `ioctl` |
 | [`tools/os/kernel/nvme.omg`](kernel/nvme.omg) | NVMe disks: every namespace of every controller whose sectors have 512 or 4096 bytes, one pair of queues, retries, a restart when a controller stops answering, and the notice it wants before the power goes |
+| [`tools/os/kernel/vmd.omg`](kernel/vmd.omg) | [Disks behind Intel's VMD](#disks-behind-intels-vmd): finds what is on the buses that only such a device leads to, gives everything there its place, and passes interrupts on |
 | [`tools/os/kernel/virtio.omg`](kernel/virtio.omg) | What all virtio devices have in common: their registers in both dialects (1.x and legacy), features, queues |
 | [`tools/os/kernel/virtio_blk.omg`](kernel/virtio_blk.omg) | Virtio disks: one command at a time, retries, a restart when a disk stops answering |
 | [`tools/os/kernel/virtio_scsi.omg`](kernel/virtio_scsi.omg) | What is different for the disks at a virtio SCSI controller, as Proxmox uses it: how a command and its answer look, and finding the disks |
@@ -806,6 +807,31 @@ Left out: writing to these, other filesystems, and making partitions of one's ow
 Such a disk can only read and write 4096 bytes at a time. Some NVMe disks are like that, and many USB cases for disks above 2 TB. Everything in the kernel, in `/proc` and in the tools goes on counting in units of 512 bytes; only the driver of the disk counts in its sectors, and `/sys/block/X/queue/logical_block_size` says how large they are, as on Linux. What is not whole sectors, `disk_io` in `disk.omg` reads, changes and writes back. That costs a reading for each such write, so FAT and exFAT have sectors of 4096 bytes themselves there, and OMGFS writes blocks of that size everywhere.
 
 No BIOS starts from such a disk, UEFI does. SATA disks of this kind are refused, because QEMU has none and nobody here could try the driver. All of this has run in QEMU only.
+
+### Disks Behind Intel's VMD
+
+In many notebooks and PCs with an Intel processor of the 11th generation or later the disks are not where a system looks for them. The firmware has switched on the Volume Management Device, called "VMD" or "RST" in its settings, and the ports of the disks are on a PCI bus that only this device leads to. Windows' own setup shows no disk on such a computer until somebody gives it a driver from Intel.
+
+[`vmd.omg`](kernel/vmd.omg) goes there before the drivers start: it numbers the buses, gives each device its memory, and passes its interrupts on through VMD's table. After that the drivers for NVMe and SATA find those disks like any others. `lspci` and `/sys/bus/pci/devices` show what is behind the first VMD as `0001:e1:00.0`. The kernel's log says how many devices there are:
+
+```text
+[OMG-OS] Intel VMD at 0000:00:0e.0: 2 devices behind it
+```
+
+A disk that belongs to a volume of Intel's RAID is left alone and does not appear, because writing to one of its disks would break the volume. The log says that as well. Volumes themselves cannot be used. With `disks=off` on the kernel's command line nobody touches the VMD.
+
+**No real one has been tried.** What it does was compared with Linux 6.8 on [an imitation](../../tests/fixtures/os/vmd.c) for QEMU, which both systems take for a VMD of the 11th generation (8086:9a0b): one disk and six, NVMe and SATA, behind ports and a switch, with its memory below and above 4 GiB, and with the files of a system on it that writes, restarts and reads them. It has to be built into QEMU, so no test runs with it by itself. In the source of QEMU 8.2:
+
+```sh
+cp tests/fixtures/os/vmd.c QEMU/hw/misc/
+echo "system_ss.add(files('vmd.c'))" >> QEMU/hw/misc/meson.build
+# after ./configure --target-list=x86_64-softmmu and ninja:
+qemu-system-x86_64 -M q35 ... -device vmd,id=v,addr=0e.0 \
+    -device pcie-root-port,id=p,bus=v,chassis=9,addr=6.0 \
+    -drive if=none,id=d,format=raw,file=disk.img -device nvme,bus=p,drive=d,serial=1
+```
+
+No firmware for QEMU starts from there, so the system needs another disk or a stick to start from. What runs with every change is [`tests/os/vmd.omg`](../../tests/os/vmd.omg): thousands of made-up computers with bridges, switches and devices as a firmware may have left them. Every device has to be found once, and every address has to lead to the right one.
 
 ### Disks as Files
 

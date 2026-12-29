@@ -1,0 +1,609 @@
+# Intel's VMD (tools/os/kernel/vmd.omg) as a Linux program: the kernel looks for what is behind
+# a VMD that this file imitates, down to the registers of each bridge.
+#
+#   vmd ROUNDS SEED
+#
+# tests/os.sh puts the kernel's files in front, in which every access to memory goes through
+# get32 and set32 here.
+#
+# In each round there are other devices: ports with one device or a switch behind them, bridges
+# of the older kind, devices with several functions, with pieces of memory of all sizes, or
+# that answer to every number on their bus. The firmware has left its own numbers and places in
+# all of them, and some asleep. What is checked: that each function is in the table once; that
+# every address in a piece of memory leads through the bridges to that piece and to no other;
+# that no bridge lets through what is not VMD's, because the memory of the computer would be
+# there; and that each device sends its interrupts to a row of its own.
+
+alloc FN_MOST          := 100
+alloc MAPPED           := 1 << 44           # what vmm_map_device adds to an address
+alloc SELF_DEV         := 14                # where the VMD is itself
+alloc NONES            := 0xFFFFFFFF
+alloc SIZE_MEMORY      := 32 << 20
+alloc FREE             := -1
+
+alloc Fn := __layout({
+    up: 8,                                  # which bridge it is behind, or FREE
+    dev: 8, fn: 8,
+    bridge: 8,
+    alone: 8,                               # this bridge leads to one device only
+    echo: 8,                                # it answers to any number of a device
+    awake: 8,                               # not before this moment
+    link: 8,                                # and what is behind it not before this one
+    found: 8,                               # how often it is in the table
+    regs: [4, 64],
+    can: [4, 64]                            # which bits can be written
+})
+
+alloc fns              := Fn(0)
+alloc fn_count         := 0
+alloc bridges          := 0
+alloc itself           := Fn(0)             # the VMD
+alloc config           := 0                 # where its windows are
+alloc memory           := 0
+alloc table_at         := 0
+alloc table            := 0                 # its rows, 16 bytes each
+alloc bus_first        := 0
+alloc bus_most         := 0
+alloc now              := 0
+alloc maps             := 0
+alloc map_count        := 0
+alloc met              := Fn(0)             # whom an address led to
+alloc said_short       := 0
+
+alloc disks            := 0                 # 256 bytes for each, as the kernel has them
+alloc disk_count       := 0
+alloc disk_raids       := 0                 # bits
+alloc disk_broken      := 0                 # those that cannot be read there
+
+proc phys_to_virt(at) { return at }
+proc interrupt() { return 0 }
+proc udelay(us) { now += us }
+proc boot_opt(word) { return 0 }
+proc ser_nl() { return 0 }
+proc ser_dec(n) { return 0 }
+proc ser_puts_cstr(at) { return 0 }
+proc ser_puts(text) {
+    if __memcmp(text + STR_DATA, omg_cstr(", WARN: no room"), 15) == 0 { said_short := 1 }
+    return 0
+}
+
+proc vmm_map_device(phys, n) {
+    __poke64(maps + map_count * 16, phys)
+    __poke64(maps + map_count * 16 + 8, phys + n)
+    map_count += 1
+    return phys + MAPPED
+}
+
+# === The Registers ==========================================================
+
+# Whose configuration is at this place in VMD's window: as each bridge decides it.
+proc whose(bus, dev, fn) {
+    alloc here := bus_first
+    alloc up := FREE
+    loop here != bus {
+        alloc next := FREE
+        alloc i := 0
+        loop i < fn_count {
+            alloc b := fns[i]
+            if b.up == up and b.bridge != 0 {
+                alloc first := b.regs[6] >> 8 & 0xFF
+                alloc last := b.regs[6] >> 16 & 0xFF
+                if first != 0 and first <= bus and bus <= last {
+                    if next != FREE { wrong("two bridges lead to one bus") }
+                    if (b.regs[6] & 0xFF) != here { wrong("a bridge does not know its own bus") }
+                    next := i
+                }
+            }
+            i += 1
+        }
+        if next == FREE { return 0 }
+        if (fns[next].regs[17] & 3) != 0 or fns[next].link > now { return 0 }
+        up := next
+        here := fns[next].regs[6] >> 8 & 0xFF
+    }
+    alloc any := 0
+    alloc n := 0
+    loop n < fn_count {
+        alloc f := fns[n]
+        if f.up == up and f.fn == fn {
+            if f.dev == dev { return f }
+            if f.echo != 0 { any := f }
+        }
+        n += 1
+    }
+    return any
+}
+
+proc reg_read(f, off) {
+    f := Fn(f)
+    if f.awake > now { wrong("a device is asked while it wakes up") }
+    return f.regs[off >> 2]
+}
+
+proc reg_write(f, off, v) {
+    f := Fn(f)
+    if f.awake > now { wrong("a device is told something while it wakes up") }
+    alloc n := off >> 2
+    alloc last := f.bridge != 0 ? 5 : 9
+    if n >= 4 and n <= last and (f.regs[1] & 2) != 0 { wrong("a device moves while it answers there") }
+    alloc was := f.regs[n]
+    f.regs[n] := (was & ~f.can[n]) | (v & f.can[n])
+    if n == 17 and (was & 3) != 0 and (f.regs[n] & 3) == 0 and f.dev != SELF_DEV + 32 {
+        # It wakes up and has forgotten everything.
+        f.awake := now + 10_000
+        f.link := now + 100_000
+        alloc i := 1
+        loop i < 16 {
+            f.regs[i] := f.regs[i] & ~f.can[i]
+            i += 1
+        }
+    }
+    return 0
+}
+
+# A function in VMD's window, 0 for one that is not there, or FREE for other memory.
+proc at_window(at) {
+    alloc phys := at >= MAPPED and at < 2 * MAPPED ? at - MAPPED : at
+    if phys < config or phys >= config + (bus_most << 20) { return FREE }
+    if phys != at or phys >= 1 << 32 {
+        alloc known := 0
+        alloc i := 0
+        loop i < map_count {
+            if phys >= __peek64(maps + i * 16) and phys < __peek64(maps + i * 16 + 8) { known := 1 }
+            i += 1
+        }
+        if known == 0 or phys == at { wrong("memory is used that is not mapped") }
+    }
+    alloc off := phys - config
+    return whose(bus_first + (off >> 20), off >> 15 & 31, off >> 12 & 7)
+}
+
+proc table_row(at) {
+    alloc phys := at >= MAPPED and at < 2 * MAPPED ? at - MAPPED : at
+    return phys >= table_at and phys < table_at + 0x1000 ? table + phys - table_at : 0
+}
+
+proc get32(at) {
+    alloc f := at_window(at)
+    if f == 0 { return NONES }
+    if f != FREE { return reg_read(f, at & 0xFFF) }
+    alloc row := table_row(at)
+    return __peek32(row != 0 ? row : at)
+}
+
+proc set32(at, v) {
+    alloc f := at_window(at)
+    if f == 0 { return wrong("somebody writes to a device that is not there") }
+    if f != FREE { return reg_write(f, at & 0xFFF, v) }
+    alloc row := table_row(at)
+    return __poke32(row != 0 ? row : at, v)
+}
+
+proc pci_read32(bus, dev, fn, off) { return bus == 0 and dev == SELF_DEV and fn == 0 ? reg_read(itself, off) : NONES }
+proc pci_write32(bus, dev, fn, off, v) {
+    return bus == 0 and dev == SELF_DEV and fn == 0 ? reg_write(itself, off, v) : wrong("another device is written to")
+}
+
+# === What Is There ==========================================================
+
+proc noise() { return pick(0x10000) << 16 | pick(0x10000) }
+
+# A piece of memory or ports. Returns how many registers it takes.
+proc piece(f, n, last) {
+    f := Fn(f)
+    alloc kind := pick(5)
+    if kind == 0 { return 1 }
+    alloc size := 1 << (7 + pick(14))
+    if pick(12) == 0 { size := 1 << (21 + pick(6)) }
+    if kind == 1 {
+        f.can[n] := 0xFFE0
+        f.regs[n] := noise() & 0xFFE0 | 1
+        return 1
+    }
+    alloc bits := 0 - size
+    f.can[n] := bits & 0xFFFFFFF0
+    f.regs[n] := noise() & f.can[n] | (pick(2) << 3)
+    if kind == 2 or n == last { return 1 }
+    f.regs[n] := f.regs[n] | 4
+    f.can[n + 1] := bits >> 32 & NONES
+    f.regs[n + 1] := pick(2) == 0 ? 0 : noise() & f.can[n + 1]
+    return 2
+}
+
+proc new_fn(up, dev, fn, bridge) {
+    alloc f := fns[fn_count]
+    __memset(f, 0, __sizeof(Fn))
+    f.up := up
+    f.dev := dev
+    f.fn := fn
+    f.bridge := bridge
+    f.regs[0] := 0x1234 | (0x1000 + fn_count) << 16
+    f.regs[1] := 0x00100000 | pick(8)
+    f.can[1] := 0x0547
+    f.regs[2] := bridge != 0 ? 0x06040000 : pick(2) == 0 ? 0x01080200 : 0x01060100
+    f.regs[3] := bridge << 16
+    alloc last := bridge != 0 ? 5 : 9
+    alloc n := 4
+    loop n <= last { n += piece(f, n, last) }
+    alloc rom := bridge != 0 ? 14 : 12
+    f.regs[rom] := noise() & 0xFFFF0001
+    f.can[rom] := 0xFFFF0001
+    f.regs[13] := 0x40
+    f.regs[15] := noise() & 0xFFFF
+    # Saving power, PCI Express, and messages.
+    f.regs[16] := 0x5001
+    f.regs[17] := pick(4) == 0 ? 3 : 0
+    f.can[17] := 3
+    f.regs[20] := 0x6010
+    f.regs[24] := 0x00800005
+    f.can[24] := 0x00710000
+    f.can[25] := 0xFFFFFFFC
+    f.can[26] := NONES
+    f.can[27] := 0xFFFF
+    if bridge != 0 {
+        alloc port := pick(4)               # 3 is a bridge to the older kind of bus
+        f.regs[20] := 0x6010 | (4 + port) << 20
+        f.alone := port == 0 or port == 2
+        f.regs[6] := noise() & 0xFFFFFF
+        f.can[6] := 0xFFFFFF
+        f.regs[7] := 0x0101 | (noise() & 0xF0F0)
+        f.can[7] := 0xF0F0
+        f.regs[8] := noise() & 0xFFF0FFF0
+        f.can[8] := 0xFFF0FFF0
+        f.regs[9] := noise() & 0xFFF0FFF0
+        f.can[9] := 0xFFF0FFF0
+        if pick(8) != 0 {
+            f.regs[9] := f.regs[9] | 0x00010001
+            f.regs[10] := noise()
+            f.regs[11] := noise()
+            f.can[10] := NONES
+            f.can[11] := NONES
+        }
+        f.can[12] := NONES
+        bridges += 1
+    }
+    fn_count += 1
+    return fn_count - 1
+}
+
+proc grow(up, depth) {
+    alloc first := fn_count
+    alloc alone := 0
+    if up != FREE { alone := fns[up].alone }
+    alloc many := alone != 0 ? pick(5) != 0 : up == FREE ? 1 + pick(6) : pick(4)
+    alloc dev := alone != 0 ? 0 : pick(4)
+    loop many > 0 and dev < 32 and fn_count + 8 < FN_MOST {
+        alloc begin := fn_count
+        alloc fn := 0
+        alloc more := pick(4) == 0
+        loop fn < 8 {
+            if fn == 0 or pick(3) == 0 {
+                new_fn(up, dev, fn, bridges < bus_most - 1 and depth < 5 and pick(5) < 2)
+            }
+            fn += more != 0 ? 1 : 8
+        }
+        if more != 0 { fns[begin].regs[3] := fns[begin].regs[3] | 0x00800000 }
+        elif alone != 0 { fns[begin].echo := pick(3) == 0 }
+        dev += 1 + pick(6)
+        many -= 1
+    }
+    alloc last := fn_count
+    loop first < last {
+        if fns[first].bridge != 0 { grow(first, depth + 1) }
+        first += 1
+    }
+    return 0
+}
+
+proc make_itself() {
+    __memset(itself, 0, __sizeof(Fn))
+    alloc high := pick(2)
+    config := high != 0 ? 0x40_0000_0000 : 0xC000_0000
+    memory := pick(3) == 0 ? 0x60_0000_0000 : 0x8000_0000
+    table_at := high != 0 ? 0x50_0000_0000 : 0xD000_0000
+    bus_most := pick(4) == 0 ? 4 : 32
+    itself.dev := SELF_DEV + 32
+    itself.regs[0] := 0x9A0B8086
+    itself.regs[1] := 0x00100000 | pick(8)
+    itself.can[1] := 0x0547
+    itself.regs[2] := 0x01040000
+    itself.regs[4] := (config & NONES) | 4
+    itself.can[4] := (0 - (bus_most << 20)) & 0xFFFFFFF0
+    itself.regs[5] := config >> 32
+    itself.can[5] := NONES
+    itself.regs[6] := (memory & NONES) | 4
+    itself.can[6] := (0 - SIZE_MEMORY) & 0xFFFFFFF0
+    itself.regs[7] := memory >> 32
+    itself.can[7] := NONES
+    itself.regs[8] := (table_at & NONES) | 4
+    itself.can[8] := 0xFFF00000
+    itself.regs[9] := table_at >> 32
+    itself.can[9] := NONES
+    itself.regs[13] := 0x80
+    alloc how := pick(3)
+    itself.regs[16] := pick(4) != 0
+    itself.regs[17] := how << 8
+    bus_first := itself.regs[16] == 0 or how == 0 ? 0 : how == 1 ? 128 : 224
+    itself.regs[32] := 0x00120011
+    itself.can[32] := 0xC0000000
+    itself.regs[33] := 4
+    alloc i := 0
+    loop i < 0x1000 {
+        __poke32(table + i, noise())
+        i += 4
+    }
+    return 0
+}
+
+# === Is It Right? ===========================================================
+
+proc place_of_piece(f, n) {
+    f := Fn(f)
+    alloc at := f.regs[n] & 0xFFFFFFF0
+    if (f.regs[n] & 7) == 4 { at := at | f.regs[n + 1] << 32 }
+    return at
+}
+
+proc size_of_piece(f, n) {
+    f := Fn(f)
+    alloc bits := f.can[n]
+    if (f.regs[n] & 7) == 4 { bits := bits | f.can[n + 1] << 32 } else { bits := bits | (bits == 0 ? 0 : NONES << 32) }
+    return bits & (0 - bits)
+}
+
+proc is_open(f, wide, at) {
+    f := Fn(f)
+    alloc span := f.regs[wide != 0 ? 9 : 8]
+    alloc from := (span & 0xFFF0) << 16
+    alloc last := (span & 0xFFF00000) | 0xFFFFF
+    if wide != 0 {
+        from := from | f.regs[10] << 32
+        last := last | f.regs[11] << 32
+    }
+    if at == FREE {
+        if from <= last and (from < memory or last >= memory + SIZE_MEMORY) { wrong("a bridge lets through what is not VMD's") }
+        return 0
+    }
+    return from <= at and at <= last
+}
+
+# How many answer to this address, on the bus behind `up` and further down.
+proc answers(up, at) {
+    alloc many := 0
+    alloc i := 0
+    loop i < fn_count {
+        alloc f := fns[i]
+        if f.up == up {
+            alloc last := f.bridge != 0 ? 5 : 9
+            alloc n := 4
+            loop n <= last {
+                alloc wide := (f.regs[n] & 7) == 4
+                if f.can[n] != 0 or wide {
+                    alloc from := place_of_piece(f, n)
+                    if (f.regs[n] & 1) == 0 and from != 0 and from <= at and at < from + size_of_piece(f, n) {
+                        met := f
+                        many += 1
+                    }
+                }
+                n += 1 + wide
+            }
+            if f.bridge != 0 {
+                if is_open(f, 0, at) != 0 or is_open(f, 1, at) != 0 { many += answers(i, at) }
+            }
+        }
+        i += 1
+    }
+    return many
+}
+
+proc check_places(f) {
+    f := Fn(f)
+    alloc last := f.bridge != 0 ? 5 : 9
+    alloc n := 4
+    loop n <= last {
+        alloc wide := (f.regs[n] & 7) == 4
+        if (f.can[n] != 0 or wide) and (f.regs[n] & 1) == 0 {
+            alloc at := place_of_piece(f, n)
+            alloc size := size_of_piece(f, n)
+            if at >= memory and at + size <= memory + SIZE_MEMORY {
+                if answers(FREE, at) != 1 or met != f { wrong("the beginning of a piece of memory leads elsewhere") }
+                if answers(FREE, at + size - 1) != 1 or met != f { wrong("the end of a piece of memory leads elsewhere") }
+            } else {
+                if at != 0 and at != 0 - size { wrong("a piece of memory is where VMD does not lead to") }
+                if at == 0 and wide != 0 { wrong("a piece of memory is where the computer has its own") }
+                if size <= 1 << 20 and f.bridge == 0 and said_short == 0 { wrong("a piece of memory has no place, and nobody says so") }
+            }
+        } elif f.can[n] != 0 and (f.regs[n] & 0xFFE0) != 0 { wrong("a device has ports, which VMD does not lead to") }
+        n += 1 + wide
+    }
+    if (f.regs[f.bridge != 0 ? 14 : 12] & 1) != 0 { wrong("a ROM is where memory may be") }
+    if f.bridge != 0 {
+        is_open(f, 0, FREE)
+        is_open(f, 1, FREE)
+        if (f.regs[7] & 0xF0) <= (f.regs[7] >> 8 & 0xF0) { wrong("a bridge lets ports through") }
+    }
+    return 0
+}
+
+# Whether everything has to fit, by a generous estimate.
+proc must_fit() {
+    alloc sum := 0
+    alloc i := 0
+    loop i < fn_count {
+        alloc f := fns[i]
+        alloc n := 4
+        loop n <= (f.bridge != 0 ? 5 : 9) {
+            alloc size := (f.regs[n] & 1) != 0 ? 0 : size_of_piece(f, n)
+            # The largest do without when there is no room for them.
+            if size <= 1 << 20 { sum += 2 * max2(size, PAGE_SIZE) }
+            n += 1 + ((f.regs[n] & 7) == 4)
+        }
+        if f.bridge != 0 { sum += 2 << 20 }
+        i += 1
+    }
+    return memory < 1 << 32 and sum <= SIZE_MEMORY
+}
+
+proc check_messages(first) {
+    if (itself.regs[32] & 0xC0000000) != 0x80000000 { wrong("the table for messages is not switched on") }
+    alloc used := 0                         # bits
+    alloc many := 0
+    alloc i := first
+    loop i < pci_dev_count {
+        alloc ent := pci_entry_ptr(i)
+        alloc f := Fn(whose(__peek8(ent + PCI_OFF_BUS), __peek8(ent + PCI_OFF_DEV), __peek8(ent + PCI_OFF_FN)))
+        i += 1
+        if f != 0 and f.bridge == 0 {
+            alloc kind := msi_aim(ent, 0, 0, 0xFEE03000, 48 + i)
+            if kind == 0 and many < 18 { wrong("there are rows left, and a device gets none") }
+            if kind != 0 {
+                alloc row := f.regs[25] >> 12 & 0xFF
+                if (f.regs[25] & 0xFFF00FFF) != 0xFEE00000 or f.regs[26] != 0 or f.regs[27] != 0 { wrong("a device sends its message elsewhere") }
+                if row == 0 or row > 18 or (used & 1 << row) != 0 { wrong("a device has the row of another") }
+                used := used | 1 << row
+                many += 1
+                alloc at := table + row * 16
+                if __peek32(at) != 0xFEE03000 or __peek32(at + 4) != 0 or __peek32(at + 8) != 48 + i or __peek32(at + 12) != 0 {
+                    wrong("a row says something else")
+                }
+            }
+        }
+    }
+    i := 0
+    loop i < 19 {
+        if (used & 1 << i) == 0 and __peek32(table + i * 16 + 12) != 1 { wrong("a row without a device can send") }
+        i += 1
+    }
+    return 0
+}
+
+# === Disks ==================================================================
+
+alloc DK_KIND          := 0
+alloc DK_SECTORS       := 24
+alloc DK_BIG           := 144
+alloc DISK_AHCI        := 2
+alloc DISK_NVME        := 3
+alloc disk_left        := 0                 # those that vmd.omg has taken away, as bits
+
+proc disk_ptr(i) { return disks + i * 256 }
+proc disk_say(d) { return 0 }
+proc disk_forget(d) { return 0 }
+proc disk_remove(d) {
+    disk_left := disk_left | 1 << ((d - disks) >> 8)
+    return 0
+}
+proc disk_io(d, writing, lba, count, buf) {
+    if writing != 0 or count != 1 { wrong("a disk is written to") }
+    alloc i := (d - disks) >> 8
+    __memset(buf, 0x49, 512)
+    if (disk_raids & 1 << i) != 0 and lba == __peek64(d + DK_SECTORS) - (2 << __peek64(d + DK_BIG)) {
+        __memcpy(buf, omg_cstr("Intel Raid ISM Cfg Sig. 1.3.00"), 30)
+    }
+    return (disk_broken & 1 << i) == 0
+}
+
+proc check_disks() {
+    alloc buf := kcalloc(512)
+    disk_count := pick(6)
+    disk_raids := pick(64)
+    disk_broken := pick(64) & pick(64)
+    disk_left := 0
+    alloc want := 0
+    alloc i := 0
+    loop i < disk_count {
+        alloc kind := 1 + pick(4)
+        __poke64(disk_ptr(i) + DK_KIND, kind)
+        __poke64(disk_ptr(i) + DK_SECTORS, (1 + pick(1000)) * 8)
+        __poke64(disk_ptr(i) + DK_BIG, pick(2) * 3)
+        if kind == DISK_AHCI or kind == DISK_NVME { want := want | (disk_raids | disk_broken) & 1 << i }
+        # Such a small one has nothing before its last sector.
+        if __peek64(disk_ptr(i) + DK_SECTORS) <= 2 << __peek64(disk_ptr(i) + DK_BIG) { want := want & ~(1 << i) }
+        i += 1
+    }
+    vmd_leave_raids(buf)
+    if disk_left != want { wrong("a disk that may be of a RAID volume is used, or another one is not") }
+    return kfree(buf)
+}
+
+# === Rounds =================================================================
+
+proc round() {
+    fresh_memory()
+    fn_count := 0
+    bridges := 0
+    map_count := 0
+    now := 1
+    said_short := 0
+    pci_sizes := 0
+    vmd_table := 0
+    vmd_count := 0
+    pci_dev_count := 0
+    make_itself()
+    grow(FREE, 0)
+    pci_table := kcalloc(PCI_MAX_DEVS * PCI_ENTRY_SIZE)
+    pci_record(0, 0, 0, SELF_DEV, 0, itself.regs[0])
+    pci_measure()
+    vmd_init()
+    if vmd_count != 1 { return wrong("the VMD is not found") }
+
+    alloc i := 1
+    loop i < pci_dev_count {
+        alloc ent := pci_entry_ptr(i)
+        alloc f := Fn(whose(__peek8(ent + PCI_OFF_BUS), __peek8(ent + PCI_OFF_DEV), __peek8(ent + PCI_OFF_FN)))
+        if f == 0 {
+            wrong("a device in the table is not there")
+        } else {
+            f.found += 1
+            if __peek16(ent + PCI_OFF_DEVICE) != f.regs[0] >> 16 { wrong("a device is taken for another") }
+            if f.awake > now or (f.regs[17] & 3) != 0 { wrong("a device sleeps") }
+        }
+        i += 1
+    }
+    i := 0
+    loop i < fn_count {
+        alloc g := fns[i]
+        # On an older bus one that answers to every number would be there 32 times.
+        if g.found != 1 { wrong(g.found == 0 ? "a device is missing" : "a device is there twice") }
+        check_places(g)
+        i += 1
+    }
+    if said_short != 0 and must_fit() != 0 { wrong("there is room, and something has no place") }
+    check_messages(1)
+    return check_disks()
+}
+
+proc main(stack) {
+    alloc rounds := number(__peek64(stack + 16))
+    seed := number(__peek64(stack + 24))
+    heap := room(1 << 20, 3)
+    fns := Fn(room(1 << 16, 3))
+    itself := Fn(room(PAGE_SIZE, 3))
+    table := room(PAGE_SIZE, 3)
+    maps := room(PAGE_SIZE, 3)
+    disks := room(PAGE_SIZE, 3)
+    alloc all := 0
+    alloc n := 0
+    loop n < rounds and faults < 20 {
+        alloc from := seed
+        alloc was := faults
+        round()
+        all += fn_count
+        if faults != was {
+            put("round ")
+            put_int(n)
+            put(" seed ")
+            put_int(from)
+            put("\n")
+        }
+        n += 1
+    }
+    put("functions ")
+    put_int(all)
+    put("\nrounds ")
+    put_int(n)
+    put(" faults ")
+    put_int(faults)
+    put("\n")
+    return faults > 0
+}

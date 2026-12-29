@@ -1,0 +1,404 @@
+# tools/os/kernel/vmd.omg
+#
+# Intel's Volume Management Device. In many notebooks with a processor of the 11th generation
+# or later the firmware has it switched on, and the disks are not on the PCI bus then: they
+# are on a bus of their own that only this device leads to. Its setting is called "VMD" or
+# "RST", and Windows needs a driver from Intel to be installed on such a computer.
+#
+# Three windows of it are all there is to it. The first shows the configuration of what is
+# behind, 4 KiB for each function; the second is memory in which those devices get their
+# places; in the third there is a table for interrupts. A message from behind does not reach
+# a processor by itself: its address says which row of the table is meant, and VMD sends
+# what is written there.
+#
+# So this file runs once, before the drivers. It gives numbers to the buses behind each such
+# device and places to what is on them, whatever the firmware had done, and puts them into
+# the table of devices, where the drivers for NVMe and SATA find them like any others. In
+# their rows PCI_OFF_WAY says where the kernel has their configuration (pci.omg), and their
+# interrupts get their row of the table here (msi.omg).
+#
+# What the registers mean is from Intel's datasheets, as far as those say it, and from the
+# driver of FreeBSD (sys/dev/vmd/vmd.c, Alexander Motin and Cisco Systems, BSD licence).
+#
+# Not here: volumes that Intel's RAID has made of several disks. Their disks are left alone
+# (vmd_leave_raids), because a system that writes to one of them breaks the volume.
+
+alloc VMD_MOST         := 4                 # servers have several of them
+alloc VMD_BUSES        := 32
+alloc VMD_REG_CAP      := 0x40              # bit 0: the numbers of its buses do not begin at 0
+alloc VMD_REG_CONFIG   := 0x44              # bits 8 and 9: at which they do
+alloc VMD_UNMAPPED     := 0x02              # in there: messages go past the table
+
+alloc PCI_REG_BUSES    := 0x18              # of a bridge: its own, the first and last behind it
+alloc PCI_REG_IO       := 0x1C              # and which addresses it lets through
+alloc PCI_REG_MEMORY   := 0x20
+alloc PCI_REG_WIDE     := 0x24
+alloc PCI_REG_WIDE_LOW := 0x28              # the upper halves of the first and the last
+alloc PCI_REG_WIDE_END := 0x2C
+alloc PCI_CAP_EXPRESS  := 0x10
+alloc PCI_CLOSED       := 0x0000FFF0        # a window that ends before it begins
+alloc PCI_STEP         := 0x100000          # what windows begin and end at
+
+alloc Vmd := __layout({
+    ent: 8,                                 # its row in the table of devices
+    domain: 8,                              # what is in PCI_OFF_DOMAIN of those behind it
+    config: 8,
+    start: 8, buses: 8,                     # the number of its first bus, and how many it can have
+    used: 8,                                # and has
+    ways: [8, 32],                          # where the kernel has the configuration of each
+    woken: 8,                               # a bridge on the last one was asleep
+    memory: 8, end: 8,                      # for the devices behind
+    at: 8,                                  # from here on it is free
+    most: 8,                                # a piece that is larger gets no place
+    short: 8,                               # how many pieces that a driver may need did not fit
+    rows: 8, count: 8, taken: 8             # the table for messages
+})
+
+alloc vmd_table        := 0
+alloc vmd_count        := 0
+
+proc vmd_is(ent) {
+    if __peek16(ent + PCI_OFF_VENDOR) != 0x8086 { return 0 }
+    alloc id := __peek16(ent + PCI_OFF_DEVICE)
+    if vmd_for_servers(id) != 0 { return 1 }
+    return id == 0x9A0B or id == 0x467F or id == 0x4C3D or id == 0xA77F or id == 0x7D0B or id == 0xAD0B or
+        id == 0xB60B or id == 0xB06F or id == 0xB07F or id == 0xD70B or id == 0xD73B
+}
+
+proc vmd_for_servers(id) { return id == 0x201D or id == 0x28C0 or id == 0x28C1 }
+
+proc vmd_of(ent) {
+    alloc n := __peek8(ent + PCI_OFF_DOMAIN)
+    return n == 0 or n > vmd_count ? 0 : Vmd(vmd_table)[n - 1]
+}
+
+# After pci_measure, which has found out how long the windows are.
+proc vmd_init() {
+    # Whoever does not want to have any disks may have trouble with this, too.
+    if boot_opt("disks=off") != 0 { return 0 }
+    alloc seen := pci_dev_count             # not what is found on the way
+    alloc i := 0
+    loop i < seen and vmd_count < VMD_MOST {
+        alloc ent := pci_entry_ptr(i)
+        if vmd_is(ent) != 0 { vmd_open(ent) }
+        i += 1
+    }
+    return vmd_count
+}
+
+proc vmd_open(ent) {
+    if vmd_table == 0 { vmd_table := kcalloc(VMD_MOST * __sizeof(Vmd)) }
+    if vmd_table == 0 or pci_sizes == 0 { return 0 }
+    alloc v := Vmd(vmd_table)[vmd_count]
+    v.ent := ent
+    v.domain := vmd_count + 1
+    v.config := vmd_place(ent, 0)
+    v.memory := vmd_place(ent, 2)
+    v.end := v.memory + __peek64(pci_size_at(ent, 2))
+    alloc room := __lsr(__peek64(pci_size_at(ent, 0)), 20)
+    v.start := vmd_first_bus(ent)
+    v.buses := min2(min2(room, VMD_BUSES), 256 - v.start)
+    if v.config == 0 or v.memory == 0 or v.end == v.memory or room == 0 or v.start < 0 {
+        vmd_say(v)
+        ser_puts(" ignored, the firmware has not set it up")
+        ser_nl()
+        return 0
+    }
+    pci_enable(ent)
+    pci_ent_write32(ent, PCI_REG_COMMAND, (pci_ent_read32(ent, PCI_REG_COMMAND) & 0xFFFF) | PCI_CMD_INTX_OFF)
+    if vmd_for_servers(__peek16(ent + PCI_OFF_DEVICE)) != 0 {
+        alloc how := pci_ent_read32(ent, VMD_REG_CONFIG)
+        if (how & VMD_UNMAPPED) != 0 { pci_ent_write32(ent, VMD_REG_CONFIG, how & ~VMD_UNMAPPED) }
+    }
+    vmd_messages(v)
+    vmd_count += 1
+
+    alloc first := pci_dev_count
+    if vmd_new_bus(v) != 0 { vmd_look(v, v.start, 32) }
+    # Everything gets a place, if that is possible. If not, the large pieces do without:
+    # those are memory inside of a disk, which no driver here uses.
+    v.at := v.memory
+    v.most := v.end - v.memory
+    vmd_settle(v, first, v.start)
+    if v.short != 0 {
+        v.at := v.memory
+        v.most := PCI_BAR_MOST
+        v.short := 0
+        vmd_settle(v, first, v.start)
+    }
+    vmd_say(v)
+    ser_puts(": ")
+    ser_dec(pci_dev_count - first)
+    ser_puts(" devices behind it")
+    if v.short != 0 { ser_puts(", WARN: no room for the memory of all of them") }
+    if v.rows == 0 { ser_puts(", WARN: they cannot interrupt") }
+    ser_nl()
+    return 1
+}
+
+proc vmd_say(v) {
+    v := Vmd(v)
+    alloc name := kcalloc(16)
+    ser_puts("[OMG-OS] Intel VMD")
+    if name != 0 {
+        pci_name(v.ent, name)
+        ser_puts(" at ")
+        ser_puts_cstr(name)
+        kfree(name)
+    }
+    return 0
+}
+
+# The address that a window of it has for the computer, or 0.
+proc vmd_place(ent, n) {
+    alloc lo := pci_ent_read32(ent, PCI_REG_BAR0 + n * 4)
+    if (lo & 1) != 0 { return 0 }
+    alloc hi := (lo & 6) == 4 ? pci_ent_read32(ent, PCI_REG_BAR0 + n * 4 + 4) : 0
+    return hi << 32 | (lo & 0xFFFFFFF0)
+}
+
+proc vmd_first_bus(ent) {
+    if __peek16(ent + PCI_OFF_DEVICE) == 0x201D or (pci_ent_read32(ent, VMD_REG_CAP) & 1) == 0 { return 0 }
+    alloc how := __lsr(pci_ent_read32(ent, VMD_REG_CONFIG), 8) & 3
+    if how == 3 { return -1 }
+    return how == 0 ? 0 : how == 1 ? 128 : 224
+}
+
+# === Which Devices Are There ================================================
+
+# One more bus. Returns its number, or 0 when there is no room for it. The first is the
+# only one that can have the number 0, so ask v.used about that.
+proc vmd_new_bus(v) {
+    v := Vmd(v)
+    if v.used >= v.buses { return 0 }
+    alloc phys := v.config + (v.used << 20)
+    alloc way := phys + 0x100000 <= 1 << 32 ? phys_to_virt(phys) : vmm_map_device(phys, 0x100000)
+    if way == 0 { return 0 }
+    v.ways[v.used] := way
+    v.used += 1
+    return v.used
+}
+
+# Everything on this bus and behind the bridges on it.
+proc vmd_look(v, bus, most) {
+    v := Vmd(v)
+    alloc first := pci_dev_count
+    alloc dev := 0
+    loop dev < most {
+        alloc fn := 0
+        loop fn < 8 {
+            alloc way := v.ways[bus - v.start] + (dev << 15) + (fn << 12)
+            alloc id := __peek32(way)
+            alloc there := (id & 0xFFFF) != 0xFFFF and (id & 0xFFFF) != 0
+            if there != 0 and pci_record(v.domain, way, bus, dev, fn, id) != 0 { v.woken := v.woken | vmd_quiet(pci_entry_ptr(pci_dev_count - 1)) }
+            if fn == 0 and (there == 0 or (__peek32(way + 0x0C) & 0x00800000) == 0) { break }
+            fn += 1
+        }
+        dev += 1
+    }
+    # What is behind a port that has just woken up may begin anew, and has 100 ms for it.
+    if v.woken != 0 { udelay(100_000) }
+    v.woken := 0
+    # Only now, when no bridge answers for numbers that it had before.
+    alloc last := pci_dev_count
+    loop first < last {
+        alloc ent := pci_entry_ptr(first)
+        if vmd_is_bridge(ent) != 0 { vmd_look_behind(v, ent, bus) }
+        first += 1
+    }
+    return 0
+}
+
+proc vmd_is_bridge(ent) { return (__peek8(ent + PCI_OFF_HDRTYPE) & 0x7F) == 1 }
+
+# Awake, and neither using memory nor answering in it. Nothing knows its interrupt line.
+# Returns 1 for a bridge that was asleep.
+proc vmd_quiet(ent) {
+    alloc woken := 0
+    __poke8(ent + PCI_OFF_IRQ, 255)
+    pci_ent_write32(ent, PCI_REG_COMMAND, 0)
+    alloc at := pci_capability(ent, PCI_CAP_POWER)
+    if at != 0 and (pci_ent_read32(ent, at + 4) & 3) != 0 {
+        pci_ent_write32(ent, at + 4, pci_ent_read32(ent, at + 4) & 0x7FFC)
+        udelay(10_000)
+        woken := vmd_is_bridge(ent)
+    }
+    if vmd_is_bridge(ent) != 0 { pci_ent_write32(ent, PCI_REG_BUSES, 0) }
+    pci_measure_one(ent)
+    return woken
+}
+
+proc vmd_look_behind(v, ent, bus) {
+    v := Vmd(v)
+    if vmd_new_bus(v) == 0 { return 0 }
+    alloc behind := v.start + v.used - 1
+    # Until it is known how many there are, all the others are behind this one.
+    pci_ent_write32(ent, PCI_REG_BUSES, bus | behind << 8 | (v.start + v.buses - 1) << 16)
+    # A port of PCI Express leads to one device. Some of those answer to all 32 numbers.
+    alloc at := pci_capability(ent, PCI_CAP_EXPRESS)
+    alloc kind := at == 0 ? 0 : __lsr(pci_ent_read32(ent, at), 20) & 15
+    vmd_look(v, behind, kind == 4 or kind == 6 ? 1 : 32)
+    return pci_ent_write32(ent, PCI_REG_BUSES, bus | behind << 8 | (v.start + v.used - 1) << 16)
+}
+
+# === A Place for Each =======================================================
+
+proc vmd_up(at, step) { return (at + step - 1) & (0 - step) }
+
+# Everything on this bus, one after the other, and what is behind a bridge in one piece.
+proc vmd_settle(v, first, bus) {
+    v := Vmd(v)
+    alloc i := first
+    loop i < pci_dev_count {
+        alloc ent := pci_entry_ptr(i)
+        if __peek8(ent + PCI_OFF_BUS) == bus {
+            vmd_give(v, ent)
+            if vmd_is_bridge(ent) != 0 {
+                alloc behind := __lsr(pci_ent_read32(ent, PCI_REG_BUSES), 8) & 0xFF
+                v.at := vmd_up(v.at, PCI_STEP)
+                alloc from := v.at
+                alloc most := v.most
+                if v.end > 1 << 32 and (pci_ent_read32(ent, PCI_REG_WIDE) & 15) != 1 {
+                    # Its windows end at 4 GiB, so nothing behind it can be reached.
+                    v.most := 0
+                    v.short += 1
+                }
+                if behind != 0 { vmd_settle(v, first, behind) }
+                v.most := most
+                v.at := vmd_up(v.at, PCI_STEP)
+                vmd_let_through(ent, from, v.at)
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# The pieces of memory of one device. Ports cannot be reached behind VMD.
+proc vmd_give(v, ent) {
+    v := Vmd(v)
+    alloc many := vmd_is_bridge(ent) != 0 ? 2 : 6
+    alloc n := 0
+    loop n < many {
+        alloc reg := pci_bar_reg(n)
+        alloc lo := pci_ent_read32(ent, reg)
+        alloc size := __peek64(pci_size_at(ent, n))
+        alloc wide := size != 0 and (lo & 7) == 4 and n + 1 < many
+        alloc at := 0
+        if size != 0 and (lo & 1) == 0 {
+            at := vmd_take(v, size, wide)
+            if at == 0 and many == 6 and size <= v.most { v.short += 1 }
+            # It must not think that it is where the memory of the computer is.
+            if at == 0 and wide != 0 { at := 0 - size }
+        }
+        pci_ent_write32(ent, reg, at & 0xFFFFFFFF)
+        if wide != 0 { pci_ent_write32(ent, reg + 4, __lsr(at, 32)) }
+        n += 1 + wide
+    }
+    return pci_ent_write32(ent, many == 2 ? 0x38 : 0x30, 0)             # its ROM
+}
+
+proc vmd_take(v, size, wide) {
+    v := Vmd(v)
+    alloc at := vmd_up(v.at, max2(size, PAGE_SIZE))
+    if size > v.most or at + size > v.end or (wide == 0 and at + size > 1 << 32) { return 0 }
+    v.at := at + size
+    return at
+}
+
+# The windows of a bridge.
+proc vmd_let_through(ent, from, to) {
+    alloc low := PCI_CLOSED
+    alloc wide := PCI_CLOSED
+    alloc first := 0
+    alloc last := 0
+    if from < to {
+        alloc span := (__lsr(from, 16) & 0xFFF0) | ((to - 1) & 0xFFF00000)
+        if to <= 1 << 32 {
+            low := span
+        } else {
+            wide := span
+            first := __lsr(from, 32)
+            last := __lsr(to - 1, 32)
+        }
+    }
+    pci_ent_write32(ent, PCI_REG_IO, 0xF0)
+    pci_ent_write32(ent, PCI_REG_MEMORY, low)
+    pci_ent_write32(ent, PCI_REG_WIDE, wide)
+    pci_ent_write32(ent, PCI_REG_WIDE_LOW, first)
+    pci_ent_write32(ent, PCI_REG_WIDE_END, last)
+    pci_ent_write32(ent, PCI_REG_WIDE_END + 4, 0)
+    return 0
+}
+
+# === Interrupts =============================================================
+
+proc vmd_messages(v) {
+    v := Vmd(v)
+    alloc ent := v.ent
+    alloc at := pci_capability(ent, PCI_CAP_MSIX)
+    if at == 0 { return 0 }
+    alloc control := pci_ent_read32(ent, at)
+    alloc place := pci_ent_read32(ent, at + 4)
+    alloc count := min2((__lsr(control, 16) & 0x7FF) + 1, 256)          # the address has 8 bits for it
+    alloc base := pci_bar(ent, place & 7)
+    alloc off := place & 0xFFFFFFF8
+    if base == 0 or off + count * 16 > PCI_BAR_MOST { return 0 }
+    pci_ent_write32(ent, at, control | MSIX_ON | MSIX_MASKED)
+    alloc i := 0
+    loop i < count {
+        __poke32(base + off + i * 16 + 12, 1)
+        i += 1
+    }
+    pci_ent_write32(ent, at, (control | MSIX_ON) & ~MSIX_MASKED)
+    v.rows := base + off
+    v.count := count
+    return 1
+}
+
+# A row for this device, which sends `vector` to `address`. Returns the address that the
+# device has to write a zero to, or 0. The first row belongs to VMD itself.
+proc vmd_message(ent, address, vector) {
+    alloc v := Vmd(vmd_of(ent))
+    if v == 0 { return 0 }
+    if v.rows == 0 or v.taken + 1 >= v.count { return 0 }
+    v.taken += 1
+    alloc row := v.rows + v.taken * 16
+    __poke32(row, address)
+    __poke32(row + 4, 0)
+    __poke32(row + 8, vector)
+    __poke32(row + 12, 0)
+    return MSI_ADDRESS | v.taken << 12
+}
+
+# === Volumes of Intel's RAID ================================================
+
+# A disk that belongs to one says so in the last sector but one. disk_init calls this
+# before anybody has read or written anything.
+proc vmd_leave_raids(buf) {
+    alloc i := 0
+    loop vmd_count != 0 and i < disk_count {
+        alloc d := disk_ptr(i)
+        alloc kind := __peek64(d + DK_KIND)
+        alloc in_raid := kind == DISK_NVME or kind == DISK_AHCI ? vmd_in_raid(d, buf) : 0
+        if in_raid != 0 {
+            ser_puts("[OMG-OS] WARN: the next disk ")
+            ser_puts(in_raid > 0 ? "is" : "cannot be read where it says whether it is")
+            ser_puts(" part of a volume of Intel's RAID, so it is left alone")
+            ser_nl()
+            disk_say(d)
+            disk_remove(d)
+            disk_forget(d)
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Returns -1 when nobody can say.
+proc vmd_in_raid(d, buf) {
+    alloc at := __peek64(d + DK_SECTORS) - (2 << __peek64(d + DK_BIG))
+    if at <= 0 { return 0 }
+    if disk_io(d, 0, at, 1, buf) == 0 { return -1 }
+    return __memcmp(buf, omg_cstr("Intel Raid ISM Cfg Sig. "), 24) == 0
+}
