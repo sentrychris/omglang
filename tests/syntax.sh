@@ -88,6 +88,9 @@ bad_program "nested proc reads a later local" \
 bad_program "nested proc calls a later sibling" \
     'proc outer() {\n  proc a() {\n    return b()\n  }\n  proc b() {\n    return 1\n  }\n  return a()\n}\n' \
     "'b' is used in a nested proc before the enclosing proc declares it on line 4"
+bad_program "a later local with the name of a builtin" \
+    'proc outer() {\n  proc get() { return hex }\n  alloc hex := 3\n  return get()\n}\n' \
+    "'hex' is used in a nested proc before the enclosing proc declares it on line 3"
 bad_program "nested proc called with the wrong argument count" \
     'proc outer() {\n  proc f(a) {\n    return f(1, 2)\n  }\n  return f(1)\n}\n' \
     "function 'f' expects 1 argument, got 2"
@@ -459,6 +462,13 @@ UndefinedIdentError: gone_e on line 3 in FILE
 UndefinedIdentError: gone_f on line 4 in FILE
   4:16 | emit false and gone_f
        |                ^^^^^^"
+names "of a module, in what is never compiled" 'import "std/str" as str\nif false { emit str.gone_a }\nproc f() { return true ? 1 : str.gone_b(1) }\nemit str.gone_c ?? str.gone_d ?? 1\n' \
+"UndefinedIdentError: str.gone_a on line 2 in FILE
+  2:21 | if false { emit str.gone_a }
+       |                     ^^^^^^
+UndefinedIdentError: str.gone_b on line 3 in FILE
+  3:34 | proc f() { return true ? 1 : str.gone_b(1) }
+       |                                  ^^^^^^"
 names "in types, also those that nothing tests" 'proc f(x: Strng, y: [Lst]): {Dct} { return {} }\ntype Many := [Itm]\nproc g() { for n: Nmb in [] { } }\n' \
 "UndefinedIdentError: Strng on line 1 in FILE
   1:11 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
