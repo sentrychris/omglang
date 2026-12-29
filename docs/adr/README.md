@@ -73,6 +73,8 @@ replaced it.
 | [74](0074-a-manual-that-is-run.md) | A guide from the first line on, and a manual whose examples are run | accepted; built, two pages about the web wait for the library |
 | [75](0075-types-for-whole-programs.md) | Types for whole programs: names, procs, fields, interfaces, type parameters | accepted; names, procs, patterns, `for` and fields are built |
 | [76](0076-tasks.md) | Many things at once: tasks that change places where they wait, and copies for more processors | accepted; coroutines are built, tasks are not |
+| [77](0077-one-style-for-the-library.md) | One style for the standard library | accepted |
+| [78](0078-databases.md) | Databases: SQLite through its own library, PostgreSQL by its protocol | accepted; SQLite is built, tested on Linux |
 | [80](0080-operators-for-classes.md) | A class can say what operators do with its objects; the compiler asks, the runtimes do not | accepted; built, tested |
 | [82](0082-the-same-omg-on-every-system.md) | The same OMG on every system, and one line that installs it | accepted; built, tested; windows on macOS and Windows on ARM are open |
 | [83](0083-what-stays.md) | What stays from version to version, and how something goes away | accepted; what holds from 1.0 on is a proposal |
