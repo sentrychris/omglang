@@ -1,0 +1,252 @@
+;;;omg
+
+# tools/lib/p12.omg
+#
+# Files with a key and its certificates (PKCS #12, RFC 7292), called .p12 or .pfx: how people get
+# a key to sign with from an authority, and take it from one computer to another.
+#
+#     alloc k := p12.read(bytes, password)        # {key, certs, name}, see cms.omg for both
+#     alloc b := p12.make(key, certs, password, "Ada Lovelace")
+#
+# What it says when something is wrong is LOCKED for another password, and otherwise a sentence.
+# New files are locked with AES-256 and a key that takes TURNS turns to make from the password.
+# Old ones are read as well: programs still write Triple DES, and RC2 for the certificates.
+
+import "../browser/ciphers.omg" as ciphers
+import "../browser/pairs.omg" as pairs
+import "../browser/x509.omg" as x509
+import "asn1.omg" as asn1
+import "cms.omg" as cms
+import "des.omg" as des
+import "pbkdf2.omg" as pbkdf2
+
+alloc LOCKED := "that is not its password"
+alloc NONE := "there is no key in it"
+alloc OTHER := "it is locked in a way that is not known here"
+alloc TURNS := 200_000
+alloc MOST_TURNS := 20_000_000
+
+alloc SEALED := "1.2.840.113549.1.7.6"
+alloc BAGS := "1.2.840.113549.1.12.10.1."
+alloc OWN := "1.2.840.113549.1.9.21"               # says which certificate belongs to a key
+alloc CALLED := "1.2.840.113549.1.9.20"            # and what people call it
+
+# --- keys from passwords ----------------------------------------------------------------------
+
+# As the format has it by itself (appendix B): `use` is 1 for a key, 2 for how the first block is
+# mixed, 3 for the proof that nothing was changed.
+proc _derived(alg, password, salt, turns, use, size) {
+    alloc wide := alg in ["sha384", "sha512"] ? 128 : 64
+    proc filled(b) {
+        alloc n := (length(b) + wide - 1) // wide * wide
+        alloc out := bytes_repeat(0, n)
+        for i in 0..n { out[i] := b[i % length(b)] }
+        return out
+    }
+    alloc all := filled(salt) + (length(password) == 0 ? to_bytes([]) : filled(password))
+    alloc out := to_bytes([])
+    loop true {
+        alloc a := bytes_repeat(use, wide) + all
+        for i in 0..turns { a := ciphers.hash(alg, a) }
+        out += a
+        if length(out) >= size { return out[:size] }
+        for at in 0..length(all) // wide {
+            # one more than what came out is added to each block
+            alloc more := 1
+            for i in 0..wide {
+                alloc k := wide - 1 - i
+                more += all[at * wide + k] + a[k % length(a)]
+                all[at * wide + k] := more & 255
+                more >>= 8
+            }
+        }
+    }
+}
+# The bytes of a password for that: two for each letter, and a zero.
+proc _wide(password) {
+    alloc out := to_bytes([])
+    for c in password {
+        alloc v := ascii(c)
+        for u in v < 0x10000 ? [v] : [0xD800 | (v - 0x10000) >> 10, 0xDC00 | (v & 0x3FF)] {
+            append(out, u >> 8)
+            append(out, u & 255)
+        }
+    }
+    append(out, 0)
+    append(out, 0)
+    return out
+}
+proc _turns(b, e) {
+    alloc n := asn1.small(b, e)
+    if n < 1 or n > MOST_TURNS { raise(OTHER) }
+    return n
+}
+
+# Opens what is locked: `way` is the element that says how. none for another password.
+proc _open(b, way, sealed, password) {
+    alloc parts := asn1.inside(b, way, 0x30)
+    alloc id := asn1.oid(b, parts[0])
+    if id == "1.2.840.113549.1.5.13" { return _open_new(b, parts[1], sealed, password) }
+    alloc [size, kind] := has_key(OLD, id) ? OLD[id] : [0, ""]
+    if size == 0 { raise(OTHER) }
+    alloc [salt, turns] := asn1.kids(b, parts[1])
+    turns := _turns(b, turns)
+    salt := asn1.octets(b, salt)
+    for wide in password == "" ? [_wide(""), to_bytes([])] : [_wide(password)] {
+        alloc key := _derived("sha1", wide, salt, turns, 1, size)
+        alloc iv := _derived("sha1", wide, salt, turns, 2, 8)
+        alloc out := kind == "des" ? des.open_3(size == 16 ? key + key[:8] : key, iv, sealed) : des.open_rc2(key, size * 8, iv, sealed)
+        if out != none and _is_whole(out) { return out }
+    }
+    return none
+}
+alloc OLD := {
+    "1.2.840.113549.1.12.1.3": [24, "des"], "1.2.840.113549.1.12.1.4": [16, "des"],
+    "1.2.840.113549.1.12.1.5": [16, "rc2"], "1.2.840.113549.1.12.1.6": [5, "rc2"]
+}
+proc _open_new(b, e, sealed, password) {
+    alloc [how, what] := asn1.kids(b, e)
+    alloc [name, given] := asn1.kids(b, how)
+    if asn1.oid(b, name) != "1.2.840.113549.1.5.12" { raise(OTHER) }
+    alloc list := asn1.kids(b, given)
+    alloc alg := "sha1"
+    for x in list[2:] { if x.tag == 0x30 { alg := _of(PROOFS, asn1.oid(b, asn1.kids(b, x)[0])) } }
+    alloc [cipher, iv] := asn1.kids(b, what)
+    alloc size := _of(CIPHERS, asn1.oid(b, cipher))
+    alloc salt := asn1.octets(b, list[0])
+    alloc turns := _turns(b, list[1])
+    alloc key := alg == "sha384" ? ciphers.pbkdf2(alg, string_bytes(password), salt, turns, size) : pbkdf2.derive(alg, string_bytes(password), salt, turns, size)
+    iv := asn1.octets(b, iv)
+    if length(iv) != (size == 24 and asn1.oid(b, cipher) == DES_3 ? 8 : 16) { raise(asn1.BROKEN) }
+    if length(iv) == 8 { return des.open_3(key, iv, sealed) }
+    alloc out := ciphers.cbc_open(key, iv, sealed)
+    return out == false or not _is_whole(out) ? none : out
+}
+alloc DES_3 := "1.2.840.113549.3.7"
+alloc CIPHERS := {"2.16.840.1.101.3.4.1.2": 16, "2.16.840.1.101.3.4.1.22": 24, "2.16.840.1.101.3.4.1.42": 32, "1.2.840.113549.3.7": 24}
+alloc PROOFS := {"1.2.840.113549.2.7": "sha1", "1.2.840.113549.2.9": "sha256", "1.2.840.113549.2.10": "sha384", "1.2.840.113549.2.11": "sha512"}
+proc _of(table, id) {
+    if not has_key(table, id) { raise(OTHER) }
+    return table[id]
+}
+# With the wrong password there comes something out as well, now and then.
+proc _is_whole(b) {
+    try { return asn1.first(b).tag == 0x30 and asn1.first(b).end == length(b) } except e { return false }
+}
+
+# --- reading ----------------------------------------------------------------------------------------
+
+proc read(b, password) {
+    alloc top := []
+    try { top := asn1.inside(b, asn1.first(b), 0x30) } except e { raise(NONE) }
+    if length(top) < 2 or asn1.small(b, top[0]) != 3 { raise(NONE) }
+    alloc inner := asn1.kids(b, top[1])
+    if asn1.oid(b, inner[0]) != cms.DATA { raise(OTHER) }
+    alloc safe := asn1.octets(b, asn1.kids(b, inner[1])[0])
+    if length(top) > 2 and not _is_proved(b, top[2], safe, password) { raise(LOCKED) }
+    alloc found := {keys: [], certs: []}
+    for part in asn1.inside(safe, asn1.first(safe), 0x30) {
+        alloc [kind, v] := asn1.kids(safe, part)
+        match asn1.oid(safe, kind) {
+            case cms.DATA { _bags(asn1.octets(safe, asn1.kids(safe, v)[0]), password, found) }
+            case SEALED {
+                alloc all := asn1.kids(safe, asn1.kids(safe, asn1.kids(safe, v)[0])[1])
+                alloc open := _open(safe, all[1], asn1.octets(safe, all[2]), password)
+                if open == none { raise(LOCKED) }
+                _bags(open, password, found)
+            }
+            else { raise(OTHER) }
+        }
+    }
+    if length(found.keys) == 0 { raise(NONE) }
+    alloc [der, name] := found.keys[0]
+    alloc key := pairs.from_pkcs8(der)
+    if key == false { raise("a key of this kind is not known here") }
+    # the certificate of the key in front, then the others
+    alloc own := none
+    alloc rest := []
+    for c in found.certs { if own == none and is_of(key, c) { own := c } else { append(rest, c) } }
+    if own == none { raise("the certificate that belongs to its key is missing") }
+    return {key: key, certs: [own, *rest], name: name}
+}
+proc is_of(key, der) {
+    alloc c := x509.parse(der)
+    if c == false { return false }
+    return has_key(key, "curve") ? c.curve == key.curve and c.key == key.point : c.key_alg == "rsa" and asn1.number(c.rsa_n) == asn1.number(key.n)
+}
+proc _is_proved(b, e, safe, password) {
+    alloc all := asn1.kids(b, e)
+    alloc [alg, proof] := asn1.kids(b, all[0])
+    alg := _of(cms.HASHES, asn1.oid(b, asn1.kids(b, alg)[0]))
+    alloc turns := length(all) > 2 ? _turns(b, all[2]) : 1
+    for wide in password == "" ? [_wide(""), to_bytes([])] : [_wide(password)] {
+        alloc key := _derived(alg, wide, asn1.octets(b, all[1]), turns, 3, ciphers.hash_size(alg))
+        if ciphers.hmac(alg, key, safe) == asn1.octets(b, proof) { return true }
+    }
+    return false
+}
+proc _bags(b, password, found) {
+    for bag in asn1.inside(b, asn1.first(b), 0x30) {
+        alloc parts := asn1.kids(b, bag)
+        alloc v := asn1.kids(b, parts[1])[0]
+        match asn1.oid(b, parts[0]) {
+            case BAGS + "1" { append(found.keys, [asn1.whole(b, v), _name(b, parts)]) }
+            case BAGS + "2" {
+                alloc [way, sealed] := asn1.kids(b, v)
+                alloc open := _open(b, way, asn1.octets(b, sealed), password)
+                if open == none { raise(LOCKED) }
+                append(found.keys, [open, _name(b, parts)])
+            }
+            case BAGS + "3" {
+                alloc [kind, cert] := asn1.kids(b, v)
+                if asn1.oid(b, kind) == "1.2.840.113549.1.9.22.1" { append(found.certs, asn1.octets(b, asn1.kids(b, cert)[0])) }
+            }
+            case BAGS + "6" { _bags(asn1.whole(b, v), password, found) }
+        }
+    }
+    return none
+}
+proc _name(b, parts) {
+    if length(parts) < 3 { return "" }
+    for a in asn1.kids(b, parts[2]) {
+        alloc [id, v] := asn1.kids(b, a)
+        if asn1.oid(b, id) == CALLED { return asn1.text(b, asn1.kids(b, v)[0]) }
+    }
+    return ""
+}
+
+# --- writing ----------------------------------------------------------------------------------------
+
+proc _sealed(b, password) {
+    alloc salt := random_bytes(16)
+    alloc iv := random_bytes(16)
+    alloc key := pbkdf2.derive("sha256", string_bytes(password), salt, TURNS, 32)
+    alloc way := asn1.seq([asn1.id("1.2.840.113549.1.5.13"), asn1.seq([
+        asn1.seq([asn1.id("1.2.840.113549.1.5.12"), asn1.seq([asn1.octet_string(salt), asn1.count(TURNS), asn1.seq([asn1.id("1.2.840.113549.2.9"), asn1.nothing()])])]),
+        asn1.seq([asn1.id("2.16.840.1.101.3.4.1.42"), asn1.octet_string(iv)])
+    ])])
+    return [way, ciphers.cbc_seal(key, iv, b)]
+}
+proc make(key, certs, password, name) {
+    alloc own := ciphers.hash("sha1", certs[0])
+    alloc called := to_bytes([])
+    alloc letters := _wide(name)
+    for i in 0..length(letters) - 2 { append(called, letters[i]) }
+    alloc says := asn1.set([asn1.seq([asn1.id(OWN), asn1.set([asn1.octet_string(own)])]), asn1.seq([asn1.id(CALLED), asn1.set([asn1.der(0x1E, called)])])])
+    alloc list := []
+    for i, c in certs {
+        alloc v := asn1.seq([asn1.id("1.2.840.113549.1.9.22.1"), asn1.der(0xA0, asn1.octet_string(c))])
+        append(list, asn1.seq([asn1.id(BAGS + "3"), asn1.der(0xA0, v), *(i == 0 ? [says] : [])]))
+    }
+    alloc [way, sealed] := _sealed(asn1.seq(list), password)
+    alloc hidden := asn1.seq([asn1.id(SEALED), asn1.der(0xA0, asn1.seq([asn1.count(0), asn1.seq([asn1.id(cms.DATA), way, asn1.der(0x80, sealed)])]))])
+    alloc [way_2, key_2] := _sealed(pairs.to_pkcs8(key), password)
+    alloc bag := asn1.seq([asn1.seq([asn1.id(BAGS + "2"), asn1.der(0xA0, asn1.seq([way_2, asn1.octet_string(key_2)])), says])])
+    alloc safe := asn1.seq([hidden, asn1.seq([asn1.id(cms.DATA), asn1.der(0xA0, asn1.octet_string(bag))])])
+    alloc salt := random_bytes(16)
+    alloc proof := ciphers.hmac("sha256", _derived("sha256", _wide(password), salt, 2048, 3, 32), safe)
+    return asn1.seq([
+        asn1.count(3), asn1.seq([asn1.id(cms.DATA), asn1.der(0xA0, asn1.octet_string(safe))]),
+        asn1.seq([asn1.seq([asn1.seq([asn1.id("2.16.840.1.101.3.4.2.1"), asn1.nothing()]), asn1.octet_string(proof)]), asn1.octet_string(salt), asn1.count(2048)])
+    ])
+}
