@@ -113,6 +113,9 @@ sound card, or is a card that has nothing to play on.
   16 at 48,000. More are refused, because converting them would cost the
   server the time that it needs for playing.
 
+As long as somebody records there is a [red microphone in the bar](../README.md#who-listens-and-looks)
+of the desktop, whatever program it is.
+
 `record` writes WAV files. PulseAudio's `parecord` works too, and `record`
 works with PulseAudio.
 
@@ -128,6 +131,7 @@ works with PulseAudio.
 | `mics.omg`   | The microphones: which one is listened to, and what each program gets of it |
 | `client.omg` | For programs that show or set volumes, such as a control on the desktop: `connect`, `programs`, `set_volume`, `set_muted`, `outputs` and `choose` for the cards, `microphones`, `microphone` and `choose_microphone`, `listen` and `heard` to record, and `changed` to hear of changes |
 | `controls.omg` | Sliders for all volumes, and the choice of a card, for windows made with [`tools/ui`](../../ui/README.md). The bar of the desktop and the settings show them |
+| `listening.omg` | The microphones for such windows: how loud, which one, who listens, with a button for each to end it, and a bar that moves with what is heard |
 | `volume.omg` | The command, made with `client.omg` |
 | `record.omg` | The command that records, made with it as well |
 
@@ -170,9 +174,8 @@ With nothing playing it wakes up once a second.
   with imitated USB headsets, and never on a real machine. `--out FILE` was tried with files and pipes,
   and goes by the computer's clock: a device whose clock is faster will
   run dry for a moment now and then.
-- **The window for volumes** has no microphones yet, and nothing on the
-  desktop shows that somebody records. The `audio_` builtins of the language
-  only play.
+- **The `audio_` builtins** of the language only play. A window that records is
+  missing, too: there is the command.
 - **Volumes of programs are forgotten** when they end. Those of the cards
   are kept with `--state`.
 - **One card at a time.** A program cannot have a card of its own, and

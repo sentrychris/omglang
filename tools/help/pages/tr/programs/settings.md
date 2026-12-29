@@ -1,4 +1,4 @@
-<!-- Translated from English page 400ccea1. -->
+<!-- Translated from English page a9a9cec5. -->
 
 # Ayarlar
 
@@ -13,7 +13,8 @@ Masaüstünün görünümü, dili, klavye, saat, ses, ağ ve kişiler için bir 
   kaydırdığı ve imlecin hızı. Yalnızca parmakların yerini bildiren yüzeyler için
 - **Tarih ve saat**: saati kimin ayarladığı, ağdaki sunucular mı siz mi, 24 ya da 12 saat ve bulunduğunuz
   yer
-- **Ses**: her şeyin ve ses çıkaran her programın yüksekliği
+- **Ses**: her şeyin ve ses çıkaran her programın yüksekliği; mikrofonun yüksekliği,
+  hangisi olduğu ve hangi programların dinlediği
 - **Ağ**: bilgisayarın nasıl bağlı olduğu ve kablosuz ağlar; adres yönlendiriciden gelir ya da
   siz yazarsınız
 - **Güvenlik duvarı**: bu bilgisayarı kimin arayabileceği ve son zamanlarda kimin geri çevrildiği. “İçeri al…”

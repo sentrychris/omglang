@@ -1,4 +1,4 @@
-<!-- Translated from English page b5eb81be. -->
+<!-- Translated from English page db183d46. -->
 
 # Als er iets misgaat
 
@@ -52,6 +52,13 @@ De pagina ‘Netwerk’ van de instellingen zegt wat de computer weet. In de ter
 Is het gedempt? De balk heeft een teken met een luidspreker, en daarin een schuifregelaar voor elk programma. Is er geen teken, dan
 is er geen geluidskaart gevonden, of de dienst is gestopt: `service log sound` zegt waarom, en `admin service restart sound` start
 hem weer.
+
+## Anderen horen mij niet
+
+Druk op ‘Microfoon proberen’ op de pagina ‘Geluid’ van de instellingen, en praat: het balkje ernaast moet bewegen. Beweegt het
+nauwelijks, schuif dan de regelaar erboven naar rechts. Zijn er meer microfoons, kies dan de juiste. Sommige headsets hebben een
+eigen schakelaar. Zolang een programma meeluistert, staat er een rode microfoon in de balk aan de rand van het scherm, en een klik
+erop zegt welk programma dat is.
 
 ## Verkeerde letters
 

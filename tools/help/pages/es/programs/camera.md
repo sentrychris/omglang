@@ -1,4 +1,4 @@
-<!-- Translated from English page 6239503d. -->
+<!-- Translated from English page 1004319d. -->
 
 # Cámara
 
@@ -21,7 +21,7 @@ La foto está en la carpeta Imágenes, y «Mostrar» la abre.
   50 Hz en Europa y la mayor parte de Asia, 60 Hz en Norteamérica
 
 La cámara está encendida mientras esta ventana está abierta, y se apaga en cuanto la cierra. No se
-guarda ninguna imagen que usted no haya tomado.
+guarda ninguna imagen que usted no haya tomado. Mientras algún programa use una cámara, hay una cámara roja en la barra.
 
 ## Cuando no hay imagen
 

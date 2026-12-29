@@ -4935,7 +4935,7 @@ osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
-OSB_PARTS="${OS_BOOT:-main programs spawn storm maps threads turns calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks uasp liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles pci phones usbprint braille panic broken}"
+OSB_PARTS="${OS_BOOT:-main programs spawn storm maps threads turns calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks uasp liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound oldsound usbfiles pci phones webcam usbprint braille panic broken}"
 # OS_BOOT_PART=1/2: only what the first of two computers does.
 [ -z "${OS_BOOT_PART:-}" ] || OSB_PARTS=$(part_of "$OS_BOOT_PART" os-boot/ $OSB_PARTS)
 OSB_PARTS=$(longest_first os-boot/ $OSB_PARTS)

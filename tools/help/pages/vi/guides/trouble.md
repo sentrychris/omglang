@@ -1,4 +1,4 @@
-<!-- Translated from English page b5eb81be. -->
+<!-- Translated from English page db183d46. -->
 
 # Khi có gì đó không ổn
 
@@ -47,6 +47,13 @@ Trang “Mạng” trong cài đặt nói những gì máy tính biết. Trong c
 
 Có phải đang tắt tiếng không? Trên thanh có ký hiệu hình loa, trong đó có thanh trượt cho từng chương trình. Nếu không có ký hiệu, thì không tìm thấy cạc
 âm thanh, hoặc dịch vụ đã kết thúc: `service log sound` nói vì sao, và `admin service restart sound` khởi động lại dịch vụ.
+
+## Người khác không nghe thấy tôi
+
+Bấm “Dùng thử micrô” trên trang “Âm thanh” trong cài đặt rồi nói: vạch bên cạnh phải chuyển động. Nếu nó hầu như không chuyển
+động, hãy kéo thanh trượt phía trên sang phải. Nếu có nhiều micrô, hãy chọn đúng cái. Một số tai nghe có công tắc riêng. Chừng
+nào một chương trình còn đang nghe, trên thanh ở cạnh màn hình có một micrô màu đỏ, và bấm vào đó sẽ cho biết là chương trình
+nào.
 
 ## Chữ sai
 
