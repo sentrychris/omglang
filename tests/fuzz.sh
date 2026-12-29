@@ -86,12 +86,14 @@ if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.
     fuzz_start loops programs --seed 1 --count 50 --loops 20 --ways "$FUZZ_WAYS"
     fuzz_start sure programs --seed 1 --count 60 --sure 1 --ways "$FUZZ_WAYS"
     fuzz_start fields programs --seed 1 --count 60 --fields 4 --ways "$FUZZ_WAYS"
+    fuzz_start typed programs --seed 1 --count 60 --typed 3 --ways "$FUZZ_WAYS"
     fuzz_result corpus "the reference gives the corpus's stated answers"
     if [ -n "$FUZZ_C" ]; then
         fuzz_start through_c programs --seed 1001 --count 12 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
         fuzz_start loops_c programs --seed 1001 --count 8 --loops 20 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
         fuzz_start sure_c programs --seed 1001 --count 8 --sure 1 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
         fuzz_start fields_c programs --seed 1001 --count 8 --fields 4 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
+        fuzz_start typed_c programs --seed 1001 --count 8 --typed 3 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
     fi
     fuzz_result damaged "damaged programs get a proper error, never a crash"
     fuzz_start known known --ways "$FUZZ_KNOWN" --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
@@ -99,11 +101,13 @@ if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.
     fuzz_result loops "random loops over lists: $FUZZ_WAYS agree with the reference"
     fuzz_result sure "random programs of certain kinds: $FUZZ_WAYS agree with the reference"
     fuzz_result fields "random programs with many fields: $FUZZ_WAYS agree with the reference"
+    fuzz_result typed "random programs with types of fields: $FUZZ_WAYS agree with the reference"
     if [ -n "$FUZZ_C" ]; then
         fuzz_result through_c "random programs through C, the same"
         fuzz_result loops_c "random loops through C, the same"
         fuzz_result sure_c "programs of certain kinds through C, the same"
         fuzz_result fields_c "programs with many fields through C, the same"
+        fuzz_result typed_c "programs with types of fields through C, the same"
     else
         echo "  (through C skipped: no C compiler installed)"
     fi

@@ -274,18 +274,16 @@ proc test_type(frame, type, value) {
         return none
     }
     alloc classes := [c[1] == false ? eval(frame, c[0]) : of_file(c[0], c[1]) for c in all[1]]
-    if (all[0] >> type_of(value)) & 1 == 1 or (all[0] & 256 != 0 and is_byte_list(value)) or (all[0] & 512 != 0 and type_of(value) == 6 and (is_class(value) or has_name(value, "__call__"))) {
-        promise(value, type, rf_file)
-        return none
-    }
-    if type_of(value) == 6 {
-        for c in classes {
-            if is_instance(value, c) {
-                return none
-            }
-        }
-    }
-    type_error("not of the type")
+    if fits(all[0], classes, value) == false { type_error("not of the type") }
+    promise(value, type, rf_file)
+}
+
+proc fits(kinds, classes, value) {
+    if (kinds >> type_of(value)) & 1 == 1 or (kinds & 256 != 0 and is_byte_list(value)) { return true }
+    if type_of(value) != 6 { return false }
+    if kinds & 512 != 0 and (is_class(value) or has_name(value, "__call__")) { return true }
+    for c in classes { if is_instance(value, c) { return true } }
+    return false
 }
 
 # Its kinds, and its classes with the names of types opened: [node, path], where the
@@ -593,6 +591,9 @@ proc mark_names(node, above) {
         above[node[1]] := true
         above["proc " + node[1]] := true
         mark(node, {**above})
+        for field in node[3] + node[4] {
+            if length(field) > 3 { mark_names(field[2][1], above) }
+        }
         for field in node[4] {
             mark_names(field[1], above)
         }
@@ -916,6 +917,73 @@ proc keys_of(d) {
     return [k == CLASS_OF ? "__class__" : k for k in dict_keys(d)]
 }
 
+# --- Types of fields (ADR 75, step 2) ---------------------------------------
+#
+# A class has the types of its fields, {name: [[kinds, classes, type, file], ...]}: a
+# value has to fit what the class says and what each one above it says.
+#
+# A class that is further down in the same block is not there yet. For each block that
+# has got to a class: {names: the lists of classes that wait for one, top: is it a file}.
+alloc rf_ahead := []
+
+proc classes_ahead(statements, top) {
+    append(rf_ahead, {names: {s[1]: [] for s in statements if s[0] == "class"}, top: top})
+}
+
+proc class_is_there(name, cls) {
+    alloc ahead := rf_ahead[-1].names
+    for list in ahead[name] ?? [] { append(list, cls) }
+    if has_key(ahead, name) { dict_delete(ahead, name) }
+}
+
+proc types_of_fields(frame, name, fields, methods, inherited) {
+    alloc all := {**inherited}
+    alloc own := []
+    for f in fields {
+        if length(f) < 4 { continue }
+        alloc type := opened(f[2], rf_file, 0)
+        if type[0] & 511 == 511 { continue }
+        alloc classes := []
+        for [node, path] in type[1] {
+            alloc names := rf_ahead[-1].names
+            if node[0] == "id" and has_key(names, node[1]) and (path == false or path == rf_file and rf_ahead[-1].top) {
+                append(names[node[1]], classes)
+            } else {
+                append(classes, path == false ? eval(frame, node) : of_file(node, path))
+            }
+        }
+        append(own, [f[0], [type[0], classes, f[2], rf_file, name + "." + f[0] + " must be " + f[2][4]]])
+    }
+    for m in methods {
+        if m[0] == "init" { continue }
+        for one in all[m[0]] ?? [] {
+            if one[0] & 128 == 0 { type_error(one[4] + ", not a method") }
+        }
+    }
+    for [field, one] in own {
+        for c in one[1] { is_instance(none, c) }
+        all[field] := (all[field] ?? []) + [one]
+    }
+    return all
+}
+
+proc test_field(types, name, value) {
+    for one in types[name] ?? [] {
+        if fits(one[0], one[1], value) == false { type_error(one[4] + ", not that") }
+        promise(value, one[2], one[3])
+    }
+}
+
+proc types_of_objects(cls) { return cls["__rf_class__"].types }
+
+proc is_class_or_below(cls, above) {
+    loop is_class(cls) {
+        if same_object(cls, above) { return true }
+        cls := cls["__rf_class__"].parent
+    }
+    return false
+}
+
 proc make_class(frame, stmt) {
     alloc parent := false
     if stmt[2] != false {
@@ -934,20 +1002,22 @@ proc make_class(frame, stmt) {
         for s in parent["__rf_class__"].field_steps {
             append(field_steps, s)
         }
-        for name in parent["__rf_class__"].static_procs {
-            cls[name] := parent[name]
-        }
     }
     alloc static_procs := []
     if parent != false {
-        for name in parent["__rf_class__"].static_procs {
+        for name, value in parent {
+            if name in ["__rf_class__", "__call__"] { continue }
             append(static_procs, name)
         }
     }
     # The class is known by its own name inside its methods.
-    alloc info := {name: stmt[1], methods: methods, field_steps: field_steps, parent: parent, static_procs: static_procs}
+    alloc info := {name: stmt[1], methods: methods, field_steps: field_steps, parent: parent, static_procs: static_procs, types: {}, static_types: {}}
     cls["__rf_class__"] := info
     declare(frame, stmt[1], cls)
+    class_is_there(stmt[1], cls)
+    info.types := types_of_fields(frame, stmt[1], stmt[3], stmt[5], parent == false ? {} : parent["__rf_class__"].types)
+    info.static_types := types_of_fields(frame, stmt[1], stmt[4], [], parent == false ? {} : parent["__rf_class__"].static_types)
+    for name in static_procs { set_key(cls, name, parent[name]) }
     alloc captured := {}
     if frame.top == false {
         captured := visible(frame, stmt)
@@ -965,7 +1035,7 @@ proc make_class(frame, stmt) {
         methods[m[0]] := method(m)
     }
     for m in stmt[6] {
-        cls[m[0]] := make_proc("", m[1], m[2], captured, length(m) > 4 ? m[4] : false, frame.types)
+        set_key(cls, m[0], make_proc("", m[1], m[2], captured, length(m) > 4 ? m[4] : false, frame.types))
         append(static_procs, m[0])
     }
     append(field_steps, [stmt[3], captured, [m[0] for m in stmt[5]], at_home()])
@@ -985,7 +1055,7 @@ proc make_class(frame, stmt) {
             alloc init_frame := new_frame(s[1], {}, {})
             init_frame.cells["self"] := [obj]
             for f in s[0] {
-                obj[f[0]] := eval(init_frame, f[1])
+                if f[1] != false { set_key(obj, f[0], eval(init_frame, f[1])) }
             }
         }
         go_home(from)
@@ -995,7 +1065,7 @@ proc make_class(frame, stmt) {
     cls["__call__"] := construct
     # Static fields come last: they may make objects of this class.
     for f in stmt[4] {
-        cls[f[0]] := eval(frame, f[1])
+        if f[1] != false { set_key(cls, f[0], eval(frame, f[1])) }
     }
     return cls
 }
@@ -1703,10 +1773,14 @@ proc call_builtin_checked(name, argv) {
     if name == "dict_delete" and count == 2 and type_of(argv[1]) != 4 {
         argv[1] := "" + shown(argv[1])
     }
+    if name == "dict_delete" and count == 2 and argv[1] == "__class__" and is_object(argv[0]) {
+        if length(types_of_objects(argv[0][CLASS_OF])) > 0 { type_error("the object has to keep its class") }
+        return call_builtin(name, [argv[0], CLASS_OF])
+    }
     if name == "dict_keys" and count == 1 and is_object(argv[0]) {
         return keys_of(argv[0])
     }
-    if count > 0 and is_class(argv[0]) {
+    if count > 0 and is_class(argv[0]) and name != "type_of" {
         give_up("looking inside a class")
     }
     return check_size(call_builtin(name, argv))
@@ -1975,10 +2049,10 @@ proc eval_node(frame, node) {
                     give_up("looking inside a class")
                 }
                 for k, v in more {
-                    d[k] := v
+                    set_key(d, k == CLASS_OF ? "__class__" : k, v)
                 }
             } else {
-                d[pair[0]] := eval(frame, pair[1])
+                set_key(d, pair[0], eval(frame, pair[1]))
             }
         }
         return d
@@ -1999,7 +2073,7 @@ proc eval_node(frame, node) {
             if type_of(k) != 4 {
                 k := "" + shown(k)
             }
-            d[k] := v
+            set_key(d, k, v)
         }
         eval_comprehension(frame, node[3], node[4], node[5], node[6], length(node) > 8 ? node[8] : false, add_pair)
         return d
@@ -2159,16 +2233,20 @@ proc to_places(size, digits) {
 proc exec_block(frame, block) {
     alloc waiting := []
     alloc done := false
+    alloc blocks := length(rf_ahead)
     for stmt in block[1] {
         if stmt[0] == "defer" {
             append(waiting, stmt[1])
             continue
         }
-        done := waiting == [] ? exec(frame, stmt) : attempt(frame, ["block", [stmt], 0])
+        if stmt[0] == "class" and length(rf_ahead) == blocks { classes_ahead(block[1], false) }
+        proc go_on() { return exec(frame, stmt) }
+        done := waiting == [] ? exec(frame, stmt) : attempt_this(frame, go_on)
         if done != false {
             break
         }
     }
+    list_truncate(rf_ahead, blocks)
     loop waiting != [] {
         alloc last := attempt(frame, list_pop(waiting))
         if last != false {
@@ -2211,11 +2289,22 @@ proc set_index(base, i, value) {
 
 # d[name] := value. An object given another class changes its methods.
 proc set_key(d, name, value) {
-    if name == "__class__" and is_object(d) {
+    if name == "__class__" and (is_object(d) or is_class(value)) and not is_class(d) {
+        if is_object(d) and length(types_of_objects(d[CLASS_OF])) > 0 and not is_class_or_below(value, d[CLASS_OF]) {
+            type_error("the object has to keep its class")
+        }
         if is_class(value) == false {
             give_up("an object whose class is something else")
         }
+        # A frozen one takes none, and says so first.
+        if has_key(d, CLASS_OF) { d[CLASS_OF] := d[CLASS_OF] }
+        for k, v in d { if k != CLASS_OF { test_field(types_of_objects(value), k, v) } }
         name := CLASS_OF
+    } elif is_object(d) {
+        if has_key(types_of_objects(d[CLASS_OF]), name) { test_field(types_of_objects(d[CLASS_OF]), name, value) }
+    } elif is_class(d) {
+        if name in ["__types__", "__static_types__"] { give_up("the types of a class") }
+        test_field(d["__rf_class__"].static_types, name, value)
     }
     d[name] := value
 }
@@ -2237,6 +2326,7 @@ proc attempt_this(frame, work) {
     alloc done := false
     alloc depth := length(frame.comps)
     alloc call_depth := rf_depth
+    alloc blocks := length(rf_ahead)
     alloc from := at_home()
     alloc failed := error_of(proc() { done := work() })
     if failed != "" {
@@ -2246,6 +2336,7 @@ proc attempt_this(frame, work) {
         done := ["error", failed]
     }
     list_truncate(frame.comps, depth)
+    list_truncate(rf_ahead, blocks)
     rf_depth := call_depth
     go_home(from)
     return done
@@ -2546,6 +2637,8 @@ proc run_file(statements) {
     # As in exec_block, but what is declared here is seen by other files.
     alloc waiting := []
     alloc done := false
+    alloc blocks := length(rf_ahead)
+    classes_ahead(statements, true)
     for stmt in statements {
         if stmt[0] == "defer" {
             append(waiting, stmt[1])
@@ -2567,6 +2660,7 @@ proc run_file(statements) {
             break
         }
     }
+    list_truncate(rf_ahead, blocks)
     loop waiting != [] {
         alloc last := attempt(frame, list_pop(waiting))
         if last != false {
@@ -2742,6 +2836,7 @@ proc run_with(globals, program, sources, step_limit) {
     rf_step_limit := step_limit
     rf_abort := ""
     rf_depth := 0
+    rf_ahead := []
     mark_imports(program, {})
     alloc failed := error_of(proc() { run_file(program) })
     return {out: rf_out, rest: rf_line, error: failed, abort: rf_abort, steps: rf_steps, alarms: rf_alarms, caught: rf_caught}
