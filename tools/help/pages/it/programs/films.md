@@ -1,4 +1,4 @@
-<!-- Translated from English page 2cb938b2. -->
+<!-- Translated from English page b3a687d9. -->
 
 # Film
 
@@ -15,14 +15,21 @@ riempiono lo schermo; lì i pulsanti spariscono finché non muove il mouse.
 
 Il pulsante dei sottotitoli ha quelli che sono nel film, e quelli dei file accanto che cominciano con
 il suo nome, come `Holiday.en.srt` per `Holiday.mkv`. Compaiono da soli quando il film parla un’altra
-lingua dalla sua. Altri file di sottotitoli si possono lasciar cadere sulla finestra. Lo stesso menu ha
-la grandezza delle lettere.
+lingua dalla sua. Altri file di sottotitoli si possono lasciar cadere sulla finestra. Lo stesso menu
+ha la grandezza delle lettere. Si vedono anche i sottotitoli che sono immagini, come quelli dei DVD e
+dei dischi Blu-ray, pure dai file `.sup`, o `.idx` con `.sub`.
+
+## Capitoli
+
+Molti film hanno dei capitoli. Gli spazi vuoti nella linea sotto l’immagine mostrano dove cominciano;
+`PageDown` va al seguente, `PageUp` a quello prima, e il menu li ha tutti con i loro nomi.
 
 ## Tasti
 
 - `Space`: ferma il film, e lo fa proseguire
 - `Left`, `Right`: cinque secondi indietro, cinque secondi avanti; con `Shift` un minuto
 - `J`, `L`: dieci secondi indietro, dieci secondi avanti
+- `PageDown`, `PageUp`: il capitolo seguente, quello prima
 - `Up`, `Down`: più forte, più piano
 - `M`: senza suono
 - `F`: tutto lo schermo, e ritorno; anche `Escape` torna indietro
@@ -32,5 +39,5 @@ la grandezza delle lettere.
 - `Home`: l’inizio
 - `Q`: chiude la finestra
 
-Conosce immagini in H.264, VP8 e VP9, e suono in AAC, AC-3, MP3, Opus, Vorbis e FLAC. Le canzoni sono
+Conosce immagini in H.264, VP8, VP9 e AV1, e suono in AAC, AC-3, MP3, Opus, Vorbis e FLAC. Le canzoni sono
 per [Musica](music.md).

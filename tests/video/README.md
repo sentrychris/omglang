@@ -277,6 +277,29 @@ beside each what a reader has to find in it. Eight are checked in, and
 [`../films/films_test.omg`](../films/README.md) reads them. 2,000 others
 were read right before it was checked in.
 
+## Subtitles that are pictures
+
+`drawn/make.py FOLDER FROM TO` writes Matroska files with two tracks of them, as on Blu-ray and as on
+DVD, the same as files of their own (`.sup`; `.idx` with `.sub`, in two languages), and beside each what
+has to be shown when: the place, the size and a sum of the pixels of every picture. Eleven are checked in, and
+[`../films/films_test.omg`](../films/README.md) reads them, jumps in them, and reads damaged ones. 3,000 others were read
+right before it was checked in.
+
+The program that makes them and the one that reads them are by the same author, so what both take for right had to
+be compared with somebody else: 544 pictures, the film once with them laid over black by ffmpeg 6.1 and once over
+white, which gives the colours and how much each pixel covers. None was more than 2 of 255 away. ffmpeg does some
+things in another way, and `make.py` has switches to leave them out (`CUT`, `UNNAMED`, `LATE`):
+
+- it does not cut a part out of a Blu-ray picture;
+- a colour that a new part of the film does not name has the value from before. Here it is transparent, as nothing
+  from before is to be used;
+- it begins with nothing when a disc says that its next file goes on with what is there;
+- it does not show a DVD picture that has no end, and takes other colours when the film names none.
+
+The eleven were chosen from 80 as above: of 869 mistakes in `drawn.omg`, 559 changed one of the 80, and the eleven
+notice all of those. The others change nothing, or only for damaged files, or are in what makes a picture smaller and
+larger; for that `films_test.omg` has checks of its own.
+
 ## Sound
 
 | File | What it is |
