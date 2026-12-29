@@ -121,6 +121,10 @@ else
     fail "python3 and openssl are installed" "the mail server of this test needs them"
     : > "$OSS_W/mail.toml"
 fi
+# and one with calendars and address books
+mkdir "$OSS_W/dates"
+timeout 1200 python3 -I tests/calendar/server.py "$OSS_W/dates" --tls --stay --password analytical > "$OSS_W/dates.said" 2>&1 < /dev/null &
+for ((oss_i = 0; oss_i < 200; oss_i++)); do [ -f "$OSS_W/dates/port" ] && break; sleep 0.1; done
 "$OMG_NATIVE" --build tests/fixtures/os/usb_wifi.omg "$OSS_W/usb_wifi" > /dev/null
 "$OMG_NATIVE" --build tests/wifi/point.omg "$OSS_W/wifi-point" > /dev/null
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --add "$OSS_W/time.toml=etc/time.toml" \
@@ -416,6 +420,41 @@ oss_keys a d a shift-2 e x a m p l e dot o r g tab h e l l o tab t h e r e ctrl-
 oss_check "mail there" "what she writes to herself is sent, and comes at once"
 oss_keys alt-f4
 oss_check "mail closed" "the window closes"
+oss_check "tea soon" "she is reminded of an event with no window open"
+oss_keys meta_l-m
+oss_check "to the tea" "the reminder is where the others are"
+oss_keys delete
+oss_check calendar "the calendar opens"
+oss_keys f10 a ret
+oss_check accounts "its accounts are in the menu"
+oss_keys tab ret
+oss_check "add account" "there can be one more"
+oss_keys 1 0 dot 0 dot 2 dot 2 shift-semicolon
+oss_date=$(cat "$OSS_W/dates/port")
+for ((oss_i = 0; oss_i < ${#oss_date}; oss_i++)); do oss_keys "${oss_date:oss_i:1}"; done
+oss_keys tab a n a l y t i c a l tab a d a ret
+oss_check "which server" "it asks whether this is the right server"
+oss_keys tab tab ret
+oss_check "account there" "and says what is on it"
+oss_keys ret
+oss_check "calendars there" "what is on the server comes"
+oss_keys esc
+oss_check "at the days" "the dialog closes"
+oss_keys ctrl-n
+oss_check "new event" "she writes something down"
+oss_keys l u n c h ret
+oss_check "written down" "and it is in the calendar"
+for ((oss_i = 0; oss_i < 300; oss_i++)); do grep -q "^PUT /cal/" "$OSS_W/dates/log" && break; sleep 0.1; done
+assert_eq "it goes to the server by itself" "1" "$(grep -c "^PUT /cal/" "$OSS_W/dates/log")"
+oss_keys alt-f4
+oss_check "calendar closed" "the window closes"
+oss_check contacts "the contacts open"
+oss_keys ctrl-n
+oss_check "new contact" "she writes down who somebody is"
+oss_keys b o b ret
+oss_check "bob there" "and he is in the list"
+oss_keys alt-f4
+oss_check "contacts closed" "the window closes"
 oss_check "pictures shared" "programs and the window server share memory"
 oss_check "end it" "all of that is done"
 oss_now=$(date +%s)
@@ -484,7 +523,7 @@ assert_eq "it says what it is" "OMG-OS" "$(oss_file check/uname.out)"
 oss_reads=
 [ ${#oss_dots[@]} = 0 ] || oss_reads="ada:omg-reader "
 assert_eq "each program runs as who it should" \
-    "ada:edit ada:omg-desktop ada:omg-keys ${oss_reads}ada:omg-shell ${oss_reads:+ada:omg-usb-talk }ada:settings names:namesd printers:omg-usb-news printers:omg-usb-printer root:crond root:init root:namesd root:omg-login root:omg-power root:omg-wifi root:timed sound:soundd" \
+    "ada:edit ada:omg-agenda ada:omg-desktop ada:omg-keys ${oss_reads}ada:omg-shell ${oss_reads:+ada:omg-usb-talk }ada:settings names:namesd printers:omg-usb-news printers:omg-usb-printer root:crond root:init root:namesd root:omg-login root:omg-power root:omg-wifi root:timed sound:soundd" \
     "$(oss_file check/running | grep -v 'sys/\| ps$\| sh$\| as$\| sleep$' | sed 's/  */:/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "the service for names runs, and all programs ask it" "Others on the network find this computer as bare.local.
 Name servers: 10.0.2.3
@@ -553,6 +592,7 @@ assert_eq "both are heard, and then three songs" "low yes, high yes" "$("$OSS_W/
 assert_contains "the kernel's messages are in a file" "RESULT PASS" "$(oss_file var/log/kernel.log)"
 assert_eq "the film player had nothing to complain about" "" "$(oss_file check/film.out)"
 assert_eq "her password for mails is in no file that others could read, and in no plain one" "-rw------- ada" "$(oss_file check/keys | awk '{ print $1, $3 }')$(oss_file check/mail.plain)"
+assert_eq "the command for calendars sees the same days" "Tea with Bob, lunch" "$(oss_file check/dates | grep -o -e 'Tea with Bob' -e lunch | sort | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
 assert_eq "no program of the desktop has failed" "" "$(oss_file var/log/desktop.log | grep -i 'traceback\|error\|started again')"
 
 section "OMG OS: the same disk again, from UEFI"
@@ -600,6 +640,7 @@ oss_check battery "the battery is in the bar"
 oss_check mails "her mails open with her own password: the command sends one and finds it"
 oss_check brightness "the notebook's keys and the bar change how bright the screen is"
 oss_check recorded "the bar shows a microphone as long as she records"
+oss_check dates "and so do her calendars on the server"
 oss_check joined "she joins a wireless network, and the bar says so"
 oss_check settings "the page about logging in from others opens"
 oss_keys tab spc
@@ -675,6 +716,7 @@ assert_eq "she has recorded silence, and somebody who is not at the computer not
 /tmp/ada.wav: 3.0 seconds, and nothing but silence
 record: only who sits at the computer may do that
 head: /dev/dsp: Permission denied" "$(oss_file check/recorded; oss_file check/overheard)"
+assert_contains "after the restart her calendars are in step without another question" "all is the same here and there" "$(oss_file check/sync)"
 assert_eq "its new name, for all who ask, and the rule that lets others in from the same network" "kitchen
 kitchen
 kitchen

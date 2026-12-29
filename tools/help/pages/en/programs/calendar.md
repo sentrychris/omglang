@@ -34,10 +34,11 @@ shown at the time that it is here then, also when the clocks are changed in only
 ## The same on your telephone
 
 "Accounts…" adds the server on which your telephone keeps its calendars, by your mail address
-or the name of the server. From then on each change goes to the other side within some
-minutes. Without a connection you can go on, and what you changed is sent later. It works with
-servers for CalDAV, such as Nextcloud, Radicale and those of many mail providers. Some of
-them want a password that you make on their pages for one program only.
+or the name of the server. From then on what you change here goes there at once, and what is
+changed there comes within a quarter of an hour. Without a connection you can go on, and your
+changes are sent later. It works with servers for CalDAV, such as Nextcloud, Radicale and those
+of many mail providers. Some of them want a password that you make on their pages for one
+program only.
 
 Google lets programs like this one only read, with the secret address that the settings of its
 calendar show, and so does Microsoft with a calendar that is published there: "Subscribe to a
@@ -46,10 +47,11 @@ calendar…" takes such an address. It is also for holidays, matches and timetab
 ## Invitations
 
 "Guests" is for those who should come. When you save, you are asked whether they get a mail.
-What they answer comes back as a mail, and [the mail program](omg-mail.md) puts it into the calendar. It
-does the same with invitations that others send you, and you answer them there or here.
+What they answer comes back as a mail, and [Mail](mail.md) puts it into the calendar. It does
+the same with invitations that others send you. You can answer them there or here.
 
 ## Files
 
-"Take over from a file…" reads `.ics` files, which nearly every calendar can write. You can drop
-them on the window, too. In a terminal [omg-agenda](../commands/omg-agenda.md) shows and writes the same calendars.
+"Take over from a file…" reads `.ics` files, which nearly every calendar can write. You can
+drop them on the window, too. In a terminal [omg-agenda](../commands/omg-agenda.md) works with
+the same calendars.

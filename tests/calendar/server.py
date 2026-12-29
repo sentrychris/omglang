@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """A server with calendars and address books for tests (CalDAV, CardDAV), everything in memory.
 
-    python3 -I tests/calendar/server.py FOLDER [--without WORD,WORD] [--mood WORD] [--tls]
+    python3 -I tests/calendar/server.py FOLDER [--without WORD,WORD] [--mood WORD] [--tls] [--password WORD]
 
 Writes FOLDER/port when it listens (and FOLDER/sum with the certificate's SHA-256, with --tls),
-FOLDER/log with each question, and ends when its input ends. For "ada" with the password in
-FOLDER/pw. It was written from the RFCs 4918, 4791, 6352 and 6578. --without leaves out what a
+FOLDER/log with each question, and ends when its input ends, or with --stay when FOLDER is gone.
+For "ada" with the password in FOLDER/pw. It was written from the RFCs 4918, 4791, 6352 and 6578. --without leaves out what a
 server can do besides:
 
   sync       no sync-collection, so everything has to be listed
@@ -38,8 +38,8 @@ import base64, hashlib, http.server, os, re, socketserver, ssl, subprocess, sys,
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
-PASSWORD = 'engine pass"\\wörd'
 folder, words = sys.argv[1], sys.argv[2:]
+PASSWORD = words[words.index("--password") + 1] if "--password" in words else 'engine pass"\\wörd'
 WITHOUT = words[words.index("--without") + 1].split(",") if "--without" in words else []
 MOOD = words[words.index("--mood") + 1] if "--mood" in words else ""
 LOCK = threading.RLock()
@@ -380,4 +380,8 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 with open(os.path.join(folder, "port.new"), "w") as f:
     f.write(str(server.server_port))
 os.rename(os.path.join(folder, "port.new"), os.path.join(folder, "port"))
-sys.stdin.read()
+if "--stay" in words:
+    while os.path.isdir(folder):
+        time.sleep(1)
+else:
+    sys.stdin.read()
