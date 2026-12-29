@@ -13,6 +13,7 @@ cd "$REPO_ROOT"
 
 CYC="tests/regression/cycle_memory.omg"
 CYC_WEBS="tests/regression/webs_of_values.omg"
+CYC_STANDING="tests/regression/standing_memory.omg"
 CYC_W="$TMPDIR_TEST/cycles"
 mkdir -p "$CYC_W"
 
@@ -31,6 +32,15 @@ if [ -n "$(omg_c_compiler)" ] && [ "$(omg_default_target)" != c ]; then
     "$OMG_NATIVE" --build "$CYC" "$CYC_W/through_c" --target c >/dev/null 2>&1
     cyc_run "through C" "$CYC_W/through_c"
 fi
+
+cyc_standing="standing inside failed told_to_end values own owner group_of_waiting at_once"
+for cyc_target in $(omg_default_target) c; do
+    [ "$cyc_target" != c ] || [ -n "$(omg_c_compiler)" ] || continue
+    "$OMG_NATIVE" --build "$CYC_STANDING" "$CYC_W/standing_$cyc_target" --target "$cyc_target" >/dev/null 2>&1
+    assert_eq "and what coroutines hold ($cyc_target)" "$(printf '%s: freed\n' $cyc_standing)"$'\n[]' \
+        "$("$CYC_W/standing_$cyc_target" 2>&1 | tr -d '\r')"
+    [ "$(omg_default_target)" != c ] || break
+done
 
 cyc_webs="[416624, 1240, 5691]"
 "$OMG_NATIVE" --build "$CYC_WEBS" "$CYC_W/webs" >/dev/null 2>&1
@@ -110,6 +120,8 @@ if [ "$(omg_default_target)" != c ]; then
     }
     corpus_place "$CYC_W/place"
     cyc_agrees "machine code" "$(echo tests/conformance/*.omg)" cyc_built
+    assert_eq "machine code: what coroutines hold" "$(printf '%s\n' $cyc_standing)"$'\n[]' \
+        "$(cyc_built "$REPO_ROOT/$CYC_STANDING" 30 2>&1 | tr -d '\r')"
 fi
 
 if [ -n "$(omg_c_compiler)" ]; then

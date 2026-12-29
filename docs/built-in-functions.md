@@ -379,6 +379,18 @@ JavaScript, and on Linux not on the interpreter (`omg --vm`).
 | `call_builtin(name, args)` | call a built-in function by its name |
 | `executable_path()` | the path of the `omg`, or of the built program, that is running; `false` in a browser |
 
+The rest are not for programs. The compiler and the standard library use them, and they may
+change with any version ([decision 76](adr/0076-tasks.md)):
+
+| | |
+| --- | --- |
+| `co_make(work)` | a coroutine: `work` on a stack of its own, not begun yet |
+| `co_run(co, value)` | begins it or lets it go on until it rests, and gives `true` while it is not over |
+| `co_fail(co, error)` | lets it go on with an error |
+| `co_value(co)` | what it gave when it rested or ended |
+| `co_rest(value)`, `co_wait(value)` | stand still until the next `co_run`, in a generator and in a task |
+| `error_taken(error, bare)` | stands at the start of every `except` that a program writes |
+
 Every program also has three names that it did not make:
 
 | | |
