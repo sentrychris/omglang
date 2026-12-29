@@ -154,6 +154,7 @@ else
     unset XDG_CONFIG_HOME LANG OMG_SCALE OMG_THEME
 
     assert_eq "omg --check finds nothing wrong" "" "$("$OMG_NATIVE" --check tools/desktop/reader/reader.omg 2>&1)"
+    assert_contains "a terminal, whatever is seen of it while a program writes" "PASS [words]" "$("$OMG_NATIVE" tests/reader/words_test.omg 2>&1)"
     assert_eq "all programs build" "" "$(
         rd_build omg-desktop tools/desktop/server/server.omg &
         rd_build omg-reader tools/desktop/reader/reader.omg &
