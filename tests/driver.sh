@@ -641,7 +641,7 @@ made_twice() {
         pass "$label: and the folder is not in them"
     fi
 }
-for target in linux-x64 linux-arm64 macos-arm64 windows-x64; do
+for target in linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64; do
     made_twice "$target" "main-$target.exe" --build --target "$target"
 done
 # A conditional jump of ARM reaches a megabyte. The beginning of this one, what is outside of its procs, is
