@@ -454,6 +454,35 @@ EOF
     assert_eq "Windows does not load it where the file says" "false" "$("$OMG_NATIVE" "$TMPDIR_TEST/where.omg" | tr -d '\r')"
 fi
 
+# A program that lives in its window: Windows opens no terminal for it.
+subsystem() { bytes_at "$1.exe" 156 2; }
+assert_eq "a Windows program is one for the console" "0300" "$(subsystem "$TMPDIR_TEST/fixture-win")"
+"$OMG_NATIVE" --build --window "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-ui" --target windows-x64 >/dev/null 2>&1
+assert_eq "with --window it is one with windows" "0200" "$(subsystem "$TMPDIR_TEST/fixture-ui")"
+"$OMG_NATIVE" --build --window "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-ui" --target linux-x64 >/dev/null 2>&1
+if cmp -s "$TMPDIR_TEST/fixture-lin" "$TMPDIR_TEST/fixture-ui"; then
+    pass "--window changes nothing for Linux"
+else
+    fail "--window changes nothing for Linux"
+fi
+assert_contains "--window is not for the way through C" "not for --target c" \
+    "$("$OMG_NATIVE" --build --window "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-ui" --target c 2>&1)"
+case "$(uname -s)" in MINGW*|MSYS*)
+    # Not in Wine, which has no screen here.
+    printf 'emit "to nobody"\nproc total(rows) {\n    return rows["price"]\n}\nemit total({})\n' > "$TMPDIR_TEST/fails.omg"
+    "$OMG_NATIVE" --build --window "$TMPDIR_TEST/fails.omg" "$TMPDIR_TEST/fails" >/dev/null
+    assert_eq "what it says about an error goes where its errors go" "KeyError: Key 'price' not found" \
+        "$("$TMPDIR_TEST/fails" 2>&1 >/dev/null | tr -d '\r' | tail -n 1)"
+    box=$(cd "$TMPDIR_TEST" && within 60 "$OMG_NATIVE" "$REPO_ROOT/tests/window/box.omg" fails.exe fails.exe 2>&1 | tr -d '\r' | tail -n 3)
+    assert_eq "and into a box when nobody has them" "KeyError: Key 'price' not found
+
+closed" "$box"
+    "$OMG_NATIVE" --build --window tests/window/helper.omg "$TMPDIR_TEST/helper" >/dev/null
+    "$OMG_NATIVE" --build tests/window/helper.omg "$TMPDIR_TEST/plain" >/dev/null
+    assert_eq "a helper whose output it reads gets no terminal" "the helper has no terminal" "$("$TMPDIR_TEST/helper" "$TMPDIR_TEST/plain.exe" | tr -d '\r')"
+    ;;
+esac
+
 # The same input gives the same bytes, wherever --target is written.
 "$OMG_NATIVE" --build --target linux-x64 "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-lin2" >/dev/null 2>&1
 if [ -s "$TMPDIR_TEST/fixture-lin" ] && cmp -s "$TMPDIR_TEST/fixture-lin" "$TMPDIR_TEST/fixture-lin2"; then
