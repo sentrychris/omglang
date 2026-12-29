@@ -462,11 +462,7 @@ quit')"
 
 section "REPL: at a terminal"
 
-# Windows has no terminals that a program can make: there the keys are tested alone.
-case "$(uname -s)" in
-    MINGW* | MSYS* | CYGWIN*) repl_typed=$("$OMG_NATIVE" "$REPO_ROOT/tests/repl/typing_test.omg" 2>&1 | tr -d '\r') ;;
-    *) repl_typed=$("$OMG_NATIVE" "$REPO_ROOT/tests/repl/typing_test.omg" "$OMG_NATIVE" 2>&1) ;;
-esac
+repl_typed=$("$OMG_NATIVE" "$REPO_ROOT/tests/repl/typing_test.omg" "$OMG_NATIVE" 2>&1 | tr -d '\r')
 assert_contains "arrows, the lines before, and names that Tab completes" "checks passed" "$repl_typed"
 
 section "REPL: termination"
