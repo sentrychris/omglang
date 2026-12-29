@@ -480,6 +480,14 @@ if [ -n "$(omg_c_compiler)" ]; then
         "len: 3
 square(7) = 49" \
         "$(printf '%s\n' "$viac_out" | sed 1d)"
+    if [ -z "${OMG_WINDOWS:-}" ]; then
+        printf '#!/bin/sh\necho "$@" > "%s"\nexec "%s" "$@"\n' "$TMPDIR_TEST/cc-args" "$(omg_c_compiler)" > "$TMPDIR_TEST/my-cc"
+        chmod +x "$TMPDIR_TEST/my-cc"
+        CC="$TMPDIR_TEST/my-cc -DONE" CFLAGS=" -O0  -DTWO=2" "$OMG_NATIVE" --build "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-mycc" --target c >/dev/null 2>&1
+        assert_contains "CC and CFLAGS choose the compiler and its options" "-DONE -O3 -w -O0 -DTWO=2 /" "$(cat "$TMPDIR_TEST/cc-args" 2>/dev/null)"
+        assert_contains "a CC that is not there is named" "no \`no-such-cc\` on PATH" \
+            "$(CC=no-such-cc "$OMG_NATIVE" --build "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-nocc" --target c 2>&1)"
+    fi
 else
     echo "  (--target c skipped: no C compiler installed)"
 fi
