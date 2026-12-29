@@ -1260,8 +1260,7 @@ locks, and `map`, which does the same for many items at a time.
 
 **A task is ended with an error**, a `CancelledError`, where it waits. `finally` and `defer` run, but an
 `except` that names no kinds does not take it, because the task would go on. Reading
-and writing files, `emit` and calculations let nobody else run. In programs that are built through C and in
-`omg --vm` only `sleep_ms` and what is in `std/tasks` do so far, and JavaScript has no connections.
+and writing files, `emit` and calculations let nobody else run. JavaScript has no connections.
 
 ## Work on several processors
 
@@ -1295,6 +1294,34 @@ It is worth it when the work takes longer than starting the copies, which
 is about half a millisecond for four. On Windows each copy takes as long as
 starting a program. In JavaScript, and through C on Windows, programs cannot
 copy themselves, and the work is done one item after the other.
+
+When the work does not come all at once, a **crew** stays and gets one piece after the other. A piece costs a message and not a
+start, and while a task waits for the answer, others go on:
+
+```omg
+;;;omg
+import "std/workers" as workers
+
+alloc crew := workers.crew(proc(n) { return n * n }, 2)
+emit crew.ask(12)             # 144
+emit crew.map([1, 2, 3])      # [1, 4, 9]
+crew.close()
+```
+
+A server that should use all processors is a program that runs in copies. They accept from the same
+listener, one that crashes is replaced, and Ctrl-C ends them in order:
+
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/tasks" as tasks
+import "std/workers" as workers
+
+alloc listener := tcp_listen("127.0.0.1", 8080)
+workers.copies(proc(number) {
+    tasks.serve(listener, proc(connection) { tcp_write(connection, f"copy {number} is here\n") })
+})
+```
 
 The copies send their results with `value_to_bytes(v)`, which makes a
 byte list of any value, and `bytes_to_value(b)`, which gives the value

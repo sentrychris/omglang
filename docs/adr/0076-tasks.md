@@ -1,7 +1,7 @@
 # 76. Programs do several things at once with tasks, which are switched where they wait
 
-2026-12-29. Accepted. Built for machine code on Linux (x86-64 and ARM); connections and programs in tasks are still to come through C and in
-the interpreter, `crew` and `copies` everywhere, and what `omg --check` is to say about it. The figures are from the prototype.
+2026-12-29. Accepted. Built in all back ends and in the interpreter; what `omg --check` is to say about the builtins below is not. The
+figures are from the prototype.
 
 ## Context
 
@@ -55,8 +55,9 @@ error is lost:
   that proc returned.
 - The first error in a group, in one of its tasks or in that proc, cancels all the others. When they have ended,
   `group` raises that error, with its traceback. Errors that come after it are added to its text.
-- `tasks.serve(listener, handler)` does not end with an error of a connection: it ends that connection, and
-  goes to a proc that may be given, or to standard error.
+- `tasks.serve(listener, handler, options)` does not end with an error of a connection: it ends that connection, and
+  goes to a proc that may be given, or to standard error. To end in order, close the listener, cancel the tasks of the connections
+  that have nothing to do (`tasks.current()`), and wait for the others.
 - When every task waits and nothing can wake them, that is a RuntimeError in the oldest that waits for something else than the
   end of a task, with the line where it stands.
 - A task that was cancelled before it began begins all the same and gets the error at its first wait. What it was given, such as a
@@ -75,8 +76,9 @@ raised in `finally` meanwhile takes the place of the cancelling, as elsewhere, a
 never began. After a `tcp_write` that was cancelled nobody knows how much was sent: close the connection.
 
 **Several processors stay copies.** `workers.crew(work)` keeps its copies, so that a job costs a message and
-not a start, and waiting for the answer is a wait like any other. `workers.copies(n, work)` is for servers:
-n copies accept from one listener, and one that crashes is started again. They share nothing else.
+not a start, and waiting for the answer is a wait like any other. `workers.copies(work, n)` is for servers:
+n copies accept from one listener, and one that crashes is started again. They share nothing else. In a task, `fork()` copies the
+program with that task alone; `fork(keep)` says which connections the copy has.
 
 **Underneath is one mechanism, coroutines,** which generators (decision 84) use as well.
 Builtins: `co_make(proc)`, `co_run(c)`, `co_fail(c, error)`, `co_value(c[, more])`, `co_rest(value)`, `co_wait(until)`,

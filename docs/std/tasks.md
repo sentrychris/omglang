@@ -26,7 +26,7 @@ another task, the others go on.
 of them nobody else changes a list or a variable that tasks share. So a task that calculates
 for a long time holds up the others: let it call `pause()` now and then, or give the work
 to other processors with `std/workers`. Reading and writing files does not let others go on.
-In programs built through C, and in `omg --vm`, only waiting for time and for other tasks does so far.
+Looking up a name does so on Linux only, and typed lines not at a console of Windows.
 
 **Every task belongs to a group, and `group` returns when all its tasks have ended.** So none
 is forgotten and no error is lost: the first one cancels the others, and when they have ended
@@ -48,6 +48,8 @@ one that takes it by name should end soon, or raise it again.
 | [`within`](#within) | Does `work()` and returns what that returns, if it takes at most so many milliseconds. |
 | [`shielded`](#shielded) | The same for what still has to be done after the task was cancelled, such as telling the other side: `work()` can wait once more, for so many milliseconds. |
 | [`pause`](#pause) | Lets the others go on that can. |
+| [`current`](#current) | The task that runs, or `none` outside of tasks. |
+| [`until_interrupted`](#until_interrupted) | Waits until somebody wants the program to end: with Ctrl-C, or the system. |
 | [`map`](#map) | Does `work(item)` for all of them, at most so many at a time, and returns the results in the order of the items. |
 | [`first`](#first) | Does all of these at once and returns what the first to end returns; the others are cancelled. |
 | [`serve`](#serve) | Accepts connections and does `handler(connection)` in a task for each, for ever; closes the connection when that has ended. |
@@ -180,6 +182,32 @@ tasks.pause()
 
 Lets the others go on that can. For long calculations, and for loops in which nothing waits.
 
+## current
+
+```omg
+tasks.current()
+```
+
+The task that runs, or `none` outside of tasks. What a task keeps of itself this way lets others
+end it with `cancel()`, or wait for it with `result()`.
+
+```omg
+tasks.current()                            # none
+```
+
+## until_interrupted
+
+```omg
+tasks.until_interrupted()
+```
+
+Waits until somebody wants the program to end: with Ctrl-C, or the system. From the first call on
+such a request no longer ends the program by itself. A server that ends in order:
+
+```omg
+tasks.first([proc() { tasks.serve(listener, talk) }, tasks.until_interrupted])
+```
+
 ## map
 
 ```omg
@@ -209,18 +237,23 @@ tasks.first([proc() { sleep_ms(10000) return "slow" }, proc() { sleep_ms(1) retu
 ## serve
 
 ```omg
-tasks.serve(listener: Int, handler: Proc | Dict, failed := none, most := none)
+tasks.serve(listener: Int, handler: Proc | Dict, options: Dict := {})
 ```
 
 Accepts connections and does `handler(connection)` in a task for each, for ever; closes the
 connection when that has ended. The listening socket is one from `tcp_listen`.
 
-An error in `handler` ends that connection only. It goes to `failed(error, connection)`, or
-to standard error if there is none. An error of `failed` itself ends all. With `most` no more than so many
-connections are open at a time; the next ones wait in the system's queue.
+An error in `handler` ends that connection only. The options are a dict with any of these:
+
+- `most`: no more than so many connections are open at a time. The next ones wait in the
+  system's queue until one has ended.
+- `failed`: a proc that gets the error and the connection, or `none` when it was
+  accepting that failed. Without it errors go to standard error, but for `NetError.Closed`: that people hang up is
+  nothing special. An error of `failed` itself ends all.
 
 When the listener is closed with `tcp_close`, `serve` accepts nothing more and
-returns when the last connection has ended. To end it at once, cancel its task.
+returns when the last connection has ended. To end it at once, cancel its task. To end some
+connections before others, let `handler` keep what `current()` gives.
 
 ```omg
 tasks.serve(tcp_listen("127.0.0.1", 8080), proc(c) {
