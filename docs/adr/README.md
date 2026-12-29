@@ -74,6 +74,7 @@ replaced it.
 | [75](0075-types-for-whole-programs.md) | Types for whole programs: names, procs, fields, interfaces, type parameters | accepted; names, procs, patterns and `for` are built |
 | [76](0076-tasks.md) | Many things at once: tasks that change places where they wait, and copies for more processors | accepted; coroutines are built, tasks are not |
 | [80](0080-operators-for-classes.md) | A class can say what operators do with its objects; the compiler asks, the runtimes do not | accepted; built, tested |
+| [82](0082-the-same-omg-on-every-system.md) | The same OMG on every system, and one line that installs it | accepted; built, tested; windows on macOS and Windows on ARM are open |
 | [85](0085-defer.md) | `defer` does something when the block ends, whichever way | accepted; built, tested |
 | [90](0090-a-place-is-a-line-and-a-column.md) | A place is a line and a column in one number, and each instruction has the place of what fails in it | accepted; built |
 | [93](0093-kinds-of-errors-have-parts.md) | A kind of error can have parts, and errors of the system say what they are | accepted; built, tested |
