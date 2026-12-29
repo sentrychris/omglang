@@ -141,6 +141,7 @@ bad_program "a group where a name belongs" 'try { emit 1 } except FileError.NotF
 bad_program "raise with a dot at the end" 'raise("FileError.", "x")\n'  "The kind of an error is a name such as 'ValueError'"
 bad_program "raise with two dots"        'raise("A..B", "x")\n'         "The kind of an error is a name such as 'ValueError'"
 bad_program "raise with a number for a part" 'raise("A.1", "x")\n'      "The kind of an error is a name such as 'ValueError'"
+bad_program "raise with a word of the language for a part" 'raise("Door.in", "x")\n' "The kind of an error is a name such as 'ValueError'"
 bad_program "raise with an empty kind"   'raise("", "x")\n'             "The kind of an error is a name such as 'ValueError'"
 bad_program "lone finally"               'finally { emit 1 }\n'           "Unexpected token"
 # Methods for operators

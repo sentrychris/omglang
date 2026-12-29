@@ -1361,6 +1361,7 @@ emit port({port: "80"})
     assert.match(first('try { } except a { } except b: KeyError { }'), /Nothing is left for this 'except'/);
     assert.match(first('try { } except a: { }'), /Expected the name of a kind of error/);
     assert.match(first('raise("no good", "x")'), /The kind of an error is a name/);
+    assert.match(first('raise("Door.in", "x")'), /The kind of an error is a name/);
     assert.match(first('raise("Bad", "x", 1)'), /takes a kind and a message/);
     assert.match(first('panic("x", 1)'), /takes one message/);
     assert.equal(first('raise()'), '');
