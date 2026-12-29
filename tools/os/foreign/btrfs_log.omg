@@ -1,0 +1,412 @@
+;;;omg
+
+# tools/os/foreign/btrfs_log.omg
+#
+# What programs have saved on a btrfs since its last whole change (fsync), when Linux was not shut
+# down. Linux writes copies of what belongs to such files into trees of their own, one for each
+# subvolume, and puts them in their places when it mounts the disk the next time. Here that
+# happens in memory:
+#
+#     replay(fs, log)     # {of: {number of a subvolume: {number of a file: items}}, sums: Sums}
+#
+# `items` are all of such a file or directory, [what, more, bytes, at, size], in their order, and
+# take the place of those in the tree.
+#
+# In such a tree are, for each file that was saved: itself, its names with the directories that have
+# them, and what is in it. A piece of a file replaces what was there. Of a directory there are the names
+# that are new, and ranges of numbers in which it is all that there is: a name of ours with a number in
+# one of them that the tree does not have was removed. A file can also be there only because a
+# directory with its name was saved. Then the number of its change is 0, and it is as it was.
+#
+# Whoever has no name left after that is gone.
+
+import "disk.omg" as disk
+import "std/list" as lists
+
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+alloc u64 := disk.u64
+alloc put32 := disk.put32
+alloc put64 := disk.put64
+alloc damaged := disk.damaged
+alloc WRONG := "what was written right before Linux stopped"
+
+alloc INODE := 1
+alloc REF := 12                         # the names of a file in one directory
+alloc REF_FAR := 13                     # and when that is too long for one item
+alloc RANGE := 72
+alloc NAME := 96
+alloc EXTENT := 108
+alloc SUMS := 128
+alloc ROOT := 132
+alloc LOGS := -6                        # whose these trees are
+alloc OF_SUMS := -10
+alloc DIR := 4                          # mode >> 12
+alloc FILE := 8
+alloc LAST := 0x7FFF_FFFF_FFFF_FFFF
+alloc MOST := 1_000_000                 # items that are kept in memory
+
+# The sums of what is new in files. They are found by the MiB that they are for.
+class Sums {
+    proc init(block, size) {
+        self.block := block
+        self.size := size
+        self.of := {}
+        self.count := 0
+    }
+    proc add(first, b, at, size) {
+        alloc end := first + size // self.size * self.block
+        for mib in first >> 20..(end + 0xF_FFFF) >> 20 {
+            self.count += 1
+            if self.count > MOST { panic("not supported: too much was saved") }
+            if not (mib in self.of) { self.of[mib] := [] }
+            append(self.of[mib], [first, end, b, at])
+        }
+        return none
+    }
+    # Whether there are any for something in this part.
+    proc has(from, to) {
+        for mib in from >> 20..(to + 0xF_FFFF) >> 20 { if mib in self.of { return true } }
+        return false
+    }
+    # Where the sum of the block at `at` is, [bytes, at], or none.
+    proc find(at) {
+        if not (at >> 20 in self.of) { return none }
+        alloc list := self.of[at >> 20]
+        alloc i := length(list) - 1
+        loop i >= 0 {
+            alloc [first, end, b, there] := list[i]
+            if at >= first and at < end { return [b, there + (at - first) // self.block * self.size] }
+            i -= 1
+        }
+        return none
+    }
+}
+
+proc replay(fs, log) {
+    alloc out := {of: {}, sums: Sums(fs.sector, fs.sum_size)}
+    alloc all := []
+    fs.each(log, LOGS, ROOT, 0, proc(whose, what, more, b, at, size) {
+        if whose != LOGS or what != ROOT { return false }
+        if size < 239 { damaged(WRONG) }
+        append(all, [more, {at: u64(b, at + 176), level: b[at + 238], made: u64(b, at + 160), own: none}])
+        return true
+    })
+    for [volume, tree] in all {
+        # Somebody has removed it since then.
+        if not fs.has_volume(volume) { continue }
+        alloc one := Volume(fs, fs._root_of(volume), tree, out.sums)
+        out.of[volume] := one.whole()
+    }
+    return out
+}
+
+# Names of files in one directory: [[parent, number, name], ...].
+proc _refs(what, more, b, at, size) {
+    alloc out := []
+    alloc [i, end, head] := [at, at + size, what == REF ? 10 : 18]
+    loop i < end {
+        if i + head > end { damaged(WRONG) }
+        alloc n := u16(b, i + head - 2)
+        if n == 0 or n > end - i - head { damaged(WRONG) }
+        append(out, [what == REF ? more : u64(b, i), u64(b, i + head - 10), bytes_to_string(b[i + head:i + head + n])])
+        i += head + n
+    }
+    return out
+}
+
+proc _numbers(d) { return lists.sort([int(k) for k in dict_keys(d)]) }
+
+# What of a piece of a file is between two places.
+proc _part(p, from, to) {
+    alloc b := p[2][:]
+    # A hole has no place on the disk.
+    if u64(b, 21) != 0 { put64(b, 37, u64(b, 37) + from - p[0]) }
+    put64(b, 45, to - from)
+    return [from, to, b]
+}
+
+# A name in a directory: {child, name, b}, where b is all of the item.
+proc _name(b, at, size) {
+    alloc n := size < 30 ? 0 : u16(b, at + 27)
+    if n == 0 or 30 + n + u16(b, at + 25) > size { damaged(WRONG) }
+    return {child: u64(b, at), kind: b[at + 8], type: b[at + 29], name: bytes_to_string(b[at + 30:at + 30 + n]), b: b[at:at + size]}
+}
+
+class Volume {
+    # `sums` gets those of what is in the files.
+    proc init(fs, tree, log, sums) {
+        self.fs := fs
+        self.tree := tree
+        self.log := log
+        self.nodes := {}                # by their numbers: what is known of them, or none
+        self.count := 0
+        self.logged := {}               # what the log has of a directory: {number of a name: name}
+        self.left := []                 # directories that have no name any more
+        self.sums := sums
+    }
+
+    # A file or a directory as it is now, or none.
+    proc node(nr) {
+        if nr in self.nodes { return self.nodes[nr] }
+        alloc n := {nr: nr, b: none, refs: {}, names: {}, at: {}, pieces: []}
+        self.fs.each(self.tree, nr, 0, 0, proc(whose, what, more, b, at, size) {
+            if whose != nr { return false }
+            self._keep()
+            if what == INODE {
+                if size < 160 { damaged(WRONG) }
+                n.b := b[at:at + size]
+            } elif what == REF or what == REF_FAR {
+                for r in _refs(what, more, b, at, size) { n.refs[f"{r[0]}/{r[2]}"] := r }
+            } elif what == NAME {
+                alloc x := _name(b, at, size)
+                n.names[more] := x
+                n.at[x.name] := more
+            } elif what == EXTENT { append(n.pieces, self._piece(more, b[at:at + size])) }
+            return true
+        })
+        self.nodes[nr] := n.b == none ? none : n
+        return self.nodes[nr]
+    }
+    proc _keep() {
+        self.count += 1
+        if self.count > MOST { panic("not supported: too much was saved") }
+        return none
+    }
+
+    proc _type(n) { return (u32(n.b, 52) >> 12) & 15 }
+
+    # --- names ---
+
+    # What directory `dir` has under this name goes away.
+    proc _unlink(dir, name) {
+        if not (name in dir.at) { return none }
+        alloc nr := dir.at[name]
+        alloc x := dir.names[nr]
+        dict_delete(dir.names, f"{nr}")
+        dict_delete(dir.at, name)
+        # A subvolume keeps its place in another tree.
+        alloc child := x.kind == INODE ? self.node(x.child) : none
+        if child == none { return none }
+        alloc key := f"{dir.nr}/{name}"
+        if key in child.refs { dict_delete(child.refs, key) }
+        return none
+    }
+    proc _link(dir, child, nr, name, raw) {
+        if nr in dir.names { self._unlink(dir, dir.names[nr].name) }
+        self._unlink(dir, name)
+        self._keep()
+        dir.names[nr] := {child: child.nr, kind: INODE, type: raw[29], name: name, b: raw}
+        dir.at[name] := nr
+        child.refs[f"{dir.nr}/{name}"] := [dir.nr, nr, name]
+        return none
+    }
+    # An item for a name, as Linux writes it.
+    proc _raw(child, name) {
+        alloc text := string_bytes(name)
+        alloc out := bytes_repeat(0, 30 + length(text))
+        put64(out, 0, child.nr)
+        out[8] := INODE
+        out[27] := length(text) & 255
+        out[28] := length(text) >> 8
+        alloc type := self._type(child)
+        out[29] := {"8": 1, "4": 2, "2": 3, "6": 4, "1": 5, "12": 6, "10": 7}[f"{type}"] ?? 0
+        bytes_copy(text, 0, out, 30, length(text))
+        return out
+    }
+
+    # Names with numbers in the ranges that the log knows all of, and which it does not have.
+    proc _removed(dir, ranges) {
+        alloc there := dir.nr in self.logged ? self.logged[dir.nr] : {}
+        alloc i := 0
+        # Both are in order.
+        for nr in _numbers(dir.names) {
+            loop i < length(ranges) and ranges[i][1] < nr { i += 1 }
+            if i == length(ranges) { break }
+            alloc name := dir.names[nr].name
+            if nr >= ranges[i][0] and not (nr in there and there[nr].name == name) { self._unlink(dir, name) }
+        }
+        return none
+    }
+
+    # --- what is in files ---
+
+    proc _piece(first, b) {
+        if first < 0 or length(b) < 21 or b[20] != 0 and length(b) < 53 { damaged(WRONG) }
+        alloc n := b[20] == 0 ? self.fs._whole(u64(b, 8)) : u64(b, 45)
+        if n > LAST - first { damaged(WRONG) }
+        return [first, first + n, b]
+    }
+
+    # `new` are pieces of a file that take the place of what was there. They and the others are in order. Of
+    # a piece that is only partly there the rest stays.
+    proc _replace(n, new) {
+        alloc [out, i] := [[], 0]
+        for p in n.pieces {
+            alloc [first, end, b] := p
+            loop i < length(new) and new[i][1] <= first { i += 1 }
+            alloc [k, at] := [i, first]
+            if b[20] == 0 {
+                if k == length(new) or new[k][0] >= end { append(out, p) }
+                continue
+            }
+            loop at < end {
+                alloc next := k < length(new) and new[k][0] < end ? new[k][0] : end
+                if next > at { append(out, at == first and next == end ? p : _part(p, at, next)) }
+                at := next == end ? end : new[k][1]
+                k += 1
+            }
+        }
+        n.pieces := lists.sort_by([*out, *[p for p in new if p[2] != none]], proc(a, b) { return a[0] - b[0] })
+        return none
+    }
+
+    # --- all of it ---
+
+    # Calls take(nr, what, more, b, at, size) for all that counts in the log.
+    proc _logged(take) {
+        alloc st := {skip: false}
+        self.fs.each(self.log, 0, 0, 0, proc(nr, what, more, b, at, size) {
+            if nr < 0 { return nr == OF_SUMS ? take(nr, what, more, b, at, size) : true }
+            if what == INODE {
+                if size < 160 { damaged(WRONG) }
+                # One that never had a name.
+                st.skip := u32(b, at + 40) == 0
+            }
+            return st.skip ? true : take(nr, what, more, b, at, size)
+        })
+        return none
+    }
+
+    proc whole() {
+        alloc [changed, ranges, refs, pieces] := [[], {}, {}, {}]
+        self._logged(proc(nr, what, more, b, at, size) {
+            self._keep()
+            if nr == OF_SUMS { if what == SUMS { self.sums.add(more, b, at, size) } } elif what == INODE { append(changed, [nr, b[at:at + size]]) } elif what == NAME {
+                if not (nr in self.logged) { self.logged[nr] := {} }
+                self.logged[nr][more] := _name(b, at, size)
+            } elif what == RANGE {
+                if size < 8 { damaged(WRONG) }
+                if not (nr in ranges) { ranges[nr] := [] }
+                append(ranges[nr], [more, b[at + 7] > 127 ? LAST : u64(b, at)])
+            } elif what == EXTENT {
+                if not (nr in pieces) { pieces[nr] := [] }
+                append(pieces[nr], self._piece(more, b[at:at + size]))
+            } elif what == REF or what == REF_FAR {
+                if not (nr in refs) { refs[nr] := {} }
+                for r in _refs(what, more, b, at, size) { refs[nr][f"{r[0]}/{r[2]}"] := r }
+            }
+            return true
+        })
+        # Files and directories themselves first, because names and pieces are for them.
+        for [nr, b] in changed {
+            alloc was := self.node(nr)
+            if was != none and self._type(was) == DIR and nr in ranges { self._removed(was, ranges[nr]) }
+            if was == none {
+                was := {nr: nr, b: b, refs: {}, names: {}, at: {}, pieces: []}
+                self.nodes[nr] := was
+            } elif u64(b, 0) == 0 {
+                if self._type(was) == FILE and (u32(b, 52) >> 12) & 15 == FILE and u64(b, 16) != 0 { put64(was.b, 16, u64(b, 16)) }
+            } else { was.b := b }
+            if self._type(was) == FILE { self._replace(was, [[self.fs._whole(u64(was.b, 16)), LAST, none]]) }
+        }
+        for nr, names in self.logged {
+            alloc dir := self.node(int(nr))
+            if dir == none { damaged(WRONG) }
+            for i, x in names {
+                if x.kind != INODE { continue }
+                alloc has := x.name in dir.at ? dir.names[dir.at[x.name]] : none
+                if has != none and has.child == x.child and has.type == x.type and f"{dir.at[x.name]}" == i { continue }
+                alloc child := self.node(x.child)
+                # It comes with the file, or the file was not saved.
+                if child == none or x.child in refs and f"{nr}/{x.name}" in refs[x.child] { continue }
+                self._link(dir, child, int(i), x.name, x.b)
+            }
+        }
+        for key, all in refs { self._named(self.node(int(key)), all) }
+        for nr, new in pieces {
+            alloc n := self.node(int(nr))
+            if n == none { damaged(WRONG) }
+            alloc from := 0
+            for i in 1..=length(new) {
+                if i < length(new) and new[i][0] >= new[i - 1][1] { continue }
+                self._replace(n, new[from:i])
+                from := i
+            }
+        }
+        self._count_names([nr for [nr, b] in changed])
+        return self._items()
+    }
+
+    # A file has these names in the directories that they are for, and no others there.
+    proc _named(n, all) {
+        if n == none { damaged(WRONG) }
+        alloc parents := {}
+        for key, r in all { parents[r[0]] := true }
+        for r in [r for _, r in n.refs] {
+            if r[0] in parents and not (f"{r[0]}/{r[2]}" in all) {
+                alloc dir := self.node(r[0])
+                if dir != none { self._unlink(dir, r[2]) }
+                dict_delete(n.refs, f"{r[0]}/{r[2]}")
+            }
+        }
+        for key, r in all {
+            # The topmost directory is in itself.
+            if r[0] == n.nr { continue }
+            # Not every directory was saved with it.
+            alloc dir := self.node(r[0])
+            if dir == none { continue }
+            if r[2] in dir.at and dir.at[r[2]] == r[1] and dir.names[r[1]].child == n.nr {
+                n.refs[key] := r
+                continue
+            }
+            self._link(dir, n, r[1], r[2], self._raw(n, r[2]))
+        }
+        return none
+    }
+
+    # How many names each has, and whoever has none takes along what is in it.
+    proc _count_names(changed) {
+        alloc again := true
+        loop again {
+            again := false
+            for nr in dict_keys(self.nodes) {
+                alloc n := self.nodes[nr]
+                if n == none or n.nr == self.fs.root or length(n.refs) > 0 or length(n.names) == 0 { continue }
+                for name in dict_keys(n.at) { self._unlink(n, name) }
+                again := true
+            }
+        }
+        for _, n in self.nodes {
+            if n == none { continue }
+            if self._type(n) == DIR {
+                # The names count twice there.
+                alloc size := 0
+                for name in dict_keys(n.at) { size += 2 * length(string_bytes(name)) }
+                n.b := n.b[:]
+                put64(n.b, 16, size)
+                put64(n.b, 24, 0)
+            } else {
+                n.b := n.b[:]
+                put32(n.b, 40, length(n.refs))
+                # How much room it takes is not in the log.
+                alloc size := 0
+                for p in n.pieces { size += p[2][20] == 0 ? length(p[2]) - 21 : (u64(p[2], 21) == 0 ? 0 : p[1] - p[0]) }
+                put64(n.b, 24, size)
+            }
+        }
+        return none
+    }
+
+    proc _items() {
+        alloc out := {}
+        for nr, n in self.nodes {
+            if n == none { continue }
+            alloc list := [[INODE, 0, n.b, 0, length(n.b)]]
+            for i in _numbers(n.names) { append(list, [NAME, i, n.names[i].b, 0, length(n.names[i].b)]) }
+            for p in n.pieces { append(list, [EXTENT, p[0], p[2], 0, length(p[2])]) }
+            out[nr] := list
+        }
+        return out
+    }
+}

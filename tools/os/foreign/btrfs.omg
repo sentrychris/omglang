@@ -17,13 +17,14 @@
 # take another one.
 #
 # After a crash all is as it was at most half a minute before, without a journal. Only what a
-# program had wanted to be safe since then (fsync) is in a tree of its own. That is not
-# read, and the person gets told so.
+# program had wanted to be safe since then (fsync) is in trees of its own, and gets to its
+# place in memory (btrfs_log.omg).
 #
 # What the numbers mean: the documentation of btrfs, "On-disk format".
 
 import "std/list" as lists
 import "../../lang/say.omg" as say
+import "btrfs_log.omg" as logs
 import "disk.omg" as disk
 import "../../lib/blake2b.omg" as blake2b
 import "../../lib/inflate.omg" as inflate
@@ -156,13 +157,20 @@ class Btrfs {
         if u64(sb, 0xD1) > d.size { damaged("it is larger than the disk") }
         alloc disks := u64(sb, 0x88)
         if disks > 1 { append(self.notes, say.fill("This is one of {1} disks of a btrfs. What is only on the others cannot be read.", [disks])) }
-        if u64(sb, 0x60) != 0 { append(self.notes, say.of("Linux was not shut down. What programs have saved in the last half minute before that may be missing here.")) }
         self._find_chunks(sb)
-        self.trees := {at: u64(sb, 0x50), level: sb[0xC6], made: u64(sb, 0x48)}
+        self.trees := {at: u64(sb, 0x50), level: sb[0xC6], made: u64(sb, 0x48), own: none}
+        self.later := none              # what is in the log
+        self.unread := none             # and why it cannot be used
         self.volumes := []              # {nr, tree}: the trees with files that were met
         self.volume_of := {}
         self._volume(FILES)
         self.sums := none
+        if u64(sb, 0x60) != 0 {
+            try { self.later := logs.replay(self, {at: u64(sb, 0x60), level: sb[0xC8], made: u64(sb, 0x48) + 1, own: none}) } except e {
+                self.unread := e
+                append(self.notes, say.of("Linux was not shut down. What programs have saved in the last half minute before that may be missing here."))
+            }
+        }
         self._tree(0)
     }
 
@@ -186,7 +194,7 @@ class Btrfs {
         # They do not have to be in order there.
         self.chunks := lists.sort_by(found, proc(a, b) { return a.first - b.first })
         found := []
-        self.each({at: u64(sb, 0x58), level: sb[0xC7], made: u64(sb, 0xA4)}, 0, 0, 0, proc(nr, what, more, b, at, size) {
+        self.each({at: u64(sb, 0x58), level: sb[0xC7], made: u64(sb, 0xA4), own: none}, 0, 0, 0, proc(nr, what, more, b, at, size) {
             if what == CHUNK {
                 alloc c := self._chunk(more, b, at, size)
                 if length(found) > 0 and found[-1].first + found[-1].size > c.first { damaged("the list of its chunks") }
@@ -249,7 +257,9 @@ class Btrfs {
         return blake2b.hash(b[at:at + n], 32)
     }
 
-    # --- trees: {at, level, made} ---
+    # --- trees: {at, level, made, own} ---
+    #
+    # `own` are all items of some files that are not as in the tree, or none (btrfs_log.omg).
 
     # A node: {b, count}. `made` is which change of the disk it has to be from: an older one there
     # means that a write was lost.
@@ -317,7 +327,16 @@ class Btrfs {
 
     # Calls take(nr, what, more, b, at, size) for the items from a key on, until it says false.
     # The item is in b[at:at + size].
-    proc each(tree, nr, what, more, take) { return self._each(tree.at, tree.level, tree.made, none, none, _key(nr, what, more), take) }
+    proc each(tree, nr, what, more, take) {
+        if tree.own != none and nr in tree.own {
+            for i in tree.own[nr] {
+                if i[0] < what or i[0] == what and i[1] < more { continue }
+                if not take(nr, i[0], i[1], i[2], i[3], i[4]) { return false }
+            }
+            return true
+        }
+        return self._each(tree.at, tree.level, tree.made, none, none, _key(nr, what, more), take)
+    }
 
     proc _each(at, level, made, first, end, key, take) {
         alloc node := self._part(at, level, made, first, end)
@@ -340,6 +359,16 @@ class Btrfs {
 
     # The last item that is not behind a key: [nr, what, more, b, at, size], or none.
     proc last(tree, nr, what, more) {
+        if tree.own != none and nr in tree.own {
+            alloc list := tree.own[nr]
+            alloc [low, high] := [0, length(list)]
+            loop low < high {
+                alloc mid := (low + high) // 2
+                alloc i := list[mid]
+                if i[0] < what or i[0] == what and i[1] <= more { low := mid + 1 } else { high := mid }
+            }
+            return low == 0 ? none : [nr, *list[low - 1]]
+        }
         alloc key := _key(nr, what, more)
         alloc [at, level, made, first, end] := [tree.at, tree.level, tree.made, none, none]
         loop true {
@@ -379,13 +408,20 @@ class Btrfs {
         alloc i := self.last(self.trees, nr, ROOT, LAST)
         if i == none or i[0] != nr or i[1] != ROOT or i[5] < 239 { damaged(f"there is no tree {nr}") }
         alloc [b, at] := i[3:5]
-        return {at: u64(b, at + 176), level: b[at + 238], made: u64(b, at + 160)}
+        return {at: u64(b, at + 176), level: b[at + 238], made: u64(b, at + 160), own: none}
+    }
+    proc has_volume(nr) {
+        alloc i := self.last(self.trees, nr, ROOT, LAST)
+        return i != none and i[0] == nr and i[1] == ROOT
     }
 
     proc _tree(which) {
         if which >= length(self.volumes) { damaged("the number of a file") }
         alloc v := self.volumes[which]
-        if v.tree == none { v.tree := self._root_of(v.nr) }
+        if v.tree == none {
+            v.tree := self._root_of(v.nr)
+            if self.later != none and v.nr in self.later.of { v.tree.own := self.later.of[v.nr] }
+        }
         return v.tree
     }
 
@@ -535,7 +571,7 @@ class Btrfs {
         if packed != 0 and all > MOST_PACKED { wrong() }
         if b[at + 20] == 0 {
             if first != 0 or all > self.node or packed == 0 and all != size - 21 { wrong() }
-            return {first: 0, end: (all + self.sector - 1) // self.sector * self.sector, what: {packed: packed, all: all, b: b[at + 21:at + size]}}
+            return {first: 0, end: self._whole(all), what: {packed: packed, all: all, b: b[at + 21:at + size]}}
         }
         if size < 53 or b[at + 20] > 2 { wrong() }
         alloc [there, long, skip, n] := [u64(b, at + 21), u64(b, at + 29), u64(b, at + 37), u64(b, at + 45)]
@@ -604,6 +640,9 @@ class Btrfs {
         return none
     }
 
+    # In whole blocks.
+    proc _whole(n) { return (n + self.sector - 1) // self.sector * self.sector }
+
     # --- bytes of files, and their sums ---
 
     proc _data(node, at, n) {
@@ -643,12 +682,20 @@ class Btrfs {
         alloc out := bytes_repeat(0, n // self.sector * self.sum_size)
         alloc to := 0
         alloc end := at + n
+        alloc mixed := self.later != none and self.later.sums.has(at, end)
         loop at < end {
+            alloc new := mixed ? self.later.sums.find(at) : none
+            if new != none {
+                bytes_copy(new[0], new[1], out, to, self.sum_size)
+                to += self.sum_size
+                at += self.sector
+                continue
+            }
             alloc i := self.last(self.sums, OF_SUMS, SUMS, at)
             if i == none or i[0] != OF_SUMS or i[1] != SUMS { damaged("a file has no sums") }
             alloc skip := (at - i[2]) // self.sector * self.sum_size
             if skip >= i[5] or i[5] % self.sum_size != 0 { damaged("a file has no sums") }
-            alloc some := i[5] - skip
+            alloc some := mixed ? self.sum_size : i[5] - skip
             if some > length(out) - to { some := length(out) - to }
             bytes_copy(i[3], i[4] + skip, out, to, some)
             to += some
