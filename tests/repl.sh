@@ -186,6 +186,26 @@ n := 4
 emit n
 quit')"
 
+echo ';;;omg
+type T := Int | String' > "$TMPDIR_TEST/repl_types.omg"
+assert_eq "a type of a file is there on later lines, and one that was wrong can be written again" "1
+SyntaxError
+2" \
+    "$(run_repl 'import "'"$TMPDIR_TEST"'/repl_types.omg" as n
+alloc x: n.T := 1
+emit x
+type P := P
+type P := Int
+alloc y: P := 2
+emit y
+quit' | sed 's/^\(SyntaxError\):.*/\1/;/^ /d')"
+
+assert_eq "an f-string with an error does not move the columns of later lines" '  File "<repl>", line 1, column 3, in <top-level>' \
+    "$(run_repl 'alloc xs := [1, 2]
+emit f"{1 $ 2}"
+xs[7]
+quit' | grep '^  File' | tail -n 1)"
+
 # Compile errors don't kill the REPL either.
 assert_contains "syntax error keeps REPL alive" "ok" \
     "$(run_repl 'this is not valid OMG
