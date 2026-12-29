@@ -41,6 +41,7 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | Module | What it is for |
 | --- | --- |
 | [`std/files`](files.md) | Reading and writing files, and folders with everything in them. |
+| [`std/io`](io.md) | Reading and writing piece by piece. |
 | [`std/path`](path.md) | Taking paths of files apart and putting them together. |
 | [`std/cli`](cli.md) | What a program is told on the command line. |
 | [`std/term`](term.md) | Colours, tables and questions in a terminal. |
