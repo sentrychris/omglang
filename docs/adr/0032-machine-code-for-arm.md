@@ -25,8 +25,9 @@ instructions of ARM in their place.
 
 - Sixteen registers of ARM stand for the sixteen of x86-64, three more are for
   in between. ARM has 31, so an address with an offset or a number of
-  64 bits always has a place to be made in. Since 2026-12-29 two others are used
-  as well: one for where global data is, one for the lower part of a frame.
+  64 bits always has a place to be made in. Since 2026-12-29 five others are used
+  as well: one for where global data is, one for the lower part of a frame, three
+  for variables of loops.
 - The stack of the program is x20, not `sp`.
 - The return address goes on the stack at the start of what is called. A frame
   is what it is on x86-64, and with it `try`, tracebacks, the profiler and the
