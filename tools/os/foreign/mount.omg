@@ -17,10 +17,12 @@ import "../../unix/lib/cmd.omg" as cmd
 import "../../unix/lib/secret.omg" as hidden
 import "change.omg" as change
 import "disk.omg" as disk
+import "ntfs.omg" as ntfs
 import "open.omg" as opening
 import "serve.omg" as serve
 
 alloc USAGE := "Usage: omg-mount DISK [DIR]        show the files on a disk in a directory
+       omg-mount --write DISK [DIR]    and let programs change them
        omg-mount --look DISK       say what is on it
        omg-mount --list DISK [DIR]
        omg-mount --get DISK PATH FILE
@@ -34,7 +36,8 @@ An encrypted disk needs its password, or the recovery key of BitLocker if Window
 encrypted it. You are asked for it each time, and it is not stored.
 
   --write          files can be changed, on a disk of Windows (NTFS) that is not encrypted
-                   and that Windows has shut down properly. Otherwise they are only read
+                   and that Windows has shut down properly. Otherwise they are only read, and
+                   it says why. One whose files are there already to be read changes over
   --owner UID:GID  everything belongs to this user, who may read all of it
   --stay           do not go on in the background
   --key FILE       open an encrypted disk with a file that Windows has made for that (.BEK)
@@ -201,16 +204,19 @@ class Writer {
     }
 }
 
-# What is on it is not worth a question: this says what would be asked.
-proc look_at(d, path) {
+# What is on it is not worth a question: this says what would be asked. With `to_write` also whether
+# it could be changed. Nothing is changed here.
+proc look_at(d, path, to_write) {
     alloc st := {says: none}
+    if to_write { d.put := proc(at, b) { return disk.refuse(30) } }
     alloc lock := opening.lock_of(d)
     if lock != none and not lock.is_open { st.says := lock.says } else {
         try {
-            emit about(opening.open(d, path, proc(says) {
+            alloc fs := opening.open(d, path, proc(says) {
                 st.says := says
                 panic("encrypted: it is not open")
-            }))
+            })
+            emit to_write ? json.stringify({**json.parse(about(fs)), writes: fs.writes}) : about(fs)
         } except e { if st.says == none { panic(disk.reason(e)) } }
     }
     if st.says == none { return none }
@@ -221,7 +227,7 @@ proc look_at(d, path) {
 
 # What the part without rights does, or all of it when there are none.
 proc look(what, d, path, rest, ask, ready, take) {
-    if what == "--look" { return look_at(d, path) }
+    if what == "--look" { return look_at(d, path, length(rest) > 0) }
     alloc fs := opening.open(d, path, ask)
     ready()
     if what == "--list" { list(fs, length(rest) > 0 ? rest[0] : "/") } else { copy(fs, rest[0], take) }
@@ -292,16 +298,6 @@ proc name_of(label, path) {
     return out in ["", ".", ".."] ? parts[length(parts) - 1] : out
 }
 
-# Where the volume is that was mounted last, or "": the kernel has given it a name that was free.
-proc place_of(path) {
-    alloc at := ""
-    for line in str.split_lines(file_read(file_open("/proc/mounts", "r"))) {
-        alloc words := str.split(line, " ")
-        if length(words) > 2 and plain(words[0]) == path { at := plain(words[1]) }
-    }
-    return at
-}
-
 # A path as it is: the kernel writes a space as \\040.
 proc plain(path) {
     alloc parts := str.split(path, "\\")
@@ -313,6 +309,43 @@ proc plain(path) {
     return bytes_to_string(out)
 }
 
+# {at, type, options} of where a disk is mounted, or none.
+proc mounted(path) {
+    alloc found := none
+    for line in str.split_lines(file_read(file_open("/proc/mounts", "r"))) {
+        alloc words := str.split(line, " ")
+        if length(words) > 3 and plain(words[0]) == path { found := {at: plain(words[1]), type: words[2], options: str.split(words[3], ",")} }
+    }
+    return found
+}
+
+# The number behind a name like "user_id=" in the options of a mount.
+proc _number(options, name) {
+    for o in options { if str.starts_with(o, name) { return int(o[length(name):]) } }
+    return 0
+}
+
+# The files of a disk are there to be read, and are to be changed from now on. If that cannot be, all
+# stays as it is. Otherwise they go for a moment, which only works while nobody uses them, and this
+# gives where they were.
+proc change_over(o, path, was) {
+    if was.type == "fuse.omg" { panic(lang.of("Files on this disk can only be read here.")) }
+    if was.type != "fuse.omg-ntfs" or not ("ro" in was.options) { panic(lang.of("This disk is in use already.")) }
+    alloc p := process_start([myself(), "--read", path, f"{disk.size_of(path)}", "--look", "write"],
+        {stdin: "null", stdout: "pipe", stderr: "null", dir: "/", user: NOBODY, fds: {"3": file_open(path, "rb")}, env: speaks()})
+    alloc line := _line(p.stdout)
+    process_wait(p.process, -1)
+    if line == "" { panic(lang.of("the part that reads the disk has ended")) }
+    alloc said := json.parse(line)
+    if "locked" in said { panic(lang.of("Files on this disk can only be read here.")) }
+    if not said.writes { panic(said.notes[-1]) }
+    alloc u := process_start(["/bin/umount", was.at], {stdin: "null", stderr: "pipe"})
+    alloc why := _line(u.stderr)
+    if process_wait(u.process, -1) != 0 { panic(lang.of("Something still uses its files.")) }
+    if o.owner == none { o.owner := [_number(was.options, "user_id="), _number(was.options, "group_id=")] }
+    return was.at
+}
+
 proc on_omg_os() {
     try { return str.trim(file_read(file_open("/proc/sys/kernel/ostype", "r"))) == "OMG-OS" } except e { return false }
 }
@@ -320,6 +353,13 @@ proc on_omg_os() {
 # Root's part. The disk is opened here, but not a byte of it is read. Without a directory (none)
 # it is one in /media.
 proc mount_at(o, path, dir) {
+    alloc was := o.write ? mounted(path) : none
+    if was != none {
+        if dir != none and dir != was.at { panic(lang.of("This disk is in use already.")) }
+        dir := change_over(o, path, was)
+        # In /media it gets its name again.
+        if on_omg_os() and str.starts_with(dir, MEDIA + "/") { dir := none }
+    }
     alloc named := dir == none
     if named {
         if not on_omg_os() { panic(USAGE) }
@@ -328,7 +368,6 @@ proc mount_at(o, path, dir) {
     }
     if dir[:1] != "/" { panic("the directory needs its whole path, from / on") }
     if not is_dir(dir) { panic(f"there is no directory {dir}") }
-    if o.write and place_of(path) != "" { panic(lang.of("This disk is in use already.")) }
     alloc size := disk.size_of(path)
     alloc fds := {"3": file_open(path, "rb")}
     alloc locked := false                           # a stick can have a switch for that
@@ -343,7 +382,8 @@ proc mount_at(o, path, dir) {
     alloc owner := o.owner ?? [0, 0]
     # OMG OS lets a volume go when everything is written. Linux waits for that when it knows that
     # there is a disk below, and then nobody else can mount that one.
-    alloc type := said.writes and not on_omg_os() and file_info(path, true).special == "block" ? "fuseblk.omg" : "fuse.omg"
+    # The name behind it says whether --write could do more.
+    alloc type := (said.writes and not on_omg_os() and file_info(path, true).special == "block" ? "fuseblk.omg" : "fuse.omg") + (said.plain ? "-ntfs" : "")
     alloc m := process_start(["/bin/mount", "-i", "-t", type, "-o",
         f"{said.writes ? "rw" : "ro"},nosuid,nodev,fd=0,rootmode=40000,user_id={owner[0]},group_id={owner[1]},default_permissions,allow_other{named ? ",label=" + name_of(said.label, path) : ""}", path, dir],
         {stdin: h, stdout: "null", stderr: "pipe"})
@@ -352,7 +392,8 @@ proc mount_at(o, path, dir) {
         # Which directory it was is only interesting for whoever has chosen it.
         panic(named and str.starts_with(why, "mount: ") ? why[7:] : f"{dir} cannot be used for that: {why}")
     }
-    if named { dir := place_of(path) }
+    # The kernel has given it a name that was free.
+    if named { dir := mounted(path).at }
     tcp_write(p.stdin, json.stringify({at: dir}) + "\n")
     # Until it has answered the kernel for the first time.
     if _line(p.stdout) != "ready" {
@@ -395,7 +436,7 @@ proc answer_for(path, size, owner, tell, to_write) {
         return none
     }
     alloc writes := to_write and fs.writes
-    emit json.stringify({**json.parse(about(fs)), writes: writes})
+    emit json.stringify({**json.parse(about(fs)), writes: writes, plain: ntfs.is_at(d)})
     alloc line := stdin_readline()                  # when it is mounted, and where
     if line == false or line == "" { return none }
     alloc dir := json.parse(line).at

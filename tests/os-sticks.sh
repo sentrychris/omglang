@@ -10,6 +10,11 @@
 # one is closed, although a program still uses it, and so are the others. What is on the
 # sticks after that is judged by cryptsetup, fsck.fat, mtools, fsck.exfat and sleuthkit.
 #
+# When the same machine starts again it has a stick and a disk of Windows that can be changed.
+# Ada allows that in the file manager, for each of them, writes something and ejects the stick.
+# She logs out, and what she wrote to the disk is on it. In the end the machine is switched off
+# right after something else was written. tests/foreign/ntfs_check.omg judges both.
+#
 # What is refused, and what happens when something goes wrong, is tested in sticks.sh. Needs
 # qemu-system-x86_64, or is skipped, unless OMG_OS_REQUIRE_QEMU=1, when that is a failure.
 
@@ -49,7 +54,7 @@ build_for_test tests/sticks/sticks_test.omg "$OSK_W/sticks_test" > /dev/null 2>&
 osk_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --add "$OSK_W/as=check/as" \
     --add tests/os-system/inside.sh=check/inside.sh --add tests/os-system/check.toml=etc/services/check.toml \
     --add tests/os-system/desktop.toml=etc/services/desktop.toml \
-    --add tests/sticks/inside.sh=check/sticks.sh --add tests/sticks/inside.toml=etc/services/sticks.toml "$OSK_W/os" 2>&1)
+    --add tests/sticks/inside.sh=check/sticks.sh --add tests/sticks/writing.sh=check/writing.sh --add tests/sticks/inside.toml=etc/services/sticks.toml "$OSK_W/os" 2>&1)
 assert_eq "the disk with the system is built" "0" "$?"
 [ -e "$OSK_W/os.img" ] || { echo "$osk_said" | tail -n 20; return 0; }
 "$OMG_NATIVE" --build tools/os/image.omg "$OSK_W/image" > /dev/null
@@ -69,14 +74,16 @@ mkfifo "$OSK_W/monitor"
 
 OSK_LOG="$OSK_W/os-sticks.log"
 : > "$OSK_LOG"
-"$OSK_QEMU" -M q35 -m 512M -smp 2 -display none -vga std -drive "format=raw,file=$OSK_W/os.img" -device qemu-xhci,id=usb \
-    -drive "if=none,id=one,format=raw,file=$OSK_W/locked.img" -device usb-storage,bus=usb.0,port=1,drive=one,removable=on \
-    -drive "if=none,id=two,format=raw,file=$OSK_W/empty.img" -device usb-storage,bus=usb.0,port=2,drive=two,removable=on \
-    -drive "if=none,id=three,format=raw,file=$OSK_W/windows.img" -device usb-storage,bus=usb.0,port=3,drive=three,removable=on \
-    -drive "if=none,id=four,format=raw,file=$OSK_W/inside.img" -device virtio-blk-pci,drive=four \
-    -serial "file:$OSK_LOG" -monitor stdio < "$OSK_W/monitor" > "$OSK_W/qemu.out" 2>&1 &
-OSK_PID=$!
-exec 9> "$OSK_W/monitor"
+
+# osk_stick <image> <port>, osk_disk <image>: what the machine has
+osk_stick() { OSK_HAS+=(-drive "if=none,id=stick$2,format=raw,file=$OSK_W/$1.img" -device "usb-storage,bus=usb.0,port=$2,drive=stick$2,removable=on"); }
+osk_disk() { OSK_HAS+=(-drive "if=none,id=disk,format=raw,file=$OSK_W/$1.img" -device virtio-blk-pci,drive=disk); }
+osk_start() {
+    "$OSK_QEMU" -M q35 -m 512M -smp 2 -display none -vga std -drive "format=raw,file=$OSK_W/os.img" -device qemu-xhci,id=usb "${OSK_HAS[@]}" \
+        -serial "file:$OSK_LOG" -monitor stdio < "$OSK_W/monitor" > "$OSK_W/qemu.out" 2>&1 &
+    OSK_PID=$!
+    exec 9> "$OSK_W/monitor"
+}
 
 osk_quit() {
     kill -0 "$OSK_PID" 2> /dev/null && echo quit 2> /dev/null >&9
@@ -175,6 +182,12 @@ osk_steps() {
     osk_keys shift-tab spc down down ret
     osk_check "sticks: closed, and 0 left" "she logs out, and all are closed all the same" || return
 }
+OSK_HAS=()
+osk_stick locked 1
+osk_stick empty 2
+osk_stick windows 3
+osk_disk inside
+osk_start
 osk_steps
 osk_quit
 
@@ -206,3 +219,69 @@ assert_eq "empty.img: nor is the map of clusters" "" "$(exfat_look_at_map "$OSK_
 exfat_take_out "$OSK_W/plain" "$OSK_W/files"
 assert_eq "empty.img: what Ada wrote is in there" "secret: a secret" \
     "$(tune.exfat -l "$OSK_W/plain" 2> /dev/null | sed -n 's/^label: //p'): $(cat "$OSK_W/files/ada.txt" 2>&1)"
+
+# --- and now they are changed -------------------------------------------------------------
+
+build_for_test tests/foreign/ntfs_test.omg "$OSK_W/ntfs" > /dev/null 2>&1
+cp "$OSK_W/windows.was" "$OSK_W/changed.img"
+cp "$OSK_W/windows.was" "$OSK_W/built-in.img"
+OSK_LOG="$OSK_W/os-sticks-again.log"
+: > "$OSK_LOG"
+OSK_HAS=()
+osk_stick changed 1
+osk_disk built-in
+osk_start
+
+# osk_judge <image> <name> <text>: nothing is wrong with it, and this file is there
+osk_judge() {
+    assert_eq "$1.img: nothing is wrong with it" "all is well" "$("$OSK_W/ntfs" check "$OSK_W/$1.img" 2>&1 | head -n 5)"
+    assert_eq "$1.img: what was written is in there" "$3" "$("$OSK_W/mount" --get "$OSK_W/$1.img" "$2" "$OSK_W/got" 2>&1; cat "$OSK_W/got")"
+}
+osk_again() {
+    osk_check login "the machine starts again, with a stick and a disk of Windows" || return
+    osk_keys e n g i n e ret
+    osk_check "writing: a stick to be read" "the stick can only be read at first" || return
+    osk_keys meta_l
+    osk_check "writing: the launcher" "Ada opens the launcher" || return
+    osk_keys f i l e s ret
+    osk_check "writing: files" "and the file manager" || return
+    osk_keys shift-tab shift-tab end up shift-f10
+    osk_check "writing: a menu" "a stick of Windows has another line in its menu" || return
+    osk_keys down ret
+    osk_check "writing: a question" "it asks first" || return
+    osk_keys ret
+    osk_check "writing: written, by Ada and nobody else" "then she can write to it" || return
+    osk_keys shift-tab shift-tab end up shift-f10
+    osk_check "writing: another menu" "there is nothing more to allow" || return
+    osk_keys down ret
+    osk_check "writing: ejected" "she ejects it" || return
+    cp "$OSK_W/changed.img" "$OSK_W/ejected.img"
+    osk_keys ret
+    sleep 1
+    osk_keys end ret
+    osk_check "writing: her password" "the disk of the computer needs her password" || return
+    osk_keys e n g i n e ret
+    osk_check "writing: a disk to be read" "and can only be read, too" || return
+    osk_keys shift-tab shift-tab end shift-f10
+    osk_check "writing: a menu for the disk" "it has the same line" || return
+    osk_keys down ret
+    osk_check "writing: a question about the disk" "and the same question" || return
+    osk_keys ret
+    osk_check "writing: her password again" "and it needs her password once more" || return
+    osk_keys e n g i n e ret
+    osk_check "writing: written to the disk, by Ada and nobody else" "then she can write to it, too" || return
+    osk_keys meta_l
+    sleep 1
+    osk_keys shift-tab spc down down ret
+    osk_check "writing: closed" "she logs out, and it is closed" || return
+    cp "$OSK_W/built-in.img" "$OSK_W/logged-out.img"
+    osk_check "writing: to the end" "something is written right before the machine is switched off" || return
+    for ((osk_i = 0; osk_i < 600; osk_i++)); do kill -0 "$OSK_PID" 2> /dev/null || break; sleep 0.1; done
+    if kill -0 "$OSK_PID" 2> /dev/null; then fail "it goes off" "$(tail -n 20 "$OSK_LOG" | tr -d '\r')"; else pass "it goes off"; fi
+}
+osk_again
+osk_quit
+"$OMG_NATIVE" --build tools/os/foreign/mount.omg "$OSK_W/mount" > /dev/null
+osk_judge ejected /ada.txt "from Ada"
+osk_judge logged-out "/a/from Ada.txt" "before she left"
+osk_judge built-in /last.txt "at the last moment"
