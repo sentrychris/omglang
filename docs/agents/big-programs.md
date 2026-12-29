@@ -45,6 +45,7 @@ General rules for all of them:
 | `tools/lib/charset_guess.omg` | which old character set a text without a mark is in, for the editor and the names in zip files. `charset_letters.omg` is made by `make_letters.omg` |
 | `tools/lib/xml.omg` | reads XML of any size, one step at a time, with namespaces, and writes it. No DTDs. Other programs have small readers of their own for what printers, scanners and drawings say |
 | `tools/lib/parts.omg` | documents of Word, Excel and LibreOffice as packages: their parts, what leads where, macros, passwords, title and author; and writing them |
+| `tools/lib/saving.omg` | writes a document that somebody works on: the old one is whole until the new one is on the disk, links stay links |
 | `tools/lib/kinds.omg` | what a file is by its bytes: words for people, and a mime type |
 | `tools/lib/own.omg` | how a program starts itself once more, for a second process that does the long or risky part |
 | `tools/lib/keep.omg` | names and values on the disk that survive a crash and that several running programs share; only the owner can read them |
@@ -426,7 +427,10 @@ file is for.
   `files/jobs.omg`; after a change there, run the tests with many more
   random jobs, also as somebody who is not root
   ([how](../../tests/files/README.md)).
-- Suites: `tests/run.sh edit term files settings`.
+- The spreadsheet (`sheets/`) is a window over [`tools/sheet/`](../../tools/sheet/README.md), which has the cells,
+  formulas and files. Cells change only through a `Work` of `book.omg`, or undo and the working out miss it. What a
+  reader of files skips has to be counted (`strange.add`), so that people are told before it is lost.
+- Suites: `tests/run.sh edit term files settings sheet`.
 
 ## Desktop: `tools/desktop/`
 

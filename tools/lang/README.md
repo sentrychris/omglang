@@ -116,6 +116,9 @@ alloc PAGES := [["look", "Look"], ["keys", "Keyboard"]]      # the second of eac
 # say: "Pages"
 ```
 
+A module whose own procs take texts for people names them in `THERE`, for its folder only: in `tools/sheet/`
+the first argument of `cannot("...")` is one.
+
 After a change, from the root of the repository:
 
 ```sh
