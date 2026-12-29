@@ -72,6 +72,7 @@ alloc MOST_PLACES := 16                 # places that we look at
 alloc QUIET := 4000                     # ms without sound, and it may rest
 alloc BEHIND := 40                      # ms: the first silence comes so much later than it is needed. More of the sound may only be late
 alloc RATE := 48                        # moments in a ms
+alloc JUMPS := 200                      # ms: whoever is so far behind was asleep, and does not catch up
 alloc LARGEST := 1000                   # bytes in a packet, which fit into one of the radio with whatever is around them
 alloc HEAD := 13                        # and those in front of the sound
 alloc MOST_FRAMES := 15
@@ -84,7 +85,7 @@ alloc CROWD := 6
 alloc JAM := 12                         # and here even that does not help
 alloc STEPS := [sbc.BEST, 41, 32, 24]
 alloc CALM := 15000                     # ms until it is tried with more bits again
-alloc HURRY := 400                      # and between two steps down
+alloc HURRY := 200                      # and between two steps down
 
 class Stream {
     proc init(channels, ours, more, on) {
@@ -95,7 +96,8 @@ class Stream {
         self.over := false
         self.signals := none
         self.sound := none              # the second channel
-        self.asked := false             # we have asked for the first one, or the second
+        self.again := false             # the first one has failed once
+        self.opens := false             # and we have asked for the second one
         self.last := 0                  # the number of our last question
         self.waits := none              # {number, what, then, watch}: only one at a time
         self.state := "none"            # then "chosen", "open", "runs"
@@ -114,12 +116,13 @@ class Stream {
         self.wait := to_bytes([])       # what is not a packet yet
         self.number := 0
         self.moment := 0
-        self.due := 0                   # when all that was sent will have been played
+        self.due := 0                   # when all that was sent will have been played, in moments: what is rounded adds up
         self.heard_at := 0              # when there was sound for the last time
         self.filler := none
         self.silent := false            # what it got last was silence of ours
         self.starts := false            # it was asked to start,
         self.not_before := 0            # and is not again until then
+        self.refused := false           # the log knows that already
         self.calm := 0                  # since when no packets had to wait,
         self.stepped := 0               # and when it got fewer bits
         self.lost := 0                  # packets that were never sent, since the last word about that
@@ -152,14 +155,13 @@ class Stream {
         return none
     }
     proc _connect() {
-        self.asked := true
         return self.channels.connect(PSM, self._signals(true))
     }
     # The first one that comes is for signals, and the next one for the sound.
     proc _came(ch) {
         if self.over { return none }
         if self.signals == none { return self._signals(false) }
-        return self.state == "open" and self.sound == none ? self._sounds() : none
+        return self.state == "open" and self.sound == none and not self.opens ? self._sounds() : none
     }
     proc _signals(ours) {
         alloc mine := [none]
@@ -173,19 +175,28 @@ class Stream {
             },
             heard: proc(b) { return mine[0] == self.signals ? self._heard(b) : none },
             closed: proc(why) {
-                if mine[0] == none and self.signals != none or mine[0] != none and mine[0] != self.signals { return none }
+                if self.over or mine[0] != self.signals { return none }
+                # Both may have asked for one at the same time, and it takes only its own, which is not open yet.
+                if mine[0] == none and not self.again {
+                    self.again := true
+                    return self._first_in(THEY_FIRST)
+                }
                 return self._failed(why)
             },
         }
     }
     proc _sounds() {
+        alloc mine := [none]
         return {
             open: proc(ch) {
+                if self.sound != none { return ch.close() }
+                mine[0] := ch
                 self.sound := ch
                 return self._ready()
             },
             heard: proc(b) { return none },
             closed: proc(why) {
+                if mine[0] != self.sound { return none }
                 self.sound := none
                 return self.state in ["open", "runs"] ? self._failed(why) : none
             },
@@ -206,8 +217,9 @@ class Stream {
         # Messages in several parts are for more than fits into one, and we never say so much, nor need to hear it.
         alloc [number, part, kind] := [b[0] >> 4, b[0] >> 2 & 3, b[0] & 3]
         if part != 0 { return kind == QUESTION and part == 1 and length(b) >= 3 ? self._answer(number, b[2] & 63, UNKNOWN, []) : none }
-        if length(b) < 2 { return none }
-        alloc what := b[1] & 63
+        # Some say only a byte when they do not know a question.
+        if length(b) < 2 and (kind != UNKNOWN or self.waits == none) { return none }
+        alloc what := length(b) < 2 ? self.waits.what : b[1] & 63
         if kind == QUESTION {
             try { return self._asked(number, what, b[2:]) } except e: IndexError { return self._answer(number, what, NO, [BAD_LENGTH]) }
         }
@@ -244,20 +256,23 @@ class Stream {
             }
             alloc a := yes ? abilities(b) : {codec: none, says_late: false}
             if a.codec == none or not _fits(a.codec) { return self._look_at(all, i + 1) }
-            return self._choose(all[i], a)
+            return self._choose(all, i, a)
         })
     }
-    proc _choose(place, a) {
+    proc _choose(all, i, a) {
         if self.state != "none" { return none }
+        alloc place := all[i]
         alloc range := _range(a.codec)
         alloc b := to_bytes([place << 2, US << 2]) + _chosen(range, a.says_late)
         return self._ask(CHOOSE, b, proc(yes, b) {
             if self.state != "none" { return none }
+            if not yes and i + 1 < length(all) { return self._look_at(all, i + 1) }
             if not yes { return self._failed(length(b) > 1 and b[1] == IN_USE ? "it plays for somebody else" : "this device cannot do that") }
             self._is_chosen(place, range)
             return self._ask(OPEN, to_bytes([place << 2]), proc(yes, b) {
                 if not yes { return self._failed("it has given up") }
                 self.state := "open"
+                self.opens := true
                 return self.channels.connect(PSM, self._sounds())
             })
         })
@@ -317,7 +332,8 @@ class Stream {
             case CLOSE, ABORT {
                 if self.state == "none" and what == CLOSE { return no(BAD_STATE) }
                 self._answer(number, what, YES, [])
-                return self._failed("it does not want to play any more")
+                # It did not like our answer, and leaves it to us.
+                return self.state == "none" ? none : self._failed("it does not want to play any more")
             }
             case LATE {
                 self._answer(number, what, YES, [])
@@ -344,14 +360,15 @@ class Stream {
     }
     proc _with_step(i) {
         self.step := i
+        alloc room := self.sound == none or self.sound.most > LARGEST ? LARGEST : self.sound.most
         alloc bits := STEPS[i]
         bits := bits > self.range[1] ? self.range[1] : bits
+        loop bits > sbc.LEAST and HEAD + sbc.size_of(bits) > room { bits -= 1 }
         bits := bits < self.range[0] ? self.range[0] : bits
         # What the filter remembers goes on, or it would click.
         alloc e := sbc.Encoder(bits)
         if self.encoder != none { e.past := self.encoder.past }
         self.encoder := e
-        alloc room := self.sound == none or self.sound.most > LARGEST ? LARGEST : self.sound.most
         alloc n := (room - HEAD) // e.size
         self.frames := n < 1 ? 1 : (n > MOST_FRAMES ? MOST_FRAMES : n)
         return none
@@ -362,9 +379,10 @@ class Stream {
         self.silent := false
         self._plays(true)
         self.wait := length(self.wait) == 0 ? b : self.wait + b
-        if self.state == "runs" { return self._send() }
+        alloc stops := self.waits != none and self.waits.what == SUSPEND
+        if self.state == "runs" and not stops { return self._send() }
         # Until it has started nothing is lost, but nobody sends more than a little.
-        alloc most := self.passes ? LITTLE : MOST_AHEAD
+        alloc most := self.passes and not stops ? LITTLE : MOST_AHEAD
         if length(self.wait) > most { self.wait := self.wait[length(self.wait) - most:] }
         return self._start()
     }
@@ -379,16 +397,18 @@ class Stream {
             if yes { return self._runs() }
             # It is in a call, or plays for somebody else. Whoever plays goes on without it.
             self.not_before := clock.now() + TRIES
-            self.on.note("it does not want to play now")
+            if not self.refused { self.on.note("it does not want to play now") }
+            self.refused := true
             return self._idle()
         })
     }
     proc _runs() {
         if self.filler != none { self.jobs.off(self.filler) }
         self.state := "runs"
-        self.due := clock.now()
-        self.heard_at := self.due
-        self.calm := self.due
+        self.refused := false
+        self.heard_at := clock.now()
+        self.calm := self.heard_at
+        self.due := self.heard_at * RATE
         self._passes(true)
         self._send()
         return self._fill()
@@ -414,6 +434,7 @@ class Stream {
     # It does not play although somebody wants that. Time passes all the same, until nobody does any more.
     proc _idle() {
         self._passes(true)
+        if self.filler != none { self.jobs.off(self.filler) }
         self.filler := self.jobs.at(QUIET, proc() {
             self.filler := none
             if self.over or self.state != "open" { return none }
@@ -458,7 +479,7 @@ class Stream {
             self.sound.send(out)
         }
         self.moment := self.moment + n * sbc.MOMENTS & 0xFFFFFFFF
-        self.due := (self.due > now ? self.due : now) + n * sbc.MOMENTS // RATE
+        self.due := (self.due < (now - JUMPS) * RATE ? now * RATE : self.due) + n * sbc.MOMENTS
         if waiting >= CROWD {
             if self.step + 1 < length(STEPS) and now - self.stepped >= HURRY {
                 self.stepped := now
@@ -487,6 +508,7 @@ class Stream {
                 # One that does not want to rest gets more silence.
                 if not yes {
                     self.heard_at := clock.now()
+                    self._send()
                     return self._fill()
                 }
                 alloc late := self.wait
@@ -498,14 +520,22 @@ class Stream {
                 return self._start()
             })
         }
-        loop self.due + (self.silent ? 0 : BEHIND) <= now {
+        # Not all that is missing at once: the sound may only be late, and then it comes behind the silence.
+        for i in 0..(self.silent ? 2 : 1) {
+            if self._left(now) > 0 { break }
             self.silent := true
             self._plays(false)
             self.wait := self.wait + bytes_repeat(0, self.frames * sbc.BYTES - length(self.wait) % (self.frames * sbc.BYTES))
             self._send()
         }
-        self.filler := self.jobs.at(self.due + (self.silent ? 0 : BEHIND) - now, proc() { return self._fill() })
+        alloc left := self._left(now)
+        self.filler := self.jobs.at(left > 0 ? left : self.frames * sbc.MOMENTS // RATE, proc() { return self._fill() })
         return none
+    }
+    # ms until it needs silence.
+    proc _left(now) {
+        alloc moments := self.due + (self.silent ? 0 : BEHIND * RATE) - now * RATE
+        return moments <= 0 ? 0 : (moments + RATE - 1) // RATE
     }
 }
 

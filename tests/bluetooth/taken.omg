@@ -6,6 +6,7 @@ import "std/bytes" as bytes
 import "../../tools/bluetooth/lib/apart.omg" as apart
 import "../../tools/bluetooth/lib/hci.omg" as hci
 import "../../tools/lib/halves.omg" as halves
+import "things.omg" as things
 
 alloc MINE := "C4:11:11:11:11:11"
 alloc OLD := "11:11:11:11:11:11"
@@ -13,10 +14,14 @@ alloc NEW := "C4:22:22:22:22:22"
 alloc OTHER := "C4:33:33:33:33:33"
 alloc KEY := bytes_repeat(0xAA, 16)
 
-alloc st := {kept: [], strange: "", paired: [], asked: [], out: [], heard: []}
+alloc st := {kept: [], strange: "", paired: [], whys: [], asked: [], out: [], heard: []}
 alloc on := {
     keep: proc(d) { return append(st.kept, d) }, note: proc(t) { return none }, changed: proc(id, s) { return none }, works: proc(a) { return none },
-    paired: proc(id, why, how) { return append(st.paired, id) }, ask: proc(id, how, n) { return append(st.asked, id) },
+    paired: proc(id, why, how) {
+        append(st.whys, why)
+        return append(st.paired, id)
+    },
+    ask: proc(id, how, n) { return append(st.asked, id) },
     strange: proc(why) {
         st.strange := why
         return none
@@ -30,7 +35,7 @@ proc classic(id, name, key) { return {id: id, kind: "classic", name: name, what:
 
 # The service with a keyboard of each kind, and what the other one has for their keys.
 proc fresh() {
-    for k in ["kept", "paired", "asked", "out", "heard"] { st[k] := [] }
+    for k in ["kept", "paired", "whys", "asked", "out", "heard"] { st[k] := [] }
     st.strange := ""
     alloc f := apart.Front({command: proc(b) { return append(st.out, b) }, send: proc(b) { return none }}, halves.Talk(), on)
     f.begin([le(MINE, "Mine", KEY), classic(OLD, "Old", KEY)], "omg", 0, false, false)
@@ -92,6 +97,16 @@ check("and no second one", length(st.kept) == 1)
 says(f, apart.PAIRED, [NEW, "", ""])
 check("then it is over", st.paired == [NEW] and f.wanted == none)
 
+for id in [NEW, OTHER] {
+    f := fresh()
+    f.pair(NEW)
+    f.stop_pairing()
+    keep(f, le(id, "Never wanted", bytes_repeat(1, 16)))
+    check("what was called off is over, also when the other one has not heard of that yet", st.kept == [] and told(f)[-1] == [apart.FORGET, [id]])
+    says(f, apart.PAIRED, [NEW, "", ""])
+    check("and nobody hears that it went well", st.whys == ["it was called off"])
+}
+
 f := fresh()
 f.pair(NEW)
 keep(f, le(MINE, "New", bytes_repeat(1, 16), {irk: bytes_repeat(9, 16)}))
@@ -136,3 +151,79 @@ check("and nothing that no headphones could be", true)
 f := fresh()
 for i in 0..200 { f.play(OLD, bytes_repeat(0, 1920)) }
 check("sound that nobody takes does not fill the memory", f.talk.size <= apart.PLAYED + 4096)
+
+# The other one begins with a hundred devices, each with as much about itself as it may say.
+f := apart.Front({command: proc(b) { return none }, send: proc(b) { return none }}, halves.Talk(), on)
+alloc many := [le(f"C4:44:44:44:44:{i // 10}{i % 10}", "Keyboard", KEY, {shape: value_to_bytes({description: bytes_repeat(5, 8000)})}) for i in 0..100]
+f.begin(many, "omg", 0, false, false)
+alloc w := apart.Worker(halves.Talk(), "")
+alloc size := f.talk.size
+for [kind, b] in halves.Talk().take(f.talk.all()) { w.take(kind, b) }
+check("a hundred devices that say much about themselves are no more than the two can tell each other", length(dict_keys(w.host.known)) == 100 and size < apart.HEARD)
+
+# A classic keyboard that calls has us prove that we have the key, and then it switches the encryption on. That is all that
+# "authentication" of the old kind does for the one who begins it, and with a short key and the old cipher somebody
+# without the key can get that far (BIAS and KNOB). The adapter here answers everything as if all was well, but it does
+# not say by itself that the keyboard has shown that it has the key.
+proc calls(shows, size) {
+    alloc [q, log] := [[], []]
+    alloc port := {
+        command: proc(b) {
+            alloc code := bytes.read_u16_le(b, 0)
+            append(log, code)
+            if code in [hci.ACCEPT, hci.AUTHENTICATE, hci.CONNECT, hci.DISCONNECT, hci.ENCRYPT] { return append(q, [hci.E_STATUS, to_bytes([0, 1]) + b[:2]]) }
+            alloc more := to_bytes([])
+            match code {
+                case hci.READ_FEATURES { more := bytes.from_hex("bffecffedbff7b87") }
+                case hci.READ_COMMANDS { more := bytes_repeat(255, 64) }
+                case hci.READ_ADDRESS { more := to_bytes([1, 2, 3, 4, 5, 6]) }
+                case hci.READ_ROOM { more := to_bytes([0xFD, 3, 64, 8, 0, 0, 0]) }
+                case hci.LE_READ_ROOM { more := to_bytes([251, 0, 6]) }
+                case hci.READ_KEY_SIZE { more := b[3:5] + to_bytes([size]) }
+                else { }
+            }
+            return append(q, [hci.E_DONE, to_bytes([1]) + b[:2] + to_bytes([0]) + more])
+        },
+        send: proc(b) { return none },
+    }
+    alloc typed := []
+    alloc f := apart.Front(port, halves.Talk(), {**on, found: proc(l) { return none }, broken: proc(why) { return none }, acted: proc(id, what) { return append(typed, what.keys) }})
+    alloc w := apart.Worker(halves.Talk(), "")
+    proc pass() {
+        loop true {
+            if f.talk.size > 0 { for [k, b] in w.talk.take(f.talk.all()) { w.take(k, b) } } elif w.talk.size > 0 { f.take(w.talk.all()) } elif q != [] {
+                alloc [code, b] := list_pop(q, 0)
+                f.event(to_bytes([code, length(b)]) + b)
+            } else { return none }
+        }
+    }
+    proc event(code, b) {
+        f.event(to_bytes([code, length(b)]) + b)
+        return pass()
+    }
+    proc signal(channel, b) {
+        alloc p := bytes.u16_le(length(b)) + bytes.u16_le(channel) + b
+        f.data(bytes.u16_le(5 | 2 << 12) + bytes.u16_le(length(p)) + p)
+        return pass()
+    }
+    f.begin([{**classic(OLD, "Old", KEY), shape: value_to_bytes({description: bytes.from_hex(things.KEYBOARD)})}], "omg", 0x10C, false, false)
+    pass()
+    alloc a := hci.address_bytes(OLD)
+    event(hci.E_CONNECTED, to_bytes([4, 0, 0]) + a + to_bytes([1, 0]))
+    event(hci.E_WANTS, a + to_bytes([0x40, 5, 0, 1]))
+    event(hci.E_CONNECTED, to_bytes([0, 5, 0]) + a + to_bytes([1, 0]))
+    event(hci.E_WANTS_KEY, a)
+    event(hci.E_ENCRYPTED, to_bytes([0, 5, 0, 1]))
+    alloc asked := hci.AUTHENTICATE in log
+    if shows { event(hci.E_AUTHENTICATED, to_bytes([0, 5, 0])) }
+    for [psm, theirs, ours] in [[0x11, 0x50, 0x40], [0x13, 0x51, 0x41]] {
+        signal(1, to_bytes([2, 1, 4, 0]) + bytes.u16_le(psm) + bytes.u16_le(theirs))
+        signal(1, to_bytes([4, 2, 4, 0]) + bytes.u16_le(ours) + bytes.u16_le(0))
+        signal(1, to_bytes([5, 3, 6, 0]) + bytes.u16_le(ours) + bytes.u16_le(0) + bytes.u16_le(0))
+    }
+    signal(0x41, to_bytes([0xA1, 1, 0, 0, 4, 0, 0, 0, 0, 0]))
+    return [asked, typed]
+}
+check("a keyboard that has called and shown that it has the key can type", calls(true, 16) == [true, [[[30, true]]]])
+check("one that has only had us show ours is asked, and cannot", calls(false, 16) == [true, []])
+check("nor can one with a key that anybody can guess", calls(true, 6) == [true, []])
