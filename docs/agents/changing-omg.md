@@ -92,7 +92,9 @@ lands in all four in one change, with a test that runs on all four.
 ### New syntax
 
 `src/compiler.omg` only (lexer, parser, code generator), lowered to
-existing opcodes where possible. Then the language server in OMG
+existing opcodes where possible. A node has the place of the token that an
+error in it would be about (`tok_place`, with a case in
+`tests/places/cases.omg`). Then the language server in OMG
 (`tools/lsp/tree.omg`, also `lexer.omg` or `analysis.omg`; the `lsp` suite
 compares it with the compiler), the editor grammar in
 `vscode/syntaxes/`, the docs ([language.md](language.md), the README,
@@ -177,7 +179,7 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `builtins` | process, file, stdin and socket builtins, interpreted and built |
 | `driver` | every `omg` mode, opcode tables agree |
 | `repl` | the REPL |
-| `syntax` | bad programs give a SyntaxError, exit 1, no output file; what is shown of the source |
+| `syntax` | bad programs give a SyntaxError, exit 1, no output file; what is shown of the source; line and column of each instruction |
 | `regression` | specific old bugs |
 | `cycles`, `memory` | the runtime of machine code: values that hold each other are freed, nothing is used after it was freed, nothing is left at the end |
 | `tools` | the programs in `tools/`, interpreted and built |
