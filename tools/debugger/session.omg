@@ -14,6 +14,11 @@
 # to when the proc ends there is one, on the stack, where no program can be
 # (TRAP). When the proc calls itself, those of the inner call are not meant:
 # then the breakpoints go away until that call has come back.
+#
+# A generator or a task (a coroutine) has a stack of its own, and it can be thrown away while a
+# proc in it stands still. The program reads that stack then, so there is never a TRAP on it, but
+# a breakpoint where the proc goes back to. The outermost proc of a coroutine goes back to nobody:
+# a step in it counts as well for who runs the coroutine (Step.further).
 
 import "engine.omg" as engine
 import "machine.omg" as machine
@@ -27,6 +32,13 @@ import "express.omg" as express
 alloc TRAP := 0x7FFFFFFFF010
 alloc INT3 := 0xCC
 alloc MOST_ARGUMENTS := 256               # that a call is thought to have
+
+# Where these are in a coroutine: Co in src/runtime/x64/coroutines.omg.
+alloc CO_SP := 0
+alloc CO_BACK := 48
+alloc CO_IS_TASK := 72
+alloc CO_TRY_BASE := 112
+alloc CO_TRY_TOP := 120
 
 alloc SIGINT := 2
 alloc SIGTRAP := 5
@@ -45,7 +57,15 @@ class Step {
         self.base := frame.base
         self.landing := 0                # where an error is caught that is on its way
         self.held := false               # is it, so that nothing may be on the stack?
-        self.inner := none               # a call of the same proc in it: [place of the way back, cfa]
+        self.inner := none               # a call of the same proc in it: its cfa
+        self.co := frame.co
+        # In a coroutine: where the proc goes back to and the base of who called it, 0 for the
+        # outermost one, and the same of the inner call.
+        self.back := 0
+        self.up := 0
+        self.inner_back := 0
+        self.inner_up := 0
+        self.further := none             # a step of who runs the coroutine, which counts as well
     }
 }
 
@@ -63,6 +83,8 @@ class Session extends engine.Engine {
         self.planted := {}               # address -> the byte that belongs there
         self.traps := []                 # [place on the stack, the address that belongs there, is it of the inner call?]
         self.step := none
+        self.trapped := none             # the step that they are of
+        self.kept_co := none
         self.pausing := false
         self.signal := 0                 # to hand on when it goes on
         self.children := {}              # pid -> {how: 1 fork, 2 vfork, planted, traps}, these as they were then
@@ -135,9 +157,24 @@ class Session extends engine.Engine {
     # --- going on ---
 
     proc go() { self.move(none) }
-    proc over(frame) { self.move(Step("over", frame)) }
-    proc into(frame) { self.move(Step("into", frame)) }
-    proc out(frame) { self.move(Step("out", frame)) }
+    proc over(frame) { self.move(self.new_step("over", frame)) }
+    proc into(frame) { self.move(self.new_step("into", frame)) }
+    proc out(frame) { self.move(self.new_step("out", frame)) }
+    proc new_step(kind: String, frame): Step {
+        alloc step := Step(kind, frame)
+        if frame.co == 0 { return step }
+        if not frame.last {
+            step.back := self.machine.word(self.pid, frame.base + 8)
+            step.up := self.machine.word(self.pid, frame.base)
+            return step
+        }
+        # What a generator hands out goes to the one behind it. A task that waits hands out
+        # nothing: then others run, and those are not meant.
+        alloc next := self.next_own(frame)
+        alloc into := kind == "into" and self.machine.word(self.pid, frame.co + CO_IS_TASK) == 0
+        if next != none { step.further := self.new_step(into ? "into" : "over", next) }
+        return step
+    }
     proc move(step) {
         self.step := step
         self.run()
@@ -188,11 +225,21 @@ class Session extends engine.Engine {
         for b in self.breaks { if b.on { for at in b.at { out[at + base] := true } } }
         alloc step := self.step
         if self.hook != 0 and (self.errors != "none" or step != none) { out[self.hook + base] := true }
-        if step == none { return out }
-        if step.landing != 0 { out[step.landing] := true }
-        if step.held or step.inner != none { return out }
-        if step.kind != "out" { for at in self.rows_for(step.routine) { out[at + base] := true } }
-        if step.kind == "into" { for at in self.entries() { out[at + base] := true } }
+        alloc into := false
+        loop step != none {
+            if step.landing != 0 { out[step.landing] := true }
+            if step.back != 0 { out[step.back] := true }
+            if step.inner_back != 0 { out[step.inner_back] := true }
+            if not step.held and step.inner == none {
+                if step.kind != "out" { for at in self.rows_for(step.routine) { out[at + base] := true } }
+                if step.kind == "into" { into := true }
+            }
+            step := step.further
+        }
+        if into {
+            for at in self.entries() { out[at + base] := true }
+            if self.has_coroutines() { for at in self.places_in_generators() { out[int(at) + base] := true } }
+        }
         return out
     }
 
@@ -217,6 +264,7 @@ class Session extends engine.Engine {
         self.signal := 0
         self.running := true
         self.kept_frames := none
+        self.kept_co := none
         self.registers := none
         self.error := ""
         # First, because the one instruction at a breakpoint can be the one with which a proc that ends with a
@@ -237,6 +285,8 @@ class Session extends engine.Engine {
     proc set_traps() {
         alloc step := self.step
         self.traps := []
+        loop step != none and step.co != 0 { step := step.further }
+        self.trapped := step
         if step == none or step.held { return none }
         if step.inner != none { self.trap(step.inner - 8, true) }
         self.trap(step.cfa - 8, false)
@@ -250,8 +300,8 @@ class Session extends engine.Engine {
     # The stack as it should be.
     proc lift_traps() {
         if length(self.traps) == 0 { return none }
-        alloc moved := self.lift_from(self.pid, self.registers[machine.RSP], self.traps)
-        alloc step := self.step
+        alloc moved := self.lift_from(self.pid, self.first_sp(), self.traps)
+        alloc step := self.trapped
         if moved != 0 and step != none {
             # The step is about the frame of the other proc now.
             if self.traps[0][2] { step.inner += moved } else {
@@ -260,6 +310,11 @@ class Session extends engine.Engine {
             }
         }
         self.traps := []
+    }
+    # How far down the program's own stack is in use.
+    proc first_sp(): Int {
+        alloc m := self.machine
+        return self.coroutine() == 0 ? self.registers[machine.RSP] : m.word(self.pid, m.word(self.pid, self.base + self.tables.symbols["rt_co_main"]) + CO_SP)
     }
     # A proc that ends with a call (`return f(x)`) leaves its frame to the other one. With
     # more or fewer arguments the way back is in another place then: so the traps are looked
@@ -378,6 +433,7 @@ class Session extends engine.Engine {
     proc has_stopped() {
         self.running := false
         self.kept_frames := none
+        self.kept_co := none
         self.machine.forget()
         self.registers := self.machine.registers(self.pid) ?? list_of_zeros(27)
         self.reading := values.Memory(self.machine, self.pid)
@@ -446,23 +502,48 @@ class Session extends engine.Engine {
             self.stopped("break", "")
             return self.break_event(hit, trouble)
         }
-        if step == none { return none }
         alloc base := self.registers[machine.RBP]
-        if step.landing == at {
-            step.landing := 0
-            step.held := false
-            # The step may have left where the error was caught in the meantime.
-        } elif step.kind == "into" and (self.is_entry(here) or base == step.base and here == self.first_of(step.routine)) {
-            return self.stopped("step", "")
-        }
-        if step.inner == none and step.kind != "out" and base == step.base and engine.list_has(self.rows_for(step.routine), here) {
-            return self.stopped("step", "")
-        }
-        if step.inner == none and base < step.base and step.kind != "out" {
-            # The proc has called itself: nothing until this call has come back.
-            step.inner := base + 16
+        alloc co := step == none ? 0 : self.coroutine()
+        loop step != none {
+            alloc here_too := step.co == co
+            if here_too and co != 0 {
+                if step.inner_back == at and step.inner_up == base {
+                    step.inner := none
+                    step.inner_back := 0
+                    return none
+                }
+                if step.back == at and step.up == base { return self.step_done(step) }
+            }
+            if step.landing == at {
+                step.landing := 0
+                step.held := false
+                # The step may have left where the error was caught in the meantime.
+            } elif step.kind == "into" and (base == step.base and here == self.first_of(step.routine) or self.goes_in(step, here, co)) {
+                return self.stopped("step", "")
+            }
+            if step.inner == none and step.kind != "out" and base == step.base and engine.list_has(self.rows_for(step.routine), here) {
+                return self.stopped("step", "")
+            }
+            if step.inner == none and here_too and base < step.base and step.kind != "out" {
+                # The proc has called itself: nothing until this call has come back.
+                step.inner := base + 16
+                if co != 0 {
+                    step.inner_back := self.machine.word(self.pid, base + 8)
+                    step.inner_up := self.machine.word(self.pid, base)
+                }
+            }
+            step := step.further
         }
         return none
+    }
+    # Is this the beginning of a proc, or where a generator goes on, that the step has led to?
+    proc goes_in(step, here: Int, co: Int): Bool {
+        if not self.is_entry(here) and (co == step.co or not has_key(self.places_in_generators(), here)) { return false }
+        loop co != step.co {
+            if co == 0 { return false }
+            co := self.runner_of(co)
+        }
+        return true
     }
 
     # A proc that a trap was set for has come back.
@@ -474,7 +555,7 @@ class Session extends engine.Engine {
         if found == none { return self.stopped("signal", "SIGSEGV") }
         self.registers[machine.RIP] := found[1]
         self.machine.set_registers(self.pid, self.registers)
-        alloc step := self.step
+        alloc step := self.trapped
         self.traps := [t for t in self.traps if t[0] != found[0]]
         self.lift_traps()
         if step == none { return self.again(0) }
@@ -482,13 +563,17 @@ class Session extends engine.Engine {
             step.inner := none
             return self.again(0)
         }
-        # The proc of the step is done.
+        alloc e := self.step_done(step)
+        return e == none ? self.again(0) : e
+    }
+    # Returns the event, or none when the step goes on elsewhere.
+    proc step_done(step: Step) {
         alloc regs := self.registers
         alloc result := [regs[machine.RAX], regs[machine.RDX] & 0xFFFFFFFF]
         alloc all := self.frames(40)
         if length(all) == 0 {
             self.step := none
-            return self.again(0)
+            return none
         }
         alloc next := all[0]
         if next.innermost and next.line > 0 and not self.is_maker(next.routine) and (self.is_own(next.file) or not self.is_own(step.routine.file)) {
@@ -499,13 +584,13 @@ class Session extends engine.Engine {
         # Whoever called it is not on show, such as sorting with a proc of the program: on to
         # the next statement of the one that is.
         for f in all {
-            if f.line > 0 and not self.is_maker(f.routine) and self.is_own(f.file) {
-                self.step := Step(step.kind == "into" ? "into" : "over", f)
-                return self.again(0)
+            if self.is_shown(f) {
+                self.step := self.new_step(step.kind == "into" ? "into" : "over", f)
+                return none
             }
         }
         self.step := none
-        return self.again(0)
+        return none
     }
 
     # --- errors ---
@@ -521,7 +606,7 @@ class Session extends engine.Engine {
         alloc top := r.word(self.base + t.symbols["rt_try_top"])
         alloc entry := r.word(self.base + t.symbols["rt_try_base"]) + 24 * (top - 1)
         if not again and self.errors != "none" {
-            if self.errors == "all" or not self.is_an_end(text) and (top == 0 or not self.will_be_caught(text, self.handlers(top, entry))) {
+            if self.errors == "all" or not (self.is_an_end(text) or self.will_be_caught(text, self.handlers(top, entry))) {
                 alloc e := self.stopped("error", text)
                 self.error := text
                 return e
@@ -535,21 +620,34 @@ class Session extends engine.Engine {
     proc step_meets_error() {
         alloc t := self.tables
         alloc r := self.reading
+        alloc co := self.coroutine()
+        alloc kind := self.step.kind == "into" ? "into" : "over"
         alloc step := self.step
+        loop step != none and step.co != co { step := step.further }
+        # What runs now is none of theirs, such as another task.
+        if step == none and co != 0 { return none }
         alloc top := r.word(self.base + t.symbols["rt_try_top"])
-        if top == 0 {
+        if top <= (co == 0 ? 0 : 1) {
+            # The coroutine ends with it, which rt_co_begin wants to know, and who runs it has the error
+            # then. Without a coroutine the program ends.
             self.step := none
+            if co == 0 { return none }
+            for f in self.frames(1000000) { if f.co != co and self.is_shown(f) { self.step := self.new_step(kind, f) return none } }
             return none
         }
+        if step == none { return none }
         alloc entry := r.word(self.base + t.symbols["rt_try_base"]) + 24 * (top - 1)
         alloc base := r.word(entry + 16)
         if base > step.base {
             # It is caught further out than where the step began.
             step := none
-            for f in self.frames(100000) { if f.base == base { step := Step(self.step.kind == "into" ? "into" : "over", f) } }
+            for f in self.frames(1000000) { if f.base == base { step := self.new_step(kind, f) } }
             self.step := step
-        } elif step.inner != none and base + 16 > step.inner { step.inner := none }
-        if step != none and base >= step.base {
+        } elif step.inner != none and base + 16 > step.inner {
+            step.inner := none
+            step.inner_back := 0
+        }
+        if step != none and step.co == 0 and base >= step.base {
             step.landing := r.word(entry)
             step.held := true
         }
@@ -558,12 +656,35 @@ class Session extends engine.Engine {
     # How many handlers each frame has waiting, by its base.
     proc handlers(top: Int, entry: Int): Dict {
         alloc active := {}
-        for i in 0..top {
-            alloc base := self.reading.word(entry - 24 * i + 16)
-            active[base] := (has_key(active, base) ? active[base] : 0) + 1
+        alloc r := self.reading
+        alloc co := self.coroutine()
+        loop true {
+            for i in 0..top {
+                alloc base := r.word(entry - 24 * i + 16)
+                active[base] := (has_key(active, base) ? active[base] : 0) + 1
+            }
+            # Then the error goes on in who runs this coroutine.
+            if co == 0 { return active }
+            alloc outer := r.word(co + CO_BACK)
+            top := r.word(outer + CO_TRY_TOP)
+            entry := r.word(outer + CO_TRY_BASE) + 24 * (top - 1)
+            co := self.runner_of(co)
         }
-        return active
     }
+
+    # --- coroutines ---
+
+    proc has_coroutines(): Bool { return has_key(self.tables.symbols, "rt_co_now") and self.machine.word(self.pid, self.base + self.tables.symbols["rt_co_now"]) != 0 }
+    # The one that runs, as an address (Co in the runtime), or 0 for the program itself.
+    proc coroutine(): Int {
+        if self.kept_co == none {
+            alloc now := has_key(self.tables.symbols, "rt_co_now") ? self.machine.word(self.pid, self.base + self.tables.symbols["rt_co_now"]) : 0
+            self.kept_co := self.but_for_main(now)
+        }
+        return self.kept_co
+    }
+    proc runner_of(co: Int): Int { return self.but_for_main(self.machine.word(self.pid, co + CO_BACK)) }
+    proc but_for_main(co: Int): Int { return co == 0 or co == self.machine.word(self.pid, self.base + self.tables.symbols["rt_co_main"]) ? 0 : co }
 
     # --- frames ---
 
@@ -582,31 +703,49 @@ class Session extends engine.Engine {
         alloc out := []
         alloc look := at
         alloc whole := false
+        alloc co := self.foreign ? 0 : self.coroutine()
         loop length(out) < most {
             alloc p := t.proc_at(look)
-            if p == none { whole := true break }
-            # The way is that at the instruction itself, not at the one before it, unless the
-            # call never comes back and was the last of its proc.
-            alloc way := t.way_at(at < p.to ? at : look)
-            alloc cfa := (way.register == tables.RBP_NO ? bp : sp) + way.distance
-            # RBP is still that of the caller at the beginning of a proc, and again at its end.
-            alloc f := engine.Frame(p, look, cfa - 16, cfa)
-            alloc place := look == at ? self.stands_at(at) : t.place_at(look)
-            if place != none {
-                f.file := place[0]
-                f.line := place[1]
+            alloc back := 0
+            alloc f := none
+            if p != none {
+                # The way is that at the instruction itself, not at the one before it, unless the
+                # call never comes back and was the last of its proc.
+                alloc way := t.way_at(at < p.to ? at : look)
+                alloc cfa := (way.register == tables.RBP_NO ? bp : sp) + way.distance
+                # RBP is still that of the caller at the beginning of a proc, and again at its end.
+                f := engine.Frame(p, look, cfa - 16, cfa)
+                f.co := co
+                alloc place := look == at ? self.stands_at(at) : t.place_at(look)
+                if place != none {
+                    f.file := place[0]
+                    f.line := place[1]
+                }
+                f.innermost := look == regs[machine.RIP] - self.base
+                if p.file >= 0 and (f.line > 0 or p.line > 0) {
+                    if f.line <= 0 { f.line := p.line }
+                    append(out, f)
+                }
+                if way.known {
+                    back := self.machine.word(self.pid, cfa - 8)
+                    for trap in self.traps { if trap[0] == cfa - 8 { back := trap[1] } }
+                    alloc caller := co == 0 ? none : t.proc_at(back - self.base - 1)
+                    f.last := caller != none and caller.name == "rt_co_begin"
+                    if way.frame_kept != 0 { bp := self.machine.word(self.pid, cfa - way.frame_kept) }
+                    sp := cfa
+                }
             }
-            f.innermost := look == regs[machine.RIP] - self.base
-            if p.file >= 0 and (f.line > 0 or p.line > 0) {
-                if f.line <= 0 { f.line := p.line }
-                append(out, f)
+            if back == 0 {
+                # The end of this stack. Who runs the coroutine stands still on another one, in rt_co_to.
+                if co == 0 { whole := true break }
+                alloc runner := self.machine.word(self.pid, co + CO_BACK)
+                alloc there := runner == 0 ? 0 : self.machine.word(self.pid, self.machine.word(self.pid, runner + CO_SP) + 8)
+                if there == 0 { whole := true break }
+                co := self.but_for_main(runner)
+                bp := self.machine.word(self.pid, there)
+                back := self.machine.word(self.pid, there + 8)
+                sp := there + 16
             }
-            if not way.known { whole := true break }
-            alloc back := self.machine.word(self.pid, cfa - 8)
-            for trap in self.traps { if trap[0] == cfa - 8 { back := trap[1] } }
-            if way.frame_kept != 0 { bp := self.machine.word(self.pid, cfa - way.frame_kept) }
-            sp := cfa
-            if back == 0 { whole := true break }
             at := back - self.base
             look := at - 1                       # a call can be the last there is of a proc
         }
