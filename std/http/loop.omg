@@ -6,6 +6,8 @@
 # Every socket is non-blocking, and the loop sleeps in tcp_poll until one of them can be read
 # or written, or a time is up. So a slow client holds up nobody else.
 
+import "std/net" as net
+import "std/tasks" as tasks
 import "answers.omg" as answers
 import "dates.omg" as dates
 import "packing.omg" as packing
@@ -22,6 +24,7 @@ alloc SENDING := 4        # a complete answer is on its way out
 alloc STREAM := 5         # an answer in pieces is open
 alloc LINGER := 6         # answered; reading and dropping what still arrives
 alloc CLOSED := 7
+alloc TAKEN := 8          # no HTTP any more: whoever answered the last request talks over it
 
 alloc READ_SMALL := 16_384     # bytes asked of the socket while reading a head
 alloc READ_LARGE := 65_536     # ... and while reading a body
@@ -30,6 +33,7 @@ alloc QUICK_TURN := 1_048_576  # and after so many bytes it is somebody else's t
 alloc SLOW_TURN := 65_536      # or after so many that had to be packed or sealed. Either takes about a millisecond
 alloc LINGER_MS := 500
 alloc LINGER_BYTES := 1_048_576
+alloc MOST_WAITING := 262_144  # who writes an answer in pieces waits when so many bytes are still to go
 alloc FIRST_MS := 500          # for a first request, once the server is about to stop
 
 alloc OPTIONS := {
@@ -137,7 +141,26 @@ class Connection {
         self.tls_begun := self.tls_ready      # has the client said anything to it?
         self.wire := to_bytes([])
         self.wire_at := 0
+        self.is_ready := false          # is it in the loop's list `ready`?
+        # With tasks:
+        self.task := none               # the one that is at work for the request, and ends with it
+        self.own := false               # the one that writes an answer waits for the socket itself
+        self.line := none               # what the connection became when somebody took it
     }
+}
+
+# What the `work` of an answer in pieces writes to.
+class Pieces {
+    proc init(loop_, c: Connection) {
+        self._loop := loop_
+        self._c := c
+        self._req := c.req
+    }
+
+    # Sends a piece, a text or bytes. It waits while the visitor has not taken what came before, so
+    # an answer without an end needs no more memory than a short one. When the visitor has gone, it is a
+    # NetError.Closed.
+    proc write(data: String | List) { return self._loop.write_piece(self._c, self._req, data) }
 }
 
 class Loop {
@@ -173,6 +196,11 @@ class Loop {
         self.accepted := 0
         self.refused := 0
         self.tell_after := 0
+        # With tasks, that is while serve() runs:
+        self.group := none              # what the tasks of the handlers belong to
+        self.begun := false             # has one been started that did not have its turn yet?
+        self.bell := none               # two sockets: what is written to one wakes the loop at the other
+        self.asleep := false            # does the loop wait for sockets?
     }
 
     # Bring self.now and the two date strings up to date.
@@ -228,7 +256,11 @@ class Loop {
         c.want_write := false
         c.deadline := 0
         self._let_go(c)
-        try { tcp_close(c.h) } except _ { }
+        # Whoever works for it need not go on.
+        alloc task := c.task
+        c.task := none
+        if task != none { task.cancel() }
+        if c.line != none { c.line.close() } else { try { tcp_close(c.h) } except _ { } }
         dict_delete(self.conns, c.h)
         self.nconns -= 1
         if c.whose != "" {
@@ -289,6 +321,9 @@ class Loop {
         }
     }
 
+    # The body is whole, which chunks have to say.
+    proc _queue_end(c: Connection) { if c.chunked { self._queue(c, "0\r\n\r\n", 5) } }
+
     # The next piece of an answer that is not in memory as it goes out. false: all was there.
     proc _refill(c: Connection): Bool {
         if c.left == 0 { return false }
@@ -309,7 +344,7 @@ class Loop {
         }
         self._queue_body(c, piece, length(piece))
         if c.left == 0 {
-            if c.chunked { self._queue(c, "0\r\n\r\n", 5) }
+            self._queue_end(c)
             self._let_go(c)
         }
         return true
@@ -399,16 +434,25 @@ class Loop {
 
     # The whole answer has gone out.
     proc _done(c: Connection) {
-        if self.o.log != false {
-            alloc req := c.req
-            alloc host := c.peer
-            alloc colon := length(host) - 1
-            loop colon > 0 and host[colon] != ":" { colon -= 1 }
-            if colon > 0 { host := host[:colon] }
-            alloc took := c.started == 0 ? 0 : self.now - c.started
-            alloc target := str_find(req.target, "\"") < 0 ? req.target : list_join(text.split(req.target, "\""), "\\x22")
-            self.log(f"{host} - - [{self.date_log}] \"{req.method} {target} HTTP/{req.version}\" {c.status} {c.body_bytes} {took}ms")
-        }
+        alloc line := self._log_line(c)
+        self._next(c)
+        # Last: a proc of the program that writes the log can wait, and others go on meanwhile.
+        if line != "" { self.log(line) }
+    }
+
+    proc _log_line(c: Connection): String {
+        if self.o.log == false { return "" }
+        alloc req := c.req
+        alloc host := c.peer
+        alloc colon := length(host) - 1
+        loop colon > 0 and host[colon] != ":" { colon -= 1 }
+        if colon > 0 { host := host[:colon] }
+        alloc took := c.started == 0 ? 0 : self.now - c.started
+        alloc target := str_find(req.target, "\"") < 0 ? req.target : list_join(text.split(req.target, "\""), "\\x22")
+        return f"{host} - - [{self.date_log}] \"{req.method} {target} HTTP/{req.version}\" {c.status} {c.body_bytes} {took}ms"
+    }
+
+    proc _next(c: Connection) {
         self.requests += 1
         c.served += 1
         # Who has said good-bye may have sent more requests before.
@@ -442,10 +486,28 @@ class Loop {
         c.deadline := self.now + self.o.idle_timeout_ms
         # The next request is here already (pipelining). No poll will announce it, so ask the
         # loop to come back.
-        if length(c.inbuf) > 0 { append(self.ready, c.h) }
+        if length(c.inbuf) > 0 {
+            c.is_ready := true
+            append(self.ready, c.h)
+        }
     }
 
     # --- answers -----------------------------------------------------------------------------
+
+    # The first line of an answer and its headers, each `[name, value]`, as they go out.
+    proc _head(c: Connection, status: Int, fields: [List], chunked: Bool, close: Bool): String {
+        alloc server := self.o.server_name == "" ? "" : f"Server: {self.o.server_name}\r\n"
+        alloc lines := [f"HTTP/1.1 {status} {answers.reason(status)}\r\n{server}Date: {self.date_http}\r\n"]
+        for field in fields { append(lines, answers.header_lines(field[0], field[1])) }
+        if chunked { append(lines, "Transfer-Encoding: chunked\r\n") }
+        if close {
+            append(lines, "Connection: close\r\n")
+        } elif c.req.version == "1.0" {
+            append(lines, "Connection: keep-alive\r\n")
+        }
+        append(lines, "\r\n")
+        return list_join(lines, "")
+    }
 
     # Writes the answer `res` to the request the connection is on. May raise (a file that
     # cannot be opened, a body of a wrong kind) before anything has been queued.
@@ -469,7 +531,7 @@ class Loop {
         alloc vary := ""
         alloc ranges := false
         alloc plain := not has_key(res, "compress") or res.compress != false
-        alloc lines := []
+        alloc fields := []
         if has_key(res, "headers") {
             for name, value in res.headers {
                 alloc key := text.lower(name)
@@ -488,13 +550,13 @@ class Loop {
                 } elif key == "accept-ranges" {
                     ranges := true
                 } else {
-                    append(lines, answers.header_lines(name, value))
+                    append(fields, [name, value])
                 }
             }
         }
         if kind == none and not bodyless and (size > 0 or is_stream) {
             kind := textual ? "text/plain; charset=utf-8" : "application/octet-stream"
-            append(lines, f"Content-Type: {kind}\r\n")
+            append(fields, ["Content-Type", kind])
         }
 
         # Smaller, if that is wanted and does something.
@@ -508,10 +570,10 @@ class Loop {
         # HTTP/1.0 has no chunks, and nobody knows how long this gets.
         if in_pieces and packed != "" and req.version == "1.0" { packed := "" }
         if packed != "" and etag != none and etag[:2] != "W/" { etag := "W/" + etag }
-        if etag != none { append(lines, answers.header_lines("ETag", etag)) }
-        if vary != "" { append(lines, answers.header_lines("Vary", vary)) }
-        if ranges and packed == "" { append(lines, "Accept-Ranges: bytes\r\n") }
-        if packed != "" and not bodyless { append(lines, f"Content-Encoding: {packed}\r\n") }
+        if etag != none { append(fields, ["ETag", etag]) }
+        if vary != "" { append(fields, ["Vary", vary]) }
+        if ranges and packed == "" { append(fields, ["Accept-Ranges", "bytes"]) }
+        if packed != "" and not bodyless { append(fields, ["Content-Encoding", packed]) }
 
         alloc chunked := false
         if is_stream or in_pieces and packed != "" {
@@ -520,7 +582,6 @@ class Loop {
                 close := true
             } elif not bodyless {
                 chunked := true
-                append(lines, "Transfer-Encoding: chunked\r\n")
             }
         } elif not bodyless {
             if packed != "" {
@@ -528,15 +589,9 @@ class Loop {
                 size := length(body)
                 textual := false
             }
-            append(lines, f"Content-Length: {size}\r\n")
+            append(fields, ["Content-Length", size])
         }
-        if close {
-            append(lines, "Connection: close\r\n")
-        } elif req.version == "1.0" {
-            append(lines, "Connection: keep-alive\r\n")
-        }
-        alloc server := self.o.server_name == "" ? "" : f"Server: {self.o.server_name}\r\n"
-        alloc head := f"HTTP/1.1 {status} {answers.reason(status)}\r\n{server}Date: {self.date_http}\r\n{list_join(lines, "")}\r\n"
+        alloc head := self._head(c, status, fields, chunked, close)
 
         # Everything that can fail has to happen before the state changes.
         alloc file := none
@@ -611,12 +666,15 @@ class Loop {
 
     # Answer the request the connection is on with `res`, whatever it takes.
     proc _respond(c: Connection, res) {
+        alloc [state, serial] := [c.state, c.serial]
         for hook in self.after {
             try {
                 alloc changed := hook(c.req, res)
                 if _is_answer(changed) { res := changed }
             } except e { self.trouble(f"an after hook failed: {e}", traceback()) }
         }
+        # A hook can wait, and by then the time may have been up, or the visitor gone.
+        if c.state != state or c.serial != serial { return none }
         if not _is_answer(res) {
             self.trouble(f"the handler for {c.req.method} {c.req.path} returned no response")
             res := answers.error_page(500)
@@ -645,12 +703,29 @@ class Loop {
         return false
     }
 
-    # Run the handler for the request that has just been read in full.
+    # The request has been read in full: run its handler, in a task of its own if there are tasks.
     proc _dispatch(c: Connection) {
         alloc req := c.req
         c.state := WAITING
         c.deadline := self.now + self.o.handler_timeout_ms
         c.want_read := not c.eof and length(c.inbuf) < self.o.max_header_bytes
+        if self.group == none { return self._work(c, req) }
+        self.begun := true
+        c.task := self.group.start(proc() {
+            try { self._work(c, req) } except e: CancelledError {
+                # Usually it was us, because the visitor has gone or the time is up. If the handler has made
+                # this error itself, the visitor still waits.
+                if c.task != none and c.serial == req.serial {
+                    self.trouble(f"{req.method} {req.path} failed: {e}", traceback())
+                    self.close(c)
+                }
+            }
+            self._ring()
+        })
+    }
+
+    # Run the handler, and answer with what it returns.
+    proc _work(c: Connection, req: Dict) {
         alloc res := none
         try { res := self._answer(req) } except e {
             alloc theirs := text.starts_with(e, "BadRequest:") or text.starts_with(e, "BadRequest.")
@@ -673,8 +748,65 @@ class Loop {
         self.clock()
         # The handler may have answered already through respond(), or the connection may be gone.
         if c.state != WAITING or c.serial != req.serial { return none }
+        if type_of(res) == 6 and has_key(res, "take") { return self._give_away(c, req, res) }
+        alloc task := c.task
+        c.task := none
         if type_of(res) == 6 and has_key(res, "pending") { return none }
         self._respond(c, res)
+        if type_of(res) != 6 or not has_key(res, "work") or c.state != STREAM or c.serial != req.serial { return none }
+        # The rest of the answer is written now, piece by piece.
+        c.task := task
+        alloc work := res.work
+        try { work(Pieces(self, c)) } except e {
+            if c.state == CLOSED or c.serial != req.serial { return none }
+            self.trouble(f"{req.method} {req.path} failed in the middle of its answer: {e}", traceback())
+            # Without an end the client sees that something is missing.
+            c.task := none
+            return self.close(c)
+        }
+        if c.serial != req.serial { return none }
+        c.task := none
+        self.finish(req)
+    }
+
+    # The connection is no longer one of HTTP: who has answered talks over it, for as long as that takes.
+    proc _give_away(c: Connection, req: Dict, res: Dict) {
+        if self.group == none {
+            self.trouble(f"{req.method} {req.path}: a WebSocket would hold up everybody else here: run the server with listen()")
+            return self._respond(c, answers.error_page(500))
+        }
+        alloc early := c.inbuf
+        alloc wire := c.wire_at < length(c.wire) ? c.wire[c.wire_at:] : none
+        c.state := TAKEN
+        c.status := 101
+        c.inbuf := to_bytes([])
+        c.wire := to_bytes([])
+        c.wire_at := 0
+        c.want_read := false
+        c.want_write := false
+        c.deadline := 0
+        c.line := net.Connection(c.h, c.peer, 0, {})
+        self.requests += 1
+        alloc line := self._log_line(c)
+        if line != "" { self.log(line) }
+        try {
+            alloc top := c.line
+            if wire != none { top.write(wire) }
+            if c.tls != none {
+                top := self.o.tls.over(c.line, c.tls)
+                c.tls := none                  # the good-bye is up to that one now
+            }
+            top.write(res.reply)
+            alloc take := res.take
+            take(top, early, tasks.shielded)
+        } except e: NetError {
+            # The visitor has gone, which is no trouble of ours.
+        } except e {
+            self.trouble(f"{req.method} {req.path} failed: {e}", traceback())
+        } finally {
+            c.task := none
+            self.close(c)
+        }
     }
 
     proc _answer(req: Dict) {
@@ -845,7 +977,7 @@ class Loop {
             # listening, so the answer goes on and the connection closes after it.
             c.eof := true
             c.want_read := false
-            if c.state <= CHUNKED or c.state == LINGER { self.close(c) }
+            if c.state <= CHUNKED and not c.is_ready or c.state == LINGER { self.close(c) }
             return none
         }
         if c.state == LINGER {
@@ -859,7 +991,7 @@ class Loop {
             if length(data) == 0 {
                 if c.eof {
                     c.want_read := false
-                    if c.state <= CHUNKED { self.close(c) }
+                    if c.state <= CHUNKED and not c.is_ready { self.close(c) }
                 }
                 return none
             }
@@ -885,6 +1017,9 @@ class Loop {
         } elif c.state == WAITING {
             self.trouble(f"{c.req.method} {c.req.path} was never answered")
             c.close_after := true
+            alloc task := c.task
+            c.task := none
+            if task != none { task.cancel() }
             self._respond(c, answers.error_page(503, "the server took too long to answer"))
         } else {
             self.close(c)
@@ -997,7 +1132,12 @@ class Loop {
         self.draining := true
         self.last_look := true
         self.drain_deadline := self.now + within_ms
-        for _, c in self.conns { c.close_after := true }
+        for _, c in self.conns {
+            c.close_after := true
+            # A WebSocket has no end of its own that one could wait for. It says good-bye.
+            if c.state == TAKEN and c.task != none { c.task.cancel() }
+        }
+        self._ring()
         return true
     }
 
@@ -1026,7 +1166,36 @@ class Loop {
         for c in self._all() { self.close(c) }
         self.running := false
         self.draining := false
+        self._ring()
         return true
+    }
+
+    # Serves until the server stops, with a task for each request. So a handler can wait, for a
+    # database or another server, and the others go on.
+    proc serve() {
+        self.bell := tcp_pair()
+        for h in self.bell { tcp_nonblocking(h, true) }
+        try {
+            tasks.group(proc(g) {
+                self.group := g
+                try { loop self.turn(1000) { } } finally {
+                    self.group := none
+                    self.halt()
+                }
+                g.cancel()
+            })
+        } finally {
+            for h in self.bell { try { tcp_close(h) } except _ { } }
+            self.bell := none
+        }
+    }
+
+    # Something has changed while the loop waits for sockets, so it has to look again.
+    proc _ring() {
+        if not self.asleep { return none }
+        self.asleep := false                   # once is enough
+        try { tcp_write(self.bell[1], to_bytes([1])) } except _ { }
+        return none
     }
 
     proc _run_timers() {
@@ -1035,7 +1204,18 @@ class Loop {
             alloc t := self.timers[id]
             alloc work := t[1]
             if t[2] > 0 { t[0] := self.now + t[2] } else { dict_delete(self.timers, id) }
-            try { work() } except e { self.trouble(f"a timer failed: {e}", traceback()) }
+            if self.group == none {
+                try { work() } except e { self.trouble(f"a timer failed: {e}", traceback()) }
+                continue
+            }
+            # It can wait as well. What comes again leaves out a time at which it is still at work.
+            if t[3] { continue }
+            t[3] := true
+            self.begun := true
+            self.group.start(proc() {
+                try { work() } except e { self.trouble(f"a timer failed: {e}", traceback()) } finally { t[3] := false }
+                self._ring()
+            })
         }
     }
 
@@ -1063,6 +1243,14 @@ class Loop {
             return false
         }
 
+        # Those that have begun go until they wait or have ended, which most have after this.
+        if self.begun {
+            self.begun := false
+            tasks.pause()
+            if not self.running { return false }
+            now := self.clock()
+        }
+
         # Who are we waiting for, and how long at most?
         alloc reads := []
         alloc writes := []
@@ -1070,7 +1258,7 @@ class Loop {
         alloc idle := false
         for _, c in self.conns {
             if c.want_read { append(reads, c.h) }
-            if c.want_write { append(writes, c.h) }
+            if c.want_write and not c.own { append(writes, c.h) }
             if c.started == 0 { idle := true }
             alloc d := c.deadline
             if d > 0 and d < wake { wake := d }
@@ -1087,13 +1275,20 @@ class Loop {
         alloc wait := wake - now
         if wait < 0 or length(self.ready) > 0 or self.last_look { wait := 0 }
 
+        if self.group != none {
+            append(reads, self.bell[0])
+            self.asleep := wait != 0
+        }
         alloc got := tcp_poll(reads, writes, wait)
+        self.asleep := false
         now := self.clock()
 
         alloc knocks := false
         for h in got[0] {
             if h == self.listener {
                 knocks := true
+            } elif self.bell != none and h == self.bell[0] {
+                tcp_read(h, 64)
             } else {
                 alloc c := self._at(h)
                 if c != none { self._readable(c) }
@@ -1108,7 +1303,9 @@ class Loop {
             self.ready := []
             for h in again {
                 alloc c := self._at(h)
-                if c != none and c.state <= CHUNKED {
+                if c == none { continue }
+                c.is_ready := false
+                if c.state <= CHUNKED {
                     self._process(c)
                     if c.eof and c.state <= CHUNKED { self.close(c) }
                 }
@@ -1130,8 +1327,33 @@ class Loop {
         alloc c := self.of(req)
         if c == none or c.state != WAITING { return false }
         self.clock()
+        # Whoever is still at work for it can end in peace.
+        c.task := none
         self._respond(c, res)
+        self._ring()
         return true
+    }
+
+    # One more piece from the `work` of an answer, see Pieces.
+    proc write_piece(c: Connection, req: Dict, data) {
+        # (what goes wrong here is told to the task as an error, and not by ending it)
+        alloc task := c.task
+        c.task := none
+        alloc fine := self.send(req, data)
+        if fine { c.task := task }
+        loop fine and self.backlog(req) > MOST_WAITING {
+            c.own := true
+            try { tcp_poll([], [c.h], 1000) } finally { c.own := false }
+            fine := self.of(req) != none and c.state == STREAM
+            if not fine { break }
+            self.clock()
+            c.task := none
+            if c.deadline > 0 and c.deadline <= self.now { self.close(c) } else { self._pump(c) }
+            fine := c.state == STREAM
+            if fine { c.task := task }
+        }
+        if not fine { raise("NetError.Closed", f"{c.peer} has gone before the end of the answer") }
+        return none
     }
 
     proc send(req: Dict, data): Bool {
@@ -1141,6 +1363,7 @@ class Loop {
         if c.packer != none { data := c.packer.add(data) + c.packer.flush() }
         self._queue_body(c, data, type_of(data) == 4 ? text.byte_length(data) : length(data))
         self._pump(c)
+        if c.want_write { self._ring() }
         return c.state == STREAM
     }
 
@@ -1152,10 +1375,11 @@ class Loop {
             c.packer := none
             self._queue_body(c, last, length(last))
         }
-        if c.chunked { self._queue(c, "0\r\n\r\n", 5) }
+        self._queue_end(c)
         c.state := SENDING
         self.clock()
         self._pump(c)
+        self._ring()
         return true
     }
 
@@ -1170,7 +1394,8 @@ class Loop {
     proc add_timer(ms: Int, work: Proc, repeat: Bool): Int {
         alloc id := self.next_timer
         self.next_timer += 1
-        self.timers[f"{id}"] := [clock_ms() + ms, work, repeat ? (ms < 1 ? 1 : ms) : 0]
+        self.timers[f"{id}"] := [clock_ms() + ms, work, repeat ? (ms < 1 ? 1 : ms) : 0, false]
+        self._ring()
         return id
     }
 
