@@ -423,9 +423,11 @@ Bool against an Int and raises TypeError.
   `alloc i := i` makes a copy of it.
 - Procs can be passed around as values (`alloc f := add`,
   `[add, sub]`, `{run: run}`). A string that names a proc is not one:
-  `alloc g := "add"  g(1, 2)` is a TypeError. Builtins cannot be used as
-  values (`alloc f := length` raises UndefinedIdentError); wrap one in
-  a proc.
+  `alloc g := "add"  g(1, 2)` is a TypeError.
+- The name of a builtin, and `panic` and `raise`, is a value too where it
+  means nothing else: `list.map(words, length)`. It is a proc that takes
+  what the builtin takes, and the same one everywhere (`length == length`
+  is `true`).
 - Anonymous inline procs work in any expression position:
   `alloc double := proc(x) { return x * 2 }`, or passed directly as a
   callback. They capture enclosing locals by reference under the same
