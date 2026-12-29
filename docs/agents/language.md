@@ -809,7 +809,7 @@ is `packages/shapes/shapes.omg`, and `"packages/shapes/round"` is
 every module, with its parameters, their types and one sentence. Each module has
 [a page](../std/README.md) with examples that the tests run. In short:
 
-- `str`, `list`, `dict`, `set`, `heap`, `math`, `decimal` (exact, for money), `random`, `regex`, `bytes`
+- `str`, `list`, `dict`, `set`, `heap`, `math`, `decimal` (exact, for money), `random`, `uuid`, `regex`, `bytes`
 - `files`, `path`, `cli`, `term` (colours, tables and questions), `process`, `test`
 - `errors` (the kind and the words of an error that a program holds)
 - `time` (dates and zones; a moment is an Int, the milliseconds of `time_ms()`)
