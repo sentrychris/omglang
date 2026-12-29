@@ -72,7 +72,7 @@ with Secure Boot off. What its owner said in the window "First try", and what th
 | Clock | 360 days slow after the start, right once the network was there |
 | Sound | Left and right heard, codec 10EC0897 |
 | Battery, cable | Read, and followed for 18 minutes. It lost 6% in 8 minutes in which nothing much ran. What was written against that ([K48](kernel.md#how-deeply-the-processor-sleeps-k48)) has not run there yet |
-| USB | The stick. The camera (322E:2103, USB 2.0, one of those that need no driver of their own) was seen before there was [a driver](../../tools/camera/README.md) for such cameras, which has not been tried there yet. Bluetooth is seen and has no driver |
+| USB | The stick. The camera (322E:2103, USB 2.0, one of those that need no driver of their own) was seen before there was [a driver](../../tools/camera/README.md) for such cameras, which has not been tried there yet. The same goes for Bluetooth (8087:0AAA, 12 Mbit/s), see [below](#bluetooth) |
 | Disk | An NVMe disk (Intel SSDPEKNU512GZ) and its partitions are read. From the stick of the first tries nothing is written to it. It is what the system was installed on, see below |
 | Switching off | Works. Sleep and the lid were not tried |
 
@@ -112,7 +112,25 @@ weeks, after an update, or when the battery runs empty while it writes.
 - Sound, microphones and webcams on EHCI, OHCI and UHCI: tried in QEMU with imitated devices, and
   behind a translating hub only with the imitation above. If sound has gaps there, begin with the
   times in `ei_hub_has_time` and the eighths in `ei_split_mask`.
-- No driver at all: Bluetooth, volumes of a RAID, sound over HDMI.
+- No driver at all: volumes of a RAID, sound over HDMI.
+
+## Bluetooth
+
+Keyboards and mice ([guide](../../tools/bluetooth/README.md), [ADR 68](../adr/0068-bluetooth-in-two-programs.md)), written on
+29 December 2026. **No real adapter and no real device was ever near it.** The other side was Google's Bumble,
+and what we imitate ourselves ([how](../../tests/bluetooth/README.md)). What a real one may show first:
+
+- Intel's chip in the first laptop has to take 675 kB of a program before it does anything. That was
+  written after FreeBSD's driver and tried with a chip that compares each byte. If it fails, the log of the
+  service says after which step (`admin service log bluetooth`), and `omg-bluetooth` in one line why.
+- Adapters differ in which orders they know. What one does not know is done
+  without, and the log says so once (`the adapter does not do 0c56 (1)`: the number of the order, and that of the error).
+- An adapter shares its antenna with Wi-Fi. Nobody has looked at how the two get along.
+- Classic keyboards that want to call the computer: which side proves first who it is differs, and adapters
+  give errors when both begin (`CLASHES`).
+
+Next: headphones (A2DP). The way into the sound server and the coding of the sound are missing. After that perhaps the
+battery of a mouse in the bar, and the file for adapters of Realtek, which many sticks have.
 
 ## Rules that are easy to break
 
