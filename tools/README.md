@@ -44,7 +44,7 @@ tools/
 ├── cron/        things that are done at set times: the service behind `crontab` and `at`
 ├── init/        the first program of OMG OS, which starts the others, and the `service` command
 ├── power/       omg-power: battery, cable, lid, power button and sleep on OMG OS
-├── lib/         modules the tools import: lib.omg (helpers), http.omg (the HTTP server library), inflate.omg and deflate.omg (gzip and zlib), keep.omg (names and values on disk that several running programs share), big.omg (whole numbers of any size), ed25519.omg (signatures), utf8.omg
+├── lib/         modules the tools import: lib.omg (helpers), http.omg (the HTTP server library), inflate.omg and deflate.omg (gzip and zlib, by way of `std/`), keep.omg (names and values on disk that several running programs share), big.omg (whole numbers of any size), ed25519.omg (signatures), utf8.omg
 └── test-all.omg runs every tool once and reports pass or fail
 ```
 
