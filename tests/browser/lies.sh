@@ -61,6 +61,15 @@ fi
 br_says() { printf 'http://%s/say/x?h=%s&b=%s' "$1" "$(br_quoted "Content-Type: text/html")" "$(br_quoted "$2")"; }
 # `br_wish KIND RULES`: how a page asks for something
 br_wish() { printf '{"kind": "%s", "method": "GET", "body": null, "headers": [], "policy": "", "mode": "no-cors", "credentials": "", "redirect": "", "ask_first": false, "upgrade": "", "integrity": "", "sandbox": [], "source": "", "rules": %s}' "$1" "$2"; }
+# A page that its server shuts in is of no site. (The real one runs no scripts then.)
+br_alone="http://one.test/say/x?h=$(br_quoted $'Content-Type: text/html\nContent-Security-Policy: sandbox allow-scripts\nSet-Cookie: own=1')&b=$(br_quoted '[["fetch", "http://one.test/say/secret?b=secret", {"credentials": "include"}],
+    ["fetch", "http://one.test/say/form", {"method": "GET", "body": {"bytes": "GET /other HTTP/1.1"}}], ["fetch", "http://one.test/say/both", {"kind": "script", "mode": "no-cors", "credentials": "include", "body": {"bytes": "x"}}]]')"
+curl -s -m 5 "$BR_AT/heard" > /dev/null 2>&1
+assert_eq "one that is shut in gets nothing of the site that it comes from, and nothing goes along with a GET" "data http://one.test/say/secret?b=secret: 0 error the server does not say that other sites may read this {} []
+data http://one.test/say/form: 0 error nobody asks like that {} []
+script http://one.test/say/both: 0 error nobody asks like that {} []
+GET one.test/say/x
+GET one.test/say/secret Origin=null Referer=http://one.test/say/x" "$(br_lies "$br_alone" | grep '^data\|^script'; curl -s -m 5 "$BR_AT/heard" 2>&1 | tr -d '\r' | sed 's/?[^ ]*//')"
 # (each of these takes the ten seconds that a page has)
 br_lies --script-limit 100 "$(br_says one.test '[["raw", "00000010000000000000", 1], ["wait", "nothing"]]')" > "$BR_W/silent-1" &
 br_pid=$!
