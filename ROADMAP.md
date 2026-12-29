@@ -8,7 +8,12 @@ Where OMG and OMG OS are going, as milestones that can be checked.
 applications. OMG OS is a desktop operating system that people can
 install and use, written in OMG and running programs written in OMG.
 
-**What decides the order.** OMG OS runs what `omg` builds for Linux,
+**The language comes first since 29 December 2026.** All work goes into
+making OMG fit for production: [milestone 8](#8-a-language-for-production).
+OMG OS, the browser and the programs in `tools/` stay as they are, get
+repairs, and are what the language is tested with.
+
+**What decided the order before.** OMG OS runs what `omg` builds for Linux,
 unchanged, and much of what a system needs exists as OMG programs in
 `tools/`: an HTTP server, TLS, a browser, a database, an editor, a video
 player. So the shortest way to a useful OS is to make those programs run
@@ -100,18 +105,41 @@ machines. One handheld with an ARM processor has run it
 *Items: I9, K29. Done: I1 to I8, I10 to I12, K20, K21, K31, L16, T6: 0.2.0 is the
 first release. Nobody who does not know the project has installed it yet.*
 
-## The language, alongside
+### 8. A language for production
 
-These serve every milestone and wait for none.
+What somebody needs who bets a program of their own on OMG.
+
+- What the language promises is written down, what may change and when,
+  and a test for each sentence of it (L68).
+- The compiler is right: programs made at random do the same on all four
+  back ends, for weeks without a find (L53). It is fast, and so is what it
+  makes (L52).
+- Types reach everything that has a name: fields, procs, lists of
+  something, interfaces (L61).
+- Programs do several things at once, on one processor and on all, and can
+  stop them again (L62).
+- The standard library has what servers and tools need: HTTP and TLS (L64),
+  databases, logging and what goes with them (L63).
+- Packages come from a public place, and nobody can change one unseen (L66).
+- Windows, macOS and ARM are as good as Linux on x86-64, tested on real
+  machines (L67, L33).
+- A debugger and a language server that people use in the editor they
+  have (L51, L57).
+- Somebody learns it in an afternoon, from its own guide (L60).
+- **Done when** somebody who does not know the project has written a
+  program from the documentation alone, with packages and tests, others use
+  it, and it went from one version of OMG to the next without a change.
+
+## Where the language stands, by theme
 
 | Theme | Now | Next | Later |
 | ----- | --- | ---- | ----- |
 | Correct | Fuzzing and sanitizers in CI. Machine code and C give back memory after caught errors in the `memory` suite | | |
-| Helpful | Several errors at once with their lines, a profiler, debug information on Linux and Windows, error kinds in the standard library (L44) and a [TypeScript language server](vscode/server/src/server.ts) for VS Code | A debugger (L51), debug information on macOS (L33) | A language server in OMG that shares the compiler's front end |
-| Safe | Optional types, also in `std/`; names and kinds of values checked before running; `bin/` that anybody can check | | Types for fields of classes |
+| Helpful | Several errors at once with their lines, a profiler, debug information on Linux and Windows, error kinds in the standard library (L44) a [language server](tools/lsp/README.md) in OMG for any editor, and one in TypeScript for VS Code | A debugger (L51), a guide (L60), debug information on macOS (L33) | One language server for all editors (L57) |
+| Safe | Optional types, also in `std/`; names and kinds of values checked before running, through the whole program; `bin/` that anybody can check | Types for fields, generics, interfaces (L61) | |
 | Low level | Raw mode with named layouts | The kernel uses them throughout | One language from kernel to application |
 | Fast | `omg foo.omg` runs machine code, on x86-64 and 64-bit ARM; programs without what they do not use; the compiler knows what variables hold; work on all processors | | |
-| Shared | 22 modules, packages, installing for everybody | | |
+| Shared | 22 modules, packages, installing for everybody | HTTP, TLS, databases, logging in `std/` (L63, L64); packages from a public place (L66) | |
 
 ## Not planned
 
