@@ -7,7 +7,7 @@ Puts what is on a disk into a directory, and takes it out again.
     admin umount [-f | -l] DIRECTORY
 
 `mount` alone shows what is where now. The desktop does this for sticks by itself, and
-[omg-sticks](omg-sticks.md) ejects them. For disks of Windows and Linux there is
+[omg-sticks](omg-sticks.md) ejects them. For disks of Windows, Linux and Macs there is
 [omg-mount](omg-mount.md).
 
 - `-r`: nobody can write to it
