@@ -18,7 +18,7 @@ those do. The frame around the code is only an illustration.</sub>
 
 Point at anything and it explains itself.
 
-- **Builtins**: all 70, each with its signature, what every parameter is,
+- **Builtins**: all of them, each with its signature, what every parameter is,
   what comes back, which errors it raises, and an example. The examples are
   run through `omg` by the test suite, so the output shown is the real
   output.
@@ -45,9 +45,8 @@ Point at anything and it explains itself.
 ### Problems, as you type
 
 Syntax errors appear with the same message and on the same line as
-`omg` would report them, because the language server runs a port of the
-compiler's own lexer and parser. The test suite checks this by breaking
-real files in hundreds of ways and comparing the two.
+`omg` would report them, and more than one at a time. The test suite checks
+this by breaking real files in thousands of ways and comparing the two.
 
 It also reports what the compiler would only tell you at run time, or
 never:
@@ -63,6 +62,7 @@ never:
 | Imports that cannot be found, or import each other in a circle | |
 | Writing to an imported module, or reading something it does not export | |
 | Words from other languages (`while`, `def`, `null`, ...) | with the OMG way to say it |
+| Values that cannot work: `"a" - 1`, a call of a number, an argument that is not of the type written there | a moment after you stop typing |
 | Unused variables, parameters and imports; code after a `return` | faded, not underlined |
 
 ![The same file in OMG Light with two mistakes and the problems reported for them](images/preview-light.png)
@@ -102,15 +102,53 @@ workspace (the layout of the OMG repository) and then on your `PATH`; set
 | Command | |
 |---|---|
 | **OMG: Run File** | Ctrl+F5, or the ▷ button at the top of the editor |
-| **OMG: Build Native Executable** | for this machine, Linux, Windows, or through C |
+| **OMG: Debug File** | F5, see below |
+| **OMG: Build Native Executable** | for this machine, Linux, Windows, macOS, or through C |
 | **OMG: Show Bytecode** | the disassembly, in a tab beside the source |
 | **OMG: Open REPL** | |
 | **OMG: Restart Language Server** | |
 
+### Debugging
+
+Click beside a line number, or press F9, and start with **F5** (or **OMG:
+Debug File**). The program stops there, and you see its variables, change
+them, step over, into and out of procs, and type expressions into the Debug
+Console. Breakpoints can have a condition, a count, or a text to print. When
+nothing catches an error, the program stops where that happens, with all
+variables still there. No `launch.json` is needed. With one:
+
+```json
+{
+    "type": "omg",
+    "request": "launch",
+    "name": "Shop with two arguments",
+    "program": "${workspaceFolder}/shop.omg",
+    "args": ["first", "second"],
+    "stopOnEntry": true
+}
+```
+
+| | |
+|---|---|
+| `program`, `args`, `cwd`, `env` | As usual. It starts in its own folder, and with the arguments of `omg.run.args`, if nothing else is said. |
+| `stopOnEntry` | Stand before the first line. |
+| `console` | `integratedTerminal` (as it is without this), `externalTerminal`, or `internalConsole`, the Debug Console, where the program cannot read what is typed. |
+| `library` | A step also goes into the standard library. |
+| `output` | Where the built program goes, for one that looks for files beside itself. |
+
+`"request": "attach"` with `"processId": "${command:pickProcess}"` takes hold
+of a program that runs already and was built with `omg --build --steps`.
+
+The debugger is `omg-debug`, a program that belongs to OMG. The extension
+looks for it beside `omg`, then for its source in the repository that `omg`
+lies in, then on your `PATH`; `omg.debug.path` names another one. It says
+itself on which systems it works. Today that is Linux on x86-64
+([more](https://github.com/sentrychris/omglang/blob/main/tools/debugger/README.md)).
+
 ### And the small things
 
 - **Format Document**: fixes indentation and trailing spaces and touches
-  nothing else. Lines you aligned by hand stay aligned.
+  nothing else.
 - Snippets for every statement (`proc`, `if`, `ifelse`, `loop`, `for`,
   `try`, `import`, `main`, ...).
 - Typing `/**` and Enter continues a comment block; brackets and quotes
@@ -121,10 +159,13 @@ workspace (the layout of the OMG repository) and then on your `PATH`; set
 | Setting | Default | |
 |---|---|---|
 | `omg.path` | empty | Where the `omg` binary is. Empty means look in the workspace, then on `PATH`. |
-| `omg.run.args` | `[]` | Arguments for **OMG: Run File**. |
+| `omg.run.args` | `[]` | Arguments for **OMG: Run File**, and for **Debug File** without a `launch.json`. |
+| `omg.debug.path` | empty | Where `omg-debug` is. Empty means look beside `omg`, for its source in the repository of `omg`, then on `PATH`. |
+| `omg.server.path` | empty | An `omg-lsp` built for your computer, in place of the server in the extension. It is the same program; a built one needs a third of the memory. |
 | `omg.diagnostics.enabled` | `true` | Check files as you type. |
 | `omg.diagnostics.unused` | `true` | Fade unused names and unreachable code. |
 | `omg.diagnostics.undefinedNames` | `true` | Warn about names that are not defined. |
+| `omg.diagnostics.kinds` | `true` | Look at which kinds of values meet, and report what cannot work. |
 | `omg.trace.server` | `off` | Log the traffic with the language server. |
 
 ## Install
@@ -151,15 +192,11 @@ vscode/
 ├── syntaxes/                    the TextMate grammar, and the one for Markdown fences
 ├── themes/                      OMG Dark and OMG Light (generated by scripts/themes.mjs)
 ├── snippets/  icons/  images/
-├── client/src/extension.ts      starts the server; the run, build and REPL commands
-├── server/src/
-│   ├── lexer.ts  parser.ts  ast.ts    a port of the lexer and parser in src/compiler.omg
-│   ├── analysis.ts                    scopes, names and checks, following the compiler's rules
-│   ├── infer.ts  workspace.ts         what a name holds; imports across files
-│   ├── builtins.ts  language.ts       the reference text behind every hover
-│   ├── features.ts  navigation.ts     hover, completion, signature help; definition, rename, outline
-│   ├── semantic.ts  format.ts  diagnostics.ts  render.ts
-│   └── server.ts                      the LSP wiring
+├── client/src/
+│   ├── extension.ts             starts the server; the run, build and REPL commands
+│   ├── debugger.ts              starts omg-debug, and what a configuration leaves out
+│   └── find.ts                  where omg and omg-debug are
+├── server/src/host.ts           runs the language server in Node
 ├── test/                        see below
 ├── sample/                      the small project in the pictures above
 └── scripts/                     build (esbuild), themes, the pictures, a grammar token dump
@@ -167,10 +204,11 @@ vscode/
 
 | | |
 |---|---|
-| `npm run build` | bundle the client and the server into `out/` |
+| `npm run build` | compile the language server with `bin/omg`, and bundle it all into `out/` |
 | `npm run watch` | the same, on every change |
 | `npm test` | type-check, then run the tests |
 | `npm run package` | build the `.vsix` |
+| `npm run try` | use that in a real VS Code, by keys and by what is on the screen (Linux; downloads VS Code) |
 | `npm run themes` | regenerate both themes from `scripts/themes.mjs` |
 | `node scripts/tokens.mjs file.omg` | print the scopes the grammar gives each token |
 | `node scripts/preview.mjs` | redraw the pictures in this README |
@@ -178,24 +216,18 @@ vscode/
 To try a change, open this folder in VS Code and press F5: a second window
 opens with the extension loaded from source.
 
-### Keeping it in step with the language
+### The language server
 
-The language server follows the compiler by hand, so the tests compare the
-two, using the `omg` binary in `bin/`:
+It is [`tools/lsp`](../tools/lsp/README.md), written in OMG, the same for every
+editor. The build compiles it to JavaScript (`out/omg-lsp.js`) with the `omg`
+in `bin/`, or the one that the variable `OMG` names, and puts a copy of the
+standard library beside it for computers without `omg`. So everything about the
+language is changed there, in one place, and tested by `tests/run.sh lsp`.
 
-- the builtin list in `server/src/builtins.ts` must equal `cc_builtins` in
-  `src/compiler.omg`, and the grammar must colour exactly those names;
-- every keyword the lexer knows must have a hover;
-- every example in a hover must print what it says it prints;
-- 600 files broken at random must get the same first syntax error, message
-  and line, from the language server as from `omg --compile`;
-- no `.omg` file in the repository may get an error, a warning, or a token
-  marked invalid.
-
-So after adding a builtin or a piece of syntax to the compiler, `npm test`
-says what is missing here: usually an entry in `builtins.ts`, the name in
-the grammar's builtin list, and for new syntax the matching change in
-`lexer.ts` and `parser.ts`.
+What the extension knows about the language by itself is in `syntaxes/`: the
+colours. The suite `lsp` checks that the grammar has all builtins, and
+`npm test` that no program of the repository gets a token marked as wrong. That
+runs the tests of `tests/lsp` against the server in `out/`, too.
 
 ## Credits
 

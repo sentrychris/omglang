@@ -93,7 +93,7 @@ export function findDebugger(omg: string): string[] | undefined {
     return found ? [found] : undefined;
 }
 
-export const DEBUGGER_HELP = 'https://github.com/sentrychris/omglang/blob/main/docs/07-debugging.md#line-by-line';
+export const DEBUGGER_HELP = 'https://github.com/sentrychris/omglang/blob/main/docs/07-debugging.md#going-through-a-program-line-by-line';
 
 export async function explainDebugger(): Promise<void> {
     const set = pathSetting('debug.path');
