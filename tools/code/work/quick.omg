@@ -2,191 +2,1149 @@
 
 # tools/code/work/quick.omg
 #
-# The list that opens at the top of the window: to choose something by typing a part of its name, or to write a line.
+# The list that opens at the top of the window: to choose something by typing a part of its name, or to write a line. It does what
+# VS Code's does, with the same keys (the commands "quickInput.*").
 #
 #     wb.quick.pick([{text: "Python", detail: "python", icon: "file"}, ...], {hint: "Select Language Mode"}, proc(item) { ... })
 #     wb.quick.input({hint: "New name", value: "a.omg", check: proc(text) { return "" or what is wrong with it }}, proc(text) { ... })
 #     wb.quick.open(">")             # what the text begins with says what is looked for: see add()
+#     wb.quick.wizard({title: "New Project", steps: 3}, proc(w) { ... }, proc(data) { ... })       # several questions, with a way back
 #
-# fn gets none when it was given up. items: text, detail (grey), note (below it), icon, key (a shortcut), kind: "line" with a text for a
-# heading. pick()'s options: hint, value, many (check boxes: fn gets a list), at (the first item), on_move: proc(item) for a look
-# before it is chosen, sort: false to keep the order.
+# fn gets none when it was given up. All of them return the picker, which has set_items(), set_busy(), set_text(), say(), change(), close().
+#
+# items: text and detail (grey, beside it), both with "$(icon)" in them; note (below it), icon (a name, {dark, light} or proc(x, y, size)),
+# color (of the icon), key (a shortcut, "Ctrl+K S"), tip, checked, off (cannot be chosen), always (shown whatever is typed), marks (letters to
+# show bold: [[from, to]]), buttons: [{icon, tip, run: proc(item), always}], where run() may return "close", "remove" (the row) or "refresh".
+# {kind: "line", text: "recently used"} is a heading for those after it.
+#
+# options of both: title, step and steps ("2/3"), hint, value, select ([from, to] or none for all of it), keep (stays when the keyboard goes
+# elsewhere), busy, buttons ([{icon, tip, run, on, inline}]: in the title, or beside the field), back: proc() for a button that goes back.
+# pick(): many (check boxes: fn gets a list), at (number of the first item), on_move: proc(item) for a look before it is chosen, sort: false
+# keeps the order, filter: false leaves the choice to on_type: proc(text), match_detail and match_note: is the text looked for there too, free:
+# what was typed will do as well (fn gets {text, free: true}), on_accept: proc(item or list, how) in place of closing, on_check: proc(list),
+# hide_input. input(): says (a line below it), secret (a password), check.
 
 import "../../draw/canvas.omg" as canvas
 import "../../lib/utf8.omg" as utf8
 import "../../ui/core.omg" as core
 import "../../ui/theme.omg" as theme
-import "../base/event.omg" as event
+import "../../ui/controls.omg" as controls
+import "../../ui/scroll.omg" as scroll
+import "../../ui/window.omg" as window
 import "../base/fuzzy.omg" as fuzzy
+import "../base/order.omg" as order
 import "look.omg" as look
 import "input.omg" as input
-import "tree.omg" as tree
+import "tool.omg" as tool
 
-class Panel extends core.Widget {
+alloc ROW := 22
+alloc WIDE := 600
+alloc PAD := 6                         # around the field and the rows
+
+# --- the rows ---------------------------------------------------------------------------
+
+class Picks extends scroll.Rolling {
+    alloc role := "listbox"
+    alloc focusable := true
+    alloc hovers := true
+    alloc rows := []                   # [{item, n, marks, detail_marks, note_marks, head}, ...]
+    alloc tops := none                 # where each begins and the last ends, in rows, when some are higher than others
+    alloc at := -1
+    alloc mark := -1                   # under the pointer
+    alloc mark_button := -1
+    alloc on_button := -1              # which of the buttons of row `at` the Tab key has come to
+    alloc held_down := none
+    proc init(picker) {
+        super.init()
+        self.picker := picker
+        self.name := "Results"
+        self.context := {inputFocus: false}
+        self.step := ROW * 3
+    }
+    proc set_rows(rows: List) {
+        self.rows := rows
+        self.tops := none
+        for r in rows {
+            if (r.item.note ?? "") != "" {
+                self.tops := []
+                break
+            }
+        }
+        if self.tops != none {
+            alloc y := 0
+            for r2 in rows {
+                append(self.tops, y)
+                y += (r2.item.note ?? "") != "" ? 2 : 1
+            }
+            append(self.tops, y)
+        }
+        self.mark := -1
+        self.on_button := -1
+        self.at := core.least_of(self.at, length(rows) - 1)
+        return self.damage()
+    }
+    proc top_of(k: Int): Int { return (self.tops == none ? k : self.tops[k]) * theme.px(ROW) }
+    proc full_h() { return self.top_of(length(self.rows)) }
+    proc view(): [Int] { return [self.x + theme.px(PAD), self.y, self.w - theme.px(PAD * 2), self.h] }
+    proc arrange() {
+        self.bar.shown := self.full_h() > self.h
+        if self.bar.shown { self.bar.put(self.x + self.w - theme.px(scroll.BAR), self.y, theme.px(scroll.BAR), self.h) }
+        self.roll_to(self.top)
+        return none
+    }
+    proc row_at(y: Int): Int {
+        if y < self.y or y >= self.y + self.h { return -1 }
+        alloc r := (y - self.y + self.top) // theme.px(ROW)
+        if self.tops == none { return r < length(self.rows) ? r : -1 }
+        if r >= self.tops[-1] { return -1 }
+        alloc [a, b] := [0, length(self.rows) - 1]
+        loop a < b {
+            alloc m := (a + b + 1) // 2
+            if self.tops[m] <= r { a := m } else { b := m - 1 }
+        }
+        return a
+    }
+    proc set_at(k: Int) {
+        if length(self.rows) == 0 { k := -1 }
+        self.at := core.least_of(k, length(self.rows) - 1)
+        self.on_button := -1
+        self.damage()
+        if self.at >= 0 {
+            # the heading of the first row belongs to it
+            self.roll_into(self.top_of(self.at), self.top_of(self.at + 1))
+        }
+        return none
+    }
+    proc page(): Int { return core.most_of(1, self.h // theme.px(ROW) - 1) }
+
+    # --- where things are in a row ---
+
+    # The buttons that can be seen: [[button, x, w], ...]
+    proc buttons_at(k: Int): List {
+        alloc out := []
+        alloc all := self.rows[k].item.buttons ?? []
+        if length(all) == 0 { return out }
+        alloc v := self.view()
+        alloc wide := theme.px(20)
+        alloc x := v[0] + v[2] - theme.px(6)
+        for b in all[::-1] {
+            if k != self.at and k != self.mark and not (b.always ?? false) { continue }
+            x -= wide
+            append(out, [b, x, wide])
+            x -= theme.px(4)
+        }
+        return out[::-1]
+    }
+    proc button_under(k: Int, x: Int): Int {
+        if k < 0 { return -1 }
+        for i, b in self.buttons_at(k) { if x >= b[1] and x < b[1] + b[2] { return i } }
+        return -1
+    }
+
+    # --- mouse and keys ---
+
+    proc moved(x, y) {
+        alloc k := self.row_at(y)
+        alloc b := self.button_under(k, x)
+        if k == self.mark and b == self.mark_button { return none }
+        self.mark := k
+        self.mark_button := self.button_under(k, x)
+        self.tip := self.mark_button >= 0 ? self.buttons_at(k)[self.mark_button][0].tip : (k < 0 ? "" : self.rows[k].item.tip ?? "")
+        self.win.hide_hint()
+        self.win.plan_hint()
+        return self.damage()
+    }
+    proc leave() {
+        self.mark := -1
+        self.mark_button := -1
+        self.damage()
+        return super.leave()
+    }
+    proc press(x, y, button, clicks, held) {
+        alloc k := self.row_at(y)
+        if k < 0 or button == 3 { return false }
+        self.held_down := [k, self.button_under(k, x), button, held]
+        return true
+    }
+    proc release(x, y, button) {
+        alloc d := self.held_down
+        self.held_down := none
+        if d == none or self.row_at(y) != d[0] or self.button_under(d[0], x) != d[1] { return none }
+        if d[1] >= 0 { return self.picker.push(d[0], d[1]) }
+        if self.picker.how.many ?? false { return self.picker.toggle(d[0]) }
+        self.set_at(d[0])
+        return self.picker.accept({held: d[3], background: d[2] == 2})
+    }
+    # Tab goes through the buttons of the row before it leaves the list.
+    proc key(name, held) {
+        if name != "tab" or held > core.SHIFT or self.at < 0 { return false }
+        alloc n := length(self.buttons_at(self.at))
+        alloc to := self.on_button + (held == 0 ? 1 : -1)
+        if to < -1 or to >= n {
+            self.on_button := -1
+            self.damage()
+            return false
+        }
+        self.on_button := to
+        self.damage()
+        return true
+    }
+
+    # --- for a screen reader ---
+
+    proc told(k: Int): Dict {
+        alloc r := self.rows[k]
+        alloc it := r.item
+        alloc v := self.view()
+        alloc kids := []
+        for each in [it.note ?? "", it.key ?? "", r.head] { if each != "" { append(kids, {role: "cell", name: look.letters_of(each), value: "", states: [], rect: [0, 0, 0, 0], kids: []}) } }
+        for i, b in self.buttons_at(k) { append(kids, {role: "button", name: b[0].tip, value: "", states: k == self.at and i == self.on_button ? ["focused"] : [], rect: [b[1], v[1] + self.top_of(k) - self.top, b[2], theme.px(ROW)], kids: []}) }
+        alloc st := k == self.at ? ["selected"] : []
+        if self.picker.how.many ?? false { if self.picker.is_checked(k) { append(st, "checked") } }
+        if it.off ?? false { append(st, "disabled") }
+        return {role: "option", name: look.letters_of(it.text), value: look.letters_of(it.detail ?? ""), states: st, rect: [v[0], v[1] + self.top_of(k) - self.top, v[2], self.top_of(k + 1) - self.top_of(k)], kids: kids}
+    }
+    proc here() { return self.at < 0 or self.at >= length(self.rows) ? none : {**self.told(self.at), at: self.at + 1, of: length(self.rows)} }
+    proc parts() {
+        alloc out := []
+        if length(self.rows) == 0 or self.h <= 0 { return out }
+        alloc k := self.row_at(self.y)
+        loop k >= 0 and k < length(self.rows) and self.top_of(k) < self.top + self.h {
+            append(out, self.told(k))
+            k += 1
+        }
+        return out
+    }
+
+    # --- drawing ---
+
+    proc paint() {
+        alloc v := self.view()
+        if length(self.rows) == 0 or v[3] <= 0 { return none }
+        alloc back := scroll.clip_to(self.x, v[1], self.w, v[3])
+        if back == none { return none }
+        alloc k := self.row_at(self.y)
+        loop k >= 0 and k < length(self.rows) and self.top_of(k) < self.top + self.h {
+            self.paint_row(k, v[0], v[1] + self.top_of(k) - self.top, v[2], self.top_of(k + 1) - self.top_of(k))
+            k += 1
+        }
+        scroll.clip_back(back)
+        return none
+    }
+    proc paint_row(k: Int, x: Int, y: Int, w: Int, h: Int) {
+        alloc c := look.c
+        alloc r := self.rows[k]
+        alloc it := r.item
+        alloc here := k == self.at
+        alloc one := theme.px(ROW)
+        if r.head != "" and k > 0 and not here { canvas.fill(x, y, w, theme.px(1), c["pickerGroup.border"]) }
+        if here { canvas.round_rect(x, y, w, h, theme.px(3), 0, c["quickInputList.focusBackground"]) } elif k == self.mark { canvas.round_rect(x, y, w, h, theme.px(3), 0, c["list.hoverBackground"]) }
+        if here and (self.focused() or look.now.type[:2] == "hc") { canvas.round_rect(x, y, w, h, theme.px(3), theme.px(1), c["list.focusOutline"]) }
+        alloc ink := c[here ? "quickInputList.focusForeground" : "quickInput.foreground"]
+        if it.off ?? false { ink := look.faded(ink, 0.5) }
+        alloc pale := look.faded(ink, here ? 0.9 : 0.7)
+        alloc bright := c[here ? "quickInputList.focusHighlightForeground" : "list.highlightForeground"]
+        # from the right: buttons, heading, keys
+        alloc right := x + w - theme.px(6)
+        for i, b in self.buttons_at(k) {
+            alloc top := y + (one - theme.px(20)) // 2
+            if k == self.mark and i == self.mark_button { canvas.round_rect(b[1], top, b[2], theme.px(20), theme.px(5), 0, c["toolbar.hoverBackground"]) }
+            if here and i == self.on_button { canvas.round_rect(b[1], top, b[2], theme.px(20), theme.px(5), theme.px(1), ink) }
+            look.sign(b[0].icon, b[1] + theme.px(2), y + (one - theme.px(16)) // 2, theme.px(16), here ? ink : c["icon.foreground"])
+            if b[1] - theme.px(4) < right { right := b[1] - theme.px(4) }
+        }
+        if r.head != "" {
+            alloc cps := utf8.cps(r.head)
+            alloc hw := core.text_width(cps, "small")
+            right -= hw + theme.px(4)
+            core.text_in(cps, "small", right, y, hw + 2, one, "start", here ? ink : c["descriptionForeground"])
+        }
+        if (it.key ?? "") != "" {
+            alloc caps := look.key_caps(it.key)
+            right -= look.caps_width(caps) + theme.px(8)
+            look.draw_caps(caps, right, y, one, here ? ink : c["keybindingLabel.foreground"], here or k == self.mark)
+        }
+        # and from the left
+        x += theme.px(9)
+        if self.picker.how.many ?? false {
+            look.draw_check(x, y + (h - theme.px(16)) // 2, theme.px(16), self.picker.is_checked(k), it.off ?? false)
+            x += theme.px(24)
+        }
+        alloc icon := it.icon ?? ""
+        if icon != "" {
+            alloc size := theme.px(16)
+            alloc iy := y + ((it.note ?? "") != "" ? theme.px(2) : 0) + (one - size) // 2
+            if type_of(icon) == 7 { icon(x, iy, size) } else { look.sign(icon, x, iy, size, here ? c["quickInputList.focusIconForeground"] : c[(it.color ?? "") != "" ? it.color : "icon.foreground"]) }
+            x += theme.px(22)
+        }
+        alloc two := (it.note ?? "") != ""
+        alloc y1 := two ? y + theme.px(2) : y
+        alloc end := look.draw_label(look.pieces(it.text), r.marks, "body", x, y1, right - theme.px(6) - x, one, ink, bright)
+        if (it.detail ?? "") != "" and end + theme.px(16) < right { look.draw_label(look.pieces(it.detail), r.detail_marks, "small", end + theme.px(8), y1, right - theme.px(14) - end, one, pale, bright) }
+        if two { look.draw_label(look.pieces(it.note), r.note_marks, "small", x, y + theme.px(21), x + w - theme.px(20) - x, theme.px(18), pale, bright) }
+        return none
+    }
+}
+
+# --- the field, the box for "all", and all of it ----------------------------------------
+
+class Field extends input.Input {
+    alloc picker := none
+    # one hears where one is in the list, while one types
+    proc here() { return self.picker == none or self.picker.kind == "inputBox" or not self.picker.touched ? none : self.picker.list.here() }
+    proc spot() { return [self.x, self.y, self.w, self.h] }
+}
+class All extends controls.Pushed {
+    alloc role := "checkbox"
+    proc init(picker) {
+        super.init()
+        self.picker := picker
+        self.name := "Toggle all checkboxes"
+        self.context := {inputFocus: false}
+        self.fn := proc() { picker.toggle_all() }
+    }
+    proc wide() { return [theme.px(16), theme.px(16)] }
+    proc tall(w) { return [theme.px(16), theme.px(16)] }
+    proc states() { return self.picker.all_checked() == true ? ["checked"] : [] }
+    proc paint() {
+        look.draw_check(self.x, self.y, self.w, self.picker.all_checked(), false)
+        if self.focused() { canvas.round_rect(self.x - theme.px(2), self.y - theme.px(2), self.w + theme.px(4), self.h + theme.px(4), theme.px(4), theme.px(1), look.c["focusBorder"]) }
+        return none
+    }
+}
+
+class Picker extends core.Widget {
     alloc role := "dialog"
-    proc init(quick, how) {
+    alloc clips := true
+    alloc items := []
+    alloc finder := none
+    alloc prefix := ""
+    alloc turn := 0                    # counts the questions to a finder
+    alloc answered := true             # the one asked last has answered
+    alloc wants := none                # Enter came before the answer
+    alloc touched := false             # somebody has moved in the list
+    alloc navigating := 0              # Ctrl is down, and when it comes up the row is taken
+    alloc over := false
+    alloc severity := ""
+    alloc message := ""
+    alloc grab := none
+    proc init(quick, how, fn) {
         super.init()
         self.quick := quick
-        self.name := how.hint ?? "Quick Input"
-        self.context := {inQuickOpen: true, inQuickInput: true}
-        self.field := input.Input(self.name, how.value ?? "", proc(w) { quick.typed() })
+        self.wb := quick.wb
+        self.how := how
+        self.fn := fn
+        self.kind := how.line ?? false ? "inputBox" : "quickPick"
+        self.name := (how.title ?? "") != "" ? how.title : (how.hint ?? "Quick Input")
+        self.context := {inQuickOpen: true, inQuickInput: true, quickInputType: self.kind, cursorAtEndOfQuickInputBox: false}
+        self.checks := {}
+        self.field := Field(self.name, how.value ?? "", proc(w) { self.typed() })
+        self.field.picker := self
         self.field.hint := how.hint ?? ""
-        self.list := core.set(tree.Tree("Results"), {background: "editorWidget.background", indent: 0, focusable: false, many: false})
-        self.list.on_open.on(proc(e) { quick.accept(e.item) })
-        self.says := ""
-        self.kids := [self.field, self.list]
+        self.field.secret := how.secret ?? false
+        self.list := Picks(self)
+        self.line := core.set(tool.Progress(), {delay: 800})
+        self.all := All(self)
+        self.done := core.set(controls.Button(how.ok ?? "OK", proc() { self.accept({held: 0, sure: true}) }), {primary: true})
+        self.done.context := {inputFocus: false}
+        self.lefts := []
+        self.rights := []
+        self.inlines := []
+        self.make_tools()
+        self.message := self.prompt()
+        if how.busy ?? false { self.line.set_busy(true) }
     }
-    proc wide() { return [theme.px(300), theme.px(600)] }
+    proc make_tools() {
+        alloc how := self.how
+        self.lefts := (how.back ?? none) == none ? [] : [tool.Tool({icon: "arrow-left", tip: "Back", run: proc() { self.go_back() }})]
+        self.rights := [self.tool_of(b) for b in how.buttons ?? [] if not (b.inline ?? false)]
+        self.inlines := [self.tool_of(b2) for b2 in how.buttons ?? [] if b2.inline ?? false]
+        for k in self.kids { if k.win != none { k.detach() } }
+        self.kids := [*self.lefts, *self.rights, self.all, self.field, *self.inlines, self.done, self.line, self.list]
+        for k2 in self.kids { if self.win != none and k2.win == none { k2.attach(self.win, self) } }
+        return none
+    }
+    proc tool_of(b: Dict) {
+        alloc t := tool.Tool({icon: b.icon, tip: b.tip ?? "", on: b.on ?? none})
+        t.run := proc() {
+            if has_key(b, "on") { b.on := t.on }
+            alloc run := b["run"]
+            return run(self)
+        }
+        return t
+    }
+    proc prompt(): String {
+        if self.kind != "inputBox" { return self.how.says ?? "" }
+        return (self.how.says ?? "") == "" ? "Press 'Enter' to confirm your input or 'Escape' to cancel" : f"{self.how.says} (Press 'Enter' to confirm or 'Escape' to cancel)"
+    }
+
+    # --- for who opened it ---
+
+    proc text(): String { return self.field.text() }
+    # The caret goes to its end; typed() is not told.
+    proc set_text(text: String) {
+        self.field.set_text(text)
+        self.field.edit.go([0, length(self.field.edit.lines[0])], false)
+        return self.typed()
+    }
+    # Those that are checked stay so if they are among the new ones; so does the row one is at.
+    proc set_items(items: List) {
+        alloc was := {}
+        for n, yes in self.checks { if yes { was[self.items[int(n)].text] := true } }
+        self.items := items
+        self.checks := {}
+        for n2, it in items { if it.checked ?? has_key(was, it.text) { self.checks[n2] := true } }
+        return self.fill(false)
+    }
+    proc set_busy(yes: Bool) { return self.line.set_busy(yes) }
+    # A line below the field; severity: "", "info", "warning" or "error", which also keeps Enter from closing it. "" shows the usual one.
+    proc say(text: String, severity: String) {
+        self.severity := text == "" ? "" : severity
+        self.field.severity := self.severity
+        self.message := text == "" ? self.prompt() : text
+        return self.changed()
+    }
+    # Other options while it is open: title, step, steps, says, hint, buttons, back ...
+    proc change(how: Dict) {
+        for k, v in how { self.how[k] := v }
+        if has_key(how, "hint") { self.field.hint := how.hint }
+        if has_key(how, "title") { self.name := how.title }
+        if has_key(how, "says") { self.message := self.prompt() }
+        if has_key(how, "buttons") or has_key(how, "back") { self.make_tools() }
+        if has_key(how, "busy") { self.set_busy(how.busy) }
+        return self.changed()
+    }
+    proc close(value := none) { return self.quick.end(self, value) }
+
+    # --- the text ---
+
+    proc typed() {
+        if self.over { return none }
+        self.touched := false
+        if self.kind == "inputBox" {
+            self.look_at(self.text())
+        } elif self.how.finds ?? false {
+            self.quick.look(self)
+        } else {
+            if self.how.filter ?? true { self.fill(true) }
+        }
+        if has_key(self.how, "on_type") { self.how["on_type"](self.text()) }
+        return none
+    }
+    # Is the text of an input all right?
+    proc look_at(text: String): Bool {
+        alloc bad := has_key(self.how, "check") ? self.how["check"](text) : ""
+        if type_of(bad) == 6 { self.say(bad.text, bad.severity) } else { self.say(bad ?? "", "error") }
+        return self.severity != "error"
+    }
+
+    # --- the rows ---
+
+    # What fits the text. fresh: the text is another one, and one begins at the top again.
+    proc fill(fresh: Bool) {
+        alloc how := self.how
+        alloc text := how.finds ?? false ? (self.finder != none and self.finder.filter ? self.text()[length(self.prefix):] : "") : (how.filter ?? true ? self.text() : "")
+        alloc before := self.list.at >= 0 and not fresh ? self.list.rows[self.list.at].item : none
+        alloc rows := chosen(self.items, text, how.sort ?? true, how.match_detail ?? true, how.match_note ?? false)
+        if length(rows) == 0 and length(self.items) > 0 and not (how.free ?? false) and self.kind == "quickPick" { rows := [row_for({text: "No matching results", nothing: true}, -1)] }
+        self.list.set_rows(rows)
+        alloc at := -1
+        if before != none and self.touched {
+            for k, r in rows {
+                if r.item == before or r.item.text == before.text and (r.item.detail ?? "") == (before.detail ?? "") {
+                    at := k
+                    break
+                }
+            }
+        }
+        if at < 0 and length(rows) > 0 { at := self.touched ? core.most_of(0, self.list.at) : 0 }
+        if (how.free ?? false) and text != "" and not self.touched and (length(rows) == 0 or core.lower(rows[0].item.text) != core.lower(text)) and (how.free_first ?? false) { at := -1 }
+        if fresh or not self.touched { self.list.top := 0 }
+        self.list.set_at(at)
+        self.told_move()
+        return self.changed()
+    }
+    proc current() { return self.list.at < 0 or self.list.at >= length(self.list.rows) or (self.list.rows[self.list.at].item.nothing ?? false) ? none : self.list.rows[self.list.at].item }
+    proc told_move() {
+        alloc fn := self.finder != none ? self.finder.on_move : (self.how.on_move ?? none)
+        if fn != none { fn(self.current()) }
+        return none
+    }
+    proc go_to(k: Int) {
+        self.touched := true
+        self.list.set_at(k)
+        self.told_move()
+        return none
+    }
+    # "next", "previous", "first", "last", "page down", "page up", "next group", "previous group"
+    proc go(where: String) {
+        alloc n := length(self.list.rows)
+        if n == 0 { return none }
+        alloc at := self.list.at
+        alloc to := at
+        if where == "next" { to := (at + 1) % n } elif where == "previous" { to := at <= 0 ? n - 1 : at - 1 } elif where == "first" { to := 0 } elif where == "last" { to := n - 1 } elif where == "page down" { to := core.least_of(n - 1, at + self.list.page()) } elif where == "page up" { to := core.most_of(0, at - self.list.page()) } elif where == "next group" {
+            to := at + 1
+            loop to < n and self.list.rows[to].head == "" { to += 1 }
+            # behind the last heading is the end, and then the top
+            if to >= n { to := at == n - 1 ? 0 : n - 1 }
+        } else {
+            to := at - 1
+            loop to > 0 and self.list.rows[to].head == "" { to -= 1 }
+            if to < 0 { to := n - 1 }
+        }
+        return self.go_to(to)
+    }
+
+    # --- check boxes ---
+
+    proc is_checked(k: Int): Bool { return self.checks[self.list.rows[k].n] ?? false }
+    proc checked(): List { return [it for n, it in self.items if self.checks[n] ?? false] }
+    proc all_checked() {
+        alloc some := 0
+        alloc all := 0
+        for r in self.list.rows {
+            if r.n < 0 { continue }
+            all += 1
+            if self.checks[r.n] ?? false { some += 1 }
+        }
+        return some == 0 ? false : (some == all ? true : "mixed")
+    }
+    proc toggle(k: Int) {
+        if k < 0 or self.list.rows[k].n < 0 or (self.list.rows[k].item.off ?? false) { return none }
+        self.checks[self.list.rows[k].n] := not self.is_checked(k)
+        self.touched := true
+        self.list.set_at(k)
+        return self.told_check()
+    }
+    proc toggle_all() {
+        alloc yes := self.all_checked() != true
+        for r in self.list.rows { if r.n >= 0 and not (r.item.off ?? false) { self.checks[r.n] := yes } }
+        return self.told_check()
+    }
+    proc told_check() {
+        self.changed()
+        if has_key(self.how, "on_check") { self.how["on_check"](self.checked()) }
+        return none
+    }
+
+    # --- the end of it ---
+
+    # how: {held: the keys Ctrl, Shift, Alt, background: it stays open}
+    proc accept(how: Dict) {
+        alloc held := how.held ?? 0
+        how := {background: false, **how, ctrl: held & core.CTRL != 0, alt: held & core.ALT != 0, shift: held & core.SHIFT != 0, text: self.text()}
+        how.side := how.ctrl
+        # keys mean what has the keyboard
+        alloc k := self.win.focused
+        if not (how.sure ?? false) and k != none and k != self.field and k != self.list and has_key(k, "push") and window.within(k, self) { return k.push() }
+        if self.list.focused() and self.list.on_button >= 0 { return self.push(self.list.at, self.list.on_button) }
+        if self.kind == "inputBox" {
+            alloc text := self.text()
+            if self.severity == "error" and not has_key(self.how, "check") or not self.look_at(text) { return none }
+            if has_key(self.how, "on_accept") { return self.how["on_accept"](text, how) }
+            return self.close(text)
+        }
+        if self.how.many ?? false {
+            if how.background { return none }
+            if has_key(self.how, "on_accept") { return self.how["on_accept"](self.checked(), how) }
+            return self.close(self.checked())
+        }
+        if not self.answered {
+            self.wants := how
+            return none
+        }
+        alloc it := self.current()
+        if self.finder != none {
+            if it == none { return none }
+            return self.quick.take(self, it, how)
+        }
+        if it == none and (self.how.free ?? false) { it := {text: self.text(), free: true} }
+        if it == none or (it.off ?? false) { return none }
+        if has_key(self.how, "on_accept") { return self.how["on_accept"](it, how) }
+        return how.background ? none : self.close(it)
+    }
+    proc push(k: Int, i: Int) {
+        alloc it := self.list.rows[k].item
+        alloc shown := self.list.buttons_at(k)
+        if i >= length(shown) { return none }
+        alloc run := shown[i][0]["run"]
+        self.touched := true
+        alloc what := run(it)
+        if self.over { return none }
+        if what == "close" { return self.close() }
+        if what == "refresh" { return self.typed() }
+        if what == "remove" {
+            alloc n := self.list.rows[k].n
+            self.list.at := k
+            alloc next := self.items[n + 1] ?? none
+            # a heading without rows goes as well
+            alloc from := n > 0 and (self.items[n - 1].kind ?? "") == "line" and (next == none or (next.kind ?? "") == "line") ? n - 1 : n
+            alloc was := self.list.top
+            self.items := [*self.items[:from], *self.items[n + 1:]]
+            self.fill(false)
+            self.list.set_at(core.least_of(k, length(self.list.rows) - 1))
+            self.list.roll_to(was)
+        }
+        return none
+    }
+    proc go_back() {
+        alloc fn := self.how.back ?? none
+        if fn != none { fn() }
+        return none
+    }
+
+    # --- where all is ---
+
+    proc has_title(): Bool { return (self.how.title ?? "") != "" or (self.how.step ?? 0) > 0 or length(self.lefts) > 0 or length(self.rights) > 0 }
+    proc title(): String {
+        alloc [step, steps] := [self.how.step ?? 0, self.how.steps ?? 0]
+        alloc t := self.how.title ?? ""
+        if step > 0 { t := (t == "" ? "" : t + " ") + (steps > 0 ? f"({step}/{steps})" : f"({step})") }
+        return t
+    }
+    proc lines_of(w: Int): List {
+        if self.message == "" { return [] }
+        alloc cps := utf8.cps(self.message)
+        return [cps[l[0]:l[1]] for l in core.wrap(theme.font("body"), cps, 0, length(cps), w - theme.px(PAD * 2 + 10 + (self.severity == "" ? 0 : 22)))]
+    }
+    proc wide() { return [theme.px(200), theme.px(WIDE)] }
+    proc list_room(): Int {
+        alloc most := floor(self.wb.win.h * 0.4) // theme.px(ROW * 2) * theme.px(ROW * 2) + theme.px(6)
+        return core.least_of(self.list.full_h(), core.least_of(core.most_of(most, theme.px(ROW * 2)), theme.px(440)))
+    }
     proc tall(w) {
-        alloc rows := core.least_of(length(self.list.flat), 20)
-        alloc h := theme.px(42) + (self.says == "" ? 0 : theme.px(24)) + rows * theme.px(22) + (rows > 0 ? theme.px(6) : 0)
+        alloc h := self.has_title() ? theme.px(28) : 0
+        h += self.how.hide_input ?? false ? theme.px(4) : theme.px(PAD + 26 + 4)
+        alloc n := length(self.lines_of(w))
+        if n > 0 { h += n * theme.font("body").line + theme.px(10) }
+        h += theme.px(2)
+        if self.kind == "quickPick" and length(self.list.rows) > 0 { h += self.list_room() + theme.px(6) }
         return [h, h]
     }
     proc arrange() {
-        self.field.put(self.x + theme.px(8), self.y + theme.px(8), self.w - theme.px(16), theme.px(26))
-        alloc top := theme.px(42) + (self.says == "" ? 0 : theme.px(24))
-        self.list.put(self.x + theme.px(4), self.y + top, self.w - theme.px(8), core.most_of(0, self.h - top - theme.px(6)))
+        alloc y := self.y
+        if self.has_title() {
+            alloc x := self.x + theme.px(4)
+            for t in self.lefts {
+                t.put(x, y + theme.px(3), theme.px(22), theme.px(22))
+                x += theme.px(24)
+            }
+            alloc r := self.x + self.w - theme.px(4)
+            for t2 in self.rights[::-1] {
+                r -= theme.px(22)
+                t2.put(r, y + theme.px(3), theme.px(22), theme.px(22))
+                r -= theme.px(4)
+            }
+            self.title_room := [x, y, r - x, theme.px(28)]
+            y += theme.px(28)
+        }
+        alloc many := self.how.many ?? false
+        self.all.shown := many and not (self.how.hide_input ?? false)
+        self.done.shown := many or has_key(self.how, "ok")
+        self.field.shown := not (self.how.hide_input ?? false)
+        self.list.shown := self.kind == "quickPick" and length(self.list.rows) > 0
+        if self.field.shown {
+            y += theme.px(PAD)
+            alloc x2 := self.x + theme.px(PAD)
+            alloc right := self.x + self.w - theme.px(PAD)
+            if self.all.shown {
+                self.all.put(x2 + theme.px(9), y + theme.px(5), theme.px(16), theme.px(16))
+                x2 += theme.px(32)
+            }
+            if self.done.shown {
+                alloc dw := self.done.widths()[1]
+                right -= dw
+                self.done.put(right, y, dw, theme.px(26))
+                right -= theme.px(6)
+            }
+            for t3 in self.inlines[::-1] {
+                right -= theme.px(22)
+                t3.put(right, y + theme.px(2), theme.px(22), theme.px(22))
+                right -= theme.px(4)
+            }
+            self.field.side := many ? core.text_width(utf8.cps(self.count()), "small") // theme.px(1) + 16 : 0
+            self.field.put(x2, y, right - x2, theme.px(26))
+            y += theme.px(26 + 4)
+        } else { y += theme.px(4) }
+        self.said := []
+        alloc lh := theme.font("body").line
+        alloc lines := self.lines_of(self.w)
+        if length(lines) > 0 {
+            alloc x3 := self.x + theme.px(PAD + 5 + (self.severity == "" ? 0 : 22))
+            self.message_room := [self.x + theme.px(PAD), y - theme.px(5), self.w - theme.px(PAD * 2), length(lines) * lh + theme.px(10)]
+            for i, l in lines { append(self.said, [l, x3, y + i * lh]) }
+            y += length(lines) * lh + theme.px(10)
+        }
+        self.line.put(self.x, y, self.w, theme.px(2))
+        y += theme.px(2)
+        self.list.put(self.x, y, self.w, core.most_of(0, self.y + self.h - y - theme.px(6)))
         return none
     }
+    alloc title_room := none
+    alloc message_room := none
+    alloc said := []
+    proc count(): String { return f"{length(self.checked())} Selected" }
+
+    # --- it can be dragged to another place; two clicks bring it back ---
+
+    proc pointer(x, y) { return self.grab != none ? "grabbing" : "arrow" }
+    proc press(x, y, button, clicks, held) {
+        if button != 1 { return false }
+        if clicks == 2 {
+            self.quick.set_spot(none)
+            return true
+        }
+        self.grab := [x - self.x, y - self.y, x, y]
+        return true
+    }
+    proc drag(x, y) {
+        if self.grab == none or abs(x - self.grab[2]) + abs(y - self.grab[3]) < theme.px(4) { return none }
+        self.grab[2] := -9999
+        alloc l := self.up
+        alloc [px, py] := [x - self.grab[0], y - self.grab[1]]
+        # the middle holds it a little
+        if abs(px + self.w // 2 - l.x - l.w // 2) < theme.px(20) { px := l.x + (l.w - self.w) // 2 }
+        return self.quick.set_spot([(px + self.w / 2.0 - l.x) / l.w, (py - l.y) * 1.0 / l.h])
+    }
+    proc release(x, y, button) {
+        self.grab := none
+        return none
+    }
+    # The Tab key stays in here.
+    proc key(name, held) {
+        if name != "tab" or held > core.SHIFT { return false }
+        alloc all := []
+        window.collect(self, all)
+        all := [k for k in all if k.focusable and k.usable() and k.win != none]
+        alloc at := -1
+        for i, k2 in all { if k2.focused() { at := i } }
+        if length(all) > 0 { self.win.set_focus(all[(at + (held == 0 ? 1 : -1) + length(all)) % length(all)]) }
+        if self.list.focused() and self.list.at < 0 { self.list.set_at(0) }
+        return true
+    }
+
     proc paint() {
         alloc c := look.c
-        canvas.over(core.shadow(self.w, self.h, theme.px(6)), self.x, self.y + theme.px(3), c["widget.shadow"])
-        canvas.round_rect(self.x, self.y, self.w, self.h, theme.px(6), 0, c["editorWidget.background"])
-        canvas.round_rect(self.x, self.y, self.w, self.h, theme.px(6), theme.px(1), c["editorWidget.border"])
-        if self.says != "" { core.text_in(utf8.cps(self.says), "small", self.x + theme.px(12), self.y + theme.px(38), self.w - theme.px(24), theme.px(24), "start", c[self.how_bad ? "editorError.foreground" : "descriptionForeground"]) }
+        alloc r := theme.px(8)
+        canvas.over(core.shadow(self.w, self.h, r), self.x, self.y + theme.px(3), c["widget.shadow"])
+        canvas.round_rect(self.x, self.y, self.w, self.h, r, 0, c["quickInput.background"])
+        if self.has_title() {
+            alloc back := scroll.clip_to(self.x, self.y, self.w, self.title_room[3])
+            if back != none {
+                canvas.round_rect(self.x, self.y, self.w, self.title_room[3] + r, r, 0, c["quickInputTitle.background"])
+                scroll.clip_back(back)
+            }
+            core.text_in(utf8.cps(self.title()), "body", self.title_room[0], self.y, self.title_room[2], self.title_room[3], "center", c["quickInput.foreground"])
+        }
+        if length(self.said) > 0 {
+            if self.severity != "" {
+                alloc m := self.message_room
+                canvas.round_rect(m[0], m[1], m[2], m[3], theme.px(4), 0, c[f"inputValidation.{self.severity}Background"])
+                canvas.round_rect(m[0], m[1], m[2], m[3], theme.px(4), theme.px(1), c[f"inputValidation.{self.severity}Border"])
+                look.sign(self.severity, self.x + theme.px(PAD + 6), self.said[0][2] + (theme.font("body").line - theme.px(16)) // 2, theme.px(16), c[{error: "editorError.foreground", warning: "editorWarning.foreground", info: "editorInfo.foreground"}[self.severity]])
+            }
+            for s in self.said { core.text_in(s[0], "body", s[1], s[2], self.x + self.w - s[1], theme.font("body").line, "start", c["quickInput.foreground"]) }
+        }
         return none
     }
-    alloc how_bad := false
+    proc paint_after() {
+        alloc c := look.c
+        if (self.how.many ?? false) and self.field.shown {
+            alloc cps := utf8.cps(self.count())
+            alloc w := core.text_width(cps, "small") + theme.px(8)
+            alloc x := self.field.x + self.field.w - w - theme.px(4)
+            canvas.round_rect(x, self.field.y + theme.px(4), w, theme.px(18), theme.px(2), 0, c["badge.background"])
+            core.text_in(cps, "small", x, self.field.y + theme.px(4), w, theme.px(18), "center", c["badge.foreground"])
+        }
+        canvas.round_rect(self.x, self.y, self.w, self.h, theme.px(8), theme.px(1), c["widget.border"])
+        return none
+    }
 }
 
+proc row_for(it: Dict, n: Int): Dict { return {item: it, n: n, marks: it.marks ?? none, detail_marks: it.detail_marks ?? none, note_marks: none, head: ""} }
+
+# The rows for the items that fit a text, in VS Code's order.
+proc chosen(items: List, text: String, sort: Bool, in_detail: Bool, in_note: Bool): List {
+    alloc out := []
+    alloc head := ""
+    text := trimmed(text)
+    for n, it in items {
+        if (it.kind ?? "") == "line" {
+            head := it.text
+            continue
+        }
+        alloc r := row_for(it, n)
+        if text != "" {
+            alloc a := fuzzy.plain(text, look.letters_of(it.text))
+            alloc b := in_detail and (it.detail ?? "") != "" ? fuzzy.plain(text, look.letters_of(it.detail)) : none
+            alloc c := in_note and (it.note ?? "") != "" ? fuzzy.plain(text, look.letters_of(it.note)) : none
+            if a == none and b == none and c == none and not (it.always ?? false) { continue }
+            r.marks := a
+            r.detail_marks := b
+            r.note_marks := c
+        }
+        if text == "" or not sort {
+            r.head := head
+            head := ""
+        }
+        append(out, r)
+    }
+    if text == "" or not sort { return out }
+    alloc low := core.lower(text)
+    return order.sorted(out, proc(a, b) {
+        if (a.marks != none) != (b.marks != none) { return a.marks != none ? -1 : 1 }
+        return a.marks == none ? 0 : nearer(core.lower(look.letters_of(a.item.text)), core.lower(look.letters_of(b.item.text)), low)
+    })
+}
+# Which of two texts comes first when `what` is looked for: those that begin with it, short ones before long ones, then those that end with it.
+proc nearer(a: String, b: String, what: String): Int {
+    alloc n := length(what)
+    alloc [pa, pb] := [a[:n] == what, b[:n] == what]
+    if pa != pb { return pa ? -1 : 1 }
+    if pa and pb and length(a) != length(b) { return length(a) < length(b) ? -1 : 1 }
+    alloc [ea, eb] := [length(a) >= n and a[length(a) - n:] == what, length(b) >= n and b[length(b) - n:] == what]
+    if ea != eb { return ea ? -1 : 1 }
+    return order.names(a, b)
+}
+proc trimmed(s: String): String {
+    loop s != "" and s[0] == " " { s := s[1:] }
+    loop s != "" and s[-1] == " " { s := s[:length(s) - 1] }
+    return s
+}
+
+# --- the service ------------------------------------------------------------------------
+
 class Quick {
-    alloc now := none                  # what is open: {panel, how, fn, items, before}
-    alloc finders := {}                # what a text can begin with -> {hint, items: proc(text, fn), run: proc(item), when}
+    alloc now := none                  # the picker that is open
+    alloc finders := {}                # what a text can begin with -> see add()
+    alloc last := {}                   # prefix -> the text with which something was chosen
     proc init(wb) { self.wb := wb }
-    # The rest of a text that begins with `prefix` is looked for by this. items(text, give): give([...]) is called when they are known, also more
-    # than once. filter: false when `items` has chosen by the text already. run(item, how): how.side for Ctrl+Enter.
+
+    # The rest of a text that begins with `prefix` is looked for by this:
+    # items(text, give): give([...]) is called when they are known; give([...], true): there will be more. Texts are looked for one after the
+    # other: a give() that comes too late does nothing.
+    # filter: false when `items` has chosen by the text already. run(item, how): how.side (Ctrl+Enter), how.alt, how.background (it stays open).
+    # hint: in the empty field. help: what "?" says about it, with key: the id of the command that opens it. context: the name of a condition
+    # that is true meanwhile. on_move(item): a row is looked at. on_close(taken): it is over. start(): the text to begin with.
     proc add(prefix: String, how: Dict) {
-        self.finders[prefix] := {hint: "", filter: true, help: "", on_move: none, **how}
+        self.finders[prefix] := {hint: "", filter: true, help: "", key: "", context: "", on_move: none, on_close: none, start: none, **how}
         return none
     }
-    proc open(text: String) { return self.show({hint: "Search files by name (type ? for help)", value: text, finds: true, items: []}, proc(v) { }) }
-    proc pick(items: [Dict], how: Dict, fn: Proc) { return self.show({**how, items: items}, fn) }
-    proc input(how: Dict, fn: Proc) { return self.show({**how, line: true, items: []}, fn) }
-    proc is_open(): Bool { return self.now != none }
-
-    proc show(how, fn) {
-        self.close(none)
-        alloc p := Panel(self, how)
-        self.now := {panel: p, how: how, fn: fn, items: how.items, before: self.wb.win.focused, finder: none, turn: 0, checked: {}}
-        p.field.on_key := proc(name, held) { return self.key(name, held) }
-        p.field.on_escape := proc(w) { self.close(none) }
-        p.field.on_leave := proc(w) { self.wb.win.after(0, proc() { if self.now != none and self.now.panel == p and not p.field.focused() { self.close(none) } }) }
-        self.wb.layout.float(p, proc(l) {
-            alloc w := core.least_of(theme.px(600), l.w - theme.px(24))
-            return [l.x + (l.w - w) // 2, l.y + theme.px(6), w, core.least_of(p.heights(w)[1], l.h - theme.px(40))]
-        })
-        self.wb.win.set_focus(p.field)
-        if how.finds ?? false { p.field.edit.go([0, length(p.field.edit.lines[0])], false) } else { p.field.edit.select_all() }
-        self.typed()
-        if (how.at ?? -1) >= 0 { p.list.set_at(how.at) }
+    proc finder_for(text: String): String? {
+        alloc best := none
+        for prefix in self.finders { if text[:length(prefix)] == prefix and (best == none or length(prefix) > length(best)) { best := prefix } }
+        return best
+    }
+    # how: {keep: the text stays as it is and the caret goes to its end, at: the row to begin with, navigate: the keys (Ctrl ...) that take it when
+    # they come up, hide_input}
+    proc open(text: String, how: Dict := {}) {
+        alloc prefix := self.finder_for(text)
+        if prefix == none { return none }
+        alloc p := self.now
+        alloc keep := how.keep ?? false
+        if p != none and p.finder != none {
+            if p.prefix == prefix {
+                if text != prefix and not keep { p.set_text(text) }
+                self.select(p, keep)
+                return p
+            }
+            if not keep and length(p.text()) > length(p.prefix) { text := prefix + p.text()[length(p.prefix):] } elif not keep and text == prefix { text := prefix + self.start_of(prefix) }
+            p.set_text(text)
+            self.select(p, keep)
+            return p
+        }
+        if not keep and text == prefix { text := prefix + self.start_of(prefix) }
+        p := self.show({finds: true, value: text, at: how.at ?? -1, hide_input: how.hide_input ?? false, sort: false}, proc(v) { })
+        p.navigating := how.navigate ?? 0
+        self.select(p, keep)
         return p
     }
-    proc key(name, held) {
-        if self.now == none { return false }
-        alloc l := self.now.panel.list
-        if name in ["up", "down", "pageup", "pagedown"] and held == 0 and length(l.flat) > 0 {
-            alloc n := length(l.flat)
-            alloc by := {up: -1, down: 1, pageup: -10, pagedown: 10}[name]
-            alloc to := l.at + by
-            if by == 1 or by == -1 { to := (to + n) % n } else { to := core.most_of(0, core.least_of(to, n - 1)) }
-            l.set_at(to)
-            self.moved()
-            return true
-        }
-        if name == "enter" {
-            if self.now.how.line ?? false {
-                alloc text := self.now.panel.field.text()
-                if self.wrong(text) == "" { self.close(text) }
-                return true
-            }
-            alloc it := l.current()
-            if it != none { self.accept(it) } elif self.now.how.free ?? false { self.close({text: self.now.panel.field.text(), free: true}) }
-            return true
-        }
-        return false
+    proc start_of(prefix: String): String {
+        alloc fn := self.finders[prefix].start
+        return fn == none ? "" : (fn() ?? "")
     }
-    proc moved() {
-        alloc fn := self.now.finder != none ? self.now.finder.on_move : (self.now.how.on_move ?? none)
-        if fn != none { fn(self.now.panel.list.current()) }
-        return none
+    proc select(p, keep: Bool) {
+        alloc n := length(p.field.edit.lines[0])
+        if not (p.how.hide_input ?? false) { self.wb.win.set_focus(p.field) }
+        p.field.edit.go([0, keep ? n : core.least_of(n, length(p.prefix))], false)
+        if not keep { p.field.edit.go([0, n], true) }
+        p.field.follow()
+        return p.field.damage()
     }
-    proc wrong(text) { return has_key(self.now.how, "check") ? self.now.how["check"](text) : "" }
-    proc typed() {
-        if self.now == none { return none }
-        alloc now := self.now
-        alloc text := now.panel.field.text()
-        if now.how.line ?? false {
-            alloc bad := self.wrong(text)
-            now.panel.how_bad := bad != ""
-            now.panel.says := bad != "" ? bad : (now.how.says ?? "")
-            return now.panel.changed()
+    proc pick(items: [Dict], how: Dict, fn: Proc) { return self.show({**how, items: items}, fn) }
+    proc input(how: Dict, fn: Proc) { return self.show({**how, line: true}, fn) }
+    proc is_open(): Bool { return self.now != none }
+
+    proc show(how: Dict, fn: Proc) {
+        alloc before := self.wb.win.focused
+        if self.now != none {
+            before := self.now.before
+            self.end(self.now, none)
         }
-        if not (now.how.finds ?? false) { return self.fill(now.items, text, now.how.sort ?? true) }
-        alloc best := ""
-        for prefix in self.finders { if length(prefix) > length(best) and text[:length(prefix)] == prefix { best := prefix } }
-        alloc f := self.finders[best] ?? none
-        if f == none { return none }
-        now.finder := f
-        now.turn += 1
-        alloc turn := now.turn
-        alloc rest := text[length(best):]
-        now.panel.field.hint := f.hint
+        # who was told of the end may have opened another one
+        if self.now != none { self.end(self.now, none) }
+        self.wb.win.hide_hint()
+        alloc p := Picker(self, how, fn)
+        p.before := before
+        self.now := p
+        self.wb.context.set("inQuickOpen", true)
+        self.wb.context.set("inQuickInput", true)
+        self.wb.layout.float(p, proc(l) { return self.place(p, l) })
+        p.items := how.items ?? []
+        for n, it in p.items { if it.checked ?? false { p.checks[n] := true } }
+        if p.kind == "quickPick" { if how.finds ?? false { self.look(p) } else { p.fill(true) } }
+        if (how.at ?? -1) >= 0 {
+            for k, r in p.list.rows { if r.n == how.at and not (how.finds ?? false) or k == how.at and (how.finds ?? false) { p.list.set_at(k) } }
+            p.told_move()
+        }
+        self.wb.win.set_focus(how.hide_input ?? false ? p.list : p.field)
+        alloc select := how.select ?? [0, length(p.field.edit.lines[0])]
+        p.field.edit.go([0, select[0]], false)
+        p.field.edit.go([0, select[1]], true)
+        return p
+    }
+    # Where it stands: in the middle at the top, or where it was dragged to.
+    proc place(p, l): [Int] {
+        alloc w := core.least_of(core.most_of(core.least_of(theme.px(WIDE), floor(l.w * 0.62)), theme.px(300)), l.w - theme.px(12))
+        alloc h := p.heights(w)[1]
+        alloc spot := self.wb.storage.get("quick.spot", none)
+        alloc x := l.x + (l.w - w) // 2
+        alloc y := l.y + theme.px(6)
+        if spot != none {
+            x := l.x + floor(spot[0] * l.w - w / 2.0)
+            y := l.y + floor(spot[1] * l.h)
+        }
+        x := core.most_of(l.x, core.least_of(x, l.x + l.w - w))
+        y := core.most_of(l.y, core.least_of(y, l.y + l.h - theme.px(60)))
+        return [x, y, w, core.least_of(h, l.y + l.h - y)]
+    }
+    # [the middle, the top] as parts of the window, or none for the usual place.
+    proc set_spot(spot: List?) {
+        self.wb.storage.set("quick.spot", spot)
+        return self.now == none ? none : self.now.changed()
+    }
+
+    # Ask the finder for what the text is now.
+    proc look(p) {
+        alloc text := p.text()
+        alloc prefix := self.finder_for(text)
+        if prefix == none { return none }
+        alloc f := self.finders[prefix]
+        if p.finder == none or p.prefix != prefix {
+            self.leave(p, false)
+            p.finder := f
+            p.prefix := prefix
+            p.field.hint := f.hint
+            p.field.name := f.hint != "" ? f.hint : "Quick Input"
+            if f.context != "" { self.wb.context.set(f.context, true) }
+        } elif f.filter and length(p.items) > 0 and p.answered { return p.fill(true) }
+        p.turn += 1
+        alloc turn := p.turn
+        p.answered := false
+        p.set_busy(true)
         alloc items := f.items
-        items(rest, proc(list) {
-            if self.now != now or now.turn != turn { return none }
-            self.fill(list, f.filter ? rest : "", true)
+        items(text[length(prefix):], proc(list, more := false) {
+            if p.over or p.turn != turn { return none }
+            alloc first := not p.answered
+            p.answered := true
+            p.set_busy(more)
+            p.items := list
+            p.checks := {}
+            p.fill(first)
+            if p.wants != none {
+                alloc how := p.wants
+                p.wants := none
+                p.accept(how)
+            }
+            return none
         })
         return none
     }
-    # Those that fit the text, the best first.
-    proc fill(items, text, sort) {
-        alloc out := []
-        if text == "" { out := [{id: i, kids: none, item: it, detail: it.detail ?? "", note: it.key ?? it.note ?? "", icon: it.icon ?? "", marks: it.marks ?? [], text: it.text, tip: it.tip ?? ""} for i, it in items] } else {
-            alloc found := []
-            for i2, it2 in items {
-                alloc r := fuzzy.score(text, it2.text)
-                if r == none and (it2.detail ?? "") != "" { r := fuzzy.score(text, it2.text + " " + it2.detail) }
-                if r != none { append(found, [0 - r.points, i2, it2, r.marks]) }
-            }
-            if sort { found := fuzzy.sorted(found) }
-            for f in found { append(out, {id: f[1], kids: none, item: f[2], detail: f[2].detail ?? "", note: f[2].key ?? f[2].note ?? "", icon: f[2].icon ?? "", marks: [m for m in f[3] if m[1] <= length(f[2].text)], text: f[2].text, tip: f[2].tip ?? ""}) }
-        }
-        alloc l := self.now.panel.list
-        l.set_items(out)
-        l.set_at(length(out) > 0 ? 0 : -1)
-        self.now.panel.says := length(out) == 0 and not (self.now.how.free ?? false) ? "No matching results" : ""
-        self.now.panel.how_bad := false
-        return self.now.panel.changed()
+    # The finder of a picker is not needed any more.
+    proc leave(p, taken: Bool) {
+        alloc f := p.finder
+        p.finder := none
+        if f == none { return none }
+        if f.context != "" { self.wb.context.set(f.context, false) }
+        alloc fn := f.on_close
+        if fn != none { fn(taken) }
+        return none
     }
-    proc accept(row) {
-        alloc f := self.now.finder
-        alloc it := row.item
-        if f != none {
-            self.close(none)
-            alloc run := f.run
-            return run(it, {})
-        }
-        return self.close(it)
+    proc take(p, it: Dict, how: Dict) {
+        alloc f := p.finder
+        self.last[p.prefix] := p.text()[length(p.prefix):]
+        if not how.background { self.end(p, it) }
+        alloc run := has_key(it, "run") ? it["run"] : f["run"]
+        return run(it, how)
     }
-    proc close(value) {
-        if self.now == none { return none }
-        alloc now := self.now
-        self.now := none
-        now.panel.field.on_leave := none
-        self.wb.layout.sink(now.panel)
-        if now.before != none and now.before.win != none { self.wb.win.set_focus(now.before) } else { self.wb.focus_editor() }
-        alloc fn := now.fn
+
+    proc end(p, value) {
+        if p.over { return none }
+        p.over := true
+        if self.now == p {
+            self.now := none
+            self.wb.context.set("inQuickOpen", false)
+            self.wb.context.set("inQuickInput", false)
+        }
+        self.leave(p, value != none)
+        # the keyboard goes back, unless it is somewhere else already
+        alloc k := self.wb.win.focused
+        alloc mine := k == none or window.within(k, p)
+        self.wb.layout.sink(p)
+        if mine { if p.before != none and p.before.win != none { self.wb.win.set_focus(p.before) } else { self.wb.focus_editor() } }
+        alloc fn := p.fn
         fn(value)
         return none
+    }
+
+    # --- told by the window ---
+
+    # Before a key is looked up.
+    proc before_key() {
+        alloc p := self.now
+        if p == none { return none }
+        alloc e := p.field.edit
+        p.context.cursorAtEndOfQuickInputBox := p.field.focused() and not e.has_selection() and e.caret[1] == length(e.lines[0])
+        return none
+    }
+    # The keyboard went to another widget.
+    proc keyboard_moved() {
+        alloc p := self.now
+        if p == none or (p.how.keep ?? false) or window.within(self.wb.win.focused, p) { return none }
+        self.wb.win.after(0, proc() {
+            if self.now != p or window.within(self.wb.win.focused, p) or self.wb.win.top().kind != "base" { return none }
+            if self.wb.settings.get("workbench.quickOpen.closeOnFocusLost") == false { return none }
+            return self.end(p, none)
+        })
+        return none
+    }
+    # Ctrl, Shift or Alt came up.
+    proc let_go(name: String, held: Int) {
+        alloc p := self.now
+        if p == none or p.navigating == 0 { return none }
+        alloc bit := {ctrl: core.CTRL, alt: core.ALT, shift: core.SHIFT}[name] ?? 0
+        if bit == 0 or p.navigating & bit == 0 { return none }
+        # Shift alone only when nothing else is held: it goes back through the list
+        if bit == core.SHIFT and p.navigating != core.SHIFT { return none }
+        p.navigating := 0
+        return p.accept({held: 0, sure: true})
+    }
+    # One further in the list; while the keys (Ctrl ...) stay down it goes on, and the row is taken when they come up.
+    proc navigate(back: Bool, held: Int) {
+        if self.now == none { return none }
+        if held & (core.CTRL | core.ALT) != 0 { self.now.navigating := held & (core.CTRL | core.ALT) }
+        return self.now.go(back ? "previous" : "next")
+    }
+
+    # --- several questions ---
+
+    # Several questions, one after the other. `first` asks the first one:
+    #     proc(w) { w.pick(items, {hint: "Which kind?"}, proc(item) {
+    #         w.data.kind := item.text
+    #         w.then(proc(w) { w.input({hint: "Its name"}, proc(text) { w.data.name := text  w.finish() }) })
+    #     }) }
+    # Each has a button that goes back to the one before. how: title, steps (how many there will be), keep. fn gets w.data, or none when it was given up.
+    proc wizard(how: Dict, first: Proc, fn: Proc) {
+        alloc w := Wizard(self, how, fn)
+        w.then(first)
+        return w
+    }
+
+    # The commands with which one moves in it: their keys are those of VS Code (default_keys.omg).
+    proc start() {
+        alloc c := self.wb.commands
+        proc cmd(id, title, run) {
+            c.add(id, {title: title, run: proc(args) { return self.now == none ? none : run(self.now) }})
+            return none
+        }
+        proc held() { return self.wb.win.mods }
+        cmd("quickInput.accept", "", proc(p) { return p.accept({held: held()}) })
+        cmd("quickInput.acceptInBackground", "", proc(p) { return p.accept({held: held() & (core.SHIFT ^ 0xFF), background: true}) })
+        cmd("quickInput.hide", "", proc(p) { return p.close() })
+        for id, where in {"quickInput.next": "next", "quickInput.previous": "previous", "quickInput.first": "first", "quickInput.last": "last", "quickInput.pageNext": "page down", "quickInput.pagePrevious": "page up", "quickInput.nextSeparator": "next group", "quickInput.previousSeparator": "previous group"} { cmd(id, "", proc(p) { return p.go(where) }) }
+        cmd("quickInput.nextSeparatorWithQuickAccessFallback", "", proc(p) { return p.go(p.navigating != 0 ? "next" : "next group") })
+        cmd("quickInput.previousSeparatorWithQuickAccessFallback", "", proc(p) { return p.go(p.navigating != 0 ? "previous" : "previous group") })
+        cmd("quickInput.toggleCheckbox", "", proc(p) {
+            alloc k := p.win.focused
+            if k != none and k != p.list and k != p.field and has_key(k, "push") { return k.push() }
+            if p.list.focused() and p.list.on_button >= 0 { return p.push(p.list.at, p.list.on_button) }
+            return p.how.many ?? false ? p.toggle(p.list.at) : p.accept({held: 0})
+        })
+        cmd("quickInput.toggleHover", "", proc(p) {
+            if p.win.hint != none { return p.win.hide_hint() }
+            alloc it := p.current()
+            if it == none or (it.tip ?? "") == "" { return none }
+            alloc r := p.list.told(p.list.at).rect
+            p.list.tip := it.tip
+            return p.win.show_hint(p.list, [r[0] + theme.px(12), r[1], r[3]])
+        })
+        cmd("workbench.action.quickInputBack", "", proc(p) { return p.go_back() })
+        cmd("workbench.action.closeQuickOpen", "", proc(p) { return p.close() })
+        cmd("workbench.action.acceptSelectedQuickOpenItem", "", proc(p) { return p.accept({held: 0, sure: true}) })
+        cmd("workbench.action.focusQuickOpen", "", proc(p) { return p.win.set_focus(p.field) })
+        cmd("workbench.action.quickPickManyToggle", "", proc(p) { return p.how.many ?? false ? p.toggle(p.list.at) : none })
+        for each in ["", "InFilePicker", "InEditorPicker"] {
+            cmd("workbench.action.quickOpenNavigateNext" + each, "", proc(p) { return self.navigate(false, held()) })
+            cmd("workbench.action.quickOpenNavigatePrevious" + each, "", proc(p) { return self.navigate(true, held()) })
+        }
+        cmd("workbench.action.quickOpenSelectNext", "", proc(p) { return p.go("next") })
+        cmd("workbench.action.quickOpenSelectPrevious", "", proc(p) { return p.go("previous") })
+        c.add("workbench.action.alignQuickInputTop", {title: "Align Quick Input Top", category: "View", run: proc(args) { return self.set_spot(none) }})
+        c.add("workbench.action.alignQuickInputCenter", {title: "Align Quick Input Center", category: "View", run: proc(args) { return self.set_spot([0.5, 0.3]) }})
+        return none
+    }
+}
+
+class Wizard {
+    alloc data := {}
+    alloc path := []                   # the steps up to the one that is shown
+    alloc over := false
+    alloc turning := false             # one question makes way for another
+    proc init(quick, how, fn) {
+        self.quick := quick
+        self.how := how
+        self.fn := fn
+    }
+    proc then(step: Proc) {
+        append(self.path, step)
+        return self.ask()
+    }
+    proc ask() {
+        self.turning := true
+        alloc step := self.path[-1]
+        step(self)
+        self.turning := false
+        return none
+    }
+    proc back() {
+        if length(self.path) < 2 { return none }
+        list_pop(self.path)
+        return self.ask()
+    }
+    # The same question again, with other options.
+    proc again() { return self.ask() }
+    proc with(how: Dict): Dict {
+        alloc more := {title: self.how.title ?? "", step: length(self.path), steps: self.how.steps ?? 0, keep: self.how.keep ?? false, **how}
+        if length(self.path) > 1 { more.back := proc() { self.back() } }
+        return more
+    }
+    proc pick(items: List, how: Dict, fn: Proc) { return self.quick.pick(items, self.with(how), self.heard(fn)) }
+    proc input(how: Dict, fn: Proc) { return self.quick.input(self.with(how), self.heard(fn)) }
+    proc heard(fn: Proc): Proc {
+        return proc(value) {
+            if value != none { return fn(value) }
+            if not self.turning and not self.over { self.stop() }
+            return none
+        }
+    }
+    proc finish() {
+        self.over := true
+        alloc fn := self.fn
+        return fn(self.data)
+    }
+    proc stop() {
+        self.over := true
+        alloc fn := self.fn
+        return fn(none)
     }
 }

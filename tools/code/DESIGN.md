@@ -56,12 +56,12 @@ The head of each file says how it is used. In short:
 - `editors` (`work/groups.omg`): `open(uri or Page, {preview, side, selection, focus, group})`, `register(kind, ...)`, `active`, `editor()`, `on_active`.
 - `files` (`work/files.omg`): `open(uri)` -> model, `save`, `savers`, `readers`, `on_open`, `on_save`, `on_close`, `on_disk`.
 - `languages`: which language a file is in, its configuration, and providers (below).
-- `markers`: problems. `output.channel(name)`: logs. `status.add(...)`. `notify.info/warn/error/progress`. `quick.pick/input/add`. `storage`, `storage.of_folder`.
+- `markers`: problems. `output.channel(name)`: logs. `status.add(...)`. `notify.info/warn/error/progress`. `quick.pick/input/wizard/add` (its head lists all options). `ask(text, detail, [buttons], fn)`: a question that has to be answered. `storage`, `storage.of_folder`.
 - `layout.float(widget, fn)`: a widget over the rest. `win.after(ms, fn)`, `win.every`, `win.hear(handle, fn)`. `wb.editor()`: the editor that has the
   keyboard. `wb.new_editor(options)`: one more, for a diff, a peek, an input with colours.
 - `wb.folders`: the open folders; `on_folders`. `wb.on_start`: the window is there. `wb.on_quit`.
 
-Shared widgets: `work/tree.omg` (every list and tree), `work/input.omg` (every field), `work/look.omg` (colours `look.c["..."]`, `look.sign` for icons, fonts), `../ui`.
+Shared widgets: `work/tree.omg` (every list and tree), `work/input.omg` (every field), `work/tool.omg` (small buttons with an icon, the line for work that goes on), `work/look.omg` (colours `look.c["..."]`, `look.sign` for icons, fonts), `../ui`.
 
 ## The editor widget (`editor/editor.omg`)
 
