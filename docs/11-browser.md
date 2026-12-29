@@ -18,12 +18,13 @@ TLS and the ciphers and certificate checks under it, the HTML and CSS
 parsers, layout, the reading of TrueType fonts and the drawing of
 their letters, the PNG, JPEG, GIF and WebP decoders, the drawing of SVG,
 and the JavaScript engine with the document it shows to scripts. No library is linked in
-and no other program is started. `browser` is one executable of about
-10 MB, and `--target windows-x64` gives the same thing for Windows
-from Linux. The source is some 51,000 lines in 41 files, 19,000 of
+and no program of others is started. `browser` is one executable of about
+33 MB, and `--target windows-x64` gives the same thing for Windows
+from Linux. The source is some 119,000 lines in 143 files, 25,000 of
 them the JavaScript engine.
 
 - [Using it](#using-it)
+- [A page is locked in](#a-page-is-locked-in)
 - [The parts](#the-parts)
 - [Fetching](#fetching)
 - [What a page may do outside of itself](#what-a-page-may-do-outside-of-itself)
@@ -154,8 +155,9 @@ puts the caret there, and the arrows read on line by line.
 ## Windows
 
 There are no tabs: each page that is to stay open has a window of its own.
-Each window is a program of its own too, so a page that keeps one busy
-does not hold up the others. They share the logins and everything else under
+Each window is a program of its own too, and the page in it [another
+one](#a-page-is-locked-in), so a page that is busy holds up neither the other windows nor the
+address bar of its own. They share the logins and everything else under
 [What it remembers](#what-it-remembers).
 
 A link or a form that asks for a new window (`target="_blank"` or any name)
@@ -260,8 +262,8 @@ What is in the files is not encrypted: a program that runs as the same
 user can read them, and with the cookies be logged in as you are.
 
 Several browsers can run at the same time and share it. A login in one is
-one in the others a second later. What a site stores in `localStorage`
-the others see with the next page that they load. A crash of the browser
+one in the others a second later, and so is what a site stores in
+`localStorage`. A crash of the browser
 costs what was new in the last second (more where a page stores
 megabytes again and again: they are written at 100 KB a second), and a power cut what the system had
 not yet written to the disk, on Linux up to half a minute. What was there
@@ -273,6 +275,39 @@ nothing but the files that you save.
 Pages from the web cannot open the browser's own pages, so none of them
 can have you forget everything.
 
+## A page is locked in
+
+What a page brings along is written by strangers: its scripts, but also pictures and fonts
+that are made to trip whoever reads them. So the page on show runs in a
+process of its own, which **gives up all rights before it has seen the first byte of it**
+([ADR 49](adr/0049-pages-without-rights.md)). It cannot open a file, connect to
+anybody, start a program or see the screen. It has the document, draws it, and
+talks to the other half of the browser, which holds the cookies, the network and the window:
+
+```
+        the browser                                       a page
+ window, keys, address bar          ── clicks, keys ──>   HTML, CSS, scripts
+ cookies, storage, history          <── wants this ───    layout, letters, pictures
+ HTTP, TLS, certificates            ── bytes ────────>
+ files, clipboard, dialogs          <── its picture ──    no files, no network, no window
+```
+
+The browser does not believe what it hears. It knows which page it has started and whether
+the user has clicked, and what the page says of either counts for nothing. A page that
+says something senseless is ended. The next page has a new process, also when it is of the same site.
+
+| | |
+| - | - |
+| Linux, OMG OS | The kernel refuses everything (seccomp). |
+| macOS | A set of rules of the system ("pure-computation") does. |
+| Windows | **Not locked in.** The page has a process of its own there too, but with all rights of the user. |
+
+`browser --verbose --dump about:home` says which it is: "the page is locked in", or why not.
+
+What this does not do: a mistake in a reader of certificates or of HTTP is still one beside the
+cookies. And a page that has taken over its own process still has what is in this page: what
+you type into it, and what its site lets it ask for.
+
 ## The parts
 
 Each is a file in `tools/browser/` that can be imported and used alone;
@@ -281,7 +316,12 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `browser.omg` | 7,270 | The window: the bar, history, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
+| `browser.omg` | 2,960 | The browser: the window with its bar, history, the network, files, dialogs; which page is on show. |
+| `page.omg` | 5,790 | The process of a page: loading what belongs to it, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
+| `pages.omg`, `link.omg`, `door.omg` | 470 | Starting and ending these processes; what the two say to each other, and how it goes over. |
+| `guard.omg` | 330 | What a page may say and what it gets: every question of it is answered here. |
+| `pane.omg`, `confine.omg` | 170 | The page's end of the line, its picture; giving up the rights. |
+| `own.omg` | 40 | The pages of the browser itself, and when something goes wrong. |
 | `reach.omg` | 320 | A page without a mouse: the order of Tab, and where a text stands. |
 | `chosen.omg` | 1,030 | The text of a page as one can select it: which letter is under the mouse, where the words and lines are, what is copied. |
 | `ranges.omg` | 970 | The same for scripts: `Selection` and `Range`. |
@@ -382,7 +422,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `js/` | 24,600 | The JavaScript engine, eighteen files. See [JavaScript](#javascript). |
 | `util.omg`, `../lib/utf8.omg` | 440 | Helpers for strings and bytes. |
 
-A page goes through them in this order:
+A page goes through them in this order, the first two steps and the last in the browser, all others in the page's process:
 
 ```
 address ── url ──> net (tls) ──> bytes ── html ──> tree of elements
@@ -432,8 +472,9 @@ more headers are put into what it returns.
 
 ## What a page may do outside of itself
 
-A page comes from somebody the user need not trust, and runs in the same
-browser as the page of the bank. `site.omg` has the rules that keep them
+A page comes from somebody the user need not trust, and is shown by the same
+browser as the page of the bank. That it is [locked in](#a-page-is-locked-in) keeps it from the
+user's files; what it may ask the web for is another matter. `site.omg` has the rules that keep them
 apart. They are those of the standards that browsers share, and are
 looked at again for every redirect.
 
@@ -441,7 +482,7 @@ looked at again for every redirect.
 | - | - |
 | Reading | A script reads what its own origin has (the same scheme, host and port). Another origin has to say in its answer that it may (`Access-Control-Allow-Origin`, "CORS"), and once more when the user's cookies go along. |
 | Asking | What a form or a link could not send, such as `PUT`, JSON or a header of its own, is sent to another origin only after that has agreed to it in answer to an `OPTIONS` request. The answer is kept as long as it says, two hours at most. |
-| Files | A page from the web has no way to `file:` addresses: not as a link, a picture, a script or a redirect. Scripts never read files, not even those of a page that is a file itself. |
+| Files | A page from the web has no way to `file:` addresses: not as a link, a picture, a script or a redirect. Scripts never read files, not even those of a page that is a file itself. Such a page has pictures, style sheets, scripts and fonts beside it, by what they are called, and anything that another browser has saved with it (`NAME_files`). |
 | Headers | A script cannot set those that servers rely on: `Origin`, `Referer`, `Cookie`, `Host` and the others that the Fetch standard names. `Sec-Fetch-Site`, `-Mode` and `-Dest` tell the server who asks. |
 | The address bar | `history.pushState` and `replaceState` can change the path, the query and the fragment, never the origin. |
 | Where one comes from | Another origin hears only the origin of the page, and a server without HTTPS nothing about a page that had it. A page can ask for less or more with `Referrer-Policy`, `<meta name="referrer">`, `referrerpolicy` and `rel="noreferrer"`. |
@@ -1378,7 +1419,7 @@ none when the mouse leaves the window.
 What has the keyboard loses it when it is taken out of the page, hidden or
 switched off.
 
-A form that is to be sent goes through `send()` in `browser.omg`: is
+A form that is to be sent goes through `send()` in `page.omg`: is
 anything wrong (`invalid`), do the scripts agree (`submit`), what does it
 send (`formdata`), and where to. `forms.omg` knows the fields without the
 help of `dom.omg`, since forms work on pages without scripts too.
@@ -1504,6 +1545,16 @@ Vue and React to feel immediate on a page and not enough for a game.
 A good chain is remembered, so the second connection to a site does
 not check it again.
 
+That a page has a process of its own costs a little at the start. The best and the middle of twelve runs
+with `--screenshot`, before and after (29 December 2026):
+
+| | One process | Two |
+| - | ----------- | --- |
+| `about:home` | 37, 42 ms; 46 MB | 51, 55 ms; 58 MB |
+| A file with 6,000 paragraphs | 522, 552 ms; 161 MB | 513, 528 ms; 175 MB |
+
+Scrolling in a window shows 60 pictures a second with either.
+
 ## How it is tested
 
 `tests/browser.sh` (run by `tests/run.sh browser`) builds
@@ -1551,6 +1602,11 @@ JavaScript engine. Nothing in it needs the network or a screen.
   While this was written, its verdicts on 509 certificates from the
   public logs with the 313 lists they name were the same as those of
   Python's `cryptography` package.
+- **Pages that lie**: `tests/browser/liar.omg` is this browser with something else in the place of the
+  page's process. It says what a test has it say (`tests/browser/pages/js/lies/`): that it is another site,
+  that the user has clicked, that it wants a file, a cookie or a window, and things that make no
+  sense. The test looks at what it gets, which should be nothing, and whether the browser is still
+  there. `noise.omg` makes such messages up. 24 million of them did no harm while this was written.
 - **Sites**: 191 rules about who owns a name and what a page may have
   (`tests/browser/rules.txt`), 151 series of visits that set cookies in
   odd ways (`cookies.txt`), 198 lists of sources from which a page may
@@ -1721,8 +1777,8 @@ suite is under [What has been run](#what-has-been-run).
   (`ariaLabelledByElements` and its like) are missing. There are
   no documents of XML: `DOMParser` reads them as HTML. There is no
   `rejectionhandled` event. Requests are carried out one at a
-  time while the page waits. There are no `storage` events: a page does
-  not hear what another window puts into `localStorage`. Windows cannot
+  time while the page waits. There are no `storage` events: a page finds
+  what another window has put into `localStorage`, but is not told. Windows cannot
   reach each other (`opener`, `postMessage`).
 - **AVIF pictures.** Animated GIFs and WebPs stand still. `sizes="auto"` counts
   as not said, and the posters of videos are not shown. No video or
@@ -1751,7 +1807,7 @@ suite is under [What has been run](#what-has-been-run).
 - **In the window**: no tabs, no menu for the right button. What is
   copied is text without its look, and what is selected cannot be pulled
   elsewhere with the mouse. Pages and pictures are not cached on disk.
-- **On Windows**, the build is tested without a window (files, HTTP,
-  and the screenshot checksum, under Wine). The window itself uses the
-  same builtins as the video player, but the browser has not been
-  driven by hand there.
+- **On Windows** a page is not locked in. The build is tested without a window (files, HTTP,
+  and the screenshot checksum, under Wine), and a window was driven under Wine with clicks and keys.
+  Nobody has written down how it does on a real Windows.
+- **On macOS** a page is locked in by the rules of the system, which is tested without a window only.
