@@ -111,6 +111,7 @@ BESIDE=(
     crash
     archives
     keep
+    library
     kept
     parts
     keys
