@@ -12,10 +12,13 @@
 #   some    one has, but without macOS and Linux on ARM (scripts/ci-systems.sh)
 #   no      none has, or nobody can tell
 #
+# The dry run of a release (.github/workflows/release.yml) leaves the same kind of
+# mark with another word, "tried" for "tested". It has no "some".
+#
 # A mark counts only when it comes from a branch of this repository. In a fork
 # anybody could make one.
 #
-# Usage: scripts/ci-tested.sh TREE   with GITHUB_REPOSITORY and GH_TOKEN set
+# Usage: scripts/ci-tested.sh TREE [WORD]   with GITHUB_REPOSITORY and GH_TOKEN set
 set -u
 
 marks() {
@@ -25,8 +28,9 @@ marks() {
 }
 
 tree="${1:-}"
+word="${2:-tested}"
 if ! [[ "$tree" =~ ^[0-9a-f]{40,64}$ ]]; then echo no; exit 0; fi
 for how in all some; do
-    if marks "tested-$how-$tree" | grep -qx "tested-$how-$tree"; then echo "$how"; exit 0; fi
+    if marks "$word-$how-$tree" | grep -qx "$word-$how-$tree"; then echo "$how"; exit 0; fi
 done
 echo no
