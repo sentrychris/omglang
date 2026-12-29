@@ -108,7 +108,7 @@ emit [3, 20, 100] == [100, 20, 3]       # false
 - In place of a last parameter with options there are arguments with names: `resize(photo, sharp: false)` for
   `proc resize(photo, width := 800, sharp := true)`. A misspelt one is an error.
 - **`==` compares what is inside**, for lists and dicts too, and never turns a text into a
-  number: `1 == "1"` is false.
+  number: `1 == "1"` is false. No operator does: `"6" / 2` is a TypeError, `int("6") / 2` is 3.0.
 - `and` and `or` give `true` or `false`, not one of the values. For a default there is `??`.
 - `[]` and `{}` count as false, like `0`, `""` and `none`.
 - Whole numbers and those with a fraction are two kinds. Whole ones are exact up to 64 bits.
