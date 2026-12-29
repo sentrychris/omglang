@@ -4,7 +4,7 @@ For programs in OMG and the projects they belong to: it says what is wrong while
 builds and runs programs, and goes through them line by line.
 
 "Open a folder..." in the menu "File" opens a project, "New project..." makes one. The files
-are at the left; any program in OMG can be a file there. As in the
+are at the left. As in the
 [text editor](edit.md), a text that is not saved is there again the next time.
 
 ## While you write
@@ -32,7 +32,8 @@ A red line below a word is a mistake, a yellow one something to look at.
 - `Shift+F5`: ends it
 - `Ctrl+Shift+U`, `Ctrl+Shift+M`: what it has written, all problems
 
-"Terminal" in the menu "View" has a shell in the folder of the project. At the top you choose which program that is: the one you look at, or always the same.
+"Terminal" in the menu "View" has a shell in the folder of the project. At the top you choose
+which program is run: the one you look at, or always the same.
 "Arguments..." in the menu "Program" are the words behind its name.
 
 ## In the debugger
