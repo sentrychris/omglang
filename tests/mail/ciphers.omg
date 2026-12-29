@@ -1,0 +1,141 @@
+;;;omg
+
+# tests/mail/ciphers.omg pgp|smime make|read FOLDER: tools/pgp and tools/lib/envelope.omg with all kinds of keys
+# and ciphers. tests/mail/ciphers.py has made the keys, writes what this has to read in FOLDER/theirs, and
+# reads with GnuPG and openssl what this writes to FOLDER/ours.
+
+import "../../tools/browser/x509.omg" as x509
+import "../../tools/lib/envelope.omg" as envelope
+import "../../tools/lib/p12.omg" as p12
+import "../../tools/mail/lib/store.omg" as store
+import "../../tools/pgp/keys.omg" as keys
+import "../../tools/pgp/message.omg" as message
+import "../../tools/pgp/packets.omg" as packets
+import "std/files" as files
+import "std/path" as path
+import "std/str" as str
+
+alloc dir := args[3]
+proc bytes_in(name) { return store.whole(path.join(dir, name)) }
+proc put(name, b) { return files.save(path.join(dir, "ours/" + name), b) }
+alloc now := time_ms() // 1000                 # time of day: keys have an end
+alloc text := bytes_in("text")
+alloc st := {right: 0, wrong: 0}
+proc yes(what, is_so) {
+    if is_so { st.right += 1 } else {
+        st.wrong += 1
+        emit f"wrong: {what}"
+    }
+    return none
+}
+proc why(e) {
+    alloc t := f"{e}"
+    loop str.starts_with(t, "RuntimeError: ") { t := t[length("RuntimeError: "):] }
+    return t
+}
+# "rsa2" for "rsa2-signed.gpg".
+proc whose(name) { return str.split(str.split(name, ".")[0], "-")[0] }
+alloc names := sorted_names(read_dir(path.join(dir, "keys")))
+proc sorted_names(list) {
+    alloc out := []
+    for name in list { if not whose(name) in out { append(out, whose(name)) } }
+    return out
+}
+alloc has := {}
+
+# === OpenPGP =================================================================
+
+proc pgp_key(n) {
+    alloc k := keys.read(bytes_in(f"keys/{n}.sec"))[0]
+    alloc said := ""
+    try { keys.unlock(k, "Engine") } except e { said := why(e) }
+    yes(f"{n}: another password does not open it", said == keys.LOCKED)
+    keys.unlock(k, "engine")
+    alloc p := keys.read(bytes_in(f"keys/{n}.pub"))[0]
+    yes(f"{n}: the one for others is the same without its secret", p.print == k.print and length(p.parts) == length(k.parts) and not keys.has_secret(p) and keys.has_secret(k))
+    alloc again := keys.read(keys.write(k, "", ""))[0]
+    yes(f"{n}: as it is written again", again.print == k.print and length(again.parts) == length(k.parts) and length(again.people) == length(k.people))
+    alloc own := keys.read(keys.write(k, "other", ""))[0]
+    keys.unlock(own, "other")
+    yes(f"{n}: with its secret", own.parts[0].key.secret == k.parts[0].key.secret)
+    has[n] := k
+    return none
+}
+proc pgp_make() {
+    for n in names {
+        put(f"{n}.gpg", message.seal(text, [has[n]], none, now))
+        put(f"{n}-signed.gpg", message.seal(text, [has[n]], has[n], now))
+        put(f"{n}.sig", message.sign(text, has[n], now))
+    }
+    put("all.gpg", message.seal(text, [has[n] for n in names], has[names[0]], now))
+    alloc ada := keys.make([{name: "Ada Löve", mail: "ada@example.org"}, {name: "", mail: "office@example.org"}], now)
+    put("ada.sec", packets.armored("PRIVATE KEY BLOCK", keys.write(ada, "engine", "")))
+    put("ada.pub", packets.armored("PUBLIC KEY BLOCK", keys.write(ada, "", "")))
+    put("office.pub", keys.write(ada, "", "office@example.org"))
+    return put("ada.gpg", message.seal(text, [ada], ada, now))
+}
+proc pgp_file(f) {
+    alloc k := has[whose(f)]
+    alloc b := bytes_in("theirs/" + f)
+    if str.ends_with(f, ".sig") {
+        alloc r := message.check(text, message.signs(b), [k])
+        yes(f"{f} is right", length(r) == 1 and r[0].state == "right")
+        alloc other := text[:]
+        other[10] := other[10] ^ 1
+        return yes(f"{f}: not for another text", message.check(other, message.signs(b), [k])[0].state == "wrong")
+    }
+    alloc blocks := packets.unarmored(b)
+    if blocks != [] { b := blocks[0].data }
+    alloc r := message.open(b, [k])
+    if r == none { return yes(f"{f} opens", false) }
+    yes(f"{f} opens", r.text == text)
+    if str.contains(f, "signed") {
+        alloc c := message.check(r.text, r.signs, [k])
+        yes(f"{f}: its signature", length(c) == 1 and c[0].state == "right")
+    }
+    yes(f"{f}: not for others", message.open(b, [has[whose(f) == names[0] ? names[1] : names[0]]]) == none)
+    alloc at := length(b) - 60
+    b[at] := b[at] ^ 1
+    alloc said := ""
+    try { message.open(b, [k]) } except e { said := why(e) }
+    return yes(f"{f}: a change is seen ({said})", said in [message.CHANGED, packets.BROKEN])
+}
+
+# === S/MIME ==================================================================
+
+proc smime_key(n) {
+    alloc k := p12.read(bytes_in(f"keys/{n}.p12"), "engine")
+    has[n] := {key: k.key, cert: x509.parse(k.certs[0])}
+    return none
+}
+proc smime_make() {
+    for g in [false, true] {
+        alloc kind := g ? "gcm" : "cbc"
+        for n in names { put(f"{n}-{kind}.der", envelope.make(text, [has[n].cert], g)) }
+        put(f"all-{kind}.der", envelope.make(text, [has[n].cert for n in names], g))
+    }
+    return none
+}
+proc smime_file(f) {
+    alloc e := envelope.read(bytes_in("theirs/" + f))
+    alloc who := whose(f) == "all" ? names : [whose(f)]
+    for n in who {
+        alloc o := envelope.open(e, [has[n]])
+        yes(f"{f} opens for {n}", o != none and o.content == text)
+    }
+    if whose(f) != "all" { yes(f"{f}: not for others", envelope.open(e, [has[whose(f) == names[0] ? names[1] : names[0]]]) == none) }
+    if not e.proved { return none }
+    e.data[length(e.data) // 2] := e.data[length(e.data) // 2] ^ 1
+    alloc o := none
+    try { o := envelope.open(e, [has[who[0]]]) } except x { }
+    return yes(f"{f}: a change is seen", o == none)
+}
+
+alloc is_pgp := args[1] == "pgp"
+for n in names { if is_pgp { pgp_key(n) } else { smime_key(n) } }
+if args[2] == "make" { if is_pgp { pgp_make() } else { smime_make() } } else {
+    for f in read_dir(path.join(dir, "theirs")) {
+        try { if is_pgp { pgp_file(f) } else { smime_file(f) } } except e { yes(f"{f}: {why(e)}", false) }
+    }
+}
+emit f"{st.right} right, {st.wrong} wrong"
