@@ -2898,6 +2898,14 @@ alloc cc_loop_starts := []
 alloc cc_for_depth := 0
 alloc cc_local_scopes := [{}]  # stack of name dicts {name: true}
 alloc cc_module_counter := 0
+# For the REPL: is it that, which proc of the top level is being compiled and
+# its function-table key, and how far the numbers of modules and of classes went
+# in what was typed before.
+alloc cc_in_repl := false
+alloc cc_repl_proc := false
+alloc cc_repl_key := ""
+alloc cc_modules_before := 0
+alloc cc_classes_before := 0
 alloc cc_aug_counter := 0
 alloc cc_anon_counter := 0
 alloc cc_tmp_counter := 0
@@ -3237,6 +3245,7 @@ proc cc_mangle(name: String): String {
 # proc of the current module. (Calls to nested procs never get here;
 # they are value bindings and go through LOAD + CALL_VALUE.)
 proc cc_resolve_call_name(name: String): String {
+    if name == cc_repl_proc and cc_current_prefix == "" { return cc_repl_key }
     return cc_mangle(name)
 }
 
@@ -4238,9 +4247,12 @@ proc cc_is_value_binding(name: String): Bool {
 }
 
 # Is a call of this name a call of what a variable holds? A variable of the top
-# level may be declared further down.
+# level may be declared further down. In the REPL a proc can be typed later, and
+# be typed again: who calls it means what the name holds then. (It calls itself
+# directly all the same, so that `return f(n - 1)` needs no stack.)
 proc cc_calls_value(name: String): Bool {
     if cc_is_value_binding(name) { return true }
+    if cc_in_repl and cc_current_prefix == "" { return cc_repl_proc != name }
     return has_key(cc_file_top_names, name) and has_key(cc_proc_arity, cc_resolve_call_name(name)) == false
 }
 
@@ -8153,9 +8165,6 @@ proc cc_compile_class(stmt: List): Bool {
 
     cc_need_class_helpers := true
     alloc cid := cc_next_tmp()
-    loop has_key(cc_local_scopes[0], "__cls_" + cid + "_f$" + cls_name + "$fields") {
-        cid := cc_next_tmp()
-    }
     # The procs of the class are __cls_<number>_<kind>$<class>$<name>;
     # display_name in backend.omg turns that into what people read.
     alloc cls_procs := "__cls_" + cid
@@ -9034,6 +9043,16 @@ proc compile_stmt(stmt: List): Bool {
             own_scope[name] := true
             append(cc_nested_procs, [name, mangled, length(cc_local_scopes)])
         }
+        alloc typed := cc_in_repl and nested == false and cc_current_prefix == ""
+        if typed {
+            # A name of its own for each proc that is typed: a value that
+            # holds an older one goes on meaning that.
+            cc_module_counter := cc_module_counter + 1
+            mangled := "__mod_" + cc_module_counter + "__" + name
+            cc_set_arity(mangled, params, sig)
+            cc_repl_proc := name
+            cc_repl_key := mangled
+        }
         alloc body_pair := compile_function_body(params, body, sig, name)
         alloc body_code := body_pair[0]
         alloc body_lines := body_pair[1]
@@ -9049,6 +9068,11 @@ proc compile_stmt(stmt: List): Bool {
         }
         cc_current_line := stmt[4]
         cc_emit(["MAKE_FUNC", mangled])
+        if typed {
+            cc_repl_proc := false
+            cc_emit(["LOAD", mangled])
+            cc_emit(["STORE_LOCAL", name])
+        }
         if own_name != true {
             own_scope[name] := own_name
             cc_emit(["LOAD", name])
@@ -9661,6 +9685,7 @@ proc cc_optimize_code(code: [List], funcs: [List], lines: [[Int]]): [[List]] {
 # Drive a full program compilation. Returns [final_code, funcs_list], where
 # funcs_list is a list of [name, params, address] sorted by name.
 proc compile_program_node(ast: [List], file: String): [List] {
+    cc_in_repl := false
     return compile_program_node_seeded(ast, file, [])
 }
 
@@ -9684,10 +9709,10 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
         kg_i := kg_i + 1
     }
     cc_local_scopes := [top_scope]
-    cc_module_counter := 0
+    cc_module_counter := cc_modules_before
     cc_aug_counter := 0
     cc_anon_counter := 0
-    cc_tmp_counter := 0
+    cc_tmp_counter := cc_classes_before
     cc_comp_renames := []
     cc_finally_stack := []
     cc_skip_top_dup_check := false
@@ -10092,7 +10117,19 @@ proc cc_absolute_normalised(path: String): String {
 # here, leaving the in-memory `code` indistinguishable from what
 # parse_bytecode would have produced.
 proc compile_source(text: String, file_path: String): [List] {
-    return compile_source_with_globals(text, file_path, [], [])
+    cc_known_procs := {}
+    alloc compiled := cc_compile_text(text, file_path, [], false)
+    return [cc_decode_floats(compiled[0]), compiled[1], compiled[2], compiled[3]]
+}
+
+proc cc_compile_text(text: String, file_path: String, known_globals: [String], in_repl: Bool): [List] {
+    alloc tokens := tokenize(text, file_path)
+    alloc ast := parse_program(file_path, tokens)
+    cc_record_asts := false
+    cc_parsed_units := []
+    cc_in_repl := in_repl
+    cc_repl_proc := false
+    return compile_program_node_seeded(ast, file_path, known_globals)
 }
 
 # REPL entry point: like compile_source but pre-seeds the outermost
@@ -10104,11 +10141,13 @@ proc compile_source(text: String, file_path: String): [List] {
 proc compile_source_with_globals(text: String, file_path: String, known_globals: [String], known_procs: List): [List] {
     cc_known_procs := {}
     cc_add_names(cc_known_procs, known_procs)
-    alloc tokens := tokenize(text, file_path)
-    alloc ast := parse_program(file_path, tokens)
-    cc_record_asts := false
-    cc_parsed_units := []
-    alloc compiled := compile_program_node_seeded(ast, file_path, known_globals)
+    alloc compiled := cc_compile_text(text, file_path, known_globals, true)
+    # The procs of this turn stay, and two that are nested, or in modules or
+    # classes, can have one name. These numbers are what keeps them apart.
+    if length(compiled[1]) > 0 {
+        cc_modules_before := cc_module_counter
+        cc_classes_before := cc_tmp_counter
+    }
     # Pass the source-file table + per-instruction line map through to
     # the caller alongside the code/funcs so the OMG-native driver
     # can build the same traceback the Rust runtime does.
