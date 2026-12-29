@@ -19,7 +19,7 @@ look() {
     echo "On the screen:"
     tail -c 1500 $said
     # What the window that this is about has said (also in tests/sticks and tests/installer)
-    for more in /tmp/said-ada-locked /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents /tmp/said-films; do
+    for more in /tmp/said-ada-locked /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents /tmp/said-films /tmp/said-software; do
         [ -e $more ] && echo "$more:" && tail -c 1500 $more
     done
     tail -n 5 /var/log/desktop.log
@@ -263,6 +263,29 @@ HOME=/home/ada PATH=/bin:/home/ada/.local/bin ada /bin/sh -c 'omg-pkg source new
 cd hi && omg-pkg publish ../source && cd .. && omg-pkg source add home source && omg-pkg install hi && hi && omg-pkg installed' > /check/package.out 2>&1
 uname -s > /check/uname.out
 say compiled
+
+# Then everybody gets it: Ada says her password, in a terminal and in the window.
+adas() { HOME=/home/ada PATH=/bin:/opt/bin:/home/ada/.local/bin OMG_LOGIN=/run/login/1000 ada "$@"; }
+bobs() { HOME=/tmp PATH=/bin:/opt/bin /check/as 1001 1001 1001 "$@"; }
+adas /bin/omg-pkg uninstall hi > /dev/null
+TYPIST_MS=90000 adas /check/typist assword engine -- /bin/omg-pkg install --everybody hi > /check/everybody 2>&1
+{
+    bobs hi
+    bobs /bin/omg-pkg uninstall --everybody hi
+    bobs /bin/omg-pkg installed --everybody
+    ls -l /opt/bin/hi /opt/share/omg-pkg/hi.toml | awk '{ print $1, $3, $4, $NF }'
+} > /check/others 2>&1
+adas /bin/sh -c 'cd /home/ada/program/hi && sed -i "s/0.1.0/0.2.0/" omg.toml && sed -i "s/Hello/Hello again/" main.omg && omg-pkg publish ../source' > /dev/null 2>&1
+adas /bin/env OMG_OUTLINE=/tmp/said /bin/software &
+until grep -q 'option "hi"' /tmp/said-software 2> /dev/null; do sleep 0.2; done
+until_said 'button "Software" .*\[open\]'
+say software
+until grep -q 'dialog "Install hi for everybody"' /tmp/said-software; do sleep 0.2; done
+say "software password"
+until grep -q 'version = "0.2.0"' /opt/share/omg-pkg/hi.toml; do sleep 0.2; done
+{ bobs hi; bobs /bin/omg-pkg installed --everybody; } > /check/others-later 2>&1
+say "for everybody"
+while ps -e -o comm= | grep -q -x software; do sleep 0.2; done
 
 # What is done at set times is done as Ada, and goes on when she logs out. What
 # she leaves running herself does not.

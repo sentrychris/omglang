@@ -78,6 +78,7 @@ mkdir "$OSS_W/songs" "$OSS_W/silence"
 "$OSS_W/parts" "$OSS_W/silence" -60 -60 -60 > /dev/null
 "$OMG_NATIVE" --build tools/unix/sleep.omg "$OSS_W/sleep" > /dev/null
 "$OMG_NATIVE" --build tests/os-system/as.omg "$OSS_W/as" > /dev/null
+"$OMG_NATIVE" --build tests/login/typist.omg "$OSS_W/typist" > /dev/null
 "$OMG_NATIVE" --build tests/desktop/hang.omg "$OSS_W/hang" > /dev/null
 # A printer beside the machine, at a port that is free: 10.0.2.2 is this computer.
 "$OMG_NATIVE" --build tests/print/printer.omg "$OSS_W/printer" > /dev/null
@@ -104,7 +105,7 @@ echo "servers = [\"10.0.2.2:$(sed -n 's/^port //p' "$OSS_W/server.out")\"]" > "$
 "$OMG_NATIVE" --build tests/fixtures/os/usb_wifi.omg "$OSS_W/usb_wifi" > /dev/null
 "$OMG_NATIVE" --build tests/wifi/point.omg "$OSS_W/wifi-point" > /dev/null
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --add "$OSS_W/time.toml=etc/time.toml" \
-    --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add "$OSS_W/eat=check/eat" --add tests/pdf/files/paper.pdf=check/paper.pdf --add "$OSS_W/form.pdf=check/form.pdf" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
+    --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/typist=check/typist" --add "$OSS_W/hang=check/hang" --add "$OSS_W/eat=check/eat" --add tests/pdf/files/paper.pdf=check/paper.pdf --add "$OSS_W/form.pdf=check/form.pdf" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
     --add tests/crash/stopped=check/stopped \
     "$OSS_W/os" 2>&1)
@@ -331,6 +332,13 @@ oss_check little "she is told when memory is nearly used up"
 oss_check eaten "and which program the kernel has ended then"
 oss_check copied "files are copied, also to a stick"
 oss_check compiled "a program is compiled and runs"
+oss_check software "the window for programs opens"
+# to its list, the only program in it, and its first button: Update
+oss_keys tab tab down tab ret
+oss_check "software password" "it asks for the password before it changes something for everybody"
+oss_keys e n g i n e ret
+oss_check "for everybody" "and then everybody has the new version"
+oss_keys alt-f4
 oss_check heard "two programs play at once"
 oss_check playing "songs are played"
 oss_keys audionext
@@ -401,6 +409,15 @@ to Bob.txt" "$(oss_file check/letters)"
 assert_eq "a program compiled on OMG OS runs there" "compiled here: 42" "$(oss_file check/hello.out)"
 assert_eq "and so does one that omg-pkg builds and installs" "hi 0.1.0 is installed: hi|Hello|hi 0.1.0 (home): hi|" \
     "$(oss_file check/package.out | tail -n 3 | tr '\n' '|')"
+assert_eq "omg-pkg installs for everybody, after a password" "Password of ada: |hi 0.1.0 is installed: hi" \
+    "$(oss_file check/everybody | tr -d '\r' | grep -e assword -e 'is installed: ' | tr '\n' '|' | sed 's/|$//')"
+assert_eq "somebody else can start it, and may not change it" "Hello
+omg-pkg: only root can do that for everybody: start omg-pkg as root
+hi 0.1.0 (home): hi
+-rwxr-xr-x root root /opt/bin/hi
+-rw-r--r-- root root /opt/share/omg-pkg/hi.toml" "$(oss_file check/others)"
+assert_eq "the window has brought it up to date" "Hello again
+hi 0.2.0 (home): hi" "$(oss_file check/others-later)"
 assert_eq "it says what it is" "OMG-OS" "$(oss_file check/uname.out)"
 oss_reads=
 [ ${#oss_dots[@]} = 0 ] || oss_reads="ada:omg-reader "

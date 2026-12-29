@@ -23,9 +23,11 @@ import "../../pkg/source.omg" as source
 import "../../pkg/disk.omg" as disk
 import "../../pkg/home.omg" as home
 import "../../pkg/programs.omg" as programs
+import "../../pkg/everybody.omg" as shared
 import "../../draw/image.omg" as image
 import "../files/opener.omg" as opener
 import "work.omg" as work
+import "everybody.omg" as everybody
 
 # say in these: 1
 alloc PAGES := [["All programs", "list"], ["Installed", "check"], ["Sources", "globe"]]
@@ -66,21 +68,27 @@ proc buttons_in(w) {
 }
 
 # `o` has `start`, which does the work: work.start, or for tests something
-# that answers at once.
+# that answers at once. And `rights`, a login/rights.Rights, through which
+# programs are installed for everybody, or none where there is no login
+# service.
 class Software {
     proc init(win, o) {
         self.win := win
         self.start := o.start
         self.to := programs.place("")
+        self.everybodys := shared.place()
+        self.helper := none            # what installs for everybody (everybody.omg)
+        self.may := false              # change the system
         self.task := none              # the work that goes on
         self.doing := ""               # the name of the package it is about
-        self.queue := []               # the keys of those to install after this
+        self.queue := []               # those to install after this: {key, all}, `all` for everybody
         self.fetched := false
         self.opened := []              # programs that somebody has opened here
         self.problems := []
         self.rows := []
         self.chosen := ""              # "clock home"
         self.sources := {}
+        self.read_from := {}           # those, and the sources of everybody's programs
         self.page := ALL
 
         self.pages := ui.set(ui.List("Pages", [{text: say.of(p[0]), icon: p[1]} for p in PAGES], proc(l) { return self.turn(l.at) }), {width: 160, row: 34})
@@ -97,7 +105,7 @@ class Software {
 
         win.show(ui.set(ui.Row([self.pages, self.middle, self.beside]), {pad: 12, gap: 14}))
         try {
-            for n in programs.recover(self.to) { append(self.problems, say.fill("{1}: an update that was cut off is finished now", [n])) }
+            work.recovered(programs.recover(self.to), proc(x) { return append(self.problems, x.problem) })
         } except e { append(self.problems, work.plain(e)) }
         self.pages.set_at(ALL)
         self.turn(ALL)
@@ -105,7 +113,14 @@ class Software {
         win.shortcut("Ctrl+F", proc() { return win.set_focus(self.search) })
         win.shortcut("F5", proc() { return self.fetch() })
         win.set_focus(self.search)
-        if length(dict_keys(self.sources)) > 0 { self.fetch() }
+        if o.rights == none { return self.fetch() }
+        self.helper := everybody.Everybody(proc(title, on_bytes, on_end) { return o.rights.run(title, [*home.again(), "--everybody"], on_bytes, on_end) }, o.start)
+        # The lists to fetch are other ones for somebody who looks after everybody's programs.
+        o.rights.ask({"do": "me"}, proc(me) {
+            self.may := me.ok and me.admin
+            self.refresh()
+            return self.fetch()
+        })
     }
 
     # --- what there is ---
@@ -118,35 +133,53 @@ class Software {
             self.sources := {}
             self.problems := [work.plain(e)]
         }
-        alloc mine := {}
-        alloc all := {}
-        for r in programs.installed(self.to) {
-            mine[r.name] := r
-            all[r.name] := r
-        }
-        for s in dict_keys(self.sources) {
-            alloc l := source.known_list(self.sources[s])
-            self.lists[s] := l
+        # A person's own programs, and those for everybody. Of a package that is
+        # both, the person's own is shown: they can do more with it.
+        alloc own := {}
+        alloc theirs := {}
+        for r in programs.installed(self.to) { own[r.name] := r }
+        for r in programs.installed(self.everybodys) { theirs[r.name] := r }
+        alloc rest := [{**own}, {**theirs}]
+        # Somebody who looks after everybody's programs may not know where
+        # one of them came from. It can be updated all the same.
+        alloc known := self.may ? shared.sources(self.sources) : self.sources
+        self.read_from := known
+        for s in dict_keys(known) {
+            alloc l := source.known_list(known[s])
+            alloc unknown := not has_key(self.sources, s)
+            if not unknown { self.lists[s] := l }
             if l == none { continue }
             for n in dict_keys(l.packages) {
                 alloc good := [x for x in l.packages[n] if x.withdrawn == "" and length(x.programs) > 0]
                 if length(good) == 0 { continue }
                 alloc x := good[length(good) - 1]
-                alloc r := has_key(mine, n) and programs.source_of(mine[n], self.sources) == s ? mine[n] : none
-                if r != none { dict_delete(mine, n) }
-                append(self.known, {key: f"{n} {s}", name: n, title: x.title != "" ? x.title : n, about: x.description, source: s, x: x, mine: r, other: r == none and has_key(all, n) ? all[n] : none})
+                alloc r := has_key(own, n) and programs.source_of(own[n], known) == s ? own[n] : none
+                alloc t := has_key(theirs, n) and programs.source_of(theirs[n], known) == s ? theirs[n] : none
+                if unknown and t == none { continue }
+                if r != none { dict_delete(rest[0], n) }
+                if t != none { dict_delete(rest[1], n) }
+                append(self.known, {
+                    key: f"{n} {s}", name: n, title: x.title != "" ? x.title : n, about: x.description, from: known[s], x: x, mine: r ?? t, shared: r == none and t != none, both: r != none and t != none,
+                    # and the same package from another source
+                    other: r == none and has_key(own, n) ? own[n] : none, their_other: t == none and has_key(theirs, n) ? theirs[n] : none
+                })
             }
         }
         # installed, and in no source: from a directory, or its source is gone
-        for n in dict_keys(mine) {
-            append(self.known, {key: n + " ", name: n, title: mine[n].title != "" ? mine[n].title : n, about: mine[n].description, source: "", x: none, mine: mine[n], other: none})
+        for i, some in rest {
+            for n in dict_keys(some) {
+                append(self.known, {key: n + (i == 0 ? " " : "  "), name: n, title: some[n].title != "" ? some[n].title : n, about: some[n].description, from: none, x: none, mine: some[n], shared: i == 1, both: false, other: none, their_other: none})
+            }
         }
         self.known := ordered(self.known)
         return true
     }
 
     proc is_newer(p) { return p.mine != none and p.x != none and version.compare(p.x.version, p.mine.version) > 0 }
-    proc newer() { return [p for p in self.known if self.is_newer(p)] }
+    # The same, and this user can do something about it.
+    proc can_update(p) { return self.is_newer(p) and (self.may or not p.shared) }
+    proc newer() { return [p for p in self.known if self.can_update(p)] }
+    proc place_of(p) { return p.shared ? self.everybodys : self.to }
 
     # The rows of the page, as far as they fit what is searched for.
     proc fill() {
@@ -161,7 +194,7 @@ class Software {
                 if word != "" and not str.contains(order.plain(f"{p.title} {p.name} {p.about}"), word) { continue }
                 append(self.rows, p)
             }
-            self.list.set_items([{text: p.title, icon: p.mine == none ? "package" : picture_of(self.to, p.mine), note: self.page == MINE ? (self.is_newer(p) ? say.of("update") : version.text(p.mine.version)) : p.about} for p in self.rows])
+            self.list.set_items([{text: p.title, icon: p.mine == none ? "package" : picture_of(self.place_of(p), p.mine), note: self.page == MINE ? (self.can_update(p) ? say.of("update") : version.text(p.mine.version)) : p.about} for p in self.rows])
         }
         self.list.empty := self.nothing()
         alloc at := -1
@@ -253,11 +286,11 @@ class Software {
     proc tell_program(p) {
         self.about.add(ui.set(ui.Label(p.title), {kind: "title", wrap: true}))
         if p.about != "" { self.about.add(ui.paragraph(p.about)) }
-        if self.doing == p.key or p.key in self.queue {
+        if self.doing == p.key or self.waits(p) {
             if self.doing != p.key {
                 self.about.add(ui.paragraph("Waits for its turn"))
                 self.about.add(ui.Row([ui.Button("Cancel", proc() {
-                    self.queue := [k for k in self.queue if k != p.key]
+                    self.queue := [q for q in self.queue if q.key != p.key]
                     return self.tell()
                     }), ui.Space()]))
             } else {
@@ -267,17 +300,20 @@ class Software {
             }
         } else {
             alloc buttons := []
-            if p.mine != none and self.opens(p) != none { append(buttons, ui.set(ui.Button("Open", proc() { return self.open(p) }), {primary: not self.is_newer(p)})) }
-            if p.mine == none { append(buttons, ui.set(ui.Button("Install", proc() { return self.ask_install(p) }), {primary: true})) }
-            if self.is_newer(p) { append(buttons, ui.set(ui.Button("Update", proc() { return self.install(p, false) }), {primary: true})) }
-            if p.mine != none { append(buttons, ui.Button("Remove…", proc() { return self.ask_remove(p) })) }
-            self.about.add(ui.Flow(buttons))
+            if p.mine != none and self.opens(p) != none { append(buttons, ui.set(ui.Button("Open", proc() { return self.open(p) }), {primary: not self.can_update(p)})) }
+            if p.mine == none { append(buttons, ui.set(ui.Button("Install", proc() { return self.ask_install(p, false) }), {primary: true})) }
+            if self.can_update(p) { append(buttons, ui.set(ui.Button("Update", proc() { return self.install(p, false, p.shared) }), {primary: true})) }
+            if p.x != none and self.may and not p.shared and not p.both { append(buttons, ui.Button("Install for everybody…", proc() { return self.ask_install(p, true) })) }
+            if p.mine != none and (self.may or not p.shared) { append(buttons, ui.set(ui.Button("Remove…", proc() { return self.ask_remove(p) }), {enabled: not p.shared or self.task == none})) }
+            if length(buttons) > 0 { self.about.add(ui.Flow(buttons)) }
         }
+        if p.shared { self.about.add(ui.paragraph("Everybody who uses this computer has it.")) }
+        if p.both { self.about.add(ui.paragraph("Everybody who uses this computer has it, and you have one of your own besides. You can remove yours.")) }
         alloc commands := p.mine != none ? p.mine.programs : p.x.programs
         self.fact(say.of("Installed version"), p.mine == none ? "" : version.text(p.mine.version))
         self.fact(p.mine == none ? say.of("Version") : say.of("Newest version"), p.x == none or p.mine != none and not self.is_newer(p) ? "" : version.text(p.x.version))
         self.fact(length(commands) == 1 ? say.of("Command") : say.of("Commands"), say.joined(commands))
-        self.fact(say.of("Source"), p.source != "" ? p.source : (p.mine.source == "" ? p.mine.url : say.fill("{1}, which is not known any more", [p.mine.source])))
+        self.fact(say.of("Source"), p.from != none ? p.from.name : (p.mine.source == "" ? p.mine.url : say.fill("{1}, which is not known any more", [p.mine.source])))
         if p.x != none {
             self.fact(say.of("License"), p.x.license)
             self.fact(say.of("Website"), p.x.website)
@@ -302,7 +338,13 @@ class Software {
 
     # Begin it: `then(x)` is called with the last line, {done} or {failed}.
     # `key`: that of the program it is about.
-    proc begin(words, key, line, then) {
+    proc begin(words, key, line, then) { return self.work(proc(tell) { return self.start(words, tell) }, key, line, then) }
+
+    # The same for everybody: `request` is one for everybody.omg.
+    proc begin_all(title, request, key, line, then) { return self.work(proc(tell) { return self.helper.begin(title, request, tell) }, key, line, then) }
+
+    # `start(tell)` gives the task.
+    proc work(start, key, line, then) {
         self.doing := key
         self.now := ui.set(ui.Label("starting"), {wrap: true, role: "status"})
         proc tell(x) {
@@ -324,7 +366,7 @@ class Software {
         }
         self.again.enable(false)
         try {
-            self.task := self.start(words, tell)
+            self.task := start(tell)
         } except e {
             # it may have been done already, and `task` is what tells that
             tell({failed: work.plain(e)})
@@ -344,54 +386,65 @@ class Software {
         return self.win.after(60, proc() { return self.look() })
     }
 
+    proc waits(p) { return length([q for q in self.queue if q.key == p.key]) > 0 }
+
     proc next() {
         if self.task != none or length(self.queue) == 0 { return none }
-        alloc key := self.queue[0]
+        alloc q := self.queue[0]
         self.queue := self.queue[1:]
         for p in self.known {
-            if p.key == key and (p.mine == none or self.is_newer(p)) { return self.install(p, false) }
+            if p.key == q.key and (p.mine == none or self.is_newer(p) or q.all and not p.shared) { return self.install(p, false, q.all) }
         }
         return self.next()
     }
 
     proc fetch() {
-        if length(dict_keys(self.sources)) == 0 or self.task != none { return none }
+        if length(dict_keys(self.read_from)) == 0 or self.task != none { return none }
         self.problems := []
-        return self.begin(["lists"], "", proc(x) { return none }, proc(x) {
+        return self.begin(["lists", *(self.may ? ["everybody"] : [])], "", proc(x) { return none }, proc(x) {
             self.fetched := true
             if has_key(x, "failed") { append(self.problems, x.failed) }
             return none
         })
     }
 
-    proc ask_install(p) {
-        if p.other == none { return self.install(p, false) }
-        alloc o := p.other
-        return ui.confirm(self.win, say.fill("Install {1} from {2} instead?", [p.title, p.source]), say.fill("{1} from {2} goes, because there can be only one that is called {3}.", [f"{o.title != "" ? o.title : o.name} {version.text(o.version)}", o.source != "" ? o.source : o.url, p.name]), "Install", true, proc() { return self.install(p, false) })
+    proc ask_install(p, all) {
+        alloc o := all ? p.their_other : p.other
+        if o == none { return self.install(p, false, all) }
+        return ui.confirm(self.win, say.fill("Install {1} from {2} instead?", [p.title, p.from.name]), say.fill("{1} from {2} goes, because there can be only one that is called {3}.", [f"{o.title != "" ? o.title : o.name} {version.text(o.version)}", o.source != "" ? o.source : o.url, p.name]), "Install", true, proc() { return self.install(p, false, all) })
     }
 
-    proc install(p, instead) {
+    # `all`: for everybody.
+    proc install(p, instead, all) {
         if self.task != none {
-            append(self.queue, p.key)
+            append(self.queue, {key: p.key, all: all})
             return self.tell()
         }
         self.problems := []
         alloc clash := []
-        return self.begin(["install", p.name, p.source, *(instead ? ["instead"] : [])], p.key, proc(x) {
+        proc line(x) {
             if has_key(x, "clash") { clash := x.clash }
             return none
-            }, proc(x) {
-                if has_key(x, "failed") {
-                    if x.failed != work.STOPPED { ui.message(self.win, say.fill("{1} could not be installed", [p.title]), say.raised(x.failed), "error") }
-                } elif length(clash) > 0 {
-                    ui.confirm(self.win, say.fill("Install {1} all the same?", [p.title]), say.together([say.sentence(say.joined(clash)), say.fill("After the installation you get what {1} brings instead.", [p.title])]), "Install", true, proc() { return self.install(p, true) })
-                }
-                return none
-        })
+        }
+        proc then(x) {
+            if has_key(x, "failed") {
+                if x.failed != work.STOPPED { return ui.message(self.win, say.fill("{1} could not be installed", [p.title]), say.raised(x.failed), "error") }
+                # who does not say their password now is not asked for the next one
+                self.queue := [q for q in self.queue if not q.all]
+            } elif length(clash) > 0 {
+                ui.confirm(self.win, say.fill("Install {1} all the same?", [p.title]), say.together([say.sentence(say.joined(clash)), say.fill("After the installation you get what {1} brings instead.", [p.title])]), "Install", true, proc() { return self.install(p, true, all) })
+            } elif all and p.mine != none and not p.shared {
+                # what everybody has, this user need not have once more
+                self.uninstall(p)
+            }
+            return none
+        }
+        if not all { return self.begin(["install", p.name, p.from.name, *(instead ? ["instead"] : [])], p.key, line, then) }
+        return self.begin_all(say.fill("Install {1} for everybody", [p.title]), {"do": "install", name: p.name, version: version.text(p.x.version), source: p.from, instead: instead}, p.key, line, then)
     }
 
     proc update_all() {
-        self.queue := [p.key for p in self.newer() if p.key != self.doing]
+        self.queue := [{key: p.key, all: p.shared} for p in self.newer() if p.key != self.doing]
         self.next()
         return self.tell()
     }
@@ -419,7 +472,7 @@ class Software {
         for f in dict_keys(p.mine.files) {
             if not str.starts_with(f, "share/applications/") { continue }
             try {
-                alloc a := apps.parse(utf8.clean(string_bytes(read_file(f"{self.to.share}/{f[6:]}"))), p.name, say.locale())
+                alloc a := apps.parse(utf8.clean(string_bytes(read_file(f"{self.place_of(p).share}/{f[6:]}"))), p.name, say.locale())
                 if a != none and a.shown and not a.terminal and not a.gone { return apps.command(a, []) }
             } except { }
         }
@@ -450,14 +503,25 @@ class Software {
     }
 
     proc ask_remove(p) {
-        return ui.confirm(self.win, say.fill("Remove {1}?", [p.title]), "The program goes. What you made with it stays.", "Remove", true, proc() {
+        return ui.confirm(self.win, say.fill("Remove {1}?", [p.title]), p.shared ? "Nobody who uses this computer has it any more then. What they made with it stays." : "The program goes. What you made with it stays.", "Remove", true, proc() {
             self.problems := []
-            try {
-                for f in programs.uninstall(self.to, p.name) { append(self.problems, say.fill("{1} stays, because somebody changed it", [f])) }
-            } except e { ui.message(self.win, say.fill("{1} could not be removed", [p.title]), say.raised(work.plain(e)), "error") }
-            return self.refresh()
+            if not p.shared {
+                self.uninstall(p)
+                return self.refresh()
+            }
+            return self.begin_all(say.fill("Remove {1} for everybody", [p.title]), {"do": "uninstall", name: p.name}, "", proc(x) { return none }, proc(x) {
+                if has_key(x, "failed") and x.failed != work.STOPPED { self.not_removed(p, x.failed) }
+                return none
+            })
         })
     }
+    proc uninstall(p) {
+        try {
+            work.stays(programs.uninstall(self.to, p.name), proc(x) { return append(self.problems, x.problem) })
+        } except e { self.not_removed(p, work.plain(e)) }
+        return none
+    }
+    proc not_removed(p, why) { return ui.message(self.win, say.fill("{1} could not be removed", [p.title]), say.raised(why), "error") }
 
     # --- sources ---
 
