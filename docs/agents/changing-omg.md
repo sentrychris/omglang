@@ -320,13 +320,12 @@ Before a pull request, with your commits on a branch on GitHub (`bin/` need not 
 
 ```sh
 scripts/try.sh                       # the suites for the language, on Windows and ARM
-scripts/try.sh --on windows kinds    # one suite on one system: linux, windows, arm, intel-mac, mac
+scripts/try.sh --on windows kinds    # one suite on one system (linux, windows, windows-arm, arm, intel-mac, mac)
 scripts/try.sh --read                # how it is getting on, and what failed
 ```
 
-All tries share a few machines, one after the other, because pull requests need them too, and there is one
-Mac of each kind. So name the suites that you need. `intel-mac` is easier to get, but omg goes through C
-on it; `mac` is for machine code on ARM.
+All tries share a few machines, because pull requests need them too, and there are least Macs. So name the
+suites that you need. `intel-mac` is easier to get than `mac`, which is for machine code on ARM.
 
 ## Testing Windows and other systems from Linux
 
