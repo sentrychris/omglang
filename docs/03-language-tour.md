@@ -71,12 +71,12 @@ alloc [head, [mid, _]] := [1, [2, 3]]
 
 This catches typos. Without `alloc`, a misspelled name like `cont` instead
 of `count` would either silently create a new binding or shadow the outer
-one. With `:=` requiring prior declaration, the typo errors immediately:
+one. With `:=` requiring a declaration, a program with the typo does not even begin:
 
 <!-- omg: wrong -->
 ```omg
 alloc count := 0
-cont := count + 1   # → UndefinedIdentError: cont
+cont := count + 1   # → UndefinedIdentError: cont (did you mean 'count'?)
 ```
 
 Use `alloc` once per name per scope. Re-declaring inside a loop body is fine
@@ -767,8 +767,8 @@ loop, not each time.
 Imports are resolved at compile time and inlined into the bytecode.
 Calls through an unconditional, unreassigned, unshadowed top-level
 import alias (`shapes.area(3, 4)`) compile directly to a direct call
-with no dict-lookup overhead. Run `omg --check file.omg` to statically
-check undefined names and static-module exports/arities without running.
+with no dict-lookup overhead. A name that the module does not have is an
+error before the program begins; `shapes.newer ?? older` asks for one.
 
 Other people's modules come as packages: `omg-pkg add shapes`, and then
 `import "packages/shapes" as shapes` anywhere in the project. See

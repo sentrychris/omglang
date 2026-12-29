@@ -267,8 +267,8 @@ value.
 
 ## Checking a program on every back end
 
-Start with `bin/omg --check` to catch undefined names and static-module
-export or arity mismatches before running. Behaviour should be
+Start with `bin/omg --check` to catch wrong fields, kinds of values and
+numbers of arguments before running. Behaviour should be
 identical everywhere (exceptions in [known-issues.md](known-issues.md)).
 This is what the repository's own tests do:
 
