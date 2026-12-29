@@ -798,6 +798,14 @@ assert_eq "--check fails on undefined variable read/store" "1" "$chk_var_rc"
 assert_contains "--check names undefined variable read" "ghost_read" "$chk_var_out"
 assert_contains "--check names undefined variable store" "ghost_write" "$chk_var_out"
 
+# The classes that types name: only a value of the type itself is tested when the
+# program runs, so nothing else says that there is no Kat.
+printf '%s\n' ';;;omg' 'class Cat { proc init() { self.name := "Tom" } }' \
+    'proc f(a: [Kat], b: {Cat?}): [Cat | Dog] { return a }' 'alloc cats: [[Bird]] := []' \
+    'emit [f, cats, proc(x: Cow?) { return x }]' > "$TMPDIR_TEST/chk-types.omg"
+assert_eq "--check names undefined classes of types" "3 Kat (did you mean 'Cat'?), 3 Dog, 4 Bird, 5 Cow, " \
+    "$("$OMG_NATIVE" --check "$TMPDIR_TEST/chk-types.omg" 2>&1 | tr -d '\r' | sed "s/^.*line \([0-9]*\): undefined identifier '\([A-Za-z]*\)'/\1 \2/" | tr '\n' ',' | sed 's/,/, /g')"
+
 # Missing module export (call & bare attribute) and wrong module proc arity.
 cat > "$TMPDIR_TEST/chk-mod-bad.omg" <<'EOF'
 ;;;omg
