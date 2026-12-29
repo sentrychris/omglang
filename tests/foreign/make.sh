@@ -1,12 +1,15 @@
 #!/bin/bash
 # Makes the disks in tests/foreign/disks with the real Linux, ntfs-3g, exfat-fuse and mtools, and
 # writes down what those say is on them. Only by hand, as root on Linux, with e2fsprogs, ntfs-3g,
-# attr, dosfstools, mtools, exfatprogs, exfat-fuse, btrfs-progs and lvm2:
+# attr, dosfstools, mtools, exfatprogs, exfat-fuse, btrfs-progs, xfsprogs and lvm2:
 #
 #   tests/foreign/make.sh [NAME...]
 #
 # The files in it are easy to pack: numbers and zeros. Every run makes other disks (times,
 # identifiers), so there is no need for one unless something has to be added.
+#
+# "xfs-old" is of the kind from before 2014. The kernel has to have CONFIG_XFS_SUPPORT_V4 for it, as
+# those of Ubuntu and Debian still do.
 
 set -eu
 cd "$(dirname "$0")"
@@ -96,6 +99,39 @@ crash() {
     losetup -d "$loop"
     mv "$W/now.img" "$W/$name.img"
     dumpe2fs -h "$W/$name.img" 2> /dev/null | grep -q needs_recovery || { echo "$name: nothing is in the journal" >&2; exit 1; }
+    cp "$W/$name.img" "$W/repaired.img"
+    mount -o loop "$W/repaired.img" "$D"
+    finished "$name"
+}
+# xfs_disk NAME SIZE NAMES mkfs.xfs options. So small a disk is made for tests only, says mkfs.
+xfs_disk() {
+    local name=$1 size=$2 names=$3
+    shift 3
+    truncate -s "$size" "$W/$name.img"
+    mkfs.xfs -q -f -L "Linux files" "$@" --unsupported "$W/$name.img" 2> /dev/null
+    mount -o loop "$W/$name.img" "$D"
+    (cd "$D" && fill "$names" && fill_linux)
+    umount "$D"
+    mount -o loop,ro "$W/$name.img" "$D"
+    finished "$name"
+}
+# xfs_crash NAME SIZE NAMES mkfs.xfs options: a disk whose last changes are only in its log.
+xfs_crash() {
+    local name=$1 size=$2 names=$3
+    shift 3
+    truncate -s "$size" "$W/$name.img"
+    mkfs.xfs -q -f -L "Linux files" "$@" --unsupported "$W/$name.img" 2> /dev/null
+    mount -o loop "$W/$name.img" "$D"
+    (cd "$D" && fill "$names" && fill_linux)
+    umount "$D"
+    mount -o loop "$W/$name.img" "$D"
+    (cd "$D" && rm -r many/*3 a/b && mkdir a/new && mv many a/more && ln -s "$(printf 'far%.0s' $(seq 100))" a/new/link &&
+        for i in $(seq 30); do echo "new $i" > "a/new/file $i"; done && sync a/new && truncate -s 100 a/numbers)
+    yes last | head -c 400000 > "$D/a/new/last"
+    sync "$D/a/new/last"
+    xfs_io -x -c "shutdown -f" "$D"
+    umount "$D"
+    xfs_logprint -t "$W/$name.img" 2> /dev/null | grep -q "<DIRTY>" || { echo "$name: nothing is in the log" >&2; exit 1; }
     cp "$W/$name.img" "$W/repaired.img"
     mount -o loop "$W/repaired.img" "$D"
     finished "$name"
@@ -271,7 +307,7 @@ volumes() {
 }
 
 mkdir -p disks
-for name in ${*:-ext4 inline ext2 crash clusters btrfs btrfs-old ntfs asleep fat12 fat16 fat32 exfat exfat-4k lvm}; do
+for name in ${*:-ext4 inline ext2 crash clusters btrfs btrfs-old xfs xfs-crash xfs-old ntfs asleep fat12 fat16 fat32 exfat exfat-4k lvm}; do
     case $name in
         ext4) linux ext4 12M 400 -b 4096 -J size=4 ;;
         inline) linux inline 6M 150 -b 1024 -I 256 -O ^metadata_csum,^has_journal,inline_data,meta_bg,^resize_inode ;;
@@ -280,6 +316,9 @@ for name in ${*:-ext4 inline ext2 crash clusters btrfs btrfs-old ntfs asleep fat
         clusters) crash clusters 6M -O bigalloc -C 4096 ;;
         btrfs) btrfs_disk btrfs 48M 200 -m single ;;
         btrfs-old) btrfs_disk btrfs-old 48M 60 --mixed --csum xxhash -O ^no-holes,^skinny-metadata,^extref,^free-space-tree ;;
+        xfs) xfs_disk xfs 32M 400 -d agcount=2 ;;
+        xfs-crash) xfs_crash xfs-crash 32M 150 -d agcount=1 -l size=13m -b size=1024 -n size=4096 ;;
+        xfs-old) xfs_crash xfs-old 32M 150 -m crc=0,finobt=0 -i size=256 -b size=512 -n size=4096 -d agcount=2 -l version=1,size=4m ;;
         ntfs) windows ntfs 12M 300 -c 4096 ;;
         asleep) windows asleep 6M 60 -c 512 ;;
         fat12) fat fat12 1440K 60 -F 12 ;;

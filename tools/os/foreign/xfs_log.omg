@@ -1,0 +1,421 @@
+;;;omg
+
+# tools/os/foreign/xfs_log.omg
+#
+# The log of XFS. Linux writes there what it is going to change, and only later changes it in its
+# place. After a crash the newest of these changes are only here. Nothing is written: it is only
+# found out what is newer than on the disk.
+#
+# The log is a ring of sectors, and each time that Linux begins it anew it adds one to the number
+# of the round. A record has a head of one or more sectors, and the first four bytes of every
+# sector in it are the number of the round, so that one that never arrived is found; what was
+# there is in the head. In the records are the pieces of transactions, and those count whose end is
+# there. A transaction has items: a changed buffer, which is some pieces of 128 bytes of a place on
+# the disk, or a changed inode, of which there are its first fields and what is in the room behind
+# them. That inode is written in the order of the processor that Linux ran on.
+#
+# A place that a transaction gives back is "cancelled": what older ones say about it does not count
+# any more, because it can have the contents of a file by now.
+#
+# What the numbers mean: "XFS Algorithms & Data Structures", and there "Journaling Log".
+
+import "../../lang/say.omg" as say
+import "disk.omg" as disk
+
+alloc be16 := disk.be16
+alloc be32 := disk.be32
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+alloc u64 := disk.u64
+
+alloc MAGIC := 0xFEED_BABE
+alloc SECTOR := 512
+alloc ROUNDS := 64                      # sectors whose first bytes fit into one of the head
+alloc MOST_RECORD := 262_144            # bytes
+alloc IN_FLIGHT := 8                    # records that can be on their way at the same time
+alloc FARTHEST := 16_384                # sectors in which one of the last records has to be
+alloc MOST := 2_000_000                 # pieces of 128 bytes that are remembered: 256 MB
+alloc PIECE := 128
+
+alloc BEGINS := 1                       # flags of a piece of a transaction
+alloc ENDS := 2
+alloc GOES_ON := 4
+alloc WENT_ON := 8
+alloc UNMOUNTED := 32
+
+alloc INODE := 0x123B                   # what an item is
+alloc BUFFER := 0x123C
+alloc CANCELLED := 2
+alloc OF_INODES := 1
+
+alloc HAS_DATA := 2                     # what of an inode is there
+alloc HAS_LIST := 4
+alloc HAS_TREE := 8
+alloc HAS_DEVICE := 16
+
+proc be64(b, at) { return (be32(b, at) << 32) | be32(b, at + 4) }
+proc _put_be32(b, at, n) {
+    b[at] := (n >> 24) & 255
+    b[at + 1] := (n >> 16) & 255
+    b[at + 2] := (n >> 8) & 255
+    b[at + 3] := n & 255
+    return none
+}
+
+# What is newer in the log.
+class Newer {
+    proc init() {
+        self.pieces := {}               # by where they are, in units of 128 bytes
+        self.inodes := {}
+    }
+    proc is_empty() { return length(self.pieces) == 0 and length(self.inodes) == 0 }
+    proc inode(nr) { return nr in self.inodes ? self.inodes[nr] : none }
+    proc has(at, n) {
+        if length(self.pieces) == 0 { return false }
+        for k in at // PIECE..(at + n + PIECE - 1) // PIECE { if k in self.pieces { return true } }
+        return false
+    }
+    # The bytes `b`, which are at `at` on the disk, as they are now.
+    proc over(at, b) {
+        if not self.has(at, length(b)) { return b }
+        b := b[:]
+        for k in at // PIECE..(at + length(b) + PIECE - 1) // PIECE {
+            if not (k in self.pieces) { continue }
+            alloc [from, to, n] := [0, k * PIECE - at, PIECE]
+            if to < 0 {
+                from := -to
+                n -= from
+                to := 0
+            }
+            if to + n > length(b) { n := length(b) - to }
+            bytes_copy(self.pieces[k], from, b, to, n)
+        }
+        return b
+    }
+}
+
+# The log has `size` bytes from `start` on. old_inode(nr) gives an inode as it is on the disk, or none
+# if there is none. It has `whole` bytes, and its first fields `literal`. Returns {newer, notes}.
+proc replay(d, start, size, old_inode, whole, literal) {
+    alloc out := {newer: Newer(), notes: []}
+    alloc l := Log(d, start, size)
+    alloc what := none
+    try {
+        what := l.find()
+        if what != none {
+            l.old_inode := old_inode
+            l.literal := literal
+            l.whole := whole
+            l.walk(proc(items) { return l.cancel(items) })
+            l.newer := out.newer
+            l.walk(proc(items) { return l.take(items) })
+        }
+    } except e {
+        if str_find(f"{e}", "damaged:") < 0 and str_find(f"{e}", "IndexError") < 0 { panic(disk.reason(e)) }
+        out.newer := Newer()
+        out.notes := [say.of("Linux was not shut down, and its journal is damaged. Its latest changes are missing here.")]
+        return out
+    }
+    if l.torn { append(out.notes, say.of("Linux was not shut down, and its journal ends in the middle. Its latest changes may be missing here.")) }
+    return out
+}
+
+class Log {
+    alloc old_inode := none
+
+    proc init(d, start, size) {
+        self.d := d
+        self.start := start
+        self.count := size // SECTOR
+        self.torn := false
+        self.cancelled := {}
+        self.newer := none
+        self.literal := 0
+        self.whole := 0
+    }
+
+    # n sectors from number `at` on. Behind the last one is the first.
+    proc _read(at, n) {
+        if n > self.count { disk.damaged("the log") }
+        at := at % self.count
+        if at + n <= self.count { return self.d.read(self.start + at * SECTOR, n * SECTOR) }
+        alloc some := self.count - at
+        return self.d.read(self.start + at * SECTOR, some * SECTOR) + self.d.read(self.start, (n - some) * SECTOR)
+    }
+    # The number of the round in which a sector was written.
+    proc _round(at) {
+        alloc b := self._read(at, 1)
+        return be32(b, 0) == MAGIC ? be32(b, 4) : be32(b, 0)
+    }
+
+    # A record: {round, at, head, long, tail, items}, with sizes in sectors, or none.
+    proc _record(at, with) {
+        alloc b := self._read(at, 1)
+        if be32(b, 0) != MAGIC { return none }
+        alloc long := be32(b, 12)
+        alloc version := be32(b, 8)
+        if version != 1 and version != 2 or long < 0 or long > MOST_RECORD * 2 { return none }
+        # Records larger than 32 KiB have several sectors as a head.
+        alloc most := version == 2 ? be32(b, 320) : 0
+        alloc head := most > ROUNDS * SECTOR ? (most + ROUNDS * SECTOR - 1) // (ROUNDS * SECTOR) : 1
+        if head > 16 { return none }
+        alloc n := (long + SECTOR - 1) // SECTOR
+        if n > head * ROUNDS or head + n > self.count { return none }
+        alloc r := {round: be32(b, 4), at: at, head: head, long: n, tail: be64(b, 24), items: be32(b, 40), order: be32(b, 300), data: none}
+        if not with { return r }
+        alloc heads := head == 1 ? b : self._read(at, head)
+        alloc data := n == 0 ? to_bytes([]) : self._read(at + head, n)
+        # The round is one higher behind the end of the ring.
+        for i in 0..n { if be32(data, i * SECTOR) != (at + head + i >= self.count and at < self.count ? r.round + 1 : r.round) { return none } }
+        if be32(b, 32) != 0 and not _sum_is_right(heads, data, long) { return none }
+        for i in 0..n {
+            alloc from := i < ROUNDS ? 44 + i * 4 : (i // ROUNDS) * SECTOR + 4 + i % ROUNDS * 4
+            bytes_copy(heads, from, data, i * SECTOR, 4)
+        }
+        r.data := data
+        return r
+    }
+
+    # Finds where to begin and where to end. none when Linux was shut down, and the disk has all.
+    proc find() {
+        alloc [first, last] := [self._round(0), self._round(self.count - 1)]
+        if first == 0 { return none }
+        # Behind the end are sectors of the round before, or none that were ever written.
+        alloc [low, high] := [0, self.count]
+        loop low < high {
+            alloc mid := (low + high) // 2
+            if self._round(mid) == first { low := mid + 1 } else { high := mid }
+        }
+        if first == last { low := self.count }
+        # From there back, the last record that is whole.
+        alloc at := low
+        alloc back := 0
+        alloc found := none
+        alloc seen := 0
+        loop back < self.count and back < FARTHEST and seen < IN_FLIGHT * 2 {
+            back += 1
+            alloc k := at - back
+            if k < 0 {
+                if last == 0 or last == first { break }
+                k += self.count
+            }
+            if be32(self._read(k, 1), 0) != MAGIC { continue }
+            seen += 1
+            found := self._record(k, true)
+            if found != none { break }
+            self.torn := true
+        }
+        if found == none { disk.damaged("the log") }
+        self.last := found
+        # What Linux writes last when it is shut down.
+        if found.items == 1 and length(found.data) >= 12 and found.data[9] & UNMOUNTED != 0 { return none }
+        if found.order != 1 { disk.damaged("the log was written by a computer of another kind") }
+        self.from := found.tail & 0xFFFF_FFFF
+        if self.from >= self.count { disk.damaged("the log") }
+        return found
+    }
+
+    # Calls fn(items) for each transaction that has its end.
+    proc walk(fn) {
+        alloc open := {}
+        alloc at := self.from
+        alloc walked := 0
+        alloc round := -1
+        loop walked < self.count {
+            alloc r := self._record(at, true)
+            if r == none or round >= 0 and r.round != round {
+                # On their way together, and this one did not arrive.
+                self.torn := true
+                return none
+            }
+            if r.order == 1 { self._pieces(r, open, fn) }
+            if r.at == self.last.at { return none }
+            at += r.head + r.long
+            round := at >= self.count ? r.round + 1 : r.round
+            at := at % self.count
+            walked += r.head + r.long
+        }
+        return disk.damaged("the log")
+    }
+
+    proc _pieces(r, open, fn) {
+        alloc b := r.data
+        alloc at := 0
+        for i in 0..r.items {
+            if at + 12 > length(b) { disk.damaged("the log") }
+            alloc id := be32(b, at)
+            alloc n := be32(b, at + 4)
+            alloc flags := b[at + 9]
+            at += 12
+            if at + n > length(b) { disk.damaged("the log") }
+            alloc part := b[at:at + n]
+            at += n
+            if flags & UNMOUNTED != 0 { continue }
+            if flags & BEGINS != 0 {
+                open[id] := {items: [], head: false}
+                if n == 0 { continue }
+            }
+            # Those that began before the first record are on the disk.
+            if not (id in open) { continue }
+            alloc t := open[id]
+            if flags & WENT_ON != 0 {
+                # The rest of a piece that did not fit into the record before.
+                if length(t.items) > 0 {
+                    alloc parts := t.items[-1].parts
+                    parts[-1] := parts[-1] + part
+                }
+            } elif n > 0 { self._add(t, part) }
+            if flags & ENDS != 0 {
+                dict_delete(open, id)
+                fn(t.items)
+            }
+        }
+        return none
+    }
+    proc _add(t, part) {
+        if not t.head {
+            # What kind of transaction it is
+            t.head := true
+            if be32(part, 0) == 0x4E41_5254 or u32(part, 0) == 0x5452_414E { return none }
+            disk.damaged("the log")
+        }
+        alloc last := length(t.items) == 0 ? none : t.items[-1]
+        if last == none or length(last.parts) >= last.many {
+            if length(part) < 4 { disk.damaged("the log") }
+            append(t.items, {type: u16(part, 0), many: u16(part, 2), parts: [part]})
+        } else { append(last.parts, part) }
+        return none
+    }
+
+    # --- what they say ---
+
+    proc cancel(items) {
+        for i in items {
+            if i.type != BUFFER { continue }
+            alloc f := i.parts[0]
+            if u16(f, 4) & CANCELLED == 0 { continue }
+            alloc key := u64(f, 8)
+            self.cancelled[key] := key in self.cancelled ? self.cancelled[key] + 1 : 1
+        }
+        return none
+    }
+
+    proc take(items) {
+        for i in items { if i.type == BUFFER and u16(i.parts[0], 4) & CANCELLED == 0 { self._buffer(i) } }
+        for i in items { if i.type == INODE { self._inode(i) } }
+        for i in items {
+            if i.type != BUFFER or u16(i.parts[0], 4) & CANCELLED == 0 { continue }
+            alloc key := u64(i.parts[0], 8)
+            self.cancelled[key] -= 1
+            if self.cancelled[key] == 0 { dict_delete(self.cancelled, key) }
+        }
+        return none
+    }
+
+    proc _buffer(i) {
+        alloc f := i.parts[0]
+        alloc sector := u64(f, 8)
+        # Of blocks with inodes only a list of files without names is here.
+        if sector in self.cancelled or u16(f, 4) & OF_INODES != 0 { return none }
+        alloc words := u32(f, 16)
+        if 20 + words * 4 > length(f) or sector < 0 or sector * SECTOR + words * 32 * PIECE > self.d.size + 65536 { disk.damaged("the log") }
+        alloc [bit, part] := [0, 1]
+        alloc end := words * 32
+        loop bit < end {
+            if (u32(f, 20 + bit // 32 * 4) >> (bit % 32)) & 1 == 0 {
+                bit += 1
+                continue
+            }
+            alloc first := bit
+            # Those that follow each other can be in several parts.
+            if part >= length(i.parts) or length(i.parts[part]) < PIECE { disk.damaged("the log") }
+            alloc stop := bit + length(i.parts[part]) // PIECE
+            if stop < end { end := stop }
+            loop bit < end and (u32(f, 20 + bit // 32 * 4) >> (bit % 32)) & 1 == 1 { bit += 1 }
+            end := words * 32
+            for k in 0..bit - first { self.newer.pieces[sector * SECTOR // PIECE + first + k] := i.parts[part][k * PIECE:k * PIECE + PIECE] }
+            part += 1
+        }
+        if length(self.newer.pieces) > MOST { disk.damaged("the log is too large") }
+        return none
+    }
+
+    proc _inode(i) {
+        alloc f := i.parts[0]
+        # A computer with 32 bits has no room between two of the fields.
+        alloc at := length(f) >= 56 ? 16 : 12
+        if length(f) < 52 or length(i.parts) < 2 { disk.damaged("the log") }
+        alloc [has, nr, place] := [u32(f, 4), u64(f, at), u64(f, at + 24)]
+        if place in self.cancelled { return none }
+        alloc core := turned(i.parts[1])
+        if be16(core, 0) != 0x494E { disk.damaged("the log") }
+        alloc b := nr in self.newer.inodes ? self.newer.inodes[nr] : self.old_inode(nr)
+        b := b == none ? bytes_repeat(0, self.whole) : b[:]
+        bytes_copy(core, 0, b, 0, length(core) < self.literal ? length(core) : self.literal)
+        if has & (HAS_DATA | HAS_LIST | HAS_TREE) != 0 {
+            if length(i.parts) < 3 { disk.damaged("the log") }
+            alloc room := i.parts[2]
+            if has & HAS_TREE != 0 { room := _root(room, self.literal == 176 ? 72 : 24, (core[82] == 0 ? length(b) - self.literal : core[82] * 8)) }
+            if self.literal + length(room) > length(b) { disk.damaged("the log") }
+            bytes_copy(room, 0, b, self.literal, length(room))
+        } elif has & HAS_DEVICE != 0 { _put_be32(b, self.literal, u32(f, at + 8)) }
+        self.newer.inodes[nr] := b
+        if length(self.newer.inodes) > MOST // 4 { disk.damaged("the log is too large") }
+        return none
+    }
+}
+
+# The first fields of an inode in the log, in the order of the disk. Each number is how many bytes one
+# has; below 0 they stay as they are.
+alloc FIELDS := [2, 2, 1, 1, 2, 4, 4, 4, 2, 2, 8, 4, 4, 4, 4, 4, 4, 8, 8, 4, 4, 2, 1, 1, 4, 2, 2, 4, 4]
+alloc MORE_FIELDS := [4, 8, 8, 8, 4, -12, 4, 4, 8, -16]
+proc turned(b) {
+    if length(b) < 96 { disk.damaged("the log") }
+    alloc out := b[:]
+    alloc at := 0
+    # Since 2020 times are one number of 64 bits.
+    alloc whole := length(b) >= 176 and u64(b, 120) & 8 != 0
+    for list in [FIELDS, MORE_FIELDS] {
+        for n in list {
+            if at + (n < 0 ? -n : n) > length(b) { return out }
+            if n > 1 {
+                # A time that is one number has its halves the other way round, too.
+                alloc turn := whole and (at >= 32 and at < 56 or at >= 144 and at < 152) ? 4 : 0
+                alloc to := turn == 0 ? at : (at // 8 * 8 == at ? at + 4 : at - 4)
+                for k in 0..n { out[to + k] := b[at + n - 1 - k] }
+            }
+            at += n < 0 ? -n : n
+        }
+    }
+    return out
+}
+
+# The root of a tree is in the log as Linux has it in memory, with the head of a whole block. In
+# the inode there is less in front of it, and as much room as there is.
+proc _root(b, head, room) {
+    alloc most := (length(b) - head) // 16
+    alloc level := be16(b, 4)
+    alloc many := be16(b, 6)
+    alloc fits := (room - 4) // 16
+    if length(b) < head or many > most or many > fits { disk.damaged("the log") }
+    alloc out := bytes_repeat(0, room)
+    bytes_copy(b, 4, out, 0, 4)
+    bytes_copy(b, head, out, 4, many * 8)
+    bytes_copy(b, head + most * 8, out, 4 + fits * 8, many * 8)
+    return out
+}
+
+# The checksum of a record: of its heads, as Linux has them in memory, and of what is behind them.
+proc _sum_is_right(heads, data, long) {
+    alloc want := u32(heads, 32)
+    # On computers with 32 bits the head had four bytes less.
+    for size in [328, 324] {
+        alloc c := disk.crc32c(0xFFFF_FFFF, heads, 0, 32)
+        c := disk.crc32c(c, to_bytes([0, 0, 0, 0]), 0, 4)
+        c := disk.crc32c(c, heads, 36, size - 36)
+        for i in 1..length(heads) // SECTOR { c := disk.crc32c(c, heads, i * SECTOR, 260) }
+        c := disk.crc32c(c, data, 0, long < length(data) ? long : length(data))
+        if c ^ 0xFFFF_FFFF == want { return true }
+    }
+    return false
+}

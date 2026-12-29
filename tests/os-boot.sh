@@ -4391,11 +4391,11 @@ done
 "$OMG_NATIVE" --build tests/foreign/ntfs_test.omg "$osb_d/ntfs" >/dev/null 2>&1
 osb_add=(--add "$osb_d/mount=bin/umount")
 for osb_p in ufuse ufwrite mount omg-mount uforeign calls; do osb_add+=(--add "$osb_d/$osb_p=bin/$osb_p"); done
-for osb_p in ext4 inline ext2 crash clusters ntfs asleep btrfs; do
+for osb_p in ext4 inline ext2 crash clusters ntfs asleep btrfs xfs-crash; do
     gzip -dc "tests/foreign/disks/$osb_p.img.gz" > "$osb_d/$osb_p.img"
     # Users and groups have 16 bits here. Who does not fit in there is nobody.
     sed 's/:70000 /:65534 /' "tests/foreign/disks/$osb_p.txt" > "$osb_d/$osb_p.txt"
-    osb_add+=(--add "$osb_d/$osb_p.txt=want/$osb_p")
+    osb_add+=(--add "$osb_d/$osb_p.txt=want/${osb_p%-*}")
 done
 # Two that Windows has encrypted: a disk, and a whole stick. A file with the key opens both,
 # because a password takes a minute in here.
@@ -4415,7 +4415,7 @@ done
 "$osb_d/linux" "$osb_d/lvm.img" "$osb_d/luks.img" 2 aes-xts-plain64 64 sha256 argon2id 512 secret
 osb_add+=(--add "$osb_d/key.BEK=want/key" --add tests/foreign/disks/exfat.txt=want/exfat)
 osb_build=$("$OSB_W/build_os" --size 40 "${osb_add[@]}" "$osb_d/os" 2>&1)
-assert_contains "an image with programs for that" "27 files" "$osb_build"
+assert_contains "an image with programs for that" "28 files" "$osb_build"
 cp "$osb_d/ntfs.img" "$osb_d/changed.img"
 
 # A stick with FAT, which the kernel mounts by itself, beside them.
@@ -4438,7 +4438,8 @@ osb_start foreign "$osb_d/os.img" -M q35 -smp 2 -nic none -fw_cfg "name=opt/omgo
     -drive "if=none,id=d11,format=raw,snapshot=on,file=$osb_d/togo.img" -device usb-storage,id=st3,drive=d11,bus=usb.0 \
     -drive "if=none,id=d12,format=raw,snapshot=on,file=$osb_d/luks.img" -device virtio-blk-pci,drive=d12 \
     -drive "if=none,id=d13,format=raw,snapshot=on,file=$osb_d/btrfs.img" -device virtio-blk-pci,drive=d13 \
-    -drive "if=none,id=d14,format=raw,file=$osb_d/changed.img" -device virtio-blk-pci,drive=d14
+    -drive "if=none,id=d14,format=raw,file=$osb_d/changed.img" -device virtio-blk-pci,drive=d14 \
+    -drive "if=none,id=d15,format=raw,snapshot=on,file=$osb_d/xfs-crash.img" -device virtio-blk-pci,drive=d15
 osb_wait '^\[OMG-OS\] Console ready'
 
 # osb_printed <command> <last line>: run it, and show what it has printed on the terminal
@@ -4467,6 +4468,8 @@ mounts done, 0 left" "$(osb_printed "uforeign mounts /mnt vdd-ext4-secret" "moun
 
 assert_eq "one with btrfs, its subvolumes and a snapshot" "btrfs: all $(wc -l < tests/foreign/disks/btrfs.txt) are the same
 mounts done, 0 left" "$(osb_printed "uforeign mounts /mnt vde-btrfs" "mounts done")"
+assert_eq "one with XFS, after a crash" "xfs: all $(wc -l < tests/foreign/disks/xfs-crash.txt) are the same
+mounts done, 0 left" "$(osb_printed "uforeign mounts /mnt vdg-xfs" "mounts done")"
 
 assert_eq "without saying where, they are in /media, each of them once" "$(cat tests/fixtures/os/uforeign.media)" \
     "$(osb_printed "uforeign media vda vdb" "media done" | grep -v PLAIN)"
