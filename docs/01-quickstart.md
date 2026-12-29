@@ -121,6 +121,8 @@ Without `--target` you get a program for the system you are on.
 `--target c` generates C and hands it to `cc` (GCC or Clang from
 MinGW-w64 on Windows). It is how OMG reaches systems the machine-code
 back end does not cover, and a second opinion on it where it does.
+`CC` names another compiler and `CFLAGS` more options for it, behind the
+`-O3` it always gets: `CC=clang CFLAGS="-O1 -g" omg --build calc.omg calc --target c`.
 
 ## Standard library imports
 
