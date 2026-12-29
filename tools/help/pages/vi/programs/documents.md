@@ -1,4 +1,4 @@
-<!-- Translated from English page 7dcbaa66. -->
+<!-- Translated from English page 8c1bbcd8. -->
 
 # Tài liệu
 
@@ -16,7 +16,8 @@ Hiện các tệp PDF: sách, biểu mẫu, trang chiếu, mọi thứ được 
 - `Alt+Left`: trở lại chỗ bạn ở trước khi theo một liên kết
 - `F5`: trình chiếu, lần lượt từng trang trên toàn màn hình; `Escape` kết thúc
 - `Ctrl+P`: in tài liệu, xem [In](print.md)
-- `Ctrl+S`: lưu những gì bạn đã điền; `Ctrl+Shift+S` lưu một bản sao
+- `Ctrl+H`, `Ctrl+U`, `Ctrl+K`: tô sáng những từ bạn đã chọn, gạch chân chúng, gạch ngang chúng
+- `Ctrl+S`: lưu những gì bạn đã điền hoặc viết; `Ctrl+Shift+S` lưu một bản sao
 
 Mỗi tài liệu mở ra ở trang mà bạn đã rời nó. Khi tệp của nó thay đổi, cửa sổ hiện tệp mới.
 
@@ -30,11 +31,33 @@ chọn, `Enter` kết thúc một dòng. `Ctrl+Z` hoàn tác việc bạn vừa 
 Chưa có gì trong tệp cho đến khi bạn lưu. Cửa sổ hỏi trước khi đóng nếu có gì chưa lưu. Bạn cũng có thể in một biểu mẫu mà
 không lưu nó.
 
-Các tổng không được tính sẵn: hãy tự điền vào. Nút gửi biểu mẫu qua internet không làm gì ở đây. Hãy lưu biểu mẫu rồi gửi
-tệp.
+Các số và ngày trông như tác giả muốn. Hãy viết theo cách của bạn: cửa sổ nói điều gì sai khi không đọc được. Các tổng
+thông thường được tính trong khi bạn viết. Khi biểu mẫu có những phép tính khác, cửa sổ nói rằng bạn phải tự điền.
+
+Nút gửi biểu mẫu qua internet không làm gì ở đây. Hãy lưu biểu mẫu rồi gửi tệp.
 
 Nếu có người đã ký tài liệu, cửa sổ hỏi trước thay đổi đầu tiên, vì sau đó chữ ký có thể không còn giá trị. Một số tác giả
 không cho phép điền vào biểu mẫu của họ; cửa sổ sẽ nói điều đó.
+
+## Ghi chú
+
+Đánh dấu các từ bằng chuột rồi nhấn `Ctrl+H`. Nút có hình cây bút còn nhiều hơn: một tờ giấy có ghi chú, chữ bạn viết
+lên trang, và vẽ. Nút này cũng đổi màu. Nhấp vào một ghi chú để chọn nó, rồi nhấn `Enter` để đọc hoặc `Delete` để xóa.
+
+Danh sách mọi ghi chú nằm ở bên cạnh. Chúng được giữ trong tài liệu khi bạn lưu, nên người khác cũng thấy.
+
+## Ký
+
+“Ký…” trong menu “Tệp” đặt chữ ký của bạn vào tài liệu. Nhấp vào chỗ đặt chữ ký, hoặc nhấn `Enter`. Lần đầu tiên, bạn
+tạo chữ ký của mình: một tên và một mật khẩu. Nếu một tổ chức chứng thực đã đưa cho bạn chữ ký dưới dạng tệp (`.p12`
+hoặc `.pfx`), hãy dùng nó. Hãy giữ một bản sao của nó, và mật khẩu: không ai có thể trả lại chúng cho bạn.
+
+Khi có người đã ký một tài liệu, một dòng phía trên trang nói đó là ai, và chữ ký có đúng không. Trong “Chữ ký…” bạn
+thấy nó được ký khi nào, sau đó có gì thay đổi, và tài liệu như lúc bấy giờ.
+
+Bất kỳ ai cũng có thể viết bất kỳ tên nào vào chữ ký. Mỗi chữ ký có một số: hãy hỏi người đó, chẳng hạn qua điện thoại,
+rồi so sánh hai số. Sau đó hãy xác nhận rằng bạn biết chữ ký này. Không kiểm tra xem có ai đã thu hồi chữ ký của mình
+hay không.
 
 ## An toàn khi mở
 
@@ -43,7 +66,7 @@ thể kéo cửa sổ sập theo. Liên kết đến web chỉ mở sau một c�
 
 ## Những gì chưa làm được
 
-Chương trình không ghi chú, và không thể ký.
+Chương trình không thay đổi những gì có trên các trang, hoặc có những trang nào. Không thể ký bằng khóa nằm trên thẻ.
 
 Trong cửa sổ dòng lệnh, [pdftotext](../commands/pdftotext.md) ghi ra văn bản của tài liệu, [pdfinfo](../commands/pdfinfo.md) nói những
 gì được biết về nó, và [pdftoppm](../commands/pdftoppm.md) tạo hình ảnh từ các trang của nó.
