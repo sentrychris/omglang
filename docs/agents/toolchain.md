@@ -609,6 +609,10 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
   (`rt_index`, `bi_has_key`): both have to agree on what a dict looks like. How
   wide the numbers in an index are is in two masks of the dict (`rt_index_put`), so
   that this code need not ask.
+- **A dict that is written out**, `{"x": 1, "y": f()}`, is made in one step from a
+  pattern that its place keeps after the first time (`rt_dict_made`): the room, the
+  index, and the hashes of the keys are known then. It gets room for an eighth more
+  than is written; any other dict grows from 4 entries to 8, 16 and so on.
 - **Lists are made and given back without `rt_alloc()`** while there are free
   pieces of their size: `rt_quick()` says up to which size, `rt_take()` and
   `rt_give()` do it. The memory tests set `rt_quick()` to 0, so that all of it
