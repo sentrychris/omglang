@@ -42,6 +42,7 @@ esac
 BESIDE=(
     browser
     curves
+    trust
     apps
     fuzz
     ffi
