@@ -1,4 +1,4 @@
-<!-- Translated from English page dff7d79a. -->
+<!-- Translated from English page b4959e02. -->
 
 # Foglio di calcolo
 
@@ -77,6 +77,26 @@ quell’elenco. Nelle altre celle propone i testi che sono già nella colonna.
 «Tieni in vista righe e colonne», nel menu «Visualizza», tiene fermo ciò che sta sopra e accanto alla cella
 in cui si trova, così i nomi delle colonne restano lì quando scende.
 
+## Formattazione condizionale
+
+Le celle possono prendere un colore in base a ciò che contengono: rosso per tutto ciò che è sotto lo
+zero, o verde per i dieci valori più grandi. Selezioni le celle e scelga «Nuovo…» in «Formattazione
+condizionale», nel menu «Formato». Lì si dice quando si applica e che aspetto hanno allora le celle.
+Quando cambia un valore, cambia anche il suo colore. Nello stesso menu ci sono anche:
+
+- «Colori dal più piccolo al più grande»: i valori piccoli hanno un colore, quelli grandi un altro,
+  e gli altri uno intermedio
+- «Barre in base al valore»: una barra in ogni cella
+- «Immagini piccole»: una freccia, un semaforo o una bandiera che dice quanto è grande il valore
+
+Con una formula il colore può dipendere da un’altra cella. Per le celle da `A2` a `D9`, `=$C2>100`
+colora un’intera riga quando la sua cella nella colonna `C` è maggiore di 100. La formula è quella
+della prima cella, e le altre usano le celle corrispondenti, come quando la si copia.
+
+«Tutte quelle di questo foglio…» le mostra in un elenco, per modificarle o rimuoverle. Quando due di
+esse valgono per la stessa cella, conta per prima quella più in alto; «Sposta in alto» e «Sposta in
+basso» ne cambiano l’ordine.
+
 ## Stampare
 
 «Pagina…», nel menu «File», ha la carta, ciò che sta in alto e in basso su ogni pagina, e le righe che si
@@ -109,6 +129,6 @@ tabella è di nuovo lì la prossima volta che apre il foglio di calcolo. La salv
 
 ## Che cosa non sa ancora fare
 
-Non disegna grafici, non mostra immagini e non ha tabelle pivot. I colori che dipendono dal valore di una
-cella e le regole per ciò che si può scrivere non vengono mostrati. Le tabelle di prima del 2007 (`.xls`) e
-quelle con una password non si possono aprire.
+Non disegna grafici, non mostra immagini e non ha tabelle pivot. Non conosce le regole per ciò che si
+può scrivere in una cella. Le tabelle di prima del 2007 (`.xls`) e quelle con una password non si
+possono aprire.
