@@ -3220,6 +3220,179 @@ static Value omg_builtin_bytes_copy(Value src, Value from, Value dst, Value to, 
     return omg_none();
 }
 
+/* --- Digests ------------------------------------------------------------------
+ *
+ * _omg_digest(what, state, data, from, count), for std/crypto: whole blocks of `data` go
+ * into `state`. src/runtime/x64/ciphers.omg says what `what` is; 256 means nothing here. */
+
+/* The first 64 bits behind the point of the cube roots of the first 80 primes. SHA-256
+ * takes the upper halves. */
+static const uint64_t omg_roots[80] = {
+    0x428a2f98d728ae22u, 0x7137449123ef65cdu, 0xb5c0fbcfec4d3b2fu, 0xe9b5dba58189dbbcu,
+    0x3956c25bf348b538u, 0x59f111f1b605d019u, 0x923f82a4af194f9bu, 0xab1c5ed5da6d8118u,
+    0xd807aa98a3030242u, 0x12835b0145706fbeu, 0x243185be4ee4b28cu, 0x550c7dc3d5ffb4e2u,
+    0x72be5d74f27b896fu, 0x80deb1fe3b1696b1u, 0x9bdc06a725c71235u, 0xc19bf174cf692694u,
+    0xe49b69c19ef14ad2u, 0xefbe4786384f25e3u, 0x0fc19dc68b8cd5b5u, 0x240ca1cc77ac9c65u,
+    0x2de92c6f592b0275u, 0x4a7484aa6ea6e483u, 0x5cb0a9dcbd41fbd4u, 0x76f988da831153b5u,
+    0x983e5152ee66dfabu, 0xa831c66d2db43210u, 0xb00327c898fb213fu, 0xbf597fc7beef0ee4u,
+    0xc6e00bf33da88fc2u, 0xd5a79147930aa725u, 0x06ca6351e003826fu, 0x142929670a0e6e70u,
+    0x27b70a8546d22ffcu, 0x2e1b21385c26c926u, 0x4d2c6dfc5ac42aedu, 0x53380d139d95b3dfu,
+    0x650a73548baf63deu, 0x766a0abb3c77b2a8u, 0x81c2c92e47edaee6u, 0x92722c851482353bu,
+    0xa2bfe8a14cf10364u, 0xa81a664bbc423001u, 0xc24b8b70d0f89791u, 0xc76c51a30654be30u,
+    0xd192e819d6ef5218u, 0xd69906245565a910u, 0xf40e35855771202au, 0x106aa07032bbd1b8u,
+    0x19a4c116b8d2d0c8u, 0x1e376c085141ab53u, 0x2748774cdf8eeb99u, 0x34b0bcb5e19b48a8u,
+    0x391c0cb3c5c95a63u, 0x4ed8aa4ae3418acbu, 0x5b9cca4f7763e373u, 0x682e6ff3d6b2b8a3u,
+    0x748f82ee5defb2fcu, 0x78a5636f43172f60u, 0x84c87814a1f0ab72u, 0x8cc702081a6439ecu,
+    0x90befffa23631e28u, 0xa4506cebde82bde9u, 0xbef9a3f7b2c67915u, 0xc67178f2e372532bu,
+    0xca273eceea26619cu, 0xd186b8c721c0c207u, 0xeada7dd6cde0eb1eu, 0xf57d4f7fee6ed178u,
+    0x06f067aa72176fbau, 0x0a637dc5a2c898a6u, 0x113f9804bef90daeu, 0x1b710b35131c471bu,
+    0x28db77f523047d84u, 0x32caab7b40c72493u, 0x3c9ebe0a15c9bebcu, 0x431d67c49c100d4cu,
+    0x4cc5d4becb3e42b6u, 0x597f299cfc657e2au, 0x5fcb6fab3ad6faecu, 0x6c44198c4a475817u
+};
+
+static inline uint32_t omg_ror32(uint32_t x, int n) { return x >> n | x << (32 - n); }
+static inline uint64_t omg_ror64(uint64_t x, int n) { return x >> n | x << (64 - n); }
+static inline uint32_t omg_be32(const uint8_t *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+static inline uint64_t omg_be64(const uint8_t *p) { return (uint64_t)omg_be32(p) << 32 | omg_be32(p + 4); }
+static inline uint32_t omg_le32(const uint8_t *p) {
+    return (uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0];
+}
+static inline void omg_put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+static inline void omg_put_le32(uint8_t *p, uint32_t v) {
+    p[3] = (uint8_t)(v >> 24); p[2] = (uint8_t)(v >> 16); p[1] = (uint8_t)(v >> 8); p[0] = (uint8_t)v;
+}
+
+static void omg_md5_blocks(uint8_t *state, const uint8_t *p, int64_t count) {
+    /* floor(2 ** 32 * |sin(i + 1)|) */
+    static const uint32_t k[64] = {
+        0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu,
+        0xf57c0fafu, 0x4787c62au, 0xa8304613u, 0xfd469501u,
+        0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu,
+        0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u,
+        0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
+        0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
+        0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu,
+        0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au,
+        0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu,
+        0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
+        0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u,
+        0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
+        0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u,
+        0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
+        0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
+        0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u
+    };
+    static const uint8_t turns[4][4] = {{7, 12, 17, 22}, {5, 9, 14, 20}, {4, 11, 16, 23}, {6, 10, 15, 21}};
+    uint32_t h[4], w[16];
+    for (int i = 0; i < 4; i++) h[i] = omg_le32(state + 4 * i);
+    for (; count > 0; count--, p += 64) {
+        for (int i = 0; i < 16; i++) w[i] = omg_le32(p + 4 * i);
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+        for (int i = 0; i < 64; i++) {
+            uint32_t f;
+            int g;
+            if (i < 16) { f = d ^ (b & (c ^ d)); g = i; }
+            else if (i < 32) { f = c ^ (d & (b ^ c)); g = 5 * i + 1; }
+            else if (i < 48) { f = b ^ c ^ d; g = 3 * i + 5; }
+            else { f = c ^ (b | ~d); g = 7 * i; }
+            f += a + k[i] + w[g & 15];
+            a = d; d = c; c = b;
+            b += omg_ror32(f, 32 - turns[i >> 4][i & 3]);
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    }
+    for (int i = 0; i < 4; i++) omg_put_le32(state + 4 * i, h[i]);
+}
+
+static void omg_sha1_blocks(uint8_t *state, const uint8_t *p, int64_t count) {
+    uint32_t h[5], w[80];
+    for (int i = 0; i < 5; i++) h[i] = omg_be32(state + 4 * i);
+    for (; count > 0; count--, p += 64) {
+        for (int i = 0; i < 16; i++) w[i] = omg_be32(p + 4 * i);
+        for (int i = 16; i < 80; i++) w[i] = omg_ror32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 31);
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; i++) {
+            uint32_t f = i < 20 ? (d ^ (b & (c ^ d))) + 0x5A827999u : i < 40 ? (b ^ c ^ d) + 0x6ED9EBA1u :
+                i < 60 ? ((b & c) | (d & (b | c))) + 0x8F1BBCDCu : (b ^ c ^ d) + 0xCA62C1D6u;
+            uint32_t t = omg_ror32(a, 27) + f + e + w[i];
+            e = d; d = c; c = omg_ror32(b, 2); b = a; a = t;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+    }
+    for (int i = 0; i < 5; i++) omg_put_be32(state + 4 * i, h[i]);
+}
+
+/* SHA-256 and SHA-512 are the same but for the size of a word and the numbers. */
+#define OMG_SHA2(name, word, ror, get, rounds, root, E1, E2, E3, A1, A2, A3, X1, X2, X3, Y1, Y2, Y3) \
+    static void name(uint8_t *state, const uint8_t *p, int64_t count) { \
+        const int size = (int)sizeof(word); \
+        word h[8], w[rounds]; \
+        for (int i = 0; i < 8; i++) h[i] = get(state + size * i); \
+        for (; count > 0; count--, p += 16 * size) { \
+            for (int i = 0; i < 16; i++) w[i] = get(p + size * i); \
+            for (int i = 16; i < rounds; i++) { \
+                word x = w[i - 15], y = w[i - 2]; \
+                w[i] = w[i - 16] + w[i - 7] + (ror(x, X1) ^ ror(x, X2) ^ x >> X3) + (ror(y, Y1) ^ ror(y, Y2) ^ y >> Y3); \
+            } \
+            word a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], z = h[7]; \
+            for (int i = 0; i < rounds; i++) { \
+                word t = z + (ror(e, E1) ^ ror(e, E2) ^ ror(e, E3)) + (g ^ (e & (f ^ g))) + (word)(root) + w[i]; \
+                word u = (ror(a, A1) ^ ror(a, A2) ^ ror(a, A3)) + ((a & b) | (c & (a | b))); \
+                z = g; g = f; f = e; e = d + t; d = c; c = b; b = a; a = t + u; \
+            } \
+            h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += z; \
+        } \
+        for (int i = 0; i < 8 * size; i++) state[i] = (uint8_t)(h[i / size] >> 8 * (size - 1 - i % size)); \
+    }
+OMG_SHA2(omg_sha256_blocks, uint32_t, omg_ror32, omg_be32, 64, omg_roots[i] >> 32, 6, 11, 25, 2, 13, 22, 7, 18, 3, 17, 19, 10)
+OMG_SHA2(omg_sha512_blocks, uint64_t, omg_ror64, omg_be64, 80, omg_roots[i], 14, 18, 41, 28, 34, 39, 1, 8, 7, 19, 61, 6)
+
+static Value omg_builtin_digest(Value what, Value state, Value data, Value from, Value count) {
+    if (what.tag != OMG_INT || state.tag != OMG_BYTES || data.tag != OMG_BYTES || from.tag != OMG_INT || count.tag != OMG_INT) {
+        omg_panic("TypeError", "_omg_digest() expects (int, byte list, byte list, int, int)");
+    }
+    static void (*const runs[5])(uint8_t *, const uint8_t *, int64_t) = {
+        NULL, omg_md5_blocks, omg_sha1_blocks, omg_sha256_blocks, omg_sha512_blocks
+    };
+    static const int sizes[5] = {0, 16, 20, 32, 64};
+    int kind = (int)(what.v.i & 15), turns = (int)(what.v.i & 16), size = kind <= 4 ? sizes[kind] : 0;
+    int64_t block = kind == 4 ? 128 : 64, n = data.v.y->len, f = from.v.i, c = count.v.i;
+    uint8_t *h = state.v.y->data, *p = data.v.y->data;
+    if (size == 0 || c < 0 || state.v.y->len != (turns ? 2 * size : size) ||
+        (turns ? f != 0 || (n & 7) || n == 0 || n > 2 * size : f < 0 || f > n || c > (n - f) / block)) {
+        omg_panic("ValueError", "_omg_digest(): this does not fit together");
+    }
+    void (*run)(uint8_t *, const uint8_t *, int64_t) = runs[kind];
+    if (c == 0) return omg_none();
+    if (!turns) {
+        run(h, p + f, c);
+        return omg_none();
+    }
+    /* The block for the inner digest and the one for the outer: each takes the bytes that
+     * came before and has the same end every time. */
+    uint8_t b[128] = {0}, work[64];
+    int half = (int)(n / 2), bits = 8 * ((int)block + half);
+    memcpy(b, p, (size_t)half);
+    b[half] = 0x80;
+    if (kind == 1) { b[block - 8] = (uint8_t)bits; b[block - 7] = (uint8_t)(bits >> 8); }
+    else { b[block - 1] = (uint8_t)bits; b[block - 2] = (uint8_t)(bits >> 8); }
+    for (; c > 0; c--) {
+        memcpy(work, h, (size_t)size);
+        run(work, b, 1);
+        memcpy(b, work, (size_t)half);
+        memcpy(work, h + size, (size_t)size);
+        run(work, b, 1);
+        memcpy(b, work, (size_t)half);
+        for (int i = 0; i < half; i++) p[half + i] ^= b[i];
+    }
+    memcpy(p, b, (size_t)half);
+    return omg_none();
+}
+
 /* Where the `m` bytes at `sub` stand first in the `n` bytes at `data`, from `pos` on, or -1.
  * The first byte is looked for and then the others compared. When that has been in vain
  * too often ("aaaaaaab" in a long row of "a"), the second way takes no more than a few
@@ -15617,6 +15790,7 @@ static Value omg_call_builtin(Value name, Value args) {
     }
     if (argc == 5) {
         if (strcmp(n, "bytes_copy") == 0) return omg_builtin_bytes_copy(a[0], a[1], a[2], a[3], a[4]);
+        if (strcmp(n, "_omg_digest") == 0) return omg_builtin_digest(a[0], a[1], a[2], a[3], a[4]);
     }
     omg_panicf("TypeError", "there is no builtin %s that takes %d argument(s)", n, argc);
     return omg_none(); /* unreachable */
