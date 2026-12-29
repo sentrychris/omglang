@@ -75,8 +75,8 @@ Something with a value: `--port 8080`. In `options` there may be
 
 - `short`: one letter, for `-p 8080`
 - `default`: the value when it is not given. Without it that is none.
-- `kind`: "text", "int" or "float". Left out it is that of the default value, or text.
-  "file" is the path of a file that is there, or `-` for what comes in, which `read`
+- `kind`: "text", "int" or "float". Left out it is that of the default value and of the
+  choices, or text. "file" is the path of a file that is there, or `-` for what comes in, which `read`
   gives as "/dev/stdin"; "folder" is that of a folder that is there
 - `choices`: a list of the values that are allowed
 - `many`: true if it may be given several times. The value is a list then.
@@ -121,7 +121,8 @@ command(name: String, help: String := "", options: Dict := {}): Program
 A command, as `add` in `tasks add milk`. It is a `Program` with arguments and
 options of its own; those of the whole program are understood behind it as well.
 What `read` gives has the name of the command in `command`. With `{default: true}`
-it is the one that is meant when none is named.
+it is the one that is meant when none is named. A command can have commands as well:
+`command` is "remote add" then.
 
 ```omg
 alloc program := cli.Program("tasks")
@@ -132,6 +133,9 @@ program.parse(["add", "buy milk"])     # {command: "add", text: "buy milk"}
 program.parse([])                      # {command: "list"}
 program.parse(["ad"])                  # ValueError
 ```
+
+Nothing in a command may have the name of an option of the whole program, and nothing
+in a program with commands the name `command`.
 
 ## Program.read
 
