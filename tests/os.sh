@@ -647,6 +647,7 @@ section "OMG-OS: finding the way through a sound chip"
     cat tests/raw/lib.omg
     sed -n '/^# === Controller Registers/,/^# === Talking to a Codec/p' tools/os/kernel/hda.omg
     sed -n '/^# === Reading the Codec/,/^# === The Stream/p' tools/os/kernel/hda.omg
+    sed -n '1,/^# === The Stream That Records/p' tools/os/kernel/hda_in.omg
     cat tests/os/codec.omg
 } > "$OS_W/codec.omg"
 codec_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/codec.omg" "$OS_W/codec" 2>&1)
@@ -662,11 +663,19 @@ else
         "a socket that must be told" "told" "told of the end" "it was in there before" \
         "one question is enough" "no wire for it" "nobody knows" \
         "no sense for it" "nobody can know" "a desktop PC" "something at the back" "and at the front" \
-        "only the front" "nothing"; do
+        "only the front" "nothing" \
+        "nothing to record with" "two microphones" "the built-in one" "louder" "as loud as it goes" "softer" \
+        "nearly nothing" "one that is plugged in" "no answer, no change" "pulled out" "and it still plays" \
+        "a socket that must look" "it has looked" "and again" "a socket that says nothing" \
+        "rather the built-in one" "only that socket" "better than nothing" "a line input" \
+        "the line is not made louder" "a microphone comes first"; do
         assert_contains "HD Audio codec: $codec_case" "$codec_case: ok" "$codec_out"
     done
     assert_contains "the microphone stays out, a pin without a socket is left alone" "1 0 192" "$codec_out"
     assert_contains "HD Audio codec: a socket where nothing changes costs one question" "1 question" "$codec_out"
+    assert_contains "HD Audio codec: the microphone in use has a voltage, and no other" "36 0 control" "$codec_out"
+    assert_contains "HD Audio codec: the one that was in use is off" "0 off" "$codec_out"
+    assert_contains "HD Audio codec: a line input has no voltage" "32 line" "$codec_out"
 fi
 
 # The same for what a sound card on USB says about itself: first each card that
@@ -676,7 +685,7 @@ fi
     grep -h '^alloc \(UD_\|USB_\(FULL\|LOW\|HIGH\|ANSWER\|IS_SOUND\)\|XR_\|TRB_\|CC_\|HC_\)' \
         tools/os/kernel/usb.omg tools/os/kernel/xhci.omg
     sed -n '/^proc ring_reset/,/^}/p; /^proc trb_put/,/^}/p; /^proc ring_step/,/^}/p' tools/os/kernel/xhci.omg
-    cat tools/os/kernel/pcm.omg tools/os/kernel/usb_sound.omg tests/os/usb_around.omg tests/os/usb_sound.omg
+    cat tools/os/kernel/pcm.omg tools/os/kernel/usb_sound.omg tools/os/kernel/usb_mic.omg tests/os/usb_around.omg tests/os/usb_sound.omg
 } > "$OS_W/usb_sound.omg"
 sound_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/usb_sound.omg" "$OS_W/usb_sound" 2>&1)
 if [ "$(file_magic "$OS_W/usb_sound")" != 7f454c46 ]; then
