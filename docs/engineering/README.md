@@ -8,3 +8,4 @@ kept up to date; [STATUS.md](../../STATUS.md) is.
 | ---- | ---- |
 | 2026-12-24 | [The first full audit](2026-12-24-audit.md): what was run, what it showed |
 | 2026-12-25 | [What a fine screen costs the desktop](2026-12-25-fine-screens.md): pictures in a second at 1920x1080 and 3840x2160 |
+| 2026-12-29 | [Pictures on the way to the screen](2026-12-29-pictures-to-the-screen.md): what each copy costs, and what byte lists changed |
