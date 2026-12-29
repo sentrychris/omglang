@@ -465,6 +465,7 @@ that starts the desktop. That directory is `/usr` of the system
 
 ```sh
 notify-send "Backup" "All 214 files are safe."
+notify-send --wait --stay "Water the plants"     # once somebody is there, and until it is closed
 ```
 
 ```omg
@@ -473,7 +474,8 @@ notify.send({title: "Backup", text: "All 214 files are safe.", app: "backup"})
 ```
 
 [`notify.omg`](notify.omg) lists what a message can have. Only programs
-of the same user can send them.
+of the same user can send them. `notify-send` also finds the desktop when `DISPLAY` is not
+set, as in a [crontab](../cron/README.md).
 
 ### How it works
 
