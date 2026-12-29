@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c1bbcd8. -->
+<!-- Translated from English page d597b93e. -->
 
 # Documents
 
@@ -57,6 +57,22 @@ supprimer.
 Une liste de toutes les notes est sur le côté. Elles sont gardées dans le document quand vous
 l’enregistrez, si bien que les autres les voient aussi.
 
+## Pages
+
+`F9` montre de petites images de toutes les pages, et le menu « Pages » contient ce qu’on peut faire avec
+elles. Choisissez-en une d’un clic, plusieurs avec `Ctrl` ou `Shift`, puis tournez-les, déplacez-les ou
+supprimez-les. Vous pouvez aussi les glisser ailleurs avec la souris, ou appuyer sur `Alt+Up`, `Alt+Down`
+et `Delete`. `Ctrl+Z` annule.
+
+« Insérer un autre document… » met toutes les pages d’un autre fichier PDF derrière celles que vous avez
+choisies. « Enregistrer ces pages sous… » en fait un document à part.
+
+Quand vous enregistrez, les pages que vous avez supprimées disparaissent du fichier, avec tout ce qui s’y
+trouvait.
+
+Les pages d’un document que quelqu’un a signé doivent rester telles qu’elles sont. Vous pouvez tout de
+même en enregistrer quelques-unes comme document à part, sans la signature.
+
 ## Signer
 
 « Signer… » dans le menu « Fichier » met votre signature dans le document. Cliquez à l’endroit où elle
@@ -72,6 +88,13 @@ N’importe qui peut écrire n’importe quel nom dans une signature. Chaque sig
 demandez-le à la personne, par téléphone par exemple, et comparez les deux. Dites ensuite que vous
 connaissez cette signature. Le programme ne vérifie pas si quelqu’un a retiré la sienne.
 
+Un service sur internet peut confirmer quand vous avez signé, pour que les autres n’aient pas à croire
+votre horloge. Cochez « Faire confirmer l’heure par un service » et écrivez son adresse en dessous, telle
+que l’autorité l’indique. Le service reçoit un nombre et n’apprend rien du document.
+
+Certains documents fixent quels champs doivent rester tels qu’ils sont après une signature. La fenêtre
+vous le dit avant que vous signiez, et personne ne peut plus changer ces champs ici ensuite.
+
 ## Sans danger à ouvrir
 
 Un document peut venir de n’importe qui. Rien de ce qu’il contient n’est jamais exécuté, et un document
@@ -80,9 +103,9 @@ qu’après une question qui montre son adresse.
 
 ## Ce qu’il ne sait pas encore faire
 
-Il ne change pas ce qui est sur les pages, ni quelles pages il y a. Les clés sur des cartes ne peuvent
-pas servir à signer.
+Il ne change pas ce qui est sur les pages. Les clés sur des cartes ne peuvent pas servir à signer.
 
 Dans un terminal, [pdftotext](../commands/pdftotext.md) écrit le texte d’un document,
 [pdfinfo](../commands/pdfinfo.md) dit ce qu’on en sait, et [pdftoppm](../commands/pdftoppm.md) fait des
-images de ses pages.
+images de ses pages. [pdfunite](../commands/pdfunite.md) réunit des documents, et
+[pdfseparate](../commands/pdfseparate.md) en sépare un.
