@@ -1,0 +1,1095 @@
+;;;omg
+
+# tools/pdf/bind.omg
+#
+# A new document out of the pages of others: in another order, without some of them, or
+# with those of several documents one behind the other (ISO 32000, 7.7).
+#
+#     alloc b := bind.of([d, other], [[0, 2], [0, 0], [1, 5]], ["", "Appendix"])     # bytes
+#
+# Each leaf is the number of a document and that of its page, both from 0. The first document gives
+# what is not of a page: title, password, how it is to be shown. It is written anew from its
+# first byte, with only what is needed for these pages: what was on a page that is left out is not in
+# it any more, and neither is what leads to that page or a picture that only that page has used. The names are entries of the table of
+# contents for documents that are added, "" for none; what these have of their own comes under them.
+#
+# With the pages come links, fields of forms, notes, layers, files that are attached, and what the
+# document says for readers about headings and paragraphs. What cannot come along is a signature: it holds
+# for the bytes that somebody has signed, and there are others now. Its place is empty.
+
+import "about.omg" as about
+import "layers.omg" as layers
+import "looks.omg" as looks
+import "objects.omg" as objects
+import "rules.omg" as rules
+import "words.omg" as words
+import "write.omg" as write
+import "std/list" as lists
+import "std/str" as str
+
+alloc WIDE := 32                       # how many each branch of a tree has
+alloc DEEP := 200                      # branches above one another
+# In these lists nothing stands for what is gone. In others `null` does.
+alloc CLOSE_UP := ["Kids", "Fields", "Annots", "K", "CO", "OCGs", "ON", "OFF", "Order", "Locked", "RBGroups"]
+# What is written anew here, or holds only as long as nothing is changed.
+alloc OF_ROOT := ["Type", "Pages", "Names", "Dests", "Outlines", "AcroForm", "PageLabels", "StructTreeRoot", "MarkInfo", "OCProperties", "OpenAction", "Perms", "DSS", "Threads", "DPartRoot", "Legal"]
+# What a page can call by name.
+alloc CALLED := ["ExtGState", "ColorSpace", "Pattern", "Shading", "XObject", "Font", "Properties"]
+alloc OF_PAGE := ["Type", "Parent", "B", "Annots", "Rotate", "MediaBox", "CropBox", "Resources"]
+
+# Can a new one be made with the pages of this one? `rest`: with all else that is in it as well.
+proc can(d, rest) {
+    alloc l := d.file.lock
+    return write.can(d.file) and (not rest or l == none or not l.is_apart())
+}
+
+proc of(docs, leaves, names) { return Binder(docs, leaves, names).bytes() }
+
+proc _is_dict(v) { return type_of(v) == 6 and v is not objects.Stream and v is not objects.Text and v is not objects.Ref and v is not Ready }
+proc _is_ref(v) { return type_of(v) == 6 and v is objects.Ref }
+proc _without(d, keys) { return {k: v for k, v in d if not k in keys} }
+
+# Something that has the numbers of the new document in it already.
+class Ready {
+    proc init(v) { self.v := v }
+}
+
+# One of the documents.
+class Source {
+    proc init(d, name, id) {
+        self.id := id
+        self.d := d
+        self.file := d.file
+        self.root := _as_dict(d.root)  # of a damaged one it may be missing
+        self.name := name
+        self.map := {}                 # the numbers of its objects to Refs of the new document, or none
+        self.instead := {}             # what stands in the place of an object
+        self.dead := {}                # objects that are left out
+        self.kept := {}                # the numbers of its pages to the first of their places
+        self.first := -1               # the place of its first page
+        self.all := true               # are all of its pages there?
+        self.main := false             # does it give what is not of a page?
+        self.annots := {}              # what lies on its pages
+        self.lists := {}               # the lists of fonts and pictures that pages have which are left out, by number
+        self.above := false            # does one of those have the list that is meant for several pages?
+        self.shift := 0                # what is added to the numbers under which a page finds its paragraphs
+        self.told := false             # does it say what they are?
+        self.gone := {}                # which of these numbers belong to nothing now
+        self.roles := {}               # what kinds of paragraphs,
+        self.fonts := {}               # fonts of its form,
+        self.names := {}               # and its fields, by the first part of their names, are called now
+    }
+    proc get(v) {
+        if not _is_ref(v) { return v }
+        return has_key(self.instead, v.num) ? self.instead[v.num] : self.file.get(v)
+    }
+    proc at(d, key) { return _is_dict(d) and has_key(d, key) ? self.get(d[key]) : none }
+    proc list(d, key) {
+        alloc v := self.at(d, key)
+        return type_of(v) == 5 ? v : []
+    }
+    proc is_dead(v) { return _is_ref(v) and has_key(self.dead, v.num) }
+    # `now` stands in the place of `v` from now on. Returns what is to be written there.
+    proc change(v, now) {
+        if not _is_ref(v) { return now }
+        self.instead[v.num] := now
+        return v
+    }
+    # The name that a field has now.
+    proc called(name) {
+        alloc first := _first(name)
+        return has_key(self.names, first) ? self.names[first] + name[length(first):] : name
+    }
+    # Is the page still there that this leads to?
+    proc has_page(v) { return _is_ref(v) and has_key(self.d.numbers, v.num) and has_key(self.kept, self.d.numbers[v.num]) }
+}
+
+class Binder {
+    proc init(docs, leaves, names) {
+        if length(leaves) == 0 { raise("a document has at least one page") }
+        self.leaves := leaves
+        self.sources := []
+        for i, d in docs {
+            if not can(d, i == 0) { raise("the document is locked") }
+            append(self.sources, Source(d, i < length(names) ? names[i] : "", i))
+        }
+        self.base := self.sources[0]
+        self.base.main := true
+        self.entries := [none]         # what is to be written, from 1: [a source, a number], [the place of a page, its branch] or a Ready
+        self.top := self.room()
+        self.pages := []               # Refs, in their order
+        self.hollow := false           # what `trim` says beside its answer
+        for i, leaf in leaves {
+            alloc s := self.sources[leaf[0]]
+            if not has_key(s.kept, leaf[1]) { s.kept[leaf[1]] := i }
+            if s.first < 0 or s.first > i { s.first := i }
+            append(self.pages, self.room())
+        }
+        for s in self.sources { self.prepare(s) }
+    }
+    # A number for something that comes later.
+    proc room() {
+        append(self.entries, none)
+        return objects.Ref(length(self.entries) - 1, 0)
+    }
+    proc fill(ref, v) {
+        self.entries[ref.num] := Ready(v)
+        return ref
+    }
+    proc add(v) { return self.fill(self.room(), v) }
+
+    # --- from the numbers of a document to those of the new one ---
+
+    proc ref(s, v) {
+        if has_key(s.map, v.num) { return s.map[v.num] }
+        if has_key(s.dead, v.num) { return none }
+        alloc x := none
+        try { x := s.get(v) } except e { }
+        # Pages that belong to no tree are not found by anybody, and trees are made anew.
+        if x == none or _is_dict(x) and s.file.at(x, "Type") in ["Page", "Pages", "Catalog"] {
+            s.map[v.num] := none
+            return none
+        }
+        append(self.entries, [s, v.num])
+        alloc out := objects.Ref(length(self.entries) - 1, 0)
+        s.map[v.num] := out
+        return out
+    }
+    # `key` is the name under which it stands.
+    proc copy(s, v, key) {
+        match type_of(v) {
+            case 5 {
+                alloc close_up := key in CLOSE_UP
+                alloc out := []
+                for x in v {
+                    alloc c := type_of(x) >= 5 ? self.copy(s, x, key) : x
+                    if c != none or x == none or not close_up { append(out, c) }
+                }
+                return out
+            }
+            case 6 {
+                if v is objects.Ref { return self.ref(s, v) }
+                if v is objects.Text { return v }
+                if v is Ready { return v.v }
+                if v is objects.Stream {
+                    alloc st := objects.Stream(self.copy(s, _plain(s.file, v.d), ""), 0, 0)
+                    st.b := s.file.raw(v)
+                    return st
+                }
+                if v is objects.Word { return none }
+                if length(s.names) > 0 { v := self.speaks(s, v) }
+                alloc out := {}
+                for k, x in v {
+                    if type_of(x) >= 5 {
+                        x := self.copy(s, x, k)
+                        if x == none { continue }
+                    } elif k in ["StructParent", "StructParents"] and type_of(x) == 2 {
+                        if not s.told or has_key(s.gone, x) { continue }
+                        x += s.shift
+                    }
+                    out[k] := x
+                }
+                return out
+            }
+        }
+        return v
+    }
+
+    # --- before anything is copied: what is left out ---
+
+    proc prepare(s) {
+        alloc d := s.d
+        alloc file := s.file
+        for i, p in d.pages {
+            if p.ref < 0 { continue }
+            # one that is in the tree twice is the first of them
+            alloc is_new := not has_key(s.map, p.ref) or s.map[p.ref] == none
+            if is_new { s.map[p.ref] := has_key(s.kept, i) ? self.pages[s.kept[i]] : none }
+        }
+        for key in ["Root", "Encrypt"] {
+            alloc v := has_key(file.trailer, key) ? file.trailer[key] : none
+            if _is_ref(v) and not has_key(s.map, v.num) { s.map[v.num] := key == "Root" and s.main ? self.top : none }
+        }
+        # What lies on the pages: first what stays, because some things lie on several.
+        alloc alive := {}
+        for i, p in d.pages {
+            if not has_key(s.kept, i) { continue }
+            for v in s.list(p.d, "Annots") { if _is_ref(v) { alive[v.num] := true } }
+        }
+        for i, p in d.pages {
+            if has_key(s.kept, i) { continue }
+            s.all := false
+            for v in self.lists_of(s, p) { s.lists[v] := true }
+            if not has_key(p.d, "Resources") { s.above := true }
+            if type_of(s.at(p.d, "StructParents")) == 2 { s.gone[s.at(p.d, "StructParents")] := true }
+            for v in s.list(p.d, "Annots") {
+                if not _is_ref(v) or has_key(alive, v.num) { continue }
+                s.dead[v.num] := true
+                alloc n := s.at(s.get(v), "StructParent")
+                if type_of(n) == 2 { s.gone[n] := true }
+            }
+        }
+        alloc met := {}
+        for i in [i for i in 0..length(d.pages) if has_key(s.kept, i)] {
+            alloc out := []
+            for v in s.list(d.pages[i].d, "Annots") {
+                if _is_ref(v) {
+                    # on another page, too: that cannot be
+                    if has_key(met, v.num) { v := _once_more(s, v) }
+                    if _is_ref(v) { met[v.num] := true }
+                }
+                try { v := self.lies(s, v, d.pages[i].ref) } except e { }
+                if v != none { append(out, v) }
+            }
+            s.annots[i] := out
+        }
+        return none
+    }
+    # Something that lies on a page, whose number is `on`: none if it is not to be there.
+    proc lies(s, v, on) {
+        alloc a := s.get(v)
+        if not _is_dict(a) { return none }
+        if has_key(a, "P") and on >= 0 and (not _is_ref(a.P) or a.P.num != on) {
+            a := {**a, P: objects.Ref(on, 0)}
+            v := s.change(v, a)
+        }
+        match s.at(a, "Subtype") {
+            case "Link" {
+                alloc to := self.leads(s, a)
+                # It leads nowhere now, but there can be a frame around it that belongs to the page.
+                if to.way == "gone" or to.way == "lost" and not s.main { return s.change(v, _without(a, ["A", "Dest", "PA"])) }
+                if to.way == "there" { return s.change(v, {**_without(a, ["A", "Dest", "PA"]), Dest: to.at}) }
+                alloc base := words.of(s.at(s.at(s.root, "URI"), "Base"))
+                alloc does := s.at(a, "A")
+                if not s.main and base != "" and s.at(does, "S") == "URI" {
+                    alloc u := words.of(s.at(does, "URI"))
+                    if str_find(u, ":") < 0 { return s.change(v, {**a, A: {S: "URI", URI: objects.Text(string_bytes(base + u))}}) }
+                }
+            }
+            case "Widget" { if looks.given(s.file, a, "FT") == "Sig" { return self.unsign(s, v) } }
+        }
+        return v
+    }
+    # The place for a signature is empty again.
+    proc unsign(s, v) {
+        alloc out := v
+        for i in 0..20 {
+            alloc a := s.get(v)
+            if not _is_dict(a) { break }
+            if has_key(a, "V") or has_key(a, "AP") {
+                alloc now := s.change(v, _without(a, ["V", "AP", "AS"]))
+                if i == 0 { out := now }
+            }
+            if not has_key(a, "Parent") { break }
+            v := a.Parent
+        }
+        return out
+    }
+
+    # --- where something leads ---
+
+    # What a link or an entry of the table of contents does. `way`: "there" (and `at` is where, as it is to be
+    # written), "gone" when the page is left out, "lost" when there never was one, "other" for all else.
+    proc leads(s, d) {
+        alloc v := none
+        if has_key(d, "Dest") { v := d.Dest } else {
+            alloc a := s.at(d, "A")
+            if type_of(a) == 5 and length(a) > 0 { a := s.get(a[0]) }
+            if not _is_dict(a) or s.at(a, "S") != "GoTo" { return {way: "other"} }
+            v := has_key(a, "D") ? a.D : none
+        }
+        alloc list := self.place(s, v, 0)
+        if list == none { return {way: "lost"} }
+        alloc n := self.page_of(s, list[0])
+        if n < 0 or not has_key(s.kept, n) { return {way: "gone"} }
+        return {way: "there", at: Ready([self.pages[s.kept[n]], *self.copy(s, list[1:], "")]), page: s.kept[n]}
+    }
+    proc page_of(s, v) {
+        if type_of(v) == 2 { return v < s.d.count ? v : -1 }
+        return _is_ref(v) and has_key(s.d.numbers, v.num) ? s.d.numbers[v.num] : -1
+    }
+    # The list that says it, whatever name it goes by; none when there is no such name.
+    proc place(s, v, depth) {
+        v := s.get(v)
+        if v == none or depth > 4 { return none }
+        alloc name := type_of(v) == 4 ? v : v is objects.Text ? objects.letters(v.b, 0, length(v.b)) : none
+        if name != none {
+            alloc list := about.named(s.d)
+            return has_key(list, name) ? self.place(s, list[name], depth + 1) : none
+        }
+        if _is_dict(v) { return has_key(v, "D") ? self.place(s, v.D, depth + 1) : none }
+        return type_of(v) == 5 and length(v) > 0 ? v : none
+    }
+
+    # --- all of it ---
+
+    proc bytes() {
+        alloc s := self.base
+        alloc root := self.copy(s, _without(s.root, OF_ROOT), "")
+        root.Type := "Catalog"
+        root.Pages := self.branch(0, length(self.pages), none)
+        for [key, v] in [
+            ["StructTreeRoot", self.paragraphs()], ["AcroForm", self.form()], ["Outlines", self.contents()],
+            ["PageLabels", self.labels()], ["Names", self.names()]
+        ] { if v != none { root[key] := v } }
+        alloc marked := true
+        for x in self.sources { if x.first >= 0 and s.at(x.at(x.root, "MarkInfo"), "Marked") != true { marked := false } }
+        if marked { root.MarkInfo := {Marked: true} }
+        alloc old := {}
+        for k, v in _as_dict(s.at(s.root, "Dests")) {
+            alloc to := self.leads(s, {Dest: v})
+            if to.way == "there" { old[k] := to.at.v }
+        }
+        if length(old) > 0 { root.Dests := old }
+        if has_key(s.root, "OpenAction") {
+            alloc v := s.root.OpenAction
+            alloc to := type_of(s.get(v)) == 5 ? self.leads(s, {Dest: v}) : self.leads(s, {A: v})
+            if to.way == "there" { root.OpenAction := to.at.v } elif to.way == "other" { root.OpenAction := self.copy(s, v, "") }
+        }
+        # Which layers are used is known at last, when all else is written.
+        alloc layered := none
+        for x in self.sources { if (x.first >= 0 or x.main) and _is_dict(x.at(x.at(x.root, "OCProperties"), "D")) { layered := layered ?? self.room() } }
+        if layered != none { root.OCProperties := layered }
+        self.fill(self.top, root)
+
+        alloc end := {Root: self.top}
+        if has_key(s.file.trailer, "Info") {
+            alloc v := self.copy(s, s.file.trailer.Info, "")
+            if _is_dict(v) { v := self.add(v) }
+            if v != none { end.Info := v }
+        }
+        alloc lock := s.file.lock
+        if lock != none { end.Encrypt := self.room() }
+        # The first half says which document it is, and opens its lock.
+        alloc id := s.file.at(s.file.trailer, "ID")
+        alloc first := type_of(id) == 5 and length(id) > 0 ? s.file.get(id[0]) : none
+        alloc now := objects.Text(random_bytes(16))
+        if first is objects.Text { end.ID := [first, now] } elif lock == none { end.ID := [now, now] }
+
+        alloc packed := false
+        alloc version := "1.4"
+        for x in self.sources {
+            for p in x.file.kind { if p == 2 { packed := true  break } }
+            for v in [x.file.version, x.at(x.root, "Version")] { if type_of(v) == 4 and _is_version(v) and version < v { version := v } }
+        }
+        if packed and version < "1.5" { version := "1.5" }
+        if has_key(root, "Version") { dict_delete(root, "Version") }
+        alloc w := write.Whole(version, lock, packed)
+        alloc i := 1
+        loop i < length(self.entries) or layered != none {
+            if i == length(self.entries) {
+                w.put(layered.num, self.layers(), false)
+                layered := none
+                continue
+            }
+            if layered != none and i == layered.num {
+                i += 1
+                continue
+            }
+            alloc e := self.entries[i]
+            self.entries[i] := none                    # what is written is not needed any more
+            alloc v := none
+            if type_of(e) == 5 { v := type_of(e[0]) == 2 ? self.page(e[0], e[1]) : self.copy(e[0], e[0].get(objects.Ref(e[1], 0)), "") } elif e != none { v := e.v }
+            if lock != none and i == end.Encrypt.num { w.put(i, s.file.lock_says, true) } else {
+                w.put(i, v, lock != none and not lock.meta and v is objects.Stream and has_key(v.d, "Type") and v.d.Type == "Metadata")
+            }
+            i += 1
+        }
+        return w.finish(end)
+    }
+
+    # --- pages ---
+
+    # A part of the tree of pages, from one place to another.
+    proc branch(from, to, up) {
+        alloc me := self.room()
+        alloc kids := []
+        alloc step := 1
+        loop step * WIDE < to - from { step *= WIDE }
+        alloc i := from
+        loop i < to {
+            if step == 1 {
+                append(kids, self.pages[i])
+                self.entries[self.pages[i].num] := [i, me]
+            } else { append(kids, self.branch(i, i + step < to ? i + step : to, me)) }
+            i += step
+        }
+        alloc d := {Type: "Pages", Kids: kids, Count: to - from}
+        if up != none { d.Parent := up }
+        return self.fill(me, d)
+    }
+    proc page(i, up) {
+        alloc [n, m] := self.leaves[i]
+        alloc s := self.sources[n]
+        alloc p := s.d.pages[m]
+        alloc out := {Type: "Page", Parent: up, **self.copy(s, _without(p.d, OF_PAGE), "")}
+        for k in ["MediaBox", "CropBox", "Resources"] {
+            alloc v := has_key(p.resources, k) ? self.copy(s, k == "Resources" ? self.called(s, p) : p.resources[k], "") : none
+            if v != none { out[k] := v }
+        }
+        if s.d.rect(s.at(p.resources, "MediaBox")) == none { out.MediaBox := p.sheet }
+        if not has_key(out, "Resources") { out.Resources := {} }
+        if p.turn != 0 { out.Rotate := p.turn }
+        # A small picture of the page would not be turned with it.
+        if p.turn != p.first_turn and has_key(out, "Thumb") { dict_delete(out, "Thumb") }
+        alloc list := s.annots[m]
+        if s.kept[m] != i {
+            # The same page once more. What lies on it can only lie on one page, and a field is there once.
+            list := [_once_more(s, v) for v in list]
+            if has_key(out, "StructParents") { dict_delete(out, "StructParents") }
+        }
+        list := self.copy(s, list, "Annots")
+        if length(list) > 0 { out.Annots := list }
+        return out
+    }
+
+    # The numbers of the lists of fonts, pictures and the like that a page has.
+    proc lists_of(s, p) {
+        if not has_key(p.resources, "Resources") { return [] }
+        alloc v := p.resources.Resources
+        alloc out := _is_ref(v) ? [v.num] : []
+        alloc all := s.get(v)
+        for k in CALLED { if _is_dict(all) and has_key(all, k) and _is_ref(all[k]) { append(out, all[k].num) } }
+        return out
+    }
+    # Several pages can have one list of all that any of them uses. When one of these is left out, the
+    # others get only what they call by name themselves.
+    proc called(s, p) {
+        alloc v := p.resources.Resources
+        if s.all or not (s.above and not has_key(p.d, "Resources")) and length([n for n in self.lists_of(s, p) if has_key(s.lists, n)]) == 0 { return v }
+        alloc names := none
+        try { names := self.names_in(s, p) } except e { }
+        alloc all := s.get(v)
+        if names == none or not _is_dict(all) { return v }
+        alloc out := {}
+        for kind, x in all {
+            alloc list := kind in CALLED ? s.get(x) : none
+            # those that begin with this are used without being called
+            out[kind] := _is_dict(list) ? {k: y for k, y in list if has_key(names, k) or str.starts_with(k, "Default")} : x
+        }
+        return out
+    }
+    # All names in what draws a page, none when that cannot be said.
+    proc names_in(s, p) {
+        alloc names := {}
+        alloc v := s.at(p.d, "Contents")
+        for x in type_of(v) == 5 ? v : [v] {
+            x := s.get(x)
+            if x is objects.Stream { _names(s.file.data(x), names) }
+        }
+        # what has no list of its own calls out of that of the page
+        alloc all := s.get(p.resources.Resources)
+        for _, x in _as_dict(s.at(all, "Font")) { if s.at(s.get(x), "Subtype") == "Type3" and not has_key(s.get(x), "Resources") { return none } }
+        alloc pics := _as_dict(s.at(all, "XObject"))
+        alloc seen := {}
+        alloc more := true
+        loop more {
+            more := false
+            for k, x in pics {
+                if has_key(seen, k) or not has_key(names, k) { continue }
+                seen[k] := true
+                x := s.get(x)
+                if x is objects.Stream and s.at(x.d, "Subtype") == "Form" and not has_key(x.d, "Resources") {
+                    _names(s.file.data(x), names)
+                    more := true
+                }
+            }
+        }
+        return names
+    }
+
+    # --- trees of names and numbers ---
+
+    # pairs: [[a String of bytes or an Int, what belongs to it], ...]. key: "Names" or "Nums".
+    proc tree(pairs, key) {
+        proc told(k) { return type_of(k) == 4 ? objects.Text(to_bytes([ascii(c) for c in k])) : k }
+        proc leaf(some) {
+            alloc out := {}
+            out[key] := []
+            for [k, v] in some {
+                append(out[key], told(k))
+                append(out[key], v)
+            }
+            return out
+        }
+        pairs := lists.sort_by(pairs, proc(a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0 })
+        if length(pairs) <= WIDE * 2 { return leaf(pairs) }
+        alloc nodes := []
+        alloc i := 0
+        loop i < length(pairs) {
+            alloc some := pairs[i:i + WIDE * 2]
+            alloc ends := [told(some[0][0]), told(some[-1][0])]
+            append(nodes, [*ends, self.add({**leaf(some), Limits: ends})])
+            i += WIDE * 2
+        }
+        loop length(nodes) > WIDE {
+            alloc up := []
+            for i in 0..=(length(nodes) - 1) // WIDE {
+                alloc some := nodes[i * WIDE:i * WIDE + WIDE]
+                append(up, [some[0][0], some[-1][1], self.add({Kids: [x[2] for x in some], Limits: [some[0][0], some[-1][1]]})])
+            }
+            nodes := up
+        }
+        return {Kids: [x[2] for x in nodes]}
+    }
+
+    proc names() {
+        alloc out := {}
+        alloc places := []
+        alloc files := []
+        alloc taken := {}
+        for s in self.sources {
+            if s.first < 0 and not s.main { continue }
+            alloc list := s.at(s.root, "Names")
+            if not _is_dict(list) { continue }
+            if s.main {
+                out := self.copy(s, _without(list, ["Dests", "EmbeddedFiles", "Pages", "Templates", "IDS", "URLS"]), "")
+                if has_key(list, "Dests") {
+                    about.walk(s.file, list.Dests, "Names", {}, 0, proc(k, v) {
+                        alloc to := self.leads(s, {Dest: v})
+                        if k is objects.Text and to.way == "there" { append(places, [objects.letters(k.b, 0, length(k.b)), to.at.v]) }
+                        return false
+                    })
+                }
+            }
+            if has_key(list, "EmbeddedFiles") {
+                about.walk(s.file, list.EmbeddedFiles, "Names", {}, 0, proc(k, v) {
+                    if k is not objects.Text { return false }
+                    alloc name := objects.letters(k.b, 0, length(k.b))
+                    alloc own := name
+                    alloc n := 2
+                    loop has_key(taken, own) {
+                        own := f"{name} {n}"
+                        n += 1
+                    }
+                    taken[own] := true
+                    v := self.copy(s, v, "")
+                    if v != none { append(files, [own, v]) }
+                    return false
+                })
+            }
+        }
+        if length(places) > 0 { out.Dests := self.add(self.tree(places, "Names")) }
+        if length(files) > 0 { out.EmbeddedFiles := self.add(self.tree(files, "Names")) }
+        return length(out) > 0 ? out : none
+    }
+
+    # What is printed on a page as its number goes with it.
+    proc labels() {
+        alloc of := [s.first < 0 ? none : about.numbers(s.d) for s in self.sources]
+        if [x for x in of if x != none] == [] { return none }
+        alloc pairs := []
+        alloc last := none
+        for i, leaf in self.leaves {
+            alloc [n, m] := leaf
+            alloc now := of[n] == none ? {style: "D", prefix: none, n: i + 1} : of[n][m]
+            alloc prefix := now.prefix is objects.Text ? now.prefix.b : to_bytes([])
+            if last == none or last[0] != now.style or last[1] != prefix or last[2] + 1 != now.n {
+                alloc d := {}
+                if now.style != none { d.S := now.style }
+                if length(prefix) > 0 { d.P := now.prefix }
+                if now.n != 1 { d.St := now.n }
+                append(pairs, [i, d])
+            }
+            last := [now.style, prefix, now.n]
+        }
+        return self.tree(pairs, "Nums")
+    }
+
+    # --- the table of contents ---
+
+    # The entries beside one another from `v` on: [{d, to, open, kids}, ...].
+    proc chapters(s, v, seen, depth) {
+        alloc out := []
+        loop _is_ref(v) and not has_key(seen, v.num) and length(seen) < about.MOST {
+            seen[v.num] := true
+            alloc d := none
+            try { d := s.get(v) } except e { }
+            if not _is_dict(d) { break }
+            alloc to := {way: "lost"}
+            try { to := self.leads(s, d) } except e { }
+            alloc kids := has_key(d, "First") and depth < 60 ? self.chapters(s, d.First, seen, depth + 1) : []
+            if to.way != "gone" or length(kids) > 0 {
+                alloc e := {}
+                for k in ["Title", "C", "F", "SE"] {
+                    if k == "SE" and not s.told { continue }
+                    alloc x := has_key(d, k) ? self.copy(s, d[k], "") : none
+                    if x != none { e[k] := x }
+                }
+                if to.way == "there" { e.Dest := to.at.v } elif to.way == "other" and has_key(d, "A") or to.way == "lost" and s.main {
+                    for k in ["A", "Dest"] {
+                        alloc x := has_key(d, k) ? self.copy(s, d[k], "") : none
+                        if x != none { e[k] := x }
+                    }
+                }
+                alloc n := s.at(d, "Count")
+                alloc page := to.way == "there" ? to.page : -1
+                for k in kids { if page < 0 { page := k.page } }
+                append(out, {d: e, open: type_of(n) == 2 and n > 0, kids: kids, page: page})
+            }
+            v := has_key(d, "Next") ? d.Next : none
+        }
+        return out
+    }
+    proc contents() {
+        alloc all := []
+        for s in self.sources {
+            if s.first < 0 { continue }
+            alloc top := s.at(s.root, "Outlines")
+            alloc list := _is_dict(top) and has_key(top, "First") ? self.chapters(s, top.First, {}, 0) : []
+            if s.name != "" {
+                alloc p := s.d.pages[self.leaves[s.first][1]]
+                list := [{d: {Title: _text(s.name), Dest: [self.pages[s.first], "XYZ", none, p.box[3], none]}, open: false, kids: list, page: s.first}]
+            }
+            # before the first one that leads to a page behind it
+            alloc at := 0
+            loop at < length(all) and all[at].page < s.first { at += 1 }
+            all := [*all[:at], *list, *all[at:]]
+        }
+        if length(all) == 0 { return none }
+        alloc me := self.room()
+        alloc [first, last, count] := self.lay(all, me)
+        return self.fill(me, {Type: "Outlines", First: first, Last: last, Count: count})
+    }
+    proc lay(list, up) {
+        alloc refs := [self.room() for x in list]
+        alloc count := 0
+        for i, x in list {
+            alloc d := x.d
+            d.Parent := up
+            if i > 0 { d.Prev := refs[i - 1] }
+            if i + 1 < length(list) { d.Next := refs[i + 1] }
+            count += 1
+            if length(x.kids) > 0 {
+                alloc [first, last, n] := self.lay(x.kids, refs[i])
+                d.First := first
+                d.Last := last
+                d.Count := x.open ? n : 0 - n
+                if x.open { count += n }
+            }
+            self.fill(refs[i], d)
+        }
+        return [refs[0], refs[-1], count]
+    }
+
+    # --- layers ---
+
+    proc layers() {
+        alloc out := none
+        alloc lists := ["Order", "OFF", "ON", "Locked", "RBGroups", "AS"]
+        for s in self.sources {
+            if s.first < 0 and not s.main { continue }
+            alloc all := s.at(s.root, "OCProperties")
+            alloc usual := s.at(all, "D")
+            if not _is_dict(usual) { continue }
+            if not s.all {
+                # those of pages that are left out are not needed
+                for v in s.list(all, "OCGs") { if _is_ref(v) and not has_key(s.map, v.num) { s.dead[v.num] := true } }
+            }
+            alloc known := self.copy(s, s.list(all, "OCGs"), "OCGs")
+            if out == none {
+                out := {**self.copy(s, _without(all, ["OCGs", "D"]), ""), OCGs: known, D: self.copy(s, _without(usual, lists), "")}
+                for k in lists { if has_key(usual, k) { out.D[k] := self.copy(s, s.list(usual, k), k) } }
+                continue
+            }
+            for x in known { append(out.OCGs, x) }
+            alloc seen := layers.Layers(s.file)
+            alloc off := has_key(out.D, "BaseState") and out.D.BaseState == "OFF"
+            for [k, more] in [
+                ["OFF", [v for v in s.list(all, "OCGs") if not seen.shown(v)]], ["ON", off ? [v for v in s.list(all, "OCGs") if seen.shown(v)] : []],
+                *[[k, s.list(usual, k)] for k in ["Order", "Locked", "RBGroups", "AS"]]
+            ] {
+                more := self.copy(s, more, k)
+                if length(more) > 0 { out.D[k] := [*(has_key(out.D, k) ? out.D[k] : []), *more] }
+            }
+        }
+        return out
+    }
+
+    # --- forms ---
+
+    proc form() {
+        alloc out := none
+        alloc had := false
+        alloc fields := []
+        alloc sums := []
+        alloc things := {}             # fonts and the like that its texts are written with
+        alloc fonts := {}              # what these are
+        alloc taken := {}              # names
+        alloc usual := {}
+        alloc later := []              # what is to be copied into `things`, if anything of the form is left
+        for s in self.sources {
+            if s.first < 0 and not s.main { continue }
+            alloc f := s.at(s.root, "AcroForm")
+            if not _is_dict(f) { continue }
+            alloc is_first := out == none
+            if is_first { out := self.copy(s, _without(f, ["Fields", "XFA", "SigFlags", "CO", "DR"]), "") }
+            if s.at(f, "NeedAppearances") == true { out.NeedAppearances := true }
+            for kind, v in _as_dict(s.at(f, "DR")) {
+                alloc all := s.get(v)
+                if not _is_dict(all) {
+                    if not has_key(things, kind) {
+                        things[kind] := none
+                        append(later, [kind, none, s, all])
+                    }
+                    continue
+                }
+                if not has_key(things, kind) { things[kind] := {} }
+                if things[kind] == none { continue }
+                for name, x in all {
+                    alloc own := name
+                    if kind == "Font" {
+                        alloc what := _font(s, x)
+                        alloc n := 2
+                        loop has_key(fonts, own) and fonts[own] != what {
+                            own := f"{name}_{n}"
+                            n += 1
+                        }
+                        fonts[own] := what
+                        if own != name { s.fonts[name] := own }
+                    }
+                    if has_key(things[kind], own) { continue }
+                    things[kind][own] := none
+                    append(later, [kind, own, s, x])
+                }
+            }
+            for k in ["DA", "Q"] { if is_first { usual[k] := s.at(f, k) } }
+            # Fields that have the same name are one. So those of another document need others.
+            alloc own := {}
+            alloc list := self.fields_of(s, f)
+            for v in list { if has_key(_as_dict(s.get(v)), "T") { own[_first(words.of(s.at(s.get(v), "T")))] := true } }
+            for name in dict_keys(own) {
+                if not has_key(taken, name) { continue }
+                alloc n := 2
+                loop has_key(taken, f"{name}_{n}") or has_key(own, f"{name}_{n}") { n += 1 }
+                s.names[name] := f"{name}_{n}"
+                own[f"{name}_{n}"] := true
+            }
+            for name in own { taken[name] := true }
+            alloc seen := {}
+            for v in list {
+                had := true
+                v := self.field(s, v, none, none, 0, seen)
+                if v == none { continue }
+                alloc a := s.get(v)
+                alloc more := {}
+                if has_key(a, "T") and s.called(words.of(s.at(a, "T"))) != words.of(s.at(a, "T")) { more.T := _text(s.called(words.of(s.at(a, "T")))) }
+                # What the form of its document says for all fields is not said by this one.
+                for k in is_first ? [] : ["DA", "Q"] {
+                    alloc x := s.at(f, k)
+                    if x != none and x != usual[k] and not has_key(a, k) { more[k] := k == "DA" ? _dressed(x, s.fonts) : x }
+                }
+                if length(more) > 0 { v := s.change(v, {**a, **more}) }
+                alloc c := self.copy(s, v, "Fields")
+                if c != none { append(fields, c) }
+            }
+            for x in self.copy(s, s.list(f, "CO"), "CO") { append(sums, x) }
+        }
+        if out == none or had and length(fields) == 0 { return none }
+        for [kind, name, s, x] in later {
+            alloc c := self.copy(s, x, name ?? kind)
+            if name == none { things[kind] := c } elif c == none { dict_delete(things[kind], name) } else { things[kind][name] := c }
+        }
+        out.Fields := fields
+        if length(sums) > 0 { out.CO := sums }
+        if length(things) > 0 { out.DR := things }
+        return self.add(out)
+    }
+    # All that are not below another one. Some documents have fields on their pages that their list does not name.
+    proc fields_of(s, f) {
+        alloc out := [*s.list(f, "Fields")]
+        alloc met := {}
+        for v in out { if _is_ref(v) { met[v.num] := true } }
+        for i in 0..length(s.d.pages) {
+            for v in has_key(s.annots, i) ? s.annots[i] : [] {
+                if not _is_ref(v) or s.at(s.get(v), "Subtype") != "Widget" or looks.given(s.file, s.get(v), "FT") == none { continue }
+                for _ in 0..20 {
+                    alloc a := s.get(v)
+                    if not has_key(a, "Parent") or not _is_ref(a.Parent) or not _is_dict(s.get(a.Parent)) { break }
+                    v := a.Parent
+                }
+                if has_key(met, v.num) { continue }
+                met[v.num] := true
+                append(out, v)
+            }
+        }
+        return out
+    }
+    # What speaks of fields by their names: what is to be cleared or sent, what a signature locks, and
+    # how something is worked out.
+    proc speaks(s, v) {
+        proc now(x) {
+            x := s.get(x)
+            return x is objects.Text ? _text(s.called(words.of(x))) : x
+        }
+        if has_key(v, "Fields") and (has_key(v, "Action") or s.at(v, "S") in ["ResetForm", "SubmitForm"]) { return {**v, Fields: [s.get(x) is objects.Text ? now(x) : x for x in s.list(v, "Fields")]} }
+        if has_key(v, "T") and s.at(v, "S") == "Hide" {
+            alloc t := s.get(v.T)
+            return {**v, T: type_of(t) == 5 ? [s.get(x) is objects.Text ? now(x) : x for x in t] : t is objects.Text ? now(t) : v.T}
+        }
+        alloc does := has_key(v, "AA") ? s.at(v, "AA") : none
+        alloc c := s.at(does, "C")
+        if s.at(c, "S") != "JavaScript" { return v }
+        alloc js := looks.script(s.file, {AA: does}, "C")
+        if js == "?" { return v }
+        alloc new := js
+        try { new := rules.renamed(js, proc(name) { return s.called(name) }) } except e { }
+        return new == js ? v : {**v, AA: {**does, C: {**c, JS: _text(new)}}}
+    }
+    # A field with those below it: none when nothing of it is left on a page. `up` is the one above it.
+    proc field(s, v, up, type, depth, seen) {
+        if s.is_dead(v) or depth > 20 { return none }
+        if _is_ref(v) {
+            if has_key(seen, v.num) { return none }
+            seen[v.num] := true
+        }
+        alloc a := none
+        try { a := s.get(v) } except e { }
+        if not _is_dict(a) { return none }
+        type := s.at(a, "FT") ?? type
+        alloc now := {**_without(a, ["Parent"])}
+        if up != none { now.Parent := up }
+        if type_of(s.at(a, "Kids")) == 5 and length(s.at(a, "Kids")) > 0 {
+            now.Kids := []
+            for k in s.at(a, "Kids") {
+                k := self.field(s, k, _is_ref(v) ? v : none, type, depth + 1, seen)
+                if k != none { append(now.Kids, k) }
+            }
+            if length(now.Kids) == 0 {
+                if _is_ref(v) { s.dead[v.num] := true }
+                return none
+            }
+        }
+        if type == "Sig" { now := _without(now, ["V", "AP", "AS"]) }
+        if has_key(now, "DA") and length(s.fonts) > 0 { now.DA := _dressed(s.get(now.DA), s.fonts) }
+        return s.change(v, now)
+    }
+
+    # --- headings and paragraphs, for whoever has the document read out ---
+
+    proc paragraphs() {
+        alloc me := none
+        alloc kids := []
+        alloc pairs := []
+        alloc ids := []
+        alloc named := {}
+        alloc roles := {}
+        alloc more := {}
+        alloc count := [0]
+        for s in self.sources {
+            alloc v := has_key(s.root, "StructTreeRoot") ? s.root.StructTreeRoot : none
+            alloc root := s.get(v)
+            if s.first < 0 or not _is_dict(root) {
+                if _is_ref(v) { s.map[v.num] := none }
+                continue
+            }
+            for k, x in _as_dict(s.at(root, "RoleMap")) {
+                x := s.get(x)
+                if type_of(x) != 4 { continue }
+                alloc own := k
+                alloc n := 2
+                loop has_key(roles, own) and roles[own] != x {
+                    own := f"{k}_{n}"
+                    n += 1
+                }
+                roles[own] := x
+                if own != k { s.roles[k] := own }
+            }
+            alloc list := s.at(root, "K")
+            list := type_of(list) == 5 ? list : has_key(root, "K") ? [root.K] : []
+            try {
+                if not s.all or length(s.roles) > 0 {
+                    alloc seen := {}
+                    alloc left := []
+                    for x in list {
+                        x := self.trim(s, x, true, 0, seen)
+                        if x != none and self.hollow and not s.all { self.bury(s, x) } elif x != none { append(left, x) }
+                    }
+                    list := left
+                }
+                s.told := true
+            } except e { }
+            if not s.told {
+                # too deep to be true
+                if _is_ref(v) { s.map[v.num] := none }
+                continue
+            }
+            if me == none {
+                me := self.room()
+                more := self.copy(s, _without(root, ["K", "ParentTree", "ParentTreeNextKey", "IDTree", "RoleMap"]), "")
+            } else {
+                for k in ["ClassMap"] { more[k] := {**self.copy(s, _as_dict(s.at(root, k)), ""), **(has_key(more, k) and _is_dict(more[k]) ? more[k] : {})} }
+                if length(s.list(root, "Namespaces")) > 0 { more.Namespaces := [*(has_key(more, "Namespaces") and type_of(more.Namespaces) == 5 ? more.Namespaces : []), *self.copy(s, s.list(root, "Namespaces"), "Kids")] }
+            }
+            if _is_ref(v) { s.map[v.num] := me }
+            s.shift := count[0]
+            for x in self.copy(s, list, "K") { append(kids, x) }
+            if has_key(root, "ParentTree") {
+                about.walk(s.file, root.ParentTree, "Nums", {}, 0, proc(k, x) {
+                    if type_of(k) != 2 or k < 0 or has_key(s.gone, k) { return false }
+                    alloc whole := s.get(x)
+                    alloc c := type_of(whole) == 5 ? self.copy(s, whole, "") : self.copy(s, x, "")
+                    if type_of(c) == 5 { c := length([y for y in c if y != none]) == 0 ? none : self.add(c) }
+                    if c == none { return false }
+                    append(pairs, [k + s.shift, c])
+                    if k + s.shift >= count[0] { count[0] := k + s.shift + 1 }
+                    return false
+                })
+            }
+            if has_key(root, "IDTree") {
+                about.walk(s.file, root.IDTree, "Names", {}, 0, proc(k, x) {
+                    if k is not objects.Text { return false }
+                    alloc name := objects.letters(k.b, 0, length(k.b))
+                    alloc c := has_key(named, name) ? none : self.copy(s, x, "")
+                    if c != none {
+                        named[name] := true
+                        append(ids, [name, c])
+                    }
+                    return false
+                })
+            }
+        }
+        if me == none { return none }
+        alloc out := {**more, Type: "StructTreeRoot", K: kids}
+        if length(pairs) > 0 {
+            out.ParentTree := self.add(self.tree(pairs, "Nums"))
+            out.ParentTreeNextKey := count[0]
+        }
+        if length(ids) > 0 { out.IDTree := self.add(self.tree(ids, "Names")) }
+        if length(roles) > 0 { out.RoleMap := roles }
+        return self.fill(me, out)
+    }
+    # One of them with those below it, but without what is on pages that are left out: none when nothing
+    # is left. `here`: is the page there that it is on, if it does not say another one? Afterwards
+    # `hollow` says if there never was anything in it, on no page: the empty cell of a table.
+    proc trim(s, v, here, depth, seen) {
+        self.hollow := false
+        if type_of(v) == 2 { return here ? v : none }
+        if depth > DEEP { raise("too deep") }
+        if s.is_dead(v) { return none }
+        alloc x := s.get(v)
+        if type_of(x) == 2 { return here ? x : none }
+        if not _is_dict(x) { return none }
+        alloc own := has_key(x, "Pg")
+        if own { here := s.has_page(x.Pg) }
+        alloc type := s.at(x, "Type")
+        if type == "MCR" { return here ? v : none }
+        if type == "OBJR" { return here and not (has_key(x, "Obj") and s.is_dead(x.Obj)) ? v : none }
+        if _is_ref(v) {
+            if has_key(seen, v.num) { return none }
+            seen[v.num] := true
+        }
+        alloc list := s.at(x, "K")
+        list := type_of(list) == 5 ? list : has_key(x, "K") ? [x.K] : []
+        alloc kids := []
+        alloc full := []                   # those that are not hollow
+        alloc empty := []                  # and those that are
+        alloc lost := false
+        for y in list {
+            y := self.trim(s, y, here, depth + 1, seen)
+            if y == none { lost := true } else {
+                append(self.hollow ? empty : full, y)
+                append(kids, y)
+            }
+        }
+        self.hollow := false
+        alloc is_hollow := not lost and not own and length(full) == 0
+        if length(full) == 0 and (lost or own and not here) {
+            for y in empty { self.bury(s, y) }
+            if _is_ref(v) { s.dead[v.num] := true }
+            return none
+        }
+        alloc kind := has_key(x, "S") and type_of(x.S) == 4 ? x.S : ""
+        if length(empty) > 0 and not is_hollow and not s.all and not self.role(s, kind) in ["TR", "LI"] {
+            # Only in a row does it matter that there is one. All others can be from any page.
+            for y in empty { self.bury(s, y) }
+            kids := full
+        }
+        alloc now := {**x}
+        if has_key(s.roles, kind) { now.S := s.roles[kind] }
+        if length(list) > 0 { now.K := kids }
+        if own and not s.has_page(x.Pg) { dict_delete(now, "Pg") }
+        self.hollow := is_hollow
+        return s.change(v, now)
+    }
+    proc bury(s, v) {
+        if not _is_ref(v) or has_key(s.dead, v.num) { return none }
+        s.dead[v.num] := true
+        for y in s.list(s.get(v), "K") { self.bury(s, y) }
+        return none
+    }
+    # What the standard calls such a paragraph.
+    proc role(s, kind) {
+        alloc map := _as_dict(s.at(s.get(s.root.StructTreeRoot), "RoleMap"))
+        for _ in 0..8 {
+            if not has_key(map, kind) { break }
+            alloc now := s.get(map[kind])
+            if type_of(now) != 4 { break }
+            kind := now
+        }
+        return kind
+    }
+}
+
+# --- small things ------------------------------------------------------------------------
+
+# Something that lies on a page, for another one: none if there can only be one of it.
+proc _once_more(s, v) {
+    alloc a := s.get(v)
+    return not _is_dict(a) or s.at(a, "Subtype") in ["Widget", "Popup"] ? none : _without(a, ["P", "Popup", "IRT", "StructParent"])
+}
+proc _first(name) {
+    alloc at := str_find(name, ".")
+    return at < 0 ? name : name[:at]
+}
+proc _as_dict(v) { return _is_dict(v) ? v : {} }
+# The names in bytes that draw something, "/F1" as `F1`: some more than are used, never fewer.
+proc _names(b, out) {
+    alloc n := length(b)
+    alloc i := 0
+    loop i < n {
+        if b[i] != 47 {
+            i += 1
+            continue
+        }
+        alloc from := i + 1
+        i := from
+        loop i < n and objects.KIND[b[i]] == 0 { i += 1 }
+        if i > from { out[objects.next(objects.over(b, from - 1, i))] := true }
+    }
+    return out
+}
+proc _text(s) { return objects.Text(words.bytes_of([ascii(c) for c in s])) }
+proc _is_version(s) { return length(s) == 3 and s[1] == "." and s[0] in ["1", "2"] and s[2] >= "0" and s[2] <= "9" }
+# The dict of a stream without what holds only for the file it was in.
+proc _plain(file, d) {
+    alloc out := _without(d, ["Length"])
+    alloc names := file.names_of(d)
+    if not "Crypt" in names { return out }
+    alloc parms := file.either(d, "DecodeParms", "DP")
+    if type_of(parms) != 5 { parms := [parms] }
+    for k in ["Filter", "DecodeParms", "DP"] { if has_key(out, k) { dict_delete(out, k) } }
+    alloc left := [i for i in 0..length(names) if names[i] != "Crypt"]
+    if length(left) > 0 {
+        out.Filter := [names[i] for i in left]
+        out.DecodeParms := [i < length(parms) ? parms[i] : none for i in left]
+    }
+    return out
+}
+# What a font of a form is: the same words for two that are the same.
+proc _font(s, v) {
+    alloc f := s.get(v)
+    if not _is_dict(f) { return "" }
+    alloc says := [s.at(f, k) for k in ["Subtype", "BaseFont", "Encoding"]]
+    if has_key(f, "FontDescriptor") or has_key(f, "DescendantFonts") or not type_of(says[2]) in [0, 4] { return f"{s.id} {_is_ref(v) ? v.num : random_bytes(8)}" }
+    return f"{says}"
+}
+# How a text is written (12.7.4.3), with fonts that have another name now.
+proc _dressed(v, fonts) {
+    if v is not objects.Text { return v }
+    alloc out := []
+    for w in str.split(objects.letters(v.b, 0, length(v.b)), " ") {
+        append(out, w != "" and w[0] == "/" and has_key(fonts, w[1:]) ? "/" + fonts[w[1:]] : w)
+    }
+    return objects.Text(to_bytes([ascii(c) for c in list_join(out, " ")]))
+}

@@ -12,6 +12,12 @@
 #     alloc b := file.b + write.behind(file)
 #
 # A file with a password keeps it: what is new is encrypted as the rest is.
+#
+# Or a file of its own, object by object (see bind.omg):
+#
+#     alloc w := write.Whole("1.7", none, true)
+#     w.put(1, {Type: "Catalog", ...})
+#     alloc b := w.finish({Root: objects.Ref(1, 0)})
 
 import "../lib/deflate.omg" as deflate
 import "file.omg" as files
@@ -29,22 +35,23 @@ proc put_bytes(out, b) {
     return none
 }
 
-# Numbers have no exponent here, and six digits behind the point are more than
-# anybody can see.
+# Numbers have no exponent here. Six digits behind the point are more than anybody can see, but
+# small numbers, which are mostly factors, need more of them.
 proc number(v) {
     if type_of(v) == 2 { return f"{v}" }
     if v != v or v > 1.0e15 or v < -1.0e15 { return "0" }
     alloc sign := v < 0 ? "-" : ""
     v := abs(v)
+    alloc n := v < 0.1 ? 11 : 6
+    alloc one := n == 6 ? 1000000 : 100000000000
     alloc whole := floor(v)
-    alloc part := round((v - whole) * 1000000)
-    if part >= 1000000 {
+    alloc part := round((v - whole) * one)
+    if part >= one {
         whole += 1
-        part -= 1000000
+        part -= one
     }
     if part == 0 { return whole == 0 ? "0" : f"{sign}{whole}" }
-    alloc digits := f"{1000000 + part}"[1:]
-    alloc n := 6
+    alloc digits := f"{one + part}"[1:]
     loop digits[n - 1] == "0" { n -= 1 }
     return f"{sign}{whole}.{digits[:n]}"
 }
@@ -129,8 +136,17 @@ proc value(out, v, seal) {
     return none
 }
 
-# Only streams that were made here: their bytes are in `b`, as they are.
+# Only streams whose bytes are in `b`, as they are.
 proc _stream(out, st, seal) {
+    alloc [d, b] := _ready(st, seal)
+    value(out, d, seal)
+    put(out, "\nstream\n")
+    put_bytes(out, b)
+    put(out, "\nendstream")
+    return none
+}
+# Its dict and its bytes, as both are to be written.
+proc _ready(st, seal) {
     alloc d := {**st.d}
     alloc b := st.b
     if length(b) > SMALL and not has_key(d, "Filter") {
@@ -142,11 +158,7 @@ proc _stream(out, st, seal) {
     }
     if seal != none { b := seal(b, "stream") }
     d.Length := length(b)
-    value(out, d, seal)
-    put(out, "\nstream\n")
-    put_bytes(out, b)
-    put(out, "\nendstream")
-    return none
+    return [d, b]
 }
 
 # --- behind a file ------------------------------------------------------------------------
@@ -210,7 +222,12 @@ proc behind(file) {
     if first is objects.Text { d.ID := [first, now] } elif file.lock == none { d.ID := [now, now] }
     if not whole { d.Prev := file.table }
 
-    alloc at := start + length(out)
+    _tables(out, entries, d, streams, start + length(out), top, whole)
+    return out
+}
+# The table, what else belongs to the end, and where the table is: `at`. `top`: the first number
+# that is free. `whole`: is it the only one?
+proc _tables(out, entries, d, streams, at, top, whole) {
     if streams or at > FAR {
         alloc num := top
         d.Size := top + 1
@@ -235,7 +252,109 @@ proc behind(file) {
         put(out, "\n")
     }
     put(out, f"startxref\n{at}\n%%EOF\n")
-    return out
+    return none
+}
+
+# --- a file of its own ---------------------------------------------------------------------
+
+alloc TOGETHER := 100                  # so many small objects are packed as one
+alloc PIECE := 1 << 16                 # bytes that are collected before they are put aside
+
+class Whole {
+    # lock: what encrypts it, see lock.omg, or none. packed: may small objects be packed?
+    proc init(version, lock, packed) {
+        self.lock := lock
+        self.packed := packed
+        self.pieces := []              # what is finished
+        self.size := 0                 # and how much that is
+        self.now := to_bytes([])       # what is not
+        self.entries := []
+        self.top := 1
+        self.few := []                 # small ones that are waiting: [[number, bytes], ...]
+        self.packs := []               # and those that are packed: [[their numbers], a stream]
+        put(self.now, f"%PDF-{version}\n%")
+        put_bytes(self.now, to_bytes([0xE2, 0xE3, 0xCF, 0xD3, 10]))
+    }
+    proc aside(b) {
+        for x in [self.now, b] {
+            if length(x) == 0 { continue }
+            append(self.pieces, x)
+            self.size += length(x)
+        }
+        self.now := to_bytes([])
+        return none
+    }
+
+    # Object `num`. What `plain` is true for is never encrypted.
+    proc put(num, v, plain) {
+        if num >= self.top { self.top := num + 1 }
+        if self.packed and v is not objects.Stream and not plain {
+            alloc b := to_bytes([])
+            value(b, v, none)
+            append(self.few, [num, b])
+            if length(self.few) >= TOGETHER { self.pack() }
+            return none
+        }
+        return self.lay(num, v, plain)
+    }
+    proc lay(num, v, plain) {
+        append(self.entries, [num, files.PLACE, self.size + length(self.now), 0])
+        alloc seal := self.lock == none or plain ? none : proc(b, what) { return self.lock.sealed(b, num, 0, what) }
+        put(self.now, f"{num} 0 obj\n")
+        if v is objects.Stream {
+            alloc [d, b] := _ready(v, seal)
+            value(self.now, d, seal)
+            put(self.now, "\nstream\n")
+            if length(b) > SMALL { self.aside(b) } else { put_bytes(self.now, b) }
+            put(self.now, "\nendstream")
+        } else { value(self.now, v, seal) }
+        put(self.now, "\nendobj\n")
+        if length(self.now) > PIECE { self.aside(to_bytes([])) }
+        return none
+    }
+    # Packed as they are found: their stream gets its number at the end, when all others are known.
+    proc pack() {
+        if length(self.few) == 0 { return none }
+        alloc head := []
+        alloc at := 0
+        for [num, b] in self.few {
+            append(head, f"{num} {at}")
+            at += length(b) + 1
+        }
+        alloc out := string_bytes(list_join(head, " ") + "\n")
+        alloc first := length(out)
+        for [num, b] in self.few {
+            put_bytes(out, b)
+            append(out, 10)
+        }
+        alloc st := objects.Stream({Type: "ObjStm", N: length(self.few), First: first}, 0, 0)
+        st.b := deflate.zlib(out)
+        st.d.Filter := "FlateDecode"
+        append(self.packs, [[x[0] for x in self.few], st])
+        self.few := []
+        return none
+    }
+
+    # d: Root, Info, Encrypt and ID. Returns all of it.
+    proc finish(d) {
+        self.pack()
+        for [nums, st] in self.packs {
+            alloc num := self.top
+            self.top += 1
+            for i, n in nums { append(self.entries, [n, files.PACKED, num, i]) }
+            self.lay(num, st, false)
+        }
+        d.Size := self.top
+        _tables(self.now, _by_number(self.entries), d, self.packed, self.size + length(self.now), self.top, true)
+        self.aside(to_bytes([]))
+        alloc out := bytes_repeat(0, self.size)
+        alloc at := 0
+        for p in self.pieces {
+            bytes_copy(p, 0, out, at, length(p))
+            at += length(p)
+        }
+        return out
+    }
 }
 proc _digits(v, n) {
     alloc s := f"{v}"
