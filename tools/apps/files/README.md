@@ -80,11 +80,26 @@ each time: nobody stores it.
 | Ctrl+H | show hidden files, whose names begin with a dot |
 | Alt+Enter | properties: how much is in it, who may read it, whether it may be run |
 | F4 | a terminal in this folder |
-| F5 | look again; it does so by itself every two seconds |
+| F5 | look again; it does so by itself, see below |
 
 Copying puts the paths on the clipboard as text, one in each line, so
 they can be pasted into a text or a terminal. Paths that another program
 has copied can be pasted here.
+
+## What other programs change
+
+On OMG OS, and on Linux where [`omg-watch`](raw/watch.omg) lies beside this
+program, what comes, goes or changes in the folder is shown at once, a file
+that grows too:
+
+```sh
+bin/omg --build --raw tools/apps/files/raw/watch.omg omg-watch
+```
+
+The kernel tells it (inotify), and it tells the window. Elsewhere, and in
+folders of other computers, the window looks every two seconds whether
+something has come or gone; there a file that grows is not noticed before
+F5.
 
 ## Dragging
 
@@ -169,6 +184,7 @@ another disk, all of it stays where it was, beside the copy.
 | `manager.omg` | the window: places, menus, going about, what is done on which key |
 | `listing.omg` | the table of files |
 | `far.omg` | what is in a folder of another computer, by a second process |
+| `watch.omg`, `raw/watch.omg` | hearing of changes in a folder, and the program that asks the kernel for them |
 | `apart.omg` | jobs, searches and counting in a second process, and what the window does when that one stands still |
 | `phones.omg` | cameras and phones on USB |
 | `ask.omg` | the questions: a name, something in the way, which program |

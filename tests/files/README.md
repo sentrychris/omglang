@@ -11,6 +11,10 @@ It writes only into the folders it is given.
 - **A process that stands still** (halted with STOP, as if its disk did
   not answer), one that is killed, and one that nobody listens to any
   more: the window goes on, and no half of a file is left.
+- **What another program changes in the folder** that is shown is seen at
+  once, on Linux: a file that grows too, of which the time of the folder
+  says nothing, and a folder that was deleted and made again. When
+  `omg-watch` ends, or is not there, it looks from time to time.
 - **Jobs at random**, 700 of them: copying, moving and throwing away in
   small trees of files, with questions answered at random, some stopped
   in the middle, and some in folders that are closed for writing (unless
