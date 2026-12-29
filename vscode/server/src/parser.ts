@@ -46,6 +46,12 @@ export const ERROR_KINDS: ReadonlySet<string> = new Set([
     'FileError', 'NetError', 'ProcessError', 'SystemError'
 ]);
 
+/** What can stand behind `defer`, and what the compiler refuses there. */
+const DEFER_START: ReadonlySet<TokKind> = new Set<TokKind>([
+    'ID', 'LBRACE', 'EMIT', 'FACTS', 'IF', 'MATCH', 'LOOP', 'FOR', 'TRY', 'SELF', 'SUPER'
+]);
+const DEFER_NOT: ReadonlySet<TokKind> = new Set<TokKind>(['ALLOC', 'FUNC', 'CLASS', 'IMPORT', 'RETURN', 'BREAK', 'CONTINUE']);
+
 class ParseFail {
     constructor(public message: string, public index: number, public hint?: string) {}
 }
@@ -673,7 +679,7 @@ function runParser(all: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; exp
                 return [{ type: 'none', start: t.start, end: t.end }, i + 1];
             case 'FUNC': {
                 const { params, result, headEnd, next } = parseParams(i + 1);
-                const [body, e] = parseBlock(next);
+                const [body, e] = within(0, false, () => parseBlock(next));
                 const fn: AnonFuncExpr = { type: 'anon_func', params, result, body, headEnd, start: t.start, end: body.end, line: t.line };
                 return [fn, e];
             }
@@ -875,9 +881,42 @@ function runParser(all: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; exp
 
     // ---- Statements -----------------------------------------------------
 
+    /** How many loops are around this statement, and whether it is deferred. A proc begins anew. */
+    let loops = 0;
+    let deferred = false;
+
+    function within<T>(inLoops: number, isDeferred: boolean, read: () => T): T {
+        const before = { loops, deferred };
+        loops = inLoops;
+        deferred = isDeferred;
+        try {
+            return read();
+        } finally {
+            ({ loops, deferred } = before);
+        }
+    }
+
+    /** Say so when `break` or `continue` has no loop. Reading goes on behind it. */
+    function inALoop(i: number): void {
+        if (loops > 0) return;
+        note(new ParseFail("'" + tok(i).text + (deferred ? "' cannot lead out of a 'defer'" : "' outside of loop"), i));
+    }
+
+    /** How many blocks are open: `defer` asks for that. */
+    let blocks = 0;
+
     function parseBlock(i: number): R<Block> {
-        const open = tok(i);
-        let j = expect('LBRACE', i);
+        const start = expect('LBRACE', i);
+        blocks++;
+        try {
+            return parseOpenBlock(tok(i), start);
+        } finally {
+            blocks--;
+        }
+    }
+
+    function parseOpenBlock(open: Token, from: number): R<Block> {
+        let j = from;
         j = skipNewlines(j);
         const stmts: Stmt[] = [];
         for (;;) {
@@ -896,6 +935,11 @@ function runParser(all: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; exp
             }
             j = statementInto(stmts, j);
         }
+    }
+
+    /** `defer` is this word only where another statement could begin behind it on the same line. */
+    function isDefer(i: number): boolean {
+        return kind(i) === 'ID' && tok(i).text === 'defer' && (DEFER_START.has(kind(i + 1)) || DEFER_NOT.has(kind(i + 1)));
     }
 
     /** Parse one statement into `out`; on an error, note it and resync. */
@@ -1096,7 +1140,7 @@ function runParser(all: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; exp
                     }
                     staticMethodSet.add(smName.name);
                     const { params, result, headEnd, next } = parseParams(mj + 1);
-                    const [body, bEnd] = parseBlock(next);
+                    const [body, bEnd] = within(0, false, () => parseBlock(next));
                     const meth: ClassMethod = {
                         type: 'method', name: smName, params, result, body, headEnd, isStatic: true,
                         line: mTok.line, start: mTok.start, end: body.end
@@ -1140,7 +1184,7 @@ function runParser(all: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; exp
                 }
                 instMethodSet.add(mName.name);
                 const { params, result, headEnd, next } = parseParams(mj + 1);
-                const [body, bEnd] = parseBlock(next);
+                const [body, bEnd] = within(0, false, () => parseBlock(next));
                 const meth: ClassMethod = {
                     type: 'method', name: mName, params, result, body, headEnd, isStatic: false,
                     line: mTok.line, start: mTok.start, end: body.end
@@ -1219,7 +1263,7 @@ function runParser(all: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; exp
                 return parseIf(i, false);
             case 'LOOP': {
                 const [cond, j] = parseExpr(i + 1);
-                const [body, e] = parseBlock(j);
+                const [body, e] = within(loops + 1, deferred, () => parseBlock(j));
                 return [{ type: 'loop', cond, body, start, end: body.end, line }, e];
             }
             case 'FOR': {
@@ -1233,12 +1277,14 @@ function runParser(all: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; exp
                 }
                 j = expect('IN', j);
                 const [iter, b] = parseExpr(j);
-                const [body, e] = parseBlock(b);
+                const [body, e] = within(loops + 1, deferred, () => parseBlock(b));
                 return [{ type: 'for', name: t1, name2: t2, iter, body, start, end: body.end, line }, e];
             }
             case 'BREAK':
+                inALoop(i);
                 return [{ type: 'break', start, end: first.end, line }, i + 1];
             case 'CONTINUE':
+                inALoop(i);
                 return [{ type: 'continue', start, end: first.end, line }, i + 1];
             case 'FUNC': {
                 if (kind(i + 1) !== 'ID') {
@@ -1249,11 +1295,12 @@ function runParser(all: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; exp
                 }
                 const nm = name(i + 1);
                 const { params, result, headEnd, next } = parseParams(i + 2);
-                const [body, e] = parseBlock(next);
+                const [body, e] = within(0, false, () => parseBlock(next));
                 const fn: FuncStmt = { type: 'func', name: nm, params, result, body, headEnd, start, end: body.end, line };
                 return [fn, e];
             }
             case 'RETURN': {
+                if (deferred) note(new ParseFail("'return' cannot lead out of a 'defer'", i));
                 const nk = kind(i + 1);
                 if (nk === 'NL' || nk === 'RBRACE' || nk === 'EOF' || tok(i + 1).line > line) {
                     const expr: Expr = { type: 'none', start: first.start, end: first.end };
@@ -1399,6 +1446,28 @@ function runParser(all: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; exp
             }
             case 'ID': {
                 const nextK = kind(i + 1);
+                if (isDefer(i)) {
+                    // A `try` whose `finally` is the deferred part. What follows it in its block
+                    // stays beside it, where names are looked for as if it were in the `try`.
+                    if (DEFER_NOT.has(nextK) || isDefer(i + 1)) {
+                        fail("'" + (nextK === 'ID' ? 'defer' : tok(i + 1).text) + "' cannot be deferred", i + 1);
+                    }
+                    let last: Block;
+                    let j: number;
+                    if (nextK === 'LBRACE') {
+                        [last, j] = within(0, true, () => parseBlock(i + 1));
+                    } else {
+                        const [one, e] = within(0, true, () => parseStmt(i + 1));
+                        last = { stmts: [one], start: one.start, end: one.end, closed: true };
+                        j = e;
+                    }
+                    const next = skipNewlines(j);
+                    if (kind(next) === (blocks > 0 ? 'RBRACE' : 'EOF')) {
+                        fail("Nothing follows this 'defer' in its block, so it would run at once", i);
+                    }
+                    const body: Block = { stmts: [], start: last.start, end: last.start, closed: true };
+                    return [{ type: 'try', body, handlers: [], finallyBody: last, deferred: true, start, end: last.end, line }, j];
+                }
                 if (nextK === 'ASSIGN') {
                     const [value, e] = parseExpr(i + 2);
                     return [{ type: 'assign', name: name(i), value, start, end: value.end, line }, e];
