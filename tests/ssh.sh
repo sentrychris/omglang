@@ -264,6 +264,10 @@ ssh_begin small "LoginGraceTime 2" "MaxStartups 6"
 assert_eq "ten who say nothing from one address" "3 taken, and not for long" "$(within 60 "$W/helper" silent "$PORT" 10)"
 assert_eq "and then others get in again" "in" "$($T -p "$PORT" 127.0.0.1 'echo in' < /dev/null 2> /dev/null)"
 kill $SSH_PID
+# The service listens with root's rights for those who want ports of this computer.
+ssh_begin wide "GatewayPorts yes"
+assert_eq "nobody has it listen at a place in the files" "yes no no yes" "$(within 30 "$W/helper" listen "$PORT" "$W/one" 127.0.0.1 "unix:$W/socket" "$W/socket" localhost)$(ls "$W/socket" 2> /dev/null)"
+kill $SSH_PID
 ssh_begin words "PerSourcePenalties no"
 # The work for a password grows with the square of its length. Who cannot read /etc/shadow
 # takes none, and ends the connection.
