@@ -204,6 +204,157 @@ proc row_ready(temps: Int, how: String): String {
     return f"    OMG_ROW({length(row_vars)}, {temps}, {how});\n"
 }
 
+# === Constants as data =====================================================
+#
+# Every text of the program is in one table, omg_lits, and a list or dict
+# that is made of constants and variables of the top level alone is a piece of
+# another, omg_parts, that omg_build_parts() goes through. As instructions of
+# their own, the tables of a few modules were most of omg_main().
+
+alloc lits := []            # C for each text
+alloc lit_places := {}      # text -> place there
+alloc parts := []           # C for what puts one thing on the stack of omg_build_parts, or makes a list or dict of some
+alloc places := []          # the variables they take
+alloc place_of := {}        # name -> place there
+alloc proc_parts := []      # C for the procs that omg_make_procs() stores
+alloc not_static := {}      # variables of the top level that are local to omg_main()
+
+# With fewer instructions than this, the C compiler does as well with each.
+alloc PARTS_LEAST := 8
+
+proc tables_start() {
+    lits := []
+    lit_places := {}
+    parts := []
+    places := []
+    place_of := {}
+    proc_parts := []
+    not_static := {}
+}
+
+proc lit_place(text: String): Int {
+    if has_key(lit_places, text) == false {
+        lit_places[text] := length(lits)
+        append(lits, "    {OMG_RC_STATIC, 0, " + length(string_bytes(text)) + ", OMG_STR_CHARS_UNSET, \"" + c_escape(text) + "\"},\n")
+    }
+    return lit_places[text]
+}
+
+proc c_lit(text: String): String {
+    return "OMG_LIT(" + lit_place(text) + ")"
+}
+
+# Where such a list or dict begins -> [its last instruction, how much of a stack it needs].
+# The variables that it can have are the `ready` ones, which are set wherever they are read,
+# but for those with the name of a variable of the proc; `info` is false for the top level.
+proc constant_runs(code: [List], lo: Int, hi: Int, targets: {Bool}, info: Dict | Bool, ready: {Bool}): {List} {
+    alloc runs := {}
+    alloc stack := []       # the constants on top: [first instruction, need]
+    for pc in lo..hi {
+        alloc op := code[pc][0]
+        alloc arg := code[pc][1]
+        if has_key(targets, pc) { stack := [] }
+        if op == "PUSH_INT" or op == "PUSH_STR" or op == "PUSH_BOOL" or op == "PUSH_NONE" or op == "PUSH_FLOAT_BITS" or op == "LOAD" and has_key(ready, arg) and has_key(not_static, arg) == false and (info == false or is_global_ref(arg, info)) {
+            append(stack, [pc, 1])
+        } elif op == "BUILD_LIST" or op == "BUILD_DICT" {
+            alloc n := op == "BUILD_LIST" ? arg : 2 * arg
+            alloc from := length(stack) - n
+            alloc good := from >= 0
+            alloc need := 1
+            for k in 0..(good ? n : 0) {
+                need := max(need, k + stack[from + k][1])
+                if op == "BUILD_DICT" and k % 2 == 0 {
+                    # What can fail stays an instruction: another kind of key, or a class with types.
+                    alloc key := code[stack[from + k][0]]
+                    if key[0] != "PUSH_INT" and key[0] != "PUSH_STR" or key[1] == "__class__" { good := false }
+                }
+            }
+            alloc first := good and n > 0 ? stack[from][0] : pc
+            if good { list_truncate(stack, from) } else { stack := [] }
+            if good {
+                append(stack, [first, need])
+                if pc - first >= PARTS_LEAST { runs[first] := [pc, need] }
+            }
+        } elif op != "NOP" {
+            stack := []
+        }
+    }
+    return runs
+}
+
+# The most that is on the stack outside of them.
+proc depth_beside(runs: {List}, depths: [Int], lo: Int): Int {
+    alloc most := 0
+    alloc pc := lo
+    loop pc < lo + length(depths) {
+        most := max(most, depths[pc - lo])
+        pc := has_key(runs, pc) ? runs[pc][0] + 1 : pc + 1
+    }
+    return most
+}
+
+# C that makes it.
+proc emit_parts(code: [List], lo: Int, last: Int, need: Int, ctx: Dict): String {
+    alloc glob_ty := ctx["analysis"]["glob_ty"]
+    alloc from := length(parts)
+    for pc in lo..last + 1 {
+        alloc op := code[pc][0]
+        alloc arg := code[pc][1]
+        if op == "PUSH_INT" { append(parts, "{OMG_PART_INT, " + c_int_lit(arg) + "}") }
+        elif op == "PUSH_STR" { append(parts, "{OMG_PART_TEXT, " + lit_place(arg) + "}") }
+        elif op == "PUSH_BOOL" { append(parts, "{OMG_PART_BOOL, " + (arg == true ? 1 : 0) + "}") }
+        elif op == "PUSH_NONE" { append(parts, "{OMG_PART_NONE, 0}") }
+        elif op == "PUSH_FLOAT_BITS" { append(parts, "{OMG_PART_FLOAT, " + c_int_lit(arg) + "}") }
+        elif op == "BUILD_LIST" { append(parts, "{OMG_PART_LIST, " + arg + "}") }
+        elif op == "BUILD_DICT" { append(parts, "{OMG_PART_DICT, " + arg + "}") }
+        elif op == "LOAD" {
+            if has_key(place_of, arg) == false {
+                place_of[arg] := length(places)
+                append(places, "(void *)&" + be.var_name(arg))
+            }
+            alloc ty := glob_ty[arg]
+            append(parts, "{" + (ty == TY_INT ? "OMG_PART_INT_AT" : ty == TY_BOOL ? "OMG_PART_BOOL_AT" : ty == TY_FLOAT ? "OMG_PART_FLOAT_AT" : "OMG_PART_VALUE_AT") + ", " + place_of[arg] + "}")
+        }
+    }
+    return f"omg_build_parts(omg_parts + {from}, {length(parts) - from}, {need}, omg_lits, omg_part_places)"
+}
+
+# The procs from here on that the top level stores one after the other: how many
+# instructions that are, and the C for all of them. [0, ""] if they are too few.
+proc emit_procs(code: [List], lo: Int, hi: Int, targets: {Bool}, ctx: Dict): List {
+    alloc got := []
+    alloc pc := lo
+    loop pc < hi and (pc == lo or has_key(targets, pc) == false) {
+        if code[pc][0] == "MAKE_FUNC" {
+            alloc name := code[pc][1]
+            if length(ctx["func_info"][name]["captured_list"]) > 0 or has_key(not_static, name) { break }
+            append(got, "    {&" + be.var_name(name) + ", " + c_fn_name(ctx["func_index"][name]) + ", \"" + c_escape(display_name_for(name)) + "\", " + length(ctx["func_info"][name]["params"]) + ", " + length(be.shorter_versions(name, ctx["funcs"])) + "},\n")
+        } elif code[pc][0] != "NOP" {
+            break
+        }
+        pc := pc + 1
+    }
+    if length(got) < 3 { return [0, ""] }
+    alloc from := length(proc_parts)
+    for one in got { append(proc_parts, one) }
+    return [pc - lo, f"    omg_make_procs(omg_proc_parts + {from}, {length(got)});\n"]
+}
+
+# What all this is in C. It goes before the procs.
+proc tables_text(): String {
+    alloc out := be.buf_new()
+    if length(lits) > 0 { be.buf_add(out, "static OmgStr omg_lits[] = {\n" + list_join(lits, "") + "};\n") } else { be.buf_add(out, "#define omg_lits NULL\n") }
+    if length(places) > 0 { be.buf_add(out, "static void *const omg_part_places[] = {\n    " + list_join(places, ",\n    ") + "\n};\n") } else { be.buf_add(out, "#define omg_part_places NULL\n") }
+    if length(parts) > 0 {
+        be.buf_add(out, "static const OmgPart omg_parts[] = {\n")
+        for k, part in parts { be.buf_add(out, (k % 6 == 0 ? "    " : " ") + part + (k % 6 == 5 or k == length(parts) - 1 ? ",\n" : ",")) }
+        be.buf_add(out, "};\n")
+    }
+    if length(proc_parts) > 0 { be.buf_add(out, "static const OmgProcPart omg_proc_parts[] = {\n" + list_join(proc_parts, "") + "};\n") }
+    be.buf_add(out, "\n")
+    return be.buf_join(out)
+}
+
 # After a variable got another value: the copy of it.
 proc row_copy(name: String): String {
     if row_only or has_key(row_vars, name) == false { return "" }
@@ -833,10 +984,29 @@ proc analyze_program(code: [List], funcs: {List}, func_info: {Dict}, globals: {B
     alloc nf := length(all_func_names)
     alloc sl_len := length(src_lines)
 
+    # --- Types of the variables of the top level ---
+    # Only a variable that is set wherever it is read can be a C variable of
+    # another type than Value, which has a place for "not set".
+    alloc glob_always_init := {}
+    alloc global_immutable := {}
+    alloc glob_ty := {}
+    alloc fixed := kinds.fixed_lists()
+    for g in dict_keys(globals) {
+        glob_ty[g] := TY_ANY
+        if kinds.always_set("", g) {
+            glob_always_init[g] := true
+            glob_ty[g] := ty_of_var("", g)
+            if kinds.only_store(g) >= 0 { global_immutable[g] := true }
+        } elif has_key(fixed, g) {
+            dict_delete(fixed, g)
+        }
+    }
+
     # --- 1. Per-function CFG / depth / try / file-uniformity scan ---
     alloc has_try := {}
     alloc fn_depths := {}
     alloc fn_max_depth := {}
+    alloc fn_runs := {}
     alloc fn_targets := {}
     alloc has_direct := {}
     alloc can_opt := {}
@@ -869,8 +1039,8 @@ proc analyze_program(code: [List], funcs: {List}, func_info: {Dict}, globals: {B
         fn_targets[fname] := tgts
         alloc hd := length(info["captured_list"]) == 0 and info["self_name"] == false
         has_direct[fname] := hd
-        alloc co := dres[0] and dres[2] <= MAX_SCALAR_DEPTH
-        can_opt[fname] := co
+        fn_runs[fname] := constant_runs(code, bs, be_end, tgts, info, glob_always_init)
+        can_opt[fname] := dres[0] and depth_beside(fn_runs[fname], dres[1], bs) <= MAX_SCALAR_DEPTH
 
         alloc uf := true
         pc := bs
@@ -899,9 +1069,20 @@ proc analyze_program(code: [List], funcs: {List}, func_info: {Dict}, globals: {B
     }
     alloc main_dres := compute_depths(code, 0, main_end, funcs)
     alloc main_depths := main_dres[1]
-    alloc main_max_depth := main_dres[2]
     alloc main_targets := be.collect_jump_targets(code, 0, main_end)
+    # What only the top level works with is local to omg_main(), see generate(). The
+    # variables of modules are not if they are in one of these lists or dicts: most are in the
+    # one with all names of the module, and nowhere else.
+    alloc shared := be.shared_globals(code, funcs, func_info)
+    for g in main_has_try ? [] : dict_keys(globals) {
+        if has_key(shared, g) == false and has_key(fixed, g) == false and be.strip_mod_prefix(g) == false { not_static[g] := true }
+    }
+    alloc main_runs := constant_runs(code, 0, main_end, main_targets, false, glob_always_init)
+    alloc main_max_depth := depth_beside(main_runs, main_depths, 0)
     alloc main_use_fast := main_dres[0] and main_max_depth <= MAX_SCALAR_DEPTH
+    for first in main_runs {
+        for pc in int(first)..main_runs[first][0] { if code[pc][0] == "LOAD" { shared[code[pc][1]] := true } }
+    }
 
     # --- 2. Which procs call which ---
     alloc fn_callees := {}
@@ -923,23 +1104,8 @@ proc analyze_program(code: [List], funcs: {List}, func_info: {Dict}, globals: {B
     }
 
     # --- 3. Types ---
-    # Only a variable that is set wherever it is read can be a C variable of
-    # another type than Value, which has a place for "not set". And only in
-    # procs that emit_body_fast writes are parameters and results anything else.
-    alloc glob_always_init := {}
-    alloc global_immutable := {}
-    alloc glob_ty := {}
-    alloc fixed := kinds.fixed_lists()
-    for g in dict_keys(globals) {
-        glob_ty[g] := TY_ANY
-        if kinds.always_set("", g) {
-            glob_always_init[g] := true
-            glob_ty[g] := ty_of_var("", g)
-            if kinds.only_store(g) >= 0 { global_immutable[g] := true }
-        } elif has_key(fixed, g) {
-            dict_delete(fixed, g)
-        }
-    }
+    # Only in procs that emit_body_fast writes are parameters and results
+    # anything else than Value.
     alloc param_ty := {}
     alloc local_ty := {}
     alloc local_always_init := {}
@@ -985,11 +1151,14 @@ proc analyze_program(code: [List], funcs: {List}, func_info: {Dict}, globals: {B
         use_fast_body: can_opt,
         fn_depths: fn_depths,
         fn_max_depth: fn_max_depth,
+        fn_runs: fn_runs,
         fn_targets: fn_targets,
         fn_join_ty: fn_join_ty,
         uniform_file: uniform_file,
         main_depths: main_depths,
         main_max_depth: main_max_depth,
+        main_runs: main_runs,
+        shared: shared,
         main_targets: main_targets,
         main_use_fast: main_use_fast,
         main_has_try: main_has_try,
@@ -1045,7 +1214,7 @@ proc analyze_program(code: [List], funcs: {List}, func_info: {Dict}, globals: {B
     i := 0
     loop i < nf {
         alloc fname := all_func_names[i]
-        alloc ssc := can_opt[fname] and has_direct[fname] and acyclic_depth[fname] >= 0 and fn_max_depth[fname] <= MAX_SCALAR_DEPTH
+        alloc ssc := can_opt[fname] and has_direct[fname] and acyclic_depth[fname] >= 0
         skip_stack_check[fname] := ssc
         if ssc == false {
             can_panic[fname] := true
@@ -1540,7 +1709,7 @@ proc emit_c_for_instr_classic(instr: List, next: List, ctx: Dict, file: Int, lin
     alloc glob_always_init := analysis["glob_always_init"]
 
     if op == "PUSH_INT"  { return "    stack[sp++] = omg_int(" + c_int_lit(arg) + ");\n" }
-    if op == "PUSH_STR"  { return "    stack[sp++] = omg_str_lit(\"" + c_escape(arg) + "\", " + length(string_bytes(arg)) + ");\n" }
+    if op == "PUSH_STR"  { return "    stack[sp++] = " + c_lit(arg) + ";\n" }
     if op == "PUSH_BOOL" {
         if arg == true { return "    stack[sp++] = omg_bool(1);\n" }
         return "    stack[sp++] = omg_bool(0);\n"
@@ -1929,12 +2098,26 @@ proc emit_body_classic(code: [List], body_start: Int, body_end: Int, ctx: Dict):
     alloc sl_len := length(src_lines)
     alloc last_file := -1
     alloc last_line := -1
+    alloc runs := ctx["in_function"] ? ctx["analysis"]["fn_runs"][ctx["current_func"]] : ctx["analysis"]["main_runs"]
     alloc i := body_start
     loop i < body_end {
         if has_key(targets, i) {
             be.buf_add(out, label_for(i) + ":;\n")
             last_file := -1
             last_line := -1
+        }
+        if has_key(runs, i) {
+            be.buf_add(out, "    stack[sp++] = " + emit_parts(code, i, runs[i][0], runs[i][1], ctx) + ";\n")
+            i := runs[i][0] + 1
+            continue
+        }
+        if code[i][0] == "MAKE_FUNC" and ctx["in_function"] == false {
+            alloc some := emit_procs(code, i, body_end, targets, ctx)
+            if some[0] > 0 {
+                be.buf_add(out, some[1])
+                i := i + some[0]
+                continue
+            }
         }
         alloc file := 0
         alloc line := 0
@@ -2032,8 +2215,9 @@ proc mat_to_val(out: Dict, k: Int, st_kind: [Int], st_src: [String], st_imm: [Bo
     } elif sk == SK_FLOAT {
         be.buf_add(out, "    sv" + k + " = omg_float(fv" + k + ");\n")
     } else {
-        # Borrowed bytes / int_list / float_list / list: take an owned reference now.
-        be.buf_add(out, "    sv" + k + " = " + st_src[k] + "; omg_inc(sv" + k + ");\n")
+        # A variable has it: take an owned reference now. Constants are not counted.
+        alloc constant := st_src[k] == "omg_none()" or st_src[k][:4] == "OMG_"
+        be.buf_add(out, "    sv" + k + " = " + st_src[k] + ";" + (constant ? "" : " omg_inc(sv" + k + ");") + "\n")
     }
     st_kind[k] := SK_VAL
     st_src[k] := ""
@@ -2169,6 +2353,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
     alloc func_info := ctx["func_info"]
 
     alloc depths := analysis["main_depths"]
+    alloc runs := analysis["main_runs"]
     alloc max_d := analysis["main_max_depth"]
     alloc targets := analysis["main_targets"]
     alloc join_ty := analysis["main_join_ty"]
@@ -2185,7 +2370,8 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
     alloc my_linit := {}
     if in_fn {
         depths := analysis["fn_depths"][cf]
-        max_d := analysis["fn_max_depth"][cf]
+        runs := analysis["fn_runs"][cf]
+        max_d := depth_beside(runs, analysis["fn_depths"][cf], lo)
         targets := analysis["fn_targets"][cf]
         join_ty := analysis["fn_join_ty"][cf]
         is_uniform := analysis["uniform_file"][cf]
@@ -2296,6 +2482,25 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
         alloc arg := instr[1]
         prev_falls := true
 
+        if has_key(runs, pc) {
+            used_sv[d] := true
+            be.buf_add(out, f"    sv{d} = " + emit_parts(code, pc, runs[pc][0], runs[pc][1], ctx) + ";\n")
+            st_kind[d] := SK_VAL
+            st_src[d] := ""
+            st_imm[d] := false
+            st_has_const[d] := false
+            pc := runs[pc][0] + 1
+            continue
+        }
+        if op == "MAKE_FUNC" and in_fn == false and d == 0 {
+            alloc some := emit_procs(code, pc, hi, targets, ctx)
+            if some[0] > 0 {
+                be.buf_add(out, some[1])
+                pc := pc + some[0]
+                continue
+            }
+        }
+
         if op == "PUSH_INT" {
             used_iv[d] := true
             be.buf_add(out, "    iv" + d + " = " + c_int_lit(arg) + ";\n")
@@ -2316,18 +2521,14 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
             st_imm[d] := false
             st_has_const[d] := false
         } elif op == "PUSH_STR" {
-            used_sv[d] := true
-            be.buf_add(out, "    sv" + d + " = omg_str_lit(\"" + c_escape(arg) + "\", " + length(string_bytes(arg)) + ");\n")
-            st_kind[d] := SK_VAL
-            st_src[d] := ""
-            st_imm[d] := false
+            st_kind[d] := SK_VAL_BORROW
+            st_src[d] := c_lit(arg)
+            st_imm[d] := true
             st_has_const[d] := false
         } elif op == "PUSH_NONE" {
-            used_sv[d] := true
-            be.buf_add(out, "    sv" + d + " = omg_none();\n")
-            st_kind[d] := SK_VAL
-            st_src[d] := ""
-            st_imm[d] := false
+            st_kind[d] := SK_VAL_BORROW
+            st_src[d] := "omg_none()"
+            st_imm[d] := true
             st_has_const[d] := false
         } elif op == "PUSH_FLOAT_BITS" {
             used_fv[d] := true
@@ -4114,6 +4315,7 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
     kinds.start(code, funcs, func_info, main_end, be.collect_jump_targets(code, 0, length(code)))
     code := kinds.shorter(main_end, src_lines)
     find_width(code, funcs)
+    tables_start()
     alloc analysis := analyze_program(code, funcs, func_info, globals, main_end, src_lines)
     analysis["funcs"] := funcs
 
@@ -4156,7 +4358,7 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
     # their values there.
     alloc gkeys := dict_keys(globals)
     alloc gk_n := length(gkeys)
-    alloc shared := analysis["main_use_fast"] and analysis["main_has_try"] == false ? be.shared_globals(code, funcs, func_info) : {}
+    alloc shared := analysis["shared"]
     alloc own := []
     alloc glob_always_init := analysis["glob_always_init"]
     alloc glob_ty := analysis["glob_ty"]
@@ -4173,6 +4375,7 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
         }
         if analysis["main_use_fast"] and analysis["main_has_try"] == false and has_key(shared, g) == false and has_key(analysis["fixed"], g) == false {
             append(own, line)
+            not_static[g] := true
         } else {
             be.buf_add(out, "static " + line)
             if has_key(analysis["fixed"], g) {
@@ -4204,7 +4407,9 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
         be.buf_add(out, "\n")
     }
 
-    # Function definitions.
+    # Function definitions. What they need of the tables goes before them.
+    alloc head := out
+    out := be.buf_new()
     i := 0
     loop i < nf {
         alloc fname := all_func_names[i]
@@ -4259,7 +4464,7 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
         row_start([], false)
         alloc mpair := emit_body_fast(code, 0, main_end, main_ctx)
         be.buf_add(out, row_open() + row_ready(mpair[2], "0") + call_with_setjmp("omg_main_code"))
-        return be.buf_join(before) + "OMG_NOINLINE static int omg_main_code(Value *const omg_row, jmp_buf *const omg_jb, const int omg_at) {\n" +
+        return be.buf_join(head) + tables_text() + be.buf_join(before) + "OMG_NOINLINE static int omg_main_code(Value *const omg_row, jmp_buf *const omg_jb, const int omg_at) {\n" +
             mpair[0] + mpair[1] + "    return 0;\n}\n\n" + be.buf_join(out) + "int main(int argc, char **argv) { return omg_start(argc, argv, omg_main); }\n"
     }
     if analysis["main_use_fast"] {
@@ -4278,5 +4483,5 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
     be.buf_add(out, "    return 0;\n")
     be.buf_add(out, "}\n\n")
     be.buf_add(out, "int main(int argc, char **argv) { return omg_start(argc, argv, omg_main); }\n")
-    return be.buf_join(before) + be.buf_join(out)
+    return be.buf_join(head) + tables_text() + be.buf_join(before) + be.buf_join(out)
 }

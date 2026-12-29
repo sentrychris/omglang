@@ -3630,6 +3630,60 @@ OMG_NOINLINE static Value omg_dict_build(Value *kv, int n) {
     return d;
 }
 
+/* Lists and dicts made of constants and variables of the top level, as data: see
+ * constant_runs() in native-c.omg. Each part puts a value on a stack, or takes
+ * the last n (or n pairs) from it for a list (or dict). */
+typedef enum {
+    OMG_PART_INT, OMG_PART_BOOL, OMG_PART_FLOAT, OMG_PART_NONE, OMG_PART_TEXT,
+    OMG_PART_INT_AT, OMG_PART_BOOL_AT, OMG_PART_FLOAT_AT, OMG_PART_VALUE_AT,
+    OMG_PART_LIST, OMG_PART_DICT
+} OmgPartKind;
+typedef struct { OmgPartKind kind; int64_t n; } OmgPart;
+
+#define OMG_LIT(n) omg_str_from_obj(&omg_lits[n])
+
+OMG_NOINLINE static Value omg_build_parts(const OmgPart *part, int many, int need, OmgStr *lits, void *const *places) {
+    Value few[64], *stack = few, *top;
+    if (need > 64 && !(stack = (Value *)malloc((size_t)need * sizeof(Value)))) { fprintf(stderr, "out of memory\n"); exit(1); }
+    top = stack;
+    for (const OmgPart *end = part + many; part < end; part++) {
+        int64_t n = part->n;
+        switch (part->kind) {
+            case OMG_PART_INT:      *top++ = omg_int(n); break;
+            case OMG_PART_BOOL:     *top++ = omg_bool((int)n); break;
+            case OMG_PART_FLOAT:    *top++ = omg_float_from_bits(n); break;
+            case OMG_PART_NONE:     *top++ = omg_none(); break;
+            case OMG_PART_TEXT:     *top++ = omg_str_from_obj(&lits[n]); break;
+            case OMG_PART_INT_AT:   *top++ = omg_int(*(int64_t *)places[n]); break;
+            case OMG_PART_BOOL_AT:  *top++ = omg_bool(*(int *)places[n]); break;
+            case OMG_PART_FLOAT_AT: *top++ = omg_float(*(double *)places[n]); break;
+            case OMG_PART_VALUE_AT: *top = *(Value *)places[n]; omg_inc(*top++); break;
+            case OMG_PART_LIST:
+                top -= n;
+                *top = n ? omg_list_build(top, (int)n) : omg_list_new();
+                top++;
+                break;
+            case OMG_PART_DICT:
+                top -= 2 * n;
+                *top = omg_dict_build(top, (int)n);
+                top++;
+                break;
+        }
+    }
+    Value made = *stack;
+    if (stack != few) free(stack);
+    return made;
+}
+
+/* Procs that the top level stores one after the other. */
+typedef struct { Value *to; OmgFn fn; const char *name; int nparams, optional; } OmgProcPart;
+
+OMG_NOINLINE static void omg_make_procs(const OmgProcPart *one, int many) {
+    for (const OmgProcPart *end = one + many; one < end; one++) {
+        omg_assign(one->to, omg_with_optional(omg_closure(one->fn, one->name, one->nparams, NULL, 0), one->optional));
+    }
+}
+
 /* A value does not fit where it was to go, or a class wants to go. */
 OMG_NORETURN static void omg_refuse(const char *fmt, const char *a, const char *b) {
     char text[512];
