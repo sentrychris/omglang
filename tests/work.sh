@@ -1,7 +1,8 @@
 #!/bin/bash
 # Programs of the kind that people run at work, written with nothing but std/: a web service
 # with a database, a worker that tells another server what has happened, the import of a price
-# list, a tool for logs, and a program that sends log lines to a server. tests/work/all.omg builds them and runs them together.
+# list, a tool for logs, a program that sends log lines to a server, and one that keeps copies of a folder.
+# tests/work/all.omg builds them and runs them together.
 #
 # OMG_WORK=quick takes less data.
 

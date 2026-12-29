@@ -1,0 +1,222 @@
+;;;omg
+
+# keep: copies of a folder, one for each time it is run. What did not change since the last copy is a hard
+# link to it and takes no room. Each copy has a list with the SHA-256 of every file, so it can be checked.
+#
+#     keep make ~/work /backup        /backup/2026-12-29T22.05.00.123Z/files/... and list.jsonl
+#     keep check /backup              is everything still as it was written?
+#     keep list /backup
+#     keep drop /backup --last 7      all but the last 7
+
+import "std/cli" as cli
+import "std/crypto" as crypto
+import "std/files" as files
+import "std/json" as json
+import "std/list" as list
+import "std/path" as path
+import "std/process" as process
+import "std/str" as str
+import "std/time" as time
+import "std/workers" as workers
+
+alloc PIECE := 1 << 20
+alloc problems := 0
+alloc errors := file_open("/dev/stderr", "a")
+
+proc problem(what: String) {
+    problems += 1
+    file_write(errors, f"keep: {what}\n")
+}
+
+# The copies in a folder, the oldest first. One that was not finished has the ending ".part".
+proc copies(to: String): [String] {
+    if not file_exists(to) { return [] }
+    return list.sort([n for n in read_dir(to) if file_exists(path.join(path.join(to, n), "list.jsonl")) and not str.ends_with(n, ".part")])
+}
+
+proc sum_of(name: String): String {
+    alloc h := file_open(name, "rb")
+    defer file_close(h)
+    alloc sum := crypto.Digest("sha256")
+    loop true {
+        alloc piece := file_read(h, PIECE)
+        if length(piece) == 0 { break }
+        sum.add(piece)
+    }
+    return sum.end_hex()
+}
+
+# Copies one file and gives the sum of what was written.
+proc copy_file(old: String, new: String, info: Dict): String {
+    alloc from_file := file_open(old, "rb")
+    defer file_close(from_file)
+    alloc to_file := file_open(new, "xb")
+    alloc sum := crypto.Digest("sha256")
+    try {
+        loop true {
+            alloc piece := file_read(from_file, PIECE)
+            if length(piece) == 0 { break }
+            sum.add(piece)
+            file_write(to_file, piece)
+        }
+    } finally { file_close(to_file) }
+    chmod(new, info.mode)
+    file_set_mtime(new, info.mtime)
+    return sum.end_hex()
+}
+
+# {name: entry} of the last copy.
+proc read_list(folder: String): Dict {
+    alloc known := {}
+    files.each_line(path.join(folder, "list.jsonl"), proc(line) {
+        alloc e := json.parse(line)
+        known[e.name] := e
+    })
+    return known
+}
+
+# What is to be done for a part of the names; runs in a copy of this program.
+proc do_part(work: Dict): Dict {
+    alloc lines := []
+    alloc wrong := []
+    alloc new := 0
+    alloc bytes := 0
+    for name in work.names {
+        alloc old := path.join(work.source, name)
+        alloc now := path.join(work.target, name)
+        try {
+            alloc info := file_info(old)
+            if info == none { continue }                      # gone meanwhile
+            if info.kind == "link" {
+                alloc leads := link_target(old)
+                make_link(leads, now)
+                append(lines, {name: name, kind: "link", to: leads})
+            } elif info.kind == "file" {
+                alloc last := known_last[name] ?? none
+                alloc sum := none
+                if last != none and last.kind == "file" and last.size == info.size and last.mtime == info.mtime and last.mode == info.mode {
+                    try {
+                        make_hard_link(path.join(work.before, name), now)
+                        sum := last.sha256
+                    } except _: ValueError {}
+                }
+                if sum == none {
+                    sum := copy_file(old, now, info)
+                    new += 1
+                    bytes += info.size
+                }
+                append(lines, {name: name, kind: "file", size: info.size, mtime: info.mtime, mode: info.mode, sha256: sum})
+            } else { append(wrong, f"{old}: left out, it is no file, folder or link") }
+        } except err { append(wrong, f"{old}: {err}") }
+    }
+    return {lines: lines, wrong: wrong, new: new, bytes: bytes}
+}
+
+# In as many parts as keeps all processors at work.
+proc in_parts(names: List): List {
+    alloc size := length(names) // (workers.count() * 8) + 1
+    return [names[i * size:min_of(length(names), (i + 1) * size)] for i in 0..(length(names) + size - 1) // size]
+}
+proc min_of(a, b) { return a < b ? a : b }
+
+alloc known_last := {}
+
+proc make(source: String, to: String) {
+    alloc began := clock_ms()
+    make_dir(to)
+    alloc all := copies(to)
+    alloc before := length(all) == 0 ? "" : path.join(to, all[length(all) - 1])
+    if before != "" { known_last := read_list(before) }
+    alloc stamp := time.format(time_ms(), "%Y-%m-%dT%H.%M.%S.%LZ", "UTC")
+    alloc part := path.join(to, stamp + ".part")
+    alloc target := path.join(part, "files")
+    make_dir(target)
+
+    alloc folders := []
+    alloc rest := []
+    for full in files.walk(source) {
+        alloc short := full[length(source) + 1:]
+        if is_dir(full) and file_info(full).kind == "dir" {
+            make_dir(path.join(target, short))
+            append(folders, short)
+        } else { append(rest, short) }
+    }
+    alloc new := 0
+    alloc bytes := 0
+    alloc list := file_open(path.join(part, "list.jsonl"), "x")
+    for name in folders { file_write(list, json.stringify({name: name, kind: "dir", mode: file_info(path.join(source, name)).mode}) + "\n") }
+    alloc todo := [{names: names, source: source, target: target, before: path.join(before, "files")} for names in in_parts(rest)]
+    for r in workers.map(do_part, todo) {
+        new += r.new
+        bytes += r.bytes
+        for line in r.lines { file_write(list, json.stringify(line) + "\n") }
+        for w in r.wrong { problem(w) }
+    }
+    file_sync(list)
+    file_close(list)
+    # Times and rights of folders last, the deepest first: what is written into them changes them.
+    for i in 1..=length(folders) {
+        alloc f := folders[length(folders) - i]
+        alloc info := file_info(path.join(source, f))
+        if info == none { continue }
+        chmod(path.join(target, f), info.mode)
+        file_set_mtime(path.join(target, f), info.mtime)
+    }
+    file_rename(part, path.join(to, stamp))
+    emit f"{stamp}: {length(rest)} files in {length(folders)} folders, {new} copied ({bytes / 1048576:.1f} MB), {clock_ms() - began} ms"
+}
+
+proc check_part(work: Dict): [String] {
+    alloc wrong := []
+    for e in work.entries {
+        alloc full := path.join(work.folder, e.name)
+        try {
+            alloc info := file_info(full)
+            if info == none { append(wrong, f"{full}: is missing") continue }
+            if info.kind != e.kind { append(wrong, f"{full}: is no {e.kind}") continue }
+            if e.kind == "link" and link_target(full) != e.to { append(wrong, f"{full}: leads elsewhere") }
+            if e.kind == "file" and (info.size != e.size or sum_of(full) != e.sha256) { append(wrong, f"{full}: has changed") }
+        } except err { append(wrong, f"{full}: {err}") }
+    }
+    return wrong
+}
+
+proc check(to: String) {
+    alloc names := copies(to)
+    if length(names) == 0 { problem(f"{to}: there is no copy") return none }
+    alloc last := path.join(to, names[length(names) - 1])
+    alloc entries := [e for _, e in read_list(last)]
+    for wrong in workers.map(check_part, [{folder: path.join(last, "files"), entries: p} for p in in_parts(entries)]) {
+        for w in wrong { problem(w) }
+    }
+    emit f"{length(entries)} entries checked, {problems} wrong"
+}
+
+alloc program := cli.Program("keep", "Copies of a folder that can be checked", "1.0")
+alloc c_make := program.command("make", "make a new copy")
+c_make.argument("source", "what to copy", {kind: "folder"})
+c_make.argument("to", "the folder for all copies")
+alloc c_check := program.command("check", "read the last copy again and compare it with its list")
+c_check.argument("to", "the folder with the copies", {kind: "folder"})
+alloc c_list := program.command("list", "show the copies")
+c_list.argument("to", "the folder with the copies", {kind: "folder"})
+alloc c_drop := program.command("drop", "remove old copies")
+c_drop.argument("to", "the folder with the copies", {kind: "folder"})
+c_drop.option("last", "how many to keep", {default: 7})
+
+proc main(given: Dict) {
+    match given.command {
+        case "make" { make(path.normalize(given.source), given.to) }
+        case "check" { check(given.to) }
+        case "list" { for n in copies(given.to) { emit n } }
+        case "drop" {
+            alloc all := copies(given.to)
+            for n in all[:length(all) > given.last ? length(all) - given.last : 0] {
+                files.remove_tree(path.join(given.to, n))
+                emit f"{n}: removed"
+            }
+        }
+    }
+    exit(problems == 0 ? 0 : 1)
+}
+main(program.read())
