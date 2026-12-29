@@ -862,7 +862,7 @@ as C structs, with their sizes checked.
 
 `core.omg` (values, memory, strings, lists, dicts, errors), `float.omg`
 (parsing and printing floats, x87 maths), `builtins.omg` (every
-`bi_*` and `rt_bi_init`), `coroutines.omg` (procs with a stack of their
+`bi_*` and `rt_bi_init`), `ciphers.omg` (what `std/crypto` stands on), `coroutines.omg` (procs with a stack of their
 own that can stand still, for generators and tasks; the other back ends
 and the VM have theirs, [as told here](../engineering/2026-12-29-tasks.md)), and one system layer, `linux.omg` (with
 `macos.omg` on macOS) or `windows.omg` (`os_*` procs). They are joined (`runtime_parts` in `native-x64.omg`
@@ -887,7 +887,13 @@ their calls (`MOST` instructions, `MOST_WORK` of them more than reading a
 name), with their variables renamed (`name$3`), and `SETTLE` in front of a
 body that changes anything: what was read before it has to be loaded by
 then. [`rows.omg`](../../src/backends/rows.omg), which `kinds.omg` uses as
-well, turns rows of tests of numbers into a `SWITCH`. Only procs the
+well, turns rows of tests of numbers into a `SWITCH`. An intrinsic such as
+`__aes_there` is a whole loop, written by hand in
+[`ciphers.omg`](../../src/backends/ciphers.omg) or
+[`digests.omg`](../../src/backends/digests.omg) for both processors: it is
+code of its own that is called, takes RDI, RSI, RCX and RDX, and may
+change RAX, R11 and the first six vector registers (on ARM v0 to v5 and
+v16 to v31) besides ([ADR 123](../adr/0123-secrets-in-constant-steps.md)). Only procs the
 program reaches are linked. All the rules and intrinsics: [`docs/12-raw-mode.md`](../12-raw-mode.md).
 `omg --build --raw` builds a program of your own in it (`generate_raw`);
 `generate_bare` makes a kernel image.
