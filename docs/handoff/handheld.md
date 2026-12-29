@@ -21,7 +21,8 @@ kernel has of its own on ARM. This page has what those two do not say.
 - Tested in the emulated handheld and not yet seen on the real one: going back with L2,
   settings that stay, brightness with MENU and the volume keys, colors of a Game Boy Color
   for old games, mixing of what flickers, patches and cheats, and sleep: with the lid closed,
-  or when nobody presses a button for ten minutes. What sleeping costs is not known.
+  or when nobody presses a button for ten minutes. What sleeping costs is not known. The same
+  is true of games from a USB stick and of keyboards, with both systems.
 
 ## Build the card, and update one
 
@@ -52,8 +53,13 @@ tools/rg35xxsp/card/build.sh /tmp/card program    # after changes to our own pro
   [`card/qemu/drive.py`](../../tools/rg35xxsp/card/qemu/drive.py) with a copy of
   `whole-card.img`. The real one has LPDDR3: `MACHINE=chips=lpddr3`. More than three machines
   on four processors at once make keys come too early for what is on the screen.
-- It shows that the parts fit together. It does not show speed, heat, sound or a missing memory
-  barrier: the kernel for ARM orders every access as x86-64 does (`RAW_ORDERED` in `raw_rt.h`).
+- A stick at its USB-C socket: `-drive if=none,id=s,file=STICK,format=raw -device
+  usb-storage,bus=usb-bus.0,drive=s`, plugged in with `qom-set /machine adapter true` at the
+  monitor and pulled out with `false`; `adapter=on` in `MACHINE` has it there from the start.
+  What the socket lacks to work is in the log (`usb: ...`).
+- It shows that the parts fit together. It does not show speed, heat, sound, a missing memory
+  barrier (the kernel for ARM orders every access as x86-64 does: `RAW_ORDERED` in `raw_rt.h`)
+  or memory that a USB controller reads before the cache has written it.
 - A fault that comes only now and then: `-icount shift=0,sleep=off -rtc
   base=2026-01-01,clock=vm` with one core makes it come at the same place each time.
 
@@ -101,7 +107,10 @@ What is saved after that is on the card and whole.
    which Linux does and the own kernel does not; that is the largest difference left between
    the registers of both (traced with `-d unimp`).
 3. Make the own kernel the normal start once it has run for hours.
-4. For ARM: USB; accesses that are ordered only where the kernel needs it; `clone3` and `rseq`,
+4. USB on a real one: an adapter with a stick. `start-NNN-kernel.txt` should have `USB socket:
+   gives power, there is an adapter`, then the stick. If the adapter is not seen, compare pin PI4
+   with Linux's `gpio-260 usb0_id_det` in `start-NNN-machine.txt`.
+5. For ARM: network cards on USB; accesses that are ordered only where the kernel needs it; `clone3` and `rseq`,
    which x86-64 does not have either (C libraries do without).
 
 ## What a picture costs

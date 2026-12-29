@@ -12,12 +12,14 @@
 #      What programs say that look at the registers of ARM (a debugger, filters for
 #      system calls, core files) is compared with what Linux for ARM said.
 #   4. The kernel stops, and says why, when its first program ends or is not there.
+#   5. A keyboard and a stick on USB (tests/os-arm/usb.c), with the drivers that x86-64
+#      has: the stick is written to, pulled out while a file is open, and plugged in again.
 #
-# What only the handheld has (its screen, sound, buttons, cards and power chip) needs
-# the model of it in tools/rg35xxsp/card/qemu, which is not part of QEMU.
+# What only the handheld has (its screen, sound, buttons, cards, power chip and the
+# switch at its USB-C socket) needs the model of it in tools/rg35xxsp/card/qemu, which is not part of QEMU.
 #
-# 2 needs aarch64-linux-gnu-gcc, 3 and 4 also clang, ld.lld, llvm-objcopy and
-# qemu-system-aarch64. What needs something that is not installed is skipped, unless
+# 2 needs aarch64-linux-gnu-gcc, the others also clang, ld.lld, llvm-objcopy and
+# qemu-system-aarch64, and 5 mtools. What needs something that is not installed is skipped, unless
 # OMG_OS_REQUIRE_QEMU=1 (which CI sets), when that is a failure.
 
 set -u
@@ -117,14 +119,14 @@ osa_build() {
         kernel) OMG="$OMG_NATIVE" tools/os/kernel/arm/build.sh "$OSA_W/kernel" ;;
         first) "$OSA_CC" -Wall -O2 -static -o "$OSA_W/arm/first" tests/os-arm/first.c -lm -lpthread ;;
         run) "$OSA_CC" -Wall -O2 -static -o "$OSA_W/run" tests/os-arm/run.c ;;
-        trace | filters | cores) "$OSA_CC" -Wall -O2 -static -o "$OSA_W/arm/$1" "tests/os-arm/$1.c" -lpthread ;;
+        trace | filters | cores | usb) "$OSA_CC" -Wall -O2 -static -o "$OSA_W/arm/$1" "tests/os-arm/$1.c" -lpthread ;;
         *) osa_raw "$1" ;;
     esac > "$OSA_W/c/$1.build" 2>&1 || echo "$1: $(grep -v '^built' "$OSA_W/c/$1.build" | head -n 5)" >> "$OSA_W/failed"
 }
 
 : > "$OSA_W/failed"
 osa_n=0
-for osa_p in kernel first run "${OSA_RECORDED[@]}" "${OSA_ALIKE[@]}"; do
+for osa_p in kernel first run usb "${OSA_RECORDED[@]}" "${OSA_ALIKE[@]}"; do
     osa_build "$osa_p" &
     osa_n=$((osa_n + 1))
     [ $((osa_n % $(test_jobs))) -ne 0 ] || wait
@@ -148,7 +150,8 @@ osa_boot() {
     shift 3
     : > "$log"
     qemu-system-aarch64 -M virt -cpu cortex-a53 -m 512 -display none -no-reboot -serial "file:$log" \
-        -kernel "$OSA_W/kernel/Image" -initrd "$OSA_W/$image.img" -append console=serial "$@" > "$OSA_W/$name.qemu" 2>&1 &
+        -kernel "$OSA_W/kernel/Image" -initrd "$OSA_W/$image.img" -append console=serial "$@" \
+        < "${OSA_MONITOR:-/dev/null}" > "$OSA_W/$name.qemu" 2>&1 &
     pid=$!
     while [ $quiet -lt 240 ] && kill -0 $pid 2> /dev/null && ! grep -q "$last" "$log"; do
         sleep 0.25
@@ -169,6 +172,39 @@ osa_shown() {
 osa_image programs "${osa_files[@]}"
 osa_image ends "bin/init=$OSA_W/arm/first" "tmp/.keep=$OSA_W/empty"
 osa_image none "tmp/.keep=$OSA_W/empty"
+osa_image usb "bin/init=$OSA_W/arm/usb" "tmp/.keep=$OSA_W/empty"
+
+# A machine with controllers for USB, and somebody who plugs in what the program asks for.
+osa_usb() {
+    local log="$OSA_W/usb.log" stick="$OSA_W/stick.img" asked=0 now key what
+    truncate -s 64M "$stick"
+    LC_ALL=C awk 'BEGIN { for (k = 0; k < 3000000; k += 1) printf "%c", (k * 7 + int(k / 251)) % 256 }' > "$OSA_W/big.bin"
+    MTOOLS_SKIP_CHECK=1 mformat -i "$stick" -F -v STICK :: && mcopy -i "$stick" "$OSA_W/big.bin" ::
+    mkfifo "$OSA_W/monitor"
+    : > "$log"
+    (OSA_MONITOR="$OSA_W/monitor" osa_boot usb usb '^\[TERM\] === all done' -smp 2 -nic none \
+        -device usb-ehci,id=ehci -device pci-ohci,id=ohci -device usb-kbd,bus=ohci.0 -monitor stdio) &
+    exec 8> "$OSA_W/monitor"
+    while kill -0 $! 2> /dev/null; do
+        sleep 0.25
+        now=$(grep -c '^\[TERM\] ready: ' "$log")
+        [ "$now" -gt $asked ] || continue
+        asked=$((asked + 1))
+        what=$(sed -n 's/^\[TERM\] ready: \([a-z]*\).*/\1/p' "$log" | sed -n "${asked}p")
+        case $what in
+            keys)
+                for ((now = 0; now < 80; now++)); do grep -q 'USB Keyboard .*, keyboard' "$log" && break; sleep 0.25; done
+                sleep 0.5
+                for key in z up shift-a; do echo "sendkey $key 50" >&8; sleep 0.4; done ;;
+            plug)
+                echo "drive_add 0 if=none,id=disk$asked,file=$stick,format=raw" >&8
+                echo "device_add usb-storage,id=stick,bus=ehci.0,drive=disk$asked" >&8 ;;
+            pull) echo "device_del stick" >&8 ;;
+        esac
+    done
+    exec 8>&-
+    wait
+}
 
 # In a session of its own: uasync sends signals to its whole group.
 osa_here() {
@@ -187,6 +223,7 @@ wait
 (osa_boot ends ends '^\[PANIC\]') &
 (osa_boot none none '^\[PANIC\]') &
 wait
+if command -v mformat > /dev/null; then osa_usb 2> "$OSA_W/usb.said"; fi
 
 for osa_m in one:1 two:2 four:4; do
     osa_n=${osa_m#*:} osa_m=${osa_m%:*}
@@ -207,3 +244,24 @@ done
 section "OMG OS on 64-bit ARM: when it cannot go on"
 assert_contains "it says so when its first program has ended" "/bin/init has ended" "$(grep '^\[PANIC\]' "$OSA_W/ends.log")"
 assert_contains "and when there is none" "there is no /bin/init" "$(grep '^\[PANIC\]' "$OSA_W/none.log")"
+
+section "OMG OS on 64-bit ARM: USB"
+if ! command -v mformat > /dev/null && [ "${OMG_OS_REQUIRE_QEMU:-}" != 1 ]; then
+    echo "  (skipped: mtools is not installed)"
+    end_suite
+fi
+osa_out=$(tr -d '\r' < "$OSA_W/usb.log" | sed -n 's/^\[TERM\] //p' | grep -v '^ready: ')
+assert_eq "a keyboard types" "key 44 down,key 44 up,key 103 down,key 103 up,key 42 down,key 30 down" "$(grep '^key ' <<< "$osa_out" | paste -sd,)"
+assert_eq "a stick is read, written, pulled out and plugged in again" "no stick at first: 1
+the stick is there: 1
+read: 3000000
+written: 1
+read again: 2000000
+open: 1
+the stick is gone: 1
+reading on fails: 1
+the stick is back: 1
+what was written is there: 2000000
+=== all done" "$(grep -v '^key ' <<< "$osa_out")"
+MTOOLS_SKIP_CHECK=1 mcopy -n -i "$OSA_W/stick.img" ::new.bin "$OSA_W/new.bin" 2> /dev/null
+assert_eq "and another computer finds on it what was written" "$(head -c 2000000 "$OSA_W/big.bin" | cksum)" "$(cksum < "$OSA_W/new.bin")"
