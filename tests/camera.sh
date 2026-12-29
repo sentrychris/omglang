@@ -28,7 +28,7 @@ wait
 # cam_try <kind>
 cam_try() { timeout 60 "$WORK/camera_test" "$WORK/stand_in" "$1" > "$WORK/$1.txt" 2>&1; }
 
-cam_kinds=(webcam webcam:jpeg webcam:plain webcam:bulk webcam:old webcam:new webcam:strict webcam:narrow
+cam_kinds=(webcam webcam:jpeg webcam:plain webcam:bulk webcam:old webcam:new webcam:strict webcam:narrow webcam:quick webcam:slow
     webcam:infrared webcam:infrared:jpeg webcam:bulk:new:jpeg)
 cam_odd=(webcam:stays webcam:noend webcam:jpeg:noend webcam:bumpy webcam:jpeg:bumpy webcam:halts=12 webcam:bulk:halts=12 webcam:full=2)
 cam_ends=(webcam:full=5 webcam:busy webcam:silent webcam:dies=3 webcam:gone=3 webcam:gone=14)
