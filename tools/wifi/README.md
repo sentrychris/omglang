@@ -61,7 +61,7 @@ Other programs talk to the service on the socket `/run/wifi`, with a line of JSO
 ## What protects what
 
 - Passwords are in `/var/lib/wifi/networks.json`, which only root can read. The service never tells them to anybody, not even to the desktop. They are there as they were typed, because WPA3 needs them like that each time.
-- A network that was joined with a password is never joined without one, and one that was only seen with WPA3 not with less. Anybody can call their access point "Home".
+- A network that was joined with a password is never joined without one, and one that was only seen with WPA3 not with less. Anybody can call their access point "Home". That is so as well when somebody chooses it in the list: whoever has really made their network weaker forgets it first (`omg-wifi forget`).
 - With WPA3, and with WPA2 where the access point can do that, the frames that throw somebody out of a network are protected too (802.11w).
 - A network without a password is what it says: whoever is near can hear what programs do not encrypt themselves.
 - What comes through the air is taken apart by a program with checked memory. A mistake there ends the service, which starts again, and not the computer. The service runs as root, because it has to open the device and make a network card. It could give up more than it does.
@@ -168,7 +168,7 @@ The rates are those of the last frames. `twice` came a second time although we h
 
 ## Tests
 
-`tests/run.sh wifi` takes less than a minute. It checks the ciphers against the numbers in the standards, and sends the station through some twenty situations among access points that are programs: wrong passwords, one that is switched off, goes to another channel or has new keys or another password, somebody who calls theirs the same, up to 70 per cent of all frames lost, a building with fifteen access points of one name and none of the slow rates. A thousand networks are made up at random to see whether anything breaks.
+`tests/run.sh wifi` takes less than a minute. It checks the ciphers against the numbers in the standards, and sends the station through some twenty situations among access points that are programs: wrong passwords, one that is switched off, goes to another channel or has new keys or another password, somebody who calls theirs the same, up to 70 per cent of all frames lost, a building with fifteen access points of one name and none of the slow rates. A thousand networks are made up at random to see whether anything breaks. [`strangers.omg`](../../tests/wifi/strangers.omg) has the access points and frames that are made for harm: each was a fault once.
 
 The same situations run a second time with the driver for Intel's cards and [a card that a program imitates](../../tests/fixtures/wifi/intel_chip.omg), and then what goes wrong with such a card: the radio is switched off, its program stops or hangs, it is another card or another file. With 802.11n: one and two channels, an access point that changes that, goes to another channel or band, or names two channels that do not belong together, frames that come out of order, late or never, one that acknowledges everything and passes nothing on, and a card that does not send any more. The limits for the transmitter come from [tables of a computer that nobody has built](../../tests/wifi/limits.asl).
 
