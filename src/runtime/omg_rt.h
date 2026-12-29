@@ -304,6 +304,9 @@ static int omg_cycles_due = 0;      /* look at the next place where it may be do
 static int64_t omg_big_bytes = 0;
 static int64_t omg_big_limit = OMG_BIG_FIRST;
 
+/* There is no memory left: the program ends, and says where it was. */
+OMG_NORETURN static void omg_no_memory(void);
+
 /* A block that had `was` bytes, or 0, has `now` bytes, or 0. */
 static inline void omg_block(size_t was, size_t now) {
     if (was >= OMG_BIG_BLOCK) omg_big_bytes -= (int64_t)was;
@@ -319,7 +322,7 @@ static inline size_t omg_str_block(const OmgStr *s) {
 static OmgStr *omg_str_alloc_raw(size_t len, size_t chars, char **out_buf) {
     omg_block(0, len);
     OmgStr *s = (OmgStr *)malloc(sizeof(OmgStr) + len + 1);
-    if (!s) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!s) omg_no_memory();
     char *buf = (char *)(s + 1);
     buf[len] = '\0';
     s->rc = 1;
@@ -352,7 +355,7 @@ static Value omg_str_n_chars(const char *data, size_t len, size_t chars) {
 static Value omg_str_take(const char *data, size_t len) {
     omg_block(0, len);
     OmgStr *s = (OmgStr *)malloc(sizeof(OmgStr));
-    if (!s) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!s) omg_no_memory();
     s->rc = 1;
     s->room = 0;
     s->len = len;
@@ -463,7 +466,7 @@ OMG_NOINLINE static void omg_nodes_grow(void) {
     int many = omg_nodes_cap >= 1u << 31;
     omg_nodes_cap = omg_nodes_cap ? omg_nodes_cap * 2 : 1024;
     if (!many) omg_nodes = (uintptr_t *)realloc(omg_nodes, omg_nodes_cap * sizeof(uintptr_t));
-    if (many || !omg_nodes) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (many || !omg_nodes) omg_no_memory();
 }
 
 /* There are as many nodes as the last search set for the next. When that
@@ -494,6 +497,7 @@ static inline uint32_t omg_node_add(const void *node, int kind) {
  * slot doesn't bump it, but copying it (LOAD, etc.) does. */
 static inline Value omg_closure(OmgFn fn, const char *name, int nparams, Value *captured, int cap_count) {
     OmgClosure *c = (OmgClosure *)malloc(sizeof(OmgClosure));
+    if (!c) omg_no_memory();
     c->rc = 1;
     c->at = omg_node_add(c, OMG_NODE_CLOSURE);
     c->fn = fn;
@@ -578,7 +582,7 @@ __attribute__((cold, noinline)) static void omg_frames_more(void) {
     if (omg_frame_max == OMG_MAX_FRAMES) return;
     int more = omg_frame_max * 4;
     OmgFrame *frames = (OmgFrame *)realloc(omg_frame_stack, (size_t)more * sizeof *frames);
-    if (!frames) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!frames) omg_no_memory();
     omg_frame_stack = frames;
     omg_frame_max = more;
 }
@@ -623,12 +627,21 @@ static inline const char *omg_lookup_file(uint32_t fi) {
 /* What is said about an error is collected and then is one write: programs
  * that share a log would take the lines of each other apart. */
 static struct { char *p; size_t len, cap; } omg_err;
+/* Unless there is no memory left. Then it goes through this, piece by piece. */
+static char omg_last_room[8192];
 
 static void omg_err_put(const char *p, size_t n) {
-    if (omg_err.cap - omg_err.len < n) {
+    if (omg_err.p == omg_last_room && omg_err.cap - omg_err.len < n) {
+        fwrite(omg_err.p, 1, omg_err.len, stderr);
+        omg_err.len = 0;
+        if (n > omg_err.cap) {
+            fwrite(p, 1, n, stderr);
+            return;
+        }
+    } else if (omg_err.cap - omg_err.len < n) {
         size_t cap = omg_err.cap * 2 + n + 256;
         char *more = (char *)realloc(omg_err.p, cap);
-        if (!more) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!more) omg_no_memory();
         omg_err.p = more;
         omg_err.cap = cap;
     }
@@ -707,29 +720,43 @@ static void omg_trail_note(const OmgStr *full, int depth) {
 
 #define OMG_TRACEBACK_HEAD "Traceback (most recent call last):\n"
 
-static void omg_emit_traceback(const char *fullmsg) {
-    omg_err_text(OMG_TRACEBACK_HEAD);
-    /* Top-level entry: where main called the outermost frame from. */
-    if (omg_frame_top > 0) {
-        const OmgFrame *first = &omg_frame_stack[0];
-        omg_trace_line(first->call_file_idx, first->call_line, "<top-level>");
-    }
+/* The calls in `frames`, but for the first. `here`: how many places come after them. */
+static void omg_trace_calls(const OmgFrame *frames, int top, int dropped, int here) {
     /* Each intermediate frame's call site sits inside the previous
      * frame's function; name it accordingly. */
     /* The calls that were too deep to be recorded are the innermost. */
-    int tail = omg_frame_top;
-    if (omg_frame_dropped == 0) tail -= OMG_TRACE_ENDS - (omg_again == 1 ? 0 : 1);
-    for (int i = 1; i < omg_frame_top; i++) {
-        const OmgFrame *f = &omg_frame_stack[i];
+    int tail = top;
+    if (dropped == 0) tail -= OMG_TRACE_ENDS - here;
+    for (int i = 1; i < top; i++) {
+        const OmgFrame *f = &frames[i];
         if (i < OMG_TRACE_ENDS || i >= tail) {
-            omg_trace_line(f->call_file_idx, f->call_line, omg_frame_stack[i - 1].name);
+            omg_trace_line(f->call_file_idx, f->call_line, frames[i - 1].name);
         } else if (i == OMG_TRACE_ENDS) {
-            int more = tail - OMG_TRACE_ENDS + omg_frame_dropped;
+            int more = tail - OMG_TRACE_ENDS + dropped;
             char text[48];
             snprintf(text, sizeof(text), "  ... %d more call%s ...\n", more, more == 1 ? "" : "s");
             omg_err_text(text);
         }
     }
+}
+
+#ifdef OMG_COROUTINES
+static int omg_trace_outer(void);
+#endif
+
+static void omg_emit_traceback(const char *fullmsg) {
+    omg_err_text(OMG_TRACEBACK_HEAD);
+#ifdef OMG_COROUTINES
+    int outer = omg_trace_outer();
+#else
+    int outer = 0;
+#endif
+    /* Top-level entry: where main called the outermost frame from. */
+    if (omg_frame_top > 0 && !outer) {
+        const OmgFrame *first = &omg_frame_stack[0];
+        omg_trace_line(first->call_file_idx, first->call_line, "<top-level>");
+    }
+    omg_trace_calls(omg_frame_stack, omg_frame_top, omg_frame_dropped, omg_again == 1 ? 0 : 1);
     /* Error site: pc -> omg_current_*, function is whichever frame
      * we're currently inside (or top-level for zero-frame errors). */
     if (omg_again != 1) {
@@ -740,6 +767,27 @@ static void omg_emit_traceback(const char *fullmsg) {
         omg_trace_line(f->call_file_idx, f->call_line, f->name);
     }
     omg_err_line(fullmsg, strlen(fullmsg));
+}
+
+/* Says it for a program inside of this one (at_no_memory). */
+static void (*omg_where_else)(void) = NULL;
+
+/* No `except` takes this: there would be no memory for what it does either. */
+OMG_NORETURN static void omg_no_memory(void) {
+    static const char text[] = "out of memory";
+    fflush(stdout);
+    omg_err.p = omg_last_room;
+    omg_err.cap = sizeof(omg_last_room);
+    omg_err.len = 0;
+    omg_again = 0;
+    if (omg_where_else) {
+        void (*ask)(void) = omg_where_else;
+        omg_where_else = NULL;
+        ask();
+    }
+    if (omg_src_files != NULL) omg_emit_traceback(text);
+    else omg_err_line(text, sizeof(text) - 1);
+    exit(1);
 }
 
 /* === Exception handling ===================================================
@@ -823,7 +871,7 @@ static void omg_block_open(jmp_buf *jb, int number, int sp, Value *row) {
     if (omg_block_top == omg_block_max) {
         int more = omg_block_max ? omg_block_max * 2 : 64;
         OmgBlock *blocks = (OmgBlock *)realloc(omg_block_stack, (size_t)more * sizeof *blocks);
-        if (!blocks) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!blocks) omg_no_memory();
         omg_block_stack = blocks;
         omg_block_max = more;
     }
@@ -1106,7 +1154,7 @@ static void omg_rows_start(int most) {
     size_t spare = omg_rows_spare = ((size_t)most + OMG_ROW_HEAD) * 24;
     size_t n = (size_t)64 * 1024 * 1024 / sizeof(Value);
     while (!(omg_rows = (Value *)malloc((n + spare) * sizeof(Value)))) {
-        if (n < 4096) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (n < 4096) omg_no_memory();
         n /= 2;
     }
     omg_rows_end = omg_rows + n;
@@ -2459,7 +2507,7 @@ static unsigned omg_chances = 0;
 /* The room for n items or bytes. A list counts them with an int here, and more than that is
  * more than there is: machine code goes on beyond it. */
 static int omg_room(int64_t n) {
-    if (n > INT32_MAX) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (n > INT32_MAX) omg_no_memory();
     return n < 0 ? 0 : (int)n;
 }
 
@@ -2487,14 +2535,14 @@ static int omg_room_more(int cap, int least) {
 static OmgList *omg_list_alloc(int64_t room) {
     int cap = omg_room(room);
     OmgList *l = (OmgList *)malloc(sizeof(OmgList));
-    if (!l) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!l) omg_no_memory();
     l->rc = 1;
     l->at = omg_node_add(l, OMG_NODE_LIST);
     l->len = 0;
     l->cap = cap;
     omg_block(0, (size_t)l->cap * sizeof(Value));
     l->items = l->cap > 0 ? (Value *)malloc(l->cap * sizeof(Value)) : NULL;
-    if (l->cap > 0 && !l->items) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (l->cap > 0 && !l->items) omg_no_memory();
     return l;
 }
 
@@ -2504,10 +2552,23 @@ static void omg_list_push(OmgList *l, Value v) {
     if (l->len == l->cap) {
         int newcap = omg_room_more(l->cap, 4);
         Value *items = (Value *)realloc(l->items, newcap * sizeof(Value));
-        if (!items) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!items) omg_no_memory();
         omg_block((size_t)l->cap * sizeof(Value), (size_t)newcap * sizeof(Value));
         l->items = items;
         l->cap = newcap;
+    }
+    l->items[l->len++] = v;
+}
+
+/* For a program that knows that this is right: only the place can be missing, should
+ * there be no memory left. */
+static void omg_list_push_at(OmgList *l, Value v, uint32_t line) {
+    if (l->len == l->cap) {
+        uint32_t was = omg_current_line;
+        omg_current_line = line;
+        omg_list_push(l, v);
+        omg_current_line = was;
+        return;
     }
     l->items[l->len++] = v;
 }
@@ -2652,7 +2713,7 @@ static Value omg_closure_self(OmgFn fn, const char *name, int nparams, Value *ca
     Value *cap = NULL;
     if (cap_count > 0) {
         cap = (Value *)malloc((size_t)cap_count * sizeof(Value));
-        if (!cap) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!cap) omg_no_memory();
         for (int i = 0; i < cap_count; i++) {
             cap[i] = captured[i];
             omg_inc(cap[i]);
@@ -2729,13 +2790,13 @@ typedef struct OmgBytes {
 static OmgBytes *omg_bytes_alloc(int64_t room) {
     int cap = omg_room(room);
     OmgBytes *b = (OmgBytes *)malloc(sizeof(OmgBytes));
-    if (!b) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!b) omg_no_memory();
     b->rc = 1;
     b->len = 0;
     b->cap = cap;
     omg_block(0, (size_t)b->cap);
     b->data = b->cap > 0 ? (unsigned char *)malloc((size_t)b->cap) : NULL;
-    if (b->cap > 0 && !b->data) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (b->cap > 0 && !b->data) omg_no_memory();
     return b;
 }
 
@@ -2867,7 +2928,7 @@ static void omg_bytes_push(OmgBytes *b, unsigned char c) {
     if (b->len == b->cap) {
         int newcap = omg_room_more(b->cap, 16);
         unsigned char *data = (unsigned char *)realloc(b->data, (size_t)newcap);
-        if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!data) omg_no_memory();
         omg_block((size_t)b->cap, (size_t)newcap);
         b->data = data;
         b->cap = newcap;
@@ -3165,7 +3226,7 @@ static inline uint64_t omg_str_hash_n(const char *s, size_t len) {
 
 static OmgDict *omg_dict_alloc(void) {
     OmgDict *d = (OmgDict *)malloc(sizeof(OmgDict));
-    if (!d) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!d) omg_no_memory();
     d->rc = 1;
     d->at = omg_node_add(d, OMG_NODE_DICT);
     d->len = 0;
@@ -3206,7 +3267,7 @@ static void omg_free_later(Value v) {
     if (omg_dying_len == omg_dying_cap) {
         omg_dying_cap = omg_dying_cap ? omg_dying_cap * 2 : 256;
         omg_dying = (Value *)realloc(omg_dying, omg_dying_cap * sizeof(Value));
-        if (!omg_dying) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!omg_dying) omg_no_memory();
     }
     omg_dying[omg_dying_len++] = v;
 }
@@ -3364,7 +3425,7 @@ OMG_NOINLINE static void omg_collect(void) {
     }
     uint32_t n = omg_nodes_len;
     uintptr_t *wait = (uintptr_t *)malloc((size_t)n * sizeof(uintptr_t) + 1);
-    if (!wait) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!wait) omg_no_memory();
     for (uint32_t i = 0; i < n; i++) {
         /* The count comes first in every node. */
         int *rc = (int *)(omg_nodes[i] & ~(uintptr_t)OMG_NODE_BITS);
@@ -3514,7 +3575,7 @@ static void omg_dict_refit(OmgDict *d) {
     int cap = 4, many = n > 1 << 29;        /* as many as there can be, see omg_room */
     while (!many && cap < n * 2) cap *= 2;
     OmgDictEntry *entries = many ? NULL : (OmgDictEntry *)realloc(d->entries, (size_t)cap * sizeof(OmgDictEntry));
-    if (!entries) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!entries) omg_no_memory();
     omg_block((size_t)d->cap * sizeof(OmgDictEntry), (size_t)cap * sizeof(OmgDictEntry));
     d->entries = entries;
     d->cap = cap;
@@ -3524,7 +3585,7 @@ static void omg_dict_refit(OmgDict *d) {
     uint32_t size = 32;
     while (size < (uint32_t)cap * 2) size *= 2;
     d->index = (uint32_t *)calloc(size, sizeof(uint32_t));
-    if (!d->index) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!d->index) omg_no_memory();
     d->mask = size - 1;
     for (int i = 0; i < n; i++) omg_dict_index_add(d, i);
 }
@@ -3557,7 +3618,7 @@ static void omg_dict_put(OmgDict *d, int idx, const char *key, size_t klen, uint
     if (d->used == d->cap) omg_dict_refit(d);
     /* keys are owned: copy so caller's storage can be temporary. */
     char *kc = (char *)malloc(klen + 1);
-    if (!kc) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!kc) omg_no_memory();
     if (klen > 0) memcpy(kc, key, klen);
     kc[klen] = '\0';
     OmgDictEntry *e = &d->entries[d->used];
@@ -3837,7 +3898,7 @@ static int omg_same_method(OmgClosure *a, OmgClosure *b) {
 /* The method m of the object d as a value. */
 static Value omg_bind(OmgDict *d, OmgClosure *m) {
     Value *cap = (Value *)malloc(2 * sizeof(Value));
-    if (!cap) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!cap) omg_no_memory();
     cap[0].tag = OMG_DICT;
     cap[0].v.d = d;
     cap[1].tag = OMG_CLOSURE;
@@ -3845,6 +3906,40 @@ static Value omg_bind(OmgDict *d, OmgClosure *m) {
     omg_inc(cap[0]);
     omg_inc(cap[1]);
     return omg_with_optional(omg_closure(omg_bound_call, m->name, m->nparams - 1, cap, 2), m->optional);
+}
+
+/* at_no_memory(f): when there is no memory left, the program ends with the text
+ * that f() gives. Only for the interpreter: it knows where the program is that
+ * it runs, and nobody wants to know where it was itself. None: no more. */
+static Value omg_where_proc;
+static char *omg_where_room = NULL;     /* what f() has to do it with */
+
+OMG_NOINLINE static void omg_ask_where(void) {
+    Value n = omg_none();
+    free(omg_where_room);
+    omg_block_top = 0;                  /* no `try` of the interpreter is meant */
+    Value *const omg_row = OMG_ROW_NEW();
+    omg_row[0] = omg_where_proc;
+    OMG_ROW(1, 0, 0);
+    OmgClosure *c = omg_where_proc.v.c;
+    omg_args = &n;
+    omg_frame_push(c->name, omg_current_file_idx, omg_current_line);
+    Value v = c->fn(c->captured, c->cap_count, 0, n, n, n, n, n, n OMG_MORE_NONE);
+    if (v.tag != OMG_STR) return;
+    omg_err_line(v.v.s->data, v.v.s->len);
+    exit(1);
+}
+
+static Value omg_builtin_at_no_memory(Value f) {
+    if (f.tag != OMG_CLOSURE) {
+        omg_where_else = NULL;
+        return omg_none();
+    }
+    omg_inc(f);
+    omg_where_proc = f;
+    omg_where_else = omg_ask_where;
+    if (!omg_where_room) omg_where_room = (char *)malloc(65536);
+    return omg_none();
 }
 
 /* method_self(p): the object of a method that was taken from one, or
@@ -4286,7 +4381,7 @@ static void omg_out_write(OmgOut *o, const char *s, size_t n) {
         size_t cap = o->cap ? o->cap : 64;
         while (o->len + n + 1 > cap) cap *= 2;
         char *np = (char *)realloc(o->p, cap);
-        if (!np) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!np) omg_no_memory();
         o->p = np;
         o->cap = cap;
     }
@@ -4961,7 +5056,7 @@ static void omg_str_extend(OmgStr *a, Value b) {
         while (((size_t)1 << room) <= a->len + n) room++;
         char *old = a->data == (const char *)(a + 1) ? NULL : (char *)a->data;
         char *data = (char *)realloc(old, (size_t)1 << room);
-        if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!data) omg_no_memory();
         if (!old) memcpy(data, a->data, a->len);
         omg_block(omg_str_block(a), (size_t)1 << room);
         a->data = data;
@@ -4991,7 +5086,7 @@ static void omg_list_extend(OmgList *a, OmgList *b) {
         int cap = a->cap < 1 << 29 ? a->cap * 2 : a->cap, need = omg_room((int64_t)a->len + n);
         if (cap < need) cap = need;
         Value *items = (Value *)realloc(a->items, (size_t)cap * sizeof(Value));
-        if (!items) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!items) omg_no_memory();
         omg_block((size_t)a->cap * sizeof(Value), (size_t)cap * sizeof(Value));
         a->items = items;
         a->cap = cap;
@@ -5009,7 +5104,7 @@ static void omg_bytes_extend(OmgBytes *a, OmgBytes *b) {
         int cap = a->cap < 1 << 29 ? a->cap * 2 : a->cap, need = omg_room((int64_t)a->len + n);
         if (cap < need) cap = need;
         unsigned char *data = (unsigned char *)realloc(a->data, (size_t)cap);
-        if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!data) omg_no_memory();
         omg_block((size_t)a->cap, (size_t)cap);
         a->data = data;
         a->cap = cap;
@@ -5911,7 +6006,7 @@ static Value omg_builtin_stdin_readline(void) {
     /* Grow buffer dynamically. One byte at a time is simple and portable. */
     size_t cap = 256, len = 0;
     char *buf = (char *)malloc(cap);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     int c;
     int saw_anything = 0;
     while ((c = omg_stdin_byte()) != EOF) {
@@ -5920,7 +6015,7 @@ static Value omg_builtin_stdin_readline(void) {
         if (len + 1 >= cap) {
             cap *= 2;
             char *nb = (char *)realloc(buf, cap);
-            if (!nb) { free(buf); fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!nb) { free(buf); omg_no_memory(); }
             buf = nb;
         }
         buf[len++] = (char)c;
@@ -5948,7 +6043,7 @@ static unsigned char *omg_pk_room(OmgPacked *b, size_t n) {
     if (b->len + n > b->cap) {
         while (b->len + n > b->cap) b->cap = b->cap ? b->cap * 2 : 64;
         b->p = (unsigned char *)realloc(b->p, b->cap);
-        if (!b->p) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!b->p) omg_no_memory();
     }
     return b->p + b->len;
 }
@@ -6181,13 +6276,13 @@ static Value omg_builtin_bytes_to_value2(Value v, Value known) { return omg_pk_r
 static Value omg_builtin_stdin_read(void) {
     size_t cap = 4096, len = 0;
     char *buf = (char *)malloc(cap);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     int c;
     while ((c = omg_stdin_byte()) != EOF) {
         if (len + 1 >= cap) {
             cap *= 2;
             char *nb = (char *)realloc(buf, cap);
-            if (!nb) { free(buf); fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!nb) { free(buf); omg_no_memory(); }
             buf = nb;
         }
         buf[len++] = (char)c;
@@ -6695,7 +6790,7 @@ static char **omg_argv_of(Value v, const char *what) {
     }
     if (l->len == 0) omg_panicf("ValueError", "%s() needs at least the command", what);
     char **argv = (char **)malloc(((size_t)l->len + 1) * sizeof(char *));
-    if (!argv) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!argv) omg_no_memory();
     for (int i = 0; i < l->len; i++) argv[i] = (char *)l->items[i].v.s->data;
     argv[l->len] = NULL;
     return argv;
@@ -7040,7 +7135,7 @@ static void omg_cmd_put(OmgCmdBuf *b, char c) {
     if (b->len + 1 >= b->cap) {
         b->cap = b->cap ? b->cap * 2 : 256;
         char *np = (char *)realloc(b->p, b->cap);
-        if (!np) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!np) omg_no_memory();
         b->p = np;
     }
     b->p[b->len++] = c;
@@ -7214,7 +7309,7 @@ static const char *omg_resolve_path(const char *p) {
     static int next = 0;
     free(kept[next]);
     char *buf = kept[next] = (char *)malloc(lb + 2 + lp);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     next = (next + 1) % 8;
     memcpy(buf, omg_cwd_str, lb);
     if (lb > 0 && omg_cwd_str[lb - 1] != '/' && omg_cwd_str[lb - 1] != '\\') {
@@ -7331,7 +7426,7 @@ static const char *omg_os_in_folder(HANDLE folder, const char *name) {
     if (!dir) omg_panic("FileError.NotFound", "[folder, name]: the system does not know the place of the folder");
     size_t len = strlen(dir);
     char *all = (char *)realloc(dir, len + strlen(name) + 2);
-    if (!all) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!all) omg_no_memory();
     /* A path of this sort, which begins with \\?\, is taken as it stands:
      * "." would be a name like any other. */
     if (strcmp(name, ".") != 0) {
@@ -7482,12 +7577,12 @@ static Value omg_builtin_file_open(Value path, Value mode) {
 static int omg_slurp_file(FILE *fp, char **out_buf, size_t *out_len) {
     size_t cap = 65536, len = 0;
     char *buf = (char *)malloc(cap);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     for (;;) {
         if (len == cap) {
             cap *= 2;
             char *nb = (char *)realloc(buf, cap);
-            if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!nb) omg_no_memory();
             buf = nb;
         }
         int64_t got = omg_os_read(fp, buf + len, cap - len);
@@ -7501,7 +7596,7 @@ static int omg_slurp_file(FILE *fp, char **out_buf, size_t *out_len) {
     }
     /* Trim and terminate; some callers want a NUL-terminated string. */
     char *nb = (char *)realloc(buf, len + 1);
-    if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!nb) omg_no_memory();
     nb[len] = 0;
     *out_buf = nb;
     *out_len = len;
@@ -7539,7 +7634,7 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
         if (len + step + 1 > cap) {
             cap = (len + step + 1) * 2;
             char *nb = (char *)realloc(buf, cap);
-            if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!nb) omg_no_memory();
             buf = nb;
         }
         int64_t got = omg_os_read(e->fp, buf + len, step);
@@ -7558,7 +7653,7 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
     }
     if (!buf) {
         buf = (char *)malloc(1);
-        if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!buf) omg_no_memory();
     }
     buf[len] = 0;
     return omg_str_take(buf, len);
@@ -7701,7 +7796,7 @@ static Value omg_builtin_make_link(Value target, Value path) {
         for (size_t i = 0; full[i]; i++) if (full[i] == '/' || full[i] == '\\') dir = i + 1;
     }
     char *whole = (char *)malloc(dir + strlen(to) + 1);
-    if (!whole) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!whole) omg_no_memory();
     memcpy(whole, full, dir);
     strcpy(whole + dir, to);
     DWORD flags = 2 | (omg_os_is_dir(OMG_HERE, whole) ? 1 : 0);   /* ..._ALLOW_UNPRIVILEGED_CREATE */
@@ -7917,7 +8012,7 @@ static Value omg_builtin_user_ids(void) {
     int n = getgroups(0, NULL);
     if (n < 0) n = 0;
     gid_t *groups = (gid_t *)malloc(((size_t)n + 1) * sizeof(gid_t));
-    if (!groups) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!groups) omg_no_memory();
     n = getgroups(n, groups);
     Value list = omg_list_new();
     for (int i = 0; i < n; i++) omg_list_push(list.v.l, omg_int((int64_t)groups[i]));
@@ -7995,7 +8090,7 @@ static Value omg_builtin_file_write(Value h, Value data) {
         unsigned char *buf = NULL;
         if (l->len > 0) {
             buf = (unsigned char *)malloc(l->len);
-            if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!buf) omg_no_memory();
             for (int i = 0; i < l->len; i++) {
                 if (l->items[i].tag != OMG_INT || l->items[i].v.i < 0 || l->items[i].v.i > 255) {
                     free(buf);
@@ -8181,7 +8276,7 @@ static Value omg_builtin_read_dir(Value path) {
     /* FindFirstFile wants a pattern: "<dir>\*". */
     size_t flen = strlen(full);
     char *pattern = (char *)malloc(flen + 3);
-    if (!pattern) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!pattern) omg_no_memory();
     memcpy(pattern, full, flen);
     if (flen > 0 && full[flen - 1] != '/' && full[flen - 1] != '\\') pattern[flen++] = '\\';
     pattern[flen++] = '*';
@@ -8201,7 +8296,7 @@ static Value omg_builtin_read_dir(Value path) {
     do {
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
         char *copy = omg_os_utf8(fd.cFileName);
-        if (!copy) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!copy) omg_no_memory();
         omg_list_push(out.v.l, omg_str_take(copy, strlen(copy)));
     } while (FindNextFileW(find, &fd));
     FindClose(find);
@@ -8233,7 +8328,7 @@ static Value omg_builtin_make_dir(Value path) {
     size_t len = strlen(full);
     if (len == 0) omg_fail("FileError", ENOENT, "cannot create directory");
     char *buf = (char *)malloc(len + 1);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     memcpy(buf, full, len + 1);
     while (len > 0 && omg_is_mark(buf[len - 1])) {
         buf[--len] = 0;
@@ -8375,7 +8470,7 @@ static Value omg_builtin_env_get(Value name) {
     }
     for (;;) {
         wchar_t *wval = (wchar_t *)malloc(((size_t)n + 1) * sizeof(wchar_t));
-        if (!wval) { free(wname); fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!wval) { free(wname); omg_no_memory(); }
         wval[0] = 0;
         SetLastError(0);
         DWORD got = GetEnvironmentVariableW(wname, wval, n);
@@ -9262,7 +9357,7 @@ static int omg_pty_start(OmgPty *e, wchar_t *cmd, const wchar_t *dir, PROCESS_IN
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     InitializeProcThreadAttributeList(NULL, 1, 0, &size);
     si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(size + 16);
-    if (!si.lpAttributeList) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!si.lpAttributeList) omg_no_memory();
     int ok = 0;
     DWORD why = 0;
     if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size)) {
@@ -9700,7 +9795,7 @@ static Value omg_builtin_tcp_read(Value h, Value maxbytes) {
     size_t cap = maxbytes.v.i > 16777216 ? 16777216 : (size_t)maxbytes.v.i;
     if (cap == 0) return omg_bytes_from("", 0);
     unsigned char *buf = (unsigned char *)malloc(cap);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     int64_t n;
     if (e.kind != OMG_H_CONN) {
         n = omg_pipe_read(&e, buf, cap);
@@ -9756,7 +9851,7 @@ static Value omg_builtin_tcp_write3(Value h, Value data, Value offset) {
         len = (size_t)l->len - (size_t)off;
         if (len > 0) {
             owned = (unsigned char *)malloc(len);
-            if (!owned) { fprintf(stderr, "out of memory\n"); exit(1); }
+            if (!owned) omg_no_memory();
             for (int64_t i = off; i < (int64_t)l->len; i++) {
                 if (l->items[i].tag != OMG_INT || l->items[i].v.i < 0 || l->items[i].v.i > 255) {
                     free(owned);
@@ -9901,7 +9996,7 @@ static Value omg_builtin_tcp_peer_user(Value h) {
  * zeros, as the x86-64 runtime writes it. */
 static char *omg_sock_name(const struct sockaddr_storage *ss) {
     char *out = (char *)malloc(64);
-    if (!out) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!out) omg_no_memory();
     if (ss->ss_family == AF_UNIX) return strcpy(out, "unix");
     const unsigned char *v4 = NULL;
     int port = 0;
@@ -10164,7 +10259,7 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
     omg_sock_t *socks = (omg_sock_t *)malloc(sizeof(omg_sock_t) * (size_t)(n + 1));
     char *other = (char *)calloc((size_t)n + 1, 1);     /* not a socket */
     char *ready = (char *)calloc((size_t)n + 1, 1);
-    if (!socks || !other || !ready) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!socks || !other || !ready) omg_no_memory();
     for (int i = 0; i < n; i++) {
         Value v = i < nr ? reads.v.l->items[i] : writes.v.l->items[i - nr];
         OmgTcpEntry *e = v.tag == OMG_INT ? omg_tcp_get(v.v.i) : NULL;
@@ -10188,7 +10283,7 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
      * an array, and Winsock reads as many entries as the count says. */
     size_t set_bytes = sizeof(u_int) * 2 + sizeof(SOCKET) * (size_t)(n + 1);
     fd_set *rs = (fd_set *)malloc(set_bytes), *ws = (fd_set *)malloc(set_bytes), *es = (fd_set *)malloc(set_bytes);
-    if (!rs || !ws || !es) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!rs || !ws || !es) omg_no_memory();
     LONG seen = omg_interrupt_count;
     int others = 0, nap = 1;
     for (int i = 0; i < n; i++) others += other[i];
@@ -10253,7 +10348,7 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
     free(rs); free(ws); free(es);
 #else
     struct pollfd *fds = (struct pollfd *)calloc((size_t)n + 1, sizeof(struct pollfd));
-    if (!fds) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!fds) omg_no_memory();
     for (int i = 0; i < n; i++) {
         fds[i].fd = socks[i];
         fds[i].events = i < nr ? POLLIN : POLLOUT;
@@ -10460,7 +10555,7 @@ static Value omg_builtin_udp_send(Value h, Value data, Value host, Value port) {
     } else {
         len = (size_t)data.v.l->len;
         buf = owned = (char *)malloc(len + 1);
-        if (!owned) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!owned) omg_no_memory();
         for (size_t i = 0; i < len; i++) {
             Value b = data.v.l->items[i];
             if (b.tag != OMG_INT || b.v.i < 0 || b.v.i > 255) {
@@ -10625,7 +10720,7 @@ static int64_t omg_udp_take(int fd, unsigned char *buf, size_t most, struct sock
 static unsigned char *omg_packet_room(void) {
     static unsigned char *buf = NULL;
     if (!buf) buf = (unsigned char *)malloc(OMG_PACKET_MAX);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!buf) omg_no_memory();
     return buf;
 }
 
@@ -10805,7 +10900,7 @@ static Value omg_builtin_fork(void) {
     if (omg_kids_n == omg_kids_cap) {
         omg_kids_cap = omg_kids_cap * 2 + 16;
         pid_t *more = (pid_t *)realloc(omg_kids, omg_kids_cap * sizeof(pid_t));
-        if (!more) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!more) omg_no_memory();
         omg_kids = more;
     }
     pid_t pid = fork();
@@ -10911,7 +11006,7 @@ static OmgGiven *omg_fds_option(Value v, int *count) {
     OmgDict *d = v.v.d;
     OmgGiven *out = (OmgGiven *)malloc(((size_t)d->used + 1) * sizeof(OmgGiven));
     omg_left_fds = out;
-    if (!out) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!out) omg_no_memory();
     int n = 0;
     for (int i = 0; i < d->used; i++) {
         OmgDictEntry *e = &d->entries[i];
@@ -10982,7 +11077,7 @@ static void omg_user_option(OmgUser *u, OmgDict *d) {
     int n = groups ? groups->len : 0;
     for (int i = 0; i < n; i++) omg_id_number(groups->items[i]);
     omg_left_groups = u->groups = (uint32_t *)malloc(((size_t)n + 1) * sizeof(uint32_t));
-    if (!u->groups) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!u->groups) omg_no_memory();
     for (int i = 0; i < n; i++) u->groups[i] = omg_id_number(groups->items[i]);
     u->n = n;
     u->set = 1;
@@ -11028,7 +11123,7 @@ static void omg_env_swap(OmgDict *env, wchar_t **old, int back) {
             DWORD n = GetEnvironmentVariableW(name, NULL, 0);
             if (n > 0) {
                 old[i] = (wchar_t *)malloc(sizeof(wchar_t) * (n + 1));
-                if (!old[i]) { fprintf(stderr, "out of memory\n"); exit(1); }
+                if (!old[i]) omg_no_memory();
                 GetEnvironmentVariableW(name, old[i], n + 1);
             }
             wchar_t *val = e->val.tag == OMG_STR ? omg_os_wide(e->val.v.s->data) : NULL;
@@ -11286,7 +11381,7 @@ static void omg_start_here(char **argv, OmgIo *io, const OmgStartOptions *opt, i
     char **former = env ? (char **)calloc((size_t)env->used + 1, sizeof(char *)) : NULL;
     static struct sigaction signals[OMG_SIGNALS];
     struct termios settings;
-    if (!kept || (env && !former)) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!kept || (env && !former)) omg_no_memory();
     for (int i = 0; i < n; i++) {
         int number = i < 3 ? i : opt->fds[i - 3].number;
         kept[2 * i + 1] = fcntl(number, F_GETFD);
@@ -11294,7 +11389,7 @@ static void omg_start_here(char **argv, OmgIo *io, const OmgStartOptions *opt, i
     }
     for (int i = 0; env && i < env->used; i++) {
         const char *v = env->entries[i].key ? getenv(env->entries[i].key) : NULL;
-        if (v && !(former[i] = strdup(v))) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (v && !(former[i] = strdup(v))) omg_no_memory();
     }
     int place = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     omg_sig_keep(signals);
@@ -11373,7 +11468,7 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
         }
     }
     char **argv = (char **)malloc(((size_t)l->len + 1) * sizeof(char *));
-    if (!argv) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!argv) omg_no_memory();
     for (int i = 0; i < l->len; i++) argv[i] = (char *)l->items[i].v.s->data;
     argv[l->len] = NULL;
     err->what = "cannot start"; err->name = argv[0];
@@ -13367,6 +13462,7 @@ typedef struct OmgCo {
     Value holds[OMG_CO_HOLDS];  /* its proc, its owner, and the value that goes in or out */
     OmgSpot spot;
     struct OmgCo *back;         /* who ran it */
+    uint32_t ran_file, ran_line;    /* and where */
     struct OmgCo *inner;        /* of a task that waits: the coroutine in it that does */
     struct OmgCo *outer;        /* of a task that runs: the one around it */
     struct OmgCo *next;         /* of those to give back */
@@ -13392,6 +13488,22 @@ typedef struct OmgCo {
 static OmgCo omg_co_main;               /* the program itself */
 static OmgCo *omg_co_now = NULL;        /* the one that runs; NULL before the first co_make() */
 static OmgCo *omg_co_task = NULL;       /* the task that runs */
+
+/* The traceback of an error that ends the program while the coroutine c runs: who ran it,
+ * on the stack of its own where that one stands. */
+static void omg_trace_who_ran(const OmgCo *c) {
+    const OmgCo *back = c->back;
+    if (back->back) omg_trace_who_ran(back);
+    else if (back->frame_top > 0) omg_trace_line(back->frames[0].call_file_idx, back->frames[0].call_line, "<top-level>");
+    omg_trace_calls(back->frames, back->frame_top, back->frame_dropped, 1);
+    omg_trace_line(c->ran_file, c->ran_line, back->frame_top > 0 ? back->frames[back->frame_top - 1].name : "<top-level>");
+}
+
+static int omg_trace_outer(void) {
+    if (!omg_co_now || !omg_co_now->back) return 0;
+    omg_trace_who_ran(omg_co_now);
+    return 1;
+}
 
 /* --- stacks ---
  * Each is a piece of addresses that has memory where it was used: the rows, which grow
@@ -13442,8 +13554,7 @@ static void omg_stack_new(OmgCo *c) {
         low = (char *)VirtualAlloc(NULL, omg_co_rows(), MEM_RESERVE, PAGE_READWRITE);
         LPVOID fiber = CreateFiberEx(0, OMG_CO_STACK, FIBER_FLAG_FLOAT_SWITCH, omg_co_fiber, NULL);
         if (!low || !fiber || !VirtualAlloc(low, ready, MEM_COMMIT, PAGE_READWRITE)) {
-            fprintf(stderr, "out of memory\n");
-            exit(1);
+            omg_no_memory();
         }
         ((LPVOID *)low)[1] = fiber;
         ((Value **)low)[2] = (Value *)(low + ready) - omg_rows_spare;
@@ -13482,7 +13593,7 @@ static void omg_stack_new(OmgCo *c) {
         flags |= MAP_NORESERVE;
 #endif
         char *p = (char *)mmap(NULL, size * n, PROT_READ | PROT_WRITE, flags, -1, 0);
-        if (p == (char *)MAP_FAILED) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (p == (char *)MAP_FAILED) omg_no_memory();
 #ifdef MADV_NOHUGEPAGE
         madvise(p, size * n, MADV_NOHUGEPAGE);  /* the first word would cost 2 MiB */
 #endif
@@ -13664,7 +13775,7 @@ static Value omg_co_make(Value work, Value owner, int is_task) {
     }
     OMG_MAY_SEARCH();
     OmgCo *c = (OmgCo *)calloc(1, sizeof(OmgCo));
-    if (!c) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!c) omg_no_memory();
     omg_inc(work);
     omg_inc(owner);
     c->holds[OMG_CO_WORK] = work;
@@ -13702,7 +13813,7 @@ static Value omg_co_run(OmgCo *c, Value value, OmgStr *fail) {
         omg_stack_new(c);
         c->frame_max = 16;
         c->frames = (OmgFrame *)malloc((size_t)c->frame_max * sizeof(OmgFrame));
-        if (!c->frames) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!c->frames) omg_no_memory();
     }
     Value shell;
     shell.tag = OMG_CLOSURE;
@@ -13712,6 +13823,8 @@ static Value omg_co_run(OmgCo *c, Value value, OmgStr *fail) {
     c->fail = fail;
     c->state = OMG_CO_RUNS;
     c->back = omg_co_now;
+    c->ran_file = omg_current_file_idx;
+    c->ran_line = omg_current_line;
     OmgCo *to = c;
     if (c->is_task) {
         c->outer = omg_co_task;
@@ -13957,6 +14070,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "random_bytes") == 0)    return omg_builtin_random_bytes(a[0]);
         if (strcmp(n, "type_of") == 0)         return omg_builtin_type_of(a[0]);
         if (strcmp(n, "method_self") == 0)     return omg_builtin_method_self(a[0]);
+        if (strcmp(n, "at_no_memory") == 0)     return omg_builtin_at_no_memory(a[0]);
         if (strcmp(n, "audio_played") == 0)    return omg_builtin_audio_played(a[0]);
         if (strcmp(n, "audio_close") == 0)     return omg_builtin_audio_close(a[0]);
         if (strcmp(n, "file_size") == 0)       return omg_builtin_file_size(a[0]);
