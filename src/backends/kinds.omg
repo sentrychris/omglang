@@ -96,6 +96,7 @@ alloc info := {}
 alloc joins := {}              # instruction -> anything, when a jump leads to it
 alloc globals := {}            # name -> node
 alloc stored_at := {}          # name of a global -> the instruction that stores it, or -1 if that is more than one or in a proc
+alloc stored_here := []        # those names that the top level stores, in that order, but for what a loop has shown to be more than one
 alloc locals := {}             # proc -> {variable -> node, or -ALL}
 alloc walked := {}             # proc -> {variable -> its nodes}, of what `for` goes over, see WALKED
 alloc params := {}             # proc -> the nodes of its parameters, in order
@@ -388,9 +389,53 @@ proc follow() {
 # room for this many; those after them count as not set.
 alloc MOST_BITS := 62
 
-# Which of these variables of the proc `who`, 62 at most, may be read before they
-# are set? The same as body() finds out for the first 62, for the rest of them.
+# Which of these variables of the proc `who` may be read before they are set? The same as
+# body() finds out for the first 62, for the rest of them: 62 at a time, and each time only
+# from where the first of them is mentioned to where the last one is, with the loops
+# around that. So a proc with thousands of variables does not take the square of that.
 proc find_unset(who: String, lo: Int, hi: Int, names: [String], open: Dict) {
+    alloc spans := {}          # name -> [the first place that counts for it, the last]
+    for name in names { spans[name] := none }
+    alloc loops := {}          # the head of a loop -> its last instruction
+    alloc led := {}            # instruction -> the first jump to it from further up
+    alloc led_around := {}     # the same for tests before the code of a file
+    for i in lo..hi {
+        alloc [op, to] := code[i]
+        if op != "JUMP" and op != "JUMP_IF_FALSE" and op != "SETUP_EXCEPT" { continue }
+        if to <= i { loops[to] := i } elif be.is_many_test(code, i) {
+            if has_key(led_around, to) == false { led_around[to] := i }
+        } elif has_key(led, to) == false { led[to] := i }
+    }
+    alloc begin := lo          # the outermost loop around this place, or the place itself
+    alloc end := -1
+    alloc sorted := []
+    for i in lo..hi {
+        if i > end { begin := i }
+        if has_key(loops, i) and loops[i] > end { end := loops[i] }
+        alloc [op, arg] := code[i]
+        if op == "MAKE_FUNC" { arg := be.bound_by(arg, who) } elif op != "LOAD" and op != "STORE" and op != "STORE_LOCAL" { continue }
+        if has_key(spans, arg) == false { continue }
+        if spans[arg] == none {
+            spans[arg] := [begin, i]
+            append(sorted, arg)
+        }
+        spans[arg][1] := i > end ? i : end
+    }
+    alloc at := 0
+    loop at < length(sorted) {
+        alloc some := sorted[at:at + MOST_BITS]
+        alloc last := 0
+        for name in some { if spans[name][1] > last { last := spans[name][1] } }
+        if find_unset_in(who, spans[some[0]][0], last + 1, some, open, led, led_around) == false {
+            # As in body(): a loop that begins with less than it seemed.
+            for name in some { open[name] := true }
+        }
+        at := at + MOST_BITS
+    }
+}
+
+# `led`, `led_around`: where control can come from that is above `lo`, and has none of them set.
+proc find_unset_in(who: String, lo: Int, hi: Int, names: [String], open: Dict, led: {Int}, led_around: {Int}): Bool {
     alloc bits := {}
     for name in names { bits[name] := 1 << length(bits) }
     alloc at_label := {}
@@ -404,6 +449,10 @@ proc find_unset(who: String, lo: Int, hi: Int, names: [String], open: Dict) {
                 here := true
             } elif here == false and has_key(around, i) {
                 have := around[i]
+                here := true
+            }
+            if (led[i] ?? lo) < lo or (here == false and (led_around[i] ?? lo) < lo) {
+                have := 0
                 here := true
             }
             if here { at_label[i] := have }
@@ -423,13 +472,12 @@ proc find_unset(who: String, lo: Int, hi: Int, names: [String], open: Dict) {
             } elif arg > i {
                 at_label[arg] := has_key(at_label, arg) ? at_label[arg] & have : have
             } elif has_key(at_label, arg) == false or at_label[arg] & ~have != 0 {
-                # As in body(): a loop that begins with less than it seemed.
-                for name in names { open[name] := true }
                 return false
             }
         }
         if op == "JUMP" or op == "TCALL" or op == "RET" or op == "RAISE" or op == "HALT" { here := false }
     }
+    return true
 }
 
 # The same for the top level, where a variable that is declared in a loop or a
@@ -443,11 +491,7 @@ proc find_set_there(main_end: Int) {
         append(names, name)
     }
     alloc open := {}
-    alloc at := 0
-    loop at < length(names) {
-        find_unset("", 0, main_end, names[at:at + MOST_BITS], open)
-        at := at + MOST_BITS
-    }
+    find_unset("", 0, main_end, names, open)
     for name in open { set_there[name] := false }
 }
 
@@ -472,9 +516,7 @@ proc jump(at: Int, t: Int, stack: [Int], have: Int) {
             if label[1] & ~have != 0 { back := true }
             # What a loop stores has more than one value after the other.
             if at_top {
-                for name, i in stored_at {
-                    if i >= t { stored_at[name] := -1 }
-                }
+                loop length(stored_here) > 0 and (stored_at[stored_here[-1]] >= t or stored_at[stored_here[-1]] < 0) { stored_at[list_pop(stored_here)] := -1 }
             }
         }
     } elif t > at {
@@ -526,10 +568,6 @@ proc body(who: String, lo: Int, hi: Int) {
         for name, at in mine {
             if at >= 0 {
                 if length(bits) < MOST_BITS { bits[name] := 1 << length(bits) } else { append(others, name) }
-            }
-            if length(others) == MOST_BITS {
-                find_unset(who, lo, hi, others, open)
-                others := []
             }
         }
         if length(others) > 0 { find_unset(who, lo, hi, others, open) }
@@ -614,6 +652,7 @@ proc body(who: String, lo: Int, hi: Int) {
                 }
             } else {
                 if op == "STORE" or who != "" { needs(who, arg, i) }
+                if at_top and has_key(stored_at, arg) == false { append(stored_here, arg) }
                 stored_at[arg] := has_key(stored_at, arg) or who != "" or arg in be.INJECTED_GLOBALS ? -1 : i
             }
         } elif op == "JUMP_IF_FALSE" {
@@ -961,6 +1000,7 @@ proc start(program: [List], procs: {List}, about: {Dict}, main_end: Int, jumps: 
     resized := []
     growing := {}
     stored_at := {}
+    stored_here := []
     reads := []
     calls := {}
     by_others := []
