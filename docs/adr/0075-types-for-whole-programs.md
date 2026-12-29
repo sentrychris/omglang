@@ -1,6 +1,6 @@
 # 75. Types for whole programs: fields, procs, interfaces, type parameters
 
-2026-12-29. Accepted. Built: step 1 of the four at the end.
+2026-12-29. Accepted. Built: steps 1 and 2 of the four at the end.
 
 ## Context
 
@@ -60,11 +60,15 @@ for name: String, value: Int in counts { ... }
 the field is not there until something is stored, and reading it before is the KeyError it
 always was.
 
-- *Every* store is tested, whoever makes it and however: `rex.legs := x`, `rex[key] := x`,
-  `{**rex, legs: x}`, `bytes_to_value`, or giving a dict a `__class__`. What does not fit is a
+- *Every* store is tested, whoever makes it and however, through `self` in a method and from outside: `rex.legs := x`,
+  `rex[key] := x`, `{**rex, legs: x}`, `bytes_to_value`, or giving a dict a `__class__`. What does not fit is a
   TypeError and the object stays as it was. (`bytes_to_value` raises its ValueError.)
 - It holds for the objects of classes that extend this one. A class that writes a type for a field it
-  inherits adds to it: the value has to fit both.
+  inherits adds to it: the value has to fit both, also the one that the class above begins with, when an object is made.
+- Whoever has a `Dog` can go by the types of its fields, so nothing may take them away. An object
+  with such a class keeps it: `dict_delete(rex, "__class__")` and `rex.__class__ := Cat` are a TypeError, and only
+  a class that extends the one it has can take its place. And a method cannot stand where a class above
+  has a field, unless its type takes a `Proc`. No program could do either before there were such types.
 - `dict_delete` may take a field away. A field that an object gets later and that no class wrote
   down has no type. `d.k` for a dict that is no object asks nothing.
 - The classes in a field's type are looked up once, when the class is made. They may be the class
@@ -115,7 +119,7 @@ value could be both. That one of them is wider is no reason to say anything: an 
   code a place that stores notes the shape of the object ([ADR 36](0036-objects-have-shapes.md)) with
   the kinds that the field takes, so that the next store compares once more and is done.
 - The names of types are put in by the compiler. For a file that is imported it reads the syntax tree
-  only, so files that import each other can use each other's types.
+  only, so the types of a file can be used above its import.
 - `src/types.omg` works out signatures and type parameters, `src/flow.omg` keeps following values;
   a field with a type is a cell with one.
 
@@ -143,5 +147,19 @@ value could be both. That one of them is wider is no reason to say anything: an 
   callbacks are.
 - For libraries: a type where there was none, a narrower one, and another name in an interface can break
   programs that use them.
-- A field's type costs its stores a comparison. The figures go here when it is built; a program without
-  such fields runs the same machine code as before.
+- A field's type costs its stores a comparison. Measured on 2026-12-29 on Linux x86-64, with a loop that stores into
+  three fields of an object in each step (instructions are counted by valgrind, times are the best of 15 runs on a
+  shared machine that varied by about a tenth):
+
+  | | before | now, without types | with types for the three fields |
+  | - | - | - | - |
+  | machine code, instructions per step | 257.1 | 257.3 | 313.9 |
+  | machine code, 30 million steps | 0.55 s | 0.60 s | 0.67 s |
+  | C, instructions per step | 1567 | 1593 | 2203 |
+  | C, 10 million steps | 0.76 s | 0.81 s | 1.19 s |
+  | JavaScript (Node 22), 10 million steps | 0.93 s | 0.98 s | 1.54 s |
+
+  Machine code notes per place what it has seen, so that is about 19 instructions a store. C and JavaScript look the
+  name up in the types of the class each time: about 14 and 20 billionths of a second. `benchmarks/runtime/objects.omg`
+  mostly makes objects and calls methods: 366 instructions per step before, now and with types. `trees.omg` with depth 12
+  takes 24,427,524 before and 24,427,525 now.
