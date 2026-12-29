@@ -930,6 +930,41 @@ assert_eq "--fmt indents what carries on an expression" \
         x > 8) {
         return [\"zero\", \"\"]" "$fmt_lines"
 
+# A comment that goes on under one behind some code stays there.
+cat > "$TMPDIR_TEST/fmt-notes.omg" <<'EOF'
+;;;omg
+proc f() {
+  alloc d := ["é",   # "é
+                     # and more
+                     # of it
+    1,          # one
+                     # not under it
+  ]
+
+                 # alone
+  # of the next
+  emit d
+}
+f()
+EOF
+"$OMG_NATIVE" --fmt "$TMPDIR_TEST/fmt-notes.omg" >/dev/null
+"$OMG_NATIVE" --fmt "$TMPDIR_TEST/fmt-notes.omg"
+assert_eq "--fmt keeps comments under comments" \
+";;;omg
+proc f() {
+    alloc d := [\"é\",   # \"é
+                       # and more
+                       # of it
+        1,          # one
+        # not under it
+    ]
+
+    # alone
+    # of the next
+    emit d
+}
+f()" "$(cat "$TMPDIR_TEST/fmt-notes.omg")"
+
 fmt_after_run=$("$OMG_NATIVE" "$TMPDIR_TEST/fmt-sample.omg")
 assert_eq "formatted file runs identically to original" "$fmt_before_run" "$fmt_after_run"
 
