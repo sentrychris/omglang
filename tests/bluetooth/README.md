@@ -9,9 +9,9 @@ real adapter, keyboard, mouse or pair of headphones has been tried** (2026-12-29
 | [`air.omg`](air.omg) | adapters as a computer sees them, and what is between two of them. They have moods: silent, slow, old, easily confused |
 | [`things.omg`](things.omg) | keyboards and mice, classic and LE, and what they can do wrong |
 | [`phones.omg`](phones.omg) | headphones and loudspeakers, and what they can do wrong. They write down what they have got, and how long there was nothing |
-| [`unsbc.omg`](unsbc.omg), [`sbc_test.omg`](sbc_test.omg) | the other half of the codec, written from the specification for the tests alone, and what comes back of tones, noise and silence, as the distance to what went in (dB) |
+| [`unsbc.omg`](unsbc.omg), [`sbc_test.omg`](sbc_test.omg) | the other half of the codec, for the tests alone, and what comes back of tones, noise and silence, as the distance to what went in (dB). It has some of its tables from the first half, so there are sums of frames as well that FFmpeg has read |
 | [`tone.omg`](tone.omg) | a program that plays a tone and says how late that is, to see whether the sound server knows it |
-| [`devices.omg`](devices.omg) | 39 situations as a story, with a clock of their own; `devices.expected` is how it goes |
+| [`devices.omg`](devices.omg) | 44 situations as a story, with a clock of their own; `devices.expected` is how it goes |
 | [`hostile.omg`](hostile.omg) | what arrives is damaged now and then, or nobody has asked for it. When that is over a new keyboard has to work, a tone has to be heard on headphones, and a program without rights that says anything ("wolf") has to be found out. `hostile SEED SECONDS` |
 | [`taken.omg`](taken.omg) | what the service does not take from the program without rights, when somebody has taken that over |
 | [`secrets_test.omg`](secrets_test.omg), `secrets.txt` | the computations against 21 results of Bumble. 280 others were the same, once |

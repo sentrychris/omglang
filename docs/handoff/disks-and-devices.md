@@ -136,6 +136,8 @@ and what we imitate ourselves ([how](../../tests/bluetooth/README.md)). What a r
   the log says `the radio was too slow for N pieces of the sound`; if it does not, the times in
   [`stream.omg`](../../tools/bluetooth/lib/stream.omg) are the place to look (`CROWD`, `JAM`, `BEHIND`).
 - Films with headphones that do not say how late they are: 150 ms is a guess (`LATE` in the service).
+- Headphones that send CLOSE, as some may do that switch between a telephone and a computer, lose the whole connection, and
+  nobody calls them again until somebody says `omg-bluetooth connect NAME` or they call. It would be better to wait for them.
 - The sound server has them through [`far.omg`](../../tools/desktop/sound/far.omg). `volume cards` lists them as `bluetooth-NAME`.
 
 Next: microphones of headsets, which are another profile (HFP) and other packets (SCO, on isochronous endpoints of

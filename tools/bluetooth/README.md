@@ -36,7 +36,7 @@ chosen like any other. Nothing of this needs a setting.
 
 - **How good it is.** 48,000 moments a second with two channels become 345 kbit/s, the best that the profile
   proposes for this codec. When the radio does not get everything through, fewer bits are sent for a while, in three
-  steps down to 183 kbit/s, before anything has to be left out.
+  steps down to 183 kbit/s. Only what waits longer than about a fifth of a second is left out.
 - **How late it is.** Newer headphones say so; for others we take 150 ms. The sound server counts that in, so that a film
   waits for them. Four seconds after the last sound they are told to rest, because their radio costs them their
   battery. Until they have woken up again no sound is lost.
@@ -60,7 +60,10 @@ chosen like any other. Nothing of this needs a setting.
 - A device that can neither show nor type a number is paired without one. Who is near at that moment
   and prepared for it can be in between. That is how those devices are made. The old ways of pairing (LE
   before Bluetooth 4.2, classic before 2.1) have a number that whoever listens can find out. `sure` in
-  the answers of the service says where neither is so.
+  the answers of the service says where neither is so. For keyboards, on which there is something to read, the command and
+  the settings say it as well. Whoever had a number once is not taken without one in the place of the old one.
+- A classic device that calls has to show that it has the key, also when it has had us show ours and has switched the
+  encryption on.
 - Whoever has the address of a device that is known, and not its key, gets no further. The real one is
   called again all the same, with pauses of up to a minute.
 
