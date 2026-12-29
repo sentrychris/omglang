@@ -52,19 +52,23 @@ wait
 for kind in "${usb_kinds[@]}"; do assert_eq "every question to a $kind" "" "$(usb_said "$kind")"; done
 
 # How talk.omg puts the pictures of a webcam together: the same lines, with the kernel, a
-# camera and a program that is sometimes slow all made up by films.omg around them.
-{
-    sed -e '/^proc ioctl(/d' -e '/^proc main(/,/^}/d' \
-        -e 's/__syscall(SYS_WRITE, 1, s.out, s.left, 0, 0, 0)/written(1, s.out, s.left)/' tools/usb/raw/talk.omg
-    cat tests/usb/films.omg
-} > "$WORK/films.omg"
-if "$OMG_NATIVE" --build --raw "$WORK/films.omg" "$WORK/films" >/dev/null 2>&1; then
-    for seed in 1 100000; do timeout 100 "$WORK/films" 400 "$seed" > "$WORK/films-$seed.txt" 2>&1 & done
-    wait
-    assert_eq "pictures of webcams arrive whole or not at all (800 films)" "faults 0 faults 0" "$(tail -q -n 1 "$WORK"/films-*.txt | xargs)"
-else
-    fail "films.omg builds"
-fi
+# camera and a program that is sometimes slow all made up by films.omg around them. A part of
+# more than 4 MiB comes in several transfers; in "parts" that is so from 4 KiB on.
+usb_films() {
+    sed -e '/^proc ioctl(/d' -e '/^proc main(/,/^}/d' "${@:2}" \
+        -e 's/__syscall(SYS_WRITE, 1, s.out, s.left, 0, 0, 0)/written(1, s.out, s.left)/' tools/usb/raw/talk.omg > "$WORK/$1.omg"
+    cat tests/usb/films.omg >> "$WORK/$1.omg"
+    "$OMG_NATIVE" --build --raw "$WORK/$1.omg" "$WORK/$1" >/dev/null 2>&1 || fail "films.omg builds ($1)"
+}
+usb_films films
+usb_films parts -e 's/^\(alloc PAYLOAD_MOST *:= \)1 << 22$/\14096/' -e 's/^\(alloc PAYLOAD_PART *:= \)1 << 20$/\12048/'
+for seed in 1 100000; do
+    for what in films parts; do timeout 100 "$WORK/$what" 400 "$seed" > "$WORK/$what-$seed.txt" 2>&1 & done
+done
+wait
+assert_eq "pictures of webcams arrive whole or not at all (800 films)" "faults 0 faults 0" "$(tail -q -n 1 "$WORK"/films-*.txt | xargs)"
+assert_eq "also when their parts are longer than a transfer" "2 faults 0 faults 0" \
+    "$(grep -c '^alloc PAYLOAD_\(MOST *:= 4096\|PART *:= 2048\)$' "$WORK/parts.omg") $(tail -q -n 1 "$WORK"/parts-*.txt | xargs)"
 
 section "USB: devices that misbehave"
 
