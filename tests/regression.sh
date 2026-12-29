@@ -148,7 +148,7 @@ expected="first
 second
 third
 Traceback (most recent call last):
-  File \"buffer_order.omg\", line 5, in <top-level>
+  File \"buffer_order.omg\", line 5, column 1, in <top-level>
 RuntimeError: boom"
 assert_eq "AOT stdout flushes before stderr" "$expected" "$actual"
 
@@ -590,9 +590,11 @@ assert_stdout "300,000 calls at the end of a proc, on the VM" "45000150000" "$OM
 "$OMG_NATIVE" --build "$TMPDIR_TEST/last_call.omg" "$TMPDIR_TEST/last_call" >/dev/null 2>&1
 assert_stdout "... in a build" "45000150000" "$TMPDIR_TEST/last_call"
 if [ -n "$(omg_c_compiler)" ]; then
-    "$OMG_NATIVE" --build "$TMPDIR_TEST/last_call.omg" "$TMPDIR_TEST/last_call_c" --target c >/dev/null 2>&1
+    CFLAGS= "$OMG_NATIVE" --build "$TMPDIR_TEST/last_call.omg" "$TMPDIR_TEST/last_call_c" --target c >/dev/null 2>&1
     assert_stdout "... in a C build" "45000150000" "$TMPDIR_TEST/last_call_c"
     # A program with a `try` has a second stack there, for what an error frees.
+    # Only a C compiler that makes the program fast turns such a call into a jump,
+    # so what CFLAGS says does not count here.
     cat > "$TMPDIR_TEST/second_stack.omg" <<'OMG_EOF'
 proc after(n, xs) {
     if n == 0 { return xs }
@@ -602,7 +604,7 @@ emit after(300000, ["a"])
 proc without_end(n) { return [n, without_end([n])] }
 for _ in 0..3 { try { emit without_end(0) } except e { emit e } }
 OMG_EOF
-    "$OMG_NATIVE" --build "$TMPDIR_TEST/second_stack.omg" "$TMPDIR_TEST/second_stack" --target c >/dev/null 2>&1
+    CFLAGS= "$OMG_NATIVE" --build "$TMPDIR_TEST/second_stack.omg" "$TMPDIR_TEST/second_stack" --target c >/dev/null 2>&1
     assert_eq "... in one with a try, which also has an end" \
         "[1, 2] $(printf 'RuntimeError: maximum recursion depth exceeded %.0s' 1 2 3)" \
         "$("$TMPDIR_TEST/second_stack" 2>&1 | tr -d '\r' | tr '\n' ' ')"

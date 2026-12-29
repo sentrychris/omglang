@@ -135,6 +135,8 @@ proc x_reset() {
     x_iat := []
     x_host_bss := 0
     x_frames := []
+    x_place := none
+    x_returns := []
     if x_arm { arm.begin(x_code, x_labels) }
 }
 
@@ -923,24 +925,48 @@ proc x_patch_short(mark: Int) {
     x_code[mark] := d
 }
 
+# Where the program is that is compiled, [file, place], or none in what is no program's. A
+# traceback is made of the places that calls come back to, so each call says where that is.
+alloc x_place: List? := none
+alloc x_returns := []          # flat: the offset behind the call, its x_place
+
+proc x_called() {
+    if x_place != none {
+        append(x_returns, length(x_code))
+        append(x_returns, x_place)
+    }
+}
+
 proc x_call(label: Int) {
-    if x_arm { return arm.x_call(label) }
-    append(x_code, 232)
-    x_rel32(label)
+    if x_arm {
+        arm.x_call(label)
+    } else {
+        append(x_code, 232)
+        x_rel32(label)
+    }
+    x_called()
 }
 
 proc x_call_r(reg: Int) {
-    if x_arm { return arm.x_call_r(reg) }
-    x_rex(0, 0, reg)
-    append(x_code, 255)
-    x_modrm_rr(2, reg)
+    if x_arm {
+        arm.x_call_r(reg)
+    } else {
+        x_rex(0, 0, reg)
+        append(x_code, 255)
+        x_modrm_rr(2, reg)
+    }
+    x_called()
 }
 
 proc x_call_m(base: Int, disp: Int) {
-    if x_arm { return arm.x_call_m(base, disp, x_mem_fix) }
-    x_rex_mem(0, 0, base)
-    append(x_code, 255)
-    x_modrm_mem(2, base, disp, 0)
+    if x_arm {
+        arm.x_call_m(base, disp, x_mem_fix)
+    } else {
+        x_rex_mem(0, 0, base)
+        append(x_code, 255)
+        x_modrm_mem(2, base, disp, 0)
+    }
+    x_called()
 }
 
 proc x_jmp_r(reg: Int) {
@@ -1815,7 +1841,7 @@ proc rw_setup(parsed: List): Bool {
     rw_code := parsed[0][:]        # it is changed, and the caller may want it again
     rw_funcs := parsed[1]
     rw_files := parsed[2]
-    rw_lines := parsed[3][:]
+    rw_lines := be.plain_lines(parsed[3])
     rw_ranges := {}
     rw_labels := {}
     rw_nparams := {}
@@ -4585,7 +4611,8 @@ alloc MG_BUILTIN_TY := {
 alloc mg_code := []
 alloc mg_funcs := {}
 alloc mg_files := []
-alloc mg_lines := []
+alloc mg_lines := []            # lines alone: the debug information, the profile
+alloc mg_places := []
 alloc mg_info := {}
 alloc mg_globals := {}         # name -> bss offset of its slot
 alloc mg_gsafe := {}           # global name -> index of the top level's store that makes it certainly set
@@ -4702,11 +4729,12 @@ proc mg_small(v: Int): Bool {
 }
 
 # Record that the code from here on belongs to the source line of
-# instruction `i`. Tracebacks are built from this table.
+# instruction `i`, and the calls in it to its place.
 proc mg_note_line(i: Int): Bool {
     if i >= length(mg_lines) {
         return false
     }
+    x_place := mg_places[i]
     alloc fl := mg_lines[i]
     if fl[0] != mg_last_file or fl[1] != mg_last_line {
         mg_last_file := fl[0]
@@ -5042,7 +5070,7 @@ proc mg_undef_label(name: String): Int {
     if acc {
         append(held, mg_stk_n)
     }
-    alloc key := name + ":" + mg_last_file + ":" + mg_last_line + ":" + acc
+    alloc key := name + ":" + x_place[0] + ":" + x_place[1] + ":" + acc
     for i in held {
         key := key + "," + i
     }
@@ -5057,7 +5085,7 @@ proc mg_undef_label(name: String): Int {
 
 # For the overflow of an instruction that takes `nops` entries.
 proc mg_ovf_label(what: String, nops: Int): Int {
-    alloc key := what + mg_last_file + ":" + mg_last_line
+    alloc key := what + x_place[0] + ":" + x_place[1]
     for i in mg_owned(mg_vn - nops) {
         key := key + "," + i
     }
@@ -11200,11 +11228,25 @@ proc mg_emit_deferred(): Bool {
         } elif kind == "cfield" {
             mg_set_counted(d)
         } elif kind == "join" {
+            alloc how := d[5]
             mg_push_payload(d[3])
             mg_push_payload(d[4])
-            x_push_i(d[5][0])
-            x_push_i(d[5][1])
-            x_push_i(d[5][2] ? 1 : 0)
+            x_push_i(how[0])
+            for k, read in how[3] {
+                if how[4][k] != read {
+                    mg_note_line(how[4][k])
+                    x_call(rw_need("rt_byte_add"))
+                    mg_note_held(mg_under[0])
+                }
+                mg_note_line(read)
+                x_call(rw_need("rt_byte_next"))
+                mg_note_held(mg_under[0])
+                x_store(RSP, 0, RAX)
+            }
+            x_mov_ri(RAX, how[0])
+            x_store(RSP, 0, RAX)
+            x_push_i(how[1])
+            x_push_i(how[2] ? 1 : 0)
             x_call(rw_need("rt_bytes_join"))
             mg_note_held(mg_under[0])
             x_alu_ri(ALU_ADD, RSP, 40)
@@ -11212,10 +11254,15 @@ proc mg_emit_deferred(): Bool {
         } elif kind == "split" {
             alloc how := d[6]
             for k, store in how[3] {
-                mg_note_line(store)
                 mg_push_payload(d[3])
                 mg_push_payload(d[4])
                 x_push_i(how[0] + k)
+                if how[4][k] != store {
+                    mg_note_line(how[4][k])
+                    x_call(rw_need("rt_byte_add"))
+                    mg_note_held(mg_under[0])
+                }
+                mg_note_line(store)
                 mg_push_payload(d[5])
                 x_push_i(8 * (how[2] ? how[1] - 1 - k : k))
                 x_call(rw_need("rt_bytes_put"))
@@ -13460,39 +13507,50 @@ proc gen_host_table(): [Int] {
     return [at, length(procs) + length(own), length(globals)]
 }
 
-# The rows of mg_linetab, for tracebacks. Every 64th is written out: its offset in the
-# code, where the 63 after it are in the data, its file, its line. Of the others
-# there is what is different from the one before: how much further in the code, how
-# much further in the source (2, 4, 6 ... for 1, 2, 3 ... down, 1 less up), twice, with
-# 1 more if a file follows. That is mostly two bytes for each, and it is
-# a tenth of a program. Returns where the ones that are written out begin.
+# The places that calls come back to, for tracebacks: a row where another place begins than the
+# one of the call before. Every 64th is written out: its offset in the code, where in the data the
+# next ones are, its file and its place. Of the others there is what is different from the one
+# before: how much further in the code, and a number made of the column, or 127 when that is
+# larger, and 128 times how much further in the source (4, 8, 12 ... for 1, 2, 3 ... down, 2
+# less up), 128 more if a file follows. After that the column, if it was larger, and the
+# file. That is two bytes for another place in the same line. Returns where the ones that are
+# written out begin, and how many rows there are.
 alloc LINE_STEP := 64
 
-proc gen_line_rows(): Int {
+proc gen_line_rows(): [Int] {
     alloc heads := []
+    alloc rows := 0
     alloc at := 0
-    alloc file := 0
-    alloc line := 0
-    for i in 0..length(mg_linetab) // 3 {
-        alloc off := mg_linetab[3 * i]
-        alloc f := mg_linetab[3 * i + 1]
-        alloc n := mg_linetab[3 * i + 2]
-        if i % LINE_STEP == 0 {
-            for v in [off, length(x_data), f, n] { append(heads, v) }
-        } else {
-            alloc more := n >= line ? 2 * (n - line) : 2 * (line - n) - 1
-            x_data_more(off - at)
-            x_data_more(2 * more + (f == file ? 0 : 1))
-            if f != file { x_data_more(f) }
+    alloc file := -1
+    alloc place := 0
+    alloc before := 0          # where the last call came back to
+    alloc i := 0
+    loop i < length(x_returns) {
+        alloc now := x_returns[i + 1]
+        if now[1] != place or now[0] != file {
+            if rows % LINE_STEP == 0 {
+                for v in [before, length(x_data), now[0], now[1]] { append(heads, v) }
+            } else {
+                alloc column := be.column_in(now[1])
+                alloc down := be.line_in(now[1]) - be.line_in(place)
+                alloc more := 2 * (down >= 0 ? 2 * down : -2 * down - 1) + (now[0] == file ? 0 : 1)
+                x_data_more(before - at)
+                x_data_more(more << 7 | (column < 127 ? column : 127))
+                if column >= 127 { x_data_more(column) }
+                if now[0] != file { x_data_more(now[0]) }
+            }
+            rows := rows + 1
+            at := before
+            file := now[0]
+            place := now[1]
         }
-        at := off
-        file := f
-        line := n
+        before := x_returns[i]
+        i := i + 2
     }
     x_data_align(4)
     alloc begin := length(x_data)
     for v in heads { x_data_u32(v) }
-    return begin
+    return [begin, rows]
 }
 
 # A number from 0 on: seven bits in each byte, 128 more in all but the last.
@@ -13539,7 +13597,7 @@ proc gen_tables(main_end_label: Int, argv: [String]): [Int] {
         x_data_u32(mg_fntab[i + 4])
         i := i + 5
     }
-    alloc lines_off := gen_line_rows()
+    alloc line_rows := gen_line_rows()
     alloc held_at_off := length(x_data)
     for v in mg_held_at {
         x_data_u32(v)
@@ -13583,8 +13641,8 @@ proc gen_tables(main_end_label: Int, argv: [String]): [Int] {
     x_data_u64(names_off)
     x_data_u64(length(mg_fntab) // 5)
     x_data_u64(ranges_off)
-    x_data_u64(length(mg_linetab) // 3)
-    x_data_u64(lines_off)
+    x_data_u64(line_rows[1])
+    x_data_u64(line_rows[0])
     x_data_u64(length(mg_files))
     x_data_u64(files_off)
     x_data_label(main_end_label)
@@ -13608,7 +13666,8 @@ proc mg_setup(parsed: List): Int {
     mg_code := parsed[0]
     mg_funcs := parsed[1]
     mg_files := parsed[2]
-    mg_lines := parsed[3]
+    mg_places := parsed[3]
+    mg_lines := be.plain_lines(mg_places)
     mg_linetab := []
     mg_asides := {}
     mg_held := []
@@ -13775,7 +13834,9 @@ proc gen_program(program: List, argv: [String]): Int {
         x_call(places)
     }
     x_call(rw_need("rt_start"))
+    x_place := [0, 0]          # in no line, so that a traceback does not count it
     x_call(main_label)         # does not come back: it ends with rt_exit
+    x_place := none
     if x_host_bss == 0 {
         gen_stubs()
     }
@@ -13788,6 +13849,7 @@ proc gen_program(program: List, argv: [String]): Int {
         mg_body(nm, info["body_start"], info["body_end"], mg_fn_labels[nm])
     }
     x_bind(end_label)
+    x_place := none
     debug_end := x_here()
 
     alloc at := gen_tables(end_label, argv)

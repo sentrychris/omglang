@@ -1922,7 +1922,7 @@ proc rt_out_flush() {
 proc rt_out_send() {
     alloc r := rt_out_flush()
     if r < 0 and os_is_full(0 - r) {
-        return rt_os_error("cannot write the output", 0, 0 - r)
+        return rt_os_error("FileError", "cannot write the output", 0, 0 - r)
     }
     return 0
 }
@@ -2338,9 +2338,12 @@ proc rt_table_find(table, count, width, off) {
 # what it is indented by. Only `omg` running a program from its source does this:
 # the others have names in them that say nothing of where the source is, if it is
 # still anywhere.
+#
+# Under it goes a mark at the letter in that column: "^", and one more for each letter
+# of a name or an operator that begins there.
 alloc TRACE_WIDE := 160                    # bytes of it
 
-proc rt_trace_source(path, n) {
+proc rt_trace_source(path, n, column) {
     if __peek8(path + S_DATA) != 47 and __peek8(path + S_DATA + 1) != 58 { return 0 }     # neither /... nor C:...
     alloc about := rt_alloc(16)
     alloc size := os_stat(OS_HERE, path, about) < 0 ? 0 : __peek64(about)
@@ -2353,6 +2356,11 @@ proc rt_trace_source(path, n) {
     alloc b := rt_err_buf()
     alloc have := 0
     alloc cut := false
+    alloc letters := 0         # of the line so far, and of what is shown of it
+    alloc shown := 0
+    alloc mark := -1           # where the mark begins, the first letter that it is under,
+    alloc first := 0           # and how long it is
+    alloc wide := 0
     loop n > 0 {
         alloc got := os_read(fd, piece, 4096)
         if got <= 0 { break }
@@ -2360,6 +2368,16 @@ proc rt_trace_source(path, n) {
         loop i < got and n > 0 {
             alloc c := __peek8(piece + i)
             i := i + 1
+            if n == 1 and c & 192 != 128 {
+                letters := letters + 1
+                if letters == column {
+                    mark := shown
+                    first := c
+                    wide := 1
+                } elif wide > 0 and letters == column + wide and rt_goes_on(first, c) {
+                    wide := wide + 1
+                }
+            }
             if c == 10 {
                 n := n - 1
             } elif n == 1 and (have > 0 or c > 32) {
@@ -2371,6 +2389,7 @@ proc rt_trace_source(path, n) {
                 }
                 rt_buf_byte(b, c < 32 ? 32 : c)
                 have := have + 1
+                if c & 192 != 128 { shown := shown + 1 }
             }
         }
     }
@@ -2382,12 +2401,39 @@ proc rt_trace_source(path, n) {
     }
     if cut { rt_buf_str(b, " ...") }
     if have > 0 { rt_buf_byte(b, 10) }
+    if mark + wide > shown { wide := shown - mark }
+    if have == 0 or mark < 0 or wide <= 0 { return 0 }
+    mark := mark + 4
+    loop mark > 0 {
+        rt_buf_byte(b, 32)
+        mark := mark - 1
+    }
+    loop wide > 0 {
+        rt_buf_byte(b, 94)
+        wide := wide - 1
+    }
+    rt_buf_byte(b, 10)
     return 0
 }
 
-# The line of the source for the code address `pc`, or 0 where it is not a line of
-# the program or in a proc that the compiler wrote, as for `x is C`. The number of its
-# file goes to rt_row_file. gen_line_rows() in native-x64.omg says what is read here.
+# Is the letter c, or the first byte of one, part of the name or the operator that begins with
+# `first`? Of an operator it is "=" and the same once more: "<=", "//", "..=".
+proc rt_goes_on(first, c) {
+    if rt_in_name(first) { return rt_in_name(c) }
+    if first == 40 or first == 41 or first == 91 or first == 123 or first == 34 { return false }     # ( ) [ { "
+    return c == first or c == 61
+}
+
+proc rt_in_name(c) {
+    return c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 95
+}
+
+# The place in the source for the code address `pc` (a line, and the column in the bits from 21
+# on), or 0 where it is not in the program or in a proc that the compiler wrote, as for
+# `x is C`. The number of its file goes to rt_row_file. gen_line_rows() in native-x64.omg
+# says what is read here.
+alloc PLACE_COLUMN := 21
+alloc PLACE_LINE := 2097151
 alloc LINE_STEP := 64
 alloc rt_row_file := 0
 alloc rt_row_at := 0
@@ -2400,7 +2446,8 @@ proc rt_trace_row(pc) {
     if k < 0 { return 0 }
     alloc head := rt_prog_table(9) + k * 16
     alloc at := __peek32(head)
-    alloc line := __peek32(head + 12)
+    alloc line := __peek32(head + 12) & PLACE_LINE
+    alloc column := __peek32(head + 12) >> PLACE_COLUMN
     rt_row_at := rt_data_at + __peek32(head + 4)
     rt_row_file := __peek32(head + 8)
     alloc left := rows - k * LINE_STEP
@@ -2409,12 +2456,15 @@ proc rt_trace_row(pc) {
         at := at + rt_row_more()
         if at > off { break }
         alloc more := rt_row_more()
+        column := more & 127
+        if column == 127 { column := rt_row_more() }
+        more := more >> 7
         if more & 1 { rt_row_file := rt_row_more() }
         more := more >> 1
         line := more & 1 ? line - (more + 1 >> 1) : line + (more >> 1)
         left := left - 1
     }
-    return line
+    return line | column << PLACE_COLUMN
 }
 
 proc rt_row_more() {
@@ -2433,7 +2483,9 @@ proc rt_row_more() {
 # Add the traceback line for the code address `pc`, if it is in the
 # program, and under it the line of the source where omg runs it.
 proc rt_trace_line(pc) {
-    alloc line := rt_trace_row(pc)
+    alloc place := rt_trace_row(pc)
+    alloc line := place & PLACE_LINE
+    alloc column := place >> PLACE_COLUMN
     alloc fi := rt_table_find(rt_prog_table(7), rt_prog(6), 20, pc - rt_code_at)
     if line == 0 or fi < 0 { return 0 }
     alloc name := rt_data_at + __peek32(rt_prog_table(7) + fi * 20 + 4)
@@ -2443,10 +2495,14 @@ proc rt_trace_line(pc) {
     rt_buf_str(b, file)
     rt_buf_str(b, "\", line ")
     rt_buf_int(b, line)
+    if column > 0 {
+        rt_buf_str(b, ", column ")
+        rt_buf_int(b, column)
+    }
     rt_buf_str(b, ", in ")
     rt_buf_str(b, name)
     rt_buf_byte(b, 10)
-    if rt_prog_at != __sym("program") { rt_trace_source(file, line) }
+    if rt_prog_at != __sym("program") { rt_trace_source(file, line, column) }
     return 0
 }
 
@@ -4677,6 +4733,19 @@ proc rt_bytes_put(b, at, add, v, shift) {
     alloc real := rt_byte_at(b, at, add)
     __poke8(__peek64(b + L_ITEMS) + real, (v >> shift) & 255)
     return 0
+}
+
+# For numbers that are put together from bytes or taken apart, where these are not all there: the
+# `at + add` and the b[at + add] of one byte, each called from its own place. The second gives the
+# next `add`.
+proc rt_byte_add(b, at, add) {
+    if at > 0 and at + add < 0 { rt_err_overflow("add") }
+    return 0
+}
+
+proc rt_byte_next(b, at, add) {
+    rt_byte_at(b, at, add)
+    return add + 1
 }
 
 proc rt_byte_at(b, at, add) {

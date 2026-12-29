@@ -158,8 +158,9 @@ them are in [language.md](language.md).
 
 ## Files and I/O
 
-- `read_file(path)` on a missing file raises ModuleImportError (it
-  does not return `false`). Check `file_exists` first, or `try`.
+- `read_file(path)` on a missing file raises FileError.NotFound (it
+  does not return `false`). Catch it: between a `file_exists` and the
+  `read_file` the file can go away.
 - There is no `write_file`, and `read_file` takes only a path. Use
   `file_open(path, "wb")`, `file_write`, `file_close`; for binary data
   `file_open(path, "rb")` and `file_read(h)` give a byte list.

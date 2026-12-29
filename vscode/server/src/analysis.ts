@@ -15,7 +15,7 @@ import {
 } from './ast';
 import { builtin, isBuiltin, isInternalRaiser, raiser, rawOp, reservedGlobal } from './builtins';
 import { FOREIGN_WORDS, TYPE_OTHER_NAMES } from './language';
-import { Comment, FStrPart, LexResult, SyntaxIssue, Token, tokenize } from './lexer';
+import { Comment, FStrPart, isKeyword, LexResult, SyntaxIssue, Token, tokenize } from './lexer';
 import { parse } from './parser';
 
 export type SymKind = 'proc' | 'var' | 'param' | 'import' | 'loopvar' | 'except' | 'class' | 'method' | 'field';
@@ -1485,7 +1485,7 @@ class Walker {
             }
             if (doc?.maxArgs === 2 && e.args.length > 1) {
                 const kind = e.args[0];
-                if (kind.type === 'str' && !/^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*$/.test(kind.value)) {
+                if (kind.type === 'str' && kind.value.split('.').some((part) => !/^[A-Za-z_]\w*$/.test(part) || isKeyword(part))) {
                     f.diagnostics.push({
                         severity: 'error', code: 'syntax',
                         message: "The kind of an error is a name such as 'ValueError'",

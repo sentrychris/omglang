@@ -85,9 +85,9 @@ mac_shows() {
         assert_eq "$name.omg does what it says ($MAC_TARGET)" "$(cat "tests/macos/$name.expected")" \
             "$(cat "$MAC_D/said"; echo "=="; cat "$MAC_D/shown" 2>/dev/null)"
     done
-    assert_contains "no screen is an error ($MAC_TARGET)" "ValueError: window_open: " \
+    assert_contains "no screen is an error ($MAC_TARGET)" "SystemError: window_open: " \
         "$(MACHRUN_NO_SCREEN=1 mac "$MAC_D/window" 2>&1)"
-    assert_contains "nor is a computer without sound something else ($MAC_TARGET)" "ValueError: audio_open: " \
+    assert_contains "nor is a computer without sound something else ($MAC_TARGET)" "SystemError: audio_open: " \
         "$(MACHRUN_NO_SOUND=1 mac "$MAC_D/sound" 2>&1)"
 }
 

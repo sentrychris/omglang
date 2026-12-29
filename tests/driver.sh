@@ -88,9 +88,9 @@ for way in "" --vm; do
     ways_out=$(echo "from stdin" | "$OMG_NATIVE" $way "$TMPDIR_TEST/ways.omg" a b 2>"$TMPDIR_TEST/ways.err") && ways_rc=0 || ways_rc=$?
     assert_eq "omg ${way:-file.omg}: output, arguments and stdin" "[3, true, from stdin]" "$ways_out"
     assert_eq "omg ${way:-file.omg}: an uncaught error → exit 1" "1" "$ways_rc"
-    assert_eq "omg ${way:-file.omg}: the traceback" "line 10, in <top-level>
-line 7, in outer
-line 3, in inner
+    assert_eq "omg ${way:-file.omg}: the traceback" "line 10, column 6, in <top-level>
+line 7, column 18, in outer
+line 3, column 14, in inner
 IndexError" "$(tr -d '\r' < "$TMPDIR_TEST/ways.err" | sed -n 's/^  File .*, \(line .*\)/\1/p; s/^\(IndexError\):.*/\1/p')"
 done
 
@@ -110,10 +110,14 @@ for way in "" --vm; do
     done
     assert_eq "omg ${way:-file.omg}: the lines of the source are in it" "Traceback (most recent call last):
     emit wide([1])
+         ^^^^
     proc wide(xs) { return get(xs) + 1 }   # 1é€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀 ...
-    return xs[7] + 1  # café" "$(cat "$TMPDIR_TEST/lines.same")"
+                           ^^^
+    return xs[7] + 1  # café
+             ^" "$(cat "$TMPDIR_TEST/lines.same")"
     assert_eq "omg ${way:-file.omg}: as they are in the file now" "Traceback (most recent call last):
-    another line" "$(cat "$TMPDIR_TEST/lines.new")"
+    another line
+             ^^^" "$(cat "$TMPDIR_TEST/lines.new")"
     assert_eq "omg ${way:-file.omg}: and none of a file that is gone" "Traceback (most recent call last):" "$(cat "$TMPDIR_TEST/lines.gone")"
 done
 
@@ -509,6 +513,14 @@ if [ -n "$(omg_c_compiler)" ]; then
         "len: 3
 square(7) = 49" \
         "$(printf '%s\n' "$viac_out" | sed 1d)"
+    if [ -z "${OMG_WINDOWS:-}" ]; then
+        printf '#!/bin/sh\necho "$@" > "%s"\nexec "%s" "$@"\n' "$TMPDIR_TEST/cc-args" "$(omg_c_compiler)" > "$TMPDIR_TEST/my-cc"
+        chmod +x "$TMPDIR_TEST/my-cc"
+        CC="$TMPDIR_TEST/my-cc -DONE" CFLAGS=" -O0  -DTWO=2" "$OMG_NATIVE" --build "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-mycc" --target c >/dev/null 2>&1
+        assert_contains "CC and CFLAGS choose the compiler and its options" "-DONE -O3 -w -O0 -DTWO=2 /" "$(cat "$TMPDIR_TEST/cc-args" 2>/dev/null)"
+        assert_contains "a CC that is not there is named" "no \`no-such-cc\` on PATH" \
+            "$(CC=no-such-cc "$OMG_NATIVE" --build "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-nocc" --target c 2>&1)"
+    fi
 else
     echo "  (--target c skipped: no C compiler installed)"
 fi
@@ -580,7 +592,7 @@ not yet
 exit 3
 third
 Traceback (most recent call last):
-  File "third.omg", line 2, in <top-level>
+  File "third.omg", line 2, column 12, in <top-level>
 IndexError: List index out of bounds!
 exit 1'
 "$OMG_NATIVE" --build --many "$MANY/list" "$MANY/all" >/dev/null 2>&1

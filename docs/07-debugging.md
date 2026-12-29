@@ -53,6 +53,7 @@ it through calls, fields, lists and dicts to the lines that use it, in all
 files together. Types need not be written for that. In this program, two
 lines are reported:
 
+<!-- omg: wrong -->
 ```omg
 class Basket {
     proc init() { self.items := [] }
@@ -239,14 +240,18 @@ Every uncaught runtime error prints a Python-style traceback to stderr:
 
 ```
 Traceback (most recent call last):
-  File "/abs/path/main.omg", line 17, in <top-level>
+  File "/abs/path/main.omg", line 17, column 6, in <top-level>
     emit outer()
-  File "/abs/path/main.omg", line 13, in outer
+         ^^^^^
+  File "/abs/path/main.omg", line 13, column 25, in outer
     return "result: " + middle([])
-  File "/abs/path/main.omg", line 8, in middle
-    alloc got := inner(xs)
-  File "/abs/path/main.omg", line 4, in inner
+                        ^^^^^^
+  File "/abs/path/main.omg", line 8, column 18, in middle
+    alloc got := inner(xs, 5)
+                 ^^^^^
+  File "/abs/path/main.omg", line 4, column 14, in inner
     return xs[at] * 2
+             ^
 IndexError: index 5 out of range for length 0
 ```
 

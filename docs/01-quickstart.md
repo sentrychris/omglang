@@ -1,6 +1,7 @@
 # 01 · Quickstart
 
-You'll be running and compiling OMG programs in five minutes.
+OMG on every system, and its commands. If you have never used OMG, begin with
+[first steps](guide/01-first-steps.md) in the guide and come back when you need more.
 
 ## Installing
 
@@ -134,10 +135,10 @@ omg --build calc.omg calc
 # → 2 ** 10 = 1024
 ```
 
-The resulting `calc` is about 32 KB and depends on nothing: on Linux
+The resulting `calc` is about 60 KB and depends on nothing: on Linux
 it is a static ELF file that talks to the kernel directly, on Windows
 a `.exe` that needs only `kernel32.dll`. Copy it to another machine
-and it runs. (A program that loads [shared libraries](03-language-tour.md#built-in-functions)
+and it runs. (A program that loads [shared libraries](built-in-functions.md#libraries-written-in-c)
 with `ffi_open` needs them, and the C library, where it runs.)
 
 ## Building for the other system
@@ -155,12 +156,12 @@ Without `--target` you get a program for the system you are on.
 `--target c` generates C and hands it to `cc` (GCC or Clang from
 MinGW-w64 on Windows). It is how OMG reaches systems the machine-code
 back end does not cover, and a second opinion on it where it does.
+`CC` names another compiler and `CFLAGS` more options for it, behind the
+`-O3` it always gets: `CC=clang CFLAGS="-O1 -g" omg --build calc.omg calc --target c`.
 
 ## Standard library imports
 
-OMG ships a 20-module, zero-dependency standard library under `std/`
-(`str`, `list`, `dict`, `math`, `path`, `test`, `json`, `bytes`,
-`crypto`, `csv`, `regex`, `cli`, `heap`, `set`, `url`, `toml`, `process`). Import
+The [standard library](std/README.md) comes with OMG. Import
 any module with `import "std/<name>" as <alias>` (the `.omg` suffix is
 optional):
 
@@ -268,7 +269,8 @@ one of Intel's (macOS 10.15 or later), or make one wherever `omg` runs.
 bin/omg --build src/omg.omg omg-mac --target macos-arm64     # or macos-x64
 ```
 
-As `bin/omg` it does all that it does on Linux, and `scripts/build.sh` rebuilds it. No Xcode and no C compiler are needed. What
+As `bin/omg` it does all that it does on Linux, and `scripts/build.sh` rebuilds
+it. No Xcode and no C compiler are needed. What
 it builds is signed as Apple's linker signs a program, without a name, and
 runs on any such Mac. A Mac with an Apple processor also runs what was built
 for Intel's, through Rosetta.
@@ -316,6 +318,6 @@ Don't commit it back over the checked-in Linux one.
 
 ## Where to go next
 
-- New to OMG as a **language**? → [03-language-tour.md](03-language-tour.md)
+- New to OMG as a **language**? → [the guide](guide/README.md), or [all of it on one page](03-language-tour.md)
 - Want to know **how this all works**? → [02-architecture.md](02-architecture.md)
 - Something **broke**? → [07-debugging.md](07-debugging.md)

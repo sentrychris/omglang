@@ -170,13 +170,15 @@ a window the system reports as not responding.
 
 **Limits.** There is no text drawing: it is a surface for pictures, and a program that wants letters draws them
 itself. A program that has a window is still a console
-program: `emit` goes to the terminal it was started from.
+program: `emit` goes to the terminal it was started from. When Windows starts one with a double
+click it opens a terminal beside it, unless the program was
+[built with `--window`](08-windows.md#using-it).
 
 **Where it works.** In a program run by `omg` or built with
 `omg --build` for Linux, Windows or macOS. Built through C
 (`--target c`) or as JavaScript, the window builtins are there and raise
-a `ValueError` that says so, which a program can catch. `window_open`
-raises a `ValueError` too when there is nowhere to show a window (on
+`SystemError.Unsupported`, which a program can catch. `window_open`
+raises a `SystemError` too when there is nowhere to show a window (on
 Linux: `DISPLAY` is not set, or no X server answers there; on macOS: the program
 was started by a service or over ssh, and nobody is at the screen).
 
@@ -294,9 +296,9 @@ device the system has chosen. There is no recording and no volume
 control (scale the samples).
 
 **Where it works.** As the window: in a program run by `omg` or built
-with `omg --build` for Linux, Windows or macOS, and as a `ValueError` that
-says so when built through C or as JavaScript. `audio_open` raises a
-`ValueError` too when there is nothing to play on: on Linux when no
+with `omg --build` for Linux, Windows or macOS, and as `SystemError.Unsupported`
+when built through C or as JavaScript. `audio_open` raises a
+`SystemError` too when there is nothing to play on: on Linux when no
 sound server answers, on Windows and macOS when there is no sound device.
 
 ## How the sound gets to the loudspeakers

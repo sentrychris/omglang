@@ -96,7 +96,10 @@ State lives in `cc_*` globals; `compile_reset` clears them.
   `parse_bxor` → `parse_band` → `parse_shift` → `parse_add` →
   `parse_mul` → `parse_unary` → `parse_power` (`**`) → `parse_postfix` →
   `parse_primary`. Each returns `[node, next_index]`.
-- **AST**: lists tagged by their first element, line last. Expressions
+- **AST**: lists tagged by their first element, place last. A place is a
+  line and a column in one Int ([ADR 90](../adr/0090-a-place-is-a-line-and-a-column.md)):
+  `tok_place(i)` gives it, `line_in(place)` and `column_in(place)` take it
+  apart. It is that of the token an error would be about. Expressions
   `num fnum str fstr bool none anon_func id list list_comp dict dict_comp
   ternary coalesce range in not_in is is_not bin unary call index slice
   slice_step dot super_call`; statements `decl destr_decl assign

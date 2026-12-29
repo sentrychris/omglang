@@ -94,6 +94,7 @@ an exponent (`1e-05`, `1e+20`), and `nan`, `inf`, `-inf`.
 
 ## Statements
 
+<!-- omg: part -->
 ```omg
 alloc x := 1            # declare a name (and give it a value)
 alloc [a, b] := [1, 2]  # destructuring declaration (nested patterns and `_` wildcard ok)
@@ -199,11 +200,12 @@ Rules:
   two branches of an `if`. Put the `if` into the proc, or give the two
   different names. Inside a proc, `alloc` again just rebinds, and each
   branch can have a proc of its own.
-- A proc of the top level can be called above the place where it stands.
-  Its name can be read (`h := f`) only below that. `f := other` gives it
-  another value, like that of any variable: every call of `f` in the file
-  means what the name holds then, so `f := memo(f)` works for a proc that
-  calls itself. In a file that does this, `f` holds the proc from the start.
+- A proc of the top level can be called above the place where it stands, and
+  its name can be used as a value there: `alloc table := {add: do_add}` may
+  come before `proc do_add`. (Classes and variables are there only below
+  their declaration.) `f := other` gives the name another value, like that
+  of any variable: every call of `f` in the file means what the name holds
+  then, so `f := memo(f)` works for a proc that calls itself.
 - `:=` and compound assignment (`+=`, etc.) to a name that was never
   declared raise UndefinedIdentError when they run. For `a[i] += v` and
   `a.k += v`, the base object and index are evaluated once.
@@ -481,6 +483,12 @@ proc find(xs: [Int], wanted: Int): Int? {
 alloc total: Int := 0
 alloc double := proc(x: Int): Int { return x * 2 }
 class Dog { proc speak(times: Int): String { return "woof" + times } }
+
+type Json := None | Bool | Int | Float | String | [Json] | {Json}
+type Test := proc(Int): Bool
+proc count(xs: [Int], fits: Test): Int { return length([x for x in xs if fits(x)]) }
+alloc [width: Int, [name: String]] := [80, ["main"]]
+for key: String, value: Int in {a: 1} { emit key + value }
 ```
 
 | Type | Values |
@@ -491,6 +499,9 @@ class Dog { proc speak(times: Int): String { return "woof" + times } }
 | `[Int]`, `{Int}` | a list of Ints; a dict whose values are Ints |
 | `Int?` | an Int or `none` |
 | `Int \| Float` | one or the other |
+| `proc(Int, String): Bool` | what can be called: a proc, a class, an object with `__call__`. What it takes and gives is for `--check`. Parameters may have names, `proc(line: Int)`; without `: Bool` nothing is said of the result |
+| `(proc(): Int)?` | brackets put a type together. `proc(): Int?` gives an `Int?`; `proc(): Int \| Bool` is a SyntaxError that asks for them |
+| `Json`, `m.Json` | what stands behind `type Json :=` here, or in the file that is imported as `m` |
 | `Any` | everything, the same as no type |
 
 - **What is written holds.** A value of another kind raises a TypeError
@@ -499,6 +510,11 @@ class Dog { proc speak(times: Int): String { return "woof" + times } }
   be `none`. A parameter or variable keeps its type for as long as it is
   there, in nested procs too. A class in a type is looked up for each
   value, so a wrong name there is an error whatever the value is.
+- `type NAME := TYPE` stands at the top level of a file, before or after it is
+  used, and can be in its own type inside `[ ]`, `{ }` or `proc( )`. It is no
+  value: `emit Json` is a SyntaxError, and `emit m.Json` finds no such name in `m`. A file declares a name once,
+  as a type, a variable, a proc or a class. `type` is a word only in front of a name;
+  a variable may be called so. A type of another file is reached through an `import` at the top level.
 - Nothing is converted: an Int is no `Float`, and a Bool is no `Int`.
 - Only the outside is tested while the program runs. `[Int]` tests that
   it is a list; that its items are Ints is only looked at by `--check`.
@@ -512,9 +528,9 @@ class Dog { proc speak(times: Int): String { return "woof" + times } }
   so it knows a misspelt field, a key that nothing puts into a dict, and a proc
   that gets too few arguments through a variable. It says nothing when it does
   not know, and nothing about a proc that nothing calls.
-- The fields of a class cannot have a type, names in
-  `alloc [a, b] := ...`, `for` and `except` neither. Raw mode has no
-  types.
+- The names in `alloc [a: Int, b] := ...`, in `for` and in a comprehension can have
+  types. The fields of a class cannot yet, the name in `except` and names in
+  `[a, b] := ...` (declared elsewhere) never. Raw mode has no types.
 - `return f(x)` stays a tail call only when the result of `f` is known to
   fit the type of the result.
 
@@ -632,6 +648,7 @@ Rules and semantics:
 
 ## Modules
 
+<!-- omg: part -->
 ```omg
 import "geometry/shapes.omg" as shapes
 emit shapes.area(3)
@@ -682,31 +699,19 @@ package in such a folder itself, among its neighbours. `"packages/shapes"`
 is `packages/shapes/shapes.omg`, and `"packages/shapes/round"` is
 `packages/shapes/round.omg`. Nothing outside the project is searched.
 
-OMG ships 21 zero-dependency pure-OMG standard library modules:
+**Look into [the library on one page](../std/all.md) before you write a helper**: every proc of
+every module, with its parameters, their types and one sentence. Each module has
+[a page](../std/README.md) with examples that the tests run. In short:
 
-| Module | What it provides |
-| ------ | ---------------- |
-| `std/str` | `trim`, `trim_left`, `trim_right`, `split`, `split_lines`, `join`, `starts_with`, `ends_with`, `contains`, `count`, `replace`, `replace_all`, `to_upper`, `to_lower`, `capitalize`, `repeat`, `pad_left`, `pad_right`, `center`, `chars`, `reverse`, `index_of`, `last_index_of`, `is_space`, `is_digit`, `is_alpha`, `is_alnum`, `is_hex_digit` |
-| `std/list` | `map`, `filter`, `reduce`, `any`, `all`, `find`, `find_index`, `contains`, `index_of`, `count`, `copy`, `reverse`, `concat`, `flatten`, `chunk`, `zip`, `enumerate`, `take`, `drop`, `unique`, `range`, `sum`, `min_val`, `max_val`, stable O(N log N) `sort`/`sort_by`, `binary_search`, `group_by` |
-| `std/dict` | `keys`, `values`, `items`, `get`, `copy`, `merge`, `is_empty`, `from_items`, `filter`, `map_values`, `invert`, `pick`, `omit` |
-| `std/math` | Constants (`PI`, `TAU`, `E`, `SQRT2`, `LN2`, `LN10`), `min`, `max`, `clamp`, `sign`, `lerp`, `approx_eq`, `gcd`, `lcm`, `is_prime`, `factorial`, `deg_to_rad`, `rad_to_deg`, `hypot`, `exp`, `log2`, `log10`, `atan`, `atan2`, `asin`, `acos`, `mean`, `median`, `variance`, `stddev`, deterministic `make_rng(seed)` (xoshiro128++) |
-| `std/path` | Cross-platform POSIX/Windows `is_abs`, `normalize`, `join`, `join_all`, `dirname`, `basename`, `ext`, `stem`, `with_ext`, `split_parts` |
-| `std/files` | `walk(dir)`: every path below it, each directory before what is in it; `remove_tree(path)`: a file, a link or a directory with everything in it. Neither follows a link, and `remove_tree` cannot be led elsewhere by one that somebody puts in its way. `save(path, data)`: a file as a whole, a text or a byte list; whatever happens meanwhile, there is the new one or the old one, and once it returns the disk has it. Keeps the permissions, and replaces the file that a link leads to |
-| `std/test` | `suite(name)` returning a frozen test harness (`check`, `eq`, `ne`, `approx`, `raises`, `passed`, `failed`, `summary`, `finish`) |
-| `std/json` | RFC 8259 `parse`, `stringify`, `pretty` (full `\uXXXX` and UTF-16 surrogate pairs) |
-| `std/bytes` | `to_hex`, `from_hex`, RFC 4648 `base64_encode`/`base64_decode`, LE/BE `u16`/`u32`/`u64` pack/read/write, `equal`, `concat`, `find`, repeating-key `xor` |
-| `std/crypto` | FIPS 180-4 `sha256`/`sha256_hex`, RFC 2104 `hmac_sha256`/`hmac_sha256_hex`, IEEE `crc32`, `fnv1a_64`, `constant_time_eq` |
-| `std/csv` | RFC 4180 `parse`, `parse_with_delim`, `parse_dicts`, `parse_dicts_with_delim`, `stringify`, `stringify_with_delim` |
-| `std/regex` | Linear-time Thompson-NFA `compile`, `is_match`, `find`, `find_all`, `replace`, `replace_all`, `split` (immune to catastrophic backtracking) |
-| `std/cli` | Declarative CLI parser `make_parser(name, description)` returning `{flag, option, parse, help_text}` (`--long`, `-s`, bundled `-vf`, `--no-flag`, typed `"str"`/`"int"`/`"float"`, `--`, `-h`/`--help`) |
-| `std/heap` | Binary heap & priority queue `make_heap(cmp_fn)`, `make_min_heap()`, `make_max_heap()`, O(N log N) `heap_sort(xs)`, O(N log k) `nlargest(xs, k)` / `nsmallest(xs, k)` |
-| `std/set` | Insertion-ordered, cross-type-safe hash set `make()`, `from_list(xs)` with `add`, `remove`, `has`, `size`, `is_empty`, `clear`, `to_list`, `union`, `intersect`, `diff`, `sym_diff`, `is_subset`, `is_superset`, `is_disjoint` |
-| `std/url` | RFC 3986 URL & query codec: `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query`, `parse`, `format` (IPv6 literals, userinfo, ports, relative URLs) |
-| `std/time` | Dates and time zones. A moment is an Int, the ms of `time_ms()`; the last argument of nearly all is a zone: `""` (default) is where the computer is, `"UTC"`, `"Europe/Berlin"`, `"+05:30"`, a POSIX rule. `fields(ms, zone)` gives `{year, month, day, hour, minute, second, ms, weekday (0 is Sunday), yearday, offset, zone}`, `moment(fields, zone)` the way back, `date(y, m, d, zone)`; `format(ms, "%Y-%m-%d %H:%M", zone)`, `iso(ms, zone := "UTC")`, `parse(text, zone)` for ISO 8601, `parse_as(text, pattern, zone)`; `add(ms, {months: 1, days: -1}, zone)`, `days_between(from, to, zone)`, `start_of(ms, "week", zone)`, `week_of(ms, zone)`; `is_zone(name)`, `zone_names()`; `days_of(y, m, d)`, `date_of(days)`, `days_in(y, m)`, `is_leap(y)`; `SECOND` to `WEEK`, `MONTHS`, `DAYS`. A wrong date, text or zone raises a RuntimeError |
-| `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, arrays of tables `[[...]]`, dotted keys, inline tables, multiline & literal strings, Unicode escapes, radix integers, `inf` and `nan`). Dates and times raise ValueError |
-| `std/process` | `run(argv, options)` and `pipeline(commands, options)`: run programs, feed them `input`, and get `{code, codes, stdout, stderr, timed_out}`; options also `stdin`, `stdout`, `stderr`, `dir`, `env`, `user`, `timeout_ms`, `bytes`. Not in JavaScript |
-| `std/workers` | `map(work, items)` and `map_with(work, items, {workers, classes})`: what `[work(x) for x in items]` gives, made by copies of the program on all processors (one after the other on Windows and in JavaScript). What `work` changes stays in its copy; results are what `value_to_bytes` takes. An error is a RuntimeError `item N: ...`, for the first item that has one. `count()`: how many processors |
-| `std/ffi` | Native C FFI OOP wrappers: `Library` (`open`, `sym`, `call`, `bind` returning exact-arity 0–6 arg closures, `close`), `Buffer` (`from_bytes`, `from_cstr`, `read`, `write`, `bytes`, `cstr`, `free`), `Struct` / `StructInstance` (automatic 64-bit C ABI alignment & padding, inline arrays, `allocate`/`new`, `wrap`, `get`, `set`, `to_dict`, `free`), `Callback` (`Callback(sig, fn)` / `callback(sig, fn)` with `.ptr`, `.sig`, idempotent `.free()`), plus `sizeof`, `alignof`, `libc` |
+- `str`, `list`, `dict`, `set`, `heap`, `math`, `random`, `regex`, `bytes`
+- `files`, `path`, `cli`, `term` (colours, tables and questions), `process`, `test`
+- `errors` (the kind and the words of an error that a program holds)
+- `time` (dates and zones; a moment is an Int, the milliseconds of `time_ms()`)
+- `json`, `csv`, `toml`, `url`, `crypto`
+- `ui` (programs with windows), `workers` (the same work on all processors), `ffi` (libraries in C)
+
+These pages are made from the comments in `std/`
+([how](../../tools/doc/README.md)). A new proc needs a comment there, and no line here.
 
 ## Errors
 
@@ -733,7 +738,9 @@ OMG ships 21 zero-dependency pure-OMG standard library modules:
   program raises and that is nearly one that is (`KeyEror`).
 - Kinds: RuntimeError, SyntaxError, TypeError, ValueError, IndexError,
   KeyError, ZeroDivisionError, AssertionError, UndefinedIdentError,
-  FrozenWriteError, ModuleImportError.
+  FrozenWriteError, ModuleImportError, and what the system refuses:
+  FileError, NetError, ProcessError and SystemError, most of them
+  [with a part](#errors-of-the-system).
 - An error can end with a guess: `UndefinedIdentError: totel (did you mean
   'total'?)`. So never compare the text behind the kind, also because it differs
   between back ends; name kinds in `except`.
@@ -743,6 +750,54 @@ OMG ships 21 zero-dependency pure-OMG standard library modules:
   `exit_with_error(msg)` prints `msg` to stderr and exits 1 (cannot be
   caught).
 - `break`, `continue` and `return` inside `try` work.
+
+### Errors of the system
+
+What the system refuses has one of four groups for its kind, and behind a
+dot what a program would act on, the same words on every system and back
+end:
+
+| Group | Of |
+| ----- | -- |
+| `FileError` | paths, files, folders, disks; `read_file`; `emit` and `print` when the output takes no more |
+| `NetError` | connections, UDP, names of hosts; pipes and terminals behind `tcp_read` and `tcp_write` |
+| `ProcessError` | starting programs, waiting for them, signals |
+| `SystemError` | the clock, terminals, shared memory, windows, sound, foreign libraries |
+
+| Part | Means |
+| ---- | ----- |
+| `NotFound` | nothing has that name: a file, a program, a process, a host. Also a name below a file, `"notes.txt/one"` |
+| `Exists` | something has that name already |
+| `Denied` | this user or this program may not |
+| `WrongKind` | something else is there: a folder and not a file or the other way round, no program, no terminal, a link that may not be followed |
+| `NotEmpty` | a folder with something in it |
+| `Full` | the disk is full, or the share of this user |
+| `Busy` | somebody uses it: a file, an address with a port |
+| `OtherDisk` | a file cannot be renamed to another disk |
+| `Limit` | too many open files or programs, no memory |
+| `Refused` | nobody listens there |
+| `Closed` | the other end is gone |
+| `Unreachable` | no way leads there |
+| `Timeout` | it took longer than allowed |
+| `Damaged` | the disk or the device cannot be read |
+| `Unsupported` | this system, or this back end, does not have it |
+
+```omg
+proc settings(path) {
+    try { return read_file(path) } except _: FileError.NotFound { return "" }
+}
+```
+
+- Where nothing more is known the kind is the group alone, so catch the
+  group last: `except e: FileError.Full { ... } except e: FileError { ... }`.
+- **A wrong argument is no error of the system**: a handle that is closed
+  or was opened for the other direction, a mode or an option that there is
+  not, a negative size are a ValueError.
+- An `import` whose file is missing stays a ModuleImportError.
+- Up to 0.2.0 all of this was a ValueError, and ModuleImportError from
+  `read_file`. A program for both writes `except e: ValueError | FileError`.
+- `std/errors` takes an error apart: `kind(e)`, `group(e)`, `text(e)` (what
+  to show to people), `is_kind(e, "FileError")`.
 
 ## Globals every program has
 
@@ -802,7 +857,7 @@ name of one of its procs.
 | `list_repeat(v, n)` | new list of `n` copies of `v` |
 | `bytes_repeat(v, n)` | new byte list of `n` copies of `v` (0..255) |
 | `bytes_shared(n)` | byte list of `n` zeros in memory that this program and the copies that `fork()` makes of it afterwards have together: what one writes there, the others see. Its length cannot change (`append`, `list_pop` and `list_truncate` are a ValueError); slices, `+` and `b[:]` give ordinary byte lists. Where there is no `fork` (JavaScript, and through C on Windows) it is a byte list like others, with that one rule. **There is no lock, and nothing says in which order others see what was written.** So tell them, over a `tcp_pair()` or a pipe: what was written before the message is there once it has been read |
-| `shared_make(n)`, `shared_open(number)`, `shared_remove(number)` | the same between programs that were started apart. `shared_make` gives `[number, bytes]`; another program of the same user gets the bytes with the number, and the X server knows it too (MIT-SHM). `shared_remove` when all have opened it: nobody else can then, and the memory goes with the last one who has it. **What is never removed stays when all have ended.** The bytes are let go of when nothing refers to them any more (on the VM perhaps a few calls later). They are segments of System V; macOS takes 4 MB at once at most. Not on Windows (ValueError), not in JavaScript (RuntimeError) |
+| `shared_make(n)`, `shared_open(number)`, `shared_remove(number)` | the same between programs that were started apart. `shared_make` gives `[number, bytes]`; another program of the same user gets the bytes with the number, and the X server knows it too (MIT-SHM). `shared_remove` when all have opened it: nobody else can then, and the memory goes with the last one who has it. **What is never removed stays when all have ended.** The bytes are let go of when nothing refers to them any more (on the VM perhaps a few calls later). They are segments of System V; macOS takes 4 MB at once at most. Not on Windows and not in JavaScript (`Unsupported`) |
 | `to_bytes(x)` | new byte list from a list of 0..255, a string's UTF-8, or a byte list. `to_bytes([])` is an empty one |
 | `value_to_bytes(v)`, `value_to_bytes(v, classes)` | any value as a byte list, the same on all back ends: for a socket, a file, another program. Lists and dicts are copied. A proc, or an object of a class that is not in the list `classes`, is a TypeError; more than 1,000 lists and dicts in each other, or a cycle, a ValueError |
 | `bytes_to_value(b)`, `bytes_to_value(b, classes)` | the value again; `classes` as it was given before, in the same order. Anything else than such bytes is a ValueError, never harm |
@@ -823,7 +878,11 @@ list; `[] + b` turns one into a plain list.
 
 A path is absolute, or counts from the folder the program is in (`"."`).
 An empty one names nothing, and neither does one with a zero byte in it:
-there is no file, and what needs one raises.
+there is no file, and what needs one raises FileError.NotFound.
+
+What goes wrong is a FileError, and most often [a part of it](#errors-of-the-system):
+`NotFound` when there is nothing at the path, `Denied` when this user may
+not. The table names those that are not so plain.
 
 In place of a path every call in this table also takes `[folder, name]`:
 the thing called `name` in a folder that `open_dir` has opened. See
@@ -831,13 +890,13 @@ the thing called `name` in a folder that `open_dir` has opened. See
 
 | Call | Result |
 | ---- | ------ |
-| `read_file(path)` | whole text file as a string. A missing file raises ModuleImportError |
-| `file_open(path, mode)`, `file_open(path, mode, permissions)` | handle; modes `r rb w wb a ab`, `rb+` and `wb+` to read and write, and `x xb xb+` for a file that must not be there yet (a link counts as something, wherever it leads): of several programs that try, one gets it. `permissions` (`0o600`) are those of a file that this makes, less `umask`; left out: `0o666`. Windows does not keep them. Failure raises ValueError. The paths `/dev/stdin`, `/dev/stdout` and `/dev/stderr` give another handle for the program's own stream, on every system; closing it leaves the stream open. `/dev/fd/N` does the same for a descriptor N that the program was started with |
-| `file_read(h)` / `file_read(h, max)` | rest of the file, or at most `max` bytes: a string, or a byte list in binary mode |
-| `file_write(h, data)` | a string, or in binary mode a byte list or list of bytes |
+| `read_file(path)` | whole text file as a string |
+| `file_open(path, mode)`, `file_open(path, mode, permissions)` | handle; modes `r rb w wb a ab`, `rb+` and `wb+` to read and write, and `x xb xb+` for a file that must not be there yet (a link counts as something, wherever it leads): of several programs that try, one gets it. `permissions` (`0o600`) are those of a file that this makes, less `umask`; left out: `0o666`. Windows does not keep them. A mode that there is not: ValueError. The paths `/dev/stdin`, `/dev/stdout` and `/dev/stderr` give another handle for the program's own stream, on every system; closing it leaves the stream open. `/dev/fd/N` does the same for a descriptor N that the program was started with |
+| `file_read(h)` / `file_read(h, max)` | rest of the file, or at most `max` bytes: a string, or a byte list in binary mode. Open only to write: ValueError |
+| `file_write(h, data)` | a string, or in binary mode a byte list or list of bytes. Open only to read: ValueError |
 | `file_seek(h, pos)`, `file_tell(h)`, `file_close(h)` | |
 | `file_exists(p)`, `is_dir(p)` | Bool |
-| `file_size(p)`, `file_mtime(p)` | bytes; ms since 1970. Missing path raises ValueError |
+| `file_size(p)`, `file_mtime(p)` | bytes; ms since 1970 |
 | `file_set_mtime(p, ms)` | set the time of the last write, also of a directory; follows a link |
 | `file_set_times(p, read, written)`, `file_set_times(p, read, written, follow)` | the same with the time of the last read before it; `none` leaves one of them. With `false` as `follow` those of a link itself. Ms since 1970, to the ms |
 | `file_truncate(h, size)` | cut a file to that length, or make it that long with zeros. Where the handle stands stays the same. Not open for writing: ValueError |
@@ -846,23 +905,23 @@ the thing called `name` in a folder that `open_dir` has opened. See
 | `read_dir(p)` | sorted entry names, no `.` or `..` |
 | `file_info(p)`, `file_info(p, follow)` | `{kind, size, mtime, mode, uid, gid, links, dev, inode, blocks, atime, ctime, special, rdev, block_size}`, or `none` when there is nothing. `kind` is `"file"`, `"dir"`, `"link"` or `"other"`, and `special` tells more of the last: `"char"`, `"block"`, `"pipe"`, `"socket"`, else `""`. `mode` the permission bits; `links` how many names it has; `dev` and `inode` are the same for two names of one file; `blocks` the room it takes, in 512 bytes; `mtime`, `atime` and `ctime` the last write, read and change of any sort, in ms since 1970; `rdev` the number of a device; `block_size` how many bytes are best read or written at once. A link is a link unless `follow` is `true`. For a program that goes through directories: `is_dir` is also true for a link to one |
 | `make_dir(p)` | like `mkdir -p` |
-| `open_dir(p)` | handle for `[folder, name]`; close it with `file_close`. Nothing there, or no directory: ValueError |
-| `remove_dir(p)` | delete an empty directory; returns `none`. Otherwise ValueError. `files.remove_tree` of `std/files` deletes one with everything in it |
-| `file_remove(p)` | delete a file or a link (not a directory); returns `none`. Missing/invalid path or failure raises ValueError |
-| `file_rename(old, new)` | rename or move a file or directory (overwriting an existing destination file); returns `none`. Failure raises ValueError |
-| `make_link(target, p)` | a symbolic link at `p`. `target` is kept as it is written: a relative one counts from the directory of `p`, and it need not exist. Something at `p` already: ValueError |
-| `link_target(p)` | what a link leads to, as it was written. No link there: ValueError |
-| `make_hard_link(old, new)` | one more name for a file, on the same disk; `links` in `file_info` counts them. Not for a directory, and nothing may be at `new`: ValueError. For a link it is one more name of the link (not on Windows) |
+| `open_dir(p)` | handle for `[folder, name]`; close it with `file_close`. No directory: FileError.WrongKind |
+| `remove_dir(p)` | delete an empty directory; returns `none`. One with something in it: FileError.NotEmpty. `files.remove_tree` of `std/files` deletes one with everything in it |
+| `file_remove(p)` | delete a file or a link; returns `none`. A directory: FileError.WrongKind |
+| `file_rename(old, new)` | rename or move a file or directory (overwriting an existing destination file); returns `none`. To another disk: FileError.OtherDisk |
+| `make_link(target, p)` | a symbolic link at `p`. `target` is kept as it is written: a relative one counts from the directory of `p`, and it need not exist. Something at `p` already: FileError.Exists |
+| `link_target(p)` | what a link leads to, as it was written. Something else there: FileError.WrongKind |
+| `make_hard_link(old, new)` | one more name for a file, on the same disk; `links` in `file_info` counts them. Not for a directory (FileError.Denied), and nothing may be at `new` (FileError.Exists). For a link it is one more name of the link (not on Windows) |
 | `make_fifo(p, permissions)` | a pipe with a name: opening it waits for somebody at the other end. Not on Windows or in JS, and on macOS not with `[folder, name]` |
-| `disk_space(p)` | `{total, used, free, files, files_free, block_size}` for the disk that a path is on, in bytes; `free` is what this user can still write. `files` is how many files the disk can hold and `files_free` how many more it takes, both 0 where there is no such limit (Windows, some file systems). No such path: ValueError. In JS only with Node 18.15 or later |
+| `disk_space(p)` | `{total, used, free, files, files_free, block_size}` for the disk that a path is on, in bytes; `free` is what this user can still write. `files` is how many files the disk can hold and `files_free` how many more it takes, both 0 where there is no such limit (Windows, some file systems). In JS only with Node 18.15 or later |
 | `umask()`, `umask(mask)` | the permissions that a new file does not get, as an Int; with an argument it sets them and returns the ones before. Always 0 on Windows |
-| `file_set_owner(p, uid, gid)` | whom a file belongs to; `-1` leaves one of them; a link itself, not what it leads to. Returns `none`. Not allowed, not there, or on Windows: ValueError |
+| `file_set_owner(p, uid, gid)` | whom a file belongs to; `-1` leaves one of them; a link itself, not what it leads to. Returns `none`. On Windows: FileError.Unsupported |
 | `chmod(p, mode)` | permission bits as an Int (`0o755`, or `493`); Windows only checks the file exists |
 
 There is no `write_file`: open, write, close. What `file_write` returned
 from is in the file, for every program that looks, before `file_close`
-and also when that never comes. A full disk is a
-ValueError from `file_write` or `file_close` (folders of other computers
+and also when that never comes. A full disk is
+FileError.Full from `file_write` or `file_close` (folders of other computers
 and devices take a file or refuse
 it at the end: whoever moves a file must not delete the old one when
 `file_close` raises; the handle is closed all the same), and from `emit` and `print`; a program that catches nothing ends
@@ -877,6 +936,7 @@ directories that others can write to, somebody can put a link where a
 directory was, and `file_remove("a/b/c")` then removes `c` somewhere else.
 `[folder, name]` leads nowhere else:
 
+<!-- omg: part -->
 ```omg
 alloc home := open_dir("/home/ada")
 for name in read_dir([home, "."]) {
@@ -892,7 +952,7 @@ file_close(home)
   and one with a `/` (or `\` on Windows) are a ValueError.
 - A link of that name is not followed. `is_dir` is false for it,
   `file_exists` true, `file_size`, `file_mtime` and `file_set_mtime` mean
-  the link, and what would have to follow it raises: `file_open`,
+  the link, and what would have to follow it raises FileError.WrongKind: `file_open`,
   `open_dir`, `read_dir`, `read_file`, `chmod`. Only
   `file_info([folder, name], true)` looks at what it leads to.
 - To go deeper, open the next one: `open_dir([folder, name])`. A program
@@ -911,26 +971,26 @@ file_close(home)
 | `stdin_set_raw(on)`, `stdin_read_key()` | terminal raw mode; a key as a string or `false` (does not wait) |
 | `time_zone()` | where the computer is, as the variable TZ would say it: `":/etc/localtime"` on Unix, a rule on Windows, a name in JavaScript. `std/time` uses it |
 | `time_ms()`, `sleep_ms(n)` | the time of day in ms since 1970, which jumps when somebody sets the clock |
-| `time_set(ms)` | sets the machine's clock, in ms from 1970 to the end of 9999; who may not gets a ValueError |
+| `time_set(ms)` | sets the machine's clock, in ms from 1970 to the end of 9999; who may not: SystemError.Denied |
 | `clock_ms()` | ms on a clock that nobody sets and that never goes back, from a moment that means nothing: for how long something takes, and until when to wait |
 | `time_us()`, `clock_us()` | the same two clocks in microseconds. In JavaScript `time_us` moves in steps of a millisecond |
-| `clock_adjust(changes)` | how the system steers its clock (Linux, adjtimex): for a program that keeps the time. `changes` is a dict with any of `offset`, `freq`, `maxerror`, `esterror`, `status`, `constant`, `tai`, `tick`, and `jump` (move the clock by so much at once); `{}` only asks, and everybody may. Returns `{state, offset, freq, maxerror, esterror, status, constant, tai, tick, time, raw}`, where `time` is the time of day and `raw` a clock that nobody steers, read right after it. Times are in microseconds, `freq` in ppm times 65536. ValueError for another name, for who may not change it, and on other systems |
-| `subprocess([cmd, args...])` | runs a program, returns its exit code; cannot start: ValueError |
-| `process_start(argv, options)` | starts a program and goes on. Options (a dict, all optional): `stdin`, `stdout`, `stderr` (`"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, for `stderr` also `"stdout"`; left out: shared), `dir`, `env` (changes to the environment, `none` removes a name), `group` (`true`: a process group of its own, which Ctrl-C does not reach; a number: that group), `foreground` (`true`: a group of its own that has the terminal), `session` (`true`: a session of its own without a terminal; not on Windows), `ignore` (names of signals it is not to hear), `fds` (`{"3": handle}`: more descriptors for it, 3 to 1023, `none` closes one; not on Windows), `user` (`{uid, gid, groups}`: runs as that user, in no other groups, and the files of its streams are opened with its rights; only root may, else ValueError; not on Windows), `pty` (`true` or `[rows, columns]`: a terminal of its own, a session of its own and `TERM=xterm-256color` unless `env` names it; not together with a stream; Windows 10 1809 or later). Returns `{process, pid, stdin, stdout, stderr}`, the last three a pipe's handle or `none`, and with `pty` also `pty` for the `pty_` calls |
-| `process_exec(argv, options)` | this program becomes another one, in the same process: same pid, and whoever waits for it gets the exit code of the other. Options as for `process_start`, but no `"pipe"` and no `pty`. What was emitted is written first; open files are closed, but for those in `fds`. Returns only by a ValueError, and then nothing has changed, except for `user`, `group` and `session`. On Windows this program stays, waits for the other, and ends with its exit code. Not in JS |
+| `clock_adjust(changes)` | how the system steers its clock (Linux, adjtimex): for a program that keeps the time. `changes` is a dict with any of `offset`, `freq`, `maxerror`, `esterror`, `status`, `constant`, `tai`, `tick`, and `jump` (move the clock by so much at once); `{}` only asks, and everybody may. Returns `{state, offset, freq, maxerror, esterror, status, constant, tai, tick, time, raw}`, where `time` is the time of day and `raw` a clock that nobody steers, read right after it. Times are in microseconds, `freq` in ppm times 65536. Another name: ValueError; who may not change it: SystemError.Denied; other systems: SystemError.Unsupported |
+| `subprocess([cmd, args...])` | runs a program, returns its exit code; cannot start: ProcessError |
+| `process_start(argv, options)` | starts a program and goes on. Options (a dict, all optional): `stdin`, `stdout`, `stderr` (`"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, for `stderr` also `"stdout"`; left out: shared), `dir`, `env` (changes to the environment, `none` removes a name), `group` (`true`: a process group of its own, which Ctrl-C does not reach; a number: that group), `foreground` (`true`: a group of its own that has the terminal), `session` (`true`: a session of its own without a terminal; not on Windows), `ignore` (names of signals it is not to hear), `fds` (`{"3": handle}`: more descriptors for it, 3 to 1023, `none` closes one; not on Windows), `user` (`{uid, gid, groups}`: runs as that user, in no other groups, and the files of its streams are opened with its rights; only root may, else ProcessError.Denied; not on Windows), `pty` (`true` or `[rows, columns]`: a terminal of its own, a session of its own and `TERM=xterm-256color` unless `env` names it; not together with a stream; Windows 10 1809 or later). Returns `{process, pid, stdin, stdout, stderr}`, the last three a pipe's handle or `none`, and with `pty` also `pty` for the `pty_` calls. Cannot start: ProcessError; a FileError for `dir` and the files of streams; an option that means nothing: ValueError |
+| `process_exec(argv, options)` | this program becomes another one, in the same process: same pid, and whoever waits for it gets the exit code of the other. Options as for `process_start`, but no `"pipe"` and no `pty`. What was emitted is written first; open files are closed, but for those in `fds`. Returns only by an error, the same as of `process_start`, and then nothing has changed, except for `user`, `group` and `session`. On Windows this program stays, waits for the other, and ends with its exit code. Not in JS |
 | `process_nice(pid)`, `process_nice(pid, nice)` | how much a process gives way to others, -20 to 19; 0 is this one and `-g` a process group. The second changes it (only root may lower it) and returns what it was. Not on Windows |
 | `process_limit(name)`, `process_limit(name, now, most)` | how much this program and those it starts may have: `[now, most]`, `none` for no limit. The second changes it and returns what it was; only root may raise `most`. Names: `cpu_time` (seconds), `file_size`, `data`, `stack`, `core`, `memory`, `locked_memory`, `resident` (bytes), `open_files`, `processes`; on Linux also `locks`, `signals`, `messages`, `nice`, `realtime`, `realtime_time`. Not on Windows or in JS |
-| `process_confine()` | for good and for all threads, this program can only use what it has open: read, write, seek, sync, cut and close files; read, write and poll pipes and sockets that are connected; memory, clocks, `sleep_ms`, `random_bytes`, `process_wait` for what it started before, and ending. All else is a ValueError: opening or listing files, connecting, listening and accepting, UDP, `dns_lookup`, starting programs, `fork`, signals to others, `shared_make`, a second `process_confine`. `read_file` raises what it does for any file that it cannot read, `file_exists` and `is_dir` are false. No memory can be run as code any more (`ffi_open` of a library that is not loaded, `ffi_callback`), nobody but root looks into the program, and it leaves no core file. **Before it: open what you need, and read the time zone, fonts and certificates.** A ValueError when the system cannot do it, and then nothing was given up. Linux and OMG OS (seccomp). macOS has a set of rules of its own ("pure-computation"), which says nothing about memory that can be run, and leaves a few more things: accepting at a socket that listens already, `tcp_pair`, `open_dir` (but nothing in the folder can be listed or opened), `disk_space`, `process_limit`. Not on Windows (ValueError), not in JavaScript (RuntimeError) |
+| `process_confine()` | for good and for all threads, this program can only use what it has open: read, write, seek, sync, cut and close files; read, write and poll pipes and sockets that are connected; memory, clocks, `sleep_ms`, `random_bytes`, `process_wait` for what it started before, and ending. All else is an error, `Denied` of its group: opening or listing files, connecting, listening and accepting, UDP, `dns_lookup`, starting programs, `fork`, signals to others, `shared_make`, a second `process_confine`. `read_file` raises what it does for any file that it cannot read, `file_exists` and `is_dir` are false. No memory can be run as code any more (`ffi_open` of a library that is not loaded, `ffi_callback`), nobody but root looks into the program, and it leaves no core file. **Before it: open what you need, and read the time zone, fonts and certificates.** ProcessError.Unsupported when the system cannot do it, and then nothing was given up. Linux and OMG OS (seccomp). macOS has a set of rules of its own ("pure-computation"), which says nothing about memory that can be run, and leaves a few more things: accepting at a socket that listens already, `tcp_pair`, `open_dir` (but nothing in the folder can be listed or opened), `disk_space`, `process_limit`. Not on Windows and not in JavaScript (`Unsupported`) |
 | `process_wait(p, ms)` | the exit code once the program has ended (128 + signal when one ended it), or `none` when the time is up; negative waits for ever. The code is given once |
 | `process_stop(p, force)` | ask it to end (SIGTERM), or with `true` end it (SIGKILL); wait for it afterwards |
-| `process_kill(pid, force)` | the same for any process, by its number, or for the process group g with `-g` (not on Windows). `true`, or `false` when there is no such process; one that this user may not end: ValueError |
+| `process_kill(pid, force)` | the same for any process, by its number, or for the process group g with `-g` (not on Windows). `true`, or `false` when there is no such process; one that this user may not end: ProcessError.Denied |
 | `process_event(p, ms)`, `process_signal(pid, name)`, `signal_action(name[, how])`, `signals_seen()`, `terminal_group([group])` | [signals and job control](#signals-and-job-control) |
-| `user_ids()` | `{uid, gid, groups}` this program runs as (the effective ones); ValueError on Windows |
-| `fork()` | Unix fork: 0 in the copy, its number in the program. On Windows the program starts itself anew and takes over the memory, which takes as long as starting a program; ValueError there after `ffi_open` or `ffi_alloc`, and through C |
+| `user_ids()` | `{uid, gid, groups}` this program runs as (the effective ones); SystemError.Unsupported on Windows |
+| `fork()` | Unix fork: 0 in the copy, its number in the program. On Windows the program starts itself anew and takes over the memory, which takes as long as starting a program; ProcessError.Unsupported there after `ffi_open` or `ffi_alloc`, and through C. One process too many: ProcessError.Limit |
 | `pty_spawn(argv)`, `pty_read(h)`, `pty_write(h, s)`, `pty_resize(h, rows, cols)`, `pty_close(h)` | pseudo-terminals (not in JS; on Windows from 10 1809 on, and what is read is the screen in Windows' words, not the bytes the program wrote). `pty_read` gives `""` when there is nothing new and `false` at the end; `pty_write` how much was taken, 0 when the program takes no more for now. `pty_resize` also takes every terminal that `terminal_size` does. `tcp_poll`, `tcp_read` (`[]` at the end), `tcp_write` and `tcp_close` take the handle too. With a directory, an environment or a size: `process_start` with `pty`. On macOS a program does not end before what it wrote there has been read, or the terminal is closed: read to the end, then `process_wait` |
 | `terminal_size(t)` | `[rows, columns]` of a terminal: the one behind stdin (0), stdout (1) or stderr (2), one from `pty`, or a path such as `"/dev/tty"`; `none` when it is no terminal |
 | `terminal_settings(t)` | its settings as the system has them (`man termios`), `{input, output, control, local, chars}`: four Ints with a bit for each setting, and the keys with a meaning as a byte list; `none` when it is no terminal. The bits differ between Linux and macOS |
-| `terminal_settings(t, changes)` | change any of them, once what was written before is out. They stay when the program ends (what `stdin_set_raw` changed does not). ValueError without a terminal; none of it on Windows or in JavaScript |
+| `terminal_settings(t, changes)` | change any of them, once what was written before is out. They stay when the program ends (what `stdin_set_raw` changed does not). SystemError.WrongKind without a terminal; none of it on Windows or in JavaScript |
 | `exit(code)`, `exit_with_error(msg)`, `getpid()` | |
 | `env_get(name)` | value of environment variable `name` as a string, or `none` if unset (or invalid name) |
 | `executable_path()` | path of the running native executable, `false` where there is none |
@@ -947,7 +1007,7 @@ its number as a text.
 | Call | Result |
 | ---- | ------ |
 | `process_event(p, ms)` | what happened to a program that `process_start` began, or `none` when the time is up (as in `process_wait`): `{what, code, signal}`. `what` is `"ended"` (`code` is its exit code), `"killed"` (`signal`, and `code` is 128 + its number), `"stopped"` (`signal`) or `"continued"`. Of a stop and a going on that follow each other before anybody asks, only the last is told. After the first two the process is gone, as after `process_wait` |
-| `process_signal(pid, name)` | send any signal to a process, or to the group g with `-g`; `"0"` only looks. `true`, or `false` when there is no such process; not permitted, and the pids 0 and -1: ValueError |
+| `process_signal(pid, name)` | send any signal to a process, or to the group g with `-g`; `"0"` only looks. `true`, or `false` when there is no such process; not permitted: ProcessError.Denied; the pids 0 and -1: ValueError |
 | `signal_action(name)` | what happens in this program when that signal comes: `"default"`, `"ignore"` or `"count"` |
 | `signal_action(name, how)` | change that; returns what it was. KILL, STOP and those of a fault (SEGV, BUS, ILL, FPE, TRAP) cannot be changed: ValueError |
 | `signals_seen()` | the names of the counted signals that came since the last call, each once, in the order of their numbers |
@@ -973,7 +1033,7 @@ its number as a text.
 ### Network, window, sound
 
 `tcp_listen(host, port)`, `tcp_accept(l)`, `tcp_connect(host, port[, ms])`
-(with `ms`, ValueError when nobody answered in that time; looking up a
+(with `ms`, NetError.Timeout when nobody answered in that time; looking up a
 name is not counted, and a negative number is no limit),
 `tcp_read(h, max)` (byte list, empty at end), `tcp_write(h, data
 [, offset])` (bytes sent), `tcp_finish(h)` (nothing more will be written:
@@ -991,7 +1051,7 @@ IPv6 peer is written `"[2001:db8:0:0:0:0:0:7]:80"`, never shortened.
 The host `"unix:<path>"` is a socket that is a file on this machine (1
 to 107 bytes of path; the port is ignored; `tcp_peer` gives `"unix"`,
 and `tcp_peer_user(h)` says who is there: `{pid, uid, gid}`, or `none`
-for a connection over a network; ValueError on Windows).
+for a connection over a network; NetError.Unsupported on Windows).
 Only the same user can connect until the server calls `chmod`.
 Single packets (UDP): `udp_open(host, port)`, `udp_send(h, data, host,
 port)` (the number of bytes) and `udp_recv(h, ms)` → `[bytes, host,
@@ -1008,9 +1068,9 @@ system's number of the error, the kind and code of the ICMP message, its
 MTU, who said it (`""`: this machine), where the packet was going and how
 it began. `udp_open("icmp:0.0.0.0", 0)` or `"icmp:::"` sends and takes the
 messages of ping, with the port 0. The last four are for Linux and OMG OS:
-a ValueError elsewhere.
+NetError.Unsupported elsewhere.
 `dns_lookup(name)` gives the addresses of a name as strings, IPv4 first,
-and raises a ValueError when it has none.
+and raises NetError.NotFound when it has none.
 `tcp_read`, `tcp_write` and `tcp_poll` also take the pipes and the `pty`
 of `process_start` and the handles of open files; `tcp_nonblocking` and
 `tcp_close` take the pipes and the `pty`, which starts out not waiting.
@@ -1027,7 +1087,7 @@ handle, also so that the desktop sees that the program still listens.
 `clipboard_set(win, text)`; `audio_open(rate, channels)`,
 `audio_write(a, samples, from)`, `audio_played`, `audio_pause`,
 `audio_close`. Linux (X11, PulseAudio protocol) and Windows, on the VM
-or built to machine code; programs built through C raise ValueError. Details: [`docs/10-video.md`](../10-video.md).
+or built to machine code; programs built through C raise SystemError.Unsupported. Details: [`docs/10-video.md`](../10-video.md).
 
 ### Native C FFI
 
@@ -1036,8 +1096,8 @@ typed memory access, and re-entrant C callbacks:
 
 | Call | Result |
 | ---- | ------ |
-| `ffi_open(path)` | load a shared library (`.dll` via `LoadLibraryW` on Windows; `.so`/`.dylib` via `dlopen` on Linux and macOS) and return an Int handle; failure raises ValueError |
-| `ffi_sym(lib, name)` | resolve an exported C symbol address (`GetProcAddress` / `dlsym`) as an Int pointer; missing symbol raises ValueError |
+| `ffi_open(path)` | load a shared library (`.dll` via `LoadLibraryW` on Windows; `.so`/`.dylib` via `dlopen` on Linux and macOS) and return an Int handle; failure raises SystemError |
+| `ffi_sym(lib, name)` | resolve an exported C symbol address (`GetProcAddress` / `dlsym`) as an Int pointer; missing symbol raises SystemError.NotFound |
 | `ffi_call(fn_ptr, sig, args)` | call a C function with up to 6 typed arguments (`args` is a list). `sig` is `"<ret>:<t0>,<t1>,..."` (empty after `:` for 0 args) using type codes `void`, `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, `ptr` (also accepts `none` as `NULL` and a byte list as zero-copy `uint8_t*`), and `str` |
 | `ffi_close(lib)` | unload a shared library (`FreeLibrary` / `dlclose`); returns `none` |
 | `ffi_alloc(size)` | allocate `size` bytes of zero-initialized native heap memory; returns an Int pointer |
@@ -1062,12 +1122,12 @@ Platform notes:
   started by the system's dynamic linker, so it needs a C library
   (glibc or musl) where it runs; every other program stays static and
   needs nothing. The VM (`omg --vm`, the REPL) and a system without a C
-  library raise a catchable `ValueError` in `ffi_open` and `ffi_sym`;
+  library raise SystemError.Unsupported in `ffi_open` and `ffi_sym`;
   the other eight builtins work there too.
 - **macOS on ARM (`omg foo.omg`, `--build` and `--vm`)**: full C FFI. The C
   library is `/usr/lib/libSystem.B.dylib`.
-- **JavaScript (`--emit-js` / browser)**: all 10 `ffi_*` builtins raise a
-  catchable `ValueError`.
+- **JavaScript (`--emit-js` / browser)**: all 10 `ffi_*` builtins raise
+  SystemError.Unsupported.
 - Higher-level OOP wrappers (`Library`, `Buffer`, ABI-aligned `Struct`,
   and `Callback`) live in `std/ffi`.
 

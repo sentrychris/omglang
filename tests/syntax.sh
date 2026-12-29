@@ -141,6 +141,7 @@ bad_program "a group where a name belongs" 'try { emit 1 } except FileError.NotF
 bad_program "raise with a dot at the end" 'raise("FileError.", "x")\n'  "The kind of an error is a name such as 'ValueError'"
 bad_program "raise with two dots"        'raise("A..B", "x")\n'         "The kind of an error is a name such as 'ValueError'"
 bad_program "raise with a number for a part" 'raise("A.1", "x")\n'      "The kind of an error is a name such as 'ValueError'"
+bad_program "raise with a word of the language for a part" 'raise("Door.in", "x")\n' "The kind of an error is a name such as 'ValueError'"
 bad_program "raise with an empty kind"   'raise("", "x")\n'             "The kind of an error is a name such as 'ValueError'"
 bad_program "lone finally"               'finally { emit 1 }\n'           "Unexpected token"
 # defer
@@ -195,6 +196,24 @@ bad_program "a type from elsewhere"      'proc f(x: string) { return x }\n'     
 bad_program "another one, for bytes"     'proc f(x: bytes) { return x }\n'      "It is called 'Bytes'"
 bad_program "a field with a type"        'class A { alloc n: Int := 1 }\n'      "The fields of a class cannot have types"
 bad_program "a list type left open"      'alloc x: [Int := []\n'                "Expected"
+bad_program "a type with the name of a kind" 'type Int := String\n'               "'Int' is a kind of value already"
+bad_program "a type and a class"         'class A {}\ntype A := Int\n'           "'A' is already declared at the top level on line 3"
+bad_program "two types of one name"      'type A := Int\ntype A := String\n'     "'A' is already declared at the top level on line 3"
+bad_program "a type in a proc"           'proc f() {\n  type A := Int\n}\n'      "A type is declared at the top level of a file on line 3"
+bad_program "a type for a value"         'type A := Int\nemit A\n'               "'A' is a type, not a value on line 3"
+bad_program "a type that is called"      'type A := Int\nemit A("5")\n'          "'A' is a type, not a value on line 3"
+bad_program "a type that is stored into" 'type A := Int\nA := 5\n'               "'A' is a type, not a value on line 3"
+bad_program "a type made of itself"      'type A := B | Int\ntype B := A?\n'     "the type 'A' is made of itself"
+bad_program "a type of the wrong name in another" 'type A := [int]\n'            "There is no type 'int'. It is called 'Int'"
+bad_program "a type on the next line"    'type A :=\n  Int\n'                    "Expected a type on line 2"
+bad_program "two results of a proc type" 'alloc f: proc(): Int | String := 5\n'  "Brackets have to say what '|' belongs to"
+bad_program "a proc type without a result" 'alloc f: proc(Int): := 5\n'          "Expected a type"
+bad_program "a proc type left open"      'alloc f: proc(Int := 5\n'              "Expected ')'"
+bad_program "a type for _"               'alloc [_: Int, a] := [1, 2]\n'         "'_' keeps nothing here, so it has no type"
+bad_program "types where nothing is declared" 'alloc a := 1\n[a: Int] := [2]\n' "'a' has its type where it is declared"
+bad_program "two types in one pattern"   'alloc [a: Int, a: Int] := [1, 2]\n'    "'a' has a type already"
+bad_program "two loops, two types"       'proc f() {\n  for x: Int in [] {}\n  for x: String in [] {}\n}\n' "'x' cannot be String, it is Int on line 3"
+bad_program "a class behind a variable"  'class D {}\ntype P := D | Int\nproc f(D, x: P) { return x }\n' "'D' is a variable here"
 bad_program "is missing rhs"             'emit 1 is\n'                          "Unexpected token"
 bad_program "is not missing rhs"         'emit 1 is not\n'                      "Unexpected token"
 # Expressions over several lines: what is missing is missing in its line.
@@ -337,6 +356,20 @@ shown "a type in a list has a wrong name" 'proc f(a: {[string]}) { return a }\n'
 "SyntaxError: There is no type 'string'. It is called 'String' on line 1 in FILE
   1:13 | proc f(a: {[string]}) { return a }
        |             ^^^^^^"
+shown "what a proc gives, with an arrow" 'proc f(g: proc(Int) -> Int) { return g(1) }\nproc h() -> Int { return 1 }\n' \
+"SyntaxError: Expected ')' but got '-' on line 1 in FILE
+  1:21 | proc f(g: proc(Int) -> Int) { return g(1) }
+       |                     ^
+  hint: what a proc gives stands behind a colon: 'proc(x: Int): Int'
+SyntaxError: Expected '{' but got '-' on line 2 in FILE
+  2:10 | proc h() -> Int { return 1 }
+       |          ^
+  hint: what a proc gives stands behind a colon: 'proc(x: Int): Int'"
+shown "a type from another language" 'typedef Id = Int\n' \
+"SyntaxError: Unexpected character '=' on line 1 in FILE
+  1:12 | typedef Id = Int
+       |            ^
+  hint: a type gets a name with 'type Name := Int | String'"
 shown "words of other languages" 'while true {\n    emit 1\n}\nfunction f(x) {\n}\nretrun 5\n' \
 "SyntaxError: Unexpected token 'true' on line 1 in FILE
   1:7 | while true {
@@ -365,3 +398,10 @@ assert_eq "an error in --eval" "  1:10 | emit 1 + )" \
     "$("$OMG_NATIVE" --eval 'emit 1 + )' 2>&1 | tr -d '\r' | sed -n 2p)"
 assert_eq "an error in the REPL" "  hint: ':=' gives a variable a value, '==' compares" \
     "$(printf 'x = 1\n' | "$OMG_NATIVE" 2>&1 | tr -d '\r' | grep hint)"
+
+section "Syntax: the bytecode knows the place of each instruction"
+
+# tests/places/cases.omg says what can fail where; the other files are looked at for names
+# and operators that do not stand where the bytecode has them.
+assert_eq "cases, the standard library and the toolchain" "all in place" \
+    "$("$OMG_NATIVE" tests/places/places.omg tests/places/cases.omg std/*.omg examples/*.omg src/omg.omg tests/conformance/types.omg 2>&1 | tr -d '\r' | tail -n +2)"

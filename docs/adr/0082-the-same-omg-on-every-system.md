@@ -18,10 +18,9 @@ that can be caught. What that means for what programs can see now:
 
 - *Terminals.* `pty_spawn`, `pty_read`, `pty_write`, `pty_resize`, `pty_close` and `process_start` with
   `pty` work on Windows with its pseudo consoles, which came with Windows 10 1809 (October 2018). The runtime
-  asks for them when they are needed, so a program starts on older versions too, and `pty_*` raises
-  the ValueError there that it always did (`SystemError.Unsupported` once kinds have parts). What is read is
-  what Windows makes of the program's output: the same screen, not the same bytes. When the program has ended,
-  the terminal does too, as on Unix.
+  asks for them when they are needed, so a program starts on older versions too, and `pty_spawn` raises
+  `ProcessError.Unsupported` there. What is read is what Windows makes of the program's output: the same
+  screen, not the same bytes. When the program has ended, the terminal does too, as on Unix.
 - *Typed letters* are UTF-8 on every system: `stdin_readline`, `stdin_read_key` and what reads handle 0.
 - *Enter* is `"\n"` (10) for `stdin_read_key` in raw mode everywhere. It was `"\r"` (13) on Windows. Programs that
   took both go on working. The other keys with a number of their own are the same everywhere as well: Ctrl-C

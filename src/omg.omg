@@ -367,9 +367,10 @@ proc run_as_machine_code(parsed: List, argv: [String]): Bool {
 }
 
 # Line `n` of a source file as it stands there now, for tracebacks: without what
-# it is indented by, and no more than 160 bytes of it. "" where there is none.
+# it is indented by, and no more than 160 bytes of it, and under it a mark at `column`.
+# "" where there is none.
 # The same is in the runtime of machine code (rt_trace_source).
-proc source_line(path: String, n: Int): String {
+proc source_line(path: String, n: Int, column: Int): String {
     if path[:1] != "/" and path[1:2] != ":" { return "" }
     try {
         alloc about := file_info(path, true)
@@ -383,7 +384,8 @@ proc source_line(path: String, n: Int): String {
             n -= 1
         }
         alloc end := str_find(text, "\n", at)
-        alloc b := string_bytes(end < 0 ? text[at:] : text[at:end])
+        alloc line := end < 0 ? text[at:] : text[at:end]
+        alloc b := string_bytes(line)
         alloc from := 0
         loop from < length(b) and b[from] <= 32 { from += 1 }
         alloc to := length(b)
@@ -393,10 +395,32 @@ proc source_line(path: String, n: Int): String {
         }
         alloc rest := to < length(b) ? " ..." : ""
         loop to > from and b[to - 1] <= 32 { to -= 1 }
-        return bytes_to_string([(c < 32 ? 32 : c) for c in b[from:to]]) + rest
+        alloc shown := bytes_to_string([(c < 32 ? 32 : c) for c in b[from:to]])
+        alloc mark := column - 1 - from              # what comes before the text has one byte each
+        alloc wide := mark < 0 ? 0 : mark_width(line[column - 1:])
+        if mark + wide > length(shown) { wide := length(shown) - mark }
+        if wide <= 0 { return shown + rest }
+        return shown + rest + "\n    " + list_join(list_repeat(" ", mark) + list_repeat("^", wide), "")
     } except e {
         return ""
     }
+}
+
+# How many letters the name or the operator has that the text begins with, as rt_goes_on() in
+# src/runtime/x64/core.omg sees it.
+proc mark_width(text: String): Int {
+    if text == "" { return 0 }
+    alloc first := text[0]
+    alloc n := 1
+    loop n < length(text) {
+        if in_name(first) ? not in_name(text[n]) : first in "()[{\"" or text[n] != first and text[n] != "=" { break }
+        n += 1
+    }
+    return n
+}
+
+proc in_name(c: String): Bool {
+    return c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c == "_"
 }
 
 # Compile OMG source text in-process and run it. `file_label` is used for
@@ -817,6 +841,18 @@ proc is_debug_there(debug: Bool, target: String) {
     }
 }
 
+proc words_of(text: String): [String] {
+    alloc words := []
+    alloc word := ""
+    for c in text + " " {
+        if c != " " and c != "\t" and c != "\n" { word += c } elif word != "" {
+            append(words, word)
+            word := ""
+        }
+    }
+    return words
+}
+
 proc build_aot(in_path: String, out_path: String, target: String, debug: Bool) {
     if target in MACHINES {
         return build_native(in_path, out_path, target, debug)
@@ -829,8 +865,11 @@ proc build_aot(in_path: String, out_path: String, target: String, debug: Bool) {
     alloc compilers := ["cc"]
     # -O3 unlocks cross-function inlining of the OMG runtime helpers
     # (omg_eq, omg_index, omg_dict_find, etc.) — these are tiny inline
-    # routines that compound when hot.
-    alloc flags := ["-O3", "-w", tmp_c, "-o", out_path, "-lm", "-ldl"]
+    # routines that compound when hot. CFLAGS comes behind it, as it does
+    # with other tools: CFLAGS=-O0 builds in a fraction of the time, for a
+    # program that is run once.
+    alloc optimised := ["-O3", "-w"] + words_of(env_get("CFLAGS") ?? "")
+    alloc flags := optimised + [tmp_c, "-o", out_path, "-lm", "-ldl"]
     if on_macos() {
         # The stack that the other systems give a program at its start.
         append(flags, "-Wl,-stack_size,0x4000000")
@@ -845,7 +884,12 @@ proc build_aot(in_path: String, out_path: String, target: String, debug: Bool) {
         compilers := ["gcc", "clang", "cc"]
         # -static: no MinGW runtime DLLs to ship beside the result.
         # ws2_32: Winsock, for the tcp_* builtins.
-        flags := ["-O3", "-w", tmp_c, "-o", out_path, "-static", "-lm", "-lws2_32"]
+        flags := optimised + [tmp_c, "-o", out_path, "-static", "-lm", "-lws2_32"]
+    }
+    alloc chosen := words_of(env_get("CC") ?? "")
+    if length(chosen) > 0 {
+        compilers := [chosen[0]]
+        flags := chosen[1:] + flags
     }
     write_own(tmp_c, c_source(in_path))
 
@@ -857,7 +901,7 @@ proc build_aot(in_path: String, out_path: String, target: String, debug: Bool) {
         if win {
             exit_with_error("omg --build --target c needs a C compiler: install GCC or Clang (MinGW-w64) and put gcc or clang on PATH")
         }
-        exit_with_error("omg --build --target c needs a C compiler: no `cc` on PATH")
+        exit_with_error("omg --build --target c needs a C compiler: no `" + compilers[0] + "` on PATH")
     }
     if rc != 0 {
         exit(rc)
@@ -1213,6 +1257,22 @@ proc repl_quoted(text: String): String {
     return "\"" + list_join(out, "") + "\""
 }
 
+# What stands before an expression to make a statement of it.
+alloc REPL_BEFORE := "alloc __value := ("
+
+# The places [file, place] of an expression as it was typed, without that.
+proc repl_places(places: [[Int]], files: [String]): [[Int]] {
+    alloc out := []
+    for [file, place] in places {
+        if cc.line_in(place) == 1 and file < length(files) and files[file] == "<repl>" {
+            alloc column := cc.column_in(place) - length(REPL_BEFORE)
+            place := cc.place_at(1, column > 0 ? column : 1)
+        }
+        append(out, [file, place])
+    }
+    return out
+}
+
 # False when more of it has to be typed first, which can only be if it `can_go_on`.
 proc repl_compile_and_run(source: String, can_go_on: Bool): Bool {
     cc.compile_reset()
@@ -1229,8 +1289,9 @@ proc repl_compile_and_run(source: String, can_go_on: Bool): Bool {
     if wrong == "" {
         cc.compile_reset()
         try {
-            alloc text := is_value ? "alloc __value := (" + source + ")" : source
+            alloc text := is_value ? REPL_BEFORE + source + ")" : source
             compiled := cc.compile_source_with_globals(text, "<repl>", known, vm.vm_global_procs())
+            if is_value { compiled[3] := repl_places(compiled[3], compiled[2]) }
         } except err { wrong := "" + err }
     }
     if wrong != "" {
@@ -1410,10 +1471,10 @@ proc fmt_carried_lines(src): Dict {
     for t in tokens {
         if t[0] != "NL" {
             if cc.carries_on(before) {
-                for n in line + 1..t[2] + 1 { carried["" + n] := true }
+                for n in line + 1..cc.line_in(t[2]) + 1 { carried["" + n] := true }
             }
             before := t[0]
-            line := t[2]
+            line := cc.line_in(t[2])
         }
     }
     return carried

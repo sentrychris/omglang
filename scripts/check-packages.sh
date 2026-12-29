@@ -27,7 +27,7 @@ try() {
 }
 
 VERSION=$(sed -n 's/^.*[ *]omg-\(.*\)-linux-x64\.tar\.gz$/\1/p' "$DIST/SHA256SUMS")
-SAYS="omg-native-build: v$VERSION"
+SAYS="omg $VERSION"
 WORK=$(mktemp -d)
 PORT=8123
 AT=http://127.0.0.1:$PORT

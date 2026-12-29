@@ -669,7 +669,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         summary: 'Reads a whole text file.',
         returns: 'The contents, as a string.',
         returnType: 'string',
-        raises: ['ModuleImportError: the file cannot be read. Catch it with `try`, or check `file_exists` first.'],
+        raises: ['FileError: the file cannot be read; `FileError.NotFound` when it is not there.'],
         example: 'if file_exists("notes.txt") {\n    alloc text := read_file("notes.txt")\n    emit length(text)\n}',
         see: ['file_open', 'file_exists']
     }),
@@ -687,7 +687,11 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'Text modes read and write strings. Binary modes read and write lists of bytes (ints 0 to 255). Close the handle with `file_close` when done. The paths `/dev/stdin`, `/dev/stdout` and `/dev/stderr` give another handle for a stream of the program itself, on every system, and `/dev/fd/5` one for descriptor 5 if the program was started with it.',
         returns: 'An int handle.',
         returnType: 'int',
-        raises: ['ValueError: the file cannot be opened, the mode is unknown, or too many files are open.'],
+        raises: [
+            'FileError: the file cannot be opened: `.NotFound`, `.Exists`, `.Denied`, `.WrongKind` for a folder.',
+            'FileError.Limit: too many files are open.',
+            'ValueError: there is no such mode.'
+        ],
         example: 'alloc h := file_open("greeting.txt", "w")\nfile_write(h, "hi from OMG\\n")\nfile_close(h)',
         runnable: false,
         see: ['file_read', 'file_write', 'file_close', 'read_file']
@@ -705,7 +709,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'A text-mode handle gives a string, a binary one a byte list. At the end of the file the result is empty.',
         returns: 'A string or a byte list.',
         returnType: 'any',
-        raises: ['ValueError: the handle is not open.'],
+        raises: [
+            'FileError: the disk or the device cannot be read.',
+            'ValueError: the handle is not open, or only to write.'
+        ],
         example: 'alloc h := file_open("photo.jpg", "rb")\nalloc first := file_read(h, 16)\nfile_close(h)',
         runnable: false,
         see: ['file_open', 'file_seek']
@@ -722,7 +729,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         summary: 'Writes to an open file.',
         returns: 'The number of bytes written.',
         returnType: 'int',
-        raises: ['ValueError: the handle is not open.'],
+        raises: [
+            'FileError: it could not be written; `FileError.Full` when the disk is full.',
+            'ValueError: the handle is not open, or only to read.'
+        ],
         example: 'alloc h := file_open("log.txt", "a")\nfile_write(h, "one more line\\n")\nfile_close(h)',
         runnable: false,
         see: ['file_open']
@@ -788,7 +798,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         summary: 'A file\'s length in bytes.',
         returns: 'An int.',
         returnType: 'int',
-        raises: ['ValueError: there is nothing at the path.'],
+        raises: ['FileError: `FileError.NotFound` when there is nothing at the path.'],
         see: ['file_mtime', 'file_exists'],
         example: 'alloc h := file_open("notes.txt", "w")\nfile_write(h, "hello")\nfile_close(h)\nemit file_size("notes.txt")   # → 5'
     }),
@@ -802,7 +812,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'On the same clock as `time_ms`.',
         returns: 'An int.',
         returnType: 'int',
-        raises: ['ValueError: there is nothing at the path.'],
+        raises: ['FileError: `FileError.NotFound` when there is nothing at the path.'],
         see: ['file_size', 'time_ms'],
         example: 'alloc h := file_open("notes.txt", "w")\nfile_close(h)\nalloc age := time_ms() - file_mtime("notes.txt")\nemit age < 5000               # → true'
     }),
@@ -818,7 +828,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         summary: 'Sets when a file was last written.',
         returns: '`none`.',
         returnType: 'none',
-        raises: ['ValueError: there is nothing at the path, or it belongs to somebody else.'],
+        raises: ['FileError: there is nothing at the path (`.NotFound`), or it belongs to somebody else (`.Denied`).'],
         see: ['file_mtime', 'file_info'],
         example: 'file_set_mtime("copy.txt", file_mtime("notes.txt"))',
         runnable: false
@@ -837,7 +847,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         summary: 'Sets when a file was last read and written.',
         returns: '`none`.',
         returnType: 'none',
-        raises: ['ValueError: there is nothing at the path, or it belongs to somebody else.'],
+        raises: ['FileError: there is nothing at the path (`.NotFound`), or it belongs to somebody else (`.Denied`).'],
         see: ['file_set_mtime', 'file_info'],
         example: 'file_set_times("copy.txt", none, file_mtime("notes.txt"))',
         runnable: false
@@ -855,7 +865,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'Where the handle stands stays the same.',
         returns: '`none`.',
         returnType: 'none',
-        raises: ['ValueError: the file was not opened to write.'],
+        raises: [
+            'ValueError: the file was opened only to read, or `size` is negative.',
+            'FileError: the disk is full (`.Full`), or it is no file on a disk.'
+        ],
         see: ['file_open', 'file_seek'],
         example: 'alloc h := file_open("data.bin", "rb+")\nfile_truncate(h, 1024)\nfile_close(h)',
         runnable: false
@@ -872,7 +885,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'For a folder it waits for the names in it, such as after `file_rename`.',
         returns: '`none`.',
         returnType: 'none',
-        raises: ['ValueError: the disk has a fault or is full.'],
+        raises: ['FileError: the disk has a fault (`.Damaged`) or is full (`.Full`).'],
         see: ['disk_sync', 'file_close', 'open_dir'],
         example: 'alloc h := file_open("new", "w")\nfile_write(h, "important")\nfile_sync(h)\nfile_close(h)\nfile_rename("new", "settings")',
         runnable: false
@@ -904,7 +917,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'Both are as much its name. The file is gone when the last name is removed.',
         returns: '`none`.',
         returnType: 'none',
-        raises: ['ValueError: there is nothing at `old`, something at `new`, or it is a directory.'],
+        raises: ['FileError: there is nothing at `old` (`.NotFound`), something at `new` (`.Exists`), or it is a folder (`.Denied`).'],
         see: ['make_link', 'file_info'],
         example: 'make_hard_link("notes.txt", "same.txt")\nemit file_info("notes.txt").links   # → 2',
         runnable: false
@@ -922,7 +935,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'What one program writes to it another one reads. Opening it waits for somebody at the other end. Not on Windows.',
         returns: '`none`.',
         returnType: 'none',
-        raises: ['ValueError: something is there already.'],
+        raises: ['FileError: something is there already (`.Exists`), or Windows has none (`.Unsupported`).'],
         see: ['file_open', 'process_start'],
         example: 'make_fifo("orders", 0o600)',
         runnable: false
@@ -941,7 +954,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'Only root may give a file to another user.',
         returns: '`none`.',
         returnType: 'none',
-        raises: ['ValueError: there is nothing at the path, this user may not do it, or the program runs on Windows.'],
+        raises: ['FileError: there is nothing at the path (`.NotFound`), this user may not do it (`.Denied`), or the program runs on Windows (`.Unsupported`).'],
         see: ['file_info', 'chmod', 'user_ids'],
         example: 'file_set_owner("/home/ada/notes.txt", 1000, 1000)',
         runnable: false
@@ -982,7 +995,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         summary: 'The names in a directory, sorted, without `.` and `..`.',
         returns: 'A list of strings.',
         returnType: 'list',
-        raises: ['ValueError: the directory cannot be read.'],
+        raises: ['FileError: there is no such folder (`.NotFound`), it is a file (`.WrongKind`), or this user may not list it (`.Denied`).'],
         example: 'for name in read_dir(".") {\n    emit name\n}',
         runnable: false,
         see: ['is_dir']
@@ -996,7 +1009,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         summary: 'Creates a directory and any missing parents (like `mkdir -p`).',
         returns: '`true`, also when the directory was already there.',
         returnType: 'bool',
-        raises: ['ValueError: the directory cannot be created.'],
+        raises: ['FileError: a file is in the way (`.Exists`), or this user may not do it (`.Denied`).'],
         example: 'make_dir("build/out/logs")\nemit is_dir("build/out")      # → true'
     }),
     b({
@@ -1009,7 +1022,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'Every builtin that takes the path of a file also takes `[folder, name]`: the thing called `name` in the open folder. It is one name, or `"."` for the folder itself, and a link of that name is not followed. A program that goes through folders to which others can write stays in them this way.',
         returns: 'A handle. Close it with `file_close`.',
         returnType: 'int',
-        raises: ['ValueError: there is no directory at the path.'],
+        raises: ['FileError: there is nothing at the path (`.NotFound`), or it is a file (`.WrongKind`).'],
         platform: 'On Windows nobody can rename or remove the folder while it is open. In JavaScript only Linux keeps hold of the folder; elsewhere its path is looked up again.',
         see: ['read_dir', 'file_open', 'file_close'],
         example: 'make_dir("logs")\nalloc folder := open_dir("logs")\nfile_close(file_open([folder, "today"], "w"))\nemit read_dir([folder, "."])  # → [today]\nfile_close(folder)'
@@ -1024,7 +1037,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: '`remove_tree` of `std/files` deletes one with everything in it.',
         returns: '`none`.',
         returnType: 'none',
-        raises: ['ValueError: it is not empty, not a directory, or not there.'],
+        raises: ['FileError: it is not empty (`.NotEmpty`), a file (`.WrongKind`), or not there (`.NotFound`).'],
         see: ['make_dir', 'file_remove'],
         example: 'make_dir("build/tmp")\nremove_dir("build/tmp")\nemit is_dir("build/tmp")      # → false'
     }),
@@ -1040,7 +1053,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         summary: 'Makes a symbolic link.',
         returns: '`none`.',
         returnType: 'none',
-        raises: ['ValueError: there is something at the path already, or a link cannot be made there.'],
+        raises: ['FileError: there is something at the path already (`.Exists`), or a link cannot be made there.'],
         platform: 'On Windows it needs the right to make links, which everybody has in Developer Mode.',
         see: ['link_target', 'file_info'],
         example: 'make_link("notes.txt", "latest")\nemit link_target("latest")   # → notes.txt',
@@ -1055,7 +1068,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         summary: 'What a symbolic link leads to, as it was written.',
         returns: 'A string.',
         returnType: 'string',
-        raises: ['ValueError: there is no link at the path.'],
+        raises: ['FileError: there is nothing at the path (`.NotFound`), or it is no link (`.WrongKind`).'],
         see: ['make_link', 'file_info'],
         example: 'if file_info("latest").kind == "link" {\n    emit link_target("latest")\n}',
         runnable: false
@@ -1069,7 +1082,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         summary: 'How large a disk is, and how full.',
         returns: 'A dict with `total`, `used` and `free`, in bytes. `free` is what this user can still write. `files` and `files_free` tell how many files the disk can hold and can still take (0 where there is no limit), `block_size` the bytes in one of its blocks.',
         returnType: 'dict',
-        raises: ['ValueError: there is no such path.'],
+        raises: ['FileError: `FileError.NotFound` when there is no such path.'],
         see: ['file_info', 'file_size'],
         example: 'emit disk_space(".").free // 1000000000 + " GB free"'
     }),
@@ -1109,12 +1122,12 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         params: [{ name: 'path', doc: 'A file path to delete.' }],
         minArgs: 1, maxArgs: 1,
         summary: 'Deletes a file at the given path.',
-        details: 'Removes a regular file. Check `file_exists` first if the file may be absent, or catch `ValueError` with `try`.',
+        details: 'Removes a regular file. Check `file_exists` first if the file may be absent, or catch `FileError.NotFound` with `try`.',
         returns: 'Nothing (`none`).',
         returnType: 'none',
         raises: [
             'TypeError: `path` is not a string.',
-            'ValueError: the file does not exist or cannot be removed.'
+            'FileError: there is nothing at the path (`.NotFound`), it is a folder (`.WrongKind`), or this user may not remove it (`.Denied`).'
         ],
         example: 'alloc h := file_open("tmp.txt", "w")\nfile_close(h)\nfile_remove("tmp.txt")\nemit file_exists("tmp.txt")   # → false',
         see: ['file_rename', 'file_exists', 'file_open']
@@ -1129,12 +1142,12 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         ],
         minArgs: 2, maxArgs: 2,
         summary: 'Renames or moves a file, replacing an existing file at the destination.',
-        details: 'If `new_path` already exists as a file, it is replaced. Catch `ValueError` with `try` if the source is missing or the move fails.',
+        details: 'If `new_path` already exists as a file, it is replaced. Catch `FileError` with `try` if the source is missing or the move fails.',
         returns: 'Nothing (`none`).',
         returnType: 'none',
         raises: [
             'TypeError: `old_path` or `new_path` is not a string.',
-            'ValueError: the file cannot be renamed or moved.'
+            'FileError: there is nothing at `old_path` (`.NotFound`), or `new_path` is on another disk (`.OtherDisk`).'
         ],
         example: 'alloc h := file_open("old.txt", "w")\nfile_write(h, "hi")\nfile_close(h)\nfile_rename("old.txt", "new.txt")\nemit read_file("new.txt")     # → hi',
         see: ['file_remove', 'file_exists', 'file_open']
@@ -1216,8 +1229,11 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'The settings are what the system calls `c_iflag`, `c_oflag`, `c_cflag`, `c_lflag` and `c_cc`; its manual page `termios` explains the bits, which differ between Linux and macOS. They stay when the program ends.',
         returns: 'A dict of four ints and a byte list, or `none` when it is no terminal; nothing after a change.',
         returnType: 'dict',
-        raises: ['ValueError: there is no terminal to change, or no such setting.'],
-        platform: 'Not on Windows, where it raises a ValueError you can catch.',
+        raises: [
+            'ValueError: there is no such setting, or no such terminal.',
+            'SystemError.WrongKind: what the handle or the path means is no terminal.'
+        ],
+        platform: 'Not on Windows, where it raises SystemError.Unsupported.',
         see: ['stdin_set_raw', 'terminal_size'],
         example: 'alloc was := terminal_settings(0)\nterminal_settings(0, {local: was.local & ~8})     # do not show what is typed\nalloc password := stdin_readline()\nterminal_settings(0, was)',
         runnable: false
@@ -1289,7 +1305,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'Every program sees the new time. The system lets only an administrator do that. `clock_ms` goes on as if nothing had happened.',
         returns: 'Nothing.',
         returnType: 'none',
-        raises: ['ValueError: the time is out of range, or this user may not set the clock.'],
+        raises: [
+            'ValueError: the time is out of range.',
+            'SystemError.Denied: this user may not set the clock.'
+        ],
         example: '# five minutes on\ntry {\n    time_set(time_ms() + 5 * 60 * 1000)\n} except err {\n    emit err\n}',
         runnable: false,
         see: ['time_ms', 'clock_ms']
@@ -1343,7 +1362,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'What Linux calls adjtimex. Times are in microseconds, `freq` in ppm times 65536. `jump` moves the clock by so much at once. Everybody may ask; only an administrator may change something.',
         returns: 'A dict: `state`, `offset`, `freq`, `maxerror`, `esterror`, `status`, `constant`, `tai`, `tick`, `time` (the time of day) and `raw` (a clock that nobody steers, read right after it).',
         returnType: 'dict',
-        raises: ['ValueError: there is no such thing to change, this user may not, or the system has nothing like it.'],
+        raises: [
+            'ValueError: there is no such thing to change.',
+            'SystemError: this user may not (`.Denied`), or the system has nothing like it (`.Unsupported`).'
+        ],
         platform: 'Linux only.',
         example: 'emit clock_adjust({}).maxerror',
         runnable: false,
@@ -1440,7 +1462,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'The child shares this program\'s input and output. No shell is involved, so nothing in `argv` is expanded or split.',
         returns: 'The exit code, as an int.',
         returnType: 'int',
-        raises: ['ValueError: the program cannot be started.'],
+        raises: ['ProcessError: the program cannot be started: `.NotFound`, `.Denied`, `.WrongKind` for a file that is no program.'],
         example: 'alloc code := subprocess(["git", "status", "--short"])\nif code != 0 {\n    emit "git failed"\n}',
         runnable: false,
         see: ['process_start']
@@ -1455,7 +1477,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'The numbers that count when the program opens something (the effective ones).',
         returns: 'A dict: `uid`, `gid`, and in `groups` a list of the other groups.',
         returnType: 'dict',
-        raises: ['ValueError: users have no numbers on Windows.'],
+        raises: ['SystemError.Unsupported: users have no numbers on Windows.'],
         see: ['process_start', 'file_set_owner', 'file_info'],
         example: 'emit user_ids().uid == 0       # is this root?',
         runnable: false
@@ -1473,7 +1495,11 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'A stream is `"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, or for `stderr` `"stdout"`; one that is left out is shared with this program. `env` holds changes to the environment, where `none` takes a name away. With `group: true` it is in a process group of its own, which Ctrl-C does not reach, with a number in that group; `foreground: true` also gives its group the terminal. With `session: true` it is in a session of its own that has no terminal (not on Windows). `ignore` names signals that it does not hear. `fds` gives it more descriptors: numbers from 3 on, as strings, and their handles, or `none` to close one. `user: {uid, gid, groups}` runs it as somebody else, which only root may (not on Windows). `pty: true`, or `pty: [rows, columns]`, gives it a terminal of its own instead of streams (not on Windows). Read, write and wait for the pipes with `tcp_read`, `tcp_write` and `tcp_poll`, and close them with `tcp_close`. To run a program and have what it prints, `std/process` is easier.',
         returns: 'A dict: `process` (for `process_wait` and `process_stop`), `pid`, and in `stdin`, `stdout` and `stderr` the handles of the pipes, or `none`. With the option `pty` also `pty`, for `pty_read` and the others.',
         returnType: 'dict',
-        raises: ['ValueError: the program, the directory or a file cannot be used, or an option means nothing.'],
+        raises: [
+            'ProcessError: the program cannot be started: `.NotFound`, `.Denied`, `.WrongKind` for a file that is no program.',
+            'FileError: the folder or a file that the options name cannot be used.',
+            'ValueError: an option means nothing.'
+        ],
         example: 'alloc p := process_start(["sort"], {stdin: "pipe", stdout: "pipe"})\ntcp_write(p.stdin, "b\\na\\n")\ntcp_close(p.stdin)\nemit bytes_to_string(tcp_read(p.stdout, 100))\ntcp_close(p.stdout)\nprocess_wait(p.process, -1)',
         runnable: false,
         see: ['process_wait', 'process_event', 'process_stop', 'tcp_poll', 'subprocess']
@@ -1490,7 +1516,11 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         summary: 'This program becomes another one, in the same process.',
         details: 'It keeps its number, and whoever waits for it gets the exit code of the other program. On Windows this program stays, waits for the other one, and ends with its exit code.',
         returns: 'Nothing: it returns only by an error, and then nothing has changed.',
-        raises: ['ValueError: the program, the directory or a file cannot be used, or an option means nothing.'],
+        raises: [
+            'ProcessError: the program cannot be started: `.NotFound`, `.Denied`, `.WrongKind` for a file that is no program.',
+            'FileError: the folder or a file that the options name cannot be used.',
+            'ValueError: an option means nothing.'
+        ],
         example: 'process_exec(["sort", "names.txt"], {stdout: ">sorted.txt"})',
         runnable: false,
         see: ['process_start', 'subprocess']
@@ -1508,7 +1538,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'Not on Windows.',
         returns: 'What it was.',
         returnType: 'int',
-        raises: ['ValueError: there is no such process, or this user may not do that.'],
+        raises: ['ProcessError: there is no such process (`.NotFound`), or this user may not do that (`.Denied`).'],
         example: 'process_nice(0, 10)',
         runnable: false,
         see: ['process_start', 'process_limit']
@@ -1527,7 +1557,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'Not on Windows.',
         returns: 'What it was: `[now, most]`, with `none` where there is no limit.',
         returnType: 'list',
-        raises: ['ValueError: there is no such limit, or this user may not do that.'],
+        raises: [
+            'ValueError: there is no such limit, it is negative, or the limit now is above the most.',
+            'ProcessError.Denied: only root can raise the most.'
+        ],
         example: 'emit process_limit("open_files")   # → [1024, 524288]',
         runnable: false,
         see: ['process_nice', 'process_start', 'process_confine']
@@ -1539,10 +1572,13 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         params: [],
         minArgs: 0, maxArgs: 0,
         summary: 'From now on this program can use what it has open, and nothing else: for one that reads what strangers have made.',
-        details: 'Reading and writing files, pipes and sockets that are open goes on, and so do memory, clocks, `sleep_ms`, `random_bytes` and ending. Opening files, asking about paths, connections, names of computers, UDP to an address, starting programs, `fork` and signals to others raise a ValueError. Nothing takes that back. Linux and OMG OS; on macOS the system has a similar set of rules. Not on Windows, and not in JavaScript.',
+        details: 'Reading and writing files, pipes and sockets that are open goes on, and so do memory, clocks, `sleep_ms`, `random_bytes` and ending. Opening files, asking about paths, connections, names of computers, UDP to an address, starting programs, `fork` and signals to others are errors (`Denied`). Nothing takes that back. Linux and OMG OS; on macOS the system has a similar set of rules. Not on Windows, and not in JavaScript.',
         returns: '`none`.',
         returnType: 'none',
-        raises: ['ValueError: this system cannot do that, and nothing was given up; or the terminal is in raw mode.'],
+        raises: [
+            'ProcessError: this system cannot do that (`.Unsupported`), and nothing was given up.',
+            'ValueError: the terminal is in raw mode.'
+        ],
         example: 'process_confine()',
         runnable: false,
         see: ['process_limit', 'fork', 'tcp_pair']
@@ -1595,7 +1631,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'For a program that this one started, use `process_stop`.',
         returns: '`true`, or `false` when there is no such process.',
         returnType: 'bool',
-        raises: ['ValueError: the process belongs to somebody else, or `pid` is 0 or -1.'],
+        raises: [
+            'ProcessError.Denied: the process belongs to somebody else.',
+            'ValueError: `pid` is 0 or -1.'
+        ],
         example: 'if process_kill(4711, false) == false {\n    emit "it has ended already"\n}',
         runnable: false,
         see: ['process_stop', 'process_signal', 'getpid']
@@ -1631,7 +1670,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'Windows only knows `"KILL"`, `"TERM"` and `"0"`.',
         returns: '`true`, or `false` when there is no such process.',
         returnType: 'bool',
-        raises: ['ValueError: there is no such signal, the process belongs to somebody else, or `pid` is 0 or -1.'],
+        raises: [
+            'ValueError: there is no such signal, or `pid` is 0 or -1.',
+            'ProcessError.Denied: the process belongs to somebody else.'
+        ],
         example: 'process_signal(p.pid, "STOP")\nprocess_signal(p.pid, "CONT")',
         runnable: false,
         see: ['process_event', 'process_kill', 'signal_action']
@@ -1649,7 +1691,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'Programs that are started hear all signals as usual, whatever this one does with them. KILL, STOP and the signals of a fault cannot be changed.',
         returns: 'What it was: `"default"`, `"ignore"` or `"count"`.',
         returnType: 'string',
-        raises: ['ValueError: there is no such signal, or it cannot be changed. On Windows none can.'],
+        raises: [
+            'ValueError: there is no such signal, or it cannot be changed.',
+            'ProcessError.Unsupported: on Windows none can.'
+        ],
         example: 'signal_action("HUP", "ignore")',
         runnable: false,
         see: ['signals_seen', 'interrupted', 'process_signal']
@@ -1680,7 +1725,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'That group can read what is typed, and Ctrl-C and Ctrl-Z go to it. To start a program in front, give `process_start` the option `foreground`.',
         returns: 'The group that has it, or had it before; `none` without a terminal, and on Windows.',
         returnType: 'any',
-        raises: ['ValueError: there is no such process group in this terminal.'],
+        raises: ['SystemError: there is no such process group in this terminal.'],
         example: 'terminal_group(0)       # after a program in front has stopped or ended',
         runnable: false,
         see: ['process_start', 'process_event', 'signal_action']
@@ -1695,7 +1740,8 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'Finished children are cleaned up on their own; there is no `wait`.',
         returns: '0 in the child; the child\'s process id in the parent.',
         returnType: 'int',
-        platform: 'Not on Windows, where it raises a ValueError you can catch.',
+        raises: ['ProcessError: `.Limit` when there are too many processes, `.Unsupported` on Windows.'],
+        platform: 'Not on Windows, where it raises ProcessError.Unsupported.',
         example: 'alloc pid := fork()\nif pid == 0 {\n    emit "in the child"\n    exit(0)\n}\nemit "started child " + pid',
         runnable: false
     }),
@@ -1738,8 +1784,8 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'The program believes it is talking to a terminal. Read what it prints with `pty_read`, type into it with `pty_write`; `tcp_poll` waits for it together with other handles. `process_start` with the option `pty` does the same with a directory, an environment and a size.',
         returns: 'An int handle.',
         returnType: 'int',
-        raises: ['ValueError: the program cannot be started.'],
-        platform: 'Not on Windows, where it raises a ValueError you can catch.',
+        raises: ['ProcessError: the program cannot be started.'],
+        platform: 'Not on Windows, where it raises ProcessError.Unsupported.',
         see: ['pty_read', 'pty_write', 'pty_close', 'pty_resize'],
         example: 'alloc sh := pty_spawn(["/bin/sh"])\npty_write(sh, "echo hi\\n")\nsleep_ms(100)\nprint(pty_read(sh))\npty_close(sh)',
         runnable: false
@@ -1814,7 +1860,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         summary: 'Opens a listening TCP socket.',
         returns: 'An int handle, to pass to `tcp_accept`.',
         returnType: 'int',
-        raises: ['ValueError: the address cannot be used (already taken, not allowed).'],
+        raises: ['NetError: the address cannot be used: taken (`.Busy`), not allowed (`.Denied`), not of this machine (`.Unreachable`).'],
         example: 'alloc server := tcp_listen("127.0.0.1", 8080)\nloop true {\n    alloc conn := tcp_accept(server)\n    tcp_write(conn, "hello\\n")\n    tcp_close(conn)\n}',
         runnable: false,
         see: ['tcp_accept', 'tcp_poll']
@@ -1845,7 +1891,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         summary: 'Opens a TCP connection to another machine or program.',
         returns: 'An int handle.',
         returnType: 'int',
-        raises: ['ValueError: the connection cannot be made, or not in time.'],
+        raises: ['NetError: there is no such host (`.NotFound`), nobody listens there (`.Refused`), no way leads there (`.Unreachable`), or it took too long (`.Timeout`).'],
         see: ['tcp_read', 'tcp_write'],
         example: 'alloc conn := tcp_connect("127.0.0.1", 8080)\ntcp_write(conn, "GET / HTTP/1.0\\r\\n\\r\\n")\nemit bytes_to_string(tcp_read(conn, 4096))\ntcp_close(conn)',
         runnable: false
@@ -1860,7 +1906,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'For a program that calls `fork()`: both programs then have both, and each closes one.',
         returns: 'A list of two int handles.',
         returnType: 'list',
-        raises: ['ValueError: there are none on Windows.'],
+        raises: ['NetError.Unsupported: there are none on Windows in a program built through C.'],
         example: 'alloc pair := tcp_pair()\ntcp_write(pair[0], "hi")\nemit bytes_to_string(tcp_read(pair[1], 10))',
         see: ['fork', 'tcp_read', 'tcp_write', 'tcp_close'],
         runnable: false
@@ -1878,6 +1924,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'Three different results to tell apart: a byte list with what arrived; an empty one once the other side has closed; `false` when the socket is non-blocking and nothing has arrived yet. Compare with `== false` to separate the last two.',
         returns: 'A byte list, or `false`.',
         returnType: 'any',
+        raises: [
+            'NetError.Closed: the other end broke the connection off.',
+            'ValueError: the handle is not an open connection.'
+        ],
         example: 'alloc data := tcp_read(conn, 4096)\nif data == false {\n    # nothing yet\n} elif length(data) == 0 {\n    tcp_close(conn)\n} else {\n    emit bytes_to_string(data)\n}',
         runnable: false,
         see: ['tcp_write', 'tcp_nonblocking']
@@ -1896,6 +1946,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'On a non-blocking socket it sends what fits; use the return value as the next `offset`.',
         returns: 'The number of bytes sent.',
         returnType: 'int',
+        raises: [
+            'NetError.Closed: nobody is at the other end any more.',
+            'ValueError: the handle is not an open connection.'
+        ],
         see: ['tcp_read', 'tcp_nonblocking'],
         example: 'alloc sent := tcp_write(conn, "hello\\n")\nemit sent + " bytes sent"',
         runnable: false
@@ -1951,7 +2005,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: '`tcp_local`, `tcp_poll` and `tcp_close` take the handle too.',
         returns: 'A handle.',
         returnType: 'int',
-        raises: ['ValueError: the port is taken, or this machine has no such address.'],
+        raises: ['NetError: the port is taken (`.Busy`), or this machine has no such address (`.Unreachable`).'],
         example: 'alloc h := udp_open("", 0)\nudp_send(h, "hello", "127.0.0.1", 9999)\ntcp_close(h)',
         runnable: false,
         see: ['udp_send', 'udp_recv', 'tcp_listen']
@@ -1971,7 +2025,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'Nobody says whether it arrives.',
         returns: 'The number of bytes. `false` when the handle does not wait (`tcp_nonblocking`) and the system has no room.',
         returnType: 'any',
-        raises: ['ValueError: no such host, no way there, or too much for one packet.'],
+        raises: ['NetError: there is no such host (`.NotFound`), no way there (`.Unreachable`), or it is too much for one packet.'],
         example: 'alloc h := udp_open("", 0)\nudp_send(h, "hello", "127.0.0.1", 9999)',
         runnable: false,
         see: ['udp_open', 'udp_recv']
@@ -2006,7 +2060,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: '`hops`: how many routers a packet may pass. `whole`: no router may take it apart. `tell_hops`: `udp_recv` gives a fourth item, the hops that were left. `errors`: what became of packets is kept for `udp_error`. The last two are for Linux and OMG OS.',
         returns: '`none`.',
         returnType: 'none',
-        raises: ['ValueError: the handle is not from `udp_open`, there is no such setting, or this system does not have it.'],
+        raises: [
+            'ValueError: the handle is not from `udp_open`, or there is no such setting.',
+            'NetError.Unsupported: this system does not have it.'
+        ],
         example: 'alloc h := udp_open("", 0)\nudp_set(h, {hops: 3, errors: true})',
         runnable: false,
         see: ['udp_error', 'udp_send', 'udp_recv']
@@ -2021,7 +2078,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'For Linux and OMG OS.',
         returns: '`none`, or a dict: `error` (the number of the system), `kind` and `code` (of the ICMP message), `info` (the size that fits), `from` (who said it), `host` and `port` (where it was going), `data` (how it began).',
         returnType: 'any',
-        raises: ['ValueError: the handle is not from `udp_open`, or this system does not tell.'],
+        raises: [
+            'ValueError: the handle is not from `udp_open`.',
+            'NetError.Unsupported: this system does not tell.'
+        ],
         example: 'alloc said := udp_error(h)\nif said != none { emit said.from + " says " + said.kind }',
         runnable: false,
         see: ['udp_set', 'tcp_poll']
@@ -2035,7 +2095,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         summary: 'The addresses that a name has.',
         returns: 'A list of strings, the IPv4 addresses first, at most 8 of each kind.',
         returnType: 'list',
-        raises: ['ValueError: there is no such name, or no name server answers.'],
+        raises: ['NetError: there is no such name (`.NotFound`), or no name server answers (`.Timeout`).'],
         example: 'emit dns_lookup("localhost")[0]      # 127.0.0.1',
         runnable: false,
         see: ['tcp_connect', 'udp_send']
@@ -2050,7 +2110,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'As they were when it connected or began to listen. The system says so, not the other program.',
         returns: 'A dict with `pid`, `uid` and `gid`, or `none` for a connection over a network.',
         returnType: 'any',
-        raises: ['ValueError: the handle is not an open connection, or the program runs on Windows.'],
+        raises: [
+            'ValueError: the handle is not an open connection.',
+            'NetError.Unsupported: the program runs on Windows.'
+        ],
         see: ['tcp_peer', 'user_ids'],
         example: 'alloc conn := tcp_accept(server)\nif tcp_peer_user(conn).uid != user_ids().uid { tcp_close(conn) }',
         runnable: false
@@ -2065,7 +2128,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         details: 'The other side reads the end, and its answer can still be read. Calling it twice does no harm.',
         returns: '`none`.',
         returnType: 'none',
-        raises: ['ValueError: the handle is not an open connection.'],
+        raises: [
+            'ValueError: the handle is not an open connection.',
+            'NetError.Closed: the other end is gone.'
+        ],
         example: 'alloc conn := tcp_connect("127.0.0.1", 8080)\ntcp_write(conn, "all I have to say")\ntcp_finish(conn)\nemit bytes_to_string(tcp_read(conn, 1000))',
         runnable: false,
         see: ['tcp_close', 'tcp_read']
@@ -2117,7 +2183,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         ],
         minArgs: 3, maxArgs: 3,
         summary: 'Opens a window to draw pictures in.',
-        details: 'A program can have up to 64 windows, and asks each what happened to it with `window_poll`. On Linux the runtime speaks to the X server that `DISPLAY` names; on Windows it asks user32. Nothing is linked in for either. Only in a program run by `omg` or built to machine code: built through C or as JavaScript, it raises a `ValueError`, as it does when there is no display.',
+        details: 'A program can have up to 64 windows, and asks each what happened to it with `window_poll`. On Linux the runtime speaks to the X server that `DISPLAY` names; on Windows it asks user32. Nothing is linked in for either. Only in a program run by `omg` or built to machine code: built through C or as JavaScript, it raises `SystemError.Unsupported`; where there is no display, a `SystemError`.',
         returns: 'A handle for the other `window_` builtins.',
         returnType: 'int',
         example: 'alloc win := window_open("hello", 320, 240)\nalloc pixels := list_repeat(255 * 65536, 320 * 240)\nwindow_draw(win, pixels, 320)\nsleep_ms(2000)\nwindow_close(win)',
@@ -2240,7 +2306,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         ],
         minArgs: 2, maxArgs: 2,
         summary: 'Opens the loudspeakers to play sound on.',
-        details: 'A program has one stream of sound at a time. On Linux the runtime speaks to the sound server (PulseAudio, or PipeWire, which answers the same way) over its socket; on Windows it asks winmm. Nothing is linked in for either. Only in a program run by `omg` or built to machine code: built through C or as JavaScript, it raises a `ValueError`, as it does when there is nothing to play sound on.',
+        details: 'A program has one stream of sound at a time. On Linux the runtime speaks to the sound server (PulseAudio, or PipeWire, which answers the same way) over its socket; on Windows it asks winmm. Nothing is linked in for either. Only in a program run by `omg` or built to machine code: built through C or as JavaScript, it raises `SystemError.Unsupported`; a `SystemError` when there is nothing to play sound on.',
         returns: 'A handle for the other `audio_` builtins.',
         returnType: 'int',
         example: 'alloc out := audio_open(44100, 1)\n# half a second of a 441 Hz saw wave\nalloc samples := []\nalloc i := 0\nloop i < 22050 {\n    append(samples, (i % 100) * 100 - 5000)\n    i := i + 1\n}\nalloc at := 0\nloop audio_played(out) < 22050 {\n    at := at + audio_write(out, samples, at)\n    sleep_ms(10)\n}\naudio_close(out)',
@@ -2322,9 +2388,9 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'int',
         raises: [
             'TypeError: `path` is not a string.',
-            'ValueError: the library cannot be loaded, or FFI is unavailable on this target (such as JavaScript).'
+            'SystemError: the library cannot be loaded; `.Unsupported` where there are none (JavaScript, the VM on Linux).'
         ],
-        platform: 'Works on native Windows x64 and on any platform via `--target c`; raises a `ValueError` in JavaScript.',
+        platform: 'Works on native Windows x64 and on any platform via `--target c`; raises `SystemError.Unsupported` in JavaScript.',
         example: 'alloc lib := ffi_open("kernel32.dll")\nalloc get_pid := ffi_sym(lib, "GetCurrentProcessId")\nemit ffi_call(get_pid, "u32:", [])\nffi_close(lib)',
         runnable: false,
         see: ['ffi_sym', 'ffi_call', 'ffi_close']
@@ -2344,7 +2410,8 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'int',
         raises: [
             'TypeError: `lib` is not an int, or `name` is not a string.',
-            'ValueError: the library handle is invalid, the symbol is not found, or FFI is unavailable.'
+            'ValueError: the library handle is invalid.',
+            'SystemError.NotFound: the library has no such name.'
         ],
         example: 'alloc lib := ffi_open("kernel32.dll")\nalloc get_pid := ffi_sym(lib, "GetCurrentProcessId")\nemit get_pid != 0\nffi_close(lib)',
         runnable: false,
@@ -2366,7 +2433,8 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'any',
         raises: [
             'TypeError: `fn_ptr` is not an int, `sig` is not a string, `args` is not a list, or an argument has the wrong type.',
-            'ValueError: `fn_ptr` is 0, `sig` is invalid, more than 6 arguments are passed, or FFI is unavailable.'
+            'ValueError: `fn_ptr` is 0, `sig` is invalid, or more than 6 arguments are passed.',
+            'SystemError.Unsupported: there is no FFI here (JavaScript, the VM on Linux).'
         ],
         example: 'alloc lib := ffi_open("ucrtbase.dll")\nalloc fn_abs := ffi_sym(lib, "abs")\nemit ffi_call(fn_abs, "i32:i32", [-42])\nffi_close(lib)',
         runnable: false,
@@ -2384,7 +2452,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'none',
         raises: [
             'TypeError: `lib` is not an int.',
-            'ValueError: FFI is unavailable on this target.'
+            'SystemError.Unsupported: there is no FFI here (JavaScript, the VM on Linux).'
         ],
         example: 'alloc lib := ffi_open("kernel32.dll")\nffi_close(lib)',
         runnable: false,
@@ -2402,7 +2470,8 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'int',
         raises: [
             'TypeError: `size` is not an int.',
-            'ValueError: `size` is negative, allocation fails, or FFI is unavailable.'
+            'ValueError: `size` is negative, or there is not enough memory.',
+            'SystemError.Unsupported: there is no FFI here (JavaScript, the VM on Linux).'
         ],
         example: 'alloc p := ffi_alloc(8)\nemit p != 0                   # → true\nemit ffi_read(p, "i64", 0)    # → 0\nffi_free(p)',
         see: ['ffi_free', 'ffi_read', 'ffi_write', 'ffi_call']
@@ -2419,7 +2488,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'none',
         raises: [
             'TypeError: `ptr` is not an int.',
-            'ValueError: FFI is unavailable on this target.'
+            'SystemError.Unsupported: there is no FFI here (JavaScript, the VM on Linux).'
         ],
         example: 'alloc p := ffi_alloc(16)\nffi_free(p)\nffi_free(0)\nemit "freed"                  # → freed',
         see: ['ffi_alloc', 'ffi_read', 'ffi_write']
@@ -2440,7 +2509,8 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'any',
         raises: [
             'TypeError: `ptr` or `offset` is not an int, or `kind` is neither a string nor an int.',
-            'ValueError: `ptr` is 0, `kind` is unknown or negative, or FFI is unavailable.'
+            'ValueError: `ptr` is 0, or `kind` is unknown or negative.',
+            'SystemError.Unsupported: there is no FFI here (JavaScript, the VM on Linux).'
         ],
         example: 'alloc p := ffi_alloc(16)\nffi_write(p, "i32", 0, -42)\nffi_write(p, "cstr", 4, "hi")\nemit ffi_read(p, "i32", 0)    # → -42\nemit ffi_read(p, "cstr", 4)   # → hi\nemit ffi_read(p, 2, 4)        # → [104, 105]\nffi_free(p)',
         see: ['ffi_write', 'ffi_alloc', 'ffi_free']
@@ -2462,7 +2532,8 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'none',
         raises: [
             'TypeError: `ptr` or `offset` is not an int, `kind` is not a string, or `value` does not match `kind`.',
-            'ValueError: `ptr` is 0, `kind` is unknown, or FFI is unavailable.'
+            'ValueError: `ptr` is 0, or `kind` is unknown.',
+            'SystemError.Unsupported: there is no FFI here (JavaScript, the VM on Linux).'
         ],
         example: 'alloc p := ffi_alloc(16)\nffi_write(p, "u16", 0, 1000)\nffi_write(p, "bytes", 4, to_bytes([65, 66, 0]))\nemit ffi_read(p, "u16", 0)    # → 1000\nemit ffi_read(p, "cstr", 4)   # → AB\nffi_free(p)',
         see: ['ffi_read', 'ffi_alloc', 'ffi_free']
@@ -2482,9 +2553,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'int',
         raises: [
             'TypeError: `sig` is not a string, or `fn` is not callable.',
-            'ValueError: `sig` is invalid, more than 6 argument types are given, all 64 callback slots are in use, or FFI callbacks are unavailable on this target (such as JavaScript).'
+            'ValueError: `sig` is invalid, more than 6 argument types are given, or all 64 callback slots are in use.',
+            'SystemError.Unsupported: there is no FFI here (JavaScript, the VM on Linux).'
         ],
-        platform: 'Supported on native Windows x86-64, VM, and `--target c` on all platforms; JavaScript raises `ValueError`.',
+        platform: 'Supported on native Windows x86-64, VM, and `--target c` on all platforms; JavaScript raises `SystemError.Unsupported`.',
         example: 'proc add(a, b) {\n    return a + b\n}\nalloc cb := ffi_callback("i32:i32,i32", add)\nemit ffi_call(cb, "i32:i32,i32", [10, 32])\nffi_callback_free(cb)',
         runnable: false,
         see: ['ffi_callback_free', 'ffi_call', 'ffi_sym']
@@ -2503,9 +2575,10 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'none',
         raises: [
             'TypeError: `cb_ptr` is not an int.',
-            'ValueError: `cb_ptr` is not an active callback pointer, or FFI callbacks are unavailable on this target (such as JavaScript).'
+            'ValueError: `cb_ptr` is not an active callback pointer.',
+            'SystemError.Unsupported: there is no FFI here (JavaScript, the VM on Linux).'
         ],
-        platform: 'Supported on native Windows x86-64, VM, and `--target c` on all platforms; JavaScript raises `ValueError`.',
+        platform: 'Supported on native Windows x86-64, VM, and `--target c` on all platforms; JavaScript raises `SystemError.Unsupported`.',
         example: 'proc on_tick(n) {\n    return n + 1\n}\nalloc cb := ffi_callback("i32:i32", on_tick)\nffi_callback_free(cb)\nffi_callback_free(0)',
         runnable: false,
         see: ['ffi_callback', 'ffi_call']

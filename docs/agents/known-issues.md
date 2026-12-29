@@ -19,8 +19,8 @@ and so behaves like the x86-64 column. Two things differ:
 | Recursion depth | 1,048,576 calls | one to two million small frames | about 800,000 small frames | engine's limit (about 7,000 in Node) |
 | Tail calls (`return f(...)`) | top-level and static-import procs outside `try` | yes | top-level and static-import procs outside `try` | only a proc that calls itself |
 | Sockets, pty | yes | yes | yes | no (raise) |
-| Window, sound | yes (when `omg` is x64-built) | yes | no (ValueError) | no (raise) |
-| Native C FFI (`ffi_*`) | full on Windows and macOS and where omg was built through C; on Linux `ffi_open` and `ffi_sym` raise ValueError | full; on Linux with the C library of the system | full (all 10 builtins on Windows, Linux, macOS; `-ldl` on POSIX) | no (ValueError) |
+| Window, sound | yes (when `omg` is x64-built) | yes | no (raise) | no (raise) |
+| Native C FFI (`ffi_*`) | full on Windows and macOS and where omg was built through C; on Linux `ffi_open` and `ffi_sym` raise | full; on Linux with the C library of the system | full (all 10 builtins on Windows, Linux, macOS; `-ldl` on POSIX) | no (raise) |
 
 Deep recursion fails cleanly everywhere with a catchable RuntimeError,
 and so does comparing two values that contain themselves.
@@ -57,7 +57,7 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 
 ## Windows
 
-- `terminal_settings` raises ValueError, and through C `fork` and `tcp_pair` as
+- `terminal_settings` raises `SystemError.Unsupported`, and through C `fork` and `tcp_pair` `Unsupported` of their group as
   well. As machine code `fork` raises it after `ffi_open` or `ffi_alloc`. A copy has no
   locks of files, no window and no sound of the program's
   ([ADR 71](../adr/0071-copies-on-windows.md)).
@@ -80,7 +80,7 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 - A call to a never-defined proc compiles and fails only when reached
   (use `omg --check` to catch undefined names and static-module
   export/arity errors without running).
-- `subprocess` of a program that cannot be started raises ValueError
+- `subprocess` of a program that cannot be started raises a ProcessError
   everywhere.
 - Module exports are value snapshots.
 
