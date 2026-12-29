@@ -53,6 +53,10 @@ larger changes are listed; the pull requests have the rest.
   computer that does not come back twice in a row sleeps only lightly from then on
   ([ADR 58](docs/adr/0058-how-deeply-a-processor-sleeps.md)). The report of a stick says each minute what
   the processor and the battery did. Tried with an imitated processor only.
+- K48. The brightness of the screen can be changed, with the keys of a notebook, the sun in the
+  bar or `omg-power light`, on Intel's graphics and on older notebooks whose tables do it. The light
+  goes off while the computer sleeps, with the lid closed, and a minute after the screen was
+  locked ([guide](tools/power/README.md#the-light-of-the-screen)). No real screen has done it yet.
 - G54. Films in VP9 with 10 and 12 bits play, and what only the film's file (MKV, MP4) says about
   HDR counts. VP9 is decoded on several processors: on four of them a picture of 1920x1080 takes 12
   to 14 ms in place of 21 to 32, and one of 3840x2160 36 to 49 in place of 76 to 80. Films larger
