@@ -429,6 +429,7 @@ assert_eq "a body that ends when the connection does is read whole" "200 text/pl
 all there is" "$(br fetch $BR_AT/until-close)"
 assert_eq "an error status still has a body" "404 text/plain $BR_AT/missing
 nothing here" "$(br fetch $BR_AT/missing)"
+assert_eq "a server cannot say for ever what kind of answer comes" "failed: the connection was lost" "$(br fetch $BR_AT/heads)"
 assert_contains "a server that is not there is reported" "failed: could not connect" \
     "$(br fetch http://127.0.0.1:19970/)"
 
