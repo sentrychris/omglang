@@ -104,6 +104,7 @@ A [byte list](03-language-tour.md#byte-lists) holds numbers from 0 to 255 in one
 | `to_bytes(x)` | a new byte list from a list of integers 0–255, from the UTF-8 bytes of a string, or a copy of a byte list |
 | `bytes_repeat(value, n)` | a new byte list holding `value` (0–255) `n` times; SystemError.Limit when there is not so much memory |
 | `bytes_copy(src, from, dst, to, count)` | copy `count` bytes of byte list `src`, from index `from`, into byte list `dst` at index `to` |
+| `bytes_find(b, what)` / `bytes_find(b, what, from)` | where a byte (0 to 255), a text or some bytes stand first in the byte list `b`, looking from index `from` on; `-1` if nowhere |
 | `value_to_bytes(v)` | any value as a byte list, to send or keep it; objects need `value_to_bytes(v, [Class, ...])` |
 | `bytes_to_value(b)` | the value again; `bytes_to_value(b, [Class, ...])` with the same classes |
 | `bytes_shared(n)` | a byte list of `n` zeros that this program and the copies that `fork()` makes of it have together; its length cannot change |
