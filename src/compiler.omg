@@ -3312,12 +3312,13 @@ alloc cc_current_file := ""
 alloc cc_top_level_declared := {}
 
 # Cache of compiled imports: dict mapping resolved_path ->
-# [prefix, exports, func_exports_dict, all_exports_dict]
+# [prefix, exports, func_exports_dict, all_exports_dict, where it has run, its code]
 # where `exports` is a list of [name, kind] pairs. Subsequent imports of
 # the same module reuse the cached prefix and exports without re-inlining
 # the module body — matching the Rust compiler's behaviour and keeping
 # bytecode size proportional to the number of *distinct* modules rather
-# than the number of import sites.
+# than the number of import sites. The last two are for modules that are imported in
+# a block, see cc_reach_module.
 alloc cc_loaded_modules := {}
 
 # Direct-call arity table: dict mapping mangled_name -> param_count.
@@ -7638,6 +7639,13 @@ proc compile_node(node: List): Bool {
 }
 
 alloc cc_open_blocks := 0      # blocks around what is being compiled
+alloc cc_blocks := []          # a name for each of them, that of the top level first
+alloc cc_block_count := 0
+
+proc cc_enter_block() {
+    cc_block_count := cc_block_count + 1
+    append(cc_blocks, "" + cc_block_count)
+}
 
 proc compile_block_node(block: List): Bool {
     if block[0] == "block" {
@@ -7645,12 +7653,16 @@ proc compile_block_node(block: List): Bool {
         alloc i := 0
         alloc n := length(stmts)
         cc_open_blocks := cc_open_blocks + 1
+        cc_enter_block()
         append(cc_ahead, cc_classes_of(stmts))
+        alloc loads := cc_block_imports and length(cc_local_scopes) == 1 and cc_for_depth == 0 and length(cc_loop_starts) == 0
         loop i < n {
+            if loads { cc_load_for_procs(stmts[i], cc_many) }
             compile_stmt(stmts[i])
             i := i + 1
         }
         list_pop(cc_ahead)
+        list_pop(cc_blocks)
         cc_open_blocks := cc_open_blocks - 1
         return false
     }
@@ -8914,9 +8926,9 @@ proc cc_resolve_import_path(raw_path: String, from_file: String): String {
 }
 
 # A module's own code runs once, at the top level, where its variables are
-# globals. That is where the first import of it stands, unless that is in
-# a proc or a loop: then it runs before the statement at the top level which
-# has the proc or loop. So this comes before each of those. `inside`: is
+# globals. That is where the first import of it is reached, unless that is in
+# a proc or a loop: then it runs before the statement which has the proc or
+# loop. So this comes before each statement that is in none. `inside`: is
 # `node`, a piece of the tree, part of a proc or a loop?
 proc cc_load_for_procs(node, inside: Bool) {
     if type_of(node) != 5 or length(node) == 0 {
@@ -8926,12 +8938,12 @@ proc cc_load_for_procs(node, inside: Bool) {
         if node[0] == "import" and length(node) == 4 {
             if inside {
                 alloc resolved := cc_resolve_import_path(node[1], cc_current_file)
-                if cc_is_loading(resolved) == false and cc_find_loaded(resolved) == false {
-                    cc_load_module(node[1], resolved, node[3])
-                }
+                if cc_is_loading(resolved) == false { cc_reach_module(node[1], resolved, node[3]) }
             }
             return false
         }
+        # The statements in it get their own turn.
+        if node[0] == "block" and inside == false { return false }
         if node[0] == "func" or node[0] == "anon_func" or node[0] == "class" or node[0] == "loop" or node[0] == "for" {
             inside := true
         }
@@ -8943,10 +8955,104 @@ proc cc_load_for_procs(node, inside: Bool) {
     }
 }
 
-# Compile an `import "path" as alias`.  Each distinct module is inlined
-# at most once across the whole compilation; subsequent imports of the
-# same path reuse the cached prefix and exports to emit only the
-# alias-binding namespace dict.
+# --- Files whose import may be passed over -----------------------------------
+#
+# An import in a block (`if`, `match`, `try`) may never be reached, or only after another one
+# further down has been. The code of a file whose first import stands in one is made once
+# and kept. It is put in at each import before which it has perhaps not run, behind a test
+# of a variable that says whether it has. So a file runs where an import of it is first
+# reached, and if it ends with an error, the next import runs it from its beginning.
+#
+# For each such file there are the blocks in which it has run for certain from here on (entry 4: the
+# names of the blocks): in what stands around them it may not have. In the code that is kept there is
+# an instruction ["REACH", [file, blocks]] where that file imports another one: what has run
+# already is another thing at each place where the code is put.
+
+alloc cc_apart := false        # do we make code that is kept?
+alloc cc_ran_flags := []       # the variables that say whether a file has run
+
+# From here on the code of this file has run.
+proc cc_reach_module(path: String, resolved: String, line: Int) {
+    if cc_find_loaded(resolved) == false {
+        if cc_apart == false and length(cc_blocks) == 1 {
+            cc_load_module(path, resolved, line)
+            cc_loaded_modules[resolved][4][cc_blocks[0]] := true
+            return none
+        }
+        cc_load_apart(path, resolved, line)
+    }
+    cc_current_line := line
+    if cc_apart { cc_emit(["REACH", [resolved, cc_blocks[:]]]) } else { cc_put_module(resolved, cc_blocks) }
+}
+
+proc cc_load_apart(path: String, resolved: String, line: Int) {
+    alloc saved := [cc_code, cc_lines, cc_blocks, cc_open_blocks, cc_apart]
+    cc_code := []
+    cc_lines := []
+    cc_blocks := []
+    cc_open_blocks := 0
+    cc_apart := true
+    cc_load_module(path, resolved, line)
+    cc_loaded_modules[resolved][5] := [cc_code, cc_lines, "__omg_ran" + cc_loaded_modules[resolved][0]]
+    cc_code := saved[0]
+    cc_lines := saved[1]
+    cc_blocks := saved[2]
+    cc_open_blocks := saved[3]
+    cc_apart := saved[4]
+}
+
+# Put the code of a file here, in these blocks, unless it has run in one of them.
+proc cc_put_module(resolved: String, blocks: [String]) {
+    alloc entry: List := cc_find_loaded(resolved)
+    for block in blocks { if has_key(entry[4], block) { return none } }
+    entry[4][blocks[-1]] := true
+    alloc [code, lines, flag] := entry[5]
+    if (flag in cc_ran_flags) == false { append(cc_ran_flags, flag) }
+    cc_emit(["LOAD", flag])
+    alloc not_yet := cc_placeholder("JUMP_IF_FALSE")
+    alloc over := cc_placeholder("JUMP")
+    cc_patch(not_yet, length(cc_code))
+    cc_block_count := cc_block_count + 1
+    alloc here := "" + cc_block_count + ":"      # its blocks are other ones at each place
+    alloc at := list_repeat(0, length(code) + 1)
+    alloc jumps := []
+    for i, instr in code {
+        at[i] := length(cc_code)
+        if instr[0] == "REACH" {
+            cc_put_module(instr[1][0], blocks + [here + block for block in instr[1][1]])
+            continue
+        }
+        if instr[0] == "JUMP" or instr[0] == "JUMP_IF_FALSE" or instr[0] == "SETUP_EXCEPT" { append(jumps, length(cc_code)) }
+        append(cc_code, instr)
+        append(cc_lines, lines[i])
+    }
+    at[length(code)] := length(cc_code)
+    for jump in jumps { cc_patch(jump, at[cc_code[jump][1]]) }
+    cc_emit(["PUSH_BOOL", true])
+    cc_emit(["STORE_LOCAL", flag])
+    cc_patch(over, length(cc_code))
+}
+
+# An import that is never compiled, as in `if false { ... }`: the file is read as at any
+# other import, so what is wrong with it is an error here too, and nothing of it is kept.
+proc cc_check_import(path: String, line: Int) {
+    alloc resolved := cc_resolve_import_path(path, cc_current_file)
+    if cc_is_loading(resolved) { cc_import_error("recursive import of '" + resolved + "'", line) }
+    if cc_find_loaded(resolved) != false { return none }
+    alloc loaded := {**cc_loaded_modules}
+    alloc procs := length(cc_pending_funcs)
+    alloc points := length(cc_cover_points)
+    alloc place := cc_current_line
+    cc_load_apart(path, resolved, line)
+    cc_current_line := place
+    cc_loaded_modules := loaded
+    cc_pending_funcs := cc_pending_funcs[:procs]
+    cc_cover_points := cc_cover_points[:points]
+}
+
+# Compile an `import "path" as alias`.  Each distinct module is compiled
+# once; subsequent imports of the same path reuse the cached prefix and
+# exports to emit only the alias-binding namespace dict.
 proc compile_import(path: String, alias: String, line: Int) {
     alloc resolved := cc_resolve_import_path(path, cc_current_file)
 
@@ -8954,14 +9060,9 @@ proc compile_import(path: String, alias: String, line: Int) {
         cc_import_error("recursive import of '" + resolved + "'", line)
     }
 
-    # No re-inlining: the procs of a module that is loaded are already in
-    # the function table and its `alloc`s already executed.
+    # In a proc it has run already, see cc_load_for_procs.
+    if length(cc_local_scopes) == 1 { cc_reach_module(path, resolved, line) }
     alloc cached := cc_find_loaded(resolved)
-    alloc first := cached == false
-    if first {
-        cc_load_module(path, resolved, line)
-        cached := cc_find_loaded(resolved)
-    }
     alloc prefix := cached[0]
     alloc exports := cached[1]
     alloc func_exports := cached[2]
@@ -8976,14 +9077,6 @@ proc compile_import(path: String, alias: String, line: Int) {
     # import site so each alias gets its own frozen-dict binding.
     alloc i := 0
     alloc ne := length(exports)
-    if cached[4] and first == false {
-        # The code of the module stands in a block that may not have run. Its
-        # procs are here all the same.
-        for ex in exports {
-            if ex[1] == "func" { cc_emit(["MAKE_FUNC", prefix + ex[0]]) }
-            if ex[1] == "given" { cc_make_if_unset(prefix + ex[0]) }
-        }
-    }
     loop i < ne {
         alloc ex := exports[i]
         cc_emit(["PUSH_STR", ex[0]])
@@ -8997,20 +9090,6 @@ proc compile_import(path: String, alias: String, line: Int) {
     if length(cc_local_scopes) == 1 and has_key(cc_safe_aliases, alias) {
         cc_static_imports[alias] := [prefix, func_exports, cc_safe_aliases[alias], cached[3]]
     }
-}
-
-# A proc whose name is given another value somewhere has perhaps got that one already,
-# if the code of its module has run. So it is made only when nothing is there.
-proc cc_make_if_unset(name: String) {
-    alloc unset := cc_placeholder("SETUP_EXCEPT")
-    cc_emit(["LOAD", name])
-    cc_emit_simple("POP")
-    cc_emit_simple("POP_BLOCK")
-    alloc there := cc_placeholder("JUMP")
-    cc_patch(unset, length(cc_code))
-    cc_emit_simple("POP")
-    cc_emit(["MAKE_FUNC", name])
-    cc_patch(there, length(cc_code))
 }
 
 proc cc_tree_of(resolved: String): [List] {
@@ -9191,7 +9270,7 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
     alloc all_exports := ed[1]
     # Insert into the cache *before* recursing so a cycle sees the
     # partially-built entry rather than re-inlining.
-    cc_loaded_modules[resolved] := [prefix, exports, func_exports, all_exports, cc_open_blocks > 0]
+    cc_loaded_modules[resolved] := [prefix, exports, func_exports, all_exports, {}, false]
     append(cc_loading, resolved)
     # Compile the imported module's top-level statements inline at
     # this import site, with all globals prefixed. The file_idx swap
@@ -9543,6 +9622,7 @@ alloc cc_open_defers := []
 proc cc_close_defers() {
     loop length(cc_open_defers) > 0 {
         alloc [setup, last, line, imported] := list_pop(cc_open_defers)
+        list_pop(cc_blocks)
         cc_static_imports := imported
         cc_try_depth := cc_try_depth - 1
         cc_finish_finally(setup, last, [false], cc_local_scopes[-1], line)
@@ -10925,6 +11005,7 @@ proc compile_stmt(stmt: List): Bool {
         alloc try_line := stmt[-1]
         if is_open_try(stmt) {
             append(cc_open_defers, [cc_placeholder("SETUP_EXCEPT"), fin_body, try_line, {**cc_static_imports}])
+            cc_enter_block()        # what follows may not be reached before the block runs
             cc_try_depth := cc_try_depth + 1
             return false
         }
@@ -11697,6 +11778,10 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     cc_current_line := 0
     cc_loaded_modules := {}
     cc_open_blocks := 0
+    cc_blocks := ["0"]
+    cc_block_count := 0
+    cc_apart := false
+    cc_ran_flags := []
     cc_loading := []
     cc_made_early := {}
     cc_proc_arity := {}
@@ -11785,6 +11870,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
             pre_code := pre_code + [["PUSH_INT", 0], ["STORE_LOCAL", "__omg_cls_id_seq"]]
         }
     }
+    for flag in cc_ran_flags { pre_code := pre_code + [["PUSH_BOOL", false], ["STORE_LOCAL", flag]] }
     if cc_cover_file != "" { pre_code := cc_make_cover() + pre_code }
     if length(pre_code) > 0 {
         cc_code := pre_code + cc_rebase(cc_code, length(pre_code))
@@ -12390,6 +12476,10 @@ proc compile_reset() {
     cc_current_file := ""
     cc_loaded_modules := {}
     cc_open_blocks := 0
+    cc_blocks := ["0"]
+    cc_block_count := 0
+    cc_apart := false
+    cc_ran_flags := []
     cc_loading := []
     cc_try_depth := 0
     cc_loop_try_depth := []
@@ -12913,6 +13003,7 @@ proc chk_stmt(stmt: List): Bool {
         return false
     }
     if kind == "import" {
+        if chk_noting { cc_check_import(stmt[1], stmt[3]) }
         chk_declare(stmt[2])
         return false
     }
