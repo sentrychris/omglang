@@ -914,6 +914,26 @@ the kernel a network card ([its README](../../tools/wifi/README.md),
 - `client.omg` is for all programs that want to know or do something, also
   the desktop (`tools/desktop/wireless.omg`, for the bar and the settings).
 
+## Bluetooth: `tools/bluetooth/`
+
+`omg-bluetooth`, a service with keyboards and mice, for adapters on USB
+([its README](../../tools/bluetooth/README.md),
+[ADR 0068](../adr/0068-bluetooth-in-two-programs.md)). Suite: `tests/run.sh bluetooth`.
+
+- It is built like Wi-Fi: a program without rights reads what strangers send
+  (`lib/apart.omg`), and the service checks each of its messages. It never gets
+  a key. A new command for the adapter has to be in the table there.
+- Nothing in `lib/` waits or asks for the time except through
+  `tools/wifi/lib/jobs.omg`.
+- Lengths that come from the air: take a part with `hci.part`, which raises when
+  it is not all there. A slice (`b[4:8]`) is cut silently.
+- `tests/bluetooth/devices.expected` is a story of what happens. Write it again after a
+  change that is meant, and read the difference. Then
+  `hostile.omg SEED 45` with a few new seeds.
+- Our imitated devices agree with us also where both are wrong. What concerns
+  the protocols is tried against Bumble too
+  ([how](../../tests/bluetooth/README.md#against-bumble)).
+
 ## Game Boy, Game Boy Color & Game Boy Advance emulator: `tools/gb/`
 
 `omggb.omg` (unified CLI + 59.73 FPS GUI/audio/TCP Game Link frontend),
