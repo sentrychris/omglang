@@ -47,7 +47,14 @@ Translations were not read by native speakers.
   power, calibration, how strong a signal is.
 - It works against the real hostapd (imitated air) with WPA2, WPA3 and without a password. Intel's
   cards do 802.11n and 802.11ac (up to 433 Mbit/s in the air) since 29 December 2026, so far only with
-  the imitated card, and the card does the cipher since the same day; the MT7601U still has the rates of 802.11g (54 Mbit/s). Next: how fast the real 9461 is (`omg-wifi` says it, and the line
+  the imitated card, and the card does the cipher since the same day; the MT7601U still has the rates of 802.11g (54 Mbit/s).
+- Since 29 December there are also the AX101 and AX201 beside processors of the 10th and 11th generation, and the
+  AX200, with two antennas (867 Mbit/s) and seven files instead of one. **No real one has been tried.** Linux's
+  driver takes the imitated ones for real and gives them the same orders. When somebody has one: `wifi.log`
+  names the kind (`kind 354, radio 10a100` is an AX201, `kind 340` an AX200), and `802.11ac, 80 MHz, two
+  antennas` in the story of a try says that it works as it should. `why` in `needs()` of `lib/intel.omg` is what
+  somebody with a newer card reads (AX210, AX211, `radio … 10d…`): those start in another way.
+- Next: how fast the real 9461 is (`omg-wifi` says it, and the line
   `after a minute` in the log), then other chips (RTL8188EU, AR9271, MT7612U), OWE.
 - What reads frames of strangers is a program without rights since the same day (`omg-wifi
   --station`, [decision 50](../adr/0050-what-strangers-send-has-no-rights.md)). A new thing that the
