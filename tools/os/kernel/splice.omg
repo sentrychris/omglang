@@ -1,0 +1,360 @@
+# tools/os/kernel/splice.omg
+#
+# splice, tee and vmsplice (raw-mode x86-64): moving what is in a pipe to another open file,
+# or into a pipe, without a buffer of the program in between.
+#
+# Between two pipes the bytes go straight from one ring to the other. Everything else goes
+# through a piece of memory that the program gets for as long as the call lasts, so whatever
+# read and write can do with a descriptor works here too. What is taken out of a pipe stays in
+# it until it has arrived: if a disk is full or a connection has ended, nothing is lost.
+#
+# Meanwhile nobody else may take from that pipe, or the same bytes would arrive twice
+# (PIPE_TAKER), and nobody else may put into one that is being filled, or there would be no
+# room for what has been read already (PIPE_GIVER). Linux holds the lock of the pipe then.
+
+alloc SPLICE_NOWAIT    := 2
+alloc SPLICE_KNOWN     := 15              # the others are only wishes
+alloc SPLICE_PIECE     := 65536           # moved at a time
+alloc SPLICE_MOST      := 0x7FFFF000      # and in one call
+
+# What Linux can read from in this way.
+proc splice_reads(d) {
+    alloc kind := __peek64(d + FD_KIND)
+    alloc file := __peek64(d + FD_FILE)
+    if kind == FD_DEVICE { return file == DEV_ZERO or file == DEV_RANDOM or file == DEV_FULL }
+    return kind == FD_DISK or kind == FD_BLOCK or kind == FD_TEXT or splice_talks(kind)
+}
+
+# And write to.
+proc splice_writes(d) {
+    alloc kind := __peek64(d + FD_KIND)
+    alloc file := __peek64(d + FD_FILE)
+    if kind == FD_DEVICE { return file == DEV_ZERO or file == DEV_NULL }
+    return kind == FD_DISK or kind == FD_BLOCK or kind == FD_TEXT or splice_talks(kind)
+}
+
+proc splice_talks(kind) {
+    return kind == FD_SOCKET or kind == FD_LOCAL or kind == FD_PTY or kind == FD_PTY_MASTER or kind == FD_CONSOLE
+}
+
+proc splice_can(d, writing) {
+    alloc kind := __peek64(d + FD_KIND)
+    if kind == FD_SOCKET or kind == FD_LOCAL or kind == FD_CONSOLE { return 1 }
+    alloc how := __peek64(d + FD_FLAGS) & O_ACCMODE
+    return how != (writing ? O_RDONLY : O_WRONLY)
+}
+
+# Program p has one side of the pipe for itself, `side` is PIPE_TAKER or PIPE_GIVER. Returns 0
+# or an error.
+proc pipe_claim(p, pipe, side) {
+    alloc flags := hal_irq_save()
+    alloc r := 0
+    loop __peek64(pipe + side) != 0 and r == 0 {
+        if called_away(p) != 0 { r := CALL_AGAIN } else { sched_wait(pipe, -1) }
+    }
+    if r == 0 { __poke64(pipe + side, p) }
+    hal_irq_restore(flags)
+    return r
+}
+
+proc pipe_unclaim(pipe, side) {
+    alloc flags := hal_irq_save()
+    __poke64(pipe + side, 0)
+    sched_wake(pipe)
+    return hal_irq_restore(flags)
+}
+
+# With interrupts off: wait until something is in the pipe, or, with `room`, until something
+# fits into it. Returns 0, also when nobody will ever write to it any more, or an error.
+proc pipe_until(p, pipe, room, nowait) {
+    loop 1 {
+        if room {
+            if __peek64(pipe + PIPE_READERS) == 0 {
+                signal_no_reader(p)
+                return 0 - EPIPE
+            }
+            if pipe_used(pipe) < pipe_room(pipe) { return 0 }
+        } elif pipe_used(pipe) > 0 or __peek64(pipe + PIPE_WRITERS) == 0 {
+            return 0
+        }
+        if nowait { return 0 - EAGAIN }
+        if called_away(p) != 0 { return CALL_AGAIN }
+        sched_wait(pipe, -1)
+    }
+    return 0
+}
+
+# With interrupts off: n bytes are gone from the pipe, or have come into it.
+proc pipe_took(pipe, n) {
+    __poke64(pipe + PIPE_TAIL, __peek64(pipe + PIPE_TAIL) + n)
+    sched_wake(pipe)
+    return poll_wake_for(pipe, POLL_OUT)
+}
+
+proc pipe_gave(pipe, n) {
+    __poke64(pipe + PIPE_HEAD, __peek64(pipe + PIPE_HEAD) + n)
+    sched_wake(pipe)
+    return poll_wake_for(pipe, POLL_IN)
+}
+
+# === From One Pipe to Another ===============================================
+
+# With `stays` the bytes stay in the first one as well (tee).
+proc splice_pipes(p, from, to, n, nowait, stays) {
+    if from == to {
+        return 0 - EINVAL
+    }
+    alloc flags := hal_irq_save()
+    alloc r := 0
+    loop 1 {
+        r := pipe_until(p, from, 0, nowait)
+        if r == 0 { r := pipe_until(p, to, 1, nowait) }
+        if r != 0 { break }
+        alloc held := __peek64(from + PIPE_TAKER) != 0 ? from : (__peek64(to + PIPE_GIVER) != 0 ? to : 0)
+        if held == 0 {
+            # The first one can have been emptied while we waited for the other.
+            if pipe_used(from) > 0 or __peek64(from + PIPE_WRITERS) == 0 { break }
+        } elif called_away(p) != 0 {
+            r := CALL_AGAIN
+            break
+        } else {
+            sched_wait(held, -1)
+        }
+    }
+    if r == 0 {
+        n := min2(n, min2(pipe_used(from), pipe_room(to) - pipe_used(to)))
+        alloc a := __peek64(from + PIPE_TAIL)
+        alloc b := __peek64(to + PIPE_HEAD)
+        loop r < n {
+            alloc x := (a + r) & (pipe_room(from) - 1)
+            alloc y := (b + r) & (pipe_room(to) - 1)
+            alloc part := min2(n - r, min2(pipe_room(from) - x, pipe_room(to) - y))
+            mem_copy(__peek64(to + PIPE_RING) + y, __peek64(from + PIPE_RING) + x, part)
+            r += part
+        }
+        if n > 0 {
+            if stays == 0 { pipe_took(from, n) }
+            pipe_gave(to, n)
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# === From a Pipe to Something Else ==========================================
+
+# To the place `to` of it, or where it stands if that is -1. Waits only for the first bytes.
+proc splice_out(p, pipe, fdout, to, n, nowait) {
+    alloc r := pipe_claim(p, pipe, PIPE_TAKER)
+    if r != 0 {
+        return r
+    }
+    alloc size := min2((n + 4095) & (-4096), SPLICE_PIECE)
+    alloc room := sys_mmap(p, 0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    alloc done := 0
+    if __ult(room, USER_END) == 0 { r := room }
+    loop r >= 0 and done < n {
+        alloc flags := hal_irq_save()
+        r := pipe_until(p, pipe, 0, nowait or done > 0)
+        alloc part := min2(min2(n - done, size), pipe_used(pipe))
+        if r == 0 and part > 0 { r := pipe_look(p, pipe, room, part, 0) }
+        hal_irq_restore(flags)
+        if r <= 0 { break }
+        if to < 0 { r := sys_write(p, fdout, room, part) } else { r := sys_move_at(p, fdout, room, part, to + done, OF_WRITE) }
+        if r <= 0 { break }
+        flags := hal_irq_save()
+        pipe_took(pipe, r)
+        hal_irq_restore(flags)
+        done += r
+        if called_away(p) != 0 { break }
+    }
+    if __ult(room, USER_END) != 0 { sys_munmap(p, room, size) }
+    pipe_unclaim(pipe, PIPE_TAKER)
+    return done > 0 ? done : r
+}
+
+# === From Something Else into a Pipe ========================================
+
+# As much as there is and fits, and it waits until that is anything. From the place `at`, or
+# where the descriptor stands if that is -1.
+proc splice_in(p, fdin, at, pipe, n, nowait) {
+    alloc r := pipe_claim(p, pipe, PIPE_GIVER)
+    if r != 0 {
+        return r
+    }
+    alloc flags := hal_irq_save()
+    r := pipe_until(p, pipe, 1, nowait)
+    n := min2(n, pipe_room(pipe) - pipe_used(pipe))
+    hal_irq_restore(flags)
+    if r == 0 {
+        alloc size := (n + 4095) & (-4096)
+        alloc room := sys_mmap(p, 0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+        r := room
+        if __ult(room, USER_END) != 0 {
+            alloc d := fd_ptr(p, fdin)
+            alloc kind := d != 0 ? __peek64(d + FD_KIND) : FD_NONE
+            if at >= 0 {
+                r := sys_move_at(p, fdin, room, n, at, OF_READ)
+            } elif kind == FD_SOCKET or kind == FD_LOCAL {
+                r := sock_recv(p, d, room, n, 0, nowait ? MSG_DONTWAIT : 0, 0, 0)
+            } else {
+                r := sys_read(p, fdin, room, n)
+            }
+            if r > 0 { r := pipe_put(p, pipe, 1, __peek64(p + P_AS), room, r, 1, 0) }
+            sys_munmap(p, room, size)
+        }
+    }
+    pipe_unclaim(pipe, PIPE_GIVER)
+    return r
+}
+
+# === The Calls ==============================================================
+
+proc splice_pipe_of(d) {
+    return fd_is_pipe(__peek64(d + FD_KIND)) ? __peek64(d + FD_FILE) : 0
+}
+
+proc sys_splice(p, fdin, uin, fdout, uout, n, how) {
+    if n == 0 {
+        return 0
+    }
+    if (how & 0xFFFFFFFF & (-1 ^ SPLICE_KNOWN)) != 0 {
+        return 0 - EINVAL
+    }
+    alloc from := fd_ptr(p, fdin)
+    alloc to := fd_ptr(p, fdout)
+    if from == 0 or to == 0 {
+        return 0 - EBADF
+    }
+    alloc a := splice_pipe_of(from)
+    alloc b := splice_pipe_of(to)
+    if (a != 0 and uin != 0) or (b != 0 and uout != 0) {
+        return 0 - ESPIPE
+    }
+    alloc at := uin != 0 ? splice_place(p, uin) : 0
+    alloc into := uout != 0 ? splice_place(p, uout) : 0
+    if at == 0 - EFAULT or into == 0 - EFAULT {
+        return 0 - EFAULT
+    }
+    if splice_can(from, 0) == 0 or splice_can(to, 1) == 0 {
+        return 0 - EBADF
+    }
+    n := __ult(SPLICE_MOST, n) != 0 ? SPLICE_MOST : n
+    alloc nowait := (how & SPLICE_NOWAIT) != 0
+    if a != 0 and b != 0 {
+        if ((__peek64(from + FD_FLAGS) | __peek64(to + FD_FLAGS)) & O_NONBLOCK) != 0 { nowait := 1 }
+        return splice_pipes(p, a, b, n, nowait, 0)
+    }
+    alloc r := 0 - EINVAL
+    if a != 0 {
+        if uout != 0 and (into < 0 or fd_has_place(__peek64(to + FD_KIND)) == 0) { return 0 - EINVAL }
+        if (__peek64(to + FD_FLAGS) & O_APPEND) != 0 or splice_writes(to) == 0 { return 0 - EINVAL }
+        if (__peek64(from + FD_FLAGS) & O_NONBLOCK) != 0 { nowait := 1 }
+        r := splice_out(p, a, fdout, uout != 0 ? into : -1, n, nowait)
+        if r > 0 and uout != 0 { copy_goes_on(p, fdout, uout, into + r) }
+    } elif b != 0 {
+        if uin != 0 and (at < 0 or fd_has_place(__peek64(from + FD_KIND)) == 0) { return 0 - EINVAL }
+        if splice_reads(from) == 0 { return 0 - EINVAL }
+        if (__peek64(to + FD_FLAGS) & O_NONBLOCK) != 0 { nowait := 1 }
+        r := splice_in(p, fdin, uin != 0 ? at : -1, b, n, nowait)
+        if r > 0 and uin != 0 { copy_goes_on(p, fdin, uin, at + r) }
+    }
+    return r
+}
+
+# The place that a program names, or -EFAULT. Below 0 it is none, which is said later.
+proc splice_place(p, uat) {
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, uat, 8) == 0 {
+        return 0 - EFAULT
+    }
+    alloc at := __peek64(buf)
+    return at < 0 ? -1 : at
+}
+
+proc sys_tee(p, fdin, fdout, n, how) {
+    if (how & 0xFFFFFFFF & (-1 ^ SPLICE_KNOWN)) != 0 {
+        return 0 - EINVAL
+    }
+    if n == 0 {
+        return 0
+    }
+    alloc from := fd_ptr(p, fdin)
+    alloc to := fd_ptr(p, fdout)
+    if from == 0 or to == 0 {
+        return 0 - EBADF
+    }
+    if splice_can(from, 0) == 0 or splice_can(to, 1) == 0 {
+        return 0 - EBADF
+    }
+    alloc a := splice_pipe_of(from)
+    alloc b := splice_pipe_of(to)
+    if a == 0 or b == 0 {
+        return 0 - EINVAL
+    }
+    alloc nowait := (how & SPLICE_NOWAIT) != 0 or ((__peek64(from + FD_FLAGS) | __peek64(to + FD_FLAGS)) & O_NONBLOCK) != 0
+    return splice_pipes(p, a, b, __ult(SPLICE_MOST, n) != 0 ? SPLICE_MOST : n, nowait, 1)
+}
+
+# From memory into a pipe, or with the end to read from, from there to memory. As on Linux only
+# the flag says that it shall not wait, and not how the pipe was opened.
+proc sys_vmsplice(p, fd, uvec, n, how) {
+    if (how & 0xFFFFFFFF & (-1 ^ SPLICE_KNOWN)) != 0 {
+        return 0 - EINVAL
+    }
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    if n < 0 or n > 1024 {
+        return 0 - EINVAL
+    }
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    alloc all := 0
+    alloc i := 0
+    loop i < n {
+        if copy_from_user(space, buf, uvec + i * 16, 16) == 0 { return 0 - EFAULT }
+        if __peek64(buf + 8) < 0 { return 0 - EINVAL }
+        all += __peek64(buf + 8)
+        i += 1
+    }
+    if all == 0 {
+        return 0
+    }
+    alloc pipe := splice_pipe_of(d)
+    if pipe == 0 {
+        return 0 - EBADF
+    }
+    alloc gives := __peek64(d + FD_KIND) != FD_PIPE_READ
+    alloc flags := hal_irq_save()
+    alloc r := pipe_until(p, pipe, gives, (how & SPLICE_NOWAIT) != 0)
+    hal_irq_restore(flags)
+    alloc done := 0
+    i := 0
+    loop i < n and r == 0 {
+        if copy_from_user(space, buf, uvec + i * 16, 16) == 0 {
+            r := 0 - EFAULT
+            break
+        }
+        alloc at := __peek64(buf)
+        alloc len := __peek64(buf + 8)
+        alloc moved := 0
+        loop moved < len and r == 0 {
+            alloc part := len - moved
+            if gives {
+                part := min2(part, pipe_room(pipe) - pipe_used(pipe))
+                if part > 0 { r := pipe_put(p, pipe, 0, space, at + moved, part, done == 0, 0) }
+            } else {
+                r := pipe_take(p, pipe, 0, at + moved, part, -1, 0)
+            }
+            if r <= 0 { break }
+            moved += r
+            r := 0
+        }
+        done += moved
+        if moved < len { break }
+        i += 1
+    }
+    return done > 0 ? done : r
+}

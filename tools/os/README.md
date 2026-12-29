@@ -187,7 +187,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/omgfs.omg`](omgfs.omg) | OMGFS 3 from the outside: makes, reads, changes and checks the filesystem in a disk image |
 | [`tools/os/image.omg`](image.omg) | The command for that: `ls`, `get`, `put`, `rm`, `check`, `mend` and `older` |
 | [`tools/os/firmware/`](firmware/) | `omg-start`: which system the firmware of the computer starts: see its [README](firmware/README.md) |
-| [`tools/os/foreign/`](foreign/) | `omg-mount`, which reads the disks of Windows (NTFS, BitLocker) and Linux (ext4, btrfs, XFS, LUKS, LVM): see its [README](foreign/README.md). It runs on Linux too |
+| [`tools/os/foreign/`](foreign/) | `omg-mount`, which reads the disks of Windows (NTFS, BitLocker), Linux (ext4, btrfs, XFS, LUKS, LVM) and Macs (APFS, HFS+): see its [README](foreign/README.md). It runs on Linux too |
 | [`tools/os/install/`](install/) | The installer `omg-install`, for a disk of the computer or an image file: see its [README](install/README.md) |
 | [`tools/os/sticks/`](sticks/) | `omg-sticks`, which opens, ejects and erases USB sticks: see its [README](sticks/README.md) |
 | [`tools/os/update/`](update/) | `omg-update`, update files and the keys that sign them, and the record of which system starts: see its [README](update/README.md) |
@@ -312,6 +312,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/usercopy.omg`](kernel/usercopy.omg) | Copying between the kernel and the program that has called it, straight at the program's addresses and without a lock |
 | [`tools/os/kernel/images.omg`](kernel/images.omg) | Which files the memory of a program came from, for `/proc/N/maps` and core files |
 | [`tools/os/kernel/maps.omg`](kernel/maps.omg) | Files in the memory of programs, and memory that programs share: reading a page when it is touched, telling the file which pages have changed, taking pages back when memory is short or the file ends earlier, and the system calls for memory |
+| [`tools/os/kernel/memfile.omg`](kernel/memfile.omg) | Files in memory that have no name (`memfd_create`), their mode and owner, and seals: what programs that share one promise not to do with it any more |
 | [`tools/os/kernel/pinned.omg`](kernel/pinned.omg) | Memory that has to stay: `mlock`, `mlockall` and their opposites, how much a program may have of that, and `VmLck` in `/proc` |
 | [`tools/os/kernel/proc.omg`](kernel/proc.omg) | Programs: the ELF loader, starting (`fork` and `execve` too), ending and killing them, their descriptors, and what goes between them and the console |
 | [`tools/os/kernel/threads.omg`](kernel/threads.omg) | Threads: what they share and what each has for itself, starting one, ending one or all, and `execve` in the middle of it |
@@ -328,7 +329,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/pipe.omg`](kernel/pipe.omg) | Pipes |
 | [`tools/os/kernel/fifo.omg`](kernel/fifo.omg) | Pipes that have a name in a directory (`mkfifo`), and `mknod` |
 | [`tools/os/kernel/notify.omg`](kernel/notify.omg) | Telling programs what happens to files (inotify) |
-| [`tools/os/kernel/pty.omg`](kernel/pty.omg) | Pseudo-terminals: echo, line editing, Ctrl+C, Ctrl+Z and Ctrl+D between a terminal emulator and the programs in it |
+| [`tools/os/kernel/pty.omg`](kernel/pty.omg) | Pseudo-terminals: echo, line editing, Ctrl+C, Ctrl+Z, Ctrl+D, Ctrl+S and Ctrl+Q between a terminal emulator and the programs in it |
+| [`tools/os/kernel/termios.omg`](kernel/termios.omg) | How a terminal is set, in the three forms that programs ask for it: `termio`, `termios` and `termios2`, which the C library of 2025 uses |
 | [`tools/os/kernel/dev.omg`](kernel/dev.omg) | The names in `/dev`, and the simple devices |
 | [`tools/os/kernel/rawio.omg`](kernel/rawio.omg) | Registers of devices for programs that look after hardware: `/dev/port`, `/dev/mem` and the configuration of PCI devices |
 | [`tools/os/kernel/acpidev.omg`](kernel/acpidev.omg) | `/dev/acpi`: buttons, events and the lock of the firmware, for the program that runs the procs in its tables |
@@ -375,7 +377,9 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/net_cmds.omg`](kernel/net_cmds.omg) | The console's network commands, each run as a task so that the console goes on while it waits |
 | [`tools/os/kernel/linux.omg`](kernel/linux.omg) | System calls that programs of other compilers make (`brk`, `clone`, `openat`, `writev`, ...) |
 | [`tools/os/kernel/linux_rest.omg`](kernel/linux_rest.omg) | Linux calls that programs seldom make, or that have little to do here: `statx`, `close_range`, extended attributes (there are none), wishes about memory and processor time |
+| [`tools/os/kernel/linux_more.omg`](kernel/linux_more.omg) | More of those: starting a program that is open already (`execveat`), `reboot`, the kernel's log by `syslog`, an open file of another program (`pidfd_getfd`), whether two programs share something (`kcmp`), and `ioprio_set`, which is kept and has no effect |
 | [`tools/os/kernel/copying.omg`](kernel/copying.omg) | From one open file to another in one call: `sendfile`, `copy_file_range` |
+| [`tools/os/kernel/splice.omg`](kernel/splice.omg) | The same through a pipe, without the bytes ever being in the program: `splice`, `tee`, `vmsplice` |
 | [`tools/os/kernel/ipc.omg`](kernel/ipc.omg) | What shared memory, semaphores and messages of System V have in common: keys, numbers, owners, and `/proc/sysvipc` |
 | [`tools/os/kernel/segments.omg`](kernel/segments.omg) | Shared memory of the old kind: `shmget`, `shmat`, `shmdt`, `shmctl` |
 | [`tools/os/kernel/semaphores.omg`](kernel/semaphores.omg) | Semaphores of the old kind: `semget`, `semop`, `semtimedop`, `semctl`, and what is taken back when a program ends |
@@ -812,7 +816,7 @@ What was changed is on the disk after `fsync`, when a program closes the file, a
 
 What FAT cannot do, or does differently: a file has less than 4 GiB, but with exFAT it can fill the disk. `HOLIDAY` and `holiday` are the same name. A name cannot have any of `\ : * ? " < > |` in it or a dot or space at its end, and has up to 255 characters. The only permission is whether a file can be written to, and files have no owners: all of the disk belongs to who owns the directory where it is mounted. That is root, until root gives it to somebody with `chown`. A program's local socket cannot have its name there, and there are no links. Times are taken to be in UTC, because the clock of the PC is. exFAT says how far a time is off from UTC, and that is heeded.
 
-**Disks of Windows (NTFS) and Linux (ext4, ext3, ext2, btrfs, XFS)** can be read, also when BitLocker or LUKS has encrypted them. Those with NTFS, also inside of BitLocker, and with ext4, ext3 and ext2 can be changed as well, when somebody asks for that: with "Allow changes..." in the file manager, or `omg-mount --write`. In the desktop sticks with them show their files by themselves, and the file manager has the disks of the computer. Both ask for the recovery key or the password of an encrypted one, each time. For others `omg-mount /dev/sda3 /mnt` shows what is on one, and `umount /mnt` ends that. The kernel does not know these filesystems. It asks a program, [`omg-mount`](foreign/README.md), which has no rights but to this disk.
+**Disks of Windows (NTFS), Linux (ext4, ext3, ext2, btrfs, XFS) and Macs (APFS, HFS+)** can be read, also when BitLocker, LUKS or a Mac has encrypted them. Those with NTFS, also inside of BitLocker, and with ext4, ext3 and ext2 can be changed as well, when somebody asks for that: with "Allow changes..." in the file manager, or `omg-mount --write`. In the desktop sticks with them show their files by themselves, and the file manager has the disks of the computer. Both ask for the recovery key or the password of an encrypted one, each time. For others `omg-mount /dev/sda3 /mnt` shows what is on one, and `umount /mnt` ends that. The kernel does not know these filesystems. It asks a program, [`omg-mount`](foreign/README.md), which has no rights but to this disk.
 
 **Any program can have the files of a directory.** It opens `/dev/fuse`, root mounts that with the type `fuse` and the options that Linux has for it (`fd=`, `rootmode=`, `user_id=`, `group_id=`, and if wanted `default_permissions` and `allow_other`), and then the program reads there what others want of these files, and writes answers, in version 7 of the protocol of Linux (`linux/fuse.h`). Its files can be changed as well, unless they are mounted with `-r`. As on Linux, only programs of the user in `user_id` can use them without `allow_other`, not even root can, and without `default_permissions` the program itself decides who may do what. What is different from Linux:
 

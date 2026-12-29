@@ -138,7 +138,22 @@ assert_eq "nothing makes its busiest loops slow" "" "$("$OMG_NATIVE" tests/video
 "$OMG_NATIVE" --build tests/video/av1_test.omg "$TMPDIR_TEST/av1_test" >/dev/null 2>&1
 assert_eq "films decode to the pictures dav1d gets, damaged ones end well (built)" "PASS: 13 films, 85 pictures, 17 of them left out" \
     "$("$TMPDIR_TEST/av1_test" tests/video/av1 2>&1 | tr -d '\r')"
+assert_eq "films made at random decode to the pictures dav1d gets (built)" "PASS: 97 films, 436 pictures, 22 of them left out" \
+    "$("$TMPDIR_TEST/av1_test" tests/video/av1/random 2>&1 | tr -d '\r')"
+# The quick way for most blocks beside the exact way for those with very large numbers.
+assert_eq "omg --check finds nothing wrong in the test of both ways" "" "$("$OMG_NATIVE" --check tests/video/av1_ways_test.omg 2>&1)"
+"$OMG_NATIVE" --build tests/video/av1_ways_test.omg "$TMPDIR_TEST/av1_ways" >/dev/null 2>&1
+assert_eq "its quick and its exact way agree (built)" "PASS: 1500 blocks turned back and 1500 guessed, both ways" \
+    "$("$TMPDIR_TEST/av1_ways" 2>&1 | tr -d '\r')"
+# Photos: AVIF files made at random, with the sums of what libavif made of them, and damaged ones.
+assert_eq "omg --check finds nothing wrong in what reads AVIF files" "" "$("$OMG_NATIVE" --check tests/video/avif/avif_test.omg 2>&1)"
+assert_eq "nothing makes the loops for photos slow" "" "$("$OMG_NATIVE" tests/video/certain.omg tests/video/avif/avif_test.omg \
+    squeeze each_its_own one_by_one eight_out 2>&1 | tr -d '\r')"
+"$OMG_NATIVE" --build tests/video/avif/avif_test.omg "$TMPDIR_TEST/avif_test" >/dev/null 2>&1
+assert_eq "photos are what they should be, damaged ones end well (built)" "PASS [avif]: 16 files" \
+    "$("$TMPDIR_TEST/avif_test" tests/video/avif 2>&1 | tr -d '\r')"
 # The other ways to run a program are slower, so they do it at the same time.
+"$OMG_NATIVE" --vm tests/video/avif/avif_test.omg tests/video/avif --few 1 > "$TMPDIR_TEST/avif-vm.txt" 2>&1 &
 "$OMG_NATIVE" --vm tests/video/av1_test.omg tests/video/av1 --few 1 > "$TMPDIR_TEST/av1-vm.txt" 2>&1 &
 if [ -n "$(omg_c_compiler)" ]; then
     (
@@ -146,21 +161,46 @@ if [ -n "$(omg_c_compiler)" ]; then
         # shellcheck disable=SC2086
         "$(omg_c_compiler)" -O0 -w "$TMPDIR_TEST/av1_test.c" -o "$TMPDIR_TEST/av1_test-c" $web_libs
         "$TMPDIR_TEST/av1_test-c" tests/video/av1 --few 13 2>&1 | tail -n 5 > "$TMPDIR_TEST/av1-c.txt"
+        "$TMPDIR_TEST/av1_test-c" tests/video/av1/random --few 12 2>&1 | tail -n 5 >> "$TMPDIR_TEST/av1-c.txt"
+        "$OMG_NATIVE" --emit-c tests/video/av1_ways_test.omg "$TMPDIR_TEST/av1_ways.c"
+        # shellcheck disable=SC2086
+        "$(omg_c_compiler)" -O0 -w "$TMPDIR_TEST/av1_ways.c" -o "$TMPDIR_TEST/av1_ways-c" $web_libs
+        "$TMPDIR_TEST/av1_ways-c" 1 200 2>&1 | tail -n 5 >> "$TMPDIR_TEST/av1-c.txt"
+    ) >/dev/null 2>&1 &
+    (
+        "$OMG_NATIVE" --emit-c tests/video/avif/avif_test.omg "$TMPDIR_TEST/avif_test.c"
+        # shellcheck disable=SC2086
+        "$(omg_c_compiler)" -O0 -w "$TMPDIR_TEST/avif_test.c" -o "$TMPDIR_TEST/avif_test-c" $web_libs
+        "$TMPDIR_TEST/avif_test-c" tests/video/avif --few 15 2>&1 | tail -n 5 > "$TMPDIR_TEST/avif-c.txt"
     ) >/dev/null 2>&1 &
 fi
 if command -v node >/dev/null 2>&1; then
     (
         "$OMG_NATIVE" --emit-js tests/video/av1_test.omg "$TMPDIR_TEST/av1_test.js"
         node "$TMPDIR_TEST/av1_test.js" tests/video/av1 --few 5 2>&1 | tail -n 5 > "$TMPDIR_TEST/av1-js.txt"
+        node "$TMPDIR_TEST/av1_test.js" tests/video/av1/random --few 12 2>&1 | tail -n 5 >> "$TMPDIR_TEST/av1-js.txt"
+        "$OMG_NATIVE" --emit-js tests/video/av1_ways_test.omg "$TMPDIR_TEST/av1_ways.js"
+        node "$TMPDIR_TEST/av1_ways.js" 1 200 2>&1 | tail -n 5 >> "$TMPDIR_TEST/av1-js.txt"
+    ) >/dev/null 2>&1 &
+    (
+        "$OMG_NATIVE" --emit-js tests/video/avif/avif_test.omg "$TMPDIR_TEST/avif_test.js"
+        node "$TMPDIR_TEST/avif_test.js" tests/video/avif --few 10 2>&1 | tail -n 5 > "$TMPDIR_TEST/avif-js.txt"
     ) >/dev/null 2>&1 &
 fi
 wait
+av1_want="PASS: 12 films, 116 pictures
+PASS: 200 blocks turned back and 200 guessed, both ways"
 assert_eq "a film decodes to the pictures dav1d gets (interpreted)" "PASS: 1 films, 2 pictures" "$(tr -d '\r' < "$TMPDIR_TEST/av1-vm.txt")"
+assert_eq "a photo is what it should be (interpreted)" "PASS [avif]: 1 files" "$(tr -d '\r' < "$TMPDIR_TEST/avif-vm.txt")"
 if [ -n "$(omg_c_compiler)" ]; then
-    assert_eq "films decode to the pictures dav1d gets (through C)" "PASS: 13 films, 85 pictures" "$(tr -d '\r' < "$TMPDIR_TEST/av1-c.txt")"
+    assert_eq "films decode to the pictures dav1d gets (through C)" "PASS: 13 films, 85 pictures
+$av1_want" "$(tr -d '\r' < "$TMPDIR_TEST/av1-c.txt")"
+    assert_eq "photos are what they should be (through C)" "PASS [avif]: 15 files" "$(tr -d '\r' < "$TMPDIR_TEST/avif-c.txt")"
 fi
 if command -v node >/dev/null 2>&1; then
-    assert_eq "films decode to the pictures dav1d gets (as JavaScript)" "PASS: 5 films, 36 pictures" "$(tr -d '\r' < "$TMPDIR_TEST/av1-js.txt")"
+    assert_eq "films decode to the pictures dav1d gets (as JavaScript)" "PASS: 5 films, 36 pictures
+$av1_want" "$(tr -d '\r' < "$TMPDIR_TEST/av1-js.txt")"
+    assert_eq "photos are what they should be (as JavaScript)" "PASS [avif]: 10 files" "$(tr -d '\r' < "$TMPDIR_TEST/avif-js.txt")"
 fi
 
 # === The sound track ==========================================================

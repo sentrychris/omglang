@@ -98,6 +98,7 @@ BESIDE=(
     crash
     archives
     keep
+    parts
     lang
     installer
     sticks

@@ -1,0 +1,520 @@
+# tools/os/kernel/linux_more.omg
+#
+# More of Linux's calls that few programs make (raw-mode x86-64): starting a program that is
+# open already, stopping the computer, the kernel's log without /dev/kmsg, getting an open file
+# of another program, and whether two programs have the same one.
+
+# === Starting a Program ======================================================
+
+# What is at `upath` from directory `fd` on, or with AT_EMPTY_PATH the open file `fd` itself. It
+# need not have a name any more, or never had one.
+proc sys_execveat(p, frame, fd, upath, uargv, uenv, how) {
+    if (how & 0xFFFFFFFF & (-1 ^ (AT_NOFOLLOW | AT_EMPTY_PATH))) != 0 {
+        return 0 - EINVAL
+    }
+    fd := to_int(fd)
+    alloc empty := user_path_is_empty(p, upath)
+    if empty and (how & AT_EMPTY_PATH) == 0 {
+        return 0 - ENOENT
+    }
+    if empty and fd == AT_FDCWD {
+        return 0 - EACCES                       # a directory
+    }
+    # From here on the call is as on Linux for a script: that hears of a path in /dev/fd, and
+    # there it is not found if the descriptor is closed now.
+    alloc called := 0
+    alloc hidden := 0
+    alloc dir := 0
+    if empty == 0 {
+        dir := at_dir(p, fd, upath)
+        if dir < 0 { return dir }
+    }
+    alloc buf := __peek64(p + P_BUF)
+    if empty or (fd != AT_FDCWD and copy_from_user(__peek64(p + P_AS), buf, upath, 1) != 0 and __peek8(buf) != 47) {
+        if fd_ptr(p, fd) == 0 { return 0 - EBADF }
+        hidden := __peek64(fd_entry(p, fd) + 8) != 0
+        called := kmalloc(PATH_MAX)
+        if called == 0 { return 0 - ENOMEM }
+        alloc at := cstr_copy_omg(called, "/dev/fd/", PATH_MAX)
+        at += fmt_dec(called + at, fd)
+        if empty == 0 {
+            __poke8(called + at, 47)
+            alloc r := copy_cstr_from_user(__peek64(p + P_AS), called + at + 1, upath, PATH_MAX - at - 1)
+            if r < 0 {
+                kfree(called)
+                return r == -2 ? 0 - ENAMETOOLONG : 0 - EFAULT
+            }
+        }
+    }
+    alloc r := 0
+    if empty {
+        dir_keep(p)
+        cstr_copy(buf, called, PATH_MAX)
+        r := link_follow(p, buf, 1)
+        r := exec_path(p, frame, r < 0 ? r : buf, uargv, uenv, called, hidden)
+    } else {
+        alloc lead := __peek64(p + P_LEAD)
+        alloc was := dir_other(p, dir)
+        alloc path := path_get_as(p, upath, (how & AT_NOFOLLOW) == 0)
+        if path > 0 and (how & AT_NOFOLLOW) != 0 {
+            if exec_is_link(p, path) { path := 0 - ELOOP }
+        }
+        r := exec_path(p, frame, path, uargv, uenv, called, hidden)
+        dir_back(r < 0 ? p : lead, was)
+    }
+    kfree(called)
+    return r
+}
+
+proc exec_is_link(p, path) {
+    if path_made_up(path) == 0 {
+        return fs_node_kind(fs_find_as(__peek64(p + P_CWD), path, 0)) == ENT_LINK
+    }
+    alloc text := kmalloc(PATH_MAX)
+    alloc n := text != 0 ? link_read(p, path, text) : 0
+    kfree(text)
+    return n > 0
+}
+
+# === Stopping the Computer ===================================================
+
+alloc STOP_MAGIC       := 0xFEE1DEAD
+alloc STOP_RESTART     := 0x01234567
+alloc STOP_RESTART_AS  := 0xA1B2C3D4      # with a text for the firmware, which we have no use for
+alloc STOP_HALT        := 0xCDEF0123
+alloc STOP_OFF         := 0x4321FEDC
+alloc STOP_KEYS_OFF    := 0               # Ctrl, Alt and Del do not restart it. They never do here
+
+# reboot. Whatever is not on the disks yet is written first, which Linux leaves to the program.
+proc sys_reboot_call(p, magic, second, command, utext) {
+    if user_can(p, CAP_SYS_BOOT) == 0 {
+        return 0 - EPERM
+    }
+    second := second & 0xFFFFFFFF
+    if (magic & 0xFFFFFFFF) != STOP_MAGIC or (second != 672274793 and second != 85072278 and second != 369367448 and second != 537993216) {
+        return 0 - EINVAL
+    }
+    command := command & 0xFFFFFFFF
+    if command == STOP_KEYS_OFF { return 0 }
+    if command == STOP_RESTART_AS {
+        if copy_from_user(__peek64(p + P_AS), __peek64(p + P_BUF), utext, 1) == 0 { return 0 - EFAULT }
+        command := STOP_RESTART
+    }
+    if command == STOP_RESTART { sys_reboot() }
+    if command == STOP_OFF { sys_shutdown() }
+    if command == STOP_HALT { sys_halt() }
+    return 0 - EINVAL
+}
+
+# === The Kernel's Log ========================================================
+
+# syslog, which C libraries call klogctl: the lines of klog.omg in the form that `dmesg` shows,
+#     <6>[   12.345678] [NET] address 10.0.2.15 by DHCP
+
+alloc klog_cleared     := 0               # the number of the first line that SYSLOG_READ_ALL gives
+alloc klog_seen        := 0               # and SYSLOG_READ, and how much of that it has given
+alloc klog_seen_part   := 0
+
+# Record `number` as such a line at `out`, and its length, or 0 when it is gone or yet to come.
+# With interrupts off.
+proc klog_line(number, out) {
+    if number < klog_first or number >= klog_next {
+        return 0
+    }
+    alloc off := klog_tail
+    alloc i := klog_first
+    loop i < number {
+        off += __peek32(klog_at(off) + KLOG_SIZE)
+        i += 1
+    }
+    alloc r := klog_at(off)
+    alloc us := __peek64(klog_at(off + KLOG_TIME))
+    __poke8(out, 60)
+    alloc at := out + 1
+    at += fmt_dec(at, __peek16(r + KLOG_LEVEL))
+    at += cstr_copy_omg(at, ">[", 4)
+    alloc k := fmt_dec(at, us // 1_000_000)
+    loop k < 5 {                                # five digits at least, or spaces before them
+        __poke8(at, 32)
+        at += 1
+        k += 1
+    }
+    at += fmt_dec(at, us // 1_000_000)
+    __poke8(at, 46)
+    k := 6
+    alloc rest := us % 1_000_000
+    loop k > 0 {
+        __poke8(at + k, 48 + rest % 10)
+        rest := rest // 10
+        k -= 1
+    }
+    at += 7
+    at += cstr_copy_omg(at, "] ", 4)
+    alloc n := __peek16(r + KLOG_LEN)
+    i := 0
+    loop i < n {
+        __poke8(at + i, __peek8(klog_at(off + KLOG_TEXT + i)))
+        i += 1
+    }
+    __poke8(at + n, 10)
+    return at + n + 1 - out
+}
+
+proc klog_line_locked(number, out) {
+    alloc flags := hal_irq_save()
+    alloc n := klog_line(number, out)
+    hal_irq_restore(flags)
+    return n
+}
+
+proc sys_syslog(p, what, ubuf, n) {
+    what := to_int(what)
+    n := to_int(n)
+    if what != 3 and what != 10 and user_can(p, CAP_SYSLOG) == 0 {
+        return 0 - EPERM
+    }
+    alloc buf := __peek64(p + P_BUF)
+    if what == 0 or what == 1 { return 0 }                      # open and close
+    if what >= 2 and what <= 4 {
+        if ubuf == 0 or n < 0 { return 0 - EINVAL }
+        if n == 0 { return 0 }
+        if as_could_be(ubuf, n) == 0 { return 0 - EFAULT }
+        return what == 2 ? klog_next_lines(p, ubuf, n) : klog_last_lines(p, ubuf, n, what == 4)
+    }
+    if what == 5 {
+        klog_cleared := klog_next
+        return 0
+    }
+    if what == 9 {                                              # how much has not been read
+        alloc number := max2(klog_seen, klog_first)
+        alloc all := 0
+        loop number < klog_next {
+            all += klog_line_locked(number, buf)
+            number += 1
+        }
+        return max2(all - klog_seen_part, 0)
+    }
+    if what == 10 { return KLOG_RING }
+    # 6 to 8 say which lines appear on the console. All of them do.
+    return what >= 6 and what <= 8 ? 0 - ENOSYS : 0 - EINVAL
+}
+
+# As many of the last lines as fit.
+proc klog_last_lines(p, ubuf, n, clears) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc end := klog_next
+    alloc number := end
+    alloc room := n
+    alloc least := max2(klog_cleared, klog_first)
+    loop number > least {
+        alloc len := klog_line_locked(number - 1, buf)
+        if len == 0 or len > room { break }
+        room -= len
+        number -= 1
+    }
+    alloc done := 0
+    loop number < end {
+        alloc len := klog_line_locked(number, buf)
+        if done + len > n { break }
+        if len > 0 and copy_to_user(__peek64(p + P_AS), ubuf + done, buf, len) == 0 { return 0 - EFAULT }
+        done += len
+        number += 1
+    }
+    if clears { klog_cleared := end }
+    return done
+}
+
+# What nobody has read in this way yet, and it waits until that is anything.
+proc klog_next_lines(p, ubuf, n) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc flags := hal_irq_save()
+    loop klog_seen >= klog_next {
+        if called_away(p) != 0 {
+            hal_irq_restore(flags)
+            return CALL_AGAIN
+        }
+        sched_wait(CHAN_KLOG, -1)
+    }
+    alloc done := 0
+    alloc bad := 0
+    loop done < n and klog_seen < klog_next and bad == 0 {
+        if klog_seen < klog_first {
+            klog_seen := klog_first
+            klog_seen_part := 0
+        }
+        alloc len := klog_line(klog_seen, buf)
+        alloc part := min2(len - klog_seen_part, n - done)
+        if copy_to_user(__peek64(p + P_AS), ubuf + done, buf + klog_seen_part, part) == 0 {
+            bad := 1
+        } else {
+            done += part
+            klog_seen_part += part
+            if klog_seen_part >= len {
+                klog_seen += 1
+                klog_seen_part := 0
+            }
+        }
+    }
+    hal_irq_restore(flags)
+    return done > 0 or bad == 0 ? done : 0 - EFAULT
+}
+
+# === Open Files of Other Programs ============================================
+
+# pidfd_getfd: descriptor `other` of the program behind `fd`, as if it had sent it.
+proc sys_pidfd_getfd(p, fd, other, how) {
+    if (how & 0xFFFFFFFF) != 0 {
+        return 0 - EINVAL
+    }
+    alloc pid := pidfd_pid(p, fd)
+    if pid < 0 {
+        return pid
+    }
+    alloc flags := hal_irq_save()
+    alloc q := pid != 0 ? proc_find(pid) : 0
+    alloc r := 0 - ESRCH
+    if q != 0 {
+        if __peek64(q + P_STATE) != P_ENDED {
+            r := 0 - EPERM
+            if q == __peek64(p + P_LEAD) or trace_allowed(p, q) != 0 {
+                r := fd_look(q, to_int(other))
+                if r != 0 { file_hold(r) } else { r := 0 - EBADF }
+            }
+        }
+    }
+    hal_irq_restore(flags)
+    if r > 0 {
+        alloc d := r
+        r := fd_put(p, 0, d, O_CLOEXEC)
+        file_put(d)
+    }
+    return r
+}
+
+alloc KCMP_FILE        := 0
+
+# kcmp: whether two programs share something. 0 when they do; for open files 1 or 2 give them
+# an order, so that a program can sort them, and otherwise it is 3.
+proc sys_kcmp(p, one, two, what, a, b) {
+    what := to_int(what)
+    alloc flags := hal_irq_save()
+    alloc q := thread_find(to_int(one))
+    alloc other := thread_find(to_int(two))
+    alloc r := 0
+    if q == 0 or other == 0 {
+        r := 0 - ESRCH
+    } elif trace_may(p, q) == 0 or trace_may(p, other) == 0 {
+        r := 0 - EPERM
+    } elif what == KCMP_FILE {
+        alloc x := fd_look(q, to_int(a))
+        alloc y := fd_look(other, to_int(b))
+        if x == 0 or y == 0 {
+            r := 0 - EBADF
+        } else {
+            r := kcmp_order(x, y)
+        }
+    } elif what == 1 {
+        r := kcmp_order(__peek64(q + P_AS), __peek64(other + P_AS))
+    } elif what > 1 and what < 5 {
+        # Threads of one program share all of this, and others nothing.
+        r := kcmp_order(__peek64(q + P_LEAD), __peek64(other + P_LEAD))
+    } elif what == 6 {
+        r := kcmp_order(__peek64(__peek64(q + P_LEAD) + P_UNDO), __peek64(__peek64(other + P_LEAD) + P_UNDO))
+    } elif what != 5 {                          # what is kept of its use of disks: nothing
+        r := 0 - EINVAL
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+alloc kcmp_secret      := 0
+
+# The order says nothing about where things are in the memory of the kernel.
+proc kcmp_order(x, y) {
+    if x == y {
+        return 0
+    }
+    if kcmp_secret == 0 { kcmp_secret := rng_next() | 1 }
+    return __ult((x ^ kcmp_secret) * kcmp_secret, (y ^ kcmp_secret) * kcmp_secret) != 0 ? 1 : 2
+}
+
+# unshare: a program that has no threads shares nothing of this with others anyway. Namespaces
+# do not exist here, and Linux without them says the same.
+proc sys_unshare(p, what) {
+    alloc shares := CLONE_FS | CLONE_FILES | CLONE_SYSVSEM
+    alloc alone := CLONE_VM | CLONE_SIGHAND | CLONE_THREAD
+    if (what & (-1 ^ (shares | alone))) != 0 {
+        return 0 - EINVAL
+    }
+    if what != 0 and prog_has_threads(p) {
+        return 0 - EINVAL                       # threads always share all of it
+    }
+    return 0
+}
+
+# === Memory of Other Programs ================================================
+
+alloc MADV_WILLNEED    := 3
+alloc MADV_COLD        := 20
+alloc MADV_PAGEOUT     := 21
+
+# process_madvise: wishes about the memory of another program. Nothing here moves memory to a
+# disk, so none of them has an effect, and the call only looks whether it could be right.
+proc sys_process_madvise(p, fd, uvec, n, advice, how) {
+    if (how & 0xFFFFFFFF) != 0 or __ult(1024, n) {
+        return 0 - EINVAL
+    }
+    alloc buf := __peek64(p + P_BUF)
+    alloc all := 0
+    alloc i := 0
+    loop i < n {
+        if copy_from_user(__peek64(p + P_AS), buf, uvec + i * 16, 16) == 0 { return 0 - EFAULT }
+        if __peek64(buf + 8) < 0 { return 0 - EINVAL }
+        all += __peek64(buf + 8)
+        i += 1
+    }
+    alloc pid := pidfd_pid(p, fd)
+    if pid < 0 {
+        return pid
+    }
+    advice := to_int(advice)
+    alloc flags := hal_irq_save()
+    alloc q := pid != 0 ? proc_find(pid) : 0
+    alloc r := all
+    if q == 0 {
+        r := 0 - ESRCH
+    } elif advice != MADV_WILLNEED and advice != MADV_COLD and advice != MADV_PAGEOUT {
+        r := 0 - EINVAL
+    } elif user_may_look(p, q) == 0 or user_can(p, CAP_SYS_NICE) == 0 {
+        r := 0 - EPERM
+    }
+    alloc space := q != 0 ? __peek64(q + P_AS) : 0
+    # What comes before the first mistake counts.
+    alloc right := 0
+    i := 0
+    loop r >= 0 and i < n and space != 0 {
+        copy_from_user(__peek64(p + P_AS), buf, uvec + i * 16, 16)
+        alloc at := __peek64(buf)
+        alloc len := __peek64(buf + 8)
+        if (at & 4095) != 0 {
+            r := 0 - EINVAL
+        } elif len > 0 and as_find(space, at) == 0 {
+            r := 0 - ENOMEM
+        } else {
+            right += len
+        }
+        i += 1
+    }
+    hal_irq_restore(flags)
+    return right > 0 ? right : r
+}
+
+# process_mrelease: the memory of a program that was told to end is free after this, or as good
+# as that.
+proc sys_process_mrelease(p, fd, how) {
+    if (how & 0xFFFFFFFF) != 0 {
+        return 0 - EINVAL
+    }
+    alloc pid := pidfd_pid(p, fd)
+    if pid < 0 {
+        return pid
+    }
+    alloc waited := 0
+    loop 1 {
+        alloc flags := hal_irq_save()
+        alloc q := pid != 0 ? proc_find(pid) : 0
+        alloc over := 1
+        alloc told := 0
+        if q != 0 {
+            over := __peek64(q + P_STATE) == P_ENDED or __peek64(q + P_AS) == 0
+            told := __peek64(q + P_KILL)
+        }
+        hal_irq_restore(flags)
+        if over { return waited ? 0 : 0 - ESRCH }
+        if told == 0 { return 0 - EINVAL }
+        if called_away(p) != 0 { return 0 - EINTR }
+        sched_sleep(1)
+        waited := 1
+    }
+    return 0
+}
+
+# === Its Turn at the Disk ====================================================
+
+# ioprio_set and ioprio_get. The number is kept and passed on, and has no effect: every disk
+# takes what it gets in the order in which it came, as Linux does with its scheduler "none".
+alloc IOPRIO_RT        := 1
+alloc IOPRIO_BE        := 2
+alloc IOPRIO_IDLE      := 3
+
+proc sys_ioprio(p, which, who, value) {
+    which := to_int(which)
+    who := to_int(who)
+    alloc sets := value >= 0
+    if sets {
+        value := value & 0xFFFF
+        alloc kind := value >> 13
+        if kind == IOPRIO_RT and user_can(p, CAP_SYS_ADMIN) == 0 and user_can(p, CAP_SYS_NICE) == 0 { return 0 - EPERM }
+        if kind > IOPRIO_IDLE or (kind == 0 and (value & 7) != 0) {
+            return 0 - EINVAL
+        }
+    }
+    if which < 1 or which > 3 {
+        return 0 - EINVAL
+    }
+    alloc flags := hal_irq_save()
+    alloc r := 0 - ESRCH
+    if which == 1 {
+        alloc t := share_thread(p, who)
+        if t != 0 { r := ioprio_one(p, t, sets, value, 0) }
+    } else {
+        alloc by := which == 2 ? P_GROUP : P_UID
+        if who == 0 { who := __peek64(p + by) }
+        alloc q := proc_list
+        loop q != 0 {
+            alloc t := __peek64(q + by) == who ? q : 0
+            loop t != 0 {
+                alloc one := ioprio_one(p, t, sets, value, 1)
+                # Asked for: the one that comes first. Set: what went wrong last, if anything.
+                if r == 0 - ESRCH or one < 0 { r := one } elif sets == 0 { r := min2(r, one) }
+                t := __peek64(t + P_NEXT_THREAD)
+            }
+            q := __peek64(q + P_NEXT)
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# With `whole` one without a number of its own has the one that belongs to how nice it is.
+proc ioprio_one(p, t, sets, value, whole) {
+    alloc has := __peek64(t + P_IOPRIO)
+    if sets == 0 {
+        if has == 0 and whole { return (IOPRIO_BE << 13) | ((__peek64(task_of(t) + TASK_NICE) + 20) // 5) }
+        return has
+    }
+    if __peek64(t + P_UID) != __peek64(p + P_EUID) and __peek64(t + P_UID) != __peek64(p + P_UID) and user_can(p, CAP_SYS_NICE) == 0 {
+        return 0 - EPERM
+    }
+    __poke64(t + P_IOPRIO, value)
+    return 0
+}
+
+# ===
+
+proc syscall_more(p, nr, a, b, c, r10, r8, r9) {
+    if nr == 78  { return sys_getdents(p, a, b, c) }
+    if nr == 103 { return sys_syslog(p, a, b, c) }
+    if nr == 169 { return sys_reboot_call(p, a, b, c, r10) }
+    if nr == 251 { return sys_ioprio(p, a, b, c & 0xFFFFFFFF) }
+    if nr == 252 { return sys_ioprio(p, a, b, -1) }
+    if nr == 272 { return sys_unshare(p, a) }
+    if nr == 275 { return sys_splice(p, a, b, c, r10, r8, r9) }
+    if nr == 276 { return sys_tee(p, a, b, c, r10) }
+    if nr == 278 { return sys_vmsplice(p, a, b, c, r10) }
+    if nr == 312 { return sys_kcmp(p, a, b, c, r10, r8) }
+    if nr == 438 { return sys_pidfd_getfd(p, a, b, c) }
+    if nr == 440 { return sys_process_madvise(p, a, b, c, r10, r8) }
+    if nr == 448 { return sys_process_mrelease(p, a, b) }
+    return syscall_net(p, nr, a, b, c, r10, r8, r9)
+}

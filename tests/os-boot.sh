@@ -330,13 +330,13 @@ assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps uused upids ufull; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps uused upids ufull useals usplice umore ulog utty; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "40 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "45 files" "$osb_build"
 
 # With one that looks after hardware, for that of osb_part_acpi, and one that leaves
 # something behind for the firmware, for osb_part_uefi.
@@ -2998,6 +2998,11 @@ osb_last() {
         uused) echo "used done" ;;
         upids) echo "pids done" ;;
         ufull) echo "full done" ;;
+        useals) echo "seals done" ;;
+        usplice) echo "splice done" ;;
+        umore) echo "more done" ;;
+        ulog) echo "log done" ;;
+        utty) echo "tty done" ;;
         *) echo "the end" ;;
     esac
 }
@@ -3091,8 +3096,16 @@ wait
 (osb_same full_two ufull 2 -cpu max -smp 2) &
 (osb_same full_four ufull 2 -M q35 -smp 4) &
 wait
+(osb_same seals_one useals 2) &
+(osb_same splice_one usplice 2 -cpu max) &
+(osb_same splice_four usplice 3 -M q35 -smp 4) &
+(osb_same more_two umore 2 -cpu max -smp 2) &
+(osb_same tty_two utty 3 -M q35 -smp 2) &
+# Without a network, whose lines in the kernel's log come when they like.
+(osb_same log_one ulog 2 -nic none) &
+wait
 local osb_p
-for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync ucopy uareas utrace useccomp uipc uowntime uused ufull; do
+for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync ucopy uareas utrace useccomp uipc uowntime uused ufull useals usplice umore utty; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
 done
 osb_as_linux uepoll epoll_two:2
@@ -3121,6 +3134,12 @@ osb_as_linux ufds fds_two:2
 osb_as_linux ufifo fifo_two:2
 osb_as_linux uholes holes_one:2
 osb_as_linux uused used_two:2
+osb_as_linux useals seals_one:2
+osb_as_linux usplice splice_one:2 splice_four:3
+osb_as_linux umore more_two:2
+osb_as_linux utty tty_two:3
+cp tests/fixtures/os/ulog.expected "$OSB_W/ulog.linux"
+osb_as_linux ulog log_one:2
 osb_as_linux unotify notify_one:2
 osb_as_linux ulimits limits_two:2
 osb_as_linux userve serve_two:2
