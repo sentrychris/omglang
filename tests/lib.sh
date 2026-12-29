@@ -66,7 +66,7 @@ corpus_place() {
 }
 
 # What `omg --build` writes when no --target is given: linux-x64,
-# linux-arm64, windows-x64 or macos-arm64 where omg writes machine code
+# linux-arm64, windows-x64, macos-arm64 or macos-x64 where omg writes machine code
 # itself, c where it goes through a C compiler (other systems, and any omg
 # that was itself built through C). Its help text says which.
 omg_default_target() {
