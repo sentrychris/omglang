@@ -67,10 +67,11 @@ In the file manager, "Allow changes..." in the menu of a stick or disk with NTFS
 
 **It is new. Windows found nothing wrong with the disks that were changed like this, but all of them were made for that. Nobody has tried it with a disk that somebody works with.**
 
-It works on disks with NTFS that are not encrypted. Files and directories can be made, written, made longer and shorter, renamed, moved and removed, get other times, and be marked so that nobody writes to them. A disk is only read when
+It works on disks with NTFS, also when BitLocker has encrypted them. Then the recovery key or the password is asked for again. Files and directories can be made, written, made longer and shorter, renamed, moved and removed, get other times, and be marked so that nobody writes to them. A disk is only read when
 
 - Windows is asleep on it, or it was pulled out while something was written to it. Windows has to look at it first;
-- something on it is damaged, or it has a switch against writing.
+- something on it is damaged, or it has a switch against writing;
+- BitLocker has not finished encrypting all of it, or is taking that back.
 
 While something is being changed the disk is marked as "to be checked". That goes away one second after the last change, or after ten seconds with changes all the time, and at `umount`, which waits for it. So if the power fails, Windows checks the disk the next time that it sees it, and until then nothing can be changed here either.
 
@@ -90,7 +91,7 @@ What cannot be done there: links, other owners and permissions (what is made get
 | [`ntfs_write.omg`](ntfs_write.omg) | Changes NTFS. The rules that keep a disk whole are at its top |
 | [`ntfs_bits.omg`](ntfs_bits.omg), [`ntfs_tree.omg`](ntfs_tree.omg), [`ntfs_rights.omg`](ntfs_rights.omg) | Which clusters are free, the sorted names of directories, and who may do what with a new file |
 | [`fat.omg`](fat.omg) | Reads FAT and exFAT |
-| [`bitlocker.omg`](bitlocker.omg), [`luks.omg`](luks.omg), [`lvm.omg`](lvm.omg) | Make a disk out of what is inside of one |
+| [`bitlocker.omg`](bitlocker.omg), [`luks.omg`](luks.omg), [`lvm.omg`](lvm.omg) | Make a disk out of what is inside of one. The first can also write |
 | [`open.omg`](open.omg) | Finds out what is on a disk, and what is in that, and asks for a key |
 | [`disk.omg`](disk.omg) | Reads pieces of a disk, never beyond its end, and keeps the last ones. Numbers and checksums |
 
@@ -138,7 +139,7 @@ None of these came from a computer that somebody works with.
 
 ## Not there yet
 
-- Writing to disks of Linux, and to NTFS in BitLocker, LUKS or LVM. Files can go the other way on a stick with exFAT.
+- Writing to disks of Linux, and to NTFS in LVM or in a LUKS that the kernel does not know. Files can go the other way on a stick with exFAT.
 - BitLocker with a key that only the chip of the computer has (TPM), without a recovery key. The chip gives it only to the Windows that it was made for.
 - LUKS with other ciphers than AES, with a file for a key, or with its header on another disk. LVM with volumes on several disks, thin ones, snapshots and RAID.
 - btrfs with files spread over several disks (RAID0, 10, 5, 6). After a crash, what programs had saved in the last half minute (the tree that Linux calls the log) is missing, and it says so.

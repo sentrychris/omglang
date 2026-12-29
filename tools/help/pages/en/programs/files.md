@@ -16,7 +16,7 @@ them: hold `Ctrl` or `Shift` while you click.
   files. Unlock a phone first, and choose there that the cable is for transferring files.
 - **Disks of Windows** can only be read at first. "Allow changes..." in the menu of the place, where
   "Eject" is as well, lets programs change and remove what is there. This is new, so have a copy of
-  what is important. Disks that Windows has encrypted can only be read.
+  what is important. For a disk that Windows has encrypted it asks for the key once more.
 - **Archives** are unpacked with two clicks. "Compress" makes one.
 
 ## Keys
