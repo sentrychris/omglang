@@ -166,9 +166,19 @@ else
     echo 5 > "$DT/sys/class/input/event2/device/properties"
     exec 7<> "$DT/dev/input/event0" 8<> "$DT/dev/input/event1" 6<> "$DT/dev/input/event2"
     source tests/desktop/evdev.sh
+    # How the user wants the touchpad to be goes to the service that drives it.
+    mkdir -p "$DT/config/omg"
+    printf 'touch_speed = 7\ntouch_tap = false\n' > "$DT/config/omg/desktop.toml"
+    "$OMG_NATIVE" tests/desktop/touchpad.omg "$DT/touchpad.sock" > "$DT/touchpad.out" 2>&1 &
+    dt_touchpad=$!
+    tries=0
+    while ! grep -q listens "$DT/touchpad.out" && [ $tries -lt 300 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
     rm -f "$DT/one"
     : > "$DT/screen.out"
-    dt_run screen "$DT/server" --screen --devices "$DT" &
+    XDG_CONFIG_HOME="$DT/config" OMG_TOUCHPAD="$DT/touchpad.sock" dt_run screen "$DT/server" --screen --devices "$DT" &
     dt_pid=$!
     tries=0
     while ! grep -q '^ready' "$DT/screen.out" && [ $tries -lt 300 ]; do
@@ -181,6 +191,7 @@ else
         evdev 1 272 1; evdev 0 0 0; evdev 1 272 0; evdev 0 0 0        # the left button
         evdev 1 273 1; evdev 0 0 0; evdev 1 273 0; evdev 0 0 0        # and the right one
         evdev 2 8 -1; evdev 0 0 0                                     # the wheel
+        evdev 2 6 1; evdev 2 6 -2; evdev 0 0 0                        # and to the sides
     } >&8
     {
         evdev 3 0 30000; evdev 3 1 30000; evdev 0 0 0
@@ -202,6 +213,9 @@ else
         "$(printf '%s\n' ready "one: 200x100 at 100,85 front")" "$(cat "$DT/screen.out")"
     assert_eq "mouse and keyboard come from the devices" \
         "$(cat tests/desktop/screen.expected)" "$(dt_told "$DT/one")"
+    wait "$dt_touchpad"
+    assert_eq "the service for touchpads hears what the user has chosen, until they leave" \
+        "$(printf '%s\n' listens '{"tap":false,"speed":7}' gone)" "$(cat "$DT/touchpad.out")"
     # byte 1664 * y + 4 * x: the bare screen, the window, the end of the last row
     assert_eq "the picture is where the screen is" "a56e3bff 40802000 499136" \
         "$(dt_bytes $((1664 * 5 + 20))) $(dt_bytes $((1664 * 120 + 800))) $(wc -c < "$DT/dev/fb0")"

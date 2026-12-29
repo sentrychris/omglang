@@ -1,4 +1,4 @@
-<!-- Translated from English page 049a1ab5. -->
+<!-- Translated from English page 827b4017. -->
 
 # Configuración
 
@@ -11,6 +11,8 @@ red y las personas.
 - **Idioma**: el del escritorio, 19 en total
 - **Teclado**: lo que está impreso en sus teclas, y programas que inicia la tecla del
   logotipo
+- **Panel táctil**: si un toque breve es un clic, en qué sentido desplazan dos dedos y a qué
+  velocidad va el puntero. Solo para uno que dice dónde están los dedos
 - **Fecha y hora**: 24 o 12 horas, y su lugar
 - **Sonido**: a qué volumen, para todo y para cada programa que suena
 - **Red**: cómo está conectado el equipo, y las redes inalámbricas; la dirección viene del

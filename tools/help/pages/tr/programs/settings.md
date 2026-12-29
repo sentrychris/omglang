@@ -1,4 +1,4 @@
-<!-- Translated from English page 049a1ab5. -->
+<!-- Translated from English page 827b4017. -->
 
 # Ayarlar
 
@@ -9,6 +9,8 @@ Masaüstünün görünümü, dili, klavye, saat, ses, ağ ve kişiler için bir 
   tuşlar ve fare için yardım
 - **Dil**: masaüstünün dili, 19 tane var
 - **Klavye**: tuşlarınızın üzerinde ne yazdığı ve logolu tuşun başlattığı programlar
+- **Dokunmatik yüzey**: kısa bir dokunuşun tıklama sayılıp sayılmadığı, iki parmağın hangi yöne
+  kaydırdığı ve imlecin hızı. Yalnızca parmakların yerini bildiren yüzeyler için
 - **Tarih ve saat**: 24 ya da 12 saat ve bulunduğunuz yer
 - **Ses**: her şeyin ve ses çıkaran her programın yüksekliği
 - **Ağ**: bilgisayarın nasıl bağlı olduğu ve kablosuz ağlar; adres yönlendiriciden gelir ya da

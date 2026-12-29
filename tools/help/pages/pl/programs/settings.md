@@ -1,4 +1,4 @@
-<!-- Translated from English page 049a1ab5. -->
+<!-- Translated from English page 827b4017. -->
 
 # Ustawienia
 
@@ -10,6 +10,8 @@ Okno do ustawiania wyglądu pulpitu, jego języka, klawiatury, zegara, dźwięku
 - **Język**: język pulpitu, do wyboru 19
 - **Klawiatura**: to, co jest nadrukowane na klawiszach, i programy uruchamiane klawiszem z
   logo
+- **Touchpad**: czy krótkie dotknięcie to kliknięcie, w którą stronę przewijają dwa palce i jak
+  szybki jest wskaźnik. Tylko dla takiego, który mówi, gdzie są palce
 - **Data i godzina**: 24 lub 12 godzin oraz twoje miejsce
 - **Dźwięk**: jak głośno, dla wszystkiego i dla każdego programu, który coś odtwarza
 - **Sieć**: jak komputer jest połączony i sieci bezprzewodowe; adres przychodzi z routera albo

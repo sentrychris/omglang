@@ -1,13 +1,13 @@
 # Touchpads
 
-`omg-touchpad` drives the touchpads of newer notebooks: moving, tapping, clicking, dragging, and scrolling with two fingers. It is a service of OMG OS, and the command that asks it:
+`omg-touchpad` drives the touchpads of newer notebooks: moving, tapping, clicking, dragging, and scrolling with two fingers, up and down or to the sides. It is a service of OMG OS, and the command that asks it:
 
 ```
 $ omg-touchpad
 ELAN1200: works, 102 x 70 mm
 ```
 
-**One real touchpad has been tried:** the ELAN1200 (04F3:309F) of an Asus X1500E, on 27 December 2026, for 20 minutes. Moving, clicking left and right, dragging, and scrolling with two fingers worked. Everything else was tested with controllers and touchpads that programs imitate, which is what [Trying it](#trying-it) is about.
+**One real touchpad has been tried:** the ELAN1200 (04F3:309F) of an Asus X1500E, on 27 December 2026, for 20 minutes. Moving, clicking left and right, dragging, and scrolling up and down with two fingers worked. Everything else, scrolling to the sides among it, was tested with controllers and touchpads that programs imitate, which is what [Trying it](#trying-it) is about.
 
 Older touchpads are a mouse on PS/2, some others one on USB, and need none of this. Newer ones are on I2C, a bus with two wires on the board that chips of Intel's and AMD's drive. They speak the protocol of USB keyboards and mice there ("HID over I2C"), and tell where each finger is ("precision touchpad"). What that means for the pointer is left to the system.
 
@@ -25,6 +25,7 @@ Older touchpads are a mouse on PS/2, some others one on USB, and need none of th
 | [`frames.omg`](frames.omg) | Puts messages together until all fingers are there, in mm |
 | [`hand.omg`](hand.omg) | What the fingers mean |
 | [`pad.omg`](pad.omg) | One touchpad with all of these |
+| [`wishes.omg`](wishes.omg) | How whoever has logged in wants it to be |
 
 It is an ordinary program with checked memory, and the kernel knows nothing of touchpads. It has learned one thing for this: what root writes to `/dev/input/event1` counts as coming from a mouse. The reasons are in [decision 44](../../docs/adr/0044-touchpads-as-a-program.md).
 
@@ -32,7 +33,7 @@ There are no interrupts for programs that would say when a finger moves. So it a
 
 ## Settings
 
-`/etc/touchpad.toml` can have some of it otherwise. This is what happens without the file:
+Each user has their own, on the page "Touchpad" of the [settings](../apps/settings/README.md). `/etc/touchpad.toml` says how it is for the login screen, and for those who have chosen nothing. This is what happens without the file:
 
 ```toml
 tap = true         # a short touch is a click
@@ -40,6 +41,8 @@ natural = true     # what is on the screen goes where the fingers go
 speed = 5          # from 1 to 10
 typing = true      # what touches it while somebody types does not count
 ```
+
+The settings of a user are in a file of theirs, which a program that runs as root had better not read. So their window server connects to `/run/touchpad.sock` and says in a line of JSON what they want ([`wishes.omg`](wishes.omg)). That counts at once, and for as long as the connection lasts: when somebody logs out, the next one finds the touchpad as it always is. The service lets in root and who is logged in at the computer (`/run/login/UID`), and takes nothing but these four. `/run/touchpad` tells everybody which touchpads there are and how they are without a wish.
 
 ## When a touchpad does not work
 
@@ -82,6 +85,5 @@ The first real one was the touchpad of an Asus X1500E. Its firmware gives the co
 
 - Controllers that are not Intel's or AMD's DesignWare, touchpads on SMBus (some of Lenovo's and HP's), and those that speak a language of their own
 - Touch screens, pens, and gestures with three fingers that move
-- Pinching. What two fingers do is scrolling, up and down only
-- A page in the settings (backlog D2)
+- Pinching. What two fingers do is scrolling, up and down or to the sides, one of them at a time
 - Waking the computer up with a touch

@@ -1,4 +1,4 @@
-<!-- Translated from English page 049a1ab5. -->
+<!-- Translated from English page 827b4017. -->
 
 # Configurações
 
@@ -11,6 +11,8 @@ rede e as pessoas.
 - **Idioma**: o da área de trabalho, 19 ao todo
 - **Teclado**: o que está impresso nas suas teclas, e programas que a tecla do logotipo
   inicia
+- **Touchpad**: se um toque curto é um clique, para que lado dois dedos rolam, e a velocidade do
+  ponteiro. Só para um que diz onde estão os dedos
 - **Data e hora**: 24 ou 12 horas, e o seu lugar
 - **Som**: o volume, de tudo e de cada programa que toca algo
 - **Rede**: como o computador está conectado, e as redes sem fio; o endereço vem do roteador, ou
