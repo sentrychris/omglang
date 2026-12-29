@@ -57,6 +57,10 @@ alloc SYS_EXECVE := 59
 alloc SYS_WAIT4 := 61
 alloc SYS_WAITID := 247
 alloc SYS_KILL := 62
+alloc SYS_SHMGET := 29
+alloc SYS_SHMAT := 30
+alloc SYS_SHMCTL := 31
+alloc SYS_PRCTL := 157
 alloc SYS_FCNTL := 72
 alloc SYS_GETCWD := 79
 alloc SYS_CHDIR := 80
@@ -107,11 +111,13 @@ alloc SYS_SIGNALFD4 := 289
 alloc SYS_DUP3 := 292
 alloc SYS_PIPE2 := 293
 alloc SYS_PRLIMIT64 := 302
+alloc SYS_SECCOMP := 317
 alloc SYS_GETRANDOM := 318
 alloc SYS_MEMFD_CREATE := 319
 alloc SYS_EXECVEAT := 322
 alloc SYS_FCHMODAT2 := 452
 
+alloc EPERM := 1
 alloc ENOENT := 2
 alloc ESRCH := 3
 alloc EINTR := 4
@@ -168,6 +174,8 @@ alloc ST_MODE := 24
 alloc ST_UID := 28
 alloc ST_GID := 32
 alloc ST_RDEV := 40
+alloc SHM_MODE := 20              # struct shmid_ds
+alloc SHM_BYTES := 48
 
 alloc TCGETS := 21505
 alloc TCSETS := 21506
@@ -301,6 +309,35 @@ proc os_share(size) {
 proc os_free(p, size) {
     os_sys2(SYS_MUNMAP, p, size)
     return 0
+}
+
+# A segment of n bytes that programs find by its number: that, or an errno below 0.
+proc os_segment_make(n) {
+    return os_sys3(SYS_SHMGET, 0, n, 896)              # IPC_PRIVATE; IPC_CREAT, for the user alone
+}
+
+# Where the segment is from now on, or an errno below 0. How long it is goes to the
+# cell at `size`. Unmapping all of it lets go of it.
+proc os_segment_open(id, size) {
+    if id < 0 or id >> 31 { return 0 - EINVAL }
+    alloc about := rt_alloc(128)                       # struct shmid_ds
+    alloc r := os_sys3(SYS_SHMCTL, id, 2, about)       # IPC_STAT
+    # Linux still gives one that was removed as long as somebody has it.
+    if r == 0 and __peek16(about + SHM_MODE) & 512 { r := 0 - EINVAL }      # SHM_DEST
+    __poke64(size, __peek64(about + SHM_BYTES))
+    rt_free(about, 128)
+    return r < 0 ? r : os_sys3(SYS_SHMAT, id, 0, 0)
+}
+
+proc os_segment_remove(id) {
+    if id < 0 or id >> 31 { return 0 - EINVAL }
+    return os_sys3(SYS_SHMCTL, id, 0, 0)               # IPC_RMID
+}
+
+# Let go of memory that programs have together.
+proc os_unshare(p, size) {
+    if OS_MAC { return mac_unshare(p, size) }
+    return os_free(p, size)
 }
 
 # Pages at the address `at`, or 0 if something is there already. A
@@ -1651,6 +1688,130 @@ proc os_nice_set(pid, nice) {
 # be set to; -1 is none. `new` has the two that it gets, or is 0.
 proc os_limit(which, new, before) {
     return __syscall(SYS_PRLIMIT64, 0, which, new, before, 0, 0)
+}
+
+# From now on this program can do nothing but use what it has open: a filter that the
+# system asks about every call (seccomp), for good, for all threads. 0, or an errno below 0.
+#
+# The filter is a program for a small machine: 8 bytes for each instruction, what to do,
+# how many to pass over when the answer is yes and when it is no, and a number.
+alloc CONFINE_ROOM := 1024
+
+proc os_confine() {
+    if OS_MAC { return mac_confine() }
+    alloc r := __syscall(SYS_PRCTL, 38, 1, 0, 0, 0, 0)                 # PR_SET_NO_NEW_PRIVS
+    if r < 0 { return r }
+    # Nobody but root looks into it with a debugger, and it leaves no core file.
+    alloc before := __syscall(SYS_PRCTL, 3, 0, 0, 0, 0, 0)             # PR_GET_DUMPABLE
+    __syscall(SYS_PRCTL, 4, 0, 0, 0, 0, 0)                             # PR_SET_DUMPABLE
+    alloc code := rt_alloc(CONFINE_ROOM)
+    alloc at := code
+    # Numbers mean other calls for another kind of processor (int 0x80).
+    at := os_filter(at, FILTER_LOAD, 0, 0, 4)
+    at := os_filter(at, FILTER_IS, 1, 0, OS_ARM64 ? 0xC00000B7 : 0xC000003E)
+    at := os_filter(at, FILTER_SAY, 0, 0, FILTER_NO)
+    at := os_filter(at, FILTER_LOAD, 0, 0, 0)
+    # What is open
+    at := os_filter_call(at, 0, 63)                                    # read
+    at := os_filter_call(at, 1, 64)                                    # write
+    at := os_filter_call(at, 17, 67)                                   # pread64
+    at := os_filter_call(at, 18, 68)                                   # pwrite64
+    at := os_filter_call(at, 19, 65)                                   # readv
+    at := os_filter_call(at, 20, 66)                                   # writev
+    at := os_filter_call(at, 3, 57)                                    # close
+    at := os_filter_call(at, 5, 80)                                    # fstat
+    at := os_filter_call(at, 8, 62)                                    # lseek
+    at := os_filter_call(at, 74, 82)                                   # fsync
+    at := os_filter_call(at, 77, 46)                                   # ftruncate
+    at := os_filter_call(at, 7, 73)                                    # poll
+    at := os_filter_call(at, 271, 73)                                  # ppoll
+    at := os_filter_call(at, 45, 207)                                  # recvfrom
+    at := os_filter_call(at, 48, 210)                                  # shutdown
+    # Memory: mmap and mprotect are below
+    at := os_filter_call(at, 11, 215)                                  # munmap
+    at := os_filter_call(at, 12, 214)                                  # brk
+    at := os_filter_call(at, 25, 216)                                  # mremap
+    at := os_filter_call(at, 28, 233)                                  # madvise
+    # Time and chance
+    at := os_filter_call(at, 35, 101)                                  # nanosleep
+    at := os_filter_call(at, 96, 169)                                  # gettimeofday
+    at := os_filter_call(at, 228, 113)                                 # clock_gettime
+    at := os_filter_call(at, 229, 114)                                 # clock_getres
+    at := os_filter_call(at, 230, 115)                                 # clock_nanosleep
+    at := os_filter_call(at, 219, 128)                                 # restart_syscall
+    at := os_filter_call(at, 318, 278)                                 # getrandom
+    # This program, and those that it started before
+    at := os_filter_call(at, 13, 134)                                  # rt_sigaction
+    at := os_filter_call(at, 14, 135)                                  # rt_sigprocmask
+    at := os_filter_call(at, 15, 139)                                  # rt_sigreturn
+    at := os_filter_call(at, 128, 137)                                 # rt_sigtimedwait
+    at := os_filter_call(at, 131, 132)                                 # sigaltstack
+    at := os_filter_call(at, 24, 124)                                  # sched_yield
+    at := os_filter_call(at, 202, 98)                                  # futex
+    at := os_filter_call(at, 39, 172)                                  # getpid
+    at := os_filter_call(at, 186, 178)                                 # gettid
+    at := os_filter_call(at, 95, 166)                                  # umask
+    at := os_filter_call(at, 102, 174)                                 # getuid
+    at := os_filter_call(at, 104, 176)                                 # getgid
+    at := os_filter_call(at, 107, 175)                                 # geteuid
+    at := os_filter_call(at, 108, 177)                                 # getegid
+    at := os_filter_call(at, 115, 158)                                 # getgroups
+    at := os_filter_call(at, 61, 260)                                  # wait4
+    at := os_filter_call(at, 247, 95)                                  # waitid
+    at := os_filter_call(at, 60, 93)                                   # exit
+    at := os_filter_call(at, 231, 94)                                  # exit_group
+    # Memory, but none that can be run: mmap and mprotect without PROT_EXEC
+    at := os_filter(at, FILTER_IS, 1, 0, OS_ARM64 ? 222 : 9)
+    at := os_filter(at, FILTER_IS, 0, 4, OS_ARM64 ? 226 : 10)
+    at := os_filter(at, FILTER_LOAD, 0, 0, 32)                         # the third argument
+    at := os_filter(at, FILTER_HAS, 1, 0, 4)
+    at := os_filter(at, FILTER_SAY, 0, 0, FILTER_YES)
+    at := os_filter(at, FILTER_SAY, 0, 0, FILTER_NO)
+    # fcntl only to wait or not to wait: F_GETFL and F_SETFL
+    at := os_filter(at, FILTER_IS, 0, 5, OS_ARM64 ? 25 : 72)
+    at := os_filter(at, FILTER_LOAD, 0, 0, 24)                         # the second one
+    at := os_filter(at, FILTER_IS, 1, 0, 3)
+    at := os_filter(at, FILTER_IS, 0, 1, 4)
+    at := os_filter(at, FILTER_SAY, 0, 0, FILTER_YES)
+    at := os_filter(at, FILTER_SAY, 0, 0, FILTER_NO)
+    # sendto to whom the socket is connected with, not to an address
+    at := os_filter(at, FILTER_IS, 0, 5, OS_ARM64 ? 206 : 44)
+    at := os_filter(at, FILTER_LOAD, 0, 0, 48)                         # the fifth one, in two halves
+    at := os_filter(at, FILTER_IS, 0, 3, 0)
+    at := os_filter(at, FILTER_LOAD, 0, 0, 52)
+    at := os_filter(at, FILTER_IS, 0, 1, 0)
+    at := os_filter(at, FILTER_SAY, 0, 0, FILTER_YES)
+    at := os_filter(at, FILTER_SAY, 0, 0, FILTER_NO)
+    alloc whole := rt_alloc(16)                                        # struct sock_fprog
+    __poke64(whole, (at - code) // 8)
+    __poke64(whole + 8, code)
+    r := os_sys3(SYS_SECCOMP, 1, 1, whole)                             # SECCOMP_SET_MODE_FILTER, for all threads
+    if r != 0 { __syscall(SYS_PRCTL, 4, before, 0, 0, 0, 0) }
+    rt_free(whole, 16)
+    rt_free(code, CONFINE_ROOM)
+    # The number of a thread that cannot have it
+    return r > 0 ? 0 - EINVAL : r
+}
+
+alloc FILTER_LOAD := 0x20              # a word of the call: its number, the processor, the arguments
+alloc FILTER_IS := 0x15
+alloc FILTER_HAS := 0x45               # one of these bits
+alloc FILTER_SAY := 0x06
+alloc FILTER_YES := 0x7FFF0000         # SECCOMP_RET_ALLOW
+alloc FILTER_NO := 0x00050001          # SECCOMP_RET_ERRNO, and EPERM
+
+proc os_filter(at, what, yes, no, number) {
+    __poke16(at, what)
+    __poke8(at + 2, yes)
+    __poke8(at + 3, no)
+    __poke32(at + 4, number)
+    return at + 8
+}
+
+# This call may be made: its number on x86-64, and on 64-bit ARM.
+proc os_filter_call(at, x64, arm) {
+    at := os_filter(at, FILTER_IS, 0, 1, OS_ARM64 ? arm : x64)
+    return os_filter(at, FILTER_SAY, 0, 0, FILTER_YES)
 }
 
 # Has process p ended, or with a true `all` been stopped or continued?

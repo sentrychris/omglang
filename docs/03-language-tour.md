@@ -762,6 +762,8 @@ surrogates), `ascii(s)`, `str_find(s, sub)` or `str_find(s, sub, start)`
 `bytes_repeat(value, n)` (a byte list of `n` times `value`),
 `bytes_shared(n)` (`n` zeros that this program and its later copies,
 made by `fork()`, have together),
+`shared_make(n)`, `shared_open(number)` and `shared_remove(number)` (the
+same for programs that were started apart, not on Windows),
 `to_bytes(x)` (a new byte list from a list, a string or a byte list),
 `bytes_copy(src, from, dst, to, count)` (a run of bytes from one byte
 list into another), `value_to_bytes(v)` and `bytes_to_value(b)` (any
@@ -1047,6 +1049,35 @@ process_limit("open_files", 64, 64)
 process_limit("cpu_time", 10, none)         # a signal after ten seconds of work
 process_exec(args[1:], {})
 ```
+
+### Giving up rights
+
+A program that reads what strangers have made, such as a web page, a
+picture or an archive, can be made to do what they want when it has a
+mistake. It should not have the rights to do much. `process_confine()`
+takes them away: from then on the program can use the files, pipes and
+sockets that it has open, compute, and end. It cannot open a file, call
+another computer or start a program, and nothing takes that back.
+
+So do it in a program of its own that is given its work over a pipe:
+
+```omg
+;;;omg
+alloc [ours, theirs] := tcp_pair()
+if fork() == 0 {
+    process_confine()
+    alloc text := bytes_to_string(tcp_read(theirs, 65536))
+    alloc answer := f"{length(text)} letters"          # what is hard to get right
+    tcp_write(theirs, answer)
+    exit(0)
+}
+tcp_write(ours, "from a stranger")
+emit bytes_to_string(tcp_read(ours, 65536))    # 15 letters
+```
+
+Everything it needs has to be open or read before. A system that cannot
+do it (Windows) raises a ValueError. Do not go on without it then, or say
+so to whoever uses the program.
 
 ### The settings of a terminal
 

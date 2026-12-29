@@ -1,0 +1,289 @@
+;;;omg
+# A program that gives up its rights (process_confine): what it still can, and
+# that it can nothing else. Nothing takes that back, so each part is done by a
+# copy of the program. Run by tests/process.sh, once for each way of running
+# a program:
+#
+#   confine_test DIR COMMAND...
+
+alloc ON_WINDOWS := length(current_dir) > 1 and current_dir[1] == ":"
+alloc ON_LINUX := file_exists("/proc/self/stat")
+alloc DIR := args[1]
+alloc failed := []
+
+proc check(what, got, want) {
+    alloc ok := f"{got}" == f"{want}"
+    emit (ok ? "ok: " : "NOT OK: ") + what + (ok ? "" : f": {got} instead of {want}")
+    if not ok { append(failed, what) }
+}
+
+proc kind(f) {
+    try { f() } except e { return e[0:str_find(e, ":")] }
+    return "nothing"
+}
+
+# What `work` gives in a copy of this program, which it may confine.
+proc in_a_copy(work) {
+    alloc [ours, theirs] := tcp_pair()
+    if fork() == 0 {
+        tcp_close(ours)
+        alloc said := none
+        try { said := work() } except e { said := f"an error: {e}" }
+        alloc b := value_to_bytes(said)
+        alloc sent := 0
+        loop sent < length(b) { sent := sent + tcp_write(theirs, b, sent) }
+        exit(0)
+    }
+    tcp_close(theirs)
+    alloc got := []
+    loop true {
+        alloc piece := tcp_read(ours, 65536)
+        if length(piece) == 0 { break }
+        got := got + piece
+    }
+    tcp_close(ours)
+    return length(got) > 0 ? bytes_to_value(got) : "it ended without a word"
+}
+
+proc written(path, text) {
+    alloc h := file_open(path, "w")
+    file_write(h, text)
+    return file_close(h)
+}
+
+# --- what is left ------------------------------------------------------
+
+proc test_open_files() {
+    written(DIR + "/open", "0123456789")
+    check("files that are open", in_a_copy(proc() {
+        alloc h := file_open(DIR + "/open", "r")
+        alloc out := file_open(DIR + "/out", "w")
+        process_confine()
+        file_seek(h, 4)
+        alloc some := file_read(h, 3)
+        file_seek(h, 0)
+        alloc all := file_read(h)
+        file_write(out, "written later")
+        file_sync(out)
+        file_truncate(out, 7)
+        file_close(h)
+        file_close(out)
+        return [some, all]
+    }), ["456", "0123456789"])
+    check("... and what it wrote is there", read_file(DIR + "/out"), "written")
+}
+
+proc test_open_sockets() {
+    alloc server := tcp_listen("127.0.0.1", 0)
+    alloc port := tcp_local(server)
+    port := int(port[1 + last(port, ":"):])
+    alloc said := in_a_copy(proc() {
+        alloc [a, b] := tcp_pair()
+        alloc c := tcp_connect("127.0.0.1", port)
+        process_confine()
+        tcp_write(a, "through a pair")
+        alloc got := bytes_to_string(tcp_read(b, 100))
+        alloc ready := [length(tcp_poll([b], [], 0)[0]), length(tcp_poll([], [a], 0)[1]), length(tcp_poll([b], [], 30)[0])]
+        tcp_nonblocking(b, true)
+        tcp_write(c, "over the network")
+        tcp_finish(c)
+        alloc none_yet := tcp_read(b, 100)
+        tcp_close(a)
+        return [got, ready, none_yet, length(tcp_read(b, 100))]
+    })
+    check("sockets that are open", said, ["through a pair", [0, 1, 0], false, 0])
+    alloc h := tcp_accept(server)
+    check("... also to other computers", bytes_to_string(tcp_read(h, 100)), "over the network")
+    tcp_close(h)
+    tcp_close(server)
+}
+
+proc last(text, what) {
+    alloc at := -1
+    for i, c in text { if c == what { at := i } }
+    return at
+}
+
+proc test_memory() {
+    alloc shared := bytes_shared(5000)
+    check("memory", in_a_copy(proc() {
+        alloc segment := shared_make(5000)
+        shared_remove(segment[0])
+        process_confine()
+        alloc big := bytes_repeat(1, 100000000)
+        alloc sum := big[99999999]
+        big := 0
+        alloc lists := []
+        for i in 0..200000 { append(lists, [i, f"{i}"]) }
+        for i in 0..20 { lists := lists + [i] }
+        shared[4000] := 5
+        segment[1][4000] := 6
+        sum += segment[1][4000]
+        segment := 0
+        return [sum, length(lists), lists[199999], length(bytes_shared(10))]
+    }), [7, 200020, [199999, "199999"], 10])
+    check("... what it has together with others", shared[4000], 5)
+}
+
+proc test_time() {
+    alloc r := in_a_copy(proc() {
+        process_confine()
+        alloc from := clock_ms()
+        sleep_ms(50)
+        alloc a := random_bytes(300)
+        return [clock_ms() - from >= 49, time_ms() > 1700000000000, clock_us() > 0, time_us() > 0, length(a), a == random_bytes(300)]
+    })
+    check("clocks, sleep and chance", r, [true, true, true, true, 300, false])
+}
+
+proc test_itself() {
+    alloc me := getpid()
+    alloc user := user_ids()
+    check("who it is, errors, and what its programs did", in_a_copy(proc() {
+        alloc p := process_start(["/bin/sh", "-c", "exit 7"], {})
+        alloc mask := umask()
+        process_confine()
+        alloc error := none
+        try { emit [][5] } except e { error := e[:10] }
+        return [getpid() != me, user_ids() == user, umask() == mask, error, process_wait(p.process, 20000)]
+    }), [true, true, true, "IndexError", 7])
+    check("a signal is still counted", in_a_copy(proc() {
+        signal_action("USR1", "count")
+        signals_seen()
+        process_confine()
+        return [signals_seen(), signal_action("USR1")]
+    }), [[], "count"])
+}
+
+# --- what is gone ------------------------------------------------------
+
+proc test_files_gone() {
+    written(DIR + "/there", "x")
+    make_dir(DIR + "/folder")
+    alloc folder := open_dir(DIR)
+    alloc r := in_a_copy(proc() {
+        process_confine()
+        alloc there := DIR + "/there"
+        alloc new := DIR + "/new"
+        alloc tried := {
+            "open to read": proc() { file_open(there, "r") }, "open to write": proc() { file_open(new, "w") },
+            file_info: proc() { file_info(there) }, file_size: proc() { file_size(there) },
+            file_mtime: proc() { file_mtime(there) }, read_dir: proc() { read_dir(DIR) }, open_dir: proc() { open_dir(DIR) },
+            "in an open folder": proc() { file_open([folder, "there"], "r") }, "a list of an open folder": proc() { read_dir([folder, "."]) },
+            make_dir: proc() { make_dir(new) }, file_remove: proc() { file_remove(there) }, remove_dir: proc() { remove_dir(DIR + "/folder") },
+            file_rename: proc() { file_rename(there, new) }, make_link: proc() { make_link(there, new) }, link_target: proc() { link_target("/proc/self") },
+            make_hard_link: proc() { make_hard_link(there, new) }, make_fifo: proc() { make_fifo(new, 384) }, chmod: proc() { chmod(there, 511) },
+            file_set_mtime: proc() { file_set_mtime(there, 5) }, disk_space: proc() { disk_space(DIR) }
+        }
+        alloc wrong := [name for name in dict_keys(tried) if kind(tried[name]) != "ValueError"]
+        return [wrong, file_exists(there), is_dir(DIR), kind(proc() { read_file(there) })]
+    })
+    check("no files by their names", r, [[], false, false, "ModuleImportError"])
+    alloc names := read_dir(DIR)
+    check("... and nothing has changed", ["there" in names, "folder" in names, "new" in names, read_file(DIR + "/there")], [true, true, false, "x"])
+    file_close(folder)
+}
+
+proc test_network_gone() {
+    alloc server := tcp_listen("127.0.0.1", 0)
+    alloc place := tcp_local(server)
+    alloc port := int(place[1 + last(place, ":"):])
+    alloc udp := udp_open("127.0.0.1", 0)
+    alloc other := udp_open("127.0.0.1", 0)
+    alloc where := tcp_local(other)
+    alloc its_port := int(where[1 + last(where, ":"):])
+    alloc waiting := tcp_connect("127.0.0.1", port)
+    alloc r := in_a_copy(proc() {
+        process_confine()
+        alloc tried := {
+            tcp_connect: proc() { tcp_connect("127.0.0.1", port) }, "a local one": proc() { tcp_connect(DIR + "/name.sock", 0) },
+            tcp_listen: proc() { tcp_listen("127.0.0.1", 0) }, tcp_accept: proc() { tcp_accept(server) }, tcp_pair: proc() { tcp_pair() },
+            udp_open: proc() { udp_open("127.0.0.1", 0) }, udp_send: proc() { udp_send(udp, "x", "127.0.0.1", its_port) },
+            dns_lookup: proc() { dns_lookup("localhost.example") }
+        }
+        return [name for name in dict_keys(tried) if kind(tried[name]) != "ValueError"]
+    })
+    check("no network but for what is open", r, [])
+    check("... nothing came", length(tcp_poll([other], [], 50)[0]), 0)
+    for h in [server, udp, other, waiting] { tcp_close(h) }
+}
+
+proc test_programs_gone() {
+    alloc p := process_start(["/bin/sh", "-c", "read x; exit 3"], {stdin: "pipe"})
+    alloc r := in_a_copy(proc() {
+        process_confine()
+        alloc tried := {
+            process_start: proc() { process_start(["/bin/sh", "-c", "exit 0"], {}) }, process_exec: proc() { process_exec(["/bin/sh", "-c", "exit 0"], {}) },
+            subprocess: proc() { subprocess(["/bin/sh", "-c", "exit 0"]) }, fork: proc() { if fork() == 0 { exit(0) } },
+            process_signal: proc() { process_signal(p.pid, "TERM") }, process_nice: proc() { process_nice(0, 5) },
+            process_limit: proc() { process_limit("open_files", 10, 10) }, pty_spawn: proc() { pty_spawn(["/bin/sh", "-c", "exit 0"]) },
+            shared_make: proc() { shared_make(10) }, shared_open: proc() { shared_open(0) }, process_confine: proc() { process_confine() }
+        }
+        return [name for name in dict_keys(tried) if kind(tried[name]) != "ValueError"]
+    })
+    check("no other programs", r, [])
+    tcp_write(p.stdin, "\n")
+    check("... and one that runs is left alone", process_wait(p.process, 20000), 3)
+}
+
+# What the builtins do not try, by way of the system's C library.
+proc test_calls_gone() {
+    alloc c := 0
+    try { c := ffi_open("libc.so.6") } except e {
+        emit "ok: (the calls of the system themselves: skipped, no C library can be loaded)"
+        return none
+    }
+    alloc r := in_a_copy(proc() {
+        alloc call := {}
+        for name in ["mmap", "mprotect", "munmap", "socket", "ioctl", "prctl", "kill", "sendto", "fcntl", "dup", "ptrace", "syscall"] {
+            call[name] := ffi_sym(c, name)
+        }
+        alloc udp := udp_open("127.0.0.1", 0)
+        process_confine()
+        alloc page := ffi_call(call.mmap, "i64:i64,i64,i32,i32,i32,i64", [0, 4096, 3, 34, -1, 0])
+        alloc fails := {
+            "memory to run": ["mmap", "i64:i64,i64,i32,i32,i32,i64", [0, 4096, 7, 34, -1, 0]],
+            "... or later": ["mprotect", "i32:i64,i64,i32", [page, 4096, 5]],
+            socket: ["socket", "i32:i32,i32,i32", [2, 1, 0]], ioctl: ["ioctl", "i32:i32,i64,i64", [0, 21505, page]],
+            prctl: ["prctl", "i32:i32,i64,i64,i64,i64", [4, 1, 0, 0, 0]], kill: ["kill", "i32:i32,i32", [getpid(), 0]],
+            "a handle more": ["dup", "i32:i32", [0]], "fcntl for a handle more": ["fcntl", "i32:i32,i32,i64", [0, 0, 100]],
+            ptrace: ["ptrace", "i64:i64,i64,i64,i64", [0, 0, 0, 0]], "a number that nobody knows": ["syscall", "i64:i64,i64", [9999, 0]],
+            "a number for other programs": ["syscall", "i64:i64,i64", [0x40000000 + 39, 0]]
+        }
+        alloc went := [name for name in dict_keys(fails) if ffi_call(call[fails[name][0]], fails[name][1], fails[name][2]) != -1]
+        return [page > 0, ffi_call(call.mprotect, "i32:i64,i64,i32", [page, 4096, 1]), went, ffi_call(call.munmap, "i32:i64,i64", [page, 4096])]
+    })
+    check("calls of the system themselves", r, [true, 0, [], 0])
+}
+
+proc test_what_linux_says() {
+    alloc r := in_a_copy(proc() {
+        alloc h := file_open("/proc/self/status", "r")
+        process_confine()
+        return file_read(h)
+    })
+    check("Linux says that there is a filter, and no way to more rights",
+        [str_find(r, "NoNewPrivs:\t1") > 0, str_find(r, "Seccomp:\t2") > 0], [true, true])
+}
+
+proc test_nobody_else() {
+    alloc h := file_open(DIR + "/still", "w")
+    file_close(h)
+    check("the program that started them has all its rights", file_exists(DIR + "/still"), true)
+}
+
+alloc tests := [test_open_files, test_open_sockets, test_memory, test_time, test_itself, test_files_gone, test_network_gone,
+    test_programs_gone, test_nobody_else]
+if ON_LINUX { tests := tests + [test_calls_gone, test_what_linux_says] }
+if ON_WINDOWS {
+    check("not on Windows", kind(proc() { process_confine() }), "ValueError")
+    tests := []
+}
+for test in tests {
+    try { test() } except e {
+        emit "NOT OK: an error: " + e
+        append(failed, e)
+    }
+}
+emit length(failed) == 0 ? "all passed" : "" + length(failed) + " failed"
+exit(length(failed) == 0 ? 0 : 1)

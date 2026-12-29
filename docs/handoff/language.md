@@ -58,6 +58,21 @@ before `raise()` in `again`. The VM, native, C and JavaScript all report
 runtime remembers the most recently caught error's frames. The outer
 handler needs its own copy. Check the frame list as well as the kind.
 
+### Memory and rights of programs
+
+L47. `shared_make`, `shared_open` and `shared_remove` are segments of System V, because the X
+server's MIT-SHM takes nothing else without handing over files. `munmap` of a whole
+segment lets go of it on Linux and OMG OS; macOS wants `shmdt`, so the runtime tries that first
+there. Linux still gives a segment to those who ask after it was removed, as long as
+somebody has it; `shared_open` looks at its mode (`SHM_DEST`) and refuses. A name that
+`alloc [id, bytes] := shared_make(n)` puts at the top level of a program keeps the bytes until the program
+ends, because the list that came back stays in a variable that nobody sees. In a proc
+they go with the proc. That is so with all lists that are taken apart like this.
+
+L48. `process_confine()` ([ADR 45](../adr/0045-a-program-gives-up-its-rights.md)). `random_bytes`
+through C opened `/dev/urandom` each time, which fails then: it asks `getrandom` now. qemu-aarch64
+has no seccomp, so the filter for ARM is tried on GitHub's ARM machines only.
+
 ## Next, in this order
 
 1. L37. Add types to the shared libraries in `tools/lib` and `tools/ui` and to
