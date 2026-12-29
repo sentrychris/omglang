@@ -271,6 +271,14 @@ SyntaxError: Expected identifier after 'alloc' on line 8 in FILE
 SyntaxError: Empty hex literal on line 10 in FILE
   10:6 | emit 0x
        |      ^"
+shown "what is right behind an error, defer too" \
+'defer { x ) }\ndefer { emit 1 }\ndefer emit 2\nalloc y := ]\nemit 3\n' \
+"SyntaxError: Unexpected token ')' on line 1 in FILE
+  1:11 | defer { x ) }
+       |           ^
+SyntaxError: Unexpected token ']' on line 4 in FILE
+  4:12 | alloc y := ]
+       |            ^"
 shown "the bracket that is not closed" \
 'proc f(x) {\n    if x {\n        emit x\n}\nproc g() {\n    return 1\n}\n' \
 "SyntaxError: Unexpected token '<eof>' on line 8 in FILE
