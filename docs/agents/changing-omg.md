@@ -77,6 +77,14 @@ lands in all four in one change, with a test that runs on all four.
    `tools/debugger/guest.omg`. Otherwise a program that waits there cannot
    be stopped by the debugger with the interpreter.
 
+**A private one**, for the library alone, has a name that begins with `_omg_`
+and stands in `cc_private_builtins` in place of `cc_builtins`. It needs
+no line in the pages for people, the specification and the editors (9 and 10), and
+only `std/` and its tests call it. Whatever works on a secret
+there takes the same steps for each: no `if`, no place in a list and no
+`/` or `%` depends on it, in none of the four runtimes
+([ADR 123](../adr/0123-secrets-in-constant-steps.md)).
+
 ### A new opcode
 
 1. `OP_<NAME>` with the next free number (58 is the first free one) in
