@@ -1,0 +1,350 @@
+;;;omg
+
+# tools/apps/writer/places.omg: where on the pages a place in the text is, and the other way round
+#
+#     places.caret(l, at, 0, false)              # {page, line, x, y, high}
+#     places.hit(l, 0, 100.0, 200.0, "")         # {at, late}: the place in the text next to a point
+#     places.down(l, c, 1, 100.0)                # the same one line further down
+#     places.marked(l, 0, a, b)                  # what of a selection is on a page
+#
+# l is a flow.Layout. A place between two letters is at the end of a line and at the beginning of the next
+# one when the line ends there; `late` says that the end is meant.
+
+import "edits.omg" as edits
+import "flow.omg" as flow
+import "lines.omg" as lines
+import "../../lib/utf8.omg" as utf8
+
+proc starts(path, with) {
+    if length(path) < length(with) { return false }
+    for k in 0..length(with) { if path[k] != with[k] { return false } }
+    return true
+}
+# The upper and lower edge of a line: those beside a picture stand next to the one before.
+proc edges(t) {
+    alloc line := t.box.lines[t.k]
+    if has_key(line, "beside") { return [t.y - line.beside, t.y] }
+    return [t.y, t.y + line.high]
+}
+
+# --- from the text to the page -------------------------------------------------------------------
+
+# The number of the block of the layout that a story's block k is, or -1 for headers and footnotes.
+proc index_of(l, story, k) {
+    if story == "body" { return k }
+    for i, [id, j] in l.owners { if id == story and j == k { return l.body + int(i) } }
+    return -1
+}
+# The pages on which this place may be, the likeliest first.
+proc pages_with(l, at, near) {
+    alloc out := []
+    alloc i := index_of(l, at.story, at.path[0])
+    if i >= 0 {
+        l.until(i)
+        alloc lo := 0
+        alloc hi := length(l.pages) - 1
+        loop lo < hi {
+            alloc mid := (lo + hi + 1) // 2
+            if l.pages[mid].start.i <= i { lo := mid } else { hi := mid - 1 }
+        }
+        loop lo > 0 and (l.pages[lo].start.i == i or l.pages[lo].blank) { lo -= 1 }
+        for n in lo..length(l.pages) {
+            if l.pages[n].start.i > i { break }
+            append(out, n)
+        }
+        return out
+    }
+    proc has(n) {
+        alloc p := l.pages[n]
+        if p.head != none and p.head.id == at.story or p.foot != none and p.foot.id == at.story { return true }
+        for one in p.notes { if one.story == at.story { return true } }
+        return false
+    }
+    if near >= length(l.pages) { near := length(l.pages) - 1 }
+    if near >= 0 and has(near) { append(out, near) }
+    for turn in 0..2 {
+        for n in 0..length(l.pages) { if n != near and has(n) { append(out, n) } }
+        if length(out) > 0 or l.done { return out }
+        l.all()
+    }
+    return out
+}
+proc line_of(l, at, near, late) {
+    alloc found := none
+    for n in pages_with(l, at, near) {
+        for t in flow.placed(l, l.pages[n]).lines {
+            if t.story != at.story or t.path != at.path { continue }
+            alloc line := t.box.lines[t.k]
+            if at.at < line.from or at.at > line.to { continue }
+            if at.at < line.to or t.k == length(t.box.lines) - 1 { return [n, t] }
+            if late { return [n, t] }
+            found := [n, t]
+        }
+    }
+    return found
+}
+# Where the caret stands, or none for a place that is on no page. `near`: the page that one looks at, because a
+# header is on many.
+proc caret(l, at, near, late) {
+    alloc found := line_of(l, at, near, late)
+    if found == none { return none }
+    alloc [n, t] := found
+    alloc m := t.box.m
+    alloc line := t.box.lines[t.k]
+    alloc s := m.mark
+    if length(m.segs) > 0 { s := lines.seg_at(m, at.at > line.from ? at.at - 1 : at.at < length(m.text) ? at.at : at.at - 1) }
+    alloc up := s.up
+    alloc down := s.down
+    if s.kind == "picture" or s.kind == "other" {
+        up := line.up
+        down := line.down
+    } elif s.lift != 0 {
+        up := s.size * 0.8 + s.lift
+        down := s.size * 0.25 - s.lift
+    }
+    alloc x := t.x + lines.x_of(m, line, at.at, t.w)
+    return {page: n, line: t, x: x, y: t.y + line.base - up, high: up + down, at: at, late: late}
+}
+
+# --- from the page to the text -------------------------------------------------------------------
+
+# What stands directly in a text or in a cell (prefix leads there): lines of paragraphs, and cells of tables.
+proc items(all, stories, prefix) {
+    alloc n := length(prefix)
+    alloc out := []
+    for t in all.lines { if length(t.path) == n + 1 and t.story in stories and starts(t.path, prefix) {
+        alloc [top, low] := edges(t)
+        append(out, {top: top, low: low, x: t.x, w: t.w, line: t, cell: none})
+    } }
+    for c in all.cells { if length(c.path) == n + 3 and c.story in stories and starts(c.path, prefix) { append(out, {top: c.y, low: c.y + c.high, x: c.x, w: c.w, line: none, cell: c}) } }
+    return out
+}
+proc off(v, from, to) { return v < from ? from - v : v > to ? v - to : 0.0 }
+# Only those in the column that is nearest to x.
+proc in_column(list, x) {
+    alloc columns := []
+    for i in list { if i.line != none {
+        alloc known := false
+        for c in columns { if abs(c[0] - i.x) < 1 { known := true } }
+        if not known { append(columns, [i.x, i.x + i.w]) }
+    } }
+    if length(columns) < 2 { return list }
+    alloc best := columns[0]
+    for c in columns { if off(x, c[0], c[1]) < off(x, best[0], best[1]) { best := c } }
+    alloc out := [i for i in list if i.x + i.w / 2 >= best[0] and i.x + i.w / 2 <= best[1]]
+    return length(out) > 0 ? out : list
+}
+# How far the letters of a line are from x.
+proc letters_off(t, x) {
+    alloc m := t.box.m
+    alloc line := t.box.lines[t.k]
+    alloc a := t.x + lines.x_of(m, line, line.from, t.w)
+    alloc b := t.x + lines.x_of(m, line, line.end, t.w)
+    return a < b ? off(x, a, b) : off(x, b, a)
+}
+proc in_line(t, x) {
+    alloc line := t.box.lines[t.k]
+    alloc i := lines.index_at(t.box.m, line, x - t.x, t.w)
+    if line.ends in ["line", "page", "column"] and i >= line.to { i := line.to - 1 }
+    if i < line.from { i := line.from }
+    return {at: edits.place(t.story, t.path, i), late: i == line.to and t.k + 1 < length(t.box.lines)}
+}
+proc resolve(all, stories, prefix, x, y) {
+    alloc list := in_column(items(all, stories, prefix), x)
+    if length(list) == 0 { return none }
+    alloc best := none
+    for i in list {
+        if best == none {
+            best := i
+            continue
+        }
+        alloc dy := off(y, i.top, i.low)
+        alloc was := off(y, best.top, best.low)
+        if dy > was { continue }
+        if dy < was or (i.line != none and best.line != none ? letters_off(i.line, x) < letters_off(best.line, x) : off(x, i.x, i.x + i.w) < off(x, best.x, best.x + best.w)) { best := i }
+    }
+    if best.line != none { return in_line(best.line, x) }
+    alloc inner := resolve(all, [best.cell.story], best.cell.path, x, y)
+    return inner ?? {at: edits.place(best.cell.story, [*best.cell.path, 0], 0), late: false}
+}
+# The stories of the footnotes on a page.
+proc notes_of(p) { return [n.story for n in p.notes] }
+# The place that is nearest to a point on page n. story: "" for the text and the notes below it, or that of a
+# header or footer. None on a page that has nothing.
+proc hit(l, n, x, y, story) {
+    alloc p := l.pages[n]
+    alloc all := flow.placed(l, p)
+    if story != "" { return resolve(all, [story], [], x, y) }
+    alloc below := notes_of(p)
+    if length(below) > 0 {
+        alloc top := none
+        for t in all.lines { if t.story in below and (top == none or t.y < top) { top := t.y } }
+        if top != none and y >= top - 3 { return resolve(all, below, [], x, y) }
+    }
+    alloc edge := [e.id for e in [p.head, p.foot] if e != none]
+    alloc others := []
+    for t in all.lines { if t.story not in below and t.story not in edge and t.story not in others { append(others, t.story) } }
+    return resolve(all, others, [], x, y)
+}
+
+# The place one line further down (by: 1) or up (-1) from a caret, near x. None at the end of the text.
+proc down(l, c, by, x) {
+    alloc all := flow.placed(l, l.pages[c.page])
+    alloc prefix := c.line.path[:length(c.line.path) - 1]
+    alloc [top, low] := edges(c.line)
+    alloc middle := c.line.x + c.line.w / 2
+    loop true {
+        alloc best := none
+        for i in in_column(items(all, [c.line.story], prefix), middle) {
+            if by > 0 ? i.top < low - 1 : i.low > top + 1 { continue }
+            if best == none or (by > 0 ? i.top < best.top - 1 : i.low > best.low + 1) { best := i }
+        }
+        if best != none {
+            alloc r := resolve(all, [c.line.story], prefix, x, by > 0 ? best.top + 0.5 : best.low - 0.5)
+            if r != none { return {**r, page: c.page} }
+        }
+        if length(prefix) == 0 { break }
+        # out of this cell
+        for cell in all.cells { if cell.story == c.line.story and cell.path == prefix {
+            top := cell.y
+            low := cell.y + cell.high
+            middle := cell.x + cell.w / 2
+        } }
+        prefix := prefix[:length(prefix) - 3]
+    }
+    return beyond(l, c, by, x)
+}
+# The same where a column or a page ends.
+proc beyond(l, c, by, x) {
+    alloc mine := [t for t in flow.placed(l, l.pages[c.page]).lines if t.story == c.line.story and length(t.path) == 1]
+    alloc at := -1
+    for k, t in mine { if t.path[0] <= c.line.path[0] and (t.path[0] < c.line.path[0] or t.k <= c.line.k) { at := int(k) } }
+    alloc next := by > 0 ? at + 1 : at - (length(c.line.path) > 1 ? 0 : 1)
+    if next >= 0 and next < length(mine) {
+        alloc t := mine[next]
+        return {**in_line(t, x - c.line.x + t.x), page: c.page}
+    }
+    alloc n := c.page + by
+    if index_of(l, c.line.story, c.line.path[0]) < 0 { return none }
+    loop n >= 0 {
+        if n >= length(l.pages) {
+            if l.done { return none }
+            l.next_page()
+            if n >= length(l.pages) { return none }
+        }
+        alloc p := l.pages[n]
+        alloc all := flow.placed(l, p)
+        alloc list := items(all, [c.line.story], [])
+        if length(list) > 0 {
+            alloc y := none
+            alloc side := 0.0
+            for i in list { if y == none or (by > 0 ? i.x < side - 1 or abs(i.x - side) <= 1 and i.top < y : i.x > side + 1 or abs(i.x - side) <= 1 and i.low > y) {
+                y := by > 0 ? i.top : i.low
+                side := i.x
+            } }
+            return {**resolve(all, [c.line.story], [], x < side ? side : x, by > 0 ? y + 0.5 : y - 0.5), page: n}
+        }
+        n += by
+    }
+    return none
+}
+# The first and the last place of the line that a caret is in.
+proc line_start(c) { return {at: edits.place(c.at.story, c.at.path, c.line.box.lines[c.line.k].from), late: false} }
+proc line_end(c) {
+    alloc line := c.line.box.lines[c.line.k]
+    if line.ends in ["line", "page", "column"] { return {at: edits.place(c.at.story, c.at.path, line.to - 1), late: false} }
+    return {at: edits.place(c.at.story, c.at.path, line.to), late: c.line.k + 1 < length(c.line.box.lines)}
+}
+
+# --- what is selected --------------------------------------------------------------------------------
+
+# Where on a line its characters from..to are: [[x, width], ...], counted from the left of the page.
+proc pieces_of(t, from, to) {
+    alloc m := t.box.m
+    alloc out := []
+    for one in lines.pieces(m, t.box.lines[t.k], t.w) {
+        if one.kind == "label" or one.kind == "hyphen" { continue }
+        alloc a := from > one.from ? from : one.from
+        alloc b := to < one.to ? to : one.to
+        if a >= b { continue }
+        alloc before := 0.0
+        for j in one.from..a { before += m.adv[j] }
+        alloc w := one.w - before
+        if b < one.to {
+            w := 0.0
+            for j in a..b { w += m.adv[j] }
+        }
+        append(out, [t.x + (one.rtl ? one.x + one.w - before - w : one.x + before), w])
+    }
+    return out
+}
+# The parts of page n that a selection covers: [[x, y, w, h], ...].
+proc marked(l, n, a, b) {
+    alloc out := []
+    if a.story != b.story or edits.same_place(a, b) { return out }
+    alloc s := edits.span(l.doc, a, b)
+    alloc all := flow.placed(l, l.pages[n])
+    if s.kind == "cells" {
+        alloc t := edits.container(l.doc, s.story, s.path)[s.path[-1]]
+        alloc k := length(s.path)
+        for c in all.cells {
+            if c.story != s.story or length(c.path) != k + 2 or not starts(c.path, s.path) { continue }
+            alloc [x0, _] := edits.columns_of(t.rows[c.r], c.c)
+            if c.r >= s.r0 and c.r <= s.r1 and x0 >= s.c0 and x0 < s.c1 { append(out, [c.x, c.y, c.w, c.high]) }
+        }
+        return out
+    }
+    alloc k := length(s.path) - 1
+    alloc prefix := s.path[:k]
+    alloc first := s.path[k]
+    for c in all.cells { if c.story == s.story and length(c.path) == k + 3 and c.path[k] >= first and c.path[k] <= s.last and starts(c.path, prefix) { append(out, [c.x, c.y, c.w, c.high]) } }
+    for t in all.lines {
+        if t.story != s.story or length(t.path) != k + 1 or t.path[k] < first or t.path[k] > s.last or not starts(t.path, prefix) { continue }
+        alloc line := t.box.lines[t.k]
+        alloc from := t.path[k] == first ? s.from : 0
+        alloc to := t.path[k] == s.last ? s.to : length(t.box.m.text)
+        if from >= line.to and not (from == line.from and line.ends == "last") or to < line.from or to == line.from and line.from > 0 { continue }
+        alloc [top, low] := edges(t)
+        for [x, w] in pieces_of(t, from, to) { append(out, [x, top, w, low - top]) }
+        # the end of a paragraph, if the next one is selected, too
+        if line.ends == "last" and t.path[k] < s.last {
+            alloc x := t.x + lines.x_of(t.box.m, line, line.to, t.w)
+            append(out, [t.box.m.base == 1 ? x - 5.0 : x, top, 5.0, low - top])
+        }
+    }
+    return out
+}
+
+# --- pictures ------------------------------------------------------------------------------------------
+
+# The picture, or whatever else is no text, at a point: {thing, at, x, y, w, h}, or none.
+proc thing_at(l, n, x, y) {
+    alloc found := none
+    for t in things_of(l, n) { if x >= t.x and x < t.x + t.w and y >= t.y and y < t.y + t.h { found := t } }
+    return found
+}
+# All of them on a page; those that lie over others come later.
+proc things_of(l, n) {
+    alloc all := flow.placed(l, l.pages[n])
+    alloc under := []
+    alloc over := []
+    for f in all.things {
+        alloc i := l.pages[n].start.i
+        append(f.behind ? under : over, {thing: f.t, at: edits.place(f.story, f.path, f.at), x: f.x, y: f.y, w: f.t.w, h: f.t.h})
+    }
+    for t in all.lines {
+        if not t.box.has_things { continue }
+        alloc line := t.box.lines[t.k]
+        for one in lines.pieces(t.box.m, line, t.w) {
+            if one.kind != "picture" and one.kind != "other" { continue }
+            alloc g := one.seg.look.thing
+            append(under, {thing: g, at: edits.place(t.story, t.path, one.from), x: t.x + one.x, y: t.y + line.base - one.seg.lift - g.h, w: g.w, h: g.h})
+        }
+    }
+    return [*under, *over]
+}
+# Where the thing at a place is, on page n or one near it: with its page, or none.
+proc thing_here(l, at, near) {
+    for n in pages_with(l, at, near) { for t in things_of(l, n) { if edits.same_place(t.at, at) { return {**t, page: n} } } }
+    return none
+}
