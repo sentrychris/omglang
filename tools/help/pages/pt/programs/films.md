@@ -1,4 +1,4 @@
-<!-- Translated from English page 2cb938b2. -->
+<!-- Translated from English page b3a687d9. -->
 
 # Filmes
 
@@ -13,15 +13,22 @@ tela; ali os botões somem até você mexer o mouse.
 ## Legendas
 
 O botão das legendas tem as que estão no filme, e as de arquivos ao lado dele que começam com o seu
-nome, como `Holiday.en.srt` para `Holiday.mkv`. Elas aparecem sozinhas quando o filme fala outra língua
-que não a sua. Outros arquivos de legendas podem ser soltos na janela. O mesmo menu tem o tamanho das
-letras.
+nome, como `Holiday.en.srt` para `Holiday.mkv`. Elas aparecem sozinhas quando o filme fala outra
+língua que não a sua. Outros arquivos de legendas podem ser soltos na janela. O mesmo menu tem o
+tamanho das letras. Legendas que são imagens, como as de DVDs e discos Blu-ray, também aparecem, até
+de arquivos `.sup`, ou `.idx` com `.sub`.
+
+## Capítulos
+
+Muitos filmes têm capítulos. Os espaços na linha abaixo da imagem mostram onde eles começam;
+`PageDown` vai para o próximo, `PageUp` para o anterior, e o menu tem todos com os seus nomes.
 
 ## Teclas
 
 - `Space`: para o filme, e continua
 - `Left`, `Right`: cinco segundos para trás, cinco segundos para a frente; com `Shift`, um minuto
 - `J`, `L`: dez segundos para trás, dez segundos para a frente
+- `PageDown`, `PageUp`: o próximo capítulo, o anterior
 - `Up`, `Down`: mais alto, mais baixo
 - `M`: sem som
 - `F`: a tela inteira, e de volta; `Escape` também volta
@@ -31,5 +38,5 @@ letras.
 - `Home`: o começo
 - `Q`: fecha a janela
 
-Conhece imagens em H.264, VP8 e VP9, e som em AAC, AC-3, MP3, Opus, Vorbis e FLAC. As canções são para
+Conhece imagens em H.264, VP8, VP9 e AV1, e som em AAC, AC-3, MP3, Opus, Vorbis e FLAC. As canções são para
 [Música](music.md).

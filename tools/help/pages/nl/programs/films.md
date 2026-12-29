@@ -1,4 +1,4 @@
-<!-- Translated from English page 2cb938b2. -->
+<!-- Translated from English page b3a687d9. -->
 
 # Films
 
@@ -13,15 +13,23 @@ scherm; de knoppen verdwijnen daar tot u de muis beweegt.
 ## Ondertitels
 
 De knop voor ondertitels heeft die in de film zelf, en die in bestanden ernaast die met zijn naam
-beginnen, zoals `Holiday.en.srt` voor `Holiday.mkv`. Ze verschijnen vanzelf als de film een andere taal
-spreekt dan u. Andere bestanden met ondertitels kunt u op het venster laten vallen. Hetzelfde menu heeft
-de grootte van de letters.
+beginnen, zoals `Holiday.en.srt` voor `Holiday.mkv`. Ze verschijnen vanzelf als de film een andere
+taal spreekt dan u. Andere bestanden met ondertitels kunt u op het venster laten vallen. Hetzelfde
+menu heeft de grootte van de letters. Ondertitels die plaatjes zijn, zoals op dvd’s en
+Blu-ray-schijven, worden ook getoond, ook uit bestanden met `.sup`, en `.idx` met `.sub`.
+
+## Hoofdstukken
+
+Veel films hebben hoofdstukken. Openingen in de lijn onder het beeld laten zien waar ze beginnen;
+`PageDown` gaat naar het volgende, `PageUp` naar het vorige, en het menu heeft ze allemaal met hun
+namen.
 
 ## Toetsen
 
 - `Space`: houdt de film stil, en gaat verder
 - `Left`, `Right`: vijf seconden terug, vijf seconden verder; met `Shift` een minuut
 - `J`, `L`: tien seconden terug, tien seconden verder
+- `PageDown`, `PageUp`: het volgende hoofdstuk, het vorige
 - `Up`, `Down`: harder, zachter
 - `M`: zonder geluid
 - `F`: het hele scherm, en terug; `Escape` gaat ook terug
@@ -31,5 +39,5 @@ de grootte van de letters.
 - `Home`: het begin
 - `Q`: sluit het venster
 
-Het kent beeld in H.264, VP8 en VP9, en geluid in AAC, AC-3, MP3, Opus, Vorbis en FLAC. Liedjes zijn voor
+Het kent beeld in H.264, VP8, VP9 en AV1, en geluid in AAC, AC-3, MP3, Opus, Vorbis en FLAC. Liedjes zijn voor
 [Muziek](music.md).
