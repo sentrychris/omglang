@@ -86,7 +86,7 @@ alloc O_DSYNC          := 4096            # O_SYNC has this bit as well
 alloc O_NONBLOCK       := 2048
 alloc O_DIRECTORY      := 65536
 alloc O_NOFOLLOW       := 131072
-alloc O_NOATIME        := 262144          # for the owner; when a file was read is not kept anyway
+alloc O_NOATIME        := 262144          # for the owner: nobody is to see that it was read
 alloc O_CLOEXEC        := 524288
 alloc O_PATH           := 0x200000        # only its name counts: see link_open
 
@@ -377,7 +377,7 @@ proc sys_read(p, fd, ubuf, n) {
         return 0 - EBADF
     }
     alloc waits := (__peek64(d + FD_FLAGS) & O_NONBLOCK) == 0
-    if fd_is_pipe(kind)      { return pipe_read(p, __peek64(d + FD_FILE), waits, ubuf, n) }
+    if fd_is_pipe(kind)      { return fifo_was_read(d, pipe_read(p, __peek64(d + FD_FILE), waits, ubuf, n)) }
     if kind == FD_SIGNAL     { return sigfd_read(p, d, ubuf, n) }
     if kind == FD_DEVICE     { return dev_read(p, d, ubuf, n) }
     if kind == FD_PTY        { return pty_slave_read(p, d, ubuf, n) }
@@ -487,6 +487,7 @@ proc file_move(p, d, at, ubuf, n, writing) {
         __poke64(d + FD_POS, pos + r)
     }
     if kind == FD_DISK {
+        if writing == OF_READ and n > 0 { file_used(d) }
         if r > 0 { notify_open(d, writing == OF_READ ? NEWS_ACCESS : NEWS_MODIFY) }
         alloc safe := fs_leave()
         if safe != 0 and r > 0 { r := safe }
@@ -1103,7 +1104,10 @@ proc sys_getdents64(p, fd, ubuf, n) {
     }
     fs_enter()
     alloc r := dir_read(p, d, ubuf, n)
-    if r >= 0 { notify_open(d, NEWS_ACCESS) }
+    if r >= 0 {
+        file_used(d)
+        notify_open(d, NEWS_ACCESS)
+    }
     fs_leave()
     return r
 }
@@ -1268,6 +1272,16 @@ proc fd_node(d) {
     return fs_node(__peek64(file + OF_VOL), __peek64(file + OF_ENT))
 }
 
+# Whether the program may do with an open file what its owner may.
+proc fd_owns(d) {
+    if __peek64(d + FD_KIND) != FD_DIR and fd_object(d) == 0 { return 1 }
+    fs_enter()
+    alloc node := fd_node(d)
+    alloc r := node < 0 ? 1 : fs_owns(node)
+    fs_leave()
+    return r
+}
+
 proc sys_fchmod(p, fd, mode) {
     alloc d := fd_ptr(p, fd)
     if d == 0 {
@@ -1388,7 +1402,10 @@ proc sys_mount(p, usource, utarget, utype, flags, udata) {
             r := path_get(p, utarget)
         }
         if r > 0 { r := mount_over(row, __peek64(p + P_CWD), r) }
-        if r > 0 and (flags & MS_RDONLY) != 0 { __poke64(fs_vol_of(r) + V_READONLY, RO_FROM_START) }
+        if r > 0 {
+            times_told(fs_vol_of(r), flags, 0)
+            if (flags & MS_RDONLY) != 0 { __poke64(fs_vol_of(r) + V_READONLY, RO_FROM_START) }
+        }
         fs_leave()
     }
     kfree(row)
@@ -1519,6 +1536,7 @@ proc statfs_put(p, v, ustat) {
     __poke64(st + 32, __peek64(st + 24))
     __poke64(st + 64, 255)                      # the longest name
     __poke64(st + 72, size)
+    __poke64(st + 80, 32 | (__peek64(v + V_READONLY) != 0) | times_flags(v))     # f_flags: ST_*
     if copy_to_user(__peek64(p + P_AS), ustat, st, 120) == 0 {
         return 0 - EFAULT
     }
@@ -1764,7 +1782,10 @@ proc link_give(p, path, link, ubuf, n) {
     }
     alloc r := 0
     if link != 0 {
+        fs_enter()
         r := fs_link_text(fs_node(__peek64(link + OF_VOL), __peek64(link + OF_ENT)), target)
+        if r >= 0 { of_used(link) }
+        fs_leave()
     } else {
         r := link_leads_to(p, path, target)
     }
@@ -1826,6 +1847,7 @@ proc link_leads_to(p, path, out) {
             alloc node := len
             len := 0 - EINVAL
             if fs_node_kind(node) == ENT_LINK { len := fs_link_text(node, out) }
+            if len >= 0 { fs_used(node) }
         }
         fs_leave()
     }
@@ -2233,7 +2255,8 @@ proc sys_fcntl(p, fd, command, arg) {
         return flags
     }
     if command == 4 {
-        alloc may := O_NONBLOCK | O_APPEND
+        alloc may := O_NONBLOCK | O_APPEND | O_NOATIME
+        if (arg & O_NOATIME) != 0 and (flags & O_NOATIME) == 0 and fd_owns(d) == 0 { return 0 - EPERM }
         __poke64(d + FD_FLAGS, (flags & (-1 ^ may)) | (arg & may))
         return ask_set(p, d, fd, arg & O_ASYNC, 0)
     }
