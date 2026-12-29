@@ -2832,6 +2832,19 @@ static Value omg_bytes_from(const void *p, size_t n) {
     return v;
 }
 
+/* The same without copying them: `p` has room for `room` bytes, comes from malloc
+ * and belongs to the list from now on. */
+static Value omg_bytes_take(char *p, size_t n, size_t room) {
+    Value v;
+    v.tag = OMG_BYTES;
+    v.v.y = omg_bytes_alloc(0);
+    omg_block(0, room);
+    v.v.y->data = (unsigned char *)p;
+    v.v.y->len = omg_room((int64_t)n);
+    v.v.y->cap = omg_room((int64_t)room);
+    return v;
+}
+
 /* error_trail(): where the error that was caught last came from.
  * error_trail_back(text, places) has the runtime know them again, right before
  * the error with this text is raised again. Only the compiler writes calls of
@@ -7628,6 +7641,14 @@ static Value omg_builtin_file_open(Value path, Value mode) {
  * or the reason why there is not all of it, and then no buffer. */
 static int omg_slurp_file(FILE *fp, char **out_buf, size_t *out_len) {
     size_t cap = 65536, len = 0;
+    /* One more than the file has, so that the end shows without another block. */
+#ifdef _WIN32
+    LARGE_INTEGER size;
+    if (GetFileSizeEx((HANDLE)_get_osfhandle(_fileno(fp)), &size) && size.QuadPart >= 65536 && size.QuadPart < 1LL << 40) cap = (size_t)size.QuadPart + 1;
+#else
+    struct stat st;
+    if (fstat(fileno(fp), &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 65536 && st.st_size < (off_t)1 << 40) cap = (size_t)st.st_size + 1;
+#endif
     char *buf = (char *)malloc(cap);
     if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
     for (;;) {
@@ -7662,12 +7683,7 @@ static Value omg_builtin_file_read(Value h) {
     size_t len;
     int why = omg_slurp_file(e->fp, &buf, &len);
     if (why) omg_fail("FileError", why, "file_read");
-    if (e->binary) {
-        Value out = omg_bytes_from(buf, len);
-        free(buf);
-        return out;
-    }
-    return omg_str_take(buf, len);
+    return e->binary ? omg_bytes_take(buf, len, len + 1) : omg_str_take(buf, len);
 }
 
 /* file_read(h, max): at most max bytes from where the handle stands;
@@ -7684,7 +7700,9 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
         size_t step = want - len;
         if (step > 65536) step = 65536;
         if (len + step + 1 > cap) {
-            cap = (len + step + 1) * 2;
+            /* As much as is wanted, but not before it is there. */
+            cap = (len + step) * 2 < want ? (len + step) * 2 + 1 : want + 1;
+            if (len == 0) cap = step + 1;
             char *nb = (char *)realloc(buf, cap);
             if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
             buf = nb;
@@ -7698,15 +7716,13 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
         if (got <= 0) break;        /* after an error the next call tells of it */
         len += (size_t)got;
     }
-    if (e->binary) {
-        Value out = omg_bytes_from(buf, len);
-        free(buf);
-        return out;
+    if (len + 1 < cap / 2 || !buf) {
+        cap = len + 1;
+        char *nb = (char *)realloc(buf, cap);
+        if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
+        buf = nb;
     }
-    if (!buf) {
-        buf = (char *)malloc(1);
-        if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
-    }
+    if (e->binary) return omg_bytes_take(buf, len, cap);
     buf[len] = 0;
     return omg_str_take(buf, len);
 }
