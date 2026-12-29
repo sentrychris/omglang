@@ -10,6 +10,7 @@
 #      (tests/mail/postman.omg).
 #   5. Somebody at the window (tests/mail/window.omg), with the real browser for designed mails.
 #   6. Other programs that have a mail to send, and the command `mail` (tests/mail/hand.omg).
+#   7. Looking for words in the mails that are here (tests/mail/seek.omg).
 #
 # Nothing here has ever been near the account of a person. Beside this it was tried by hand
 # with Dovecot and Postfix (tools/mail/README.md).
@@ -34,7 +35,7 @@ mkdir -p "$W/bin" "$W/home"
 export HOME="$W/home" TZ=UTC LANG=C.UTF-8
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR OMG_MAIL OMG_MAIL_ACCOUNTS OMG_KEYS DISPLAY LC_ALL
 
-PARTS=(tests/mail/{show,write,imap,smtp,moods,postman,window,hand} tools/mail/mail tools/keys/keys tools/browser/browser)
+PARTS=(tests/mail/{show,write,imap,smtp,moods,postman,window,hand,seek} tools/mail/mail tools/keys/keys tools/browser/browser)
 JOBS=""
 for part in "${PARTS[@]}"; do
     ("$OMG_NATIVE" --check "$part.omg" > "$W/bin/${part##*/}.check" 2>&1
@@ -78,6 +79,7 @@ ALL=UIDPLUS,MOVE,IDLE,CONDSTORE,LITERAL+,SASL-IR,SPECIAL-USE,LIST-EXTENDED,AUTH=
 JOBS=""
 (python3 -I tests/mail/compare.py "$W/bin/show" 500 > "$W/compare.out" 2>&1) & JOBS="$JOBS $!"
 (python3 -I tests/mail/written.py "$W/bin/write" 500 > "$W/written.out" 2>&1) & JOBS="$JOBS $!"
+(OMG_MAIL="$W/seek" timeout 60 "$W/bin/seek" > "$W/seek.out" 2>&1) & JOBS="$JOBS $!"
 ml_with imap-tls "" "$W/bin/imap" PORT-imaps tls ada FOLDER/pw & JOBS="$JOBS $!"
 ml_with imap-start "" "$W/bin/imap" PORT-imap starttls ada FOLDER/pw & JOBS="$JOBS $!"
 ml_with imap-less "--without $ALL" "$W/bin/imap" PORT-imaps tls ada FOLDER/pw & JOBS="$JOBS $!"
@@ -97,6 +99,7 @@ wait $JOBS
 
 assert_eq "mails that Python wrote are read" "500 mails, 0 differences" "$(cat "$W/compare.out")"
 assert_eq "Python reads the mails that are written" "500 mails, 0 not as they should be" "$(cat "$W/written.out")"
+assert_eq "words are found in the mails on this computer" "44 right, 0 wrong" "$(cat "$W/seek.out")"
 assert_eq "IMAP" "41 right, 0 wrong" "$(cat "$W/imap-tls.out")"
 assert_eq "IMAP that begins without TLS" "41 right, 0 wrong" "$(cat "$W/imap-start.out")"
 assert_eq "IMAP with a server that can do nothing besides" "39 right, 0 wrong" "$(cat "$W/imap-less.out")"
@@ -105,8 +108,8 @@ assert_eq "SMTP" "21 right, 0 wrong" "$(cat "$W/smtp-tls.out")"
 assert_eq "SMTP that begins without TLS, and the older way to log in" "21 right, 0 wrong" "$(cat "$W/smtp-start.out")"
 for mood in "${MOODS[@]}" strip; do assert_eq "a server that is not as it should be: $mood" "$mood: right" "$(cat "$W/mood-$mood.out")"; done
 assert_eq "the postman fetches, sends, and does without a network" "51 right, 0 wrong" "$(cat "$W/postman.out")"
-assert_eq "somebody at the window" "113 right, 0 wrong" "$(cat "$W/window.out")"
-assert_eq "mails of other programs, and the command mail" "23 right, 0 wrong" "$(cat "$W/hand.out")"
+assert_eq "somebody at the window" "118 right, 0 wrong" "$(cat "$W/window.out")"
+assert_eq "mails of other programs, and the command mail" "27 right, 0 wrong" "$(cat "$W/hand.out")"
 assert_eq "the same with a server that can do less" "51 right, 0 wrong" "$(cat "$W/postman-less.out")"
 
 end_suite
