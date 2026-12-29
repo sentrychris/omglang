@@ -16,7 +16,7 @@ mkdir -p "$WF_W"
 
 section "Wi-Fi: ciphers and keys"
 
-for wf_p in vectors networks intel limits serving point; do
+for wf_p in vectors networks strangers intel limits serving point; do
     build_for_test "tests/wifi/$wf_p.omg" "$WF_W/$wf_p" > "$WF_W/$wf_p.log" 2>&1 || fail "$wf_p.omg builds" "$(tail -n 5 "$WF_W/$wf_p.log")"
 done
 build_for_test tools/wifi/wifi.omg "$WF_W/omg-wifi" > "$WF_W/omg-wifi.log" 2>&1 || fail "omg-wifi builds" "$(tail -n 5 "$WF_W/omg-wifi.log")"
@@ -42,6 +42,7 @@ assert_eq "with its licence" "16d5040c7cf851fc693b7542e20870935b99802533ea1bfd23
 # Each has a clock of its own, so they do not disturb each other.
 "$WF_W/networks" "$WF_W/known.json" > "$WF_W/networks.raw" 2>&1 &
 "$WF_W/networks" "$WF_W/known-intel.json" "$WF_INTEL" > "$WF_W/networks-intel.raw" 2>&1 &
+"$WF_W/strangers" "$WF_INTEL" > "$WF_W/strangers.raw" 2>&1 &
 "$WF_W/intel" "$WF_INTEL" > "$WF_W/intel.raw" 2>&1 &
 "$WF_W/limits" tests/wifi/limits.aml > "$WF_W/limits.raw" 2>&1 &
 wait
@@ -60,6 +61,10 @@ wf_compare() {
 
 section "Wi-Fi: into networks, out of them, and back"
 wf_compare networks
+
+# Access points and frames that are made for harm.
+section "Wi-Fi: strangers nearby"
+wf_compare strangers
 
 # The driver for Intel's cards, and a card that looks for networks by itself.
 section "Wi-Fi: the same with a card inside the computer"
