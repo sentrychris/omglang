@@ -237,7 +237,8 @@ fixed ports (19876 to 19882): do not run two copies at once.
 - `tests/conformance/fail/NAME.omg` has a `# expect: Kind` line, must
   print `NAME.expected` and then die with that error kind. An optional
   `NAME.traceback` lists the `File "...", line N, in PROC` frames it
-  must show (leave it out when tail calls are involved).
+  must show, and `  ... N more calls ...` where it leaves some out (leave
+  the file out when tail calls are involved).
 - Only error kinds are compared, never wording.
 - The driver is `tests/conformance/check.sh`, sourced by
   `tests/conformance.sh`. Write `.expected` by hand from what the

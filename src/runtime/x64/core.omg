@@ -1974,7 +1974,9 @@ proc rt_assert(tag, v) {
 # return address that lies in the program's code is looked up in the
 # tables native-x64.omg wrote: which proc, which file, which line.
 
-alloc TRACE_MAX := 1024
+# Of many calls a traceback shows this many of the outermost and as many of the
+# innermost, and says how many there are between them. As in the other runtimes.
+alloc TRACE_ENDS := 20
 
 # Where the error that was caught last came from: the places in the program's code
 # between the proc with the `try` and the one that raised it, from the inside out. One
@@ -2045,24 +2047,76 @@ proc rt_table_find(table, count, width, off) {
     return lo - 1
 }
 
-# Add the traceback line for the code address `pc`, if it is in the
-# program. Returns 1 when it added one.
-proc rt_trace_line(pc) {
+# Add the line `n` of the source file `path` as it stands there now, without
+# what it is indented by. Only `omg` running a program from its source does this:
+# the others have names in them that say nothing of where the source is, if it is
+# still anywhere.
+alloc TRACE_WIDE := 160                    # bytes of it
+
+proc rt_trace_source(path, n) {
+    if __peek8(path + S_DATA) != 47 and __peek8(path + S_DATA + 1) != 58 { return 0 }     # neither /... nor C:...
+    alloc about := rt_alloc(16)
+    alloc size := os_stat(OS_HERE, path, about) < 0 ? 0 : __peek64(about)
+    rt_free(about, 16)
+    # A pipe has no size. It has been read, and would be waited for.
+    if size <= 0 { return 0 }
+    alloc fd := os_open(OS_HERE, path, 0, 0)
+    if fd < 0 { return 0 }
+    alloc piece := rt_alloc(4096)
+    alloc b := rt_err_buf()
+    alloc have := 0
+    alloc cut := false
+    loop n > 0 {
+        alloc got := os_read(fd, piece, 4096)
+        if got <= 0 { break }
+        alloc i := 0
+        loop i < got and n > 0 {
+            alloc c := __peek8(piece + i)
+            i := i + 1
+            if c == 10 {
+                n := n - 1
+            } elif n == 1 and (have > 0 or c > 32) {
+                if have == 0 { rt_buf_str(b, "    ") }
+                if have >= TRACE_WIDE and c & 192 != 128 {
+                    n := 0                 # not in the middle of a letter
+                    c := 32
+                    cut := true
+                }
+                rt_buf_byte(b, c < 32 ? 32 : c)
+                have := have + 1
+            }
+        }
+    }
+    rt_free(piece, 4096)
+    os_close(fd)
+    loop have > 0 and __peek8(__peek64(b) + __peek64(b + 8) - 1) == 32 {
+        __poke64(b + 8, __peek64(b + 8) - 1)
+        have := have - 1
+    }
+    if cut { rt_buf_str(b, " ...") }
+    if have > 0 { rt_buf_byte(b, 10) }
+    return 0
+}
+
+# The row of the line table for the code address `pc`, or 0 where it is not a
+# line of the program. Line 0 is in a proc that the compiler wrote, as for
+# `x is C`.
+proc rt_trace_row(pc) {
     alloc off := pc - rt_code_at
-    if off < 0 or off >= __peek32(rt_prog_at + 96) {
-        return 0
-    }
-    alloc fi := rt_table_find(rt_prog_table(7), rt_prog(6), 20, off)
+    if off < 0 or off >= __peek32(rt_prog_at + 96) { return 0 }
     alloc li := rt_table_find(rt_prog_table(9), rt_prog(8), 12, off)
-    if fi < 0 or li < 0 {
-        return 0
-    }
+    if li < 0 { return 0 }
+    alloc row := rt_prog_table(9) + li * 12
+    return __peek32(row + 8) == 0 ? 0 : row
+}
+
+# Add the traceback line for the code address `pc`, if it is in the
+# program, and under it the line of the source where omg runs it.
+proc rt_trace_line(pc) {
+    alloc lrow := rt_trace_row(pc)
+    alloc fi := rt_table_find(rt_prog_table(7), rt_prog(6), 20, pc - rt_code_at)
+    if lrow == 0 or fi < 0 { return 0 }
     alloc name := rt_data_at + __peek32(rt_prog_table(7) + fi * 20 + 4)
-    alloc lrow := rt_prog_table(9) + li * 12
-    if __peek32(lrow + 8) == 0 {
-        # Line 0 is in a proc that the compiler wrote, as for `x is C`.
-        return 0
-    }
     alloc file := rt_data_at + __peek32(rt_prog_table(11) + __peek32(lrow + 4) * 4)
     alloc b := rt_err_buf()
     rt_buf_str(b, "  File \"")
@@ -2072,13 +2126,14 @@ proc rt_trace_line(pc) {
     rt_buf_str(b, ", in ")
     rt_buf_str(b, name)
     rt_buf_byte(b, 10)
-    return 1
+    if rt_prog_at != __sym("program") { rt_trace_source(file, __peek32(lrow + 8)) }
+    return 0
 }
 
 # `known`: is it an error that comes again, with its places in rt_trail?
 proc rt_traceback(bp, known) {
     rt_buf_str(rt_err_buf(), "Traceback (most recent call last):\n")
-    # Collect the return addresses, innermost first.
+    # Collect the return addresses that are lines, innermost first.
     alloc depth := 0
     alloc p := bp
     loop p != 0 {
@@ -2086,28 +2141,29 @@ proc rt_traceback(bp, known) {
         p := __peek64(p)
     }
     alloc pcs := rt_alloc(depth * 8 + 8)
-    alloc i := 0
+    depth := 0
     p := bp
     loop p != 0 {
-        __poke64(pcs + i * 8, __peek64(p + 8) - 1)
-        i := i + 1
+        alloc pc := __peek64(p + 8) - 1
+        if rt_trace_row(pc) != 0 {
+            __poke64(pcs + depth * 8, pc)
+            depth := depth + 1
+        }
         p := __peek64(p)
     }
-    alloc last := 0
-    if known {
-        loop last < depth and __ult(__peek64(pcs + last * 8) - rt_code_at, __peek32(rt_prog_at + 96)) == 0 {
-            last := last + 1
-        }
-        last := last + 1
-    }
-    # Outermost first, and no more than TRACE_MAX of the outermost.
-    alloc printed := 0
-    i := depth - 1
-    loop i >= last {
-        if printed < TRACE_MAX or i < 8 {
-            printed := printed + rt_trace_line(__peek64(pcs + i * 8))
-        }
+    # Outermost first. The one that is raised again is in the trail.
+    alloc last := known ? 1 : 0
+    alloc more := depth - last - 2 * TRACE_ENDS
+    alloc i := depth
+    loop i > last {
         i := i - 1
+        if i < last + TRACE_ENDS or i >= depth - TRACE_ENDS {
+            rt_trace_line(__peek64(pcs + i * 8))
+        } elif i == last + TRACE_ENDS {
+            rt_buf_str(rt_err_buf(), "  ... ")
+            rt_buf_int(rt_err_buf(), more)
+            rt_buf_str(rt_err_buf(), more == 1 ? " more call ...\n" : " more calls ...\n")
+        }
     }
     i := known ? rt_trail_n : 0
     loop i > 0 {

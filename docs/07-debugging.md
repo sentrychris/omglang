@@ -196,9 +196,13 @@ Every uncaught runtime error prints a Python-style traceback to stderr:
 ```
 Traceback (most recent call last):
   File "/abs/path/main.omg", line 17, in <top-level>
+    emit outer()
   File "/abs/path/main.omg", line 13, in outer
+    return "result: " + middle([])
   File "/abs/path/main.omg", line 8, in middle
+    alloc got := inner(xs)
   File "/abs/path/main.omg", line 4, in inner
+    return xs[at] * 2
 IndexError: index 5 out of range for length 0
 ```
 
@@ -208,10 +212,19 @@ the lines above it are the chain that led there. Names show the
 **bare** source name — `__mod_N__` module-mangling is stripped for
 display.
 
+`omg foo.omg`, `omg --vm` and `omg --test` show the line of the source under
+each place, as it is in the file at that moment (a line of more than 160 bytes
+is cut). Where there is no such file any more, only the places are shown.
+
+Of more than 40 calls the traceback shows the 20 outermost and the 20 innermost,
+with `... 963 more calls ...` between them. That is what recursion without an end
+looks like.
+
 A program that was built, a `.omgb` and generated C and JavaScript name
 their files from the folder of the program's own: `main.omg`,
 `../lib/shapes.omg`, `std/json.omg`. So they do not tell others where they
-were made, and are the same bytes whoever builds them. `omg --build --debug`
+were made, and are the same bytes whoever builds them. They show no source either.
+`omg --build --debug`
 keeps whole paths, by which gdb finds the files.
 
 A few quirks:
