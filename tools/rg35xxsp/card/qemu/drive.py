@@ -12,6 +12,7 @@ pictures. The steps, one after the other:
   key:NAME       press and let go: z=A x=B f3=X f4=Y q=L1 e=R1 p=L2 tab=R2 ret=START
                  backspace=SELECT f1=MENU f12=POWER equal,minus=volume up,down,left,right
   down:NAME up:NAME   hold and let go; l is the lid (down:l closes it)
+                 h held down makes the chip 100 degrees hot, each j takes 4 % out of the battery
   shot:NAME.png  a picture of the screen
   hmp:COMMAND    a command of QEMU's monitor: "eject -f sd0", "change sd0 CARD.img raw"
 

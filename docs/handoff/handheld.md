@@ -20,8 +20,8 @@ kernel has of its own on ARM. This page has what those two do not say.
   ways: the small Linux came each time and wrote down why.
 - Tested in the emulated handheld and not yet seen on the real one: going back with L2,
   settings that stay, brightness with MENU and the volume keys, colors of a Game Boy Color
-  for old games, mixing of what flickers, patches and cheats, and that it gets dark when
-  nobody presses a button for ten minutes and switches off after ten more.
+  for old games, mixing of what flickers, patches and cheats, and sleep: with the lid closed,
+  or when nobody presses a button for ten minutes. What sleeping costs is not known.
 
 ## Build the card, and update one
 
@@ -60,7 +60,8 @@ tools/rg35xxsp/card/build.sh /tmp/card program    # after changes to our own pro
 ## When something goes wrong on the real one
 
 `omgos/logs/start-NNN-program.txt` has a line every ten seconds with the time of a picture, what
-came late, sound that ran dry, clock and temperature; `-kernel.txt` what the kernel said, and
+came late, sound that ran dry, clock and temperature, and two for each sleep (`asleep`, `awake`);
+`-kernel.txt` what the kernel said, and
 `-crash.txt` the last words of the own one. Look for `FAILED`, `crash`, `Charger`, `measured`,
 `loaded in`. An empty file `omgos/measure-own` or `measure-linux` makes the next start with
 that system measure itself once.
@@ -94,8 +95,11 @@ What is saved after that is on the card and whole.
 ## What is missing, in the order that seems best
 
 1. Read `start-NNN-program.txt` of the version from 29 December once it was on the real one.
-2. Sleep with the lid closed. Neither start has it: the screen is dark, the game stands still, and
-   it switches off after ten minutes.
+2. See in the same log what sleeping costs: the battery before and after, and what the power
+   chip measures after each step (as in Linux raw, nobody has said where its 0 is). If the own
+   kernel uses more than Linux, stop the clocks of the card's controller while nobody uses it,
+   which Linux does and the own kernel does not; that is the largest difference left between
+   the registers of both (traced with `-d unimp`).
 3. Make the own kernel the normal start once it has run for hours.
 4. For ARM: `usercopy.omg` (`usercopy_can` returns 0), `ptrace`, core files and the report of
    `laststop.omg`, which know the registers of x86-64 only, seccomp (its filters would have to
