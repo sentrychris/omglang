@@ -28,6 +28,8 @@ console disk. It does not exercise account creation.
 - The battery and disk warnings, sleep and the locked screen on waking on a real laptop.
 - Real printers for PDF pages; they were sent to made-up printers only.
 - Daily work with `git`, `vi` or the text editor over weeks.
+- `git daemon` in a network that strangers reach. Broken, slow and very many requests
+  were tried on one computer.
 - The login, `admin` and the locked screen by an attacker from outside. Two
   threads of the project did it, with 184,000 random system calls as an
   ordinary user, and found one way to root from the keyboard, which is closed.
@@ -166,10 +168,8 @@ console disk. It does not exercise account creation.
 
 Most useful first. None of it is begun unless it says so.
 
-1. **Signatures in git**, through `gpg` or `ssh-keygen -Y` as programs of
-   their own. Until then the settings that ask for them are ignored
-   ([what else git lacks](../../tools/git/README.md)).
-2. **`git daemon` and `git shell`**, and a quarantine for what is pushed.
-3. `lex`, `yacc` and `m4`; more than one window and colours in `vi`; notes and
+1. `lex`, `yacc` and `m4`; more than one window and colours in `vi`; notes and
    signing in PDF documents.
-4. What waits by the time of day (G55).
+2. What waits by the time of day (G55).
+3. What git still lacks ([the list](../../tools/git/README.md#what-is-not-there)):
+   first the commit graph, which makes `log` fast in large repositories.
