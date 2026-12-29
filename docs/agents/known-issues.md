@@ -73,7 +73,6 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   ValueError.
 - `omg --build --debug` and `--steps` are for Linux and Windows, raw programs
   for Linux.
-- On a Mac with an Intel processor `omg` goes through C.
 - What browsers download has to be let through by hand
   ([macOS](../01-quickstart.md#macos)).
 

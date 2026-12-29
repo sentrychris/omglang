@@ -30,16 +30,16 @@ the territory.
 
 ## What `omg` needs
 
-|                                   | Linux, Windows (x86-64), Linux and macOS on ARM | others        |
+|                                   | Linux, macOS (x86-64 and ARM), Windows (x86-64) | others        |
 | --------------------------------- | ------------------------------ | --------------------------- |
 | Where it is                       | `bin/omg`, `bin\omg.exe`, checked in; for ARM and macOS made by any of them or from a release | built once from generated C (see below) |
 | Run a program (as machine code, on the VM where there is none), REPL, `--check`, `--compile`, `--disasm`, `--emit-c`, `--emit-js` | nothing | nothing |
 | `--build` (native executable)     | nothing                        | a C compiler (`cc`)         |
 | Rebuild `omg` itself              | nothing                        | a C compiler (`cc`)         |
 
-The machine-code back end covers x86-64 on Linux and Windows and 64-bit
+The machine-code back end covers x86-64 on Linux, macOS and Windows and 64-bit
 ARM on Linux and macOS. Any `omg` can write for each of them with `--target
-linux-x64`, `windows-x64`, `linux-arm64` or `macos-arm64`, whatever system it runs on. `--target c` goes
+linux-x64`, `windows-x64`, `linux-arm64`, `macos-arm64` or `macos-x64`, whatever system it runs on. `--target c` goes
 through C instead, and is the default wherever the machine-code back
 end has nothing to offer. [08-windows.md](08-windows.md) has the
 Windows details and the short list of things that behave differently
