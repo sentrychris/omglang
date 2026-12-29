@@ -106,8 +106,8 @@ function Fill() {
   New-Item -ItemType Directory X:\programs | Out-Null
   foreach ($how in $ways) {
     Copy-Item "$env:windir\System32\notepad.exe" "X:\programs\$how.exe"
-    Set-Content "X:\programs\$how.txt" (1..9000 | ForEach-Object { "$_ $($_ * 7919 % 10007)" })
-    compact /c /exe:$how "X:\programs\$how.*" | Out-Null
+    foreach ($n in 1, 20, 300, 9000) { Set-Content "X:\programs\$how $n.txt" (1..(2000 + $n) | ForEach-Object { "$_ $($_ * 7919 % 10007)" }) }
+    compact /c /exe:$how "X:\programs\$how*" | Out-Null
   }
   cmd /c mklink /H X:\dir\hard.txt X:\small.txt | Out-Null
   Set-Content X:\small.txt -Stream beside "in a stream"
@@ -178,13 +178,14 @@ if ($Packed) {
   Make "$dir\packed.vhd" 24 4096
   foreach ($how in $ways) {
     New-Item -ItemType Directory "X:\$how" | Out-Null
-    foreach ($n in 1..12) {
+    foreach ($n in 0..7) {
       $file = [IO.File]::Create("X:\$how\$n")
       # The first ones end where a piece does.
-      $left = if ($n -le 2) { 32768 * $n } else { $random.Next(5000, 45000) }
+      $left = if ($n -le 1) { 32768 * ($n + 1) } else { $random.Next(5000, 30000) }
       while ($left -gt 0) {
-        $take = [Math]::Min($left, $random.Next(200, 9000))
-        $file.Write((Some ($n -le 6 ? $n - 1 : $random.Next(6)) $take), 0, $take)
+        $kind = @(0, 1, 3, 4, 5, $random.Next(6), $random.Next(6), $random.Next(6))[$n]
+        $take = [Math]::Min($left, $random.Next(200, ($kind -eq 2 ? 1500 : 9000)))
+        $file.Write((Some $kind $take), 0, $take)
         $left -= $take
       }
       $file.Close()
