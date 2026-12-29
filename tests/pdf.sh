@@ -4,6 +4,7 @@
 # tests/pdf/pdf_test.omg does the testing, with the documents and pictures in
 # tests/pdf (tests/pdf/README.md says where they come from). The commands
 # pdftotext, pdfinfo and pdftoppm are tested with the others: tests/unix/pdf.sh.
+# tests/pdf/bind_test.omg tests changing the pages, and
 # tests/pdf/sign_test.omg tests signatures, and the files with keys they are made with.
 
 set -u
@@ -29,6 +30,19 @@ if [ -n "$pd_summary" ]; then
     pass "pages beside Poppler's, pictures, text, links, locks, broken and damaged documents: $pd_summary checks"
 else
     fail "pages, text, links, locks, broken and damaged documents" "$(printf '%s\n' "$pd_out" | tail -n 25)"
+fi
+
+if build_for_test tests/pdf/bind_test.omg "$PD_W/bind_test" >/dev/null 2>&1; then
+    pass "the tests of changing pages build"
+else
+    fail "the tests of changing pages build"
+fi
+pb_out=$(OMG_FONTS=tools/draw/fonts "$PD_W/bind_test" $QUICK 2>&1 | tr -d '\r')
+pb_summary=$(printf '%s\n' "$pb_out" | sed -n 's/^PASS \[pdf\]: \([0-9]*\/[0-9]*\) checks passed$/\1/p')
+if [ -n "$pb_summary" ]; then
+    pass "pages turned, moved, left out and joined, with all that belongs to them: $pb_summary checks"
+else
+    fail "pages turned, moved, left out and joined" "$(printf '%s\n' "$pb_out" | tail -n 25)"
 fi
 
 if build_for_test tests/pdf/sign_test.omg "$PD_W/sign_test" >/dev/null 2>&1; then

@@ -3,8 +3,9 @@
 A library that reads PDF files (ISO 32000), written in OMG from the
 standard and from those of the pictures and fonts inside of them. It
 draws pages, says what is written on them, finds words, fills in forms, writes
-notes, and signs. The commands `pdftotext`, `pdfinfo` and `pdftoppm`
-([`tools/unix`](../unix/README.md)) use it, and whatever you write:
+notes, turns, moves, removes and joins pages, and signs. The commands `pdftotext`,
+`pdfinfo`, `pdftoppm`, `pdfunite` and `pdfseparate` ([`tools/unix`](../unix/README.md))
+use it, and whatever you write:
 
 ```omg
 ;;;omg
@@ -55,6 +56,28 @@ proc mark(b) {
 }
 ```
 
+So can what is done with pages. The document is then written anew, and nothing of the
+pages that are gone is in it ([decision 60](../../docs/adr/0060-pages-of-documents.md)):
+
+```omg
+;;;omg
+import "tools/pdf/bind.omg" as bind
+import "tools/pdf/changes.omg" as changes
+import "tools/pdf/document.omg" as document
+
+proc tidy(b, other) {
+    alloc c := changes.of(document.open(b))
+    if c.closed() != "" { return b }           # signed, or the author does not allow it
+    c.turn([0, 1], 90)                         # pages count from 0, as they are at that moment
+    c.move([4], 0)                             # before the first
+    c.remove([2, 3])
+    c.add(document.open(other), "Appendix", 3) # before the fourth; the name for the table of contents
+    return c.saved()
+}
+# In one step: page 1 of the one, then page 3 of the other
+proc two(a, b) { return bind.of([document.open(a), document.open(b)], [[0, 0], [1, 2]], ["", ""]) }
+```
+
 Signing takes two steps, so that whoever has the key need not be the one who reads
 the document ([decision 51](../../docs/adr/0051-signatures-in-documents.md)):
 
@@ -78,6 +101,10 @@ proc sign(b, key_file, password) {
 proc who(b) { return [[s.state, s.who, s.whole, s.after] for s in signed.of(document.open(b), "", [])] }
 ```
 
+A service can confirm the time of a signature: `tools/lib/stamps.omg` makes the question
+and checks the answer, which `cms.done()` puts in. Sending it is left to the caller, as in
+[`stamp.omg`](../apps/documents/stamp.omg) of the viewer.
+
 `open()` takes whatever it gets. Only a file in which there is nothing at
 all to be found is an error; damaged ones are searched for their parts,
 and a page shows what can be read of it.
@@ -100,7 +127,8 @@ and a page shows what can be read of it.
 | `layers.omg`, `notes.omg` | layers that can be off; notes and stamps that lie on a page |
 | `forms.omg`, `looks.omg`, `embed.omg`, `write.omg` | the fields of a form, how they look, the letters of fonts that a document gets with that, and objects written behind a file |
 | `rules.omg` | how a field wants numbers and days to be shown and typed, and which sums it is made of: read from the scripts that the usual programs write, without running them |
-| `marks.omg`, `changes.omg` | notes: writing, changing and removing them; the steps of all that is changed |
+| `marks.omg`, `changes.omg` | notes: writing, changing and removing them; the steps of all that is changed, pages too |
+| `bind.omg` | a new document out of pages of one or several others |
 | `signing.omg`, `signed.omg` | putting a signature into a document; whether one is right, and what was changed after it |
 
 `cmap_data.omg` (Adobe's maps for Chinese, Japanese and Korean),
@@ -154,9 +182,24 @@ documents that pyHanko signed and changed to be what they are, and eight real on
 the governments of the United States and of Austria, to be right. In 36,000 signed
 documents one byte or a few were changed at random: none of them was taken for right.
 
+What an author locks with a signature was compared with pyHanko on 50 documents, signed by both,
+with one of five fields filled in afterwards under one of five locks: 48 times both say the same. The
+other two are a group of buttons, which pyHanko never takes for a field that was filled in.
+
+Pages of one to three of 533 documents were put together at random, 440 times. Poppler
+draws the same pixels as for the pages where they came from (24 an inch), except for one
+document that Poppler cannot open and whose page it can draw afterwards. qpdf finds nothing wrong
+that was not wrong before. Documents that were damaged at random were put together, too,
+some 3,000 of them: each result can be read again.
+
+Time stamps were fetched from OpenSSL's `ts`; pyHanko and Poppler accept the signatures that have
+one. The answers of three public services, to a checksum of three bytes, were read as well.
+
 ## Limits
 
-- What is on the pages of a document, and which pages it has, cannot be changed.
+- What is on the pages of a document cannot be changed, and pages of a signed one cannot be
+  moved or removed.
+- When pages change, chains of articles that lead from page to page are left out.
 - Scripts of forms are not run. The usual ones, which shape and check numbers and days
   and add fields up, are recognised by their text. With any other
   `Form.by_hand` is true, and its field can be filled in by hand. Forms that exist only
@@ -165,8 +208,8 @@ documents one byte or a few were changed at random: none of them was taken for r
   answers that are only shown. Files and sounds that hang on a page are not opened.
 - Signatures: RSA with PKCS #1 and PSS, and the curves P-256, P-384 and P-521, with SHA-1
   only for reading. Whether a certificate was taken back is not asked, and whose name can
-  be believed is for the caller to say (`known`). What the author wants to have locked by a
-  signature (FieldMDP) is not looked at. The arithmetic does not take the same time for every key.
+  be believed is for the caller to say (`known`). Keys on cards and sticks cannot be used.
+  The arithmetic does not take the same time for every key.
 - Of colour profiles only those with curves are used, as screens and
   cameras have them. The inks of a printing press are always shown as an
   ordinary press would print them, and overprinting is not shown.
