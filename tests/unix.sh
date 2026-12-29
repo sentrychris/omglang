@@ -31,7 +31,7 @@ cd "$REPO_ROOT"
 ux_run() {
     local at="$UX/at/$1"
     mkdir -p "$at"
-    (cd "$at" && env -i PATH="$2" HOME="$at" TZ=UTC LC_ALL=C.UTF-8 /bin/bash --norc "$REPO_ROOT/tests/unix/$1.sh" 2>/dev/null)
+    (cd "$at" && env -i PATH="$2" HOME="$at" TZ=UTC LC_ALL=C.UTF-8 /bin/bash --norc "$REPO_ROOT/tests/unix/$1.sh" 2>"$UX/$1.err")
 }
 
 # Dates for when.omg: ones that anybody types, the hours that the clocks of
@@ -116,6 +116,11 @@ for script in tests/unix/*.sh; do
         fail "$name" "$(diff "tests/unix/$name.expected" "$UX/$name.out" | head -n 20)"
     fi
 done
+
+# The words on stderr are not compared, but none of them may be about the
+# program, as when `date -r nothing` said "value has no attribute 'mtime'".
+ux_inside="has no attribute|Key .* not found|must be [A-Z][a-z]+[^:]*, not|Invalid literal|out of range for|takes [0-9]+ argument|is not callable|cannot (add|index|compare)|unsupported|Undefined"
+assert_eq "what they complain about is never a mistake of their own" "" "$(grep -aE "$ux_inside" "$UX"/*.err | head -n 20)"
 
 # GNU's cp cannot do this one, so there is nothing to compare it with.
 ux_deep() {
