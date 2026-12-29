@@ -807,7 +807,9 @@ family, `:root`, `:scope`, `:empty`, `:not()`, `:is()`, `:where()`,
 `:focus-visible`, `:focus-within`, `:target`, `:state()`, those for shadow trees
 (`:host`, `:host()`, `:host-context()`, `::slotted()`, `::part()`), and `::before`, `::after`
 (with `content`: texts, pictures, `attr()`, counters, quotation marks)
-and `::marker`. `selector()` in `@supports` and `CSS.supports()` in a
+and `::marker`, `::placeholder`, `::file-selector-button` (both with their
+older names, `::-webkit-input-placeholder` and `::-webkit-file-upload-button`),
+`::selection` (its two colours) and `::backdrop`. `selector()` in `@supports` and `CSS.supports()` in a
 script say what this browser knows. `:visited` is understood and never
 true, so that no page finds out where you have been. A selector that the
 standard calls wrong takes its whole rule with it, as it should: `a:foo, b`
@@ -2018,7 +2020,7 @@ Chromium's answer beside them.
   `offset-path` moves nothing.
 - **In CSS**: no `zoom`;
   in `@container` no `scroll-state()`; no perspective; what is scaled up is enlarged as a
-  picture, letters too; no `border-image`; a background with `fixed` moves with its box; no
+  picture, letters too; no `border-image`; a background with `fixed` moves with its box;
   no vertical writing; text in columns has one row of them (no `column-height`),
   a gradient behind a box that is cut begins anew in each column, and grids and flex boxes
   are cut between their rows only;

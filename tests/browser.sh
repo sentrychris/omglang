@@ -358,6 +358,9 @@ if [ "$(br fonts)" = "found" ]; then
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/columns.html --page-only --size 800x412 --screenshot "$BR_W/columns.png" >/dev/null 2>&1
     assert_eq "text in columns, and boxes that go on in the next one, look as in Chromium" "28 parts, 0 differ" \
         "$(br alike "$BR_W/columns.png" tests/browser/shown/columns.png 133 103 1.5)"
+    OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/fields.html --page-only --size 800x618 --screenshot "$BR_W/fields.png" >/dev/null 2>&1
+    assert_eq "what empty fields say, buttons for files and what is selected look as in Chromium" "42 parts, 0 differ" \
+        "$(br alike "$BR_W/fields.png" tests/browser/shown/fields.png 133 103 1.5)"
 
     # Letters filled with a gradient, behind other things in the same line:
     # as if those were empty.
@@ -631,6 +634,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-subgrid.txt)" "$(br_page tests/browser/pages/js/subgrid.html)"
     assert_eq "what subgrid says" \
         "$(tr -d '\r' < tests/browser/want/js-subgrid-words.txt)" "$(br_page tests/browser/pages/js/subgrid-words.html)"
+    assert_eq "styles of ::placeholder, ::file-selector-button and ::selection" \
+        "$(tr -d '\r' < tests/browser/want/js-field-parts.txt)" "$(br_page tests/browser/pages/js/field-parts.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \
