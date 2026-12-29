@@ -81,6 +81,11 @@ Translations were not read by native speakers.
 - A clock never goes back, on no core, nor between the page and the call. Whoever changes how a
   clock goes calls `vdso_close()` first. `pit_ticks` can rise by 100 at once: compare with `>=`.
   `net_life()` also counts the time that the computer sleeps, for leases and routers.
+- The kernel itself reads packets of strangers. After a change to its network code try a few hundred
+  seeds of `tests/os/net.omg` (built by the `os` suite; `net 6000 SEED` takes about a second and
+  is the same each time). A new kind of packet or socket gets a place in `some_packet` or `opens`.
+- A limit or a counter that all connections share must not show in what one stranger gets: he
+  learns from it what others do. Tables that strangers can fill make room for whom we heard last.
 - What reads messages from strangers has no rights (`names`), or is an ordinary program. The logic
   of names, clock and Wi-Fi touches no clock and no socket, but asks `world`; the tests have a
   made-up one, where an hour takes a second. New ideas go there first.
