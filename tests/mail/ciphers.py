@@ -63,13 +63,25 @@ def pgp():
         "ed": ["ed25519", "cert,sign", "cv25519", "encr"], "rsa2": ["rsa2048", "cert,sign", "rsa2048", "encr"], "rsa3": ["rsa3072", "cert,sign", "rsa3072", "encr"], "p256": ["nistp256", "cert,sign", "nistp256", "encr"],
         "p384": ["nistp384", "cert,sign", "nistp384", "encr"], "p521": ["nistp521", "cert,sign", "nistp521", "encr"], "sub": ["ed25519", "cert", "cv25519", "encr", "ed25519", "sign"],
     }
-    for name, (algo, use, *subs) in kinds.items():
+    def made(name, algo, use, subs):
         gpg("--quick-gen-key", f"Key {name} <{name}@example.org>", algo, use, "2y" if name == "rsa2" else "0")
         listed = gpg("--with-colons", "--list-keys", f"{name}@example.org").stdout.decode()
         number = [line.split(":")[9] for line in listed.split("\n") if line.startswith("fpr")][0]
-        for i in range(0, len(subs), 2):
-            gpg("--quick-add-key", number, subs[i], subs[i + 1], "0")
-        gpg("--armor", "--output", f"keys/{name}.sec", "--export-secret-keys", number)
+        steps = [gpg("--quick-add-key", number, subs[i], subs[i + 1], "0", ok=False) for i in range(0, len(subs), 2)]
+        steps.append(gpg("--armor", "--output", f"keys/{name}.sec", "--export-secret-keys", number, ok=False))
+        return number, "".join(p.stderr.decode() or "failed" for p in steps if p.returncode != 0)
+
+    for name, (algo, use, *subs) in kinds.items():
+        # One of some hundred keys that GnuPG makes cannot be read by itself: it folds the blanks in a nonce that looks
+        # like text when it keeps the key (_salt in tools/pgp/keys.omg). Then it has to make another one.
+        for _ in range(5):
+            number, said = made(name, algo, use, subs)
+            if "Corrupted protection" not in said and "Bad passphrase" not in said:
+                break
+            gpg("--delete-secret-and-public-key", number)
+            run("gpgconf", "--homedir", home, "--kill", "gpg-agent", ok=False)
+        if said != "":
+            sys.exit(f"no key {name}: {said}")
         gpg("--armor" if name != "p256" else "--no-armor", "--output", f"keys/{name}.pub", "--export", number)
     ways = [
         ("plain", ["--compress-algo", "none"]), ("zip", ["--compress-algo", "zip"]), ("zlib", ["--compress-algo", "zlib"]), ("bzip2", ["--compress-algo", "bzip2"]), ("aes", ["--cipher-algo", "AES"]), ("aes192", ["--cipher-algo", "AES192"]),
