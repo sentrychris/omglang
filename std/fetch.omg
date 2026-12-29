@@ -22,7 +22,8 @@
 #   user, password   for servers that ask for a name and a password (Basic). They can also
 #                stand in the address
 #   timeout_ms   how long the server may say nothing, 30000; none: for ever
-#   within_ms    how long all of it may take, with redirects and the whole answer
+#   within_ms    how long all of it may take, with redirects and the whole answer. Only looking
+#                up the name of a server has a limit of its own, about 20 seconds
 #   most         how many bytes an answer in memory may have, unpacked: 64 MiB
 #   redirects    how many are followed, 10. With 0 the answer that says where else to go is
 #                the answer
@@ -538,7 +539,7 @@ class Client {
         self.options := {**options}
         self.jar := has_key(options, "cookies") and options.cookies ? cookies.Jar() : none
         self._base := has_key(options, "base") ? _address(options.base) : none
-        self._idle := []                # connections that wait, the oldest first: {wire, bottom, key, until}
+        self._idle := []                # connections that wait, the oldest first: {wire, bottom, secure, key, tls, until}
         self._pid := getpid()
     }
 
@@ -613,7 +614,7 @@ class Client {
             if not (h.status in _MOVED) or o.redirects == 0 or not has_key(h.headers, "location") { return self._answer(q, got) }
             hops += 1
             alloc what := f"{q.method} {q.a.shown}"
-            self._drop(got)
+            self._drop(got, q.deadline)
             if hops > o.redirects { raise("HttpError", f"{what}: sent on more than {o.redirects} times") }
             self._go_on(q, h, what)
         }
@@ -653,7 +654,6 @@ class Client {
         alloc via := has_key(o, "proxy") ? (o.proxy == none ? none : _proxy(o.proxy)) : (has_key(o, "connect") ? none : _usual_proxy(a))
         alloc plain := via != none and a.scheme == "http"       # the proxy itself is asked
         alloc key := via == none ? a.origin : (plain ? "" : a.origin + " ") + "through " + via.key
-        if a.scheme == "https" { key := key + f" {o.tls}" }
 
         alloc headers := {host: ["Host", a.place], **q.headers}
         if plain {
@@ -682,7 +682,7 @@ class Client {
         }
         alloc first := f"{q.method} {plain ? a.shown : a.target} HTTP/1.1\r\n" + list_join(_lines(headers), "\r\n") + "\r\n\r\n"
 
-        alloc line := self._take(key)
+        alloc line := self._take(key, o.tls)
         loop true {
             alloc used := line != none
             alloc refused := ""
@@ -725,7 +725,7 @@ class Client {
             }
             alloc c := bottom
             alloc secure := false
-            alloc line := {wire: none, bottom: bottom, secure: false, key: key, until: 0}
+            alloc line := {wire: none, bottom: bottom, secure: false, key: key, tls: {**o.tls}, until: 0}
             self._limit(line, o.timeout_ms, deadline)
             if via != none {
                 if via.scheme == "https" {
@@ -843,8 +843,9 @@ class Client {
         }
     }
 
-    # A connection that waits for just this, or none.
-    proc _take(key) {
+    # A connection that waits for just this, or none. One that was made with other rules for
+    # whom to trust does not count.
+    proc _take(key, rules) {
         if self._pid != getpid() {
             # We are a copy that fork() made. The connections belong to the other one: saying
             # good-bye on them would end them there. Only what is ours is given back.
@@ -854,7 +855,7 @@ class Client {
         }
         alloc i := length(self._idle) - 1
         loop i >= 0 {
-            if self._idle[i].key == key {
+            if self._idle[i].key == key and self._idle[i].tls == rules {
                 alloc line := list_pop(self._idle, i)
                 # When there is something to read, that is the end, or nothing that we asked for.
                 if clock_ms() < line.until and not (has_key(line.bottom, "waiting") and line.bottom.waiting()) { return line }
@@ -908,8 +909,11 @@ class Client {
     }
 
     # Lets go of an answer that nobody reads. If little of it is left the connection stays.
-    proc _drop(got) {
+    proc _drop(got, deadline) {
         alloc body := got.head.body
+        # A new connection is quick to have, so there is little time for that.
+        alloc soon := clock_ms() + 1000
+        self._limit(got.line, 1000, deadline != none and deadline < soon ? deadline : soon)
         try {
             loop not body.over and body.size + (body.left > 0 ? body.left : 0) <= _PIECE { if length(body.next(_PIECE)) == 0 { break } }
         } except _: NetError | TimeoutError | TlsError | HttpError { body.keep := false }
