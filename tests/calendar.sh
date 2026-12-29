@@ -37,7 +37,7 @@ mkdir -p "$W/bin" "$W/home"
 export HOME="$W/home" TZ=Europe/Berlin LANG=C.UTF-8
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR OMG_AGENDA OMG_CALENDARS OMG_CALENDAR_ACCOUNTS OMG_KEYS DISPLAY LC_ALL
 
-PARTS=(calendar_test invite_test sync_test moods service_test window_test contacts_test)
+PARTS=(calendar_test invite_test sync_test trouble_test moods service_test window_test contacts_test)
 "$OMG_NATIVE" --build tools/calendar/agenda.omg "$W/bin/omg-agenda" > "$W/bin/agenda.build" 2>&1 &
 JOBS="$!"
 for each in calendar contacts; do
@@ -124,6 +124,9 @@ if command -v python3 > /dev/null && command -v openssl > /dev/null; then
         cal_with "$mood" "--mood $mood" "$W/bin/moods" "$mood" FOLDER PORT &
         JOBS="$JOBS $!"
     done
+    # with a proxy that does not exist: a server on this computer is asked without it
+    OMG_AGENDA="$W/trouble/door" http_proxy=http://127.0.0.1:1 cal_with trouble "" "$W/bin/trouble_test" FOLDER PORT &
+    JOBS="$JOBS $!"
     cal_with good "" "$W/bin/moods" "" FOLDER PORT &
     JOBS="$JOBS $!"
     cal_with secure "--tls" "$W/bin/moods" "" FOLDER PORT &
@@ -154,6 +157,7 @@ for i in "${!KINDS[@]}"; do
     cal_said "  the same at random" "$W/random$i.out"
 done
 for mood in "${MOODS[@]}" open; do cal_said "a server that breaks or does not mean well ($mood)" "$W/$mood.out"; done
+cal_said "a server where one thing goes wrong, and what somebody does at the same moment" "$W/trouble.out"
 cal_said "reminders, and servers in the background" "$W/service.out"
 cal_said "an account that is added in the window" "$W/account.out"
 cal_said "an account on a server" "$W/good.out"

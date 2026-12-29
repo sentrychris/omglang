@@ -14,6 +14,10 @@ server can do besides:
   multiget   no REPORT for several events, so each has to be asked for
   digest     Basic instead of Digest
 
+A test can also write FOLDER/fail while it runs, with lines such as "GET /ada/cal/two 500":
+questions of this kind for addresses with this in them get this answer, and so does an event
+that is asked for among others.
+
 Moods, for servers that do not mean well or break:
 
   garbage    answers with something that is no XML
@@ -126,7 +130,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         said = self.headers.get("Authorization", "")
         with open(os.path.join(folder, "log"), "a") as f:
             f.write(f"{self.command} {self.path} {self.headers.get('Host')} {said.split(' ')[0] or '-'}\n")
-        if MOOD == "garbage":
+        failure = self.failure(self.command, self.path)
+        if failure:
+            self.say(failure)
+        elif MOOD == "garbage":
             self.say(207, b"<<<this is & no xml \xff\xfe")
         elif MOOD == "entities":
             self.say(207, b'<?xml version="1.0"?><!DOCTYPE a [<!ENTITY a "aaaaaaaaaa">' + b"".join(b'<!ENTITY %c "%s">' % (98 + i, b"&%c;" % (97 + i) * 10) for i in range(9)) + b']><multistatus xmlns="DAV:"><response><href>&j;</href></response></multistatus>')
@@ -163,6 +170,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             return False
         return True
+
+    def failure(self, method, path):
+        try:
+            with open(os.path.join(folder, "fail")) as f:
+                for line in f:
+                    kind, part, status = line.split()
+                    if kind == method and part in path:
+                        return int(status)
+        except FileNotFoundError:
+            pass
+        return 0
 
     def props(self, wanted, path):
         """The properties of what is at this path, by their short names, or None."""
@@ -268,6 +286,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     out.append((h.text, "<D:status>HTTP/1.1 404 Not Found</D:status>"))
                     continue
                 data, etag = col.items[name]
+                if self.failure("GET", h.text):
+                    out.append((h.text, f"<D:status>HTTP/1.1 {self.failure('GET', h.text)} No</D:status>"))
+                    continue
                 out.append((h.text, self.found({"D:getetag": escape(etag), "C:calendar-data": escape(data.decode()), "A:address-data": escape(data.decode())}, wanted)))
             self.several(out)
 
