@@ -231,7 +231,7 @@ test('types in patterns, loops and comprehensions', () => {
 });
 
 test('words that are names everywhere else', () => {
-    for (const word of ['type', 'defer']) {
+    for (const word of ['type', 'defer', 'yield']) {
         for (const src of ['alloc W := 5', 'W := W + 1', 'if W { f() }', 'emit W', 'emit a.W', 'emit f(W, 1)', 'emit [W]', 'if W in xs { f() }', 'if not W and a { f() }', 'if W is none { f() }', 'for W in xs { f() }']) {
             hasNot(src.replace(/W/g, word), word, 'storage.type');
             hasNot(src.replace(/W/g, word), word, 'keyword');
@@ -241,6 +241,10 @@ test('words that are names everywhere else', () => {
     for (const src of ['defer file_close(f)', 'defer { f() }', 'defer emit 1', 'proc f() { defer g() }', 'if a { defer self.close() }']) {
         has(src, 'defer', 'keyword.control');
     }
+    for (const src of ['proc f() { yield x }', 'yield [1, 2]', 'yield "a"', 'yield -n', 'if a { yield {b: 1} }', 'yield not a']) {
+        has(src, 'yield', 'keyword.control');
+    }
+    has('emit g is Generator', 'Generator', 'variable.language');
 });
 
 test('kinds of errors', () => {
