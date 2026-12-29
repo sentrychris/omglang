@@ -1,6 +1,6 @@
 # Disks of Windows, Linux and Macs
 
-In the desktop, a USB stick with files of Windows (NTFS), Linux (ext4, ext3, ext2, btrfs, XFS) or a Mac (APFS) shows them by itself, in the file manager and in `/media`, to who is logged in and nobody else. "Eject" lets go of it, and logging out does, too. The disks of the computer itself are in the file manager as well, and ask for the password of somebody who may change the system. If Windows (BitLocker), Linux (LUKS) or a Mac has encrypted a disk, the desktop asks for its recovery key or password, each time, and does not store it. For all others, and without the desktop, there is a command:
+In the desktop, a USB stick with files of Windows (NTFS), Linux (ext4, ext3, ext2, btrfs, XFS) or a Mac (APFS, HFS+) shows them by itself, in the file manager and in `/media`, to who is logged in and nobody else. "Eject" lets go of it, and logging out does, too. The disks of the computer itself are in the file manager as well, and ask for the password of somebody who may change the system. If Windows (BitLocker), Linux (LUKS) or a Mac has encrypted a disk, the desktop asks for its recovery key or password, each time, and does not store it. For all others, and without the desktop, there is a command:
 
 `omg-mount` shows the files on such a disk in a directory. They can only be read, but with NTFS and ext4 they can be changed when somebody asks for that ([below](#changing-files)). It is an ordinary program: the kernel passes on what others ask of the files, and `omg-mount` answers.
 
@@ -47,6 +47,7 @@ DISK can be a file with a partition in it. It runs on Linux too, with FUSE.
 | **XFS** | What Red Hat's Linux and its relatives take when they are installed. Both kinds that Linux still knows: with checksums (since 2014), which are always checked, and the older one without. Blocks of 512 bytes to 64 KiB, holes, shared pieces. What the log says has to be done after a crash is done in memory, as with ext4 |
 | **APFS** | What Macs have since 2017, inside of them and on sticks and disks that Disk Utility has made. Each volume of the disk is a directory, unless there is only one. Those that macOS has only for itself, to start and to repair, are left out. Holes, shared pieces, several names of one file, links, and the files that macOS has compressed (zlib, LZVN, LZFSE), as most of its own are. The checksums of all that says where something is are always checked; the files have none. After a crash there is nothing to repair: the newest state that is whole counts, as on a Mac |
 | **APFS that is encrypted** | A volume that a Mac has encrypted on a stick or an external disk, or with FileVault on a built-in one without a chip for that. The password of any of its users opens it, or its recovery key. If others on the disk are not encrypted, an empty password shows those alone |
+| **HFS+** | What Macs had from 1998 until 2017, and what is still on many of their older disks, on most of Time Machine's from before 2020, and in disk images. "Mac OS Extended", with and without a journal, with large and small letters the same or not. What the journal says has to be done after a crash is done in memory. Files with several names, also directories with several, as Time Machine makes them, and what macOS has compressed. There are no checksums on such a disk: damage is only seen when something makes no sense |
 | **LVM** | Volumes that lie on this disk, in one or many pieces. If only one has files, they are shown, otherwise each is a directory. A note names those that it cannot read |
 | **NTFS** | Clusters of 512 bytes to 2 MiB, sectors of 512 to 4096, files in many pieces, compressed files, files with holes, several names of one file, symbolic links, junctions, and the links of Linux in Windows (WSL) |
 | **A Windows that is only asleep** | That is what "Shut down" does since Windows 8. The files are shown, with a note, because the latest changes are only in the memory that Windows has saved |
@@ -63,7 +64,7 @@ A file whose contents it cannot get gives an error, never zeros or something wro
 | Files that Windows has packed for itself (`compact /exe`), that a server has deduplicated, or that some other program looks after; a directory with more than a million names; files of a btrfs that are on a disk of it that is not here; files that macOS has compressed with something that Apple has not described (LZBITMAP) | `EOPNOTSUPP` |
 | Damage, and a name in a directory of Windows that is older than the file it leads to | `EIO` |
 
-Absolute links on a disk of Windows lead to the same disk, wherever it is mounted, and those to other drives lead nowhere. Large and small letters are different in names, as they are on Linux. Attributes, streams beside the contents, and who may read what on a disk of Windows are not shown. set-user-ID bits are left out.
+Absolute links on a disk of Windows lead to the same disk, wherever it is mounted, and those to other drives lead nowhere. Large and small letters are different in names, as they are on Linux. Names on an HFS+ have accents as characters of their own, and here they are put on their letters. A name that has a `/` on the Mac has a `:` here, as in the Mac's own terminal. Attributes, streams beside the contents, and who may read what on a disk of Windows are not shown. set-user-ID bits are left out.
 
 ## Changing files
 
@@ -104,6 +105,7 @@ What cannot be done there: pipes, sockets and devices, changing the mode of a fi
 | [`btrfs.omg`](btrfs.omg), [`btrfs_log.omg`](btrfs_log.omg), [`parity.omg`](parity.omg) | Reads btrfs, what is only in its log, and what was on a disk of a RAID5 or RAID6 that is gone |
 | [`others.omg`](others.omg) | Which disks of the computer may have the rest of a btrfs |
 | [`apfs.omg`](apfs.omg), [`apfs_packed.omg`](apfs_packed.omg), [`apfs_keys.omg`](apfs_keys.omg) | Reads APFS, what macOS has compressed there (with [`lzfse.omg`](../../lib/lzfse.omg)), and the keys of encrypted volumes |
+| [`hfs.omg`](hfs.omg), [`hfs_log.omg`](hfs_log.omg) | Reads HFS+, and what is only in its journal |
 | [`xfs.omg`](xfs.omg), [`xfs_log.omg`](xfs_log.omg) | Reads XFS, and what is only in its log |
 | [`ntfs.omg`](ntfs.omg), [`lznt1.omg`](lznt1.omg) | Reads NTFS, and what it compresses |
 | [`change.omg`](change.omg) | Answers the kernel for files that can be changed, and says when all has to be on the disk |
@@ -171,4 +173,4 @@ None of these came from a computer that somebody works with.
 - XFS with its log or its files on a second disk. On one that was made with `mkfs.xfs -n version=ci` large and small letters are the same for Linux, but here names are only found as they are written.
 - Writing to APFS. Its snapshots, and so the older backups on a disk of Time Machine: only the newest state of a volume is shown. A Fusion drive, whose files are on two disks.
 - The built-in disk of a Mac with a T2 chip or with a processor of Apple: the chip encrypts it with a key that never leaves it. No other computer can read that.
-- HFS+, which Macs had before.
+- Writing to HFS+. Volumes of Core Storage, with which macOS encrypted disks (FileVault 2) and joined two into a Fusion drive before there was APFS. The HFS that Macs had until 1998.
