@@ -173,7 +173,7 @@ try {
 } except err {          # err is a string "Kind: message"; newline before except ok
     emit err
 } finally {             # always runs on normal exit, except, re-raise, return, break, continue
-    emit "cleanup"
+    emit "cleanup"      # no return, break or continue leads out of here: SyntaxError
 }
 try { emit d.missing } except { }   # the name may be left out
 try { emit load(path) } except _: KeyError | IndexError {   # for these kinds only
@@ -225,8 +225,9 @@ Rules:
   changed by that. A `finally` block always executes whether the `try` or
   `except` exits normally, raises an uncaught error (which is re-raised
   preserving its exact error kind), or transfers control via `return`,
-  `break`, or `continue`. A `return` or error inside `finally` overrides
-  any pending return value or error.
+  `break`, or `continue`. An error raised inside `finally` takes the
+  place of a pending return value or error; `return`, `break` and `continue` that
+  lead out of it are a SyntaxError.
 - `defer STATEMENT` or `defer { ... }` is carried out when the block that it
   stands in ends: at its end, by `return`, `break` or `continue`, or by an
   error, and only if the program got as far as the `defer`. It is `try { the

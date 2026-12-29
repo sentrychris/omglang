@@ -202,6 +202,7 @@ A text can fit the grammar and be no program all the same. Each of these is a Sy
 | --- | --- |
 | `break` and `continue` outside of a loop, `return` outside of a proc | [statements.jumps](05-statements.md) |
 | `return`, `break` or `continue` that lead out of a `defer` | [statements.defer](05-statements.md) |
+| `return`, `break` or `continue` that lead out of a `finally` | [errors.finally-leaves](09-errors.md) |
 | a name that is declared twice at the top level of a file | [names.once](03-names.md) |
 | two parameters, or two members of a class, with one name | [procs.parameters](06-procs.md), [classes.members](07-classes.md) |
 | a parameter without a default value behind one that has one | [procs.defaults](06-procs.md) |
