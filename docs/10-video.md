@@ -123,6 +123,10 @@ Keys that print are named by their character: `"a"`, `"A"` with Shift,
 for Shift, 2 for Ctrl, 4 for Alt, added up, so Ctrl and `l` together is
 `["key", "l", 2]`, and a click with Shift `["down", x, y, 1, 1]`.
 
+On keyboards with dead keys `´` and then `e` come as one key, `"é"`. When the
+two do not go together they come one after the other, `"´"` and `"q"`; `´` and
+space are `"´"`, and Backspace takes the `´` back.
+
 Every `"key"` is followed by a `"keyup"` with the same name, also when Shift
 has changed meanwhile, so a game can keep a list of what is down. While a
 key is held `"key"` comes again and again. When the window loses the
