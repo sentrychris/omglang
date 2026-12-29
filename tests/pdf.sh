@@ -36,7 +36,7 @@ if build_for_test tests/pdf/sign_test.omg "$PD_W/sign_test" >/dev/null 2>&1; the
 else
     fail "the tests of signatures build"
 fi
-ps_out=$(OMG_FONTS=tools/draw/fonts "$PD_W/sign_test" $QUICK 2>&1 | tr -d '\r')
+ps_out=$(TMPDIR_TEST="$PD_W" OMG_FONTS=tools/draw/fonts "$PD_W/sign_test" $QUICK 2>&1 | tr -d '\r')
 ps_summary=$(printf '%s\n' "$ps_out" | sed -n 's/^PASS \[pdf\]: \([0-9]*\/[0-9]*\) checks passed$/\1/p')
 if [ -n "$ps_summary" ]; then
     pass "files with keys, signatures of others and of our own, what was changed after them: $ps_summary checks"
