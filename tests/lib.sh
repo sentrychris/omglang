@@ -653,6 +653,16 @@ side_report() {
     echo "$TEST_COUNT $PASS_COUNT $FAIL_COUNT" > "$SIDE_REPORT/counts"
 }
 
+# own_mistakes <suite>: a line of a suite that bash could not run tested nothing, and bash only says so and goes on:
+# "tests/types.sh: line 41: wait: -n: invalid option". Seen where `side_by_side` keeps what the suite prints.
+own_mistakes() {
+    local lines
+    [ -n "$SIDE_REPORT" ] || return 0
+    lines=$(grep -aE '^[^ ]*tests/[a-zA-Z0-9_/-]+\.sh: line [0-9]+: .*(command not found|No such file or directory|syntax error.*|invalid option|not a valid identifier|integer expression expected|unary operator expected|too many arguments|bad substitution|ambiguous redirect)$' \
+        "$SIDE_REPORT/out" | tr -d '\r' | sort | uniq -c | head -n 5)
+    [ -z "$lines" ] || fail "bash can run each line of $1" "$lines"
+}
+
 # The rest of a suite is not run: this system cannot, or a test has failed
 # that all the others need. What was counted until now counts. Works from
 # inside of functions, not from inside of $(...).
