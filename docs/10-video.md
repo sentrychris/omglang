@@ -531,13 +531,23 @@ together, `streams.omg` finds in it where a picture or a block of sound begins.
 - **There is no list of places.** How long the film is comes from the first and the last time in
   it. A jump halves the file until it is near, and looks back for a picture that needs no other.
 - **The clock jumps**: it starts anew after 26 hours, and wherever two recordings were put one
-  behind the other. The times are looked at in 16 places when the file is opened, and where they
-  do not fit, the place is searched. What follows gets times that go on.
+  behind the other or a piece was cut out. When the file is opened the times are looked at in 16
+  places, in 64 if it has more than 256 MB. Where more time went by between two of them than 10
+  seconds and one and a half times what is usual in this file, or less than none, the place is
+  searched, and what follows gets times that go on.
+  - A piece that was cut out and is shorter than that is only noticed when the film gets there: until
+    then its length is too long by as much. In a film of two hours that can be a minute or two.
+  - Where less than 10 seconds are missing, the film stands still for as long, as after bad reception.
+- **A time can be wrong**, where bits were lost. So one that does not fit is only believed when the
+  next one fits to it.
 - **Pieces are missing**, in the best of recordings. They are numbered from 0 to 15, so that
   shows. With H.264 the film goes on at the next picture that needs none of what is lost; with
   MPEG-2 the pictures are shown with what is there, and the holes are closed within half a second.
 - Of several programs in one stream the first with something to play is taken. What is encrypted
   is refused with an error that says so.
+- **For a long time nothing may come** in the rows that are wanted, and a file may be as large as a
+  disc. With `f.patience` more than 0, `next()` returns `none` after so many bytes without a
+  packet, and `f.reached` says up to which moment (in microseconds) there was nothing.
 
 It reads H.264, MPEG-2 and MPEG-1, AAC, MP2, MP3, AC-3 and E-AC-3, and the subtitles of
 television (DVB).
@@ -566,6 +576,9 @@ alloc cues := drawn.read("holiday.idx", 0)      # or of a file: .sup, .idx with 
   256), and puts objects into them, which can come again later. Rows are packed in three ways,
   first those of the upper field and then those of the lower one. A page is shown until the next
   one comes or its time is over. They are only read from a film (`track.format` is `"dvbsub"`).
+  A few bytes can ask for very much, the same large object thousands of times. There are limits
+  far above what anybody sends (512 objects in a region, a screen no more than 16 times as wide as
+  high); what is beyond them is not shown.
 
 A picture stays packed until it is shown: `drawn.pixels(piece)` unpacks it into one Int for
 each pixel, with 16 bits each for blue, green, red and how much it covers, the colours
