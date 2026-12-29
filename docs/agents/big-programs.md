@@ -565,6 +565,7 @@ Passwords are in [`tools/keys/`](../../tools/keys/README.md) ([ADR 54](../adr/00
 - Errors that a user sees are texts of `say.fill`, raised with one of the kinds `MailLine` (try again later), `MailServer` (it says
   something that makes no sense), `MailRefused` (it does not want this), `MailLogin`, `MailCertificate`. The postman decides by the
   kind what he does next.
+- An invitation does nothing before the user pushes a button: no entry, no answer, no word to the sender.
 - Other programs send through `lib/hand.omg`. Keep what it takes as it is: the calendar uses it.
 - New oddities of real servers belong into `server.py` first, as something that `--without` leaves out or as a mood.
 - Suite: `tests/run.sh mail keys`. `tests/mail/window.omg FOLDER OMG-KEYS PICTURES` saves what the window looks like.
