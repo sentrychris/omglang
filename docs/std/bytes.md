@@ -331,16 +331,17 @@ bytes.concat(["A", [0, 1], "B"])           # [65, 0, 1, 66]
 ## find
 
 ```omg
-bytes.find(haystack: List | String, needle: List | String, start: Int): Int
+bytes.find(haystack: List | String, needle: List | String, start: Int := 0): Int
 ```
 
 Where `needle` begins in `haystack`, from `start` on: an index, or -1. A `start` below 0
-counts from the end.
+counts from the end. Each call copies what is no byte list yet: to look for many things in
+something large, make one with `to_bytes` and use the builtin `bytes_find`.
 
 ```omg
-bytes.find([1, 2, 3, 2, 3], [2, 3], 0)     # 1
+bytes.find([1, 2, 3, 2, 3], [2, 3])        # 1
 bytes.find([1, 2, 3, 2, 3], [2, 3], 2)     # 3
-bytes.find("Ada", "x", 0)                  # -1
+bytes.find("Ada", "x")                     # -1
 ```
 
 ## xor
