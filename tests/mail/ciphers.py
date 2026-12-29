@@ -94,8 +94,15 @@ def pgp():
     for file, whom in (("ada.sec", "ada@example.org"), ("ada.pub", "office@example.org"), ("office.pub", "office@example.org")):
         p = gpg("--import", f"ours/{file}", ok=False)
         check(f"GnuPG takes {file}: {p.stderr.decode()}", p.returncode == 0 and whom.encode() in gpg("--list-keys").stdout)
-    p = gpg("--status-fd", "2", "--decrypt", "ours/ada.gpg", ok=False)
-    check("and reads with it", p.stdout == text and b"GOODSIG" in p.stderr)
+    # GnuPG 2.4.8 with libgcrypt 1.12.0 (Ubuntu 26.04) now and then takes a Curve25519 key that it reads for the
+    # first time for a wrong one ("Point 'G' does not belong to curve 'E'!" in the agent's log) and says "Bad
+    # passphrase", also to keys that it has made and exported itself. It stays so until the agent is another one.
+    for _ in range(10):
+        p = gpg("--status-fd", "2", "--decrypt", "ours/ada.gpg", ok=False)
+        if b"Bad passphrase" not in p.stderr:
+            break
+        run("gpgconf", "--homedir", home, "--kill", "gpg-agent", ok=False)
+    check(f"and reads with it: {p.stderr.decode(errors='replace')[-600:]}", p.stdout == text and b"GOODSIG" in p.stderr)
     gpg("--output", "back", "-r", "office@example.org", "--encrypt", "text")
     check("and writes to it", gpg("--decrypt", "back").stdout == text)
     run("gpgconf", "--homedir", home, "--kill", "gpg-agent", ok=False)
