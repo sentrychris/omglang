@@ -293,6 +293,15 @@ Run other programs, feed them, and keep what they say. [More](process.md)
 - [`process.pipeline(commands: [[String]], options: Dict): Dict`](process.md#pipeline): Run several programs at once, each reading what the one before it writes, as `a | b | c` does in a shell.
 - [`process.run(argv: [String], options: Dict): Dict`](process.md#run): Run one program and wait for it.
 
+## std/errors
+
+Taking an error apart. [More](errors.md)
+
+- [`errors.kind(err: String): String`](errors.md#kind): The kind of an error with all its parts, `""` when the text does not begin with one.
+- [`errors.group(err: String): String`](errors.md#group): The first name of the kind.
+- [`errors.text(err: String): String`](errors.md#text): What happened, without the kind in front.
+- [`errors.is_kind(err: String, wanted: String): Bool`](errors.md#is_kind): Would `except _: wanted` take the error?
+
 ## std/test
 
 Checks for your own programs. [More](test.md)

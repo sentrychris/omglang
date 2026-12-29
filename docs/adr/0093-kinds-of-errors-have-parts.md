@@ -45,7 +45,7 @@ proc settings(path: String): String {
 ```
 
 `raise("ConfigError.Missing", text)` works for the kinds of a program as well. A kind that is written out
-and is not names with a dot between them (`"A..B"`, `"A."`) is a SyntaxError. One that is worked out while
+and is not names with a dot between them (`"A..B"`, `"A."`, `"Door.in"`, for `in` is no name) is a SyntaxError. One that is worked out while
 the program runs is taken as it is: the kind of an error is what stands before the first colon of its text.
 
 ### Kinds of the system
@@ -61,26 +61,40 @@ The second part says what a program would act on. It is the same word in each gr
 
 | Part | Means | Linux | Windows |
 | ---- | ----- | ----- | ------- |
-| `NotFound` | nothing has that name: a file, a program, a process, a host | ENOENT, ESRCH, ENXIO, ENODEV, a host without an address | 2, 3, 15, 53, 67, 123, 126, 161, 1168, 11001, 11004 |
+| `NotFound` | nothing has that name or number: a file, a program, a process, a host, shared memory | ENOENT, ESRCH, ENXIO, ENODEV, EIDRM, ENOMEDIUM, a host without an address | 2, 3, 15, 21, 53, 67, 123, 126, 127, 161, 1168, 11001, 11004 |
 | `Exists` | something has that name already | EEXIST | 80, 183 |
-| `Denied` | this user, or this program, may not | EACCES, EPERM, EROFS | 5, 19, 740, 1314 |
-| `WrongKind` | a folder where a file should be, or the other way round | EISDIR, ENOTDIR | 267 |
+| `Denied` | this user, or this program, may not | EACCES, EPERM, EROFS | 5, 19, 65, 86, 225, 740, 1260, 1314, 1326, 4551 |
+| `WrongKind` | something else is there: a folder where a file should be, or the other way round; a file that is no program; a link that leads in a circle or may not be followed; no terminal where one is needed | EISDIR, ENOTDIR, ELOOP, ENOEXEC, ENOTTY | 193, 216, 267, 1920 |
 | `NotEmpty` | a folder with something in it | ENOTEMPTY | 145 |
 | `Full` | the disk is full, or the share of this user, or the file cannot be so large | ENOSPC, EDQUOT, EFBIG | 39, 112, 1295 |
-| `Busy` | somebody uses it: a file, a program that runs, an address with a port | EBUSY, ETXTBSY, EADDRINUSE | 32, 33, 170, 1224, 10048, and 10013 for an address |
+| `Busy` | somebody uses it: a file, a program that runs, an address with a port | EBUSY, ETXTBSY, EADDRINUSE | 32, 33, 170, 231, 303, 1224, 10048, and 10013 for an address |
 | `OtherDisk` | a file cannot be renamed to another disk; copy it | EXDEV | 17 |
-| `Limit` | too many open files or programs, or no memory | EMFILE, ENFILE, ENOMEM, EAGAIN of `fork`, ENOBUFS | 4, 8, 14, 1450, 1455, 10024, 10055 |
+| `Limit` | too many open files or programs, or no memory | EMFILE, ENFILE, ENOMEM, EAGAIN of `fork`, ENOBUFS | 4, 8, 14, 1450, 1455, 1816, 10024, 10055 |
 | `Refused` | nobody listens there | ECONNREFUSED | 1225, 10061 |
-| `Closed` | the other end is gone | EPIPE, ECONNRESET, ECONNABORTED, ENOTCONN | 109, 232, 233, 10053, 10054, 10057 |
-| `Unreachable` | no way leads there | ENETUNREACH, EHOSTUNREACH, ENETDOWN, EADDRNOTAVAIL | 10049, 10050, 10051, 10065 |
+| `Closed` | the other end is gone | EPIPE, ECONNRESET, ECONNABORTED, ENOTCONN, ESHUTDOWN | 64, 109, 232, 233, 1236, 10052, 10053, 10054, 10057, 10058 |
+| `Unreachable` | no way leads there | ENETUNREACH, EHOSTUNREACH, ENETDOWN, EHOSTDOWN, EADDRNOTAVAIL | 1231, 1232, 10049, 10050, 10051, 10064, 10065 |
 | `Timeout` | it took longer than allowed | ETIMEDOUT, a name server that does not answer | 121, 1460, 10060, 11002 |
-| `Damaged` | the disk or the device cannot be read | EIO, EUCLEAN | 21, 23, 1117, 1392, 1393 |
-| `Unsupported` | this system, or this way to run a program, does not have it | ENOSYS, EOPNOTSUPP, EAFNOSUPPORT | 50, 120, 10047 |
+| `Damaged` | the disk or the device cannot be read | EIO, EUCLEAN | 23, 55, 1117, 1167, 1392, 1393 |
+| `Unsupported` | this system, or this way to run a program, does not have it | ENOSYS, EOPNOTSUPP, EAFNOSUPPORT, EPROTONOSUPPORT | 1, 50, 120, 10043, 10045, 10046, 10047 |
 
-What is in none of these has the group alone: `FileError: ...`. A later version may give it a part. macOS
-has the names of Linux with other numbers above 34, and gives EPERM for a folder that its privacy settings
-guard. Windows gives 5 also for a folder that is opened as a file, so there that is `Denied`. Looking up
-a host has numbers of its own on each system. In JavaScript what is not there at all raises
+What is in none of these has the group alone: `FileError: ...`. A later version may give it a part.
+
+The systems do not agree with each other in some places. There the kind is the same on all of them, and the
+runtime finds out what it has to:
+
+- A name below a file (`"notes.txt/one"`) is `NotFound`. Linux and macOS say ENOTDIR for it, Windows that there is
+  nothing. `WrongKind` is for what is there.
+- A folder that is opened, read or removed as a file is `WrongKind`. Windows says 5 for it, macOS EPERM when it is
+  removed.
+- `link_target` of something that is no link is `WrongKind` (EINVAL, 4390).
+- Reading from a file that was opened to write, and writing to one that was opened to read, is a ValueError: a
+  handle does what its mode says, and the program knows the mode.
+- A program that cannot be started is a ProcessError. The folder it should start in, and the files for its streams,
+  are FileErrors.
+- Pipes and terminals go through `tcp_read` and `tcp_write` as sockets do, and have the same group: NetError.
+
+macOS has the names of Linux with other numbers above 34 (and 11 for 35 and 35 for 11), and gives EPERM for a folder that its privacy settings
+guard. Looking up a host has numbers of its own on each system. In JavaScript what is not there at all raises
 `Unsupported` of its group, where it was a RuntimeError in one place and a ValueError in another.
 
 The text behind the kind stays as it is, with the system's words and number, for people and logs.
@@ -94,7 +108,8 @@ the program, or whoever runs it.
 `NetError.Timeout`, `NetError.Tls` and `NetError.Http` in place of kinds of their own, `DatabaseError.Constraint`
 and `DatabaseError.Busy` below `DatabaseError`. All of them are in one table in
 the specification (`docs/spec/09-errors.md`). `std/errors` takes an error apart that a program has as a value:
-`kind(err)`, `text(err)`, `is(err, "FileError")`.
+`kind(err)` with all parts, `group(err)` its first name, `text(err)` what is behind it, and
+`is_kind(err, "FileError")`.
 
 ## How
 
@@ -117,6 +132,9 @@ JavaScript, which get the group and find the part in a table for the system.
 
 - **Can break a program:** `except err: ValueError` around a call about files does not take its errors any
   more, and a program that compares the front with `ValueError:` neither. It is loud: the error goes on. In
-  this repository two tests do so, and no program.
+  this repository no program caught them by their kind. Six cut `ValueError: ` off the front to show the rest to
+  people, and showed the new kind until they used `std/errors`; about 25 tests compared the kind.
+- A program that runs on 0.2.0 and on this one catches such errors without a kind, `except err`, or names both:
+  `except err: ValueError | FileError`.
 - Programs that look for `(os error 2)` keep working on the systems they work on, and can be made shorter.
 - `omg --check` knows the groups and parts, and says when an `except` has one that is nearly one of them.

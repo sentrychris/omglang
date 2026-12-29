@@ -67,6 +67,7 @@ Kinds that you meet often:
 | `TypeError` | A value of the wrong kind: `length(5)` |
 | `KeyError` | A dict has no such key |
 | `IndexError` | A list or a text has no such place |
+| `FileError` | The system cannot do it with this file: `FileError.NotFound` when there is none |
 | `UndefinedIdentError` | A name that nothing has: often a misspelt one |
 
 `finally` is for what has to be done in any case, whether it went well or not:
