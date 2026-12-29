@@ -59,6 +59,7 @@ and dicts, and back:
 | [`std/json`](../std/json.md) | What programs and web services send each other |
 | [`std/csv`](../std/csv.md) | Tables, as spreadsheets and banks export them |
 | [`std/toml`](../std/toml.md) | Settings that people write by hand |
+| [`std/yaml`](../std/yaml.md) | Settings of many other programs, such as Kubernetes and Docker Compose |
 
 ```omg
 ;;;omg

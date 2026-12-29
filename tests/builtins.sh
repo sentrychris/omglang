@@ -1204,6 +1204,32 @@ false
     done
 fi
 
+# std/zones has the past of all zones for systems without files of it. Where there are files of
+# the same release, both have to say the same at each change and at moments between them.
+cat > "$TMPDIR_TEST/zones_past.omg" <<'EOF'
+;;;omg
+import "std/random" as random
+import "std/str" as str
+import "std/time" as time
+import "std/zones" as zones
+alloc r := random.Source(5)
+alloc names := zones.names()
+for [_, its] in zones._OTHERS { for each in its { append(names, str.split(each, " ")[0]) } }
+emit length(names) > 590
+for name in names {
+    alloc files := time._zone_file("/usr/share/zoneinfo/" + name)
+    if files == none { continue }           # some are in a package of their own
+    alloc table := time._by_table(name)
+    alloc moments := [r.between(0, 4102444800) for _ in 0..40]
+    for sec in files.times { if sec > 3600 { append(moments, sec - 1) append(moments, sec) append(moments, sec + 3600) } }
+    alloc wrong := [time.iso(sec * 1000) for sec in moments if time._clock_at(files, sec) != time._clock_at(table, sec)]
+    if length(wrong) > 0 { emit f"{name}: {length(wrong)} differ, the first at {wrong[0]}" }
+}
+EOF
+if [ "$(head -n 1 /usr/share/zoneinfo/tzdata.zi 2>/dev/null)" = "# version $(sed -n 's/.*from release \([0-9a-z]*\) of the IANA.*/\1/p' std/zones.omg)" ]; then
+    assert_eq "std/zones: the past of all zones is that of the system's files" "true" "$("$OMG_NATIVE" "$TMPDIR_TEST/zones_past.omg" 2>&1)"
+fi
+
 # std/path: what separates the parts of a path is up to the system. It takes the variable OS
 # for that, so both ways can be tried on every one.
 cat > "$TMPDIR_TEST/path_ways.omg" <<'EOF'

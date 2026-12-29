@@ -5520,6 +5520,24 @@ static int omg_os_link_there(int at, const char *path) {
 }
 #endif
 
+#ifdef _WIN32
+/* The C library goes to the end by itself before it writes to a file that was
+ * opened to append, and nobody else does: not tcp_write, and no program that
+ * gets the handle. With a handle that may do nothing but append, Windows puts
+ * everything at the end, also when several programs write. */
+static FILE *omg_os_appending(FILE *fp) {
+    HANDLE only = ReOpenFile((HANDLE)_get_osfhandle(_fileno(fp)), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+    if (only == INVALID_HANDLE_VALUE) return fp;    /* not a file on a disk */
+    int fd = _open_osfhandle((intptr_t)only, _O_APPEND | _O_BINARY);
+    if (fd < 0) { CloseHandle(only); return fp; }
+    FILE *to = _wfdopen(fd, L"ab");
+    if (!to) { _close(fd); return fp; }
+    fclose(fp);
+    return to;
+}
+#endif
+
 /* fopen. `mode` is one of r, w, a, rb, wb, ab, rb+, wb+, and xb and xb+ for
  * a file that must not be there yet; `allowed` the permissions of a file
  * that this makes. */
@@ -5541,6 +5559,7 @@ static FILE *omg_os_fopen(int at, const char *path, const char *mode, int allowe
         if (fd >= 0) fp = _wfdopen(fd, plus ? L"wb+" : L"wb");
     } else {
         fp = _wfopen(w, wm);
+        if (fp && mode[0] == 'a') fp = omg_os_appending(fp);
     }
     free(w);
     (void)allowed;
@@ -8198,6 +8217,15 @@ static Value omg_builtin_file_truncate(Value h, Value size) {
         ok = SetEndOfFile(file);
         DWORD why = GetLastError();
         SetFilePointerEx(file, was, NULL, FILE_BEGIN);
+        if (!ok && why == ERROR_ACCESS_DENIED) {
+            /* It was opened to append and may do no more: the same file once more, to write. */
+            HANDLE again = ReOpenFile(file, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+            if (again != INVALID_HANDLE_VALUE) {
+                ok = SetFilePointerEx(again, end, NULL, FILE_BEGIN) && SetEndOfFile(again);
+                why = GetLastError();
+                CloseHandle(again);
+            }
+        }
         SetLastError(why);
     }
     if (!ok) omg_fail_win("FileError", GetLastError(), "file_truncate");

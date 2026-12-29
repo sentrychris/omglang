@@ -64,7 +64,9 @@ in OMG. Most tax laws mean `half_up`.
 parts may have.
 
 **What is the same for every object, and surprises with a number.** `if price` is true also when the price is 0, so the page of the module
-says to write `price != 0`. `json.stringify(price)` is a TypeError. A program writes `"" + price`, a text, because
+says to write `price != 0`.
+
+**In JSON it is a text**, `"19.9"` ([ADR 114](0114-an-object-says-what-is-written-for-it.md)), because
 most programs that read JSON make Floats of its numbers. Writing it as a number of JSON would be exact only on paper.
 
 **That nothing changes a Decimal is a promise, not a lock.** Its fields begin with `_`. `freeze` would make a store into one an error, but

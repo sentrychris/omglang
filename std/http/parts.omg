@@ -1,0 +1,165 @@
+;;;omg
+
+# std/http/parts.omg: forms with files in them (multipart/form-data: RFC 7578, 2046, and what
+# browsers really send, which the standard of HTML describes). A part of std/http, not promised
+# to anybody.
+
+import "text.omg" as text
+import "utf8.omg" as utf8
+
+alloc MOST_PARTS := 1000
+alloc MOST_HEAD := 8192        # bytes of the lines above one part
+
+proc _bad(why: String) { raise("BadRequest", f"the form is broken: {why}") }
+
+# `form-data; name="a"; filename="b c.txt"` to {"": "form-data", name: "a", filename: "b c.txt"}.
+# What could be read in two ways is refused.
+proc parameters(b: Bytes): {String} {
+    alloc n := length(b)
+    alloc i := 0
+    loop i < n and b[i] != 59 { i += 1 }
+    alloc out := {"": text.lower(text.trim(utf8.either(b[:i])))}
+    loop true {
+        # (b[i] is a ";", or nothing is left)
+        i += 1
+        loop i < n and (b[i] == 32 or b[i] == 9) { i += 1 }
+        if i >= n { return out }
+        alloc start := i
+        loop i < n and text.TOKEN[b[i]] { i += 1 }
+        alloc name := text.lower(bytes_to_string(b[start:i]))
+        if name == "" or i == n or b[i] != 61 or has_key(out, name) { _bad("a header of it is no header") }
+        i += 1
+        alloc value := to_bytes([])
+        if i < n and b[i] == 34 {
+            i += 1
+            loop i < n and b[i] != 34 {
+                # A few write \" for a quote. Any other \ is itself, as in C:\a.txt, also the last one.
+                if b[i] == 92 and i + 2 < n and b[i + 1] == 34 and b[i + 2] != 59 { i += 1 }
+                append(value, b[i])
+                i += 1
+            }
+            if i == n { _bad("a header of it has no last quote") }
+            i += 1
+        } else {
+            start := i
+            loop i < n and text.TOKEN[b[i]] { i += 1 }
+            value := b[start:i]
+            if start == i { _bad("a header of it is no header") }
+        }
+        out[name] := utf8.either(value)
+        loop i < n and (b[i] == 32 or b[i] == 9) { i += 1 }
+        if i < n and b[i] != 59 { _bad("a header of it is no header") }
+    }
+}
+
+# What browsers write for the three characters that cannot stand between the quotes.
+proc _unquoted(s: String): String {
+    if str_find(s, "%") < 0 { return s }
+    for [spelled, meant] in [["%22", "\""], ["%0D", "\r"], ["%0A", "\n"]] { s := list_join(text.split(s, spelled), meant) }
+    return s
+}
+
+# `name` or `filename`, or none. `name*` is the way of RFC 8187, which a few programs use for
+# what is not ASCII.
+proc _named(about: {String}, key: String): String? {
+    if has_key(about, key + "*") {
+        alloc value := about[key + "*"]
+        if text.lower(value[:7]) == "utf-8''" { return text.url_decode(value[7:], false) }
+    }
+    return has_key(about, key) ? _unquoted(about[key]) : none
+}
+
+# Only the last part of a path: who sends "../../etc/passwd" does not choose a folder here.
+proc _last_part(name: String): String {
+    alloc b := string_bytes(name)
+    alloc from := 0
+    for i, c in b { if c == 47 or c == 92 { from := i + 1 } }
+    name := bytes_to_string(b[from:])
+    return name == "." or name == ".." ? "" : name
+}
+
+# Where `edge` stands from `from` on, or -1. It begins with CR and has no other, so no byte is
+# looked at more than twice.
+proc _find(data: Bytes, edge: Bytes, from: Int): Int {
+    alloc size := length(edge)
+    alloc last := length(data) - size
+    loop true {
+        alloc at := text.index_of(data, 13, from)
+        if at < 0 or at > last { return -1 }
+        alloc k := 1
+        loop k < size and data[at + k] == edge[k] { k += 1 }
+        if k == size { return at }
+        from := at + k
+    }
+}
+
+# {fields: [[name, text]], files: [{field, name, type, body}]}, in the order in which they came.
+proc read(kind: String, data: Bytes): Dict {
+    alloc boundary := parameters(string_bytes(kind))["boundary"] ?? ""
+    alloc edge := string_bytes(f"\r\n--{boundary}")
+    if length(edge) < 5 or length(edge) > 74 or text.index_of(edge, 13, 1) >= 0 { _bad("its content type has no good boundary") }
+    alloc n := length(data)
+    alloc fields := []
+    alloc files := []
+    alloc size := length(edge) - 2
+    # In a mail something may stand in front, for people to read. No program sends that here.
+    alloc at := n > 1 and data[0] == 13 and data[1] == 10 ? 2 : 0
+    if data[at:at + size] != edge[2:] { _bad("it does not begin with its boundary") }
+    at += size
+    alloc count := 0
+    loop true {
+        alloc over := at + 2 <= n and data[at] == 45 and data[at + 1] == 45
+        if over { at += 2 }
+        loop at < n and (data[at] == 32 or data[at] == 9) { at += 1 }
+        if over and at == n { return {fields: fields, files: files} }
+        if at + 2 > n or data[at] != 13 or data[at + 1] != 10 { _bad("a boundary does not end where it should") }
+        if over { return {fields: fields, files: files} }
+        at += 2
+        count += 1
+        if count > MOST_PARTS { _bad(f"it has more than {MOST_PARTS} parts") }
+
+        # The lines above the part.
+        alloc about := {}
+        alloc type := none
+        alloc stop := at + MOST_HEAD
+        loop true {
+            alloc end := text.index_of(data, 13, at)
+            if end < 0 or end + 1 >= n or data[end + 1] != 10 { _bad("a part ends in its first lines") }
+            if end > stop { _bad("the lines above a part are too long") }
+            alloc line: Bytes := data[at:end]
+            at := end + 2
+            if length(line) == 0 { break }
+            for c in line { if c < 32 and c != 9 or c == 127 { _bad("a control character above a part") } }
+            alloc colon := text.index_of(line, 58, 0)
+            if colon < 0 or not text.is_token(bytes_to_string(line[:colon])) { _bad("a line above a part is no header") }
+            alloc name := text.lower(bytes_to_string(line[:colon]))
+            alloc value: Bytes := line[colon + 1:]
+            if name == "content-disposition" {
+                if length(about) > 0 { _bad("a part says twice what it is") }
+                about := parameters(value)
+            } elif name == "content-type" {
+                if type != none { _bad("a part says twice what it is") }
+                type := text.trim(utf8.either(value))
+            } elif name == "content-transfer-encoding" {
+                # Nobody should send this any more. Not to know it would give wrong bytes.
+                if not (text.lower(text.trim(utf8.either(value))) in ["7bit", "8bit", "binary"]) { _bad("a part is encoded") }
+            }
+        }
+        alloc end := _find(data, edge, at - 2)
+        if end < 0 { _bad("it ends in the middle") }
+        alloc body: Bytes := end < at ? to_bytes([]) : data[at:end]
+        at := end + 2 + size
+
+        if not has_key(about, "") or about[""] != "form-data" { _bad("a part is no field of a form") }
+        alloc field := _named(about, "name")
+        if field == none { _bad("a part has no name") }
+        alloc name := _named(about, "filename")
+        if name == none {
+            if not utf8.is_utf8(body) { _bad("a field is no UTF-8") }
+            append(fields, [field, bytes_to_string(body)])
+        } elif name != "" or length(body) > 0 {
+            # (a browser sends an empty one without a name when no file was chosen)
+            append(files, {field: field, name: _last_part(name), type: type == none or type == "" ? "application/octet-stream" : type, body: body})
+        }
+    }
+}

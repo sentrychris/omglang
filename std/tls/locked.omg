@@ -1,0 +1,139 @@
+;;;omg
+
+# std/tls/locked.omg: secret keys that are locked with a password: "ENCRYPTED PRIVATE KEY", PKCS #8 with
+# PBES2 (RFC 8018), PBKDF2 and AES in CBC mode, as openssl has written them since 2010. A part
+# of std/tls.
+#
+# This is done once, when a program starts, with a file of its own. So AES is plain here, with
+# tables: for what goes over the network there is aead.omg.
+
+import "../crypto.omg" as crypto
+import "der.omg" as der
+
+alloc _HASHES := {"1.2.840.113549.2.7": "sha1", "1.2.840.113549.2.9": "sha256", "1.2.840.113549.2.10": "sha384", "1.2.840.113549.2.11": "sha512"}
+alloc _SIZES := {"2.16.840.1.101.3.4.1.2": 16, "2.16.840.1.101.3.4.1.22": 24, "2.16.840.1.101.3.4.1.42": 32}
+alloc _MOST_TURNS := 20_000_000
+
+# The PKCS #8 key in the locked one `b`. A ValueError says what is wrong with it or the password.
+proc open(b: [Int], password: String): [Int] {
+    alloc [way, sealed] := der.inside(b, der.only(b, 0x30), 0x30)
+    alloc [id, given] := der.inside(b, way, 0x30)
+    if der.oid(b, id[1], id[2]) != "1.2.840.113549.1.5.13" { _unknown() }
+    alloc [maker, cipher] := der.inside(b, given, 0x30)
+    alloc [maker_id, how] := der.inside(b, maker, 0x30)
+    if der.oid(b, maker_id[1], maker_id[2]) != "1.2.840.113549.1.5.12" { _unknown() }
+    alloc parts := der.inside(b, how, 0x30)
+    alloc hash := "sha1"
+    for part in parts[2:] {
+        if part[0] == 0x30 {
+            alloc named := der.inside(b, part, 0x30)[0]
+            hash := _known(_HASHES, der.oid(b, named[1], named[2]))
+        }
+    }
+    alloc [cipher_id, iv] := der.inside(b, cipher, 0x30)
+    alloc size := _known(_SIZES, der.oid(b, cipher_id[1], cipher_id[2]))
+    alloc turns := der.small(b, parts[1][1], parts[1][2])
+    alloc data := b[sealed[1]:sealed[2]]
+    if parts[0][0] != 4 or parts[1][0] != 2 or parts[1][2] - parts[1][1] > 4 or turns < 1 or iv[2] - iv[1] != 16 or length(data) == 0 or length(data) % 16 != 0 { der.broken() }
+    if turns > _MOST_TURNS { raise("ValueError", "it would take too long to unlock") }
+    alloc plain := _open_cbc(crypto.pbkdf2(hash, password, b[parts[0][1]:parts[0][2]], turns, size), b[iv[1]:iv[2]], data)
+    # the last byte says how many were added to fill the last block
+    alloc extra := plain[length(plain) - 1]
+    alloc good := extra >= 1 and extra <= 16 and plain[length(plain) - extra:] == bytes_repeat(extra, extra)
+    if good {
+        plain := plain[:length(plain) - extra]
+        try { der.only(plain, 0x30) } except _ { good := false }
+    }
+    if not good { raise("ValueError", "that is not its password") }
+    return plain
+}
+
+proc _unknown() { raise("ValueError", "it is locked in a way that is not known here (PBES2 with PBKDF2 and AES is: openssl pkcs8 -topk8 -v2 aes256)") }
+proc _known(table: Dict, id: String) {
+    if not has_key(table, id) { _unknown() }
+    return table[id]
+}
+
+# --- AES, backwards (FIPS 197) ----------------------------------------------------------------
+
+alloc _box := []
+alloc _back := []
+
+proc _times(a: Int, b: Int): Int {
+    alloc out := 0
+    loop b > 0 {
+        if b & 1 == 1 { out := out ^ a }
+        a := a << 1 ^ (a >> 7) * 0x11B
+        b >>= 1
+    }
+    return out
+}
+
+proc _boxes() {
+    if length(_box) > 0 { return none }
+    alloc box := bytes_repeat(0, 256)
+    alloc back := bytes_repeat(0, 256)
+    alloc x := 1
+    alloc y := 1
+    # y is always 1 / x: 3 and 0xF6 are inverses, and 3 makes every number but 0
+    for _ in 0..255 {
+        alloc s := y ^ (y << 1 | y >> 7) ^ (y << 2 | y >> 6) ^ (y << 3 | y >> 5) ^ (y << 4 | y >> 4)
+        box[x] := (s ^ 0x63) & 0xFF
+        x := _times(x, 3)
+        y := _times(y, 0xF6)
+    }
+    box[0] := 0x63
+    for i, v in box { back[v] := i }
+    _back := back
+    _box := box
+}
+
+proc _round_keys(key: [Int]): [Int] {
+    alloc size := length(key)
+    alloc out := key[:]
+    alloc turn := 1
+    loop length(out) < 16 * (size // 4 + 7) {
+        alloc at := length(out)
+        alloc w := out[at - 4:]
+        if at % size == 0 {
+            w := [_box[w[1]] ^ turn, _box[w[2]], _box[w[3]], _box[w[0]]]
+            turn := _times(turn, 2)
+        } elif size == 32 and at % size == 16 {
+            w := [_box[v] for v in w]
+        }
+        for i in 0..4 { append(out, out[at - size + i] ^ w[i]) }
+    }
+    return out
+}
+
+proc _open_cbc(key: [Int], iv: [Int], data: [Int]): [Int] {
+    _boxes()
+    alloc keys := _round_keys(key)
+    alloc [by9, by11, by13, by14] := [to_bytes([_times(v, n) for v in 0..256]) for n in [9, 11, 13, 14]]
+    alloc out := to_bytes([])
+    alloc before := iv
+    for block in 0..length(data) // 16 {
+        alloc given := data[16 * block:16 * block + 16]
+        alloc at := length(keys) - 16
+        alloc s := to_bytes([v ^ keys[at + i] for i, v in given])
+        loop at > 0 {
+            at -= 16
+            # the rows go back to the right, through the box, and the key of this round
+            alloc t := to_bytes([_back[s[(i + 16 - 4 * (i % 4)) % 16]] ^ keys[at + i] for i in 0..16])
+            if at > 0 {
+                for c in [0, 4, 8, 12] {
+                    alloc [a, b, d, e] := t[c:c + 4]
+                    s[c] := by14[a] ^ by11[b] ^ by13[d] ^ by9[e]
+                    s[c + 1] := by9[a] ^ by14[b] ^ by11[d] ^ by13[e]
+                    s[c + 2] := by13[a] ^ by9[b] ^ by14[d] ^ by11[e]
+                    s[c + 3] := by11[a] ^ by13[b] ^ by9[d] ^ by14[e]
+                }
+            } else {
+                s := t
+            }
+        }
+        for i in 0..16 { append(out, s[i] ^ before[i]) }
+        before := given
+    }
+    return out
+}

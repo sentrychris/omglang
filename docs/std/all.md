@@ -42,7 +42,6 @@ Working with text. [More](str.md)
 - [`str.center(s: String, width: Int, ch: String := " "): String`](str.md#center): `s` in the middle of `width` characters.
 - [`str.wrap(s: String, width: Int): String`](str.md#wrap): `s` in lines of at most `width` characters, broken between words.
 - [`str.chars(s: String): [String]`](str.md#chars): The characters of a text as a list.
-- [`str.quoted(s: String): String`](str.md#quoted): `s` as it is written in a program: in quotes, with `\n` for the end of a line.
 - [`str.reverse(s: String): String`](str.md#reverse): `s` from its end to its beginning.
 - [`str.index_of(s: String, sub: String): Int`](str.md#index_of): Where `sub` begins in `s`, or -1.
 - [`str.last_index_of(s: String, sub: String): Int`](str.md#last_index_of): Where the last `sub` in `s` begins, or -1.
@@ -125,8 +124,8 @@ Queues in which the most urgent comes first, and the largest few of many. [More]
 - [`heap.make_min_heap(): Dict`](heap.md#make_min_heap): A queue for numbers or texts in which the smallest comes first.
 - [`heap.make_max_heap(): Dict`](heap.md#make_max_heap): A queue for numbers or texts in which the greatest comes first.
 - [`heap.heap_sort(xs: List): List`](heap.md#heap_sort): The items of a list in order, as a new list.
-- [`heap.nlargest(xs: List, k: Int): List`](heap.md#nlargest): The `k` greatest of a list, the greatest first.
-- [`heap.nsmallest(xs: List, k: Int): List`](heap.md#nsmallest): The `k` smallest of a list, the smallest first.
+- [`heap.nlargest(xs: List, k: Int, key_fn: Proc | Dict | None := none): List`](heap.md#nlargest): The `k` greatest of a list, the greatest first: numbers, texts, or lists of those, of which the second counts when the first are equal.
+- [`heap.nsmallest(xs: List, k: Int, key_fn: Proc | Dict | None := none): List`](heap.md#nsmallest): The `k` smallest of a list, the smallest first, or those for which `key_fn` gives the least.
 
 ## std/math
 
@@ -176,6 +175,7 @@ Exact numbers with digits behind the point, for money and everything else that i
 - [`abs(): Decimal`](decimal.md#decimalabs): The same number without its sign.
 - [`sign(): Int`](decimal.md#decimalsign): -1 for a number below 0, 1 for one above, and 0 for 0.
 - [`to_int(): Int`](decimal.md#decimalto_int): The same number as an Int.
+- [`to_data(): String`](decimal.md#decimalto_data): Its text, which is what JSON, YAML and others write for it.
 - [`to_float(): Float`](decimal.md#decimalto_float): The Float that is nearest to it.
 - [`decimal.of(value: String | Int | Decimal): Decimal`](decimal.md#of): The number that a text, an Int or another Decimal stands for.
 - [`decimal.from_float(value: Float): Decimal`](decimal.md#from_float): The number that a Float is shown as, with the fewest digits that mean this Float.
@@ -194,6 +194,22 @@ Numbers, choices and words that nobody can foresee. [More](random.md)
 - [`random.shuffle(xs: List): List`](random.md#shuffle): The items of a list in any order, as a new list.
 - [`random.sample(xs: List, n: Int): List`](random.md#sample): `n` items of a list, each at most once, in any order.
 - [`random.token(n: Int := 32): String`](random.md#token): A word of `n` small letters and digits that nobody can guess: for a password, a link that is only for some, the number of a session.
+
+## std/uuid
+
+Names for things that nobody else gives to another thing, made without asking anybody (UUID, RFC 9562). [More](uuid.md)
+
+- [`uuid.v4(): String`](uuid.md#v4): A UUID of chance alone: 122 bits.
+- [`uuid.v7(): String`](uuid.md#v7): A UUID that begins with the time.
+- [`uuid.v5(space: String, name: String): String`](uuid.md#v5): The UUID of a name: always the same for the same `space` and `name`.
+- [`uuid.DNS`](uuid.md#dns): The spaces of RFC 9562 for names of computers and for addresses.
+- [`uuid.URL`](uuid.md#url)
+- [`uuid.parse(text: String): String`](uuid.md#parse): A UUID that somebody wrote, in the form that this module makes.
+- [`uuid.is_valid(text: String): Bool`](uuid.md#is_valid): Is it a UUID in the usual form, with hyphens, in small or large letters?
+- [`uuid.version(text: String): Int`](uuid.md#version): Which kind it is: 4, 5, 7 or one of the others.
+- [`uuid.time_of(text: String): Int`](uuid.md#time_of): When a `v7` was made, in milliseconds since 1970.
+- [`uuid.bytes_of(text: String): Bytes`](uuid.md#bytes_of): Its 16 bytes, for files and databases that keep them so.
+- [`uuid.from_bytes(b: Bytes): String`](uuid.md#from_bytes): The UUID with these 16 bytes.
 
 ## std/regex
 
@@ -333,7 +349,7 @@ Reading and writing piece by piece. [More](io.md)
 
 Taking paths of files apart and putting them together. [More](path.md)
 
-- [`path.is_abs(p: String): Bool`](path.md#is_abs): Does this path begin at the top, with `/`?
+- [`path.is_abs(p: String): Bool`](path.md#is_abs): Does this path begin at the top, with `/`, `\` or a drive such as `C:/`?
 - [`path.normalize(p: String): String`](path.md#normalize): The same path written in the shortest way: without `.`, `..`, doubled separators and one at the end.
 - [`path.join(a: String, b: String): String`](path.md#join): Two parts of a path put together.
 - [`path.join_all(parts: [String]): String`](path.md#join_all): Any number of parts put together.
@@ -349,7 +365,6 @@ Taking paths of files apart and putting them together. [More](path.md)
 
 What a program is told on the command line. [More](cli.md)
 
-- [`cli.warn(text: String)`](cli.md#warn): A line for the person who started the program: a warning, a mistake, how far it is.
 - [`cli.Program(name: String, about: String := "", version: String? := none)`](cli.md#program): A program, or one of its commands: `cli.Program("tasks", "Keep a list of things to do", "1.0")`.
 - [`flag(name: String, help: String := "", options: Dict := {})`](cli.md#programflag): Something that is switched on by its name: `--loud`.
 - [`option(name: String, help: String := "", options: Dict := {})`](cli.md#programoption): Something with a value: `--port 8080`.
@@ -436,7 +451,7 @@ Checks for your own programs. [More](test.md)
 - [`test.approx(actual: Int | Float, expected: Int | Float, eps: Int | Float := 0.000000001, label := none)`](test.md#approx): Do two numbers differ by `eps` at most?
 - [`test.raises(fn: Proc | Dict, kind: String := "", label := none): String`](test.md#raises): Does calling `fn` raise an error of this kind, or any if none is named?
 - [`test.skip(why: String)`](test.md#skip): Leave the test that is running, because it cannot be done here.
-- [`test.run(module: Dict, only: String := "", all: Bool := false, before: Proc? := none): Dict`](test.md#run): Run the tests of a module: each proc whose name begins with `test_`, or only those with `only` in their names.
+- [`test.run(module: Dict, only: String := "", all: Bool := false): Dict`](test.md#run): Run the tests of a module: each proc whose name begins with `test_`, or only those with `only` in their names.
 - [`test.suite(name: String): Dict`](test.md#suite): The other way, for a program that is its own test: a set of checks that are counted, and go on after one that does not hold.
 
 ## std/time
@@ -480,9 +495,32 @@ The rules of the world's time zones, for `std/time`. [More](zones.md)
 
 Reading and writing JSON (RFC 8259). [More](json.md)
 
-- [`json.parse(text: String)`](json.md#parse): The value that a text in JSON stands for.
+- [`json.parse(text: String, options: Dict := {})`](json.md#parse): The value that a text in JSON stands for.
 - [`json.stringify(val): String`](json.md#stringify): A value as JSON on one line, without blanks: to send, or for a file with one value on each line.
 - [`json.pretty(val, indent_spaces: Int := 2): String`](json.md#pretty): A value as JSON that people like to read: each thing on a line of its own, `indent_spaces` further in for each level.
+
+## std/yaml
+
+The settings of many other programs, and any data that people should be able to read (YAML 1.2). [More](yaml.md)
+
+- [`yaml.parse(text: String, options: Dict := {})`](yaml.md#parse): The value in a text.
+- [`yaml.parse_all(text: String, options: Dict := {}): List`](yaml.md#parse_all): A list with the value of each document in a text.
+- [`yaml.stringify(value): String`](yaml.md#stringify): The text for a value: a line for each key and each item, in their order, with two spaces for each level.
+- [`yaml.stringify_all(values: List): String`](yaml.md#stringify_all): The text for several documents, each behind a line `---`.
+
+## std/toml
+
+Settings that people write by hand (TOML 1.0). [More](toml.md)
+
+- [`toml.parse(text: String): Dict`](toml.md#parse): The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for `[[name]]`.
+- [`toml.stringify(tbl): String`](toml.md#stringify): A dict as TOML, that `parse` makes the same dict of: first what is simple, then a `[section]` for each dict in it and `[[name]]` for each dict of a list.
+
+## std/ini
+
+Settings in lines with `name = value` below `[section]`, as many programs have them. [More](ini.md)
+
+- [`ini.parse(text: String, options: Dict := {}): Dict`](ini.md#parse): The settings: names above the first section stand in the dict itself, and each section is a dict in it.
+- [`ini.stringify(settings: Dict): String`](ini.md#stringify): The text for settings: first what stands in the dict itself, then a section for each dict in it.
 
 ## std/csv
 
@@ -501,20 +539,6 @@ Tables as text, as spreadsheets save and open them (CSV, RFC 4180). [More](csv.m
 - [`csv.parse_with_delim(text: String, delim: String): [[String]]`](csv.md#parse_with_delim): The rows of a table with `delim` between the fields.
 - [`csv.parse_dicts_with_delim(text: String, delim: String): [{String}]`](csv.md#parse_dicts_with_delim): As `parse_dicts`, with `delim` between the fields.
 - [`csv.stringify_with_delim(rows: [List], delim: String): String`](csv.md#stringify_with_delim): As `stringify`, with `delim` between the fields.
-
-## std/toml
-
-Settings that people write by hand (TOML 1.0). [More](toml.md)
-
-- [`toml.parse(text: String): Dict`](toml.md#parse): The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for `[[name]]`.
-- [`toml.stringify(tbl): String`](toml.md#stringify): A dict as TOML, that `parse` makes the same dict of: first what is simple, then a `[section]` for each dict in it and `[[name]]` for each dict of a list.
-
-## std/ini
-
-Settings in lines with `name = value` below `[section]`, as many programs have them. [More](ini.md)
-
-- [`ini.parse(text: String, options: Dict := {}): Dict`](ini.md#parse): The settings: names above the first section stand in the dict itself, and each section is a dict in it.
-- [`ini.stringify(settings: Dict): String`](ini.md#stringify): The text for settings: first what stands in the dict itself, then a section for each dict in it.
 
 ## std/url
 

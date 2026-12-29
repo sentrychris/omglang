@@ -43,7 +43,8 @@ library_log() {
         assert_eq "std/log, $way: a file that was moved away" "INFO  one / INFO  last /" \
             "$(head -n 1 "$TMPDIR_TEST/moved.old") / $(tail -n 1 "$TMPDIR_TEST/moved.log") /$(cat "$TMPDIR_TEST/moved.said")"
     fi
-    if [ -c /dev/full ]; then
+    # Git Bash has one that no Windows program sees.
+    if [ -c /dev/full ] && [ -z "$OMG_WINDOWS" ]; then
         said=$("$@" plain /dev/full 2>"$TMPDIR_TEST/full.said")
         assert_eq "std/log, $way: a full disk" "went on, 1" "$said, $(grep -c '^std/log: .*Full' "$TMPDIR_TEST/full.said")"
     fi

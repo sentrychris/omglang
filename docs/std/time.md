@@ -28,7 +28,7 @@ with years, days or hours takes a zone as its last argument:
 
 Where the computer is says the variable TZ, and without it the system. The past of a zone
 is in the system's files (/usr/share/zoneinfo). Where there are none, as on Windows and in
-a browser, a zone has the rule that it has today for all years.
+a browser, the library's own table has it since 1970.
 
 What is wrong raises a ValueError: a date that there is not, a text that is no time, a zone
 that nobody knows.

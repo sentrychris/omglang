@@ -491,7 +491,7 @@ section "Syntax: hints for people who know another language"
 while IFS= read -r written && IFS= read -r told; do
     printf ';;;omg\n%b\n' "$written" > "$TMPDIR_TEST/hint.omg"
     said=$("$OMG_NATIVE" "$TMPDIR_TEST/hint.omg" 2>&1 | tr -d '\r' |
-        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-zA-Z._]* (\(.*\)) on line .*$/    \1/p' \
+        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-zA-Z0-9._]* (\(.*\)) on line .*$/    \1/p' \
             -e 's/^ModuleImportError: .* (\(.*\)) on line .*$/    \1/p' | head -n 1)
     printf '%s\n%s\n' "$written" "$said"
 done < tests/fixtures/hints.txt > "$TMPDIR_TEST/hints.txt"

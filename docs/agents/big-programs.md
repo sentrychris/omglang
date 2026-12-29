@@ -36,7 +36,7 @@ General rules for all of them:
 | `tools/dev/http-bench.omg` | HTTP load generator |
 | `tools/lib/lib.omg` | shared helpers: `split_lines`, `trim`, `starts_with`, `contains`, `sort_strings`, `parse_int`, `path_split`, ... |
 | `tools/lib/big.omg` | whole numbers of any size: `add`, `mul`, `split`, `power`, `text`, `parse`, ... |
-| `tools/lib/inflate.omg`, `deflate.omg` | unpack and pack gzip and zlib, as a whole or a piece at a time |
+| `tools/lib/inflate.omg`, `deflate.omg`, `gz.omg`, `zstd.omg`, `sum32.omg`, `xxh64.omg`, `window.omg` | the old names of what is in `std/deflate`, `std/zlib`, `std/gzip` and `std/zstd` now. New programs import those |
 | `tools/lib/brotli.omg` | unpacks Brotli, for web pages ("br") and WOFF2 fonts. Its dictionary, `brotli_words.omg`, is made by `make_brotli_words.omg` and adds 120 KB to a program |
 | `tools/lib/archives.omg` | whole archives for programs with a window. Under it `packed.omg` (unpacks gzip, bzip2, xz and Zstandard: `gz.omg`, `bz2.omg`, `xz.omg`, `zstd.omg`), `tar.omg`, `zip.omg`, and `place.omg`, which keeps what comes out inside one directory |
 | `tools/lib/lzo.omg` | unpacks LZO1X, which btrfs has |
@@ -53,32 +53,30 @@ General rules for all of them:
 
 Suite: `tests/run.sh tools`. More in `tools/README.md`.
 
-## HTTP server: `tools/lib/http.omg`
+## Web server: `std/http`
 
-An HTTP/1.1 server library: one process, one loop around `tcp_poll`,
-non-blocking sockets, routes with `:params`, static files with ranges
-and caching headers, keep-alive, limits and timeouts, answers that
-come later or in pieces, a clean stop on Ctrl-C (`interrupted()`).
-About 45,000 requests a second, about 800 on the VM.
+An HTTP/1.1 server: one process, one loop around `tcp_poll`, non-blocking
+sockets, routes with `:params`, files with ranges and caching headers, JSON,
+TLS through an engine of `std/tls`, packed answers, limits and timeouts,
+answers that come later or in pieces, a clean stop.
 
-```omg
-import "tools/lib/http.omg" as http     # path relative to this file
-alloc app := http.server({port: 8080})
-app.get("/hello/:name", proc(req) {
-    return http.text(200, f"hello, {req.params.name}\n")
-})
-app.listen()
-```
-
+- `std/http.omg` has what programs call; `std/http/` the parts: `reading.omg`
+  (requests), `forms.omg`, `routes.omg`, `answers.omg`, `files.omg`,
+  `packing.omg`, `dates.omg`, `text.omg`, and `loop.omg`, the connections.
+- `tools/lib/http.omg` hands on the old names for programs written before. Its
+  `json(status, text)` takes text that is JSON already.
 - `tools/site/http_server.omg [webroot] [port] [--host A] [--list]
   [--cache S] [--quiet]` serves a folder; `tools/site/demo_app.omg` is
   an example app; `tools/site/ssg.omg` is a static site generator.
 - Handlers run inside the loop: one that computes for a second stalls
   every connection. Long waits use `http.pending()` and answer later.
-- Not there: TLS on the server side, HTTP/2, WebSockets, compression.
-- Docs: [`docs/09-http-server.md`](../09-http-server.md). Suite:
-  `tests/run.sh http` (test app `tests/http/app.omg`, scripted client
-  `tests/http/client.omg`).
+- Nothing of what a client sends may end in an error of the server: after a
+  change to `reading.omg` or `loop.omg` run `tests/run.sh server`, which also
+  asks Go's `net/http` the same odd requests and sends 100,000 damaged ones.
+- Not there: HTTP/2, WebSockets on the same port, files in forms.
+- Docs: [`docs/09-http-server.md`](../09-http-server.md). Suites:
+  `tests/run.sh http` (what the old name promises, asked by curl) and
+  `tests/run.sh server` (the odd things, `tests/server/`).
 
 ## SQL database: `tools/db/`
 
@@ -334,7 +332,7 @@ decision records [11](../adr/0011-packages.md) and
   files, depth. A new way in needs one, too.
 - An archive is the same bytes for the same files, forever: published
   hashes depend on it. A change in `archive.pack` or in
-  `tools/lib/deflate.omg` gives other hashes to what is packed from then
+  `std/deflate/packing.omg` gives other hashes to what is packed from then
   on, so `publish` of an unchanged version would be refused.
 - Suite: `tests/run.sh pkg`. `tests/pkg/web.sh` does the same with real
   repositories on the internet, and is not part of any run.

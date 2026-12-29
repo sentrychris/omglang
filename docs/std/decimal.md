@@ -39,6 +39,9 @@ places somebody gets to see you say where you show it, with `fixed`.
 f"{d("1.50")} or {d("1.50").fixed(2)}"     # "1.5 or 1.50"
 ```
 
+`fixed` gives a text, and a text can have a width: `f"{price.fixed(2):>10}"`. A Decimal by itself cannot stand in front of
+a `:` there.
+
 ## Ways to round
 
 | `way` | What it does | 2.5 | -2.5 | 2.6 |
@@ -54,8 +57,9 @@ f"{d("1.50")} or {d("1.50").fixed(2)}"     # "1.5 or 1.50"
 ## What to know
 
 - A `Decimal` in a condition is true, as every object is, also when it is 0: write `if price != 0`.
-- `json.stringify` takes no objects. Give it `"" + price`, or `price.fixed(2)`: many programs that read JSON make Floats
-  of numbers, and a text arrives as it was. In the same way it goes into a database or a CSV file, and `decimal.of` reads it.
+- `json.stringify` writes it as a text, `"19.9"`, and `std/yaml` and `std/toml` do too: many programs that read JSON make Floats of numbers, and a
+  text arrives as it was. If it has to have two places, give `price.fixed(2)`. `decimal.of` reads both.
+- `json.parse(text, {numbers: decimal.of})` makes a Decimal of each number that is no Int.
 - `==` with a Float is true if both are exactly the same number: 0.5 is, 0.1 is not.
 - A number can have 20,000 digits; more is a ValueError.
 - An addition takes about 0.25 microseconds, and 1.5 with 30 digits. That is some hundred times as long as adding two Ints.
@@ -70,6 +74,7 @@ f"{d("1.50")} or {d("1.50").fixed(2)}"     # "1.5 or 1.50"
 | [`Decimal.abs`](#decimalabs) | The same number without its sign. |
 | [`Decimal.sign`](#decimalsign) | -1 for a number below 0, 1 for one above, and 0 for 0. |
 | [`Decimal.to_int`](#decimalto_int) | The same number as an Int. |
+| [`Decimal.to_data`](#decimalto_data) | Its text, which is what JSON, YAML and others write for it. |
 | [`Decimal.to_float`](#decimalto_float) | The Float that is nearest to it. |
 | [`of`](#of) | The number that a text, an Int or another Decimal stands for. |
 | [`from_float`](#from_float) | The number that a Float is shown as, with the fewest digits that mean this Float. |
@@ -184,6 +189,14 @@ decimal.of("3.99").to_int()            # ValueError
 decimal.of("3.99").round(0, "down").to_int()    # 3
 ```
 
+## Decimal.to_data
+
+```omg
+to_data(): String
+```
+
+Its text, which is what JSON, YAML and others write for it.
+
 ## Decimal.to_float
 
 ```omg
@@ -214,7 +227,7 @@ decimal.of("12,50")                        # ValueError
 ## from_float
 
 ```omg
-decimal.from_float(value: Float): Decimal
+decimal.from_float(value: Float | Int): Decimal
 ```
 
 The number that a Float is shown as, with the fewest digits that mean this Float. `inf` and `nan` are a ValueError.

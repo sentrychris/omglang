@@ -10,6 +10,8 @@
 # whatever could be read in two ways is an error: NetError.Http when the answer is not what
 # the rules allow, NetError.Closed when the connection ends in the middle of it.
 
+import "../http/utf8.omg" as utf8
+
 alloc PIECE := 65536
 alloc MOST_HEAD := 262_144      # bytes of the first lines of an answer, with those of 1xx answers before it and what stands behind the last chunk
 alloc MOST_LINES := 1000        # and how many of them
@@ -36,36 +38,10 @@ proc is_token(text: String): Bool {
     return text != ""
 }
 
-# Is this UTF-8, with nothing in it that has another way to be written?
-proc is_utf8(b: Bytes): Bool {
-    alloc n := length(b)
-    alloc i := 0
-    loop i < n {
-        alloc c := b[i]
-        if c < 0x80 {
-            i += 1
-            continue
-        }
-        alloc size := c >= 0xC2 and c < 0xE0 ? 2 : (c >= 0xE0 and c < 0xF0 ? 3 : (c >= 0xF0 and c < 0xF5 ? 4 : 0))
-        if size == 0 or i + size > n { return false }
-        alloc second := b[i + 1]
-        if c == 0xE0 and second < 0xA0 or c == 0xED and second > 0x9F or c == 0xF0 and second < 0x90 or c == 0xF4 and second > 0x8F { return false }
-        for k in i + 1..i + size { if (b[k] & 0xC0) != 0x80 { return false } }
-        i += size
-    }
-    return true
-}
-
-# What stands in a header: UTF-8 when it is that, else Latin-1.
-proc _text(b: Bytes): String {
-    if is_utf8(b) { return bytes_to_string(b) }
-    return list_join([chr(c) for c in b], "")
-}
-
 # The beginning of something strange, for an error: it gives no orders to a terminal.
 proc shown(b: Bytes, most: Int): String {
     alloc out := []
-    for c in _text(b[:most * 4]) {
+    for c in utf8.either(b[:most * 4]) {
         if length(out) == most { break }
         alloc n := ascii(c)
         append(out, n < 32 or n > 126 and n < 160 ? " " : c)
@@ -118,8 +94,16 @@ class Wire {
         self.own := false               # is it a list that nobody else has?
         self.came := false              # has anything of the present answer come?
         self.clean := true              # did the last line end with CR and LF, and not only LF?
+        self.upgrade := false           # may the answer go over to another protocol?
         self.room := 0                  # how much the first lines may still take
         self.lines := 0
+    }
+
+    # What has come behind the answer, for whoever takes over the connection.
+    proc rest(): Bytes {
+        alloc out := self.b[self.p:]
+        self.p := length(self.b)
+        return out
     }
 
     # Is nothing left of the answers before?
@@ -206,13 +190,13 @@ class Wire {
                 # An old way to go on with the line before.
                 if length(out) == 0 { _bad(f"the answer has a header without a name: {shown(l, 60)}") }
                 alloc last := out[length(out) - 1]
-                last[1] := last[1] + " " + _text(_trimmed(l, 0, n))
+                last[1] := last[1] + " " + utf8.either(_trimmed(l, 0, n))
                 continue
             }
             alloc i := 0
             loop i < n and TOKEN[l[i]] { i += 1 }
             if i == 0 or i == n or l[i] != 58 { _bad(f"the answer has something that is no header: {shown(l, 60)}") }
-            append(out, [_small(l[:i]), _text(_trimmed(l, i + 1, n))])
+            append(out, [_small(l[:i]), utf8.either(_trimmed(l, i + 1, n))])
         }
     }
 
@@ -225,7 +209,7 @@ class Wire {
         alloc status := good ? _number(l[9:12]) : -1
         if status < 100 { _bad(f"what answered does not speak HTTP/1.1, it says {shown(l, 60)}") }
         for c in l { if c < 32 and c != 9 or c == 127 { _bad("there is a control character in the first line of the answer") } }
-        alloc reason := n > 13 ? _text(_trimmed(l, 13, n)) : ""
+        alloc reason := n > 13 ? utf8.either(_trimmed(l, 13, n)) : ""
         return {version: l[7] - 48, status: status, reason: reason, list: self.fields()}
     }
 
@@ -236,8 +220,8 @@ class Wire {
         alloc interim := 0
         loop true {
             alloc h := self.head()
-            if h.status == 101 { _bad("the answer goes over to another protocol, which nobody asked for") }
-            if h.status >= 200 {
+            if h.status == 101 and not self.upgrade { _bad("the answer goes over to another protocol, which nobody asked for") }
+            if h.status >= 200 or h.status == 101 {
                 h.headers := {}
                 for [name, value] in h.list { h.headers[name] := has_key(h.headers, name) ? h.headers[name] + ", " + value : value }
                 h.body := Body(self, method, h)
@@ -332,7 +316,7 @@ class Body {
             }
         }
         if coded and self.left >= 0 { _bad("the answer says in two ways how long it is") }
-        if method == "HEAD" or head.status == 204 or head.status == 304 {
+        if method == "HEAD" or head.status == 101 or head.status == 204 or head.status == 304 {
             self.over := true
             self.left := 0
         } elif coded {

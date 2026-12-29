@@ -223,7 +223,10 @@ the others. A suite for a new program also goes into the list `PROGRAMS` there.
 | `files` | the file manager: random jobs that must lose nothing, the bin, undo, search, opening files, a random user, its window |
 | `monitor` | the system monitor and the log viewer: a made-up `/proc`, logs that change, a random user, their windows |
 | `pictures` | the picture viewer: scaling, damaged files, its helper process, a random user, its window |
+| `curves` | P-256, P-384, P-521 and RSA in `std/tls`: against slower numbers, OpenSSL and themselves on every back end, and that the steps do not depend on secrets |
+| `trust` | certificates and keys in `std/tls` (`trust.omg`, `identity.omg`): files as people have them, chains made by chance with the verdicts of Go, damage at every byte, keys of OpenSSL in every form |
 | `archives` | tar, zip, gzip, bzip2, xz and Zstandard: archives of other programs, trees at random there and back, archives made to do harm, damage at every byte |
+| `pack` | `std/deflate`, `std/zlib`, `std/gzip`, `std/zstd` against zlib, libzstd, the commands `gzip` and `zstd`, and node: both ways, in pieces, damaged data |
 | `calculator` | the calculator: sums and functions against Python, its keys, a random user, sums as arguments |
 | `keep` | `tools/lib/keep.omg`: a store cut off, damaged, and shared by several programs at once |
 | `library` | the modules of `std/`, each with its own program in `tests/library/`, in every way to run it; some beside another program that does the same |
