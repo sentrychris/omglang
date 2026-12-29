@@ -154,8 +154,7 @@ certificate they made themselves.
 ## What I would do next
 
 1. Try a real computer: a wired card first, then a stick with an MT7601U.
-2. Pages in the settings for date and time, firewall, name of the computer and SSH.
-3. 802.11n in the driver; then a second chip.
-4. The time servers of pool.ntp.org want an application from whoever gives out a system
+2. 802.11n in the driver; then a second chip.
+3. The time servers of pool.ntp.org want an application from whoever gives out a system
    (ntppool.org/vendors). `timed` asks `time.cloudflare.com` until somebody has done that.
-5. The runtime of OMG could read the clock from the page too (now it makes the call).
+4. The runtime of OMG could read the clock from the page too (now it makes the call).
