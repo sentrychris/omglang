@@ -164,3 +164,73 @@ else
         if command -v "$in_shell" >/dev/null 2>&1; then in_unix "$in_shell"; else echo "  ($in_shell skipped: not installed)"; fi
     done
 fi
+
+section "Packages (scripts/packages.sh)"
+
+# A version that comes before another one, with archives for both processors:
+# in both is the omg at hand, whose bytes nobody looks at here.
+in_dist="$IN_W/dist"
+in_version=9.4.0-beta.1
+mkdir -p "$in_dist"
+for in_chip in x64 arm64; do
+    in_name="omg-$in_version-linux-$in_chip"
+    mkdir -p "$IN_W/$in_name/bin"
+    cp -R "${OMG_NATIVE%/*}/std" "${OMG_NATIVE%/*}/x64" "$IN_W/$in_name/bin/"
+    cp "$OMG_NATIVE" "$IN_W/$in_name/bin/omg"
+    cp -R examples LICENSE CHANGELOG.md "$IN_W/$in_name/"
+    [ -n "$OMG_WINDOWS" ] || tar -C "$IN_W" -czf "$in_dist/$in_name.tar.gz" "$in_name"
+    rm -r "${IN_W:?}/$in_name"
+done
+in_n=1
+for in_name in linux-x64.tar.gz linux-arm64.tar.gz macos-arm64.tar.gz macos-x64.tar.gz windows-x64.zip c.tar.gz; do
+    printf '%064d  omg-%s-%s\n' "$in_n" "$in_version" "$in_name"
+    in_n=$((in_n + 1))
+done > "$in_dist/SHA256SUMS"
+
+bash scripts/packages.sh lists "$in_dist" >/dev/null
+in_lists="$in_dist/publish"
+# Each address stands before the checksum of what it names.
+in_pairs() { tr -d "'()\",\r" < "$1" | tr 'A-F' 'a-f' | grep -Eo 'omg-9[^ ]*-(linux|macos|windows)-[a-z0-9]*\.(tar\.gz|zip)|\b[0-9]{64}\b' | sed 's/^0*//; s/^omg-9.4.0-beta.1-//' | tr '\n' ' ' | sed 's/ $//'; }
+assert_eq "winget: address and checksum" "windows-x64.zip 5" "$(in_pairs "$in_lists/winget/OMGLang.OMG.installer.yaml")"
+assert_eq "Scoop: the same" "windows-x64.zip 5" "$(sed '/autoupdate/,$d' "$in_lists/omglang.json" > "$IN_W/scoop"; in_pairs "$IN_W/scoop")"
+assert_eq "Homebrew: each system has its own" "macos-arm64.tar.gz 3 macos-x64.tar.gz 4 linux-arm64.tar.gz 2 linux-x64.tar.gz 1" "$(in_pairs "$in_lists/omglang.rb")"
+assert_eq "Arch Linux: too" "linux-x64.tar.gz linux-arm64.tar.gz 1 2" "$(in_pairs "$in_lists/aur/PKGBUILD")"
+assert_eq "Arch Linux: and its .SRCINFO" "linux-x64.tar.gz 1 linux-arm64.tar.gz 2" "$(in_pairs "$in_lists/aur/.SRCINFO")"
+cat > "$IN_W/version.omg" <<'EOF_OMG'
+;;;omg
+import "std/json" as json
+alloc h := file_open(args[1], "r")
+emit json.parse(file_read(h))["version"]
+file_close(h)
+EOF_OMG
+assert_eq "the file for Scoop is JSON" "$in_version" "$(cd "$in_lists" && "$OMG_NATIVE" "$IN_W/version.omg" omglang.json 2>&1 | tr -d '\r')"
+# As makepkg does it: the archive lies beside the folder that was in it.
+in_out=$(
+    mkdir -p "$IN_W/arch/omg-$in_version-linux-x64/bin/std" "$IN_W/arch/omg-$in_version-linux-x64/examples"
+    cd "$IN_W/arch" && touch "omg-$in_version-linux-x64.tar.gz" && cd "omg-$in_version-linux-x64" &&
+        echo 'echo started' > bin/omg && chmod +x bin/omg && touch LICENSE CHANGELOG.md && cd .. &&
+        pkgdir="$IN_W/arch/made" && source "$in_lists/aur/PKGBUILD" && package && "$IN_W/arch/made/usr/bin/omg"
+)
+assert_eq "Arch Linux: the package has a command that starts" "started" "$in_out"
+if command -v ruby >/dev/null 2>&1; then
+    assert_contains "the formula is Ruby" "Syntax OK" "$(ruby -c "$in_lists/omglang.rb" 2>&1)"
+fi
+sed -i.bak '/macos-x64/d' "$in_dist/SHA256SUMS"
+assert_contains "a release without one of them is refused" "SHA256SUMS has nothing for macos-x64.tar.gz" "$(bash scripts/packages.sh lists "$in_dist" 2>&1)"
+
+if [ "$IN_KIND" = linux-x64 ] && command -v dpkg-deb >/dev/null 2>&1 && command -v rpmbuild >/dev/null 2>&1; then
+    in_out=$(bash scripts/packages.sh linux "$in_dist" 2>&1)
+    assert_contains "packages for Linux" "omglang_${in_version}_amd64.deb, omglang-$in_version.x86_64.rpm" "$in_out"
+    dpkg-deb -x "$in_dist/omglang_${in_version}_amd64.deb" "$IN_W/debian"
+    assert_eq ".deb: omg finds its files through its link" "Hello, World!" \
+        "$("$IN_W/debian/usr/bin/omg" "$IN_W/debian/usr/share/doc/omglang/examples/hello_world.omg" 2>&1)"
+    assert_eq ".deb: it comes before the version itself" "amd64 yes" \
+        "$(dpkg-deb -f "$in_dist/omglang_${in_version}_amd64.deb" Architecture) $(dpkg --compare-versions "$(dpkg-deb -f "$in_dist/omglang_${in_version}_amd64.deb" Version)" lt 9.4.0 && echo yes)"
+    assert_eq ".deb: nobody may write to it but root" "" "$(dpkg-deb -c "$in_dist/omglang_${in_version}_arm64.deb" | grep -Ev '^(drwxr-xr-x|-rw-r--r--|-rwxr-xr-x|lrwxrwxrwx) root/root')"
+    assert_eq ".rpm: the same files" "$(cd "$IN_W/debian" && find usr -type f -o -type l | LC_ALL=C sort)" \
+        "$(rpm -qpl "$in_dist/omglang-$in_version.x86_64.rpm" | sed 's|^/||' | while read -r in_file; do [ -d "$IN_W/debian/$in_file" ] || echo "$in_file"; done | LC_ALL=C sort)"
+    assert_eq ".rpm: for the other processor, and it needs nothing" "aarch64 9.4.0~beta.1 " \
+        "$(rpm -qp --qf '%{ARCH} %{VERSION} ' "$in_dist/omglang-$in_version.aarch64.rpm")$(rpm -qpR "$in_dist/omglang-$in_version.aarch64.rpm" | grep -v '^rpmlib')"
+else
+    echo "  (packages for Linux skipped: made on Linux x86-64 with dpkg-deb and rpmbuild)"
+fi
