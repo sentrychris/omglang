@@ -14,7 +14,12 @@ The editor that uses them is `tools/apps/code` ([README](../../tools/apps/code/R
   of values.
 - `omg-debug`: breakpoints with conditions, steps, values and expressions, changing variables,
   errors before the calls that led to them are gone, attaching to a program that runs. As a command and,
-  with `--dap`, for editors ([ADR 65](../adr/0065-a-debugger-of-our-own.md)).
+  with `--dap`, for editors ([ADR 65](../adr/0065-a-debugger-of-our-own.md)). It has two engines
+  ([ADR 92](../adr/0092-the-debugger-on-every-system.md)): machine code on Linux and OMG OS on x86-64, and the
+  bytecode interpreter on every system (`--vm`).
+- `vscode/`: the extension for VS Code. It carries `omg-lsp`, compiled to JavaScript, and starts
+  `omg-debug` ([ADR 91](../adr/0091-one-language-server.md)). Nothing about the language is in it but
+  the colours.
 - `omg-code` (G66): the text editor with a project, both of the above, `git`, terminals and `omg-pkg`
   around it. Whole since 2026-12-29; nobody has worked with it for days yet.
 - Suites: `lsp`, `debugger`, `code`, and `os-develop` for both on OMG OS in QEMU.
