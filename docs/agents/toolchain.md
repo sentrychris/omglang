@@ -620,7 +620,8 @@ bytes, for one of the targets with machine code (`MACHINES` in omg.omg).
   it of variables that it does not store into (`mg_part_facts`). Without a
   loop all variables of the top level are in the zero-filled section and
   there is nothing of this. Through C the same variables are locals of
-  `omg_main()`, unless it has a `try`: `setjmp` would lose their values.
+  `omg_main()`, unless it has a `try`: `setjmp` would lose their values. Or unless
+  `omg_build_parts()` works with them.
 - **Variables of loops are in registers**, in the fast version only.
   `mg_facts` maps a frame slot to `[slot, tag, register]`: what the
   variable holds for certain, and where a copy of it is (-1: nowhere;
@@ -925,10 +926,20 @@ end:
   `SK_BYTES_BORROW`, `SK_INTLIST_BORROW`, `SK_FLOATLIST_BORROW`,
   `SK_LIST_BORROW`) using depth-indexed scalar temporaries so hot loops
   and byte-list / homogeneous numeric-list indexing run with zero
-  boxing and zero reference-count churn. Functions with `try`/`except`
-  or dynamic features fall back to the classic `Value`-stack emitter
+  boxing and zero reference-count churn. A value that a variable or a constant
+  has (`SK_VAL_BORROW`) is looked at where it is: `val_of` gives the C for it,
+  `drop_of` what gives it back, which is nothing then, and `mat_to_val` makes it
+  one of its own, before a call takes it or its variable changes. A proc with a `try` is
+  [two functions](../06-runtime.md#how-try-becomes-c). Only what needs more
+  than 64 values at a time goes to the classic `Value`-stack emitter
   (`emit_body_classic`), whose variables are in the proc's row, where a
   `longjmp` leaves them as they are.
+- **Constants, and what the top level makes, are data** (`constant_runs`,
+  `setup_runs`): each text is in `omg_lits`, and a list or dict of constants, a class or
+  a row of procs is a piece of `omg_parts`, which `omg_build_parts()` goes through.
+- **How long the C compiler takes counts**, more than how fast the top level runs
+  ([ADR 127](../adr/0127-c-that-is-compiled-quickly.md)). What is rare goes into a proc of
+  the runtime with `OMG_NOINLINE`, not into each place where it could happen.
 - **Rows**: in a program with a `try`, what a proc owns is also on a second
   stack, from which an error gives it back
   ([what an error gives back](../06-runtime.md#what-an-error-gives-back)).
