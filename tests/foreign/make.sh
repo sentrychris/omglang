@@ -255,6 +255,45 @@ btrfs_crash() {
         { k = substr($0, 1, index($0, " dir ")); if (k != "" && k in t && $NF + 0 >= now + 0) sub($NF, t[k]); print }' "$W/ours" "$here/disks/$name.txt" > "$W/list"
     cp "$W/list" "$here/disks/$name.txt"
 }
+# btrfs_disks NAME DISKS KIND: one on several disks. Every block of its files is another one, and each file is
+# in all pieces of a row. The disks are in one file, without what is empty on them.
+btrfs_disks() {
+    local name=$1 many=$2 kind=$3 i images=() loops=() options=rw
+    ../../bin/omg --build raid_test.omg "$W/raid_test" > /dev/null
+    for i in $(seq "$many"); do
+        images+=("$W/$name$i.img")
+        truncate -s 160M "$W/$name$i.img"
+    done
+    mkfs.btrfs -q -L "Linux files" -d "$kind" -m "$([ "$kind" = raid0 ] && echo raid1 || echo "$kind")" "${images[@]}" 2> /dev/null
+    for i in "${images[@]}"; do loops+=("$(losetup -f --show "$i")"); done
+    for i in "${loops[@]}"; do options+=",device=$i"; done
+    mount -o "$options" "${loops[0]}" "$D"
+    (
+        cd "$D"
+        mkdir a
+        numbered 300 first > a/large
+        numbered 20 other > a/small
+        echo hello > a/tiny
+        ln -s a/large link
+        # Without sums.
+        touch plain
+        chattr +C plain
+        numbered 200 plain >> plain
+        # In the middle of rows.
+        sync -f .
+        numbered 30 new | dd of=a/large bs=4096 seek=50 conv=notrunc iflag=fullblock status=none
+        for i in $(seq 40); do numbered 1 "$i" > "a/one $i"; done
+    )
+    "$W/foreign_test" tree "$D" > "$here/disks/$name.txt"
+    umount "$D"
+    losetup -d "${loops[@]}"
+    "$W/raid_test" pack "$W/$name.pack" "${images[@]}"
+    gzip -9 -n < "$W/$name.pack" > "$here/disks/$name.pack.gz"
+    ls -l "$here/disks/$name".*
+}
+# numbered BLOCKS TEXT: that many blocks, and none is like another one.
+numbered() { awk -v n="$1" -v t="$2" 'BEGIN { for (i = 0; i < n; i++) { l = sprintf("%s %d.", t, i); while (length(l) < 4095) l = l l; print substr(l, 1, 4095) } }'; }
+
 # windows NAME SIZE NAMES mkfs.ntfs options
 windows() {
     local name=$1 size=$2 names=$3
@@ -374,7 +413,7 @@ volumes() {
 }
 
 mkdir -p disks
-for name in ${*:-ext4 inline ext2 crash clusters btrfs btrfs-old btrfs-crash xfs xfs-crash xfs-old ntfs asleep fat12 fat16 fat32 exfat exfat-4k lvm}; do
+for name in ${*:-ext4 inline ext2 crash clusters btrfs btrfs-old btrfs-crash btrfs-raid0 btrfs-raid10 btrfs-raid5 btrfs-raid6 xfs xfs-crash xfs-old ntfs asleep fat12 fat16 fat32 exfat exfat-4k lvm}; do
     case $name in
         ext4) linux ext4 12M 400 -b 4096 -J size=4 ;;
         inline) linux inline 6M 150 -b 1024 -I 256 -O ^metadata_csum,^has_journal,inline_data,meta_bg,^resize_inode ;;
@@ -384,6 +423,10 @@ for name in ${*:-ext4 inline ext2 crash clusters btrfs btrfs-old btrfs-crash xfs
         btrfs) btrfs_disk btrfs 48M 200 -m single ;;
         btrfs-old) btrfs_disk btrfs-old 48M 60 --mixed --csum xxhash -O ^no-holes,^skinny-metadata,^extref,^free-space-tree ;;
         btrfs-crash) btrfs_crash btrfs-crash 48M 60 --mixed ;;
+        btrfs-raid0) btrfs_disks btrfs-raid0 3 raid0 ;;
+        btrfs-raid10) btrfs_disks btrfs-raid10 4 raid10 ;;
+        btrfs-raid5) btrfs_disks btrfs-raid5 4 raid5 ;;
+        btrfs-raid6) btrfs_disks btrfs-raid6 5 raid6 ;;
         xfs) xfs_disk xfs 32M 400 -d agcount=2 ;;
         xfs-crash) xfs_crash xfs-crash 32M 150 -d agcount=1 -l size=13m -b size=1024 -n size=4096 ;;
         xfs-old) xfs_crash xfs-old 32M 150 -m crc=0,finobt=0 -i size=256 -b size=512 -n size=4096 -d agcount=2 -l version=1,size=4m ;;
