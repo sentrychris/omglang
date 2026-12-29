@@ -107,6 +107,7 @@ import "own.omg" as own
 import "guard.omg" as guard
 import "pages.omg" as pages
 import "family.omg" as family
+import "crew.omg" as crew
 import "hands.omg" as hands
 import "wires.omg" as wires
 import "link.omg" as link
@@ -710,6 +711,7 @@ proc home_page() {
 # browsers have written comes from there.
 proc remember() {
     windows.listen()
+    watch_workers()
     if clock_ms() - star_seen > 1000 {
         star_seen := clock_ms()
         alloc before := star
@@ -762,7 +764,8 @@ proc tell(message) { return page != none and page.link.send(message) }
 
 # Take what the pages have said.
 proc hear() {
-    for p in family.all() { if is_on(p) { hear_from(p) } }
+    for p in everybody() { if is_on(p) { hear_from(p) } }
+    crew.tidy()
     for p in family.all() {
         if p.others {
             p.others := false
@@ -772,12 +775,15 @@ proc hear() {
     return true
 }
 
+# The pages, and their workers.
+proc everybody() { return [*family.all(), *crew.all()] }
+
 proc hear_from(p) {
     p.link.flush()
     for m in p.link.take() {
         p.last := clock_ms()
         if not is_on(p) { return true }
-        if not guard.is_sound(m) {
+        if not (crew.is_worker(p) ? guard.is_sound_of_worker(m) : guard.is_sound(m)) {
             broke(p, f"it says {m[0]}")
             return true
         }
@@ -877,6 +883,18 @@ proc heard(p, m) {
         case "post" { page_posts(p, m[1], m[2], m[3], m[4]) }
         case "port" { if wires.send(p, m[1], m[2], m[3]) { stirred := true } }
         case "shut" { wires.shut(p, m[1]) }
+        case "hire" {
+            stirred := true
+            alloc why := crew.hire(p, m[1], m[2], m[3])
+            if why == none { return broke(p, "a worker that is none") }
+            if why != "" { page_log("error", f"No worker for {m[2][:200]}: {why}") }
+        }
+        case "dismiss" { crew.dismiss(p, m[1]) }
+        case "fault" {
+            stirred := true
+            crew.fault(p, m[1], m[2], m[3], m[4])
+        }
+        case "over" { crew.finish(p) }
         case "go" { page_goes(p, m[1], m[2], m[3]) }
         case "on" { page_leads(p, m[1], m[2]) }
         case "moved" { page_moved(p, m[1], m[2]) }
@@ -950,6 +968,22 @@ proc heard(p, m) {
     return true
 }
 
+# A worker is to end. What the network still has on its way for it nobody waits for.
+proc worker_ends(w) {
+    if working and works_for != none and works_for.no == w.no and not has_key(works_for, "holder") { io.stop() }
+    wanted := [one for one in wanted if length(one) == 5 or one[0].no != w.no]
+}
+
+alloc WORKERS_MOST := 2_000_000_000  # bytes, for all workers of a page. A page itself has a limit in page.omg
+
+# Once a second: do the workers of a page take too much memory?
+proc watch_workers() {
+    for w in crew.too_large(clock_ms(), WORKERS_MOST) {
+        page_log("error", "Stopped a worker: the workers of this page take too much memory")
+        crew.broke(w)
+    }
+}
+
 alloc CURSORS := ["arrow", "hand", "text", "wait", "move", "size-h", "size-v", "size-down", "size-up"]
 
 proc is_spot(r) {
@@ -969,7 +1003,8 @@ proc is_fresh(p) {
 # The process of the page has ended, or says what no page says.
 proc broke(p, why) {
     alloc words := pages.last_words(p)
-    if verbose or headless { emit f"browser: the page has ended{why == "" ? "" : f" ({pages.plain(why[:200])})"}{words == "" ? "" : ": " + words}" }
+    if verbose or headless { emit f"browser: the {crew.is_worker(p) ? "worker" : "page"} has ended{why == "" ? "" : f" ({pages.plain(why[:200])})"}{words == "" ? "" : ": " + words}" }
+    if crew.is_worker(p) { return crew.broke(p) }
     if not is_top(p) { return frame_broke(family.frame_of(p)) }
     pages.end(p)
     stop_wishes("page")
@@ -1119,6 +1154,7 @@ proc stop_page(p) {
 
 # Does this page, or this frame, belong to page `p`?
 proc is_of(one, p) {
+    if has_key(one, "maker") { one := crew.page_of(one) }
     if has_key(one, "holder") { return one.holder == p.no or family.page_in(one.up) != none and family.is_in(family.page_in(one.up), p.frame) }
     return family.is_in(one, p.frame)
 }
@@ -2146,10 +2182,11 @@ alloc QUIET := 10_000                # and what else a page may do meanwhile
 # Without a user nobody else would end a page that says nothing any more.
 proc wait_for_page() {
     alloc all := family.all()
-    if length(all) == 1 {
+    alloc others := crew.running()
+    if length(all) == 1 and length(others) == 0 {
         page.link.wait(20)
     } else {
-        tcp_poll([p.link.from for p in all], [p.link.to for p in all if p.link.is_full()], 20)
+        tcp_poll([p.link.from for p in [*all, *others]], [p.link.to for p in [*all, *others] if p.link.is_full()], 20)
     }
     for p in all { if is_on(p) and clock_ms() - p.last > QUIET + 2 * silence { broke(p, "it does not answer") } }
     return none
@@ -2157,13 +2194,17 @@ proc wait_for_page() {
 
 # Tell these pages something, and wait until each of them says `name`. What the window is to go to waits
 # as well. What the first one has said, or none.
-proc hear_of(all, name, message) {
+proc hear_of(all, name, message) { return hear_of_some(all, name, message, 0) }
+
+# The same, but for a worker nobody waits longer than so many milliseconds: it may never end.
+proc hear_of_some(all, name, message, patience) {
+    alloc began := clock_ms()
     for p in all {
         p.said := {}
         p.link.send(message)
         p.last := clock_ms()
     }
-    proc still() { return [p for p in all if is_on(p) and not has_key(p.said, name)] }
+    proc still() { return [p for p in all if is_on(p) and not has_key(p.said, name) and not (crew.is_worker(p) and clock_ms() - began > patience)] }
     loop length(still()) > 0 {
         tick()
         if length(wanted) > 0 {
@@ -2184,8 +2225,9 @@ proc rest(patience) {
         settle()
         turned := false
         stirred := false
-        alloc all := family.all()
-        alloc said := hear_of(all, "rested", ["rest", u.max(0, u.min(left, latest - clock_ms()))])
+        alloc all := [*family.all(), *crew.running()]
+        alloc time := u.max(0, u.min(left, latest - clock_ms()))
+        alloc said := hear_of_some(all, "rested", ["rest", time], time + 200)
         if said == none { break }
         if not turned and not (stirred and clock_ms() < latest) and length([1 for p in all if has_key(p.said, "rested") and p.said["rested"][2]]) == 0 and pending == false { break }
         left := said[1]
@@ -3246,7 +3288,8 @@ proc press_key(says) {
         stirred := false
         rounds += 1
         for p in family.all() { hear_of([p], "synced", ["sync"]) }
-        stirred := stirred or rounds == 1 and length(family.all()) > 1
+        hear_of_some(crew.running(), "synced", ["sync"], 500)
+        stirred := stirred or rounds == 1 and length(family.all()) + length(crew.all()) > 1
     }
     settle()
     return true
@@ -3286,6 +3329,7 @@ proc without_window(start, w, o) {
 
 proc finish() {
     pages.close()
+    crew.close()
     net.close_all()
     end_profile()
     return 0
@@ -3437,9 +3481,11 @@ proc main() {
             BAR := 0
         }
         pages.begin(for_pages, windows.command())
+        crew.begin(worker_ends)
         return without_window(start, w, o)
     }
     pages.begin(for_pages, windows.command())
+    crew.begin(worker_ends)
     W := px(W)
     H := px(H)
     gfx.resize(W, H)
@@ -3463,7 +3509,7 @@ proc main() {
             if win == false {
                 sleep_ms(8)
             } elif dirty == false and flowing == false {
-                alloc all := family.all()
+                alloc all := [*family.all(), *crew.running()]
                 win.wait_with([p.link.from for p in all], [p.link.to for p in all if p.link.is_full()], busy or is_saving() ? 30 : 60)
             }
         }

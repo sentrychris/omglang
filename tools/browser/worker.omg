@@ -1,0 +1,255 @@
+;;;omg
+
+# tools/browser/worker.omg
+#
+# The process of a worker: it is started as that of a page (page.omg), and becomes this when the browser says
+# "work" and not "show". It gets the script, makes the global object for it (scope.omg), runs it, and then waits
+# for what comes: messages of its maker, timers, what it has asked for.
+#
+# It ends when its maker ends or says so (terminate()): then the process is ended from outside, whatever it does.
+# Or when its script calls close(): then it says that it is "over".
+
+import "js/core.omg" as c
+import "js/engine.omg" as js
+import "js/lib_module.omg" as module
+import "js/lib_promise.omg" as promise
+import "addresses.omg" as addresses
+import "charsets.omg" as charsets
+import "csp.omg" as csp
+import "dom.omg" as dom
+import "loader.omg" as loader
+import "net.omg" as net
+import "pane.omg" as pane
+import "scope.omg" as scope
+import "site.omg" as site
+import "tree.omg" as tree
+import "url.omg" as url
+import "util.omg" as u
+
+alloc X := c.exports()
+alloc L := {}                        # what page.omg lends: said_of, memory_used, memory_limit, early (what has come
+                                     # already for the ports here), begins
+alloc about := {}                    # what the browser says about this worker, see crew.omg
+alloc address := ""                  # of the script
+alloc policy := ""                   # what servers may hear of that
+alloc closing := false               # close() was called
+alloc dead := false                  # it has been stopped, because it takes too much
+alloc looked := 0
+alloc resting := none                # the browser asks to be told when nothing happens before this time
+
+proc main(o, lent) {
+    about := o
+    L := lent
+    address := o.address
+    policy := o.policy
+    for name in ["ported", "unported", "fault"] { pane.at_once[name] := from_far }
+    # until the worker has rules of its own, those of its maker hold
+    rules(url.parse(o.from), o.says)
+    alloc r := first_script()
+    if r == none { return ends(["fault", none, "", 0, ""]) }
+    address := r.url
+    if o.bytes == none and not has_scheme(address, "data") {
+        rules(url.parse(address), has_key(r.headers, "content-security-policy") ? [r.headers["content-security-policy"]] : [])
+        policy := has_key(r.headers, "referrer-policy") ? site.policy(r.headers["referrer-policy"], site.USUAL) : site.USUAL
+    }
+    begin_scope()
+    if not start(charsets.decoded("UTF-8", r.body)) { return ends(["fault", none, "", 0, ""]) }
+    loop not closing and not dead {
+        turn()
+        if not closing and not dead { pane.wait(spare_time()) }
+    }
+    return ends(none)
+}
+
+proc has_scheme(address, name) { return u.starts_with(u.lower(address[:length(name) + 1]), name + ":") }
+
+proc rules(home, texts) {
+    csp.begin(home, about.boxes)
+    for text in texts { if type_of(text) == 4 { csp.add(text, false) } }
+}
+
+# The browser ends this process now, and until then it does nothing.
+proc ends(last) {
+    if last != none { pane.tell(last) }
+    pane.tell(["over"])
+    loop true {
+        pane.wait(1000)
+        pane.pump()
+        for m in 0..100 { pane.poll() }
+    }
+}
+
+# --- the script -------------------------------------------------------------------------------------------------
+
+# What net.fetch() gives, or none when there is nothing that could run.
+proc first_script() {
+    if about.bytes != none { return {url: address, headers: {}, body: about.bytes} }
+    alloc w := asks("worker", false)
+    w.source := url.parse(about.from)
+    w.mode := "same-origin"
+    w.credentials := about.type == "module" ? about.credentials : "same-origin"
+    alloc r := get_it(address, w)
+    if r.status < 200 or r.status >= 300 { return none }
+    if about.type == "module" and not site.kind_of(r.headers) in site.SCRIPTS { return none }
+    return r
+}
+
+proc begin_scope() {
+    alloc doc := tree.begin(to_bytes([]), true)
+    loop not tree.is_done() { tree.go_on() }
+    tree.leave()
+    L.begins()
+    dom.attach(doc, address, address, host())
+    scope.begin({name: about.name, kind: about.type, read: one_more, close: proc() {
+        closing := true
+        dom.quit()
+    }})
+    dom.begin_line(about.port)
+    begun := true
+    for m in [*L.early, *early] { from_far(m) }
+}
+
+# Run it. False when it is a module that lacks something, or none at all.
+proc start(bytes) {
+    X["begins"]()
+    if about.type == "classic" {
+        loader.note(address, address, NOBODY)
+        alloc out := js.run_from(bytes, address, address, 1)
+        if out[0] == false { promise.report(out[1]) }
+    } else {
+        alloc entry := loader.of_text(bytes, address, 1, address, NOBODY)
+        if loader.ready(entry) != "" { return false }
+        dom.follow_module(module.evaluate(entry.no))
+    }
+    promise.run_microtasks()
+    dom.say_errors()
+    return true
+}
+alloc NOBODY := {attrs: {}, tag: "script"}   # no element has asked for it
+
+# A script for importScripts(), see scope.omg.
+proc one_more(where) {
+    alloc r := fetch("script", where, NOBODY, {})
+    if r.status < 200 or r.status >= 300 or not site.kind_of(r.headers) in site.SCRIPTS { return none }
+    alloc foreign := dom.mute(where, r.url)
+    loader.note(r.url, foreign ? "about:blank" : r.url, NOBODY)
+    return [charsets.decoded("UTF-8", r.body), r.url, r.url, foreign]
+}
+
+# --- what it asks for ---------------------------------------------------------------------------------------------
+
+# Nobody knows a worker by an address that is no place (blob:, data:).
+proc asks(kind, node) {
+    alloc w := net.ask(kind, about.home)
+    alloc own := url.parse(address)
+    w.source := own != false and site.is_web(own) ? own : false
+    w.policy := w.source == false ? "no-referrer" : policy
+    w.sandbox := csp.boxed(false)
+    w.may := proc(to, first) { return csp.may_have(kind, to, node, first) }
+    if csp.upgrades() { w.upgrade := "all" }
+    return w
+}
+
+proc fetch(kind, where, node, more) {
+    alloc w := asks(kind, node)
+    for name, value in more { w[name] := value }
+    if kind == "script" and about.type == "module" { w.credentials := about.credentials }
+    return get_it(where, w)
+}
+
+proc get_it(where, w) {
+    if has_scheme(where, "blob") {
+        alloc blob := addresses.blob_at(where)
+        alloc may := w.may
+        if blob == none or w.method != "GET" or not may(url.parse(where), false) { return net.failure(where, blob == none ? "there is no such thing" : net.NOT_ALLOWED) }
+        return {status: 200, reason: "OK", error: "", headers: {"content-type": blob[1], "content-length": f"{length(blob[0])}"}, body: blob[0], url: where, type: "basic"}
+    }
+    if has_scheme(where, "data") { return net.fetch(where, w) }
+    alloc said := L.said_of
+    return pane.fetch(where, said(w), w.may, none)
+}
+
+# --- what dom.omg needs of a browser ------------------------------------------------------------------------------
+
+proc host() {
+    return {
+        fetch: fetch, tell: pane.tell, origin: origin, home: home, apart: proc() { return about.apart }, watch: watch,
+        log: proc(level, text) { pane.tell(["log", level, text]) }, policy: proc() { return policy },
+        far: {inside: proc() { return none }, inner: proc() { return [] }, called: proc(name) { return none }, insecure: proc() { return not about.secure }},
+        fault: proc(said, what) { pane.tell(["fault", what.message, what.filename, int(what.lineno), said]) }
+    }
+}
+
+# What it belongs to: its own address, or that of its maker when it has none that is a place.
+proc home() { return site.is_web(url.parse(address)) ? address : about.home }
+
+proc origin() {
+    alloc p := about.apart ? false : url.parse(home())
+    return p == false ? "null" : addresses.origin(p)
+}
+
+# The engine asks now and then whether a script is to go on. It is, however long that takes: this stops nobody else.
+# But it hears whether the browser is still there, and answers what that asks at once.
+proc watch(ran) {
+    if dead { return false }
+    alloc now := clock_ms()
+    if now - looked > 100 {
+        looked := now
+        pane.pump()
+    }
+    alloc [used, most] := [L.memory_used, L.memory_limit]
+    if used() > most() {
+        dead := true
+        pane.tell(["log", "error", "Stopped a worker: it takes too much memory"])
+        pane.tell(["fault", none, "", 0, ""])
+    }
+    return not dead
+}
+
+# --- what comes, and what waits ---------------------------------------------------------------------------------------
+
+alloc begun := false
+alloc early := []                    # what has come before there was a script that could hear it
+
+proc from_far(m) {
+    if not begun {
+        append(early, m)
+        return none
+    }
+    match m[0] {
+        case "ported" { dom.hear_port(m[1], m[2], m[3]) }
+        case "unported" { dom.end_port(m[1]) }
+        case "fault" { dom.hear_fault(m[1], m[2], m[3], m[4], m[5]) }
+    }
+}
+
+proc turn() {
+    alloc ev := pane.poll()
+    loop ev != false {
+        match ev[0] {
+            case "rest" { resting := clock_ms() + ev[1] }
+            case "sync" {
+                dom.pump()
+                if not closing { pane.tell(["synced"]) }
+            }
+        }
+        ev := pane.poll()
+    }
+    dom.pump()
+    if closing or dead { return none }
+    dom.collect_if_due()
+    if resting != none {
+        alloc w := dom.wait_ms(true)
+        alloc now := clock_ms()
+        if w < 0 or now + w > resting {
+            pane.tell(["rested", u.max(0, resting - now), false])
+            resting := none
+        }
+    }
+    return none
+}
+
+proc spare_time() {
+    alloc w := dom.wait_ms(false)
+    return w < 0 ? 1000 : u.min(int(w), 1000)
+}
