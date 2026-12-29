@@ -1,0 +1,466 @@
+;;;omg
+# Bluetooth without radio: adapters that do not exist, and the air between them.
+#
+#     alloc air := air_of.Air(jobs)
+#     alloc a := air.adapter("00:11:22:33:44:55", {event: proc(b) {...}, data: proc(b) {...}})
+#     a.command(b), a.data(b)
+#
+# Each one does what an adapter does as far as its computer sees that: commands and events of the Host
+# Controller Interface, classic and LE. What two adapters do between themselves is only what comes of
+# it: whether two know the same key, or a person has said the same number to both. There are no
+# proofs, no frequencies and no time that would be lost.
+#
+# a.mood has what it does wrong: "deaf" answers no command, "noevents:N" says nothing more after N events,
+# "small" takes few and short packets, "old" knows no simple pairing (Bluetooth 2.0), "nole" and "noclassic".
+
+import "std/bytes" as bytes
+import "std/dict" as dict
+import "std/str" as str
+import "../../tools/bluetooth/lib/hci.omg" as hci
+
+alloc OK := to_bytes([0])
+
+proc u16(b, at) { return bytes.read_u16_le(b, at) }
+
+class Air {
+    proc init(jobs) {
+        self.jobs := jobs
+        self.all := []
+        self.links := []                # {a, b, ha, hb, le, up, keys: [none, none], ...}; `a` has called
+        self.last := 0
+        self.delay := 1                 # ms that everything takes
+    }
+    proc adapter(address, on) {
+        alloc a := Adapter(self, address, on)
+        append(self.all, a)
+        return a
+    }
+    proc soon(what) { return self.jobs.at(self.delay, what) }
+    proc link(a, handle) {
+        for l in self.links { if l.a == a and l.ha == handle or l.b == a and l.hb == handle { return l } }
+        return none
+    }
+    proc between(a, id, le) {
+        for l in self.links { if l.le == le and (l.a == a and l.id_b == id or l.b == a and l.id_a == id) { return l } }
+        return none
+    }
+    proc handle() {
+        self.last := self.last % 0xE00 + 1
+        return self.last
+    }
+    proc cut(l, reason_a, reason_b) {
+        if not (l in self.links) { return none }
+        self.links := [x for x in self.links if x.ha != l.ha]
+        for [x, h, reason] in [[l.a, l.ha, reason_a], [l.b, l.hb, reason_b]] {
+            if l.up { x.event(hci.E_GONE, OK + bytes.u16_le(h) + to_bytes([reason])) }
+        }
+        return none
+    }
+}
+
+class Adapter {
+    proc init(air, address, on) {
+        self.air := air
+        self.on := on
+        self.id := address
+        self.address := hci.address_bytes(address)
+        self.random := bytes_repeat(0, 6)
+        self.mood := ""
+        self.events := 0
+        self.over := false
+        self.strength := -40
+        self.reset()
+    }
+    proc reset() {
+        self.listens := 0               # 1: can be found, 2: can be called
+        self.name := ""
+        self.extended := to_bytes([])
+        self.class_of := to_bytes([0, 0, 0])
+        self.simple := false
+        self.looks := false
+        self.calls := none              # what it is trying to call
+        self.says := {on: false, kind: 0, own: 0, b: to_bytes([]), more: to_bytes([])}
+        self.sets := false              # it uses the newer commands for that
+        self.scans := {on: false, active: false, newer: false}
+        self.friends := []
+        self.turn := 0
+        return none
+    }
+    # Gone, as when somebody pulls out its battery.
+    proc vanish() {
+        self.over := true
+        for l in self.air.links { if l.a == self or l.b == self { self.air.cut(l, 0x08, 0x08) } }
+        return none
+    }
+
+    proc event(code, b) {
+        self.events += 1
+        if self.over or str.starts_with(self.mood, "noevents:") and self.events > int(self.mood[9:]) { return none }
+        return self.on.event(to_bytes([code, length(b)]) + b)
+    }
+    proc le_event(code, b) { return self.event(hci.E_LE, to_bytes([code]) + b) }
+    proc done(code, b) { return self.event(hci.E_DONE, to_bytes([1]) + bytes.u16_le(code) + b) }
+    proc status(code, s) { return self.event(hci.E_STATUS, to_bytes([s, 1]) + bytes.u16_le(code)) }
+
+    proc command(all) {
+        if self.over or self.mood == "deaf" { return none }
+        alloc code := u16(all, 0)
+        return self.air.soon(proc() { return self._do(code, all[3:]) })
+    }
+    proc _random(kind) { return (kind & 1) == 1 ? self.random : self.address }
+
+    proc _do(code, b) {
+        alloc air := self.air
+        match code {
+            case hci.RESET {
+                for l in air.links { if l.a == self or l.b == self { air.cut(l, 0x16, 0x08) } }
+                self.reset()
+                return self.done(code, OK)
+            }
+            case hci.READ_VERSION { return self.done(code, OK + to_bytes([9, 0, 0, 9, 0xFF, 0xFF, 0, 0])) }
+            case hci.READ_COMMANDS { return self.done(code, OK + to_bytes([i < 29 ? 255 : 0 for i in 0..64])) }
+            case hci.READ_FEATURES { return self.done(code, OK + self._features()) }
+            case 0x1004 { return self.done(code, OK + to_bytes([b[0], 0]) + (b[0] == 0 ? self._features() : bytes_repeat(0, 8))) }
+            case hci.READ_ADDRESS { return self.done(code, OK + self.address) }
+            case hci.READ_ROOM {
+                alloc small := self.mood == "small"
+                return self.done(code, OK + bytes.u16_le(small ? 27 : 1021) + to_bytes([64]) + bytes.u16_le(small ? 2 : 8) + bytes.u16_le(0))
+            }
+            case hci.LE_READ_ROOM { return self.done(code, OK + bytes.u16_le(self.mood == "small" ? 27 : 251) + to_bytes([self.mood == "small" ? 1 : 6])) }
+            case hci.LE_READ_FEATURES { return self.done(code, OK + to_bytes([1, 0, 0, 0, 0, 0, 0, 0])) }
+            case 0x201C { return self.done(code, OK + to_bytes([255, 255, 255, 255, 255, 3, 0, 0])) }
+            case hci.NAME {
+                self.name := b
+                return self.done(code, OK)
+            }
+            case hci.CLASS {
+                self.class_of := b
+                return self.done(code, OK)
+            }
+            case hci.SIMPLE_PAIRING {
+                self.simple := b[0] == 1 and self.mood != "old"
+                return self.done(code, to_bytes([self.mood == "old" ? 1 : 0]))
+            }
+            case hci.EXTENDED_ANSWER {
+                self.extended := b[1:]
+                return self.done(code, OK)
+            }
+            case hci.LISTEN {
+                self.listens := b[0]
+                return self.done(code, OK)
+            }
+
+            # --- classic: looking and calling ---
+            case hci.INQUIRY {
+                self.status(code, 0)
+                self.looks := true
+                self.turn += 1
+                alloc turn := self.turn
+                for x in air.all {
+                    if x == self or x.over or (x.listens & 1) == 0 { continue }
+                    alloc rest := x.extended[:240] + bytes_repeat(0, 240 - length(x.extended[:240]))
+                    self.event(hci.E_FOUND_MORE, to_bytes([1]) + x.address + to_bytes([1, 0]) + x.class_of + bytes.u16_le(0x1234) + to_bytes([(256 + x.strength) & 255]) + rest)
+                }
+                return air.jobs.at(20 * b[3], proc() {
+                    if not self.looks or self.turn != turn { return none }
+                    self.looks := false
+                    return self.event(hci.E_INQUIRY_DONE, OK)
+                })
+            }
+            case hci.INQUIRY_CANCEL {
+                self.looks := false
+                return self.done(code, OK)
+            }
+            case hci.ASK_NAME {
+                self.status(code, 0)
+                alloc x := self._other(b, 2)
+                return self.event(hci.E_NAME, x == none ? to_bytes([4]) + b[:6] + bytes_repeat(0, 248) : OK + b[:6] + x.name + bytes_repeat(0, 248 - length(x.name)))
+            }
+            case hci.CONNECT {
+                alloc id := hci.address_of(b, 0)
+                if air.between(self, id, false) != none { return self.status(code, 0x0B) }
+                self.status(code, 0)
+                alloc x := self._other(b, 2)
+                self.calls := id
+                if x == none or self.over {
+                    return air.jobs.at(300, proc() {
+                        if self.calls != id { return none }
+                        self.calls := none
+                        return self.event(hci.E_CONNECTED, to_bytes([4, 0, 0]) + b[:6] + to_bytes([1, 0]))
+                    })
+                }
+                append(air.links, _link(air, self, x, self.id, x.id, false))
+                return x.event(hci.E_WANTS, self.address + self.class_of + to_bytes([1]))
+            }
+            case hci.CONNECT_CANCEL {
+                alloc id := hci.address_of(b, 0)
+                if self.calls != id { return self.done(code, to_bytes([2]) + b[:6]) }
+                self.calls := none
+                self.done(code, OK + b[:6])
+                return self.event(hci.E_CONNECTED, to_bytes([2, 0, 0]) + b[:6] + to_bytes([1, 0]))
+            }
+            case hci.ACCEPT, hci.REJECT {
+                alloc l := air.between(self, hci.address_of(b, 0), false)
+                self.status(code, l == none ? 2 : 0)
+                if l == none { return none }
+                l.a.calls := none
+                if code == hci.REJECT {
+                    air.cut(l, 0, 0)
+                    return l.a.event(hci.E_CONNECTED, to_bytes([b[6], 0, 0]) + l.b.address + to_bytes([1, 0]))
+                }
+                l.up := true
+                l.a.event(hci.E_CONNECTED, OK + bytes.u16_le(l.ha) + l.b.address + to_bytes([1, 0]))
+                return l.b.event(hci.E_CONNECTED, OK + bytes.u16_le(l.hb) + l.a.address + to_bytes([1, 0]))
+            }
+            case hci.DISCONNECT {
+                alloc l := air.link(self, u16(b, 0))
+                self.status(code, l == none ? 2 : 0)
+                return l == none ? none : (l.a == self ? air.cut(l, 0x16, b[2]) : air.cut(l, b[2], 0x16))
+            }
+
+            # --- classic: getting to know each other ---
+            case hci.AUTHENTICATE {
+                alloc l := air.link(self, u16(b, 0))
+                self.status(code, l == none ? 2 : 0)
+                if l == none { return none }
+                # Both can ask at the same time. The answer is the same for both then.
+                if l.asker != none {
+                    l.other := self
+                    return none
+                }
+                l.asker := self
+                l.keys := {}
+                l.able := {}
+                l.said := {}
+                return self.event(hci.E_WANTS_KEY, self._theirs(l).address)
+            }
+            case hci.KEY_IS, hci.NO_KEY {
+                self.done(code, OK + b[:6])
+                alloc l := air.between(self, hci.address_of(b, 0), false)
+                if l == none or l.asker == none { return none }
+                l.keys[self.id] := code == hci.KEY_IS ? b[6:22] : none
+                alloc x := self._theirs(l)
+                # Who is asked first and has none begins anew.
+                if code == hci.NO_KEY and l.asker == self { return self._begin(l) }
+                if not has_key(l.keys, x.id) { return x.event(hci.E_WANTS_KEY, self.address) }
+                if code == hci.NO_KEY { return self._known(l, 6) }
+                l.key := l.keys[self.id]
+                return self._known(l, bytes.equal(l.keys[self.id], l.keys[x.id] ?? []) ? 0 : 5)
+            }
+            case hci.ABILITY_IS {
+                self.done(code, OK + b[:6])
+                alloc l := air.between(self, hci.address_of(b, 0), false)
+                if l == none { return none }
+                l.able[self.id] := b[6]
+                alloc x := self._theirs(l)
+                x.event(hci.E_ABILITY, self.address + b[6:9])
+                return has_key(l.able, x.id) ? self._compare(l) : x.event(hci.E_WANTS_ABILITY, self.address)
+            }
+            case hci.NO_ABILITY {
+                self.done(code, OK + b[:6])
+                alloc l := air.between(self, hci.address_of(b, 0), false)
+                return l == none ? none : self._paired(l, b[6])
+            }
+            case hci.CONFIRM { return self._says(code, b, true) }
+            case hci.NOT_CONFIRM { return self._says(code, b, false) }
+            case hci.PASSKEY_IS { return self._says(code, b, bytes.read_u32_le(b, 6)) }
+            case hci.NO_PASSKEY { return self._says(code, b, false) }
+            case hci.PIN_IS { return self._says(code, b, bytes_to_string(b[7:7 + b[6]])) }
+            case hci.NO_PIN { return self._says(code, b, false) }
+            case hci.ENCRYPT {
+                alloc l := air.link(self, u16(b, 0))
+                self.status(code, l == none ? 2 : 0)
+                if l == none { return none }
+                for [x, h] in [[l.a, l.ha], [l.b, l.hb]] { x.event(hci.E_ENCRYPTED, to_bytes([l.key == none ? 6 : 0]) + bytes.u16_le(h) + to_bytes([l.key == none ? 0 : 1])) }
+                return none
+            }
+            case hci.READ_KEY_SIZE { return self.done(code, OK + b[:2] + to_bytes([self.mood == "shortkey" ? 1 : 16])) }
+
+            # --- LE ---
+            case 0x2005 {
+                self.random := b[:6]
+                return self.done(code, OK)
+            }
+            case 0x2006 {
+                self.says.kind := b[4]
+                self.says.own := b[5]
+                return self.done(code, OK)
+            }
+            case 0x2007 { return self.done(code, to_bytes([6])) }
+            case 0x2008, 0x2009 {
+                if code == 0x2008 { self.says.b := b[1:1 + b[0]] } else { self.says.more := b[1:1 + b[0]] }
+                return self.done(code, OK)
+            }
+            case 0x200A {
+                self.says.on := b[0] == 1
+                self.done(code, OK)
+                return self._say()
+            }
+            case hci.LE_SCAN_HOW {
+                self.scans.active := b[0] == 1
+                return self.done(code, to_bytes([self.scans.on ? 0x0C : 0]))
+            }
+            case hci.LE_SCAN {
+                self.scans.on := b[0] == 1
+                return self.done(code, OK)
+            }
+            case hci.LE_CONNECT {
+                if self.calls != none { return self.status(code, 0x0C) }
+                self.status(code, 0)
+                self.calls := {id: hci.address_of(b, 6), own: b[12]}
+                return none
+            }
+            case hci.LE_CONNECT_CANCEL {
+                self.done(code, to_bytes([self.calls == none ? 0x0C : 0]))
+                if self.calls == none { return none }
+                self.calls := none
+                return self.le_event(hci.L_CONNECTED, to_bytes([2]) + bytes_repeat(0, 17))
+            }
+            case hci.LE_UPDATE {
+                alloc l := air.link(self, u16(b, 0))
+                self.status(code, l == none ? 2 : 0)
+                if l == none { return none }
+                l.every := u16(b, 4)
+                for [x, h] in [[l.a, l.ha], [l.b, l.hb]] { x.le_event(hci.L_UPDATED, OK + bytes.u16_le(h) + b[4:10]) }
+                return none
+            }
+            case hci.LE_ENCRYPT {
+                alloc l := air.link(self, u16(b, 0))
+                self.status(code, l == none ? 2 : 0)
+                if l == none { return none }
+                l.key := b[12:28]
+                return l.b.le_event(hci.L_WANTS_KEY, bytes.u16_le(l.hb) + b[2:12])
+            }
+            case hci.LE_KEY_IS, hci.LE_NO_KEY {
+                self.done(code, OK + b[:2])
+                alloc l := air.link(self, u16(b, 0))
+                if l == none { return none }
+                if code == hci.LE_NO_KEY { return l.a.event(hci.E_ENCRYPTED, to_bytes([6]) + bytes.u16_le(l.ha) + OK) }
+                if not bytes.equal(l.key, b[2:18]) { return air.cut(l, 0x3D, 0x3D) }
+                for [x, h] in [[l.a, l.ha], [l.b, l.hb]] { x.event(l.safe ? hci.E_KEY_AGAIN : hci.E_ENCRYPTED, OK + bytes.u16_le(h) + (l.safe ? to_bytes([]) : to_bytes([1]))) }
+                l.safe := true
+                return none
+            }
+            case 0x2018 { return self.done(code, OK + random_bytes(8)) }
+            # Whatever only changes how something is done.
+            case hci.EVENTS, 0x0C63, hci.LE_EVENTS, hci.LE_HOST, hci.SECURE_HOST, hci.INQUIRY_KIND, hci.USUAL_POLICY, hci.PAGE_PATIENCE, hci.LINK_POLICY, 0x0C1C, 0x0C1E, 0x0C31, 0x0C33, 0x0C43, 0x0C47, 0x2010, 0x2011, 0x2029, 0x202D, 0x202E {
+                return self.done(code, OK + (code == hci.LINK_POLICY ? b[:2] : to_bytes([])))
+            }
+            else { return self.done(code, to_bytes([1])) }
+        }
+        return none
+    }
+    # With two modes, encryption, LE too, simple pairing and the longer answers.
+    proc _features() {
+        alloc b := bytes.from_hex("bffecffedbff7b87")
+        if self.mood == "nole" { b[4] := b[4] & 0xBF } else { b[4] := b[4] | 0x40 }
+        b[4] := self.mood == "noclassic" ? b[4] | 0x20 : b[4] & 0xDF
+        if self.mood == "old" { b[6] := b[6] & 0xF7 }
+        return b
+    }
+    proc _other(b, listens) {
+        alloc id := hci.address_of(b, 0)
+        for x in self.air.all { if x != self and x.id == id and not x.over and (x.listens & listens) != 0 { return x } }
+        return none
+    }
+    proc _theirs(l) { return l.a == self ? l.b : l.a }
+
+    # --- getting to know each other, classic ---
+
+    proc _begin(l) {
+        if l.a.simple and l.b.simple { return self.event(hci.E_WANTS_ABILITY, self._theirs(l).address) }
+        for x in [l.a, l.b] { x.event(hci.E_PIN, x._theirs(l).address) }
+        return none
+    }
+    # 0 shows, 1 shows and has two buttons, 2 has keys, 3 has nothing.
+    proc _compare(l) {
+        l.number := bytes.read_u32_le(random_bytes(4), 0) % 1000000
+        alloc able := [l.able[l.a.id], l.able[l.b.id]]
+        for i, x in [l.a, l.b] {
+            alloc theirs := x._theirs(l).address
+            if 2 in able and not (3 in able) {
+                l.typed := true
+                if able[i] == 2 { x.event(hci.E_WANTS_PASSKEY, theirs) } else {
+                    l.said[x.id] := l.number
+                    x.event(hci.E_PASSKEY, theirs + bytes.u32_le(l.number))
+                }
+            } else { x.event(hci.E_COMPARE, theirs + bytes.u32_le(l.number)) }
+        }
+        return none
+    }
+    proc _says(code, b, what) {
+        self.done(code, OK + b[:6])
+        alloc l := self.air.between(self, hci.address_of(b, 0), false)
+        if l == none { return none }
+        l.said[self.id] := what
+        alloc x := self._theirs(l)
+        if type_of(what) == type_of(false) and not what { return self._paired(l, 5) }
+        if not has_key(l.said, x.id) { return none }
+        return self._paired(l, l.said[x.id] == what ? 0 : 5)
+    }
+    proc _paired(l, status) {
+        if status == 0 { l.key := random_bytes(16) }
+        for x in [l.a, l.b] {
+            alloc theirs := x._theirs(l).address
+            if l.a.simple and l.b.simple { x.event(hci.E_PAIRED, to_bytes([status]) + theirs) }
+            if status == 0 { x.event(hci.E_NEW_KEY, theirs + l.key + to_bytes([l.typed ? 5 : 4])) }
+        }
+        return self._known(l, status)
+    }
+    proc _known(l, status) {
+        if status != 0 { l.key := none }
+        for x in [l.asker, l.other] { if x != none { x.event(hci.E_AUTHENTICATED, to_bytes([status]) + bytes.u16_le(x == l.a ? l.ha : l.hb)) } }
+        l.asker := none
+        l.other := none
+        return none
+    }
+
+    # --- LE: being there ---
+
+    proc _say() {
+        if not self.says.on or self.over { return none }
+        alloc own := self._random(self.says.own)
+        alloc id := hci.address_of(own, 0)
+        for x in self.air.all {
+            if x == self or x.over { continue }
+            if x.calls != none and type_of(x.calls) == type_of({}) and x.calls.id == id {
+                alloc theirs := x._random(x.calls.own)
+                alloc l := _link(self.air, x, self, hci.address_of(theirs, 0), id, true)
+                l.up := true
+                append(self.air.links, l)
+                alloc own_kind := x.calls.own & 1
+                x.calls := none
+                self.says.on := false
+                x.le_event(hci.L_CONNECTED, OK + bytes.u16_le(l.ha) + to_bytes([0, self.says.own & 1]) + own + bytes.u16_le(24) + bytes.u16_le(0) + bytes.u16_le(500) + OK)
+                return self.le_event(hci.L_CONNECTED, OK + bytes.u16_le(l.hb) + to_bytes([1, own_kind]) + theirs + bytes.u16_le(24) + bytes.u16_le(0) + bytes.u16_le(500) + OK)
+            }
+            if not x.scans.on { continue }
+            alloc head := to_bytes([self.says.own & 1]) + own
+            x.le_event(hci.L_FOUND, to_bytes([1, self.says.kind]) + head + to_bytes([length(self.says.b)]) + self.says.b + to_bytes([(256 + self.strength) & 255]))
+            if x.scans.active and self.says.kind in [0, 2] { x.le_event(hci.L_FOUND, to_bytes([1, 4]) + head + to_bytes([length(self.says.more)]) + self.says.more + to_bytes([(256 + self.strength) & 255])) }
+        }
+        return self.air.jobs.at(40, proc() { return self._say() })
+    }
+
+    # --- data ---
+
+    proc data(b) {
+        alloc head := u16(b, 0)
+        alloc handle := head & 0xFFF
+        alloc l := self.air.link(self, handle)
+        if self.over or l == none { return none }
+        alloc x := self._theirs(l)
+        return self.air.soon(proc() {
+            self.event(hci.E_ROOM, to_bytes([1]) + bytes.u16_le(handle) + bytes.u16_le(1))
+            if x.over or not (l in self.air.links) { return none }
+            alloc sort := (head >> 12 & 3) == 1 ? 1 : 2
+            return x.on.data(bytes.u16_le((l.a == self ? l.hb : l.ha) | sort << 12) + b[2:])
+        })
+    }
+}
+proc _link(air, a, b, id_a, id_b, le) {
+    return {
+        a: a, b: b, id_a: id_a, id_b: id_b, ha: air.handle(), hb: air.handle(), le: le, up: false, asker: none, other: none, keys: {}, able: {}, said: {},
+        number: 0, typed: false, key: none, safe: false, every: 24,
+    }
+}

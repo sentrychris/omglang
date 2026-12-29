@@ -1,0 +1,313 @@
+;;;omg
+
+# tools/bluetooth/lib/smp.omg
+#
+# Getting to know a device with Bluetooth LE: the Security Manager (Bluetooth Core Specification,
+# Volume 3, Part H). Both sides agree on a key, and whoever pretends to be in between is found out
+# when a person compares or types a number. We are always the one who begins.
+#
+#     alloc p := smp.Pairing(send, ours, theirs, on)
+#     p.begin()                 and p.heard(b) for what comes, p.encrypted() when it is
+#     p.answer(true)            what the person says: yes, or the number that was typed; none for no
+#
+# `send(b)` is the channel 6. `ours` and `theirs` are [kind, address], as the connection has them: 0 or 1,
+# and six bytes, the lowest first. `on` has
+#
+#   ask(how, number)    "show": the person types this number on the device
+#                       "compare": both show it. Is it the same?
+#                       "type": the device shows a number, which the person types here
+#   encrypt(key, ediv, rand)    encrypt the connection with it now
+#   done(keys)          {key, ediv, rand, sure, irk, address}: `sure` when somebody has compared or
+#                       typed something, `irk` (or none) for addresses that change, and `address`
+#                       [kind, bytes] is the one that stays
+#   failed(why, how)    how: "number", "refused", "silent" or "strange"
+#
+# Keys are lists of 16 bytes as they go to the adapter, the lowest first. The computations have
+# them the other way round (secrets.omg).
+
+import "std/bytes" as bytes
+import "secrets.omg" as secrets
+
+alloc REQUEST := 0x01
+alloc RESPONSE := 0x02
+alloc PROMISE := 0x03                   # "confirm": says that a number is chosen,
+alloc NUMBER := 0x04                    # and shows it
+alloc FAILED := 0x05
+alloc KEY := 0x06
+alloc WHICH := 0x07
+alloc IRK := 0x08
+alloc ADDRESS := 0x09
+alloc SIGNING := 0x0A
+alloc SECURITY := 0x0B
+alloc PUBLIC := 0x0C
+alloc PROOF := 0x0D
+
+# Wishes: remember each other, a person checks, the curve.
+alloc BOND := 0x01
+alloc CHECKED := 0x04
+alloc CURVE := 0x08
+
+# What a device can do for that.
+alloc SHOWS := 0
+alloc YES_NO := 1
+alloc TYPES := 2
+alloc NOTHING := 3
+alloc SHOWS_TYPES := 4                  # that is us
+
+alloc WHOLE := 16                       # bytes in a key. Shorter ones can be guessed
+alloc DIGITS := 1_000_000
+
+alloc WHY := {
+    "1": "nobody has typed the number", "2": "it wants something that this computer does not have", "3": "it cannot do that",
+    "4": "the number was wrong", "5": "it does not want to", "6": "its keys are too short", "8": "it has given up",
+    "9": "it wants a pause after so many tries", "11": "the proof was wrong", "12": "the numbers were different",
+}
+
+class Pairing {
+    proc init(send, ours, theirs, on) {
+        self.send := send
+        self.ours := ours
+        self.theirs := theirs
+        self.on := on
+        self.state := "new"
+        self.request := to_bytes([])
+        self.response := to_bytes([])
+        self.curve := false
+        self.how := "none"              # or "show", "compare", "type"
+        self.secret := none             # the number that somebody types
+        self.pair := none
+        self.x := none                  # of the other one's point
+        self.y := none
+        self.shared := none
+        self.mine := none               # random numbers
+        self.promise := none
+        self.round := 0
+        self.early := []                # what came while the person was thinking
+        self.keys := {key: none, ediv: 0, rand: bytes_repeat(0, 8), sure: false, irk: none, address: theirs}
+        self.wants := 0                 # the keys that it will send
+        self.then := none               # what to do with what the person says
+        self.expects := none            # the other one's proof
+    }
+
+    proc _say(what, b) { return self.send(to_bytes([what]) + b) }
+    proc _fail(code, why, how) {
+        if self.state == "over" { return none }
+        self._say(FAILED, to_bytes([code]))
+        return self._over(why, how)
+    }
+    proc _over(why, how) {
+        if self.state == "over" { return none }
+        self.state := "over"
+        return self.on.failed(why, how)
+    }
+    proc over(why) { return self._over(why, "silent") }
+
+    proc begin() {
+        self.request := to_bytes([REQUEST, SHOWS_TYPES, 0, BOND | CHECKED | CURVE, WHOLE, 0, 3])
+        self.state := "asked"
+        return self.send(self.request)
+    }
+
+    proc heard(b) {
+        if self.state in ["over", "new"] or length(b) < 1 { return none }
+        if b[0] == FAILED {
+            alloc key := f"{length(b) > 1 ? b[1] : 0}"
+            return self._over(has_key(WHY, key) ? WHY[key] : "it has ended it", key in ["4", "12"] ? "number" : "refused")
+        }
+        if b[0] == SECURITY { return none }
+        if self.state == "person" {
+            if length(self.early) < 4 { append(self.early, b) }
+            return none
+        }
+        alloc size := {"2": 7, "3": 17, "4": 17, "6": 17, "7": 11, "8": 17, "9": 8, "10": 17, "12": 65, "13": 17}
+        if not has_key(size, f"{b[0]}") or length(b) != size[f"{b[0]}"] { return self._fail(10, "it says something that nobody understands", "strange") }
+        return self._next(b[0], b[1:], b)
+    }
+    proc _next(what, b, all) {
+        match self.state {
+            case "asked" { if what == RESPONSE { return self._answered(all) } }
+            case "public" { if what == PUBLIC { return self._public(b) } }
+            case "promise" {
+                if what == PROMISE {
+                    self.promise := secrets.turned(b)
+                    self.state := "number"
+                    return self._say(NUMBER, secrets.turned(self.mine))
+                }
+            }
+            case "number" { if what == NUMBER { return self._number(secrets.turned(b)) } }
+            case "proof" { if what == PROOF { return self._proof(secrets.turned(b)) } }
+            case "keys" { return self._key(what, b) }
+            else { }
+        }
+        return self._fail(8, "it says something at the wrong time", "strange")
+    }
+
+    # --- how ---
+
+    proc _answered(all) {
+        self.response := all
+        alloc [able, with, wishes, size] := [all[1], all[2], all[3], all[4]]
+        if with != 0 or able > SHOWS_TYPES { return self._fail(2, WHY["2"], "strange") }
+        if size < WHOLE { return self._fail(6, WHY["6"], "refused") }
+        self.curve := (wishes & CURVE) != 0
+        self.wants := all[6] & 3
+        # What the person does.
+        if able == SHOWS or able == YES_NO and not self.curve { self.how := "type" }
+        elif able == TYPES or able == SHOWS_TYPES and not self.curve { self.how := "show" }
+        elif able != NOTHING { self.how := "compare" }
+        self.keys.sure := self.how != "none"
+        if self.how == "show" { self.secret := _chance(DIGITS) }
+        if self.curve {
+            self.pair := secrets.pair()
+            self.state := "public"
+            return self._say(PUBLIC, secrets.turned(self.pair.x) + secrets.turned(self.pair.y))
+        }
+        return self._with_number(proc() { return self._old() })
+    }
+    # The person needs a while, and what comes in the meantime waits.
+    proc _with_number(go_on) {
+        if self.how == "show" { self.on.ask("show", self.secret) }
+        if self.how != "type" { return go_on() }
+        return self._person("type", 0, proc(n) {
+            self.secret := n
+            return go_on()
+        })
+    }
+    proc _person(how, number, then) {
+        self.state := "person"
+        self.then := then
+        return self.on.ask(how, number)
+    }
+    proc answer(what) {
+        if self.state != "person" { return none }
+        if what == none or what == false { return self._fail(self.how == "compare" ? 12 : 1, self.how == "compare" ? "the numbers were different" : "it was called off", "number") }
+        if self.how == "type" and (type_of(what) != type_of(0) or what < 0 or what >= DIGITS) { return self._fail(4, "that is no number of six digits", "number") }
+        alloc then := self.then
+        self.then := none
+        self.state := "goes on"
+        then(what)
+        alloc early := self.early
+        self.early := []
+        for b in early { self.heard(b) }
+        return none
+    }
+
+    # --- LE Legacy ---
+
+    proc _tk() {
+        alloc k := bytes_repeat(0, 16)
+        if self.secret != none { bytes.write_u32_be(k, 12, self.secret) }
+        return k
+    }
+    proc _old_promise(r) {
+        return secrets.c1(self._tk(), r, secrets.turned(self.request), secrets.turned(self.response), self.ours[0], secrets.turned(self.ours[1]), self.theirs[0], secrets.turned(self.theirs[1]))
+    }
+    proc _old() {
+        self.mine := random_bytes(16)
+        self.state := "promise"
+        return self._say(PROMISE, secrets.turned(self._old_promise(self.mine)))
+    }
+
+    # --- LE Secure Connections ---
+
+    proc _public(b) {
+        self.x := secrets.turned(b[:32])
+        self.y := secrets.turned(b[32:])
+        # Somebody who sends our own point back knows no secret at all.
+        if bytes.equal(self.x, self.pair.x) { return self._fail(8, "it has sent our own key back", "strange") }
+        self.shared := secrets.shared(self.pair.secret, self.x, self.y)
+        if self.shared == none { return self._fail(11, "its key is none", "strange") }
+        if self.how == "show" or self.how == "type" { return self._with_number(proc() { return self._digit() }) }
+        # The other one promises first, and we show our number then.
+        self.mine := random_bytes(16)
+        self.state := "promise"
+        return none
+    }
+    # One of the 20 bits of the number that was typed: whoever does not know it is found out after two on
+    # average, and has learned no more than those.
+    proc _bit() { return 0x80 | (self.secret >> self.round & 1) }
+    proc _digit() {
+        self.mine := random_bytes(16)
+        self.state := "promise"
+        return self._say(PROMISE, secrets.turned(secrets.f4(self.pair.x, self.x, self.mine, self._bit())))
+    }
+
+    proc _number(theirs) {
+        if not self.curve {
+            if not bytes.equal(self._old_promise(theirs), self.promise) { return self._fail(4, WHY["4"], "number") }
+            self.state := "encrypts"
+            return self.on.encrypt(secrets.turned(secrets.s1(self._tk(), theirs, self.mine)), 0, bytes_repeat(0, 8))
+        }
+        alloc typed := self.how == "show" or self.how == "type"
+        if not bytes.equal(secrets.f4(self.x, self.pair.x, theirs, typed ? self._bit() : 0), self.promise) { return self._fail(4, WHY["4"], "number") }
+        if typed {
+            self.round += 1
+            if self.round < 20 { return self._digit() }
+        }
+        if self.how == "compare" {
+            return self._person("compare", secrets.g2(self.pair.x, self.x, self.mine, theirs), proc(yes) { return self._prove(theirs) })
+        }
+        return self._prove(theirs)
+    }
+    proc _whole(who) { return to_bytes([who[0]]) + secrets.turned(who[1]) }
+    proc _typed() {
+        alloc r := bytes_repeat(0, 16)
+        if self.secret != none { bytes.write_u32_be(r, 12, self.secret) }
+        return r
+    }
+    proc _prove(theirs) {
+        alloc [a, b] := [self._whole(self.ours), self._whole(self.theirs)]
+        alloc [proof, key] := secrets.f5(self.shared, self.mine, theirs, a, b)
+        self.expects := secrets.f6(proof, theirs, self.mine, self._typed(), secrets.turned(self.response[1:4]), b, a)
+        self.keys.key := secrets.turned(key)
+        self.state := "proof"
+        return self._say(PROOF, secrets.turned(secrets.f6(proof, self.mine, theirs, self._typed(), secrets.turned(self.request[1:4]), a, b)))
+    }
+    proc _proof(b) {
+        if not bytes.equal(b, self.expects) { return self._fail(11, WHY["11"], "number") }
+        self.state := "encrypts"
+        return self.on.encrypt(self.keys.key, 0, bytes_repeat(0, 8))
+    }
+
+    # --- the keys that it gives us ---
+
+    proc encrypted() {
+        if self.state != "encrypts" { return none }
+        self.state := "keys"
+        # With the curve both have the key already.
+        if self.curve { self.wants := self.wants & 2 }
+        return self._enough()
+    }
+    proc _enough() {
+        if self.wants != 0 { return none }
+        if self.keys.key == none { return self._over("it has given no key", "strange") }
+        self.state := "over"
+        return self.on.done(self.keys)
+    }
+    proc _key(what, b) {
+        match what {
+            case KEY { if (self.wants & 1) != 0 { self.keys.key := b } }
+            case WHICH {
+                self.keys.ediv := bytes.read_u16_le(b, 0)
+                self.keys.rand := b[2:]
+                if self.keys.key != none { self.wants := self.wants & 2 }
+            }
+            case IRK { self.keys.irk := b }
+            case ADDRESS {
+                if self.keys.irk != none { self.keys.address := [b[0] & 1, b[1:]] }
+                self.wants := self.wants & 1
+            }
+            case SIGNING { return none }
+            else { return self._fail(8, "it says something at the wrong time", "strange") }
+        }
+        return self._enough()
+    }
+}
+
+# A number below `n` that nobody can guess.
+proc _chance(n) {
+    loop true {
+        alloc v := bytes.read_u32_le(random_bytes(4), 0)
+        if v < 0x100000000 // n * n { return v % n }
+    }
+}
