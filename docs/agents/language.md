@@ -206,9 +206,9 @@ Rules:
   their declaration.) `f := other` gives the name another value, like that
   of any variable: every call of `f` in the file means what the name holds
   then, so `f := memo(f)` works for a proc that calls itself.
-- `:=` and compound assignment (`+=`, etc.) to a name that was never
-  declared raise UndefinedIdentError when they run. For `a[i] += v` and
-  `a.k += v`, the base object and index are evaluated once.
+- A name that nothing declares, read, called or given a value with `:=` or
+  `+=`, is an UndefinedIdentError before the program begins, also in a line
+  that never runs and in a type. For `a[i] += v` and `a.k += v`, the base object and index are evaluated once.
 - Destructuring (`alloc [a, [b, _]] := expr`, `[a, b] := expr`,
   `for [a, b] in pairs`, `for i, [a, b] in pairs`, and inside list/dict
   comprehensions) evaluates the right-hand side once, requires a list or
@@ -247,10 +247,10 @@ Rules:
   SyntaxError at compile time. Through a value (a closure, a module
   member) it is a TypeError at run time, and so is a call to a builtin
   with a wrong number of arguments.
-- A call to a name that is never defined compiles, and raises
-  UndefinedIdentError only when reached. Run `omg --check file.omg`
-  to check for undefined names and static-module missing exports or
-  wrong arities without running the program.
+- `module.name` where the module has no such name is an
+  UndefinedIdentError before the program begins, too. `str.newer ?? older`
+  asks whether it has. A wrong number of arguments for a proc of a module
+  is found by `omg --check file.omg`, or while the program runs.
 
 ## Expressions and precedence
 
