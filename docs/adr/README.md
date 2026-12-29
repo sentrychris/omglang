@@ -108,6 +108,7 @@ replaced it.
 | [106](0106-what-becomes-an-error-before-1-0.md) | What becomes an error before 1.0 (texts as numbers, `int(none)`, `0 ** -1`, leaving a `finally`), and what stays | accepted; built, tested |
 | [107](0107-a-wrong-number-of-values.md) | A call with a wrong number of arguments is an error before the program runs | accepted; built, tested |
 | [108](0108-an-import-runs-where-it-is-reached.md) | A file runs where an import of it is first reached | accepted; built, tested |
+| [109](0109-small-procs-without-a-call.md) | Small procs without a call, in machine code | accepted; built, tested |
 | [111](0111-exact-decimal-numbers.md) | Exact decimal numbers: a class in std/decimal that never rounds by itself | accepted; built, tested |
 | [113](0113-yaml-as-its-standard-says.md) | YAML is read as version 1.2 of its standard says, and never guessed | accepted; built, tested |
 | [114](0114-an-object-says-what-is-written-for-it.md) | An object says itself what is written for it, with `to_data()` | accepted; built, tested |
