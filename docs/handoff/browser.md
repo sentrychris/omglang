@@ -37,12 +37,16 @@ What is missing, in this order:
 **Workers** (2026-12-29, [63](../adr/0063-a-worker-is-a-process.md)). Each has a process of its own; `crew.omg` and `relays.omg` are the browser's side,
 `workers.omg` the page's, `worker.omg` and `scope.omg` the worker's.
 
-- Compared with Chromium: eight pages (`pages/js/workers-*.html`, 582 lines, all the same), 5,947 values made up at random that went to a worker
+- Compared with Chromium: nine pages (`pages/js/workers-*.html`, 593 lines, all the same), 5,947 values made up at random that went to a worker
   and came back (15 differ: halves of characters, which a string here does not have, and the words of errors about a `Proxy`), and the names that there are in a
   worker: 1,054 are the same, 211 of Chromium's are missing here because pages have none of it either (WebGL, WebGPU, USB, IndexedDB, WebSocket, WebAssembly, caches), none is too many.
 - A worker that lies, a page that lies about its workers: `pages/js/lies/workers.html` and `shared.html`, and more nonsense in `nonsense.txt`. A user who types and clicks
   while four workers never end: `workers.script`.
-- 400 MB each way, 100,000 small messages, 200 workers of which each waits for its turn, 100 at once (3.5 s here on a busy machine, about 1 s in Chromium).
+- 400 MB each way, 100,000 small messages, 300 workers of which each waits for its turn, 100 at once (3.5 s here on a busy machine, about 1 s in Chromium). After 3,000 workers
+  that were ended, or forgotten, page and browser had the memory that they had after 500. The limits of memory were tried with smaller figures only.
+- openstreetmap.org shows its map, which it did not do without workers. The tutorial of svelte.dev starts its two workers, one of which loads its compiler; the other one wants WebAssembly, and there it ends.
+- What a script waits for in a worker must be in `dom.wait_ms()`: a worker that is idle by that, and that nobody holds, is ended (`all_said()`). Who lets
+  requests run while the script goes on has to think of it, as for `rest()`.
 - Without a window the browser asks all pages and workers whether they rest, in rounds with a number (`hear_of_some()` in `browser.omg`). An answer from an older round
   does not count. Whoever adds a process that can start other work has to look at that.
 - An `IndexedDB`, or anything else a worker is to have too, needs three things: its messages in `OF_WORKERS` or `ASKED_BY_WORKERS` (`guard.omg`), its names in the lists of `scope.omg`, and

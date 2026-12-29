@@ -15,11 +15,12 @@ values|600 values made up at random arrive in workers and come back as in Chromi
 load|scripts, modules and requests of workers, and what servers hear of them
 rules|what the rules of a page, of its frames and of servers allow in workers
 shared|the pages and workers of an origin have their blob: addresses and BroadcastChannels in common, and nobody else has
+dropped|workers that no script holds any more are heard as long as they have something to say
 many|a hundred workers at once, and eight that never end
 EOF
 assert_eq "... and the same while memory is collected at every chance" \
-    "$(cat tests/browser/want/js-workers-make.txt tests/browser/want/js-workers-talk.txt | tr -d '\r')" \
-    "$(br_workers make --collect-always; br_workers talk --collect-always)"
+    "$(cat tests/browser/want/js-workers-make.txt tests/browser/want/js-workers-talk.txt tests/browser/want/js-workers-dropped.txt | tr -d '\r')" \
+    "$(br_workers make --collect-always; br_workers talk --collect-always; br_workers dropped --collect-always)"
 
 # `br_worker_page SCRIPT`: the address of a page with this script, which can say made(TEXT) for a worker
 br_worker_page() {
@@ -33,6 +34,9 @@ assert_eq "terminate() ends one that would never end, and makes room for others"
     "$(br_page --proxy "127.0.0.1:$BR_PORT" "$(br_worker_page 'let n = 0
 const next = () => { const w = made("postMessage(1); for (;;);"); w.onmessage = () => { w.terminate(); if (++n === 160) console.log(n + " were ended"); else if (n <= 156) next() } }
 for (let i = 0; i < 4; i++) next()')")"
+assert_eq "... and so does one that nobody holds and that has nothing left to do" "300 have answered" \
+    "$(br_page --proxy "127.0.0.1:$BR_PORT" "$(br_worker_page 'let n = 0
+for (let i = 0; i < 300; i++) { const w = made("onmessage = e => postMessage(e.data)"); w.onmessage = () => { if (++n === 300) console.log(n + " have answered") }; w.postMessage(i) }')")"
 assert_eq "much at once arrives, both ways, and nothing of it is lost" "from there 30 in order: true
 to there 30 in order: true
 40000 small ones in order: true" \

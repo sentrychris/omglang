@@ -361,8 +361,9 @@ memory that it had is free.
   `worker-src` where it has rules.
 - **When something goes wrong** in it and nobody catches that, the page hears `error`, with the file and the line.
 
-They end with the page that made them. At most 128 run at once, fewer on a computer with less than 5 GB; up to 1,000 more wait until one
-ends. All workers of a page together may take as much memory as a page may, and the largest is ended when they want more. One takes
+They end with the page that made them, or before that when no script holds them any more and they have nothing left to do: nobody can tell the
+difference but by the memory. At most 128 run at once, fewer on a computer with less than 5 GB; up to 1,000 more wait until one
+ends. One may take as much memory as a page, all workers of a page together 2 GB, and the largest is ended when they want more. One takes
 about 14 MB before it does anything. A page and a worker that send each other a number a thousand times take 0.2 s for that, 100 workers
 that are made at once have all answered after about 3 s on four processors.
 
@@ -384,7 +385,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `family.omg` | 450 | The pages inside of a page: who is in whom, how large, and one picture of them all. |
 | `hands.omg` | 270 | Which of them the mouse and the keys are for. |
 | `wires.omg` | 90 | Where the ends of a `MessageChannel` are that goes from one page to another. |
-| `crew.omg` | 280 | The workers of the pages: starting and ending them, how many there can be. |
+| `crew.omg` | 310 | The workers of the pages: starting and ending them, how many there can be. |
 | `relays.omg` | 70 | What pages and workers of one origin have in common: `blob:` addresses, `BroadcastChannel`. |
 | `page.omg` | 6,370 | The process of a page: loading what belongs to it, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
 | `pages.omg`, `link.omg`, `door.omg` | 530 | Starting and ending these processes; what the two say to each other, and how it goes over. |
@@ -474,7 +475,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `watch.omg` | 330 | `MutationObserver`: who hears of which change. |
 | `walk.omg` | 370 | `TreeWalker` and `NodeIterator`. |
 | `frames.omg` | 630 | What happens once for each picture that is drawn: `requestAnimationFrame()`, `ResizeObserver`, `IntersectionObserver`. |
-| `posts.omg` | 850 | Values that a page sends, and copies of them: `structuredClone()`, `MessageChannel`, `BroadcastChannel`, `postMessage()`; the same as bytes for another page. |
+| `posts.omg` | 930 | Values that a page sends, and copies of them: `structuredClone()`, `MessageChannel`, `BroadcastChannel`, `postMessage()`; the same as bytes for another page. |
 | `worker.omg` | 260 | The process of a worker: its script, what it waits for, when it is over. |
 | `scope.omg` | 190 | What there is in a worker (`DedicatedWorkerGlobalScope`): a list, and nothing beside it. |
 | `workers.omg` | 130 | `Worker` for the script that makes one. |
@@ -1874,8 +1875,8 @@ JavaScript engine. Nothing in it needs the network or a screen.
   sizes, and use `fetch`, `XMLHttpRequest` and cookies against the
   test server. They print what they find with `console.log`, and what
   they must print is what Chromium prints for the same page.
-- **Workers**: eight pages (`pages/js/workers-*.html`) that make workers, talk to them, load scripts and modules in them, end them and
-  ask what is in them, with 582 lines that are the same as in Chromium, and among them 600 values made up at random that go there and back.
+- **Workers**: nine pages (`pages/js/workers-*.html`) that make workers, talk to them, load scripts and modules in them, end them and
+  ask what is in them, with 593 lines that are the same as in Chromium, and among them 600 values made up at random that go there and back.
   A hundred workers at once and eight that never end; a user who types while four of those run; and what a worker says that lies
   (`pages/js/lies/workers.html`). While it was written another 5,900 values were compared; 15 of them differ, nearly all because a string here has no
   halves of characters.

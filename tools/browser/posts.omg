@@ -360,7 +360,10 @@ proc n_port_post(this, args) {
     return U
 }
 
-proc send_far(x, sent, what) { D.tell(["port", x.far, *packed(sent, what)]) }
+proc send_far(x, sent, what) {
+    D.tell(["port", x.far, *packed(sent, what)])
+    count(x.far, "sent")
+}
 
 # The next number for an end that goes to another process.
 proc new_number() {
@@ -370,7 +373,7 @@ proc new_number() {
 
 # `h` is the end here of a line to another process, which that knows by `number`.
 proc begin_line(h, number) {
-    H[h][3] := {other: 0, waiting: [], at: 0, open: true, gone: false, far: number, whole: true}
+    H[h][3] := {other: 0, waiting: [], at: 0, open: true, gone: false, far: number, whole: true, sent: 0, heard: 0, asked: false, spent: false}
     FAR[f"{number}"] := h
 }
 
@@ -506,8 +509,85 @@ proc n_broadcast_close(this, args) {
     return U
 }
 
-# The objects that must live although no script holds them.
-proc gc_roots() { return [CHANNELS, FAR] }
+# The objects that must live although no script holds them. (For workers see below.)
+proc gc_roots() {
+    counted := -1
+    lost := []
+    gone := []
+    return [CHANNELS, [h for _, h in FAR if not has_key(H[h][3], "whole")]]
+}
+
+# --- workers that no script holds ----------------------------------------------------------------
+#
+# `new Worker(...)`, and nobody ends it: it would have its process until the page goes. But a Worker that no script can reach
+# is of use only as long as it has something to say. When the collector finds one, its other end is asked to tell when it has
+# nothing left to do ("unheld"). It answers with how much it has heard and said ("spent"), and that is so for ever when nothing is on its way.
+# One that is spent, and that no script can reach nor what those hear that are not spent, is ended by the next collection.
+#
+# These lines have `sent` and `heard`, how many messages have gone and come; `asked`, whether an answer is due, and `spent`.
+
+alloc counted := -1                  # how many objects had been found when this was last asked
+alloc lost := []                     # the workers to ask, and the numbers of those to end
+alloc gone := []
+
+# The marking has run dry. Gives true when there is more to do.
+proc gc_step() {
+    alloc left := [h for _, h in FAR if has_key(H[h][3], "whole") and not c.gc_marked(h)]
+    if length(left) == 0 { return false }
+    # (once more when the others have found something since: that may lead to one of these)
+    if c.gc_count() != counted {
+        counted := c.gc_count()
+        return true
+    }
+    alloc busy := [h for h in left if not H[h][3].spent]
+    for h in busy {
+        append(lost, h)
+        c.gc_mark(h)
+    }
+    if length(busy) == 0 { gone := [H[h][3].far for h in left] }
+    return length(busy) > 0
+}
+
+proc gc_done() {
+    for h in lost {
+        alloc x := H[h][3]
+        if x.far != 0 and not x.asked {
+            x.asked := true
+            D.tell(["unheld", x.far])
+        }
+    }
+    for number in gone {
+        dict_delete(FAR, f"{number}")
+        D.tell(["dismiss", number])
+    }
+    lost := []
+    gone := []
+}
+
+# Something was said to, or heard from the other end of the line `number`: `what` is "sent" or "heard".
+proc count(number, what) {
+    alloc h := end_at(number)
+    if h != none and has_key(H[h][3], "whole") {
+        H[h][3][what] += 1
+        H[h][3].spent := false
+    }
+}
+
+# The worker at the other end has heard and said so much, and has nothing left to do.
+proc spent(number, heard, sent) {
+    alloc h := end_at(number)
+    if h != none and has_key(H[h][3], "whole") {
+        alloc x := H[h][3]
+        x.asked := false
+        x.spent := x.sent == heard and x.heard == sent
+    }
+}
+
+# Here is such a worker: how much has gone over the line to its maker, or none when something else can still be heard here.
+proc all_said(number) {
+    alloc h := end_at(number)
+    return h != none and length(CHANNELS) == 0 and length(FAR) == 1 ? [H[h][3].heard, H[h][3].sent] : none
+}
 
 # --- to pages in other processes ----------------------------------------------------------------
 #
@@ -822,6 +902,7 @@ proc new_coll(one, cls) {
 proc came(number, bytes, given) {
     if not has_key(FAR, f"{number}") { return none }
     alloc h := FAR[f"{number}"]
+    count(number, "heard")
     alloc got := none
     try {
         got := unpacked(bytes, given)

@@ -30,8 +30,13 @@ a mistake does no harm.
 is known to the process that made it. When another one wants it, the browser asks all of this origin, and passes the bytes on.
 
 **There is an end to all of it**: 16 to 128 processes by the memory of the computer, 1,000 workers that wait for their turn, 100 MB of
-scripts that wait with them, and for all workers of a page together the memory that one page may have. The browser stops listening to
+scripts that wait with them, and 2 GB of memory for all workers of a page together. The browser stops listening to
 a worker as long as its page has 20 MB from it unread.
+
+**A worker that no script can reach, and that has nothing left to do, is ended** ([posts.omg](../../tools/browser/posts.omg), `gc_step()`). Pages make
+workers and forget them, and each would hold a process and one of the 128 places. The collector finds the forgotten ones. Such a worker is asked to
+say when it is idle, and how much it has heard and said. When that agrees with what its maker knows, nothing is on its way, and the next
+collection ends it, unless one that still has something to say leads to it.
 
 ## Why not something else
 
