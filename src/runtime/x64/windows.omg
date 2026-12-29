@@ -2957,13 +2957,17 @@ proc os_fork_land(f) {
 
 # --- requests to stop ------------------------------------------------------------
 #
-# Ctrl-C, Ctrl-Break and the closing of the console arrive on a thread
-# the system starts for the purpose, as a call to a handler. The
-# handler is twenty bytes of machine code written here into a page of
-# its own: it adds one to a counter and says the request was dealt
-# with. Nothing else of the program runs on that thread.
+# Ctrl-C and Ctrl-Break, and that the console is closed, the user logs off
+# or Windows shuts down, arrive on a thread the system starts for the
+# purpose, as a call to a handler. The handler is a little machine code
+# written here into a page of its own: it adds one to a counter and says the
+# request was dealt with. Nothing else of the program runs on that thread.
+# After the last three Windows ends the program as soon as the handler is
+# back, so there it waits: the program has five seconds to end by itself.
 
-alloc os_ctrl := 0             # the counter's address, once asked for
+# The counter's address, once asked for. Behind it: how many of them were no
+# keys, and where Sleep is.
+alloc os_ctrl := 0
 
 proc os_interrupts() {
     if os_ctrl == 0 {
@@ -2974,26 +2978,42 @@ proc os_interrupts() {
         # PAGE_EXECUTE_READWRITE
         __wincall4(__import("kernel32.dll!VirtualProtect"), page, 4096, 64, os_scratch)
         __poke64(page + 64, 0)
+        __poke64(page + 72, 0)
+        __poke64(page + 80, __import("kernel32.dll!Sleep"))
         if OS_ARM64 {
-            __poke32(page, 0x10000209)     # adr x9, <the counter>
-            __poke32(page + 4, 0xC85FFD2A) # again: ldaxr x10, [x9]
-            __poke32(page + 8, 0x9100054A) # add x10, x10, #1
-            __poke32(page + 12, 0xC80BFD2A)    # stlxr w11, x10, [x9]
-            __poke32(page + 16, 0x35FFFFAB)    # cbnz w11, again
-            __poke32(page + 20, 0x52800020)    # mov w0, #1
-            __poke32(page + 24, 0xD65F03C0)    # ret
+            __poke32(page, 0x10000209)         # adr x9, <the counter>
+            __poke32(page + 4, 0x7100041F)     # cmp w0, #1
+            __poke32(page + 8, 0x54000089)     # b.ls again
+            __poke32(page + 12, 0xF940052A)    # ldr x10, [x9, #8]
+            __poke32(page + 16, 0x9100054A)    # add x10, x10, #1
+            __poke32(page + 20, 0xF900052A)    # str x10, [x9, #8]
+            __poke32(page + 24, 0xC85FFD2A)    # again: ldaxr x10, [x9]
+            __poke32(page + 28, 0x9100054A)    # add x10, x10, #1
+            __poke32(page + 32, 0xC80BFD2A)    # stlxr w11, x10, [x9]
+            __poke32(page + 36, 0x35FFFFAB)    # cbnz w11, again
+            __poke32(page + 40, 0x54000068)    # b.hi wait
+            __poke32(page + 44, 0x52800020)    # mov w0, #1
+            __poke32(page + 48, 0xD65F03C0)    # ret
+            __poke32(page + 52, 0xF940092A)    # wait: ldr x10, [x9, #16]
+            __poke32(page + 56, 0x12800000)    # mov w0, #-1
+            __poke32(page + 60, 0xD63F0140)    # blr x10
             os_new_code(page, 64)
         } else {
-            __poke8(page, 72)              # mov rax, <the counter>
-            __poke8(page + 1, 184)
+            __poke16(page, 0xB848)             # mov rax, <the counter>
             __poke64(page + 2, page + 64)
-            __poke8(page + 10, 240)        # lock inc qword [rax]
-            __poke8(page + 11, 72)
-            __poke8(page + 12, 255)
-            __poke8(page + 13, 0)
-            __poke8(page + 14, 184)        # mov eax, 1
-            __poke32(page + 15, 1)
-            __poke8(page + 19, 195)        # ret
+            __poke32(page + 10, 0x7701F983)    # cmp ecx, 1; ja wait
+            __poke8(page + 14, 10)
+            __poke32(page + 15, 0x00FF48F0)    # lock inc qword [rax]
+            __poke8(page + 19, 184)            # mov eax, 1
+            __poke32(page + 20, 1)
+            __poke8(page + 24, 195)            # ret
+            __poke32(page + 25, 0x40FF48F0)    # wait: lock inc qword [rax + 8]
+            __poke8(page + 29, 8)
+            __poke32(page + 30, 0x00FF48F0)    # lock inc qword [rax]
+            __poke32(page + 34, 0x28EC8348)    # sub rsp, 40
+            __poke8(page + 38, 185)            # mov ecx, -1
+            __poke32(page + 39, -1)
+            __poke32(page + 43, 0x1050FF)      # call [rax + 16]
         }
         __wincall2(__import("kernel32.dll!SetConsoleCtrlHandler"), page, 1)
         os_ctrl := page + 64
@@ -3003,9 +3023,10 @@ proc os_interrupts() {
 
 # Windows has no signals that a program could have treated otherwise. But
 # Ctrl-C is counted once interrupted() was called, and it has the name that
-# it has elsewhere.
+# it has elsewhere; so has the end of the console, of the user's work or of Windows.
 alloc os_sig_new := 0
-alloc os_ctrl_told := 0        # what the counter said at the last signals_seen()
+alloc os_ctrl_told := 0        # what the counters said at the last signals_seen()
+alloc os_ends_told := 0
 alloc os_start_ignore := 0
 alloc os_start_front := 0
 alloc os_start_self := 0
@@ -3023,9 +3044,20 @@ proc os_signal_action(sig, how) {
 }
 
 proc os_sig_collect() {
-    if os_ctrl != 0 and __peek64(os_ctrl) != os_ctrl_told {
-        os_ctrl_told := __peek64(os_ctrl)
-        os_sig_new := os_sig_new | 4       # INT
+    if os_ctrl != 0 {
+        # The handler counts an end here first, so a moment later than that
+        # there may seem to be one key less.
+        alloc keys := __peek64(os_ctrl)
+        alloc ends := __peek64(os_ctrl + 8)
+        keys := keys - ends
+        if keys > os_ctrl_told {
+            os_ctrl_told := keys
+            os_sig_new := os_sig_new | 4       # INT
+        }
+        if ends > os_ends_told {
+            os_ends_told := ends
+            os_sig_new := os_sig_new | 32768   # TERM
+        }
     }
     return 0
 }
