@@ -13,3 +13,15 @@ for (const x of list) {
 }
 console.log((25).toPrecision(1), (35).toPrecision(1), (95).toPrecision(1), (0.95).toPrecision(1), (0.00000095).toPrecision(1), (1e21).toPrecision(22));
 console.log((0.000123).toFixed(100), (0.5).toPrecision(100));
+
+// Numbers from text: rounded once, whatever the radix, and with the white space
+// of Unicode around them.
+const texts = ["187072233087722615645249550354466043759173979602944", "0x53e1c3003b5b2a80", "0x20000000000001", "0x20000000000003",
+    "0x200000000000010000000001", "0b1" + "0".repeat(1023), "0b1" + "0".repeat(1024), "0o7777777777777777777777", "0x", "0xg", "0b2", "-0x10",
+    "9007199254740993", "9007199254740993.0000000000000000000000001", "\u00a012\ufeff", "\u20281\u2029", "\u16802\u205f", "\u30003\u202f",
+    "\u20004\u200a", "\u200b5", "6\u200b", "\u180e7", "\u0085 8", "00012", "1e1000", "-1e-1000", "zz", "123_4", " ", ""];
+for (const t of texts) {
+    const all = [Number(t), parseFloat(t), Math.fround(t), t | 0];
+    for (const r of [undefined, 2, 3, 7, 10, 16, 32, 35, 36]) all.push(parseInt(t, r));
+    console.log(all.join(" "));
+}
