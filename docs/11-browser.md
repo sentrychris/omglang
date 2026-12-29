@@ -469,7 +469,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `fetches.omg` | 680 | `fetch()`, `Request`, `Response` and their bodies. |
 | `xhr.omg` | 500 | `XMLHttpRequest`. |
 | `loader.omg` | 360 | Modules: fetching them, and the names a page gives them. |
-| `js/` | 26,800 | The JavaScript engine, twenty-one files. See [JavaScript](#javascript). |
+| `js/` | 28,300 | The JavaScript engine, twenty-six files. See [JavaScript](#javascript). |
 | `util.omg`, `../lib/utf8.omg` | 440 | Helpers for strings and bytes. |
 
 A page goes through them in this order, the first two steps and the last in the browser, all others in the page's process:
