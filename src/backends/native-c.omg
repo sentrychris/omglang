@@ -120,7 +120,119 @@ proc c_escape(s: String): String {
 }
 
 proc c_var(name: String): String {
-    return be.var_name(name)
+    return row_only and has_key(row_vars, name) ? f"omg_row[{row_vars[name]}]" : be.var_name(name)
+}
+
+# === Rows: what a proc owns while it runs ==================================
+#
+# An error goes from where it happens to the `try` with a longjmp, past the C
+# functions in between. So in a program that has a `try`, what a proc owns
+# is also in a row (OMG_ROW in omg_rt.h), from which the runtime gives it back.
+# Procs with a `try` of their own have it only there: their C variables
+# would not outlive the longjmp. The others work with C variables and
+# write a copy to the row: of a variable when it changes, of what an
+# expression works with before something that can go wrong (hold). What is a
+# plain number in C, a program without `try` and procs in which nothing goes
+# wrong need none of this.
+
+alloc rows_on := false      # does this program have a `try`?
+alloc has_row := false      # has the proc that is written now a row?
+alloc row_only := false     # and are its variables nowhere else?
+alloc row_vars := {}        # its parameters and variables: name -> place
+alloc row_most := 0         # the longest row so far
+alloc holds := []           # what matters for OMG_HOLD, in the order of the code (say_held)
+alloc holds_some := false   # is there ever something held?
+alloc in_row := []          # the slots of the stack whose value the row has
+
+proc row_start(names: [String], only: Bool) {
+    has_row := true
+    row_only := only
+    row_vars := {}
+    for k, name in names { row_vars[name] := k }
+}
+
+proc row_none() {
+    has_row := false
+    row_vars := {}
+}
+
+# The start of a proc with a row; the caller fills in the variables.
+proc row_open(): String {
+    alloc names := list_join([f"{k} {c_escape(name)}" for k, name in dict_keys(row_vars)], ", ")
+    return "    Value *const omg_row = OMG_ROW_NEW();" + (names == "" ? "" : "  /* " + names + " */") + "\n"
+}
+
+proc row_ready(temps: Int, how: String): String {
+    row_most := max(row_most, length(row_vars) + temps)
+    return f"    OMG_ROW({length(row_vars)}, {temps}, {how});\n"
+}
+
+# After a variable got another value: the copy of it.
+proc row_copy(name: String): String {
+    return row_only == false and has_key(row_vars, name) ? f" omg_row[{row_vars[name]}] = {be.var_name(name)};" : ""
+}
+
+# Which of the slots below d hold a value, as bits.
+proc held_below(d: Int, st_kind: [Int]): Int {
+    alloc bits := 0
+    for k in 0..d { if st_kind[k] == SK_VAL { bits := bits | (1 << k) } }
+    return bits
+}
+
+# Before something that can go wrong: the row gets the values that it does not
+# have, and there is room in the text for what is held.
+proc hold(out: Dict, d: Int, st_kind: [Int]) {
+    if has_row == false { return none }
+    alloc bits := held_below(d, st_kind)
+    if bits != 0 { holds_some := true }
+    for k in 0..d {
+        if (bits >> k) & 1 != 0 and in_row[k] == false {
+            be.buf_add(out, f"    omg_row[{length(row_vars) + k}] = sv{k};\n")
+            in_row[k] := true
+        }
+    }
+    append(holds, ["need", out.n, bits])
+    be.buf_add(out, "")
+}
+
+# Fill in OMG_HOLD where the row can say something else than what is held.
+# `holds` has ["need", place in the text, bits], ["label", pc], ["jump", pc],
+# ["stop"] where the code does not go on, and ["call"] after which the row can
+# say anything. A path starts with nothing held.
+proc say_held(out: Dict) {
+    alloc at := {}          # label -> what every path to it says, none if they differ
+    alloc changed := true
+    alloc fill := false
+    loop changed or fill == false {
+        fill := changed == false
+        changed := false
+        alloc now := 0
+        alloc here := true  # does any path come here, as far as is known?
+        for event in holds {
+            alloc what := event[0]
+            if what == "need" {
+                if fill and (here == false or now != event[2]) { out.parts[event[1]] := "    OMG_HOLD(" + c_int_lit(event[2]) + ");\n" }
+                now := event[2]
+            } elif what == "call" {
+                now := none
+            } elif what == "stop" {
+                here := false
+            } else {
+                alloc pc := event[1]
+                if here and has_key(at, pc) == false {
+                    at[pc] := now
+                    changed := true
+                } elif here and at[pc] != now and at[pc] != none {
+                    at[pc] := none
+                    changed := true
+                }
+                if what == "label" {
+                    here := has_key(at, pc)
+                    now := here ? at[pc] : 0
+                }
+            }
+        }
+    }
 }
 
 # Where the items of a global list are that never changes its length.
@@ -1264,6 +1376,7 @@ proc emit_drain_locals_classic(ctx: Dict): String {
     if cf == "" { return "" }
     alloc info := ctx["func_info"][cf]
     alloc out := be.buf_new()
+    if has_row { be.buf_add(out, "        OMG_ROW_END();\n") }
     alloc params := info["params"]
     alloc i := 0
     loop i < length(params) {
@@ -1530,7 +1643,7 @@ proc emit_c_for_instr_classic(instr: List, next: List, ctx: Dict, file: Int, lin
         alloc fidx := ctx["func_index"][fname]
         alloc nparams := length(ctx["funcs"][fname][0])
         alloc display := display_name_for(fname)
-        alloc out := "    {\n" + pop_args(nparams)
+        alloc out := "    {\n" + pop_args(nparams) + (has_row ? "        OMG_HOLD(sp);\n" : "")
         if analysis["has_direct"][fname] {
             alloc call_e := c_direct_name(fidx) + "(" + emit_direct_call_args_classic(fname, analysis) + ")"
             alloc boxed := box_ret_expr(analysis["ret_ty"][fname], call_e)
@@ -1575,10 +1688,10 @@ proc emit_c_for_instr_classic(instr: List, next: List, ctx: Dict, file: Int, lin
         be.buf_add(out, "    {\n" + pop_args(nparams))
         if op == "CALL_VALUE" {
             be.buf_add(out, "        Value omg_callee = stack[--sp];\n        Value omg_result;\n")
-            emit_call_callee(out, "        ", nparams, file, line)
+            emit_call_callee(out, "        ", nparams, file, line, CLASSIC_CALL)
         } else {
             be.buf_add(out, "        Value omg_base = stack[--sp];\n        Value omg_result;\n")
-            emit_call_method(out, arg[0], nparams, file, line)
+            emit_call_method(out, arg[0], nparams, file, line, CLASSIC_CALL)
         }
         be.buf_add(out, "        stack[sp++] = omg_result;\n    }\n")
         return be.buf_join(out)
@@ -1587,13 +1700,14 @@ proc emit_c_for_instr_classic(instr: List, next: List, ctx: Dict, file: Int, lin
         return "    omg_expect(stack[sp - 1], " + arg[1] + ", \"" + c_escape(arg[0]) + "\");\n"
     }
     if op == "ASSERT" {
-        return "    { Value v = stack[--sp]; int t = omg_truthy(v); omg_dec(v); if (!t) omg_panic(\"AssertionError\", \"assertion failed\"); }\n"
+        return (has_row ? "    OMG_HOLD(sp - 1);\n" : "") + "    { Value v = stack[--sp]; int t = omg_truthy(v); omg_dec(v); if (!t) omg_panic(\"AssertionError\", \"assertion failed\"); }\n"
     }
     if op == "SETUP_EXCEPT" {
         alloc out := "    {\n"
         out := out + "        OmgBlock *omg_b = (OmgBlock *)malloc(sizeof(OmgBlock));\n"
         out := out + "        if (!omg_b) { fprintf(stderr, \"out of memory\\n\"); exit(1); }\n"
         out := out + "        omg_b->saved_sp = sp;\n"
+        out := out + "        omg_b->row = omg_row;\n"
         out := out + "        omg_b->saved_frame_top = omg_frame_top;\n"
         out := out + "        omg_block_push(omg_b);\n"
         out := out + "        if (setjmp(omg_b->jb) != 0) {\n"
@@ -1633,11 +1747,22 @@ proc c_key(name: String): String {
     return c_key_hashes[name]
 }
 
+# Where a call by value has what it works with, for a proc with a row: the
+# callee (or the object of a method), the first argument, and what OMG_HOLD
+# gets while the call runs, with the callee and without it. The arguments,
+# and the object with them, belong to the proc that is called.
+alloc CLASSIC_CALL := ["stack[sp]", "stack[sp + 1]", "sp + 1", "sp"]
+
 # C that calls the owned value `omg_callee` with omg_a0, omg_a1, ... and
 # leaves the result in `omg_result`.
-proc emit_call_callee(out: String | Dict, pad: String, np: Int, file: Int, line: Int): Bool {
+proc emit_call_callee(out: Dict, pad: String, np: Int, file: Int, line: Int, places: [String]) {
     for text in [
-        "if (__builtin_expect(omg_callee.tag == OMG_DICT, 0)) omg_callee = omg_unwrap_callable(omg_callee);",
+        "if (__builtin_expect(omg_callee.tag == OMG_DICT, 0)) {",
+        "    Value omg_called = omg_unwrap_callable(omg_callee);",
+        "    omg_dec(omg_callee);",
+        "    omg_callee = omg_called;",
+        *(has_row ? ["    " + places[0] + " = omg_called;"] : []),
+        "}",
         "OmgFn omg_fn = NULL;",
         "Value *omg_cap = NULL;",
         "int omg_capn = 0;",
@@ -1650,6 +1775,7 @@ proc emit_call_callee(out: String | Dict, pad: String, np: Int, file: Int, line:
         "} else {",
         "    omg_panicf(\"TypeError\", \"%s is not a proc and cannot be called\", omg_a_kind(omg_callee));",
         "}",
+        *(has_row ? ["OMG_HOLD(" + places[2] + ");", "omg_args = &" + places[1] + ";"] : []),
         "omg_frame_push(omg_call_name, " + file + ", " + line + ");",
         "omg_result = omg_fn(omg_cap, omg_capn, " + np + ", " + args_list(np) + ");",
         "omg_frame_pop();",
@@ -1657,24 +1783,24 @@ proc emit_call_callee(out: String | Dict, pad: String, np: Int, file: Int, line:
     ] {
         be.buf_add(out, pad + text + "\n")
     }
-    return false
 }
 
 # C that calls `omg_base.name(omg_a0, ...)`. A method takes omg_base, and
 # the reference to it, as its first argument.
-proc emit_call_method(out: String | Dict, name: String, np: Int, file: Int, line: Int): Bool {
+proc emit_call_method(out: Dict, name: String, np: Int, file: Int, line: Int, places: [String]) {
     alloc key := c_key(name)
     be.buf_add(out, "        OmgClosure *omg_m = omg_find_method(omg_base, " + key + ");\n")
     be.buf_add(out, "        if (__builtin_expect(omg_m != NULL, 1)) {\n")
+    if has_row { be.buf_add(out, "            OMG_HOLD(" + places[3] + ");\n            omg_args = &" + places[0] + ";\n") }
     be.buf_add(out, "            omg_frame_push(omg_m->name, " + file + ", " + line + ");\n")
     be.buf_add(out, "            omg_result = omg_m->fn(omg_m->captured, omg_m->cap_count, " + (np + 1) + ", omg_base, " + args_list_up_to(np, c_width - 1) + ");\n")
     be.buf_add(out, "            omg_frame_pop();\n")
     be.buf_add(out, "        } else {\n")
     be.buf_add(out, "            Value omg_callee = omg_attr_nh(omg_base, " + key + ");\n")
     be.buf_add(out, "            omg_dec(omg_base);\n")
-    emit_call_callee(out, "            ", np, file, line)
+    if has_row { be.buf_add(out, "            " + places[0] + " = omg_callee;\n") }
+    emit_call_callee(out, "            ", np, file, line, places)
     be.buf_add(out, "        }\n")
-    return false
 }
 
 # How a proc begins that is called by its value: with another number of
@@ -1687,6 +1813,7 @@ proc c_arity_check(name: String, np: Int, funcs: {List}, func_index: {Int}): Str
         least := version[0]
         out := out + "        if (argc == " + least + ") return " + c_fn_name(func_index[version[1]]) + "(captured, cap_count, argc, " + args_list(c_width) + ");\n"
     }
+    if rows_on { out := out + "        omg_drop_args(argc);\n" }
     return "    if (argc != " + np + ") {\n" + out + "        omg_arity_error(\"" + c_escape(display_name_for(name)) + "\", " + (least - hidden) + ", " + (np - hidden) + ", argc - " + hidden + ");\n    }\n"
 }
 
@@ -1713,7 +1840,7 @@ proc emit_make_func(fname: String, ctx: Dict): String {
         wrap_r := ", " + optional + ")" + wrap_r
     }
     if nc == 0 {
-        return "    omg_assign(&" + c_var(target) + ", " + wrap_l + "omg_closure(" + c_fn_name(fidx) + ", " + name_lit + ", " + fn_np + ", NULL, 0)" + wrap_r + ");\n"
+        return "    omg_assign(&" + c_var(target) + ", " + wrap_l + "omg_closure(" + c_fn_name(fidx) + ", " + name_lit + ", " + fn_np + ", NULL, 0)" + wrap_r + ");" + row_copy(target) + "\n"
     }
     alloc out := be.buf_new()
     be.buf_add(out, "    {\n        Value *cap = (Value *)malloc(" + nc + " * sizeof(Value));\n")
@@ -1722,8 +1849,24 @@ proc emit_make_func(fname: String, ctx: Dict): String {
         be.buf_add(out, "        cap[" + i + "] = " + c_var(inner_captured[i]) + "; omg_inc(cap[" + i + "]);\n")
         i := i + 1
     }
-    be.buf_add(out, "        omg_assign(&" + c_var(target) + ", " + wrap_l + "omg_closure(" + c_fn_name(fidx) + ", " + name_lit + ", " + fn_np + ", cap, " + nc + ")" + wrap_r + ");\n    }\n")
+    be.buf_add(out, "        omg_assign(&" + c_var(target) + ", " + wrap_l + "omg_closure(" + c_fn_name(fidx) + ", " + name_lit + ", " + fn_np + ", cap, " + nc + ")" + wrap_r + ");" + row_copy(target) + "\n    }\n")
     return be.buf_join(out)
+}
+
+# Can an instruction raise an error while the stack holds all it did before?
+# ASSERT, CALL and the calls of values say themselves what they hold.
+alloc CLASSIC_FAILS := freeze({op: true for op in [
+    "EMIT", "ADD", "SUB", "MUL", "DIV", "FLOOR_DIV", "MOD", "NEG", "LT", "LE", "GT", "GE", "BAND", "BOR", "BXOR", "SHL", "SHR", "NOT",
+    "JOIN", "SPLIT", "INDEX", "SLICE", "STORE_INDEX", "ATTR", "STORE_ATTR", "BUILTIN", "CALL_VALUE", "CALL_METHOD", "EXPECT", "RAISE"
+]})
+
+proc classic_can_fail(instr: List, ctx: Dict): Bool {
+    alloc op := instr[0]
+    if op == "CALL" or op == "TCALL" { return has_key(ctx["funcs"], instr[1]) == false }
+    if op != "LOAD" and op != "STORE" { return has_key(CLASSIC_FAILS, op) }
+    if be.name_is_boxed(instr[1], ctx) { return true }
+    if be.name_is_param(instr[1], ctx) { return false }
+    return var_is_global_in_ctx(instr[1], ctx) == false or has_key(ctx["analysis"]["glob_always_init"], instr[1]) == false
 }
 
 proc emit_body_classic(code: [List], body_start: Int, body_end: Int, ctx: Dict): String {
@@ -1754,6 +1897,7 @@ proc emit_body_classic(code: [List], body_start: Int, body_end: Int, ctx: Dict):
                 last_line := line
             }
         }
+        if has_row and classic_can_fail(code[i], ctx) { be.buf_add(out, "    OMG_HOLD(sp);\n") }
         be.buf_add(out, emit_c_for_instr_classic(code[i], i + 1 < body_end ? code[i + 1] : ["", none], ctx, file, line))
         if code[i][0] == "HALT" { break }
         if be.clobbers_position(code[i]) {
@@ -1779,6 +1923,7 @@ proc emit_drain_locals_fast(ctx: Dict): String {
     alloc linit := analysis["local_always_init"][cf]
     alloc boxed := info["boxed_set"]
     alloc out := be.buf_new()
+    if has_row { be.buf_add(out, "        OMG_ROW_END();\n") }
 
     alloc params := info["params"]
     alloc i := 0
@@ -1825,6 +1970,7 @@ proc mat_to_val(out: Dict, k: Int, st_kind: [Int], st_src: [String], st_imm: [Bo
     alloc sk := st_kind[k]
     if sk == SK_VAL { return false }
     used_sv[k] := true
+    in_row[k] := false
     if sk == SK_INT {
         be.buf_add(out, "    sv" + k + " = omg_int(iv" + k + ");\n")
     } elif sk == SK_BOOL {
@@ -1955,8 +2101,9 @@ proc f64_expr_of_slot(k: Int, st_kind: [Int]): String {
 alloc LEAVES_AT := freeze({LOAD: 0, ATTR: 1, NEG: 1, INDEX: 2, ADD: 2, SUB: 2, MUL: 2, FLOOR_DIV: 2, MOD: 2})
 
 # Emit the body of a depth-valid, try-free, low-depth function (or omg_main)
-# using depth-indexed scalar temporaries. Returns [decls_str, body_str].
-proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
+# using depth-indexed scalar temporaries. Returns the text of the declarations,
+# that of the body, and how many temporaries the row needs.
+proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): List {
     alloc analysis := ctx["analysis"]
     alloc cf := ctx["current_func"]
     alloc in_fn := ctx["in_function"]
@@ -2026,6 +2173,10 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
     alloc used_ls := list_repeat(false, nslots)
 
     alloc out := be.buf_new()
+    holds := []
+    holds_some := false
+    in_row := list_repeat(false, nslots)
+    alloc before := 0
     alloc last_file := -1
     alloc last_line := -1
     if in_fn and is_uniform and my_can_panic {
@@ -2043,11 +2194,17 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
             continue
         }
 
+        # What the last instruction left on top is new.
+        for k in max(d - 1, 0)..max(before, d) { in_row[k] := false }
+        before := d
+
         if has_key(targets, pc) {
             if prev_falls and d > 0 {
                 coerce_to_join(out, pc, d, join_ty, st_kind, st_src, st_imm, st_has_const, used_sv, used_iv, used_bv, used_fv)
             }
             be.buf_add(out, label_for(pc) + ":;\n")
+            append(holds, ["label", pc])
+            for k in 0..d { in_row[k] := false }
             if is_uniform == false {
                 last_file := -1
             }
@@ -2131,6 +2288,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
             # An emit to a full disk is an error, which says where it is.
             if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
             if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
+            hold(out, d, st_kind)
             if sk == SK_INT {
                 be.buf_add(out, "    printf(\"%lld\\n\", (long long)iv" + (d - 1) + "); OMG_EMIT_DONE();\n")
             } elif sk == SK_BOOL {
@@ -2156,6 +2314,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
                 used_sv[d] := true
+                hold(out, d, st_kind)
                 be.buf_add(out, "    sv" + d + " = omg_cell_load(" + cv + ", \"" + c_escape(be.display_name(nm)) + "\");\n")
                 st_kind[d] := SK_VAL
             } else {
@@ -2222,6 +2381,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                     if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                     if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
                     used_sv[d] := true
+                    hold(out, d, st_kind)
                     be.buf_add(out, "    sv" + d + " = " + cv + "; if (__builtin_expect(sv" + d + ".tag == OMG_UNSET, 0)) omg_undefined(\"" + c_escape(be.display_name(nm)) + "\"); omg_inc(sv" + d + ");\n")
                     st_kind[d] := SK_VAL
                 }
@@ -2236,9 +2396,10 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 if op == "STORE" {
                     if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                     if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
+                    hold(out, d, st_kind)
                     be.buf_add(out, "    omg_cell_store(" + cv + ", \"" + c_escape(be.display_name(nm)) + "\", sv" + (d - 1) + ");\n")
                 } else {
-                    be.buf_add(out, "    omg_assign(&" + cv + ", omg_cell_new(sv" + (d - 1) + "));\n")
+                    be.buf_add(out, "    omg_assign(&" + cv + ", omg_cell_new(sv" + (d - 1) + "));" + row_copy(nm) + "\n")
                 }
             } else {
                 alloc vty := TY_ANY
@@ -2270,9 +2431,10 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                     } elif op == "STORE" and always_set == false {
                         if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                         if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
-                        be.buf_add(out, "    if (__builtin_expect(" + cv + ".tag == OMG_UNSET, 0)) omg_undefined(\"" + c_escape(be.display_name(nm)) + "\"); omg_assign(&" + cv + ", sv" + (d - 1) + ");\n")
+                        hold(out, d, st_kind)
+                        be.buf_add(out, "    if (__builtin_expect(" + cv + ".tag == OMG_UNSET, 0)) omg_undefined(\"" + c_escape(be.display_name(nm)) + "\"); omg_assign(&" + cv + ", sv" + (d - 1) + ");" + row_copy(nm) + "\n")
                     } else {
-                        be.buf_add(out, "    omg_assign(&" + cv + ", sv" + (d - 1) + ");" + move_items(nm, ctx) + "\n")
+                        be.buf_add(out, "    omg_assign(&" + cv + ", sv" + (d - 1) + ");" + move_items(nm, ctx) + row_copy(nm) + "\n")
                     }
                 }
             }
@@ -2284,6 +2446,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
             if k0 == SK_INT and k1 == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 used_iv[s0] := true
+                hold(out, d, st_kind)
                 be.buf_add(out, "    iv" + s0 + " = omg_add_i64(iv" + s0 + ", iv" + s1 + ", " + line + ");\n")
                 st_kind[s0] := SK_INT
             } elif k0 == SK_FLOAT and k1 == SK_FLOAT {
@@ -2304,6 +2467,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 # The variable that the sum goes to next: when it holds
                 # the left side, the right side is added there.
                 alloc slot := ""
+                alloc nm_next := ""
                 if pc + 1 < hi and (code[pc + 1][0] == "STORE" or code[pc + 1][0] == "STORE_LOCAL") {
                     alloc nm := code[pc + 1][1]
                     alloc plain := true
@@ -2318,13 +2482,15 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                     }
                     if plain {
                         slot := c_var(nm)
+                        nm_next := nm
                         # What waits below may not see it change.
                         mat_borrows_of_var(out, s0, slot, st_kind, st_src, st_imm, st_has_const, used_sv)
                     }
                 }
                 mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
                 mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
-                alloc sum := slot == "" ? "omg_add(_a, _b)" : "omg_add_onto(_a, _b, &" + slot + ")"
+                alloc sum := slot == "" ? "omg_add(_a, _b)" : "omg_add_onto(_a, _b, &" + (has_key(row_vars, nm_next) ? f"omg_row[{row_vars[nm_next]}]" : slot) + ")"
+                hold(out, d, st_kind)
                 be.buf_add(out, "    { Value _a = sv" + s0 + ", _b = sv" + s1 + "; sv" + s0 + " = " + sum + "; omg_dec(_a); omg_dec(_b); }\n")
             }
             st_src[s0] := ""
@@ -2342,6 +2508,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 alloc i64_fn := "omg_sub_i64"
                 if op == "MUL" { i64_fn := "omg_mul_i64" }
                 used_iv[s0] := true
+                hold(out, d, st_kind)
                 be.buf_add(out, "    iv" + s0 + " = " + i64_fn + "(iv" + s0 + ", iv" + s1 + ", " + line + ");\n")
                 st_kind[s0] := SK_INT
             } elif k0 == SK_FLOAT and k1 == SK_FLOAT {
@@ -2361,6 +2528,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
                 mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
                 used_fv[s0] := true
+                hold(out, d, st_kind)
                 be.buf_add(out, "    { double _b = omg_as_double(sv" + s1 + "); omg_dec(sv" + s1 + "); fv" + s0 + " = fv" + s0 + " " + cop + " _b; }\n")
                 st_kind[s0] := SK_FLOAT
             } elif k1 == SK_FLOAT {
@@ -2368,6 +2536,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
                 mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
                 used_fv[s0] := true
+                hold(out, d, st_kind)
                 be.buf_add(out, "    { double _a = omg_as_double(sv" + s0 + "); omg_dec(sv" + s0 + "); fv" + s0 + " = _a " + cop + " fv" + s1 + "; }\n")
                 st_kind[s0] := SK_FLOAT
             } else {
@@ -2377,6 +2546,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
                 alloc vfn := "omg_sub"
                 if op == "MUL" { vfn := "omg_mul" }
+                hold(out, d, st_kind)
                 be.buf_add(out, "    { Value _a = sv" + s0 + ", _b = sv" + s1 + "; sv" + s0 + " = " + vfn + "(_a, _b); omg_dec(_a); omg_dec(_b); }\n")
             }
             st_src[s0] := ""
@@ -2392,6 +2562,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 alloc i64_fn := "omg_fdiv_i64"
                 if op == "MOD" { i64_fn := "omg_mod_i64" }
                 used_iv[s0] := true
+                hold(out, d, st_kind)
                 be.buf_add(out, "    iv" + s0 + " = " + i64_fn + "(iv" + s0 + ", iv" + s1 + ", " + line + ");\n")
                 st_kind[s0] := SK_INT
             } elif (k0 == SK_FLOAT or k0 == SK_INT) and (k1 == SK_FLOAT or k1 == SK_INT) {
@@ -2403,6 +2574,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 alloc e1 := "fv" + s1
                 if k1 == SK_INT { e1 := "(double)iv" + s1 }
                 used_fv[s0] := true
+                hold(out, d, st_kind)
                 be.buf_add(out, "    fv" + s0 + " = " + f64_fn + "(" + e0 + ", " + e1 + ", " + line + ");\n")
                 st_kind[s0] := SK_FLOAT
             } elif k0 == SK_FLOAT or k1 == SK_FLOAT {
@@ -2413,6 +2585,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 alloc vfn := "omg_floor_div"
                 if op == "MOD" { vfn := "omg_mod" }
                 used_fv[s0] := true
+                hold(out, d, st_kind)
                 be.buf_add(out, "    { Value _a = sv" + s0 + ", _b = sv" + s1 + "; Value _r = " + vfn + "(_a, _b); omg_dec(_a); omg_dec(_b); fv" + s0 + " = _r.v.f; }\n")
                 st_kind[s0] := SK_FLOAT
             } else {
@@ -2422,6 +2595,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
                 alloc vfn := "omg_floor_div"
                 if op == "MOD" { vfn := "omg_mod" }
+                hold(out, d, st_kind)
                 be.buf_add(out, "    { Value _a = sv" + s0 + ", _b = sv" + s1 + "; sv" + s0 + " = " + vfn + "(_a, _b); omg_dec(_a); omg_dec(_b); }\n")
             }
             st_src[s0] := ""
@@ -2439,12 +2613,14 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 if k0 == SK_INT { e0 := "(double)iv" + s0 }
                 alloc e1 := "fv" + s1
                 if k1 == SK_INT { e1 := "(double)iv" + s1 }
+                hold(out, d, st_kind)
                 be.buf_add(out, "    fv" + s0 + " = omg_div_f64(" + e0 + ", " + e1 + ", " + line + ");\n")
             } else {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
                 mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
                 mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
+                hold(out, d, st_kind)
                 be.buf_add(out, "    { Value _a = sv" + s0 + ", _b = sv" + s1 + "; Value _r = omg_div(_a, _b); omg_dec(_a); omg_dec(_b); fv" + s0 + " = _r.v.f; }\n")
             }
             st_kind[s0] := SK_FLOAT
@@ -2456,6 +2632,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
             if st_kind[s0] == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 used_iv[s0] := true
+                hold(out, d, st_kind)
                 be.buf_add(out, "    iv" + s0 + " = omg_neg_i64(iv" + s0 + ", " + line + ");\n")
                 st_has_const[s0] := false
             } elif st_kind[s0] == SK_FLOAT {
@@ -2466,6 +2643,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
                 mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
+                hold(out, d, st_kind)
                 be.buf_add(out, "    { Value _a = sv" + s0 + "; sv" + s0 + " = omg_neg(_a); omg_dec(_a); }\n")
             }
         } elif op == "BAND" or op == "BOR" or op == "BXOR" {
@@ -2485,6 +2663,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 alloc vfn := "omg_band"
                 if op == "BOR"  { vfn := "omg_bor" }
                 elif op == "BXOR" { vfn := "omg_bxor" }
+                hold(out, d, st_kind)
                 be.buf_add(out, "    { Value _a = sv" + s0 + ", _b = sv" + s1 + "; Value _r = " + vfn + "(_a, _b); omg_dec(_a); omg_dec(_b); iv" + s0 + " = _r.v.i; }\n")
             }
             st_kind[s0] := SK_INT
@@ -2500,6 +2679,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
                 mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
+                hold(out, d, st_kind)
                 be.buf_add(out, "    { Value _a = sv" + s0 + "; Value _r = omg_bnot(_a); omg_dec(_a); iv" + s0 + " = _r.v.i; }\n")
             }
             st_kind[s0] := SK_INT
@@ -2519,6 +2699,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                     }
                 } else {
                     if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                    hold(out, d, st_kind)
                     if op == "SHL" {
                         be.buf_add(out, "    iv" + s0 + " = omg_shl_i64(iv" + s0 + ", iv" + s1 + ", " + line + ");\n")
                     } else {
@@ -2532,6 +2713,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
                 alloc vfn := "omg_shl"
                 if op == "SHR" { vfn := "omg_shr" }
+                hold(out, d, st_kind)
                 be.buf_add(out, "    { Value _a = sv" + s0 + ", _b = sv" + s1 + "; Value _r = " + vfn + "(_a, _b); omg_dec(_a); omg_dec(_b); iv" + s0 + " = _r.v.i; }\n")
             }
             st_kind[s0] := SK_INT
@@ -2601,6 +2783,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 if op == "LE" { vfn := "omg_le" }
                 elif op == "GT" { vfn := "omg_gt" }
                 elif op == "GE" { vfn := "omg_ge" }
+                hold(out, d, st_kind)
                 be.buf_add(out, "    { Value _a = sv" + s0 + ", _b = sv" + s1 + "; Value _r = " + vfn + "(_a, _b); omg_dec(_a); omg_dec(_b); bv" + s0 + " = _r.v.b; }\n")
             }
             st_kind[s0] := SK_BOOL
@@ -2637,6 +2820,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
             if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
             used_iv[s0] := true
             alloc at := i64_expr_of_slot(d - 1, st_kind)
+            hold(out, d, st_kind)
             if st_kind[s0] == SK_BYTES_BORROW {
                 be.buf_add(out, "    iv" + s0 + " = " + join_call(list_at("by", s0, st_src, st_len), at, arg, line) + ";\n")
             } else {
@@ -2651,6 +2835,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
             if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
             alloc at := i64_expr_of_slot(d - 2, st_kind)
             alloc v := i64_expr_of_slot(d - 1, st_kind)
+            hold(out, d, st_kind)
             if st_kind[s0] == SK_BYTES_BORROW {
                 alloc list := list_at("by", s0, st_src, st_len)
                 be.buf_add(out, "    " + split_call(st_len[s0] >= 0 ? st_src[s0] + ".v.y" : "by" + s0, list, at, v, arg, src_lines) + "\n")
@@ -2690,27 +2875,32 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
             if bsk == SK_BYTES_BORROW and isk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 used_iv[s0] := true
+                hold(out, d, st_kind)
                 be.buf_add(out, "    iv" + s0 + " = omg_bget_i64(" + list_at("by", s0, st_src, st_len) + ", iv" + s1 + ", " + line + ");\n")
                 st_kind[s0] := SK_INT
             } elif bsk == SK_INTLIST_BORROW and isk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 used_iv[s0] := true
+                hold(out, d, st_kind)
                 be.buf_add(out, "    iv" + s0 + " = omg_lget_i64(" + list_at("ls", s0, st_src, st_len) + ", iv" + s1 + ", " + line + ");\n")
                 st_kind[s0] := SK_INT
             } elif bsk == SK_FLOATLIST_BORROW and isk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 used_fv[s0] := true
+                hold(out, d, st_kind)
                 be.buf_add(out, "    fv" + s0 + " = omg_lget_f64(" + list_at("ls", s0, st_src, st_len) + ", iv" + s1 + ", " + line + ");\n")
                 st_kind[s0] := SK_FLOAT
             } elif bsk == SK_LIST_BORROW and isk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 used_sv[s0] := true
+                hold(out, d, st_kind)
                 be.buf_add(out, "    sv" + s0 + " = omg_lget_val(" + list_at("ls", s0, st_src, st_len) + ", iv" + s1 + ", " + line + ");\n")
                 st_kind[s0] := SK_VAL
             } elif bsk == SK_VAL and isk == SK_INT and has_key(ITEM_GETTERS, ty_of(kinds.worked_on(pc), kinds.items_there(pc))) {
                 # A list that is no variable of its own: it goes when its item is there.
                 alloc get := ITEM_GETTERS[ty_of(kinds.worked_on(pc), kinds.items_there(pc))]
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                hold(out, d, st_kind)
                 be.buf_add(out, "    { Value _b = sv" + s0 + "; " + get[0] + s0 + " = " + get[1] + "(_b.v." + get[2] + ", _b.v." + get[2] + (get[2] == "y" ? "->data" : "->items") + ", _b.v." + get[2] + "->len, iv" + s1 + ", " + line + "); omg_dec(_b); }\n")
                 st_kind[s0] := get[3]
                 if get[3] == SK_INT { used_iv[s0] := true }
@@ -2724,13 +2914,16 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
                 if was_int_seq {
                     used_iv[s0] := true
+                    hold(out, d, st_kind)
                     be.buf_add(out, "    { Value _b = sv" + s0 + ", _i = sv" + s1 + "; Value _r = omg_index(_b, _i); omg_dec(_i); omg_dec(_b); iv" + s0 + " = _r.v.i; }\n")
                     st_kind[s0] := SK_INT
                 } elif was_flt_seq {
                     used_fv[s0] := true
+                    hold(out, d, st_kind)
                     be.buf_add(out, "    { Value _b = sv" + s0 + ", _i = sv" + s1 + "; Value _r = omg_index(_b, _i); omg_dec(_i); omg_dec(_b); fv" + s0 + " = _r.v.f; }\n")
                     st_kind[s0] := SK_FLOAT
                 } else {
+                    hold(out, d, st_kind)
                     be.buf_add(out, "    { Value _b = sv" + s0 + ", _i = sv" + s1 + "; sv" + s0 + " = omg_index(_b, _i); omg_dec(_i); omg_dec(_b); }\n")
                     st_kind[s0] := SK_VAL
                 }
@@ -2747,26 +2940,33 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
             alloc vsk := st_kind[s2]
             if bsk == SK_BYTES_BORROW and isk == SK_INT and vsk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                hold(out, d, st_kind)
                 be.buf_add(out, "    omg_bset_i64(" + list_at("by", s0, st_src, st_len) + ", iv" + s1 + ", iv" + s2 + ", " + line + ");\n")
             } elif bsk == SK_BYTES_BORROW and isk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 mat_to_val(out, s2, st_kind, st_src, st_imm, st_has_const, used_sv)
+                hold(out, d, st_kind)
                 be.buf_add(out, "    omg_bset_val(" + list_at("by", s0, st_src, st_len) + ", iv" + s1 + ", sv" + s2 + ", " + line + ");\n")
             } elif bsk == SK_INTLIST_BORROW and isk == SK_INT and vsk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                hold(out, d, st_kind)
                 be.buf_add(out, "    omg_lset_i64_fast(" + list_at("ls", s0, st_src, st_len) + ", iv" + s1 + ", iv" + s2 + ", " + line + ");\n")
             } elif bsk == SK_FLOATLIST_BORROW and isk == SK_INT and vsk == SK_FLOAT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                hold(out, d, st_kind)
                 be.buf_add(out, "    omg_lset_f64_fast(" + list_at("ls", s0, st_src, st_len) + ", iv" + s1 + ", fv" + s2 + ", " + line + ");\n")
             } elif bsk == SK_LIST_BORROW and isk == SK_INT and vsk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                hold(out, d, st_kind)
                 be.buf_add(out, "    omg_lset_int_safe(" + list_at("ls", s0, st_src, st_len) + ", iv" + s1 + ", iv" + s2 + ", " + line + ");\n")
             } elif bsk == SK_LIST_BORROW and isk == SK_INT and vsk == SK_FLOAT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                hold(out, d, st_kind)
                 be.buf_add(out, "    omg_lset_f64_safe(" + list_at("ls", s0, st_src, st_len) + ", iv" + s1 + ", fv" + s2 + ", " + line + ");\n")
             } elif (bsk == SK_LIST_BORROW or bsk == SK_INTLIST_BORROW or bsk == SK_FLOATLIST_BORROW) and isk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 mat_to_val(out, s2, st_kind, st_src, st_imm, st_has_const, used_sv)
+                hold(out, d, st_kind)
                 be.buf_add(out, "    omg_lset_val(" + list_at("ls", s0, st_src, st_len) + ", iv" + s1 + ", sv" + s2 + ", " + line + ");\n")
             } else {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
@@ -2774,6 +2974,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
                 mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
                 mat_to_val(out, s2, st_kind, st_src, st_imm, st_has_const, used_sv)
+                hold(out, d, st_kind)
                 be.buf_add(out, "    omg_store_index(sv" + s0 + ", sv" + s1 + ", sv" + s2 + "); omg_dec(sv" + s1 + "); omg_dec(sv" + s0 + ");\n")
             }
         } elif op == "SLICE" {
@@ -2785,6 +2986,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
             mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
             mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
             mat_to_val(out, s2, st_kind, st_src, st_imm, st_has_const, used_sv)
+            hold(out, d, st_kind)
             be.buf_add(out, "    { Value _b = sv" + s0 + ", _s = sv" + s1 + ", _e = sv" + s2 + "; sv" + s0 + " = omg_slice(_b, _s, _e); omg_dec(_e); omg_dec(_s); omg_dec(_b); }\n")
             st_kind[s0] := SK_VAL
             st_src[s0] := ""
@@ -2795,6 +2997,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
             if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
             if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
             mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
+            hold(out, d, st_kind)
             be.buf_add(out, "    { Value _b = sv" + s0 + "; sv" + s0 + " = omg_attr_nh(_b, " + c_key(arg) + "); omg_dec(_b); }\n")
             st_kind[s0] := SK_VAL
             st_src[s0] := ""
@@ -2807,6 +3010,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
             if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
             mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
             mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
+            hold(out, d, st_kind)
             be.buf_add(out, "    omg_store_attr_nh(sv" + s0 + ", " + c_key(arg) + ", sv" + s1 + "); omg_dec(sv" + s0 + ");\n")
         } elif op == "BUILD_LIST" {
             alloc n := arg
@@ -2882,6 +3086,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
             } elif bname == "abs" and bargc == 1 and orig_sk0 == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 used_iv[base] := true
+                hold(out, d, st_kind)
                 be.buf_add(out, "    iv" + base + " = omg_abs_i64(iv" + base + ", " + line + ");\n")
                 st_kind[base] := SK_INT
             } elif bname == "abs" and bargc == 1 and orig_sk0 == SK_FLOAT {
@@ -2902,8 +3107,10 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 alloc ffn := "omg_sqrt_f64"
                 if bname == "log" { ffn := "omg_log_f64" }
                 if orig_sk0 == SK_FLOAT {
+                    hold(out, d, st_kind)
                     be.buf_add(out, "    fv" + base + " = " + ffn + "(fv" + base + ", " + line + ");\n")
                 } else {
+                    hold(out, d, st_kind)
                     be.buf_add(out, "    fv" + base + " = " + ffn + "((double)iv" + base + ", " + line + ");\n")
                 }
                 st_kind[base] := SK_FLOAT
@@ -2923,6 +3130,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 used_iv[base] := true
                 if orig_sk0 == SK_FLOAT {
                     if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                    hold(out, d, st_kind)
                     be.buf_add(out, "    iv" + base + " = omg_f64_to_i64(fv" + base + ", " + line + ");\n")
                 } elif orig_sk0 == SK_BOOL {
                     be.buf_add(out, "    iv" + base + " = (int64_t)bv" + base + ";\n")
@@ -2935,6 +3143,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                     alloc rfn := "omg_floor_f64"
                     if bname == "ceil" { rfn := "omg_ceil_f64" }
                     elif bname == "round" { rfn := "omg_round_f64" }
+                    hold(out, d, st_kind)
                     be.buf_add(out, "    iv" + base + " = " + rfn + "(fv" + base + ", " + line + ");\n")
                 }
                 st_kind[base] := SK_INT
@@ -2961,6 +3170,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 alloc out_is_int := has_key(BUILTIN_INT_SET, bname) or (bname == "list_pop" and (orig_sk0 == SK_BYTES_BORROW or orig_sk0 == SK_INTLIST_BORROW))
                 alloc out_is_bool := has_key(BUILTIN_BOOL_SET, bname)
                 alloc out_is_float := has_key(BUILTIN_FLOAT_SET, bname) or (bname == "list_pop" and orig_sk0 == SK_FLOATLIST_BORROW) or (bname == "pow" and bargc == 2 and (orig_sk0 == SK_FLOAT or orig_sk1 == SK_FLOAT))
+                hold(out, d, st_kind)
                 be.buf_add(out, "    { ")
                 k := 0
                 loop k < bargc {
@@ -3043,6 +3253,8 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
             }
 
             if c_can_panic {
+                # The arguments are the callee's from here on.
+                hold(out, base, st_kind)
                 be.buf_add(out, "    omg_frame_push(\"" + c_escape(display_name_for(callee)) + "\", " + file + ", " + line + ");\n")
             }
 
@@ -3225,6 +3437,10 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 mat_to_val(out, base + k, st_kind, st_src, st_imm, st_has_const, used_sv)
                 k := k + 1
             }
+            hold(out, d, st_kind)
+            alloc at := length(row_vars) + base
+            alloc places := [f"omg_row[{at}]", f"omg_row[{at + 1}]", c_int_lit(held_below(base + 1, st_kind)), c_int_lit(held_below(base, st_kind))]
+            append(holds, ["call"])
             be.buf_add(out, "    {\n")
             k := 0
             loop k < np {
@@ -3233,10 +3449,10 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
             }
             if op == "CALL_VALUE" {
                 be.buf_add(out, "        Value omg_callee = sv" + base + ";\n        Value omg_result;\n")
-                emit_call_callee(out, "        ", np, file, line)
+                emit_call_callee(out, "        ", np, file, line, places)
             } else {
                 be.buf_add(out, "        Value omg_base = sv" + base + ";\n        Value omg_result;\n")
-                emit_call_method(out, arg[0], np, file, line)
+                emit_call_method(out, arg[0], np, file, line, places)
             }
             be.buf_add(out, "        sv" + base + " = omg_result;\n")
             be.buf_add(out, "    }\n")
@@ -3261,6 +3477,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
                 if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
                 alloc known := expected_ty(arg[1])
                 alloc text := "\"" + c_escape(arg[0]) + "\""
+                hold(out, d, st_kind)
                 if sk == SK_VAL {
                     be.buf_add(out, "    omg_expect(sv" + s0 + ", " + arg[1] + ", " + text + ");\n")
                 } else {
@@ -3292,19 +3509,24 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
             alloc aslot := d - 1
             alloc ask := st_kind[aslot]
             if ask == SK_BOOL {
+                hold(out, d, st_kind)
                 be.buf_add(out, "    if (__builtin_expect(!bv" + aslot + ", 0)) omg_panic(\"AssertionError\", \"assertion failed\");\n")
             } elif ask == SK_INT {
+                hold(out, d, st_kind)
                 be.buf_add(out, "    if (__builtin_expect(iv" + aslot + " == 0, 0)) omg_panic(\"AssertionError\", \"assertion failed\");\n")
             } elif ask == SK_FLOAT {
+                hold(out, d, st_kind)
                 be.buf_add(out, "    if (__builtin_expect(fv" + aslot + " == 0.0, 0)) omg_panic(\"AssertionError\", \"assertion failed\");\n")
             } else {
                 mat_to_val(out, aslot, st_kind, st_src, st_imm, st_has_const, used_sv)
+                hold(out, d - 1, st_kind)
                 be.buf_add(out, "    { int _t = omg_truthy(sv" + aslot + "); omg_dec(sv" + aslot + "); if (__builtin_expect(!_t, 0)) omg_panic(\"AssertionError\", \"assertion failed\"); }\n")
             }
         } elif op == "RAISE" {
             if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
             if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
             mat_to_val(out, d - 1, st_kind, st_src, st_imm, st_has_const, used_sv)
+            hold(out, d, st_kind)
             be.buf_add(out, "    omg_raise(" + arg + ", sv" + (d - 1) + ");\n")
             prev_falls := false
         } elif op == "NOP" {
@@ -3320,6 +3542,9 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
         } else {
             panic("native-c: opcode '" + op + "' not implemented in fast emitter")
         }
+
+        for to in be.goes_to(instr) { append(holds, ["jump", to]) }
+        if prev_falls == false { append(holds, ["stop"]) }
 
         # A number that came as a Value goes on without its tag when it is
         # certain what it is.
@@ -3344,11 +3569,14 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
         pc := pc + 1
     }
 
+    if has_row { say_held(out) }
+
     # Build declarations for ONLY the scalar temporaries actually referenced.
     alloc decls := be.buf_new()
     alloc any_sv := false
+    alloc temps := 0
     alloc k := 0
-    loop k < nslots { if used_sv[k] { any_sv := true break } k := k + 1 }
+    loop k < nslots { if used_sv[k] { any_sv := true temps := k + 1 } k := k + 1 }
     if any_sv {
         be.buf_add(decls, "    Value ")
         alloc first := true
@@ -3449,7 +3677,7 @@ proc emit_body_fast(code: [List], lo: Int, hi: Int, ctx: Dict): [String] {
         be.buf_add(decls, ";\n")
     }
 
-    return [be.buf_join(decls), be.buf_join(out)]
+    return [be.buf_join(decls), be.buf_join(out), temps]
 }
 
 # === Function & wrapper emission ==========================================
@@ -3490,6 +3718,22 @@ proc stack_check(code: [List], src_lines: [[Int]], lo: Int, hi: Int): String {
     return "    OMG_STACK_CHECK(" + place[0] + ", " + place[1] + ");\n"
 }
 
+# The same for the rows of the procs, at the same place in the source.
+proc row_check(checks: String): String {
+    return "    OMG_ROW_CHECK" + checks[length("    OMG_STACK_CHECK"):]
+}
+
+# What a proc of the classic emitter works with: the end of its row, or an array.
+proc classic_stack(need: Int, least: Int): String {
+    alloc out := "    int sp = 0;\n"
+    if has_row {
+        out := out + row_ready(need + 4, "OMG_ROW_COUNTS") + f"    Value *const stack = omg_row + {length(row_vars)};\n"
+    } else {
+        out := out + "    Value stack[" + stack_size(need, least) + "];\n"
+    }
+    return out + "    (void)stack; (void)sp;\n"
+}
+
 proc emit_direct_and_wrapper(name: String, code: [List], funcs: {List}, func_index: {Int}, func_info: {Dict}, globals: {Bool}, src_lines: [[Int]], fn_file_idx: Int, analysis: {Dict}): String {
     alloc info := func_info[name]
     alloc params := info["params"]
@@ -3507,41 +3751,6 @@ proc emit_direct_and_wrapper(name: String, code: [List], funcs: {List}, func_ind
     alloc lmap := analysis["local_ty"][name]
     alloc linit := analysis["local_always_init"][name]
 
-    alloc vq := ""
-    if analysis["has_try"][name] { vq := "volatile " }
-
-    alloc out := be.buf_new()
-    # --- 1. Direct-arity function omg_d<fidx> ---
-    be.buf_add(out, "static " + rct + " " + c_direct_name(fidx) + "(")
-    if np == 0 {
-        be.buf_add(out, "void")
-    } else {
-        alloc p := 0
-        loop p < np {
-            if p > 0 { be.buf_add(out, ", ") }
-            alloc pnm := params[p]
-            if has_key(boxed_set, pnm) {
-                be.buf_add(out, "Value omg_a" + p)
-            } elif fast and pmap[pnm] == TY_INT {
-                be.buf_add(out, "int64_t " + c_var(pnm))
-            } elif fast and pmap[pnm] == TY_BOOL {
-                be.buf_add(out, "int " + c_var(pnm))
-            } elif fast and pmap[pnm] == TY_FLOAT {
-                be.buf_add(out, "double " + c_var(pnm))
-            } elif fast {
-                be.buf_add(out, "Value " + c_var(pnm))
-            } else {
-                be.buf_add(out, "Value omg_a" + p)
-            }
-            p := p + 1
-        }
-    }
-    be.buf_add(out, ") {\n")
-
-    if analysis["skip_stack_check"][name] == false {
-        be.buf_add(out, stack_check(code, src_lines, body_start, body_end))
-    }
-
     alloc ctx := {
         funcs: funcs,
         func_index: func_index,
@@ -3555,39 +3764,60 @@ proc emit_direct_and_wrapper(name: String, code: [List], funcs: {List}, func_ind
         analysis: analysis
     }
 
+    # The type of a parameter or variable, and the names of those that are Values.
+    proc type_of_name(nm: String): Int {
+        if has_key(boxed_set, nm) or fast == false { return TY_ANY }
+        if has_key(info["params_set"], nm) { return pmap[nm] }
+        return has_key(linit, nm) ? lmap[nm] : TY_ANY
+    }
+    alloc values := [nm for nm in params + dict_keys(locals) if holds_value(type_of_name(nm))]
+
+    if rows_on and analysis["can_panic"][name] { row_start(values, fast == false) } else { row_none() }
+    alloc body_pair := []
     if fast {
-        # Wrap any boxed params in cells.
-        alloc p := 0
-        loop p < np {
-            alloc pnm := params[p]
-            if has_key(boxed_set, pnm) {
-                be.buf_add(out, "    Value " + c_var(pnm) + " = omg_cell_new(omg_a" + p + ");\n")
-            }
-            p := p + 1
+        body_pair := emit_body_fast(code, body_start, body_end, ctx)
+        if has_row and length(values) == 0 and holds_some == false {
+            row_none()
+            body_pair := emit_body_fast(code, body_start, body_end, ctx)
         }
-        # Declare locals with unboxed C types where proven safe.
-        alloc lkeys := dict_keys(locals)
-        alloc l := 0
-        loop l < length(lkeys) {
-            alloc nm := lkeys[l]
-            if has_key(boxed_set, nm) == false and has_key(linit, nm) {
-                alloc lt := lmap[nm]
-                if lt == TY_INT {
-                    be.buf_add(out, "    int64_t " + c_var(nm) + " = 0;\n")
-                } elif lt == TY_BOOL {
-                    be.buf_add(out, "    int " + c_var(nm) + " = 0;\n")
-                } elif lt == TY_FLOAT {
-                    be.buf_add(out, "    double " + c_var(nm) + " = 0.0;\n")
-                } else {
-                    be.buf_add(out, "    Value " + c_var(nm) + " = omg_unset();\n")
-                }
-            } else {
-                be.buf_add(out, "    Value " + c_var(nm) + " = omg_unset();\n")
-            }
-            l := l + 1
+    }
+
+    alloc out := be.buf_new()
+    # --- 1. Direct-arity function omg_d<fidx> ---
+    be.buf_add(out, "static " + rct + " " + c_direct_name(fidx) + "(" + (np == 0 ? "void" : ""))
+    for p, pnm in params {
+        # A parameter that moves into a cell or the row comes in under a name of its own.
+        alloc moves := has_key(boxed_set, pnm) or fast == false
+        be.buf_add(out, (p > 0 ? ", " : "") + ty_to_ctype(type_of_name(pnm)) + " " + (moves ? "omg_a" + p : c_var(pnm)))
+    }
+    be.buf_add(out, ") {\n")
+
+    # An error in here has to find the arguments in the row.
+    alloc checks := analysis["skip_stack_check"][name] ? "" : stack_check(code, src_lines, body_start, body_end)
+    be.buf_add(out, has_row ? row_open() : checks)
+    alloc declare := has_row and row_only ? "    " : "    Value "
+    for p, pnm in params {
+        if has_key(boxed_set, pnm) {
+            be.buf_add(out, declare + c_var(pnm) + f" = omg_cell_new(omg_a{p});" + row_copy(pnm) + "\n")
+        } elif fast == false {
+            be.buf_add(out, declare + c_var(pnm) + f" = omg_a{p};\n")
+        } elif row_copy(pnm) != "" {
+            be.buf_add(out, "   " + row_copy(pnm) + "\n")
         }
-        alloc body_pair := emit_body_fast(code, body_start, body_end, ctx)
+    }
+    # Variables have unboxed C types where that is safe.
+    for nm in dict_keys(locals) {
+        alloc ty := type_of_name(nm)
+        if holds_value(ty) {
+            be.buf_add(out, declare + c_var(nm) + " = omg_unset();" + (row_copy(nm) == "" ? "" : f" omg_row[{row_vars[nm]}].tag = OMG_UNSET;") + "\n")
+        } else {
+            be.buf_add(out, "    " + ty_to_ctype(ty) + " " + c_var(nm) + " = " + (ty == TY_FLOAT ? "0.0" : "0") + ";\n")
+        }
+    }
+
+    if fast {
         be.buf_add(out, body_pair[0])
+        if has_row { be.buf_add(out, row_ready(body_pair[2], "0") + checks + (checks == "" ? "" : row_check(checks))) }
         be.buf_add(out, body_pair[1])
         # Fallback return for C well-formedness (dead in compiler-emitted code).
         if rty == TY_INT or rty == TY_BOOL {
@@ -3598,28 +3828,8 @@ proc emit_direct_and_wrapper(name: String, code: [List], funcs: {List}, func_ind
             be.buf_add(out, "    {\n        Value rv = omg_none();\n" + emit_drain_locals_fast(ctx) + "        return rv;\n    }\n}\n\n")
         }
     } else {
-        # Classic Value-stack direct function (e.g. has_try or high depth).
-        # Wait: if can_opt was true (just max_depth > 64), param_ty/ret_ty
-        # could still be unboxed! Handle both cleanly.
-        be.buf_add(out, "    Value stack[" + stack_size(stack_need(code, body_start, body_end, funcs), 256) + "];\n")
-        be.buf_add(out, "    int sp = 0;\n")
-        be.buf_add(out, "    (void)stack; (void)sp;\n")
-        alloc p := 0
-        loop p < np {
-            alloc pnm := params[p]
-            if has_key(boxed_set, pnm) {
-                be.buf_add(out, "    " + vq + "Value " + c_var(pnm) + " = omg_cell_new(omg_a" + p + ");\n")
-            } else {
-                be.buf_add(out, "    " + vq + "Value " + c_var(pnm) + " = omg_a" + p + ";\n")
-            }
-            p := p + 1
-        }
-        alloc lkeys := dict_keys(locals)
-        alloc l := 0
-        loop l < length(lkeys) {
-            be.buf_add(out, "    " + vq + "Value " + c_var(lkeys[l]) + " = omg_unset();\n")
-            l := l + 1
-        }
+        # With `try`, or with more on the stack than the other emitter takes.
+        be.buf_add(out, classic_stack(stack_need(code, body_start, body_end, funcs), 256) + (has_row ? checks + row_check(checks) : ""))
         be.buf_add(out, "    omg_current_file_idx = " + fn_file_idx + ";\n")
         be.buf_add(out, emit_body_classic(code, body_start, body_end, ctx))
         be.buf_add(out, "    {\n        Value rv = omg_none();\n" + emit_drain_locals_classic(ctx) + "        return rv;\n    }\n}\n\n")
@@ -3672,38 +3882,24 @@ proc emit_closure_function(name: String, code: [List], funcs: {List}, func_index
     alloc boxed_set := info["boxed_set"]
     alloc captured_set := info["captured_set"]
 
-    alloc vq := ""
-    if analysis["has_try"][name] { vq := "volatile " }
+    if rows_on { row_start(params + dict_keys(locals) + captured_list, true) } else { row_none() }
+    alloc kind := has_row ? "    " : "    Value "
 
     alloc out := be.buf_new()
     be.buf_add(out, closure_head(fidx))
     be.buf_add(out, "    (void)cap_count;\n")
     be.buf_add(out, c_arity_check(name, np, funcs, func_index))
-    be.buf_add(out, stack_check(code, src_lines, body_start, body_end))
-    be.buf_add(out, "    Value stack[" + stack_size(stack_need(code, body_start, body_end, funcs), 256) + "];\n")
-    be.buf_add(out, "    int sp = 0;\n")
-    be.buf_add(out, "    (void)stack; (void)sp;\n")
+    # An error in here has to find the arguments in the row.
+    alloc checks := stack_check(code, src_lines, body_start, body_end)
+    be.buf_add(out, has_row ? row_open() : checks)
     if length(captured_list) == 0 {
         be.buf_add(out, "    (void)captured;\n")
     }
-    alloc pad := np
-    loop pad < c_width {
-        be.buf_add(out, "    (void)omg_a" + pad + ";\n")
-        pad := pad + 1
+    for pad in np..c_width { be.buf_add(out, "    (void)omg_a" + pad + ";\n") }
+    for p, nm in params {
+        be.buf_add(out, kind + c_var(nm) + (has_key(boxed_set, nm) ? f" = omg_cell_new(omg_a{p});\n" : f" = omg_a{p};\n"))
     }
-    alloc p := 0
-    loop p < np {
-        if has_key(boxed_set, params[p]) {
-            be.buf_add(out, "    " + vq + "Value " + c_var(params[p]) + " = omg_cell_new(omg_a" + p + ");\n")
-        } else {
-            be.buf_add(out, "    " + vq + "Value " + c_var(params[p]) + " = omg_a" + p + ";\n")
-        }
-        p := p + 1
-    }
-    alloc lkeys := dict_keys(locals)
-    alloc l := 0
-    loop l < length(lkeys) {
-        alloc nm := lkeys[l]
+    for nm in dict_keys(locals) {
         if nm == info["self_name"] {
             # A version with fewer arguments has the value of the whole one.
             alloc full := be.full_version(name)
@@ -3712,18 +3908,15 @@ proc emit_closure_function(name: String, code: [List], funcs: {List}, func_index
             if has_key(boxed_set, nm) {
                 self_expr := "omg_cell_new(" + self_expr + ")"
             }
-            be.buf_add(out, "    " + vq + "Value " + c_var(nm) + " = " + self_expr + ";\n")
+            be.buf_add(out, kind + c_var(nm) + " = " + self_expr + ";\n")
         } else {
-            be.buf_add(out, "    " + vq + "Value " + c_var(nm) + " = omg_unset();\n")
+            be.buf_add(out, kind + c_var(nm) + " = omg_unset();\n")
         }
-        l := l + 1
     }
-    alloc nc := length(captured_list)
-    alloc c := 0
-    loop c < nc {
-        be.buf_add(out, "    " + vq + "Value " + c_var(captured_list[c]) + " = captured[" + c + "]; omg_inc(" + c_var(captured_list[c]) + ");\n")
-        c := c + 1
+    for c, nm in captured_list {
+        be.buf_add(out, kind + c_var(nm) + " = captured[" + c + "]; omg_inc(" + c_var(nm) + ");\n")
     }
+    be.buf_add(out, classic_stack(stack_need(code, body_start, body_end, funcs), 256) + (has_row ? checks + row_check(checks) : ""))
     be.buf_add(out, "    omg_current_file_idx = " + fn_file_idx + ";\n")
     alloc ctx := {
         funcs: funcs,
@@ -3766,6 +3959,13 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
     find_width(code, funcs)
     alloc analysis := analyze_program(code, funcs, func_info, globals, main_end, src_lines)
     analysis["funcs"] := funcs
+
+    rows_on := false
+    row_most := 0
+    for instr in code {
+        # What a callback does wrong ends in the runtime, as with a `try`.
+        if instr[0] == "SETUP_EXCEPT" or instr[0] == "BUILTIN" and instr[1][0] == "ffi_callback" { rows_on := true }
+    }
 
     alloc all_func_names := dict_keys(funcs)
     alloc nf := length(all_func_names)
@@ -3863,6 +4063,9 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
     be.buf_add(out, "    omg_src_files_n = omg_program_src_files_n;\n")
     be.buf_add(out, "    omg_current_file_idx = 0;\n")
 
+    if rows_on {
+        be.buf_add(out, "    omg_rows_start(" + max(row_most, stack_need(code, 0, main_end, funcs) + 4) + ");\n")
+    }
     be.buf_add(out, "    omg_cwd_str = omg_os_getcwd();\n")
     be.buf_add(out, "    " + c_var("module_file") + " = omg_str(argc > 0 ? argv[0] : \"<stdin>\");\n")
     be.buf_add(out, "    " + c_var("current_dir") + " = omg_str(omg_cwd_str);\n")
@@ -3872,6 +4075,7 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
     be.buf_add(out, "        " + c_var("args") + " = alist;\n")
     be.buf_add(out, "    }\n\n")
 
+    row_none()
     alloc main_ctx := {
         funcs: funcs,
         func_index: func_index,
@@ -3891,9 +4095,11 @@ proc generate(code: [List], funcs: {List}, src_files: [String], src_lines: [[Int
         be.buf_add(out, mpair[0])
         be.buf_add(out, mpair[1])
     } else {
-        be.buf_add(out, "    Value stack[" + stack_size(stack_need(code, 0, main_end, funcs), 1024) + "];\n")
-        be.buf_add(out, "    int sp = 0;\n")
-        be.buf_add(out, "    (void)stack; (void)sp;\n")
+        if rows_on {
+            row_start([], true)
+            be.buf_add(out, row_open())
+        }
+        be.buf_add(out, classic_stack(stack_need(code, 0, main_end, funcs), 1024))
         be.buf_add(out, emit_body_classic(code, 0, main_end, main_ctx))
     }
     be.buf_add(out, "    return 0;\n")
