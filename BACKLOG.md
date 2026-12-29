@@ -36,15 +36,15 @@ What is being done in each lane, and what to take if nobody has it:
 
 | Lane | Being done | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
-| L | L37, then L46; L51, L52, L53 beside them | Nothing: all changes to `src/` go through one thread, which rebuilds `bin/` for the others |
+| L | L37, then L46; L51 to L56 beside them | Nothing: all changes to `src/` go through one thread, which rebuilds `bin/` for the others |
 | K | K58, then K52; disks of Macs (K64); holes that an attack finds (K65) | The same |
 | D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
 | G | G54, G60 to G64, G66 | |
 | I | | I9 needs a person: no update can be published without a key |
-| T | T24, T29, T30, T31, T36, T37 | |
+| T | T24, T29, T30, T31, T36 | |
 
-**Numbers.** New items take the next free one: L54, K66, D8, G67, I14, T39, P3.
-Those below them that are not in this list are given out. New decisions: 66, or
+**Numbers.** New items take the next free one: L57, K66, D8, G68, I14, T39, P3.
+Those below them that are not in this list are given out. New decisions: 67, or
 the next free one when the pull request goes in.
 
 ## What only a person can do
@@ -67,6 +67,9 @@ the next free one when the pull request goes in.
 | L51 | M | taken | **A debugger for OMG programs**: stops, steps, what calls what, and what is in the variables; for the terminal, and for editors |
 | L52 | M | taken | **Faster compiled programs**, each step measured with the programs in `benchmarks/` |
 | L53 | M | taken | **Mistakes in the compiler**: programs made at random have to do the same on the VM and in all three back ends |
+| L54 | M | taken | **`omg --check` follows values through the whole program**, also where no types are written |
+| L55 | S | taken | **Errors that say what was probably meant**, for a wrong name of a variable, a proc or a member |
+| L56 | S | taken | **Large programs on macOS**: `omg FILE` interprets a program of more than about 4 MB of machine code without a word, 100 times slower, because omg's own heap fills all the memory that is within reach of its code (`native_place(): no memory within reach`). A repair was tried on a Mac and goes in with the next change to `src/` |
 | L22 | S | open, put off | **Memory after a caught error, in C builds.** Machine code gives everything back. Through C the variables of the procs that were left stay in memory: 111 to 1,081 bytes for each error. A trial with `__attribute__((cleanup))`, `-fexceptions` and `_Unwind_ForcedUnwind` works with gcc and clang, not with MinGW. It costs 5 µs for an error instead of 0.16, and clang takes 160 s for `omg` instead of 130 |
 | L24 | S | mostly finished | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own. Not measured again since large tables became data |
 | L31 | S | open | **Dead keys in windows of the runtime.** On other X servers `´` and `e` make `e` in a program that uses `window_open`. Windows of the toolkit have them, and so does everything on the desktop of OMG |
@@ -105,7 +108,7 @@ server, types and clicks, and compares pictures.
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
 | G41 | M | open | **What the Game Boy emulators still lack**: the exact timing of the Advance's cartridges (232 of mGBA's checks fail, mGBA itself fails 252), two rare cartridges, infrared ([list](tools/gb/ACCURACY.md)). In the window, status and lists speak English only |
-| G49 | M | open | **The handheld**: sleep with the lid closed; its own kernel as the normal start once it has run for hours; on ARM no `ptrace`, core files, seccomp or USB ([handheld](docs/handoff/handheld.md)) |
+| G49 | M | taken | **The handheld**: sleep with the lid closed; its own kernel as the normal start once it has run for hours; on ARM no `ptrace`, core files, seccomp or USB ([handheld](docs/handoff/handheld.md)) |
 | G61 | M | open | **PDF documents, what is left**: turning, moving, removing and joining pages; time stamps for signatures; keys on cards and sticks; what an author locks with a signature (FieldMDP) ([documents](docs/handoff/desktop-and-commands.md)) |
 | G54 | M | taken | **Films**: VP9 with 10 bits; the upper half of HE-AAC. Done: AV1 on several processors, AV1 films made at random, AVIF photos, chapters, subtitles that are pictures ([media](docs/handoff/media.md)) |
 | G60 | L | taken | **A mail program**: reading and writing mail over IMAP and SMTP, with TLS, kept apart as the browser's pages are |
@@ -113,6 +116,7 @@ server, types and clicks, and compares pictures.
 | G63 | L | taken | **A word processor**: styles, lists, tables, pictures and pages; `.docx` and `.odt` read and written |
 | G64 | L | taken | **A calendar and an address book**: events that repeat, reminders, iCalendar, vCard, CalDAV and CardDAV |
 | G66 | L | taken | **An editor for programs**: projects, completion, mistakes while one types, and the debugger (L51) in it |
+| G67 | M | taken | **Reading the words in scanned pages**, so that PDF documents and pictures from the scanner can be searched and copied from |
 | G27 | S | mostly finished | **`lex`, `yacc` and `m4`**, if somebody misses them |
 
 ## Installing
@@ -128,4 +132,3 @@ Only I9 is open, and needs a person (above).
 | T30 | S | taken | **Several requests at once.** A page with 50 pictures waits for each |
 | T31 | M | taken | **What else pages ask for**: workers, animations, `BigInt`, HTTP/2 |
 | T36 | M | taken | **`<canvas>`** with its 2D context for scripts |
-| T37 | S | taken | **Shorter test runs on GitHub**, and no checks that fail by chance |
