@@ -12,6 +12,7 @@ bin/omg --check prog.omg          # static-check names and module calls without 
 bin/omg --fmt --check prog.omg    # check formatting (drop --check to format in place)
 bin/omg -e 'emit 2 ** 10'         # evaluate an inline snippet
 bin/omg --test [path...]          # run each proc test_* of the *_test.omg files; --only TEXT
+bin/omg --test --cover [path...]  # and say which statements no test ran; also `--cover prog.omg`
 bin/omg prog.omg a b              # compile in memory and run; args is [prog.omg, a, b]
 bin/omg --vm prog.omg a b         # the same on the bytecode interpreter
 bin/omg --build prog.omg prog     # one static executable, no runtime needed
