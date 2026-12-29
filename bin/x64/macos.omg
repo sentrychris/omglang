@@ -300,7 +300,7 @@ proc mac_fchmodat2(at, path, mode, flags) {
     alloc r := mac_newfstatat(at, path, st, flags)
     alloc link := r == 0 and (__peek32(st + ST_MODE) & 61440) == 40960
     rt_free(st, 128)
-    if link { return 0 - ELOOP }
+    if link { return 0 - ENOTSUP }
     return mac_int(__ccall(__import("fchmodat"), at, path, mode, flags, 0, 0, 0))
 }
 
@@ -423,6 +423,62 @@ proc mac_nanosleep(time, left) {
 
 proc mac_poll(p, n, ms) {
     return mac_int(__ccall(__import("poll"), p, n, ms, 0, 0, 0, 0))
+}
+
+# epoll is kqueue here. That has one thing to wait for in each entry, so there are two for a
+# descriptor: that it can be read and that it can be written. They speak up when something
+# changes (EV_CLEAR), as linux.omg asks for with EPOLLET. struct kevent, 32 bytes: the descriptor, 16 bits
+# for the filter, 16 for flags, 32 more, two words. A copy of the program does not have it.
+alloc KEVENT := 32
+alloc mac_kevents := 0
+
+proc mac_epoll_create1(flags) {
+    alloc r := mac_int(__ccall(__import("kqueue"), 0, 0, 0, 0, 0, 0, 0))
+    if r >= 0 { mac_fcntl(r, 2, 1) }                                 # F_SETFD, FD_CLOEXEC
+    return r
+}
+
+# op is always EPOLL_CTL_ADD, for both and with EPOLLET.
+proc mac_epoll_ctl(ep, op, fd, event) {
+    alloc change := rt_alloc(KEVENT)
+    alloc r := 0
+    alloc filter := -1                     # EVFILT_READ, then EVFILT_WRITE
+    alloc known := 0
+    loop filter >= -2 {
+        __memset(change, 0, KEVENT)
+        __poke64(change, fd)
+        __poke16(change + 8, filter)
+        __poke16(change + 10, 0x21)        # EV_ADD | EV_CLEAR
+        alloc one := mac_int(__ccall(__import("kevent"), ep, change, 1, 0, 0, 0, 0))
+        # One end of a pipe has only one of them.
+        if one < 0 { r := one } else { known := 1 }
+        filter := filter - 1
+    }
+    rt_free(change, KEVENT)
+    return known ? 0 : r
+}
+
+proc mac_epoll_pwait(ep, events, most, ms, mask, size) {
+    if mac_kevents == 0 { mac_kevents := rt_alloc(EP_EVENTS * KEVENT + 16) }
+    alloc time := mac_kevents + EP_EVENTS * KEVENT
+    __poke64(time, ms // 1000)
+    __poke64(time + 8, ms % 1000 * 1000000)
+    alloc n := mac_int(__ccall(__import("kevent"), ep, 0, 0, mac_kevents, most, ms < 0 ? 0 : time, 0))
+    alloc i := 0
+    loop i < n {
+        alloc from := mac_kevents + i * KEVENT
+        alloc over := (__peek16(from + 10) & 0x8000) != 0            # EV_EOF
+        alloc what := 0
+        if (__peek16(from + 8) & 1) != 0 {                           # -1, EVFILT_READ, is odd
+            what := over ? 0x2001 : 1                                # EPOLLIN, EPOLLRDHUP
+        } else {
+            what := over ? 0x14 : 4                                  # EPOLLOUT, EPOLLHUP
+        }
+        __poke32(events + i * EP_EVENT, what)
+        __poke64(events + i * EP_EVENT + EP_DATA, __peek64(from))
+        i := i + 1
+    }
+    return n
 }
 
 # 256 bytes at once are the most.
@@ -914,4 +970,819 @@ proc mac_profile_every(b, ns) {
     alloc r := mac_int(__ccall(__import("setitimer"), 2, p.spec, 0, 0, 0, 0, 0))      # ITIMER_PROF
     p.spec[1] := ns
     return r
+}
+
+# --- windows ---------------------------------------------------------------------
+#
+# Windows belong to AppKit, which is written in Objective-C. A program reaches it by
+# functions of C: a class by its name, a message by its name, and objc_msgSend, which
+# sends one to an object. The libraries are opened when the first window is, so a
+# program without one does not know them.
+#
+# Numbers with a point, and structs of them such as the place of the pointer, would
+# need registers that __ccall does not fill. NSInvocation is a message as an object,
+# whose arguments and answer lie in memory: see mw_ask.
+#
+# Nothing of ours is called back, as on Windows. AppKit asks a delegate whether a
+# window may close, and we have none. Instead its red button gets another purpose:
+# to add itself to a list, which mw_event looks into. While somebody drags a
+# window or its edge, AppKit stays inside of sendEvent: until it is let go.
+#
+# The picture is an IOSurface, memory that the window server reads. There are three
+# for each window, because what it reads must not change.
+#
+# Of the record of a window (WIN_*, in builtins.omg), WIN_ID is the NSWindow and
+# WIN_SYS_KEEP leads to what more there is of it, MW_*.
+
+alloc MW_SURFACES := 0         # three of them
+alloc MW_W := 24               # and their size
+alloc MW_H := 32
+alloc MW_LAYER := 40           # what shows them
+alloc MW_CLOSES := 48          # the list that the red button adds itself to
+alloc MW_PRESSED := 56         # which buttons went down inside: 1, 2, 4, and 8 for left as right
+alloc MW_WHEEL := 64           # how far it has turned, short of a notch, in sixteenths of a point
+alloc MW_SHAPE := 72           # of the pointer
+alloc MW_SIZE := 80
+
+alloc MW_KEPT_MAX := 512
+
+alloc mw_calls := 0            # the addresses of the functions, in the order of mw_load
+alloc mw_app := 0
+alloc mw_quits := 0            # what "Quit" in the menu adds itself to
+alloc mw_mode := 0             # NSDefaultRunLoopMode
+alloc mw_kept := 0             # events of other windows than the one that was asked for
+alloc mw_kept_n := 0
+alloc mw_cell := 0             # room for a rectangle, then for addresses of arguments
+
+proc mw_function(name) { return mac_library(LIBC_DLSYM, 0, name + S_DATA) }
+
+proc mw_c(which, a, b, c, d) {
+    return __ccall(__peek64(mw_calls + which * 8), a, b, c, d, 0, 0, 0)
+}
+
+proc mw_name(name) { return mw_c(1, name + S_DATA, 0, 0, 0) }
+proc mw_class(name) { return mw_c(2, name + S_DATA, 0, 0, 0) }
+
+# Send a message with up to four arguments, which are whole numbers or addresses.
+proc mw_send(to, name, a, b, c, d) {
+    if to == 0 { return 0 }
+    return __ccall(__peek64(mw_calls), to, mw_name(name), a, b, c, d, 0)
+}
+
+# The same for an answer of yes or no, of which only the last byte counts.
+proc mw_yes(to, name, a) { return (mw_send(to, name, a, 0, 0, 0) & 255) != 0 }
+
+# And for arguments of any kind: at `args` are the addresses of n of them. The
+# answer goes to `out`, if that is not 0.
+proc mw_ask(to, name, args, n, out) {
+    alloc sel := mw_name(name)
+    alloc kind := mw_send(to, "methodSignatureForSelector:", sel, 0, 0, 0)
+    alloc call := mw_send(mw_class("NSInvocation"), "invocationWithMethodSignature:", kind, 0, 0, 0)
+    if kind == 0 or call == 0 { return 0 }
+    mw_send(call, "setSelector:", sel, 0, 0, 0)
+    alloc i := 0
+    loop i < n {
+        mw_send(call, "setArgument:atIndex:", __peek64(args + i * 8), i + 2, 0, 0)
+        i := i + 1
+    }
+    mw_send(call, "invokeWithTarget:", to, 0, 0, 0)
+    if out != 0 { mw_send(call, "getReturnValue:", out, 0, 0, 0) }
+    return 1
+}
+
+proc mw_new(name) { return mw_send(mw_send(mw_class(name), "alloc", 0, 0, 0, 0), "init", 0, 0, 0, 0) }
+
+# A text as an NSString: up to the first zero byte.
+proc mw_text(s) {
+    alloc t := mw_send(mw_class("NSString"), "stringWithUTF8String:", s + S_DATA, 0, 0, 0)
+    return t != 0 ? t : mw_send(mw_class("NSString"), "string", 0, 0, 0, 0)
+}
+
+# Find everything. 0, or what is wrong.
+proc mw_load() {
+    if mw_calls != 0 { return 0 }
+    mac_library(LIBC_DLOPEN, "/System/Library/Frameworks/AppKit.framework/AppKit" + S_DATA, 2)
+    mac_library(LIBC_DLOPEN, "/System/Library/Frameworks/QuartzCore.framework/QuartzCore" + S_DATA, 2)
+    mac_library(LIBC_DLOPEN, "/System/Library/Frameworks/IOSurface.framework/IOSurface" + S_DATA, 2)
+    alloc calls := rt_alloc(128)
+    __poke64(calls, mw_function("objc_msgSend"))
+    __poke64(calls + 8, mw_function("sel_registerName"))
+    __poke64(calls + 16, mw_function("objc_getClass"))
+    __poke64(calls + 24, mw_function("objc_autoreleasePoolPush"))
+    __poke64(calls + 32, mw_function("objc_autoreleasePoolPop"))
+    __poke64(calls + 40, mw_function("IOSurfaceCreate"))
+    __poke64(calls + 48, mw_function("IOSurfaceLock"))
+    __poke64(calls + 56, mw_function("IOSurfaceUnlock"))
+    __poke64(calls + 64, mw_function("IOSurfaceGetBaseAddress"))
+    __poke64(calls + 72, mw_function("IOSurfaceGetBytesPerRow"))
+    __poke64(calls + 80, mw_function("IOSurfaceIsInUse"))
+    __poke64(calls + 88, mw_function("CFRelease"))
+    __poke64(calls + 96, mw_function("CGSessionCopyCurrentDictionary"))
+    __poke64(calls + 104, mw_function("pthread_main_np"))
+    alloc i := 0
+    loop i < 14 {
+        if __peek64(calls + i * 8) == 0 {
+            rt_free(calls, 128)
+            return "the libraries of macOS for windows are not there"
+        }
+        i := i + 1
+    }
+    mw_calls := calls
+    return 0
+}
+
+# Say to the system that this is a program with windows.
+proc mw_connect() {
+    alloc err := mw_load()
+    if err != 0 { return err }
+    if (mw_c(13, 0, 0, 0, 0) & 0xFFFFFFFF) == 0 { return "only the first thread of a program can have windows on macOS" }
+    # Without this question AppKit ends the program where nobody is at a screen.
+    alloc screen := mw_c(12, 0, 0, 0, 0)
+    if screen == 0 { return "there is no screen here (this program was not started from the desktop of macOS)" }
+    mw_c(11, screen, 0, 0, 0)
+    mw_cell := rt_alloc(128)
+    mw_kept := rt_alloc(MW_KEPT_MAX * 8)
+    mw_mode := mw_send(mw_text("kCFRunLoopDefaultMode"), "retain", 0, 0, 0, 0)
+    mw_quits := mw_new("NSMutableArray")
+    mw_app := mw_send(mw_class("NSApplication"), "sharedApplication", 0, 0, 0, 0)
+    mw_send(mw_app, "setActivationPolicy:", 0, 0, 0, 0)
+    # The menu that every program has at the top of the screen.
+    alloc bar := mw_new("NSMenu")
+    alloc first := mw_new("NSMenuItem")
+    alloc menu := mw_new("NSMenu")
+    mw_send(bar, "addItem:", first, 0, 0, 0)
+    mw_send(first, "setSubmenu:", menu, 0, 0, 0)
+    mw_send(menu, "addItemWithTitle:action:keyEquivalent:", mw_text("Hide"), mw_name("hide:"), mw_text("h"), 0)
+    alloc quit := mw_send(menu, "addItemWithTitle:action:keyEquivalent:", mw_text("Quit"), mw_name("addObject:"), mw_text("q"), 0)
+    mw_send(quit, "setTarget:", mw_quits, 0, 0, 0)
+    mw_send(mw_app, "setMainMenu:", bar, 0, 0, 0)
+    mw_send(mw_app, "finishLaunching", 0, 0, 0, 0)
+    return 0
+}
+
+proc mac_win_open(win, title, w, h) {
+    if mw_app == 0 {
+        alloc err := mw_load()
+        if err != 0 { return err }
+        alloc first := mw_c(3, 0, 0, 0, 0)
+        err := mw_connect()
+        mw_c(4, first, 0, 0, 0)
+        if err != 0 { return err }
+    }
+    alloc pool := mw_c(3, 0, 0, 0, 0)
+    # initWithContentRect:styleMask:backing:defer: titled, closable, can be made small and
+    # get another size; buffered; now.
+    alloc cell := mw_cell
+    __memset(cell, 0, 128)
+    __poke64(cell + 16, __i2f(w))
+    __poke64(cell + 24, __i2f(h))
+    __poke64(cell + 32, 15)
+    __poke64(cell + 40, 2)
+    __poke64(cell + 64, cell)
+    __poke64(cell + 72, cell + 32)
+    __poke64(cell + 80, cell + 40)
+    __poke64(cell + 88, cell + 48)
+    mw_ask(mw_send(mw_class("NSWindow"), "alloc", 0, 0, 0, 0), "initWithContentRect:styleMask:backing:defer:", cell + 64, 4, cell + 56)
+    alloc id := __peek64(cell + 56)
+    if id == 0 {
+        mw_c(4, pool, 0, 0, 0)
+        return "macOS would not create a window"
+    }
+    __poke64(win + WIN_ID, id)
+    __poke64(win + WIN_SYS_W, w)
+    __poke64(win + WIN_SYS_H, h)
+    alloc more := __peek64(win + WIN_SYS_KEEP)
+    if more == 0 {
+        more := rt_alloc(MW_SIZE)
+        __memset(more, 0, MW_SIZE)
+        __poke64(more + MW_CLOSES, mw_new("NSMutableArray"))
+        __poke64(win + WIN_SYS_KEEP, more)
+    }
+    mw_send(__peek64(more + MW_CLOSES), "removeAllObjects", 0, 0, 0, 0)
+    __poke64(more + MW_PRESSED, 0)
+    __poke64(more + MW_WHEEL, 0)
+    __poke64(more + MW_SHAPE, 0)
+    mw_send(id, "setReleasedWhenClosed:", 0, 0, 0, 0)
+    mw_send(id, "setAcceptsMouseMovedEvents:", 1, 0, 0, 0)
+    mw_send(id, "setTitle:", mw_text(title), 0, 0, 0)
+    alloc red := mw_send(id, "standardWindowButton:", 0, 0, 0, 0)
+    mw_send(red, "setTarget:", __peek64(more + MW_CLOSES), 0, 0, 0)
+    mw_send(red, "setAction:", mw_name("addObject:"), 0, 0, 0)
+    # A layer of our own, which AppKit does not draw into. The picture keeps its size, one
+    # of its points for one of the screen's, however many dots that has.
+    alloc layer := mw_send(mw_class("CALayer"), "layer", 0, 0, 0, 0)
+    alloc view := mw_send(id, "contentView", 0, 0, 0, 0)
+    mw_send(layer, "setContentsGravity:", mw_text("topLeft"), 0, 0, 0)
+    mw_send(layer, "setMagnificationFilter:", mw_text("nearest"), 0, 0, 0)
+    mw_send(layer, "setOpaque:", 1, 0, 0, 0)
+    mw_send(layer, "setBackgroundColor:", mw_send(mw_send(mw_class("NSColor"), "blackColor", 0, 0, 0, 0), "CGColor", 0, 0, 0, 0), 0, 0, 0)
+    mw_send(view, "setLayer:", layer, 0, 0, 0)
+    mw_send(view, "setWantsLayer:", 1, 0, 0, 0)
+    __poke64(more + MW_LAYER, layer)                         # its view keeps it
+    mw_send(id, "center", 0, 0, 0, 0)
+    mw_send(id, "makeKeyAndOrderFront:", 0, 0, 0, 0)
+    mw_send(mw_app, "activateIgnoringOtherApps:", 1, 0, 0, 0)
+    mw_c(4, pool, 0, 0, 0)
+    return 0
+}
+
+proc mw_forget_surfaces(more) {
+    alloc i := 0
+    loop i < 3 {
+        alloc s := __peek64(more + MW_SURFACES + i * 8)
+        if s != 0 { mw_c(11, s, 0, 0, 0) }
+        __poke64(more + MW_SURFACES + i * 8, 0)
+        i := i + 1
+    }
+    return 0
+}
+
+proc mw_entry(about, key, value) {
+    alloc at := mw_function(key)
+    if at == 0 { return 0 }
+    return mw_send(about, "setObject:forKey:", mw_send(mw_class("NSNumber"), "numberWithLongLong:", value, 0, 0, 0), __peek64(at), 0, 0)
+}
+
+# One that the window server does not read just now, of this size. 0 when there is
+# no memory for one.
+proc mw_surface(more, w, h) {
+    if __peek64(more + MW_W) != w or __peek64(more + MW_H) != h {
+        mw_forget_surfaces(more)
+        __poke64(more + MW_W, w)
+        __poke64(more + MW_H, h)
+    }
+    alloc i := 0
+    alloc last := 0
+    loop i < 3 {
+        alloc s := __peek64(more + MW_SURFACES + i * 8)
+        if s == 0 {
+            alloc about := mw_send(mw_class("NSMutableDictionary"), "dictionary", 0, 0, 0, 0)
+            mw_entry(about, "kIOSurfaceWidth", w)
+            mw_entry(about, "kIOSurfaceHeight", h)
+            mw_entry(about, "kIOSurfaceBytesPerElement", 4)
+            mw_entry(about, "kIOSurfacePixelFormat", 0x42475241)              # BGRA
+            s := mw_c(5, about, 0, 0, 0)
+            __poke64(more + MW_SURFACES + i * 8, s)
+            return s
+        }
+        if (mw_c(10, s, 0, 0, 0) & 0xFFFFFFFF) == 0 and s != mw_send(__peek64(more + MW_LAYER), "contents", 0, 0, 0, 0) { return s }
+        if s != mw_send(__peek64(more + MW_LAYER), "contents", 0, 0, 0, 0) { last := s }
+        i := i + 1
+    }
+    return last
+}
+
+proc mac_win_blit(win, buf, w, h) {
+    alloc more := __peek64(win + WIN_SYS_KEEP)
+    if __peek64(win + WIN_ID) == 0 { return 0 }
+    alloc pool := mw_c(3, 0, 0, 0, 0)
+    alloc s := mw_surface(more, w, h)
+    if s != 0 and (mw_c(6, s, 0, 0, 0) & 0xFFFFFFFF) == 0 {
+        alloc to := mw_c(8, s, 0, 0, 0)
+        alloc row := mw_c(9, s, 0, 0, 0)
+        alloc y := 0
+        loop y < h {
+            __memcpy(to + y * row, buf + y * w * 4, w * 4)
+            y := y + 1
+        }
+        mw_c(7, s, 0, 0, 0)
+        # At once, and not blended with the one before for a quarter of a second.
+        alloc change := mw_class("CATransaction")
+        mw_send(change, "begin", 0, 0, 0, 0)
+        mw_send(change, "setDisableActions:", 1, 0, 0, 0)
+        mw_send(__peek64(more + MW_LAYER), "setContents:", s, 0, 0, 0)
+        mw_send(change, "commit", 0, 0, 0, 0)
+        mw_send(change, "flush", 0, 0, 0, 0)
+    }
+    mw_c(4, pool, 0, 0, 0)
+    return 0
+}
+
+# Which key it is, in the runtime's own numbering (rt_win_key_name), by the number
+# that all keyboards of Macs have for it; 0 for one that prints.
+proc mw_key(code) {
+    if code == 53 { return 256 }
+    if code == 36 or code == 76 { return 257 }
+    if code == 123 { return 258 }
+    if code == 124 { return 259 }
+    if code == 126 { return 260 }
+    if code == 125 { return 261 }
+    if code == 48 { return 262 }
+    if code == 51 { return 263 }
+    if code == 117 { return 264 }
+    if code == 115 { return 265 }
+    if code == 119 { return 266 }
+    if code == 116 { return 267 }
+    if code == 121 { return 268 }
+    if code == 114 { return 269 }
+    if code == 122 { return 270 }                            # F1 and so on, in no order
+    if code == 120 { return 271 }
+    if code == 99 { return 272 }
+    if code == 118 { return 273 }
+    if code == 96 { return 274 }
+    if code == 97 { return 275 }
+    if code == 98 { return 276 }
+    if code == 100 { return 277 }
+    if code == 101 { return 278 }
+    if code == 109 { return 279 }
+    if code == 103 { return 280 }
+    if code == 111 { return 281 }
+    return 0
+}
+
+# What is held down: 1 Shift, 2 Ctrl, 4 Alt, added up. Command is what other systems
+# use Ctrl for, so it counts as that.
+proc mw_mods(flags) {
+    alloc m := 0
+    if flags & 0x20000 { m := 1 }
+    if flags & 0x140000 { m := m | 2 }
+    if flags & 0x80000 { m := m | 4 }
+    return m
+}
+
+# The first letter of an NSString, as rt_win_key_name wants it; 0 if it is none that
+# prints. Keys without a letter have one that Apple has made up, from 0xF700 on.
+proc mw_letter(text) {
+    alloc p := mw_send(text, "UTF8String", 0, 0, 0, 0)
+    if p == 0 { return 0 }
+    alloc a := __peek8(p)
+    if a < 128 { return a >= 32 and a < 127 ? a : 0 }
+    alloc b := __peek8(p + 1) & 63
+    if a < 224 { return 16777216 + ((a & 31) << 6 | b) }
+    alloc c := ((a & 15) << 12) | (b << 6) | (__peek8(p + 2) & 63)
+    if a < 240 { return c >= 0xF700 and c < 0xF900 ? 0 : 16777216 + c }
+    return 16777216 + ((a & 7) << 18 | b << 12 | (__peek8(p + 2) & 63) << 6 | (__peek8(p + 3) & 63))
+}
+
+# A key went down or up: 1 or 9 with the rest in out, or 0 for one that is not told.
+proc mw_key_event(ev, flags, down, out) {
+    alloc code := mw_send(ev, "keyCode", 0, 0, 0, 0) & 0xFFFF
+    alloc mods := mw_mods(flags)
+    # Those with Command can be in the menu.
+    if down and flags & 0x100000 and mw_yes(mw_send(mw_app, "mainMenu", 0, 0, 0, 0), "performKeyEquivalent:", ev) { return 0 }
+    alloc key := mw_key(code)
+    if key == 0 and mods & 2 {
+        key := mw_letter(mw_send(ev, "charactersIgnoringModifiers", 0, 0, 0, 0))
+        if key >= 65 and key <= 90 { key := key + 32 }
+    } elif key == 0 {
+        # Alt makes other letters here, and belongs to them then.
+        key := mw_letter(mw_send(ev, "characters", 0, 0, 0, 0))
+        mods := mods & 1
+    }
+    __poke64(out, key)
+    __poke64(out + 8, mods)
+    __poke64(out + 16, code < 511 ? code + 1 : 0)
+    if down { return key != 0 }
+    return 9
+}
+
+# The size of the inside of a window, at mw_cell + 16 as whole numbers.
+proc mw_inside(id) {
+    alloc cell := mw_cell
+    __memset(cell, 0, 32)
+    mw_ask(mw_send(id, "contentView", 0, 0, 0, 0), "frame", 0, 0, cell)
+    __poke64(cell + 16, __f2i(__peek64(cell + 16)))
+    __poke64(cell + 24, __f2i(__peek64(cell + 24)))
+    return 0
+}
+
+# Where the pointer was, in out, from the top left of the inside. Whether that is inside.
+proc mw_place(win, ev, out) {
+    alloc cell := mw_cell + 32
+    __memset(cell, 0, 16)
+    mw_ask(ev, "locationInWindow", 0, 0, cell)
+    alloc x := __f2i(__peek64(cell))
+    if __flt(__peek64(cell), 0) { x := x - 1 }
+    # AppKit counts from the bottom, where 1 is the lowest line.
+    alloc up := __f2i(__peek64(cell + 8))
+    if __flt(__i2f(up), __peek64(cell + 8)) and up >= 0 { up := up + 1 }
+    alloc y := __peek64(win + WIN_SYS_H) - up
+    __poke64(out, x)
+    __poke64(out + 8, y)
+    return x >= 0 and y >= 0 and x < __peek64(win + WIN_SYS_W) and y < __peek64(win + WIN_SYS_H)
+}
+
+# How many notches the wheel has turned. A trackpad tells points and not notches.
+proc mw_notches(more, ev) {
+    alloc cell := mw_cell + 32
+    __memset(cell, 0, 16)
+    mw_ask(ev, "scrollingDeltaY", 0, 0, cell)
+    alloc turn := __f2i(__fmul(__peek64(cell), __i2f(16)))
+    if mw_yes(ev, "hasPreciseScrollingDeltas", 0) == 0 {
+        if turn == 0 { return 0 }
+        alloc lines := turn // 16
+        return lines != 0 ? lines : (turn > 0 ? 1 : -1)
+    }
+    turn := turn + __peek64(more + MW_WHEEL)
+    alloc n := turn // 512                                   # 32 points to a notch
+    __poke64(more + MW_WHEEL, turn - n * 512)
+    return n
+}
+
+# The mouse did something in this window: the kind of event with the rest in out,
+# or 0. AppKit gets it first: it may be for the frame.
+proc mw_mouse_event(win, more, ev, what, flags, out) {
+    alloc id := __peek64(win + WIN_ID)
+    alloc inside := mw_place(win, ev, out)
+    alloc pressed := __peek64(more + MW_PRESSED)
+    __poke64(out + 24, mw_mods(flags))
+    if what == 22 {                                          # the wheel
+        alloc n := mw_notches(more, ev)
+        if inside == 0 or n == 0 { return 0 }
+        __poke64(out + 16, n)
+        return 8
+    }
+    if what == 5 {                                           # moved, with no button down
+        mw_send(mw_app, "sendEvent:", ev, 0, 0, 0)
+        if inside { mw_show_shape(__peek64(more + MW_SHAPE)) }
+        return inside ? 5 : 0
+    }
+    if what == 6 or what == 7 or what == 27 {                # moved, with one down
+        return pressed != 0 ? 5 : 0
+    }
+    alloc bit := what <= 2 ? 1 : (what <= 4 ? 4 : 2)
+    if bit == 2 and mw_send(ev, "buttonNumber", 0, 0, 0, 0) != 2 { return 0 }
+    alloc button := bit == 1 ? 1 : (bit == 4 ? 3 : 2)
+    if what == 1 or what == 3 or what == 25 {
+        # On the edge of the window it gets another size now, or another place.
+        mw_ask(id, "frame", 0, 0, mw_cell + 64)
+        mw_send(mw_app, "sendEvent:", ev, 0, 0, 0)
+        mw_ask(id, "frame", 0, 0, mw_cell + 96)
+        if inside == 0 or __memcmp(mw_cell + 64, mw_cell + 96, 32) != 0 { return 0 }
+        # With Ctrl the left button is the right one on a Mac.
+        if what == 1 and flags & 0x40000 {
+            bit := 9
+            button := 3
+            __poke64(out + 24, mw_mods(flags & ~0x40000))
+        }
+        __poke64(more + MW_PRESSED, pressed | bit)
+        __poke64(out + 16, button)
+        return 6
+    }
+    mw_send(mw_app, "sendEvent:", ev, 0, 0, 0)
+    if (pressed & bit) == 0 { return 0 }
+    if bit == 1 and pressed & 8 {
+        bit := 9
+        button := 3
+    }
+    __poke64(more + MW_PRESSED, pressed & ~bit)
+    __poke64(out + 16, button)
+    return 7
+}
+
+proc mw_unkeep(i) {
+    mw_kept_n := mw_kept_n - 1
+    loop i < mw_kept_n {
+        __poke64(mw_kept + i * 8, __peek64(mw_kept + i * 8 + 8))
+        i := i + 1
+    }
+    return 0
+}
+
+# See os_win_event.
+proc mw_event(win, more, out) {
+    alloc id := __peek64(win + WIN_ID)
+    alloc closes := __peek64(more + MW_CLOSES)
+    alloc at := 0                                            # kept events that were looked at
+    loop true {
+        if mw_send(mw_quits, "count", 0, 0, 0, 0) != 0 {
+            mw_send(mw_quits, "removeAllObjects", 0, 0, 0, 0)
+            alloc i := 0
+            loop i < WIN_MAX {
+                alloc other := rt_wins + i * WIN_SIZE
+                if __peek64(other + WIN_ID) != 0 {
+                    mw_send(__peek64(__peek64(other + WIN_SYS_KEEP) + MW_CLOSES), "addObject:", mw_app, 0, 0, 0)
+                }
+                i := i + 1
+            }
+        }
+        if mw_send(closes, "count", 0, 0, 0, 0) != 0 {
+            mw_send(closes, "removeAllObjects", 0, 0, 0, 0)
+            return 2
+        }
+        mw_inside(id)
+        alloc nw := __peek64(mw_cell + 16)
+        alloc nh := __peek64(mw_cell + 24)
+        if (nw != __peek64(win + WIN_SYS_W) or nh != __peek64(win + WIN_SYS_H)) and nw > 0 and nh > 0 {
+            __poke64(win + WIN_SYS_W, nw)
+            __poke64(win + WIN_SYS_H, nh)
+            __poke64(out, nw)
+            __poke64(out + 8, nh)
+            return 3
+        }
+        alloc keys := __peek64(win + WIN_KEYS)
+        if keys != 0 and __peek64(keys + KEYS_HERE) != 0 and mw_send(mw_app, "keyWindow", 0, 0, 0, 0) != id {
+            __poke64(keys + KEYS_HERE, 0)
+            return 10
+        }
+        alloc ev := 0
+        if at < mw_kept_n {
+            ev := __peek64(mw_kept + at * 8)
+            if mw_send(ev, "window", 0, 0, 0, 0) != id {
+                at := at + 1
+                continue
+            }
+            mw_unkeep(at)
+            mw_send(ev, "autorelease", 0, 0, 0, 0)
+        } else {
+            # Any kind, none that is still to come, and out of the queue.
+            ev := mw_send(mw_app, "nextEventMatchingMask:untilDate:inMode:dequeue:", -1, 0, mw_mode, 1)
+            if ev == 0 { return 0 }
+        }
+        alloc what := mw_send(ev, "type", 0, 0, 0, 0)
+        alloc whose := rt_win_by_id(mw_send(ev, "window", 0, 0, 0, 0))
+        alloc key := what == 10 or what == 11
+        if whose == 0 or (key == 0 and what > 7 and what != 22 and (what < 25 or what > 27)) {
+            mw_send(mw_app, "sendEvent:", ev, 0, 0, 0)
+            continue
+        }
+        if whose != win {
+            # The oldest goes when nobody asks for the windows of these.
+            if mw_kept_n == MW_KEPT_MAX {
+                mw_send(__peek64(mw_kept), "release", 0, 0, 0, 0)
+                mw_unkeep(0)
+            }
+            __poke64(mw_kept + mw_kept_n * 8, mw_send(ev, "retain", 0, 0, 0, 0))
+            mw_kept_n := mw_kept_n + 1
+            at := mw_kept_n
+            continue
+        }
+        alloc flags := mw_send(ev, "modifierFlags", 0, 0, 0, 0)
+        alloc kind := key ? mw_key_event(ev, flags, what == 10, out) : mw_mouse_event(win, more, ev, what, flags, out)
+        if kind != 0 { return kind }
+    }
+    return 0
+}
+
+proc mac_win_event(win, out) {
+    if __peek64(win + WIN_ID) == 0 { return 0 }
+    alloc pool := mw_c(3, 0, 0, 0, 0)
+    alloc kind := mw_event(win, __peek64(win + WIN_SYS_KEEP), out)
+    mw_c(4, pool, 0, 0, 0)
+    return kind
+}
+
+proc mac_win_title(win, title) {
+    alloc pool := mw_c(3, 0, 0, 0, 0)
+    mw_send(__peek64(win + WIN_ID), "setTitle:", mw_text(title), 0, 0, 0)
+    mw_c(4, pool, 0, 0, 0)
+    return 0
+}
+
+# Those for a corner have no public name before macOS 15, and there is none for waiting.
+proc mw_shape_name(kind) {
+    if kind == 1 { return "pointingHandCursor" }
+    if kind == 2 { return "IBeamCursor" }
+    if kind == 4 { return "openHandCursor" }
+    if kind == 5 { return "resizeLeftRightCursor" }
+    if kind == 6 { return "resizeUpDownCursor" }
+    if kind == 7 { return "_windowResizeNorthWestSouthEastCursor" }
+    if kind == 8 { return "_windowResizeNorthEastSouthWestCursor" }
+    return "arrowCursor"
+}
+
+proc mw_show_shape(kind) {
+    alloc all := mw_class("NSCursor")
+    alloc name := mw_shape_name(kind)
+    if mw_yes(all, "respondsToSelector:", mw_name(name)) == 0 { name := mw_shape_name(5) }
+    alloc shape := mw_send(all, name, 0, 0, 0, 0)
+    if shape != mw_send(all, "currentCursor", 0, 0, 0, 0) { mw_send(shape, "set", 0, 0, 0, 0) }
+    return 0
+}
+
+proc mac_win_cursor(win, kind) {
+    if __peek64(win + WIN_ID) == 0 { return 0 }
+    alloc pool := mw_c(3, 0, 0, 0, 0)
+    __poke64(__peek64(win + WIN_SYS_KEEP) + MW_SHAPE, kind)
+    mw_show_shape(kind)
+    mw_c(4, pool, 0, 0, 0)
+    return 0
+}
+
+proc mac_clip_get() {
+    alloc pool := mw_c(3, 0, 0, 0, 0)
+    alloc board := mw_send(mw_class("NSPasteboard"), "generalPasteboard", 0, 0, 0, 0)
+    alloc text := mw_send(board, "stringForType:", mw_text("public.utf8-plain-text"), 0, 0, 0)
+    alloc p := mw_send(text, "UTF8String", 0, 0, 0, 0)
+    alloc s := p == 0 ? rt_str_alloc(0) : rt_str_from_c(p)
+    mw_c(4, pool, 0, 0, 0)
+    return s
+}
+
+proc mac_clip_set(text) {
+    alloc pool := mw_c(3, 0, 0, 0, 0)
+    alloc board := mw_send(mw_class("NSPasteboard"), "generalPasteboard", 0, 0, 0, 0)
+    mw_send(board, "clearContents", 0, 0, 0, 0)
+    mw_send(board, "setString:forType:", mw_text(text), mw_text("public.utf8-plain-text"), 0, 0)
+    mw_c(4, pool, 0, 0, 0)
+    return 0
+}
+
+proc mac_win_close(win) {
+    alloc id := __peek64(win + WIN_ID)
+    if id == 0 { return 0 }
+    alloc more := __peek64(win + WIN_SYS_KEEP)
+    alloc pool := mw_c(3, 0, 0, 0, 0)
+    alloc i := 0
+    loop i < mw_kept_n {
+        alloc ev := __peek64(mw_kept + i * 8)
+        if mw_send(ev, "window", 0, 0, 0, 0) == id {
+            mw_send(ev, "release", 0, 0, 0, 0)
+            mw_unkeep(i)
+        } else {
+            i := i + 1
+        }
+    }
+    __poke64(win + WIN_ID, 0)
+    mw_send(id, "orderOut:", 0, 0, 0, 0)
+    mw_send(id, "close", 0, 0, 0, 0)
+    mw_send(id, "release", 0, 0, 0, 0)
+    __poke64(more + MW_LAYER, 0)
+    mw_forget_surfaces(more)
+    mw_send(mw_class("CATransaction"), "flush", 0, 0, 0, 0)
+    mw_c(4, pool, 0, 0, 0)
+    return 0
+}
+
+# --- sound -----------------------------------------------------------------------
+#
+# An audio queue of AudioToolbox: buffers that the system plays one after the other.
+# It says which one it has done by calling something, on a thread of its own. That is
+# a function of C here that does nothing (getpid), in the form that Apple calls a
+# block; what is over, the clock of the queue tells. It counts moments since the
+# start, also those in which there was nothing to play.
+
+alloc MS_BUFFERS := 64
+alloc MS_TARGET_MS := 500      # how much sound waits in the queue
+
+alloc ms_queue := 0
+alloc ms_calls := 0            # the addresses of the functions, in the order of mac_snd_open
+alloc ms_buffers := 0          # for each: where it is, and the moment at which it is over
+alloc ms_time := 0             # an AudioTimeStamp, and what else needs an address
+alloc ms_rate := 0
+alloc ms_frame := 0            # bytes for one moment: 2 a channel
+alloc ms_most := 0             # how much goes into a buffer
+alloc ms_end := 0              # the moment at which all that was written is over
+alloc ms_written := 0          # moments of sound in all
+alloc ms_heard := 0
+alloc ms_paused := 0           # 1, and since when
+alloc ms_since := 0
+alloc ms_skipped := 0          # moments in which it was paused
+
+proc ms_c(which, a, b, c, d, e) {
+    return mac_int(__ccall(__peek64(ms_calls + which * 8), a, b, c, d, e, 0, 0))
+}
+
+# The clock of the queue.
+proc ms_clock() {
+    __memset(ms_time, 0, 64)
+    if ms_c(6, ms_queue, 0, ms_time, 0, 0) != 0 or (__peek32(ms_time + 56) & 1) == 0 { return ms_skipped }
+    alloc t := __f2i(__peek64(ms_time))
+    return t < ms_skipped ? ms_skipped : t
+}
+
+# The moment that is heard just now. It also works out how much of what was written
+# has been.
+proc ms_now() {
+    alloc now := ms_paused ? ms_since : ms_clock() - ms_skipped
+    alloc left := ms_end > now ? ms_end - now : 0
+    if ms_written - left > ms_heard { ms_heard := ms_written - left }
+    return now
+}
+
+# Open a stream. Returns 0, or a string that says what went wrong.
+proc mac_snd_open(rate, channels) {
+    if ms_calls == 0 {
+        mac_library(LIBC_DLOPEN, "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" + S_DATA, 2)
+        alloc calls := rt_alloc(80)
+        __poke64(calls, mw_function("AudioQueueNewOutputWithDispatchQueue"))
+        __poke64(calls + 8, mw_function("AudioQueueAllocateBuffer"))
+        __poke64(calls + 16, mw_function("AudioQueueEnqueueBuffer"))
+        __poke64(calls + 24, mw_function("AudioQueueStart"))
+        __poke64(calls + 32, mw_function("AudioQueuePause"))
+        __poke64(calls + 40, mw_function("AudioQueueDispose"))
+        __poke64(calls + 48, mw_function("AudioQueueGetCurrentTime"))
+        __poke64(calls + 56, mw_function("dispatch_get_global_queue"))
+        __poke64(calls + 64, mw_function("_NSConcreteGlobalBlock"))
+        __poke64(calls + 72, mw_function("getpid"))
+        alloc i := 0
+        loop i < 10 {
+            if __peek64(calls + i * 8) == 0 {
+                rt_free(calls, 80)
+                return "the libraries of macOS for sound are not there"
+            }
+            i := i + 1
+        }
+        ms_calls := calls
+        ms_buffers := rt_alloc(MS_BUFFERS * 16)
+        ms_time := rt_alloc(160)
+        # The block: whose it is, that it is global, what to call, and how large it is.
+        __memset(ms_time, 0, 160)
+        __poke64(ms_time + 64, __peek64(calls + 64))
+        __poke32(ms_time + 72, 0x10000000)
+        __poke64(ms_time + 80, __peek64(calls + 72))
+        __poke64(ms_time + 88, ms_time + 96)
+        __poke64(ms_time + 104, 32)
+    }
+    __memset(ms_buffers, 0, MS_BUFFERS * 16)
+    ms_rate := rate
+    ms_frame := channels * 2
+    ms_most := (rate // 8 + 1) * ms_frame
+    ms_end := 0
+    ms_written := 0
+    ms_heard := 0
+    ms_paused := 0
+    ms_skipped := 0
+    # An AudioStreamBasicDescription: "lpcm", whole numbers with a sign, packed.
+    alloc format := ms_time + 112
+    __poke64(format, __i2f(rate))
+    __poke32(format + 8, 0x6C70636D)
+    __poke32(format + 12, 12)
+    __poke32(format + 16, ms_frame)
+    __poke32(format + 20, 1)
+    __poke32(format + 24, ms_frame)
+    __poke32(format + 28, channels)
+    __poke32(format + 32, 16)
+    __poke32(format + 36, 0)
+    alloc queue := __ccall(__peek64(ms_calls + 56), 0, 0, 0, 0, 0, 0, 0)
+    if ms_c(0, ms_time, format, 0, queue, ms_time + 64) != 0 { return "macOS would not make a sound queue" }
+    ms_queue := __peek64(ms_time)
+    if ms_c(3, ms_queue, 0, 0, 0, 0) != 0 {
+        ms_c(5, ms_queue, 1, 0, 0, 0)
+        ms_queue := 0
+        return "there is nothing here that plays sound"
+    }
+    return 0
+}
+
+# How many bytes the stream will take now.
+proc mac_snd_room() {
+    alloc now := ms_now()
+    alloc free := 0
+    alloc i := 0
+    loop i < MS_BUFFERS {
+        if __peek64(ms_buffers + i * 16 + 8) <= now { free := free + ms_most }
+        i := i + 1
+    }
+    alloc waits := ms_end > now ? ms_end - now : 0
+    alloc room := (ms_rate * MS_TARGET_MS // 1000 - waits) * ms_frame
+    if room < 0 { return 0 }
+    return room < free ? room : free
+}
+
+proc mac_snd_write(p, n) {
+    alloc now := ms_now()
+    alloc i := 0
+    loop i < MS_BUFFERS and n > 0 {
+        alloc slot := ms_buffers + i * 16
+        i := i + 1
+        if __peek64(slot + 8) > now { continue }
+        if __peek64(slot) == 0 {
+            if ms_c(1, ms_queue, ms_most, ms_time, 0, 0) != 0 { return -1 }
+            __poke64(slot, __peek64(ms_time))
+        }
+        # An AudioQueueBuffer: how much fits, where, and how much is in it.
+        alloc buffer := __peek64(slot)
+        alloc part := n < ms_most ? n : ms_most
+        __memcpy(__peek64(buffer + 8), p, part)
+        __poke32(buffer + 16, part)
+        if ms_c(2, ms_queue, buffer, 0, 0, 0) != 0 { return -1 }
+        # When the queue has run dry, this begins now, and not when it was looked at above: a
+        # busy computer may have let time go by.
+        alloc begins := ms_now()
+        if ms_end < begins { ms_end := begins }
+        ms_end := ms_end + part // ms_frame
+        ms_written := ms_written + part // ms_frame
+        # The system may begin a little later than it could, so the buffer rests for a while.
+        __poke64(slot + 8, ms_end + ms_rate // 10)
+        p := p + part
+        n := n - part
+    }
+    return 0
+}
+
+proc mac_snd_played() {
+    ms_now()
+    return ms_heard
+}
+
+proc mac_snd_pause(on) {
+    if on == ms_paused { return 0 }
+    if on {
+        ms_since := ms_now()
+        ms_c(4, ms_queue, 0, 0, 0, 0)
+        ms_paused := 1
+        return 0
+    }
+    # Whether its clock has stood still meanwhile or not.
+    alloc went := ms_clock() - ms_skipped - ms_since
+    if went > 0 { ms_skipped := ms_skipped + went }
+    ms_paused := 0
+    return ms_c(3, ms_queue, 0, 0, 0, 0)
+}
+
+proc mac_snd_close() {
+    if ms_queue != 0 { ms_c(5, ms_queue, 1, 0, 0, 0) }
+    ms_queue := 0
+    return 0
 }

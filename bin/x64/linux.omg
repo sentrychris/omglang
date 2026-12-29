@@ -108,6 +108,9 @@ alloc SYS_READLINKAT := 267
 alloc SYS_FCHMODAT := 268
 alloc SYS_PPOLL := 271
 alloc SYS_UTIMENSAT := 280
+alloc SYS_EPOLL_CTL := 233
+alloc SYS_EPOLL_PWAIT := 281
+alloc SYS_EPOLL_CREATE1 := 291
 alloc SYS_ACCEPT4 := 288
 alloc SYS_SIGNALFD4 := 289
 alloc SYS_DUP3 := 292
@@ -117,6 +120,7 @@ alloc SYS_SECCOMP := 317
 alloc SYS_GETRANDOM := 318
 alloc SYS_MEMFD_CREATE := 319
 alloc SYS_EXECVEAT := 322
+alloc SYS_PIDFD_OPEN := 434
 alloc SYS_FCHMODAT2 := 452
 
 alloc EPERM := 1
@@ -124,26 +128,55 @@ alloc ENOENT := 2
 alloc ESRCH := 3
 alloc EINTR := 4
 alloc EIO := 5
+alloc ENXIO := 6
+alloc ENOEXEC := 8
+alloc EBADARCH := 8            # macOS has a number of its own for a program of another processor
 alloc EBADF := 9
 alloc EAGAIN := 11
+alloc ENOMEM := 12
 alloc EACCES := 13
+alloc EBUSY := 16
 alloc EEXIST := 17
+alloc EXDEV := 18
+alloc ENODEV := 19
 alloc ENOTDIR := 20
 alloc EISDIR := 21
 alloc EINVAL := 22
+alloc E_NO_LINK := 22                # what readlink says of anything else
+alloc ENFILE := 23
+alloc EMFILE := 24
+alloc ENOTTY := 25
+alloc ETXTBSY := 26
 alloc EFBIG := 27
 alloc ENOSPC := 28
+alloc EROFS := 30
 alloc EPIPE := 32
 alloc ENOSYS := 38
+alloc ENOTEMPTY := 39
 alloc ELOOP := 40
+alloc EIDRM := 43
+alloc EPROTONOSUPPORT := 93
 alloc ENOTSUP := 95
 alloc EAFNOSUPPORT := 97
 alloc EADDRINUSE := 98
+alloc EADDRNOTAVAIL := 99
+alloc ENETDOWN := 100
+alloc ENETUNREACH := 101
+alloc ECONNABORTED := 103
+alloc ECONNRESET := 104
+alloc ENOBUFS := 105
+alloc ENOTCONN := 107
+alloc ESHUTDOWN := 108
 alloc ETIMEDOUT := 110
 alloc ECONNREFUSED := 111
+alloc EHOSTDOWN := 112
+alloc EHOSTUNREACH := 113
 alloc EINPROGRESS := 115
+alloc ENOMEDIUM := 123          # no disc or card in the drive; macOS has no such number
+alloc EUCLEAN := 117            # a file system with something wrong in it
 alloc EDQUOT := 122
-alloc E_NO_HOST := 1000        # ours: a host name that cannot be resolved
+alloc E_NO_HOST := 1000        # ours: a host name that has no address
+alloc E_NO_ANSWER := 1001      # ours: no name server answered
 
 alloc SIGCONT := 18
 # What wait4 and waitid are asked, and what they say.
@@ -284,8 +317,13 @@ proc os_is_full(code) {
     return code == ENOSPC or code == EDQUOT or code == EFBIG
 }
 
+# What is said about an error that ends the program.
+proc os_say(p, n) {
+    return os_write_all(2, p, n)
+}
+
 proc os_die(text) {
-    os_write_all(2, text + S_DATA, __peek64(text + S_BYTES))
+    os_say(text + S_DATA, __peek64(text + S_BYTES))
     return os_exit(1)
 }
 
@@ -298,6 +336,15 @@ proc os_alloc(size) {
         os_die("out of memory\n")
     }
     return p
+}
+
+# Whether os_alloc would get so much.
+proc os_has_room(size) {
+    alloc p := os_pages(size)
+    if os_failed(p) and rt_spare_empty() { p := os_pages(size) }
+    if os_failed(p) { return false }
+    os_free(p, size)
+    return true
 }
 
 proc os_pages(size) {
@@ -333,15 +380,12 @@ proc os_heap(size) {
 }
 
 # The same for memory that copies of the program (fork) have together: what one
-# writes here, the others see.
+# writes here, the others see. 0: there is not so much.
 proc os_share(size) {
     # PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS
     alloc p := __syscall(SYS_MMAP, 0, size, 3, 33, -1, 0)
     if os_failed(p) and rt_spare_empty() { p := __syscall(SYS_MMAP, 0, size, 3, 33, -1, 0) }
-    if os_failed(p) {
-        os_die("out of memory\n")
-    }
-    return p
+    return os_failed(p) ? 0 : p
 }
 
 # The same pages and more behind them, perhaps somewhere else, or 0. `large`: with
@@ -364,22 +408,25 @@ proc os_segment_make(n) {
     return os_sys3(SYS_SHMGET, 0, n, 896)              # IPC_PRIVATE; IPC_CREAT, for the user alone
 }
 
-# Where the segment is from now on, or an errno below 0. How long it is goes to the
+# Where the segment is from now on, or an errno below 0: EIDRM when there is none
+# with that number, which the system calls EINVAL. How long it is goes to the
 # cell at `size`. Unmapping all of it lets go of it.
 proc os_segment_open(id, size) {
-    if id < 0 or id >> 31 { return 0 - EINVAL }
+    if id < 0 or id >> 31 { return 0 - EIDRM }
     alloc about := rt_alloc(128)                       # struct shmid_ds
     alloc r := os_sys3(SYS_SHMCTL, id, 2, about)       # IPC_STAT
     # Linux still gives one that was removed as long as somebody has it.
     if r == 0 and __peek16(about + SHM_MODE) & 512 { r := 0 - EINVAL }      # SHM_DEST
     __poke64(size, __peek64(about + SHM_BYTES))
     rt_free(about, 128)
+    if r == 0 - EINVAL { return 0 - EIDRM }
     return r < 0 ? r : os_sys3(SYS_SHMAT, id, 0, 0)
 }
 
 proc os_segment_remove(id) {
-    if id < 0 or id >> 31 { return 0 - EINVAL }
-    return os_sys3(SYS_SHMCTL, id, 0, 0)               # IPC_RMID
+    if id < 0 or id >> 31 { return 0 - EIDRM }
+    alloc r := os_sys3(SYS_SHMCTL, id, 0, 0)           # IPC_RMID
+    return r == 0 - EINVAL ? 0 - EIDRM : r
 }
 
 # Let go of memory that programs have together.
@@ -486,6 +533,7 @@ proc os_getcwd() {
 # What the system says about error `code`.
 proc os_err_text(code) {
     if code == E_NO_HOST { return "cannot resolve the host name" }
+    if code == E_NO_ANSWER { return "cannot resolve the host name, no name server has an answer" }
     if OS_MAC { return mac_error_text(code) }
     if code == 1 { return "Operation not permitted" }
     if code == 2 { return "No such file or directory" }
@@ -512,6 +560,7 @@ proc os_err_text(code) {
     if code == 36 { return "File name too long" }
     if code == 39 { return "Directory not empty" }
     if code == 40 { return "Too many levels of symbolic links" }
+    if code == 43 { return "Identifier removed" }
     if code == 90 { return "Message too long" }
     if code == 95 { return "Operation not supported" }
     if code == 97 { return "Address family not supported by protocol" }
@@ -523,6 +572,31 @@ proc os_err_text(code) {
     if code == 111 { return "Connection refused" }
     if code == 113 { return "No route to host" }
     return "error"
+}
+
+# What a program would act on when the system says `code`: the second part of
+# the kind of the error, the same words on every system (ADR 93), or "" when
+# there is none for it. macho.omg gives the constants the numbers of macOS.
+proc os_err_part(code) {
+    if code < 0 { return "NotFound" }                 # os_path_why
+    if code == ENOENT or code == ESRCH or code == ENXIO or code == ENODEV or code == EIDRM or code == ENOMEDIUM or code == E_NO_HOST { return "NotFound" }
+    if code == EEXIST { return "Exists" }
+    if code == EACCES or code == EPERM or code == EROFS { return "Denied" }
+    if code == EISDIR or code == ENOTDIR or code == ENOTTY or code == ENOEXEC or code == EBADARCH or code == ELOOP { return "WrongKind" }
+    if code == ENOTEMPTY { return "NotEmpty" }
+    if os_is_full(code) { return "Full" }
+    if code == EBUSY or code == ETXTBSY or code == EADDRINUSE { return "Busy" }
+    if code == EXDEV { return "OtherDisk" }
+    # EAGAIN is one more process than allowed: a call that would have had to
+    # wait is no error (os_would_block).
+    if code == EMFILE or code == ENFILE or code == ENOMEM or code == EAGAIN or code == ENOBUFS { return "Limit" }
+    if code == ECONNREFUSED { return "Refused" }
+    if code == EPIPE or code == ECONNRESET or code == ECONNABORTED or code == ENOTCONN or code == ESHUTDOWN { return "Closed" }
+    if code == ENETUNREACH or code == EHOSTUNREACH or code == ENETDOWN or code == EHOSTDOWN or code == EADDRNOTAVAIL { return "Unreachable" }
+    if code == ETIMEDOUT or code == E_NO_ANSWER { return "Timeout" }
+    if code == EIO or code == EUCLEAN { return "Damaged" }
+    if code == ENOSYS or code == ENOTSUP or code == EAFNOSUPPORT or code == EPROTONOSUPPORT { return "Unsupported" }
+    return ""
 }
 
 proc os_is_abs(path) {
@@ -594,7 +668,7 @@ proc os_open_dir(at, path) {
 proc os_own_stream(which, kind) {
     alloc r := os_sys3(SYS_FCNTL, which, F_GETFL, 0)
     if r < 0 {
-        return r
+        return r                                            # EBADF: nobody gave one with that number
     }
     alloc way := r & 3                                      # O_ACCMODE
     if way != 2 and way != (kind == 1 or kind == 2 or kind == 4) {
@@ -604,6 +678,11 @@ proc os_own_stream(which, kind) {
 }
 
 proc os_close(fd) {
+    if OS_MAC {
+        if rt_watched_n > 0 { rt_watch_over(fd, 1) }
+    } elif fd < os_known_room and fd >= 0 {
+        os_known_over(fd)
+    }
     return os_sys1(SYS_CLOSE, fd)
 }
 
@@ -887,6 +966,15 @@ proc os_exists(at, path) {
     return os_mode(at, path + S_DATA) >= 0
 }
 
+# Why something about a path failed, `code` being what the system says. For a
+# name below a file ("notes.txt/one") that is ENOTDIR here, as for a file where
+# a folder has to be: but nothing has such a name. Nor is there "/dev/fd/7" when
+# nobody gave this program a descriptor with that number (EBADF). Then the answer
+# is -code: the kind of the error is NotFound, its words are those of the system.
+proc os_path_why(at, path, code) {
+    return code == EBADF or code == ENOTDIR and os_mode(at, path + S_DATA) < 0 ? 0 - code : code
+}
+
 proc os_is_dir(at, path) {
     alloc mode := os_mode(at, path + S_DATA)
     return mode >= 0 and (mode & 61440) == 16384
@@ -955,7 +1043,7 @@ proc os_chmod(at, path, mode) {
     alloc buf := rt_alloc(160)
     r := os_sys2(SYS_FSTAT, fd, buf)
     if r == 0 and (__peek32(buf + ST_MODE) & 61440) == 40960 {
-        r := 0 - ELOOP
+        r := 0 - ENOTSUP                   # what newer ones say
     }
     if r == 0 {
         r := os_sys2(SYS_FCHMOD, fd, mode)
@@ -996,13 +1084,16 @@ proc os_getpid() {
     return os_sys1(SYS_GETPID, 0)
 }
 
-# The path of the running program, or 0.
+# The path of the running program, or 0. One that os_exec_image() started is no
+# file; the system calls it "/memfd:NAME (deleted)", and NAME is the path of omg.
 proc os_exe_path() {
     if OS_MAC { return mac_exe_path() }
     alloc buf := rt_alloc(4096)
     alloc n := __syscall(SYS_READLINKAT, OS_HERE, "/proc/self/exe" + S_DATA, buf, 4095, 0, 0)
     alloc s := 0
-    if n > 0 {
+    if n > 18 and __peek64(buf) == __peek64("/memfd:/" + S_DATA) {
+        s := rt_str_from(buf + 7, n - 17)
+    } elif n > 0 {
         s := rt_str_from(buf, n)
     }
     rt_free(buf, 4096)
@@ -1123,9 +1214,13 @@ proc os_cstr_len(p) {
 }
 
 # Become the program whose ELF file these n bytes are, with the arguments
-# and the environment of this one. Returns only on failure.
-proc os_exec_image(p, n) {
-    alloc fd := os_sys2(SYS_MEMFD_CREATE, "omg program" + S_DATA, 1)     # closed by the exec
+# and the environment of this one. `name` is what os_exe_path() says there. The
+# system takes 249 bytes. Returns only on failure.
+proc os_exec_image(p, n, name) {
+    alloc fd := os_sys2(SYS_MEMFD_CREATE, name, 1)     # closed by the exec
+    if fd == 0 - EINVAL {
+        fd := os_sys2(SYS_MEMFD_CREATE, "omg program" + S_DATA, 1)
+    }
     if fd < 0 {
         return fd
     }
@@ -1146,7 +1241,8 @@ proc os_execvp(argv, envp) {
     alloc i := 0
     loop i < flen {
         if __peek8(file + i) == 47 {
-            return os_sys3(SYS_EXECVE, file, argv, envp)
+            alloc r := os_sys3(SYS_EXECVE, file, argv, envp)
+            return r == 0 - ENOTDIR ? 0 - ENOENT : r       # a name below a file
         }
         i := i + 1
     }
@@ -1258,47 +1354,27 @@ proc os_exit_code(status) {
     return code
 }
 
-# The children fork() made. A program does not wait for them, so the
-# ones that have ended are cleared away here, each time it makes another.
-# (Telling the system to do that would also lose the exit codes of
-# processes that are waited for.)
-alloc os_kids := 0
-alloc os_kids_n := 0
-alloc os_kids_cap := 0
-
-proc os_kids_clear() {
-    alloc i := 0
-    loop i < os_kids_n {
-        if __syscall(SYS_WAIT4, __peek64(os_kids + i * 8), 0, 1, 0, 0, 0) != 0 {
-            os_kids_n := os_kids_n - 1
-            __poke64(os_kids + i * 8, __peek64(os_kids + os_kids_n * 8))
-        } else {
-            i := i + 1
-        }
+# Has this copy ended? Then `out` gets what os_process_wait gives. Asking clears it away. (Telling
+# the system to do that by itself would also lose the exit codes of processes that are waited for.)
+proc os_kid_over(p, out) {
+    alloc r := __syscall(SYS_WAIT4, p, out, 1, 0, 0, 0)
+    if r == p {
+        os_wait_status(__peek32(out), out)
+        return 1
     }
-    return 0
+    if r == 0 or r == 0 - EINTR { return 0 }
+    __poke64(out, HAS_ENDED)               # somebody else has seen it
+    __poke64(out + 8, 255)
+    return 1
 }
 
 # fork(): 0 in the child, the child's id in the parent.
 proc os_fork() {
-    os_kids_clear()
-    if os_kids_n == os_kids_cap {
-        alloc cap := os_kids_cap * 2 + 16
-        alloc bigger := rt_alloc(cap * 8)
-        __memcpy(bigger, os_kids, os_kids_n * 8)
-        if os_kids != 0 {
-            rt_free(os_kids, os_kids_cap * 8)
-        }
-        os_kids := bigger
-        os_kids_cap := cap
-    }
+    rt_kids_clear()
     alloc pid := os_clone()
-    if pid > 0 {
-        __poke64(os_kids + os_kids_n * 8, pid)
-        os_kids_n := os_kids_n + 1
-    }
+    if pid > 0 { rt_kid_add(pid, pid) }
     if pid == 0 {
-        os_kids_n := 0
+        rt_kids_n := 0
         if os_sigfd > 0 {
             # That one is the parent's: what is changed here would be changed
             # for both.
@@ -1867,6 +1943,12 @@ proc os_filter_call(at, x64, arm) {
 # with what os_wait_status says at `out`, 0 when nothing happened, or a
 # negative errno.
 proc os_process_wait(p, timeout, out, all) {
+    if rt_co_task != 0 and timeout != 0 {
+        # Looking now and then is not needed where the system tells of the end of a process.
+        alloc r := all ? 0 : os_process_told(p, timeout)
+        if r < 0 { return r }
+        if r != 0 { timeout := 0 } elif timeout < 0 { timeout := FAR_AWAY }
+    }
     alloc look := timeout >= 0             # 1: WNOHANG
     alloc how := all ? look | WAIT_EVERYTHING : look
     alloc nap := 1
@@ -1888,7 +1970,7 @@ proc os_process_wait(p, timeout, out, all) {
             if nap > timeout {
                 nap := timeout
             }
-            os_sleep_ms(nap)
+            if rt_nap(nap) == 0 - E_STOPPED { return 0 - E_STOPPED }
             # By the clock: a nap can take much longer than it should.
             timeout := until - os_clock_ms()
             if timeout < 0 { timeout := 0 }
@@ -1898,6 +1980,23 @@ proc os_process_wait(p, timeout, out, all) {
         }
     }
     return 0
+}
+
+alloc FAR_AWAY := 1000000000000000
+
+# Stand still until process p, a child, has ended. 1: it has, or the time is up. 0: the
+# system cannot tell.
+proc os_process_told(p, timeout) {
+    if OS_MAC { return 0 }
+    alloc fd := os_sys2(SYS_PIDFD_OPEN, p, 0)
+    if fd < 0 { return 0 }
+    alloc cell := rt_alloc(8)
+    os_poll_set(cell, 0, fd, 1, 0)
+    alloc r := 0 - EINTR
+    loop r == 0 - EINTR { r := rt_poll(cell, 1, timeout) }
+    rt_free(cell, 8)
+    os_close(fd)
+    return r < 0 ? r : 1
 }
 
 # Ask process p to end (SIGTERM), or end it (SIGKILL).
@@ -2578,6 +2677,7 @@ alloc ADDR_LEN := 28                             # where the length is: 16 or 28
 alloc ADDRS_MAX := 16                            # and at most 8 of each family
 alloc os_addrs := 0
 alloc os_addrs_n := 0
+alloc os_no_host := 1000        # why there are none: E_NO_HOST, E_NO_ANSWER, or what the system said
 
 # Add the address at p for a port: 4 bytes of IPv4 (family 2), or 16 of
 # IPv6 (family 10) and then 4 with the number of the network card that a
@@ -2884,6 +2984,8 @@ proc os_dns_ask(server, host, family, port) {
                 p := p + 1 + len
             }
             start := i + 1
+        } elif __peek8(host + S_DATA + i) == 58 {
+            bad := 1                             # half an address: not every server answers to that
         }
         i := i + 1
     }
@@ -2899,6 +3001,8 @@ proc os_dns_ask(server, host, family, port) {
     alloc s := os_sys3(SYS_SOCKET, __peek16(server), 2 | O_CLOEXEC, 0)      # SOCK_DGRAM
     if s < 0 {
         rt_free(m, 2560)
+        # A server with IPv6 where there is none is as good as one that is silent.
+        if s != 0 - EAFNOSUPPORT { os_no_host := 0 - s }
         return DNS_NO_ANSWER
     }
     alloc result := DNS_NO_ANSWER
@@ -2913,7 +3017,7 @@ proc os_dns_ask(server, host, family, port) {
             __poke32(pfd, s)
             __poke16(pfd + 4, POLLIN)
             __poke16(pfd + 6, 0)
-            alloc r := os_poll(pfd, 1, left)
+            alloc r := rt_poll(pfd, 1, left)
             if r == 0 - EINTR {
                 continue
             }
@@ -3033,6 +3137,15 @@ proc os_dns_lookup(host, family, port) {
     return said
 }
 
+proc os_has_colon(p, n) {
+    alloc i := 0
+    loop i < n {
+        if __peek8(p + i) == 58 { return 1 }
+        i := i + 1
+    }
+    return 0
+}
+
 # Collect the addresses of a host in os_addrs. Returns 1 when its IPv6
 # addresses were not asked for: they are only wanted when there is no
 # connection to one of the others, and asking takes time.
@@ -3041,6 +3154,7 @@ proc os_find_host(host, port) {
         os_addrs := rt_alloc(ADDRS_MAX * ADDR_SIZE)
     }
     os_addrs_n := 0
+    os_no_host := E_NO_HOST
     if rt_str_has_nul(host) {
         return 0
     }
@@ -3049,6 +3163,11 @@ proc os_find_host(host, port) {
         return 0
     }
     if os_addr_literal(host + S_DATA, n, port) {
+        return 0
+    }
+    if OS_MAC == 0 and os_has_colon(host + S_DATA, n) {
+        # A wrong address, as "::1::". No name has a colon in it, so no server has to
+        # say so, which can take it longer than anybody waits.
         return 0
     }
     if rt_str_eq(host, "localhost") {
@@ -3063,8 +3182,10 @@ proc os_find_host(host, port) {
     }
     alloc said := os_dns_lookup(host, 2, port)
     if said == DNS_NONE {
-        os_dns_lookup(host, 10, port)
+        said := os_dns_lookup(host, 10, port)
+        if said == DNS_FOUND { return 0 }
     }
+    if said == DNS_NO_ANSWER and os_no_host == E_NO_HOST { os_no_host := E_NO_ANSWER }
     return said == DNS_FOUND
 }
 
@@ -3072,7 +3193,7 @@ proc os_tcp_listen(host, port) {
     # No name is every address of this machine.
     os_find_host(__peek64(host + S_BYTES) == 0 ? "0.0.0.0" : host, port)
     if os_addrs_n == 0 {
-        return 0 - E_NO_HOST
+        return 0 - os_no_host
     }
     alloc s := os_sys3(SYS_SOCKET, __peek16(os_addrs), 1 | O_CLOEXEC, 0)
     if s >= 0 {
@@ -3260,7 +3381,7 @@ proc os_connected(s, ms) {
         __poke32(cell, s)
         __poke16(cell + 4, POLLOUT)
         __poke16(cell + 6, 0)
-        r := os_poll(cell, 1, ms)
+        r := rt_poll(cell, 1, ms)
         if r != 0 - EINTR {
             break
         }
@@ -3291,7 +3412,7 @@ proc os_tcp_connect(host, port, ms) {
         ms := -1
     }
     alloc end := os_clock_ms() + ms
-    alloc s := 0 - E_NO_HOST
+    alloc s := 0 - os_no_host
     alloc i := 0
     loop i < os_addrs_n {
         alloc left := ms
@@ -3326,14 +3447,14 @@ proc os_connect_to(a, ms) {
     if s < 0 {
         return s
     }
-    if ms >= 0 {
+    if ms >= 0 or rt_co_task != 0 {
         os_tcp_nonblocking(s, 1)
     }
     alloc r := os_sys3(SYS_CONNECT, s, a, __peek32(a + ADDR_LEN))
     if r == 0 - EINPROGRESS {
         r := os_connected(s, ms)
     }
-    if ms >= 0 {
+    if ms >= 0 or rt_co_task != 0 {
         os_tcp_nonblocking(s, 0)
     }
     if r < 0 {
@@ -3485,7 +3606,7 @@ proc os_join_group(s, sa) {
 proc os_udp_open(host, port, icmp) {
     os_find_host(__peek64(host + S_BYTES) == 0 ? "0.0.0.0" : host, port)
     if os_addrs_n == 0 {
-        return 0 - E_NO_HOST
+        return 0 - os_no_host
     }
     if OS_MAC and icmp { return 0 - ENOTSUP }
     # IPPROTO_ICMP, IPPROTO_ICMPV6
@@ -3518,11 +3639,15 @@ proc os_udp_open(host, port, icmp) {
 proc os_udp_send(s, host, port, p, n) {
     os_find_host(host, port)
     if os_addrs_n == 0 {
-        return 0 - E_NO_HOST
+        return 0 - os_no_host
     }
     alloc sa := rt_alloc(32)
     __poke32(sa + 28, 28)
-    os_sys3(SYS_GETSOCKNAME, s, sa, sa + 28)
+    alloc r := os_sys3(SYS_GETSOCKNAME, s, sa, sa + 28)
+    if r < 0 {
+        rt_free(sa, 32)
+        return r
+    }
     alloc family := __peek16(sa)
     alloc to := 0
     alloc i := 0
@@ -3541,7 +3666,7 @@ proc os_udp_send(s, host, port, p, n) {
         __poke32(sa + 20, __peek32(os_addrs + 4))
         to := sa
     }
-    alloc r := 0 - EAFNOSUPPORT
+    r := 0 - EAFNOSUPPORT
     if to != 0 {
         r := 0 - EINTR
         loop r == 0 - EINTR {
@@ -3704,12 +3829,19 @@ proc os_poll_wait(arr, n, timeout) {
     } elif timeout > 2147483647 {
         timeout := 2147483647
     }
-    alloc r := os_poll(arr, count, timeout)
+    alloc r := rt_poll(arr, count, timeout)
     if r == 0 - EINTR {
         return 0
     }
     return r
 }
+
+# What was put into entry i, and where it is. os_poll_lost: its file is not there any more.
+proc os_poll_entry(arr, i) { return arr + i * 8 }
+proc os_poll_fd(arr, i, n) { return __peek32(arr + i * 8) }
+proc os_poll_want(arr, i) { return __peek16(arr + i * 8 + 4) == POLLIN ? 1 : 2 }
+proc os_poll_sock(arr, i) { return 1 }
+proc os_poll_lost(entry) { return __poke32(entry, 2147483647) }
 
 # Did a signal that the program counts end this wait?
 proc os_poll_signalled(arr, n) {
@@ -3728,6 +3860,138 @@ proc os_poll_got(arr, i) {
         return 1
     }
     return 2
+}
+
+# --- waiting for the files of many tasks (coroutines.omg) ---------------------------
+#
+# Each descriptor that a task has waited for is told to the system once (epoll), and it
+# speaks up when something changes there: EPOLLET. That is enough because everybody
+# tries first, and waits only when the system has said that there is nothing. A
+# report too many does no harm: whoever is woken tries again.
+#
+# os_known has three words for each descriptor: the first and the last Wait of those that
+# wait for it, and whether the system knows it. (On macOS epoll is kqueue: macos.omg.)
+
+alloc os_known := 0
+alloc os_known_room := 0       # so many descriptors
+alloc KNOWN_SIZE := 24
+alloc os_ep := -1
+alloc os_ep_events := 0
+alloc EP_EVENTS := 256
+alloc EP_EVENT := OS_ARM64 ? 16 : 12       # struct epoll_event: what happened, 32 bits, and our word
+alloc EP_DATA := OS_ARM64 ? 8 : 4
+
+proc os_watches() { return 1 }
+
+# The addresses that a name was found to have are in one place, and a task that waits for a
+# connection needs its own until then.
+proc os_names_aside(c) {
+    c := Co(c)
+    c.names := os_addrs
+    c.names_n := os_addrs_n
+    os_addrs := 0
+    return 0
+}
+
+proc os_names_back(c) {
+    if os_addrs != 0 { rt_free(os_addrs, ADDRS_MAX * ADDR_SIZE) }
+    os_addrs := Co(c).names
+    os_addrs_n := Co(c).names_n
+    return 0
+}
+
+# This one waits. 0 when the system says that its file never makes anybody wait.
+proc os_watch(w) {
+    w := Wait(w)
+    if w.fd >= os_known_room {
+        alloc room := os_known_room * 2 + 256
+        loop room <= w.fd { room := room * 2 }
+        alloc more := rt_alloc(room * KNOWN_SIZE)
+        __memset(more, 0, room * KNOWN_SIZE)
+        if os_known_room > 0 {
+            __memcpy(more, os_known, os_known_room * KNOWN_SIZE)
+            rt_free(os_known, os_known_room * KNOWN_SIZE)
+        }
+        os_known := more
+        os_known_room := room
+    }
+    if os_ep < 0 {
+        os_ep := os_sys1(SYS_EPOLL_CREATE1, O_CLOEXEC)
+        if os_ep < 0 { return 0 }
+        if os_ep_events == 0 { os_ep_events := rt_alloc(EP_EVENTS * EP_EVENT) }
+    }
+    alloc at := os_known + w.fd * KNOWN_SIZE
+    if __peek64(at + 16) == 0 {
+        __poke32(os_ep_events, 0x80002005)                  # EPOLLET, EPOLLRDHUP, EPOLLIN, EPOLLOUT
+        __poke64(os_ep_events + EP_DATA, w.fd)
+        alloc r := __syscall(SYS_EPOLL_CTL, os_ep, 1, w.fd, os_ep_events, 0, 0)
+        if r < 0 and r != 0 - EEXIST { return 0 }
+        __poke64(at + 16, 1)
+    }
+    alloc last := Wait(__peek64(at + 8))
+    w.before := last
+    w.next := 0
+    if last == 0 { __poke64(at, w) } else { last.next := w }
+    __poke64(at + 8, w)
+    return 1
+}
+
+proc os_unwatch(w) {
+    w := Wait(w)
+    alloc at := os_known + w.fd * KNOWN_SIZE
+    if w.before == 0 { __poke64(at, w.next) } else { w.before.next := w.next }
+    if w.next == 0 { __poke64(at + 8, w.before) } else { w.next.before := w.before }
+    return 0
+}
+
+# Wait up to `ms` milliseconds for all of them, and tell rt_co_can() of those that can go on.
+proc os_watched(ms) {
+    if ms > 2147483647 { ms := 2147483647 }
+    alloc n := __syscall(SYS_EPOLL_PWAIT, os_ep, os_ep_events, EP_EVENTS, ms, 0, 8)
+    alloc i := 0
+    loop i < n {
+        alloc event := os_ep_events + i * EP_EVENT
+        alloc got := __peek32(event)
+        alloc can := got & 0x2019 != 0                     # IN, ERR, HUP, RDHUP
+        if got & 0x1C { can := can | 2 }                   # OUT, ERR, HUP
+        alloc at := os_known + __peek64(event + EP_DATA) * KNOWN_SIZE
+        alloc w := Wait(__peek64(at))
+        loop w != 0 {
+            if w.want & can {
+                rt_co_can(w.task)                          # which takes all its Waits away
+                w := Wait(__peek64(at))
+            } else {
+                w := w.next
+            }
+        }
+        i := i + 1
+    }
+    return 0
+}
+
+# This descriptor is closed, so whoever waits for it finds that out.
+proc os_known_over(fd) {
+    alloc at := os_known + fd * KNOWN_SIZE
+    __poke64(at + 16, 0)
+    loop __peek64(at) != 0 { rt_co_closed(__peek64(at)) }
+    return 0
+}
+
+# In a copy of the program: what the system knows is what the first program waits for.
+proc os_known_forget() {
+    if os_ep < 0 { return 0 }
+    alloc fd := 0
+    loop fd < os_known_room {
+        loop __peek64(os_known + fd * KNOWN_SIZE) != 0 { rt_co_let_wait(Wait(__peek64(os_known + fd * KNOWN_SIZE)).task) }
+        fd := fd + 1
+    }
+    alloc ep := os_ep
+    os_ep := -1
+    os_close(ep)
+    alloc room := os_known_room
+    os_known_room := 0
+    rt_free(os_known, room * KNOWN_SIZE)
+    return 0
 }
 
 # --- a window -------------------------------------------------------------------
@@ -4390,6 +4654,7 @@ proc xw_answer_ping(e) {
 
 # Open a window. Returns 0, or a string that says what went wrong.
 proc os_win_open(win, title, w, h) {
+    if OS_MAC { return mac_win_open(win, title, w, h) }
     if xw_fd < 0 {
         alloc err := xw_connect()
         if err != 0 {
@@ -4444,6 +4709,7 @@ proc os_win_open(win, title, w, h) {
 # request cannot carry more than xw_maxreq words, so a large picture
 # goes in bands.
 proc os_win_blit(win, buf, w, h) {
+    if OS_MAC { return mac_win_blit(win, buf, w, h) }
     alloc q := xw_q
     alloc id := __peek64(win + WIN_ID)
     alloc band := (xw_maxreq - 6) // w
@@ -4593,6 +4859,7 @@ proc xw_selection_request(q) {
 # now, which matters while a key is down. Any window that has
 # to be painted again is, whichever the program asks about.
 proc os_win_event(win, out) {
+    if OS_MAC { return mac_win_event(win, out) }
     alloc q := xw_q
     alloc at := 0                                # kept events that were looked at
     loop true {
@@ -4729,6 +4996,7 @@ proc xw_say_whose(id) {
 
 # Give the window a new title.
 proc os_win_title(win, title) {
+    if OS_MAC { return mac_win_title(win, title) }
     alloc id := __peek64(win + WIN_ID)
     if id == 0 {
         return 0
@@ -4759,6 +5027,7 @@ proc xw_glyph(kind) {
 
 # The shape of the pointer over the window; 0 is the usual arrow.
 proc os_win_cursor(win, kind) {
+    if OS_MAC { return mac_win_cursor(win, kind) }
     alloc id := __peek64(win + WIN_ID)
     if id == 0 {
         return 0
@@ -4810,6 +5079,7 @@ proc os_win_cursor(win, kind) {
 # asked to put the text in a property of our window (ConvertSelection),
 # says when it has (SelectionNotify), and the property is then read.
 proc os_clip_get(win) {
+    if OS_MAC { return mac_clip_get() }
     if xw_fd < 0 or xw_clip == 0 or xw_utf8 == 0 {
         return rt_str_alloc(0)
     }
@@ -4882,6 +5152,7 @@ proc os_clip_get(win) {
 # Put a text on the clipboard: say that this program owns it, and keep
 # the text for whoever asks (xw_selection_request).
 proc os_clip_set(win, text) {
+    if OS_MAC { return mac_clip_set(text) }
     if xw_fd < 0 or xw_clip == 0 {
         return 0
     }
@@ -4901,6 +5172,7 @@ proc os_clip_set(win, text) {
 }
 
 proc os_win_close(win) {
+    if OS_MAC { return mac_win_close(win) }
     alloc id := __peek64(win + WIN_ID)
     if id == 0 {
         return 0
@@ -5242,6 +5514,7 @@ proc pa_cookie(out) {
 
 # Open a stream. Returns 0, or a string that says what went wrong.
 proc os_snd_open(rate, channels) {
+    if OS_MAC { return mac_snd_open(rate, channels) }
     if pa_head == 0 {
         pa_head := rt_alloc(32)
     }
@@ -5342,6 +5615,7 @@ proc pa_finish() {
 
 # How many bytes the stream will take now; -1 when it has gone.
 proc os_snd_room() {
+    if OS_MAC { return mac_snd_room() }
     pa_pump()
     pa_finish()
     if pa_fd < 0 {
@@ -5351,6 +5625,7 @@ proc os_snd_room() {
 }
 
 proc os_snd_write(p, n) {
+    if OS_MAC { return mac_snd_write(p, n) }
     if pa_fd < 0 {
         return -1
     }
@@ -5383,6 +5658,7 @@ proc pa_be64(p) {
 # answers with how far it has read into what it was sent, and how long
 # what it has read takes to reach the loudspeaker.
 proc os_snd_played() {
+    if OS_MAC { return mac_snd_played() }
     pa_pump()
     pa_finish()
     if pa_fd < 0 {
@@ -5416,6 +5692,7 @@ proc os_snd_played() {
 }
 
 proc os_snd_pause(on) {
+    if OS_MAC { return mac_snd_pause(on) }
     if pa_fd < 0 {
         return -1
     }
@@ -5431,6 +5708,7 @@ proc os_snd_pause(on) {
 }
 
 proc os_snd_close() {
+    if OS_MAC { return mac_snd_close() }
     pa_drop()
     return 0
 }
@@ -5438,9 +5716,9 @@ proc os_snd_close() {
 # --- native C FFI ------------------------------------------------------------
 # A program that uses ffi_open or ffi_sym was started by the system's dynamic
 # linker (see "Shared libraries" in native-x64.omg), which left the addresses
-# of these procs of the C library in __sym("libraries"). In every other
-# program, omg itself and its interpreter among them, they are 0: -1 then
-# tells the caller to say so. Raw heap allocation works directly via rt_alloc with a 16-byte size header
+# of these procs of the C library in __sym("libraries"). omg itself becomes such a
+# program when what it interprets asks for that (start_with_libraries() in omg.omg).
+# In every other program they are 0: -1 then tells the caller to say so. Raw heap allocation works directly via rt_alloc with a 16-byte size header
 # to preserve 16-byte alignment for C structs.
 
 alloc LIBC_DLOPEN := 0
@@ -5448,6 +5726,10 @@ alloc LIBC_DLSYM := 1
 alloc LIBC_DLCLOSE := 2
 alloc LIBC_DLERROR := 3
 alloc LIBC_EXIT := 4
+
+proc os_c_library_there() {
+    return OS_MAC or __peek64(__sym("libraries")) != 0 ? 1 : 0
+}
 
 # Call one of them with two words. -1 when there is no C library here.
 proc os_libc(which, a, b) {
@@ -5466,7 +5748,7 @@ proc os_c_call(fn, a, b, c) {
     __poke64(words + 48, a)
     __poke64(words + 56, b)
     __poke64(words + 64, c)
-    alloc r := __ffi_call(fn, words, words + 96, 0)
+    alloc r := rt_c_call(fn, words, words + 96, 0)
     rt_free(words, 144)
     return r
 }
@@ -5517,3 +5799,40 @@ proc os_ffi_free(ptr) {
     rt_free(base, __peek64(base))
     return 0
 }
+
+# --- stacks for coroutines (coroutines.omg) ------------------------------------
+
+# What a new one leaves free at its top. On ARM signals have their stack there.
+alloc STACK_ABOVE := OS_ARM64 ? 131088 : 16
+
+# `n` stacks of `size` bytes, one behind the other. They get memory where they are used.
+proc os_stacks(size, n) {
+    # MAP_NORESERVE, which macOS does not need. Not with large pages: the first word
+    # on a stack would cost 2 MiB.
+    alloc p := __syscall(SYS_MMAP, 0, size * n, 3, 34 | 16384, -1, 0)
+    if os_failed(p) and rt_spare_empty() { p := __syscall(SYS_MMAP, 0, size * n, 3, 34 | 16384, -1, 0) }
+    if os_failed(p) { os_die("out of memory\n") }
+    if OS_MAC { return p }
+    os_sys3(SYS_MADVISE, p, size * n, 15)          # MADV_NOHUGEPAGE
+    return p
+}
+
+# One is free, and kept for the next coroutine. When it was used far down, its memory there
+# goes back. Some words tell: those that nobody wrote are 0.
+alloc STACK_WARM := 32768
+
+proc os_stack_free(low, size) {
+    if OS_MAC { return 0 }
+    alloc warm := low + size - STACK_WARM
+    alloc i := 8
+    loop i <= 512 {
+        if __peek64(warm - i) != 0 { return os_sys3(SYS_MADVISE, low, warm - low, 4) }      # MADV_DONTNEED
+        i := i + 8
+    }
+    return 0
+}
+
+# Windows wants to know which stack is in use (windows.omg).
+proc os_stack_first(main) { return 0 }
+proc os_stack_used(low, size) { return 0 }
+proc os_stack_is(to, from) { return 0 }
