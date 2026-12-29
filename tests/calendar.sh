@@ -8,6 +8,11 @@
 #      (tests/calendar/sync_test.omg, server.py).
 #   4. Servers that break or do not mean well (tests/calendar/moods.omg).
 #
+#   5. The program in the background and the command, omg-agenda (tests/calendar/service_test.omg).
+#   6. The window, tools/apps/calendar, with the mouse and the keys of a user, one who does
+#      anything, and one who adds an account (tests/calendar/window_test.omg). For a longer hunt:
+#      HOME=/tmp/empty OMG_FONTS=tools/draw/fonts ./window_test FOLDER --random SEED STEPS
+#
 # Nothing here has ever been near the account of a person. Beside this it was compared by hand
 # with other programs and tried with three other servers (tools/calendar/README.md).
 #
@@ -29,16 +34,20 @@ fi
 W="$TMPDIR_TEST/calendar"
 mkdir -p "$W/bin" "$W/home"
 export HOME="$W/home" TZ=Europe/Berlin LANG=C.UTF-8
-unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR OMG_CALENDARS OMG_CALENDAR_ACCOUNTS OMG_KEYS DISPLAY LC_ALL
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR OMG_AGENDA OMG_CALENDARS OMG_CALENDAR_ACCOUNTS OMG_KEYS DISPLAY LC_ALL
 
-PARTS=(calendar_test invite_test sync_test moods)
-JOBS=""
+PARTS=(calendar_test invite_test sync_test moods service_test window_test)
+"$OMG_NATIVE" --build tools/calendar/agenda.omg "$W/bin/omg-agenda" > "$W/bin/agenda.build" 2>&1 &
+JOBS="$!"
+"$OMG_NATIVE" --check tools/apps/calendar/calendar.omg > "$W/bin/calendar.check" 2>&1 &
+JOBS="$JOBS $!"
 for part in "${PARTS[@]}"; do
     ("$OMG_NATIVE" --check "tests/calendar/$part.omg" > "$W/bin/$part.check" 2>&1
     "$OMG_NATIVE" --build "tests/calendar/$part.omg" "$W/bin/$part" > "$W/bin/$part.build" 2>&1) &
     JOBS="$JOBS $!"
 done
 wait $JOBS
+assert_eq "omg --check finds nothing wrong with the window" "" "$(cat "$W/bin/calendar.check")"
 for part in "${PARTS[@]}"; do
     assert_eq "omg --check finds nothing wrong with $part" "" "$(cat "$W/bin/$part.check")"
     assert_contains "$part builds" "built" "$(cat "$W/bin/$part.build")"
@@ -74,8 +83,26 @@ cal_with() {
 
 "$W/bin/calendar_test" > "$W/formats.out" 2>&1 &
 JOBS="$!"
+# the command
+(export HOME="$W/command" OMG_AGENDA="$W/command/door" TZ=UTC
+mkdir -p "$HOME"
+for words in "2027-03-05" "add Tea 2027-03-05 16:00 17:30" "add Holiday 2027-03-05" "2027-03-05 2" "add x 2027-02-29" "add x 2027-03-05 25:00" "import tests/calendar/some.ics tests/lib.sh" "2027-03-08" "calendars" "export nothing" "sync"; do
+    echo "> $words"
+    "$W/bin/omg-agenda" $words 2>&1 | sed '/^usage/,$d'
+done
+"$W/bin/omg-agenda" export calendar | tr -d '\r' | grep -c "^BEGIN:VEVENT") > "$W/command.out" 2>&1 &
+JOBS="$JOBS $!"
 "$W/bin/invite_test" > "$W/invite.out" 2>&1 &
 JOBS="$JOBS $!"
+# only the fonts that come with OMG, and nobody's own scale or theme
+export OMG_FONTS="$REPO_ROOT/tools/draw/fonts"
+unset OMG_SCALE OMG_THEME OMG_LANGUAGE
+for words in "" "--random 31 1500" "--random 32 1500"; do
+    d="$W/window${words//[^0-9]/}"
+    mkdir -p "$d/files" "$d/home"
+    HOME="$d/home" "$W/bin/window_test" "$d/files" $words > "$d/out" 2>&1 &
+    JOBS="$JOBS $!"
+done
 if command -v python3 > /dev/null && command -v openssl > /dev/null; then
     # what a server can do, and what it cannot
     KINDS=("" "--without sync" "--without etag" "--without mark,digest" "--without sync,multiget,mark" "--mood pieces" "--mood old" "--mood stale" "--without etag,sync,mark,multiget,digest")
@@ -93,6 +120,10 @@ if command -v python3 > /dev/null && command -v openssl > /dev/null; then
     JOBS="$JOBS $!"
     cal_with secure "--tls" "$W/bin/moods" "" FOLDER PORT &
     JOBS="$JOBS $!"
+    OMG_AGENDA="$W/service/door" cal_with service "" "$W/bin/service_test" "$W/bin/omg-agenda" FOLDER PORT &
+    JOBS="$JOBS $!"
+    OMG_AGENDA="$W/account/door" cal_with account "" "$W/bin/window_test" FOLDER --server "$W/bin/omg-agenda" PORT PASSWORD &
+    JOBS="$JOBS $!"
     cal_with open "--tls --mood open" "$W/bin/moods" open FOLDER PORT &
     JOBS="$JOBS $!"
 fi
@@ -100,6 +131,9 @@ wait $JOBS
 
 cal_said "iCalendar, vCard, repetitions, time zones, and events changed at random" "$W/formats.out"
 cal_said "on the disk, addresses, invitations, times in words" "$W/invite.out"
+assert_eq "the command omg-agenda" "$(cat tests/calendar/command.txt)" "$(cat "$W/command.out")"
+cal_said "the window with the mouse and the keys" "$W/window/out"
+for n in 311500 321500; do cal_said "  and somebody who does anything" "$W/window$n/out"; done
 if [ -z "${KINDS+x}" ]; then
     echo "  - the rest is skipped (it needs python3 and openssl)"
     end_suite
@@ -109,6 +143,8 @@ for i in "${!KINDS[@]}"; do
     cal_said "  the same at random" "$W/random$i.out"
 done
 for mood in "${MOODS[@]}" open; do cal_said "a server that breaks or does not mean well ($mood)" "$W/$mood.out"; done
+cal_said "reminders, and servers in the background" "$W/service.out"
+cal_said "an account that is added in the window" "$W/account.out"
 cal_said "an account on a server" "$W/good.out"
 cal_said "the same with TLS, and a certificate that nobody vouches for" "$W/secure.out"
 
