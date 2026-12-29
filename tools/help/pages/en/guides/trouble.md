@@ -25,6 +25,16 @@ of the two starts, [a stick repairs the disk](install.md).
 Empty the bin, and look with [Disk space](../programs/space.md) at what is large. As
 long as nothing fits, programs cannot save.
 
+## The disk is damaged
+
+When the system says that something on the disk was damaged, or a file cannot be read, type this
+in a terminal:
+
+    admin fsck
+
+It looks at everything on the disk while you go on working, and says what is wrong and what can
+be done: see [fsck](../commands/fsck.md).
+
 ## Memory is used up
 
 Programs and what they have open need memory. When little is left, a message says so
