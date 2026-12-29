@@ -235,12 +235,13 @@ static long bare_heat(void) {
 static void bare_say_cost(int64_t wall) {
     if (bare_cost.frames >= 60)
         bare_say("%d pictures %d wide in %lld ms: %lld us of work each, %lld at most, %lld took more than 16700; "
-                 "the card took %lld us in all, %lld at most; %d came late; the sound ran dry %lld times; %ld MHz, %ld degrees",
+                 "the card took %lld us in all, %lld at most; %d came late; the sound ran dry %lld times; %ld MHz, %ld degrees; "
+                 "battery %ld %%, %ld mV, the power chip says %ld",
                  bare_cost.frames, bare_cost.w, (long long)((wall - bare_cost.begin) / 1000),
                  (long long)(bare_cost.work / bare_cost.frames), (long long)bare_cost.work_most, (long long)bare_cost.over,
                  (long long)bare_cost.card, (long long)bare_cost.card_most, bare_cost.late,
                  (long long)(bare_snd.breaks - bare_cost.dry),
-                 bare_megahertz(), bare_heat());
+                 bare_megahertz(), bare_heat(), bare_battery("capacity"), bare_battery("voltage_now") / 1000, bare_battery("current_now") / 1000);
     bare_cost.work = bare_cost.work_most = bare_cost.card = bare_cost.card_most = bare_cost.over = 0;
     bare_cost.frames = bare_cost.late = 0;
     bare_cost.dry = bare_snd.breaks;
@@ -248,10 +249,14 @@ static void bare_say_cost(int64_t wall) {
 }
 
 /* Called with each picture; w: how wide it is. The list and the menus are as
- * wide as the screen and are not counted. */
+ * wide as the screen and are not counted. What they use of the battery is the
+ * difference between two of the lines that are written here. */
 static void bare_note_frame(int w) {
     int64_t cpu = bare_cpu(), wall = bare_us();
     if (w != bare_cost.w) {
+        if ((w < bare.w) != (bare_cost.w && bare_cost.w < bare.w))
+            bare_say("%s after %lld s, battery %ld %%, %ld mV", w < bare.w ? "a game" : "a list or a menu",
+                     (long long)(wall / 1000000), bare_battery("capacity"), bare_battery("voltage_now") / 1000);
         if (bare_cost.w && bare_cost.w < bare.w) bare_say_cost(bare_cost.last_wall);
         bare_cost.w = w;
         bare_cost.begin = wall;
