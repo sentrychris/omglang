@@ -1,6 +1,7 @@
 # Handing over: disks, sticks, USB and the first try on a real PC
 
-State on 2026-12-26, with [the first laptop](#the-first-laptop) added a day later. What is written
+State on 2026-12-26, with [the first laptop](#the-first-laptop) added a day later, and disks of other
+systems and checking disks as of 2026-12-29. What is written
 elsewhere is only linked here. **One real x86-64 PC has run OMG OS, from a stick.** All else was tried
 in QEMU 8.2 without KVM, and where it says so on Linux 6.8. Say so, and do not call any hardware
 supported.
@@ -254,7 +255,20 @@ The desktop says that a disk should be checked (`shell/damage.omg`, from `/proc/
 the blocks that say what is free counts as "check", although nothing can be written then: only
 `V_READONLY` with `RO_BROKEN` or `RO_LEFT` is "refuses".
 
-Not done (K63): the installer's repair could do it by itself.
+Not done (K63):
+
+- The installer's repair could do it by itself.
+- When a disk takes no writes from the very start (its newest state is damaged, and only the one
+  before can be read: `hurt.omg` with `mark newest`), nobody can log in, and `poweroff` does not work either: `init` cannot make its socket in `/run`.
+  The way that is prepared: in `main` of `tools/init/init.omg`, with `--boot`, try to make a
+  file in `/run`. If that fails, mount small directories in memory on `/run` (mode 755), `/tmp` (1777)
+  and what else has to be written, before anything else starts. The kernel has `mount -t tmpfs` for it.
+  Give them a small `size=`: without it each may take half of the memory. Then the machine
+  `newest` in `tests/os-check.sh` can be switched off with `poweroff` in place of `/proc/sysrq-trigger`.
+
+Directories in memory (`memfs.omg`) are volumes like those on the disk. The limit is a number, `Store.most`,
+and their blocks are as many as the computer has pages and some more, so a full one can still be written
+to where there is something (`fs_room_again`). `tests/fixtures/os/utmpfs.omg` prints the same on Linux 6.18.
 
 ## Traps in tests
 
@@ -304,5 +318,10 @@ Not done (K63): the installer's repair could do it by itself.
    first. Scanners ask each time.
 6. A disk with NTFS that somebody works with, changed by us and then checked by Windows. Until
    that was done with some, nobody gets it without "Allow changes...".
-7. Left out on purpose: writing to disks of Linux, shrinking partitions of others, installing
-   beside another system on an MBR disk.
+7. Writing to btrfs and XFS (K40). Nothing of it is begun. `tools/os/foreign/ext4_write.omg` and its
+   journal show how changes are kept together there; btrfs needs its own: new blocks for each change, all
+   copies and checksums, and a new superblock last. `tests/foreign/changes.omg` makes random changes
+   for any filesystem, `ext4_test.omg crash` shows how to try power cuts, and the kernel of the
+   containers has btrfs to compare with.
+8. Left out on purpose: shrinking partitions of others, installing beside another system on an MBR
+   disk, writing to disks of Macs.

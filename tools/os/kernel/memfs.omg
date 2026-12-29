@@ -1,23 +1,47 @@
 # tools/os/kernel/memfs.omg
 #
-# Files that are only in memory (raw-mode x86-64): what is in /dev/shm. Programs
-# use it for memory that they share by a name (shm_open, sem_open), and for files
-# that need not outlive a restart.
+# Files that are only in memory (raw-mode x86-64): what is in /dev/shm, and in every
+# directory that `mount -t tmpfs` has been told. Programs use the first for memory that they
+# share by a name (shm_open, sem_open), and all of them for files that need not outlive a
+# restart.
 #
-# It is a volume like the one on the disk, and most of the code does not know the
+# Each is a volume like the one on the disk, and most of the code does not know the
 # difference. But a block of it is a page that is taken when something is written there,
-# and given back with the file. Its tree is only in memory: a change counts as soon as it
-# is made.
+# and given back with the file. Its tree is only in memory, in pages of its own: a change
+# counts as soon as it is made.
 #
-# The volume is in no directory of another one. A path that begins with /dev/shm
+# How much can be in one is a number (Store.most), and no room that is kept for it: it has
+# more blocks than the computer has pages. Only what is in files counts, as on Linux, but not
+# their names, nor what is in the tree itself because it is short.
+#
+# /dev/shm is in no directory of another volume. A path that begins with /dev/shm
 # leads to it before anything else in /dev is looked at.
 
 alloc SHM_BLOCKS_MOST  := 0x100000        # 4 GiB
 alloc SHM_KEEP         := 16              # V_KEEP: the rest is for memory as such
 alloc SHM_LEAST_MEMORY := 0x3000          # pages. With less than this, 48 MiB, there is none
+alloc SHM_AGAIN        := 1024            # blocks for what is written a second time: see fs_room_again
 alloc VOL_UP_NONE      := -2              # V_UP of a volume that is in no directory
 
 alloc shm_root         := 0               # its topmost directory, 0 = none
+
+# V_STORE. The table has the address of a page for every 1024 blocks, or 0, and there is the
+# number of the page (u32) for each of them, or 0 when it has none.
+alloc Store := __layout({
+    table: 8, table_pages: 8,
+    most: 8,                                # so many blocks can be in files, 0 = as there is memory
+    files: 8,                               # and so many files and directories can be there, 0 likewise
+    mode: 8, user: 8, group: 8,             # of the topmost directory at first
+    says: 8,                                # MEM_*: what /proc/mounts shows,
+    source: 8,                              # and what was mounted, as somebody has called it, or 0
+    number: 8                               # what mem_parse has read last
+})
+
+alloc MEM_SIZE         := 1
+alloc MEM_FILES        := 2
+alloc MEM_MODE         := 4
+alloc MEM_USER         := 8
+alloc MEM_GROUP        := 16
 
 # Tasks that read files run already when this does.
 proc shm_init() {
@@ -30,45 +54,79 @@ proc shm_make() {
     if pmm_total_pages < SHM_LEAST_MEMORY {
         return 0
     }
-    alloc blocks := min2(pmm_total_pages >> 2, SHM_BLOCKS_MOST)
-    alloc pages := shm_store_pages(blocks)
-    alloc store := pmm_alloc_pages(pages)
-    if store == 0 {
-        return 0
-    }
-    __memset(store, 0, pages * PAGE_SIZE)
-    alloc v := fs_new_volume(blocks)
+    alloc k := 1
+    loop k < VOL_MAX and __peek64(fs_vols + k * 8) != 0 { k += 1 }
+    if k == VOL_MAX { return 0 }
+    alloc s := Store(kcalloc(__sizeof(Store)))
+    if s == 0 { return 0 }
+    s.most := min2(pmm_total_pages >> 2, SHM_BLOCKS_MOST)
+    s.files := pmm_total_pages >> 1
+    s.mode := 0x3FF                             # everybody, who can remove only their own
+    alloc v := mem_volume(s)
+    if v == 0 { return 0 }
+    cstr_copy_omg(v + V_NAME, "dev/shm", NAME_MOST + 1)
+    __poke64(v + V_UP, VOL_UP_NONE)
+    __poke64(v + V_ID, k << NODE_SHIFT)
+    __poke64(fs_vols + k * 8, v)
+    shm_root := k << NODE_SHIFT
+    return 0
+}
+
+# An empty volume with this Store, which belongs to it from now on, or 0.
+proc mem_volume(s) {
+    s := Store(s)
+    alloc blocks := pmm_total_pages + SHM_AGAIN + 1     # block 0 stands for none
+    s.table_pages := (blocks * 8 // 1024 + PAGE_SIZE) >> 12
+    s.table := pmm_alloc_pages(s.table_pages)
+    alloc v := s.table == 0 ? 0 : fs_new_volume(blocks)
     if v == 0 {
-        pmm_free_range(store, pages)
+        if s.table != 0 { pmm_free_range(s.table, s.table_pages) }
+        kfree(s.source)
+        kfree(s)
         return 0
     }
-    __poke64(v + V_STORE, store)
+    __memset(s.table, 0, s.table_pages * PAGE_SIZE)
+    __poke64(v + V_STORE, s)
     __poke64(v + V_LAZY, LAZY_NEVER)
     __poke64(v + V_KEEP, SHM_KEEP)
     alloc t := Tree(__peek64(v + V_TREE))
     t.in_memory := 1
     t.seed := fs_some_number(blocks)
-    # Everybody may put files there, and remove only their own.
-    alloc ok := fs_make_empty(v, 0x3FF)
-    if ok != 0 { ok := fs_commit(v) == 0 }
+    alloc ok := fs_make_empty(v, s.mode)
+    if ok != 0 {
+        alloc root := Ent(ent_get(v, 0))
+        root.user := s.user
+        root.group := s.group
+        ent_touch(v, root)
+        ok := fs_commit(v) == 0
+    }
     if ok == 0 {
         fs_close_volume(v)
-        pmm_free_range(store, pages)
         return 0
     }
-    cstr_copy_omg(v + V_NAME, "dev/shm", NAME_MOST + 1)
-    __poke64(v + V_UP, VOL_UP_NONE)
-    alloc k := 1
-    loop k < VOL_MAX and __peek64(fs_vols + k * 8) != 0 { k += 1 }
-    if k == VOL_MAX {
-        fs_close_volume(v)
-        pmm_free_range(store, pages)
-    } else {
-        __poke64(v + V_ID, k << NODE_SHIFT)
-        __poke64(fs_vols + k * 8, v)
-        shm_root := k << NODE_SHIFT
+    return v
+}
+
+# The volume has gone, and nobody has a file of it open.
+proc mem_close(s) {
+    s := Store(s)
+    alloc i := 0
+    loop i < s.table_pages * 512 {
+        alloc part := __peek64(s.table + i * 8)
+        if part != 0 {
+            alloc k := 0
+            loop k < 1024 {
+                alloc page := __peek32(part + k * 4)
+                if page != 0 { pmm_free_page(shm_page(page)) }
+                k += 1
+            }
+            pmm_free_page(part)
+        }
+        i += 1
     }
-    return 0
+    pmm_free_range(s.table, s.table_pages)
+    kfree(s.source)
+    return kfree(s)
 }
 
 # How many bytes of a path, from the first name after the root on, name /dev/shm;
@@ -96,11 +154,19 @@ proc shm_path(path, n) {
 }
 
 # === Its Blocks =============================================================
-#
-# V_STORE is the number of the page (u32) for every block, 0 when it has none.
 
-proc shm_store_pages(blocks) {
-    return (blocks * 4 + PAGE_SIZE - 1) >> 12
+# Where the table has the number of the page for this block, or 0: there is no page for the
+# table, or with `make` 0 none was needed so far.
+proc shm_slot(s, block, make) {
+    alloc at := Store(s).table + (block >> 10) * 8
+    alloc part := __peek64(at)
+    if part == 0 {
+        if make != 0 { part := pmm_alloc_page() }
+        if part == 0 { return 0 }
+        __memset(part, 0, PAGE_SIZE)
+        __poke64(at, part)
+    }
+    return part + (block & 1023) * 4
 }
 
 # The address of the page with this number.
@@ -115,25 +181,27 @@ proc shm_pages_left() {
 
 # Pages for `n` blocks that were free. Returns for how many there was one, from the
 # first on.
-proc shm_take_run(store, block, n) {
+proc shm_take_run(s, block, n) {
     alloc i := 0
     loop i < n and shm_pages_left() > 0 {
-        alloc page := pmm_alloc_page()
+        alloc slot := shm_slot(s, block + i, 1)
+        alloc page := slot == 0 ? 0 : pmm_alloc_page()
         if page == 0 {
             break
         }
-        __poke32(store + (block + i) * 4, __lsr(virt_to_phys(page), 12))
+        __poke32(slot, __lsr(virt_to_phys(page), 12))
         i += 1
     }
     return i
 }
 
-proc shm_give_run(store, block, n) {
+proc shm_give_run(s, block, n) {
     alloc i := 0
     loop i < n {
-        alloc page := __peek32(store + (block + i) * 4)
+        alloc slot := shm_slot(s, block + i, 0)
+        alloc page := slot == 0 ? 0 : __peek32(slot)
         if page != 0 {
-            __poke32(store + (block + i) * 4, 0)
+            __poke32(slot, 0)
             pmm_free_page(shm_page(page))
         }
         i += 1
@@ -141,10 +209,11 @@ proc shm_give_run(store, block, n) {
     return 0
 }
 
-proc shm_read(store, block, n, buf) {
+proc shm_read(s, block, n, buf) {
     alloc i := 0
     loop i < n {
-        alloc page := __peek32(store + (block + i) * 4)
+        alloc slot := shm_slot(s, block + i, 0)
+        alloc page := slot == 0 ? 0 : __peek32(slot)
         if page == 0 {
             return 0
         }
@@ -154,10 +223,11 @@ proc shm_read(store, block, n, buf) {
     return 1
 }
 
-proc shm_write(store, block, n, buf) {
+proc shm_write(s, block, n, buf) {
     alloc i := 0
     loop i < n {
-        alloc page := __peek32(store + (block + i) * 4)
+        alloc slot := shm_slot(s, block + i, 0)
+        alloc page := slot == 0 ? 0 : __peek32(slot)
         if page == 0 {
             return 0
         }
@@ -165,4 +235,268 @@ proc shm_write(store, block, n, buf) {
         i += 1
     }
     return 1
+}
+
+# === Room ===================================================================
+
+# How many blocks files have.
+proc mem_used(v) {
+    return __peek64(v + V_BLOCKS) - 1 - Tree(__peek64(v + V_TREE)).free
+}
+
+# How many more they may have.
+proc mem_room(v) {
+    alloc most := Store(__peek64(v + V_STORE)).most
+    alloc left := shm_pages_left() - __peek64(v + V_RESERVED)
+    if most != 0 { left := min2(left, most - mem_used(v) - __peek64(v + V_RESERVED)) }
+    return max2(left, 0)
+}
+
+# Whether one more file or directory can be made.
+proc mem_takes_file(v) {
+    alloc s := Store(__peek64(v + V_STORE))
+    if s == 0 { return 1 }
+    alloc t := Tree(__peek64(v + V_TREE))
+    return s.files == 0 or t.files + t.dirs < s.files
+}
+
+# For fs_space, and for statfs, which wants to know about files, too. Without a limit there is
+# nothing to tell, as on Linux.
+proc store_space(v, out) {
+    alloc most := Store(__peek64(v + V_STORE)).most
+    __poke64(out, most * FS_BLOCK)
+    __poke64(out + 8, most == 0 ? 0 : mem_room(v) * FS_BLOCK)
+    return __poke64(out + 16, FS_BLOCK)
+}
+
+proc mem_statfs(v, st) {
+    alloc s := Store(__peek64(v + V_STORE))
+    alloc t := Tree(__peek64(v + V_TREE))
+    __poke64(st, 0x01021994)
+    if s.files != 0 {
+        __poke64(st + 40, s.files)
+        __poke64(st + 48, max2(s.files - t.files - t.dirs, 0))
+    }
+    return 0
+}
+
+# === Mounting ===============================================================
+
+# A number as Linux reads it in options: 010 is 8 and 0x10 is 16, and K, M, G, T, P or E
+# may follow. Returns where it ends, and the number in s.number.
+proc mem_parse(s, at, base) {
+    s := Store(s)
+    if base == 0 {
+        base := 10
+        if __peek8(at) == 48 {
+            base := 8
+            if (__peek8(at + 1) | 32) == 120 {
+                base := 16
+                at += 2
+            }
+        }
+    }
+    alloc n := 0
+    loop 1 {
+        alloc c := __peek8(at)
+        alloc digit := 99
+        if c >= 48 and c <= 57 { digit := c - 48 }
+        if (c | 32) >= 97 and (c | 32) <= 102 { digit := (c | 32) - 87 }
+        if digit >= base { break }
+        n := min2(n, 1 << 56) * base + digit
+        at += 1
+    }
+    s.number := n
+    return at
+}
+
+proc mem_parse_size(s, at) {
+    s := Store(s)
+    at := mem_parse(s, at, 0)
+    alloc shift := 0
+    alloc letters := omg_cstr("kmgtpe")
+    alloc i := 0
+    loop i < 6 and shift == 0 {
+        if (__peek8(at) | 32) == __peek8(letters + i) { shift := (i + 1) * 10 }
+        i += 1
+    }
+    if shift == 0 { return at }
+    loop shift > 0 {
+        s.number := min2(s.number, 1 << 50) << 10
+        shift -= 10
+    }
+    return at + 1
+}
+
+# One option, `n` bytes at `at` with a NUL behind them, for Store s. Returns 0 or an error.
+proc mem_option(s, at) {
+    s := Store(s)
+    if cstr_starts_omg(at, "size=") {
+        at := mem_parse_size(s, at + 5)
+        alloc size := s.number
+        if __peek8(at) == 37 {                                          # %
+            size := __udiv(min2(size, 1 << 20) * pmm_total_pages, 100) * PAGE_SIZE
+            at += 1
+        }
+        s.most := (size + PAGE_SIZE - 1) >> 12
+        s.says := s.says | MEM_SIZE
+    } elif cstr_starts_omg(at, "nr_blocks=") {
+        at := mem_parse_size(s, at + 10)
+        s.most := s.number
+        s.says := s.says | MEM_SIZE
+    } elif cstr_starts_omg(at, "nr_inodes=") {
+        at := mem_parse_size(s, at + 10)
+        s.files := s.number
+        s.says := s.says | MEM_FILES
+    } elif cstr_starts_omg(at, "mode=") {
+        if __peek8(at + 5) == 0 { return 0 - EINVAL }
+        at := mem_parse(s, at + 5, 8)
+        s.mode := s.number & 0xFFF
+        s.says := s.says | MEM_MODE
+    } elif cstr_starts_omg(at, "uid=") or cstr_starts_omg(at, "gid=") {
+        alloc group := __peek8(at) == 103
+        if __peek8(at + 4) == 0 { return 0 - EINVAL }
+        at := mem_parse(s, at + 4, 0)
+        if s.number > 0xFFFF { return 0 - EINVAL }                    # OMGFS has no room for more
+        if group != 0 { s.group := s.number } else { s.user := s.number }
+        s.says := s.says | (group != 0 ? MEM_GROUP : MEM_USER)
+    } elif cstr_starts_omg(at, "huge=") {
+        # Whether it should have large pages: they are the same size here.
+        at += 5
+        alloc known := cstr_eq_omg(at, "never") or cstr_eq_omg(at, "always") or cstr_eq_omg(at, "within_size") or cstr_eq_omg(at, "advise")
+        return known ? 0 : 0 - EINVAL
+    } elif cstr_eq_omg(at, "inode64") or cstr_eq_omg(at, "inode32") or cstr_eq_omg(at, "noswap") or cstr_eq_omg(at, "rw") {
+        return 0
+    }
+    return __peek8(at) == 0 ? 0 : 0 - EINVAL
+}
+
+# All of them, with commas in between. The text is changed.
+proc mem_options(s, at) {
+    alloc r := 0
+    loop __peek8(at) != 0 and r == 0 {
+        alloc end := at
+        loop __peek8(end) != 0 and __peek8(end) != 44 { end += 1 }
+        alloc more := __peek8(end) != 0
+        __poke8(end, 0)
+        if end != at { r := mem_option(s, at) }
+        at := end + more
+    }
+    return r
+}
+
+# What they are when nobody says anything.
+proc mem_store() {
+    alloc s := Store(kcalloc(__sizeof(Store)))
+    if s == 0 { return 0 }
+    s.most := pmm_total_pages >> 1
+    s.files := pmm_total_pages >> 1
+    s.mode := 0x3FF
+    return s
+}
+
+proc mem_source(p, s, usource) {
+    s := Store(s)
+    if usource == 0 { return 0 }
+    alloc text := __peek64(p + P_BUF)
+    alloc n := copy_cstr_from_user(__peek64(p + P_AS), text, usource, PATH_MAX)
+    if n < 0 { return 0 - EFAULT }
+    s.source := kmalloc(n + 1)
+    if s.source == 0 { return 0 - ENOMEM }
+    cstr_copy(s.source, text, n + 1)
+    return 0
+}
+
+# mount -t tmpfs: an empty directory in memory over the one at `utarget`.
+proc mem_mount(p, usource, utarget, flags, udata) {
+    alloc s := Store(mem_store())
+    if s == 0 { return 0 - ENOMEM }
+    alloc r := mem_source(p, s, usource)
+    if udata != 0 and r == 0 {
+        if copy_cstr_from_user(__peek64(p + P_AS), __peek64(p + P_BUF), udata, PATH_MAX) < 0 { r := 0 - EFAULT }
+        if r == 0 { r := mem_options(s, __peek64(p + P_BUF)) }
+    }
+    alloc row := r == 0 ? kcalloc(PA_SIZE) : 0
+    if r == 0 { r := row == 0 ? 0 - ENOMEM : path_get(p, utarget) }
+    if r <= 0 {
+        kfree(row)
+        kfree(s.source)
+        kfree(s)
+        return r
+    }
+    fs_enter()
+    alloc v := mem_volume(s)
+    if v == 0 {
+        r := 0 - ENOMEM
+    } else {
+        __poke64(row + PA_VOLUME, v)
+        r := mount_over(row, __peek64(p + P_CWD), r)
+        if r < 0 {
+            fs_close_volume(v)
+        } else {
+            times_told(v, flags, 0)
+            if (flags & MS_RDONLY) != 0 { __poke64(v + V_READONLY, RO_FROM_START) }
+            r := 0
+        }
+    }
+    fs_leave()
+    kfree(row)
+    return r
+}
+
+# mount -o remount,size=...: how much there can be is changed, if there is no more already.
+# Mode and owner are those of the directory by now, and stay. The text is changed.
+proc mem_remount(v, text) {
+    alloc s := Store(__peek64(v + V_STORE))
+    alloc new := Store(kcalloc(__sizeof(Store)))
+    if new == 0 { return 0 - ENOMEM }
+    new.most := s.most
+    new.files := s.files
+    alloc r := mem_options(new, text)
+    alloc t := Tree(__peek64(v + V_TREE))
+    if (new.says & MEM_SIZE) != 0 and new.most != 0 and (s.most == 0 or new.most < mem_used(v)) { r := 0 - EINVAL }
+    if (new.says & MEM_FILES) != 0 and new.files != 0 and (s.files == 0 or new.files < t.files + t.dirs) { r := 0 - EINVAL }
+    if r == 0 {
+        s.most := new.most
+        s.files := new.files
+        s.says := s.says | (new.says & (MEM_SIZE | MEM_FILES))
+    }
+    kfree(new)
+    return r
+}
+
+# Both for /proc/N/mounts, as Linux does it.
+proc mem_from(t, v) {
+    alloc source := Store(__peek64(v + V_STORE)).source
+    if source == 0 { return text_say(t, v == fs_vol_of(shm_root) ? "tmpfs" : "none") }
+    return procfs_path(t, source)
+}
+
+proc mem_say(t, v) {
+    alloc s := Store(__peek64(v + V_STORE))
+    if (s.says & MEM_SIZE) != 0 {
+        text_say(t, ",size=")
+        text_dec(t, s.most * 4)
+        text_char(t, 107)
+    }
+    if (s.says & MEM_FILES) != 0 {
+        text_say(t, ",nr_inodes=")
+        text_dec(t, s.files)
+    }
+    if (s.says & MEM_MODE) != 0 and s.mode != 0x3FF {
+        text_say(t, ",mode=")
+        if s.mode > 0x1FF { text_char(t, 48 + (s.mode >> 9)) }
+        text_char(t, 48 + ((s.mode >> 6) & 7))
+        text_char(t, 48 + ((s.mode >> 3) & 7))
+        text_char(t, 48 + (s.mode & 7))
+    }
+    if s.user != 0 {
+        text_say(t, ",uid=")
+        text_dec(t, s.user)
+    }
+    if s.group != 0 {
+        text_say(t, ",gid=")
+        text_dec(t, s.group)
+    }
+    return 0
 }
