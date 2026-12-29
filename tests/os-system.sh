@@ -442,10 +442,11 @@ oss_keys esc
 oss_check "at the days" "the dialog closes"
 oss_keys ctrl-n
 oss_check "new event" "she writes something down"
-oss_keys l u n c h ret
+# not into the calendar of this computer, but into the next one, which is on the server
+oss_keys l u n c h tab tab down shift-tab ret
 oss_check "written down" "and it is in the calendar"
-for ((oss_i = 0; oss_i < 300; oss_i++)); do grep -q "^PUT /cal/" "$OSS_W/dates/log" && break; sleep 0.1; done
-assert_eq "it goes to the server by itself" "1" "$(grep -c "^PUT /cal/" "$OSS_W/dates/log")"
+for ((oss_i = 0; oss_i < 300; oss_i++)); do grep -q "^PUT /ada/cal/" "$OSS_W/dates/log" && break; sleep 0.1; done
+assert_eq "it goes to the server by itself" "1" "$(grep -c "^PUT /ada/cal/" "$OSS_W/dates/log")"
 oss_keys alt-f4
 oss_check "calendar closed" "the window closes"
 oss_check contacts "the contacts open"
@@ -453,6 +454,8 @@ oss_keys ctrl-n
 oss_check "new contact" "she writes down who somebody is"
 oss_keys b o b ret
 oss_check "bob there" "and he is in the list"
+for ((oss_i = 0; oss_i < 300; oss_i++)); do grep -q "^PUT /ada/people/" "$OSS_W/dates/log" && break; sleep 0.1; done
+assert_eq "and on the server" "1" "$(grep -c "^PUT /ada/people/" "$OSS_W/dates/log")"
 oss_keys alt-f4
 oss_check "contacts closed" "the window closes"
 oss_check "pictures shared" "programs and the window server share memory"

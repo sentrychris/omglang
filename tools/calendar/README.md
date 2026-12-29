@@ -39,17 +39,24 @@ The command is in the help: [omg-agenda](../help/pages/en/commands/omg-agenda.md
 
 - **What we do not understand stays.** Files come from other programs. Properties, parameters and components that
   mean nothing to us are written again as they were, also on the way to a server and back.
-- **Files can come from anybody.** A rule is looked through for a limited number of steps, however it is written; a
-  broken event costs only itself; nothing in a file is ever run or fetched.
+- **Files can come from anybody.** A rule is looked through for a limited number of steps, however it is written, and one
+  for more than 1,440 times a day is none. An event lasts at most 4 million days, a time zone is read up to its 200th
+  part. A broken event costs only itself; nothing in a file is ever run or fetched.
 - **Nothing is overwritten that somebody else has changed.** Whoever writes looks at the file first, and a server is told
   which version is meant (`If-Match`). Two changes to one event are put together; where both changed the same thing, the
-  later one counts.
+  later one counts. A file that is there and that nobody can read goes to `.gone/` first.
 - **What a server has removed is kept here for 30 days**, in `.gone/`. A calendar that is not there any more stays here, and the
-  window says so.
+  window says so. When a calendar is taken away here while a server is asked, its events stay on the server.
 - No password is in a file or in an argument. They are in the [keyring](../keys/README.md), or only in the memory of
   `omg-agenda` until the session ends.
 - Without encryption it talks to this computer only (`localhost`), and to other servers with `https`. A certificate that
   nobody knows is shown with its SHA-256, and a yes counts for this one only.
+- **The password goes to the server that was typed**, and to others of the same owner (the part of a name that somebody
+  registers). SRV records can be forged by whoever sits on the line. When they name a stranger, nothing is sent there and
+  the message says who it is: whoever has their calendars with a provider under a domain of their own types the name of the provider's server.
+- An invitation is only changed by who has sent it, never by an older mail than the last one, and nobody can call off with a
+  mail what is the user's own. `X-OMG-SENT` in an event says which version of it was answered, because a guest's own changes give
+  it new numbers. Reminders, "hidden" and "free" are the guest's own business and no new version.
 
 ## On the disk
 
@@ -64,7 +71,9 @@ may write such files while others run: they notice.
 
 It finds the calendars from a mail address or the name of a server: the address itself, `.well-known`, and SRV and TXT records
 (RFC 6764), nobody else is asked. It asks for changes with a mark (`sync-collection`, RFC 6578), or by looking at the marks of all files where the server knows no better.
-Every 15 minutes, a few seconds after a change here, and at once with "Fetch and send now".
+Every 15 minutes, a few seconds after a change here, and at once with "Fetch and send now". Events come 40 at a time, and what
+has come is kept when the line breaks. One that the server does not give (an error for this one only) holds up no other: it
+is reported, and asked for again the next time.
 
 | | |
 | --- | --- |
@@ -77,15 +86,17 @@ Every 15 minutes, a few seconds after a change here, and at once with "Fetch and
 - Tasks (`VTODO`) and journals: they are kept and not shown
 - The free times of others, and rooms
 - Invitations that the server delivers itself (RFC 6638): ours always go by mail, and the server is told so
-  (`SCHEDULE-AGENT=CLIENT`), or guests would get two
+  (`SCHEDULE-AGENT=CLIENT` with the host and with each guest), or guests would get two
+- An invitation that also has single times that were moved: they come into the calendar, and are not shown before the answer
 - Rules that count in another calendar than the Gregorian (`RSCALE`): such an event is there at its first time only
 
 ## Tests
 
-`tests/run.sh calendar` (70 s): the formats, a server that is made up
+`tests/run.sh calendar` (about a minute): the formats, a server that is made up
 ([`tests/calendar/server.py`](../../tests/calendar/server.py): it can leave out what servers need not know, break off, lie,
-and send far too much), two computers that change things at random, the program in the background, both
-windows, and somebody who does anything in them.
+send far too much, and fail for one thing only), two computers that change things at random, what somebody does at the
+same moment, the program in the background, both windows, and somebody who does anything in them. `tests/run.sh os-system`
+has all of it on OMG OS: a reminder, an account, an event, a contact, and a restart.
 
 By hand, not in the suite:
 
