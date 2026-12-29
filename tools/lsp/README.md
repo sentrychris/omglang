@@ -169,16 +169,19 @@ usually `analysis.omg`. The suite notices when any of it was forgotten.
 
 Built, on a computer with four processors at 2.6 GHz, from sending a message to having the
 whole answer. One piece of text (`x`, ` + 1` or `(`) is typed at the end of some line,
-120 times:
+120 times. The two figures are the middle one and the one that 95 of 100 stay below:
 
 | | `src/compiler.omg` (10,700 lines) | `tools/browser/page.omg` (5,800 lines) |
 | - | - | - |
-| Problems after opening | 78 ms | 53 ms |
-| All colours, the first time | 8 ms | 5 ms |
-| Problems after a change, usually and at most | 5 ms, 36 ms | 5 ms, 21 ms |
-| Colours after a change | 8 ms, 39 ms | 5 ms, 10 ms |
-| Completion after a change | 9 ms, 42 ms | 7 ms, 28 ms |
-| Memory | 70 MB | 52 MB |
+| Problems after opening | 81 ms | 55 ms |
+| All colours, the first time | 8 ms | 6 ms |
+| Problems after a change | 5 ms, 24 ms | 5 ms, 7 ms |
+| Colours after a change | 8 ms, 13 ms | 6 ms, 8 ms |
+| Completion after a change | 9 ms, 17 ms | 7 ms, 8 ms |
+| Memory | 84 MB | 53 MB |
+
+About one answer in a hundred takes longer, up to 90 ms, because memory is collected
+just then.
 
 All uses of a name in this repository take 10 to 100 ms, a name that hundreds of files
 use up to two seconds.
