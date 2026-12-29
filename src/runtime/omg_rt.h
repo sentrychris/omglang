@@ -183,14 +183,17 @@ typedef struct OmgStr {
  * pointers escaping. `argc` is the actual number of meaningful args
  * (0..MAX_ARITY); higher slots are passed as omg_none() and ignored.
  *
- * The cap is generously sized — OMG procs in this repo use ≤9 params,
- * and 32 lets a future user write a struct-init-style helper without
- * hitting it. The cost is a handful of stack slots per call on x86_64
- * (args beyond 6 spill); sibling-CO still works because the args are
- * passed inline. If you raise it further, mirror the change in
- * native-c.omg (args_list + emit_function), compiler.omg's allowlist,
- * and the docs in docs/06-runtime.md. */
+ * OMG procs in this repo use 9 parameters at most, and the unused ones cost a
+ * handful of stack slots per call on x86_64; sibling-CO still works because
+ * the args are passed inline. A program with a proc, a method or a call that
+ * has more than 32 brings the rest in OMG_MORE_...: see c_width in
+ * native-c.omg. */
 #define OMG_MAX_ARITY 32
+#ifndef OMG_MORE_PARAMS
+#define OMG_MORE_PARAMS
+#define OMG_MORE_NONE
+#define OMG_MORE_SHIFTED
+#endif
 
 typedef Value (*OmgFn)(Value *captured, int cap_count, int argc,
                        Value a0,  Value a1,  Value a2,  Value a3,
@@ -200,7 +203,7 @@ typedef Value (*OmgFn)(Value *captured, int cap_count, int argc,
                        Value a16, Value a17, Value a18, Value a19,
                        Value a20, Value a21, Value a22, Value a23,
                        Value a24, Value a25, Value a26, Value a27,
-                       Value a28, Value a29, Value a30, Value a31);
+                       Value a28, Value a29, Value a30, Value a31 OMG_MORE_PARAMS);
 
 #define OMG_NOINLINE __attribute__((noinline))
 #define OMG_COLD     __attribute__((cold, noinline))
@@ -3120,14 +3123,14 @@ static Value omg_bound_call(Value *captured, int cap_count, int argc,
                             Value a16, Value a17, Value a18, Value a19,
                             Value a20, Value a21, Value a22, Value a23,
                             Value a24, Value a25, Value a26, Value a27,
-                            Value a28, Value a29, Value a30, Value a31) {
+                            Value a28, Value a29, Value a30, Value a31 OMG_MORE_PARAMS) {
     (void)cap_count;
     (void)a31;
     OmgClosure *m = captured[1].v.c;
     omg_inc(captured[0]);
     return m->fn(m->captured, m->cap_count, argc + 1, captured[0],
                  a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15,
-                 a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30);
+                 a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30 OMG_MORE_SHIFTED);
 }
 
 static int omg_same_method(OmgClosure *a, OmgClosure *b) {
@@ -11322,7 +11325,7 @@ static OMG_NOINLINE void omg_ffi_cb_exec_inner(
                        ca[0], ca[1], ca[2], ca[3], ca[4], ca[5],
                        n, n, n, n, n, n, n, n, n, n,
                        n, n, n, n, n, n, n, n, n, n,
-                       n, n, n, n, n, n);
+                       n, n, n, n, n, n OMG_MORE_NONE);
     omg_frame_pop();
     omg_dec(callee);
 
