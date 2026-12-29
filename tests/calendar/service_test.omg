@@ -9,10 +9,14 @@ import "std/path" as path
 import "std/str" as str
 import "std/test" as test
 import "../../tools/calendar/accounts.omg" as accounts
+import "../../tools/calendar/card.omg" as card
 import "../../tools/calendar/event.omg" as event
 import "../../tools/calendar/ical.omg" as ical
 import "../../tools/calendar/service.omg" as service
 import "../../tools/calendar/store.omg" as store
+import "../../tools/calendar/task.omg" as task
+import "../../tools/calendar/zone.omg" as zone
+import "../../tools/lib/clock.omg" as clock
 import "../../tools/lib/talk.omg" as talk
 
 alloc t := test.suite("service")
@@ -53,6 +57,51 @@ proc test_reminders() {
     holds(f"when and where: {shown[0].text}", str.ends_with(shown[0].text, "\nGarden") and str.contains(shown[0].text, ":"))
     for i in 0..5 { sv.turn() }
     same("not again", length(shown), 1)
+
+    # a task
+    alloc wall := time_ms() // 1000 + 901
+    s.put("", ical.write(task.fresh({title: "Taxes", due: {wall: wall, zone: "UTC", day: false}, before: [900]})))
+    alloc over := s.put("", ical.write(task.fresh({title: "Ticked off", due: {wall: wall, zone: "UTC", day: false}, before: [900]})))
+    s.put(over, ical.write(task.tick(s.items[over].task, true, time_ms())))
+    sv.looked := none
+    turns(sv, proc() { return length(shown) > 1 }, 10000)
+    holds(f"a task as well: {shown[1].text}", shown[1].title == "Taxes" and str.starts_with(shown[1].text, "To be done: To"))
+    turns(sv, proc() { return false }, 1200)
+    same("one that is done is not", length(shown), 2)
+    list_pop(shown)
+    for n in dict_keys(s.items) { if s.items[n].task != none { s.remove(n) } }
+
+    # birthdays: only when somebody wants them, at the hour that was chosen
+    sv.done := time_ms()
+    alloc people := store.make("contacts", {name: "People"})
+    alloc wall := zone.wall(time_ms(), "") + 2
+    # it is before the day by so much that its reminder comes in two seconds
+    alloc day := wall // 86400 + 2
+    alloc [year, month, mday] := clock.date_of(day)
+    proc born(name, y, m, d) { return people.put("", card.write(card.fresh({**card.blank(), name: name, first: name, birthday: {year: y, month: m, day: d}}))) }
+    born("Grace", year - 30, month, mday)
+    alloc [_, m2, d2] := clock.date_of(day + 1)
+    born("Somebody else", year - 20, m2, d2)
+    sv.looked := none
+    turns(sv, proc() { return false }, 200)
+    same("nobody has asked for birthdays", sv.births, [])
+    store.wish("calendars", {birthday_before: [day * 86400 - wall]})
+    sv.looked := none
+    turns(sv, proc() { return length(shown) > 1 }, 10000)
+    same("a birthday, with the age", [shown[-1].title, length(shown)], [f"Birthday: Grace, 30 years", 2])
+    holds(f"and the day: {shown[-1].text}", shown[-1].text != "" and not (shown[-1].text in ["Today", "Tomorrow", "Yesterday"]))
+    people.remove(people.by_uid(sv.births[0].uid).name)
+    sv.looked := none
+    sv.turn()
+    same("one that was deleted since then is not there any more", length(sv.births), 1)
+    for bad in ["7", "[]", "{\"birthday_before\": {}}", "{\"birthday_before\": [\"x\", 1e99, 99999999]}", "{\"birthday_before\": [0], \"birthdays\": false}"] {
+        store.save(store.wishes_file("calendars"), bad)
+        same(f"no reminders: {bad}", store.birthday_reminders(), [])
+    }
+    store.wish("calendars", {birthday_before: []})
+    store.destroy(people)
+    list_pop(shown)
+    sv.looked := none
 
     # nobody is there: it waits
     desk.there := false
@@ -115,7 +164,9 @@ proc test_servers() {
     same("is not tried again at once", sv.child, none)
     sv.hear({"do": "password", id: "a1", password: read_file(path.join(args[2], "pw"))})
     turns(sv, proc() { return sv.child == none and sv.state.a1.kind == "" }, 20000)
-    same("the right one: all is here", [sv.state.a1.why, [[s.name, s.account] for s in store.all("calendars")], length(store.all("contacts"))], ["", [["Holidays", "a1"], ["Work", "a1"]], 1])
+    same("the right one: all is here", [sv.state.a1.why, [[s.name, s.account] for s in store.all("calendars")], length(store.all("contacts"))], ["", [["Holidays", "a1"], ["To do", "a1"], ["Work", "a1"]], 1])
+    same("which of them is for what, and one for notes is not here", [[s.name, s.takes("VEVENT"), s.takes("VTODO")] for s in store.all("calendars")], [["Holidays", false, false], ["To do", false, true], ["Work", true, false]])
+    same("so that is where new ones go", [store.usual("calendars", "x").name, store.for_tasks("x", "y").name], ["Work", "To do"])
     holds("with the time", time_ms() - sv.state.a1.when < 20000)
     alloc work := [s for s in store.all("calendars") if s.name == "Work"][0]
     work.look()
@@ -131,6 +182,16 @@ proc test_servers() {
     turns(sv, proc() { return sv.child == none }, 20000)
     alloc state := json.parse(bytes_to_string(store.whole(path.join(work.dir, ".server/state.json"))))
     same("and is there", length(dict_keys(state.items)), 3)
+
+    # what is ticked off here is so there too
+    alloc todo := store.for_tasks("x", "y")
+    todo.look()
+    alloc milk := todo.by_uid("milk")
+    turns(sv, proc() { return sv.child == none and sv.next.a1 - clock_ms() > 60000 }, 20000)
+    todo.put(milk.name, ical.write(task.tick(milk.task, true, time_ms())))
+    sv.hear({"do": "changed"})
+    turns(sv, proc() { return str.contains(read_file(path.join(args[2], "log")), "PUT /ada/todo/") }, 10000)
+    holds("a task that is done goes to its list", str.contains(read_file(path.join(args[2], "log")), "PUT /ada/todo/milk.ics"))
 
     # and somebody new in the address book
     alloc people := store.all("contacts")[0]
