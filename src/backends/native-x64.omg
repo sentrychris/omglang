@@ -4764,6 +4764,9 @@ alloc mg_part_lo := 0          # the first instruction of the top level
 alloc mg_part_end := -1        # the last one of the outermost loop being compiled
 alloc mg_part_facts := {}      # the facts that hold wherever it is left
 alloc mg_part_middle := false  # does a jump lead into the middle of one?
+alloc mg_spans := {}           # instruction -> [the slots that matter from there on, those that no longer do] (mg_find_spans)
+alloc mg_span_end := {}        # slot displacement -> where it no longer does
+alloc mg_now := {}             # what mg_sure has for the slots that matter here
 alloc mg_part_door := {}       # instruction behind such a loop that is no jump target -> its label
 alloc mg_facts := {}           # fast: slot displacement -> what is known of the slot (mg_copy_facts)
 alloc mg_homes := {}           # fast: slot displacement -> its register in the loop being compiled
@@ -4776,6 +4779,7 @@ alloc mg_loop_uses := {}       # loop head -> how much the loop computes with ea
 alloc mg_loop_first := {}      # loop head -> the slots worth having in registers there
 alloc mg_loop_calls := {}      # the heads of the loops that call other procs
 alloc mg_loop_in := {}         # loop head -> the head of the loop around it, or -1
+alloc mg_loop_has := {}        # loop head -> the heads of the loops right in it
 alloc mg_loop_slots := {}      # head of an outermost loop -> the slots that it and the loops in it use
 alloc mg_loop_all := {}        # loop head -> the last instruction of it and of the loops in it
 alloc mg_pre := {}             # loop head -> where jumps from before the loop go
@@ -5410,13 +5414,7 @@ proc mg_unlearn(disp: Int): Bool {
     if has_key(mg_sure, disp) {
         mg_facts[disp] := mg_sure[disp]
     } elif has_key(mg_facts, disp) {
-        alloc c := {}
-        for k in dict_keys(mg_facts) {
-            if mg_facts[k][0] != disp {
-                c[k] := mg_facts[k]
-            }
-        }
-        mg_facts := c
+        dict_delete(mg_facts, disp)
     }
     return false
 }
@@ -5660,10 +5658,11 @@ proc mg_enter_part(i: Int, d: Int) {
     mg_apart := inside == false
     mg_fast := inside
     if inside and mg_part_end < 0 {
-        mg_part_facts := mg_copy_facts(mg_sure)
-        for head, end in mg_loop_all {
-            if i <= end and int(head) <= i and end > mg_part_end { mg_part_end := end }
-        }
+        mg_part_facts := mg_copy_facts(mg_now)
+        alloc head := i
+        loop has_key(mg_loop_all, head) == false { head := head - 1 }
+        loop mg_loop_in[head] >= 0 { head := mg_loop_in[head] }
+        mg_part_end := mg_loop_all[head]
     }
 }
 
@@ -5702,9 +5701,12 @@ proc mg_label_facts(i: Int): Bool {
     } elif mg_reach {
         k := mg_copy_facts(mg_facts)
     } elif joined {
-        k := mg_pending[i]
-    } else {
-        k := mg_copy_facts(mg_sure)
+        for key, fact in mg_pending[i] {
+            if (mg_span_end[key] ?? i + 1) > i { k[key] := fact }
+        }
+    }
+    for key, fact in mg_now {
+        if has_key(k, key) == false { k[key] := fact }
     }
     if mg_parts and mg_heads_part(i) and mg_part_middle == false { mg_part_facts := mg_facts_behind(i, k) }
     if has_key(mg_loop_end, i) {
@@ -5780,11 +5782,7 @@ proc mg_choose_homes(i: Int): Bool {
     }
     # The loops inside start from these, and after the loop those of the
     # loop around it are back.
-    for key in dict_keys(mg_loop_in) {
-        if mg_loop_in[key] == i {
-            mg_home_at[key] := [mg_homes, mg_fhomes]
-        }
-    }
+    for head in mg_loop_has[i] ?? [] { mg_home_at[head] := [mg_homes, mg_fhomes] }
     alloc after := mg_loop_all[i] + 1
     if has_key(mg_home_at, after) == false {
         mg_home_at[after] := outer
@@ -6288,6 +6286,101 @@ proc mg_guess_seqs(lo: Int, hi: Int, depths: [Int], targets: {Bool}): Bool {
     return false
 }
 
+# `ends`: loop head -> its last instruction. A loop that ends with another one may have its
+# last jump back in the middle of that: the jump out of the inner loop goes straight to the
+# head of the outer one. Then `ends` has the end of the inner one for both. Returns loop
+# head -> the head of the loop around it, or -1.
+proc mg_nest(ends: {Int}): {Int} {
+    alloc within := {}
+    alloc heads := be.sorted_by_first([[int(head)] for head in dict_keys(ends)])
+    alloc right := []          # the outermost loops behind this place, the next one last
+    alloc k := length(heads) - 1
+    loop k >= 0 {
+        alloc head := heads[k][0]
+        loop length(right) > 0 and right[-1] <= ends[head] {
+            alloc inner := list_pop(right)
+            within[inner] := head
+            if ends[inner] > ends[head] { ends[head] := ends[inner] }
+        }
+        within[head] := -1
+        append(right, head)
+        k := k - 1
+    }
+    return within
+}
+
+# What is known of a variable matters from where the proc mentions it first to where it does
+# so last, and wherever a loop is that mentions it. Then it can be forgotten: a proc with many
+# loops one after the other would take what it knows of the variables of all of them along to
+# each, and the square of its length to compile.
+#
+alloc MG_NAMES := freeze({LOAD: 1, STORE: 1, STORE_LOCAL: 1, LET_GO: 1, MAKE_FUNC: 1})
+
+# It is forgotten between two statements, for a value on the operand stack can be what a
+# variable holds, and not in a loop that it was brought into.
+proc mg_find_spans(lo: Int, hi: Int, depths: [Int]) {
+    mg_spans := {}
+    mg_span_end := {}
+    alloc first := {}          # slot -> the first and the last place that counts
+    alloc last := {}
+    alloc begin := -1          # the first and last instruction of the outermost loop around here
+    alloc end := -1
+    for i in lo..hi {
+        if i > end {
+            begin := i
+            if has_key(mg_loop_end, i) { end := mg_loop_all[i] }
+        }
+        alloc [op, arg] := mg_code[i]
+        if op == "MAKE_FUNC" { arg := be.bound_by(arg, mg_name) }
+        if has_key(MG_NAMES, op) and has_key(mg_vars, arg) and mg_vars[arg][0] == MV_PLAIN {
+            alloc slot := mg_vars[arg][1]
+            if has_key(first, slot) == false { first[slot] := begin }
+            last[slot] := i > end ? i : end
+        }
+    }
+    # Where they end, from the last on, for the next place between two statements that is in no
+    # loop or is the head of one is behind that of all before.
+    for key, i in first {
+        alloc slot := int(key)
+        if has_key(mg_spans, i) == false { mg_spans[i] := [[], []] }
+        append(mg_spans[i][0], slot)
+    }
+    alloc ending := {}
+    for key, i in last {
+        if has_key(ending, i) == false { ending[i] := [] }
+        append(ending[i], int(key))
+    }
+    alloc over := []           # these are mentioned no more, but there was no place yet to say so
+    end := -1
+    for i in lo..hi {
+        if i > end {
+            if length(over) > 0 and depths[i - lo] == 0 {
+                for slot in over { mg_span_end[slot] := i }
+                if has_key(mg_spans, i) == false { mg_spans[i] := [[], []] }
+                mg_spans[i][1] := over
+                over := []
+            }
+            if has_key(mg_loop_end, i) { end := mg_loop_all[i] }
+        }
+        if has_key(ending, i) { over := over + ending[i] }
+    }
+}
+
+# Instruction i is one where slots begin to matter, or no longer do.
+proc mg_span(i: Int) {
+    for slot in mg_spans[i][0] {
+        if has_key(mg_sure, slot) == false { continue }
+        mg_now[slot] := mg_sure[slot]
+        if has_key(mg_facts, slot) == false { mg_facts[slot] := mg_sure[slot] }
+        if mg_parts and has_key(mg_part_facts, slot) == false { mg_part_facts[slot] := mg_sure[slot] }
+    }
+    for slot in mg_spans[i][1] {
+        for known in [mg_now, mg_facts, mg_part_facts] {
+            if has_key(known, slot) { dict_delete(known, slot) }
+        }
+    }
+}
+
 # Find the loops of [lo, hi) and, for each, what the fast version
 # should and should not take for granted at its head.
 proc mg_find_loops(lo: Int, hi: Int, targets: {Bool}, cover: [Int], depths: [Int]): Bool {
@@ -6543,35 +6636,16 @@ proc mg_count_uses(lo: Int, hi: Int, targets: {Bool}, depths: [Int]): Bool {
     mg_uses_lo := lo
     mg_uses := list_repeat(false, hi - lo)
     mg_deep := list_repeat(0, hi - lo + 1)
-    # A loop that ends with another one may have its last jump back in the
-    # middle of that: the jump out of the inner loop goes straight to the
-    # head of the outer one.
-    mg_loop_all := {}
-    for key in dict_keys(mg_loop_end) {
-        mg_loop_all[key] := mg_loop_end[key]
-    }
-    alloc more := true
-    loop more {
-        more := false
-        for a in dict_keys(mg_loop_all) {
-            for b in dict_keys(mg_loop_all) {
-                if int(a) < int(b) and int(b) <= mg_loop_all[a] and mg_loop_all[a] < mg_loop_all[b] {
-                    mg_loop_all[a] := mg_loop_all[b]
-                    more := true
-                }
-            }
-        }
+    mg_loop_all := {**mg_loop_end}
+    mg_loop_in := mg_nest(mg_loop_all)
+    mg_loop_has := {}
+    for key, outer in mg_loop_in {
+        if has_key(mg_loop_has, outer) == false { mg_loop_has[outer] := [] }
+        append(mg_loop_has[outer], int(key))
     }
     for key in dict_keys(mg_loop_all) {
         alloc t := int(key)
         alloc end := mg_loop_all[t]
-        mg_loop_in[t] := -1
-        for other in dict_keys(mg_loop_all) {
-            alloc o := int(other)
-            if o < t and mg_loop_all[o] >= t and o > mg_loop_in[t] {
-                mg_loop_in[t] := o
-            }
-        }
         alloc slots := {}
         alloc k := t
         loop k <= end {
@@ -6799,19 +6873,8 @@ proc mg_find_groups(lo: Int, hi: Int, depths: [Int], targets: {Bool}, made: Stri
             ends[mg_code[i][1]] := i
         }
     }
-    alloc heads := dict_keys(ends)
-    alloc more := length(heads) > 1
-    loop more {
-        more := false
-        for a in heads {
-            for b in heads {
-                if int(a) < int(b) and int(b) <= ends[a] and ends[a] < ends[b] {
-                    ends[a] := ends[b]
-                    more := true
-                }
-            }
-        }
-    }
+    alloc within := mg_nest(ends)
+    alloc loop_here := -1      # the head of the innermost loop around this place
     alloc now := {}            # variable -> the place that leads; copied to change it
     alloc coming := {}         # the same at places that are jumped to
     alloc from := []           # which variable each value on the stack is, or "", or a text, with "'" in front
@@ -6820,6 +6883,8 @@ proc mg_find_groups(lo: Int, hi: Int, depths: [Int], targets: {Bool}, made: Stri
     alloc stretch := lo        # where the code without jumps and labels around here began
     alloc straight := {}       # and around the places that lead
     for i in lo..hi {
+        loop loop_here >= 0 and ends[loop_here] < i { loop_here := within[loop_here] }
+        if has_key(ends, i) { loop_here := i }
         alloc d := depths[i - lo]
         if d < 0 { continue }
         alloc [op, arg] := mg_code[i]
@@ -6863,10 +6928,7 @@ proc mg_find_groups(lo: Int, hi: Int, depths: [Int], targets: {Bool}, made: Stri
                     append(g[0], name)
                 }
                 if sets { g[1] := true }
-                alloc deeper := 0
-                for head, end in ends {
-                    if int(head) > lead and int(head) <= i and end >= i { deeper := 8 }
-                }
+                alloc deeper := loop_here > lead ? 8 : 0
                 if lead == i { straight[i] := stretch }
                 g[4] := g[4] + (deeper > 0 ? deeper : straight[lead] == stretch ? 2 : 1)
                 if lead == i {
@@ -7264,7 +7326,9 @@ proc mg_flush_canon(keep: Int): Bool {
 # Everything goes to the machine stack; the top `nown` entries (the
 # arguments of a call) hold their own counts.
 proc mg_flush_args(nown: Int): Bool {
-    alloc i := 0
+    # What is there already stays as it is: the dict around 10,000 others lies that deep.
+    alloc i := mg_stk_n < mg_vn - nown ? mg_stk_n : mg_vn - nown
+    if i < 0 { i := 0 }
     loop i < mg_vn {
         mg_materialise(i, i >= mg_vn - nown)
         i := i + 1
@@ -11993,6 +12057,7 @@ proc mg_park_for(op: String): Bool {
 # Of the careful version only what mg_find_live found is written.
 proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
     mg_reach := mg_second == false or (mg_parts == false and (mg_live == none or mg_live[0] != 0))
+    mg_now := {}
     mg_fields := {}
     mg_jl := jl
     mg_ranges := {}
@@ -12001,6 +12066,7 @@ proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
     mg_fhomes := {}
     alloc i := lo
     loop i < hi {
+        if has_key(mg_spans, i) { mg_span(i) }
         alloc d := depths[i - lo]
         if d < 0 {
             i := i + 1
@@ -12269,7 +12335,7 @@ proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
         } elif op == "SETUP_EXCEPT" {
             if mg_fast or mg_apart {
                 # Control can arrive at the handler from anywhere in the body.
-                mg_pending[arg] := mg_copy_facts(mg_sure)
+                mg_pending[arg] := mg_copy_facts(mg_now)
             }
             mg_flush_canon(0)
             alloc entry := x_new_label()
@@ -12531,7 +12597,7 @@ proc mg_body(name: String, lo: Int, hi: Int, label: Int): Bool {
     mg_heads := {}
     mg_pending := {}
     mg_tests := {}
-    mg_facts := mg_copy_facts(mg_sure)
+    mg_facts := {}
     mg_slow_jl := {}
     mg_spec_index := {}
     mg_loop_end := {}
@@ -12566,6 +12632,7 @@ proc mg_body(name: String, lo: Int, hi: Int, label: Int): Bool {
             ii := ii + 1
         }
     }
+    mg_find_spans(lo, hi, depths)
     mg_run(lo, hi, depths, jl)
     if name != "" {
         x_bind(mg_ret_label)

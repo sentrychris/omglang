@@ -720,4 +720,19 @@ within 40 "$OMG_NATIVE" --emit-c "$TMPDIR_TEST/long.omg" "$TMPDIR_TEST/long.c" >
 assert_eq "as C" 0 "$?"
 within 40 "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/long.omg" "$TMPDIR_TEST/long.js" > /dev/null 2>&1
 assert_eq "as JavaScript" 0 "$?"
+# So did loops, a `try` and lists in a dict: what is known of the variables of each loop went along
+# to all that come after it. 12,000 loops took 500 s, half of them in a proc. Now all take 3 s.
+awk 'BEGIN {
+    print "alloc sum := 0"
+    for (i = 0; i < 6000; i++) printf "for a%d in 0..2 { sum += a%d }\n", i, i
+    print "proc loops(n) {"
+    for (i = 0; i < 6000; i++) printf "    for b%d in 0..2 { n += b%d }\n", i, i
+    print "    return n\n}\nproc tries(n) {"
+    for (i = 0; i < 8000; i++) printf "    try { n := n // %d } except e%d { n += 1 }\n", i % 2, i
+    printf "    return n\n}\nalloc lists := {k0: [0]"
+    for (i = 1; i < 10000; i++) printf ", k%d: [%d, %d]", i, i, i
+    print "}\nemit [sum, loops(1), tries(5), length(lists)]"
+}' > "$TMPDIR_TEST/long.omg"
+assert_eq "many loops, many tries and a dict of many lists" "[6000, 6001, 4005, 10000]" \
+    "$(within 40 "$OMG_NATIVE" "$TMPDIR_TEST/long.omg" 2>&1 | head -c 300)"
 rm -f "$TMPDIR_TEST"/long.*
