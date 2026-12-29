@@ -13,12 +13,15 @@
 #   waiting   what has come and was not heard yet: [value, ports]
 #   open      may it be heard?
 #   gone      has the port been sent away itself? What it held is in a new one
+#   far       when the other end is in another page: the number that it has for the browser, or 0
 # and a BroadcastChannel one of {name, open}.
 
 import "js/core.omg" as c
 import "js/lib_coll.omg" as coll
+import "js/lib_regexp.omg" as regexp
 import "js/lib_typed.omg" as typed
 import "attrs.omg" as attrs
+import "link.omg" as link
 
 alloc X := c.exports()
 alloc H := X["H"]
@@ -36,12 +39,15 @@ alloc U := none
 
 alloc D := {}                  # what dom.omg lends: P, error, fire, later, blob, rect, exception
 alloc CHANNELS := []           # the BroadcastChannels that are open
+alloc FAR := {}                # number -> the port here whose other end is in another page
+alloc last_far := 0            # the last number that a port was given here. The browser gives others, below 0
 
 alloc PLAIN := {"8": "Error", "9": "TypeError", "10": "RangeError", "11": "ReferenceError", "12": "SyntaxError", "21": "EvalError", "22": "URIError"}
 
 proc begin(lent) {
     D := lent
     CHANNELS := []
+    FAR := {}
 }
 
 # --- copies ---------------------------------------------------------------------------------
@@ -152,7 +158,7 @@ proc copy(v, known, what) {
     }
     known[key] := new
     if cls == 1 {
-        H[new][3] := list_repeat([U], o[6])
+        H[new][3] := list_repeat(U, o[6])
         H[new][6] := o[6]
     }
     for name in X["own_keys"](v, false) {
@@ -232,6 +238,11 @@ proc send(v, list, from, what) {
         alloc x := H[to][3]
         x.other := old.other
         x.waiting := old.waiting
+        x.far := old.far
+        if x.far != 0 {
+            FAR[f"{x.far}"] := to
+        }
+        old.far := 0
         old.other := 0
         old.waiting := []
         old.gone := true
@@ -274,7 +285,7 @@ proc n_clone(this, args) {
 
 proc new_port() {
     alloc h := new_obj(0, D.P["MessagePort"])
-    H[h][3] := {other: 0, waiting: [], open: false, gone: false}
+    H[h][3] := {other: 0, waiting: [], open: false, gone: false, far: 0}
     return h
 }
 
@@ -315,7 +326,9 @@ proc n_port_post(this, args) {
     alloc what := "postMessage' on 'MessagePort'"
     attrs.need(args, 1, "postMessage' on 'MessagePort")
     alloc sent := send(args[0], to_hand_over(arg(args, 1), true, what), this, what)
-    if x.other != 0 {
+    if x.far != 0 {
+        D.tell(["port", x.far, *packed(sent, what)])
+    } elif x.other != 0 {
         alloc to := H[x.other][3]
         append(to.waiting, sent)
         if to.open {
@@ -340,6 +353,11 @@ proc n_port_close(this, args) {
     alloc x := port_of(this)
     if x.other != 0 {
         H[x.other][3].other := 0
+    }
+    if x.far != 0 {
+        D.tell(["shut", x.far])
+        dict_delete(FAR, f"{x.far}")
+        x.far := 0
     }
     x.other := 0
     x.open := false
@@ -413,4 +431,330 @@ proc n_broadcast_close(this, args) {
 }
 
 # The objects that must live although no script holds them.
-proc gc_roots() { return CHANNELS }
+proc gc_roots() { return [CHANNELS, FAR] }
+
+# --- to pages in other processes ----------------------------------------------------------------
+#
+# What goes there is a list of things, the first of which is the value itself. A value in one of them is a number,
+# text, a truth value, none for undefined, or an Int: 0 for null, and else one more than the place of a thing in the
+# list. A thing is a list with a word first, see pack() and new_thing(). It comes from a page that may be somebody else's,
+# and its process may do as it likes. So everything is looked at when it is read.
+
+alloc FILE_KEYS := ["@@name", "@@lastModified", "@@webkitRelativePath"]
+
+# What send() has made, as bytes, and the ports that go along: for each the number that the browser knows its other end by, and
+# what has come for it and was not heard yet.
+proc packed(sent, what) {
+    alloc ends := {}
+    alloc going := []
+    for i, h in sent[1] {
+        ends[f"{h}"] := i
+        append(going, give_away(h, what))
+    }
+    return [pack(sent[0], ends, what), going]
+}
+
+proc give_away(h, what) {
+    alloc x := H[h][3]
+    alloc number := x.far
+    if number == 0 {
+        last_far += 1
+        number := last_far
+        if x.other != 0 {
+            # its other end stays here
+            alloc y := H[x.other][3]
+            y.other := 0
+            y.far := number
+            FAR[f"{number}"] := x.other
+        }
+    } else {
+        dict_delete(FAR, f"{number}")
+    }
+    alloc waiting := x.waiting
+    x.other := 0
+    x.far := 0
+    x.waiting := []
+    # (ports that were in there have lost their way)
+    return [number, [pack(one[0], {}, what) for one in waiting]]
+}
+
+proc pack(v, ends, what) {
+    alloc things := []
+    alloc known := {}
+    alloc due := []
+    proc ref(one) {
+        if type_of(one) != 2 or one == 0 { return one }
+        alloc key := f"{one}"
+        if not has_key(known, key) {
+            append(things, none)
+            append(due, one)
+            known[key] := length(things)
+        }
+        return known[key]
+    }
+    alloc first := ref(v)
+    alloc at := 0
+    loop at < length(due) {
+        alloc h := due[at]
+        things[at] := thing(h, ref, ends, what)
+        at += 1
+    }
+    return value_to_bytes([first, things])
+}
+
+proc thing(h, ref, ends, what) {
+    alloc cls := class_of(h)
+    alloc x := H[h][3]
+    proc fields(names) {
+        alloc out := []
+        for name in names {
+            append(out, name)
+            append(out, ref(get_r(h, name, h)))
+        }
+        return out
+    }
+    if cls == 3 {
+        if D.is_exception(h) { return ["exception", to_str(get(h, "name")), to_str(get(h, "message"))] }
+        return ["error", to_str(get(h, "name")), fields([name for name in ["message", "stack", "cause"] if X["has_own"](h, name)])]
+    }
+    if cls == 1 { return ["array", H[h][6], fields(X["own_keys"](h, false))] }
+    if cls in [4, 5, 6, 8] { return ["of", cls, x] }
+    if cls == 9 { return ["pattern", x[3], x[1]] }
+    if cls == 10 or cls == 11 {
+        alloc out := []
+        for i, key in x[1] {
+            if type_of(key) != 5 {
+                append(out, ref(key))
+                append(out, ref(x[2][i]))
+            }
+        }
+        return [cls == 10 ? "map" : "set", out]
+    }
+    if cls == 18 { return ["bytes", x[0]] }
+    if cls == 19 { return ["numbers", x[3], ref(x[4]), x[1], x[2]] }
+    if cls == 20 { return ["view", ref(x[3]), x[1], x[2]] }
+    if has_key(ends, f"{h}") { return ["port", ends[f"{h}"]] }
+    if X["has_own"](h, "@@blob") {
+        return ["blob", H[h][1] == D.P["File"], typed.bytes_of(H[h][2]["@@blob"]), H[h][2]["@@kind"], [X["has_own"](h, name) ? H[h][2][name] : none for name in FILE_KEYS]]
+    }
+    if cls >= 32 {
+        for name in ["DOMRect", "DOMRectReadOnly", "DOMPoint", "DOMPointReadOnly", "DOMMatrix", "DOMMatrixReadOnly"] {
+            if type_of(x) == 5 and has_key(D.P, name) and D.P[name] == H[h][1] { return ["shape", name, x] }
+        }
+        D.error("DataCloneError", f"Failed to execute '{what}: {X["made_by"](h)} object could not be cloned.")
+    }
+    if cls == 0 and x != 0 and type_of(x) == 6 and not is_port(h) { D.error("DataCloneError", f"Failed to execute '{what}: {X["made_by"](h)} object could not be cloned.") }
+    return ["object", fields(X["own_keys"](h, false))]
+}
+
+# [the value, its ports] from what a page has sent. Raises an error for anything that is not as pack() makes it.
+proc unpacked(bytes, given) {
+    alloc ports := [received(one[0], one[1]) for one in given]
+    return [unpack(bytes, ports), ports]
+}
+
+proc received(number, waiting) {
+    alloc h := new_port()
+    H[h][3].far := number
+    FAR[f"{number}"] := h
+    for bytes in waiting {
+        try { append(H[h][3].waiting, [unpack(bytes, []), []]) } except e { X["caught"](e) }
+    }
+    return h
+}
+
+proc wrong() { panic("this is no value") }
+proc need(yes) { if not yes { wrong() } }
+proc is_int(v, most) { return type_of(v) == 2 and v >= 0 and v <= most }
+
+proc unpack(bytes, ports) {
+    alloc all := bytes_to_value(bytes)
+    need(type_of(all) == 5 and length(all) == 2 and type_of(all[1]) == 5)
+    alloc [first, things] := all
+    alloc made := []
+    alloc places := 0
+    for one in things {
+        need(type_of(one) == 5 and length(one) > 1 and type_of(one[0]) == 4)
+        if one[0] == "array" and is_int(one[1], 10_000_000) { places += one[1] }
+        append(made, 0)
+    }
+    # (arrays with nothing in most of their places take a few bytes there, and would take all memory here)
+    need(places <= 1_000_000 + length(bytes))
+    proc value(v) {
+        match type_of(v) {
+            case 0 { return none }
+            case 1 { return v }
+            case 3 { return v }
+            case 4 { return v }
+            case 2 {
+                need(v >= 0 and v <= length(made))
+                return v == 0 ? 0 : made[v - 1]
+            }
+        }
+        return wrong()
+    }
+    # first those that others look into, then those that do, and what is in them last
+    for i, one in things {
+        if one[0] == "bytes" {
+            need(length(one) == 2 and is_bytes(one[1]))
+            made[i] := typed.new_buffer(one[1])
+        }
+    }
+    for i, one in things { if made[i] == 0 { made[i] := new_thing(one, things, made, ports) } }
+    for i, one in things {
+        alloc h := made[i]
+        match one[0] {
+            case "object" { put(h, one[1], value) }
+            case "array" { put(h, one[2], value) }
+            case "map" { pairs(h, one[1], value) }
+            case "set" { pairs(h, one[1], value) }
+            case "error" {
+                alloc list := one[2]
+                for k in 0..length(list) // 2 {
+                    alloc [name, v] := [list[2 * k], value(list[2 * k + 1])]
+                    need(name in ["message", "stack", "cause"] and (name == "cause" or type_of(v) == 4))
+                    define_hidden(h, name, v)
+                }
+            }
+        }
+    }
+    return value(first)
+}
+
+proc is_bytes(v) { return link.is_a(v, "x") }
+proc is_pairs(v) { return type_of(v) == 5 and length(v) % 2 == 0 }
+
+proc put(h, list, value) {
+    for k in 0..length(list) // 2 {
+        alloc name := list[2 * k]
+        need(type_of(name) == 4)
+        alloc v := value(list[2 * k + 1])
+        # (names of our own begin so)
+        if length(name) < 2 or name[:2] != "@@" { define(h, name, v) }
+    }
+}
+
+proc pairs(h, list, value) {
+    for k in 0..length(list) // 2 { coll.coll_set(H[h][3], value(list[2 * k]), value(list[2 * k + 1])) }
+}
+
+proc new_thing(one, things, made, ports) {
+    proc buffer(ref) {
+        need(is_int(ref, length(things)) and ref > 0 and things[ref - 1][0] == "bytes")
+        return made[ref - 1]
+    }
+    alloc n := length(one)
+    match one[0] {
+        case "object" {
+            need(n == 2 and is_pairs(one[1]))
+            return X["new_object"]()
+        }
+        case "array" {
+            need(n == 3 and is_int(one[1], 10_000_000) and is_pairs(one[2]))
+            alloc h := X["new_array"]([])
+            H[h][3] := list_repeat(U, one[1])
+            H[h][6] := one[1]
+            for k in 0..length(one[2]) // 2 {
+                alloc at := type_of(one[2][2 * k]) == 4 ? X["index_of_key"](one[2][2 * k]) : -1
+                need(at < one[1] and one[2][2 * k] != "length")
+            }
+            return h
+        }
+        case "of" {
+            need(n == 3 and one[1] in [4, 5, 6, 8] and type_of(one[2]) == {"4": 1, "5": 3, "6": 4, "8": 3}[f"{one[1]}"])
+            # (a day further away than any that there is)
+            need(one[1] != 8 or one[2] != one[2] or one[2] >= -8.64e15 and one[2] <= 8.64e15)
+            alloc h := new_obj(one[1], I[{"4": 6, "5": 5, "6": 4, "8": 17}[f"{one[1]}"]])
+            H[h][3] := one[2]
+            return h
+        }
+        case "pattern" {
+            need(n == 3 and type_of(one[1]) == 4 and type_of(one[2]) == 4 and length(one[1]) < 1_000_000 and length(one[2]) < 20)
+            return regexp.regex_new(one[1], one[2])
+        }
+        case "map" { return new_coll(one, 10) }
+        case "set" { return new_coll(one, 11) }
+        case "error" {
+            need(n == 3 and type_of(one[1]) == 4 and is_pairs(one[2]))
+            alloc which := 8
+            for number, name in PLAIN { if name == one[1] { which := int(number) } }
+            alloc h := X["make_error"](which, "")
+            for name in ["message", "stack"] { dict_delete(H[h][2], name) }
+            return h
+        }
+        case "exception" {
+            need(n == 3 and type_of(one[1]) == 4 and type_of(one[2]) == 4)
+            return D.exception(one[1], one[2])
+        }
+        case "numbers" {
+            need(n == 5 and is_int(one[1], length(typed.SIZE) - 1))
+            alloc around := buffer(one[2])
+            alloc [size, room] := [typed.SIZE[one[1]], length(H[around][3][0])]
+            need(is_int(one[3], room) and is_int(one[4], room) and one[3] % size == 0 and one[3] + one[4] * size <= room)
+            return typed.new_typed(one[1], H[around][3][0], one[3], one[4], around)
+        }
+        case "view" {
+            need(n == 4)
+            alloc around := buffer(one[1])
+            alloc room := length(H[around][3][0])
+            need(is_int(one[2], room) and is_int(one[3], room) and one[2] + one[3] <= room)
+            return typed.new_view(around, one[2], one[3])
+        }
+        case "port" {
+            need(n == 2 and is_int(one[1], length(ports) - 1))
+            return ports[one[1]]
+        }
+        case "blob" {
+            need(n == 5 and type_of(one[1]) == 1 and is_bytes(one[2]) and type_of(one[3]) == 4 and type_of(one[4]) == 5 and length(one[4]) == 3)
+            alloc h := new_obj(0, D.P[one[1] ? "File" : "Blob"])
+            define_hidden(h, "@@blob", typed.new_buffer(one[2]))
+            define_hidden(h, "@@kind", one[3])
+            if one[1] {
+                alloc [name, at, path] := one[4]
+                need(type_of(name) == 4 and type_of(at) == 3)
+                for i, key in FILE_KEYS { if one[4][i] != none { define_hidden(h, key, i == 2 ? "" : one[4][i]) } }
+            }
+            return h
+        }
+        case "shape" {
+            need(n == 3 and one[1] in ["DOMRect", "DOMRectReadOnly", "DOMPoint", "DOMPointReadOnly", "DOMMatrix", "DOMMatrixReadOnly"] and type_of(one[2]) == 5)
+            alloc many := {DOMR: 4, DOMP: 4, DOMM: 0}[one[1][:4]]
+            need(many > 0 and length(one[2]) == many and length([1 for v in one[2] if type_of(v) != 3]) == 0)
+            alloc h := new_obj(D.shape, D.P[one[1]])
+            H[h][3] := one[2]
+            return h
+        }
+    }
+    return wrong()
+}
+
+proc new_coll(one, cls) {
+    need(length(one) == 2 and is_pairs(one[1]))
+    alloc h := new_obj(cls, I[cls + 8])
+    H[h][3] := [{}, [], [], 0]
+    return h
+}
+
+# Something has come for the port with this number, from another page.
+proc came(number, bytes, given) {
+    if not has_key(FAR, f"{number}") { return none }
+    alloc h := FAR[f"{number}"]
+    alloc got := none
+    try {
+        got := unpacked(bytes, given)
+    } except e {
+        X["caught"](e)
+        return none
+    }
+    append(H[h][3].waiting, got)
+    if H[h][3].open { D.later(h) }
+    return none
+}
+
+# Its other end is closed.
+proc ended(number) {
+    if has_key(FAR, f"{number}") {
+        H[FAR[f"{number}"]][3].far := 0
+        dict_delete(FAR, f"{number}")
+    }
+}
