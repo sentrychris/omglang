@@ -45,6 +45,8 @@ assert_eq "with its licence" "16d5040c7cf851fc693b7542e20870935b99802533ea1bfd23
 # With the station as a program of its own, as in the service, it has to be the same.
 "$WF_W/networks" "$WF_W/known-apart.json" --apart > "$WF_W/networks-apart.raw" 2>&1 &
 "$WF_W/networks" "$WF_W/known-intel-apart.json" --intel "$WF_INTEL" --apart > "$WF_W/networks-intel-apart.raw" 2>&1 &
+# And with a card that sleeps between beacons, but for a tenth of a second here and there.
+"$WF_W/networks" "$WF_W/known-intel-saves.json" --intel "$WF_INTEL" --saves > "$WF_W/networks-intel-saves.raw" 2>&1 &
 "$WF_W/apart" "$WF_INTEL" > "$WF_W/apart.raw" 2>&1 &
 "$WF_W/strangers" "$WF_INTEL" > "$WF_W/strangers.raw" 2>&1 &
 "$WF_W/intel" "$WF_INTEL" > "$WF_W/intel.raw" 2>&1 &
@@ -76,6 +78,8 @@ section "Wi-Fi: the same with a card inside the computer"
 wf_compare networks-intel
 wf_compare intel
 wf_compare limits
+wf_times() { sed -E 's/^  [0-9]+\.[0-9] s /  a while /' "$@"; }
+assert_eq "and while the card sleeps between beacons" "" "$(diff <(wf_times tests/wifi/networks-intel.expected) <(tr -d '\r' < "$WF_W/networks-intel-saves.raw" | wf_times))"
 
 # tools/wifi/lib/apart.omg: what reads the frames of strangers has no rights, and what it says is
 # not taken for true.
@@ -224,6 +228,21 @@ wf_late=$!
         rm "$WF_W/root/power"
         sleep 0.2
     done
+    echo "== the computer runs on its battery"
+    touch "$WF_W/root/power"
+    wf_says "power: {.wait" 3
+    touch "$WF_W/root/battery"
+    wf_until "to save power"
+    wf_do | head -n 2
+    wf_do saving sometimes
+    wf_do saving never
+    wf_do | head -n 2
+    wf_do saving always
+    rm "$WF_W/root/battery"
+    sleep 0.3
+    wf_do | head -n 2
+    wf_do saving battery
+    wf_do | head -n 2
     wf_do --wrong
     kill "$wf_pid"
     wait "$wf_pid" 2>/dev/null
@@ -241,6 +260,10 @@ assert_eq "and what each try was like, with a number for the network and no name
     "$(sed -n 's/^An adapter: \(network 1,.*, not in\)$/\1/p' "$WF_W/serving.out" | sed -E 's/([:,]) [0-9]+ (auth|taken|key|arrived|again)/\1 \2/g' | head -n 1)"
 assert_eq "frames get through when the computer is in a network" "true false true false true false true false true false true false true false true" \
     "$(sed -n 's/^carrier //p' "$WF_W/root/card" | xargs)"
+assert_eq "and when the radio may sleep between beacons, and why" "An adapter: the radio may sleep between beacons, because the computer runs on its battery
+An adapter: the radio does not sleep any more
+An adapter: the radio may sleep between beacons, as somebody has said
+An adapter: the radio does not sleep any more" "$(grep 'the radio' "$WF_W/serving.out")"
 assert_eq "the access point hears each time that the computer goes to sleep" "2" "$(grep -c '^Cafe: .*is in, leaves$' "$WF_W/serving.out")"
 wait "$wf_soon" "$wf_late"
 wf_asks='{"wait": true}

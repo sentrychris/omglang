@@ -8,7 +8,8 @@
 #
 #   {"adapter": "Ralink 802.11 n WLAN (MediaTek MT7601U)", "on": true, "state": "in",
 #    "id": "486f6d65", "name": "Home", "strength": -51, "channel": 6, "kind": "wpa2",
-#    "why": "", "how": "", "about": null, "sends": 72, "hears": 65, "address": "02:00:00:00:00:09"}
+#    "why": "", "how": "", "about": null, "sends": 72, "hears": 65, "address": "02:00:00:00:00:09",
+#    "saving": "battery", "saves": false}
 #
 # `adapter` is "" when there is none. `state` is
 #   "absent"    no adapter, or none that works: `why`. When only a file of its maker is missing
@@ -23,7 +24,9 @@
 # same for people. `why` is what went wrong last, `about` with which network, {id, name}, and `how`
 # the kind of trouble: "password", "away" (it does not answer) or "refused". `address` is that of
 # the adapter, "" while nobody knows it. `sends` and `hears` are the rates in the air, in Mbit/s,
-# or 0: not every adapter says how fast a frame was that it has heard.
+# or 0: not every adapter says how fast a frame was that it has heard. `saving` is when the radio
+# may sleep between beacons ("battery", "always", "never"), and `saves` whether it may now, which
+# is false with an adapter that cannot.
 #
 # What can be asked, and the answer:
 #
@@ -37,6 +40,7 @@
 #   {"do": "known"}                  {"known": [{id, name, protected}, ...]}, the last one first
 #   {"do": "forget", "id": "..."}    {"ok": true}
 #   {"do": "on"}, {"do": "off"}      {"ok": true}
+#   {"do": "saving", "when": "battery"}   {"ok": true}
 #   {"do": "firmware", "bytes": "..."}    that file, in base64: {"ok": true} when it is one for this
 #                                    adapter. It is kept, and the adapter is switched on
 #
@@ -76,8 +80,8 @@ alloc LONGEST_FILE := firmware.MOST * 4 // 3 + 100      # and when it may hand i
 #   store                          where such files are: lib/firmware.omg
 #   open(found, on)                begin with it: lib/adapter.omg
 #   may(user)                      whether this one may ask, {uid, ...} or none
-#   power                          the socket that says when the computer sleeps, and how strongly
-#                                  a card in this computer may send, or ""
+#   power                          the socket that says when the computer sleeps or runs on its
+#                                  battery, and how strongly a card in it may send, or ""
 class Service {
     proc init(world) {
         self.world := world
@@ -100,6 +104,7 @@ class Service {
         self.asked := false             # whether we have asked for that,
         self.waits := none              # and what looks again whether it is there
         self.patience := PATIENCE
+        self.battery := false           # whether the computer runs on its battery, as far as we know
         if self.known.trouble != "" { emit self.known.trouble }
         if file_exists(world.socket) { file_remove(world.socket) }
         self.door := tcp_listen("unix:" + world.socket, 0)
@@ -161,9 +166,20 @@ class Service {
     proc ready(a) {
         emit f"{self.name}: ready"
         self.keeper := keeper.Keeper(a.station, self.known, self)
+        self._save_power()
         self.jobs.at(COUNTS, proc() { return self.adapter == a ? self._count(a.station.around()) : none })
         if self.rests { return self.keeper.rest() }
         self.keeper.start()
+        return self.changed()
+    }
+    # The radio sleeps between beacons when that is worth something. Frames from others then come
+    # up to a tenth of a second later, or as long as the access point has set.
+    proc _save_power() {
+        if self.adapter == none { return none }
+        alloc [before, how] := [self.adapter.saves(), self.known.saving]
+        self.adapter.save(how == "always" or how == "battery" and self.battery)
+        if self.adapter.saves() == before { return none }
+        self.note(before ? "the radio does not sleep any more" : f"the radio may sleep between beacons, {how == "always" ? "as somebody has said" : "because the computer runs on its battery"}")
         return self.changed()
     }
     # Whether the radio hears anything at all is the first question when nothing works.
@@ -251,7 +267,7 @@ class Service {
     }
     proc now() {
         alloc radio := self.adapter == none or self.adapter.station == none ? none : self.adapter.station.radio
-        alloc n := {adapter: self.name, on: self.known.on, address: radio == none or radio.address == none ? "" : frames.mac(radio.address)}
+        alloc n := {adapter: self.name, on: self.known.on, address: radio == none or radio.address == none ? "" : frames.mac(radio.address), saving: self.known.saving, saves: self.adapter != none and self.adapter.saves()}
         if self.keeper != none { return {**n, **self.keeper.now()} }
         n.state := self.name == "" or self.trouble.why != "" ? "absent" : "starting"
         n.why := self.trouble.why
@@ -305,6 +321,9 @@ class Service {
                     if self.power != none { try { tcp_write(self.power, "{\"ready\": true}\n") } except e { } }
                     return none
                 })
+            } elif has_key(m, "mains") {
+                self.battery := m.mains == false or m.mains == none and dict.get(m, "used", false) == true
+                self._save_power()
             } elif has_key(m, "limits") {
                 self.limits := m.limits
                 # It has not waited for them so long.
@@ -371,7 +390,7 @@ class Service {
                 m := json.parse(line)
                 m := {
                     what: dict.get(m, "do", ""), id: f"{dict.get(m, "id", "")}", hidden: dict.get(m, "hidden", false) == true,
-                    password: dict.get(m, "password", none) == none ? none : f"{m.password}", bytes: dict.get(m, "bytes", ""),
+                    password: dict.get(m, "password", none) == none ? none : f"{m.password}", bytes: dict.get(m, "bytes", ""), when: f"{dict.get(m, "when", "")}",
                 }
             } except e { return self._hang_up(l) }
             self._do(l, m)
@@ -402,7 +421,12 @@ class Service {
             alloc all := list.sort_by(self.known.networks, proc(a, b) { return b.used - a.used })
             return self._answer(l, {known: [{id: n.id, name: n.name, protected: n.protected} for n in all]})
         }
-        if m.what == "leave" {
+        if m.what == "saving" {
+            if not (m.when in known.SAVING) { return self._answer(l, {ok: false, how: "refused", why: "that is on the battery, always or never"}) }
+            self.known.save_power(m.when)
+            self._save_power()
+            self.changed()
+        } elif m.what == "leave" {
             if k != none { k.leave() }
         } elif m.what == "forget" {
             if k != none { k.forget(m.id) } else { self.known.forget(m.id) }

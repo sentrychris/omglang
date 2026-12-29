@@ -18,6 +18,7 @@ import "std/bytes" as bytes
 import "../../../tools/lib/aes.omg" as aes
 import "../../../tools/wifi/lib/ccmp.omg" as ccmp
 import "../../../tools/wifi/lib/frames.omg" as frames
+import "../../../tools/wifi/lib/jobs.omg" as jobs
 import "../../../tools/browser/sha.omg" as sha
 import "../../../tools/wifi/lib/sae.omg" as sae
 import "../../../tools/wifi/lib/security.omg" as security
@@ -37,10 +38,10 @@ class AccessPoint {
     # (says in the first message of the handshake which main key it means), fast (what it does
     # with 802.11n: {side, guard, short, heap, gap} as in frames.fast, and `deaf`: it
     # acknowledges the frames and does nothing else with them), says (the channel on which it
-    # claims to be).
+    # claims to be), groups (after so many beacons comes what is for groups, when somebody sleeps).
     proc init(air, o) {
         self.air := air
-        self.o := {address: to_bytes([2, 0, 0, 0, 1, o.channel]), hidden: false, direct: false, tokens: false, silent: false, full: false, kind: "wpa2", password: "", rates: none, hows: none, able: none, roams: false, names_key: false, fast: none, says: none, **o}
+        self.o := {address: to_bytes([2, 0, 0, 0, 1, o.channel]), hidden: false, direct: false, tokens: false, silent: false, full: false, kind: "wpa2", password: "", rates: none, hows: none, able: none, roams: false, names_key: false, fast: none, says: none, groups: 1, **o}
         if self.o.fast != none { self.o.fast := {side: 0, guard: 0, short: 3, heap: 3, gap: 5, deaf: false, **self.o.fast} }
         self.how := 0
         self.came := 0
@@ -55,6 +56,10 @@ class AccessPoint {
         self.on_ethernet := none
         self.log := []                      # what has happened, for the test
         self.moves := none                  # [channel, beacons until then]
+        self.life := 0                      # counts how often it was switched
+        self.began := jobs.now()
+        self.beacons := 0
+        self.group_waits := []              # frames for groups, as long as somebody sleeps
         self._new_group()
         self.beacon()
     }
@@ -77,8 +82,12 @@ class AccessPoint {
     proc _elements(kind, name) {
         alloc b := frames.element(frames.E_SSID, name) + self._rates()
         if self.channel < 15 { b := b + frames.element(frames.E_CHANNEL, to_bytes([self.o.says ?? self.channel])) }
-        # What is for groups comes after each beacon.
-        if kind == frames.BEACON { b := b + frames.element(5, to_bytes([0, 1, 0, 0])) }
+        # When what is for groups comes, whether there is any, and who has to fetch something:
+        # everybody is the first one here.
+        if kind == frames.BEACON {
+            alloc left := (self.o.groups - self.beacons % self.o.groups) % self.o.groups
+            b := b + frames.element(5, to_bytes([left, self.o.groups, left == 0 and length(self.group_waits) > 0 ? 1 : 0, self._keeps_some() ? 2 : 0]))
+        }
         b := b + frames.element(frames.E_COUNTRY, COUNTRY)
         if self.moves != none { b := b + frames.element(37, to_bytes([1, self.moves[0], self.moves[1]])) }
         alloc rsn := self._rsn()
@@ -104,11 +113,18 @@ class AccessPoint {
     }
     proc _about(kind, to, name) {
         alloc able := 0x0401 | (self.o.kind == "open" ? 0 : 0x10)
-        return frames.build(kind, 0, to, self.address, self.address, bytes_repeat(0, 8) + bytes.u16_le(100) + bytes.u16_le(able) + self._elements(kind, name))
+        return frames.build(kind, 0, to, self.address, self.address, bytes.u64_le((jobs.now() - self.began) * 1000 + 5000000) + bytes.u16_le(100) + bytes.u16_le(able) + self._elements(kind, name))
     }
     proc beacon() {
         if not self.on { return none }
+        alloc now := self.beacons % self.o.groups == 0
         self._send(self._about(frames.BEACON, frames.EVERYBODY, self.o.hidden ? to_bytes([]) : self.name), none)
+        self.beacons += 1
+        if now {
+            alloc all := self.group_waits
+            self.group_waits := []
+            for i, e in all { self._to_group(e, i < length(all) - 1) }
+        }
         if self.moves != none {
             self.moves[1] -= 1
             if self.moves[1] < 0 {
@@ -116,7 +132,21 @@ class AccessPoint {
                 self.moves := none
             }
         }
-        return self.air.at(102, proc() { return self.beacon() })
+        # Every 102.4 ms by its clock, however late this one was.
+        alloc n := self.life
+        alloc next := self.began + (self.beacons * 1024 + 9) // 10
+        return self.air.at(next > jobs.now() ? next - jobs.now() : 0, proc() { return n == self.life ? self.beacon() : none })
+    }
+    proc _keeps_some() {
+        for k in dict_keys(self.clients) {
+            alloc c := self.clients[k]
+            if c.sleeps and (length(c.waits) > 0 or c.goes != none and length(c.goes.out) > 0) { return true }
+        }
+        return false
+    }
+    proc _somebody_sleeps() {
+        for k in dict_keys(self.clients) { if self.clients[k].sleeps { return true } }
+        return false
     }
 
     # --- what somebody does to it ---
@@ -126,6 +156,10 @@ class AccessPoint {
         if on == self.on { return none }
         self.on := on
         self.clients := {}
+        self.life += 1
+        self.began := jobs.now()
+        self.beacons := 0
+        self.group_waits := []
         return on ? self.beacon() : none
     }
     # It says in the next beacons that it goes to another channel, and does.
@@ -143,7 +177,8 @@ class AccessPoint {
             bytes_copy(c.address, 0, f, 4, 6)
             if c.protect and not forged { f := self._lock(c, f) }
             self._send(f, none)
-            if not forged { dict_delete(self.clients, k) }
+            # Who sleeps has to fetch that first.
+            if not forged { if c.sleeps { c.gone := true } else { dict_delete(self.clients, k) } }
         }
         return none
     }
@@ -177,7 +212,12 @@ class AccessPoint {
         f[23] := self.count >> 4
         return f
     }
-    proc _send(f, then) { return self.on ? self.air.send(self, f, then) : none }
+    proc _send(f, then) {
+        if not self.on { return none }
+        alloc key := bytes.to_hex(f[4:10])
+        if f[0] != frames.PROBE_ANSWER and has_key(self.clients, key) and self.clients[key].sleeps { return append(self.clients[key].waits, [f, then, self.how]) }
+        return self.air.send(self, f, then)
+    }
     proc _manage(f) { return self._send(self._numbered(f), none) }
     proc _lock(c, f) {
         c.sent += 1
@@ -263,7 +303,7 @@ class AccessPoint {
         self.guests += 1
         alloc fresh := {
             guest: self.guests, address: who, state: "auth", sae: none, heard: none, key: none, keys: none, sent: 0, seen: none, protect: false, how: 0, said: none, main: none, number: 0,
-            sleeps: false, waits: [], last: -1, wants: none, random: none, fast: false, wide: false, next: 4090, comes: none, goes: none, many: 0,
+            sleeps: false, waits: [], gone: false, last: -1, wants: none, random: none, fast: false, wide: false, next: 4090, comes: none, goes: none, many: 0,
         }
         if how == 0 {
             if self.o.kind == "wpa3" { return answer(13, to_bytes([])) }
@@ -474,8 +514,17 @@ class AccessPoint {
         if not c.sleeps and length(c.waits) > 0 {
             alloc all := c.waits
             c.waits := []
-            for x in all { self._send(x, none) }
+            for x in all {
+                self.how := x[2]
+                self._send(x[0], x[1])
+                self.how := 0
+            }
         }
+        if not c.sleeps and c.gone {
+            dict_delete(self.clients, bytes.to_hex(c.address))
+            return none
+        }
+        if not c.sleeps { self._pump(c) }
         if f[0] & 0x40 != 0 { return none }
         if f[1] & frames.PROTECTED != 0 {
             alloc o := c.key == none ? none : wifi.open(c.key, f)
@@ -497,7 +546,12 @@ class AccessPoint {
             alloc key := bytes.to_hex(e[0:6])
             return has_key(self.clients, key) and self.clients[key].state == "in" ? self._to(self.clients[key], e) : none
         }
+        if self._somebody_sleeps() { return append(self.group_waits, e) }
+        return self._to_group(e, false)
+    }
+    proc _to_group(e, more) {
         alloc f := self._numbered(from_ap(e, self.address, false))
+        if more { f[1] := f[1] | 0x20 }
         if self.o.kind != "open" {
             self.group_sent += 1
             f := wifi.close(self.group_key, f, self.which, self.group_sent)
@@ -507,7 +561,6 @@ class AccessPoint {
     proc _to(c, e) {
         alloc f := self._numbered(from_ap(e, self.address, true))
         if c.key != none { f := self._lock(c, f) }
-        if c.sleeps { return append(c.waits, f) }
         # The numbers of its frames begin shortly before the last one there is.
         if c.fast and c.state == "in" { return self._sends_many(c, f) }
         return self._send(f, none)
@@ -569,7 +622,7 @@ class AccessPoint {
     }
     proc _pump(c) {
         alloc g := c.goes
-        if g == none or g.state == "asked" or g.busy or length(g.out) == 0 or not self.on { return none }
+        if g == none or g.state == "asked" or g.busy or length(g.out) == 0 or not self.on or c.sleeps { return none }
         if g.state == "no" {
             for x in g.out { self._sends(x.f, self._way(c, false), none) }
             g.out := []
