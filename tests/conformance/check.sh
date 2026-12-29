@@ -15,7 +15,7 @@
 #
 # A failing program may also have a NAME.traceback file: the `File ...,
 # line N, in PROC` lines its traceback must consist of, with each path
-# cut down to the file's name. Give one to a program whose point is
+# cut down to the file's name, and the `  ... N more calls ...` in it. Give one to a program whose point is
 # where the traceback points. Leave it out where a tail call is in the
 # picture, because back ends differ on which calls they turn into
 # jumps, and a frame that was replaced is not in the traceback.
@@ -28,8 +28,9 @@
 
 conf_norm() { tr -d '\r'; }
 
-# The frames of a traceback on stdin, paths reduced to file names.
-conf_frames() { conf_norm | grep '^  File "' | sed 's#File ".*[/\\]#File "#'; }
+# The frames of a traceback on stdin, paths reduced to file names, and how many
+# it leaves out. Not the lines of the source, which not all show.
+conf_frames() { conf_norm | grep '^  File "\|^  \.\.\. ' | sed 's#File ".*[/\\]#File "#'; }
 
 # conformance_program BACKEND LABEL FILE: one program on one backend.
 conformance_program() {

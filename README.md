@@ -181,6 +181,7 @@ Python-style traceback:
 ```
 Traceback (most recent call last):
   File "/path/to/script.omg", line 4, in <top-level>
+    name := "Bob"
 UndefinedIdentError: name
 ```
 
@@ -892,8 +893,11 @@ non-zero — for example:
 ```
 Traceback (most recent call last):
   File "/path/to/main.omg", line 17, in <top-level>
+    emit outer()
   File "/path/to/main.omg", line 13, in outer
+    alloc got := inner([])
   File "/path/to/main.omg", line 4, in inner
+    return xs[5] * 2
 IndexError: index 5 out of range for length 0
 ```
 
