@@ -1,0 +1,87 @@
+<!-- Translated from English page 93abe6ba. -->
+
+# E-mail
+
+Lê e escreve e-mails com a conta que você tem em um provedor ou em um servidor próprio.
+
+## Sua conta
+
+Na primeira vez, o programa pergunta seu nome, seu endereço e sua senha, e procura os servidores que
+pertencem ao endereço. Ele mostra os nomes deles antes de mandar a senha para lá. Se não os encontrar, seu
+provedor diz nas páginas de ajuda como eles se chamam: procure por “IMAP” e “SMTP”.
+
+- Muitos provedores querem uma senha feita só para um programa de e-mail, uma “senha de app”. Você a cria
+  na página deles, onde muda a sua senha. Google, Apple, Yahoo e Fastmail fazem assim
+- Outlook.com e Hotmail não deixam mais ninguém entrar com uma senha, e o Proton Mail só com um programa
+  próprio. Eles não funcionam aqui
+- “Guardar a senha”: ela é guardada criptografada, e se abre quando você entra com a sua senha. Sem isso,
+  ela é pedida todas as vezes
+
+Em “Arquivo” estão as configurações de cada conta e “Outra conta…”.
+
+## Ler
+
+À esquerda ficam as pastas, com o número de e-mails que você não leu. O e-mail que você escolhe aparece
+abaixo da lista, e conta como lido depois de um segundo.
+
+- `Up`, `Down`: outro e-mail; `Enter` o abre em uma janela própria
+- `Ctrl+J`: o próximo não lido
+- `Ctrl+M`: marca como não lido, ou como lido
+- `Ctrl+D`: dá uma estrela, ou tira a estrela
+- `Ctrl+E`: para o arquivo morto, se o seu provedor tiver um
+- `Delete`: para a lixeira. O que é excluído lá some para sempre
+- `Shift` ou `Ctrl` com um clique escolhe vários. Você pode arrastá-los para uma pasta
+- `F5`: procura e-mails novos. Eles também chegam sozinhos
+
+“Pesquisar” encontra nomes, endereços e assuntos enquanto você digita. Com `Enter`, o servidor procura também
+nos textos dos e-mails.
+
+Os e-mails que você abriu e os dos últimos 30 dias ficam neste computador, e podem ser lidos sem rede. O que
+você fizer com eles nesse meio-tempo é feito depois no servidor.
+
+## Convites
+
+Um e-mail com um convite mostra para que é, quando e onde, e pergunta “Sim”, “Talvez” ou “Não”. Sua resposta é
+enviada a quem convida você, e com um sim ou um talvez o evento fica no seu calendário. Você pode mudar a
+resposta depois, no mesmo e-mail. Enquanto você não apertar um botão, nada é anotado, e ninguém fica sabendo que
+você o leu.
+
+Quando algo é cancelado, ou alguém responde a um convite seu, um botão atualiza o seu calendário. Se o e-mail
+vem de alguém diferente do convite, isso é dito acima dos botões.
+
+## Escrever
+
+`Ctrl+N` começa um e-mail, `Ctrl+R` responde ao que está aberto, `Ctrl+Shift+R` responde a todos que o
+receberam, e `Ctrl+L` o encaminha. Enquanto você digita um nome, são oferecidas pessoas dos seus contatos e
+aquelas de quem você recebeu e-mails ou a quem escreveu: `Down` e `Enter` escolhem uma. “Adicionar o remetente aos
+contatos”, no menu “E-mail”, guarda alguém.
+
+- `Ctrl+Enter`: envia. Sem rede ele espera, e é enviado assim que houver uma
+- `Ctrl+S`: guarda com os seus rascunhos. Abra-o lá para continuar
+- “Anexar um arquivo…”: você também pode arrastar arquivos para a janela
+- “Cópias…”: outros que também recebem. Ninguém vê os nomes em “Cópia oculta para”
+
+O que você escreve é salvo enquanto você escreve. Se o computador desligar, a janela estará lá de novo quando
+você abrir o programa da próxima vez.
+
+Um e-mail que o servidor recusa fica em “Aguardando envio”, com o motivo. Abra-o para mudá-lo, e envie de novo.
+
+## O que não é mostrado
+
+- Imagens que não estão no e-mail nunca são buscadas: o remetente veria quando e onde você o lê
+- Nada em um e-mail é executado, e o que é feito como uma página é desenhado por um processo que não pode fazer
+  mais nada
+- Um link diz aonde leva, e pergunta antes de abrir o navegador. O nome no texto pode ser outro que não o da
+  página: leia o que está na pergunta
+- Um arquivo que poderia ser um programa não é aberto daqui. Você pode salvá-lo se souber quem o enviou e por quê
+- E-mails criptografados (PGP, S/MIME) não podem ser lidos, e assinaturas não são verificadas
+
+## É seguro?
+
+O que vai para os seus servidores é criptografado, e um servidor precisa mostrar quem é. Se não puder, você é
+perguntado. Só continue se esse servidor for seu, ou se quem cuida dele tiver dito a você os mesmos números.
+
+Mas este programa e a criptografia dele foram feitos como parte do OMG, e ninguém de fora do projeto os verificou.
+Não o use para o que precisa ficar em segredo a qualquer preço.
+
+No terminal há o comando [mail](../commands/mail.md).
