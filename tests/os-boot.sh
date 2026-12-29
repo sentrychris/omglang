@@ -2195,8 +2195,9 @@ osb_choose() {
     if [ "$word" = menu ]; then
         # The chooser looks for a key for a fifth of a second. A computer that is busy with
         # other things may have none for it in just that time, and then the machine starts again.
+        # UEFI for QEMU gets none at all when keys come while it still looks for a keyboard.
         cp --sparse=always "$d/disk.img" "$d/before.img"
-        for ((i = 0; i < OSB_TIMEOUT * 20; i++)); do
+        for ((i = 0; i < OSB_TIMEOUT * 10; i++)); do
             grep -q '^Press 1 or 2' "$OSB_LOG" && break
             if [ "$again" -lt 4 ] && grep -q '^\[OMG-OS\] This is system ' "$OSB_LOG"; then
                 again=$((again + 1))
@@ -2204,8 +2205,8 @@ osb_choose() {
                 cp --sparse=always "$d/before.img" "$d/disk.img"
                 osb_start "choose-$how-$name" - "$@"
             fi
-            osb_monitor "sendkey spc 20"
-            sleep 0.05
+            [ "$how" = bios ] || grep -aq 'BdsDxe: loading' "$OSB_LOG" && osb_monitor "sendkey spc 20"
+            sleep 0.1
         done
         sleep 0.3
         osb_monitor "sendkey 2 20"
