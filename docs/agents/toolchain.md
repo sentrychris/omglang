@@ -567,6 +567,9 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
   made, over variables, parameters, fields, results and items. That is a
   guess as well. `mg_guess_seqs` asks it for every index in a proc, and a
   loop tests at its head what it reads in every turn, once for all turns.
+- **`o.text := o.text + more`** (`mg_into`): the runtime gets the owner and the
+  key with the operands, finds what is there now, and lets it grow when nobody
+  else has it (`rt_add_into`). `mg_into` only decides what is worth asking.
 - **Ints that wait for the other operand are in R8 to R11** (`VK_REG`,
   given out by `mg_free_reg`), and arithmetic with a constant changes
   them there. Only the fast version does this. An instruction that can
