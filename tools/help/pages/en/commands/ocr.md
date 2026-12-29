@@ -14,10 +14,10 @@ is a PDF document that looks like the pictures and in which the words can be sea
 read aloud. A document that is a PDF already stays as it is, and its words are added.
 
 - `-o FILE`: writes to this file
-- `-f`: overwrites it when it is there already
+- `-f`: overwrites it when it is there already. It stays as it was when something could not be read, or the disk is full
 - `-l LANGUAGE`: the text is in this language, for example `de`. Otherwise it finds that out itself
 - `-L`: lists the languages that it knows
-- `-p PAGES`: only these pages of a document, for example `1,3-5`
+- `-p PAGES`: only these pages of a document, for example `1,3-5`, or `4-` for all from the fourth
 - `-P PASSWORD`: opens a locked document
 - `-a`: reads all pages, also those that have words already
 - `-u`: every page is upright. Otherwise pages that lie on their side or on their head are turned

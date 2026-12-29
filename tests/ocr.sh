@@ -83,7 +83,20 @@ assert_contains "nothing to read" "which picture or document?" "$("$OCR" 2>&1)"
 "$OCR" tests/ocr.sh "$W/en.png" > "$W/both.txt" 2> "$W/both.err"
 assert_eq "what is no picture does not stop the rest" "1 $WHALES" "$? $(flat < "$W/both.txt")"
 assert_eq "and is named" "ocr: tests/ocr.sh: this is no picture and no PDF document that can be read" "$(cat "$W/both.err")"
-assert_contains "a file that is not there" "$W/nobody.png: No such file or directory" "$("$OCR" "$W/nobody.png" 2>&1)"
+assert_eq "nor does a file that is not there, or a folder" "1 $WHALES" "$("$OCR" "$W/nobody.png" "$W/parts" "$W/en.png" > "$W/both.txt" 2> "$W/both.err"; echo "$? $(flat < "$W/both.txt")")"
+assert_eq "which are named too" "ocr: $W/nobody.png: No such file or directory
+ocr: $W/parts: Is a directory" "$(cat "$W/both.err")"
+
+# What is there already is only replaced by all of what was asked for.
+echo "my notes" > "$W/notes.txt"
+assert_eq "a text stays when something cannot be read" "ocr: $W/nobody.png: No such file or directory
+ocr: $W/notes.txt stays as it was, because not everything could be read
+1 my notes" "$("$OCR" -q -f -o "$W/notes.txt" "$W/en.png" "$W/nobody.png" 2>&1; echo "$? $(cat "$W/notes.txt")")"
+assert_eq "one that is not there has what could be read" "1 $WHALES" "$("$OCR" -q -o "$W/some.txt" "$W/en.png" "$W/nobody.png" 2> /dev/null; echo "$? $(flat < "$W/some.txt")")"
+assert_eq "and none is made for nothing" "1 no" "$("$OCR" -q -o "$W/none.txt" "$W/nobody.png" 2> /dev/null; echo "$? $([ -e "$W/none.txt" ] && echo yes || echo no)")"
+cp "$W/en.png" "$W/same.png"
+assert_eq "a file in the place of what it is read from" "$WHALES" "$("$OCR" -q -f -o "$W/same.png" "$W/same.png"; flat < "$W/same.png")"
+assert_eq "a full disk is said" "ocr: /dev/full: No space left on device 1" "$(echo "$("$OCR" -q -f -o /dev/full "$W/en.png" 2>&1; echo $?)" | flat)"
 
 # PDFs
 assert_eq "pictures become a PDF" "ocr: $W/en.jpg: 2 lines, English
@@ -93,6 +106,21 @@ assert_eq "gets its words" "0" "$("$OCR" -q -o "$W/words.pdf" "$W/scan.pdf"; ech
 assert_eq "behind what it was, which stays as it is" "same" "$(head -c "$(wc -c < "$W/scan.pdf")" "$W/words.pdf" | cmp - "$W/scan.pdf" && echo same)"
 assert_eq "once is enough" "ocr: $W/words.pdf: there was nothing to add" "$("$OCR" -o "$W/again.pdf" "$W/words.pdf" 2>&1)"
 assert_eq "then nothing has to be read any more" "$WHALES" "$("$OCR" -p 1 "$W/words.pdf" | flat)"
+assert_eq "pages that are not there are said" "ocr: $W/scan.pdf: there is no page 9, only 1 to 2 1
+ocr: $W/scan.pdf: there is no page 0, only 1 to 2 1" "$(for n in 9 0; do echo "$("$OCR" -p "$n" "$W/scan.pdf" 2>&1; echo $?)" | flat; echo; done)"
+
+# A document in its own place.
+cp "$W/scan.pdf" "$W/own.pdf"
+chmod 600 "$W/own.pdf"
+assert_eq "a file that cannot be read takes nobody's place" "1 same" "$("$OCR" -q -f -o "$W/own.pdf" /proc/self/mem 2> /dev/null; echo "$? $(cmp "$W/own.pdf" "$W/scan.pdf" && echo same)")"
+if command -v strace > /dev/null && strace -o /dev/null true 2> /dev/null; then
+    # The disk breaks in the middle of the document.
+    assert_eq "nor does one that can only be read in part" "ocr: $W/own.pdf: Input/output error
+1 same" "$(strace -o /dev/null -P "$W/own.pdf" -e trace=read -e inject=read:error=EIO:when=3+ "$OCR" -q -f -o "$W/own.pdf" "$W/own.pdf" 2>&1; echo "$? $(cmp "$W/own.pdf" "$W/scan.pdf" && echo same)")"
+fi
+ln -s own.pdf "$W/link.pdf"
+assert_eq "it gets its words through a link, and nobody else may read it" "0 own.pdf -rw------- $WHALES" "$("$OCR" -q -f -o "$W/link.pdf" "$W/link.pdf"; echo "$? $(readlink "$W/link.pdf") $(ls -l "$W/own.pdf" | cut -c1-10) $("$OCR" -p 1 "$W/own.pdf" | flat)")"
+assert_eq "nothing is left lying around" "" "$(ls "$W" | grep -E "(own|notes|some|same)\.[a-z]*\.")"
 if command -v pdftotext > /dev/null; then
     assert_contains "Poppler finds the words" "$WHALES" "$(pdftotext "$W/new.pdf" - | flat)"
     assert_contains "on a page that was turned too" "Niemand weiß, wie lange sie bleiben." "$(pdftotext "$W/new.pdf" - | flat)"
