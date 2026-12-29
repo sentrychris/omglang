@@ -1,4 +1,4 @@
-<!-- Translated from English page f7b4ce4e. -->
+<!-- Translated from English page 7a98ea17. -->
 
 # Programme schreiben
 
@@ -54,6 +54,9 @@ reguläre Ausdrücke, Tests und mehr. Jedes sagt an seinem Anfang, was darin ist
 - `omg` allein lässt Sie Dinge ausprobieren, Zeile für Zeile
 - `omg --profile hello.omg` sagt, wo die Zeit bleibt
 - `omg --test tests` führt Tests aus: siehe [omg](../commands/omg.md)
+
+Für Programme aus mehreren Dateien gibt es [OMG Code](../programs/code.md). Es sagt schon beim Schreiben,
+was nicht stimmt, und geht ein Programm Zeile für Zeile durch.
 
 ## Ein Programm für den Schreibtisch
 
