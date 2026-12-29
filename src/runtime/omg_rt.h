@@ -2832,6 +2832,19 @@ static Value omg_bytes_from(const void *p, size_t n) {
     return v;
 }
 
+/* The same without copying them: `p` has room for `room` bytes, comes from malloc
+ * and belongs to the list from now on. */
+static Value omg_bytes_take(char *p, size_t n, size_t room) {
+    Value v;
+    v.tag = OMG_BYTES;
+    v.v.y = omg_bytes_alloc(0);
+    omg_block(0, room);
+    v.v.y->data = (unsigned char *)p;
+    v.v.y->len = omg_room((int64_t)n);
+    v.v.y->cap = omg_room((int64_t)room);
+    return v;
+}
+
 /* error_trail(): where the error that was caught last came from.
  * error_trail_back(text, places) has the runtime know them again, right before
  * the error with this text is raised again. Only the compiler writes calls of
@@ -5817,6 +5830,22 @@ static int64_t omg_os_tell(FILE *fp) {
 #endif
 }
 
+/* How many bytes there are from where the handle stands to the end, as far as
+ * the system says it before they are read: 0 for a pipe and for files of /proc. */
+static int64_t omg_os_left(FILE *fp) {
+    int64_t size = 0;
+#ifdef _WIN32
+    LARGE_INTEGER whole;
+    if (GetFileSizeEx((HANDLE)_get_osfhandle(_fileno(fp)), &whole)) size = whole.QuadPart;
+#else
+    struct stat st;
+    if (fstat(fileno(fp), &st) == 0 && S_ISREG(st.st_mode)) size = (int64_t)st.st_size;
+#endif
+    if (size <= 0) return 0;
+    int64_t at = omg_os_tell(fp);
+    return at < 0 || at > size ? 0 : size - at;
+}
+
 /* At most n bytes, as the system has them: 0 at the end, -1 for an error. */
 static int64_t omg_os_read(FILE *fp, void *p, size_t n) {
     if (n > 1073741824) n = 1073741824;
@@ -7628,7 +7657,12 @@ static Value omg_builtin_file_open(Value path, Value mode) {
  * or the reason why there is not all of it, and then no buffer. */
 static int omg_slurp_file(FILE *fp, char **out_buf, size_t *out_len) {
     size_t cap = 65536, len = 0;
+    /* What is left of the file and one more, so that the end shows without
+     * another block. */
+    int64_t left = omg_os_left(fp);
+    if (left >= 65536 && (uint64_t)left < SIZE_MAX) cap = (size_t)left + 1;
     char *buf = (char *)malloc(cap);
+    if (!buf && cap > 65536) { cap = 65536; buf = (char *)malloc(cap); }
     if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
     for (;;) {
         if (len == cap) {
@@ -7662,12 +7696,7 @@ static Value omg_builtin_file_read(Value h) {
     size_t len;
     int why = omg_slurp_file(e->fp, &buf, &len);
     if (why) omg_fail("FileError", why, "file_read");
-    if (e->binary) {
-        Value out = omg_bytes_from(buf, len);
-        free(buf);
-        return out;
-    }
-    return omg_str_take(buf, len);
+    return e->binary ? omg_bytes_take(buf, len, len + 1) : omg_str_take(buf, len);
 }
 
 /* file_read(h, max): at most max bytes from where the handle stands;
@@ -7684,7 +7713,9 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
         size_t step = want - len;
         if (step > 65536) step = 65536;
         if (len + step + 1 > cap) {
-            cap = (len + step + 1) * 2;
+            /* As much as is wanted, but not before it is there. */
+            cap = (len + step) * 2 < want ? (len + step) * 2 + 1 : want + 1;
+            if (len == 0) cap = step + 1;
             char *nb = (char *)realloc(buf, cap);
             if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
             buf = nb;
@@ -7698,15 +7729,13 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
         if (got <= 0) break;        /* after an error the next call tells of it */
         len += (size_t)got;
     }
-    if (e->binary) {
-        Value out = omg_bytes_from(buf, len);
-        free(buf);
-        return out;
+    if (len + 1 < cap / 2 || !buf) {
+        cap = len + 1;
+        char *nb = (char *)realloc(buf, cap);
+        if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
+        buf = nb;
     }
-    if (!buf) {
-        buf = (char *)malloc(1);
-        if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
-    }
+    if (e->binary) return omg_bytes_take(buf, len, cap);
     buf[len] = 0;
     return omg_str_take(buf, len);
 }
