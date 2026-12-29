@@ -4,7 +4,7 @@
 #
 # tests/pack/pack.omg does what tests/pack/compare.py and compare.js ask, which make up
 # the data, pack it, damage it, and compare what comes back. What needs nobody else is in
-# tests/conformance/stdlib_pack.omg. TEST_PACK_JOBS=40000 makes a long run out of this one.
+# stdlib_pack.omg and stdlib_zstd.omg in tests/conformance. TEST_PACK_JOBS=40000 makes this one longer.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
