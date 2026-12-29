@@ -72,6 +72,20 @@ if [ -n "$again" ]; then
     echo '{"do": "light", "to": 40}' | ada /bin/nc -w 2 -U /run/login/1000 > /check/light 2>&1
     until_said 'button "Brightness" = 40%'
     say brightness
+    # She records, and as long as she does the bar says so. Somebody who is not at the computer
+    # hears nothing, even with the rights to play sounds, and neither past the sound server.
+    export PULSE_SERVER=unix:/run/pulse/native
+    ada /bin/record --time 3 /tmp/ada.wav > /check/recorded 2>&1 &
+    recording=$!
+    until_said 'button "The microphone is on" = record: /tmp/ada.wav'
+    {
+        /check/as 1001 1001 29 /bin/record --time 1 /tmp/other.wav 2>&1
+        /check/as 1001 1001 29 /bin/head -c 4 /dev/dsp 2>&1
+    } > /check/overheard
+    wait $recording
+    unset PULSE_SERVER
+    while grep -q microphone $said; do sleep 0.2; done
+    say recorded
     # Who sits at the computer may join a wireless network. It is there again after a rest.
     until_said 'button "Wi-Fi"'
     echo "a good password" | ada /bin/omg-wifi join Home > /check/wifi 2>&1
