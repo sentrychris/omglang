@@ -38,7 +38,7 @@ For a gentler tour with more prose, see
 
 | Kind | Literals and notes | `type_of` |
 | ---- | ------------------ | --------- |
-| none | `none`. Also the value of a proc that ends without `return`. Prints as nothing | 0 |
+| none | `none`. Also the value of a proc that ends without `return`. Shown as `none`; no key of a dict | 0 |
 | Bool | `true`, `false` | 1 |
 | Int | `42`, `-7`, `0xff`, `0o755`, `0b1010`, `1_000_000`. Signed 64-bit. Decimal, hex (`0x`/`0X`), octal (`0o`/`0O`) and binary (`0b`/`0B`); internal `_` digit separators allowed. A literal of 2^63 or more is a SyntaxError | 2 |
 | Float | `1.5`, `1e3`, `2.5e-10`, `3.141_592`. IEEE double. Needs a digit after `.`; internal `_` digit separators allowed | 3 |
@@ -87,7 +87,7 @@ quote or `#`. An unknown format is a SyntaxError; a value that does not fit
 (`f"{"a":x}"`) a TypeError, and a negative width a ValueError.
 
 How values print with `emit`, and what text `+` and f-strings make of them:
-strings as they are and none as nothing, but inside a list, dict or object as
+strings as they are and none as `none`, but inside a list, dict or object as
 they are written in a program (`[1, "a", none, {k: "v", "two words": 2}]`, with
 `\"`, `\\`, `\n`, `\t`, `\r` and `\xNN` in the quotes). `"" + [x]` is the way to a
 quoted text, `list_join(xs, ", ")` to one without quotes. An object is its class and
