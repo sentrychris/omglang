@@ -47,7 +47,6 @@ ed_window() {
     sleep 0.5
     assert_eq "the program opens a window with its file" "running, named.txt" \
         "$(kill -0 $pid 2>/dev/null && printf 'running, '; grep -o 'named\.txt' "$ED_W"/state/*x*.json | head -n 1)$(cat "$ED_W/window.txt")"
-    kill $pid 2>/dev/null
-    wait $pid 2>/dev/null
+    end_window $pid
 }
 with_display ed_window

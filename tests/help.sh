@@ -75,8 +75,7 @@ hp_window() {
     sleep 1.5
     out=$(kill -0 $pid 2>/dev/null && echo running; cat "$HP_W/out.txt")
     assert_eq "omg-help opens a window and goes on" "running" "$out"
-    kill $pid 2>/dev/null
-    wait $pid 2>/dev/null
+    end_window $pid
 }
 section "Help: its window"
 with_display hp_window

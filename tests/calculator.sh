@@ -59,7 +59,6 @@ ca_window() {
     sleep 1.5
     out=$(kill -0 $pid 2>/dev/null && echo running; cat "$CA_W/out.txt")
     assert_eq "omg-calculator opens a window and goes on" "running" "$out"
-    kill $pid 2>/dev/null
-    wait $pid 2>/dev/null
+    end_window $pid
 }
 with_display ca_window

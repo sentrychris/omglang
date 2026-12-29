@@ -39,8 +39,7 @@ do_window() {
     sleep 2.5
     out=$(kill -0 $pid 2>/dev/null && echo running; cat "$DO_W/out.txt")
     assert_eq "omg-documents opens a window and goes on" "running" "$out"
-    kill $pid 2>/dev/null
-    wait $pid 2>/dev/null
+    end_window $pid
 }
 with_display do_window
 assert_eq "it says what is wrong with its options" "omg-documents: pages are counted from 1" \

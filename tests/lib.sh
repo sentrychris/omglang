@@ -391,6 +391,15 @@ end_tree() {
     done
 }
 
+# `end_window PID`: end a program with a window that a test has started, and wait for it.
+# On Windows a plain `kill` of Git's bash makes the program itself call ExitProcess, in a thread
+# put into it, and that can wait for ever for a lock of the system that another thread had. It
+# held up the suite `help` for half an hour once. -9 ends it from outside.
+end_window() {
+    kill ${OMG_WINDOWS:+-9} "$1" 2>/dev/null
+    wait "$1" 2>/dev/null
+}
+
 # `within SECONDS COMMAND...`: run a command that has to come to an end.
 # One that takes longer is ended, with what it started; the output says
 # so, and the exit code is 124. (macOS has no `timeout`.)
