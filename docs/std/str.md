@@ -452,11 +452,13 @@ str.center("menu", 10, "=")    # "===menu==="
 str.wrap(s: String, width: Int): String
 ```
 
-`s` in lines of at most `width` characters, broken between words. Ends of lines
-that are there stay. A word that is longer has a line to itself.
+`s` in lines of at most `width` characters, broken between words. Ends of lines that are
+there stay, and so do blanks at the beginning of a line: what goes on below begins with
+as many. A word that is longer has a line to itself.
 
 ```omg
 str.wrap("the quick brown fox", 10)      # "the quick\nbrown fox"
+str.wrap("  the quick brown fox", 12)    # "  the quick\n  brown fox"
 ```
 
 ## chars
