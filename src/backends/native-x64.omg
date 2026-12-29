@@ -46,6 +46,7 @@
 import "backend.omg" as be
 import "homes.omg" as homes
 import "inline.omg" as inline
+import "rows.omg" as rows
 import "macho.omg" as macho
 import "kinds.omg" as kinds
 import "sources.omg" as sources
@@ -4640,6 +4641,7 @@ alloc mg_pre := {}             # loop head -> where jumps from before the loop g
 alloc mg_jl := {}              # the jump labels of the version being generated
 alloc mg_stored := false       # did mg_arith do the STORE after it as well?
 alloc mg_pending := {}         # fast: instruction -> the facts every jump to it agrees on
+alloc mg_tests := {}           # fast: instructions of trees of tests that became one jump
 alloc mg_reach := true         # can control fall into the instruction being compiled?
 alloc mg_heads := {}           # loop head -> the facts the fast version assumes there
 alloc mg_loop_end := {}        # loop head -> the last instruction that jumps back to it
@@ -9530,6 +9532,72 @@ proc mg_switch(arg: List) {
     mg_choose_group(be.grouped(rows, proc(row) { return length(row[0]) }), 0, other)
 }
 
+# Fast version: instruction i has loaded a variable, with nothing below it. If it
+# holds an Int, and a tree of tests of it begins here (rows.omg), jump to where these
+# lead. The tests are left out then, unless something else leads to them.
+proc mg_tree(name: String, i: Int): Bool {
+    if mg_code[i + 1][0] != "PUSH_INT" or has_key(mg_tests, i) or has_key(rows.COMPARES, mg_code[i + 2][0]) == false or mg_ty(mg_vs[mg_vn - 1]) != TY_INT { return false }
+    if mg_code[i + 3][0] != "JUMP_IF_FALSE" or (mg_loads(name, i + 4) == false and mg_loads(name, mg_code[i + 3][1]) == false) { return false }
+    alloc tests := {}
+    alloc parts := rows.tree(mg_code, name, i, mg_loop_end, tests)
+    if parts == none {
+        # Then those further down in it are none either.
+        for test in tests { mg_tests[test] := true }
+        return false
+    }
+    alloc last := length(parts) - 1
+    alloc below := parts[0][2]
+    alloc above := parts[last][2]
+    alloc low := parts[0][1] + 1
+    alloc high := parts[last][0] - 1
+    if mg_small(low) == false or mg_small(high) == false { return false }
+    # A few numbers more, and the table begins with 0.
+    if low > 0 and low <= 8 { low := 0 }
+    alloc room := 4 * length(parts) + 8
+    alloc jumps := []
+    for k in 0..=last {
+        alloc [from, to, at] := parts[k]
+        if below == above and at == below { continue }
+        from := from < low ? low : from
+        to := to > high ? high : to
+        if to - from >= room { return false }
+        room := room - (to - from + 1)
+        for number in from..=to { append(jumps, [number, at]) }
+    }
+    for test in tests { mg_tests[test] := true }
+    for part in parts {
+        if has_key(mg_jl, part[2]) == false { mg_jl[part[2]] := x_new_label() }
+        mg_edge(part[2])
+    }
+    mg_flush_canon(1)
+    alloc e := mg_vs[mg_vn - 1]
+    if e[0] != VK_ACC { mg_load(RAX, mg_loc(e, 0)) }
+    mg_forget(1)
+    for row in jumps { row[1] := mg_to(row[1]) }
+    if below == above {
+        mg_choose(jumps, mg_to(below))
+        return true
+    }
+    if low == 0 {
+        # Whatever is not in the table comes out of it unchanged.
+        alloc other := x_new_label()
+        mg_choose(jumps, other)
+        x_bind(other)
+        x_alu_ri(ALU_CMP, RAX, 0)
+        x_jcc(CC_L, mg_to(below))
+        x_jmp(mg_to(above))
+        return true
+    }
+    x_alu_ri(ALU_CMP, RAX, high)
+    x_jcc(CC_G, mg_to(above))
+    mg_choose(jumps, mg_to(below))
+    return true
+}
+
+proc mg_loads(name: String, i: Int): Bool {
+    return i < length(mg_code) and mg_code[i][0] == "LOAD" and mg_code[i][1] == name
+}
+
 # The value on top, which is a variable's, goes to RDX (the tag) and RSI, and
 # away. The variable has it still.
 proc mg_take_text(e: List) {
@@ -11105,6 +11173,10 @@ proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
                 continue
             }
         }
+        if mg_fast and mg_reach == false and has_key(mg_tests, i) and has_key(mg_pending, i) == false {
+            i := i + 1
+            continue
+        }
         alloc left_out := mg_live != none and mg_live[i - lo] == 0
         if left_out {
             if has_key(jl, i) == false or (mg_reach == false and has_key(mg_pre, i) == false) {
@@ -11178,6 +11250,7 @@ proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
         alloc makes := has_key(MG_MAKES, op) ? i : -1
         if op == "LOAD" {
             mg_load_var(arg, i)
+            if mg_fast and d == 0 and i + 3 < hi and mg_tree(arg, i) { mg_reach := false }
         } elif op == "PUSH_INT" {
             mg_push([VK_INT, arg])
         } elif op == "PUSH_STR" {
@@ -11590,6 +11663,7 @@ proc mg_body(name: String, lo: Int, hi: Int, label: Int): Bool {
     mg_deopts := {}
     mg_heads := {}
     mg_pending := {}
+    mg_tests := {}
     mg_facts := mg_copy_facts(mg_sure)
     mg_slow_jl := {}
     mg_spec_index := {}
