@@ -1,0 +1,240 @@
+;;;omg
+
+# How std/http runs: connections through an engine of TLS, connections from one address, names,
+# times, stopping. tests/server.sh compares what this prints with running.expected.
+
+import "std/files" as files
+import "std/http" as http
+import "std/http/loop" as serving
+import "std/gzip" as gzip
+import "engines.omg" as engines
+import "talk.omg" as talk
+
+alloc noted := []
+proc note(line) { if line[:5] == "http:" { append(noted, line) } }
+proc notes() {
+    for line in noted { emit f"    noted: {_no_port(line)}" }
+    noted := []
+}
+# "127.0.0.1:53012" is another one each time.
+proc _no_port(s) {
+    alloc at := str_find(s, "127.0.0.1:")
+    if at < 0 { return s }
+    alloc end := at + 10
+    loop end < length(s) and s[end] >= "0" and s[end] <= "9" { end += 1 }
+    return s[:at + 10] + "PORT" + s[end:]
+}
+proc get(path, more := "") { return f"GET {path} HTTP/1.1\r\nHost: a\r\n{more}\r\n" }
+proc codes(said, methods := []) { return list_join([f"{r.status} {r.reason} {length(r.body) > 100 ? f"({length(r.body)} bytes)" : bytes_to_string(r.body)}" for r in talk.answers(said, methods)], " / ") }
+
+alloc big := list_join(list_repeat("0123456789", 30_000), "")
+proc routes(app) {
+    app.get("/hi", proc(req) { return http.text(200, f"hi {req.secure} {has_key(req, "tls") ? req.tls.version : "-"}") })
+    app.get("/big", proc(req) { return http.text(200, big) })
+    app.post("/echo", proc(req) { return http.bytes(200, "text/plain", req.body) })
+    app.get("/pieces", proc(req) {
+        alloc n := 0
+        alloc id := 0
+        id := app.every(2, proc() {
+            n += 1
+            app.send(req, f"piece {n}\n")
+            if n == 3 { app.cancel(id) app.finish(req) }
+        })
+        return http.stream(200)
+    })
+    app.get("/later/:ms", proc(req) {
+        app.timer(int(req.params.ms), proc() { app.respond(req, http.text(200, "later")) })
+        return http.pending()
+    })
+    app.get("/never", proc(req) { return http.pending() })
+    app.files("/f", args[1])
+}
+files.save(args[1] + "/big.txt", big)
+
+proc tls_of(kind, name) {
+    emit f"-- {name}"
+    alloc app := http.server({port: 0, log: note, tls: engines.Server(kind), compress: {gzip: gzip}, header_timeout_ms: 150, idle_timeout_ms: 300, max_body_bytes: 400_000})
+    routes(app)
+    app.start()
+    proc ask(raw, methods := []) {
+        alloc c := talk.Client(app, kind(true))
+        c.write(raw).wait()
+        c.close()
+        emit f"    {codes(c.said, methods)}{c.over ? "" : " (still open)"}{c.engine.ended ? ", good-bye" : ""}"
+        return c
+    }
+    alloc close := "Connection: close\r\n"
+    ask(get("/hi", close))
+    ask(get("/hi") + get("/hi") + get("/hi", close))
+    ask(get("/big", close))
+    ask(get("/f/big.txt", close))
+    ask(get("/f/big.txt", close + "Accept-Encoding: gzip\r\n"))
+    ask("HEAD /f/big.txt HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", ["HEAD"])
+    ask(get("/pieces", close))
+    ask(get("/later/20", close))
+    ask(f"POST /echo HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: {length(big)}\r\n\r\n{big}")
+    ask(get("/hi", "X : 1\r\n"))
+    alloc c := ask(get("/hi"))          # closed when nothing more is asked
+    # Byte by byte, as a slow network brings it.
+    c := talk.Client(app, kind(true))
+    c.engine.write(get("/hi", close))
+    for b in c.engine.take() { c._write([b]) c.turn() }
+    c.wait()
+    c.close()
+    emit f"    byte by byte: {codes(c.said)}"
+    # The body is asked for before it comes.
+    c := talk.Client(app, kind(true))
+    c.write("POST /echo HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nConnection: close\r\nContent-Length: 2\r\n\r\n")
+    c.wait(20_000, proc(s) { return str_find(s, "100") >= 0 })
+    c.write("ok").wait()
+    c.close()
+    emit f"    after 100: {codes(c.said)}"
+    # A client that reads nothing for a while.
+    c := talk.Client(app, kind(true))
+    c.write(get("/big") + get("/big") + get("/hi", close))
+    for _ in 0..50 { app.poll(1) }
+    c.wait()
+    c.close()
+    emit f"    slow reader: {codes(c.said)}"
+    # What is sealed is not what was said.
+    c := talk.Client(app, kind(true))
+    alloc wire := []
+    c.engine.write(get("/hi", close))
+    alloc sent := c.engine.take()
+    c._write(sent)
+    c.wait()
+    c.close()
+    emit f"    seen on the way: {str_find(bytes_to_string(sent), "/hi") >= 0}"
+    if kind == engines.Sealed {
+        c := talk.Client(app)
+        c.write(get("/hi")).wait()
+        emit f"    plain HTTP: {codes(c.said)} {c.over}"
+        c.close()
+        c := talk.Client(app)
+        c.write([22, 0, 1, 0]).wait()
+        emit f"    a wrong greeting: {to_ints(c.said)} {c.over}"
+        c.close()
+        c := talk.Client(app)
+        alloc t := clock_ms()
+        c.wait()
+        alloc took := clock_ms() - t
+        emit f"    no greeting: {codes(c.said)} {c.over} {took >= 140 and took < 1500 ? "in time" : took}"
+        c.close()
+        c := talk.Client(app)
+        c.write([22, 0]).wait()
+        emit f"    half a greeting: {codes(c.said)} {c.over}"
+        c.close()
+        # Somebody changes a byte on the way.
+        c := talk.Client(app, kind(true))
+        c.write(get("/hi"))
+        c.wait(20_000, proc(s) { return str_find(s, "hi false") >= 0 or str_find(s, "stand-in") >= 0 })
+        c._write([99, 0, 1, 5])
+        c.over := false
+        alloc before := length(c.said)
+        try { c.wait() } except e { emit f"    a damaged record: {e}" }
+        c.close()
+    }
+    app.stop()
+    app.poll(0)
+    alloc s := app.stats()
+    emit f"    left open: {s.connections}"
+    notes()
+}
+proc to_ints(b) { return [x for x in b] }
+tls_of(engines.Open, "an engine that hands on")
+tls_of(engines.Sealed, "an engine that seals")
+
+emit "-- names"
+alloc named := http.server({port: 0, log: note, hosts: ["example.org", "[::1]", "LOCALHOST"]})
+routes(named)
+named.start()
+for host in ["example.org", "EXAMPLE.org:80", "[::1]:8080", "localhost", "evil.example", "example.org.evil.example", "a.example.org", "", "[::2]"] {
+    emit f"    {host}: {codes(talk.say(named, f"GET /hi HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"))[:23]}"
+}
+named.stop()
+named.poll(0)
+
+emit "-- many connections"
+alloc few := http.server({port: 0, log: note, max_connections: 3, header_timeout_ms: 300})
+routes(few)
+few.start()
+alloc held := [talk.Client(few) for _ in 0..3]
+for _ in 0..10 { few.poll(1) }
+held[0].write(get("/hi")).wait(1000, proc(s) { return str_find(s, "hi") >= 0 })
+emit f"    three: {few.stats().connections}"
+alloc fourth := talk.Client(few)
+fourth.write(get("/hi")).wait(1000, proc(s) { return str_find(s, "hi") >= 0 })
+emit f"    a fourth is served: {codes(fourth.said)}, there are {few.stats().connections}"
+for c in held { c.turn(1) }
+emit f"    closed to make room: {[c.over for c in held]}"
+# All busy: the next one has to wait until one of them ends.
+alloc busy := [fourth, held[0], held[2]]
+fourth.write("GET /later/60 HTTP/1.1\r\nHost: a\r\n\r\n")
+for c in busy[1:] { c.write("GET /later/60 HTTP/1.1\r\nHost: a\r\n\r\n") }
+for _ in 0..5 { few.poll(1) }
+alloc fifth := talk.Client(few)
+fifth.write(get("/hi"))
+for _ in 0..5 { fifth.turn(1) }
+emit f"    while all are busy: {length(fifth.said)} bytes"
+fifth.wait(1000, proc(s) { return str_find(s, "hi") >= 0 })
+emit f"    then: {codes(fifth.said)}"
+few.stop()
+few.stop()
+
+emit "-- many connections of one address"
+# All callers here are this computer, which has no such limit. So the server is told that they come
+# from two others, in turn.
+alloc shared := http.server({port: 0, log: note, max_connections: 8})
+routes(shared)
+alloc turn := 0
+shared._loop.whose := proc(peer) { turn += 1 return turn % 4 == 0 ? "good" : "greedy" }
+shared.start()
+alloc callers := []
+for i in 0..8 {
+    append(callers, talk.Client(shared))
+    callers[i].write(get("/later/80"))
+    for _ in 0..3 { for c in callers { if not c.over { c.turn() } } }
+}
+emit f"    {shared._loop.addresses}, turned away: {shared.stats().refused}"
+for c in callers { c.finish().wait(500) }
+emit f"    answers: {[c.said == to_bytes([]) ? 0 : 1 for c in callers]}, left: {shared._loop.addresses}"
+emit f"    whose: {[f"'{serving._whose(p)}'" for p in ["127.0.0.1:80", "[0:0:0:0:0:0:0:1]:80", "unix", "192.0.2.7:80", "[2001:db8:0:7:1:2:3:4]:80", "[2001:db8:0:7:9:9:9:9]:80"]]}"
+shared.stop()
+shared.stop()
+
+emit "-- stopping"
+proc stopping(name, option, work) {
+    alloc app := http.server({port: 0, log: note, shutdown_timeout_ms: 200, **option})
+    routes(app)
+    app.start()
+    alloc idle := talk.Client(app)
+    idle.write(get("/hi")).wait(1000, proc(s) { return str_find(s, "hi") >= 0 })
+    alloc running := talk.Client(app)
+    running.write(get("/later/60"))
+    alloc never := talk.Client(app)
+    never.write(get("/never"))
+    alloc half := talk.Client(app)
+    half.write("GET /hi HTTP/1.1\r\n")
+    for _ in 0..5 { app.poll(1) }
+    alloc t := clock_ms()
+    work(app)
+    idle.turn(5)
+    half.write("Host: a\r\n\r\n")
+    alloc refused := false
+    try { tcp_close(tcp_connect("127.0.0.1", app.port())) } except _ { refused := true }
+    loop app.poll(10) { }
+    alloc took := clock_ms() - t
+    for c in [running, never, half] { c.wait(100) }
+    emit f"    {name}: idle closed {idle.over}, nobody new {refused}, running '{codes(running.said)}', half '{codes(half.said)}', never '{codes(never.said)}', {took < 30 ? "at once" : (took < 150 ? "soon" : (took < 700 ? "in time" : took))}"
+}
+stopping("stop()", {}, proc(app) { app.stop() })
+stopping("stop(100)", {}, proc(app) { app.stop(100) })
+stopping("stop() twice", {}, proc(app) { app.stop() app.stop() })
+alloc again := http.server({port: 0, log: false})
+again.start()
+again.stop()
+again.poll(0)
+again.start()
+emit f"    and begun again: {again.running()} {codes(talk.say(again, get("/", "Connection: close\r\n")))[:13]}"
+again.stop()
+notes()
