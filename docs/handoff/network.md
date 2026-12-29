@@ -50,6 +50,9 @@ Translations were not read by native speakers.
   the rates of 802.11g (54 Mbit/s). Next: how fast the real 9461 is (`omg-wifi` says it, and the line
   `after a minute` in the log), then other chips (RTL8188EU, AR9271, MT7612U), lower rights for the
   service, OWE.
+- Heavy traffic in both directions stopped Wi-Fi for good until 29 December 2026, also in 0.2.0 and in what
+  is on the first laptop: `omg-tap` waited for the service and the service for `omg-tap`. `flood` in
+  `os-net` tries that.
 - Intel's cards are told how strongly the maker of the computer lets them send, since the same day
   (`lib/limits.omg`; `omg-power` reads it from the tables). Tried in QEMU with made-up numbers. The
   first laptop has such tables, but its report does not show the numbers in them: its `wifi.log`
