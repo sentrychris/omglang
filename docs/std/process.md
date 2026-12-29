@@ -40,7 +40,8 @@ process_wait(p.process, -1)                # 0
 | `stderr` | the same for errors; `"stdout"` puts them with the output |
 | `dir`, `env` | the folder to start in, and changes to the environment |
 | `user` | who the programs run as: `{uid, gid, groups}` (only root may) |
-| `timeout_ms` | stop the programs when they take longer than this |
+| `timeout_ms` | end the programs when they take longer than this |
+| `group` | `true`: the time limit also ends all that the programs have started themselves, such as the compilers of a `make`. Ctrl-C in the terminal then no longer reaches them. Not on Windows |
 | `bytes` | `true`: `stdout` and `stderr` as lists of bytes, not as text |
 
 None of them has to be there. The result is a dict: `code` (of the last program, 0 when
