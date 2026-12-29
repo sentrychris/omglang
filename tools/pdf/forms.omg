@@ -14,13 +14,19 @@
 #
 # All that change something return the places that look different now.
 #
-# What a field has been filled with is drawn as well, so that every program shows it. The
-# small programs that documents bring with them to add up sums or to check a date are not
-# run: such fields are filled in by hand like all others.
+# What a field has been filled with is drawn as well, so that every program shows it.
+#
+# Documents bring small programs with them to add up sums, to show numbers with a currency, or to
+# check a date. They are not run, but rules.omg reads what the usual ones of them say, and the
+# form does that: write() keeps only what belongs into the field, or says in `wrong` what is not
+# right about it, and what is worked out changes along with what it is made of. What is left to
+# fill in by hand is in `by_hand`.
 
+import "std/str" as str
 import "embed.omg" as embed
 import "looks.omg" as looks
 import "objects.omg" as objects
+import "rules.omg" as rules
 import "words.omg" as words
 import "write.omg" as write
 
@@ -35,6 +41,8 @@ class Field {
         self.bits := bits
         self.nodes := []                       # [dict, what has to be written with it, its mark]
         self.places := []
+        self.rule := none                      # see Form.rule
+        self.by_hand := false                  # is it to be worked out in a way that is not known here?
     }
     proc has(bit) { return (self.bits & bit) != 0 }
     # Is the place the field itself, and not something below it?
@@ -77,11 +85,51 @@ class Form {
         self.undone := []
         self.serial := 0
         self.signed := false                   # did somebody sign it already?
-        self.closed := d.file.lock != none and not d.file.lock.allows().fill
+        self.closed := not write.can(d.file) or d.file.lock != none and not d.file.lock.allows().fill or looks.allowed(d.file) == 1
         self.e := embed.Embedder(proc(v) { return d.file.add(v) })
+        self.wrong := none                     # why the last write() has kept nothing: [a text, what to fill into it]
+        self.year := 2026                      # the one that is meant where somebody types none
+        self.sums := []                        # what is worked out, in this order: [[field, formula], ...]
+        self.by_hand := false                  # is there something that the document works out in a way that is not known here?
+        self.groups := {}                      # a name to all fields that have it, or have it in front
         for i in 0..length(d.pages) {
             try { self.gather(i) } except e { }
         }
+        for f in self.fields {
+            alloc name := f.name
+            for i in 0..=length(name) {
+                if i < length(name) and name[i] != "." { continue }
+                if has_key(self.groups, name[:i]) { append(self.groups[name[:i]], f) } else { self.groups[name[:i]] := [f] }
+            }
+        }
+        try { self.gather_sums() } except e { }
+    }
+    # What the document wants to have worked out, in its own order (12.7.3).
+    proc gather_sums() {
+        alloc list := self.file.at(looks.form_of(self.file), "CO")
+        if type_of(list) != 5 or self.closed { return none }
+        alloc marked := {}
+        for f in self.fields {
+            for n in f.nodes { marked[n[2]] := f }
+            for p in f.places { marked[p.mark] := f }
+        }
+        alloc seen := {}
+        for v in list {
+            alloc mark := _mark(v, "")
+            if not has_key(marked, mark) or has_key(seen, mark) { continue }
+            seen[mark] := true
+            alloc f := marked[mark]
+            if not f.kind in ["text", "choice"] or f.has(looks.SECRET) and f.kind == "text" { continue }
+            alloc s := looks.script(self.file, f.places[0].a, "C")
+            if str.trim(s) == "" { continue }
+            alloc sum := rules.sum_of(s)
+            if sum != none { for name in rules.needs(sum) { if not has_key(self.groups, name) and not has_key(sum, "of") { sum := none  break } } }
+            if sum != none { append(self.sums, [f, sum]) } else {
+                f.by_hand := true
+                self.by_hand := true
+            }
+        }
+        return none
     }
 
     proc gather(n) {
@@ -171,10 +219,13 @@ class Form {
     # May the user change this one?
     proc is_open(p) {
         alloc f := p.field
-        if self.closed or f.has(looks.READ_ONLY) or f.kind in ["sign", "button"] { return false }
+        if self.closed or f.kind in ["sign", "button"] { return false }
+        if f.has(looks.READ_ONLY) and not f.by_hand { return false }
         if f.kind == "text" and (f.has(looks.SECRET) or f.has(looks.FILE)) { return false }       # neither may be kept in a file
         return not f.kind in ["tick", "one"] or p.on != ""
     }
+    # Is it a place for a signature that nobody has used yet?
+    proc can_sign(p) { return p.field.kind == "sign" and not self.closed and not p.field.has(looks.READ_ONLY) and type_of(looks.given(self.file, p.a, "V")) != 6 }
     # For people: what the author calls it, or else the last part of its name. Programs that
     # make forms number these, as in "form[0].page[0].surname[0]".
     proc label(p) {
@@ -195,24 +246,32 @@ class Form {
     proc value(p) {
         alloc file := self.file
         match p.field.kind {
-            case "text" { return _string(looks.clean(looks.shown(file, p.a), p.field.has(looks.MANY))) }
+            case "text" { return rules.to_write(self.rule(p.field).take, _string(looks.clean(looks.shown(file, p.a), p.field.has(looks.MANY)))) }
             case "tick", "one" { return p.on != "" and file.at(p.a, "AS") == p.on }
             case "choice" { return looks.chosen(file, p.a, looks.options(file, p.a)) }
         }
         return none
     }
-    # What a choice shows: also what is not in its list.
-    proc said(p) { return _string(looks.clean(looks.shown(self.file, p.a), false)) }
+    # What a text or a choice shows: also what is not in its list.
+    proc said(p) { return _string(looks.clean(looks.styled(self.file, p.a).cps, p.field.has(looks.MANY) and p.field.kind == "text")) }
+    # What its author wants to have in it: {take: how it is typed, limits}, see rules.omg.
+    proc rule(f) {
+        if f.rule == none {
+            f.rule := {take: none, limits: none}
+            try {
+                alloc a := f.places[0].a
+                f.rule.take := looks.way(self.file, a, "K") ?? looks.way(self.file, a, "F")
+                alloc s := looks.script(self.file, a, "V")
+                if s != "" { f.rule.limits := rules.limits_of(s) }
+            } except e { }
+        }
+        return f.rule
+    }
     proc options(p) { return [_string(looks.clean(o[1], false)) for o in looks.options(self.file, p.a)] }
     # How large its letters are, in points; 0 when they are as large as there is room.
     proc size(p) { return looks.manner(self.file, p.a).size }
     # Does what is written there stand at the right?
     proc at_right(p) { return looks.side_of(self.file, p.a) == 2 }
-    # Does the document work something out from what is filled in? That is not done here.
-    proc has_sums() {
-        alloc list := self.file.at(looks.form_of(self.file), "CO")
-        return type_of(list) == 5 and length(list) > 0
-    }
     # At most so many letters, 0 for any number.
     proc most(p) {
         alloc v := looks.given(self.file, p.a, "MaxLen")
@@ -223,13 +282,23 @@ class Form {
 
     proc write(p, text) {
         alloc f := p.field
+        self.wrong := none
         if not self.is_open(p) { return [] }
         alloc cps := looks.clean([ascii(c) for c in text], f.has(looks.MANY))
-        alloc most := self.most(p)
-        if f.kind == "text" and most > 0 and length(cps) > most { cps := cps[:most] }
         if f.kind == "choice" {
             for i, o in looks.options(self.file, p.a) { if o[1] == cps { return self.choose(p, [i]) } }
             if not f.has(looks.FREE) or not f.has(looks.COMBO) { return [] }
+        }
+        alloc rule := self.rule(f)
+        alloc most := self.most(p)
+        if f.kind == "text" and most > 0 and length(cps) > most and rule.take == none { cps := cps[:most] }
+        if rule.take != none or rule.limits != none {
+            alloc [fine, wrong] := rules.taken(rule.take, rule.limits, _string(cps), looks.tongue.names, self.year)
+            if wrong != none {
+                self.wrong := wrong
+                return [p]
+            }
+            cps := [ascii(c) for c in fine]
         }
         return self.step(f, [length(cps) == 0 ? none : objects.Text(words.bytes_of(cps)), none])
     }
@@ -266,10 +335,40 @@ class Form {
     # list: [[field, what it is to hold], ...]
     proc steps_for(list) {
         self.serial += 1
-        append(self.steps, {id: self.serial, list: [[f, self.held(f), what] for [f, what] in list]})
+        alloc did := [[f, self.held(f), what] for [f, what] in list]
+        alloc out := self.set_all(list)
+        # What is made of that, in the order of the document: later ones may need earlier ones.
+        for [f, sum] in self.sums {
+            alloc was := self.kept(f)
+            alloc now := rules.worked_out(sum, self.values_of)
+            if now == was or rules.is_same(now, was) { continue }
+            alloc what := [now == "" ? none : objects.Text(words.bytes_of([ascii(c) for c in now])), none]
+            append(did, [f, self.held(f), what])
+            for p in self.set(f, what) { append(out, p) }
+        }
+        append(self.steps, {id: self.serial, list: did})
         self.undone := []
-        return self.set_all(list)
+        return out
     }
+    # What a field gives to a formula: not what it shows, but what is kept.
+    proc kept(f) {
+        alloc file := self.file
+        if f.kind in ["tick", "one"] {
+            for p in f.places {
+                if not self.value(p) { continue }
+                # those that have the same name as others say here what they stand for
+                alloc list := looks.given(file, p.a, "Opt")
+                if type_of(list) == 5 and rules.is_count(p.on) and int(p.on) < length(list) { return _string(looks.points(file.get(list[int(p.on)]))) }
+                return p.on
+            }
+            return "Off"
+        }
+        alloc v := looks.given(file, f.nodes[0][0], "V")
+        if type_of(v) == 5 and length(v) > 0 { v := file.get(v[0]) }
+        return _string(looks.points(v))
+    }
+    # The same of all fields with that name in front.
+    proc values_of(name) { return has_key(self.groups, name) ? [self.kept(f) for f in self.groups[name] if f.kind in ["text", "choice", "tick", "one"]] : [] }
     proc set_all(list) {
         alloc out := []
         for [f, what] in list { for p in self.set(f, what) { append(out, p) } }
@@ -279,7 +378,8 @@ class Form {
         if length(self.steps) == 0 { return [] }
         alloc s := list_pop(self.steps)
         append(self.undone, s)
-        return self.set_all([[f, was] for [f, was, _] in s.list])
+        alloc n := length(s.list)
+        return self.set_all([[s.list[n - i][0], s.list[n - i][1]] for i in 1..=n])
     }
     proc redo() {
         if length(self.undone) == 0 { return [] }
@@ -394,16 +494,7 @@ class Form {
         return none
     }
     proc done(places) {
-        if self.e.finish() {
-            # A font has more letters than before: what was read of it is old.
-            for _, c in self.e.carried {
-                for r in [c.ref, c.below.FontDescriptor] {
-                    alloc key := f"{r.num}"
-                    if has_key(self.d.store.fonts, key) { dict_delete(self.d.store.fonts, key) }
-                }
-                for st in [c.file, c.texts] { self.file.change(st.num, st) }
-            }
-        }
+        self.e.settle(self.d)
         alloc pages := {}
         for p in places { pages[p.page] := true }
         self.d.forget_text(pages)

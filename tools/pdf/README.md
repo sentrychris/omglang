@@ -2,10 +2,10 @@
 
 A library that reads PDF files (ISO 32000), written in OMG from the
 standard and from those of the pictures and fonts inside of them. It
-draws pages, says what is written on them, finds words, and fills in forms.
-The commands `pdftotext`, `pdfinfo` and `pdftoppm`
+draws pages, says what is written on them, finds words, fills in forms, writes
+notes, and signs. The commands `pdftotext`, `pdfinfo` and `pdftoppm`
 ([`tools/unix`](../unix/README.md)) use it, and whatever you write:
-and whatever you write:
+
 ```omg
 ;;;omg
 import "tools/pdf/document.omg" as document
@@ -39,6 +39,45 @@ proc fill_in(b) {
 }
 ```
 
+Notes are written in the same way, and both can be taken back in the order in
+which they were done:
+
+```omg
+;;;omg
+import "tools/pdf/changes.omg" as changes
+import "tools/pdf/document.omg" as document
+
+proc mark(b) {
+    alloc c := changes.of(document.open(b))    # c.form as above, and c.marks
+    c.marks.add(0, {kind: "note", at: [100, 700], color: 0xFFE14D, says: "Who says so?", by: "Ada"})
+    c.noted()                                  # that was one step
+    return c.saved()
+}
+```
+
+Signing takes two steps, so that whoever has the key need not be the one who reads
+the document ([decision 51](../../docs/adr/0051-signatures-in-documents.md)):
+
+```omg
+;;;omg
+import "tools/lib/cms.omg" as cms
+import "tools/lib/p12.omg" as p12
+import "tools/pdf/document.omg" as document
+import "tools/pdf/objects.omg" as objects
+import "tools/pdf/signed.omg" as signed
+import "tools/pdf/signing.omg" as signing
+
+proc sign(b, key_file, password) {
+    alloc k := p12.read(key_file, password)
+    alloc r := signing.prepare(b, "", {
+        place: -1, page: 0, box: [50.0, 60.0, 250.0, 110.0], name: "Ada", reason: "", lines: ["Ada"], room: 6000,
+        moment: objects.Text(string_bytes("D:20261229130500+01'00'"))
+    })
+    return signing.finish(r.b, r.at, cms.make(cms.of_bytes(signing.message(r.b, r.at)), k.key, k.certs))
+}
+proc who(b) { return [[s.state, s.who, s.whole, s.after] for s in signed.of(document.open(b), "", [])] }
+```
+
 `open()` takes whatever it gets. Only a file in which there is nothing at
 all to be found is an error; damaged ones are searched for their parts,
 and a page shows what can be read of it.
@@ -60,6 +99,9 @@ and a page shows what can be read of it.
 | `text.omg` | what is written on a page, in the order in which it is read: lines, columns, words, finding |
 | `layers.omg`, `notes.omg` | layers that can be off; notes and stamps that lie on a page |
 | `forms.omg`, `looks.omg`, `embed.omg`, `write.omg` | the fields of a form, how they look, the letters of fonts that a document gets with that, and objects written behind a file |
+| `rules.omg` | how a field wants numbers and days to be shown and typed, and which sums it is made of: read from the scripts that the usual programs write, without running them |
+| `marks.omg`, `changes.omg` | notes: writing, changing and removing them; the steps of all that is changed |
+| `signing.omg`, `signed.omg` | putting a signature into a document; whether one is right, and what was changed after it |
 
 `cmap_data.omg` (Adobe's maps for Chinese, Japanese and Korean),
 `names_data.omg` (Adobe's names of letters) and `shapes.omg` (from the
@@ -102,13 +144,29 @@ Latin letters and once with a line in seven scripts, and the documents saved. qp
 lie in two documents made to be odd. What the fields look like was compared with
 MuPDF, PDFium and Poppler. That was done by hand, in December 2026.
 
+The sums and formats of forms were compared with pdf.js, which runs the scripts. Where the
+two differ it is known why: pdf.js reads "12.5" as no number where a comma is wanted,
+takes "24.12." for the twelfth day, and rounds down where people round up.
+
+Signatures were compared with pyHanko, OpenSSL and Poppler. All of them accept what is
+signed here, with RSA and with curves, in documents of every sort. `signed.omg` finds some 60
+documents that pyHanko signed and changed to be what they are, and eight real ones, of
+the governments of the United States and of Austria, to be right. In 36,000 signed
+documents one byte or a few were changed at random: none of them was taken for right.
+
 ## Limits
 
-- Of a document only what is filled into its form can be changed: what is on its
-  pages, and which pages it has, cannot.
-- Forms do not calculate or check anything, because the scripts for that are not
-  run (`Form.has_sums` says that there are some). Forms that exist only as XFA are
-  not shown.
+- What is on the pages of a document, and which pages it has, cannot be changed.
+- Scripts of forms are not run. The usual ones, which shape and check numbers and days
+  and add fields up, are recognised by their text. With any other
+  `Form.by_hand` is true, and its field can be filled in by hand. Forms that exist only
+  as XFA are not shown.
+- Notes are of five kinds: marked text, sheets, words on the page, drawings, and
+  answers that are only shown. Files and sounds that hang on a page are not opened.
+- Signatures: RSA with PKCS #1 and PSS, and the curves P-256, P-384 and P-521, with SHA-1
+  only for reading. Whether a certificate was taken back is not asked, and whose name can
+  be believed is for the caller to say (`known`). What the author wants to have locked by a
+  signature (FieldMDP) is not looked at. The arithmetic does not take the same time for every key.
 - Of colour profiles only those with curves are used, as screens and
   cameras have them. The inks of a printing press are always shown as an
   ordinary press would print them, and overprinting is not shown.
@@ -117,5 +175,4 @@ MuPDF, PDFium and Poppler. That was done by hand, in December 2026.
   Fallback: the letters are right, but look the same whatever the document
   asked for, and are those of China where countries write them in ways of
   their own.
-- Not read: videos, sound, 3D models, XFA forms, public-key encryption,
-  and signatures, which are shown but not checked.
+- Not read: videos, sound, 3D models, XFA forms and public-key encryption.

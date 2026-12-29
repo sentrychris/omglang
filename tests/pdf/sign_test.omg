@@ -1,0 +1,393 @@
+;;;omg
+
+# tests/pdf/sign_test.omg
+#
+# Tests of signatures in documents: tools/pdf/signing.omg and signed.omg, and what they are made
+# with, tools/lib/cms.omg, p12.omg, des.omg and asn1.omg. Run from the root of the repository:
+#
+#     omg --build tests/pdf/sign_test.omg sign_test
+#     ./sign_test                         # with --quick fewer changed bytes
+#     ./sign_test --damage SEED COUNT     # a longer hunt with signatures that are damaged
+#
+# What other programs have signed is in signed/, see README.md. Where the program openssl is at
+# hand, it has to accept what is signed here.
+
+import "std/bytes" as bytes
+import "std/process" as process
+import "std/test" as test
+import "../../tools/browser/x509.omg" as x509
+import "../../tools/lib/cms.omg" as cms
+import "../../tools/lib/des.omg" as des
+import "../../tools/lib/p12.omg" as p12
+import "../../tools/pdf/changes.omg" as changes
+import "../../tools/pdf/document.omg" as document
+import "../../tools/pdf/forms.omg" as forms
+import "../../tools/pdf/looks.omg" as looks
+import "../../tools/pdf/marks.omg" as marks
+import "../../tools/pdf/objects.omg" as objects
+import "../../tools/pdf/signed.omg" as signed
+import "../../tools/pdf/signing.omg" as signing
+import "../../tools/pdf/write.omg" as write
+import "made.omg" as docs
+
+alloc t := test.suite("pdf")
+alloc HERE := "tests/pdf/"
+
+proc same(what, got, want) { return t.eq(got, want, what) }
+proc holds(what, yes) { return t.check(yes, what) }
+proc bytes_of(path) {
+    alloc h := file_open(HERE + path, "rb")
+    try { return file_read(h) } finally { file_close(h) }
+}
+proc put(path, b) {
+    alloc h := file_open(path, "wb")
+    try { file_write(h, b) } finally { file_close(h) }
+}
+proc fails(f) {
+    try { f() } except e {
+        alloc s := f"{e}"
+        return s[:14] == "RuntimeError: " ? s[14:] : s
+    }
+    return ""
+}
+alloc seed := [1]
+proc random(n) {
+    seed[0] := (seed[0] * 1664525 + 1013904223) & 0xFFFFFFFF
+    return ((seed[0] >> 8) & 0xFFFFFF) % n
+}
+proc run(argv) {
+    try { return process.run(argv, {stdout: "null", stderr: "null"}).code } except e { return -1 }
+}
+
+alloc WHO := {}
+proc person(name) {
+    if not has_key(WHO, name) { WHO[name] := p12.read(bytes_of(f"signed/{name}.p12"), name == "eve" ? "Grüße 鯨" : "whale") }
+    return WHO[name]
+}
+
+# --- files with keys --------------------------------------------------------------------------------
+
+proc keys() {
+    # what the standards say (NIST SP 800-67, RFC 2268), by a last block whose filling is right
+    alloc x := bytes.from_hex
+    same("Triple DES", _with_end(proc(iv, b) { return des.open_3(x("0123456789abcdef23456789abcdef01456789abcdef0123"), iv, b) }, x("a826fd8ce53b855f")), bytes.to_hex(string_bytes("The qufc")))
+    same("RC2 with a long key", _with_end(proc(iv, b) { return des.open_rc2(x("88bca90e90875a7f0f79c384627bafb2"), 128, iv, b) }, x("2269552ab0f85ca6")), "0000000000000000")
+    same("  and with a short one", _with_end(proc(iv, b) { return des.open_rc2(x("3000000000000000"), 64, iv, b) }, x("30649edf9be7d2c2")), "1000000000000001")
+
+    for name in ["ada", "old", "eve"] {
+        alloc k := person(name)
+        same(f"{name}.p12", [k.name, length(k.certs), cms.person(x509.parse(k.certs[0])).name], name == "eve" ? ["Eve", 3, "Ève Жук"] : ["Ada", 3, "Ada Lovelace"])
+        alloc text := string_bytes("Whales are singing")
+        holds("  its key signs", cms.problem(_only(cms.read(cms.make(cms.of_bytes(text), k.key, k.certs))), x509.parse(k.certs[0]), cms.DATA, cms.of_bytes(text)) == "")
+    }
+    for name in ["ada", "old", "eve"] {
+        alloc b := bytes_of(f"signed/{name}.p12")
+        same(f"{name}.p12 with another password", [fails(proc() { p12.read(b, w) }) for w in ["", "Whale", "Grüße"]], [p12.LOCKED, p12.LOCKED, p12.LOCKED])
+    }
+    alloc key := cms.new_key()
+    alloc now := 1_798_546_000
+    alloc cert := cms.new_cert(key, {name: "Łukasz 鯨", mail: "l@example.org"}, now, now + 86400 * 365)
+    alloc b := p12.make(key, [cert], "пароль", "Łukasz")
+    alloc k := p12.read(b, "пароль")
+    alloc c := x509.parse(cert)
+    same("one that is made here", [k.name, k.certs == [cert], cms.person(c).name, cms.person(c).mail, cms.issuer(c).name], ["Łukasz", true, "Łukasz 鯨", "l@example.org", "Łukasz 鯨"])
+    same("  and its password", fails(proc() { p12.read(b, "Пароль") }), p12.LOCKED)
+    holds("  its certificate is for people, from now on for a year", cms.is_for_people(c) and cms.is_valid(c, now) and not cms.is_valid(c, now - 5) and not cms.is_valid(c, now + 86400 * 366))
+    alloc bad := []
+    for i in 0..200 {
+        alloc x := bytes_of(f"signed/{["ada", "eve"][i % 2]}.p12")
+        x[random(length(x))] := random(256)
+        # most of them are found out before the password is tried
+        alloc said := fails(proc() { p12.read(x[:random(4) == 0 ? random(length(x)) : length(x)], "Whale") })
+        if said == "" { append(bad, i) }
+    }
+    same("damaged ones are no keys", bad, [])
+}
+proc _only(p) { return p.signers[0] }
+# One block unlocked. open() wants the end to be filled in a certain way, so what stands in front of the
+# block is tried until its last byte says that one byte is too many: that shows what the last one is.
+proc _with_end(open, block) {
+    alloc iv := bytes_repeat(0, 8)
+    alloc out := none
+    for v in 0..256 {
+        iv[7] := v
+        out := open(iv, block)
+        if out != none and length(out) == 7 { return bytes.to_hex(out + to_bytes([1 ^ v])) }
+    }
+    return "none"
+}
+
+# --- what others have signed ------------------------------------------------------------------------
+
+proc all_of(b, password, known) {
+    alloc d := document.open(b)
+    if d.locked { d.unlock(password) }
+    return signed.of(d, password, known)
+}
+proc short(s) { return [s.field, s.state, s.whole, s.after, s.who == none ? "" : s.who.name, s.weak] }
+
+proc theirs() {
+    alloc root := bytes_of("signed/root.der")
+    for [name, want] in [
+        ["rsa", [["A", "right", true, [], "Ada Lovelace", false]]],
+        ["pss", [["A", "right", true, [], "Ada Lovelace", false]]],
+        ["stamp", [["A", "right", true, [], "Ève Жук", false]]],
+        ["sha1", [["A", "right", true, [], "Ada Lovelace", true]]],
+        ["rsa-sha1", [["A", "right", true, [], "Ada Lovelace", true]]],
+        ["two", [["A", "right", false, ["notes", "signed"], "Ada Lovelace", false], ["B", "right", true, [], "Ève Жук", false]]],
+        ["certified-1", [["A", "right", true, [], "Ada Lovelace", false]]],
+        ["certified-2", [["A", "right", false, ["signed"], "Ada Lovelace", false], ["B", "right", true, [], "Ève Жук", false]]]
+    ] {
+        alloc b := bytes_of(f"signed/{name}.pdf")
+        alloc list := all_of(b, "", [root])
+        same(f"{name}.pdf", [short(s) for s in list], want)
+        # the oldest way says nothing about who vouches for it
+        alloc led := name == "rsa-sha1" ? ["", ""] : ["led", "Example Root"]
+        same("  their authority is known", [[s.trust, s.over, s.fits, s.people, s.broken] for s in list], [[*led, true, true, false] for _ in list])
+        same("  and when it is not", [s.trust for s in all_of(b, "", [])], ["" for _ in list])
+    }
+    alloc one := all_of(bytes_of("signed/rsa.pdf"), "", [])[0]
+    same("who, and why", [one.who, one.by.name, one.says.reason, one.page, one.clock], [{name: "Ada Lovelace", organisation: "Büro", mail: "ada@example.org", country: "AT"}, "Example People", "Because", -1, ""])
+    same("  the fingerprint is that of the certificate", one.print, cms.fingerprint(person("ada").certs[0]))
+    same("  whoever is known oneself needs no authority", all_of(bytes_of("signed/rsa.pdf"), "", [person("ada").certs[0]])[0].trust, "known")
+    alloc two := all_of(bytes_of("signed/two.pdf"), "", [])[1]
+    same("where it is", [two.page, two.box], [0, [20, 50, 120, 90]])
+    alloc stamp := all_of(bytes_of("signed/stamp.pdf"), "", [])[0]
+    same("a clock of somebody else", [stamp.clock, stamp.sure, length(stamp.time), stamp.time[0] >= 2026], ["Example Clock", false, 7, true])
+    same("whom one knows", all_of(bytes_of("signed/stamp.pdf"), "", [root])[0].sure, true)
+    alloc clock := all_of(bytes_of("signed/clock.pdf"), "", [root])[0]
+    same("only the time", [clock.state, clock.whole, clock.after, clock.clock, clock.sure, clock.trust], ["right", false, [], "Example Clock", true, "led"])
+    same("what their author allows", [looks.allowed(document.open(bytes_of(f"signed/{n}.pdf")).file) for n in ["rsa", "certified-1", "certified-2"]], [0, 1, 2])
+}
+
+# --- what is signed here ----------------------------------------------------------------------------
+
+proc sign(b, password, who, more) {
+    alloc k := person(who)
+    alloc name := cms.person(x509.parse(k.certs[0])).name
+    alloc r := signing.prepare(b, password, {
+        place: -1, page: 0, box: [20.0, 60.0, 160.0, 100.0], name: name, reason: "I agree", lines: [name, "Signed on 29 December 2026", "I agree"], room: 6000,
+        moment: objects.Text(string_bytes("D:20261229180500+01'00'")), **more
+    })
+    return signing.finish(r.b, r.at, cms.make(cms.of_bytes(signing.message(r.b, r.at)), k.key, k.certs))
+}
+proc drawn(b, password) {
+    alloc d := document.open(b)
+    if d.locked { d.unlock(password) }
+    return [d.draw(p, 1.0) for p in d.pages]
+}
+# Dots that are not the same: [how many, the smallest box around them].
+proc unlike(a, b) {
+    alloc n := 0
+    alloc box := [a.w, a.h, 0, 0]
+    for y in 0..a.h {
+        if a.px[y * a.w:(y + 1) * a.w] == b.px[y * a.w:(y + 1) * a.w] { continue }
+        for x in 0..a.w {
+            if a.px[y * a.w + x] == b.px[y * a.w + x] { continue }
+            n += 1
+            box := [x < box[0] ? x : box[0], y < box[1] ? y : box[1], x > box[2] ? x : box[2], y > box[3] ? y : box[3]]
+        }
+    }
+    return [n, box]
+}
+
+proc ours() {
+    alloc cases := [["letter", bytes_of("files/letter.pdf"), ""], ["packed", bytes_of("files/packed.pdf"), ""], ["a form", docs.form("", []), ""], ["a bill", docs.bill(), ""]]
+    for n in ["aes-128", "aes-256", "rc4-128", "rc4-40"] { append(cases, [n, bytes_of(f"files/locked-{n}.pdf"), "owner"]) }
+    for [name, b, password] in cases {
+        alloc one := sign(b, password, "eve", {})
+        same(f"{name}: signed", [short(s) for s in all_of(one, password, [])], [["Signature1", "right", true, [], "Ève Жук", false]])
+        holds("  the document itself stays as it was", one[:length(b)] == b)
+        alloc before := drawn(b, password)
+        alloc now := drawn(one, password)
+        alloc h := before[0].h
+        alloc [n, box] := unlike(before[0], now[0])
+        holds("  seen where it belongs, and nowhere else", n > 300 and box[0] >= 19 and box[1] >= h - 101 and box[2] <= 161 and box[3] <= h - 59 and [x.px for x in before[1:]] == [x.px for x in now[1:]])
+        alloc two := sign(one, password, "ada", {box: none})
+        same("  signed by somebody else as well, unseen", [short(s) for s in all_of(two, password, [])], [["Signature1", "right", false, ["signed"], "Ève Жук", false], ["Signature2", "right", true, [], "Ada Lovelace", false]])
+        holds("  that is not to be seen", [x.px for x in drawn(two, password)] == [x.px for x in now])
+    }
+    # an empty place for one, that the author has made
+    alloc b := docs.form("/SigFlags 1", ["<< /Type /Annot /Subtype /Widget /FT /Sig /T (sign) /TU (Your signature) /Rect [20 100 200 130] /P 4 0 R /F 4 >>"])
+    alloc f := forms.of(document.open(b))
+    alloc places := [i for i in 0..length(f.places) if f.can_sign(f.places[i])]
+    same("an empty place", length(places), 1)
+    alloc one := sign(b, "", "ada", {place: places[0]})
+    alloc list := all_of(one, "", [])
+    same("  is signed", [[*short(s), s.page, s.box] for s in list], [["sign", "right", true, [], "Ada Lovelace", false, 1, [20, 100, 200, 130]]])
+    f := forms.of(document.open(one))
+    same("  and is none any more", [i for i in 0..length(f.places) if f.can_sign(f.places[i])], [])
+    same("no room", fails(proc() { sign(b, "", "ada", {room: 900}) }), signing.FULL)
+    same("where nothing may be changed", fails(proc() { sign(bytes_of("files/locked-aes-128.pdf"), "open", "ada", {}) }), signing.CLOSED)
+    # what the first signature allows
+    for [name, notes, seen, unseen] in [["certified-1", true, signing.CLOSED, signing.CLOSED], ["certified-2", true, signing.CLOSED, ""], ["rsa", false, "", ""]] {
+        alloc x := bytes_of(f"signed/{name}.pdf")
+        same(f"after {name}: notes, a signature that is seen, one that is not", [marks.of(document.open(x)).closed, fails(proc() { sign(x, "", "eve", {}) }), fails(proc() { sign(x, "", "eve", {box: none}) })], [notes, seen, unseen])
+    }
+
+    # what openssl says to it
+    alloc text := string_bytes("Whales are singing\n")
+    alloc dir := env_get("TMPDIR_TEST") ?? "/tmp"
+    if run(["openssl", "version"]) != 0 { emit "  no openssl here: not compared with it" } else {
+        put(dir + "/sign-text", text)
+        run(["openssl", "x509", "-inform", "DER", "-in", HERE + "signed/root.der", "-out", dir + "/sign-root.pem"])
+        for who in ["ada", "eve"] {
+            alloc k := person(who)
+            put(dir + "/sign-cms", cms.make(cms.of_bytes(text), k.key, k.certs))
+            alloc r := run(["openssl", "cms", "-verify", "-binary", "-inform", "DER", "-in", dir + "/sign-cms", "-content", dir + "/sign-text", "-CAfile", dir + "/sign-root.pem", "-purpose", "any", "-out", dir + "/sign-out"])
+            same(f"openssl accepts what {who} has signed", r, 0)
+        }
+    }
+}
+
+# --- what was done to it afterwards -----------------------------------------------------------------
+
+# The document with objects changed: `list` has [number, what it is now].
+proc with_changed(b, list) {
+    alloc d := document.open(b)
+    for [num, v] in list { d.file.change(num, v) }
+    return b + write.behind(d.file)
+}
+proc said_after(b) { return [[s.state, s.after] for s in all_of(b, "", [])] }
+
+proc afterwards() {
+    alloc plain := docs.made(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] {docs.FONT} /Contents 4 0 R >>", docs.stream("BT /F 12 Tf 20 250 Td (Whales are singing) Tj ET")], docs.FINE)
+    alloc one := sign(plain, "", "eve", {})
+    same("a blank line behind it is no change", [[s.state, s.whole] for s in all_of(one + string_bytes("\r\n \n"), "", [])], [["right", true]])
+    same("  a remark is one, but changes nothing", [[s.state, s.whole, s.after] for s in all_of(one + string_bytes("\n% later\n"), "", [])], [["right", false, []]])
+
+    # a note, written with our own window's means
+    alloc c := changes.of(document.open(one))
+    c.marks.add(0, {kind: "text", at: [30, 120], turn: 0, size: 12.0, color: 0x1A4FC4, says: "Paid", by: "Ada"})
+    c.noted()
+    alloc noted := c.saved()
+    same("a note after it", said_after(noted), [["right", ["notes"]]])
+    c := changes.of(document.open(noted))
+    c.marks.remove(c.marks.list[length(c.marks.list) - 1])
+    c.noted()
+    same("  that is gone again", said_after(c.saved()), [["right", []]])
+
+    # fields filled in
+    alloc bill := sign(docs.bill(), "", "eve", {})
+    alloc f := forms.of(document.open(bill))
+    f.write(f.places[0], "Ada")
+    same("a form that is filled in after it", said_after(f.saved()), [["right", ["filled"]]])
+    c := changes.of(document.open(f.saved()))
+    c.marks.add(0, {kind: "note", at: [30, 120], color: 0x1A4FC4, says: "Paid", by: "Ada"})
+    c.noted()
+    same("  with a note, and signed once more", said_after(sign(c.saved(), "", "ada", {box: none})), [["right", ["filled", "notes", "signed"]], ["right", []]])
+
+    # other words on the page
+    alloc file := document.open(one).file
+    alloc page := file.object(3)
+    alloc other := objects.Stream({}, -1, 0)
+    other.b := string_bytes("BT /F 12 Tf 20 250 Td (Whales are silent) Tj ET")
+    same("other words on the page", said_after(with_changed(one, [[4, other]])), [["right", ["other"]]])
+    same("  another page of another size", said_after(with_changed(one, [[3, {**page, MediaBox: [0, 0, 200, 200]}]])), [["right", ["other"]]])
+    same("  the page away", said_after(with_changed(one, [[2, {Type: "Pages", Count: 0, Kids: []}]])), [["right", ["other"]]])
+    same("  another beginning", said_after(with_changed(one, [[1, {**file.object(1), OpenAction: {S: "JavaScript", JS: objects.Text(string_bytes("x"))}}]])), [["right", ["other"]]])
+    same("  written once more, as it was", said_after(with_changed(one, [[1, file.object(1)], [3, page]])), [["right", []]])
+    # the signature taken out, or its picture changed
+    alloc sig := [i for i in 0..length(file.kind) if file.at(file.object(i), "FT") == "Sig"][0]
+    alloc field := file.object(sig)
+    same("  another picture of the signature", said_after(with_changed(one, [[sig, {**field, AP: {N: objects.Ref(4, 0)}}]])), [["right", ["other"]]])
+    same("  the signature somewhere else", said_after(with_changed(one, [[sig, {**field, Rect: [0, 0, 200, 300]}]])), [["right", ["other"]]])
+
+    # what somebody prepares before it is signed, to change it unseen later
+    proc sly(root, page, more) {
+        return docs.made([f"<< /Type /Catalog /Pages 2 0 R {root} >>", "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] {docs.FONT} {page} >>", docs.stream("BT /F 12 Tf 20 250 Td (Whales are singing) Tj ET"), *more], docs.FINE)
+    }
+    # the words of the page are the look of a field as well
+    alloc b := sign(sly("/AcroForm << /Fields [5 0 R] >>", "/Contents 4 0 R /Annots [5 0 R]", ["<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /Rect [0 0 9 9] /AP << /N 4 0 R >> >>"]), "", "eve", {})
+    same("sly: the page as the look of a field", said_after(with_changed(b, [[4, other]])), [["right", ["other"]]])
+    b := sign(sly("", "/Contents 4 0 R /Annots [5 0 R]", ["<< /Type /Annot /Subtype /Stamp /Rect [0 0 9 9] /AP << /N 4 0 R >> >>"]), "", "eve", {})
+    same("  as the look of a note", said_after(with_changed(b, [[4, other]])), [["right", ["other"]]])
+    b := sign(sly("/Metadata 4 0 R /DSS 4 0 R", "/Contents 4 0 R", []), "", "eve", {})
+    same("  as something that is of no matter", said_after(with_changed(b, [[4, other]])), [["right", ["other"]]])
+    b := sign(sly("", "/Contents [4 0 R 77 0 R]", []), "", "eve", {})
+    same("  words that are still missing", said_after(with_changed(b, [[77, other]])), [["right", ["other"]]])
+    b := sign(sly("", "/Contents 4 0 R /Annots [5 0 R]", ["<< /Type /Annot /Subtype /Stamp /Rect [0 0 200 300] /AP << /N 78 0 R >> >>"]), "", "eve", {})
+    same("  the look of a note that is still missing", said_after(with_changed(b, [[78, other]])), [["right", ["other"]]])
+    b := sign(sly("/AcroForm << /Fields [] /DR << /Font 5 0 R >> >>", "/Contents 4 0 R", ["<< /F 6 0 R >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]), "", "eve", {})
+    same("  another font under the same name", said_after(with_changed(b, [[5, {F: {Type: "Font", Subtype: "Type1", BaseFont: "Symbol"}}]])), [["right", ["other"]]])
+    same("  one more font", said_after(with_changed(b, [[5, {F: objects.Ref(6, 0), G: {Type: "Font", Subtype: "Type1", BaseFont: "Symbol"}}]])), [["right", []]])
+
+    # another part of the file is said to be signed
+    alloc rsa := bytes_of("signed/rsa.pdf")
+    alloc d := document.open(rsa)
+    alloc sum := signed.fields(d)[0].v.ByteRange
+    proc ranged(list) {
+        alloc said := bytes.find(rsa, string_bytes("/ByteRange"), 0)
+        alloc end := bytes.find(rsa, string_bytes("]"), said) + 1
+        alloc now := string_bytes("/ByteRange [" + list_join([f"{x}" for x in list], " "))
+        loop length(now) < end - said - 1 { append(now, 32) }
+        append(now, 93)
+        return rsa[:said] + now + rsa[end:]
+    }
+    alloc [_, n, k, m] := sum
+    same("other numbers", [[s.state for s in all_of(ranged(list), "", [])] for list in [
+        [0, n, k, m - 5], [0, n - 7, k, m], [0, n, k + 9, m - 9], [5, n - 5, k, m], [0, n, k, m + 1], [0, 0, 0, 0], [0, n, k, -1], [0, n], [0, n + 1, k - 1, m]
+    ]], [["wrong"] for _ in 0..9])
+
+    # those of another document, and of nobody
+    alloc pss := bytes_of("signed/pss.pdf")
+    alloc theirs := signed.fields(document.open(pss))[0].v.Contents.b
+    same("the signature of another document", [[s.state, s.why] for s in all_of(rsa[:n + 1] + string_bytes(bytes.to_hex(theirs))[:k - n - 2] + rsa[k - 1:], "", [])], [["wrong", "other"]])
+    same("nothing but zeros", [s.state != "right" for s in all_of(rsa[:n + 1] + bytes_repeat(48, k - n - 2) + rsa[k - 1:], "", [])], [true])
+}
+
+# --- damage -----------------------------------------------------------------------------------------
+
+# One byte is another one: then the signature is not right any more, wherever that is. In the signature
+# itself there are parts that say nothing, but whatever is there does no harm.
+proc damage(first, count) {
+    alloc all := [bytes_of(f"signed/{n}.pdf") for n in ["rsa", "pss", "stamp", "sha1", "rsa-sha1", "two", "certified-2", "clock"]]
+    alloc holes := [[[s.v.ByteRange[1], s.v.ByteRange[2], s.v.ByteRange[2] + s.v.ByteRange[3]] for s in signed.fields(document.open(b))] for b in all]
+    alloc bad := []
+    alloc fooled := []
+    alloc slow := []
+    for i in 0..count {
+        seed[0] := first + i
+        random(2)
+        alloc k := random(length(all))
+        alloc b := all[k]
+        alloc [n, m, end] := holes[k][0]
+        alloc inside := random(2) == 0
+        # most of the hole is empty
+        alloc used := m - 2
+        loop used > n and b[used] == 48 { used -= 1 }
+        alloc at := inside ? n + 1 + random(used - n) : random(n + end - m)
+        if not inside and at >= n { at += m - n }
+        alloc x := b[:]
+        x[at] := inside ? string_bytes("0123456789abcdef")[random(16)] : x[at] ^ (1 << random(8))
+        if inside and random(4) == 0 { for j in 0..random(200) { if at + j < used { x[at + j] := string_bytes("0123456789abcdef")[random(16)] } } }
+        alloc from := clock_ms()
+        try {
+            alloc list := all_of(x, "", [])
+            if not inside {
+                for s in list { if s.end > at and s.state == "right" { append(fooled, [first + i, k, at, s.field]) } }
+            }
+        } except e { if not inside { continue }  append(bad, f"{first + i}: {e}") }
+        if clock_ms() - from > 3000 { append(slow, first + i) }
+    }
+    same(f"{count} signed documents with other bytes: none is right", fooled, [])
+    same("  nor does any stop the program", bad, [])
+    same("  or take long", slow, [])
+}
+
+proc main() {
+    if length(args) > 3 and args[1] == "--damage" {
+        damage(int(args[2]), int(args[3]))
+        t.finish()
+        return none
+    }
+    keys()
+    theirs()
+    ours()
+    afterwards()
+    damage(1, "--quick" in args ? 300 : 3000)
+    t.finish()
+}
+main()
