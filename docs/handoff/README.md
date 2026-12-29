@@ -9,6 +9,7 @@ last: what is there, traps, what nobody has tried, what comes next.
 | [Language](language.md) | `src/`, `bin/`, `std/`: compiler, back ends, runtimes |
 | [Rules and stability](rules.md) | `docs/spec/`, `docs/production.md`, `tests/spec`, `tests/kept`, `tests/long`: what the language is, what stays |
 | [Guide, reference and examples](learning.md) | `docs/guide/`, `docs/std/`, `examples/`, `tools/doc` |
+| [The network in the library](library-network.md) | `std/net`, `fetch`, `http`, `websocket`, `tls`, `deflate`, `zlib`, `gzip`, `zstd` |
 | [Kernel](kernel.md) | `tools/os/`: memory, tasks, system calls, sleep, what a crash leaves behind |
 | [Disks and devices](disks-and-devices.md) | Installer, updates, encryption, sticks, USB, printing on USB, scanning, cameras |
 | [Network](network.md) | Cards, TCP and IP, Wi-Fi, names, SSH, commands |
