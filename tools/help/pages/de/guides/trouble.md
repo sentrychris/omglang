@@ -1,4 +1,4 @@
-<!-- Translated from English page cd50ace4. -->
+<!-- Translated from English page b5eb81be. -->
 
 # Wenn etwas schiefgeht
 
@@ -26,6 +26,13 @@ Computer startet. Startet keines von beiden, [repariert ein USB-Stick die Platte
 
 Leeren Sie den Papierkorb, und sehen Sie mit [Speicherplatz](../programs/space.md) nach, was groß
 ist. Solange nichts mehr hineinpasst, können Programme nicht speichern.
+
+## Der Arbeitsspeicher ist voll
+
+Programme und was darin offen ist brauchen Arbeitsspeicher. Wenn nur noch wenig da ist, sagt das
+eine Meldung und nennt das Programm, das am meisten hat: Schließen Sie es, oder etwas von dem, was
+darin offen ist. Wenn gar nichts mehr da ist, beendet das System das Programm, das am meisten hat,
+und eine Meldung sagt, welches es war. Der [Systemmonitor](../programs/monitor.md) zeigt, wie viel jedes hat.
 
 ## Kein Netzwerk
 

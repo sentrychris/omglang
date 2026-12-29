@@ -1,4 +1,4 @@
-<!-- Translated from English page cd50ace4. -->
+<!-- Translated from English page b5eb81be. -->
 
 # Bir şey ters gittiğinde
 
@@ -21,6 +21,13 @@ Yeniden başlatın: başarısız bir denemeden sonra güncellemeden önceki sist
 ## Disk dolu
 
 Çöp kutusunu boşaltın ve [Disk alanı](../programs/space.md) ile neyin büyük olduğuna bakın. Hiç yer olmadıkça programlar kaydedemez.
+
+## Bellek dolu
+
+Programların ve içlerinde açık olanların belleğe ihtiyacı vardır. Az kaldığında bir ileti bunu söyler ve en çok belleği
+olan programın adını verir: onu ya da içinde açık olanlardan bazılarını kapatın. Hiç kalmadığında sistem en çok belleği
+olan programı sonlandırır ve bir ileti hangisi olduğunu söyler. [Sistem izleyicisi](../programs/monitor.md) her birinin
+ne kadar belleği olduğunu gösterir.
 
 ## Ağ yok
 

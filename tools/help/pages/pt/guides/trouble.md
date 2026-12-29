@@ -1,4 +1,4 @@
-<!-- Translated from English page cd50ace4. -->
+<!-- Translated from English page b5eb81be. -->
 
 # Quando algo dá errado
 
@@ -25,6 +25,13 @@ disco](install.md).
 
 Esvazie a lixeira, e veja com [Espaço em disco](../programs/space.md) o que é grande. Enquanto nada couber, os programas não
 conseguem salvar.
+
+## A memória está cheia
+
+Os programas e o que está aberto neles precisam de memória. Quando resta pouca, uma mensagem diz isso e
+indica o programa que tem mais: feche-o, ou feche parte do que está aberto nele. Quando não resta nenhuma,
+o sistema encerra o programa que tem mais, e uma mensagem diz qual era. O
+[monitor do sistema](../programs/monitor.md) mostra quanta cada um tem.
 
 ## Sem rede
 

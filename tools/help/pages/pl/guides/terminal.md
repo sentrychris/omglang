@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c3a31ab. -->
+<!-- Translated from English page 98553190. -->
 
 # Terminal
 
@@ -23,13 +23,14 @@ To są nazwy twoich plików. Polecenie jest słowem, a to, co po nim, mówi wię
   przenosi, usuwa; tutaj nie ma kosza
 - [mkdir](../commands/mkdir.md): tworzy folder
 - [grep](../commands/grep.md): wiersze, w których jest dane słowo
-- [nano](../commands/nano.md): zmienia tekst, od razu tutaj
+- [nano](../commands/nano.md): zmienia tekst, od razu tutaj; jest też [vi](../commands/vi.md)
 - [man](../commands/man.md): strona o poleceniu: `man cp`
 
 ## Mniej pisania
 
 - `Tab` uzupełnia nazwę, a dwa razy pokazuje, co jest możliwe
 - `Up` przywołuje poprzednie polecenie, `Ctrl+R` szuka starszego
+- `!!` zastępuje ostatnie polecenie: `admin !!` wykonuje je jeszcze raz jako administrator
 - `*` zastępuje dowolne litery: `ls *.jpg`
 - Pliki można przeciągać z programu Pliki do terminala
 

@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c3a31ab. -->
+<!-- Translated from English page 98553190. -->
 
 # Cửa sổ dòng lệnh
 
@@ -24,13 +24,14 @@ liệt kê thư mục Pictures kèm kích thước và ngày tháng.
   chuyển, xóa; ở đây không có thùng rác
 - [mkdir](../commands/mkdir.md): tạo thư mục
 - [grep](../commands/grep.md): các dòng có chứa một từ
-- [nano](../commands/nano.md): sửa văn bản ngay tại đây
+- [nano](../commands/nano.md): sửa văn bản ngay tại đây; cũng có [vi](../commands/vi.md)
 - [man](../commands/man.md): trang nói về một lệnh: `man cp`
 
 ## Gõ ít hơn
 
 - `Tab` điền nốt tên, nhấn hai lần thì hiện những gì có thể
 - `Up` gọi lại lệnh trước, `Ctrl+R` tìm lệnh cũ hơn
+- `!!` thay cho lệnh cuối cùng: `admin !!` chạy lại lệnh đó với quyền quản trị
 - `*` thay cho chữ bất kỳ: `ls *.jpg`
 - Có thể kéo tệp từ chương trình Tệp vào cửa sổ dòng lệnh
 

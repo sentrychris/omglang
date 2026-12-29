@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c3a31ab. -->
+<!-- Translated from English page 98553190. -->
 
 # המסוף
 
@@ -21,13 +21,14 @@
   מוחק; כאן אין סל מיחזור
 - [mkdir](../commands/mkdir.md): יוצר תיקייה
 - [grep](../commands/grep.md): שורות שיש בהן מילה
-- [nano](../commands/nano.md): משנה טקסט, ממש כאן
+- [nano](../commands/nano.md): משנה טקסט, ממש כאן; יש גם [vi](../commands/vi.md)
 - [man](../commands/man.md): הדף על פקודה: `man cp`
 
 ## להקליד פחות
 
 - `Tab` משלים שם, ופעמיים מראה מה אפשרי
 - `Up` מחזיר את הפקודה הקודמת, `Ctrl+R` מחפש ישנה יותר
+- `!!` עומד במקום הפקודה האחרונה: `admin !!` מריץ אותה שוב כמנהל
 - `*` עומדת במקום אותיות כלשהן: `ls *.jpg`
 - אפשר לגרור קבצים מהתוכנית קבצים אל המסוף
 

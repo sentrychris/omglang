@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c3a31ab. -->
+<!-- Translated from English page 98553190. -->
 
 # Terminal
 
@@ -23,13 +23,14 @@ söyler: `ls -l Pictures` Pictures klasörünü boyutlar ve tarihlerle listeler.
   taşır, siler; burada çöp kutusu yoktur
 - [mkdir](../commands/mkdir.md): klasör oluşturur
 - [grep](../commands/grep.md): içinde bir sözcük geçen satırlar
-- [nano](../commands/nano.md): bir metni hemen burada değiştirir
+- [nano](../commands/nano.md): bir metni hemen burada değiştirir; [vi](../commands/vi.md) de vardır
 - [man](../commands/man.md): bir komutun sayfası: `man cp`
 
 ## Daha az yazmak
 
 - `Tab` bir adı tamamlar, iki kez basılınca olabilecekleri gösterir
 - `Up` önceki komutu geri getirir, `Ctrl+R` daha eski birini arar
+- `!!` son komutun yerini tutar: `admin !!` onu yönetici olarak yeniden çalıştırır
 - `*` herhangi harflerin yerini tutar: `ls *.jpg`
 - Dosyalar, Dosyalar programından terminale sürüklenebilir
 

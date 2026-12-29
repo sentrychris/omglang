@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c3a31ab. -->
+<!-- Translated from English page 98553190. -->
 
 # Das Terminal
 
@@ -24,13 +24,14 @@ mehr: `ls -l Pictures` listet den Ordner Pictures mit Größen und Datum auf.
   verschiebt, löscht; einen Papierkorb gibt es hier nicht
 - [mkdir](../commands/mkdir.md): legt einen Ordner an
 - [grep](../commands/grep.md): Zeilen, in denen ein Wort steht
-- [nano](../commands/nano.md): ändert einen Text, gleich hier
+- [nano](../commands/nano.md): ändert einen Text, gleich hier; [vi](../commands/vi.md) gibt es auch
 - [man](../commands/man.md): die Seite über einen Befehl: `man cp`
 
 ## Weniger tippen
 
 - `Tab` ergänzt einen Namen, und zweimal zeigt es, was möglich ist
 - `Up` holt den vorigen Befehl zurück, `Ctrl+R` sucht nach einem älteren
+- `!!` steht für den letzten Befehl: `admin !!` führt ihn als Verwalter noch einmal aus
 - `*` steht für beliebige Buchstaben: `ls *.jpg`
 - Dateien lassen sich aus dem Programm Dateien ins Terminal ziehen
 

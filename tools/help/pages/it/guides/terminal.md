@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c3a31ab. -->
+<!-- Translated from English page 98553190. -->
 
 # Il terminale
 
@@ -24,13 +24,14 @@ Questi sono i nomi dei Suoi file. Un comando è una parola, e ciò che segue dic
   elimina; qui non c’è un cestino
 - [mkdir](../commands/mkdir.md): crea una cartella
 - [grep](../commands/grep.md): le righe che contengono una parola
-- [nano](../commands/nano.md): modifica un testo, proprio qui
+- [nano](../commands/nano.md): modifica un testo, proprio qui; c’è anche [vi](../commands/vi.md)
 - [man](../commands/man.md): la pagina su un comando: `man cp`
 
 ## Scrivere meno
 
 - `Tab` completa un nome, e due volte mostra che cosa è possibile
 - `Up` riporta il comando precedente, `Ctrl+R` ne cerca uno più vecchio
+- `!!` sta per l’ultimo comando: `admin !!` lo esegue di nuovo come amministratore
 - `*` sta per lettere qualsiasi: `ls *.jpg`
 - I file si possono trascinare dal programma File nel terminale
 
