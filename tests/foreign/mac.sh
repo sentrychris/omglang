@@ -25,8 +25,24 @@ shift
 attach() { hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "$1" | head -1 | awk '{print $1}'; }
 detach() { hdiutil detach "$1" > /dev/null || { sleep 2; hdiutil detach -force "$1"; }; }
 volume() { diskutil apfs list | grep -o "disk[0-9]*s1" | tail -1; }
-# list DIRECTORY NAME: what macOS says is there
-list() { sudo "$W/foreign_test" tree "$1" > "$here/disks/$2.txt"; }
+# list DIRECTORY NAME: what macOS says is there. It has other numbers for devices, and on HFS+ takes letters
+# with accents apart, which omg-mount puts together.
+list() {
+    sudo "$W/foreign_test" tree "$1" | python3 -c '
+import re, sys, unicodedata
+for l in sys.stdin.buffer.read().decode().splitlines():
+    if "hfs" in sys.argv[1]: l = unicodedata.normalize("NFC", l)
+    sys.stdout.buffer.write((re.sub(" block 16777219$", " block 259", l) + "\n").encode())' "$2" > "$here/disks/$2.txt"
+}
+# mount_it NAME DEVICE OPTIONS
+mount_it() {
+    local name=$1 dev=$2
+    shift 2
+    case $name in
+        apfs*) sleep 1; sudo mount_apfs "$@" "/dev/$(volume)" "$D" ;;
+        *) sudo mount_hfs "$@" "$dev" "$D" ;;
+    esac
+}
 save() { gzip -9 -n < "$W/$1.img" > "$here/disks/$1.img.gz"; ls -l "$here/disks/$1".*; }
 # macOS writes down what changes, for Spotlight and Time Machine. Not here.
 quiet() { sudo mkdir .fseventsd; sudo touch .fseventsd/no_log; }
@@ -107,8 +123,7 @@ apfs() {
     mkfile -n "$size" "$W/$name.img"
     dev=$(attach "$W/$name.img")
     newfs_apfs "$@" "$dev"
-    sleep 2
-    sudo mount_apfs "/dev/$(volume)" "$D"
+    mount_it "$name" "$dev"
     made "$name" "$dev"
 }
 hfs() {
@@ -117,7 +132,7 @@ hfs() {
     mkfile -n "$size" "$W/$name.img"
     dev=$(attach "$W/$name.img")
     newfs_hfs "$@" "$dev" > /dev/null
-    sudo mount_hfs "$dev" "$D"
+    mount_it "$name" "$dev"
     made "$name" "$dev"
 }
 made() {
@@ -131,8 +146,7 @@ made() {
             mv "$W/now.img" "$W/$name.img"
             cp "$W/$name.img" "$W/repaired.img"
             dev=$(attach "$W/repaired.img")
-            sleep 1
-            case $name in apfs*) sudo mount_apfs "/dev/$(volume)" "$D" ;; *) sudo mount_hfs "$dev" "$D" ;; esac
+            mount_it "$name" "$dev"
             list "$D" "$name"
             ;;
         *-states)
@@ -150,7 +164,9 @@ made() {
             ;;
         *)
             (cd "$D" || exit; quiet; fill 150; packed; case $name in hfs*) backups ;; esac)
-            sync
+            # Some times are not on the disk as macOS remembers them.
+            sudo umount "$D"
+            mount_it "$name" "$dev" -o rdonly
             list "$D" "$name"
             ;;
     esac
@@ -160,7 +176,7 @@ made() {
 }
 # As Disk Utility makes it: a table of partitions, and three volumes that share the room. One is encrypted.
 several() {
-    local dev c v
+    local dev c v part
     for v in One Two Secret; do [ ! -e "/Volumes/$v" ] || { echo "there is a disk $v already" >&2; return; }; done
     mkfile -n 200m "$W/apfs-several.img"
     dev=$(attach "$W/apfs-several.img")
@@ -170,7 +186,11 @@ several() {
     diskutil apfs addVolume "$c" APFSX Secret -passphrase "größe 1" -passphraseHint "how large" > /dev/null
     for v in One Two Secret; do
         sudo diskutil enableOwnership "/Volumes/$v" > /dev/null
+        sudo chown "$(id -u)" "/Volumes/$v"
         (cd "/Volumes/$v" || exit; quiet; echo "$v" > "in $v"; mkdir "a $v"; seq 3000 > "a $v/numbers"; sync)
+        part=$(diskutil info -plist "/Volumes/$v" | plutil -extract DeviceIdentifier raw -)
+        diskutil unmount "$part" > /dev/null
+        diskutil mount readOnly "$part" > /dev/null
         list "/Volumes/$v" "apfs-several-$v"
     done
     diskutil unmountDisk force "$c" > /dev/null
