@@ -47,6 +47,7 @@ import "bytecode.omg" as bc
 import "profile.omg" as prof
 import "backends/needed.omg" as needed
 import "backends/native-c.omg" as ncc
+import "typing.omg" as typing
 import "backends/raw-c.omg" as rawc
 import "backends/native-js.omg" as njs
 import "backends/native-x64.omg" as nx
@@ -1162,6 +1163,56 @@ proc repl_misses_the_rest(err: String): Bool {
     return str_find(err, "'<eof>'") >= 0 or str_find(err, "Expected 'except' or 'finally' after 'try' block") >= 0
 }
 
+# Is it an expression, whose value is to be shown? What cannot begin a statement is meant
+# as one, so what is wrong with it is an error here already: [false, the error].
+proc repl_is_value(source: String): List {
+    try {
+        cc.read_expression(source, "<repl>")
+        return [true, ""]
+    } except err {
+        alloc first := ""
+        try { first := cc.tokenize(source, "<repl>")[0][0] } except { }
+        return [false, first in ["NUM", "FNUM", "STR", "FSTR", "LPAREN", "LBRACK", "MINUS", "NOT", "TRUE", "FALSE", "NONE"] ? "" + err : ""]
+    }
+}
+
+# A value as it is written in a program, so that "1" and 1 can be told apart. Lists that
+# hold themselves end at a depth that nobody reads.
+proc repl_shown(value, depth: Int): String {
+    alloc kind := type_of(value)
+    if kind == 0 { return "none" }
+    if kind == 4 { return repl_quoted(value) }
+    if kind != 5 and kind != 6 { return "" + value }
+    if kind == 6 and has_key(value, "__new__") { return "<class " + value.__name__ + ">" }
+    if depth > 8 { return "..." }
+    if kind == 6 and has_key(value, "__class__") {
+        return value.__class__.__name__ + " " + repl_shown({k: v for k, v in value if k != "__class__"}, depth)
+    }
+    if kind == 5 { return "[" + list_join([repl_shown(v, depth + 1) for v in value], ", ") + "]" }
+    return "{" + list_join([(repl_is_name(k) ? k : repl_quoted(k)) + ": " + repl_shown(v, depth + 1) for k, v in value], ", ") + "}"
+}
+
+proc repl_is_name(text: String): Bool {
+    if text == "" or text[0] in "0123456789" { return false }
+    for c in text { if not (c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c == "_") { return false } }
+    return true
+}
+
+proc repl_quoted(text: String): String {
+    alloc out := []
+    for c in text {
+        match c {
+            case "\"" { append(out, "\\\"") }
+            case "\\" { append(out, "\\\\") }
+            case "\n" { append(out, "\\n") }
+            case "\t" { append(out, "\\t") }
+            case "\r" { append(out, "\\r") }
+            else { append(out, c < " " or c == "\x7f" ? "\\x" + (ascii(c) < 16 ? "0" : "") + hex(ascii(c)) : c) }
+        }
+    }
+    return "\"" + list_join(out, "") + "\""
+}
+
 # False when more of it has to be typed first, which can only be if it `can_go_on`.
 proc repl_compile_and_run(source: String, can_go_on: Bool): Bool {
     cc.compile_reset()
@@ -1174,15 +1225,18 @@ proc repl_compile_and_run(source: String, can_go_on: Bool): Bool {
     # fails because the name isn't in the function table.
     alloc known := vm.vm_global_names()
     alloc compiled := false
-    try {
-        compiled := cc.compile_source_with_globals(source, "<repl>", known, vm.vm_global_procs())
-    } except err {
-        if can_go_on and repl_misses_the_rest("" + err) { return false }
-        alloc clean := compile_diagnostic("" + err)
-        if clean == false {
-            clean := err
-        }
-        emit dg.explain("" + clean, "<repl>", source)
+    alloc [is_value, wrong] := repl_is_value(source)
+    if wrong == "" {
+        cc.compile_reset()
+        try {
+            alloc text := is_value ? "alloc __value := (" + source + ")" : source
+            compiled := cc.compile_source_with_globals(text, "<repl>", known, vm.vm_global_procs())
+        } except err { wrong := "" + err }
+    }
+    if wrong != "" {
+        if can_go_on and repl_misses_the_rest(wrong) { return false }
+        alloc clean := compile_diagnostic(wrong)
+        emit dg.explain(clean == false ? wrong : clean, "<repl>", source)
         return true
     }
     alloc base := repl_accum_len
@@ -1202,8 +1256,36 @@ proc repl_compile_and_run(source: String, can_go_on: Bool): Bool {
         emit err
         vm.vm_unwind()
         vm.vm_clear_pending_error()
+    } elif is_value {
+        alloc value := vm.vm_take_global("__value")
+        if value != none { emit repl_shown(value, 0) }
     }
     return true
+}
+
+# What could stand in place of the word before the cursor, and how long that is.
+proc repl_complete(before: String): List {
+    alloc i := length(before)
+    loop i > 0 and repl_is_name("_" + before[i - 1]) { i -= 1 }
+    alloc word := before[i:]
+    alloc names := []
+    if i > 0 and before[i - 1] == "." {
+        alloc end := i - 1
+        i := end
+        loop i > 0 and repl_is_name("_" + before[i - 1]) { i -= 1 }
+        names := vm.vm_names_in(before[i:end])
+    } elif word != "" {
+        names := vm.vm_global_names() + cc.words_of_the_language()
+    }
+    alloc fits := {}
+    for name in names { if name[:length(word)] == word and (name[0] != "_" or word != "") { fits[name] := true } }
+    alloc sorted := []
+    for name in dict_keys(fits) {
+        alloc at := length(sorted)
+        loop at > 0 and sorted[at - 1] > name { at -= 1 }
+        sorted := sorted[:at] + [name] + sorted[at:]
+    }
+    return [sorted, length(word)]
 }
 
 proc run_repl() {
@@ -1211,18 +1293,32 @@ proc run_repl() {
     # state across all turns.
     seed_vm_globals([args[0]], args[0])
     vm.vm_set_helpers(none, cc.cc_nearest, cc.meant_by)
-    emit "OMG Language Interpreter - REPL (native)"
-    emit "Type `exit` or `quit` to leave."
+    emit "OMG " + VERSION
+    emit "Type a line of a program to run it, or `exit` to leave."
 
     alloc buffer := ""
     alloc multiline := false
 
+    alloc at_terminal := typing.works()
     loop true {
-        if multiline { print("... ") } else { print(">>> ") }
-        alloc line := stdin_readline()
-        if line == false {
-            emit ""
-            return false
+        alloc prompt := multiline ? "... " : ">>> "
+        alloc line := none
+        if at_terminal {
+            line := typing.line(prompt, repl_complete)
+            if line == false {
+                # Ctrl-C: what was begun is forgotten.
+                buffer := ""
+                multiline := false
+                continue
+            }
+            if line == none { return false }
+        } else {
+            print(prompt)
+            line := stdin_readline()
+            if line == false {
+                emit ""
+                return false
+            }
         }
         alloc trimmed := line
         loop length(trimmed) > 0 and trimmed[length(trimmed) - 1] == " " {
@@ -1876,7 +1972,7 @@ proc usage() {
 }
 
 proc print_version() {
-    emit "omg-native-build: v" + VERSION
+    emit "omg " + VERSION
 }
 
 # === Main dispatch =======================================================

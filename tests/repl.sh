@@ -192,6 +192,56 @@ assert_contains "syntax error keeps REPL alive" "ok" \
 emit "ok"
 quit')"
 
+section "REPL: values are shown"
+
+assert_eq "an expression shows its value, as it is written in a program" '42
+"Ada \"L\"\n"
+[1, "1", 2.5, none, {a: true, "b c": []}]
+3
+3
+"a # b"' \
+    "$(run_repl 'alloc a := 2
+a * 21
+"Ada \"L\"\n"
+[1, "1", 2.5, none, {a: true, "b c": []}]
+1 +
+2
+(1
++ 2)
+"a # b" # c
+quit')"
+
+assert_eq "a call shows what it gives, and nothing for none" '3
+[1]
+P {x: 3}
+<class P>
+<proc>' \
+    "$(run_repl 'proc f(x) { return x + 1 }
+proc nothing() { }
+f(2)
+nothing()
+none
+alloc xs := []
+append(xs, 1)
+xs
+class P { proc init(x) { self.x := x } }
+P(3)
+P
+f
+quit')"
+
+assert_eq "a list that holds itself has an end" '[...]' \
+    "$(run_repl 'alloc xs := []
+append(xs, xs)
+xs
+quit' | sed 's/\[\[*/[/; s/\]\]*$/]/')"
+
+assert_eq "a mistake in an expression is shown where it is" "SyntaxError: Unexpected token '*' on line 1 in <repl>
+  1:4 | 1 +* 2
+      |    ^" \
+    "$(run_repl '1 +* 2
+quit')"
+
 section "REPL: what was typed before"
 
 # Two procs of one name that are inside others, and two classes.
@@ -279,6 +329,15 @@ assert_contains "an empty line ends it" "Expected 'except' or 'finally' after 't
     "$(run_repl 'try { emit 5 }
 
 quit')"
+
+section "REPL: at a terminal"
+
+# Windows has no terminals that a program can make: there the keys are tested alone.
+case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*) repl_typed=$("$OMG_NATIVE" "$REPO_ROOT/tests/repl/typing_test.omg" 2>&1 | tr -d '\r') ;;
+    *) repl_typed=$("$OMG_NATIVE" "$REPO_ROOT/tests/repl/typing_test.omg" "$OMG_NATIVE" 2>&1) ;;
+esac
+assert_contains "arrows, the lines before, and names that Tab completes" "checks passed" "$repl_typed"
 
 section "REPL: termination"
 

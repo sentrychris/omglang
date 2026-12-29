@@ -82,7 +82,7 @@ if [ "$KIND" = c ]; then
     if out=$(cc -O3 -w omg.c -o bin/omg -lm $LIBS 2>&1); then ok "omg.c compiles"; else bad "omg.c compiles" "$out"; fi
 fi
 PATH="$PWD/bin:$PATH"
-same "omg --version" "omg-native-build: v$VERSION" "$(omg --version 2>&1 | tr -d '\r')"
+same "omg --version" "omg $VERSION" "$(omg --version 2>&1 | tr -d '\r')"
 
 cat > hello.omg <<'OMG'
 ;;;omg
