@@ -1,4 +1,4 @@
-<!-- Translated from English page 42234efd. -->
+<!-- Translated from English page 694a5e80. -->
 
 # Processador de textos
 
@@ -28,8 +28,12 @@ arquivo que tem a mesma aparência em todos os computadores.
 - `Ctrl+Shift+V`: cola só o texto, sem a aparência dele
 - `F9`: os títulos, ao lado. Escolha um para ir até ele
 - `Ctrl+F10`: sinais para espaços e parágrafos
+- `Ctrl+Shift+M`: um comentário sobre o que está selecionado, ou sobre a palavra onde está o cursor
+- `Ctrl+Shift+E`: o que você mudar a partir de agora é só uma sugestão
+- `F8`, `Shift+F8`: o próximo comentário ou sugestão, e o anterior
+- `Shift+F9`: todos os comentários e sugestões, ao lado
 - `Ctrl++`, `Ctrl+-`: maior, menor
-- `F6`: do texto para as ferramentas, e de volta
+- `F6`: do texto para o que está em volta dele, uma coisa após a outra, e de volta
 - `Escape`: de volta ao texto, de uma nota ou do alto da página
 
 ## Estilos
@@ -65,11 +69,26 @@ remove linhas e colunas, une células e traça linhas. Arraste a linha entre dua
 perguntam onde ela fica: na linha como uma letra, ou ao lado do texto. Escreva ali também o que ela mostra,
 para os leitores que não podem vê-la.
 
+## Comentários e sugestões
+
+“Novo comentário…” no menu “Revisão” diz algo sobre o texto sem mudá-lo. Os comentários ficam ao lado. É
+possível responder a eles, e “Resolvido” é para os que não precisam de mais nada.
+
+“Sugerir alterações” no mesmo menu é para textos sobre os quais outra pessoa decide. O que você escreve
+fica então sublinhado, o que você tira fica riscado, e uma linha na borda da página mostra onde. Quem
+recebe o documento vai de uma sugestão à outra com `F8` e escolhe “Aceitar” ou “Recusar”. Isso vale para
+letras, parágrafos e linhas de tabelas. Já a aparência de algo muda na hora.
+
+Comentários nunca são impressos. Quando há sugestões, a janela pergunta se o papel deve mostrá-las ou
+ficar como se você tivesse aceitado todas. Sugestões que outro programa escondeu são vistas aqui.
+
+“Seu nome…” é o nome que aparece junto a tudo isso.
+
 ## Documentos de outros programas
 
-Outros programas sabem fazer coisas que este não sabe: comentários, mudanças que alguém sugeriu, desenhos.
-Quando um documento tem algo disso, uma linha acima da página avisa, e “O que são…” faz a lista. Tudo
-continua no arquivo até você salvá-lo.
+Outros programas sabem fazer coisas que este não sabe: desenhos, gráficos, campos para preencher. Quando
+um documento tem algo disso, uma linha acima da página avisa, e “O que são…” faz a lista. Tudo continua
+no arquivo até você salvá-lo.
 
 Quando algo fosse se perder, a janela diz o que é antes de salvar. Salve então uma cópia com outro nome, e o
 primeiro arquivo fica como está.
@@ -90,5 +109,5 @@ quiser ficar com ele.
 
 ## O que ele ainda não sabe fazer
 
-Ele não verifica a ortografia. Não tem comentários, e não anota quem mudou o quê. Documentos de antes de 2007
-(`.doc`) e documentos com senha não podem ser abertos.
+Ele não verifica a ortografia. Documentos de antes de 2007 (`.doc`) e documentos com senha não podem ser
+abertos.

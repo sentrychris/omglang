@@ -1,4 +1,4 @@
-<!-- Translated from English page 42234efd. -->
+<!-- Translated from English page 694a5e80. -->
 
 # Trình xử lý văn bản
 
@@ -28,8 +28,12 @@ giống nhau trên mọi máy tính.
 - `Ctrl+Shift+V`: chỉ dán văn bản, không có hình thức của nó
 - `F9`: các tiêu đề ở bên cạnh. Chọn một tiêu đề để đến đó
 - `Ctrl+F10`: dấu của khoảng trắng và đoạn văn
+- `Ctrl+Shift+M`: một nhận xét về phần được chọn, hoặc về từ có con trỏ
+- `Ctrl+Shift+E`: những gì bạn thay đổi từ đây chỉ là đề nghị
+- `F8`, `Shift+F8`: nhận xét hoặc đề nghị tiếp theo, và cái trước đó
+- `Shift+F9`: mọi nhận xét và đề nghị ở bên cạnh
 - `Ctrl++`, `Ctrl+-`: lớn hơn, nhỏ hơn
-- `F6`: từ văn bản đến các công cụ, và quay lại
+- `F6`: từ văn bản đến những gì quanh nó, lần lượt từng thứ, và quay lại
 - `Escape`: quay lại văn bản, từ cước chú hoặc từ đầu trang
 
 ## Kiểu
@@ -63,11 +67,26 @@ và kẻ đường. Kéo đường giữa hai cột để làm chúng rộng hơ
 “Hình ảnh…” lấy một hình từ tệp. Kéo một góc để đổi cỡ của nó. Nhấp hai lần vào hình để chọn vị trí: trong
 dòng như một chữ, hoặc bên cạnh văn bản. Hãy viết ở đó cả nội dung của hình, cho người đọc không nhìn thấy nó.
 
+## Nhận xét và đề nghị
+
+“Nhận xét mới…” trong trình đơn “Xem xét” nói điều gì đó về văn bản mà không thay đổi nó. Các nhận xét
+nằm ở bên cạnh. Có thể trả lời chúng, và “Đã giải quyết” dành cho những nhận xét không cần làm gì thêm.
+
+“Đề nghị thay đổi” trong cùng trình đơn dành cho văn bản do người khác quyết định. Khi đó những gì bạn
+viết được gạch dưới, những gì bạn bỏ đi bị gạch ngang, và một đường ở mép trang cho biết ở đâu. Người
+nhận tài liệu đi từ đề nghị này sang đề nghị khác bằng `F8` và chọn “Chấp nhận” hoặc “Từ chối”. Cách này
+dùng được cho chữ, đoạn văn và hàng của bảng. Còn hình thức thì thay đổi ngay.
+
+Nhận xét không bao giờ được in. Khi có đề nghị, cửa sổ hỏi xem có in chúng ra giấy không, hay để như thể
+bạn đã chấp nhận tất cả. Những đề nghị mà chương trình khác đã ẩn đều thấy được ở đây.
+
+“Tên của bạn…” là tên hiện cùng tất cả những thứ này.
+
 ## Tài liệu của chương trình khác
 
-Các chương trình khác làm được những điều mà chương trình này không làm được: nhận xét, thay đổi do ai đó đề
-nghị, hình vẽ. Khi một tài liệu có những thứ đó, một dòng phía trên trang cho biết, và “Đó là gì…” liệt
-kê chúng. Chúng vẫn còn trong tệp cho đến khi bạn lưu.
+Các chương trình khác làm được những điều mà chương trình này không làm được: hình vẽ, biểu đồ, ô để
+điền. Khi một tài liệu có những thứ đó, một dòng phía trên trang cho biết, và “Đó là gì…” liệt kê chúng.
+Chúng vẫn còn trong tệp cho đến khi bạn lưu.
 
 Khi có gì sắp mất, cửa sổ nêu tên nó trước khi lưu. Khi đó hãy lưu một bản sao với tên khác, và tệp đầu tiên
 vẫn giữ nguyên.
@@ -87,5 +106,5 @@ tài liệu lại có ở đó vào lần tới bạn mở trình xử lý văn 
 
 ## Những gì chưa làm được
 
-Chương trình không kiểm tra chính tả. Nó không có nhận xét, và không ghi lại ai đã thay đổi gì. Không mở được tài
-liệu từ trước năm 2007 (`.doc`) và tài liệu có mật khẩu.
+Chương trình không kiểm tra chính tả. Không mở được tài liệu từ trước năm 2007 (`.doc`) và tài liệu có
+mật khẩu.

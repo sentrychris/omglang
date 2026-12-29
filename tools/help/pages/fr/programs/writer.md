@@ -1,4 +1,4 @@
-<!-- Translated from English page 42234efd. -->
+<!-- Translated from English page 694a5e80. -->
 
 # Traitement de texte
 
@@ -29,8 +29,12 @@ et ouvre le texte brut. Les pages ont l’aspect qu’elles auront en sortant de
 - `Ctrl+Shift+V`: colle seulement le texte, sans son aspect
 - `F9`: les titres, sur le côté. Choisissez-en un pour y aller
 - `Ctrl+F10`: des signes pour les espaces et les paragraphes
+- `Ctrl+Shift+M`: un commentaire sur ce qui est sélectionné, ou sur le mot où se trouve le curseur
+- `Ctrl+Shift+E`: ce que vous changez à partir de maintenant n’est qu’une suggestion
+- `F8`, `Shift+F8`: le commentaire ou la suggestion suivants, et les précédents
+- `Shift+F9`: tous les commentaires et suggestions, sur le côté
 - `Ctrl++`, `Ctrl+-`: plus grand, plus petit
-- `F6`: du texte aux outils, et retour
+- `F6`: du texte à ce qui l’entoure, une chose après l’autre, et retour
 - `Escape`: retour au texte, depuis une note ou depuis le haut de la page
 
 ## Styles
@@ -68,12 +72,29 @@ colonnes pour les élargir. `Tab` dans la dernière cellule ajoute une ligne.
 demandent où elle se trouve : dans la ligne comme une lettre, ou à côté du texte. Écrivez-y aussi ce
 qu’elle montre, pour les lecteurs qui ne peuvent pas la voir.
 
+## Commentaires et suggestions
+
+« Nouveau commentaire… » dans le menu « Révision » dit quelque chose du texte sans le changer. Les
+commentaires se trouvent sur le côté. On peut y répondre, et « Réglé » est pour ceux qui ne demandent
+plus rien.
+
+« Suggérer des modifications » dans le même menu est pour les textes dont quelqu’un d’autre décide. Ce
+que vous écrivez est alors souligné, ce que vous supprimez est barré, et un trait au bord de la page
+montre où. La personne qui reçoit le document va d’une suggestion à l’autre avec `F8` et choisit
+« Accepter » ou « Refuser ». Cela vaut pour les lettres, les paragraphes et les lignes de tableaux.
+Un changement d’aspect se fait tout de suite.
+
+Les commentaires ne sont jamais imprimés. S’il y a des suggestions, la fenêtre demande si le papier doit
+les montrer ou se présenter comme si vous les aviez toutes acceptées. Les suggestions qu’un autre
+programme a cachées se voient ici.
+
+« Votre nom… » est le nom qui figure à côté de tout cela.
+
 ## Documents d’autres programmes
 
-D’autres programmes savent faire des choses que celui-ci ne sait pas : des commentaires, des
-modifications que quelqu’un a proposées, des dessins. Quand un document en contient, une ligne au-dessus
-de la page le dit, et « Ce que c’est… » les énumère. Elles sont encore dans le fichier jusqu’à ce que
-vous l’enregistriez.
+D’autres programmes savent faire des choses que celui-ci ne sait pas : des dessins, des graphiques, des
+champs à remplir. Quand un document en contient, une ligne au-dessus de la page le dit, et « Ce que
+c’est… » les énumère. Elles sont encore dans le fichier jusqu’à ce que vous l’enregistriez.
 
 Quand quelque chose serait perdu, la fenêtre le nomme avant d’enregistrer. Enregistrez alors une copie
 sous un autre nom, et le premier fichier reste comme il est.
@@ -95,5 +116,5 @@ traitement de texte. Enregistrez-le alors si vous voulez le garder.
 
 ## Ce qu’il ne sait pas encore faire
 
-Il ne vérifie pas l’orthographe. Il n’a pas de commentaires, et il ne note pas qui a changé quoi. Les
-documents d’avant 2007 (`.doc`) et les documents avec un mot de passe ne peuvent pas être ouverts.
+Il ne vérifie pas l’orthographe. Les documents d’avant 2007 (`.doc`) et les documents avec un mot de
+passe ne peuvent pas être ouverts.

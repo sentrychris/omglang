@@ -50,4 +50,9 @@ everything else that is lost.
   The numbers are in [the README](../../tools/apps/writer/README.md#beside-libreoffice).
 - Fonts as wide as Calibri and Cambria (Carlito, Caladea) had to be added, 3 MB.
 - Files that it writes were read by LibreOffice and by python-docx, not by Word: nobody here has it.
-- Checking of spelling, comments and suggested changes each need a place in the model first.
+- Checking of spelling needs a place in the model first.
+- Added the same day (G70): **comments and suggested changes are marks on what is there**, on letters, the ends of
+  paragraphs and rows of tables, with who and when. A list of changes beside the text, as `.odt` has it,
+  would need its places moved with every edit. So accepting is taking a mark away or taking the letters
+  away, in any order, and undo knows nothing about it. What something looks like is not
+  suggested: such suggestions of others are followed when the file is read, and counted as lost.
