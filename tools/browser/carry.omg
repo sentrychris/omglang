@@ -1,0 +1,443 @@
+;;;omg
+
+# tools/browser/carry.omg
+#
+# One connection to a server, from looking up its address to closing it: TLS
+# (tls.omg), the certificates that were taken back (revoked.omg), HTTP/1.1
+# (h1.omg), and the unpacking of what comes. What it does and hears goes in
+# messages, so that it does not matter where it is done: in a process of its own
+# (see carriers.omg), as in the browser, or in the program that asks.
+#
+# To it:
+#
+#     job {...}                  what to connect to, see open(); once, and first
+#     ask NUMBER REQUEST         see h1.omg; and `plain`: unpack what is packed
+#     as NUMBER PLAIN            for a request with `hold`: go on behind the headers, and unpack it or not
+#     more NUMBER BYTES          so much of the answer has been taken: there is room for more
+#     stop NUMBER                nobody waits for this any more
+#     list ADDRESS BYTES         the list that it has asked for, false when there is none
+#     close
+#
+# From it, besides what h1.omg tells:
+#
+#     open {proto, info, slow, good}   requests can be sent now
+#     shut WHY HUNG_UP                 it did not come to that; WHY is for the user
+#     list ADDRESS MS MOST             a list of revoked certificates is needed, in so many milliseconds
+#     had ADDRESS                      does somebody have it from before? The answer is a `list` too
+#     kept ADDRESS                     what came for it is good, and can be kept
+#     over                             the connection has ended
+#
+# Opening waits for the server. All else does not.
+
+import "std/bytes" as bytes
+import "std/str" as str
+import "../lib/brotli.omg" as brotli
+import "../lib/inflate.omg" as zip
+import "../lang/say.omg" as say
+import "h1.omg" as h1
+import "io.omg" as io
+import "revoked.omg" as revoked
+import "sha.omg" as sha
+import "tls.omg" as tls
+import "util.omg" as u
+
+alloc ROOM := 2_000_000              # bytes of one answer that may be on the way to whoever asks
+alloc PIECE := 262_144               # the longest part of one that is told at once
+alloc AT_ONCE := 1_000_000           # that step() reads before others have a turn
+alloc LARGEST := 1 << 30             # that something packed may hold
+alloc MOST_WAITING := 1_000_000      # bytes for the server that it does not take, before we stop reading as well
+alloc QUICK := 300                   # ms for the first try at each of several addresses
+
+# --- a connection that does not wait --------------------------------------------------------
+
+class Wire {
+    proc init(h) {
+        self.h := h
+        self.tls := false
+        self.out := []               # what is still to be written,
+        self.done := 0               # and how much of the first of that is gone
+        self.waiting := 0            # bytes of all that
+        self.ended := false          # nothing more comes,
+        self.cut := false            # and nobody has said that this is all
+    }
+
+    proc put(b) {
+        if self.tls == false {
+            append(self.out, b)
+            self.waiting += length(b)
+        } else {
+            tls.write(self.tls, b)
+            self.collect()
+        }
+        return none
+    }
+
+    # What tls.omg has made for the server.
+    proc collect() {
+        for b in self.tls.later {
+            append(self.out, b)
+            self.waiting += length(b)
+        }
+        list_truncate(self.tls.later, 0)
+        return none
+    }
+
+    # Write what there is room for.
+    proc flush() {
+        alloc at := 0
+        loop at < length(self.out) and not self.ended {
+            alloc n := 0
+            try { n := tcp_write(self.h, self.out[at], self.done) } except e {
+                # there may still be something to read, for example why
+                self.out := []
+                self.waiting := 0
+                self.done := 0
+                return none
+            }
+            if n <= 0 { break }
+            self.done += n
+            self.waiting -= n
+            if self.done >= length(self.out[at]) {
+                at += 1
+                self.done := 0
+            }
+        }
+        if at > 0 { self.out := self.out[at:] }
+        return none
+    }
+
+    # What has come: bytes, or none when that is nothing now.
+    proc take() {
+        if self.ended { return none }
+        alloc b := none
+        if self.tls != false {
+            b := tls.read_now(self.tls)
+            if length(self.tls.later) > 0 { self.collect() }     # an answer to a change of keys
+        } elif length(tcp_poll([self.h], [], 0)[0]) > 0 {
+            try { b := tcp_read(self.h, 65_536) } except e { b := false }
+        }
+        if b == none { return none }
+        if type_of(b) != 5 or length(b) == 0 {
+            self.ended := true
+            self.cut := type_of(b) != 5 or self.tls != false and not self.tls.goodbye
+            return none
+        }
+        return b
+    }
+
+    proc close() {
+        if self.tls != false and not self.ended {
+            tls.close(self.tls)
+            self.collect()
+            self.flush()
+        }
+        return io.close(self.h)
+    }
+}
+
+# --- opening one ------------------------------------------------------------------------------
+
+# A connection to one of the addresses of `host`, with `ms` milliseconds for
+# all of it: [handle, address], or none. One that does not answer at once has to wait until the
+# others were tried: a computer may have an IPv6 address that leads nowhere. `first` is
+# where it was quick the last time.
+proc connect(host, port, ms, first) {
+    alloc end := clock_ms() + ms
+    alloc all := []
+    if str.starts_with(host, "[") {
+        all := [host[1:length(host) - 1]]
+    } else {
+        try { all := dns_lookup(host) } except e { return none }
+    }
+    if first in all { all := [first, *[a for a in all if a != first]] }
+    for patience in length(all) > 1 ? [QUICK, ms] : [ms] {
+        alloc again := []
+        for address in all {
+            alloc left := end - clock_ms()
+            if left <= 0 { return none }
+            alloc start := clock_ms()
+            try { return [tcp_connect(address, port, u.min(left, patience)), address] } except e {
+                # who said no at once is not asked again
+                if clock_ms() - start >= patience { append(again, address) }
+            }
+        }
+        all := again
+    }
+    return none
+}
+
+class Carrier {
+    # `tell` gets each message. `lists` is for the lists of revoked certificates:
+    # {get: see revoked.list_for, shelf: see revoked.set_shelf}.
+    proc init(tell, lists) {
+        self.tell := tell
+        self.lists := lists
+        self.wire := none
+        self.speaks := none          # h1.omg's Http1, or that of h2.omg
+        self.asked := {}             # number -> what came for it, see hear()
+        self.is_new := true          # was nothing asked for yet?
+        self.over := false
+        self.more_here := false      # step() has not read all there is
+    }
+
+    # Connect as `job` says: {host, port, secure, proxy: none or [host, port], asks_proxy: does
+    # it ask that for pages, instead of for a way through, ms, first: the address to try first,
+    # quiet: do without lists that are not here, good: certificates that were looked
+    # up not long ago (see `good` in the answer)}. `locked` is called when nothing
+    # but the server is needed any more.
+    proc open(job, locked) {
+        alloc tell := self.tell
+        alloc said := self.reach(job, locked)
+        if type_of(said) == 4 {
+            alloc hung_up := job.secure and self.wire != none and tls.was_hung_up()
+            if self.wire != none { io.close(self.wire.h) }
+            self.over := true
+            tell(["shut", io.is_stopped() ? "stopped" : said, hung_up])
+            return false
+        }
+        alloc wire := self.wire
+        tcp_nonblocking(wire.h, true)
+        self.speaks := h1.Http1(proc(b) { return wire.put(b) }, self.hear)
+        tell(["open", said])
+        return true
+    }
+
+    # {proto ...}, or why not.
+    proc reach(job, locked) {
+        alloc to := job.proxy ?? [job.host, job.port]
+        alloc c := connect(to[0], to[1], job.ms, job.first)
+        if c == none { return job.proxy != none ? say.of("could not reach the proxy") : say.fill("could not connect to {1}", [job.host]) }
+        alloc wire := Wire(c[0])
+        self.wire := wire
+        alloc out := {proto: "http/1.1", info: "", slow: false, good: "", at: c[1]}
+        if job.proxy != none and not job.asks_proxy {
+            alloc why := go_through(wire.h, f"{job.host}:{job.port}", job.ms)
+            if why != "" { return why }
+        }
+        locked()
+        if not job.secure { return out }
+        alloc t := tls.connect(wire.h, job.host)
+        if t == false { return say.fill("the secure connection to {1} failed: {2}", [job.host, tls.error()]) }
+        wire.tls := t
+        t.later := []                # from now on, who writes does not wait
+        alloc sums := to_bytes([])
+        for d in t.ders { sums += sha.hash("sha256", d) }
+        out.good := bytes.to_hex(sha.hash("sha256", sums))
+        out.info := tls.info()
+        if out.good == job.good { return out }
+        alloc start := clock_ms()
+        revoked.set_shelf(self.lists.shelf)
+        alloc bad := revoked.look_up(t.ders, t.host, t.chain, t.proof, time_ms() // 1000, job.quiet ? none : self.lists.get)
+        # (nothing goes to a server that was not looked up to the end)
+        if io.is_stopped() { return "stopped" }
+        if bad != "" { return say.fill("the secure connection to {1} failed: {2}", [job.host, bad]) }
+        out.slow := clock_ms() - start > 1000
+        return out
+    }
+
+    proc ask(no, r) {
+        self.is_new := false
+        self.asked[f"{no}"] := {no: no, plain: r.plain, hold: r.hold, held: [], packed: "", pieces: [], got: 0, ready: [], room: ROOM, whole: false, keep: false}
+        self.speaks.ask(no, r)
+        self.wire.flush()
+        return none
+    }
+
+    proc stop(no) {
+        if has_key(self.asked, f"{no}") {
+            dict_delete(self.asked, f"{no}")
+            self.speaks.stop(no)
+        }
+        return none
+    }
+
+    proc more(no, n) {
+        if has_key(self.asked, f"{no}") {
+            alloc a := self.asked[f"{no}"]
+            a.room += n
+            self.hand_on(a)
+            self.speaks.more(no, n)
+        }
+        return none
+    }
+
+    # Whoever has asked has seen the headers.
+    proc go_on(no, plain) {
+        if has_key(self.asked, f"{no}") {
+            alloc a := self.asked[f"{no}"]
+            alloc held := a.held
+            if not plain { a.packed := "" }
+            a.hold := false
+            a.held := []
+            for m in held { self.hear(m) }
+        }
+        return none
+    }
+
+    # What h1.omg or h2.omg has understood.
+    proc hear(m) {
+        alloc key := f"{m[1]}"
+        if not has_key(self.asked, key) { return none }
+        alloc a := self.asked[key]
+        alloc tell := self.tell
+        if a.hold and m[0] != "head" {
+            append(a.held, m)
+            return none
+        }
+        match m[0] {
+            case "head" {
+                alloc packed := has_key(m[4], "content-encoding") ? u.lower(u.trim(m[4]["content-encoding"])) : ""
+                a.packed := a.plain and packed != "identity" ? packed : ""
+                tell(m)
+            }
+            case "body" {
+                if a.packed == "" {
+                    append(a.ready, m[2])
+                    self.hand_on(a)
+                } else {
+                    # it is unpacked when all of it is here
+                    append(a.pieces, m[2])
+                    a.got += length(m[2])
+                    self.speaks.more(a.no, length(m[2]))
+                }
+            }
+            case "end" {
+                a.whole := true
+                a.keep := m[2]
+                if a.got > 0 {
+                    alloc plain := unpack(a.packed, one(a.pieces, a.got))
+                    a.pieces := []
+                    if type_of(plain) == 4 {
+                        dict_delete(self.asked, key)
+                        tell(["broke", a.no, plain, true])
+                        return none
+                    }
+                    append(a.ready, plain)
+                }
+                self.hand_on(a)
+            }
+            else {
+                dict_delete(self.asked, key)
+                tell(m)
+            }
+        }
+        return none
+    }
+
+    # Tell as much of the answer as there is room for.
+    proc hand_on(a) {
+        alloc tell := self.tell
+        loop length(a.ready) > 0 and a.room > 0 {
+            alloc b := a.ready[0]
+            if length(b) > PIECE {
+                a.ready[0] := b[PIECE:]
+                b := b[:PIECE]
+            } else {
+                list_pop(a.ready, 0)
+            }
+            a.room -= length(b)
+            tell(["body", a.no, b])
+        }
+        if a.whole and length(a.ready) == 0 and has_key(self.asked, f"{a.no}") {
+            dict_delete(self.asked, f"{a.no}")
+            tell(["end", a.no, a.keep])
+        }
+        return none
+    }
+
+    # Is it better not to read now? With HTTP/1.1 that is how the server hears that it is too fast.
+    proc is_full() {
+        # (a server that says something before it is asked means what it is asked first)
+        if self.wire.waiting > MOST_WAITING or self.is_new { return true }
+        for key in self.asked {
+            alloc a := self.asked[key]
+            if length(a.ready) > 0 or length(a.held) > 8 { return self.speaks.waits }
+        }
+        return false
+    }
+
+    # What to wait for: [handles to read from, handles to write to].
+    proc waits_for() {
+        if self.over or self.speaks == none { return [[], []] }
+        return [self.is_full() ? [] : [self.wire.h], self.wire.waiting > 0 ? [self.wire.h] : []]
+    }
+
+    # Do what can be done now.
+    proc step() {
+        if self.over or self.speaks == none { return none }
+        alloc wire := self.wire
+        wire.flush()
+        alloc much := 0
+        loop much < AT_ONCE and not wire.ended and not self.is_full() {
+            alloc b := wire.take()
+            if b == none { break }
+            much += length(b)
+            self.speaks.feed(b)
+        }
+        self.more_here := much >= AT_ONCE
+        if wire.ended { self.speaks.over(wire.cut) }
+        wire.flush()
+        if length(self.asked) == 0 and (wire.ended or not self.speaks.keep) { self.close() }
+        return none
+    }
+
+    proc close() {
+        if self.over { return none }
+        self.over := true
+        self.asked := {}
+        if self.wire != none { self.wire.close() }
+        alloc tell := self.tell
+        tell(["over"])
+        return none
+    }
+}
+
+# Ask the proxy for a plain pipe to the site. "" when there is one.
+proc go_through(h, to, ms) {
+    io.write(h, string_bytes(f"CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n\r\n"))
+    alloc end := clock_ms() + ms
+    alloc got := to_bytes([])
+    loop true {
+        alloc stop := u.find_bytes(got, string_bytes("\r\n\r\n"), 0)
+        if stop >= 0 {
+            alloc line := bytes_to_string(got[:u.find_bytes(got, string_bytes("\r\n"), 0)])
+            if not u.contains(line, " 200") { return say.fill("the proxy refused: {1}", [line]) }
+            # The server says nothing before we do. What is here already would
+            # be read later as its answer, and nobody has signed that.
+            return stop + 4 < length(got) ? "the proxy put something in the place of the server's answer" : ""
+        }
+        alloc b := length(got) > h1.LONGEST ? false : io.read(h, 65_536, u.max(1, end - clock_ms()))
+        if b == false or length(b) == 0 { return io.is_stopped() ? "stopped" : say.of("the proxy did not answer") }
+        got += b
+    }
+}
+
+# The pieces as one byte list of `n` bytes.
+proc one(pieces, n) {
+    if length(pieces) == 1 { return pieces[0] }
+    alloc out := bytes_repeat(0, n)
+    alloc at := 0
+    for b in pieces {
+        bytes_copy(b, 0, out, at, length(b))
+        at += length(b)
+    }
+    return out
+}
+
+# What the server packed in the way it calls `how`, as it was before; or why
+# that is not to be had.
+proc unpack(how, b) {
+    alloc plain := false
+    if length(b) == 0 { return b }
+    if how == "gzip" or how == "x-gzip" {
+        # (a byte can stand for 1032 at most)
+        plain := length(b) > LARGEST // 1032 ? zip.gunzip_most(b, LARGEST) : zip.gunzip(b)
+    } elif how == "deflate" {
+        plain := zip.deflated(b)
+    } elif how == "br" {
+        plain := brotli.unpack(b, LARGEST)
+    } else {
+        return say.fill("the site packed the page in a way the browser does not know ({1})", [how])
+    }
+    return plain == false ? say.of("the page arrived damaged") : plain
+}

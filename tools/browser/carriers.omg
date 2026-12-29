@@ -1,0 +1,361 @@
+;;;omg
+
+# tools/browser/carriers.omg
+#
+# Where connections to servers are carried (carry.omg). In the browser each has
+# a process of its own: connecting, the arithmetic of TLS and unpacking take
+# time in which a window would stand still, and what a server sends is taken apart by
+# somebody who has no cookies, no files and no window. That process gives up its
+# rights (process_confine) as soon as it has the connection.
+#
+# They are copies (fork) of a small process that begin() starts before the
+# browser has read anything of the user's. Handles cannot be given to a process that
+# runs, so all pairs of sockets are made first: one for each that there can be at the same
+# time. When a process has ended its pair is emptied from both sides and is used again:
+#
+#     browser: start N        copier: gone N       (it has ended)
+#              drained N              free N       (it can be used again)
+#              end N          (it is not needed any more, whatever it does)
+#
+# Where there is no fork (Windows), and in programs that fetch something and have
+# no window, the connection is in the program itself. Only opening one waits then.
+
+import "carry.omg" as carry
+import "io.omg" as io
+import "link.omg" as link
+import "../lang/say.omg" as say
+
+alloc MOST := 32                     # connections at the same time
+alloc PATIENCE := 3000               # ms for the copier to say that it is there
+
+alloc copier := none                 # the line to it
+alloc places := []                   # {n, h, line, free} for each pair
+
+# --- the copier, and what it starts -----------------------------------------------------------
+
+proc begin() {
+    if copier != none { return true }
+    alloc pairs := []
+    alloc mine := []
+    try {
+        for i in 0..MOST + 1 { append(pairs, tcp_pair()) }
+        if fork() == 0 {
+            for p in pairs { tcp_close(p[0]) }
+            try { copy(pairs[0][1], [p[1] for p in pairs[1:]]) } except e { }
+            exit(0)
+        }
+    } except e {
+        # not on this system
+        for p in pairs { for h in p { io.close(h) } }
+        return false
+    }
+    for p in pairs {
+        tcp_close(p[1])
+        tcp_nonblocking(p[0], true)
+        append(mine, p[0])
+    }
+    copier := link.Link(mine[0], mine[0])
+    alloc said := []
+    alloc end := clock_ms() + PATIENCE
+    loop copier.open and length(said) == 0 and clock_ms() < end {
+        copier.wait(100)
+        said := copier.take()
+    }
+    places := [{n: i, h: h, line: none, free: true} for i, h in mine[1:]]
+    if length(said) == 0 {
+        finish()
+        return false
+    }
+    return true
+}
+
+proc finish() {
+    if copier != none { copier.close() }     # that ends all of them
+    for p in places { io.close(p.h) }
+    copier := none
+    places := []
+    return none
+}
+
+proc empty(h) {
+    try { loop length(tcp_poll([h], [], 0)[0]) > 0 and length(tcp_read(h, 1_000_000)) > 0 { } } except e { }
+    return none
+}
+
+proc copy(control, ends) {
+    signal_action("CHLD", "ignore")
+    alloc l := link.Link(control, control)
+    alloc alive := {}                # number of a pair -> [process, a handle that says when it ends]
+    l.send(["ready"])
+    loop l.open {
+        alloc ready := tcp_poll([control, *[alive[n][1] for n in dict_keys(alive)]], [], -1)[0]
+        for n in dict_keys(alive) {
+            if alive[n][1] in ready {
+                tcp_close(alive[n][1])
+                dict_delete(alive, n)
+                empty(ends[int(n)])
+                l.send(["gone", int(n)])
+            }
+        }
+        for m in l.take() {
+            alloc n := m[1]
+            match m[0] {
+                case "start" {
+                    alloc life := tcp_pair()
+                    alloc process := 0
+                    try { process := fork() } except e { process := -1 }
+                    if process == 0 {
+                        tcp_close(life[0])
+                        tcp_close(control)
+                        for k in dict_keys(alive) { tcp_close(alive[k][1]) }
+                        for i, h in ends { if i != n { tcp_close(h) } }
+                        try { work(ends[n]) } except e { }
+                        exit(0)
+                    }
+                    tcp_close(life[1])
+                    alive[f"{n}"] := [process, life[0]]
+                }
+                case "end" {
+                    if has_key(alive, f"{n}") { process_signal(alive[f"{n}"][0], "KILL") }
+                }
+                case "drained" {
+                    empty(ends[n])
+                    l.send(["free", n])
+                }
+            }
+        }
+    }
+    for n in dict_keys(alive) { process_signal(alive[n][0], "KILL") }
+    return none
+}
+
+# One connection, in a process of its own.
+proc work(h) {
+    tcp_nonblocking(h, true)
+    alloc l := link.Link(h, h)
+    alloc inbox := []
+    alloc look := proc() {
+        for m in l.take() {
+            append(inbox, m)
+            if m[0] == "close" { io.stop() }
+        }
+        if not l.open { io.stop() }
+        return none
+    }
+    # Say something, and wait for the list that comes for it.
+    alloc list := proc(question) {
+        l.send(question)
+        loop not io.is_stopped() {
+            for i, m in inbox {
+                if m[0] == "list" { return list_pop(inbox, i) }
+            }
+            l.wait(1000)
+            l.flush()
+            look()
+        }
+        return none
+    }
+    alloc lists := {
+        get: proc(address, ms, most) {
+            alloc m := list(["list", address, ms, most])
+            return m == none ? none : m[2]
+        },
+        shelf: {
+            had: proc(address) {
+                alloc m := list(["had", address])
+                return m == none or m[2] == false ? none : [m[2], m[3]]
+            },
+            kept: proc(address) { return l.send(["kept", address]) }
+        }
+    }
+    io.set_idle(look)
+    alloc c := carry.Carrier(proc(m) { return l.send(m) }, lists)
+    loop l.open and not c.over {
+        if length(inbox) == 0 and not c.more_here {
+            alloc w := c.waits_for()
+            tcp_poll([h, *w[0]], [*w[1], *(l.is_full() ? [h] : [])], -1)
+        }
+        l.flush()
+        look()
+        loop length(inbox) > 0 and not c.over { carrying(c, list_pop(inbox, 0)) }
+        c.step()
+    }
+    alloc end := clock_ms() + 10_000
+    loop l.open and l.is_full() and clock_ms() < end {
+        tcp_poll([], [h], 100)
+        l.flush()
+    }
+    return none
+}
+
+# What a message for a connection asks for.
+proc carrying(c, m) {
+    match m[0] {
+        case "job" {
+            say.use(m[1].language)
+            c.open(m[1], proc() {
+                try { process_confine() } except e { }       # (not every system can)
+                return none
+            })
+        }
+        case "ask" { c.ask(m[1], m[2]) }
+        case "as" { c.go_on(m[1], m[2]) }
+        case "more" { c.more(m[1], m[2]) }
+        case "stop" { c.stop(m[1]) }
+        case "close" { c.close() }
+    }
+    return none
+}
+
+# --- the end of a connection where requests are made --------------------------------------------
+
+# Both kinds have the same procs. send() and take() are for the messages that
+# carry.omg tells about.
+
+class Far {
+    proc init(place, job) {
+        self.place := place
+        self.link := link.Link(place.h, place.h)
+        self.open := true            # can anything still come?
+        self.last := []              # what had come when it ended
+        self.over := false           # has it said so itself?
+        place.line := self
+        place.free := false
+        copier.send(["start", place.n])
+        self.link.send(["job", job])
+    }
+
+    proc send(m) {
+        if self.open { self.link.send(m) }
+        return none
+    }
+
+    proc take() {
+        alloc out := self.last
+        self.last := []
+        if self.open {
+            self.link.flush()
+            out := self.link.take()
+        }
+        out := [m for m in out if is_sound(m)]
+        for m in out { self.over := self.over or m[0] == "over" or m[0] == "shut" }
+        return out
+    }
+
+    proc waits_for() {
+        if not self.open { return [[], []] }
+        return [[self.place.h], self.link.is_full() ? [self.place.h] : []]
+    }
+
+    # Nothing of it is needed any more. `now` when it may be in the middle of
+    # something that takes long.
+    proc end(now) {
+        if not self.open { return none }
+        if now { copier.send(["end", self.place.n]) } else { self.link.send(["close"]) }
+        return none
+    }
+
+    # The process has ended.
+    proc gone() {
+        self.last := self.link.take()
+        alloc said := length([1 for m in self.last if m[0] == "over" or m[0] == "shut"]) > 0
+        if not self.over and not said { append(self.last, ["over"]) }
+        self.open := false
+        return none
+    }
+}
+
+class Near {
+    proc init(job, lists) {
+        self.inbox := []
+        alloc inbox := self.inbox
+        self.carrier := carry.Carrier(proc(m) {
+            append(inbox, m)
+            return none
+        }, lists)
+        self.open := true
+        self.carrier.open(job, proc() { return none })
+    }
+
+    proc send(m) {
+        if not self.carrier.over { carrying(self.carrier, m) }
+        return none
+    }
+
+    proc take() {
+        self.carrier.step()
+        alloc out := self.inbox[:]
+        list_truncate(self.inbox, 0)
+        self.open := not self.carrier.over
+        return out
+    }
+
+    proc waits_for() { return self.carrier.waits_for() }
+
+    proc end(now) { return self.carrier.close() }
+}
+
+# Has each connection a process of its own here?
+proc is_apart() { return copier != none }
+
+# How many more can there be?
+proc room() { return copier == none ? MOST : length([1 for p in places if p.free]) }
+
+# A new one. `lists` as in carry.omg, for when it is in this program.
+proc start(job, lists) {
+    if copier == none { return Near(job, lists) }
+    for p in places {
+        if p.free { return Far(p, job) }
+    }
+    return none
+}
+
+# What the copier has said. False when there is none any more, and then all
+# connections have ended.
+proc step() {
+    if copier == none { return true }
+    copier.flush()
+    for m in copier.take() {
+        if not link.looks(m, "i") or m[1] < 0 or m[1] >= length(places) { continue }
+        alloc p := places[m[1]]
+        if m[0] == "gone" {
+            if p.line != none { p.line.gone() }
+            p.line := none
+            empty(p.h)
+            copier.send(["drained", p.n])
+        } elif m[0] == "free" {
+            p.free := true
+        }
+    }
+    if copier.open { return true }
+    for p in places { if p.line != none { p.line.gone() } }
+    finish()
+    return false
+}
+
+# What to wait for besides the connections.
+proc handles() { return copier == none ? [] : [copier.from] }
+
+# Does it look like something that a connection tells? One that a server has got
+# into its power can say what it likes.
+proc is_sound(m) {
+    match m[0] {
+        case "open" {
+            return link.looks(m, "d") and has_all(m[1], {proto: "s", info: "s", slow: "b", good: "s", at: "s"})
+        }
+        case "shut" { return link.looks(m, "sb") }
+        case "head" {
+            return link.looks(m, "iisdl") and length([1 for name in m[4] if type_of(m[4][name]) != 4]) == 0 and length([1 for c in m[5] if type_of(c) != 4]) == 0
+        }
+        case "body" { return link.looks(m, "ix") }
+        case "end" { return link.looks(m, "ib") }
+        case "broke" { return link.looks(m, "isb") }
+        case "list" { return link.looks(m, "sii") }
+        case "had" { return link.looks(m, "s") }
+        case "kept" { return link.looks(m, "s") }
+        case "over" { return length(m) == 1 }
+        else { return false }
+    }
+}
+
+proc has_all(d, shape) { return length([1 for name in shape if not has_key(d, name) or not link.is_a(d[name], shape[name])]) == 0 }

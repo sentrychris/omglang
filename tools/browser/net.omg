@@ -28,19 +28,17 @@ import "cookies.omg" as cookies
 import "https.omg" as https
 import "site.omg" as site
 import "csp.omg" as csp
-import "../lib/inflate.omg" as zip
-import "../lib/brotli.omg" as brotli
+import "carriers.omg" as carriers
+import "carry.omg" as carry
+import "h1.omg" as h1
 import "io.omg" as io
-import "tls.omg" as tls
 import "revoked.omg" as revoked
 import "../lang/say.omg" as say
 
 alloc AGENT := "Mozilla/5.0 (X11; Linux x86_64) OMGBrowser/0.1"
-alloc pool := {}               # "https://host:port" -> connections waiting to be used again
 alloc proxy := false           # [host, port] of an HTTP proxy to go through
 alloc TIMEOUT := 30000
 alloc MOST_BODY := 0x1000_0000 # the longest body that is read
-alloc MOST_LINES := 2000       # of the headers of one answer
 alloc MOVED := [301, 302, 303, 307, 308]
 
 # The languages to ask sites for: that of this program, then English. Only
@@ -87,112 +85,138 @@ proc is_too_large(n) {
     return files.over
 }
 
-# --- a connection -----------------------------------------------------------------------
+# --- connections --------------------------------------------------------------------------
 
-proc conn_fill(c) {
-    alloc data := false
-    if c.tls != false {
-        data := tls.read(c.tls)
-    } else {
-        alloc wait := TIMEOUT
-        if c.deadline != 0 {
-            wait := c.deadline - clock_ms()
-            if wait <= 0 {
-                return false
+# As in other browsers, a server gets six connections at once from us when it
+# speaks HTTP/1.1. What there is no connection for waits, in the order of its rank.
+#
+# A connection is in lines.omg's sense somewhere else, see carriers.omg. Here is
+# {no, line, key: the server it leads to, busy: number -> what was asked there, most: how many
+# that can be, 0 before it is open, served: how many it has had, since: when
+# something last happened, ends: it gets nothing more}.
+alloc lines := []
+alloc queue := []                    # what waits for one, an Exchange each
+alloc transfers := []                # what begin() has begun and is not at its end
+alloc PER_SERVER := 6
+alloc MOST_LINES := 32               # to all servers
+alloc fewer := {most: MOST_LINES}    # the same, when a proxy does not take so many
+alloc SPARE_LINES := 4               # that lists of revoked certificates can have besides
+alloc OPENING := 60_000              # ms for getting to a server, with all that belongs to it
+alloc IDLE := 60_000                 # how long a connection is kept that nobody uses
+alloc PATIENT := 300_000             # how long a script waits for something from a server
+alloc numbers := 0
+
+# What is known about servers: the address where it was quick, by its name;
+# and by its origin the certificates that were looked up, [which, when].
+alloc quick := {}
+alloc good := {}
+alloc GOOD := 600_000
+
+# One request to a server and what comes back, without any of the rules: those
+# are in Transfer below.
+class Exchange {
+    # `more` has headers, each [name, value], besides those that go with every request.
+    proc init(p, method, body, more, rank, silence) {
+        numbers += 1
+        self.no := numbers
+        self.key := url.origin(p)
+        self.p := p
+        self.rank := rank
+        self.silence := silence
+        self.request := request_of(p, method, body, more)
+        self.conn := none            # what carries it
+        self.tries := 0
+        self.fresh := false          # it must have a connection that nobody has used
+        self.heard := clock_ms()
+        self.headed := false         # the headers are here,
+        self.over := false           # and now everything, or nothing more comes because of `err`
+        self.err := ""
+        self.status := 0
+        self.reason := ""
+        self.headers := {}
+        self.cookies := []
+        self.pieces := []            # of what follows them, `got` bytes
+        self.got := 0
+        self.flows := false          # somebody takes the pieces one by one
+        self.owed := 0               # bytes that whoever carries it does not know we have taken
+        self.unwanted := false       # nobody wants to know what follows
+        put_in_queue(self)
+    }
+
+    proc hear(m) {
+        self.heard := clock_ms()
+        match m[0] {
+            case "head" {
+                self.headed := true
+                self.status := m[2]
+                self.reason := m[3]
+                self.headers := m[4]
+                self.cookies := m[5]
             }
-        }
-        try {
-            data := io.read(c.h, 65536, wait)
-        } except e {
-            data := false
-        }
-    }
-    if data == false or length(data) == 0 {
-        return false
-    }
-    if c.deadline != 0 {
-        c.left -= length(data)
-        if c.left < 0 {
-            return false
-        }
-    }
-    alloc rest := length(c.buf) - c.pos
-    if rest == 0 {
-        c.buf := data
-    } else {
-        alloc joined := bytes_repeat(0, rest + length(data))
-        bytes_copy(c.buf, c.pos, joined, 0, rest)
-        bytes_copy(data, 0, joined, rest, length(data))
-        c.buf := joined
-    }
-    c.pos := 0
-    return true
-}
-
-proc conn_write(c, bytes) {
-    if c.tls != false {
-        return tls.write(c.tls, bytes)
-    }
-    return io.write(c.h, bytes)
-}
-
-proc conn_close(c) {
-    if c.tls != false {
-        tls.close(c.tls)
-    }
-    io.close(c.h)
-    return true
-}
-
-# The next line, without its line end, or false.
-proc read_line(c) {
-    alloc from := c.pos
-    loop true {
-        alloc buf := c.buf
-        alloc n := length(buf)
-        alloc i := from
-        loop i < n {
-            if buf[i] == 10 {
-                alloc end := i
-                if end > c.pos and buf[end - 1] == 13 {
-                    end -= 1
+            case "body" {
+                alloc n := length(m[2])
+                self.got += n
+                if self.unwanted {
+                    if self.got > 100_000 { self.stop() }
+                } else {
+                    append(self.pieces, m[2])
                 }
-                alloc line := bytes_to_string(buf[c.pos:end])
-                c.pos := i + 1
-                return line
+                if not self.flows { self.has_taken(n) }
             }
-            i += 1
+            case "end" { self.over := true }
+            case "broke" { self.fail(m[2]) }
         }
-        alloc had := n - c.pos
-        if had > 65_536 or conn_fill(c) == false {
-            return false
-        }
-        from := had
+        return none
     }
-    return false
-}
 
-# Exactly n bytes, or false.
-proc read_n(c, n) {
-    alloc out := bytes_repeat(0, n)
-    alloc got := 0
-    loop got < n {
-        alloc have := length(c.buf) - c.pos
-        if have == 0 {
-            if conn_fill(c) == false {
-                return false
-            }
-            continue
+    # There is room for so many bytes more.
+    proc has_taken(n) {
+        self.owed += n
+        if self.owed > 500_000 and self.conn != none and not self.over {
+            self.conn.line.send(["more", self.no, self.owed])
+            self.owed := 0
         }
-        alloc take := n - got
-        if take > have {
-            take := have
-        }
-        bytes_copy(c.buf, c.pos, out, got, take)
-        c.pos += take
-        got += take
+        return none
     }
-    return out
+
+    proc fail(why) {
+        self.over := true
+        files.over := why == "large"
+        self.err := why == "lost" ? say.of("the connection was lost") : why == "large" ? say.fill("the answer is larger than {1} bytes", [files.most]) : why
+        return none
+    }
+
+    # Go on behind the headers. A file to be saved is left as the server has sent it.
+    proc go_on(plain) {
+        if self.request.hold and self.conn != none { self.conn.line.send(["as", self.no, plain]) }
+        return none
+    }
+
+    proc body() {
+        if length(self.pieces) == 0 { return to_bytes([]) }
+        alloc b := carry.one(self.pieces, self.got)
+        self.pieces := [b]
+        return b
+    }
+
+    # What follows the headers is of no use, but reading it keeps the connection.
+    proc skip() {
+        self.pieces := []
+        self.unwanted := true
+        self.go_on(false)
+        if has_key(self.headers, "content-length") and u.to_int(self.headers["content-length"], 0) > 100_000 { self.stop() }
+        return none
+    }
+
+    proc stop() {
+        if self.over { return none }
+        self.over := true
+        self.err := "stopped"
+        if self.conn != none {
+            give_up(self)
+        }
+        return none
+    }
 }
 
 # Bytes that arrive in pieces, however small: {b, n}, where the first n
@@ -209,502 +233,472 @@ proc add_piece(all, piece) {
     return true
 }
 
-proc read_rest(c) {
-    alloc all := {b: to_bytes([]), n: 0}
-    loop true {
-        alloc have := length(c.buf) - c.pos
-        if have > 0 {
-            add_piece(all, c.buf[c.pos:])
-            c.pos := length(c.buf)
-        }
-        if is_too_large(all.n) or conn_fill(c) == false {
-            break
-        }
-    }
-    return all.b[:all.n]
-}
-
-# The body of an answer, taken piece by piece while other things go on: a
-# file to be saved.
-class Rest {
-    proc init(c, headers) {
-        self.c := c
-        self.chunked := has_key(headers, "transfer-encoding") and u.contains(u.lower(headers["transfer-encoding"]), "chunked")
-        self.size := self.chunked or not has_key(headers, "content-length") ? -1 : u.to_int(headers["content-length"], -1)
-        self.left := self.chunked ? 0 : self.size   # bytes to come, of this chunk if there are chunks; -1: until the end
-        self.at_size := true         # the next line says how long a chunk is
-        self.done := self.left == 0 and not self.chunked
-        self.err := ""
-    }
-
-    # What has come, without waiting: bytes, or none when there is nothing now.
-    # Then `done` says whether that was all, and `err` what went wrong.
-    proc take() {
-        alloc c := self.c
-        loop not self.done and self.err == "" {
-            if self.chunked and self.left == 0 {
-                alloc size := self.next_chunk()
-                if size == false {
-                    return none
-                }
-                continue
-            }
-            alloc have := length(c.buf) - c.pos
-            if have == 0 {
-                if self.more() == false {
-                    return none
-                }
-                continue
-            }
-            alloc n := self.left < 0 ? have : u.min(have, self.left)
-            alloc piece := c.buf[c.pos:c.pos + n]
-            c.pos += n
-            if self.left > 0 {
-                self.left -= n
-                self.done := self.left == 0 and not self.chunked
-            }
-            return piece
-        }
-        return none
-    }
-
-    # Read the line that says how long the next chunk is; false when it is not
-    # here yet, or was the last one.
-    proc next_chunk() {
-        alloc c := self.c
-        alloc i := c.pos
-        loop i < length(c.buf) and c.buf[i] != 10 {
-            i += 1
-        }
-        if i == length(c.buf) {
-            if i - c.pos > 4096 {
-                self.err := say.of("the server sent something that makes no sense")
-                return false
-            }
-            return self.more()
-        }
-        alloc line := u.trim(bytes_to_string(c.buf[c.pos:i]))
-        c.pos := i + 1
-        if line == "" and not self.at_size {
-            self.at_size := true     # the end of the one before
-            return true
-        }
-        line := u.trim(u.split(line, ";")[0])
-        alloc size := line == "" or length(line) > 15 or not self.at_size ? -1 : 0
-        for digit in string_bytes(line) {
-            alloc v := hosts.hex_digit(digit)
-            size := size < 0 or v < 0 ? -1 : size * 16 + v
-        }
-        if size < 0 {
-            self.err := say.of("the server sent something that makes no sense")
-            return false
-        }
-        self.at_size := false
-        self.left := size
-        self.done := size == 0
-        return size > 0
-    }
-
-    # Take what has come from the other side; false when that is nothing.
-    proc more() {
-        alloc c := self.c
-        alloc data := none
-        if c.tls != false {
-            data := tls.read_now(c.tls)
-        } elif length(tcp_poll([c.h], [], 0)[0]) > 0 {
-            try {
-                data := tcp_read(c.h, 65536)
-            } except e {
-                data := false        # the line was cut
-            }
-        }
-        if data == none {
-            return false
-        }
-        if data == false or length(data) == 0 {
-            if self.left < 0 and data != false and (c.tls == false or c.tls.goodbye) {
-                self.done := true    # nobody said how much it is
-            } else {
-                self.err := say.of("the connection was lost")
-            }
-            return false
-        }
-        c.buf := length(c.buf) == c.pos ? data : c.buf[c.pos:] + data
-        c.pos := 0
-        return true
-    }
-
-    proc close() { conn_close(self.c) }
-}
-
-# Open a connection to the site of p. Returns it, or {err: why}. `lists`
-# is asked for lists of revoked certificates that are not here yet (see
-# revoked.omg), or none. The server has `ms` milliseconds to take the
-# connection.
-proc open_once(p, lists, ms) {
-    alloc port := p.port ?? url.default_port(p.scheme)
-    alloc host := p.host
-    if u.starts_with(host, "[") {
-        return {err: say.of("this browser does not speak IPv6 yet")}
-    }
-    alloc h := false
-    alloc via := false
-    try {
-        if proxy != false {
-            h := tcp_connect(proxy[0], proxy[1], ms)
-            via := true
-        } else {
-            h := tcp_connect(host, port, ms)
-        }
-    } except e {
-        if not via and proxy != false {
-            return {err: say.of("could not reach the proxy")}
-        }
-        return {err: say.fill("could not connect to {1}", [host])}
-    }
-    alloc c := {h: h, tls: false, buf: to_bytes([]), pos: 0, proxied: false, err: "", deadline: 0, left: 0, slow: false}
-    if proxy != false {
-        if p.scheme == "http" {
-            c.proxied := true
-            return c
-        }
-        # ask the proxy for a plain pipe to the site
-        io.write(h, string_bytes(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n"))
-        alloc line := read_line(c)
-        if line == false or not u.contains(line, " 200") {
-            io.close(h)
-            if line == false {
-                return {err: say.of("the proxy did not answer")}
-            }
-            return {err: say.fill("the proxy refused: {1}", [line])}
-        }
-        loop true {
-            line := read_line(c)
-            if line == false or line == "" {
-                break
-            }
-        }
-        if c.pos < length(c.buf) {
-            # The server says nothing before we do. What is here already would
-            # be read later as its answer, and nobody has signed that.
-            io.close(h)
-            return {err: "the proxy put something in the place of the server's answer"}
-        }
-    }
-    if p.scheme == "https" {
-        alloc t := tls.connect(h, host)
-        if t == false {
-            io.close(h)
-            if io.is_stopped() {
-                return {err: "stopped"}
-            }
-            return {err: say.fill("the secure connection to {1} failed: {2}", [host, tls.error()]), hung_up: tls.was_hung_up()}
-        }
-        c.tls := t
-        alloc start := clock_ms()
-        alloc bad := revoked.look_up(t.ders, t.host, t.chain, t.proof, time_ms() // 1000, lists)
-        if io.is_stopped() {
-            # nothing goes to a server that was not looked up to the end
-            conn_close(c)
-            return {err: "stopped"}
-        }
-        if bad != "" {
-            conn_close(c)
-            return {err: say.fill("the secure connection to {1} failed: {2}", [host, bad])}
-        }
-        c.slow := clock_ms() - start > 1000
-    }
-    return c
-}
-
-# A list of revoked certificates from its address: bytes, false when
-# there is none to be had in `ms` milliseconds, or none when the user
-# stopped it. Nothing goes along that says who asks: no cookies, no page
-# it is for. It comes over plain HTTP because it is signed itself, and
-# because a list fetched over HTTPS would need a list first.
-proc fetch_list(address, ms, most) {
-    alloc deadline := clock_ms() + ms
-    alloc hops := 0
-    loop hops < 4 {
-        hops += 1
-        alloc p := url.parse(address)
-        if io.is_stopped() {
-            return none
-        }
-        if p == false or p.scheme != "http" {
-            return false
-        }
-        alloc left := deadline - clock_ms()
-        if left <= 0 {
-            return false
-        }
-        alloc c := open_once(p, none, left)
-        if c.err != "" {
-            return false
-        }
-        c.deadline := deadline
-        c.left := most
-        alloc r := false
-        if conn_write(c, string_bytes(f"GET {target_of(c, p)} HTTP/1.1\r\nHost: {host_of(p)}\r\nUser-Agent: {files.name}\r\nAccept: */*\r\nConnection: close\r\n\r\n")) {
-            r := read_answer(c, "GET", false)
-        }
-        conn_close(c)
-        if io.is_stopped() {
-            return none
-        }
-        if r == false {
-            return false
-        }
-        if r.status == 200 {
-            return r.body
-        }
-        if not (r.status in MOVED) or not has_key(r.headers, "location") {
-            return false
-        }
-        address := url.resolve(address, r.headers["location"])
-    }
-    return false
-}
-
-# A fresh connection for address parts p. A server that hangs up
-# before saying anything gets a second try: on a busy site one of
-# many machines may be down.
-#
-# So does one that had to wait for lists of revoked certificates: some
-# servers hang up when nothing is asked for a few seconds. The second time
-# only the lists that are here are looked at.
-proc open(p) {
-    alloc c := open_once(p, fetch_list, TIMEOUT)
-    if c.err != "" and has_key(c, "hung_up") and c.hung_up and io.is_stopped() == false {
-        c := open_once(p, fetch_list, TIMEOUT)
-    }
-    if c.err == "" and c.slow {
-        conn_close(c)
-        c := open_once(p, none, TIMEOUT)
-    }
-    return c
-}
-
-# What to ask for on connection c to get p.
+# What goes to the server, as h1.omg and h2.omg want it.
 # url.parse has written the parts so that they hold no space, no line
-# end and no control character.
-proc target_of(c, p) {
-    return (c.proxied ? url.origin(p) : "") + p.path + p.query
-}
-
-proc host_of(p) { return url.host_and_port(p) }
-
-# Send a request on c and read the answer (see read_answer). `more` has
-# headers, each [name, value], besides those that go with every request.
-# Brotli is asked for only where nobody on the way can look into it: some
+# end and no control character. Brotli is asked for only where nobody on the way can look into it: some
 # boxes there break it.
-proc exchange(c, p, method, body, more, save) {
+proc request_of(p, method, body, more) {
     alloc accept := "*/*"
     alloc language := wanted()
     alloc packed := files.as_sent ? "identity" : cookies.safe_way(p) ? "gzip, deflate, br" : "gzip, deflate"
-    alloc head := [f"{method} {target_of(c, p)} HTTP/1.1\r\nHost: {host_of(p)}\r\nUser-Agent: {files.name}\r\nAccept-Encoding: {packed}\r\nConnection: keep-alive\r\n"]
+    alloc headers := [["User-Agent", files.name], ["Accept-Encoding", packed]]
     for [name, value] in more {
         if u.lower(name) == "accept" {
             accept := value
         } elif u.lower(name) == "accept-language" {
             language := value
         } else {
-            append(head, f"{name}: {value}\r\n")
+            append(headers, [name, value])
         }
     }
-    append(head, f"Accept: {accept}\r\nAccept-Language: {language}\r\n")
-    if body != false {
-        append(head, f"Content-Length: {length(body)}\r\n")
+    append(headers, ["Accept", accept])
+    append(headers, ["Accept-Language", language])
+    return {
+        method: method, target: (asks_proxy(p) ? url.origin(p) : "") + p.path + p.query, host: url.host_and_port(p), headers: headers, body: body,
+        most: files.most, plain: not files.as_sent, hold: false
     }
-    append(head, "\r\n")
-    alloc out := string_bytes(list_join(head, ""))
-    if body != false {
-        alloc all := bytes_repeat(0, length(out) + length(body))
-        bytes_copy(out, 0, all, 0, length(out))
-        bytes_copy(body, 0, all, length(out), length(body))
-        out := all
-    }
-    if conn_write(c, out) == false {
-        return false
-    }
-    return read_answer(c, method, save)
 }
 
-# The same on a connection that is kept from before, or on a new one:
-# {status ...}, or {err: why}.
-proc talk(p, method, body, more, save) {
-    alloc key := url.origin(p)
-    alloc tries := 0
-    loop tries < 2 {
-        tries += 1
-        alloc c := false
-        if has_key(pool, key) and length(pool[key]) > 0 and tries == 1 {
-            c := list_pop(pool[key])
-        } else {
-            c := open(p)
-            if c.err != "" {
-                return {err: c.err}
-            }
-            tries := 2
-        }
-        files.over := false
-        alloc r := exchange(c, p, method, body, more, save)
-        if r == false {
-            conn_close(c)
-            if files.over {
-                return {err: say.fill("the answer is larger than {1} bytes", [files.most])}
-            }
-            if io.is_stopped() {
-                return {err: "stopped"}
-            }
+# Is it the proxy that is asked for p, instead of the server?
+proc asks_proxy(p) { return proxy != false and p.scheme == "http" }
+
+proc job_for(p, key, ms, quiet) {
+    return {
+        host: p.host, port: p.port ?? url.default_port(p.scheme), secure: p.scheme == "https", proxy: proxy == false ? none : proxy, asks_proxy: asks_proxy(p),
+        ms: ms, first: has_key(quick, p.host) ? quick[p.host] : "", quiet: quiet, language: say.now.code,
+        good: has_key(good, key) and good[key][1] + GOOD > clock_ms() ? good[key][0] : ""
+    }
+}
+
+proc put_in_queue(x) {
+    alloc i := length(queue)
+    loop i > 0 and queue[i - 1].rank > x.rank { i -= 1 }
+    if i == length(queue) { append(queue, x) } else { queue := [*queue[:i], x, *queue[i:]] }
+    return none
+}
+
+# Find connections for those that wait, and open new ones where there is room.
+proc find_ways() {
+    if length(queue) == 0 { return false }
+    alloc stuck := {}                # servers for which nothing more can be done now
+    alloc opening := {}              # how many connections to each are on the way
+    alloc left := []
+    alloc found := false
+    for l in lines {
+        if l.most == 0 { opening[l.key] := has_key(opening, l.key) ? opening[l.key] + 1 : 1 }
+    }
+    alloc asked := queue
+    queue := []
+    for x in asked {
+        if x.over { continue }
+        if has_key(stuck, x.key) {
+            append(left, x)
             continue
         }
-        if has_key(r, "rest") {
-            r.err := ""
-            return r
+        alloc own := [l for l in lines if l.key == x.key and not l.ends]
+        alloc free := [l for l in own if length(l.busy) < l.most and (not x.fresh or l.served == 0)]
+        if length(free) > 0 {
+            give(free[0], x)
+            found := true
+            continue
         }
-        if r.keep and length(c.buf) == c.pos {
-            if not has_key(pool, key) {
-                pool[key] := []
-            }
-            if length(pool[key]) < 6 {
-                append(pool[key], c)
-            } else {
-                conn_close(c)
-            }
+        append(left, x)
+        if has_key(opening, x.key) and opening[x.key] > 0 {
+            opening[x.key] -= 1      # that one is for it
+        } elif length(own) >= PER_SERVER or not has_room() {
+            stuck[x.key] := true
+            if x.fresh or length(own) < PER_SERVER { end_idle() }
         } else {
-            conn_close(c)
+            open(x)
+            found := true
         }
-        r.err := ""
-        return r
     }
-    return {err: say.of("the connection was lost")}
+    # (opening one can take a while, where that waits, and meanwhile others may have come)
+    for x in queue { append(left, x) }
+    queue := left
+    return found
 }
 
-# Headers of which the last one counts, when a server sends several. What
-# the others say is joined.
-alloc ONCE := ["content-encoding", "content-length", "content-type", "location", "transfer-encoding"]
+proc has_room() { return length(lines) < fewer.most and carriers.room() > SPARE_LINES }
 
-# Read what comes back for a request: {status, headers, cookies, body,
-# keep}, or false if the connection failed. When `save`, a proc(status,
-# headers), wants that, the body is left to be read, and is there as `rest`.
-proc read_answer(c, method, save) {
-    alloc status := 0
-    alloc reason := ""                   # what the server says to that
-    alloc headers := {}
-    alloc cookies := []
-    alloc version := ""
-    alloc lines := 0
-    loop true {
-        alloc line := read_line(c)
-        if line == false {
-            return false
+# Close the connection that nobody has used for the longest time, to have room for another.
+proc end_idle() {
+    alloc oldest := none
+    for l in lines {
+        if l.most > 0 and not l.ends and length(l.busy) == 0 and (oldest == none or l.since < oldest.since) { oldest := l }
+    }
+    if oldest != none { end_line(oldest) }
+    return oldest != none
+}
+
+proc end_line(l) {
+    if not l.ends { l.line.end(l.most == 0) }
+    l.ends := true
+    return none
+}
+
+proc open(x) {
+    numbers += 1
+    alloc l := {no: numbers, line: none, key: x.key, host: x.p.host, busy: {}, most: 0, served: 0, slow: false, since: clock_ms(), ends: false}
+    append(lines, l)
+    l.line := carriers.start(job_for(x.p, x.key, TIMEOUT, false), {get: get_list, shelf: none})
+    if l.line == none { drop(l) }
+    return none
+}
+
+proc drop(l) {
+    l.ends := true
+    lines := [each for each in lines if each.no != l.no]
+    return none
+}
+
+proc give(l, x) {
+    x.conn := l
+    x.heard := clock_ms()
+    l.busy[f"{x.no}"] := x
+    l.since := x.heard
+    l.line.send(["ask", x.no, x.request])
+    return none
+}
+
+proc let_go(x) {
+    if x.conn != none {
+        dict_delete(x.conn.busy, f"{x.no}")
+        x.conn.served += 1
+        x.conn.since := clock_ms()
+        x.conn := none
+    }
+    return none
+}
+
+# The server need not go on with x.
+proc give_up(x) {
+    alloc l := x.conn
+    l.line.send(["stop", x.no])
+    let_go(x)
+    l.ends := l.ends or l.most == 1  # (it would have to be read to the end)
+    return none
+}
+
+# Once more, on another connection: the server has closed the one that it had, before
+# it has heard anything of this.
+proc again(x) {
+    let_go(x)
+    x.tries += 1
+    x.fresh := true
+    put_in_queue(x)
+    return none
+}
+
+# What the connection l tells.
+proc hear(l, m) {
+    alloc now := clock_ms()
+    match m[0] {
+        case "open" {
+            l.most := 1
+            l.since := now
+            l.slow := m[1].slow
+            quick[l.host] := m[1].at
+            if m[1].good != "" { good[l.key] := [m[1].good, now] }
         }
-        alloc parts := u.words(line)
-        if length(parts) < 2 or u.starts_with(parts[0], "HTTP/") == false {
-            return false
+        case "shut" {
+            drop(l)
+            has_failed(l, m[1], m[2])
         }
-        version := parts[0]
-        status := u.to_int(parts[1], 0)
-        reason := list_join(parts[2:], " ")
-        headers := {}
-        loop true {
-            alloc hl := read_line(c)
-            lines += 1
-            if hl == false or lines > MOST_LINES {
-                return false
-            }
-            if hl == "" {
-                break
-            }
-            alloc colon := u.find(hl, ":")
-            if colon > 0 {
-                alloc name := u.lower(u.trim(hl[:colon]))
-                alloc value := u.trim(hl[colon + 1:])
-                if name == "set-cookie" {
-                    append(cookies, value)
-                } elif has_key(headers, name) and not (name in ONCE) {
-                    headers[name] += ", " + value
+        case "over" {
+            drop(l)
+            if l.most == 0 { has_failed(l, "lost", false) }
+            for no in l.busy { lost(l.busy[no], l, "lost", l.busy[no].headed) }
+        }
+        case "list" { lists.wants(l.line, m[1], m[2], m[3]) }
+        case "had" { lists.had(l.line, m[1]) }
+        case "kept" { lists.is_good(m[1]) }
+        else {
+            if has_key(l.busy, f"{m[1]}") {
+                alloc x := l.busy[f"{m[1]}"]
+                l.since := now
+                if m[0] == "broke" {
+                    lost(x, l, m[2], m[3])
                 } else {
-                    headers[name] := value
-                }
-            }
-        }
-        if status >= 200 or status == 101 {
-            break
-        }
-    }
-    alloc keep := version != "HTTP/1.0"
-    if has_key(headers, "connection") {
-        alloc cv := u.lower(headers["connection"])
-        if u.contains(cv, "close") {
-            keep := false
-        } elif u.contains(cv, "keep-alive") {
-            keep := true
-        }
-    }
-    alloc data := to_bytes([])
-    if save != false and save(status, headers) {
-        return {status: status, reason: reason, headers: headers, cookies: cookies, body: data, keep: false, rest: Rest(c, headers)}
-    }
-    if method == "HEAD" or status == 204 or status == 304 {
-        data := to_bytes([])
-    } elif has_key(headers, "transfer-encoding") and u.contains(u.lower(headers["transfer-encoding"]), "chunked") {
-        alloc all := {b: to_bytes([]), n: 0}
-        loop true {
-            alloc sl := read_line(c)
-            if sl == false {
-                return false
-            }
-            alloc semi := u.find(sl, ";")
-            if semi >= 0 {
-                sl := sl[:semi]
-            }
-            alloc size := 0
-            for hc in string_bytes(u.trim(sl)) {
-                alloc hv := hosts.hex_digit(hc)
-                if hv < 0 {
-                    return false
-                }
-                size := size * 16 + hv
-                if is_too_large(all.n + size) or (c.deadline != 0 and size > c.left + length(c.buf)) {
-                    return false
-                }
-            }
-            if size == 0 {
-                loop true {
-                    alloc tl := read_line(c)
-                    if tl == false or tl == "" {
-                        break
+                    x.hear(m)
+                    if m[0] == "end" {
+                        l.ends := l.ends or not m[2]
+                        let_go(x)
                     }
                 }
-                break
             }
-            alloc chunk := read_n(c, size)
-            if chunk == false {
-                return false
-            }
-            add_piece(all, chunk)
-            read_line(c)
         }
-        data := all.b[:all.n]
-    } elif has_key(headers, "content-length") {
-        alloc len := u.to_int(headers["content-length"], -1)
-        if len < 0 or is_too_large(len) or (c.deadline != 0 and len > c.left + length(c.buf)) {
-            return false
-        }
-        data := read_n(c, len)
-        if data == false {
-            return false
-        }
-    } else {
-        data := read_rest(c)
-        if files.as_sent and files.over {
-            return false
-        }
-        keep := false
     }
-    return {status: status, reason: reason, headers: headers, cookies: cookies, body: data, keep: keep}
+    return none
+}
+
+# Something went wrong with what x has asked for on l. `began` when the server had begun to answer.
+proc lost(x, l, why, began) {
+    if why == "lost" and not began and x.tries == 0 and (l.served > 0 or l.slow) {
+        # On a connection from before it may only have been too late: servers
+        # close those that nobody uses. And some do when nothing is asked for
+        # a few seconds, because we had to wait for lists of revoked certificates.
+        return again(x)
+    }
+    let_go(x)
+    l.ends := l.ends or l.most == 1
+    return x.fail(why)
+}
+
+# A connection could not be opened.
+proc has_failed(l, why, hung_up) {
+    alloc waits := [x for x in queue if x.key == l.key and not x.over]
+    if length(waits) == 0 { return none }
+    alloc others := [each for each in lines if not each.ends]
+    if u.contains(why, " 429") and length(others) > 0 {
+        # the proxy has enough of us: fewer at once, then
+        fewer.most := u.max(4, length(others))
+        return none
+    }
+    if hung_up and not waits[0].fresh {
+        # on a busy site one of many machines may be down
+        waits[0].fresh := true
+        return none
+    }
+    if length([each for each in others if each.key == l.key]) > 0 { return none }
+    for x in waits { x.fail(why) }
+    return none
+}
+
+# --- lists of revoked certificates ----------------------------------------------------------
+
+# A list of revoked certificates from its address. Nothing goes along that
+# says who asks: no cookies, no page it is for. It comes over plain HTTP
+# because it is signed itself, and because a list fetched over HTTPS would need a list first.
+# It has a connection of its own, for this alone.
+class Wish {
+    proc init(address, ms, most) {
+        self.address := address
+        self.end := clock_ms() + ms
+        self.most := most
+        self.hops := 0
+        self.over := false
+        self.found := false          # the bytes, when it is over
+        self.line := none
+        self.pieces := []
+        self.got := 0
+        self.status := 0
+        self.headers := {}
+        self.go()
+    }
+
+    proc go() {
+        self.hops += 1
+        alloc p := url.parse(self.address)
+        self.p := p
+        self.status := 0
+        if self.hops > 4 or p == false or p.scheme != "http" or self.end <= clock_ms() { return self.finish(false) }
+        self.line := carriers.start(job_for(p, "", self.end - clock_ms(), true), none)
+        if self.line == none { return self.finish(false) }
+        return none
+    }
+
+    proc finish(found) {
+        self.over := true
+        self.found := found
+        if self.line != none { self.line.end(self.status == 0) }
+        return none
+    }
+
+    proc step() {
+        if self.over { return none }
+        if clock_ms() > self.end { return self.finish(false) }
+        for m in self.line.take() {
+            if self.over { return none }
+            match m[0] {
+                case "open" {
+                    alloc r := {method: "GET", target: (asks_proxy(self.p) ? url.origin(self.p) : "") + self.p.path + self.p.query, host: url.host_and_port(self.p), most: self.most, plain: false, hold: false, body: false}
+                    r.headers := [["User-Agent", files.name], ["Accept", "*/*"]]
+                    self.line.send(["ask", 1, r])
+                }
+                case "head" {
+                    self.status := m[2]
+                    self.headers := m[4]
+                }
+                case "body" {
+                    append(self.pieces, m[2])
+                    self.got += length(m[2])
+                    self.line.send(["more", 1, length(m[2])])
+                }
+                case "end" {
+                    if self.status == 200 { return self.finish(self.got == 0 ? to_bytes([]) : carry.one(self.pieces, self.got)) }
+                    if not (self.status in MOVED) or not has_key(self.headers, "location") { return self.finish(false) }
+                    self.address := url.resolve(self.address, self.headers.location)
+                    self.line.end(false)
+                    self.pieces := []
+                    self.got := 0
+                    return self.go()
+                }
+                case "shut" { return self.finish(false) }
+                case "broke" { return self.finish(false) }
+                case "over" { return self.finish(false) }
+            }
+        }
+        return none
+    }
+}
+
+# For a connection in this program (see revoked.list_for): waits until it is there.
+proc get_list(address, ms, most) {
+    alloc wish := Wish(address, ms, most)
+    loop true {
+        wish.step()
+        if io.is_stopped() {
+            wish.finish(false)
+            return none
+        }
+        if wish.over { return wish.found }
+        alloc w := wish.line.waits_for()
+        tcp_poll(w[0], w[1], 30)
+        io.give_way()
+    }
+}
+
+# The lists for connections that have a process of their own, which forgets
+# everything when it ends. They look at them; here they are only bytes.
+class Lists {
+    proc init() {
+        self.shelf := {}             # address -> [bytes, when to fetch it again]
+        self.bytes := 0
+        self.new := {}               # address -> bytes that nobody has looked at yet
+        self.missing := {}           # address -> when to try again
+        self.coming := {}            # address -> [Wish, the lines that wait for it]
+    }
+
+    proc had(line, address) {
+        line.send(["list", address, *(has_key(self.shelf, address) ? self.shelf[address] : [false, 0])])
+        return none
+    }
+
+    proc wants(line, address, ms, most) {
+        if has_key(self.new, address) {
+            line.send(["list", address, self.new[address]])
+        } elif has_key(self.missing, address) and self.missing[address] > clock_ms() {
+            line.send(["list", address, false])
+        } elif has_key(self.coming, address) {
+            append(self.coming[address][1], line)
+        } else {
+            self.coming[address] := [Wish(address, u.min(ms, revoked.PATIENCE), u.min(most, revoked.MOST_BYTES)), [line]]
+        }
+        return none
+    }
+
+    proc is_good(address) {
+        if not has_key(self.new, address) { return none }
+        alloc b := self.new[address]
+        dict_delete(self.new, address)
+        dict_delete(self.missing, address)
+        if self.bytes + length(b) > revoked.MOST_KEPT {
+            self.shelf := {}
+            self.bytes := 0
+        }
+        self.bytes += length(b) - (has_key(self.shelf, address) ? length(self.shelf[address][0]) : 0)
+        self.shelf[address] := [b, time_ms() // 1000 + revoked.KEEP]
+        return none
+    }
+
+    proc step() {
+        for address in self.coming {
+            alloc [wish, lines] := self.coming[address]
+            wish.step()
+            if not wish.over { continue }
+            dict_delete(self.coming, address)
+            # (until somebody says that it is good)
+            self.missing[address] := clock_ms() + revoked.TRY_AGAIN * 1000
+            if wish.found != false {
+                if length(self.new) > 20 { self.new := {} }
+                self.new[address] := wish.found
+            }
+            for line in lines { line.send(["list", address, wish.found]) }
+        }
+        return none
+    }
+}
+alloc lists := Lists()
+
+# --- all of it --------------------------------------------------------------------------------
+
+alloc now_at := {work: false, looked: 0}
+
+# Go on with everything, without waiting.
+proc step() {
+    if now_at.work or length(lines) == 0 and length(queue) == 0 and length(transfers) == 0 { return false }
+    now_at.work := true
+    try { work() } finally { now_at.work := false }
+    return true
+}
+
+proc work() {
+    if not carriers.step() {
+        # all connections are gone, and from now on they are in this program
+        for l in lines { for m in l.line.take() { hear(l, m) } }
+        lines := []
+    }
+    loop true {
+        for l in lines { if l.line != none { for m in l.line.take() { hear(l, m) } } }
+        lists.step()
+        alloc moved := false
+        for t in transfers { moved := t.step() or moved }
+        transfers := [t for t in transfers if not t.done]
+        if not find_ways() and not moved { break }
+    }
+    alloc now := clock_ms()
+    if now - now_at.looked > 200 {
+        now_at.looked := now
+        for l in lines {
+            if l.most == 0 and not l.ends and now - l.since > OPENING {
+                end_line(l)
+                has_failed(l, say.fill("could not connect to {1}", [l.host]), false)
+            } elif l.most > 0 and length(l.busy) == 0 and now - l.since > IDLE {
+                end_line(l)
+            }
+            for no in l.busy {
+                alloc x := l.busy[no]
+                if now - x.heard > x.silence and not x.flows {
+                    give_up(x)
+                    x.fail("lost")
+                }
+            }
+        }
+    }
+    return none
+}
+
+# What else wakes up who waits here: a proc that gives the same as handles().
+alloc also := none
+
+proc set_also(p) {
+    also := p
+    return none
+}
+
+# What to wait for: [handles to read from, handles to write to].
+proc handles() {
+    alloc more := also == none ? [[], []] : also()
+    alloc reads := [*carriers.handles(), *more[0]]
+    alloc writes := [*more[1]]
+    for line in [*[l.line for l in lines], *[lists.coming[a][0].line for a in lists.coming]] {
+        if line == none { continue }
+        alloc w := line.waits_for()
+        for h in w[0] { append(reads, h) }
+        for h in w[1] { append(writes, h) }
+    }
+    return [reads, writes]
+}
+
+# Is anything on its way?
+proc is_busy() { return length(transfers) > 0 or length(queue) > 0 or length([1 for l in lines if l.most == 0 or length(l.busy) > 0]) > 0 }
+
+# Wait until something comes, `ms` at most.
+proc wait(ms) {
+    alloc w := handles()
+    tcp_poll(w[0], w[1], ms)
+    return none
 }
 
 proc failure(address, why) {
@@ -815,7 +809,9 @@ proc fetch_data(address, p) {
 #   ask_first        whether another origin has to agree before it is asked, however
 #                    simple the request is
 #   may              proc(to, first): whether the page's own rules allow this
-#                    address, on the way from `first` (false: it is that)
+#                    address, on the way from `first` (false: it is that). Whoever has to
+#                    ask somebody else for that gives {said: none}, and puts the answer there
+#                    later; and a list when several have a say
 #   upgrade          "all" when they want everything over HTTPS, "own" for
 #                    links, which are upgraded to the page's own server only
 #   integrity        checksums, of which the answer has to have one
@@ -824,6 +820,8 @@ proc fetch_data(address, p) {
 #   apart            the page that asks is shut in so that it is of no site
 #   among            the addresses of the pages that the one that asks is in, or
 #                    that a framed one will be in, false for one that is apart
+#   rank             how soon it gets a connection: see RANKS
+#   flows            the answer has no body, but `rest` to read it from while it comes
 #   save             proc(status, headers): whether this is to be saved. Then
 #                    the answer has no body, but `rest` to read it from
 proc ask(kind, page) {
@@ -836,12 +834,13 @@ proc ask(kind, page) {
         may: false, save: false, login: false, upgrade: "", integrity: "", sandbox: [],
         policy: site.USUAL, mode: kind == "data" ? "cors" : "no-cors",
         credentials: kind == "data" ? "same-origin" : "include", redirect: "follow", ask_first: false,
-        framed: false, apart: false, among: []
+        framed: false, apart: false, among: [], rank: none, flows: false
     }
 }
 
 # Asks the user for a name and a password: a proc(p, wrong, name) that gives
-# both or false. `wrong` when the server did not take what it was given.
+# both or false, or {said: none, drop: proc} and says it later. `wrong` when the server
+# did not take what it was given, and `drop` is called when nobody waits for it any more.
 alloc ask_user := false
 
 proc set_ask_user(ask) { ask_user := ask }
@@ -857,45 +856,6 @@ alloc NOT_WHOLE := "it is not what the page expects (integrity)"
 # headers}. So that not each request takes two.
 alloc said := {}
 
-# Ask the server of `p` whether the origin `who` may send it a request with
-# this method and the headers in `names`. "" when it may.
-proc preflight(p, who, method, names, with_cookies, policy, source, far) {
-    alloc key := f"{who} {url.without_frag(url.to_string(p))} {with_cookies}"
-    if has_key(said, key) {
-        if said[key].until > clock_ms() and site.unwanted(said[key].headers, method, names, with_cookies) == "" {
-            return ""
-        }
-        dict_delete(said, key)
-    }
-    alloc more := [["Accept", "*/*"], ["Origin", who], ["Access-Control-Request-Method", method], *site.introduction("data", "cors", far, p)]
-    if length(names) > 0 {
-        append(more, ["Access-Control-Request-Headers", list_join(names, ",")])
-    }
-    alloc from := source == false ? "" : site.referrer(source, p, policy)
-    if from != "" {
-        append(more, ["Referer", from])
-    }
-    alloc r := talk(p, "OPTIONS", false, more, false)
-    if r.err != "" {
-        return r.err
-    }
-    alloc why := site.closed_to(r.headers, who, with_cookies)
-    if why == "" and (r.status < 200 or r.status > 299) {
-        why := f"the server does not answer whether other sites may ask it ({r.status})"
-    }
-    if why == "" {
-        why := site.unwanted(r.headers, method, names, with_cookies)
-    }
-    if why == "" {
-        alloc age := has_key(r.headers, "access-control-max-age") ? u.to_int(r.headers["access-control-max-age"], 5) : 5
-        if length(said) > 1000 {
-            said := {}
-        }
-        said[key] := {until: clock_ms() + 1000 * u.max(0, u.min(age, 7200)), headers: r.headers}
-    }
-    return why
-}
-
 # Whether the address `p` was changed to ask over HTTPS for what the page
 # wants over HTTP: because the page or the server said so, or to have more of
 # the pictures of a page that came over HTTPS.
@@ -910,10 +870,6 @@ proc secured(w, p) {
     return true
 }
 
-# Fetch an address; `w` is what ask() made. Besides what is said at the
-# top, the answer has `type`: "basic", "cors" when another origin allowed a
-# script to read it, and "opaque" when a script may not know anything about
-# it.
 # Does what is at `p` have the origin of the page that asks?
 proc is_own(w, p) { return not w.apart and site.same_origin(w.page, p) }
 
@@ -922,275 +878,493 @@ proc is_near(w, p) {
     return w.page == false or not w.apart and site.same_site(w.page, p) and length([1 for around in w.among if not site.same_site(around, p)]) == 0
 }
 
-proc fetch(address, w) {
-    if not (w.mode in ["cors", "no-cors", "same-origin"] and w.credentials in ["omit", "same-origin", "include"] and w.redirect in ["follow", "error", "manual"]) {
-        return failure(address, "nobody asks like that")
-    }
-    alloc method := w.method
-    alloc body := w.body
-    alloc headers := w.headers
-    alloc page := w.page
-    alloc policy := w.policy
-    alloc source := w.source             # what the servers may still hear of where this comes from
-    alloc cross := false                 # has it left the origin of the page?
-    alloc who := w.apart ? "null" : site.origin(page)
-    alloc kind := w.framed ? "frame" : w.kind
-    if w.kind == "data" and w.mode == "no-cors" {
-        # only what a form or a link could do as well
-        headers := [h for h in headers if site.is_harmless(u.lower(h[0]), h[1]) and u.lower(h[0]) != "range"]
-        if not site.is_simple(method) {
-            return failure(address, f"{method} needs the server's word that other sites may use it")
+# Which of several requests gets a connection first: what the page needs before it can be
+# shown, then its scripts, then what can come later.
+alloc RANKS := {page: 0, frame: 1, style: 1, script: 2, font: 2, data: 3, picture: 4}
+
+# An address that is being fetched. step() goes as far as it can without waiting, and
+# when it is `done`, `answer` is what fetch() gives.
+class Transfer {
+    proc init(address, w) {
+        self.address := address
+        self.w := w
+        self.done := false
+        self.answer := none
+        self.at := "address"         # what comes next, see step()
+        self.x := none               # the Exchange that is under way
+        self.words := []             # what somebody else has to say first, see `may` in ask()
+        self.method := w.method
+        self.body := w.body
+        self.headers := w.headers
+        self.policy := w.policy
+        self.source := w.source      # what the servers may still hear of where this comes from
+        self.cross := false          # has it left the origin of the page?
+        self.who := w.apart ? "null" : site.origin(w.page)
+        self.kind := w.framed ? "frame" : w.kind
+        self.far := 0                # see site.introduction
+        self.in_the_open := false    # could anybody on the way have changed where it leads?
+        self.hops := 0
+        self.first := false
+        self.p := false
+        self.given := false          # a name and a password for this server
+        self.asking := false         # does the server have a say?
+        self.with_cookies := false
+        self.near := false
+        self.how := ""
+        self.by_name := false
+        self.more := []
+        self.login := false
+        self.turns := 0              # without asking the user
+        self.wrong := false          # what the user has given did not do
+        self.from := ""
+        self.rank := w.rank ?? RANKS[self.kind]
+        if not (w.mode in ["cors", "no-cors", "same-origin"] and w.credentials in ["omit", "same-origin", "include"] and w.redirect in ["follow", "error", "manual"]) {
+            self.fail("nobody asks like that")
+        } elif w.kind == "data" and w.mode == "no-cors" {
+            # only what a form or a link could do as well
+            self.headers := [h for h in w.headers if site.is_harmless(u.lower(h[0]), h[1]) and u.lower(h[0]) != "range"]
+            if not site.is_simple(self.method) { self.fail(f"{self.method} needs the server's word that other sites may use it") }
         }
     }
-    alloc far := 0                       # see site.introduction
-    alloc open := false                  # could anybody on the way have changed where it leads?
-    alloc hops := 0
-    alloc first := false
-    loop hops < 21 {
-        hops += 1
-        alloc p := url.parse(address)
-        if p == false {
-            return failure(address, say.of("this is not an address the browser understands"))
-        }
-        alloc given := logins.in_address(p)
-        if given != false {
-            if not (kind in ["page", "data"]) or hops > 1 and w.mode == "cors" and (cross or not is_own(w, p)) {
-                return failure(address, "there is a name or a password in this address")
+
+    proc finish(r) {
+        self.done := true
+        self.answer := r
+        self.forget_words()
+        if self.x != none and not has_key(r, "rest") { self.x.stop() }
+        return true
+    }
+
+    proc fail(why) { return self.finish(failure(self.address, why)) }
+
+    # Nobody waits for what others are to say any more.
+    proc forget_words() {
+        for word in self.words {
+            if type_of(word) == 6 and word.said == none and has_key(word, "drop") {
+                alloc drop := word.drop
+                word.said := false
+                drop()
             }
-            address := url.without_user(address)
-            p := url.parse(address)
         }
-        if given == false and hops == 1 {
-            given := w.login
+        self.words := []
+        return none
+    }
+
+    proc stop() {
+        if not self.done { self.fail("stopped") }
+        return none
+    }
+
+    # True when something has happened.
+    proc step() {
+        alloc moved := false
+        loop not self.done and self.next() { moved := true }
+        return moved or self.done
+    }
+
+    proc next() {
+        match self.at {
+            case "address" { return self.look_at_address() }
+            case "may" {
+                for word in self.words {
+                    if word == false or type_of(word) == 6 and word.said == false { return self.fail(NOT_ALLOWED) }
+                }
+                for word in self.words { if type_of(word) == 6 and word.said == none { return false } }
+                return self.may_go()
+            }
+            case "asked first" {
+                if not self.x.over { return false }
+                alloc why := self.heard_first()
+                return why == "" ? self.write() : self.fail(why)
+            }
+            case "asked" {
+                if self.x.err != "" { return self.fail(self.x.err) }
+                return self.x.headed ? self.look_at_answer() : false
+            }
+            case "login" {
+                alloc word := self.words[0]
+                if type_of(word) != 6 { return self.has_login(word) }
+                if word.said != none { return self.has_login(word.said) }
+                alloc known := logins.for_realm(self.p, self.asks)
+                if self.wrong or known == false { return false }
+                # somebody else was asked for the same meanwhile
+                self.forget_words()
+                self.login := logins.goes_for(logins.renew(known, self.asks), self.p)
+                self.x.skip()
+                return self.send()
+            }
+            case "body" {
+                if self.x.err != "" { return self.fail(self.x.err) }
+                return self.x.over ? self.has_all() : false
+            }
         }
-        if secured(w, p) {
-            address := url.to_string(p)
+        return false
+    }
+
+    proc look_at_address() {
+        alloc w := self.w
+        self.hops += 1
+        if self.hops > 21 { return self.fail(say.of("the site keeps sending the browser somewhere else")) }
+        alloc p := url.parse(self.address)
+        if p == false { return self.fail(say.of("this is not an address the browser understands")) }
+        self.given := logins.in_address(p)
+        if self.given != false {
+            if not (self.kind in ["page", "data"]) or self.hops > 1 and w.mode == "cors" and (self.cross or not is_own(w, p)) {
+                return self.fail("there is a name or a password in this address")
+            }
+            self.address := url.without_user(self.address)
+            p := url.parse(self.address)
         }
-        alloc why := site.refusal(kind, page, p, hops > 1)
+        if self.given == false and self.hops == 1 { self.given := w.login }
+        if secured(w, p) { self.address := url.to_string(p) }
+        self.p := p
+        alloc why := site.refusal(self.kind, w.page, p, self.hops > 1)
         for around in w.among {
-            if why == "" and around != false { why := site.refusal(kind, around, p, hops > 1) }
+            if why == "" and around != false { why := site.refusal(self.kind, around, p, self.hops > 1) }
         }
-        if why == "" and w.may != false {
+        if why != "" { return self.fail(why) }
+        self.words := []
+        if w.may != false {
             alloc may := w.may
-            why := may(p, first) ? "" : NOT_ALLOWED
+            alloc said := may(p, self.first)
+            self.words := type_of(said) == 5 ? said : [said]
         }
-        if why != "" {
-            return failure(address, why)
-        }
-        if hops == 1 {
-            first := p
-        }
-        if p.scheme == "file" {
-            return fetch_file(address, p)
-        }
+        self.at := "may"
+        return true
+    }
+
+    # The page's rules allow it.
+    proc may_go() {
+        alloc w := self.w
+        alloc p := self.p
+        if self.hops == 1 { self.first := p }
+        if p.scheme == "file" { return self.finish(fetch_file(self.address, p)) }
         if p.scheme == "data" {
-            alloc said := fetch_data(address, p)
-            return said.status == 0 or csp.is_whole(said.body, w.integrity) ? said : failure(address, NOT_WHOLE)
+            alloc said := fetch_data(self.address, p)
+            return said.status == 0 or csp.is_whole(said.body, w.integrity) ? self.finish(said) : self.fail(NOT_WHOLE)
         }
-        cross := cross or not is_own(w, p)
-        open := open or not cookies.safe_way(p)
-        far := u.max(far, w.apart ? 3 : site.distance(page, p))
-        if cross and w.kind == "data" and (w.mode == "same-origin" or (w.mode == "no-cors" and w.redirect != "follow")) {
-            return failure(address, "it is on another site")
+        self.cross := self.cross or not is_own(w, p)
+        self.in_the_open := self.in_the_open or not cookies.safe_way(p)
+        self.far := u.max(self.far, w.apart ? 3 : site.distance(w.page, p))
+        if self.cross and w.kind == "data" and (w.mode == "same-origin" or (w.mode == "no-cors" and w.redirect != "follow")) {
+            return self.fail("it is on another site")
         }
-        alloc asking := cross and w.mode == "cors"   # does the server have a say?
-        alloc with_cookies := w.credentials == "include" or (w.credentials == "same-origin" and not cross)
-        if asking {
-            alloc names := site.to_ask(headers)
-            if length(names) > 0 or not site.is_simple(method) or w.ask_first {
-                why := preflight(p, who, method, names, with_cookies, policy, source, far)
-                if why != "" {
-                    return failure(address, why)
+        self.asking := self.cross and w.mode == "cors"
+        self.with_cookies := w.credentials == "include" or (w.credentials == "same-origin" and not self.cross)
+        if self.asking {
+            alloc names := site.to_ask(self.headers)
+            if length(names) > 0 or not site.is_simple(self.method) or w.ask_first {
+                if not self.is_agreed(names) {
+                    self.ask_first(names)
+                    return true
                 }
             }
         }
-        alloc more := [["Accept", site.wishes(kind)], *headers, *site.introduction(kind, w.mode, far, p)]
-        if asking or w.kind == "font" and page != false {
-            append(more, ["Origin", who])         # (for a font always, as others do)
-        } elif page != false and method != "GET" and method != "HEAD" {
-            append(more, ["Origin", who == "null" or w.mode == "cors" ? who : site.origin_for(page, p, policy)])
+        return self.write()
+    }
+
+    # --- whether another origin may send such a request
+
+    proc agreement() { return f"{self.who} {url.without_frag(url.to_string(self.p))} {self.with_cookies}" }
+
+    proc is_agreed(names) {
+        alloc key := self.agreement()
+        if not has_key(said, key) { return false }
+        if said[key].until > clock_ms() and site.unwanted(said[key].headers, self.method, names, self.with_cookies) == "" { return true }
+        dict_delete(said, key)
+        return false
+    }
+
+    # Ask the server whether the origin `who` may send it a request with
+    # this method and the headers in `names`.
+    proc ask_first(names) {
+        alloc p := self.p
+        alloc more := [["Accept", "*/*"], ["Origin", self.who], ["Access-Control-Request-Method", self.method], *site.introduction("data", "cors", self.far, p)]
+        if length(names) > 0 { append(more, ["Access-Control-Request-Headers", list_join(names, ",")]) }
+        alloc from := self.source == false ? "" : site.referrer(self.source, p, self.policy)
+        if from != "" { append(more, ["Referer", from]) }
+        self.x := Exchange(p, "OPTIONS", false, more, self.rank, TIMEOUT)
+        self.at := "asked first"
+        return none
+    }
+
+    # What it says to that: "" when it may.
+    proc heard_first() {
+        alloc r := self.x
+        if r.err != "" { return r.err }
+        alloc names := site.to_ask(self.headers)
+        alloc why := site.closed_to(r.headers, self.who, self.with_cookies)
+        if why == "" and (r.status < 200 or r.status > 299) { why := f"the server does not answer whether other sites may ask it ({r.status})" }
+        if why == "" { why := site.unwanted(r.headers, self.method, names, self.with_cookies) }
+        if why == "" {
+            alloc age := has_key(r.headers, "access-control-max-age") ? u.to_int(r.headers["access-control-max-age"], 5) : 5
+            if length(said) > 1000 { said := {} }
+            said[self.agreement()] := {until: clock_ms() + 1000 * u.max(0, u.min(age, 7200)), headers: r.headers}
         }
-        alloc from := source == false ? "" : site.referrer(source, p, policy)
-        source := from == "" ? false : url.parse(from)
-        if from != "" {
-            append(more, ["Referer", from])
+        return why
+    }
+
+    # --- the request itself
+
+    proc write() {
+        alloc w := self.w
+        alloc p := self.p
+        alloc method := self.method
+        alloc more := [["Accept", site.wishes(self.kind)], *self.headers, *site.introduction(self.kind, w.mode, self.far, p)]
+        if self.asking or w.kind == "font" and w.page != false {
+            append(more, ["Origin", self.who])    # (for a font always, as others do)
+        } elif w.page != false and method != "GET" and method != "HEAD" {
+            append(more, ["Origin", self.who == "null" or w.mode == "cors" ? self.who : site.origin_for(w.page, p, self.policy)])
         }
+        alloc from := self.source == false ? "" : site.referrer(self.source, p, self.policy)
+        self.source := from == "" ? false : url.parse(from)
+        self.from := from
+        if from != "" { append(more, ["Referer", from]) }
+        self.more := more
         # Cookies and passwords go along when the user is on the same site,
         # or goes to this one.
-        alloc near := is_near(w, p)
-        alloc how := near ? "near" : (kind != "page" ? "far" : (method == "GET" or method == "HEAD" ? "visit" : "post"))
-        alloc by_name := with_cookies and (how == "near" or how == "visit") and length([h for h in headers if u.lower(h[0]) == "authorization"]) == 0
-        if cross and w.kind == "data" {
-            given := false               # a script cannot log the user in elsewhere
+        self.near := is_near(w, p)
+        self.how := self.near ? "near" : (self.kind != "page" ? "far" : (method == "GET" or method == "HEAD" ? "visit" : "post"))
+        self.by_name := self.with_cookies and (self.how == "near" or self.how == "visit") and length([h for h in self.headers if u.lower(h[0]) == "authorization"]) == 0
+        if self.cross and w.kind == "data" {
+            self.given := false      # a script cannot log the user in elsewhere
         }
         # The address has a login of its own: that is for when the server asks.
-        alloc login := by_name and given == false ? logins.for_address(p) : false
-        alloc r := none
-        alloc turns := 0                 # without asking the user
-        alloc wrong := false             # what the user has given did not do
-        loop true {
-            alloc all := [*more]
-            if with_cookies {
-                alloc cookie := cookies.header(p, how, false)
-                if cookie != "" {
-                    append(all, ["Cookie", cookie])
-                }
-            }
-            if login != false {
-                append(all, ["Authorization", logins.header(login, p, method)])
-            }
-            for [name, value] in all {
-                if not site.is_token(name) or not site.is_value(value) {
-                    return failure(address, f"the header {name} is not one")
-                }
-            }
-            r := talk(p, method, body, all, w.save)
-            if r.err != "" {
-                return failure(address, r.err)
-            }
-            if p.scheme == "https" and has_key(r.headers, "strict-transport-security") and (near or kind == "page") {
-                https.hear(p, r.headers["strict-transport-security"])
-            }
-            if with_cookies {
-                for line in r.cookies {
-                    cookies.set(p, line, false, near or kind == "page")
-                }
-            }
-            if r.status != 401 or not by_name or not has_key(r.headers, "www-authenticate") {
-                break
-            }
+        self.login := self.by_name and self.given == false ? logins.for_address(p) : false
+        self.turns := 0
+        self.wrong := false
+        return self.send()
+    }
+
+    # Send it, with the cookies that there are at this moment.
+    proc send() {
+        alloc p := self.p
+        alloc all := [*self.more]
+        if self.with_cookies {
+            alloc cookie := cookies.header(p, self.how, false)
+            if cookie != "" { append(all, ["Cookie", cookie]) }
+        }
+        if self.login != false { append(all, ["Authorization", logins.header(self.login, p, self.method)]) }
+        for [name, value] in all {
+            if not site.is_token(name) or not site.is_value(value) { return self.fail(f"the header {name} is not one") }
+        }
+        self.x := Exchange(p, self.method, self.body, all, self.rank, self.w.kind == "data" ? PATIENT : TIMEOUT)
+        self.x.request.hold := self.w.save != false
+        self.at := "asked"
+        return true
+    }
+
+    proc look_at_answer() {
+        alloc r := self.x
+        alloc w := self.w
+        alloc p := self.p
+        alloc by_user := self.near or self.kind == "page"
+        if p.scheme == "https" and has_key(r.headers, "strict-transport-security") and by_user {
+            https.hear(p, r.headers["strict-transport-security"])
+        }
+        if self.with_cookies {
+            for line in r.cookies { cookies.set(p, line, false, by_user) }
+        }
+        if r.status == 401 and self.by_name and has_key(r.headers, "www-authenticate") {
             alloc asks := logins.best(r.headers["www-authenticate"])
-            if asks == false {
-                break
+            if asks != false { return self.look_for_login(asks) }
+        }
+        return self.is_let_in()
+    }
+
+    # The server wants a login.
+    proc look_for_login(asks) {
+        self.turns += 1
+        alloc p := self.p
+        if self.login != false and logins.is_of(self.login, asks) {
+            if asks.way == "digest" and asks.stale and self.turns < MOST_TURNS {
+                logins.renew(self.login, asks)
+                self.x.skip()
+                return self.send()
             }
-            turns += 1
-            if login != false and logins.is_of(login, asks) {
-                if asks.way == "digest" and asks.stale and turns < MOST_TURNS {
-                    logins.renew(login, asks)
-                    continue
-                }
-                logins.drop(login)
-                wrong := true
+            logins.drop(self.login)
+            self.wrong := true
+        }
+        alloc known := logins.for_realm(p, asks)
+        self.asks := asks
+        if self.given != false {
+            alloc given := self.given
+            self.given := false
+            return self.has_login(given)
+        }
+        if known != false and self.turns < MOST_TURNS {
+            self.login := logins.goes_for(logins.renew(known, asks), p)
+            self.x.skip()
+            return self.send()
+        }
+        alloc said := self.w.kind == "page" and ask_user != false ? ask_user(p, self.wrong, self.wrong ? self.login.name : "") : false
+        self.words := [said]
+        self.at := "login"
+        return true
+    }
+
+    proc has_login(said) {
+        if said == false { return self.is_let_in() }
+        self.login := logins.keep(self.p, self.asks, said[0], said[1])
+        self.x.skip()
+        return self.send()
+    }
+
+    # The answer is one that counts.
+    proc is_let_in() {
+        alloc r := self.x
+        alloc w := self.w
+        if self.asking {
+            alloc why := site.closed_to(r.headers, self.who, self.with_cookies)
+            if why != "" { return self.fail(why) }
+        }
+        if r.status in MOVED and has_key(r.headers, "location") and w.redirect != "manual" { return self.go_elsewhere(r) }
+        if r.status in MOVED and w.kind == "data" and w.redirect == "manual" {
+            return self.finish({status: 0, error: "", headers: {}, body: to_bytes([]), url: self.address, type: "opaqueredirect"})
+        }
+        if w.kind == "data" and self.cross and not self.asking {
+            return self.finish({status: 0, error: "", headers: {}, body: to_bytes([]), url: "", type: "opaque"})
+        }
+        if w.save != false {
+            alloc save := w.save
+            if save(r.status, r.headers) {
+                r.go_on(false)
+                return self.finish({status: r.status, error: "", headers: r.headers, body: to_bytes([]), rest: Rest(r), open: self.in_the_open, url: self.address, type: "basic", referrer: self.from})
             }
-            alloc known := logins.for_realm(p, asks)
-            if given != false {
-                login := logins.keep(p, asks, given[0], given[1])
-                given := false
-            } elif known != false and turns < MOST_TURNS {
-                login := logins.goes_for(logins.renew(known, asks), p)
-            } else {
-                alloc said := w.kind == "page" and ask_user != false ? ask_user(p, wrong, wrong ? login.name : "") : false
-                if io.is_stopped() {
-                    return failure(address, "stopped")
-                }
-                if said == false {
-                    break
-                }
-                login := logins.keep(p, asks, said[0], said[1])
+            r.go_on(true)
+        }
+        alloc why := site.misfit(w.kind, r.headers)
+        if why != "" { return self.fail(why) }
+        if w.flows and w.integrity == "" {
+            alloc rest := Rest(r)
+            return self.finish({**self.what_came(to_bytes([])), rest: rest})
+        }
+        self.at := "body"
+        return true
+    }
+
+    proc go_elsewhere(r) {
+        alloc w := self.w
+        alloc p := self.p
+        if w.redirect == "error" { return self.fail("it is somewhere else now") }
+        alloc next := url.resolve(self.address, r.headers["location"])
+        alloc to := url.parse(next)
+        if next == "" or to == false { return self.fail(say.of("the site sent the browser to an address that makes no sense")) }
+        if secured(w, to) { next := url.to_string(to) }
+        # a "#part" survives a redirect that names none
+        if p.frag != "" and not u.contains(next, "#") { next += p.frag }
+        if not site.same_origin(p, to) {
+            # what is meant for one server is not for the next
+            self.headers := [h for h in self.headers if u.lower(h[0]) != "authorization"]
+            if not is_own(w, p) {
+                # and nobody can speak for the page any more
+                self.who := "null"
             }
         }
-        if asking {
-            why := site.closed_to(r.headers, who, with_cookies)
-            if why != "" {
-                return failure(address, why)
-            }
+        self.address := next
+        if has_key(r.headers, "referrer-policy") { self.policy := site.policy(r.headers["referrer-policy"], self.policy) }
+        if (r.status == 303 and self.method != "GET" and self.method != "HEAD") or ((r.status == 301 or r.status == 302) and self.method == "POST") {
+            self.method := "GET"
+            self.body := false
+            self.headers := [h for h in self.headers if not (u.lower(h[0]) in ["content-type", "content-encoding", "content-language", "content-location"])]
         }
-        alloc status := r.status
-        if status in MOVED and has_key(r.headers, "location") and w.redirect != "manual" {
-            if w.redirect == "error" {
-                return failure(address, "it is somewhere else now")
-            }
-            alloc next := url.resolve(address, r.headers["location"])
-            alloc to := url.parse(next)
-            if next == "" or to == false {
-                return failure(address, say.of("the site sent the browser to an address that makes no sense"))
-            }
-            if secured(w, to) {
-                next := url.to_string(to)
-            }
-            # a "#part" survives a redirect that names none
-            if p.frag != "" and not u.contains(next, "#") {
-                next += p.frag
-            }
-            if not site.same_origin(p, to) {
-                # what is meant for one server is not for the next
-                headers := [h for h in headers if u.lower(h[0]) != "authorization"]
-                if not is_own(w, p) {
-                    # and nobody can speak for the page any more
-                    who := "null"
-                }
-            }
-            address := next
-            if has_key(r.headers, "referrer-policy") {
-                policy := site.policy(r.headers["referrer-policy"], policy)
-            }
-            if (status == 303 and method != "GET" and method != "HEAD") or ((status == 301 or status == 302) and method == "POST") {
-                method := "GET"
-                body := false
-                headers := [h for h in headers if not (u.lower(h[0]) in ["content-type", "content-encoding", "content-language", "content-location"])]
-            }
-            continue
-        }
-        if status in MOVED and w.kind == "data" and w.redirect == "manual" {
-            return {status: 0, error: "", headers: {}, body: to_bytes([]), url: address, type: "opaqueredirect"}
-        }
-        if w.kind == "data" and cross and not asking {
-            return {status: 0, error: "", headers: {}, body: to_bytes([]), url: "", type: "opaque"}
-        }
-        if has_key(r, "rest") {
-            return {status: status, error: "", headers: r.headers, body: r.body, rest: r.rest, open: open, url: address, type: "basic", referrer: from}
-        }
-        why := site.misfit(w.kind, r.headers)
-        if why != "" {
-            return failure(address, why)
-        }
-        alloc data := unpacked(r)
-        if type_of(data) != 5 {
-            return failure(address, data)
-        }
-        if w.integrity != "" and (cross and not asking or not csp.is_whole(data, w.integrity)) {
-            return failure(address, NOT_WHOLE)
-        }
+        r.skip()
+        self.at := "address"
+        return true
+    }
+
+    proc has_all() {
+        alloc w := self.w
+        alloc data := self.x.body()
+        if w.integrity != "" and (self.cross and not self.asking or not csp.is_whole(data, w.integrity)) { return self.fail(NOT_WHOLE) }
+        return self.finish(self.what_came(data))
+    }
+
+    proc what_came(data) {
+        alloc r := self.x
         return {
-            status: status, reason: r.reason, moved: hops > 1, error: "", headers: asking ? site.visible(r.headers, with_cookies) : r.headers, body: data, open: open, url: address,
-            type: asking ? "cors" : "basic", referrer: from,
+            status: r.status, reason: r.reason, moved: self.hops > 1, error: "", headers: self.asking ? site.visible(r.headers, self.with_cookies) : r.headers, body: data,
+            open: self.in_the_open, url: self.address, type: self.asking ? "cors" : "basic", referrer: self.from,
             # it came from another site, on some part of the way, which has not said that this page may read it
-            foreign: cross and not asking
+            foreign: self.cross and not self.asking
         }
     }
-    return failure(address, say.of("the site keeps sending the browser somewhere else"))
 }
 
-# The most that a Brotli file may hold.
-alloc LARGEST := 1 << 30
+# What follows the headers of an answer, taken piece by piece while other things go on: a
+# file to be saved, or what a script reads while it comes.
+class Rest {
+    proc init(x) {
+        self.x := x
+        x.flows := true
+        alloc h := x.headers
+        alloc whole := not h1.is_chunked(h) and has_key(h, "content-length")
+        self.size := whole ? u.to_int(h["content-length"], -1) : -1
+        self.done := false
+        self.err := ""
+    }
+
+    # What has come, without waiting: bytes, or none when there is nothing now.
+    # Then `done` says whether that was all, and `err` what went wrong.
+    proc take() {
+        alloc x := self.x
+        if length(x.pieces) == 0 { step() }
+        if length(x.pieces) > 0 {
+            alloc b := list_pop(x.pieces, 0)
+            x.has_taken(length(b))
+            return b
+        }
+        self.done := x.over and x.err == ""
+        self.err := x.err
+        return none
+    }
+
+    proc close() { return self.x.stop() }
+}
+
+# Fetch an address; `w` is what ask() made. Besides what is said at the
+# top, the answer has `type`: "basic", "cors" when another origin allowed a
+# script to read it, and "opaque" when a script may not know anything about
+# it. begin() gives a Transfer, for which step() has to be called from time to time;
+# fetch() waits until it is done.
+proc begin(address, w) {
+    alloc t := Transfer(address, w)
+    if not t.done {
+        t.step()
+        if not t.done { append(transfers, t) }
+    }
+    return t
+}
+
+proc fetch(address, w) {
+    alloc t := begin(address, w)
+    step()
+    loop not t.done {
+        wait(30)
+        step()
+        if t.done { break }
+        io.give_way()
+        if io.is_stopped() { t.stop() }
+    }
+    return t.answer
+}
 
 # The body of an answer as it was before the server packed it, or why that
 # is not to be had.
 proc unpacked(r) {
     alloc enc := has_key(r.headers, "content-encoding") ? u.lower(u.trim(r.headers["content-encoding"])) : ""
-    if length(r.body) == 0 or enc == "" or enc == "identity" or files.as_sent {
-        return r.body
-    }
-    alloc plain := false
-    if enc == "gzip" or enc == "x-gzip" {
-        plain := zip.gunzip(r.body)
-    } elif enc == "deflate" {
-        plain := zip.deflated(r.body)
-    } elif enc == "br" {
-        plain := brotli.unpack(r.body, LARGEST)
-    } else {
-        return say.fill("the site packed the page in a way the browser does not know ({1})", [enc])
-    }
-    return plain == false ? say.of("the page arrived damaged") : plain
+    return enc == "" or enc == "identity" or files.as_sent ? r.body : carry.unpack(enc, r.body)
 }
 
-# Close every connection kept for later.
+# End everything that is on its way, and close every connection.
 proc close_all() {
-    for key in pool {
-        for c in pool[key] {
-            conn_close(c)
-        }
-    }
-    pool := {}
+    for t in transfers[:] { t.stop() }
+    for l in lines { l.line.end(l.most == 0) }
+    alloc end := clock_ms() + 200
+    if carriers.is_apart() { loop length(lines) > 0 and clock_ms() < end { wait(20)
+        step() } }
+    queue := []
+    lines := []
+    carriers.finish()
     return true
 }

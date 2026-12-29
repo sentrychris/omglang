@@ -87,6 +87,7 @@ import "logins.omg" as logins
 import "hosts.omg" as hosts
 import "url.omg" as url
 import "io.omg" as io
+import "carriers.omg" as carriers
 import "net.omg" as net
 import "site.omg" as site
 import "csp.omg" as csp
@@ -744,13 +745,14 @@ alloc page := none                   # the page on show, see pages.omg. What is 
 # their page: [frame, turn, address, w, document]. That has said already what comes there, or is none.
 alloc wanted := []
 
-alloc working := false               # net.fetch is at work: whoever wants something else has to stop it first
+# What of that is on its way, see run().
+alloc errands := []
 
-alloc works_for := none              # and which page or frame that is for, none for the window
+alloc working := false               # the window waits in net.fetch: whoever wants something else has to stop it first
 
 alloc loading := false               # ... for another page
 
-alloc may := {}                      # page and number of a question about its rules -> what it said
+alloc may := {}                      # page and number of a question about its rules -> {said: none, or what it said, page, since}
 
 alloc questions := 0
 
@@ -797,7 +799,14 @@ proc heard(p, m) {
         case "frame" { take_frame(p, m[1], m[2], m[3], m[4]) }
         case "rows" { take_rows(p, m[1], m[2], m[3], m[4]) }
         case "ask" { answer_page(p, m) }
-        case "may" { may[f"{p.no} {m[1]}"] := m[2] }
+        case "may" {
+            alloc id := f"{p.no} {m[1]}"
+            if has_key(may, id) {
+                may[id].said := m[2]
+                dict_delete(may, id)
+            }
+        }
+        case "enough" { stop_errand(p, m[1]) }
         case "title" {
             if is_top(p) {
                 is_called(m[1][:1000])
@@ -1021,47 +1030,132 @@ proc answer_page(p, m) {
     return true
 }
 
-# The next thing from the network, for a page.
+# Begin what pages want from the network, and hand on what has come.
 proc serve() {
-    alloc [p, number, address, about] := wanted[0][:4]
-    alloc one := list_pop(wanted, 0)
-    if length(one) == 5 { return serve_frame(one[0], one[1], one[2], one[3], one[4]) }
-    if not is_on(p) { return false }
-    alloc w := guard.request(p, about, proc(hop) { return ask_rules(p, number, hop) })
-    alloc r := none
-    if w == none or w.kind == "page" {
-        r := net.failure(address, "nobody asks like that")
-    } else {
-        r := from_store(p, w, address)
-        if r == none {
-            working := true
-            works_for := p
-            io.restart()
-            r := net.fetch(address, w)
-            working := false
-            works_for := none
-            if not is_on(p) { return false }
-            keep_answer(p, w, address, r)
-        }
+    if length(wanted) == 0 and length(errands) == 0 {
+        net.step()
+        return false
     }
-    p.link.send(["answer", number, w == none ? r : guard.answer(p, w, r)])
+    alloc new := wanted
+    wanted := []
+    for one in new {
+        if length(one) == 5 { serve_frame(one[0], one[1], one[2], one[3], one[4]) } else { serve_page(one[0], one[1], one[2], one[3]) }
+    }
+    net.step()
+    alloc moved := length(new) > 0
+    for e in errands { if not e.over and go_on_with(e) { moved := true } }
+    errands := [e for e in errands if not e.over]
+    if moved { net.step() }
+    return moved
+}
+
+# Something from the network for `by`, a page or a frame, with the number that this has there.
+# `begin` gives what fetches it (net.Transfer, or another class with the same procs), and `then`
+# hears what came. `behind` is another errand for the same thing: it goes first.
+proc run(by, no, behind, begin, then) {
+    append(errands, {by: by, no: no, key: "", begin: begin, then: then, behind: behind, t: none, rest: none, over: false})
+    return errands[-1]
+}
+
+proc go_on_with(e) {
+    if not has_key(e.by, "holder") and not is_on(e.by) {
+        give_up(e)
+        return false
+    }
+    if e.behind != none {
+        if not e.behind.over { return false }
+        e.behind := none
+    }
+    if e.t == none {
+        alloc begin := e.begin
+        e.t := begin()
+    }
+    if e.rest != none { return hand_on(e) }
+    e.t.step()
+    if not e.t.done { return false }
+    alloc then := e.then
+    then(e.t.answer)
+    e.over := e.rest == none
     return true
 }
 
-# Does the page let its request go there? `hop` is where, and where it began.
+proc give_up(e) {
+    e.over := true
+    if e.rest != none { e.rest.close() } elif e.t != none { e.t.stop() }
+    return none
+}
+
+# The page that waits for this gets it while it comes, as fast as it takes it.
+proc hand_on(e) {
+    alloc p := e.by
+    alloc moved := false
+    loop p.link.much() < AHEAD {
+        alloc b := e.rest.take()
+        if b == none { break }
+        p.link.send(["piece", e.no, b])
+        moved := true
+    }
+    if e.rest.done or e.rest.err != "" {
+        p.link.send(["ends", e.no, e.rest.err])
+        e.over := true
+        moved := true
+    }
+    if moved { p.last := clock_ms() }
+    return moved
+}
+alloc AHEAD := 2_000_000             # bytes that may wait for a page
+
+# A page does not want something any more.
+proc stop_errand(p, number) {
+    wanted := [one for one in wanted if length(one) == 5 or one[0].no != p.no or one[1] != number]
+    for e in errands { if not has_key(e.by, "holder") and e.by.no == p.no and e.no == number { give_up(e) } }
+    return none
+}
+
+proc serve_page(p, number, address, about) {
+    if not is_on(p) { return false }
+    alloc w := guard.request(p, about, proc(hop) { return ask_rules(p, number, hop) })
+    if w == none or w.kind == "page" {
+        return p.link.send(["answer", number, net.failure(address, "nobody asks like that")])
+    }
+    alloc key := store_key(p, w, address)
+    alloc same := w.kind in ["picture", "font"] ? [e for e in errands if e.key == key and not e.over] : []
+    alloc e := run(p, number, length(same) > 0 ? same[-1] : none, proc() { return from_store(p, w, address) ?? net.begin(address, w) }, none)
+    e.key := key
+    e.then := proc(r) {
+        keep_answer(p, w, address, r)
+        p.last := clock_ms()
+        if has_key(r, "rest") {
+            e.rest := r.rest
+            dict_delete(r, "rest")
+            return p.link.send(["begins", number, guard.answer(p, w, r)])
+        }
+        return p.link.send(["answer", number, guard.answer(p, w, r)])
+    }
+    return true
+}
+
+# Does the page let its request go there? `hop` is where, and where it began. It says
+# so later: see `may` in net.ask.
 proc ask_rules(p, number, hop) {
     questions += 1
-    alloc id := f"{p.no} {questions}"
+    alloc word := {said: none, page: p, since: clock_ms()}
+    may[f"{p.no} {questions}"] := word
     p.link.send(["may", questions, number, hop[0], hop[1]])
-    p.last := clock_ms()
-    loop is_on(p) and p.link.open and not has_key(may, id) and io.is_stopped() == false {
-        p.link.wait(30)
-        tick()
-        if win == false and is_on(p) and clock_ms() - p.last > QUIET + 2 * silence { broke(p, "it does not answer") }
+    return word
+}
+
+# A page that is gone allows nothing any more. Without a user nobody else would end one that does not answer.
+proc look_after_rules() {
+    for id in may {
+        alloc word := may[id]
+        if win == false and is_on(word.page) and clock_ms() - u.max(word.since, word.page.last) > QUIET + 2 * silence { broke(word.page, "it does not answer") }
+        if not is_on(word.page) {
+            word.said := false
+            dict_delete(may, id)
+        }
     }
-    alloc good := has_key(may, id) and may[id]
-    may := {}
-    return good
+    return none
 }
 
 # Pictures and fonts are kept for the site they were fetched for, so that the
@@ -1077,12 +1171,46 @@ proc store_key(p, w, address) { return f"{guard.is_apart(p) ? f"{p.no}" : guard.
 
 proc from_store(p, w, address) {
     alloc key := store_key(p, w, address)
-    if not (w.kind in ["picture", "font"]) or not has_key(stored, key) { return none }
-    for [to, first] in stored[key].hops {
-        alloc rule := w.may
-        if not rule(url.parse(to), first == "" ? false : url.parse(first)) { return net.failure(address, net.NOT_ALLOWED) }
+    return w.kind in ["picture", "font"] and has_key(stored, key) ? Stored(address, stored[key], w) : none
+}
+
+# What is here already, when the rules of the page allow each address on the way to it. As
+# net.Transfer to whoever waits for it.
+class Stored {
+    proc init(address, one, w) {
+        self.done := false
+        self.answer := none
+        self.address := address
+        self.r := one.r
+        self.hops := one.hops
+        self.words := none
+        self.w := w
     }
-    return stored[key].r
+
+    proc step() {
+        if self.done { return false }
+        if self.words == none {
+            alloc rule := self.w.may
+            self.words := [rule(url.parse(to), first == "" ? false : url.parse(first)) for [to, first] in self.hops]
+        }
+        for word in self.words {
+            if type_of(word) != 6 { continue }
+            if word.said == none { return false }
+            if not word.said { return self.finish(net.failure(self.address, net.NOT_ALLOWED)) }
+        }
+        return self.finish(self.r)
+    }
+
+    proc finish(r) {
+        self.done := true
+        self.answer := r
+        return true
+    }
+
+    proc stop() {
+        if not self.done { self.finish(net.failure(self.address, "stopped")) }
+        return none
+    }
 }
 
 proc keep_answer(p, w, address, r) {
@@ -1104,8 +1232,8 @@ proc forget_answer(key) {
 # What pages wait for does not come any more: the user has stopped it, or
 # goes elsewhere.
 proc stop_wishes(who) {
-    if working and not loading { io.stop() }
-    drop_wishes([*wanted])
+    if saving_now { io.stop() }
+    drop_wishes(proc(one) { return true })
     if loading and who == "user" { io.stop() }
     return true
 }
@@ -1113,8 +1241,7 @@ proc stop_wishes(who) {
 # Only what page `p` waits for, and what is in frames of it.
 proc stop_page(p) {
     if is_top(p) { return stop_wishes("page") }
-    if working and works_for != none and is_of(works_for, p) { io.stop() }
-    return drop_wishes([one for one in wanted if is_of(one[0], p)])
+    return drop_wishes(proc(one) { return is_of(one, p) })
 }
 
 # Does this page, or this frame, belong to page `p`?
@@ -1123,16 +1250,26 @@ proc is_of(one, p) {
     return family.is_in(one, p.frame)
 }
 
-proc drop_wishes(list) {
-    for one in list {
-        wanted := [other for other in wanted if other[0].no != one[0].no or other[1] != one[1] or length(other) != length(one)]
-        if length(one) == 5 {
-            frame_stays(one[0])
-        } elif is_on(one[0]) {
-            one[0].link.send(["answer", one[1], {status: 0, error: "stopped", headers: {}, body: to_bytes([]), url: one[2], type: "error"}])
-        }
+proc drop_wishes(is_meant) {
+    alloc late := [one for one in wanted if is_meant(one[0])]
+    wanted := [one for one in wanted if not is_meant(one[0])]
+    for one in late { stays_as_it_is(one[0], one[1], one[2], false) }
+    for e in errands[:] {
+        if e.over or not is_meant(e.by) { continue }
+        alloc begun := e.rest != none
+        give_up(e)
+        stays_as_it_is(e.by, e.no, "", begun)
     }
     return true
+}
+
+proc stays_as_it_is(by, no, address, begun) {
+    if has_key(by, "holder") {
+        frame_stays(by)
+    } elif is_on(by) {
+        by.link.send(begun ? ["ends", no, "stopped"] : ["answer", no, net.failure(address, "stopped")])
+    }
+    return none
 }
 
 # --- where a page goes
@@ -1255,8 +1392,8 @@ proc lead_frame(f, address, w, d) {
 
 # Nothing comes there any more of what was asked for.
 proc stop_frame(f) {
-    if working and works_for != none and has_key(works_for, "holder") and works_for.no == f.no { io.stop() }
     wanted := [one for one in wanted if length(one) != 5 or one[0].no != f.no]
+    for e in errands { if has_key(e.by, "holder") and e.by.no == f.no and not e.over { give_up(e) } }
     return none
 }
 
@@ -1271,20 +1408,18 @@ proc serve_frame(f, turn, address, w, d) {
     if d == none {
         # what the page around allows counts on the whole way
         alloc asks := w.may
-        w.may := proc(to, first) { return (asks == false or asks(to, first)) and is_on(holder) and ask_rules(holder, 0 - f.no, [url.to_string(to), first == false ? "" : url.to_string(first)]) }
+        w.may := proc(to, first) { 
+            alloc own := asks == false or asks(to, first)
+            return is_on(holder) ? [own, ask_rules(holder, 0 - f.no, [url.to_string(to), first == false ? "" : url.to_string(first)])] : false
+        }
         w.save := saving.where() == "" ? false : saving.is_for_disk
         alloc why := own.refusal(address, w)
         if why == "" and w.method == "GET" and goes_round(holder, address) { why := "it is in itself" }
         if why != "" {
             page_log("error", f"Not loaded in a frame: {address} ({why})")
             return frame_stays(f)
-        } else {
-            working := true
-            works_for := f
-            io.restart()
-            alloc r := net.fetch(address, w)
-            working := false
-            works_for := none
+        }
+        run(f, turn, none, proc() { return net.begin(address, w) }, proc(r) {
             if is_late() {
                 if has_key(r, "rest") { r.rest.close() }
                 return false
@@ -1294,8 +1429,9 @@ proc serve_frame(f, turn, address, w, d) {
                 return frame_stays(f)
             }
             if r.status == 0 and r.error == "stopped" or r.status in [204, 205] { return frame_stays(f) }
-            d := r.status == 0 ? frame_error(address, r.error) : frame_answer(address, w, r)
-        }
+            return show_in_frame(f, r.status == 0 ? frame_error(address, r.error) : frame_answer(address, w, r))
+        })
+        return true
     }
     return show_in_frame(f, d)
 }
@@ -1975,10 +2111,6 @@ proc work() {
         load(next[0], next[1], next[2], next[3])
         return true
     }
-    if length(wanted) > 0 {
-        serve()
-        return true
-    }
     if length(to_save) > 0 and not busy {
         save_link(list_pop(to_save, 0))
         return true
@@ -2138,20 +2270,21 @@ proc settle() {
     }
     return true
 }
-proc has_work() { return pending != false or length(to_save) > 0 or page != none and (busy or length(wanted) > 0 or length(steps) > 0 or length([1 for p in family.all() if not p.done]) > 0) }
+proc has_work() { return pending != false or length(to_save) > 0 or page != none and (busy or length(wanted) > 0 or length(errands) > 0 or length(steps) > 0 or length([1 for p in family.all() if not p.done]) > 0) }
 
 alloc silence := 60_000              # how long a script may run (--script-limit)
 alloc QUIET := 10_000                # and what else a page may do meanwhile
 
+# The lines to the pages, for whoever waits for the network: [handles to read from, handles to write to].
+proc page_lines() {
+    alloc all := [p for p in family.all() if is_on(p)]
+    return [[p.link.from for p in all], [p.link.to for p in all if p.link.is_full()]]
+}
+
 # Without a user nobody else would end a page that says nothing any more.
 proc wait_for_page() {
-    alloc all := family.all()
-    if length(all) == 1 {
-        page.link.wait(20)
-    } else {
-        tcp_poll([p.link.from for p in all], [p.link.to for p in all if p.link.is_full()], 20)
-    }
-    for p in all { if is_on(p) and clock_ms() - p.last > QUIET + 2 * silence { broke(p, "it does not answer") } }
+    net.wait(20)
+    for p in family.all() { if is_on(p) and clock_ms() - p.last > QUIET + 2 * silence { broke(p, "it does not answer") } }
     return none
 }
 
@@ -2166,12 +2299,7 @@ proc hear_of(all, name, message) {
     proc still() { return [p for p in all if is_on(p) and not has_key(p.said, name)] }
     loop length(still()) > 0 {
         tick()
-        if length(wanted) > 0 {
-            serve()
-            for p in all { p.last := clock_ms() }
-        } elif length(still()) > 0 {
-            wait_for_page()
-        }
+        if length(still()) > 0 { wait_for_page() }
     }
     return length(all) > 0 and has_key(all[0].said, name) ? all[0].said[name] : none
 }
@@ -2462,27 +2590,42 @@ proc ask_login(p, wrong, name) {
     if win == false {
         return false
     }
-    alloc answer := [none]           # what the user has typed: [name, password], or false
+    # what the user has typed is there later: [name, password], or false
+    questions += 1
+    alloc word := {said: none, drop: none, no: questions}
+    append(who_asks, [word, p, wrong, name])
+    word.drop := proc() {
+        # (closing the panel leads here once more)
+        alloc shown := length(who_asks) > 0 and who_asks[0][0].no == word.no
+        who_asks := [one for one in who_asks if one[0].no != word.no]
+        if shown { next_login() }
+        return none
+    }
+    if length(who_asks) == 1 { next_login() }
+    return word
+}
+
+# Those that ask, the first one of which is on show: [word, address, wrong, name].
+alloc who_asks := []
+
+proc next_login() {
     panel.close()
+    wants_login := length(who_asks) > 0
+    dirty := true
+    if not wants_login { return loading ? none : show_addr(page_url) }
+    alloc [word, p, wrong, name] := who_asks[0]
     alloc w := panel.make(W, H)
     w.page := false
     w.ledge := BAR - px(8)
-    asking.begin(w, url.origin(p), cookies.safe_way(p), wrong, name, proc(typed) { answer[0] := typed })
-    wants_login := true
+    asking.begin(w, url.origin(p), cookies.safe_way(p), wrong, name, proc(typed) {
+        word.said := typed
+        word.drop()
+        if typed != false { set_status(say.fill("Loading {1}", [url.to_string(p)])) }
+        return none
+    })
     show_addr(url.to_string(p))
     set_status("")
-    dirty := true
-    loop answer[0] == none and win != false and io.is_stopped() == false {
-        tick()
-        sleep_ms(8)
-    }
-    panel.close()
-    wants_login := false
-    dirty := true
-    if answer[0] != false {
-        set_status(say.fill("Loading {1}", [url.to_string(p)]))
-    }
-    return answer[0]
+    return none
 }
 
 # Is this for the question that is open, and not for the browser itself?
@@ -3120,6 +3263,8 @@ proc handle(ev) {
 # while it waits, which is what keeps the window alive during a download.
 proc tick() {
     hear()
+    if length(may) > 0 { look_after_rules() }
+    serve()
     if length(steps) > 0 and clock_ms() - stepping > 2000 {
         load_entry()                 # the page does not answer
     }
@@ -3404,6 +3549,9 @@ proc main() {
         }
         i += 1
     }
+    carriers.begin()                 # before anything of the user's is here: see there
+    net.set_also(page_lines)
+    io.set_idle(tick)                # (a page may have to say something first)
     theme.apply_wanted()
     follow_theme()
     if ui == false {
@@ -3445,7 +3593,6 @@ proc main() {
     gfx.resize(W, H)
     pages.prepare(W, page_h())
     win := xwindow.system_host("OMG browser", W, H)
-    io.set_idle(tick)
     net.set_ask_user(ask_login)
     redraw()
     go(start, w, 0, 0)
@@ -3463,8 +3610,8 @@ proc main() {
             if win == false {
                 sleep_ms(8)
             } elif dirty == false and flowing == false {
-                alloc all := family.all()
-                win.wait_with([p.link.from for p in all], [p.link.to for p in all if p.link.is_full()], busy or is_saving() ? 30 : 60)
+                alloc all := net.handles()
+                win.wait_with(all[0], all[1], busy or is_saving() ? 30 : 60)
             }
         }
     }

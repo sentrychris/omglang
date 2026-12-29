@@ -1,0 +1,306 @@
+;;;omg
+
+# tools/browser/h1.omg
+#
+# HTTP/1.1 on one connection, without ever waiting: feed() gets what has come
+# from the server, however it was cut into pieces, and `tell` hears what it
+# means:
+#
+#     head NUMBER STATUS REASON HEADERS COOKIES    the headers are here
+#     body NUMBER BYTES                            the next part of what follows them
+#     end NUMBER KEEP                              that was all; can the connection be used again?
+#     broke NUMBER WHY                             it did not come to an end; see WHY below
+#
+# One request at a time, with the number that whoever asks has given it. h2.omg
+# has the same procs for HTTP/2, and carry.omg uses either.
+
+import "hosts.omg" as hosts
+import "util.omg" as u
+
+alloc MOST_LINES := 2000             # of the headers of one answer
+alloc LONGEST := 65_536              # bytes of one of them,
+alloc MOST_HEAD := 1_000_000         # and of all together
+
+# Headers of which the last one counts, when a server sends several. What
+# the others say is joined.
+alloc ONCE := ["content-encoding", "content-length", "content-type", "location", "transfer-encoding"]
+
+# Where in an answer the next byte belongs
+alloc NOWHERE := 0                   # nothing was asked
+alloc STATUS := 1
+alloc HEADERS := 2
+alloc BODY := 3                      # `left` bytes are to come
+alloc SIZE := 4                      # the line that says how long the next chunk is
+alloc CHUNK := 5
+alloc BEHIND := 6                    # the line end behind one
+alloc TRAILERS := 7
+alloc UNTIL_END := 8                 # nobody has said how much it is
+
+class Http1 {
+    # `put` takes bytes for the server.
+    proc init(put, tell) {
+        self.put := put
+        self.tell := tell
+        self.buf := to_bytes([])
+        self.pos := 0
+        self.at := NOWHERE
+        self.no := 0                 # the number of the request, 0 when there is none
+        self.asks := none            # and what it is
+        self.keep := true            # can the connection be used again?
+        self.left := 0
+        self.got := 0                # bytes of the body
+        self.lines := 0
+        self.long := 0
+        self.status := 0
+        self.reason := ""
+        self.version := ""
+        self.headers := {}
+        self.cookies := []
+        self.began := false          # has anything of the answer come?
+        self.waits := true           # when nobody takes what comes, nothing more is read
+    }
+
+    # May another request go now? How many more?
+    proc room() { return self.no == 0 ? 1 : 0 }
+
+    # `r` is {method, target, host, headers: [[name, value]], body: bytes or false,
+    # most: how many bytes of an answer are too many}.
+    proc ask(no, r) {
+        self.no := no
+        self.asks := r
+        self.at := STATUS
+        self.got := 0
+        self.lines := 0
+        self.long := 0
+        self.began := false
+        alloc head := [f"{r.method} {r.target} HTTP/1.1\r\nHost: {r.host}\r\n"]
+        for [name, value] in r.headers { append(head, f"{name}: {value}\r\n") }
+        append(head, "Connection: keep-alive\r\n")
+        if r.body != false { append(head, f"Content-Length: {length(r.body)}\r\n") }
+        append(head, "\r\n")
+        alloc put := self.put
+        put(string_bytes(list_join(head, "")))
+        if r.body != false and length(r.body) > 0 { put(r.body) }
+        return none
+    }
+
+    # The next line without its end, or false when it is not all here.
+    proc line() {
+        alloc b := self.buf
+        alloc n := length(b)
+        alloc i := self.pos
+        loop i < n and b[i] != 10 { i += 1 }
+        if i == n {
+            if n - self.pos > LONGEST { self.fail("lost") }
+            return false
+        }
+        alloc end := i > self.pos and b[i - 1] == 13 ? i - 1 : i
+        alloc text := bytes_to_string(b[self.pos:end])
+        self.pos := i + 1
+        return text
+    }
+
+    # It cannot go on. "lost" (nothing that can be understood), "large".
+    proc fail(why) {
+        alloc no := self.no
+        self.no := 0
+        self.at := NOWHERE
+        self.keep := false
+        alloc tell := self.tell
+        if no != 0 { tell(["broke", no, why, self.began]) }
+        return none
+    }
+
+    proc finish() {
+        alloc no := self.no
+        self.no := 0
+        self.at := NOWHERE
+        alloc tell := self.tell
+        tell(["end", no, self.keep])
+        return none
+    }
+
+    # Nobody wants the answer any more. The rest of it would have to be read
+    # before something else can be asked, so this was the last on this connection.
+    proc stop(no) {
+        if no == self.no {
+            self.no := 0
+            self.at := NOWHERE
+            self.keep := false
+        }
+        return none
+    }
+
+    # `n` more bytes may be told of request `no`: whoever carries this looks
+    # after it, by not reading.
+    proc more(no, n) { return none }
+
+    proc feed(b) {
+        self.buf := self.pos == length(self.buf) ? b : self.buf[self.pos:] + b
+        self.pos := 0
+        if self.no != 0 { self.began := true }
+        loop self.pos < length(self.buf) and self.next() { }
+        if self.at == NOWHERE and self.pos < length(self.buf) {
+            # nobody has asked for that, so nothing after it can be trusted
+            self.keep := false
+        }
+        return none
+    }
+
+    # One step further; false when that needs more bytes, or there is nothing to do.
+    proc next() {
+        alloc at := self.at
+        if at == BODY or at == CHUNK or at == UNTIL_END { return self.piece() }
+        if at == NOWHERE { return false }
+        alloc text := self.line()
+        if text == false { return false }
+        match at {
+            case 1 {
+                alloc parts := u.words(text)
+                if length(parts) < 2 or not u.starts_with(parts[0], "HTTP/") {
+                    self.fail("lost")
+                    return false
+                }
+                self.version := parts[0]
+                self.status := u.to_int(parts[1], 0)
+                self.reason := list_join(parts[2:], " ")
+                self.headers := {}
+                self.cookies := []
+                self.at := HEADERS
+            }
+            case 2 { return self.header(text) }
+            case 4 {
+                alloc size := chunk_size(text)
+                if size < 0 {
+                    self.fail("lost")
+                    return false
+                }
+                if self.is_too_large(size) { return false }
+                self.left := size
+                self.at := size == 0 ? TRAILERS : CHUNK
+            }
+            case 6 { self.at := SIZE }
+            case 7 {
+                self.lines += 1
+                if self.lines > MOST_LINES {
+                    self.fail("lost")
+                    return false
+                }
+                if text == "" { self.finish() }
+            }
+        }
+        return true
+    }
+
+    proc is_too_large(more) {
+        if self.got + more <= self.asks.most { return false }
+        self.fail("large")
+        return true
+    }
+
+    proc header(text) {
+        self.lines += 1
+        self.long += length(text)
+        if self.lines > MOST_LINES or self.long > MOST_HEAD {
+            self.fail("lost")
+            return false
+        }
+        if text != "" {
+            alloc colon := u.find(text, ":")
+            if colon > 0 { add_header(self.headers, self.cookies, u.lower(u.trim(text[:colon])), u.trim(text[colon + 1:])) }
+            return true
+        }
+        if self.status < 200 and self.status != 101 {
+            self.at := STATUS        # "go on", and the like: the answer is still to come
+            return true
+        }
+        alloc h := self.headers
+        self.keep := self.version != "HTTP/1.0"
+        if has_key(h, "connection") {
+            alloc says := u.lower(h.connection)
+            self.keep := u.contains(says, "close") ? false : (u.contains(says, "keep-alive") ? true : self.keep)
+        }
+        alloc tell := self.tell
+        alloc nothing := self.asks.method == "HEAD" or self.status == 204 or self.status == 304
+        alloc size := -1
+        if nothing {
+            size := 0
+        } elif is_chunked(h) {
+            self.at := SIZE
+        } elif has_key(h, "content-length") {
+            size := u.to_int(h["content-length"], -1)
+            if size < 0 {
+                self.fail("lost")
+                return false
+            }
+            if self.is_too_large(size) { return false }
+        } else {
+            self.at := UNTIL_END
+            self.keep := false
+        }
+        tell(["head", self.no, self.status, self.reason, h, self.cookies])
+        if self.no == 0 { return false }     # whoever has heard it does not want more
+        if size == 0 {
+            self.finish()
+        } elif size > 0 {
+            self.left := size
+            self.at := BODY
+        }
+        return true
+    }
+
+    proc piece() {
+        alloc have := length(self.buf) - self.pos
+        alloc n := self.at == UNTIL_END or have < self.left ? have : self.left
+        if self.at == UNTIL_END and self.is_too_large(n) { return false }
+        alloc b := self.pos == 0 and n == have ? self.buf : self.buf[self.pos:self.pos + n]
+        self.pos += n
+        self.got += n
+        alloc tell := self.tell
+        tell(["body", self.no, b])
+        if self.no == 0 { return false }
+        if self.at == UNTIL_END { return true }
+        self.left -= n
+        if self.left == 0 {
+            if self.at == CHUNK { self.at := BEHIND } else { self.finish() }
+        }
+        return true
+    }
+
+    # The server has closed the connection. `cut` when it did not say that this was on purpose.
+    proc over(cut) {
+        self.keep := false
+        if self.no == 0 { return none }
+        if self.at == UNTIL_END and not cut { self.finish() } else { self.fail("lost") }
+        return none
+    }
+}
+
+proc is_chunked(headers) {
+    return has_key(headers, "transfer-encoding") and u.contains(u.lower(headers["transfer-encoding"]), "chunked")
+}
+
+proc add_header(headers, cookies, name, value) {
+    if name == "set-cookie" {
+        append(cookies, value)
+    } elif has_key(headers, name) and not (name in ONCE) {
+        headers[name] += ", " + value
+    } else {
+        headers[name] := value
+    }
+    return none
+}
+
+# How long the chunk behind this line is, -1 when it does not say so.
+proc chunk_size(text) {
+    alloc semi := u.find(text, ";")
+    text := u.trim(semi >= 0 ? text[:semi] : text)
+    if text == "" or length(text) > 15 { return -1 }
+    alloc size := 0
+    for c in string_bytes(text) {
+        alloc v := hosts.hex_digit(c)
+        if v < 0 { return -1 }
+        size := size * 16 + v
+    }
+    return size
+}
