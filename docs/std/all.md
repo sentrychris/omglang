@@ -100,6 +100,7 @@ Rebuilding dicts, and asking them for what may not be there. [More](dict.md)
 - [`dict.get(d: Dict, key, default_val := none)`](dict.md#get): The value of a key, or `default_val` if there is no such key.
 - [`dict.copy(d: Dict): Dict`](dict.md#copy): A dict of its own with the same keys and values.
 - [`dict.merge(a: Dict, b: Dict): Dict`](dict.md#merge): What is in `a` and in `b`.
+- [`dict.options(given: Dict, usual: Dict, who: String): Dict`](dict.md#options): The settings of a call: those that are usual, with the given ones in their place.
 - [`dict.is_empty(d: Dict): Bool`](dict.md#is_empty): Is nothing in it?
 - [`dict.from_items(pairs: List): Dict`](dict.md#from_items): A dict out of pairs of a key and a value.
 - [`dict.filter(d: Dict, fn: Proc | Dict): Dict`](dict.md#filter): Only the entries that `fn(key, value)` says true to.
@@ -423,12 +424,19 @@ Reading and writing JSON (RFC 8259). [More](json.md)
 
 Tables as text, as spreadsheets save and open them (CSV, RFC 4180). [More](csv.md)
 
-- [`csv.parse_with_delim(text: String, delim: String): [[String]]`](csv.md#parse_with_delim): The rows of a table with `delim`, one character, between the fields.
-- [`csv.parse(text: String): [[String]]`](csv.md#parse): The rows of a table, each a list of texts.
+- [`csv.parse(text: String, options: Dict := {}): [[String]]`](csv.md#parse): The rows of a table, each a list of texts.
+- [`csv.parse_dicts(text: String, options: Dict := {}): [{String}]`](csv.md#parse_dicts): A table whose first row has the names of the columns: a dict for each of the other rows.
+- [`csv.Reader(source: String | List | Int | Dict, options: Dict := {})`](csv.md#reader): A table that is read row by row, so that it may be larger than the memory.
+- [`next(): [String] | None`](csv.md#readernext): The next row, or `none` behind the last one.
+- [`next_dict(): {String} | None`](csv.md#readernext_dict): The next row as a dict, or `none`.
+- [`close()`](csv.md#readerclose): Closes the file, when a path was given.
+- [`csv.each(source: String | List | Int | Dict, fn: Proc | Dict, options: Dict := {})`](csv.md#each): Call `fn` with one row after the other of a table that may be larger than the memory.
+- [`csv.each_dict(source: String | List | Int | Dict, fn: Proc | Dict, options: Dict := {})`](csv.md#each_dict): As `each`, with a dict for each row, as `parse_dicts` makes them.
+- [`csv.stringify(rows: [List], options: Dict := {}): String`](csv.md#stringify): Rows as text, without a line end behind the last one.
+- [`csv.stringify_dicts(dicts: [Dict], options: Dict := {}): String`](csv.md#stringify_dicts): Dicts as a table whose first row has the names of the columns: all keys, in the order in which they are met.
+- [`csv.parse_with_delim(text: String, delim: String): [[String]]`](csv.md#parse_with_delim): The rows of a table with `delim` between the fields.
 - [`csv.parse_dicts_with_delim(text: String, delim: String): [{String}]`](csv.md#parse_dicts_with_delim): As `parse_dicts`, with `delim` between the fields.
-- [`csv.parse_dicts(text: String): [{String}]`](csv.md#parse_dicts): A table whose first row has the names of the columns: a dict for each of the other rows.
 - [`csv.stringify_with_delim(rows: [List], delim: String): String`](csv.md#stringify_with_delim): As `stringify`, with `delim` between the fields.
-- [`csv.stringify(rows: [List]): String`](csv.md#stringify): Rows as text, without a line end behind the last one.
 
 ## std/toml
 
