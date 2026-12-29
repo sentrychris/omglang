@@ -80,6 +80,13 @@ not a start, and waiting for the answer is a wait like any other. `workers.copie
 n copies accept from one listener, and one that crashes is started again. They share nothing else. In a task, `fork()` copies the
 program with that task alone; `fork(keep)` says which connections the copy has.
 
+**A running server becomes a newer version of itself without turning anybody away** (`renew` of `copies`). At a signal it starts its own
+program once more and hands it the listening sockets. The former copies leave when those of the new one are at work, and not before, so a
+version that cannot begin changes nothing. The first process stays as the parent of all later ones: whoever watches it, such as
+systemd, sees one service with one number. The other way, that the new process takes over and the old one ends, needs a file with the
+number and a manager that reads it. That two versions work beside each other for as long as the last requests take is a rule for whoever changes a database
+between them.
+
 **Underneath is one mechanism, coroutines,** which generators (decision 84) use as well.
 Builtins: `co_make(proc)`, `co_run(c)`, `co_fail(c, error)`, `co_value(c[, more])`, `co_rest(value)`, `co_wait(until)`,
 `co_ready(ms)`. They belong to the runtime and `std/`, are not promised, and `omg --check` says so where a program uses them. The value is a proc (`type_of` 7) that equals only itself and cannot be written as bytes or JSON.
