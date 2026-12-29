@@ -14,6 +14,7 @@ import "config.omg" as config
 import "depths.omg" as depths
 import "hooks.omg" as hooks
 import "ids.omg" as ids
+import "quarantine.omg" as quarantine
 import "refs.omg" as refs
 import "repo.omg" as repo
 import "serving.omg" as serving
@@ -104,6 +105,8 @@ class Visit {
         }
         # the connection stays open: the pack says itself where it ends
         how.idle := proc() { return line.is_idle() }
+        # they wait apart until the hook has seen them
+        quarantine.begin()
         how.dir := store.st.dirs[0] + "/pack"
         how.outside := true
         how.links := true
@@ -116,17 +119,14 @@ class Visit {
     }
 
     proc environment() {
-        alloc env := {}
-        if length(self.options) > 0 {
-            env.GIT_PUSH_OPTION_COUNT := f"{length(self.options)}"
-            for i, x in self.options { env[f"GIT_PUSH_OPTION_{i}"] := x }
-        }
+        alloc env := {GIT_PUSH_OPTION_COUNT: f"{length(self.options)}"}
+        for i, x in self.options { env[f"GIT_PUSH_OPTION_{i}"] := x }
         return env
     }
 
     proc lines_of(list) { return list_join([f"{c.old} {c.new} {c.name}\n" for c in list], "") }
 
-    proc hook(name, words, input) { return hooks.run_far(name, words, input, self.environment(), self.tell) }
+    proc hook(name, words, input, env) { return hooks.run_far(name, words, input, env, self.tell) }
 
     # Whether a change may be made: none, or why not.
     proc check(c) {
@@ -166,7 +166,7 @@ class Visit {
                 return "non-fast-forward"
             } }
         }
-        if self.hook("update", [c.name, c.old, c.new], "") != 0 {
+        if self.hook("update", [c.name, c.old, c.new], "", {}) != 0 {
             self.tell(f"error: hook declined to update {c.name}\n")
             return "hook declined"
         }
@@ -178,7 +178,8 @@ class Visit {
     }
 
     # Somebody with a short history has pushed: what comes after its end can
-    # only be taken when history may end there here as well.
+    # only be taken when history may end there here as well. Returns where it ends from now
+    # on, or none when that stays as it is.
     proc shorten() {
         alloc old := depths.ends()
         # that a commit is here says nothing: it can be left over from a push
@@ -195,7 +196,9 @@ class Visit {
             if length(met) == 0 { continue }
             if config.yes("receive.shallowupdate", false) { for id in met { grown[id] := true } } else { c.why := "shallow update not allowed" }
         } }
-        if length(grown) > 0 { depths.save([*old, *dict_keys(grown)]) } else { commits.end_at(old) }
+        if length(grown) > 0 { return [*old, *dict_keys(grown)] }
+        commits.end_at(old)
+        return none
     }
 
     proc change(c) {
@@ -227,8 +230,11 @@ class Visit {
                 here[c.new] := store.has(c.new)
             } }
             for c in list { if c.new != ids.NONE { if not here[c.new] { c.why := "missing necessary objects" } } }
-            self.shorten()
-            if self.hook("pre-receive", [], self.lines_of([c for c in list if c.why == none])) != 0 { for c in list { if c.why == none { c.why := "pre-receive hook declined" } } }
+            alloc grown := self.shorten()
+            if self.hook("pre-receive", [], self.lines_of([c for c in list if c.why == none]), {**self.environment(), **quarantine.env()}) != 0 { for c in list { if c.why == none { c.why := "pre-receive hook declined" } } } else {
+                quarantine.keep()
+                if grown != none { depths.save(grown) }
+            }
             alloc whole := has_key(self.can, "atomic")
             for c in list { if c.why == none { c.why := self.check(c) } }
             if whole {
@@ -238,11 +244,12 @@ class Visit {
             }
             for c in list { if c.why == none { c.why := self.change(c) } }
         }
+        quarantine.drop()
         if has_key(self.can, "report-status") or has_key(self.can, "report-status-v2") { self.report(bad) }
         alloc done := [c for c in list if c.why == none]
         if length(done) > 0 {
-            self.hook("post-receive", [], self.lines_of(done))
-            self.hook("post-update", [c.name for c in done], "")
+            self.hook("post-receive", [], self.lines_of(done), self.environment())
+            self.hook("post-update", [c.name for c in done], "", {})
         }
         if self.side { self.line.flush() }
         self.line.send()
