@@ -80,6 +80,25 @@ assert_eq "all that a group has, on two machines" "$("$REPO_ROOT/tests/run.sh" -
 assert_eq "no such system, nothing that could be anything else" "2 2" \
     "$("$REPO_ROOT/scripts/ci-try.sh" beos repl > /dev/null 2>&1; echo $?) $("$REPO_ROOT/scripts/ci-try.sh" arm 'repl"; echo' > /dev/null 2>&1; echo $?)"
 
+# scripts/try.sh with a gh that says what it was asked, on its way to GitHub.
+mkdir -p "$TMPDIR_TEST/try/gh"
+printf '#!/bin/bash\ncase "$*" in *dispatches*) echo 77 ;; *) echo 57fdf6231801d125a0ce000212c1d9d8ff8bf49b ;; esac\n' > "$TMPDIR_TEST/try/gh/gh"
+chmod +x "$TMPDIR_TEST/try/gh/gh"
+cp "$REPO_ROOT/scripts/try.sh" "$REPO_ROOT/scripts/ci-try.sh" "$TMPDIR_TEST/try/"
+if git -C "$REPO_ROOT" rev-parse --git-path omg-try > /dev/null 2>&1; then
+    try_asks() {
+        (cd "$REPO_ROOT"; last=$(git rev-parse --git-path omg-try); [ ! -e "$last" ] || cp "$last" "$TMPDIR_TEST/try/last"
+         GITHUB_REPOSITORY=a/b PATH="$(in_path "$TMPDIR_TEST/try/gh"):$PATH" bash "$TMPDIR_TEST/try/try.sh" --branch b --on windows "$@" 2>&1 | sed 's/ in [0-9]* minutes/ in N minutes/' | head -n 1
+         if [ -e "$TMPDIR_TEST/try/last" ]; then cp "$TMPDIR_TEST/try/last" "$last"; else rm -f "$last"; fi)
+    }
+    assert_eq "a try is asked for" "asked for repl on windows: https://github.com/a/b/actions/runs/77" "$(try_asks repl)"
+    echo "$(($(date +%s) + 600)) a release goes first" > "$TMPDIR_TEST/try/hold"
+    assert_eq "not while something urgent needs the machines" "not asked: a release goes first. Again in N minutes, or with --now if others wait for it." "$(try_asks repl)"
+    assert_eq "unless others wait for it" "asked for repl on windows: https://github.com/a/b/actions/runs/77" "$(try_asks --now repl)"
+    echo "$(($(date +%s) - 1)) a release goes first" > "$TMPDIR_TEST/try/hold"
+    assert_eq "nor when that is over" "asked for repl on windows: https://github.com/a/b/actions/runs/77" "$(try_asks repl)"
+fi
+
 section "The two groups of suites (tests/run.sh)"
 
 ci_programs=$(sed -n '/^PROGRAMS="/,/"$/p' "$REPO_ROOT/tests/run.sh" | tr -d '"' | sed 's/^PROGRAMS=//' | tr -s ' ' '\n' | grep .)
