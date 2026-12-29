@@ -1,0 +1,211 @@
+;;;omg
+
+# std/tls/trust.omg: whom to believe at the other end of a connection. A part of std/tls.
+#
+#     alloc rules := trust.Rules({})                       # the authorities of this system
+#     alloc rules := trust.Rules({ca: "company.pem"})      # these and no others
+#     alloc rules := trust.Rules({trust: "AB:CD:..."})     # and this very certificate
+#     alloc leaf := rules.check(ders, "example.org", staple)          # or NetError.Tls
+#     leaf.verify(0x0403, message, signature)              # did the holder of its key sign this?
+#
+# `ca`     whose word counts: the path of a file with certificates (PEM), such a text itself,
+#          or a list of them. They stand in place of the system's, as with curl's --cacert and
+#          in Go: a program that names its own authority does not want 150 others to be able
+#          to speak for its server. "system" in the list adds those of the system.
+# `trust`  the SHA-256 of a certificate in hexadecimal digits, with or without colons, or a
+#          list of them. It is for a device or a test with a certificate that it signed itself.
+#          If a server shows exactly this certificate, it is believed: the person has vouched
+#          for it, and the server proves in the handshake that it has the key. So its name and
+#          its dates do not count then (devices call themselves anything and have no clock).
+#          It says nothing about others: for those the authorities count as always, and a
+#          certificate of an issuer given here does not vouch for anybody.
+#
+# The authorities of the system are in the file that the environment names in SSL_CERT_FILE, or
+# else in the first of FILES that is there; where there is none, as on Windows, it is Mozilla's
+# list (roots.omg). A file is read once and again only when it has changed.
+
+import "../bytes.omg" as bytes
+import "../crypto.omg" as crypto
+import "answers.omg" as answers
+import "chains.omg" as chains
+import "pem.omg" as pem
+import "reasons.omg" as reasons
+import "roots.omg" as roots
+import "x509.omg" as x509
+
+# Where systems keep their list.
+alloc FILES := [
+    "/etc/ssl/certs/ca-certificates.crt",                      # Debian, Ubuntu, Arch, Gentoo
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",       # Fedora, Red Hat
+    "/etc/pki/tls/certs/ca-bundle.crt",                        # the same, earlier
+    "/etc/ssl/ca-bundle.pem",                                  # openSUSE
+    "/etc/ssl/cert.pem"                                        # macOS, Alpine, OpenBSD
+]
+
+# The checkers there are, by what their authorities were made from: a program makes new rules
+# for every connection, and the certificates need not be read again each time.
+alloc _checkers := {}
+alloc _MOST_CHECKERS := 16
+
+# --- the authorities ------------------------------------------------------------------------
+
+proc _state(path: String): String? {
+    alloc info := none
+    try { info := file_info(path, true) } except _ { }
+    return info == none or info.kind == "dir" ? none : f"{path}\0{info.mtime}\0{info.size}"
+}
+
+proc _read(path: String, what: String): String {
+    try {
+        return read_file(path)
+    } except _ {
+        raise("NetError.Tls", f"{what}: the file '{path}' cannot be read")
+    }
+}
+
+# Where the authorities of the system are: a path, or "" for the list that is built in.
+proc system_file(): String {
+    alloc named := env_get("SSL_CERT_FILE")
+    if named != none and named != "" { return named }
+    # Anybody may make a folder /etc on a disk of Windows.
+    if env_get("OS") == "Windows_NT" { return "" }
+    for path in FILES { if _state(path) != none { return path } }
+    return ""
+}
+
+# [what a source is told apart by, its path or "", its PEM text or ""] of one entry of `ca`.
+proc _source(entry): [String] {
+    if type_of(entry) != 4 { raise("ValueError", "tls: ca is a path, a text in PEM, or a list of them") }
+    if str_find(entry, "-----BEGIN ") >= 0 { return [entry, "", entry] }
+    alloc path := entry == "system" ? system_file() : entry
+    if path == "" { return ["", "", ""] }
+    alloc state := _state(path)
+    if state == none {
+        if entry == "system" { raise("NetError.Tls", f"tls: the file '{path}' that SSL_CERT_FILE names cannot be read") }
+        raise("ValueError", f"tls: ca: there is no file '{path}'")
+    }
+    return [state, path, ""]
+}
+
+proc _checker(ca): Dict {
+    alloc sources := [_source(entry) for entry in type_of(ca) == 5 ? ca : [ca]]
+    if length(sources) == 0 { raise("ValueError", "tls: ca is an empty list, and nobody would be believed") }
+    alloc key := list_join([source[0] for source in sources], "\0\0")
+    if has_key(_checkers, key) { return _checkers[key] }
+    alloc book := chains.Authorities()
+    for [_, path, text] in sources {
+        if path == "" and text == "" {
+            book.add_text(roots.all())
+        } elif book.add_pem(text == "" ? _read(path, "tls") : text) == 0 {
+            raise(ca == "system" ? "NetError.Tls" : "ValueError", text == "" ? f"tls: there is no certificate in the file '{path}'" : "tls: there is no certificate in the text given as ca")
+        }
+    }
+    if length(_checkers) >= _MOST_CHECKERS { _checkers := {} }
+    _checkers[key] := {checker: chains.Checker(book)}
+    return _checkers[key]
+}
+
+# --- rules ------------------------------------------------------------------------------------
+
+# The digits of a fingerprint as bytes.to_hex has them.
+proc _digits(text): String {
+    alloc out := type_of(text) == 4 ? x509.lower(list_join(x509.split(list_join(x509.split(text, ":"), ""), " "), "")) : ""
+    if length(out) != 64 or length([c for c in out if str_find("0123456789abcdef", c) < 0]) > 0 {
+        raise("ValueError", "tls: trust is the SHA-256 of a certificate, 64 hexadecimal digits with or without colons, or a list of such")
+    }
+    return out
+}
+
+# The SHA-256 of a certificate in DER, as `trust` takes it.
+proc fingerprint(der): String { return bytes.to_hex(crypto.sha256(der)) }
+
+class Rules {
+    proc init(options: Dict := {}) {
+        for name in options { if name != "ca" and name != "trust" { raise("ValueError", f"tls: rules have no option '{name}'") } }
+        alloc ca := has_key(options, "ca") and options.ca != none ? options.ca : "system"
+        alloc known := has_key(options, "trust") and options.trust != none ? options.trust : []
+        self._known := [_digits(text) for text in type_of(known) == 5 ? known : [known]]
+        self._checker := _checker(ca).checker
+        self.why := none           # the reason of the last error, as reasons.omg has it
+        self.at := none            # another moment than now, in seconds since 1970, for tests
+    }
+
+    # Whether the certificates `ders` (its own first) are good for a server called `host`:
+    # what it says of itself. `staple` is what it sent along to show that its certificate was
+    # not revoked, or none.
+    proc check(ders: [List], host: String, staple := none): Leaf {
+        alloc own := self._believed(ders)
+        if own != none { return Leaf(own, [own]) }
+        alloc now := self._now()
+        alloc [why, own, chain] := self._checker.check(ders, host, now)
+        if why == none { why := answers.stapled(chain, staple == none or length(staple) == 0 ? none : staple, now)[0] }
+        if why != none { self._refuse(host, why) }
+        return Leaf(own, chain)
+    }
+
+    # The same for a client that showed a certificate. What is it called? That is for the
+    # program to look at: leaf.subject and leaf.names.
+    proc check_client(ders: [List]): Leaf {
+        alloc own := self._believed(ders)
+        if own != none { return Leaf(own, [own]) }
+        alloc [why, own, chain] := self._checker.check(ders, none, self._now())
+        if why != none { self._refuse("the client", why) }
+        return Leaf(own, chain)
+    }
+
+    proc _now(): Int { return self.at == none ? time_ms() // 1000 : self.at }
+
+    # The first of these certificates, if it is one that the person vouched for.
+    proc _believed(ders: [List]): Dict? {
+        self.why := none
+        if length(self._known) == 0 or length(ders) == 0 { return none }
+        alloc found := fingerprint(ders[0])
+        return found in self._known ? x509.parse(ders[0]) : none
+    }
+
+    proc _refuse(who: String, why: List) {
+        self.why := why
+        raise("NetError.Tls", f"{who}: {reasons.of(why)}")
+    }
+}
+
+# --- the certificate of the other side ---------------------------------------------------------
+
+# How TLS signs: number -> [kind, hash]. "pss" is for keys of RSA like most, "only-pss" for
+# those that say they are for nothing else.
+alloc _SCHEMES := {
+    "1025": ["rsa", "sha256"], "1281": ["rsa", "sha384"], "1537": ["rsa", "sha512"],
+    "1027": ["ecdsa", "sha256"], "1283": ["ecdsa", "sha384"], "1539": ["ecdsa", "sha512"],
+    "2052": ["pss", "sha256"], "2053": ["pss", "sha384"], "2054": ["pss", "sha512"], "2055": ["ed25519", ""],
+    "2057": ["only-pss", "sha256"], "2058": ["only-pss", "sha384"], "2059": ["only-pss", "sha512"]
+}
+
+# The certificate of a server or a client that is believed.
+class Leaf {
+    proc init(c: Dict, chain: [Dict]) {
+        self._c := c
+        self.kind := c.key_alg == "ec" ? c.curve : c.key_alg      # "rsa", "p256", "p384", "p521", "ed25519"
+        self.der := c.der
+        self.subject := c.subject_text                            # whose it is, as people read it
+        self.issuer := c.issuer_text
+        self.names := c.names + [x509.address_text(ip) for ip in c.ips]
+        self.from := c.not_before                                 # seconds since 1970
+        self.until := c.not_after
+        self.chain := [one.der for one in chain]                  # from this one to the authority
+    }
+
+    # The SHA-256 of the certificate, as `trust` takes it.
+    proc fingerprint(): String { return fingerprint(self.der) }
+
+    # Whether `signature` is one of `message` by the key of this certificate, in the way that has
+    # this number in TLS (RFC 8446, 4.2.3). TLS 1.2 (`old`) allows two things that 1.3 does not:
+    # PKCS #1 v1.5, and ECDSA on another curve than the one that goes with the hash.
+    proc verify(scheme: Int, message: Bytes, signature: Bytes, old := false): Bool {
+        if not has_key(_SCHEMES, f"{scheme}") { return false }
+        alloc [kind, hash] := _SCHEMES[f"{scheme}"]
+        if kind == "rsa" and not old { return false }
+        if kind == "ecdsa" and not old and self.kind != (hash == "sha256" ? "p256" : hash == "sha384" ? "p384" : "p521") { return false }
+        if self.kind == "rsa" and (self._c.pss != "") != (kind == "only-pss") { return false }
+        return x509.verify(self._c, kind == "only-pss" ? "pss" : kind, hash, message, signature)
+    }
+}

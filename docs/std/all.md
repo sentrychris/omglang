@@ -322,7 +322,7 @@ Reading and writing files, and folders with everything in them. [More](files.md)
 
 - [`files.walk(dir: String, leave_out: Bool := false): [String]`](files.md#walk): The path of everything below the folder `dir`, each folder before what is in it, by name.
 - [`files.remove_tree(path: String)`](files.md#remove_tree): Remove whatever is at `path`: a file, a link, or a folder with everything in it.
-- [`files.save(path: String, data: List | String)`](files.md#save): Write a whole file: a text, or a byte list.
+- [`files.save(path: String, data: List | String | Proc)`](files.md#save): Write a whole file: a text, or a byte list.
 - [`files.add_to(path: String, data: List | String)`](files.md#add_to): Add a text or bytes to the end of a file.
 - [`files.lines(path: String): [String]`](files.md#lines): The lines of a text file, without what ends them.
 - [`files.each_line(path: String, fn: Proc | Dict)`](files.md#each_line): Give `fn` one line after the other.
@@ -554,18 +554,6 @@ Settings in lines with `name = value` below `[section]`, as many programs have t
 - [`ini.parse(text: String, options: Dict := {}): Dict`](ini.md#parse): The settings: names above the first section stand in the dict itself, and each section is a dict in it.
 - [`ini.stringify(settings: Dict): String`](ini.md#stringify): The text for settings: first what stands in the dict itself, then a section for each dict in it.
 
-## std/url
-
-Addresses of the web, taken apart and put together. [More](url.md)
-
-- [`url.encode_component(s: String): String`](url.md#encode_component): A text as it can stand in any part of an address: all but letters, digits and `-._~` becomes `%` and two digits for each byte.
-- [`url.decode_component(s: String): String`](url.md#decode_component): The way back.
-- [`url.parse_query_pairs(qs: String): [[String]]`](url.md#parse_query_pairs): What stands behind the `?` of an address, as pairs of a name and a value.
-- [`url.parse_query(qs: String): {String}`](url.md#parse_query): The same as a dict.
-- [`url.build_query(params: Dict | List): String`](url.md#build_query): The way back, from a dict or from pairs.
-- [`url.parse(raw_url: String): Dict`](url.md#parse): An address taken apart: `{scheme, userinfo, host, port, path, query, fragment}`.
-- [`url.format(parts: Dict): String`](url.md#format): An address out of its parts.
-
 ## std/crypto
 
 Checksums, and proof that a message is from somebody who knows a secret. [More](crypto.md)
@@ -663,6 +651,217 @@ Texts with places to fill in, for web pages, mails and configuration files. [Mor
 - [`get(name: String): Template?`](template.md#loaderget): The template of that name, or none when there is none.
 - [`load(name: String): Template`](template.md#loaderload): The same, and a ValueError when there is none.
 - [`render(name: String, data: Dict := {}): String`](template.md#loaderrender): Load a template and fill it in.
+
+## std/gzip
+
+Files made smaller as gzip does it (RFC 1952), which every system and every web server understands. [More](gzip.md)
+
+- [`gzip.pack(data: [Int], level: Int := 6): Bytes`](gzip.md#pack): The bytes made smaller.
+- [`gzip.unpack(data: [Int], most: Int? := none): Bytes`](gzip.md#unpack): The bytes that were packed.
+- [`gzip.Packer(level: Int := 6)`](gzip.md#packer): Makes bytes smaller that come in pieces.
+- [`add(data: [Int]): Bytes`](gzip.md#packeradd): Takes the next bytes, and gives what is ready, which often is nothing.
+- [`flush(): Bytes`](gzip.md#packerflush): Gives all that is needed to unpack what was added so far, at the cost of a few bytes.
+- [`end(): Bytes`](gzip.md#packerend): Gives the end of the file.
+- [`gzip.Unpacker(most: Int? := none)`](gzip.md#unpacker): Unpacks a file that comes in pieces.
+- [`add(data: [Int]): Bytes`](gzip.md#unpackeradd): Takes the next bytes, and gives what they make known.
+- [`end()`](gzip.md#unpackerend): Says that nothing more comes.
+
+## std/zstd
+
+Files made smaller as zstd does it (Zstandard, RFC 8878): newer than gzip, and faster for the same size, above all where they are unpacked. [More](zstd.md)
+
+- [`zstd.pack(data: [Int], level: Int := 3, sum: Bool := true): Bytes`](zstd.md#pack): The bytes made smaller.
+- [`zstd.unpack(data: [Int], most: Int? := none): Bytes`](zstd.md#unpack): The bytes that were packed.
+- [`zstd.Packer(level: Int := 3, sum: Bool := true)`](zstd.md#packer): Makes bytes smaller that come in pieces.
+- [`add(data: [Int]): Bytes`](zstd.md#packeradd): Takes the next bytes, and gives what is ready, which often is nothing.
+- [`flush(): Bytes`](zstd.md#packerflush): Gives all that is needed to unpack what was added so far, at the cost of a few bytes.
+- [`end(): Bytes`](zstd.md#packerend): Gives the end of the file.
+- [`zstd.Unpacker(most: Int? := none)`](zstd.md#unpacker): Unpacks a file that comes in pieces.
+- [`add(data: [Int]): Bytes`](zstd.md#unpackeradd): Takes the next bytes, and gives what they make known: every block that is there as a whole.
+- [`end()`](zstd.md#unpackerend): Says that nothing more comes.
+
+## std/zlib
+
+Making bytes smaller, with a sum behind them (RFC 1950), as PNG and PDF files and Git have it. [More](zlib.md)
+
+- [`zlib.pack(data: [Int], level: Int := 6): Bytes`](zlib.md#pack): The bytes made smaller.
+- [`zlib.unpack(data: [Int], most: Int? := none): Bytes`](zlib.md#unpack): The bytes that were packed.
+- [`zlib.Packer(level: Int := 6)`](zlib.md#packer): Makes bytes smaller that come in pieces.
+- [`add(data: [Int]): Bytes`](zlib.md#packeradd): Takes the next bytes, and gives what is ready, which often is nothing.
+- [`flush(): Bytes`](zlib.md#packerflush): Gives all that is needed to unpack what was added so far, at the cost of a few bytes.
+- [`end(): Bytes`](zlib.md#packerend): Gives the end of the stream.
+- [`zlib.Unpacker(most: Int? := none)`](zlib.md#unpacker): Unpacks a stream that comes in pieces.
+- [`add(data: [Int]): Bytes`](zlib.md#unpackeradd): Takes the next bytes, and gives what they make known.
+- [`end()`](zlib.md#unpackerend): Says that nothing more comes.
+
+## std/deflate
+
+Making bytes smaller without a sum behind them (RFC 1951), as zip files and WebSockets have it. [More](deflate.md)
+
+- [`deflate.pack(data: [Int], level: Int := 6): Bytes`](deflate.md#pack): The bytes made smaller.
+- [`deflate.unpack(data: [Int], most: Int? := none): Bytes`](deflate.md#unpack): The bytes that were packed.
+- [`deflate.unpack_at(data: [Int], at: Int := 0, most: Int? := none): List`](deflate.md#unpack_at): The stream that begins at data[at], whatever follows it, as `[bytes, the place behind it]`.
+- [`deflate.Packer(level: Int := 6, reach: Int := 32768)`](deflate.md#packer): Makes bytes smaller that come in pieces.
+- [`add(data: [Int]): Bytes`](deflate.md#packeradd): Takes the next bytes, and gives what is ready, which often is nothing.
+- [`flush(): Bytes`](deflate.md#packerflush): Gives all that is needed to unpack what was added so far.
+- [`end(): Bytes`](deflate.md#packerend): Gives the end of the stream.
+- [`forget()`](deflate.md#packerforget): Forgets what was added: what comes from now on copies nothing from before, so that it can be unpacked without that.
+- [`deflate.Unpacker(most: Int? := none)`](deflate.md#unpacker): Unpacks a stream that comes in pieces.
+- [`add(data: [Int]): Bytes`](deflate.md#unpackeradd): Takes the next bytes, and gives all that they make known.
+- [`end()`](deflate.md#unpackerend): Says that nothing more comes.
+- [`again(): Bytes`](deflate.md#unpackeragain): Goes on behind the end of a stream, with one that may copy from it, and gives what is in `rest`.
+- [`allow(most: Int?)`](deflate.md#unpackerallow): Allows `most` more bytes from now on, whatever came out before.
+
+## std/fetch
+
+Asking web servers for something, and sending them something (HTTP and HTTPS). [More](fetch.md)
+
+- [`fetch.Answer(head, what, address, most, announced, next, end)`](fetch.md#answer): What a server has answered.
+- [`read(most: Int := 65536): Bytes`](fetch.md#answerread): The next bytes, as soon as there are any and at most so many, and none at the end.
+- [`bytes(): Bytes`](fetch.md#answerbytes): The body: all of it, or what `read` has left.
+- [`text(): String`](fetch.md#answertext): The body as text, by the charset in the header content-type: UTF-8, or Latin-1 with the signs that Windows added.
+- [`json()`](fetch.md#answerjson): The value that the body has as JSON.
+- [`close()`](fetch.md#answerclose): Lets go of the connection.
+- [`fetch.Client(options := {})`](fetch.md#client): A client with settings, cookies and connections of its own.
+- [`get(address: String, options: Dict := {}): Answer`](fetch.md#clientget): Asks for what is at an address.
+- [`request(method: String, address: String, options: Dict := {}): Answer`](fetch.md#clientrequest): Asks with any method, and gives the whole answer.
+- [`save(address: String, path: String, options: Dict := {}): Answer`](fetch.md#clientsave): Saves what is at an address as a file, as the proc `save` does.
+- [`open(method: String, address: String, options: Dict := {}): Answer`](fetch.md#clientopen): Gives the answer before its body, as the proc `open` does.
+- [`close()`](fetch.md#clientclose): Closes the connections that wait.
+- [`fetch.get(address: String, options: Dict := {}): Answer`](fetch.md#get): Asks for what is at an address, and gives the whole answer.
+- [`fetch.head(address: String, options: Dict := {}): Answer`](fetch.md#head): Asks for the first lines of an answer only: whether something is there, how large, how old.
+- [`fetch.post(address: String, options: Dict := {}): Answer`](fetch.md#post): Sends something to an address: `json`, `form` or `body` among the options.
+- [`fetch.put(address: String, options: Dict := {}): Answer`](fetch.md#put): As `post`, with the method PUT: what is sent takes the place of what is there.
+- [`fetch.patch(address: String, options: Dict := {}): Answer`](fetch.md#patch): As `post`, with the method PATCH: what is sent changes a part of what is there.
+- [`fetch.delete(address: String, options: Dict := {}): Answer`](fetch.md#delete): Asks the server to remove what is at an address.
+- [`fetch.request(method: String, address: String, options: Dict := {}): Answer`](fetch.md#request): Asks with any method, such as `"OPTIONS"`, and gives the whole answer.
+- [`fetch.open(method: String, address: String, options: Dict := {}): Answer`](fetch.md#open): Gives the answer as soon as its first lines are there, for what is too large for the memory or never ends.
+- [`fetch.save(address: String, path: String, options: Dict := {}): Answer`](fetch.md#save): Saves what is at an address as a file.
+
+## std/http
+
+A web server: pages, files and services for other programs. [More](http.md)
+
+- [`http.text(status: Int, body: String): Dict`](http.md#text): Plain text.
+- [`http.html(status: Int, body: String): Dict`](http.md#html): A page.
+- [`http.json(status: Int, value): Dict`](http.md#json): Any value, as JSON.
+- [`http.bytes(status: Int, content_type: String, body: [Int]): Dict`](http.md#bytes): Bytes, with a content type: a picture that was made here, say.
+- [`http.empty(status: Int): Dict`](http.md#empty): An answer without a body, such as 204.
+- [`http.response(status: Int, headers: Dict, body: String | [Int]): Dict`](http.md#response): Just what you say.
+- [`http.redirect(status: Int, location: String): Dict`](http.md#redirect): "It is over there." 303 is for after a form, 302 for now, and 301 and 308 for ever: browsers remember those.
+- [`http.error_page(status: Int, detail: String := ""): Dict`](http.md#error_page): The small page that the server itself sends for an error.
+- [`http.send_file(req: Dict, path: String, options: Dict := {}): Dict`](http.md#send_file): A file from the disk, with all that `app.files` does for one: its type, 304, parts of it.
+- [`http.pending(): Dict`](http.md#pending): "The answer comes later." Keep the request, and give the answer to `app.respond`.
+- [`http.stream(status: Int, headers: Dict := {}): Dict`](http.md#stream): An answer in pieces: the head goes out now, `app.send` sends a piece, and `app.finish` ends it.
+- [`http.header(req: Dict, name: String): String`](http.md#header): A header by its name in any case, or `""` when it was not sent.
+- [`http.body_text(req: Dict): String`](http.md#body_text): The body as text.
+- [`http.body_json(req: Dict)`](http.md#body_json): The value that was sent as JSON.
+- [`http.form(req: Dict): {String}`](http.md#form): The fields of a form that a page has sent with POST.
+- [`http.form_all(req: Dict): {[String]}`](http.md#form_all): The same with all the values of each field, for boxes to tick and lists to choose several from.
+- [`http.files(req: Dict): [Dict]`](http.md#files): The files that a page has sent in a form with `enctype="multipart/form-data"`, each as `{field, name, type, body}`: the field of the form, the name that the file has there, what it is said to be, and its bytes.
+- [`http.cookies(req: Dict): {String}`](http.md#cookies): The cookies that came with the request.
+- [`http.set_cookie(res: Dict, name: String, value: String, options: Dict := {}): Dict`](http.md#set_cookie): Gives a cookie along with an answer, and gives the answer back.
+- [`http.get(d, key: String := "", other := none)`](http.md#get): `d[key]`, or `other` when there is no such key: for `req.query` and forms.
+- [`http.html_escape(s: String): String`](http.md#html_escape): Text so that it means nothing in HTML, also between quotes of either kind.
+- [`http.url_decode(s: String, plus: Bool := false): String`](http.md#url_decode): `%20` and the like back into what they stand for.
+- [`http.url_encode_path(s: String): String`](http.md#url_encode_path): A path so that it can stand in an address.
+- [`http.parse_query(s: String): {String}`](http.md#parse_query): What stands behind the `?` of an address, as a dict.
+- [`http.parse_query_all(s: String): {[String]}`](http.md#parse_query_all): The same with all the values of each name.
+- [`http.http_date(ms: Int): String`](http.md#http_date): A time as headers have it, from milliseconds since 1970.
+- [`http.parse_http_date(s: String): Int`](http.md#parse_http_date): The other way, in seconds since 1970; -1 when it is no such date.
+- [`http.reason(status: Int): String`](http.md#reason): What a status is called.
+- [`http.server(options: Dict := {}): Server`](http.md#server): A server, which does nothing until `listen()`.
+- [`http.Server(loop_)`](http.md#server): What `server` gives.
+- [`get(pattern: String, handler: Proc): Bool`](http.md#serverget): Answers GET, and HEAD, for the paths of a pattern.
+- [`post(pattern: String, handler: Proc): Bool`](http.md#serverpost): Answers POST, as `get` does GET.
+- [`put(pattern: String, handler: Proc): Bool`](http.md#serverput): Answers PUT, as `get` does GET.
+- [`patch(pattern: String, handler: Proc): Bool`](http.md#serverpatch): Answers PATCH, as `get` does GET.
+- [`delete(pattern: String, handler: Proc): Bool`](http.md#serverdelete): Answers DELETE, as `get` does GET.
+- [`any(pattern: String, handler: Proc): Bool`](http.md#serverany): Answers all methods, as `get` does GET.
+- [`route(method: String, pattern: String, handler: Proc): Bool`](http.md#serverroute): Answers a method by its name, as `get` does GET.
+- [`files(prefix: String, folder: String, options: Dict := {}): Bool`](http.md#serverfiles): The files of a folder, below a path.
+- [`before(hook: Proc): Bool`](http.md#serverbefore): Runs before the routes, `proc(req)`.
+- [`after(hook: Proc): Bool`](http.md#serverafter): Sees every answer on its way out, `proc(req, res)`, and may give another one.
+- [`not_found(handler: Proc): Bool`](http.md#servernot_found): Answers for paths that no route has.
+- [`on_error(handler: Proc): Bool`](http.md#serveron_error): Is told when a handler fails, `proc(req, err)`, and may give the answer.
+- [`listen(): Bool`](http.md#serverlisten): Serves until the server is stopped: by `stop`, by Ctrl-C or by SIGTERM.
+- [`start(): Bool`](http.md#serverstart): For programs that do something else as well: `start()` begins to listen, and each `poll(ms)` serves for up to so long.
+- [`poll(ms: Int): Bool`](http.md#serverpoll): Serves for up to `ms`, see `start`.
+- [`stop(within_ms: Int? := none): Bool`](http.md#serverstop): Ends the server in good order: nobody new comes in, connections without a request are closed, and requests that have come in by now have `within_ms` (the option `shutdown_timeout_ms`) to be answered.
+- [`running(): Bool`](http.md#serverrunning): Is it running?
+- [`port(): Int`](http.md#serverport): The port, which is the real one after `start()` also with the option `port: 0`.
+- [`respond(req: Dict, res: Dict): Bool`](http.md#serverrespond): The answer to a request whose handler has returned `pending()`.
+- [`send(req: Dict, data: String | [Int]): Bool`](http.md#serversend): One more piece of a `stream`: a text or a byte list.
+- [`finish(req: Dict): Bool`](http.md#serverfinish): The end of a `stream`.
+- [`backlog(req: Dict): Int`](http.md#serverbacklog): How many bytes the client has not taken yet.
+- [`timer(ms: Int, work: Proc): Int`](http.md#servertimer): Calls `work()` once, in `ms`.
+- [`every(ms: Int, work: Proc): Int`](http.md#serverevery): Calls `work()` every `ms`.
+- [`cancel(id: Int): Bool`](http.md#servercancel): Ends a timer.
+- [`stats(): Dict`](http.md#serverstats): `{connections, accepted, refused, requests, draining}`.
+- [`options(): Dict`](http.md#serveroptions): The options in use.
+
+## std/websocket
+
+Connections over which both sides send messages at any time, as web pages have them (WebSockets, RFC 6455). [More](websocket.md)
+
+- [`websocket.Engine(is_client: Bool, options: Dict := {})`](websocket.md#engine): The protocol alone, without a connection: it takes the bytes that came and gives the bytes to send.
+- [`websocket.Socket(c, engine: engines.Engine, options: Dict, name: String, place: String, early: Bytes)`](websocket.md#socket): A WebSocket that is open.
+- [`receive(ms: Int? := none)`](websocket.md#socketreceive): The next message: a String or Bytes, or `none` when the other side has closed; `code` and `reason` then say why.
+- [`send(message: String | List | Proc)`](websocket.md#socketsend): Sends a message: a String as a text, a list of numbers as bytes.
+- [`ping()`](websocket.md#socketping): Asks the other side whether it is there.
+- [`close(code: Int := 1000, reason: String := "")`](websocket.md#socketclose): Ends it.
+- [`websocket.connect(address: String, options: Dict := {}): Socket`](websocket.md#connect): Opens a WebSocket at an address that begins with ws:// or wss://, which is the one over TLS.
+- [`websocket.handshake(request: Dict, options: Dict := {}): Dict`](websocket.md#handshake): Says whether a request may become a WebSocket, and what to answer: the server's side of the beginning without a connection, for servers that read requests themselves.
+- [`websocket.accept(c, request: Dict? := none, options: Dict := {}): Socket`](websocket.md#accept): The server's side: makes a WebSocket of a connection that came.
+
+## std/tls
+
+Connections that nobody on the way can read or change (TLS 1.3 and 1.2). [More](tls.md)
+
+- [`tls.Connection(bottom, engine, host: String)`](tls.md#connection): A connection with TLS on top of another one.
+- [`read(most: Int := 65536): Bytes`](tls.md#connectionread): The bytes that have come, as soon as there are any, and at most so many.
+- [`write(data: String | List)`](tls.md#connectionwrite): Sends all of a text or of bytes.
+- [`finish()`](tls.md#connectionfinish): Says that nothing more will be written.
+- [`waiting(ms: Int := 0): Bool`](tls.md#connectionwaiting): Whether `read` has an answer without waiting: something has come, or the end.
+- [`close()`](tls.md#connectionclose): Ends it, and the connection below as well.
+- [`tls.client(host: String, options: Dict := {}): clients.Client`](tls.md#client): The engine of a client for the server `host`, with the options of `connect`, for programs that move the bytes themselves.
+- [`tls.start(c, host: String, options: Dict := {}): Connection`](tls.md#start): TLS on top of a connection that is there already, with the options of `connect`.
+- [`tls.connect(host: String, port: Int, options: Dict := {}): Connection`](tls.md#connect): A connection to a port of a host, once it is secure.
+- [`tls.Server(options: Dict)`](tls.md#server): What a server needs for all its connections, with the files read.
+- [`engine(): servers.Server`](tls.md#serverengine): The engine for one client, for programs that move the bytes themselves.
+- [`start(c): Connection`](tls.md#serverstart): The secure connection to a client that came.
+- [`tls.server(options: Dict): Server`](tls.md#server): The settings of a server.
+- [`tls.self_signed(names: [String] := ["localhost", "127.0.0.1", "::1"], days: Int := 365): Dict`](tls.md#self_signed): A certificate for these names and addresses, and its key, to try things out with.
+
+## std/net
+
+Connections to other programs, on this computer and on others (TCP). [More](net.md)
+
+- [`net.Connection(handle, host, port, options)`](net.md#connection): A connection.
+- [`read(most: Int := 65536): Bytes`](net.md#connectionread): The bytes that have come, as soon as there are any, and at most so many.
+- [`write(data: String | List)`](net.md#connectionwrite): Sends all of a text or of bytes.
+- [`finish()`](net.md#connectionfinish): Says that nothing more will be written: the other side reads the end.
+- [`waiting(ms: Int := 0): Bool`](net.md#connectionwaiting): Whether `read` has an answer without waiting: something has come, or the end.
+- [`close()`](net.md#connectionclose): Ends it for both directions.
+- [`net.connect(host: String, port: Int, options: Dict := {}): Connection`](net.md#connect): A connection to a port of a host.
+- [`net.Listener(handle, host, port, options)`](net.md#listener): Waits for connections at a port.
+- [`accept(ms: Int? := none): Connection`](net.md#listeneraccept): The next connection.
+- [`close()`](net.md#listenerclose): Ends it.
+- [`net.listen(port: Int, options: Dict := {}): Listener`](net.md#listen): Waits for connections at a port.
+- [`net.pair(): [Connection]`](net.md#pair): Two connections, `[a, b]`: what is written to one is read from the other.
+
+## std/url
+
+Addresses of the web, taken apart and put together. [More](url.md)
+
+- [`url.encode_component(s: String): String`](url.md#encode_component): A text as it can stand in any part of an address: all but letters, digits and `-._~` becomes `%` and two digits for each byte.
+- [`url.decode_component(s: String): String`](url.md#decode_component): The way back.
+- [`url.parse_query_pairs(qs: String): [[String]]`](url.md#parse_query_pairs): What stands behind the `?` of an address, as pairs of a name and a value.
+- [`url.parse_query(qs: String): {String}`](url.md#parse_query): The same as a dict.
+- [`url.build_query(params: Dict | List): String`](url.md#build_query): The way back, from a dict or from pairs.
+- [`url.parse(raw_url: String): Dict`](url.md#parse): An address taken apart: `{scheme, userinfo, host, port, path, query, fragment}`.
+- [`url.format(parts: Dict): String`](url.md#format): An address out of its parts.
+- [`url.join(base: String, reference: String): String`](url.md#join): What `reference` means on a page at the address `base`, as a link there or in the answer of a server: RFC 3986, section 5.2.
 
 ## std/sqlite
 

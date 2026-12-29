@@ -1,0 +1,169 @@
+;;;omg
+
+# std/tls/answers.omg: the word of an authority on one certificate, whether it was taken back
+# (OCSP, RFC 6960). A part of std/tls.
+#
+# An answer is signed and good for some days, so it does not matter who hands it over. A
+# server fetches the one about itself and sends it along in the handshake: "stapling". A
+# certificate may even demand that ("must staple").
+#
+# Nobody is asked from here: that would tell the authority who visits which server.
+
+import "../crypto.omg" as crypto
+import "der.omg" as der
+import "x509.omg" as x509
+
+# Clocks differ a little: an answer may be from this many seconds in the future.
+alloc CLOCK_ERROR := 300
+
+# The elements inside element t. Nothing here has many. The limit keeps those who send eight
+# megabytes of tiny elements from filling the memory with their places.
+alloc MOST_INSIDE := 100
+
+proc inside(b, t: [Int]): [List] { return der.elements(b, t[1], t[2], MOST_INSIDE) }
+
+# The one element inside element t.
+proc within(b, t: [Int]): [Int] {
+    alloc parts := inside(b, t)
+    if length(parts) != 1 { der.broken() }
+    return parts[0]
+}
+
+# An element's bytes without tag and length.
+proc content(b, t: [Int]): [Int] { return b[t[1]:t[2]] }
+
+# The bytes of a signature (a "bit string" of whole bytes).
+proc signature_at(b, t: [Int]): [Int] {
+    if t[0] != 0x03 or t[2] <= t[1] or b[t[1]] != 0 { der.broken() }
+    return b[t[1] + 1:t[2]]
+}
+
+# [kind, hash] of the signature method in element t, as x509.method_at.
+proc method_of(b, t: [Int]): [String] {
+    if t[2] - t[1] > 200 { der.broken() }
+    return x509.method_at(b, t)
+}
+
+# An extension: [identifier, critical, its value's element].
+proc extension_at(b, t: [Int]): List {
+    alloc parts := inside(b, t)
+    alloc n := length(parts)
+    if n < 2 or n > 3 or parts[n - 1][0] != 0x04 { der.broken() }
+    return [der.oid(b, parts[0][1], parts[0][2]), n == 3 and b[parts[1][1]] != 0, parts[n - 1]]
+}
+
+# Who may sign an answer: the authority `by` itself, and whom it gave a certificate for just
+# this work, which then lies beside the answer. What lies there is the server's choice, so not
+# many are looked at.
+proc _signers(b, certs: [List], by: Dict, now: Int): [Dict] {
+    alloc out := [by]
+    for t in certs[:4] {
+        alloc c := x509.parse(b[t[3]:t[2]])
+        if c != none and c.issuer == by.subject and c.eku != false and "1.3.6.1.5.5.7.3.9" in c.eku {
+            alloc current := c.not_before <= now + CLOCK_ERROR and now <= c.not_after
+            if current and not c.unknown and (c.usage < 0 or (c.usage & 0x80) != 0) and x509.signed_by(c, by) { append(out, c) }
+        }
+    }
+    return out
+}
+
+# Whether an answer's name for a certificate means certificate c, which `by` issued.
+proc _means(b, id: [Int], c: Dict, by: Dict): Bool {
+    alloc parts := inside(b, id)
+    if length(parts) != 4 or content(b, parts[3]) != c.serial { return false }
+    alloc alg := inside(b, parts[0])
+    alloc kind := der.oid(b, alg[0][1], alg[0][2])
+    # SHA-1 is only a short name for the authority here, and nothing hangs on it
+    alloc name := kind == "1.3.14.3.2.26" ? "sha1" : x509.hash_name(kind)
+    return name != "" and content(b, parts[1]) == crypto.hash(name, c.issuer) and content(b, parts[2]) == crypto.hash(name, by.key)
+}
+
+alloc _NOTHING := ["", 0, 0]
+
+proc _read(b, c: Dict, by: Dict, now: Int): List {
+    alloc top := inside(b, der.only(b, 0x30))
+    # 0 is "successful"; the others are excuses, and carry no signature
+    if content(b, top[0]) != to_bytes([0]) or length(top) != 2 { return _NOTHING }
+    alloc wrapped := inside(b, within(b, top[1]))
+    if length(wrapped) != 2 or der.oid(b, wrapped[0][1], wrapped[0][2]) != "1.3.6.1.5.5.7.48.1.1" { return _NOTHING }
+    # from here on it is the "basic" answer inside
+    b := content(b, wrapped[1])
+    alloc parts := inside(b, der.only(b, 0x30))
+    alloc certs := []
+    if length(parts) == 4 and parts[3][0] == 0xA0 {
+        certs := inside(b, within(b, parts[3]))
+    } elif length(parts) != 3 {
+        der.broken()
+    }
+    alloc f := inside(b, parts[0])
+    # maybe a version, then who answers, and when. The signature will tell whether it is one
+    # of those who may; the name adds nothing to that
+    alloc i := f[0][0] == 0xA0 ? 3 : 2
+    if length(f) > i + 1 {
+        for e in inside(b, within(b, f[i + 1])) { if extension_at(b, e)[1] { return _NOTHING } }
+    }
+    for one in inside(b, f[i]) {
+        alloc s := inside(b, one)
+        if not _means(b, s[0], c, by) { continue }
+        alloc from := der.time_of(b, s[2])
+        alloc until := 0
+        for part in s[3:] {
+            if part[0] == 0xA0 {
+                until := der.time_of(b, within(b, part))
+            } else {
+                for e in inside(b, within(b, part)) { if extension_at(b, e)[1] { return _NOTHING } }
+            }
+        }
+        if from > now + CLOCK_ERROR or until < now { return _NOTHING }
+        # is it the authority who says so?
+        alloc method := method_of(b, parts[1])
+        alloc signed := b[parts[0][3]:parts[0][2]]
+        alloc believed := false
+        for who in _signers(b, certs, by, now) {
+            believed := believed or x509.verify(who, method[0], method[1], signed, signature_at(b, parts[2]))
+        }
+        if not believed { return _NOTHING }
+        if s[1][0] == 0x80 { return ["good", 0, from, until] }
+        if s[1][0] == 0xA1 {
+            alloc when := none
+            try { when := der.time_of(b, inside(b, s[1])[0]) } except _ { }
+            return ["revoked", when, from]
+        }
+        # "unknown": the authority has never heard of it
+        return _NOTHING
+    }
+    return _NOTHING
+}
+
+# What the answer b, in DER, says about certificate c, which `by` issued: [word, when, from].
+# The word is "good", "revoked" (then `when` says since when, or is none when that cannot be
+# read), or "" when the answer is of no use: damaged, signed by somebody else, out of date, or
+# about something else. `from` is when the authority said so, and after "good" comes until when it
+# holds. Times are in seconds since 1970.
+proc answer(b, c: Dict, by: Dict, now: Int): List {
+    try {
+        return _read(b, c, by, now)
+    } except _ {
+        return _NOTHING
+    }
+}
+
+# What the server sent along (an answer, or none) about the first certificate of `chain`,
+# which is checked already: [why not or none, proof]. proof is the time from which the
+# authority's word is that it is good, or none.
+proc stapled(chain: [Dict], sent, now: Int): List {
+    alloc c := chain[0]
+    alloc said := sent != none and length(chain) > 1 ? answer(sent, c, chain[1], now) : _NOTHING
+    if said[0] == "revoked" { return [revoked(c, said[1]), none] }
+    if said[0] != "good" and c.must_staple {
+        return [["its certificate promises proof that it was not revoked, and the server sent none"], none]
+    }
+    return [none, said[0] == "good" ? said[2] : none]
+}
+
+# The reason against certificate c, revoked at `when` (none when that is not known).
+proc revoked(c: Dict, when: Int?): List {
+    alloc name := c.subject_text == "" and length(c.names) > 0 ? c.names[0] : c.subject_text
+    if when == none { return ["its certificate ({1}) was revoked by {2}", name, c.issuer_text] }
+    return ["its certificate ({1}) was revoked by {2} on {3}", name, c.issuer_text, when]
+}

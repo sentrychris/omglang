@@ -1,0 +1,393 @@
+;;;omg
+
+# std/fetch/wire.omg: a part of std/fetch, nothing is promised about it.
+#
+# HTTP/1.1 (RFC 9112) on one connection, from the side of the client: a request goes out,
+# and an answer comes in, piece by piece. It needs something with read, write and close,
+# and does not know how that gets its bytes.
+#
+# What a server sends is never believed. Each thing in here that grows has an end, and
+# whatever could be read in two ways is an error: NetError.Http when the answer is not what
+# the rules allow, NetError.Closed when the connection ends in the middle of it.
+
+import "../http/utf8.omg" as utf8
+
+alloc PIECE := 65536
+alloc MOST_HEAD := 262_144      # bytes of the first lines of an answer, with those of 1xx answers before it and what stands behind the last chunk
+alloc MOST_LINES := 1000        # and how many of them
+alloc MOST_INTERIM := 20        # 1xx answers before the real one
+alloc MOST_LINE := 4096         # bytes of the line that says how long a chunk is
+alloc MOST_EXCESS := 16_384     # bytes in all of those lines that nobody needs
+
+proc _bad(text) { raise("NetError.Http", text) }
+proc _ended(text) { raise("NetError.Closed", text) }
+
+# Which bytes may stand in the name of a header, and in a method (a "token").
+proc _tokens() {
+    alloc t := list_repeat(false, 256)
+    for c in 48..=57 { t[c] := true }
+    for c in 65..=90 { t[c] := true }
+    for c in 97..=122 { t[c] := true }
+    for c in "!#$%&'*+-.^_`|~" { t[ascii(c)] := true }
+    return t
+}
+alloc TOKEN := _tokens()
+
+proc is_token(text: String): Bool {
+    for b in string_bytes(text) { if not TOKEN[b] { return false } }
+    return text != ""
+}
+
+# The beginning of something strange, for an error: it gives no orders to a terminal.
+proc shown(b: Bytes, most: Int): String {
+    alloc out := []
+    for c in utf8.either(b[:most * 4]) {
+        if length(out) == most { break }
+        alloc n := ascii(c)
+        append(out, n < 32 or n > 126 and n < 160 ? " " : c)
+    }
+    return "'" + list_join(out, "") + "'"
+}
+
+# Is `word` one of the words in "close, Upgrade"?
+proc says(value: String, word: String): Bool {
+    alloc from := 0
+    alloc b := string_bytes(value + ",")
+    for i, c in b {
+        if c != 44 { continue }
+        if _small(_trimmed(b, from, i)) == word { return true }
+        from := i + 1
+    }
+    return false
+}
+
+proc _trimmed(b: Bytes, from: Int, to: Int): Bytes {
+    loop from < to and (b[from] == 32 or b[from] == 9) { from += 1 }
+    loop to > from and (b[to - 1] == 32 or b[to - 1] == 9) { to -= 1 }
+    return b[from:to]
+}
+
+proc _small(b: Bytes): String {
+    for i, c in b { if c >= 65 and c <= 90 { b[i] := c + 32 } }
+    return bytes_to_string(b)
+}
+
+# The number that these digits are, or -1 for everything else.
+proc _number(b: Bytes): Int {
+    if length(b) == 0 or length(b) > 18 { return -1 }
+    alloc n := 0
+    for c in b {
+        if c < 48 or c > 57 { return -1 }
+        n := n * 10 + c - 48
+    }
+    return n
+}
+
+class Wire {
+    # `c` is a connection. With `looks`, whether something has come can be asked by
+    # c.waiting() while a long request is on its way.
+    proc init(c, looks) {
+        self.c := c
+        self.looks := looks
+        self.b := to_bytes([])          # what has come and was not used yet: from p on
+        self.p := 0
+        self.own := false               # is it a list that nobody else has?
+        self.came := false              # has anything of the present answer come?
+        self.clean := true              # did the last line end with CR and LF, and not only LF?
+        self.upgrade := false           # may the answer go over to another protocol?
+        self.room := 0                  # how much the first lines may still take
+        self.lines := 0
+    }
+
+    # What has come behind the answer, for whoever takes over the connection.
+    proc rest(): Bytes {
+        alloc out := self.b[self.p:]
+        self.p := length(self.b)
+        return out
+    }
+
+    # Is nothing left of the answers before?
+    proc is_empty(): Bool { return self.p == length(self.b) }
+
+    proc fill(): Bool {
+        alloc more: Bytes := self.c.read(PIECE)
+        if length(more) == 0 { return false }
+        self.came := true
+        if self.p == length(self.b) {
+            self.b := more
+            self.p := 0
+            self.own := false
+        } elif self.own and length(more) < 4096 {
+            # Somebody who sends one byte at a time must not make us copy all of it each time.
+            alloc b: Bytes := self.b
+            for c in more { append(b, c) }
+        } else {
+            self.b := self.b[self.p:] + more
+            self.p := 0
+            self.own := true
+        }
+        return true
+    }
+
+    # At most `most` bytes, none at the end.
+    proc piece(most: Int): Bytes {
+        if self.p == length(self.b) and not self.fill() { return to_bytes([]) }
+        alloc from := self.p
+        alloc end := length(self.b)
+        alloc out := self.b
+        if from == 0 and end <= most {
+            self.b := to_bytes([])
+            self.p := 0
+            return out
+        }
+        self.p := end - from > most ? from + most : end
+        return out[from:self.p]
+    }
+
+    # A line without its end, or none when the connection ends instead.
+    proc line(most: Int): Bytes? {
+        alloc seen := 0
+        loop true {
+            alloc b: Bytes := self.b
+            alloc n := length(b)
+            alloc from := self.p
+            alloc i := from + seen
+            loop i < n and b[i] != 10 { i += 1 }
+            seen := i - from
+            if seen > most { _bad("the answer has a line that is too long") }
+            if i < n {
+                self.p := i + 1
+                self.clean := i > from and b[i - 1] == 13
+                return b[from:self.clean ? i - 1 : i]
+            }
+            if not self.fill() {
+                if seen > 0 { _ended("the connection ended in the middle of a line") }
+                return none
+            }
+        }
+    }
+
+    # One of the first lines, or of those behind the last chunk.
+    proc _head_line(): Bytes? {
+        alloc l := self.line(self.room)
+        if l == none { return none }
+        self.room -= length(l) + 2
+        self.lines += 1
+        if self.room < 0 or self.lines > MOST_LINES { _bad("the first lines of the answer are too long") }
+        return l
+    }
+
+    # The headers that follow, [[name, value], ...] with names in small letters.
+    proc fields(): List {
+        alloc out := []
+        loop true {
+            alloc l: Bytes? := self._head_line()
+            if l == none { _ended("the connection ended in the middle of the first lines of the answer") }
+            alloc n := length(l)
+            if n == 0 { return out }
+            for c in l { if c < 32 and c != 9 or c == 127 { _bad(f"there is a control character in the first lines of the answer: {shown(l, 60)}") } }
+            if l[0] == 32 or l[0] == 9 {
+                # An old way to go on with the line before.
+                if length(out) == 0 { _bad(f"the answer has a header without a name: {shown(l, 60)}") }
+                alloc last := out[length(out) - 1]
+                last[1] := last[1] + " " + utf8.either(_trimmed(l, 0, n))
+                continue
+            }
+            alloc i := 0
+            loop i < n and TOKEN[l[i]] { i += 1 }
+            if i == 0 or i == n or l[i] != 58 { _bad(f"the answer has something that is no header: {shown(l, 60)}") }
+            append(out, [_small(l[:i]), utf8.either(_trimmed(l, i + 1, n))])
+        }
+    }
+
+    # {version, status, reason, list}, one of them, also 1xx.
+    proc head(): Dict {
+        alloc l: Bytes? := self._head_line()
+        if l == none { _ended("the connection ended before an answer came") }
+        alloc n := length(l)
+        alloc good := n >= 12 and bytes_to_string(l[:7]) == "HTTP/1." and l[7] >= 48 and l[7] <= 57 and l[8] == 32 and (n == 12 or l[12] == 32)
+        alloc status := good ? _number(l[9:12]) : -1
+        if status < 100 { _bad(f"what answered does not speak HTTP/1.1, it says {shown(l, 60)}") }
+        for c in l { if c < 32 and c != 9 or c == 127 { _bad("there is a control character in the first line of the answer") } }
+        alloc reason := n > 13 ? utf8.either(_trimmed(l, 13, n)) : ""
+        return {version: l[7] - 48, status: status, reason: reason, list: self.fields()}
+    }
+
+    # The answer to a request with this method: {status, reason, list, headers, body}.
+    proc answer(method: String): Dict {
+        self.room := MOST_HEAD
+        self.lines := 0
+        alloc interim := 0
+        loop true {
+            alloc h := self.head()
+            if h.status == 101 and not self.upgrade { _bad("the answer goes over to another protocol, which nobody asked for") }
+            if h.status >= 200 or h.status == 101 {
+                h.headers := {}
+                for [name, value] in h.list { h.headers[name] := has_key(h.headers, name) ? h.headers[name] + ", " + value : value }
+                h.body := Body(self, method, h)
+                return h
+            }
+            interim += 1
+            if interim > MOST_INTERIM { _bad("the answer does not begin, there are only interim ones") }
+        }
+    }
+
+    # Sends the first lines, and what goes with them: none, bytes, or a proc that gives the
+    # next piece, empty at the end. That one is sent in chunks, or, when its `size` is known
+    # (not none), as it is.
+    #
+    # The result is "" when all of it went out, else the error that says why not: the server
+    # ended the connection, and may have answered before that. When an answer comes early that
+    # says that something is wrong, the rest is not sent either.
+    proc send(head: String, body, size: Int?): String {
+        self.came := false
+        alloc first: Bytes := string_bytes(head)
+        if type_of(body) == 5 and length(body) <= PIECE {
+            first := first + body
+            body := none
+        }
+        alloc sent := 0
+        alloc why := self._write(first)
+        loop why == "" and body != none {
+            alloc piece := none
+            if type_of(body) == 5 {
+                if sent == length(body) { break }
+                piece := body[sent:sent + PIECE]
+            } else {
+                piece := to_bytes(body())
+                if size != none and (sent + length(piece) > size or length(piece) == 0 and sent < size) {
+                    raise("ValueError", f"fetch: the header content-length says {size} bytes, and the body has {length(piece) == 0 ? "" + sent : "more"}")
+                }
+                if length(piece) == 0 { return size == none ? self._write(string_bytes("0\r\n\r\n")) : "" }
+            }
+            sent += length(piece)
+            why := self._write(type_of(body) == 5 or size != none ? piece : string_bytes(f"{length(piece):x}\r\n") + piece + to_bytes([13, 10]))
+            if why == "" and self._is_refused() { return "NetError.Closed: the server did not want all of it" }
+        }
+        return why
+    }
+
+    proc _write(b: Bytes): String {
+        try { self.c.write(b) } except e: NetError {
+            # Silence says nothing about whether the server has answered.
+            if str_find(e, "NetError.Timeout:") == 0 { raise() }
+            return e
+        }
+        return ""
+    }
+
+    proc _is_refused(): Bool {
+        if not self.looks or not self.c.waiting() { return false }
+        if length(self.b) - self.p < 12 { self.fill() }
+        return length(self.b) - self.p >= 12 and self.b[self.p + 9] >= 52
+    }
+}
+
+# What follows the first lines of an answer.
+class Body {
+    proc init(wire, method, head) {
+        self.wire := wire
+        self.over := false
+        self.chunked := false
+        self.left := -1                 # bytes that are still to come, of this chunk if there are chunks; -1: until the end of the connection
+        self.tail := false              # in chunks: is the end of the last one still to be read?
+        self.excess := 0
+        self.size := 0                  # bytes that have been read
+        if method == "CONNECT" and head.status // 100 == 2 {
+            # From here on it is the way to the server behind the proxy.
+            self.over := true
+            self.keep := true
+            return none
+        }
+        alloc said := has_key(head.headers, "connection") ? head.headers["connection"] : ""
+        self.keep := head.version == 0 ? says(said, "keep-alive") and not says(said, "close") : not says(said, "close")
+        alloc coded := has_key(head.headers, "transfer-encoding")
+        for [name, value] in head.list {
+            if name != "content-length" { continue }
+            # Several of them, or a row in one, are good only if all say the same.
+            alloc b := string_bytes(value + ",")
+            alloc from := 0
+            for i, c in b {
+                if c != 44 { continue }
+                alloc n := _number(_trimmed(b, from, i))
+                if n < 0 or self.left >= 0 and n != self.left { _bad(f"the answer says that it is {shown(string_bytes(head.headers[name]), 60)} bytes long") }
+                self.left := n
+                from := i + 1
+            }
+        }
+        if coded and self.left >= 0 { _bad("the answer says in two ways how long it is") }
+        if method == "HEAD" or head.status == 101 or head.status == 204 or head.status == 304 {
+            self.over := true
+            self.left := 0
+        } elif coded {
+            if _small(string_bytes(head.headers["transfer-encoding"])) != "chunked" { _bad(f"the answer comes in a way that is not known here: {shown(string_bytes(head.headers["transfer-encoding"]), 60)}") }
+            self.chunked := true
+            self.left := 0
+            # Something on the way that only knows HTTP/1.0 may have let these chunks pass by mistake.
+            if head.version == 0 { self.keep := false }
+        } elif self.left == 0 {
+            self.over := true
+        } elif self.left < 0 {
+            self.keep := false
+        }
+    }
+
+    # How many bytes the answer has, if it says so before it comes, else -1.
+    proc announced(): Int { return self.chunked ? -1 : (self.left < 0 ? -1 : self.size + self.left) }
+
+    # The next bytes, at most `most`, and none at the end.
+    proc next(most: Int): Bytes {
+        if self.chunked and self.left == 0 and not self.over { self._next_chunk() }
+        if self.over { return to_bytes([]) }
+        alloc b := self.wire.piece(self.left < 0 or self.left > most ? most : self.left)
+        if length(b) == 0 {
+            if self.left >= 0 { _ended(self.chunked ? "the connection ended before all of the answer had come" : f"the connection ended, {self.left} of {self.size + self.left} bytes are missing") }
+            self.over := true
+            return b
+        }
+        self.size += length(b)
+        if self.left > 0 {
+            self.left -= length(b)
+            self.over := self.left == 0 and not self.chunked
+        }
+        return b
+    }
+
+    proc _next_chunk() {
+        alloc w := self.wire
+        if self.tail {
+            alloc end: Bytes? := w.line(MOST_LINE)
+            if end == none { self._cut() }
+            if length(end) > 0 or not w.clean { _bad("a chunk of the answer is longer than it says") }
+        }
+        self.tail := true
+        alloc l: Bytes? := w.line(MOST_LINE)
+        if l == none { self._cut() }
+        alloc n := 0
+        alloc i := 0
+        loop i < length(l) {
+            alloc c := l[i]
+            alloc v := c >= 48 and c <= 57 ? c - 48 : (c >= 97 and c <= 102 ? c - 87 : (c >= 65 and c <= 70 ? c - 55 : -1))
+            if v < 0 { break }
+            # One digit more, and the number may be too large for an Int.
+            if i == 15 { _bad("the answer has a chunk that is too long") }
+            n := n * 16 + v
+            i += 1
+        }
+        alloc rest := _trimmed(l, i, length(l))
+        # A line end that some take for one and others do not is how answers are smuggled into others.
+        for c in rest { if c < 32 and c != 9 or c == 127 { rest := [0] } }
+        if i == 0 or not w.clean or length(rest) > 0 and rest[0] != 59 { _bad(f"the answer does not say how long its next chunk is, but {shown(l, 60)}") }
+        # Behind a ";" there can be more, which nobody uses. Much of it for few bytes is there to keep us busy.
+        self.excess += length(l) - 16 - 2 * n
+        if self.excess < 0 { self.excess := 0 }
+        if self.excess > MOST_EXCESS { _bad("the answer has more marks between its chunks than it needs") }
+        self.left := n
+        if n == 0 {
+            w.fields()
+            self.over := true
+        }
+    }
+
+    proc _cut() { _ended("the connection ended before all of the answer had come") }
+}

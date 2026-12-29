@@ -1,0 +1,1184 @@
+;;;omg
+
+# std/http/loop.omg: the connections of a server, all of them in one loop. A part of std/http,
+# not promised to anybody.
+#
+# Every socket is non-blocking, and the loop sleeps in tcp_poll until one of them can be read
+# or written, or a time is up. So a slow client holds up nobody else.
+
+import "answers.omg" as answers
+import "dates.omg" as dates
+import "packing.omg" as packing
+import "reading.omg" as reading
+import "routes.omg" as routes
+import "text.omg" as text
+
+# What a connection is doing.
+alloc HEAD := 0           # waiting for a request, or part-way through its head
+alloc BODY := 1           # reading a body whose length was announced
+alloc CHUNKED := 2        # reading a chunked body
+alloc WAITING := 3        # the handler has the request and has not answered yet
+alloc SENDING := 4        # a complete answer is on its way out
+alloc STREAM := 5         # an answer in pieces is open
+alloc LINGER := 6         # answered; reading and dropping what still arrives
+alloc CLOSED := 7
+
+alloc READ_SMALL := 16_384     # bytes asked of the socket while reading a head
+alloc READ_LARGE := 65_536     # ... and while reading a body
+alloc PIECE := 65_536          # a large answer goes out in pieces of this size,
+alloc QUICK_TURN := 1_048_576  # and after so many bytes it is somebody else's turn,
+alloc SLOW_TURN := 65_536      # or after so many that had to be packed or sealed. Either takes about a millisecond
+alloc LINGER_MS := 500
+alloc LINGER_BYTES := 1_048_576
+alloc FIRST_MS := 500          # for a first request, once the server is about to stop
+
+alloc OPTIONS := {
+    host: "127.0.0.1",
+    port: 8080,
+    tls: none,                          # what tls.server() gives
+    compress: none,                     # {gzip: gzip, zstd: zstd}: the modules that pack
+    hosts: none,                        # the names this server goes by; none: any
+    max_connections: 512,
+    max_connections_per_address: none,  # a quarter of max_connections
+    max_header_bytes: 16_384,           # request line and headers together
+    max_body_bytes: 1_048_576,
+    max_requests_per_connection: 1_000,
+    idle_timeout_ms: 15_000,            # an open connection with no request on it
+    header_timeout_ms: 10_000,          # from a request's first byte to the end of its headers
+    body_timeout_ms: 30_000,            # to the end of its body
+    write_timeout_ms: 30_000,           # a client that stops reading the answer
+    handler_timeout_ms: 60_000,         # a pending() that is never answered
+    shutdown_timeout_ms: 10_000,        # how long a stop waits for requests in flight
+    handle_signals: true,               # stop cleanly on Ctrl-C and SIGTERM
+    server_name: "omg-http",            # the header Server; "" to send none
+    log: true                           # true: the terminal, false: none, or a proc(line)
+}
+
+proc options_of(given: Dict): Dict {
+    for name in given { if not has_key(OPTIONS, name) { raise("ValueError", f"http: there is no option '{name}' for a server") } }
+    alloc o := {**OPTIONS, **given}
+    for name, usual in OPTIONS {
+        if type_of(usual) == 2 and name != "port" and (type_of(o[name]) != 2 or o[name] < 1) {
+            raise("ValueError", f"http: the option '{name}' is a number above 0")
+        }
+    }
+    if type_of(o.port) != 2 or o.port < 0 or o.port > 65535 { raise("ValueError", "http: the option 'port' is a number from 0 to 65535") }
+    o.compress := packing.check(o.compress)
+    if o.hosts != none { o.hosts := [text.lower(name) for name in o.hosts] }
+    if o.max_connections_per_address == none { o.max_connections_per_address := (o.max_connections + 3) // 4 }
+    return o
+}
+
+# The lines of a traceback without the first, and without the server's own way to the program.
+proc _of_program(trace: String): [String] {
+    alloc all := [line for line in text.split(trace, "\n") if line != ""][1:]
+    alloc from := 0
+    for i, line in all {
+        if not text.starts_with(line, "  File ") { continue }
+        from := i
+        if str_find(line, "loop.omg\", line ") < 0 and str_find(line, "routes.omg\", line ") < 0 { return all[i:] }
+        if str_find(line, ", in Loop.") < 0 and str_find(line, ", in Routes.") < 0 { return all[i:] }
+    }
+    return all[from:]
+}
+
+# Is this an answer, as handlers give it?
+proc _is_answer(v): Bool { return type_of(v) == 6 and has_key(v, "status") }
+
+# Whose connection it is, for counting: the address without its port. Somebody with IPv6 has
+# 2^64 addresses, so there the first half counts. "" for this computer itself.
+proc _whose(peer: String): String {
+    if peer[:4] == "127." or peer[:5] == "unix" or peer == "-" { return "" }
+    if peer[:1] != "[" {
+        alloc colon := str_find(peer, ":")
+        return colon < 0 ? peer : peer[:colon]
+    }
+    alloc all := peer[1:str_find(peer, "]")]
+    if all == "0:0:0:0:0:0:0:1" { return "" }
+    return list_join(text.split(all, ":")[:4], ":")
+}
+
+class Connection {
+    proc init(h, peer, whose, tls, now) {
+        self.h := h
+        self.peer := peer
+        self.whose := whose
+        self.state := HEAD
+        self.inbuf := to_bytes([])
+        self.scan := 0                  # where to go on looking for the end of the head
+        self.req := none
+        self.serial := 0                # of the request being served
+        self.need := 0                  # the length of its body
+        self.chunks := none             # or how it comes
+        self.out := []                  # [data, bytes] still to send
+        self.out_i := 0
+        self.out_off := 0
+        self.file := none               # the rest of the answer: a file,
+        self.source := none             # or a byte list
+        self.source_at := 0
+        self.left := 0                  # and how much of it
+        self.packer := none             # what makes it smaller
+        self.chunked := false           # does the answer go out in chunks?
+        self.want_read := true
+        self.want_write := false
+        self.deadline := 0
+        self.since := now               # when it last had nothing to do
+        self.started := 0               # when the current request's first byte came
+        self.served := 0
+        self.status := 0
+        self.body_bytes := 0
+        self.eof := false               # the client will send nothing more
+        self.close_after := false
+        self.linger := false
+        self.linger_left := 0
+        # With TLS all of `out` goes through an engine first, which gives `wire`.
+        self.tls := tls
+        self.tls_ready := tls != none and tls.ready
+        self.tls_begun := self.tls_ready      # has the client said anything to it?
+        self.wire := to_bytes([])
+        self.wire_at := 0
+    }
+}
+
+class Loop {
+    proc init(options: Dict) {
+        self.o := options_of(options)
+        self.routes := routes.Routes()
+        self.before := []
+        self.after := []
+        self.on_error := none
+        self.listener := none
+        self.port := self.o.port        # the real one, once it listens
+        self.conns := {}                # by their handles, which can be any numbers
+        self.nconns := 0
+        self.tls_trouble := none        # what was wrong with the newest certificate when we looked
+        self.whose := _whose            # (a test puts something else here)
+        self.addresses := {}            # how many connections each has
+        self.idle := false              # did a turn see a connection with nothing to do?
+        self.ready := []                # handles with input waiting that no poll will announce
+        self.timers := {}               # id -> [due, proc, interval or 0]
+        self.next_timer := 1
+        self.serial := 0
+        self.now := clock_ms()          # nobody sets this one: for how long to wait
+        self.clock_sec := -1
+        self.date_http := ""
+        self.date_log := ""
+        self.running := false
+        self.draining := false
+        self.drain_deadline := 0
+        self.last_look := false         # is there somebody to look at before the server stops?
+        self.accept_after := 0          # no accepting before this time (after it failed)
+        self.interrupts := 0
+        self.requests := 0
+        self.accepted := 0
+        self.refused := 0
+        self.tell_after := 0
+    }
+
+    # Bring self.now and the two date strings up to date.
+    proc clock(): Int {
+        self.now := clock_ms()
+        alloc today := time_ms()
+        alloc sec := today // 1000
+        if sec != self.clock_sec {
+            self.clock_sec := sec
+            self.date_http := dates.http_date(today)
+            self.date_log := dates.log_date(today)
+        }
+        return self.now
+    }
+
+    proc log(line: String) {
+        alloc sink := self.o.log
+        if sink == false { return none }
+        # What a client has sent is in these lines: it must not end one and begin another, nor
+        # say anything to a terminal.
+        line := text.printable(line)
+        if sink == true { emit line } else { sink(line) }
+        return none
+    }
+
+    # Something that whoever runs the server may want to know.
+    proc note(message: String) { return self.log(f"http: {message}") }
+
+    # Something is wrong with the program or with this computer. Without a proc for the log it goes
+    # to the error output, also when nobody wants a line for each request. After the message come
+    # the lines of a traceback, when there is one.
+    proc trouble(message: String, trace: String := "") {
+        alloc lines := [text.printable(f"http: {message}")]
+        if trace != "" { lines += [text.printable(line) for line in _of_program(trace)] }
+        if type_of(self.o.log) != 1 {
+            for line in lines { self.o.log(line) }
+            return none
+        }
+        try {
+            alloc err := file_open("/dev/stderr", "a")
+            defer file_close(err)
+            file_write(err, list_join(lines, "\n") + "\n")
+        } except _ { }
+    }
+
+    # --- connections -----------------------------------------------------------------------
+
+    proc close(c: Connection) {
+        if c.state == CLOSED { return none }
+        self._good_bye(c)
+        c.state := CLOSED
+        c.want_read := false
+        c.want_write := false
+        c.deadline := 0
+        self._let_go(c)
+        try { tcp_close(c.h) } except _ { }
+        dict_delete(self.conns, c.h)
+        self.nconns -= 1
+        if c.whose != "" {
+            self.addresses[c.whose] -= 1
+            if self.addresses[c.whose] == 0 { dict_delete(self.addresses, c.whose) }
+        }
+        return none
+    }
+
+    # The good-bye of TLS, so that the other side knows that nothing was cut off. All that matters
+    # says itself how long it is, so nobody waits for this.
+    proc _good_bye(c: Connection) {
+        if c.tls == none or not c.tls_ready or c.wire_at < length(c.wire) { return none }
+        c.tls_ready := false
+        try {
+            c.tls.finish()
+            alloc bye: Bytes := c.tls.take()
+            if length(bye) > 0 { tcp_write(c.h, bye) }
+        } except _ { }
+    }
+
+    # The rest of an answer is not needed any more.
+    proc _let_go(c: Connection) {
+        if c.file != none { try { file_close(c.file) } except _ { } }
+        c.file := none
+        c.source := none
+        c.packer := none
+        c.left := 0
+    }
+
+    proc _at(h: Int): Connection? { return has_key(self.conns, h) ? self.conns[h] : none }
+
+    # All connections, for a walk on the way of which some may be closed.
+    proc _all(): List {
+        alloc all := []
+        for _, c in self.conns { append(all, c) }
+        return all
+    }
+
+    # The connection a request arrived on, if it is still there and still on that request.
+    proc of(req: Dict): Connection? {
+        alloc c := self._at(req.conn)
+        return c == none or c.serial != req.serial ? none : c
+    }
+
+    proc _queue(c: Connection, data, size: Int) { append(c.out, [data, size]) }
+
+    # Bytes of the body, as they are or as a chunk.
+    proc _queue_body(c: Connection, b, size: Int) {
+        if size == 0 { return none }
+        c.body_bytes += size
+        if not c.chunked { return self._queue(c, b, size) }
+        alloc first := f"{hex(size)}\r\n"
+        if type_of(b) == 4 {
+            self._queue(c, f"{first}{b}\r\n", length(first) + size + 2)
+        } else {
+            self._queue(c, string_bytes(first) + b + string_bytes("\r\n"), length(first) + size + 2)
+        }
+    }
+
+    # The next piece of an answer that is not in memory as it goes out. false: all was there.
+    proc _refill(c: Connection): Bool {
+        if c.left == 0 { return false }
+        alloc want := c.left > PIECE ? PIECE : c.left
+        alloc piece := none
+        if c.file != none {
+            piece := file_read(c.file, want)
+            # It is shorter than it was when its length was announced. Nothing honest can follow.
+            if length(piece) == 0 { raise("ValueError", "the file shrank while it was being sent") }
+        } else {
+            piece := to_bytes(c.source[c.source_at:c.source_at + want])
+            c.source_at += want
+        }
+        c.left -= length(piece)
+        if c.packer != none {
+            piece := c.packer.add(piece)
+            if c.left == 0 { piece := piece + c.packer.end() }
+        }
+        self._queue_body(c, piece, length(piece))
+        if c.left == 0 {
+            if c.chunked { self._queue(c, "0\r\n\r\n", 5) }
+            self._let_go(c)
+        }
+        return true
+    }
+
+    # What the engine of TLS has for the network goes behind what is still waiting for it.
+    proc _take_wire(c: Connection) {
+        alloc more: Bytes := c.tls.take()
+        if length(more) == 0 { return none }
+        c.wire := c.wire_at == length(c.wire) ? more : c.wire[c.wire_at:] + more
+        c.wire_at := 0
+    }
+
+    # Send what is queued and what follows it, until the socket is full or there is nothing left;
+    # then move the connection on. Never raises: a connection that fails is closed.
+    proc _pump(c: Connection): Bool {
+        alloc drained := false
+        alloc moved := false
+        alloc turn := c.packer != none or c.tls != none ? SLOW_TURN : QUICK_TURN
+        try {
+            loop true {
+                if c.wire_at < length(c.wire) {
+                    alloc n := tcp_write(c.h, c.wire, c.wire_at)
+                    if n > 0 { moved := true }
+                    c.wire_at += n
+                    if c.wire_at < length(c.wire) { break }
+                    c.wire := to_bytes([])
+                    c.wire_at := 0
+                }
+                if c.out_i < length(c.out) {
+                    alloc item := c.out[c.out_i]
+                    if c.tls != none {
+                        if turn <= 0 { break }
+                        if item[1] <= PIECE {
+                            c.tls.write(item[0])
+                            turn -= item[1]
+                            c.out_i += 1
+                        } else {
+                            if type_of(item[0]) == 4 { item[0] := string_bytes(item[0]) }
+                            c.tls.write(item[0][c.out_off:c.out_off + PIECE])
+                            turn -= PIECE
+                            c.out_off += PIECE
+                            if c.out_off >= item[1] {
+                                c.out_i += 1
+                                c.out_off := 0
+                            }
+                        }
+                        self._take_wire(c)
+                        continue
+                    }
+                    alloc n := tcp_write(c.h, item[0], c.out_off)
+                    if n > 0 { moved := true }
+                    c.out_off += n
+                    if c.out_off < item[1] { break }
+                    c.out_i += 1
+                    c.out_off := 0
+                    continue
+                }
+                if length(c.out) > 0 { c.out := [] }
+                c.out_i := 0
+                if turn <= 0 and c.left > 0 { break }
+                alloc before := c.left
+                if not self._refill(c) {
+                    drained := true
+                    break
+                }
+                # What is only sealed counts when it is.
+                if c.tls == none or c.packer != none { turn -= before - c.left }
+            }
+        } except _ {
+            self.close(c)
+            return false
+        }
+        c.want_write := not drained
+        if c.state < SENDING { return true }          # the time for the request goes on
+        if not drained {
+            if moved or c.deadline == 0 { c.deadline := self.now + self.o.write_timeout_ms }
+            return true
+        }
+        if c.state == SENDING {
+            self._done(c)
+        } elif c.state == STREAM {
+            c.deadline := 0
+        }
+        return true
+    }
+
+    # The whole answer has gone out.
+    proc _done(c: Connection) {
+        if self.o.log != false {
+            alloc req := c.req
+            alloc host := c.peer
+            alloc colon := length(host) - 1
+            loop colon > 0 and host[colon] != ":" { colon -= 1 }
+            if colon > 0 { host := host[:colon] }
+            alloc took := c.started == 0 ? 0 : self.now - c.started
+            alloc target := str_find(req.target, "\"") < 0 ? req.target : list_join(text.split(req.target, "\""), "\\x22")
+            self.log(f"{host} - - [{self.date_log}] \"{req.method} {target} HTTP/{req.version}\" {c.status} {c.body_bytes} {took}ms")
+        }
+        self.requests += 1
+        c.served += 1
+        # Who has said good-bye may have sent more requests before.
+        if c.close_after or c.eof and length(c.inbuf) == 0 or self.draining {
+            if c.linger and not c.eof {
+                # The client may still be sending the request we refused. Closing now could
+                # reset the connection before it reads the answer, so take in and drop what comes
+                # for a moment.
+                c.state := LINGER
+                c.want_read := true
+                c.linger_left := LINGER_BYTES
+                c.deadline := self.now + LINGER_MS
+                c.inbuf := to_bytes([])
+                self._good_bye(c)
+                try { tcp_finish(c.h) } except _ { }
+            } else {
+                self.close(c)
+            }
+            return none
+        }
+        c.state := HEAD
+        c.req := none
+        c.serial := 0
+        c.scan := 0
+        c.started := 0
+        c.status := 0
+        c.body_bytes := 0
+        c.chunked := false
+        c.want_read := not c.eof
+        c.since := self.now
+        c.deadline := self.now + self.o.idle_timeout_ms
+        # The next request is here already (pipelining). No poll will announce it, so ask the
+        # loop to come back.
+        if length(c.inbuf) > 0 { append(self.ready, c.h) }
+    }
+
+    # --- answers -----------------------------------------------------------------------------
+
+    # Writes the answer `res` to the request the connection is on. May raise (a file that
+    # cannot be opened, a body of a wrong kind) before anything has been queued.
+    proc _send(c: Connection, res: Dict) {
+        alloc req := c.req
+        alloc status := res.status
+        if type_of(status) != 2 or status < 200 or status > 999 { raise("ValueError", f"http: {status} is no status of an answer") }
+        alloc bodyless := status == 204 or status == 304
+        alloc head_only := bodyless or req.method == "HEAD"
+        alloc close := c.close_after or c.eof and length(c.inbuf) == 0 or self.draining or not req.keep_alive
+        if c.served + 1 >= self.o.max_requests_per_connection { close := true }
+
+        alloc is_file := has_key(res, "file")
+        alloc is_stream := has_key(res, "stream")
+        alloc body := not is_file and not is_stream and has_key(res, "body") ? res.body : ""
+        alloc textual := type_of(body) == 4
+        alloc size := is_file or status == 304 and has_key(res, "length") ? res.length : (textual ? text.byte_length(body) : length(body))
+
+        alloc kind := none
+        alloc etag := none
+        alloc vary := ""
+        alloc ranges := false
+        alloc plain := not has_key(res, "compress") or res.compress != false
+        alloc lines := []
+        if has_key(res, "headers") {
+            for name, value in res.headers {
+                alloc key := text.lower(name)
+                if key == "connection" {
+                    if reading.has_token(text.lower(f"{value}"), "close") { close := true }
+                    continue
+                }
+                # The server works these out itself.
+                if key == "content-length" or key == "transfer-encoding" or key == "date" { continue }
+                if key == "content-type" { kind := value }
+                if key == "content-encoding" or key == "cache-control" and str_find(text.lower(f"{value}"), "no-transform") >= 0 { plain := false }
+                if key == "etag" {
+                    etag := value
+                } elif key == "vary" {
+                    vary := type_of(value) == 5 ? list_join(value, ", ") : value
+                } elif key == "accept-ranges" {
+                    ranges := true
+                } else {
+                    append(lines, answers.header_lines(name, value))
+                }
+            }
+        }
+        if kind == none and not bodyless and (size > 0 or is_stream) {
+            kind := textual ? "text/plain; charset=utf-8" : "application/octet-stream"
+            append(lines, f"Content-Type: {kind}\r\n")
+        }
+
+        # Smaller, if that is wanted and does something.
+        alloc packed := ""
+        if plain and length(self.o.compress) > 0 and kind != none and status != 204 and (is_stream or size >= packing.LEAST or status == 206) and packing.shrinks(kind) {
+            vary := vary == "" ? "Accept-Encoding" : (reading.has_token(text.lower(vary), "accept-encoding") or vary == "*" ? vary : vary + ", Accept-Encoding")
+            # Parts are of the file as it is.
+            if status != 206 { packed := packing.choose(has_key(req.headers, "accept-encoding") ? req.headers["accept-encoding"] : "", self.o.compress) }
+        }
+        alloc in_pieces := is_file or packed != "" and size > PIECE
+        # HTTP/1.0 has no chunks, and nobody knows how long this gets.
+        if in_pieces and packed != "" and req.version == "1.0" { packed := "" }
+        if packed != "" and etag != none and etag[:2] != "W/" { etag := "W/" + etag }
+        if etag != none { append(lines, answers.header_lines("ETag", etag)) }
+        if vary != "" { append(lines, answers.header_lines("Vary", vary)) }
+        if ranges and packed == "" { append(lines, "Accept-Ranges: bytes\r\n") }
+        if packed != "" and not bodyless { append(lines, f"Content-Encoding: {packed}\r\n") }
+
+        alloc chunked := false
+        if is_stream or in_pieces and packed != "" {
+            if req.version == "1.0" {
+                # The end of the answer is the end of the connection.
+                close := true
+            } elif not bodyless {
+                chunked := true
+                append(lines, "Transfer-Encoding: chunked\r\n")
+            }
+        } elif not bodyless {
+            if packed != "" {
+                body := packing.pack(packed, self.o.compress, to_bytes(body))
+                size := length(body)
+                textual := false
+            }
+            append(lines, f"Content-Length: {size}\r\n")
+        }
+        if close {
+            append(lines, "Connection: close\r\n")
+        } elif req.version == "1.0" {
+            append(lines, "Connection: keep-alive\r\n")
+        }
+        alloc server := self.o.server_name == "" ? "" : f"Server: {self.o.server_name}\r\n"
+        alloc head := f"HTTP/1.1 {status} {answers.reason(status)}\r\n{server}Date: {self.date_http}\r\n{list_join(lines, "")}\r\n"
+
+        # Everything that can fail has to happen before the state changes.
+        alloc file := none
+        alloc first := none
+        if is_file and not head_only and size > 0 {
+            file := file_open(res.file, "rb")
+            try {
+                if res.offset > 0 { file_seek(file, res.offset) }
+                if packed == "" {
+                    first := file_read(file, size > PIECE ? PIECE : size)
+                    if length(first) == 0 { raise("ValueError", "the file is shorter than it was") }
+                }
+            } except {
+                file_close(file)
+                raise()
+            }
+        }
+        alloc packer := packed != "" and not head_only and chunked ? packing.packer(packed, self.o.compress) : none
+
+        c.close_after := close
+        c.status := status
+        c.body_bytes := 0
+        c.state := is_stream and not head_only ? STREAM : SENDING
+        c.want_read := not c.eof and length(c.inbuf) < self.o.max_header_bytes
+        c.deadline := self.now + self.o.write_timeout_ms
+        c.chunked := chunked and not head_only
+        c.packer := packer
+        if head_only or is_stream or packer != none {
+            self._queue(c, head, text.byte_length(head))
+            if packer != none and not is_stream {
+                c.file := file
+                c.source := file == none ? to_bytes(body) : none
+                c.source_at := 0
+                c.left := size
+            }
+        } elif is_file {
+            # The head and the first piece of the file in one write.
+            alloc b := first == none ? string_bytes(head) : string_bytes(head) + first
+            self._queue(c, b, length(b))
+            if first != none {
+                c.body_bytes := length(first)
+                c.file := file
+                c.left := size - length(first)
+                if c.left == 0 { self._let_go(c) }
+            }
+        } elif textual {
+            c.body_bytes := size
+            if size <= PIECE {
+                self._queue(c, head + body, text.byte_length(head) + size)
+            } elif c.tls != none {
+                # In pieces, or all of it would be there a second time, sealed.
+                self._queue(c, head, text.byte_length(head))
+                c.source := string_bytes(body)
+                c.source_at := 0
+                c.left := size
+                c.body_bytes := 0
+            } else {
+                self._queue(c, head, text.byte_length(head))
+                self._queue(c, body, size)
+            }
+        } elif size <= PIECE {
+            c.body_bytes := size
+            alloc b := string_bytes(head) + body
+            self._queue(c, b, length(b))
+        } else {
+            self._queue(c, head, text.byte_length(head))
+            c.source := body
+            c.source_at := 0
+            c.left := size
+        }
+    }
+
+    # Answer the request the connection is on with `res`, whatever it takes.
+    proc _respond(c: Connection, res) {
+        for hook in self.after {
+            try {
+                alloc changed := hook(c.req, res)
+                if _is_answer(changed) { res := changed }
+            } except e { self.trouble(f"an after hook failed: {e}", traceback()) }
+        }
+        if not _is_answer(res) {
+            self.trouble(f"the handler for {c.req.method} {c.req.path} returned no response")
+            res := answers.error_page(500)
+        }
+        try { self._send(c, res) } except e {
+            self.trouble(f"cannot send the response for {c.req.method} {c.req.path}: {e}", traceback())
+            try { self._send(c, answers.error_page(has_key(res, "file") ? 403 : 500)) } except _ { return self.close(c) }
+        }
+        self._pump(c)
+    }
+
+    # Refuse the request being read: answer with an error and close.
+    proc _fail(c: Connection, status: Int, why: String) {
+        if c.req == none {
+            c.req := {
+                method: "-", target: "-", path: "-", query_string: "", version: "1.1",
+                keep_alive: false, headers: {}, params: {}, query: {}, body: to_bytes([]),
+                peer: c.peer, conn: c.h, serial: 0
+            }
+        }
+        if c.started == 0 { c.started := self.now }
+        c.close_after := true
+        c.linger := true
+        c.inbuf := to_bytes([])
+        self._respond(c, answers.error_page(status, why))
+        return false
+    }
+
+    # Run the handler for the request that has just been read in full.
+    proc _dispatch(c: Connection) {
+        alloc req := c.req
+        c.state := WAITING
+        c.deadline := self.now + self.o.handler_timeout_ms
+        c.want_read := not c.eof and length(c.inbuf) < self.o.max_header_bytes
+        alloc res := none
+        try { res := self._answer(req) } except e {
+            alloc theirs := text.starts_with(e, "BadRequest:") or text.starts_with(e, "BadRequest.")
+            if theirs {
+                alloc said := e[str_find(e, ":") + 1:]
+                res := {status: 400, headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}, body: text.trim(said) + "\n"}
+            } else {
+                self.trouble(f"{req.method} {req.path} failed: {e}", traceback())
+                res := answers.error_page(500)
+            }
+            alloc on_error := self.on_error
+            if on_error != none {
+                try {
+                    alloc custom := on_error(req, e)
+                    if _is_answer(custom) { res := custom }
+                } except e2 { self.trouble(f"the error handler failed too: {e2}", traceback()) }
+            }
+        }
+        # That took its time, which the log should show.
+        self.clock()
+        # The handler may have answered already through respond(), or the connection may be gone.
+        if c.state != WAITING or c.serial != req.serial { return none }
+        if type_of(res) == 6 and has_key(res, "pending") { return none }
+        self._respond(c, res)
+    }
+
+    proc _answer(req: Dict) {
+        for hook in self.before {
+            alloc early := hook(req)
+            if type_of(early) == 6 and (has_key(early, "status") or has_key(early, "pending")) { return early }
+        }
+        return self.routes.run(req)
+    }
+
+    # --- requests ------------------------------------------------------------------------------
+
+    # Take the head of a request out of the input, if all of it is there. true when the
+    # connection has moved on to the body.
+    proc _take_head(c: Connection): Bool {
+        alloc buf := c.inbuf
+        alloc n := length(buf)
+        if c.scan == 0 {
+            # Blank lines before a request are to be ignored.
+            alloc skip := 0
+            loop skip < n and (buf[skip] == 13 or buf[skip] == 10) { skip += 1 }
+            if skip > 0 {
+                buf := buf[skip:]
+                c.inbuf := buf
+                n := length(buf)
+            }
+        }
+        if n == 0 { return false }
+        if c.started == 0 {
+            c.started := self.now
+            c.deadline := self.now + self.o.header_timeout_ms
+        }
+        alloc most := self.o.max_header_bytes
+        alloc end := reading.find_head_end(buf, c.scan)
+        if end < 0 {
+            if n > most { return self._fail(c, 431, "the request headers are too large") }
+            c.scan := n < 2 ? 0 : n - 2
+            return false
+        }
+        if end > most { return self._fail(c, 431, "the request headers are too large") }
+        alloc req := reading.parse_head(buf, end)
+        c.inbuf := buf[end:]
+        c.scan := 0
+        if has_key(req, "error") { return self._fail(c, req.error, req.why) }
+        self.serial += 1
+        req.serial := self.serial
+        req.conn := c.h
+        req.peer := c.peer
+        req.secure := c.tls != none
+        if c.tls != none { req.tls := c.tls.info }
+        c.req := req
+        c.serial := req.serial
+
+        if self.o.hosts != none and not self._is_ours(req.host) { return self._fail(c, 421, "this server does not go by that name") }
+        alloc size := reading.body_size(req, self.o.max_body_bytes)
+        if type_of(size) == 6 { return self._fail(c, size.error, size.why) }
+        if has_key(req.headers, "expect") {
+            for part in text.split(text.lower(req.headers.expect), ",") { if not (text.trim(part) in ["100-continue", ""]) { return self._fail(c, 417, "") } }
+            # The client is waiting to hear that the body is welcome.
+            if req.headers.expect != "" and req.version == "1.1" and (size < 0 or length(c.inbuf) < size) {
+                self._queue(c, "HTTP/1.1 100 Continue\r\n\r\n", 25)
+                if not self._pump(c) { return false }
+            }
+        }
+        c.state := size < 0 ? CHUNKED : BODY
+        c.need := size
+        c.chunks := size < 0 ? reading.Chunks(self.o.max_body_bytes, self.o.max_header_bytes) : none
+        c.deadline := self.now + self.o.body_timeout_ms
+        return true
+    }
+
+    # Is a Host, with its port or without, one of the names in the option `hosts`?
+    proc _is_ours(host: String): Bool {
+        host := text.lower(host)
+        if host in self.o.hosts { return true }
+        alloc colon := length(host) - 1
+        loop colon >= 0 and host[colon] != ":" and host[colon] != "]" { colon -= 1 }
+        return colon >= 0 and host[colon] == ":" and host[:colon] in self.o.hosts
+    }
+
+    # Look at the input a connection has collected and act on at most one request.
+    proc _process(c: Connection) {
+        if c.state == HEAD { if not self._take_head(c) { return none } }
+        if c.state == BODY {
+            alloc need := c.need
+            if length(c.inbuf) < need { return none }
+            if need > 0 {
+                c.req.body := length(c.inbuf) == need ? c.inbuf : c.inbuf[:need]
+                c.inbuf := length(c.inbuf) == need ? to_bytes([]) : c.inbuf[need:]
+            }
+            return self._dispatch(c)
+        }
+        if c.state == CHUNKED {
+            alloc [used, wrong] := c.chunks.take(c.inbuf)
+            if used > 0 { c.inbuf := c.inbuf[used:] }
+            if wrong != none { return self._fail(c, wrong.error, wrong.why) }
+            if c.chunks.over {
+                c.req.body := c.chunks.body
+                c.chunks := none
+                self._dispatch(c)
+            }
+        }
+    }
+
+    # What came, opened. none when the connection is not good for anything any more.
+    proc _open(c: Connection, data: Bytes): Bytes? {
+        if not c.tls_begun and data[0] >= 65 and data[0] <= 90 {
+            # A TLS record begins with 22. This is somebody who wrote http:// and not https://.
+            alloc why := "This is HTTPS: write https:// in front of the address.\n"
+            try { tcp_write(c.h, f"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {length(why)}\r\nConnection: close\r\n\r\n{why}") } except _ { }
+            c.tls := none
+            self._drop(c)
+            return none
+        }
+        c.tls_begun := true
+        alloc parts := []
+        try {
+            c.tls.feed(data)
+            loop true {
+                alloc b: Bytes := c.tls.read(PIECE)
+                if length(b) == 0 { break }
+                append(parts, b)
+            }
+            if not c.tls_ready and c.tls.ready {
+                c.tls_ready := true
+                c.since := self.now
+                c.deadline := self.now + (self.draining ? FIRST_MS : self.o.idle_timeout_ms)
+            }
+        } except e {
+            self.note(f"TLS with {c.peer}: {e}")
+            c.tls_ready := false
+            # The engine has said why, for the other side.
+            try {
+                alloc last := c.tls.take()
+                if length(last) > 0 and c.wire_at == length(c.wire) { tcp_write(c.h, last) }
+            } except _ { }
+            self._drop(c)
+            return none
+        }
+        self._take_wire(c)
+        if c.wire_at < length(c.wire) and not self._pump(c) { return none }
+        if c.tls.ended { c.eof := true }
+        return length(parts) == 1 ? parts[0] : (length(parts) == 0 ? to_bytes([]) : _joined(parts))
+    }
+
+    # Nothing more is read or answered; what was said last gets a moment to arrive.
+    proc _drop(c: Connection) {
+        self._let_go(c)
+        c.out := []
+        c.out_i := 0
+        c.wire := to_bytes([])
+        c.wire_at := 0
+        c.state := LINGER
+        c.want_read := true
+        c.want_write := false
+        c.linger_left := LINGER_BYTES
+        c.deadline := self.now + LINGER_MS
+        try { tcp_finish(c.h) } except _ { }
+    }
+
+    # The socket has something for us.
+    proc _readable(c: Connection) {
+        alloc data := none
+        try { data := tcp_read(c.h, c.state == BODY or c.state == CHUNKED ? READ_LARGE : READ_SMALL) } except _ { return self.close(c) }
+        if type_of(data) != 5 { return none }
+        if length(data) == 0 {
+            # The client has finished sending. If a request is being answered it may well still be
+            # listening, so the answer goes on and the connection closes after it.
+            c.eof := true
+            c.want_read := false
+            if c.state <= CHUNKED or c.state == LINGER { self.close(c) }
+            return none
+        }
+        if c.state == LINGER {
+            c.linger_left -= length(data)
+            if c.linger_left <= 0 { self.close(c) }
+            return none
+        }
+        if c.tls != none {
+            data := self._open(c, data)
+            if data == none { return none }
+            if length(data) == 0 {
+                if c.eof {
+                    c.want_read := false
+                    if c.state <= CHUNKED { self.close(c) }
+                }
+                return none
+            }
+        }
+        if length(c.inbuf) == 0 { c.inbuf := data } else { c.inbuf += data }
+        if c.state >= WAITING {
+            # Busy with a request: this is the start of the next one. Hold on to it, but not
+            # without limit.
+            if length(c.inbuf) >= self.o.max_header_bytes { c.want_read := false }
+            return none
+        }
+        self._process(c)
+        if c.eof and c.state <= CHUNKED { self.close(c) }
+    }
+
+    # Its time is up.
+    proc _expire(c: Connection) {
+        if c.state == HEAD {
+            if c.started == 0 or self.draining { return self.close(c) }
+            self._fail(c, 408, "the request headers took too long")
+        } elif c.state == BODY or c.state == CHUNKED {
+            self._fail(c, 408, "the request body took too long")
+        } elif c.state == WAITING {
+            self.trouble(f"{c.req.method} {c.req.path} was never answered")
+            c.close_after := true
+            self._respond(c, answers.error_page(503, "the server took too long to answer"))
+        } else {
+            self.close(c)
+        }
+    }
+
+    # --- the loop ------------------------------------------------------------------------------
+
+    proc start() {
+        if self.listener != none { return true }
+        self.listener := tcp_listen(self.o.host, self.o.port)
+        tcp_nonblocking(self.listener, true)
+        if self.o.port == 0 {
+            alloc own := tcp_local(self.listener)
+            alloc at := length(own) - 1
+            loop own[at] != ":" { at -= 1 }
+            self.port := int(own[at + 1:])
+        }
+        self.running := true
+        self.draining := false
+        self.clock()
+        return true
+    }
+
+    # The connection that has had nothing to do for longest, of all or of one address. It is the one
+    # to close when there are too many.
+    proc _oldest(whose: String): Connection? {
+        alloc oldest := none
+        for _, c in self.conns {
+            if c.state != HEAD or c.started != 0 or length(c.inbuf) > 0 or whose != "" and c.whose != whose { continue }
+            if oldest == none or c.since < oldest.since { oldest := c }
+        }
+        return oldest
+    }
+
+    # Take the connections that are waiting, up to the limit.
+    proc _accept() {
+        alloc taken := 0
+        loop taken < 64 {
+            alloc spare := none
+            if self.nconns >= self.o.max_connections {
+                spare := self._oldest("")
+                if spare == none { return none }
+            }
+            alloc h := false
+            try { h := tcp_accept(self.listener) } except e {
+                # Out of descriptors, most likely. Leave the rest in the system's queue and try again
+                # shortly.
+                self.trouble(f"cannot accept a connection: {e}")
+                self.accept_after := self.now + 100
+                return none
+            }
+            if type_of(h) != 2 { return none }
+            alloc peer := "-"
+            try {
+                tcp_nonblocking(h, true)
+                peer := tcp_peer(h)
+            } except _ { }
+            alloc whose := self.whose(peer)
+            taken += 1
+            if whose != "" and has_key(self.addresses, whose) and self.addresses[whose] >= self.o.max_connections_per_address {
+                spare := self._oldest(whose)
+                if spare == none {
+                    self.refused += 1
+                    try { tcp_close(h) } except _ { }
+                    # It may be a proxy, and then somebody has to know. Once a minute is enough.
+                    if self.now >= self.tell_after {
+                        self.tell_after := self.now + 60_000
+                        self.trouble(f"{whose} has {self.addresses[whose]} connections, and more are turned away (max_connections_per_address)")
+                    }
+                    continue
+                }
+            }
+            if spare != none { self.close(spare) }
+            alloc c := Connection(h, peer, whose, self.o.tls == none ? none : self.o.tls.engine(), self.now)
+            if c.tls != none { self._look_at_certificate() }
+            c.deadline := self.now + (c.tls == none ? self.o.idle_timeout_ms : self.o.header_timeout_ms)
+            self.conns[h] := c
+            self.nconns += 1
+            if whose != "" { self.addresses[whose] := has_key(self.addresses, whose) ? self.addresses[whose] + 1 : 1 }
+            self.accepted += 1
+        }
+    }
+
+    # New files of a certificate that cannot be used are said once, long before the old one is
+    # out of date.
+    proc _look_at_certificate() {
+        alloc said := has_key(self.o.tls, "trouble") ? self.o.tls.trouble : none
+        if said == self.tls_trouble { return none }
+        self.tls_trouble := said
+        if said != none { self.trouble(f"the certificate from before stays in use: {said}") }
+    }
+
+    # Stop taking connections; the ones with a request in flight finish it. What has already come
+    # in is a request in flight too, also when nobody has read it yet, or a new version of a
+    # program would cost some of its visitors an answer: the next turn looks for those.
+    proc drain(within_ms: Int) {
+        if self.draining { return false }
+        if self.listener != none {
+            # Whom the system has let in already does not know that nobody would come.
+            alloc rounds := self.o.max_connections // 64 + 1
+            alloc before := -1
+            loop rounds > 0 and self.listener != none and before != self.accepted {
+                before := self.accepted
+                self._accept()
+                rounds -= 1
+            }
+        }
+        self._stop_listening()
+        self.draining := true
+        self.last_look := true
+        self.drain_deadline := self.now + within_ms
+        for _, c in self.conns { c.close_after := true }
+        return true
+    }
+
+    # Close the connections that have nothing to ask. One that has never asked anything may be
+    # about to, and gets a moment.
+    proc _close_idle() {
+        self.last_look := false
+        for c in self._all() {
+            if c.state != HEAD or c.started != 0 { continue }
+            if c.served > 0 {
+                self.close(c)
+            } elif c.deadline > self.now + FIRST_MS {
+                c.deadline := self.now + FIRST_MS
+            }
+        }
+    }
+
+    proc _stop_listening() {
+        if self.listener != none { try { tcp_close(self.listener) } except _ { } }
+        self.listener := none
+    }
+
+    # Close everything, now.
+    proc halt() {
+        self._stop_listening()
+        for c in self._all() { self.close(c) }
+        self.running := false
+        self.draining := false
+        return true
+    }
+
+    proc _run_timers() {
+        for id in [id for id, t in self.timers if t[0] <= self.now] {
+            if not has_key(self.timers, id) { continue }
+            alloc t := self.timers[id]
+            alloc work := t[1]
+            if t[2] > 0 { t[0] := self.now + t[2] } else { dict_delete(self.timers, id) }
+            try { work() } except e { self.trouble(f"a timer failed: {e}", traceback()) }
+        }
+    }
+
+    # One turn of the loop: wait up to max_wait ms for something to do, and do it. false once the
+    # server has stopped.
+    proc turn(max_wait: Int): Bool {
+        if not self.running { return false }
+        alloc now := self.clock()
+
+        if self.o.handle_signals {
+            alloc asked := interrupted()
+            if asked > self.interrupts {
+                self.interrupts := asked
+                if self.draining {
+                    self.note("stopping now")
+                    self.halt()
+                    return false
+                }
+                self.drain(self.o.shutdown_timeout_ms)
+                self.note(self.nconns == 0 ? "stopping" : f"stopping: {self.nconns} connection(s) still busy; interrupt again to stop at once")
+            }
+        }
+        if self.draining and (self.nconns == 0 or now >= self.drain_deadline and not self.last_look) {
+            self.halt()
+            return false
+        }
+
+        # Who are we waiting for, and how long at most?
+        alloc reads := []
+        alloc writes := []
+        alloc wake := now + (max_wait < 0 ? 3_600_000 : max_wait)
+        alloc idle := false
+        for _, c in self.conns {
+            if c.want_read { append(reads, c.h) }
+            if c.want_write { append(writes, c.h) }
+            if c.started == 0 { idle := true }
+            alloc d := c.deadline
+            if d > 0 and d < wake { wake := d }
+        }
+        if self.listener != none and (idle or self.nconns < self.o.max_connections) {
+            if now >= self.accept_after {
+                append(reads, self.listener)
+            } elif self.accept_after < wake {
+                wake := self.accept_after
+            }
+        }
+        for _, t in self.timers { if t[0] < wake { wake := t[0] } }
+        if self.draining and self.drain_deadline < wake { wake := self.drain_deadline }
+        alloc wait := wake - now
+        if wait < 0 or length(self.ready) > 0 or self.last_look { wait := 0 }
+
+        alloc got := tcp_poll(reads, writes, wait)
+        now := self.clock()
+
+        alloc knocks := false
+        for h in got[0] {
+            if h == self.listener {
+                knocks := true
+            } else {
+                alloc c := self._at(h)
+                if c != none { self._readable(c) }
+            }
+        }
+        for h in got[1] {
+            alloc c := self._at(h)
+            if c != none and c.want_write { self._pump(c) }
+        }
+        if length(self.ready) > 0 {
+            alloc again := self.ready
+            self.ready := []
+            for h in again {
+                alloc c := self._at(h)
+                if c != none and c.state <= CHUNKED {
+                    self._process(c)
+                    if c.eof and c.state <= CHUNKED { self.close(c) }
+                }
+            }
+        }
+        if self.last_look { self._close_idle() }
+        # Last, so that nobody gets the handle of a connection that was just looked at.
+        if knocks and self.listener != none { self._accept() }
+        if now >= wake {
+            for c in self._all() { if c.state != CLOSED and c.deadline > 0 and c.deadline <= now { self._expire(c) } }
+            if length(self.timers) > 0 { self._run_timers() }
+        }
+        return self.running
+    }
+
+    # --- answers that come later -----------------------------------------------------------------
+
+    proc respond(req: Dict, res: Dict): Bool {
+        alloc c := self.of(req)
+        if c == none or c.state != WAITING { return false }
+        self.clock()
+        self._respond(c, res)
+        return true
+    }
+
+    proc send(req: Dict, data): Bool {
+        alloc c := self.of(req)
+        if c == none or c.state != STREAM { return false }
+        if type_of(data) == 5 or c.packer != none { data := to_bytes(data) }
+        if c.packer != none { data := c.packer.add(data) + c.packer.flush() }
+        self._queue_body(c, data, type_of(data) == 4 ? text.byte_length(data) : length(data))
+        self._pump(c)
+        return c.state == STREAM
+    }
+
+    proc finish(req: Dict): Bool {
+        alloc c := self.of(req)
+        if c == none or c.state != STREAM { return false }
+        if c.packer != none {
+            alloc last := c.packer.end()
+            c.packer := none
+            self._queue_body(c, last, length(last))
+        }
+        if c.chunked { self._queue(c, "0\r\n\r\n", 5) }
+        c.state := SENDING
+        self.clock()
+        self._pump(c)
+        return true
+    }
+
+    proc backlog(req: Dict): Int {
+        alloc c := self.of(req)
+        if c == none { return 0 }
+        alloc total := length(c.wire) - c.wire_at - c.out_off
+        for item in c.out[c.out_i:] { total += item[1] }
+        return total
+    }
+
+    proc add_timer(ms: Int, work: Proc, repeat: Bool): Int {
+        alloc id := self.next_timer
+        self.next_timer += 1
+        self.timers[f"{id}"] := [clock_ms() + ms, work, repeat ? (ms < 1 ? 1 : ms) : 0]
+        return id
+    }
+
+    proc cancel_timer(id: Int): Bool { return dict_delete(self.timers, f"{id}") }
+}
+
+proc _joined(parts: List): Bytes {
+    alloc out := to_bytes([])
+    for part in parts { out += part }
+    return out
+}

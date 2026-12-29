@@ -1,0 +1,354 @@
+;;;omg
+
+# tests/tls/engines_test.omg: two engines of std/tls talk to each other in memory.
+#
+#   engines_test <directory with the certificates> [few | one]
+#
+# Says what is wrong, and at the end "engines: <n> of <m> right". "few" is for the slow back ends, and
+# "one", which is one handshake of each version, for the slowest: the interpreter takes seconds for each.
+
+import "std/random" as random
+import "std/tls" as tls
+import "std/tls/client.omg" as clients
+import "std/tls/groups.omg" as groups
+import "std/tls/identity.omg" as identity
+import "std/tls/server.omg" as servers
+import "std/tls/tickets.omg" as tickets
+import "std/tls/trust.omg" as trust
+import "std/tls/words.omg" as words
+
+alloc P := args[1] + "/"
+alloc FEW := length(args) > 2
+alloc ONE := FEW and args[2] == "one"
+alloc [right, asked] := [0, 0]
+
+proc check(name: String, want, got) {
+    asked += 1
+    if want == got { right += 1 } else { emit f"WRONG {name}: {got} and not {want}" }
+}
+
+proc me(name: String) { return identity.Identity(P + name + ".pem", P + name + ".key") }
+alloc rules := trust.Rules({ca: P + "ca.pem"})
+alloc kinds := FEW ? ["p256"] : ["p256", "p384", "p521", "rsa"]
+alloc ids := {}
+for name in kinds + ["other", "visitor", "stranger"] { ids[name] := me(name) }
+alloc r := random.Source(7)
+
+# --- moving bytes -----------------------------------------------------------------------------------------
+
+# What one side has to say goes to the other: in one piece, or in pieces of this many bytes, or
+# below 0 of any size.
+proc move(from, to, piece: Int) {
+    alloc b := from.take()
+    alloc at := 0
+    loop at < length(b) {
+        alloc n := piece == 0 ? length(b) : piece > 0 ? piece : r.between(1, 700)
+        to.feed(b[at:at + n])
+        at += n
+    }
+    return length(b)
+}
+
+# Both, until nobody has anything to say. Gives the first error, "" for none.
+proc shake(c, s, piece: Int := 0): String {
+    alloc why := ""
+    loop true {
+        alloc n := 0
+        for [from, to] in [[c, s], [s, c]] {
+            try { n += move(from, to, piece) } except e: NetError {
+                if why == "" { why := e }
+            }
+        }
+        if n == 0 or why != "" { break }
+    }
+    # the alert of the one who has found something
+    for [from, to] in [[c, s], [s, c]] { try { move(from, to, 0) } except _: NetError { } }
+    return why
+}
+
+proc all_of(e): Bytes {
+    alloc out := to_bytes([])
+    loop true {
+        alloc b := e.read(5000)
+        if length(b) == 0 { return out }
+        out := out + b
+    }
+}
+
+# Something in both directions, and good-bye.
+proc talk(name: String, c, s, piece: Int) {
+    alloc big := random_bytes(FEW ? 1000 : 40000)
+    c.write("hello")
+    s.write(big)
+    move(c, s, piece)
+    move(s, c, piece)
+    check(name + ": what the client says", "hello", bytes_to_string(all_of(s)))
+    check(name + ": what the server says", true, all_of(c) == big)
+    c.finish()
+    move(c, s, piece)
+    check(name + ": the good-bye of the client", true, s.ended)
+    s.write("last")
+    s.finish()
+    move(s, c, piece)
+    check(name + ": and what comes after it", ["last", true], [bytes_to_string(all_of(c)), c.ended])
+}
+
+# --- all that goes together -----------------------------------------------------------------------------------
+
+proc together() {
+    for version in [13, 12] {
+        for i, suite in [id for id in words.ORDER if words.suite(id).version == version] {
+            for name in kinds {
+                alloc wanted := words.suite(suite)
+                if version == 12 and wanted.by != (name == "rsa" ? "rsa" : "ecdsa") { continue }
+                for with in [false, true] {
+                    # the ciphers are asked for everything elsewhere
+                    if FEW and (i > 0 and with or i == 0 and not with) or ONE and i > 0 { continue }
+                    # The first of the list is the one that is taken.
+                    alloc at := 0
+                    loop words.ORDER[at] != suite { at += 1 }
+                    alloc first := words.ORDER[0]
+                    words.ORDER[0] := suite
+                    words.ORDER[at] := first
+                    alloc so := {identities: [ids.other, ids[name]], versions: [version], protocols: ["h2", "http/1.1"]}
+                    if with { so.rules := rules }
+                    alloc c := clients.Client("site.test", rules, {protocols: ["http/1.1", "h2"], identity: ids.visitor})
+                    alloc s := servers.Server(so)
+                    alloc piece := FEW ? 0 : [0, 1, -1][i % 3]
+                    alloc about := f"{version}, {wanted.name}, {name}, {with ? "with" : "without"} a visitor"
+                    check(about, "", shake(c, s, piece))
+                    words.ORDER[0] := first
+                    words.ORDER[at] := suite
+                    check(about + ": both are ready", [true, true], [c.ready, s.ready])
+                    if not (c.ready and s.ready) { continue }
+                    check(about + ": info", [wanted.name, "h2", wanted.name, "h2", "site.test"], [c.info.cipher, c.info.protocol, s.info.cipher, s.info.protocol, s.info.host])
+                    check(about + ": certificates", [true, with], [c.info.certificate == ids[name].chain[0], s.info.certificate == ids.visitor.chain[0]])
+                    talk(about, c, s, piece == 1 ? -1 : piece)
+                }
+            }
+        }
+    }
+}
+together()
+if ONE {
+    emit f"engines: {right} of {asked} right"
+    exit(0)
+}
+
+# --- groups, and the second hello -------------------------------------------------------------------------------
+
+# A client that begins with a key for this group only, 0 for none at all.
+alloc begins := 0
+class Picky extends clients.Client {
+    proc _hello(shares: [Int]) {
+        if not self._retried { shares := begins == 0 ? [] : [begins] }
+        return super._hello(shares)
+    }
+}
+alloc site := {identities: [ids.p256]}
+proc second() {
+    for group in FEW ? [0, 23] : [0] + groups.ORDER {
+        begins := group
+        alloc c := Picky("site.test", rules, {})
+        alloc s := servers.Server(site)
+        check(f"group {group}", "", shake(c, s, -1))
+        check(f"group {group}: a second hello", [group == 0, group == 0], [c._retried, s._retried])
+        if c.ready { talk(f"group {group}", c, s, 0) }
+    }
+}
+second()
+
+# --- new keys ----------------------------------------------------------------------------------------------------
+
+proc two(so: Dict := site, co: Dict := {}): List {
+    alloc c := clients.Client("site.test", rules, co)
+    alloc s := servers.Server(so)
+    check("a handshake", "", shake(c, s))
+    return [c, s]
+}
+proc new_keys() {
+    alloc [c, s] := two()
+    for i in 0..(FEW ? 4 : 20) {
+        alloc from := i % 3 == 0 ? s : c
+        alloc to := i % 3 == 0 ? c : s
+        from._new_write_key(i % 2)
+        from.write(f"with key {i}")
+        move(from, to, 3)
+        check("with a new key", f"with key {i}", bytes_to_string(all_of(to)))
+        to.write("back")
+        move(to, from, 0)
+        check("and back", "back", bytes_to_string(all_of(from)))
+    }
+}
+new_keys()
+
+# --- coming back ---------------------------------------------------------------------------------------------------
+
+proc coming_back() {
+    alloc [book, sealer] := [tickets.Sessions(), tickets.Tickets()]
+    alloc so := {identities: FEW ? [ids.p256] : [ids.other, ids.p256], tickets: sealer, protocols: ["h2"]}
+    alloc co := {sessions: book, place: "here", protocols: ["h2"]}
+    for i in 0..4 {
+        # the third time a second hello is needed as well
+        begins := i == 3 ? 0 : groups.X25519
+        alloc c := Picky("site.test", rules, co)
+        alloc s := servers.Server(so)
+        check(f"visit {i}", "", shake(c, s, i == 2 ? 1 : 0))
+        check(f"visit {i}: with a ticket", [i > 0, i > 0], [c.info.resumed, s.info.resumed])
+        check(f"visit {i}: whose certificate", true, c.info.certificate == ids.p256.chain[0])
+        if c.ready { talk(f"visit {i}", c, s, 0) }
+    }
+    alloc ticket := book.take("here")
+    check("a ticket is given once", none, book.take("here"))
+
+    proc visit(host: String, change, so: Dict): List {
+        alloc again := {**ticket}
+        change(again)
+        book.keep("here", again)
+        alloc c := clients.Client(host, rules, co)
+        alloc s := servers.Server(so)
+        return [shake(c, s), c.info.resumed, c.ready]
+    }
+    check("the same one again", ["", true, true], visit("site.test", proc(t) { }, so))
+    check("of a server that has other keys now", ["", false, true], visit("site.test", proc(t) { }, {**so, tickets: tickets.Tickets()}))
+    check("of one that has none", ["", false, true], visit("site.test", proc(t) { }, {identities: [ids.p256]}))
+    check("one that was changed", ["", false, true], visit("site.test", proc(t) {
+        t.ticket := t.ticket[:]
+        t.ticket[30] := t.ticket[30] ^ 1
+    }, so))
+    check("one whose secret is not known", ["NetError.Tls: someone on the way has changed the first messages", false, false],
+        visit("site.test", proc(t) { t.secret := random_bytes(32) }, so))
+    check("one for a cipher with another hash", ["", false, true], visit("site.test", proc(t) {
+        t.hash := "sha384"
+        t.ticket := random_bytes(100)
+        t.secret := random_bytes(48)
+    }, so))
+    if not FEW { check("one that was given for another name", ["", false, true], visit("other.test", proc(t) { }, so)) }
+    check("one that is too old", ["", false, true], visit("site.test", proc(t) { t.until := clock_ms() - 1 }, so))
+    co.identity := ids.visitor
+    check("visitors with certificates show them again", ["", false, true], visit("site.test", proc(t) { }, {**so, rules: rules}))
+}
+coming_back()
+
+# --- what must not succeed -----------------------------------------------------------------------------------------
+
+# How it ends: [the error, the number of the alert that the other side got].
+proc ends(c, s): List {
+    alloc why := shake(c, s)
+    return [why, c.refused != 0 ? c.refused : s.refused]
+}
+alloc CLIENT := "NetError.Tls: site.test: "
+alloc SERVER := "NetError.Tls: "
+
+proc refusals() {
+    alloc e := ends(clients.Client("wrong.test", rules, {}), servers.Server(site))
+    check("another name", 42, e[1])
+    e := ends(clients.Client("site.test", rules, {}), servers.Server({identities: [ids.stranger]}))
+    check("a certificate of an authority that nobody knows", 42, e[1])
+    for [version, alert] in [[13, 116], [12, 40]] {
+        e := ends(clients.Client("site.test", rules, {}), servers.Server({identities: [ids.p256], rules: rules, versions: [version]}))
+        check("no visitors without a certificate", [SERVER + "the client sent no certificate", alert], e)
+        e := ends(clients.Client("site.test", rules, {identity: ids.stranger}), servers.Server({identities: [ids.p256], rules: rules, versions: [version]}))
+        check("and none that nobody knows", 42, e[1])
+    }
+    check("no protocol in common", [SERVER + "the client has no protocol in common with us", 120],
+        ends(clients.Client("site.test", rules, {protocols: ["a"]}), servers.Server({identities: [ids.p256], protocols: ["b"]})))
+    check("no version in common", [SERVER + "the client only offers an old version of TLS or ciphers that are no longer safe", 70],
+        ends(clients.Client("site.test", rules, {versions: [12]}), servers.Server({identities: [ids.p256], versions: [13]})))
+    if not FEW {
+        check("no signature in common", [SERVER + "the client has no cipher, group or signature in common with us", 40],
+            ends(clients.Client("site.test", rules, {}), servers.Server({identities: []})))
+    }
+}
+refusals()
+
+# Somebody on the way who takes TLS 1.3 out of the client's hello.
+class Older extends clients.Client {
+    proc _say(kind: Int, body: Bytes) {
+        for i in 0..length(body) - 6 { if kind == 1 and body[i:i + 5] == [0, 43, 0, 5, 4] { body[i] := 0xFA } }
+        return super._say(kind, body)
+    }
+}
+check("a client that is made older on the way", [CLIENT + "someone on the way tried to force an older version of TLS", 47],
+    ends(Older("site.test", rules, {}), servers.Server(site)))
+
+# The end of the network without a good-bye.
+proc raised(work): String {
+    try { work() } except e: NetError { return e }
+    return "nothing"
+}
+proc ends_of_all() {
+    alloc [c, s] := two()
+    s.write("half")
+    move(s, c, 0)
+    check("a connection that is cut", CLIENT + "the server ended the connection without a good-bye, so something may be missing", raised(proc() { c.end() }))
+    check("what came before is there", "half", bytes_to_string(c.read()))
+    check("and then the error", true, str_find(raised(proc() { c.read() }), "without a good-bye") > 0)
+    c := clients.Client("site.test", rules, {})
+    check("one that is cut before it is secure", [CLIENT + "the server closed the connection before it was secure", true], [raised(proc() { c.end() }), c.hung_up])
+    c := clients.Client("site.test", rules, {})
+    check("an answer that is no TLS", CLIENT + "the server answered with something that is not TLS", raised(proc() { c.feed(string_bytes("H")) }))
+    s := servers.Server(site)
+    check("a request in the clear", SERVER + "the client answered with something that is not TLS", raised(proc() { s.feed(string_bytes("GET / HTTP/1.1\r\n\r\n")) }))
+}
+ends_of_all()
+
+# Nothing without an end.
+proc rules_of(e: String): String { return e[str_find(e, "(") + 1:length(e) - 1] }
+proc without_end() {
+    alloc s := servers.Server(site)
+    check("a hello that is too long", "a message that is too long", rules_of(raised(proc() { s.feed(to_bytes([22, 3, 1, 0, 4, 1, 1, 0, 1])) })))
+    s := servers.Server(site)
+    s.feed(to_bytes([22, 3, 1, 0, 4, 1, 0, 200, 0]))
+    check("a hello in records of one byte", "messages without anything in them, and no end of those", rules_of(raised(proc() { for i in 0..40000 { s.feed(to_bytes([22, 3, 3, 0, 1, 0])) } })))
+    for kind, body in {"23": [], "22": [4, 0, 0, 14] + list_repeat(0, 10) + [1, 7, 0, 0], "21": [1, 90]} {
+        alloc [c, s] := two()
+        if kind == "23" {
+            # after the handshake there may be some
+            for i in 0..400 { s._put(23, to_bytes([]), 0, 0) }
+            s.write("x")
+            move(s, c, 0)
+            check("some empty records", "x", bytes_to_string(all_of(c)))
+        }
+        for i in 0..600 { s._put(int(kind), to_bytes(body), 0, length(body)) }
+        check("records that bring nothing", "messages without anything in them, and no end of those", rules_of(raised(proc() { move(s, c, 0) })))
+    }
+}
+without_end()
+
+# To start over is not to be had in TLS 1.2, for either side.
+proc start_over() {
+    alloc [c, s] := two({identities: [ids.p256], versions: [12]})
+    s._put(22, to_bytes([0, 0, 0, 0]), 0, 4)
+    s.write("go on")
+    move(s, c, 0)
+    check("a server that wants to start over is not heard", "go on", bytes_to_string(all_of(c)))
+    c._put(22, to_bytes([1, 0, 0, 0]), 0, 4)
+    check("a client that does is refused", "it wants to start over", rules_of(raised(proc() { move(c, s, 0) })))
+    try { move(s, c, 0) } except _: NetError { }
+    check("with the alert for that", 100, c.refused)
+
+    [c, s] := two()
+    check("nothing after the good-bye", "NetError.Closed: site.test: nothing can be sent after the good-bye", raised(proc() {
+        c.finish()
+        c.write("x")
+    }))
+}
+start_over()
+
+# --- options ----------------------------------------------------------------------------------------------------------
+
+proc mistake(work): String {
+    try { work() } except e: ValueError { return e[12:] }
+    return "nothing"
+}
+check("an option that is none", "tls: there is no option 'verify'", mistake(proc() { tls.client("a", {verify: false}) }))
+check("a certificate without its key", "tls: a certificate needs its key, and a key its certificate", mistake(proc() { tls.client("a", {cert: "x"}) }))
+check("a server without one", "tls: a server needs `cert` and `key`", mistake(proc() { tls.server({}) }))
+check("a version that is none", "tls: there is no version 'SSL 3.0' here, only TLS 1.3 and TLS 1.2", mistake(proc() { tls.client("a", {versions: ["SSL 3.0"]}) }))
+check("writing too early", "tls: the handshake is not done yet", mistake(proc() { tls.client("a", {ca: P + "ca.pem"}).write("x") }))
+for host, want in {"1.2.3.4": true, "::1": true, "a.b": false, "127.1": true, "1.2.3.4.": true, "a1": false, "1.com": false} {
+    check("is this an address: " + host, want, clients.is_address(host))
+}
+
+emit f"engines: {right} of {asked} right"

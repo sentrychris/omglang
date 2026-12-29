@@ -1,0 +1,232 @@
+;;;omg
+
+# tests/tls/lines_test.omg: the connections of std/tls, both ends in this program and its copies.
+#
+#   lines_test <directory with the certificates>
+#
+# Says what is wrong, and at the end "lines: <n> of <m> right".
+
+import "std/files" as files
+import "std/net" as net
+import "std/tls" as tls
+
+alloc P := args[1] + "/"
+alloc [right, asked] := [0, 0]
+
+proc check(name: String, want, got) {
+    asked += 1
+    if want == got { right += 1 } else { emit f"WRONG {name}: {got} and not {want}" }
+}
+proc raised(work): String {
+    try { work() } except e: NetError { return e }
+    return "nothing"
+}
+proc begins(text: String, with: String): String { return text[:length(with)] }
+
+signal_action("CHLD", "ignore")
+alloc settings := tls.server({cert: P + "p256.pem", key: P + "p256.key", protocols: ["x"]})
+alloc l := net.listen(0)
+l.timeout_ms := 5000
+
+# A client for a server that does `work` with its end, in another process.
+proc against(work, options: Dict := {}) {
+    alloc pid := fork()
+    if pid == 0 {
+        alloc bottom := l.accept(5000)
+        try {
+            alloc c := settings.start(bottom)
+            work(c, bottom)
+            c.close()
+        } except e: NetError { } finally { bottom.close() }
+        exit(0)
+    }
+    alloc bottom := net.connect("127.0.0.1", l.port, {timeout_ms: 5000})
+    return tls.start(bottom, "site.test", {ca: P + "ca.pem", **options})
+}
+
+proc whole(c): Bytes {
+    alloc out := to_bytes([])
+    loop true {
+        alloc b := c.read()
+        if length(b) == 0 { return out }
+        out := out + b
+    }
+}
+
+proc lines() {
+    # More than fits on the way, in both directions one after the other.
+    alloc some := random_bytes(1_000_000)
+    alloc big := some + some + some
+    alloc c := against(proc(s, _) { s.write(whole(s)) }, {protocols: ["y", "x"]})
+    check("info", ["TLS 1.3", "ChaCha20-Poly1305", "x"], [c.info.version, c.info.cipher, c.info.protocol])
+    check("whose it is", "site.test", c.host)
+    c.write(big)
+    c.finish()
+    check("much, there and back", true, whole(c) == big)
+    check("the end again", 0, length(c.read()))
+    c.close()
+    c.close()
+    check("closed", "NetError.Closed: site.test: the connection is closed", raised(proc() { c.read() }))
+    check("and for writing", "NetError.Closed: site.test: the connection is closed", raised(proc() { c.write("x") }))
+    check("nothing is left of it", none, c.handle)
+
+    # waiting() and what there is no time for
+    c := against(proc(s, _) {
+        s.write("a")
+        s.read()
+        s.write("b")
+        s.read()
+    })
+    alloc began := clock_ms()
+    loop not c.waiting() and clock_ms() - began < 3000 { sleep_ms(1) }
+    check("something waits", ["a", false], [bytes_to_string(c.read()), c.waiting()])
+    c.timeout_ms := 100
+    began := clock_ms()
+    check("a server that is silent", "NetError.Timeout", begins(raised(proc() { c.read() }), "NetError.Timeout"))
+    check("not for long", true, clock_ms() - began >= 100 and clock_ms() - began < 1500)
+    c.write("go on")
+    c.timeout_ms := 5000
+    check("it goes on after that", "b", bytes_to_string(c.read(1)))
+    c.deadline := clock_ms() + 80
+    check("until the deadline", "NetError.Timeout", begins(raised(proc() { c.read() }), "NetError.Timeout"))
+    c.deadline := none
+    c.write("enough")
+    check("the end waits as well", 0, length(c.read()))
+    check("... again", true, c.waiting())
+    c.close()
+
+    # A few bytes at a time, and the rest is still there.
+    c := against(proc(s, _) { s.write("0123456789") })
+    check("read(most)", ["012", "345", "6789"], [bytes_to_string(c.read(3)), bytes_to_string(c.read(3)), bytes_to_string(c.read(100))])
+    c.close()
+
+    # Cut without a good-bye.
+    c := against(proc(s, bottom) {
+        s.write("half")
+        bottom.close()
+    })
+    check("half of it", "half", bytes_to_string(c.read()))
+    check("and the line was cut", "NetError.Tls: site.test: the server ended the connection without a good-bye, so something may be missing", raised(proc() { c.read() }))
+    c.close()
+
+    # Somebody on the way who changes something later on.
+    c := against(proc(s, bottom) {
+        s.write("good")
+        bottom.write(to_bytes([23, 3, 3, 0, 20]) + random_bytes(20))
+        sleep_ms(300)
+    })
+    check("what came before", "good", bytes_to_string(c.read()))
+    check("a forged record", "NetError.Tls: site.test: what came from the server was damaged or forged on the way", raised(proc() { c.read() }))
+    c.close()
+}
+lines()
+
+# A stranger who says nothing, or a byte now and then, does not hold up a server.
+proc strangers() {
+    for slow in [false, true] {
+        alloc [a, b] := net.pair()
+        alloc pid := fork()
+        if pid == 0 {
+            b.close()
+            for v in [22, 3, 1, 1, 0, 1, 0, 0, 252, 3, 3] + list_repeat(0, 40) {
+                try { if slow { a.write(to_bytes([v])) } } except _: NetError { exit(0) }
+                sleep_ms(40)
+            }
+            exit(0)
+        }
+        a.close()
+        b.timeout_ms := 300
+        alloc began := clock_ms()
+        check("a stranger, " + (slow ? "slow" : "silent"), "NetError.Timeout", begins(raised(proc() { settings.start(b) }), "NetError.Timeout"))
+        check("... for so long", true, clock_ms() - began >= 290 and clock_ms() - began < 1500)
+        b.close()
+    }
+}
+strangers()
+
+# connect makes the connection itself, and what is wrong with the options is said first.
+proc connecting() {
+    alloc pid := fork()
+    if pid == 0 {
+        for i in 0..2 {
+            alloc bottom := l.accept(5000)
+            try { settings.start(bottom).close() } except _: NetError { } finally { bottom.close() }
+        }
+        exit(0)
+    }
+    alloc c := tls.connect("127.0.0.1", l.port, {ca: P + "ca.pem", timeout_ms: 5000})
+    check("an address in the certificate", [0, l.port, true], [length(c.read()), c.port, str_find(c.peer, "127.0.0.1") == 0])
+    c.close()
+    check("an authority that is not known", "NetError.Tls: 127.0.0.1: ", begins(raised(proc() { tls.connect("127.0.0.1", l.port, {timeout_ms: 5000}) }), "NetError.Tls: 127.0.0.1: "))
+    check("nobody there", "NetError.Refused", begins(raised(proc() { tls.connect("127.0.0.1", 1, {}) }), "NetError.Refused"))
+}
+connecting()
+
+# waiting() below 0 is for ever, and does not turn round and round meanwhile.
+class Counting {
+    proc init(below) {
+        self.below := below
+        self.count := 0
+        self.timeout_ms := below.timeout_ms
+        self.deadline := none
+    }
+    proc waiting(ms) {
+        self.count += 1
+        return self.below.waiting(ms)
+    }
+    proc read() { return self.below.read() }
+    proc write(b) { return self.below.write(b) }
+    proc close() { return self.below.close() }
+}
+proc patient() {
+    alloc c := against(proc(s, _) {
+        sleep_ms(400)
+        s.write("at last")
+    })
+    c.bottom := Counting(c.bottom)
+    check("waiting for ever", true, c.waiting(-1))
+    check("... without asking all the time", true, c.bottom.count < 10)
+    check("... and what came", "at last", bytes_to_string(c.read()))
+    c.close()
+}
+patient()
+
+# A certificate that is renewed is the one of the next client, without a new start, as soon as its files
+# fit together.
+proc renewed() {
+    alloc dir := files.temp_dir("omg-tls")
+    defer files.remove_tree(dir)
+    alloc [cert, key] := [dir + "/me.pem", dir + "/me.key"]
+    alloc [old, new] := [tls.self_signed(["localhost"]), tls.self_signed(["localhost"])]
+    files.save(cert, old.cert)
+    files.save(key, old.key)
+    alloc settings := tls.server({cert: cert, key: key})
+    settings._options.identities[0].every := 0
+    # Whom does a client believe that comes now?
+    proc shows(): String {
+        alloc [server, out] := [settings.engine(), ""]
+        for name, one in {"old": old, "new": new} {
+            alloc client := tls.client("localhost", {trust: one.fingerprint, ca: P + "ca.pem"})
+            try {
+                loop not client.ready {
+                    server.feed(client.take())
+                    client.feed(server.take())
+                    client.read()
+                }
+                out += name
+            } except _: NetError { }
+            server := settings.engine()
+        }
+        return out
+    }
+    check("the certificate at first", ["old", none], [shows(), settings.trouble])
+    files.save(cert, new.cert)
+    check("... with a new one beside the old key", ["old", true], [shows(), str_find("" + settings.trouble, "is not the one of the certificate") > 0])
+    files.save(key, new.key)
+    check("... and with both", ["new", none], [shows(), settings.trouble])
+    file_remove(cert)
+    check("... and without the file", ["new", true], [shows(), str_find("" + settings.trouble, "cannot be read") > 0])
+}
+renewed()
+
+emit f"lines: {right} of {asked} right"
