@@ -53,6 +53,12 @@ larger changes are listed; the pull requests have the rest.
   computer that does not come back twice in a row sleeps only lightly from then on
   ([ADR 58](docs/adr/0058-how-deeply-a-processor-sleeps.md)). The report of a stick says each minute what
   the processor and the battery did. Tried with an imitated processor only.
+- G54. Films in VP9 with 10 and 12 bits play, and what only the film's file (MKV, MP4) says about
+  HDR counts. VP9 is decoded on several processors: on four of them a picture of 1920x1080 takes 12
+  to 14 ms in place of 21 to 32, and one of 3840x2160 36 to 49 in place of 76 to 80. Films larger
+  than HD catch up when they are late.
+  - Repaired: in VP9 a rare wrong picture after a small change of size, and 4 MB of memory that were
+    kept after each jump in a film of 1920x1080.
 - T28. In the web browser each page runs in a process of its own that has no
   rights: it cannot open a file, reach the network or start a program, and the
   cookies of other sites are not in it. So a mistake in the reader of a script, a
