@@ -47,7 +47,8 @@ what the guides do not say.
   driver's author can do something about it (the window says that it is English); why a disk of Windows or Linux cannot
   be read, where that is rare (`not supported: …` in `tools/os/foreign`); what a printer says in its own words; the
   two menus at the start that choose between systems (they show only when somebody holds a key, and the one of the BIOS
-  has no letters but those of ASCII); errors inside TLS.
+  has no letters but those of ASCII); which rule of TLS a server has broken (the browser says in all languages that it
+  has broken one, and the rule in English behind it).
 - The screen that asks for the password of an encrypted disk speaks all languages
   ([how](../../tools/os/crypt/README.md#the-parts)), but nothing reads it aloud, and no Braille display works there. Letters
   of a typed password that Inter does not have, such as Hebrew ones, are boxes when somebody has them shown.
