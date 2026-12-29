@@ -37,14 +37,14 @@ What is being done in each lane, and what to take if nobody has it:
 | Lane | Being done | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
 | L | L37, then L46 | One thread at a time, so nothing until those are in |
-| K | K51, then K52 and K58 | The same. |
+| K | K51, then K52 and K58 | The same |
 | D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
 | G | G53, G54 | G55: the timers of pages in the browser go wrong when the clock is set. Then G50 and G51: what `git` and the PDF documents still lack |
 | I | | I13, pictures of programs in sources. I9 needs a person: no update can be published without a key |
 | T | T28: the browser runs what strangers write with all rights of the user | T30: a page with 50 pictures waits for each |
 
 **Numbers.** New items take the next free one: L51, K62, D8, G60, I14, T36, P2.
-Those below them that are not in this list are given out. New decisions: 48, or
+Those below them that are not in this list are given out. New decisions: 50, or
 the next free one when the pull request goes in.
 
 ## What only a person can do

@@ -6,6 +6,15 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- K50. Intel's Wi-Fi cards do 802.11n, with up to 150 Mbit/s in the air in place of
+  54, and keep to the limits for the transmitter that the maker of the computer has
+  set. Both were tried with an imitated card only. `omg-wifi` says how fast it sends
+  and hears.
+- G44. Scanners that want a password (Digest, or Basic with a warning when others
+  could hear it) or speak TLS can be used, and "Print…" copies from the scanner to a
+  printer. Printers and scanners sign their certificates themselves: the first one is
+  written down, and another one later is refused until somebody says that it is right.
+  Printers with `ipps://` work that way too.
 - K30. Started from a BIOS, OMG OS has the size that the screen says it has, as it
   does from UEFI. It was always 1024x768. When the graphics card cannot show that size
   it is the largest one of the same shape, and the desktop knows how large the screen
