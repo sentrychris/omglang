@@ -756,10 +756,16 @@ proc os_open(at, path, kind, allowed) {
     # Share with readers, writers and deleters; FILE_ATTRIBUTE_NORMAL.
     alloc h := __wincall7(__import("kernel32.dll!CreateFileW"), w, access, 7, 0, how, 128 | os_no_follow(at), 0)
     alloc e := os_last_error()
-    # For a folder it says no more than that access is denied.
+    # For a folder it says no more than that access is denied, and a hidden
+    # file cannot be made again, only be emptied (TRUNCATE_EXISTING).
     if (h == -1 or h == 0) and e == EPERM {
         alloc attrs := os_u32(__wincall1(__import("kernel32.dll!GetFileAttributesW"), w))
-        if attrs != 4294967295 and attrs & 16 { e := kind >= 5 ? EEXIST : EISDIR }
+        if attrs != 4294967295 and attrs & 16 {
+            e := kind >= 5 ? EEXIST : EISDIR
+        } elif attrs != 4294967295 and attrs & 6 and how == 2 {
+            h := __wincall7(__import("kernel32.dll!CreateFileW"), w, access, 7, 0, 5, 128 | os_no_follow(at), 0)
+            e := os_last_error()
+        }
     }
     os_tmp_free(w)
     if h == -1 or h == 0 {
@@ -1413,12 +1419,68 @@ proc os_mkdir(at, cpath) {
     return 0 - e
 }
 
-# There are no permission bits to set: only check that the file is there.
+# May the file be written? Windows has no other bits. A folder that is
+# read-only means something else here (it has an icon of its own), and could
+# not be removed, so it stays as it is.
 proc os_chmod(at, path, mode) {
-    if os_attrs(path + S_DATA) < 0 {
+    alloc a := os_attrs(path + S_DATA)
+    if a < 0 {
         return -2
     }
-    return 0
+    alloc new := mode & 128 ? a & ~1 : a | 1       # FILE_ATTRIBUTE_READONLY
+    if new == a or a & 16 {
+        return 0
+    }
+    alloc w := os_wide_path(path + S_DATA)
+    alloc r := 0
+    if os_u32(__wincall2(__import("kernel32.dll!SetFileAttributesW"), w, new)) == 0 {
+        r := 0 - os_last_error()
+    }
+    os_tmp_free(w)
+    return r
+}
+
+# Change a file through a handle that may delete it, whoever has it open and
+# also when it is read-only. Returns 0, or an error code: Windows can do that
+# from version 1809 of Windows 10 on, and on its own disks (NTFS).
+proc os_change_open(w, what, data, size) {
+    # DELETE, FILE_FLAG_BACKUP_SEMANTICS and FILE_FLAG_OPEN_REPARSE_POINT
+    alloc h := __wincall7(__import("kernel32.dll!CreateFileW"), w, 65536, 7, 0, 3, 35651584, 0)
+    if h == -1 or h == 0 { return os_last_error() }
+    alloc e := 0
+    if os_u32(__wincall4(__import("kernel32.dll!SetFileInformationByHandle"), h, what, data, size)) == 0 {
+        e := os_last_error()
+    }
+    os_close(h)
+    return e
+}
+
+# MoveFileExW, which replaces a file by a file. That is refused when somebody
+# has the old file open, or when it may not be written; elsewhere neither
+# matters. Returns 0, or an error code.
+proc os_move(wold, wnew) {
+    if os_u32(__wincall3(__import("kernel32.dll!MoveFileExW"), wold, wnew, 1)) != 0 { return 0 }
+    alloc e := os_last_error()
+    if e != EPERM { return e }
+    alloc there := os_u32(__wincall1(__import("kernel32.dll!GetFileAttributesW"), wnew))
+    if there == 4294967295 or there & 16 { return e }
+    # FILE_RENAME_INFO: what to do, a folder (none), the length of the name
+    # in bytes, and the name.
+    alloc n := 0
+    loop __peek16(wnew + n) != 0 { n := n + 2 }
+    alloc data := os_tmp(n + 24)
+    __poke64(data, 67)                     # replace it, also when open, also when read-only
+    __poke64(data + 8, 0)
+    __poke32(data + 16, n)
+    rt_copy(data + 20, wnew, n + 2)
+    alloc done := os_change_open(wold, 22, data, n + 24) == 0      # FileRenameInfoEx
+    os_tmp_free(data)
+    if done { return 0 }
+    alloc set := __import("kernel32.dll!SetFileAttributesW")
+    if (there & 1) == 0 or os_u32(__wincall2(set, wnew, there & ~1)) == 0 { return e }
+    if os_u32(__wincall3(__import("kernel32.dll!MoveFileExW"), wold, wnew, 1)) != 0 { return 0 }
+    __wincall2(set, wnew, there)
+    return e
 }
 
 # A link to a directory is a directory of its own kind here, which
@@ -1441,16 +1503,29 @@ proc os_rmdir(at, path) {
 
 proc os_unlink_with(call, path) {
     alloc w := os_wide_path(path + S_DATA)
-    alloc ok := os_u32(__wincall1(call, w))
     alloc e := 0
-    if ok == 0 {
+    if os_u32(__wincall1(call, w)) == 0 {
         e := os_last_error()
+        if e == EPERM {
+            # It may be read-only, which elsewhere is no reason to keep it.
+            alloc a := os_u32(__wincall1(__import("kernel32.dll!GetFileAttributesW"), w))
+            if a != 4294967295 and (a & 17) == 1 {
+                alloc cell := os_scratch + 40
+                __poke64(cell, 19)         # delete it, also when open, also when read-only
+                if os_change_open(w, 21, cell, 4) == 0 {                   # FileDispositionInfoEx
+                    e := 0
+                } elif os_u32(__wincall2(__import("kernel32.dll!SetFileAttributesW"), w, a & ~1)) != 0 {
+                    if os_u32(__wincall1(call, w)) != 0 {
+                        e := 0
+                    } else {
+                        __wincall2(__import("kernel32.dll!SetFileAttributesW"), w, a)
+                    }
+                }
+            }
+        }
     }
     os_tmp_free(w)
-    if ok == 0 {
-        return 0 - e
-    }
-    return 0
+    return 0 - e
 }
 
 # What has the new name already is replaced, as on other systems: a file by a
@@ -1464,11 +1539,8 @@ proc os_rename(old_at, old_path, new_at, new_path) {
     }
     alloc wold := os_wide_path(old_path + S_DATA)
     alloc wnew := os_wide_path(new_path + S_DATA)
-    # MOVEFILE_REPLACE_EXISTING = 1
-    alloc e := 0
-    if os_u32(__wincall3(__import("kernel32.dll!MoveFileExW"), wold, wnew, 1)) == 0 {
-        e := os_place_why(new_path, os_last_error())
-    }
+    alloc e := os_move(wold, wnew)
+    if e != 0 { e := os_place_why(new_path, e) }
     if (e == EPERM or e == EEXIST or e == 183) and os_real_dir(new_path) {
         if folder == 0 {
             if os_attrs(old_path + S_DATA) >= 0 { e := EISDIR }
