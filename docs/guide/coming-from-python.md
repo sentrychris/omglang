@@ -52,6 +52,7 @@ the     2
 | `try: ... except ValueError as e:` | `try { ... } except e: ValueError { ... }` |
 | `raise ValueError("no")` | `raise("ValueError", "no")` |
 | `assert x > 0` | `facts x > 0` |
+| `if __name__ == "__main__": main()` | `main()`, as the last line. An import runs all lines of a file, so what others import has [a file of its own](13-project.md) |
 | `import json` | `import "std/json" as json` |
 | `class B(A):` and `self` in each method | `class B extends A { ... }`; `self` is there without being named |
 | `def __init__(self, x):` | `proc init(x) { ... }` |
