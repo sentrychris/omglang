@@ -4443,9 +4443,13 @@ for osb_p in 0 1 2 3 4 5 6 7 13 14 17 18; do
     osb_i=$((osb_i + 1))
 done
 "$osb_d/linux" "$osb_d/lvm.img" "$osb_d/luks.img" 2 aes-xts-plain64 64 sha256 argon2id 512 secret
-osb_add+=(--add "$osb_d/key.BEK=want/key" --add tests/foreign/disks/exfat.txt=want/exfat)
+osb_add+=(--add "$osb_d/key.BEK=want/key" --add tests/foreign/disks/exfat.txt=want/exfat --add tests/foreign/disks/btrfs-raid5.txt=want/raid)
+# And one on four disks. The last one is on a stick.
+"$OMG_NATIVE" --build tests/foreign/raid_test.omg "$osb_d/raid" >/dev/null 2>&1
+gzip -dc tests/foreign/disks/btrfs-raid5.pack.gz > "$osb_d/raid.pack"
+"$osb_d/raid" unpack "$osb_d/raid.pack" "$osb_d"
 osb_build=$("$OSB_W/build_os" --size 40 "${osb_add[@]}" "$osb_d/os" 2>&1)
-assert_contains "an image with programs for that" "28 files" "$osb_build"
+assert_contains "an image with programs for that" "29 files" "$osb_build"
 cp "$osb_d/ntfs.img" "$osb_d/changed.img"
 cp "$osb_d/ext4.img" "$osb_d/changed4.img"
 
@@ -4456,6 +4460,7 @@ if command -v mkfs.fat >/dev/null; then
     osb_fat=(-drive "if=none,id=d9,format=raw,file=$osb_d/fat.img" -device usb-storage,id=st2,drive=d9,bus=usb.0)
 fi
 osb_togo=sd$([ "${#osb_fat[@]}" -eq 0 ] && echo h || echo i)
+osb_last=sd$([ "${#osb_fat[@]}" -eq 0 ] && echo i || echo j)
 osb_start foreign "$osb_d/os.img" -M q35 -smp 2 -nic none -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
     -drive "if=none,id=d1,format=raw,snapshot=on,file=$osb_d/ext4.img" -device ide-hd,drive=d1,bus=ide.1 \
     -drive "if=none,id=d2,format=raw,snapshot=on,file=$osb_d/inline.img" -device ide-hd,drive=d2,bus=ide.2 \
@@ -4471,7 +4476,11 @@ osb_start foreign "$osb_d/os.img" -M q35 -smp 2 -nic none -fw_cfg "name=opt/omgo
     -drive "if=none,id=d13,format=raw,snapshot=on,file=$osb_d/btrfs.img" -device virtio-blk-pci,drive=d13 \
     -drive "if=none,id=d14,format=raw,file=$osb_d/changed.img" -device virtio-blk-pci,drive=d14 \
     -drive "if=none,id=d15,format=raw,snapshot=on,file=$osb_d/xfs-crash.img" -device virtio-blk-pci,drive=d15 \
-    -drive "if=none,id=d16,format=raw,file=$osb_d/changed4.img" -device virtio-blk-pci,drive=d16
+    -drive "if=none,id=d16,format=raw,file=$osb_d/changed4.img" -device virtio-blk-pci,drive=d16 \
+    -drive "if=none,id=d17,format=raw,snapshot=on,file=$osb_d/1.img" -device virtio-blk-pci,drive=d17 \
+    -drive "if=none,id=d18,format=raw,snapshot=on,file=$osb_d/2.img" -device virtio-blk-pci,drive=d18 \
+    -drive "if=none,id=d19,format=raw,snapshot=on,file=$osb_d/3.img" -device virtio-blk-pci,drive=d19 \
+    -drive "if=none,id=d20,format=raw,snapshot=on,file=$osb_d/4.img" -device usb-storage,id=st4,drive=d20,bus=usb.0
 osb_wait '^\[OMG-OS\] Console ready'
 
 # osb_printed <command> <last line>: run it, and show what it has printed on the terminal
@@ -4500,6 +4509,11 @@ mounts done, 0 left" "$(osb_printed "uforeign mounts /mnt vdd-ext4-secret" "moun
 
 assert_eq "one with btrfs, its subvolumes and a snapshot" "btrfs: all $(wc -l < tests/foreign/disks/btrfs.txt) are the same
 mounts done, 0 left" "$(osb_printed "uforeign mounts /mnt vde-btrfs" "mounts done")"
+assert_eq "one on four disks: the others in the computer are found, and the one on a stick is not taken" \
+    "raid: (Only 3 of the 4 disks of t) all $(wc -l < tests/foreign/disks/btrfs-raid5.txt) are the same
+mounts done, 0 left" "$(osb_printed "uforeign mounts /mnt vdj-raid" "mounts done")"
+assert_eq "nor does a stick get disks of the computer" "omg-mount: not supported: this is on another disk of this btrfs, or on several of them" \
+    "$(osb_printed "omg-mount /dev/$osb_last /mnt" "omg-mount: ")"
 assert_eq "one with XFS, after a crash" "xfs: all $(wc -l < tests/foreign/disks/xfs-crash.txt) are the same
 mounts done, 0 left" "$(osb_printed "uforeign mounts /mnt vdg-xfs" "mounts done")"
 
