@@ -114,6 +114,10 @@ them are in [language.md](language.md).
   shrink a list or byte list in place with `list_pop(xs[, i])` or
   `list_truncate(xs, n)`.
 - `freeze` is shallow: lists inside a frozen dict can still change.
+- How long something takes and until when to wait is `clock_ms()`.
+  `time_ms()` jumps when somebody sets the clock: a wait ends at once, or
+  only hours later. `clock_ms()` can be near 0 when the computer has just
+  started, so "long ago" is a large negative number and not 0.
 - Lists and dicts are shared references: `alloc y := x` does not copy.
   `x[:]` (or `x[0:]`) copies a list.
 - `for x in xs` sees items appended during the loop; `for k in d`
