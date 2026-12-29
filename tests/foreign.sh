@@ -574,7 +574,7 @@ for fg_name in ext4 crash btrfs btrfs-crash xfs-crash apfs hfs-crash asleep; do
     assert_eq "$fg_name is mounted" "$([ "$fg_name" = asleep ] && echo "Windows is only asleep" || :)" "${fg_said%%,*}"
     # Links of Windows are where the disk is. The kernel counts the length of a link itself.
     assert_eq "$fg_name: every file is the same through the kernel" "" \
-        "$($fg_root "$FG_W/test" tree "$fg_dir" 2>&1 | sed "s| $fg_dir/| /|" | diff "$FG_DISKS/$fg_name.txt" - | head -8)"
+        "$($fg_root "$FG_W/test" tree "$fg_dir" 2>&1 | sed "s| $fg_dir/| /|" | diff <("$FG_W/test" kernel "$FG_DISKS/$fg_name.txt") - | head -8)"
     if [ "$fg_name" = ext4 ]; then
         assert_eq "nobody can write there" "1" "$($fg_root touch "$fg_dir/new" 2>&1 | grep -ci 'read-only')"
         assert_eq "the part that reads the disk has no rights" "65534 65534" \
@@ -622,6 +622,14 @@ $fg_root mv "$fg_dir/ours/README.md" "$fg_dir/ours/readme.md"
 $fg_root chmod a-w "$fg_dir/ours/readme.md"
 $fg_root touch -d "2001-02-03 04:05:06.789 UTC" "$fg_dir/ours/readme.md"
 assert_eq "a name in other letters, its time, and that nobody may write to it" "981173106 444" "$($fg_root stat -c '%Y %a' "$fg_dir/ours/readme.md")"
+# A name of more than 255 bytes. The kernel of Linux lets us make one.
+fg_long=$(printf '漢%.0s' $(seq 100))
+$fg_root mkdir "$fg_dir/long"
+$fg_root sh -c "echo one > '$fg_dir/long/$fg_long.txt'; echo two > '$fg_dir/long/$fg_long.text'"
+fg_short=$(cd "$fg_dir/long" && $fg_root ls | tr -d 漢 | tr '\n' ' ')
+assert_eq "names that are too long for a kernel are cut, and say so" "~3ca5024b.text ~5f56ca41.txt " "$fg_short"
+assert_eq "what is cut can be read, replaced, moved and removed" "one three two gone" "$($fg_root sh -c "cd '$fg_dir/long' &&
+    cat *.txt && echo three > new && mv new *.txt && cat *.txt && mv *.text .. && cat ../*.text && rm ../*.text && ls ../*.text 2> /dev/null || echo gone" | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "what cannot be done there" "1 1 1" "$(for fg_what in "ln -s x $fg_dir/link" "chown 1:1 $fg_dir/ours" "touch $fg_dir/a:b"; do $fg_root $fg_what 2>&1 | grep -c "not permitted\|Invalid argument"; done | tr '\n' ' ' | sed 's/ $//')"
 if fg_calls=$(cat tests/fixtures/os/rawlib.omg <(tail -n +2 tests/folders/calls.omg)) && [ "$(uname -m)" = x86_64 ]; then
     echo "$fg_calls" > "$FG_W/calls.omg"
@@ -634,6 +642,7 @@ fi
 $fg_root umount "$fg_dir"
 fg_gone "$FG_W/write.img"
 assert_eq "and afterwards nothing is wrong with the disk" "all is well" "$("$FG_W/ntfs" check "$FG_W/write.img")"
+assert_eq "and what was cut has all of its name there" "             6  $fg_long.txt" "$(fg_mount --list "$FG_W/write.img" long)"
 # One whose files are there already, only to be read.
 $fg_root "$FG_W/omg-mount" --owner 12345:77 "$FG_W/write.img" "$fg_dir"
 $fg_root tail -f "$fg_dir/tiny" > /dev/null 2>&1 &
