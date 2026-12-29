@@ -328,6 +328,12 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "enormous boxes, shadows and pictures look as in Chromium" "28 parts, 0 differ" \
         "$(br alike "$BR_W/large.png" tests/browser/shown/large.png 133 103 1.5)"
 
+    # and what scripts have drawn on canvases, in boxes of every shape
+    "$BR_W/browser" tests/browser/shown/canvas.html --page-only --size 800x309 --wait 20000 \
+        --screenshot "$BR_W/canvas.png" >/dev/null 2>&1
+    assert_eq "canvases look as in Chromium" "21 parts, 0 differ" \
+        "$(br alike "$BR_W/canvas.png" tests/browser/shown/canvas.png 133 103 1.5)"
+
     # Letters filled with a gradient, behind other things in the same line:
     # as if those were empty.
     br_letters() {
@@ -592,6 +598,31 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-webfonts.txt)" "$(OMG_FONTS=tools/draw/fonts br_page tests/browser/pages/js/webfonts.html)"
     assert_eq "... when memory is collected after every timer, too" \
         "$(tr -d '\r' < tests/browser/want/js-webfonts.txt)" "$(OMG_FONTS=tools/draw/fonts br_page --collect-always tests/browser/pages/js/webfonts.html)"
+    # <canvas>: br_canvas NAME [ARGUMENT...]
+    br_canvas() {
+        local page="tests/browser/pages/js/canvas-$1.html"
+        shift
+        OMG_FONTS=tools/draw/fonts br_page "$@" "$page"
+    }
+    for br_part in "state: what a canvas remembers, what can be written into it, and every mistake" \
+        "pixels: single pixels, boxes, pictures, patterns, and what is mixed with what is there" \
+        "paths: which of 17,500 points lie inside of 70 paths and lines, Path2D" \
+        "text: how wide and how high texts are, and where they stand" \
+        "matrix: DOMMatrix, DOMPoint and what is written in transform" \
+        "others: OffscreenCanvas, ImageBitmap, toBlob, and what is sent to others" \
+        "drawings: 132 drawings made up at random look alike" \
+        "wild: 12,000 steps with numbers up to Infinity"; do
+        br_name="${br_part%%:*}"
+        assert_eq "<canvas>, ${br_part#*: }, as in Chromium" \
+            "$(tr -d '\r' < "tests/browser/want/js-canvas-$br_name.txt")" "$(br_canvas "$br_name")"
+    done
+    assert_eq "... when memory is collected at every chance, too" \
+        "$(cat tests/browser/want/js-canvas-{state,others,matrix}.txt | tr -d '\r')" \
+        "$(for br_part in state others matrix; do br_canvas $br_part --collect-always; done)"
+    # what is drawn is shown without a new layout of the page
+    printf '%s' '<canvas id=c></canvas><p>text<script>var n = 0, x = c.getContext("2d"); requestAnimationFrame(function step() { x.fillRect(n * 9, n * 9, 8, 8); if (++n < 20) requestAnimationFrame(step); else console.log("drawn " + n) })</script>' > "$BR_W/frames.html"
+    assert_eq "20 pictures on a canvas cost no layout of the page" "drawn 20 1 layouts" \
+        "$("$BR_W/browser" --verbose --console --dump --wait 20000 "$BR_W/frames.html" 2>&1 | awk '/^drawn/ { print $1, $2 } /, layout / { l++ } END { print l " layouts" }' | tr '\n' ' ' | sed 's/ $//')"
     printf '%s' "<picture><source type=image/avif srcset=$BR_AT/nothing><source type=image/webp srcset=$BR_AT/new.webp><img src=$BR_AT/nothing></picture>" \
         '<script>onload = () => { var i = document.images[0]; console.log(i.currentSrc.split("/").pop(), i.naturalWidth, i.naturalHeight) }</script>' > "$BR_W/webp.html"
     assert_eq "a WebP picture is chosen where there is one, and a server that is asked for one knows that it may send it" "new.webp 25 85" "$(br_page "$BR_W/webp.html")"
@@ -793,6 +824,9 @@ $(br_page --page-only --size 2176x1436 --zoom 2 tests/browser/pages/js/events.ht
     assert_eq "fonts from this and other sites: what is fetched, how it is asked for, what may be used, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-webfonts-served.txt)" \
         "$(OMG_FONTS=tools/draw/fonts br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/webfonts-served.html)"
+    assert_eq "a canvas with pictures of other sites on it cannot be read, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-canvas-foreign.txt)" \
+        "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/canvas-foreign.html)"
     assert_eq "modules: their order, their names, their mistakes, those of other sites, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-modules.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/modules.html)"
