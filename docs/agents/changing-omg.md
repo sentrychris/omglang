@@ -68,6 +68,10 @@ lands in all four in one change, with a test that runs on all four.
 11. A test: a line in a `tests/conformance/*.omg` program and its
    `.expected` (or a new pair). Builtins that touch processes, files or
    sockets also get a check in `tests/builtins.sh`.
+12. One that waits for something, or that shows a program its connections,
+   signals or own path: a case in `done` and its name in `WATCHED` in
+   `tools/debugger/guest.omg`. Otherwise a program that waits there cannot
+   be stopped by the debugger with the interpreter.
 
 ### A new opcode
 
@@ -194,7 +198,7 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `ui` | the toolkit: widgets driven by events with no window, pictures of the gallery at two scales, a random user |
 | `edit` | the text editor: files, colours, finding, drafts, running programs, a random user, its window |
 | `lsp` | the language server: what an editor asks for, the protocol, problems compared with the compiler on broken files, random typing |
-| `debugger` | `omg-debug`: written-down sessions, an editor, programs at random gone through line by line. Notices a change to the layout of values or the names of the runtime |
+| `debugger` | `omg-debug` with both engines, machine code and the interpreter: written-down sessions, an editor, programs at random gone through line by line. Notices a change to the layout of values, the names of the runtime, or how `vm.omg` calls procs and handles errors |
 | `code` | the code editor with the language server, the debugger and git behind it |
 | `term` | the terminal: compared with tmux, keys, pictures, `nano.omg` in it, a random program and user, its window |
 | `settings` | the settings window: every page, the files it writes, the table of time zones |
