@@ -123,7 +123,10 @@ top of `core.omg`:
   lets compiled code share the bounds check between the two. Also
   supports in-place `append`, `list_pop`, and `list_truncate`.
 - **Dict**: count, length, capacity, entries (key, hash, value), an
-  index of 32-bit slots for hashing, and how many entries are in use.
+  index for hashing, and how many entries are in use. The index has the
+  numbers of the entries, in one, two or four bytes each, as few as will
+  do, and two masks in the dict say where one is and how wide it is
+  (`rt_index_put`).
   Keys are texts. One that is a whole number of up to 18 characters has
   the number itself for a hash (`rt_number_hash`), which no other text
   has, so `d[42]` and `has_key(d, 42)` find their entry without making a
@@ -149,9 +152,9 @@ of the result is not fixed.
 ## Memory
 
 There is no `malloc`. `rt_alloc(size)` hands out blocks in size
-classes (multiples of 16 up to 1024 bytes, powers of two above) and
-`rt_free(p, size)` takes them back by size, so no block carries a
-header. Small classes are carved from chunks obtained from the system
+classes (multiples of 16 up to 1024 bytes, powers of two above, and for
+the entries of dicts three more between two of those) and `rt_free(p,
+size)` takes them back by size, so no block carries a header. Small classes are carved from chunks obtained from the system
 (`mmap` on Linux, `VirtualAlloc` on Windows); a block of 256 KiB or
 more is mapped and unmapped on its own, up to a sixteenth larger than
 asked for. On Windows the runtime chooses the addresses itself, from a random
