@@ -33,7 +33,9 @@ same names in use in all of them. Many have a *maze* as well: a proc that
 only declares, hides, reads and writes two names, in all kinds of blocks.
 Others have procs from `loops.omg`, which compute with what is in lists and
 byte lists. They are for the guesses that machine code makes about such
-loops, so they are also called with what nobody would guess. After a change
+loops, so they are also called with what nobody would guess. Some of them work
+as interpreters do: the next place comes from a list at this one, and the list
+from a list of lists. After a change
 to how loops are compiled, run programs of nothing else (`--loops 20`): in
 mixed programs a mistake there is found far less often.
 `sure.omg` writes programs of a third sort (`--sure 1`; a larger number makes
