@@ -69,8 +69,8 @@ omg --build hello.omg hello   # make an executable, of about 40 KB, that needs n
 omg --help                    # the rest: format, test, measure, JavaScript, C, ...
 ```
 
-`--target windows-x64`, `linux-x64`, `linux-arm64`, `macos-arm64` or `macos-x64` builds for another system
-than your own, from any of them.
+`--target windows-x64`, `windows-arm64`, `linux-x64`, `linux-arm64`, `macos-arm64` or `macos-x64` builds for
+another system than your own, from any of them.
 
 ## What it is like
 
