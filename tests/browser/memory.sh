@@ -25,13 +25,25 @@ assert_eq "a page has its cookies and what it stored" \
 assert_eq "... and in the next run what was meant to last" \
     'shown=1; js=2 | {"a":"eins","b":"zwei\nü <b>"} | {}' "$(br_again "$br_then")"
 # (the browser looks once a second whether others have changed something)
-br_later() { br_again --wait 6000 "$(br_site "$1" "" "$2; setTimeout(() => { $3 }, ${4:-2500})")"; }
+br_later() { br_again --wait 6000 "$(br_site "$1" "" "$2; setTimeout(() => { $3 }, 2500)")"; }
 assert_eq "... and still has it a while later" '{"a":"1"} | {"b":"2"}' "$(br_later new.test \
     'localStorage.a = 1; sessionStorage.b = 2' 'console.log(JSON.stringify(localStorage) + " | " + JSON.stringify(sessionStorage))')"
-br_later new.test 'sessionStorage.b = 3; const from = localStorage.length' \
-    'console.log(from, JSON.stringify(localStorage) + " | " + JSON.stringify(sessionStorage))' 4000 > "$BR_W/others.txt" &
+br_known() { "$BR_W/browser" --dump --profile "${2:-$BR_W/two}" "$1" 2>&1 | tr -d '\r'; }
+# `br_titled TITLE [FOLDER]`: a browser that runs beside the test is there when its history has the
+# page with this title.
+br_titled() {
+    local i
+    for ((i = 0; i < 60; i++)); do
+        br_seen=$(br_known about:history "${2:-}" | sed 's/<p /\n&/g' | sed -n "s/.*>$1.*href=\"\(about:forget-page[^\"]*\)\".*/\1/p" | head -n 1)
+        [ -z "$br_seen" ] || return 0
+        sleep 0.1
+    done
+}
+br_again --wait 20000 "$(br_site new.test "" 'document.title = "Waits for others"; sessionStorage.b = 3; const from = localStorage.length
+const t = setInterval(() => { if (localStorage.length == from) { return }
+clearInterval(t); console.log(from, JSON.stringify(localStorage) + " | " + JSON.stringify(sessionStorage)) }, 100)')" > "$BR_W/others.txt" &
 br_pid=$!
-sleep 1
+br_titled "Waits for others" "$BR_KEPT"
 br_again "$(br_site new.test "" 'localStorage.a = "other"; localStorage.c = 4')" > /dev/null
 wait $br_pid
 assert_eq "what another window of the same site changes there is there too" '1 {"a":"other","c":"4"} | {"b":"3"}' "$(cat "$BR_W/others.txt")"
@@ -72,11 +84,11 @@ assert_eq "a login in one running browser is one in the other" "shown=1; other=1
 
 # one waits with a login that ends with the browser, another one forgets everything
 br_lives() { "$BR_W/browser" --console --dump --wait "$1" --proxy 127.0.0.1:$BR_PORT --profile "$BR_W/two" "$2" 2>&1 | tr -d '\r' | sed '/^<!DOCTYPE/,$d;/^<html>/,$d'; }
-br_lives 8000 "$(br_site one.test $'\nSet-Cookie: ends=1\nSet-Cookie: stays=1; Max-Age=100' 'localStorage.a = 1; console.log(document.cookie)
+br_lives 8000 "$(br_site one.test $'\nSet-Cookie: ends=1\nSet-Cookie: stays=1; Max-Age=100' 'document.title = "Waits"; localStorage.a = 1; console.log(document.cookie)
 const t = setInterval(() => { if (!document.cookie) { console.log("nothing", localStorage.length); clearInterval(t) } }, 20)')" \
     > "$BR_W/waits.txt" &
 br_pid=$!
-sleep 1.5
+br_titled Waits
 br_lives 0 about:forget-everything >/dev/null
 wait $br_pid
 assert_eq "to forget everything ends the logins in other running browsers too" "ends=1; stays=1
@@ -84,16 +96,10 @@ nothing 0" "$(cat "$BR_W/waits.txt")"
 
 # A server replaces a lasting login with one that ends with the browser. All
 # open windows have that, and the next run is not logged in. The page of one changes its title all the time, and is forgotten meanwhile.
-br_lives 3500 "$(br_site one.test $'\nSet-Cookie: id=old; Max-Age=100' 'let n = 0; setInterval(() => { document.title = "Title " + n++ }, 50)
-setTimeout(() => console.log(document.cookie), 3300)')" > "$BR_W/waits.txt" &
+br_lives 8000 "$(br_site one.test $'\nSet-Cookie: id=old; Max-Age=100' 'let n = 0; setInterval(() => { document.title = "Title " + n++ }, 50)
+setTimeout(() => console.log(document.cookie), 7500)')" > "$BR_W/waits.txt" &
 br_pid=$!
-br_known() { "$BR_W/browser" --dump --profile "$BR_W/two" "$1" 2>&1 | tr -d '\r'; }
-# The page is there when the history has it. That takes two seconds on a slow computer.
-for br_i in {1..60}; do
-    br_seen=$(br_known about:history | sed 's/<p /\n&/g' | sed -n 's/.*>Title.*href="\(about:forget-page[^"]*\)".*/\1/p')
-    [ -z "$br_seen" ] || break
-    sleep 0.1
-done
+br_titled Title
 br_lives 0 "$(br_site one.test $'\nSet-Cookie: id=new' 'console.log(document.cookie)')" > "$BR_W/new.txt"
 br_known "$br_seen" >/dev/null
 wait $br_pid
