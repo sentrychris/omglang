@@ -235,7 +235,7 @@ echo "  tempdir: $TMPDIR_TEST"
 
 # What a suite prints is shown when it has finished, in the order above.
 # A suite on its own, or one of ALONE, prints as it goes.
-run_suite() { source "tests/$1.sh"; }
+run_suite() { CHECK_AT=$SECONDS; source "tests/$1.sh"; }
 if [ ${#BESIDE[@]} -eq 1 ]; then
     run_suite "${BESIDE[0]}"
 elif [ ${#BESIDE[@]} -gt 1 ]; then
