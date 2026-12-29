@@ -52,6 +52,8 @@ and its console alone. A stick for a real PC is built from the source
 - `sshd` gives a terminal its settings before the program in it starts. A program
   that asks for a password could be faster on a busy computer, and what was typed
   was then shown.
+- Of two `ssh` that called a new server at the same moment, one could refuse to go on and
+  say that the server had another key than before.
 - On Windows, the browser could read an older value of a cookie, or of something else that
   pages keep, while another of its windows was removing a file of that store.
 - The screen reader says what a program adds to a line in a terminal once, whenever it
