@@ -1191,6 +1191,10 @@ elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
 else
     net_out=$("$OS_W/net" 2>&1)
     assert_contains "what packets of a stranger could once do they cannot any more" "ok what was possible once" "$net_out"
+    for seed in 1 2 3 4; do
+        net_out=$("$OS_W/net" 4000 $seed 2>&1)
+        assert_contains "any packets at all do no harm (seed $seed)" "ok any packet at all" "$net_out"
+    done
 fi
 
 # === Custom --kernel Mode ====================================================
