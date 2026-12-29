@@ -431,12 +431,12 @@ function omg_as_int(v) {
     if (v instanceof OmgFloat) {
         return omg_raw_int(v.v);
     }
-    if (typeof v === 'string') {
-        const n = omg_parse_int(v);
-        if (n === null) throw new OmgError('TypeError', "cannot make an Int of '" + v + "'");
-        return n;
-    }
-    throw new OmgError('TypeError', _omg_a_kind(v) + ' is not a number');
+    _omg_no_number(v);
+}
+
+// A text is no number either, whatever is in it (docs/adr/0106).
+function _omg_no_number(v) {
+    throw new OmgError('TypeError', _omg_a_kind(v) + ' is not a number' + (typeof v === 'string' ? ': int() and float() make one of it' : ''));
 }
 
 // A value in an error: "an Int", "none".
@@ -461,15 +461,7 @@ function omg_as_float(v) {
     if (typeof v === 'number') return v;
     if (typeof v === 'bigint') return Number(v);
     if (typeof v === 'boolean') return v ? 1 : 0;
-    if (typeof v === 'string') {
-        const f = omg_parse_float(v);
-        if (f === null) {
-            throw new OmgError('TypeError',
-                "cannot make a Float of '" + v + "'");
-        }
-        return f;
-    }
-    throw new OmgError('TypeError', _omg_a_kind(v) + ' is not a number');
+    _omg_no_number(v);
 }
 
 function omg_truthy(v) {
@@ -1662,14 +1654,14 @@ function omg_ascii(s) {
 }
 // A text is the right kind for int() and float(), and not for an operator: what it says is wrong.
 function omg_int(v) {
-    if (typeof v !== 'string') return v === null ? 0 : omg_as_int(v);
+    if (typeof v !== 'string') return omg_as_int(v);
     const n = omg_parse_int(v);
     if (n === null) omg_panic('ValueError', "cannot make an Int of '" + v + "'");
     return n;
 }
 function omg_float(v) {
     if (v instanceof OmgFloat) return v;
-    if (typeof v !== 'string') return new OmgFloat(v === null ? 0 : omg_as_float(v));
+    if (typeof v !== 'string') return new OmgFloat(omg_as_float(v));
     const f = omg_parse_float(v);
     if (f === null) omg_panic('ValueError', "cannot make a Float of '" + v + "'");
     return new OmgFloat(f);

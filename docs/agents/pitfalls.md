@@ -102,8 +102,9 @@ them are in [language.md](language.md).
 - `round(2.5)` is 2 (half to even).
 - `int(" 12 ")` and `int("0x10")` raise ValueError: trim first, parse
   hex yourself (`0x10` works as a literal in source, not in `int()`).
-- `"5" - 2` is 3 and `"5" + 2` is `"52"`: `+` with a string is always
-  concatenation.
+- `"5" - 2` is a TypeError and `"5" + 2` is `"52"`: `+` with a string is always
+  concatenation. The keys of a dict are strings, also those that were numbers:
+  `for k in d { total += int(k) }`.
 
 ## Values and types
 
