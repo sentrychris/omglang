@@ -117,6 +117,7 @@ BESIDE=(
     backup
     print
     scan
+    ocr
     camera
     foreign
     gb
