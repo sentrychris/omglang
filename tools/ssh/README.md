@@ -55,7 +55,7 @@ count:
 | `AllowUsers`, `DenyUsers`, `AllowGroups`, `DenyGroups` | everybody | names, with `*` and `?`, without `@` and a computer; all lines count together |
 | `AuthorizedKeysFile`, `StrictModes` | `.ssh/authorized_keys`, yes | `%u`, `%h` and `%U` are the user |
 | `AllowTcpForwarding`, `GatewayPorts` | yes, no | |
-| `MaxAuthTries`, `LoginGraceTime`, `MaxStartups` | 6, 60 s, 10 | |
+| `MaxAuthTries`, `LoginGraceTime`, `MaxStartups` | 6, 60 s, 10 | of those who are not in yet, one address may have half; when all places are taken, the address with the most gives one away |
 | `PerSourcePenalties` | yes | 5 seconds for each wrong password; with more than 15 left an address is not heard |
 | `ClientAliveInterval` | 300 s | three times without an answer end a connection |
 | `Banner`, `ForceCommand`, `Subsystem` | none, none, `sftp internal-sftp` | |
