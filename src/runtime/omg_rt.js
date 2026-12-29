@@ -2283,6 +2283,21 @@ function omg_disk_sync() {
     omg_panic('RuntimeError', 'disk_sync is not supported in the JS runtime');
 }
 
+// Windows lets a handle that was opened to append do that and nothing else.
+// The same file is opened once more there, to cut it.
+function _omg_cut(fd, size, h) {
+    if (!_omg_on_windows || h.own !== undefined || !h.mode.startsWith('a')) {
+        _omg_fs.ftruncateSync(fd, size);
+        return;
+    }
+    const again = _omg_fs.openSync(h.path, 'r+');
+    try {
+        const [a, b] = [fd, again].map((f) => _omg_fs.fstatSync(f, { bigint: true }));
+        if (a.ino !== b.ino || a.dev !== b.dev) throw new Error('another file has its name now');
+        _omg_fs.ftruncateSync(again, size);
+    } finally { _omg_fs.closeSync(again); }
+}
+
 // file_truncate(handle, size): cut a file to that length, or make it that
 // long with zeros. Where the handle stands stays the same.
 function omg_file_truncate(handle, size) {
@@ -2291,7 +2306,7 @@ function omg_file_truncate(handle, size) {
     }
     const h = _omg_file_of(handle, 'file_truncate');
     if (size < 0) omg_panic('ValueError', 'file_truncate: a file has no negative length');
-    try { _omg_fs.ftruncateSync(h.own !== undefined ? h.own : h.made, Number(size)); }
+    try { _omg_cut(h.own !== undefined ? h.own : h.made, Number(size), h); }
     catch (e) { omg_panic('ValueError', 'file_truncate: ' + ((e && e.code) || 'error')); }
     return null;
 }
