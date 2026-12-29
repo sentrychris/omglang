@@ -3,7 +3,8 @@
 # in between. tests/os.sh puts that part of tools/os/kernel/hda.omg in front of this
 # file, with tests/raw/lib.omg, and builds a program of it. Here are the codec's
 # side of the talk, a few codecs wired like the usual ones, and a check that
-# follows the sound from each output back to a converter that plays.
+# follows the sound from each output back to a converter that plays. The last ones
+# have sockets, where headphones are plugged in and pulled out.
 
 # A widget: what it answers, then what it has been told.
 alloc W_CAPS    := 0
@@ -21,10 +22,14 @@ alloc W_EAPD    := 96
 alloc W_OUT_ON  := 104      # 1: its output amplifier is open
 alloc W_IN_ON   := 112      # a bit for each input whose amplifier is open
 alloc W_POWER   := 120      # 1: full power
-alloc W_SIZE    := 128
+alloc W_PLUGGED := 128      # 1: something is in this socket
+alloc W_SENSED  := 136      # what the codec says about it
+alloc W_SIZE    := 144
 
 alloc widgets   := 0
 alloc guest_on  := 0
+alloc asked     := 0        # how many commands there were
+alloc deaf      := 0        # 1: the codec answers no more
 alloc heap      := 0
 
 proc kcalloc(n) {
@@ -49,6 +54,18 @@ proc hda_ask(node, command) {
     alloc w := widget(node)
     alloc verb := __lsr(command, 8)
     alloc arg := command & 0xFF
+    asked += 1
+    if deaf != 0 {
+        hda_mute += 1
+        return 0
+    }
+    hda_mute := 0
+    if verb == 0xF09 {
+        # Some know it at any time, others only what they saw when told to look.
+        if (__peek64(w + W_PIN) & 2) == 0 { return __peek64(w + W_PLUGGED) << 31 }
+        return __peek64(w + W_SENSED) << 31
+    }
+    if verb == 0x709 { __poke64(w + W_SENSED, __peek64(w + W_PLUGGED)) }
     if verb == 0xF00 {
         if node == 0 {
             if arg == 0x00 { return 0x0DEC0001 }
@@ -179,7 +196,10 @@ proc pin(node, caps, count, entries, can, config) {
 }
 
 proc check(name, opened, pins) {
-    alloc said := hda_codec_open()
+    return check_heard(name, hda_codec_open(), opened, pins)
+}
+
+proc check_heard(name, said, opened, pins) {
     alloc heard := 0
     alloc node := 2
     loop node < 64 {
@@ -199,6 +219,80 @@ proc check(name, opened, pins) {
         put("\n")
     }
     return 0
+}
+
+# === Sockets ================================================================
+
+# Plug something in or pull it out, let the driver ask `times` times, and look which
+# outputs sound.
+proc plug(name, socket, there, times, pins) {
+    __poke64(widget(socket) + W_PLUGGED, there)
+    loop times > 0 {
+        hda_listen()
+        times -= 1
+    }
+    return check_heard(name, 0, 0, pins)
+}
+
+# A laptop: two converters with a mixer each, loudspeakers and a socket.
+proc laptop(can, config) {
+    codec()
+    has(0x02, 0x0000041D, 0, 0)
+    has(0x03, 0x0000041D, 0, 0)
+    has(0x0C, 0x0020010B, 1, 0x02)
+    has(0x0D, 0x0020010B, 1, 0x03)
+    pin(0x14, 0x0040058D, 1, 0x0C, 0x00010014, 0x90170110)
+    pin(0x1B, 0x0040058F, 2, 0x0D0C, can, config)
+    return 0
+}
+
+proc sockets() {
+    alloc both := (1 << 0x14) | (1 << 0x1B)
+    alloc phones := 1 << 0x1B
+    laptop(0x0000373C, 0x04211020)
+    check("a laptop", 2, both)
+    plug("headphones in", 0x1B, 1, 1, phones)
+    alloc before := asked
+    plug("they stay in", 0x1B, 1, 1, phones)
+    put_int(asked - before)                             # one question, nothing else
+    put(" question\n")
+    plug("headphones out", 0x1B, 0, 1, both)
+
+    # The codec falls silent with headphones in. That does not switch loudspeakers on.
+    plug("in again", 0x1B, 1, 1, phones)
+    deaf := 1
+    plug("no answer", 0x1B, 0, 3, phones)
+    deaf := 0
+    plug("answers again", 0x1B, 0, 1, both)
+
+    # This one knows only what it saw when it was told to look.
+    laptop(0x0000373E, 0x04211020)
+    check("a socket that must be told", 2, both)
+    plug("told", 0x1B, 1, 2, phones)
+    plug("told of the end", 0x1B, 0, 2, both)
+    laptop(0x0000373E, 0x04211020)
+    __poke64(widget(0x1B) + W_PLUGGED, 1)
+    check("it was in there before", 2, both)
+    plug("one question is enough", 0x1B, 1, 1, phones)
+
+    # The board says that nothing tells what is plugged in; or the codec cannot.
+    laptop(0x0000373C, 0x04211120)
+    check("no wire for it", 2, both)
+    plug("nobody knows", 0x1B, 1, 2, both)
+    laptop(0x00003738, 0x04211020)
+    check("no sense for it", 2, both)
+    plug("nobody can know", 0x1B, 1, 2, both)
+
+    # A desktop PC: a line output at the back, headphones at the front, and a loudspeaker
+    # inside. Only the loudspeaker is ever made silent, and by either of the two.
+    laptop(0x0000373C, 0x02214020)
+    pin(0x15, 0x0040058D, 2, 0x0D0C, 0x0001003C, 0x01014010)
+    alloc back := 1 << 0x15
+    check("a desktop PC", 3, both | back)
+    plug("something at the back", 0x15, 1, 1, phones | back)
+    plug("and at the front", 0x1B, 1, 1, phones | back)
+    plug("only the front", 0x15, 0, 1, phones | back)
+    return plug("nothing", 0x1B, 0, 1, both | back)
 }
 
 proc main() {
@@ -271,5 +365,6 @@ proc main() {
     has(0x0B, 0x00200103, 2, 0x0A0B)
     pin(0x10, 0x00400101, 2, 0x0B0A, 0x00000010, 0x90170110)
     check("a circle", 0, 0)
+    sockets()
     return 0
 }
