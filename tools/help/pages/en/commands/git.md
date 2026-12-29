@@ -70,5 +70,14 @@ their public key, and say where it is:
 
 Without `gpg.format` the program `gpg` signs and checks.
 
+Who may log in to this computer with [ssh](ssh.md) can get a repository from it, and send
+to it when it was made with `--bare`:
+
+    git init --bare notes.git                 # here
+    git clone ada@office.local:notes.git      # on another computer
+
+[git-shell](git-shell.md) is for people who may do that and nothing else, and
+[git-daemon](git-daemon.md) gives repositories to everybody in the network.
+
 See also [diff](diff.md), [patch](patch.md) and [vi](vi.md), which git opens for a
 message when you give none.

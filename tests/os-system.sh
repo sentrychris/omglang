@@ -603,6 +603,21 @@ chmod +x "$OSS_W/password"
 assert_eq "she logs in over the network with the same password" "uid=1000(ada) /home/ada note.txt" \
     "$(SSH_ASKPASS="$OSS_W/password" SSH_ASKPASS_REQUIRE=force within 60 "$OSS_W/ssh" -F none -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$OSS_W/known" \
         -p "$oss_ssh" ada@127.0.0.1 'id | cut -d" " -f1; pwd; ls note.txt' < /dev/null 2>&1 | tr '\n' ' ' | sed 's/ $//')"
+# The git of this computer asks there for git-upload-pack and git-receive-pack.
+oss_far="$OSS_W/ssh -F none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$OSS_W/known -p $oss_ssh"
+assert_eq "and gets a repository from there with git, and brings something back" "one
+two
+one" "$(
+    export SSH_ASKPASS="$OSS_W/password" SSH_ASKPASS_REQUIRE=force GIT_SSH_COMMAND="$oss_far" GIT_SSH_VARIANT=ssh GIT_CONFIG_GLOBAL=/dev/null
+    here() { within 60 git -C "$OSS_W/notes" -c user.name=Bob -c user.email=bob@example.org "$@"; }
+    {
+        within 60 $oss_far ada@127.0.0.1 'git init -q -b main w && cd w && echo one > a && git add a && git -c user.name=Ada -c user.email=ada@example.org commit -qm one && git clone -q --bare . ../notes.git'
+        within 60 git clone -q ada@127.0.0.1:notes.git "$OSS_W/notes"
+        here log --format=%s
+        here commit -q --allow-empty -m two
+        here push -q origin main
+        within 60 $oss_far ada@127.0.0.1 'git -C notes.git log --format=%s'
+    } < /dev/null 2>&1)"
 echo system_powerdown 2> /dev/null >&9
 for ((oss_i = 0; oss_i < OSS_TIMEOUT * 10; oss_i++)); do
     kill -0 "$OSS_PID" 2> /dev/null || break
