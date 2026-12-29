@@ -50,6 +50,17 @@ takes nodes over, and in the browser `turns.omg` lets one script at a time do so
   `CKEDITOR.env.isCompatible` set by the page.
 - Not tried: old logins in frames of real sites, frames in a window on Windows or a Mac.
 
+**Memory of pages** (2026-12-29, T39, [guide](../11-browser.md#a-page-that-wants-too-much-memory)). Before, only scripts had a
+limit, asked by the page itself while one ran: 3,000,000 paragraphs made by a script took more than 9 GB when they were laid out. An
+answer of 3 MB that unpacked to 3 GB took more than 5 GB of the browser's own process, and with it the window.
+
+- `tests/browser/much.sh` has 16 checks, most of them on Linux only. Eight versions of the browser, each without one of the repairs, fail them.
+- Each kind of message that a page can send was sent 1,500 times with texts of 1 MB (by `liar.omg`), and the browser stayed below 60 MB.
+- `--memory MB` takes the computer for one with so much, which makes such tests short.
+- `history.go(-3)` went back one place only, and of two calls in a row one was lost. Both are as in Chromium now (`pages/js/history.html`).
+- Not there: a limit on Windows (a job object could be one) and macOS. What an element costs is still high: the HTML standard
+  needs 4.2 GB for 16 MB of text.
+
 **Pages in frames** (2026-12-29, [53](../adr/0053-a-page-in-a-frame-is-a-page-of-its-own.md)). Each has a process of its own; `family.omg`,
 `hands.omg` and `wires.omg` are the browser's side, `framed.omg`, `others.omg` and `posts.omg` the page's.
 
