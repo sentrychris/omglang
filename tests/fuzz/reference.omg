@@ -10,7 +10,7 @@
 # tree the parser makes (src/compiler.omg, "Parser") and follows
 # docs/agents/language.md. Everything the compiler lowers to smaller
 # steps (ranges, `in`, stepped slices, comprehensions, destructuring,
-# `match`, `finally`, `??`, spread, classes) is written out here a second
+# `match`, `finally`, `??`, spread, classes, generators) is written out here a second
 # time, from plain loops and calls. Only single operations on two values
 # (`+`, `<`, a builtin) are left to the program this runs in.
 #
@@ -330,7 +330,10 @@ proc named_in(file) {
 proc of_file(node, file) {
     if node[0] == "dot" { return lookup(of_file(node[1], file), node[2]) }
     alloc names := file == rf_file ? rf_globals : (has_key(rf_loaded, file) ? rf_loaded[file] : {})
-    if has_key(names, node[1]) == false { undefined(node[1]) }
+    if has_key(names, node[1]) == false {
+        if node[1] == "Generator" { return generator_class() }
+        undefined(node[1])
+    }
     return names[node[1]]
 }
 
@@ -659,6 +662,7 @@ proc load(frame, name, is_below) {
     if cell == false and has_key(rf_globals, name) {
         return rf_globals[name]
     }
+    if name == "Generator" and has_key(rf_declared, name) == false { return generator_class() }
     undefined(name)
 }
 
@@ -749,6 +753,7 @@ proc make_proc(name, params, body, captured, sig, around) {
     add_types(body, types)
     alloc values := sig == false ? [] : sig[2]
     alloc least := length(params) - length(values)
+    alloc hands_out := yields(body)
 
     # The arguments and the values of those that are missing, which are
     # worked out in a place of their own. Each is of the type that is
@@ -798,7 +803,7 @@ proc make_proc(name, params, body, captured, sig, around) {
             frame.cells[params[i]] := [argv[i]]
             i += 1
         }
-        if rf_depth >= DEPTH_LIMIT and rf_lenient == false {
+        if (rf_depth >= DEPTH_LIMIT or rf_depth - rf_depth_here > 40) and rf_lenient == false {
             give_up("too many calls inside each other")
         }
         if sig != false {
@@ -806,6 +811,14 @@ proc make_proc(name, params, body, captured, sig, around) {
             for v, type in sig[0] {
                 test_type(frame, type, frame.cells[v][0])
             }
+        }
+        if hands_out {
+            # The type of the result is that of the generator, not of what ends its body.
+            frame.result := false
+            alloc made := make_generator(frame, body)
+            if sig != false and sig[1] != false { test_type(frame, sig[1], made) }
+            go_home(from)
+            return made
         }
         rf_depth += 1
         alloc done := exec_block(frame, body)
@@ -1093,6 +1106,157 @@ proc is_instance(v, cls) {
 # Classes hold procs, and a proc is equal only to itself.
 proc same_object(a, b) {
     return a["__call__"] == b["__call__"]
+}
+
+# === Generators (ADR 84) ==================================================
+#
+# A proc with a `yield` in it gives an object of the class Generator, and its body
+# waits in a coroutine for somebody who asks for a value. A `for` takes them one by
+# one; whatever ends it ends the generator too. Everything else that goes through all
+# of a value makes a list first.
+
+alloc rf_generator := false
+
+# How many calls are around what goes on in this coroutine, which has a smaller stack.
+alloc rf_depth_here := DEPTH_LIMIT
+
+# Is there a `yield` in these statements that is not that of a proc inside of them?
+proc yields(stmt) {
+    if type_of(stmt) != 5 { return false }
+    match stmt[0] {
+        case "yield" { return true }
+        case "defer" { return yields(stmt[1]) }
+        case "block" { return is_any(stmt[1]) }
+        case "if" { return is_any(stmt[2:4]) }
+        case "loop" { return yields(stmt[2]) }
+        case "for" { return yields(stmt[3]) }
+        case "match" { return is_any([arm[1] for arm in stmt[2]] + [stmt[3]]) }
+        case "try" { return is_any([stmt[1], stmt[3], stmt[4]] + [arm[2] for arm in arms_of(stmt)]) }
+    }
+    return false
+}
+
+proc is_any(statements) {
+    for one in statements {
+        if yields(one) { return true }
+    }
+    return false
+}
+
+proc generator_class() {
+    if rf_generator != false { return rf_generator }
+    alloc cls := {}
+    alloc methods := {}
+    methods["init"] := proc(argv) {
+        if length(argv) != 1 { type_error("wrong number of arguments") }
+    }
+    methods["next"] := proc(argv) {
+        if length(argv) > 2 { type_error("wrong number of arguments") }
+        alloc got := next_of(argv[0])
+        if got != false { return got[0] }
+        return length(argv) == 2 ? argv[1] : none
+    }
+    methods["close"] := proc(argv) {
+        if length(argv) != 1 { type_error("wrong number of arguments") }
+        close_generator(argv[0])
+    }
+    cls["__rf_class__"] := {name: "Generator", methods: methods, field_steps: [], parent: false, static_procs: []}
+    cls["__call__"] := proc(argv) {
+        if length(argv) != 0 { type_error("wrong number of arguments") }
+        alloc made := {run: none, over: false}
+        made[CLASS_OF] := cls
+        return made
+    }
+    rf_generator := cls
+    return cls
+}
+
+proc make_generator(frame, body) {
+    alloc home := at_home()
+    alloc began := false
+    alloc busy := false
+    alloc work := co_make(proc() {
+        return error_of(proc() { exec_block(frame, body) })
+    })
+    # [a value], or the error that ended the body, or "".
+    proc go_on(closing) {
+        if busy { raise("RuntimeError", "this generator is running") }
+        if closing and began == false { return "" }
+        began := true
+        step()
+        alloc from := at_home()
+        alloc depth := rf_depth
+        alloc depth_here := rf_depth_here
+        rf_depth_here := depth
+        rf_depth += 1
+        if rf_depth >= DEPTH_LIMIT and rf_lenient == false { give_up("too many calls inside each other") }
+        go_home(home)
+        busy := true
+        alloc rests := closing ? co_fail(work, "CancelledError: the generator is closed") : co_run(work)
+        busy := false
+        go_home(from)
+        rf_depth := depth
+        rf_depth_here := depth_here
+        alloc got := co_value(work)
+        return rests ? [got] : got
+    }
+    alloc made := {run: go_on, over: false}
+    made[CLASS_OF] := generator_class()
+    return made
+}
+
+# [the next value], or false when there is none.
+proc next_of(g) {
+    if g["run"] == none { return false }
+    alloc got := g["run"](false)
+    if type_of(got) == 5 { return got }
+    g["run"] := none
+    if got != "" { reraise(got) }
+    return false
+}
+
+proc close_generator(g) {
+    alloc run := g["run"]
+    g["over"] := true
+    if run == none { return none }
+    alloc got := run(true)
+    g["run"] := none
+    if type_of(got) == 5 { raise("RuntimeError", "a generator cannot yield any more while it is being closed") }
+    if got != "" and kind_of(got) != "CancelledError" { reraise(got) }
+}
+
+proc is_generator(v) {
+    return rf_generator != false and is_object(v) and same_object(v[CLASS_OF], rf_generator)
+}
+
+# Whoever goes through a generator has it for good.
+proc begin(g) {
+    if g["over"] { value_error("this generator has been gone through already") }
+    g["over"] := true
+}
+
+proc all_of(v) {
+    if is_generator(v) == false { return v }
+    begin(v)
+    alloc found := []
+    loop true {
+        alloc got := next_of(v)
+        if got == false { return found }
+        append(found, got[0])
+    }
+}
+
+# Do `work`, and end the generator whatever comes of it. An error in that takes
+# the place of the one that was on its way.
+proc closing(frame, g, work) {
+    alloc done := attempt_this(frame, work)
+    alloc last := attempt_this(frame, proc() {
+        close_generator(g)
+        return false
+    })
+    if last != false { done := last }
+    if done != false and done[0] == "error" { reraise(done[1]) }
+    return done
 }
 
 # === Operators of classes (ADR 80) ========================================
@@ -1472,6 +1636,16 @@ proc contains(needle, hay) {
         return ask_for(1, hay, "__contains__", [needle])
     }
     hay := through(hay)
+    if is_generator(hay) {
+        begin(hay)
+        return closing({comps: []}, hay, proc() {
+            loop true {
+                alloc got := next_of(hay)
+                if got == false { return ["no"] }
+                if equal(got[0], needle) { return ["yes"] }
+            }
+        }) == ["yes"]
+    }
     alloc t := type_of(hay)
     if t == 6 {
         if type_of(needle) != 4 {
@@ -1604,8 +1778,19 @@ proc iterate(frame, node, pairs) {
         }
         return next_int
     }
-    alloc seq := through(eval(frame, node))
+    return steps_of(through(eval(frame, node)), pairs)
+}
+
+proc steps_of(seq, pairs) {
     alloc keys := false
+    if is_generator(seq) {
+        alloc turn := -1
+        return proc() {
+            alloc got := next_of(seq)
+            turn += 1
+            return got == false or pairs == false ? got : [turn, got[0]]
+        }
+    }
     alloc t := type_of(seq)
     if t == 6 {
         keys := keys_of(seq)
@@ -1817,7 +2002,7 @@ proc destructure(pattern, value, assign) {
 }
 
 proc eval_comprehension(frame, var1, var2, iter, cond, types, add) {
-    alloc next := iterate(frame, iter, var2 != false)
+    alloc next := iter[0] == "range" ? iterate(frame, iter, var2 != false) : steps_of(all_of(through(eval(frame, iter))), var2 != false)
     loop true {
         alloc got := next()
         if got == false {
@@ -2024,7 +2209,7 @@ proc eval_node(frame, node) {
         alloc xs := []
         for item in node[1] {
             if item[0] == "spread" {
-                alloc more := through(eval(frame, item[1]))
+                alloc more := all_of(through(eval(frame, item[1])))
                 if type_of(more) != 5 {
                     type_error("only a list can be spread in a list")
                 }
@@ -2350,6 +2535,27 @@ proc exec(frame, stmt) {
     return done
 }
 
+# The turns of a `for`.
+proc go_through(frame, stmt, next) {
+    loop true {
+        alloc got := next()
+        if got == false {
+            return false
+        }
+        bind(frame, stmt[1], got[0])
+        if stmt[4] != false {
+            bind(frame, stmt[4], got[1])
+        }
+        alloc went := exec_body(frame, stmt[3])
+        if went == "stop" {
+            return false
+        }
+        if went != "go on" {
+            return went
+        }
+    }
+}
+
 proc exec_statement(frame, stmt) {
     step()
     alloc kind := stmt[0]
@@ -2444,24 +2650,18 @@ proc exec_statement(frame, stmt) {
         return false
     }
     if kind == "for" {
-        alloc next := iterate(frame, stmt[2], stmt[4] != false)
-        loop true {
-            alloc got := next()
-            if got == false {
-                return false
-            }
-            bind(frame, stmt[1], got[0])
-            if stmt[4] != false {
-                bind(frame, stmt[4], got[1])
-            }
-            alloc went := exec_body(frame, stmt[3])
-            if went == "stop" {
-                return false
-            }
-            if went != "go on" {
-                return went
-            }
+        if stmt[2][0] == "range" { return go_through(frame, stmt, iterate(frame, stmt[2], stmt[4] != false)) }
+        alloc seq := through(eval(frame, stmt[2]))
+        alloc next := steps_of(seq, stmt[4] != false)
+        if is_generator(seq) {
+            begin(seq)
+            return closing(frame, seq, proc() { return go_through(frame, stmt, next) })
         }
+        return go_through(frame, stmt, next)
+    }
+    if kind == "yield" {
+        co_rest(eval(frame, stmt[1]))
+        return false
     }
     if kind == "break" or kind == "continue" {
         return [kind]
@@ -2837,6 +3037,8 @@ proc run_with(globals, program, sources, step_limit) {
     rf_abort := ""
     rf_depth := 0
     rf_ahead := []
+    rf_depth_here := DEPTH_LIMIT
+    rf_generator := false
     mark_imports(program, {})
     alloc failed := error_of(proc() { run_file(program) })
     return {out: rf_out, rest: rf_line, error: failed, abort: rf_abort, steps: rf_steps, alarms: rf_alarms, caught: rf_caught}
