@@ -13,8 +13,9 @@
 # reach under a name with a dot in it, "lib7.x1".
 #
 # Types: "int" "float" "str" "bool" "none" "bytes", ["list", T],
-# ["dict", T], ["proc", [T...], T], ["obj", class number], and ["file"] for
-# the name of an import.
+# ["dict", T], ["proc", [T...], T], ["obj", class number], ["file"] for the
+# name of an import, ["gen", T] for a generator, and ["gen proc", [T...], T] for
+# a proc that gives one.
 
 import "loops.omg" as loops
 import "fields.omg" as fields
@@ -36,6 +37,9 @@ alloc gn_typed := {}        # the variables of loops that had a type: never a se
 alloc gn_budget := 0        # nodes left for this case
 alloc gn_result := false    # type the proc being written returns, or false
 alloc gn_in_proc := false
+alloc gn_yields := false    # type of what the generator being written hands out, or false
+alloc gn_next_yields := false       # the same for the proc whose body comes next
+alloc gn_gens := []         # top-level procs with a `yield` so far: {name, params, item, least}
 alloc gn_loops := 0         # loops around this statement in this proc
 alloc gn_blocks := 0        # blocks around it
 alloc gn_self := -1         # class whose method is being written, or -1
@@ -374,6 +378,7 @@ proc type_as_it_is(t) {
         alloc name := gn_classes[t[1]].name
         return made_type(0, [id(name)], name)
     }
+    if t[0] == "gen" { return made_type(0, [id("Generator")], "Generator") }
     if is_proc(t) == false or chance(30) { return made_type(128, [], "Proc") }
     alloc takes := [plain_type(p) for p in t[1]]
     alloc gives := chance(80) ? plain_type(t[2]) : false
@@ -1439,9 +1444,11 @@ proc dict_expr(type, depth) {
 # reach outside stay in reach, except at the top level where only
 # globals are.
 proc proc_body(params, result, size, self_class) {
-    alloc saved := [gn_result, gn_in_proc, gn_loops, gn_blocks, gn_self]
+    alloc saved := [gn_result, gn_in_proc, gn_loops, gn_blocks, gn_self, gn_yields]
     alloc mark := length(gn_vars)
     alloc classes := length(gn_classes)
+    gn_yields := gn_next_yields
+    gn_next_yields := false
     gn_result := result
     gn_in_proc := true
     gn_loops := 0
@@ -1473,7 +1480,9 @@ proc proc_body(params, result, size, self_class) {
         names := [n for n in names if owner(n) == "" and is_declared(n, mark) == false]
         if length(names) > 0 { append(stmts, decl(pick(names), literal(scalar_type()))) }
     }
-    if result != "none" or chance(30) {
+    if gn_yields != false {
+        if yields_there(stmts) == false or chance(30) { append(stmts, ["yield", expr(gn_yields, 2), 0]) }
+    } elif result != "none" or chance(30) {
         append(stmts, ["return", expr(result, 3), 0])
     }
     list_truncate(gn_vars, mark)
@@ -1483,6 +1492,7 @@ proc proc_body(params, result, size, self_class) {
     gn_loops := saved[2]
     gn_blocks := saved[3]
     gn_self := saved[4]
+    gn_yields := saved[5]
     return block(stmts)
 }
 
@@ -1701,6 +1711,122 @@ proc nested_proc(stmts) {
     add_var(name, ["proc", types, result], true, gn_least)
 }
 
+# --- generators (ADR 84) ----------------------------------------------------
+
+# What a proc with a `yield` in it hands out ends by itself, as everything here.
+proc top_generator() {
+    alloc types := param_types()
+    alloc item := data_type(1)
+    alloc params := new_params(types)
+    alloc name := fresh("f")
+    gn_budget := 30
+    gn_next_yields := item
+    alloc body := proc_body(params, "none", 1 + below(5), -1)
+    alloc node := with_head(["func", name, names_of(params), body, 0], params, ["gen", item], -1)
+    append(gn_gens, {name: name, params: types, item: item, least: gn_least})
+    return node
+}
+
+proc nested_generator(stmts) {
+    alloc types := param_types()
+    alloc item := data_type(1)
+    alloc params := new_params(types)
+    alloc name := fresh("g")
+    gn_next_yields := item
+    alloc node := ["func", name, names_of(params), proc_body(params, "none", 1 + below(3), gn_self), 0]
+    append(stmts, with_head(node, params, ["gen", item], gn_self))
+    add_var(name, ["gen proc", types, item], true, gn_least)
+}
+
+proc generator_method(cls, number, methods) {
+    gn_budget := 20
+    alloc m := {name: fresh_member("m"), number: gn_members, params: param_types(), item: data_type(1)}
+    alloc params := new_params(m.params)
+    gn_method_limit := m.number
+    gn_next_yields := m.item
+    alloc body := proc_body(params, "none", 1 + below(3), number)
+    append(methods, with_head([m.name, names_of(params), body, 0], params, ["gen", m.item], number))
+    m.least := gn_least
+    append(cls.generators, m)
+    gn_method_limit := 0
+}
+
+# Is there a `yield` of this proc in them?
+proc yields_there(stmts) {
+    for stmt in stmts {
+        if type_of(stmt) != 5 or length(stmt) == 0 or stmt[0] in ["func", "anon_func", "class", "dict"] { continue }
+        if stmt[0] == "yield" or yields_there(stmt) { return true }
+    }
+    return false
+}
+
+# [an expression that gives a generator, the type of what that hands out, its variable
+# or false], or false.
+proc some_generator() {
+    alloc found := []
+    for p in gn_gens { append(found, [id(p.name), p.params, p.least, p.item]) }
+    for i, v in gn_vars {
+        if is_usable(i) == false or type_of(v.type) != 5 { continue }
+        if v.type[0] == "gen proc" { append(found, [id(v.name), v.type[1], v.least, v.type[2]]) }
+        if v.type[0] == "gen" { append(found, [id(v.name), false, v.name, v.type[1]]) }
+    }
+    alloc target := some_object()
+    if target != false {
+        for m in members(target[1], "generators") {
+            if target[0][0] != "self" or m.number < gn_method_limit {
+                append(found, [["dot", target[0], m.name, 0], m.params, m.least, m.item])
+            }
+        }
+    }
+    if gn_plain > 0 { found := [f for f in found if f[1] == false or no_procs(f[1])] }
+    if length(found) == 0 { return false }
+    alloc f := pick(found)
+    if f[1] == false { return [f[0], f[3], f[2]] }
+    return [call(f[0], [expr(t, 1) for t in some_of(f[1], f[2])]), f[3], false]
+}
+
+# A statement that uses a generator. False when there is none.
+proc about_generators(stmts) {
+    alloc got := some_generator()
+    if got == false { return false }
+    alloc [source, item, name] := got
+    alloc op := below(12)
+    if name == false and op < 4 or op == 0 {
+        name := fresh("x")
+        append(stmts, chance(20) ? ["decl", name, source, 0, written(["gen", item], false), 0] : decl(name, source))
+        add_var(name, ["gen", item], true)
+        source := id(name)
+        if chance(50) { return true }
+    }
+    if op < 4 {
+        append(stmts, out(call(["dot", source, "next", 0], chance(30) ? [expr(chance(80) ? item : data_type(1), 1)] : [])))
+    } elif op == 4 {
+        append(stmts, do(call(["dot", source, "close", 0], [])))
+    } elif op == 5 {
+        append(stmts, out(["list", [["spread", source, 0]] + (chance(30) ? [expr(item, 1)] : []), 0]))
+    } elif op == 6 {
+        append(stmts, out(["in", expr(item, 1), source, 0]))
+    } elif op == 7 {
+        alloc mark := length(gn_vars)
+        alloc var1 := loop_name()
+        add_var(var1, item, true)
+        gn_plain += 1
+        append(stmts, out(["list_comp", expr(item, 2), var1, false, source, chance(40) ? condition(1) : false, 0]))
+        gn_plain -= 1
+        list_truncate(gn_vars, mark)
+    } else {
+        alloc mark := length(gn_vars)
+        alloc var1 := loop_name()
+        alloc var2 := chance(30) ? fresh("v") : false
+        if var2 != false { add_var(var1, "int", false) }
+        add_var(var2 == false ? var1 : var2, item, false)
+        alloc typed := var2 == false ? [[var1, item]] : [[var1, "int"], [var2, item]]
+        append(stmts, with_types(["for", var1, source, block(loop_block(1 + below(3))), var2, 0], typed))
+        list_truncate(gn_vars, mark)
+    }
+    return true
+}
+
 # === Classes ==============================================================
 
 proc new_class(stmts) {
@@ -1710,7 +1836,7 @@ proc new_class(stmts) {
         parent := below(number)
     }
     alloc name := fresh("C")
-    alloc cls := {name: name, local: gn_in_proc, parent: parent, fields: [], methods: [], call: [], operators: [],
+    alloc cls := {name: name, local: gn_in_proc, parent: parent, fields: [], methods: [], call: [], operators: [], generators: [],
         static_fields: [], static_procs: [], init: [], init_least: 0}
     alloc fields := []
     alloc methods := []
@@ -1798,6 +1924,7 @@ proc new_class(stmts) {
         append(methods, with_head(["__call__", names_of(params), body, 0], params, c.result, number, length(callable) > 0 ? c.least : -1))
         if length(callable) == 0 { c.least := gn_least }
     }
+    if has_key(gn_with, "generators") and chance(35) { generator_method(cls, number, methods) }
     if has_key(gn_with, "operators") and chance(60) { operator_methods(cls, number, methods) }
     for i in 0..below(3) {
         alloc t := data_type(1)
@@ -1859,6 +1986,8 @@ proc operator_methods(cls, number, methods) {
         }
         gn_budget := 15
         alloc params := new_params(o.params)
+        alloc hands_out := use == "for" and is_list(o.result) and has_key(gn_with, "generators") and chance(50)
+        if hands_out { gn_next_yields := o.result[1] }
         alloc body := proc_body(params, o.result, below(3), number)
         if use == "cmp" and chance(10) {
             body := block([["return", ["none", 0], 0]])
@@ -1866,7 +1995,7 @@ proc operator_methods(cls, number, methods) {
         if overrides and chance(50) {
             body := block([decl(fresh("x"), ["super_call", name, [id(p[0]) for p in params], 0])] + body[1])
         }
-        alloc method := with_head([name, names_of(params), body, 0], params, o.result, number)
+        alloc method := with_head([name, names_of(params), body, 0], params, hands_out ? ["gen", o.result[1]] : o.result, number)
         if length(method) > 4 {
             method[4][2] := []                            # an operator gives all of them
             if method[4] == [{}, false, []] { method := method[:4] }
@@ -2010,6 +2139,10 @@ proc loop_block(n) {
 
 proc statement(stmts) {
     gn_budget -= 1
+    if gn_yields != false and chance(30) {
+        append(stmts, ["yield", expr(gn_yields, 2), 0])
+        return none
+    }
     alloc kind := pick_weighted([
         [18, "decl"], [12, "assign"], [12, "aug"], [8, "store"], [16, "out"],
         [8, "if"], [8, "for"], [4, "loop"], [4, "match"], [6, "try"], [4, "nested"],
@@ -2026,6 +2159,9 @@ proc statement(stmts) {
         return hide_name(stmts)
     }
     if kind in ["decl", "out", "call"] and has_key(gn_with, "operators") and chance(25) and about_operators(stmts) {
+        return none
+    }
+    if kind in ["decl", "out", "call", "for"] and has_key(gn_with, "generators") and chance(30) and about_generators(stmts) {
         return none
     }
     if kind in ["decl", "out", "call"] and chance(5) { return about_builtins(stmts) }
@@ -2122,7 +2258,9 @@ proc statement(stmts) {
         return put_off(stmts)
     }
     if kind == "nested" {
-        if gn_in_proc and gn_blocks == 0 {
+        if gn_in_proc and gn_blocks == 0 and has_key(gn_with, "generators") and chance(30) {
+            nested_generator(stmts)
+        } elif gn_in_proc and gn_blocks == 0 {
             if gn_self < 0 and chance(20) {
                 local_class(stmts)
             } else {
@@ -2133,7 +2271,7 @@ proc statement(stmts) {
     }
     if kind == "return" {
         if gn_in_proc and gn_blocks > 0 {
-            append(stmts, ["if", condition(2), block([["return", expr(gn_result, 2), 0]]), false, 0])
+            append(stmts, ["if", condition(2), block([["return", gn_yields == false ? expr(gn_result, 2) : ["none", 0], 0]]), false, 0])
         }
         return none
     }
@@ -2445,9 +2583,11 @@ proc put_off(stmts) {
 }
 
 proc deferred() {
-    alloc saved := [gn_loops, gn_in_proc]
+    alloc saved := [gn_loops, gn_in_proc, gn_yields]
     gn_loops := 0
     gn_in_proc := false
+    # One in there is an error when the generator is ended before its time.
+    if chance(80) { gn_yields := false }
     alloc work := []
     loop work == [] {
         gn_budget := gn_budget > 0 ? gn_budget : 1
@@ -2455,6 +2595,7 @@ proc deferred() {
     }
     gn_loops := saved[0]
     gn_in_proc := saved[1]
+    gn_yields := saved[2]
     return ["defer", block(work), 0]
 }
 
@@ -2951,6 +3092,10 @@ proc one_file(file, cases) {
     gn_procs := []
     gn_result := false
     gn_in_proc := false
+    gn_yields := false
+    gn_next_yields := false
+    gn_gens := []
+    if has_key(gn_with, "generators") { gn_taken["yield"] := true }
     gn_loops := 0
     gn_blocks := 0
     gn_self := -1
@@ -2990,7 +3135,9 @@ proc one_file(file, cases) {
     }
     for i in 0..2 + below(5) {
         alloc kind := below(10)
-        if kind < 6 {
+        if has_key(gn_with, "generators") and chance(40) {
+            append(procs, top_generator())
+        } elif kind < 6 {
             append(procs, top_proc())
         } elif kind < 8 {
             for f in recursive_proc() {
@@ -3053,7 +3200,7 @@ proc one_file(file, cases) {
     if file == "" { return stmts }       # nothing can import the program itself
     append(gn_files, {name: file, names: names_in(stmts), changing: [v.name for v in nm_names],
         vars: [v for v in gn_vars if owner(v.name) == "" and is_file(v.type) == false],
-        procs: gn_procs, types: [n for n in gn_named if owner(n.name) == ""],
+        procs: gn_procs, generators: gn_gens, types: [n for n in gn_named if owner(n.name) == ""],
         classes: [{number: n, name: gn_classes[n].name} for n in first_class..length(gn_classes)]})
     return stmts
 }
@@ -3116,6 +3263,9 @@ proc import_file(stmts, file, with_classes) {
     }
     for p in file.procs {
         add_var(name + "." + p.name, ["proc", p.params, p.result], true, p.least)
+    }
+    for p in file.generators {
+        add_var(name + "." + p.name, ["gen proc", p.params, p.item], true, p.least)
     }
     # An import in a proc or a block has none that a type could name.
     if gn_in_proc == false and gn_blocks == 0 { for t in file.types { append(gn_named, {name: name + "." + t.name, of: t.of}) } }
