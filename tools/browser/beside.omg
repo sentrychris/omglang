@@ -1,0 +1,623 @@
+;;;omg
+
+# tools/browser/beside.omg
+#
+# More of what a window has beside its document, small interfaces that
+# scripts expect to be there and that work here in a small way, too:
+#
+#   navigator.storage         how much the page may keep, which the browser says
+#   navigator.locks           one at a time, of the scripts of this page
+#   navigator.userActivation  has the user done something here?
+#   navigator.mediaDevices    there are no cameras and no microphones
+#   navigator.credentials     there is no keeper of passwords that scripts can ask
+#   navigator.scheduling
+#   Notification              nobody is asked, and the answer is no
+#   ReportingObserver         nothing is ever reported
+#   trustedTypes              texts that a page has marked as looked at
+#   TextTrack and its like    the subtitles of films, which are not played: scripts
+#                             can put cues into them and find them again
+#
+# What sites do when one of these is missing is to stop: they were written for browsers
+# that all have them. A part of dom.omg; the interfaces are made as in around.omg.
+
+import "js/core.omg" as c
+import "js/lib_promise.omg" as promise
+import "attrs.omg" as attrs
+import "around.omg" as around
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc I := X["I"]
+alloc arg := X["arg"]
+alloc def := X["def"]
+alloc get := X["get"]
+alloc call := X["call"]
+alloc to_str := X["to_str"]
+alloc to_num := X["to_num"]
+alloc to_bool := X["to_bool"]
+alloc is_obj := X["is_obj"]
+alloc is_callable := X["is_callable"]
+alloc new_obj := X["new_obj"]
+alloc new_array := X["new_array"]
+alloc new_object := X["new_object"]
+alloc new_native_with := X["new_native_with"]
+alloc native_data := X["native_data"]
+alloc throw_type := X["throw_type"]
+alloc define_hidden := X["define_hidden"]
+alloc define := X["define"]
+alloc put := X["put"]
+alloc U := none
+
+alloc D := {}                  # what dom.omg lends: what around.omg has, and active, tracks_of
+alloc HELD := []               # the locks: [name, mode, its object, the promise of the one who asked]
+alloc WAITING := []            # [name, mode, callback, promise]
+
+proc begin(lent) {
+    D := lent
+    HELD := []
+    WAITING := []
+}
+
+proc gc_roots() { return [HELD, WAITING] }
+
+# A property that an object of an interface keeps under "@@name".
+proc kept(name) { return proc(h) { return H[h][2]["@@" + name] } }
+
+proc made(name, keeps) {
+    alloc h := new_obj(0, D.P[name])
+    for key, v in keeps {
+        define_hidden(h, "@@" + key, v)
+    }
+    return h
+}
+
+proc need_new(name) {
+    if type_of(X["new_target"]()) == 0 {
+        throw_type(f"Failed to construct '{name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.")
+    }
+}
+
+proc need(args, n, words) {
+    if length(args) < n {
+        throw_type(f"{words}{n} argument{n == 1 ? "" : "s"} required, but only {length(args)} present.")
+    }
+}
+
+# The property of a dict that a script gives, or `otherwise`.
+proc of_dict(v, key, otherwise) {
+    alloc x := is_obj(v) ? get(v, key) : U
+    return type_of(x) == 0 ? otherwise : x
+}
+
+# What f() gives, as a promise; also what it throws.
+proc promised(f) {
+    alloc p := promise.new_promise()
+    try {
+        promise.resolve_promise(p, f())
+    } except e {
+        promise.reject_promise(p, X["caught"](e))
+    }
+    return p
+}
+
+proc yes_no(answer) { return proc(this, args) { return around.resolved(answer) } }
+
+# --- navigator.storage ----------------------------------------------------------------------------
+
+alloc ROOM := 5242880.0        # characters of localStorage, see site.omg
+
+proc n_estimate(this, args) {
+    alloc out := new_object()
+    define(out, "quota", ROOM)
+    define(out, "usage", D.stored() * 1.0)
+    define(out, "usageDetails", new_object())
+    return around.resolved(out)
+}
+
+# --- navigator.locks ------------------------------------------------------------------------------
+#
+# Web Locks: request(name, options, callback) calls back when nobody else holds
+# the lock, and gives it back when the promise that the callback gave is settled.
+
+proc n_request(this, args) {
+    alloc words := "Failed to execute 'request' on 'LockManager': "
+    return promised(proc() {
+        need(args, 2, words)
+        alloc name := to_str(args[0])
+        alloc fn := args[length(args) > 2 ? 2 : 1]
+        alloc said := length(args) > 2 ? args[1] : U
+        if not is_callable(fn) {
+            throw_type(f"{words}parameter {length(args) > 2 ? 3 : 2} is not of type 'Function'.")
+        }
+        alloc mode := to_str(of_dict(said, "mode", "exclusive"))
+        if not (mode in ["exclusive", "shared"]) {
+            throw_type(f"{words}Failed to read the 'mode' property from 'LockOptions': The provided value '{mode}' is not a valid enum value of type LockMode.")
+        }
+        if name[:1] == "-" {
+            D.error("NotSupportedError", words + "Names cannot start with '-'.")
+        }
+        alloc [steals, only_now, signal] := [to_bool(of_dict(said, "steal", false)), to_bool(of_dict(said, "ifAvailable", false)), of_dict(said, "signal", U)]
+        if steals and only_now {
+            D.error("NotSupportedError", words + "The 'steal' and 'ifAvailable' options cannot be used together.")
+        }
+        if is_obj(signal) and to_bool(get(signal, "aborted")) {
+            X["throw_val"](get(signal, "reason"))
+        }
+        alloc p := promise.new_promise()
+        if steals {
+            for one in [one for one in HELD if one[0] == name] {
+                promise.reject_promise(one[3], D.exception("AbortError", "Lock broken by another request with the 'steal' option."))
+            }
+            HELD := [one for one in HELD if one[0] != name]
+            WAITING := [[name, mode, fn, p], *WAITING]
+        } elif only_now and not is_free(name, mode, WAITING) {
+            D.task(proc() { settle_with(p, fn, 0, proc() { }) })
+            return p
+        } else {
+            append(WAITING, [name, mode, fn, p])
+        }
+        if is_obj(signal) {
+            D.on_abort(signal, proc(p) {
+                if length([1 for one in WAITING if one[3] == p]) > 0 {
+                    WAITING := [one for one in WAITING if one[3] != p]
+                    promise.reject_promise(p, get(signal, "reason"))
+                }
+            }, p)
+        }
+        D.task(grant)
+        return p
+    })
+}
+
+# Can somebody have it now, when those `before` have been waiting for longer?
+proc is_free(name, mode, before) {
+    for one in [*HELD, *before] {
+        if one[0] == name and (mode == "exclusive" or one[1] == "exclusive") {
+            return false
+        }
+    }
+    return true
+}
+
+proc grant() {
+    alloc i := 0
+    loop i < length(WAITING) {
+        alloc one := WAITING[i]
+        if not is_free(one[0], one[1], WAITING[:i]) {
+            i += 1
+            continue
+        }
+        WAITING := [*WAITING[:i], *WAITING[i + 1:]]
+        alloc lock := made("Lock", {name: one[0], mode: one[1]})
+        append(HELD, [one[0], one[1], lock, one[3]])
+        settle_with(one[3], one[2], lock, proc() {
+            HELD := [other for other in HELD if other[2] != lock]
+            D.task(grant)
+        })
+    }
+}
+
+# p becomes what fn(lock) gives, and `then` is done when that is known.
+proc settle_with(p, fn, lock, then) {
+    alloc given := promised(proc() { return call(fn, U, [lock]) })
+    promise.then_native(given, proc(ok, v, data) {
+        promise.settle(p, ok, v)
+        then()
+        return true
+    }, 0)
+}
+
+proc n_query_locks(this, args) {
+    alloc told := proc(list) {
+        alloc out := []
+        for one in list {
+            alloc o := new_object()
+            define(o, "clientId", D.client())
+            define(o, "mode", one[1])
+            define(o, "name", one[0])
+            append(out, o)
+        }
+        return new_array(out)
+    }
+    alloc out := new_object()
+    define(out, "held", told(HELD))
+    define(out, "pending", told(WAITING))
+    return around.resolved(out)
+}
+
+# --- navigator.mediaDevices, navigator.credentials ------------------------------------------------
+
+alloc ABOUT_PICTURES := ["aspectRatio", "autoGainControl", "brightness", "channelCount", "colorTemperature", "contrast", "deviceId", "displaySurface", "echoCancellation",
+    "exposureCompensation", "exposureMode", "exposureTime", "facingMode", "focusDistance", "focusMode", "frameRate", "groupId", "height", "iso", "latency",
+    "noiseSuppression", "pan", "pointsOfInterest", "resizeMode", "sampleRate", "sampleSize", "saturation", "sharpness", "suppressLocalAudioPlayback", "tilt",
+    "torch", "whiteBalance", "width", "zoom"]
+
+proc n_supported(this, args) {
+    alloc out := new_object()
+    for name in ABOUT_PICTURES {
+        define(out, name, true)
+    }
+    return out
+}
+
+proc n_camera(this, args) {
+    alloc wants := proc(key) {
+        alloc v := of_dict(arg(args, 0), key, false)
+        return is_obj(v) or type_of(v) != 2 and to_bool(v)
+    }
+    if not wants("audio") and not wants("video") {
+        return promised(proc() { throw_type("Failed to execute 'getUserMedia' on 'MediaDevices': At least one of audio and video must be requested") })
+    }
+    return around.refused("NotFoundError", "Requested device not found")
+}
+
+proc n_screen_film(this, args) {
+    return around.refused("NotAllowedError", "Permission denied")
+}
+
+proc n_credential(this, args) {
+    alloc said := arg(args, 0)
+    for kind in ["publicKey", "password", "federated", "identity", "otp", "digital"] {
+        if is_obj(said) and type_of(get(said, kind)) != 0 {
+            return around.refused(kind == "publicKey" ? "NotAllowedError" : "NotSupportedError",
+                kind == "publicKey" ? "The operation either timed out or was not allowed. See: https://www.w3.org/TR/webauthn-2/#sctn-privacy-considerations-client." : "Error connecting to Credential Management service.")
+        }
+    }
+    return around.refused("NotSupportedError", "No credential type was specified in the request.")
+}
+
+# --- Notification ---------------------------------------------------------------------------------
+
+alloc SAYS := {body: "", dir: "auto", lang: "", tag: "", icon: "", badge: "", image: ""}
+
+proc n_notification(this, args) {
+    need_new("Notification")
+    need(args, 1, "Failed to construct 'Notification': ")
+    alloc keeps := {title: to_str(args[0]), data: of_dict(arg(args, 1), "data", 0), timestamp: D.start() + D.now()}
+    for name, usual in SAYS {
+        keeps[name] := to_str(of_dict(arg(args, 1), name, usual))
+    }
+    for name in ["renotify", "requireInteraction"] {
+        keeps[name] := to_bool(of_dict(arg(args, 1), name, false))
+    }
+    alloc h := made("Notification", keeps)
+    D.task(proc() { D.fire(h, "error", {}, "Event") })
+    return h
+}
+
+proc n_ask(this, args) {
+    alloc fn := arg(args, 0)
+    alloc p := around.resolved("denied")
+    if is_callable(fn) {
+        promise.then_native(p, proc(ok, v, data) {
+            call(fn, U, [v])
+            return true
+        }, 0)
+    }
+    return p
+}
+
+# --- trustedTypes ---------------------------------------------------------------------------------
+#
+# Trusted Types: a page names the procs that make text safe for it (policies), and what they give is
+# an object that turns into that text wherever one is taken. A page can forbid itself all other
+# text (`require-trusted-types-for`); that is not enforced here, as in browsers that do not know it.
+
+alloc MARKED := {createHTML: "TrustedHTML", createScript: "TrustedScript", createScriptURL: "TrustedScriptURL"}
+
+proc n_policy(this, args) {
+    alloc words := "Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': "
+    need(args, 1, words)
+    alloc h := made("TrustedTypePolicy", {name: to_str(args[0])})
+    for name in MARKED {
+        alloc fn := of_dict(arg(args, 1), name, U)
+        if type_of(fn) != 0 and not is_callable(fn) {
+            throw_type(f"{words}Failed to read the '{name}' property from 'TrustedTypePolicyOptions': The provided value is not a function.")
+        }
+        define_hidden(h, "@@" + name, fn)
+    }
+    if H[h][2]["@@name"] == "default" {
+        define_hidden(this, "@@default", h)
+    }
+    return h
+}
+
+proc n_mark(this, args) {
+    alloc [name, kind] := native_data()
+    alloc policy := D.is_a(this, "TrustedTypePolicy") ? H[this][2] : throw_type("Illegal invocation")
+    need(args, 1, f"Failed to execute '{name}' on 'TrustedTypePolicy': ")
+    alloc fn := policy["@@" + name]
+    if type_of(fn) == 0 {
+        throw_type(f"Failed to execute '{name}' on 'TrustedTypePolicy': Policy {policy["@@name"]}'s TrustedTypePolicyOptions did not specify a '{name}' member.")
+    }
+    alloc text := call(fn, U, [to_str(args[0]), *args[1:]])
+    return made(kind, {text: X["is_nullish"](text) ? "" : to_str(text)})
+}
+
+proc trusted() {
+    alloc object := I[1]
+    for name, kind in MARKED {
+        alloc says := proc(this, args) { return D.is_a(this, kind) ? H[this][2]["@@text"] : throw_type("Illegal invocation") }
+        around.face(kind, object, {}, {toString: [says, 0], toJSON: [says, 0]})
+    }
+    around.face("TrustedTypePolicy", object, {name: kept("name")}, {})
+    for name, kind in MARKED {
+        define_hidden(D.P["TrustedTypePolicy"], name, new_native_with(n_mark, name, 1, [name, kind]))
+    }
+    alloc is_one := proc(kind) { return [proc(this, args) { return D.is_a(arg(args, 0), kind) }, 1] }
+    around.face("TrustedTypePolicyFactory", object, {
+        emptyHTML: kept("html"), emptyScript: kept("script"), defaultPolicy: proc(h) { return X["has_own"](h, "@@default") ? H[h][2]["@@default"] : 0 }
+        }, {createPolicy: [n_policy, 1], isHTML: is_one("TrustedHTML"), isScript: is_one("TrustedScript"), isScriptURL: is_one("TrustedScriptURL"),
+            getAttributeType: [n_type_of_attribute, 2], getPropertyType: [n_type_of_property, 2]})
+    alloc h := around.the("TrustedTypePolicyFactory")
+    define_hidden(h, "@@html", made("TrustedHTML", {text: ""}))
+    define_hidden(h, "@@script", made("TrustedScript", {text: ""}))
+    return h
+}
+
+proc n_type_of_attribute(this, args) {
+    alloc [tag, name] := [D.lower(to_str(arg(args, 0))), D.lower(to_str(arg(args, 1)))]
+    if tag == "script" and name == "src" {
+        return "TrustedScriptURL"
+    }
+    return tag == "iframe" and name == "srcdoc" ? "TrustedHTML" : name[:2] == "on" and length(name) > 3 ? "TrustedScript" : 0
+}
+
+proc n_type_of_property(this, args) {
+    alloc [tag, name] := [D.lower(to_str(arg(args, 0))), to_str(arg(args, 1))]
+    if tag == "script" and name in ["src", "text", "innerText", "textContent"] {
+        return name == "src" ? "TrustedScriptURL" : "TrustedScript"
+    }
+    return name in ["innerHTML", "outerHTML"] or tag == "iframe" and name == "srcdoc" ? "TrustedHTML" : 0
+}
+
+# --- the subtitles of films -----------------------------------------------------------------------
+
+alloc KINDS := ["subtitles", "captions", "descriptions", "chapters", "metadata"]
+
+# A list as scripts have them: with numbers, length and a way through it, but no array.
+proc list_of(name, items) {
+    alloc h := made(name, {items: new_array(items)})
+    show_items(h)
+    return h
+}
+
+proc items_in(h) { return X["iter_list"](H[h][2]["@@items"]) }
+
+proc show_items(h) {
+    alloc items := items_in(h)
+    for i, v in items {
+        define(h, f"{i}", v)
+    }
+    if X["has_own"](h, f"{length(items)}") {
+        X["delete_prop"](h, f"{length(items)}")
+    }
+}
+
+proc put_in(h, v) {
+    call(get(I[3], "push"), H[h][2]["@@items"], [v])
+    show_items(h)
+}
+
+proc take_out(h, v) {
+    H[h][2]["@@items"] := new_array([one for one in items_in(h) if one != v])
+    show_items(h)
+}
+
+proc by_id(this, args) {
+    alloc id := to_str(arg(args, 0))
+    for one in id == "" ? [] : items_in(this) {
+        if to_str(get(one, "id")) == id {
+            return one
+        }
+    }
+    return 0
+}
+
+proc track(kind, label, language, id, mode) {
+    alloc h := made("TextTrack", {kind: kind, label: label, language: language, id: id, mode: mode})
+    define_hidden(h, "@@cues", list_of("TextTrackCueList", []))
+    return h
+}
+
+# track.track of a <track>, which stays the same one.
+proc of_node(node, h) {
+    if not X["has_own"](h, "@@track") {
+        alloc text := proc(name) { return has_key(node.attrs, name) ? node.attrs[name] : "" }
+        alloc kind := D.lower(text("kind"))
+        define_hidden(h, "@@track", track(kind == "" ? "subtitles" : kind in KINDS ? kind : "metadata", text("label"), text("srclang"), text("id"), has_key(node.attrs, "default") ? "showing" : "disabled"))
+    }
+    return H[h][2]["@@track"]
+}
+
+# video.textTracks: those of its <track> elements, then those that scripts have added.
+proc tracks(h) {
+    if not X["has_own"](h, "@@tracks") {
+        define_hidden(h, "@@tracks", list_of("TextTrackList", []))
+        define_hidden(h, "@@added", new_array([]))
+    }
+    alloc list := H[h][2]["@@tracks"]
+    H[list][2]["@@items"] := new_array([*D.tracks_of(h), *X["iter_list"](H[h][2]["@@added"])])
+    show_items(list)
+    return list
+}
+
+proc n_add_track(this, args) {
+    alloc words := "Failed to execute 'addTextTrack' on 'HTMLMediaElement': "
+    need(args, 1, words)
+    alloc kind := to_str(args[0])
+    if not (kind in KINDS) {
+        throw_type(f"{words}The provided value '{kind}' is not a valid enum value of type TextTrackKind.")
+    }
+    alloc text := proc(i) { return type_of(arg(args, i)) == 0 ? "" : to_str(args[i]) }
+    alloc h := track(kind, text(1), text(2), "", "hidden")
+    alloc list := tracks(this)
+    call(get(I[3], "push"), H[this][2]["@@added"], [h])
+    tracks(this)
+    D.task(proc() { D.fire(list, "addtrack", {track: h}, "TrackEvent") })
+    return h
+}
+
+proc s_mode(this, args) {
+    alloc mode := to_str(arg(args, 0))
+    if mode in ["disabled", "hidden", "showing"] {
+        H[this][2]["@@mode"] := mode
+    }
+    return U
+}
+
+proc n_add_cue(this, args) {
+    alloc cue := arg(args, 0)
+    if not D.is_a(cue, "TextTrackCue") {
+        throw_type("Failed to execute 'addCue' on 'TextTrack': parameter 1 is not of type 'TextTrackCue'.")
+    }
+    if H[cue][2]["@@track"] != 0 {
+        take_out(H[H[cue][2]["@@track"]][2]["@@cues"], cue)
+    }
+    H[cue][2]["@@track"] := this
+    # in the order of time
+    alloc list := H[this][2]["@@cues"]
+    alloc starts := proc(h) { return H[h][2]["@@startTime"] }
+    alloc items := items_in(list)
+    alloc at := length([1 for one in items if starts(one) <= starts(cue)])
+    H[list][2]["@@items"] := new_array([*items[:at], cue, *items[at:]])
+    show_items(list)
+    return U
+}
+
+proc n_remove_cue(this, args) {
+    alloc cue := arg(args, 0)
+    if not D.is_a(cue, "TextTrackCue") {
+        throw_type("Failed to execute 'removeCue' on 'TextTrack': parameter 1 is not of type 'TextTrackCue'.")
+    }
+    if H[cue][2]["@@track"] != this {
+        D.error("NotFoundError", "Failed to execute 'removeCue' on 'TextTrack': The specified cue is not listed in the TextTrack's list of cues.")
+    }
+    H[cue][2]["@@track"] := 0
+    take_out(H[this][2]["@@cues"], cue)
+    return U
+}
+
+proc n_cue(this, args) {
+    need_new("VTTCue")
+    alloc words := "Failed to construct 'VTTCue': "
+    need(args, 3, words)
+    alloc [from, to] := [to_num(args[0]), to_num(args[1])]
+    if from - from != 0 or to != to {
+        throw_type(words + "The provided double value is non-finite.")
+    }
+    return made("VTTCue", {id: "", startTime: from, endTime: to, pauseOnExit: false, track: 0, text: to_str(args[2]), vertical: "", snapToLines: true,
+        line: "auto", position: "auto", size: 100.0, align: "center"})
+}
+
+# A property of a cue that can be set. `take` makes of a value what is kept, none: leave it.
+proc settable(name, key, take) {
+    around.sets(name, key, proc(h, v) {
+        alloc x := take(v)
+        if type_of(x) != 0 {
+            H[h][2]["@@" + key] := x
+        }
+    })
+}
+
+proc subtitles() {
+    alloc [events, object] := [D.P["EventTarget"], I[1]]
+    around.face("TextTrackCue", events, {id: kept("id"), startTime: kept("startTime"), endTime: kept("endTime"), pauseOnExit: kept("pauseOnExit"), track: kept("track")}, {})
+    around.hears("TextTrackCue", ["enter", "exit"])
+    D.iface_with("VTTCue", D.P["TextTrackCue"], n_cue, 3, 0)
+    for key in ["text", "vertical", "snapToLines", "line", "position", "size", "align"] {
+        around.reads("VTTCue", key, kept(key))
+    }
+    alloc text := proc(v) { return to_str(v) }
+    alloc one_of := proc(words) { return proc(v) { return to_str(v) in words ? to_str(v) : U } }
+    alloc time := proc(v) {
+        alloc x := to_num(v)
+        return x != x ? throw_type("Failed to set the time of a cue: The provided double value is non-finite.") : x
+    }
+    alloc place := proc(v) { return type_of(v) == 4 and v == "auto" ? v : time(v) }
+    settable("TextTrackCue", "id", text)
+    settable("TextTrackCue", "startTime", time)
+    settable("TextTrackCue", "endTime", time)
+    settable("TextTrackCue", "pauseOnExit", to_bool)
+    settable("VTTCue", "text", text)
+    settable("VTTCue", "vertical", one_of(["", "rl", "lr"]))
+    settable("VTTCue", "snapToLines", to_bool)
+    settable("VTTCue", "line", place)
+    settable("VTTCue", "position", place)
+    settable("VTTCue", "size", time)
+    settable("VTTCue", "align", one_of(["start", "center", "end", "left", "right"]))
+    for name in ["TextTrackCueList", "TextTrackList"] {
+        around.face(name, name == "TextTrackList" ? events : object, {length: proc(h) { return length(items_in(h)) * 1.0 }}, {})
+        define_hidden(D.P[name], "@@iterator", get(I[3], "values"))
+    }
+    def(D.P["TextTrackCueList"], "getCueById", by_id, 1)
+    def(D.P["TextTrackList"], "getTrackById", by_id, 1)
+    around.hears("TextTrackList", ["addtrack", "change", "removetrack"])
+    alloc cues := proc(h) { return H[h][2]["@@mode"] == "disabled" ? 0 : H[h][2]["@@cues"] }
+    around.face("TextTrack", events, {
+        kind: kept("kind"), label: kept("label"), language: kept("language"), id: kept("id"), mode: kept("mode"), cues: cues,
+        activeCues: proc(h) { return cues(h) == 0 ? 0 : list_of("TextTrackCueList", []) }
+        }, {addCue: [n_add_cue, 1], removeCue: [n_remove_cue, 1]})
+    X["def_setter"](D.P["TextTrack"], "mode", s_mode)
+    around.hears("TextTrack", ["cuechange"])
+    around.face("MediaError", object, {code: kept("code"), message: kept("message")}, {})
+    for i, name in ["ABORTED", "NETWORK", "DECODE", "SRC_NOT_SUPPORTED"] {
+        D.constant("MediaError", "MEDIA_ERR_" + name, i + 1.0)
+    }
+}
+
+# --- all of it ------------------------------------------------------------------------------------
+
+proc set_up(is_secure) {
+    alloc [object, events, nav] := [I[1], D.P["EventTarget"], "Navigator"]
+    alloc one := proc(name) {
+        alloc h := around.the(name)
+        return proc(v) { return h }
+    }
+    around.face("UserActivation", object, {hasBeenActive: proc(h) { return D.active()[0] }, isActive: proc(h) { return D.active()[1] }}, {})
+    around.reads(nav, "userActivation", one("UserActivation"))
+    around.face("Scheduling", object, {}, {isInputPending: [proc(this, args) { return false }, 0]})
+    around.reads(nav, "scheduling", one("Scheduling"))
+    if is_secure {
+        around.face("StorageManager", object, {}, {estimate: [n_estimate, 0], persisted: [yes_no(false), 0], persist: [yes_no(false), 0]})
+        around.reads(nav, "storage", one("StorageManager"))
+        around.face("Lock", object, {name: kept("name"), mode: kept("mode")}, {})
+        around.face("LockManager", object, {}, {request: [n_request, 2], query: [n_query_locks, 0]})
+        around.reads(nav, "locks", one("LockManager"))
+        around.face("MediaDeviceInfo", object, {}, {})
+        around.face("MediaDevices", events, {}, {
+            enumerateDevices: [proc(this, args) { return around.resolved(new_array([])) }, 0], getSupportedConstraints: [n_supported, 0],
+            getUserMedia: [n_camera, 0], getDisplayMedia: [n_screen_film, 0]
+            })
+        around.hears("MediaDevices", ["devicechange"])
+        around.reads(nav, "mediaDevices", one("MediaDevices"))
+        around.face("Credential", object, {}, {})
+        around.face("CredentialsContainer", object, {}, {
+            get: [n_credential, 0], create: [n_credential, 0], store: [n_credential, 1], preventSilentAccess: [yes_no(U), 0]
+            })
+        around.reads(nav, "credentials", one("CredentialsContainer"))
+    }
+    alloc notes := D.iface_with("Notification", events, n_notification, 1, 0)
+    for key in ["title", "data", "timestamp", "renotify", "requireInteraction", *[key for key in SAYS]] {
+        around.reads("Notification", key, kept(key))
+    }
+    around.hears("Notification", ["click", "close", "error", "show"])
+    def(notes, "close", around.nothing, 0)
+    alloc maker := get(notes, "constructor")
+    X["def_getter"](maker, "permission", proc(this, args) { return "denied" })
+    X["def_getter"](maker, "maxActions", proc(this, args) { return 2.0 })
+    def(maker, "requestPermission", n_ask, 0)
+    alloc reports := D.iface_with("ReportingObserver", object, proc(this, args) {
+        need_new("ReportingObserver")
+        need(args, 1, "Failed to construct 'ReportingObserver': ")
+        if not is_callable(args[0]) {
+            throw_type("Failed to construct 'ReportingObserver': parameter 1 is not of type 'Function'.")
+        }
+        return made("ReportingObserver", {})
+        }, 1, 0)
+    def(reports, "observe", around.nothing, 0)
+    def(reports, "disconnect", around.nothing, 0)
+    def(reports, "takeRecords", proc(this, args) { return new_array([]) }, 0)
+    define_hidden(I[0], "trustedTypes", trusted())
+    subtitles()
+}
