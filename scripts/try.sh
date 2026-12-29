@@ -3,17 +3,17 @@
 #
 #   scripts/try.sh                        the suites for the language, on Windows and on Linux on ARM
 #   scripts/try.sh kinds conformance      only these
-#   scripts/try.sh --on "windows" kinds   only there. Systems: linux, windows, arm, intel-mac, mac
+#   scripts/try.sh --on "windows" kinds   only there. Systems: linux, windows, windows-arm, arm, intel-mac, mac
 #   scripts/try.sh --read                 how the last one that you asked for is getting on, and what failed
 #   scripts/try.sh --read RUN             the same for another
 #
 # It tests the last commit of your branch, which has to be on GitHub. bin/ is built there from
 # src/, so a commit that changes only src/ will do. Asking again for the same branch, systems and
-# suites ends the run before it. Other branches: --branch NAME.
+# suites ends the run before it. Other branches: --branch NAME. Suites that take less than two minutes
+# together have a line of their own, so ask for them apart from long ones.
 #
-# Macs are few. `intel-mac` is an older one, where omg goes through C: it tries the tools, the shell
-# and the system calls of macOS. `mac` is one with ARM, and omg writes machine code there. All
-# that is tried shares one of each, one after the other, so name the suites that you need.
+# Macs are few: name the suites that you need. `intel-mac` is one with an Intel processor, where omg goes
+# through C until your branch has machine code for it. `mac` is one with ARM, and takes longest to get.
 #
 # Needs gh, signed in. OMG_TRY_REF is the branch that .github/workflows/try.yml is taken from.
 set -u
