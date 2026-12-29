@@ -509,10 +509,13 @@ function omg_panic(kind, msg) { throw new OmgError(kind, msg); }
 
 // The error that the program sees for something thrown. Every call of a
 // proc is one in JavaScript, so calls without an end stop in the engine's
-// RangeError.
+// RangeError, or Firefox's InternalError. A RangeError about anything else is a
+// list or a text that is longer than the engine can have: there is no memory for it,
+// and as everywhere no `except` takes that.
 function _omg_error_of(e) {
-    if (e instanceof RangeError) return new OmgError('RuntimeError', 'maximum recursion depth exceeded');
-    return e;
+    if (!(e instanceof RangeError) && e?.name !== 'InternalError') return e;
+    if (/call stack|recursion/i.test(e.message)) return new OmgError('RuntimeError', 'maximum recursion depth exceeded');
+    return new Error('out of memory');
 }
 
 // Where the error that was caught last came from: [place, proc] from the
@@ -556,6 +559,10 @@ function omg_error_trail_back(text, places) {
 // An error that nothing caught: a traceback, then `Kind: message`.
 function omg_uncaught(e) {
     e = _omg_error_of(e);
+    if (e.message === 'out of memory' && typeof process !== 'undefined') {
+        process.stderr.write(e.message + '\n');
+        process.exit(1);
+    }
     if (!(e instanceof OmgError)) throw e;
     const trace = omg_format_traceback(e.kind + ': ' + e.omgMessage, e.trail);
     if (typeof process !== 'undefined') {
