@@ -151,3 +151,476 @@ proc rt_copy_words(to, from, bytes) {
     }
     return 0
 }
+
+# --- Ciphers ---
+#
+# _omg_cipher(what, context, data, from, count): something is done with `count` bytes of the byte
+# list `data` from place `from` on, in place. `context` is a byte list with all that belongs
+# to a key. Its first 32 bytes are for the library, too:
+#
+#     CTX_COUNT, 16 bytes     AES: the block that is counted up, for CTR; the 12 bytes of the nonce, for GCM;
+#                             the tweak, for XTS
+#     CTX_CHAIN, 16 bytes     AES: the block before, for CBC; what the sum is so far
+#
+# What is behind them differs from system to system, and from processor to processor. What
+# comes back is 1, or 0 when CIPHER_OPEN finds that the tag is wrong.
+#
+#     1  the `count` bytes of `data` (16, 24 or 32) are the key for AES. With 256 more it is done
+#        without the instructions of the processor for it, for tests
+#     2  each block is enciphered, or 3 deciphered, by itself (ECB): for what else is made of AES
+#     4  the enciphered count is laid over the bytes (CTR). All 128 bits count, the last byte is the
+#        lowest. What is left of a block is not used again
+#     5  CBC, 6 back
+#     7  each block goes into the sum and is enciphered with it; `data` stays (CBC-MAC, CMAC)
+#     8  XTS, 9 back: the tweak is already enciphered
+#     10 what GCM only proves, behind the nonce and before 11 or 12, once
+#     11 GCM seals: the 16 bytes behind the `count` ones become the tag
+#     12 GCM opens: the tag is behind the `count` bytes. When it is wrong nothing changes
+#
+# 2, 3 and 5 to 9 take whole blocks of 16 bytes.
+alloc CIPHER_PLAIN := 256
+
+alloc CTX_COUNT := 0
+alloc CTX_CHAIN := 16
+alloc CTX_ROUNDS := 32         # 10, 12 or 14
+alloc CTX_BITS := 40           # is it done in bits?
+alloc CTX_KEYS := 48           # 15 times 16 bytes, or 15 times 128 in bits
+alloc CTX_BACK := 288          # those for deciphering, the last one first
+alloc CTX_POWERS := 528        # eight powers of the key of GCM's hash
+alloc CTX_HASH := 1968         # or only itself, in bits
+alloc CTX_EXTRA := 1984        # how many bytes GCM only proved
+alloc AES_CTX := 1992
+
+proc bi__omg_cipher(wt, what, st, state, dt, data, ft, from, ct, count) {
+    if wt != T_INT or st != T_BYTES or dt != T_BYTES or ft != T_INT or ct != T_INT {
+        return rt_type_error("_omg_cipher() expects (int, byte list, byte list, int, int)")
+    }
+    alloc n := __peek64(data + L_LEN)
+    alloc c := __peek64(state + L_ITEMS)
+    alloc p := __peek64(data + L_ITEMS) + from
+    alloc op := what & 255
+    alloc fits := __peek64(state + L_LEN) == AES_CTX and from >= 0 and count >= 0 and from <= n
+    if fits {
+        alloc rounds := __peek64(c + CTX_ROUNDS)
+        alloc after := n - from - count
+        if op == 1 { fits := after >= 0 and (count == 16 or count == 24 or count == 32) }
+        elif rounds != 10 and rounds != 12 and rounds != 14 { fits := 0 }
+        elif op == 4 or op == 10 { fits := after >= 0 }
+        elif op == 11 or op == 12 { fits := after >= 16 }
+        else { fits := after >= 0 and count & 15 == 0 and op >= 2 and op <= 9 }
+    }
+    if fits == 0 { return rt_throw("ValueError", "_omg_cipher(): this does not fit together") }
+    rt_tag := T_INT
+    if op == 1 { rt_aes_key(c, p, count, what & CIPHER_PLAIN or rt_cpu_can(CPU_AES) == 0) }
+    elif op == 4 { rt_aes_count(c, p, count) }
+    elif op == 10 { rt_gcm_extra(c, p, count) }
+    elif op == 11 { rt_gcm_seal(c, p, count) }
+    elif op == 12 { return rt_gcm_open(c, p, count) }
+    elif count > 0 {
+        if op == 2 { rt_aes_blocks(c, p, count // 16, 0) }
+        elif op == 3 { rt_aes_blocks(c, p, count // 16, 1) }
+        elif op == 5 { rt_aes_chain(c, p, count // 16, 1) }
+        elif op == 6 { rt_aes_unchain(c, p, count // 16) }
+        elif op == 7 { rt_aes_chain(c, p, count // 16, 0) }
+        else { rt_aes_xts(c, p, count // 16, op == 9) }
+    }
+    return 1
+}
+
+proc rt_xor16(to, a, b) {
+    alloc one := __peek64(a) ^ __peek64(b)
+    alloc two := __peek64(a + 8) ^ __peek64(b + 8)
+    __poke64(to, one)
+    __poke64(to + 8, two)
+    return 0
+}
+
+# The four bytes of w through the table of AES. Both ways also shift the rows, which does
+# nothing where all columns are the same.
+proc rt_aes_word(w, bits, work) {
+    __memset(work, 0, 384)
+    __poke32(work, w)
+    __poke32(work + 4, w)
+    __poke32(work + 8, w)
+    __poke32(work + 12, w)
+    if bits {
+        # The last step of the table is not in it, see rt_aes_key.
+        __aes_bits_there(work + 128, work, 1, 1)
+        return __peek32(work) ^ 0x63636363
+    }
+    __aes_table(work)
+    return __peek32(work)
+}
+
+proc rt_aes_key(c, key, count, bits) {
+    alloc words := count // 4
+    alloc rounds := words + 6
+    __memset(c, 0, AES_CTX)
+    __poke64(c + CTX_ROUNDS, rounds)
+    __poke64(c + CTX_BITS, bits != 0)
+    # The keys of all rounds, then room for blocks.
+    alloc keys := rt_alloc(1024)
+    alloc work := keys + 256
+    __memcpy(keys, key, count)
+    alloc more := 1
+    alloc i := words
+    loop i < 4 * (rounds + 1) {
+        alloc w := __peek32(keys + 4 * i - 4)
+        alloc at := __umod(i, words)
+        if at == 0 {
+            w := rt_aes_word((w >> 8 | w << 24) & 0xFFFFFFFF, bits, work) ^ more
+            more := more << 1 ^ (more >> 7) * 0x11B
+        } elif words == 8 and at == 4 {
+            w := rt_aes_word(w, bits, work)
+        }
+        __poke32(keys + 4 * i, w ^ __peek32(keys + 4 * (i - words)))
+        i := i + 1
+    }
+    i := 0
+    if bits {
+        # Eight times the same key in bits. All but the first have the last step of AES's
+        # table in them, an xor with 0x63.
+        loop i <= rounds {
+            alloc k := 0
+            loop k < 8 {
+                __memcpy(work + 16 * k, keys + 16 * i, 16)
+                k := k + 1
+            }
+            alloc to := c + CTX_KEYS + 128 * i
+            __in_bits(to, work)
+            k := 0
+            loop k < 16 {
+                if i > 0 and 0x63 >> (k >> 1) & 1 { __poke64(to + 8 * k, ~__peek64(to + 8 * k)) }
+                k := k + 1
+            }
+            i := i + 1
+        }
+    } else {
+        loop i <= rounds {
+            __memcpy(c + CTX_KEYS + 16 * i, keys + 16 * i, 16)
+            alloc to := c + CTX_BACK + 16 * (rounds - i)
+            if i > 0 and i < rounds { __aes_key_back(to, keys + 16 * i) } else { __memcpy(to, keys + 16 * i, 16) }
+            i := i + 1
+        }
+    }
+    # The key of GCM's hash is 16 zeros, enciphered.
+    __memset(work, 0, 16)
+    rt_aes_blocks(c, work, 1, 0)
+    if bits { __memcpy(c + CTX_HASH, work, 16) } else { rt_ghash_powers(c, work) }
+    __memset(keys, 0, 1024)
+    rt_free(keys, 1024)
+    return 0
+}
+
+# x times the key, turned round, and then each power from the one before.
+proc rt_ghash_powers(c, h) {
+    alloc high := __bswap(__peek64(h))
+    alloc low := __bswap(__peek64(h + 8))
+    alloc over := 0 - __lsr(high, 63)
+    high := (high << 1 | __lsr(low, 63)) ^ over & (0xC2 << 56)
+    low := low << 1 ^ over & 1
+    alloc to := c + CTX_POWERS
+    __poke64(to, low)
+    __poke64(to + 8, high)
+    alloc zeros := h + 16
+    __memset(zeros, 0, 16)
+    alloc i := 1
+    loop i < 8 {
+        __poke64(c + CTX_CHAIN, __bswap(__peek64(to + 16 * i - 8)))
+        __poke64(c + CTX_CHAIN + 8, __bswap(__peek64(to + 16 * i - 16)))
+        __ghash(c, zeros, 1)
+        __poke64(to + 16 * i, __bswap(__peek64(c + CTX_CHAIN + 8)))
+        __poke64(to + 16 * i + 8, __bswap(__peek64(c + CTX_CHAIN)))
+        i := i + 1
+    }
+    __memset(c + CTX_CHAIN, 0, 16)
+    return 0
+}
+
+proc rt_aes_blocks(c, p, n, back) {
+    if n == 0 { return 0 }
+    if __peek64(c + CTX_BITS) == 0 {
+        if back { __aes_back(c, p, n) } else { __aes_there(c, p, n) }
+        return 0
+    }
+    alloc rounds := __peek64(c + CTX_ROUNDS)
+    alloc keys := c + CTX_KEYS
+    alloc eights := n >> 3
+    if eights { if back { __aes_bits_back(keys, p, eights, rounds) } else { __aes_bits_there(keys, p, eights, rounds) } }
+    alloc rest := 16 * (n & 7)
+    if rest {
+        alloc work := rt_alloc(128)
+        __memset(work, 0, 128)
+        p := p + 128 * eights
+        __memcpy(work, p, rest)
+        if back { __aes_bits_back(keys, work, 1, rounds) } else { __aes_bits_there(keys, work, 1, rounds) }
+        __memcpy(p, work, rest)
+        __memset(work, 0, 128)
+        rt_free(work, 128)
+    }
+    return 0
+}
+
+# The blocks that n numbers from [c + CTX_COUNT] on become, into `to`, and the count goes on.
+proc rt_aes_numbers(c, to, n) {
+    alloc high := __bswap(__peek64(c + CTX_COUNT))
+    alloc low := __bswap(__peek64(c + CTX_COUNT + 8))
+    alloc i := 0
+    loop i < n {
+        __poke64(to + 16 * i, __bswap(high))
+        __poke64(to + 16 * i + 8, __bswap(low))
+        low := low + 1
+        if low == 0 { high := high + 1 }
+        i := i + 1
+    }
+    __poke64(c + CTX_COUNT, __bswap(high))
+    __poke64(c + CTX_COUNT + 8, __bswap(low))
+    rt_aes_blocks(c, to, n, 0)
+    return 0
+}
+
+proc rt_aes_count(c, p, count) {
+    if __peek64(c + CTX_BITS) == 0 {
+        alloc n := count >> 4
+        loop n > 0 {
+            # The instructions count with 32 bits. Where those end, the others go on.
+            alloc now := __bswap(__peek64(c + CTX_COUNT + 8))
+            alloc most := 0x100000000 - (now & 0xFFFFFFFF)
+            alloc some := n < most ? n : most
+            __aes_count(c, p, some)
+            if some == most {
+                now := (now | 0xFFFFFFFF) + 1
+                __poke64(c + CTX_COUNT + 8, __bswap(now))
+                if now == 0 { __poke64(c + CTX_COUNT, __bswap(__bswap(__peek64(c + CTX_COUNT)) + 1)) }
+            }
+            p := p + 16 * some
+            n := n - some
+        }
+        count := count & 15
+    }
+    if count == 0 { return 0 }
+    alloc work := rt_alloc(128)
+    loop count > 0 {
+        alloc some := count < 128 ? count : 128
+        rt_aes_numbers(c, work, (some + 15) >> 4)
+        rt_xor_bytes(p, work, some)
+        p := p + some
+        count := count - some
+    }
+    __memset(work, 0, 128)
+    rt_free(work, 128)
+    return 0
+}
+
+# [to] := [to] xor [from]
+proc rt_xor_bytes(to, from, n) {
+    loop n >= 8 {
+        __poke64(to, __peek64(to) ^ __peek64(from))
+        to := to + 8
+        from := from + 8
+        n := n - 8
+    }
+    loop n > 0 {
+        __poke8(to, __peek8(to) ^ __peek8(from))
+        to := to + 1
+        from := from + 1
+        n := n - 1
+    }
+    return 0
+}
+
+proc rt_aes_chain(c, p, n, write) {
+    alloc chain := c + CTX_CHAIN
+    if __peek64(c + CTX_BITS) == 0 {
+        if write { __aes_chain(c, p, n) } else { __aes_sum(c, p, n) }
+        return 0
+    }
+    loop n > 0 {
+        rt_xor16(chain, chain, p)
+        rt_aes_blocks(c, chain, 1, 0)
+        if write { __memcpy(p, chain, 16) }
+        p := p + 16
+        n := n - 1
+    }
+    return 0
+}
+
+# CBC back: a piece at a time, whose bytes from before are kept.
+proc rt_aes_unchain(c, p, n) {
+    alloc kept := rt_alloc(1040)
+    __memcpy(kept, c + CTX_CHAIN, 16)
+    loop n > 0 {
+        alloc some := n < 64 ? n : 64
+        __memcpy(kept + 16, p, 16 * some)
+        rt_aes_blocks(c, p, some, 1)
+        rt_xor_bytes(p, kept, 16 * some)
+        __memcpy(kept, kept + 16 * some, 16)
+        p := p + 16 * some
+        n := n - some
+    }
+    __memcpy(c + CTX_CHAIN, kept, 16)
+    rt_free(kept, 1040)
+    return 0
+}
+
+# Each block between two times the tweak, which then becomes twice as much.
+proc rt_aes_xts(c, p, n, back) {
+    alloc tweaks := rt_alloc(1024)
+    alloc low := __peek64(c + CTX_COUNT)
+    alloc high := __peek64(c + CTX_COUNT + 8)
+    loop n > 0 {
+        alloc some := n < 64 ? n : 64
+        alloc i := 0
+        loop i < some {
+            __poke64(tweaks + 16 * i, low)
+            __poke64(tweaks + 16 * i + 8, high)
+            alloc over := 0 - __lsr(high, 63)
+            high := high << 1 | __lsr(low, 63)
+            low := low << 1 ^ over & 0x87
+            i := i + 1
+        }
+        rt_xor_bytes(p, tweaks, 16 * some)
+        rt_aes_blocks(c, p, some, back)
+        rt_xor_bytes(p, tweaks, 16 * some)
+        p := p + 16 * some
+        n := n - some
+    }
+    __poke64(c + CTX_COUNT, low)
+    __poke64(c + CTX_COUNT + 8, high)
+    __memset(tweaks, 0, 1024)
+    rt_free(tweaks, 1024)
+    return 0
+}
+
+# --- GCM ---
+
+# The bytes go into the sum, with zeros behind them up to a whole block.
+proc rt_ghash(c, p, count) {
+    alloc n := count >> 4
+    alloc bits := __peek64(c + CTX_BITS)
+    if n { if bits { rt_ghash_bits(c, p, n) } else { __ghash(c, p, n) } }
+    alloc rest := count & 15
+    if rest {
+        alloc last := rt_alloc(16)
+        __memset(last, 0, 16)
+        __memcpy(last, p + 16 * n, rest)
+        if bits { rt_ghash_bits(c, last, 1) } else { __ghash(c, last, 1) }
+        rt_free(last, 16)
+    }
+    return 0
+}
+
+proc rt_gcm_extra(c, p, count) {
+    __memset(c + CTX_CHAIN, 0, 16)
+    __poke64(c + CTX_EXTRA, count)
+    rt_ghash(c, p, count)
+    return 0
+}
+
+# What is left of the sum: the two lengths in bits. Then it is laid over the first of the enciphered
+# numbers, and is the tag.
+proc rt_gcm_tag(c, count) {
+    alloc work := rt_alloc(16)
+    __poke64(work, __bswap(__peek64(c + CTX_EXTRA) << 3))
+    __poke64(work + 8, __bswap(count << 3))
+    rt_ghash(c, work, 16)
+    __poke32(c + CTX_COUNT + 12, 0x01000000)
+    __memcpy(work, c + CTX_COUNT, 16)
+    rt_aes_blocks(c, work, 1, 0)
+    rt_xor16(c + CTX_CHAIN, c + CTX_CHAIN, work)
+    rt_free(work, 16)
+    return 0
+}
+
+# In pieces that stay in the processor's nearest memory from one step to the next.
+proc rt_gcm_seal(c, p, count) {
+    __poke32(c + CTX_COUNT + 12, 0x02000000)
+    alloc left := count
+    loop left > 0 {
+        alloc some := left < 8192 ? left : 8192
+        rt_aes_count(c, p, some)
+        rt_ghash(c, p, some)
+        p := p + some
+        left := left - some
+    }
+    rt_gcm_tag(c, count)
+    __memcpy(p, c + CTX_CHAIN, 16)
+    return 0
+}
+
+proc rt_gcm_open(c, p, count) {
+    rt_ghash(c, p, count)
+    rt_gcm_tag(c, count)
+    alloc tag := p + count
+    alloc differs := __peek64(tag) ^ __peek64(c + CTX_CHAIN) | __peek64(tag + 8) ^ __peek64(c + CTX_CHAIN + 8)
+    if differs { return 0 }
+    __poke32(c + CTX_COUNT + 12, 0x02000000)
+    rt_aes_count(c, p, count)
+    return 1
+}
+
+# The hash without products that have no carries: ordinary ones of numbers in which only every
+# fourth bit is used, so that no carry gets to the next one that counts. The upper half of a
+# product is the lower one of both turned round. (As in BearSSL's ghash_ctmul64.)
+proc rt_product_low(a, b) {
+    alloc a0 := a & 0x1111111111111111
+    alloc a1 := a & 0x2222222222222222
+    alloc a2 := a & 0x4444444444444444
+    alloc a3 := a & ~0x7777777777777777
+    alloc b0 := b & 0x1111111111111111
+    alloc b1 := b & 0x2222222222222222
+    alloc b2 := b & 0x4444444444444444
+    alloc b3 := b & ~0x7777777777777777
+    return (a0 * b0 ^ a1 * b3 ^ a2 * b2 ^ a3 * b1) & 0x1111111111111111 |
+        (a0 * b1 ^ a1 * b0 ^ a2 * b3 ^ a3 * b2) & 0x2222222222222222 |
+        (a0 * b2 ^ a1 * b1 ^ a2 * b0 ^ a3 * b3) & 0x4444444444444444 |
+        (a0 * b3 ^ a1 * b2 ^ a2 * b1 ^ a3 * b0) & ~0x7777777777777777
+}
+
+# The bits of v in the opposite order.
+proc rt_bits_back(v) {
+    v := (v & 0x5555555555555555) << 1 | __lsr(v, 1) & 0x5555555555555555
+    v := (v & 0x3333333333333333) << 2 | __lsr(v, 2) & 0x3333333333333333
+    v := (v & 0x0F0F0F0F0F0F0F0F) << 4 | __lsr(v, 4) & 0x0F0F0F0F0F0F0F0F
+    return __bswap(v)
+}
+
+proc rt_ghash_bits(c, p, n) {
+    alloc y1 := __bswap(__peek64(c + CTX_CHAIN))
+    alloc y0 := __bswap(__peek64(c + CTX_CHAIN + 8))
+    alloc h1 := __bswap(__peek64(c + CTX_HASH))
+    alloc h0 := __bswap(__peek64(c + CTX_HASH + 8))
+    alloc h0r := rt_bits_back(h0)
+    alloc h1r := rt_bits_back(h1)
+    loop n > 0 {
+        y1 := y1 ^ __bswap(__peek64(p))
+        y0 := y0 ^ __bswap(__peek64(p + 8))
+        alloc y0r := rt_bits_back(y0)
+        alloc y1r := rt_bits_back(y1)
+        alloc low := rt_product_low(y0, h0)
+        alloc high := rt_product_low(y1, h1)
+        alloc mid := rt_product_low(y0 ^ y1, h0 ^ h1) ^ low ^ high
+        alloc low_r := rt_product_low(y0r, h0r)
+        alloc high_r := rt_product_low(y1r, h1r)
+        alloc mid_r := rt_product_low(y0r ^ y1r, h0r ^ h1r) ^ low_r ^ high_r
+        alloc v0 := low
+        alloc v1 := __lsr(rt_bits_back(low_r), 1) ^ mid
+        alloc v2 := high ^ __lsr(rt_bits_back(mid_r), 1)
+        alloc v3 := __lsr(rt_bits_back(high_r), 1)
+        v3 := v3 << 1 | __lsr(v2, 63)
+        v2 := v2 << 1 | __lsr(v1, 63)
+        v1 := v1 << 1 | __lsr(v0, 63)
+        v0 := v0 << 1
+        v2 := v2 ^ v0 ^ __lsr(v0, 1) ^ __lsr(v0, 2) ^ __lsr(v0, 7)
+        v1 := v1 ^ v0 << 63 ^ v0 << 62 ^ v0 << 57
+        v3 := v3 ^ v1 ^ __lsr(v1, 1) ^ __lsr(v1, 2) ^ __lsr(v1, 7)
+        v2 := v2 ^ v1 << 63 ^ v1 << 62 ^ v1 << 57
+        y0 := v2
+        y1 := v3
+        p := p + 16
+        n := n - 1
+    }
+    __poke64(c + CTX_CHAIN, __bswap(y1))
+    __poke64(c + CTX_CHAIN + 8, __bswap(y0))
+    return 0
+}

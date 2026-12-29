@@ -1,643 +1,536 @@
 ;;;omg
-# ciphers.omg: the inner loops of digests and ciphers, for native-x64.omg.
+# ciphers.omg: the inner loops of AES and what goes with it as machine code (see kernels.omg).
 #
-# Each proc of KERNELS writes a loop over whole blocks as machine code, for x86-64 or for
-# ARM. The runtime (src/runtime/x64/ciphers.omg) calls them as intrinsics of raw mode, after
-# it has looked at what it was given. They are written here and not there for two reasons:
-# the processor's own instructions for SHA and AES work on vector registers, which raw mode
-# does not have, and a proc that writes instructions can unroll a loop, while the
-# variables of a digest change their names from round to round.
+# AES comes in two ways: with the processor's instructions for it, and in bits. The second
+# way does eight blocks at once: the bits with the same number of all their bytes lie in one
+# register, and the table of AES is worked out for all of them by some hundred steps of
+# logic. So it needs no table that it would have to look into at places that depend on
+# the key, which is what makes other AES programs tell it to who shares the processor.
 #
-# Digests come in two ways: with the processor's instructions for them, which the
-# runtime asks for only where they are, and in plain ones. No jump and no place in memory
-# depends on what is digested or enciphered, in either.
-#
-# A kernel gets its arguments in RDI, RSI, RCX and RDX. It may change RAX, RCX, RDX, RSI,
-# RDI, R11 and the vector registers 0 to 5, on ARM also v16 to v31. Everything else
-# comes back: enter() and leave().
+# What a kernel gets in RDI is the context of runtime/x64/ciphers.omg, whose places are here too.
 
 import "arm64.omg" as arm
+import "kernels.omg" as asm
+import "digests.omg" as digests
 
-alloc RAX := 0
-alloc RCX := 1
-alloc RDX := 2
-alloc RBX := 3
-alloc RSP := 4
-alloc RBP := 5
-alloc RSI := 6
-alloc RDI := 7
-alloc R11 := 11
+alloc [RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R11] := [0, 1, 2, 3, 4, 5, 6, 7, 11]
 alloc DATA := -1
-alloc ADD := 0                 # as ALU_ADD and the others in native-x64.omg
-alloc OR := 1
-alloc AND := 4
-alloc SUB := 5
-alloc XOR := 6
-alloc NE := 5
+alloc [ADD, OR, AND, SUB, XOR] := [0, 1, 4, 5, 6]          # as ALU_ADD and the others in native-x64.omg
+alloc [E, NE, L, GE] := [4, 5, 12, 13]                     # and CC_E
+
+alloc AT_COUNT := 0            # as CTX_COUNT and the others in the runtime
+alloc AT_CHAIN := 16
+alloc AT_ROUNDS := 32
+alloc AT_KEYS := 48
+alloc AT_BACK := 288
+alloc AT_POWERS := 528
 
 alloc x := {}                  # the x_* procs of native-x64.omg, without the x_
-alloc code := none             # its buffer
 alloc on_arm := false
-alloc tables := {}             # name -> where it is in the program's data
 
-proc begin(buffer: List, is_arm: Bool, procs: Dict) {
-    code := buffer
-    on_arm := is_arm
+proc begin(code: List, is_arm: Bool, procs: Dict) {
+    asm.begin(code, is_arm, procs)
+    digests.begin(procs)
     x := procs
-    tables := {}
+    on_arm := is_arm
 }
 
-# Where the data of the program has this table.
-proc table(name: String, bytes: Proc): Int {
-    if has_key(tables, name) == false {
-        tables[name] := x.data_align(16)
-        x.data_bytes(bytes())
+# All 16 bytes in the opposite order. `order` has the numbers for that on x86-64.
+proc turn_all(v: Int, order: Int) {
+    if on_arm {
+        asm.neon(0x4E200800, v, v)                             # rev64
+        return asm.neon(0x6E004000 | 8 << 11, v, v, v)         # ext
     }
-    return tables[name]
+    asm.sse(0x66, 0x38, 0x00, v, order)                        # pshufb
 }
 
-# The first 64 bits behind the point of the cube roots of the first 80 primes, for SHA-384 and
-# SHA-512. SHA-256 takes the upper halves of the first 64.
-alloc ROOTS := "428a2f98d728ae227137449123ef65cdb5c0fbcfec4d3b2fe9b5dba58189dbbc3956c25bf348b53859f111f1b605d019923f82a4af194f9bab1c5ed5da6d8118" +
-    "d807aa98a303024212835b0145706fbe243185be4ee4b28c550c7dc3d5ffb4e272be5d74f27b896f80deb1fe3b1696b19bdc06a725c71235c19bf174cf692694" +
-    "e49b69c19ef14ad2efbe4786384f25e30fc19dc68b8cd5b5240ca1cc77ac9c652de92c6f592b02754a7484aa6ea6e4835cb0a9dcbd41fbd476f988da831153b5" +
-    "983e5152ee66dfaba831c66d2db43210b00327c898fb213fbf597fc7beef0ee4c6e00bf33da88fc2d5a79147930aa72506ca6351e003826f142929670a0e6e70" +
-    "27b70a8546d22ffc2e1b21385c26c9264d2c6dfc5ac42aed53380d139d95b3df650a73548baf63de766a0abb3c77b2a881c2c92e47edaee692722c851482353b" +
-    "a2bfe8a14cf10364a81a664bbc423001c24b8b70d0f89791c76c51a30654be30d192e819d6ef5218d69906245565a910f40e35855771202a106aa07032bbd1b8" +
-    "19a4c116b8d2d0c81e376c085141ab532748774cdf8eeb9934b0bcb5e19b48a8391c0cb3c5c95a634ed8aa4ae3418acb5b9cca4f7763e373682e6ff3d6b2b8a3" +
-    "748f82ee5defb2fc78a5636f43172f6084c87814a1f0ab728cc702081a6439ec90befffa23631e28a4506cebde82bde9bef9a3f7b2c67915c67178f2e372532b" +
-    "ca273eceea26619cd186b8c721c0c207eada7dd6cde0eb1ef57d4f7fee6ed17806f067aa72176fba0a637dc5a2c898a6113f9804bef90dae1b710b35131c471b" +
-    "28db77f523047d8432caab7b40c724933c9ebe0a15c9bebc431d67c49c100d4c4cc5d4becb3e42b6597f299cfc657e2a5fcb6fab3ad6faec6c44198c4a475817"
+proc turn16(): [Int] { return [15 - i for i in 0..16] }
+proc one32(): [Int] { return [1] + list_repeat(0, 15) }
 
-proc digit(c: Int): Int { return c < 58 ? c - 48 : c - 87 }
-
-# `count` of the roots, in the order of the processor: 8 bytes of each, the upper 4, or those
-# in 8 bytes.
-proc roots(count: Int, from: Int, room: Int): [Int] {
-    alloc hex := string_bytes(ROOTS)
-    alloc out := []
-    for i in 0..count {
-        for k in 0..8 - from {
-            alloc at := 16 * i + 2 * (7 - from - k)
-            append(out, digit(hex[at]) << 4 | digit(hex[at + 1]))
-        }
-        for k in 8 - from..room { append(out, 0) }
-    }
-    return out
-}
-
-# The four constants of SHA-1, four times each.
-proc sha1_sums(): [Int] {
-    alloc out := []
-    for k in [0x5A827999, 0x6ED9EBA1, 0x8F1BBCDC, 0xCA62C1D6] {
-        for i in 0..16 { append(out, k >> 8 * (i & 3) & 255) }
-    }
-    return out
-}
-
-# For pshufb: the bytes of each group of `size` in the opposite order.
-proc turned(size: Int): Proc {
-    return proc() { return [i ^ (size - 1) for i in 0..16] }
-}
-
-# ---- What all kernels need -----------------------------------------------
-
-alloc KEPT := [3, 5, 8, 9, 10, 12, 13, 14, 15]
-
-# Keep what a caller may have in registers. `vectors`: how many of xmm6 and those after it
-# are used on x86-64. Of these only the lower halves belong to anybody.
-proc enter(vectors: Int, general: Bool) {
-    if general {
-        for r in KEPT { x.push(r) }
-    }
-    if vectors > 0 and on_arm == false {
-        x.lea(RSP, RSP, -8 * vectors)
-        for i in 0..vectors { x.movsd_mx(RSP, 8 * i, 6 + i) }
-    }
-}
-
-proc leave(vectors: Int, general: Bool) {
-    if vectors > 0 and on_arm == false {
-        for i in 0..vectors { x.movsd_xm(6 + i, RSP, 8 * i) }
-        x.lea(RSP, RSP, 8 * vectors)
-    }
-    if general {
-        for r in KEPT[::-1] { x.pop(r) }
-    }
-}
-
-# An instruction of x86-64 on two vector registers. `kind` has the prefix (0x66 or 0) in
-# front of three digits for the table and two for the instruction.
-proc sse(prefix: Int, map: Int, op: Int, dst: Int, src: Int, last: Int := -1) {
-    if prefix != 0 { append(code, prefix) }
-    if dst > 7 or src > 7 { append(code, 0x40 | dst >> 3 << 2 | src >> 3) }
-    append(code, 0x0F)
-    if map != 0 { append(code, map) }
-    append(code, op)
-    append(code, 0xC0 | (dst & 7) << 3 | src & 7)
-    if last >= 0 { append(code, last) }
-}
-
-# One of ARM on vectors: `op` with the three registers in their places.
-proc neon(op: Int, d: Int, n: Int, m: Int := 0) { arm.word(op | m << 16 | n << 5 | d) }
-
-proc v_load(v: Int, base: Int, disp: Int) { x.movups_xm(v, base, disp) }
-proc v_store(base: Int, disp: Int, v: Int) { x.movups_mx(base, disp, v) }
-proc v_copy(d: Int, s: Int) {
-    if on_arm { return neon(0x4EA01C00, d, s, s) }
-    sse(0x66, 0, 0x6F, d, s)
-}
-proc v_xor(d: Int, s: Int) {
-    if on_arm { return neon(0x6E201C00, d, d, s) }
-    sse(0x66, 0, 0xEF, d, s)
-}
-proc v_add32(d: Int, s: Int) {
-    if on_arm { return neon(0x4EA08400, d, d, s) }
-    sse(0x66, 0, 0xFE, d, s)
-}
-proc v_add64(d: Int, s: Int) {
-    if on_arm { return neon(0x4EE08400, d, d, s) }
-    sse(0x66, 0, 0xD4, d, s)
-}
-
-# Do `body` for each block: RSI goes on by `size`, RCX counts down. There is one at least.
-proc blocks(size: Int, body: Proc) {
-    alloc top := x.new_label()
+# Do `many(n)` as long as there are n blocks left (RCX), then `many(1)` for each of the others.
+proc by(n: Int, many: Proc) {
+    alloc [top, rest, one, end] := [x.new_label(), x.new_label(), x.new_label(), x.new_label()]
+    x.alu_ri(SUB, RCX, n)
+    x.jcc(L, rest)
     x.bind(top)
-    body()
-    x.lea(RSI, RSI, size)
+    many(n)
+    x.alu_ri(SUB, RCX, n)
+    x.jcc(GE, top)
+    x.bind(rest)
+    x.alu_ri(ADD, RCX, n)
     x.alu_ri(SUB, RCX, 1)
+    x.jcc(L, end)
+    x.bind(one)
+    many(1)
+    x.alu_ri(SUB, RCX, 1)
+    x.jcc(GE, one)
+    x.bind(end)
+}
+
+# ---- AES with instructions of its own -------------------------------------
+
+# All rounds for the blocks in these registers. The keys are at [RDI + keys]; RAX and R11 count.
+proc rounds(them: [Int], key: Int, keys: Int, back: Bool) {
+    alloc top := x.new_label()
+    x.load(RAX, RDI, AT_ROUNDS)
+    x.lea(R11, RDI, keys)
+    if on_arm {
+        x.alu_ri(SUB, RAX, 1)
+        x.bind(top)
+        asm.v_load(key, R11, 0)
+        for v in them {
+            asm.neon(back ? 0x4E285800 : 0x4E284800, v, key)   # aesd, aese
+            asm.neon(back ? 0x4E287800 : 0x4E286800, v, v)     # aesimc, aesmc
+        }
+        x.lea(R11, R11, 16)
+        x.alu_ri(SUB, RAX, 1)
+        x.jcc(NE, top)
+        asm.v_load(key, R11, 0)
+        for v in them { asm.neon(back ? 0x4E285800 : 0x4E284800, v, key) }
+        asm.v_load(key, R11, 16)
+        for v in them { asm.v_xor(v, key) }
+        return none
+    }
+    asm.v_load(key, R11, 0)
+    for v in them { asm.v_xor(v, key) }
+    x.alu_ri(SUB, RAX, 1)
+    x.bind(top)
+    x.lea(R11, R11, 16)
+    asm.v_load(key, R11, 0)
+    for v in them { asm.sse(0x66, 0x38, back ? 0xDE : 0xDC, v, key) }      # aesdec, aesenc
+    x.alu_ri(SUB, RAX, 1)
     x.jcc(NE, top)
+    asm.v_load(key, R11, 16)
+    for v in them { asm.sse(0x66, 0x38, back ? 0xDF : 0xDD, v, key) }      # aesdeclast, aesenclast
 }
 
-# ---- SHA-1 and SHA-2 with instructions of their own ------------------------
+# RSI has RCX blocks, which are changed in place: `way` is "there", "back" or "count". The last
+# lays the enciphered numbers from [RDI + AT_COUNT] on over them, and the last 32 bits
+# of these numbers count.
+proc aes(way: String) {
+    alloc them := on_arm ? [*16..24] : [*0..8]
+    alloc [key, count, one, order] := on_arm ? [24, 25, 26, 0] : [8, 9, 10, 11]
+    alloc more := way == "count" ? 6 : 3
+    asm.enter(more, false)
+    if way == "count" {
+        if not on_arm { asm.v_load(order, DATA, asm.table("turn16", turn16)) }
+        asm.v_load(one, DATA, asm.table("one32", one32))
+        asm.v_load(count, RDI, AT_COUNT)
+        turn_all(count, order)
+    }
+    by(8, proc(n) {
+        for i in 0..n {
+            if way != "count" { asm.v_load(them[i], RSI, 16 * i) } else {
+                asm.v_copy(them[i], count)
+                turn_all(them[i], order)
+                asm.v_add32(count, one)
+            }
+        }
+        rounds(them[:n], key, way == "back" ? AT_BACK : AT_KEYS, way == "back")
+        for i in 0..n {
+            if way == "count" {
+                asm.v_load(key, RSI, 16 * i)
+                asm.v_xor(them[i], key)
+            }
+            asm.v_store(RSI, 16 * i, them[i])
+        }
+        x.lea(RSI, RSI, 16 * n)
+    })
+    if way == "count" {
+        turn_all(count, order)
+        asm.v_store(RDI, AT_COUNT, count)
+    }
+    asm.leave(more, false)
+}
+
+# Each of the RCX blocks at RSI goes into [RDI + AT_CHAIN] with xor, and that is enciphered.
+# `write`: the block becomes what comes out.
+proc aes_chain(write: Bool) {
+    alloc [chain, key] := on_arm ? [16, 17] : [0, 1]
+    asm.v_load(chain, RDI, AT_CHAIN)
+    asm.blocks(16, proc() {
+        asm.v_load(key, RSI, 0)
+        asm.v_xor(chain, key)
+        rounds([chain], key, AT_KEYS, false)
+        if write { asm.v_store(RSI, 0, chain) }
+    })
+    asm.v_store(RDI, AT_CHAIN, chain)
+}
+
+# The 16 bytes at RDI go through the table of AES, and their rows are shifted.
+proc aes_table() {
+    alloc [v, zero] := on_arm ? [16, 17] : [0, 1]
+    asm.v_load(v, RDI, 0)
+    if on_arm {
+        asm.neon(0x6E201C00, zero, zero, zero)
+        asm.neon(0x4E284800, v, zero)
+    } else {
+        asm.v_xor(zero, zero)
+        asm.sse(0x66, 0x38, 0xDD, v, zero)
+    }
+    asm.v_store(RDI, 0, v)
+}
+
+# [RDI] := the key of a round at RSI, as deciphering wants it.
+proc aes_key_back() {
+    alloc v := on_arm ? 16 : 0
+    asm.v_load(v, RSI, 0)
+    if on_arm { asm.neon(0x4E287800, v, v) } else { asm.sse(0x66, 0x38, 0xDB, v, v) }
+    asm.v_store(RDI, 0, v)
+}
+
+# ---- The hash of GCM with products without carries ------------------------
 #
-# RDI has the state as bytes, the way it is written out at the end, RSI the data, RCX how
-# many blocks (at least one).
+# [RDI + AT_CHAIN] is what came out so far, RSI has RCX blocks, and at AT_POWERS are the first eight
+# powers of the key. Everything is turned round, and the key is multiplied by x once, so
+# that the products fit: then this is what RFC 8452 calls POLYVAL.
 
-proc sha256_x64() {
-    alloc [ones, twos, extra, mask, kept_ones, kept_twos] := [1, 2, 7, 8, 9, 10]
-    enter(5, false)
-    x.lea(RDX, DATA, table("k256", proc() { return roots(64, 4, 4) }))
-    v_load(mask, DATA, table("turn4", turned(4)))
-    v_load(ones, RDI, 0)
-    v_load(twos, RDI, 16)
-    # a b c d and e f g h become the pairs that the instructions want: a b e f and c d g h.
-    proc pairs() {
-        sse(0x66, 0, 0x70, ones, ones, 0xB1)                   # pshufd
-        sse(0x66, 0, 0x70, twos, twos, 0x1B)
-        v_copy(extra, ones)
-        sse(0x66, 0x3A, 0x0F, ones, twos, 8)                   # palignr
-        sse(0x66, 0x3A, 0x0E, twos, extra, 0xF0)               # pblendw
+proc poly(): [Int] { return [0, 0, 0, 0, 0, 0, 0, 0xC2, 0, 0, 0, 0, 0, 0, 0, 0xC2] }
+
+proc ghash() {
+    alloc [sum, low, high, mid, part, other, block, power] := on_arm ? [*16..24] : [*0..8]
+    alloc [order, field, zero] := on_arm ? [0, 24, 25] : [8, 9, 0]
+    # part := a * b, of the halves of both that `which` names: 0x00, 0x11, and 0x10 the lower one of a
+    proc times(a, b, which) {
+        if on_arm {
+            if which == 0x10 or which == 0x01 { asm.neon(0x6E004000 | 8 << 11, part, b, b) }
+            alloc turned := which == 0x10 or which == 0x01 ? part : b
+            return asm.neon(which & 1 == 1 ? 0x4EE0E000 : 0x0EE0E000, part, a, turned)
+        }
+        asm.v_copy(part, a)
+        asm.sse(0x66, 0x3A, 0x44, part, b, which)
     }
-    sse(0x66, 0x38, 0x00, ones, mask)                          # pshufb
-    sse(0x66, 0x38, 0x00, twos, mask)
-    pairs()
-    blocks(64, proc() {
-        v_copy(kept_ones, ones)
-        v_copy(kept_twos, twos)
-        for i in 0..16 {
-            alloc w := 3 + (i & 3)
-            alloc before := 3 + (i + 3 & 3)
-            alloc after := 3 + (i + 1 & 3)
-            if i < 4 {
-                v_load(w, RSI, 16 * i)
-                sse(0x66, 0x38, 0x00, w, mask)
-            }
-            v_load(0, RDX, 16 * i)
-            v_add32(0, w)
-            sse(0, 0x38, 0xCB, twos, ones)                     # sha256rnds2
-            if i >= 3 and i < 15 {
-                v_copy(extra, w)
-                sse(0x66, 0x3A, 0x0F, extra, before, 4)
-                v_add32(after, extra)
-                sse(0, 0x38, 0xCD, after, w)                   # sha256msg2
-            }
-            sse(0x66, 0, 0x70, 0, 0, 0x0E)
-            sse(0, 0x38, 0xCB, ones, twos)
-            if i >= 1 and i < 13 { sse(0, 0x38, 0xCC, before, w) }     # sha256msg1
-        }
-        v_add32(ones, kept_ones)
-        v_add32(twos, kept_twos)
-    })
-    # And back: f e b a and h g d c.
-    sse(0x66, 0, 0x70, ones, ones, 0x1B)
-    sse(0x66, 0, 0x70, twos, twos, 0xB1)
-    v_copy(extra, ones)
-    sse(0x66, 0x3A, 0x0E, ones, twos, 0xF0)
-    sse(0x66, 0x3A, 0x0F, twos, extra, 8)
-    sse(0x66, 0x38, 0x00, ones, mask)
-    sse(0x66, 0x38, 0x00, twos, mask)
-    v_store(RDI, 0, ones)
-    v_store(RDI, 16, twos)
-    leave(5, false)
-}
-
-proc sha256_arm() {
-    alloc [ones, twos, kept_ones, kept_twos, sum, same] := [16, 17, 18, 19, 24, 25]
-    x.lea(RDX, DATA, table("k256", proc() { return roots(64, 4, 4) }))
-    proc turn(v) { neon(0x6E200800, v, v) }                    # rev32
-    v_load(ones, RDI, 0)
-    v_load(twos, RDI, 16)
-    turn(ones)
-    turn(twos)
-    blocks(64, proc() {
-        v_copy(kept_ones, ones)
-        v_copy(kept_twos, twos)
-        for i in 0..4 {
-            v_load(20 + i, RSI, 16 * i)
-            turn(20 + i)
-        }
-        for i in 0..16 {
-            alloc w := 20 + (i & 3)
-            alloc second := 20 + (i + 1 & 3)
-            v_load(sum, RDX, 16 * i)
-            v_add32(sum, w)
-            if i < 12 { neon(0x5E282800, w, second) }          # sha256su0
-            v_copy(same, ones)
-            neon(0x5E004000, ones, twos, sum)                  # sha256h
-            neon(0x5E005000, twos, same, sum)                  # sha256h2
-            if i < 12 { neon(0x5E006000, w, 20 + (i + 2 & 3), 20 + (i + 3 & 3)) }      # sha256su1
-        }
-        v_add32(ones, kept_ones)
-        v_add32(twos, kept_twos)
-    })
-    turn(ones)
-    turn(twos)
-    v_store(RDI, 0, ones)
-    v_store(RDI, 16, twos)
-}
-
-proc sha1_x64() {
-    alloc [state, first, second, mask, kept, kept_e] := [0, 1, 2, 7, 8, 9]
-    enter(4, false)
-    v_load(mask, DATA, table("turn16", turned(16)))
-    v_load(state, RDI, 0)
-    sse(0x66, 0x38, 0x00, state, mask)
-    # The fifth word goes to the top of its register.
-    x.load32(RDX, RDI, 16)
-    x.bswap(0, RDX)
-    x.movd_xr(first, RDX)
-    sse(0x66, 0, 0x73, 7, first, 12)                           # pslldq
-    blocks(64, proc() {
-        v_copy(kept, state)
-        v_copy(kept_e, first)
-        for i in 0..20 {
-            alloc w := 3 + (i & 3)
-            alloc before := 3 + (i + 3 & 3)
-            alloc after := 3 + (i + 1 & 3)
-            alloc e := i & 1 == 0 ? first : second
-            alloc next := i & 1 == 0 ? second : first
-            if i < 4 {
-                v_load(w, RSI, 16 * i)
-                sse(0x66, 0x38, 0x00, w, mask)
-            }
-            if i == 0 { v_add32(e, w) } else { sse(0, 0x38, 0xC8, e, w) }      # sha1nexte
-            v_copy(next, state)
-            if i >= 3 and i < 19 { sse(0, 0x38, 0xCA, after, w) }      # sha1msg2
-            sse(0, 0x3A, 0xCC, state, e, i // 5)               # sha1rnds4
-            if i >= 1 and i < 17 { sse(0, 0x38, 0xC9, before, w) }     # sha1msg1
-            if i >= 2 and i < 18 { v_xor(3 + (i + 2 & 3), w) }
-        }
-        sse(0, 0x38, 0xC8, first, kept_e)
-        v_add32(state, kept)
-    })
-    sse(0x66, 0x38, 0x00, state, mask)
-    v_store(RDI, 0, state)
-    sse(0x66, 0, 0x73, 3, first, 12)                           # psrldq
-    x.movd_rx(RDX, first)
-    x.bswap(0, RDX)
-    x.store32(RDI, 16, RDX)
-    leave(4, false)
-}
-
-proc sha1_arm() {
-    alloc [state, e, next, sum, kept, kept_e] := [16, 17, 25, 24, 18, 19]
-    alloc sums := [26, 27, 28, 29]
-    proc turn(v) { neon(0x6E200800, v, v) }                    # rev32
-    for k, v in sums { v_load(v, DATA, table("sha1", sha1_sums) + 16 * k) }
-    v_load(state, RDI, 0)
-    turn(state)
-    x.load32(RDX, RDI, 16)
-    x.bswap(0, RDX)
-    neon(0x1E270000, e, arm.REGS[RDX])                         # fmov s, w
-    blocks(64, proc() {
-        v_copy(kept, state)
-        v_copy(kept_e, e)
-        for i in 0..4 {
-            v_load(20 + i, RSI, 16 * i)
-            turn(20 + i)
-        }
-        alloc [now, then] := [e, next]
-        for i in 0..20 {
-            alloc w := 20 + (i & 3)
-            neon(0x4EA08400, sum, w, sums[i // 5])             # add
-            neon(0x5E280800, then, state)                      # sha1h
-            # sha1c, sha1p, sha1m, sha1p
-            neon([0x5E000000, 0x5E001000, 0x5E002000, 0x5E001000][i // 5], state, now, sum)
-            [now, then] := [then, now]
-            if i < 16 {
-                neon(0x5E003000, w, 20 + (i + 1 & 3), 20 + (i + 2 & 3))        # sha1su0
-                neon(0x5E281800, w, 20 + (i + 3 & 3))          # sha1su1
+    proc halves(d, s) {
+        if on_arm { return asm.neon(0x6E004000 | 8 << 11, d, s, s) }
+        asm.sse(0x66, 0, 0x70, d, s, 0x4E)
+    }
+    asm.enter(4, false)
+    if on_arm { asm.neon(0x6E201C00, zero, zero, zero) } else { asm.v_load(order, DATA, asm.table("turn16", turn16)) }
+    asm.v_load(field, DATA, asm.table("poly", poly))
+    asm.v_load(sum, RDI, AT_CHAIN)
+    turn_all(sum, order)
+    by(8, proc(n) {
+        for i in 0..n {
+            asm.v_load(block, RSI, 16 * i)
+            turn_all(block, order)
+            if i == 0 { asm.v_xor(block, sum) }
+            asm.v_load(power, RDI, AT_POWERS + 16 * (n - 1 - i))
+            for [to, which] in [[low, 0x00], [high, 0x11], [mid, 0x10], [-1, 0x01]] {
+                times(block, power, which)
+                if to < 0 { asm.v_xor(mid, part) } elif i == 0 { asm.v_copy(to, part) } else { asm.v_xor(to, part) }
             }
         }
-        v_add32(state, kept)
-        v_add32(e, kept_e)
-    })
-    turn(state)
-    v_store(RDI, 0, state)
-    neon(0x1E260000, arm.REGS[RDX], e)                         # fmov w, s
-    x.bswap(0, RDX)
-    x.store32(RDI, 16, RDX)
-}
-
-proc sha512_arm() {
-    alloc sum := 24
-    alloc part := 25
-    alloc other := 26
-    proc turn(v) { neon(0x4E200800, v, v) }                    # rev64
-    proc ext8(d, n, m) { arm.word(0x6E004000 | m << 16 | n << 5 | d) }
-    x.lea(RDX, DATA, table("k512", proc() { return roots(80, 0, 8) }))
-    for i in 0..4 {
-        v_load(i, RDI, 16 * i)
-        turn(i)
-    }
-    blocks(128, proc() {
-        for i in 0..4 { v_copy(28 + i, i) }
-        for i in 0..8 {
-            v_load(16 + i, RSI, 16 * i)
-            turn(16 + i)
-        }
-        alloc [ab, cd, ef, gh, free] := [0, 1, 2, 3, 4]
-        for i in 0..40 {
-            alloc w := 16 + (i & 7)
-            v_load(sum, RDX, 16 * i)
-            v_add64(sum, w)
-            ext8(other, ef, gh)
-            ext8(sum, sum, sum)
-            ext8(part, cd, ef)
-            v_add64(gh, sum)
-            if i < 32 {
-                neon(0xCEC08000, w, 16 + (i + 1 & 7))          # sha512su0
-                ext8(sum, 16 + (i + 4 & 7), 16 + (i + 5 & 7))
-                neon(0xCE608800, w, 16 + (i + 7 & 7), sum)     # sha512su1
-            }
-            neon(0xCE608000, gh, other, part)                  # sha512h
-            neon(0x4EE08400, free, cd, gh)                     # add
-            neon(0xCE608400, gh, cd, ab)                       # sha512h2
-            [ab, cd, ef, gh, free] := [gh, ab, free, ef, cd]
-        }
-        # After forty times the names are where they were.
-        for i in 0..4 { v_add64(i, 28 + i) }
-    })
-    for i in 0..4 {
-        turn(i)
-        v_store(RDI, 16 * i, i)
-    }
-}
-
-# ---- The same with plain instructions ------------------------------------
-#
-# The sixteen words that are still needed lie on the stack, eight bytes for each. Words of 32 bits
-# may have anything above them in a register: only `ror`, the loads and the shifts to the
-# right care, and what comes out of those is clean.
-
-alloc NAMES := [RAX, RBX, RCX, RDX, 8, 9, 10, 11]
-alloc [ONE, TWO, THREE, PAIR] := [12, 13, 14, 15]
-
-# [bytes of a word, rounds, turns of e, of a, of the words 15 and 2 back with their shifts]
-alloc SHA256 := [4, 64, [6, 11, 25], [2, 13, 22], [7, 18, 3], [17, 19, 10]]
-alloc SHA512 := [8, 80, [14, 18, 41], [28, 34, 39], [1, 8, 7], [19, 61, 6]]
-
-proc sha2(of: List) {
-    alloc [size, rounds, turns_e, turns_a, small_15, small_2] := of
-    alloc wide := size // 4 - 1
-    alloc load := wide != 0 ? x.load : x.load32
-    alloc store := wide != 0 ? x.store : x.store32
-    alloc [state_at, count_at, room] := [128, 136, 144]
-    enter(0, true)
-    x.lea(RSP, RSP, -room)
-    x.store(RSP, state_at, RDI)
-    x.store(RSP, count_at, RCX)
-    for i, r in NAMES {
-        load(r, RDI, size * i)
-        x.bswap(wide, r)
-    }
-
-    # t := t turned by each of `by`, all put together with xor. `from` has the same value.
-    proc turned_three(t, from, by) {
-        x.ror(wide, t, by[2] - by[1])
-        x.alu_rr(XOR, t, from)
-        x.ror(wide, t, by[1] - by[0])
-        x.alu_rr(XOR, t, from)
-        x.ror(wide, t, by[0])
-    }
-    # The same with a shift in place of the last one, in `v` itself.
-    proc small(v, by) {
-        x.mov_rr(THREE, v)
-        x.ror(wide, THREE, by[1] - by[0])
-        x.alu_rr(XOR, THREE, v)
-        x.shift_i(5, v, by[2])
-        x.ror(wide, THREE, by[0])
-        x.alu_rr(XOR, v, THREE)
-    }
-    proc round(i, k_at) {
-        alloc names := [NAMES[k - i & 7] for k in 0..8]
-        alloc [a, b, c, d, e, f, g, h] := names
-        alloc j := i & 15
-        if i < 16 {
-            load(ONE, RSI, size * j)
-            x.bswap(wide, ONE)
+        # The part in the middle belongs to both.
+        if on_arm {
+            asm.neon(0x6E004000 | 8 << 11, part, zero, mid)
+            asm.v_xor(low, part)
+            asm.neon(0x6E004000 | 8 << 11, part, mid, zero)
+            asm.v_xor(high, part)
         } else {
-            load(ONE, RSP, 8 * (j + 1 & 15))
-            load(TWO, RSP, 8 * (j + 14 & 15))
-            small(ONE, small_15)
-            small(TWO, small_2)
-            x.alu_rr(ADD, ONE, TWO)
-            x.alu_rm(ADD, ONE, RSP, 8 * (j + 9 & 15))
-            x.alu_rm(ADD, ONE, RSP, 8 * j)
+            asm.v_copy(part, mid)
+            asm.sse(0x66, 0, 0x73, 7, part, 8)                 # pslldq
+            asm.v_xor(low, part)
+            asm.sse(0x66, 0, 0x73, 3, mid, 8)                  # psrldq
+            asm.v_xor(high, mid)
         }
-        x.store(RSP, 8 * j, ONE)
-        x.alu_rm(ADD, h, RBP, k_at)
-        x.alu_rr(ADD, h, ONE)
-        # e, and f where e has a bit, g where not
-        x.mov_rr(ONE, e)
-        turned_three(ONE, e, turns_e)
-        x.mov_rr(TWO, f)
-        x.alu_rr(XOR, TWO, g)
-        x.alu_rr(AND, TWO, e)
-        x.alu_rr(XOR, TWO, g)
-        x.alu_rr(ADD, h, ONE)
-        x.alu_rr(ADD, h, TWO)
-        x.alu_rr(ADD, d, h)
-        # a, and what most of a, b and c have. PAIR is b ^ c, from the round before.
-        x.mov_rr(ONE, a)
-        turned_three(ONE, a, turns_a)
-        x.mov_rr(TWO, a)
-        x.alu_rr(XOR, TWO, b)
-        x.alu_rr(AND, PAIR, TWO)
-        x.alu_rr(XOR, PAIR, b)
-        x.alu_rr(ADD, h, ONE)
-        x.alu_rr(ADD, h, PAIR)
-        x.mov_rr(PAIR, TWO)
-    }
-
-    alloc next := x.new_label()
-    alloc more := x.new_label()
-    x.bind(next)
-    x.lea(RBP, DATA, table(wide != 0 ? "k512" : "k256 in 8", proc() { return roots(rounds, 4 - 4 * wide, 8) }))
-    x.mov_rr(PAIR, NAMES[1])
-    x.alu_rr(XOR, PAIR, NAMES[2])
-    for i in 0..16 { round(i, 8 * i) }
-    x.mov_ri(RDI, rounds // 16 - 1)
-    x.bind(more)
-    x.lea(RBP, RBP, 128)
-    for i in 16..32 { round(i, 8 * (i - 16)) }
-    x.alu_ri(SUB, RDI, 1)
-    x.jcc(NE, more)
-    x.load(RDI, RSP, state_at)
-    for i, r in NAMES {
-        load(ONE, RDI, size * i)
-        x.bswap(wide, ONE)
-        x.alu_rr(ADD, r, ONE)
-        x.mov_rr(ONE, r)
-        x.bswap(wide, ONE)
-        store(RDI, size * i, ONE)
-    }
-    x.lea(RSI, RSI, 16 * size)
-    x.dec_m(RSP, count_at)
-    x.jcc(NE, next)
-    # What was digested may be a secret.
-    x.mov_ri(ONE, 0)
-    for i in 0..16 { x.store(RSP, 8 * i, ONE) }
-    x.lea(RSP, RSP, room)
-    leave(0, true)
+        # 256 bits become 128 again: 64 at a time.
+        for turn in 0..2 {
+            times(low, field, 0x00)
+            halves(other, low)
+            asm.v_copy(low, other)
+            asm.v_xor(low, part)
+        }
+        asm.v_copy(sum, high)
+        asm.v_xor(sum, low)
+        x.lea(RSI, RSI, 16 * n)
+    })
+    turn_all(sum, order)
+    asm.v_store(RDI, AT_CHAIN, sum)
+    asm.leave(4, false)
 }
 
-proc sha1() {
-    alloc names := [RAX, RBX, RDX, 8, 9]
-    enter(0, true)
-    x.lea(RSP, RSP, -128)
-    for i, r in names {
-        x.load32(r, RDI, 4 * i)
-        x.bswap(0, r)
-    }
-    blocks(64, proc() {
-        for i in 0..80 {
-            alloc [a, b, c, d, e] := [names[(k + 80 - i) % 5] for k in 0..5]
-            alloc j := i & 15
-            if i < 16 {
-                x.load32(ONE, RSI, 4 * j)
-                x.bswap(0, ONE)
-            } else {
-                x.load(ONE, RSP, 8 * j)
-                for k in [2, 8, 13] { x.alu_rm(XOR, ONE, RSP, 8 * (j + k & 15)) }
-                x.ror(0, ONE, 31)
-            }
-            x.store(RSP, 8 * j, ONE)
-            x.alu_rr(ADD, e, ONE)
-            x.mov_ri(TWO, [0x5A827999, 0x6ED9EBA1, 0x8F1BBCDC, 0xCA62C1D6][i // 20])
-            x.alu_rr(ADD, e, TWO)
-            x.mov_rr(TWO, a)
-            x.ror(0, TWO, 27)
-            x.alu_rr(ADD, e, TWO)
-            # c where b has a bit and d where not; which of them differ; what most have
-            x.mov_rr(TWO, c)
-            if i < 20 {
-                x.alu_rr(XOR, TWO, d)
-                x.alu_rr(AND, TWO, b)
-                x.alu_rr(XOR, TWO, d)
-            } elif i >= 40 and i < 60 {
-                x.mov_rr(THREE, c)
-                x.alu_rr(XOR, TWO, d)
-                x.alu_rr(AND, THREE, d)
-                x.alu_rr(AND, TWO, b)
-                x.alu_rr(ADD, TWO, THREE)
-            } else {
-                x.alu_rr(XOR, TWO, b)
-                x.alu_rr(XOR, TWO, d)
-            }
-            x.alu_rr(ADD, e, TWO)
-            x.ror(0, b, 2)
-        }
-        for i, r in names {
-            x.load32(ONE, RDI, 4 * i)
-            x.bswap(0, ONE)
-            x.alu_rr(ADD, r, ONE)
-            x.mov_rr(ONE, r)
-            x.bswap(0, ONE)
-            x.store32(RDI, 4 * i, ONE)
-        }
-    })
-    x.mov_ri(ONE, 0)
-    for i in 0..16 { x.store(RSP, 8 * i, ONE) }
-    x.lea(RSP, RSP, 128)
-    leave(0, true)
+# ---- AES in bits ----------------------------------------------------------
+#
+# The order of the bits is that of BearSSL's aes_ct64 (Thomas Pornin), in both halves of a register:
+# 16 bits for each row of the block, four of them for a column, one for a block. The
+# hundred steps for the table are from Boyar and Peralta, "A new combinational logic
+# minimization technique with applications to cryptology" (2009).
+
+proc xor(a: Int, b: Int): Int { return asm.a_step("xor", a, b) }
+proc and_(a: Int, b: Int): Int { return asm.a_step("and_", a, b) }
+
+proc all_the_same(byte: Int): Proc { return proc() { return list_repeat(byte, 16) } }
+proc mask(byte: Int): Int { return asm.a_load(DATA, asm.table(f"all {byte}", all_the_same(byte))) }
+
+# The table of AES without the xor with 0x63 at its end: that is in the keys. q[0] has the lowest bits.
+proc table_in_bits(q: [Int]): [Int] {
+    alloc [x7, x6, x5, x4, x3, x2, x1, x0] := q
+    alloc y14 := xor(x3, x5)
+    alloc y13 := xor(x0, x6)
+    alloc y9 := xor(x0, x3)
+    alloc y8 := xor(x0, x5)
+    alloc t0 := xor(x1, x2)
+    alloc y1 := xor(t0, x7)
+    alloc y4 := xor(y1, x3)
+    alloc y12 := xor(y13, y14)
+    alloc y2 := xor(y1, x0)
+    alloc y5 := xor(y1, x6)
+    alloc y3 := xor(y5, y8)
+    alloc t1 := xor(x4, y12)
+    alloc y15 := xor(t1, x5)
+    alloc y20 := xor(t1, x1)
+    alloc y6 := xor(y15, x7)
+    alloc y10 := xor(y15, t0)
+    alloc y11 := xor(y20, y9)
+    alloc y7 := xor(x7, y11)
+    alloc y17 := xor(y10, y11)
+    alloc y19 := xor(y10, y8)
+    alloc y16 := xor(t0, y11)
+    alloc y21 := xor(y13, y16)
+    alloc y18 := xor(x0, y16)
+
+    alloc t2 := and_(y12, y15)
+    alloc t4 := xor(and_(y3, y6), t2)
+    alloc t6 := xor(and_(y4, x7), t2)
+    alloc t7 := and_(y13, y16)
+    alloc t9 := xor(and_(y5, y1), t7)
+    alloc t11 := xor(and_(y2, y7), t7)
+    alloc t12 := and_(y9, y11)
+    alloc t14 := xor(and_(y14, y17), t12)
+    alloc t16 := xor(and_(y8, y10), t12)
+    alloc t21 := xor(xor(t4, t14), y20)
+    alloc t22 := xor(xor(t6, t16), y19)
+    alloc t23 := xor(xor(t9, t14), y21)
+    alloc t24 := xor(xor(t11, t16), y18)
+
+    alloc t25 := xor(t21, t22)
+    alloc t26 := and_(t21, t23)
+    alloc t27 := xor(t24, t26)
+    alloc t29 := xor(and_(t25, t27), t22)
+    alloc t30 := xor(t23, t24)
+    alloc t31 := xor(t22, t26)
+    alloc t33 := xor(and_(t31, t30), t24)
+    alloc t34 := xor(t23, t33)
+    alloc t35 := xor(t27, t33)
+    alloc t36 := and_(t24, t35)
+    alloc t37 := xor(t36, t34)
+    alloc t38 := xor(t27, t36)
+    alloc t40 := xor(t25, and_(t29, t38))
+    alloc t41 := xor(t40, t37)
+    alloc t42 := xor(t29, t33)
+    alloc t43 := xor(t29, t40)
+    alloc t44 := xor(t33, t37)
+    alloc t45 := xor(t42, t41)
+
+    alloc z0 := and_(t44, y15)
+    alloc z1 := and_(t37, y6)
+    alloc z2 := and_(t33, x7)
+    alloc z3 := and_(t43, y16)
+    alloc z4 := and_(t40, y1)
+    alloc z5 := and_(t29, y7)
+    alloc z6 := and_(t42, y11)
+    alloc z7 := and_(t45, y17)
+    alloc z8 := and_(t41, y10)
+    alloc z9 := and_(t44, y12)
+    alloc z10 := and_(t37, y3)
+    alloc z11 := and_(t33, y4)
+    alloc z12 := and_(t43, y13)
+    alloc z13 := and_(t40, y5)
+    alloc z14 := and_(t29, y2)
+    alloc z15 := and_(t42, y9)
+    alloc z16 := and_(t45, y14)
+    alloc z17 := and_(t41, y8)
+
+    alloc t46 := xor(z15, z16)
+    alloc t47 := xor(z10, z11)
+    alloc t48 := xor(z5, z13)
+    alloc t49 := xor(z9, z10)
+    alloc t50 := xor(z2, z12)
+    alloc t51 := xor(z2, z5)
+    alloc t52 := xor(z7, z8)
+    alloc t53 := xor(z0, z3)
+    alloc t54 := xor(z6, z7)
+    alloc t55 := xor(z16, z17)
+    alloc t56 := xor(z12, t48)
+    alloc t57 := xor(t50, t53)
+    alloc t58 := xor(z4, t46)
+    alloc t59 := xor(z3, t54)
+    alloc t60 := xor(t46, t57)
+    alloc t61 := xor(z14, t57)
+    alloc t62 := xor(t52, t58)
+    alloc t63 := xor(t49, t58)
+    alloc t64 := xor(z4, t59)
+    alloc t65 := xor(t61, t62)
+    alloc t66 := xor(z1, t63)
+    alloc s0 := xor(t59, t63)
+    alloc s6 := xor(t56, t62)
+    alloc s7 := xor(t48, t60)
+    alloc t67 := xor(t64, t65)
+    alloc s3 := xor(t53, t66)
+    alloc s4 := xor(t51, t66)
+    alloc s5 := xor(t47, t65)
+    alloc s1 := xor(t64, s3)
+    alloc s2 := xor(t55, t67)
+    return [s7, s6, s5, s4, s3, s2, s1, s0]
 }
 
-# floor(2 ** 32 * |sin(i + 1)|)
-alloc SINES := "d76aa478e8c7b756242070dbc1bdceeef57c0faf4787c62aa8304613fd469501698098d88b44f7afffff5bb1895cd7be6b901122fd987193a679438e49b40821" +
-    "f61e2562c040b340265e5a51e9b6c7aad62f105d02441453d8a1e681e7d3fbc821e1cde6c33707d6f4d50d87455a14eda9e3e905fcefa3f8676f02d98d2a4c8a" +
-    "fffa39428771f6816d9d6122fde5380ca4beea444bdecfa9f6bb4b60bebfbc70289b7ec6eaa127fad4ef308504881d05d9d4d039e6db99e51fa27cf8c4ac5665" +
-    "f4292244432aff97ab9423a7fc93a039655b59c38f0ccc92ffeff47d85845dd16fa87e4ffe2ce6e0a30143144e0811a1f7537e82bd3af2352ad7d2bbeb86d391"
+# What AES does with the bits after it has looked for the other half of the byte, undone.
+proc straight_back(q: [Int]): [Int] { return [xor(xor(q[i + 7 & 7], q[i + 5 & 7]), q[i + 2 & 7]) for i in 0..8] }
 
-proc md5() {
-    alloc names := [RAX, RBX, RDX, 8]
-    alloc hex := string_bytes(SINES)
-    enter(0, true)
-    for i, r in names { x.load32(r, RDI, 4 * i) }
-    blocks(64, proc() {
-        for i in 0..64 {
-            alloc [a, b, c, d] := [names[(k + 64 - i) % 4] for k in 0..4]
-            alloc part := i // 16
-            alloc k := 0
-            for one in hex[8 * i:8 * i + 8] { k := k << 4 | digit(one) }
-            x.load32(ONE, RSI, 4 * ([i, 5 * i + 1, 3 * i + 5, 7 * i][part] & 15))
-            x.alu_rr(ADD, a, ONE)
-            x.mov_ri(ONE, k)
-            x.alu_rr(ADD, a, ONE)
-            if part == 0 {
-                x.mov_rr(ONE, c)
-                x.alu_rr(XOR, ONE, d)
-                x.alu_rr(AND, ONE, b)
-                x.alu_rr(XOR, ONE, d)
-            } elif part == 1 {
-                x.mov_rr(ONE, b)
-                x.alu_rr(XOR, ONE, c)
-                x.alu_rr(AND, ONE, d)
-                x.alu_rr(XOR, ONE, c)
-            } elif part == 2 {
-                x.mov_rr(ONE, b)
-                x.alu_rr(XOR, ONE, c)
-                x.alu_rr(XOR, ONE, d)
-            } else {
-                x.mov_rr(ONE, d)
-                x.not_(ONE)
-                x.alu_rr(OR, ONE, b)
-                x.alu_rr(XOR, ONE, c)
-            }
-            x.alu_rr(ADD, a, ONE)
-            x.ror(0, a, 32 - [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]][part][i & 3])
-            x.alu_rr(ADD, a, b)
+# The table backwards, as three times forwards.
+proc table_back(q: [Int]): [Int] { return straight_back(table_in_bits(straight_back(q))) }
+
+# Row 1 by one column, row 2 by two, row 3 by three.
+proc shift_rows(q: [Int], back: Bool): [Int] {
+    alloc turns := back ? [0, 4, 8, 12] : [0, 12, 8, 4]        # bits to the left
+    if on_arm {
+        alloc left := asm.a_load(DATA, asm.table(f"rows left {back}", proc() { return [i & 1 == 0 ? turns[i // 2 & 3] : 0 for i in 0..16] }))
+        alloc right := asm.a_load(DATA, asm.table(f"rows right {back}", proc() { return [i & 1 == 0 ? turns[i // 2 & 3] + 240 & 255 : 255 for i in 0..16] }))
+        return [asm.a_step("or_", asm.a_step("shift16", v, left), asm.a_step("shift16", v, right)) for v in q]
+    }
+    alloc by := asm.a_load(DATA, asm.table(f"rows {back}", proc() { return [1 << turns[i // 2 & 3] >> 8 * (i & 1) & 255 for i in 0..16] }))
+    return [asm.a_step("or_", asm.a_step("mul16", v, by), asm.a_step("mul_high16", v, by)) for v in q]
+}
+
+# Each row becomes the next one.
+proc next_row(v: Int): Int {
+    if on_arm {
+        return asm.a_step("choose8", v, asm.a_load(DATA, asm.table("next row", proc() { return [(i + 2 & 7) + (i & 8) for i in 0..16] })))
+    }
+    return asm.a_step("high16", asm.a_step("low16", v, 0), 0)
+}
+
+proc mix_columns(q: [Int]): [Int] {
+    alloc next := [next_row(v) for v in q]
+    alloc both := [xor(q[i], next[i]) for i in 0..8]
+    alloc out := []
+    for i in 0..8 {
+        alloc v := xor(xor(both[i + 7 & 7], next[i]), asm.a_step("swap32", both[i], 0))
+        append(out, i in [1, 3, 4] ? xor(v, both[7]) : v)
+    }
+    return out
+}
+
+# The same backwards is the same forwards after a small step.
+proc mix_back(q: [Int]): [Int] {
+    alloc d := [xor(v, asm.a_step("swap32", v, 0)) for v in q]
+    alloc both := xor(d[6], d[7])
+    alloc four := [d[6], both, xor(d[0], d[7]), xor(d[1], d[6]), xor(d[2], both), xor(d[3], d[7]), d[4], d[5]]
+    return mix_columns([xor(q[i], four[i]) for i in 0..8])
+}
+
+# Eight registers with eight blocks <-> eight with a bit of each of their bytes.
+proc change_places(q: [Int]): [Int] {
+    q := q + []
+    for [step, bits, byte] in [[1, 1, 0x55], [2, 2, 0x33], [4, 4, 0x0F]] {
+        for i in 0..8 {
+            if i & step != 0 { continue }
+            alloc t := and_(xor(asm.a_step("right64", q[i], bits), q[i + step]), mask(byte))
+            q[i + step] := xor(q[i + step], t)
+            q[i] := xor(q[i], asm.a_step("left64", t, bits))
         }
-        for i, r in names {
-            x.load32(ONE, RDI, 4 * i)
-            x.alu_rr(ADD, r, ONE)
-            x.store32(RDI, 4 * i, r)
+    }
+    return q
+}
+
+proc slice(q: [Int]): [Int] {
+    alloc pairs := [asm.a_step("low8", v, asm.a_step("upper", v, 0)) for v in q]
+    return change_places([asm.a_step(i < 4 ? "low64" : "high64", pairs[i & 3], pairs[(i & 3) + 4]) for i in 0..8])
+}
+
+proc join(q: [Int]): [Int] {
+    q := change_places(q)
+    alloc pairs := [asm.a_step(i < 4 ? "low64" : "high64", q[i & 3], q[(i & 3) + 4]) for i in 0..8]
+    if on_arm { return [asm.a_step("low64", asm.a_step("even8", v, v), asm.a_step("odd8", v, v)) for v in pairs] }
+    return [asm.a_step("pack", and_(v, asm.a_load(DATA, asm.table("low bytes", proc() { return [255 * (1 - (i & 1)) for i in 0..16] }))), asm.a_step("right16", v, 8)) for v in pairs]
+}
+
+proc with_key(q: [Int], base: Int, disp: Int): [Int] { return [xor(v, asm.a_load(base, disp + 16 * i)) for i, v in q] }
+
+alloc ROOM := 20               # places on the stack for what has to wait
+
+# Write the steps of `made`, which begin with what is in these registers, and end there.
+proc woven(them: [Int], made: Proc) {
+    asm.steps_begin()
+    alloc before := [asm.a_value() for v in them]
+    alloc after := made(before)
+    alloc ends := after == none ? [] : [[after[i], them[i]] for i in 0..8]
+    alloc took := asm.weave([[before[i], them[i]] for i in 0..8], ends, 0)
+    if took > ROOM { raise("ValueError", f"ciphers.omg: {took} places on the stack, there are {ROOM}") }
+}
+
+# RSI has RCX times eight blocks, RDI the keys in bits (128 bytes for each round), RDX is how many
+# rounds there are.
+proc aes_in_bits(back: Bool) {
+    alloc them := on_arm ? [*16..24] : [*0..8]
+    asm.enter(10, false)
+    x.lea(RSP, RSP, -16 * ROOM)
+    # Deciphering begins with the last key.
+    if back { x.shift_i(4, RDX, 7) }
+    asm.blocks(128, proc() {
+        alloc [top, end] := [x.new_label(), x.new_label()]
+        alloc way := back ? -128 : 128
+        for i, v in them { asm.v_load(v, RSI, 16 * i) }
+        x.mov_rr(R11, RDI)
+        x.mov_rr(RAX, RDX)
+        if back {
+            x.alu_rr(ADD, R11, RDX)
+            x.shift_i(5, RAX, 7)
         }
+        woven(them, proc(q) { return with_key(slice(q), R11, 0) })
+        x.lea(R11, R11, way)
+        x.alu_ri(SUB, RAX, 1)
+        x.jcc(E, end)
+        x.bind(top)
+        woven(them, proc(q) {
+            if back { return mix_back(with_key(table_back(shift_rows(q, true)), R11, 0)) }
+            return with_key(mix_columns(shift_rows(table_in_bits(q), false)), R11, 0)
+        })
+        x.lea(R11, R11, way)
+        x.alu_ri(SUB, RAX, 1)
+        x.jcc(NE, top)
+        x.bind(end)
+        woven(them, proc(q) {
+            q := back ? table_back(shift_rows(q, true)) : shift_rows(table_in_bits(q), false)
+            for i, v in join(with_key(q, R11, 0)) { asm.a_store(v, RSI, 16 * i) }
+            return none
+        })
     })
-    leave(0, true)
+    # What waited there belongs to nobody else.
+    x.mov_ri(RAX, 0)
+    for i in 0..2 * ROOM { x.store(RSP, 8 * i, RAX) }
+    x.lea(RSP, RSP, 16 * ROOM)
+    asm.leave(10, false)
+}
+
+# The eight blocks at RSI in bits, to RDI.
+proc in_bits() {
+    alloc them := on_arm ? [*16..24] : [*0..8]
+    asm.enter(10, false)
+    x.lea(RSP, RSP, -16 * ROOM)
+    for i, v in them { asm.v_load(v, RSI, 16 * i) }
+    woven(them, slice)
+    for i, v in them { asm.v_store(RDI, 16 * i, v) }
+    x.lea(RSP, RSP, 16 * ROOM)
+    asm.leave(10, false)
 }
 
 # ---- What native-x64.omg asks for ------------------------------------------
 
+proc both(kernel: Proc): [Proc] { return [kernel, kernel] }
+
 # Which intrinsic is what, as [on x86-64, on ARM].
 alloc KERNELS := {
-    __sha256_run: [sha256_x64, sha256_arm],
-    __sha1_run: [sha1_x64, sha1_arm],
-    __sha512_run: [none, sha512_arm],
-    __sha256_plain: [proc() { sha2(SHA256) }, proc() { sha2(SHA256) }],
-    __sha512_plain: [proc() { sha2(SHA512) }, proc() { sha2(SHA512) }],
-    __sha1_plain: [sha1, sha1],
-    __md5_plain: [md5, md5]
+    **digests.KERNELS,
+    __aes_there: both(proc() { aes("there") }),
+    __aes_back: both(proc() { aes("back") }),
+    __aes_count: both(proc() { aes("count") }),
+    __aes_chain: both(proc() { aes_chain(true) }),
+    __aes_sum: both(proc() { aes_chain(false) }),
+    __aes_table: both(aes_table),
+    __aes_key_back: both(aes_key_back),
+    __ghash: both(ghash),
+    __aes_bits_there: both(proc() { aes_in_bits(false) }),
+    __aes_bits_back: both(proc() { aes_in_bits(true) }),
+    __in_bits: both(in_bits)
 }

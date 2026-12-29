@@ -3262,6 +3262,10 @@ static inline uint32_t omg_le32(const uint8_t *p) {
 static inline void omg_put_be32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
 }
+static inline void omg_put_be64(uint8_t *p, uint64_t v) {
+    omg_put_be32(p, (uint32_t)(v >> 32));
+    omg_put_be32(p + 4, (uint32_t)v);
+}
 static inline void omg_put_le32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)(v >> 24); p[2] = (uint8_t)(v >> 16); p[1] = (uint8_t)(v >> 8); p[0] = (uint8_t)v;
 }
@@ -3391,6 +3395,392 @@ static Value omg_builtin_digest(Value what, Value state, Value data, Value from,
     }
     memcpy(p, b, (size_t)half);
     return omg_none();
+}
+
+/* --- Ciphers -------------------------------------------------------------------
+ *
+ * _omg_cipher(what, context, data, from, count), for std/crypto: `count` bytes of `data` are
+ * enciphered, deciphered, sealed or opened in place. src/runtime/x64/ciphers.omg says what
+ * `what` is and what the first 32 bytes of the context are; 256 means nothing here.
+ *
+ * AES is worked out here with steps of logic, for four blocks at once, whose bits with the same
+ * number lie in one word: a table would have to be looked into at places that depend on
+ * the key. The order of the bits is that of BearSSL's aes_ct64 (Thomas Pornin), the steps are
+ * those of Boyar and Peralta (2009). */
+
+enum {
+    OMG_CTX_COUNT = 0, OMG_CTX_CHAIN = 16, OMG_CTX_ROUNDS = 32, OMG_CTX_KEYS = 48, OMG_CTX_HASH = 1968,
+    OMG_CTX_EXTRA = 1984, OMG_AES_CTX = 1992
+};
+
+/* The table of AES without the xor with 0x63 at its end: that is in the keys. */
+static void omg_aes_table(uint64_t *q) {
+    uint64_t x0 = q[7], x1 = q[6], x2 = q[5], x3 = q[4], x4 = q[3], x5 = q[2], x6 = q[1], x7 = q[0];
+    uint64_t y14 = x3 ^ x5, y13 = x0 ^ x6, y9 = x0 ^ x3, y8 = x0 ^ x5, t0 = x1 ^ x2, y1 = t0 ^ x7;
+    uint64_t y4 = y1 ^ x3, y12 = y13 ^ y14, y2 = y1 ^ x0, y5 = y1 ^ x6, y3 = y5 ^ y8, t1 = x4 ^ y12;
+    uint64_t y15 = t1 ^ x5, y20 = t1 ^ x1, y6 = y15 ^ x7, y10 = y15 ^ t0, y11 = y20 ^ y9, y7 = x7 ^ y11;
+    uint64_t y17 = y10 ^ y11, y19 = y10 ^ y8, y16 = t0 ^ y11, y21 = y13 ^ y16, y18 = x0 ^ y16;
+    uint64_t t2 = y12 & y15, t4 = (y3 & y6) ^ t2, t6 = (y4 & x7) ^ t2, t7 = y13 & y16, t9 = (y5 & y1) ^ t7;
+    uint64_t t11 = (y2 & y7) ^ t7, t12 = y9 & y11, t14 = (y14 & y17) ^ t12, t16 = (y8 & y10) ^ t12;
+    uint64_t t21 = (t4 ^ t14) ^ y20, t22 = (t6 ^ t16) ^ y19, t23 = (t9 ^ t14) ^ y21, t24 = (t11 ^ t16) ^ y18;
+    uint64_t t25 = t21 ^ t22, t26 = t21 & t23, t27 = t24 ^ t26, t29 = (t25 & t27) ^ t22, t30 = t23 ^ t24;
+    uint64_t t31 = t22 ^ t26, t33 = (t31 & t30) ^ t24, t34 = t23 ^ t33, t35 = t27 ^ t33, t36 = t24 & t35;
+    uint64_t t37 = t36 ^ t34, t38 = t27 ^ t36, t40 = t25 ^ (t29 & t38), t41 = t40 ^ t37, t42 = t29 ^ t33;
+    uint64_t t43 = t29 ^ t40, t44 = t33 ^ t37, t45 = t42 ^ t41, z0 = t44 & y15, z1 = t37 & y6, z2 = t33 & x7;
+    uint64_t z3 = t43 & y16, z4 = t40 & y1, z5 = t29 & y7, z6 = t42 & y11, z7 = t45 & y17, z8 = t41 & y10;
+    uint64_t z9 = t44 & y12, z10 = t37 & y3, z11 = t33 & y4, z12 = t43 & y13, z13 = t40 & y5, z14 = t29 & y2;
+    uint64_t z15 = t42 & y9, z16 = t45 & y14, z17 = t41 & y8, t46 = z15 ^ z16, t47 = z10 ^ z11;
+    uint64_t t48 = z5 ^ z13, t49 = z9 ^ z10, t50 = z2 ^ z12, t51 = z2 ^ z5, t52 = z7 ^ z8, t53 = z0 ^ z3;
+    uint64_t t54 = z6 ^ z7, t55 = z16 ^ z17, t56 = z12 ^ t48, t57 = t50 ^ t53, t58 = z4 ^ t46;
+    uint64_t t59 = z3 ^ t54, t60 = t46 ^ t57, t61 = z14 ^ t57, t62 = t52 ^ t58, t63 = t49 ^ t58;
+    uint64_t t64 = z4 ^ t59, t65 = t61 ^ t62, t66 = z1 ^ t63, s0 = t59 ^ t63, s6 = t56 ^ t62, s7 = t48 ^ t60;
+    uint64_t t67 = t64 ^ t65, s3 = t53 ^ t66, s4 = t51 ^ t66, s5 = t47 ^ t65, s1 = t64 ^ s3, s2 = t55 ^ t67;
+    q[0] = s7; q[1] = s6; q[2] = s5; q[3] = s4; q[4] = s3; q[5] = s2; q[6] = s1; q[7] = s0;
+}
+
+static void omg_aes_table_back(uint64_t *q) {
+    for (int turn = 0; turn < 2; turn++) {
+        uint64_t a[8];
+        memcpy(a, q, sizeof a);
+        for (int i = 0; i < 8; i++) q[i] = a[(i + 7) & 7] ^ a[(i + 5) & 7] ^ a[(i + 2) & 7];
+        if (turn == 0) omg_aes_table(q);
+    }
+}
+
+static void omg_aes_shift(uint64_t *q, int back) {
+    int one = back ? 4 : 12, three = 16 - one;
+    for (int i = 0; i < 8; i++) {
+        uint64_t x = q[i], v = x & 0xFFFFu, r = x >> 16 & 0xFFFFu;
+        v |= ((r << one | r >> three) & 0xFFFFu) << 16;
+        r = x >> 32 & 0xFFFFu;
+        v |= ((r << 8 | r >> 8) & 0xFFFFu) << 32;
+        r = x >> 48;
+        q[i] = v | (r << three | r >> one) << 48;
+    }
+}
+
+static void omg_aes_mix(uint64_t *q, int back) {
+    uint64_t next[8], both[8];
+    if (back) {                                  /* a small step before, and it is the same as forwards */
+        uint64_t d[8];
+        for (int i = 0; i < 8; i++) d[i] = q[i] ^ omg_ror64(q[i], 32);
+        q[0] ^= d[6]; q[1] ^= d[6] ^ d[7]; q[2] ^= d[0] ^ d[7]; q[3] ^= d[1] ^ d[6];
+        q[4] ^= d[2] ^ d[6] ^ d[7]; q[5] ^= d[3] ^ d[7]; q[6] ^= d[4]; q[7] ^= d[5];
+    }
+    for (int i = 0; i < 8; i++) { next[i] = omg_ror64(q[i], 16); both[i] = q[i] ^ next[i]; }
+    for (int i = 0; i < 8; i++) q[i] = both[(i + 7) & 7] ^ next[i] ^ omg_ror64(both[i], 32);
+    q[1] ^= both[7]; q[3] ^= both[7]; q[4] ^= both[7];
+}
+
+/* Eight words of four blocks <-> eight with a bit of each of their bytes. */
+static void omg_aes_places(uint64_t *q) {
+    static const uint64_t masks[3] = {0x5555555555555555u, 0x3333333333333333u, 0x0F0F0F0F0F0F0F0Fu};
+    for (int s = 0; s < 3; s++) {
+        int step = 1 << s;
+        for (int i = 0; i < 8; i++) {
+            if (i & step) continue;
+            uint64_t t = ((q[i] >> step) ^ q[i + step]) & masks[s];
+            q[i + step] ^= t;
+            q[i] ^= t << step;
+        }
+    }
+}
+
+static void omg_aes_in(uint64_t *q, const uint8_t *p) {
+    for (int i = 0; i < 4; i++) {
+        uint64_t x[4];
+        for (int k = 0; k < 4; k++) {
+            uint64_t w = omg_le32(p + 16 * i + 4 * k);
+            w = (w | w << 16) & 0x0000FFFF0000FFFFu;
+            x[k] = (w | w << 8) & 0x00FF00FF00FF00FFu;
+        }
+        q[i] = x[0] | x[2] << 8;
+        q[i + 4] = x[1] | x[3] << 8;
+    }
+    omg_aes_places(q);
+}
+
+static void omg_aes_out(uint8_t *p, uint64_t *q) {
+    omg_aes_places(q);
+    for (int i = 0; i < 4; i++) {
+        uint64_t x[4] = {q[i], q[i + 4], q[i] >> 8, q[i + 4] >> 8};
+        for (int k = 0; k < 4; k++) {
+            uint64_t w = x[k] & 0x00FF00FF00FF00FFu;
+            w = (w | w >> 8) & 0x0000FFFF0000FFFFu;
+            omg_put_le32(p + 16 * i + 4 * k, (uint32_t)(w | w >> 16));
+        }
+    }
+}
+
+/* Four blocks at once; `keys` has eight words for each round. */
+static void omg_aes_four(const uint64_t *keys, int rounds, uint8_t *p, int back) {
+    uint64_t q[8];
+    int way = back ? -8 : 8;
+    const uint64_t *k = keys + (back ? 8 * rounds : 0);
+    omg_aes_in(q, p);
+    for (int i = 0; i < 8; i++) q[i] ^= k[i];
+    for (int r = 1; r <= rounds; r++) {
+        k += way;
+        omg_aes_shift(q, back);
+        if (back) omg_aes_table_back(q); else omg_aes_table(q);
+        if (!back && r < rounds) omg_aes_mix(q, 0);
+        for (int i = 0; i < 8; i++) q[i] ^= k[i];
+        if (back && r < rounds) omg_aes_mix(q, 1);
+    }
+    omg_aes_out(p, q);
+}
+
+static void omg_wipe(void *p, size_t n) {
+    volatile uint8_t *b = (volatile uint8_t *)p;
+    while (n--) *b++ = 0;
+}
+
+static void omg_aes_blocks(const uint8_t *c, uint8_t *p, int64_t n, int back) {
+    uint64_t keys[120];
+    uint8_t work[64];
+    int rounds = c[OMG_CTX_ROUNDS];
+    memcpy(keys, c + OMG_CTX_KEYS, sizeof keys);
+    for (; n >= 4; n -= 4, p += 64) omg_aes_four(keys, rounds, p, back);
+    if (n > 0) {
+        memset(work, 0, sizeof work);
+        memcpy(work, p, (size_t)n * 16);
+        omg_aes_four(keys, rounds, work, back);
+        memcpy(p, work, (size_t)n * 16);
+        omg_wipe(work, sizeof work);
+    }
+    omg_wipe(keys, sizeof keys);
+}
+
+static uint32_t omg_aes_word(uint32_t w) {
+    uint64_t q[8];
+    uint8_t b[64] = {0};
+    omg_put_le32(b, w);
+    omg_aes_in(q, b);
+    omg_aes_table(q);
+    omg_aes_out(b, q);
+    return omg_le32(b) ^ 0x63636363u;
+}
+
+static void omg_aes_key(uint8_t *c, const uint8_t *key, int count) {
+    uint32_t w[60];
+    uint8_t b[64];
+    int words = count / 4, rounds = words + 6;
+    uint32_t more = 1;
+    for (int i = 0; i < words; i++) w[i] = omg_le32(key + 4 * i);
+    for (int i = words; i < 4 * (rounds + 1); i++) {
+        uint32_t v = w[i - 1];
+        if (i % words == 0) {
+            v = omg_aes_word(omg_ror32(v, 8)) ^ more;
+            more = more << 1 ^ (more >> 7) * 0x11Bu;
+        } else if (words == 8 && i % words == 4) {
+            v = omg_aes_word(v);
+        }
+        w[i] = w[i - words] ^ v;
+    }
+    memset(c, 0, OMG_AES_CTX);
+    c[OMG_CTX_ROUNDS] = (uint8_t)rounds;
+    for (int r = 0; r <= rounds; r++) {
+        uint64_t q[8];
+        for (int i = 0; i < 16; i++) omg_put_le32(b + 4 * i, w[4 * r + (i & 3)]);
+        omg_aes_in(q, b);
+        for (int i = 0; i < 8; i++) if (r > 0 && (0x63 >> i & 1)) q[i] = ~q[i];
+        memcpy(c + OMG_CTX_KEYS + 64 * r, q, sizeof q);
+    }
+    /* The key of GCM's hash is 16 zeros, enciphered. */
+    omg_aes_blocks(c, c + OMG_CTX_HASH, 1, 0);
+    omg_wipe(w, sizeof w);
+    omg_wipe(b, sizeof b);
+}
+
+static inline void omg_xor_bytes(uint8_t *to, const uint8_t *from, int64_t n) {
+    for (int64_t i = 0; i < n; i++) to[i] ^= from[i];
+}
+
+/* The enciphered count over the bytes. All 128 bits count. */
+static void omg_aes_count(uint8_t *c, uint8_t *p, int64_t count) {
+    uint8_t work[512];
+    uint64_t high = omg_be64(c + OMG_CTX_COUNT), low = omg_be64(c + OMG_CTX_COUNT + 8);
+    while (count > 0) {
+        int64_t some = count < 512 ? count : 512, n = (some + 15) / 16;
+        for (int64_t i = 0; i < n; i++) {
+            omg_put_be64(work + 16 * i, high);
+            omg_put_be64(work + 16 * i + 8, low);
+            if (++low == 0) high++;
+        }
+        omg_aes_blocks(c, work, n, 0);
+        omg_xor_bytes(p, work, some);
+        p += some;
+        count -= some;
+    }
+    omg_put_be64(c + OMG_CTX_COUNT, high);
+    omg_put_be64(c + OMG_CTX_COUNT + 8, low);
+    omg_wipe(work, sizeof work);
+}
+
+static void omg_aes_chain(uint8_t *c, uint8_t *p, int64_t n, int write) {
+    for (; n > 0; n--, p += 16) {
+        omg_xor_bytes(c + OMG_CTX_CHAIN, p, 16);
+        omg_aes_blocks(c, c + OMG_CTX_CHAIN, 1, 0);
+        if (write) memcpy(p, c + OMG_CTX_CHAIN, 16);
+    }
+}
+
+static void omg_aes_unchain(uint8_t *c, uint8_t *p, int64_t n) {
+    uint8_t kept[528];
+    memcpy(kept, c + OMG_CTX_CHAIN, 16);
+    while (n > 0) {
+        int64_t some = n < 32 ? n : 32;
+        memcpy(kept + 16, p, (size_t)some * 16);
+        omg_aes_blocks(c, p, some, 1);
+        omg_xor_bytes(p, kept, some * 16);
+        memcpy(kept, kept + some * 16, 16);
+        p += some * 16;
+        n -= some;
+    }
+    memcpy(c + OMG_CTX_CHAIN, kept, 16);
+}
+
+static void omg_aes_xts(uint8_t *c, uint8_t *p, int64_t n, int back) {
+    uint8_t tweaks[512], *t = c + OMG_CTX_COUNT;
+    while (n > 0) {
+        int64_t some = n < 32 ? n : 32;
+        for (int64_t i = 0; i < some; i++) {
+            memcpy(tweaks + 16 * i, t, 16);
+            uint8_t over = t[15] >> 7;
+            for (int k = 15; k > 0; k--) t[k] = (uint8_t)(t[k] << 1 | t[k - 1] >> 7);
+            t[0] = (uint8_t)(t[0] << 1 ^ over * 0x87);
+        }
+        omg_xor_bytes(p, tweaks, some * 16);
+        omg_aes_blocks(c, p, some, back);
+        omg_xor_bytes(p, tweaks, some * 16);
+        p += some * 16;
+        n -= some;
+    }
+    omg_wipe(tweaks, sizeof tweaks);
+}
+
+/* The lower half of a product without carries. In each part of the numbers only every fourth bit is
+ * used, so no carry gets to the next one that counts. The upper half is the lower one of both
+ * turned round. (As in BearSSL's ghash_ctmul64.) */
+static uint64_t omg_product_low(uint64_t a, uint64_t b) {
+    uint64_t out = 0, m[4], x[4], y[4];
+    for (int i = 0; i < 4; i++) {
+        m[i] = 0x1111111111111111u << i;
+        x[i] = a & m[i];
+        y[i] = b & m[i];
+    }
+    for (int i = 0; i < 4; i++) {
+        out |= (x[0] * y[i] ^ x[1] * y[(i + 3) & 3] ^ x[2] * y[(i + 2) & 3] ^ x[3] * y[(i + 1) & 3]) & m[i];
+    }
+    return out;
+}
+
+static uint64_t omg_bits_back(uint64_t v) {
+    uint8_t b[8];
+    v = (v & 0x5555555555555555u) << 1 | (v >> 1 & 0x5555555555555555u);
+    v = (v & 0x3333333333333333u) << 2 | (v >> 2 & 0x3333333333333333u);
+    v = (v & 0x0F0F0F0F0F0F0F0Fu) << 4 | (v >> 4 & 0x0F0F0F0F0F0F0F0Fu);
+    omg_put_be64(b, v);
+    return (uint64_t)omg_le32(b + 4) << 32 | omg_le32(b);
+}
+
+/* GCM's hash: the bytes go into the sum, with zeros behind them up to a whole block. */
+static void omg_ghash(uint8_t *c, const uint8_t *p, int64_t count) {
+    uint64_t y1 = omg_be64(c + OMG_CTX_CHAIN), y0 = omg_be64(c + OMG_CTX_CHAIN + 8);
+    uint64_t h1 = omg_be64(c + OMG_CTX_HASH), h0 = omg_be64(c + OMG_CTX_HASH + 8);
+    uint64_t h0r = omg_bits_back(h0), h1r = omg_bits_back(h1);
+    uint8_t last[16] = {0};
+    for (; count > 0; count -= 16, p += 16) {
+        if (count < 16) {
+            memcpy(last, p, (size_t)count);
+            p = last;
+        }
+        y1 ^= omg_be64(p);
+        y0 ^= omg_be64(p + 8);
+        uint64_t y0r = omg_bits_back(y0), y1r = omg_bits_back(y1);
+        uint64_t low = omg_product_low(y0, h0), high = omg_product_low(y1, h1);
+        uint64_t mid = omg_product_low(y0 ^ y1, h0 ^ h1) ^ low ^ high;
+        uint64_t low_r = omg_product_low(y0r, h0r), high_r = omg_product_low(y1r, h1r);
+        uint64_t mid_r = omg_product_low(y0r ^ y1r, h0r ^ h1r) ^ low_r ^ high_r;
+        uint64_t v0 = low, v1 = omg_bits_back(low_r) >> 1 ^ mid;
+        uint64_t v2 = high ^ omg_bits_back(mid_r) >> 1, v3 = omg_bits_back(high_r) >> 1;
+        v3 = v3 << 1 | v2 >> 63;
+        v2 = v2 << 1 | v1 >> 63;
+        v1 = v1 << 1 | v0 >> 63;
+        v0 <<= 1;
+        v2 ^= v0 ^ v0 >> 1 ^ v0 >> 2 ^ v0 >> 7;
+        v1 ^= v0 << 63 ^ v0 << 62 ^ v0 << 57;
+        v3 ^= v1 ^ v1 >> 1 ^ v1 >> 2 ^ v1 >> 7;
+        v2 ^= v1 << 63 ^ v1 << 62 ^ v1 << 57;
+        y0 = v2;
+        y1 = v3;
+        if (count < 16) break;
+    }
+    omg_put_be64(c + OMG_CTX_CHAIN, y1);
+    omg_put_be64(c + OMG_CTX_CHAIN + 8, y0);
+}
+
+static void omg_gcm_tag(uint8_t *c, int64_t count) {
+    uint8_t work[16];
+    uint64_t extra;
+    memcpy(&extra, c + OMG_CTX_EXTRA, 8);
+    omg_put_be64(work, extra << 3);
+    omg_put_be64(work + 8, (uint64_t)count << 3);
+    omg_ghash(c, work, 16);
+    omg_put_be32(c + OMG_CTX_COUNT + 12, 1);
+    memcpy(work, c + OMG_CTX_COUNT, 16);
+    omg_aes_blocks(c, work, 1, 0);
+    omg_xor_bytes(c + OMG_CTX_CHAIN, work, 16);
+}
+
+static Value omg_builtin_cipher(Value what, Value state, Value data, Value from, Value count) {
+    if (what.tag != OMG_INT || state.tag != OMG_BYTES || data.tag != OMG_BYTES || from.tag != OMG_INT || count.tag != OMG_INT) {
+        omg_panic("TypeError", "_omg_cipher() expects (int, byte list, byte list, int, int)");
+    }
+    int64_t n = data.v.y->len, f = from.v.i, size = count.v.i, op = what.v.i & 255;
+    uint8_t *c = state.v.y->data, *p;
+    int fits = state.v.y->len == OMG_AES_CTX && f >= 0 && size >= 0 && f <= n && size <= n - f;
+    if (fits) {
+        int rounds = c[OMG_CTX_ROUNDS];
+        if (op == 1) fits = size == 16 || size == 24 || size == 32;
+        else if (rounds != 10 && rounds != 12 && rounds != 14) fits = 0;
+        else if (op == 11 || op == 12) fits = n - f - size >= 16;
+        else if (op != 4 && op != 10) fits = (size & 15) == 0 && op >= 2 && op <= 9;
+    }
+    if (!fits) omg_panic("ValueError", "_omg_cipher(): this does not fit together");
+    p = data.v.y->data + f;
+    switch (op) {
+        case 1: omg_aes_key(c, p, (int)size); break;
+        case 2: case 3: omg_aes_blocks(c, p, size / 16, op == 3); break;
+        case 4: omg_aes_count(c, p, size); break;
+        case 5: case 7: omg_aes_chain(c, p, size / 16, op == 5); break;
+        case 6: omg_aes_unchain(c, p, size / 16); break;
+        case 8: case 9: omg_aes_xts(c, p, size / 16, op == 9); break;
+        case 10: {
+            uint64_t extra = (uint64_t)size;
+            memset(c + OMG_CTX_CHAIN, 0, 16);
+            memcpy(c + OMG_CTX_EXTRA, &extra, 8);
+            omg_ghash(c, p, size);
+            break;
+        }
+        case 11:
+            omg_put_be32(c + OMG_CTX_COUNT + 12, 2);
+            omg_aes_count(c, p, size);
+            omg_ghash(c, p, size);
+            omg_gcm_tag(c, size);
+            memcpy(p + size, c + OMG_CTX_CHAIN, 16);
+            break;
+        default: {
+            uint8_t differs = 0;
+            omg_ghash(c, p, size);
+            omg_gcm_tag(c, size);
+            for (int i = 0; i < 16; i++) differs |= p[size + i] ^ c[OMG_CTX_CHAIN + i];
+            if (differs) return omg_int(0);
+            omg_put_be32(c + OMG_CTX_COUNT + 12, 2);
+            omg_aes_count(c, p, size);
+        }
+    }
+    return omg_int(1);
 }
 
 /* Where the `m` bytes at `sub` stand first in the `n` bytes at `data`, from `pos` on, or -1.
@@ -15791,6 +16181,7 @@ static Value omg_call_builtin(Value name, Value args) {
     if (argc == 5) {
         if (strcmp(n, "bytes_copy") == 0) return omg_builtin_bytes_copy(a[0], a[1], a[2], a[3], a[4]);
         if (strcmp(n, "_omg_digest") == 0) return omg_builtin_digest(a[0], a[1], a[2], a[3], a[4]);
+        if (strcmp(n, "_omg_cipher") == 0) return omg_builtin_cipher(a[0], a[1], a[2], a[3], a[4]);
     }
     omg_panicf("TypeError", "there is no builtin %s that takes %d argument(s)", n, argc);
     return omg_none(); /* unreachable */
