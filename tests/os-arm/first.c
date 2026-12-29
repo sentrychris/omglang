@@ -114,7 +114,26 @@ static void signals(void) {
     waitpid(p, &status, 0);
 }
 
+/* The line of /proc/self/maps with this address: how many bytes from there on, and what
+ * may be done with them. */
+static long mapped(const void *at, char how[5]) {
+    char line[500];
+    unsigned long from, to;
+    long left = 0;
+    FILE *f = fopen("/proc/self/maps", "r");
+    while (f && fgets(line, sizeof line, f))
+        if (sscanf(line, "%lx-%lx %4s", &from, &to, how) == 3 && from <= (unsigned long)at && (unsigned long)at < to) {
+            left = to - (unsigned long)at;
+            break;
+        }
+    if (f) fclose(f);
+    return left;
+}
+
 static void memory(void) {
+    static char zeros[100000];                  /* behind what the file has of the program */
+    char how[5] = "";
+    is("the zeros of a program are in its maps", mapped(zeros + 50000, how) >= 50000 && strcmp(how, "rw-p") == 0);
     char *p = malloc(3000000);
     memset(p, 7, 3000000);
     is("memory", p[2999999] == 7);
