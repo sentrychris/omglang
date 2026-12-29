@@ -1,0 +1,248 @@
+;;;omg
+
+# tools/lsp/answers.omg
+#
+# What the other modules find, in the words of the protocol: positions instead
+# of bytes, addresses instead of paths, numbers instead of names. `client` is what the
+# editor has said that it can do.
+
+import "std/path" as path
+import "std/str" as str
+import "features.omg" as features
+import "navigation.omg" as navigation
+import "place.omg" as place
+import "problems.omg" as problems
+import "render.omg" as render
+import "rpc.omg" as rpc
+
+alloc SEVERITY := freeze({error: 1, warning: 2, info: 3, hint: 4})
+alloc UNNECESSARY := 1          # a tag: the editor shows it in grey
+
+class Client {
+    alloc name := ""
+    alloc versions := false     # does it want to know which version of a text problems are about?
+    alloc related := true       # can it show places that go with a problem?
+    alloc tags := true
+    alloc markdown := true
+    alloc outline := true       # does it know symbols that are in symbols?
+    alloc configuration := false    # can it be asked for its settings?
+    alloc register_settings := false
+    alloc register_files := false
+    alloc folders := false
+    alloc suggests := false     # does it know the command that opens the list of completions again?
+
+    # From the parameters of `initialize`.
+    proc read(params: Dict) {
+        alloc can := at(params, ["capabilities"])
+        self.name := at(params, ["clientInfo", "name"]) ?? ""
+        alloc diagnostics := at(can, ["textDocument", "publishDiagnostics"])
+        if type_of(diagnostics) == 6 {
+            self.versions := at(diagnostics, ["versionSupport"]) == true
+            self.related := at(diagnostics, ["relatedInformation"]) == true
+            self.tags := at(diagnostics, ["tagSupport"]) != none and at(diagnostics, ["tagSupport"]) != false
+        }
+        alloc formats := at(can, ["textDocument", "hover", "contentFormat"])
+        if type_of(formats) == 5 and length(formats) > 0 { self.markdown := "markdown" in formats }
+        alloc symbols := at(can, ["textDocument", "documentSymbol"])
+        if type_of(symbols) == 6 { self.outline := at(symbols, ["hierarchicalDocumentSymbolSupport"]) == true }
+        self.configuration := at(can, ["workspace", "configuration"]) == true
+        self.register_settings := at(can, ["workspace", "didChangeConfiguration", "dynamicRegistration"]) == true
+        self.register_files := at(can, ["workspace", "didChangeWatchedFiles", "dynamicRegistration"]) == true
+        self.folders := at(can, ["workspace", "workspaceFolders"]) == true
+        self.suggests := str.contains(self.name, "Visual Studio Code") or self.name in ["VSCodium", "Code - OSS", "Cursor", "Windsurf"]
+    }
+}
+
+# What is at the end of some keys, or none if it is not there.
+proc at(value, keys: [String]) {
+    for key in keys {
+        if type_of(value) != 6 or not has_key(value, key) { return none }
+        value := value[key]
+    }
+    return value
+}
+
+proc markup(client, text: String): Dict { return client.markdown ? {kind: "markdown", value: text} : {kind: "plaintext", value: plain(text)} }
+# The same for an editor that shows text as it is.
+proc plain(text: String): String {
+    return list_join([line for line in str.split(text, "\n") if line[:3] != "```"], "\n")
+}
+
+proc location(files, name: String, from: Int, to: Int): Dict? {
+    alloc file := files.get(name)
+    return file == none ? none : {uri: files.uri_of(name), range: place.range(file, from, to)}
+}
+
+# --- problems ---
+
+proc diagnostic(files, client, file, p: Dict): Dict {
+    alloc to := p.to > p.from ? p.to : p.from + 1
+    alloc size := length(file.doc.b)
+    alloc out := {range: place.range(file, p.from, to < size ? to : size), severity: SEVERITY[p.severity], source: "omg", code: p.code, message: p.message}
+    if client.tags and (p.code == "unused" or p.code == "unreachable") { out.tags := [UNNECESSARY] }
+    if client.related and has_key(p, "related") {
+        alloc places := []
+        for [name, from, end, text] in p.related {
+            alloc where := location(files, name, from, end)
+            if where != none { append(places, {location: where, message: text}) }
+        }
+        if length(places) > 0 { out.relatedInformation := places }
+    }
+    return out
+}
+
+# The repairs for problems in the lines of `range`.
+proc actions(files, client, file, found: [Dict], range: Dict): [Dict] {
+    alloc out := []
+    for p in found {
+        if not has_key(p, "fix") or p.fix == none { continue }
+        alloc d := diagnostic(files, client, file, p)
+        if d.range.end.line < range.start.line or d.range.start.line > range.end.line { continue }
+        alloc edit := {range: place.range(file, p.fix.from, p.fix.to), newText: p.fix.text}
+        alloc changes := {}
+        changes[files.uri_of(file.path)] := [edit]
+        append(out, {title: p.fix.title, kind: "quickfix", diagnostics: [d], isPreferred: true, edit: {changes: changes}})
+    }
+    return out
+}
+
+# --- one place ---
+
+proc hover(client, file, found: List?): Dict? {
+    if found == none { return none }
+    return {contents: markup(client, found[0]), range: place.range(file, found[1], found[2])}
+}
+
+# `number` says which list an item is in, for who asks for its text later.
+proc items(client, file, found: [Dict], number: Int): [Dict] {
+    alloc out := []
+    for i, one in found {
+        alloc item := {label: one.label, kind: one.kind, sortText: one.sort}
+        if one.detail != none { item.detail := one.detail }
+        if one.about != none { item.data := [number, i] }
+        if has_key(one, "edit") {
+            item.textEdit := {range: place.range(file, one.edit[0], one.edit[1]), newText: one.edit[2]}
+            # Behind a folder the next name can be chosen at once.
+            if client.suggests and one.label[-1:] == "/" { item.command := {title: "Suggest", command: "editor.action.triggerSuggest"} }
+        }
+        append(out, item)
+    }
+    return out
+}
+
+proc signatures(client, found: List?): Dict? {
+    if found == none { return none }
+    alloc out := []
+    for one in found[0] {
+        alloc item := {label: one.label, parameters: []}
+        if one.doc != none and one.doc != "" { item.documentation := markup(client, one.doc) }
+        for [from, to, doc] in one.params {
+            alloc p := {label: [from, to]}
+            if doc != none { p.documentation := markup(client, doc) }
+            append(item.parameters, p)
+        }
+        append(out, item)
+    }
+    return {signatures: out, activeSignature: found[1], activeParameter: found[2]}
+}
+
+# --- places ---
+
+proc highlights(file, found: [List]): [Dict] {
+    return [{range: place.range(file, from, to), kind: write ? 3 : 2} for [from, to, write] in found]
+}
+
+proc changes(files, found: Dict, name: String): Dict {
+    alloc out := {}
+    for where in found {
+        alloc file := files.get(where)
+        if file != none { out[files.uri_of(where)] := [{range: place.range(file, from, to), newText: name} for [from, to] in found[where]] }
+    }
+    return {changes: out}
+}
+
+proc outline(client, file, uri: String, found: [Dict]): [Dict] {
+    if not client.outline {
+        alloc flat := []
+        flatten(file, uri, found, none, flat)
+        return flat
+    }
+    alloc out := []
+    for one in found {
+        if one.name == "" { continue }
+        alloc item := {name: one.name, kind: one.kind, range: place.range(file, one.from, one.to), selectionRange: place.range(file, one.name_from, one.name_to)}
+        if one.detail != none { item.detail := one.detail }
+        if length(one.children) > 0 { item.children := outline(client, file, uri, one.children) }
+        append(out, item)
+    }
+    return out
+}
+proc flatten(file, uri: String, found: [Dict], inside: String?, out: [Dict]) {
+    for one in found {
+        if one.name == "" { continue }
+        alloc item := {name: one.name, kind: one.kind, location: {uri: uri, range: place.range(file, one.from, one.to)}}
+        if inside != none { item.containerName := inside }
+        append(out, item)
+        flatten(file, uri, one.children, one.name, out)
+    }
+}
+
+proc symbols(files, found: [List]): [Dict] {
+    alloc out := []
+    for [name, kind, where, line, from, to] in found {
+        append(out, {
+            name: name, kind: kind, containerName: path.basename(where),
+            location: {uri: files.uri_of(where), range: {start: {line: line, character: from}, end: {line: line, character: to}}}
+        })
+    }
+    return out
+}
+
+proc folding(found: [List]): [Dict] {
+    alloc out := []
+    for [from, to, kind] in found {
+        alloc one := {startLine: from, endLine: to}
+        if kind != "" { one.kind := kind }
+        append(out, one)
+    }
+    return out
+}
+
+proc links(files, file, found: [List]): [Dict] {
+    return [{range: place.range(file, from, to), target: files.uri_of(where), tooltip: "Open " + path.basename(where)} for [_, from, to, where] in found]
+}
+
+# The lines that a formatter would change (format.omg), as edits that touch
+# only the blanks. `first` and `last` are lines.
+proc format_edits(file, lines: [List], first: Int, last: Int): [Dict] {
+    alloc b: Bytes := file.doc.b
+    alloc out := []
+    # Empty lines at the end of the text go, down to one line end.
+    alloc end := length(lines)
+    loop end > 0 and lines[end - 1][2] == "" { end -= 1 }
+    for n in first..=(last < end - 1 ? last : end - 1) {
+        alloc [from, to, text] := lines[n]
+        alloc new := string_bytes(text)
+        # Is it what is there already?
+        alloc same := length(new) == to - from
+        if same { for i in 0..length(new) { if b[from + i] != new[i] { same := false } } }
+        if same { continue }
+        # What is left of the code and what is right of it, each on its own.
+        alloc code := from
+        loop code < to and (b[code] == 32 or b[code] == 9) { code += 1 }
+        alloc lead := 0
+        loop lead < length(new) and (new[lead] == 32 or new[lead] == 9) { lead += 1 }
+        if lead != code - from or bytes_to_string(b[from:code]) != bytes_to_string(new[:lead]) { append(out, edit(file, from, code, bytes_to_string(new[:lead]))) }
+        alloc behind := code + length(new) - lead
+        if behind < to { append(out, edit(file, behind, to, "")) }
+    }
+    if last >= length(lines) - 1 {
+        # `omg --fmt` ends a text with one line end.
+        alloc at := end > 0 ? lines[end - 1][1] : 0
+        alloc rest := file.doc.text_of(at, length(b))
+        alloc wanted := end == 0 ? "" : (rest[:1] == "\r" ? "\r\n" : "\n")
+        if rest != wanted { append(out, edit(file, at, length(b), wanted)) }
+    }
+    return out
+}
+proc edit(file, from: Int, to: Int, text: String): Dict { return {range: place.range(file, from, to), newText: text} }
