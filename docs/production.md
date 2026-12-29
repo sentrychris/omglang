@@ -47,7 +47,7 @@ What stands between today and 1.0, the most important first. The number is the i
 | | What has to be true | How it is seen | Today |
 | - | ------------------- | -------------- | ----- |
 | **1.0** | Whatever text it gets, it ends soon with a program or with an error that has a place. It never crashes | `syntax`, damaged programs in `fuzz` | yes |
-| **1.0** | What it makes is right | Random programs give the same as an interpreter that shares no code with it. Before a release, 100,000 of them since the last change of `src/`, on each way | partly: some hundred in every run, thousands by hand, nobody counts them for a release |
+| **1.0** | What it makes is right | Random programs give the same as an interpreter that shares no code with it. Before a release, 100,000 of them since the last change of `src/`, on each way | partly: some hundred in every run; `tests/fuzz/long.sh` counts them for a release, and none has had 100,000 yet |
 | **1.0** | A mistake that can be known before the program runs is told before it runs, with line, column, and what was probably meant | `syntax`, `places`; [ADR 95](adr/0095-a-name-that-nothing-declares.md), [ADR 107](adr/0107-a-wrong-number-of-values.md) | yes for names and the number of arguments. Kinds of values are told by `omg --check` |
 | **1.0** | A mistake that shows while it runs names the file, line and column of every call on the way | `places` on all four ways; [ADR 90](adr/0090-a-place-is-a-line-and-a-column.md) | yes |
 | **1.0** | A large program compiles, or is told which limit it has reached | `spec`: 20,000 variables in one proc, 5,000 blocks in each other, and what is too much is told with its line; the browser | yes |
