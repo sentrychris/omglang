@@ -17,7 +17,7 @@
 #   ask(id, how, number)      a person has to say something: smp.omg has the ways. "pin" is the old one,
 #                             a number to be typed on the device
 #   paired(id, why, how)      getting to know it has ended, with why == "" when it went well
-#   keep(device)              to be remembered: what h.begin() gets
+#   keep(device)              to be remembered: what h.begin() gets. Also when something about it has changed
 #   changed(id, state)        {state, battery, why} of one that we know: "away", "joins", "here"
 #   acted(id, what)           somebody has pressed a key or moved a mouse: hid.omg
 #   note(text)                for the log
@@ -33,7 +33,8 @@
 #   - Nobody whom we do not know gets a connection, and nobody a channel before the connection is
 #     encrypted with the key that we have for this device.
 #   - When a device has lost its key, or somebody else has taken its address, we do not make a new one.
-#     The person is told, and can do that.
+#     The person is told, and can do that. The real one may be there again at any time, so we go on
+#     trying, with pauses.
 
 import "std/bytes" as bytes
 import "std/dict" as dict
@@ -52,12 +53,19 @@ alloc LOOK_CLASSIC := 4                 # times 1.28 s, one after the other as l
 alloc LOOK_LE := 4000                   # ms
 alloc KEPT := 100                       # devices in the list of those that are near
 alloc FORGET := 30000                   # ms after which one is not near any more
-alloc CONNECTS := 12000                 # ms until a connection has to be there
+alloc CONNECTS := 12000                 # ms until a connection has to be there,
+alloc CANCELS := 2000                   # and that the adapter has to say that it does not try any more
 alloc SETTLES := 20000                  # and until it is encrypted
 alloc THEY_FIRST := 1000                # whoever calls shows by themselves who they are, and has this long to begin with it
 alloc CLASH := 300                      # both wanted the same at once: the pause until the next try
 alloc PAIRS := 90000                    # and until a person has done everything
 alloc AGAIN := 5000                     # ms until we try to reach a classic device again
+alloc TRIES := 3                        # to connect to one that a person wants, when it does not work by chance
+alloc PAUSE := 250                      # ms until one that has said that it is there is called again after a try
+                                        # that came to nothing. Twice as long after each,
+alloc PAUSE_MOST := 8000                # up to this,
+alloc PAUSE_LOST := 60000               # or this, when it did not know our key
+alloc SCANS := 2000                     # and until the adapter is asked to listen again when it did not want to
 alloc SHORTEST := 7                     # bytes in a key of classic Bluetooth, as the specification has it
 
 alloc ANYBODY := to_bytes([0x33, 0x8B, 0x9E])           # "whoever is there"
@@ -87,8 +95,13 @@ class Host {
         self.rests := false             # the computer sleeps
         self.looks := false             # somebody looks for devices
         self.phase := ""                # what the radio does for that: "classic", "le" or ""
-        self.scans := none              # none, "all" for everything that is near, "known" for those we know
-        self.dialing := none            # the link that LE is connecting. There can be only one
+        self.scans := none              # none, "all" for everything that is near, "known" for those we know,
+        self.scans_again := none        # and what tries it again
+        self.dialing := none            # the link that LE is connecting. There can be only one,
+        self.paging := none             # and one for classic Bluetooth: many adapters refuse a second
+        self.turns := []                # links that wait for that
+        self.tries := 0                 # what is left of TRIES
+        self.counts_keys := false       # it can say how long the key of a connection is
         self.wanted := none             # the id that a person wants to get to know
         self.names := []                # classic devices whose name we have to ask for
         self.asking := none
@@ -107,6 +120,11 @@ class Host {
             if s == 0 and length(b) >= 8 { st.features := b[:8] }
             self.classic := (st.features[4] & 0x20) == 0
             self.le := (st.features[4] & 0x40) != 0
+            return none
+        })
+        # Bit 4 of byte 20 is about READ_KEY_SIZE.
+        h.ask(hci.READ_COMMANDS, _none(), proc(s, b) {
+            self.counts_keys := s == 0 and length(b) > 20 and (b[20] & 0x10) != 0
             return none
         })
         h.ask(hci.READ_ADDRESS, _none(), proc(s, b) {
@@ -159,6 +177,7 @@ class Host {
         self.works := false
         for l in self.links { l.lost("the adapter is gone") }
         self.links := []
+        self.turns := []
         return self.hci.end()
     }
     # From hci.omg.
@@ -171,7 +190,7 @@ class Host {
 
     proc _remember(d) {
         self.known[d.id] := d
-        if not has_key(self.states, d.id) { self.states[d.id] := {state: "away", battery: -1, why: "", rests: false} }
+        if not has_key(self.states, d.id) { self.states[d.id] := {state: "away", battery: -1, why: "", rests: dict.get(d, "rests", false) == true, failed: 0, until: 0, told: ""} }
         return none
     }
     proc _state(id, state, why) {
@@ -179,8 +198,24 @@ class Host {
         alloc s := self.states[id]
         s.state := state
         s.why := why
+        if state == "here" { s.failed := 0 }
+        alloc all := f"{state} {s.battery} {why}"
+        if all == s.told { return none }
+        s.told := all
         return self.on.changed(id, {state: s.state, battery: s.battery, why: s.why})
     }
+    # It was here, or seemed to be, and nothing came of it.
+    proc _failed_with(id, why) {
+        if not has_key(self.states, id) { return none }
+        alloc s := self.states[id]
+        s.failed := s.failed < 20 ? s.failed + 1 : 20
+        alloc most := why == LOST_KEY ? PAUSE_LOST : PAUSE_MOST
+        alloc ms := (why == LOST_KEY ? 20 * PAUSE : PAUSE) << s.failed - 1
+        s.until := clock.now() + (ms > most ? most : ms)
+        return none
+    }
+    # Whether it is to be called when it says that it is there.
+    proc _is_missing(id) { return not self.states[id].rests and self._link(id) == none and clock.now() >= self.states[id].until }
     proc forget(id) {
         if not has_key(self.known, id) { return none }
         dict_delete(self.known, id)
@@ -194,6 +229,8 @@ class Host {
     proc connect(id) {
         if not has_key(self.known, id) or not self.works { return none }
         self.states[id].rests := false
+        self.states[id].until := 0
+        self.states[id].failed := 0
         if self._link(id) != none { return none }
         if self.known[id].kind == "classic" { self._reach(id) }
         return self._turn_radio()
@@ -256,7 +293,15 @@ class Host {
         # to say is for looking only, because each question costs the device something.
         alloc how := want == "all" ? [1, 0x60, 0x50] : [0, 0x60, 0x30]
         self.hci.ask(hci.LE_SCAN_HOW, to_bytes([how[0]]) + bytes.u16_le(how[1]) + bytes.u16_le(how[2]) + to_bytes([0, 0]))
-        return self.hci.ask(hci.LE_SCAN, to_bytes([1, 0]))
+        return self.hci.ask(hci.LE_SCAN, to_bytes([1, 0]), proc(s, b) {
+            if s == 0 or self.scans != want { return none }
+            # Nobody knows what it does now: "" is neither listening nor not.
+            self.hci.refused(hci.LE_SCAN, s)
+            self.scans := ""
+            if self.scans_again != none { self.jobs.off(self.scans_again) }
+            self.scans_again := self.jobs.at(SCANS, proc() { return self._turn_radio() })
+            return none
+        })
     }
     proc _missing() {
         for id, d in self.known { if d.kind != "classic" and not self.states[id].rests and self._link(id) == none { return true } }
@@ -327,7 +372,7 @@ class Host {
     # `about` is what it has said about itself: read_about().
     proc _is_near(id, kind, strength, about, more) {
         if not has_key(self.near, id) {
-            if length(dict_keys(self.near)) >= KEPT { return none }
+            if length(dict_keys(self.near)) >= KEPT and not self._make_room(strength, _is_told(about)) { return none }
             self.near[id] := {id: id, kind: kind, name: "", what: "other", strength: strength, at: 0, page: 1, clock: 0}
         }
         alloc d := self.near[id]
@@ -337,6 +382,18 @@ class Host {
         if about.what != "other" { d.what := about.what }
         for k, v in more { d[k] := v }
         return d
+    }
+
+    # In a full list the weakest that says nothing about itself goes first, and one that does only for a stronger one that does too.
+    proc _make_room(strength, told) {
+        alloc out := none
+        for id, d in self.near {
+            if id == self.wanted or _is_told(d) and not told { continue }
+            if out == none or (_is_told(d) ? 1000 : 0) + d.strength < (_is_told(out) ? 1000 : 0) + out.strength { out := d }
+        }
+        if out == none or _is_told(out) == told and out.strength >= strength { return false }
+        dict_delete(self.near, out.id)
+        return true
     }
 
     # --- getting to know one ---
@@ -349,6 +406,10 @@ class Host {
         alloc old := self._link(id)
         if old != none { old.close("") }
         self.wanted := id
+        self.tries := TRIES
+        # Another one that is being called can wait.
+        alloc busy := d.kind == "classic" ? self.paging : self.dialing
+        if busy != none and busy.id != id { busy.close("") }
         if self.phase == "classic" {
             self.hci.ask(hci.INQUIRY_CANCEL, _none())
             if self.asking != none { self.hci.ask(hci.ASK_NAME_CANCEL, hci.address_bytes(self.asking.id)) }
@@ -362,7 +423,7 @@ class Host {
         if self.wanted != id { return none }
         self.wanted := none
         self.jobs.off(self.watch)
-        alloc l := self._link(id)
+        alloc l := self._new_one()
         if l != none {
             l.pairs := false
             if why != "" { l.close("") }
@@ -374,8 +435,13 @@ class Host {
     proc stop_pairing() { return self.wanted == none ? none : self._paired(self.wanted, "it was called off", "off") }
     # What the person says: true or false, or a number.
     proc answer(what) {
-        alloc l := self.wanted == none ? none : self._link(self.wanted)
+        alloc l := self._new_one()
         return l == none ? none : l.answer(what)
+    }
+    # The connection to the one that a person wants. An older one to the same device may not have ended yet.
+    proc _new_one() {
+        for l in self.links { if l.pairs { return l } }
+        return none
     }
 
     # --- connecting ---
@@ -384,38 +450,94 @@ class Host {
         alloc l := Link(self, d.id, d.kind, pairs)
         l.address := hci.address_bytes(dict.get(d, "called", d.id))
         append(self.links, l)
-        if not pairs { self._state(d.id, "joins", "") }
-        if d.kind == "classic" {
-            l.watch := self.jobs.at(CONNECTS, proc() {
-                # When it has called itself and nothing came of that, there is nothing to cancel.
-                return l.incoming ? self._not_connected(l, hci.NO_ANSWER) : self.hci.ask(hci.CONNECT_CANCEL, l.address)
-            })
+        l.about := d
+        # One that has just failed is tried again without a word.
+        if not pairs and self.states[d.id].failed == 0 { self._state(d.id, "joins", "") }
+        self.turns := pairs ? [l] + self.turns : self.turns + [l]
+        return self._next_turn()
+    }
+    # Whoever waits gets their turn.
+    proc _next_turn() {
+        for l in self.turns {
+            if (l.kind == "classic" ? self.paging : self.dialing) != none or length([x for x in self.links if x.id == l.id]) > 1 { continue }
+            self.turns := [x for x in self.turns if x != l]
+            # It may have called us meanwhile, or nobody wants it any more.
+            if l.over or l.incoming or l.handle >= 0 { continue }
+            self._dial(l)
+        }
+        return none
+    }
+    proc _dial(l) {
+        alloc d := l.about
+        l.watch := self.jobs.at(CONNECTS, proc() {
+            # When it has called itself and nothing came of that, there is nothing to cancel.
+            return l.incoming ? self._not_connected(l, hci.NO_ANSWER) : self._call_off(l)
+        })
+        if l.kind == "classic" {
+            self.paging := l
             # Whichever kinds of packets there are, how it listens, and that it may decide about time.
             return self.hci.ask(hci.CONNECT, l.address + bytes.u16_le(0xCC18) + to_bytes([dict.get(d, "page", 1), 0]) + bytes.u16_le(dict.get(d, "clock", 0) == 0 ? 0 : d.clock | 0x8000) + to_bytes([1]), proc(s, b) {
-                return s == 0 ? none : self._not_connected(l, s)
+                return s == 0 ? none : self._call_failed(l, s)
             })
         }
-        if self.dialing != none { return self._not_connected(l, 0x0C) }
         self.dialing := l
         self._turn_radio()
-        l.watch := self.jobs.at(CONNECTS, proc() { return self.hci.ask(hci.LE_CONNECT_CANCEL, _none()) })
         # Listening all the time; then a message each 15 to 30 ms, at every chance, and gone after 5 s of silence.
         alloc numbers := bytes.u16_le(0x60) + bytes.u16_le(0x60) + to_bytes([0, l.kind == "random" ? 1 : 0]) + l.address + to_bytes([0]) + bytes.u16_le(12) + bytes.u16_le(24) + bytes.u16_le(0) + bytes.u16_le(500) + bytes_repeat(0, 4)
         return self.hci.ask(hci.LE_CONNECT, numbers, proc(s, b) { return s == 0 ? none : self._not_connected(l, s) })
     }
-    proc _not_connected(l, status) {
+    # The adapter says that there is no connection when it has given up, and mostly at once.
+    proc _call_off(l) {
+        if self.dialing != l and self.paging != l { return self._not_connected(l, hci.NO_ANSWER) }
         if l.watch != none { self.jobs.off(l.watch) }
+        l.watch := self.jobs.at(CANCELS, proc() { return self._not_connected(l, hci.NO_ANSWER) })
+        return l.kind == "classic" ? self.hci.ask(hci.CONNECT_CANCEL, l.address) : self.hci.ask(hci.LE_CONNECT_CANCEL, _none())
+    }
+    proc _has_answered(l) {
+        if l.watch != none { self.jobs.off(l.watch) }
+        l.watch := none
         if self.dialing == l { self.dialing := none }
+        if self.paging == l { self.paging := none }
+        return none
+    }
+    # Our own call has come to nothing. It may be calling us at the same time.
+    proc _call_failed(l, status) {
+        if l.over or l.handle >= 0 { return none }
+        if not l.incoming { return self._not_connected(l, status) }
+        if self.paging == l { self.paging := none }
+        return self._next_turn()
+    }
+    proc _not_connected(l, status) {
+        if l.over or l.handle >= 0 { return none }
+        self._has_answered(l)
+        # It is still at one that we know nothing of any more.
+        if status == hci.BUSY and l.kind != "classic" and self.dialing == none { self.hci.ask(hci.LE_CONNECT_CANCEL, _none(), proc(s, b) { return none }) }
+        l.over := true
         self.links := [x for x in self.links if x != l]
-        if l.pairs { return self._paired(l.id, "it does not answer", "away") }
-        self._state(l.id, "away", "")
-        return self._turn_radio()
+        if self._once_more(l, status) { return none }
+        if l.pairs { self._paired(l.id, "it does not answer", "away") } else {
+            if l.why == none { self._failed_with(l.id, "") }
+            self._state(l.id, "away", "")
+        }
+        self._turn_radio()
+        return self._next_turn()
+    }
+    # Whether a person wants it, and it did not work for a reason that is gone the next time.
+    proc _once_more(l, status) {
+        if not l.pairs or l.why != none or self.tries <= 1 or not (status in [hci.NOT_THERE, hci.BUSY]) { return false }
+        self.tries -= 1
+        self.jobs.at(CLASH, proc() { return self.wanted == l.id and self.works and self._link(l.id) == none ? self._call(l.about, true) : none })
+        return true
     }
     proc _connected(l, handle) {
-        if l.watch != none { self.jobs.off(l.watch) }
-        if self.dialing == l { self.dialing := none }
-        l.begin(handle)
-        return self._turn_radio()
+        self._has_answered(l)
+        # It was called off, but too late.
+        if l.why != none {
+            l.handle := handle
+            self.hci.ask(hci.DISCONNECT, bytes.u16_le(handle) + to_bytes([hci.BY_THEM]))
+        } else { l.begin(handle) }
+        self._turn_radio()
+        return self._next_turn()
     }
     proc _gone(handle, reason) {
         for l in self.links {
@@ -423,13 +545,23 @@ class Host {
             self.links := [x for x in self.links if x.handle != handle]
             self.hci.close(handle)
             alloc why := l.why != none ? l.why : (reason == hci.WRONG_KEY or reason == hci.KEY_MISSING ? LOST_KEY : "")
+            if self._once_more(l, reason) {
+                l.pairs := false
+                l.lost("")
+                self._turn_radio()
+                return self._next_turn()
+            }
             l.lost(why == "" ? "the connection has ended" : why)
-            if l.pairs { return self._paired(l.id, why == "" ? "it has ended the connection" : why, "refused") }
-            # Trying again would not help. Only a person can. But when it was the other side that called,
-            # it may have been anybody with this address, and the real one still has its key.
-            if why == LOST_KEY and not l.incoming and has_key(self.states, l.id) { self.states[l.id].rests := true }
+            if l.pairs {
+                self._paired(l.id, why == "" ? "it has ended the connection" : why, "refused")
+                return self._next_turn()
+            }
+            # It may have been anybody with this address, and the real one still has its key. So it is heard and called again,
+            # only not all the time.
+            if l.why != "" and not (l.settled and why == "") { self._failed_with(l.id, why) }
             self._state(l.id, "away", why)
             self._turn_radio()
+            self._next_turn()
             # It was too far away, or its battery is empty. One with LE is heard when it is there again.
             if l.kind == "classic" and reason in [hci.TOO_LONG_SILENT, 0x22] { self.jobs.at(AGAIN, proc() { return has_key(self.known, l.id) and self.works ? self._reach(l.id) : none }) }
             return none
@@ -497,8 +629,10 @@ class Host {
                     if l == none {
                         l := Link(self, id, "classic", false)
                         append(self.links, l)
-                        l.watch := self.jobs.at(CONNECTS, proc() { return self._not_connected(l, hci.NO_ANSWER) })
                     }
+                    if l.watch == none { l.watch := self.jobs.at(CONNECTS, proc() { return self._not_connected(l, hci.NO_ANSWER) }) }
+                    # There is one, or it is just being closed.
+                    if l.handle >= 0 or l.why != none { return h.ask(hci.REJECT, hci.part(b, 0, 6) + to_bytes([0x0F])) }
                     l.incoming := true
                     self._state(id, "joins", "")
                     return h.ask(hci.ACCEPT, hci.part(b, 0, 6) + to_bytes([COMPUTER]))
@@ -508,9 +642,9 @@ class Host {
             case hci.E_CONNECTED {
                 alloc l := self._by_address(b, 3)
                 if l == none { return b[0] == 0 ? h.ask(hci.DISCONNECT, hci.part(b, 1, 3) + to_bytes([hci.BY_THEM])) : none }
-                if b[0] == 0 { return self._connected(l, bytes.read_u16_le(b, 1)) }
+                if b[0] == 0 { return l.handle >= 0 ? none : self._connected(l, bytes.read_u16_le(b, 1)) }
                 # It has called while we did. This is the end of our own call only.
-                return l.incoming or l.handle >= 0 ? none : self._not_connected(l, b[0])
+                return self._call_failed(l, b[0])
             }
 
             # What the adapter asks while two classic devices get to know each other. By then the
@@ -546,7 +680,6 @@ class Host {
             case hci.E_PASSKEY {
                 alloc l := self._by_address(b, 0)
                 if l == none or not l.pairs or bytes.read_u32_le(b, 6) >= smp.DIGITS { return none }
-                l.sure := true
                 return self.on.ask(l.id, "show", bytes.read_u32_le(b, 6))
             }
             case hci.E_PIN {
@@ -556,7 +689,11 @@ class Host {
             case hci.E_NEW_KEY {
                 alloc l := self._by_address(b, 0)
                 # 3 is for looking into connections when somebody builds a device: everybody knows it.
-                if l != none and l.pairs and b[22] != 3 { l.key := hci.part(b, 6, 22) }
+                if l != none and l.pairs and b[22] != 3 {
+                    l.key := hci.part(b, 6, 22)
+                    # Somebody has compared or typed a number. With the old way whoever listens finds it out.
+                    l.sure := b[22] in [5, 8]
+                }
                 return none
             }
             case hci.E_PAIRED {
@@ -599,7 +736,7 @@ class Host {
             case hci.L_CONNECTED {
                 alloc l := self.dialing
                 if l == none { return b[0] == 0 ? self.hci.ask(hci.DISCONNECT, hci.part(b, 1, 3) + to_bytes([hci.BY_THEM])) : none }
-                return b[0] == 0 ? self._connected(l, bytes.read_u16_le(b, 1)) : self._not_connected(l, b[0])
+                return b[0] == 0 ? self._connected(l, bytes.read_u16_le(b, 1)) : self._call_failed(l, b[0])
             }
             case hci.L_PARAMETERS {
                 # A mouse wants to speak more often than others.
@@ -616,20 +753,18 @@ class Host {
     # Somebody with LE says that they are there.
     proc _heard(kind, random, address, more, strength) {
         alloc id := hci.address_of(address, 0)
-        if self.scans == "known" and self.dialing == none {
-            # 0 and 1 can be called.
-            if kind > 1 { return none }
+        if not (self.scans in ["known", "all"]) or self.dialing != none { return none }
+        alloc about := read_about(more, 0)
+        # 0 and 1 can be called. Those that we know are not made to wait until nobody looks any more, but one that lets everybody
+        # find it then is there for a person who wants to begin anew with it.
+        if kind <= 1 and id != self.wanted and (self.scans == "known" or not about.open) {
             alloc d := self._who(id, random, address)
-            if d == none or self.states[d.id].rests or self._link(d.id) != none { return none }
             # It may have another address than the last time, and is called at this one.
-            return self._call({id: d.id, kind: random == 1 ? "random" : "public", called: id}, false)
+            if d != none and d.id != self.wanted and self._is_missing(d.id) { return self._call({id: d.id, kind: random == 1 ? "random" : "public", called: id}, false) }
         }
         if self.scans != "all" { return none }
-        alloc about := read_about(more, 0)
         # 4 is the answer to our question, with the rest of what it has to say.
-        alloc d := kind == 4 and not has_key(self.near, id) ? none : self._is_near(id, random == 1 ? "random" : "public", strength, about, {})
-        if d != none and kind != 4 { d.calls := kind <= 1 }
-        return none
+        return self._is_near(id, random == 1 ? "random" : "public", strength, about, {})
     }
     # Which of those that we know has this address now.
     proc _who(id, random, address) {
@@ -664,6 +799,7 @@ class Link {
         self.pairs := pairs             # a person gets to know it
         self.incoming := false
         self.handle := -1
+        self.about := none              # what we know for calling it
         self.over := false
         self.why := none                # why we have ended it. "": nothing was wrong
         self.watch := none
@@ -728,7 +864,7 @@ class Link {
         if self.over { return none }
         if self.why == none { self.why := why }
         if self.handle >= 0 { return self.host.hci.ask(hci.DISCONNECT, bytes.u16_le(self.handle) + to_bytes([hci.BY_THEM])) }
-        return self.kind == "classic" ? self.host.hci.ask(hci.CONNECT_CANCEL, self.address) : self.host.hci.ask(hci.LE_CONNECT_CANCEL, to_bytes([]))
+        return self.incoming ? none : self.host._call_off(self)
     }
     proc lost(why) {
         if self.over { return none }
@@ -772,7 +908,6 @@ class Link {
         alloc pin := "0000"
         if d.what == "keyboard" {
             pin := f"{100000 + bytes.read_u32_le(random_bytes(4), 0) % 900000}"
-            self.sure := true
             self.host.on.ask(self.id, "pin", int(pin))
         }
         return self.host.hci.ask(hci.PIN_IS, self.address + to_bytes([length(pin)]) + string_bytes(pin) + bytes_repeat(0, 16 - length(pin)))
@@ -783,13 +918,11 @@ class Link {
         alloc asks := self.asks
         self.asks := ""
         if asks == "compare" {
-            self.sure := what == true
             if what != true { self.why := "the numbers were different" }
             return h.ask(what == true ? hci.CONFIRM : hci.NOT_CONFIRM, self.address)
         }
         if asks == "type" {
             alloc fits := type_of(what) == type_of(0) and what >= 0 and what < smp.DIGITS
-            self.sure := fits
             return fits ? h.ask(hci.PASSKEY_IS, self.address + bytes.u32_le(what)) : h.ask(hci.NO_PASSKEY, self.address)
         }
         return what == none or what == false ? self.host.stop_pairing() : none
@@ -809,9 +942,9 @@ class Link {
 
     proc _begin_le() {
         alloc host := self.host
-        self.table := att.Table(proc(b) { return self.channels.send(4, b) }, host.jobs)
-        # Nothing that it says counts before the connection is encrypted.
-        self.channels.fixed(4, proc(b) { return self.encrypted ? self.table.heard(b) : none })
+        self.table := att.Table(proc(b) { return self.channels.send(4, b) }, host.jobs, proc() { return self._failed("it does not answer", "silent") })
+        # Nothing that it says counts before the connection is encrypted. It may ask what we have, and some do that first.
+        self.channels.fixed(4, proc(b) { return self.encrypted or length(b) > 0 and att.asks(b[0]) ? self.table.heard(b) : none })
         self.channels.fixed(6, proc(b) { return self._smp(b) })
         self.channels.update := proc(least, most, latency, patience) {
             if not _sane(least, most, latency, patience) { return false }
@@ -859,6 +992,10 @@ class Link {
         # Somebody in between can talk both into a key that is as short as one byte.
         return self.host.hci.ask(hci.READ_KEY_SIZE, bytes.u16_le(self.handle), proc(s, b) {
             if s == 0 and length(b) >= 3 and b[2] < SHORTEST { return self._failed("its key is too short", "refused") }
+            if s != 0 or length(b) < 3 {
+                if self.host.counts_keys { return self._failed("nobody knows how long its key is", "refused") }
+                self.host.hci.refused(hci.READ_KEY_SIZE, s)
+            }
             if self.pairs and self.key == none { return self._failed("it has given no key", "strange") }
             return self._trusted()
         })
@@ -910,10 +1047,11 @@ class Link {
                 # The address that stays, when this one is good for some minutes only.
                 if d.irk != none {
                     d.stays := hci.address_of(self.keys.address[1], 0)
-                    if _passes(self.kind == "random" ? 1 : 0, self.address) {
+                    alloc other := dict.get(host.known, d.stays, none)
+                    if _passes(self.kind == "random" ? 1 : 0, self.address) and (other == none or known_of.same(other, d)) {
                         d.id := d.stays
                         d.kind := self.keys.address[0] == 1 ? "random" : "public"
-                    }
+                    } elif other != none { d.stays := "" }
                 }
             }
             alloc was := self.id
@@ -927,7 +1065,15 @@ class Link {
             host._state(d.id, "here", "")
             host.on.paired(was, "", "")
             host._phase()
-        } else { host._state(self.id, "here", "") }
+        } else {
+            host._state(self.id, "here", "")
+            # Another shape than the last time.
+            alloc d := dict.get(host.known, self.id, none)
+            if d != none and shape != none and not bytes.equal(value_to_bytes(d.shape), value_to_bytes(shape)) {
+                d.shape := shape
+                host.on.keep(d)
+            }
+        }
         if self.input != none { self.input.lights(host.lights[0], host.lights[1]) }
         return none
     }
@@ -935,14 +1081,20 @@ class Link {
 
 # --- what devices say about themselves ---------------------------------------------------------------
 
-# {name, what}, from the parts that they send before anybody has asked, and the class of a classic one.
+# Whether a person can know what that is.
+proc _is_told(d) { return d.name != "" or d.what != "other" }
+
+# {name, what, open}, from the parts that they send before anybody has asked, and the class of a classic one.
 proc read_about(b, class_of) {
-    alloc out := {name: "", what: _by_class(class_of)}
+    alloc out := {name: "", what: _by_class(class_of), open: false}
     alloc [at, whole] := [0, false]
     loop at < length(b) and b[at] > 0 and at + b[at] < length(b) {
         alloc [kind, v] := [b[at + 1], b[at + 2:at + 1 + b[at]]]
         at += 1 + b[at]
-        if kind == 9 or kind == 8 and not whole {
+        if kind == 1 and length(v) > 0 {
+            # Everybody may find it now, or for some time.
+            out.open := (v[0] & 3) != 0
+        } elif kind == 9 or kind == 8 and not whole {
             out.name := known_of.name_of(v)
             whole := kind == 9
         } elif kind == 0x19 and length(v) == 2 {

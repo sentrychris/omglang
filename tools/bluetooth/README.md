@@ -41,13 +41,17 @@ offers to connect them.
 - The keys are in `/var/lib/bluetooth/devices.json`, which only root can read. The log has numbers for
   devices, and neither names nor addresses.
 - A device that can neither show nor type a number is paired without one. Who is near at that moment
-  and prepared for it can be in between. That is how those devices are made; `sure` in the list says
-  which ones were compared.
+  and prepared for it can be in between. That is how those devices are made. The old ways of pairing (LE
+  before Bluetooth 4.2, classic before 2.1) have a number that whoever listens can find out. `sure` in
+  the answers of the service says where neither is so.
+- Whoever has the address of a device that is known, and not its key, gets no further. The real one is
+  called again all the same, with pauses of up to a minute.
 
 What strangers send is read by a second program, `omg-bluetooth --worker`, which runs as the user
 `bluetooth` and has given up all rights but two pipes ([decision 68](../../docs/adr/0068-bluetooth-in-two-programs.md)). It
 does not get the keys either: the service puts them in when a command goes to the adapter. What is left to
-somebody who takes that program over is typing, as a keyboard could.
+somebody who takes that program over is typing, as a keyboard could, and being the one device that a person is
+just getting to know.
 
 ## Which file does what
 
@@ -81,7 +85,8 @@ adapter stands there as soon as one is found.
 | There is no adapter for Bluetooth | None on USB says of itself that it is one (class E0, 01, 01). `cat /sys/bus/usb/devices/*/product` shows what is there |
 | NAME needs a file of its maker | It is one of Intel's for which OMG OS has no file. The next lines say which one and where it is |
 | it does not take its program | The chip has refused the file, or has not answered after it |
-| it does not know this computer any more | The device was paired with somebody else since, or has forgotten. Forget it here, and pair it again |
+| it does not know this computer any more | The device was paired with somebody else since, or has forgotten. Forget it here, and pair it again. Or another one has its address, which ends by itself |
+| it cannot be written to the disk | The disk is full, or `/var/lib/bluetooth` cannot be written. All works until the computer starts again |
 | it knows somebody else already | It wants to be told with its button that it is to be found |
 
 For a report of a real computer the log and `omg-bluetooth` are what matters. The addresses in the latter are those of

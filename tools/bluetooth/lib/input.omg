@@ -10,7 +10,7 @@
 # `shape` is what we have learned about the device before, or none. With it nothing has to be
 # asked, so that the first key counts with which somebody wakes up a keyboard. `on` has
 #
-#   ready(shape)        it works, and that is what to remember
+#   ready(shape)        it works, and that is what to remember. Comes again when it has changed
 #   acted(what)         something has happened: hid.omg, take()
 #   battery(percent)
 #   failed(why)         it is not what we can use, or has closed what is needed for it
@@ -24,6 +24,8 @@ import "sdp.omg" as sdp
 # Numbers of the Bluetooth SIG.
 alloc HID := 0x1812                     # LE: the service,
 alloc BATTERY := 0x180F
+alloc ITSELF := 0x1801                  # about the table,
+alloc CHANGED := 0x2A05                 # which is another one from now on
 alloc ABOUT := 0x2A4A                   # and what is in it
 alloc DESCRIPTION := 0x2A4B
 alloc CONTROL := 0x2A4C
@@ -40,6 +42,7 @@ alloc INPUT := 1
 alloc OUTPUT := 2
 alloc LONGEST := 4096                   # bytes in a description
 alloc MOST := 24                        # kinds of messages
+alloc LEARNS := 3                       # times that a device can be another one while it is connected
 
 # What both have: from messages to what happened.
 class Reader {
@@ -82,13 +85,17 @@ class Reader {
 # --- Bluetooth LE ----------------------------------------------------------------------------------
 
 # The shape: {parts: [{description, inputs: [[at, tells, number], ...], lights: [at, number] or none}, ...],
-# battery: [at, tells] or none}.
+# battery: [at, tells] or none, changes: [at, tells] or none}. After an update of its program a device may have another one.
 class Le {
     proc init(table, shape, on) {
         self.table := table
         self.on := on
         self.reader := Reader(on)
         self.shape := shape
+        self.guess := shape != none     # the shape is from an earlier time
+        self.learns := 0
+        self.learning := false
+        self.stale := false             # it has changed while we were learning
         if shape != none and self._begin() {
             self.table.begin(proc() { return self._switch_on(proc() { return none }) })
             on.ready(shape)
@@ -99,12 +106,14 @@ class Le {
     # Without a question to the device.
     proc _begin() {
         if not self.reader.use([p.description for p in self.shape.parts]) { return false }
+        self.table.follow_nothing()
         for i, p in self.shape.parts {
             for [at, tells, number] in p.inputs {
                 self._follow(at, i, number)
             }
         }
         if self.shape.battery != none { self.table.follow(self.shape.battery[0], proc(b) { return self._level(b) }) }
+        if self.shape.changes != none { self.table.follow(self.shape.changes[0], proc(b) { return self._learn() }) }
         return true
     }
     proc _follow(at, i, number) { return self.table.follow(at, proc(b) { return self.reader.take(i, number, b) }) }
@@ -115,9 +124,16 @@ class Le {
         alloc all := []
         for p in self.shape.parts { for [at, tells, number] in p.inputs { append(all, tells) } }
         proc next(i) {
-            if i < length(all) { return self.table.write(all[i], to_bytes([1, 0]), proc(ok) { return next(i + 1) }) }
+            if i < length(all) {
+                return self.table.write(all[i], to_bytes([1, 0]), proc(ok) {
+                    # What we remember does not fit any more.
+                    if not ok and self.guess and not self.table.over { return self._learn() }
+                    return next(i + 1)
+                })
+            }
             then()
-            alloc battery := self.shape.battery
+            alloc [battery, changes] := [self.shape.battery, self.shape.changes]
+            if changes != none { self.table.write(changes[1], to_bytes([2, 0]), proc(ok) { return none }) }
             if battery == none { return none }
             return self.table.read(battery[0], proc(b) {
                 self._level(b)
@@ -128,15 +144,27 @@ class Le {
     }
 
     proc _learn() {
-        self.shape := {parts: [], battery: none}
+        if self.learning {
+            self.stale := true
+            return none
+        }
+        if self.learns == LEARNS or self.reader.over { return none }
+        self.learns += 1
+        self.learning := true
+        self.stale := false
+        self.guess := false
+        self.reader.end()
+        self.reader := Reader(self.on)
+        self.shape := {parts: [], battery: none, changes: none}
         return self.table.begin(proc() {
-            return self.table.services([HID, BATTERY], proc(all) {
+            return self.table.services([HID, BATTERY, ITSELF], proc(all) {
                 proc next(i) {
                     if i == length(all) { return self._learned() }
                     return self.table.values(all[i], proc(values) {
                         if all[i].kind == HID { return self._part(values, proc() { return next(i + 1) }) }
                         for v in values {
                             if v.kind == LEVEL and self.shape.battery == none { self.shape.battery := [v.at, _behind(v, TELLS)] }
+                            if v.kind == CHANGED and _behind(v, TELLS) != 0 { self.shape.changes := [v.at, _behind(v, TELLS)] }
                         }
                         return next(i + 1)
                     })
@@ -169,7 +197,9 @@ class Le {
         })
     }
     proc _learned() {
-        if self.table.over { return none }
+        self.learning := false
+        if self.table.over or self.reader.over { return none }
+        if self.stale and self.learns < LEARNS { return self._learn() }
         if length([p for p in self.shape.parts if p.inputs != []]) == 0 or not self._begin() {
             return self.on.failed("it is no keyboard and no mouse that this computer understands")
         }
