@@ -138,7 +138,7 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 - Use Liberation Mono at 10 or 20 pixels in pages made to be compared: other fonts have widths in fractions there.
 - When laying out or painting raises an error, `trip()` in `page.omg` shows a page that
   says so, and all later measurements of scripts are 0. A test full of zeros has this cause.
-- Before a commit: `omg --check` on the changed files and `npm test` in `vscode/`, which finds
+- Before a commit: `omg --check` on the changed files and `tests/run.sh lsp`, which finds
   calls with too few arguments and writes to imported modules.
 
 ## Traps that cost hours
