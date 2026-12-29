@@ -292,8 +292,8 @@ Colours, tables and questions in a terminal. [More](term.md)
 
 Run other programs, feed them, and keep what they say. [More](process.md)
 
-- [`process.pipeline(commands: [[String]], options: Dict): Dict`](process.md#pipeline): Run several programs at once, each reading what the one before it writes, as `a | b | c` does in a shell.
-- [`process.run(argv: [String], options: Dict): Dict`](process.md#run): Run one program and wait for it.
+- [`process.pipeline(commands: [[String]], options: Dict := {}): Dict`](process.md#pipeline): Run several programs at once, each reading what the one before it writes, as `a | b | c` does in a shell.
+- [`process.run(argv: [String], options: Dict := {}): Dict`](process.md#run): Run one program and wait for it.
 
 ## std/test
 
@@ -351,7 +351,7 @@ Reading and writing JSON (RFC 8259). [More](json.md)
 
 - [`json.parse(text: String)`](json.md#parse): The value that a text in JSON stands for.
 - [`json.stringify(val): String`](json.md#stringify): A value as JSON on one line, without blanks: to send, or for a file with one value on each line.
-- [`json.pretty(val, indent_spaces: Int): String`](json.md#pretty): A value as JSON that people like to read: each thing on a line of its own, `indent_spaces` further in for each level.
+- [`json.pretty(val, indent_spaces: Int := 2): String`](json.md#pretty): A value as JSON that people like to read: each thing on a line of its own, `indent_spaces` further in for each level.
 
 ## std/csv
 

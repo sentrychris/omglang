@@ -42,7 +42,7 @@ all went well), `codes` (of each), `stdout`, `stderr` (`""` for what was not kep
 ## pipeline
 
 ```omg
-process.pipeline(commands: [[String]], options: Dict): Dict
+process.pipeline(commands: [[String]], options: Dict := {}): Dict
 ```
 
 Run several programs at once, each reading what the one before it writes, as `a | b | c`
@@ -56,12 +56,14 @@ words.stdout                               # "fig\npear\n"
 ## run
 
 ```omg
-process.run(argv: [String], options: Dict): Dict
+process.run(argv: [String], options: Dict := {}): Dict
 ```
 
-Run one program and wait for it.
+Run one program and wait for it. What it is told stands in the list behind its name, each by
+itself and without quotes: no shell takes it apart.
 
 ```omg
+process.run(["echo", "a  b", "*"]).stdout  # "a  b *\n"
 process.run(["sort"], {input: "b\na\n"}).stdout  # "a\nb\n"
 process.run(["sleep", "5"], {timeout_ms: 20}).timed_out  # true
 ```
