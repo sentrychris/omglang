@@ -9,6 +9,8 @@
 #   3. Machines with one, two and four cores each run the programs of tests/os-arm and
 #      many of those that tests/os-boot.sh runs on x86-64: what they print has to be
 #      what they print on this Linux, which is one for x86-64.
+#      What programs say that look at the registers of ARM (a debugger, filters for
+#      system calls, core files) is compared with what Linux for ARM said.
 #   4. The kernel stops, and says why, when its first program ends or is not there.
 #
 # What only the handheld has (its screen, sound, buttons, cards and power chip) needs
@@ -73,7 +75,7 @@ osa_table=$(sed -n 's/^ *calls_put(\([0-9]*\), "\([0-9a-f]*\)")$/\1 \2/p' tools/
             osa_digits=${osa_digits:3} osa_n=$((osa_n + 1))
         done
     done | grep -v ' 4095$' | sort -n)
-osa_want=$(join "$OSA_W/arm64" "$OSA_W/x86-64" | awk '$2 < 295 && $1 != "ptrace" && $1 != "seccomp" { print $2, $3 }' | sort -n)
+osa_want=$(join "$OSA_W/arm64" "$OSA_W/x86-64" | awk '$2 < 295 { print $2, $3 }' | sort -n)
 assert_eq "system calls have the numbers of Linux's headers" "$osa_want" "$osa_table"
 
 osa_needs clang ld.lld llvm-objcopy qemu-system-aarch64 || end_suite
@@ -83,6 +85,10 @@ osa_needs clang ld.lld llvm-objcopy qemu-system-aarch64 || end_suite
 # These say the same on Linux and on OMG OS. The others of tests/fixtures/os have
 # machine code for x86-64 in them, or ask for what is not here.
 OSA_ALIKE=(uareas uasync ucores ucpu uepoll ufds ufifo ulimits ulinks ulocal ulocks umap unames unotify urest userve uused ufull useals usplice umore utty)
+
+# These look at what is different on ARM: the registers of programs. What they print was
+# recorded on Linux 7.3.5 for ARM in the same machine of QEMU (NAME.expected).
+OSA_RECORDED=(trace filters cores)
 
 {
     echo '#define ARM_CALLS \'
@@ -111,13 +117,14 @@ osa_build() {
         kernel) OMG="$OMG_NATIVE" tools/os/kernel/arm/build.sh "$OSA_W/kernel" ;;
         first) "$OSA_CC" -Wall -O2 -static -o "$OSA_W/arm/first" tests/os-arm/first.c -lm -lpthread ;;
         run) "$OSA_CC" -Wall -O2 -static -o "$OSA_W/run" tests/os-arm/run.c ;;
+        trace | filters | cores) "$OSA_CC" -Wall -O2 -static -o "$OSA_W/arm/$1" "tests/os-arm/$1.c" -lpthread ;;
         *) osa_raw "$1" ;;
     esac > "$OSA_W/c/$1.build" 2>&1 || echo "$1: $(grep -v '^built' "$OSA_W/c/$1.build" | head -n 5)" >> "$OSA_W/failed"
 }
 
 : > "$OSA_W/failed"
 osa_n=0
-for osa_p in kernel first run "${OSA_ALIKE[@]}"; do
+for osa_p in kernel first run "${OSA_RECORDED[@]}" "${OSA_ALIKE[@]}"; do
     osa_build "$osa_p" &
     osa_n=$((osa_n + 1))
     [ $((osa_n % $(test_jobs))) -ne 0 ] || wait
@@ -131,7 +138,7 @@ pass "the kernel and its programs are built"
 
 : > "$OSA_W/empty"
 osa_files=("bin/init=$OSA_W/run" "tmp/.keep=$OSA_W/empty")
-for osa_p in first "${OSA_ALIKE[@]}"; do osa_files+=("t/$osa_p=$OSA_W/arm/$osa_p"); done
+for osa_p in first "${OSA_RECORDED[@]}" "${OSA_ALIKE[@]}"; do osa_files+=("t/$osa_p=$OSA_W/arm/$osa_p"); done
 osa_image() { "$OMG_NATIVE" tools/os/kernel/arm/root.omg "$OSA_W/$1.img" 32 "${@:2}"; }
 
 # osa_boot <name> <image> <the last line it has to print> [qemu options...]. It may take
@@ -190,6 +197,9 @@ for osa_m in one:1 two:2 four:4; do
     assert_contains "and gets to its end" "the end" "$osa_out"
     for osa_p in "${OSA_ALIKE[@]}"; do
         assert_eq "$osa_p prints the same as on Linux" "$(cat "$OSA_W/linux/$osa_p.out")" "$(osa_shown "$osa_m" "$osa_p")"
+    done
+    for osa_p in "${OSA_RECORDED[@]}"; do
+        assert_eq "$osa_p prints the same as on Linux for ARM" "$(cat "tests/os-arm/$osa_p.expected")" "$(osa_shown "$osa_m" "$osa_p")"
     done
     assert_eq "no fault was the kernel's" "" "$(grep '^\[PANIC\]\|^\[FAULT\]\|^BUG' "$OSA_W/$osa_m.log")"
 done

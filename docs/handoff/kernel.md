@@ -148,8 +148,7 @@ Files of the kernel
   inside the kernel; that needs help from the compiler.
 - The installer flushes the disk 501 times, once for each write to `/dev/sdX`.
 - A program that an OMG program starts inherits its large stack limit. That is the language's.
-- On ARM: no ptrace, no seccomp, no core files, no clock without a system call; see
-  [its page](handheld.md).
+- On ARM: no clock without a system call, no USB; see [its page](handheld.md).
 - While the computer is awake its clock counts ticks, and while it rests it counts cycles, with the
   pace that was measured at the start. On a virtual machine that loses ticks when a rest begins, or
   whose pace was measured a little wrong, a rest of four seconds can look some 25 ms shorter than
