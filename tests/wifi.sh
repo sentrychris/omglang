@@ -138,7 +138,11 @@ wf_mistake() {
     { echo good; head -c 300000 /dev/zero; } > "$dir/adapter.bin"
     touch "$dir/plugged" "$dir/may"
     printf 'Home|wpa2|6|-50|a good password\n' > "$dir/points"
-    "$WF_W/serving" "$dir" > "$out" 2>&1 &
+    (
+        # Whoever runs the tests may have left files open, which a service does not get from init.
+        for fd in $(ls /proc/self/fd 2> /dev/null); do [ "$fd" -gt 2 ] && eval "exec $fd>&-"; done
+        exec "$WF_W/serving" "$dir"
+    ) > "$out" 2>&1 &
     pid=$!
     wf_says "ready" 1 "$out"
     echo "a good password" | within 60 "$WF_W/omg-wifi" join Home --root "$dir"
