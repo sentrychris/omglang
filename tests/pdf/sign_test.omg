@@ -18,6 +18,7 @@ import "std/test" as test
 import "../../tools/browser/x509.omg" as x509
 import "../../tools/lib/cms.omg" as cms
 import "../../tools/lib/des.omg" as des
+import "../../tools/lib/stamps.omg" as stamps
 import "../../tools/lib/p12.omg" as p12
 import "../../tools/pdf/changes.omg" as changes
 import "../../tools/pdf/document.omg" as document
@@ -29,6 +30,7 @@ import "../../tools/pdf/objects.omg" as objects
 import "../../tools/pdf/signed.omg" as signed
 import "../../tools/pdf/signing.omg" as signing
 import "../../tools/pdf/write.omg" as write
+import "hour.omg" as hour
 import "made.omg" as docs
 
 alloc t := test.suite("pdf")
@@ -332,7 +334,7 @@ proc afterwards() {
     # another part of the file is said to be signed
     alloc rsa := bytes_of("signed/rsa.pdf")
     alloc d := document.open(rsa)
-    alloc sum := signed.fields(d)[0].v.ByteRange
+    alloc sum := looks.signatures(d.file)[0].v.ByteRange
     proc ranged(list) {
         alloc said := bytes.find(rsa, string_bytes("/ByteRange"), 0)
         alloc end := bytes.find(rsa, string_bytes("]"), said) + 1
@@ -348,7 +350,7 @@ proc afterwards() {
 
     # those of another document, and of nobody
     alloc pss := bytes_of("signed/pss.pdf")
-    alloc theirs := signed.fields(document.open(pss))[0].v.Contents.b
+    alloc theirs := looks.signatures(document.open(pss).file)[0].v.Contents.b
     same("the signature of another document", [[s.state, s.why] for s in all_of(rsa[:n + 1] + string_bytes(bytes.to_hex(theirs))[:k - n - 2] + rsa[k - 1:], "", [])], [["wrong", "other"]])
     same("nothing but zeros", [s.state != "right" for s in all_of(rsa[:n + 1] + bytes_repeat(48, k - n - 2) + rsa[k - 1:], "", [])], [true])
 }
@@ -359,7 +361,7 @@ proc afterwards() {
 # itself there are parts that say nothing, but whatever is there does no harm.
 proc damage(first, count) {
     alloc all := [bytes_of(f"signed/{n}.pdf") for n in ["rsa", "pss", "stamp", "sha1", "rsa-sha1", "two", "certified-2", "clock"]]
-    alloc holes := [[[s.v.ByteRange[1], s.v.ByteRange[2], s.v.ByteRange[2] + s.v.ByteRange[3]] for s in signed.fields(document.open(b))] for b in all]
+    alloc holes := [[[s.v.ByteRange[1], s.v.ByteRange[2], s.v.ByteRange[2] + s.v.ByteRange[3]] for s in looks.signatures(document.open(b).file)] for b in all]
     alloc bad := []
     alloc fooled := []
     alloc slow := []
@@ -392,6 +394,122 @@ proc damage(first, count) {
     same("  or take long", slow, [])
 }
 
+# --- what is locked with a signature ----------------------------------------------------------------
+
+# A form with a place for a signature that says what is locked with it.
+proc with_lock(form, says) {
+    return form("/SigFlags 1", [f"<< /Type /Annot /Subtype /Widget /FT /Sig /T (sign) /TU (Your signature) /Lock << /Type /SigFieldLock {says} >> /Rect [20 100 200 130] /P 4 0 R /F 4 >>"])
+}
+proc locking() {
+    proc place(f, name) { return [p for p in f.places if p.field.name == name][0] }
+    proc signed_in(b) { return sign(b, "", "ada", {place: [i for i in 0..length(forms.of(document.open(b)).places) if forms.of(document.open(b)).places[i].field.kind == "sign"][0]}) }
+    # [is it broken, what was done] after another text is in this field, whatever the window says to it
+    proc changed(b, name) {
+        alloc d := document.open(b)
+        alloc f := forms.of(d)
+        for l in f.fields { l.locked := false }
+        alloc p := place(f, name)
+        if p.field.kind == "tick" { f.tick(p, true) } elif p.field.kind == "one" { f.tick([q for q in p.field.places if q.on == "L"][0], true) } else { f.write(p, "Graz") }
+        alloc s := all_of(f.saved(), "", [])[0]
+        return [s.state, s.after, s.broken]
+    }
+    alloc fine := ["right", ["filled"], false]
+    alloc broken := ["right", ["filled"], true]
+    for [says, way, names, open, shut] in [
+        ["/Action /All", "All", [], [], ["name", "agree", "size", "last"]],
+        ["/Action /Include /Fields [(name) (size)]", "Include", ["Full name", "Small"], ["note", "agree", "last"], ["name", "size"]],
+        ["/Action /Exclude /Fields [(name) (agree)]", "Exclude", ["Full name", "I agree"], ["name", "agree"], ["note", "size", "last"]]
+    ] {
+        alloc b := with_lock(docs.form, says)
+        alloc f := forms.of(document.open(b))
+        same(f"{way}: before it is signed", [f.will_lock(place(f, "sign")), [n for n in [*open, *shut] if not f.is_open(place(f, n))]], [{way: way, names: names, leaves: 0}, []])
+        alloc one := signed_in(b)
+        alloc s := all_of(one, "", [])[0]
+        same("  the signature says it", [s.locks.way, length(s.locks.names), s.broken], [way, length(names), false])
+        f := forms.of(document.open(one))
+        same("  what is locked cannot be filled in", [[n for n in open if not f.is_open(place(f, n))], [n for n in shut if f.is_open(place(f, n))], length(f.write(place(f, "note"), "x")) > 0], [[], [], "note" in open])
+        f.reset([], false)
+        same("  or cleared", [f.value(place(f, "land")), f.is_open(place(f, "land"))], way == "Include" ? [[0], true] : [[1], false])
+        same("  others do not harm it", [changed(one, n) for n in open], [fine for _ in open])
+        same("  and whoever does it all the same is found out", [changed(one, n) for n in shut], [broken for _ in shut])
+        alloc c := changes.of(document.open(one))
+        c.marks.add(0, {kind: "note", at: [30, 120], color: 0x1A4FC4, says: "Paid", by: "Ada"})
+        c.noted()
+        same("  a note is no field", [[x.after, x.broken] for x in all_of(c.saved(), "", [])], [[["notes"], false]])
+        # the lock taken off afterwards
+        alloc file := document.open(one).file
+        alloc num := [i for i in 0..length(file.kind) if file.at(file.object(i), "FT") == "Sig"][0]
+        alloc field := {k: v for k, v in file.object(num) if k != "Lock"}
+        same("  it cannot be taken off unseen", [[x.after, x.locks.way] for x in all_of(with_changed(one, [[num, field]]), "", [])], [[["other"], way]])
+    }
+    # what the second signature leaves open is less than the first one did
+    alloc b := with_lock(docs.form, "/Action /Include /Fields [] /P 2")
+    alloc one := sign(b, "", "eve", {box: none})
+    same("before: notes and all fields", [looks.allowed(document.open(one).file), marks.of(document.open(one)).closed], [0, false])
+    one := signed_in(one)
+    alloc d := document.open(one)
+    same("after it: only fields", [looks.allowed(d.file), marks.of(d).closed, forms.of(d).is_open(place(forms.of(d), "name"))], [2, true, true])
+    same("  as the signatures say", [[s.field, s.allows, s.after, s.broken] for s in all_of(one, "", [])], [["Signature1", 0, ["signed"], false], ["sign", 2, [], false]])
+    d := document.open(signed_in(with_lock(docs.form, "/Action /All /P 1")))
+    same("nothing at all", [looks.allowed(d.file), marks.of(d).closed, forms.of(d).closed], [1, true, true])
+    # a group of fields, one of which is worked out
+    one := signed_in(docs.bill_with("<< /Type /Annot /Subtype /Widget /FT /Sig /T (sign) /Lock << /Type /SigFieldLock /Action /Include /Fields [(cost) (total)] >> /Rect [20 10 200 30] /P 4 0 R /F 4 >>"))
+    alloc f := forms.of(document.open(one))
+    same("a group", [n for n in ["cost.a", "cost.b", "day", "part"] if f.is_open(place(f, n))], ["day", "part"])
+    f.write(place(f, "part"), "20")
+    same("  what is locked is not worked out anew", [f.value(place(f, "total")), [[s.after, s.broken] for s in all_of(f.saved(), "", [])]], ["", [[["filled"], false]]])
+    return none
+}
+
+# --- the time, confirmed by a service ---------------------------------------------------------------
+
+proc times() {
+    alloc s := hour.service(hour.TIMES)
+    alloc k := person("ada")
+    alloc b := docs.made(docs.small(docs.stream("BT /F 12 Tf 10 20 Td (hello) Tj ET")), docs.FINE)
+    # signed, with what the service has said to a question
+    proc stamped(token) {
+        alloc r := signing.prepare(b, "", {place: -1, page: 0, box: none, name: "Ada", reason: "", lines: [], room: 9000, moment: objects.Text(string_bytes("D:20261229180500+01'00'"))})
+        alloc one := cms.begin(cms.of_bytes(signing.message(r.b, r.at)), k.key, k.certs)
+        return signing.finish(r.b, r.at, cms.done(one, token(one.sig)))
+    }
+    proc confirmed(sig) {
+        alloc q := stamps.question(cms.of_bytes(sig))
+        alloc a := stamps.answer(hour.answer(s, q.b, ""), cms.of_bytes(sig), q.number)
+        same("a service confirms the time", [a.time, cms.person(a.cert).name], [hour.AT, "Example Hour"])
+        return a.token
+    }
+    alloc one := all_of(stamped(confirmed), "", [])[0]
+    same("  the signature has it", [one.state, one.whole, one.clock, one.time[:6], one.sure], ["right", true, "Example Hour", hour.AT, false])
+    same("  the user knows the service", [[x.clock, x.sure] for x in all_of(stamped(confirmed), "", [s.cert])], [["Example Hour", true]])
+    # of another signature: it says nothing about this one
+    alloc other := confirmed(to_bytes([1, 2, 3]))
+    one := all_of(stamped(proc(sig) { return other }), "", [])[0]
+    same("  one for something else is not believed", [one.state, one.clock], ["right", ""])
+    alloc message := cms.of_bytes(to_bytes([1, 2, 3]))
+    alloc q := stamps.question(message)
+    for [how, want] in [["no", stamps.REFUSED], ["why", stamps.REFUSED + ": Come back tomorrow"], ["old", stamps.OTHER], ["other", stamps.OTHER], ["bare", stamps.OTHER]] {
+        same(f"  an answer that is none: {how}", fails(proc() { stamps.answer(hour.answer(s, q.b, how), message, q.number) }), want)
+    }
+    alloc post := hour.service(hour.MAIL)
+    same("  a key that is not for this", fails(proc() { stamps.answer(hour.answer(post, q.b, ""), message, q.number) }), stamps.OTHER)
+    alloc whole := hour.answer(s, q.b, "")
+    alloc wrong := []
+    seed[0] := 5
+    for i in 0..400 {
+        alloc x := whole[:]
+        if i % 2 == 0 { x := x[:random(length(x))] } else { x[random(length(x))] := random(256) }
+        if x == whole { continue }
+        try {
+            alloc r := stamps.answer(x, message, q.number)
+            # what is not signed can be another one: the number of a kind, for example
+            if r.time != hour.AT { append(wrong, i) }
+        } except e { if not (str_find(f"{e}", stamps.STRANGE) >= 0 or str_find(f"{e}", stamps.OTHER) >= 0 or str_find(f"{e}", stamps.REFUSED) >= 0) { append(wrong, f"{i}: {e}") } }
+    }
+    same("  400 that are damaged", wrong, [])
+    return none
+}
+
 proc main() {
     if length(args) > 3 and args[1] == "--damage" {
         damage(int(args[2]), int(args[3]))
@@ -402,6 +520,8 @@ proc main() {
     theirs()
     ours()
     afterwards()
+    locking()
+    times()
     damage(1, "--quick" in args ? 300 : 3000)
     t.finish()
 }
