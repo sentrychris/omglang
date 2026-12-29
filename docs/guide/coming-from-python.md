@@ -31,6 +31,7 @@ the     2
 | --- | --- |
 | `x = 1` | `alloc x := 1` the first time, then `x := 2` |
 | `def f(a, b=2):` | `proc f(a, b := 2) { ... }` |
+| `f(1, b=3)` | `f(1, b: 3)` |
 | `lambda x: x + 1` | `proc(x) { return x + 1 }` |
 | `while c:` | `loop c { ... }` |
 | `for i in range(5):` | `for i in 0..5 { ... }` |
@@ -107,7 +108,7 @@ emit "ab" in ["ab", "cd"]       # true
 - Whole numbers have 64 bits. What does not fit is a ValueError.
 - `a < b < c` is an error: write `a < b and b < c`.
 - Default values are worked out at each call, so `proc f(xs := [])` gets a new list each
-  time.
+  time. There is no `*args` and no `**options`: take a list or a dict.
 - A variable has to be made with `alloc`, so a misspelt name is an error before the program
   begins. In a proc, `total := 1` changes the `total` of the file; there is no `global`.
 - A line ends a statement, unless it ends with an operator or a parenthesis is open.
