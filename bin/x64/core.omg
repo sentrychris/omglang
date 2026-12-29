@@ -247,6 +247,26 @@ proc rt_free(p, size) {
     return 0
 }
 
+# The items of a list are 16 bytes each, so as many as there are is the size class
+# they have in rt_bins. With no more than this it is worth going there at once:
+# rt_take() is a block or 0, and rt_give() gives one back. tests/memory/checked.omg
+# says 0, because it wants to see every block.
+proc rt_quick() {
+    return 64
+}
+
+proc rt_take(bin) {
+    alloc head := __peek64(bin)
+    if head { __poke64(bin, __peek64(head)) }
+    return head
+}
+
+proc rt_give(bin, p) {
+    __poke64(p, __peek64(bin))
+    __poke64(bin, p)
+    return 0
+}
+
 # === Reference counts =========================================================
 
 proc rt_inc(tag, v) {
@@ -257,13 +277,15 @@ proc rt_inc(tag, v) {
 }
 
 proc rt_drop(tag, v) {
-    if tag >= T_STR {
-        alloc n := __peek64(v) - 1
-        __poke64(v, n)
-        if n == 0 {
-            rt_destroy(tag, v)
-        }
-    }
+    if tag >= T_STR { return rt_drop_held(tag, v) }
+    return 0
+}
+
+# The same for what certainly has a count.
+proc rt_drop_held(tag, v) {
+    alloc n := __peek64(v) - 1
+    __poke64(v, n)
+    if n == 0 { return rt_destroy(tag, v) }
     return 0
 }
 
@@ -307,19 +329,18 @@ proc rt_destroy(tag, v) {
 proc rt_take_apart(tag, v) {
     if tag == T_LIST {
         alloc items := __peek64(v + L_ITEMS)
-        alloc n := __peek64(v + L_LEN)
-        alloc i := 0
-        loop i < n {
-            alloc it := items + i * 16
+        alloc it := items
+        alloc end := items + __peek64(v + L_LEN) * 16
+        loop it < end {
             alloc t := __peek64(it + 8)
-            if t >= T_STR {
-                rt_drop(t, __peek64(it))
-            }
-            i := i + 1
+            if t >= T_STR { rt_drop_held(t, __peek64(it)) }
+            it := it + 16
         }
         alloc cap := __peek64(v + L_CAP)
-        if cap > 0 {
+        if cap > rt_quick() {
             rt_free(items, cap * 16)
+        } elif cap > 0 {
+            rt_give(rt_bins + cap * 8, items)
         }
         rt_node_free(rt_bins + BIN_LIST, v)
         return 0
@@ -348,9 +369,7 @@ proc rt_take_apart(tag, v) {
                 if left == 0 { rt_destroy(T_STR, key) }
             }
             alloc t := __peek64(e + 24)
-            if t >= T_STR {
-                rt_drop(t, __peek64(e + 16))
-            }
+            if t >= T_STR { rt_drop_held(t, __peek64(e + 16)) }
             i := i + 1
         }
         alloc cap := __peek64(v + D_CAP)
@@ -479,9 +498,13 @@ proc rt_closure_bin(ncaps) {
 # Memory for a node, from the free ones of its kind.
 proc rt_node_alloc(bin, size, tag) {
     alloc head := __peek64(bin)
-    if head == 0 {
-        head := rt_node_page(bin, rt_block_size(size), tag)
-    }
+    if head == 0 { return rt_node_first(bin, size, tag) }
+    __poke64(bin, __peek64(head))
+    return head
+}
+
+proc rt_node_first(bin, size, tag) {
+    alloc head := rt_node_page(bin, rt_block_size(size), tag)
     __poke64(bin, __peek64(head))
     return head
 }
@@ -1899,27 +1922,140 @@ proc rt_err_expect(tag, v, owned, text) {
     alloc b := rt_buf_new()
     rt_buf_str(b, text)
     rt_buf_str(b, ", not ")
-    if tag == T_INT {
-        rt_buf_str(b, "Int")
-    } elif tag == T_FLOAT {
-        rt_buf_str(b, "Float")
-    } elif tag == T_BOOL {
-        rt_buf_str(b, "Bool")
-    } elif tag == T_STR {
-        rt_buf_str(b, "String")
-    } elif tag == T_LIST or tag == T_BYTES {
-        rt_buf_str(b, "List")
-    } elif tag == T_DICT {
-        rt_buf_str(b, "Dict")
-    } elif tag == T_CLOSURE {
-        rt_buf_str(b, "Proc")
-    } else {
-        rt_buf_str(b, "None")
-    }
+    rt_buf_str(b, rt_kind(tag))
     if owned {
         rt_drop(tag, v)
     }
     return rt_throw("TypeError", rt_buf_finish(b))
+}
+
+# What a value of this kind is called, in types and in errors.
+proc rt_kind(tag) {
+    if tag == T_INT { return "Int" }
+    if tag == T_FLOAT { return "Float" }
+    if tag == T_BOOL { return "Bool" }
+    if tag == T_STR { return "String" }
+    if tag == T_LIST or tag == T_BYTES { return "List" }
+    if tag == T_DICT { return "Dict" }
+    return tag == T_CLOSURE ? "Proc" : "None"
+}
+
+# The same in a sentence: "an Int", "none".
+proc rt_buf_kind(b, tag) {
+    if tag == T_NONE { return rt_buf_str(b, "none") }
+    rt_buf_str(b, tag == T_INT ? "an " : "a ")
+    return rt_buf_str(b, rt_kind(tag))
+}
+
+# A TypeError that begins with the kind of a value: "an Int cannot be indexed".
+proc rt_err_kind(tag, text) {
+    alloc b := rt_buf_new()
+    rt_buf_kind(b, tag)
+    rt_buf_str(b, text)
+    return rt_throw("TypeError", rt_buf_finish(b))
+}
+
+proc rt_err_index(bt, it) {
+    alloc b := rt_buf_new()
+    rt_buf_kind(b, bt)
+    rt_buf_str(b, " is indexed with an Int, not with ")
+    rt_buf_kind(b, it)
+    return rt_throw("TypeError", rt_buf_finish(b))
+}
+
+# Is one of these two texts probably meant for the other? 2 when they only differ in
+# capitals and `_`, 1 when one letter is missing, too many or another, or two have
+# changed places, else 0.
+proc rt_near(a, b) {
+    alloc na := __peek64(a + S_BYTES)
+    alloc nb := __peek64(b + S_BYTES)
+    alloc i := 0
+    alloc j := 0
+    loop true {
+        loop i < na and __peek8(a + S_DATA + i) == 95 { i := i + 1 }
+        loop j < nb and __peek8(b + S_DATA + j) == 95 { j := j + 1 }
+        if i == na or j == nb { break }
+        alloc c := __peek8(a + S_DATA + i)
+        alloc d := __peek8(b + S_DATA + j)
+        if c >= 65 and c <= 90 { c := c + 32 }
+        if d >= 65 and d <= 90 { d := d + 32 }
+        if c != d { break }
+        i := i + 1
+        j := j + 1
+    }
+    if i == na and j == nb { return 2 }
+    # Of a name with one or two letters every other one is near.
+    if na < 3 or nb < 3 or na > nb + 1 or nb > na + 1 { return 0 }
+    i := 0
+    loop i < na and i < nb and __peek8(a + S_DATA + i) == __peek8(b + S_DATA + i) { i := i + 1 }
+    a := a + S_DATA + i
+    b := b + S_DATA + i
+    na := na - i
+    nb := nb - i
+    if na > nb { return __memcmp(a + 1, b, nb) == 0 }
+    if na < nb { return __memcmp(a, b + 1, na) == 0 }
+    if __memcmp(a + 1, b + 1, na - 1) == 0 { return 1 }
+    return na > 1 and __peek8(a) == __peek8(b + 1) and __peek8(a + 1) == __peek8(b) and __memcmp(a + 2, b + 2, na - 2) == 0
+}
+
+# The key of a dict that is probably meant by `name`, or 0. What the compiler has
+# named, with `__`, never is.
+proc rt_near_key(d, name) {
+    alloc best := 0
+    alloc how := 0
+    alloc e := __peek64(d + D_ENTRIES)
+    alloc end := e + __peek64(d + D_USED) * 32
+    loop e < end {
+        alloc key := __peek64(e)
+        if key != 0 and __peek16(key + S_DATA) != UNDERSCORES {
+            alloc n := rt_near(name, key)
+            if n > how {
+                best := key
+                how := n
+            }
+        }
+        e := e + 32
+    }
+    return best
+}
+
+# The dict under a key that the compiler has named, or 0.
+proc rt_dict_in(d, key) {
+    alloc e := rt_dict_find(d, key, rt_str_hash(key))
+    return e != 0 and __peek64(e + 24) == T_DICT ? __peek64(e + 16) : 0
+}
+
+# There is no `d.name`. Of an object the error says what it is, and one that nobody
+# catches says what was probably meant.
+proc rt_err_field(d, name) {
+    alloc cls := __peek32(d + D_CLASS) != 0 ? rt_dict_in(d, "__class__") : 0
+    alloc called := cls != 0 ? rt_dict_find(cls, "__name__", rt_str_hash("__name__")) : 0
+    if called != 0 and __peek64(called + 24) != T_STR { called := 0 }
+    if called == 0 and rt_try_top > 0 { return rt_key_error(name) }
+    alloc b := rt_buf_new()
+    if called != 0 {
+        rt_buf_str(b, __peek64(called + 16))
+        rt_buf_str(b, " has no field or method '")
+        rt_buf_str(b, name)
+        rt_buf_str(b, "'")
+    } else {
+        alloc plain := rt_key_missing(name)
+        rt_buf_str(b, plain)
+        rt_drop(T_STR, plain)
+    }
+    if rt_try_top == 0 and __peek64(d + D_LEN) < 1000 {
+        alloc other := rt_near_key(d, name)
+        alloc methods := other == 0 and cls != 0 ? rt_dict_in(cls, "__methods__") : 0
+        if methods != 0 { other := rt_near_key(methods, name) }
+        if other != 0 {
+            rt_buf_str(b, " (did you mean '")
+            rt_buf_str(b, other)
+            rt_buf_str(b, "'?)")
+        } elif cls == 0 {
+            rt_buf_way(b, name, DICT_WAYS)
+        }
+    }
+    return rt_throw("KeyError", rt_buf_finish(b))
 }
 
 proc rt_err_stack() {
@@ -1974,12 +2110,15 @@ proc rt_assert(tag, v) {
 # return address that lies in the program's code is looked up in the
 # tables native-x64.omg wrote: which proc, which file, which line.
 
-alloc TRACE_MAX := 1024
+# Of many calls a traceback shows this many of the outermost and as many of the
+# innermost, and says how many there are between them. As in the other runtimes.
+alloc TRACE_ENDS := 20
 
 # Where the error that was caught last came from: the places in the program's code
 # between the proc with the `try` and the one that raised it, from the inside out. One
 # that is raised again is shown with them, and not as if it began there. It is
-# known by the address of its text; nothing holds that for this.
+# known by the address of its text; nothing holds that for this. Others can be caught
+# before that, so the handler keeps the places (error_trail) and gives them back.
 alloc TRAIL_MAX := 32
 alloc rt_trail := 0
 alloc rt_trail_n := 0
@@ -2044,24 +2183,76 @@ proc rt_table_find(table, count, width, off) {
     return lo - 1
 }
 
-# Add the traceback line for the code address `pc`, if it is in the
-# program. Returns 1 when it added one.
-proc rt_trace_line(pc) {
+# Add the line `n` of the source file `path` as it stands there now, without
+# what it is indented by. Only `omg` running a program from its source does this:
+# the others have names in them that say nothing of where the source is, if it is
+# still anywhere.
+alloc TRACE_WIDE := 160                    # bytes of it
+
+proc rt_trace_source(path, n) {
+    if __peek8(path + S_DATA) != 47 and __peek8(path + S_DATA + 1) != 58 { return 0 }     # neither /... nor C:...
+    alloc about := rt_alloc(16)
+    alloc size := os_stat(OS_HERE, path, about) < 0 ? 0 : __peek64(about)
+    rt_free(about, 16)
+    # A pipe has no size. It has been read, and would be waited for.
+    if size <= 0 { return 0 }
+    alloc fd := os_open(OS_HERE, path, 0, 0)
+    if fd < 0 { return 0 }
+    alloc piece := rt_alloc(4096)
+    alloc b := rt_err_buf()
+    alloc have := 0
+    alloc cut := false
+    loop n > 0 {
+        alloc got := os_read(fd, piece, 4096)
+        if got <= 0 { break }
+        alloc i := 0
+        loop i < got and n > 0 {
+            alloc c := __peek8(piece + i)
+            i := i + 1
+            if c == 10 {
+                n := n - 1
+            } elif n == 1 and (have > 0 or c > 32) {
+                if have == 0 { rt_buf_str(b, "    ") }
+                if have >= TRACE_WIDE and c & 192 != 128 {
+                    n := 0                 # not in the middle of a letter
+                    c := 32
+                    cut := true
+                }
+                rt_buf_byte(b, c < 32 ? 32 : c)
+                have := have + 1
+            }
+        }
+    }
+    rt_free(piece, 4096)
+    os_close(fd)
+    loop have > 0 and __peek8(__peek64(b) + __peek64(b + 8) - 1) == 32 {
+        __poke64(b + 8, __peek64(b + 8) - 1)
+        have := have - 1
+    }
+    if cut { rt_buf_str(b, " ...") }
+    if have > 0 { rt_buf_byte(b, 10) }
+    return 0
+}
+
+# The row of the line table for the code address `pc`, or 0 where it is not a
+# line of the program. Line 0 is in a proc that the compiler wrote, as for
+# `x is C`.
+proc rt_trace_row(pc) {
     alloc off := pc - rt_code_at
-    if off < 0 or off >= __peek32(rt_prog_at + 96) {
-        return 0
-    }
-    alloc fi := rt_table_find(rt_prog_table(7), rt_prog(6), 20, off)
+    if off < 0 or off >= __peek32(rt_prog_at + 96) { return 0 }
     alloc li := rt_table_find(rt_prog_table(9), rt_prog(8), 12, off)
-    if fi < 0 or li < 0 {
-        return 0
-    }
+    if li < 0 { return 0 }
+    alloc row := rt_prog_table(9) + li * 12
+    return __peek32(row + 8) == 0 ? 0 : row
+}
+
+# Add the traceback line for the code address `pc`, if it is in the
+# program, and under it the line of the source where omg runs it.
+proc rt_trace_line(pc) {
+    alloc lrow := rt_trace_row(pc)
+    alloc fi := rt_table_find(rt_prog_table(7), rt_prog(6), 20, pc - rt_code_at)
+    if lrow == 0 or fi < 0 { return 0 }
     alloc name := rt_data_at + __peek32(rt_prog_table(7) + fi * 20 + 4)
-    alloc lrow := rt_prog_table(9) + li * 12
-    if __peek32(lrow + 8) == 0 {
-        # Line 0 is in a proc that the compiler wrote, as for `x is C`.
-        return 0
-    }
     alloc file := rt_data_at + __peek32(rt_prog_table(11) + __peek32(lrow + 4) * 4)
     alloc b := rt_err_buf()
     rt_buf_str(b, "  File \"")
@@ -2071,13 +2262,14 @@ proc rt_trace_line(pc) {
     rt_buf_str(b, ", in ")
     rt_buf_str(b, name)
     rt_buf_byte(b, 10)
-    return 1
+    if rt_prog_at != __sym("program") { rt_trace_source(file, __peek32(lrow + 8)) }
+    return 0
 }
 
 # `known`: is it an error that comes again, with its places in rt_trail?
 proc rt_traceback(bp, known) {
     rt_buf_str(rt_err_buf(), "Traceback (most recent call last):\n")
-    # Collect the return addresses, innermost first.
+    # Collect the return addresses that are lines, innermost first.
     alloc depth := 0
     alloc p := bp
     loop p != 0 {
@@ -2085,28 +2277,29 @@ proc rt_traceback(bp, known) {
         p := __peek64(p)
     }
     alloc pcs := rt_alloc(depth * 8 + 8)
-    alloc i := 0
+    depth := 0
     p := bp
     loop p != 0 {
-        __poke64(pcs + i * 8, __peek64(p + 8) - 1)
-        i := i + 1
+        alloc pc := __peek64(p + 8) - 1
+        if rt_trace_row(pc) != 0 {
+            __poke64(pcs + depth * 8, pc)
+            depth := depth + 1
+        }
         p := __peek64(p)
     }
-    alloc last := 0
-    if known {
-        loop last < depth and __ult(__peek64(pcs + last * 8) - rt_code_at, __peek32(rt_prog_at + 96)) == 0 {
-            last := last + 1
-        }
-        last := last + 1
-    }
-    # Outermost first, and no more than TRACE_MAX of the outermost.
-    alloc printed := 0
-    i := depth - 1
-    loop i >= last {
-        if printed < TRACE_MAX or i < 8 {
-            printed := printed + rt_trace_line(__peek64(pcs + i * 8))
-        }
+    # Outermost first. The one that is raised again is in the trail.
+    alloc last := known ? 1 : 0
+    alloc more := depth - last - 2 * TRACE_ENDS
+    alloc i := depth
+    loop i > last {
         i := i - 1
+        if i < last + TRACE_ENDS or i >= depth - TRACE_ENDS {
+            rt_trace_line(__peek64(pcs + i * 8))
+        } elif i == last + TRACE_ENDS {
+            rt_buf_str(rt_err_buf(), "  ... ")
+            rt_buf_int(rt_err_buf(), more)
+            rt_buf_str(rt_err_buf(), more == 1 ? " more call ...\n" : " more calls ...\n")
+        }
     }
     i := known ? rt_trail_n : 0
     loop i > 0 {
@@ -2608,7 +2801,7 @@ proc rt_call_prep(slot, n, owned) {
             obj := v
             v := rt_dict_callee(obj)
             if v == 0 {
-                return rt_type_error("cannot call non-function value")
+                return rt_err_kind(T_DICT, " is not a proc and cannot be called")
             }
             tag := T_CLOSURE
         } else {
@@ -2659,7 +2852,7 @@ proc rt_call_prep(slot, n, owned) {
         }
         return __peek64(v + C_CODE)
     }
-    return rt_type_error("cannot call non-function value")
+    return rt_err_kind(tag, " is not a proc and cannot be called")
 }
 
 # The same for `value.name(...)`, with the value in the slot, which has a
@@ -2690,7 +2883,7 @@ proc rt_method_prep(slot, name, n, site) {
     if e == 0 {
         alloc m := rt_method_of(d, name, h)
         if m == 0 {
-            rt_key_error(name)
+            rt_err_field(d, name)
         }
         # The object stays where it is and keeps its class, and that
         # the method.
@@ -2729,14 +2922,15 @@ proc rt_field_prep(slot, d, e, n) {
 
 proc rt_list_alloc(cap) {
     alloc l := rt_node_alloc(rt_bins + BIN_LIST, L_SIZE, T_LIST)
+    alloc items := 0
+    if cap > 0 {
+        if cap <= rt_quick() { items := rt_take(rt_bins + cap * 8) }
+        if items == 0 { items := rt_alloc(cap * 16) }
+    }
     __poke64(l, 1)
     __poke64(l + L_LEN, 0)
     __poke64(l + L_CAP, cap)
-    if cap > 0 {
-        __poke64(l + L_ITEMS, rt_alloc(cap * 16))
-    } else {
-        __poke64(l + L_ITEMS, 0)
-    }
+    __poke64(l + L_ITEMS, items)
     return l
 }
 
@@ -2781,15 +2975,15 @@ proc rt_list_build(p, n) {
         rt_collect()
     }
     alloc l := rt_list_alloc(n)
-    alloc items := __peek64(l + L_ITEMS)
-    alloc i := 0
-    loop i < n {
-        alloc src := p + (n - 1 - i) * 16
-        __poke64(items + i * 16, __peek64(src))
-        __poke64(items + i * 16 + 8, __peek64(src + 8))
-        i := i + 1
-    }
     __poke64(l + L_LEN, n)
+    alloc to := __peek64(l + L_ITEMS)
+    alloc from := p + n * 16
+    loop from > p {
+        from := from - 16
+        __poke64(to, __peek64(from))
+        __poke64(to + 8, __peek64(from + 8))
+        to := to + 16
+    }
     return l
 }
 
@@ -3168,58 +3362,9 @@ proc rt_index_put(index, mask, h, n) {
 }
 
 # The entry for `key` (a string with hash h), or 0. A number needs its hash
-# alone.
+# alone. The back end has the code for it (gen_lookup in native-x64.omg).
 proc rt_dict_find(d, key, h) {
-    alloc entries := __peek64(d + D_ENTRIES)
-    alloc index := __peek64(d + D_INDEX)
-    if index == 0 {
-        alloc e := entries
-        alloc end := entries + __peek64(d + D_LEN) * 32
-        loop e < end {
-            if __peek64(e + 8) == h {
-                if __peek64(e) == key or h >= HASH_NUMBER {
-                    return e
-                }
-                if rt_str_eq(__peek64(e), key) {
-                    return e
-                }
-            }
-            e := e + 32
-        }
-        return 0
-    }
-    alloc mask := __peek64(d + D_MASK)
-    alloc slot := __peek32(index + (h & mask) * 4)
-    if slot == 0 {
-        return 0
-    }
-    alloc first := entries + (slot - 1) * 32
-    if __peek64(first + 8) == h {
-        if __peek64(first) == key or h >= HASH_NUMBER {
-            return first
-        }
-        if rt_str_eq(__peek64(first), key) {
-            return first
-        }
-    }
-    alloc i := rt_second_place(h) & mask
-    loop true {
-        slot := __peek32(index + i * 4)
-        if slot == 0 {
-            return 0
-        }
-        alloc e := entries + (slot - 1) * 32
-        if __peek64(e + 8) == h {
-            if __peek64(e) == key or h >= HASH_NUMBER {
-                return e
-            }
-            if rt_str_eq(__peek64(e), key) {
-                return e
-            }
-        }
-        i := (i + 1) & mask
-    }
-    return 0
+    return __dict_find(d, key, h)
 }
 
 # Move a dict into room for `cap` entries (no fewer than it holds),
@@ -3455,6 +3600,7 @@ proc rt_dict_get(d, key) {
         if m != 0 {
             return rt_bind(d, m)
         }
+        if __peek32(d + D_CLASS) != 0 { rt_err_field(d, key) }
         rt_key_error(key)
     }
     alloc t := __peek64(e + 24)
@@ -3683,19 +3829,6 @@ proc rt_or(at, a, bt, b) {
 
 alloc INT_MIN := -9223372036854775807
 
-proc rt_convert_error(tag, target) {
-    alloc what := "none"
-    if tag == T_LIST or tag == T_BYTES { what := "list" }
-    if tag == T_DICT { what := "dict" }
-    if tag == T_CLOSURE { what := "function" }
-    alloc b := rt_buf_new()
-    rt_buf_str(b, "cannot convert ")
-    rt_buf_str(b, what)
-    rt_buf_str(b, " to ")
-    rt_buf_str(b, target)
-    return rt_throw("TypeError", rt_buf_finish(b))
-}
-
 # Parse a whole string as a decimal integer. Returns 1 and leaves the
 # number in rt_parsed, or returns 0.
 alloc rt_parsed := 0
@@ -3754,9 +3887,9 @@ proc rt_as_int(tag, v) {
         if rt_parse_int(v) {
             return rt_parsed
         }
-        return rt_throw3("TypeError", "Invalid literal for int(): '", T_STR, v, "'")
+        return rt_throw3("TypeError", "cannot make an Int of '", T_STR, v, "'")
     }
-    return rt_convert_error(tag, "int")
+    return rt_err_kind(tag, " is not a number")
 }
 
 # The same as the bits of a double.
@@ -3771,9 +3904,9 @@ proc rt_as_float(tag, v) {
         if rt_parse_float(v) {
             return rt_parsed
         }
-        return rt_throw3("TypeError", "Invalid literal for float(): '", T_STR, v, "'")
+        return rt_throw3("TypeError", "cannot make a Float of '", T_STR, v, "'")
     }
-    return rt_convert_error(tag, "float")
+    return rt_err_kind(tag, " is not a number")
 }
 
 proc rt_zero_division() {
@@ -4044,6 +4177,15 @@ proc rt_bnot(tag, v) {
     return ~rt_as_int(tag, v)
 }
 
+proc rt_err_order(at, bt) {
+    alloc b := rt_buf_new()
+    rt_buf_kind(b, at)
+    rt_buf_str(b, " and ")
+    rt_buf_kind(b, bt)
+    rt_buf_str(b, " have no order")
+    return rt_throw("TypeError", rt_buf_finish(b))
+}
+
 # Ordering: -1, 0 or 1. Two strings compare by bytes; otherwise both
 # sides must be numbers.
 proc rt_compare(at, a, bt, b) {
@@ -4071,7 +4213,7 @@ proc rt_compare(at, a, bt, b) {
         # Unordered (a NaN): every ordering test is false.
         return 2
     }
-    return rt_type_error("cannot order-compare these values")
+    return rt_err_order(at, bt)
 }
 
 proc rt_lt(at, a, bt, b) {
@@ -4173,11 +4315,8 @@ proc rt_index_any(bt, base, it, idx) {
         rt_tag := T_STR
         return rt_str_char_at(base, real)
     }
-    if (bt == T_LIST or bt == T_STR or bt == T_BYTES) and it == T_FLOAT {
-        return rt_type_error("list/string index must be an integer, not a float")
-    }
-    if bt == T_NONE { return rt_type_error("none is not indexable") }
-    return rt_throw3("TypeError", "", bt, base, " is not indexable")
+    if bt == T_LIST or bt == T_STR or bt == T_BYTES { return rt_err_index(bt, it) }
+    return rt_err_kind(bt, " cannot be indexed")
 }
 
 # The number that is in `many` items of the byte list b from at + first on.
@@ -4256,7 +4395,7 @@ proc rt_field_get(d, name, site) {
         if m != 0 {
             return rt_bind(d, m)
         }
-        rt_key_error(name)
+        rt_err_field(d, name)
     }
     alloc t := __peek64(e + 24)
     alloc v := __peek64(e + 16)
@@ -4282,14 +4421,39 @@ proc rt_index_at(bt, base, name, site) {
     return rt_index(bt, base, T_STR, name)
 }
 
+# How it is written here what other languages have as a method of a value:
+# "name=how it is written;", one after the other.
+alloc LIST_WAYS := "append=append(xs, value);push=append(xs, value);add=append(xs, value);length=length(xs);len=length(xs);size=length(xs);count=length(xs);pop=list_pop(xs);join=list_join(xs, \", \");contains=value in xs;includes=value in xs;sort=list.sort(xs), from std/list.omg;map=list.map(xs, f), from std/list.omg;filter=list.filter(xs, f), from std/list.omg;reverse=list.reverse(xs), from std/list.omg;"
+alloc TEXT_WAYS := "length=length(s);len=length(s);size=length(s);find=str_find(s, part);index=str_find(s, part);indexOf=str_find(s, part);contains=str_find(s, part) >= 0;includes=str_find(s, part) >= 0;split=str.split(s, part), from std/str.omg;upper=str.to_upper(s), from std/str.omg;toUpperCase=str.to_upper(s), from std/str.omg;lower=str.to_lower(s), from std/str.omg;toLowerCase=str.to_lower(s), from std/str.omg;trim=str.trim(s), from std/str.omg;strip=str.trim(s), from std/str.omg;replace=str.replace_all(s, a, b), from std/str.omg;startswith=s[:length(part)] == part;startsWith=s[:length(part)] == part;endswith=str.ends_with(s, part), from std/str.omg;endsWith=str.ends_with(s, part), from std/str.omg;"
+alloc DICT_WAYS := "keys=dict_keys(d);length=length(d);size=length(d);len=length(d);has=has_key(d, key);contains=has_key(d, key);delete=dict_delete(d, key);remove=dict_delete(d, key);"
+
+proc rt_buf_way(b, name, ways) {
+    alloc at := ways + S_DATA
+    alloc end := at + __peek64(ways + S_BYTES)
+    alloc n := __peek64(name + S_BYTES)
+    loop at < end {
+        alloc text := at
+        loop __peek8(text) != 61 { text := text + 1 }
+        alloc stop := text
+        loop __peek8(stop) != 59 { stop := stop + 1 }
+        if text - at == n and __memcmp(at, name + S_DATA, n) == 0 {
+            rt_buf_str(b, " (it is written ")
+            rt_buf_add(b, text + 1, stop - text - 1)
+            return rt_buf_str(b, ")")
+        }
+        at := stop + 1
+    }
+    return 0
+}
+
 proc rt_attr_error(bt, name) {
-    alloc what := "value"
-    if bt == T_STR { what := "string" }
     alloc b := rt_buf_new()
-    rt_buf_str(b, what)
-    rt_buf_str(b, " has no attribute '")
+    rt_buf_kind(b, bt)
+    rt_buf_str(b, " has no field or method '")
     rt_buf_str(b, name)
     rt_buf_str(b, "'")
+    if bt == T_LIST or bt == T_BYTES { rt_buf_way(b, name, LIST_WAYS) }
+    if bt == T_STR { rt_buf_way(b, name, TEXT_WAYS) }
     return rt_throw("TypeError", rt_buf_finish(b))
 }
 
@@ -4318,7 +4482,8 @@ proc rt_store_index(bt, base, it, idx, vt, v) {
     if bt == T_DICT {
         return rt_dict_store(base, it, idx, vt, v)
     }
-    return rt_type_error("cannot index-assign this value")
+    if bt == T_LIST or bt == T_BYTES { return rt_err_index(bt, it) }
+    return rt_err_kind(bt, bt == T_STR ? " cannot be changed" : " cannot be indexed")
 }
 
 # d.name := v with the entry noted, if d has that key and may be written.
@@ -4390,9 +4555,10 @@ proc rt_store_attr(bt, base, vt, v, name) {
         return rt_dict_store(base, T_STR, name, vt, v)
     }
     alloc b := rt_buf_new()
-    rt_buf_str(b, "cannot set attribute '")
+    rt_buf_kind(b, bt)
+    rt_buf_str(b, " has no fields: '")
     rt_buf_str(b, name)
-    rt_buf_str(b, "' on this value")
+    rt_buf_str(b, "' cannot be set")
     return rt_throw("TypeError", rt_buf_finish(b))
 }
 
