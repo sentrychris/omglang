@@ -143,6 +143,14 @@ static void bare_set_screen(int b) {
     drm.shown = b;
 }
 
+/* Without a picture Linux sends the panel to sleep, takes its power away and stops the
+ * clocks behind it. Nobody draws meanwhile: the program waits in bare_wait_dark. */
+static void bare_screen(int on) {
+    if (on) { bare_set_screen(drm.next >= 0 ? drm.next : drm.shown); return; }
+    struct drm_mode_crtc none = { .crtc_id = drm.crtc };
+    if (bare_ioctl(bare.fd, DRM_IOCTL_MODE_SETCRTC, &none) < 0) bare_say("the screen stays on: %s", strerror(errno));
+}
+
 static void bare_show_buffer(BareBuffer *buf) {
     int b = (int)(buf - bare.buf);
     if (b == drm.shown) { bare_changed(buf); return; }
