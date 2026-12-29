@@ -67,9 +67,11 @@ register `0x07000114`. U-Boot then sets 1.1 V for both, as its device tree says;
 
 Closing the lid makes the handheld dark, quiet and slow; it does not sleep yet, with
 neither system. After ten minutes, and with the power key, the program saves the game and
-switches off. It also keeps the place in the game (`save/omgos/carry_on.state`), and the
-next start goes on there, once. From 5 % of the battery on it keeps the place every two
-minutes. When the save has changed since, the place is dropped: the save counts.
+switches off. The same happens when nobody presses a button for ten minutes: the log of a
+real one showed the list of games lit for two hours, for a fifth of the battery. The
+program keeps the place in the game (`save/omgos/carry_on.state`), and the next start goes
+on there, once. From 5 % of the battery on it keeps the place every two minutes. When the
+save has changed since, the place is dropped: the save counts.
 
 A card that is pulled out during a game can be put back, and what was not saved
 meanwhile is saved then.
