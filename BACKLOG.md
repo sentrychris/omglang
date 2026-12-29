@@ -39,7 +39,7 @@ items stay in the list for later.
 
 | Lane | On branches | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
-| L | L24, L31, L33, L52, L53, L60 to L68, L71, L74 to L81 | **To bring to `main` what waits** ([in this order](docs/handoff/waiting/README.md#what-to-do-in-order-of-value)); after that [what OMG lacks for production](docs/handoff/waiting/production-gaps.md); L59 is small |
+| L | L24, L31, L33, L52, L53, L60 to L68, L75 to L81 | **To bring to `main` what waits** ([in this order](docs/handoff/waiting/README.md#what-to-do-in-order-of-value)); after that [what OMG lacks for production](docs/handoff/waiting/production-gaps.md); L59 is small |
 | T | shorter test runs (T37) | |
 
 **Numbers.** New items take the next free one: L82, K67, D9, G74, I14, T44, P3.
@@ -64,22 +64,20 @@ Those below them that are not in this list are given out, to work on branches. N
 | L52 | M | taken | **Faster compiled programs**, each step measured with the programs in `benchmarks/`, and [beside other languages](benchmarks/README.md#beside-other-languages) |
 | L53 | M | taken | **Mistakes in the compiler**: programs made at random have to do the same on the VM and in all three back ends |
 | L60 | M | taken | **OMG easy to learn** ([milestone 8](ROADMAP.md#8-a-language-for-production)). The [guide](docs/guide/README.md) and the pages of the library are there. Next: pages about the web, when HTTP is in `std/`, and what newcomers stumble over |
-| L61 | L | taken | **Types for everything that has a name** ([decision 75](docs/adr/0075-types-for-whole-programs.md)). Names for types and types of procs are there; next: fields, lists of something, interfaces; checked before running, and used for speed |
-| L62 | L | taken | **Several things at once**: tasks that wait beside each other, time limits, stopping them, and work on all processors |
+| L61 | L | taken | **Types for everything that has a name** ([decision 75](docs/adr/0075-types-for-whole-programs.md)). Names for types, types of procs and of fields are there; next: interfaces, type parameters; checked before running, and used for speed |
+| L62 | L | taken | **Several things at once** ([decision 76](docs/adr/0076-tasks.md)): tasks that wait beside each other, time limits, stopping them, and work on all processors. The first of five steps is there, coroutines in every back end; an object that holds its own coroutine is never given back once that has begun and not ended |
 | L63 | L | taken | **The standard library**: one style, databases, logging, and what else real programs need |
 | L64 | L | taken | **HTTP, TLS, WebSockets and compression in `std/`**, from what `tools/` has. The cryptography needs a review by somebody else before anybody should bet on it (K29) |
-| L65 | L | taken | **What the language lacks**: generators, operators for classes, big integers |
+| L65 | L | taken | **What the language lacks**: generators, arguments with names, patterns with names, big integers. `defer` and operators for classes are there |
 | L66 | M | taken | **Packages for the public**: `omg-pkg` takes them from Git repositories and publishes to a public list. The list itself is left: a repository `omg-packages` and two keys, which only the owner can make ([steps](docs/14-keeping-a-list.md)). Later, if somebody needs it: a list is fetched whole each time (12 MB at 20,000 versions), limits at run time on what a package may do, packages in a folder of a repository |
-| L67 | M | taken | **Windows, macOS and ARM as good as Linux on x86-64**, with tests on real machines. Macs with Intel processors have machine code; next: terminals and installers on Windows, windows and sound on macOS, Windows on ARM |
-| L68 | M | taken | **What the language promises**: a specification, a test for each sentence of it, what may change between versions, and when 1.0 comes |
-| L71 | M | taken | **Kinds of errors with parts** ([decision 93](docs/adr/0093-kinds-of-errors-have-parts.md)): `FileError.NotFound`, `NetError.Refused`. The compiler has them; the builtins and `std/` have to say which it was |
-| L74 | S | taken | **`omg --test` runs each proc whose name begins with `test_`**, and says what was expected and what came |
-| L75 | S | taken | **`omg --cover`**: which lines of a program its tests have run |
+| L67 | M | taken | **Windows, macOS and ARM as good as Linux on x86-64**, with tests on real machines. Macs with Intel processors and Windows on ARM have machine code; there are installers and packages, terminals on Windows, windows and sound on macOS. Left: dead keys (L31), the same programs measured on all systems, and accounts for publishing at winget, Homebrew, Scoop, the AUR (the owner) |
+| L68 | M | taken | **What the language promises**: [the specification](docs/spec/README.md), a test for each rule and [what stays between versions](docs/adr/0083-what-stays.md) are there. Left: `--check` says what is `# Outdated since`, and [what 1.0 lacks](docs/production.md) |
+| L75 | S | open | **`omg --cover` says which way an `if` went**, not only which statements ran |
 | L59 | S | open | **`udp_open` for one address only** (`connect`), so that the system keeps others out. `tools/names/real.omg` then uses it |
 | L24 | S | mostly finished | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own. Not measured again since large tables became data |
 | L38 | S | mostly finished | **A profiler that sees into shared libraries.** The other half, workers on Windows, is there |
 | L31 | S | open | **Dead keys in windows of the runtime.** On other X servers `´` and `e` make `e` in a program that uses `window_open`. Windows of the toolkit have them, and so does everything on the desktop of OMG |
-| L33 | S | Windows is finished, for gdb | **Debug information for macOS**, and lines for the runtime's own procs. Visual Studio's debugger reads another format and was not tried |
+| L33 | S | finished for gdb on Windows and lldb on macOS | **Lines for the runtime's own procs** in debug information. Visual Studio's debugger reads another format and was not tried |
 
 ## OMG OS
 
