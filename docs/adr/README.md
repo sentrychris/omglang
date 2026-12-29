@@ -86,7 +86,7 @@ replaced it.
 | [90](0090-a-place-is-a-line-and-a-column.md) | A place is a line and a column in one number, and each instruction has the place of what fails in it | accepted; built |
 | [91](0091-one-language-server.md) | One language server for every editor; VS Code carries it as JavaScript | accepted; built, tested in VS Code and Neovim |
 | [92](0092-the-debugger-on-every-system.md) | The debugger on every system: where machine code cannot be held, the bytecode interpreter runs the program | accepted; built, tested on Linux on x86-64, in Wine and in QEMU for ARM |
-| [93](0093-kinds-of-errors-have-parts.md) | A kind of error can have parts, and errors of the system say what they are | accepted; the compiler has it, the runtimes follow |
+| [93](0093-kinds-of-errors-have-parts.md) | A kind of error can have parts, and errors of the system say what they are | accepted; built, tested |
 | [94](0094-the-language-is-tested-first.md) | A change to the language is tested first with what it can break | accepted; built |
 | [95](0095-a-name-that-nothing-declares.md) | A name that nothing declares is an error before the program runs | accepted; built |
 | [96](0096-fields-of-one-object-are-found-together.md) | Several fields of one object are found together, in machine code | accepted; built |
