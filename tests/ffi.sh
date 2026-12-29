@@ -1653,6 +1653,10 @@ emit [co_run(task, "went on"), co_value(task)]
 EOF
         # ("run" interprets where there is no machine code)
         for ffi_way in run "$(omg_default_target)" c; do
+            if [ "$ffi_way" != c ] && [ -n "$FFI_LIBRARIES" ] && [ -z "$FFI_OWN_LIBRARIES" ]; then
+                echo "  skip  C called by coroutines ($ffi_way): the C compiler here is for another processor"
+                continue
+            fi
             ffi_co() { "$OMG_NATIVE" "$TMPDIR_TEST/ffi_coroutines.omg" "$FFI_CBLIB_PATH"; }
             if [ "$ffi_way" != run ]; then
                 "$OMG_NATIVE" --build "$TMPDIR_TEST/ffi_coroutines.omg" "$TMPDIR_TEST/ffi_coroutines_$ffi_way" --target "$ffi_way" >/dev/null 2>&1
