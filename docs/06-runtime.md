@@ -211,8 +211,8 @@ line. The output is the same Python-style trace as everywhere else:
 
 ```
 Traceback (most recent call last):
-  File "/path/to/foo.omg", line 12, in <module>
-  File "/path/to/foo.omg", line 7, in helper
+  File "/path/to/foo.omg", line 12, column 6, in <top-level>
+  File "/path/to/foo.omg", line 7, column 9, in helper
 ValueError: something went wrong
 ```
 
@@ -657,9 +657,9 @@ runtime produce:
 
 ```
 Traceback (most recent call last):
-  File "main.omg", line 5, in <top-level>
-  File "main.omg", line 12, in outer
-  File "main.omg", line 17, in inner
+  File "main.omg", line 5, column 6, in <top-level>
+  File "main.omg", line 12, column 25, in outer
+  File "main.omg", line 17, column 14, in inner
 IndexError: index 5 out of range for length 0
 ```
 
