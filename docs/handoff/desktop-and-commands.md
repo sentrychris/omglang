@@ -220,7 +220,11 @@ console disk. It does not exercise account creation.
   laid out, undo and drafts are found by the numbers of blocks. A value that is changed gets
   a new `model.number()`; forgetting that shows the old text on the page.
 - `lost` is a promise to the user. A reader that skips something counts it, and `texts.lost()` has a
-  sentence for it in all languages.
+  sentence for it in all languages. Whatever element or part it has never heard of counts by itself.
+- A window can go without a question, when the desktop crashes. `end()` in `window.omg` keeps what is
+  not saved then, and so do mail and the spreadsheet: `on_close` never means that somebody agreed.
+- `tools/lib/saving.omg` writes every document. The old one stays whole until the new one is on the disk, also
+  where it has to be written in place (a second name, somebody else's file).
 - Before a rule of the layout is changed, compare: `tests/writer/compare.py` over a few hundred
   documents, before and after, file by file. A rule that repairs one document often breaks ten. How LibreOffice
   lays something out is found quickest with a document of ten lines and the places of its words.
@@ -236,7 +240,8 @@ console disk. It does not exercise account creation.
 - In `.odt` what is to go stands in a list of its own, and rows of tables are an addition of
   LibreOffice to the format. How that is said was found by saving with LibreOffice and by giving it our files.
 - No file of it was opened in Word. Whoever has Word should do that first.
-- Left: checking of spelling, drawings and charts, cropping in the window. All
+- Left: checking of spelling (begun: dictionaries of Hunspell are read and words suggested, not in
+  the repository yet, see the backlog), drawings and charts, cropping in the window. All
   pictures of a long document stay in memory as pixels once they were seen (`paint.pixels`).
 
 **Spreadsheet** (`tools/sheet`, `tools/apps/sheets`, [decision 54](../adr/0054-a-spreadsheet.md))
