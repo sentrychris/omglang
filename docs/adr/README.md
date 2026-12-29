@@ -83,6 +83,7 @@ replaced it.
 | [80](0080-operators-for-classes.md) | A class can say what operators do with its objects; the compiler asks, the runtimes do not | accepted; built, tested |
 | [81](0081-packages-for-everybody.md) | Packages for everybody: Git repositories, and a list that needs no server | accepted; built, tested; the list is not set up |
 | [82](0082-the-same-omg-on-every-system.md) | The same OMG on every system, and one line that installs it | accepted; built, tested; windows on macOS and Windows on ARM are open |
+| [83](0083-what-stays.md) | What stays from version to version, and how something goes away | accepted; what holds from 1.0 on is a proposal |
 | [85](0085-defer.md) | `defer` does something when the block ends, whichever way | accepted; built, tested |
 | [90](0090-a-place-is-a-line-and-a-column.md) | A place is a line and a column in one number, and each instruction has the place of what fails in it | accepted; built |
 | [91](0091-one-language-server.md) | One language server for every editor; VS Code carries it as JavaScript | accepted; built, tested in VS Code and Neovim |
