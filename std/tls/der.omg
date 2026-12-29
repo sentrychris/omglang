@@ -1,0 +1,214 @@
+;;;omg
+
+# std/tls/der.omg: DER, the way certificates and keys are written (X.690). A part of std/tls.
+#
+#     alloc t := der.tlv(b, 0, length(b))          # [tag, from, to, start]: what it holds is b[from:to]
+#     for e in der.elements(b, t[1], t[2]) { ... }
+#     der.oid(b, e[1], e[2])                       # "1.2.840.10045.2.1"
+#     der.sequence([der.oid_of("2.5.4.3"), der.text("Ada")])          # bytes
+#
+# Bytes that make no sense are a ValueError. Everything here is read from strangers.
+
+proc broken() { raise("ValueError", "broken DER") }
+
+# --- reading --------------------------------------------------------------------------------
+
+# The element starting at pos: [tag, content start, content end,
+# where it starts], or none when it runs past `limit` or its length
+# is not written the one way DER allows, the shortest.
+proc tlv(b, pos: Int, limit: Int): [Int]? {
+    if pos + 2 > limit { return none }
+    alloc tag := b[pos]
+    alloc len := b[pos + 1]
+    alloc p := pos + 2
+    if len >= 0x80 {
+        alloc nb := len & 0x7F
+        if nb == 0 or nb > 4 or p + nb > limit { return none }
+        len := 0
+        alloc shortest := nb > 1 ? 1 << (8 * (nb - 1)) : 0x80
+        loop nb > 0 {
+            len := (len << 8) | b[p]
+            p += 1
+            nb -= 1
+        }
+        if len < shortest { return none }
+    }
+    if p + len > limit { return none }
+    return [tag, p, p + len, pos]
+}
+
+# The elements between `from` and `to`, one after another. Whoever asks for something short
+# says with `most` how many there can be: strangers could send megabytes of tiny ones.
+proc elements(b, from: Int, to: Int, most: Int := -1): [List] {
+    alloc out := []
+    alloc p := from
+    loop p < to {
+        alloc t := tlv(b, p, to)
+        if t == none or length(out) == most { broken() }
+        append(out, t)
+        p := t[2]
+    }
+    return out
+}
+
+# What the element t holds, if it has this tag.
+proc inside(b, t: [Int], tag: Int): [List] {
+    if t[0] != tag { broken() }
+    return elements(b, t[1], t[2])
+}
+
+# The one element that all of b is.
+proc only(b, tag: Int): [Int] {
+    alloc t := tlv(b, 0, length(b))
+    if t == none or t[0] != tag or t[2] != length(b) { broken() }
+    return t
+}
+
+# The bytes of a whole number above or equal to zero, highest first.
+# DER writes it in as few bytes as will do, with a zero in front when
+# the number would look negative without.
+proc whole(b, t: [Int]): [Int] {
+    alloc from := t[1]
+    alloc n := t[2] - from
+    if t[0] != 0x02 or n < 1 or b[from] >= 0x80 or n > 1 and b[from] == 0 and b[from + 1] < 0x80 { broken() }
+    return b[from:t[2]]
+}
+
+# An object identifier in the usual dotted form.
+proc oid(b, from: Int, to: Int): String {
+    if to <= from { return "" }
+    alloc parts := [f"{b[from] // 40}.{b[from] % 40}"]
+    alloc v := 0
+    alloc p := from + 1
+    loop p < to {
+        # no such number is that large, and this one would not fit
+        if v > 0xFFFFFFFFFF { broken() }
+        v := (v << 7) | (b[p] & 0x7F)
+        if b[p] < 0x80 {
+            append(parts, f"{v}")
+            v := 0
+        }
+        p += 1
+    }
+    return list_join(parts, ".")
+}
+
+# The first four bytes as a number.
+proc small(b, from: Int, to: Int): Int {
+    alloc v := 0
+    alloc p := from
+    loop p < to and p < from + 4 {
+        v := (v << 8) | b[p]
+        p += 1
+    }
+    return v
+}
+
+# Seconds since 1970 of a date in a certificate: "261105120000Z" or "20261105120000Z", in UTC and
+# to the second, as DER has it.
+proc time_of(b, t: [Int]): Int {
+    alloc wide := t[0] == 0x17 ? 2 : 4
+    alloc p := t[1]
+    if t[0] != 0x17 and t[0] != 0x18 or t[2] - p != wide + 11 or b[t[2] - 1] != 90 { broken() }
+    alloc year := _digits(b, p, wide)
+    if wide == 2 { year += year >= 50 ? 1900 : 2000 }
+    p += wide
+    alloc month := _digits(b, p, 2)
+    alloc day := _digits(b, p + 2, 2)
+    alloc [hour, minute, second] := [_digits(b, p + 4, 2), _digits(b, p + 6, 2), _digits(b, p + 8, 2)]
+    if month < 1 or month > 12 or day < 1 or day > 31 or hour > 23 or minute > 59 or second > 60 { broken() }
+    if month <= 2 {
+        year -= 1
+        month += 9
+    } else {
+        month -= 3
+    }
+    alloc era := year // 400
+    alloc yoe := year - era * 400
+    alloc doy := (153 * month + 2) // 5 + day - 1
+    alloc doe := yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return (era * 146097 + doe - 719468) * 86400 + hour * 3600 + minute * 60 + second
+}
+
+proc _digits(b, at: Int, count: Int): Int {
+    alloc v := 0
+    for i in at..at + count {
+        if b[i] < 48 or b[i] > 57 { broken() }
+        v := v * 10 + b[i] - 48
+    }
+    return v
+}
+
+# [year, month, day] of a moment.
+proc day_of(secs: Int): [Int] {
+    alloc z := secs // 86400 + 719468
+    alloc era := z // 146097
+    alloc doe := z - era * 146097
+    alloc yoe := (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    alloc doy := doe - (365 * yoe + yoe // 4 - yoe // 100)
+    alloc mp := (5 * doy + 2) // 153
+    alloc month := mp + 3
+    alloc year := yoe + era * 400
+    if month > 12 {
+        month -= 12
+        year += 1
+    }
+    return [year, month, doy - (153 * mp + 2) // 5 + 1]
+}
+
+# --- writing --------------------------------------------------------------------------------
+
+# An element from its tag and what it holds.
+proc element(tag: Int, body: [Int]): [Int] {
+    alloc n := length(body)
+    alloc head := n < 128 ? [tag, n] : n < 256 ? [tag, 0x81, n] : n < 65536 ? [tag, 0x82, n >> 8, n & 0xFF] : [tag, 0x83, n >> 16, (n >> 8) & 0xFF, n & 0xFF]
+    return to_bytes(head) + body
+}
+
+proc _joined(parts: [List]): [Int] {
+    alloc out := to_bytes([])
+    for part in parts { out := out + part }
+    return out
+}
+
+proc sequence(parts: [List]): [Int] { return element(0x30, _joined(parts)) }
+proc set(part: [Int]): [Int] { return element(0x31, part) }
+
+# A whole number that is not negative, from its bytes, highest first.
+proc number(b: [Int]): [Int] {
+    alloc from := 0
+    loop from < length(b) - 1 and b[from] == 0 { from += 1 }
+    b := b[from:]
+    return element(2, b[0] >= 128 ? to_bytes([0]) + b : b)
+}
+
+proc bits(b: [Int], unused: Int := 0): [Int] { return element(3, to_bytes([unused]) + b) }
+proc octets(b: [Int]): [Int] { return element(4, b) }
+proc text(s: String): [Int] { return element(0x0C, string_bytes(s)) }
+
+proc oid_of(dotted: String): [Int] {
+    alloc parts := [0]
+    for c in dotted { if c == "." { append(parts, 0) } else { parts[length(parts) - 1] := parts[length(parts) - 1] * 10 + int(c) } }
+    alloc out := to_bytes([])
+    for v in [parts[0] * 40 + parts[1], *parts[2:]] {
+        alloc one := [v & 127]
+        v >>= 7
+        loop v > 0 {
+            one := [(v & 127) | 128, *one]
+            v >>= 7
+        }
+        out := out + one
+    }
+    return element(6, out)
+}
+
+# A moment in seconds since 1970, as certificates have it.
+proc time(secs: Int): [Int] {
+    alloc [year, month, day] := day_of(secs)
+    alloc rest := secs % 86400
+    alloc s := year < 2050 ? "" : _two(year // 100)
+    for v in [year % 100, month, day, rest // 3600, rest // 60 % 60, rest % 60] { s := s + _two(v) }
+    return element(year < 2050 ? 0x17 : 0x18, string_bytes(s + "Z"))
+}
+
+proc _two(v: Int): String { return v < 10 ? f"0{v}" : f"{v}" }
