@@ -23,8 +23,8 @@ computer: `workers.map(items, work)`.
 
 ## Several things at once
 
-A server answers many people, and a program that fetches ten pages need not wait for one after
-the other. [`std/tasks`](../std/tasks.md) does that; [the language tour](../03-language-tour.md#several-things-at-once)
+Tasks do more than [ask many servers](10-from-the-web.md#many-at-once): they wait for programs beside
+each other, end what takes too long, and hand values on. [`std/tasks`](../std/tasks.md) has all of it; [the language tour](../03-language-tour.md#several-things-at-once)
 shows how.
 
 ## Programs of others, in C
