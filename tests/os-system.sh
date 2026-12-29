@@ -137,7 +137,7 @@ oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --add "$O
 assert_eq "the disk is built" "0" "$?"
 [ -e "$OSS_W/os.img" ] || { echo "$oss_said" | tail -n 20; kill "$OSS_PRINTER"; end_suite; }
 # Where a program or a file of others is, the licence that lets us give it away has to be too.
-for path in $(cd tools/wifi/firmware && for f in *.bin *.ucode *-LICENSE.txt; do echo "tools/wifi/firmware/$f:usr/lib/firmware/$f"; done) \
+for path in $(cd tools/wifi/firmware && for f in *.bin *.ucode *.pnvm *-LICENSE.txt; do echo "tools/wifi/firmware/$f:usr/lib/firmware/$f"; done) \
     tools/bluetooth/firmware/ibt-17-16-1.sfi:usr/lib/firmware/intel/ibt-17-16-1.sfi tools/bluetooth/firmware/ibt-LICENSE.txt:usr/lib/firmware/intel/ibt-LICENSE.txt \
     tools/video/AV1-PATENTS.txt:usr/share/licenses/av1/PATENTS.txt; do
     oss_image get "$OSS_W/os.img" "${path#*:}" "$OSS_W/got" > /dev/null 2>&1 && cmp "${path%:*}" "$OSS_W/got" || echo "${path#*:}"
