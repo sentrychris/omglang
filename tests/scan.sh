@@ -40,7 +40,7 @@ build_part() {
     "$OMG_NATIVE" --check "$1.omg" > "$2.check" 2>&1
     "$OMG_NATIVE" --build "$1.omg" "$2" > "$2.build" 2>&1
 }
-PARTS=(tools/scan/scan tools/print/usb/usb_printers tests/scan/{parts,scanner,dialog_test} tests/print/{names,printer,usb_test} tests/usb/stand_in)
+PARTS=(tools/scan/scan tools/print/print tools/print/usb/usb_printers tests/scan/{parts,scanner,dialog_test} tests/print/{names,printer,usb_test} tests/usb/stand_in)
 JOBS=""
 for part in "${PARTS[@]}"; do
     build_part "$part" "$W/bin/${part##*/}" &
@@ -54,6 +54,9 @@ done
 mv "$W/bin/scan" "$W/bin/omg-scan"
 ln -s omg-scan "$W/bin/scan"
 ln -s omg-scan "$W/bin/scanners"
+# Who copies has what prints beside it.
+mv "$W/bin/print" "$W/bin/omg-print"
+ln -s omg-print "$W/bin/printers"
 SCAN="$W/bin/scan" SCANNERS="$W/bin/scanners"
 
 # === The parts ==============================================================
@@ -197,9 +200,89 @@ assert_eq "one that says nothing about how it is" "t.pdf: 1 page" "$(trouble mut
 assert_eq "one that never answers when there is no other page" "t.pdf: 1 page" "$(trouble hangs 0)"
 assert_eq "a PDF where a picture should be" "scan: The scanner sent something that is no picture." "$(trouble pdf 0)"
 assert_eq "nonsense" "scan: What answers there is no scanner." "$(trouble garbage 0)"
-assert_eq "a password" "scan: The scanner wants a password, which this cannot give it." "$(trouble password 0)"
-assert_eq "only over TLS" "scan: The scanner only speaks over TLS, with a certificate that nobody has signed." "$(trouble tls 0)"
+# A password. `answers NAME PASSWORD...` is who answers the questions, as with ssh.
+answers() {
+    printf '%s\n' "$@" > "$W/answers"
+    printf '#!/bin/bash\necho "$1" >> "%s"\nhead -n 1 "%s"\nsed -i 1d "%s"\n' "$W/questions" "$W/answers" "$W/answers" > "$W/askpass.sh"
+    chmod +x "$W/askpass.sh"
+    : > "$W/questions"
+    : > "$T/log"
+}
+who() { SSH_ASKPASS="$W/askpass.sh" SSH_ASKPASS_REQUIRE=force trouble "$@"; }
+assert_eq "a password, and nobody there who knows it" "scan: others in this network could read the password, because the scanner does not encrypt it
+scan: The scanner wants a password." "$(SSH_ASKPASS_REQUIRE=never setsid -w bash -c "$(declare -f trouble); $(declare -p T O SCAN SCANNER); trouble password 0" < /dev/null)"
+answers ada engine
+assert_eq "a password that everybody in the network can read" "scan: others in this network could read the password, because the scanner does not encrypt it
+t.pdf: 2 pages" "$(who password 2)"
+assert_eq "is asked for once" "Name for $SCANNER, if it wants one: |Password for $SCANNER: " "$(paste -sd '|' "$W/questions")"
+for way in digest sha; do
+    answers ada engine
+    assert_eq "one that nobody can read ($way)" "t.pdf: 3 pages" "$(who $way 3)"
+    assert_eq "is right at once, also when the scanner wants its newest word" "2 0" "$(grep -c . "$W/questions") $(grep -c "wrong password" "$T/log")"
+done
+answers ada motor ada engine
+assert_eq "a wrong one, and then the right one" "scan: The scanner does not take this password.
+t.pdf: 1 page" "$(who digest 0)"
+answers ada a ada b ada c ada d
+assert_eq "it is not asked for without an end" "scan: The scanner does not take this password. x4 2" "$(who digest 0 | uniq -c | sed 's/^ *\([0-9]*\) \(.*\)/\2 x\1/') $(grep -c . "$W/answers")"
+answers ada engine
+assert_eq "one that everybody may ask what it can do" "t.pdf: 1 page" "$(who "digest job" 0)"
+assert_eq "one that wants something unknown" "scan: The scanner wants a password in a way that is not known here." "$(who strange 0)"
+assert_eq "no password in an address" "no name and no password belong in the address of a scanner, it asks for them" "$("$SCAN" -d escl://ada:engine@127.0.0.1/eSCL "$O/t.pdf" 2>&1 | sed 's/.*eSCL: //')"
+assert_eq "and it is written down nowhere" "" "$(grep -rl -e engine -e YWRhOmVuZ2luZQ "$HOME" "$W/tmp")"
+
+# TLS, with a certificate that the scanner has made itself.
+if command -v openssl > /dev/null && command -v python3 > /dev/null; then
+    for name in old new; do
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3 -subj "/CN=Made Up $name" -keyout "$W/$name.key" -out "$W/$name.pem" 2> /dev/null
+    done
+    # tls_start <certificate> [port]: sets TLS_PORT and TLS_PID
+    tls_start() {
+        local try
+        for try in 1 2 3 4 5; do
+            TLS_PORT=${2:-$((20000 + RANDOM % 12000))}
+            python3 tests/scan/tls.py "$PORT" "$W/$1.pem" "$W/$1.key" "$TLS_PORT" > "$W/tls.out" 2>&1 &
+            TLS_PID=$!
+            wait_for . cat "$W/tls.out"
+            [ "$(cat "$W/tls.out")" = ready ] && break
+            kill "$TLS_PID" 2> /dev/null
+        done
+        echo "$TLS_PORT" > "$T/tls"
+    }
+    sum_of() { openssl x509 -in "$W/$1.pem" -noout -fingerprint -sha256 | sed 's/.*=//' | tr A-F a-f; }
+    NOTED="$HOME/.config/omg/certificates.toml"
+    tls_start old
+    : > "$T/log"
+    assert_eq "one that sends everybody to TLS" "t.pdf: 2 pages" "$(trouble tls 2)"
+    assert_eq "gets nothing without it but the first question" "1 0" "$(grep -c '^[A-Z]* [^ ]*$' "$T/log") $(grep -A1 '^[A-Z]* [^ ]*$' "$T/log" | grep -c "^  2")"
+    assert_eq "its certificate is written down" "[\"127.0.0.1:$TLS_PORT\"] sha256 = \"$(sum_of old)\"" "$(xargs -d '\n' < "$NOTED")"
+    assert_eq "with the address" "Address:     escls://127.0.0.1:$TLS_PORT/eSCL
+Certificate: $(sum_of old)" "$("$SCANNERS" show | grep -e Address -e Certificate)"
+    answers ada engine
+    assert_eq "a password goes the same way, and others cannot read it" "t.pdf: 1 page" "$(who "tls password" 0)"
+    answers ada engine
+    assert_eq "but not without TLS any more" "scan: The scanner wants the password without TLS, which it had before. It is not sent." "$(who password 0 | grep -v "others in")"
+    assert_eq "really not" "0" "$(grep -c "the wrong\|  200" "$T/log")"
+    kill "$TLS_PID"
+    wait "$TLS_PID" 2> /dev/null
+    # Another device at the same place
+    tls_start new "$TLS_PORT"
+    assert_eq "another certificate at the same place" "scan: The scanner shows another certificate than before." "$(trouble tls 0)"
+    assert_eq "the list says it too" "has another certificate" "$("$SCANNERS" add "escls://127.0.0.1:9/eSCL" 2> /dev/null; printf '\n[scanner.Changed]\nuri = "%s"\n' "$SCANNER" >> "$HOME/.config/omg/scanners.toml"; "$SCANNERS" 2> /dev/null | sed -n 's/.*Changed *\(has another certificate\).*/\1/p')"
+    assert_eq "until somebody says that it is right" "$SCANNER is the one with the certificate $(sum_of new)" "$("$SCANNERS" trust "$SCANNER" 2>&1)"
+    assert_eq "then it scans" "t.pdf: 1 page" "$(trouble tls 0)"
+    kill "$TLS_PID"
+    wait "$TLS_PID" 2> /dev/null
+    before="$(cat "$NOTED")"
+    assert_contains "nobody is there who could show one" "Connection refused" "$("$SCANNERS" trust "$SCANNER" 2>&1)"
+    assert_eq "then nothing is forgotten" "$before" "$(cat "$NOTED")"
+    "$SCANNERS" remove Changed
+else
+    echo "  - TLS is not tested: that needs openssl and python3"
+fi
 echo single > "$T/mood"
+rm -f "$O/t.pdf"
+: > "$T/log"
 "$SCAN" -s glass "$O/t.pdf" > "$W/stopped.txt" 2>&1 &
 pid=$!
 wait_for slowly cat "$T/log"
@@ -247,6 +330,42 @@ assert_eq "and becomes the usual one" "Attic $ALL" "$("$SCANNERS" default attic;
 assert_eq "a name that looks like an address" "Roof: left: $STACK" "$("$SCANNERS" add "Roof: left" 2>&1)"
 kill "$NAMES_PID"
 export OMG_NAMES_PORT=9
+
+# === Copies =================================================================
+section "Scanning: copies"
+export OMG_PRINT_STATE="$W/queue"
+printer_start() {
+    local try
+    mkdir -p "$W/$1"
+    for try in 1 2 3 4 5; do
+        PRINTER_PORT=$((20000 + RANDOM % 12000))
+        "$W/bin/printer" "$PRINTER_PORT" "$W/$1" "$2" > "$W/$1.out" 2>&1 < /dev/null &
+        wait_for ready cat "$W/$1/log" && return 0
+    done
+}
+PRINTERS="$W/bin/printers"
+mv "$W/bin/omg-print" "$W/bin/away"
+assert_eq "without the program that prints" "scan: there is no omg-print on this machine, which prints" "$(PATH=/none "$SCAN" -d "$ALL" -c 2>&1)"
+mv "$W/bin/away" "$W/bin/omg-print"
+assert_contains "there is no printer, which it says before paper moves" "scan: it cannot be printed: no printer is chosen" "$("$SCAN" -d "$ALL" -c 2>&1)"
+printer_start copies office
+"$PRINTERS" add "ipp://127.0.0.1:$PRINTER_PORT/ipp/print" Office > /dev/null
+echo 0 > "$W/all/paper"
+assert_eq "what lies on the glass, twice" "request id is Office-1 (1 file(s))" "$(cd "$O" && "$SCAN" -d "$ALL" -c -n 2 -r 100 2> /dev/null)"
+wait_for "it has all of document 1" cat "$W/copies/log"
+assert_contains "the printer gets it" "copies=2" "$(cat "$W/copies/log")"
+echo 2 > "$W/all/paper"
+assert_eq "from both sides to both sides, and into a file too" "request id is Office-2 (1 file(s))
+$O/copied.pdf: 4 pages" "$("$SCAN" -d "$ALL" -c -s both -g -r 100 -P office "$O/copied.pdf" 2> /dev/null)"
+wait_for "it has all of document 2" cat "$W/copies/log"
+assert_contains "on both sides" "sides=two-sided-long-edge" "$(cat "$W/copies/log")"
+printer_start plain photo
+"$PRINTERS" add "ipp://127.0.0.1:$PRINTER_PORT/ipp/print" Photos > /dev/null
+echo 1 > "$W/all/paper"
+assert_eq "a printer that cannot do that" "scan: Photos prints on one side only" "$("$SCAN" -d "$ALL" -q -c -s both -r 100 -P photos 2>&1)"
+assert_eq "without copies there is nothing to count" "scan: -P and -n are for copies, with -c" "$("$SCAN" -d "$ALL" -n 2 "$O/none.pdf" 2>&1 | head -n 1)"
+assert_eq "nothing is saved that nobody wanted, and nothing is left" "" "$(ls "$W/tmp"; ls "$O" | grep -e Copy -e none)"
+unset OMG_PRINT_STATE
 
 # On USB, behind the service that looks after printers there: one that prints and scans, and
 # one that only scans.
