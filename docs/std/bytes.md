@@ -27,6 +27,8 @@ files, and the memory of a PC) or with the highest first (`_be`, big-endian: net
 | [`from_hex`](#from_hex) | The bytes that hexadecimal digits stand for, large or small ones. |
 | [`base64_encode`](#base64_encode) | Bytes in Base64 (RFC 4648), with `=` at the end where it is needed: letters and digits that pass where only text may, four for three bytes. |
 | [`base64_decode`](#base64_decode) | The bytes that a text in Base64 stands for. |
+| [`utf8_error`](#utf8_error) | Where bytes stop being a text in UTF-8: the place of the first one that cannot stand there, or -1 when all of them are a text. |
+| [`utf8_text`](#utf8_text) | The text that bytes are in UTF-8, with the sign U+FFFD, a question mark in a black diamond, in place of what is none, as browsers show it. |
 | [`read_u16_le`](#read_u16_le) | The number in the 2 bytes from `off` on, lowest first. |
 | [`read_u16_be`](#read_u16_be) | The number in the 2 bytes from `off` on, highest first. |
 | [`read_u32_le`](#read_u32_le) | The number in the 4 bytes from `off` on, lowest first. |
@@ -105,6 +107,33 @@ letter that does not belong there, or an end that is missing, is a `ValueError`.
 bytes_to_string(bytes.base64_decode("QWRh")) # "Ada"
 bytes.base64_decode("QWR")                 # ValueError
 bytes.base64_decode("_wA", true)           # to_bytes([255, 0])
+```
+
+## utf8_error
+
+```omg
+bytes.utf8_error(b: List | String, from: Int := 0): Int
+```
+
+Where bytes stop being a text in UTF-8: the place of the first one that cannot stand there, or
+-1 when all of them are a text. `bytes_to_string` does not look.
+
+```omg
+bytes.utf8_error("Müller")                 # -1
+bytes.utf8_error([77, 252, 108, 108])      # 1
+```
+
+## utf8_text
+
+```omg
+bytes.utf8_text(b: List | String): String
+```
+
+The text that bytes are in UTF-8, with the sign U+FFFD, a question mark in a black diamond, in place
+of what is none, as browsers show it.
+
+```omg
+bytes.utf8_text([77, 252, 108, 108]) == "M\u{FFFD}ll"   # true
 ```
 
 ## read_u16_le
