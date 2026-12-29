@@ -1,0 +1,529 @@
+;;;omg
+
+# tools/spell/check.omg: is a word written as its language wants it?
+#
+#     alloc c := check.Checker(book.Book(bytes))
+#     c.right("trees")                           # true
+#
+# A word is right when it is in the dictionary, when affixes make it out of one that is, or when it is joined from
+# several, if the language does so ("Dampfschiff"). What may be done with a word its flags say, see hunspell.omg. The
+# answers are meant to be those of Hunspell, which is what the dictionaries were made with: tests/spell
+# compares them. Its manual page says what each rule means; none of its code is here.
+
+import "std/str" as str
+import "../draw/unicode.omg" as unicode
+import "book.omg" as book
+import "near.omg" as near
+
+# Where a piece stands in a word that is joined from several.
+alloc ALONE := 0
+alloc FIRST := 1
+alloc MIDDLE := 2
+alloc LAST := 3
+
+alloc MOST_LETTERS := 100                        # longer ones are no words
+alloc MOST_STEPS := 4000                         # how often a word is taken apart in vain
+alloc KEPT := 20_000                             # answers that are remembered
+
+# Does a condition fit the letters of a word, from its beginning or up to its end? "[^aeiou]y" as in the files.
+alloc read_conditions := {}
+proc condition(text) {
+    if has_key(read_conditions, text) { return read_conditions[text] }
+    alloc out := []
+    alloc k := 0
+    loop k < length(text) {
+        if text[k] == "[" {
+            alloc end := k + 1
+            loop end < length(text) and text[end] != "]" { end += 1 }
+            alloc not_these := k + 1 < end and text[k + 1] == "^"
+            append(out, [not_these, text[k + (not_these ? 2 : 1):end]])
+            k := end
+        } else { append(out, text[k] == "." ? [true, ""] : [false, text[k]]) }
+        k += 1
+    }
+    read_conditions[text] := out
+    return out
+}
+proc fits(text, word, at_end) {
+    if text == "" { return true }
+    alloc all := condition(text)
+    alloc n := length(all)
+    if n > length(word) { return false }
+    alloc from := at_end ? length(word) - n : 0
+    for k in 0..n { if str.contains(all[k][1], word[from + k]) == all[k][0] { return false } }
+    return true
+}
+
+# A text with some pieces of it changed for others, the longest that fits first: [from, to] pairs. "^a" and "a$"
+# only fit at an end.
+class Exchange {
+    proc init(pairs) {
+        self.most := 0
+        self.all := {}
+        for [from, to] in pairs {
+            if from == "" { continue }
+            self.all[from] := to
+            if length(from) > self.most { self.most := length(from) }
+        }
+    }
+    proc apply(s) {
+        if self.most == 0 { return s }
+        alloc out := []
+        alloc k := 0
+        alloc n := length(s)
+        alloc changed := false
+        loop k < n {
+            alloc len := n - k < self.most ? n - k : self.most
+            alloc hit := none
+            loop len > 0 {
+                alloc piece := s[k:k + len]
+                if k == 0 and k + len == n and has_key(self.all, "^" + piece + "$") { hit := self.all["^" + piece + "$"] } elif k == 0 and has_key(self.all, "^" + piece) { hit := self.all["^" + piece] } elif k + len == n and has_key(self.all, piece + "$") { hit := self.all[piece + "$"] } elif has_key(self.all, piece) { hit := self.all[piece] }
+                if hit != none { break }
+                len -= 1
+            }
+            if hit == none {
+                append(out, s[k])
+                k += 1
+            } else {
+                append(out, hit)
+                changed := true
+                k += len
+            }
+        }
+        return changed ? list_join(out, "") : s
+    }
+}
+
+class Checker {
+    # b: a Book
+    proc init(b) {
+        self.b := b
+        self.o := b.o
+        self.turkish := book.is_turkish(b.o.language)
+        self.input := Exchange(b.o["in"])
+        self.breaks := b.o.breaks ?? ["-", "^-", "-$"]
+        self.known := {}                         # word -> right or not
+        self.count := 0
+        # does the language join words at all?
+        self.joins := b.o.joins != 0 or b.o.joins_first != 0 or b.o.joins_last != 0 or length(b.o.patterns) > 0
+        self.steps := 0
+        self.capital := false                    # has the word that is looked at a capital in front?
+    }
+
+    proc right(word) {
+        if has_key(self.known, word) { return self.known[word] }
+        if self.count >= KEPT {
+            self.known := {}
+            self.count := 0
+        }
+        alloc yes := self.is_right(word, 0)
+        self.known[word] := yes
+        self.count += 1
+        return yes
+    }
+
+    proc is_right(word, deep) {
+        if length(word) > MOST_LETTERS { return false }
+        word := self.input.apply(word)
+        # a dot can end a sentence or belong to the word
+        alloc end := length(word)
+        loop end > 0 and word[end - 1] == "." { end -= 1 }
+        alloc dots := length(word) - end
+        word := dots == 0 ? word : word[:end]
+        if word == "" or is_number(word) { return true }
+        self.steps := 0
+        alloc r := self.in_some_case(word, dots > 0)
+        if r != none { return r }
+        return self.is_broken(word, deep)
+    }
+    # As it stands there, or with other capitals: true, false when it is wrong for certain, or none.
+    proc in_some_case(word, dotted) {
+        alloc o := self.o
+        alloc shape := book.shape_of(word)
+        alloc r := self.look(word, dotted, false)
+        if r == false { return false }
+        if r != none and (shape != book.FIRST or not r.hidden) { return not (o.no_rare and self.b.has(r.root, o.rare)) }
+        if shape == book.ALL {
+            r := self.after_an_apostrophe(word) or o.sharp_s and str.contains(word, "SS") and self.with_sharp_s(word)
+            if r { return true }
+        }
+        if shape != book.ALL and shape != book.FIRST { return none }
+        alloc low := book.small(word, self.turkish)
+        alloc first := book.first_large(low, self.turkish)
+        if shape == book.ALL {
+            r := self.look(first, dotted, false)
+            if r == false { return false }
+            # a unit such as "kWh" has no other capitals
+            if r != none and not self.b.has(r.root, o.keeps_case) { return true }
+        }
+        r := self.look(low, dotted, true)
+        if r == false { return false }
+        if r == none { return none }
+        if self.b.has(r.root, o.keeps_case) and (shape == book.ALL or not (o.sharp_s and str.contains(low, "ß"))) { return none }
+        return not (o.no_rare and self.b.has(r.root, o.rare))
+    }
+    proc look(word, dotted, capital) {
+        alloc r := self.found(word, capital)
+        if r == none and dotted { r := self.found(word + ".", capital) }
+        return r
+    }
+    # "SANT'ELIA" is "Sant'Elia".
+    proc after_an_apostrophe(word) {
+        alloc k := str.index_of(word, "'")
+        if k <= 0 or k == length(word) - 1 { return false }
+        alloc low := book.small(word, self.turkish)
+        alloc two := low[:k + 1] + book.first_large(low[k + 1:], self.turkish)
+        for one in [two, book.first_large(two, self.turkish)] {
+            alloc r := self.found(one, false)
+            if r != none and r != false { return true }
+        }
+        return false
+    }
+    # "STRASSE" is "Straße": every "ss" can be one or not.
+    proc with_sharp_s(word) {
+        alloc low := book.small(word, false)
+        alloc places := []
+        for k in 0..length(low) - 1 { if low[k] == "s" and low[k + 1] == "s" { append(places, k) } }
+        alloc n := length(places) > 5 ? 5 : length(places)
+        for which in 1..1 << n {
+            alloc out := []
+            alloc k := 0
+            loop k < length(low) {
+                alloc here := false
+                for i in 0..n { if places[i] == k and (which >> i & 1) == 1 { here := true } }
+                append(out, here ? "ß" : low[k])
+                k += here ? 2 : 1
+            }
+            alloc s := list_join(out, "")
+            for one in [s, book.first_large(s, false)] {
+                alloc r := self.found(one, false)
+                if r != none and r != false { return true }
+            }
+        }
+        return false
+    }
+    # "well-known": what stands between two marks has to be right by itself.
+    proc is_broken(word, deep) {
+        if deep > 9 or length(self.breaks) == 0 { return false }
+        alloc n := length(word)
+        for b in self.breaks {
+            if length(b) > 1 and b[0] == "^" {
+                alloc m := length(b) - 1
+                if n > m and word[:m] == b[1:] and self.is_right(word[m:], deep + 1) { return true }
+            } elif length(b) > 1 and b[-1] == "$" {
+                alloc m := length(b) - 1
+                if n > m and word[n - m:] == b[:m] and self.is_right(word[:n - m], deep + 1) { return true }
+            }
+        }
+        for b in self.breaks {
+            alloc m := length(b)
+            if m == 0 or m > 1 and (b[0] == "^" or b[-1] == "$") { continue }
+            for k in 1..n - m {
+                if word[k] == b[0] and word[k:k + m] == b and self.is_right(word[k + m:], deep + 1) and self.is_right(word[:k], deep + 1) { return true }
+            }
+        }
+        return false
+    }
+
+    # --- one word as it is ------------------------------------------------------------------------------
+
+    # {root: the set of its flags, hidden}, false when it is there as a wrong one, or none. capital: it had a capital
+    # that is a small letter now.
+    proc found(word, capital) {
+        alloc r := self.plain(word)
+        self.capital := capital or word != "" and unicode.small(ascii(word[0])) != ascii(word[0])
+        if r == none and self.joins and self.is_joined(word) { return {root: 0, hidden: false} }
+        return r
+    }
+    # The same without joining.
+    proc plain(word) {
+        alloc b := self.b
+        alloc o := self.o
+        if o.ignored != "" { word := list_join([c for c in word if not str.contains(o.ignored, c)], "") }
+        if word == "" { return none }
+        alloc sets := b.find(word)
+        for n in sets {
+            if b.has(n, o.wrong) { return false }
+        }
+        for n in sets {
+            if b.has(n, o.needs_affix) or b.has(n, o.only_joined) { continue }
+            return {root: n, hidden: b.has(n, book.HIDDEN)}
+        }
+        alloc r := self.affixed(word, ALONE, none)
+        if r != none { return b.has(r[0], o.wrong) ? false : {root: r[0], hidden: false} }
+        return none
+    }
+
+    # Is a word made from one in the dictionary by affixes? Gives [set of the word, set of what is before it, of what
+    # is behind it, and behind that], 0 where there is none; or none. place: see above. wants: a proc that is asked
+    # whether it will do, or none.
+    proc affixed(word, place, wants) {
+        alloc r := self.with_behind(word, none, place, wants)
+        if r != none { return r }
+        return self.with_before(word, place, wants)
+    }
+    proc with_before(word, place, wants) {
+        alloc b := self.b
+        alloc o := self.o
+        alloc n := length(word)
+        alloc most := b.longest_before < n ? b.longest_before : n
+        for len in 0..most + 1 {
+            alloc adds := word[:len]
+            if not has_key(b.before, adds) { continue }
+            alloc rest := word[len:]
+            for p in b.before[adds] {
+                alloc [flag, crosses, goes, cond, own] := p
+                if rest == "" and not o.strips_all { continue }
+                if not self.may_be_there(own, place, FIRST) { continue }
+                alloc stem := goes + rest
+                if not fits(cond, stem, false) { continue }
+                if not b.has(own, o.needs_affix) and not b.has(own, o.both_sides) {
+                    for s in b.find(stem) {
+                        if b.has(s, flag) and self.is_root(s, place) and (wants == none or wants([s, own, 0, 0])) { return [s, own, 0, 0] }
+                    }
+                }
+                if crosses {
+                    alloc r := self.with_behind(stem, p, place, wants)
+                    if r != none { return r }
+                }
+            }
+        }
+        return none
+    }
+    # p: what was before the word, or none.
+    proc with_behind(word, p, place, wants) {
+        alloc b := self.b
+        alloc o := self.o
+        alloc n := length(word)
+        alloc most := b.longest_behind < n ? b.longest_behind : n
+        for len in 0..most + 1 {
+            alloc adds := word[n - len:]
+            if not has_key(b.behind, adds) { continue }
+            alloc rest := word[:n - len]
+            if rest == "" and not o.strips_all { continue }
+            for s in b.behind[adds] {
+                alloc [flag, crosses, goes, cond, own] := s
+                if p != none and not crosses { continue }
+                if not self.may_be_there(own, place, LAST) { continue }
+                alloc stem := rest + goes
+                if not fits(cond, stem, true) { continue }
+                alloc both := b.has(own, o.both_sides)
+                # directly behind the word. What belongs on both sides needs the other half.
+                if both == (p != none and b.has(p[4], o.both_sides)) and (not b.has(own, o.needs_affix) or p != none and not b.has(p[4], o.needs_affix)) {
+                    for root in b.find(stem) {
+                        if not (b.has(root, flag) or p != none and b.has(p[4], flag)) or not self.is_root(root, place) { continue }
+                        if p != none and not b.has(root, p[0]) and not b.has(own, p[0]) { continue }
+                        alloc r := [root, p == none ? 0 : p[4], own, 0]
+                        if wants == none or wants(r) { return r }
+                    }
+                }
+                # or behind another one, which says that this one may follow
+                if (place == ALONE or o.joins_two_affixes) and has_key(self.followers(), flag) {
+                    alloc r := self.between(stem, flag, own, p, place, wants)
+                    if r != none { return r }
+                }
+            }
+        }
+        return none
+    }
+    # Behind the stem stands one more, which the one with this flag may follow.
+    proc between(word, after, outer, p, place, wants) {
+        alloc b := self.b
+        alloc o := self.o
+        alloc n := length(word)
+        alloc most := b.longest_behind < n ? b.longest_behind : n
+        for len in 0..most + 1 {
+            alloc adds := word[n - len:]
+            if not has_key(b.behind, adds) { continue }
+            alloc rest := word[:n - len]
+            if rest == "" and not o.strips_all { continue }
+            for [flag, crosses, goes, cond, own] in b.behind[adds] {
+                if not b.has(own, after) or p != none and not crosses { continue }
+                if (b.has(own, o.both_sides) or b.has(outer, o.both_sides)) != (p != none and b.has(p[4], o.both_sides)) { continue }
+                alloc stem := rest + goes
+                if not fits(cond, stem, true) { continue }
+                for root in b.find(stem) {
+                    if not (b.has(root, flag) or p != none and b.has(p[4], flag)) or not self.is_root(root, place) { continue }
+                    if p != none and not b.has(root, p[0]) and not b.has(own, p[0]) and not b.has(outer, p[0]) { continue }
+                    alloc r := [root, p == none ? 0 : p[4], own, outer]
+                    if wants == none or wants(r) { return r }
+                }
+            }
+        }
+        return none
+    }
+    # The flags that an affix lets follow.
+    proc followers() {
+        if has_key(self, "after") { return self.after }
+        self.after := {}
+        for _, list in self.b.behind { for a in list { for f in self.b.sets[a[4]] { self.after[f] := true } } }
+        for _, list in self.b.before { for a in list { for f in self.b.sets[a[4]] { self.after[f] := true } } }
+        return self.after
+    }
+    # May an affix with these flags stand there? edge: where it may stand without being asked.
+    proc may_be_there(own, place, edge) {
+        alloc b := self.b
+        alloc o := self.o
+        if place == ALONE { return not b.has(own, o.only_joined) }
+        if b.has(own, o.joins_never) { return false }
+        return place == edge or b.has(own, o.joins_affixed)
+    }
+    proc is_root(s, place) { return not self.b.has(s, book.HIDDEN) and (place != ALONE or not self.b.has(s, self.o.only_joined)) }
+
+    # --- joined words -----------------------------------------------------------------------------------
+
+    proc is_joined(word) {
+        if length(word) < self.o.joins_from * 2 { return false }
+        if length(self.o.patterns) > 0 and self.by_pattern(word, 0, none) { return true }
+        if self.o.joins == 0 and self.o.joins_first == 0 { return false }
+        if self.parts(word, 0, 0, none, true) { return true }
+        self.steps := 0
+        return self.parts(word, 0, 0, none, false) and not self.is_other(word)
+    }
+    # The rest of a word from character `from` on, as pieces. before: the one before it.
+    proc parts(word, from, count, before, just_two) {
+        alloc o := self.o
+        alloc n := length(word)
+        for to in from + o.joins_from..n {
+            self.steps += 1
+            if self.steps > MOST_STEPS { return false }
+            alloc piece := self.piece(word[from:to], count == 0 ? FIRST : MIDDLE)
+            if piece == none { continue }
+            if before != none and not self.may_meet(word, from, before, piece, o.two_of_three) { continue }
+            # "topp" and "punkt" can be "toppunkt" for "topppunkt"
+            alloc doubled := o.two_of_three and word[to - 1] == word[to - 2] and n - to + 1 >= o.joins_from
+            for more in [false, true] {
+                if more and not doubled or not more and n - to < o.joins_from { continue }
+                alloc whole := more ? word[:to] + word[to - 1:] : word
+                alloc end := o.joins_most == 0 or count + 2 <= o.joins_most ? self.piece(whole[to:], LAST) : none
+                # a street in Dutch is a name, and only right with a capital
+                if end != none and not self.capital and some(self.b, end.r, o.needs_capital) { end := none }
+                alloc yes := end != none and self.may_meet(whole, to, piece, end, more)
+                if not yes and not just_two and (o.joins_most == 0 or count + 3 <= o.joins_most) { yes := self.parts(whole, to, count + 1, piece, false) }
+                if yes and not (o.no_mistaken and self.is_mistaken(word[from:])) { return true }
+            }
+        }
+        return false
+    }
+    # Is it another word with a mistake, or two that are written without a space? Then it is not joined from three or
+    # more: "foodies" would be right as "fo", "odd" and "ies" in a language that joins.
+    proc is_other(word) {
+        if ascii(word[0]) in 48..58 { return false }
+        if near.each(self.o, word, proc(other, _) { return self.is_word(other) }) { return true }
+        if self.o.no_split { return false }
+        for k in 1..length(word) { if self.is_word(word[:k]) and self.is_word(word[k:]) { return true } }
+        return false
+    }
+    # In the dictionary, or made from what is there.
+    proc is_word(text) {
+        alloc r := self.plain(text)
+        return r != none and r != false
+    }
+    # {text, r} for a piece that may stand there, or none.
+    proc piece(text, place) {
+        alloc b := self.b
+        alloc o := self.o
+        alloc flag := place == FIRST ? o.joins_first : place == MIDDLE ? o.joins_middle : o.joins_last
+        proc joins(r) {
+            for s in r { if b.has(s, o.joins_never) or b.has(s, o.wrong) { return false } }
+            for s in r { if b.has(s, o.joins) or b.has(s, flag) { return true } }
+            return false
+        }
+        for s in b.find(text) {
+            if b.has(s, o.needs_affix) or b.has(s, book.HIDDEN) { continue }
+            if joins([s]) { return {text: text, r: [s, 0, 0, 0]} }
+        }
+        alloc r := self.affixed(text, place, joins)
+        return r == none ? none : {text: text, r: r}
+    }
+    # What a language does not want where two pieces meet, at character `at`.
+    proc may_meet(word, at, a, c, thrice) {
+        alloc b := self.b
+        alloc o := self.o
+        if o.no_twice and a.text == c.text { return false }
+        if o.no_capitals_inside {
+            alloc l := word[at - 1]
+            alloc r := word[at]
+            if l != "-" and r != "-" and (unicode.small(ascii(l)) != ascii(l) or unicode.small(ascii(r)) != ascii(r)) { return false }
+        }
+        if o.no_triple and not thrice and word[at - 1] == word[at] and (at > 1 and word[at - 2] == word[at] or at + 1 < length(word) and word[at + 1] == word[at]) { return false }
+        for [end, fa, begin, fc, _] in o.no_meeting {
+            if end == "0" ? a.r[1] + a.r[2] + a.r[3] != 0 : not str.ends_with(a.text, end) { continue }
+            if not str.starts_with(c.text, begin) { continue }
+            if (fa == 0 or some(b, a.r, fa)) and (fc == 0 or some(b, c.r, fc)) { return false }
+        }
+        return true
+    }
+    # Is it a mistake for one word, that is joined by accident?
+    proc is_mistaken(word) {
+        for [from, to] in self.o.instead {
+            alloc at := str.index_of(word, from)
+            if at < 0 { continue }
+            for k in at..length(word) - length(from) + 1 {
+                if word[k:k + length(from)] != from { continue }
+                alloc other := word[:k] + to + word[k + length(from):]
+                if self.is_word(other) { return true }
+            }
+        }
+        return false
+    }
+    # Pieces whose flags follow each other as a pattern says. states: [[pattern, how far], ...]
+    proc by_pattern(word, from, states) {
+        alloc o := self.o
+        alloc n := length(word)
+        if states == none { states := [[k, 0] for k, _ in o.patterns] }
+        for to in from + o.joins_from..n + 1 {
+            if to != n and to > n - o.joins_from { continue }
+            self.steps += 1
+            if self.steps > MOST_STEPS { return false }
+            if from == 0 and to == n { continue }
+            alloc text := word[from:to]
+            # only the last one can have an affix
+            if to == n and self.affixed(text, LAST, proc(r) { return self.is_end(states, r[0]) }) != none { return true }
+            for s in self.b.find(text) {
+                if s == 0 or self.b.has(s, o.needs_affix) { continue }
+                if to == n {
+                    if self.is_end(states, s) { return true }
+                    continue
+                }
+                alloc next := self.stepped(states, s)
+                if length(next) > 0 and self.by_pattern(word, to, next) { return true }
+            }
+        }
+        return false
+    }
+    # Can a pattern end with a word that has these flags?
+    proc is_end(states, s) {
+        for [k, at] in self.stepped(states, s) { if at_end(self.o.patterns[k], at) { return true } }
+        return false
+    }
+    proc stepped(states, s) {
+        alloc out := []
+        for [k, at] in states {
+            alloc p := self.o.patterns[k]
+            loop at < length(p) {
+                if self.b.has(s, p[at][0]) { append(out, [k, p[at][1] == "*" ? at : at + 1]) }
+                # only what may be missing can be left out
+                if p[at][1] == "" { break }
+                at += 1
+            }
+        }
+        return out
+    }
+}
+proc at_end(p, at) {
+    for k in at..length(p) { if p[k][1] == "" { return false } }
+    return true
+}
+proc some(b, sets, flag) {
+    for s in sets { if b.has(s, flag) { return true } }
+    return false
+}
+# "3", "1,000.50", "10-12"
+proc is_number(word) {
+    alloc digit := false
+    for k, c in word {
+        if c >= "0" and c <= "9" { digit := true } elif (c == "." or c == "," or c == "-") and k > 0 and digit { digit := false } else { return false }
+    }
+    return digit
+}

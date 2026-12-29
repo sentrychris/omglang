@@ -1,0 +1,331 @@
+;;;omg
+
+# tools/spell/hunspell.omg: dictionaries of Hunspell, which LibreOffice and Firefox use, as rules of ours
+#
+#     alloc rules := hunspell.read(bytes of xx.aff, bytes of xx.dic)
+#
+# Such a dictionary has two files. xx.dic has a word in each line, and behind a slash flags that say what else
+# can be made of it; xx.aff says what the flags mean, mostly beginnings and ends (prefixes, suffixes) with what
+# has to go for them and a condition for the rest of the word. What the lines mean is described in the manual
+# page hunspell(5). What comes out has nothing in it but numbers, lists and texts, so that book.omg
+# can put it into one file:
+#
+#     words     [[word, [flags of it], ...], ...] in the order of the file; a word can be there more than once
+#     before    {"un": [[flag, crosses, what goes, condition, [flags]], ...]}, the prefixes by what they add
+#     behind    the same with the suffixes
+#     options   everything else, see OPTIONS
+#
+# A flag is a number, whichever way the file writes it.
+
+import "std/str" as str
+import "../lib/charset.omg" as charset
+import "../lib/utf8.omg" as utf8
+
+alloc MOST_WORDS := 5_000_000
+# The options that are a flag.
+alloc FLAGS := {
+    COMPOUNDFLAG: "joins", COMPOUNDBEGIN: "joins_first", COMPOUNDMIDDLE: "joins_middle", COMPOUNDEND: "joins_last", COMPOUNDLAST: "joins_last", ONLYINCOMPOUND: "only_joined", COMPOUNDPERMITFLAG: "joins_affixed",
+    COMPOUNDFORBIDFLAG: "joins_never", COMPOUNDROOT: "is_joined", CIRCUMFIX: "both_sides", FORBIDDENWORD: "wrong", KEEPCASE: "keeps_case", NEEDAFFIX: "needs_affix", PSEUDOROOT: "needs_affix",
+    NOSUGGEST: "unsaid", SUBSTANDARD: "unsaid2", FORCEUCASE: "needs_capital", WARN: "rare"
+}
+# Those that are only there or not.
+alloc SWITCHES := {
+    COMPLEXPREFIXES: "two_before", FULLSTRIP: "strips_all", CHECKSHARPS: "sharp_s", CHECKCOMPOUNDDUP: "no_twice", CHECKCOMPOUNDREP: "no_mistaken", CHECKCOMPOUNDCASE: "no_capitals_inside",
+    CHECKCOMPOUNDTRIPLE: "no_triple", SIMPLIFIEDTRIPLE: "two_of_three", FORBIDWARN: "no_rare", NOSPLITSUGS: "no_split", COMPOUNDMORESUFFIXES: "joins_two_affixes"
+}
+# Texts, numbers.
+alloc TEXTS := {TRY: "letters", KEY: "keys", WORDCHARS: "word_letters", IGNORE: "ignored", LANG: "language"}
+alloc NUMBERS := {COMPOUNDMIN: "joins_from", COMPOUNDWORDMAX: "joins_most"}
+alloc TABLES := {REP: "instead", MAP: "alike", BREAK: "breaks", ICONV: "in", OCONV: "out", COMPOUNDRULE: "patterns", CHECKCOMPOUNDPATTERN: "no_meeting"}
+
+# What an option is when a file does not say.
+proc usual() {
+    alloc o := {}
+    for _, k in FLAGS { o[k] := 0 }
+    for _, k in SWITCHES { o[k] := false }
+    for _, k in TEXTS { o[k] := "" }
+    for _, k in TABLES { o[k] := [] }
+    o.joins_from := 3
+    o.joins_most := 0
+    o.syllables := [0, ""]
+    o.breaks := none                             # the usual ones
+    return o
+}
+
+# The lines of a file in a character set.
+proc lines_of(b, set) {
+    b := to_bytes(set.name == "UTF-8" ? utf8.clean(b) : utf8.encode(charset.to_points(set, b)))
+    return str.split(bytes_to_string([c for c in b if c != 13]), "\n")
+}
+# Which set that is stands in a line with SET.
+proc set_of(b) {
+    alloc at := 0
+    loop at < length(b) {
+        alloc end := at
+        loop end < length(b) and b[end] != 10 { end += 1 }
+        if end - at > 4 and b[at] == 83 and b[at + 1] == 69 and b[at + 2] == 84 and (b[at + 3] == 32 or b[at + 3] == 9) {
+            alloc name := str.trim(bytes_to_string([c for c in b[at + 4:end] if c != 13]))
+            # the one that Windows has for the Hebrew and others is written without a sign
+            alloc set := charset.open(name) ?? charset.open(str.replace_all(name, "microsoft-", ""))
+            if set == none { raise("ValueError", f"the character set {name} is not known") }
+            return set
+        }
+        at := end + 1
+    }
+    return charset.open("ISO-8859-1")
+}
+
+# The words of a line, whatever is between them.
+proc fields(line) {
+    alloc out := []
+    alloc start := -1
+    for k, c in line {
+        alloc gap := c == " " or c == "\t"
+        if gap and start >= 0 {
+            append(out, line[start:k])
+            start := -1
+        } elif not gap and start < 0 { start := int(k) }
+    }
+    if start >= 0 { append(out, line[start:]) }
+    return out
+}
+
+# Some files begin with a sign that says that they are Unicode.
+proc without_sign(b) { return length(b) >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF ? b[3:] : b }
+
+class Reader {
+    proc init(aff, dic) {
+        aff := without_sign(aff)
+        dic := without_sign(dic)
+        self.set := set_of(aff)
+        self.kind := "char"                      # how flags are written
+        self.sets := []                          # AF: flags by their number
+        self.o := usual()
+        self.before := {}
+        self.behind := {}
+        self.words := []
+        self.affixes(lines_of(aff, self.set))
+        self.entries(lines_of(dic, self.set))
+    }
+
+    proc flags(text) {
+        if length(self.sets) > 0 {
+            alloc n := number(text)
+            if n > 0 and n <= length(self.sets) { return self.sets[n - 1] }
+        }
+        return self.own_flags(text)
+    }
+    proc own_flags(text) {
+        alloc out := []
+        match self.kind {
+            case "num" { for one in str.split(text, ",") {
+                # 0 is a flag as well, and to us it is none
+                append(out, number(str.trim(one)) + 1)
+            } }
+            case "long" { for k in 0..length(text) // 2 { append(out, ascii(text[k * 2]) * 256 + ascii(text[k * 2 + 1])) } }
+            else { for c in text { append(out, ascii(c)) } }
+        }
+        return out
+    }
+    proc flag(text) {
+        alloc list := self.own_flags(text)
+        return length(list) == 0 ? 0 : list[0]
+    }
+    proc plain(text) {
+        if self.o.ignored == "" { return text }
+        alloc out := []
+        for c in text { if not (c in self.o.ignored) { append(out, c) } }
+        return list_join(out, "")
+    }
+
+    # --- xx.aff ---
+
+    proc affixes(lines) {
+        # what decides how the others are read stands anywhere before them, as a rule
+        for line in lines {
+            if str.starts_with(line, "FLAG") {
+                alloc f := fields(line)
+                if length(f) > 1 and f[0] == "FLAG" { self.kind := f[1] in ["num", "long"] ? f[1] : "char" }
+            } elif str.starts_with(line, "IGNORE") {
+                alloc f := fields(line)
+                if length(f) > 1 and f[0] == "IGNORE" { self.o.ignored := f[1] }
+            }
+        }
+        alloc left := {}                         # how many lines of a table are still to come
+        alloc head := {}                         # of an affix: does it go together with one on the other side?
+        for line in lines {
+            if line == "" or line[0] == "#" { continue }
+            alloc f := fields(line)
+            if length(f) == 0 { continue }
+            alloc name := f[0]
+            if name == "PFX" or name == "SFX" {
+                if length(f) < 4 { continue }
+                alloc key := name + f[1]
+                if not has_key(left, key) or left[key] <= 0 {
+                    left[key] := number(f[3])
+                    head[key] := f[2] == "Y"
+                    continue
+                }
+                left[key] := left[key] - 1
+                self.affix(name == "PFX" ? self.before : self.behind, self.flag(f[1]), head[key], f)
+            } elif has_key(TABLES, name) or name == "AF" {
+                if length(f) < 2 { continue }
+                if not has_key(left, name) {
+                    left[name] := number(f[1])
+                    if name == "BREAK" { self.o.breaks := [] }
+                    # the first line says how many follow, but for some that forget it
+                    if left[name] > 0 or f[1] == "0" { continue }
+                    left[name] := 1_000_000
+                }
+                if left[name] <= 0 { continue }
+                left[name] := left[name] - 1
+                if name == "AF" { append(self.sets, self.own_flags(f[1])) } else { self.row(name, f) }
+            } elif length(f) > 1 and has_key(FLAGS, name) {
+                self.o[FLAGS[name]] := self.flag(f[1])
+            } elif has_key(SWITCHES, name) {
+                self.o[SWITCHES[name]] := true
+            } elif length(f) > 1 and has_key(TEXTS, name) {
+                self.o[TEXTS[name]] := f[1]
+            } elif length(f) > 1 and has_key(NUMBERS, name) {
+                self.o[NUMBERS[name]] := number(f[1])
+            } elif name == "COMPOUNDSYLLABLE" and length(f) > 2 {
+                self.o.syllables := [number(f[1]), f[2]]
+            }
+        }
+        if self.o.joins_from < 1 { self.o.joins_from := 1 }
+        return none
+    }
+    proc affix(all, flag, crosses, f) {
+        alloc goes := f[2] == "0" ? "" : self.plain(f[2])
+        # nothing can be added but flags
+        alloc [adds, flags] := f[3][0] == "/" ? ["", self.flags(f[3][1:])] : self.parted(f[3])
+        adds := adds == "0" ? "" : self.plain(adds)
+        alloc cond := length(f) > 4 and f[4] != "." ? f[4] : ""
+        if not has_key(all, adds) { all[adds] := [] }
+        append(all[adds], [flag, crosses, goes, cond, flags])
+        return none
+    }
+    # "word/AB" as ["word", flags]
+    proc parted(text) {
+        alloc k := 0
+        alloc n := length(text)
+        loop k < n {
+            if text[k] == "/" and k > 0 and text[k - 1] != "\\" { return [str.replace_all(text[:k], "\\/", "/"), self.flags(text[k + 1:])] }
+            k += 1
+        }
+        return [str.replace_all(text, "\\/", "/"), []]
+    }
+    proc row(name, f) {
+        match name {
+            case "REP" { if length(f) > 2 { append(self.o.instead, [f[1], str.replace_all(f[2], "_", " ")]) } }
+            case "MAP" { append(self.o.alike, groups(f[1])) }
+            case "BREAK" { append(self.o.breaks, f[1]) }
+            case "ICONV", "OCONV" { if length(f) > 2 { append(self.o[TABLES[name]], [f[1], str.replace_all(f[2], "_", " ")]) } }
+            case "COMPOUNDRULE" { append(self.o.patterns, self.pattern(f[1])) }
+            case "CHECKCOMPOUNDPATTERN" { if length(f) > 2 {
+                alloc [a, fa] := self.meeting(f[1])
+                alloc [b, fb] := self.meeting(f[2])
+                append(self.o.no_meeting, [a, fa, b, fb, length(f) > 3 and str.starts_with(f[3], "#") == false ? f[3] : ""])
+            } }
+        }
+        return none
+    }
+    # "ab/F": letters and a flag, both can be missing
+    proc meeting(text) {
+        alloc k := str.index_of(text, "/")
+        return k < 0 ? [text, 0] : [text[:k], self.flag(text[k + 1:])]
+    }
+    # "AB*C?" or "(aa)(bb)*" as [[flag, "" or "*" or "?"], ...]
+    proc pattern(text) {
+        alloc out := []
+        alloc k := 0
+        loop k < length(text) {
+            alloc c := text[k]
+            if c == "(" {
+                alloc end := k
+                loop end < length(text) and text[end] != ")" { end += 1 }
+                append(out, [self.flag(text[k + 1:end]), ""])
+                k := end
+            } elif (c == "*" or c == "?") and length(out) > 0 { out[-1][1] := c } else { append(out, [ascii(c), ""]) }
+            k += 1
+        }
+        return out
+    }
+
+    # --- xx.dic ---
+
+    proc entries(lines) {
+        for k, line in lines {
+            # the first line says how many there are
+            if k == 0 and number(fields(line + " 0")[0]) > 0 { continue }
+            if line == "" or line[0] == "\t" { continue }
+            alloc [word, sounds] := without_notes(line)
+            alloc [text, flags] := self.parted(word)
+            text := self.plain(text)
+            if text == "" { continue }
+            if length(self.words) >= MOST_WORDS { raise("ValueError", "there are too many words in it") }
+            append(self.words, [text, flags])
+            for s in sounds { self.sound(text, s) }
+        }
+        return none
+    }
+    # What people write for a word, told in the line of the word (ph:).
+    proc sound(word, s) {
+        alloc arrow := str.index_of(s, "->")
+        if arrow > 0 { append(self.o.instead, [s[:arrow], s[arrow + 2:]]) } elif s[-1] == "*" {
+            if length(s) > 2 and length(word) > 1 { append(self.o.instead, [s[:length(s) - 2], word[:length(word) - 1]]) }
+        } else { append(self.o.instead, [s, word]) }
+        return none
+    }
+}
+
+# A line of xx.dic without what it tells about grammar, and what it says about the sound: [text, [sounds]]
+proc without_notes(line) {
+    alloc n := length(line)
+    alloc end := n
+    alloc sounds := []
+    # a note is two letters and a colon behind a gap
+    if str.contains(line, ":") {
+        for k, c in line {
+            if c == ":" and k > 3 and (line[k - 3] == " " or line[k - 3] == "\t") {
+                end := int(k) - 3
+                break
+            }
+        }
+        for one in fields(line[end:]) { if str.starts_with(one, "ph:") and length(one) > 3 { append(sounds, one[3:]) } }
+    }
+    alloc tab := str.index_of(line, "\t")
+    if tab >= 0 and tab < end { end := tab }
+    loop end > 0 and (line[end - 1] == " " or line[end - 1] == "\t") { end -= 1 }
+    return [end == n ? line : line[:end], sounds]
+}
+# "uü(ue)" as ["u", "ü", "ue"]
+proc groups(text) {
+    alloc out := []
+    alloc k := 0
+    loop k < length(text) {
+        if text[k] == "(" {
+            alloc end := k
+            loop end < length(text) and text[end] != ")" { end += 1 }
+            if end > k + 1 { append(out, text[k + 1:end]) }
+            k := end
+        } else { append(out, text[k]) }
+        k += 1
+    }
+    return out
+}
+# 0 for what is no number
+proc number(text) {
+    alloc n := 0
+    if text == "" { return 0 }
+    for c in text {
+        if c < "0" or c > "9" or n > 100_000_000 { return 0 }
+        n := n * 10 + ascii(c) - 48
+    }
+    return n
+}
+
+proc read(aff, dic) {
+    alloc r := Reader(aff, dic)
+    return {words: r.words, before: r.before, behind: r.behind, options: r.o}
+}
