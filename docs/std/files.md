@@ -38,7 +38,7 @@ files.walk(dir: String, leave_out: Bool := false): [String]
 ```
 
 The path of everything below the folder `dir`, each folder before what is in it, by
-name. A folder that this user may not look into is a ValueError. With `true` as
+name. A folder that this user may not look into is a FileError. With `true` as
 `leave_out` such a one is there and what is in it is not.
 
 ```omg
