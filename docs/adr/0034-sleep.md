@@ -50,7 +50,8 @@ desk with a screen, does not go to sleep.
 - A sleeping notebook uses more than one in S3. How much, nobody has measured: this has
   only run in QEMU, where a computer at rest uses 1% of a processor instead of 20%.
 - Deeper states of the processor (`MWAIT`, `_CST`) would save most of the rest. They
-  are not there yet (K48).
+  are there since [decision 58](0058-how-deeply-a-processor-sleeps.md), and no real
+  processor has used them yet.
 - Whoever keeps a value of the TSC over a longer time has to use the clock that stands
   still (`cycles_awake` in `timing.omg`).
 - Nothing may draw while the computer rests, and what a key or the network says wakes
