@@ -7,6 +7,7 @@ const [, , site, name = 'chromium', parts = 'VM,JS,games,gpt'] = process.argv;
 
 const ENDLESS = /donut/; // the example that never ends
 const MEANT = /server fault/; // the example that shows an error on purpose
+// "waiting for you" is the state of a program that wants a line; asks.js answers one.
 let bad = 0;
 const ok = (good, text) => {
   console.log((good ? 'ok   ' : 'FAIL ') + text);
@@ -25,7 +26,7 @@ async function open(browser, url) {
 async function run(p, title) {
   if (/Run/.test(await p.locator('#run').textContent())) await p.click('#run');
   let state = '';
-  for (let i = 0; i < 80 && !/done|error|fail/i.test(state); i++) {
+  for (let i = 0; i < 80 && !/done|error|fail|waiting/i.test(state); i++) {
     await p.waitForTimeout(100);
     state = await p.locator('#statusLabel').textContent();
     if (ENDLESS.test(title) && i > 15) break;
@@ -34,7 +35,7 @@ async function run(p, title) {
   if (/Stop/.test(await p.locator('#run').textContent())) await p.click('#run');
   if (ENDLESS.test(title)) return /[$@#]{3}/.test(out) ? '' : `[${state}] draws nothing`;
   const error = out.split('\n').find((l) => /Error|exceeded|Could not/.test(l) && !MEANT.test(l));
-  return error || (/done/.test(state) && out.trim() ? '' : `[${state}] ${out.slice(0, 80)}`);
+  return error || (/done|waiting/.test(state) && out.trim() ? '' : `[${state}] ${out.slice(0, 80)}`);
 }
 
 async function playground(browser, base, engine) {
