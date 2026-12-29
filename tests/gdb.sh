@@ -191,19 +191,22 @@ x = 6
 half = 3
 later = (not set)" "$out"
     assert_contains "and so have those of the runtime" "= 0
-7	" "$out"
-    assert_contains "each statement once, also where the end of a proc runs through a finally" "7	        alloc half := x // 2
-8	        sum += half * i
-10	    alloc later := sum * 2
-11	    try {
-12	        if later > 3 { return later }
-14	        sum := 0
+8	" "$out"
+    assert_contains "each statement once, also where the end of a proc runs through a finally" "8	        alloc half := x // 2
+9	        sum += half * i
+11	    alloc later := sum * 2
+12	    try {
+13	        if later > limit { return later }
+15	        sum := 0
 sum = 11
 i = 2
 x = 8
 half = 4
 later = 22
 22" "$out"
+    assert_contains "a variable that the program never changes can be changed" "7	    for i, x in xs {
+0
+" "$out"
 
     # Through C the variables have a letter before their name.
     if command -v cc >/dev/null; then
