@@ -6904,7 +6904,9 @@ proc mg_int_check2(l: List, loff: Int, r: List, roff: Int, slow: Int): Bool {
 # order; those on the machine stack are its top entries), followed by
 # the extra word arguments `extras` ([0, n] a number, [1, text] the
 # address of a static string, [2, base, disp] the address of a
-# variable). Afterwards the operands are gone from
+# variable, [3, disp] that of the value in a cell, [5, base, disp] a word
+# in memory, [6, off] one on the machine stack, this far from its top before
+# the call). Afterwards the operands are gone from
 # the machine stack and their counts given back. `rty`: -1 no result,
 # otherwise the type of the result, left in RAX:RDX.
 proc mg_helper(name: String, ops: [List], extras: [List], rty: Int): Bool {
@@ -6945,16 +6947,29 @@ proc mg_helper(name: String, ops: [List], extras: [List], rty: Int): Bool {
             x_push(RCX)
         }
     }
+    alloc pushed := 0
+    for e in ops {
+        if e[0] != VK_STK { pushed := pushed + 16 }
+    }
     for x in extras {
         if x[0] == 0 {
             x_push_i(x[1])
         } elif x[0] == 2 {
             x_lea(RCX, x[1], x[2])
             x_push(RCX)
+        } elif x[0] == 3 {
+            x_load(RCX, RBP, x[1])
+            x_lea(RCX, RCX, 8)
+            x_push(RCX)
+        } elif x[0] == 5 {
+            x_push_m(x[1], x[2])
+        } elif x[0] == 6 {
+            x_push_m(RSP, x[1] + pushed)
         } else {
             x_lea(RCX, DATA, gen_str(x[1]))
             x_push(RCX)
         }
+        pushed := pushed + 8
     }
     x_call(rw_need(name))
     if (name in MG_NO_RAISE) == false {
@@ -7329,7 +7344,65 @@ proc mg_onto(l: List): [List]? {
     if held == 0 {
         return none
     }
+    # A variable that closures have as well. Every load of it counts.
+    alloc next := mg_code[mg_at + 1]
+    if (next[0] == "STORE" or next[0] == "STORE_LOCAL") and has_key(mg_vars, next[1]) {
+        alloc from := mg_made_left()
+        if from[0] == "LOAD" and from[1] == next[1] { return [[3, mg_vars[next[1]][1]], [0, held]] }
+    }
     return [[0, 0], [0, held]]
+}
+
+# The instruction that pushed the left one of the two operands on top.
+proc mg_made_left(): List {
+    alloc k := mg_at - 1
+    alloc under := mg_depths[mg_at - mg_body_lo] - 1
+    loop k > mg_body_lo and (mg_depths[k - mg_body_lo] != under or mg_code[k - 1][0] == "NOP") { k := k - 1 }
+    return k > mg_body_lo ? mg_code[k - 1] : ["NOP", false]
+}
+
+# The sum at hand goes to the field or item that its left operand comes from, as in
+# `o.text := o.text + more` and `o.list[i] += more`: what rt_add_into needs to know
+# to find that, and to add to it where it is. None if it goes elsewhere. Whether it
+# is really the same is only known there; this is about what is worth asking.
+proc mg_into(): [List]? {
+    alloc from := mg_made_left()
+    if from[0] != "ATTR" and from[0] != "INDEX" { return none }
+    alloc field := from[0] == "ATTR"
+    alloc store := field ? "STORE_ATTR" : "STORE_INDEX"
+    alloc name := field ? [[0, TAG_STR], [1, from[1]]] : []
+    alloc k := mg_at + 1
+    if mg_code[k][0] == store {
+        # The owner, and the index, are below the operands.
+        alloc at := mg_vn - (field ? 3 : 4)
+        if at < 0 or field and mg_code[k][1] != from[1] { return none }
+        alloc owner := mg_as_extras(at)
+        alloc key := field ? name : mg_as_extras(at + 1)
+        return owner == none or key == none ? none : owner + key
+    }
+    # Or the sum goes to a variable first, and they come from others.
+    alloc last := k + (field ? 3 : 4)
+    if last >= length(mg_code) or mg_code[last][0] != store or field and mg_code[last][1] != from[1] { return none }
+    alloc sum := mg_code[k]
+    if (sum[0] != "STORE" and sum[0] != "STORE_LOCAL") or mg_code[last - 1][0] != "LOAD" or mg_code[last - 1][1] != sum[1] { return none }
+    alloc out := []
+    for i in k + 1..last - 1 {
+        alloc [op, arg] := mg_code[i]
+        if op != "LOAD" or arg == sum[1] or has_key(mg_vars, arg) and mg_vars[arg][0] != MV_PLAIN { return none }
+        alloc [base, disp] := has_key(mg_vars, arg) ? [RBP, mg_vars[arg][1]] : [BSS, mg_global_slot(arg)]
+        out := out + [[5, base, disp + 8], [5, base, disp]]
+    }
+    return out + name
+}
+
+# The entry i of the virtual stack, for a runtime proc to look at: its tag and value.
+proc mg_as_extras(i: Int): [List]? {
+    alloc e := mg_vs[i]
+    if e[0] == VK_VAR { return [[5, e[1], e[2] + 8], [5, e[1], e[2]]] }
+    if e[0] == VK_STK { return [[6, mg_stk_off(i) + 8], [6, mg_stk_off(i)]] }
+    if e[0] == VK_STR { return [[0, TAG_STR], [1, e[1]]] }
+    if e[0] == VK_INT and x_fits32(e[1]) { return [[0, TAG_INT], [0, e[1]]] }
+    return none
 }
 
 # Fast version, two operands nothing is known about in a place that
@@ -7516,8 +7589,10 @@ proc mg_arith(op: String): Bool {
     if op == "ADD" {
         alloc onto := mg_onto(l)
         if onto != none {
-            helper := "rt_add_onto"
-            extras := onto
+            mg_park(2)
+            alloc into := onto[1][1] == 1 ? mg_into() : none
+            helper := into == none ? "rt_add_onto" : "rt_add_into"
+            extras := into == none ? onto : onto + into
         }
     }
     if mg_intish(lt) == false or mg_intish(rt) == false or l[0] == VK_FLOAT or r[0] == VK_FLOAT or l[0] == VK_NONE or r[0] == VK_NONE or l[0] == VK_STR or r[0] == VK_STR {

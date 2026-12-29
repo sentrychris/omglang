@@ -362,6 +362,11 @@ has room to grow there. On x86-64 so has a string, since blocks come in
 size classes; in C its text moves to memory of its own that doubles
 (`omg_str_extend`). Nobody can see the difference except by the clock:
 a loop of n such sums takes n steps and not n².
+Machine code does the same for `o.text := o.text + b`, `xs[i] += b` and a
+variable that closures share. There the place where the sum goes next holds
+the old value as well, so `rt_add_into` looks whether it is that one, and
+counts it. Nothing may go wrong between the sum and the store then, so the
+owner must not be frozen and the item has to be there.
 
 ## Refcounting
 
