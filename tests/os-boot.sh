@@ -89,7 +89,7 @@ osb_start() {
     : > "$OSB_LOG"
     : > "$OSB_OUT"
     mkfifo "$OSB_W/$name.mon"
-    "$OSB_QEMU" -m 128M -display none -vga std \
+    "$OSB_QEMU" -m 128M -display none -vga std -global VGA.xres=1024 -global VGA.yres=768 \
         -serial "file:$OSB_LOG" -monitor stdio "$@" \
         < "$OSB_W/$name.mon" > "$OSB_W/$name.out" 2>&1 &
     OSB_PID=$!
@@ -1165,6 +1165,43 @@ assert_eq "and the console does not draw on it, though its cursor blinks" " 192 
 assert_eq "the console is back when it ends, crashes or is stopped" "text text text" \
     "$(osb_screen "$OSB_W/ended.ppm") $(osb_screen "$OSB_W/crashed.ppm") $(osb_screen "$OSB_W/freed.ppm")"
 assert_eq "no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$osb_log")"
+
+section "OMG-OS: the size of the screen, started from a BIOS"
+for osb_p in refuses garbles; do "$OMG_NATIVE" tests/fixtures/os/bad-vbe.omg "$osb_p" "$OSB_W/$osb_p.rom"; done
+# osb_sized <name> <screen> [qemu options...]: start with this screen
+osb_sized() {
+    local name="size-$1" device="$2"
+    shift 2
+    osb_start "$name" "$OSB_W/edid.img" -snapshot -vga none -device "$device" "$@" \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+    osb_wait '^\[OMG-OS\] Console ready'
+    if [ "$name" = size-hd ]; then
+        osb_ask "screendump $OSB_W/size-hd.ppm"
+        osb_type "screen-size" && osb_wait '^\[TERM\] screen '
+    fi
+    osb_stop
+}
+# osb_size <name>: the size that stage 2 has set, one or several, and that the console has
+osb_size() { tr -d '\r' < "$OSB_W/size-$1.log" | sed -n 's/^\[BOOT\] VBE \([0-9x]*\)x32 .*/\1/p; s/^\[OMG-OS\] Console ready (\([0-9x]*\),.*/\1/p' | tr '\n' ' '; }
+osb_sized hd VGA,xres=1920,yres=1080 &
+osb_sized small VGA,xres=800,yres=600 &
+wait
+osb_sized odd VGA,xres=1366,yres=768 &
+osb_sized fine VGA,vgamem_mb=16,xres=3840,yres=2160,refresh_rate=50000 &
+wait
+osb_sized silent VGA,edid=off &
+osb_sized garbles VGA,xres=1920,yres=1080 -option-rom "$OSB_W/garbles.rom" &
+osb_sized refuses VGA,xres=1920,yres=1080 -option-rom "$OSB_W/refuses.rom" &
+wait
+assert_eq "it is the one that the screen says it has" "1920x1080 1920x1080 text" \
+    "$(osb_size hd)$(osb_screen "$OSB_W/size-hd.ppm" "1920 1080")"
+assert_contains "and programs know how large it is" "screen [1920, 1080] [" "$(cat "$OSB_W/size-hd.log")"
+assert_eq "also a small one" "800x600 800x600 " "$(osb_size small)"
+assert_eq "without a mode of 1366x768 it is one of nearly the same shape" "1280x720 1280x720 " "$(osb_size odd)"
+assert_eq "and the largest of its shape when the card has too little memory" "2560x1440 2560x1440 " "$(osb_size fine)"
+assert_eq "a screen that says nothing gets 1024x768" "1024x768 1024x768 " "$(osb_size silent)"
+assert_eq "and one whose words come damaged" "1024x768 1024x768 " "$(osb_size garbles)"
+assert_eq "and one whose size the BIOS has in its list and cannot set" "1920x1080 1024x768 1024x768 " "$(osb_size refuses)"
 }
 
 # === The first program ======================================================

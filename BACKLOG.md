@@ -37,7 +37,7 @@ What is being done in each lane, and what to take if nobody has it:
 | Lane | Being done | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
 | L | L37, then L46 | One thread at a time, so nothing until those are in |
-| K | K51, then K52 and K58 | The same. K30 is small and touches only the start from a BIOS |
+| K | K51, then K52 and K58 | The same. |
 | D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
 | G | G53, G54 | G55: the timers of pages in the browser go wrong when the clock is set. Then G50 and G51: what `git` and the PDF documents still lack |
 | I | | I13, pictures of programs in sources. I9 needs a person: no update can be published without a key |
@@ -79,7 +79,6 @@ the next free one when the pull request goes in.
 | K52 | M | taken, after K51 | **Calls that Linux has and OMG OS not**: about 25 small ones ([list](docs/handoff/kernel.md)), extended attributes, `io_uring`, landlock, futexes with priority inheritance, seccomp filters that ask another program, times of reading |
 | K48 | M | open | **Deep idle states, the processor's frequency, keys for the brightness**, so that a notebook lasts longer. Only worth it with a real one. [The first laptop](docs/handoff/disks-and-devices.md#the-first-laptop) lost 6% of its battery in 8 minutes in which it did next to nothing |
 | K40 | L | taken; reading is finished | **Disks of other systems**: writing to them, unlocking BitLocker with the chip in the computer, btrfs over several disks, XFS, APFS |
-| K30 | S | open | **The screen at its own size, also from a BIOS.** Started from UEFI, OMG OS has the size that the screen says it has. Started from a BIOS it has 1024x768: there the size has to come from EDID through VBE |
 
 ### Drivers
 
