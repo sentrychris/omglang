@@ -31,6 +31,8 @@ as a syntax tree and `print.omg` turns it into text, with a random
 layout. One in three is several files that import each other, with the
 same names in use in all of them. Many have a *maze* as well: a proc that
 only declares, hides, reads and writes two names, in all kinds of blocks.
+And there are names of the top level that are a variable, a proc and an import
+one after the other.
 Others have procs from `loops.omg`, which compute with what is in lists and
 byte lists. They are for the guesses that machine code makes about such
 loops, so they are also called with what nobody would guess. Some of them work
