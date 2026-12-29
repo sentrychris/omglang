@@ -593,6 +593,22 @@ if [ -n "$(omg_c_compiler)" ]; then
     assert_eq "a list and a text grow in place, in C builds" "1320000 true" "$("$TMPDIR_TEST/grow_c" 2>&1 | tr -d '\r' | tr '\n' ' ' | sed 's/ $//')"
 fi
 
+# Two texts that are equal and not the same one: JavaScript compared all of both for each
+# letter, which took this loop 20 seconds.
+if command -v node >/dev/null 2>&1; then
+    cat > "$TMPDIR_TEST/equal_texts.omg" <<'OMG_EOF'
+proc filled(n) { alloc parts := [] for i in 0..n { append(parts, "aΣ'") } return list_join(parts, "") }
+alloc [a, b] := [filled(160000), filled(160000)]
+alloc t := time_ms()
+alloc k := length(a)
+for i in 0..length(b) { if b[i] == "a" { k += 1 } }
+emit k
+emit time_ms() - t < 5000
+OMG_EOF
+    "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/equal_texts.omg" "$TMPDIR_TEST/equal_texts.js" >/dev/null 2>&1
+    assert_eq "going through one of two equal texts, in JavaScript" "640000 true" "$(node "$TMPDIR_TEST/equal_texts.js" 2>&1 | tr '\n' ' ' | sed 's/ $//')"
+fi
+
 BROKEN="$REPO_ROOT/tests/regression/broken_text.omg"
 BROKEN_WANT=$(tr -d '\r' < "$REPO_ROOT/tests/regression/broken_text.expected")
 assert_eq "text that is not UTF-8, on the VM" "$BROKEN_WANT" "$("$OMG_NATIVE" --vm "$BROKEN" 2>&1 | tr -d '\r')"
