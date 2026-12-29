@@ -17,6 +17,8 @@ bin/omg --build tests/fuzz/fuzz.omg /tmp/fuzz
 /tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --sure 1
 # only procs that take several fields of a dict in a row
 /tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --fields 4
+# only classes whose fields have types
+/tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --typed 3
 # damaged programs, for ten minutes
 /tmp/fuzz syntax tests/conformance/*.omg std/*.omg tools/*/*.omg \
     --seed $RANDOM$RANDOM --count 1000000 --seconds 600
@@ -52,6 +54,10 @@ bytes are put together into words. Here and there one thing is different.
 `fields.omg` writes a fourth sort (`--fields 4`): procs that take several fields of
 the same dict one after the other, which machine code looks up together, while
 others take fields away or put something of another kind there.
+`typed.omg` writes a fifth sort (`--typed 3`): classes whose fields have types, and procs
+that store into fields with the same names in all the ways there are, of objects of
+several classes and of plain dicts. It writes them as text, which `parse` reads: easier to
+extend than trees, where a new sort needs no expressions from `generate.omg`.
 Then:
 
 - the text parses to the same tree again;
@@ -150,6 +156,7 @@ test the area again.
 | `loops.omg` | writes procs that compute with lists in loops |
 | `sure.omg` | writes programs in which the kinds of all values can be known |
 | `fields.omg` | writes procs that take several fields of a dict in a row |
+| `typed.omg` | writes classes whose fields have types, and what stores into them |
 | `damage.omg` | breaks real programs |
 | `mistakes.omg`, `mistakes.txt` | puts mistakes into the toolchain to see whether the fuzzer finds them |
 | `prelude.omg` | a few procs at the top of every random program, which print values in a way that shows their types |
