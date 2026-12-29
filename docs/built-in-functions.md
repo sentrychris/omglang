@@ -239,7 +239,8 @@ And the rest:
   The folder that the program was started in is `"."`, and its whole path is in `current_dir`.
 - What cannot be done is a `ValueError`, also when there is no more room: `file_write`,
   `file_close`, `emit` and `print` raise one when the disk is full. (In JavaScript `emit` cannot
-  raise it. The program ends there with a message and exit code 1.)
+  raise it. The program ends there with a message and exit code 1.) Only `read_file` is
+  different: of a file that is not there it raises a `ModuleImportError`.
 - Wherever a path stands, `[folder, name]` may stand too, with a `folder` from `open_dir`.
 
 ## Time and chance
