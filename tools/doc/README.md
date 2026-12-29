@@ -74,7 +74,8 @@ prints, and `...` in there stands for anything.
 In a block ```` ```console ```` a line `$ COMMAND` is run by the shell, and what stands
 below it is what it says. `omg` is the one that is tested.
 
-All blocks of a page run in one folder, one after the other. A comment above a block, which
+All blocks of a page run in one folder, one after the other. A service in a page listens on
+port 8080; the test puts another number everywhere, which is free. A comment above a block, which
 nobody sees in the page, says more about it:
 
 | | |
@@ -83,8 +84,9 @@ nobody sees in the page, says more about it:
 | `<!-- input: Ada -->` | What is typed; one of these for each line. |
 | `<!-- omg: part -->` | Part of a program: it only has to be written correctly. |
 | `<!-- omg: wrong -->` | It has to fail. |
-| `<!-- omg: not on a page -->` | A whole program that is not run, only checked: a window, a server that the next block starts. |
-| `<!-- omg: goes on -->` | A command that does not end: it is left running until the end of the page. |
+| `<!-- omg: not on a page -->` | A whole program that is not run, only checked: a server that the next block starts, a game. |
+| `<!-- omg: window -->` | A whole program with a window, `win`: it is run without a screen, and its window drawn once instead of `win.run()`. |
+| `<!-- omg: goes on -->` | A command that does not end: it is left running until the next such command, or the end of the page. |
 | `<!-- omg: not tested -->` | Leave it alone. Say why in the text. |
 
 The website reads the same marks: whole programs, which begin with `;;;omg`, get a button
