@@ -502,8 +502,10 @@ assert_contains "and that a program has nearly all of the memory" "eat has the m
 assert_eq "programs that all others need would have to end last" "init 0 omg-login -900 omg-desktop -900 omg-shell -500 soundd -500 settings 0" \
     "$(oss_file check/ranks | tr '\n' ' ' | sed 's/ $//')"
 assert_contains "the password is not in the file" "ada:\$6\$rounds=" "$(oss_file etc/shadow)"
+# Both begin at once. Their numbers say whose sound was there first, and the list whose
+# connection: that need not be the same one.
 assert_eq "the sound server knows two programs that play" "all 100 % 1 100 % pattern 2 100 % pattern" \
-    "$(oss_file check/volumes | tr -s ' \t\n' ' ' | sed 's/ $//')"
+    "$(oss_file check/volumes | sort -n | tr -s ' \t\n' ' ' | sed 's/ $//')"
 # Check what reached the server separately from what QEMU recorded. A
 # short recording otherwise gives no clue which side lost the samples.
 assert_eq "both players finished successfully" "0 0" "$(oss_file check/players)"
