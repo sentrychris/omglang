@@ -286,7 +286,7 @@ them.
 | `process_nice(pid[, nice])` | how much a process gives way to others, -20 to 19; with `nice`, change it (not on Windows) |
 | `process_limit(name[, now, most])` | how much of something (`"open_files"`, `"memory"`, ...) this program may have: `[now, most]`; with both, change it (not on Windows) |
 | `process_confine()` | from now on this program can only use what it has open (not on Windows) |
-| `fork()` | make a copy of this program, which goes on from here as well: 0 in the copy, and the number of the copy in the one that called it. On Windows it takes as long as [starting a program](08-windows.md) ([`std/workers`](std/workers.md) is easier) |
+| `fork()`, `fork(keep)` | make a copy of this program, which goes on from here as well: 0 in the copy, and the number of the copy in the one that called it; with a list of handles, the copy has only these of the sockets and pipes that are open; on Windows it takes as long as [starting a program](08-windows.md) ([`std/workers`](std/workers.md) is easier) |
 | `signal_action(name[, how])` | what happens when a signal comes, `"default"`, `"ignore"` or `"count"`; with `how`, change it |
 | `signals_seen()` | the names of the counted signals that came since the last call |
 | `interrupted()` | how many times the program has been asked to stop (Ctrl-C, SIGTERM); from the first call on, those are counted instead of ending it |
@@ -315,10 +315,10 @@ them.
 | `tcp_listen(host, port)` | a listening TCP socket at an IPv4 or IPv6 address, with the port 0 at one that is free; with the host `"unix:<path>"`, one that is a file on this machine |
 | `tcp_accept(listener)` | the next connection to it |
 | `tcp_connect(host, port)`, `tcp_connect(host, port, ms)` | a connection to somewhere else; with `ms`, an error when nobody has answered by then |
-| `tcp_pair()` | two sockets that are connected with each other, for a program that forks. Not on Windows |
+| `tcp_pair()` | two sockets that are connected with each other, for a program that forks. Not through C on Windows |
 | `tcp_read(h, max)` | up to `max` bytes as a byte list; empty once the other side has closed |
 | `tcp_write(h, data)` / `tcp_write(h, data, offset)` | send a string, a byte list or a list of bytes (from `offset` on); returns the number of bytes sent |
-| `tcp_close(h)` | close a socket |
+| `tcp_close(h)` | close a socket. The number `h` is not given to another one later, so handles can be large: keep what belongs to connections in a dict and not in a list |
 | `tcp_peer(h)` | the other end's address, as `"203.0.113.9:53012"` |
 | `tcp_local(h)` | the address of this end, also of a listening socket |
 | `tcp_peer_user(h)` | who is at the other end of a local socket: a dict with `pid`, `uid` and `gid`; `none` for one over a network |
@@ -390,9 +390,10 @@ change with any version ([decision 76](adr/0076-tasks.md)):
 | `co_make(work)` | a coroutine: `work` on a stack of its own, not begun yet |
 | `co_run(co, value)` | begins it or lets it go on until it rests, and gives `true` while it is not over |
 | `co_fail(co, error)` | lets it go on with an error |
-| `co_value(co)` | what it gave when it rested or ended |
+| `co_value(co)`, `co_value(co, more)` | what it gave when it rested or ended; if it ended with an error, raises that, with `more` behind its text |
 | `co_rest(value)`, `co_wait(value)` | stand still until the next `co_run`, in a generator and in a task |
-| `error_taken(error, bare)` | stands at the start of every `except` that a program writes |
+| `co_ready(ms)` | waits until tasks can go on that wait for connections and the like, and gives what they were made with |
+| `error_taken(error)` | stands at the start of every `except` that a program writes |
 
 Every program also has three names that it did not make:
 
