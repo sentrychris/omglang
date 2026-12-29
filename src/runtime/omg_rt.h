@@ -39,7 +39,8 @@
  * Windows walks the stack with the system unwinder, which is meant for
  * C++ and SEH frames and is not reliable through generated code like
  * this (it can end the process silently). There is nothing to unwind
- * here, so ask for the plain register-restoring kind. */
+ * here, so ask for the plain register-restoring kind. (On x86-64 it is
+ * not asked for but written below.) */
 #ifndef __USE_MINGW_SETJMP_NON_SEH
 #define __USE_MINGW_SETJMP_NON_SEH 1
 #endif
@@ -57,10 +58,58 @@
 #include <string.h>
 #include <math.h>
 #include <setjmp.h>
-#if defined(_WIN32) && defined(__x86_64__) && defined(__SEH__)
-/* Headers older than the switch above: same effect by hand. */
+#if defined(_WIN32) && defined(__x86_64__)
+/* The same two by hand. Windows on ARM runs programs for x86-64 too, and its
+ * longjmp walks the stack there whatever it is asked for: a program ended at the
+ * first error that it caught. A jmp_buf has the 256 bytes. */
+__attribute__((returns_twice)) int omg_jump_here(void *buf);
+__attribute__((noreturn)) void omg_jump_back(void *buf, int n);
+#define OMG_JUMP_FLOATS(DO) \
+    DO("6", "96") DO("7", "112") DO("8", "128") DO("9", "144") DO("10", "160") \
+    DO("11", "176") DO("12", "192") DO("13", "208") DO("14", "224") DO("15", "240")
+#define OMG_JUMP_KEEP(REG, AT) "movups %xmm" REG ", " AT "(%rcx)\n"
+#define OMG_JUMP_TAKE(REG, AT) "movups " AT "(%rcx), %xmm" REG "\n"
+__asm__(
+    ".text\n"
+    ".globl omg_jump_here\n"
+    "omg_jump_here:\n"
+    "movq (%rsp), %rax\n"            /* where it returns to, */
+    "movq %rax, (%rcx)\n"
+    "leaq 8(%rsp), %rax\n"           /* and the stack there */
+    "movq %rax, 8(%rcx)\n"
+    "movq %rbx, 16(%rcx)\n"
+    "movq %rbp, 24(%rcx)\n"
+    "movq %rsi, 32(%rcx)\n"
+    "movq %rdi, 40(%rcx)\n"
+    "movq %r12, 48(%rcx)\n"
+    "movq %r13, 56(%rcx)\n"
+    "movq %r14, 64(%rcx)\n"
+    "movq %r15, 72(%rcx)\n"
+    "stmxcsr 80(%rcx)\n"
+    "fnstcw 84(%rcx)\n"
+    OMG_JUMP_FLOATS(OMG_JUMP_KEEP)
+    "xorl %eax, %eax\n"
+    "ret\n"
+    ".globl omg_jump_back\n"
+    "omg_jump_back:\n"
+    "movq 16(%rcx), %rbx\n"
+    "movq 24(%rcx), %rbp\n"
+    "movq 32(%rcx), %rsi\n"
+    "movq 40(%rcx), %rdi\n"
+    "movq 48(%rcx), %r12\n"
+    "movq 56(%rcx), %r13\n"
+    "movq 64(%rcx), %r14\n"
+    "movq 72(%rcx), %r15\n"
+    "ldmxcsr 80(%rcx)\n"
+    "fldcw 84(%rcx)\n"
+    OMG_JUMP_FLOATS(OMG_JUMP_TAKE)
+    "movl %edx, %eax\n"
+    "movq 8(%rcx), %rsp\n"
+    "jmpq *(%rcx)\n");
 #undef setjmp
-#define setjmp(BUF) _setjmp((BUF), NULL)
+#undef longjmp
+#define setjmp(BUF) omg_jump_here(BUF)
+#define longjmp(BUF, N) omg_jump_back((BUF), (N))
 #endif
 #include <stdarg.h>
 #include <errno.h>
