@@ -578,7 +578,8 @@ static void omg_trace_line(uint32_t file, unsigned line, const char *name) {
 /* Where the error that was caught last came from: the lines from the proc with
  * the `try` to the one that raised it, from the outside in. One that is raised
  * again is shown with them, and not as if it began there. It is known by the
- * address of its text; nothing holds that for this. */
+ * address of its text; nothing holds that for this. Others can be caught before
+ * that, so the handler keeps the places (error_trail) and gives them back. */
 #define OMG_TRAIL_MAX 32
 static struct {
     const OmgStr *of;
@@ -2314,6 +2315,21 @@ static Value omg_bytes_from(const void *p, size_t n) {
     if (n > 0) memcpy(v.v.y->data, p, n);
     v.v.y->len = (int)n;
     return v;
+}
+
+/* error_trail(): where the error that was caught last came from.
+ * error_trail_back(text, places) has the runtime know them again, right before
+ * the error with this text is raised again. Only the compiler writes calls of
+ * these two. */
+static Value omg_builtin_error_trail(void) {
+    return omg_bytes_from(omg_trail.at, (size_t)omg_trail.n * sizeof(OmgFrame));
+}
+
+static Value omg_builtin_error_trail_back(Value text, Value places) {
+    memcpy(omg_trail.at, places.v.y->data, (size_t)places.v.y->len);
+    omg_trail.n = places.v.y->len / (int)sizeof(OmgFrame);
+    omg_trail.of = text.v.s;
+    return omg_bool(0);
 }
 
 /* The value as something a byte list can hold, or an error. */
