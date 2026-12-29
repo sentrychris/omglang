@@ -107,7 +107,7 @@ Programs to read, to run and to take apart:
 
 | | |
 | --- | --- |
-| [`examples/`](examples) | Small ones: [a maze](examples/maze_solver.omg), [prime numbers](examples/prime_sieve.omg), [classes](examples/oop_shapes.omg), [a spinning donut](examples/donut.omg), and [games for the terminal](examples/games/README.md) |
+| [`examples/`](examples) | To read and to change: [a report of a web server's log](examples/access_log.omg), [a web site out of Markdown](examples/site.omg), [a window](examples/habits.omg), [a maze](examples/maze_solver.omg), [prime numbers](examples/prime_sieve.omg), [classes](examples/oop_shapes.omg), [a spinning donut](examples/donut.omg), and [games for the terminal](examples/games/README.md) |
 | [`tools/unix/`](tools/README.md) | About 120 commands such as `grep`, `sort` and `find` |
 | [`tools/lib/http.omg`](docs/09-http-server.md) | A web server |
 | [`tools/db/`](tools/db/README.md) | A small SQL database |
