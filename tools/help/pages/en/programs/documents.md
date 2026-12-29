@@ -54,18 +54,6 @@ it or `Delete` to remove it.
 A list of all notes is at the side. They are kept in the document when you save
 it, so that others see them too.
 
-## Scans
-
-A scan is a picture of a page. The window reads the words in it a moment after you have come to
-the page. Then you can mark and copy them, and the screen reader says them. When you search for
-something, all pages are read, which takes one or two seconds for each.
-
-"Make scanned pages searchable" in the menu Pages writes these words into the document,
-where nobody sees them, so that other programs find them too. Save it to keep them.
-
-Print is read, handwriting is not. Bad copies are read with mistakes: compare names and numbers
-with the picture.
-
 ## Pages
 
 `F9` shows small pictures of all pages, and the menu Pages has what can be done with
@@ -120,4 +108,4 @@ In a terminal, [pdftotext](../commands/pdftotext.md) writes the text of a docume
 [pdfinfo](../commands/pdfinfo.md) says what is known about it, and
 [pdftoppm](../commands/pdftoppm.md) makes pictures of its pages.
 [pdfunite](../commands/pdfunite.md) joins documents, and
-[pdfseparate](../commands/pdfseparate.md) takes one apart. [ocr](../commands/ocr.md) reads scans.
+[pdfseparate](../commands/pdfseparate.md) takes one apart.

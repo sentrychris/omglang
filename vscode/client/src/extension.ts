@@ -46,7 +46,7 @@ function runTask(label: string, omg: string, args: string[], cwd: string, focus:
         label,
         'omg',
         new ProcessExecution(omg, args, { cwd }),
-        '$omg'
+        ['$omg', '$omg-traceback']
     );
     task.presentationOptions = { reveal: TaskRevealKind.Always, focus, clear: true, showReuseMessage: false };
     void tasks.executeTask(task);

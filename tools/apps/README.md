@@ -8,7 +8,6 @@ so they look and work alike.
 | --- | --- |
 | [`calculator/`](calculator/README.md) | a calculator with exact numbers, functions and other bases |
 | [`edit/`](edit/README.md) | a text editor, for people and for programmers |
-| [`code/`](code/README.md) | an editor for projects in OMG, with a debugger and git |
 | [`term/`](term/README.md) | a terminal, for a shell and for programs like nano and vim (Linux) |
 | [`installer/`](installer/README.md) | puts OMG OS on a disk, on OMG OS itself |
 | [`settings/`](settings/README.md) | the settings of the desktop: look, keyboard, date and time, sound |
@@ -22,12 +21,8 @@ so they look and work alike.
 | [`tryout/`](tryout/README.md) | "First try": what works on a computer that OMG OS was started on from a stick, asked and written down |
 | [`backup/`](backup/README.md) | Backups on a USB stick: making them, by themselves too, and getting files back from any version |
 | [`pictures/`](pictures/README.md) | a picture viewer for PNG, JPEG, GIF, WebP and AVIF files |
-| [`calendar/`](calendar/README.md) | a calendar: events that repeat, reminders, invitations, `.ics` files, and servers for CalDAV |
-| [`contacts/`](contacts/README.md) | address books: people, their numbers, addresses and birthdays, `.vcf` files, and servers for CardDAV |
 | [`documents/`](documents/README.md) | a viewer for PDF files, with chapters, finding, forms and presentations |
-| [`writer/`](writer/README.md) | a word processor for `.docx` and `.odt` files, which prints and saves as PDF |
-| [`sheets/`](sheets/README.md) | a spreadsheet for `.xlsx`, `.ods` and `.csv` files, which prints and saves as PDF |
-| [`films/`](films/README.md) | a film player for MP4, MOV, Matroska and WebM files and recordings of television and camcorders, with subtitles |
+| [`films/`](films/README.md) | a film player for MP4, MOV, Matroska and WebM files, with subtitles |
 | [`music/`](music/README.md) | a music player for MP3, FLAC, Ogg, Opus, M4A, WAV and AIFF files |
 | [`software/`](software/README.md) | finding, installing, updating and removing programs |
 | [`gameboy/`](gameboy/README.md) | plays games for the Game Boy, Game Boy Color and Game Boy Advance |

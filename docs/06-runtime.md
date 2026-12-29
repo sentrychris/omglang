@@ -211,8 +211,8 @@ line. The output is the same Python-style trace as everywhere else:
 
 ```
 Traceback (most recent call last):
-  File "/path/to/foo.omg", line 12, in <module>
-  File "/path/to/foo.omg", line 7, in helper
+  File "/path/to/foo.omg", line 12, column 6, in <top-level>
+  File "/path/to/foo.omg", line 7, column 9, in helper
 ValueError: something went wrong
 ```
 
@@ -538,8 +538,8 @@ capture itself: its captures are collected before it exists, and a
 closure that owned a reference to itself would never be freed.
 
 Args are passed inline rather than as an array, so cc -O3 can sibling-call
-optimize tail calls. There are 32 of them (`OMG_MAX_ARITY`), and the ones a proc
-does not use are `none`. Most OMG procs use ≤9; for a program with more than 32
+optimize tail calls. There are six of them (`OMG_MAX_ARITY`), and the ones a proc
+does not use are `none`. For a program with more than six
 somewhere the C back end writes that many into every such function (`c_width` in
 `native-c.omg`).
 
@@ -657,9 +657,9 @@ runtime produce:
 
 ```
 Traceback (most recent call last):
-  File "main.omg", line 5, in <top-level>
-  File "main.omg", line 12, in outer
-  File "main.omg", line 17, in inner
+  File "main.omg", line 5, column 6, in <top-level>
+  File "main.omg", line 12, column 25, in outer
+  File "main.omg", line 17, column 14, in inner
 IndexError: index 5 out of range for length 0
 ```
 

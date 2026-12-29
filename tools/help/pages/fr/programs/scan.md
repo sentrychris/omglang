@@ -1,4 +1,4 @@
-<!-- Translated from English page 72336665. -->
+<!-- Translated from English page 79096dbc. -->
 
 # Numériser
 
@@ -31,16 +31,6 @@ image, et plusieurs reçoivent des numéros. Cela se choisit là où vous écriv
 `Escape` arrête le scanner. Quand il ne numérise pas, cette touche ferme la fenêtre, et demande
 d’abord s’il y a des pages que vous n’avez pas enregistrées.
 
-## Les mots
-
-« Les mots peuvent être recherchés » est coché. Les mots de chaque page sont lus une fois
-qu’elle est numérisée, et enregistrés dans le PDF, là où personne ne les voit. Vous pouvez ainsi
-retrouver la lettre plus tard par ce qu’elle dit, en copier des parties et vous la faire lire à
-voix haute. Une page qui était à l’envers dans le scanner est tournée.
-
-Cela se passe sur votre ordinateur. Rien n’est envoyé nulle part. L’écriture à la main n’est pas
-lue, et il n’y a pas de place pour des mots dans les images JPEG et PNG.
-
 ## Copies
 
 «Imprimer…» ou `Ctrl+P` donne les pages à la fenêtre qui [imprime](print.md). Vous y choisissez
@@ -68,5 +58,4 @@ d’imprimantes avec scanner. Ceux qui ont besoin d’un pilote à eux ne marche
 - Avec un câble USB, il peut mettre quelques secondes à apparaître
 
 Dans le terminal, il y a les commandes [scan](../commands/scan.md) et
-[scanners](../commands/scanners.md). [ocr](../commands/ocr.md) lit les images que vous avez
-déjà.
+[scanners](../commands/scanners.md).

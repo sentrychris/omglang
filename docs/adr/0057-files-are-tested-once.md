@@ -33,7 +33,8 @@ A pull request looks for that mark as well. Large changes stand on top of each o
 tested together with all below it while the first one still waits to be merged. When it is its turn,
 it is rebased on `main`. That gives its commits new names and leaves every file as it was, so the run
 of the rebased version finds the mark and is green at once. One byte that is different, and
-everything is tested again.
+everything is tested again. The dry run of a release, which needs a Mac too, does the same with a
+mark of its own. What is published is always built and tried.
 
 **What had no machine is started again.** GitHub cancels a job that got no machine for a quarter of an
 hour. That happened to 30 of the last 188 jobs for macOS, and each time the pull request stood

@@ -106,6 +106,30 @@ else
     echo "  (skipped: node not installed)"
 fi
 
+# === Where an error is ================================================
+# Some ninety programs in one that end with an error, each at the letter that is marked in
+# it, every way: the line, the column and all calls of the traceback.
+section "Conformance: where errors are"
+
+PLACES=tests/places/errors.omg
+places_ways=(interpreter "'$OMG_NATIVE' --vm $PLACES")
+[ "$(omg_default_target)" = c ] || places_ways+=(run "'$OMG_NATIVE' $PLACES")
+"$OMG_NATIVE" --build "$PLACES" "$CONF_DIR/places" >/dev/null 2>&1
+places_ways+=(AOT "'$CONF_DIR/places'")
+if [ "$(omg_default_target)" != c ] && [ -n "$(omg_c_compiler)" ]; then
+    "$OMG_NATIVE" --build --target c "$PLACES" "$CONF_DIR/places_c" >/dev/null 2>&1
+    places_ways+=("AOT through C" "'$CONF_DIR/places_c'")
+fi
+if command -v node >/dev/null 2>&1; then
+    "$OMG_NATIVE" --emit-js "$PLACES" "$CONF_DIR/places.js" >/dev/null 2>&1
+    places_ways+=(JavaScript "node '$CONF_DIR/places.js'")
+fi
+out=$("$OMG_NATIVE" tests/places/compare.omg "$PLACES" "${places_ways[@]}" 2>&1 | tr -d '\r')
+case "$out" in
+    *" 0 wrong") pass "each error is where it is marked ($out)" ;;
+    *) fail "each error is where it is marked" "$(head -n 40 <<< "$out")" ;;
+esac
+
 # === Native-only behaviour ============================================
 section "Conformance: native stack limits"
 
@@ -131,14 +155,14 @@ assert_eq "AOT: output before the overflow is kept" "200" "$out"
 assert_eq "AOT: runaway recursion is a RuntimeError" \
     "RuntimeError: maximum recursion depth exceeded" \
     "$(tail -n 1 "$CONF_DIR/deep.err")"
-assert_contains "and it is in the proc's first statement" "line 3, in depth" \
+assert_contains "and it is in the proc's first statement" "line 3, column 8, in depth" \
     "$(tail -n 2 "$CONF_DIR/deep.err" | head -n 1)"
 if command -v cc >/dev/null 2>&1; then
     # Of a call at the end of a proc the C compiler makes a loop.
     sed -e 's/return 1 + depth(n - 1)/return depth(n - 1) + depth(n - 2)/' -e '/depth(200)/d' "$CONF_DIR/deep.omg" > "$CONF_DIR/deep_c.omg"
     "$OMG_NATIVE" --build --target c "$CONF_DIR/deep_c.omg" "$CONF_DIR/deep_c" >/dev/null 2>&1
     "$CONF_DIR/deep_c" >/dev/null 2>"$CONF_DIR/deep.err"
-    assert_contains "the same through C" "line 3, in depth
+    assert_contains "the same through C" "line 3, column 8, in depth
 RuntimeError: maximum" "$(tail -n 2 "$CONF_DIR/deep.err")"
 fi
 

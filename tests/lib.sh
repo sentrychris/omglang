@@ -66,7 +66,7 @@ corpus_place() {
 }
 
 # What `omg --build` writes when no --target is given: linux-x64,
-# linux-arm64, windows-x64 or macos-arm64 where omg writes machine code
+# linux-arm64, windows-x64, macos-arm64 or macos-x64 where omg writes machine code
 # itself, c where it goes through a C compiler (other systems, and any omg
 # that was itself built through C). Its help text says which.
 omg_default_target() {
@@ -536,11 +536,11 @@ show_times() {
 # seconds_of <prefix> <name>...: "seconds name" for each, by tests/seconds.txt, those that
 # take longest first. One that is not in there counts as ten seconds. <prefix> can stand
 # before the names there, and so can the system for what takes another time on it: windows/
-# or macos/.
+# or macos/. OMG_TEST_SYSTEM asks for another system than this one: Darwin, Windows or Linux.
 seconds_of() {
     local prefix="$1" system="none/"
     shift
-    case "$(uname -s)" in Darwin) system="macos/" ;; MINGW* | MSYS* | CYGWIN*) system="windows/" ;; esac
+    case "${OMG_TEST_SYSTEM:-$(uname -s)}" in Darwin) system="macos/" ;; MINGW* | MSYS* | CYGWIN* | Windows) system="windows/" ;; esac
     printf '%s\n' "$@" | awk -v prefix="$prefix" -v system_="$system" '
         FILENAME != "-" { if ($0 !~ /^#/ && NF >= 2) takes[$2] = $1; next }
         NF { print ((prefix $0 in takes) ? takes[prefix $0] : (system_ $0 in takes) ? takes[system_ $0] : ($0 in takes) ? takes[$0] : 10), $0 }

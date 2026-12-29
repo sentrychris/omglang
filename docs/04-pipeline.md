@@ -83,8 +83,8 @@ Also memory-only. The parser is the second part of `compiler.omg`.
 
 Running `omg --check foo.omg` stops after parsing and runs the static
 checker (`check_file` in `compiler.omg`) across the entry file and every
-imported module, reporting undefined names and static-module export or
-argument-count mismatches without executing the program. When every name
+imported module, reporting names that nothing declares and wrong numbers of
+arguments for procs of modules without executing the program. When every name
 is right, `src/types.omg` and `src/flow.omg` read the same trees and report
 lines that cannot be right because of the kinds of their values: the first
 looks at each proc by itself, the second follows values from one to the next.
@@ -125,11 +125,13 @@ You'll see the function table at the top (none here), then the code:
 The `.omgb` file format is read by
 [src/bytecode.omg](../src/bytecode.omg) and written by
 `write_bytecode` in `compiler.omg` — header magic
-`OMGB`, version `0x000200`, source-file table, function table (each
+`OMGB`, version `0x000201`, source-file table, function table (each
 function carries a `source_file_idx`), instruction stream, then a
-per-instruction source map (`(file_idx, line)` parallel to the code).
+per-instruction source map (`(file_idx, place)` parallel to the code; a
+place is a line in its low 21 bits and a column above them, see
+[ADR 90](adr/0090-a-place-is-a-line-and-a-column.md)).
 The last two sections are what give runtime errors their
-`File "foo.omg", line 12, in <fn>` traceback context. `write_bytecode`
+`File "foo.omg", line 12, column 9, in <fn>` traceback context. `write_bytecode`
 writes into a byte-list buffer using dict-backed tables and an
 `O(F log F)` merge sort (~11× faster than the earlier quadratic writer).
 

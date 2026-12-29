@@ -47,12 +47,6 @@ OMG OS asks for your name.
 - `H`, `Shift+H`, `1` to `6`: with the caret, to the next heading, the one before,
   the next of that level
 
-### Letters on paper
-
-With a scanner the computer reads a letter to you. Open [Scanning](../programs/scan.md), scan the
-page and go to it with `Tab`: the screen reader says what is written there. It does the same with
-PDF files that are only pictures, in [Documents](../programs/documents.md).
-
 ## Without a mouse
 
 Everything has [keys](keys.md). `Tab` goes from one thing to the next, and `F10` or

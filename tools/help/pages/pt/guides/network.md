@@ -1,4 +1,4 @@
-<!-- Translated from English page 1267be56. -->
+<!-- Translated from English page 5e8328f0. -->
 
 # A rede
 
@@ -18,8 +18,8 @@ Com uma placa ou um adaptador de Wi-Fi que o OMG OS conhece há um sinal na barr
 escolha a sua, digite a senha dela, e daí em diante o computador se conecta sozinho. “Esquecer” faz com que ele esqueça a rede e a
 senha. A página “Rede” das configurações tem a mesma lista, e no terminal é [omg-wifi](../commands/omg-wifi.md).
 
-- O computador conhece dois tipos até agora: as Intel Wireless-AC 9461, 9462 e 9560, AX101, AX201 e AX211 dentro de notebooks com um
-  processador Intel da 10ª à 14ª geração e as AX200 e AX210 em qualquer computador, e adaptadores USB com o chip MT7601U. **Uma 9461 de verdade entrou em uma rede até agora**, o ponto de acesso de um
+- O computador conhece dois tipos até agora: as Intel Wireless-AC 9461, 9462 e 9560 dentro de notebooks com um processador Intel de
+  11ª geração, e adaptadores USB com o chip MT7601U. **Uma 9461 de verdade entrou em uma rede até agora**, o ponto de acesso de um
   telefone; ninguém testou um adaptador USB. Conte-nos, por favor, como foi com o seu.
 - Os dois precisam de um arquivo do fabricante. O OMG OS o tem, então não há nada a fazer.
 - WPA2 e WPA3 com senha funcionam, e redes sem senha também. As de empresas, onde cada pessoa tem um nome e uma senha, ainda não, e

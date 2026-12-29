@@ -1,4 +1,4 @@
-<!-- Translated from English page 04d210e5. -->
+<!-- Translated from English page d597b93e. -->
 
 # Documentos
 
@@ -52,20 +52,6 @@ elegirla, y pulse `Enter` para leerla o `Delete` para quitarla.
 A un lado hay una lista de todas las notas. Se conservan en el documento cuando lo guarda, así que los
 demás también las ven.
 
-## Páginas escaneadas
-
-Una página escaneada es una imagen. La ventana lee las palabras que hay en ella un momento
-después de que usted llega a la página. Entonces puede marcarlas y copiarlas, y el lector de
-pantalla las dice. Cuando busca algo se leen todas las páginas, lo que lleva uno o dos segundos
-por cada una.
-
-«Hacer que se pueda buscar en las páginas escaneadas», en el menú «Páginas», escribe estas
-palabras en el documento, donde nadie las ve, para que otros programas también las encuentren.
-Guárdelo para conservarlas.
-
-Se lee lo impreso, no lo escrito a mano. En las copias malas hay errores: compare los nombres y
-los números con la imagen.
-
 ## Páginas
 
 `F9` muestra imágenes pequeñas de todas las páginas, y el menú «Páginas» tiene lo que se puede hacer con
@@ -111,7 +97,6 @@ una pregunta que muestra su dirección.
 No cambia lo que hay en las páginas. No se puede firmar con claves que están en tarjetas.
 
 En un terminal, [pdftotext](../commands/pdftotext.md) escribe el texto de un documento,
-[pdfinfo](../commands/pdfinfo.md) dice qué se sabe de él, y [pdftoppm](../commands/pdftoppm.md)
-hace imágenes de sus páginas. [pdfunite](../commands/pdfunite.md) une documentos, y
-[pdfseparate](../commands/pdfseparate.md) separa uno en páginas. [ocr](../commands/ocr.md) lee
-páginas escaneadas.
+[pdfinfo](../commands/pdfinfo.md) dice qué se sabe de él, y [pdftoppm](../commands/pdftoppm.md) hace
+imágenes de sus páginas. [pdfunite](../commands/pdfunite.md) une documentos, y
+[pdfseparate](../commands/pdfseparate.md) separa uno en páginas.

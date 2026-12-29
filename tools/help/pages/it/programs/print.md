@@ -1,10 +1,10 @@
-<!-- Translated from English page 241e4f17. -->
+<!-- Translated from English page 02e088d9. -->
 
 # Stampare
 
 Stampa testi, immagini e documenti, e mostra le stampanti e ciò che le aspetta.
 
-«Stampa…» è nel menu «File» dell’[editor di testo](edit.md), dell’[elaboratore di testi](writer.md), di [Immagini](pictures.md) e di
+«Stampa…» è nel menu «File» dell’[editor di testo](edit.md), di [Immagini](pictures.md) e di
 [Documenti](documents.md), e anche `Ctrl+P` lo apre. La finestra mostra ogni pagina come uscirà dalla
 stampante.
 

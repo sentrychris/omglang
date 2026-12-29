@@ -25,6 +25,7 @@ types_marks() {
 }
 types_marks wrong.omg wrong.omg
 types_marks flow.omg "flow.omg garage.omg"
+types_marks right.omg right.omg
 "$OMG_NATIVE" --check tests/types/wrong.omg >/dev/null 2>&1
 assert_eq "a wrong type makes --check fail" 1 $?
 
@@ -37,7 +38,7 @@ types_check() {
 for types_file in src/omg.omg tools/browser/browser.omg std/*.omg examples/*.omg tests/*/*_test.omg \
     $(find tools -name '*.omg' -not -path 'tools/os/kernel/*' -exec grep -lE '^main\(' {} +); do
     case "$types_file" in tests/process/*) continue ;; esac
-    while [ "$(jobs -rp | wc -l)" -ge "${OMG_TEST_JOBS:-4}" ]; do wait -n; done
+    while [ "$(jobs -rp | wc -l)" -ge "${OMG_TEST_JOBS:-4}" ]; do wait_for_one; done
     types_check "$types_file" &
 done
 wait

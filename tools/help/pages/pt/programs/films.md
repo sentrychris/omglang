@@ -1,9 +1,8 @@
-<!-- Translated from English page fea30589. -->
+<!-- Translated from English page b3a687d9. -->
 
 # Filmes
 
 Toca filmes com o som e as legendas: arquivos que terminam em `.mp4`, `.mov`, `.mkv` ou `.webm`.
-Também gravações de televisão e de filmadoras: `.ts`, `.mts` e `.m2ts`.
 
 Abra um com dois cliques em [Arquivos](files.md), solte-o na janela, ou pressione `Ctrl+O`. Quando
 você abre um filme de novo, ele continua de onde você parou.
@@ -39,5 +38,5 @@ Muitos filmes têm capítulos. Os espaços na linha abaixo da imagem mostram ond
 - `Home`: o começo
 - `Q`: fecha a janela
 
-Conhece imagens em H.264, MPEG-2, VP8, VP9 e AV1, e som em AAC, AC-3, MP3, MP2, Opus, Vorbis e FLAC. As canções são para
+Conhece imagens em H.264, VP8, VP9 e AV1, e som em AAC, AC-3, MP3, Opus, Vorbis e FLAC. As canções são para
 [Música](music.md).

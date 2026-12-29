@@ -41,8 +41,7 @@ osc_built=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list t
 [ -e "$OSC_W/whole.img" ] || { fail "the disk with the system is built" "$(tail -n 20 <<< "$osc_built")"; return 0; }
 cp "$OSC_W/whole.img" "$OSC_W/hurt.img"
 cp "$OSC_W/whole.img" "$OSC_W/bits.img"
-cp "$OSC_W/whole.img" "$OSC_W/newest.img"
-for name in whole hurt bits newest; do
+for name in whole hurt bits; do
     echo "$name" > "$OSC_W/which"
     "$OMG_NATIVE" tools/os/image.omg put "$OSC_W/$name.img" "$OSC_W/which" check/which
 done
@@ -82,15 +81,11 @@ osc_has() { assert_contains "$3" "$2" "$(osc_said "$1")"; }
 osc_end() {
     wait "$OSC_PID"
     assert_contains "the machine switches itself off" "all services have stopped" "$(tail -n 5 "$OSC_LOG")"
-    osc_no_fault
-}
-osc_no_fault() {
     assert_eq "no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]\|BUG:' "$OSC_LOG")"
 }
 
 osc_start whole
 osc_is "which" "sda1  90 MiB  OMG OS, which this computer is running from| (0)" "it knows which disks it can check"
-osc_is "nothing to tell" "(0)" "and the desktop has nothing to tell of the disk"
 osc_has "whole" "which this computer is running from|Everything is whole: " "the disk of the running system is checked while others write to it"
 osc_has "whole" "(0)" "and nothing is wrong"
 osc_has "quick" "What is in the files was not read.| (0)" "names and lists only"
@@ -112,10 +107,8 @@ assert_contains "nor from outside" " 0 problems" "$(osc_look whole)"
 osc_lost=$("$OSC_W/hurt" "$OSC_W/hurt.img" mark tree contents)
 "$OSC_W/hurt" "$OSC_W/other.img" older tree contents bits > /dev/null
 "$OSC_W/hurt" "$OSC_W/bits.img" bits
-"$OSC_W/hurt" "$OSC_W/newest.img" mark newest
 osc_start hurt -drive "format=raw,file=$OSC_W/other.img"
 osc_is "the kernel says" "1" "the kernel says at the start how a disk that was damaged is checked"
-osc_is "tell the desktop" "sda1 check /| (0)" "and says so to the desktop as well"
 osc_has "another disk" "|    /data/photo  (4 KiB of 2,930)|" "another disk is checked"
 osc_has "another disk" "These names lead to nothing any more. A repair removes them:|    /data/many/" "with the names of files that are lost"
 osc_has "another disk, at the end" "To repair the rest: admin fsck --mend sdb1| (4)" "and it says how to repair it"
@@ -123,7 +116,6 @@ osc_has "mend another disk" "Repaired: " "it is repaired"
 osc_has "another disk is whole" "Nothing on the disk says what was in the damaged parts." "and only the contents are damaged then"
 osc_is "mount it" "(0)" "it can be used"
 osc_is "read it" "as it was| (0)" "and files are as before"
-osc_is "tell of both" "sda1 check /|sdb1 check /mnt| (0)" "the desktop hears of both disks"
 osc_has "while it is mounted" "(4)" "it can be checked while it is in use"
 osc_has "hurt" "    /data/photo  (4 KiB of 2,930)|" "the damaged file is found on the disk with the system"
 osc_has "hurt" "What the disk knew about these had to be taken from older places on it." "and what is known about $osc_lost is found in an older place"
@@ -131,10 +123,8 @@ osc_has "no" "fsck: nothing was changed" "it asks before it repairs anything"
 osc_has "in the log" "fsck repaired this disk" "the computer starts again after that, and has a log of it"
 osc_has "after that" "/data/photo  (4 KiB of 2,930)|Nothing on the disk says" "only the contents are damaged then"
 osc_has "read what is damaged" "cat: /data/photo: " "whoever reads them gets an error"
-osc_is "still something to tell" "sda1 check /| (0)" "until then the desktop hears of it"
 osc_has "without it" "Everything is whole: " "without that file everything is whole"
 osc_has "without it, at the end" "The system does not say any more that this disk should be checked." "and the disk does not say any more that it should be checked"
-osc_is "nothing to tell any more" "(0)" "and the desktop hears nothing more"
 osc_has "and again" "directories.| (0)" "nor the next time"
 osc_end
 assert_contains "from outside nothing is wrong with it" " 0 problems" "$(osc_look hurt)"
@@ -147,9 +137,3 @@ osc_has "touch" "(0)" "it is repaired all the same, and starts again"
 osc_has "now it is whole" "Everything is whole: " "and is whole"
 osc_end
 assert_contains "from outside as well" " 0 problems" "$(osc_look bits)"
-
-osc_start newest
-osc_is "nothing can be written" "touch: cannot touch '/data/new': Read-only file system| (1)" "when only an older state is whole, nothing is written"
-osc_is "tell the desktop" "sda1 refuses /| (0)" "and the desktop hears of that"
-wait "$OSC_PID"
-osc_no_fault

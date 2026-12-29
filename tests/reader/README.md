@@ -11,7 +11,7 @@ with a number for each text, and makes no sound.
   so a line too many or too few is noticed where it happens.
 - `NAME.expected` is all that was heard, and after it what the programs
   printed, which should be nothing.
-- `DIR`, `BIN`, `TODAY` and `DAYBEFORE` are filled in by `reader.sh`, and
+- `DIR`, `BIN`, `TODAY` and `LASTMONTH` are filled in by `reader.sh`, and
   the time, the date and the directory are replaced in what comes out.
 
 | Name | |

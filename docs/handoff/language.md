@@ -94,6 +94,13 @@ repository as the one without, and says nothing new about damaged ones. Rules th
 
 omg became 327 kB smaller (4.6 %) and as fast as before.
 
+L61. [Decision 75](../adr/0075-types-for-whole-programs.md) is built in steps; the first is `type NAME := TYPE`,
+`proc(Int): Int` as a type, and types of names in patterns, `for` and comprehensions. The compiler puts what a name
+means into the bytecode (`cc_opened`), and an `EXPECT` tests it, so no runtime knows of names. `cc_file_types` has the types of
+each file from the start, and of a file that is imported before it is compiled, because files may import each other.
+A node of a type holds `[kinds, names, items, values, text, line, proc, file]`. `src/types.omg` and `src/flow.omg` keep the words
+that were written (`must be Pet`) beside what they mean. A comprehension says what is in it only where it stands.
+
 `tools/lib` has them too, for what 35 suites give its procs. Where a list of bytes is asked for, the
 type is `[Int]`, because plain lists of numbers work as well. Loops that are worth it take `Bytes`
 and are handed one: `_bytes` in `deflate.omg`. That and the types made gzip 19 % faster, md5sum 12 %
@@ -112,8 +119,7 @@ hands on what another proc gives.
 
 1. Of the 1,800 `except` blocks in the repository nearly all take every error. Where one means a
    missing key or a missing file, say so.
-2. Errors at run time name a line and no column. Fields of classes cannot have types
-   ([ADR 13](../adr/0013-optional-types.md)).
+2. Fields of classes cannot have types ([ADR 13](../adr/0013-optional-types.md)).
 3. Compression, TLS and HTTP are in `tools/lib`, not in `std/`.
 4. Speed: `rt_index` with a dict and a text, `length(self.x)`, `list_pop` and `has_key` in place,
    growing in place for variables that closures share and for fields. Kernels for ARM
@@ -127,6 +133,17 @@ Smaller things that are known and not repaired:
 - `omg FILE` does not give back a text or a byte list of 256 KiB and more that only the program's end
   frees.
 - `pty_write` to a closed terminal raises in machine code and returns -1 through C.
+- `--check` says of `alloc f := b[name]` and `f()` that an Int cannot be called, where `b: {Int}` is an object
+  that has such a method.
+- One call of a name with `__` that raw mode does not have turns off the look for names that nothing
+  declares; `--check` still finds them.
+- `module.name` inside a proc that has the `import` itself is not looked at before the program runs.
+- `P += 3` and `[P] := [1]` at the top level, where `P` is a type, fail when the program gets there, with a
+  hint that cannot be followed.
+- `std/regex` without case: a letter with more than two forms (`Σ σ ς`) finds one of the others only. A
+  pattern with thousands of different sets takes gigabytes. `{3}` with nothing before it is text.
+- The examples `access_log`, `duplicates` and `site` end with a traceback at a line without a date, a file
+  that may not be read, and a folder that is called `x.md`.
 
 ## What nobody has tried
 

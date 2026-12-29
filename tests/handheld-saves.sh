@@ -1,7 +1,6 @@
 #!/bin/bash
 # How the RG35XXSP saves games (tools/rg35xxsp/omg_bare_saves.h), with a folder
-# as the card, how it sleeps (omg_bare_rest.h), with a folder as /sys, and how it mixes
-# pictures (omg_bare_mix.h). What the card holds after each single write is not tried here:
+# as the card, and how it sleeps (omg_bare_rest.h), with a folder as /sys. What the card holds after each single write is not tried here:
 # that takes the emulated handheld (tools/rg35xxsp/card/qemu).
 
 set -u
@@ -59,15 +58,6 @@ if hs_out=$(cc -O2 -Wall -Wextra -Werror -DBARE_SYS="\"$HS_W/sys\"" -Itools/rg35
     fi
 else
     fail "asleep: it builds" "$hs_out"
-fi
-
-# How it mixes pictures, beside the module that the desktop has for that.
-if hs_out=$(cc -O2 -Wall -Wextra -Werror -Itools/rg35xxsp -o "$HS_W/mix" tests/fixtures/handheld/mix.c 2>&1); then
-    hs_out=$("$HS_W/mix")
-    assert_eq "120 mixed pictures are those of tools/gb/blend.omg" "$("$OMG_NATIVE" tests/fixtures/handheld/mix.omg)" "$hs_out"
-    assert_contains "and some dots of them were mixed" " mixed ones" "$(grep -v '^0 mixed' <<< "$hs_out")"
-else
-    fail "mixing pictures: it builds" "$hs_out"
 fi
 
 # The program itself. Its self test goes on to a window and to sound, which there

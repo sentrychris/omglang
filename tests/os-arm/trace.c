@@ -629,17 +629,11 @@ static void test_seize(void) {
     heard("stands");
     get_regs();
     printf("in its loop: %d, call %d\n", regs.pc >= (uint64_t)loop_here && regs.pc <= (uint64_t)loop_here + 4, number());
-    if (regs.pc != (uint64_t)loop_here) {       /* it was between the two: to the first one */
-        int how;
-        go(PTRACE_SINGLESTEP, 0);
-        waitpid(child, &how, 0);
-        get_regs();
-    }
+    go(PTRACE_SINGLESTEP, 0);
+    heard("a step");
+    go(PTRACE_SINGLESTEP, 0);
+    heard("a step");
     uint64_t was = regs.pc;
-    go(PTRACE_SINGLESTEP, 0);
-    heard("a step");
-    go(PTRACE_SINGLESTEP, 0);
-    heard("a step");
     get_regs();
     printf("where it was: %d\n", regs.pc == was);
     kill(child, SIGSTOP);

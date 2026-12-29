@@ -1,4 +1,4 @@
-<!-- Translated from English page 1267be56. -->
+<!-- Translated from English page 5e8328f0. -->
 
 # Le réseau
 
@@ -19,8 +19,8 @@ qui sont là ; choisissez le vôtre, tapez son mot de passe, et l’ordinateur s
 lui fait oublier le réseau et le mot de passe. La page « Réseau » des paramètres a la même liste, et dans le terminal c’est
 [omg-wifi](../commands/omg-wifi.md).
 
-- L’ordinateur en connaît deux sortes jusqu’ici : les Intel Wireless-AC 9461, 9462 et 9560, AX101, AX201 et AX211 dans les
-  portables avec un processeur Intel de la 10e à la 14e génération et les AX200 et AX210 dans tout ordinateur, et les adaptateurs USB avec la puce MT7601U. **Une vraie 9461 a rejoint un seul réseau
+- L’ordinateur en connaît deux sortes jusqu’ici : les Intel Wireless-AC 9461, 9462 et 9560 dans les portables avec un
+  processeur Intel de 11e génération, et les adaptateurs USB avec la puce MT7601U. **Une vraie 9461 a rejoint un seul réseau
   jusqu’ici**, le partage de connexion d’un téléphone ; personne n’a essayé d’adaptateur USB. Dites-nous, s’il vous plaît,
   comment cela s’est passé avec le vôtre.
 - Les deux ont besoin d’un fichier de leur fabricant. OMG OS l’a, il n’y a donc rien à faire.

@@ -1,4 +1,4 @@
-<!-- Translated from English page 04d210e5. -->
+<!-- Translated from English page d597b93e. -->
 
 # 文件
 
@@ -41,14 +41,6 @@
 
 旁邊有所有註解的清單。儲存文件時，註解會保留在文件中，因此其他人也能看到。
 
-## 掃描的頁面
-
-掃描的頁面是一張圖片。您翻到這一頁後，視窗很快就會辨識其中的文字。之後您可以選擇並複製它們，螢幕閱讀器也會讀出來。搜尋時會辨識所有頁面，每頁需要一兩秒。
-
-「頁面」選單裡的「讓掃描的頁面可以搜尋」把這些文字寫入文件中看不見的地方，讓其他程式也能找到它們。儲存文件即可保留。
-
-能辨識印刷的文字，不能辨識手寫的文字。品質差的影印本會有錯誤：請把姓名和數字與圖片核對。
-
 ## 頁面
 
 `F9`顯示所有頁面的小圖，「頁面」選單裡有可以對它們做的事。按一下選擇一頁，按住`Ctrl`或`Shift`選擇多頁，然後旋轉、移動或移除它們。您也可以用滑鼠把它們拖到別的位置，或按`Alt+Up`、`Alt+Down`和`Delete`。`Ctrl+Z`可以復原。
@@ -79,4 +71,4 @@
 
 它不能變更頁面上的內容。卡片上的金鑰無法用於簽署。
 
-在終端機中，[pdftotext](../commands/pdftotext.md)寫出文件的文字，[pdfinfo](../commands/pdfinfo.md)說明關於它的資訊，[pdftoppm](../commands/pdftoppm.md)把頁面變成圖片。[pdfunite](../commands/pdfunite.md)合併文件，[pdfseparate](../commands/pdfseparate.md)把一份文件拆成單頁。[ocr](../commands/ocr.md)辨識掃描的頁面。
+在終端機中，[pdftotext](../commands/pdftotext.md)寫出文件的文字，[pdfinfo](../commands/pdfinfo.md)說明關於它的資訊，[pdftoppm](../commands/pdftoppm.md)把頁面變成圖片。[pdfunite](../commands/pdfunite.md)合併文件，[pdfseparate](../commands/pdfseparate.md)把一份文件拆成單頁。

@@ -143,7 +143,7 @@ section "REPL: error recovery"
 # An undefined name triggers an error but the REPL keeps going.
 # Lines are counted from the first one that was typed for this turn.
 assert_eq "undefined name doesn't kill REPL" "Traceback (most recent call last):
-  File \"<repl>\", line 1, in <top-level>
+  File \"<repl>\", line 1, column 6, in <top-level>
 UndefinedIdentError: nope
 99" \
     "$(run_repl 'alloc keep := 99
@@ -153,7 +153,7 @@ quit')"
 
 # Division by zero is catchable in subsequent turns.
 assert_eq "div0 reported, REPL continues" "Traceback (most recent call last):
-  File \"<repl>\", line 1, in <top-level>
+  File \"<repl>\", line 1, column 14, in <top-level>
 ZeroDivisionError: integer division or modulo by zero
 hello" \
     "$(run_repl 'alloc x := 1 / 0
@@ -162,11 +162,11 @@ quit')"
 
 # After an error in a proc the next line is at the top level again.
 assert_eq "an error in a proc leaves the proc" "Traceback (most recent call last):
-  File \"<repl>\", line 1, in <top-level>
-  File \"<repl>\", line 2, in inner
+  File \"<repl>\", line 1, column 1, in <top-level>
+  File \"<repl>\", line 2, column 14, in inner
 ZeroDivisionError: integer division or modulo by zero
 Traceback (most recent call last):
-  File \"<repl>\", line 1, in <top-level>
+  File \"<repl>\", line 1, column 6, in <top-level>
 UndefinedIdentError: held" \
     "$(run_repl 'proc inner(held) {
     return 1 // held
@@ -177,7 +177,7 @@ quit')"
 
 # A variable keeps its type from one line to the next.
 assert_eq "a type holds on later lines" "Traceback (most recent call last):
-  File \"<repl>\", line 1, in <top-level>
+  File \"<repl>\", line 1, column 1, in <top-level>
 TypeError: n must be Int, not String
 4" \
     "$(run_repl 'alloc n: Int := 3
@@ -185,6 +185,26 @@ n := "a"
 n := 4
 emit n
 quit')"
+
+echo ';;;omg
+type T := Int | String' > "$TMPDIR_TEST/repl_types.omg"
+assert_eq "a type of a file is there on later lines, and one that was wrong can be written again" "1
+SyntaxError
+2" \
+    "$(run_repl 'import "'"$TMPDIR_TEST"'/repl_types.omg" as n
+alloc x: n.T := 1
+emit x
+type P := P
+type P := Int
+alloc y: P := 2
+emit y
+quit' | sed 's/^\(SyntaxError\):.*/\1/;/^ /d')"
+
+assert_eq "an f-string with an error does not move the columns of later lines" '  File "<repl>", line 1, column 3, in <top-level>' \
+    "$(run_repl 'alloc xs := [1, 2]
+emit f"{1 $ 2}"
+xs[7]
+quit' | grep '^  File' | tail -n 1)"
 
 # Compile errors don't kill the REPL either.
 assert_contains "syntax error keeps REPL alive" "ok" \

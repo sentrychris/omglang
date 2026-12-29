@@ -1,4 +1,4 @@
-<!-- Translated from English page 1267be56. -->
+<!-- Translated from English page 5e8328f0. -->
 
 # Mạng
 
@@ -18,8 +18,7 @@ Với card hoặc bộ chuyển đổi Wi-Fi mà OMG OS biết, trên thanh có 
 đó máy tính tự kết nối. “Quên” làm máy quên mạng và mật khẩu. Trang “Mạng” trong cài đặt có cùng danh sách, còn trong cửa sổ dòng lệnh đó là
 [omg-wifi](../commands/omg-wifi.md).
 
-- Đến nay máy tính biết hai loại: Intel Wireless-AC 9461, 9462 và 9560, AX101, AX201 và AX211 trong máy xách tay có bộ xử lý Intel từ thế hệ 10 đến 14 cùng
-  AX200 và AX210 trong mọi máy tính, và các bộ chuyển đổi USB có chip
+- Đến nay máy tính biết hai loại: Intel Wireless-AC 9461, 9462 và 9560 trong máy xách tay có bộ xử lý Intel thế hệ 11, và các bộ chuyển đổi USB có chip
   MT7601U. **Một chiếc 9461 thật cho đến nay đã vào được một mạng**, điểm phát sóng của điện thoại; chưa ai thử bộ chuyển đổi USB. Hãy cho chúng tôi biết với
   chiếc của bạn thì thế nào.
 - Cả hai đều cần một tệp của nhà sản xuất. OMG OS có sẵn tệp đó, nên không phải làm gì.

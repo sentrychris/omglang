@@ -1,4 +1,4 @@
-<!-- Translated from English page 1267be56. -->
+<!-- Translated from English page 5e8328f0. -->
 
 # Sieć
 
@@ -18,8 +18,7 @@ Z kartą lub adapterem Wi-Fi, które OMG OS zna, na pasku jest znak. Kliknięcie
 hasło, a komputer odtąd łączy się z nią sam. „Zapomnij” sprawia, że zapomina sieć i hasło. Strona „Sieć” w ustawieniach ma tę samą listę,
 a w terminalu jest to [omg-wifi](../commands/omg-wifi.md).
 
-- Komputer zna na razie dwa rodzaje: karty Intel Wireless-AC 9461, 9462 i 9560, AX101, AX201 i AX211 w laptopach z procesorem Intel od 10. do 14. generacji oraz AX200 i AX210
-  w dowolnym komputerze, oraz adaptery USB
+- Komputer zna na razie dwa rodzaje: karty Intel Wireless-AC 9461, 9462 i 9560 w laptopach z procesorem Intel 11. generacji oraz adaptery USB
   z układem MT7601U. **Prawdziwa karta 9461 połączyła się dotąd z jedną siecią**, hotspotem telefonu; adaptera USB nikt nie próbował. Daj nam
   znać, jak poszło z twoim.
 - Jedne i drugie potrzebują pliku od producenta. OMG OS go ma, więc nie trzeba nic robić.

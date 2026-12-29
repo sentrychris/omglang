@@ -62,11 +62,8 @@ alloc Ent := __layout({
     file: 8,                                # its object, if it is open or was: see files.omg
     name: 8,                                # its name, once somebody has asked for that
     seen: 8,                                # the tick when it was used last
-    touched: 4,
-    used: 4,                                # `atime` is not in the tree yet: atimes.omg
-    nameless: 8,                            # it has never had a name, and can still get one
+    touched: 4, _: 4,
     next_touched: "Ent",
-    next_used: "Ent",
     next: "Ent",                            # in its list
     newer: "Ent", older: "Ent"
 })
@@ -261,7 +258,6 @@ proc ent_forget(v, e) {
         loop __peek64(at) != e { at := __peek64(at) + Ent.next_touched }
         __poke64(at, e.next_touched)
     }
-    if e.used != 0 { ent_not_used(v, e) }
     alloc at := ent_list(v, e.idx)
     loop __peek64(at) != e { at := __peek64(at) + Ent.next }
     __poke64(at, e.next)
@@ -280,7 +276,7 @@ proc ents_trim(v, keep) {
             break
         }
         alloc newer := e.newer
-        if e.holds == 0 and e.file == 0 and e.touched == 0 and e.used == 0 {
+        if e.holds == 0 and e.file == 0 and e.touched == 0 {
             ent_forget(v, e)
         } else {
             ent_out(v, e)                       # it is in use, so it is not old
@@ -645,7 +641,6 @@ proc ent_stat(v, e, st) {
     # look like one that is a hole from end to end.
     if e.blocks != 0 or __peek64(st + 48) > SMALL_MOST { __poke64(st + 64, e.blocks * FS_BLOCK_SECTORS) }
     stat_time(st + 72, e.atime)
-    stat_time(st + STAT_BORN, e.born)
     # An open file may have been written to since then.
     return stat_time(st + 104, max2_time(e.ctime, time_pack(__peek64(st + 88), __peek64(st + 96))))
 }
@@ -770,86 +765,46 @@ proc ent_create(v, up, name, len, kind, mode, owner) {
     if len > NAME_MOST {
         return 0 - ENAMETOOLONG
     }
-    if mem_takes_file(v) == 0 {
-        return 0 - ENOSPC
-    }
     alloc r := fs_begin(v, 5, LEAVE_ALL)
     if r != 0 {
         return r
     }
-    alloc e := Ent(ent_new(v, up, kind, mode, owner))
-    if e < 0 {
+    alloc t := Tree(__peek64(v + V_TREE))
+    if t.next_file >= NODE_MASK or tree_find(t, t.next_file, PLACE_FILE) != 0 {
         fs_changing := 0
-        return e
+        fs_damaged(v, "the number for a new file belongs to another one")
+        return 0 - EIO
     }
+    alloc e := Ent(kcalloc(__sizeof(Ent)))
+    if e == 0 {
+        fs_changing := 0
+        return 0 - ENOMEM
+    }
+    e.kind := kind
+    e.mode := mode
+    e.idx := t.next_file - 1
     r := name_add(v, up, name, len, e.idx, ent_type(e))
     if r < 0 {
         kfree(e)
         fs_changing := 0
         return r
     }
-    alloc t := Tree(__peek64(v + V_TREE))
     t.next_file += 1
     e.links := 1
-    e.place := r
-    ent_enlist(v, e)
-    ent_touch(v, e)
-    if kind == ENT_DIR { t.dirs += 1 } else { t.files += 1 }
-    dir_count(v, up, 1)
-    return e.idx
-}
-
-# An entry for the next number, which nobody knows yet, or an error. In a change.
-proc ent_new(v, up, kind, mode, owner) {
-    alloc t := Tree(__peek64(v + V_TREE))
-    if t.next_file >= NODE_MASK or tree_find(t, t.next_file, PLACE_FILE) != 0 {
-        fs_damaged(v, "the number for a new file belongs to another one")
-        return 0 - EIO
-    }
-    alloc e := Ent(kcalloc(__sizeof(Ent)))
-    if e == 0 {
-        return 0 - ENOMEM
-    }
-    e.kind := kind
-    e.mode := mode
-    e.idx := t.next_file - 1
     e.up := up
+    e.place := r
     e.user := owner & 0xFFFF
     e.group := __lsr(owner, 16) & 0xFFFF
     e.born := time_now()
     e.mtime := e.born
     e.ctime := e.born
     e.atime := e.born
-    return e
-}
-
-# A file without a name, made in directory `up` (O_TMPFILE). For the disk it is one that has
-# lost its last name: it goes when nobody has it open any more, or after a power cut. With
-# `can` ent_link can give it a name before. Not committed yet. Returns its number.
-proc ent_nameless(v, up, mode, owner, can) {
-    if mem_takes_file(v) == 0 {
-        return 0 - ENOSPC
-    }
-    alloc r := fs_begin(v, 3, LEAVE_ALL)
-    if r != 0 {
-        return r
-    }
-    alloc e := Ent(ent_new(v, up, ENT_FILE, mode, owner))
-    if e < 0 {
-        fs_changing := 0
-        return e
-    }
-    alloc t := Tree(__peek64(v + V_TREE))
-    t.next_file += 1
-    e.nameless := can
     ent_enlist(v, e)
     ent_touch(v, e)
-    tree_put(t, 0, PLACE_GONE | (e.idx + 1), 0)
-    __poke64(v + V_REAP, 1)                     # if it does not get to be open
+    if kind == ENT_DIR { t.dirs += 1 } else { t.files += 1 }
+    dir_count(v, up, 1)
     return e.idx
 }
-
-proc ent_can_have_name(v, e) { return Ent(e).nameless }
 
 # A link that leads to the `n` bytes at `target`. A long one has them in a block, as a
 # file would, and that is written first: then all the rest is one change.
@@ -926,20 +881,15 @@ proc ent_set_owner(v, idx, user, group) {
     return fs_commit(v)
 }
 
-# See Kind.set_times. One of the two can stay as it is.
-proc ent_set_times(v, idx, read, written) {
-    alloc f := written != TIME_SAME ? of_find(v, idx) : 0
-    alloc r := f != 0 ? of_sync(f) : 0
-    if r != 0 { return r }
-    r := fs_begin(v, 1, LEAVE_SOME)
+proc ent_set_mtime(v, idx, when) {
+    alloc r := fs_begin(v, 1, LEAVE_SOME)
     alloc e := Ent(ent_get(v, idx))
     if r != 0 or e == 0 {
         return ent_failed(r)
     }
     ent_touch(v, e)
+    e.mtime := when
     e.ctime := time_now()
-    if read != TIME_SAME { e.atime := read == TIME_NOW ? e.ctime : read }
-    if written != TIME_SAME { e.mtime := written == TIME_NOW ? e.ctime : written }
     return fs_commit(v)
 }
 
@@ -965,15 +915,7 @@ proc ent_link(v, idx, dir, name, len) {
     if r < 0 {
         return ent_failed(r)
     }
-    if e.links == 0 {
-        # Its first one: ent_nameless.
-        alloc t := Tree(__peek64(v + V_TREE))
-        tree_remove(t, 0, PLACE_GONE | (idx + 1))
-        t.files += 1
-        e.up := dir
-        e.place := r
-        if e.file != 0 { of_has_name(e.file) }
-    } elif second_add(__peek64(v + V_TREE), idx, dir, r) == 0 {
+    if second_add(__peek64(v + V_TREE), idx, dir, r) == 0 {
         # So many with one hash that there is no place: nobody can do that on purpose.
         tree_break(__peek64(v + V_TREE), "there is no place for one more name of a file")
     }
@@ -981,9 +923,7 @@ proc ent_link(v, idx, dir, name, len) {
     e.links += 1
     e.ctime := time_now()
     dir_count(v, dir, 1)
-    r := fs_commit(v)
-    if r == 0 { e.nameless := 0 }
-    return r
+    return fs_commit(v)
 }
 
 # Take the name at `place` in directory `dir` away from what has it. Returns whether
@@ -1144,57 +1084,19 @@ proc ent_rename(v, idx, dir, place, new_dir, name, len, there, there_place) {
     looked_changed(v, dir, place)
     dir_count(v, dir, -1)
     dir_count(v, new_dir, 1)
-    ent_moved(v, e, dir, place, new_dir, r)
-    if last != 0 { ent_gone(v, old) }
-    return fs_commit(v)
-}
-
-# Two names, wherever they are, change what they stand for.
-proc ent_swap(v, idx, m) {
-    m := Renaming(m)
-    alloc r := fs_begin(v, 9, LEAVE_ALL)
-    alloc e := Ent(ent_get(v, idx))
-    alloc other := Ent(0)
-    if r == 0 and e != 0 { other := Ent(ent_get(v, m.there)) }
-    if r != 0 or e == 0 or other == 0 {
-        return ent_failed(r)
-    }
-    alloc t := __peek64(v + V_TREE)
-    name_stands_for(v, m.dir, m.place, other)
-    name_stands_for(v, m.new_dir, m.there_place, e)
-    ent_moved(v, e, m.dir, m.place, m.new_dir, m.there_place)
-    ent_moved(v, other, m.new_dir, m.there_place, m.dir, m.place)
-    dir_count(v, m.dir, 0)
-    dir_count(v, m.new_dir, 0)
-    return fs_commit(v)
-}
-
-proc name_stands_for(v, dir, place, e) {
-    alloc t := __peek64(v + V_TREE)
-    alloc n := Name(tree_find(t, dir + 1, place))
-    if n != 0 { n := Name(tree_put(t, dir + 1, place, tree_len)) }
-    if n == 0 { return tree_break(t, "a name cannot be read") }
-    n.file := Ent(e).idx + 1
-    n.type := ent_type(e)
-    return looked_changed(v, dir, place)
-}
-
-# One of the names of `e` is somewhere else now.
-proc ent_moved(v, e, dir, place, new_dir, new_place) {
-    e := Ent(e)
     ent_touch(v, e)
     e.ctime := time_now()
     if e.up == dir and e.place == place {
         e.up := new_dir
-        e.place := new_place
+        e.place := r
         kfree(e.name)
         e.name := 0
-        return 0
+    } else {
+        second_remove(t, idx, dir, place)
+        if second_add(t, idx, new_dir, r) == 0 { tree_break(t, "there is no place for a name of a file") }
     }
-    alloc t := __peek64(v + V_TREE)
-    second_remove(t, e.idx, dir, place)
-    if second_add(t, e.idx, new_dir, new_place) == 0 { tree_break(t, "there is no place for a name of a file") }
-    return 0
+    if last != 0 { ent_gone(v, old) }
+    return fs_commit(v)
 }
 
 # === Files Without a Name ===================================================

@@ -22,8 +22,7 @@ read from standard input.
 - `-upw PASSWORD`, `-opw PASSWORD`: opens a locked document
 - `-q`: does not say what could not be read
 
-A page that is a photo of a page has no text in it, only a picture. [ocr](ocr.md) reads
-those.
+A page that is a photo of a page has no text in it, only a picture.
 
 It ends with 1 when it cannot read the document, and with 2 when it cannot
 write. A password on the command line can be seen by others who use the

@@ -24,7 +24,6 @@ audio.close(song)
 | File | What it reads |
 | ---- | ------------- |
 | `audio.omg` | any of them: `open(path, quick)`, `kind(song)`, `close(song)` |
-| `mp2.omg` | MP2 and MP1, the sound of television, for [the films](../../docs/10-video.md); files of their own (`.mp2`) are not opened |
 | `mp3.omg` | MP3: MPEG 1, 2 and 2.5, layer III, any rate and way to join channels, without the silence that encoders put in front |
 | `flac.omg` | FLAC, 4 to 32 bits, up to eight channels |
 | `ogg.omg`, with `vorbis.omg`, `opus.omg` (`silk.omg`, `celt.omg`, `odds.omg`) | Ogg Vorbis and Opus, also several songs one after the other in a file |
@@ -67,7 +66,7 @@ and `seek(moment)`.
   ([decision 69](../../docs/adr/0069-the-high-tones-of-he-aac-are-left-out-of-builds.md)).
   `bin/omg --build tools/audio/heaac.omg omg-sound-heaac` makes it; put it beside the player or into a folder of `PATH`.
   `beside.omg` starts it, and `kind(song)` says "HE-AAC" then. Tests: `tests/run.sh heaac`.
-- Files in MP2 (films have it), WMA, APE, Musepack, WavPack, DSD, FLAC in Ogg, ADPCM in WAV files, and
+- MP2, WMA, APE, Musepack, WavPack, DSD, FLAC in Ogg, ADPCM in WAV files, and
   MP4 files in fragments.
 - Of more than 16 bits the upper 16 are played.
 

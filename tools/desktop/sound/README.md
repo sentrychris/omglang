@@ -69,8 +69,7 @@ send is not looked at. Stop it with Ctrl-C or SIGTERM.
 With `--out /dev/dsp` it plays on one card at a time and looks once a
 second for others (`/proc/asound/cards`). Programs notice nothing of a
 change: they go on playing, and what the old card had not played yet,
-less than a tenth of a second, is lost. With headphones on Bluetooth it is
-what is on its way to them, about a fifth of a second.
+less than a tenth of a second, is lost.
 
 - **A new card** that it has never seen is played on at once, because
   somebody has just plugged it in. It begins at half volume, or lower if
@@ -87,11 +86,6 @@ what is on its way to them, about a fifth of a second.
   chooses one. That is remembered as well.
 - **Without a card** it goes on as if it played, and `volume cards` says
   that there is none. It looks for one all the same.
-
-**Headphones on Bluetooth** are cards as well, as long as they are connected ([`far.omg`](far.omg)): the service
-[`omg-bluetooth`](../../bluetooth/README.md) has them, and takes the sound on its socket. They are late, often by more than
-a tenth of a second. The server knows by how much and tells programs what is heard now, so a film waits for them. Most have a volume of
-their own. Then that is the volume of the card, and turning it there moves the one here.
 
 To PulseAudio's programs each card is a sink, and the one that plays is
 the default: `pactl set-default-sink NAME` works.

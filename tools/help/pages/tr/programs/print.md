@@ -1,10 +1,10 @@
-<!-- Translated from English page 241e4f17. -->
+<!-- Translated from English page 02e088d9. -->
 
 # Yazdırma
 
 Metinleri, resimleri ve belgeleri yazdırır, yazıcıları ve onları bekleyenleri gösterir.
 
-“Yazdır…”, [metin düzenleyicinin](edit.md), [kelime işlemcinin](writer.md), [Resimler](pictures.md) ve [Belgeler](documents.md) programlarının
+“Yazdır…”, [metin düzenleyicinin](edit.md), [Resimler](pictures.md) ve [Belgeler](documents.md) programlarının
 “Dosya” menüsündedir; `Ctrl+P` de onu açar. Pencere her sayfayı yazıcıdan çıkacağı gibi gösterir.
 
 - “Yazıcı”: nereye. “PDF olarak kaydet” bunun yerine her bilgisayarın açıp yazdırabileceği bir dosya yazar

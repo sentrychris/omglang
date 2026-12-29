@@ -53,7 +53,7 @@ names another folder.
 
 At the left are the disks that are mounted in `/media`, `/run/media`, `/mnt`
 or `/Volumes`. On OMG OS a stick has "Eject" in its menu, and disks of the
-computer with files of Windows, Linux or a Mac are there as well, such as "Windows
+computer with files of Windows or Linux are there as well, such as "Windows
 (512 GB)". A click on one, or Enter, asks for the password of somebody who may
 change the system, and then its files can be read until that user logs out:
 [`omg-mount`](../../os/foreign/README.md) shows them. If Windows is only asleep,

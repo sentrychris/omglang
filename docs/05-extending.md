@@ -190,8 +190,8 @@ two match `cc_builtins` and the example prints what it says.
 
 ### Common mistakes
 
-- Forgetting the allowlist (Step A): `square` compiles as a regular
-  function call and you'll see `UndefinedIdentError: square`.
+- Forgetting the allowlist (Step A): `square` is a name that nothing
+  declares, and the program does not begin: `UndefinedIdentError: square`.
 - Forgetting `rt_bi_add` (Step B): a built executable works, and
   `omg --vm foo.omg` says the builtin does not exist, because the VM goes
   through `call_builtin`.
@@ -415,7 +415,7 @@ it in the toolchain's own source until the rebuilt `bin/` is committed
 
 ### Bytecode versioning
 
-`src/compiler.omg` has `BC_VERSION := 512` (`0x000200` —
+`src/compiler.omg` has `BC_VERSION := 513` (`0x000201` —
 `(MAJOR<<16)|(MINOR<<8)|PATCH`), and the same constant is in
 `src/vm.omg` and `src/bytecode.omg`. If you change the bytecode format
 incompatibly, bump this in **all three** places (`tests/driver.sh`
@@ -426,7 +426,8 @@ rejected at load time with a clear "recompile your .omgb" SyntaxError
 The current format carries a source-file table and a per-instruction
 source map (parallel to the code blob) that the VM and the back ends
 use to render Python-style tracebacks. Both sections were added at the
-v1 → v2 bump.
+v1 → v2 bump. Since `0x000201` an entry of the map has the column too, in
+the same number as the line; what only wants lines asks `be.plain_lines`.
 
 ### Refcount discipline
 

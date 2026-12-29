@@ -1,0 +1,502 @@
+<!-- Made from tools/doc/std.toml and the comments of the modules by tools/doc/omg-doc.omg. -->
+
+# The library on one page
+
+All that the [standard library](README.md) has, to search with Ctrl+F. Each name leads to
+its description, with examples.
+
+## std/str
+
+Working with text. [More](str.md)
+
+- [`str.is_space(c: String): Bool`](str.md#is_space): Is there something in `c`, and nothing but blanks, tabs and ends of lines?
+- [`str.is_digit(c: String): Bool`](str.md#is_digit): Is there something in `c`, and nothing but the digits 0 to 9?
+- [`str.is_alpha(c: String): Bool`](str.md#is_alpha): Is there something in `c`, and nothing but the letters A to Z and a to z?
+- [`str.is_alnum(c: String): Bool`](str.md#is_alnum): Is there something in `c`, and nothing but the letters A to Z and a to z, and digits?
+- [`str.is_hex_digit(c: String): Bool`](str.md#is_hex_digit): Is there something in `c`, and nothing but digits of hexadecimal numbers?
+- [`str.trim_left(s: String): String`](str.md#trim_left): `s` without the blanks, tabs and ends of lines at its beginning.
+- [`str.trim_right(s: String): String`](str.md#trim_right): `s` without those at its end.
+- [`str.trim(s: String): String`](str.md#trim): `s` without those at both ends.
+- [`str.split(s: String, sep: String, most: Int := -1): [String]`](str.md#split): The parts of `s` between every `sep`.
+- [`str.words(s: String): [String]`](str.md#words): The words of `s`: what stands between blanks, tabs and ends of lines.
+- [`str.split_lines(s: String): [String]`](str.md#split_lines): The lines of a text, without what ends them (`\n`, `\r\n` or `\r`).
+- [`str.join(parts: List, sep: String): String`](str.md#join): The items of a list as one text, with `sep` between them.
+- [`str.starts_with(s: String, prefix: String): Bool`](str.md#starts_with): Does `s` begin with `prefix`?
+- [`str.ends_with(s: String, suffix: String): Bool`](str.md#ends_with): Does `s` end with `suffix`?
+- [`str.trim_prefix(s: String, prefix: String): String`](str.md#trim_prefix): `s` without `prefix` at its beginning, if it is there.
+- [`str.trim_suffix(s: String, suffix: String): String`](str.md#trim_suffix): `s` without `suffix` at its end, if it is there.
+- [`str.to_int(s: String, otherwise := none)`](str.md#to_int): The whole number that is written in `s`, or `otherwise` if there is none.
+- [`str.to_float(s: String, otherwise := none)`](str.md#to_float): The number that is written in `s`, as a Float, or `otherwise` if there is none.
+- [`str.contains(s: String, sub: String): Bool`](str.md#contains): Is `sub` somewhere in `s`?
+- [`str.count(s: String, sub: String): Int`](str.md#count): How often `sub` is in `s`, not counting those that overlap.
+- [`str.replace(s: String, old: String, new_s: String, max_count: Int := -1): String`](str.md#replace): `s` with `new_s` wherever `old` was.
+- [`str.replace_all(s: String, old: String, new_s: String): String`](str.md#replace_all): The same as `replace` without `max_count`.
+- [`str.to_upper(s: String): String`](str.md#to_upper): `s` with the letters a to z as A to Z, and everything else as it is.
+- [`str.to_lower(s: String): String`](str.md#to_lower): `s` with the letters A to Z as a to z, and everything else as it is.
+- [`str.capitalize(s: String): String`](str.md#capitalize): `s` with its first letter as a capital one and all others as small ones, for A to Z only.
+- [`str.upper(s: String): String`](str.md#upper): `s` in capital letters, whatever alphabet it is written in.
+- [`str.lower(s: String): String`](str.md#lower): `s` in small letters, whatever alphabet it is written in.
+- [`str.repeat(s: String, n: Int): String`](str.md#repeat): `s`, `n` times.
+- [`str.pad_left(s: String, width: Int, ch: String := " "): String`](str.md#pad_left): `s` with `ch` in front of it until it has `width` characters.
+- [`str.pad_right(s: String, width: Int, ch: String := " "): String`](str.md#pad_right): `s` with `ch` behind it until it has `width` characters.
+- [`str.center(s: String, width: Int, ch: String := " "): String`](str.md#center): `s` in the middle of `width` characters.
+- [`str.wrap(s: String, width: Int): String`](str.md#wrap): `s` in lines of at most `width` characters, broken between words.
+- [`str.chars(s: String): [String]`](str.md#chars): The characters of a text as a list.
+- [`str.reverse(s: String): String`](str.md#reverse): `s` from its end to its beginning.
+- [`str.index_of(s: String, sub: String): Int`](str.md#index_of): Where `sub` begins in `s`, or -1.
+- [`str.last_index_of(s: String, sub: String): Int`](str.md#last_index_of): Where the last `sub` in `s` begins, or -1.
+
+## std/list
+
+Searching, sorting and rebuilding lists. [More](list.md)
+
+- [`list.map(xs: List, fn: Proc | Dict): List`](list.md#map): What `fn` makes of each item.
+- [`list.filter(xs: List, fn: Proc | Dict): List`](list.md#filter): The items that `fn` says true to.
+- [`list.reduce(xs: List, init, fn: Proc | Dict)`](list.md#reduce): One value out of many: `fn` gets what there is so far, `init` at first, and the next item, and returns what there is then.
+- [`list.any(xs: List, fn: Proc | Dict): Bool`](list.md#any): Does `fn` say true to at least one item?
+- [`list.all(xs: List, fn: Proc | Dict): Bool`](list.md#all): Does `fn` say true to every item?
+- [`list.find(xs: List, fn: Proc | Dict)`](list.md#find): The first item that `fn` says true to, or `none`.
+- [`list.find_index(xs: List, fn: Proc | Dict): Int`](list.md#find_index): Where the first item is that `fn` says true to, or -1.
+- [`list.contains(xs: List, val): Bool`](list.md#contains): Is there an item equal to `val`?
+- [`list.index_of(xs: List, val): Int`](list.md#index_of): Where the first item equal to `val` is, or -1.
+- [`list.count(xs: List, val): Int`](list.md#count): How many items are equal to `val`.
+- [`list.tally(xs: List): {Int}`](list.md#tally): How often each item is there, as a dict.
+- [`list.partition(xs: List, fn: Proc | Dict): [List]`](list.md#partition): Two lists: the items that `fn` says true to, and the others.
+- [`list.copy(xs: List): List`](list.md#copy): A list of its own with the same items, as `xs[:]`.
+- [`list.reverse(xs: List): List`](list.md#reverse): The items from the last to the first.
+- [`list.concat(a: List, b: List): List`](list.md#concat): The items of both, as `a + b`.
+- [`list.flatten(xs: List): List`](list.md#flatten): Lists in the list are replaced by their items, one level deep.
+- [`list.chunk(xs: List, size: Int): [List]`](list.md#chunk): Pieces of `size` items each; the last one may have fewer.
+- [`list.zip(a: List, b: List): [List]`](list.md#zip): Pairs of the items at the same place in two lists, as far as the shorter one goes.
+- [`list.enumerate(xs: List): [List]`](list.md#enumerate): Pairs of a place and the item there.
+- [`list.take(xs: List, n: Int): List`](list.md#take): The first `n` items, or all if there are fewer.
+- [`list.drop(xs: List, n: Int): List`](list.md#drop): All but the first `n` items.
+- [`list.get(xs: List, i: Int, otherwise := none)`](list.md#get): The item at `i`, or `otherwise` if the list is not that long.
+- [`list.insert(xs: List, i: Int, item)`](list.md#insert): Put `item` into the list itself, so that it is at `i` and what was there comes after it.
+- [`list.remove(xs: List, item): Bool`](list.md#remove): Take the first item that is equal to `item` out of the list itself, and say whether there was one.
+- [`list.unique(xs: List): List`](list.md#unique): Each item once, where it comes first.
+- [`list.range(start: Int, stop: Int, step: Int := 1): [Int]`](list.md#range): The whole numbers from `start` up to `stop`, without that one, in steps.
+- [`list.sum(xs: List)`](list.md#sum): All items added up, and 0 for an empty list.
+- [`list.min(xs: List)`](list.md#min): The least item.
+- [`list.max(xs: List)`](list.md#max): The greatest item.
+- [`list.min_val(xs: List)`](list.md#min_val): The same as `min`.
+- [`list.max_val(xs: List)`](list.md#max_val): The same as `max`.
+- [`list.min_on(xs: List, key_fn: Proc | Dict)`](list.md#min_on): The item for which `key_fn` gives the least.
+- [`list.max_on(xs: List, key_fn: Proc | Dict)`](list.md#max_on): The item for which `key_fn` gives the most.
+- [`list.sort(xs: List, down: Bool := false): List`](list.md#sort): The items in order, the smallest first, or the greatest first if `down` is true.
+- [`list.sort_on(xs: List, key_fn: Proc | Dict, down: Bool := false): List`](list.md#sort_on): The items in the order of what `key_fn` gives for each: numbers, texts, or lists of those, of which the second counts when the first are equal.
+- [`list.sort_by(xs: List, cmp_fn: Proc | Dict): List`](list.md#sort_by): The items in the order that `cmp_fn(a, b)` says.
+- [`list.binary_search(xs: List, target): Int`](list.md#binary_search): Where `target` is in a list that is sorted already, or -1.
+- [`list.group_by(xs: List, key_fn: Proc | Dict): {List}`](list.md#group_by): The items in groups: a dict in which each list has the items for which `key_fn` gave the same.
+
+## std/dict
+
+Rebuilding dicts, and asking them for what may not be there. [More](dict.md)
+
+- [`dict.keys(d: Dict): [String]`](dict.md#keys): The keys, as `dict_keys(d)`.
+- [`dict.values(d: Dict): List`](dict.md#values): The values.
+- [`dict.items(d: Dict): [List]`](dict.md#items): Pairs of a key and its value.
+- [`dict.get(d: Dict, key, default_val := none)`](dict.md#get): The value of a key, or `default_val` if there is no such key.
+- [`dict.copy(d: Dict): Dict`](dict.md#copy): A dict of its own with the same keys and values.
+- [`dict.merge(a: Dict, b: Dict): Dict`](dict.md#merge): What is in `a` and in `b`.
+- [`dict.is_empty(d: Dict): Bool`](dict.md#is_empty): Is nothing in it?
+- [`dict.from_items(pairs: List): Dict`](dict.md#from_items): A dict out of pairs of a key and a value.
+- [`dict.filter(d: Dict, fn: Proc | Dict): Dict`](dict.md#filter): Only the entries that `fn(key, value)` says true to.
+- [`dict.map_values(d: Dict, fn: Proc | Dict): Dict`](dict.md#map_values): The same keys, with what `fn` makes of each value.
+- [`dict.invert(d: Dict): {String}`](dict.md#invert): The values as keys and the keys as values.
+- [`dict.pick(d: Dict, keys_list: List): Dict`](dict.md#pick): Only the entries with these keys.
+- [`dict.omit(d: Dict, keys_list: List): Dict`](dict.md#omit): All entries but those with these keys.
+- [`dict.sort(d: Dict, key_fn: Proc | Dict | None := none, down: Bool := false): Dict`](dict.md#sort): The same entries in the order of their keys, or, with a second argument, in the order of what `key_fn(key, value)` gives.
+
+## std/set
+
+Sets: things without an order that matters, each at most once. [More](set.md)
+
+- [`set.make(): Dict`](set.md#make): An empty set.
+- [`set.from_list(xs: List): Dict`](set.md#from_list): A set of all that is in a list.
+
+## std/heap
+
+Queues in which the most urgent comes first, and the largest few of many. [More](heap.md)
+
+- [`heap.make_heap(cmp_fn: Proc | Dict): Dict`](heap.md#make_heap): An empty queue.
+- [`heap.make_min_heap(): Dict`](heap.md#make_min_heap): A queue for numbers or texts in which the smallest comes first.
+- [`heap.make_max_heap(): Dict`](heap.md#make_max_heap): A queue for numbers or texts in which the greatest comes first.
+- [`heap.heap_sort(xs: List): List`](heap.md#heap_sort): The items of a list in order, as a new list.
+- [`heap.nlargest(xs: List, k: Int): List`](heap.md#nlargest): The `k` greatest of a list, the greatest first.
+- [`heap.nsmallest(xs: List, k: Int): List`](heap.md#nsmallest): The `k` smallest of a list, the smallest first.
+
+## std/math
+
+More to calculate with. [More](math.md)
+
+- [`math.PI`](math.md#pi): Half a turn in radians: how much longer a circle is than it is wide.
+- [`math.TAU`](math.md#tau): A whole turn in radians: 2 * PI.
+- [`math.E`](math.md#e): The base of natural logarithms.
+- [`math.SQRT2`](math.md#sqrt2): The square root of 2.
+- [`math.LN2`](math.md#ln2): The natural logarithm of 2.
+- [`math.LN10`](math.md#ln10): The natural logarithm of 10.
+- [`math.min(a, b)`](math.md#min): The smaller of two.
+- [`math.max(a, b)`](math.md#max): The greater of two.
+- [`math.clamp(x: Int | Float, lo: Int | Float, hi: Int | Float): Int | Float`](math.md#clamp): `x`, but not less than `lo` and not more than `hi`.
+- [`math.sign(x: Int | Float): Int`](math.md#sign): -1 for a number below 0, 1 for one above, and 0 for 0.
+- [`math.lerp(a: Int | Float, b: Int | Float, t: Int | Float): Int | Float`](math.md#lerp): The number that is as far between `a` and `b` as `t` says: `a` for 0, `b` for 1.
+- [`math.approx_eq(a: Int | Float, b: Int | Float, eps: Int | Float := 0.000000001): Bool`](math.md#approx_eq): Are two numbers as good as equal, no further apart than `eps`?
+- [`math.gcd(a: Int, b: Int): Int`](math.md#gcd): The greatest number that divides both.
+- [`math.lcm(a: Int, b: Int): Int`](math.md#lcm): The smallest number that both divide.
+- [`math.is_prime(n: Int): Bool`](math.md#is_prime): Is it a prime number?
+- [`math.factorial(n: Int): Int`](math.md#factorial): `1 * 2 * ... * n`.
+- [`math.deg_to_rad(d: Int | Float): Float`](math.md#deg_to_rad): Radians for degrees.
+- [`math.rad_to_deg(r: Int | Float): Float`](math.md#rad_to_deg): Degrees for radians.
+- [`math.hypot(x: Int | Float, y: Int | Float): Float`](math.md#hypot): How far the point (x, y) is from (0, 0): the long side of a triangle.
+- [`math.exp(x: Int | Float): Float`](math.md#exp): `e` to the power of `x`.
+- [`math.log2(x: Int | Float): Float`](math.md#log2): To what power 2 has to be raised to give `x`.
+- [`math.log10(x: Int | Float): Float`](math.md#log10): To what power 10 has to be raised to give `x`.
+- [`math.atan(x: Int | Float): Float`](math.md#atan): The angle whose tangent is `x`, from -PI/2 to PI/2.
+- [`math.atan2(y: Int | Float, x: Int | Float): Float`](math.md#atan2): The angle of the point (x, y), from -PI to PI.
+- [`math.asin(x: Int | Float): Float`](math.md#asin): The angle whose sine is `x`, from -PI/2 to PI/2.
+- [`math.acos(x: Int | Float): Float`](math.md#acos): The angle whose cosine is `x`, from 0 to PI.
+- [`math.mean(xs: List): Float`](math.md#mean): The average of a list of numbers.
+- [`math.median(xs: List): Float`](math.md#median): The number in the middle when they are sorted, or the average of the two there.
+- [`math.variance(xs: List): Float`](math.md#variance): How far numbers are spread: the average of the squares of how far each is from the mean.
+- [`math.stddev(xs: List): Float`](math.md#stddev): The square root of the variance, which is in the same unit as the numbers.
+- [`math.make_rng(seed: Int): Dict`](math.md#make_rng): Numbers that look like chance and are the same each time for the same `seed`.
+
+## std/random
+
+Numbers, choices and words that nobody can foresee. [More](random.md)
+
+- [`random.Source(seed: Int? := none)`](random.md#source): Where chance comes from.
+- [`bits(): Int`](random.md#sourcebits): A whole number from 0 to 9223372036854775807: 63 bits of chance.
+- [`random.between(low: Int, high: Int): Int`](random.md#between): A whole number from `low` to `high`; both can come.
+- [`random.number(low: Int | Float := 0.0, high: Int | Float := 1.0): Float`](random.md#number): A number with a fraction, from `low` on and less than `high`: from 0 to 1 if they are left out.
+- [`random.chance(p: Int | Float): Bool`](random.md#chance): True `p` times out of one: `random.chance(0.25)` about every fourth time.
+- [`random.pick(xs: List | String, weights: List? := none)`](random.md#pick): One item of a list, or one character of a text.
+- [`random.shuffle(xs: List): List`](random.md#shuffle): The items of a list in any order, as a new list.
+- [`random.sample(xs: List, n: Int): List`](random.md#sample): `n` items of a list, each at most once, in any order.
+- [`random.token(n: Int := 32): String`](random.md#token): A word of `n` small letters and digits that nobody can guess: for a password, a link that is only for some, the number of a session.
+
+## std/regex
+
+Searching texts for a pattern. [More](regex.md)
+
+- [`regex.compile(pattern: String, options: Dict := {}): Dict`](regex.md#compile): Read a pattern once, for one that is used many times.
+- [`regex.is_match(pattern: String | Dict, text: String): Bool`](regex.md#is_match): Is there a place in the text where the pattern fits?
+- [`regex.find(pattern: String | Dict, text: String, from: Int := 0): Dict?`](regex.md#find): The first place where the pattern fits, or none:
+- [`regex.whole(pattern: String | Dict, text: String): Dict?`](regex.md#whole): The match if the pattern fits the whole text, from its beginning to its end, or none.
+- [`regex.find_all(pattern: String | Dict, text: String): [Dict]`](regex.md#find_all): All places where the pattern fits, one behind the other.
+- [`regex.replace(pattern: String | Dict, text: String, by: String | Proc | Dict): String`](regex.md#replace): The text with `by` in the first place where the pattern fits.
+- [`regex.replace_all(pattern: String | Dict, text: String, by: String | Proc | Dict): String`](regex.md#replace_all): The text with `by` in every place where the pattern fits.
+- [`regex.split(pattern: String | Dict, text: String, most: Int := -1): [String]`](regex.md#split): The parts of the text between the places where the pattern fits.
+- [`regex.escape(text: String): String`](regex.md#escape): A pattern that fits this text and nothing else: with a `\` before every sign that means something.
+
+## std/bytes
+
+Bytes as text (hex, Base64), and numbers in files and packets. [More](bytes.md)
+
+- [`bytes.to_hex(b: List | String): String`](bytes.md#to_hex): Bytes as hexadecimal digits, two for each.
+- [`bytes.from_hex(s: String): List`](bytes.md#from_hex): The bytes that hexadecimal digits stand for, large or small ones.
+- [`bytes.base64_encode(b: List | String): String`](bytes.md#base64_encode): Bytes in Base64 (RFC 4648), with `=` at the end where it is needed: letters and digits that pass where only text may, four for three bytes.
+- [`bytes.base64_decode(s: String): List`](bytes.md#base64_decode): The bytes that a text in Base64 stands for.
+- [`bytes.read_u16_le(b: List, off: Int): Int`](bytes.md#read_u16_le): The number in the 2 bytes from `off` on, lowest first.
+- [`bytes.read_u16_be(b: List, off: Int): Int`](bytes.md#read_u16_be): The number in the 2 bytes from `off` on, highest first.
+- [`bytes.read_u32_le(b: List, off: Int): Int`](bytes.md#read_u32_le): The number in the 4 bytes from `off` on, lowest first.
+- [`bytes.read_u32_be(b: List, off: Int): Int`](bytes.md#read_u32_be): The number in the 4 bytes from `off` on, highest first.
+- [`bytes.read_u64_le(b: List, off: Int): Int`](bytes.md#read_u64_le): The number in the 8 bytes from `off` on, lowest first.
+- [`bytes.read_u64_be(b: List, off: Int): Int`](bytes.md#read_u64_be): The number in the 8 bytes from `off` on, highest first, as `read_u64_le` has it.
+- [`bytes.write_u16_le(b: List, off: Int, v: Int)`](bytes.md#write_u16_le): Put the lowest 16 bits of `v` into the 2 bytes of `b` from `off` on, lowest first.
+- [`bytes.write_u16_be(b: List, off: Int, v: Int)`](bytes.md#write_u16_be): Put the lowest 16 bits of `v` into the 2 bytes of `b` from `off` on, highest first.
+- [`bytes.write_u32_le(b: List, off: Int, v: Int)`](bytes.md#write_u32_le): Put the lowest 32 bits of `v` into the 4 bytes of `b` from `off` on, lowest first.
+- [`bytes.write_u32_be(b: List, off: Int, v: Int)`](bytes.md#write_u32_be): Put the lowest 32 bits of `v` into the 4 bytes of `b` from `off` on, highest first.
+- [`bytes.write_u64_le(b: List, off: Int, v: Int)`](bytes.md#write_u64_le): Put `v` into the 8 bytes of `b` from `off` on, lowest first.
+- [`bytes.write_u64_be(b: List, off: Int, v: Int)`](bytes.md#write_u64_be): Put `v` into the 8 bytes of `b` from `off` on, highest first.
+- [`bytes.u16_le(v: Int): List`](bytes.md#u16_le): The lowest 16 bits of `v` as 2 new bytes, lowest first.
+- [`bytes.u16_be(v: Int): List`](bytes.md#u16_be): The lowest 16 bits of `v` as 2 new bytes, highest first.
+- [`bytes.u32_le(v: Int): List`](bytes.md#u32_le): The lowest 32 bits of `v` as 4 new bytes, lowest first.
+- [`bytes.u32_be(v: Int): List`](bytes.md#u32_be): The lowest 32 bits of `v` as 4 new bytes, highest first.
+- [`bytes.u64_le(v: Int): List`](bytes.md#u64_le): `v` as 8 new bytes, lowest first.
+- [`bytes.u64_be(v: Int): List`](bytes.md#u64_be): `v` as 8 new bytes, highest first.
+- [`bytes.equal(a: List | String, b: List | String): Bool`](bytes.md#equal): Are they the same bytes?
+- [`bytes.concat(chunks: List): List`](bytes.md#concat): All of these bytes and texts, one behind the other.
+- [`bytes.find(haystack: List | String, needle: List | String, start: Int): Int`](bytes.md#find): Where `needle` begins in `haystack`, from `start` on: an index, or -1.
+- [`bytes.xor(a: List | String, b: List | String): List`](bytes.md#xor): Each byte of `a` with one of `b` in turn, by exclusive or: doing it twice gives `a` again.
+
+## std/files
+
+Reading and writing files, and folders with everything in them. [More](files.md)
+
+- [`files.walk(dir: String, leave_out: Bool := false): [String]`](files.md#walk): The path of everything below the folder `dir`, each folder before what is in it, by name.
+- [`files.remove_tree(path: String)`](files.md#remove_tree): Remove whatever is at `path`: a file, a link, or a folder with everything in it.
+- [`files.save(path: String, data: List | String)`](files.md#save): Write a whole file: a text, or a byte list.
+- [`files.add_to(path: String, data: List | String)`](files.md#add_to): Add a text or bytes to the end of a file.
+- [`files.lines(path: String): [String]`](files.md#lines): The lines of a text file, without what ends them.
+- [`files.each_line(path: String, fn: Proc | Dict)`](files.md#each_line): Give `fn` one line after the other.
+- [`files.read_bytes(path: String): Bytes`](files.md#read_bytes): All bytes of a file, as a byte list.
+- [`files.copy(from: String, to: String)`](files.md#copy): Copy a file, or a folder with everything in it.
+- [`files.matching(dir: String, pattern: String): [String]`](files.md#matching): Everything below the folder `dir` whose name looks like `pattern`: `*` stands for any characters, `?` for one, `[a-c]` for one of these.
+- [`files.temp_dir(name: String := "omg"): String`](files.md#temp_dir): A new empty folder for files that nobody needs for long, which only this user can look into.
+- [`files.home(): String`](files.md#home): The folder of the user who runs this program.
+- [`files.data_dir(name: String): String`](files.md#data_dir): The folder in which the program `name` keeps what it has to remember, as it is usual on this system.
+
+## std/path
+
+Taking paths of files apart and putting them together. [More](path.md)
+
+- [`path.is_abs(p: String): Bool`](path.md#is_abs): Does this path begin at the top, with `/`, `\` or a drive such as `C:/`?
+- [`path.normalize(p: String): String`](path.md#normalize): The same path written in the shortest way: without `.`, `..`, doubled separators and one at the end.
+- [`path.join(a: String, b: String): String`](path.md#join): Two parts of a path put together.
+- [`path.join_all(parts: [String]): String`](path.md#join_all): Any number of parts put together.
+- [`path.dirname(p: String): String`](path.md#dirname): The folder that a path is in.
+- [`path.basename(p: String): String`](path.md#basename): The last part of a path: the name without the folder.
+- [`path.ext(p: String): String`](path.md#ext): The ending of the name, with its dot, or "" if it has none.
+- [`path.stem(p: String): String`](path.md#stem): The name without its ending.
+- [`path.with_ext(p: String, new_ext: String): String`](path.md#with_ext): The same path with another ending.
+- [`path.split_parts(p: String): [String]`](path.md#split_parts): All parts of a path.
+- [`path.matches(name: String, pattern: String): Bool`](path.md#matches): Does a name look like `pattern`?
+
+## std/cli
+
+What a program is told on the command line. [More](cli.md)
+
+- [`cli.Program(name: String, about: String := "", version: String? := none)`](cli.md#program): A program, or one of its commands: `cli.Program("tasks", "Keep a list of things to do", "1.0")`.
+- [`flag(name: String, help: String := "", options: Dict := {})`](cli.md#programflag): Something that is switched on by its name: `--loud`.
+- [`option(name: String, help: String := "", options: Dict := {})`](cli.md#programoption): Something with a value: `--port 8080`.
+- [`argument(name: String, help: String := "", options: Dict := {})`](cli.md#programargument): Something without a name in front, told by its place: `greet Ada`.
+- [`command(name: String, help: String := "", options: Dict := {}): Program`](cli.md#programcommand): A command, as `add` in `tasks add milk`.
+- [`read(words: [String] := args[1:]): Dict`](cli.md#programread): The values for the words with which this program was started.
+- [`parse(words: [String]): Dict?`](cli.md#programparse): The same for any list of words, without ending the program: a mistake is a ValueError with the text of the message, and for `--help` and `--version` it gives none.
+- [`help(): String`](cli.md#programhelp): The text that `--help` shows.
+- [`cli.make_parser(name: String?, description: String?): Dict`](cli.md#make_parser): The way from before `Program`; it keeps working.
+
+## std/term
+
+Colours, tables and questions in a terminal. [More](term.md)
+
+- [`term.is_terminal(stream: Int := 1): Bool`](term.md#is_terminal): Is this stream a terminal, and not a file or a pipe?
+- [`term.size(): Dict`](term.md#size): How many rows and columns of text fit into the terminal: 24 and 80 where there is none.
+- [`term.use_color(on: Bool? := none): Bool`](term.md#use_color): Does `paint` give colours?
+- [`term.paint(text: String, how: String): String`](term.md#paint): A text in a colour.
+- [`term.plain(text: String): String`](term.md#plain): A text without colours and other commands for the terminal.
+- [`term.width(text: String): Int`](term.md#width): How many columns a text takes in a terminal.
+- [`term.pad(text: String, columns: Int, side: String := "left"): String`](term.md#pad): A text with blanks up to `columns` columns.
+- [`term.table(rows: List, options: Dict := {}): String`](term.md#table): Rows of values as a text in columns.
+- [`term.ask(question: String, other: String := ""): String`](term.md#ask): Ask something and give back what is typed, without blanks around it.
+- [`term.confirm(question: String, other: Bool := false): Bool`](term.md#confirm): Ask something that is answered with yes or no, as often as it takes.
+- [`term.choose(question: String, things: List)`](term.md#choose): Ask for one of several things: they are listed with a number each, and the number is typed.
+- [`term.secret(question: String): String?`](term.md#secret): Ask for a password: what is typed is not shown.
+- [`term.Progress(total: Int, label: String := "")`](term.md#progress): A line that shows how far something long has come.
+- [`step(what: String := "", by: Int := 1)`](term.md#progressstep): One more is done, or `by`.
+- [`end()`](term.md#progressend): Take the line away.
+
+## std/process
+
+Run other programs, feed them, and keep what they say. [More](process.md)
+
+- [`process.pipeline(commands: [[String]], options: Dict): Dict`](process.md#pipeline): Run several programs at once, each reading what the one before it writes, as `a | b | c` does in a shell.
+- [`process.run(argv: [String], options: Dict): Dict`](process.md#run): Run one program and wait for it.
+
+## std/test
+
+Checks for your own programs. [More](test.md)
+
+- [`test.suite(name: String): Dict`](test.md#suite): Begin a set of checks with this name.
+
+## std/time
+
+Dates, times of day and time zones. [More](time.md)
+
+- [`time.SECOND`](time.md#second): So many milliseconds has a second, and the others below accordingly.
+- [`time.MINUTE`](time.md#minute): Milliseconds.
+- [`time.HOUR`](time.md#hour): Milliseconds.
+- [`time.DAY`](time.md#day): Milliseconds.
+- [`time.WEEK`](time.md#week): Milliseconds.
+- [`time.MONTHS`](time.md#months): The names of the months, in English.
+- [`time.DAYS`](time.md#days): The names of the days, Sunday first, in English.
+- [`time.days_of(year: Int, month: Int, day: Int): Int`](time.md#days_of): How many days a date is behind the first of January 1970, or below 0 before it.
+- [`time.date_of(days: Int): [Int]`](time.md#date_of): The way back: `[year, month, day]`.
+- [`time.is_leap(year: Int): Bool`](time.md#is_leap): Does the year have a 29th of February?
+- [`time.days_in(year: Int, month: Int): Int`](time.md#days_in): How many days a month has.
+- [`time.weekday_of(days: Int): Int`](time.md#weekday_of): The day of the week for a number of days since 1970.
+- [`time.is_zone(name: String): Bool`](time.md#is_zone): Is this a zone, so that nothing here raises because of it?
+- [`time.zone_names(): [String]`](time.md#zone_names): The names of all places, in the order of the alphabet: "Africa/Abidjan" and so on.
+- [`time.fields(ms: Int, zone: String := ""): Dict`](time.md#fields): What a clock and a calendar show at a moment: `{year, month, day, hour, minute, second, ms, weekday, yearday, offset, zone}`.
+- [`time.moment(what: Dict, zone: String := ""): Int`](time.md#moment): The way back: the moment when a clock and a calendar show this.
+- [`time.date(year: Int, month: Int, day: Int, zone: String := ""): Int`](time.md#date): Midnight before a day.
+- [`time.add(ms: Int, much: Dict, zone: String := ""): Int`](time.md#add): A moment so much later, or earlier for numbers below 0: `{years, months, weeks, days, hours, minutes, seconds, ms}`, any of them.
+- [`time.days_between(from: Int, to: Int, zone: String := ""): Int`](time.md#days_between): How many midnights are between two moments, below 0 when `to` is earlier.
+- [`time.start_of(ms: Int, unit: String, zone: String := ""): Int`](time.md#start_of): The beginning of the "year", "month", "week" (its Monday), "day", "hour" or "minute" that a moment is in.
+- [`time.week_of(ms: Int, zone: String := ""): [Int]`](time.md#week_of): The number of a week as calendars in Europe have it (ISO 8601), and the year that the week belongs to: `[year, week]`.
+- [`time.format(ms: Int, pattern: String, zone: String := ""): String`](time.md#format): A moment as text.
+- [`time.iso(ms: Int, zone: String := "UTC"): String`](time.md#iso): A moment as ISO 8601 and RFC 3339 have it, with `.123` behind the seconds where there are milliseconds.
+- [`time.parse(text: String, zone: String := ""): Int`](time.md#parse): The moment that a text means as ISO 8601 and RFC 3339 write it: "2026-12-26", "2026-12-26 09:30", "2026-12-26T09:30:15.250+01:00".
+- [`time.parse_as(text: String, pattern: String, zone: String := ""): Int`](time.md#parse_as): The moment that a text means that is written after a pattern of `format`.
+
+## std/zones
+
+The rules of the world's time zones, for `std/time`. [More](zones.md)
+
+- [`zones.rule_of(name)`](zones.md#rule_of): The rule for a name, or "".
+- [`zones.names()`](zones.md#names): All names, in the order of the alphabet.
+
+## std/json
+
+Reading and writing JSON (RFC 8259). [More](json.md)
+
+- [`json.parse(text: String)`](json.md#parse): The value that a text in JSON stands for.
+- [`json.stringify(val): String`](json.md#stringify): A value as JSON on one line, without blanks: to send, or for a file with one value on each line.
+- [`json.pretty(val, indent_spaces: Int): String`](json.md#pretty): A value as JSON that people like to read: each thing on a line of its own, `indent_spaces` further in for each level.
+
+## std/csv
+
+Tables as text, as spreadsheets save and open them (CSV, RFC 4180). [More](csv.md)
+
+- [`csv.parse_with_delim(text: String, delim: String): [[String]]`](csv.md#parse_with_delim): The rows of a table with `delim`, one character, between the fields.
+- [`csv.parse(text: String): [[String]]`](csv.md#parse): The rows of a table, each a list of texts.
+- [`csv.parse_dicts_with_delim(text: String, delim: String): [{String}]`](csv.md#parse_dicts_with_delim): As `parse_dicts`, with `delim` between the fields.
+- [`csv.parse_dicts(text: String): [{String}]`](csv.md#parse_dicts): A table whose first row has the names of the columns: a dict for each of the other rows.
+- [`csv.stringify_with_delim(rows: [List], delim: String): String`](csv.md#stringify_with_delim): As `stringify`, with `delim` between the fields.
+- [`csv.stringify(rows: [List]): String`](csv.md#stringify): Rows as text, without a line end behind the last one.
+
+## std/toml
+
+Settings that people write by hand (TOML 1.0). [More](toml.md)
+
+- [`toml.parse(text: String): Dict`](toml.md#parse): The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for `[[name]]`.
+- [`toml.stringify(tbl): String`](toml.md#stringify): A dict as TOML, that `parse` makes the same dict of: first what is simple, then a `[section]` for each dict in it and `[[name]]` for each dict of a list.
+
+## std/url
+
+Addresses of the web, taken apart and put together. [More](url.md)
+
+- [`url.encode_component(s: String): String`](url.md#encode_component): A text as it can stand in any part of an address: all but letters, digits and `-._~` becomes `%` and two digits for each byte.
+- [`url.decode_component(s: String): String`](url.md#decode_component): The way back.
+- [`url.parse_query_pairs(qs: String): [[String]]`](url.md#parse_query_pairs): What stands behind the `?` of an address, as pairs of a name and a value.
+- [`url.parse_query(qs: String): {String}`](url.md#parse_query): The same as a dict.
+- [`url.build_query(params: Dict | List): String`](url.md#build_query): The way back, from a dict or from pairs.
+- [`url.parse(raw_url: String): Dict`](url.md#parse): An address taken apart: `{scheme, userinfo, host, port, path, query, fragment}`.
+- [`url.format(parts: Dict): String`](url.md#format): An address out of its parts.
+
+## std/crypto
+
+Checksums, and proof that a message is from somebody who knows a secret. [More](crypto.md)
+
+- [`crypto.sha256(data: List | String): List`](crypto.md#sha256): The SHA-256 (FIPS 180-4) of a text or of bytes: 32 bytes.
+- [`crypto.sha256_hex(data: List | String): String`](crypto.md#sha256_hex): The same as 64 hexadecimal digits, as `sha256sum` writes it.
+- [`crypto.hmac_sha256(key: List | String, data: List | String): List`](crypto.md#hmac_sha256): The HMAC-SHA256 (RFC 2104) of `data`: 32 bytes that only somebody can make who knows `key`, which is a secret of 32 bytes by chance.
+- [`crypto.hmac_sha256_hex(key: List | String, data: List | String): String`](crypto.md#hmac_sha256_hex): The same as 64 hexadecimal digits.
+- [`crypto.crc32(data: List | String): Int`](crypto.md#crc32): The CRC-32 of zip, gzip and PNG: a number from 0 to 4294967295.
+- [`crypto.fnv1a_64(data: List | String): Int`](crypto.md#fnv1a_64): FNV-1a with 64 bits, a quick number to sort things into groups by.
+- [`crypto.constant_time_eq(a: List | String, b: List | String): Bool`](crypto.md#constant_time_eq): Are they the same bytes?
+
+## std/ui
+
+Programs with windows: buttons, texts, lists, tables, menus and dialogs. [More](ui.md)
+
+- [`ui.Window(title: String, w: Int := 0, h: Int := 0)`](ui.md#window): A window: its title, and how wide and high it is inside, `ui.Window("Notes", 480, 320)`.
+- [`ui.run(windows: List)`](ui.md#run): Show several windows, and come back when the last one is closed.
+- [`ui.set(widget, fields: Dict)`](ui.md#set): Set any of a widget's fields, and give the widget back.
+- [`ui.Column(kids: List)`](ui.md#column): Widgets below one another.
+- [`ui.Row(kids: List)`](ui.md#row): Widgets next to one another, with `gap` and `pad` as in a `Column`.
+- [`ui.Flow(kids)`](ui.md#flow): Widgets next to one another that go on below where the room ends, as words do.
+- [`ui.Grid(rows: [List])`](ui.md#grid): Rows of widgets that line up: `ui.Grid([[a, b], [c, d]])`.
+- [`ui.Box(kid)`](ui.md#box): One widget with room around it (`pad`), and a background if `fill` names a colour of `ui.color`.
+- [`ui.Space()`](ui.md#space): Nothing.
+- [`ui.Scroll(kid)`](ui.md#scroll): A widget that may be larger than its room: the rest can be scrolled to.
+- [`ui.Tabs(pages: [List])`](ui.md#tabs): Pages of which one is shown: `ui.Tabs([["General", widget], ["Sound", other]])`.
+- [`ui.TabRow(names: [String], at: Int := 0, fn: Proc? := none)`](ui.md#tabrow): The names of pages alone, for a program that shows the pages itself.
+- [`ui.Split(a, b)`](ui.md#split): Two widgets with a border between them that can be moved.
+- [`ui.Section(title: String, kid)`](ui.md#section): A title over the widget that belongs to it.
+- [`ui.form(widgets: List)`](ui.md#form): Widgets below one another, each with its name to the left.
+- [`ui.labelled(widget)`](ui.md#labelled): A widget with its name above it.
+- [`ui.Label(text: String)`](ui.md#label): A line of text; `set_text(text)` changes it.
+- [`ui.paragraph(says: String)`](ui.md#paragraph): A text that takes as many lines as it needs.
+- [`ui.Line()`](ui.md#line): A thin line between things.
+- [`ui.Picture(image: List, name: String := "")`](ui.md#picture): A picture, as `load_picture` gives it, and what it is called for somebody who cannot see it.
+- [`ui.Progress(name: String, at: Int | Float := 0)`](ui.md#progress): How far something has come: `at` is from 0 to 1, or -1 when nobody knows.
+- [`ui.Button(text: String, fn: Proc? := none)`](ui.md#button): A button.
+- [`ui.Toggle(text, on := false, fn := none)`](ui.md#toggle): A button that stays down while something is on.
+- [`ui.Check(text: String, on: Bool? := false, fn: Proc? := none)`](ui.md#check): Something to tick.
+- [`ui.Switch(text: String, on: Bool? := false, fn: Proc? := none)`](ui.md#switch): The same as a `Check`, as a switch.
+- [`ui.Radio(name: String, options: [String], at: Int := 0, fn: Proc? := none)`](ui.md#radio): Several things of which one is chosen, all of them to be seen.
+- [`ui.Choice(name: String, options: [String], at: Int := 0, fn: Proc? := none)`](ui.md#choice): The same as a `Radio` in little room: the others are seen when it is opened.
+- [`ui.Slider(name: String, low: Int | Float, high: Int | Float, at: Int | Float, fn: Proc? := none)`](ui.md#slider): A number from `low` to `high`, chosen by sliding.
+- [`ui.Number(name: String, low: Int, high: Int, at: Int, fn: Proc? := none)`](ui.md#number): A whole number from `low` to `high` that can be typed.
+- [`ui.Field(name: String, text: String := "", fn: Proc? := none)`](ui.md#field): A line to type into: its name, what stands in it at first, and `fn`, which is given the field whenever it changes.
+- [`ui.Area(name: String, text: String := "", fn: Proc? := none)`](ui.md#area): Many lines to type into, otherwise as a `Field`.
+- [`ui.List(name, items := [], fn := none)`](ui.md#list): A list of texts of which one can be chosen; with `many` several.
+- [`ui.Table(name, columns, rows := [], fn := none)`](ui.md#table): Rows of values below the names of columns, which are made with `column`.
+- [`ui.column(title: String, width: Int := 0): Dict`](ui.md#column): A column of a `Table`: its name, and how wide it is, 0 for what is left over.
+- [`ui.MenuBar(menus: [List])`](ui.md#menubar): The menus at the top of a window: `ui.MenuBar([["File", items], ["Help", items]])`.
+- [`ui.item(text: String, key: String := "", fn: Proc? := none): Dict`](ui.md#item): Something in a menu: its text, a key that does the same, such as "Ctrl+S" or "" for none, and what it does.
+- [`ui.tick(text: String, on: Bool, fn: Proc): Dict`](ui.md#tick): Something in a menu that is on or off.
+- [`ui.more(text: String, items: [Dict] | Proc): Dict`](ui.md#more): A menu in a menu.
+- [`ui.line(): Dict`](ui.md#line): A line between the items of a menu.
+- [`ui.message(win, title: String, says: String, kind: String := "info"): Dict`](ui.md#message): Tell something in a dialog.
+- [`ui.confirm(win, title: String, says: String, yes: String, danger: Bool, fn: Proc): Dict`](ui.md#confirm): Ask whether to do something.
+- [`ui.prompt(win, title: String, name: String, start: String, yes: String, fn: Proc): Dict`](ui.md#prompt): Ask for a line of text.
+- [`ui.dialog(win, title: String, content, buttons: [List], on_cancel: Proc? := none): Dict`](ui.md#dialog): A dialog with any widget in it.
+- [`ui.open_file(win, options: Dict, fn: Proc): Dict?`](ui.md#open_file): Ask for a file that is there.
+- [`ui.save_file(win, options: Dict, fn: Proc): Dict?`](ui.md#save_file): Ask where to save a file.
+- [`ui.choose_folder(win, options: Dict, fn: Proc)`](ui.md#choose_folder): Ask for a folder.
+- [`ui.choose_color(win, place: List, now: Int, none_text: String, fn: Proc)`](ui.md#choose_color): Ask for a colour, a number such as 0xd9302c.
+- [`ui.load_picture(path: String): List`](ui.md#load_picture): Read a picture from a PNG, JPEG, GIF or WebP file, for `Picture` and `icon_of`.
+- [`ui.icon_of(picture: List): Dict`](ui.md#icon_of): A picture for wherever the name of an icon can stand.
+- [`ui.Widget()`](ui.md#widget): What every widget is.
+- [`ui.Drawing(w: Int, h: Int, draw: Proc, name: String := "")`](ui.md#drawing): Room to draw in, `w` wide and `h` high: `draw` is given its place in the window, x, y, w and h, and paints there with `ui.canvas`.
+- [`ui.canvas`](ui.md#canvas): What draws: `fill(x, y, w, h, color)`, `frame(x, y, w, h, thick, color)`, `polygon(points, color)`, `gradient(...)` and more.
+- [`ui.write(text: String, x: Int, y: Int, kind: String := "body", color: Int? := none): Int`](ui.md#write): Write a line of text while drawing, with its upper left corner at x and y, and give the x behind its end.
+- [`ui.text_size(text: String, kind: String := "body"): [Int]`](ui.md#text_size): How wide and how high a line of text is: `[w, h]`.
+- [`ui.color`](ui.md#color): The colours of the theme by their names: `window`, `text`, `muted`, `line`, `accent`.
+- [`ui.px(n)`](ui.md#px): How many pixels `n` is on this screen.
+- [`ui.apply(scale: Int | Float, theme: String): Bool`](ui.md#apply): Make everything larger or smaller (1 is the usual size) and choose the colours: "light", "dark", "strong-light" or "strong-dark".
+- [`ui.use_wishes(): Bool`](ui.md#use_wishes): The scale and the theme from the environment, once more.
+- [`ui.save_picture(win, path: String)`](ui.md#save_picture): Save what a window shows as a picture.
+
+## std/workers
+
+Spread work over the processors of the machine. [More](workers.md)
+
+- [`workers.count(): Int`](workers.md#count): How many processors this program may use.
+- [`workers.map(work: Proc | Dict, items: List): List`](workers.md#map): What `work` makes of each item, in their order.
+- [`workers.map_with(work: Proc | Dict, items: List, options: Dict): List`](workers.md#map_with): The same with options: `workers`, how many copies, at most one for each item, and `classes`, those of the objects in the results.
+
+## std/ffi
+
+Calling libraries that are written in C, and the memory they work with. [More](ffi.md)
+
+- [`ffi.sizeof(kind: String): Int`](ffi.md#sizeof): How many bytes a value of a kind takes.
+- [`ffi.alignof(kind: String): Int`](ffi.md#alignof): Of how many bytes the address of such a value has to be a multiple.
+- [`ffi.sig_arity(sig: String): Int`](ffi.md#sig_arity): How many values a function takes that has this signature.
+- [`ffi.Library(path)`](ffi.md#library): A library that is loaded: what `ffi.open` and `ffi.libc` give.
+- [`sym(name)`](ffi.md#librarysym): The address of a function or a variable of the library.
+- [`call(name, sig, args)`](ffi.md#librarycall): Call a function once.
+- [`bind(name, sig)`](ffi.md#librarybind): A proc that calls a function of the library, with up to six values.
+- [`close()`](ffi.md#libraryclose): Let the library go.
+- [`ffi.Buffer(size)`](ffi.md#buffer): Memory that C can read and write, at the address `ptr`, of `size` bytes: what `ffi.buffer` and the procs that begin with `from_` give.
+- [`read(kind, offset)`](ffi.md#bufferread): The value of a kind that stands `offset` bytes behind the beginning.
+- [`write(kind, offset, val)`](ffi.md#bufferwrite): Put a value of a kind there.
+- [`bytes()`](ffi.md#bufferbytes): All of it, as bytes of OMG.
+- [`cstr()`](ffi.md#buffercstr): The text at its beginning, up to the first zero byte.
+- [`wstr()`](ffi.md#bufferwstr): The text at its beginning when it is one of Windows, with two bytes for a character.
+- [`free()`](ffi.md#bufferfree): Give the memory back.
+- [`ffi.StructInstance(layout, ptr, owned)`](ffi.md#structinstance): A `struct` in memory, at the address `ptr`: what calling a `Struct` gives, and its `wrap`.
+- [`get(field)`](ffi.md#structinstanceget): What is in a field: a list where the field is an array, and bytes for one of `u8`.
+- [`set(field, val)`](ffi.md#structinstanceset): Put a value into a field.
+- [`to_dict()`](ffi.md#structinstanceto_dict): All fields as a dict.
+- [`free()`](ffi.md#structinstancefree): Give the memory back, if it was made for this and not given by C.
+- [`ffi.Struct(fields)`](ffi.md#struct): How a `struct` of C lies in memory, with the gaps that a C compiler leaves: what `ffi.struct_def` gives.
+- [`offset_of(name)`](ffi.md#structoffset_of): How many bytes a field is behind the beginning.
+- [`allocate()`](ffi.md#structallocate): One in new memory, filled with zeros.
+- [`new()`](ffi.md#structnew): The same as `allocate`.
+- [`wrap(ptr)`](ffi.md#structwrap): One that is in memory already, at an address that C gave.
+- [`ffi.Callback(sig, fn)`](ffi.md#callback): A proc that C can call, at the address `ptr`: what `ffi.callback` gives.
+- [`free()`](ffi.md#callbackfree): C may not call it any more.
+- [`ffi.open(path: String): Library`](ffi.md#open): Load a library: a name that the system finds, or a path.
+- [`ffi.buffer(size: Int): Buffer`](ffi.md#buffer): Memory of so many bytes, all zero.
+- [`ffi.from_bytes(b: List): Buffer`](ffi.md#from_bytes): Memory with these bytes in it.
+- [`ffi.from_cstr(s: String): Buffer`](ffi.md#from_cstr): Memory with a text in it as C has them, with a zero byte at its end.
+- [`ffi.from_wstr(s: String): Buffer`](ffi.md#from_wstr): Memory with a text in it as functions of Windows want them whose names end with `W`.
+- [`ffi.struct_def(fields: List): Struct`](ffi.md#struct_def): A `struct`, from a list of its fields in their order: `[name, kind]`, or `[name, kind, count]` for an array.
+- [`ffi.callback(sig: String, fn: Proc | Dict): Callback`](ffi.md#callback): A proc for a function that wants the address of one.
+- [`ffi.is_windows(): Bool`](ffi.md#is_windows): Is this Windows?
+- [`ffi.libc(): Library`](ffi.md#libc): The C library of the system: `msvcrt.dll` on Windows, and what every program is linked with elsewhere.

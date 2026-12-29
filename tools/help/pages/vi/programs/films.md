@@ -1,9 +1,8 @@
-<!-- Translated from English page fea30589. -->
+<!-- Translated from English page b3a687d9. -->
 
 # Phim
 
 Phát phim cùng với âm thanh và phụ đề: những tệp có tên kết thúc bằng `.mp4`, `.mov`, `.mkv` hoặc `.webm`.
-Cả bản ghi của truyền hình và máy quay: `.ts`, `.mts` và `.m2ts`.
 
 Mở phim bằng cách nhấp hai lần trong [Tệp](files.md), thả nó vào cửa sổ, hoặc nhấn `Ctrl+O`. Khi bạn mở lại một
 phim, nó tiếp tục từ chỗ bạn đã dừng.
@@ -38,5 +37,5 @@ chương sau, `PageUp` về chương trước, và menu có tất cả các chư
 - `Home`: chỗ bắt đầu
 - `Q`: đóng cửa sổ
 
-Chương trình biết hình ảnh H.264, MPEG-2, VP8, VP9 và AV1, và âm thanh AAC, AC-3, MP3, MP2, Opus, Vorbis và FLAC. Bài hát thì dành cho
+Chương trình biết hình ảnh H.264, VP8, VP9 và AV1, và âm thanh AAC, AC-3, MP3, Opus, Vorbis và FLAC. Bài hát thì dành cho
 [Nhạc](music.md).

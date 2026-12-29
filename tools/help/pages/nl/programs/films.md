@@ -1,9 +1,8 @@
-<!-- Translated from English page fea30589. -->
+<!-- Translated from English page b3a687d9. -->
 
 # Films
 
 Speelt films met hun geluid en ondertitels: bestanden die eindigen op `.mp4`, `.mov`, `.mkv` of `.webm`.
-Ook opnamen van televisie en van camcorders: `.ts`, `.mts` en `.m2ts`.
 
 Open er een met twee klikken in [Bestanden](files.md), laat hem op het venster vallen, of druk op
 `Ctrl+O`. Als u een film opnieuw opent, gaat hij verder waar u gestopt bent.
@@ -40,5 +39,5 @@ namen.
 - `Home`: het begin
 - `Q`: sluit het venster
 
-Het kent beeld in H.264, MPEG-2, VP8, VP9 en AV1, en geluid in AAC, AC-3, MP3, MP2, Opus, Vorbis en FLAC. Liedjes zijn voor
+Het kent beeld in H.264, VP8, VP9 en AV1, en geluid in AAC, AC-3, MP3, Opus, Vorbis en FLAC. Liedjes zijn voor
 [Muziek](music.md).

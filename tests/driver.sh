@@ -88,9 +88,9 @@ for way in "" --vm; do
     ways_out=$(echo "from stdin" | "$OMG_NATIVE" $way "$TMPDIR_TEST/ways.omg" a b 2>"$TMPDIR_TEST/ways.err") && ways_rc=0 || ways_rc=$?
     assert_eq "omg ${way:-file.omg}: output, arguments and stdin" "[3, true, from stdin]" "$ways_out"
     assert_eq "omg ${way:-file.omg}: an uncaught error → exit 1" "1" "$ways_rc"
-    assert_eq "omg ${way:-file.omg}: the traceback" "line 10, in <top-level>
-line 7, in outer
-line 3, in inner
+    assert_eq "omg ${way:-file.omg}: the traceback" "line 10, column 6, in <top-level>
+line 7, column 18, in outer
+line 3, column 14, in inner
 IndexError" "$(tr -d '\r' < "$TMPDIR_TEST/ways.err" | sed -n 's/^  File .*, \(line .*\)/\1/p; s/^\(IndexError\):.*/\1/p')"
 done
 
@@ -110,105 +110,60 @@ for way in "" --vm; do
     done
     assert_eq "omg ${way:-file.omg}: the lines of the source are in it" "Traceback (most recent call last):
     emit wide([1])
+         ^^^^
     proc wide(xs) { return get(xs) + 1 }   # 1é€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀 ...
-    return xs[7] + 1  # café" "$(cat "$TMPDIR_TEST/lines.same")"
+                           ^^^
+    return xs[7] + 1  # café
+             ^" "$(cat "$TMPDIR_TEST/lines.same")"
     assert_eq "omg ${way:-file.omg}: as they are in the file now" "Traceback (most recent call last):
-    another line" "$(cat "$TMPDIR_TEST/lines.new")"
+    another line
+             ^^^" "$(cat "$TMPDIR_TEST/lines.new")"
     assert_eq "omg ${way:-file.omg}: and none of a file that is gone" "Traceback (most recent call last):" "$(cat "$TMPDIR_TEST/lines.gone")"
 done
 
-# An error says what was probably meant: another name, how it is written here, an
-# import that is missing. Machine code and the interpreter say the same.
-cat > "$TMPDIR_TEST/lib_meant.omg" <<'EOF'
-;;;omg
-alloc limit := 4
-proc over(x) { return x > limt }
-proc other() { return ovr(3) }
-EOF
+# An error says what was probably meant: another key, or how it is written here.
+# Machine code and the interpreter say the same. (Names: tests/syntax.sh.)
 cat > "$TMPDIR_TEST/meant.omg" <<'EOF'
 ;;;omg
-import "std/math.omg" as math
-import "lib_meant.omg" as lib
 class Shape {
     proc init() { self.width := 1 }
-    proc area() { return widht }
-    proc wide() { return width }
-    proc twice() { return area() * 2 }
+    proc area() { return self.width }
 }
-alloc total := 1
 alloc myList := [1, 2]
 alloc text := "abc"
 alloc ages := {ada: 36, bob: 41}
 alloc shape := Shape()
-proc inside() { alloc secret := 1 return secret }
-proc outer() {
-    alloc count := 1
-    proc inner() { return cuont }
-    return inner()
-}
 alloc n := int(args[1])
-if n == 1 { emit totel }
-if n == 2 { emit lengh(text) }
-if n == 3 { append(my_list, 3) }
-if n == 4 { result := 1 }
-if n == 5 { emit null }
-if n == 6 { emit str(4) }
-if n == 7 { emit json.parse("1") }
-if n == 8 { emit secret }
-if n == 9 { emit shape.wide() }
-if n == 10 { emit shape.twice() }
-if n == 11 { emit shape.widht }
-if n == 12 { emit shape.aera() }
-if n == 13 { emit math.is_prim(4) }
-if n == 14 { emit ages.adda }
-if n == 15 { emit ages["bbo"] }
-if n == 16 { emit ages.keys() }
-if n == 17 { myList.push(3) }
-if n == 18 { emit text.length }
-if n == 19 { emit text.nothing }
-if n == 20 { emit outer() }
-if n == 21 { emit lib.over(1) }
-if n == 22 { emit lib.other() }
-if n == 23 { emit zz }
-if n == 24 { emit ages.cleo }
-if n == 25 { for x in 5 { emit x } }
-if n == 26 { try { emit ages.adda } except e { panic(e) } }
-if n == 27 { let x := 5 }
-if n == 28 { print(5) }
+if n == 1 { emit shape.widht }
+if n == 2 { emit shape.aera() }
+if n == 3 { emit ages.adda }
+if n == 4 { emit ages["bbo"] }
+if n == 5 { emit ages.keys() }
+if n == 6 { myList.push(3) }
+if n == 7 { emit text.length }
+if n == 8 { emit text.nothing }
+if n == 9 { emit ages.cleo }
+if n == 10 { for x in 5 { emit x } }
+if n == 11 { try { emit ages.adda } except e { panic(e) } }
+if n == 12 { print(5) }
 EOF
 cat > "$TMPDIR_TEST/meant.expected" <<'EOF'
-UndefinedIdentError: totel (did you mean 'total'?)
-UndefinedIdentError: lengh (did you mean 'length'?)
-UndefinedIdentError: my_list (did you mean 'myList'?)
-UndefinedIdentError: result (a new variable is made with alloc result := ...)
-UndefinedIdentError: null (did you mean 'none'?)
-UndefinedIdentError: str (text is made with "" + value)
-UndefinedIdentError: json (missing: import "std/json.omg" as json)
-UndefinedIdentError: secret (only 'inside' has a variable of that name)
-UndefinedIdentError: width (did you mean 'self.width'?)
-UndefinedIdentError: area (did you mean 'self.area'?)
 KeyError: Shape has no field or method 'widht' (did you mean 'width'?)
 KeyError: Shape has no field or method 'aera' (did you mean 'area'?)
-KeyError: Key 'is_prim' not found (did you mean 'is_prime'?)
 KeyError: Key 'adda' not found (did you mean 'ada'?)
 KeyError: Key 'bbo' not found (did you mean 'bob'?)
 KeyError: Key 'keys' not found (it is written dict_keys(d))
 TypeError: a List has no field or method 'push' (it is written append(xs, value))
 TypeError: a String has no field or method 'length' (it is written length(s))
 TypeError: a String has no field or method 'nothing'
-UndefinedIdentError: cuont (did you mean 'count'?)
-UndefinedIdentError: limt (did you mean 'limit'?)
-UndefinedIdentError: ovr (did you mean 'over'?)
-UndefinedIdentError: zz
 KeyError: Key 'cleo' not found
 TypeError: an Int has no length and nothing to go through
 RuntimeError: KeyError: Key 'adda' not found
-UndefinedIdentError: let (a variable is made with 'alloc name := value')
 TypeError: print() expects a string (emit writes any value)
 EOF
 "$OMG_NATIVE" --compile "$TMPDIR_TEST/meant.omg" "$TMPDIR_TEST/meant.omgb"
 for way in "" --vm; do
-    for meant_i in $(seq 28); do
+    for meant_i in $(seq 12); do
         meant_what=$TMPDIR_TEST/meant.omg
         # In a program that is compiled for later the names have it as well.
         [ $((meant_i % 5)) = 0 ] && meant_what=$TMPDIR_TEST/meant.omgb
@@ -480,6 +435,14 @@ if [ -n "$(omg_c_compiler)" ]; then
         "len: 3
 square(7) = 49" \
         "$(printf '%s\n' "$viac_out" | sed 1d)"
+    if [ -z "${OMG_WINDOWS:-}" ]; then
+        printf '#!/bin/sh\necho "$@" > "%s"\nexec "%s" "$@"\n' "$TMPDIR_TEST/cc-args" "$(omg_c_compiler)" > "$TMPDIR_TEST/my-cc"
+        chmod +x "$TMPDIR_TEST/my-cc"
+        CC="$TMPDIR_TEST/my-cc -DONE" CFLAGS=" -O0  -DTWO=2" "$OMG_NATIVE" --build "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-mycc" --target c >/dev/null 2>&1
+        assert_contains "CC and CFLAGS choose the compiler and its options" "-DONE -O3 -foptimize-sibling-calls -w -O0 -DTWO=2 /" "$(cat "$TMPDIR_TEST/cc-args" 2>/dev/null)"
+        assert_contains "a CC that is not there is named" "no \`no-such-cc\` on PATH" \
+            "$(CC=no-such-cc "$OMG_NATIVE" --build "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-nocc" --target c 2>&1)"
+    fi
 else
     echo "  (--target c skipped: no C compiler installed)"
 fi
@@ -551,7 +514,7 @@ not yet
 exit 3
 third
 Traceback (most recent call last):
-  File "third.omg", line 2, in <top-level>
+  File "third.omg", line 2, column 12, in <top-level>
 IndexError: List index out of bounds!
 exit 1'
 "$OMG_NATIVE" --build --many "$MANY/list" "$MANY/all" >/dev/null 2>&1
@@ -570,8 +533,13 @@ assert_contains "without a name it says which there are" "first, second, third" 
 assert_exit_code "and that is an error" 1 "$MANY/all" fourth
 "$OMG_NATIVE" --build "$MANY/first.omg" "$MANY/one" >/dev/null 2>&1
 many_size() { wc -c < "$1" 2>/dev/null || wc -c < "$1.exe"; }
-many_sizes=$(($(many_size "$MANY/one") * 3 / 2 - $(many_size "$MANY/all")))
-[ $many_sizes -gt 0 ] && pass "what they share is in it once" || fail "what they share is in it once" "$many_sizes"
+# (Without that it would be three times as large as one of them. On ARM the parts of a file begin
+# at every 64 KB, so it can be such a step larger.)
+many_sizes=$(($(many_size "$MANY/one") * 2 - $(many_size "$MANY/all")))
+# (Through C a program holds only what it uses of the runtime, so one alone is much smaller.)
+if [ "$(omg_default_target)" != c ]; then
+    [ $many_sizes -gt 0 ] && pass "what they share is in it once" || fail "what they share is in it once" "$many_sizes"
+fi
 if [ -n "$(omg_c_compiler)" ]; then
     "$OMG_NATIVE" --build --many "$MANY/list" "$MANY/viac" --target c >/dev/null 2>&1
     assert_eq "the same through a C compiler" "$many_wanted" "$(many_sorted "$MANY/viac")"
@@ -678,7 +646,7 @@ made_twice() {
         pass "$label: and the folder is not in them"
     fi
 }
-for target in linux-x64 linux-arm64 macos-arm64 windows-x64; do
+for target in linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64; do
     made_twice "$target" "main-$target.exe" --build --target "$target"
 done
 # A conditional jump of ARM reaches a megabyte. The beginning of this one, what is outside of its procs, is

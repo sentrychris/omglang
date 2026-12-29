@@ -350,10 +350,6 @@ out, both end.
     and once more when less than a fiftieth is and less than 200 MB, or
     when it takes hardly any more files. "Make room" opens
     [Disk space](../apps/space/README.md).
-  - A disk on which the kernel has found damage, or that takes nothing any
-    more (`/proc/fs/omgfs`). "Check" opens a terminal with
-    [`admin fsck`](../os/check/README.md). Who may not change the system is
-    told to ask somebody who may.
   - A battery that is used and holds 10 percent, and again at 5 percent,
     with "Switch off".
   - Memory that is nearly used up: less than a sixteenth of it is free, and
@@ -371,7 +367,7 @@ out, both end.
 | Logo + 1 to 9 | That button of the bar; they are the keys, whatever they write |
 | Quieter, louder, mute (the keys with loudspeakers) | The volume for everything |
 | Darker, brighter (the keys with a sun) | How bright the screen is |
-| Play, pause, stop, next, previous (the keys for music, and the buttons on headphones) | They are for the [music player](../apps/music/README.md), whatever is in front, or for the first program whose `.desktop` file has `X-OMG-MusicKeys=true`: it is run with `--toggle`, `--pause`, `--next` or `--previous` |
+| Play, stop, next, previous (the keys for music) | They are for the [music player](../apps/music/README.md), whatever is in front, or for the first program whose `.desktop` file has `X-OMG-MusicKeys=true`: it is run with `--toggle`, `--pause`, `--next` or `--previous` |
 | Print | A picture of the screen, in the folder `Pictures`; a message says so, and a click on it opens the picture. With the key with the logo as well it is the same |
 | Alt + Print | One of the window in front, with its frame and what lies over it |
 | Logo + D | All windows out of the way, and back |
@@ -514,7 +510,7 @@ lists and menus.
 | `shell/desk.omg` | The windows of all programs, and starting programs |
 | `shell/apps.omg` | Which programs are installed |
 | `shell/pictures.omg` | Their pictures |
-| `shell/silent.omg`, `crashes.omg`, `disk.omg`, `damage.omg`, `battery.omg`, `memory.omg` | What to do about programs that do not answer or crash, a full or a damaged disk, an empty battery, no memory |
+| `shell/silent.omg`, `crashes.omg`, `disk.omg`, `battery.omg`, `memory.omg` | What to do about programs that do not answer or crash, a full disk, an empty battery, no memory |
 | `shell/sticks.omg`, `phones.omg` | What to offer when an encrypted stick, a camera or a phone is plugged in |
 | `shell/capture.omg` | Pictures of the screen, with the key Print |
 | `shell/bar.omg`, `volume.omg`, `light.omg`, `watched.omg`, `wireless.omg`, `calendar.omg`, `launcher.omg`, `background.omg`, `messages.omg` | What there is to see |
@@ -529,8 +525,8 @@ lists and menus.
 - With `--outline FILE` it writes down what a screen reader would say
   about its windows, whenever that changes. The tests wait for that
   instead of comparing pictures. With `OMG_TROUBLE=FOLDER` it looks there
-  for how full the disk, the battery and memory are, for damaged disks,
-  crash reports, the networks and for what is on USB
+  for how full the disk, the battery and memory are, for crash reports,
+  for the networks and for what is on USB
   (`tests/desktop-shell/do.sh` writes the files).
 - On Linux, at 1024 x 768 with nothing to do, it used less than a
   hundredth of a second of processor time in ten seconds, the server

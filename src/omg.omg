@@ -15,7 +15,7 @@
 #   omg --compile <in.omg> <out.omgb>  Compile to bytecode (no run)
 #   omg --check <file.omg>             Static-check without running
 #   omg --build <in.omg> [<out>]       Build a native executable
-#       [--target linux-x64 | linux-arm64 | macos-arm64 | windows-x64 | c] [--debug | --steps] [--raw]
+#       [--target linux-x64 | linux-arm64 | macos-arm64 | macos-x64 | windows-x64 | c] [--debug | --steps] [--raw]
 #   omg --build --many <list> <out>    Several programs in one executable
 #   omg --emit-c [--raw] <in> <out.c>  Write the program as C source
 #   omg --emit-js <in> <out.js>        Write the program as JavaScript
@@ -168,7 +168,7 @@ proc compile_diagnostic(err: String): Bool | String {
     if deliberate {
         msg := msg[14:]
     }
-    if starts_with(msg, "SyntaxError: ") or starts_with(msg, "ModuleImportError: ") {
+    if starts_with(msg, "SyntaxError: ") or starts_with(msg, "ModuleImportError: ") or starts_with(msg, "UndefinedIdentError: ") {
         return msg
     }
     if deliberate {
@@ -367,9 +367,10 @@ proc run_as_machine_code(parsed: List, argv: [String]): Bool {
 }
 
 # Line `n` of a source file as it stands there now, for tracebacks: without what
-# it is indented by, and no more than 160 bytes of it. "" where there is none.
+# it is indented by, and no more than 160 bytes of it, and under it a mark at `column`.
+# "" where there is none.
 # The same is in the runtime of machine code (rt_trace_source).
-proc source_line(path: String, n: Int): String {
+proc source_line(path: String, n: Int, column: Int): String {
     if path[:1] != "/" and path[1:2] != ":" { return "" }
     try {
         alloc about := file_info(path, true)
@@ -383,7 +384,8 @@ proc source_line(path: String, n: Int): String {
             n -= 1
         }
         alloc end := str_find(text, "\n", at)
-        alloc b := string_bytes(end < 0 ? text[at:] : text[at:end])
+        alloc line := end < 0 ? text[at:] : text[at:end]
+        alloc b := string_bytes(line)
         alloc from := 0
         loop from < length(b) and b[from] <= 32 { from += 1 }
         alloc to := length(b)
@@ -393,10 +395,32 @@ proc source_line(path: String, n: Int): String {
         }
         alloc rest := to < length(b) ? " ..." : ""
         loop to > from and b[to - 1] <= 32 { to -= 1 }
-        return bytes_to_string([(c < 32 ? 32 : c) for c in b[from:to]]) + rest
+        alloc shown := bytes_to_string([(c < 32 ? 32 : c) for c in b[from:to]])
+        alloc mark := column - 1 - from              # what comes before the text has one byte each
+        alloc wide := mark < 0 ? 0 : mark_width(line[column - 1:])
+        if mark + wide > length(shown) { wide := length(shown) - mark }
+        if wide <= 0 { return shown + rest }
+        return shown + rest + "\n    " + list_join(list_repeat(" ", mark) + list_repeat("^", wide), "")
     } except e {
         return ""
     }
+}
+
+# How many letters the name or the operator has that the text begins with, as rt_goes_on() in
+# src/runtime/x64/core.omg sees it.
+proc mark_width(text: String): Int {
+    if text == "" { return 0 }
+    alloc first := text[0]
+    alloc n := 1
+    loop n < length(text) {
+        if in_name(first) ? not in_name(text[n]) : first in "()[{\"" or text[n] != first and text[n] != "=" { break }
+        n += 1
+    }
+    return n
+}
+
+proc in_name(c: String): Bool {
+    return c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c == "_"
 }
 
 # Compile OMG source text in-process and run it. `file_label` is used for
@@ -407,7 +431,6 @@ proc run_source_text(src: String, file_label: String, forward_args: [String]) {
         return cc.compile_parts(src, file_label)
     }
     alloc compiled := compile_guarded(step, file_label, src)
-    cc.say_what_was_meant(compiled[0], compiled[1])
     alloc parsed := bc.from_compiler(compiled)
     no_raw_mode(parsed, file_label)
     if use_vm == false {
@@ -513,11 +536,11 @@ proc bytecode_for(flag: String, in_path: String, debug: Bool := false, raw: Bool
     alloc text := source_text(in_path)
     alloc programs := several ? programs_in(text, in_path) : []
     proc step() {
+        if raw { cc.leave_names_open() }
         if several { return cc.compile_many(programs, absolute_normalised(in_path)) }
         return cc.compile_parts(text, absolute_normalised(in_path))
     }
     alloc compiled := compile_guarded(step, in_path, none)
-    if raw == false { cc.say_what_was_meant(compiled[0], compiled[1]) }
     alloc parsed := bc.from_compiler(compiled)
     if debug == false { parsed[2] := cc.names_for_others(parsed[2]) }
     return parsed
@@ -731,13 +754,14 @@ proc default_target(): String {
 proc machine_runtime(target: String): List {
     alloc parts := ["core", "float", "builtins", target == "windows-x64" ? "windows" : "linux"]
     if ends_with(target, "-arm64") { append(parts, "elementary") }
-    if target == "macos-arm64" { append(parts, "macos") }
+    if target == "macos-arm64" or target == "macos-x64" { append(parts, "macos") }
     alloc text := ""
     for part in parts {
         text := text + read_runtime("x64/" + part + ".omg")
     }
     alloc name := "<runtime for " + target + ">"
     proc step() {
+        cc.leave_names_open()
         return cc.compile_parts(text, name)
     }
     return bc.from_compiler(compile_guarded(step, name, text))
@@ -757,7 +781,7 @@ proc build_native(in_path: String, out_path: String, target: String, debug: Bool
     alloc image := nx.generate(parsed, runtime, target, in_path)
     # macOS remembers what it knows of the signature of a file when that is
     # written once more, and then stops the program. A new file has none of it.
-    if target == "macos-arm64" and file_exists(out_path) { file_remove(out_path) }
+    if (target == "macos-arm64" or target == "macos-x64") and file_exists(out_path) { file_remove(out_path) }
     write_out(out_path, "wb", image)
     # rwxr-xr-x, for both systems: Wine and WSL want it on an .exe as
     # well. Nothing to do when the file is written on Windows.
@@ -815,22 +839,38 @@ proc is_debug_there(debug: Bool, target: String) {
 }
 
 # The targets that are machine code made here.
-alloc MACHINES := ["linux-x64", "linux-arm64", "macos-arm64", "windows-x64"]
+alloc MACHINES := ["linux-x64", "linux-arm64", "macos-arm64", "macos-x64", "windows-x64"]
+
+proc words_of(text: String): [String] {
+    alloc words := []
+    alloc word := ""
+    for c in text + " " {
+        if c != " " and c != "\t" and c != "\n" { word += c } elif word != "" {
+            append(words, word)
+            word := ""
+        }
+    }
+    return words
+}
 
 proc build_aot(in_path: String, out_path: String, target: String, debug: Bool) {
     if target in MACHINES {
         return build_native(in_path, out_path, target, debug)
     }
     if target != "c" {
-        exit_with_error("omg --build: unknown target '" + target + "' (linux-x64, linux-arm64, macos-arm64, windows-x64 or c)")
+        exit_with_error("omg --build: unknown target '" + target + "' (linux-x64, linux-arm64, macos-arm64, macos-x64, windows-x64 or c)")
     }
     alloc win := on_windows()
     alloc tmp_c := "/tmp/omg-aot-" + getpid() + ".c"
     alloc compilers := ["cc"]
     # -O3 unlocks cross-function inlining of the OMG runtime helpers
     # (omg_eq, omg_index, omg_dict_find, etc.) — these are tiny inline
-    # routines that compound when hot.
-    alloc flags := ["-O3", "-w", tmp_c, "-o", out_path, "-lm", "-ldl"]
+    # routines that compound when hot. CFLAGS comes behind it, as it does
+    # with other tools: CFLAGS=-O0 builds in a fraction of the time, for a
+    # program that is run once. (Calls at the end of a proc stay without a
+    # stack from -O1 on: gcc does that by itself from -O2.)
+    alloc optimised := ["-O3", "-foptimize-sibling-calls", "-w"] + words_of(env_get("CFLAGS") ?? "")
+    alloc flags := optimised + [tmp_c, "-o", out_path, "-lm", "-ldl"]
     if on_macos() {
         # The stack that the other systems give a program at its start.
         append(flags, "-Wl,-stack_size,0x4000000")
@@ -845,7 +885,12 @@ proc build_aot(in_path: String, out_path: String, target: String, debug: Bool) {
         compilers := ["gcc", "clang", "cc"]
         # -static: no MinGW runtime DLLs to ship beside the result.
         # ws2_32: Winsock, for the tcp_* builtins.
-        flags := ["-O3", "-w", tmp_c, "-o", out_path, "-static", "-lm", "-lws2_32"]
+        flags := optimised + [tmp_c, "-o", out_path, "-static", "-lm", "-lws2_32"]
+    }
+    alloc chosen := words_of(env_get("CC") ?? "")
+    if length(chosen) > 0 {
+        compilers := [chosen[0]]
+        flags := chosen[1:] + flags
     }
     write_own(tmp_c, c_source(in_path))
 
@@ -857,7 +902,7 @@ proc build_aot(in_path: String, out_path: String, target: String, debug: Bool) {
         if win {
             exit_with_error("omg --build --target c needs a C compiler: install GCC or Clang (MinGW-w64) and put gcc or clang on PATH")
         }
-        exit_with_error("omg --build --target c needs a C compiler: no `cc` on PATH")
+        exit_with_error("omg --build --target c needs a C compiler: no `" + compilers[0] + "` on PATH")
     }
     if rc != 0 {
         exit(rc)
@@ -1213,6 +1258,22 @@ proc repl_quoted(text: String): String {
     return "\"" + list_join(out, "") + "\""
 }
 
+# What stands before an expression to make a statement of it.
+alloc REPL_BEFORE := "alloc __value := ("
+
+# The places [file, place] of an expression as it was typed, without that.
+proc repl_places(places: [[Int]], files: [String]): [[Int]] {
+    alloc out := []
+    for [file, place] in places {
+        if cc.line_in(place) == 1 and file < length(files) and files[file] == "<repl>" {
+            alloc column := cc.column_in(place) - length(REPL_BEFORE)
+            place := cc.place_at(1, column > 0 ? column : 1)
+        }
+        append(out, [file, place])
+    }
+    return out
+}
+
 # False when more of it has to be typed first, which can only be if it `can_go_on`.
 proc repl_compile_and_run(source: String, can_go_on: Bool): Bool {
     cc.compile_reset()
@@ -1229,8 +1290,9 @@ proc repl_compile_and_run(source: String, can_go_on: Bool): Bool {
     if wrong == "" {
         cc.compile_reset()
         try {
-            alloc text := is_value ? "alloc __value := (" + source + ")" : source
+            alloc text := is_value ? REPL_BEFORE + source + ")" : source
             compiled := cc.compile_source_with_globals(text, "<repl>", known, vm.vm_global_procs())
+            if is_value { compiled[3] := repl_places(compiled[3], compiled[2]) }
         } except err { wrong := "" + err }
     }
     if wrong != "" {
@@ -1410,10 +1472,10 @@ proc fmt_carried_lines(src): Dict {
     for t in tokens {
         if t[0] != "NL" {
             if cc.carries_on(before) {
-                for n in line + 1..t[2] + 1 { carried["" + n] := true }
+                for n in line + 1..cc.line_in(t[2]) + 1 { carried["" + n] := true }
             }
             before := t[0]
-            line := t[2]
+            line := cc.line_in(t[2])
         }
     }
     return carried
@@ -1879,7 +1941,6 @@ proc test_run_one(runner_cmd: Bool | List, test_file): Bool {
         emit dg.explain(clean, abs_file, src)
         return false
     }
-    cc.say_what_was_meant(compiled[0], compiled[1])
     vm.vm_reset()
     vm.vm_extend_code(compiled[0])
     install_funcs_list(compiled[1])
@@ -1950,8 +2011,9 @@ proc usage() {
     emit "  omg --check <file.omg>              Static-check without running"
     emit "  omg --build <in.omg> [<out>]        Build a native executable"
     emit "      [--target <t>]                  for linux-x64, linux-arm64,"
-    emit "                                      windows-x64 or macos-arm64, or"
-    emit "                                      through a C compiler with c"
+    emit "                                      macos-arm64, macos-x64 or"
+    emit "                                      windows-x64, or through a C"
+    emit "                                      compiler with c"
     emit "                                      (default here: " + default_target() + ")"
     emit "      [--debug | -g]                  with lines, variables and calls for"
     emit "                                      gdb (Linux, Windows) and perf"
@@ -2062,7 +2124,7 @@ if cmd == "-h" or cmd == "--help" {
             ai := ai + 1
         } elif args[ai] == "--target" {
             if ai + 1 >= length(args) {
-                exit_with_error("omg --build: --target needs a name (linux-x64, linux-arm64, macos-arm64, windows-x64 or c)")
+                exit_with_error("omg --build: --target needs a name (linux-x64, linux-arm64, macos-arm64, macos-x64, windows-x64 or c)")
             }
             target := args[ai + 1]
             ai := ai + 2
@@ -2072,7 +2134,7 @@ if cmd == "-h" or cmd == "--help" {
         }
     }
     if length(paths) < 1 or length(paths) > 2 {
-        exit_with_error("usage: omg --build <in.omg> [<out>] [--target linux-x64 | linux-arm64 | macos-arm64 | windows-x64 | c] [--debug | --steps] [--raw]")
+        exit_with_error("usage: omg --build <in.omg> [<out>] [--target linux-x64 | linux-arm64 | macos-arm64 | macos-x64 | windows-x64 | c] [--debug | --steps] [--raw]")
     }
     alloc in_path := paths[0]
     alloc out_path := strip_omg(in_path)
@@ -2080,7 +2142,7 @@ if cmd == "-h" or cmd == "--help" {
         out_path := paths[1]
     }
     if several and (raw or length(paths) < 2) {
-        exit_with_error("usage: omg --build --many <list> <out> [--target linux-x64 | linux-arm64 | macos-arm64 | windows-x64 | c] [--debug | --steps]")
+        exit_with_error("usage: omg --build --many <list> <out> [--target linux-x64 | linux-arm64 | macos-arm64 | macos-x64 | windows-x64 | c] [--debug | --steps]")
     }
     if raw {
         if target == "c" {

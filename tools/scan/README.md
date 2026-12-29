@@ -13,7 +13,6 @@ for name in scan scanners; do ln -s omg-scan $name; done
 ./scan -m -r 200 book.pdf       # from the glass, with a question before each page
 ./scan -r 600 -p photo cat.jpg
 ./scan -c -n 2                  # copies: prints what it has scanned (with omg-print beside it)
-./scan -w letter.pdf            # the words in the PDF can be searched and copied
 ./scanners                      # which ones there are
 ./scanners show Office          # what one can do
 ./scanners add 192.168.1.20     # one that is not found by itself
@@ -37,18 +36,6 @@ Until they are saved, pages are in a folder in `/tmp` that nobody else can look 
 `scan` cannot save them, it leaves them there and says so. A window shows a large page at an
 eighth of its size (`jpeg.eighth` in [`tools/draw`](../draw/README.md)). A PNG picture has at
 most 40 million dots, which is A4 at 600 dots to an inch.
-
-## The words
-
-[`tools/ocr`](../ocr/README.md) reads what stands on a page, in 20 languages and without a network.
-`save.omg` writes it behind the picture, with letters that are not drawn. So the words can be
-searched and copied, and the page looks as before. The window begins to read as soon as a page
-is there, in a process of its own (this program once more, `omg-scan --words`), and the box "The
-words can be searched" turns it off. `scan` does it with `-w`. A sheet that lay upside down or on
-its side is turned, unless somebody has turned it already.
-
-In the window the text of a page is part of the page for those who do not see it: a screen reader
-reads a letter aloud a few seconds after it was scanned.
 
 ## Which scanners
 
@@ -124,4 +111,4 @@ of its own and loads nothing, and a file is only written when all of it is there
   of that kind.
 - TLS older than 1.2, and 1.2 without the newer ciphers, are not known here. Many old devices
   have nothing else; without TLS they work.
-- What is not read, such as handwriting: [`tools/ocr`](../ocr/README.md#limits).
+- The words on a page are not read, so one cannot search in the PDF.

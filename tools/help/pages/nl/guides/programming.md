@@ -1,4 +1,4 @@
-<!-- Translated from English page 7a98ea17. -->
+<!-- Translated from English page f7b4ce4e. -->
 
 # Programma’s schrijven
 
@@ -54,9 +54,6 @@ reguliere expressies, tests en meer. Elke module zegt aan het begin wat erin zit
 - `omg` alleen laat u dingen uitproberen, regel voor regel
 - `omg --profile hello.omg` zegt waar de tijd blijft
 - `omg --test tests` voert tests uit: zie [omg](../commands/omg.md)
-
-Voor programma’s van meerdere bestanden is er [OMG Code](../programs/code.md). Het zegt al tijdens het
-schrijven wat er niet klopt, en loopt een programma regel voor regel door.
 
 ## Een programma voor het bureaublad
 

@@ -1,4 +1,4 @@
-<!-- Translated from English page 72336665. -->
+<!-- Translated from English page 79096dbc. -->
 
 # Skanowanie
 
@@ -30,16 +30,6 @@ kilka, dostają numery. Wybierasz to tam, gdzie wpisujesz nazwę.
 `Escape` zatrzymuje skaner. Gdy nie skanuje, klawisz ten zamyka okno, a przedtem pyta, jeśli są strony, które
 nie zostały zapisane.
 
-## Słowa
-
-Pole „Słowa można wyszukiwać” jest zaznaczone. Słowa na każdej stronie są odczytywane po jej
-zeskanowaniu i zapisywane w pliku PDF tam, gdzie nikt ich nie widzi. Dzięki temu można później
-znaleźć list po tym, co w nim napisano, skopiować z niego tekst i odsłuchać go. Strona, która
-leżała w skanerze odwrotnie, zostaje obrócona.
-
-Dzieje się to na Twoim komputerze. Nic nie jest nigdzie wysyłane. Pismo ręczne nie jest
-odczytywane, a w obrazach JPEG i PNG nie ma miejsca na słowa.
-
 ## Kopie
 
 „Drukuj…” lub `Ctrl+P` przekazuje strony do okna, które [drukuje](print.md). Tam wybierasz drukarkę i liczbę
@@ -65,4 +55,3 @@ potrzebują własnego sterownika, nie działają.
 - Na kablu USB może minąć kilka sekund, zanim się pojawi
 
 W terminalu są polecenia [scan](../commands/scan.md) i [scanners](../commands/scanners.md).
-[ocr](../commands/ocr.md) odczytuje obrazy, które już masz.

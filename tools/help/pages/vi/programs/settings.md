@@ -1,4 +1,4 @@
-<!-- Translated from English page f7c98521. -->
+<!-- Translated from English page a9a9cec5. -->
 
 # Cài đặt
 
@@ -17,8 +17,6 @@ dùng.
   là micrô nào, và chương trình nào đang nghe
 - **Mạng**: máy tính được nối mạng ra sao, và các mạng không dây; địa chỉ đến từ bộ định tuyến,
   hoặc bạn tự gõ
-- **Bluetooth**: máy tính này biết những bàn phím, chuột, tai nghe và loa không dây nào, và những cái
-  khác ở gần
 - **Tường lửa**: ai được kết nối đến máy tính này, và gần đây ai đã bị từ chối. “Cho vào…” tạo quy tắc từ một
   trong số đó
 - **Đăng nhập từ xa**: người khác có thể đăng nhập vào đây bằng [ssh](../commands/ssh.md) hay không, ai, từ đâu, và bằng khóa

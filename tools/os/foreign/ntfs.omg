@@ -14,7 +14,6 @@
 # read here: after a crash, or while Windows is only asleep, the latest changes are missing.
 
 import "../../lang/say.omg" as say
-import "../../lib/lzx.omg" as lzx
 import "disk.omg" as disk
 import "lznt1.omg" as lznt1
 
@@ -57,9 +56,6 @@ alloc TAG_LX_LINK := 0xA000_001D        # made by Linux programs on Windows
 # Sockets, pipes and devices of those: the first is 0x8000_0023.
 alloc TYPES_LX := [0o140000, 0o010000, 0o020000, 0o060000]
 alloc TAG_PACKED := 0x8000_0017         # compressed as Windows compresses itself
-alloc OWN_WAY := "WofCompressedData"    # the stream where such a file really is
-# How: bytes in a piece, and what unpacks it.
-alloc PACKED := [[4096, lzx.unpack_xpress], [32768, lzx.unpack], [8192, lzx.unpack_xpress], [16384, lzx.unpack_xpress]]
 alloc TAG_DEDUP := 0x8000_0013
 alloc TAG_CLOUD := 0x9000_001A          # and 0x9000_101A to 0x9000_F01A
 
@@ -411,7 +407,7 @@ class Ntfs {
         alloc at := u32(v, 0x20)
         alloc is_dir := u16(b, 0x16) & 2 != 0
         alloc node := {nr: nr, kind: is_dir ? "dir" : "file", mode: is_dir ? 0o555 : 0o444, size: 0, uid: 0, gid: 0,
-            readonly: at & AT_READONLY != 0, mtime: _time(v, 8), ctime: _time(v, 16), atime: _time(v, 24), blocks: 0, attributes: at, reparse: 0, packed: none, target: none, type: 0, rdev: 0}
+            readonly: at & AT_READONLY != 0, mtime: _time(v, 8), ctime: _time(v, 16), atime: _time(v, 24), blocks: 0, attributes: at, reparse: 0, target: none, type: 0, rdev: 0}
         # A name can be there twice: for people, and as DOS had them.
         node.links := length([a for a in parts if a.type == FILE_NAME and a.value[0x41] != 2])
         if node.links == 0 { node.links := 1 }
@@ -420,10 +416,6 @@ class Ntfs {
             alloc p := self._whole(r)
             node.reparse := u32(p, 0)
             node.target := self._target(p)
-            if node.reparse == TAG_PACKED and length(p) >= 24 and u32(p, 8) == 1 and u32(p, 12) == 2 and u32(p, 16) == 1 {
-                alloc how := u32(p, 20)
-                if how < length(PACKED) { node.packed := PACKED[how] }
-            }
             alloc lx := node.reparse - 0x8000_0023
             if lx >= 0 and lx < 4 {
                 node.kind := "other"
@@ -435,10 +427,6 @@ class Ntfs {
             if s != none {
                 node.size := s.size
                 node.blocks := (s.room + 511) // 512
-                if node.packed != none {
-                    alloc c := self._stream(parts, DATA, OWN_WAY)
-                    if c != none { node.blocks := (c.room + 511) // 512 }
-                }
                 if at & AT_SYSTEM != 0 and r == none { node.target := self._old_link(s) }
             }
         }
@@ -491,7 +479,7 @@ class Ntfs {
     proc read(nr, at, n) {
         alloc node := self._node(nr)
         if node.kind != "file" { panic("this is no file") }
-        if node.reparse == TAG_PACKED { return self._own_way(nr, node, at, n) }
+        if node.reparse == TAG_PACKED { panic("not supported: Windows has compressed this file in the way of its own files") }
         if node.reparse == TAG_DEDUP { panic("not supported: the contents of this file are in the store of Windows Server") }
         if node.attributes & AT_RECALL != 0 or node.reparse != 0 and node.attributes & AT_OFFLINE != 0 {
             panic("not here: only the name of this file is on this disk, and its contents are in the cloud or an archive")
@@ -501,12 +489,7 @@ class Ntfs {
             panic(f"not supported: a program looks after the contents of this file (0x{hex(node.reparse)})")
         }
         alloc s := self.streams.get(nr) ?? self.streams.put(nr, self._stream(self._parts_of(nr), DATA, ""))
-        return s == none ? to_bytes([]) : self._contents(nr, s, at, n)
-    }
-
-    # n bytes of a stream, or as many as it has. `nr` is what its pieces are remembered by.
-    proc _contents(nr, s, at, n) {
-        if at >= s.size or n <= 0 { return to_bytes([]) }
+        if s == none or at >= s.size or n <= 0 { return to_bytes([]) }
         if s.flags & IS_ENCRYPTED != 0 { panic("encrypted: Windows has encrypted this file") }
         if n > s.size - at { n := s.size - at }
         if "value" in s { return s.value[at:at + n] }
@@ -528,48 +511,6 @@ class Ntfs {
             }
         }
         if have < n { append(parts, bytes_repeat(0, n - have)) }
-        return disk.joined(parts)
-    }
-
-    # A file that is compressed in the way of Windows' own ones ("Compact OS", `compact /exe`), which a filter above NTFS
-    # does: the file is one hole, and what is in it is in another stream. There a table comes first, which
-    # says where each piece but the first begins, counted from behind the table. A piece that did not get
-    # smaller is as it was.
-    proc _own_way(nr, node, at, n) {
-        if node.packed == none { panic("not supported: this file is compressed in a way that only Windows knows") }
-        if at >= node.size or n <= 0 { return to_bytes([]) }
-        if n > node.size - at { n := node.size - at }
-        alloc [size, unpack] := node.packed
-        alloc key := f"{nr} packed"
-        alloc s := self.streams.get(key) ?? self.streams.put(key, self._stream(self._parts_of(nr), DATA, OWN_WAY))
-        alloc many := (node.size + size - 1) // size
-        alloc wide := node.size > 0xFFFF_FFFF ? 8 : 4
-        alloc table := (many - 1) * wide
-        if s == none or s.size < table { damaged(f"the compressed file {nr}") }
-        alloc parts := []
-        alloc end := at + n
-        loop at < end {
-            alloc k := at // size
-            alloc b := self.units.get(f"{key} {k}")
-            if b == none {
-                # Where it begins, and where the next one does.
-                alloc low := k == 0 ? 0 : (k - 1) * wide
-                alloc high := k == many - 1 ? table : (k + 1) * wide
-                alloc places := self._contents(key, s, low, high - low)
-                alloc from := k == 0 ? 0 : (wide == 8 ? u64(places, 0) : u32(places, 0))
-                alloc last := length(places) - wide
-                alloc to := k == many - 1 ? s.size - table : (wide == 8 ? u64(places, last) : u32(places, last))
-                alloc gives := k == many - 1 ? node.size - k * size : size
-                if from >= to or to - from > gives or to > s.size - table { damaged(f"the compressed file {nr}") }
-                b := self._contents(key, s, table + from, to - from)
-                if to - from < gives { b := unpack(b, gives) }
-                self.units.put(f"{key} {k}", b)
-            }
-            alloc skip := at - k * size
-            alloc take := length(b) - skip < end - at ? length(b) - skip : end - at
-            append(parts, b[skip:skip + take])
-            at += take
-        }
         return disk.joined(parts)
     }
 

@@ -60,28 +60,30 @@ replaced it.
 | [51](0051-signatures-in-documents.md) | Signatures in documents: the key stays in the window, and a name is believed only when the user says so | accepted; built |
 | [52](0052-writing-to-disks-of-linux.md) | Disks with ext4 can be changed, and its own journal keeps them whole | accepted; built, `e2fsck` and Linux find nothing wrong, no disk of a person tried |
 | [53](0053-a-page-in-a-frame-is-a-page-of-its-own.md) | A page in a frame is a page of its own, and the browser puts pictures, clicks and messages together | accepted; built |
-| [54](0054-a-spreadsheet.md) | A spreadsheet: an engine without a window, Excel's rules, and what cannot be kept is said before it is lost | accepted; built, compared with LibreOffice only |
-| [55](0055-a-word-processor.md) | A word processor: a document is a value, and what cannot be kept is said before it is lost | accepted; built, compared with LibreOffice only |
-| [56](0056-calendars-are-files-that-programs-share.md) | Calendars and address books are files that several programs share, and one of them talks to servers | accepted; built, with no real provider tried |
 | [57](0057-files-are-tested-once.md) | The same files are tested once, by several machines | accepted; built |
 | [58](0058-how-deeply-a-processor-sleeps.md) | How deeply a processor sleeps: a program says what there is, and the kernel chooses | accepted; built, on no real processor yet |
 | [59](0059-checking-a-disk-in-use.md) | The disk of a running system is checked from a state that is held, and repaired by a program | accepted; built, no disk tried that broke by itself |
 | [60](0060-pages-of-documents.md) | Pages of PDF documents: written anew when they change, never when somebody has signed; the time comes from a service that the user names | accepted; built |
 | [61](0061-passwords-that-programs-keep.md) | Passwords that programs keep: in an encrypted file that opens with the login | accepted; built |
 | [62](0062-mails-are-read-from-the-disk.md) | Mails are read from the disk, and one process for each account talks to the server | accepted; built, tried with made-up servers, Dovecot and Postfix only |
-| [63](0063-scripts-reach-into-frames.md) | Scripts that reach into a frame of their own site ask its process, and take turns | accepted; built |
 | [65](0065-a-debugger-of-our-own.md) | A debugger of our own: machine code, built so that every variable can be seen, held by a small program | accepted; built, Linux on x86-64 |
-| [66](0066-reading-scans.md) | Reading scans: the networks of Tesseract (Apache 2.0), everything around them written in OMG; words go behind the picture, and only when somebody asks | accepted; built, compared with Tesseract on real pages |
 | [67](0067-signed-and-encrypted-mails.md) | Signed and encrypted mails: the first key from an address counts, and one process has the secrets | accepted; built, compared with GnuPG and openssl only |
-| [68](0068-bluetooth-in-two-programs.md) | Bluetooth is two programs, and the one that listens to strangers does not keep a key | accepted; built, tried with imitated adapters and Bumble only |
 | [69](0069-the-high-tones-of-he-aac-are-left-out-of-builds.md) | The high tones of HE-AAC are in the repository and in no build by default | accepted by the coordinator, the owner has not decided; built |
 | [71](0071-copies-on-windows.md) | Copies of a program on Windows: started anew, with the memory of the first | accepted; built, tested in Wine |
 | [72](0072-several-programs-in-one-file.md) | Several programs in one file, which looks at its name | accepted; built, tested |
+| [74](0074-a-manual-that-is-run.md) | A guide from the first line on, and a manual whose examples are run | accepted; built, two pages about the web wait for the library |
+| [75](0075-types-for-whole-programs.md) | Types for whole programs: names, procs, fields, interfaces, type parameters | accepted; names, procs, patterns and `for` are built |
 | [81](0081-packages-for-everybody.md) | Packages for everybody: Git repositories, and a list that needs no server | accepted; built, tested; the list is not set up |
 | [85](0085-defer.md) | `defer` does something when the block ends, whichever way | accepted; built, tested |
+| [90](0090-a-place-is-a-line-and-a-column.md) | A place is a line and a column in one number, and each instruction has the place of what fails in it | accepted; built |
 | [91](0091-one-language-server.md) | One language server for every editor; VS Code carries it as JavaScript | accepted; built, tested in VS Code and Neovim |
 | [92](0092-the-debugger-on-every-system.md) | The debugger on every system: where machine code cannot be held, the bytecode interpreter runs the program | accepted; built, tested on Linux on x86-64, in Wine and in QEMU for ARM |
 | [93](0093-kinds-of-errors-have-parts.md) | A kind of error can have parts, and errors of the system say what they are | accepted; the compiler has it, the runtimes follow |
+| [94](0094-the-language-is-tested-first.md) | A change to the language is tested first with what it can break | accepted; built |
+| [95](0095-a-name-that-nothing-declares.md) | A name that nothing declares is an error before the program runs | accepted; built |
+| [96](0096-fields-of-one-object-are-found-together.md) | Several fields of one object are found together, in machine code | accepted; built |
+| [97](0097-patterns-as-everywhere-else.md) | Patterns mean what they mean everywhere else, and take a text apart | accepted; built, tested |
+| [98](0098-the-name-of-a-builtin-is-a-value.md) | The name of a builtin is a value, as that of a proc is | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

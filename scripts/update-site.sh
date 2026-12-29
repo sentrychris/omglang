@@ -2,19 +2,16 @@
 # Bring the OMG site up to date with this checkout.
 #
 # The site (https://versyx.digital/omglang/) has the playground, and it
-# is not in this repository. Its playground loads files that are made
-# from the sources here. This script builds them, tests them against the
-# site's own loader, and copies them over:
+# is not in this repository. Its playground loads three files that are
+# made from the sources here. This script builds the three files, tests
+# them against the site's own loader, and copies them over:
 #
 #     build/web/omg-web.js       ->  <site>/assets/omg-web.js
 #     build/web/omg-explorer.js  ->  <site>/assets/omg-explorer.js
 #     build/web/omg-rt.js        ->  <site>/assets/omg-rt.js
-#     build/web/omg-os.js        ->  <site>/assets/omg-os.js
-#     std/*.omg                  ->  <site>/assets/std/
 #
-# Then web/pages.omg makes the pages that come from docs/, and gives the
-# others the head and foot of the front page. What else stands on the
-# site's own pages is written there, by hand.
+# Nothing else on the site is touched. Its pages, and the programs in
+# its examples/ (some of them changed to suit a browser), are its own.
 #
 # Usage:
 #     scripts/update-site.sh [site-dir]
@@ -82,30 +79,11 @@ echo "Copying:"
 for name in omg-web.js omg-explorer.js omg-rt.js omg-os.js; do
     put "build/web/$name" "$SITE/assets/$name"
 done
-mkdir -p "$SITE/assets/std"
-for file in std/*.omg; do
-    put "$file" "$SITE/assets/$file"
-done
-for file in "$SITE"/assets/std/*.omg; do
-    [ -f "std/$(basename "$file")" ] && continue
-    rm -f "$file"
-    echo "  removed    ${file#"$SITE"/}"
-    changed=$((changed + 1))
-done
-
-OMG=bin/omg
-case "$(uname -s)" in
-    MINGW*|MSYS*) OMG=bin/omg.exe ;;
-esac
-echo "Pages:"
-"$OMG" web/pages.omg "$SITE" > build/web/pages.log
-cat build/web/pages.log
-if ! grep -q ' 0 of them changed$' build/web/pages.log; then changed=$((changed + 1)); fi
 
 echo
 if [ "$changed" = 0 ]; then
     echo "The site already has what this checkout builds."
 else
-    echo "$SITE has changed."
+    echo "$changed file(s) changed in $SITE."
     echo "Commit and deploy the site from its own repository."
 fi

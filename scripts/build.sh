@@ -15,15 +15,16 @@
 # Windows (run this from Git Bash, or use scripts/build.ps1 from
 # PowerShell) it rebuilds omg.exe.
 #
-# On Linux on 64-bit ARM and on macOS on Apple's processors the same
-# happens, for a bin/omg that is not checked in: any other omg writes the
-# first one, or it comes from a release.
+# On Linux on 64-bit ARM and on macOS the same happens, for a bin/omg that
+# is not checked in: any other omg writes the first one, or it comes from a
+# release.
 #
 #     omg --build src/omg.omg omg-arm64 --target linux-arm64
 #     omg --build src/omg.omg omg-mac --target macos-arm64
+#     omg --build src/omg.omg omg-mac --target macos-x64      # Intel's processors
 #
-# On every other system (macOS on Intel's processors, ...) the build goes
-# through C and needs a C compiler installed as `cc`:
+# On every other system the build goes through C and needs a C compiler
+# installed as `cc`:
 #
 #     omg --emit-c src/omg.omg omg.c     # OMG -> C
 #     cc -O3 omg.c -o bin/omg -lm        # C -> executable
@@ -59,13 +60,14 @@ case "$(uname -s)" in
     *) WINDOWS= ;;
 esac
 
-# What to build for. There is machine code for Linux, Windows and macOS on
-# Apple's processors; everything else goes through C.
+# What to build for. There is machine code for Linux, Windows and macOS;
+# everything else goes through C.
 TARGET=c
 case "$(uname -sm)" in
     "Linux x86_64") TARGET=linux-x64 ;;
     "Linux aarch64") TARGET=linux-arm64 ;;
     "Darwin arm64") TARGET=macos-arm64 ;;
+    "Darwin x86_64") TARGET=macos-x64 ;;
     MINGW*x86_64|MSYS*x86_64) TARGET=windows-x64 ;;
 esac
 if [ "$1" = "--target" ]; then
@@ -171,6 +173,9 @@ if [ -d "std" ]; then
     rm -rf "$BIN_DIR/std"
     mkdir -p "$BIN_DIR/std"
     cp std/*.omg "$BIN_DIR/std/"
+    # Its toolkit is in tools/, which is found from std/ and not from bin/std/.
+    # (`omg` looks in both; in a release bin/tools/ is there: scripts/release.sh.)
+    rm "$BIN_DIR/std/ui.omg"
 fi
 
 if [ "$TARGET" = c ]; then

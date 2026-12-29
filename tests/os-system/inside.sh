@@ -21,7 +21,7 @@ look() {
     echo "On the screen:"
     tail -c 1500 $said
     # What the window that this is about has said (also in tests/sticks and tests/installer)
-    for more in /tmp/said-ada-locked /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents /tmp/said-writer /tmp/said-sheets /tmp/said-films /tmp/said-software /tmp/said-settings /tmp/said-planned /tmp/said-mail /tmp/said-calendar /tmp/said-contacts; do
+    for more in /tmp/said-ada-locked /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents /tmp/said-films /tmp/said-software /tmp/said-settings /tmp/said-planned /tmp/said-mail; do
         [ -e $more ] && echo "$more:" && tail -c 1500 $more
     done
     tail -n 5 /var/log/desktop.log
@@ -86,8 +86,6 @@ if [ -n "$again" ]; then
     unset PULSE_SERVER
     while grep -q microphone $said; do sleep 0.2; done
     say recorded
-    ada /bin/env HOME=/home/ada XDG_RUNTIME_DIR=/run/user/1000 /bin/omg-agenda sync > /check/sync 2>&1
-    say dates
     # Who sits at the computer may join a wireless network. It is there again after a rest.
     until_said 'button "Wi-Fi"'
     echo "a good password" | ada /bin/omg-wifi join Home > /check/wifi 2>&1
@@ -230,28 +228,6 @@ ls -l /home/ada | grep form > /check/form
 say filled
 while ps -e -o comm= | grep -q -x documents; do sleep 0.2; done
 say closed
-
-# She writes in a document out of Word and saves it.
-ada /bin/cp /check/letter.docx /home/ada/letter.docx
-ada /bin/env OMG_OUTLINE=/tmp/said /bin/writer /home/ada/letter.docx &
-until_said 'button "letter.docx - Word processor".*\[open\]'
-until grep -q 'text "Page 1 of 2"' /tmp/said-writer 2> /dev/null; do sleep 0.2; done
-say letter
-while cmp -s /check/letter.docx /home/ada/letter.docx; do sleep 0.2; done
-say "letter written"
-while ps -e -o comm= | grep -q -x writer; do sleep 0.2; done
-say "letter closed"
-
-# She adds up what is in a table and saves it.
-ada /bin/cp /check/shop.xlsx /home/ada/shop.xlsx
-ada /bin/env OMG_OUTLINE=/tmp/said /bin/omg-sheets /home/ada/shop.xlsx &
-until_said 'button "shop.xlsx - Spreadsheet".*\[open\]'
-until grep -q 'cell "B2 4"' /tmp/said-sheets 2> /dev/null; do sleep 0.2; done
-say table
-while cmp -s /check/shop.xlsx /home/ada/shop.xlsx; do sleep 0.2; done
-say "table written"
-while ps -e -o comm= | grep -q -x omg-sheets; do sleep 0.2; done
-say "table closed"
 
 # The file manager copies a file, which a second process does, and takes it back.
 ada /bin/sh -c 'mkdir /home/ada/Letters; echo "Dear Bob" > "/home/ada/Letters/to Bob.txt"'
@@ -537,56 +513,6 @@ cp /home/ada/.config/omg/mail.toml /check/mail.after
 grep -r -l letterbox /home/ada > /check/mail.plain 2> /dev/null
 ls -l /home/ada/.local/share/omg/keys.json > /check/keys
 say "mail closed"
-
-# What comes in a file reminds her five minutes before it begins, and that is in some seconds.
-stamp() { date -u -d "@$1" +%Y%m%dT%H%M%SZ; }
-printf 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\nBEGIN:VEVENT\r\nUID:tea\r\nDTSTAMP:20270101T000000Z\r\nDTSTART:%s\r\nSUMMARY:Tea with Bob\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n' \
-    "$(stamp $(($(date +%s) + 305)))" > /tmp/tea.ics
-agenda() { ada /bin/env HOME=/home/ada XDG_RUNTIME_DIR=/run/user/1000 /bin/omg-agenda "$@"; }
-agenda import /tmp/tea.ics > /check/agenda 2>&1
-until_said 'alert "Tea with Bob'
-say "tea soon"
-until_said 'alert "Tea with Bob.*\[focused\]'
-say "to the tea"
-while grep -q 'alert "Tea with Bob' $said; do sleep 0.2; done
-# Then calendars and address books on a server on the computer outside
-window=/tmp/said-calendar
-ada /bin/env HOME=/home/ada XDG_RUNTIME_DIR=/run/user/1000 OMG_OUTLINE=/tmp/said /bin/omg-calendar &
-until_window 'button "Tea with Bob"'
-until_said 'button "Calendar".*\[pressed\]'
-say calendar
-until_window 'dialog "Accounts"'
-say accounts
-until_window 'dialog "Add an account"'
-say "add account"
-until_window 'dialog "Is this the right server?"'
-say "which server"
-until_window 'dialog "The account is there"'
-say "account there"
-until_window 'checkbox "Work" \[checked\]'
-until ! grep -q 'dialog "The account is there"' $window; do sleep 0.2; done
-say "calendars there"
-until ! grep -q 'dialog "Accounts"' $window; do sleep 0.2; done
-say "at the days"
-until_window 'dialog "A new event"'
-say "new event"
-until_window 'button "lunch"'
-say "written down"
-while ps -e -o comm= | grep -q -x omg-calendar; do sleep 0.2; done
-say "calendar closed"
-window=/tmp/said-contacts
-ada /bin/env HOME=/home/ada XDG_RUNTIME_DIR=/run/user/1000 OMG_OUTLINE=/tmp/said /bin/omg-contacts &
-until_window 'button "New contact…"'
-until_said 'button "Contacts".*\[pressed\]'
-say contacts
-until_window 'dialog "A new contact"'
-say "new contact"
-until_window 'option "bob"'
-say "bob there"
-while ps -e -o comm= | grep -q -x omg-contacts; do sleep 0.2; done
-{ agenda today; agenda calendars; } > /check/dates 2>&1
-grep -r -l analytical /home/ada >> /check/mail.plain 2> /dev/null
-say "contacts closed"
 
 # Pictures in memory that a program and the window server share, on a server of its own
 # (tests/desktop/shared.omg)

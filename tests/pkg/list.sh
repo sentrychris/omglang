@@ -21,7 +21,7 @@ some_commit=$(printf 'ab%.0s' $(seq 20))
 out=$(cd "$PKG_W" && "$OMG_NATIVE" "$REPO_ROOT/tools/pkg/index.omg" new list public ada/omg-packages --toolchain $some_commit 2>&1); rc=$?
 out=$(printf '%s' "$out" | tr -d '\r')
 good "the files for a list" "is ready. The key of the list is"
-same "are all there" "$(cd "$PKG_W/list" && find . -type f | sort | tr '\n' ' ')" "./.gitattributes ./.github/workflows/check.yml ./.github/workflows/publish.yml ./README.md ./list.toml ./releases/.gitkeep ./site/key.pub ./site/signer.signed "
+same "are all there" "$(cd "$PKG_W/list" && find . -type f | LC_ALL=C sort | tr '\n' ' ')" "./.gitattributes ./.github/workflows/check.yml ./.github/workflows/publish.yml ./README.md ./list.toml ./releases/.gitkeep ./site/key.pub ./site/signer.signed "
 same "with everything filled in" "$(grep -rl '@[A-Z]*@' "$PKG_W/list")" ""
 same "and the right toolchain" "$(grep -rh "ref: $some_commit" "$PKG_W/list/.github" | wc -l | tr -d ' ')" "2"
 same "and no secret key" "$(grep -rl 'secret key$' "$PKG_W/list")" ""
@@ -151,8 +151,9 @@ bad "is not taken" "rular can be taken for ruler. If that is all right, a keeper
 # Ada's own repository, sent in by Mallory: the names of its files are right, and the key is not.
 as ada
 mkdir -p "$PKG_W/git/wheels"
-printf '[package]\nname = "wheels"\nversion = "1.0.0"\ndescription = "Round"\nlicense = "MIT"\nrepository = "%s/wheels"\nauthor = "%s"\n\n[needs]\nruler = "1.0"\n' "$at_git" "$pkg_ada" > "$PKG_W/git/wheels/omg.toml"
+printf '[package]\nname = "wheels"\nversion = "1.0.0"\ndescription = "Round"\nlicense = "MIT"\nrepository = "%s/wheels"\nauthor = "%s"\n\n[needs]\nruler = "1.0"\n\n[programs]\nwheels = "main.omg"\n' "$at_git" "$pkg_ada" > "$PKG_W/git/wheels/omg.toml"
 printf ';;;omg\nimport "packages/ruler" as ruler\nproc roll(s) { return ruler.measure(s) }\n' > "$PKG_W/git/wheels/wheels.omg"
+printf ';;;omg\nimport "wheels.omg" as wheels\nemit wheels.roll("abc")\n' > "$PKG_W/git/wheels/main.omg"
 repo wheels v1.0.0
 pkg git/wheels publish -o "$PKG_W/wheels.toml"
 good "a second package, which needs the first" "belongs into public"
@@ -207,6 +208,13 @@ bad "nobody takes a release away" "releases/ruler/1.0.0.toml was taken away. Wha
 [[ "$out" == *"releases/wheels/1.0.0.toml was changed"* ]] && pass "or changes one" || fail "or changes one" "$out"
 [[ "$out" == *"list.toml was changed, which is for the keepers"* ]] && pass "and the rules are for the keepers" || fail "and the rules are for the keepers" "$out"
 
+as ada
+git_version ruler 1.0.9
+repo ruler v1.0.9
+pkg git/ruler publish -o "$PKG_W/ruler-1.0.9.toml"
+bad "a lower version than there is" "ruler 1.0.9 is lower than 1.1.0, which is there already"
+git_version ruler 1.1.0
+
 # --- a version is taken back ---
 
 as ben
@@ -230,6 +238,18 @@ bad "a project that has it is told" "ruler 1.1.0 was withdrawn: counts letters t
 rm -rf "$PKG_W/w/later/packages"
 pkg w/later fetch --locked
 good "and can still be built" "+ ruler 1.1.0"
+pkg w/later add wheels
+good "and something else can be added" "+ wheels 1.0.0"
+same "beside what it has" "$(grep -c '^name = "ruler"' "$PKG_W/w/later/omg.lock") $(sed -n '/name = "ruler"/,/^$/p' "$PKG_W/w/later/omg.lock" | grep '^version')" '1 version = "1.1.0"'
+
+pkg w/net install wheels
+good "a program from the list" "wheels 1.0.0 is installed"
+same "whose needs have authors, too" "$(grep '^authors' "$PKG_SHARE/omg-pkg/wheels.toml")" "authors = { ruler = \"$pkg_ada\" }"
+sed -i.bak "/^authors/s#\"RW.*\"#\"$pkg_public\"#" "$PKG_SHARE/omg-pkg/wheels.toml" && rm -f "$PKG_SHARE/omg-pkg/wheels.toml.bak"
+pkg w/net install wheels@1.0.0
+bad "somebody else has signed one of them" "wheels 1.0.0 needs ruler, which somebody else has signed now"
+pkg w/net install wheels@1.0.0 --new-author
+good "which is all right when you say so" "wheels 1.0.0 is installed"
 
 # --- keys change ---
 
@@ -267,8 +287,42 @@ index signer list --days 30
 good "the machine gets another key" "public-signer-2.sec"
 index sign list site --key "$pkg_machine"
 bad "the old one is not good any more" "this is not the key that may sign the list"
+# Whoever had the old key has made a list with it before that.
+cat > "$PKG_W/false_list.omg" <<X
+;;;omg
+import "$REPO_ROOT/tools/pkg/publish.omg" as publish
+import "$REPO_ROOT/tools/pkg/signify.omg" as signify
+import "$REPO_ROOT/tools/pkg/disk.omg" as disk
+alloc list := publish.list_in(args[1])
+alloc x := list.packages.ruler[0]
+list.packages.evil := [{**x, name: "evil"}]
+list.packages.ruler[0].reach := []
+list.packages.ruler[0].description := "Send me money"
+list.packages.wheels[0].commit := "$some_commit"
+list.packages.wheels[0].withdrawn := "do not use it"
+list.packages.ruler[1].withdrawn := ""
+list.serial := 1 << 40
+publish.write_list(args[1], signify.read_secret(disk.bytes(args[2]), "it"), list)
+X
+out=$("$OMG_NATIVE" "$PKG_W/false_list.omg" "$PKG_W/site" "$pkg_machine" 2>&1)
+same "a list that somebody made with a stolen key" "$out" ""
+as ben
+pkg w/net search evil
+good "is believed as long as the key is" "evil 1.0.0 (public)"
+as keeper
 index sign list site --key "$XDG_CONFIG_HOME/omg/keys/public-signer-2.sec"
-good "and the new one is" "nothing is new"
+[ $rc -eq 3 ] && pass "with a new key the keeper is told" || fail "with a new key the keeper is told" "exit code $rc: $out"
+[[ "$out" == *"evil 1.0.0 was in the list, and is not what was accepted"*"wheels 1.0.0 was in the list, and is not"* ]] && pass "what nobody has accepted" || fail "what nobody has accepted" "$out"
+same "and it is gone" "$(grep -c 'evil\|Send me money\|do not use it' "$PKG_W/site/packages.signed") $(ls "$PKG_W/site/p" | tr '\n' ' ')" "0 ruler.html wheels.html "
+same "what is right is there again" "$(grep -c "^commit = " "$PKG_W/site/packages.signed") $(grep '^withdrawn' "$PKG_W/site/packages.signed")" "4 withdrawn = \"counts letters twice\""
+same "and the numbers begin again" "$(grep '^serial' "$PKG_W/site/packages.signed")" "serial = 1"
+index sign list site --key "$XDG_CONFIG_HOME/omg/keys/public-signer-2.sec"
+good "and the next time" "nothing is new"
+# Everything can be made again from the statements, also what belonged to
+# another author once.
+index sign list site3 --key "$XDG_CONFIG_HOME/omg/keys/public-signer-2.sec"
+good "a site that was lost" "+ ruler 1.0.0"
+same "has the same packages" "$(grep -c '^content' "$PKG_W/site3/packages.signed")" "4"
 as ben
 pkg w/net search ruler
 good "nobody has to do anything for that" "ruler 1.2.0 (public)"

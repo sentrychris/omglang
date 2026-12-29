@@ -1,4 +1,4 @@
-<!-- Translated from English page 7a98ea17. -->
+<!-- Translated from English page f7b4ce4e. -->
 
 # Escribir programas
 
@@ -54,9 +54,6 @@ expresiones regulares, pruebas y más. Cada uno dice al principio lo que contien
 - `omg` solo permite probar cosas, línea a línea
 - `omg --profile hello.omg` dice en qué se va el tiempo
 - `omg --test tests` ejecuta pruebas: vea [omg](../commands/omg.md)
-
-Para programas de varios archivos está [OMG Code](../programs/code.md). Dice qué está mal
-mientras escribe, y recorre un programa línea a línea.
 
 ## Un programa para el escritorio
 

@@ -1,10 +1,9 @@
-<!-- Translated from English page fea30589. -->
+<!-- Translated from English page b3a687d9. -->
 
 # Films
 
 Lit des films avec leur son et leurs sous-titres : des fichiers qui finissent par `.mp4`, `.mov`,
 `.mkv` ou `.webm`.
-Aussi des enregistrements de la télévision et de caméscopes : `.ts`, `.mts` et `.m2ts`.
 
 Ouvrez-en un en deux clics dans [Fichiers](files.md), déposez-le sur la fenêtre, ou appuyez sur
 `Ctrl+O`. Quand vous rouvrez un film, il reprend là où vous vous étiez arrêté.
@@ -42,5 +41,5 @@ noms.
 - `Home`: le début
 - `Q`: ferme la fenêtre
 
-Il connaît les images en H.264, MPEG-2, VP8, VP9 et AV1, et le son en AAC, AC-3, MP3, MP2, Opus, Vorbis et FLAC. Les
+Il connaît les images en H.264, VP8, VP9 et AV1, et le son en AAC, AC-3, MP3, Opus, Vorbis et FLAC. Les
 chansons sont pour [Musique](music.md).

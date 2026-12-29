@@ -19,8 +19,8 @@ parsers, layout, the reading of TrueType fonts and the drawing of
 their letters, the PNG, JPEG, GIF and WebP decoders, the drawing of SVG,
 and the JavaScript engine with the document it shows to scripts. No library is linked in
 and no program of others is started. `browser` is one executable of about
-35 MB, and `--target windows-x64` gives the same thing for Windows
-from Linux. The source is some 130,000 lines in 157 files, 25,000 of
+33 MB, and `--target windows-x64` gives the same thing for Windows
+from Linux. The source is some 119,000 lines in 143 files, 25,000 of
 them the JavaScript engine.
 
 - [Using it](#using-it)
@@ -69,7 +69,6 @@ echo example.com/x | ./browser - # the address from the standard input, where ot
 | `--verbose` | Say on the terminal how long each step took. |
 | `--zoom N` | Pages N times as large. |
 | `--keys "Tab Shift+Tab x"` | For testing, with `--screenshot` or `--dump`: press these keys when the page is there, by the names that scripts have for them. |
-| `--memory MB` | For testing: [limit pages](#a-page-that-wants-too-much-memory) as on a computer with so much memory. |
 | `--collect-always` | For testing: free the objects scripts no longer reach at every chance, not when enough have gathered. |
 
 | Key | What it does |
@@ -153,24 +152,6 @@ over, but not copied.
 For who hears the page with the [screen
 reader](../tools/desktop/reader/README.md), going to a heading of the list
 puts the caret there, and the arrows read on line by line.
-
-## Writing on pages
-
-Some pages can be written on themselves: mails and articles are written in such places
-(`contenteditable`). A click, Tab or the page's script puts the caret there.
-
-| Key | What it does |
-| --- | ------------ |
-| Letters, Enter, Shift+Enter | Write; a new paragraph; a new line in the same one. In a list Enter makes the next point, and in an empty one it ends the list. |
-| Backspace, Delete | Take away the letter before or after, or what is selected; with Ctrl the word. |
-| Arrows, Home, End, PageUp, PageDown | Go, with Shift select, with Ctrl by words and to the beginning and the end. |
-| Ctrl+B, Ctrl+I, Ctrl+U | Bold, slanted, underlined, and back. |
-| Ctrl+Z, Ctrl+Y | Take back, and do it again. |
-| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut and paste: the text alone, without its look. |
-
-Pictures, and parts that cannot be written on inside of one that can, are one thing: a click selects a picture, Backspace takes
-it away. [Input methods](../tools/typing/README.md) work here too. The buttons above such a place belong to the
-page; [for scripts](#writing-for-scripts) it says what they can ask for, and which editors have been tried.
 
 ## Windows
 
@@ -342,12 +323,6 @@ Neither can read the other. The shop does not learn what is typed into the bank'
 - **Scripts** of two pages talk with `postMessage()` and `MessageChannel`. The browser says from whom a message comes, and delivers
   it only to the origin that it is for. Apart from that a script can count the frames of another page, ask whether it is closed, and send
   it to another address, where the standard allows that.
-- **Scripts of the same origin** may do with each other what they like: `frame.contentDocument`, `parent.save()`, `frameElement`, an empty frame that
-  a script writes into. What a script does to an object of the other page is done there, by that page's process, and the browser carries it over after it has
-  compared the origins ([ADR 63](adr/0063-scripts-reach-into-frames.md)). Nodes can be moved from one page to the other and stay the same objects. Such pages
-  take turns, so that no script sees another one half done. A step costs about 0.1 ms: some thousands are fine, millions are not.
-  Editors that work in a frame (CKEditor 4, TinyMCE 5 and 7) start and carry out their commands. [Writing](#writing-on-pages) in a frame goes the
-  same way as on the page itself, but was tried with these editors only outside of a frame.
 - **Cookies and storage**: in the page of another site a frame gets only cookies with `SameSite=None; Secure`, and what it keeps
   is kept for this pair of sites. A site that is in many pages cannot follow somebody through them with its storage. With its cookies it can,
   as in Chromium.
@@ -371,24 +346,21 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `browser.omg` | 3,550 | The browser: the window with its bar, history, the network, files, dialogs; which page is on show. |
+| `browser.omg` | 3,450 | The browser: the window with its bar, history, the network, files, dialogs; which page is on show. |
 | `family.omg` | 450 | The pages inside of a page: who is in whom, how large, and one picture of them all. |
-| `hands.omg` | 310 | Which of them the mouse and the keys are for. |
+| `hands.omg` | 270 | Which of them the mouse and the keys are for. |
 | `wires.omg` | 80 | Where the ends of a `MessageChannel` are that goes from one page to another. |
-| `turns.omg` | 150 | Pages of one origin whose scripts reach into each other: whose turn it is. |
-| `page.omg` | 6,300 | The process of a page: loading what belongs to it, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
+| `page.omg` | 6,150 | The process of a page: loading what belongs to it, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
 | `pages.omg`, `link.omg`, `door.omg` | 490 | Starting and ending these processes; what the two say to each other, and how it goes over. |
 | `guard.omg` | 390 | What a page may say and what it gets: every question of it is answered here. |
-| `memory.omg` | 70 | [How much memory](#a-page-that-wants-too-much-memory) pages may have. |
 | `pane.omg`, `confine.omg` | 170 | The page's end of the line, its picture; giving up the rights. |
 | `own.omg` | 40 | The pages of the browser itself, and when something goes wrong. |
 | `reach.omg` | 320 | A page without a mouse: the order of Tab, and where a text stands. |
-| `chosen.omg` | 1,360 | The text of a page as one can select it: which letter is under the mouse, where the words and lines are, what is copied. |
-| `ranges.omg` | 1,050 | The same for scripts: `Selection` and `Range`. |
-| `writing.omg` | 2,700 | [Writing on a page](#writing-for-scripts): what keys, pastes and `execCommand()` do to the document, and how it is undone. |
+| `chosen.omg` | 1,030 | The text of a page as one can select it: which letter is under the mouse, where the words and lines are, what is copied. |
+| `ranges.omg` | 970 | The same for scripts: `Selection` and `Range`. |
 | `typed.omg` | 270 | What a key does in a field. |
 | `aloud.omg` | 440 | A page in words, for the [screen reader](../tools/desktop/reader/README.md): what each thing is called and what it is; the list of headings. |
-| `compose.omg` | 125 | Chinese, Japanese and Korean from the keyboard, and emoji by their names, by the [input methods](../tools/typing/README.md) of the desktop. |
+| `compose.omg` | 95 | Chinese, Japanese and Korean from the keyboard, and emoji by their names, by the [input methods](../tools/typing/README.md) of the desktop. |
 | `url.omg` | 660 | Addresses: taking them apart, resolving a relative one, changing a part, percent escapes. |
 | `hosts.omg` | 570 | The names and numbers of servers, each written in one way: letters of all alphabets, IPv4, IPv6. |
 | `letters.omg`, `letter_tables.omg` | 340 | What is known about the letters of all alphabets: normal forms, marks, which way they run; the tables, from Unicode 17 (generated by `mkletters.omg`). |
@@ -446,7 +418,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `sources.omg` | 190 | Which of several files an `<img>` shows: `srcset`, `sizes`, `<picture>`. |
 | `backdrop.omg` | 320 | What is behind the text of a box: its layers of pictures and gradients, its shadows. |
 | `../draw/gradients.omg`, `shadows.omg`, `filters.omg` | 780 | Colours that run into one another, shadows of boxes, blurring and changing the colours of what is drawn. |
-| `dom.omg` | 9,960 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `dom.omg` | 9,780 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `faces.omg` | 390 | Which interface each element has, which properties stand on it, and those that are an attribute under another name. |
 | `lists.omg` | 140 | Lists of nodes, most of which follow what happens to the page. |
 | `customs.omg` | 780 | Elements that scripts define (`customElements`): the registry, making them, what they are told and when. |
@@ -462,10 +434,8 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `walk.omg` | 370 | `TreeWalker` and `NodeIterator`. |
 | `frames.omg` | 630 | What happens once for each picture that is drawn: `requestAnimationFrame()`, `ResizeObserver`, `IntersectionObserver`. |
 | `posts.omg` | 760 | Values that a page sends, and copies of them: `structuredClone()`, `MessageChannel`, `BroadcastChannel`, `postMessage()`; the same as bytes for another page. |
-| `framed.omg` | 320 | `<iframe>` and `<frame>` in the page around them: what they load, how large they are, when they are told `load`. |
-| `others.omg` | 240 | The window of another page as a script sees it: `parent`, `top`, `frames[0]`, `contentWindow`. |
-| `near.omg` | 1,020 | Objects of another page of the same origin: what a script does to them is done there, and what other pages want is done here; which of them somebody still needs. |
-| `moved.omg` | 160 | Nodes that go from one page to another. |
+| `framed.omg` | 300 | `<iframe>` and `<frame>` in the page around them: what they load, how large they are, when they are told `load`. |
+| `others.omg` | 180 | The window of another page as a script sees it: `parent`, `top`, `frames[0]`, `contentWindow`. |
 | `happen.omg` | 600 | The kinds of events, what each of them carries, and how a script makes one. |
 | `subtle.omg` | 990 | `crypto.subtle`: the keys of scripts and what they may be used for. |
 | `around.omg` | 690 | What a window has around its document: `navigator`, `screen`, `performance`, `matchMedia()` and more. |
@@ -488,7 +458,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `fetches.omg` | 680 | `fetch()`, `Request`, `Response` and their bodies. |
 | `xhr.omg` | 500 | `XMLHttpRequest`. |
 | `loader.omg` | 360 | Modules: fetching them, and the names a page gives them. |
-| `js/` | 24,800 | The JavaScript engine, eighteen files. See [JavaScript](#javascript). |
+| `js/` | 24,600 | The JavaScript engine, eighteen files. See [JavaScript](#javascript). |
 | `util.omg`, `../lib/utf8.omg` | 440 | Helpers for strings and bytes. |
 
 A page goes through them in this order, the first two steps and the last in the browser, all others in the page's process:
@@ -522,9 +492,7 @@ more headers are put into what it returns.
   request to the same host.
 - Bodies with a `Content-Length`, in chunks, or ended by the server
   closing; gzip, deflate and Brotli unpacked. Servers are told of Brotli only
-  over HTTPS and on this computer, as in other browsers. A body may have
-  256 MB, counted after unpacking. What is saved as a file is unpacked piece
-  by piece as it is written, up to 1 GB.
+  over HTTPS and on this computer, as in other browsers.
 - Redirects followed, up to twenty in a row, with the method changed
   to GET where the status says so.
 - Cookies as RFC 6265bis has them: `Domain`, `Path`, `Secure`,
@@ -1277,14 +1245,14 @@ after `z`, it does not know.
 | ---- | ----- | ---------- |
 | `parse.omg` | 2,420 | From the text of a script to a tree. |
 | `compile.omg` | 2,890 | From the tree to code for the stack machine. |
-| `core.omg` | 6,810 | Values, objects, the loop that runs the code, the collector. |
-| `lib_base.omg` | 1,940 | `Object`, `Function`, `Symbol`, the errors, `JSON`, `Reflect`, `Proxy`. |
+| `core.omg` | 6,520 | Values, objects, the loop that runs the code, the collector. |
+| `lib_base.omg` | 1,830 | `Object`, `Function`, `Symbol`, the errors, `JSON`, `Reflect`, `Proxy`. |
 | `lib_array.omg`, `lib_string.omg` | 3,110 | `Array`; `String`, `Number`, `Math`. |
 | `pattern.omg` | 1,020 | Reading a regular expression, and what is wrong with it. |
 | `matcher.omg` | 1,110 | The program for one, and the machine that runs it. |
 | `lib_regexp.omg` | 790 | `RegExp`, and what `match`, `replace` and `split` do with one. |
 | `collate.omg` | 210 | Which of two names comes first: `localeCompare()`. |
-| `lib_coll.omg`, `dates.omg`, `lib_typed.omg` | 1,970 | `Map`, `Set` and the weak ones, `Date`; texts that are read as dates; `ArrayBuffer`, typed arrays, `DataView`, `TextEncoder`. |
+| `lib_coll.omg`, `lib_typed.omg` | 1,970 | `Map`, `Set` and the weak ones, `Date`; `ArrayBuffer`, typed arrays, `DataView`, `TextEncoder`. |
 | `lib_iter.omg` | 320 | What every iterator can do: `map`, `filter`, `take` and so on. |
 | `lib_new.omg` | 560 | What came since 2023, such as `toSorted()`, `Object.groupBy()` and sets that are compared, and what is there for old pages. |
 | `lib_promise.omg` | 870 | Promises, `async`, timers and the queue of small tasks. |
@@ -1499,7 +1467,8 @@ What the user has selected is there as `getSelection()`, with ranges
 changes, and in a field as `selectionStart` and `selectionEnd`; scripts can
 select, and hear of it (`selectstart`, `selectionchange`, `select`). Of
 what is typed and pasted they hear before (`beforeinput`, `copy`, `cut`,
-`paste`), and can do something else instead.
+`paste`), and can do something else instead. There is no
+`contenteditable`.
 
 The browser does one thing at a time. A request a script makes with
 `fetch` or `XMLHttpRequest` is carried out when the script has
@@ -1509,38 +1478,6 @@ out again before the next thing that needs the layout (drawing, a
 click, a script asking for a size), not after every change: only the
 styles of the changed elements and what is below them are worked out
 again.
-
-### Writing, for scripts
-
-A part of the page with `contenteditable` can be [written on](#writing-on-pages). `writing.omg` knows nothing of keys and windows: it gets a place, which is a node and an offset, and a
-command. It sees the document as paragraphs with characters and
-pictures, whatever elements stand around these, changes it through five procs that write down how each
-change is undone, and lets the same code serve keys, pastes and `document.execCommand()`.
-
-- **Commands**: `insertText`, `insertHTML`, `insertParagraph`, `insertLineBreak`, `insertImage`, `insertHorizontalRule`,
-  the lists, `delete`, `forwardDelete`, `bold` and its relatives, `foreColor`, `backColor`, `hiliteColor`, `fontName`, `fontSize`,
-  `subscript`, `superscript`, `createLink`, `unlink`, `removeFormat`, `formatBlock`, `indent`, `outdent`, `justify...`, `undo`, `redo`, `selectAll`, `styleWithCSS`,
-  `defaultParagraphSeparator`; `queryCommandState()`, `queryCommandValue()` and the others of this family say how it stands at the caret.
-- **Events**: `beforeinput` with `inputType`, `data` and `getTargetRanges()` before each change, and nothing happens when a script says no;
-  `input` after it. Text from an input method comes with `compositionstart`, `compositionupdate`
-  and `compositionend`, and is in the document while it is still being chosen.
-- **What a page may do meanwhile**: anything. When a script changes the document in the middle of a change, takes away what is
-  written on, or calls `execCommand()` from inside of one, the rest is left out or refused; it is never done to a node that is gone.
-- **Safety**: pasted text goes in as text. `insertHTML` is a script's own HTML and may bring along what it likes, as `innerHTML` may.
-
-The outcome is meant to be Chromium's, to the last `<br>`. On purpose it is another one here in these cases:
-
-- A list takes the place of the paragraph that it is made from, where Chromium puts it inside; a list in a list stands in the point before
-  it; what leaves a list becomes a `<div>`. `formatBlock` makes one block of each line, also in a list.
-- `outdent` keeps the `<p>`. A block that is bold by itself stays so when its text gets another look.
-- Backspace behind a table selects it first. Up and Down go to the cell above and below, and from behind a table into it.
-- Links are never put into links. An empty `<div>` around others is not taken away.
-- Spaces and new lines that nobody can see go away where one writes; new lines in kept text (`pre`) become `<br>`.
-
-**Editors.** CKEditor 4.22, TinyMCE 5.10 and TinyMCE 7.6 were loaded in both browsers, directly on the page, and
-the same 26 keys pressed: text, Enter, bold, slanted, selecting, erasing and taking back. What the editors gave out
-after every key was the same for CKEditor; TinyMCE once has two `<em>` side by side here where it has one there. CKEditor 4
-asks for the name of the browser and refuses to start under ours; for this test the page gave it Chromium's.
 
 ### Drawing on a `<canvas>`
 
@@ -1598,7 +1535,9 @@ window works all the time. All that promises have to do after a script
 counts as a part of it, and so does what the engine does by itself for
 long, such as making a key from a password.
 
-Memory has limits as well, see [below](#a-page-that-wants-too-much-memory). A
+Memory has limits as well. The scripts of a page may take half of what the
+computer has, and never more than 4 GB; one that wants more is stopped the
+same way. This is known on Linux and OMG OS only, from `/proc/self/statm`. A
 string has at most 268,435,456 characters and an array 50,000,000 items on
 every system. A script that wants more gets a `RangeError`.
 
@@ -1607,41 +1546,6 @@ between them (`forEach`, `sort`, a getter, `toJSON`), 1,500 are the most, or
 750 where the method itself has to clean up after an error. Then comes a
 `RangeError` that scripts can catch. An element of the page is at most 512
 deep, as in Chromium: what would be deeper stands beside it.
-
-### A page that wants too much memory
-
-A page is written by somebody else, and must not be able to stop the programs of the user. So
-there are three limits, one behind the other ([memory.omg](../tools/browser/memory.omg)):
-
-| What | Has at most | What happens then |
-| ---- | ----------- | ----------------- |
-| The scripts of a page | half of the computer's memory, and no more than 4 GB | They are stopped, as one that does not end is. The page stays |
-| All pages of a window together, those in frames too | three quarters of it, and no more than 6 GB | The one that has the most is ended, and its place says why. F5 loads it again |
-| The process of one page | half as much again, counted in addresses, not in what is used | The kernel gives it no more, and it ends |
-
-The first is asked by the page itself, now and then while a script runs. The second is seen by the
-browser, which looks at its pages once a second, and ten times when they grow fast. The third is set before
-the page has read its first byte, and it cannot take it back, whatever becomes of it.
-
-A page also goes first when the computer has no memory left: the kernel then ends the program with the
-most, and a page counts as if it had three tenths of all memory on top (`oom_score_adj` 300). An editor with
-a text that is not saved is worth more than a page that can be loaded again.
-
-The largest page that we know, the [HTML standard](https://html.spec.whatwg.org/) in one piece with
-16 MB of text, takes 2.4 GB, and 2.8 GB with its scripts. With the limits of a computer that has 4 GB it is shown,
-with those of 3 GB it is not. A long page of Wikipedia takes 220 MB.
-
-The limits hold on Linux and OMG OS. On macOS and Windows nobody can say how much a page has, and
-only the scripts have limits, those of the engine.
-
-**The browser's own process** has the user's things in it, so it must not grow for a page either:
-
-- An answer has at most 256 MB, also after it was unpacked: a few kilobytes can stand for a thousand
-  times as many. A file that is saved goes to the disk piece by piece, and may unpack to 1 GB.
-- A page that does not take its answers gets no more from the network until it has. One that goes on asking until 500 MB
-  wait for it is ended, and so is one whose requests are waiting with more than that to send.
-- A window remembers its last 50 places, as Chromium does, and an address of at most 2 MB. All `sessionStorage` of
-  a window together has 200 MB.
 
 ### What has been run
 
@@ -1934,8 +1838,8 @@ Chromium's answer beside them.
 - **In JavaScript**: no `BigInt`, no `Intl`, no resizable or shared
   `ArrayBuffer`. An array has no holes, a string counts characters and not UTF-16
   units (so `.` in a regular expression without the flag `u` is a whole emoji),
-  and dates are in UTC. One item of an array cannot be made read-only, only the whole
-  array. `eval` runs its text at the top level and does not see
+  and dates are in UTC. A proxy of a function traps calls and
+  `new` only. `eval` runs its text at the top level and does not see
   the variables of the function that calls it. An error is known by its line, not by its column.
   Setting `arguments[0]` does not change the parameter. Many programs that
   the standard calls wrong are run all the same.
@@ -1945,22 +1849,15 @@ Chromium's answer beside them.
   scripts define, not one for a part of the page; `formStateRestoreCallback` is never called, and the
   properties that name other elements for a screen reader
   (`ariaLabelledByElements` and its like) are missing. There are
-  no documents of XML: `DOMParser` reads them as HTML, and `XMLSerializer` is missing. There is no
+  no documents of XML: `DOMParser` reads them as HTML. There is no
   `rejectionhandled` event. Requests are carried out one at a
   time while the page waits. There are no `storage` events: a page finds
   what another window has put into `localStorage`, but is not told. Windows cannot
   reach each other (`opener`).
-- **In frames**: a few built-in functions take no object of another page, even of the same origin, such as `setAttributeNode()` and those of
-  `crypto.subtle`. `console.log()` shows such an object by its kind only.
-  A `<canvas>` that moves to another page takes its picture along, but not its context; a custom element becomes an ordinary one there.
-  What a script puts on the window of a frame before its page has come is lost when it comes. The objects of a frame that
-  was taken out are empty; elsewhere they live on. "Back" does not undo what was
+- **In frames**: a script cannot reach into the document of a frame, not even of its own site or an empty one
+  (`contentDocument` is `null`, `frameElement` too); sites that write into an empty frame go without. "Back" does not undo what was
   followed inside of a frame. Ctrl+F, the list of headings and the caret of F7 are for the page around only.
   A frame that is turned shows upright, one that is enlarged is less sharp, and `filter` does not change it.
-- **On pages that can be written on**: `document.designMode` stays "off". Text is copied and pasted without its look. `contenteditable="plaintext-only"` takes Ctrl+B all the same, and
-  makes paragraphs where Chromium makes lines. Text that an input method has not finished is not underlined. A new look for
-  a thousand separate pieces of text at once takes two seconds, and longer when they stand in many elements inside of one another.
-  Spelling is not looked at.
 - **AVIF pictures.** Animated GIFs and WebPs stand still. `sizes="auto"` counts
   as not said, and the posters of videos are not shown. No video or
   sound.

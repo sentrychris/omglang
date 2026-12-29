@@ -44,6 +44,7 @@ import "project.omg" as project
 import "publish.omg" as publish
 import "submit.omg" as submit
 import "repos.omg" as repos
+import "git.omg" as git
 import "author.omg" as author
 import "alike.omg" as alike
 import "reach.omg" as reach
@@ -125,31 +126,71 @@ proc statements(files_) {
 # --- one release ----------------------------------------------------------------------------------------
 
 # Whose key may sign the package `name`: that of the last version in the
-# list, unless the keepers have said something else. "" when it is new.
-proc owner_of(name, list, rules) {
+# list, or of those that were `accepted` and could not be fetched, unless the
+# keepers have said something else. "" when it is new.
+proc owner_of(name, list, rules, accepted) {
     if has_key(rules.authors, name) { return rules.authors[name] }
-    if not has_key(list.packages, name) { return "" }
-    alloc all := list.packages[name]
-    return all[length(all) - 1].author
+    alloc all := has_key(list.packages, name) ? list.packages[name] : [s for s in accepted if s.name == name]
+    return length(all) == 0 ? "" : all[length(all) - 1].author
+}
+
+# Did the package belong to whoever signed s before it got the author that it
+# has now?
+proc _was_theirs(s, owner, accepted) {
+    alloc mine := [x for x in accepted if x.name == s.name and x.version == s.version and x.signature == s.signature]
+    alloc later := [x for x in accepted if x.name == s.name and x.author == owner and version.compare(x.version, s.version) > 0]
+    return length(mine) > 0 and length(later) > 0
+}
+
+# What was asked for already, by address and commit: {packed, fault}.
+alloc _asked := {}
+
+# One repository may take so many ms, and so may all that `sign` or `check`
+# get, which is less than GitHub gives them: whoever is slow does not hold up
+# the others.
+alloc st := {one: 120_000, all: 1_200_000, check: 480_000, until: 0}
+
+# The archive for an entry from a repository, which is asked once only.
+proc _got(x) {
+    alloc key := f"{x.git} {x.commit} {x.name} {version.text(x.version)}"
+    if not has_key(_asked, key) {
+        alloc now := clock_ms()
+        git.st.until := st.until != 0 and st.until < now + st.one ? st.until : now + st.one
+        _asked[key] := {packed: none, fault: ""}
+        try {
+            repos.load(x, false)
+            _asked[key].packed := repos.archive_of(x, false)
+        } except e { _asked[key].fault := _whole(e) }
+        git.st.until := 0
+    }
+    if _asked[key].fault != "" { panic(_asked[key].fault) }
+    repos.load(x, true)
+    return _asked[key].packed
+}
+
+# An error with all its lines, without its kind.
+proc _whole(e) {
+    alloc at := str_find(e, ": ")
+    return at >= 0 ? e[at + 2:] : e
 }
 
 # Get what the statement s speaks of, and look at everything that can be
 # seen without compiling it. Gives {entry, opened, packed}, and panics when
-# it cannot be in the list.
-proc fetched(s, list, rules, omg) {
+# it cannot be in the list. `accepted` are the releases that are in the
+# repository already.
+proc fetched(s, list, rules, omg, accepted) {
     alloc full := f"{s.name} {version.text(s.version)}"
-    alloc owner := owner_of(s.name, list, rules)
-    if owner != "" and owner != s.author { panic(f"{full} is signed with the key {s.author}, and {s.name} belongs to the owner of {owner}") }
-    if owner == "" {
+    alloc owner := owner_of(s.name, list, rules, accepted)
+    if owner != "" and owner != s.author and not _was_theirs(s, owner, accepted) { panic(f"{full} is signed with the key {s.author}, and {s.name} belongs to the owner of {owner}") }
+    if not has_key(list.packages, s.name) {
         if s.name in alike.STANDARD { panic(f"{s.name} is the name of a module that comes with OMG, or may come one day") }
         alloc may := has_key(rules.near, s.name) ? rules.near[s.name] : []
-        alloc like := [n for n in alike.too_near(s.name, dict_keys(list.packages)) if n not in may]
+        alloc like := [n for n in alike.too_near(s.name, dict_keys(list.packages)) if n not in may and not (has_key(rules.near, n) and s.name in rules.near[n])]
         if length(like) > 0 { panic(f"{s.name} can be taken for {str.join(like, " or ")}. If that is all right, a keeper of the list writes it into [near] in {RULES}") }
     }
     # What the commit really has, and not what the statement says that it has.
     alloc x := repos.entry(s.repository, s.name, s.version, s.commit)
-    repos.load(x, false)
-    alloc packed := repos.archive_of(x, false)
+    alloc packed := _got(x)
     alloc o := archive.open(packed, full)
     if o.content != s.content { panic(f"{full} has other files than its author has signed") }
     alloc e := submit.look_into(o, packed, x, s.author, omg)
@@ -166,7 +207,7 @@ proc _all_of(releases, one) {
     loop true {
         alloc failed := []
         for s in todo {
-            try { one(s) } except e { append(failed, [s, disk.why(e)]) }
+            try { one(s) } except e { append(failed, [s, _whole(e)]) }
         }
         if length(failed) == 0 or length(failed) == length(todo) { return failed }
         todo := [f[0] for f in failed]
@@ -203,10 +244,13 @@ proc check(dir, before, site, omg, there) {
     out.faults := out.faults + sent.faults
     # What was accepted, and is not in the site yet, counts, too.
     alloc accepted := statements(old)
-    _all_of([s for s in accepted.releases if _entry(list, s) == none], proc(s) { return _add(list, fetched(s, list, rules, omg).entry) })
+    st.until := clock_ms() + st.check
+    alloc missing := _all_of([s for s in accepted.releases if _entry(list, s) == none], proc(s) { return _add(list, fetched(s, list, rules, omg, accepted.releases).entry) })
+    for f in missing { append(out.asks, f"{f[0].name} {version.text(f[0].version)} was accepted already and is not in the list, because of this: {_plain(f[1])}") }
     alloc failed := _all_of(sent.releases, proc(s) {
         alloc last := has_key(list.packages, s.name) ? list.packages[s.name][length(list.packages[s.name]) - 1] : none
-        alloc got := fetched(s, list, rules, omg)
+        submit.rises(s, [x for x in accepted.releases if x.name == s.name])
+        alloc got := fetched(s, list, rules, omg, accepted.releases)
         publish.try_it(list, got.entry, got.packed, proc(y) { return _archive(site, y) }, omg, there)
         _add(list, got.entry)
         out.report := [*out.report, *_about(got, last)]
@@ -222,7 +266,7 @@ proc check(dir, before, site, omg, there) {
         alloc e := _entry(list, s)
         if e == none {
             append(out.faults, f"there is no {s.name} {version.text(s.version)} that could be withdrawn")
-        } elif s.author != e.author and s.author != owner_of(s.name, list, rules) {
+        } elif s.author != e.author and s.author != owner_of(s.name, list, rules, accepted.releases) {
             append(out.faults, f"{s.name} {version.text(s.version)} belongs to the owner of {e.author}, who has not signed that it is withdrawn")
         } else { out.report := [*out.report, f"### {s.name} {version.text(s.version)} is withdrawn", "", _plain(s.withdrawn), ""] }
     }
@@ -250,7 +294,7 @@ proc _archive(site, y) {
     if b != none { return b }
     alloc x := repos.entry(y.repository, y.name, y.version, y.commit)
     x.content := y.content
-    return repos.archive_of(x, false)
+    return _got(x)
 }
 
 proc _about(got, last) {
@@ -267,15 +311,64 @@ proc _about(got, last) {
     return out
 }
 
+# A fault as a point of a list. What a compiler says has lines of strangers in it.
+proc _in_lines(f) {
+    alloc lines := [l for l in str.split_lines(f) if str.trim(l) != ""]
+    return "- " + str.join([_plain(l) for l in lines[:40]], "\n  <br>")
+}
+
 proc _report(out) {
     alloc lines := []
-    if length(out.faults) > 0 { lines := [*lines, "## This cannot be taken as it is", "", *[f"- {str.replace_all(names.printable(f), "\n", "\n  ")}" for f in out.faults], ""] }
+    if length(out.faults) > 0 { lines := [*lines, "## This cannot be taken as it is", "", *[_in_lines(f) for f in out.faults], ""] }
     if length(out.asks) > 0 { lines := [*lines, "## A keeper of the list has to look at", "", *[f"- {a}" for a in out.asks], ""] }
     if length(out.faults) + length(out.asks) == 0 { lines := [*lines, "## Nothing is wrong", ""] }
     return str.join([*lines, *out.report], "\n") + "\n"
 }
 
 # --- the site --------------------------------------------------------------------------------------------
+
+proc _is_withdrawn(list, full) {
+    alloc w := str.split(full, " ")
+    alloc x := _entry(list, {name: w[0], version: version.parse(w[1])})
+    return x != none and x.withdrawn != ""
+}
+
+# Take out of the list what nobody has accepted: whoever once had the key can
+# have put it there. `anew`: the key is a new one, so what the list says of the
+# others is worked out again from their archives, too. Gives what was wrong.
+proc _only_accepted(site, list, releases, anew, omg) {
+    alloc by := {}
+    for s in releases { by[f"{s.name} {version.text(s.version)}"] := s }
+    alloc out := []
+    for n in dict_keys(list.packages) {
+        alloc good := []
+        for x in list.packages[n] {
+            alloc full := f"{n} {version.text(x.version)}"
+            alloc s := has_key(by, full) ? by[full] : none
+            if s == none or [s.signature, s.content, s.commit, s.repository, s.author] != [x.signature, x.content, x.commit, x.repository, x.author] {
+                append(out, f"{full} was in the list, and is not what was accepted. It is taken out")
+                continue
+            }
+            if not anew {
+                append(good, x)
+                continue
+            }
+            try {
+                alloc packed := disk.bytes(f"{site}/{source.DIR}/{archive.file_name(n, x.version)}") ?? to_bytes([])
+                alloc o := archive.open(packed, full)
+                if o.content != s.content { panic("its archive holds something else") }
+                alloc from := repos.entry(s.repository, s.name, s.version, s.commit)
+                alloc e := submit.look_into(o, packed, from, s.author, omg)
+                e.signature := s.signature
+                e.published := x.published
+                e.icon := publish.picture(site, o)
+                append(good, e)
+            } except e { append(out, f"{full} is fetched again: {disk.why(e)}") }
+        }
+        if length(good) > 0 { list.packages[n] := good } else { dict_delete(list.packages, n) }
+    }
+    return out
+}
 
 # Bring the site up to date with the repository. `pair` are the keys that
 # sign the list. Gives {new, withdrawn, failed}, lists of lines.
@@ -296,8 +389,27 @@ proc sign(dir, site, pair, omg) {
     alloc out := {new: [], withdrawn: [], failed: []}
     alloc all := statements(_files(dir))
     out.failed := all.faults
+    st.until := clock_ms() + st.all        # what is left then comes the next time
+    # A list that says the same as before is signed again only with a new key.
+    alloc other_key := not disk.is_file(f"{site}/{source.LIST}") or signify.number_of(disk.bytes(f"{site}/{source.LIST}")) != pair.number
+    # Whoever had the old key may have used up the numbers, and those who use
+    # the list let them begin again with a newer signer.signed.
+    if other_key and by != none and pair.key == allowed.key and list.serial > 0 {
+        alloc serial := source.read_signer(root, by, f"{trusted}/{source.SIGNER}").serial
+        if serial > (list.by == none ? 0 : list.by.serial) { list.serial := 0 }
+    }
+    # What is withdrawn is worked out anew each time, too.
+    alloc was := {}
+    for n in dict_keys(list.packages) {
+        for x in list.packages[n] {
+            was[f"{n} {version.text(x.version)}"] := x.withdrawn
+            x.withdrawn := ""
+        }
+    }
+    alloc gone := _only_accepted(site, list, all.releases, other_key, omg)
+    out.failed := out.failed + gone
     alloc failed := _all_of([s for s in all.releases if _entry(list, s) == none], proc(s) {
-        alloc got := fetched(s, list, rules, omg)
+        alloc got := fetched(s, list, rules, omg, all.releases)
         got.entry.published := source.time_text()
         publish.put_in(site, list, got.entry, got.packed)
         append(out.new, f"{s.name} {version.text(s.version)}")
@@ -305,14 +417,15 @@ proc sign(dir, site, pair, omg) {
     })
     out.failed := out.failed + [f"{f[0].name} {version.text(f[0].version)}: {f[1]}" for f in failed]
     proc withdraw(x, why) {
-        if x == none or x.withdrawn == why { return false }
+        if x == none { return false }
         x.withdrawn := why
-        append(out.withdrawn, f"{x.name} {version.text(x.version)}")
+        alloc full := f"{x.name} {version.text(x.version)}"
+        if not has_key(was, full) or was[full] != why { append(out.withdrawn, full) }
         return true
     }
     for s in all.withdrawals {
         alloc x := _entry(list, s)
-        if x != none and s.author != x.author and s.author != owner_of(s.name, list, rules) {
+        if x != none and s.author != x.author and s.author != owner_of(s.name, list, rules, all.releases) {
             append(out.failed, f"{s.name} {version.text(s.version)} was not withdrawn by its author")
         } elif not has_key(rules.withdrawn, f"{s.name} {version.text(s.version)}") { withdraw(x, source.printable(s.withdrawn)) }
     }
@@ -320,9 +433,8 @@ proc sign(dir, site, pair, omg) {
         alloc w := str.split(n, " ")
         withdraw(_entry(list, {name: w[0], version: version.parse(w[1])}), source.printable(rules.withdrawn[n]))
     }
-    # A list that says the same as before is signed again only with a new key.
-    alloc other_key := not disk.is_file(f"{site}/{source.LIST}") or signify.number_of(disk.bytes(f"{site}/{source.LIST}")) != pair.number
-    if length(out.new) + length(out.withdrawn) > 0 or other_key or list.submit != rules.submit {
+    alloc again := [k for k in dict_keys(was) if was[k] != "" and not _is_withdrawn(list, k)]
+    if length(out.new) + length(out.withdrawn) + length(gone) + length(again) > 0 or other_key or list.submit != rules.submit {
         list.submit := rules.submit
         disk.directory(site)
         for f in [source.KEY, source.SIGNER] {

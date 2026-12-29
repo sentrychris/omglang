@@ -88,33 +88,6 @@ br_lies --keys f5 "$(br_says two.test "[[\"tell\", \"go\", \"$(br_says one.test 
 assert_eq "a page that ends itself is loaded again for whoever asked for it, not for the user" "GET two.test/say/x
 GET one.test/say/x Referer=http://two.test/
 GET one.test/say/x Referer=http://two.test/" "$(curl -s -m 5 "$BR_AT/heard" 2>&1 | tr -d '\r')"
-if [ -z "$OMG_WINDOWS" ]; then     # (a page as it should be beside one of these: liar.omg needs pipes for that)
-    assert_eq "a page reaches into pages of its own site only, and gets from them what a script could" "$(cat $BR_LIES/near.expected)" "$(br_lies http://one.test/page/lies/near.html)"
-    assert_eq "a script that waits for another page goes on when that one ends" "wanted here: [get, 0, one]
-one an answer
-wanted here: [get, 0, two]
-two object
-[reached, 3, 1, 0, <16 bytes>]
-browser: the page has ended (it says nonsense)
-three undefined null 0
-SecurityError: Failed to read a named property 'four' from 'Window': Blocked a frame with origin \"http://one.test\" from accessing a cross-origin frame.
-TypeError: o.f is not a function
-and goes on" "$(br_lies "http://one.test/page/lies/near-left.html#ends" | sed '/^<!DOCTYPE/,$d')"
-    assert_eq "... and is stopped as one that does not end when that one does not answer" "wanted here: [get, 0, one]
-one an answer
-[reached, 2, 1, 0, <14 bytes>]
-the frame does not answer
-Stopped the scripts of this page: one did not end" "$(br_lies --script-limit 1000 "http://one.test/page/lies/near-left.html#silent" | sed '/^<!DOCTYPE/,$d')"
-    assert_eq "... and goes on when that one was stopped while it waited for something here" "slow begins
-slow ends
-one early
-two as usual" "$(br_lies --script-limit 3000 "http://one.test/page/lies/near-left.html#early" | grep '^slow\|^one\|^two\|^browser\|^Stopped')"
-    assert_eq "... and its scripts are stopped, not the page, when it says nothing about the objects that both hold" "has 100 object
-the frame does not answer
-Stopped the scripts of this page: one did not end" "$(br_lies --collect-always --script-limit 1000 "http://one.test/page/lies/near-left.html#holds" | grep '^has\|^the frame\|^browser\|^Stopped\|^still')"
-    assert_eq "whatever the other page answers, a script gets something or an error" "answers at random
-all of it was tried true true" "$(br_lies http://one.test/page/lies/near-victim.html | grep '^answers\|^all of\|^mistake\|^browser')"
-fi
 assert_eq "what looks right but is anything at all does no harm" "said all of it said all of it said all of it" \
     "$(echo $(for br_c in 1 2 3; do br_lies "http://one.test/say/x?h=$(br_quoted "Content-Type: text/html")&b=$(br_quoted "[[\"any\", $br_c, 1500]]")" | grep -m 1 "^said all"; done))"
 

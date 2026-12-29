@@ -14,7 +14,7 @@ them: hold `Ctrl` or `Shift` while you click.
   bin" cannot be taken back, and both ask first.
 - **Cameras and phones** are at the left while they are plugged in. A click shows their
   files. Unlock a phone first, and choose there that the cable is for transferring files.
-- **Disks of Windows, Linux and Macs** can only be read at first. "Allow changes..." in the menu of the place, where
+- **Disks of Windows and Linux** can only be read at first. "Allow changes..." in the menu of the place, where
   "Eject" is as well, lets programs change and remove what is there. This is new, so have a copy of
   what is important. The menu has it for the kinds NTFS and ext4. For a disk that Windows has encrypted it asks for the key once more.
 - **Archives** are unpacked with two clicks. "Compress" makes one.

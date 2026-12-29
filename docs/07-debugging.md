@@ -35,10 +35,9 @@ omg --check foo.omg
 ```
 
 `--check` lexes, parses, and analyzes the entry file and every imported
-module without executing anything. It catches typos in variable or
-function names (`UndefinedIdentError` candidates that would otherwise
-surface only if a branch is reached at run time) as well as missing
-exports or wrong argument counts on static top-level module calls.
+module without executing anything. It finds what a compile finds (syntax
+errors and names that nothing declares) and wrong argument counts of
+procs in modules.
 
 Then it looks at the kinds of values, and reports a line that cannot be
 right:
@@ -54,6 +53,7 @@ it through calls, fields, lists and dicts to the lines that use it, in all
 files together. Types need not be written for that. In this program, two
 lines are reported:
 
+<!-- omg: wrong -->
 ```omg
 class Basket {
     proc init() { self.items := [] }
@@ -269,14 +269,18 @@ Every uncaught runtime error prints a Python-style traceback to stderr:
 
 ```
 Traceback (most recent call last):
-  File "/abs/path/main.omg", line 17, in <top-level>
+  File "/abs/path/main.omg", line 17, column 6, in <top-level>
     emit outer()
-  File "/abs/path/main.omg", line 13, in outer
+         ^^^^^
+  File "/abs/path/main.omg", line 13, column 25, in outer
     return "result: " + middle([])
-  File "/abs/path/main.omg", line 8, in middle
-    alloc got := inner(xs)
-  File "/abs/path/main.omg", line 4, in inner
+                        ^^^^^^
+  File "/abs/path/main.omg", line 8, column 18, in middle
+    alloc got := inner(xs, 5)
+                 ^^^^^
+  File "/abs/path/main.omg", line 4, column 14, in inner
     return xs[at] * 2
+             ^
 IndexError: index 5 out of range for length 0
 ```
 
@@ -312,7 +316,7 @@ A few quirks:
 - **Errors that go on** show where they began, also when they came through
   `finally`, past an `except` for other kinds or were raised again with
   `raise()`. `raise(err)` makes a new error, whose trace begins there.
-- **REPL chunks** show `File "<repl>", line N` — `<repl>` is a
+- **REPL chunks** show `File "<repl>", line N, column M` — `<repl>` is a
   placeholder because the chunk wasn't read from disk.
 - **Empty source map** (hand-built bytecode) falls back to a bare
   `Kind: message` line with no `File ...` prefix.
@@ -331,27 +335,33 @@ TypeError: a List has no field or method 'push' (it is written append(xs, value)
 ```
 
 It is a guess: a name that differs only in capitals and `_`, or by one letter or
-two that have changed places. For names that nothing defines it stands behind the
-name in every kind of program, and `omg --check` says it as well. For
-fields, methods and keys only an error that nobody catches has it, from machine
+two that have changed places. For names that nothing declares it is said before the
+program begins. For fields, methods and keys only an error that nobody catches has it, from machine
 code and the interpreter; C and JavaScript give the error without it.
 
 ### `UndefinedIdentError: foo`
 
-The name `foo` was referenced but never bound.
+There are two of these.
 
-Common causes:
-- Typo in name
+Before the program begins, like a syntax error, with the line and a mark under the name:
+nothing declares `foo` anywhere it could be seen from.
+
+```
+UndefinedIdentError: totel (did you mean 'total'?) on line 12 in /tmp/shop.omg
+  12:10 |     emit totel
+        |          ^^^^^
+```
+
+- A typo in the name
 - `foo := value` (assignment) instead of `alloc foo := value` (declaration)
-- Missing `import` for a module function
+- A missing `import`, or `module.foo` where the module has no `foo`
 
-The traceback's last `File` line tells you exactly which expression
-referenced `foo` — start there.
+All such names of the program and its modules are shown at once, also those in lines that
+would never run. To ask whether a module has a name, because the program is to run with
+an older version of it too, write `str.newer ?? older`.
 
-Every way of running raises this, built executables included. A name that is only declared on a
-path that did not run, such as an `alloc` inside an `if`, is undefined
-too. Run `omg --check foo.omg` to catch typos and undefined names
-statically across every branch before executing the program.
+While the program runs, with a traceback: `foo` is declared, but has no value yet. It is
+read above its `alloc`, or the `alloc` is in an `if` that was not taken.
 
 ### `SyntaxError: 'foo' is used in a nested proc before the enclosing proc declares it`
 

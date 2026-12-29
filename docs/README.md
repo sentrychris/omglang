@@ -1,21 +1,20 @@
 # OMG docs
 
 OMG is a small dynamically-typed language whose whole toolchain is
-written in OMG. These pages are the manual: running programs, turning
-`.omg` source into standalone executables, and how the compiler, the
-VM, the back ends and the runtimes are put together.
+written in OMG. These pages are the manual.
 
-## Start here
+**New here? [Learn OMG](guide/README.md)** is a guide from the first line to programs that are
+worth keeping. The rest of this page is for when you know what you are looking for.
+
+## To write programs
 
 | If you want to...                                  | Read                          |
 | -------------------------------------------------- | ----------------------------- |
-| ...write and run your first program in 5 minutes   | [01-quickstart.md](01-quickstart.md) |
-| ...know what each part is for, on one page         | [toolchain.md](toolchain.md) |
-| ...understand how the pieces fit together          | [02-architecture.md](02-architecture.md) |
-| ...learn the language itself                       | [03-language-tour.md](03-language-tour.md) |
-| ...see what happens between `.omg` and `./foo`     | [04-pipeline.md](04-pipeline.md) |
-| ...add a new builtin, opcode, or syntax form       | [05-extending.md](05-extending.md) |
-| ...understand what a built program carries with it | [06-runtime.md](06-runtime.md) |
+| ...learn OMG, step by step                         | [guide/](guide/README.md)     |
+| ...see all of the language on one page             | [03-language-tour.md](03-language-tour.md) |
+| ...know what a module of the library can do        | [std/](std/README.md), or [all of it on one page](std/all.md) |
+| ...know what is there without an import            | [built-in-functions.md](built-in-functions.md) |
+| ...install OMG on any system, and see its commands | [01-quickstart.md](01-quickstart.md) |
 | ...debug something that's gone wrong               | [07-debugging.md](07-debugging.md) |
 | ...use it on Windows                               | [08-windows.md](08-windows.md) |
 | ...serve web pages from an OMG program             | [09-http-server.md](09-http-server.md) |
@@ -25,6 +24,17 @@ VM, the back ends and the runtimes are put together.
 | ...write code with nothing under it, or a kernel   | [12-raw-mode.md](12-raw-mode.md) |
 | ...use other people's modules, install programs, or give yours to others | [13-packages.md](13-packages.md) |
 | ...keep a public list of packages                  | [14-keeping-a-list.md](14-keeping-a-list.md) |
+
+## To work on OMG itself
+
+| If you want to...                                  | Read                          |
+| -------------------------------------------------- | ----------------------------- |
+| ...know what each part is for, on one page         | [toolchain.md](toolchain.md) |
+| ...understand how the pieces fit together          | [02-architecture.md](02-architecture.md) |
+| ...see what happens between `.omg` and `./foo`     | [04-pipeline.md](04-pipeline.md) |
+| ...add a new builtin, opcode, or syntax form       | [05-extending.md](05-extending.md) |
+| ...understand what a built program carries with it | [06-runtime.md](06-runtime.md) |
+| ...make a manual like this from comments           | [tools/doc](../tools/doc/README.md) |
 | ...work here as a coding agent                     | [../AGENTS.md](../AGENTS.md) and [agents/](agents/) |
 
 ## TL;DR
@@ -33,7 +43,7 @@ VM, the back ends and the runtimes are put together.
 # Linux and Windows (x86-64): nothing to install, nothing to build
 bin/omg --check foo.omg      # static-check names and module calls (no run)
 bin/omg foo.omg              # compile and run
-bin/omg --build foo.omg foo  # a small native executable (from about 23 KB)
+bin/omg --build foo.omg foo  # a small native executable (from about 40 KB)
 ./foo
 bin/omg --build foo.omg foo --target windows-x64   # or one for the other system
 bin/omg --emit-c  foo.omg foo.c    # stop at generated C

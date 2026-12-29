@@ -88,6 +88,9 @@ bad_program "nested proc reads a later local" \
 bad_program "nested proc calls a later sibling" \
     'proc outer() {\n  proc a() {\n    return b()\n  }\n  proc b() {\n    return 1\n  }\n  return a()\n}\n' \
     "'b' is used in a nested proc before the enclosing proc declares it on line 4"
+bad_program "a later local with the name of a builtin" \
+    'proc outer() {\n  proc get() { return hex }\n  alloc hex := 3\n  return get()\n}\n' \
+    "'hex' is used in a nested proc before the enclosing proc declares it on line 3"
 bad_program "nested proc called with the wrong argument count" \
     'proc outer() {\n  proc f(a) {\n    return f(1, 2)\n  }\n  return f(1)\n}\n' \
     "function 'f' expects 1 argument, got 2"
@@ -195,6 +198,24 @@ bad_program "a type from elsewhere"      'proc f(x: string) { return x }\n'     
 bad_program "another one, for bytes"     'proc f(x: bytes) { return x }\n'      "It is called 'Bytes'"
 bad_program "a field with a type"        'class A { alloc n: Int := 1 }\n'      "The fields of a class cannot have types"
 bad_program "a list type left open"      'alloc x: [Int := []\n'                "Expected"
+bad_program "a type with the name of a kind" 'type Int := String\n'               "'Int' is a kind of value already"
+bad_program "a type and a class"         'class A {}\ntype A := Int\n'           "'A' is already declared at the top level on line 3"
+bad_program "two types of one name"      'type A := Int\ntype A := String\n'     "'A' is already declared at the top level on line 3"
+bad_program "a type in a proc"           'proc f() {\n  type A := Int\n}\n'      "A type is declared at the top level of a file on line 3"
+bad_program "a type for a value"         'type A := Int\nemit A\n'               "'A' is a type, not a value on line 3"
+bad_program "a type that is called"      'type A := Int\nemit A("5")\n'          "'A' is a type, not a value on line 3"
+bad_program "a type that is stored into" 'type A := Int\nA := 5\n'               "'A' is a type, not a value on line 3"
+bad_program "a type made of itself"      'type A := B | Int\ntype B := A?\n'     "the type 'A' is made of itself"
+bad_program "a type of the wrong name in another" 'type A := [int]\n'            "There is no type 'int'. It is called 'Int'"
+bad_program "a type on the next line"    'type A :=\n  Int\n'                    "Expected a type on line 2"
+bad_program "two results of a proc type" 'alloc f: proc(): Int | String := 5\n'  "Brackets have to say what '|' belongs to"
+bad_program "a proc type without a result" 'alloc f: proc(Int): := 5\n'          "Expected a type"
+bad_program "a proc type left open"      'alloc f: proc(Int := 5\n'              "Expected ')'"
+bad_program "a type for _"               'alloc [_: Int, a] := [1, 2]\n'         "'_' keeps nothing here, so it has no type"
+bad_program "types where nothing is declared" 'alloc a := 1\n[a: Int] := [2]\n' "'a' has its type where it is declared"
+bad_program "two types in one pattern"   'alloc [a: Int, a: Int] := [1, 2]\n'    "'a' has a type already"
+bad_program "two loops, two types"       'proc f() {\n  for x: Int in [] {}\n  for x: String in [] {}\n}\n' "'x' cannot be String, it is Int on line 3"
+bad_program "a class behind a variable"  'class D {}\ntype P := D | Int\nproc f(D, x: P) { return x }\n' "'D' is a variable here"
 bad_program "is missing rhs"             'emit 1 is\n'                          "Unexpected token"
 bad_program "is not missing rhs"         'emit 1 is not\n'                      "Unexpected token"
 # Expressions over several lines: what is missing is missing in its line.
@@ -337,6 +358,20 @@ shown "a type in a list has a wrong name" 'proc f(a: {[string]}) { return a }\n'
 "SyntaxError: There is no type 'string'. It is called 'String' on line 1 in FILE
   1:13 | proc f(a: {[string]}) { return a }
        |             ^^^^^^"
+shown "what a proc gives, with an arrow" 'proc f(g: proc(Int) -> Int) { return g(1) }\nproc h() -> Int { return 1 }\n' \
+"SyntaxError: Expected ')' but got '-' on line 1 in FILE
+  1:21 | proc f(g: proc(Int) -> Int) { return g(1) }
+       |                     ^
+  hint: what a proc gives stands behind a colon: 'proc(x: Int): Int'
+SyntaxError: Expected '{' but got '-' on line 2 in FILE
+  2:10 | proc h() -> Int { return 1 }
+       |          ^
+  hint: what a proc gives stands behind a colon: 'proc(x: Int): Int'"
+shown "a type from another language" 'typedef Id = Int\n' \
+"SyntaxError: Unexpected character '=' on line 1 in FILE
+  1:12 | typedef Id = Int
+       |            ^
+  hint: a type gets a name with 'type Name := Int | String'"
 shown "words of other languages" 'while true {\n    emit 1\n}\nfunction f(x) {\n}\nretrun 5\n' \
 "SyntaxError: Unexpected token 'true' on line 1 in FILE
   1:7 | while true {
@@ -365,3 +400,165 @@ assert_eq "an error in --eval" "  1:10 | emit 1 + )" \
     "$("$OMG_NATIVE" --eval 'emit 1 + )' 2>&1 | tr -d '\r' | sed -n 2p)"
 assert_eq "an error in the REPL" "  hint: ':=' gives a variable a value, '==' compares" \
     "$(printf 'x = 1\n' | "$OMG_NATIVE" 2>&1 | tr -d '\r' | grep hint)"
+
+section "Syntax: hints for people who know another language"
+
+# In tests/fixtures/hints.txt what they write, and below it what they are told: behind
+# "hint:", or in parentheses behind a name that there is not.
+while IFS= read -r written && IFS= read -r told; do
+    printf ';;;omg\n%b\n' "$written" > "$TMPDIR_TEST/hint.omg"
+    said=$("$OMG_NATIVE" "$TMPDIR_TEST/hint.omg" 2>&1 | tr -d '\r' |
+        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-z]* (\(.*\)) on line .*$/    \1/p' | head -n 1)
+    printf '%s\n%s\n' "$written" "$said"
+done < tests/fixtures/hints.txt > "$TMPDIR_TEST/hints.txt"
+assert_eq "each says how it is written here" "" "$(diff tests/fixtures/hints.txt "$TMPDIR_TEST/hints.txt")"
+
+section "Names that nothing declares"
+
+# The program does not begin, whatever runs or builds it, and all of them are shown.
+names() {
+    local name="$1" body="$2" want="$3" out way rc
+    printf "$body" > "$TMPDIR_TEST/names.omg"
+    for way in "" --vm "--build names" "--compile names"; do
+        out=$(cd "$TMPDIR_TEST" && "$OMG_NATIVE" ${way%% *} names.omg ${way#"${way%% *}"} 2>&1); rc=$?
+        out=$(tr -d '\r' <<< "$out" | sed 's/ in [^ ]*names\.omg$/ in FILE/')
+        [ "$rc" = 1 ] || out="$out
+exit $rc"
+        [ "$out" = "$want" ] || break
+    done
+    assert_eq "$name${rc:+ (${way:-omg names.omg})}" "$want" "$out"
+}
+
+names "read, called and given a value" 'alloc total := 1\nif total == 2 {\n    emit totel\n    lengh("a")\n    result := 3\n}\n' \
+"UndefinedIdentError: totel (did you mean 'total'?) on line 3 in FILE
+  3:10 |     emit totel
+       |          ^^^^^
+UndefinedIdentError: lengh (did you mean 'length'?) on line 4 in FILE
+  4:5 |     lengh(\"a\")
+      |     ^^^^^
+UndefinedIdentError: result (a new variable is made with alloc result := ...) on line 5 in FILE
+  5:5 |     result := 3
+      |     ^^^^^^"
+names "each name once in a file" 'emit [zz, zz]\nemit zz\nproc f() { return zz + zz }\n' \
+"UndefinedIdentError: zz on line 1 in FILE
+  1:7 | emit [zz, zz]
+      |       ^^ and on 2 more lines"
+names "in what is never compiled" 'if false { emit gone_a }\nif true { emit 1 } elif gone_b { emit gone_c } else { emit gone_d }\nemit true ? 1 : gone_e\nemit false and gone_f\n' \
+"UndefinedIdentError: gone_a on line 1 in FILE
+  1:17 | if false { emit gone_a }
+       |                 ^^^^^^
+UndefinedIdentError: gone_b on line 2 in FILE
+  2:25 | if true { emit 1 } elif gone_b { emit gone_c } else { emit gone_d }
+       |                         ^^^^^^
+UndefinedIdentError: gone_c on line 2 in FILE
+  2:39 | if true { emit 1 } elif gone_b { emit gone_c } else { emit gone_d }
+       |                                       ^^^^^^
+UndefinedIdentError: gone_d on line 2 in FILE
+  2:60 | if true { emit 1 } elif gone_b { emit gone_c } else { emit gone_d }
+       |                                                            ^^^^^^
+UndefinedIdentError: gone_e on line 3 in FILE
+  3:17 | emit true ? 1 : gone_e
+       |                 ^^^^^^
+UndefinedIdentError: gone_f on line 4 in FILE
+  4:16 | emit false and gone_f
+       |                ^^^^^^"
+names "of a module, in what is never compiled" 'import "std/str" as str\nif false { emit str.gone_a }\nproc f() { return true ? 1 : str.gone_b(1) }\nemit str.gone_c ?? str.gone_d ?? 1\n' \
+"UndefinedIdentError: str.gone_a on line 2 in FILE
+  2:21 | if false { emit str.gone_a }
+       |                     ^^^^^^
+UndefinedIdentError: str.gone_b on line 3 in FILE
+  3:34 | proc f() { return true ? 1 : str.gone_b(1) }
+       |                                  ^^^^^^"
+names "in types, also those that nothing tests" 'proc f(x: Strng, y: [Lst]): {Dct} { return {} }\ntype Many := [Itm]\nproc g() { for n: Nmb in [] { } }\n' \
+"UndefinedIdentError: Strng on line 1 in FILE
+  1:11 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
+       |           ^^^^^
+UndefinedIdentError: Lst on line 1 in FILE
+  1:22 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
+       |                      ^^^
+UndefinedIdentError: Dct on line 1 in FILE
+  1:30 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
+       |                              ^^^
+UndefinedIdentError: Itm on line 2 in FILE
+  2:15 | type Many := [Itm]
+       |               ^^^
+UndefinedIdentError: Nmb on line 3 in FILE
+  3:19 | proc g() { for n: Nmb in [] { } }
+       |                   ^^^"
+printf ';;;omg\nalloc limit := 4\nproc over(x) { return x > limt }\n' > "$TMPDIR_TEST/names_module.omg"
+names "of a module, and in one" 'import "std/str.omg" as str\nimport "names_module.omg" as m\nemit str.uper("a")\nemit m.ovr + m.other\nemit str.newer ?? 5\n' \
+"UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in $TMPDIR_TEST/names_module.omg
+  3:27 | proc over(x) { return x > limt }
+       |                           ^^^^
+UndefinedIdentError: str.uper (did you mean 'str.upper'?) on line 3 in FILE
+  3:10 | emit str.uper(\"a\")
+       |          ^^^^
+UndefinedIdentError: m.ovr (did you mean 'm.over'?) on line 4 in FILE
+  4:8 | emit m.ovr + m.other
+      |        ^^^
+UndefinedIdentError: m.other on line 4 in FILE
+  4:16 | emit m.ovr + m.other
+       |                ^^^^^"
+
+names "a builtin that is not called" 'try { emit 1 / 0 } except e {\n    raise\n}\nproc f(raise) { raise }\nexit\n' \
+"UndefinedIdentError: raise (it is called like a proc: 'raise(\"ValueError\", \"what went wrong\")', or 'raise()' for the same error once more) on line 2 in FILE
+  2:5 |     raise
+      |     ^^^^^
+UndefinedIdentError: exit (it is called with parentheses: exit()) on line 5 in FILE
+  5:1 | exit
+      | ^^^^"
+
+# What was probably meant: what is said about each name in a program of its own line.
+cat > "$TMPDIR_TEST/meant_names.omg" <<'EOF'
+class Shape {
+    proc init() { self.width := 1 }
+    proc area() { return widht }
+    proc wide() { return width }
+    proc twice() { return area() * 2 }
+    proc round() { return aera() }
+}
+alloc myList := [1, 2]
+proc inside() { alloc secret := 1 return secret }
+proc outer() {
+    alloc count := 1
+    proc inner() { return cuont }
+    return inner()
+}
+append(my_list, 3)
+emit null
+emit str(4)
+emit json.parse("1")
+emit secret
+let x := 5
+emit x
+emit Shpe()
+EOF
+assert_eq "what was probably meant" "widht (did you mean 'self.width'?)
+width (did you mean 'self.width'?)
+area (did you mean 'self.area'?)
+aera (did you mean 'self.area'?)
+cuont (did you mean 'count'?)
+my_list (did you mean 'myList'?)
+null (did you mean 'none'?)
+str (text is made with \"\" + value)
+json (missing: import \"std/json.omg\" as json)
+secret (only 'inside' has a variable of that name)
+and 2 more" \
+    "$("$OMG_NATIVE" "$TMPDIR_TEST/meant_names.omg" 2>&1 | tr -d '\r' | sed -n 's/^UndefinedIdentError: \(.*\) on line [0-9]* in .*/\1/p; /^and/p')"
+assert_eq "and of the last two" "let (a variable is made with 'alloc name := value')
+Shpe (did you mean 'Shape'?)" \
+    "$({ sed -n 1,7p "$TMPDIR_TEST/meant_names.omg"; tail -n 3 "$TMPDIR_TEST/meant_names.omg"; } | sed '/widht\|wide\|twice\|aera/d' > "$TMPDIR_TEST/meant_last.omg"
+       "$OMG_NATIVE" "$TMPDIR_TEST/meant_last.omg" 2>&1 | tr -d '\r' | sed -n 's/^UndefinedIdentError: \(.*\) on line [0-9]* in .*/\1/p')"
+
+# In the REPL a proc can use what a later line declares. A module cannot.
+assert_eq "in the REPL a name can come later" "5
+UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in names_module.omg
+  3:27 | proc over(x) { return x > limt }" \
+    "$(cd "$TMPDIR_TEST" && printf 'proc f() { return later }\nalloc later := 5\nf()\nimport "names_module.omg" as m\nquit\n' | "$OMG_NATIVE" 2>&1 | tr -d '\r' | sed 's/^\(>>> \)*//' | sed -n '/^5/,/|/p')"
+
+section "Syntax: the bytecode knows the place of each instruction"
+
+# tests/places/cases.omg says what can fail where; the other files are looked at for names
+# and operators that do not stand where the bytecode has them.
+assert_eq "cases, the standard library and the toolchain" "all in place" \
+    "$("$OMG_NATIVE" tests/places/places.omg tests/places/cases.omg std/*.omg examples/*.omg src/omg.omg tests/conformance/types.omg 2>&1 | tr -d '\r' | tail -n +2)"

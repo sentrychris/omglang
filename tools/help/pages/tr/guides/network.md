@@ -1,4 +1,4 @@
-<!-- Translated from English page 1267be56. -->
+<!-- Translated from English page 5e8328f0. -->
 
 # Ağ
 
@@ -18,8 +18,7 @@ OMG OS’in tanıdığı bir Wi-Fi kartı ya da bağdaştırıcısı varsa çubu
 parolasını yazın, bilgisayar bundan sonra ona kendiliğinden bağlanır. “Unut” ağı ve parolayı unutturur. Ayarların “Ağ” sayfasında aynı liste vardır,
 terminalde ise bu [omg-wifi](../commands/omg-wifi.md) komutudur.
 
-- Bilgisayar şimdilik iki tür tanır: 10. ile 14. nesil arası Intel işlemcili dizüstülerin içindeki Intel Wireless-AC 9461, 9462 ve 9560, AX101,
-  AX201 ve AX211 ile her bilgisayardaki AX200 ve AX210, bir de MT7601U yongalı USB
+- Bilgisayar şimdilik iki tür tanır: 11. nesil Intel işlemcili dizüstülerin içindeki Intel Wireless-AC 9461, 9462 ve 9560 ile MT7601U yongalı USB
   bağdaştırıcıları. **Gerçek bir 9461 şimdiye kadar tek bir ağa bağlandı**, bir telefonun erişim noktasına; USB bağdaştırıcısını kimse denemedi. Lütfen
   sizinkiyle nasıl gittiğini bize bildirin.
 - İkisi de üreticisinin bir dosyasına ihtiyaç duyar. OMG OS’te bu dosya vardır, yani yapılacak bir şey yoktur.

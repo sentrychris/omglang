@@ -1,4 +1,4 @@
-<!-- Translated from English page 7a98ea17. -->
+<!-- Translated from English page f7b4ce4e. -->
 
 # Як писати програми
 
@@ -54,9 +54,6 @@
 - `omg` без нічого дає змогу пробувати, рядок за рядком
 - `omg --profile hello.omg` каже, на що йде час
 - `omg --test tests` запускає тести: див. [omg](../commands/omg.md)
-
-Для програм із кількох файлів є [OMG Code](../programs/code.md). Він показує помилки, поки ви
-пишете, і проходить програму рядок за рядком.
 
 ## Програма для стільниці
 

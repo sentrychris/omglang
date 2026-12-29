@@ -1,4 +1,4 @@
-<!-- Translated from English page 04d210e5. -->
+<!-- Translated from English page d597b93e. -->
 
 # Documents
 
@@ -57,20 +57,6 @@ supprimer.
 Une liste de toutes les notes est sur le côté. Elles sont gardées dans le document quand vous
 l’enregistrez, si bien que les autres les voient aussi.
 
-## Pages numérisées
-
-Une page numérisée est une image. La fenêtre lit les mots qui s’y trouvent un instant après que
-vous êtes arrivé à la page. Vous pouvez alors les sélectionner et les copier, et le lecteur
-d’écran les dit. Quand vous cherchez quelque chose, toutes les pages sont lues, ce qui prend une
-ou deux secondes pour chacune.
-
-« Permettre la recherche dans les pages numérisées », dans le menu « Pages », écrit ces mots
-dans le document, là où personne ne les voit, pour que d’autres programmes les trouvent aussi.
-Enregistrez-le pour les conserver.
-
-Ce qui est imprimé est lu, l’écriture à la main ne l’est pas. Les mauvaises copies sont lues
-avec des erreurs : comparez les noms et les nombres avec l’image.
-
 ## Pages
 
 `F9` montre de petites images de toutes les pages, et le menu « Pages » contient ce qu’on peut faire avec
@@ -120,7 +106,6 @@ qu’après une question qui montre son adresse.
 Il ne change pas ce qui est sur les pages. Les clés sur des cartes ne peuvent pas servir à signer.
 
 Dans un terminal, [pdftotext](../commands/pdftotext.md) écrit le texte d’un document,
-[pdfinfo](../commands/pdfinfo.md) dit ce qu’on en sait, et [pdftoppm](../commands/pdftoppm.md)
-fait des images de ses pages. [pdfunite](../commands/pdfunite.md) réunit des documents, et
-[pdfseparate](../commands/pdfseparate.md) en sépare un. [ocr](../commands/ocr.md) lit les pages
-numérisées.
+[pdfinfo](../commands/pdfinfo.md) dit ce qu’on en sait, et [pdftoppm](../commands/pdftoppm.md) fait des
+images de ses pages. [pdfunite](../commands/pdfunite.md) réunit des documents, et
+[pdfseparate](../commands/pdfseparate.md) en sépare un.

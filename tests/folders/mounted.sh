@@ -102,16 +102,6 @@ no_memory
 in_memory -6
 same "answers in any order" "$D/m" 103 500
 no_memory
-# Names of 100 Chinese characters, as Windows and Macs have them, are too long for a kernel.
-in_memory long
-is "a name with more than 255 bytes is cut, and says so" "~3ca5024b.text ~5f56ca41.txt" "$(cd "$D/m"/*/ && ls | tr -d 漢 | tr '\n' ' ' | sed 's/ $//')"
-is "what is cut can be read, replaced, moved and removed" "one three two gone" "$(cd "$D/m"/*/ && { cat *.txt && echo three > new && mv new *.txt && cat *.txt &&
-    mv *.text .. && cat ../*.text && rm ../*.text && ls ../*.text 2> /dev/null || echo gone; } | tr '\n' ' ' | sed 's/ $//')"
-long=$(ls "$D/m"/*/*.txt)
-no_memory
-in_memory long
-is "whoever knows it from an earlier time finds it" "one" "$(cat "$long")"
-no_memory
 in_memory 0 write 3 28
 is "a disk that gets full says so" "No space left on device" "$(dd if=/dev/zero of="$D/m/x" bs=131072 count=20 2>&1 | grep -o "No space left on device" | head -1)"
 no_memory

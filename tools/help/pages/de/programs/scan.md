@@ -1,4 +1,4 @@
-<!-- Translated from English page 72336665. -->
+<!-- Translated from English page 79096dbc. -->
 
 # Scannen
 
@@ -31,16 +31,6 @@ mehrere bekommen Nummern. Das wählen Sie dort, wo Sie den Namen schreiben.
 `Escape` hält den Scanner an. Wenn er nicht scannt, schließt es das Fenster und fragt vorher, falls
 es Seiten gibt, die Sie nicht gespeichert haben.
 
-## Die Wörter
-
-„Die Wörter können gesucht werden“ ist angekreuzt. Die Wörter auf jeder Seite werden gelesen,
-wenn sie gescannt ist, und in der PDF-Datei gespeichert, wo sie niemand sieht. So finden Sie den
-Brief später nach dem, was darin steht, können daraus kopieren und ihn sich vorlesen lassen.
-Eine Seite, die verkehrt herum im Scanner lag, wird gedreht.
-
-Das geschieht auf Ihrem Computer. Nichts wird irgendwohin geschickt. Handschrift wird nicht
-gelesen, und in Bildern als JPEG oder PNG ist kein Platz für Wörter.
-
 ## Kopien
 
 „Drucken …“ oder `Ctrl+P` gibt die Seiten an das Fenster, das [druckt](print.md). Dort wählen Sie den
@@ -68,6 +58,4 @@ Scanner. Solche, die einen eigenen Treiber brauchen, gehen nicht.
   unter „Netzwerk“
 - Am USB-Kabel kann es ein paar Sekunden dauern, bis er da ist
 
-Im Terminal gibt es die Befehle [scan](../commands/scan.md) und
-[scanners](../commands/scanners.md). [ocr](../commands/ocr.md) liest Bilder, die Sie schon
-haben.
+Im Terminal gibt es die Befehle [scan](../commands/scan.md) und [scanners](../commands/scanners.md).

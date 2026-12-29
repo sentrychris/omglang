@@ -28,16 +28,6 @@ several get numbers. You choose that where you write the name.
 `Escape` stops the scanner. When it does not scan, it closes the window, and asks first if
 there are pages that you have not saved.
 
-## The words
-
-"The words can be searched" is ticked. The words on each page are read when it has been scanned,
-and saved in the PDF where nobody sees them. So you can find the letter later by what it
-says, copy from it, and have it read aloud. A page that lay in the scanner the wrong way
-round is turned.
-
-This happens on your computer. Nothing is sent anywhere. Handwriting is not read, and in
-JPEG and PNG pictures there is no place for words.
-
 ## Copies
 
 "Print…" or `Ctrl+P` hands the pages to the window that [prints](print.md). There you choose the
@@ -66,4 +56,4 @@ scanner do. Those that need a driver of their own do not work.
 - On a USB cable it can take a few seconds until it is there
 
 In the terminal there are the commands [scan](../commands/scan.md) and
-[scanners](../commands/scanners.md). [ocr](../commands/ocr.md) reads pictures that you have already.
+[scanners](../commands/scanners.md).

@@ -21,7 +21,6 @@ if [ "$(cat /check/which)" = whole ]; then
         rm /data/other
     done) &
     told "which" fsck --list
-    told "nothing to tell" cat /proc/fs/omgfs
     told "whole" fsck
     told "quick" fsck -q
     told "whole again" fsck
@@ -46,11 +45,6 @@ if [ "$(cat /check/which)" = whole ]; then
     told "nothing there" mount -o remount,ro /data
     told "whole at the end" fsck
     poweroff
-elif [ "$(cat /check/which)" = newest ]; then
-    told "nothing can be written" touch /data/new
-    told "tell the desktop" cat /proc/fs/omgfs
-    # There is no /run, so nobody can tell init to do it.
-    echo o > /proc/sysrq-trigger
 elif [ "$(cat /check/which)" = bits ]; then
     if [ ! -e /var/log/fsck.txt ]; then
         told "nothing can be written" touch /data/new
@@ -65,14 +59,12 @@ elif [ "$(cat /check/which)" = bits ]; then
     fi
 elif [ ! -e /var/log/fsck.txt ]; then
     say "the kernel says: $(dmesg | grep -c 'admin fsck')"
-    told "tell the desktop" cat /proc/fs/omgfs
     told "another disk" fsck sdb
     told "mend another disk" fsck -y sdb
     told "another disk is whole" fsck sdb
     mkdir -p /mnt
     told "mount it" mount /dev/sdb1 /mnt
     told "read it" cat /mnt/data/small
-    told "tell of both" cat /proc/fs/omgfs
     told "while it is mounted" fsck sdb1
     umount /mnt
     told "hurt" fsck
@@ -88,9 +80,7 @@ else
     told "after that" fsck
     told "read what is damaged" sh -c 'cat /data/photo > /dev/null'
     rm /data/photo
-    told "still something to tell" cat /proc/fs/omgfs
     told "without it" fsck
-    told "nothing to tell any more" cat /proc/fs/omgfs
     told "and again" fsck
     say "found: $(ls /lost+found | wc -l)"
     poweroff

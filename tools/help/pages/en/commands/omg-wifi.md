@@ -37,19 +37,17 @@ The same is in the bar of the desktop, and on the page "Network" of the
 
 ## Which adapters
 
-Inside the computer the Intel Wireless-AC 9461, 9462 and 9560 and the Wi-Fi 6 AX101, AX201 and
-AX211, in notebooks with an Intel processor of the 10th to 14th generation, and the AX200 and
-AX210 in any computer. On USB those with the chip MT7601U. **A real 9461 has joined two networks so far**, a phone's and a
-building's. The others were only tested with ones that a program imitates.
+Inside the computer the Intel Wireless-AC 9461, 9462 and 9560, in notebooks with an
+11th-generation Intel processor. On USB those with the chip MT7601U. **A real 9461 has
+joined two networks so far**, a phone's and a building's. The others were only tested with ones
+that a program imitates.
 
-Intel's cards use 802.11n and 802.11ac, with up to 433 Mbit/s in the air, or 867 for those with
-two antennas (9560, AX200, AX201, AX210 and AX211). They do not use 802.11ax, which is Wi-Fi 6.
-None of this was tried with a real card yet. If nothing gets through that way, the computer goes
-back to the older rates by itself.
+Intel's cards use 802.11n, with up to 150 Mbit/s in the air. That was not tried with a real card
+yet. If nothing gets through that way, the computer goes back to the older rates by itself.
 
-They need a file of their maker: `mt7601u.bin`, or one whose name begins with `iwlwifi-`. They come
+They need a file of their maker, `iwlwifi-QuZ-a0-jf-b0-77.ucode` or `mt7601u.bin`. Both come
 with OMG OS, in `/usr/lib/firmware`, and the licences of the makers lie beside them. When you
-have another version of `mt7601u.bin` that you would rather use, hand it in:
+have another version of the second that you would rather use, hand it in:
 
     omg-wifi firmware mt7601u.bin
 

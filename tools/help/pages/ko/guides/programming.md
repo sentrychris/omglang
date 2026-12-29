@@ -1,4 +1,4 @@
-<!-- Translated from English page 7a98ea17. -->
+<!-- Translated from English page f7b4ce4e. -->
 
 # 프로그램 만들기
 
@@ -53,8 +53,6 @@
 - `omg`만 쓰면 한 줄씩 해 볼 수 있습니다
 - `omg --profile hello.omg`는 시간이 어디에 드는지 알려 줍니다
 - `omg --test tests`는 테스트를 실행합니다. [omg](../commands/omg.md)를 보세요
-
-파일이 여러 개인 프로그램에는 [OMG Code](../programs/code.md)가 있습니다. 쓰는 동안 잘못된 곳을 알려 주고, 프로그램을 한 줄씩 따라가며 살펴봅니다.
 
 ## 바탕 화면을 위한 프로그램
 

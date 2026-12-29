@@ -9,6 +9,11 @@
 # what it does NOT do: a package of which nothing is found here can work
 # with what it is given, and nothing else.
 #
+# That holds only when nothing is left out. So the name of a builtin counts
+# wherever it stands, called or not; every file counts that the compiler
+# could get to, whatever it is called; and what cannot be followed counts as
+# able to do anything.
+#
 # It says too much rather than too little. What it finds may be for a case
 # that never comes, or belong to a proc that nobody calls.
 #
@@ -19,6 +24,7 @@ import "std/str" as str
 import "std/path" as path
 import "../../src/compiler.omg" as cc
 import "disk.omg" as disk
+import "names.omg" as names
 
 alloc FILES := "files"
 alloc NETWORK := "network"
@@ -107,27 +113,38 @@ proc of_text(text, where) {
     return out
 }
 
+# A name counts unless it is a field of something: `x.read_file`. There are
+# more ways to call a builtin than NAME(...): (NAME)(...) and x |> NAME.
 proc _look(tokens, where, out) {
-    alloc all := [t for t in tokens if t[0] != "NL"]
-    alloc n := length(all)
-    for i, t in all {
-        alloc after := i + 1 < n ? all[i + 1][0] : ""
-        alloc before := i > 0 ? all[i - 1][0] : ""
+    alloc n := length(tokens)
+    for i, t in tokens {
+        alloc before := i > 0 ? tokens[i - 1][0] : ""
         if t[0] == "FSTR" {
             _inside(t[1], where, out)
-        } elif t[0] == "IMPORT" and after == "STR" {
-            append(out.imports, all[i + 1][1])
-        } elif t[0] == "ID" and before != "DOT" and (after == "LPAREN" or before == "PIPE_GT") {
+        } elif t[0] == "IMPORT" {
+            alloc j := _next(tokens, i)
+            if j < n and tokens[j][0] == "STR" { append(out.imports, tokens[j][1]) }
+        } elif t[0] == "ID" and before != "DOT" {
             if t[1] == "call_builtin" {
                 # with the name as it is there, or with one that is worked out
-                alloc plain := after == "LPAREN" and i + 3 < n and all[i + 2][0] == "STR" and all[i + 3][0] == "COMMA"
-                _add(out, plain ? _named(all[i + 2][1]) : ANYTHING)
+                alloc a := _next(tokens, i)
+                alloc b := _next(tokens, a)
+                alloc c := _next(tokens, b)
+                alloc plain := c < n and tokens[a][0] == "LPAREN" and tokens[b][0] == "STR" and tokens[c][0] == "COMMA"
+                _add(out, plain ? _named(tokens[b][1]) : ANYTHING)
             } elif cc.cc_is_builtin(t[1]) {
                 _add(out, of_builtin(t[1]))
             }
         }
     }
     return true
+}
+
+# The place of the next token that is no end of a line.
+proc _next(tokens, i) {
+    i += 1
+    loop i < length(tokens) and tokens[i][0] == "NL" { i += 1 }
+    return i
 }
 
 proc _named(name) { return name == "call_builtin" ? ANYTHING : of_builtin(name) }
@@ -148,55 +165,72 @@ proc _inside(x, where, out) {
 
 # --- a package ----------------------------------------------------------------------------------------
 
-# Files that nobody gets who imports the package or builds its programs.
-proc _is_aside(f) { return str.starts_with(f, "tests/") or str.starts_with(f, "examples/") }
+# Files that nobody gets who imports the package or builds its programs. So
+# nobody else may import them, and they count only when the package itself
+# gets to them.
+proc _is_aside(f) {
+    alloc small := names.lower(f)
+    return str.starts_with(small, "tests/") or str.starts_with(small, "examples/")
+}
 
-# Of the files {name: text} of a package: {reach, faults, broken}. `reach` is
+# Of the files {name: bytes} of the package with the manifest m, all of
+# them: {reach, faults, broken, code}. `code` are those that were read, `reach` is
 # what its code can reach, as a list in the order of ALL; what only its tests
 # and examples do is not counted. `faults` are imports that lead out of the
 # package, for which it should not be taken, and `broken` what cannot work.
 # A file that cannot be read may be for a newer omg, so it counts as able to
-# do anything. `raw`: the files of its programs in raw mode, which
+# do anything, and so does an import of a file that is not there. Programs in raw mode
 # talk to the kernel without builtins. `std`: the folder with the standard
 # library, whose modules reach what they reach.
-proc of_files(files, raw, std) {
+proc of_files(files, m, std) {
     alloc out := {reach: {}, faults: [], broken: []}
-    alloc todo := [f for f in dict_keys(files) if str.ends_with(f, ".omg") and not _is_aside(f)]
+    # Some systems take Lib/A.omg and lib/a.omg for the same file.
+    alloc by := {}
+    for f in dict_keys(files) { by[names.lower(f)] := f }
+    alloc todo := []
     alloc seen := {}
-    for f in todo { seen[f] := true }
-    if length(raw) > 0 { _add(out, ANYTHING) }
+    proc read(f) {
+        if not has_key(seen, f) { append(todo, f) }
+        seen[f] := true
+        return true
+    }
+    for small in dict_keys(by) {
+        if str.ends_with(small, ".omg") and not _is_aside(small) { read(by[small]) }
+    }
+    for n in dict_keys(m.programs) {
+        alloc file := names.lower(m.programs[n].file)
+        if m.programs[n].raw { _add(out, ANYTHING) }
+        if has_key(by, file) { read(by[file]) }
+    }
     loop length(todo) > 0 {
         alloc f := list_pop(todo)
         alloc one := none
-        try { one := of_text(files[f], f) } except e {
+        try { one := of_text(bytes_to_string(files[f]), f) } except e {
             append(out.broken, f"{f} cannot be read: {disk.why(e)}")
             _add(out, ANYTHING)
             continue
         }
         for k in dict_keys(one.reach) { _add(out, k) }
         for p in one.imports {
-            if str.starts_with(p, "std/") {
-                for k in of_std(p, std) { _add(out, k) }
-                continue
-            }
-            if str.starts_with(p, "packages/") { continue }
-            alloc to := _led_to(f, p)
-            if to == "" {
-                append(out.faults, f"{f} imports \"{p}\", which is outside of the package")
-                _add(out, ANYTHING)
-                continue
-            }
-            if not has_key(files, to) {
-                append(out.broken, f"{f} imports \"{p}\", which is not in the package")
-                continue
-            }
-            if not has_key(seen, to) {
-                seen[to] := true
-                append(todo, to)
+            alloc to := _led_to(f, p, m, by)
+            match to[0] {
+                case "own" { read(by[to[1]]) }
+                case "std" {
+                    for k in of_std(p, std) { _add(out, k) }
+                }
+                case "other" { }                    # what that one can do is said of it
+                case "missing" {
+                    append(out.broken, f"{f} imports \"{names.printable(p)}\", which is not in the package")
+                    _add(out, ANYTHING)
+                }
+                else {
+                    append(out.faults, f"{f} imports \"{names.printable(p)}\", {to[1]}")
+                    _add(out, ANYTHING)
+                }
             }
         }
     }
-    return {reach: in_order(out.reach), faults: out.faults, broken: out.broken}
+    return {reach: in_order(out.reach), faults: out.faults, broken: out.broken, code: dict_keys(seen)}
 }
 
 # Who can open files or connections needs nobody else's.
@@ -205,44 +239,72 @@ proc in_order(set) {
     return [k for k in ALL if has_key(set, k) and not (k == HANDLES and more)]
 }
 
-# The file that an import of `p` in the file `f` means, or "" when that is
-# outside of the package.
-proc _led_to(f, p) {
-    if path.is_abs(p) or str.contains(p, "\\") or str.contains(p, ":") { return "" }
-    alloc parts := str.contains(f, "/") ? str.split(path.dirname(f), "/") : []
-    for x in str.split(p, "/") {
+alloc OUTSIDE := ["fault", "which is outside of the package"]
+
+# What an import of `p` in the file `f` gets, by the rules of the compiler
+# (cc_resolve_import_path): ["own", its name in `by`], ["std"], ["other"] for
+# another package, ["missing"], or ["fault", why].
+proc _led_to(f, p, m, by) {
+    if p == "" or p[0] == "/" or str.contains(p, "\\") or str.contains(p, ":") { return OUTSIDE }
+    alloc parts := str.split(p, "/")
+    alloc dir := str.contains(f, "/") ? str.split(path.dirname(f), "/") : []
+    alloc plain := names.path_fault(p) == ""
+    # What lies beside the file comes first, also for std/ and packages/.
+    if parts[0] == "std" and length(parts) > 1 {
+        if not plain { return OUTSIDE }
+        alloc own := names.lower(str.join([*dir, _with_ending(p)], "/"))
+        return has_key(by, own) ? ["own", own] : ["std"]
+    }
+    alloc at := dir
+    for x in parts {
         if x == "" or x == "." { continue }
         if x == ".." {
-            if length(parts) == 0 { return "" }
-            list_pop(parts)
-            continue
-        }
-        append(parts, x)
+            if length(at) == 0 { return OUTSIDE }
+            at := at[:length(at) - 1]
+        } else { at := [*at, x] }
     }
-    return str.join(parts, "/")
+    alloc beside := names.lower(str.join(at, "/"))
+    if has_key(by, beside) { return ["own", beside] }
+    if parts[0] != "packages" or length(parts) < 2 { return names.path_fault(beside) == "" ? ["missing"] : OUTSIDE }
+    if not plain { return OUTSIDE }
+    alloc name := parts[1]
+    if name == m.name {
+        alloc own := names.lower(_with_ending(length(parts) == 2 ? name : str.join(parts[2:], "/")))
+        return has_key(by, own) ? ["own", own] : ["missing"]
+    }
+    if not names.is_package(name) { return OUTSIDE }
+    if not has_key(m.needs, name) { return ["fault", f"and {name} is not in [needs]"] }
+    if _is_aside(str.join(parts[2:], "/")) { return ["fault", f"which {name} has for itself: its tests and examples are not for others"] }
+    return ["other"]
 }
+
+proc _with_ending(p) { return str.ends_with(p, ".omg") ? p : p + ".omg" }
 
 alloc _known := {}
 
-# What a module of the standard library reaches. One that is not there, or
-# reaches anything itself, counts as that.
+# What a module of the standard library reaches, with all that it imports.
+# One that is not there counts as able to do anything.
 proc of_std(p, std) {
-    alloc name := str.ends_with(p, ".omg") ? p[4:length(p) - 4] : p[4:]
-    alloc key := f"{std} {name}"
+    alloc start := _with_ending(p)[4:]
+    alloc key := f"{std} {start}"
     if has_key(_known, key) { return _known[key] }
-    _known[key] := []                        # two that import each other
-    alloc text := std == "" or str.contains(name, "..") ? none : disk.text(f"{std}/{name}.omg")
-    if text == none {
-        _known[key] := [ANYTHING]
-        return _known[key]
+    alloc out := {reach: {}}
+    alloc todo := [start]
+    alloc seen := {}
+    loop length(todo) > 0 {
+        alloc name := list_pop(todo)
+        if has_key(seen, name) { continue }
+        seen[name] := true
+        alloc text := std == "" or str.contains(name, "..") ? none : disk.text(f"{std}/{name}")
+        if text == none {
+            _add(out, ANYTHING)
+            continue
+        }
+        alloc one := of_text(text, name)
+        for k in dict_keys(one.reach) { _add(out, k) }
+        for q in one.imports { append(todo, _with_ending(str.starts_with(q, "std/") ? q[4:] : q)) }
     }
-    alloc set := {}
-    alloc one := of_text(text, p)
-    for k in dict_keys(one.reach) { set[k] := true }
-    for q in one.imports {
-        for k in of_std(str.starts_with(q, "std/") ? q : "std/" + q, std) { set[k] := true }
-    }
-    _known[key] := in_order(set)
+    _known[key] := in_order(out.reach)
     return _known[key]
 }
 

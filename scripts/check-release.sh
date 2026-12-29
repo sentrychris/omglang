@@ -62,6 +62,7 @@ case "$(uname -sm)" in
     "Linux x86_64") KIND=linux-x64 ;;
     "Linux aarch64") KIND=linux-arm64 ;;
     "Darwin arm64") KIND=macos-arm64 ;;
+    "Darwin x86_64") KIND=macos-x64 ;;
     MINGW*x86_64|MSYS*x86_64) KIND=windows-x64 EXE=.exe ;;
 esac
 [ "${1:-}" != --c ] || KIND=c
@@ -110,12 +111,24 @@ if [ "$KIND" != c ]; then
     if omg --build hello.omg other --target windows-x64 >other.log 2>&1 &&
         omg --build hello.omg other-arm --target linux-arm64 >>other.log 2>&1 &&
         omg --build hello.omg other-mac --target macos-arm64 >>other.log 2>&1 &&
+        omg --build hello.omg other-mac-x64 --target macos-x64 >>other.log 2>&1 &&
         omg --build hello.omg other-linux --target linux-x64 >>other.log 2>&1; then
         ok "it builds for Windows, Linux and macOS"
     else
         bad "it builds for Windows, Linux and macOS" "$(cat other.log)"
     fi
 fi
+# A window that is drawn once, for which no screen is needed.
+cat > window.omg <<'OMG'
+;;;omg
+import "std/ui" as ui
+alloc win := ui.Window("Release")
+win.show(ui.set(ui.Column([ui.Label("It works"), ui.Button("Good")]), {pad: 16}))
+win.tick()
+ui.save_picture(win, "window.png")
+emit f"{win.w > 100} {win.h > 40} {file_exists("window.png")}"
+OMG
+same "a program with a window, and the fonts for it" "true true true" "$(OMG_SCALE=1 omg window.omg 2>&1 | tr -d '\r')"
 # A package from a folder, which needs nothing from outside.
 export XDG_CONFIG_HOME="$WORK/config" XDG_CACHE_HOME="$WORK/cache" APPDATA="$WORK/config" LOCALAPPDATA="$WORK/cache"
 if out=$(omg-pkg new greeter 2>&1 && omg-pkg new --program party 2>&1 && cd party && omg-pkg add --path ../greeter 2>&1); then
@@ -210,7 +223,7 @@ version=${version%.zip}
 echo "== OMG OS"
 boots "omg-os-$version" 512M '^init: desktop: up after' "it boots, its self-test passes, and the desktop comes up"
 
-same "the licences that have to go with it are there" "AV1-PATENTS.txt ibt-LICENSE.txt iwlwifi-LICENSE.txt mt7601u-LICENSE.txt" "$(ls "$WORK/omg-os-$version/licenses" 2>&1 | xargs)"
+same "the licences that have to go with it are there" "AV1-PATENTS.txt iwlwifi-LICENSE.txt mt7601u-LICENSE.txt" "$(ls "$WORK/omg-os-$version/licenses" 2>&1 | xargs)"
 
 echo "== The kernel of OMG OS"
 boots "omg-os-kernel-$version" 128M '^\[SELFTEST\] RESULT PASS' "it boots, and its self-test passes"

@@ -7,6 +7,7 @@ last: what is there, traps, what nobody has tried, what comes next.
 | Page | Parts |
 | ---- | ----- |
 | [Language](language.md) | `src/`, `bin/`, `std/`: compiler, back ends, runtimes |
+| [Guide, reference and examples](learning.md) | `docs/guide/`, `docs/std/`, `examples/`, `tools/doc` |
 | [Kernel](kernel.md) | `tools/os/`: memory, tasks, system calls, sleep, what a crash leaves behind |
 | [Disks and devices](disks-and-devices.md) | Installer, updates, encryption, sticks, USB, printing on USB, scanning, cameras |
 | [Network](network.md) | Cards, TCP and IP, Wi-Fi, names, SSH, commands |
@@ -14,7 +15,7 @@ last: what is there, traps, what nobody has tried, what comes next.
 | [Languages and accessibility](languages-and-accessibility.md) | Translations, input methods, right to left, screen reader, Braille, help, packages |
 | [Browser](browser.md) | Layout, the JavaScript engine, TLS, what it remembers |
 | [Media](media.md) | Films, music, sound, pictures, fonts |
-| [Tools for programmers](developer-tools.md) | The language server, the debugger and the code editor |
+| [Tools for programmers](developer-tools.md) | The language server and the debugger |
 | [Emulators](emulators.md) | Game Boy, Color, Advance |
 | [Handheld](handheld.md) | OMG OS on the Anbernic RG35XXSP |
 | [Website](website.md) | The pages on versyx.digital and the programs in them |

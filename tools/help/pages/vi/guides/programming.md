@@ -1,4 +1,4 @@
-<!-- Translated from English page 7a98ea17. -->
+<!-- Translated from English page f7b4ce4e. -->
 
 # Viết chương trình
 
@@ -54,9 +54,6 @@ quy, kiểm thử và nhiều thứ khác. Mỗi mô-đun nói ở phần đầu
 - `omg` đứng một mình cho phép bạn thử từng dòng một
 - `omg --profile hello.omg` cho biết thời gian dùng vào đâu
 - `omg --test tests` chạy các kiểm thử: xem [omg](../commands/omg.md)
-
-Với chương trình gồm nhiều tệp thì có [OMG Code](../programs/code.md). Nó chỉ ra lỗi ngay khi bạn
-viết, và giúp bạn gỡ lỗi chương trình từng dòng.
 
 ## Chương trình cho màn hình làm việc
 

@@ -9,8 +9,8 @@ State of 29 December 2026. The guides say how things work: [films](../10-video.m
 
 | Part | Where | Suite |
 | ---- | ----- | ----- |
-| Films: H.264, also interlaced, MPEG-2, MPEG-1, VP8, VP9, AV1, and H.265 if somebody builds it; MP4, MOV, MKV, WebM, `.ts`, `.mts`, `.m2ts`; chapters; subtitles, also those of DVD, Blu-ray and television | `tools/video/`, `tools/apps/films/` | `video`, `films`, `h265` |
-| Sound of films and songs: AAC-LC, AC-3, E-AC-3, MP3, MP2 (in films), Opus, Vorbis, FLAC, Apple Lossless, WAV, AIFF, and HE-AAC if somebody builds it | `tools/audio/`, `tools/video/aac.omg`, `heaac.omg` | `audio`, `heaac` |
+| Films: H.264, VP8, VP9, AV1, and H.265 if somebody builds it; MP4, MOV, MKV, WebM; chapters; subtitles, also those of DVD and Blu-ray | `tools/video/`, `tools/apps/films/` | `video`, `films`, `h265` |
+| Sound of films and songs: AAC-LC, AC-3, E-AC-3, MP3, Opus, Vorbis, FLAC, Apple Lossless, WAV, AIFF, and HE-AAC if somebody builds it | `tools/audio/`, `tools/video/aac.omg`, `heaac.omg` | `audio`, `heaac` |
 | Music player | `tools/apps/music/` | `music` |
 | Sound server | `tools/desktop/sound/` | `sound` |
 | PNG, JPEG, GIF, WebP; a large JPEG at an eighth of its size (`jpeg.eighth`) | `tools/draw/image.omg` and beside it | `draw`, `pictures` |
@@ -28,7 +28,7 @@ The last picture can appear before playback ends. Films returns to its
 window when it finishes. In `films` and `os-system`, wait for both the
 final position and the Play button in the window outline before pressing F.
 
-Both players have their texts in all 18 languages and a page of help.
+Both players have their texts in all 18 languages and a page of help. All of it is on `main`.
 
 ## H.265 and HEIC
 
@@ -60,29 +60,6 @@ through `tools/audio/beside.omg` if it is there. The suite `heaac` builds it, an
 - It lacks blocks of 960 moments (digital radio), and the "low power" way to do it, which is only a cheaper way to do the same.
 - Files say in three ways that they have an upper half, and one of them is not to say it: then the first packet is looked at
   (`aac.has_upper`), but only if the rate is 24000 or less.
-
-## Films of camcorders and television
-
-`ts.omg` reads the pieces of 188 bytes, `streams.omg` makes packets of pictures and sound out of them, `mpeg2.omg` and
-`mp2.omg` decode what is in them, and H.264 has pictures of two fields and rows of both kinds.
-[The guide](../10-video.md) says what it can do.
-
-- **What was compared:** [tests/video/README.md](../../tests/video/README.md) has the numbers. 169 of the 195 official
-  films for H.264 are the same as from ffmpeg; the other 26 are refused by name (4:2:2, more than 8 bits, and what
-  no camera writes).
-- **ffmpeg as a judge of fields:** always with `-threads 1`; with several it gives other pictures each time. Version 6.1.1 is
-  also wrong where the second field of a B picture is guessed from the first field of the same picture: it
-  reads what was there before. `tests/video/fields/make.py` leaves that case out. Nobody has told its makers.
-- **MPEG-2 has no exact result:** the standard allows several ways to turn numbers into samples. So the transform was measured
-  by itself (`tests/video/mpeg2/exact.py`), and all the rest against an ffmpeg with our transform in it, repaired in three places.
-  [What was compared with what](../../tests/video/README.md#mpeg-2-and-mpeg-1) says how far each of these goes.
-- **A recording has no end and no table.** The length comes from the clocks in it, piece by piece where recordings were
-  joined, and a jump looks for the next place that it can begin at. Packets are given out only when the next
-  one shows that they are whole; where a piece is missing, what was there is given out first (`sure` in `streams.omg`).
-- **Subtitles may come long before their sound.** The player reads on until it has sound again, up to a limit (`FAR` in `engine.omg`).
-- **A helper of the H.264 team that can no longer reach another one ends itself** (`exit(0)`). The leader sees that it is gone and
-  goes on alone. If it reported an error instead, the film would be called broken.
-- Procs in `mpeg2.omg` begin with `m2_`, so that `certain.omg` does not mix them up with those of other decoders.
 
 ## AV1
 
@@ -173,11 +150,7 @@ of their loops finds procs by name alone.
 
 ## What comes next, most useful first
 
-1. Rows between those of a field that are guessed (deinterlacing): interlaced films show combs at edges that move.
-2. DTS. VP8, H.265 and MPEG-2 on several processors.
-3. The rest of television and discs: program streams (`.mpg`, `.vob`), H.265 in `.ts` files, MPEG-2 in 4:2:2 (studio
-   camcorders), teletext. Files in MP2 for the music player: `mp2.omg` is there, `audio.omg` does not ask it.
-4. The file manager calls a recording that ends in `.ts` a "TypeScript program" in its list, which goes by names; it opens it as a film.
-5. Matroska files whose chapters are to be played in another order.
-6. Colour profiles of photos in the picture viewer; animated WebP and PNG beyond the first picture.
-7. Ligatures for icon fonts, colour fonts, hinting.
+1. Files of camcorders and television: `.mts`, `.m2ts` and `.ts`, H.264 that is interlaced, MPEG-2, subtitles of television (DVB). DTS.
+   Matroska files whose chapters are to be played in another order.
+2. Colour profiles of photos in the picture viewer; animated WebP and PNG beyond the first picture.
+3. Ligatures for icon fonts, colour fonts, hinting.

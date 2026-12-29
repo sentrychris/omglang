@@ -1,4 +1,4 @@
-<!-- Translated from English page 04d210e5. -->
+<!-- Translated from English page d597b93e. -->
 
 # 문서
 
@@ -46,16 +46,6 @@ PDF 파일을 보여 줍니다. 책, 양식, 슬라이드처럼 어디에서나 
 
 모든 메모의 목록은 옆에 있습니다. 문서를 저장하면 메모도 문서에 남으므로 다른 사람도 볼 수 있습니다.
 
-## 스캔한 페이지
-
-스캔한 페이지는 그림입니다. 그 페이지로 가면 잠시 뒤에 창이 그 안의 글자를 읽습니다. 그러면 글자를 선택하고 복사할 수 있고, 화면 읽기 프로그램이 읽어 줍니다.
-무언가를 검색하면 모든 페이지를 읽는데, 한 페이지에 1~2초가 걸립니다.
-
-“페이지” 메뉴의 “스캔한 페이지를 검색할 수 있게 만들기”는 이 글자를 문서의 보이지 않는 곳에 써넣어 다른 프로그램도 찾을 수 있게 합니다. 유지하려면 문서를
-저장하세요.
-
-인쇄된 글자는 읽지만 손으로 쓴 글씨는 읽지 못합니다. 상태가 나쁜 사본에는 틀린 곳이 있으니 이름과 숫자는 그림과 비교하세요.
-
 ## 페이지
 
 `F9`는 모든 페이지를 작은 그림으로 보여 주고, “페이지” 메뉴에는 페이지로 할 수 있는 일이 있습니다. 클릭으로 하나를, `Ctrl`이나 `Shift`로 여러 개를 고른 다음 돌리거나
@@ -91,7 +81,6 @@ PDF 파일을 보여 줍니다. 책, 양식, 슬라이드처럼 어디에서나 
 
 페이지에 있는 내용은 바꾸지 못합니다. 카드에 든 키로는 서명할 수 없습니다.
 
-터미널에서 [pdftotext](../commands/pdftotext.md)는 문서의 글을 쓰고, [pdfinfo](../commands/pdfinfo.md)는 문서에
-관해 알려진 것을 말하고, [pdftoppm](../commands/pdftoppm.md)은 페이지로 그림을 만듭니다.
-[pdfunite](../commands/pdfunite.md)는 문서를 합치고, [pdfseparate](../commands/pdfseparate.md)는 문서를
-페이지로 나눕니다. [ocr](../commands/ocr.md)는 스캔한 페이지를 읽습니다.
+터미널에서 [pdftotext](../commands/pdftotext.md)는 문서의 글을 쓰고, [pdfinfo](../commands/pdfinfo.md)는 문서에 관해 알려진 것을
+말하고, [pdftoppm](../commands/pdftoppm.md)은 페이지로 그림을 만듭니다. [pdfunite](../commands/pdfunite.md)는 문서를 합치고,
+[pdfseparate](../commands/pdfseparate.md)는 문서를 페이지로 나눕니다.

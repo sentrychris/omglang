@@ -90,13 +90,6 @@ for name, codec in [("aac.mp4", ["aac", "-b:a", "96k"]), ("mp3.mkv", ["libmp3lam
                     ("big.mov", ["pcm_s24be"]), ("float.mkv", ["pcm_f32le"]), ("ac3.mkv", ["ac3", "-b:a", "96k"]), ("eac3.mp4", ["eac3", "-b:a", "96k"])]:
     ffmpeg("-f", "s16le", "-ar", "48000", "-ac", "1", "-i", clicks, "-t", "0.6", "-ar", "8000" if codec[0][:3] == "pcm" else "48000", "-c:a", *codec, f"sound/{name}")
 
-# as a camcorder and as television have them: two fields in a picture, and the clicks. The
-# subtitles are pictures too, those of a film made at random.
-fields = ["-f", "s16le", "-ar", "48000", "-ac", "1", "-i", clicks]
-ffmpeg(*picture, *fields, "-map", "0:v", "-map", "1:a", *h264, "-x264-params", "tff=1:threads=1", "-c:a", "ac3", "-b:a", "96k", "-mpegts_m2ts_mode", "1", "-f", "mpegts", "camera.m2ts")
-ffmpeg(*picture, *fields, "-i", "../video/drawn/10447.mkv", "-map", "0:v", "-map", "1:a", "-map", "2:s:1", "-t", "3", "-c:v", "mpeg2video", "-flags", "+ilme+ildct+bitexact", "-g", "12", "-bf", "2", "-q:v", "2",
-       "-threads", "1", "-c:a", "mp2", "-b:a", "96k", "-c:s", "dvbsub", "-metadata:s:s:0", "language=eng", "-f", "mpegts", "tv.ts")
-
 with open(f"{here}/films.txt", "w", newline="\n") as out:
     for name in ["film.mkv", "film.mp4", "phone.mp4", "web.mkv", "web9.mkv", "av1.mp4", "hdr.mkv", "hdr.mp4", "late.mkv"]:
         said = subprocess.run(["ffprobe", "-v", "error", "-of", "json", "-show_packets", "-show_data_hash", "adler32", name], capture_output=True, text=True, cwd=here, check=True).stdout

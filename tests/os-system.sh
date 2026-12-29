@@ -43,8 +43,6 @@ cat > "$OSS_W/small.toml" <<'EOF'
 [files]
 "etc/readme" = "tools/init/README.md"
 EOF
-printf 'tea;3\nmilk;4\n' > "$OSS_W/shop.csv"
-"$OMG_NATIVE" tools/apps/sheets/sheets.omg --to "$OSS_W/shop.xlsx" "$OSS_W/shop.csv"
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list "$OSS_W/small.toml" --size 24 --when 1798535220 \
     --add tests/unix/files.sh=extra "$OSS_W/small" 2>&1)
 assert_eq "a disk is built from a list" "0" "$?"
@@ -123,26 +121,22 @@ else
     fail "python3 and openssl are installed" "the mail server of this test needs them"
     : > "$OSS_W/mail.toml"
 fi
-# and one with calendars and address books
-mkdir "$OSS_W/dates"
-timeout 1200 python3 -I tests/calendar/server.py "$OSS_W/dates" --tls --stay --password analytical > "$OSS_W/dates.said" 2>&1 < /dev/null &
-for ((oss_i = 0; oss_i < 200; oss_i++)); do [ -f "$OSS_W/dates/port" ] && break; sleep 0.1; done
 "$OMG_NATIVE" --build tests/fixtures/os/usb_wifi.omg "$OSS_W/usb_wifi" > /dev/null
 "$OMG_NATIVE" --build tests/wifi/point.omg "$OSS_W/wifi-point" > /dev/null
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --add "$OSS_W/time.toml=etc/time.toml" \
-    --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/typist=check/typist" --add "$OSS_W/hang=check/hang" --add "$OSS_W/shared=check/shared" --add "$OSS_W/shared.script=check/shared.script" --add "$OSS_W/eat=check/eat" --add tests/pdf/files/paper.pdf=check/paper.pdf --add "$OSS_W/form.pdf=check/form.pdf" --add tests/writer/files/letter.docx=check/letter.docx --add "$OSS_W/shop.xlsx=check/shop.xlsx" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
+    --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/typist=check/typist" --add "$OSS_W/hang=check/hang" --add "$OSS_W/shared=check/shared" --add "$OSS_W/shared.script=check/shared.script" --add "$OSS_W/eat=check/eat" --add tests/pdf/files/paper.pdf=check/paper.pdf --add "$OSS_W/form.pdf=check/form.pdf" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
     --add tests/crash/stopped=check/stopped --add "$OSS_W/mail.toml=check/mail.toml" \
     "$OSS_W/os" 2>&1)
 assert_eq "the disk is built" "0" "$?"
 [ -e "$OSS_W/os.img" ] || { echo "$oss_said" | tail -n 20; kill "$OSS_PRINTER"; end_suite; }
 # Where a program or a file of others is, the licence that lets us give it away has to be too.
-for path in $(cd tools/wifi/firmware && for f in *.bin *.ucode *.pnvm *-LICENSE.txt; do echo "tools/wifi/firmware/$f:usr/lib/firmware/$f"; done) \
-    tools/bluetooth/firmware/ibt-17-16-1.sfi:usr/lib/firmware/intel/ibt-17-16-1.sfi tools/bluetooth/firmware/ibt-LICENSE.txt:usr/lib/firmware/intel/ibt-LICENSE.txt \
+for path in tools/wifi/firmware/mt7601u.bin:usr/lib/firmware/mt7601u.bin tools/wifi/firmware/mt7601u-LICENSE.txt:usr/lib/firmware/mt7601u-LICENSE.txt \
+    tools/wifi/firmware/iwlwifi-QuZ-a0-jf-b0-77.ucode:usr/lib/firmware/iwlwifi-QuZ-a0-jf-b0-77.ucode tools/wifi/firmware/iwlwifi-LICENSE.txt:usr/lib/firmware/iwlwifi-LICENSE.txt \
     tools/video/AV1-PATENTS.txt:usr/share/licenses/av1/PATENTS.txt; do
     oss_image get "$OSS_W/os.img" "${path#*:}" "$OSS_W/got" > /dev/null 2>&1 && cmp "${path%:*}" "$OSS_W/got" || echo "${path#*:}"
 done > "$OSS_W/missing" 2>&1
-assert_eq "the files for chips that speak by radio and the licences are on it, unchanged" "" "$(cat "$OSS_W/missing")"
+assert_eq "the files for Wi-Fi chips and the licences are on it, unchanged" "" "$(cat "$OSS_W/missing")"
 
 mkfifo "$OSS_W/monitor"
 
@@ -324,19 +318,6 @@ oss_keys tab a d a spc shift-l tab tab 1 2 3 tab spc ctrl-s
 oss_check filled "what is typed into the form is saved"
 oss_keys ctrl-q
 oss_check closed "and closing it asks nothing"
-oss_check letter "the word processor opens a document out of Word"
-echo "screendump $OSS_W/letter.ppm" 2> /dev/null >&9
-oss_keys shift-h e l l o spc ctrl-s
-oss_check "letter written" "what is written there is saved"
-oss_keys ctrl-q
-oss_check "letter closed" "and closing it asks nothing"
-oss_check table "the spreadsheet opens a table"
-oss_keys down down a l l tab alt-equal ret
-echo "screendump $OSS_W/table.ppm" 2> /dev/null >&9
-oss_keys ctrl-s
-oss_check "table written" "a sum of its cells is saved"
-oss_keys ctrl-q
-oss_check "table closed" "and closing it asks nothing"
 oss_check letters "the file manager opens another folder"
 oss_keys ctrl-a ctrl-c ctrl-v
 oss_check copied "it copies a file"
@@ -429,44 +410,6 @@ oss_keys a d a shift-2 e x a m p l e dot o r g tab h e l l o tab t h e r e ctrl-
 oss_check "mail there" "what she writes to herself is sent, and comes at once"
 oss_keys alt-f4
 oss_check "mail closed" "the window closes"
-oss_check "tea soon" "she is reminded of an event with no window open"
-oss_keys meta_l-m
-oss_check "to the tea" "the reminder is where the others are"
-oss_keys delete
-oss_check calendar "the calendar opens"
-oss_keys f10 a ret
-oss_check accounts "its accounts are in the menu"
-oss_keys tab ret
-oss_check "add account" "there can be one more"
-oss_keys 1 0 dot 0 dot 2 dot 2 shift-semicolon
-oss_date=$(cat "$OSS_W/dates/port")
-for ((oss_i = 0; oss_i < ${#oss_date}; oss_i++)); do oss_keys "${oss_date:oss_i:1}"; done
-oss_keys tab a n a l y t i c a l tab a d a ret
-oss_check "which server" "it asks whether this is the right server"
-oss_keys tab tab ret
-oss_check "account there" "and says what is on it"
-oss_keys ret
-oss_check "calendars there" "what is on the server comes"
-oss_keys esc
-oss_check "at the days" "the dialog closes"
-oss_keys ctrl-n
-oss_check "new event" "she writes something down"
-# not into the calendar of this computer, but into the next one, which is on the server
-oss_keys l u n c h tab tab down shift-tab ret
-oss_check "written down" "and it is in the calendar"
-for ((oss_i = 0; oss_i < 300; oss_i++)); do grep -q "^PUT /ada/cal/" "$OSS_W/dates/log" && break; sleep 0.1; done
-assert_eq "it goes to the server by itself" "1" "$(grep -c "^PUT /ada/cal/" "$OSS_W/dates/log")"
-oss_keys alt-f4
-oss_check "calendar closed" "the window closes"
-oss_check contacts "the contacts open"
-oss_keys ctrl-n
-oss_check "new contact" "she writes down who somebody is"
-oss_keys b o b ret
-oss_check "bob there" "and he is in the list"
-for ((oss_i = 0; oss_i < 300; oss_i++)); do grep -q "^PUT /ada/people/" "$OSS_W/dates/log" && break; sleep 0.1; done
-assert_eq "and on the server" "1" "$(grep -c "^PUT /ada/people/" "$OSS_W/dates/log")"
-oss_keys alt-f4
-oss_check "contacts closed" "the window closes"
 oss_check "pictures shared" "programs and the window server share memory"
 oss_check "end it" "all of that is done"
 oss_now=$(date +%s)
@@ -508,13 +451,6 @@ oss_file home/ada/form.pdf > "$OSS_W/filled.pdf"
 assert_eq "the form has what was typed" "name: ada L code: 123 agree: yes" \
     "$("$OMG_NATIVE" tests/os-system/form.omg read "$OSS_W/filled.pdf" | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "and is still hers alone, with nothing left beside it" "-rw-r----- ada form.pdf" "$(oss_file check/form | awk '{ print $1, $3, $NF }')"
-oss_file home/ada/letter.docx > "$OSS_W/letter.docx"
-"$OMG_NATIVE" tools/apps/writer/convert.omg tests/writer/files/letter.docx "$OSS_W/before.txt" > /dev/null 2>&1
-"$OMG_NATIVE" tools/apps/writer/convert.omg "$OSS_W/letter.docx" "$OSS_W/after.txt" > /dev/null 2>&1
-assert_eq "the letter has it, and all that it had" "$(sed '1s/^/Hello /' "$OSS_W/before.txt")" "$(cat "$OSS_W/after.txt")"
-oss_file home/ada/shop.xlsx > "$OSS_W/shop.xlsx"
-assert_eq "the table has the sum, as a formula, and all that it had" "Formulas tea,3 milk,4 all,7" \
-    "$("$OMG_NATIVE" tools/apps/sheets/sheets.omg --anyway --to "$OSS_W/after.csv" "$OSS_W/shop.xlsx" 2>&1 | grep -o Formulas) $(tr '\r\n' '  ' < "$OSS_W/after.csv" | tr -s ' ' | sed 's/ $//')"
 assert_eq "the picture is of the whole screen, and hers" "1024x768 ada" \
     "$(oss_file check/screen.png | od -An -tu1 -j 16 -N 8 | awk '{ print $3 * 256 + $4 "x" $7 * 256 + $8 }') $(oss_file check/pictures | awk '{ print $3 }')"
 assert_eq "the commands about files do what GNU's do on Linux" "" \
@@ -538,7 +474,7 @@ assert_eq "it says what it is" "OMG-OS" "$(oss_file check/uname.out)"
 oss_reads=
 [ ${#oss_dots[@]} = 0 ] || oss_reads="ada:omg-reader "
 assert_eq "each program runs as who it should" \
-    "ada:edit ada:omg-agenda ada:omg-desktop ada:omg-keys ${oss_reads}ada:omg-shell ${oss_reads:+ada:omg-usb-talk }ada:settings names:namesd printers:omg-usb-news printers:omg-usb-printer root:crond root:init root:namesd root:omg-bluetooth root:omg-login root:omg-power root:omg-wifi root:timed sound:soundd" \
+    "ada:edit ada:omg-desktop ada:omg-keys ${oss_reads}ada:omg-shell ${oss_reads:+ada:omg-usb-talk }ada:settings names:namesd printers:omg-usb-news printers:omg-usb-printer root:crond root:init root:namesd root:omg-login root:omg-power root:omg-wifi root:timed sound:soundd" \
     "$(oss_file check/running | grep -v 'sys/\| ps$\| sh$\| as$\| sleep$' | sed 's/  */:/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "the service for names runs, and all programs ask it" "Others on the network find this computer as bare.local.
 Name servers: 10.0.2.3
@@ -586,7 +522,7 @@ if [ ${#oss_stick[@]} -gt 0 ]; then
         "$(oss_file check/stick.out | sed 's/^\(-rw[^ ]*\) .*/\1/' | tr '\n' ' ' | sed 's/ $//')"
     assert_eq "and she can write on it" "from Ada" "$(mcopy -n -i "$OSS_W/stick.img@@1M" ::/ada.txt - 2>&1)"
 fi
-assert_contains "she is told that the disk is nearly full" "MB of 1 GB" "$(oss_file check/disk)"
+assert_contains "she is told that the disk is nearly full" "MB of 79" "$(oss_file check/disk)"
 assert_contains "and that a program has nearly all of the memory" "eat has the most" "$(oss_file check/memory)"
 assert_eq "programs that all others need would have to end last" "init 0 omg-login -900 omg-desktop -900 omg-shell -500 soundd -500 settings 0" \
     "$(oss_file check/ranks | tr '\n' ' ' | sed 's/ $//')"
@@ -607,7 +543,6 @@ assert_eq "both are heard, and then three songs" "low yes, high yes" "$("$OSS_W/
 assert_contains "the kernel's messages are in a file" "RESULT PASS" "$(oss_file var/log/kernel.log)"
 assert_eq "the film player had nothing to complain about" "" "$(oss_file check/film.out)"
 assert_eq "her password for mails is in no file that others could read, and in no plain one" "-rw------- ada" "$(oss_file check/keys | awk '{ print $1, $3 }')$(oss_file check/mail.plain)"
-assert_eq "the command for calendars sees the same days" "Tea with Bob, lunch" "$(oss_file check/dates | grep -o -e 'Tea with Bob' -e lunch | sort | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
 assert_eq "no program of the desktop has failed" "" "$(oss_file var/log/desktop.log | grep -i 'traceback\|error\|started again')"
 
 section "OMG OS: the same disk again, from UEFI"
@@ -655,7 +590,6 @@ oss_check battery "the battery is in the bar"
 oss_check mails "her mails open with her own password: the command sends one and finds it"
 oss_check brightness "the notebook's keys and the bar change how bright the screen is"
 oss_check recorded "the bar shows a microphone as long as she records"
-oss_check dates "and so do her calendars on the server"
 oss_check joined "she joins a wireless network, and the bar says so"
 oss_check settings "the page about logging in from others opens"
 oss_keys tab spc
@@ -731,7 +665,6 @@ assert_eq "she has recorded silence, and somebody who is not at the computer not
 /tmp/ada.wav: 3.0 seconds, and nothing but silence
 record: only who sits at the computer may do that
 head: /dev/dsp: Permission denied" "$(oss_file check/recorded; oss_file check/overheard)"
-assert_contains "after the restart her calendars are in step without another question" "all is the same here and there" "$(oss_file check/sync)"
 assert_eq "its new name, for all who ask, and the rule that lets others in from the same network" "kitchen
 kitchen
 kitchen

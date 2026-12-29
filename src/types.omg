@@ -24,7 +24,11 @@ import "compiler.omg" as cc
 #        not known. An empty list is a dict that is no object.
 #   [I]  the type of a list's items, or false
 #   [V]  the type of a dict's values, or false
-#   [S]  what is known of a proc, or of a class as a value, or false
+#   [S]  what is known of a proc, or of a class as a value, or false. For a type like
+#        proc(Int): Int that is what it says of whatever is called (see signature)
+#   [5]  the type as it is written, if it has names for types in it, or ""
+#   [6]  of a comprehension, just where it stands: the type of its items. Nobody else
+#        has the list yet. A variable does not keep this.
 alloc K := 0
 alloc C := 1
 alloc I := 2
@@ -85,6 +89,7 @@ alloc here := false        # the proc being read
 alloc self_class := false
 alloc stored_names := {}   # every name that a field of anything may have
 alloc any_name := false    # may an object get a field whose name is computed?
+alloc method_names := {}   # and every name of a method or a static
 alloc plain_dicts := true  # is a dict that was written out never an object?
 
 # The same thing each time the program is read, in the order they are met.
@@ -103,7 +108,7 @@ proc wrong(node: List, text: String, always: Bool) {
     if reporting == false {
         return none
     }
-    alloc line := node[-1]
+    alloc line := cc.line_in(node[-1])
     if always and in_loop == false {
         append(failing, node)
     }
@@ -117,12 +122,20 @@ proc wrong(node: List, text: String, always: Bool) {
 # --- Types ------------------------------------------------------------------
 
 proc show(t: List): String {
+    if length(t) > 5 and t[5] != "" {
+        return t[5]
+    }
     if t[K] == ALL {
         return "Any"
     }
     alloc parts := []
     for i, name in KIND_NAMES {
         if (t[K] >> i) & 1 == 0 and (i != 5 or t[K] & BYTES == 0) {
+            continue
+        }
+        if i >= 6 and is_written(t[S]) {
+            # A dict that can be called, or a proc: one of them stands for both.
+            if i == 7 { append(parts, t[K] == NONE | PROC | DICT ? "(" + t[S].name + ")" : t[S].name) }
             continue
         }
         if i == 5 and t[K] & LISTS == BYTES {
@@ -154,7 +167,7 @@ proc same(a: Bool | List, b: Bool | List): Bool {
     if a[K] != b[K] or same(a[I], b[I]) == false or same(a[V], b[V]) == false {
         return false
     }
-    if (a[S] == false) != (b[S] == false) or a[S] != false and a[S].id != b[S].id {
+    if same_info(a[S], b[S]) == false {
         return false
     }
     if a[C] == false or b[C] == false {
@@ -171,8 +184,28 @@ proc same(a: Bool | List, b: Bool | List): Bool {
     return true
 }
 
+proc same_info(a: Bool | Dict, b: Bool | Dict): Bool {
+    if a == false or b == false {
+        return a == false and b == false
+    }
+    if is_written(a) == false or is_written(b) == false {
+        return a.id == b.id
+    }
+    if a.count != b.count or a.least != b.least or same(a.result, b.result) == false {
+        return false
+    }
+    for i, param in a.params {
+        if same(param, b.params[i]) == false {
+            return false
+        }
+    }
+    return true
+}
+
 # One or the other.
 proc join(a: List, b: List): List {
+    if length(a) > 6 { a := a[:5] }
+    if length(b) > 6 { b := b[:5] }
     if a[K] == 0 {
         return b
     }
@@ -200,7 +233,7 @@ proc join(a: List, b: List): List {
         special := b[S]
     } elif b[K] & (PROC | DICT) == 0 {
         special := a[S]
-    } elif a[S] != false and b[S] != false and a[S].id == b[S].id {
+    } elif a[S] != false and same_info(a[S], b[S]) {
         special := a[S]
     }
     return [a[K] | b[K], classes, inner(a, b, I, LISTS), inner(a, b, V, DICT), special]
@@ -243,7 +276,13 @@ proc is_related(a: Dict, b: Dict): Bool {
 # Can no value be of both types?
 proc clash(t: List, want: List): Bool {
     alloc both := t[K] & want[K]
-    if t[K] == 0 or both & (ALL - LISTS - DICT) != 0 {
+    if t[K] == 0 or both & (ALL - LISTS - DICT - PROC) != 0 {
+        return false
+    }
+    if is_written(want[S]) {
+        if both & (PROC | DICT) != 0 and call_fault(t, want) == "" { return false }
+        both := both & LISTS
+    } elif both & PROC != 0 {
         return false
     }
     if both & LISTS != 0 {
@@ -276,12 +315,94 @@ proc clash(t: List, want: List): Bool {
     return true
 }
 
+# A type like proc(Int): Int says what a call takes and gives, whatever is called.
+proc is_written(info: Bool | Dict): Bool {
+    return info != false and info.id == 0 and has_key(info, "written")
+}
+
+# Why a value of type `t` breaks what `want`, a type like proc(Int): Int, says of it.
+# "" when it does not, or when that is not known. Nothing tests this while the program
+# runs, except that it can be called.
+proc call_fault(t: List, want: List): String {
+    alloc says := want[S]
+    alloc info := t[S]
+    if info == false {
+        if t[K] & (PROC | DICT) != DICT or t[C] == false or length(t[C]) == 0 { return "" }
+        for c in t[C] {
+            alloc calls := methods_of(c, "__call__")
+            if calls == false or length(calls) > 0 { return "" }
+        }
+        return "it has no method __call__"
+    }
+    if info.what == "class" {
+        info := maker(info)
+        if info == false { return "" }
+    }
+    if says.count < info.least or says.count > info.count {
+        return "it takes " + count_of(info)
+    }
+    for i, gets in says.params {
+        if gets != false and info.params[i] != false and clash(gets, info.params[i]) {
+            return "its argument " + (i + 1) + " must be " + show(info.params[i])
+        }
+    }
+    if says.result != false and info.result != false and clash(info.result, says.result) {
+        return "it gives " + show(info.result)
+    }
+    return ""
+}
+
+proc count_of(info: Dict): String {
+    alloc range := info.least == info.count ? "" : info.least + " to "
+    return range + info.count + " argument" + (info.count == 1 and info.least == 1 ? "" : "s")
+}
+
+# A class as what is called to make an object. False when not all is known of it.
+proc maker(c: Dict): Bool | Dict {
+    alloc up := c
+    loop up != false {
+        if up == none { return false }
+        if has_key(up.methods, "init") {
+            alloc init := up.methods["init"]
+            return {what: "proc", id: 0, name: c.name, params: init.params, least: init.least, count: init.count, result: [DICT, [c], false, false, false]}
+        }
+        up := up.parent
+    }
+    return {what: "proc", id: 0, name: c.name, params: [], least: 0, count: 0, result: [DICT, [c], false, false, false]}
+}
+
+# What is inside of a type is worked out this deep. A type can be inside of itself.
+alloc DEEPEST := 3
+alloc deep := 0
+
+proc within(type: Bool | List): Bool | List {
+    if type == false or deep == DEEPEST { return false }
+    deep += 1
+    alloc t := meaning(type)
+    deep -= 1
+    return t
+}
+
 # The type that is written in the program (see parse_type in compiler.omg).
 proc meaning(type: Bool | List): Bool | List {
     if type == false {
         return false
     }
+    alloc text := type[4]
+    alloc named := [c for c in type[1] if cc.cc_declared_type(c, type[7]) != false]
+    type := cc.cc_opened(type)
     alloc kinds := type[0]
+    alloc says := false
+    if kinds & cc.TY_CALLED != 0 {
+        if kinds & DICT == 0 and length(type[1]) == 0 and type[6] != false {
+            alloc params := [within(p) for p in type[6][0]]
+            says := {
+                what: "proc", id: 0, written: true, name: type[6][2], params: params,
+                least: length(params), count: length(params), result: within(type[6][1])
+            }
+        }
+        kinds := kinds & ALL | DICT
+    }
     alloc classes := false
     if length(type[1]) > 0 {
         if kinds & DICT == 0 {
@@ -299,8 +420,10 @@ proc meaning(type: Bool | List): Bool | List {
     }
     # What an object has in its fields is not known, also not when the value
     # may be a dict of something instead.
-    alloc values := length(type[1]) > 0 ? false : meaning(type[3])
-    return [kinds, classes, kinds & LISTS == BYTES ? T_INT : meaning(type[2]), values, false]
+    alloc values := length(type[1]) > 0 or type[0] & cc.TY_CALLED != 0 ? false : within(type[3])
+    alloc out := [kinds, classes, kinds & LISTS == BYTES ? T_INT : within(type[2]), values, says]
+    if length(named) > 0 { append(out, text) }
+    return out
 }
 
 # --- Variables ----------------------------------------------------------------
@@ -399,6 +522,13 @@ proc expect(type: List, want: List, what: String, place: List, value: Bool | Lis
         }
         return none
     }
+    if value != false and length(type) > 6 {
+        alloc inner := value[0] == "list_comp" ? want[I] : want[V]
+        if inner != false {
+            expect_tested(type[6], inner, (value[0] == "list_comp" ? "an item of " : "a value of ") + what, value, false)
+        }
+        return none
+    }
     # Of a class it is tested what an object is, of a list never what is in it.
     expect_tested(type, want, what, place, want[C] != false and type[K] & want[K] & LISTS == 0)
 }
@@ -406,7 +536,8 @@ proc expect(type: List, want: List, what: String, place: List, value: Bool | Lis
 proc expect_tested(type: List, want: List, what: String, place: List, always: Bool) {
     if clash(type, want) {
         if always == false { broken_type := true }
-        wrong(place, what + " must be " + show(want) + ", not " + show(type), always)
+        alloc why := is_written(want[S]) and type[K] & want[K] & LISTS == 0 ? call_fault(type, want) : ""
+        wrong(place, what + " must be " + show(want) + ", not " + show(type) + (why == "" ? "" : ": " + why), always)
     }
 }
 
@@ -634,6 +765,13 @@ proc builtin_type(name: String): List {
     }
     builtin_types[name] := [params, needed, result]
     return builtin_types[name]
+}
+
+# The builtin itself, as in list.map(words, length).
+proc builtin_value(name: String): List {
+    if has_key(BUILTINS, name) == false { return [PROC, false, false, false, false] }
+    alloc [params, least, result] := builtin_type(name)
+    return [PROC, false, false, false, {what: "proc", id: 0, written: true, name: name, params: params, least: least, count: length(params), result: result}]
 }
 
 proc call_builtin_named(name: String, args: [List], types: [List], place: List): List {
@@ -939,9 +1077,7 @@ proc call_known(infos: Bool | [Dict], args: [List], types: [List], place: List):
     alloc first := infos[0]
     alloc fitting := [i for i in infos if i.least <= length(types) and length(types) <= i.count]
     if length(fitting) == 0 {
-        alloc plural := first.count == 1 and first.least == 1 ? "" : "s"
-        alloc range := first.least == first.count ? "" : first.least + " to "
-        wrong(place, called(first) + " takes " + range + first.count + " argument" + plural + ", not " + length(types), true)
+        wrong(place, called(first) + " takes " + count_of(first) + ", not " + length(types), true)
         return result
     }
     if length(infos) == 1 {
@@ -952,6 +1088,36 @@ proc call_known(infos: Bool | [Dict], args: [List], types: [List], place: List):
         }
     }
     return result
+}
+
+# Call something of a type like proc(Int): Int. What the type says is only looked at
+# here: the program runs the call, and what it calls may take other things too.
+proc call_written(says: Dict, args: [List], types: [List], place: List): List {
+    alloc result := says.result == false ? T_ANY : says.result
+    for a in args {
+        if a[0] == "spread" { return result }
+    }
+    if length(types) < says.least or length(types) > says.count {
+        broken_type := true
+        wrong(place, called_there(place) + " takes " + count_of(says) + ", not " + length(types), false)
+        return result
+    }
+    for i, t in types {
+        alloc want := says.params[i]
+        if want == false { continue }
+        alloc what := "argument " + (i + 1) + " of " + called_there(place)
+        if t[K] & want[K] != 0 and args[i][0] in ["list", "dict"] {
+            expect(t, want, what, args[i], args[i])
+        } else {
+            expect_tested(t, want, what, place, false)
+        }
+    }
+    return result
+}
+
+proc called_there(place: List): String {
+    alloc callee := place[1]
+    return callee[0] == "id" ? callee[1] + "()" : callee[0] == "dot" ? callee[2] + "()" : "the proc"
 }
 
 proc called(info: Dict): String {
@@ -1011,11 +1177,16 @@ proc call(node: List): List {
     }
     # The text of a name calls the proc with that name.
     if t[K] != 0 and t[K] & (PROC | DICT | STRING) == 0 {
+        # `x[name]` can be a method when x is an object, whatever its values are.
+        if callee[0] == "index" and length(method_names) > 0 and expr(callee[1])[K] & DICT != 0 { return T_ANY }
         wrong(node, show(t) + " cannot be called", true)
         return T_NOTHING
     }
     if t[S] == false {
         return T_ANY
+    }
+    if is_written(t[S]) {
+        return t[K] & STRING == 0 ? call_written(t[S], args, types, node) : T_ANY
     }
     if t[S].what == "class" {
         return t[K] == DICT ? new_object(t[S], args, types, node) : T_ANY
@@ -1069,7 +1240,7 @@ proc go_through(var1: String | List, var2, t: List, place: List) {
     in_loop := outer
 }
 
-proc comprehension(var1: String | List, var2: Bool | String | List, iter: List, cond: Bool | List, parts: [List], place: List) {
+proc comprehension(var1: String | List, var2: Bool | String | List, iter: List, cond: Bool | List, parts: [List], types: Bool | {List}, place: List): List {
     alloc t := expr(iter)
     proc make() {
         alloc scope := {}
@@ -1078,15 +1249,21 @@ proc comprehension(var1: String | List, var2: Bool | String | List, iter: List, 
         }
         return scope
     }
-    append(scopes, again(make))
+    alloc scope := again(make)
+    if types != false {
+        for name, type in types { scope[name] := variable(meaning(type), true) }
+    }
+    append(scopes, scope)
     go_through(var1, var2, t, place)
     if cond != false {
         expr(cond)
     }
+    alloc item := T_NOTHING
     for p in parts {
-        expr(p)
+        item := expr(p)
     }
     scopes := scopes[0:length(scopes) - 1]
+    return [length(parts) == 1 ? LIST : DICT, false, false, false, false, "", item]
 }
 
 # `{value:format}` in an f-string (see read_format in compiler.omg).
@@ -1127,6 +1304,11 @@ proc expr(node: List): List {
         case "self" { return self_class == false ? T_ANY : self_class }
         case "id" {
             alloc var := lookup(node[1])
+            if var == false and calls_builtin(node[1]) { return builtin_value(node[1]) }
+            return var == false ? T_ANY : var.type
+        }
+        case "global" {
+            alloc var := top_of_file(node)
             return var == false ? T_ANY : var.type
         }
         case "bin" {
@@ -1242,12 +1424,10 @@ proc expr(node: List): List {
         return a[K] == ALL ? T_ANY : rest == 0 ? (a[K] == 0 ? T_NOTHING : b) : join([rest, a[C], a[I], a[V], a[S]], a[K] & NONE == 0 ? T_NOTHING : b)
     }
     if kind == "list_comp" {
-        comprehension(node[2], node[3], node[4], node[5], [node[1]], node)
-        return T_LIST
+        return comprehension(node[2], node[3], node[4], node[5], [node[1]], cc.types_in(node, 6), node)
     }
     if kind == "dict_comp" {
-        comprehension(node[3], node[4], node[5], node[6], [node[1], node[2]], node)
-        return T_DICT
+        return comprehension(node[3], node[4], node[5], node[6], [node[1], node[2]], cc.types_in(node, 7), node)
     }
     if kind == "anon_func" {
         alloc info := proc_info("", node[1], sig_at(node, 4))
@@ -1273,10 +1453,16 @@ proc field(node: List): List {
     return field_of(expr(node[1]), node)
 }
 
+# The variable that a name in the declaration of a type means (see cc_opened).
+proc top_of_file(node: List): Bool | Dict {
+    if has_key(files, node[2]) == false or has_key(files[node[2]].scope, node[1]) == false { return false }
+    return files[node[2]].scope[node[1]]
+}
+
 # The variables of the file that an expression names, or false.
 proc module_of(node: List): Bool | {Dict} {
-    if node[0] == "id" {
-        alloc var := lookup(node[1])
+    if node[0] == "id" or node[0] == "global" {
+        alloc var := node[0] == "id" ? lookup(node[1]) : top_of_file(node)
         if var != false and has_key(var, "file") {
             return files[var.file].scope
         }
@@ -1301,13 +1487,21 @@ proc field_of(t: List, node: List): List {
         }
         return T_ANY
     }
-    return t[K] == DICT and t[V] != false ? t[V] : T_ANY
+    return t[K] == DICT ? value_named(t, name) : T_ANY
+}
+
+# What a dict of the type t has under a name. An object is a dict too: a {Int} can
+# be one, and then its methods are no Int.
+proc value_named(t: List, name: String): List {
+    if t[V] == false or name[:2] == "__" or not plain_dicts or has_key(method_names, name) { return T_ANY }
+    return t[V]
 }
 
 # `x[i]`
 proc item(node: List): List {
     alloc t := expr(node[1])
     alloc at := expr(node[2])
+    if t[K] == DICT and node[2][0] == "str" { return value_named(t, node[2][1]) }
     return item_type(t, at, node)
 }
 
@@ -1364,7 +1558,7 @@ proc statement(stmt: List) {
         }
         case "attr_assign", "aug_attr_assign" {
             alloc t := expr(stmt[1])
-            expr(stmt[-2])
+            expr(kind == "attr_assign" ? stmt[3] : stmt[4])
             if module_of(stmt[1]) != false {
                 wrong(stmt, "nothing can be stored into the module " + stmt[1][1], true)
             } elif t[K] != 0 and t[K] & DICT == 0 {
@@ -1374,7 +1568,7 @@ proc statement(stmt: List) {
         case "index_assign", "aug_index_assign" {
             alloc t := expr(stmt[1])
             alloc at := expr(stmt[2])
-            alloc v := expr(stmt[-2])
+            alloc v := expr(kind == "index_assign" ? stmt[3] : stmt[4])
             if module_of(stmt[1]) != false {
                 wrong(stmt, "nothing can be stored into the module " + stmt[1][1], true)
             }
@@ -1495,6 +1689,10 @@ proc note_names(node) {
             if node[2] == "__class__" {
                 plain_dicts := false
             }
+        } elif kind == "class" and length(node) > 6 {
+            for some in [node[5], node[6]] {
+                if type_of(some) == 5 { for m in some { if type_of(m) == 5 and length(m) > 0 { method_names["" + m[0]] := true } } }
+            }
         } elif kind == "dict" and type_of(node[1]) == 5 {
             for pair in node[1] {
                 if type_of(pair) != 5 or length(pair) == 0 {
@@ -1548,6 +1746,7 @@ proc check(units: [List]): [String] {
     broken_type := false
     stored_names := {}
     any_name := false
+    method_names := {}
     plain_dicts := true
     for unit in units {
         alloc scope := declared_here(cc.cc_collect_top_names(unit[1]))

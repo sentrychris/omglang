@@ -1,6 +1,7 @@
 # 01 · Quickstart
 
-You'll be running and compiling OMG programs in five minutes.
+OMG on every system, and its commands. If you have never used OMG, begin with
+[first steps](guide/01-first-steps.md) in the guide and come back when you need more.
 
 ## Prerequisites
 
@@ -70,7 +71,6 @@ omg --build foo.omg foo   # Build a standalone executable
 
 ## A bigger example
 
-<!-- omg: not on a page -->
 ```omg
 ;;;omg
 
@@ -100,10 +100,10 @@ omg --build calc.omg calc
 # → 2 ** 10 = 1024
 ```
 
-The resulting `calc` is about 32 KB and depends on nothing: on Linux
+The resulting `calc` is about 60 KB and depends on nothing: on Linux
 it is a static ELF file that talks to the kernel directly, on Windows
 a `.exe` that needs only `kernel32.dll`. Copy it to another machine
-and it runs. (A program that loads [shared libraries](03-language-tour.md#built-in-functions)
+and it runs. (A program that loads [shared libraries](built-in-functions.md#libraries-written-in-c)
 with `ffi_open` needs them, and the C library, where it runs.)
 
 ## Building for the other system
@@ -121,12 +121,13 @@ Without `--target` you get a program for the system you are on.
 `--target c` generates C and hands it to `cc` (GCC or Clang from
 MinGW-w64 on Windows). It is how OMG reaches systems the machine-code
 back end does not cover, and a second opinion on it where it does.
+`CC` names another compiler and `CFLAGS` more options for it, behind the
+`-O3` it always gets: `CC=clang CFLAGS="-O1 -g" omg --build calc.omg calc --target c`. With
+`-O0` procs that call each other at their end without limit run out of stack.
 
 ## Standard library imports
 
-OMG ships a 20-module, zero-dependency standard library under `std/`
-(`str`, `list`, `dict`, `math`, `path`, `test`, `json`, `bytes`,
-`crypto`, `csv`, `regex`, `cli`, `heap`, `set`, `url`, `toml`, `process`). Import
+The [standard library](std/README.md) comes with OMG. Import
 any module with `import "std/<name>" as <alias>` (the `.omg` suffix is
 optional):
 
@@ -145,7 +146,7 @@ emit {msg: "hello", sha256: digest[:16]} |> json.pretty(2)
 # Evaluate an inline snippet
 omg -e 'emit [x ** 2 for x in 1..=5]'
 
-# Static-check without running (undefined names, static-module exports/arity)
+# Check without running (fields, kinds of values, numbers of arguments)
 omg --check foo.omg
 
 # Format source files (add --check to verify without modifying)
@@ -160,7 +161,7 @@ omg foo.omg [args...]
 
 # Build an executable (for this system, or name another)
 omg --build foo.omg [out_name]
-omg --build foo.omg [out_name] --target windows-x64     # or linux-x64, linux-arm64, macos-arm64
+omg --build foo.omg [out_name] --target windows-x64     # or linux-x64, linux-arm64, macos-arm64, macos-x64
 omg --build --many list out     # several programs in one file (below)
 
 # Just compile to bytecode (skip execution)
@@ -226,18 +227,19 @@ have pages of 4, 16 or 64 KB.
 
 ## macOS
 
-On a Mac with one of Apple's processors (M1 and later, macOS 11 or later) it
-is the same: take `omg-VERSION-macos-arm64.tar.gz` of a release, or make one
-wherever `omg` runs.
+On a Mac it is the same: take `omg-VERSION-macos-arm64.tar.gz` of a release for one of
+Apple's processors (M1 and later, macOS 11 or later), `omg-VERSION-macos-x64.tar.gz` for
+one of Intel's (macOS 10.15 or later), or make one wherever `omg` runs.
 
 ```sh
-bin/omg --build src/omg.omg omg-mac --target macos-arm64
+bin/omg --build src/omg.omg omg-mac --target macos-arm64     # or macos-x64
 ```
 
 As `bin/omg` it does all that it does on Linux but show windows and play sound,
 and `scripts/build.sh` rebuilds it. No Xcode and no C compiler are needed. What
 it builds is signed as Apple's linker signs a program, without a name, and
-runs on any such Mac.
+runs on any such Mac. A Mac with an Apple processor also runs what was built
+for Intel's, through Rosetta.
 
 macOS stops a program without a name that a *browser* has downloaded, `omg`
 from a release as well. This tells it that you want this one:
@@ -246,12 +248,10 @@ from a release as well. This tells it that you want this one:
 xattr -d com.apple.quarantine bin/omg
 ```
 
-A Mac with an Intel processor is one of the other systems.
-
 ## Other systems
 
-The machine-code back end covers Linux on x86-64 and 64-bit ARM, Windows on
-x86-64, and macOS on 64-bit ARM. Anywhere else `omg` is built through C, and `--build`
+The machine-code back end covers Linux and macOS on x86-64 and 64-bit ARM, and
+Windows on x86-64. Anywhere else `omg` is built through C, and `--build`
 there goes through the C compiler too. You need a first `omg` to start
 from, and there are two ways to get one.
 
@@ -263,6 +263,9 @@ bin/omg --emit-c src/omg.omg omg.c       # on Linux or Windows
 cc -O3 -w omg.c -o bin/omg -lm           # on the other system
 scripts/build.sh                         # from now on it rebuilds itself
 ```
+
+The second line takes about a quarter of an hour with gcc 13. With `-O1` it
+is done in a third of the time, and `omg` is about a tenth slower.
 
 The file has no dependencies beyond the C library. CI tries exactly
 this on macOS, and keeps the `omg.c` it wrote as an artifact
@@ -283,6 +286,6 @@ Don't commit it back over the checked-in Linux one.
 
 ## Where to go next
 
-- New to OMG as a **language**? → [03-language-tour.md](03-language-tour.md)
+- New to OMG as a **language**? → [the guide](guide/README.md), or [all of it on one page](03-language-tour.md)
 - Want to know **how this all works**? → [02-architecture.md](02-architecture.md)
 - Something **broke**? → [07-debugging.md](07-debugging.md)

@@ -1,10 +1,9 @@
-<!-- Translated from English page fea30589. -->
+<!-- Translated from English page b3a687d9. -->
 
 # Películas
 
 Reproduce películas con su sonido y sus subtítulos: archivos que terminan en `.mp4`, `.mov`,
 `.mkv` o `.webm`.
-También grabaciones de televisión y de videocámaras: `.ts`, `.mts` y `.m2ts`.
 
 Abra una con dos clics en [Archivos](files.md), suéltela sobre la ventana, o pulse `Ctrl+O`.
 Cuando vuelve a abrir una película, continúa donde la dejó.
@@ -40,5 +39,5 @@ empiezan; `PageDown` va al siguiente, `PageUp` al anterior, y el menú los tiene
 - `Home`: el principio
 - `Q`: cierra la ventana
 
-Conoce imágenes en H.264, MPEG-2, VP8, VP9 y AV1, y sonido en AAC, AC-3, MP3, MP2, Opus, Vorbis y FLAC. Las canciones
+Conoce imágenes en H.264, VP8, VP9 y AV1, y sonido en AAC, AC-3, MP3, Opus, Vorbis y FLAC. Las canciones
 son para [Música](music.md).

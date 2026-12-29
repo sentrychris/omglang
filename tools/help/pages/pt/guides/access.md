@@ -1,4 +1,4 @@
-<!-- Translated from English page ea59f828. -->
+<!-- Translated from English page 0f64cedc. -->
 
 # Ver, ouvir e manusear
 
@@ -42,12 +42,6 @@ Num computador novo o leitor também ajuda nos primeiros passos: pressione as te
 - `Ctrl+Shift+H`: uma lista dos títulos; `Enter` vai a um deles
 - `F7`: um cursor na página, que as setas movem pelo texto
 - `H`, `Shift+H`, `1` a `6`: com o cursor, para o título seguinte, o anterior, o seguinte desse nível
-
-### Cartas em papel
-
-Com um scanner, o computador lê uma carta para você. Abra [Digitalizar](../programs/scan.md),
-digitalize a página e vá até ela com `Tab`: o leitor de tela diz o que está escrito. Ele faz o
-mesmo com arquivos PDF que são só imagens, em [Documentos](../programs/documents.md).
 
 ## Sem mouse
 

@@ -25,7 +25,8 @@ Nobody has to approve a design or a plan.
    it. Add a [decision record](docs/adr/README.md) when later work has
    to live with your choice.
 4. Open a pull request when it is finished, not before: every push takes
-   twenty machines for a quarter of an hour. Say in its description what
+   twenty machines for a quarter of an hour. Before that, `scripts/try.sh`
+   tests a branch on Windows, ARM and macOS. Say in its description what
    changed for the changelog and the ratings in `STATUS.md`.
 5. **Pull requests go in by their number, lowest first.** When yours is
    the lowest open one, rebase it on main, and merge it once somebody
@@ -33,6 +34,11 @@ Nobody has to approve a design or a plan.
    for a decision record at this last rebase. If it is the lowest and has
    to wait, put `waits: ` before its title, and the next one may pass.
    Then take the next item.
+6. A pull request that touches only the language (`src/`, `bin/`, `std/`,
+   `docs/` and their tests) runs fewer tests before the merge, and `main`
+   runs the rest right after it ([ADR 94](docs/adr/0094-the-language-is-tested-first.md)).
+   So keep changes to the language and to programs apart. **When `main`
+   is red, merge nothing but the repair.**
 
 Never claim more than you tested. Ask a person only for what an agent
 cannot do: secrets, money, accounts, real hardware, and steps outside
@@ -154,12 +160,10 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `tools/os/` | OMG OS: kernel and drivers in raw mode, builder, installer |
 | `tools/desktop/`, `tools/ui/`, `tools/draw/`, `tools/apps/`, `tools/speech/`, `tools/typing/` | Its desktop: window server, shell, sound server, screen reader; the toolkit; the drawing library; the applications; the voice; Chinese, Japanese and Korean from the keyboard |
 | `tools/init/`, `tools/login/`, `tools/shell/`, `tools/unix/`, `tools/backup/`, `tools/power/` | Its first program, users and passwords, the command shell, commands, backups, batteries and lids |
-| `tools/sheet/` | Books of sheets: cells, 497 functions, undo, `.xlsx`, `.ods` and `.csv`, for the spreadsheet in `tools/apps/sheets/` |
 | `tools/lsp/`, `tools/debugger/` | For who writes programs in OMG: the language server and the debugger, for editors and as commands |
 | `tools/usb/` | Files of cameras and phones on USB |
 | `tools/camera/` | Webcams: the driver as a program, the command `camera` and the window |
 | `tools/touchpad/` | Touchpads of notebooks on I2C, as a program: the controller, HID over I2C, what fingers mean |
-| `tools/bluetooth/` | Keyboards and mice on Bluetooth, as a program: the adapter, HCI, pairing, HID |
 | `tools/wifi/` | Wireless networks, as a program: the adapter, 802.11, WPA2 and WPA3 |
 | `tools/` | Other large programs in OMG: HTTP server, SQL database, video player, readers for music files (`tools/audio`), web browser with its own JavaScript engine and TLS, the `nano` editor |
 | `docs/` | The human manual, numbered `01` to `12`; `docs/adr/` decisions, `docs/engineering/` dated notes |

@@ -129,7 +129,7 @@ that comes out in QEMU.
   build ([ADR 43](adr/0043-h265-is-left-out-of-builds.md)), the licence of
   AV1's patents lies beside the decoder
   ([Patents](10-video.md#patents)), and MediaTek's file for the Wi-Fi chip
-  and Intel's for its cards and for Bluetooth come with OMG OS, because
+  and Intel's for its cards come with OMG OS, because
   [their licences allow that](../tools/wifi/firmware/README.md).
 - **The key for updates**, as above, and any later version.
 
@@ -138,7 +138,6 @@ that comes out in QEMU.
 | What | Branch | What to do with it |
 | ---- | ------ | ------------------ |
 | `Intl` for scripts in the browser, half done (T29) | `claude/project-thread-2auooj` | Go on with it: its guide says what is missing. nodejs.org and archive.org stop without it |
-| Presentations (G68): `.pptx` and `.odp` read and drawn, `.pptx` written; no window yet | `claude/project-thread-e5yw0n` | Go on with it: [its guide](https://github.com/sentrychris/omglang/blob/claude/project-thread-e5yw0n/tools/apps/slides/README.md) says how it works, how good it is and what comes next. [ADR](adr/README.md) 70 is kept free for it. Its first commits also teach printing to draw shapes and gradients, and the word processor to read files of OpenOffice.org 2 |
 | The workbench: scripts that the browser, films, commands, emulators and the kernel were compared with others by | `claude/project-thread-mxjy9a`, in [`tests/workbench/`](https://github.com/sentrychris/omglang/tree/claude/project-thread-mxjy9a/tests/workbench) | Not for `main`: made for one use on one machine. Its README says what each folder is for |
 | The same for the network, beside Linux | `claude/net-workbench-17982891247877`, in `tests/workbench/network/` | As above |
 

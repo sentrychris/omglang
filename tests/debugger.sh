@@ -79,7 +79,7 @@ The program has ended." "$("$DB/bin/omg-debug" $vm -c "x" -c next -c "x" -c go "
             corpus_place "$DB_D"
             cp -r std "$DB_D/"               # some import ../../std/list.omg
             # Without those that take seconds.
-            files=$(ls tests/conformance/*.omg | grep -v '/\(deep_values\|bytes_shared\|stdlib_time\|int_edges\|large_lists\)\.omg' | awk "NR % 4 == ${name#same}")
+            files=$(ls tests/conformance/*.omg | grep -v '/\(deep_values\|bytes_shared\|stdlib_long\|stdlib_time\|int_edges\|large_lists\)\.omg' | awk "NR % 4 == ${name#same}")
             db_run "$how: $(wc -w <<< "$files" | tr -d ' ') programs do the same as without the debugger" "$DB/bin/inside_test" "$DB/bin/omg-debug" "$DB_D" $files
             ;;
         window)

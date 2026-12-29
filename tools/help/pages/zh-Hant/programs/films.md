@@ -1,8 +1,8 @@
-<!-- Translated from English page fea30589. -->
+<!-- Translated from English page b3a687d9. -->
 
 # 影片
 
-播放帶有聲音和字幕的影片：以`.mp4`、`.mov`、`.mkv`或`.webm`結尾的檔案。也播放電視和攝影機的錄影：`.ts`、`.mts`和`.m2ts`。
+播放帶有聲音和字幕的影片：以`.mp4`、`.mov`、`.mkv`或`.webm`結尾的檔案。
 
 在[檔案](files.md)中按兩下影片，把它拖放到視窗上，或按`Ctrl+O`開啟。再次開啟一部影片時，會從您上次停下的地方繼續。
 
@@ -31,4 +31,4 @@
 - `Home`: 開頭
 - `Q`: 關閉視窗
 
-它支援 H.264、MPEG-2、VP8、VP9 和 AV1 的畫面，以及 AAC、AC-3、MP3、MP2、Opus、Vorbis 和 FLAC 的聲音。歌曲請用[音樂](music.md)。
+它支援 H.264、VP8、VP9 和 AV1 的畫面，以及 AAC、AC-3、MP3、Opus、Vorbis 和 FLAC 的聲音。歌曲請用[音樂](music.md)。

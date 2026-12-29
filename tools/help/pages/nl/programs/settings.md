@@ -1,4 +1,4 @@
-<!-- Translated from English page f7c98521. -->
+<!-- Translated from English page a9a9cec5. -->
 
 # Instellingen
 
@@ -18,8 +18,6 @@ geluid, het netwerk en de mensen.
   microfoon staat, welke het is, en welke programma’s meeluisteren
 - **Netwerk**: hoe de computer verbonden is, en de draadloze netwerken; het adres komt van de
   router, of u typt het
-- **Bluetooth**: welke toetsenborden, muizen, koptelefoons en luidsprekers zonder kabel deze computer
-  kent, en andere in de buurt
 - **Firewall**: wie deze computer mag bellen, en wie de laatste tijd is afgewezen. ‘Toelaten…’ maakt van een
   daarvan een regel
 - **Op afstand aanmelden**: of anderen zich hier met [ssh](../commands/ssh.md) kunnen aanmelden, wie, waarvandaan en met

@@ -1,10 +1,10 @@
-<!-- Translated from English page 241e4f17. -->
+<!-- Translated from English page 02e088d9. -->
 
 # Drucken
 
 Druckt Texte, Bilder und Dokumente und zeigt die Drucker und was auf sie wartet.
 
-„Drucken …“ steht im Menü „Datei“ des [Texteditors](edit.md) und der [Textverarbeitung](writer.md), in [Bilder](pictures.md) und in
+„Drucken …“ steht im Menü „Datei“ des [Texteditors](edit.md), in [Bilder](pictures.md) und in
 [Dokumente](documents.md), und auch `Ctrl+P` öffnet es. Das Fenster zeigt jede Seite so, wie sie
 aus dem Drucker kommen wird.
 

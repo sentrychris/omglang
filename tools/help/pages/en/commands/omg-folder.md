@@ -43,8 +43,6 @@ have copied something to it.
 
 - On a folder with `smb://` files have no rights of their own, and no second names
 - Such a folder cannot be renamed while a file in it is open
-- Names with more than 255 bytes, such as 86 Chinese characters, are too long for a directory here. They are
-  cut, and end with `~`, a number and their ending. Over there they stay as they are
 - Files on a camera or a phone have no rights and links, and nobody can set their times
 
 ## Example

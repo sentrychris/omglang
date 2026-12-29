@@ -49,18 +49,16 @@ mkfifo "$OSI_W/monitor"
 
 # A disk with a stand-in for another system, before and behind its free space. OMG OS
 # goes there only on a computer that has started from UEFI.
-# The free space has to be more than twice as large as the system, or the installer offers
-# to erase the disk only.
 osi_ovmf="${OMG_OS_OVMF:-}"
 for osi_f in /usr/share/ovmf/OVMF.fd /usr/share/qemu/OVMF.fd \
     /usr/share/edk2/ovmf/OVMF.fd /usr/share/edk2/x64/OVMF.fd; do
     [ -z "$osi_ovmf" ] && [ -f "$osi_f" ] && osi_ovmf="$osi_f"
 done
 if [ -n "$osi_ovmf" ] && command -v sfdisk > /dev/null; then
-    truncate -s 2400M "$OSI_W/shared.img"
-    printf '%s\n' 'label: gpt' 'start=2048,size=16384,type=U' 'start=4894720,size=16384,type=L' |
+    truncate -s 1500M "$OSI_W/shared.img"
+    printf '%s\n' 'label: gpt' 'start=2048,size=16384,type=U' 'start=3051520,size=16384,type=L' |
         sfdisk -q "$OSI_W/shared.img"
-    for osi_at in 2048 4894720; do
+    for osi_at in 2048 3051520; do
         head -c $((16384 * 512)) /dev/urandom | dd of="$OSI_W/shared.img" bs=512 seek=$osi_at conv=notrunc status=none
     done
     cp --sparse=always "$OSI_W/shared.img" "$OSI_W/before.img"
@@ -171,7 +169,7 @@ assert_eq "its login screen has the language and the keyboard of the installer, 
 
 if [ -n "$osi_ovmf" ]; then
     assert_contains "nothing is wrong with the one in the free space" "0 problems" "$("$OSI_W/image" check "$OSI_W/shared.img" 2>&1)"
-    for osi_at in 2048 4894720; do
+    for osi_at in 2048 3051520; do
         assert_eq "the other system's partition at $osi_at is as it was" "same" \
             "$(cmp -n $((16384 * 512)) -i $((osi_at * 512)) "$OSI_W/shared.img" "$OSI_W/before.img" 2>&1 && echo same)"
     done

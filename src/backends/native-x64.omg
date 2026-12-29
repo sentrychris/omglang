@@ -134,6 +134,8 @@ proc x_reset() {
     x_iat := []
     x_host_bss := 0
     x_frames := []
+    x_place := none
+    x_returns := []
     if x_arm { arm.begin(x_code, x_labels) }
 }
 
@@ -922,24 +924,48 @@ proc x_patch_short(mark: Int) {
     x_code[mark] := d
 }
 
+# Where the program is that is compiled, [file, place], or none in what is no program's. A
+# traceback is made of the places that calls come back to, so each call says where that is.
+alloc x_place: List? := none
+alloc x_returns := []          # flat: the offset behind the call, its x_place
+
+proc x_called() {
+    if x_place != none {
+        append(x_returns, length(x_code))
+        append(x_returns, x_place)
+    }
+}
+
 proc x_call(label: Int) {
-    if x_arm { return arm.x_call(label) }
-    append(x_code, 232)
-    x_rel32(label)
+    if x_arm {
+        arm.x_call(label)
+    } else {
+        append(x_code, 232)
+        x_rel32(label)
+    }
+    x_called()
 }
 
 proc x_call_r(reg: Int) {
-    if x_arm { return arm.x_call_r(reg) }
-    x_rex(0, 0, reg)
-    append(x_code, 255)
-    x_modrm_rr(2, reg)
+    if x_arm {
+        arm.x_call_r(reg)
+    } else {
+        x_rex(0, 0, reg)
+        append(x_code, 255)
+        x_modrm_rr(2, reg)
+    }
+    x_called()
 }
 
 proc x_call_m(base: Int, disp: Int) {
-    if x_arm { return arm.x_call_m(base, disp, x_mem_fix) }
-    x_rex_mem(0, 0, base)
-    append(x_code, 255)
-    x_modrm_mem(2, base, disp, 0)
+    if x_arm {
+        arm.x_call_m(base, disp, x_mem_fix)
+    } else {
+        x_rex_mem(0, 0, base)
+        append(x_code, 255)
+        x_modrm_mem(2, base, disp, 0)
+    }
+    x_called()
 }
 
 proc x_jmp_r(reg: Int) {
@@ -1335,6 +1361,21 @@ proc pp_bool_dest(code: [List], i: Int, hi: Int, val: Bool): Int {
     return -1
 }
 
+alloc PP_TESTS := {JUMP_IF_FALSE: "JUMP_IF_TRUE", JUMP_IF_TRUE: "JUMP_IF_FALSE"}
+
+# A truth test feeding a conditional jump that nothing else reaches: the jump
+# itself does it.
+proc pp_tested(code: [List], lo: Int, hi: Int, targets: {Bool}): None {
+    for i in lo..hi - 1 {
+        alloc op := code[i][0]
+        alloc next := code[i + 1]
+        if (op == "LNOT" or op == "TRUTHY") and has_key(PP_TESTS, next[0]) and not has_key(targets, i + 1) {
+            code[i] := ["NOP", 0]
+            if op == "LNOT" { code[i + 1] := [PP_TESTS[next[0]], next[1]] }
+        }
+    }
+}
+
 proc pp_run(code: [List], lo: Int, hi: Int): Bool {
     alloc targets := be.collect_jump_targets(code, lo, hi)
     alloc i := lo
@@ -1362,24 +1403,7 @@ proc pp_run(code: [List], lo: Int, hi: Int): Bool {
         }
         i := i + 1
     }
-    # A truth test feeding a conditional jump.
-    i := lo
-    loop i + 1 < hi {
-        alloc op := code[i][0]
-        alloc nop := code[i + 1][0]
-        if op == "LNOT" and has_key(targets, i + 1) == false {
-            if nop == "JUMP_IF_FALSE" {
-                code[i] := ["NOP", 0]
-                code[i + 1] := ["JUMP_IF_TRUE", code[i + 1][1]]
-            } elif nop == "JUMP_IF_TRUE" {
-                code[i] := ["NOP", 0]
-                code[i + 1] := ["JUMP_IF_FALSE", code[i + 1][1]]
-            }
-        } elif op == "TRUTHY" and (nop == "JUMP_IF_FALSE" or nop == "JUMP_IF_TRUE") {
-            code[i] := ["NOP", 0]
-        }
-        i := i + 1
-    }
+    pp_tested(code, lo, hi, targets)
     # Jump threading, to a fixed point.
     alloc round := 0
     alloc changed := true
@@ -1444,9 +1468,28 @@ proc pp_run(code: [List], lo: Int, hi: Int): Bool {
             i := i + 1
         }
     }
+    if changed { targets := be.collect_jump_targets(code, lo, hi) }
+    pp_tested(code, lo, hi, targets)
+    # Where the jump is still reached from elsewhere too, with a Bool, this way gets
+    # one of its own, for a value of any kind. It takes the place of the PUSH_BOOL,
+    # and what jumped to the truth test goes there.
+    alloc moved := {}
+    for k in lo + 1..hi - 1 {
+        if code[k][0] == "TRUTHY" and has_key(PP_TESTS, code[k + 1][0]) {
+            code[k - 1] := code[k + 1]
+            code[k] := ["JUMP", k + 2]
+            moved[k] := true
+        }
+    }
+    if length(moved) > 0 {
+        for k in lo..hi {
+            alloc op := code[k][0]
+            if (op == "JUMP" or has_key(PP_TESTS, op)) and has_key(moved, code[k][1]) { code[k] := [op, code[k][1] - 1] }
+        }
+        targets := be.collect_jump_targets(code, lo, hi)
+    }
     # A comparison and the jump that asks for it belong together: nothing
     # stays in between.
-    if changed { targets := be.collect_jump_targets(code, lo, hi) }
     i := lo
     loop i + 2 < hi {
         if has_key(PP_ORDERS, code[i][0]) { pp_closer(code, i + 1, hi, targets, "JUMP_IF_FALSE", "JUMP_IF_TRUE") }
@@ -1814,7 +1857,7 @@ proc rw_setup(parsed: List): Bool {
     rw_code := parsed[0][:]        # it is changed, and the caller may want it again
     rw_funcs := parsed[1]
     rw_files := parsed[2]
-    rw_lines := parsed[3][:]
+    rw_lines := be.plain_lines(parsed[3])
     rw_ranges := {}
     rw_labels := {}
     rw_nparams := {}
@@ -1837,7 +1880,9 @@ proc rw_setup(parsed: List): Bool {
         i := i + 1
     }
     # Top-level names. A name stored exactly once, from a literal, and
-    # spelled in upper case is a constant.
+    # spelled in upper case is a constant. In `alloc SIZE := WIDE ? 16 : 12` the literal
+    # before it is only that of one way.
+    alloc joins := be.collect_jump_targets(rw_code, 0, rw_main_end)
     alloc stores := {}
     i := 0
     loop i < rw_main_end {
@@ -1866,7 +1911,7 @@ proc rw_setup(parsed: List): Bool {
         } elif op == "STORE_LOCAL" or op == "STORE" {
             alloc nm := rw_code[i][1]
             alloc is_const := false
-            if stores[nm] == 1 and rw_is_const_name(nm) and i > 0 {
+            if stores[nm] == 1 and rw_is_const_name(nm) and i > 0 and has_key(joins, i) == false {
                 if rw_code[i - 1][0] == "PUSH_INT" {
                     rw_consts[nm] := rw_code[i - 1][1]
                     is_const := true
@@ -1875,7 +1920,7 @@ proc rw_setup(parsed: List): Bool {
                     is_const := true
                 }
                 if x_arm and is_const and has_key(arm.LINUX, nm) { rw_consts[nm] := arm.LINUX[nm] }
-                if gen_os == "macos" and is_const and has_key(macho.CONSTANTS, nm) { rw_consts[nm] := macho.CONSTANTS[nm] }
+                if gen_os == "macos" and is_const and macho.constant(nm, x_arm) != none { rw_consts[nm] := macho.constant(nm, x_arm) }
             }
             if is_const == false and has_key(rw_globals, nm) == false {
                 rw_globals[nm] := x_bss(8)
@@ -3442,8 +3487,31 @@ alloc RW_SOFT := {
     __flog: ["rt_soft_log", 1], __fpow: ["rt_soft_pow", 2]
 }
 
+# The call of a function of macOS's library on Intel's processors: at RAX, with six
+# whole numbers in their registers and one more, in R10, for the stack. C keeps none
+# of the registers for floats, in which the managed code has some (mg_copy_facts).
+proc rw_call_library() {
+    rw_take_fixed([RAX, RDI, RSI, RDX, RCX, R8, R9, R10])
+    x_push(R12)
+    x_lea(RSP, RSP, -80)
+    for i in 0..10 { x_movsd_mx(RSP, 8 * i, 6 + i) }
+    x_mov_rr(R12, RSP)
+    x_alu_ri(ALU_AND, RSP, -16)
+    x_push(R10)
+    x_push(R10)
+    x_mov_rr(R10, RAX)
+    x_mov_ri(RAX, 0)                # no floats among the arguments
+    x_call_r(R10)
+    x_mov_rr(RSP, R12)
+    for i in 0..10 { x_movsd_xm(6 + i, RSP, 8 * i) }
+    x_lea(RSP, RSP, 80)
+    x_pop(R12)
+    rw_push([RK_REG, RAX, 0])
+}
+
 proc rw_intrinsic(name: String) {
     if x_arm and rw_intrinsic_arm(name) { return none }
+    if name == "__ccall" and gen_os == "macos" { return rw_call_library() }
     if name == "__sync_code" {
         # x86-64 sees by itself that instructions were written.
         rw_take_fixed([RDI, RSI])
@@ -4560,7 +4628,8 @@ alloc MG_BUILTIN_TY := {
 alloc mg_code := []
 alloc mg_funcs := {}
 alloc mg_files := []
-alloc mg_lines := []
+alloc mg_lines := []            # lines alone: the debug information, the profile
+alloc mg_places := []
 alloc mg_info := {}
 alloc mg_globals := {}         # name -> bss offset of its slot
 alloc mg_gsafe := {}           # global name -> index of the top level's store that makes it certainly set
@@ -4677,11 +4746,12 @@ proc mg_small(v: Int): Bool {
 }
 
 # Record that the code from here on belongs to the source line of
-# instruction `i`. Tracebacks are built from this table.
+# instruction `i`, and the calls in it to its place.
 proc mg_note_line(i: Int): Bool {
     if i >= length(mg_lines) {
         return false
     }
+    x_place := mg_places[i]
     alloc fl := mg_lines[i]
     if fl[0] != mg_last_file or fl[1] != mg_last_line {
         mg_last_file := fl[0]
@@ -4988,7 +5058,7 @@ proc mg_note_held(owned: [Int]): Bool {
 # under those the instruction takes: they stay where they are meanwhile.
 # The runtime is called and comes back: it uses MG_TEMP_REGS for itself, so
 # only what it is given may be in one of them.
-alloc MG_BACK := {farith: 1, cstore: 1, cfield: 1, join: 1, split: 1, fcmp: 1, fneg: 1, callv: 1, callm: 1}
+alloc MG_BACK := {farith: 1, cstore: 1, cfield: 1, join: 1, split: 1, fcmp: 1, fneg: 1, callv: 1, callm: 1, look: 1}
 proc mg_nothing_waits(ops: [List]) {
     alloc i := mg_stk_n
     loop i < mg_vn {
@@ -5017,7 +5087,7 @@ proc mg_undef_label(name: String): Int {
     if acc {
         append(held, mg_stk_n)
     }
-    alloc key := name + ":" + mg_last_file + ":" + mg_last_line + ":" + acc
+    alloc key := name + ":" + x_place[0] + ":" + x_place[1] + ":" + acc
     for i in held {
         key := key + "," + i
     }
@@ -5032,7 +5102,7 @@ proc mg_undef_label(name: String): Int {
 
 # For the overflow of an instruction that takes `nops` entries.
 proc mg_ovf_label(what: String, nops: Int): Int {
-    alloc key := what + mg_last_file + ":" + mg_last_line
+    alloc key := what + x_place[0] + ":" + x_place[1]
     for i in mg_owned(mg_vn - nops) {
         key := key + "," + i
     }
@@ -6617,6 +6687,291 @@ proc mg_only_looked_at(k: Int, under: Int, lo: Int, hi: Int, depths: [Int], targ
         k := k + 1
     }
     return false
+}
+
+# --- several fields of one object ------------------------------------------------
+#
+# In `b.x * b.x + b.y * b.y` the four fields are of the same dict. So the first of
+# these places, which leads the others, looks at the dict's shape (see core.omg) and at
+# where in such a dict all of these fields are (mg_look_at). The others only take their
+# field from there. If one is missing its place says -1, and the runtime does the rest.
+#
+# That holds as long as the variable is given no other value and no proc is called: only
+# one that is could take a field away, or come here itself with another dict. New fields
+# do no harm. It holds in a loop as well if that does nothing of the kind.
+#
+# Both versions of a proc go through the same places in the same order and use the same
+# words. So it does not matter in which one the leading place was.
+alloc mg_group_at := {}        # instruction -> [the one that leads, which of its fields]
+alloc mg_group_of := {}        # the one that leads -> [names, whether some are set, words, fields, worth]
+alloc MG_GROUP_WORTH := 5      # 2 for each field that is needed for certain, 1 if it may be, 8 in a loop
+alloc MG_GROUP_OPS := {ATTR: 1, INDEX: 2, STORE_ATTR: 2, STORE_INDEX: 3}
+# (mg_fields_change knows of all of these that give a field another value.)
+alloc MG_GROUP_CALM := {
+    STORE_INDEX: 1, STORE_ATTR: 1, POP: 1, BUILD_LIST: 1, BUILD_DICT: 1, SETUP_EXCEPT: 1, POP_BLOCK: 1, EXPECT: 1, JOIN: 1, SPLIT: 1,
+    JUMP: 1, JUMP_IF_FALSE: 1, JUMP_IF_TRUE: 1, SWITCH: 1, RET: 1, TCALL: 1, RAISE: 1, HALT: 1
+}
+
+# Does the instruction leave alone where the fields of all dicts are?
+proc mg_is_calm(i: Int): Bool {
+    alloc [op, arg] := mg_code[i]
+    if op == "BUILTIN" { return has_key(MG_LOOKING, arg[0]) or (has_key(MG_CHANGING, arg[0]) and arg[0] != "dict_delete") }
+    return has_key(MG_LOOKS, op) or op == "STORE" or op == "STORE_LOCAL" or has_key(MG_GROUP_CALM, op)
+}
+
+proc mg_find_groups(lo: Int, hi: Int, depths: [Int], targets: {Bool}, made: String?) {
+    mg_group_at := {}
+    mg_group_of := {}
+    # Where each loop ends, with those that go on behind the end of one inside.
+    alloc ends := {}
+    for i in lo..hi {
+        alloc op := mg_code[i][0]
+        if (op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE") and mg_code[i][1] <= i and depths[i - lo] >= 0 {
+            ends[mg_code[i][1]] := i
+        }
+    }
+    alloc heads := dict_keys(ends)
+    alloc more := length(heads) > 1
+    loop more {
+        more := false
+        for a in heads {
+            for b in heads {
+                if int(a) < int(b) and int(b) <= ends[a] and ends[a] < ends[b] {
+                    ends[a] := ends[b]
+                    more := true
+                }
+            }
+        }
+    }
+    alloc now := {}            # variable -> the place that leads; copied to change it
+    alloc coming := {}         # the same at places that are jumped to
+    alloc from := []           # which variable each value on the stack is, or ""
+    alloc reached := true
+    alloc stretch := lo        # where the code without jumps and labels around here began
+    alloc straight := {}       # and around the places that lead
+    for i in lo..hi {
+        alloc d := depths[i - lo]
+        if d < 0 { continue }
+        alloc [op, arg] := mg_code[i]
+        if has_key(targets, i) or reached == false {
+            stretch := i
+            now := has_key(coming, i) ? (reached ? mg_same_leads(now, coming[i]) : coming[i]) : reached ? now : {}
+            if has_key(ends, i) { now := mg_lead_through(now, i, ends[i], depths, lo) }
+            from := list_repeat("", d)
+            reached := true
+        }
+        alloc base := -1
+        alloc name := ""
+        if op == "ATTR" {
+            base := d - 1
+            name := arg
+        } elif op == "INDEX" or op == "STORE_INDEX" {
+            alloc at := op == "INDEX" ? d - 1 : d - 2
+            if length(from[at]) > 0 and from[at][0] == "'" {
+                base := at - 1
+                name := from[at][1:]
+            }
+        } elif op == "STORE_ATTR" {
+            base := d - 2
+            name := arg
+        }
+        if base >= 0 and from[base] != "" and from[base][0] != "'" {
+            alloc who := from[base]
+            alloc sets := op == "STORE_ATTR" or op == "STORE_INDEX"
+            alloc lead := has_key(now, who) ? now[who] : i
+            if lead == i { mg_group_of[i] := [[], false, -1, -1, 0] }
+            alloc g := mg_group_of[lead]
+            alloc which := length(g[0]) - 1
+            loop which >= 0 and g[0][which] != name { which := which - 1 }
+            # An object that is being made gets its fields one after the other.
+            if sets and (length(name) > 1 and name[:2] == "__" or (which < 0 and who == made)) {
+                if lead == i { dict_delete(mg_group_of, i) }
+            } else {
+                if which < 0 {
+                    which := length(g[0])
+                    append(g[0], name)
+                }
+                if sets { g[1] := true }
+                alloc deeper := 0
+                for head, end in ends {
+                    if int(head) > lead and int(head) <= i and end >= i { deeper := 8 }
+                }
+                if lead == i { straight[i] := stretch }
+                g[4] := g[4] + (deeper > 0 ? deeper : straight[lead] == stretch ? 2 : 1)
+                if lead == i {
+                    now := mg_copy_facts(now)
+                    now[who] := i
+                }
+                mg_group_at[i] := [lead, which]
+            }
+        }
+        alloc next := i + 1 < hi and depths[i + 1 - lo] >= 0 ? depths[i + 1 - lo] : 0
+        if op == "LOAD" {
+            append(from, arg)
+        } elif op == "PUSH_STR" {
+            append(from, "'" + arg)
+        } else {
+            alloc effect := be.stack_effect(mg_code[i], mg_funcs)
+            list_truncate(from, d - (effect == false ? d : effect[0]))      # a copy for each would take the square of a long list
+            loop length(from) < next { append(from, "") }
+        }
+        if op == "STORE" or op == "STORE_LOCAL" {
+            if has_key(now, arg) {
+                now := mg_copy_facts(now)
+                dict_delete(now, arg)
+            }
+            for k in 0..length(from) { if from[k] == arg { from[k] := "" } }
+        } elif mg_is_calm(i) == false {
+            now := {}
+            # What waits on the stack is no longer the value of its variable for certain:
+            # `a.x += f()`, where f gives `a` another one.
+            for k in 0..length(from) { if from[k] != "" and from[k][0] != "'" { from[k] := "" } }
+        }
+        for t in be.goes_to(mg_code[i]) {
+            stretch := i + 1
+            if t > i { coming[t] := has_key(coming, t) ? mg_same_leads(coming[t], now) : now }
+        }
+        if op == "SETUP_EXCEPT" { coming[arg] := {} }
+        if op == "JUMP" or op == "SWITCH" or op == "RET" or op == "TCALL" or op == "RAISE" or op == "HALT" { reached := false }
+    }
+    # Where dicts of many shapes meet, looking for the shape costs more than it saves
+    # for one field or two, and those are found as well without (mg_find_field).
+    for key in dict_keys(mg_group_at) {
+        if mg_group_of[mg_group_at[key][0]][4] < MG_GROUP_WORTH { dict_delete(mg_group_at, key) }
+    }
+}
+
+# What is in both.
+proc mg_same_leads(a: Dict, b: Dict): Dict {
+    alloc c := {}
+    for who, lead in a {
+        if has_key(b, who) and b[who] == lead { c[who] := lead }
+    }
+    return c
+}
+
+# What still holds at the end of the loop from `head` to `end`, if it does at its head.
+proc mg_lead_through(now: Dict, head: Int, end: Int, depths: [Int], lo: Int): Dict {
+    alloc left := mg_copy_facts(now)
+    for i in head..end + 1 {
+        if length(left) == 0 { return left }
+        if depths[i - lo] < 0 { continue }
+        alloc [op, arg] := mg_code[i]
+        if op == "STORE" or op == "STORE_LOCAL" {
+            if has_key(left, arg) { dict_delete(left, arg) }
+        } elif mg_is_calm(i) == false {
+            return {}
+        }
+    }
+    return left
+}
+
+# Before the instruction that leads others, which has `nops` operands: look at the dict,
+# the lowest of them.
+proc mg_look_at(nops: Int) {
+    mg_park(nops)
+    mg_temps := false
+    alloc at := mg_vn - nops
+    # The runtime uses MG_TEMP_REGS.
+    if mg_vs[mg_vn - 1][0] == VK_REG and mg_acc < 0 {
+        alloc top := mg_vs[mg_vn - 1]
+        x_mov_rr(RAX, top[1])
+        mg_vn := mg_vn - 1
+        mg_push_int(mg_range(top))
+    }
+    alloc i := mg_vn - 1
+    loop i >= mg_stk_n and mg_vs[i][0] != VK_REG { i := i - 1 }
+    for k in mg_stk_n..i + 1 { mg_materialise(k, false) }
+    alloc e := mg_vs[at]
+    alloc off := 16 * (mg_stk_n - 1 - at)
+    alloc g := mg_group_words(mg_at)
+    alloc other := x_new_label()
+    alloc none_there := x_new_label()
+    alloc back := x_new_label()
+    if mg_dict_cand(e) {
+        mg_tag_cmp(e, off, TAG_DICT)
+        x_jcc(CC_NE, none_there)
+        mg_load(RCX, mg_loc(e, off))
+        x_load(RSI, RCX, 48)
+        x_alu_rm(ALU_CMP, RSI, BSS, g[2])
+        x_jcc(CC_NE, other)
+    } else {
+        x_jmp(none_there)
+    }
+    x_bind(back)
+    mg_defer(mg_vn, ["look", other, mg_at, none_there, g[2], g[3], back])
+}
+
+# The entry of mg_group_of for the one that leads, with its words in place.
+proc mg_group_words(lead: Int): List {
+    alloc g := mg_group_of[lead]
+    if g[2] < 0 {
+        g[2] := x_bss(24 + 8 * length(g[0]))
+        alloc texts := [gen_str(name) for name in g[0]]
+        x_data_align(8)
+        g[3] := x_data_here()
+        x_data_u32(length(texts))
+        x_data_u32(g[1] ? 1 : 0)
+        for text in texts { x_data_u32(g[3] - text) }
+        x_data_align(8)
+    }
+    return g
+}
+
+# Fast version: what a field of a group turned out to be, since the last label. A field
+# that was loaded as a Float is there, and still one until something else is stored
+# into a field of that name, no matter of which dict.
+alloc FIELD_THERE := 1
+alloc FIELD_FLOAT := 2
+alloc mg_fields := {}          # its name:the one that leads -> one of these
+
+proc mg_known_field(): Int {
+    if mg_fast == false or has_key(mg_group_at, mg_at) == false { return 0 }
+    alloc key := mg_field_key()
+    return has_key(mg_fields, key) ? mg_fields[key] : 0
+}
+
+proc mg_field_key(): String {
+    alloc [lead, which] := mg_group_at[mg_at]
+    return mg_group_of[lead][0][which] + ":" + lead
+}
+
+# STORE_ATTR or STORE_INDEX: fields may not be Floats any more.
+proc mg_fields_change(op: String, arg: Bool | Int | List | String) {
+    if length(mg_fields) == 0 or mg_const_tag(mg_vs[mg_vn - 1]) == TAG_FLOAT { return }
+    alloc name := op == "STORE_ATTR" ? arg : ""
+    if op == "STORE_INDEX" {
+        alloc key := mg_vs[mg_vn - 2]
+        if mg_const_tag(key) == TAG_INT and mg_seq_here(mg_vs[mg_vn - 3]) >= 0 { return }
+        if key[0] == VK_STR { name := key[1] }
+    }
+    for key in dict_keys(mg_fields) {
+        if name == "" or (length(key) > length(name) and key[:length(name)] == name and key[length(name)] == ":") {
+            mg_fields[key] := FIELD_THERE
+        }
+    }
+}
+
+# RSI := the entry with the field `name` of the dict `e`, or a jump to `slow`. RCX is
+# the dict then, and RDI is used. Has mg_look_at() not seen to it, `e` is certainly a dict.
+proc mg_to_field(e: List, off: Int, name: String, site: Int, slow: Int, sets: Bool) {
+    if has_key(mg_group_at, mg_at) {
+        alloc [lead, which] := mg_group_at[mg_at]
+        x_load(RSI, BSS, mg_group_words(lead)[2] + 24 + 8 * which)
+        if mg_known_field() == 0 {
+            x_test_rr(RSI, RSI)
+            x_jcc(CC_S, slow)
+        }
+        mg_load(RCX, mg_loc(e, off))
+        x_alu_rm(ALU_ADD, RSI, RCX, 24)
+        return
+    }
+    mg_load(RCX, mg_loc(e, off))
+    if sets {
+        x_cmp32_mi(RCX, 48, 0)
+        x_jcc(CC_NE, slow)
+    }
+    mg_find_field(name, site, slow)
 }
 
 # Does the value the INDEX at `k` leaves go straight into arithmetic?
@@ -8475,20 +8830,24 @@ proc mg_get_field(name: String, helper: String): Bool {
     alloc e := mg_vs[mg_vn - 1]
     alloc site := mg_site(8)
     alloc extras := [[1, name], [2, BSS, site]]
+    alloc grouped := has_key(mg_group_at, mg_at)
     if mg_dict_cand(e) == false {
         return mg_generic(helper, 1, extras, TY_ANY)
     }
     # A field that goes into arithmetic with Floats is loaded as one. Where
     # it is not known yet the careful version finds it.
     alloc meets := mg_meets_float(1)
-    if meets or (mg_fast and has_key(mg_want_float, mg_at)) {
+    alloc known := mg_known_field()
+    if meets or known == FIELD_FLOAT or (mg_fast and has_key(mg_want_float, mg_at)) {
         alloc xmm := mg_new_xmm(1)
-        alloc other := mg_deopt()
-        mg_tag_cmp(e, 0, TAG_DICT)
-        x_jcc(CC_NE, other)
-        mg_load(RCX, mg_loc(e, 0))
-        mg_find_field(name, site, other)
-        mg_load_float(xmm, RSI, 16, meets, other)
+        alloc other := known == FIELD_FLOAT ? -1 : mg_deopt()
+        if grouped == false {
+            mg_tag_cmp(e, 0, TAG_DICT)
+            x_jcc(CC_NE, other)
+        }
+        mg_to_field(e, 0, name, site, other, false)
+        if known == FIELD_FLOAT { x_movsd_xm(xmm, RSI, 16) } else { mg_load_float(xmm, RSI, 16, meets, other) }
+        if grouped and mg_fast and known != FIELD_FLOAT { mg_fields[mg_field_key()] := meets ? FIELD_THERE : FIELD_FLOAT }
         mg_drop_seq(e, 0, TAG_DICT)
         if e[0] == VK_STK {
             x_lea(RSP, RSP, 16)
@@ -8500,10 +8859,11 @@ proc mg_get_field(name: String, helper: String): Bool {
     alloc slow := x_new_label()
     alloc back := x_new_label()
     alloc lent := has_key(mg_lent, mg_at) and mg_needs_drop(e) == false
-    mg_tag_cmp(e, 0, TAG_DICT)
-    x_jcc(CC_NE, slow)
-    mg_load(RCX, mg_loc(e, 0))
-    mg_find_field(name, site, slow)
+    if grouped == false {
+        mg_tag_cmp(e, 0, TAG_DICT)
+        x_jcc(CC_NE, slow)
+    }
+    mg_to_field(e, 0, name, site, slow, false)
     x_load(RAX, RSI, 16)
     x_load(RDX, RSI, 24)
     if lent == false { mg_inc_if_heap(RAX, RDX) }
@@ -8536,11 +8896,22 @@ proc mg_set_field(name: String, helper: String): Bool {
         return mg_generic(helper, 2, extras, -1)
     }
     alloc offs := mg_pair_offs(b, v)
+    if mg_const_tag(v) == TAG_FLOAT and mg_known_field() == FIELD_FLOAT {
+        mg_to_field(b, offs[1], name, site, -1, true)
+        mg_put_value(v, offs[2], RSI, 16, RDI, true)
+        mg_drop_seq(b, offs[1], TAG_DICT)
+        if offs[0] > 0 {
+            x_lea(RSP, RSP, 16 * offs[0])
+        }
+        mg_forget(2)
+        return false
+    }
     alloc slow := x_new_label()
     alloc back := x_new_label()
-    alloc tag := mg_const_tag(v)
-    mg_tag_cmp(b, offs[1], TAG_DICT)
-    x_jcc(CC_NE, slow)
+    if has_key(mg_group_at, mg_at) == false {
+        mg_tag_cmp(b, offs[1], TAG_DICT)
+        x_jcc(CC_NE, slow)
+    }
     if v[0] == VK_STR {
         mg_set_counted(["", 0, 0, b, v, offs, name, site, slow, -1])
         mg_forget(2)
@@ -8553,10 +8924,7 @@ proc mg_set_field(name: String, helper: String): Bool {
         mg_tag_cmp(v, offs[2], 8)
         x_jcc(CC_AE, counts)
     }
-    mg_load(RCX, mg_loc(b, offs[1]))
-    x_cmp32_mi(RCX, 48, 0)
-    x_jcc(CC_NE, slow)
-    mg_find_field(name, site, slow)
+    mg_to_field(b, offs[1], name, site, slow, true)
     x_alu_mi(ALU_CMP, RSI, 24, 8)
     x_jcc(CC_AE, counts)
     mg_put_value(v, offs[2], RSI, 16, RDI, false)
@@ -8574,10 +8942,7 @@ proc mg_set_field(name: String, helper: String): Bool {
 # After the body: the same where the value or what was there has a count.
 proc mg_set_counted(d: List) {
     alloc offs := d[5]
-    mg_load(RCX, mg_loc(d[3], offs[1]))
-    x_cmp32_mi(RCX, 48, 0)
-    x_jcc(CC_NE, d[8])
-    mg_find_field(d[6], d[7], d[8])
+    mg_to_field(d[3], offs[1], d[6], d[7], d[8], true)
     mg_swap_in(d[4], offs[2], RSI, 16, offs[0], d[9], d[3], offs[1], TAG_DICT)
 }
 
@@ -10562,11 +10927,13 @@ proc mg_call_method(name: String, n: Int): Bool {
     x_jcc(CC_NE, slow)
     x_load(R10, BSS, site + 8)
     x_load(RAX, BSS, site + 16)
+    alloc found := x_new_label()
+    x_bind(found)
     x_call_r(RAX)
     mg_note_held(mg_owned(mg_vn - n - 1))
     mg_lose_regs()
     x_bind(back)
-    mg_defer(mg_vn - n - 1, ["callm", slow, mg_at, name, n, site, back, mg_owned(mg_vn - n), mg_owned(mg_vn)])
+    mg_defer(mg_vn - n - 1, ["callm", slow, mg_at, name, n, site, back, mg_owned(mg_vn - n), mg_owned(mg_vn), found])
     mg_forget(n + 1)
     mg_push_acc(TY_ANY)
     return false
@@ -11142,30 +11509,29 @@ proc mg_emit_deferred(): Bool {
             x_push(RAX)
             x_jmp(d[4])
         } elif kind == "callm" {
-            x_lea(RAX, RSP, 16 * d[4])
-            x_push(RAX)
-            x_lea(RAX, DATA, gen_str(d[3]))
-            x_push(RAX)
-            x_push_i(d[4])
-            x_lea(RAX, BSS, d[5])
-            x_push(RAX)
-            x_call(rw_need("rt_method_prep"))
+            x_lea(R8, RSP, 16 * d[4])
+            x_lea(RDI, DATA, gen_str(d[3]) + d[4])
+            x_mov_ri(RSI, d[4])
+            x_lea(RDX, BSS, d[5])
+            x_call(rw_need(".method"))
             mg_note_held(d[8])
-            x_alu_ri(ALU_ADD, RSP, 32)
-            x_load(R10, BSS, rw_global("rt_call_closure"))
-            x_load(RCX, BSS, rw_global("rt_call_self"))
             x_test_rr(RCX, RCX)
-            alloc field := x_jcc_short(CC_E)
-            x_call_r(RAX)
-            mg_note_held(mg_under[0])
-            x_jmp(d[6])
-            x_patch_short(field)
+            x_jcc(CC_NE, d[9])
             # What the field held is still there once its arguments are not.
             x_call_r(RAX)
             mg_note_held(d[7])
             mg_release(RSP, 0)
             x_alu_ri(ALU_ADD, RSP, 16)
             x_jmp(d[6])
+        } elif kind == "look" {
+            x_lea(RDI, BSS, d[4])
+            x_lea(RSI, DATA, d[5])
+            x_call(rw_need(".fields"))
+            mg_note_held(mg_under[0])
+            x_jmp(d[6])
+            x_bind(d[3])
+            x_mov_ri(RCX, 0)
+            x_jmp(d[1])
         } elif kind == "bindex" {
             mg_index_bytes(d)
         } elif kind == "bstore" {
@@ -11175,11 +11541,25 @@ proc mg_emit_deferred(): Bool {
         } elif kind == "cfield" {
             mg_set_counted(d)
         } elif kind == "join" {
+            alloc how := d[5]
             mg_push_payload(d[3])
             mg_push_payload(d[4])
-            x_push_i(d[5][0])
-            x_push_i(d[5][1])
-            x_push_i(d[5][2] ? 1 : 0)
+            x_push_i(how[0])
+            for k, read in how[3] {
+                if how[4][k] != read {
+                    mg_note_line(how[4][k])
+                    x_call(rw_need("rt_byte_add"))
+                    mg_note_held(mg_under[0])
+                }
+                mg_note_line(read)
+                x_call(rw_need("rt_byte_next"))
+                mg_note_held(mg_under[0])
+                x_store(RSP, 0, RAX)
+            }
+            x_mov_ri(RAX, how[0])
+            x_store(RSP, 0, RAX)
+            x_push_i(how[1])
+            x_push_i(how[2] ? 1 : 0)
             x_call(rw_need("rt_bytes_join"))
             mg_note_held(mg_under[0])
             x_alu_ri(ALU_ADD, RSP, 40)
@@ -11187,10 +11567,15 @@ proc mg_emit_deferred(): Bool {
         } elif kind == "split" {
             alloc how := d[6]
             for k, store in how[3] {
-                mg_note_line(store)
                 mg_push_payload(d[3])
                 mg_push_payload(d[4])
                 x_push_i(how[0] + k)
+                if how[4][k] != store {
+                    mg_note_line(how[4][k])
+                    x_call(rw_need("rt_byte_add"))
+                    mg_note_held(mg_under[0])
+                }
+                mg_note_line(store)
                 mg_push_payload(d[5])
                 x_push_i(8 * (how[2] ? how[1] - 1 - k : k))
                 x_call(rw_need("rt_bytes_put"))
@@ -11341,6 +11726,7 @@ proc mg_park_for(op: String): Bool {
 # Of the careful version only what mg_find_live found is written.
 proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
     mg_reach := mg_second == false or (mg_parts == false and (mg_live == none or mg_live[0] != 0))
+    mg_fields := {}
     mg_jl := jl
     mg_ranges := {}
     mg_pre := {}
@@ -11382,6 +11768,7 @@ proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
             mg_fhomes := mg_home_at[i][1]
         }
         if has_key(jl, i) {
+            mg_fields := {}
             mg_flush_canon(0)
             if has_key(mg_pre, i) {
                 x_bind(mg_pre[i])
@@ -11437,6 +11824,8 @@ proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
         if mg_fast {
             mg_park_for(op)
         }
+        if has_key(mg_group_at, i) and mg_group_at[i][0] == i { mg_look_at(MG_GROUP_OPS[op]) }
+        if op == "STORE_ATTR" or op == "STORE_INDEX" { mg_fields_change(op, arg) }
         alloc makes := has_key(MG_MAKES, op) ? i : -1
         if op == "LOAD" {
             mg_load_var(arg, i)
@@ -11850,6 +12239,7 @@ proc mg_body(name: String, lo: Int, hi: Int, label: Int): Bool {
     if x_debug { mg_debug(display, lo, hi) }
 
     mg_find_lent(lo, hi, depths, targets)
+    mg_find_groups(lo, hi, depths, targets, length(display) > 5 and display[length(display) - 5:] == ".init" and length(params) > 0 ? params[0] : none)
     mg_dl_at := -1
     mg_deopts := {}
     mg_heads := {}
@@ -12847,7 +13237,7 @@ proc gen_drop_stubs_arm() {
 # --- finding a key ---------------------------------------------------------
 #
 # A program that works with texts and objects spends more time on finding keys in
-# dicts than on anything else, so that is written by hand as well. All three are
+# dicts than on anything else, so that is written by hand as well. These are
 # there if anybody needs them (rw_need), and leave the registers of variables alone,
 # but no others:
 #
@@ -12858,11 +13248,19 @@ proc gen_drop_stubs_arm() {
 #   .there   the same for `??`, which asks lists and texts as well.
 #   .index   a[b], the same way: RAX:RDX, with a count for whoever asked. Also a
 #            letter of a text.
+#   .method  value.name(...) where another kind of object was last: the address of the
+#            slot with the value in R8, the name and the number of arguments added up in
+#            RDI, that number in RSI, and what the place remembers in RDX. RAX is the code,
+#            R10 its closure, and RCX is 0 if that is a field of the value.
+#   .fields  a dict that the place has not seen before, for rt_fields_at(): the dict in
+#            RCX, or 0, what the place remembers in RDI and which fields in RSI. Leaves
+#            RAX and RDX alone.
 #
 # What is rare they leave to the runtime: keys that are neither texts nor numbers,
 # methods, keys that are missing, and containers that are none.
-alloc GEN_LOOKUPS := [".find", ".has", ".there", ".index"]
+alloc GEN_LOOKUPS := [".find", ".has", ".there", ".index", ".method", ".fields"]
 alloc GEN_RARE := {".has": "bi_has_key", ".there": "bi__omg_has", ".index": "rt_index_any"}
+alloc GEN_METHOD_WAYS := 512                       # METHOD_WAYS there, see rt_method_way()
 alloc GEN_HASH_NUMBER := 4611686018427387904       # HASH_NUMBER in runtime/x64/core.omg
 alloc GEN_SECOND := 2177342782468422677            # and rt_second_place()
 
@@ -12884,6 +13282,8 @@ proc gen_lookup(name: String) {
         gen_leaf_ret()
         return
     }
+    if name == ".method" { return gen_find_method() }
+    if name == ".fields" { return gen_find_fields() }
     alloc no_dict := x_new_label()
     alloc no_text := x_new_label()
     alloc unknown := x_new_label()
@@ -12904,7 +13304,9 @@ proc gen_lookup(name: String) {
     x_bind(missing)
     if name != ".index" {
         alloc object := x_new_label()
-        x_cmp32_mi(RCX, 52, 0)
+        x_load(RAX, RCX, 48)
+        x_shr_i(RAX, 62)
+        x_alu_ri(ALU_CMP, RAX, 1)      # PLAIN in core.omg
         x_jcc(CC_NE, object)           # it may have a method of that name
         x_mov_ri(RAX, 0)
         gen_leaf_ret()
@@ -13007,6 +13409,95 @@ proc gen_lookup(name: String) {
     }
     x_mov_ri(RDX, TAG_STR)
     x_jmp(again)
+}
+
+# What rt_method_prep() does when rt_method_ways has the shape and the name.
+proc gen_find_method() {
+    alloc any := x_new_label()
+    x_alu_mi(ALU_CMP, R8, 8, TAG_DICT)
+    x_jcc(CC_NE, any)
+    x_load(RCX, R8, 0)
+    x_load(RAX, RCX, 48)
+    x_mov_rr(R9, RAX)
+    x_shr_i(R9, 29)
+    x_alu_rr(ALU_ADD, R9, RDI)
+    x_alu_ri(ALU_AND, R9, 8 * (GEN_METHOD_WAYS - 1))
+    x_shl_i(R9, 2)
+    x_load(R11, BSS, rw_global("rt_method_ways"))
+    x_test_rr(R11, R11)
+    x_jcc(CC_E, any)
+    x_alu_rr(ALU_ADD, R9, R11)
+    x_alu_rm(ALU_CMP, RAX, R9, 0)
+    x_jcc(CC_NE, any)
+    x_alu_rm(ALU_CMP, RDI, R9, 8)
+    x_jcc(CC_NE, any)
+    x_load(R10, R9, 16)
+    x_test_rr(R10, R10)
+    x_jcc(CC_E, any)
+    x_load(R11, R9, 24)
+    x_alu_mi(ALU_CMP, RDX, 24, 0)
+    x_jcc(CC_E, any)
+    x_store(RDX, 0, RAX)
+    x_store(RDX, 8, R10)
+    x_store(RDX, 16, R11)
+    x_mov_rr(RAX, R11)
+    x_mov_ri(RCX, 1)
+    gen_leaf_ret()
+    x_bind(any)
+    if x_arm { gen_put_link() }
+    x_enter()
+    x_push(R8)
+    x_alu_rr(ALU_SUB, RDI, RSI)
+    x_push(RDI)
+    x_push(RSI)
+    x_push(RDX)
+    x_call(rw_need("rt_method_prep"))
+    x_load(R10, BSS, rw_global("rt_call_closure"))
+    x_load(RCX, BSS, rw_global("rt_call_self"))
+    x_leave()
+    x_ret()
+}
+
+proc gen_find_fields() {
+    # A shape that was here before: the first part of rt_fields_at(). One that has marks
+    # which forbid that fields are set is not among them if that is what happens here.
+    alloc any := x_new_label()
+    alloc next := x_new_label()
+    alloc found := x_new_label()
+    x_test_rr(RCX, RCX)
+    x_jcc(CC_E, any)
+    x_load(R8, RCX, 48)
+    x_load(R9, RDI, 8)
+    x_bind(next)
+    x_test_rr(R9, R9)
+    x_jcc(CC_E, any)
+    x_alu_rm(ALU_CMP, R8, R9, 8)
+    alloc this := x_jcc_short(CC_E)
+    x_load(R9, R9, 0)
+    x_jmp(next)
+    x_patch_short(this)
+    x_store(RDI, 0, R8)
+    x_load32(R10, RSI, 0)
+    x_bind(found)
+    x_load_x(R11, R9, R10, 3, 8)
+    x_store_x(RDI, R10, 3, 16, R11)
+    x_alu_ri(ALU_SUB, R10, 1)
+    x_jcc(CC_NE, found)
+    gen_leaf_ret()
+    x_bind(any)
+    if x_arm { gen_put_link() }
+    x_enter()
+    x_push(RAX)
+    x_push(RDX)
+    x_push(RCX)
+    x_push(RDI)
+    x_push(RSI)
+    x_call(rw_need("rt_fields_at"))
+    x_alu_ri(ALU_ADD, RSP, 24)
+    x_pop(RDX)
+    x_pop(RAX)
+    x_leave()
+    x_ret()
 }
 
 proc gen_leaf_ret() {
@@ -13206,12 +13697,16 @@ proc gen_profile_stubs() {
 # Where macOS calls the proc `name` for a signal, with the arguments that are in
 # `regs`.
 proc gen_signal_stub(name: String, label: Int, regs: [Int]) {
+    # What C wants to find unchanged. All else the system puts back.
+    alloc kept := x_arm ? [] : [RBP, RBX, R12, R13, R14, R15]
     x_bind(label)
-    arm.signal_begins_for_c(x_mem_fix)
+    if x_arm { arm.signal_begins_for_c(x_mem_fix) }
+    for r in kept { x_push(r) }
     for r in regs { x_push(r) }
     x_call(rw_need(name))
     x_alu_ri(ALU_ADD, RSP, 8 * length(regs))
-    arm.signal_ends_for_c()
+    for i in 0..length(kept) { x_pop(kept[length(kept) - 1 - i]) }
+    if x_arm { arm.signal_ends_for_c() } else { x_ret() }
 }
 
 # 64 static C-ABI callback trampolines (16 bytes each) + shared dispatcher
@@ -13424,39 +13919,50 @@ proc gen_host_table(): [Int] {
     return [at, length(procs) + length(own), length(globals)]
 }
 
-# The rows of mg_linetab, for tracebacks. Every 64th is written out: its offset in the
-# code, where the 63 after it are in the data, its file, its line. Of the others
-# there is what is different from the one before: how much further in the code, how
-# much further in the source (2, 4, 6 ... for 1, 2, 3 ... down, 1 less up), twice, with
-# 1 more if a file follows. That is mostly two bytes for each, and it is
-# a tenth of a program. Returns where the ones that are written out begin.
+# The places that calls come back to, for tracebacks: a row where another place begins than the
+# one of the call before. Every 64th is written out: its offset in the code, where in the data the
+# next ones are, its file and its place. Of the others there is what is different from the one
+# before: how much further in the code, and a number made of the column, or 127 when that is
+# larger, and 128 times how much further in the source (4, 8, 12 ... for 1, 2, 3 ... down, 2
+# less up), 128 more if a file follows. After that the column, if it was larger, and the
+# file. That is two bytes for another place in the same line. Returns where the ones that are
+# written out begin, and how many rows there are.
 alloc LINE_STEP := 64
 
-proc gen_line_rows(): Int {
+proc gen_line_rows(): [Int] {
     alloc heads := []
+    alloc rows := 0
     alloc at := 0
-    alloc file := 0
-    alloc line := 0
-    for i in 0..length(mg_linetab) // 3 {
-        alloc off := mg_linetab[3 * i]
-        alloc f := mg_linetab[3 * i + 1]
-        alloc n := mg_linetab[3 * i + 2]
-        if i % LINE_STEP == 0 {
-            for v in [off, length(x_data), f, n] { append(heads, v) }
-        } else {
-            alloc more := n >= line ? 2 * (n - line) : 2 * (line - n) - 1
-            x_data_more(off - at)
-            x_data_more(2 * more + (f == file ? 0 : 1))
-            if f != file { x_data_more(f) }
+    alloc file := -1
+    alloc place := 0
+    alloc before := 0          # where the last call came back to
+    alloc i := 0
+    loop i < length(x_returns) {
+        alloc now := x_returns[i + 1]
+        if now[1] != place or now[0] != file {
+            if rows % LINE_STEP == 0 {
+                for v in [before, length(x_data), now[0], now[1]] { append(heads, v) }
+            } else {
+                alloc column := be.column_in(now[1])
+                alloc down := be.line_in(now[1]) - be.line_in(place)
+                alloc more := 2 * (down >= 0 ? 2 * down : -2 * down - 1) + (now[0] == file ? 0 : 1)
+                x_data_more(before - at)
+                x_data_more(more << 7 | (column < 127 ? column : 127))
+                if column >= 127 { x_data_more(column) }
+                if now[0] != file { x_data_more(now[0]) }
+            }
+            rows := rows + 1
+            at := before
+            file := now[0]
+            place := now[1]
         }
-        at := off
-        file := f
-        line := n
+        before := x_returns[i]
+        i := i + 2
     }
     x_data_align(4)
     alloc begin := length(x_data)
     for v in heads { x_data_u32(v) }
-    return begin
+    return [begin, rows]
 }
 
 # A number from 0 on: seven bits in each byte, 128 more in all but the last.
@@ -13503,7 +14009,7 @@ proc gen_tables(main_end_label: Int, argv: [String]): [Int] {
         x_data_u32(mg_fntab[i + 4])
         i := i + 5
     }
-    alloc lines_off := gen_line_rows()
+    alloc line_rows := gen_line_rows()
     alloc held_at_off := length(x_data)
     for v in mg_held_at {
         x_data_u32(v)
@@ -13547,8 +14053,8 @@ proc gen_tables(main_end_label: Int, argv: [String]): [Int] {
     x_data_u64(names_off)
     x_data_u64(length(mg_fntab) // 5)
     x_data_u64(ranges_off)
-    x_data_u64(length(mg_linetab) // 3)
-    x_data_u64(lines_off)
+    x_data_u64(line_rows[1])
+    x_data_u64(line_rows[0])
     x_data_u64(length(mg_files))
     x_data_u64(files_off)
     x_data_label(main_end_label)
@@ -13572,7 +14078,8 @@ proc mg_setup(parsed: List): Int {
     mg_code := parsed[0]
     mg_funcs := parsed[1]
     mg_files := parsed[2]
-    mg_lines := parsed[3]
+    mg_places := parsed[3]
+    mg_lines := be.plain_lines(mg_places)
     mg_linetab := []
     mg_asides := {}
     mg_held := []
@@ -13739,7 +14246,9 @@ proc gen_program(program: List, argv: [String]): Int {
         x_call(places)
     }
     x_call(rw_need("rt_start"))
+    x_place := [0, 0]          # in no line, so that a traceback does not count it
     x_call(main_label)         # does not come back: it ends with rt_exit
+    x_place := none
     if x_host_bss == 0 {
         gen_stubs()
     }
@@ -13752,6 +14261,7 @@ proc gen_program(program: List, argv: [String]): Int {
         mg_body(nm, info["body_start"], info["body_end"], mg_fn_labels[nm])
     }
     x_bind(end_label)
+    x_place := none
     debug_end := x_here()
 
     alloc at := gen_tables(end_label, argv)
@@ -13830,7 +14340,7 @@ proc generate_with(program: List, runtime: List, target: String, source_path: St
 
 # The stack is as large as Linux and Windows programs make theirs.
 proc macho_image(entry: Int, source_path: String): [Int] {
-    arm.finish()
+    if x_arm { arm.finish() }
     x_data_align(16)
     alloc data_addr := macho.data_at(length(x_code))
     alloc table := data_addr + length(x_data)
@@ -13839,7 +14349,7 @@ proc macho_image(entry: Int, source_path: String): [Int] {
     # The signature wants a name for the program, and any will do.
     alloc name := ""
     for c in source_path { name := c == "/" or c == "\\" ? "" : name + c }
-    return macho.image(x_code, x_data, pe_imports, x_bss_size + 16, x_label_pos(entry), 67108864, name)
+    return macho.image(x_code, x_data, pe_imports, x_bss_size + 16, x_label_pos(entry), 67108864, name, x_arm)
 }
 
 # --- A program that runs in this process ----------------------------------

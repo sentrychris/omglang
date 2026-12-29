@@ -42,6 +42,7 @@ writes the package into `omg.toml`, chooses the versions of it and of
 everything that it needs, puts them into `packages/`, and writes
 `omg.lock`. From then on every file of the project can import it:
 
+<!-- omg: part -->
 ```omg
 ;;;omg
 import "packages/shapes" as shapes          # packages/shapes/shapes.omg
@@ -102,7 +103,8 @@ may use the network can send there whatever you give to it. What a module
 of the standard library does for a package counts as done by the package.
 What the packages that it needs can do is said of each of them.
 
-A package whose code imports files from outside itself, other than the
+Files that the code imports are read, too, whatever they are called. A
+package whose code imports files from outside itself, other than the
 standard library and what it names in `[needs]`, is refused.
 
 ## Which version you get
@@ -124,7 +126,10 @@ name it yourself: `omg-pkg add colors`.
 are found out within hours. So `add`, `update`, `install` and `upgrade`
 leave a version from a public list alone until it is three days old, as
 long as there is an older one that will do, and say so. Name the version
-exactly to have it now: `omg-pkg add shapes@1.2.3`. Tags in Git
+exactly to have it now: `omg-pkg add shapes@1.2.3`. The same goes for what
+a package needs: the oldest version that satisfies everybody and has been
+out for three days. For that reason a new version has to be higher than
+those before it: after 1.3.0 nobody can publish a 1.2.1. Tags in Git
 repositories have no date that somebody else vouches for, so nothing
 waits there.
 
@@ -169,7 +174,8 @@ is an error, so that a slip of the pen does not go unnoticed.
 An archive holds all files of the directory except hidden ones,
 `packages/`, `omg.lock` and what `leave_out` names. File names have to
 be good on every system, so they are in ASCII, no part of them has more
-than 56 characters, and no two differ only in capital letters. A file
+than 56 characters, and no two files or folders differ only in capital
+letters. A file
 with a secret key of `signify` in it is refused.
 
 ## Installing programs

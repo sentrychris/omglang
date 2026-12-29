@@ -34,7 +34,7 @@ OMG OS can live on the same disk as Windows or Linux, in space that no partition
 Before that:
 
 1. **Copy the files of the other system somewhere else.** A mistake in a partition table makes a whole disk unreadable, and this is new.
-2. **Make space.** The installer makes no partition smaller. Windows does that itself: *Disk Management*, right click on `C:`, *Shrink Volume*, and leave what becomes free *unallocated*. 2 GB are enough to look around, 20 GB for real use.
+2. **Make space.** The installer makes no partition smaller. Windows does that itself: *Disk Management*, right click on `C:`, *Shrink Volume*, and leave what becomes free *unallocated*. 1 GB is enough to look around, 20 GB for real use.
 3. **If Windows encrypts its disk (BitLocker), have the recovery key at hand** (it is at [aka.ms/myrecoverykey](https://aka.ms/myrecoverykey) for a Microsoft account), and suspend BitLocker while you change things. It may ask for that key when Secure Boot has been switched off.
 4. **Switch Secure Boot off** in the setup of the firmware, because OMG OS is not signed.
 5. **Switch Windows off completely**: hold Shift while you click *Shut down*. Otherwise it only sleeps ("Fast Startup") and still has its files open.

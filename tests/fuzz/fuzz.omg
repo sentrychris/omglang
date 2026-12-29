@@ -8,6 +8,7 @@ import "../../src/backends/native-js.omg" as to_js
 import "../../src/backends/native-x64.omg" as to_x64
 import "../../src/bytecode.omg" as bytecode
 import "../../src/compiler.omg" as cc
+import "../../src/diagnostics.omg" as diagnostics
 import "../../src/flow.omg" as flow
 import "damage.omg" as damage
 import "generate.omg" as generate
@@ -30,7 +31,8 @@ options:
   --cases N       cases in each program (default 12)
   --loops N       instead, programs of N procs that compute with lists in loops
   --sure N        instead, N procs where it is certain what each variable holds
-  --with LIST     also write what a toolchain may not have yet: operators,defer,parts
+  --fields N      instead, N procs that take several fields of a dict in a row
+  --with LIST     also write what a toolchain may not have yet: operators
   --ways LIST     any of vm,built,c,js,check,fmt (default: all of them),
                   and arm: built for 64-bit ARM and run by qemu-aarch64
   --dir DIR       where to work and leave failures (default /tmp/omg-fuzz)
@@ -97,8 +99,8 @@ proc parse(text) {
 }
 
 # Whatever in the tree has a line ends with it; what has types before that has
-# its line in front of them too. Only what a format asks for ends with a
-# number that is something else.
+# its line in front of them too, and `x += y` the place of the "+=". Only what a
+# format asks for ends with a number that is something else.
 proc forget_lines(node) {
     if type_of(node) == 6 {
         for name, part in node {
@@ -106,9 +108,15 @@ proc forget_lines(node) {
         }
         return none
     }
+    if length(node) == 8 and type_of(node[0]) == 2 and type_of(node[7]) == 4 {
+        # A type: what it is, its line, what a proc takes and gives, its file.
+        node[5] := 0
+        node[7] := ""
+    }
     if length(node) > 1 and type_of(node[-1]) == 2 {
         node[-1] := 0
         if length(node) > 3 and type_of(node[-3]) == 2 { node[-3] := 0 }
+        if type_of(node[0]) == 4 and node[0][:4] == "aug_" { node[-2] := 0 }
     }
     for i, part in node {
         if type_of(part) >= 5 and (i != 2 or node[0] != "format") { forget_lines(part) }
@@ -169,7 +177,7 @@ proc nodes_of(units, said) {
     proc look(node) {
         if type_of(node) != 5 or length(node) == 0 { return none }
         for part in node { look(part) }
-        if type_of(node[-1]) != 2 or "" + node[-1] != line { return none }
+        if type_of(node[-1]) != 2 or "" + cc.line_in(node[-1]) != line { return none }
         if node[0] == "dot" and length(words) > 3 and node[1][0] == "id" and node[1][1] == words[1] and node[2] == words[3] {
             append(found, node)
         }
@@ -189,7 +197,7 @@ proc nodes_of(units, said) {
 proc mark_failing(path) {
     # The compiler has a look at names, and types only come when it has
     # nothing to say.
-    alloc names := cc.check_file(path)
+    alloc names := cc.check_file(path) + diagnostics.misspelt_kinds()
     alloc units := parse_files(path)
     alloc said := flow.check_all(units)
     alloc failing := flow.failing_nodes()
@@ -223,7 +231,7 @@ proc error_of(f) {
 
 # === Running a program every way ==========================================
 
-alloc options := {seed: 1, count: 100, seconds: 0, cases: 12, loops: 0, sure: 0, with: "", ways: "vm,built,c,js,check,fmt", dir: "/tmp/omg-fuzz",
+alloc options := {seed: 1, count: 100, seconds: 0, cases: 12, loops: 0, sure: 0, fields: 0, with: "", ways: "vm,built,c,js,check,fmt", dir: "/tmp/omg-fuzz",
     omg: "bin/omg", cc: "cc -O1 -w", libs: "-lm -ldl", known: "tests/fuzz/known",
     size: 1500, slow: 20000, runtime: "src/runtime/x64", shrink: false, stop: 10}
 
@@ -290,6 +298,16 @@ proc last_line(text) {
     return text[start:end]
 }
 
+# The line of a report with the kind of the error. What it says can go on for
+# more lines; those of the traceback before it begin with blanks.
+proc error_line(errors) {
+    alloc lines := lines_of(errors)
+    loop length(lines) > 1 and lines[-1] == "" { lines := lines[:-1] }
+    alloc at := length(lines) - 1
+    loop at > 0 and lines[at - 1][0:2] != "  " { at -= 1 }
+    return lines[at]
+}
+
 proc lines_of(text) {
     alloc found := []
     alloc start := 0
@@ -346,6 +364,8 @@ proc formatter_failure(name, text) {
     return ""
 }
 
+alloc errors_seen := 0         # programs that ended with an error, whose tracebacks were compared
+
 # What a line of --check says, without the name of the file.
 proc after_path(line) {
     alloc at := str_find(line, "\", line ")
@@ -363,12 +383,26 @@ proc same_lines(a, b) {
     return length(a) == length(b)
 }
 
+# Where a traceback says that the error was: a line for each call, without the folders, the
+# lines of the source and the marks under them, which not all show.
+proc calls_of(text) {
+    alloc calls := []
+    for line in lines_of(text) {
+        if line[:8] == "  File \"" {
+            alloc from := 8
+            loop str_find(line, "/", from) >= 0 { from := str_find(line, "/", from) + 1 }
+            append(calls, line[from:])
+        } elif line[:6] == "  ... " { append(calls, line[2:]) }
+    }
+    return calls
+}
+
 # Run p.omg each way in `ways` and hold it to what the reference says.
 # `texts` are the files, by name. Gives a list of [way, class of failure,
 # detail].
 proc run_ways(texts, wanted, ways) {
     subprocess(["sh", "-c", script(ways, dict_keys(texts))])
-    alloc want_out := list_join(wanted.out + [""], "\n")
+    alloc want_out := list_join(wanted.out + [wanted.rest], "\n")
     alloc want_kind := ""
     alloc want_code := "0"
     if wanted.error != "" {
@@ -376,6 +410,7 @@ proc run_ways(texts, wanted, ways) {
         want_code := "1"
     }
     alloc bad := []
+    alloc first := none            # [way, calls] of the first one that ended with an error
     for way in ways {
         if way == "check" {
             alloc code := last_line(without_returns(read_text(options.dir + "/check.rc")))
@@ -402,7 +437,7 @@ proc run_ways(texts, wanted, ways) {
         alloc code := last_line(without_returns(read_text(base + ".rc")))
         alloc printed := without_returns(read_text(base + ".out"))
         alloc errors := without_returns(read_text(base + ".err"))
-        alloc last := last_line(errors)
+        alloc last := error_line(errors)
         if code == "build" {
             alloc said := [line for line in lines_of(errors) if line != ""]
             append(bad, [way, "does not build", list_join(said[-3:], " | ")])
@@ -412,6 +447,15 @@ proc run_ways(texts, wanted, ways) {
             append(bad, [way, "output", first_difference(want_out, printed)])
         } elif code != want_code or (want_kind != "" and reference.kind_of(last) != want_kind) {
             append(bad, [way, "error", "expected " + want_kind + ", got " + last])
+        } elif want_kind != "" {
+            # All of them say the same of where it was.
+            alloc calls := calls_of(errors)
+            if first == none {
+                first := [way, calls]
+                errors_seen += 1
+            } elif calls != first[1] {
+                append(bad, [way, "traceback", "not as " + first[0] + ": " + first_difference(list_join(first[1], "\n"), list_join(calls, "\n"))])
+            }
         }
     }
     return bad
@@ -464,6 +508,13 @@ proc files_of(program) {
 
 alloc last_files := {}      # those of the program before, by name
 
+# The first place where two trees differ.
+proc where_other(a, b, path) {
+    if type_of(a) != 5 or type_of(b) != 5 or length(a) != length(b) { return f"{path}: {a} for {b}"[:300] }
+    for i in 0..length(a) { if a[i] != b[i] { return where_other(a[i], b[i], f"{path} {i}") } }
+    return path
+}
+
 # What is wrong with one program: a list as `run_ways` gives, with checks
 # of the front end added. `skipped` is why it was not run, or "".
 proc examine(program, layout, ways) {
@@ -484,7 +535,7 @@ proc examine(program, layout, ways) {
         if err != "" {
             append(bad, ["parser", "does not parse", err])
         } elif again != statements {
-            append(bad, ["parser", "another tree", ""])
+            append(bad, ["parser", "another tree", where_other(again, statements, "")])
         }
     }
     if length(bad) > 0 {
@@ -501,12 +552,19 @@ proc examine(program, layout, ways) {
         append(bad, ["parser", "does not compile", refused])
         return {bad: bad, skipped: "", texts: texts}
     }
-    alloc wanted := reference.run(marked.tree, marked.sources, STEP_LIMIT + (options.loops + options.sure) * 20000)
+    alloc wanted := reference.run(marked.tree, marked.sources, STEP_LIMIT + (options.loops + options.sure + options.fields) * 20000)
     wanted.said := marked.said
     told += length(marked.said)
     if length(wanted.alarms) > 0 {
         append(bad, ["types", "false alarm", wanted.alarms[0] + ": " + list_join(marked.said, " | ")])
         return {bad: bad, skipped: "", texts: texts}
+    }
+    for line in marked.said {
+        alloc words := split_at(line, "'")
+        if str_find(line, ": nothing raises '") >= 0 and has_key(wanted.caught, words[1]) {
+            append(bad, ["check", "false alarm", line])
+            return {bad: bad, skipped: "", texts: texts}
+        }
     }
     if wanted.abort != "" {
         return {bad: bad, skipped: wanted.abort, texts: texts}
@@ -634,6 +692,7 @@ proc copy_tree(node) {
 
 proc some_program(below) {
     if options.sure > 0 { return generate.only_sure(below, options.sure) }
+    if options.fields > 0 { return generate.only_fields(below, options.fields) }
     return options.loops > 0 ? generate.only_loops(below, options.loops) : generate.program(below, options.cases)
 }
 
@@ -670,6 +729,7 @@ proc fuzz_programs() {
     }
     emit "programs: " + ran + " run on " + options.ways + ", " + failures + " failed"
     emit "--check had something to say about " + told + " lines in them"
+    emit errors_seen + " ended with an error, and its place was compared"
     for why, n in skipped {
         emit "  set aside: " + n + " (" + why + ")"
     }
@@ -754,9 +814,9 @@ proc check_corpus(paths) {
             }
         }
         alloc answers := path[0:length(path) - 4] + ".expected"
-        # Workers are this same program once more, which is the fuzzer here. And
-        # the reference does not say what is in a class.
-        if file_exists(answers) and str_find(text, "import \"std/workers\"") < 0 and str_find(text, ".__methods__") < 0 {
+        # Workers are this same program once more, which is the fuzzer here. The
+        # reference has no coroutines and no tracebacks, and does not say what is in a class.
+        if file_exists(answers) and [no for no in ["import \"std/workers\"", "co_make(", "traceback()", ".__methods__"] if str_find(text, no) >= 0] == [] {
             run_count += 1
             alloc marked := mark_failing(path)
             alloc done := reference.run_known(marked.tree, marked.sources, path)
@@ -765,7 +825,7 @@ proc check_corpus(paths) {
                 failures += 1
             }
             told += length(marked.said)
-            alloc printed := list_join(done.out + [""], "\n")
+            alloc printed := list_join(done.out + [done.rest], "\n")
             alloc wanted := without_returns(read_text(answers))
             if printed != wanted {
                 emit "FAIL " + path + ": the reference disagrees with the stated answer"
@@ -802,7 +862,7 @@ proc behaviour(way) {
     }
     alloc kind := "none"
     if code != "0" {
-        kind := reference.kind_of(last_line(without_returns(read_text(base + ".err"))))
+        kind := reference.kind_of(error_line(without_returns(read_text(base + ".err"))))
     }
     return kind + "\n" + without_returns(read_text(base + ".out"))
 }
@@ -866,6 +926,7 @@ proc compile_all(text, path) {
     alloc image := false
     proc front() {
         cc.compile_reset()
+        cc.leave_names_open()       # a piece of a program does not declare all that it names
         alloc tree := cc.parse_program(path, cc.tokenize(text, path))
         alloc done := cc.compile_program_node(tree, path)
         image := cc.write_bytecode(done[0], done[1], done[2], done[3])

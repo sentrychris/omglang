@@ -1,4 +1,4 @@
-<!-- Translated from English page 04d210e5. -->
+<!-- Translated from English page d597b93e. -->
 
 # Dokumenty
 
@@ -48,18 +48,6 @@ przeczytać, albo `Delete`, żeby ją usunąć.
 
 Lista wszystkich notatek jest z boku. Zostają w dokumencie, gdy się go zapisze, więc inni też je widzą.
 
-## Zeskanowane strony
-
-Zeskanowana strona to obraz. Okno odczytuje znajdujące się na niej słowa chwilę po przejściu do
-tej strony. Można je wtedy zaznaczyć i skopiować, a czytnik ekranu je wypowiada. Gdy czegoś
-szukasz, odczytywane są wszystkie strony, co trwa jedną lub dwie sekundy na każdą.
-
-„Umożliw wyszukiwanie na zeskanowanych stronach” w menu „Strony” wpisuje te słowa do dokumentu
-tam, gdzie nikt ich nie widzi, aby znajdowały je też inne programy. Zapisz go, aby je zachować.
-
-Druk jest odczytywany, pismo ręczne nie. W złych kopiach zdarzają się błędy: porównaj nazwiska i
-liczby z obrazem.
-
 ## Strony
 
 `F9` pokazuje małe obrazy wszystkich stron, a w menu „Strony” jest to, co można z nimi zrobić. Wybierz jedną
@@ -103,8 +91,6 @@ pokazuje jego adres.
 
 Nie zmienia tego, co jest na stronach. Kluczami na kartach nie można podpisywać.
 
-W terminalu [pdftotext](../commands/pdftotext.md) wypisuje tekst dokumentu,
-[pdfinfo](../commands/pdfinfo.md) mówi, co o nim wiadomo, a [pdftoppm](../commands/pdftoppm.md)
-robi obrazy z jego stron. [pdfunite](../commands/pdfunite.md) łączy dokumenty, a
-[pdfseparate](../commands/pdfseparate.md) rozdziela dokument na strony.
-[ocr](../commands/ocr.md) odczytuje zeskanowane strony.
+W terminalu [pdftotext](../commands/pdftotext.md) wypisuje tekst dokumentu, [pdfinfo](../commands/pdfinfo.md) mówi, co
+o nim wiadomo, a [pdftoppm](../commands/pdftoppm.md) robi obrazy z jego stron. [pdfunite](../commands/pdfunite.md)
+łączy dokumenty, a [pdfseparate](../commands/pdfseparate.md) rozdziela dokument na strony.

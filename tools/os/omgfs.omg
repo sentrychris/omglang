@@ -31,8 +31,6 @@ alloc PATH_MAX := 4096
 alloc SMALL := 1024                     # contents up to here go into the tree
 alloc STRETCH := 128                    # blocks with one item
 alloc HEAD := 40                        # bytes of a block of the tree before the items
-alloc ITEM := 2004                      # bytes that one of them can have
-alloc LONG := 16 + 256 * 4              # and that all but attributes have at most: a stretch of the kernel
 alloc CHILDREN := 126
 alloc PIECE := 1_048_576                # bytes of a file in memory at once
 alloc GATHER := 4 * PIECE               # and of what is written in one go
@@ -49,7 +47,6 @@ alloc I_FILE := 1 << 56
 alloc I_SMALL := 2 << 56
 alloc I_STRETCH := 3 << 56
 alloc I_NAME := 4 << 56
-alloc I_ATTR := 5 << 56
 alloc I_SECOND := 6 << 56
 alloc I_GONE := 7 << 56
 
@@ -511,7 +508,6 @@ proc _walk(v, block, crc, level, low, high, visit) {
         if from < HEAD + n * 24 or from + len > BLOCK { panic(f"block {block} of the tree has an item outside of it") }
         last := [file, place + 1]
         taken += len
-        if len > LONG { v.weight += len - LONG }
         if from < lowest { lowest := from }
         visit(file, place, b[from:from + len])
     }
@@ -934,14 +930,11 @@ proc _keep(v) {
 # How many blocks the tree has at most, with items of that many bytes. It is written as
 # a whole while the one before is still there.
 proc _tree_blocks(weight) {
-    # A block is full when the next item has no room. Those that are longer than LONG have
-    # what they may leave free themselves in their weight.
-    alloc leaves := weight // (BLOCK - HEAD - 24 - LONG) + 1
+    # A block is full when the next item has no room, and the longest is a stretch of
+    # the kernel, with 256 checksums.
+    alloc leaves := weight // (BLOCK - HEAD - 24 - 16 - 256 * 4) + 1
     return leaves + leaves // (CHILDREN // 2) + 4
 }
-
-# What an item with this many bytes counts for.
-proc _weight(len) { return 24 + len + (len > LONG ? len - LONG : 0) }
 
 # There will be more items: is there room for them?
 proc _add_weight(v, more) {
@@ -1040,87 +1033,6 @@ proc _add_run(v, f, run) {
     return none
 }
 
-# === Attributes =============================================================
-#
-# What programs keep with a file under a name: extended attributes. One whose value is long
-# is in several items, each of which has the name and its number.
-
-# All of them: a dict of names and values. What is wrong goes to `wrong`, a line for each, and
-# is not in the dict.
-proc attributes(v, file, wrong) {
-    alloc parts := {}                       # name -> {number of a part: its value}
-    for [place, b] in v.files[file].rest {
-        if place >> 56 << 56 != I_ATTR { continue }
-        alloc n := length(b) >= 4 ? b[0] : 0
-        if n == 0 or length(b) != 4 + n + get16(b, 2) {
-            append(wrong, f"an attribute of file {file} makes no sense")
-            continue
-        }
-        alloc text := bytes_to_string(b[4:4 + n])
-        if (place - I_ATTR) >> 4 != _attr_hash(v, b[4:4 + n], b[1]) {
-            append(wrong, f"the attribute {text} of file {file} is in the wrong place")
-            continue
-        }
-        if text not in parts { parts[text] := {} }
-        if b[1] in parts[text] {
-            append(wrong, f"file {file} has two attributes with the name {text}")
-            continue
-        }
-        parts[text][b[1]] := b[4 + n:]
-    }
-    alloc out := {}
-    for text in parts {
-        alloc full := ITEM - 4 - length(string_bytes(text))
-        alloc all := parts[text]
-        alloc value := bytes_repeat(0, 0)
-        alloc n := 0
-        alloc more := true
-        loop more and n in all {
-            value := value + all[n]
-            more := length(all[n]) == full
-            n += 1
-        }
-        if not more and n == length(all) { out[text] := value } else { append(wrong, f"the attribute {text} of file {file} is not all there") }
-    }
-    return out
-}
-
-proc _attr_hash(v, name, part) { return name_hash(v.key, part == 0 ? name : name + bytes_repeat(part, 1)) }
-
-# The file has these from now on, and no others.
-proc set_attributes(v, file, all) {
-    alloc rest := [one for one in v.files[file].rest if one[0] >> 56 << 56 != I_ATTR]
-    alloc taken := {}
-    for text in all {
-        alloc name := string_bytes(text)
-        alloc value := to_bytes(all[text])
-        alloc n := length(name)
-        alloc full := ITEM - 4 - n
-        if n == 0 or n > NAME_MAX or length(value) >= full * 256 { panic(f"'{text}' cannot be an attribute") }
-        for part in 0..length(value) // full + 1 {
-            alloc some := value[part * full:(part + 1) * full]
-            alloc b := bytes_repeat(0, 4 + n + length(some))
-            b[0] := n
-            b[1] := part
-            put16(b, 2, length(some))
-            bytes_copy(name, 0, b, 4, n)
-            bytes_copy(some, 0, b, 4 + n, length(some))
-            alloc place := I_ATTR | (_attr_hash(v, name, part) << 4)
-            alloc last := place + 15
-            loop place in taken {
-                if place == last { panic("the file is full of attributes like this one") }
-                place += 1
-            }
-            taken[place] := 1
-            _add_weight(v, _weight(length(b)))
-            append(rest, [place, b])
-        }
-    }
-    v.files[file].rest := list.sort_by(rest, proc(a, b) { return a[0] - b[0] })
-    v.changed := true
-    return none
-}
-
 # === Commit =================================================================
 
 # All items there are now: [file, place, bytes], in order.
@@ -1216,7 +1128,7 @@ proc _write_tree(v, items) {
         }
         append(leaves[length(leaves) - 1], item)
         room -= need
-        v.weight += _weight(length(item[2]))
+        v.weight += need
     }
     alloc blocks := []
     alloc n := length(leaves)
@@ -1451,7 +1363,6 @@ proc _check_files(c, wrong) {
             steps += 1
         }
         if up != ROOT { append(wrong, f"file {file} is in no directory") }
-        if length(f.rest) > 0 and links > 0 { attributes(c, file, wrong) }
         # Contents.
         alloc n := size(c, file)
         if kind(c, file) == DIR {

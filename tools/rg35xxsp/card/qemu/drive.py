@@ -18,8 +18,6 @@ pictures. The steps, one after the other:
 
 A new card first asks "Can you read this?": down:q down:e sleep:2 up:q up:e answers that.
 With MACHINE=chips=lpddr3 in the environment it has the other kind of memory.
-"hmp:qom-set /machine adapter true" plugs an adapter into its USB-C socket, with what QEMU
-options in EXTRA have put there (-device usb-kbd,bus=usb-bus.0); false pulls it out.
 """
 import json
 import os
@@ -38,7 +36,7 @@ if os.path.exists(where):
 serial = os.path.join(out, "serial.txt")
 machine = ",".join(["rg35xxsp"] + ([os.environ["MACHINE"]] if os.environ.get("MACHINE") else []))
 run = subprocess.Popen([qemu, "-M", machine, "-drive", f"if=sd,index=0,format=raw,file={card}", "-display", "none",
-                        "-serial", f"file:{serial}", "-qmp", f"unix:{where},server,nowait", *os.environ.get("EXTRA", "").split()])
+                        "-serial", f"file:{serial}", "-qmp", f"unix:{where},server,nowait"])
 link = socket.socket(socket.AF_UNIX)
 for _ in range(50):
     try:

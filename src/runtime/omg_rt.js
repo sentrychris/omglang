@@ -418,8 +418,10 @@ function omg_truthy(v) {
 
 // === Where the program is, for tracebacks ==================================
 //
-// Generated code keeps the file and the line of what runs in omg_file and
-// omg_line, up to date wherever an error can be raised. A proc starts with
+// Generated code keeps in omg_place where it is, up to date wherever an error can be
+// raised. That is a number of an entry in omg_places, which has two items for each: the
+// file, and the line in the low 21 bits with the column above them, 0 if it is not known
+// (docs/adr/0090). A proc starts with
 // omg_enter, which puts its name and where it was called from on the stack
 // of frames, and ends with omg_leave, which goes back to there. An error
 // leaves its frames where they are: the traceback needs them, and what
@@ -427,32 +429,22 @@ function omg_truthy(v) {
 // again; omg_depth says how many are in use.
 
 let omg_src_files = [];
-let omg_file = 0;
-let omg_line = 0;
+let omg_places = [0, 0];
+let omg_place = 0;
 let omg_depth = 0;
 const omg_frame_stack = [];
 
-function omg_enter(name, file) {
-    if (omg_depth === omg_frame_stack.length) omg_frame_stack.push({ name: '', file_idx: 0, line: 0 });
+function omg_enter(name) {
+    if (omg_depth === omg_frame_stack.length) omg_frame_stack.push({ name: '', place: 0 });
     const f = omg_frame_stack[omg_depth];
     f.name = name;
-    f.file_idx = omg_file;
-    f.line = omg_line;
+    f.place = omg_place;
     omg_depth++;
-    omg_file = file;
 }
 
 function omg_leave(value) {
     const f = omg_frame_stack[--omg_depth];
-    omg_file = f.file_idx;
-    omg_line = f.line;
-    return value;
-}
-
-// For the last argument of a call on another line than the call.
-function omg_at(value, file, line) {
-    omg_file = file;
-    omg_line = line;
+    omg_place = f.place;
     return value;
 }
 
@@ -466,9 +458,10 @@ function omg_lookup_file(fi) {
 // across every implementation.
 //
 // Line 0 is in a proc that the compiler wrote, as for `x is C`.
-function omg_trace_line(file, line, name) {
-    if (Number(line) === 0) return '';
-    return '  File "' + omg_lookup_file(file) + '", line ' + line + ', in ' + name + '\n';
+function omg_trace_line(at, name) {
+    const place = omg_places[2 * Number(at) + 1], line = place & 2097151, column = place >>> 21;
+    if (line === 0) return '';
+    return '  File "' + omg_lookup_file(omg_places[2 * Number(at)]) + '", line ' + line + (column === 0 ? '' : ', column ' + column) + ', in ' + name + '\n';
 }
 
 // Of many calls it shows this many of the outermost and as many of the
@@ -480,19 +473,19 @@ function omg_format_traceback(fullmsg, trail) {
     let out = 'Traceback (most recent call last):\n';
     if (omg_depth > 0) {
         const first = omg_frame_stack[0];
-        out += omg_trace_line(first.file_idx, first.line, '<top-level>');
+        out += omg_trace_line(first.place, '<top-level>');
     }
     const rows = omg_depth + (trail ? 0 : 1);
     for (let i = 1; i < omg_depth; i++) {
         const f = omg_frame_stack[i];
         if (i < OMG_TRACE_ENDS || i >= rows - OMG_TRACE_ENDS) {
-            out += omg_trace_line(f.file_idx, f.line, omg_frame_stack[i - 1].name);
+            out += omg_trace_line(f.place, omg_frame_stack[i - 1].name);
         } else if (i === OMG_TRACE_ENDS) {
             const more = rows - 2 * OMG_TRACE_ENDS;
             out += '  ... ' + more + (more === 1 ? ' more call' : ' more calls') + ' ...\n';
         }
     }
-    for (const at of trail || [[omg_file, omg_line, omg_frame_name(omg_depth)]]) out += omg_trace_line(at[0], at[1], at[2]);
+    for (const at of trail || [[omg_place, omg_frame_name(omg_depth)]]) out += omg_trace_line(at[0], at[1]);
     out += fullmsg;
     return out;
 }
@@ -522,7 +515,7 @@ function _omg_error_of(e) {
     return e;
 }
 
-// Where the error that was caught last came from: [file, line, proc] from the
+// Where the error that was caught last came from: [place, proc] from the
 // proc with the `try` to the one that raised it, and the text of the error. One
 // that is raised again is shown with them, and not as if it began there. The
 // handler keeps them until then (error_trail) and gives them back.
@@ -533,23 +526,22 @@ const OMG_TRAIL_MAX = 32;
 function omg_frame_name(depth) { return depth > 0 ? omg_frame_stack[depth - 1].name : '<top-level>'; }
 
 function omg_trail_of(e, depth) {
-    const old = e.trail || [[omg_file, omg_line, omg_frame_name(omg_depth)]];
+    const old = e.trail || [[omg_place, omg_frame_name(omg_depth)]];
     const out = [];
     for (let i = Math.max(depth, omg_depth - (OMG_TRAIL_MAX - old.length)); i < omg_depth; i++) {
         const f = omg_frame_stack[i];
-        out.push([f.file_idx, f.line, omg_frame_name(i)]);
+        out.push([f.place, omg_frame_name(i)]);
     }
     return out.concat(old);
 }
 
 // At the start of a catch: the text of the error. The proc goes on with
-// `depth` frames, in `file`. What is no error of OMG goes on up.
-function omg_caught(e, depth, file) {
+// `depth` frames. What is no error of OMG goes on up.
+function omg_caught(e, depth) {
     e = _omg_error_of(e);
     if (!(e instanceof OmgError)) throw e;
     omg_trail = omg_trail_of(e, depth);
     omg_depth = depth;
-    omg_file = file;
     return omg_trail_text = e.kind + ': ' + e.omgMessage;
 }
 
@@ -606,13 +598,12 @@ const OMG_UNSET = Symbol('omg_unset');
 
 function omg_undefined(name) { omg_panic('UndefinedIdentError', name); }
 
-// It is told the line, so that nothing has to be noted for the usual case.
-function omg_known(v, name, line, file) {
-    return v === OMG_UNSET ? _omg_unknown(name, line, file) : v;
+// It is told the place, so that nothing has to be noted for the usual case.
+function omg_known(v, name, place) {
+    return v === OMG_UNSET ? _omg_unknown(name, place) : v;
 }
-function _omg_unknown(name, line, file) {
-    omg_line = line;
-    if (file !== undefined) omg_file = file;
+function _omg_unknown(name, place) {
+    omg_place = place;
     omg_undefined(name);
 }
 
@@ -1072,38 +1063,53 @@ const _OMG_SURE = 9.2e18;
 function omg_low(a) {
     return typeof a === 'number' ? a | 0 : Number(BigInt.asIntN(32, _omg_big_operand(a, '&')));
 }
-function omg_low_add(a, b) {
+// `taken` is the place of the operator that takes the bits: what is no Int is wrong there.
+function _omg_low_of(r, taken) {
+    if (typeof r === 'number') return r | 0;
+    const before = omg_place;
+    omg_place = taken;
+    const low = omg_low(r);
+    omg_place = before;
+    return low;
+}
+function omg_low_add(a, b, taken) {
     if (typeof a === 'number' && typeof b === 'number') return (a | 0) + (b | 0) | 0;
-    return omg_low(omg_add(a, b));
+    return _omg_low_of(omg_add(a, b), taken);
 }
-function omg_low_sub(a, b) {
+function omg_low_sub(a, b, taken) {
     if (typeof a === 'number' && typeof b === 'number') return (a | 0) - (b | 0) | 0;
-    return omg_low(omg_sub(a, b));
+    return _omg_low_of(omg_sub(a, b), taken);
 }
-function omg_low_mul(a, b) {
+function omg_low_mul(a, b, taken) {
     if (typeof a === 'number' && typeof b === 'number') {
         const r = a * b;
         if (r < _OMG_SURE && r > -_OMG_SURE) return Math.imul(a, b);
     }
-    return omg_low(omg_mul(a, b));
+    return _omg_low_of(omg_mul(a, b), taken);
 }
-function omg_low_mul_add(a, b, c) {
+// a * b + X: the place of the addition is `place`. The order is that of the arguments of
+// omg_low_mul with one more behind it.
+function omg_low_mul_add(a, b, place, c, taken) {
     if (typeof a === 'number' && typeof b === 'number' && typeof c === 'number') {
         const r = a * b;
         if (r < _OMG_SURE && r > -_OMG_SURE) return Math.imul(a, b) + (c | 0) | 0;
     }
-    return omg_low(omg_add(omg_mul(a, b), c));
+    const before = omg_place, r = omg_mul(a, b);
+    omg_place = place;
+    const sum = omg_add(r, c);
+    omg_place = before;
+    return _omg_low_of(sum, taken);
 }
-function omg_low_shl(a, b) {
+function omg_low_shl(a, b, taken) {
     if (typeof a === 'number' && b >= 0 && b < 32 && typeof b === 'number') return a << b;
-    return omg_low(omg_shl(a, b));
+    return _omg_low_of(omg_shl(a, b), taken);
 }
-function omg_low_shr(a, b) {
+function omg_low_shr(a, b, taken) {
     if (typeof a === 'number' && b >= 0 && b < 32 && typeof b === 'number') {
         if ((a | 0) === a) return a >> b;
         if ((a >>> 0) === a) return a >>> b | 0;
     }
-    return omg_low(omg_shr(a, b));
+    return _omg_low_of(omg_shr(a, b), taken);
 }
 
 // === Indexing / slicing ====================================================
@@ -1200,11 +1206,16 @@ function _omg_index_set_others(base, idx, val) {
 // `many` bytes from b[at + first] on as one Int, and an Int into them; `high`:
 // the highest byte comes first. That is what a row of reads or stores of single
 // bytes becomes. b is a byte list and `at` an Int for certain.
-function omg_join(b, at, first, many, high) {
+// `places` has two numbers for each byte: where `at + n` is and where the byte is read.
+function omg_join(b, at, first, many, high, places) {
     if (typeof at !== 'number' || at < 0 || at + first + many > b.n) {
         let r = 0;
+        places = places.split(' ');
         for (let k = 0; k < many; k++) {
-            r = omg_bor(r, omg_shl(omg_index(b, omg_add(at, first + k)), 8 * (high ? many - 1 - k : k)));
+            omg_place = Number(places[2 * k]);
+            const i = omg_add(at, first + k);
+            omg_place = Number(places[2 * k + 1]);
+            r = omg_bor(r, omg_shl(omg_index(b, i), 8 * (high ? many - 1 - k : k)));
         }
         return r;
     }
@@ -1219,13 +1230,15 @@ function _omg_4_bytes(a, i, high) {
     return high ? a[i] << 24 | a[i + 1] << 16 | a[i + 2] << 8 | a[i + 3]
         : a[i] | a[i + 1] << 8 | a[i + 2] << 16 | a[i + 3] << 24;
 }
-// `lines` has the line of each store when they are not on the same one.
-function omg_split(b, at, v, first, many, high, lines) {
+function omg_split(b, at, v, first, many, high, places) {
     const inside = typeof at === 'number' && at >= 0 && at + first + many <= b.n;
     if (many === 8 || typeof v !== 'number' || !inside) {
+        places = places.split(' ');
         for (let k = 0; k < many; k++) {
-            if (lines !== null) omg_line = lines[k];
-            omg_index_set(b, omg_add(at, first + k), omg_band(omg_shr(v, 8 * (high ? many - 1 - k : k)), 255));
+            omg_place = Number(places[2 * k]);
+            const i = omg_add(at, first + k);
+            omg_place = Number(places[2 * k + 1]);
+            omg_index_set(b, i, omg_band(omg_shr(v, 8 * (high ? many - 1 - k : k)), 255));
         }
         return;
     }
@@ -1714,7 +1727,8 @@ function _need_fs(name) {
 }
 
 // (A page has no `process`.)
-const _omg_on_windows = typeof process !== 'undefined' && process.platform === 'win32';
+const _omg_platform = typeof process !== 'undefined' ? process.platform : 'none';
+const _omg_on_windows = _omg_platform === 'win32';
 const _omg_separator = _omg_on_windows ? '\\' : '/';
 
 // What a program gives for a path: a text, or [folder, name] for a name in a
@@ -1755,7 +1769,7 @@ function omg_open_dir(path) {
     try {
         if (!_omg_look(p).isDirectory()) throw new Error('not a directory');
         const c = _omg_fs.constants;
-        if (process.platform === 'linux' && _omg_fs.existsSync('/proc/self/fd')) {
+        if (_omg_platform === 'linux' && _omg_fs.existsSync('/proc/self/fd')) {
             const O_PATH = 0o10000000;
             h.made = _omg_fs.openSync(p.at, O_PATH | c.O_DIRECTORY | (p.held ? c.O_NOFOLLOW : 0));
             h.folder = '/proc/self/fd/' + h.made;
@@ -2306,6 +2320,21 @@ function omg_disk_sync() {
     omg_panic('RuntimeError', 'disk_sync is not supported in the JS runtime');
 }
 
+// Windows lets a handle that was opened to append do that and nothing else.
+// The same file is opened once more there, to cut it.
+function _omg_cut(fd, size, h) {
+    if (!_omg_on_windows || h.own !== undefined || !h.mode.startsWith('a')) {
+        _omg_fs.ftruncateSync(fd, size);
+        return;
+    }
+    const again = _omg_fs.openSync(h.path, 'r+');
+    try {
+        const [a, b] = [fd, again].map((f) => _omg_fs.fstatSync(f, { bigint: true }));
+        if (a.ino !== b.ino || a.dev !== b.dev) throw new Error('another file has its name now');
+        _omg_fs.ftruncateSync(again, size);
+    } finally { _omg_fs.closeSync(again); }
+}
+
 // file_truncate(handle, size): cut a file to that length, or make it that
 // long with zeros. Where the handle stands stays the same.
 function omg_file_truncate(handle, size) {
@@ -2314,7 +2343,7 @@ function omg_file_truncate(handle, size) {
     }
     const h = _omg_file_of(handle, 'file_truncate');
     if (size < 0) omg_panic('ValueError', 'file_truncate: a file has no negative length');
-    try { _omg_fs.ftruncateSync(h.own !== undefined ? h.own : h.made, Number(size)); }
+    try { _omg_cut(h.own !== undefined ? h.own : h.made, Number(size), h); }
     catch (e) { omg_panic('ValueError', 'file_truncate: ' + ((e && e.code) || 'error')); }
     return null;
 }

@@ -1,4 +1,4 @@
-<!-- Translated from English page f7c98521. -->
+<!-- Translated from English page a9a9cec5. -->
 
 # Einstellungen
 
@@ -18,8 +18,6 @@ Ton, das Netzwerk und die Benutzer.
   Mikrofon ist, welches es ist und welche Programme zuhören
 - **Netzwerk**: wie der Computer verbunden ist, und die WLAN-Netze; die Adresse kommt vom
   Router, oder Sie tippen sie ein
-- **Bluetooth**: welche Tastaturen, Mäuse, Kopfhörer und Lautsprecher ohne Kabel dieser Computer kennt,
-  und andere in der Nähe
 - **Firewall**: wer diesen Computer anrufen darf und wer in letzter Zeit abgewiesen wurde. „Durchlassen …“
   macht aus einem davon eine Regel
 - **Fernanmeldung**: ob andere sich hier mit [ssh](../commands/ssh.md) anmelden können, wer, von wo und mit

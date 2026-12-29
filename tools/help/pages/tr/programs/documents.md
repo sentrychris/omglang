@@ -1,4 +1,4 @@
-<!-- Translated from English page 04d210e5. -->
+<!-- Translated from English page d597b93e. -->
 
 # Belgeler
 
@@ -48,19 +48,6 @@ sözcükler ve çizim. Renkleri de o değiştirir. Seçmek için bir nota tıkla
 
 Bütün notların listesi yandadır. Belgeyi kaydettiğinizde belgede kalırlar, böylece başkaları da onları görür.
 
-## Taranmış sayfalar
-
-Taranmış bir sayfa bir resimdir. Sayfaya geldikten kısa süre sonra pencere içindeki sözcükleri
-okur. O zaman onları seçip kopyalayabilirsiniz, ekran okuyucu da onları söyler. Bir şey
-aradığınızda bütün sayfalar okunur, bu da her biri için bir iki saniye sürer.
-
-“Sayfalar” menüsündeki “Taranmış sayfaları aranabilir yap” bu sözcükleri belgeye, kimsenin
-görmediği bir yere yazar, böylece başka programlar da onları bulur. Kalmaları için belgeyi
-kaydedin.
-
-Basılı yazı okunur, el yazısı okunmaz. Kötü kopyalarda yanlışlar olur: adları ve sayıları
-resimle karşılaştırın.
-
 ## Sayfalar
 
 `F9` bütün sayfaların küçük resimlerini gösterir, “Sayfalar” menüsünde de onlarla yapılabilecekler vardır. Birini
@@ -106,9 +93,7 @@ sonra açılır.
 
 Sayfalarda ne olduğunu değiştirmez. Kartlardaki anahtarlar imzalamak için kullanılamaz.
 
-Terminalde [pdftotext](../commands/pdftotext.md) bir belgenin metnini yazar,
-[pdfinfo](../commands/pdfinfo.md) onun hakkında bilinenleri söyler,
-[pdftoppm](../commands/pdftoppm.md) ise sayfalarının resimlerini yapar.
-[pdfunite](../commands/pdfunite.md) belgeleri birleştirir,
-[pdfseparate](../commands/pdfseparate.md) ise birini sayfalarına ayırır.
-[ocr](../commands/ocr.md) taranmış sayfaları okur.
+Terminalde [pdftotext](../commands/pdftotext.md) bir belgenin metnini yazar, [pdfinfo](../commands/pdfinfo.md) onun
+hakkında bilinenleri söyler, [pdftoppm](../commands/pdftoppm.md) ise sayfalarının resimlerini yapar.
+[pdfunite](../commands/pdfunite.md) belgeleri birleştirir, [pdfseparate](../commands/pdfseparate.md) ise birini
+sayfalarına ayırır.

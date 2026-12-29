@@ -1,25 +1,79 @@
 # The scripts that CI leans on, and the test runner itself.
 
-section "Which systems CI tests a change on (scripts/ci-systems.sh)"
+section "What CI tests a change with (scripts/ci-systems.sh)"
 
-ci_some='ubuntu-latest 1/3, ubuntu-latest 2/3, ubuntu-latest 3/3, windows-latest 1/3, windows-latest 2/3, windows-latest 3/3'
-ci_all="$ci_some, ubuntu-24.04-arm 1/2, ubuntu-24.04-arm 2/2, macos-latest 1/2, macos-latest 2/2"
-ci_short() { sed -e 's/^\[{"os": "//' -e 's/"}\]$//' -e 's/"}, {"os": "/, /g' -e 's/", "part": "/ /g'; }
-ci_systems() { printf '%s\n' "$@" | "$REPO_ROOT/scripts/ci-systems.sh" | ci_short; }
+ci_os='ubuntu-latest everything 1/3, ubuntu-latest everything 2/3, ubuntu-latest everything 3/3, windows-latest everything 1/3, windows-latest everything 2/3, windows-latest everything 3/3'
+ci_rest='ubuntu-24.04-arm everything 1/2, ubuntu-24.04-arm everything 2/2, macos-latest everything 1/2, macos-latest everything 2/2'
+ci_language='ubuntu-latest language 1/2, ubuntu-latest language 2/2, ubuntu-latest programs 1/2, ubuntu-latest programs 2/2, windows-latest language 1/2, windows-latest language 2/2, ubuntu-24.04-arm language 1/2, ubuntu-24.04-arm language 2/2, macos-latest language 1/1'
+ci_said() { sed -n "s/^$1=//p"; }
+ci_short() { ci_said list | sed -e 's/^\[{"os": "//; s/"}\]$//; s/^\[\]$//' -e 's/"},{"os": "/, /g' -e 's/", "suites": "/ /g' -e 's/", "part": "/ /g'; }
+ci_needs() { printf '%s\n' "$@" | "$REPO_ROOT/scripts/ci-systems.sh"; }
+ci_level() { ci_needs "$@" | ci_said level; }
 
-assert_eq "pages alone do without macOS and ARM" "$ci_some" "$(ci_systems README.md docs/adr/README.md)"
-assert_eq "OMG OS alone does without macOS"   "$ci_some" "$(ci_systems tools/os/kernel/console.omg tests/os-boot.sh)"
-assert_eq "and so do its test programs"       "$ci_some" "$(ci_systems tests/fixtures/os/utest.omg tests/os-net/usys.omg tests/os/fat.omg)"
-assert_eq "one other file brings macOS back"  "$ci_all"  "$(ci_systems README.md src/vm.omg docs/README.md)"
-assert_eq "the tests themselves need macOS"   "$ci_all"  "$(ci_systems tests/run.sh)"
-assert_eq "a file nobody thought of does too" "$ci_all"  "$(ci_systems something/new)"
-assert_eq "a long list is read to its end"   "$ci_all 0" "$(set -o pipefail; seq -f 'src/a-file-with-number-%g.omg' 20000 | "$REPO_ROOT/scripts/ci-systems.sh" | ci_short | tr '\n' ' '; echo "$?")"
-assert_eq "so does a change with no files"    "$ci_all"  "$(ci_systems)"
-assert_eq "what is left out and the others are all" "$ci_all" "$ci_some, $("$REPO_ROOT/scripts/ci-systems.sh" --rest | ci_short)"
-for ci_os in ubuntu-latest windows-latest ubuntu-24.04-arm macos-latest; do
-    ci_parts=$(tr ',' '\n' <<< "$ci_all" | sed -n "s/^ *$ci_os //p")
-    assert_eq "$ci_os does every part" "$(echo $(seq "${ci_parts##*/}"))" "$(echo $(sed 's,/.*,,' <<< "$ci_parts"))"
+assert_eq "pages alone do without macOS and ARM" "some"     "$(ci_level README.md docs/adr/README.md tools/mail/README.md)"
+assert_eq "the compiler with a page and a test"  "language" "$(ci_level src/vm.omg bin/omg docs/05-builtins.md tests/conformance/numbers.omg tests/kinds.sh)"
+assert_eq "the library"                          "language" "$(ci_level std/list.omg tests/smoke/regressions.omg)"
+assert_eq "its language server and packages"    "language" "$(ci_level tools/lsp/lsp.omg tools/pkg/pkg.omg tests/lsp.sh scripts/build.sh)"
+assert_eq "the editor and the compiler"          "language" "$(ci_level vscode/package.json src/compiler.omg)"
+assert_eq "OMG OS alone"                         "some"     "$(ci_level tools/os/kernel/console.omg tests/os-boot.sh)"
+assert_eq "and its test programs"                "some"     "$(ci_level tests/fixtures/os/utest.omg tests/os-net/usys.omg tests/os/fat.omg)"
+assert_eq "OMG OS and the language"              "all"      "$(ci_level tools/os/kernel/console.omg src/vm.omg)"
+assert_eq "one other program brings all back"    "all"      "$(ci_level README.md src/vm.omg tools/mail/mail.omg)"
+assert_eq "and so do its tests"                  "all"      "$(ci_level src/vm.omg tests/mail.sh)"
+assert_eq "what the tests share"                 "all"      "$(ci_level tests/fixtures/x.omg)"
+assert_eq "what runs the tests"                  "all all all" "$(ci_level tests/lib.sh) $(ci_level tests/run.sh) $(ci_level tests/seconds.txt)"
+assert_eq "how CI itself works, and this rule"   "all all"  "$(ci_level .github/workflows/ci.yml) $(ci_level scripts/ci-systems.sh)"
+assert_eq "how a release is made"                "all"      "$(ci_level scripts/release.sh)"
+assert_eq "a file nobody thought of"             "all"      "$(ci_level src/vm.omg something/new)"
+assert_eq "a long list is read to its end"       "all 0"    "$(set -o pipefail; seq -f 'tools/a-file-with-number-%g.omg' 20000 | "$REPO_ROOT/scripts/ci-systems.sh" | ci_said level | tr '\n' ' '; echo "$?")"
+assert_eq "a change with no files"               "all"      "$(ci_level)"
+
+assert_eq "machines for everything"    "$ci_os, $ci_rest" "$(ci_needs | ci_short)"
+assert_eq "machines for OMG OS"        "$ci_os"       "$(ci_needs tools/os/x | ci_short)"
+assert_eq "machines for the language"  "$ci_language" "$(ci_needs src/x | ci_short)"
+
+# What a level leaves out has to be in what is left to do then. A line for each suite on each system.
+ci_all_of() {
+    local ci_line ci_machine
+    "$REPO_ROOT/scripts/ci-systems.sh" "$@" | ci_short | sed 's/, /\n/g' | while read -r ci_line; do
+        # shellcheck disable=SC2086
+        set -- $ci_line; ci_machine=$1; shift
+        [ -n "$ci_machine" ] || continue
+        OMG_TEST_AGAIN=1 "$REPO_ROOT/tests/run.sh" --list "${@:1:$#-1}" --part "${!#}" | sed "s/^/$ci_machine /"
+    done | sort
+}
+ci_everything=$(ci_all_of < /dev/null)
+assert_eq "everything is every suite on four systems" "$(($("$REPO_ROOT/tests/run.sh" --list | wc -l) * 4))" "$(printf '%s\n' "$ci_everything" | wc -l | tr -d ' ')"
+for ci_file in src/x tools/os/x; do
+    assert_eq "$ci_file: every suite on every system, some now and the others on main" "$ci_everything" \
+        "$( (echo $ci_file | ci_all_of; ci_all_of --rest "$(ci_level $ci_file)") | sort -u)"
+    assert_eq "$ci_file: and OMG OS starts, all of it" "$(ci_needs | ci_said boots)" "$(ci_needs $ci_file | ci_said boots)"
 done
+assert_eq "without a mark everything is left"  "$ci_everything true" "$(ci_all_of --rest no) $("$REPO_ROOT/scripts/ci-systems.sh" --rest no | ci_said others)"
+assert_eq "after everything, nothing"       "[] [] false"    "$(for ci_what in list boots others; do "$REPO_ROOT/scripts/ci-systems.sh" --rest all | ci_said $ci_what; done | tr '\n' ' ' | sed 's/ $//')"
+ci_covers=""
+for ci_a in all some language no; do for ci_b in all some language; do
+    "$REPO_ROOT/scripts/ci-systems.sh" --covers $ci_a $ci_b && ci_covers="$ci_covers $ci_a>$ci_b"
+done; done
+assert_eq "what stands for what" " all>all all>some all>language some>some language>language" "$ci_covers"
+
+section "Machines for a branch that somebody tries (scripts/ci-try.sh)"
+
+ci_try() { "$REPO_ROOT/scripts/ci-try.sh" "$@" 2>&1; }
+assert_eq "a branch that is tried, on systems that somebody names" \
+    '[{"os": "windows-latest", "what": "kinds repl", "part": "1/1", "suites": "kinds repl"},{"os": "macos-latest", "what": "kinds repl", "part": "1/1", "suites": "kinds repl"}]' "$(ci_try "windows mac" "kinds repl")"
+assert_eq "a suite that only that branch has" '[{"os": "ubuntu-24.04-arm", "what": "something-new", "part": "1/1", "suites": "something-new"}]' "$(ci_try arm something-new)"
+assert_eq "all that a group has, on two machines" "$("$REPO_ROOT/tests/run.sh" --list language | sort)" \
+    "$(ci_try windows language | grep -o '"suites": "[^"]*"' | cut -d '"' -f 4 | tr ' ' '\n' | sort)"
+assert_eq "no such system, nothing that could be anything else" "2 2" \
+    "$("$REPO_ROOT/scripts/ci-try.sh" beos repl > /dev/null 2>&1; echo $?) $("$REPO_ROOT/scripts/ci-try.sh" arm 'repl"; echo' > /dev/null 2>&1; echo $?)"
+
+section "The two groups of suites (tests/run.sh)"
+
+ci_programs=$(sed -n '/^PROGRAMS="/,/"$/p' "$REPO_ROOT/tests/run.sh" | tr -d '"' | sed 's/^PROGRAMS=//' | tr -s ' ' '\n' | grep .)
+assert_eq "what is called a program there is a suite" "" "$(for ci_suite in $ci_programs; do "$REPO_ROOT/tests/run.sh" --list | grep -qx -- "$ci_suite" || echo "$ci_suite"; done)"
+assert_eq "each suite is in one group" "$("$REPO_ROOT/tests/run.sh" --list | sort)" "$( ("$REPO_ROOT/tests/run.sh" --list language; "$REPO_ROOT/tests/run.sh" --list programs) | sort)"
+assert_eq "one that nobody has thought of tests the language" "language programs" "$("$REPO_ROOT/tests/run.sh" --group something-new) $("$REPO_ROOT/tests/run.sh" --group mail)"
 
 section "Files that were tested before (scripts/ci-tested.sh)"
 
@@ -36,14 +90,17 @@ while read -r mark expired home; do
 done <<< "$CI_MARKS"
 EOF
 chmod +x "$TMPDIR_TEST/gh/gh"
-ci_tested() { CI_MARKS="$1" GITHUB_REPOSITORY=a/b PATH="$(in_path "$TMPDIR_TEST/gh"):$PATH" "$REPO_ROOT/scripts/ci-tested.sh" "${2-$ci_tree}" | tr -d '\r'; }
+ci_tested() { CI_MARKS="$1" GITHUB_REPOSITORY=a/b PATH="$(in_path "$TMPDIR_TEST/gh"):$PATH" "$REPO_ROOT/scripts/ci-tested.sh" "${2-$ci_tree}" "${3-tested}" | tr -d '\r'; }
 if command -v jq > /dev/null; then
     assert_eq "on every system" "all" "$(ci_tested "tested-some-$ci_tree false 1
 tested-all-$ci_tree false 1")"
     assert_eq "without the scarce ones" "some" "$(ci_tested "tested-some-$ci_tree false 1")"
+    assert_eq "as a change to the language" "language" "$(ci_tested "tested-some-$ci_tree false 1
+tested-language-$ci_tree false 1")"
     assert_eq "other files were" "no" "$(ci_tested "tested-all-${ci_tree/5/6} false 1")"
     assert_eq "a mark that has gone does not count" "no" "$(ci_tested "tested-all-$ci_tree true 1")"
     assert_eq "nor does one from a fork" "no" "$(ci_tested "tested-all-$ci_tree false 2")"
+    assert_eq "a release that was tried is something else" "no all" "$(ci_tested "tried-all-$ci_tree false 1") $(ci_tested "tried-all-$ci_tree false 1" "$ci_tree" tried)"
     assert_eq "nobody can tell" "no no" "$(ci_tested broken) $(ci_tested "tested-all- false 1" "")"
 else
     echo "  (skipped: jq not installed)"

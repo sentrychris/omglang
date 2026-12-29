@@ -16,8 +16,6 @@ network and the people.
   one it is, and which programs are listening
 - **Network**: how the computer is connected, and the wireless networks; the address comes
   from the router, or you type it
-- **Bluetooth**: which keyboards, mice, headphones and loudspeakers without a cable this computer knows,
-  and others that are near
 - **Firewall**: who may call this computer, and who was turned away lately. "Let in…" makes a
   rule from one of those
 - **Remote login**: whether others can log in here with [ssh](../commands/ssh.md), who, from

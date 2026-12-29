@@ -135,11 +135,11 @@ What somebody needs who bets a program of their own on OMG.
 | Theme | Now | Next | Later |
 | ----- | --- | ---- | ----- |
 | Correct | Fuzzing and sanitizers in CI. Machine code and C give back memory after caught errors in the `memory` suite | | |
-| Helpful | Several errors at once with their lines, a profiler, debug information on Linux and Windows, error kinds in the standard library (L44) a [language server](tools/lsp/README.md) in OMG for any editor, and one in TypeScript for VS Code | A debugger (L51), a guide (L60), debug information on macOS (L33) | One language server for all editors (L57) |
-| Safe | Optional types, also in `std/`; names and kinds of values checked before running, through the whole program; `bin/` that anybody can check | Types for fields, generics, interfaces (L61) | |
+| Helpful | Several errors at once with their lines and columns, a [guide](docs/guide/README.md), a profiler, debug information on Linux and Windows, one [language server](tools/lsp/README.md) for all editors, a [debugger](tools/debugger/README.md) on every system | Better first steps (L60), debug information on macOS (L33) | |
+| Safe | Optional types, also in `std/`; names, and kinds of values through the whole program, checked before running; names for types; `bin/` that anybody can check | Types for fields, generics, interfaces (L61) | |
 | Low level | Raw mode with named layouts | The kernel uses them throughout | One language from kernel to application |
 | Fast | `omg foo.omg` runs machine code, on x86-64 and 64-bit ARM; programs without what they do not use; the compiler knows what variables hold; work on all processors | | |
-| Shared | 22 modules, packages, installing for everybody | HTTP, TLS, databases, logging in `std/` (L63, L64); packages from a public place (L66) | |
+| Shared | 25 modules, packages also from Git, installing for everybody | HTTP, TLS, databases, logging in `std/` (L63, L64); a public list of packages (L66) | |
 
 ## Not planned
 

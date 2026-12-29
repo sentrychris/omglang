@@ -55,8 +55,8 @@ only runs after a compile has failed. It tokenizes again with
 `keep_places(true)`, calls `parse_stmt` from one statement to the next,
 and catches what they raise; the compiler itself has no `try`. The first
 line of each error is the compiler's message word for word: the editor's
-problem matcher and the `lsp` suite read it. If explaining
-fails, the plain message is printed; `OMG_DEBUG_DIAGNOSTICS=1` shows why.
+problem matchers (`vscode/test/problems.test.ts`) and the `lsp` suite
+read it. If explaining fails, the plain message is printed; `OMG_DEBUG_DIAGNOSTICS=1` shows why.
 
 An error of the lexer goes through `lex_error(msg, at, line, file)` and
 one of the parser through `syntax_error(msg, i)`, which keep the place.
@@ -96,7 +96,10 @@ State lives in `cc_*` globals; `compile_reset` clears them.
   `parse_bxor` → `parse_band` → `parse_shift` → `parse_add` →
   `parse_mul` → `parse_unary` → `parse_power` (`**`) → `parse_postfix` →
   `parse_primary`. Each returns `[node, next_index]`.
-- **AST**: lists tagged by their first element, line last. Expressions
+- **AST**: lists tagged by their first element, place last. A place is a
+  line and a column in one Int ([ADR 90](../adr/0090-a-place-is-a-line-and-a-column.md)):
+  `tok_place(i)` gives it, `line_in(place)` and `column_in(place)` take it
+  apart. It is that of the token an error would be about. Expressions
   `num fnum str fstr bool none anon_func id list list_comp dict dict_comp
   ternary coalesce range in not_in is is_not bin unary call index slice
   slice_step dot super_call`; statements `decl destr_decl assign
@@ -148,19 +151,24 @@ State lives in `cc_*` globals; `compile_reset` clears them.
     `HALT` and function entry points), pure literal `PUSH_*` + `POP`
     elimination, fall-through `JUMP` removal, and exact PC/line-table
     remapping.
-- **What was meant** (`say_what_was_meant`): names that nothing in the
-  finished program defines get what was probably meant behind them, in the
-  operand of `LOAD`, `STORE` and `CALL`: `totl (did you mean 'total'?)`.
-  Every runtime prints that operand when it gets there, so the words need
-  nothing at run time and cost nothing where no name is wrong. Such an
-  operand is no longer an identifier: a back end that makes a variable of
-  it goes through `var_name` in `src/backends/backend.omg`. It looks at
-  names that are alike, at what other languages call it (`CC_OTHER_NAMES`,
-  `CC_OTHER_PROCS`), at `self.`, at the standard library and at the
-  variables of other procs. When a name might be defined after all, it
-  says nothing. Keys, fields and methods are looked up when the error
-  happens: `rt_near_key` and `rt_buf_way` in `core.omg`, and `vm_say_which`
-  in the VM.
+- **Names that nothing declares** (`cc_check_declared`, `cc_check_member`,
+  `cc_check_type`, `cc_check_left_out` for what is never compiled): noted in
+  `cc_unknown` where code for them would be made. At the end
+  `cc_refuse_unknown` ends the compile, and `unknown_names()` gives all of
+  them with what was probably meant: names that are alike, what other
+  languages call it (`CC_OTHER_NAMES`, `CC_OTHER_PROCS`), `self.`, the
+  standard library, the variables of other procs. A new kind of node that
+  reads a name has to call these, and so has `chk_expr`. For raw mode
+  `leave_names_open()` turns it off, and so does a call of something that
+  begins with `__` and is not declared, as only raw mode has it
+  ([decision 95](../adr/0095-a-name-that-nothing-declares.md)).
+- **The name of a builtin as a value** (`cc_builtin_value`): read where it
+  means nothing else, it is a proc `__mod_999999__length` that calls the
+  builtin. `cc_make_builtin_values` makes one for each name that was read,
+  from text, and begins the program with a `MAKE_FUNC` for it
+  ([decision 98](../adr/0098-the-name-of-a-builtin-is-a-value.md)).
+  Keys, fields and methods are looked up when the error happens:
+  `rt_near_key` and `rt_buf_way` in `core.omg`, and `vm_say_which` in the VM.
 - **Writer** `encode_instr`, `write_bytecode` (writes into a byte-list
   `wb_buf` and uses `O(F log F)` merge sort and dict-backed tables,
   making compiling `src/omg.omg` ~11x faster than the earlier quadratic
@@ -172,11 +180,10 @@ State lives in `cc_*` globals; `compile_reset` clears them.
 Compile-time checks the language relies on: duplicate top-level
 `alloc`, arity of direct calls to top-level procs
 (`cc_check_direct_call_arity`), a nested proc using an enclosing local
-declared later (`cc_check_not_declared_later`), `return` outside a
-proc. Opt-in `omg --check` (`check_file` / `chk_unit`) additionally
-reports undefined identifiers/functions and static-module missing
-exports or wrong argument counts across the entry file and every
-imported module without changing normal runtime semantics.
+declared later (`cc_check_declared`), a name that nothing declares,
+`return` outside a proc. `omg --check` (`check_file` / `chk_unit`) reports
+such names too, in every file at once, and wrong argument counts for
+procs of modules.
 
 ### `src/types.omg`: which kinds of value can there be?
 
@@ -233,7 +240,7 @@ lines that run, against the lines that were never read here.
 Defined three times, in `src/compiler.omg` (writer), `src/vm.omg`
 (numeric dispatch) and `src/bytecode.omg` (string-tagged reader for the
 back ends). `tests/driver.sh` checks the three opcode tables agree.
-`BC_VERSION` is 512 (0.2.0).
+`BC_VERSION` is 513 (0.2.1).
 
 Container, little-endian:
 
@@ -242,7 +249,7 @@ Container, little-endian:
 u32 file_count   { u32 len, utf8 path }...
 u32 func_count   { str name, u32 nparams, str param..., u32 address, u32 file_index }...   sorted by name
 u32 code_length  { u8 opcode, operands }...
-u32 map_length   { u32 file_index, u32 line }...      one per instruction
+u32 map_length   { u32 file_index, u32 place }...     one per instruction: the line, and from bit 21 on the column
 ```
 
 Strings are `u32 len + UTF-8` inline; there is no constant pool.
@@ -633,6 +640,16 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
   code that changes the keys of a dict has to change the shape or end it
   (`SHAPE_NONE`), and what changes the methods of a class calls
   `rt_methods_changed`.
+- **Several fields of one variable are found together**
+  ([ADR 96](../adr/0096-fields-of-one-object-are-found-together.md)): every
+  dict has a shape, not only objects, and `mg_find_groups` looks for fields that
+  are read or set with nothing in between that could change the variable or
+  take a key away. The first one compares the shape with what the place has
+  noted (`mg_look_at`; `rt_fields_at` looks when it is a new one), the others take
+  their entry from there (`mg_to_field`). A field that is not there has the offset
+  -1 and goes the slow way. What a group may go across is in `MG_LOOKS`,
+  `MG_LOOKING`, `MG_CHANGING` and `MG_GROUP_CALM`: nothing that runs code of the
+  program.
 - **Values with a count that go into a list or a field** are stored after the
   body (`mg_store_counted`, `mg_set_counted`), without the runtime's help
   when the place is there: `mg_swap_in` puts the new one in and `.swap`, one
@@ -854,8 +871,8 @@ instructions into expressions and statements and the jumps into `if`,
 `while` and `try` (a tree); `print_nodes` writes that out. Between two
 statements nothing is left on the operand stack but literals and the
 variables `_0`, `_1`, ... of its places, which is also where values are
-when ways meet. `omg_line` is only set before something that can raise:
-an expression knows the line it needs (`X_FIRST`) and the one it leaves
+when ways meet. `omg_place` (the number of an entry in `omg_places`) is only set
+before something that can raise: an expression knows the place it needs (`X_FIRST`) and the one it leaves
 (`X_LAST`). A proc as a value is an `OmgProc` of the runtime with its
 cells; a proc called by its name is a plain call of its function. Runs
 under node and in browsers.

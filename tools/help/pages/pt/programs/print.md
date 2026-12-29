@@ -1,10 +1,10 @@
-<!-- Translated from English page 241e4f17. -->
+<!-- Translated from English page 02e088d9. -->
 
 # Imprimir
 
 Imprime textos, imagens e documentos, e mostra as impressoras e o que espera por elas.
 
-“Imprimir…” está no menu “Arquivo” do [editor de texto](edit.md), do [processador de textos](writer.md), de [Imagens](pictures.md) e de
+“Imprimir…” está no menu “Arquivo” do [editor de texto](edit.md), de [Imagens](pictures.md) e de
 [Documentos](documents.md), e `Ctrl+P` também o abre. A janela mostra cada página como ela vai sair da
 impressora.
 

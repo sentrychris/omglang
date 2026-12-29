@@ -4,6 +4,7 @@
 #   omg-VERSION-linux-x64.tar.gz      omg, omg-pkg, omg-lsp and omg-debug for Linux
 #   omg-VERSION-linux-arm64.tar.gz    the same for Linux on 64-bit ARM
 #   omg-VERSION-macos-arm64.tar.gz    the same for macOS on Apple's processors
+#   omg-VERSION-macos-x64.tar.gz      the same for macOS on Intel's processors
 #   omg-VERSION-windows-x64.zip       the same for Windows on x86-64
 #   omg-VERSION-c.tar.gz              omg and omg-debug as one C file each,
 #                                     for anything else with a compiler
@@ -82,15 +83,29 @@ bin/omg --emit-c src/omg.omg "$WORK/omg.c"
 bin/omg --emit-c tools/debugger/debug.omg "$WORK/omg-debug.c"
 bin/omg --build src/omg.omg "$WORK/omg-arm64" --target linux-arm64
 # Its name is part of its signature.
-mkdir "$WORK/macos"
-bin/omg --build src/omg.omg "$WORK/macos/omg" --target macos-arm64
+for kind in macos-arm64 macos-x64; do
+    mkdir "$WORK/$kind"
+    bin/omg --build src/omg.omg "$WORK/$kind/omg" --target "$kind"
+done
+
+# std/ui is made of many files, which lie in tools/ beside std/ as in the
+# repository, with fonts for the text of windows. For letters that these
+# do not have, a program takes the fonts of its system.
+mkdir -p "$WORK/ui/std" "$WORK/ui/tools/draw/fonts"
+cp std/ui.omg "$WORK/ui/std/"
+bin/omg scripts/imports.omg std/ui.omg | grep '^tools/' | while read -r file; do
+    mkdir -p "$WORK/ui/$(dirname "$file")"
+    cp "$file" "$WORK/ui/$file"
+done
+cp tools/draw/fonts/{Inter,LiberationSans,LiberationMono}-*.ttf tools/draw/fonts/{Inter,Liberation}-LICENSE.txt "$WORK/ui/tools/draw/fonts/"
+
 echo "== The programs beside omg"
-for system in linux-x64 linux-arm64 macos-arm64 windows-x64 c; do mkdir -p "$WORK/beside/$system"; done
+for system in linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64 c; do mkdir -p "$WORK/beside/$system"; done
 # beside NAME SOURCE [SYSTEM...]: a program that lies beside omg, for all systems or for these.
 beside() {
     local name="$1" source="$2" system exe
     shift 2
-    [ $# -gt 0 ] || set -- linux-x64 linux-arm64 macos-arm64 windows-x64 c
+    [ $# -gt 0 ] || set -- linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64 c
     for system in "$@"; do
         exe=
         case "$system" in
@@ -108,7 +123,7 @@ beside() {
 beside omg-pkg tools/pkg/pkg.omg
 beside omg-lsp tools/lsp/lsp.omg
 # For the last kind it is a C file too: as bytecode the interpreter would run in an interpreter.
-beside omg-debug tools/debugger/debug.omg linux-x64 linux-arm64 macos-arm64 windows-x64
+beside omg-debug tools/debugger/debug.omg linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64
 # What holds machine code for it. Without this the interpreter runs the program.
 bin/omg --build --raw tools/debugger/raw/trace.omg "$WORK/beside/linux-x64/omg-trace"
 
@@ -119,6 +134,7 @@ folder() {
     local dir="$WORK/omg-$VERSION-$1"
     mkdir -p "$dir/bin"
     cp -R bin/std bin/x64 bin/omg_rt.h bin/raw_rt.h bin/omg_rt.js "$dir/bin/"
+    cp -R "$WORK/ui/." "$dir/bin/"
     cp "$WORK/beside/$1/"* tools/pkg/packages.toml "$dir/bin/"
     cp -R examples "$dir/"
     cp LICENSE CHANGELOG.md "$dir/"
@@ -191,8 +207,9 @@ unix linux-x64 bin/omg
 echo "== Linux on 64-bit ARM"
 unix linux-arm64 "$WORK/omg-arm64"
 
-echo "== macOS on Apple's processors"
-unix macos-arm64 "$WORK/macos/omg" "
+echo "== macOS"
+for kind in macos-arm64 macos-x64; do
+    unix "$kind" "$WORK/$kind/omg" "
 
 macOS does not start programs that a browser has downloaded unless Apple knows
 who made them. This tells it that you want this one:
@@ -200,6 +217,7 @@ who made them. This tells it that you want this one:
 \`\`\`sh
 xattr -d com.apple.quarantine bin/omg bin/omg-pkg bin/omg-lsp bin/omg-debug
 \`\`\`"
+done
 
 echo "== Windows x86-64"
 dir=$(folder windows-x64)
@@ -215,12 +233,15 @@ echo "== C source, for other systems"
 dir=$(folder c)
 cp "$WORK/omg.c" "$WORK/omg-debug.c" "$dir/"
 readme "$dir" "Here it is one C file, for other systems with a C compiler.
-Compile it once, which takes a few minutes, and put \`bin\` on your PATH:
+Compile it once, and put \`bin\` on your PATH:
 
 \`\`\`sh
 cc -O3 -w omg.c -o bin/omg -lm          # add -ldl if the linker asks for dlopen
 export PATH=\"\$PWD/bin:\$PATH\"
 \`\`\`
+
+That takes about a quarter of an hour. With \`-O1\` it is done in a third of the time, and
+\`omg\` is then about a tenth slower.
 
 \`omg-debug\`, which goes through a program line by line, is another one, if you want it:
 
@@ -270,7 +291,7 @@ those of MediaTek and Intel, whose files for Wi-Fi chips are in \`/usr/lib/firmw
 the makers of AV1, whose patents the film player may use."
 # They are on the disk too. They want to be with whatever is given away.
 mkdir "$WORK/omg-os-$VERSION/licenses"
-cp tools/video/AV1-PATENTS.txt tools/wifi/firmware/mt7601u-LICENSE.txt tools/wifi/firmware/iwlwifi-LICENSE.txt tools/bluetooth/firmware/ibt-LICENSE.txt "$WORK/omg-os-$VERSION/licenses/"
+cp tools/video/AV1-PATENTS.txt tools/wifi/firmware/mt7601u-LICENSE.txt tools/wifi/firmware/iwlwifi-LICENSE.txt "$WORK/omg-os-$VERSION/licenses/"
 mkdir -p "$WORK/whole"
 bin/omg tools/os/build_system.omg "$WORK/whole/omgos" >/dev/null
 mv "$WORK/whole/omgos.vhd" "$WORK/omg-os-$VERSION/"

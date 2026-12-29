@@ -1,10 +1,10 @@
-<!-- Translated from English page 241e4f17. -->
+<!-- Translated from English page 02e088d9. -->
 
 # 打印
 
 打印文本、图片和文档，并显示打印机以及等待打印的内容。
 
-“打印…”在[文本编辑器](edit.md)、[文字处理](writer.md)、[图片](pictures.md)和[文档](documents.md)的“文件”菜单中，按`Ctrl+P`也可以打开。窗口会按打印机输出的样子显示每一页。
+“打印…”在[文本编辑器](edit.md)、[图片](pictures.md)和[文档](documents.md)的“文件”菜单中，按`Ctrl+P`也可以打开。窗口会按打印机输出的样子显示每一页。
 
 - “打印机”: 打印到哪里。“另存为 PDF”则会写成一个文件，任何计算机都能打开和打印
 - “页面”: 全部，或您填写的页面，例如`1-3, 5`

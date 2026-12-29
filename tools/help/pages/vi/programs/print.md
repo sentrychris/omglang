@@ -1,10 +1,10 @@
-<!-- Translated from English page 241e4f17. -->
+<!-- Translated from English page 02e088d9. -->
 
 # In
 
 In văn bản, hình ảnh và tài liệu, và hiện các máy in cùng những gì đang chờ chúng.
 
-“In…” nằm trong menu “Tệp” của [trình soạn thảo văn bản](edit.md), của [trình xử lý văn bản](writer.md), của [Hình ảnh](pictures.md) và của
+“In…” nằm trong menu “Tệp” của [trình soạn thảo văn bản](edit.md), của [Hình ảnh](pictures.md) và của
 [Tài liệu](documents.md), và `Ctrl+P` cũng mở nó. Cửa sổ hiện từng trang đúng như khi nó ra khỏi máy in.
 
 - “Máy in”: in ở đâu. “Lưu thành PDF” thì ghi một tệp mà máy tính nào cũng mở và in được

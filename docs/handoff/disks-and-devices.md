@@ -1,7 +1,6 @@
 # Handing over: disks, sticks, USB and the first try on a real PC
 
-State on 2026-12-26, with [the first laptop](#the-first-laptop) added a day later, and disks of other
-systems and checking disks as of 2026-12-29. What is written
+State on 2026-12-26, with [the first laptop](#the-first-laptop) added a day later. What is written
 elsewhere is only linked here. **One real x86-64 PC has run OMG OS, from a stick.** All else was tried
 in QEMU 8.2 without KVM, and where it says so on Linux 6.8. Say so, and do not call any hardware
 supported.
@@ -16,7 +15,7 @@ supported.
 | USB sticks in the desktop | [guide](../../tools/os/sticks/README.md), ADR 23 |
 | Backups | [guide](../../tools/backup/README.md), ADR 28 |
 | Beside Windows or Linux, the firmware's start menu | [guide](../../tools/os/firmware/README.md), ADR 29 |
-| Disks of Windows, Linux and Macs (NTFS, BitLocker, ext4, btrfs, XFS, LUKS, LVM, APFS, HFS+), and writing to NTFS and ext4 | [guide](../../tools/os/foreign/README.md), ADR 30, ADR 48, ADR 52 |
+| Disks of Windows and Linux (NTFS, BitLocker, ext4, btrfs, XFS, LUKS, LVM), and writing to NTFS and ext4 | [guide](../../tools/os/foreign/README.md), ADR 30, ADR 48, ADR 52 |
 | FAT, exFAT, FUSE, SATA, NVMe, xHCI, HD Audio, disks with 4096-byte sectors | [tools/os](../../tools/os/README.md) |
 
 Also there, or in the pull requests that are open on 2026-12-26:
@@ -73,7 +72,7 @@ with Secure Boot off. What its owner said in the window "First try", and what th
 | Clock | 360 days slow after the start, right once the network was there |
 | Sound | Left and right heard, codec 10EC0897 |
 | Battery, cable | Read, and followed for 18 minutes. It lost 6% in 8 minutes in which nothing much ran. What was written against that ([K48](kernel.md#how-deeply-the-processor-sleeps-k48)) has not run there yet |
-| USB | The stick. The camera (322E:2103, USB 2.0, one of those that need no driver of their own) was seen before there was [a driver](../../tools/camera/README.md) for such cameras, which has not been tried there yet. The same goes for Bluetooth (8087:0AAA, 12 Mbit/s), see [below](#bluetooth) |
+| USB | The stick. The camera (322E:2103, USB 2.0, one of those that need no driver of their own) was seen before there was [a driver](../../tools/camera/README.md) for such cameras, which has not been tried there yet. Bluetooth is seen and has no driver |
 | Disk | An NVMe disk (Intel SSDPEKNU512GZ) and its partitions are read. From the stick of the first tries nothing is written to it. It is what the system was installed on, see below |
 | Switching off | Works. Sleep and the lid were not tried |
 
@@ -113,36 +112,7 @@ weeks, after an update, or when the battery runs empty while it writes.
 - Sound, microphones and webcams on EHCI, OHCI and UHCI: tried in QEMU with imitated devices, and
   behind a translating hub only with the imitation above. If sound has gaps there, begin with the
   times in `ei_hub_has_time` and the eighths in `ei_split_mask`.
-- No driver at all: volumes of a RAID, sound over HDMI.
-
-## Bluetooth
-
-Keyboards, mice and headphones ([guide](../../tools/bluetooth/README.md), [ADR 68](../adr/0068-bluetooth-in-two-programs.md)), written on
-29 December 2026. **No real adapter and no real device was ever near it.** The other side was Google's Bumble,
-and what we imitate ourselves ([how](../../tests/bluetooth/README.md)). What a real one may show first:
-
-- Intel's chip in the first laptop has to take 675 kB of a program before it does anything. That was
-  written after FreeBSD's driver and tried with a chip that compares each byte. If it fails, the log of the
-  service says after which step (`admin service log bluetooth`), and `omg-bluetooth` in one line why.
-- Adapters differ in which orders they know. What one does not know is done
-  without, and the log says so once (`the adapter does not do 0c56 (1)`: the number of the order, and that of the error).
-- An adapter shares its antenna with Wi-Fi. Nobody has looked at how the two get along.
-- Classic keyboards that want to call the computer: which side proves first who it is differs, and adapters
-  give errors when both begin (`CLASHES`).
-- A device that is there and is called, and nothing comes of it: it is called again after a pause that gets longer, up to
-  8 s, or a minute when it did not know our key. `omg-bluetooth connect NAME` ends the pause.
-
-- Headphones: the sound was only ever decoded by FFmpeg and by a decoder of ours, and nobody has listened to it. If it stutters,
-  the log says `the radio was too slow for N pieces of the sound`; if it does not, the times in
-  [`stream.omg`](../../tools/bluetooth/lib/stream.omg) are the place to look (`CROWD`, `JAM`, `BEHIND`).
-- Films with headphones that do not say how late they are: 150 ms is a guess (`LATE` in the service).
-- Headphones that send CLOSE, as some may do that switch between a telephone and a computer, lose the whole connection, and
-  nobody calls them again until somebody says `omg-bluetooth connect NAME` or they call. It would be better to wait for them.
-- The sound server has them through [`far.omg`](../../tools/desktop/sound/far.omg). `volume cards` lists them as `bluetooth-NAME`.
-
-Next: microphones of headsets, which are another profile (HFP) and other packets (SCO, on isochronous endpoints of
-the adapter, which `omg-usb-talk` does not use yet). After that perhaps the battery of a mouse in the bar, and the file for
-adapters of Realtek, which many sticks have.
+- No driver at all: Bluetooth, volumes of a RAID, sound over HDMI.
 
 ## Rules that are easy to break
 
@@ -260,24 +230,8 @@ out of memory does not use up those retries.
 - `is_whole` of `rescue.omg` and the strict check in `omgfs.omg` have to agree. The random test
   asserts it for every disk. If you change the format, change both.
 
-The desktop says that a disk should be checked (`shell/damage.omg`, from `/proc/fs/omgfs`). Damage in
-the blocks that say what is free counts as "check", although nothing can be written then: only
-`V_READONLY` with `RO_BROKEN` or `RO_LEFT` is "refuses".
-
-Not done (K63):
-
-- The installer's repair could do it by itself.
-- When a disk takes no writes from the very start (its newest state is damaged, and only the one
-  before can be read: `hurt.omg` with `mark newest`), nobody can log in, and `poweroff` does not work either: `init` cannot make its socket in `/run`.
-  The way that is prepared: in `main` of `tools/init/init.omg`, with `--boot`, try to make a
-  file in `/run`. If that fails, mount small directories in memory on `/run` (mode 755), `/tmp` (1777)
-  and what else has to be written, before anything else starts. The kernel has `mount -t tmpfs` for it.
-  Give them a small `size=`: without it each may take half of the memory. Then the machine
-  `newest` in `tests/os-check.sh` can be switched off with `poweroff` in place of `/proc/sysrq-trigger`.
-
-Directories in memory (`memfs.omg`) are volumes like those on the disk. The limit is a number, `Store.most`,
-and their blocks are as many as the computer has pages and some more, so a full one can still be written
-to where there is something (`fs_room_again`). `tests/fixtures/os/utmpfs.omg` prints the same on Linux 6.18.
+Not done (K63): the installer's repair could do it by itself, and the desktop could say that a disk
+should be checked. The kernel says so only in its messages.
 
 ## Traps in tests
 
@@ -295,25 +249,11 @@ to where there is something (`fs_room_again`). `tests/fixtures/os/utmpfs.omg` pr
 - `chkdsk` says little on the screen. All that it has corrected is in a file on the disk itself:
   `tests/foreign/ntfs_test.omg chkdsk IMAGE` shows it. Copy a disk before `chkdsk /f`, or what was
   wrong is gone. A disk for Windows is a `.vhd` that `diskpart` attaches (`tests/foreign/windows.ps1`).
-- Windows packs files as its own programs (`compact /exe`) only where its filter "Wof" looks at the disk. On a
-  Windows Server that is `C:` alone until `fltmc attach Wof X:`, elsewhere `compact` does nothing, and says so
-  only on the screen. Where the filter is missing such files are zeros. `ntfs_test ways DISK` counts them.
-- Random changes of a disk do not find what somebody can do who means harm: such a disk has sums that are
-  right and trees that lead to themselves. `tests/foreign/harm_apfs.py` and `harm_hfs.py` make some.
-  Whoever reads another tree or packed data should add theirs there.
-- What `compression_encode_buffer` of macOS packs as zlib (`tests/foreign/mac_pack.c`) has no sum at its end, and
-  macOS reads it. So nothing behind it is no damage, but a sum that is there has to be right.
 - The windows of the kernel's own terminal cannot wait for a program: `mkdir` and `cd` there do
   not work in a directory that `omg-mount` looks after. Tests need a program for that.
 - A disk that the kernel at hand cannot read, such as the older XFS: unpack Ubuntu's packages
   `linux-image` and `linux-modules`, start that kernel in QEMU with its modules `9p` and `xfs`, mount
   the files of the computer over 9p, and run `tests/foreign/make.sh xfs-old` in a chroot there.
-- Disks of Macs are made by macOS on GitHub: a temporary branch with a workflow that runs
-  `tests/foreign/mac.sh` and keeps what it has made (such machines are few, so ask who else needs one). There
-  `sudo` asks nothing. Images are attached with
-  `hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage`. macOS 15 cannot make Core Storage
-  any more. Only Time Machine can make snapshots, and it is switched off there:
-  `tests/foreign/mac_time.sh` switches it on. [`core.omg`](../../tests/foreign/core.omg) puts a Core Storage around any other disk, whole or damaged.
 - cryptsetup, exfatprogs, dosfstools, mtools, sleuthkit and ntfs-3g judge our disks. Without them
   those checks are skipped.
 
@@ -332,10 +272,5 @@ to where there is something (`fs_room_again`). `tests/fixtures/os/utmpfs.omg` pr
    first. Scanners ask each time.
 6. A disk with NTFS that somebody works with, changed by us and then checked by Windows. Until
    that was done with some, nobody gets it without "Allow changes...".
-7. Writing to btrfs and XFS (K40). Nothing of it is begun. `tools/os/foreign/ext4_write.omg` and its
-   journal show how changes are kept together there; btrfs needs its own: new blocks for each change, all
-   copies and checksums, and a new superblock last. `tests/foreign/changes.omg` makes random changes
-   for any filesystem, `ext4_test.omg crash` shows how to try power cuts, and the kernel of the
-   containers has btrfs to compare with.
-8. Left out on purpose: shrinking partitions of others, installing beside another system on an MBR
-   disk, writing to disks of Macs.
+7. Left out on purpose: writing to disks of Linux, shrinking partitions of others, installing
+   beside another system on an MBR disk.

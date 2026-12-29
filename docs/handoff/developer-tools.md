@@ -1,10 +1,9 @@
-# Handoff: the language server, the debugger and the code editor
+# Handoff: the language server and the debugger
 
 State of 2026-12-29. The code is `tools/lsp` (`omg-lsp`) and `tools/debugger` (`omg-debug`,
 and `omg-trace` in raw mode). What they can do, how they work and what they cannot is in
 [`tools/lsp/README.md`](../../tools/lsp/README.md) and
 [`tools/debugger/README.md`](../../tools/debugger/README.md). Both are programs of OMG OS.
-The editor that uses them is `tools/apps/code` ([README](../../tools/apps/code/README.md)).
 
 ## What there is
 
@@ -17,12 +16,10 @@ The editor that uses them is `tools/apps/code` ([README](../../tools/apps/code/R
   with `--dap`, for editors ([ADR 65](../adr/0065-a-debugger-of-our-own.md)). It has two engines
   ([ADR 92](../adr/0092-the-debugger-on-every-system.md)): machine code on Linux and OMG OS on x86-64, and the
   bytecode interpreter on every system (`--vm`).
-- `omg-code` (G66): the text editor with a project, both of the above, `git`, terminals and `omg-pkg`
-  around it. Whole since 2026-12-29; nobody has worked with it for days yet.
 - `vscode/`: the extension for VS Code. It carries `omg-lsp`, compiled to JavaScript, and starts
   `omg-debug` ([ADR 91](../adr/0091-one-language-server.md)). Nothing about the language is in it but
   the colours.
-- Suites: `lsp`, `debugger`, `code`, and `os-develop` for both on OMG OS in QEMU.
+- Suites: `lsp`, `debugger`, and `os-develop` for both on OMG OS in QEMU.
 
 ## Rules that others rely on
 
@@ -55,15 +52,12 @@ The editor that uses them is `tools/apps/code` ([README](../../tools/apps/code/R
   `PATH`. Without it every `import "std/..."` is an error.
 - Only root can take hold of a program that somebody else has started, on OMG OS as on Ubuntu
   (`ptrace_scope` 1). A program that `omg-debug` starts itself is no trouble.
-- A proc that ends with a call leaves its frame to the other one, and the way back moves on the
-  stack. Whatever the debugger keeps about a frame has to follow (`lift_from` in `session.omg`).
-  `programs.omg` makes such calls at random: run `random_test` over some hundred programs after a
-  change of the steps.
-- A program that ran before the debugger came must run on without it, at any moment: whatever the
-  debugger writes into it, `raw/trace.omg` has to know how to undo.
 - In a container that allows no ptrace the suite `debugger` says so and tests only the interpreter's engine.
 - A step that differs between the engines: `random_test` with `--vm` and without says at which stop. Where they
   differ the interpreter was right more often than not.
+- A suite that a shell starts in the background has SIGINT ignored, and bash 3.2 on a Mac cannot put it back. What tests
+  Ctrl+C has to pass with both.
+- Windows refuses to end a process that is just ending ("Access is denied"). For the debugger that is no mistake.
 - Wine can fail at once with "double free" when the environment is large. `env -i HOME=... PATH=... wine` helps.
 
 ## What nobody has tried
@@ -73,8 +67,8 @@ The editor that uses them is `tools/apps/code` ([README](../../tools/apps/code/R
 - `omg-lsp` in Vim and Helix: their settings in its README come from their manuals. Neovim 0.9.5
   (`tests/lsp/neovim.sh`) and Emacs 29.3 were tried.
 - `omg-debug` in another editor than VS Code and OMG Code.
-- The interpreter's engine on a real Windows, on a Mac, and with Ctrl+C in a Windows console. It was tried in Wine 9,
-  in QEMU for ARM and built through C on Linux. CI runs the suite `debugger` on all of them.
+- The interpreter's engine by hand on Windows or a Mac, and with Ctrl+C in a Windows console. Its tests ran on GitHub's
+  machines with Windows, Linux on ARM and macOS on Intel, and in Wine 9. CI runs the suite `debugger` on all of them.
 - `omg-debug` with one program out of a file that holds several (`omg --build --many`).
 - The debugger on real hardware; its tests ran on Linux 6.x in a virtual machine and on OMG OS in
   QEMU.
