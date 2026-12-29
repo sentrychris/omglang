@@ -28,6 +28,8 @@ console disk. It does not exercise account creation.
 - The battery and disk warnings, sleep and the locked screen on waking on a real laptop.
 - Real printers for PDF pages; they were sent to made-up printers only.
 - Daily work with `git`, `vi` or the text editor over weeks.
+- [Mail](../../tools/mail/README.md) with an account of a real provider, and by somebody who gets many mails every day.
+  Dovecot, Postfix and a server of our own were on the same machine.
 - `git daemon` in a network that strangers reach. Broken, slow and very many requests
   were tried on one computer.
 - The login, `admin` and the locked screen by an attacker from outside. Two

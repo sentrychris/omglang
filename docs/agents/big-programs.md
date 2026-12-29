@@ -549,6 +549,26 @@ The desktop speaks 19 languages ([its README](../../tools/lang/README.md),
 - Docs: its [`README.md`](../../tools/cron/README.md), and that of
   [the window](../../tools/apps/planned/README.md).
 
+## Mail: `tools/mail/`
+
+The [README](../../tools/mail/README.md) lists the parts, and [ADR 55](../adr/0055-mails-are-read-from-the-disk.md) says why they are cut like that.
+Passwords are in [`tools/keys/`](../../tools/keys/README.md) ([ADR 54](../adr/0054-passwords-that-programs-keep.md)).
+
+- **Never near an account of a person.** `tests/mail/server.py` is a server for tests, Dovecot and Postfix can run on a
+  machine without being installed. What is said about Google, Apple and others in `guess.omg` comes from their help pages:
+  read these again before you change it.
+- Only `post.omg` talks to servers. The window writes into the store (`box.ask`), tells the postman `{do: "act"}`, and shows what is on the disk.
+  Something that a window should wait for is a mistake.
+- A folder, its name and a subject are what a stranger wrote. In a window `as_is` keeps them from being translated; the command
+  sends them through `clean()`, so that they do nothing to a terminal.
+- A mail in HTML gets nothing from outside. A new question of the page process has to be refused in `sight.omg`, and its default is no.
+- Errors that a user sees are texts of `say.fill`, raised with one of the kinds `MailLine` (try again later), `MailServer` (it says
+  something that makes no sense), `MailRefused` (it does not want this), `MailLogin`, `MailCertificate`. The postman decides by the
+  kind what he does next.
+- Other programs send through `lib/hand.omg`. Keep what it takes as it is: the calendar uses it.
+- New oddities of real servers belong into `server.py` first, as something that `--without` leaves out or as a mood.
+- Suite: `tests/run.sh mail keys`. `tests/mail/window.omg FOLDER OMG-KEYS PICTURES` saves what the window looks like.
+
 ## The editor vi: `tools/vi/`
 
 - One record in `state.omg` is what all parts share. The text changes only through
