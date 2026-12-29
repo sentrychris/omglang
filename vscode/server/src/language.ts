@@ -45,6 +45,15 @@ export const KEYWORD_DOCS: readonly KeywordDoc[] = [
         example: 'proc sign(n) {\n    if n < 0 {\n        return -1\n    }\n    return 1\n}\nemit sign(-5)                 # → -1'
     },
     {
+        word: 'yield',
+        syntax: 'yield value',
+        summary: 'Hands out a value from a proc that a `for` goes through, and waits there until the next one is wanted.',
+        details:
+            'A call of a proc with a `yield` in it runs nothing yet: it gives a `Generator`. `for x in g` runs it from one `yield` to the next, and ends it when the loop ends, also by `break`, `return` or an error: its `finally` and `defer` are carried out. A generator can be gone through once; calling the proc again gives a new one.\n\n' +
+            '`g.next()` gives the next value, or `none` (or its argument) when there is none left; `g.close()` ends it. `return` in such a proc has no value. `yield` is a word only at the beginning of a statement with a value behind it.',
+        example: 'proc countdown(n) {\n    loop n > 0 {\n        yield n\n        n -= 1\n    }\n}\nfor x in countdown(3) { emit x }      # → 3, 2, 1\nemit [x * x for x in countdown(3)]    # → [9, 4, 1]'
+    },
+    {
         word: 'if',
         syntax: 'if condition { ... } elif condition { ... } else { ... }',
         summary: 'Runs a block when a condition is truthy.',

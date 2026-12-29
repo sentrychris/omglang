@@ -2830,6 +2830,12 @@ export const RESERVED_GLOBALS: readonly GlobalDoc[] = [
         type: 'string',
         summary: 'The directory the program was started from.',
         details: 'Relative paths given to `read_file`, `file_open` and the other file builtins are looked up from here.'
+    },
+    {
+        name: 'Generator',
+        type: 'class',
+        summary: 'The class of what a proc with a `yield` gives.',
+        details: 'For types and tests: `proc lines(path: String): Generator`, `x is Generator`. It has the methods `next()`, `next(otherwise)` and `close()`. A program can have a class of its own with this name.'
     }
 ];
 
