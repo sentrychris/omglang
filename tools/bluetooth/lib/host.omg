@@ -54,6 +54,8 @@ alloc KEPT := 100                       # devices in the list of those that are 
 alloc FORGET := 30000                   # ms after which one is not near any more
 alloc CONNECTS := 12000                 # ms until a connection has to be there
 alloc SETTLES := 20000                  # and until it is encrypted
+alloc THEY_FIRST := 1000                # whoever calls shows by themselves who they are, and has this long to begin with it
+alloc CLASH := 300                      # both wanted the same at once: the pause until the next try
 alloc PAIRS := 90000                    # and until a person has done everything
 alloc AGAIN := 5000                     # ms until we try to reach a classic device again
 alloc SHORTEST := 7                     # bytes in a key of classic Bluetooth, as the specification has it
@@ -414,8 +416,9 @@ class Host {
             alloc why := l.why != none ? l.why : (reason == hci.WRONG_KEY or reason == hci.KEY_MISSING ? LOST_KEY : "")
             l.lost(why == "" ? "the connection has ended" : why)
             if l.pairs { return self._paired(l.id, why == "" ? "it has ended the connection" : why, "refused") }
-            # Trying again would not help. Only a person can.
-            if why == LOST_KEY and has_key(self.states, l.id) { self.states[l.id].rests := true }
+            # Trying again would not help. Only a person can. But when it was the other side that called,
+            # it may have been anybody with this address, and the real one still has its key.
+            if why == LOST_KEY and not l.incoming and has_key(self.states, l.id) { self.states[l.id].rests := true }
             self._state(l.id, "away", why)
             self._turn_radio()
             # It was too far away, or its battery is empty. One with LE is heard when it is there again.
@@ -655,10 +658,12 @@ class Link {
         self.over := false
         self.why := none                # why we have ended it. "": nothing was wrong
         self.watch := none
+        self.later := none              # classic: when we want to see who that is
         self.channels := none
         self.table := none              # LE
         self.smp := none
         self.input := none
+        self.proves := false
         self.encrypted := false
         self.settled := false
         self.can := -1                  # classic: what it can do for getting to know each other
@@ -678,9 +683,28 @@ class Link {
         if not self.pairs { self.watch := host.jobs.at(SETTLES, proc() { return self.settled ? none : self.close("it does not answer") }) }
         if le { return self._begin_le() }
         self.channels.serve(l2cap.SDP, sdp.server([]))
-        # Whoever calls has to show at once who they are.
         for psm in [input.PSM_CONTROL, input.PSM_MESSAGES] { self.channels.serve(psm, proc(ch) { return none }) }
-        return host.hci.ask(hci.AUTHENTICATE, bytes.u16_le(handle), proc(s, b) { return s == 0 ? none : self.is_authenticated(s) })
+        # Whoever calls has to show who they are, and mostly begins with that at once. Two that want
+        # the same at the same time are in each other's way.
+        self.channels.waits := proc() { return self._prove() }
+        return self.incoming and not self.pairs ? self._prove_in(THEY_FIRST) : self._prove()
+    }
+    proc _prove_in(ms) {
+        if self.later != none { self.host.jobs.off(self.later) }
+        self.proves := false
+        self.later := self.host.jobs.at(ms, proc() {
+            self.later := none
+            return self._prove()
+        })
+        return none
+    }
+    proc _prove() {
+        if self.over or self.encrypted { return none }
+        if self.later != none { self.host.jobs.off(self.later) }
+        self.later := none
+        if self.proves { return none }
+        self.proves := true
+        return self.host.hci.ask(hci.AUTHENTICATE, bytes.u16_le(self.handle), proc(s, b) { return s == 0 ? none : self.is_authenticated(s) })
     }
     # Whatever one device says must not matter to the others.
     proc _heard(number, b) {
@@ -700,7 +724,7 @@ class Link {
     proc lost(why) {
         if self.over { return none }
         self.over := true
-        if self.watch != none { self.host.jobs.off(self.watch) }
+        for job in [self.watch, self.later] { if job != none { self.host.jobs.off(job) } }
         if self.input != none { self.input.end() }
         if self.smp != none { self.smp.over(why) }
         if self.table != none { self.table.end() }
@@ -718,12 +742,15 @@ class Link {
 
     proc is_authenticated(status) {
         if self.over or self.encrypted { return none }
+        if self._clashes(status) { return self._prove_in(CLASH) }
         if status != 0 {
             if self.pairs { return self._failed(self.why ?? _why(status), status == hci.WRONG_KEY ? "number" : "refused") }
             return self._failed(status == hci.WRONG_KEY or status == hci.KEY_MISSING ? LOST_KEY : _why(status), "refused")
         }
-        return self.host.hci.ask(hci.ENCRYPT, bytes.u16_le(self.handle) + to_bytes([1]))
+        return self.host.hci.ask(hci.ENCRYPT, bytes.u16_le(self.handle) + to_bytes([1]), proc(s, b) { return s == 0 ? none : self.is_encrypted(s, false) })
     }
+    # The other one is at it as well: the adapter says so, or does not take the command for that reason.
+    proc _clashes(status) { return self.kind == "classic" and not self.pairs and status in hci.CLASHES }
     proc compare(number) {
         # One that can neither show nor be asked cannot be compared with anything: 3 is that.
         if self.can == 3 or self.can == 2 { return self.host.hci.ask(hci.CONFIRM, self.address) }
@@ -812,6 +839,7 @@ class Link {
 
     proc is_encrypted(status, on) {
         if self.over { return none }
+        if not self.encrypted and self._clashes(status) { return self._prove_in(CLASH) }
         if status != 0 or not on {
             # A connection that was encrypted and is not any more is somebody else's work.
             return self._failed(status == hci.WRONG_KEY or status == hci.KEY_MISSING ? LOST_KEY : (self.encrypted ? "it speaks without encryption" : _why(status)), "refused")
