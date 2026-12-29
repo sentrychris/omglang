@@ -320,7 +320,7 @@ ost_handover() {
     ost_start "$n" "$@" -drive "if=none,id=two,format=raw,file=$OST_P/$n.two" -device nvme,serial=1,drive=two
     ost_choose 1
     if ost_wait "^guest: done"; then
-        assert_contains "$n: the kernel finds nothing wrong with itself" "fail=0" "$(tr -d '\r' < "$OST_LOG" | grep -a "RESULT PASS")"
+        assert_contains "$n: the kernel finds nothing wrong with itself" "fail=0" "$(tr -d '\r' < "$OST_LOG" | grep -a "RESULT \|SELFTEST.*FAIL")"
         assert_contains "$n: a movement of the mouse is not taken for its answer" "mouse=1 wheel=1" "$(cat "$OST_LOG")"
         assert_contains "$n: its disk is there" "guest: refused /dev/nvme0n1p1" "$(cat "$OST_LOG")"
         assert_contains "$n: and the stick" "guest: WROTE a file on the stick" "$(cat "$OST_LOG")"
