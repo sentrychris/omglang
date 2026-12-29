@@ -17,6 +17,9 @@ The editor that uses them is `tools/apps/code` ([README](../../tools/apps/code/R
   with `--dap`, for editors ([ADR 65](../adr/0065-a-debugger-of-our-own.md)).
 - `omg-code` (G66): the text editor with a project, both of the above, `git`, terminals and `omg-pkg`
   around it. Whole since 2026-12-29; nobody has worked with it for days yet.
+- `vscode/`: the extension for VS Code. It carries `omg-lsp`, compiled to JavaScript, and starts
+  `omg-debug` ([ADR 91](../adr/0091-one-language-server.md)). Nothing about the language is in it but
+  the colours.
 - Suites: `lsp`, `debugger`, `code`, and `os-develop` for both on OMG OS in QEMU.
 
 ## Rules that others rely on
@@ -35,6 +38,11 @@ The editor that uses them is `tools/apps/code` ([README](../../tools/apps/code/R
 - The protocol's places count UTF-16 units. In `tools/lsp` all places are bytes until `rpc.omg`
   and `render.omg` turn them round.
 
+- What is said about a builtin or a keyword is in `tools/lsp/words.omg`, by hand, and nowhere else.
+- All waiting and writing of `omg-lsp` goes through `tools/lsp/pipes.omg`. A `tcp_poll` or `tcp_read`
+  anywhere else works as a program and hangs in the extension. `npm test` in `vscode/` runs the suite
+  against the one in the extension.
+
 ## Traps
 
 - `omg-lsp` and `omg-debug` look for `std/` beside `omg`, which they find beside themselves or in
@@ -51,8 +59,11 @@ The editor that uses them is `tools/apps/code` ([README](../../tools/apps/code/R
 
 ## What nobody has tried
 
-- Either of them in a real editor other than our own tests: no Neovim, Emacs or VS Code has been
-  connected. The settings in the READMEs were written from the documentation of those editors.
+- The extension on Windows and macOS, and by somebody who writes programs with it for days. It was
+  tried in VS Code 1.151 on Linux, by a script (`npm run try` in `vscode/`).
+- `omg-lsp` in Vim and Helix: their settings in its README come from their manuals. Neovim 0.9.5
+  (`tests/lsp/neovim.sh`) and Emacs 29.3 were tried.
+- `omg-debug` in another editor than VS Code and OMG Code.
 - `omg-debug` with one program out of a file that holds several (`omg --build --many`).
 - The debugger on real hardware; its tests ran on Linux 6.x in a virtual machine and on OMG OS in
   QEMU.

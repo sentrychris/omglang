@@ -75,11 +75,10 @@ that comes out in QEMU.
   three times; after that, start it by hand. To see most of what it would find,
   build with `scripts/build.sh --target c` and clang on Linux, on three
   processors (`taskset`), and run `tests/run.sh macos`.
-- **The extension's check sees more than the compiler.** The CI job "VS
-  Code extension" reads every `.omg` file of the repository and finds
-  writes to an imported module (`module.x := ...`) and procs of one name
-  that `omg --check` lets pass. Before you push: `npm ci && npm test` in
-  `vscode/`, 40 seconds.
+- **The language server sees more than the compiler.** The suite `lsp`
+  reads every `.omg` file of the repository and finds writes to an imported
+  module (`module.x := ...`) and procs of one name that `omg --check` lets
+  pass. Before you push: `tests/run.sh lsp`, 16 seconds.
 
 ## Test, merge, release
 

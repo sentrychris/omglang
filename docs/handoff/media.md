@@ -160,7 +160,7 @@ as lists save much of it.
 
 **A module's variable that holds a number** is read once by those who import the module, when they do so: `mover.number` is
 always what it was then. Give it away with a proc. And nobody may write `module.x := ...`: that raises, `omg --check` does not
-find it, and the check of the language server (`npm test` in `vscode/`) does.
+find it, and the check of the language server (`tests/run.sh lsp`) does.
 
 **Names of procs** in `tools/video` should not repeat those in the list of `tests/video.sh` (`build`, `fetch`, `numbers`): the test
 of their loops finds procs by name alone.

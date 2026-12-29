@@ -31,7 +31,7 @@ General rules for all of them:
 | `tools/json.omg`, `base64.omg`, `tmpl.omg`, `md2html.omg` | format tools |
 | `tools/nano.omg` | a terminal editor (raw-mode keyboard, a sidebar) |
 | `tools/dev/omg-fmt.omg`, `omg-bundle.omg`, `omg-deps.omg` | formatter, import inliner, import tree |
-| `tools/lsp/` | `omg-lsp`, the language server: what an editor wants to know about programs in OMG. Its lexer and tree (`lexer.omg`, `tree.omg`) keep exact places and survive broken code; new syntax goes there too, and a new builtin needs `node tools/lsp/make_words.mjs`. Formatting for everybody is in `format.omg`. See its [README](../../tools/lsp/README.md). Suite: `tests/run.sh lsp` |
+| `tools/lsp/` | `omg-lsp`, the language server: what an editor wants to know about programs in OMG. Its lexer and tree (`lexer.omg`, `tree.omg`) keep exact places and survive broken code; new syntax goes there too, and what is said about a new builtin into `words.omg`. The VS Code extension carries it, compiled to JavaScript (`embedded.omg`). Formatting for everybody is in `format.omg`. See its [README](../../tools/lsp/README.md). Suite: `tests/run.sh lsp` |
 | `tools/debugger/` | `omg-debug`, the debugger, as a command and for editors (DAP), with `omg-trace` in raw mode, which holds the program. It knows the layout of values and some names of the runtime: a change there needs one here. See its [README](../../tools/debugger/README.md). Suite: `tests/run.sh debugger` |
 | `tools/dev/http-bench.omg` | HTTP load generator |
 | `tools/lib/lib.omg` | shared helpers: `split_lines`, `trim`, `starts_with`, `contains`, `sort_strings`, `parse_int`, `path_split`, ... |
