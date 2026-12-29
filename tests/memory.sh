@@ -56,7 +56,7 @@ assert_eq "nothing, when it does not" 2 "$("$MEM_W/right/small" 2>&1 | tr -d '\r
 mem_wrong "a block that is freed twice" \
     "rt_free(items, cap * 16)" "rt_free(items, cap * 16) rt_free(items, cap * 16)" "a block is freed twice"
 mem_wrong "one that is freed with another size" \
-    "rt_free(entries, cap * 32)" "rt_free(entries, cap * 16)" "a block is freed with another size than it has"
+    "rt_entries_free(entries, cap)" "rt_entries_free(entries, cap + 1)" "a block is freed with another size than it has"
 mem_wrong "one that is written to after it was freed" \
     "rt_free(v, L_SIZE)" "rt_free(v, L_SIZE) __poke64(v + 8, 0)" "a block was written to after it was freed"
 mem_wrong "something that is written behind the end of one" \
