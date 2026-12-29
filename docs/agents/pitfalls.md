@@ -27,6 +27,8 @@ them are in [language.md](language.md).
 
 - `proc f(a, b := 10)`, with `:=`. After the first parameter with a value
   all need one, and a call leaves arguments out from the right.
+- `f(1, c: 3)` leaves out one in the middle. It is `:`, not `=` or `:=`. Renaming a parameter
+  breaks the callers that name it, also in other files; begin it with `_` when nobody should.
 - `none` is an argument: `f(1, none)` gives `b` none, not 10. Where a caller
   may have none to pass on, write `b := b ?? 10` in the body.
 - The value is worked out for each call, not once as in Python, and before

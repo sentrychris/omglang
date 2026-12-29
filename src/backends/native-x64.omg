@@ -1594,9 +1594,9 @@ proc pp_depths(code: [List], lo: Int, hi: Int, funcs: {List}): [Int] {
                     d := d - argc + 1
                 }
             } elif op == "CALL_VALUE" {
-                d := d - instr[1]
+                d := d - be.arg_count(instr[1])
             } elif op == "CALL_METHOD" {
-                d := d - instr[1][1]
+                d := d - be.arg_count(instr[1][1])
             } elif op == "BUILTIN" {
                 d := d - instr[1][1] + 1
             } elif op == "BUILD_LIST" {
@@ -2308,7 +2308,7 @@ proc rw_type_pass(lo: Int, hi: Int, depths: [Int], from: {Int}, own: {Bool}, typ
                 top := false
             }
         } elif op == "CALL_VALUE" {
-            takes := arg + 1
+            takes := be.arg_count(arg) + 1
             gives := 1
             alloc called := stack[2 * (d - takes)]
             if called == false or called[0] != "name" or arg != 1 {
@@ -4699,6 +4699,7 @@ alloc mg_own := []             # variables of the top level that no proc works w
 alloc mg_first_call := 0
 alloc mg_fn_labels := {}
 alloc mg_rows := {}            # name of a proc that can be called with fewer arguments -> its row in the table of those
+alloc mg_row_list := []        # that table: [text, proc or "", how many arguments, how many versions]
 alloc mg_linetab := []         # flat: code offset, file index, line
 alloc mg_asides := {}          # offsets in it of code that is not at its place: no statement begins there
 alloc mg_aside := false        # and is such code being made?
@@ -11065,22 +11066,28 @@ proc mg_tcall(name: String): Bool {
 }
 
 # Call the value under the top n entries with those as arguments.
-proc mg_call_value(n: Int): Bool {
+proc mg_call_value(said: Int): Bool {
+    alloc n := be.arg_count(said)
     mg_flush_args(n)
     alloc slow := x_new_label()
     alloc back := x_new_label()
-    # A closure that takes n arguments is called directly.
-    x_alu_mi(ALU_CMP, RSP, 16 * n + 8, TAG_CLOSURE)
-    x_jcc(CC_NE, slow)
-    x_load(R10, RSP, 16 * n)
-    x_alu_mi(ALU_CMP, R10, 24, n)
-    x_jcc(CC_NE, slow)
-    x_call_m(R10, 8)
-    mg_note_held(mg_owned(mg_vn - n))
+    if said > n {
+        # The version for these names has to be looked for.
+        x_jmp(slow)
+    } else {
+        # A closure that takes n arguments is called directly.
+        x_alu_mi(ALU_CMP, RSP, 16 * n + 8, TAG_CLOSURE)
+        x_jcc(CC_NE, slow)
+        x_load(R10, RSP, 16 * n)
+        x_alu_mi(ALU_CMP, R10, 24, n)
+        x_jcc(CC_NE, slow)
+        x_call_m(R10, 8)
+        mg_note_held(mg_owned(mg_vn - n))
+    }
     mg_lose_regs()
     x_bind(back)
     alloc callee := mg_vs[mg_vn - 1 - n]
-    mg_defer(mg_vn - n - 1, ["callv", slow, mg_at, n, back, mg_needs_drop(callee), mg_owned(mg_vn)])
+    mg_defer(mg_vn - n - 1, ["callv", slow, mg_at, n, back, mg_needs_drop(callee), mg_owned(mg_vn), said])
     # The arguments are gone; the callee value is on top.
     mg_forget(n)
     if mg_needs_drop(callee) {
@@ -11095,7 +11102,8 @@ proc mg_call_value(n: Int): Bool {
 # value.name(...), where the value is under its n arguments. A method
 # takes the value as its first argument and clears it away with the rest.
 # An object with the shape that was here before has the same method.
-proc mg_call_method(name: String, n: Int): Bool {
+proc mg_call_method(name: String, said: Int): Bool {
+    alloc n := be.arg_count(said)
     mg_flush_args(n + 1)
     alloc site := mg_site(32)
     alloc slow := x_new_label()
@@ -11116,7 +11124,7 @@ proc mg_call_method(name: String, n: Int): Bool {
     mg_note_held(mg_owned(mg_vn - n - 1))
     mg_lose_regs()
     x_bind(back)
-    mg_defer(mg_vn - n - 1, ["callm", slow, mg_at, name, n, site, back, mg_owned(mg_vn - n), mg_owned(mg_vn), found])
+    mg_defer(mg_vn - n - 1, ["callm", slow, mg_at, name, n, site, back, mg_owned(mg_vn - n), mg_owned(mg_vn), found, said])
     mg_forget(n + 1)
     mg_push_acc(TY_ANY)
     return false
@@ -11515,7 +11523,7 @@ proc mg_make_func(fname: String, i: Int): Bool {
     # C_NCAPS and C_HIDDEN: whether there is a hidden parameter, and for a
     # proc that can be called with fewer arguments its row in the name table.
     alloc more := be.hidden_params(fname)
-    if length(be.shorter_versions(fname, mg_funcs)) > 0 { more := more + 2 * (mg_rows[fname] + 1) }
+    if has_key(mg_rows, fname) { more := more + 2 * (mg_rows[fname] + 1) }
     if more > 0 {
         x_mov_ri(RCX, nc | (more << 32))
         x_store(RAX, 32, RCX)
@@ -11712,7 +11720,7 @@ proc mg_emit_deferred(): Bool {
             alloc n := d[3]
             x_lea(RAX, RSP, 16 * n)
             x_push(RAX)
-            x_push_i(n)
+            x_push_i(d[7])
             if d[5] { x_push_i(1) } else { x_push_i(0) }
             x_call(rw_need("rt_call_prep"))
             mg_note_held(d[6])
@@ -11733,8 +11741,15 @@ proc mg_emit_deferred(): Bool {
             x_jmp(d[4])
         } elif kind == "callm" {
             x_lea(R8, RSP, 16 * d[4])
-            x_lea(RDI, DATA, gen_str(d[3]) + d[4])
-            x_mov_ri(RSI, d[4])
+            if d[10] < 32 {
+                x_lea(RDI, DATA, gen_str(d[3]) + d[10])
+                x_mov_ri(RSI, d[10])
+            } else {
+                # rt_method_ways has nothing for these (rt_method_way), and must not find something else either.
+                x_lea(RDI, DATA, gen_str(d[3]))
+                x_mov_ri(RSI, d[10] | 1 << 62)
+                x_alu_rr(ALU_ADD, RDI, RSI)
+            }
             x_lea(RDX, BSS, d[5])
             x_call(rw_need(".method"))
             mg_note_held(d[8])
@@ -14332,9 +14347,8 @@ proc x_data_more(n: Int) {
 # the program's arguments if they are known by now, and is empty if the
 # system has them.
 proc gen_tables(main_end_label: Int, argv: [String]): [Int] {
-    alloc names := dict_keys(mg_rows)
-    for nm in names {
-        gen_str(nm)
+    for row in mg_row_list {
+        gen_str(row[0])
     }
     alloc i := 1
     loop i < length(mg_fntab) {
@@ -14346,11 +14360,11 @@ proc gen_tables(main_end_label: Int, argv: [String]): [Int] {
     }
     x_data_align(8)
     alloc names_off := length(x_data)
-    for nm in names {
-        x_data_u32(gen_str(nm))
-        x_data_label(mg_fn_labels[nm])
-        x_data_u32(length(mg_funcs[nm][0]))
-        x_data_u32(length(be.shorter_versions(nm, mg_funcs)))
+    for row in mg_row_list {
+        x_data_u32(gen_str(row[0]))
+        if row[1] == "" { x_data_u32(0) } else { x_data_label(mg_fn_labels[row[1]]) }
+        x_data_u32(row[2])
+        x_data_u32(row[3])
     }
     alloc ranges_off := length(x_data)
     i := 0
@@ -14402,7 +14416,7 @@ proc gen_tables(main_end_label: Int, argv: [String]): [Int] {
     x_data_u64((mg_globals["args"] - base) // 16)
     x_data_u64((mg_globals["module_file"] - base) // 16)
     x_data_u64((mg_globals["current_dir"] - base) // 16)
-    x_data_u64(length(names))
+    x_data_u64(length(mg_row_list))
     x_data_u64(names_off)
     x_data_u64(length(mg_fntab) // 5)
     x_data_u64(ranges_off)
@@ -14452,14 +14466,24 @@ proc mg_setup(parsed: List): Int {
         mg_fn_labels[nm] := x_new_label()
     }
     # The procs that can be called with fewer arguments, and behind each its
-    # versions that take those.
+    # versions that take those. In a program that calls with names all procs: behind those come
+    # the versions for the names, how many stands above the 16 lowest bits, and the names of the parameters.
+    # The end is what names there are in calls. rt_row_version and rt_names_error in core.omg read it.
     mg_rows := {}
+    mg_row_list := []
+    alloc call_names := be.shape_names(mg_funcs)
+    alloc named := be.named_versions(mg_funcs)
     for nm in dict_keys(mg_funcs) {
         alloc versions := be.shorter_versions(nm, mg_funcs)
-        if length(versions) == 0 { continue }
-        mg_rows[nm] := length(mg_rows)
-        for version in versions { mg_rows[version[1]] := length(mg_rows) }
+        if length(versions) == 0 and (length(call_names) == 0 or be.is_named_version(nm) or str_find(nm, be.SHAPE_NAMES) == 0) { continue }
+        alloc by_name := named[nm] ?? []
+        mg_rows[nm] := length(mg_row_list)
+        append(mg_row_list, [nm, nm, length(mg_funcs[nm][0]), length(versions) | length(by_name) << 16])
+        for version in versions { append(mg_row_list, [version[1], version[1], length(mg_funcs[version[1]][0]), 0]) }
+        for version in by_name { append(mg_row_list, [version[1], version[1], version[0], 0]) }
+        if length(call_names) > 0 { append(mg_row_list, [list_join(mg_funcs[nm][0], ","), "", 0, 0]) }
     }
+    for number, what in call_names { append(mg_row_list, [list_join(what, ","), "", int(number), 0]) }
     alloc n := length(mg_code)
     alloc main_end := n
     alloc i := 0

@@ -2821,9 +2821,23 @@ proc rt_arity_error(name, least, most, got) {
 # The code of the version of a proc that takes n arguments, or 0. The rows
 # of its versions with fewer arguments stand behind its own in the program's
 # name table, the one that takes most of them first.
+#
+# For a call with names n has more than the number of arguments (docs/adr/0086). Behind the rows
+# of the shorter versions come those for such calls, each with its n, as many as the upper half of the fourth field says.
 proc rt_row_version(row, n) {
+    alloc more := __peek32(row + 12)
+    if n > 65535 {
+        alloc left := more >> 16
+        row := row + (more & 65535) * 16
+        loop left > 0 {
+            row := row + 16
+            if __peek32(row + 8) == n { return rt_code_at + __peek32(row + 4) }
+            left := left - 1
+        }
+        return 0
+    }
     alloc missing := __peek32(row + 8) - n
-    if missing < 0 or missing > __peek32(row + 12) {
+    if missing < 0 or missing > (more & 65535) {
         return 0
     }
     return rt_code_at + __peek32(row + missing * 16 + 4)
@@ -2845,8 +2859,87 @@ proc rt_closure_arity_error(c, n) {
     alloc hidden := __peek32(c + C_HIDDEN) & 1
     alloc most := __peek64(c + C_NPARAMS)
     alloc row := rt_closure_row(c)
-    alloc least := row == 0 ? most : most - __peek32(row + 12)
+    alloc least := row == 0 ? most : most - (__peek32(row + 12) & 65535)
+    if n > 65535 { return rt_names_error(c, row, least, n) }
     return rt_arity_error(__peek64(c + C_NAME), least - hidden, most - hidden, n - hidden)
+}
+
+# Of the names "width,height" the one with number i, where it begins, or 0 behind the last one.
+proc rt_nth_name(names, i) {
+    alloc end := names + S_DATA + __peek64(names + S_BYTES)
+    alloc p := names + S_DATA
+    loop i > 0 {
+        loop p < end and __peek8(p) != 44 { p := p + 1 }
+        p := p + 1
+        i := i - 1
+    }
+    return p < end ? p : 0
+}
+
+# How long it is.
+proc rt_name_size(names, p) {
+    alloc end := names + S_DATA + __peek64(names + S_BYTES)
+    alloc q := p
+    loop q < end and __peek8(q) != 44 { q := q + 1 }
+    return q - p
+}
+
+# Which of the names is the one with these n bytes? Or -1.
+proc rt_name_place(names, p, n) {
+    alloc i := 0
+    loop true {
+        alloc q := rt_nth_name(names, i)
+        if q == 0 { return -1 }
+        if rt_name_size(names, q) == n and __memcmp(p, q, n) == 0 { return i }
+        i := i + 1
+    }
+    return 0
+}
+
+# A call with names that no version of the proc takes. The compiler says the same about a proc
+# that it knows.
+proc rt_names_error(c, row, least, n) {
+    alloc hidden := __peek32(c + C_HIDDEN) & 1
+    alloc more := __peek32(row + 12)
+    alloc params := rt_data_at + __peek32(row + ((more & 65535) + (more >> 16) + 1) * 16)
+    alloc said := rt_prog_table(5) + (rt_prog(4) - 1) * 16
+    loop __peek32(said + 8) != n >> 16 { said := said - 16 }
+    alloc names := rt_data_at + __peek32(said)
+    alloc given := 0
+    loop rt_nth_name(names, given) != 0 { given := given + 1 }
+    alloc by_place := (n & 65535) - given
+    alloc b := rt_buf_new()
+    rt_buf_byte(b, 39)
+    rt_buf_str(b, __peek64(c + C_NAME))
+    rt_buf_byte(b, 39)
+    alloc i := 0
+    loop i < given {
+        alloc p := rt_nth_name(names, i)
+        alloc size := rt_name_size(names, p)
+        alloc at := rt_name_place(params, p, size)
+        if at < hidden or at < by_place {
+            rt_buf_str(b, at < hidden ? " has no parameter '" : " gets two values for '")
+            rt_buf_add(b, p, size)
+            rt_buf_str(b, at < hidden ? "'" : "', the first one by its place")
+            return rt_throw("TypeError", rt_buf_finish(b))
+        }
+        i := i + 1
+    }
+    i := by_place
+    loop i < least {
+        alloc p := rt_nth_name(params, i)
+        if p == 0 { break }
+        if rt_name_place(names, p, rt_name_size(params, p)) < 0 {
+            rt_buf_str(b, " gets no value for '")
+            rt_buf_add(b, p, rt_name_size(params, p))
+            rt_buf_byte(b, 39)
+            return rt_throw("TypeError", rt_buf_finish(b))
+        }
+        i := i + 1
+    }
+    alloc many := by_place > __peek64(c + C_NPARAMS)
+    rt_buf_str(b, many ? " gets more arguments than it has parameters" : " takes its arguments by their place")
+    return rt_throw("TypeError", rt_buf_finish(b))
 }
 
 # Where to go with n arguments, or an error.
@@ -3011,7 +3104,8 @@ alloc METHOD_WAYS := 512
 # The row for objects with these marks: .method looks there first (gen_find_method in
 # native-x64.omg). Shapes that are made one after the other, as those of classes that
 # belong together, get rows of their own. A name is 32 bytes before its first letter,
-# so that one with a number below 32 added is no other name. For more arguments: 0.
+# so that one with a number below 32 added is no other name. For more arguments, and
+# those with names, 0.
 proc rt_method_way(marks, name, n) {
     if n > 31 { return 0 }
     if rt_method_ways == 0 {
@@ -3028,6 +3122,7 @@ proc rt_method_keep(way, marks, name, n, m, code, d) {
         d := __peek64(rt_dict_find(__peek64(__peek64(d + D_ENTRIES) + 16), "__methods__", rt_hash_methods) + 16)
         __poke32(d + D_FROZEN, __peek32(d + D_FROZEN) | WATCHED)
     }
+    if way == 0 { return 0 }
     __poke64(way, marks)
     __poke64(way + 8, name + n)
     __poke64(way + 16, m)
@@ -3446,6 +3541,7 @@ proc rt_call_prep(slot, n, owned) {
 # The same for `value.name(...)`, with the value in the slot, which has a
 # count on it. A field comes before a method.
 proc rt_method_prep(slot, name, n, site) {
+    n := n & 0x7fffffff         # there are more bits for .method
     alloc d := __peek64(slot)
     if __peek64(slot + 8) != T_DICT {
         return rt_attr_error(__peek64(slot + 8), name)
@@ -3455,7 +3551,8 @@ proc rt_method_prep(slot, name, n, site) {
     alloc way := 0
     # Large dicts and modules, and those with other keys than the program's own texts, have
     # PLAIN + SHAPE_NONE, all of them: that says nothing about where a field is.
-    if shape > SHAPE_NONE and shape < HAS_SHAPES and shape != PLAIN + SHAPE_NONE {
+    alloc known_shape := shape > SHAPE_NONE and shape < HAS_SHAPES and shape != PLAIN + SHAPE_NONE
+    if known_shape {
         way := rt_method_way(marks, name, n)
         if way != 0 and __peek64(way) == marks and __peek64(way + 8) == name + n {
             alloc known := __peek64(way + 24)
@@ -3480,7 +3577,7 @@ proc rt_method_prep(slot, name, n, site) {
         rt_call_closure := m
         rt_call_self := 1
         alloc code := __peek64(m + C_NPARAMS) == n + 1 ? __peek64(m + C_CODE) : rt_closure_code(m, n + 1)
-        if way != 0 {
+        if known_shape {
             rt_method_keep(way, marks, name, n, m, code, d)
             rt_method_note(site, marks, m, code)
         }

@@ -327,6 +327,37 @@ It works for every kind of proc: methods, `init`, procs without a name
 and procs in a variable. With a type, the value comes behind it:
 `proc wait(seconds: Float := 1.0)`.
 
+### Arguments with names
+
+A call can say which parameter a value is for. Then nobody has to look up what
+the `true` in `resize(photo, 800, none, true)` does, and one can leave out what
+comes before it:
+
+```omg
+proc resize(photo, width := 800, height := width / 2, sharp := true) {
+    return f"{photo}: {width} x {height}, {sharp ? "sharp" : "soft"}"
+}
+emit resize("cat", sharp: false)            # cat: 800 x 400.0, soft
+emit resize("cat", height: 10, width: 20)   # cat: 20 x 10, sharp
+```
+
+- The arguments with names come last, in any order. Their values are worked out in
+  the order in which they stand.
+- Whoever writes the proc does nothing for it. It works for procs, methods,
+  classes (`Point(x: 1, y: 2)`, with the names in `init`), `super.init(name: n)`,
+  `x |> f(b: 1)` and a proc in a variable.
+- A name that the proc does not have, one that gets two values and one that is
+  missing are errors, before the program begins where the compiler knows what is
+  called: `'resize' has no parameter 'widht' (did you mean 'width'?)`.
+- **So the names of parameters belong to what a module offers.** One that begins
+  with `_` has no name for callers: `proc sum(xs, _from := 0)` keeps it for itself.
+- Built-in functions such as `length` have no names for their arguments.
+
+It costs nothing where the compiler knows the proc; the call is the same as without
+names. Otherwise finding the right place costs about as much as calling with fewer
+arguments than there are parameters. The [decision record](adr/0086-arguments-with-names.md)
+says why it is this way.
+
 ### Types, where you want them
 
 You can write down what a parameter, a result or a variable is:
