@@ -1,0 +1,426 @@
+;;;omg
+
+# std/log.omg: what a program tells about its work, for whoever runs it.
+#
+#     import "std/log" as log
+#
+#     # (not run)
+#     log.info("listening", {port: 8080})
+#     log.warn("slow answer", {path: "/orders", ms: 812})
+#
+# writes to the standard error stream
+#
+# ```text
+# 2026-12-29 22:10:05.123 INFO  listening port=8080
+# 2026-12-29 22:10:07.590 WARN  slow answer path=/orders ms=812
+# ```
+#
+# What happened stands in the message, which is the same each time, and what it happened to in
+# the fields. So all slow answers can be found and counted later.
+#
+# There are four levels: `debug`, which nobody sees unless it is switched on, `info`, `warn` for what
+# somebody should look at some day, and `error` for what did not work.
+#
+# `log.setup` says once, at the start of a program, what is written, how and where:
+#
+#     import "std/io" as io
+#     alloc out := io.Writer()
+#     log.setup({format: "json", level: "debug", to: out, time: false, fields: {service: "shop"}})
+#     log.debug("asked", {id: 7})
+#     out.text()     # "{\"level\":\"debug\",\"message\":\"asked\",\"service\":\"shop\",\"id\":7}\n"
+#
+# With `"json"` each line is one object, which the programs that collect the lines of many
+# servers can read. All modules of a program write to the same place, also what they made with
+# `log.with` before `setup` was called.
+#
+# **An error that was caught** goes into a field. A field with several lines stands below its line:
+#
+#     try { int("twelve") } except err { log.error("no such number", {error: err, trace: traceback()}) }
+#
+# **Nothing in a value can fake a line.** Ends of lines, colours and other control characters in
+# messages and fields are written as `\n` and `\u001b`.
+#
+# **A log never ends a program.** When a line cannot be written, because the disk is full or nobody reads any
+# more, the program goes on. The first line that can be written again says how many are missing.
+
+import "dict.omg" as dict
+import "json.omg" as json
+import "time.omg" as time
+
+alloc _LEVELS := freeze({debug: 0, info: 1, warn: 2, error: 3, off: 4})
+alloc _SHOWN := freeze({debug: "DEBUG", info: "INFO ", warn: "WARN ", error: "ERROR"})
+alloc _COLOURS := freeze({debug: "2", info: "36", warn: "33", error: "1;31"})
+
+proc _level(name: String, who: String): Int {
+    if not has_key(_LEVELS, name) {
+        raise("ValueError", f"log.{who}: there is no level '{name}', only {list_join(dict_keys(_LEVELS), ", ")}")
+    }
+    return _LEVELS[name]
+}
+
+# --- Where the lines go ------------------------------------------------------------------
+
+class _Place {
+    # So often it was set up: what loggers keep ready is made for one time.
+    alloc turn := 0
+    alloc level := 1
+
+    proc init() {
+        self._handle := none
+        self.set({level: "info", format: "text", to: none, fields: {}, most: 0, keep: 5, time: true, zone: none, colours: none}, "setup")
+    }
+
+    proc set(o: Dict, who: String) {
+        alloc level := _level(o.level, who)
+        if o.format != "text" and o.format != "json" { raise("ValueError", f"log.{who}: there is no format '{o.format}', only text and json") }
+        if o.most < 0 or o.keep < 1 { raise("ValueError", f"log.{who}: `most` is 0 or more, `keep` 1 or more") }
+        alloc zone := o.zone ?? (o.format == "json" ? "UTC" : "")
+        if not time.is_zone(zone) { raise("ValueError", f"log.{who}: there is no time zone '{zone}'") }
+        alloc to := o.to
+        if to != none and type_of(to) != 4 and type_of(to) != 2 and not (type_of(to) == 6 and has_key(to, "write")) {
+            raise("TypeError", f"log.{who}: `to` is a path, a handle or an object with write()")
+        }
+        alloc handle := type_of(to) == 4 ? file_open(to, "ab") : none
+        self.close()
+        self._to := to
+        self._handle := handle
+        self._path := type_of(to) == 4 ? to : none
+        self._most := o.most
+        self._keep := o.keep
+        self._size := 0
+        self._file := none
+        if handle != none { self._look() }
+        self._lost := 0
+        self._why := ""
+        self.level := level
+        self.json := o.format == "json"
+        self.fields := {**o.fields}
+        self.colours := not self.json and (o.colours ?? (to == none and _coloured()))
+        self._time := o.time
+        self._zone := zone
+        self._second := none
+        self._front := ""
+        self._behind := ""
+        self.turn += 1
+    }
+
+    proc close() {
+        if self._handle != none {
+            file_close(self._handle)
+            self._handle := none
+        }
+    }
+
+    # The file that is written to: how large it is, and which one it is.
+    proc _look() {
+        alloc info := file_info(self._path)
+        self._size := info == none ? 0 : info.size
+        self._file := info == none ? none : [info.dev, info.inode]
+    }
+
+    # What stands in a line for this moment. Each second begins with a look at the file.
+    proc now(): String {
+        alloc ms := time_ms()
+        alloc second := ms // 1000
+        if second != self._second {
+            self._second := second
+            alloc zone := self._zone
+            self._front := time.format(ms, self.json ? "\"time\":\"%FT%T." : "%F %T.", zone)
+            self._behind := not self.json ? " " : (zone == "UTC" ? "Z\"," : time.format(ms, "%:z\",", zone))
+            # Somebody can have moved the file away, as logrotate does it.
+            if self._path != none and self._handle != none {
+                alloc info := file_info(self._path)
+                if info == none or [info.dev, info.inode] != self._file { self.close() }
+            }
+        }
+        return self._time ? f"{self._front}{ms % 1000:03}{self._behind}" : ""
+    }
+
+    proc write(line: String) {
+        try {
+            if self._lost > 0 {
+                alloc said := self._report()
+                self._send(said)
+                self._lost := 0
+            }
+            self._send(line)
+        } except err {
+            self._lost += 1
+            self._why := err
+            if self._lost == 1 and self._path != none { try { _say(f"std/log: {err}\n") } except _ { } }
+        }
+    }
+
+    # The line behind a gap.
+    proc _report(): String {
+        alloc fields := {count: self._lost, error: self._why}
+        return self.json ? _json(self, "warn", "lines of this log are missing", _json_fields(fields)) : _text(self, "warn", "lines of this log are missing", _text_fields(fields))
+    }
+
+    proc _send(line: String) {
+        alloc to := self._to
+        if to == none { return _say(line) }
+        if type_of(to) == 6 { return to.write(line) }
+        alloc b := string_bytes(line)
+        if self._path == none { return file_write(to, b) }
+        if self._most > 0 and self._size > 0 and self._size + length(b) > self._most { self._change() }
+        if self._handle == none {
+            self._handle := file_open(self._path, "ab")
+            self._look()
+        }
+        file_write(self._handle, b)
+        self._size += length(b)
+    }
+
+    # The file is full: it becomes NAME.1, what was that NAME.2, and the oldest goes.
+    proc _change() {
+        self.close()
+        alloc path := self._path
+        alloc oldest := f"{path}.{self._keep}"
+        if file_exists(oldest) { file_remove(oldest) }
+        for i in 1..self._keep {
+            alloc n := self._keep - i
+            if file_exists(f"{path}.{n}") { file_rename(f"{path}.{n}", f"{path}.{n + 1}") }
+        }
+        if file_exists(path) { file_rename(path, path + ".1") }
+        self._size := 0
+    }
+}
+
+# To the standard error stream. A page has none.
+alloc _errors := {}
+proc _say(line: String) {
+    if not has_key(_errors, "handle") {
+        try { _errors.handle := file_open("/dev/stderr", "ab") } except _: FileError.Unsupported { _errors.handle := none }
+    }
+    if _errors.handle == none { print(line) } else { file_write(_errors.handle, string_bytes(line)) }
+    return none
+}
+
+proc _coloured(): Bool {
+    return terminal_size(2) != none and env_get("TERM") != "dumb" and (env_get("NO_COLOR") ?? "") == ""
+}
+
+# --- What a line looks like -----------------------------------------------------------------
+
+proc _json(place: _Place, level: String, message: String, fields: String): String {
+    return "{" + place.now() + f"\"level\":\"{level}\",\"message\":{_json_value(message)}{fields}" + "}\n"
+}
+
+proc _json_fields(fields: Dict): String {
+    alloc out := ""
+    for name, value in fields {
+        # These three are of the line itself.
+        alloc key := name == "time" or name == "level" or name == "message" ? name + "_" : name
+        out += f",{json.stringify(key)}:{_json_value(value)}"
+    }
+    return out
+}
+
+# What JSON does not have is written as text.
+proc _json_value(value): String {
+    try { return json.stringify(value) } except _ { return json.stringify(_as_text(value)) }
+}
+
+proc _as_text(value): String {
+    if value == none { return "none" }
+    try { return f"{value}" } except err { return f"({err})" }
+}
+
+proc _text(place: _Place, level: String, message: String, fields: String): String {
+    alloc shown := _SHOWN[level]
+    if place.colours { shown := f"\x1b[{_COLOURS[level]}m{shown}\x1b[0m" }
+    return f"{place.now()}{shown} {_clean(message)}{fields}\n"
+}
+
+proc _text_fields(fields: Dict): String {
+    alloc out := ""
+    alloc below := ""
+    for name, value in fields {
+        if type_of(value) == 4 {
+            if str_find(value, "\n") >= 0 { below += f"\n    {_clean(name)}:{_lines(value)}" } else { out += f" {_clean(name)}={_bare(value) ? value : _clean(json.stringify(value))}" }
+        } else {
+            out += f" {_clean(name)}={_clean(type_of(value) == 5 or type_of(value) == 6 ? _json_value(value) : _as_text(value))}"
+        }
+    }
+    return out + below
+}
+
+# A text of several lines, each of them further in.
+proc _lines(text: String): String {
+    alloc out := ""
+    alloc from := 0
+    loop from < length(text) {
+        alloc to := str_find(text, "\n", from)
+        if to < 0 { to := length(text) }
+        out += "\n      " + _clean(text[from:to])
+        from := to + 1
+    }
+    return out
+}
+
+# Can the value of a field stand there without quotes?
+proc _bare(text: String): Bool {
+    alloc b := string_bytes(text)
+    for i, c in b {
+        if c <= 34 or c == 61 or c == 92 or c == 127 or c == 194 and b[i + 1] < 160 { return false }
+    }
+    return text != ""
+}
+
+# A text without control characters. Those of a terminal are 0 to 31, 127, and U+0080 to U+009F, which
+# are the byte 194 and one from 128 to 159.
+proc _clean(text: String): String {
+    alloc b := string_bytes(text)
+    alloc fine := true
+    for i, c in b {
+        if c < 32 or c == 127 or c == 194 and b[i + 1] < 160 {
+            fine := false
+            break
+        }
+    }
+    if fine { return text }
+    alloc out := []
+    for c in text {
+        alloc code := ascii(c)
+        if code >= 32 and code < 127 or code >= 160 { append(out, c) } elif code == 10 { append(out, "\\n") } elif code == 9 { append(out, "\\t") } else { append(out, f"\\u{code:04x}") }
+    }
+    return list_join(out, "")
+}
+
+# --- Loggers -----------------------------------------------------------------------------
+
+# What writes lines that all have some fields. `log.with` and `log.open` make one.
+class Logger {
+    proc init(place: Dict, fields: Dict := {}, level: String? := none) {
+        self._place := place
+        self._fields := fields
+        self._own := level == none ? none : _level(level, "with")
+        self._turn := 0
+        self._ready := ""
+    }
+
+    proc debug(message: String, fields: Dict := {}) { if self._least() <= 0 { self._write("debug", message, fields) } }
+
+    proc info(message: String, fields: Dict := {}) { if self._least() <= 1 { self._write("info", message, fields) } }
+
+    proc warn(message: String, fields: Dict := {}) { if self._least() <= 2 { self._write("warn", message, fields) } }
+
+    proc error(message: String, fields: Dict := {}) { if self._least() <= 3 { self._write("error", message, fields) } }
+
+    # A logger with these fields as well, and with a level of its own if one is given.
+    #
+    #     import "std/io" as io
+    #     alloc out := io.Writer()
+    #     alloc main := log.open({to: out, time: false})
+    #     alloc request := main.with({request: "a1"})
+    #     request.info("begun")
+    #     request.with({user: "Ada"}).info("signed in")
+    #     out.text()                             # "INFO  begun request=a1\nINFO  signed in request=a1 user=Ada\n"
+    proc with(fields: Dict, level: String? := none): Logger {
+        alloc more := Logger(self._place, {**self._fields, **fields}, level)
+        if level == none { more._own := self._own }
+        return more
+    }
+
+    # Is a line of this level written? For what takes long to find out.
+    proc enabled(level: String): Bool { return self._least() <= _level(level, "enabled") }
+
+    # Closes the file of `log.open`.
+    proc close() { self._place.close() }
+
+    proc _least(): Int {
+        alloc own := self._own
+        return own == none ? self._place.level : own
+    }
+
+    proc _write(level: String, message: String, fields: Dict) {
+        alloc place := self._place
+        # Its own fields are the same in each line.
+        if self._turn != place.turn {
+            self._always := {**place.fields, **self._fields}
+            self._ready := place.json ? _json_fields(self._always) : _text_fields(self._always)
+            # With several lines they stand below, and have to be put together with the others.
+            self._apart := place.json or str_find(self._ready, "\n") < 0
+            self._turn := place.turn
+        }
+        alloc shown := self._ready
+        if length(fields) > 0 {
+            alloc apart := self._apart
+            for name in dict_keys(fields) { if has_key(self._always, name) { apart := false } }
+            alloc now := apart ? fields : {**self._always, **fields}
+            alloc more := place.json ? _json_fields(now) : _text_fields(now)
+            shown := apart ? shown + more : more
+        }
+        place.write(place.json ? _json(place, level, message, shown) : _text(place, level, message, shown))
+    }
+}
+
+alloc _main := Logger(_Place())
+
+# Say what is written, how and where. What is left out is as in the table, also when something else
+# was set before.
+#
+# | Option | |
+# | --- | --- |
+# | `level` | the least that is written: `"debug"`, `"info"` (if left out), `"warn"`, `"error"`, or `"off"` for nothing |
+# | `format` | `"text"` for people, `"json"` for programs |
+# | `to` | the path of a file, to whose end the lines go, a handle, or an object with `write(text)`. If left out, the standard error stream |
+# | `fields` | a dict with fields for each line |
+# | `most` | the size in bytes from which on a file is changed: `shop.log` becomes `shop.log.1`, and a new one begins. 0, if left out, is never |
+# | `keep` | how many of the old files stay, 5 if left out |
+# | `time` | `false`: without the time, where something else writes it, such as systemd |
+# | `zone` | the time zone. If left out, the one of the computer for `"text"`, and `"UTC"` for `"json"` |
+# | `colours` | `true` or `false`. If left out, there are colours on a terminal only |
+#
+# A file that cannot be opened is a FileError here, and later a gap in the log. When another
+# program moves the file away, such as logrotate, a new one begins within a second. Several programs can
+# write to one file, as long as none of them has set `most`.
+#
+#     log.setup({to: "shop.log", most: 10_000_000, keep: 3})
+#     log.info("begun")
+#     length(read_file("shop.log")) > 30         # true
+#     log.setup({level: "loud"})                 # ValueError
+proc setup(options: Dict := {}) { _main._place.set(_options(options, "setup"), "setup") }
+
+proc _options(options: Dict, who: String): Dict {
+    return dict.options(options, {level: "info", format: "text", to: none, fields: {}, most: 0, keep: 5, time: true, zone: none, colours: none}, "log." + who)
+}
+
+# A second log, which has nothing to do with the first, such as one line for each request of
+# a server. The options are those of `setup`.
+#
+#     alloc visits := log.open({to: "visits.log", format: "json"})
+#     visits.info("visit", {path: "/", code: 200})
+#     visits.close()
+proc open(options: Dict): Logger {
+    alloc place := _Place()
+    place.set(_options(options, "open"), "open")
+    return Logger(place)
+}
+
+# What only somebody who looks for a mistake wants to know.
+proc debug(message: String, fields: Dict := {}) { _main.debug(message, fields) }
+
+# What happened, and was to be expected.
+proc info(message: String, fields: Dict := {}) { _main.info(message, fields) }
+
+# What somebody should look at, although it went on.
+proc warn(message: String, fields: Dict := {}) { _main.warn(message, fields) }
+
+# What did not work.
+proc error(message: String, fields: Dict := {}) { _main.error(message, fields) }
+
+# A logger that writes these fields in each line, for one module or one request. With `level` it has
+# one of its own.
+#
+#     alloc database := log.with({part: "database"}, "debug")
+#     database.debug("connected")
+proc with(fields: Dict, level: String? := none): Logger { return _main.with(fields, level) }
+
+# Is a line of this level written? For what takes long to find out.
+#
+#     log.setup()
+#     if log.enabled("debug") { log.debug("all orders", {count: 3}) }
+#     log.enabled("debug")                       # false
+proc enabled(level: String): Bool { return _main.enabled(level) }
