@@ -53,7 +53,7 @@ never:
 
 | | |
 |---|---|
-| Wrong number of arguments | to a proc, to a builtin, or through a module |
+| Wrong number of arguments | to a class, or to a method |
 | A name that does not exist | with a "did you mean" and a quick fix |
 | Assigning without `alloc` | with a quick fix that adds it |
 | `alloc` of the same name twice | with a quick fix that turns it into an assignment |

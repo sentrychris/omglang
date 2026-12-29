@@ -652,6 +652,24 @@ if [ -c /dev/full ] && [ -z "$OMG_WINDOWS" ]; then
     one_line "omg --build, disk full" "omg: cannot write '/dev/full'" --build "$TMPDIR_TEST/fixture.omg" /dev/full
 fi
 
+# A program that runs is built again, and an old one stays when the new one does not fit.
+if [ -z "$OMG_WINDOWS" ]; then
+    mkdir -p "$TMPDIR_TEST/anew"
+    printf ';;;omg\nemit "old"\nstdin_read()\n' > "$TMPDIR_TEST/anew.omg"
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew/p" > /dev/null
+    mkfifo "$TMPDIR_TEST/anew.in"
+    "$TMPDIR_TEST/anew/p" < "$TMPDIR_TEST/anew.in" > "$TMPDIR_TEST/anew.out" &
+    exec 9> "$TMPDIR_TEST/anew.in"
+    printf ';;;omg\nemit "new"\n' > "$TMPDIR_TEST/anew.omg"
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew/p" > /dev/null
+    assert_eq "a program that runs can be built again" "new" "$("$TMPDIR_TEST/anew/p" 2>&1)"
+    exec 9>&-
+    wait $!
+    assert_eq "and goes on as it was" "0 old" "$? $(cat "$TMPDIR_TEST/anew.out")"
+    (trap '' XFSZ; ulimit -f 4; "$OMG_NATIVE" --build "$REPO_ROOT/examples/hello_world.omg" "$TMPDIR_TEST/anew/p") > /dev/null 2>&1
+    assert_eq "without room for the new one, the old one stays" "1 new p" "$? $("$TMPDIR_TEST/anew/p" 2>&1) $(ls -A "$TMPDIR_TEST/anew")"
+fi
+
 # === What a program that is made for later calls its files =============
 section "Driver: a built program does not say where it was made"
 

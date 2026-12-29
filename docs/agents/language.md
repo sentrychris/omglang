@@ -245,15 +245,15 @@ Rules:
   expressions left-to-right with `==` (short-circuiting on the first
   match), and runs the optional `else` block if none matched. `break`,
   `continue` and `return` work inside `match` arms.
-- A call to a top-level proc with the wrong number of arguments is a
-  SyntaxError at compile time. Through a value (a closure, a module
-  member) it is a TypeError at run time, and so is a call to a builtin
-  with a wrong number of arguments.
+- A call with the wrong number of arguments is a SyntaxError before the
+  program begins where the call names what it calls: a proc of the file, a
+  builtin, or `module.name` of a file that is imported at the top level
+  (decision 107). Through a value (a closure, a parameter, an item of a list)
+  and for `call_builtin` it is a TypeError at run time.
 - `module.name` where the module has no such name is an
   UndefinedIdentError before the program begins, too, when the file imports
   the module at its top level; for an `import` inside of a proc, when the
-  line is reached. `str.newer ?? older` asks whether it has. A wrong number of arguments for a proc of a module
-  is found by `omg --check file.omg`, or while the program runs.
+  line is reached. `str.newer ?? older` asks whether it has.
 
 ## Expressions and precedence
 
@@ -762,14 +762,13 @@ emit shapes.area(3)
 
 - The path is relative to the importing file, and is resolved at
   compile time: the module's code is inlined into the program. A module
-  body runs once however many times it is imported: where its first
-  import stands, or, if that is inside a proc or a loop, before the
-  top-level statement that has the proc or the loop.
-- A first import in an `if` or a `try` at the top level runs the module
-  only when it is reached, and an import further down does not run it
-  then: of its names only the procs are there, and when it declares
-  anything else that import is an UndefinedIdentError. Import what
-  several places need at the top.
+  body runs once however many times it is imported: where an import of
+  it is first reached, or, if that is inside a proc or a loop, before the
+  statement that has the proc or the loop.
+- So an import in an `if` or a `try` at the top level runs the module only
+  when it is reached, and otherwise the next one does. A module that ended
+  with an error runs again at the next import
+  ([decision 108](../adr/0108-an-import-runs-where-it-is-reached.md)).
 - The two branches of an `if` cannot import two files under one name, which
   would declare it twice. Import both, and choose one:
   `alloc sys := WINDOWS ? a : b`.

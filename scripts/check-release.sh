@@ -164,7 +164,8 @@ steps() { # steps WHAT [OPTION]
     out=$(omg-debug ${2:-} --go -b twice -c amount -c go steps.omg 2>&1 </dev/null)
     case "$out" in
         *"does not let this user"*) echo "  (omg-debug: no program may hold another one here)" ;;
-        *) same "omg-debug stops in a proc and shows a variable$1" "yes" "$(case "$out" in *21*42*) echo yes ;; *) echo "$out" ;; esac)" ;;
+        *21*42*) ok "omg-debug stops in a proc and shows a variable$1" ;;
+        *) bad "omg-debug stops in a proc and shows a variable$1" "$out" ;;
     esac
 }
 steps ""

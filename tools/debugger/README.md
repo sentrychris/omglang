@@ -34,8 +34,8 @@ The speed was measured on Linux in a virtual machine with 4 processors.
 With the interpreter the program lives in a process that also talks with the debugger. It does not find
 that connection, and `executable_path()` says `omg`, as when `omg --vm` runs it.
 
-Tried: Linux on x86-64; Windows programs in Wine; Linux on ARM in QEMU; built through C on Linux. Nobody has tried it
-on a real Windows or a Mac by hand.
+Its tests ran on Linux on x86-64 and ARM, on Windows and on a Mac with an Intel processor (GitHub's machines), and on
+programs built through C on Linux. Nobody has used it by hand on Windows or a Mac.
 
 ## What it can do
 
