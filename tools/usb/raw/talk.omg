@@ -20,6 +20,9 @@
 #    8 reset        0
 #    9 call off     0                u32, the number of a transfer
 #   10 configure    the configuration
+#   11 film         the endpoint     five u32, see "Films": what a webcam sends from now on
+#                                    (`setting` is the size of the endpoint's packets)
+#   12 film off     0
 #
 # and what goes out, once for each record, in the order in which things are done:
 #
@@ -48,6 +51,8 @@ alloc GO_ON            := 7
 alloc RESET            := 8
 alloc CALL_OFF         := 9
 alloc CONFIGURE        := 10
+alloc FILM             := 11
+alloc FILM_OFF         := 12
 
 # Numbers of Linux
 alloc SYS_READ         := 0
@@ -55,8 +60,11 @@ alloc SYS_WRITE        := 1
 alloc SYS_OPEN         := 2
 alloc SYS_POLL         := 7
 alloc SYS_MMAP         := 9
+alloc SYS_MUNMAP       := 11
 alloc SYS_IOCTL        := 16
 alloc SYS_FCNTL        := 72
+alloc SYS_CLOCK        := 228
+alloc ENOENT           := 2
 alloc EIO              := 5
 alloc EINTR            := 4
 alloc EAGAIN           := 11
@@ -64,6 +72,7 @@ alloc ENOMEM           := 12
 alloc EBUSY            := 16
 alloc ENODEV           := 19
 alloc EINVAL           := 22
+alloc ESHUTDOWN        := 108
 alloc ENOTTY           := 25
 alloc O_RDWR           := 2
 alloc O_NONBLOCK       := 2048
@@ -116,6 +125,7 @@ alloc number           := 0               # room for a number
 alloc claimed          := 0               # room for the call that claims
 
 proc ioctl(what, arg) { return __syscall(SYS_IOCTL, device, what, arg, 0, 0, 0) }
+proc max2(a, b) { return a > b ? a : b }
 proc bytes_of(s) { return s + __sizeof(Slot) + 64 }
 
 # A free slot, or 0.
@@ -174,6 +184,10 @@ proc reap() {
         if err == 0 - EINTR { continue }
         if err < 0 { return 0 }
         alloc u := Urb(__peek64(number))
+        if u.context == A_FILM {
+            film_came(u)
+            continue
+        }
         # The transfer is the first thing in its slot.
         alloc s := Slot(u)
         alloc n := u.moved
@@ -201,6 +215,7 @@ proc lose() {
         if s.state == MOVING { done(s, 0 - ENODEV) }
         i += 1
     }
+    if film_on != 0 { film_over(0 - ENODEV) }
     moving := 0
     return 0
 }
@@ -257,6 +272,11 @@ proc begin(slot) {
     if what == RESET { return done(s, ioctl(RESET_ALL, 0)) }
     if what == CALL_OFF and n == 4 { return done(s, call_off(__peek32(at))) }
     if what == CONFIGURE { return done(s, ioctl(SET_CONFIG, number)) }
+    if what == FILM and n == 20 { return film_begin(s, at) }
+    if what == FILM_OFF {
+        film_stop(0 - ENOENT)
+        return done(s, 0)
+    }
     return done(s, 0 - EINVAL)
 }
 
@@ -307,9 +327,325 @@ proc give() {
             first := s.next
             if first == 0 { last := 0 }
             s.state := FREE
+            film_give()
         }
     }
     return 1
+}
+
+# === Films ==================================================================
+#
+# A webcam sends pictures without being asked for each. They come in parts ("payloads" in USB
+# Video Class), each with a head of its own: how long that is, and whether this is still the
+# same picture, its end, or damaged. Here they are put together, and what goes out is one
+# record for each whole picture, all of them with the number of the request:
+#
+#   u32 the how many-th picture this is, damaged ones count as well
+#   u32 when it began to come, in ms
+#   the picture
+#
+# Whoever is slow gets the newest one and misses others. The first record for the request has
+# nothing in it and says that the camera is being listened to. The last one has an error:
+# -ENOENT after "film off". The request says:
+#
+#   u32 packets in a transfer, or 0 for an endpoint that is not isochronous (bulk)
+#   u32 bytes in a packet; without packets, how long a payload can be
+#   u32 transfers at a time
+#   u32 the most bytes that a picture has
+#   u32 1 when all pictures have that many, or 0 when they are JPEGs
+#
+# There can be one film at a time.
+
+alloc A_FILM           := 1               # what a transfer for it has as its context
+alloc PICTURE_MOST     := 1 << 26
+alloc PICTURE_HEAD     := 8
+alloc PAYLOAD_MOST     := 1 << 22
+alloc PAYLOAD_PART     := 1 << 20
+
+# Pictures are put together in one place, the newest whole one waits in another, and the one
+# in the third is being written to the program.
+alloc PLACES           := 3
+alloc NOWHERE          := -1
+
+alloc film_on          := 0
+alloc film_id          := 0
+alloc film_code        := 0               # not 0: it is to end with that
+alloc film_moving      := 0               # transfers that the kernel has
+alloc film_memory      := 0
+alloc film_size        := 0
+alloc film_urbs        := 0
+alloc film_urb_size    := 0
+alloc film_urbs_n      := 0
+alloc film_packets     := 0
+alloc film_payload     := 0
+alloc film_most        := 0
+alloc film_same        := 0
+alloc film_places      := 0
+alloc film_slot        := 0               # stands in the queue of those to be written
+alloc film_filling     := 0
+alloc film_ready       := NOWHERE
+alloc film_writing     := NOWHERE
+alloc film_length      := 0               # bytes of the picture that is being put together,
+alloc film_bad         := 0               # some of it is missing,
+alloc film_begun       := 0               # it has a part at all,
+alloc film_parity      := -1              # and the bit that is another one in the next picture
+alloc film_ended       := 0               # its end was there, but not the next one yet
+alloc film_stuck       := 0               # so often did that bit stay as it was
+alloc film_count       := 0
+alloc film_in_payload  := 0               # without packets: bytes of the present part so far
+
+proc film_place(n) { return film_places + n * (film_most + 4096) + HEAD }
+
+proc film_begin(s, at) {
+    if film_on != 0 { return done(s, 0 - EBUSY) }
+    s := Slot(s)
+    alloc packets := __peek32(at)
+    alloc bytes := __peek32(at + 4)
+    alloc urbs := __peek32(at + 8)
+    alloc most := __peek32(at + 12)
+    if packets > 128 or bytes < 1 or urbs < 1 or urbs > 64 or most < 1 or most > PICTURE_MOST { return done(s, 0 - EINVAL) }
+    if packets != 0 and bytes > 49152 { return done(s, 0 - EINVAL) }
+    film_packets := packets
+    film_payload := bytes
+    film_most := most
+    film_same := __peek32(at + 16)
+    film_urbs_n := urbs
+    # A payload that is as long as it can be may end with a full packet, and then only the end of
+    # the transfer shows it. So a transfer is for one payload, unless they are very long.
+    alloc packet := max2(s.setting, 1)
+    alloc length := packets != 0 ? packets * bytes : (bytes > PAYLOAD_MOST ? PAYLOAD_PART : __udiv(bytes + packet - 1, packet) * packet)
+    alloc data := (__sizeof(Urb) + packets * 12 + 63) & ~63
+    film_urb_size := (data + length + 4095) & ~4095
+    film_size := urbs * film_urb_size + PLACES * (most + 4096) + 4096
+    film_memory := __syscall(SYS_MMAP, 0, film_size, 3, 0x4022, -1, 0)
+    if film_memory < 0 and film_memory > -4096 { return done(s, 0 - ENOMEM) }
+    film_urbs := film_memory
+    film_places := film_urbs + urbs * film_urb_size
+    film_slot := film_places + PLACES * (most + 4096)
+    film_on := 1
+    film_id := s.id
+    film_code := 0
+    film_moving := 0
+    film_filling := 0
+    film_ready := NOWHERE
+    film_writing := NOWHERE
+    film_parity := -1
+    film_ended := 0
+    film_stuck := 0
+    film_count := 0
+    film_in_payload := 0
+    film_anew()
+    done(s, 0)
+    alloc i := 0
+    loop i < urbs and film_code == 0 {
+        alloc u := Urb(film_urbs + i * film_urb_size)
+        u.type := packets != 0 ? 0 : 3
+        u.endpoint := s.which | 0x80
+        u.data := u + data
+        u.length := length
+        u.packets := packets
+        u.context := A_FILM
+        film_ask(u)
+        i += 1
+    }
+    return 0
+}
+
+# Hand a transfer to the kernel, for the first time or again.
+proc film_ask(u) {
+    u := Urb(u)
+    u.status := 0
+    u.moved := 0
+    alloc i := 0
+    loop i < film_packets {
+        __poke32(u + __sizeof(Urb) + i * 12, film_payload)
+        i += 1
+    }
+    alloc err := ioctl(SUBMIT, u)
+    if err < 0 { return film_stop(err) }
+    film_moving += 1
+    moving += 1
+    return 0
+}
+
+# It is to end, with this code, as soon as the kernel has given everything back.
+proc film_stop(code) {
+    if film_on == 0 or film_code != 0 { return 0 }
+    film_code := code
+    alloc i := 0
+    loop i < film_urbs_n {
+        ioctl(DISCARD, film_urbs + i * film_urb_size)
+        i += 1
+    }
+    if film_moving == 0 { film_over(code) }
+    return 0
+}
+
+# The kernel has nothing of it any more. The last record needs a slot, and is written when there
+# is one.
+proc film_over(code) {
+    film_code := code
+    film_moving := 0
+    film_ready := NOWHERE
+    return film_give()
+}
+
+# The next record of the film, if there is one and the one before is written.
+proc film_give() {
+    if film_on == 0 { return 0 }
+    alloc waits := Slot(film_slot)
+    if waits.state != FREE { return 0 }
+    film_writing := NOWHERE
+    if film_ready != NOWHERE {
+        film_writing := film_ready
+        film_ready := NOWHERE
+        alloc at := film_place(film_writing)
+        alloc n := __peek64(at + film_most + 64)
+        waits.id := film_id
+        return answer(film_slot, n, at, n)
+    }
+    if film_code == 0 or film_moving != 0 { return 0 }
+    alloc s := Slot(slot_free())
+    if s == 0 { return 0 }
+    film_on := 0
+    __syscall(SYS_MUNMAP, film_memory, film_size, 0, 0, 0, 0)
+    s.id := film_id
+    return done(s, film_code)
+}
+
+# A transfer is back.
+proc film_came(u) {
+    u := Urb(u)
+    moving -= 1
+    film_moving -= 1
+    alloc code := (u.status ^ 0x80000000) - 0x80000000
+    if film_code == 0 and (code == 0 or (film_packets != 0 and code != 0 - ENOENT and code != 0 - ESHUTDOWN and code != 0 - ENODEV)) {
+        if film_packets == 0 {
+            film_bulk(u.data, u.moved, u.length)
+        } else {
+            alloc at := u.data
+            alloc i := 0
+            loop i < film_packets {
+                alloc packet := u + __sizeof(Urb) + i * 12
+                if __peek32(packet + 8) != 0 {
+                    film_bad := 1                 # it came to nothing
+                } elif __peek32(packet + 4) != 0 {
+                    alloc n := __peek32(packet + 4)
+                    alloc head := film_part(at, n)
+                    if head > 0 { film_take(at + head, n - head) }
+                    if head > 0 { film_part_ends(at) }
+                }
+                at += film_payload
+                i += 1
+            }
+        }
+        return film_ask(u)
+    }
+    if film_code == 0 { film_stop(code) }
+    if film_moving == 0 and film_on != 0 { film_over(film_code) }
+    return 0
+}
+
+# Without packets: a payload goes on until a transfer is not full, or it is as long as it can
+# be. `film_flags` keeps its head for its end.
+alloc film_flags       := 0
+proc film_bulk(at, n, room) {
+    alloc head := 0
+    if film_in_payload == 0 {
+        head := film_part(at, n)
+        film_flags := head > 0 ? __peek16(at) : 0
+    }
+    if film_flags != 0 { film_take(at + head, n - head) }
+    film_in_payload += n
+    if n < room or film_in_payload >= film_payload {
+        if film_flags != 0 {
+            __poke16(number, film_flags)
+            film_part_ends(number)
+        }
+        film_in_payload := 0
+    }
+    return 0
+}
+
+# A part begins. Returns how long its head is, or 0 when the part is to be left alone.
+proc film_part(at, n) {
+    alloc head := __peek8(at)
+    if n < 2 or head < 2 or head > n { return 0 }
+    alloc flags := __peek8(at + 1)
+    alloc parity := flags & 1
+    if film_parity >= 0 and parity != film_parity {
+        if film_ended == 0 and film_begun != 0 { film_whole() }     # nobody has said that it was over
+        film_ended := 0
+        film_stuck := 0
+    } elif film_ended != 0 {
+        # What comes behind the end belongs to no picture. But there are cameras that never
+        # change the bit.
+        if film_stuck < 3 {
+            if (flags & 2) != 0 { film_stuck += 1 }
+            film_bad := 0                         # what got lost was before this
+            film_parity := parity
+            return 0
+        }
+        film_ended := 0
+    }
+    film_parity := parity
+    if film_begun == 0 {
+        film_begun := 1
+        __syscall(SYS_CLOCK, 1, number, 0, 0, 0, 0)
+        __poke32(film_place(film_filling) + 4, __peek64(number) * 1000 + __peek64(number + 8) // 1_000_000)
+    }
+    if (flags & 0x40) != 0 { film_bad := 1 }
+    return head
+}
+
+proc film_take(at, n) {
+    if film_length + n > film_most {
+        film_bad := 1
+        return 0
+    }
+    __memcpy(film_place(film_filling) + PICTURE_HEAD + film_length, at, n)
+    film_length += n
+    return 0
+}
+
+proc film_part_ends(at) {
+    if (__peek8(at + 1) & 2) == 0 { return 0 }
+    film_whole()
+    film_ended := 1
+    return 0
+}
+
+# A picture is over. If it is good, it is the newest one.
+proc film_whole() {
+    alloc at := film_place(film_filling)
+    film_count += 1
+    if film_same != 0 {
+        if film_length != film_most { film_bad := 1 }
+    } elif film_length < 4 {
+        film_bad := 1
+    } elif __peek16(at + PICTURE_HEAD) != 0xD8FF {
+        film_bad := 1
+    }
+    if film_bad == 0 {
+        __poke32(at, film_count)
+        __poke64(at + film_most + 64, PICTURE_HEAD + film_length)
+        alloc free := film_ready
+        film_ready := film_filling
+        if free == NOWHERE {
+            free := 0
+            loop free == film_ready or free == film_writing { free += 1 }
+        }
+        film_filling := free
+        film_give()
+    }
+    return film_anew()
+}
+
+proc film_anew() {
+    film_length := 0
+    film_bad := 0
+    film_begun := 0
+    return 0
 }
 
 # The first record: what the device says about itself, or why there is none. 1 if it is there.

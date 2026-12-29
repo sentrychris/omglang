@@ -1,0 +1,436 @@
+# The part of tools/usb/raw/talk.omg that puts together the pictures of a webcam, as a program
+# that needs neither a camera nor a kernel for one:
+#
+#     films ROUNDS SEED
+#
+# In each round a camera is made up: how it cuts its pictures into parts, how long their heads
+# are, what it says at the end of a picture, and what gets lost on the way. This file plays
+# the kernel (ioctl) and whoever reads the pictures, fast or slow. tests/usb.sh puts talk.omg
+# in front, without its own ioctl and main.
+#
+# What is checked: that each picture that arrives is one that the camera has sent, whole, and
+# newer than the one before, that none is missing when the reader is fast, and that a film
+# that is ended gives back all transfers.
+
+alloc seed             := 1
+alloc faults           := 0
+
+alloc QUEUE            := 128
+alloc queue            := 0               # transfers that the kernel has, the oldest first
+alloc queued           := 0
+alloc back             := 0               # and those that are through
+alloc back_n           := 0
+
+# The camera. Picture k has pic_len(k) bytes.
+alloc jpegs            := 0
+alloc size             := 0
+alloc bulk             := 0
+alloc payload          := 0               # bytes in one part at most, with its head
+alloc says_end         := 0               # 1 with the last part, 2 in a part of its own, 0 never
+alloc bit_stays        := 0               # it never changes the bit of the picture
+alloc rough            := 0
+alloc idle             := 0               # empty parts between pictures: one in so many
+
+alloc k                := 0               # which picture it is at,
+alloc sent             := 0               # how much of that is sent,
+alloc opened           := 0               # something with its bit is sent,
+alloc left             := 0               # of bulk: bytes of the present part that are still to go
+alloc part             := 0               # that part
+alloc part_at          := 0
+alloc end_waits        := 0
+alloc lost_since       := 0               # something got lost since the last picture ended
+
+alloc good             := 0               # for each picture: 1 it went out whole, 2 it may be left out
+alloc ended            := 0               # and in which transfer its end came
+alloc transfer         := 0
+alloc MOST_PICTURES    := 4096
+
+# The reader.
+alloc slow             := 0
+alloc record           := 0               # what is being written to it
+alloc record_n         := 0
+alloc last_seen        := 0
+alloc finished         := 0               # the code of the last record
+alloc seen             := 0
+alloc missed           := 0
+alloc all_seen         := 0
+alloc all_sent         := 0
+
+proc pick(n) {
+    seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    return __umod(__lsr(seed, 8), n)
+}
+
+proc say(text) { return __syscall(SYS_WRITE, 2, text + STR_DATA, __peek64(text + 16), 0, 0, 0) }
+proc say_number(text, n) {
+    say(text)
+    alloc at := number + 700
+    __poke8(at, 10)
+    alloc i := 0
+    alloc v := n < 0 ? 0 - n : n
+    loop 1 {
+        i += 1
+        __poke8(at - i, 48 + v % 10)
+        v := v // 10
+        if v == 0 { break }
+    }
+    if n < 0 {
+        i += 1
+        __poke8(at - i, 45)
+    }
+    return __syscall(SYS_WRITE, 2, at - i, i + 1, 0, 0, 0)
+}
+
+proc min2(a, b) { return a < b ? a : b }
+proc wrong(text) {
+    faults += 1
+    if faults < 9 {
+        say("WRONG: ")
+        say(text)
+        say("\n")
+    }
+    return 0
+}
+
+# === Pictures ===============================================================
+
+proc pic_len(n) { return jpegs == 0 ? size : 4 + __umod(n * 7919, size - 3) }
+proc pic_byte(n, i) {
+    if jpegs != 0 and i < 2 { return i == 0 ? 0xFF : 0xD8 }
+    # The rest never looks like the beginning of a JPEG.
+    return min2((n * 31 + i * 7 + __lsr(i, 8) * 13) & 255, 254)
+}
+
+# The next part of what the camera sends, into `at`. Returns how long it is; 0 is nothing.
+proc next_part(at, room) {
+    alloc quiet := opened == 0 and sent == 0 and pick(idle) != 0
+    alloc head := 2 + pick(3) * 5
+    if head > room { head := 2 }
+    __memset(at, 0x55, head)
+    __poke8(at, head)
+    alloc now := bit_stays != 0 ? 0 : (end_waits != 0 ? k - 1 : k) & 1
+    if end_waits != 0 {
+        end_waits := 0
+        __poke32(ended + (k - 1) * 4, transfer)
+        __poke8(at + 1, now | 2 | 0x80)
+        return head
+    }
+    if quiet {
+        if pick(2) == 0 { return 0 }
+        __poke8(at + 1, (bit_stays != 0 ? 0 : k - 1 & 1) | 0x80)
+        return head
+    }
+    if says_end == 0 and opened == 0 and k > 1 { __poke32(ended + k * 4 - 4, transfer) }
+    opened := 1
+    alloc n := pic_len(k) - sent
+    if n > room - head { n := room - head }
+    if bulk == 0 and pick(3) == 0 { n := pick(n + 1) }
+    alloc i := 0
+    loop i < n {
+        __poke8(at + head + i, pic_byte(k, sent + i))
+        i += 1
+    }
+    sent += n
+    alloc flags := now | 0x80
+    alloc damaged := rough != 0 and pick(60) == 0
+    if damaged {
+        flags := flags | 0x40
+        __poke8(good + k, 0)
+    }
+    if sent == pic_len(k) {
+        if says_end == 1 {
+            flags := flags | 2
+            __poke32(ended + k * 4, transfer)
+        }
+        if says_end == 2 { end_waits := 1 }
+        k += 1
+        sent := 0
+        opened := 0
+        # The first ones are left out until it is clear that the bit stays.
+        __poke8(good + k, bit_stays != 0 and k < 7 ? 2 : 1)
+    }
+    __poke8(at + 1, flags)
+    return head + n
+}
+
+# Something did not arrive: `was` is the picture that it was of. The one after it can be lost
+# as well, when this was its end, and when all of a picture is gone nobody can know.
+proc part_lost(was, empty) {
+    __poke8(good + was, empty ? 2 : 0)
+    if __peek8(good + was + 1) == 1 or was + 1 > k { __poke8(good + was + 1, 2) }
+    if was > 0 { if __peek8(good + was - 1) == 1 { __poke8(good + was - 1, 2) } }
+    return 0
+}
+
+# === The Kernel =============================================================
+
+proc ioctl(what, arg) {
+    if what == SUBMIT {
+        if queued == QUEUE { return wrong("too many transfers") - 12 }
+        if rough == 2 and pick(4000) == 0 { return 0 - 19 }
+        __poke64(queue + queued * 8, arg)
+        queued += 1
+        return 0
+    }
+    if what == REAP {
+        if back_n == 0 { return 0 - EAGAIN }
+        __poke64(arg, __peek64(back))
+        back_n -= 1
+        __memcpy(back, back + 8, back_n * 8)
+        return 0
+    }
+    if what == DISCARD {
+        alloc i := 0
+        loop i < queued {
+            if __peek64(queue + i * 8) == arg {
+                queued -= 1
+                __memcpy(queue + i * 8, queue + i * 8 + 8, (queued - i) * 8)
+                return through(arg, 0 - 2)
+            }
+            i += 1
+        }
+        return 0 - EINVAL
+    }
+    return wrong("the kernel is asked for something else")
+}
+
+proc through(u, code) {
+    __poke32(u + 4, code)
+    __poke64(back + back_n * 8, u)
+    back_n += 1
+    return 0
+}
+
+# The oldest transfer gets what the camera sends.
+proc kernel_turn() {
+    if queued == 0 or k > MOST_PICTURES - 200 { return 0 }
+    alloc u := Urb(__peek64(queue))
+    transfer += 1
+    queued -= 1
+    __memcpy(queue, queue + 8, queued * 8)
+    if rough == 2 and pick(3000) == 0 { return through(u, bulk != 0 ? 0 - 71 : 0 - 108) }
+    if bulk != 0 {
+        alloc got := 0
+        loop 1 {
+            if left == 0 and got == 0 {
+                loop left == 0 { left := next_part(part, payload) }
+                part_at := 0
+            }
+            alloc n := left
+            if n > u.length - got { n := u.length - got }
+            __memcpy(u.data + got, part + part_at, n)
+            got += n
+            part_at += n
+            left -= n
+            break
+        }
+        u.moved := got
+        return through(u, 0)
+    }
+    alloc i := 0
+    alloc at := u.data
+    loop i < u.packets {
+        alloc list := u + __sizeof(Urb) + i * 12
+        if __peek32(list) != payload { wrong("a packet of another length") }
+        alloc was := end_waits != 0 ? k - 1 : k
+        alloc before := sent
+        alloc n := next_part(at, payload)
+        __poke32(list + 4, n)
+        __poke32(list + 8, 0)
+        if rough != 0 and pick(300) == 0 {
+            part_lost(was, sent == before and k == was)
+            __memset(at, 0xAA, n)
+            __poke32(list + 4, 0)
+            __poke32(list + 8, 0 - 18)
+        }
+        at += payload
+        i += 1
+    }
+    return through(u, 0)
+}
+
+# === The Reader =============================================================
+
+# In place of the call that writes to standard output.
+proc written(fd, at, n) {
+    if slow != 0 and pick(slow) != 0 { return 0 - EAGAIN }
+    if pick(3) == 0 { n := 1 + pick(n) }
+    __memcpy(record + record_n, at, n)
+    record_n += n
+    loop record_n >= HEAD {
+        alloc all := HEAD + __peek32(record)
+        if record_n < all { return n }
+        heard(__peek32(record + 4), (__peek32(record + 8) ^ 0x80000000) - 0x80000000, record + HEAD, all - HEAD)
+        record_n -= all
+        __memcpy(record, record + all, record_n)
+    }
+    return n
+}
+
+proc heard(id, code, at, n) {
+    if id != 77 { return wrong("a record for somebody else") }
+    if finished != 0 { return wrong("something comes after the end") }
+    if code < 0 {
+        finished := code
+        return n == 0 ? 0 : wrong("an error with a picture")
+    }
+    if n == 0 { return last_seen == -1 and code == 0 ? begun() : wrong("nothing for a picture") }
+    if code != n or n < 8 { return wrong("the length of a picture") }
+    at += 8
+    n -= 8
+    # Which one is it?
+    alloc p := last_seen
+    loop p <= k {
+        if __peek8(good + p) != 0 and pic_len(p) == n and is_picture(p, at, n) { break }
+        if __peek8(good + p) == 1 and p < k {
+            missed += 1
+            # Of several that end in one transfer only the last one is sure to be given out.
+            if slow == 0 and __peek32(ended + p * 4) != __peek32(ended + p * 4 + 4) { wrong("a picture is missing") }
+        }
+        p += 1
+    }
+    if p > k { return wrong("a picture that the camera has not sent, or an old one") }
+    last_seen := p + 1
+    seen += 1
+    return 0
+}
+
+proc begun() {
+    last_seen := 0
+    return 0
+}
+
+proc is_picture(p, at, n) {
+    alloc i := 0
+    loop i < n {
+        if __peek8(at + i) != pic_byte(p, i) { return 0 }
+        i += 1
+    }
+    return 1
+}
+
+# === One Round ==============================================================
+
+proc one_round() {
+    queued := 0
+    back_n := 0
+    record_n := 0
+    last_seen := -1
+    finished := 0
+    seen := 0
+    jpegs := pick(2)
+    size := 200 + pick(9000)
+    bulk := pick(3) == 0
+    alloc packet := 64 << pick(4)
+    payload := bulk != 0 ? 100 + pick(pick(2) == 0 ? 500 : 12000) : 40 + pick(800)
+    if bulk != 0 and pick(3) == 0 { payload := packet * (2 + pick(9)) }
+    says_end := pick(3)
+    bit_stays := pick(6) == 0 and says_end == 1
+    rough := pick(3)
+    idle := 1 + pick(3) * 2
+    slow := pick(2) * (2 + pick(400))
+    k := 1
+    sent := 0
+    opened := 0
+    left := 0
+    end_waits := 0
+    __memset(good, 0, MOST_PICTURES + 8)
+    __memset(ended, 0, MOST_PICTURES * 4 + 32)
+    __poke8(good + 1, 1)
+    # Listening may begin in the middle of a picture.
+    if pick(2) == 0 {
+        sent := pick(pic_len(1))
+        if sent > 0 { __poke8(good + 1, 0) }
+    }
+    alloc s := Slot(slot_free())
+    s.id := 77
+    s.what := FILM
+    s.which := 0x81
+    s.setting := packet
+    s.size := 20
+    s.state := COMING
+    alloc at := bytes_of(s)
+    __poke32(at, bulk != 0 ? 0 : 1 + pick(64))
+    __poke32(at + 4, payload)
+    __poke32(at + 8, 1 + pick(16))
+    __poke32(at + 12, size)
+    __poke32(at + 16, jpegs == 0)
+    begin(s)
+    alloc turns := 300 + pick(3000)
+    loop turns > 0 and finished == 0 {
+        turns -= 1
+        if k < MOST_PICTURES - 200 { kernel_turn() }
+        if pick(3) == 0 or slow == 0 { reap() }
+        if slow == 0 or pick(2) == 0 { give() }
+        if slow == 0 { loop first != 0 { give() } }
+    }
+    if finished == 0 { film_stop(0 - 2) }
+    turns := 0
+    loop finished == 0 and turns < 100_000 {
+        reap()
+        give()
+        turns += 1
+    }
+    if finished == 0 { wrong("it does not end") }
+    if queued != 0 or back_n != 0 or moving != 0 or film_on != 0 { wrong("something of the film is left") }
+    if first != 0 or slot_in_use() { wrong("a slot is left") }
+    all_seen += seen
+    all_sent += k
+    return 0
+}
+
+proc slot_in_use() {
+    alloc i := 0
+    loop i < SLOTS {
+        alloc s := Slot(slots + i * SLOT_BYTES)
+        if s.state != FREE { return 1 }
+        i += 1
+    }
+    return 0
+}
+
+proc from_text(text) {
+    alloc v := 0
+    loop __peek8(text) >= 48 and __peek8(text) <= 57 {
+        v := v * 10 + __peek8(text) - 48
+        text += 1
+    }
+    return v
+}
+
+proc main(stack) {
+    alloc rounds := from_text(__peek64(stack + 16))
+    alloc from := from_text(__peek64(stack + 24))
+    slots := __syscall(SYS_MMAP, 0, SLOTS * SLOT_BYTES + 4096, 3, 0x4022, -1, 0)
+    number := slots + SLOTS * SLOT_BYTES
+    queue := __syscall(SYS_MMAP, 0, 1 << 25, 3, 0x4022, -1, 0)
+    back := queue + 4096
+    good := queue + 8192
+    part := queue + (1 << 16)
+    ended := queue + (1 << 18)
+    record := queue + (1 << 20)
+    alloc i := 0
+    loop i < rounds and faults == 0 {
+        seed := (from + i) & 0x7FFFFFFF
+        pick(2)
+        one_round()
+        if faults != 0 {
+            say_number("in the round with the seed ", from + i)
+            say_number("  JPEGs ", jpegs)
+            say_number("  size ", size)
+            say_number("  bulk ", bulk)
+            say_number("  payload ", payload)
+            say_number("  how it ends a picture ", says_end)
+            say_number("  the bit stays ", bit_stays)
+            say_number("  rough ", rough)
+            say_number("  reader slow ", slow)
+        }
+        i += 1
+    }
+    say_number("rounds ", i)
+    say_number("pictures sent ", all_sent)
+    say_number("and seen ", all_seen)
+    say_number("left out because the reader was slow ", missed)
+    say_number("faults ", faults)
+    return faults != 0
+}
