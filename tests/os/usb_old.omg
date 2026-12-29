@@ -1,5 +1,6 @@
-# The older USB controllers (tools/os/kernel/usb_old.omg, ehci.omg, ohci.omg and uhci.omg) as a
-# Linux program: the driver works with controllers, a hub and devices that this file imitates.
+# The older USB controllers (tools/os/kernel/usb_old.omg, old_iso.omg, ehci.omg, ehci_iso.omg,
+# ohci.omg and uhci.omg) as a Linux program: the driver works with controllers, a hub and
+# devices that this file imitates.
 #
 #   usb_old ROUNDS SEED [1]
 #
@@ -20,6 +21,10 @@
 # pulled out, and endpoints are stopped, go on or begin anew. What is checked: that every byte
 # arrives, in order, and none twice; that each transfer comes back once, with the answer that
 # an xHCI controller would give; and that nothing hangs.
+#
+# Sound and webcams have packets with a time. Of those it is checked that each is moved once and
+# told once, in order, exactly one interval after the one before when it was there in time, and
+# that a hub that translates gets them early enough, whatever else it has to do.
 
 # === The Rest of the Kernel =================================================
 
@@ -161,9 +166,13 @@ alloc Buffer := __layout({
     pid: 4, toggle: 4, most: 4, len: 4, result: 4,
     done: 4,                                # when it has the answer,
     until: 4,                               # and up to when it keeps it
-    bytes: [1, 64]
+    from: 8,                                # with a time: when the hub was told,
+    begin: 8,                               # when it begins, in microseconds,
+    given: 4,                               # and how much was fetched, or has arrived
+    asked: 4,                               # the device was asked
+    bytes: [1, 1024]
 })
-alloc BUFFERS          := 8               # 2 for control and bulk, the others for interrupts
+alloc BUFFERS          := 24              # 2 for control and bulk, the others for interrupts
 alloc buffers          := 0
 
 # === Devices ================================================================
@@ -198,7 +207,15 @@ alloc Pipe := __layout({
     past: 8,                                # and as far as they have come back
     since: 8,                               # when something came back last,
     alive: 8,                               # and when a packet went through
-    lively: 4
+    lively: 4,
+    # With a time for each packet.
+    burst: 4,                               # packets in one interval, less one
+    step: 4,                                # how long that is, for the controller
+    newest: 8,                              # the number of the transfer that was asked for last,
+    met: 8,                                 # and of the packet that the device had last
+    before: 8, before_at: 8,                # what was told last, and when that was moved
+    tiny: 8,                                # so many since then were too short for a number
+    times: 8                                # when each of the last 256 packets was moved
 })
 alloc PIPES            := 8               # each device
 alloc pipes            := 0
@@ -213,6 +230,7 @@ alloc Move := __layout({
     answer: 4,                              # and how many bytes it sends
     heard: 4, got: 4,
     rung: 4,                                # the controller has been told of it
+    beat: 8,                                # when,
     page: 8, pages: 4,                      # its memory,
     answer_off: 4,                          # and where in the first page it begins
     apart: 4                                # each page by itself
@@ -238,6 +256,11 @@ alloc total_bytes      := 0
 alloc total_errors     := 0
 alloc total_stops      := 0
 alloc total_refused    := 0
+alloc total_timed      := 0               # packets with a time
+alloc total_gaps       := 0
+alloc beats            := 0               # the controller's time from the start on
+alloc slowly           := 0               # steps in a millisecond, so that a driver can be in time
+alloc lull             := 0
 
 proc device_at(address) {
     alloc i := 0
@@ -392,6 +415,66 @@ proc packet_n(d, end, pid, toggle, most, lost) {
     return R_ACK
 }
 
+# A packet with a time. Nobody says whether it has arrived. For one from the device `most` is
+# what there is room for. Its number is in the first 4 bytes.
+proc timed(address, end, pid, most) {
+    alloc d := Device(device_at(address))
+    if d == 0 { return R_LOST }
+    alloc p := Pipe(pipe_by(d, end * 2 + (pid == PID_IN)))
+    if p == 0 or p.kind != 1 {
+        wrong("a packet with a time for an endpoint without")
+        return R_LOST
+    }
+    alloc lost := rough and pick(24) == 0
+    alloc full := p.packet * (p.burst + 1)
+    alloc n := p.met + 1
+    p.alive := now
+    if talk { show(pid == PID_IN ? "TIMED IN from" : "TIMED OUT to", address * 100 + end) }
+    if pid == PID_OUT {
+        if wire_len > full { wrong("more than can be sent in one interval") }
+        if lost or wire_len < 4 { return R_ACK }
+        n := __peek32(wire)
+        if n <= p.met { wrong("a packet with a time comes twice, or too late") }
+        alloc i := 4
+        loop i < wire_len {
+            if __peek8(wire + i) != byte_at(p, n * 5 + i) {
+                wrong("a packet with a time has a wrong byte")
+                i := wire_len
+            }
+            i += 1
+        }
+    } else {
+        if most > full { wrong("there is room for more than one interval has") }
+        wire_len := pick(5) == 0 ? pick(full + 1) : full
+        __poke32(wire, n)
+        alloc i := 4
+        loop i < wire_len {
+            __poke8(wire + i, byte_at(p, n * 5 + i))
+            i += 1
+        }
+    }
+    p.met := n
+    __poke64(p.times + (n & 255) * 8, beats)
+    if talk {
+        show("  number", n)
+        show("  length", wire_len)
+        show("  beat", beats)
+    }
+    return lost ? R_LOST : R_ACK
+}
+
+# Time does not go on yet, so that the driver gets as much done in a millisecond as a real
+# one would.
+proc lulled(part) {
+    if slowly == 0 { return 0 }
+    if lull > 0 {
+        lull -= 1
+        return 1
+    }
+    lull := __udiv(slowly, part)
+    return 0
+}
+
 # The host has got the packet from the device, and says so. That can get lost as well.
 proc fetched(address, end, toggle) {
     alloc d := Device(device_at(address))
@@ -462,6 +545,12 @@ alloc eh_do            := 0               # what to do with the head that it hol
 alloc eh_at            := 0               # where that is, and its copy
 alloc eh_copy          := 0
 alloc eh_from          := 0               # it is from the lists
+alloc eh_list          := 1               # for this millisecond,
+alloc eh_list_next     := 1               # and for the next one, which is read
+alloc eh_early         := 0               # in this eighth before
+alloc eh_row_at        := 0               # a packet with a time, and its copy
+alloc eh_row_copy      := 0
+alloc eh_row_kind      := 0
 
 proc eh_reset_model() {
     eh_cmd := 0x80000
@@ -474,6 +563,9 @@ proc eh_reset_model() {
     eh_cursor := 0
     eh_do := 0
     eh_rang := 0
+    eh_list := 1
+    eh_list_next := 1
+    eh_early := pick(8)
     __poke32(eh_ports, 0x1000 | (device_there() ? 3 : 0))
     __poke32(eh_ports + 4, 0x1000)
     return 0
@@ -583,16 +675,26 @@ proc eh_step() {
     eh_sts := eh_sts & ~0x1000
     if eh_do != 0 { return eh_go_on() }
     if eh_phase == 0 {
+        if lulled(8) { return 0 }
         now += 125
+        beats += 1
         eh_time := (eh_time + 1) & 0x3FFF
         buffers_late()
+        alloc was_on := eh_sts & 0x4000
         eh_sts := (eh_sts & ~0xC000) | ((eh_cmd & 0x30) << 10)
         eh_phase := 1
         eh_left := 64
         eh_cursor_lists := 1
-        if (eh_sts & 0x4000) != 0 {
-            if is_ours(eh_lists, 4096) { eh_cursor_lists := __peek32(eh_lists + ((eh_time >> 3) & 1023) * 4) }
+        if (eh_sts & 0x4000) != 0 and is_ours(eh_lists, 4096) {
+            # It reads the beginning of a list only once, and ahead of time.
+            if (eh_time & 7) == 0 { eh_list := eh_list_next }
+            if was_on == 0 { eh_list := __peek32(eh_lists + ((eh_time >> 3) & 1023) * 4) }
+            if (eh_time & 7) == eh_early or was_on == 0 {
+                eh_list_next := __peek32(eh_lists + (((eh_time >> 3) + 1) & 1023) * 4)
+            }
+            eh_cursor_lists := eh_list
         }
+        eh_heads := 0
         return 0
     }
     if eh_phase == 1 {
@@ -603,8 +705,12 @@ proc eh_step() {
             eh_idle := 0
             return 0
         }
-        if (eh_cursor_lists & 6) != 2 { wrong("something else than a head is in the lists") }
         eh_left -= 1
+        if (eh_cursor_lists & 6) != 2 {
+            if eh_heads { wrong("a packet with a time is behind the heads") }
+            return eh_hold_row(eh_cursor_lists & -32, (eh_cursor_lists >> 1) & 3)
+        }
+        eh_heads := 1
         eh_from := 1
         eh_hold(eh_cursor_lists & -32)
         eh_cursor_lists := __peek32(eh_copy)
@@ -639,6 +745,179 @@ proc eh_step() {
 }
 
 alloc eh_cursor_lists  := 1
+alloc eh_heads         := 0
+
+# Read a row of packets with a time. 0: for a fast device. 2: for a slow one.
+proc eh_hold_row(at, kind) {
+    if kind == 3 {
+        eh_cursor_lists := 1
+        return wrong("nothing of this kind should be in the lists")
+    }
+    if is_ours(at, kind == 0 ? 92 : 36) == 0 {
+        eh_cursor_lists := 1
+        return 0
+    }
+    __memcpy(eh_row_copy, at, kind == 0 ? 92 : 36)
+    eh_cursor_lists := __peek32(eh_row_copy)
+    eh_row_at := at
+    eh_row_kind := kind
+    alloc eighth := eh_time & 7
+    if kind == 0 {
+        if (__peek32(eh_row_copy + 4 + eighth * 4) & 0x80000000) != 0 { eh_do := 5 }
+        return 0
+    }
+    if (__peek32(eh_row_copy + 12) & 0x80) != 0 and (((__peek32(eh_row_copy + 8) >> eighth) & 0x101) != 0) { eh_do := 5 }
+    return 0
+}
+
+# Move the packet, or a part of it. What came of it is written back in the next step.
+proc eh_row_packet() {
+    return eh_row_kind == 0 ? eh_fast_packet() : eh_split_packet()
+}
+
+proc eh_fast_packet() {
+    alloc spot := eh_row_copy + 4 + (eh_time & 7) * 4
+    alloc state := __peek32(spot)
+    alloc one := __peek32(eh_row_copy + 36)
+    alloc two := __peek32(eh_row_copy + 40)
+    alloc three := __peek32(eh_row_copy + 44)
+    alloc address := one & 127
+    alloc end := (one >> 8) & 15
+    alloc inward := (two >> 11) & 1
+    alloc len := (state >> 16) & 0xFFF
+    alloc d := Device(device_at(address))
+    if d != 0 {
+        if d.speed != USB_HIGH { wrong("a slow device in a row for fast ones") }
+        alloc p := Pipe(pipe_by(d, end * 2 + inward))
+        if p != 0 and (p.packet != (two & 0x7FF) or p.burst + 1 != (three & 3)) { wrong("the length of packets is wrong") }
+    }
+    if inward == 0 { eh_row_buffer(state, len, 0) }
+    alloc r := timed(address, end, inward ? PID_IN : PID_OUT, len)
+    state := state & 0x0FFFFFFF
+    if inward {
+        if r == R_ACK and wire_len > len {
+            state := state | 0x20000000
+        } elif r == R_ACK {
+            eh_row_buffer(state, wire_len, 1)
+            state := (state & ~0x0FFF0000) | (wire_len << 16)
+        } else {
+            state := (state & ~0x0FFF0000) | 0x10000000 | (pick(200) << 16)
+        }
+    }
+    return __poke32(spot, state)
+}
+
+# The bytes of a packet for a fast device: from its first page on, and the one behind that.
+proc eh_row_buffer(state, n, into) {
+    alloc spot := state & 4095
+    alloc page := (state >> 12) & 7
+    alloc i := 0
+    wire_len := n
+    loop i < n {
+        if spot == PAGE_SIZE {
+            spot := 0
+            page += 1
+        }
+        if page > 6 { return wrong("a packet goes on behind the last page") }
+        alloc part := min2(n - i, PAGE_SIZE - spot)
+        alloc at := (__peek32(eh_row_copy + 36 + page * 4) & -4096) | spot
+        if __peek32(eh_row_copy + 64 + page * 4) != 0 { wrong("an address above 4 GiB") }
+        if is_ours(at, part) == 0 { return 0 }
+        if into {
+            __memcpy(at, wire + i, part)
+        } else {
+            __memcpy(wire + i, at, part)
+        }
+        i += part
+        spot += part
+    }
+    return 0
+}
+
+proc eh_split_packet() {
+    alloc chars := __peek32(eh_row_copy + 4)
+    alloc mask := __peek32(eh_row_copy + 8)
+    alloc state := __peek32(eh_row_copy + 12)
+    alloc parts := __peek32(eh_row_copy + 20) & 31
+    alloc address := chars & 127
+    alloc end := (chars >> 8) & 15
+    alloc inward := __lsr(chars, 31) & 1
+    alloc left := (state >> 16) & 0x3FF
+    alloc eighth := eh_time & 7
+    alloc d := Device(device_at(address))
+    if d != 0 {
+        if d.speed != USB_FULL { wrong("a row for a device that is not of 12 Mbit/s") }
+        if ((chars >> 16) & 127) != Device(devices).address { wrong("the wrong hub is to translate") }
+        if ((chars >> 24) & 127) != d.port { wrong("the hub is told the wrong port") }
+    }
+    if (__peek32(eh_row_copy + 24) & 1) == 0 { wrong("a row that goes on from another one") }
+    if inward == 0 {
+        if (mask & 0xFF00) != 0 { wrong("nobody has to ask what came of a packet to the device") }
+        if (parts >> 3) == 3 or (parts >> 3) == 2 {
+            # It was in work in the eighth before.
+        } elif (parts & 7) != max2(__udiv(left + 187, 188), 1) or ((parts >> 3) == 0) != ((parts & 7) == 1) {
+            wrong("the parts of a packet do not add up")
+        }
+        if ((mask & 0xFF) >> eighth) != (1 << (parts & 7)) - 1 { wrong("the parts of a packet have the wrong eighths") }
+        alloc n := min2(left, 188)
+        eh_split_buffer(n, 0)
+        hub_take(address, end, parts >> 3, n)
+        left -= n
+        parts -= 1
+        parts := (parts & 7) | ((parts & 7) == 0 ? 0 : ((parts & 7) == 1 ? 24 : 16))
+        if left == 0 { state := state & ~0x80 }
+        __poke32(eh_row_copy + 20, (__peek32(eh_row_copy + 20) & ~31) | parts)
+    } elif (state & 2) == 0 {
+        if ((mask >> eighth) & 1) == 0 { return wrong("the hub is asked before it was told to begin") }
+        hub_begin(address, end, left)
+        state := state | 2
+    } else {
+        if ((mask >> eighth) & 1) != 0 { return wrong("the hub is told to begin twice") }
+        alloc r := hub_give(address, end)
+        if r == R_LOST {
+            state := (state & ~0x82) | 0x40
+        } elif wire_len > left {
+            state := (state & ~0x82) | 0x10
+        } else {
+            left -= wire_len
+            eh_split_buffer(wire_len, 1)
+            if r == R_ACK { state := state & ~0x82 }
+        }
+        # In the last eighth that it may be asked, that is too late.
+        if (state & 0x80) != 0 and (((mask >> 8) & 0xFF) >> (eighth + 1)) == 0 { state := (state & ~0x82) | 0x04 }
+    }
+    state := (__peek32(eh_row_copy + 12) & 0x40000000) | (state & 0xBFFFFFFF)
+    return __poke32(eh_row_copy + 12, (state & ~0x03FF0000) | (left << 16))
+}
+
+# The next bytes of a packet for a slow device. The row notes how far it is.
+proc eh_split_buffer(n, into) {
+    alloc state := __peek32(eh_row_copy + 12)
+    alloc spot := __peek32(eh_row_copy + 16) & 4095
+    alloc page := (state >> 30) & 1
+    alloc i := 0
+    wire_len := n
+    if ((__peek32(eh_row_copy + 28) | __peek32(eh_row_copy + 32))) != 0 { wrong("an address above 4 GiB") }
+    loop i < n {
+        alloc part := min2(n - i, PAGE_SIZE - spot)
+        alloc at := (__peek32(eh_row_copy + 16 + page * 4) & -4096) | spot
+        if is_ours(at, part) == 0 { return 0 }
+        if into {
+            __memcpy(at, wire + i, part)
+        } else {
+            __memcpy(wire + i, at, part)
+        }
+        i += part
+        spot += part
+        if spot == PAGE_SIZE {
+            if page and i < n { wrong("a packet goes on behind the last page") }
+            spot := 0
+            page := 1
+        }
+    }
+    __poke32(eh_row_copy + 16, (__peek32(eh_row_copy + 16) & -4096) | spot)
+    return __poke32(eh_row_copy + 12, (state & 0xBFFFFFFF) | (page << 30))
+}
 
 # Read a head. What comes of it is written back in later steps.
 proc eh_hold(at) {
@@ -661,7 +940,22 @@ proc eh_hold(at) {
 }
 
 # 1: fetch the next descriptor. 2: move a packet. 3: write the head back. 4: and the descriptor.
+# 5: move a packet with a time. 6: write that back.
 proc eh_go_on() {
+    if eh_do == 5 {
+        eh_do := 6
+        return eh_row_packet()
+    }
+    if eh_do == 6 {
+        eh_do := 0
+        if eh_row_kind == 0 {
+            alloc spot := 4 + (eh_time & 7) * 4
+            if is_ours(eh_row_at, 92) { __poke32(eh_row_at + spot, __peek32(eh_row_copy + spot)) }
+        } elif is_ours(eh_row_at, 36) {
+            __memcpy(eh_row_at + 12, eh_row_copy + 12, 12)
+        }
+        return 0
+    }
     alloc token := __peek32(eh_copy + 24)
     alloc chars := __peek32(eh_copy + 4)
     if eh_do == 1 {
@@ -835,10 +1129,8 @@ proc hub_start(address, end, pid, toggle, most) {
         wrong("the hub still has something of this endpoint")
         return R_NAK
     }
-    alloc i := eh_from ? 2 : 0
-    loop i < (eh_from ? BUFFERS : 2) and Buffer(buffers + i * __sizeof(Buffer)).busy { i += 1 }
-    if i == (eh_from ? BUFFERS : 2) { return R_NAK }
-    alloc b := Buffer(buffers + i * __sizeof(Buffer))
+    alloc b := Buffer(hub_room(eh_from))
+    if b == 0 { return R_NAK }
     alloc d := Device(device_at(address))
     b.busy := 1
     b.address := address
@@ -853,8 +1145,137 @@ proc hub_start(address, end, pid, toggle, most) {
     b.result := R_NYET
     # Slow devices take their time.
     b.done := eh_time + 1 + (eh_from ? 1 + (d != 0 and d.speed == USB_LOW ? pick(2) : 0) : pick(12))
+    if eh_from and hub_ms == beats >> 3 {
+        # Sound and webcams are in its way.
+        b.done := eh_time + hub_bus(d != 0 and d.speed == USB_LOW ? 80 + most * 6 : 10 + most) - beats
+    }
     b.until := (eh_time | 7) + 1
     return R_ACK
+}
+
+proc hub_room(periodic) {
+    alloc i := periodic ? 2 : 0
+    loop i < (periodic ? BUFFERS : 2) {
+        if Buffer(buffers + i * __sizeof(Buffer)).busy == 0 { return buffers + i * __sizeof(Buffer) }
+        i += 1
+    }
+    return 0
+}
+
+# The hub moves one packet with a time after the other, beginning in the next eighth. Returns
+# the first eighth in which this one, of so many microseconds, is over.
+alloc hub_free         := 0
+alloc hub_ms           := 0               # the millisecond of the last one
+
+proc hub_bus(us) {
+    hub_free := max2((beats + 1) * 125, hub_free) + us
+    return __udiv(hub_free + 124, 125)
+}
+
+# A part of a packet with a time for a slow device. 0 all of it, 1 the first one, 3 the last.
+proc hub_take(address, end, which, n) {
+    hub_ms := beats >> 3
+    alloc b := Buffer(hub_buffer(address, end, 0))
+    if (which == 0 or which == 1) != (b == 0) { return wrong("the parts of a packet come in the wrong order") }
+    if b == 0 {
+        b := hub_room(1)
+        if b == 0 { return wrong("the hub has no room for one more packet") }
+        b.busy := 1
+        b.address := address
+        b.end := end
+        b.inward := 0
+        b.kind := 1
+        b.pid := PID_OUT
+        b.len := 0
+        b.asked := 0
+        b.result := R_NYET
+        b.until := (eh_time | 7) + 1
+        b.begin := 0
+        b.from := beats
+    } elif b.done != beats {
+        return wrong("a part of a packet does not follow on the one before")
+    }
+    __memcpy(b + Buffer.bytes + b.len, wire, n)
+    b.len += n
+    b.done := beats + 1
+    if which == 0 or which == 3 {
+        # The hub has begun when it had the first part.
+        alloc us := 10 + __udiv(b.len * 4, 5)
+        b.begin := max2((b.from + 1) * 125, hub_free)
+        hub_free := b.begin + us
+        b.done := 0
+    }
+    return 0
+}
+
+# Tell the hub to fetch a packet with a time from a slow device.
+proc hub_begin(address, end, most) {
+    hub_ms := beats >> 3
+    if hub_buffer(address, end, 1) != 0 { return wrong("the hub still has something of this endpoint") }
+    alloc b := Buffer(hub_room(1))
+    if b == 0 { return wrong("the hub has no room for one more packet") }
+    b.busy := 1
+    b.address := address
+    b.end := end
+    b.inward := 1
+    b.kind := 1
+    b.pid := PID_IN
+    b.most := most
+    b.given := 0
+    b.asked := 0
+    b.result := R_NYET
+    alloc us := 10 + __udiv(most * 4, 5)
+    hub_bus(us)
+    b.begin := hub_free - us
+    b.until := (eh_time | 7) + 1
+    return 0
+}
+
+# What the hub has got so far of a packet from a slow device: what came in one eighth. R_ACK
+# with the last of it, R_NAK when there is more to come.
+proc hub_give(address, end) {
+    alloc b := Buffer(hub_buffer(address, end, 1))
+    wire_len := 0
+    if b == 0 { return R_LOST }
+    if b.asked == 0 { return R_NAK }
+    if b.result != R_ACK {
+        b.busy := 0
+        return R_LOST
+    }
+    alloc us := beats * 125 - b.begin - 10
+    alloc here := min2(b.len, max2(__udiv(max2(us, 0) * 5, 4), 0))
+    if here - b.given > 200 { wrong("the hub has more than one answer can bring") }
+    wire_len := here - b.given
+    __memcpy(wire, b + Buffer.bytes + b.given, wire_len)
+    b.given := here
+    if here < b.len or us < 0 { return R_NAK }
+    b.busy := 0
+    return R_ACK
+}
+
+# Its part of the work: at the right time it moves the packet.
+proc hub_timed(b) {
+    b := Buffer(b)
+    if b.done != 0 and b.pid == PID_OUT and b.done < beats {
+        b.busy := 0
+        return wrong("the rest of a packet does not come")
+    }
+    if b.asked == 0 and b.begin != 0 and b.begin < (beats + 1) * 125 {
+        b.asked := 1
+        wire_len := b.len
+        if b.pid == PID_OUT { __memcpy(wire, b + Buffer.bytes, b.len) }
+        b.result := timed(b.address, b.end, b.pid, b.pid == PID_OUT ? 0 : b.most)
+        if b.pid == PID_IN {
+            b.len := wire_len
+            __memcpy(b + Buffer.bytes, wire, wire_len)
+        }
+        if b.pid == PID_OUT { b.busy := 0 }
+    }
+    if b.busy and ((eh_time - b.until) & 0x3FFF) < 0x2000 {
+        # Nobody comes for it any more. That can be when the endpoint was stopped.
+        b.busy := 0
+    }
+    return 0
 }
 
 # What the hub has begun goes on by itself.
@@ -862,6 +1283,11 @@ proc buffers_late() {
     alloc i := 0
     loop i < BUFFERS {
         alloc b := Buffer(buffers + i * __sizeof(Buffer))
+        if b.busy and b.kind == 1 {
+            hub_timed(b)
+            i += 1
+            continue
+        }
         if b.busy and b.result == R_NYET and ((eh_time - b.done) & 0x3FFF) < 0x2000 {
             wire_len := b.len
             if b.pid != PID_IN { __memcpy(wire, b + Buffer.bytes, b.len) }
@@ -922,6 +1348,7 @@ alloc oh_td            := 0
 alloc oh_done          := 0
 alloc oh_retires       := 0
 alloc oh_kind          := 0               # of the list that the endpoint is from
+alloc oh_timed         := 0               # one of those was in this list already
 
 proc oh_get(off) { return __peek32(oh_regs + off) }
 proc oh_put32(off, v) { return __poke32(oh_regs + off, v) }
@@ -986,7 +1413,10 @@ proc oh_step() {
     }
     if oh_do != 0 { return oh_go_on() }
     if oh_phase == 0 {
+        if lulled(1) { return 0 }
         now += 1000
+        beats += 1
+        oh_timed := 0
         oh_time := (oh_time + 1) & 0xFFFF
         oh_on := oh_get(4)
         oh_cursor := 0
@@ -1032,13 +1462,81 @@ proc oh_hold(at) {
     if is_ours(at, 16) == 0 { return 0 }
     __memcpy(oh_ed, at, 16)
     alloc head := __peek32(oh_ed + 8)
+    if (__peek32(oh_ed) & 0x8000) != 0 {
+        if oh_kind != 3 or (oh_on & 8) == 0 { wrong("a packet with a time is where those are not looked at") }
+        oh_kind := 1
+        oh_timed := 1
+    } elif oh_timed and (__peek32(oh_ed) & 0x4000) == 0 and oh_kind == 3 {
+        wrong("an interrupt behind packets with a time")
+    }
     if (__peek32(oh_ed) & 0x4000) != 0 or (head & 1) != 0 or (head & -16) == (__peek32(oh_ed + 4) & -16) { return 0 }
     oh_at := at
-    oh_do := 1
+    oh_do := oh_kind == 1 ? 5 : 1
     return 0
 }
 
+# Move a packet with a time, if that has come, or give it up when it is over.
+proc oh_timed_packet() {
+    alloc row := __peek32(oh_ed + 8) & -16
+    oh_do := 0
+    if is_ours(row, 32) == 0 { return 0 }
+    if (row & 31) != 0 { wrong("a packet with a time is at an odd place") }
+    __memcpy(oh_td, row, 32)
+    alloc flags := __peek32(oh_td)
+    alloc late := (oh_time - (flags & 0xFFFF)) & 0xFFFF
+    if late >= 0x8000 { return 0 }
+    if __lsr(flags, 28) != 15 { wrong("a packet with a time comes again") }
+    if (flags & 0x07000000) != 0 { wrong("more than one packet in a piece") }
+    oh_retires := 1
+    oh_do := 6
+    if late > 0 { return __poke32(oh_td, (flags & 0x0FFFFFFF) | (8 << 28)) }
+    alloc chars := __peek32(oh_ed)
+    alloc inward := ((chars >> 11) & 3) == 2
+    alloc address := chars & 127
+    alloc end := (chars >> 7) & 15
+    alloc most := (chars >> 16) & 0x7FF
+    alloc spot := __peek32(oh_td + 16) & 0xFFFF
+    alloc last := __peek32(oh_td + 12)
+    if (spot & 0xF000) != 0xE000 { wrong("a packet that begins on the second page, or is done") }
+    alloc at := (__peek32(oh_td + 4) & -4096) | (spot & 4095)
+    alloc len := last - at + 1
+    if __lsr(at, 12) != __lsr(last, 12) { len := PAGE_SIZE - (at & 4095) + (last & 4095) + 1 }
+    if len < 0 or len > most { return wrong("a packet of an odd length") }
+    alloc d := Device(device_at(address))
+    if d != 0 {
+        alloc p := Pipe(pipe_by(d, end * 2 + inward))
+        if d.speed != USB_FULL or (chars & 0x2000) != 0 { wrong("a device is asked at another speed than its own") }
+        if p != 0 and p.packet != most { wrong("the length of packets is wrong") }
+    }
+    if inward == 0 { oh_buffer(at, last, len, 0) }
+    alloc r := timed(address, end, inward ? PID_IN : PID_OUT, len)
+    alloc said := 0
+    if r == R_LOST { said := inward ? 0x5000 : 0 }
+    if inward and r == R_ACK {
+        if wire_len > len {
+            said := 0x8000 | len
+        } else {
+            alloc got := wire_len
+            oh_buffer(at, last, got, 1)
+            said := got | (got < len ? 0x9000 : 0)
+        }
+    }
+    __poke32(oh_td + 16, (__peek32(oh_td + 16) & 0xFFFF0000) | said)
+    return __poke32(oh_td, flags & 0x0FFFFFFF)
+}
+
 proc oh_go_on() {
+    if oh_do == 5 { return oh_timed_packet() }
+    if oh_do == 6 {
+        alloc row := __peek32(oh_ed + 8) & -16
+        alloc next := __peek32(oh_td + 8)
+        __poke32(oh_td + 8, oh_done)
+        oh_done := row
+        if is_ours(row, 32) { __memcpy(row, oh_td, 32) }
+        __poke32(oh_td + 8, next)
+        oh_do := 4
+        return 0
+    }
     if oh_do == 1 {
         if is_ours(__peek32(oh_ed + 8) & -16, 16) == 0 {
             oh_do := 0
@@ -1235,7 +1733,10 @@ proc uh_step() {
     }
     if uh_do != 0 { return uh_go_on() }
     if uh_phase == 0 {
+        if lulled(1) { return 0 }
         now += 1000
+        beats += 1
+        uh_queues := 0
         uh_time := (uh_time + 1) & 0x7FF
         uh_cursor := 1
         if is_ours(uh_lists, 4096) { uh_cursor := __peek32(uh_lists + (uh_time & 1023) * 4) }
@@ -1249,8 +1750,20 @@ proc uh_step() {
         uh_phase := 0
         return 0
     }
-    if (uh_cursor & 2) == 0 { wrong("something else than a queue is in the lists") }
     uh_turns -= 1
+    if (uh_cursor & 2) == 0 {
+        # A packet with a time, not in a queue.
+        if uh_queues { wrong("a packet with a time is behind the queues") }
+        uh_row_at := uh_cursor & -16
+        uh_cursor := 1
+        if is_ours(uh_row_at, 16) == 0 { return 0 }
+        __memcpy(uh_td, uh_row_at, 16)
+        uh_cursor := __peek32(uh_td)
+        if (__peek32(uh_td + 4) & 0x02000000) == 0 { wrong("a packet without a time is not in a queue") }
+        if (__peek32(uh_td + 4) & 0x00800000) != 0 { uh_do := 5 }
+        return 0
+    }
+    uh_queues := 1
     uh_at := uh_cursor & -16
     if is_ours(uh_at, 16) == 0 {
         uh_cursor := 1
@@ -1263,6 +1776,27 @@ proc uh_step() {
 }
 
 alloc uh_packets       := 0
+alloc uh_queues        := 0
+
+proc uh_timed_packet() {
+    alloc state := __peek32(uh_td + 4)
+    alloc what := __peek32(uh_td + 8)
+    alloc at := __peek32(uh_td + 12)
+    alloc most := ((what >> 21) + 1) & 0x7FF
+    alloc inward := (what & 255) == 0x69
+    if inward == 0 and (what & 255) != 0xE1 { wrong("a packet of no kind") }
+    if (state & 0x04000000) != 0 { wrong("a device is asked at another speed than its own") }
+    if most > 0 and is_ours(at, most) == 0 { return 0 }
+    wire_len := most
+    if inward == 0 { __memcpy(wire, at, most) }
+    alloc r := timed((what >> 8) & 127, (what >> 15) & 15, inward ? PID_IN : PID_OUT, most)
+    state := state & ~0x00800000
+    if inward == 0 { return __poke32(uh_td + 4, (state & ~0x7FF) | ((most - 1) & 0x7FF)) }
+    if r == R_LOST { return __poke32(uh_td + 4, state | 0x00040000) }
+    if wire_len > most { return __poke32(uh_td + 4, state | 0x00100000) }
+    __memcpy(at, wire, wire_len)
+    return __poke32(uh_td + 4, (state & ~0x7FF) | ((wire_len - 1) & 0x7FF))
+}
 
 proc uh_go_on() {
     if uh_do == 1 {
@@ -1272,6 +1806,15 @@ proc uh_go_on() {
         __memcpy(uh_td, uh_row_at, 16)
         if (__peek32(uh_td + 4) & 0x00800000) == 0 or uh_packets == 0 { return 0 }
         uh_do := 2
+        return 0
+    }
+    if uh_do == 5 {
+        uh_do := 6
+        return uh_timed_packet()
+    }
+    if uh_do == 6 {
+        uh_do := 0
+        if is_ours(uh_row_at, 16) { __poke32(uh_row_at + 4, __peek32(uh_td + 4)) }
         return 0
     }
     if uh_do == 2 {
@@ -1351,6 +1894,7 @@ proc bell(p) {
     alloc flags := hal_irq_save()
     alloc m := Move(p.first)
     loop m != 0 {
+        if m.rung == 0 { m.beat := beats }
         m.rung := 1
         m := m.next
     }
@@ -1363,7 +1907,7 @@ proc describe(p, ctx) {
     p := Pipe(p)
     alloc kind := p.kind == 0 ? 4 : p.kind + p.inward * 4
     __poke32(ctx, p.every << 16)
-    __poke32(ctx + 4, (3 << 1) | (kind << 3) | (p.packet << 16))
+    __poke32(ctx + 4, (3 << 1) | (kind << 3) | (p.burst << 8) | (p.packet << 16))
     return __poke64(ctx + 8, ring_next(p + Pipe.ring))
 }
 
@@ -1397,6 +1941,7 @@ proc pipe_new(d, n, number, kind, packet, every) {
     return p
 }
 alloc RING             := 64
+alloc with_time        := 0               # some endpoints of this round are for sound and webcams
 
 proc slot_new(d) {
     d := Device(d)
@@ -1427,6 +1972,11 @@ proc slot_new(d) {
 
 proc some_packet(d, kind) {
     alloc speed := Device(d).speed
+    if kind == 1 {
+        # As much as a webcam, or as a microphone.
+        if speed == USB_HIGH { return 8 + pick(pick(2) ? 1017 : 200) }
+        return 8 + pick(pick(3) == 0 ? 1016 : 200)
+    }
     if speed == USB_LOW { return 1 + pick(8) }
     if kind == 3 { return 1 + pick(speed == USB_HIGH ? 1024 : 64) }
     return speed == USB_HIGH ? 512 : 8 << pick(4)
@@ -1443,7 +1993,15 @@ proc configure(d) {
         alloc number := 2 + pick(8)
         if pipe_by(d, number) == 0 and n < PIPES {
             alloc kind := d.speed == USB_LOW or pick(3) == 0 ? 3 : 2
-            alloc p := pipe_new(d, n, number, kind, some_packet(d, kind), kind == 3 ? (d.speed == USB_HIGH ? pick(9) : 3 + pick(7)) : 0)
+            if d.speed != USB_LOW and with_time and pick(2) { kind := 1 }
+            alloc every := kind == 2 ? 0 : (d.speed == USB_HIGH ? pick(9) : 3 + pick(7))
+            alloc p := Pipe(pipe_new(d, n, number, kind, some_packet(d, kind), every))
+            if kind == 1 {
+                if d.speed == USB_HIGH { p.burst := pick(3) }
+                p.times := kcalloc(256 * 8)
+                p.step := model == UO_EHCI ? 1 << every : 1 << (every - 3)
+                p.before := -1
+            }
             describe(p, input + (number + 1) * 32)
             mask := mask | (1 << number)
         }
@@ -1461,6 +2019,7 @@ proc configure(d) {
             if p.open {
                 if uo_end(controller, d.slot, p.number) != 0 { wrong("some endpoints are open, and others are not") }
                 dma_free(p.trbs, PAGE_SIZE)
+                kfree(p.times)
             }
             p.open := 0
             n += 1
@@ -1492,7 +2051,204 @@ proc move_free(m) {
 # Where the byte at a place of a transfer is in memory.
 proc move_byte(m, i) {
     m := Move(m)
-    return m.apart ? __peek64(m.page + (i >> 12) * 8) + (i & 4095) : m.page + m.answer_off + i
+    i += m.answer_off
+    return m.apart ? __peek64(m.page + (i >> 12) * 8) + (i & 4095) : m.page + i
+}
+
+# Ask for the next packet of an endpoint whose packets have a time.
+proc ask_timed(p) {
+    p := Pipe(p)
+    alloc most := p.packet * (p.burst + 1)
+    alloc m := Move(kcalloc(__sizeof(Move)))
+    m.pipe := p
+    m.bytes := p.inward and pick(8) != 0 ? most : 4 + pick(most - 3)
+    if pick(30) == 0 { m.bytes := 0 }
+    if p.inward and m.bytes < most { m.bytes := most }
+    m.answer_off := pick(3) == 0 ? pick(PAGE_SIZE) : __umod(p.newest * most, PAGE_SIZE)
+    m.pages := (m.answer_off + m.bytes + 4095) >> 12
+    if m.pages == 0 { m.pages := 1 }
+    m.apart := pick(2)
+    if m.apart {
+        m.page := kcalloc(m.pages * 8)
+        alloc i := 0
+        loop i < m.pages {
+            __poke64(m.page + i * 8, dma_alloc(PAGE_SIZE))
+            i += 1
+        }
+    } else {
+        m.page := dma_alloc(m.pages * PAGE_SIZE)
+    }
+    alloc flags := hal_irq_save()
+    p.newest += 1
+    m.from := p.newest
+    if p.inward == 0 and m.bytes > 0 {
+        alloc i := 0
+        loop i < 4 {
+            __poke8(move_byte(m, i), (m.from >> (i * 8)) & 255)
+            i += 1
+        }
+        loop i < m.bytes {
+            __poke8(move_byte(m, i), byte_at(p, m.from * 5 + i))
+            i += 1
+        }
+    }
+    alloc ring := p + Pipe.ring
+    m.trb := p.trbs + __peek64(ring + XR_AT) * 16
+    alloc at := 0
+    loop 1 {
+        alloc part := m.apart ? min2(m.bytes - at, PAGE_SIZE - ((m.answer_off + at) & (PAGE_SIZE - 1))) : m.bytes - at
+        alloc more := at + part < m.bytes
+        alloc bits := ((at == 0 ? TRB_ISOCH : TRB_NORMAL) << 10) | (more ? TRB_CHAIN : TRB_IOC) | TRB_SOON
+        if p.inward { bits := bits | TRB_SAY_SHORT }
+        trb_put(ring, m.bytes > 0 ? move_byte(m, at) : 0, part, bits)
+        if more and __peek64(ring + XR_AT) == 0 {
+            alloc link := p.trbs + (RING - 1) * 16 + 12
+            __poke32(link, __peek32(link) | TRB_CHAIN)
+        }
+        m.count += 1
+        at += part
+        if more == 0 { break }
+    }
+    if p.first == 0 {
+        p.first := m
+        p.since := now
+    } else {
+        alloc last := Move(p.last)
+        last.next := m
+    }
+    p.last := m
+    hal_irq_restore(flags)
+    total_moves += 1
+    return 1
+}
+
+# News of one of those. What came of it is told once, and in the order of the ring.
+proc news_timed(p, trb, cc, left) {
+    p := Pipe(p)
+    alloc d := p.dev
+    if trb == 0 {
+        if cc != (p.inward ? CC_FULL : CC_DRY) { wrong("news without a record") }
+        return 0
+    }
+    alloc m := Move(p.first)
+    if m == 0 { return wrong("news of a packet that nobody has asked for") }
+    p.since := now
+    alloc at := m.trb
+    alloc before := 0
+    alloc i := 0
+    loop at != trb and i < m.count {
+        before += __peek32(at + 8) & 0x1FFFF
+        at := trb_next(p, at)
+        i += 1
+    }
+    if i == m.count { return wrong("news of another packet than the first") }
+    alloc size := __peek32(trb + 8) & 0x1FFFF
+    if left < 0 or left > size { return wrong("more is missing than there was") }
+    alloc got := before + size - left
+    if cc != CC_OK and cc != CC_SHORT {
+        total_errors += 1
+        if got != 0 { wrong("a packet has failed, and brought something") }
+        if cc != CC_LOST or (rough == 0 and d.there) {
+            wrong("a packet with a time fails for nothing")
+            show("of kind", cc)
+            show("  every", p.every)
+            show("  length", m.bytes)
+        }
+        p.before := -1
+    } else {
+        if (cc == CC_SHORT) != (got < m.bytes) { wrong("it is not said that less has come") }
+        if p.inward == 0 and got < m.bytes { wrong("a packet to the device was not sent as a whole") }
+        alloc n := m.from
+        if p.inward and got >= 4 {
+            n := 0
+            i := 4
+            loop i > 0 {
+                i -= 1
+                n := (n << 8) | __peek8(move_byte(m, i))
+            }
+            i := 4
+            loop i < got {
+                if __peek8(move_byte(m, i)) != byte_at(p, n * 5 + i) {
+                    wrong("a packet with a time brings a wrong byte")
+                    i := got
+                }
+                i += 1
+            }
+            if n <= p.past { wrong("a packet with a time comes twice") }
+            if rough == 0 and p.before >= 0 and n > p.past + 1 + p.tiny { wrong("a packet from the device is lost") }
+            p.past := n
+            p.tiny := 0
+        } elif p.inward {
+            p.tiny := p.tiny + 1
+        }
+        if p.inward ? got >= 4 : (m.bytes >= 4 and rough == 0 and d.there) { on_time(p, m, n) }
+        total_timed += 1
+    }
+    p.first := m.next
+    if p.first == 0 { p.last := 0 }
+    move_free(m)
+    if pick(8) == 0 { bell(p) }
+    return 0
+}
+
+# Was it moved in its interval? `n` is the number that the device knows it by.
+proc on_time(p, m, n) {
+    p := Pipe(p)
+    m := Move(m)
+    if p.inward == 0 and n > p.met { return wrong("the device has not got a packet with a time") }
+    alloc at := __peek64(p.times + (n & 255) * 8)
+    alloc ms := model == UO_EHCI ? 8 : 1
+    alloc fine := model == UO_EHCI and p.dev.speed != USB_HIGH ? 3 : 0
+    if p.before >= 0 {
+        alloc right := p.before_at + (m.from - p.before) * p.step
+        if (at >> fine) < (right >> fine) { wrong("a packet with a time comes too early") }
+        if (at >> fine) > (right >> fine) {
+            # That may be when it was not there in time.
+            total_gaps += 1
+            if m.rung and right - p.step * (m.from - p.before - 1) > m.beat + 5 * ms + p.step {
+                wrong("a packet with a time comes too late")
+                show("  every", p.every)
+                show("  right", right)
+                show("  was", at)
+                show("  asked", m.beat)
+            }
+        }
+    }
+    p.before := m.from
+    p.before_at := at
+    return 0
+}
+
+# Stop one of those. What was moved until then is told, and nothing else was moved.
+proc stop_timed(p) {
+    p := Pipe(p)
+    alloc d := p.dev
+    if (__peek32(uo_context(controller, d.slot, p.number)) & 7) == 3 { return bell(p) }
+    total_stops += 1
+    if command(TRB_STOP_EP, d, p.number, 0) != CC_OK { return wrong("an endpoint does not stop") }
+    p.state := 3
+    alloc quiet := p.since
+    usb_sleep(1 + pick(2))
+    if p.since != quiet { wrong("an endpoint is not still after it has stopped") }
+    alloc m := Move(p.first)
+    if rough == 0 and d.there and p.inward == 0 and m != 0 and p.met >= m.from { wrong("a packet with a time was moved, and nobody says so") }
+    if rough == 0 and d.there and p.inward and p.met != p.past + p.tiny { wrong("a packet from the device was fetched, and nobody says so") }
+    if pick(2) {
+        forget_moves(p)
+        p.last := 0
+        if command(TRB_MOVE_EP, d, p.number, ring_next(p + Pipe.ring)) != CC_OK { wrong("an endpoint cannot go on elsewhere") }
+    }
+    p.before := -1
+    p.state := 1
+    p.since := now
+    # Whoever waits for it is asked anew.
+    m := Move(p.first)
+    loop m != 0 {
+        m.rung := 0
+        m := m.next
+    }
+    bell(p)
+    return 0
 }
 
 # Ask for one more transfer.
@@ -1507,6 +2263,18 @@ proc ask(p) {
         other := other.next
     }
     if waiting > RING - 24 { return 0 }
+    if p.kind == 1 {
+        # Mostly a few at once, so that the next one is there in time.
+        alloc n := 1 + pick(20)
+        # Memory is not used again in a round.
+        loop n > 0 and waiting < RING - 24 and pages_at < 1 << 23 and heap_at < 1 << 19 {
+            ask_timed(p)
+            waiting += Move(p.last).count
+            n -= 1
+        }
+        if pick(8) != 0 { bell(p) }
+        return 1
+    }
 
     alloc m := Move(kcalloc(__sizeof(Move)))
     m.pipe := p
@@ -1617,6 +2385,7 @@ proc usb_on_transfer(dev, endpoint, trb, cc, left) {
     }
     alloc p := Pipe(pipe_by(d, endpoint))
     if p == 0 { return wrong("news of an endpoint that is not open") }
+    if p.kind == 1 { return news_timed(p, trb, cc, left) }
     alloc m := Move(p.first)
     if m == 0 { return wrong("news of a transfer that nobody has asked for") }
     p.since := now
@@ -1732,6 +2501,7 @@ proc mend(p) {
 
 proc stop(p) {
     p := Pipe(p)
+    if p.kind == 1 { return stop_timed(p) }
     alloc d := p.dev
     # One that stands still already cannot be stopped.
     if (__peek32(uo_context(controller, d.slot, p.number)) & 7) == 3 { return bell(p) }
@@ -1819,6 +2589,7 @@ proc slot_free(d) {
         if p.open {
             forget_moves(p)
             dma_free(p.trbs, PAGE_SIZE)
+            kfree(p.times)
         }
         p.open := 0
         n += 1
@@ -1862,6 +2633,12 @@ proc round(n) {
     model := 1 + pick(3)
     rough := pick(2)
     quick := 2 + pick(20)
+    with_time := pick(2)
+    slowly := 0
+    lull := 0
+    hub_free := 0
+    hub_ms := -1
+    beats := 0
     __memset(devices, 0, DEVICES * __sizeof(Device))
     __memset(pipes, 0, DEVICES * PIPES * __sizeof(Pipe))
     __memset(buffers, 0, BUFFERS * __sizeof(Buffer))
@@ -1935,6 +2712,11 @@ proc round(n) {
         i += 1
     }
 
+    if with_time {
+        slowly := 150
+        quick := 8 + pick(20)
+    }
+
     # Everything at once.
     alloc turns := 100 + pick(300)
     alloc pull_at := pick(3) == 0 ? pick(turns) : -1
@@ -1956,7 +2738,7 @@ proc round(n) {
                 slot_free(d)
             }
         }
-        i := pick(30)
+        i := pick(with_time ? 600 : 30)
         loop i > 0 {
             i -= 1
             step()
@@ -2021,7 +2803,7 @@ proc main(stack) {
     settings := room(PAGE_SIZE, 3)
     devices := room(PAGE_SIZE, 3)
     pipes := room(1 << 16, 3)
-    buffers := room(PAGE_SIZE, 3)
+    buffers := room(PAGE_SIZE * 16, 3)
     wire := room(PAGE_SIZE, 3)
     eh_ports := room(PAGE_SIZE, 3)
     eh_copy := eh_ports + 64
@@ -2031,6 +2813,7 @@ proc main(stack) {
     uh_td := eh_ports + 352
     uh_ports := eh_ports + 384
     oh_regs := eh_ports + 1024
+    eh_row_copy := eh_ports + 512
     hub := devices
     alloc n := 0
     loop n < rounds and faults < 20 {
@@ -2058,6 +2841,10 @@ proc main(stack) {
     put_int(total_stops)
     put(" refused ")
     put_int(total_refused)
+    put(" timed ")
+    put_int(total_timed)
+    put(" gaps ")
+    put_int(total_gaps)
     put("\nrounds ")
     put_int(n)
     put(" faults ")

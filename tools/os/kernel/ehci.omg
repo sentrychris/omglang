@@ -19,7 +19,7 @@
 # that, a head names the hub, and the controller asks twice: one packet that starts the slow
 # transfer (start split), and some that fetch what came of it (complete split).
 #
-# Not here: sound (isochronous transfers).
+# Sound and webcams are in ehci_iso.omg.
 
 # === Registers (BAR 0) ======================================================
 
@@ -120,7 +120,6 @@ proc eh_order(hc, set, clear) {
 
 proc eh_open(e) {
     e := OldEnd(e)
-    if e.kind == 1 { return 0 }
     e.hard := e.page
     e.setups := e.page + EH_SETUPS
     e.rows := e.page + EH_ROWS
@@ -155,29 +154,37 @@ proc eh_open(e) {
 # which eighths a transfer starts, and above them in which the hub is asked what came of it.
 # 0 when there is no time left.
 #
-# The hub passes a packet on in the eighth after the start, and it takes slow devices some
-# 0.1 ms to answer. So it is asked in the second, third and fourth eighth after the start.
+# The hub passes a packet on in the eighth after the start, or later when it has others to
+# pass on, and it takes slow devices some 0.1 ms to answer. So a transfer starts in the first
+# eighth, and the hub is asked from the third to the seventh, until it has the answer. The last
+# one stays free for leaving the timetable (eh_wait_end).
 proc eh_take_time(e) {
     e := OldEnd(e)
-    alloc fast := e.speed == USB_HIGH
-    alloc bytes := e.packet * (e.burst + 1)
-    alloc load := fast ? 3 * (e.burst + 1) + __udiv(bytes, 50) : 4 + __udiv(bytes, 50)
     alloc often := 1                            # how many times in a millisecond
-    alloc starts := 8
-    if fast and e.every < 3 {
-        starts := 1 << e.every
-        often := 8 >> e.every
-    }
-    if fast == 0 { starts := 4 }
-    if uo_take_time(e, load * often) == 0 { return 0 }
+    if e.speed == USB_HIGH and e.every < 3 { often := 8 >> e.every }
+    if e.speed != USB_HIGH and e.kind == 1 { often := 8 }
+    if uo_take_time(e, eh_load(e) * often) == 0 { return 0 }
+    e.mask := eh_fits(e, e.branch)
+    eh_count_time(e, e.mask, eh_load(e))
+    return e.mask
+}
+
+# The bits that would do for this branch of the timetable: those of the emptiest eighths. 0 if
+# there are none.
+proc eh_fits(e, branch) {
+    e := OldEnd(e)
+    if e.hub != 0 and ei_hub_has_time(e, branch) == 0 { return 0 }
+    alloc fast := e.speed == USB_HIGH
+    alloc starts := fast ? 1 << min2(e.every, 3) : 1
     alloc fine := OldHost(__peek64(e.hc + HC_OWN)).loads + 32 * 4
+    alloc load := eh_load(e)
     alloc best := 0
     alloc least := EH_EIGHTH_MOST + 1
     alloc s := 0
     loop s < starts {
         alloc mask := eh_mask(e, s)
         alloc most := 0
-        alloc ms := e.branch
+        alloc ms := branch
         loop ms < 32 {
             alloc i := 0
             loop i < 8 {
@@ -186,23 +193,26 @@ proc eh_take_time(e) {
             }
             ms += 1 << e.level
         }
-        if most < least {
+        if mask != 0 and most < least {
             best := mask
             least := most
         }
         s += 1
     }
-    if best == 0 {
-        uo_give_time(e)
-        return 0
-    }
-    eh_count_time(e, best, load)
     return best
+}
+
+# Microseconds of each eighth in which it has something to do.
+proc eh_load(e) {
+    e := OldEnd(e)
+    alloc packets := e.burst + 1
+    if e.speed == USB_HIGH { return 3 * packets + __udiv(e.packet * packets, 50) }
+    return 4 + __udiv(min2(e.packet, EI_SPLIT_PART), 50)
 }
 
 proc eh_mask(e, start) {
     e := OldEnd(e)
-    if e.speed != USB_HIGH { return (0x1C01 << start) & 0xFFFF }
+    if e.speed != USB_HIGH { return e.kind == 1 ? ei_split_mask(e) : 0x7C01 }
     if e.every == 0 { return 0xFF }
     if e.every == 1 { return 0x55 << start }
     if e.every == 2 { return 0x11 << start }
@@ -226,10 +236,7 @@ proc eh_count_time(e, mask, load) {
 }
 
 proc eh_give_time(e) {
-    e := OldEnd(e)
-    alloc bytes := e.packet * (e.burst + 1)
-    alloc load := e.speed == USB_HIGH ? 3 * (e.burst + 1) + __udiv(bytes, 50) : 4 + __udiv(bytes, 50)
-    return eh_count_time(e, __peek32(e.hard + QH_CAPS) & 0xFFFF, 0 - load)
+    return eh_count_time(e, OldEnd(e).mask, 0 - eh_load(e))
 }
 
 proc eh_aim(e, anew) {
@@ -346,7 +353,7 @@ proc eh_list(e) {
 # There is something to do for an endpoint. The controller may be resting (eh_watch).
 proc eh_wake(e) {
     e := OldEnd(e)
-    if e.kind == 3 { return eh_run(e.hc, EH_CMD_TIMES, EH_STS_TIMES) }
+    if (e.kind & 1) != 0 { return eh_run(e.hc, EH_CMD_TIMES, EH_STS_TIMES) }
     alloc own := OldHost(__peek64(e.hc + HC_OWN))
     own.idle := pit_ticks
     return eh_run(e.hc, EH_CMD_CIRCLE, EH_STS_CIRCLE)
@@ -448,7 +455,7 @@ proc eh_watch(hc) {
     alloc own := OldHost(__peek64(hc + HC_OWN))
     alloc e := own.ends
     loop e != 0 {
-        if e.kind != 3 and e.count > 0 {
+        if (e.kind & 1) == 0 and e.count > 0 {
             own.idle := pit_ticks
             return 0
         }

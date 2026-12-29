@@ -1,0 +1,238 @@
+# tools/os/kernel/ehci_iso.omg
+#
+# Isochronous transfers on EHCI controllers: the rows for old_iso.omg, which stand in the
+# lists for each millisecond, in front of the heads for interrupts.
+#
+# For a fast device a row (iTD) is for a whole millisecond, with a packet for each eighth of it
+# and seven pages that these share. A packet can lie on two pages, so eight packets from
+# different places can need more than seven. So there are three rows for each millisecond here,
+# with up to three packets in each.
+#
+# For a slow device behind a hub that translates, a row (siTD) is one packet, moved in parts
+# of 188 bytes, which is what fits into an eighth of a millisecond at 12 Mbit/s. On the way to
+# the device the hub gets a part in each eighth. On the way back it is told to begin, and asked
+# in all eighths from the second one after that for what it has so far. All of this has to
+# happen within one millisecond, together with what other slow devices need, so a slow device
+# cannot have packets of more than 860 bytes here. Webcams that slow have settings with smaller
+# ones.
+
+alloc EI_IS_FAST       := 0               # in a link: to a row of the first kind,
+alloc EI_IS_SPLIT      := 4               # or of the second
+
+alloc EI_FAST_SIZE     := 128
+alloc EI_SPLIT_SIZE    := 64
+alloc EI_PLACES        := 64
+alloc EI_WINDOW        := 64              # ms, with three rows for each
+alloc EI_WINDOW_USED   := 56
+
+# A row for a fast device.
+alloc IT_PACKETS       := 4               # 8 x 4 bytes
+alloc IT_PAGES         := 36              # 7 x 4 bytes
+alloc IT_PAGES_HIGH    := 64
+alloc IT_USED          := 96              # ours: how many pages
+alloc IT_ACTIVE        := 0x80000000
+alloc IT_TOO_SLOW      := 0x40000000
+alloc IT_BABBLE        := 0x20000000
+alloc IT_GARBLED       := 0x10000000
+
+# A row for a slow one.
+alloc SI_CHARS         := 4
+alloc SI_MASK          := 8
+alloc SI_STATE         := 12
+alloc SI_PAGES         := 16              # 2 x 4 bytes
+alloc SI_BACK          := 24
+alloc SI_PAGES_HIGH    := 28
+alloc SI_ACTIVE        := 0x80
+alloc SI_FAILED        := 0x40            # says the hub
+alloc SI_TOO_SLOW      := 0x20
+alloc SI_BABBLE        := 0x10
+alloc SI_GARBLED       := 0x08
+alloc SI_MISSED        := 0x04
+alloc EI_SPLIT_PART    := 188
+alloc EI_HUB_MOST      := 700             # microseconds of a millisecond, for all slow devices
+alloc EI_HUB_MOST_BOTH := 600             # and with interrupts among them
+
+proc ei_type(e) {
+    if uo_kind(e) != UO_EHCI { return 0 }
+    return OldEnd(e).speed == USB_HIGH ? EI_IS_FAST : EI_IS_SPLIT
+}
+
+# Several packets of this endpoint share a row.
+proc ei_shares(e) {
+    e := OldEnd(e)
+    return e.speed == USB_HIGH and e.every < 3
+}
+
+proc ei_open(e) {
+    e := OldEnd(e)
+    e.places := EI_PLACES
+    e.stride := e.speed == USB_HIGH ? EI_FAST_SIZE : EI_SPLIT_SIZE
+    alloc rows := EI_PLACES
+    if ei_shares(e) {
+        e.places := OI_PLACES
+        e.ahead := EI_WINDOW_USED * 8
+        rows := EI_WINDOW * 3
+    }
+    e.spare_size := rows * e.stride
+    e.spare := dma_alloc(e.spare_size)
+    if e.spare == 0 { return 0 }
+    e.rows := e.spare
+    return eh_take_time(e) != 0
+}
+
+# In which eighths a slow device's packet is moved: the parts that go out, or the beginning,
+# and above them when the hub is asked. 0 if that takes too long.
+proc ei_split_mask(e) {
+    e := OldEnd(e)
+    alloc parts := ei_parts(e.packet)
+    if e.inward == 0 { return (1 << parts) - 1 }
+    return parts <= 5 ? 0xFC01 : 0
+}
+
+proc ei_parts(len) {
+    return max2(__udiv(len + EI_SPLIT_PART - 1, EI_SPLIT_PART), 1)
+}
+
+# All slow devices behind a hub share the 12 Mbit/s of its translator, which moves one packet
+# after the other, from the second eighth of a millisecond on. Has it enough time for one more,
+# in the milliseconds of this branch? A packet has to be over before the hub is asked for the
+# last time, which is one eighth earlier for interrupts (eh_mask). In a millisecond without
+# sound or a webcam nothing is counted: a keyboard sends much less than it could.
+proc ei_hub_has_time(e, branch) {
+    e := OldEnd(e)
+    alloc ms := branch
+    loop ms < 32 {
+        alloc load := uo_slow_load(e)
+        alloc timed := e.kind == 1
+        alloc asked := e.kind == 3
+        alloc other := OldHost(__peek64(e.hc + HC_OWN)).ends
+        loop other != 0 {
+            if other.hub == e.hub and other.load != 0 and ((ms - other.branch) & ((1 << other.level) - 1)) == 0 {
+                load += uo_slow_load(other)
+                if other.kind == 1 { timed := 1 }
+                if other.kind == 3 { asked := 1 }
+            }
+            other := other.next
+        }
+        if timed != 0 and load > (asked != 0 ? EI_HUB_MOST_BOTH : EI_HUB_MOST) { return 0 }
+        ms += 1 << e.level
+    }
+    return 1
+}
+
+proc ei_row(e, place) {
+    e := OldEnd(e)
+    if ei_shares(e) == 0 { return e.rows + place * e.stride }
+    return e.rows + __umod(ei_share(e, place), EI_WINDOW * 3) * EI_FAST_SIZE
+}
+
+# The number of the row that a packet shares with others, counted from the start of time.
+proc ei_share(e, place) {
+    alloc when := OldPiece(uo_piece(e, place)).when
+    return (when >> 3) * 3 + __udiv(when & 7, 3)
+}
+
+proc ei_put(e, place, len, when) {
+    e := OldEnd(e)
+    alloc row := ei_row(e, place)
+    alloc one := __peek64(uo_at)
+    alloc two := __peek64(uo_at + 8)
+    alloc over := (one & (PAGE_SIZE - 1)) + len > PAGE_SIZE
+    alloc new := __peek32(row + e.stride - 4) == 0
+    alloc way := e.inward != 0
+    if new { __memset(row, 0, e.stride) }
+    if e.speed != USB_HIGH {
+        alloc parts := way ? 0 : ei_parts(len)
+        alloc mask := way ? e.mask : (1 << parts) - 1
+        __poke32(row + SI_CHARS, e.address | (__lsr(e.number, 1) << 8) | (e.hub << 16) | (e.hub_port << 24) | (way << 31))
+        __poke32(row + SI_MASK, mask)
+        __poke32(row + SI_STATE, (len << 16) | SI_ACTIVE)
+        __poke32(row + SI_PAGES, one & 0xFFFFFFFF)
+        # How many parts go out, and whether the first one is all of it.
+        __poke32(row + SI_PAGES + 4, (two & 0xFFFFF000) | (parts > 1 ? 8 : 0) | parts)
+        __poke32(row + SI_BACK, EH_NOTHING)
+        __poke32(row + SI_PAGES_HIGH, __lsr(one, 32))
+        __poke32(row + SI_PAGES_HIGH + 4, __lsr(two, 32))
+        return oi_put_in(e, row, when >> 3)
+    }
+    alloc used := __peek32(row + IT_USED)
+    alloc page := used
+    if used > 0 {
+        alloc last := (__peek32(row + IT_PAGES + (used - 1) * 4) & -4096) | (__peek32(row + IT_PAGES_HIGH + (used - 1) * 4) << 32)
+        if last == (one & -4096) { page := used - 1 }
+    }
+    if page + over > 6 { return 0 }
+    if used == 0 {
+        # What the first three pages say besides.
+        __poke32(row + IT_PAGES, e.address | (__lsr(e.number, 1) << 8))
+        __poke32(row + IT_PAGES + 4, e.packet | (way << 11))
+        __poke32(row + IT_PAGES + 8, e.burst + 1)
+    }
+    if page == used { ei_page(row, page, one) }
+    if over { ei_page(row, page + 1, two) }
+    __poke32(row + IT_USED, page + 1 + over)
+    __mfence()
+    __poke32(row + IT_PACKETS + (when & 7) * 4, IT_ACTIVE | (len << 16) | (page << 12) | (one & (PAGE_SIZE - 1)))
+    return new ? oi_put_in(e, row, when >> 3) : 1
+}
+
+# The number of the lowest bit.
+proc ei_first(mask) {
+    alloc n := 0
+    loop ((mask >> n) & 1) == 0 { n += 1 }
+    return n
+}
+
+proc ei_page(row, n, at) {
+    __poke32(row + IT_PAGES + n * 4, (__peek32(row + IT_PAGES + n * 4) & 0xFFF) | (at & 0xFFFFF000))
+    return __poke32(row + IT_PAGES_HIGH + n * 4, __lsr(at, 32))
+}
+
+proc ei_seen(e, place) {
+    e := OldEnd(e)
+    alloc row := ei_row(e, place)
+    alloc piece := OldPiece(uo_piece(e, place))
+    alloc left := 0
+    alloc cc := CC_OK
+    if e.speed != USB_HIGH {
+        alloc state := __peek32(row + SI_STATE)
+        if (state & SI_ACTIVE) != 0 { return -1 }
+        left := __lsr(state, 16) & 0x3FF
+        if (state & SI_BABBLE) != 0 {
+            cc := CC_BABBLE
+        } elif (state & SI_TOO_SLOW) != 0 {
+            cc := CC_BAD_DATA
+        } elif (state & (SI_FAILED | SI_GARBLED)) != 0 {
+            cc := CC_LOST
+        } elif (state & SI_MISSED) != 0 {
+            cc := CC_MISSED
+        }
+    } else {
+        alloc state := __peek32(row + IT_PACKETS + (piece.when & 7) * 4)
+        if (state & IT_ACTIVE) != 0 { return -1 }
+        left := piece.len - (__lsr(state, 16) & 0xFFF)
+        if (state & IT_BABBLE) != 0 {
+            cc := CC_BABBLE
+        } elif (state & IT_TOO_SLOW) != 0 {
+            cc := CC_BAD_DATA
+        } elif (state & IT_GARBLED) != 0 {
+            cc := CC_LOST
+        }
+    }
+    # What went out is all or nothing, and what is garbled is of no use.
+    if e.inward == 0 { left := 0 }
+    uo_left := cc == CC_OK ? min2(max2(left, 0), piece.len) : piece.len
+    return cc
+}
+
+proc ei_clear(e, place) {
+    e := OldEnd(e)
+    alloc row := ei_row(e, place)
+    if ei_shares(e) {
+        alloc when := OldPiece(uo_piece(e, place)).when
+        __poke32(row + IT_PACKETS + (when & 7) * 4, 0)
+        # The row stays for as long as a later packet is in it.
+        if place == e.first and e.count > 1 and ei_share(e, uo_place(e, 1)) == ei_share(e, place) { return 0 }
+    }
+    return oi_take_out(e, row)
+}
