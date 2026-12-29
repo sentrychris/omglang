@@ -1,4 +1,4 @@
-<!-- Translated from English page 90bbb40c. -->
+<!-- Translated from English page a955b7d9. -->
 
 # Instalacja
 
@@ -49,6 +49,11 @@ jeden z nich. Także pulpit może uruchomić je ponownie, tam gdzie się go wył
 
 Uruchom komputer z pendrive’a, otwórz „Instalacja OMG OS”, wybierz dysk i „Napraw system, który
 na nim jest”. System z pendrive’a trafi obok tego na dysku. Wszystko w `/home` i `/etc`
-zostaje.
+zostaje. Nowsza wersja z pendrive’a trafia na dysk w ten sam sposób.
+
+Jeśli okno mówi zamiast tego, że jego pliki są uszkodzone, nie można go naprawić, a „Kontynuuj”
+wymaże dysk. Czy jeszcze się uruchamia? Najpierw utwórz w nim [kopię
+zapasową](../programs/backup.md) na innym pendrivie: powie ona, których plików nie udało się
+zapisać. Potem zainstaluj OMG OS od nowa i odzyskaj swoje pliki z kopii zapasowej.
 
 [omg-install](../commands/omg-install.md) mówi, co można zrobić w terminalu.

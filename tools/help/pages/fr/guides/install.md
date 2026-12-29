@@ -1,4 +1,4 @@
-<!-- Translated from English page 90bbb40c. -->
+<!-- Translated from English page a955b7d9. -->
 
 # Installation
 
@@ -51,6 +51,13 @@ chiffre en démarre un. Le bureau peut aussi redémarrer avec eux, là où on l�
 
 Démarrez depuis la clé, ouvrez « Installer OMG OS », choisissez le disque et « Réparer le
 système qui s’y trouve ». Cela met le système de la clé à côté de celui du disque. Tout ce qui
-est dans `/home` et `/etc` reste.
+est dans `/home` et `/etc` reste. Une version plus récente sur une clé arrive sur le disque de
+la même façon.
+
+Si la fenêtre dit au contraire que ses fichiers sont abîmés, il ne peut pas être réparé, et «
+Continuer » efface le disque. Démarre-t-il encore ? Alors faites-y d’abord une
+[sauvegarde](../programs/backup.md) sur une autre clé : elle dit quels fichiers n’ont pas pu
+être sauvegardés. Ensuite, installez de nouveau OMG OS et reprenez vos fichiers dans la
+sauvegarde.
 
 [omg-install](../commands/omg-install.md) dit ce qui est possible dans le terminal.

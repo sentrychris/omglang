@@ -1,4 +1,4 @@
-<!-- Translated from English page 827b4017. -->
+<!-- Translated from English page 400ccea1. -->
 
 # Einstellungen
 
@@ -12,18 +12,24 @@ Ton, das Netzwerk und die Benutzer.
 - **Tastatur**: was auf Ihren Tasten steht, und Programme, die mit der Logo-Taste starten
 - **Touchpad**: ob kurzes Antippen ein Klick ist, in welche Richtung zwei Finger rollen und wie
   schnell der Zeiger ist. Nur für eines, das sagt, wo die Finger sind
-- **Datum und Uhrzeit**: 24 oder 12 Stunden, und Ihr Ort
+- **Datum und Uhrzeit**: wer die Uhr stellt, Server im Netzwerk oder Sie, 24 oder 12 Stunden, und
+  Ihr Ort
 - **Ton**: wie laut, für alles und für jedes Programm, das etwas abspielt
 - **Netzwerk**: wie der Computer verbunden ist, und die WLAN-Netze; die Adresse kommt vom
   Router, oder Sie tippen sie ein
+- **Firewall**: wer diesen Computer anrufen darf und wer in letzter Zeit abgewiesen wurde. „Durchlassen …“
+  macht aus einem davon eine Regel
+- **Fernanmeldung**: ob andere sich hier mit [ssh](../commands/ssh.md) anmelden können, wer, von wo und mit
+  welchen Schlüsseln
 - **Benutzer**: Ihr Name und Passwort, und wer den Computer sonst benutzt
 - **Verschlüsselter Datenträger**: die Passwörter, die ihn öffnen, wenn der Computer startet,
   und ein Wiederherstellungsschlüssel. Nur wo die Dateien verschlüsselt sind
 - **Aktualisierungen**: eine neue Version des Systems aus einer Datei oder zurück zur vorigen.
   Siehe [Aktualisierungen](updates.md)
-- **Dieser Computer**: das System, der Prozessor, der Arbeitsspeicher
+- **Dieser Computer**: sein Name, und ob andere im Netzwerk ihn damit finden; das System, der
+  Prozessor, der Arbeitsspeicher
 
-Eine Änderung gilt sofort. Für das Netzwerk und andere Benutzer werden Sie nach Ihrem
-Passwort gefragt.
+Eine Änderung gilt sofort. Für das, was zum Computer gehört, etwa sein Netzwerk, seine Uhr und andere
+Benutzer, werden Sie nach Ihrem Passwort gefragt.
 
 Siehe auch die Anleitung [Einstellungen](../guides/settings.md).

@@ -1,4 +1,4 @@
-<!-- Translated from English page 90bbb40c. -->
+<!-- Translated from English page a955b7d9. -->
 
 # Installieren
 
@@ -52,6 +52,13 @@ startet eines. Auch der Desktop kann mit ihnen neu starten, dort, wo man ihn aus
 
 Starten Sie von dem Stick, öffnen Sie „OMG OS installieren“, wählen Sie den Datenträger und
 „Das System darauf reparieren“. Das bringt das System vom Stick neben das auf dem Datenträger.
-Alles in `/home` und `/etc` bleibt.
+Alles in `/home` und `/etc` bleibt. Auf dieselbe Weise kommt eine neuere Version von einem
+Stick auf den Datenträger.
+
+Sagt das Fenster stattdessen, dass seine Dateien beschädigt sind, dann kann es nicht repariert
+werden, und „Weiter“ löscht den Datenträger. Startet es noch? Dann machen Sie dort zuerst eine
+[Sicherung](../programs/backup.md) auf einem anderen Stick: Sie sagt, welche Dateien nicht
+gesichert werden konnten. Danach installieren Sie OMG OS neu und holen Ihre Dateien aus der
+Sicherung zurück.
 
 In [omg-install](../commands/omg-install.md) steht, was im Terminal möglich ist.

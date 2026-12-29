@@ -1,4 +1,4 @@
-<!-- Translated from English page 90bbb40c. -->
+<!-- Translated from English page a955b7d9. -->
 
 # Installazione
 
@@ -49,6 +49,12 @@ avvia uno. Anche il desktop può riavviare con loro, là dove lo si spegne.
 
 Avvii dalla chiavetta, apra «Installa OMG OS», scelga il disco e «Ripara il sistema che c’è
 sopra». Questo mette il sistema della chiavetta accanto a quello sul disco. Tutto ciò che è in
-`/home` e `/etc` resta.
+`/home` e `/etc` resta. Allo stesso modo arriva sul disco una versione più nuova che è su una
+chiavetta.
+
+Se invece la finestra dice che i suoi file sono danneggiati, non si può riparare, e «Continua»
+cancella il disco. Si avvia ancora? Allora faccia prima da lì un
+[backup](../programs/backup.md) su un’altra chiavetta: dice quali file non è stato possibile
+salvare. Poi installi di nuovo OMG OS e riprenda i suoi file dal backup.
 
 [omg-install](../commands/omg-install.md) dice che cosa si può fare nel terminale.

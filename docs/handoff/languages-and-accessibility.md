@@ -42,7 +42,7 @@ what the guides do not say.
 ## What is not there
 
 - **In English only:** everything on a terminal, with the help pages of the
-  commands; the guide about the network; the installer without a window; the report that "First try" writes on a stick,
+  commands; the installer without a window; the report that "First try" writes on a stick,
   because it goes to whoever works on OMG OS; what is wrong with a Wi-Fi adapter where only its
   driver's author can do something about it (the window says that it is English); why a disk of Windows or Linux cannot
   be read, where that is rare (`not supported: …` in `tools/os/foreign`); what a printer says in its own words; the
