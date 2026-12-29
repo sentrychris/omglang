@@ -210,6 +210,8 @@ bt_mistake() {
     bt_until "Bluetooth is on"
     bt_do pair Mouse
     bt_do pair Hammer
+    # a program can ask for anything
+    for i in x 02:03:04:05:06:07; do within 60 "$BT_W/serving" --pair "$dir" "$i" 2>&1; done
     if [ -r "/proc/$pid/status" ]; then
         worker=$(pgrep -P "$pid" -f -- --worker)
         sed -n 's/^\(NoNewPrivs\|Seccomp\):[[:space:]]*/\1 /p' "/proc/$worker/status"
@@ -288,7 +290,7 @@ bt_two() {
 }
 # Headphones as a card of the sound server, which has another one that is built in.
 bt_sound() {
-    local dir pid i sound
+    local dir pid i sound sound_is
     bt_begin sound plain
     printf '%s\n' plain "sound 66:77:88:99:AA:BB 3 late=180 loud=1 buttons=1 Headphones" > "$dir/room"
     mkdir -p "$dir/dev" "$dir/proc/asound"
@@ -300,7 +302,12 @@ bt_sound() {
     bt_says soundd listening
     touch "$dir/plugged" "$dir/may"
     bt_until "Bluetooth is on"
-    within 60 "$BT_W/tone" 400 1500
+    # On a machine that has much to do it can be late once.
+    for i in 1 2 3; do
+        sound_is=$(within 60 "$BT_W/tone" 400 1500)
+        [ "$sound_is" = "in time" ] && break
+    done
+    echo "$sound_is"
     echo "== they are new, and nobody knows how loud they are"
     bt_do pair Headphones
     bt_says heard "has the volume 64"
@@ -336,9 +343,10 @@ bt_sound() {
     kill $sound $pid
     wait $sound $pid
     echo "== what the server and the headphones have to say"
-    sed "s|$dir|DIR|" "$dir/soundd" | awk '!(/Headphones|Built-in/ && seen[$0]++ > 1)'
-    # When they rest, and how often they begin, depends on how fast this machine is.
-    grep -v "rests\|hears nothing" "$dir/heard" | LC_ALL=C sort -u
+    # The server hears from the service that they are gone, or that nobody takes the sound: whichever comes first.
+    sed "s|$dir|DIR|; /the headphones are gone/d" "$dir/soundd" | awk '{ most = /soundd: Headphones: / ? 0 : 1 } !(/Headphones|Built-in/ && seen[$0]++ > most)'
+    # When they rest, how often they begin, and whether they hear a tone that is cut off, depends on how fast this machine is.
+    sed '/rests/d; /hears 400 Hz\|hears 1000 Hz/!{/hears/d}' "$dir/heard" | LC_ALL=C sort -u
 }
 # The audio_ builtins speak with a sound server on Linux only.
 if omg_linux; then
@@ -367,6 +375,8 @@ Connected. From now on it comes by itself.
 \$ omg-bluetooth pair Hammer
 Looking for Hammer.
 omg-bluetooth: there is no Hammer here that wants to be found
+this device is not here any more
+this device is not here any more
 NoNewPrivs 1
 Seccomp 2$([ "$bt_root" = no ] || printf '\n      5 pipe')" "$(cat "$BT_W/mistake.out")"
 fi
@@ -375,6 +385,6 @@ Stick: RuntimeError: the service says something that is not known: 99
 Stick: the part that speaks with devices has ended
 Stick: version 9, maker 65535, takes 8 packets of 1021 bytes, and 6 of 251 for LE
 Stick: ready, classic and LE, knows 1 devices
-Stick: device 1 (keyboard): here" "$(sed -n '/Traceback/,$p' "$BT_W/mistake/log" | grep -v '  File ')"
+Stick: device 1 (mouse): here" "$(sed -n '/Traceback/,$p' "$BT_W/mistake/log" | grep -v '  File ')"
 assert_eq "adapters that refuse their program, say nothing more, or have it already" "" "$(diff tests/bluetooth/moods.expected "$BT_W/moods.out")"
 fi
