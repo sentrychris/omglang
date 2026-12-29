@@ -364,6 +364,12 @@ if [ "$(br fonts)" = "found" ]; then
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/handed.html --page-only --size 800x309 --screenshot "$BR_W/handed.png" >/dev/null 2>&1
     assert_eq "masks, clips, patterns and markers inherit from where they stand" "21 parts, 0 differ" \
         "$(br alike "$BR_W/handed.png" tests/browser/shown/handed.png 133 103 1.5)"
+    OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/staying.html --page-only --size 800x412 --screenshot "$BR_W/staying.png" >/dev/null 2>&1
+    assert_eq "backgrounds that are fixed are laid out in the window" "28 parts, 0 differ" \
+        "$(br alike "$BR_W/staying.png" tests/browser/shown/staying.png 133 103 1.5)"
+    OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/staying.html --page-only --size 800x412 --scroll 150 --screenshot "$BR_W/stayed.png" >/dev/null 2>&1
+    assert_eq "and stay there when the page scrolls" "28 parts, 0 differ" \
+        "$(br alike "$BR_W/stayed.png" tests/browser/shown/stayed.png 133 103 1.5)"
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/columns.html --page-only --size 800x412 --screenshot "$BR_W/columns.png" >/dev/null 2>&1
     assert_eq "text in columns, and boxes that go on in the next one, look as in Chromium" "28 parts, 0 differ" \
         "$(br alike "$BR_W/columns.png" tests/browser/shown/columns.png 133 103 1.5)"

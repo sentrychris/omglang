@@ -2029,7 +2029,7 @@ Chromium's answer beside them.
   `offset-path` moves nothing.
 - **In CSS**: no `zoom`;
   in `@container` no `scroll-state()`; no perspective; what is scaled up is enlarged as a
-  picture, letters too; no `border-image`; a background with `fixed` moves with its box;
+  picture, letters too; no `border-image`;
   no vertical writing; text in columns has one row of them (no `column-height`),
   a gradient behind a box that is cut begins anew in each column, and grids and flex boxes
   are cut between their rows only;
