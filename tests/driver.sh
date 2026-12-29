@@ -608,6 +608,22 @@ assert_contains "unknown extension reports type"  "unknown file type" "$unknown_
 [ "$unknown_rc" != 0 ] && pass "unknown extension exits non-zero" || \
     fail "unknown extension should exit non-zero"
 
+# What somebody types who does not know the options yet.
+touch "$TMPDIR_TEST/hello.omg"
+meant_out=$(cd "$TMPDIR_TEST" && for word in hello hello. help version run --helo --bild -c -x .; do
+    "$OMG_NATIVE" "$word" 2>&1 && echo "exit code 0"
+done)
+assert_eq "omg hello, omg help, omg --helo: what was probably meant" "there is no file 'hello'; did you mean 'omg hello.omg'?
+there is no file 'hello.'; did you mean 'omg hello.omg'?
+there is no command 'help'; did you mean 'omg --help'?
+there is no command 'version'; did you mean 'omg --version'?
+there is no command 'run'; a program is run with 'omg <file.omg>'
+there is no option '--helo'; did you mean 'omg --help'?
+there is no option '--bild'; did you mean 'omg --build'?
+there is no option '-c'; did you mean 'omg -e'?
+there is no option '-x'; 'omg --help' lists them
+'.' is a folder, not a program" "$(tr -d '\r' <<< "$meant_out")"
+
 # === Files that are not there ==========================================
 section "Driver: a file that cannot be read or written"
 
