@@ -1,0 +1,346 @@
+# tools/os/kernel/cputree.omg
+#
+# How the processor is made, as /sys shows it (raw-mode x86-64). lscpu, hwloc and libraries
+# that share work between threads look there:
+#
+#   /sys/devices/system/cpu/cpuN/topology/...      which cores are two threads of one, and in
+#                                                  which package they are
+#   /sys/devices/system/cpu/cpuN/cache/indexN/...  the caches, and who shares them
+#   /sys/devices/system/cpu/online and others      lists of cores
+#   /sys/devices/system/node/...                   all memory is equally far away: one node
+#   /sys/kernel/...                                a few words about the kernel itself
+#
+# The processor says all of this with CPUID, about the core that asks. Where cores differ, in
+# processors with fast and slow ones, the caches here are those of whichever answered.
+
+alloc CT_CORE          := 1               # what cputree_dir says: cpuN, plus N << 8,
+alloc CT_TOPOLOGY      := 2
+alloc CT_CACHE         := 3
+alloc CT_INDEX         := 16              # and from here on the caches
+
+alloc CACHE_MOST       := 8
+
+# === Who Belongs Together ===================================================
+
+# The ID of a core's APIC has the number of the thread in its lowest bits, then that of the core,
+# then that of the package. How many bits the first have, or with `whole` the first two.
+proc topology_bits(whole) {
+    alloc flags := hal_irq_save()               # all cores write what CPUID says to one place
+    alloc bits := topology_bits_now(whole)
+    hal_irq_restore(flags)
+    return bits
+}
+
+proc topology_bits_now(whole) {
+    alloc leaf := 0
+    if cpu_max_leaf >= 11 {
+        if cpu_cpuid_reg(11, 0, 1) != 0 { leaf := 11 }
+    }
+    if cpu_max_leaf >= 31 {
+        if cpu_cpuid_reg(31, 0, 1) != 0 { leaf := 31 }
+    }
+    if leaf != 0 {
+        alloc bits := 0
+        alloc i := 0
+        loop i < 8 {
+            alloc kind := (cpu_cpuid_reg(leaf, i, 2) >> 8) & 0xFF
+            if kind == 0 or (whole == 0 and kind != 1) { break }
+            bits := cpu_cpuid_reg(leaf, i, 0) & 31
+            i += 1
+        }
+        return bits
+    }
+    # Older ones say how many there can be in a package.
+    if cpu_max_leaf < 1 or (cpu_feat_edx & 0x1000_0000) == 0 { return 0 }
+    alloc threads := (cpu_cpuid_reg(1, 0, 1) >> 16) & 0xFF
+    if whole != 0 { return bits_for(threads) }
+    alloc cores := 1
+    if cpu_max_leaf >= 4 { cores := ((cpu_cpuid_reg(4, 0, 0) >> 26) & 63) + 1 }
+    if __ult(0x80000007, cpu_max_ext) { cores := max2(cores, (cpu_cpuid_reg(0x80000008, 0, 2) & 0xFF) + 1) }
+    return max2(bits_for(threads) - bits_for(cores), 0)
+}
+
+# How many bits it takes to count to n.
+proc bits_for(n) {
+    alloc bits := 0
+    loop (1 << bits) < n { bits += 1 }
+    return bits
+}
+
+proc core_apic(core) { return __peek64(core_row(core) + CO_APIC) }
+proc core_package(core) { return core_apic(core) >> topology_bits(1) }
+
+proc core_number(core) {
+    alloc skip := topology_bits(0)
+    return (core_apic(core) >> skip) & ((1 << max2(topology_bits(1) - skip, 0)) - 1)
+}
+
+# The cores whose APIC IDs are those of `core` but for the lowest `bits`: a bit for each.
+proc cores_near(core, bits) {
+    alloc near := 0
+    alloc i := 0
+    loop i < core_count {
+        if core_apic(i) >> bits == core_apic(core) >> bits { near := near | (1 << i) }
+        i += 1
+    }
+    return near
+}
+
+proc bits_set(n) {
+    alloc count := 0
+    loop n != 0 {
+        n := n & (n - 1)
+        count += 1
+    }
+    return count
+}
+
+# How many real cores the package of this one has.
+proc package_cores(core) {
+    alloc near := cores_near(core, topology_bits(1))
+    alloc skip := topology_bits(0)
+    alloc count := 0
+    alloc i := 0
+    loop i < core_count {
+        # Only the first thread of each counts.
+        if (near >> i & 1) != 0 and (cores_near(i, skip) & ((1 << i) - 1)) == 0 { count += 1 }
+        i += 1
+    }
+    return count
+}
+
+# === Caches =================================================================
+
+# What the processor says about cache number i, in register `reg` of CPUID. The first four
+# bits of the first one are 0 when there is no such cache.
+proc cache_reg(i, reg) {
+    alloc flags := hal_irq_save()
+    alloc leaf := cache_leaf()
+    alloc r := leaf == 0 ? cache_reg_old(i, reg) : cpu_cpuid_reg(leaf, i, reg)
+    hal_irq_restore(flags)
+    return r
+}
+
+# Where that is: Intel's place, or AMD's for the same, or 0.
+proc cache_leaf() {
+    if cpu_max_leaf >= 4 {
+        if (cpu_cpuid_reg(4, 0, 0) & 31) != 0 { return 4 }
+    }
+    if __ult(0x8000001C, cpu_max_ext) {
+        if (cpu_cpuid_reg(0x80000001, 0, 2) & 0x400000) != 0 { return 0x8000001D }
+    }
+    return 0
+}
+
+# Processors of AMD from before that say it in their own way, with a number for how large each
+# is. The same in the way of the others.
+proc cache_reg_old(i, reg) {
+    if i > 3 or __ult(cpu_max_ext, i < 2 ? 0x80000005 : 0x80000006) { return 0 }
+    alloc said := cpu_cpuid_reg(i < 2 ? 0x80000005 : 0x80000006, 0, i == 0 or i == 2 ? 2 : 3)
+    alloc line := said & 0xFF
+    alloc size := i < 2 ? said >> 24 : i == 2 ? said >> 16 : (said >> 18) * 512         # KiB
+    alloc ways := i < 2 ? (said >> 16) & 0xFF : cache_ways_old((said >> 12) & 15)
+    if line == 0 or size == 0 or ways == 0 { return 0 }
+    ways := min2(ways, size * 1024 // line)
+    if reg == 0 {
+        alloc share := i == 3 ? 1 << topology_bits_now(1) : 1
+        return (i < 2 ? i + 1 : 3) | (max2(i, 1) << 5) | ((share - 1) << 14)
+    }
+    if reg == 1 { return (line - 1) | ((ways - 1) << 22) }
+    return size * 1024 // line // ways - 1
+}
+
+proc cache_ways_old(code) {
+    if code == 15 { return 1024 }                # any place will do
+    if code <= 4 { return code }
+    if code == 6 { return 8 }
+    if code == 8 { return 16 }
+    if code == 10 { return 32 }
+    if code == 11 { return 48 }
+    if code == 12 { return 64 }
+    if code == 13 { return 96 }
+    return code == 14 ? 128 : 0
+}
+
+proc cache_is_there(i) { return i >= 0 and i < CACHE_MOST and (cache_reg(i, 0) & 31) != 0 }
+
+# How many bits of the APIC ID are those of cores that share it.
+proc cache_bits(i) { return bits_for(((cache_reg(i, 0) >> 14) & 0xFFF) + 1) }
+
+# === Paths ==================================================================
+
+# "cpu12" or "index3" at `at`, up to a slash or the end: the number, or -1.
+proc numbered_name(at, omg_s) {
+    return cstr_starts_omg(at, omg_s) ? pid_parse(at + cstr_len(omg_cstr(omg_s))) : -1
+}
+
+# Which of these directories a path is, or 0.
+proc cputree_dir(path) {
+    if cstr_starts_omg(path, "/sys/devices/system/cpu/cpu") == 0 { return 0 }
+    alloc core := numbered_name(path + 24, "cpu")
+    if core < 0 or core >= core_count { return 0 }
+    alloc at := path_rest(path + 24)
+    if __peek8(at) == 0 { return CT_CORE | (core << 8) }
+    alloc more := path_rest(at)
+    if cstr_starts_omg(at, "topology") != 0 and __peek8(more) == 0 and path_name_len(at, PATH_MAX) == 8 { return CT_TOPOLOGY | (core << 8) }
+    if cstr_starts_omg(at, "cache") == 0 or path_name_len(at, PATH_MAX) != 5 or cache_is_there(0) == 0 { return 0 }
+    if __peek8(more) == 0 { return CT_CACHE | (core << 8) }
+    alloc i := numbered_name(more, "index")
+    return __peek8(path_rest(more)) == 0 and cache_is_there(i) ? (CT_INDEX + i) | (core << 8) : 0
+}
+
+proc cputree_path(dir, out) {
+    alloc which := dir & 0xFF
+    cstr_copy_omg(out, "/sys/devices/system/cpu/cpu", PATH_MAX)
+    fmt_dec(out + cstr_len(out), dir >> 8)
+    if which == CT_TOPOLOGY { cstr_cat_omg(out, "/topology", PATH_MAX) }
+    if which == CT_CACHE or which >= CT_INDEX { cstr_cat_omg(out, "/cache", PATH_MAX) }
+    if which >= CT_INDEX {
+        cstr_cat_omg(out, "/index", PATH_MAX)
+        fmt_dec(out + cstr_len(out), which - CT_INDEX)
+    }
+    return cstr_len(out)
+}
+
+# Name number i in one of them: its type, or 0 when there are no more.
+proc cputree_name(dir, i, out) {
+    alloc which := dir & 0xFF
+    if which == CT_CACHE {
+        if cache_is_there(i) == 0 { return 0 }
+        cstr_copy_omg(out, "index", 8)
+        fmt_dec(out + 5, i)
+        return DIRENT_DIR
+    }
+    if which == CT_CORE {
+        alloc names := "topology cache "
+        if cache_is_there(0) == 0 { names := "topology " }
+        return names_nth(names, i, out) ? DIRENT_DIR : 0
+    }
+    alloc files := "coherency_line_size id level number_of_sets physical_line_partition shared_cpu_list shared_cpu_map size type ways_of_associativity "
+    if which == CT_TOPOLOGY {
+        files := "core_cpus core_cpus_list core_id core_siblings core_siblings_list package_cpus package_cpus_list physical_package_id thread_siblings thread_siblings_list "
+    }
+    return names_nth(files, i, out) ? DIRENT_FILE : 0
+}
+
+# === Texts ==================================================================
+
+# What a file below /sys/devices/system/ or /sys/kernel/ says.
+proc cputree_text(t, path) {
+    if cstr_starts_omg(path, "/sys/kernel/") {
+        path += 12
+        if cstr_eq_omg(path, "address_bits")  { return text_line(t, "64") }
+        if cstr_eq_omg(path, "cpu_byteorder") { return text_line(t, "little") }
+        # Pages of 2 MiB: programs never get any.
+        if cstr_eq_omg(path, "mm/transparent_hugepage/enabled") { return text_line(t, "always madvise [never]") }
+        return 0 - ENOENT
+    }
+    path += 20
+    if cstr_eq_omg(path, "clocksource/clocksource0/current_clocksource") { return text_line(t, "tsc") }
+    if cstr_starts_omg(path, "node/") { return node_text(t, path + 5) }
+    if cstr_starts_omg(path, "cpu/") == 0 { return 0 - ENOENT }
+    path += 4
+    if cstr_starts_omg(path, "vulnerabilities/") { return guess_text(t, path + 16) }
+    if cstr_eq_omg(path, "online") or cstr_eq_omg(path, "present") or cstr_eq_omg(path, "possible") {
+        text_core_list(t, cores_all())
+        return text_char(t, 10)
+    }
+    if cstr_eq_omg(path, "offline") or cstr_eq_omg(path, "isolated") { return text_char(t, 10) }
+    if cstr_eq_omg(path, "kernel_max") { return text_line_dec(t, CORE_MAX - 1) }
+    alloc core := numbered_name(path, "cpu")
+    if core < 0 or core >= core_count { return 0 - ENOENT }
+    path := path_rest(path)
+    if cstr_starts_omg(path, "topology/") { return topology_text(t, core, path + 9) }
+    if cstr_starts_omg(path, "cache/") == 0 { return 0 - ENOENT }
+    alloc i := numbered_name(path + 6, "index")
+    return cache_is_there(i) ? cache_text(t, core, i, path_rest(path + 6)) : 0 - ENOENT
+}
+
+proc text_line_dec(t, n) {
+    text_dec(t, n)
+    return text_char(t, 10)
+}
+
+# A set of cores as a number with a bit for each.
+proc text_core_map(t, set) {
+    text_hex(t, set, (core_count + 3) // 4, HEX_LOWER)
+    return text_char(t, 10)
+}
+
+# A set of cores under one of its two names: NAME is the map, NAME_list the list. Returns 1
+# when it was that.
+proc cores_file(t, name, omg_s, set) {
+    if cstr_starts_omg(name, omg_s) == 0 { return 0 }
+    name += cstr_len(omg_cstr(omg_s))
+    if __peek8(name) == 0 {
+        text_core_map(t, set)
+        return 1
+    }
+    if cstr_eq_omg(name, "_list") == 0 { return 0 }
+    text_core_list(t, set)
+    text_char(t, 10)
+    return 1
+}
+
+proc topology_text(t, core, name) {
+    if cstr_eq_omg(name, "core_id") { return text_line_dec(t, core_number(core)) }
+    if cstr_eq_omg(name, "physical_package_id") { return text_line_dec(t, core_package(core)) }
+    alloc threads := cores_near(core, topology_bits(0))
+    alloc package := cores_near(core, topology_bits(1))
+    if cores_file(t, name, "thread_siblings", threads) or cores_file(t, name, "core_cpus", threads) { return 0 }
+    if cores_file(t, name, "core_siblings", package) or cores_file(t, name, "package_cpus", package) { return 0 }
+    return 0 - ENOENT
+}
+
+proc cache_text(t, core, i, name) {
+    alloc a := cache_reg(i, 0)
+    alloc b := cache_reg(i, 1)
+    alloc sets := cache_reg(i, 2) + 1
+    alloc line := (b & 0xFFF) + 1
+    alloc parts := ((b >> 12) & 0x3FF) + 1
+    alloc ways := ((b >> 22) & 0x3FF) + 1
+    if cstr_eq_omg(name, "level") { return text_line_dec(t, (a >> 5) & 7) }
+    if cstr_eq_omg(name, "type") {
+        alloc type := a & 31
+        return text_line(t, type == 1 ? "Data" : type == 2 ? "Instruction" : "Unified")
+    }
+    if cstr_eq_omg(name, "size") {
+        text_dec(t, line * parts * ways * sets // 1024)
+        return text_say(t, "K\n")
+    }
+    if cstr_eq_omg(name, "coherency_line_size") { return text_line_dec(t, line) }
+    if cstr_eq_omg(name, "physical_line_partition") { return text_line_dec(t, parts) }
+    if cstr_eq_omg(name, "ways_of_associativity") { return text_line_dec(t, ways) }
+    if cstr_eq_omg(name, "number_of_sets") { return text_line_dec(t, sets) }
+    if cstr_eq_omg(name, "id") { return text_line_dec(t, core_apic(core) >> cache_bits(i)) }
+    alloc near := cores_near(core, cache_bits(i))
+    if cstr_eq_omg(name, "shared_cpu_map") { return text_core_map(t, near) }
+    if cstr_eq_omg(name, "shared_cpu_list") {
+        text_core_list(t, near)
+        return text_char(t, 10)
+    }
+    return 0 - ENOENT
+}
+
+# There is one node, number 0.
+proc node_text(t, name) {
+    if cstr_eq_omg(name, "online") or cstr_eq_omg(name, "possible") { return text_line(t, "0") }
+    if cstr_eq_omg(name, "node0/distance") { return text_line(t, "10") }
+    if cstr_eq_omg(name, "node0/cpumap")   { return text_core_map(t, cores_all()) }
+    if cstr_eq_omg(name, "node0/cpulist") {
+        text_core_list(t, cores_all())
+        return text_char(t, 10)
+    }
+    if cstr_eq_omg(name, "node0/meminfo") == 0 { return 0 - ENOENT }
+    alloc flags := hal_irq_save()
+    alloc total := pmm_total_pages
+    alloc free := pmm_free_pages
+    alloc files := of_clean + of_unsaved
+    alloc dirty := of_unsaved
+    hal_irq_restore(flags)
+    text_kib(t, "Node 0 MemTotal:       ", total)
+    text_kib(t, "Node 0 MemFree:        ", free)
+    text_kib(t, "Node 0 MemUsed:        ", total - free)
+    text_kib(t, "Node 0 Dirty:          ", dirty)
+    return text_kib(t, "Node 0 FilePages:      ", files)
+}

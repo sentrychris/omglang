@@ -1,0 +1,298 @@
+# tools/os/kernel/blocktree.omg
+#
+# Disks and partitions in /sys (raw-mode x86-64), as lsblk and others read them:
+#
+#   /sys/block/sda/...                 a disk: size, ro, removable, dev, stat, uevent,
+#                                      device/model, queue/logical_block_size and others
+#   /sys/block/sda/sda1/...            a partition of it: partition, start, size, ro, dev, uevent
+#   /sys/dev/block/8:1                 links to these by the number of the device,
+#   /sys/class/block/sda1              and by the name
+#
+# On Linux /sys/block/sda is a link, too, to where the disk is plugged in. Sizes and
+# places are in units of 512 bytes, whatever the disk has.
+
+# A directory is a number: BT_*, a partition's number from bit 4 on, and the place of its
+# disk in the table from bit 16 on.
+alloc BT_BLOCK         := 1               # /sys/block
+alloc BT_NUMBERS       := 2               # /sys/dev/block
+alloc BT_NAMES         := 3               # /sys/class/block
+alloc BT_DISK          := 4               # /sys/block/NAME
+alloc BT_DEVICE        := 5               # and "device" in there
+alloc BT_QUEUE         := 6
+alloc BT_PART          := 7               # /sys/block/NAME/NAME1
+
+proc blocktree_root(kind) {
+    if kind == BT_NUMBERS { return "/sys/dev/block" }
+    if kind == BT_NAMES { return "/sys/class/block" }
+    return "/sys/block"
+}
+
+# The directory that a path is, or 0.
+proc blocktree_dir(path) {
+    if cstr_starts_omg(path, "/sys/") == 0 { return 0 }
+    alloc n := list_trim(path, cstr_len(path))
+    alloc kind := BT_BLOCK
+    loop kind <= BT_NAMES {
+        alloc root := blocktree_root(kind)
+        if n == omg_slen(root) and cstr_starts_omg(path, root) { return kind }
+        kind += 1
+    }
+    alloc file := 0
+    if cstr_starts_omg(path, "/sys/block/") { file := blocktree_find(path + 11) }
+    return __peek8(file >> 32 == 0 ? path : path + (file >> 32)) == 0 ? file & 0xFFFFFFFF : 0
+}
+
+# The directory of a disk or of a partition, or one in there, that `at` (behind
+# /sys/block/) is, or is in. 32 bits from there: where the rest of the path starts, counted
+# from the beginning of it; that is a file's name, or the end. 0 when there is no such disk.
+proc blocktree_find(at) {
+    alloc start := at - 11
+    alloc end := at + path_name_len(at, PATH_MAX)
+    alloc d := block_disk(at, __peek8(end))
+    if d == 0 { return 0 }
+    alloc disk := __udiv(d - disk_table, DISK_STRIDE) << 16
+    alloc name := path_slashes(end)
+    alloc len := path_name_len(name, PATH_MAX)
+    alloc rest := path_slashes(name + len)
+    alloc dir := BT_DISK
+    if len == 6 and cstr_starts_omg(name, "device") {
+        dir := BT_DEVICE
+    } elif len == 5 and cstr_starts_omg(name, "queue") {
+        dir := BT_QUEUE
+    } elif len > end - at and __memcmp(name, at, end - at) == 0 {
+        alloc row := blocktree_part(name, len)
+        if row == 0 { return 0 }
+        dir := BT_PART | (__peek64(row + PA_NR) << 4)
+        kfree(row)
+    } else {
+        rest := name
+    }
+    return ((rest - start) << 32) | disk | dir
+}
+
+proc path_slashes(at) {
+    loop __peek8(at) == 47 { at += 1 }
+    return at
+}
+
+# What the table says about the partition with this name, in memory for the caller to give
+# back, or 0.
+proc blocktree_part(name, len) {
+    alloc row := kcalloc(PA_SIZE)
+    alloc whole := kcalloc(40)
+    alloc found := 0
+    if row != 0 and whole != 0 and len < 40 {
+        __memcpy(whole, name, len)
+        found := part_find(whole, row) != 0 and __peek64(row + PA_NR) != 0
+    }
+    kfree(whole)
+    if found { return row }
+    kfree(row)
+    return 0
+}
+
+proc blocktree_disk(dir) {
+    return disk_ptr(dir >> 16)
+}
+
+proc blocktree_nr(dir) {
+    return (dir >> 4) & 0xFFF
+}
+
+# The name of a disk, or of one of its partitions. Returns how long it is.
+proc blocktree_called(d, nr, out) {
+    disk_name(d, out)
+    if nr != 0 {
+        alloc row := kcalloc(PA_SIZE)
+        if row == 0 { return 0 }
+        __poke64(row + PA_DISK, d)
+        __poke64(row + PA_NR, nr)
+        part_name(row, out)
+        kfree(row)
+    }
+    return cstr_len(out)
+}
+
+proc blocktree_path(dir, out) {
+    alloc kind := dir & 15
+    if kind <= BT_NAMES {
+        cstr_copy_omg(out, blocktree_root(kind), PATH_MAX)
+        return cstr_len(out)
+    }
+    alloc d := blocktree_disk(dir)
+    cstr_copy_omg(out, "/sys/block/", PATH_MAX)
+    disk_name(d, out + 11)
+    if kind == BT_DEVICE { cstr_cat_omg(out, "/device", PATH_MAX) }
+    if kind == BT_QUEUE { cstr_cat_omg(out, "/queue", PATH_MAX) }
+    if kind == BT_PART {
+        cstr_cat_omg(out, "/", PATH_MAX)
+        blocktree_called(d, blocktree_nr(dir), out + cstr_len(out))
+    }
+    return cstr_len(out)
+}
+
+# Name number i in one of them: its type, or 0 when there are no more.
+proc blocktree_name(dir, i, out) {
+    alloc kind := dir & 15
+    if kind == BT_BLOCK { return block_name(i, 0, out) != 0 ? DIRENT_DIR : 0 }
+    if kind == BT_NAMES { return block_name(i, 1, out) != 0 ? DIRENT_LINK : 0 }
+    if kind == BT_NUMBERS {
+        if block_name(i, 1, out) == 0 { return 0 }
+        blocktree_number(block_find(out), out)
+        return DIRENT_LINK
+    }
+    if kind == BT_DEVICE { return names_nth("model ", i, out) != 0 ? DIRENT_FILE : 0 }
+    if kind == BT_QUEUE { return names_nth("hw_sector_size logical_block_size minimum_io_size physical_block_size ", i, out) != 0 ? DIRENT_FILE : 0 }
+    if kind == BT_PART { return names_nth("dev partition ro size start uevent ", i, out) != 0 ? DIRENT_FILE : 0 }
+    if i < 2 { return names_nth("device queue ", i, out) != 0 ? DIRENT_DIR : 0 }
+    if names_nth("dev removable ro size stat uevent ", i - 2, out) != 0 { return DIRENT_FILE }
+    return blocktree_parts(blocktree_disk(dir), i - 8, out)
+}
+
+# Partition number i of a disk, counted from 0.
+proc blocktree_parts(d, i, out) {
+    alloc rows := kcalloc(PART_MAX * PA_SIZE)
+    if rows == 0 { return 0 }
+    alloc n := part_scan(d, rows)
+    alloc found := 0
+    alloc k := 0
+    loop k < n and found == 0 {
+        if __peek64(rows + k * PA_SIZE + PA_NR) != 0 {
+            if i == 0 {
+                part_name(rows + k * PA_SIZE, out)
+                found := DIRENT_DIR
+            }
+            i -= 1
+        }
+        k += 1
+    }
+    kfree(rows)
+    return found
+}
+
+# "8:1", from the number that dev.omg has for it.
+proc blocktree_number(dev, out) {
+    alloc number := dev_number(dev)
+    alloc n := fmt_dec(out, __lsr(number, 8))
+    __poke8(out + n, 58)
+    return n + 1 + fmt_dec(out + n + 1, number & 0xFF)
+}
+
+# === Files ==================================================================
+
+# `path` is the whole path of a file in one of them.
+proc blocktree_text(t, path) {
+    alloc found := cstr_starts_omg(path, "/sys/block/") ? blocktree_find(path + 11) : 0
+    if found == 0 { return 0 - ENOENT }
+    alloc name := path + (found >> 32)
+    alloc dir := found & 0xFFFFFFFF
+    alloc kind := dir & 15
+    alloc d := blocktree_disk(dir)
+    if kind == BT_DEVICE {
+        if cstr_eq_omg(name, "model") == 0 { return 0 - ENOENT }
+        text_cstr(t, d + DK_MODEL)
+        return text_char(t, 10)
+    }
+    if kind == BT_QUEUE {
+        if cstr_eq_omg(name, "logical_block_size") == 0 and cstr_eq_omg(name, "physical_block_size") == 0 and cstr_eq_omg(name, "hw_sector_size") == 0 and cstr_eq_omg(name, "minimum_io_size") == 0 { return 0 - ENOENT }
+        return text_line_dec(t, 512 << __peek64(d + DK_BIG))
+    }
+    alloc nr := blocktree_nr(dir)
+    if cstr_eq_omg(name, "ro") { return text_line_dec(t, disk_is_kept(d)) }
+    if cstr_eq_omg(name, "dev") or cstr_eq_omg(name, "uevent") { return blocktree_tell(t, d, nr, __peek8(name) == 100) }
+    if kind == BT_DISK {
+        if cstr_eq_omg(name, "size") { return text_line_dec(t, __peek64(d + DK_SECTORS)) }
+        if cstr_eq_omg(name, "removable") { return text_line_dec(t, disk_is_stick(d)) }
+        if cstr_eq_omg(name, "stat") { return disk_counts_text(t, d) }
+        return 0 - ENOENT
+    }
+    if cstr_eq_omg(name, "partition") { return text_line_dec(t, nr) }
+    alloc at := cstr_eq_omg(name, "start") ? PA_LBA : PA_SECTORS
+    if at == PA_SECTORS and cstr_eq_omg(name, "size") == 0 { return 0 - ENOENT }
+    alloc whole := kmalloc(40)
+    if whole == 0 { return 0 - ENOMEM }
+    alloc row := blocktree_part(whole, blocktree_called(d, nr, whole))
+    kfree(whole)
+    if row == 0 { return 0 - ENOENT }               # not any more
+    text_line_dec(t, __peek64(row + at))
+    kfree(row)
+    return 0
+}
+
+# Its number, or that and its name for whoever makes the files in /dev.
+proc blocktree_tell(t, d, nr, only) {
+    alloc number := dev_number(DEV_BLOCK + (__udiv(d - disk_table, DISK_STRIDE) << DEV_BLOCK_NR) + nr)
+    if only == 0 { text_say(t, "MAJOR=") }
+    text_dec(t, __lsr(number, 8))
+    text_say(t, only ? ":" : "\nMINOR=")
+    text_dec(t, number & 0xFF)
+    if only { return text_char(t, 10) }
+    alloc name := kmalloc(40)
+    if name == 0 { return 0 - ENOMEM }
+    blocktree_called(d, nr, name)
+    text_say(t, "\nDEVNAME=")
+    text_cstr(t, name)
+    kfree(name)
+    text_say(t, nr == 0 ? "\nDEVTYPE=disk\n" : "\nDEVTYPE=partition\nPARTN=")
+    return nr == 0 ? 0 : text_line_dec(t, nr)
+}
+
+# === Links ==================================================================
+
+# Whether the first `n` bytes of a path are one of the links; then the directory that it
+# leads to, else 0.
+proc blocktree_link(path, n) {
+    alloc kind := BT_NUMBERS
+    loop kind <= BT_NAMES {
+        alloc from := omg_slen(blocktree_root(kind))
+        if n > from + 1 and n < from + 33 and cstr_starts_omg(path, blocktree_root(kind)) and __peek8(path + from) == 47 {
+            return blocktree_to(kind, path + from + 1, n - from - 1)
+        }
+        kind += 1
+    }
+    return 0
+}
+
+proc blocktree_to(kind, name, len) {
+    alloc one := kmalloc(64)
+    if one == 0 { return 0 }
+    alloc found := 0
+    alloc i := 0
+    loop found == 0 and block_name(i, 1, one) != 0 {
+        alloc dev := block_find(one)
+        if kind == BT_NUMBERS { blocktree_number(dev, one) }
+        if dev != 0 and cstr_len(one) == len and __memcmp(one, name, len) == 0 {
+            alloc nr := dev & ((1 << DEV_BLOCK_NR) - 1)
+            found := (__lsr(dev - DEV_BLOCK, DEV_BLOCK_NR) << 16) | (nr << 4) | (nr == 0 ? BT_DISK : BT_PART)
+        }
+        i += 1
+    }
+    kfree(one)
+    return found
+}
+
+# For link_follow, as ut_follow.
+proc blocktree_follow(path, last, target) {
+    if cstr_starts_omg(path, "/sys/dev/block/") == 0 and cstr_starts_omg(path, "/sys/class/block/") == 0 { return 0 }
+    alloc end := path_rest(path + 5)                            # behind the "block"
+    end += path_name_len(end, PATH_MAX)
+    end := path_slashes(end)
+    end += path_name_len(end, PATH_MAX)
+    if __peek8(end) == 0 and last == 0 { return 0 }
+    alloc dir := blocktree_link(path, end - path)
+    if dir == 0 { return 0 }
+    return procfd_go_on(path, target, blocktree_path(dir, target), end)
+}
+
+# For link_read: from where the link is, both have two directories below /sys.
+proc blocktree_link_text(path, out) {
+    alloc dir := blocktree_link(path, cstr_len(path))
+    if dir == 0 { return 0 - EINVAL }
+    alloc target := kmalloc(PATH_MAX)
+    if target == 0 { return 0 - ENOMEM }
+    blocktree_path(dir, target)
+    cstr_copy_omg(out, "../../", PATH_MAX)
+    alloc r := cstr_cat(out, target + 5, PATH_MAX)
+    kfree(target)
+    return r
+}
