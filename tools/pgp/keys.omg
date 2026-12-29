@@ -1,0 +1,627 @@
+;;;omg
+
+# tools/pgp/keys.omg
+#
+# Keys of OpenPGP: whose they are, what they may do, and the arithmetic with them.
+#
+#     for k in keys.read(b) { emit k.print, k.people[0].text, keys.state(k, now) }
+#     alloc k := keys.make([{name: "Ada", mail: "ada@example.org"}], now)
+#     keys.write(k, "", "")                     # what everybody may have
+#     keys.write(k, password, "")               # with its secret, locked with a password
+#     keys.unlock(k, password)                  # none, or LOCKED is raised
+#
+# A key {print, id, made, alg, parts: [{key, flags, until, ...}], people: [{text, name, mail}], until,
+# gone, features} is the one that signs for all of it, with others below it: one of those is what
+# a message is encrypted for. What is not signed by the first is not there: anybody could have
+# added it.
+#
+# What nobody knows here: DSA and ElGamal, which were usual until 2009, and the curves of
+# Brainpool and Ed448.
+
+import "../browser/ciphers.omg" as aes
+import "../browser/pairs.omg" as pairs
+import "../browser/pk.omg" as pk
+import "../lib/curve25519.omg" as curve25519
+import "../lib/utf8.omg" as utf8
+import "ciphers.omg" as ciphers
+import "packets.omg" as packets
+import "std/str" as str
+
+alloc LOCKED := "that is not its password"
+alloc OTHER := "it is of a kind that is not known here"
+alloc NO_SECRET := "the secret of this key is not in the file"
+
+alloc RSA := 1
+alloc ECDH := 18
+alloc ECDSA := 19
+alloc EDDSA := 22
+alloc X25519 := 25
+alloc ED25519 := 27
+
+# What a key may do.
+alloc CERTIFY := 1
+alloc SIGN := 2
+alloc ENCRYPT := 4 | 8
+
+alloc CURVES := {"2A8648CE3D030107": "p256", "2B81040022": "p384", "2B81040023": "p521", "2B06010401DA470F01": "ed25519", "2B060104019755010501": "x25519"}
+alloc NAMES := {ed25519: "2B06010401DA470F01", x25519: "2B060104019755010501"}
+alloc FUTURE := 86400             # clocks of others may be wrong by a day
+
+# --- reading ----------------------------------------------------------------------------------
+
+# The part of a packet with a key that is public: [the key, what follows].
+proc _public(b) {
+    alloc version := packets.number(b, 0, 1)
+    alloc k := {version: version, made: packets.number(b, 1, 4), alg: packets.number(b, 5, 1), curve: "", n: none, e: none, point: none, way: none, body: none, print: "", id: none, secret: none, sealed: none, below: false}
+    alloc at := 6
+    alloc end := length(b)
+    if version == 6 {
+        end := 10 + packets.number(b, 6, 4)
+        at := 10
+    } elif version != 4 { raise(OTHER) }
+    if k.alg in [1, 2, 3] {
+        k.alg := RSA
+        alloc [n, next] := packets.large(b, at)
+        alloc [e, last] := packets.large(b, next)
+        k.n := n
+        k.e := e
+        at := last
+    } elif k.alg in [ECDH, ECDSA, EDDSA] {
+        alloc [oid, next] := packets.piece(b, at + 1, packets.number(b, at, 1))
+        alloc name := packets.hex(oid)
+        if not has_key(CURVES, name) { raise(OTHER) }
+        k.curve := CURVES[name]
+        k.oid := oid
+        alloc [point, last] := packets.large(b, next)
+        at := last
+        if (k.alg == EDDSA) != (k.curve == "ed25519") or k.curve == "x25519" and k.alg != ECDH { raise(OTHER) }
+        if k.curve in ["ed25519", "x25519"] {
+            if length(point) != 33 or point[0] != 0x40 { raise(OTHER) }
+            k.point := point[1:]
+        } else {
+            k.point := pairs.point_from(k.curve, point)
+            if k.point == false { raise(packets.BROKEN) }
+        }
+        if k.alg == ECDH {
+            alloc [way, after] := packets.piece(b, at + 1, packets.number(b, at, 1))
+            if length(way) < 3 or way[0] != 1 { raise(OTHER) }
+            k.way := way
+            at := after
+        }
+    } elif k.alg in [X25519, ED25519] {
+        k.curve := k.alg == X25519 ? "x25519" : "ed25519"
+        alloc [point, last] := packets.piece(b, at, 32)
+        k.point := point
+        at := last
+    } else { raise(OTHER) }
+    if version == 4 { end := at } elif at != end { raise(packets.BROKEN) }
+    return [named(k, b[:end]), end]
+}
+proc named(k, body) {
+    k.body := body
+    alloc sum := ciphers.hash(k.version == 6 ? "sha256" : "sha1", [marked(k)])
+    k.print := packets.hex(sum)
+    k.id := k.version == 6 ? sum[:8] : sum[12:]
+    return k
+}
+# As signatures see it.
+proc marked(k) { return k.version == 6 ? to_bytes([0x9B]) + packets.big(length(k.body), 4) + k.body : to_bytes([0x99]) + packets.big(length(k.body), 2) + k.body }
+
+# The secret that follows it: open, or locked with a password.
+proc _secret(k, b, at) {
+    alloc how := packets.number(b, at, 1)
+    at += 1
+    alloc s := {how: how, alg: 0, way: none, iv: none, data: none, aead: 0}
+    if how == 0 {
+        s.data := b[at:]
+        k.sealed := s
+        return none
+    }
+    # version 6 says how long what follows is
+    if k.version == 6 { at += 1 }
+    if how in [253, 254, 255] {
+        s.alg := packets.number(b, at, 1)
+        at += 1
+        if how == 253 {
+            s.aead := packets.number(b, at, 1)
+            at += 1
+        }
+        if k.version == 6 { at += 1 }
+        alloc [way, next] := ciphers.read_way(b, at)
+        s.way := way
+        at := next
+    } else {
+        # as before 1999
+        s.alg := how
+        s.way := {kind: 0}
+    }
+    alloc size := how == 253 ? (s.aead == 1 ? 16 : s.aead == 2 ? 15 : 12) : 16
+    if at + size <= length(b) {
+        s.iv := b[at:at + size]
+        s.data := b[at + size:]
+    }
+    k.sealed := s
+    return none
+}
+
+# All keys in these bytes, as text or not. Those of another kind are left out.
+proc read(b) {
+    alloc list := []
+    alloc blocks := packets.unarmored(b)
+    for block in length(blocks) == 0 ? [{kind: "KEY", data: b}] : blocks {
+        if not str.contains(block.kind, "KEY") { continue }
+        alloc some := []
+        for p in packets.read(block.data) {
+            if p.tag == packets.PUBLIC or p.tag == packets.SECRET {
+                if some != [] { append(list, some) }
+                some := []
+            }
+            append(some, p)
+        }
+        if some != [] { append(list, some) }
+    }
+    alloc out := []
+    for some in list {
+        alloc k := none
+        try { k := _whole(some) } except e { }
+        if k != none { append(out, {**k, all: some}) }
+    }
+    return out
+}
+# The bytes that it was read from, without other keys of the same file.
+proc as_it_came(k) { return packets.together([packets.write(p.tag, p.body) for p in k.all]) }
+proc _whole(list) {
+    if not list[0].tag in [packets.PUBLIC, packets.SECRET] { return none }
+    alloc [first, end] := _public(list[0].body)
+    if list[0].tag == packets.SECRET { _secret(first, list[0].body, end) }
+    alloc out := {print: first.print, id: first.id, made: first.made, alg: first.alg, first: first, parts: [], people: [], until: 0, gone: false, features: 0, heads: [], packet: {tag: packets.PUBLIC, body: first.body}}
+    alloc latest := none                 # what the key says about all of itself
+    alloc now := none                    # what the signatures that come next are about
+    alloc signed := to_bytes([])
+    for p in list[1:] {
+        match p.tag {
+            case packets.USER {
+                now := {kind: "user", text: _text(p.body), sig: none, gone: none, packet: p, sigs: []}
+                signed := marked(first) + to_bytes([0xB4]) + packets.big(length(p.body), 4) + p.body
+                append(out.people, now)
+            }
+            case packets.PUBLIC_SUB, packets.SECRET_SUB {
+                now := {kind: "sub", key: none, sig: none, gone: none, packet: p, sigs: []}
+                try {
+                    alloc [k, at] := _public(p.body)
+                    k.below := true
+                    if p.tag == packets.SECRET_SUB { _secret(k, p.body, at) }
+                    now.key := k
+                    now.packet := {tag: packets.PUBLIC_SUB, body: k.body}
+                    signed := marked(first) + marked(k)
+                    append(out.parts, now)
+                } except e { now := {kind: "other"} }
+            }
+            case packets.PICTURE { now := {kind: "other"} }
+            case packets.SIGNATURE {
+                alloc s := none
+                try { s := signature(p.body) } except e { continue }
+                if not is_by(s, first) { continue }
+                if now == none {
+                    if s.type == 0x1F and _is_newer(s, latest) and is_right(s, first, marked(first)) {
+                        latest := s
+                        append(out.heads, p)
+                    }
+                    if s.type == 0x20 and is_right(s, first, marked(first)) {
+                        out.gone := true
+                        append(out.heads, p)
+                    }
+                    continue
+                }
+                if now.kind == "user" and s.type in [0x10, 0x11, 0x12, 0x13, 0x30] or now.kind == "sub" and s.type in [0x18, 0x28] {
+                    if not is_right(s, first, signed) { continue }
+                    if s.type in [0x30, 0x28] { now.gone := now.gone == none or s.made > now.gone.made ? s : now.gone } elif _is_newer(s, now.sig) {
+                        # a key that signs has to say itself that it belongs here: otherwise anybody
+                        # could claim the signatures of somebody else
+                        if s.type == 0x18 and (flags_of(s, now.key) & SIGN) != 0 and not _is_agreed(s, now.key, signed) { continue }
+                        now.sig := s
+                    }
+                    append(now.sigs, p)
+                }
+                # this one may stand anywhere
+                if s.type == 0x20 and is_right(s, first, marked(first)) {
+                    out.gone := true
+                    append(out.heads, p)
+                }
+            }
+            else { }
+        }
+    }
+    out.people := [p for p in out.people if p.sig != none and (p.gone == none or p.gone.made < p.sig.made)]
+    # what stands first in the list is what the owner wants to be called
+    out.people := [*[p for p in out.people if p.sig.main], *[p for p in out.people if not p.sig.main]]
+    if latest == none and out.people != [] { latest := out.people[0].sig }
+    if latest == none { return none }
+    for p in out.people { for [name, v] in [["name", name_in(p.text)], ["mail", mail_in(p.text)]] { p[name] := v } }
+    out.until := latest.lasts == 0 ? 0 : first.made + latest.lasts
+    out.features := latest.features
+    # a key below that was taken back stays gone
+    out.parts := [
+        {key: first, flags: flags_of(latest, first) | CERTIFY, until: 0, packet: none, sigs: []},
+        *[{key: p.key, flags: flags_of(p.sig, p.key), until: p.sig.lasts == 0 ? 0 : p.key.made + p.sig.lasts, packet: p.packet, sigs: p.sigs} for p in out.parts if p.sig != none and p.gone == none]
+    ]
+    return out
+}
+# When its owner has last said something about it.
+proc newest(k) {
+    alloc out := k.made
+    for some in [k.heads, *[p.sigs for p in k.people], *[p.sigs for p in k.parts]] {
+        for p in some {
+            alloc s := signature(p.body)
+            if s.made > out { out := s.made }
+        }
+    }
+    return out
+}
+proc _is_newer(s, than) { return than == none or s.made >= than.made }
+proc _is_agreed(s, sub, signed) {
+    if s.back == none { return false }
+    try {
+        alloc b := signature(s.back)
+        return b.type == 0x19 and is_right(b, sub, signed)
+    } except e { return false }
+}
+# What a key may do: as its owner says, or else what its kind can.
+proc flags_of(s, k) {
+    if s.flags >= 0 { return s.flags }
+    return k.alg == RSA ? SIGN | ENCRYPT : k.alg in [ECDH, X25519] ? ENCRYPT : SIGN
+}
+
+proc _text(b) { return utf8.clean(b[:2000]) }
+# "Ada Lovelace (work) <ada@example.org>"
+proc name_in(text) {
+    alloc i := str_find(text, "<")
+    alloc t := i >= 0 ? text[:i] : str.contains(text, "@") ? "" : text
+    return str.trim(t)
+}
+proc mail_in(text) {
+    alloc t := str.trim(text)
+    if t != "" and t[-1] == ">" and str_find(t, "<") >= 0 {
+        alloc parts := str.split(t[:-1], "<")
+        t := parts[length(parts) - 1]
+    } elif str.contains(t, " ") { return "" }
+    return str.contains(t, "@") ? str.trim(t) : ""
+}
+
+# --- signatures ---------------------------------------------------------------------------------
+
+proc signature(b) {
+    alloc s := {
+        version: packets.number(b, 0, 1), type: 0, alg: 0, hash: "", made: 0, until: 0, lasts: 0, flags: -1, features: 0, main: false, back: none,
+        id: none, print: none, signed: none, salt: to_bytes([]), left: 0, numbers: none, bad: false, whose: ""
+    }
+    if not s.version in [4, 6] { raise(OTHER) }
+    alloc wide := s.version == 6 ? 4 : 2
+    s.type := packets.number(b, 1, 1)
+    s.alg := packets.number(b, 2, 1)
+    s.hash := ciphers.hash_name(packets.number(b, 3, 1))
+    alloc [hashed, next] := packets.piece(b, 4 + wide, packets.number(b, 4, wide))
+    s.signed := b[:next]
+    alloc [open, at] := packets.piece(b, next + wide, packets.number(b, next, wide))
+    _about(s, hashed, true)
+    _about(s, open, false)
+    s.left := packets.number(b, at, 2)
+    at += 2
+    if s.version == 6 {
+        alloc [salt, last] := packets.piece(b, at + 1, packets.number(b, at, 1))
+        s.salt := salt
+        at := last
+    }
+    s.numbers := b[at:]
+    return s
+}
+# What it says besides. What is not signed is only believed when it cannot do harm: which key it is from.
+proc _about(s, b, is_signed) {
+    alloc at := 0
+    loop at < length(b) {
+        alloc n := b[at]
+        at += 1
+        if n == 255 {
+            n := packets.number(b, at, 4)
+            at += 4
+        } elif n >= 192 {
+            n := (n - 192) * 256 + packets.number(b, at, 1) + 192
+            at += 1
+        }
+        if n == 0 { raise(packets.BROKEN) }
+        alloc [v, next] := packets.piece(b, at, n)
+        at := next
+        alloc kind := v[0] & 127
+        v := v[1:]
+        if kind == 16 and length(v) == 8 and s.id == none { s.id := v }
+        if kind == 33 and length(v) > 20 and s.print == none { s.print := packets.hex(v[1:]) }
+        if kind == 32 and s.back == none { s.back := v }
+        if not is_signed { continue }
+        match kind {
+            case 2 { s.made := packets.number(v, 0, 4) }
+            case 3 { s.until := packets.number(v, 0, 4) }
+            case 9 { s.lasts := packets.number(v, 0, 4) }
+            case 25 { s.main := length(v) > 0 and v[0] != 0 }
+            case 27 { s.flags := length(v) > 0 ? v[0] : 0 }
+            case 28 { s.whose := _text(v) }
+            case 30 { s.features := length(v) > 0 ? v[0] : 0 }
+            case 4, 5, 6, 7, 11, 12, 16, 20, 21, 22, 23, 24, 26, 29, 31, 32, 33, 34, 35, 37, 39 { }
+            else { if (b[next - n] & 128) != 0 { s.bad := true } }
+        }
+    }
+    return none
+}
+proc is_by(s, k) { return s.print != none ? s.print == k.print : s.id != none and s.id == k.id }
+
+# Is it the signature of the key `k` for these bytes?
+proc is_right(s, k, b) {
+    if s.hash == "" or s.bad { return false }
+    alloc end := to_bytes([s.version, 0xFF]) + packets.big(length(s.signed), 4)
+    try { return _fits(s, k, packets.together([s.salt, b, s.signed, end])) } except e { return false }
+}
+proc _fits(s, k, message) {
+    alloc b := s.numbers
+    match k.alg {
+        case RSA {
+            alloc [sig, end] := packets.large(b, 0)
+            sig := packets.filled(sig, length(k.n))
+            if s.hash == "sha224" { return s.alg in [1, 3] and pairs.rsa_open({n: k.n, e: k.e}, sig) == _for_224(length(k.n), ciphers.hash("sha224", [message])) }
+            return s.alg in [1, 3] and pairs.old_check({n: k.n, e: k.e}, s.hash, message, sig)
+        }
+        case ECDSA {
+            alloc [r, next] := packets.large(b, 0)
+            alloc [x, end] := packets.large(b, next)
+            alloc size := pk.curve(k.curve).size
+            return s.alg == ECDSA and pk.ecdsa_verify(k.curve, k.point, ciphers.hash(s.hash, [message]), packets.filled(r, size), packets.filled(x, size))
+        }
+        case EDDSA {
+            alloc [r, next] := packets.large(b, 0)
+            alloc [x, end] := packets.large(b, next)
+            return s.alg == EDDSA and curve25519.verify(k.point, ciphers.hash(s.hash, [message]), packets.filled(r, 32) + packets.filled(x, 32))
+        }
+        case ED25519 { return s.alg == ED25519 and length(b) == 64 and curve25519.verify(k.point, ciphers.hash(s.hash, [message]), b) }
+    }
+    return false
+}
+
+# What an RSA signature with SHA-224 holds: the browser has no use for that one.
+proc _for_224(n, sum) {
+    alloc tail := pk.hex_bytes("302d300d06096086480165030402040500041c") + sum
+    return to_bytes([0, 1]) + bytes_repeat(0xFF, n - length(tail) - 3) + to_bytes([0]) + tail
+}
+
+proc _said(kind, b) { return packets.size(length(b) + 1) + to_bytes([kind]) + b }
+# A new one, by a key with its secret. `more` is what else it says, as _said() has it.
+proc sign(k, type, b, more, now) {
+    if k.secret == none { raise(LOCKED) }
+    alloc hash := k.curve in ["p384", "p521"] ? 10 : 8
+    alloc alg := ciphers.hash_name(hash)
+    alloc salt := k.version == 6 ? random_bytes(16) : to_bytes([])
+    alloc wide := k.version == 6 ? 4 : 2
+    alloc says := _said(33, to_bytes([k.version]) + _bytes(k.print)) + _said(2, packets.big(now, 4)) + more
+    alloc head := to_bytes([k.version, type, k.alg, hash]) + packets.big(length(says), wide) + says
+    alloc message := packets.together([salt, b, head, to_bytes([k.version, 0xFF]) + packets.big(length(head), 4)])
+    alloc sum := ciphers.hash(alg, [message])
+    alloc numbers := to_bytes([])
+    match k.alg {
+        case RSA {
+            alloc sig := pairs.old_sign(k.secret, alg, message)
+            if sig == false { raise("this key cannot sign") }
+            numbers := packets.put_large(sig)
+        }
+        case ECDSA {
+            alloc sig := pairs.ec_sign(k.secret, alg, message)
+            alloc half := length(sig) // 2
+            numbers := packets.put_large(sig[:half]) + packets.put_large(sig[half:])
+        }
+        case EDDSA, ED25519 {
+            alloc sig := curve25519.sign(k.secret, sum, k.point)
+            numbers := k.alg == EDDSA ? packets.put_large(sig[:32]) + packets.put_large(sig[32:]) : sig
+        }
+        else { raise("this key cannot sign") }
+    }
+    alloc open := k.version == 6 ? to_bytes([]) : _said(16, k.id)
+    return head + packets.big(length(open), wide) + open + sum[:2] + (k.version == 6 ? to_bytes([16]) + salt : salt) + numbers
+}
+proc _bytes(hex) { return pk.hex_bytes(str.to_lower(hex)) }
+
+# --- which of them ------------------------------------------------------------------------------
+
+# "" when it can be used, or "gone", "over", "early".
+proc state(k, now) {
+    if k.gone { return "gone" }
+    if k.until != 0 and now > k.until { return "over" }
+    return k.made > now + FUTURE ? "early" : ""
+}
+# The part that something is encrypted for: the newest one, or none.
+proc for_secrets(k, now) {
+    if state(k, now) != "" { return none }
+    alloc best := none
+    for p in k.parts {
+        if (p.flags & ENCRYPT) == 0 or not p.key.alg in [RSA, ECDH, X25519] or p.until != 0 and now > p.until or p.key.made > now + FUTURE or _is_short(p.key) { continue }
+        if best == none or p.key.made >= best.key.made { best := p }
+    }
+    return best == none ? none : best.key
+}
+# The part that signs.
+proc for_signing(k, now) {
+    if state(k, now) != "" { return none }
+    alloc best := none
+    for p in k.parts {
+        if (p.flags & SIGN) == 0 or not p.key.alg in [RSA, ECDSA, EDDSA, ED25519] or p.until != 0 and now > p.until or p.key.sealed == none and p.key.secret == none { continue }
+        if best == none or p.key.made >= best.key.made { best := p }
+    }
+    return best == none ? none : best.key
+}
+proc _is_short(k) { return k.alg == RSA and length(k.n) < 256 }
+
+# --- its secret ---------------------------------------------------------------------------------
+
+proc has_secret(k) {
+    for p in k.parts { if p.key.sealed != none and p.key.sealed.data != none { return true } }
+    return false
+}
+# Opens all of them that are there.
+proc unlock(k, password) {
+    alloc some := 0
+    alloc had := {}
+    for p in k.parts {
+        if p.key.sealed == none { continue }
+        # one that lies somewhere else, on a card for example
+        if p.key.sealed.data == none { continue }
+        _unlock(p.key, string_bytes(password), had)
+        some += 1
+    }
+    return some > 0 ? none : raise(NO_SECRET)
+}
+proc _unlock(k, password, had) {
+    alloc s := k.sealed
+    alloc b := s.data
+    # the older ones have a sum of two bytes behind them
+    alloc behind := s.how == 0 and k.version == 6 ? 0 : 2
+    if s.how != 0 {
+        alloc size := ciphers.key_size(s.alg)
+        if size == 0 or s.way.kind == 0 and not has_key(s.way, "alg") { raise(OTHER) }
+        # the parts of a key are often locked in the same way
+        alloc name := f"{s.way} {size}"
+        if not has_key(had, name) { had[name] := ciphers.from_password(s.way, password, size) }
+        alloc key := had[name]
+        if key == none { raise(OTHER) }
+        if s.how == 253 {
+            alloc tag := to_bytes([k.below ? 0xC7 : 0xC5])
+            alloc own := aes.hkdf("sha256", key, to_bytes([]), tag + to_bytes([k.version, s.alg, s.aead]), size)
+            b := ciphers.open_one(s.aead, own, s.iv, tag + k.body, b)
+            if b == false { raise(LOCKED) }
+            behind := 0
+        } else { b := ciphers.cfb(key, s.iv, b, false) }
+        if s.how == 254 {
+            behind := 20
+            if length(b) < 20 or not aes.same(ciphers.hash("sha1", [b[:length(b) - 20]]), b[length(b) - 20:]) { raise(LOCKED) }
+        }
+    }
+    if behind == 2 {
+        alloc sum := 0
+        for v in b[:length(b) - 2] { sum += v }
+        if length(b) < 2 or (sum & 0xFFFF) != packets.number(b, length(b) - 2, 2) { raise(s.how == 0 ? packets.BROKEN : LOCKED) }
+    }
+    k.secret := _half(k, b[:length(b) - behind])
+    return none
+}
+# The secret half, as the arithmetic wants it. It has to belong to the public one.
+proc _half(k, b) {
+    match k.curve {
+        case "" {
+            alloc at := 0
+            alloc list := []
+            for i in 0..4 {
+                alloc [v, next] := packets.large(b, at)
+                append(list, v)
+                at := next
+            }
+            # the other way round, because the last number is for that order
+            alloc [d, q, p, qi] := list
+            alloc key := {n: k.n, e: k.e, d: d, p: p, q: q, qi: qi, dp: _rest(d, p), dq: _rest(d, q)}
+            return pairs.is_rsa(key) ? key : raise(packets.BROKEN)
+        }
+        case "ed25519" {
+            alloc seed := k.alg == ED25519 ? b : packets.filled(packets.large(b, 0)[0], 32)
+            return length(seed) == 32 and curve25519.public_key(seed) == k.point ? seed : raise(packets.BROKEN)
+        }
+        case "x25519" {
+            alloc secret := k.alg == X25519 ? b : _turned(packets.filled(packets.large(b, 0)[0], 32))
+            return length(secret) == 32 and curve25519.agree_public(secret) == k.point ? secret : raise(packets.BROKEN)
+        }
+    }
+    alloc key := {curve: k.curve, point: k.point, d: packets.filled(packets.large(b, 0)[0], pk.curve(k.curve).size)}
+    return pairs.is_ec(key) ? key : raise(packets.BROKEN)
+}
+proc _rest(d, p) { return pairs.short(pairs.left_of(pairs.number(d), pairs.minus(pairs.number(p), [1]))) }
+proc _turned(b) { return to_bytes([b[length(b) - 1 - i] for i in 0..length(b)]) }
+proc _whole_secret(k) {
+    if k.alg == RSA { return packets.together([packets.put_large(v) for v in [k.secret.d, k.secret.q, k.secret.p, k.secret.qi]]) }
+    if k.alg in [X25519, ED25519] { return k.secret }
+    return packets.put_large(k.curve == "ed25519" ? k.secret : k.curve == "x25519" ? _turned(k.secret) : k.secret.d)
+}
+
+# --- making and writing ---------------------------------------------------------------------------
+
+# One that signs, and one below it that messages are encrypted for. people: [{name, mail}, ...]
+proc make(people, now) {
+    alloc seed := random_bytes(32)
+    alloc secret := random_bytes(32)
+    # as its owner would have to make it anyway
+    secret[0] := secret[0] & 0xF8
+    secret[31] := secret[31] & 0x7F | 0x40
+    proc body(alg, name, point, more) {
+        alloc oid := _bytes(NAMES[name])
+        return to_bytes([4]) + packets.big(now, 4) + to_bytes([alg, length(oid)]) + oid + packets.put_large(to_bytes([0x40]) + point) + more
+    }
+    alloc [first, end] := _public(body(EDDSA, "ed25519", curve25519.public_key(seed), to_bytes([])))
+    alloc [sub, last] := _public(body(ECDH, "x25519", curve25519.agree_public(secret), to_bytes([3, 1, 8, 7])))
+    first.secret := seed
+    sub.secret := secret
+    sub.below := true
+    alloc list := [{tag: packets.PUBLIC, body: first.body}]
+    # what it can do: sign, and which ciphers and hashes it wants to get, and that it knows
+    # messages with a proof
+    alloc likes := _said(11, to_bytes([9, 8, 7])) + _said(21, to_bytes([10, 9, 8])) + _said(22, to_bytes([0])) + _said(30, to_bytes([1]))
+    for i, p in people {
+        alloc text := string_bytes(p.name == "" ? p.mail : p.mail == "" ? p.name : f"{p.name} <{p.mail}>")
+        append(list, {tag: packets.USER, body: text})
+        alloc says := _said(27, to_bytes([CERTIFY | SIGN])) + likes + (i == 0 ? _said(25, to_bytes([1])) : to_bytes([]))
+        append(list, {tag: packets.SIGNATURE, body: sign(first, 0x13, marked(first) + to_bytes([0xB4]) + packets.big(length(text), 4) + text, says, now)})
+    }
+    append(list, {tag: packets.PUBLIC_SUB, body: sub.body})
+    append(list, {tag: packets.SIGNATURE, body: sign(first, 0x18, marked(first) + marked(sub), _said(27, to_bytes([ENCRYPT])), now)})
+    alloc k := _whole(list)
+    k.parts[0].key.secret := seed
+    k.parts[1].key.secret := secret
+    return k
+}
+
+# With its secret when there is a password. `mail`: only what somebody needs who writes to this
+# address, or "" for all.
+proc write(k, password, mail) {
+    alloc out := []
+    proc put(tag, body) { append(out, packets.write(tag, body)) }
+    alloc had := {}
+    proc key(part) {
+        alloc one := part.key
+        if password == "" { return put(one.below ? packets.PUBLIC_SUB : packets.PUBLIC, one.body) }
+        if one.secret == none { raise(LOCKED) }
+        return put(one.below ? packets.SECRET_SUB : packets.SECRET, one.body + _locked(one, password, had))
+    }
+    key(k.parts[0])
+    for p in k.heads { put(p.tag, p.body) }
+    alloc some := k.people
+    alloc parts := k.parts[1:]
+    if mail != "" {
+        some := [p for p in some if str.to_lower(p.mail) == str.to_lower(mail)]
+        some := some == [] ? k.people[:1] : some[:1]
+        alloc newest := k.made
+        for p in k.parts { if p.key.made > newest { newest := p.key.made } }
+        alloc best := for_secrets(k, newest)
+        parts := [p for p in parts if p.key == best or (p.flags & SIGN) != 0]
+    }
+    for p in some {
+        put(packets.USER, p.packet.body)
+        for s in mail == "" ? p.sigs : p.sigs[-1:] { put(s.tag, s.body) }
+    }
+    for p in parts {
+        key(p)
+        for s in mail == "" ? p.sigs : p.sigs[-1:] { put(s.tag, s.body) }
+    }
+    return packets.together(out)
+}
+alloc TURNS := 0xE0                    # 16 MB go through the hash for each key made from a password
+proc _locked(k, password, had) {
+    if not has_key(had, "key") {
+        had.salt := random_bytes(8)
+        had.key := ciphers.from_password({kind: 3, alg: "sha256", salt: had.salt, count: (16 + (TURNS & 15)) << ((TURNS >> 4) + 6)}, string_bytes(password), 32)
+    }
+    alloc iv := random_bytes(16)
+    alloc b := _whole_secret(k)
+    # version 6 would want other proofs, and nobody makes one here
+    if k.version != 4 { raise(OTHER) }
+    return to_bytes([254, 9, 3, 8]) + had.salt + to_bytes([TURNS]) + iv + ciphers.cfb(had.key, iv, b + ciphers.hash("sha1", [b]), true)
+}
