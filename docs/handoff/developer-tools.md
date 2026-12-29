@@ -13,7 +13,9 @@ and `omg-trace` in raw mode). What they can do, how they work and what they cann
   of values.
 - `omg-debug`: breakpoints with conditions, steps, values and expressions, changing variables,
   errors before the calls that led to them are gone, attaching to a program that runs. As a command and,
-  with `--dap`, for editors ([ADR 65](../adr/0065-a-debugger-of-our-own.md)).
+  with `--dap`, for editors ([ADR 65](../adr/0065-a-debugger-of-our-own.md)). It has two engines
+  ([ADR 92](../adr/0092-the-debugger-on-every-system.md)): machine code on Linux and OMG OS on x86-64, and the
+  bytecode interpreter on every system (`--vm`).
 - `vscode/`: the extension for VS Code. It carries `omg-lsp`, compiled to JavaScript, and starts
   `omg-debug` ([ADR 91](../adr/0091-one-language-server.md)). Nothing about the language is in it but
   the colours.
@@ -29,6 +31,10 @@ and `omg-trace` in raw mode). What they can do, how they work and what they cann
   its kind, and that nothing about it is taken for certain. A back end that keeps a variable in a
   register, or leaves a test out because it knows the answer, has to ask for `--steps` first.
   Otherwise the debugger shows old values, or a changed variable changes nothing.
+- The other engine works with the interpreter's own variables, through `vm_state`, `vm_watch` and
+  `vm_run_for` in `src/vm.omg`. It works out lines and variables from bytecode as `mg_debug` in
+  `src/backends/native-x64.omg` does for machine code (`tools/debugger/code.omg`): who changes one changes both.
+  A builtin that waits, or that shows a program its connections or signals, belongs into `WATCHED` in `guest.omg`.
 - The debugger finds some places of the runtime by their names as symbols (`tables.omg`) and knows
   the layout of lists, dicts and objects (`values.omg`). The suites `debugger` and `gdb` notice
   most changes.
@@ -46,7 +52,10 @@ and `omg-trace` in raw mode). What they can do, how they work and what they cann
   `PATH`. Without it every `import "std/..."` is an error.
 - Only root can take hold of a program that somebody else has started, on OMG OS as on Ubuntu
   (`ptrace_scope` 1). A program that `omg-debug` starts itself is no trouble.
-- In a container that allows no ptrace the suite `debugger` says so and skips nearly everything.
+- In a container that allows no ptrace the suite `debugger` says so and tests only the interpreter's engine.
+- A step that differs between the engines: `random_test` with `--vm` and without says at which stop. Where they
+  differ the interpreter was right more often than not.
+- Wine can fail at once with "double free" when the environment is large. `env -i HOME=... PATH=... wine` helps.
 
 ## What nobody has tried
 
@@ -55,15 +64,17 @@ and `omg-trace` in raw mode). What they can do, how they work and what they cann
 - `omg-lsp` in Vim and Helix: their settings in its README come from their manuals. Neovim 0.9.5
   (`tests/lsp/neovim.sh`) and Emacs 29.3 were tried.
 - `omg-debug` in another editor than VS Code and OMG Code.
+- The interpreter's engine on a real Windows, on a Mac, and with Ctrl+C in a Windows console. It was tried in Wine 9,
+  in QEMU for ARM and built through C on Linux. CI runs the suite `debugger` on all of them.
 - `omg-debug` with one program out of a file that holds several (`omg --build --many`).
 - The debugger on real hardware; its tests ran on Linux 6.x in a virtual machine and on OMG OS in
   QEMU.
 
 ## What comes next
 
-- Calls of procs in expressions of the debugger, and putting a new text or list into a variable.
-  Both need the program to run a little on behalf of the debugger.
-- Other systems: ARM and macOS need another `omg-trace`; Windows has its own interface for
-  debuggers. A debugger on the bytecode interpreter would work everywhere, more slowly.
+- Calls of procs in expressions, and putting a new text or list into a variable, with machine code, as the
+  interpreter's engine has it. Both need the program to run a little on behalf of the debugger.
+- Machine code on other systems: ARM and macOS need another `omg-trace`; Windows has its own interface for
+  debuggers. That would be a third engine (`engine.omg` lists what one has to have).
 - `omg --check` follows values through the whole program (`src/flow.omg`); the language server
   asks `src/types.omg` only, one file and what it imports.
