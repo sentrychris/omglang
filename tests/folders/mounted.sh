@@ -2,7 +2,7 @@
 # tests/folders/mounted.sh BIN DIR: folders that are mounted, compared with an ordinary disk.
 #
 # tests/folders.sh starts this as root, which mounting needs. BIN has the programs (omg-folder,
-# inmemory, calls, between, neighbours, window_test, sshd, sftp-server, ssh-keygen, mv), DIR is for files. Each line that
+# inmemory, calls, between, neighbours, window_test, sshd, sftp-server, ssh-keygen, and some of tools/unix), DIR is for files. Each line that
 # this prints is a check: "ok ..." or "FAILED ...".
 
 set -u
@@ -105,6 +105,31 @@ no_memory
 in_memory 0 write 3 28
 is "a disk that gets full says so" "No space left on device" "$(dd if=/dev/zero of="$D/m/x" bs=131072 count=20 2>&1 | grep -o "No space left on device" | head -1)"
 no_memory
+# Little is written at once, and whether there was room for it only closing the file tells.
+mkdir -p "$D/little/f"
+echo "some words" > "$D/little/a"
+echo "more of them" > "$D/little/f/b"
+while read -r left what; do
+    in_memory 0 write 1 28
+    said=$(cd "$D/little" && M="$D/m" PATH="$BIN:$PATH" bash -c "$what" 2>&1)
+    ended=$([ $? = 0 ] || echo "it failed")
+    there=$(ls -A "$D/m")
+    is "closing finds the disk full: $what" "it failed, No space left on device, $left" \
+        "$ended, $(echo "$said" | grep -o "No space left on device" | head -1), ${there:-nothing}"
+    no_memory
+done <<'END'
+nothing mv a $M/a
+nothing mv f $M/f
+a cp a $M/a
+a install a $M/a
+t.tar tar cf $M/t.tar f
+t.tgz tar czf $M/t.tgz f
+nothing zip $M/t.zip a
+a sort -o $M/a a
+a tee $M/a < a
+a cat a > $M/a
+END
+is "and what was to be moved is where it was" "some words more of them" "$(cat "$D/little/a" "$D/little/f/b" 2>&1 | tr '\n' ' ' | sed 's/ $//')"
 in_memory 0 list 2 5
 ls "$D/m" > /dev/null 2>&1
 is "a list that cannot be read is an error" "Input/output error" "$(sleep 1.5; ls "$D/m" 2>&1 > /dev/null | grep -o "Input/output error" | head -1)"
