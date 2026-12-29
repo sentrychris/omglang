@@ -1299,12 +1299,19 @@ Greek (whose capitals lose their accents), Turkish, Azerbaijani and
 Lithuanian when a script asks `toLocaleUpperCase("el")` or an element says
 `lang="el"`; `text-transform: capitalize` knows the Dutch `ij` too.
 
-With `Intl` a script writes numbers, prices, units, lists, "in 3 days", durations and
+With `Intl` a script writes numbers, prices, units, lists, dates, "in 3 days", durations and
 the names of countries as a language does, in 441 languages and countries: `NumberFormat`,
-`ListFormat`, `RelativeTimeFormat`, `DurationFormat`, `DisplayNames`, and `PluralRules` for the
+`ListFormat`, `DateTimeFormat`, `RelativeTimeFormat`, `DurationFormat`, `DisplayNames`, and `PluralRules` for the
 form of a word that goes with a number (219 languages). `Locale` takes the name of a
-language apart, and `toLocaleString()` of numbers and lists goes the same way.
-`DateTimeFormat` is [not there](#what-is-not-there).
+language apart, and `toLocaleString()` of numbers, dates and lists goes the same way.
+
+`DateTimeFormat` has all options, 18 calendars, 418 time zones with their names, and writes two dates as one text
+("Dec 29 – 31, 2026"). A date takes 2 millionths of a second when the same format is used
+again. `Temporal` is [not there](#what-is-not-there).
+
+`Date` goes by the time zone of the user. The browser takes it from the settings of the desktop, else from
+the variable `TZ`, else from the system, and tells the process of a page, which may open no files. The rules of all
+zones since 1890 are in the program (27 KB, from the database of 2026), so a page can ask about others too.
 
 `Collator` and `localeCompare()` put texts in the order of a language: in Swedish `å` comes
 after `z`, in German `ä` stands with `a`, or with `ae` as in a phone book, and Chinese
@@ -1313,7 +1320,7 @@ thousandths of a second. `Segmenter` cuts a text into characters as a reader see
 sentences, by the rules of Unicode 17. Thai, Lao, Khmer, Burmese, Chinese and Japanese are
 written without blanks; there words are found with the lists of Chromium.
 
-The data come from Unicode's CLDR and take 1.9 MB of the program, packed, and 1 MB of the fonts
+The data come from Unicode's CLDR and take 2 MB of the program, packed, and 1 MB of the fonts
 beside it. A language is unpacked when a script first asks for it.
 [`tools/browser/intl/`](../tools/browser/intl/README.md) says which file does what, how the data are
 made, and what is different from Chromium.
@@ -1331,8 +1338,9 @@ made, and what is different from Chromium.
 | `lib_regexp.omg` | 790 | `RegExp`, and what `match`, `replace` and `split` do with one. |
 | `lib_intl.omg` | 770 | `Intl`: `NumberFormat`, `PluralRules`, `ListFormat`, `RelativeTimeFormat`, `DisplayNames`. What languages do is in [`../intl/`](../tools/browser/intl/README.md). |
 | `lib_locale.omg`, `lib_collate.omg`, `lib_segment.omg`, `lib_duration.omg` | 850 | `Intl.Locale`; `Intl.Collator` and `localeCompare()`; `Intl.Segmenter`; `Intl.DurationFormat`. |
+| `lib_date.omg`, `lib_dates.omg` | 1,110 | `Date`; `Intl.DateTimeFormat`, and `toLocaleString()` of a date with its two sisters. |
 | `lib_local.omg` | 100 | `toLocaleString()` of numbers and lists. |
-| `lib_coll.omg`, `lib_typed.omg` | 1,970 | `Map`, `Set` and the weak ones, `Date`; `ArrayBuffer`, typed arrays, `DataView`, `TextEncoder`. |
+| `lib_coll.omg`, `lib_typed.omg` | 1,200 | `Map`, `Set` and the weak ones; `ArrayBuffer`, typed arrays, `DataView`, `TextEncoder`. |
 | `lib_iter.omg` | 320 | What every iterator can do: `map`, `filter`, `take` and so on. |
 | `lib_new.omg` | 560 | What came since 2023, such as `toSorted()`, `Object.groupBy()` and sets that are compared, and what is there for old pages. |
 | `lib_promise.omg` | 870 | Promises, `async`, timers and the queue of small tasks. |
@@ -1887,7 +1895,9 @@ order in each of 88 ways to sort, 16,000 random texts and 52,000 lines of Thai, 
 cut at the same places but for one, and of 30,000 random numbers 49 end in another digit: they have 16
 digits or more, and Chromium rounds them with floating-point numbers. In some languages, such as Kazakh
 and Uzbek, Chromium has no words for units or lists and writes English; this browser has
-them. The [whole list](../tools/browser/intl/README.md#compared-with-chromium) is with the files.
+them. Of 140,000 dates and pairs of dates, made up at random with random options, 182 came out in another way: half of them
+because the data of that Chromium differ in five languages, the others in calendars that are not ours. Of 45,000 questions
+about hours and clocks in eleven time zones none did. The [whole list](../tools/browser/intl/README.md#compared-with-chromium) is with the files.
 
 Shadow trees were compared on 600 pages made up at random, with trees in
 trees, slots in slots, styles from inside and outside, and changes by a script
@@ -1927,10 +1937,9 @@ Chromium's answer beside them.
 
 ## What is not there
 
-- **In JavaScript**: no `Intl.DateTimeFormat`, no resizable or shared
-  `ArrayBuffer`, no `Atomics`. `toLocaleString()` of a date takes no notice of the language. An array has no holes, a string counts characters and not UTF-16
-  units (so `.` in a regular expression without the flag `u` is a whole emoji),
-  and dates are in UTC. A proxy of a function traps calls and
+- **In JavaScript**: no `Temporal`, no resizable or shared
+  `ArrayBuffer`, no `Atomics`. The language of the browser is English for scripts, whatever the desktop speaks. An array has no holes, a string counts characters and not UTF-16
+  units (so `.` in a regular expression without the flag `u` is a whole emoji). A proxy of a function traps calls and
   `new` only. `eval` runs its text at the top level and does not see
   the variables of the function that calls it. An error is known by its line, not by its column.
   Setting `arguments[0]` does not change the parameter. Many programs that

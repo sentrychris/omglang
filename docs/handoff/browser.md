@@ -85,17 +85,19 @@ text from right to left with choosing) were joined by hand on the last day.
 - Windows of the browser were only tried on Linux with our own X server
   (`omg-desktop --script`). Not on Windows, macOS, or a real screen with OMG OS.
 - About 20 live sites were opened with it. They looked as in Chromium but for their
-  fonts. nodejs.org and archive.org stop without `Intl`, openstreetmap.org
-  without workers.
+  fonts. openstreetmap.org stops without workers.
 
-## Not on main
+## `Intl` and `Date`
 
-`Intl` for scripts is half done, on the branch `claude/project-thread-2auooj`
-(files `tools/browser/intl/`, `js/lib_intl.omg`, `tests/browser/mkintl.js`).
-There: `NumberFormat`, `PluralRules`, `RelativeTimeFormat`, `ListFormat`, `DisplayNames`,
-`getCanonicalLocales`. Missing: `Locale`, `Collator`, `Segmenter`, `DateTimeFormat`,
-`DurationFormat`, `supportedValuesOf`, `toLocaleString()` and `localeCompare()` through them, tests,
-the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zones.omg` first.
+`Intl` for scripts is complete (`tools/browser/intl/`, `js/lib_intl.omg` and its sisters, `js/lib_date.omg`). Its
+[guide](../../tools/browser/intl/README.md) lists the files and says what is different from Chromium. `Date` goes by the
+time zone of the user, which `where.omg` finds. `Temporal` is not begun. What cost time:
+
+- The installed Chromium has a cut-down copy of the data, and node has all of them. When the two do not agree on a
+  name, the data are the reason, not the rules.
+- ICU asks the patterns of a language in the order of their first letters and takes the first of the nearest. With another
+  order most dates are right, and a few in each language are not.
+- `node tests/browser/dates.js --with BROWSER --seeds 1-8 PAGE UTC` finds in a minute what the page alone does not.
 
 ## Small things that are known and left
 
@@ -180,6 +182,6 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 
 1. Scripts that reach into frames of their own site ([T38](../../BACKLOG.md)): editors and old
 logins write into an empty frame. 2. A review of `guard.omg`,
-`site.omg`, `net.omg`, `tls.omg`, `cookies.omg` by somebody who did not write them. 3. `Intl` with time zones. 4. Several
+`site.omg`, `net.omg`, `tls.omg`, `cookies.omg` by somebody who did not write them. 3. `Temporal`. 4. Several
 requests at once: a page with 50 pictures waits for each. 5. Rights for a page on Windows: a token without any
 and a job object, which `process_start` cannot give yet. 6. Text in SVG, text in columns, animations that go by scrolling.
