@@ -1,0 +1,230 @@
+;;;omg
+
+# tools/apps/code/git.omg
+#
+# git for the editor: what has changed, what goes into the next commit,
+# branches, and which lines of a file are new. It asks the program `git`
+# (tools/git, or any other) and never writes into .git itself.
+#
+#     alloc g := git.Git(win, "git", "/home/ada/hello", proc() { ... })
+#     g.look()                        # and the proc is called when that is known
+#     g.branch; g.files; g.ahead
+#     g.run(["add", "--", "a.omg"], proc(r) { ... })
+
+import "std/path" as path
+import "std/str" as str
+import "../../lib/utf8.omg" as utf8
+import "../../unix/lib/compare.omg" as compare
+import "../../ui/edit.omg" as edit
+import "runner.omg" as runner
+
+# It must not ask anything in a terminal that nobody sees, and not open an
+# editor. LC_ALL: what it says to programs is in English.
+alloc QUIET := {GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", GIT_PAGER: "cat", LC_ALL: "C.UTF-8"}
+# A folder that came from somebody else may name a program there, and git
+# would start it as soon as the folder is open.
+alloc SAFE := ["-c", "core.fsmonitor=false"]
+
+class Git {
+    alloc there := false           # is this folder in a repository?
+    alloc known := false           # has anybody looked?
+    alloc missing := false         # there is no git
+    alloc top := ""                # the folder of the repository
+    alloc branch := ""             # "" while no branch is checked out
+    alloc oid := ""                # the commit, "" before the first
+    alloc upstream := ""
+    alloc ahead := 0
+    alloc behind := 0
+    alloc files := []              # [{path, from, staged, unstaged}, ...]: letters as git has them, "" for nothing
+    alloc states := {}             # whole path -> letter
+    alloc busy := none             # what runs now
+    alloc queue := []
+    alloc again := false           # look once more when that is done
+
+    proc init(win, program, folder, changed) {
+        self.win := win
+        self.program := program
+        self.folder := folder
+        self.on_change := changed
+    }
+
+    # Ask git something. One after another, in the order they came.
+    proc run(argv, fn) { return self.run_with(argv, none, fn) }
+    proc run_with(argv, input, fn) {
+        append(self.queue, {argv: argv, input: input, fn: fn})
+        return self.next()
+    }
+    proc next() {
+        if self.busy != none or length(self.queue) == 0 { return none }
+        alloc q := self.queue[0]
+        self.queue := self.queue[1:]
+        alloc o := {dir: self.top == "" ? self.folder : self.top, env: QUIET}
+        if q.input != none { o.input := q.input }
+        self.busy := runner.Run(self.win, [self.program, *SAFE, *q.argv], o, proc(r) {
+            self.busy := none
+            q.fn(r)
+            self.next()
+        })
+        return none
+    }
+    proc stop() {
+        self.queue := []
+        if self.busy != none { self.busy.stop() }
+        self.busy := none
+        return none
+    }
+
+    # How things stand. Several wishes at once are one.
+    proc look() {
+        for q in self.queue { if has_key(q, "looks") { return none } }
+        append(self.queue, {looks: true, argv: ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"], input: none, fn: proc(r) { self.take(r) }})
+        return self.next()
+    }
+    proc take(r) {
+        self.known := true
+        self.missing := r.code == none
+        if r.code != 0 {
+            self.there := false
+            self.files := []
+            self.states := {}
+            self.branch := ""
+            return self.on_change()
+        }
+        if self.top == "" {
+            # paths are counted from the top folder of the repository
+            self.top := top_of(self.folder)
+        }
+        self.there := true
+        alloc now := parsed(r.text())
+        self.branch := now.branch
+        self.oid := now.oid
+        self.upstream := now.upstream
+        self.ahead := now.ahead
+        self.behind := now.behind
+        self.files := now.files
+        self.states := {}
+        for f in now.files { self.states[self.whole(f.path)] := letter(f) }
+        return self.on_change()
+    }
+    # The state of a file by its whole path: a letter, "" for unchanged.
+    proc state_of(p) { return has_key(self.states, p) ? self.states[p] : "" }
+    proc whole(name) { return self.top + "/" + name }
+
+    # The text of a file as it was in the last commit, for fn: none when it
+    # was not there.
+    proc committed(p, fn) {
+        alloc name := inside(self.top, p)
+        if self.there == false or name == none or self.oid == "" { return fn(none) }
+        return self.run(["show", f"HEAD:{name}"], proc(r) { fn(r.code == 0 ? r.bytes() : none) })
+    }
+}
+
+proc inside(top, p) {
+    alloc from := top + "/"
+    return p[:length(from)] == from ? p[length(from):] : none
+}
+# Where the repository begins that a folder is in.
+proc top_of(folder) {
+    alloc now := folder
+    loop true {
+        if file_exists(path.join(now, ".git")) { return now }
+        alloc up := path.dirname(now)
+        if up == now or up == "" { return folder }
+        now := up
+    }
+}
+
+# One letter for a file: what is not in the next commit yet counts most.
+proc letter(f) {
+    if f.unstaged == "U" or f.staged == "U" { return "U" }
+    if f.unstaged == "?" { return "?" }
+    return f.unstaged != "" ? f.unstaged : f.staged
+}
+
+# What `status --porcelain=v2 --branch -z` says.
+proc parsed(text) {
+    alloc out := {branch: "", oid: "", upstream: "", ahead: 0, behind: 0, files: []}
+    alloc rows := str.split(text, "\0")
+    alloc i := 0
+    loop i < length(rows) {
+        alloc r := rows[i]
+        i += 1
+        alloc kind := r[:2]
+        if kind == "# " {
+            alloc w := str.split(r, " ")
+            if w[1] == "branch.oid" and w[2] != "(initial)" { out.oid := w[2] }
+            if w[1] == "branch.head" and w[2] != "(detached)" { out.branch := r[length("# branch.head "):] }
+            if w[1] == "branch.upstream" { out.upstream := r[length("# branch.upstream "):] }
+            if w[1] == "branch.ab" {
+                out.ahead := int(w[2][1:])
+                out.behind := int(w[3][1:])
+            }
+        } elif kind == "1 " {
+            append(out.files, {path: behind_blanks(r, 8), from: "", staged: plain(r[2]), unstaged: plain(r[3])})
+        } elif kind == "2 " {
+            append(out.files, {path: behind_blanks(r, 9), from: rows[i], staged: plain(r[2]), unstaged: plain(r[3])})
+            i += 1
+        } elif kind == "u " {
+            append(out.files, {path: behind_blanks(r, 10), from: "", staged: "", unstaged: "U"})
+        } elif kind == "? " {
+            append(out.files, {path: r[2:], from: "", staged: "", unstaged: "?"})
+        }
+    }
+    return out
+}
+proc plain(c) { return c == "." ? "" : c }
+proc behind_blanks(r, n) {
+    alloc i := 0
+    loop n > 0 and i < length(r) {
+        if r[i] == " " { n -= 1 }
+        i += 1
+    }
+    return r[i:]
+}
+
+# --- which lines are new -----------------------------------------------------------------
+
+# A text by its lines, as numbers that are the same for the same line.
+class Before {
+    proc init(cps) {
+        self.classes := {}
+        self.lines := edit.split_lines(cps)
+        self.numbers := [self.number(l) for l in self.lines]
+    }
+    proc number(line) {
+        alloc key := utf8.encode(line)
+        if not has_key(self.classes, key) { self.classes[key] := length(self.classes) }
+        return self.classes[key]
+    }
+    # The changes from it to these lines: [{a, gone, b, new}, ...].
+    proc changes(lines) {
+        alloc now := [self.number(l) for l in lines]
+        return compare.changes(self.numbers, now, false)
+    }
+}
+# For each line that differs "new", "changed" or "gone" (something was
+# there before it): line -> which.
+proc marks_of(changes, count) {
+    alloc out := {}
+    for c in changes {
+        if c.new == 0 {
+            alloc at := c.b < count ? c.b : count - 1
+            if not has_key(out, at) { out[at] := "gone" }
+            continue
+        }
+        for i in 0..c.new { out[c.b + i] := i < c.gone ? "changed" : "new" }
+    }
+    return out
+}
+
+# --- what is said about a commit ------------------------------------------------------------
+
+alloc FORM := "%H%x1f%h%x1f%an%x1f%at%x1f%D%x1f%s"
+proc commits(text) {
+    alloc out := []
+    for line in str.split(text, "\n") {
+        alloc w := str.split(line, "\x1f")
+        if length(w) == 6 { append(out, {oid: w[0], short: w[1], who: w[2], when: int(w[3]) * 1000, refs: w[4], title: w[5]}) }
+    }
+    return out
+}
