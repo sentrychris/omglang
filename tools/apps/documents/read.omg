@@ -32,6 +32,10 @@
 #     {do: "move", pages, to}              before the one that is number `to` now
 #     {do: "drop", pages}                  they are not in the document any more
 #     {do: "add", path, name, at, password}  all pages of another document, before number `at`
+#     {do: "words", page}                  read what is written in a page that is a picture. Then it can be
+#                                          selected and found. A search does that by itself
+#     {do: "keep", on}                     do so on all such pages, and write the words into the document as one
+#                                          change of it; or stop with that
 #     {do: "undo"}, {do: "redo"}
 #     {do: "save", why, pages}             all of it with what was changed, or a new document of only some pages
 #     {do: "signatures", known}            who has signed it, as it is in the file. `known`: certificates in
@@ -47,7 +51,12 @@
 #     {kind: "failed", why}                there is nothing to be had
 #     {kind: "picture", key, w, h}         and w * h * 3 bytes: red, green, blue
 #     {kind: "missed", key}                it could not be drawn
-#     {kind: "page", page, text, links}
+#     {kind: "page", page, text, links, silent}
+#                                          silent: it is a picture, and "words" may find something on it
+#     {kind: "seeing", left, search, keep}  how many pages are still to be read like that, and how far it is
+#                                          for a search or to keep them: [pages done, of how many] or none
+#     {kind: "words", page, many}          a page was read, and has so many lines
+#     {kind: "kept", pages, state, undo, redo}    so many pages have words that will be in the document now
 #     {kind: "found", id, page, at}        [[from, to], ...], characters of its text
 #     {kind: "searched", id}               that was all
 #     {kind: "form", fields, closed, signed, by_hand, notes, still, add, fixed, whole}
@@ -78,6 +87,10 @@ import "std/bytes" as bytes
 import "std/json" as json
 import "../../lang/say.omg" as say
 import "../../lib/clock.omg" as clock
+import "../../lib/own.omg" as own
+import "../../ocr/apart.omg" as apart
+import "../../ocr/pages.omg" as pictures
+import "../../ocr/read.omg" as reading
 import "../../pdf/about.omg" as about
 import "../../pdf/changes.omg" as changes
 import "../../pdf/document.omg" as document
@@ -120,8 +133,9 @@ proc _is_part(file) { return type_of(file) == 5 and length(file) == 2 and type_o
 # --- the one that reads -------------------------------------------------------------------
 
 class Worker {
-    # say(message, bytes or none). heard() takes in what was asked meanwhile.
-    proc init(file, say, heard) {
+    # say(message, bytes or none). heard() takes in what was asked meanwhile. `helper`: how to start this
+    # program once more, to read pictures; without one that is done here.
+    proc init(file, say, heard, helper) {
         self.say := say
         self.heard := heard
         self.doc := none
@@ -141,6 +155,12 @@ class Worker {
         self.turns := []               # what they looked like then: how each was turned
         self.before := []              # the leaves that there were then
         self.old := _is_part(file)
+        # Pages that are pictures. Each is [part, its number there].
+        self.can_see := reading.folder() != ""
+        self.eyes := apart.Apart(helper, proc(id, found) { return self.saw(id, found) })
+        self.seeing := none            # the page that is being read, and how to get from its dots to places on it
+        self.looked := []              # those that the user looks at
+        self.keeping := none           # {left, all} of them that are to get words in the file
         try {
             alloc b := file
             if self.old or type_of(file) == 4 {
@@ -172,6 +192,11 @@ class Worker {
     proc look() {
         self.heard()
         if self.now == "" { return none }
+        # What the window waits for comes before a page that is to be read.
+        if self.now == "words" {
+            if length(self.want) > 0 or length(self.fills) > 0 or length(self.pages) > 0 { raise(painter.STOP) }
+            return none
+        }
         for w in self.want {
             if w[0] == self.now { return none }
         }
@@ -202,7 +227,15 @@ class Worker {
             case "want" { if not self.is_old(m) { self.want := m.list } }
             case "read" { if not self.is_old(m) { append(self.pages, m.page) } }
             # not at once: half of a page may be drawn
-            case "fill", "reset", "note", "change", "remove", "turn", "move", "drop", "add", "undo", "redo", "save", "sign" { append(self.fills, m) }
+            case "fill", "reset", "note", "change", "remove", "turn", "move", "drop", "add", "undo", "redo", "save", "sign", "keep" { append(self.fills, m) }
+            case "words" {
+                if not self.is_old(m) and self.can_see {
+                    # the last one is the most urgent, and few are remembered
+                    alloc x := self.page(m.page)
+                    self.looked := [[x[0], x[1]], *self.looked[:3]]
+                }
+                self.tell_seeing()
+            }
             case "signatures" { self.known := [to_bytes(bytes.base64_decode(s)) for s in m.known] }
             case "find" {
                 if self.is_old(m) { return none }
@@ -211,7 +244,7 @@ class Worker {
                     self.kept_exact := m.exact
                 }
                 alloc want := texts.wanted(m.words, m.exact)
-                self.search := length(want) == 0 ? none : {id: m.id, want: want, page: m.from, left: self.count()}
+                self.search := length(want) == 0 ? none : {id: m.id, want: want, page: m.from, left: self.count(), later: [], all: 0}
             }
         }
         return none
@@ -249,10 +282,9 @@ class Worker {
             return true
         }
         if self.search != none {
-            self.look_for(self.search)
-            return true
+            if self.look_for(self.search) { return true }
         }
-        return false
+        return self.see()
     }
     proc draw(w) {
         alloc [key, n, scale, turn, box] := w
@@ -284,14 +316,117 @@ class Worker {
     proc read(n) {
         alloc text := none
         alloc links := []
+        alloc silent := false
         alloc [part, _, p] := self.page(n)
-        try { text := p.of.text(p) } except e { text := texts.PageText([]) }
+        try {
+            text := p.of.text(p)
+            silent := self.can_see and pictures.is_silent(p.of, p)
+        } except e { text := texts.PageText([]) }
         try { links := about.links(p.of, p) } except e { }
         if self.changes != none {
             for l in links { l.to := self.changes.here(part, l.to) }
             links := [l for l in links if l.to != none]
         }
-        return self.say({kind: "page", page: n, text: text.packed(), links: links}, none)
+        return self.say({kind: "page", page: n, text: text.packed(), links: links, silent: silent}, none)
+    }
+
+    # --- pages that are pictures ---
+
+    # Those that are to be read, the most urgent first.
+    proc to_see() {
+        proc left(list) { return [x for x in list if self.part(x[0]).pages[x[1]].unseen == none] }
+        self.looked := left(self.looked)
+        alloc out := [*self.looked]
+        if self.search != none { for x in left(self.search.later) { if x not in out { append(out, x) } } }
+        if self.keeping != none {
+            self.keeping.left := left(self.keeping.left)
+            for x in self.keeping.left { if x not in out { append(out, x) } }
+        }
+        return out
+    }
+    proc part(n) { return self.changes == none ? self.doc : self.changes.parts[n].d }
+
+    # Another process reads them (tools/ocr/apart.omg), so that the window never waits for it. False when
+    # there is nothing to do.
+    proc see() {
+        if self.seeing != none {
+            alloc x := self.seeing
+            self.eyes.step(0)
+            return self.seeing != x
+        }
+        alloc list := self.to_see()
+        if length(list) == 0 { return self.kept_all() }
+        alloc next := list[0]
+        alloc d := self.part(next[0])
+        alloc p := d.pages[next[1]]
+        alloc s := none
+        self.now := "words"
+        try { s := pictures.is_silent(d, p) ? pictures.sheet(d, p) : none } except e {
+            self.now := ""
+            if painter.is_stop(e) { return true }
+        }
+        self.now := ""
+        self.seeing := [next[0], next[1], s == none ? none : s.back]
+        if s == none { return self.saw("", none) }
+        alloc how := apart.usual()
+        # what the document says of itself, and what the user reads
+        alloc l := none
+        try { l := d.file.at(d.root, "Lang") } except e { }
+        how.likely := [*(l is objects.Text ? [say.known(words.of(l))] : []), say.known(say.wanted())]
+        self.eyes.ask("page", s.gray, how)
+        self.tell_seeing()
+        return true
+    }
+    # It was read, or cannot be: `found` is none.
+    proc saw(_, found) {
+        alloc [part, i, back] := self.seeing
+        self.seeing := none
+        alloc d := self.part(part)
+        alloc p := d.pages[i]
+        p.unseen := found == none or back == none ? [] : pictures.lines(found, back)
+        alloc one := {}
+        one[i] := true
+        d.forget_text(one)
+        alloc n := self.changes == none ? i : self.changes.place_of(part, i)
+        if n >= 0 {
+            if has_key(self.kept, n) { dict_delete(self.kept, n) }
+            self.say({kind: "words", page: n, many: length(p.unseen)}, none)
+        }
+        if self.search != none { self.look_there(self.search) }
+        self.tell_seeing()
+        return true
+    }
+    # How much there is left to read.
+    proc tell_seeing() {
+        return self.say({
+            kind: "seeing", left: length(self.to_see()) + (self.keeping == none ? 0 : 1),
+            search: self.search == none or self.search.all == 0 ? none : [self.search.all - length(self.search.later), self.search.all],
+            keep: self.keeping == none ? none : [self.keeping.all - length(self.keeping.left), self.keeping.all]
+        }, none)
+    }
+    proc keep(on) {
+        if not on or not self.can_see or self.old or self.changes.closed() != "" { self.keeping := none } else {
+            alloc list := []
+            for [part, i] in self.changes.leaves {
+                alloc d := self.part(part)
+                try { if pictures.is_silent(d, d.pages[i]) { append(list, [part, i]) } } except e { }
+            }
+            self.keeping := {left: list, all: length(list)}
+        }
+        return self.tell_seeing()
+    }
+    # All of them have been read: what is known of any page goes into the document.
+    proc kept_all() {
+        if self.keeping == none { return false }
+        self.keeping := none
+        alloc c := self.changes
+        alloc list := [x for x in c.leaves if length(self.part(x[0]).pages[x[1]].unseen ?? []) > 0]
+        alloc known := c.words()
+        list := [x for x in list if not has_key(known, f"{x[0]}/{x[1]}")]
+        c.keep_words(list)
+        self.tell_seeing()
+        self.say({kind: "kept", pages: length(list), state: c.state(), undo: length(c.steps) > 0, redo: length(c.undone) > 0}, none)
+        return true
     }
 
     # --- a form, and notes ---
@@ -424,6 +559,7 @@ class Worker {
     proc fill(m) {
         if self.form_due { self.tell_form() }
         alloc c := self.changes
+        if m.do == "keep" { return self.keep(m.on) }
         if has_key(m, "page") {
             # The window may not have heard yet that the pages are others: then it means those from before.
             alloc x := [0, 0]
@@ -626,11 +762,18 @@ class Worker {
         return out
     }
 
-    # One page further.
+    # One page further. False when it has to wait for pages that are pictures.
     proc look_for(s) {
         if s.left == 0 {
+            if length(s.later) > 0 {
+                if s.all > 0 { return false }
+                s.all := length(s.later)
+                self.tell_seeing()
+                return true
+            }
             self.search := none
-            return self.say({kind: "searched", id: s.id}, none)
+            self.say({kind: "searched", id: s.id}, none)
+            return true
         }
         alloc n := s.page
         s.page := (n + 1) % self.count()
@@ -639,14 +782,33 @@ class Worker {
         if not has_key(self.kept, key) {
             if length(self.kept) >= KEPT { self.kept := {} }
             alloc f := [[], []]
+            alloc silent := false
             try {
-                alloc p := self.page(n)[2]
+                alloc [part, i, p] := self.page(n)
                 f := p.of.text(p).folded(self.kept_exact)
+                silent := self.can_see and pictures.is_silent(p.of, p)
+                if silent { append(s.later, [part, i]) }
             } except e { }
+            if silent { return true }
             self.kept[key] := f
         }
-        alloc at := texts.search(self.kept[key][0], self.kept[key][1], s.want)
+        return self.look_on(s, n, self.kept[key])
+    }
+    proc look_on(s, n, f) {
+        alloc at := texts.search(f[0], f[1], s.want)
         if length(at) > 0 { self.say({kind: "found", id: s.id, page: n, at: at}, none) }
+        return true
+    }
+    # Pages that had no words before have some now.
+    proc look_there(s) {
+        for x in s.later {
+            alloc d := self.part(x[0])
+            alloc p := d.pages[x[1]]
+            alloc n := self.changes == none ? x[1] : self.changes.place_of(x[0], x[1])
+            if p.unseen == none or n < 0 { continue }
+            try { self.look_on(s, n, d.text(p).folded(self.kept_exact)) } except e { }
+        }
+        s.later := [x for x in s.later if self.part(x[0]).pages[x[1]].unseen == none]
         return none
     }
 }
@@ -667,9 +829,9 @@ class Line {
         }
         return none
     }
-    # Take in what is there; ms < 0: wait until there is something.
-    proc hear(ms) {
-        loop length(tcp_poll([self.from], [], ms)[0]) > 0 {
+    # Take in what is there; ms < 0: wait until there is something, or `others` have something.
+    proc hear(ms, others) {
+        loop self.from in tcp_poll([self.from, *others], [], ms)[0] {
             alloc b := tcp_read(self.from, 65536)
             if length(b) == 0 { exit(0) }              # the window is gone
             self.rest := self.rest + b
@@ -695,12 +857,13 @@ class Line {
 # The program was started as "PROGRAM --read FILE", or with how much of it behind that: do that
 # until the pipe is closed. False when it was started for something else.
 proc serve(args) {
+    if apart.serve(args) { return true }
     if not length(args) in [3, 4] or args[1] != "--read" { return false }
     alloc line := Line()
-    line.worker := Worker(length(args) == 4 ? [args[2], int(args[3])] : args[2], proc(m, b) { return line.say(m, b) }, proc() { return line.hear(0) })
+    line.worker := Worker(length(args) == 4 ? [args[2], int(args[3])] : args[2], proc(m, b) { return line.say(m, b) }, proc() { return line.hear(0, []) }, own.again(args))
     loop true {
-        line.hear(0)
-        if not line.worker.work() { line.hear(-1) }
+        line.hear(0, [])
+        if not line.worker.work() { line.hear(-1, line.worker.eyes.ends()) }
     }
     return true
 }
@@ -726,6 +889,7 @@ class Reader {
         self.filling := 0              # so many answers about the form are to come
         self.wanted := {}              # keys
         self.version := 0              # how often other pages have come
+        self.left := 0                 # pages that are pictures and are being read
         self.told := []
         self.going := to_bytes([])     # what it has not taken yet
         self.room := ROOM              # for a document that is saved
@@ -736,7 +900,7 @@ class Reader {
         # A page can keep it busy for as long as its maker likes. The window does not wait
         # until it listens again.
         if self.p != none { tcp_nonblocking(self.p.stdin, true) }
-        if self.p == none { self.local := Worker(file, proc(m, b) { append(self.told, [m, b]) }, proc() { return none }) }
+        if self.p == none { self.local := Worker(file, proc(m, b) { append(self.told, [m, b]) }, proc() { return none }, none) }
     }
 
     proc ask(m) {
@@ -748,6 +912,7 @@ class Reader {
             case "read" { self.reading[f"{m.page}"] := true }
             case "find" { self.finding := m.words == "" ? none : m.id }
             case "fill", "reset", "note", "change", "remove", "turn", "move", "drop", "add", "undo", "redo", "save", "sign", "signatures" { self.filling += 1 }
+            case "words", "keep" { self.left += 1 }
         }
         if self.local != none { return self.local.take(m) }
         self.going := self.going + string_bytes(json.stringify(m) + "\n")
@@ -768,7 +933,9 @@ class Reader {
         return none
     }
     # Is something to come?
-    proc busy() { return not self.ended and (self.gone or length(self.going) > 0 or self.waiting or self.filling > 0 or self.finding != none or length(self.wanted) > 0 or length(self.reading) > 0) }
+    proc busy() { return not self.ended and (self.is_quick() or self.finding != none or self.left > 0) }
+    # Something that comes soon. Pictures of pages take seconds to read.
+    proc is_quick() { return self.gone or length(self.going) > 0 or self.waiting or self.filling > 0 or self.finding != none and self.left == 0 or length(self.wanted) > 0 or length(self.reading) > 0 }
 
     # Go on for so many milliseconds. True while something is to come.
     proc step(ms) {
@@ -851,6 +1018,7 @@ class Reader {
             }
             case "picture", "missed" { if has_key(self.wanted, m.key) { dict_delete(self.wanted, m.key) } }
             case "page" { dict_delete(self.reading, f"{m.page}") }
+            case "seeing" { self.left := m.left }
             case "searched" { if m.id == self.finding { self.finding := none } }
         }
         return self.on(m, b)
