@@ -6,6 +6,41 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
+- T28. In the web browser each page runs in a process of its own that has no
+  rights: it cannot open a file, reach the network or start a program, and the
+  cookies of other sites are not in it. So a mistake in the reader of a script, a
+  picture or a font is no longer enough to take these. The part with the window, the
+  cookies and the files checks all that a page's process says. This holds on Linux
+  and OMG OS, and on macOS; on Windows a page has a process of its own that keeps the
+  user's rights. A page that breaks says so and can be loaded again. To come up takes
+  about 15 ms more than before ([ADR 49](docs/adr/0049-pages-without-rights.md)).
+- K50. What reads the frames of strangers in `omg-wifi` is a program of its own. It
+  runs as the user `wifi` and has given up all rights
+  ([ADR 50](docs/adr/0050-what-strangers-send-has-no-rights.md)).
+- K40. Files on disks of Windows (NTFS, also inside of BitLocker) can be changed:
+  "Allow changes..." in Files, or `omg-mount --write`
+  ([ADR 48](docs/adr/0048-writing-to-disks-of-windows.md)). `chkdsk` finds nothing wrong
+  with disks that were changed at random, but no disk that somebody works with has
+  been tried. Disks with XFS can be read.
+- I13. Programs have their pictures in Software before they are installed: a source
+  carries them, and its signature vouches for them.
+- G50. `git` signs commits and tags and checks signatures, with `gpg` or
+  `ssh-keygen -Y`, which signs and checks files too. `git daemon` and `git shell`: a git
+  of another computer clones from OMG OS over SSH and pushes to it. What is pushed waits
+  apart until the hooks have accepted it, and leaves nothing behind if they refuse it.
+  - Repaired: settings of `git -c` reach hooks, helpers and submodules; what those print
+    no longer overwrites a log; in the folder of somebody else's repository only the
+    commands that need it refuse.
+- Printing and scanning believe a certificate that nobody signed for one question only.
+- K52. Programs of Linux find out what they have used: `getrusage` and `/proc/N/io` have
+  real numbers, and some sixty files of `/proc` and `/sys` are new. Files can have holes
+  (`fallocate`, `SEEK_HOLE`).
+- K51. stress-ng runs beside Linux, and what it found is repaired:
+  - A program that the kernel had to end left its timer behind, which could stop the
+    computer.
+  - Whoever is woken while all cores compute has its turn after 1 ms, not after 10.
+  - The filesystem goes on after a disk that could not be read for a moment.
+
 ## 0.3.0 (2026-12-29)
 
 **If you use OMG OS 0.2.0, take this version.** The older one can damage the file
