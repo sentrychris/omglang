@@ -1638,8 +1638,13 @@ only the scripts have limits, those of the engine.
 
 - An answer has at most 256 MB, also after it was unpacked: a few kilobytes can stand for a thousand
   times as many. A file that is saved goes to the disk piece by piece, and may unpack to 1 GB.
-- A page that does not take its answers gets no more from the network until it has. One that goes on asking until 500 MB
-  wait for it is ended, and so is one whose requests are waiting with more than that to send.
+- A page that does not take its answers gets no more from the network until it has. One that goes on asking until more
+  than 400 MB wait for it is ended, and so is one whose requests are waiting with more than that to send.
+- For all pages of a window together, those in frames too, an eighth of the computer's memory may wait there, at least 100 MB and
+  at most 500 MB. When it is more, the next answer or document waits until some of it has gone, and one page gets no large message
+  (from 1 MB) of another. When there are 432 MB on top of that all the same, the page that has left the most is ended.
+  With one more answer on its way the process can need about 1.3 GB for a moment (40 frames of 250 MB each,
+  measured on Linux).
 - A window remembers its last 50 places, as Chromium does, and an address of at most 2 MB. All `sessionStorage` of
   a window together has 200 MB.
 
