@@ -82,6 +82,7 @@ osk_quit() {
     kill -0 "$OSK_PID" 2> /dev/null && echo quit 2> /dev/null >&9
     exec 9>&-
     wait "$OSK_PID" 2> /dev/null
+    kernel_mistakes "$OSK_LOG"
 }
 
 # osk_keys <key...>: press keys, by QEMU's names for them

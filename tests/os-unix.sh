@@ -120,7 +120,7 @@ for osu_at in one two; do
     [ -d "$OSU_W/$osu_at" ] || continue
     if [ "$osu_at" = one ]; then osu_names=("${osu_one[@]}"); else osu_names=("${osu_two[@]}"); fi
     assert_contains "machine $osu_at runs its scripts and switches itself off" "all services have stopped" "$(tail -n 5 "$OSU_W/$osu_at.log" 2>&1)"
-    assert_eq "no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$OSU_W/$osu_at.log")"
+    assert_eq "no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]\|BUG:' "$OSU_W/$osu_at.log")"
     for osu_name in "${osu_names[@]}"; do
         osu_said="$OSU_W/$osu_name.said"
         osu_image get "$OSU_W/$osu_at/os.img" "check/said/$osu_name" "$osu_said" > /dev/null 2>&1 || : > "$osu_said"

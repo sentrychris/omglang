@@ -135,6 +135,7 @@ oss_quit() {
     kill -0 "$OSS_PID" 2> /dev/null && echo quit 2> /dev/null >&9
     exec 9>&-
     wait "$OSS_PID" 2> /dev/null
+    kernel_mistakes "$OSS_LOG"
     # it is there for the first start only
     kill "$OSS_PRINTER" 2> /dev/null
     wait "$OSS_PRINTER" 2> /dev/null
