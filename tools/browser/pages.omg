@@ -1,0 +1,166 @@
+;;;omg
+
+# tools/browser/pages.omg
+#
+# The processes that pages run in (page.omg): starting them, and ending them.
+# Each is for one document. One more is started ahead of time and waits, so
+# that nobody has to wait for it.
+
+import "windows.omg" as windows
+import "link.omg" as link
+import "door.omg" as door
+import "util.omg" as u
+import "../ui/theme.omg" as theme
+
+alloc started := 0
+alloc spare := none
+alloc options := {}                  # what each of them is told first, see main() in page.omg
+
+# What a page need not know about is not in its environment: this is.
+alloc KEEP := ["LANG", "LC_ALL", "LC_MESSAGES", "LANGUAGE", "TZ", "TZDIR", "OMG_FONTS", "OMG_LANGUAGES", "OMG_LANGUAGE", "SystemRoot", "PATH"]
+
+proc begin(o) {
+    options := o
+    return none
+}
+
+# The command that starts one, and what to change in its environment. Where
+# nobody can say what is in ours, /usr/bin/env begins with an empty one. On
+# Windows it is as it is: a page has all rights of the user there anyway.
+proc how(command) {
+    if not file_exists("/proc/self/environ") and file_exists("/usr/bin/env") {
+        return [["/usr/bin/env", "-i", *[f"{name}={env_get(name)}" for name in KEEP if env_get(name) != none], *command], {}]
+    }
+    return [command, environment()]
+}
+
+proc environment() {
+    alloc out := {}
+    alloc all := to_bytes([])
+    try { all := read_all("/proc/self/environ") } except e { }
+    for line in u.split(bytes_to_string(all), "\0") {
+        alloc at := u.find(line, "=")
+        if at > 0 and not (line[:at] in KEEP) { out[line[:at]] := none }
+    }
+    return out
+}
+
+proc read_all(path) {
+    alloc h := file_open(path, "rb")
+    alloc b := file_read(h)
+    file_close(h)
+    return b
+}
+
+# Memory for the picture of a page, which it draws into and we read: [number,
+# bytes], or none where there is no such thing. It has to be there before the
+# page gives up its rights, so with a window it is enough for a large screen: what
+# nobody writes into costs nothing.
+proc room_for(w, h) {
+    for pixels in options.seen ? [LARGE, w * h * 2, w * h] : [w * h] {
+        if pixels < w * h { continue }
+        try { return shared_make(pixels * 4) } except e { }
+    }
+    return none
+}
+alloc LARGE := 4096 * 2304
+
+# A new process, or none when it does not start.
+proc start(w, h) {
+    started += 1
+    alloc through := door.is_needed()
+    alloc p := none
+    alloc line := none
+    alloc start := how([*windows.command(), "--page", *(through ? ["--door"] : [])])
+    try {
+        p := process_start(start[0], {stdin: "pipe", stdout: through ? "null" : "pipe", stderr: "pipe", env: start[1], group: true})
+        if through {
+            line := door.Door(proc() { return process_wait(p.process, 0) == none })
+            tcp_write(p.stdin, string_bytes(line.word() + "\n"))
+            tcp_close(p.stdin)
+        } else {
+            line := link.Link(p.stdout, p.stdin)
+        }
+    } except e {
+        if p != none { process_stop(p.process, true) }
+        return none
+    }
+    for handle in through ? [p.stderr] : [p.stdin, p.stdout, p.stderr] { tcp_nonblocking(handle, true) }
+    alloc room := room_for(w, h)
+    alloc page := {
+        no: started, process: p.process, link: line, errors: p.stderr, look: [theme.now.scale, theme.now.name], size: [w, h],
+        locked: none,                # "" when it has given up its rights, or why it has not; none before it says so
+        address: "", own: false,     # what it shows, and whether that is a page of the browser's own
+        boxes: [],                   # what shuts it in, and where it leads to as well (see csp.omg)
+        shut: [],                    # the same, and what its own rules say
+        texts: {},                   # the addresses of the style sheets and scripts that it has got
+        asked: false,                # has it asked for its localStorage?
+        stored: -1,                  # how much is in its localStorage, as far as that is known
+        told: 0, heard: 0,           # numbers of questions whether it has heard what the user did, see catch_up()
+        at: 0,                       # how far down it is
+        last: 0,                     # when it said something
+        by_user: true,               # what it wants now is because of something that the user did, as it says itself
+        noted: false,
+        done: false, late: false,    # it is all there; that is still to be told
+        cursor: "arrow", spot: none, reads: none, field: "", spots: [],
+        picture: none,               # what it looks like, as in canvas.omg,
+        in_room: false,              # and whether that is in the memory that both have:
+        room: room == none ? none : room[1], number: room == none ? none : room[0]
+    }
+    page.link.send(["begin", {**options, w: w, h: h, scale: theme.now.scale, theme: theme.now.name, room: page.number}])
+    return page
+}
+
+# One for the next document.
+proc take(w, h) {
+    alloc page := spare
+    spare := none
+    if page != none {
+        # something can have ended it meanwhile
+        if page.link.open and process_wait(page.process, 0) == none {
+            if page.size != [w, h] { page.link.send(["size", w, h]) }
+            if page.look != [theme.now.scale, theme.now.name] { page.link.send(["look", theme.now.scale, theme.now.name]) }
+            page.size := [w, h]
+            return page
+        }
+        end(page)
+    }
+    return start(w, h)
+}
+
+proc prepare(w, h) {
+    if spare == none { spare := start(w, h) }
+    return none
+}
+
+# The page is gone, and its process with it.
+proc end(page) {
+    if page == none or page.process == none { return none }
+    page.link.end("")
+    try { process_stop(page.process, true) } except e { }
+    try { process_wait(page.process, 2000) } except e { }
+    page.process := none
+    # (the page has done that itself, unless it has never got that far)
+    if page.number != none { try { shared_remove(page.number) } except e { } }
+    page.room := none
+    page.link.close()
+    try { tcp_close(page.errors) } except e { }
+    return none
+}
+
+# What it has written on its way out, for whoever looks for the mistake. It can
+# be anything: only plain letters are left of it.
+proc last_words(page) {
+    alloc b := to_bytes([])
+    try { if length(tcp_poll([page.errors], [], 200)[0]) > 0 { b := tcp_read(page.errors, 4000) } } except e { }
+    return u.trim(plain(bytes_to_string(b)))
+}
+
+# Text of strangers for a terminal: nothing in it can tell that what to do.
+proc plain(s) { return bytes_to_string(to_bytes([c == 10 or c >= 32 and c < 127 ? c : 63 for c in string_bytes(s)])) }
+
+proc close() {
+    end(spare)
+    spare := none
+    return none
+}
