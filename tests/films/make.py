@@ -65,6 +65,10 @@ ffmpeg(*inputs, *both, *web9, "-c:a", "flac", "-c:s", "srt", "-metadata", "title
 # and AV1, with 10 bits for a sample
 av1 = ["-c:v", "libaom-av1", "-crf", "4", "-b:v", "0", "-g", "25", "-cpu-used", "4", "-lag-in-frames", "12", "-row-mt", "0", "-threads", "1", "-pix_fmt", "yuv420p10le"]
 ffmpeg(*inputs, *both, *av1, "-c:a", "alac", "-c:s", "mov_text", "av1.mp4")
+# VP9 with 10 bits and more light (HDR). Only the file says which curve that has: PQ
+hdr = ["-t", "1", "-vf", "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc", *web9, "-pix_fmt", "yuv420p10le"]
+for name in ["hdr.mkv", "hdr.mp4"]:
+    ffmpeg(*picture, *hdr, name)
 # the sound begins a second later than the pictures, and is over before them
 ffmpeg(*picture, "-itsoffset", "1", *SAMPLES, half, "-map", "0:v", "-map", "1:a", *h264, "-c:a", "flac", "late.mkv")
 # with chapters, one of them without a name; MP4 has them twice, and one of the two lists leaves that out
@@ -87,7 +91,7 @@ for name, codec in [("aac.mp4", ["aac", "-b:a", "96k"]), ("mp3.mkv", ["libmp3lam
     ffmpeg("-f", "s16le", "-ar", "48000", "-ac", "1", "-i", clicks, "-t", "0.6", "-ar", "8000" if codec[0][:3] == "pcm" else "48000", "-c:a", *codec, f"sound/{name}")
 
 with open(f"{here}/films.txt", "w", newline="\n") as out:
-    for name in ["film.mkv", "film.mp4", "phone.mp4", "web.mkv", "web9.mkv", "av1.mp4", "late.mkv"]:
+    for name in ["film.mkv", "film.mp4", "phone.mp4", "web.mkv", "web9.mkv", "av1.mp4", "hdr.mkv", "hdr.mp4", "late.mkv"]:
         said = subprocess.run(["ffprobe", "-v", "error", "-of", "json", "-show_packets", "-show_data_hash", "adler32", name], capture_output=True, text=True, cwd=here, check=True).stdout
         print(name, file=out)
         for p in sorted(json.loads(said)["packets"], key=lambda p: p["stream_index"]):
