@@ -245,7 +245,7 @@ b: ; @$(W) after a1; echo b1; did b1; after a2; sleep 0.5; echo b2
 lines: c d
 c:
 	@$(W) echo c1; did c1; after d1; echo c2
-	@$(W) did c2; after d2; echo c3
+	@$(W) did c2; after d2; sleep 0.5; echo c3
 d: ; @$(W) after c1; echo d1; did d1; after c2; echo d2; did d2
 E
 m -j; rm -- *.did; m -j -Otarget; rm -- *.did; m -j -O; rm -- *.did; m -j -Oline lines; rm -- *.did; m -j -Otarget lines
