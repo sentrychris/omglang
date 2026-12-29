@@ -18,6 +18,13 @@ manual_doc() { "$OMG_NATIVE" tools/doc/omg-doc.omg "$@" 2>&1; }
 manual_std=$(ls std/*.omg)
 # std/ffi needs machine code or C.
 manual_others=$(printf '%s\n' $manual_std | grep -vxF std/ffi.omg)
+# Its examples start the commands of Unix, and JavaScript starts no programs.
+manual_js=$(printf '%s\n' $manual_others | grep -vxF std/process.omg)
+manual_here="$manual_std"
+if [ -n "$OMG_WINDOWS" ]; then
+    manual_here=$(printf '%s\n' $manual_std | grep -vxF std/process.omg)
+    manual_others="$manual_js"
+fi
 # Their commands are for a shell of Unix.
 manual_pages="$(ls docs/guide/*.md) README.md docs/01-quickstart.md docs/03-language-tour.md docs/04-pipeline.md
     docs/07-debugging.md docs/12-raw-mode.md docs/13-packages.md docs/built-in-functions.md
@@ -28,7 +35,7 @@ manual_check() {
 }
 
 pages_are_made() { manual_doc --is-made docs/std --contents tools/doc/std.toml $manual_std; }
-examples_native() { manual_doc --test $manual_std; }
+examples_native() { manual_doc --test $manual_here; }
 examples_vm() { manual_doc --with "$OMG_NATIVE --vm" --test $manual_others; }
 pages_native() { manual_doc --test $manual_pages; }
 pages_vm() { manual_doc --with "$OMG_NATIVE --vm" --test $manual_pages; }
@@ -46,8 +53,8 @@ builtins_are_told() {
 examples_js() {
     local file name code=0
     mkdir -p "$MANUAL_W/js"
-    manual_doc --programs "$MANUAL_W/js" $manual_others > /dev/null || return 1
-    for file in $manual_others; do
+    manual_doc --programs "$MANUAL_W/js" $manual_js > /dev/null || return 1
+    for file in $manual_js; do
         name=$(basename "$file" .omg)
         mkdir -p "$MANUAL_W/js/$name"
         "$OMG_NATIVE" --emit-js "$MANUAL_W/js/${name}_examples.omg" "$MANUAL_W/js/$name.js" || { code=1; continue; }
