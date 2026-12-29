@@ -10,6 +10,7 @@ Linux as well.
 ```sh
 bin/omg --build tools/desktop/sound/soundd.omg soundd
 bin/omg --build tools/desktop/sound/volume.omg volume
+bin/omg --build tools/desktop/sound/record.omg record
 
 ./soundd --socket /tmp/sound/socket --out play &   # heard through this system
 export PULSE_SERVER=unix:/tmp/sound/socket
@@ -20,6 +21,8 @@ export PULSE_SERVER=unix:/tmp/sound/socket
 ./volume mute
 ./volume cards             # which sound cards there are
 ./volume card usb-headset  # play on that one
+./volume mics              # which microphones there are, and who records
+./record note.wav          # record until Ctrl+C
 ```
 
 Build it: interpreted, it is too slow for more than one program.
@@ -87,6 +90,28 @@ less than a tenth of a second, is lost.
 To PulseAudio's programs each card is a sink, and the one that plays is
 the default: `pactl set-default-sink NAME` works.
 
+## Microphones
+
+With `--out /dev/dsp` programs can record as well. A microphone belongs to a
+sound card, or is a card that has nothing to play on.
+
+- **It is on only while somebody records.** Several programs can at once,
+  each at a rate of its own; `volume mics` lists them.
+- **Which one it is** follows the rules of the cards: one that is new comes
+  first, after that the one chosen last (`volume mic NAME`), and when it is
+  pulled out the next one goes on. A recording does not notice that.
+- **Its volume** (`volume mic 150`) is worked out by the server, up to four
+  times 100 %, and is kept for each microphone like that of a card.
+- **Only root and who sits at the computer** may record on OMG OS, whose socket
+  is open for all who may play (`--shared`): the login service has a folder in
+  `/run/login` for each person who is there. Without `--shared` the socket is
+  the owner's alone.
+- A program that does not fetch its recording loses pieces of it, a second
+  behind, and nobody else does.
+
+`record` writes WAV files. PulseAudio's `parecord` works too, and `record`
+works with PulseAudio.
+
 ## The files
 
 | File | What is in it |
@@ -96,11 +121,13 @@ the default: `pactl set-default-sink NAME` works.
 | `mixer.omg`  | Streams, other rates, volumes, the sum. No sockets and no clock in it |
 | `out.omg`    | The outputs |
 | `cards.omg`  | Several sound cards: which one plays, and the volume of each |
-| `client.omg` | For programs that show or set volumes, such as a control on the desktop: `connect`, `programs`, `set_volume`, `set_muted`, `outputs` and `choose` for the cards, and `changed` to hear of changes |
+| `mics.omg`   | The microphones: which one is listened to, and what each program gets of it |
+| `client.omg` | For programs that show or set volumes, such as a control on the desktop: `connect`, `programs`, `set_volume`, `set_muted`, `outputs` and `choose` for the cards, `microphones`, `microphone` and `choose_microphone`, `listen` and `heard` to record, and `changed` to hear of changes |
 | `controls.omg` | Sliders for all volumes, and the choice of a card, for windows made with [`tools/ui`](../../ui/README.md). The bar of the desktop and the settings show them |
 | `volume.omg` | The command, made with `client.omg` |
+| `record.omg` | The command that records, made with it as well |
 
-`client.omg` and `volume.omg` work with a real PulseAudio as well.
+`client.omg`, `volume.omg` and `record.omg` work with a real PulseAudio as well.
 
 ## The protocol
 
@@ -108,9 +135,10 @@ It is PulseAudio's "native" protocol, version 13, because that is what
 the runtime of every built OMG program speaks
 ([how the sound gets to the loudspeakers](../../../docs/10-video.md#how-the-sound-gets-to-the-loudspeakers)).
 All commands that the runtime sends are answered, and those that list
-programs and set volumes, so PulseAudio's `pactl` and `pacat` can be used
+programs and set volumes, and those that record, so PulseAudio's `pactl`,
+`pacat` and `parecord` can be used
 with it. Other programs made for PulseAudio may find something missing:
-there is no recording, there are no sample formats but one, and no
+there are no sample formats but one, no recording of what others play, and no
 memory is shared.
 
 A program is asked for more sound when a step of what it wanted to have
@@ -138,6 +166,9 @@ With nothing playing it wakes up once a second.
   with imitated USB headsets, and never on a real machine. `--out FILE` was tried with files and pipes,
   and goes by the computer's clock: a device whose clock is faster will
   run dry for a moment now and then.
+- **The window for volumes** has no microphones yet, and nothing on the
+  desktop shows that somebody records. The `audio_` builtins of the language
+  only play.
 - **Volumes of programs are forgotten** when they end. Those of the cards
   are kept with `--state`.
 - **One card at a time.** A program cannot have a card of its own, and
@@ -149,7 +180,8 @@ With nothing playing it wakes up once a second.
 `tests/run.sh sound`, see [`tests/sound.sh`](../../../tests/sound.sh):
 the mixer by itself on three back ends, and the server for real, with
 programs whose every sample is found again in the sum, one that is
-killed half way, sound cards that come and go, and 3,000 damaged conversations
+killed half way, sound cards that come and go, microphones that count so that
+a missing sample shows, and 4,000 damaged conversations
 (`OMG_FUZZ_SEED=7 tests/run.sh sound` for others).
 `OMG_TEST_SOUND=omg tests/run.sh video` runs the video player's checks
 against this server in place of PulseAudio.
