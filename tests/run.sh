@@ -87,6 +87,7 @@ BESIDE=(
     help
     pictures
     documents
+    writer
     pdf
     music
     films

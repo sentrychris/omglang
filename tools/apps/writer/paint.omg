@@ -1,0 +1,329 @@
+;;;omg
+
+# tools/apps/writer/paint.omg: a laid out page as one of tools/print/lib/paper.omg
+#
+#     alloc page := paint.page(layout, layout.pages[0])
+#
+# What comes out is what the window shows, what a printer gets and what is written into a PDF
+# file, so that the three cannot be different.
+
+import "../../draw/canvas.omg" as canvas
+import "../../draw/font.omg" as font
+import "../../draw/image.omg" as image
+import "../../draw/svg.omg" as svg
+import "../../lang/say.omg" as say
+import "../../lib/utf8.omg" as utf8
+import "../../print/lib/paper.omg" as paper
+import "flow.omg" as flow
+import "fonts.omg" as fonts
+import "lines.omg" as lines
+import "model.omg" as model
+
+alloc INK := 0xFF000000
+alloc LINK := 0xFF0B57D0
+alloc GRAY := 0xFF808080
+
+proc solid(c) { return 0xFF000000 | c }
+# The colour of letters: the page is white, and what stands on something dark is not black.
+proc ink_of(look, behind) {
+    if look.color >= 0 { return solid(look.color) }
+    if look.link != "" { return LINK }
+    if look.back >= 0 { behind := look.back }
+    return behind >= 0 and brightness(behind) < 96 ? 0xFFFFFFFF : INK
+}
+proc brightness(c) { return ((c >> 16 & 255) * 299 + (c >> 8 & 255) * 587 + (c & 255) * 114) // 1000 }
+
+# --- pictures --------------------------------------------------------------------------------
+
+# A picture in a document is {v, bytes, type}, and v tells it from all others. Its pixels are made
+# once: [width, height, RGBA] or with the bytes of a JPEG behind them, or none for one that cannot
+# be shown here.
+alloc pixels := {}
+proc pixels_of(pic) {
+    alloc key := f"{pic.v}"
+    if has_key(pixels, key) { return pixels[key] }
+    alloc im := none
+    try { im := made(pic) } except e { }
+    pixels[key] := im
+    return im
+}
+proc made(pic) {
+    alloc b := pic.bytes
+    if is_svg(b) {
+        alloc d := svg.read(b)
+        if d == false { return none }
+        alloc [w, h, by] := svg.size(d)
+        if w <= 0 or h <= 0 {
+            w := 600.0
+            h := by > 0 ? w / by : 600.0
+        }
+        alloc k := 1200 / (w > h ? w : h)
+        return svg.picture(d, floor(w * k + 0.5), floor(h * k + 0.5))
+    }
+    alloc im := image.upright(b)
+    if im == false { return none }
+    if length(b) > 3 and b[0] == 0xFF and b[1] == 0xD8 and image.held(b) == 1 { return [im[0], im[1], im[2], b] }
+    return im
+}
+proc is_svg(b) {
+    alloc n := length(b) < 1000 ? length(b) : 1000
+    alloc s := bytes_to_string(b[:n])
+    return str_find(s, "<svg") >= 0
+}
+proc known(pic, im) {
+    pixels[f"{pic.v}"] := im
+    return none
+}
+# The part of a picture that is left when so much of each side is cut off: [left, top, right, bottom]
+# in fractions of it.
+proc cropped(im, crop) {
+    alloc x := floor(im[0] * crop[0])
+    alloc y := floor(im[1] * crop[1])
+    alloc w := ceil(im[0] * (1 - crop[0] - crop[2]))
+    alloc h := ceil(im[1] * (1 - crop[1] - crop[3]))
+    if x < 0 { x := 0 }
+    if y < 0 { y := 0 }
+    if w < 1 { w := 1 }
+    if h < 1 { h := 1 }
+    if x + w > im[0] { w := im[0] - x }
+    if y + h > im[1] { h := im[1] - y }
+    if w < 1 or h < 1 or w == im[0] and h == im[1] { return im }
+    return image.crop(im, x, y, w, h)
+}
+alloc cuts := {}
+proc shown(t) {
+    alloc im := pixels_of(t.pic)
+    if im == none or not has_key(t, "crop") or t.crop == none { return im }
+    alloc key := f"{t.pic.v} {t.crop}"
+    if not has_key(cuts, key) { cuts[key] := cropped(im, t.crop) }
+    return cuts[key]
+}
+
+# --- lines -------------------------------------------------------------------------------------
+
+# A line from x, y along or down, with its middle there. edge: [width, color, kind, gap].
+proc rule(p, x, y, long, edge, down) {
+    alloc [w, color, kind, _] := edge
+    if w <= 0 or long <= 0 { return none }
+    color := solid(color < 0 ? 0 : color)
+    proc bar(from, size, off, thick) {
+        if down { return p.fill(x - thick / 2 + off, y + from, thick, size, color) }
+        return p.fill(x + from, y - thick / 2 + off, size, thick, color)
+    }
+    if kind == "double" {
+        alloc thin := w / 3 < 0.5 ? 0.5 : w / 3
+        bar(0.0, long, 0 - thin, thin)
+        bar(0.0, long, thin, thin)
+    } elif kind == "dotted" or kind == "dashed" {
+        alloc one := kind == "dotted" ? w : w * 3 + 1.5
+        alloc gap := kind == "dotted" ? w + 0.5 : w * 2 + 1.0
+        if one < 0.7 { one := 0.7 }
+        if long / (one + gap) > 2000 { return bar(0.0, long, 0.0, w) }
+        alloc at := 0.0
+        loop at < long {
+            bar(at, at + one > long ? long - at : one, 0.0, w)
+            at += one + gap
+        }
+    } else {
+        bar(0.0, long, 0.0, w)
+    }
+    return none
+}
+
+# --- text ----------------------------------------------------------------------------------------
+
+proc text_line(p, l, behind) {
+    alloc m := l.box.m
+    alloc line := l.box.lines[l.k]
+    alloc parts := lines.pieces(m, line, l.w)
+    alloc y := l.y + line.base
+    # colours behind the letters first
+    for one in parts {
+        if one.kind in ["text", "words"] and one.seg.look.back >= 0 { p.fill(l.x + one.x, l.y + line.base - line.up, one.w, line.up + line.down, solid(one.seg.look.back)) }
+    }
+    alloc k := 0
+    loop k < length(parts) {
+        alloc one := parts[k]
+        k += 1
+        alloc s := one.seg
+        alloc look := s.look
+        alloc x := l.x + one.x
+        if one.kind == "none" or one.kind == "end" { continue }
+        if one.kind == "tab" {
+            if one.leader != "" and one.w > 2 { leader(p, one, x, y, s, ink_of(look, behind)) }
+            if look.under != "none" { decorate(p, x, y, one.w, s, look, ink_of(look, behind)) }
+            continue
+        }
+        if one.kind == "picture" or one.kind == "other" {
+            thing(p, look.thing, x, y - s.lift - look.thing.h)
+            continue
+        }
+        alloc f := paper.letters(s.f, s.size, look.bold, look.italic)
+        alloc color := ink_of(look, behind)
+        alloc at := y - s.lift
+        if one.kind == "text" {
+            alloc text := m.text
+            if one.rtl or font.needs_line(text, one.from, one.to) {
+                if look.space != 0.0 { spaced(p, f, m, one, x, at, color) } else { p.run(f, utf8.encode([c for c in text[one.from:one.to] if c != 0xAD]), x, at, color, one.rtl) }
+            } else {
+                # every letter where the lines were made to have it, and the words of a line in a block together
+                alloc list := []
+                alloc places := []
+                loop true {
+                    alloc far := l.x + one.x - x
+                    for i in one.from..one.to {
+                        if text[i] != 0xAD {
+                            append(list, text[i])
+                            append(places, far)
+                        }
+                        far += m.adv[i]
+                    }
+                    if look.under != "none" or look.strike or k >= length(parts) or parts[k].kind != "text" or parts[k].seg.from != s.from or parts[k].rtl { break }
+                    one := parts[k]
+                    k += 1
+                }
+                p.put(f, utf8.encode(list), places, x, at, color)
+            }
+        } elif one.kind == "hyphen" {
+            p.run(f, "-", x, at, color, false)
+        } else {
+            p.run(f, s.says, x, at, color, one.rtl)
+        }
+        if one.kind != "label" and (look.under != "none" or look.strike) {
+            # not under the room that a line in a block has behind its last word
+            decorate(p, x, y, one.w, s, look, color)
+        }
+    }
+    return none
+}
+# Letters with room between them stand each for itself.
+proc spaced(p, f, m, one, x, y, color) {
+    alloc at := one.rtl ? x + one.w : x
+    alloc i := one.from
+    loop i < one.to {
+        alloc end := i + 1
+        loop end < one.to and m.adv[end] == 0.0 { end += 1 }
+        if one.rtl { at -= m.adv[i] }
+        p.run(f, utf8.encode(m.text[i:end]), at, y, color, one.rtl)
+        if not one.rtl { at += m.adv[i] }
+        i := end
+    }
+    return none
+}
+proc leader(p, one, x, y, s, color) {
+    alloc f := paper.letters(s.f, s.size, false, false)
+    alloc w := paper.measure(f, one.leader)
+    if w < 0.5 { return none }
+    if one.leader == "_" { return p.fill(x, y + s.size * 0.08, one.w, s.size * 0.05, color) }
+    # the signs of all lines stand below each other
+    alloc from := ceil((x + 1) / w)
+    alloc to := floor((x + one.w - 1) / w)
+    if to <= from { return none }
+    return p.text(f, list_join([one.leader for _ in from..to], ""), from * w, y, color)
+}
+proc decorate(p, x, y, w, s, look, color) {
+    alloc thick := s.size / 18
+    if thick < 0.4 { thick := 0.4 }
+    if look.strike { p.fill(x, y - s.lift - s.size * 0.26, w, thick, color) }
+    alloc low := y + s.size * 0.11
+    match look.under {
+        case "none" { }
+        case "double" {
+            p.fill(x, low, w, thick, color)
+            p.fill(x, low + thick * 2, w, thick, color)
+        }
+        case "dotted" { rule(p, x, low + thick / 2, w, [thick * 1.3, color & 0xFFFFFF, "dotted", 0.0], false) }
+        case "dashed" { rule(p, x, low + thick / 2, w, [thick, color & 0xFFFFFF, "dashed", 0.0], false) }
+        case "wave" {
+            alloc at := 0.0
+            alloc up := true
+            loop at < w and at < 3000 {
+                p.fill(x + at, up ? low : low + thick * 1.5, at + thick * 2 > w ? w - at : thick * 2, thick, color)
+                at += thick * 2
+                up := not up
+            }
+        }
+        case "thick" { p.fill(x, low, w, thick * 2, color) }
+        else { p.fill(x, low, w, thick, color) }
+    }
+    return none
+}
+
+proc thing(p, t, x, y) {
+    if t.kind == "picture" {
+        alloc im := shown(t)
+        if im != none { return p.picture(im, x, y, t.w, t.h) }
+    }
+    # something that is only known to be there
+    alloc thin := [0.75, 0x9A9A9A, "single", 0.0]
+    p.fill(x, y, t.w, t.h, 0xFFF1F1F1)
+    rule(p, x, y, t.w, thin, false)
+    rule(p, x, y + t.h, t.w, thin, false)
+    rule(p, x, y, t.h, thin, true)
+    rule(p, x + t.w, y, t.h, thin, true)
+    alloc f := paper.letters("sans", 8.0, false, false)
+    alloc says := t.says != "" ? t.says : say.of("A picture that cannot be shown")
+    if t.w > 30 and t.h > 12 {
+        alloc list := utf8.cps(says)
+        alloc y0 := y + 11
+        for [a, b] in font.wrap(paper.sized(f, paper.REFERENCE), list, 0, length(list), (t.w - 8) * paper.REFERENCE / f.size, 4) {
+            if y0 > y + t.h - 3 { break }
+            p.text(f, utf8.encode(list[a:b]), x + 4, y0, 0xFF606060)
+            y0 += 10
+        }
+    }
+    return none
+}
+
+# --- a page -----------------------------------------------------------------------------------------
+
+proc page(l, laid) {
+    alloc p := paper.Page(laid.w, laid.h)
+    alloc all := flow.placed(l, laid)
+    for t in all.things { if t.behind { thing(p, t.t, t.x, t.y) } }
+    for e in all.edges { if e.shape.shade >= 0 { p.fill(e.x - gap_of(e, "left"), e.y, e.w + gap_of(e, "left") + gap_of(e, "right"), e.high, solid(e.shape.shade)) } }
+    for c in all.cells { if c.cell.shade >= 0 { p.fill(c.x, c.y, c.w, c.high, solid(c.cell.shade)) } }
+    for e in all.edges { frame(p, e) }
+    for t in all.lines { text_line(p, t, behind(all, t)) }
+    for c in all.cells {
+        alloc e := c.cell.edges
+        # the lines between rows stand in the room of the lower one
+        if has_key(e, "top") { rule(p, c.x, c.y + e.top[0] / 2, c.w, e.top, false) }
+        if has_key(e, "bottom") { rule(p, c.x, c.y + c.high + (c.last ? 0 - e.bottom[0] / 2 : e.bottom[0] / 2), c.w, e.bottom, false) }
+        if has_key(e, "left") { rule(p, c.x, c.y, c.high, e.left, true) }
+        if has_key(e, "right") { rule(p, c.x + c.w, c.y, c.high, e.right, true) }
+    }
+    for [x, y, w, h] in all.rules { p.fill(x, y, w, h, INK) }
+    for t in all.things { if not t.behind { thing(p, t.t, t.x, t.y) } }
+    return p
+}
+proc gap_of(e, side) { return has_key(e.shape.edges, side) ? e.shape.edges[side][3] + e.shape.edges[side][0] / 2 : 0.0 }
+proc frame(p, e) {
+    alloc edges := e.shape.edges
+    alloc x := e.x - gap_of(e, "left")
+    alloc w := e.w + gap_of(e, "left") + gap_of(e, "right")
+    if has_key(edges, "top") and e.first { rule(p, x, e.y + edges.top[0] / 2, w, edges.top, false) }
+    if has_key(edges, "bottom") and e.last { rule(p, x, e.y + e.high - edges.bottom[0] / 2, w, edges.bottom, false) }
+    if has_key(edges, "left") { rule(p, x, e.y, e.high, edges.left, true) }
+    if has_key(edges, "right") { rule(p, x + w, e.y, e.high, edges.right, true) }
+    return none
+}
+# The colour behind a line of text, -1 for the white of the page.
+proc behind(all, t) {
+    if t.box.shape.shade >= 0 { return t.box.shape.shade }
+    if length(t.path) > 3 {
+        alloc best := none
+        for c in all.cells {
+            if c.cell.shade >= 0 and t.x >= c.x and t.x < c.x + c.w and t.y >= c.y - 0.1 and t.y < c.y + c.high and (best == none or length(c.path) > length(best.path)) { best := c }
+        }
+        if best != none { return best.cell.shade }
+    }
+    return -1
+}
+
+# All pages of a document, for printing or a PDF file.
+proc document(l) {
+    alloc d := paper.Document(has_key(l.doc.about, "title") ? l.doc.about.title : "")
+    for p in l.all() { append(d.pages, page(l, p)) }
+    return d
+}
