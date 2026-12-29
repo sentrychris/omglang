@@ -104,7 +104,7 @@ emit "ab" in ["ab", "cd"]       # true
 - `and` and `or` give `true` or `false`, not one of the values. For a value in place of `none`
   there is `??`: `name ?? "nobody"`.
 - Keys of dicts are texts. `d[1]` and `d["1"]` are the same, and `d.name` is `d["name"]`.
-  In `{name: 1}` the key is the text `name`, not what a variable of that name holds.
+  In `{name: 1}` the key is the text `name`, not what a variable of that name holds: that is `{[name]: 1}`.
 - Whole numbers have 64 bits. What does not fit is a ValueError.
 - `a < b < c` is an error: write `a < b and b < c`.
 - Default values are worked out at each call, so `proc f(xs := [])` gets a new list each
