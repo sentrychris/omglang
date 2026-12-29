@@ -12,10 +12,12 @@ alloc URB_FLAGS        := 8
 alloc URB_BUFFER       := 16
 alloc URB_LENGTH       := 24
 alloc URB_ACTUAL       := 28
+alloc URB_PACKETS      := 36
 alloc URB_ERRORS       := 40
 alloc URB_SIGNAL       := 44
 alloc URB_SIZE         := 56
 
+alloc URB_ISO          := 0
 alloc URB_INTERRUPT    := 1
 alloc URB_CONTROL      := 2
 alloc URB_BULK         := 3
@@ -29,6 +31,7 @@ alloc UF_FOREVER       := -1
 # Classes of interfaces.
 alloc UF_CLASS_IMAGE   := 6               # cameras and phones
 alloc UF_CLASS_PRINTER := 7
+alloc UF_CLASS_VIDEO   := 14              # cameras that send films
 
 # === Open and Closed ========================================================
 
@@ -92,7 +95,7 @@ proc uf_owner_of(which) {
     loop size != 0 {
         if __peek8(at + 1) == 4 and size >= 9 {
             alloc kind := __peek8(at + 5)
-            if kind == UF_CLASS_IMAGE or kind == UF_CLASS_PRINTER { group := GROUP_USB }
+            if kind == UF_CLASS_IMAGE or kind == UF_CLASS_PRINTER or kind == UF_CLASS_VIDEO { group := GROUP_USB }
         }
         at += size
         size := uf_step(at, end)
@@ -381,6 +384,8 @@ proc uf_copy_out(p, u) {
     u := Urb(u)
     alloc at := 0
     alloc most := u.inward != 0 ? min2(u.moved, u.len) : 0
+    # Isochronous packets stay where they were to come to, and the rest there is 0.
+    if u.packets != 0 and u.inward != 0 { most := u.len }
     loop at < most {
         if copy_to_user(__peek64(p + P_AS), u.buffer + at, __peek64(u.pages + (at >> 12) * 8), min2(most - at, PAGE_SIZE)) == 0 { return 0 }
         at += PAGE_SIZE
@@ -400,6 +405,8 @@ proc uf_start(u, number) {
         r := 0 - ENOENT
         if pipe != 0 {
             if pipe.kind == 0 or ((f.mine >> pipe.iface) & 1) != 0 { r := 0 }
+            if (pipe.kind == 1) != (u.packets != 0) { r := 0 - EINVAL }
+            if r == 0 and u.packets != 0 and uf_packets_fit(pipe, u) == 0 { r := 0 - EMSGSIZE }
         }
         if r == 0 {
             uf_serial += 1
@@ -505,7 +512,19 @@ proc uf_submit(p, f, uarg) {
         alloc r := uf_has(p, f, iface)
         if r < 0 { return r }
     }
-    if type == URB_CONTROL {
+    alloc packets := 0
+    alloc most := 0
+    if type == URB_ISO {
+        most := __peek32(buf + URB_PACKETS)
+        if most < 1 or most > UF_PACKETS { return 0 - EINVAL }
+        packets := uf_packets(p, uarg + URB_SIZE, most)
+        if packets < 0 { return packets }
+        len := uf_packets_length(packets, most)
+        if len < 0 or len > UF_MEMORY {
+            kfree(packets)
+            return 0 - EINVAL
+        }
+    } elif type == URB_CONTROL {
         if (address & 15) != 0 or len < 8 { return 0 - EINVAL }
         if copy_from_user(space, buf, buffer, 8) == 0 { return 0 - EFAULT }
         setup := __peek64(buf)
@@ -528,7 +547,12 @@ proc uf_submit(p, f, uarg) {
         if kind < 0 or (type != URB_BULK and type != URB_INTERRUPT) or (type == URB_INTERRUPT and kind != 3) { return 0 - EINVAL }
     }
     alloc u := Urb(uf_urb(p, f, buffer, len, inward))
-    if u < 0 { return u }
+    if u < 0 {
+        kfree(packets)
+        return u
+    }
+    u.packets := packets
+    u.most := most
     u.setup := setup
     u.flags := inward != 0 ? flags : flags & ~URB_SHORT_NOT_OK
     u.user := uarg
@@ -576,12 +600,13 @@ proc uf_reap(p, f, uarg, wait) {
     alloc good := uf_copy_out(p, u)
     __poke32(buf, u.status)
     __poke32(buf + 4, u.moved)
-    __poke32(buf + 8, 0)
+    __poke32(buf + 8, u.errors)
     __poke64(buf + 16, u.user)
     if good { good := copy_to_user(space, u.user + URB_STATUS, buf, 4) }
     if good { good := copy_to_user(space, u.user + URB_ACTUAL, buf + 4, 4) }
     if good { good := copy_to_user(space, u.user + URB_ERRORS, buf + 8, 4) }
     if good { good := copy_to_user(space, uarg, buf + 16, 8) }
+    if good and u.packets != 0 { good := uf_tell_packets(p, u) }
     uf_urb_free(u)
     return good ? 0 : 0 - EFAULT
 }
