@@ -195,6 +195,15 @@ wait $FORWARD 2> /dev/null
 printf 'Host first\n HostName 127.0.0.1\n Port %s\nHost second\n HostName 127.0.0.1\n Port %s\n ProxyJump first\nHost *\n IdentityFile %s\n UserKnownHostsFile %s\n BatchMode yes\n' \
     "$HERE" "$HERE" "$W/one" "$W/known" > "$W/config"
 assert_eq "over another computer, by the settings" "there" "$(within 40 "$W/bin/ssh" -F "$W/config" second 'echo there' < /dev/null 2>&1)"
+# The address of a repository or a link may have somebody else's words in it.
+printf 'Host *.example\n    ProxyCommand echo %%h %%r >&2\n' > "$W/proxy"
+through() { (cd "$W" && within 30 "$W/bin/ssh" -F "$W/proxy" "$@" true < /dev/null 2>&1 | head -1); }
+assert_eq "names go into the command for the way there" "a-1.example DOMAINada" "$(through -l 'DOMAIN\ada' a-1.example)"
+through '$(touch made).example' > /dev/null
+through 'a;touch made;.example' > /dev/null
+through -l '`touch made`' a.example > /dev/null
+through $'x\ntouch made #@a.example' > /dev/null
+assert_eq "but no commands of their own" "" "$(ls "$W/made" 2> /dev/null)"
 
 section "SSH: who gets in, and what they may do"
 # ssh_with <options before the key> <ssh's arguments...>
