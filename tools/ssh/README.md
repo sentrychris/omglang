@@ -52,7 +52,7 @@ count:
 | `Port`, `ListenAddress`, `HostKey` | 22, all, `/etc/ssh/ssh_host_ed25519_key` | may be there several times; the first start makes the key |
 | `PasswordAuthentication`, `PubkeyAuthentication` | yes | |
 | `PermitRootLogin` | `prohibit-password` | or `yes`, `no` |
-| `AllowUsers`, `DenyUsers`, `AllowGroups`, `DenyGroups` | everybody | names, with `*` and `?`, without `@` and a computer |
+| `AllowUsers`, `DenyUsers`, `AllowGroups`, `DenyGroups` | everybody | names, with `*` and `?`, without `@` and a computer; all lines count together |
 | `AuthorizedKeysFile`, `StrictModes` | `.ssh/authorized_keys`, yes | `%u`, `%h` and `%U` are the user |
 | `AllowTcpForwarding`, `GatewayPorts` | yes, no | |
 | `MaxAuthTries`, `LoginGraceTime`, `MaxStartups` | 6, 60 s, 10 | |
