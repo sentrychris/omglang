@@ -76,7 +76,7 @@ alloc WIDTHS := [0, 1, 3]
 alloc SIZES := {
     "1.08": 32, "5.08": 32, "1.28": 148, "1.2b": 28, "1.18": 48, "1.19": 4, "5.17": 36, "3.05": 24, "1.0d": 1940, "1.0c": 12,
     "5.0f": 28, "5.16": 16, "1.0e": 8, "1.98": 4, "1.9b": 8, "2.01": 8, "4.04": 20, "1.77": 4, "1.c8": 28, "1.d2": 60, "2.03": 4, "c.00": 4, "c.02": 4, "1.1e": 8,
-    "1.9f": 44, "4.05": 32, "1.a9": 40,
+    "1.9f": 44, "4.05": 32, "1.a9": 40, "5.18": 80,
 }
 
 proc hex(b) { return bytes.to_hex(b) }
@@ -86,12 +86,15 @@ class Chip {
         self.host := host
         self.clock := clock
         self.air := air
-        self.o := {revision: 0x354, radio: 0x00108000, firmware: none, address: to_bytes([2, 0x94, 0x61, 0, 0, 1]), radio_on: true, stuck: false, fast: true, faster: true, closed: [0, 0], rules: 0x3B, asks: true, heaps: 8, registers: false, late: 8, log: none, **o}
+        self.o := {revision: 0x354, radio: 0x00108000, firmware: none, address: to_bytes([2, 0x94, 0x61, 0, 0, 1]), radio_on: true, stuck: false, fast: true, faster: true, closed: [0, 0], rules: 0x3B, asks: true, heaps: 8, keys: "",  registers: false, late: 8, log: none, **o}
         self.complaints := []
         self.csr := bytes_repeat(0, 0x4000)
         self.more := {}
         self.sent := 0
         self.got := 0
+        self.locked := 0                # frames that it has locked,
+        self.brought := 0               # that were locked when they came to it,
+        self.opened := 0                # and that it has opened
         self.life := 0                  # counts resets: what belongs to an earlier life is over
         self.closed := self.o.closed    # channels that are not allowed in this country
         self.slept := 0                 # ms,
@@ -568,6 +571,7 @@ class Chip {
         if key == "3.05" { return self._protect(b) }
         if key == "5.0f" { return self._rates(b) }
         if key == "5.16" { return self._heap(b) }
+        if key == "5.18" { return self._key(b) }
         if key == "1.1e" { return self._flush_station(b) }
         if key == "1.9f" { return self._limit(b) }
         if key == "4.05" {
@@ -697,7 +701,7 @@ class Chip {
         if not change {
             alloc mac := f"{b[4]}"
             if not has_key(self.macs, mac) { self.complain("a station of no network") }
-            self.stations[key] := {mac: mac, address: b[8:14], flags: 0, heaps: {}, rates: none}
+            self.stations[key] := {mac: mac, address: b[8:14], flags: 0, heaps: {}, rates: none, keys: {}}
         }
         if not has_key(self.stations, key) { return bytes.u32_le(8) }
         alloc s := self.stations[key]
@@ -733,6 +737,65 @@ class Chip {
         return bytes.u32_le(place)
     }
     # How it may send to a station. The rate it finds by itself.
+    # A key for the cipher. 0 is between the access point and us, 1 to 3 are for everybody, 4 and 5
+    # for proofs, and those it would not need.
+    proc _key(b) {
+        alloc [what, mask, which, flags] := [bytes.read_u32_le(b, 4 * i) for i in 0..4]
+        if self.o.keys == "stops" { return self.crash() }
+        if mask != 1 or not has_key(self.stations, "0") {
+            self.complain("a key for no station")
+            return bytes.u32_le(0)
+        }
+        alloc keys := self.stations["0"].keys
+        self._once(keys, f"{which}", "key", what)
+        if what == 3 {
+            if has_key(keys, f"{which}") and keys[f"{which}"].flags != flags { self.complain(f"key {which} is another one than that which goes away") }
+            for k in dict_keys(self.queues) {
+                if self.queues[k].station < 0 { continue }
+                for x in self.queues[k].out { if which == 0 and x.locked { self.complain("the key goes away before the frames") } }
+            }
+            dict_delete(keys, f"{which}")
+            return bytes.u32_le(0)
+        }
+        if what != 1 or flags & 0x1F != 2 or flags & ~0x62 != 0 or (flags & 0x40 != 0) != (which > 0) or which > 3 and flags != 0x62 or which > 5 { self.complain(f"key {which} with {flags:x}") }
+        if b[32:72] != bytes_repeat(0, 40) or b[16:32] == bytes_repeat(0, 16) { self.complain("a key that is none, or something behind it") }
+        for k in dict_keys(keys) { if which > 3 and int(k) > 3 { self.complain(f"key {which} for proofs, and it still has {k}") } }
+        # One that does its own cipher.
+        keys[f"{which}"] := {flags: flags, key: wifi.key(self.o.keys == "wrong" ? bytes_repeat(7, 16) : b[16:32]), sent: bytes.read_u64_le(b, 72)}
+        return bytes.u32_le(0)
+    }
+    # A frame that goes out, with the next number.
+    proc _lock(station, f) {
+        alloc keys := self.stations[f"{station}"].keys
+        if not has_key(keys, "0") {
+            self.complain("a key that it does not have")
+            return f
+        }
+        alloc k := keys["0"]
+        if f[0] & 0x0C == 0 and k.flags & 0x20 == 0 { self.complain("a frame about the connection, and the key is not for those") }
+        k.sent += 1
+        self.locked += 1
+        return wifi.close(k.key, f, 0, k.sent)
+    }
+    # A frame that has come: [what it is now, what it says about that], with the number behind the
+    # header still there. A proof that is wrong leaves nonsense.
+    proc _open(f) {
+        alloc none_of_them := [f, 7 << 8]
+        alloc head := wifi.header_length(f)
+        if f[1] & 0x40 == 0 { return [f, 0] }
+        if length(f) < head + 16 { return none_of_them }
+        alloc which := f[4] & 1 == 0 ? "0" : f"{f[head + 3] >> 6}"
+        for s in dict_keys(self.stations) {
+            alloc keys := self.stations[s].keys
+            if self.stations[s].address != f[10:16] or not has_key(keys, which) or f[0] & 0x0C == 0 and keys[which].flags & 0x20 == 0 { continue }
+            alloc o := wifi.open(keys[which].key, f)
+            if o == none { return [f[:head + 8] + to_bytes([v ^ 0x55 for v in f[head + 8:length(f) - 8]]), 2 << 8 | 0x808] }
+            self.opened += 1
+            o[0][1] := f[1]
+            return [o[0][:head] + f[head:head + 8] + o[0][head:] + (self.o.keys == "leaves" ? f[length(f) - 8:] : to_bytes([])), 2 << 8 | 0x848]
+        }
+        return none_of_them
+    }
     proc _rates(b) {
         if not has_key(self.stations, f"{b[0]}") {
             self.complain("rates for no station")
@@ -753,6 +816,7 @@ class Chip {
     proc _station_gone(which) {
         self._once(self.stations, f"{which}", "station", 3)
         if has_key(self.stations, f"{which}") and length(dict_keys(self.stations[f"{which}"].heaps)) > 0 { self.complain(f"station {which} goes away, and its frames still come many at a time") }
+        if has_key(self.stations, f"{which}") and length(dict_keys(self.stations[f"{which}"].keys)) > 0 { self.complain(f"station {which} goes away before its keys") }
         dict_delete(self.stations, f"{which}")
         for k in dict_keys(self.queues) {
             if self.queues[k].station == which { self.complain(f"station {which} goes away before its queue {k}") }
@@ -950,7 +1014,10 @@ class Chip {
             if kind > 1 or kind == 0 and (rate & 7 > 3 or channel > 14) { self.complain(f"there is no rate {rate:x} on channel {channel}") }
             rate := kind == 0 ? rate & 3 : 4 + (rate & 7)
         }
-        if f[1] & 0x40 != 0 and flags & 2 == 0 { self.complain("a key that it does not have") }
+        if f[1] & 0x40 != 0 and flags & 2 != 0 { self.brought += 1 }
+        if f[1] & 0x40 == 0 and flags & 2 == 0 { self.complain("a frame that is to be locked, and does not say so") }
+        alloc locks := flags & 2 == 0
+        if locks { f := self._lock(q.station, f) }
         self.sent += 1
         if self.mute { return none }
         # It says that it is awake before it sends something.
@@ -967,7 +1034,7 @@ class Chip {
         if own {
             self.log(f"frame {which} {at}: flags {flags:x}, {flags & 1 == 0 ? "a rate that it chooses" : f"rate {rate}"}, parts {n}, {hex(f[:head])}")
             q.next := number_of(f) + 1 & 0xFFF
-            append(q.out, {f: f, at: at, number: number, size: size, tries: 0, rate: flags & 1 == 0 ? none : rate})
+            append(q.out, {f: f, locked: locks, at: at, number: number, size: size, tries: 0, rate: flags & 1 == 0 ? none : rate})
             return self._pump(which, q)
         }
         self.log(f"frame {which} {at}: flags {flags:x}, rate {rate}, parts {n}, {hex(f[:head])}")
@@ -1055,14 +1122,16 @@ class Chip {
         }
         return self._pump(which, q)
     }
-    # Its firmware asks the access point by itself whether it takes many at a time. It has no
-    # keys, so an access point that wants such frames locked does not listen.
+    # Its firmware asks the access point by itself whether it takes many at a time. An access point
+    # that wants such frames locked only listens when it has the key for that.
     proc _ask(which, q) {
         alloc s := self.stations[f"{q.station}"]
         q.token := 77
         alloc first := length(q.out) > 0 ? number_of(q.out[0].f) : q.next
-        return self.air.send(self, self._channel_of(q.station), self._channel_of(q.station) > 14 ? 4 : 0, to_bytes([0xD0, 0, 0, 0]) + s.address + self.o.address + s.address + to_bytes([0, 0]) +
-            to_bytes([3, 0, q.token]) + bytes.u16_le(2 | q.tid << 2 | 64 << 6) + bytes.u16_le(0) + bytes.u16_le(first << 4), proc(there) { return none })
+        alloc f := to_bytes([0xD0, 0, 0, 0]) + s.address + self.o.address + s.address + to_bytes([0, 0]) +
+            to_bytes([3, 0, q.token]) + bytes.u16_le(2 | q.tid << 2 | 64 << 6) + bytes.u16_le(0) + bytes.u16_le(first << 4)
+        if has_key(s.keys, "0") and s.keys["0"].flags & 0x20 != 0 { f := self._lock(q.station, f) }
+        return self.air.send(self, self._channel_of(q.station), self._channel_of(q.station) > 14 ? 4 : 0, f, proc(there) { return none })
     }
     # The answer to that, which our driver hears as well.
     proc _agreed(f) {
@@ -1109,7 +1178,15 @@ class Chip {
         }
         # The last one for groups says that it is the last.
         if self.sleeps != none and all and f[0] & 0x0C == 8 and f[1] & 0x20 == 0 { self._again(self._quiet()) }
-        if mine and f[0] == 0xD0 and length(f) >= 33 and f[24] == 3 and f[25] == 1 { self._agreed(f) }
+        if mine and f[0] == 0xD0 {
+            # It reads such an answer itself.
+            alloc [o, about] := self._open(f)
+            if about & 0x40 != 0 {
+                self.opened -= 1
+                o := o[:24] + o[32:]
+            }
+            if (f[1] & 0x40 == 0 or about & 0x40 != 0) and length(o) >= 33 and o[24] == 3 and o[25] == 1 { self._agreed(o) }
+        }
         self._pass(f, channel, strength, channel < 15 ? 0x4000 : 0x4100, 0x7F000000)
         return mine
     }
@@ -1130,8 +1207,6 @@ class Chip {
             alloc [four, faster] := [how & wifi.FOUR != 0, how & wifi.FASTER != 0]
             if s.rates == none or side != 0 and side != self._side_of(int(k)) or four and self._width_of(int(k)) < 2 or faster and not s.rates.faster { return false }
             alloc heap := how & wifi.MANY == 0 ? none : (has_key(s.heaps, f"{f[24] & 15}") ? s.heaps[f"{f[24] & 15}"] : none)
-            # Without a place where it writes down what has come it cannot answer for many.
-            if how & wifi.MANY != 0 and heap == none { return false }
             alloc about := 0x7F000000
             if heap != none {
                 alloc n := number_of(f)
@@ -1144,7 +1219,8 @@ class Chip {
                 about := (old ? 0x80000000 : 0) | heap.id << 24 | n << 12 | heap.next
             }
             self._pass(f, channel, strength, (faster ? 0x4300 : 0x4200) | how & 15 | (four ? 2 << 11 : (side == 0 ? 0 : 1 << 11)) | (how & wifi.SHORT != 0 ? 1 << 20 : 0), about)
-            return true
+            # Without a place where it writes down what has come it cannot answer for many.
+            return how & wifi.MANY == 0 or heap != none
         }
         return false
     }
@@ -1164,10 +1240,29 @@ class Chip {
         self.got += 1
         alloc head := wifi.header_length(f)
         if head == 0 { return none }
+        alloc [o, how] := self._open(f)
+        alloc said := [strength, channel, rate, order]
+        # The number of a frame that it has opened stays, and the gap comes after it.
+        alloc start := head + (how & 0x40 != 0 ? 8 : 0)
+        if f[0] & 0x8C != 0x88 or f[24] & 0x80 == 0 or f[1] & 0x40 != 0 and how & 0x40 == 0 { return self._give(o, head, start, how, 0, said) }
+        # Several in one: each gets the header, with who it is from.
+        alloc [at, part] := [start, 0]
+        loop at + 14 <= length(o) {
+            alloc n := o[at + 12] << 8 | o[at + 13]
+            alloc h := o[:start]
+            bytes_copy(o, at + 6, h, 16, 6)
+            self._give(h + o[at + 14:at + 14 + n], head, start, how, 0x4000 | part, said)
+            at += (14 + n + 3) // 4 * 4
+            part += 1
+        }
+        return none
+    }
+    proc _give(f, head, start, how, part, said) {
+        alloc [strength, channel, rate, order] := said
         alloc gap := head % 4 != 0
-        alloc body := gap ? f[:head] + to_bytes([0, 0]) + f[head:] : f
-        alloc status := 3 | (f[1] & 0x40 != 0 ? 7 << 8 : 0)
-        alloc about := bytes.u16_le(length(body)) + to_bytes([0, head // 2 | (gap ? 0x20 : 0), 0, 0, 0, channel < 15 ? 0x40 : 0]) + bytes_repeat(0, 4) + bytes.u32_le(status) + bytes.u32_le(order) +
+        alloc body := gap ? f[:start] + to_bytes([0, 0]) + f[start:] : f
+        alloc left := self.o.keys == "leaves" and how & 0x40 != 0 ? 0x40 : 0
+        alloc about := bytes.u16_le(length(body)) + to_bytes([left, head // 2 | (gap ? 0x20 : 0) | part >> 8, part & 255, 0, 0, channel < 15 ? 0x40 : 0]) + bytes_repeat(0, 4) + bytes.u32_le(3 | how) + bytes.u32_le(order) +
             bytes_repeat(0, 8) + bytes.u32_le(rate) + to_bytes([-strength, 0, channel, 0]) + bytes.u32_le(self._ticks()) + bytes_repeat(0, 8)
         return self._tells(0, 0xC1, about + body)
     }

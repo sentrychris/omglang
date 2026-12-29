@@ -47,7 +47,7 @@ Translations were not read by native speakers.
   power, calibration, how strong a signal is.
 - It works against the real hostapd (imitated air) with WPA2, WPA3 and without a password. Intel's
   cards do 802.11n and 802.11ac (up to 433 Mbit/s in the air) since 29 December 2026, so far only with
-  the imitated card; the MT7601U still has the rates of 802.11g (54 Mbit/s). Next: how fast the real 9461 is (`omg-wifi` says it, and the line
+  the imitated card, and the card does the cipher since the same day; the MT7601U still has the rates of 802.11g (54 Mbit/s). Next: how fast the real 9461 is (`omg-wifi` says it, and the line
   `after a minute` in the log), then other chips (RTL8188EU, AR9271, MT7612U), OWE.
 - What reads frames of strangers is a program without rights since the same day (`omg-wifi
   --station`, [decision 50](../adr/0050-what-strangers-send-has-no-rights.md)). A new thing that the
@@ -180,8 +180,10 @@ certificate they made themselves.
 ## What I would do next
 
 1. Try a real computer: a wired card first, then a stick with an MT7601U.
-2. Measure 802.11ac on the real Intel card, and how busy the processor is with it: the card could do
-   the cipher (`ADD_STA_KEY`), and then also send many at a time with WPA3. Then a second chip.
+2. Measure 802.11ac on the real Intel card, and look whether it does the cipher: the log says so when it
+   was given up (`nothing comes back since the card does the cipher`, `it has failed with`). How keys
+   go to the card and back is in [`tools/wifi/README.md`](../../tools/wifi/README.md#the-cipher-in-the-card);
+   whoever changes `_hand` or `_take_back` in `station.omg` has to think of the numbers first. Then a second chip.
 3. The time servers of pool.ntp.org want an application from whoever gives out a system
    (ntppool.org/vendors). `timed` asks `time.cloudflare.com` until somebody has done that.
 4. The runtime of OMG could read the clock from the page too (now it makes the call).

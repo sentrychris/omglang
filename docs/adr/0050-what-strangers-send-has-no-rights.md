@@ -54,6 +54,9 @@ of the network card itself, or each frame would make two more ways.
   if it knows the name. The others it never sees.
 - The service still looks at a little of what strangers send: the driver at the header of a frame, and
   that for Intel's cards at one element in the beacons of our access point.
+- When the card does the cipher ([decision 37](0037-wifi-as-a-program.md)), the program without rights
+  gives it the keys through the service, which only checks their form and that there is such a card. That
+  tells the service nothing new: it has the password.
 - Speed: on a server at 2.3 GHz, without a driver and with frames of 1,400 bytes, two programs open 308 to
   322 Mbit/s and one opened 232 to 242, because two processors share the work. Sending was 294 to 310 in place of 317 to
   322. On one processor they were 2 to 6 % slower. In OMG OS in QEMU a ping took about 1 ms longer (5 to 6 in place of 4 to 5), and
