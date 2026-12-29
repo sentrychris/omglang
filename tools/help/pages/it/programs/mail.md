@@ -1,4 +1,4 @@
-<!-- Translated from English page 93abe6ba. -->
+<!-- Translated from English page c6ba4d26. -->
 
 # E-mail
 
@@ -20,6 +20,10 @@ fornitore dice nelle sue pagine di aiuto come si chiamano: cerchi «IMAP» e «S
 
 In «File» ci sono le impostazioni di ogni account e «Un altro account…».
 
+Se nello stesso account arrivano e-mail per altri indirizzi, li scriva in «I tuoi altri indirizzi»
+nelle sue impostazioni. Allora «Da» li propone quando scrive, e una risposta parte dall’indirizzo a
+cui era scritta l’e-mail. Il Suo fornitore deve permetterlo.
+
 ## Leggere
 
 A sinistra ci sono le cartelle, con il numero delle e-mail che non ha letto. L’e-mail che sceglie è
@@ -34,11 +38,22 @@ mostrata sotto l’elenco, e vale come letta dopo un secondo.
 - `Shift` o `Ctrl` con un clic ne sceglie più d’una. Può trascinarle in una cartella
 - `F5`: guarda se ci sono e-mail nuove. Arrivano anche da sole
 
-«Cerca» trova nomi, indirizzi e oggetti mentre scrive. Con `Enter` il server guarda anche nei testi
-delle e-mail.
+«Cerca» trova nomi, indirizzi e oggetti mentre scrive. `Enter` cerca anche nei testi delle e-mail,
+prima su questo computer e poi sul server. Tutte le parole devono essere nell’e-mail. Le parole che
+vanno insieme si mettono tra virgolette: `"cup of tea"`.
 
 Le e-mail che ha aperto e quelle degli ultimi 30 giorni sono su questo computer, e si possono leggere
 senza rete. Quello che ne fa nel frattempo viene fatto più tardi sul server.
+
+## Smistare le nuove e-mail
+
+«Regole per le nuove e-mail…» nel menu «File» mette le nuove e-mail in cartelle, le segna come lette o
+dà loro una stella. Una regola indica parole del mittente, del destinatario o dell’oggetto, e vale la
+prima che corrisponde. «Smista le e-mail come questa…» nel menu «E-mail» comincia una regola con il
+mittente dell’e-mail mostrata.
+
+Le regole funzionano mentre il programma di posta è in funzione. Un’e-mail che Lei riporta nella posta
+in arrivo resta lì.
 
 ## Inviti
 

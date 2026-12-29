@@ -1,4 +1,4 @@
-<!-- Translated from English page 93abe6ba. -->
+<!-- Translated from English page c6ba4d26. -->
 
 # E-mail
 
@@ -19,6 +19,10 @@ provedor diz nas páginas de ajuda como eles se chamam: procure por “IMAP” e
 
 Em “Arquivo” estão as configurações de cada conta e “Outra conta…”.
 
+Se na mesma conta chegam e-mails para outros endereços, escreva-os em “Seus outros endereços”, nas
+configurações da conta. Então “De” os oferece quando você escreve, e uma resposta sai do endereço para
+o qual o e-mail foi escrito. Seu provedor precisa permitir isso.
+
 ## Ler
 
 À esquerda ficam as pastas, com o número de e-mails que você não leu. O e-mail que você escolhe aparece
@@ -33,11 +37,22 @@ abaixo da lista, e conta como lido depois de um segundo.
 - `Shift` ou `Ctrl` com um clique escolhe vários. Você pode arrastá-los para uma pasta
 - `F5`: procura e-mails novos. Eles também chegam sozinhos
 
-“Pesquisar” encontra nomes, endereços e assuntos enquanto você digita. Com `Enter`, o servidor procura também
-nos textos dos e-mails.
+“Pesquisar” encontra nomes, endereços e assuntos enquanto você digita. `Enter` procura também nos
+textos dos e-mails, primeiro neste computador e depois no servidor. Todas as palavras precisam estar
+no e-mail. Palavras que ficam juntas vão entre aspas: `"cup of tea"`.
 
 Os e-mails que você abriu e os dos últimos 30 dias ficam neste computador, e podem ser lidos sem rede. O que
 você fizer com eles nesse meio-tempo é feito depois no servidor.
+
+## Organizar os e-mails novos
+
+“Regras para e-mails novos…”, no menu “Arquivo”, põe os e-mails novos em pastas, marca-os como lidos
+ou dá uma estrela a eles. Uma regra traz palavras do remetente, do destinatário ou do assunto, e vale
+a primeira que corresponder. “Organizar e-mails como este…”, no menu “E-mail”, começa uma regra com o
+remetente do e-mail mostrado.
+
+As regras funcionam enquanto o programa de e-mail está em execução. Um e-mail que você traz de volta
+para a caixa de entrada fica lá.
 
 ## Convites
 

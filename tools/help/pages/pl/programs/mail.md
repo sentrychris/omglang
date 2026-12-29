@@ -1,4 +1,4 @@
-<!-- Translated from English page 93abe6ba. -->
+<!-- Translated from English page c6ba4d26. -->
 
 # E-mail
 
@@ -19,6 +19,10 @@ stronach pomocy, jak się nazywają: szukaj „IMAP” i „SMTP”.
 
 W menu „Plik” są ustawienia każdego konta oraz „Inne konto…”.
 
+Jeśli na to samo konto przychodzą e-maile na inne adresy, wpisz je w polu „Twoje inne adresy” w
+ustawieniach konta. Wtedy przy pisaniu można je wybrać w polu „Od”, a odpowiedź wychodzi z adresu, na
+który e-mail był napisany. Dostawca musi na to pozwalać.
+
 ## Czytanie
 
 Po lewej są foldery z liczbą e-maili, których jeszcze nie przeczytano. Wybrany e-mail widać pod listą, a po
@@ -33,11 +37,22 @@ sekundzie liczy się jako przeczytany.
 - `Shift` albo `Ctrl` z kliknięciem wybiera kilka. Można je przeciągnąć do folderu
 - `F5`: sprawdza, czy są nowe e-maile. Przychodzą też same
 
-„Szukaj” znajduje nazwiska, adresy i tematy już podczas pisania. Po `Enter` serwer zagląda także do treści
-e-maili.
+„Szukaj” znajduje nazwiska, adresy i tematy już podczas pisania. `Enter` szuka także w treści e-maili,
+najpierw na tym komputerze, a potem na serwerze. W e-mailu muszą być wszystkie słowa. Słowa, które
+mają stać obok siebie, ujmuje się w cudzysłów: `"cup of tea"`.
 
 E-maile, które były otwarte, i te z ostatnich 30 dni są na tym komputerze i można je czytać bez sieci. To, co
 zrobisz z nimi w tym czasie, stanie się później także na serwerze.
+
+## Sortowanie nowych e-maili
+
+„Reguły dla nowych e-maili…” w menu „Plik” wkłada nowe e-maile do folderów, oznacza je jako
+przeczytane albo daje im gwiazdkę. Reguła podaje słowa z nadawcy, odbiorcy albo tematu, a liczy się
+pierwsza pasująca. „Sortuj e-maile takie jak ten…” w menu „E-mail” zaczyna regułę od nadawcy
+pokazanego e-maila.
+
+Reguły działają, gdy program pocztowy jest uruchomiony. E-mail, który wróci do folderu Odebrane z
+twojej ręki, już tam zostaje.
 
 ## Zaproszenia
 
