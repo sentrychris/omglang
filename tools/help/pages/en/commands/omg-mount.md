@@ -17,8 +17,8 @@ or LUKS have encrypted. For those it asks for the password or the recovery key, 
 In the desktop, [Files](../programs/files.md) does all this with sticks and disks by itself.
 
 - `--write`: files can be changed, on a disk with NTFS, also inside of BitLocker, and on one with ext4,
-  ext3 or ext2. If its files are there already, to be read, they change over, as soon as no program uses
-  them
+  ext3 or ext2, also on volumes of LVM. If its files are there already, to be read, they change over, as
+  soon as no program uses them
 - `--look`: only say what is on it, as JSON
 - `--list`: only show what is in a directory there
 - `--get`: copy one file from it
