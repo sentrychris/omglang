@@ -12,7 +12,6 @@
 #   omglang_VERSION_arm64.deb         and for Fedora and what is like them
 #   omglang-VERSION.x86_64.rpm        (scripts/packages.sh)
 #   omglang-VERSION.aarch64.rpm
-#   install.sh, install.ps1           install omg with one line, from a release
 #   omg-os-VERSION.zip                OMG OS with its desktop and programs
 #   omg-os-kernel-VERSION.zip         the kernel and its console alone
 #   omg-language-support-VERSION.vsix the VS Code extension, which has a
@@ -203,9 +202,8 @@ export PATH=\"\$PWD/bin:\$PATH\"
 \`omg --build\` uses the C compiler too on these systems."
 pack_tar "omg-$VERSION-c"
 
-echo "== Packages for Linux, and the installers"
+echo "== Packages for Linux"
 scripts/packages.sh linux "$DIST"
-cp scripts/install.sh scripts/install.ps1 "$DIST/"
 
 # os_folder NAME WHAT: a folder for an image of OMG OS, with what starts it.
 os_folder() {
@@ -280,7 +278,7 @@ echo "== Checksums and notes"
     cd "$DIST"
     shopt -s nullglob
     LC_ALL=C
-    sha256sum -- *.tar.gz *.zip *.vsix *.deb *.rpm install.sh install.ps1 > SHA256SUMS
+    sha256sum -- *.tar.gz *.zip *.vsix *.deb *.rpm > SHA256SUMS
 )
 scripts/packages.sh lists "$DIST"
 heading=$VERSION

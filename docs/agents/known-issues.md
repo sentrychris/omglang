@@ -57,14 +57,13 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 
 ## Windows
 
-- `pty_*` and `terminal_settings` raise ValueError, and through C `fork` and `tcp_pair` as
+- `terminal_settings` raises ValueError, and through C `fork` and `tcp_pair` as
   well. As machine code `fork` raises it after `ffi_open` or `ffi_alloc`. A copy has no
   locks of files, no window and no sound of the program's
   ([ADR 71](../adr/0071-copies-on-windows.md)).
-- Raw-mode keyboard input (`stdin_set_raw`, `stdin_read_key`) on a real
-  console has never been tested automatically, and Ctrl-C stopping the
-  HTTP server has been tested only under Wine. Ask the maintainer to
-  try it rather than claiming it works.
+- Wine has too little of pseudo consoles for `tests/process/console_test.omg`; only a real
+  Windows shows what is typed. `pty_resize` was not seen to work in Wine either.
+- Ctrl-C stopping the HTTP server has been tested only under Wine.
 - The browser's window has only been run headless under Wine.
 
 ## macOS

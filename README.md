@@ -64,8 +64,23 @@ every stage.
 
 ## Get it running
 
-On Linux and Windows (x86-64) you need nothing installed. `omg` is
-checked into the repository, and it is the whole toolchain:
+One line installs the newest release for you alone, on Linux and macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sentrychris/omglang/main/scripts/install.sh | sh
+```
+
+and on Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/sentrychris/omglang/main/scripts/install.ps1 | iex
+```
+
+[Installing](docs/01-quickstart.md#installing) says what that does, how it is undone,
+and which packages there are.
+
+To work with the newest source, you need nothing installed either on Linux and
+Windows (x86-64). `omg` is checked into the repository, and it is the whole toolchain:
 
 ```sh
 git clone https://github.com/sentrychris/omglang
@@ -73,12 +88,11 @@ cd omglang
 bin/omg examples/hello_world.omg        # Windows: bin\omg.exe examples\hello_world.omg
 ```
 
-Without git, take the file for your system from the
-[releases](https://github.com/sentrychris/omglang/releases), which have one for
-Linux on ARM and for Macs as well, and OMG OS as a disk that starts.
+The [releases](https://github.com/sentrychris/omglang/releases) also have OMG OS as a
+disk that starts.
 
-From here on this README assumes you have it on your `PATH` as `omg`.
-The simplest way is an alias:
+From here on this README assumes you have it on your `PATH` as `omg`. For the one in the
+repository the simplest way is an alias:
 
 ```sh
 alias omg=$(pwd)/bin/omg
@@ -99,13 +113,13 @@ C compiler, no linker and no other language involved.
 | -------------------------------------------- | :---: | :---: | :-----: |
 | `omg` ready to run after a clone             | ✓ (`bin/omg`); for ARM [make it](docs/01-quickstart.md#linux-on-arm) with one command | ✓ (`bin\omg.exe`) | [make it](docs/01-quickstart.md#macos) with one command |
 | Run programs, REPL, `-e`, `--fmt`, `--test`, `--check`, `--compile`, `--emit-c`, `--emit-js` | ✓ | ✓ | ✓ |
-| `omg --build` (make an executable)           | ✓, nothing needed | ✓, nothing needed | ✓, nothing needed; on Intel through a C compiler |
+| `omg --build` (make an executable)           | ✓, nothing needed | ✓, nothing needed | ✓, nothing needed |
 | Build for the other system (`--target`)      | ✓ | ✓ | ✓ |
 | Raw-mode keyboard input (`stdin_set_raw`, `stdin_read_key`), so the games run | ✓ | ✓ | ✓ |
-| Pseudo-terminals and `fork` (`pty_*`, `fork`) | ✓ | raise a catchable `ValueError` | ✓ |
+| Pseudo-terminals and `fork` (`pty_*`, `fork`) | ✓ | ✓, terminals from Windows 10 1809 on | ✓ |
 | Native C FFI (`ffi_*`, `std/ffi`)            | ✓, with the C library of the system | ✓ (`bin\omg.exe`, `--build`, `--target c`) | ✓ |
 
-OMG writes machine code itself: for x86-64 on Linux and Windows, and for
+OMG writes machine code itself: for x86-64 on Linux, Windows and macOS, and for
 64-bit ARM on Linux (a Raspberry Pi, for instance) and macOS (Apple's own
 processors). Anywhere else it goes through C: `omg` there is built from one generated C file
 with `cc`, and `--build` hands its output to `cc` too.

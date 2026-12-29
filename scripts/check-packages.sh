@@ -34,7 +34,7 @@ AT=http://127.0.0.1:$PORT
 
 # The files are not at GitHub yet, so these lists name a server of this computer.
 mkdir "$WORK/files"
-cp "$DIST"/omg-"$VERSION"-* "$DIST"/omglang* "$DIST"/install.* "$DIST/SHA256SUMS" "$WORK/files/"
+cp "$DIST"/omg-"$VERSION"-* "$DIST"/omglang* "$DIST/SHA256SUMS" scripts/install.sh scripts/install.ps1 "$WORK/files/"
 python=python3
 command -v python3 >/dev/null 2>&1 || python=python
 (cd "$WORK/files" && exec "$python" -m http.server "$PORT" --bind 127.0.0.1) >"$WORK/server.log" 2>&1 &

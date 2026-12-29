@@ -1,6 +1,6 @@
 # Install omg for the user who runs this, on Windows 10 and 11:
 #
-#   irm https://github.com/sentrychris/omglang/releases/latest/download/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/sentrychris/omglang/main/scripts/install.ps1 | iex
 #
 # It takes the archive for this computer from the newest release, compares it
 # with the checksum in SHA256SUMS, unpacks it to %LOCALAPPDATA%\Programs\omg and

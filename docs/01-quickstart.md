@@ -2,9 +2,44 @@
 
 You'll be running and compiling OMG programs in five minutes.
 
-## Prerequisites
+## Installing
 
-On Linux and Windows (x86-64): none. A native `omg` is checked into
+On Linux and macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sentrychris/omglang/main/scripts/install.sh | sh
+```
+
+On Windows 10 and 11, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/sentrychris/omglang/main/scripts/install.ps1 | iex
+```
+
+Both take the archive for your computer from the newest
+[release](https://github.com/sentrychris/omglang/releases), compare it with its checksum, and
+need no administrator. `omg` is on the PATH of every terminal that you open afterwards. The same
+line again gets a newer version.
+
+| | Linux and macOS | Windows |
+| --- | --- | --- |
+| Where it goes | `~/.omg`, and a link in `~/.local/bin` | `%LOCALAPPDATA%\Programs\omg` |
+| The PATH | one line in the file of your shell, if `~/.local/bin` is not on it | the one of your user |
+| Another version | `... \| sh -s -- --version 0.2.0` | `& ([scriptblock]::Create((irm ADDRESS))) -Version 0.2.0` |
+| Take it away | `... \| sh -s -- --uninstall` | `& ([scriptblock]::Create((irm ADDRESS))) -Uninstall` |
+
+[The](../scripts/install.sh) [scripts](../scripts/install.ps1) say at their top what else
+they can do. Releases after 0.3.0 also have packages for Linux, which put `omg` into
+`/usr/bin` for everybody on the computer:
+
+```sh
+sudo apt install ./omglang_VERSION_amd64.deb        # Debian, Ubuntu
+sudo dnf install ./omglang-VERSION.x86_64.rpm       # Fedora, openSUSE (zypper)
+```
+
+## From the repository
+
+On Linux and Windows (x86-64) nothing has to be there. A native `omg` is checked into
 `bin/` (`bin/omg` and `bin\omg.exe`), and it is the whole toolchain. It
 runs programs, builds them into executables and rebuilds itself, with
 no C compiler, no linker and no other language installed.
@@ -12,7 +47,7 @@ no C compiler, no linker and no other language installed.
 On Windows the commands on this page are `bin\omg.exe ...`.
 [08-windows.md](08-windows.md) has the Windows specifics.
 
-On Linux on 64-bit ARM and on Macs with Apple's processors nothing is needed
+On Linux on 64-bit ARM and on Macs nothing is needed
 either, but their `omg` is not in `bin/`: see [Linux on ARM](#linux-on-arm) and
 [macOS](#macos). On other systems OMG goes through C, so you need a C compiler
 (`cc`): see [Other systems](#other-systems).
@@ -240,7 +275,8 @@ runs on any such Mac. A Mac with an Apple processor also runs what was built
 for Intel's, through Rosetta.
 
 macOS stops a program without a name that a *browser* has downloaded, `omg`
-from a release as well. This tells it that you want this one:
+from a release as well (not what the line at the top of this page installs). This tells it
+that you want this one:
 
 ```sh
 xattr -d com.apple.quarantine bin/omg

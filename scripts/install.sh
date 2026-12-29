@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install omg for the user who runs this, on Linux and macOS:
 #
-#   curl -fsSL https://github.com/sentrychris/omglang/releases/latest/download/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/sentrychris/omglang/main/scripts/install.sh | sh
 #
 # It takes the archive for this computer from the newest release, compares it
 # with the checksum in SHA256SUMS, unpacks it below ~/.omg and puts a link to
@@ -66,7 +66,7 @@ system() {
             else
                 echo macos-x64
             fi ;;
-        MINGW*|MSYS*|CYGWIN*) fail "on Windows it is install.ps1, in PowerShell: irm $WEB/latest/download/install.ps1 | iex" ;;
+        MINGW*|MSYS*|CYGWIN*) fail "on Windows it is install.ps1, in PowerShell: irm https://raw.githubusercontent.com/sentrychris/omglang/main/scripts/install.ps1 | iex" ;;
         *) echo c ;;
     esac
 }
