@@ -133,7 +133,7 @@ that costs nothing.
 
 ## What is not there
 
-- VP9 with 10 bits a sample. AV1 with 10 bits plays, also HDR films, as a usual screen can show them.
+- Films in VP9 with more colour than half as much each way (its profiles 1 and 3).
 - VP8, VP9 and H.265 on more than one processor, and AV1 in 1920x1080 at full speed on fewer than three or
   four: see [how fast they are](../../../docs/10-video.md#how-fast-it-is).
 - DTS, which some films from discs have for sound; the upper half of HE-AAC.
