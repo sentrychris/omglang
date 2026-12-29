@@ -744,16 +744,17 @@ static void omg_emit_traceback(const char *fullmsg) {
 
 /* === Exception handling ===================================================
  * try/except is implemented with setjmp/longjmp. A proc with a `try` calls
- * setjmp once, at its start. Each SETUP_EXCEPT puts an OmgBlock on the block
- * stack, with the number of the `try` in its proc and the current depth of
- * the operand stack; POP_BLOCK takes it away on clean exit. RAISE and runtime
- * panics take the most recent block and longjmp to its proc, where a switch
- * over the number goes on to the handler.
+ * setjmp once, at its start, and then a function with its code. Each
+ * SETUP_EXCEPT puts an OmgBlock on the block stack, with the number of the
+ * `try` in its proc and the current depth of the operand stack; POP_BLOCK
+ * takes it away on clean exit. RAISE and runtime panics take the most recent
+ * block and longjmp to its proc, which calls the function with its code again:
+ * a switch over the number goes on to the handler there.
  *
  * longjmp leaves the C frames in between as they are, and with them what
  * their variables and temporaries own. So in a program with a `try` a proc
- * keeps those not in C variables but in a row of its own (OMG_ROW), and
- * omg_throw gives back what is in the rows of the procs that end.
+ * keeps those in a row of its own as well (OMG_ROW), and omg_throw gives
+ * back what is in the rows of the procs that end.
  */
 
 /* The head of a row. After it come the parameters and variables of the
@@ -1249,7 +1250,14 @@ static void omg_give_back(OmgBlock *b) {
     if (b->row) {
         OmgRow *head = (OmgRow *)b->row - 1;
         Value *row = b->row + head->vars;
-        for (uint64_t i = (uint64_t)b->saved_sp; i < head->held; i++) omg_dec(row[i]);
+        uint64_t i = (uint64_t)b->saved_sp;
+        if (head->temps & OMG_ROW_COUNTS) {
+            for (; i < head->held; i++) omg_dec(row[i]);
+        } else {
+            uint64_t held = head->held >> i << i;
+            head->held ^= held;
+            for (; i < 64 && held >> i; i++) if (held >> i & 1) omg_dec(row[i]);
+        }
     }
 }
 
