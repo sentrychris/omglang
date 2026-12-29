@@ -12,7 +12,7 @@
  * layer" section below and in the handful of builtins that talk to the
  * operating system directly. The behaviour on Windows follows the Rust
  * runtime's Windows backend (rust/src/vm/sys.rs): what cannot exist
- * there (fork, pseudo-terminals) raises a catchable ValueError.
+ * there (fork) raises a catchable ValueError.
  * On Windows the supported C compilers are GCC and Clang (MinGW-w64).
  */
 
@@ -5271,6 +5271,30 @@ static Value omg_builtin_getpid(void) {
 #endif
 }
 
+#if defined(_WIN32)
+/* Where the link at w leads to in the end, into w, which holds 32768 units.
+ * Nothing happens to the path of anything but a link. winget starts a
+ * program through a link in a folder of its own, and what belongs to the
+ * program lies beside the program. */
+static void omg_link_end(wchar_t *w) {
+    static wchar_t far_end[32768];
+    DWORD a = GetFileAttributesW(w);
+    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_REPARSE_POINT)) return;
+    HANDLE h = CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD n = GetFinalPathNameByHandleW(h, far_end, 32768, 0);
+    CloseHandle(h);
+    if (n <= 8 || n >= 32768) return;
+    /* It says \\?\C:\... and \\?\UNC\server\...: people write neither. */
+    wchar_t *from = far_end + 4;
+    if (from[1] != L':') {
+        from = far_end + 6;
+        from[0] = L'\\';
+    }
+    memmove(w, from, (wcslen(from) + 1) * sizeof(wchar_t));
+}
+#endif
+
 /* executable_path(): absolute path of the currently running binary, so
  * the toolchain can locate sibling files (omg_rt.h) regardless of how
  * it was invoked. Returns `false` on platforms where we don't have a
@@ -5286,6 +5310,7 @@ static Value omg_builtin_executable_path(void) {
     wchar_t wbuf[32768];
     DWORD n = GetModuleFileNameW(NULL, wbuf, (DWORD)(sizeof(wbuf) / sizeof(wbuf[0])));
     if (n == 0 || n >= sizeof(wbuf) / sizeof(wbuf[0])) return omg_bool(0);
+    omg_link_end(wbuf);
     char *out = omg_os_utf8(wbuf);
     if (!out) return omg_bool(0);
     return omg_str_take(out, strlen(out));
@@ -5308,10 +5333,18 @@ static Value omg_builtin_executable_path(void) {
 #endif
 }
 
+#ifdef _WIN32
+static int omg_con_typed(void);
+static int omg_con_line_byte(void);
+#endif
+
 /* The next byte of stdin, or EOF. On macOS a program that was stopped while
  * it waited for the terminal finds its read broken off when it goes on:
  * that is no end of the input. */
 static int omg_stdin_byte(void) {
+#ifdef _WIN32
+    if (omg_con_typed()) return omg_con_line_byte();
+#endif
     for (;;) {
         errno = 0;
         int c = fgetc(stdin);
@@ -5903,6 +5936,36 @@ static const char *omg_con_vk_to_vt(WORD vk) {
     }
 }
 
+/* Is stdin a console? */
+static int omg_con_typed(void) {
+    DWORD mode;
+    return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) != 0;
+}
+
+/* The next byte of what is typed at the console, or EOF at its end. The C
+ * library would give it in the code page that the console has for what is
+ * typed, an old one with few letters. So this asks for UTF-16. Ctrl-Z at the
+ * start of a line is the end, and lines end as in a text file. */
+static int omg_con_line_byte(void) {
+    static int at_start = 1;
+    while (omg_con.len == 0) {
+        WCHAR units[256];       /* as UTF-8 never more than OMG_CON_QUEUE */
+        DWORD got = 0;
+        SetLastError(0);
+        BOOL ok = ReadConsoleW(GetStdHandle(STD_INPUT_HANDLE), units, 256, &got, NULL);
+        /* Ctrl-C ends the call and not what is typed. If the program does not
+         * count it, it is about to be ended. */
+        if (ok && got == 0 && GetLastError() == ERROR_OPERATION_ABORTED) continue;
+        if (!ok || got == 0) return EOF;
+        if (at_start && units[0] == 26 && !omg_con.have_saved) return EOF;
+        for (DWORD i = 0; i < got; i++) {
+            if (units[i] != L'\r' || i + 1 >= got || units[i + 1] != L'\n') omg_con_push_utf16(units[i]);
+        }
+        at_start = units[got - 1] == L'\n';
+    }
+    return omg_con_pop();
+}
+
 /* Put the console back the way it was. Registered with atexit() the
  * first time raw mode is switched on, so a program that exits (or dies
  * with an uncaught error) in raw mode does not leave the shell broken. */
@@ -5969,8 +6032,12 @@ static int omg_con_read_byte(void) {
         INPUT_RECORD rec;
         if (!GetNumberOfConsoleInputEvents(h, &count) || count == 0) return -1;
         if (!ReadConsoleInputW(h, &rec, 1, &got) || got == 0) return -1;
-        if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) continue;
+        if (rec.EventType != KEY_EVENT) continue;
         WCHAR unit = rec.Event.KeyEvent.uChar.UnicodeChar;
+        /* A letter that the keyboard does not have, from the clipboard or
+         * typed as a number, comes when the Alt key goes up. */
+        if (!rec.Event.KeyEvent.bKeyDown && !(rec.Event.KeyEvent.wVirtualKeyCode == VK_MENU && unit)) continue;
+        if (unit == L'\r') unit = L'\n';      /* Enter, as the terminals of Unix have it */
         int repeat = rec.Event.KeyEvent.wRepeatCount > 0 ? rec.Event.KeyEvent.wRepeatCount : 1;
         if (unit != 0) {
             for (int i = 0; i < repeat; i++) omg_con_push_utf16(unit);
@@ -6339,7 +6406,12 @@ static Value omg_builtin_signal_action2(Value name, Value how) {
  * last call, each of them once, however often it came. */
 static Value omg_builtin_signals_seen(void) {
     Value out = omg_list_new();
-#ifndef _WIN32
+#ifdef _WIN32
+    static LONG told = 0;               /* Ctrl-C is the only one that is counted */
+    LONG count = omg_interrupt_count;
+    if (count != told) omg_list_push(out.v.l, omg_str("INT"));
+    told = count;
+#else
     omg_sig_collect();
     for (int sig = 1; sig < OMG_SIGNALS; sig++) {
         if (!omg_sig_came[sig]) continue;
@@ -8386,9 +8458,70 @@ static Value omg_builtin_tcp_connect(Value host, Value port) {
 #endif
 
 #ifdef _WIN32
+/* === Terminals of our own on Windows ===
+ *
+ * What Windows calls a pseudo console, since version 1809 of Windows 10: a
+ * console without a window. What programs show in it comes out of a pipe as
+ * text with escape sequences, and what is written to another pipe is typed.
+ *
+ * The descriptor of a terminal is our end of the first pipe, so everything
+ * that waits for pipes and reads them knows it. The rest is in this table. */
+typedef struct {
+    HANDLE out;         /* the descriptor, NULL when the entry is free */
+    HANDLE in;          /* our end of the pipe for what is typed */
+    void *console;      /* the pseudo console, NULL once it is being closed */
+    HANDLE process;     /* the program in it, or NULL */
+    int rows, cols;
+} OmgPty;
+
+#define OMG_PTYS 64
+static OmgPty omg_ptys[OMG_PTYS];
+
+static OmgPty *omg_pty_find(omg_sock_t fd) {
+    if ((HANDLE)fd == NULL) return NULL;
+    for (int i = 0; i < OMG_PTYS; i++) {
+        if (omg_ptys[i].out == (HANDLE)fd) return &omg_ptys[i];
+    }
+    return NULL;
+}
+
+/* A function that older versions of Windows do not have, or NULL. */
+static FARPROC omg_kernel(const char *name) {
+    return GetProcAddress(GetModuleHandleW(L"kernel32.dll"), name);
+}
+
+/* Close the console of an entry. Until Windows 11 24H2 that waits until all
+ * that it still shows has been read, and we are the ones to read it. So a
+ * thread does it: one whose only function is that one itself. */
+static void omg_pty_hang_up(OmgPty *e) {
+    void *console = e->console;
+    if (!console) return;
+    e->console = NULL;
+    HANDLE t = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)omg_kernel("ClosePseudoConsole"), console, 0, NULL);
+    if (t) CloseHandle(t);
+}
+
+/* Windows keeps a console open when the program in it has ended. Elsewhere
+ * the terminal has come to its end then, once all is read. */
+static void omg_pty_look(omg_sock_t fd) {
+    OmgPty *e = omg_pty_find(fd);
+    if (e && e->console && e->process && WaitForSingleObject(e->process, 0) == WAIT_OBJECT_0) omg_pty_hang_up(e);
+}
+
+/* The programs in it are told that their console closes, which ends them. */
+static void omg_pty_drop(OmgPty *e) {
+    /* Nobody reads what it still shows: without this end it does not wait. */
+    if (e->in) CloseHandle(e->in);
+    CloseHandle(e->out);
+    omg_pty_hang_up(e);
+    if (e->process) CloseHandle(e->process);
+    memset(e, 0, sizeof(*e));
+}
+
 /* How many bytes wait in a pipe that we read: -1 when the other end has
  * closed and all is read. */
 static int64_t omg_pipe_waiting(omg_sock_t fd) {
+    omg_pty_look(fd);
     DWORD n = 0;
     if (!PeekNamedPipe((HANDLE)fd, NULL, 0, NULL, &n, NULL)) return -1;
     return (int64_t)n;
@@ -8400,6 +8533,8 @@ static int64_t omg_pipe_waiting(omg_sock_t fd) {
 static int64_t omg_pipe_read(const OmgTcpEntry *e, void *buf, size_t n) {
 #ifdef _WIN32
     if (e->nowait && omg_pipe_waiting(e->fd) == 0) return -2;
+    /* In short steps: nothing but a look tells that the program has ended. */
+    while (e->kind == OMG_H_PTY && omg_pipe_waiting(e->fd) == 0) Sleep(5);
     DWORD got = 0;
     if (!ReadFile((HANDLE)e->fd, buf, (DWORD)(n > 0x40000000 ? 0x40000000 : n), &got, NULL)) {
         return GetLastError() == ERROR_BROKEN_PIPE ? 0 : -1;
@@ -8423,10 +8558,12 @@ static int64_t omg_pipe_read(const OmgTcpEntry *e, void *buf, size_t n) {
 static int64_t omg_pipe_write(const OmgTcpEntry *e, const unsigned char *buf, size_t n) {
     size_t sent = 0;
 #ifdef _WIN32
+    OmgPty *own = omg_pty_find(e->fd);
+    HANDLE to = own ? own->in : (HANDLE)e->fd;
     while (sent < n) {
         size_t step = n - sent > 0x40000000 ? 0x40000000 : n - sent;
         DWORD wrote = 0;
-        if (!WriteFile((HANDLE)e->fd, buf + sent, (DWORD)step, &wrote, NULL)) return -1;
+        if (!WriteFile(to, buf + sent, (DWORD)step, &wrote, NULL)) return -1;
         sent += wrote;
         if (e->nowait && wrote < step) break;
     }
@@ -8456,7 +8593,9 @@ static int64_t omg_pipe_write(const OmgTcpEntry *e, const unsigned char *buf, si
 
 static void omg_pipe_close(omg_sock_t fd) {
 #ifdef _WIN32
-    CloseHandle((HANDLE)fd);
+    OmgPty *own = omg_pty_find(fd);
+    if (own) omg_pty_drop(own);
+    else CloseHandle((HANDLE)fd);
 #else
     close(fd);
 #endif
@@ -8475,29 +8614,160 @@ static void omg_pipe_close(omg_sock_t fd) {
  */
 
 #ifdef _WIN32
-/* Windows has no forkpty. Same answers as the Rust runtime gives there:
- * spawn and write raise, read reports end-of-file, close and resize do
- * nothing. A program can probe with try / except. */
+/* A new terminal, 24 lines of 80 letters, or NULL; then the error is
+ * Windows's last one. */
+static OmgPty *omg_pty_make(void) {
+    typedef HRESULT (WINAPI *Create)(COORD, HANDLE, HANDLE, DWORD, void **);
+    Create create = (Create)(void *)omg_kernel("CreatePseudoConsole");
+    if (!create) { SetLastError(ERROR_NOT_SUPPORTED); return NULL; }
+    OmgPty *e = omg_ptys;
+    while (e < omg_ptys + OMG_PTYS && e->out) e++;
+    if (e == omg_ptys + OMG_PTYS) { SetLastError(ERROR_TOO_MANY_OPEN_FILES); return NULL; }
+    HANDLE typed = NULL, in = NULL, out = NULL, shown = NULL;
+    void *console = NULL;
+    COORD size = { 80, 24 };
+    DWORD why = 0, mode = PIPE_NOWAIT;
+    if (!CreatePipe(&typed, &in, NULL, 65536) || !CreatePipe(&out, &shown, NULL, 65536)) {
+        why = GetLastError();
+    } else {
+        HRESULT r = create(size, typed, shown, 0, &console);
+        if (FAILED(r)) why = (DWORD)r & 0xFFFF;     /* the error is its lower half */
+    }
+    /* The console has its own handles for its ends. */
+    if (typed) CloseHandle(typed);
+    if (shown) CloseHandle(shown);
+    if (why) {
+        if (in) CloseHandle(in);
+        if (out) CloseHandle(out);
+        SetLastError(why);
+        return NULL;
+    }
+    SetNamedPipeHandleState(in, &mode, NULL, NULL);
+    memset(e, 0, sizeof(*e));
+    e->out = out;
+    e->in = in;
+    e->console = console;
+    e->rows = 24;
+    e->cols = 80;
+    return e;
+}
+
+/* Start a program in it, as CreateProcess does. It gets no streams from us:
+ * then it takes those of its console. Without STARTF_USESTDHANDLES it would
+ * get ours if those are files or pipes. */
+static int omg_pty_start(OmgPty *e, wchar_t *cmd, const wchar_t *dir, PROCESS_INFORMATION *pi) {
+    /* That we do not hear Ctrl-C, because whoever started us said so, would go
+     * on to the program. In a terminal of its own it is to hear it. Windows keeps
+     * this in the parameters of a process: PEB.ProcessParameters->ConsoleFlags. */
+    typedef char *(NTAPI *Peb)(void);
+    Peb peb = (Peb)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetCurrentPeb");
+    int deaf = peb && (*(DWORD *)(*(char **)(peb() + 32) + 24) & 1);
+    STARTUPINFOEXW si;
+    SIZE_T size = 0;
+    memset(&si, 0, sizeof(si));
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(size + 16);
+    if (!si.lpAttributeList) { fprintf(stderr, "out of memory\n"); exit(1); }
+    int ok = 0;
+    DWORD why = 0;
+    if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size)) {
+        why = GetLastError();
+    } else {
+        /* 0x20016 is PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE. */
+        if (deaf) SetConsoleCtrlHandler(NULL, FALSE);
+        ok = UpdateProcThreadAttribute(si.lpAttributeList, 0, 0x20016, e->console, sizeof(void *), NULL, NULL) &&
+             CreateProcessW(NULL, cmd, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT, NULL, dir, &si.StartupInfo, pi);
+        if (!ok) why = GetLastError();
+        if (deaf) SetConsoleCtrlHandler(NULL, TRUE);
+        DeleteProcThreadAttributeList(si.lpAttributeList);
+    }
+    free(si.lpAttributeList);
+    if (ok) {
+        HANDLE us = GetCurrentProcess();
+        if (!DuplicateHandle(us, pi->hProcess, us, &e->process, 0, FALSE, DUPLICATE_SAME_ACCESS)) e->process = NULL;
+    }
+    SetLastError(why);
+    return ok;
+}
+
+static Value omg_pty_handle(OmgPty *e) {
+    int h = omg_tcp_alloc((omg_sock_t)e->out, OMG_H_PTY);
+    omg_tcp_get(h)->nowait = 1;
+    return omg_int((int64_t)h);
+}
+
+/* Another size: 0, or the error. */
+static DWORD omg_pty_size(OmgPty *e, int64_t rows, int64_t cols) {
+    typedef HRESULT (WINAPI *Resize)(void *, COORD);
+    if (rows < 1 || rows > 32767 || cols < 1 || cols > 32767) return ERROR_INVALID_PARAMETER;
+    if (e->console) {
+        COORD size = { (SHORT)cols, (SHORT)rows };
+        HRESULT r = ((Resize)(void *)omg_kernel("ResizePseudoConsole"))(e->console, size);
+        if (FAILED(r)) return (DWORD)r & 0xFFFF;
+    }
+    e->rows = (int)rows;
+    e->cols = (int)cols;
+    return 0;
+}
+
 static Value omg_builtin_pty_spawn(Value v) {
-    if (v.tag != OMG_LIST) omg_panic("TypeError", "pty_spawn() expects a list");
-    omg_panic("ProcessError.Unsupported", "pty_spawn(): pseudo-terminals are not supported on Windows");
-    return omg_none();
+    free(omg_argv_of(v, "pty_spawn"));
+    fflush(stdout);
+    fflush(stderr);
+    OmgPty *e = omg_pty_make();
+    if (!e) omg_fail_win("ProcessError", GetLastError(), "pty_spawn()");
+    OmgCmdBuf cmd = {NULL, 0, 0};
+    for (int i = 0; i < v.v.l->len; i++) omg_cmd_arg(&cmd, v.v.l->items[i].v.s->data);
+    wchar_t *wcmd = omg_os_wide(cmd.p);
+    free(cmd.p);
+    PROCESS_INFORMATION pi;
+    int ok = wcmd && omg_pty_start(e, wcmd, NULL, &pi);
+    DWORD why = GetLastError();
+    free(wcmd);
+    if (!ok) {
+        omg_pty_drop(e);
+        omg_fail_win("ProcessError", why, "pty_spawn()");
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return omg_pty_handle(e);
+}
+
+/* The entry of a terminal that this program made, or NULL. */
+static OmgTcpEntry *omg_pty_entry(Value h) {
+    OmgTcpEntry *e = omg_tcp_get(h.v.i);
+    return e && e->kind == OMG_H_PTY ? e : NULL;
 }
 
 static Value omg_builtin_pty_read(Value fd_v) {
     if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_read() expects the handle of a terminal");
-    return omg_bool(0);
+    OmgTcpEntry *e = omg_pty_entry(fd_v);
+    char buf[4096];
+    int64_t n = e ? omg_pipe_read(e, buf, sizeof(buf)) : -1;
+    if (n == -2) return omg_str_n("", 0);
+    if (n <= 0) return omg_bool(0);
+    return omg_str_n(buf, (size_t)n);
 }
 
 static Value omg_builtin_pty_write(Value fd_v, Value s_v) {
     if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_write() terminal must be int");
     if (s_v.tag != OMG_STR)  omg_panic("TypeError", "pty_write() data must be string");
-    omg_panic("ValueError", "pty_write(): no such terminal");
-    return omg_none();
+    OmgTcpEntry *e = omg_pty_entry(fd_v);
+    SetLastError(ERROR_INVALID_HANDLE);
+    int64_t n = e ? omg_pipe_write(e, (const unsigned char *)s_v.v.s->data, (size_t)s_v.v.s->len) : -1;
+    if (n < 0) omg_fail_win("SystemError", GetLastError(), "pty_write");
+    return omg_int(n);
 }
 
 static Value omg_builtin_pty_close(Value fd_v) {
     if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_close() expects the handle of a terminal");
+    OmgTcpEntry *e = omg_pty_entry(fd_v);
+    if (e) {
+        omg_pipe_close(e->fd);
+        e->used = 0;
+    }
     return omg_none();
 }
 #else
@@ -8766,7 +9036,12 @@ static Value omg_builtin_pty_resize(Value which, Value rows, Value cols) {
         return omg_none();
     }
 #else
-    if (which.tag == OMG_INT && (which.v.i < 0 || which.v.i > 2)) return omg_none();
+    if (which.tag == OMG_INT && (which.v.i < 0 || which.v.i > 2)) {
+        OmgTcpEntry *e = omg_pty_entry(which);
+        OmgPty *own = e ? omg_pty_find(e->fd) : NULL;
+        if (own) omg_pty_size(own, rows.v.i, cols.v.i);
+        return omg_none();
+    }
 #endif
     int opened, fd = omg_terminal_of(which, &opened, "pty_resize() expects 0, 1, 2, a terminal or the path of one");
 #ifdef _WIN32
@@ -8787,7 +9062,13 @@ static Value omg_builtin_terminal_size(Value which) {
     int opened, fd = omg_terminal_of(which, &opened, "terminal_size() expects 0, 1, 2, a terminal or the path of one");
     int64_t rows, cols;
 #ifdef _WIN32
-    if (fd > 2) return omg_none();
+    if (fd > 2) {
+        OmgTcpEntry *e = which.tag == OMG_INT ? omg_pty_entry(which) : NULL;
+        OmgPty *own = e ? omg_pty_find(e->fd) : NULL;
+        if (!own) return omg_none();
+        Value shape[2] = { omg_int(own->rows), omg_int(own->cols) };
+        return omg_list_build(shape, 2);
+    }
     HANDLE h = GetStdHandle(fd == 0 ? STD_INPUT_HANDLE : fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
     if (fd == 0) {
         /* The one for input does not know: the one on the screen is asked. */
@@ -8960,7 +9241,8 @@ static Value omg_builtin_tcp_nonblocking(Value h, Value on) {
         /* For the end we read, omg_pipe_read looks first; the other end
          * has a mode for it. */
         DWORD mode = omg_truthy(on) ? PIPE_NOWAIT : PIPE_WAIT;
-        if (e->kind == OMG_H_WRITE && !SetNamedPipeHandleState((HANDLE)e->fd, &mode, NULL, NULL)) {
+        OmgPty *own = omg_pty_find(e->fd);
+        if ((own || e->kind == OMG_H_WRITE) && !SetNamedPipeHandleState(own ? own->in : (HANDLE)e->fd, &mode, NULL, NULL)) {
             omg_fail_os("NetError", OMG_OS_ERROR(), "tcp_nonblocking");
         }
         e->nowait = omg_truthy(on);
@@ -10085,7 +10367,8 @@ static void omg_user_option(OmgUser *u, OmgDict *d) {
  * with the terminal that its streams are, 3 for one without a terminal. */
 typedef struct { const char *dir; OmgDict *env; int group; OmgGiven *fds; int nfds; OmgUser user;
                  int64_t join; int front; uint64_t ignore;
-                 int here;      /* this process becomes the program */ } OmgStartOptions;
+                 int here;      /* this process becomes the program */
+                 void *pty;     /* Windows: the OmgPty it starts in, or NULL */ } OmgStartOptions;
 #ifdef _WIN32
 static HANDLE omg_dup_for_child(HANDLE h) {
     HANDLE out = NULL;
@@ -10156,7 +10439,7 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     int ok = 1;
-    for (int i = 0; i < 3 && ok; i++) {
+    for (int i = 0; i < 3 && ok && !opt->pty; i++) {
         static const DWORD std[3] = { STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE };
         HANDLE h = NULL, rd, wr;
         switch (io[i].kind) {
@@ -10196,8 +10479,11 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
         free(cmd.p);
         wchar_t **old = env ? (wchar_t **)calloc((size_t)env->used + 1, sizeof(wchar_t *)) : NULL;
         if (env) omg_env_swap(env, old, 0);
-        if (!wcmd || !CreateProcessW(NULL, wcmd, NULL, NULL, TRUE,
-                                       opt->group ? CREATE_NEW_PROCESS_GROUP : 0, NULL, wdir, &si, &pi)) {
+        int started = 0;
+        if (wcmd && opt->pty) started = omg_pty_start((OmgPty *)opt->pty, wcmd, wdir, &pi);
+        else if (wcmd) started = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE,
+                                                opt->group ? CREATE_NEW_PROCESS_GROUP : 0, NULL, wdir, &si, &pi);
+        if (!started) {
             err->code = (long)GetLastError();
             err->what = err->code == ERROR_DIRECTORY ? "cannot enter" : "cannot start";
             err->name = err->code == ERROR_DIRECTORY ? dir : l->items[0].v.s->data;
@@ -10516,14 +10802,10 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
 }
 #endif
 
+#ifndef _WIN32
 /* A new terminal: our end of it, which does not make us wait, and the
  * program's. Returns whether there is one; otherwise errno says why. */
 static int omg_pty_open(int *master, int *slave) {
-#ifdef _WIN32
-    (void)master; (void)slave;
-    SetLastError(ERROR_NOT_SUPPORTED);
-    return 0;
-#else
     int m, s;
     if (openpty(&m, &s, NULL, NULL, NULL) != 0) return 0;
     fcntl(m, F_SETFL, fcntl(m, F_GETFL, 0) | O_NONBLOCK);
@@ -10532,8 +10814,8 @@ static int omg_pty_open(int *master, int *slave) {
     *master = m;
     *slave = s;
     return 1;
-#endif
 }
+#endif
 
 /* The signals in a list of names: bit n - 1 for signal n. */
 static uint64_t omg_signal_set(const OmgList *l) {
@@ -10565,8 +10847,11 @@ static Value omg_process_begin(Value v, Value options, int here) {
     OmgIo io[3];
     memset(io, 0, sizeof(io));
     for (int i = 0; i < 3; i++) io[i].child = io[i].ours = OMG_NO_FD;
-    OmgStartOptions opt = { NULL, NULL, 0, NULL, 0, { 0, 0, 0, 0, NULL }, 0, 0, 0, 0 };
-    int pty = 0, session = 0, master = -1, slave = -1;
+    OmgStartOptions opt = { NULL, NULL, 0, NULL, 0, { 0, 0, 0, 0, NULL }, 0, 0, 0, 0, NULL };
+    int pty = 0, session = 0;
+#ifndef _WIN32
+    int master = -1, slave = -1;
+#endif
     Value rows = omg_int(0), cols = omg_int(0), own_env = omg_none();
     OmgDict *o = options.v.d;
     for (int k = 0; k < o->used; k++) {
@@ -10638,7 +10923,11 @@ static Value omg_process_begin(Value v, Value options, int here) {
             omg_panicf("ValueError", "%s: with pty all three streams are the terminal", omg_start_name);
         }
 #ifdef _WIN32
-        if (!omg_pty_open(&master, &slave)) omg_panicf("ProcessError.Unsupported", "%s: cannot make a terminal on Windows", omg_start_name);
+        opt.pty = omg_pty_make();
+        if (!opt.pty) {
+            omg_fail_win("ProcessError", GetLastError(), "%s: cannot make a terminal", omg_start_name);
+        }
+        if (rows.v.i > 0 || cols.v.i > 0) omg_pty_size((OmgPty *)opt.pty, rows.v.i, cols.v.i);
 #else
         if (!omg_pty_open(&master, &slave)) {
             omg_fail("ProcessError", errno, "%s: cannot make a terminal", omg_start_name);
@@ -10671,7 +10960,9 @@ static Value omg_process_begin(Value v, Value options, int here) {
     OmgStartError err = { "", "", 0 };
     int ok = omg_process_launch(l, io, &opt, &p, &pid, &err);
     omg_free_options();
-#ifndef _WIN32
+#ifdef _WIN32
+    if (pty && !ok) omg_pty_drop((OmgPty *)opt.pty);
+#else
     if (pty) {
         close(slave);
         if (!ok) close(master);
@@ -10703,7 +10994,11 @@ static Value omg_process_begin(Value v, Value options, int here) {
     out.v.d = omg_dict_alloc();
     omg_dict_set(out.v.d, "process", omg_int(OMG_PROC_BASE + h + 1));
     omg_dict_set(out.v.d, "pid", omg_int(pid));
+#ifdef _WIN32
+    if (pty) omg_dict_set(out.v.d, "pty", omg_pty_handle((OmgPty *)opt.pty));
+#else
     if (pty) omg_dict_set(out.v.d, "pty", omg_int((int64_t)omg_tcp_alloc(master, OMG_H_PTY)));
+#endif
     for (int i = 0; i < 3; i++) {
         omg_dict_set(out.v.d, names[i], io[i].ours == OMG_NO_FD ? omg_none()
                      : omg_int((int64_t)omg_tcp_alloc(io[i].ours, i == 0 ? OMG_H_WRITE : OMG_H_READ)));

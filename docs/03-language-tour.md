@@ -896,7 +896,7 @@ The options of `process_start`, all of them optional:
 | `foreground` | `true` puts it in a group of its own and gives that the terminal: Ctrl-C and Ctrl-Z reach this program and not yours; see [Signals and job control](#signals-and-job-control) |
 | `session` | `true` puts it in a session of its own without a terminal, as a service: Ctrl-C does not reach it, and it cannot open `/dev/tty`. Not on Windows |
 | `ignore` | a list of signals that it does not hear, such as `["HUP"]`. Not on Windows |
-| `pty` | `true` or `[rows, columns]` gives it a terminal of its own instead of streams; see below. Not on Windows |
+| `pty` | `true` or `[rows, columns]` gives it a terminal of its own instead of streams; see below |
 | `user` | `{uid: 1000, gid: 1000, groups: [29, 44]}`: who it runs as. Only root may; see below. Not on Windows |
 | `fds` | a dict of more descriptors for it: numbers from 3 on, written as strings, and the handles it gets under them; `none` closes one that it would inherit. Not on Windows |
 
@@ -936,6 +936,9 @@ is `xterm-256color` unless `env` says otherwise. `pty_spawn(argv)` is the
 short form, and gives only that end. `tcp_poll` waits for it together with
 connections and pipes, and `tcp_read` (an empty list once it is over),
 `tcp_write` and `tcp_close` take it too.
+
+On Windows it needs Windows 10 1809 or later, and what you read is what Windows makes of
+the program's output: the same screen, not always the same bytes.
 
 Two things are different on macOS. A program does not end while something
 it wrote to its terminal is still unread, so read until `false` before
