@@ -833,7 +833,7 @@ comes out a little different from other browsers.
 | | |
 | - | - |
 | Boxes | `display` (block, inline, inline-block, list-item, none, flex, inline-flex, grid, the table values, contents), `position` (static, relative, absolute, fixed, sticky), `float`, `clear`, `width`, `height`, their `min-` and `max-`, `box-sizing`, `margin`, `padding`, `border` and its parts, `inset` and `top` to `left`, `z-index`, `overflow`, `overscroll-behavior`, `scrollbar-width`, `visibility`, `aspect-ratio`, `clip-path` (`inset()`, `circle()`, `ellipse()`, `polygon()`, `rect()`, `xywh()`), `clip`, `pointer-events` |
-| Text | `font` and its parts (`font-variant` changes nothing), `font-stretch`, `font-synthesis`, `font-optical-sizing`, `font-variation-settings`, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration` with its style, colour and thickness, `text-underline-offset`, `text-underline-position`, `text-decoration-skip-ink`, `text-transform`, `letter-spacing`, `direction`, `unicode-bidi`, `white-space`, `text-wrap`, `word-break`, `line-break`, `overflow-wrap`, `hyphens` (`auto` is as `manual`), `text-overflow`, `-webkit-line-clamp`, `vertical-align` |
+| Text | `font` and its parts (`font-variant` changes nothing), `font-stretch`, `font-synthesis`, `font-optical-sizing`, `font-variation-settings`, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration` with its style, colour and thickness, `text-underline-offset`, `text-underline-position`, `text-decoration-skip-ink`, `text-transform`, `letter-spacing`, `word-spacing`, `direction`, `unicode-bidi`, `white-space`, `text-wrap`, `word-break`, `line-break`, `overflow-wrap`, `hyphens` (`auto` is as `manual`), `text-overflow`, `-webkit-line-clamp`, `vertical-align` |
 | Paint | `background` and `mask` with any number of layers and all their parts (pictures; `linear-`, `radial-` and `conic-gradient()`, repeating ones too, mixed `in` any space; `background-clip: text`; `mask-composite`), `border-radius` (each corner, also as an ellipse), `outline`, `box-shadow`, `text-shadow`, `filter` and `backdrop-filter` (every function but `url()`), `opacity`, `object-fit`, `object-position`, `image-rendering` |
 | Moves | `transform` (every function; what turns a box out of the page is seen from straight ahead, without perspective), `translate`, `rotate`, `scale`, `transform-origin`, `backface-visibility` |
 | Drawings | what SVG adds: `fill`, `stroke` and its parts, `clip-path: url()`, `mask`, `filter: url()`, `marker` and the others, from attributes and from style sheets |
@@ -951,8 +951,8 @@ of a hundred. What is known to differ:
 - a percentage of a height that itself depends on what is inside of it,
   in some flex boxes and grids of a fixed shape;
 - `repeat(auto-fill)` with percentages, in a grid as wide as its content;
-- letters are whole pixels wide here, so a line of text is up to a few
-  pixels longer or shorter;
+- `fi` and the like are two letters here where a font has one sign for them,
+  which can make a line a part of a pixel longer or shorter;
 - tables with an `aspect-ratio`, and rows without a cell in a table that
   has a height;
 - a break beside spaces that are kept (`pre-wrap`) in an element with
@@ -1082,9 +1082,10 @@ is obeyed. A page is loaded, for its scripts, when its fonts are there.
 Different from Chromium: a font that stands in the page itself (`data:`) or is known
 from before is there at once, not a moment later; a face keeps its
 `FontFace` when some other rule of its sheet changes; what a script changes
-of a face in use can be seen at once. There are no ligatures of Latin letters, so fonts that write
-a picture for a word (such as Material Icons) show the word; no colours in fonts;
-no `font-size-adjust`, `font-feature-settings` and `font-palette`.
+of a face in use can be seen at once. Of the ligatures of Latin letters only those of fonts that
+write a picture for a word are there (such as Material Icons, whose `arrow_back` is one); no
+colours in fonts of the page; no `font-size-adjust`, `font-kerning`, `font-feature-settings` and
+`font-palette`.
 
 ## Pictures
 
@@ -1978,7 +1979,7 @@ Chromium's answer beside them.
   `view()`, `animation-range`); a transition to or from `auto`
   (`interpolate-size`) and `overlay` are not there; two pictures as backgrounds change in the middle and do not fade into one another.
   `offset-path` moves nothing.
-- **In CSS**: no `@scope`; no `word-spacing`, `tab-size`, `caret-color`, `zoom`;
+- **In CSS**: no `@scope`; no `tab-size`, `caret-color`, `zoom`;
   in `@container` no `scroll-state()`; no perspective; what is scaled up is enlarged as a
   picture, letters too; no `border-image`; a background with `fixed` moves with its box; no
   `subgrid`, no text in columns (`column-count`), no vertical writing;

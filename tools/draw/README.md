@@ -78,8 +78,9 @@ A text is a list of Unicode numbers; `utf8.cps("...")` in
   pixels and may be fractions. Letters stand to a quarter of a pixel
   and pairs like "AV" move together, so widths are Floats.
 - `font.pick(names, size, bold, italic)` finds a font of the system by
-  the names that style sheets use, with letters a whole number of pixels
-  wide and no kerning. The browser's layout is made for that.
+  the names that style sheets use. What it lacks comes from other fonts of
+  the system first, and `f.line` is as high as other browsers have it: it is
+  for web pages.
 - `woff.face(bytes)` makes a font of the bytes of a `.woff2`, `.woff` or
   `.ttf` file, or `false`, and `font.sized(face, size, bold, italic)`
   gives it a size. Such files may come from strangers: a damaged one, or

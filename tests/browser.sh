@@ -366,7 +366,7 @@ if [ "$(br fonts)" = "found" ]; then
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/text.html --page-only --size 330x300 \
         --screenshot "$BR_W/text.png" >/dev/null 2>&1
     assert_eq "... and so is one with text, in our own fonts" \
-        "560966176ef8372b641003399c984e8b7d98cf42e7e4e6b24fc01033fc2dd43f" "$(br sum "$BR_W/text.png")"
+        "4737424f82b5c4679347424fe91151fc4a54d5aa589820d54af6339b07634afb" "$(br sum "$BR_W/text.png")"
 
     assert_eq "selected text stays where it is, in colours of high contrast" \
         "letters, 0 points of them gone, 0 where there were none" "$(OMG_FONTS=tools/draw/fonts br marked tests/browser/pages/marked.html 500)"
@@ -379,11 +379,11 @@ if [ "$(br fonts)" = "found" ]; then
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/ways.html --page-only --size 420x700 \
         --screenshot "$BR_W/ways.png" >/dev/null 2>&1
     assert_eq "Hebrew, Arabic and Thai are painted to the same pixels everywhere" \
-        "3974797850beabd542f86f78d301857cc657bf32068819d6aff3bba3475ae729" "$(br sum "$BR_W/ways.png")"
+        "875e6face8d438e2e36e9dd35e6d02ff70d7cd98ae10a306d6e0c1a088c853f9" "$(br sum "$BR_W/ways.png")"
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/scripts.html --page-only --size 480x640 \
         --screenshot "$BR_W/scripts.png" >/dev/null 2>&1
     assert_eq "... and so are Hindi, Khmer, Burmese and others" \
-        "58426f0ae377cdfcfaa3f74e42384cc416a618d42c3f01baf72109960acfa89a" "$(br sum "$BR_W/scripts.png")"
+        "eab48fd15f9dded35454ef532ca6c5730ff65b4e1b2c9eee4da64a7c91ea8193" "$(br sum "$BR_W/scripts.png")"
 
     "$BR_W/browser" tests/browser/pages/dom.html --screenshot "$BR_W/dom.png" >/dev/null 2>&1
     assert_eq "a page with text is drawn (the window as a PNG file)" "89504e47" \
@@ -565,6 +565,10 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-late-heights.txt)" "$(br_page tests/browser/pages/js/late-heights.html)"
     assert_eq "flex boxes in flex boxes that are higher than what is in them, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-flex-nested.txt)" "$(br_page tests/browser/pages/js/flex-nested.html)"
+    assert_eq "text is as wide as its font has it, with pairs moved together: lines end where they do in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-widths.txt)" "$(br_page tests/browser/pages/js/widths.html)"
+    assert_eq "word-spacing: how wide texts are, and where lines end" \
+        "$(tr -d '\r' < tests/browser/want/js-word-gaps.txt)" "$(br_page tests/browser/pages/js/word-gaps.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \
