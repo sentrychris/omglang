@@ -115,9 +115,15 @@ After a change, from the root of the repository:
 ```sh
 omg tools/lang/collect.omg            # writes new texts into all .po files
 omg tools/lang/collect.omg --check    # what is missing or wrong; the suite `lang` does the same
-omg tools/lang/collect.omg --loose    # texts put together, which nobody can translate
+omg tools/lang/collect.omg --loose    # texts that people see and nobody can translate; the suite `lang` fails if there is one
 omg tools/lang/collect.omg --rest     # others that look like texts for people
 ```
+
+`--loose` finds f-strings that are given to the toolkit, texts that are given to a proc
+such as `say`, `tell` or `ask` in a program with a window and that nobody looks up, and
+windows without `say.omg` anywhere beside them. It does not find a text that goes another
+way, such as through a variable: for those there is `--rest`, which also lists thousands that
+are not for people.
 
 The suite fails until a new text is there in every language. A
 translation that was not checked by somebody who speaks the language is
