@@ -5,7 +5,7 @@ Prints files, or what comes from other programs.
     lp [OPTIONS] [FILE]...
 
 Without a file it prints what it reads: `ls -l | lp`. It takes texts, pictures (PNG,
-JPEG, GIF) and PDF files. It says a number for the print job and does not wait until
+JPEG, GIF, WebP) and PDF files. It says a number for the print job and does not wait until
 the paper is out.
 
 - `-d PRINTER`: on this printer, by its name or its address
