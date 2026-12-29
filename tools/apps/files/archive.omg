@@ -11,7 +11,8 @@
 # The work is done by the same program, started once more ("--unpack" and
 # "--pack", which serve() answers): the window goes on meanwhile, and an
 # archive that was made to do harm meets a program that does nothing else.
-# `helper` is what own.again() gives.
+# `helper` is what own.again() gives. The window itself touches no file: a
+# disk that does not answer would stop it.
 #
 # What comes out has its name only when all of it is there. Until then it
 # is in a folder ".omg-part-..." that nobody else can look into. Nothing
@@ -61,7 +62,7 @@ proc _say(word, list) {
 # Do what the arguments of the program ask for. False when it was not
 # started for this.
 proc serve(args) {
-    if length(args) != 4 or args[1] != "--unpack" and args[1] != "--pack" { return false }
+    if not (length(args) == 4 and args[1] == "--unpack" or length(args) == 5 and args[1] == "--pack") { return false }
     alloc st := {told: 0, errors: 0}
     alloc tell := proc(done, all) {
         alloc now := clock_ms()
@@ -80,6 +81,7 @@ proc serve(args) {
             try { make_dir(args[3]) } finally { umask(mask) }
             make_dir(sys.join(args[3], "all"))
             archives.unpack(args[2], sys.join(args[3], "all"), tell, wrong)
+            _unpacked(args[2], args[3], st.errors)
         } else {
             alloc names := []
             alloc b := stdin_read_bytes()
@@ -91,10 +93,33 @@ proc serve(args) {
                 }
             }
             archives.pack(args[2], args[3], names, tell, wrong)
+            # somebody else may have been quicker
+            alloc to := sys.free_path(sys.parent(args[4]), sys.leaf(args[4]))
+            _say("arrives", [])
+            file_rename(args[2], to)
+            _say("came", [to])
         }
         _say("done", [])
     } except e { _say("failed", [sys.told(e)]) }
     return true
+}
+
+# All is there, and gets its name. One thing keeps its own. Several get a folder that is
+# called like the archive, so that they do not lie about among what is there.
+proc _unpacked(path, temp, errors) {
+    alloc all := sys.join(temp, "all")
+    alloc names := read_dir(all)
+    if length(names) == 0 {
+        if errors == 0 { raise("there is nothing in it") }
+        return none
+    }
+    alloc one := length(names) == 1
+    alloc to := sys.free_path(sys.parent(temp), one ? names[0] : archives.bare(sys.leaf(path)))
+    _say("arrives", [])
+    rename(one ? sys.join(all, names[0]) : all, to)
+    _say("came", [to])
+    if one { remove_dir(all) }
+    return remove_dir(temp)
 }
 
 # --- jobs -------------------------------------------------------------------------------------
@@ -106,20 +131,24 @@ class Job {
     alloc size := 0
     alloc size_done := 0
 
-    # `path` is what the errors are about when nothing works.
-    proc start(helper, argv, input, path, bin) {
+    # `path` is what the errors are about when nothing works, and `passing` what lies about
+    # until it has its name.
+    proc start(helper, argv, input, path, passing, bin) {
         self.path := path
         self.helper := helper
+        self.passing := passing
         self.bin := bin
         self.stopped := false
         self.over := false
         self.good := false
+        self.arriving := false
         self.errors := []
         self.did := []
         self.results := []
         self.rest := to_bytes([])
         self.cleaning := none
         self.p := none
+        self.since := 0                # when it was told to end
         if helper == none { return self.error(path, "this program cannot start itself here") }
         try {
             self.p := process_start([*helper, *argv], {stdin: input == none ? "null" : "pipe", stdout: "pipe", stderr: "null"})
@@ -139,7 +168,8 @@ class Job {
     proc step(ms) {
         if self.over { return false }
         alloc until := clock_ms() + ms
-        loop self.p != none {
+        loop self.p != none and self.since == 0 {
+            if self.stopped and self.late() { return false }
             alloc left := until - clock_ms()
             if length(tcp_poll([self.p.stdout], [], left < 0 ? 0 : left)[0]) == 0 { return true }
             alloc b := tcp_read(self.p.stdout, 65536)
@@ -151,15 +181,19 @@ class Job {
             self.take(b)
             if clock_ms() >= until { return true }
         }
+        # Until it has ended it could still write something.
+        if self.p != none {
+            alloc left := until - clock_ms()
+            if process_wait(self.p.process, left < 0 ? 0 : left) == none { return not self.late() }
+            self.p := none
+        }
         # what is left of it goes away
         if self.cleaning == none {
-            if self.good and not self.stopped { try { self.arrive() } except e { self.error(self.path, sys.told(e)) } }
-            alloc left := [{do: "delete", from: p, note: ""} for p in self.passing() if sys.there(p)]
-            self.cleaning := apart.Job(self.helper, "delete", left, self.bin)
+            self.cleaning := apart.Job(self.helper, "delete", [{do: "delete", from: p, note: ""} for p in self.passing if length(self.results) == 0 or length(self.errors) > 0], self.bin)
         }
         alloc left := until - clock_ms()
         if self.cleaning.step(left < 1 ? 1 : left) { return true }
-        for e in self.cleaning.errors { append(self.errors, e) }
+        for e in self.cleaning.errors { if e.why != "it is gone" { append(self.errors, e) } }
         self.over := true
         return false
     }
@@ -179,6 +213,11 @@ class Job {
                 self.error(words[1], words[2])
             } elif words[0] == "failed" and length(words) == 2 {
                 self.error(self.path, words[1])
+            } elif words[0] == "arrives" {
+                self.arriving := true
+            } elif words[0] == "came" and length(words) == 2 {
+                append(self.did, {did: "made", path: words[1]})
+                append(self.results, words[1])
             } elif words[0] == "done" { self.good := true }
         }
         self.rest := all[from:]
@@ -186,19 +225,30 @@ class Job {
     }
 
     proc end() {
-        if self.p == none { return none }
-        process_stop(self.p.process, true)
-        process_wait(self.p.process, -1)
-        tcp_close(self.p.stdout)
-        self.p := none
-        return none
+        if self.p == none or self.since > 0 { return none }
+        self.since := clock_ms() < 1 ? 1 : clock_ms()
+        # Windows does not let anybody end what has ended just now
+        try { process_stop(self.p.process, true) } except e { }
+        return tcp_close(self.p.stdout)
     }
-    # Give up. What is there so far goes away in the next steps.
+    # Give up. What is there so far goes away in the next steps. Something that is just
+    # getting its name gets it.
     proc stop() {
-        if self.over or self.p == none { return none }
+        if self.over or self.p == none or self.stopped { return none }
         self.stopped := true
-        self.end()
-        return none
+        self.asked := clock_ms()
+        return self.arriving ? none : self.end()
+    }
+    alloc asked := 0
+    # Did it get its time to end? Then nobody waits for it any more.
+    proc late() {
+        if clock_ms() - (self.since > 0 ? self.since : self.asked) < apart.PATIENT { return false }
+        if self.since == 0 { self.end() }
+        apart.reap([self.p.process])
+        self.p := none
+        self.error(self.path, "this disk does not answer, so nobody knows how far it got")
+        self.over := true
+        return true
     }
     proc pace() { return 15 }
     # The window goes and nobody asks any more.
@@ -206,12 +256,6 @@ class Job {
         self.stop()
         loop self.cleaning == none and self.step(1000) { }
         return self.cleaning == none ? none : self.cleaning.leave()
-    }
-    # Something new has got its name.
-    proc came(path) {
-        append(self.did, {did: "made", path: path})
-        append(self.results, path)
-        return none
     }
 }
 
@@ -251,24 +295,8 @@ class Unpack extends Job {
     alloc kind := "unpack"
 
     proc init(helper, path, bin) {
-        self.folder := sys.parent(path)
-        self.temp := passing_path(self.folder, "")
-        self.start(helper, ["--unpack", path, self.temp], none, path, bin)
-    }
-    proc passing() { return [self.temp] }
-    # One thing keeps its name. Several get a folder that is called like the
-    # archive, so that they do not lie about among what is there.
-    proc arrive() {
-        alloc all := sys.join(self.temp, "all")
-        alloc names := read_dir(all)
-        if length(names) == 0 {
-            if length(self.errors) == 0 { self.error(self.path, "there is nothing in it") }
-            return none
-        }
-        alloc one := length(names) == 1
-        alloc to := sys.free_path(self.folder, one ? names[0] : archives.bare(sys.leaf(self.path)))
-        rename(one ? sys.join(all, names[0]) : all, to)
-        return self.came(to)
+        alloc temp := passing_path(sys.parent(path), "")
+        self.start(helper, ["--unpack", path, temp], none, path, [temp], bin)
     }
 }
 
@@ -277,21 +305,13 @@ class Pack extends Job {
     alloc kind := "pack"
 
     proc init(helper, path, folder, names, bin) {
-        self.to := path
-        self.temp := passing_path(sys.parent(path), ending(path))
+        alloc temp := passing_path(sys.parent(path), ending(path))
         alloc list := []
         for n in names {
             append(list, n)
             append(list, "\0")
         }
-        self.start(helper, ["--pack", self.temp, folder], string_bytes(list_join(list, "")), path, bin)
-    }
-    proc passing() { return [self.temp, self.temp + ".part"] }
-    proc arrive() {
-        # somebody else may have been quicker
-        alloc to := sys.free_path(sys.parent(self.to), sys.leaf(self.to))
-        file_rename(self.temp, to)
-        return self.came(to)
+        self.start(helper, ["--pack", temp, folder, path], string_bytes(list_join(list, "")), path, [temp, temp + ".part"], bin)
     }
 }
 

@@ -115,9 +115,8 @@ Those that are open below `/net` ([`tools/folders`](../../folders/README.md)) st
 and "Network folders..." in the menu Go opens the window that opens and closes them. They work
 like any other folder, with one difference: the computer behind them may be slow or gone. So
 what is in one is found out by a second process (`far.omg`), and the window never waits for it.
-After five seconds without an answer it says so, and goes on trying. The one thing for which it
-can still have to wait, up to 20 seconds, is the last step of an archive that is unpacked or made
-there. A file that is thrown away goes to a bin in that folder, as on every other disk.
+After five seconds without an answer it says so, and goes on trying. A file that is thrown away
+goes to a bin in that folder, as on every other disk.
 
 Cameras and phones on USB are at the left as soon as they are plugged in (`phones.omg`). A click,
 or Enter, asks [`omg-folder`](../../folders/README.md) for a folder with their files, and says
