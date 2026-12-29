@@ -5039,7 +5039,7 @@ proc mg_note_held(owned: [Int]): Bool {
 # under those the instruction takes: they stay where they are meanwhile.
 # The runtime is called and comes back: it uses MG_TEMP_REGS for itself, so
 # only what it is given may be in one of them.
-alloc MG_BACK := {farith: 1, cstore: 1, cfield: 1, join: 1, split: 1, fcmp: 1, fneg: 1, callv: 1, callm: 1}
+alloc MG_BACK := {farith: 1, cstore: 1, cfield: 1, join: 1, split: 1, fcmp: 1, fneg: 1, callv: 1, callm: 1, look: 1}
 proc mg_nothing_waits(ops: [List]) {
     alloc i := mg_stk_n
     loop i < mg_vn {
@@ -6668,6 +6668,288 @@ proc mg_only_looked_at(k: Int, under: Int, lo: Int, hi: Int, depths: [Int], targ
         k := k + 1
     }
     return false
+}
+
+# --- several fields of one object ------------------------------------------------
+#
+# In `b.x * b.x + b.y * b.y` the four fields are of the same dict. So the first of
+# these places, which leads the others, looks at the dict's shape (see core.omg) and at
+# where in such a dict all of these fields are (mg_look_at). The others only take their
+# field from there. If one is missing its place says -1, and the runtime does the rest.
+#
+# That holds as long as the variable is given no other value and no proc is called: only
+# one that is could take a field away, or come here itself with another dict. New fields
+# do no harm. It holds in a loop as well if that does nothing of the kind.
+#
+# Both versions of a proc go through the same places in the same order and use the same
+# words. So it does not matter in which one the leading place was.
+alloc mg_group_at := {}        # instruction -> [the one that leads, which of its fields]
+alloc mg_group_of := {}        # the one that leads -> [names, whether some are set, words, fields, worth]
+alloc MG_GROUP_WORTH := 5      # 2 for each field that is needed for certain, 1 if it may be, 8 in a loop
+alloc MG_GROUP_OPS := {ATTR: 1, INDEX: 2, STORE_ATTR: 2, STORE_INDEX: 3}
+# (mg_fields_change knows of all of these that give a field another value.)
+alloc MG_GROUP_CALM := {
+    STORE_INDEX: 1, STORE_ATTR: 1, POP: 1, BUILD_LIST: 1, BUILD_DICT: 1, SETUP_EXCEPT: 1, POP_BLOCK: 1, EXPECT: 1, JOIN: 1, SPLIT: 1,
+    JUMP: 1, JUMP_IF_FALSE: 1, JUMP_IF_TRUE: 1, SWITCH: 1, RET: 1, TCALL: 1, RAISE: 1, HALT: 1
+}
+
+# Does the instruction leave alone where the fields of all dicts are?
+proc mg_is_calm(i: Int): Bool {
+    alloc [op, arg] := mg_code[i]
+    if op == "BUILTIN" { return has_key(MG_LOOKING, arg[0]) or (has_key(MG_CHANGING, arg[0]) and arg[0] != "dict_delete") }
+    return has_key(MG_LOOKS, op) or op == "STORE" or op == "STORE_LOCAL" or has_key(MG_GROUP_CALM, op)
+}
+
+proc mg_find_groups(lo: Int, hi: Int, depths: [Int], targets: {Bool}, made: String?) {
+    mg_group_at := {}
+    mg_group_of := {}
+    # Where each loop ends, with those that go on behind the end of one inside.
+    alloc ends := {}
+    for i in lo..hi {
+        alloc op := mg_code[i][0]
+        if (op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE") and mg_code[i][1] <= i and depths[i - lo] >= 0 {
+            ends[mg_code[i][1]] := i
+        }
+    }
+    alloc heads := dict_keys(ends)
+    alloc more := length(heads) > 1
+    loop more {
+        more := false
+        for a in heads {
+            for b in heads {
+                if int(a) < int(b) and int(b) <= ends[a] and ends[a] < ends[b] {
+                    ends[a] := ends[b]
+                    more := true
+                }
+            }
+        }
+    }
+    alloc now := {}            # variable -> the place that leads; copied to change it
+    alloc coming := {}         # the same at places that are jumped to
+    alloc from := []           # which variable each value on the stack is, or ""
+    alloc reached := true
+    alloc stretch := lo        # where the code without jumps and labels around here began
+    alloc straight := {}       # and around the places that lead
+    for i in lo..hi {
+        alloc d := depths[i - lo]
+        if d < 0 { continue }
+        alloc [op, arg] := mg_code[i]
+        if has_key(targets, i) or reached == false {
+            stretch := i
+            now := has_key(coming, i) ? (reached ? mg_same_leads(now, coming[i]) : coming[i]) : reached ? now : {}
+            if has_key(ends, i) { now := mg_lead_through(now, i, ends[i], depths, lo) }
+            from := list_repeat("", d)
+            reached := true
+        }
+        alloc base := -1
+        alloc name := ""
+        if op == "ATTR" {
+            base := d - 1
+            name := arg
+        } elif op == "INDEX" or op == "STORE_INDEX" {
+            alloc at := op == "INDEX" ? d - 1 : d - 2
+            if length(from[at]) > 0 and from[at][0] == "'" {
+                base := at - 1
+                name := from[at][1:]
+            }
+        } elif op == "STORE_ATTR" {
+            base := d - 2
+            name := arg
+        }
+        if base >= 0 and from[base] != "" and from[base][0] != "'" {
+            alloc who := from[base]
+            alloc sets := op == "STORE_ATTR" or op == "STORE_INDEX"
+            alloc lead := has_key(now, who) ? now[who] : i
+            if lead == i { mg_group_of[i] := [[], false, -1, -1, 0] }
+            alloc g := mg_group_of[lead]
+            alloc which := length(g[0]) - 1
+            loop which >= 0 and g[0][which] != name { which := which - 1 }
+            # An object that is being made gets its fields one after the other.
+            if sets and (length(name) > 1 and name[:2] == "__" or (which < 0 and who == made)) {
+                if lead == i { dict_delete(mg_group_of, i) }
+            } else {
+                if which < 0 {
+                    which := length(g[0])
+                    append(g[0], name)
+                }
+                if sets { g[1] := true }
+                alloc deeper := 0
+                for head, end in ends {
+                    if int(head) > lead and int(head) <= i and end >= i { deeper := 8 }
+                }
+                if lead == i { straight[i] := stretch }
+                g[4] := g[4] + (deeper > 0 ? deeper : straight[lead] == stretch ? 2 : 1)
+                if lead == i {
+                    now := mg_copy_facts(now)
+                    now[who] := i
+                }
+                mg_group_at[i] := [lead, which]
+            }
+        }
+        alloc next := i + 1 < hi and depths[i + 1 - lo] >= 0 ? depths[i + 1 - lo] : 0
+        if op == "LOAD" {
+            append(from, arg)
+        } elif op == "PUSH_STR" {
+            append(from, "'" + arg)
+        } else {
+            alloc effect := be.stack_effect(mg_code[i], mg_funcs)
+            from := from[:d - (effect == false ? d : effect[0])]
+            loop length(from) < next { append(from, "") }
+        }
+        if op == "STORE" or op == "STORE_LOCAL" {
+            if has_key(now, arg) {
+                now := mg_copy_facts(now)
+                dict_delete(now, arg)
+            }
+            for k in 0..length(from) { if from[k] == arg { from[k] := "" } }
+        } elif mg_is_calm(i) == false {
+            now := {}
+        }
+        for t in be.goes_to(mg_code[i]) {
+            stretch := i + 1
+            if t > i { coming[t] := has_key(coming, t) ? mg_same_leads(coming[t], now) : now }
+        }
+        if op == "SETUP_EXCEPT" { coming[arg] := {} }
+        if op == "JUMP" or op == "SWITCH" or op == "RET" or op == "TCALL" or op == "RAISE" or op == "HALT" { reached := false }
+    }
+    # Where dicts of many shapes meet, looking for the shape costs more than it saves
+    # for one field or two, and those are found as well without (mg_find_field).
+    for key in dict_keys(mg_group_at) {
+        if mg_group_of[mg_group_at[key][0]][4] < MG_GROUP_WORTH { dict_delete(mg_group_at, key) }
+    }
+}
+
+# What is in both.
+proc mg_same_leads(a: Dict, b: Dict): Dict {
+    alloc c := {}
+    for who, lead in a {
+        if has_key(b, who) and b[who] == lead { c[who] := lead }
+    }
+    return c
+}
+
+# What still holds at the end of the loop from `head` to `end`, if it does at its head.
+proc mg_lead_through(now: Dict, head: Int, end: Int, depths: [Int], lo: Int): Dict {
+    alloc left := mg_copy_facts(now)
+    for i in head..end + 1 {
+        if length(left) == 0 { return left }
+        if depths[i - lo] < 0 { continue }
+        alloc [op, arg] := mg_code[i]
+        if op == "STORE" or op == "STORE_LOCAL" {
+            if has_key(left, arg) { dict_delete(left, arg) }
+        } elif mg_is_calm(i) == false {
+            return {}
+        }
+    }
+    return left
+}
+
+# Before the instruction that leads others, which has `nops` operands: look at the dict,
+# the lowest of them.
+proc mg_look_at(nops: Int) {
+    mg_park(nops)
+    mg_temps := false
+    alloc at := mg_vn - nops
+    # The runtime uses MG_TEMP_REGS.
+    if mg_vs[mg_vn - 1][0] == VK_REG and mg_acc < 0 {
+        alloc top := mg_vs[mg_vn - 1]
+        x_mov_rr(RAX, top[1])
+        mg_vn := mg_vn - 1
+        mg_push_int(mg_range(top))
+    }
+    alloc i := mg_vn - 1
+    loop i >= mg_stk_n and mg_vs[i][0] != VK_REG { i := i - 1 }
+    for k in mg_stk_n..i + 1 { mg_materialise(k, false) }
+    alloc e := mg_vs[at]
+    alloc off := 16 * (mg_stk_n - 1 - at)
+    alloc g := mg_group_words(mg_at)
+    alloc other := x_new_label()
+    alloc none_there := x_new_label()
+    alloc back := x_new_label()
+    if mg_dict_cand(e) {
+        mg_tag_cmp(e, off, TAG_DICT)
+        x_jcc(CC_NE, none_there)
+        mg_load(RCX, mg_loc(e, off))
+        x_load(RSI, RCX, 48)
+        x_alu_rm(ALU_CMP, RSI, BSS, g[2])
+        x_jcc(CC_NE, other)
+    } else {
+        x_jmp(none_there)
+    }
+    x_bind(back)
+    mg_defer(mg_vn, ["look", other, mg_at, none_there, g[2], g[3], back])
+}
+
+# The entry of mg_group_of for the one that leads, with its words in place.
+proc mg_group_words(lead: Int): List {
+    alloc g := mg_group_of[lead]
+    if g[2] < 0 {
+        g[2] := x_bss(24 + 8 * length(g[0]))
+        alloc texts := [gen_str(name) for name in g[0]]
+        x_data_align(8)
+        g[3] := x_data_here()
+        x_data_u32(length(texts))
+        x_data_u32(g[1] ? 1 : 0)
+        for text in texts { x_data_u32(g[3] - text) }
+        x_data_align(8)
+    }
+    return g
+}
+
+# Fast version: what a field of a group turned out to be, since the last label. A field
+# that was loaded as a Float is there, and still one until something else is stored
+# into a field of that name, no matter of which dict.
+alloc FIELD_THERE := 1
+alloc FIELD_FLOAT := 2
+alloc mg_fields := {}          # its name:the one that leads -> one of these
+
+proc mg_known_field(): Int {
+    if mg_fast == false or has_key(mg_group_at, mg_at) == false { return 0 }
+    alloc key := mg_field_key()
+    return has_key(mg_fields, key) ? mg_fields[key] : 0
+}
+
+proc mg_field_key(): String {
+    alloc [lead, which] := mg_group_at[mg_at]
+    return mg_group_of[lead][0][which] + ":" + lead
+}
+
+# STORE_ATTR or STORE_INDEX: fields may not be Floats any more.
+proc mg_fields_change(op: String, arg: Bool | Int | List | String) {
+    if length(mg_fields) == 0 or mg_const_tag(mg_vs[mg_vn - 1]) == TAG_FLOAT { return }
+    alloc name := op == "STORE_ATTR" ? arg : ""
+    if op == "STORE_INDEX" {
+        alloc key := mg_vs[mg_vn - 2]
+        if mg_const_tag(key) == TAG_INT and mg_seq_here(mg_vs[mg_vn - 3]) >= 0 { return }
+        if key[0] == VK_STR { name := key[1] }
+    }
+    for key in dict_keys(mg_fields) {
+        if name == "" or (length(key) > length(name) and key[:length(name)] == name and key[length(name)] == ":") {
+            mg_fields[key] := FIELD_THERE
+        }
+    }
+}
+
+# RSI := the entry with the field `name` of the dict `e`, or a jump to `slow`. RCX is
+# the dict then, and RDI is used. Has mg_look_at() not seen to it, `e` is certainly a dict.
+proc mg_to_field(e: List, off: Int, name: String, site: Int, slow: Int, sets: Bool) {
+    if has_key(mg_group_at, mg_at) {
+        alloc [lead, which] := mg_group_at[mg_at]
+        x_load(RSI, BSS, mg_group_words(lead)[2] + 24 + 8 * which)
+        if mg_known_field() == 0 {
+            x_test_rr(RSI, RSI)
+            x_jcc(CC_S, slow)
+        }
+        mg_load(RCX, mg_loc(e, off))
+        x_alu_rm(ALU_ADD, RSI, RCX, 24)
+        return
+    }
+    mg_load(RCX, mg_loc(e, off))
+    if sets {
+        x_cmp32_mi(RCX, 48, 0)
+        x_jcc(CC_NE, slow)
+    }
+    mg_find_field(name, site, slow)
 }
 
 # Does the value the INDEX at `k` leaves go straight into arithmetic?
@@ -8526,20 +8808,24 @@ proc mg_get_field(name: String, helper: String): Bool {
     alloc e := mg_vs[mg_vn - 1]
     alloc site := mg_site(8)
     alloc extras := [[1, name], [2, BSS, site]]
+    alloc grouped := has_key(mg_group_at, mg_at)
     if mg_dict_cand(e) == false {
         return mg_generic(helper, 1, extras, TY_ANY)
     }
     # A field that goes into arithmetic with Floats is loaded as one. Where
     # it is not known yet the careful version finds it.
     alloc meets := mg_meets_float(1)
-    if meets or (mg_fast and has_key(mg_want_float, mg_at)) {
+    alloc known := mg_known_field()
+    if meets or known == FIELD_FLOAT or (mg_fast and has_key(mg_want_float, mg_at)) {
         alloc xmm := mg_new_xmm(1)
-        alloc other := mg_deopt()
-        mg_tag_cmp(e, 0, TAG_DICT)
-        x_jcc(CC_NE, other)
-        mg_load(RCX, mg_loc(e, 0))
-        mg_find_field(name, site, other)
-        mg_load_float(xmm, RSI, 16, meets, other)
+        alloc other := known == FIELD_FLOAT ? -1 : mg_deopt()
+        if grouped == false {
+            mg_tag_cmp(e, 0, TAG_DICT)
+            x_jcc(CC_NE, other)
+        }
+        mg_to_field(e, 0, name, site, other, false)
+        if known == FIELD_FLOAT { x_movsd_xm(xmm, RSI, 16) } else { mg_load_float(xmm, RSI, 16, meets, other) }
+        if grouped and mg_fast and known != FIELD_FLOAT { mg_fields[mg_field_key()] := meets ? FIELD_THERE : FIELD_FLOAT }
         mg_drop_seq(e, 0, TAG_DICT)
         if e[0] == VK_STK {
             x_lea(RSP, RSP, 16)
@@ -8551,10 +8837,11 @@ proc mg_get_field(name: String, helper: String): Bool {
     alloc slow := x_new_label()
     alloc back := x_new_label()
     alloc lent := has_key(mg_lent, mg_at) and mg_needs_drop(e) == false
-    mg_tag_cmp(e, 0, TAG_DICT)
-    x_jcc(CC_NE, slow)
-    mg_load(RCX, mg_loc(e, 0))
-    mg_find_field(name, site, slow)
+    if grouped == false {
+        mg_tag_cmp(e, 0, TAG_DICT)
+        x_jcc(CC_NE, slow)
+    }
+    mg_to_field(e, 0, name, site, slow, false)
     x_load(RAX, RSI, 16)
     x_load(RDX, RSI, 24)
     if lent == false { mg_inc_if_heap(RAX, RDX) }
@@ -8587,11 +8874,22 @@ proc mg_set_field(name: String, helper: String): Bool {
         return mg_generic(helper, 2, extras, -1)
     }
     alloc offs := mg_pair_offs(b, v)
+    if mg_const_tag(v) == TAG_FLOAT and mg_known_field() == FIELD_FLOAT {
+        mg_to_field(b, offs[1], name, site, -1, true)
+        mg_put_value(v, offs[2], RSI, 16, RDI, true)
+        mg_drop_seq(b, offs[1], TAG_DICT)
+        if offs[0] > 0 {
+            x_lea(RSP, RSP, 16 * offs[0])
+        }
+        mg_forget(2)
+        return false
+    }
     alloc slow := x_new_label()
     alloc back := x_new_label()
-    alloc tag := mg_const_tag(v)
-    mg_tag_cmp(b, offs[1], TAG_DICT)
-    x_jcc(CC_NE, slow)
+    if has_key(mg_group_at, mg_at) == false {
+        mg_tag_cmp(b, offs[1], TAG_DICT)
+        x_jcc(CC_NE, slow)
+    }
     if v[0] == VK_STR {
         mg_set_counted(["", 0, 0, b, v, offs, name, site, slow, -1])
         mg_forget(2)
@@ -8604,10 +8902,7 @@ proc mg_set_field(name: String, helper: String): Bool {
         mg_tag_cmp(v, offs[2], 8)
         x_jcc(CC_AE, counts)
     }
-    mg_load(RCX, mg_loc(b, offs[1]))
-    x_cmp32_mi(RCX, 48, 0)
-    x_jcc(CC_NE, slow)
-    mg_find_field(name, site, slow)
+    mg_to_field(b, offs[1], name, site, slow, true)
     x_alu_mi(ALU_CMP, RSI, 24, 8)
     x_jcc(CC_AE, counts)
     mg_put_value(v, offs[2], RSI, 16, RDI, false)
@@ -8625,10 +8920,7 @@ proc mg_set_field(name: String, helper: String): Bool {
 # After the body: the same where the value or what was there has a count.
 proc mg_set_counted(d: List) {
     alloc offs := d[5]
-    mg_load(RCX, mg_loc(d[3], offs[1]))
-    x_cmp32_mi(RCX, 48, 0)
-    x_jcc(CC_NE, d[8])
-    mg_find_field(d[6], d[7], d[8])
+    mg_to_field(d[3], offs[1], d[6], d[7], d[8], true)
     mg_swap_in(d[4], offs[2], RSI, 16, offs[0], d[9], d[3], offs[1], TAG_DICT)
 }
 
@@ -11209,6 +11501,15 @@ proc mg_emit_deferred(): Bool {
             mg_release(RSP, 0)
             x_alu_ri(ALU_ADD, RSP, 16)
             x_jmp(d[6])
+        } elif kind == "look" {
+            x_lea(RDI, BSS, d[4])
+            x_lea(RSI, DATA, d[5])
+            x_call(rw_need(".fields"))
+            mg_note_held(mg_under[0])
+            x_jmp(d[6])
+            x_bind(d[3])
+            x_mov_ri(RCX, 0)
+            x_jmp(d[1])
         } elif kind == "bindex" {
             mg_index_bytes(d)
         } elif kind == "bstore" {
@@ -11403,6 +11704,7 @@ proc mg_park_for(op: String): Bool {
 # Of the careful version only what mg_find_live found is written.
 proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
     mg_reach := mg_second == false or (mg_parts == false and (mg_live == none or mg_live[0] != 0))
+    mg_fields := {}
     mg_jl := jl
     mg_ranges := {}
     mg_pre := {}
@@ -11444,6 +11746,7 @@ proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
             mg_fhomes := mg_home_at[i][1]
         }
         if has_key(jl, i) {
+            mg_fields := {}
             mg_flush_canon(0)
             if has_key(mg_pre, i) {
                 x_bind(mg_pre[i])
@@ -11499,6 +11802,8 @@ proc mg_run(lo: Int, hi: Int, depths: [Int], jl: {Int}): Bool {
         if mg_fast {
             mg_park_for(op)
         }
+        if has_key(mg_group_at, i) and mg_group_at[i][0] == i { mg_look_at(MG_GROUP_OPS[op]) }
+        if op == "STORE_ATTR" or op == "STORE_INDEX" { mg_fields_change(op, arg) }
         alloc makes := has_key(MG_MAKES, op) ? i : -1
         if op == "LOAD" {
             mg_load_var(arg, i)
@@ -11912,6 +12217,7 @@ proc mg_body(name: String, lo: Int, hi: Int, label: Int): Bool {
     if x_debug { mg_debug(display, lo, hi) }
 
     mg_find_lent(lo, hi, depths, targets)
+    mg_find_groups(lo, hi, depths, targets, length(display) > 5 and display[length(display) - 5:] == ".init" and length(params) > 0 ? params[0] : none)
     mg_dl_at := -1
     mg_deopts := {}
     mg_heads := {}
@@ -12924,10 +13230,13 @@ proc gen_drop_stubs_arm() {
 #            slot with the value in R8, the name and the number of arguments added up in
 #            RDI, that number in RSI, and what the place remembers in RDX. RAX is the code,
 #            R10 its closure, and RCX is 0 if that is a field of the value.
+#   .fields  a dict that the place has not seen before, for rt_fields_at(): the dict in
+#            RCX, or 0, what the place remembers in RDI and which fields in RSI. Leaves
+#            RAX and RDX alone.
 #
 # What is rare they leave to the runtime: keys that are neither texts nor numbers,
 # methods, keys that are missing, and containers that are none.
-alloc GEN_LOOKUPS := [".find", ".has", ".there", ".index", ".method"]
+alloc GEN_LOOKUPS := [".find", ".has", ".there", ".index", ".method", ".fields"]
 alloc GEN_RARE := {".has": "bi_has_key", ".there": "bi__omg_has", ".index": "rt_index_any"}
 alloc GEN_METHOD_WAYS := 512                       # METHOD_WAYS there, see rt_method_way()
 alloc GEN_HASH_NUMBER := 4611686018427387904       # HASH_NUMBER in runtime/x64/core.omg
@@ -12952,6 +13261,7 @@ proc gen_lookup(name: String) {
         return
     }
     if name == ".method" { return gen_find_method() }
+    if name == ".fields" { return gen_find_fields() }
     alloc no_dict := x_new_label()
     alloc no_text := x_new_label()
     alloc unknown := x_new_label()
@@ -12972,7 +13282,9 @@ proc gen_lookup(name: String) {
     x_bind(missing)
     if name != ".index" {
         alloc object := x_new_label()
-        x_cmp32_mi(RCX, 52, 0)
+        x_load(RAX, RCX, 48)
+        x_shr_i(RAX, 62)
+        x_alu_ri(ALU_CMP, RAX, 1)      # PLAIN in core.omg
         x_jcc(CC_NE, object)           # it may have a method of that name
         x_mov_ri(RAX, 0)
         gen_leaf_ret()
@@ -13120,6 +13432,48 @@ proc gen_find_method() {
     x_call(rw_need("rt_method_prep"))
     x_load(R10, BSS, rw_global("rt_call_closure"))
     x_load(RCX, BSS, rw_global("rt_call_self"))
+    x_leave()
+    x_ret()
+}
+
+proc gen_find_fields() {
+    # A shape that was here before: the first part of rt_fields_at(). One that has marks
+    # which forbid that fields are set is not among them if that is what happens here.
+    alloc any := x_new_label()
+    alloc next := x_new_label()
+    alloc found := x_new_label()
+    x_test_rr(RCX, RCX)
+    x_jcc(CC_E, any)
+    x_load(R8, RCX, 48)
+    x_load(R9, RDI, 8)
+    x_bind(next)
+    x_test_rr(R9, R9)
+    x_jcc(CC_E, any)
+    x_alu_rm(ALU_CMP, R8, R9, 8)
+    alloc this := x_jcc_short(CC_E)
+    x_load(R9, R9, 0)
+    x_jmp(next)
+    x_patch_short(this)
+    x_store(RDI, 0, R8)
+    x_load32(R10, RSI, 0)
+    x_bind(found)
+    x_load_x(R11, R9, R10, 3, 8)
+    x_store_x(RDI, R10, 3, 16, R11)
+    x_alu_ri(ALU_SUB, R10, 1)
+    x_jcc(CC_NE, found)
+    gen_leaf_ret()
+    x_bind(any)
+    if x_arm { gen_put_link() }
+    x_enter()
+    x_push(RAX)
+    x_push(RDX)
+    x_push(RCX)
+    x_push(RDI)
+    x_push(RSI)
+    x_call(rw_need("rt_fields_at"))
+    x_alu_ri(ALU_ADD, RSP, 24)
+    x_pop(RDX)
+    x_pop(RAX)
     x_leave()
     x_ret()
 }
