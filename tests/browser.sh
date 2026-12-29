@@ -132,14 +132,14 @@ assert_eq "a certificate can name an address" "good" \
 assert_eq "a certificate for another name is refused" "its certificate is for site.test, not for other.test" \
     "$(br cert $BR_PKI/chain.pem other.test $BR_NOW $BR_PKI/root.pem)"
 assert_eq "a root nobody vouched for is refused" \
-    "its certificate was issued by OMG Test Issuer, which this browser does not know" \
+    "its certificate was issued by OMG Test Issuer, which this computer does not know" \
     "$(br cert $BR_PKI/chain.pem site.test $BR_NOW)"
 assert_contains "a certificate from the future is refused" "is not valid before" \
     "$(br cert $BR_PKI/chain.pem site.test 1000000000 $BR_PKI/root.pem)"
 assert_contains "a certificate that ran out is refused" "(site.test) ran out on" \
     "$(br cert $BR_PKI/chain-short.pem site.test 1900000000 $BR_PKI/root.pem)"
 assert_eq "a chain with a link missing is refused" \
-    "its certificate was issued by OMG Test Issuer, which this browser does not know" \
+    "its certificate was issued by OMG Test Issuer, which this computer does not know" \
     "$(br cert $BR_PKI/chain-alone.pem site.test $BR_NOW $BR_PKI/root.pem)"
 assert_eq "a certificate with one bit changed is refused" \
     "a signature in its chain of certificates is wrong" \
@@ -157,7 +157,7 @@ assert_eq "a maze of certificates is given up on" \
     "there are too many ways through its chain of certificates" \
     "$(br cert $BR_PKI/chain-maze.pem maze.test $BR_NOW $BR_PKI/root.pem)"
 assert_eq "a self-signed certificate is refused" \
-    "its certificate was issued by site.test, which this browser does not know" \
+    "its certificate was issued by site.test, which this computer does not know" \
     "$(br cert $BR_PKI/lone.pem site.test $BR_NOW $BR_PKI/root.pem)"
 assert_eq "... unless it is itself on the list" "good" \
     "$(br cert $BR_PKI/lone.pem site.test $BR_NOW $BR_PKI/lone.pem)"
@@ -189,7 +189,7 @@ assert_eq "an issuer of certificates for mail does not vouch for a server" \
     "a certificate in its chain (OMG Mail Issuer) is not allowed to sign others" \
     "$(br cert $BR_PKI/chain-mail.pem bank.test $BR_NOW $BR_PKI/trust.pem)"
 assert_eq "a certificate with a condition nobody knows is refused" \
-    "its certificate sets a condition this browser does not know" \
+    "its certificate sets a condition this computer does not know" \
     "$(br cert $BR_PKI/chain-odd.pem bank.test $BR_NOW $BR_PKI/trust.pem)"
 assert_eq "a chain found good is looked at again once a certificate in it ran out" "good
 its certificate (OMG Brief Issuer) ran out on 24 January 2027" \
@@ -1015,7 +1015,7 @@ whole" "$(cat "$BR_W/ended.txt"; ls "$BR_W/ended")"
     br_pid=$!
     sleep 0.5
     assert_eq "a server whose certificate nobody vouches for is refused" \
-        "failed: the secure connection to 127.0.0.1 failed: its certificate was issued by localhost, which this browser does not know" \
+        "failed: the secure connection to 127.0.0.1 failed: its certificate was issued by localhost, which this computer does not know" \
         "$(br fetch "https://127.0.0.1:$BR_TLS_PORT/")"
     kill $br_pid 2>/dev/null
     wait $br_pid 2>/dev/null

@@ -17,6 +17,8 @@ a stranger hears 0 bytes
 a stranger hears 0 bytes
 a page that never came is given up: true" "$(br door)"
 
+assert_contains "an address can come from the standard input, where others cannot read it" "<title>Rules and scripts</title>" "$(printf '%s\n' "$REPO_ROOT/tests/browser/pages/js/rules.html" | "$BR_W/browser" --dump - 2>&1)"
+
 br_lies() { "$BR_W/liar" --proxy "http://127.0.0.1:$BR_PORT" --console --dump "$@" 2>&1 | tr -d '\r' | sed '/^$/d'; }
 
 br_locked=$("$BR_W/browser" --verbose --dump about:blank 2>&1 | tr -d '\r' | grep 'locked in')
@@ -77,6 +79,17 @@ assert_eq "what looks right but is anything at all does no harm" "said all of it
 if declare -F br_at_window > /dev/null; then
     printf '#!/bin/sh\nexec "%s" --profile "%s" --proxy 127.0.0.1:%s "$@"\n' "$BR_W/liar" "$BR_W/lying-kept" "$BR_PORT" > "$BR_W/lying"
     chmod +x "$BR_W/lying"
+    mkdir -p "$BR_W/post"
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\n' "$BR_W/mailed" > "$BR_W/post/omg-mail"
+    printf '#!/bin/sh\nmy=browser; [ "$1" = lying ] && my=liar; shift\nPATH="%s:$PATH" exec "%s/$my" --profile "%s" --proxy 127.0.0.1:%s "$@"\n' "$BR_W/post" "$BR_W" "$BR_W/mailing-kept" "$BR_PORT" > "$BR_W/mailer"
+    chmod +x "$BR_W/post/omg-mail" "$BR_W/mailer"
+    assert_eq "links to write a mail go to the program for that, after a click" "MAILTO:late@example.org?subject=Tea%20&body=x
+
+for one click one mail, and nothing before it
+MAILTO:late@example.org?subject=Tea%20&body=x
+mailto:real@example.org?cc=b@example.org
+
+a link does it, and a script does not" "$(br_at_window mailing mailer)"
     assert_eq "a page that says that the user has done something gets a window only when that is so" "Tried: 1098x731 at 0,0 front
 
 before the user does something the page gets no window and no clipboard
