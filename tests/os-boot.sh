@@ -334,13 +334,13 @@ assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps uused upids ufull useals usplice umore ulog utty; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps uused upids ufull useals usplice umore ulog utty ulend; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "45 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "46 files" "$osb_build"
 
 # With one that looks after hardware, for that of osb_part_acpi, and one that leaves
 # something behind for the firmware, for osb_part_uefi.
@@ -3092,6 +3092,7 @@ osb_last() {
         umore) echo "more done" ;;
         ulog) echo "log done" ;;
         utty) echo "tty done" ;;
+        ulend*) echo "lending done" ;;
         *) echo "the end" ;;
     esac
 }
@@ -3205,6 +3206,10 @@ wait
 # Without a network, whose lines in the kernel's log come when they like.
 (osb_same log_one ulog 2 -nic none) &
 wait
+(osb_same lend_one ulend 1 -cpu max) &
+(osb_same lend_four ulend 2 -M q35 -smp 4) &
+(osb_same lend_storm "ulend storm 1 60" 4 -cpu max -smp 2) &
+wait
 local osb_p
 for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync ucopy uareas utrace useccomp uipc uowntime uused ufull useals usplice umore utty; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
@@ -3220,6 +3225,12 @@ cp tests/fixtures/os/udumps.expected "$OSB_W/udumps.linux"
 osb_as_linux udumps dumps_one:2 dumps_four:3
 cp tests/fixtures/os/upids.expected "$OSB_W/upids.linux"
 osb_as_linux upids pids_one:2
+cp tests/fixtures/os/ulend.expected "$OSB_W/ulend.linux"
+osb_as_linux ulend lend_one:1 lend_four:2
+osb_log="$OSB_W/lend_storm.log"
+assert_eq "programs that are killed while they have locks that lend, or wait for one, 4 times" \
+    "4 mistakes = 0" "$(osb_shown "ulend storm 1 60" | grep -v "^lending done" | sort | uniq -c | sed 's/^ *//')"
+assert_eq "no fault was the kernel's: lend_storm" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$osb_log")"
 osb_as_linux uowntime owntime_one:2 owntime_two:2
 osb_as_linux ufull full_two:2 full_four:2
 # nor this one, which uses up all of the memory.
