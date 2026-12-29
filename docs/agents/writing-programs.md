@@ -11,7 +11,7 @@ machine-code build, through C, and as JavaScript.
 bin/omg --check prog.omg          # static-check names and module calls without running
 bin/omg --fmt --check prog.omg    # check formatting (drop --check to format in place)
 bin/omg -e 'emit 2 ** 10'         # evaluate an inline snippet
-bin/omg --test [path...]          # discover and run *_test.omg files
+bin/omg --test [path...]          # run each proc test_* of the *_test.omg files; --only TEXT
 bin/omg prog.omg a b              # compile in memory and run; args is [prog.omg, a, b]
 bin/omg --vm prog.omg a b         # the same on the bytecode interpreter
 bin/omg --build prog.omg prog     # one static executable, no runtime needed
@@ -282,8 +282,21 @@ bin/omg --build "$f" /tmp/progc --target c && /tmp/progc > /tmp/c.txt   # needs 
 diff /tmp/vm.txt /tmp/x64.txt && diff /tmp/vm.txt /tmp/js.txt && diff /tmp/vm.txt /tmp/c.txt
 ```
 
-Use `facts cond` for assertions inside the program, or `import "std/test" as t`
-and run `bin/omg --test [path...]` to discover and execute `*_test.omg` suites.
+Use `facts cond` for assertions inside the program. Tests are procs without parameters
+whose names begin with `test_`, at the top level of a file `NAME_test.omg`, and nothing calls
+them: `bin/omg --test [path...]` does, each by itself. They check with [`std/test`](../std/test.md):
+
+<!-- omg: part -->
+```omg
+;;;omg
+import "std/test" as test
+import "tip.omg" as tip
+
+proc test_two_share_evenly() { test.eq(tip.share(50.0, 2), 25.0) }
+proc test_nobody_cannot_share() { test.raises(proc() { tip.share(50.0, 0) }, "ValueError") }
+```
+
+A file without such procs is one test, which fails if it ends with an exit code other than 0.
 
 ## Speed
 

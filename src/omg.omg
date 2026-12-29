@@ -11,7 +11,7 @@
 #   omg --profile <file> [args...]     Run, and say where the time went
 #   omg -e | --eval <code> [args...]   Evaluate an inline OMG snippet
 #   omg --fmt [--check] <file.omg>...  Format OMG source files
-#   omg --test [path...]               Discover and run *_test.omg files
+#   omg --test [--only TEXT] [--all] [path...]   Run the tests in *_test.omg files
 #   omg --compile <in.omg> <out.omgb>  Compile to bytecode (no run)
 #   omg --check <file.omg>             Static-check without running
 #   omg --build <in.omg> [<out>]       Build a native executable
@@ -1902,33 +1902,87 @@ proc test_runner_cmd(exe): Bool | List {
     if length(args) > 0 and (ends_with(args[0], ".js") or ends_with(args[0], ".mjs") or ends_with(args[0], ".cjs")) {
         return [exe, args[0]]
     }
-    return [exe]
+    return use_vm ? [exe, "--vm"] : [exe]
 }
 
-proc test_run_one(runner_cmd: Bool | List, test_file): Bool {
+# The procs of a test file that are tests: at its top level, with a name that begins with `test_`
+# and that nothing else in the file says. (One that is called there runs by itself.)
+proc test_names(text: String, path: String): [String] {
+    alloc found := {}
+    alloc said := {}
+    try {
+        alloc tokens := cc.tokenize(text, path)
+        alloc deep := 0
+        for i in 0..length(tokens) {
+            alloc kind := tokens[i][0]
+            if kind == "LBRACE" { deep := deep + 1 }
+            if kind == "RBRACE" { deep := deep - 1 }
+            if kind != "ID" or tokens[i][1][:5] != "test_" { continue }
+            alloc name := tokens[i][1]
+            if deep == 0 and i > 0 and tokens[i - 1][0] == "FUNC" { found[name] := true } else { said[name] := true }
+        }
+    } except err {
+        return []                          # running it says what is wrong
+    }
+    return [name for name in dict_keys(found) if has_key(said, name) == false]
+}
+
+# A text as it is written in a program.
+proc test_quoted(text: String): String {
+    alloc out := []
+    for c in text { append(out, c == "\\" or c == "\"" ? "\\" + c : c) }
+    return "\"" + list_join(out, "") + "\""
+}
+
+# The program that runs the tests of a file, and leaves in `told` how many passed, failed and
+# were skipped.
+proc test_program(test_file: String, only: String, all: Bool, told: String): String {
+    return list_join([
+        ";;;omg",
+        "import \"std/test\" as test",
+        "import " + test_quoted(absolute_normalised(test_file)) + " as it",
+        "alloc r := test.run(it, " + test_quoted(only) + ", " + all + ")",
+        "alloc h := file_open(" + test_quoted(told) + ", \"w\")",
+        "file_write(h, \"\" + r.passed + \" \" + r.failed + \" \" + r.skipped)",
+        "file_close(h)",
+        "if r.failed > 0 { exit(1) }",
+        ""
+        ], "\n")
+}
+
+# What the program above has left there: [passed, failed, skipped], or none.
+proc test_counts(told: String): List? {
+    if file_exists(told) == false { return none }
+    alloc text := read_file(told)
+    file_remove(told)
+    alloc a := str_find(text, " ")
+    alloc b := str_find(text, " ", a + 1)
+    if a < 0 or b < 0 { return none }
+    return [int(text[:a]), int(text[a + 1:b]), int(text[b + 1:])]
+}
+
+# Run a file with tests. `args_for_it`: what omg is started with for it.
+proc test_run_one(runner_cmd: Bool | List, test_file, args_for_it: [String]): Bool {
     if runner_cmd != false {
         alloc rc := 1
         try {
-            rc := subprocess(runner_cmd + [test_file])
+            rc := subprocess(runner_cmd + args_for_it)
         } except err {
             emit err
             return false
         }
         return rc == 0
     }
-    # Fallback when executable_path() is unavailable: run in-process.
-    alloc src := false
+    # Where executable_path() is not known it runs in this process.
+    alloc whole := length(args_for_it) == 1
+    alloc src := ""
     try {
-        src := read_file(test_file)
+        src := whole ? read_file(test_file) : args_for_it[1]
     } except err {
         emit err
         return false
     }
-    if src == false {
-        emit "ModuleImportError: cannot read '" + test_file + "'"
-        return false
-    }
-    alloc abs_file := absolute_normalised(test_file)
+    alloc abs_file := whole ? absolute_normalised(test_file) : "<eval>"
     cc.compile_reset()
     alloc compiled := false
     try {
@@ -1957,38 +2011,71 @@ proc test_run_one(runner_cmd: Bool | List, test_file): Bool {
     return true
 }
 
-proc run_tests(paths: [String]) {
+# omg --test [--only TEXT] [--all] [path...]
+proc run_tests(given: [String]) {
+    alloc only := ""
+    alloc all := false
+    alloc paths := []
+    alloc i := 0
+    loop i < length(given) {
+        if given[i] == "--all" {
+            all := true
+        } elif given[i] == "--only" and i + 1 < length(given) {
+            i := i + 1
+            only := given[i]
+        } elif given[i][:2] == "--" {
+            exit_with_error("usage: omg --test [--only TEXT] [--all] [path...]")
+        } else {
+            append(paths, given[i])
+        }
+        i := i + 1
+    }
     alloc files := test_collect_files(paths)
-    alloc total := length(files)
-    if total == 0 {
+    if length(files) == 0 {
         emit "no test files found"
         return false
     }
     alloc runner_cmd := test_runner_cmd(own_exe())
+    # Where the process of a file leaves how many of its tests passed.
+    alloc told := "omg-test-" + getpid() + "-" + time_ms()
+    for name in ["TMPDIR", "TEMP", "TMP", ""] {
+        alloc dir := name == "" ? "/tmp" : env_get(name) ?? ""
+        if dir != "" and is_dir(dir) {
+            told := dir + "/" + told
+            break
+        }
+    }
+    # Of all files. One without such procs is a test itself.
     alloc passed := 0
     alloc failed := 0
+    alloc skipped := 0
     alloc total_ms := 0
-    alloc i := 0
-    loop i < total {
-        alloc f := files[i]
-        alloc t0 := time_ms()
-        alloc ok := test_run_one(runner_cmd, f)
-        alloc dt := time_ms() - t0
-        if dt < 0 {
-            dt := 0
-        }
-        total_ms := total_ms + dt
-        if ok {
-            passed := passed + 1
-            emit "  PASS  " + f + " (" + dt + " ms)"
+    for f in files {
+        alloc text := ""
+        try { text := read_file(f) } except err { text := "" }
+        alloc names := [name for name in test_names(text, f) if str_find(name, only) >= 0]
+        if length(names) == 0 and str_find(f, only) < 0 { continue }
+        alloc began := time_ms()
+        alloc ok := test_run_one(runner_cmd, f, length(names) == 0 ? [f] : ["-e", test_program(f, only, all, told)])
+        alloc ms := time_ms() - began
+        if ms < 0 { ms := 0 }
+        total_ms := total_ms + ms
+        alloc counts := length(names) == 0 ? none : test_counts(told)
+        alloc many := ""
+        if counts != none {
+            many := counts[0] + counts[1] + counts[2]
+            many := "" + many + (many == 1 ? " test, " : " tests, ")
         } else {
-            failed := failed + 1
-            emit "  FAIL  " + f + " (" + dt + " ms)"
+            counts := ok ? [1, 0, 0] : [0, 1, 0]
         }
-        i := i + 1
+        passed := passed + counts[0]
+        failed := failed + counts[1]
+        skipped := skipped + counts[2]
+        emit (ok ? "  PASS  " : "  FAIL  ") + f + " (" + many + ms + " ms)"
     }
     emit "---"
-    emit "" + total + " test(s): " + passed + " passed, " + failed + " failed (" + total_ms + " ms)"
+    alloc more := skipped > 0 ? ", " + skipped + " skipped" : ""
+    emit "" + (passed + failed + skipped) + " test(s): " + passed + " passed, " + failed + " failed" + more + " (" + total_ms + " ms)"
     if failed > 0 {
         exit(1)
     }
@@ -2006,7 +2093,9 @@ proc usage() {
     emit "      [--stacks <out>]                and write every stack of calls to a file"
     emit "  omg -e | --eval <code> [args...]    Evaluate an inline OMG snippet"
     emit "  omg --fmt [--check] <file.omg>...   Format OMG source files"
-    emit "  omg --test [path...]                Discover and run *_test.omg files"
+    emit "  omg --test [path...]                Run the tests in *_test.omg files: procs whose"
+    emit "      [--only <text>] [--all]         names begin with test_. Only those with this text"
+    emit "                                      in their names; say what passed too"
     emit "  omg --compile <in.omg> <out.omgb>   Compile to bytecode (no run)"
     emit "  omg --check <file.omg>              Static-check without running"
     emit "  omg --build <in.omg> [<out>]        Build a native executable"
