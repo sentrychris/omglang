@@ -1,4 +1,4 @@
-<!-- Translated from English page 7dcbaa66. -->
+<!-- Translated from English page 8c1bbcd8. -->
 
 # Belgeler
 
@@ -16,7 +16,8 @@ PDF dosyalarını gösterir: kitaplar, formlar, slaytlar, her yerde aynı görü
 - `Alt+Left`: bir bağlantıya gitmeden önce bulunduğunuz yere geri döner
 - `F5`: sunum, bütün ekranda birbiri ardına sayfalar; `Escape` onu bitirir
 - `Ctrl+P`: belgeyi yazdırır, bakınız [Yazdırma](print.md)
-- `Ctrl+S`: doldurduklarınızı kaydeder; `Ctrl+Shift+S` bir kopya kaydeder
+- `Ctrl+H`, `Ctrl+U`, `Ctrl+K`: seçtiğiniz sözcükleri vurgular, altını çizer, üstünü çizer
+- `Ctrl+S`: doldurduklarınızı ya da yazdıklarınızı kaydeder; `Ctrl+Shift+S` bir kopya kaydeder
 
 Her belge bıraktığınız sayfada açılır. Dosyası değiştiğinde pencere yenisini gösterir.
 
@@ -30,11 +31,36 @@ kutuyu işaretler, `Enter` bir satırı bitirir. `Ctrl+Z` en son yaptığınız�
 Siz kaydedene kadar dosyada hiçbir şey yoktur. Pencere, kaydedilmemiş bir şeyle kapanmadan önce sorar. Bir formu
 kaydetmeden de yazdırabilirsiniz.
 
-Toplamlar hesaplanmaz: onları kendiniz doldurun. Formu internet üzerinden gönderen bir düğme burada hiçbir şey yapmaz.
-Formu kaydedin ve dosyayı gönderin.
+Sayılar ve tarihler yazarın istediği gibi görünür. Onları istediğiniz gibi yazın: pencere birini okuyamadığında neyin
+yanlış olduğunu söyler. Olağan toplamlar siz yazarken hesaplanır. Bir formda başkaları varsa pencere onları kendiniz
+doldurmanız gerektiğini söyler.
+
+Formu internet üzerinden gönderen bir düğme burada hiçbir şey yapmaz. Formu kaydedin ve dosyayı gönderin.
 
 Belgeyi biri imzaladıysa pencere ilk değişiklikten önce sorar, çünkü ondan sonra imza geçersiz olabilir. Kimi yazarlar
 formlarının doldurulmasına izin vermez; pencere bunu söyler.
+
+## Notlar
+
+Sözcükleri fareyle seçin ve `Ctrl+H` tuşlarına basın. Kalemli düğmede dahası var: notlu bir kâğıt, sayfaya yazdığınız
+sözcükler ve çizim. Renkleri de o değiştirir. Seçmek için bir nota tıklayın; okumak için `Enter`, kaldırmak için
+`Delete` tuşuna basın.
+
+Bütün notların listesi yandadır. Belgeyi kaydettiğinizde belgede kalırlar, böylece başkaları da onları görür.
+
+## İmzalama
+
+“Dosya” menüsündeki “İmzala…” imzanızı belgeye koyar. Olması gereken yere tıklayın ya da `Enter` tuşuna basın. İlk
+seferinde imzanızı oluşturursunuz: bir ad ve bir parola. Bir sertifika kurumu size dosya olarak bir imza verdiyse
+(`.p12` ya da `.pfx`) onu alın. Bir kopyasını ve parolayı saklayın: bunları size kimse geri veremez.
+
+Biri bir belgeyi imzaladıysa sayfanın üstündeki bir satır kim olduğunu ve imzanın doğru olup olmadığını söyler.
+“İmzalar…” altında belgenin ne zaman imzalandığını, sonradan neyin değiştirildiğini ve belgenin o zamanki halini
+görürsünüz.
+
+Bir imzaya herkes herhangi bir ad yazabilir. Her imzanın bir numarası vardır: kişiye numarasını sorun, örneğin
+telefonla, ve ikisini karşılaştırın. Sonra bu imzayı tanıdığınızı söyleyin. Birinin imzasını geri çekip çekmediği
+denetlenmez.
 
 ## Açması güvenli
 
@@ -44,7 +70,8 @@ sonra açılır.
 
 ## Henüz yapamadıkları
 
-Not yazmaz ve imzalayamaz.
+Sayfalarda ne olduğunu ya da hangi sayfaların bulunduğunu değiştirmez. Kartlardaki anahtarlar imzalamak için
+kullanılamaz.
 
 Terminalde [pdftotext](../commands/pdftotext.md) bir belgenin metnini yazar, [pdfinfo](../commands/pdfinfo.md) onun
 hakkında bilinenleri söyler, [pdftoppm](../commands/pdftoppm.md) ise sayfalarının resimlerini yapar.
