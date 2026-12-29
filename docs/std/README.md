@@ -9,8 +9,8 @@ These modules come with OMG. A program imports what it needs, under a name of it
 import "std/str" as str
 import "std/list" as list
 
-emit str.wrap("The quick brown fox jumps over the lazy dog.", 20)[0]    # The quick brown fox
-emit list.sort(["pear", "apple", "fig"])                                # [apple, fig, pear]
+emit str.pad_left("7", 3, "0")                # 007
+emit list.sort(["pear", "apple", "fig"])      # ["apple", "fig", "pear"]
 ```
 
 To look for something: [all of it on one page](all.md). What needs no import, such as `length`,
@@ -31,9 +31,11 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/set`](set.md) | Sets: things without an order that matters, each at most once. |
 | [`std/heap`](heap.md) | Queues in which the most urgent comes first, and the largest few of many. |
 | [`std/math`](math.md) | More to calculate with. |
+| [`std/decimal`](decimal.md) | Exact numbers with digits behind the point, for money and everything else that is counted in tens. |
 | [`std/random`](random.md) | Numbers, choices and words that nobody can foresee. |
 | [`std/regex`](regex.md) | Searching texts for a pattern. |
 | [`std/bytes`](bytes.md) | Bytes as text (hex, Base64), and numbers in files and packets. |
+| [`std/text`](text.md) | Working with whole texts: what changed between two, the words of a command line, an order for names with numbers, the word that was probably meant, sizes and times for people. |
 | [`std/unicode`](unicode.md) | Letters of all scripts. |
 
 ## Files, programs and the terminal
@@ -41,10 +43,14 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | Module | What it is for |
 | --- | --- |
 | [`std/files`](files.md) | Reading and writing files, and folders with everything in them. |
+| [`std/io`](io.md) | Reading and writing piece by piece. |
 | [`std/path`](path.md) | Taking paths of files apart and putting them together. |
 | [`std/cli`](cli.md) | What a program is told on the command line. |
 | [`std/term`](term.md) | Colours, tables and questions in a terminal. |
 | [`std/process`](process.md) | Run other programs, feed them, and keep what they say. |
+| [`std/log`](log.md) | What a program tells about its work, for whoever runs it. |
+| [`std/config`](config.md) | The settings of a program: what is usual, a file, and the environment, which wins. |
+| [`std/errors`](errors.md) | Taking an error apart. |
 | [`std/test`](test.md) | Checks for your own programs. |
 
 ## Dates
@@ -61,6 +67,7 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/json`](json.md) | Reading and writing JSON (RFC 8259). |
 | [`std/csv`](csv.md) | Tables as text, as spreadsheets save and open them (CSV, RFC 4180). |
 | [`std/toml`](toml.md) | Settings that people write by hand (TOML 1.0). |
+| [`std/ini`](ini.md) | Settings in lines with `name = value` below `[section]`, as many programs have them. |
 | [`std/url`](url.md) | Addresses of the web, taken apart and put together. |
 | [`std/crypto`](crypto.md) | Checksums, and proof that a message is from somebody who knows a secret. |
 | [`std/html`](html.md) | HTML, read as a browser reads it. |

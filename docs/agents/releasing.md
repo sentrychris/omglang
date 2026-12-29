@@ -2,7 +2,7 @@
 
 A release is a tag `vX.Y.Z` on `main`. Pushing the tag starts
 [`.github/workflows/release.yml`](../../.github/workflows/release.yml),
-which builds the files, tries them on Linux (x86-64 and ARM), Windows and macOS, and only
+which builds the files, tries them on Linux and macOS (x86-64 and ARM) and Windows, and only
 then puts them on a GitHub release.
 
 **Pushing a version tag publishes.** People can download the result
@@ -15,17 +15,21 @@ only when the maintainer has said so for this version.
 
 | File | For |
 | ---- | --- |
-| `omg-VERSION-linux-x64.tar.gz` | Linux x86-64: `bin/omg`, the runtime and standard library it needs beside it, the examples |
+| `omg-VERSION-linux-x64.tar.gz` | Linux x86-64: `bin/omg`, [`omg-pkg`](../13-packages.md), [`omg-lsp`](../../tools/lsp/README.md) for editors, [`omg-debug`](../../tools/debugger/README.md), the runtime and standard library they need beside them, the examples |
 | `omg-VERSION-linux-arm64.tar.gz` | Linux on 64-bit ARM: the same |
 | `omg-VERSION-macos-arm64.tar.gz` | macOS on Apple's processors: the same |
 | `omg-VERSION-macos-x64.tar.gz` | macOS on Intel's processors: the same |
 | `omg-VERSION-windows-x64.zip` | Windows x86-64: the same with `bin/omg.exe` |
-| `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile |
+| `omg-VERSION-windows-arm64.zip` | the same for Windows on 64-bit ARM |
+| `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile, and `omg-debug.c`, another one for who wants the debugger. `omg-pkg` and `omg-lsp` are bytecode there, started by scripts |
+| `omglang_VERSION_{amd64,arm64}.deb` | Debian, Ubuntu and what is made from them: the archive for Linux as a package |
+| `omglang-VERSION.{x86_64,aarch64}.rpm` | Fedora, openSUSE and the like: the same |
 | `omg-os-VERSION.zip` | OMG OS with its desktop and programs: `omgos.vhd` and the scripts that start it in QEMU and VirtualBox. 180 MB, and 768 unpacked |
 | `omg-os-kernel-VERSION.zip` | The same with the kernel and its console alone |
 | `omg-language-support-N.vsix` | the VS Code extension |
 | `SHA256SUMS` | checksums of the files above |
 | `notes.md` | the text of the release. Not uploaded as a file |
+| `publish/` | what other places want to know of this release, [below](#winget-homebrew-and-the-others). Not uploaded either |
 
 `VERSION` is the one in `src/omg.omg`, which `omg --version` prints. The
 extension has its own, in `vscode/package.json`, because it changes at
@@ -35,9 +39,16 @@ In the repository `std/ui` finds the files that it is made of in `tools/`. In a 
 in `bin/tools/`, picked out by `scripts/imports.omg`, with those fonts of `tools/draw/fonts` that
 windows are written in. So `bin/std/ui.omg` is in a release and not in the `bin/` of the repository.
 
+`beside` in the script puts a program into the archives, and says for which systems.
+
+Beside `omg-pkg` lies `packages.toml`, the public lists of packages that it
+knows without being told. It comes from `tools/pkg/packages.toml`, and
+holds only a comment until there is a list
+([how one is set up](../14-keeping-a-list.md)).
+
 The script builds a clean export of the last commit in a fixed folder,
 so the same commit gives the same bytes on any Linux x86-64 machine with
-the same `tar`, `gzip` and `zip`. Two things are exceptions: the extension, and the
+the same `tar`, `gzip`, `zip`, `dpkg-deb` and `rpmbuild` (`apt install rpm`). Two things are exceptions: the extension, and the
 number that the file system of OMG OS takes by chance.
 
 ## Steps
@@ -72,12 +83,43 @@ number that the file system of OMG OS takes by chance.
 
    An agent in a container of claude.ai cannot push tags; the maintainer has to.
 
+6. **Keep its programs.** After the tag, on the next branch: put the conformance programs of the version into
+   [`tests/kept/`](../../tests/kept/README.md), so that later ones have to do the same with them.
+
 The workflow stops before it builds anything if the tag is not the
 version in `src/omg.omg`, is not on `main`, or if CI has not passed on
 `main` for that commit. It stops before it publishes if a file does not
-work on one of the four systems, or if the changelog has nothing for the
+work on one of the five systems, or if the changelog has nothing for the
 version. A version with a dash, such as `0.3.0-beta.1`, becomes a
 pre-release.
+
+## winget, Homebrew and the others
+
+`scripts/packages.sh lists` writes `dist/publish/` from the checksums of a release. For one that
+is out already, put its `SHA256SUMS` into a folder and name that:
+
+```sh
+mkdir out && curl -fsSL -o out/SHA256SUMS https://github.com/sentrychris/omglang/releases/download/vX.Y.Z/SHA256SUMS
+scripts/packages.sh lists out
+```
+
+It sends nothing anywhere. Each of these places belongs to somebody else and wants an account, so
+the maintainer publishes there, or says that an agent may. **Nothing has been published in any of them
+yet**, so no page tells people to use them.
+
+| For | What is done with it |
+| --- | --- |
+| winget (Windows) | a pull request to [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) that adds `winget/*` as `manifests/o/OMGLang/OMG/X.Y.Z/`. Whoever opens it signs Microsoft's agreement for contributors once. Then: `winget install OMGLang.OMG` |
+| Homebrew (macOS, Linux) | a public repository `sentrychris/homebrew-omg` with `omglang.rb` in `Formula/`. Then: `brew install sentrychris/omg/omglang`. Homebrew's own collection takes only what it can build from source |
+| Scoop (Windows) | a public repository `sentrychris/scoop-omg` with `omglang.json` in `bucket/`. Then: `scoop bucket add omg https://github.com/sentrychris/scoop-omg` and `scoop install omglang` |
+| Arch Linux | `aur/PKGBUILD` and `aur/.SRCINFO` pushed to `ssh://aur@aur.archlinux.org/omglang-bin.git`, with an account there. Then: `yay -S omglang-bin` |
+| Debian, Ubuntu, Fedora | nothing: people take the `.deb` or `.rpm` of the release. Places that keep them up to date by themselves (Launchpad, Copr) want an account and build from source |
+
+`omglang` is the name of the package everywhere, `omg` the command. `scripts/check-packages.sh`
+installs all of these on GitHub's machines with the programs people use, starts `omg`, and takes them
+away again. The installers with one line, `scripts/install.sh` and `scripts/install.ps1`, are not
+in a release: people get them from `main`, so a change to them reaches everybody at once.
+`tests/install.sh` tries them.
 
 ## When it goes wrong
 
@@ -96,9 +138,10 @@ pre-release.
 scripts/release.sh --draft     # --draft: notes from "Unreleased" if there is no heading yet
 scripts/check-release.sh       # unpack dist/ and use it like a download
 scripts/check-release.sh --c   # the C archive, on Linux too
+scripts/check-packages.sh --yes   # installs the packages on this computer and removes them again
 ```
 
 `scripts/check-release.sh` boots the OS image if QEMU is installed.
 `--no-extension` leaves out the only part that needs node and the
-network. A pull request that touches what a release is made with runs the
+network, `--no-os` OMG OS, which takes most of the time. A pull request that touches what a release is made with runs the
 workflow as a dry run by itself.

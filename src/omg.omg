@@ -9,13 +9,15 @@
 #   omg <file.omg> [args...]           Compile and run
 #   omg <file.omgb> [args...]          Run precompiled bytecode
 #   omg --profile <file> [args...]     Run, and say where the time went
+#   omg --cover <file> [args...]       Run, and say which statements never ran
 #   omg -e | --eval <code> [args...]   Evaluate an inline OMG snippet
 #   omg --fmt [--check] <file.omg>...  Format OMG source files
-#   omg --test [path...]               Discover and run *_test.omg files
+#   omg --test [--only TEXT] [--all] [path...]   Run the tests in *_test.omg files
 #   omg --compile <in.omg> <out.omgb>  Compile to bytecode (no run)
 #   omg --check <file.omg>             Static-check without running
 #   omg --build <in.omg> [<out>]       Build a native executable
-#       [--target linux-x64 | linux-arm64 | macos-arm64 | macos-x64 | windows-x64 | c] [--debug | --steps] [--raw]
+#       [--target linux-x64 | linux-arm64 | macos-arm64 | macos-x64 | windows-x64 | windows-arm64 | c]
+#       [--debug | --steps] [--window | --raw]
 #   omg --build --many <list> <out>    Several programs in one executable
 #   omg --emit-c [--raw] <in> <out.c>  Write the program as C source
 #   omg --emit-js <in> <out.js>        Write the program as JavaScript
@@ -30,6 +32,7 @@
 #   vm.omg           runs bytecode (what `omg file.omg` uses)
 #   bytecode.omg     reads a .omgb file back in
 #   profile.omg      adds up where the time went  (--profile)
+#   cover.omg        adds up which statements ran  (--cover)
 #   needed.omg       leaves out what a program cannot reach, for the next four
 #   native-x64.omg   bytecode -> x86-64 executable  (--build)
 #   native-c.omg     bytecode -> C     (--emit-c, --build --target c)
@@ -45,6 +48,7 @@ import "flow.omg" as flow
 import "vm.omg" as vm
 import "bytecode.omg" as bc
 import "profile.omg" as prof
+import "cover.omg" as cover
 import "backends/needed.omg" as needed
 import "backends/native-c.omg" as ncc
 import "typing.omg" as typing
@@ -56,6 +60,9 @@ import "backends/native-x64.omg" as nx
 # banner. (The frozen Rust runtime has its own copy in rust/Cargo.toml,
 # which stays at the version it was frozen at.)
 alloc VERSION := "0.3.0"
+
+# Where somebody reads on who has nothing but the program.
+alloc GUIDE := "https://github.com/sentrychris/omglang/tree/main/docs/guide"
 
 # === Path / string helpers ================================================
 
@@ -254,6 +261,38 @@ proc write_out(path: String, mode: String, what: String | [Int]) {
     or_say("write", path, step)
 }
 
+# The same for a program, which may be running: the new one is written beside it and then
+# takes its name. So who starts it meanwhile gets the old one or the new one and never a
+# half, and the old one stays when the disk is full. What a link leads to, a device, and a
+# file in a folder where we may not make one are written themselves.
+proc write_program(path: String, what: List) {
+    alloc there := file_info(path)
+    alloc new := path
+    if there == none or there.kind == "file" {
+        alloc cut := length(path)
+        loop cut > 0 and path[cut - 1] != "/" and (path[cut - 1] != "\\" or not on_windows()) { cut := cut - 1 }
+        new := f"{path[:cut]}.omg-{getpid()}.new"
+        try { file_close(file_open(new, "xb")) } except err { new := path }
+    }
+    proc step() {
+        try {
+            # macOS remembers what it knows of the signature of a file when that is
+            # written once more, and then stops the program. A new file has none of it.
+            if new == path and on_macos() and there != none and there.kind != "other" { file_remove(path) }
+            alloc h := file_open(new, "wb")
+            try { file_write(h, what) } finally { file_close(h) }
+            # rwxr-xr-x, for both systems: Wine and WSL want it on an .exe as
+            # well. Nothing to do when the file is written on Windows.
+            try { chmod(new, 493) } except err { }
+            if new != path { file_rename(new, path) }
+        } except err {
+            if new != path { try { file_remove(new) } except again { } }
+            raise()
+        }
+    }
+    or_say("write", path, step)
+}
+
 # === Run a program (fresh state) =========================================
 
 proc seed_vm_globals(hosted_args: [String], hosted_module_file: String) {
@@ -282,9 +321,18 @@ proc absolute_normalised(file: String): String {
 # `omg --vm` interprets the program.
 alloc use_vm := false
 
-# The socket that omg --profile listens at, if this is the process that
-# it started to run the program.
-alloc profile_to := none
+cc.raw_names_are(nx.RW_INTRINSICS)
+
+# Where omg --profile listens, if this is the process that it started to run
+# the program.
+alloc profile_at: String? := none
+
+# For omg --cover. In the process of the program: where to leave which statements ran, the
+# beginning of the names of two files. In the one that watches: what was asked for.
+alloc cover_to := ""
+alloc cover_std := false       # also the modules of std/
+alloc cover_lcov := ""         # a file for the report in the format of lcov
+alloc cover_least := 0         # with less than that many percent it fails
 
 # Where the runtime of this process is, or none if it is not one that
 # programs can run on.
@@ -313,22 +361,22 @@ proc dynamic_linker(target: String): String? {
     return none
 }
 
-# A program that loads shared libraries needs the system's C library in
-# its process on Linux, and omg has none. So it is built, in memory, and
-# this process becomes it. Returns if that cannot be done.
-proc run_with_libraries(parsed: List, argv: [String]) {
+# A program that loads shared libraries needs the system's C library in its
+# process on Linux, and omg has none. So this process becomes omg once more, now
+# started by the dynamic linker, and begins again with the same arguments. Returns
+# if there is no need for that, or if it cannot be done; ffi_open then says so.
+proc start_with_libraries() {
     alloc target := own_platform()
+    if not has_key(LINKERS, target) { return }
     alloc linker := dynamic_linker(target)
-    if linker == none {
-        return false
-    }
-    nx.set_linker(linker)
-    alloc image := nx.generate_with(parsed, machine_runtime(target), target, argv[0], argv)
+    if linker == none { return }
     try {
-        call_builtin("native_exec", [image])
-    } except err {
-        return false
-    }
+        if call_builtin("native_libraries", []) { return }
+        alloc h := file_open(own_exe(), "rb")
+        alloc image := file_read(h)
+        file_close(h)
+        if nx.with_libraries(image, linker) { call_builtin("native_exec", [image, own_exe()]) }
+    } except err { }
 }
 
 # Run `parsed` (bytecode as bc.parse_bytecode gives it) as machine code
@@ -341,14 +389,13 @@ proc run_as_machine_code(parsed: List, argv: [String]): Bool {
     if host == none {
         return false
     }
-    if nx.uses_libraries(parsed) and profile_to == none and has_key(LINKERS, own_platform()) {
-        run_with_libraries(parsed, argv)
-    }
+    if nx.uses_libraries(parsed) { start_with_libraries() }
     alloc size := nx.generate_hosted(parsed, host, argv, own_platform())
     try {
         alloc at := call_builtin("native_place", [size])
         alloc parts := nx.hosted_parts(at)
-        if profile_to != none {
+        if profile_at != none {
+            alloc profile_to := prof.connect(profile_at)
             alloc text := string_bytes(nx.hosted_map(at, host) + "\n")
             alloc sent := 0
             loop sent < length(text) {
@@ -358,7 +405,7 @@ proc run_as_machine_code(parsed: List, argv: [String]): Bool {
         }
         call_builtin("native_start", [at, parts[0], parts[1], parts[2]])
     } except err {
-        if profile_to != none {
+        if profile_at != none {
             exit_with_error("omg --profile: " + err)
         }
         return false
@@ -428,14 +475,19 @@ proc in_name(c: String): Bool {
 # hosted program's `args[1..]`.
 proc run_source_text(src: String, file_label: String, forward_args: [String]) {
     proc step() {
+        if cover_to != "" { cc.cover_into(cover_to + ".ran", cover_std) }
         return cc.compile_parts(src, file_label)
     }
     alloc compiled := compile_guarded(step, file_label, src)
+    if cover_to != "" {
+        cover.write_points(cover_to, [[file, cc.line_in(place), cc.column_in(place)] for [file, place] in cc.covered_points()])
+    }
     alloc parsed := bc.from_compiler(compiled)
     no_raw_mode(parsed, file_label)
     if use_vm == false {
         run_as_machine_code(needed.only_needed(parsed), [file_label] + forward_args)
     }
+    if nx.uses_libraries(parsed) { start_with_libraries() }
     vm.vm_reset()
     vm.vm_extend_code(cc.cc_decode_floats(compiled[0]))
     install_funcs_list(compiled[1])
@@ -459,9 +511,11 @@ proc run_omg_source(file: String, forward_args: [String]) {
 
 # Run a precompiled .omgb directly.
 proc run_omgb(file, forward_args: [String]) {
+    alloc program := bytecode_in(file, bc.parse_bytecode)
     if use_vm == false {
-        run_as_machine_code(needed.only_needed(bytecode_in(file, bc.parse_bytecode)), [file] + forward_args)
+        run_as_machine_code(needed.only_needed(program), [file] + forward_args)
     }
+    if nx.uses_libraries(program) { start_with_libraries() }
     alloc parsed := bytecode_in(file, vm.parse_bytecode)
     vm.vm_reset()
     vm.vm_set_helpers(none, cc.cc_nearest)
@@ -752,7 +806,7 @@ proc default_target(): String {
 # source in some files, compiled here as one unit each time: that takes about
 # a tenth of a second and leaves no second copy to fall out of date.
 proc machine_runtime(target: String): List {
-    alloc parts := ["core", "float", "builtins", target == "windows-x64" ? "windows" : "linux"]
+    alloc parts := ["core", "float", "builtins", "coroutines", starts_with(target, "windows-") ? "windows" : "linux"]
     if ends_with(target, "-arm64") { append(parts, "elementary") }
     if target == "macos-arm64" or target == "macos-x64" { append(parts, "macos") }
     alloc text := ""
@@ -770,7 +824,7 @@ proc machine_runtime(target: String): List {
 # --build for MACHINES: bytecode straight to machine code and from there to an
 # ELF or PE file, all in this process.
 proc build_native(in_path: String, out_path: String, target: String, debug: Bool) {
-    if target == "windows-x64" and ends_with(out_path, ".exe") == false and ends_with(out_path, ".EXE") == false {
+    if starts_with(target, "windows-") and ends_with(out_path, ".exe") == false and ends_with(out_path, ".EXE") == false {
         out_path := out_path + ".exe"
     }
     alloc parsed := ordinary_bytecode_for("--build", in_path, debug)
@@ -779,13 +833,7 @@ proc build_native(in_path: String, out_path: String, target: String, debug: Bool
         nx.set_linker(dynamic_linker(target) ?? LINKERS[target][0])
     }
     alloc image := nx.generate(parsed, runtime, target, in_path)
-    # macOS remembers what it knows of the signature of a file when that is
-    # written once more, and then stops the program. A new file has none of it.
-    if (target == "macos-arm64" or target == "macos-x64") and file_exists(out_path) { file_remove(out_path) }
-    write_out(out_path, "wb", image)
-    # rwxr-xr-x, for both systems: Wine and WSL want it on an .exe as
-    # well. Nothing to do when the file is written on Windows.
-    try { chmod(out_path, 493) } except err { }
+    write_program(out_path, image)
     emit "built: " + out_path
 }
 
@@ -796,8 +844,7 @@ proc build_raw(in_path, out_path, target, debug: Bool) {
     alloc parsed := bytecode_for("--build", in_path, debug)
     proc image() { return nx.generate_raw(parsed, target) }
     alloc made := raw_or_exit("--build --raw", image)
-    write_out(out_path, "wb", made)
-    try { chmod(out_path, 493) } except err { }
+    write_program(out_path, made)
     emit "built: " + out_path
 }
 
@@ -832,14 +879,19 @@ proc on_arm64(): Bool {
     }
 }
 
-proc is_debug_there(debug: Bool, target: String) {
-    if debug and (target in ["linux-x64", "linux-arm64", "windows-x64"]) == false {
-        exit_with_error("omg --build --debug: only linux-x64, linux-arm64 and windows-x64 are supported, not " + target)
-    }
+# The targets that are machine code made here.
+alloc MACHINES := ["linux-x64", "linux-arm64", "macos-arm64", "macos-x64", "windows-x64", "windows-arm64"]
+
+proc machines_named(last: String): String {
+    alloc n := length(MACHINES) - 1
+    return list_join(MACHINES[0:n], ", ") + last + MACHINES[n]
 }
 
-# The targets that are machine code made here.
-alloc MACHINES := ["linux-x64", "linux-arm64", "macos-arm64", "macos-x64", "windows-x64"]
+proc is_debug_there(debug: Bool, target: String) {
+    if debug and (target in MACHINES) == false {
+        exit_with_error("omg --build --debug: only " + machines_named(" and ") + " are supported, not " + target)
+    }
+}
 
 proc words_of(text: String): [String] {
     alloc words := []
@@ -858,7 +910,7 @@ proc build_aot(in_path: String, out_path: String, target: String, debug: Bool) {
         return build_native(in_path, out_path, target, debug)
     }
     if target != "c" {
-        exit_with_error("omg --build: unknown target '" + target + "' (linux-x64, linux-arm64, macos-arm64, macos-x64, windows-x64 or c)")
+        exit_with_error("omg --build: unknown target '" + target + "' (" + list_join(MACHINES, ", ") + " or c)")
     }
     alloc win := on_windows()
     alloc tmp_c := "/tmp/omg-aot-" + getpid() + ".c"
@@ -867,8 +919,9 @@ proc build_aot(in_path: String, out_path: String, target: String, debug: Bool) {
     # (omg_eq, omg_index, omg_dict_find, etc.) — these are tiny inline
     # routines that compound when hot. CFLAGS comes behind it, as it does
     # with other tools: CFLAGS=-O0 builds in a fraction of the time, for a
-    # program that is run once.
-    alloc optimised := ["-O3", "-w"] + words_of(env_get("CFLAGS") ?? "")
+    # program that is run once. (Calls at the end of a proc stay without a
+    # stack from -O1 on: gcc does that by itself from -O2.)
+    alloc optimised := ["-O3", "-foptimize-sibling-calls", "-w"] + words_of(env_get("CFLAGS") ?? "")
     alloc flags := optimised + [tmp_c, "-o", out_path, "-lm", "-ldl"]
     if on_macos() {
         # The stack that the other systems give a program at its start.
@@ -972,6 +1025,7 @@ proc disasm_op_name(tag: String): String {
     if tag == "POP_BLOCK"       { return "PopBlock"       }
     if tag == "RAISE"           { return "Raise"          }
     if tag == "EXPECT"          { return "Expect"         }
+    if tag == "HAS_OBJECT"      { return "HasObject"      }
     if tag == "MAKE_FUNC"       { return "MakeFunc"       }
     return tag
 }
@@ -1029,8 +1083,9 @@ proc disasm_instr(instr: List): String {
         }
         return op + "(false)"
     }
-    # Operand-less ops carry a `false` payload (see bytecode.omg's tagged0).
-    if arg == false {
+    # Operand-less ops carry a `false` payload (see bytecode.omg's tagged0). In code that
+    # comes from the compiler as it is, an operator can have a mark there for the compiler.
+    if arg == false or arg == true or tag == "ADD" {
         return op
     }
     # String-typed payloads need quoting; numeric ones stay bare.
@@ -1220,41 +1275,10 @@ proc repl_is_value(source: String): List {
     }
 }
 
-# A value as it is written in a program, so that "1" and 1 can be told apart. Lists that
-# hold themselves end at a depth that nobody reads.
-proc repl_shown(value, depth: Int): String {
-    alloc kind := type_of(value)
-    if kind == 0 { return "none" }
-    if kind == 4 { return repl_quoted(value) }
-    if kind != 5 and kind != 6 { return "" + value }
-    if kind == 6 and has_key(value, "__new__") { return "<class " + value.__name__ + ">" }
-    if depth > 8 { return "..." }
-    if kind == 6 and has_key(value, "__class__") {
-        return value.__class__.__name__ + " " + repl_shown({k: v for k, v in value if k != "__class__"}, depth)
-    }
-    if kind == 5 { return "[" + list_join([repl_shown(v, depth + 1) for v in value], ", ") + "]" }
-    return "{" + list_join([(repl_is_name(k) ? k : repl_quoted(k)) + ": " + repl_shown(v, depth + 1) for k, v in value], ", ") + "}"
-}
-
 proc repl_is_name(text: String): Bool {
     if text == "" or text[0] in "0123456789" { return false }
     for c in text { if not (c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c == "_") { return false } }
     return true
-}
-
-proc repl_quoted(text: String): String {
-    alloc out := []
-    for c in text {
-        match c {
-            case "\"" { append(out, "\\\"") }
-            case "\\" { append(out, "\\\\") }
-            case "\n" { append(out, "\\n") }
-            case "\t" { append(out, "\\t") }
-            case "\r" { append(out, "\\r") }
-            else { append(out, c < " " or c == "\x7f" ? "\\x" + (ascii(c) < 16 ? "0" : "") + hex(ascii(c)) : c) }
-        }
-    }
-    return "\"" + list_join(out, "") + "\""
 }
 
 # What stands before an expression to make a statement of it.
@@ -1297,7 +1321,7 @@ proc repl_compile_and_run(source: String, can_go_on: Bool): Bool {
     if wrong != "" {
         if can_go_on and repl_misses_the_rest(wrong) { return false }
         alloc clean := compile_diagnostic(wrong)
-        emit dg.explain(clean == false ? wrong : clean, "<repl>", source)
+        emit dg.explain(clean == false ? wrong : clean, "<repl>", source, is_value ? length(REPL_BEFORE) : 0)
         return true
     }
     alloc base := repl_accum_len
@@ -1318,8 +1342,15 @@ proc repl_compile_and_run(source: String, can_go_on: Bool): Bool {
         vm.vm_unwind()
         vm.vm_clear_pending_error()
     } elif is_value {
-        alloc value := vm.vm_take_global("__value")
-        if value != none { emit repl_shown(value, 0) }
+        alloc value := vm.vm_global("__value")
+        if type_of(value) == 4 {
+            # As it is shown inside of a list: in quotes.
+            emit ("" + [value])[1:-1]
+        } elif value != none {
+            # By the program: its classes may say what their objects are as a text.
+            repl_compile_and_run("emit __value", false)
+        }
+        vm.vm_take_global("__value")
     }
     return true
 }
@@ -1349,13 +1380,27 @@ proc repl_complete(before: String): List {
     return [sorted, length(word)]
 }
 
+# What somebody finds out who types `help`.
+proc repl_help(at_terminal: Bool) {
+    emit "A line is run at once, and its value is shown:"
+    emit "  2 * 21"
+    emit "  alloc name := \"Ada\"          `name` is there from now on"
+    emit "  import \"std/str\" as str      a module of the library"
+    emit "  for i in 0..3 {              goes on until the bracket is closed"
+    if at_terminal {
+        emit "The arrow up brings back the line before, Tab completes a name, and Ctrl-C"
+        emit "forgets what was begun."
+    }
+    emit "`exit` leaves. The guide is at " + GUIDE
+}
+
 proc run_repl() {
     # Seed the VM. We don't reset because we want a single accumulating
     # state across all turns.
     seed_vm_globals([args[0]], args[0])
     vm.vm_set_helpers(none, cc.cc_nearest, cc.meant_by)
     emit "OMG " + VERSION
-    emit "Type a line of a program to run it, or `exit` to leave."
+    emit "Type a line of a program to run it, `help` for more, or `exit` to leave."
 
     alloc buffer := ""
     alloc multiline := false
@@ -1385,8 +1430,12 @@ proc run_repl() {
         loop length(trimmed) > 0 and trimmed[length(trimmed) - 1] == " " {
             trimmed := trimmed[0:length(trimmed) - 1]
         }
-        if not multiline and (trimmed == "exit" or trimmed == "quit") {
+        if not multiline and trimmed in ["exit", "quit", "exit()", "quit()"] {
             return false
+        }
+        if not multiline and trimmed in ["help", "help()", "?"] and "help" not in vm.vm_global_names() {
+            repl_help(at_terminal)
+            continue
         }
         buffer := buffer + line + "\n"
         multiline := not repl_input_complete(buffer, trimmed == "") or not repl_compile_and_run(buffer, trimmed != "")
@@ -1820,6 +1869,79 @@ proc fmt_files(argv: [String]) {
     }
 }
 
+# === --cover (which statements ran) ======================================
+
+# A name for files that go away again.
+proc temp_name(what: String): String {
+    alloc name := "omg-" + what + "-" + getpid() + "-" + time_ms()
+    for one in ["TMPDIR", "TEMP", "TMP", ""] {
+        alloc dir := one == "" ? "/tmp" : env_get(one) ?? ""
+        if dir != "" and is_dir(dir) { return dir + "/" + name }
+    }
+    return name
+}
+
+# If given[i] is an option of --cover, how many words it takes, else 0.
+proc cover_option(given: [String], i: Int): Int {
+    if given[i] == "--std" {
+        cover_std := true
+        return 1
+    }
+    if (given[i] in ["--lcov", "--at-least"]) == false or i + 1 >= length(given) { return 0 }
+    if given[i] == "--lcov" {
+        cover_lcov := given[i + 1]
+        return 2
+    }
+    try { cover_least := int(given[i + 1]) } except err: ValueError { return 0 }
+    return 2
+}
+
+# What the process of the program gets in front of its file.
+proc covered_args(base: String): [String] {
+    return ["--covered", base] + (cover_std ? ["--std"] : [])
+}
+
+# The report. Gives the exit code: `code`, or 1 when less ran than was asked for.
+proc cover_report(code: Int, tests: Bool, show: Proc): Int {
+    if length(cover.files) == 0 { return code }
+    alloc [lines, percent] := cover.report(current_dir, tests)
+    for line in lines { show(line) }
+    if cover_lcov != "" {
+        proc step() {
+            alloc h := file_open(cover_lcov, "w")
+            file_write(h, cover.lcov(current_dir, tests))
+            file_close(h)
+        }
+        or_say("write", cover_lcov, step)
+    }
+    if percent >= cover_least { return code }
+    show(f"omg --cover: {percent} percent ran, and {cover_least} were asked for")
+    return code == 0 ? 1 : code
+}
+
+# omg --cover [--std] [--lcov OUT] [--at-least N] FILE [args...]
+proc run_covered(given: [String]) {
+    alloc i := 0
+    loop i < length(given) {
+        alloc words := cover_option(given, i)
+        if words == 0 { break }
+        i := i + words
+    }
+    if i >= length(given) or given[i][:2] == "--" or ends_with(given[i], ".omgb") {
+        exit_with_error("usage: omg --cover [--std] [--lcov <out>] [--at-least <percent>] <file.omg> [args...]")
+    }
+    alloc start := test_runner_cmd(own_exe())
+    if start == false { exit_with_error("omg --cover: this omg cannot start another process") }
+    alloc base := temp_name("cover")
+    alloc code := cover.run(start + covered_args(base) + given[i:])
+    cover.add(base)
+    alloc out := file_open("/dev/stderr", "a")
+    proc show(line: String) { file_write(out, line + "\n") }
+    code := cover_report(code, false, show)
+    file_close(out)
+    exit(code)
+}
+
 # === --test (built-in test runner) =======================================
 
 proc test_skip_dir(name: String): Bool {
@@ -1901,33 +2023,131 @@ proc test_runner_cmd(exe): Bool | List {
     if length(args) > 0 and (ends_with(args[0], ".js") or ends_with(args[0], ".mjs") or ends_with(args[0], ".cjs")) {
         return [exe, args[0]]
     }
-    return [exe]
+    return use_vm ? [exe, "--vm"] : [exe]
 }
 
-proc test_run_one(runner_cmd: Bool | List, test_file): Bool {
+# The procs of a test file that are tests: at its top level, with a name that begins with `test_`
+# and that nothing else in the file says. (One that is called there runs by itself.)
+proc test_names(text: String, path: String): [String] {
+    alloc found := {}
+    alloc said := {}
+    try {
+        alloc tokens := cc.tokenize(text, path)
+        alloc deep := 0
+        for i in 0..length(tokens) {
+            alloc kind := tokens[i][0]
+            if kind == "LBRACE" { deep := deep + 1 }
+            if kind == "RBRACE" { deep := deep - 1 }
+            if kind != "ID" or tokens[i][1][:5] != "test_" { continue }
+            alloc name := tokens[i][1]
+            if deep == 0 and i > 0 and tokens[i - 1][0] == "FUNC" { found[name] := true } else { said[name] := true }
+        }
+    } except err {
+        return []                          # running it says what is wrong
+    }
+    return [name for name in dict_keys(found) if has_key(said, name) == false]
+}
+
+# A text as it is written in a program.
+proc test_quoted(text: String): String {
+    alloc out := []
+    for c in text { append(out, c == "\\" or c == "\"" ? "\\" + c : c) }
+    return "\"" + list_join(out, "") + "\""
+}
+
+# The program that runs the tests of a file, and leaves in `told` how many passed, failed and
+# were skipped, and behind that the one that runs: a test can end the program, or never end.
+proc test_program(test_file: String, only: String, all: Bool, told: String): String {
+    return list_join([
+        ";;;omg",
+        "import \"std/test\" as test",
+        "import " + test_quoted(absolute_normalised(test_file)) + " as it",
+        "proc tell(r, name) {",
+        "    alloc h := file_open(" + test_quoted(absolute_normalised(told)) + ", \"w\")",
+        "    file_write(h, \"\" + r.passed + \" \" + r.failed + \" \" + r.skipped + \" \" + name)",
+        "    file_close(h)",
+        "}",
+        "alloc r := test.run(it, " + test_quoted(only) + ", " + all + ", tell)",
+        "tell(r, \"\")",
+        "if r.failed > 0 { exit(1) }",
+        ""
+        ], "\n")
+}
+
+# What the program above has left there: [passed, failed, skipped, the test that runs or ""], or
+# none. It may be writing just now.
+proc test_counts(told: String): List? {
+    alloc text := ""
+    try { text := read_file(told) } except err { return none }
+    alloc a := str_find(text, " ")
+    alloc b := str_find(text, " ", a + 1)
+    alloc c := str_find(text, " ", b + 1)
+    if a < 0 or b < 0 or c < 0 { return none }
+    return [int(text[:a]), int(text[a + 1:b]), int(text[b + 1:c]), text[c + 1:]]
+}
+
+# After so many seconds it is said which test runs.
+alloc TEST_IS_LONG := 10
+
+# Start `argv`, and give its exit code, or -1 when one test in it took more than `limit` seconds
+# (0: as long as it likes). `it` is what is said to run where the program leaves no name in `told`.
+proc test_wait(argv: [String], told: String, limit: Int, it: String): Int {
+    alloc p := none
+    try { p := process_start(argv, {}) } except err {
+        # Under node there is only the one that waits.
+        if str_find(err, "Unsupported") < 0 { raise() }
+        return subprocess(argv)
+    }
+    alloc running := none
+    alloc since := clock_ms()
+    alloc said := false
+    loop true {
+        alloc code := process_wait(p.process, 200)
+        if code != none { return code }
+        alloc now := test_counts(told)
+        if now != running {
+            running := now
+            since := clock_ms()
+            said := false
+        }
+        alloc name := now == none or now[3] == "" ? it : now[3]
+        if limit > 0 and clock_ms() - since >= limit * 1000 {
+            process_kill(p.pid, true)
+            process_wait(p.process, 5000)
+            emit "  FAIL  " + name + ": it was not done after " + limit + " s and was stopped (--timeout <seconds>)"
+            return -1
+        }
+        if said == false and clock_ms() - since >= TEST_IS_LONG * 1000 {
+            said := true
+            emit "  ....  " + name + " has been running for " + TEST_IS_LONG + " s"
+        }
+    }
+}
+
+# Run a file with tests, and give the exit code. `args_for_it`: what omg is started with for it.
+proc test_run_one(runner_cmd: Bool | List, test_file, args_for_it: [String], told: String, limit: Int): Int {
     if runner_cmd != false {
-        alloc rc := 1
         try {
-            rc := subprocess(runner_cmd + [test_file])
+            return test_wait(runner_cmd + args_for_it, told, limit, test_file)
         } except err {
             emit err
-            return false
+            return 1
         }
-        return rc == 0
     }
-    # Fallback when executable_path() is unavailable: run in-process.
-    alloc src := false
+    return test_run_here(test_file, args_for_it) ? 0 : 1
+}
+
+proc test_run_here(test_file, args_for_it: [String]): Bool {
+    # Where executable_path() is not known it runs in this process.
+    alloc whole := length(args_for_it) == 1
+    alloc src := ""
     try {
-        src := read_file(test_file)
+        src := whole ? read_file(test_file) : args_for_it[1]
     } except err {
         emit err
         return false
     }
-    if src == false {
-        emit "ModuleImportError: cannot read '" + test_file + "'"
-        return false
-    }
-    alloc abs_file := absolute_normalised(test_file)
+    alloc abs_file := whole ? absolute_normalised(test_file) : "<eval>"
     cc.compile_reset()
     alloc compiled := false
     try {
@@ -1956,41 +2176,97 @@ proc test_run_one(runner_cmd: Bool | List, test_file): Bool {
     return true
 }
 
-proc run_tests(paths: [String]) {
+# omg --test [--only TEXT] [--all] [--timeout SECONDS] [--cover and its options] [path...]
+proc run_tests(given: [String]) {
+    alloc covered := false
+    alloc only := ""
+    alloc all := false
+    alloc limit := 600
+    alloc paths := []
+    alloc i := 0
+    loop i < length(given) {
+        if given[i] == "--timeout" and i + 1 < length(given) {
+            i := i + 1
+            try { limit := int(given[i]) } except err { limit := -1 }
+            if limit < 0 { exit_with_error("omg --test: --timeout takes whole seconds, or 0 for no limit, not '" + given[i] + "'") }
+        } elif given[i] == "--all" {
+            all := true
+        } elif given[i] == "--only" and i + 1 < length(given) {
+            i := i + 1
+            only := given[i]
+        } elif given[i] == "--cover" {
+            covered := true
+        } elif covered and cover_option(given, i) > 0 {
+            i := i + cover_option(given, i) - 1
+        } elif given[i][:2] == "--" {
+            exit_with_error("usage: omg --test [--only TEXT] [--all] [--timeout <seconds>] [--cover [--std] [--lcov <out>] [--at-least <percent>]] [path...]")
+        } else {
+            append(paths, given[i])
+        }
+        i := i + 1
+    }
     alloc files := test_collect_files(paths)
-    alloc total := length(files)
-    if total == 0 {
+    if length(files) == 0 {
         emit "no test files found"
         return false
     }
     alloc runner_cmd := test_runner_cmd(own_exe())
+    if covered and runner_cmd == false { exit_with_error("omg --cover: this omg cannot start another process") }
+    # Where the process of a file leaves how many of its tests passed.
+    alloc told := temp_name("test")
+    # Of all files. One without such procs is a test itself.
     alloc passed := 0
     alloc failed := 0
+    alloc skipped := 0
     alloc total_ms := 0
-    alloc i := 0
-    loop i < total {
-        alloc f := files[i]
-        alloc t0 := time_ms()
-        alloc ok := test_run_one(runner_cmd, f)
-        alloc dt := time_ms() - t0
-        if dt < 0 {
-            dt := 0
+    for f in files {
+        alloc text := ""
+        try { text := read_file(f) } except err { text := "" }
+        alloc names := [name for name in test_names(text, f) if str_find(name, only) >= 0]
+        if length(names) == 0 and str_find(f, only) < 0 { continue }
+        alloc began := time_ms()
+        alloc what := length(names) == 0 ? [f] : ["-e", test_program(f, only, all, told)]
+        alloc code := test_run_one(runner_cmd, f, covered ? covered_args(told) + what : what, told, limit)
+        alloc ok := code == 0
+        if covered { cover.add(told) }
+        alloc ms := time_ms() - began
+        if ms < 0 { ms := 0 }
+        total_ms := total_ms + ms
+        alloc counts := length(names) == 0 ? none : test_counts(told)
+        if file_exists(told) { file_remove(told) }
+        alloc many := ""
+        if counts != none and counts[3] != "" {
+            # The program is not there any more, and this test had not come to its end.
+            ok := false
+            if code >= 0 { emit "  FAIL  " + counts[3] + ": it ended the program, with exit code " + code }
+            counts[1] := counts[1] + 1
+            alloc left := length(names) - counts[0] - counts[1] - counts[2]
+            if left > 0 { emit "        " + left + (left == 1 ? " test" : " tests") + " after it did not run" }
+        } elif counts == none and length(names) > 0 and ok {
+            ok := false
+            emit "  FAIL  " + f + ": the program ended with exit code 0 before its tests began"
         }
-        total_ms := total_ms + dt
-        if ok {
-            passed := passed + 1
-            emit "  PASS  " + f + " (" + dt + " ms)"
+        if counts != none {
+            many := counts[0] + counts[1] + counts[2]
+            many := "" + many + (many == 1 ? " test, " : " tests, ")
         } else {
-            failed := failed + 1
-            emit "  FAIL  " + f + " (" + dt + " ms)"
+            counts := ok ? [1, 0, 0] : [0, 1, 0]
         }
-        i := i + 1
+        passed := passed + counts[0]
+        failed := failed + counts[1]
+        skipped := skipped + counts[2]
+        emit (ok ? "  PASS  " : "  FAIL  ") + f + " (" + many + ms + " ms)"
     }
     emit "---"
-    emit "" + total + " test(s): " + passed + " passed, " + failed + " failed (" + total_ms + " ms)"
-    if failed > 0 {
-        exit(1)
+    alloc more := skipped > 0 ? ", " + skipped + " skipped" : ""
+    emit "" + (passed + failed + skipped) + " test(s): " + passed + " passed, " + failed + " failed" + more + " (" + total_ms + " ms)"
+    alloc code := failed > 0 ? 1 : 0
+    if covered {
+        emit ""
+        proc show(line: String) { emit line }
+        code := cover_report(code, true, show)
     }
+    if code > 0 { exit(code) }
 }
 
 # === Usage ===============================================================
@@ -2003,21 +2279,32 @@ proc usage() {
     emit "  omg --vm <file> [args...]           The same on the bytecode interpreter"
     emit "  omg --profile <file> [args...]      Run, and say where the time went"
     emit "      [--stacks <out>]                and write every stack of calls to a file"
+    emit "  omg --cover <file> [args...]        Run, and say which statements never ran"
+    emit "      [--lcov <out>]                  also as a file for editors and services"
+    emit "      [--at-least <percent>]          fail when less of the program ran"
+    emit "      [--std]                         tell of the standard library too"
     emit "  omg -e | --eval <code> [args...]    Evaluate an inline OMG snippet"
     emit "  omg --fmt [--check] <file.omg>...   Format OMG source files"
-    emit "  omg --test [path...]                Discover and run *_test.omg files"
+    emit "  omg --test [path...]                Run the tests in *_test.omg files: procs whose"
+    emit "      [--only <text>] [--all]         names begin with test_. Only those with this text"
+    emit "                                      in their names; say what passed too"
+    emit "      [--timeout <seconds>]           stop a test that takes longer (600; 0 for never)"
+    emit "      [--cover]                       and say which statements no test ran. The"
+    emit "                                      options of --cover may follow"
     emit "  omg --compile <in.omg> <out.omgb>   Compile to bytecode (no run)"
     emit "  omg --check <file.omg>              Static-check without running"
     emit "  omg --build <in.omg> [<out>]        Build a native executable"
     emit "      [--target <t>]                  for linux-x64, linux-arm64,"
-    emit "                                      macos-arm64, macos-x64 or"
-    emit "                                      windows-x64, or through a C"
-    emit "                                      compiler with c"
+    emit "                                      macos-arm64, macos-x64,"
+    emit "                                      windows-x64, windows-arm64, or"
+    emit "                                      through a C compiler with c"
     emit "                                      (default here: " + default_target() + ")"
     emit "      [--debug | -g]                  with lines, variables and calls for"
-    emit "                                      gdb (Linux, Windows) and perf"
+    emit "                                      gdb (Linux, Windows), lldb and perf"
     emit "      [--steps]                       the same, slower, and every variable can"
     emit "                                      be seen at every line: for omg-debug"
+    emit "      [--window]                      a program that lives in its window:"
+    emit "                                      Windows opens no terminal beside it"
     emit "      [--raw]                         a raw-mode program for Linux, with no"
     emit "                                      runtime in it; with --target c for the"
     emit "                                      processor of this computer"
@@ -2032,6 +2319,34 @@ proc usage() {
     emit "  omg -h | --help                     Show this help"
 }
 
+# Names of commands in other tools, and what they are here.
+alloc OTHER_COMMANDS := {
+    help: "--help", version: "--version", eval: "-e", build: "--build", compile: "--compile", test: "--test",
+    check: "--check", fmt: "--fmt", format: "--fmt", profile: "--profile", cover: "--cover", coverage: "--cover", disasm: "--disasm",
+    "-c": "-e", "-V": "--version", "-?": "--help", "-help": "--help", "-version": "--version", "/?": "--help"
+}
+alloc OPTIONS := ["--vm", "--profile", "--stacks", "--cover", "--eval", "--fmt", "--test", "--compile", "--check", "--build", "--emit-c",
+    "--emit-js", "--disasm", "--version", "--help"]
+
+# The message for a first word that is neither a program nor an option.
+proc not_a_program(word: String): String {
+    alloc there := file_exists(word) and not is_dir(word)
+    if not there {
+        # `omg hello` for hello.omg
+        alloc bare := ends_with(word, ".") ? word[:-1] : word
+        if file_exists(bare + ".omg") { return "there is no file '" + word + "'; did you mean 'omg " + bare + ".omg'?" }
+        if word == "run" { return "there is no command 'run'; a program is run with 'omg <file.omg>'" }
+        alloc meant := OTHER_COMMANDS[word] ?? ""
+        if meant == "" and length(word) > 1 and word[0] == "-" { meant := cc.cc_nearest(word, [OPTIONS]) }
+        if meant != "" or length(word) > 0 and word[0] == "-" {
+            alloc what := word[0] == "-" ? "option" : "command"
+            return "there is no " + what + " '" + word + "'" + (meant == "" ? "; 'omg --help' lists them" : "; did you mean 'omg " + meant + "'?")
+        }
+    }
+    if is_dir(word) { return "'" + word + "' is a folder, not a program" }
+    return "unknown file type: " + word + " (need .omg or .omgb)"
+}
+
 proc print_version() {
     emit "omg " + VERSION
 }
@@ -2039,6 +2354,7 @@ proc print_version() {
 # === Main dispatch =======================================================
 
 if length(args) < 2 {
+    start_with_libraries()
     run_repl()
     exit(0)
 }
@@ -2068,8 +2384,19 @@ if cmd == "--profile" {
     }
     exit(prof.watch([own_exe(), "--profiled"] + args_tail(2), stacks_to))
 }
+if cmd == "--cover" { run_covered(args_tail(2)) }
+if cmd == "--covered" {
+    cover_to := args[2]
+    list_pop(args, 1)
+    list_pop(args, 1)
+    if args[1] == "--std" {
+        cover_std := true
+        list_pop(args, 1)
+    }
+    cmd := args[1]
+}
 if cmd == "--profiled" {
-    profile_to := prof.connect(args[2])
+    profile_at := args[2]
     list_pop(args, 1)
     list_pop(args, 1)
     cmd := args[1]
@@ -2106,6 +2433,7 @@ if cmd == "-h" or cmd == "--help" {
     alloc target := ""
     alloc raw := false
     alloc debug := false
+    alloc window := false
     alloc ai := 2
     loop ai < length(args) {
         if args[ai] == "--raw" {
@@ -2118,12 +2446,15 @@ if cmd == "-h" or cmd == "--help" {
             debug := true
             nx.steps_wanted(true)
             ai := ai + 1
+        } elif args[ai] == "--window" {
+            window := true
+            ai := ai + 1
         } elif args[ai] == "--many" {
             several := true
             ai := ai + 1
         } elif args[ai] == "--target" {
             if ai + 1 >= length(args) {
-                exit_with_error("omg --build: --target needs a name (linux-x64, linux-arm64, macos-arm64, macos-x64, windows-x64 or c)")
+                exit_with_error("omg --build: --target needs a name (" + list_join(MACHINES, ", ") + " or c)")
             }
             target := args[ai + 1]
             ai := ai + 2
@@ -2133,7 +2464,7 @@ if cmd == "-h" or cmd == "--help" {
         }
     }
     if length(paths) < 1 or length(paths) > 2 {
-        exit_with_error("usage: omg --build <in.omg> [<out>] [--target linux-x64 | linux-arm64 | macos-arm64 | macos-x64 | windows-x64 | c] [--debug | --steps] [--raw]")
+        exit_with_error("usage: omg --build <in.omg> [<out>] [--target " + list_join(MACHINES, " | ") + " | c] [--debug | --steps] [--window | --raw]")
     }
     alloc in_path := paths[0]
     alloc out_path := strip_omg(in_path)
@@ -2141,9 +2472,10 @@ if cmd == "-h" or cmd == "--help" {
         out_path := paths[1]
     }
     if several and (raw or length(paths) < 2) {
-        exit_with_error("usage: omg --build --many <list> <out> [--target linux-x64 | linux-arm64 | macos-arm64 | macos-x64 | windows-x64 | c] [--debug | --steps]")
+        exit_with_error("usage: omg --build --many <list> <out> [--target " + list_join(MACHINES, " | ") + " | c] [--debug | --steps] [--window]")
     }
     if raw {
+        if window { exit_with_error("omg --build: --raw and --window do not go together") }
         if target == "c" {
             if debug { exit_with_error("omg --build --raw --debug: only linux-x64 and linux-arm64 are supported, not c") }
             build_raw_c(in_path, out_path)
@@ -2160,7 +2492,11 @@ if cmd == "-h" or cmd == "--help" {
             target := default_target()
         }
         is_debug_there(debug, target)
+        if window and target == "c" {
+            exit_with_error("omg --build --window: windows are for machine code, not for --target c")
+        }
         nx.debug_wanted(debug, current_dir)
+        nx.window_wanted(window and starts_with(target, "windows-"))
         build_aot(in_path, out_path, target, debug)
     }
 } elif cmd == "--emit-c" {
@@ -2185,5 +2521,5 @@ if cmd == "-h" or cmd == "--help" {
 } elif ends_with(cmd, ".omgb") {
     run_omgb(cmd, args_tail(2))
 } else {
-    exit_with_error("unknown file type: " + cmd + " (need .omg or .omgb)")
+    exit_with_error(not_a_program(cmd))
 }

@@ -11,11 +11,17 @@
 # import is read, what it stands for is put there, and an import that nothing
 # needs as a dict is not made at all.
 #
+# A class of a module is made where it stands, which leads to all its methods. So
+# the lines that make one are left out as well, until something reads its name or
+# calls one of its procs. Only those that cannot do anything else: they call nothing
+# of the program, and its static fields are constants.
+#
 # Two things are taken for certain only where they are: that the import has
 # been made when its name is read (else that is an UndefinedIdentError), and
 # that the variable of the module still has the value it had then.
 
 import "backend.omg" as be
+import "asks.omg" as asks
 
 alloc code := []
 alloc funcs := {}
@@ -26,9 +32,12 @@ alloc theirs := {}             # the names of all variables of the procs in this
 alloc joins := {}              # instruction -> how many jumps lead to it
 alloc imports := {}            # name -> {first, at: its STORE, items: name in the module -> the instruction with the value}
 alloc whole := {}              # those that are needed as dicts
+alloc classes := {}            # name of a class of a module, or of a variable or proc that only it has -> {first, end}
+alloc kept := {}               # the `first` of those that something needs
 alloc reached := {}            # proc -> the instruction of the top level that is the first to lead to it
 alloc as_value := {}           # those of which something has the value
 alloc waiting := []            # procs that were reached and not looked at yet
+alloc wanted := []             # the same for classes
 alloc stores := {}             # how often each variable of the top level is stored into, 2 for more
 alloc uses := {}               # LOAD of an import -> the instruction that takes a name from it, or -1
 
@@ -41,9 +50,13 @@ proc only_needed(parsed: List, from_outside: Bool := false): List {
     find_procs()
     if from_outside == false { ordinary := [] }
     find_imports()
+    find_classes()
     whole := {}
     loop reach() {}
-    return write(parsed)
+    alloc out := write(parsed)
+    # Without the questions that are always answered with no, more can be left out.
+    alloc fewer := asks.only_open(out, ordinary)
+    return fewer == none ? out : only_needed(fewer, from_outside)
 }
 
 proc find_procs() {
@@ -127,6 +140,93 @@ proc find_imports() {
     }
 }
 
+proc find_classes() {
+    classes := {}
+    alloc cover := be.covered(code, 0, main_end)
+    alloc i := 0
+    loop i + 6 < main_end {
+        alloc end := code[i][0] == "BUILD_DICT" and cover[i] == 0 ? class_from(i) : i
+        i := end > i ? end : i + 1
+    }
+}
+
+# When instruction i is the first after the parent of a class was found, this puts the
+# class among `classes`, and gives the instruction behind all that makes it. Else i.
+# (cc_compile_class in the compiler writes them.)
+proc class_from(i: Int): Int {
+    alloc name := code[i + 1][1]
+    if code[i + 1][0] != "STORE_LOCAL" or be.strip_mod_prefix(name) == false { return i }
+    if stores[name] != 1 or has_key(funcs, name) { return i }
+    alloc has_parent := code[i + 2][0] == "LOAD"
+    alloc at := has_parent ? i + 5 : i + 3
+    if at + 3 >= main_end or code[at][0] != "STORE_LOCAL" or code[at + 3][0] != "STORE_ATTR" or code[at + 3][1] != "__methods__" { return i }
+    alloc bare := "" + be.strip_mod_prefix(code[at][1])
+    if bare[0:9] != "__cls_ms_" { return i }
+    alloc prefix := code[at][1][0:length(code[at][1]) - length(bare)]
+    alloc number := bare[9:]
+    alloc own := {}
+    own[name] := true
+    for kind in ["ms", "fs", "h", "p"] { own[f"{prefix}__cls_{kind}_{number}"] := true }
+
+    # What the class extends has to be a class for certain, as one is that was found here.
+    alloc first := i
+    alloc parent := f"{prefix}__cls_p_{number}"
+    if has_parent {
+        if i < 4 or code[i - 1][0] != "STORE_LOCAL" or code[i - 1][1] != parent or code[i - 2][1] != "__omg_check_parent" { return i }
+        first := i - 3
+        alloc above := code[first][1]
+        if code[first][0] == "ATTR" {
+            first -= 1
+            if code[first][0] != "LOAD" or has_key(imports, code[first][1]) == false or imports[code[first][1]].at >= first { return i }
+            alloc items := imports[code[first][1]].items
+            if has_key(items, above) == false { return i }
+            above := code[items[above]][1]
+        } elif code[first][0] != "LOAD" {
+            return i
+        }
+        if has_key(classes, above) == false or classes[above].end > first { return i }
+    }
+
+    # To the end of the last statement that is one of these. Whatever else is done
+    # with the class behind it reads its name.
+    alloc end := i
+    alloc above := 0           # how many values are on the stack
+    alloc made := {}
+    alloc j := i + 2
+    loop j < main_end and has_key(joins, j) == false {
+        alloc [op, arg] := code[j]
+        if above == 0 and (op == "LOAD" ? has_key(own, arg) : op == "BUILD_DICT") == false { break }
+        if op == "MAKE_FUNC" { made[arg] := true }
+        if harmless(j, own, made, name, parent) == false { break }
+        alloc [takes, gives, _] := be.stack_effect(code[j], funcs)
+        above := above - takes + gives
+        j += 1
+        if above == 0 and code[j - 1][0] != "MAKE_FUNC" { end := j }
+    }
+    for k in first + 1..end { if has_key(joins, k) { return i } }
+    alloc one := {first: first, end: end}
+    for each in own { classes[each] := one }
+    for each in made { classes[each] := one }
+    return end
+}
+
+alloc OF_CLASSES := freeze({__omg_copy_dict: true, __omg_new_class_id: true, __omg_copy_statics: true, __omg_hide: true})
+
+# Does instruction j only make a part of the class?
+proc harmless(j: Int, own: Dict, made: Dict, name: String, parent: String): Bool {
+    alloc [op, arg] := code[j]
+    alloc before := code[j - 1]
+    match op {
+        case "PUSH_INT", "PUSH_STR", "PUSH_BOOL", "PUSH_NONE", "PUSH_FLOAT_BITS", "BUILD_LIST", "BUILD_DICT", "MAKE_FUNC", "STORE_ATTR", "POP" { return true }
+        case "NEG" { return before[0] == "PUSH_INT" or before[0] == "PUSH_FLOAT_BITS" }
+        case "LOAD" { return has_key(own, arg) or has_key(made, arg) }
+        case "STORE_LOCAL" { return has_key(own, arg) and arg != name }
+        case "ATTR" { return before[0] == "LOAD" and before[1] == parent }
+        case "CALL" { return has_key(OF_CLASSES, arg) }
+    }
+    return false
+}
+
 # Is this always the proc? Its name can be stored into like a variable.
 proc is_proc(name: String): Bool { return has_key(funcs, name) and has_key(stores, name) == false }
 
@@ -137,10 +237,13 @@ proc reach(): Bool {
     reached := {}
     as_value := {}
     waiting := []
+    wanted := []
+    kept := {}
     alloc skip := {}
     for name, one in imports {
         if has_key(whole, name) == false { skip[one.first] := one.at + 1 }
     }
+    for _, one in classes { skip[one.first] := one.end }
     alloc i := 0
     loop i < main_end {
         if has_key(skip, i) {
@@ -148,18 +251,25 @@ proc reach(): Bool {
             continue
         }
         look(i, i, "")
+        look_further(i)
         i += 1
-        loop length(waiting) > 0 {
-            alloc name := list_pop(waiting)
-            for k in funcs[name][1]..ends[name] { look(k, i - 1, name) }
-        }
     }
     for name in ordinary { mark(name, main_end) }
-    loop length(waiting) > 0 {
-        alloc name := list_pop(waiting)
-        for k in funcs[name][1]..ends[name] { look(k, main_end, name) }
-    }
+    look_further(main_end)
     return length(whole) > before
+}
+
+# All that was reached and not looked at yet, which can run from `since` on.
+proc look_further(since: Int) {
+    loop length(waiting) + length(wanted) > 0 {
+        if length(wanted) > 0 {
+            alloc one := list_pop(wanted)
+            for k in one.first..one.end { look(k, since, "") }
+        } else {
+            alloc name := list_pop(waiting)
+            for k in funcs[name][1]..ends[name] { look(k, since, name) }
+        }
+    }
 }
 
 # Instruction i of the proc `who`, which can run from instruction `since` of
@@ -191,7 +301,17 @@ proc look(i: Int, since: Int, who: String) {
     }
 }
 
+# Something needs the class that has this variable or proc.
+proc keep_class(name: String) {
+    if has_key(classes, name) == false { return none }
+    alloc one := classes[name]
+    if has_key(kept, one.first) { return none }
+    kept[one.first] := true
+    append(wanted, one)
+}
+
 proc mark(name: String, since: Int) {
+    keep_class(name)
     if has_key(reached, name) or has_key(funcs, name) == false { return none }
     reached[name] := since
     append(waiting, name)
@@ -199,6 +319,7 @@ proc mark(name: String, since: Int) {
 
 # The same for the value of a proc: whoever calls it can leave out arguments.
 proc mark_value(name: String, since: Int) {
+    keep_class(name)
     if has_key(funcs, name) == false or has_key(as_value, name) { return none }
     as_value[name] := true
     mark(name, since)
@@ -284,6 +405,9 @@ proc write(parsed: List): List {
     alloc skip := {}
     for name, one in imports {
         if has_key(whole, name) == false { skip[one.first] := one.at + 1 }
+    }
+    for _, one in classes {
+        if has_key(kept, one.first) == false { skip[one.first] := one.end }
     }
     alloc known := length(parsed[3])
 

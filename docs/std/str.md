@@ -48,6 +48,7 @@ and `f"{value:>8}"`.
 | [`center`](#center) | `s` in the middle of `width` characters. |
 | [`wrap`](#wrap) | `s` in lines of at most `width` characters, broken between words. |
 | [`chars`](#chars) | The characters of a text as a list. |
+| [`quoted`](#quoted) | `s` as it is written in a program: in quotes, with `\n` for the end of a line. |
 | [`reverse`](#reverse) | `s` from its end to its beginning. |
 | [`index_of`](#index_of) | Where `sub` begins in `s`, or -1. |
 | [`last_index_of`](#last_index_of) | Where the last `sub` in `s` begins, or -1. |
@@ -388,10 +389,12 @@ str.lower(s: String): String
 ```
 
 `s` in small letters, whatever alphabet it is written in. To compare two names no
-matter how they are written, compare what this makes of them.
+matter how they are written, compare `lower(upper(name))` of both: capitals make one of
+"\u{df}" and "ss", and small letters alone do not.
 
 ```omg
 str.lower("\u{c4}RGER")         # "\u{e4}rger"
+str.lower(str.upper("Stra\u{df}e")) == str.lower(str.upper("STRASSE"))     # true
 ```
 
 ## repeat
@@ -450,11 +453,13 @@ str.center("menu", 10, "=")    # "===menu==="
 str.wrap(s: String, width: Int): String
 ```
 
-`s` in lines of at most `width` characters, broken between words. Ends of lines
-that are there stay. A word that is longer has a line to itself.
+`s` in lines of at most `width` characters, broken between words. Ends of lines that are
+there stay, and so do blanks at the beginning of a line: what goes on below begins with
+as many. A word that is longer has a line to itself.
 
 ```omg
 str.wrap("the quick brown fox", 10)      # "the quick\nbrown fox"
+str.wrap("  the quick brown fox", 12)    # "  the quick\n  brown fox"
 ```
 
 ## chars
@@ -467,6 +472,20 @@ The characters of a text as a list. `for c in s` goes through them without one.
 
 ```omg
 str.chars("abc")               # ["a", "b", "c"]
+```
+
+## quoted
+
+```omg
+str.quoted(s: String): String
+```
+
+`s` as it is written in a program: in quotes, with `\n` for the end of a line. It is what
+`emit` shows inside of a list, and good for messages, where one sees what is in a text.
+
+```omg
+str.quoted("two words ")       # "\"two words \""
+str.quoted("a\tb")             # "\"a\\tb\""
 ```
 
 ## reverse

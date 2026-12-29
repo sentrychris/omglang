@@ -21,7 +21,7 @@ a missed one fails the tests.
 | What an opcode does      | `vm.omg` (`step_inner`), `native-x64.omg` (`mg_body`, and `pp_depths` for its effect on the stack), `native-c.omg` (`emit_c_for_instr`), `native-js.omg` (`push_value` or `write_instruction`, and `STACK_EFFECTS` in `backend.omg`) |
 | A builtin's name         | the `cc_builtins` list in `compiler.omg` |
 | A builtin's behaviour    | `runtime/x64/builtins.omg` (a `bi_` proc and a line in `rt_bi_init`); `omg_rt.h` (the function, `omg_call_builtin`) with `emit_builtin` in `native-c.omg`; `omg_rt.js` with `JS_BUILTINS` in `native-js.omg` |
-| What the editor says about a builtin | `vscode/server/src/builtins.ts` (its hover text and argument counts) and the builtin name list in `vscode/syntaxes/omg.tmLanguage.json`; `npm test` in `vscode/` fails until both match `cc_builtins` |
+| What editors say about a builtin | `tools/lsp/words.omg` (its hover text and argument counts) and the builtin name list in `vscode/syntaxes/omg.tmLanguage.json`; `tests/run.sh lsp` fails until both match `cc_builtins` |
 
 Two things are *not* duplicated and need changing in one place only:
 how names resolve in generated code (`backend.omg`, shared by the back
@@ -86,7 +86,7 @@ This tells the compiler that calls to `square(...)` should compile to
 `square` takes one argument, which is what the compiler assumes. A builtin
 that takes another number, or a varying one, also needs an entry in
 `cc_builtin_counts`, a little further down in the same file. A call with
-any other number of arguments raises TypeError when it is reached.
+any other number of arguments is a SyntaxError before the program begins.
 
 ### Step B — The machine-code runtime
 
@@ -183,10 +183,10 @@ Then give it a place in the conformance corpus: a line in one of the
 programs under `tests/conformance/` (or a new `NAME.omg` with its
 `NAME.expected`). From then on every way of running OMG is held to it.
 
-Last, the editor: add an entry to `vscode/server/src/builtins.ts` (the
-text shown on hover, with an example) and the name to the builtin list
-in `vscode/syntaxes/omg.tmLanguage.json`. The *VS Code extension* job in
-CI fails until the two match `cc_builtins`.
+Last, the editors: add an entry to `tools/lsp/words.omg` (the text shown
+on hover, with an example) and the name to the builtin list in
+`vscode/syntaxes/omg.tmLanguage.json`. `tests/run.sh lsp` fails until the
+two match `cc_builtins` and the example prints what it says.
 
 ### Common mistakes
 
@@ -382,27 +382,21 @@ without adding a single opcode.
 
 ### Step D — The editor and the web
 
-Syntax has one more home outside the toolchain: the VS Code extension
-in `vscode/`. And the playground on the site runs a copy of the
-compiler, so it goes on compiling the old syntax until
+Syntax has two more homes outside the toolchain: the language server
+[`tools/lsp`](../tools/lsp/README.md), which every editor uses, VS Code
+too, and the colours in `vscode/syntaxes/`. And the playground on the site
+runs a copy of the compiler, so it goes on compiling the old syntax until
 `scripts/update-site.sh` has been run and the site deployed
 ([toolchain.md](toolchain.md#the-browser-builds)). The site's own
 pages teach the language too, and are edited there.
 
-The extension's language server carries a port of the lexer and the
-parser (`vscode/server/src/lexer.ts`, `parser.ts`), the scope rules
-(`analysis.ts`), the builtin reference (`builtins.ts`) and the keyword
-reference (`language.ts`); the grammar in `vscode/syntaxes/` has its own
-list of builtin names. `npm test` in `vscode/` says what is out of
-step: it compares the builtin list with `cc_builtins`, runs every
-documented example, and checks that broken programs get the same first
-syntax error from the language server as from `omg --compile`.
-
-The language server for all other editors, [`tools/lsp`](../tools/lsp/README.md),
-is written in OMG and has a lexer and a tree of its own, which keep the exact place
-of everything (`lexer.omg`, `tree.omg`). `tests/run.sh lsp` says what is out of
-step there. Its words about builtins and keywords are made from the ones of
-the extension: `node tools/lsp/make_words.mjs`.
+The language server is written in OMG and has a lexer and a tree of its
+own, which keep the exact place of everything (`lexer.omg`, `tree.omg`),
+the scope rules (`analysis.omg`) and the words about builtins and keywords
+(`words.omg`). `tests/run.sh lsp` says what is out of step: it compares
+the lists with those of the compiler, runs every example, and checks that
+broken programs get the same first syntax error as from `omg --compile`.
+`npm test` in `vscode/` finds what the grammar marks as wrong.
 
 ### Step E — Verify
 
@@ -421,7 +415,7 @@ it in the toolchain's own source until the rebuilt `bin/` is committed
 
 ### Bytecode versioning
 
-`src/compiler.omg` has `BC_VERSION := 512` (`0x000200` —
+`src/compiler.omg` has `BC_VERSION := 513` (`0x000201` —
 `(MAJOR<<16)|(MINOR<<8)|PATCH`), and the same constant is in
 `src/vm.omg` and `src/bytecode.omg`. If you change the bytecode format
 incompatibly, bump this in **all three** places (`tests/driver.sh`

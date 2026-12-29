@@ -15,6 +15,6 @@ int main(int argc, char **argv) {
         }
     }
     char answer[64];
-    sprintf(answer, "%ld %ld", (long)best_at, (long)best);
+    sprintf(answer, "%lld %lld", (long long)best_at, (long long)best);
     finish(answer);
 }

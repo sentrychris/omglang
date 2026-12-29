@@ -1,0 +1,351 @@
+;;;omg
+
+# tests/debugger/inside_test.omg
+#
+#   inside_test OMG-DEBUG FOLDER [FILE.omg ...]
+#
+# What only the engine with the interpreter has to do (tools/debugger/guest.omg): the
+# program runs in a process that also talks with the debugger, so everything that reads,
+# waits or knows of signals is done there once more. A program has to do the same as with
+# `omg --vm`, can be stopped while it waits, and finds nothing of the debugger. With
+# files: only whether these do the same, seen from FOLDER.
+
+import "std/str" as str
+import "std/path" as path
+import "../../tools/debugger/begin.omg" as begin
+import "../../tools/debugger/express.omg" as express
+
+# The debugger starts this file as if it were omg-debug: a stranger comes first.
+if length(args) > 1 and args[1] == "--stranger" { exit(stranger(args[2:])) }
+
+alloc bad := 0
+proc check(name: String, is_, should) {
+    if is_ == should { emit "PASS " + name } else {
+        bad += 1
+        emit f"FAIL {name}\n  should: {should}\n  is:     {is_}"
+    }
+}
+
+alloc helper := begin.whole(args[1])
+alloc folder := begin.whole(args[2])
+alloc windows := env_get("SystemRoot") != none
+
+proc written(name: String, text: String): String {
+    alloc file := folder + "/" + name + ".omg"
+    alloc h := file_open(file, "w")
+    file_write(h, ";;;omg\n" + text)
+    file_close(h)
+    return file
+}
+proc session(name: String, text: String) {
+    alloc ready := begin.Ready(written(name, text), folder, {vm: true, helper: [helper]})
+    return [ready, ready.session()]
+}
+proc shown(s, text: String): String { return express.shown(s, s.evaluate(text, s.frames(1)[0]), 200) }
+proc where(s): String { return list_join([f.routine.name + ":" + f.line for f in s.frames(10)], " ") }
+proc told(e): String { return e == none ? "nothing" : (e.what == "stopped" ? e.why : e.what + " " + e.code) }
+
+# All that comes until the other side ends.
+proc rest_of(h): String {
+    alloc out := ""
+    loop true {
+        alloc more := []
+        try { more := tcp_read(h, 65536) } except _: NetError { }
+        if length(more) == 0 { return out }
+        out += bytes_to_string(more)
+    }
+}
+proc next_of(s): String { return bytes_to_string(tcp_read(s.stdout, 100)) }
+# What a program writes and with which code it ends when these come on stdin, one after another.
+proc typed(argv, pieces: List, start) {
+    alloc p := start(argv, {stdin: "pipe", stdout: "pipe", stderr: "null", dir: folder})
+    for i, piece in pieces {
+        if i > 0 { sleep_ms(30) }
+        try { tcp_write(p.stdin, to_bytes(string_bytes(piece))) } except _: NetError { }
+    }
+    tcp_close(p.stdin)
+    alloc out := rest_of(p.stdout)
+    return [out, p]
+}
+
+# The same with the debugger and without.
+proc same(name: String, text: String, pieces: List) { same_file(written(name, text), pieces) }
+proc same_file(file: String, pieces: List) {
+    alloc name := path.basename(file)
+    alloc ready := begin.Ready(file, folder, {vm: true, helper: [helper]})
+    alloc s := ready.session()
+    alloc [plain, p] := typed(["omg", "--vm", file, "one", "two words"], pieces, proc(argv, options) { return process_start(argv, options) })
+    alloc code := process_wait(p.process, 10000)
+    alloc [seen, _] := typed([ready.program, "one", "two words"], pieces, proc(argv, options) {
+        s.errors := "none"
+        s.start({argv: argv, **options})
+        # So that there is something to look at.
+        for i in 1..20 { s.set_break(0, 10 * i, {condition: "1 > 2"}) }
+        s.go()
+        return s
+    })
+    alloc e := s.wait(10000)
+    check(f"{name}: with the debugger as without", [seen, told(e)], [plain, f"ended {code}"])
+    check(f"{name}: does something", length(plain) > 0, true)
+}
+
+proc reading() {
+    alloc lines := "loop true {
+    alloc line := stdin_readline()
+    if line == false { break }
+    emit [line, length(line)]
+}
+emit [\"then\", stdin_readline()]
+"
+    same("lines", lines, ["one\ntwo\r\n\nfour ", "and more\nü☕\n", "\n", "last"])
+    same("no_lines", lines, [])
+    same("all", "emit stdin_readline()\nemit [stdin_read()]\nemit [stdin_read()]\n", ["first\nsec", "ond\r\nthird", "\n\n"])
+    same("bytes", "emit stdin_read_bytes()\nemit length(stdin_read_bytes())\n", ["a\x00b\xff", "\r\n"])
+    same("some", "alloc n := 0\nfor i in 0..3 { n += length(stdin_readline()) }\nemit n\nemit call_builtin(\"stdin_readline\", [])\nemit length(stdin_read())\n",
+        ["x\n", str.repeat("0123456789", 30000) + "\n", "y\nz\n" + str.repeat("line\n", 40000)])
+}
+
+proc ends() {
+    same("leaves", "emit args[1:]\nexit(3)\n", [])
+    same("leaves_late", "proc f() { try { exit(259) } finally { emit \"never\" } }\nemit 1\nf()\n", [])
+    same("fails", "emit 1\nraise(\"KeyError\", \"x\")\n", [])
+    same("fails_itself", "emit 1\nexit_with_error(\"it was me\")\n", [])
+    same("knows", "emit executable_path()\nemit [path_of(args[0]), args[1:], length(args)]\nproc path_of(x) { return x[-8:] }\nemit module_file[-8:]\nemit type_of(getpid())\n", [])
+}
+
+proc waiting() {
+    # It waits, and is stopped meanwhile: where it waits, and going on it does not start again.
+    alloc [ready, s] := session("sleeps", "alloc from := clock_ms()\nemit \"now\"\nsleep_ms(400)\nemit clock_ms() - from < 5000\nemit clock_ms() - from >= 400\n")
+    s.start({argv: [ready.program], stdin: "null", stdout: "pipe"})
+    s.go()
+    # Each of these says when it is about to wait.
+    check("it begins", next_of(s), "now\n")
+    check("it sleeps", told(s.wait(50)), "nothing")
+    s.pause()
+    check("stopped while it sleeps", told(s.wait(5000)) + " " + where(s), "pause <top-level>:4")
+    s.go()
+    check("and slept as long as it wanted", [rest_of(s.stdout), told(s.wait(5000))], ["true\ntrue\n", "ended 0"])
+
+    [ready, s] := session("waits", "alloc here := tcp_listen(\"127.0.0.1\", 0)
+emit tcp_local(here)
+alloc one := tcp_accept(here)
+emit \"somebody\"
+emit bytes_to_string(tcp_read(one, 100))
+emit tcp_poll([one], [], 50)
+tcp_write(one, to_bytes(\"bye\"))
+tcp_close(one)
+")
+    s.start({argv: [ready.program], stdin: "null", stdout: "pipe"})
+    s.go()
+    alloc port := int(str.split(str.trim(next_of(s)), ":")[1])
+    s.wait(20)
+    s.pause()
+    check("stopped while it waits for somebody", told(s.wait(5000)) + " " + where(s), "pause <top-level>:4")
+    s.go()
+    alloc h := tcp_connect("127.0.0.1", port)
+    check("somebody comes", next_of(s), "somebody\n")
+    s.wait(20)
+    s.pause()
+    check("and while it reads from there", told(s.wait(5000)) + " " + where(s), "pause <top-level>:6")
+    s.go()
+    tcp_write(h, to_bytes("hello"))
+    check("what comes arrives", [rest_of(h), rest_of(s.stdout), told(s.wait(5000))], ["bye", "hello\n[[], []]\n", "ended 0"])
+    tcp_close(h)
+
+    alloc child := str.replace_all(written("child", "sleep_ms(400)\nexit(7)\n"), "\\", "\\\\")
+    [ready, s] := session("waits_for_it", "alloc p := process_start([\"omg\", \"--vm\", \"" + child + "\"], {})
+emit \"started\"
+emit process_wait(p.process, -1)
+")
+    s.start({argv: [ready.program], stdin: "null", stdout: "pipe"})
+    s.go()
+    check("a program begins", next_of(s), "started\n")
+    s.wait(20)
+    s.pause()
+    check("stopped while it waits for a program", told(s.wait(5000)) + " " + where(s), "pause <top-level>:4")
+    s.go()
+    check("which ends", [rest_of(s.stdout), told(s.wait(5000))], ["7\n", "ended 0"])
+}
+
+# The program goes through all numbers that a connection can have, and looks around.
+proc hidden() {
+    alloc [ready, s] := session("looks", "alloc found := 0
+for h in [*0..100, *65530..65600] {
+    try { tcp_write(h, to_bytes(\"x\")) found += 1 } except _ { }
+    try { tcp_nonblocking(h, true) found += h > 2 ? 1 : 0 } except _ { }
+    try { tcp_peer(h) found += 1 } except _ { }
+    try { call_builtin(\"tcp_close\", [h]) } except _ { }
+}
+emit found
+")
+    s.start({argv: [ready.program], stdin: "null", stdout: "null"})
+    s.set_break(0, 8, {})
+    s.go()
+    check("the program does not find the debugger", [told(s.wait(5000)), shown(s, "found")], ["break", "0"])
+    s.go()
+    check("nor harms it", told(s.wait(5000)), "ended 0")
+    check("nothing is left in the folder", [f for f in read_dir(folder) if f[:5] == "link-"], [])
+}
+
+proc strangers() {
+    alloc ready := begin.Ready(written("asked", "emit 1\n"), folder, {vm: true, helper: [executable_path(), "--stranger", helper]})
+    alloc s := ready.session()
+    s.start({argv: [ready.program], stdin: "null", stdout: "pipe"})
+    check("somebody else who comes is sent away", told(s.wait(100)), "nothing")
+    s.go()
+    check("and the program begins", [rest_of(s.stdout), told(s.wait(5000))], ["1\n", "ended 0"])
+}
+proc stranger(rest: List): Int {
+    alloc h := file_open(rest[2], "rb")
+    alloc about := bytes_to_value(to_bytes(file_read(h)))
+    file_close(h)
+    for said in [to_bytes("GET / HTTP/1.1\r\n\r\n"), to_bytes([4, 0, 0, 0, 1, 2, 3, 4]), value_to_bytes(["here", "00", 1])] {
+        alloc link := tcp_connect("127.0.0.1", about.port)
+        alloc n := length(said)
+        if said[0] != 71 and said[0] != 4 { tcp_write(link, to_bytes([n & 255, n >> 8, 0, 0])) }
+        tcp_write(link, said)
+        # Until it is sent away.
+        try { tcp_read(link, 100) } except _: NetError { }
+        tcp_close(link)
+    }
+    alloc p := process_start([rest[0], *rest[1:]], {})
+    return process_wait(p.process, -1)
+}
+
+# Any variable can get any value, and procs of the program can be called.
+proc changing() {
+    alloc [ready, s] := session("changes", "class Box {
+    proc init(held) { self.held := held }
+    proc doubled() { return self.held * 2 }
+    proc grow(by) { self.held += by  return self }
+}
+class Big extends Box { proc doubled() { return super.doubled() + 1 } }
+proc fib(n) { if n < 2 { return n } return fib(n - 1) + fib(n - 2) }
+proc bad(x) { raise(\"KeyError\", \"no \" + x) }
+proc make(n) { return proc(x) { return x + n } }
+alloc b := Big(21)
+alloc plus := make(5)
+alloc l := [1, [2, 3], {a: 4}]
+alloc n := 1
+emit [b.doubled(), plus(1), l, n, b.held]
+try { bad(fib(2)) } except _ { }
+")
+    s.start({argv: [ready.program], stdin: "null", stdout: "pipe"})
+    s.set_break(0, 15, {})
+    s.go()
+    s.wait(5000)
+    proc says(text: String): String { try { return shown(s, text) } except err { return err } }
+    check("a method", says("b.doubled()"), "43")
+    check("one that changes the object", says("b.grow(3).held"), "24")
+    check("a proc that calls itself", says("fib(15)"), "610")
+    check("a proc with something from outside", says("plus(10)"), "15")
+    check("a new object", says("Box(l[1]).held"), "[2, 3]")
+    check("an error in one", says("bad(\"way\")"), "KeyError: no way")
+    check("and the program stands where it stood", where(s), "<top-level>:15")
+    check("a list is put", says("l[1] := {x: 1, y: [2]}"), "{x: 1, y: [2]}")
+    check("an object in a dict", says("l[2].a := b"), "Big {held: 24}")
+    check("a proc in a variable", says("plus := fib"), "<proc fib>")
+    check("another kind of value", says("n := \"many\""), "\"many\"")
+    check("not where nothing can be put", says("nowhere := 1")[:11], "ValueError:")
+    s.set_break(0, 8, {condition: "fib(n) > 0"})
+    s.go()
+    check("a condition that calls a proc", [told(s.wait(5000)), where(s), says("n")], ["break", "fib:8 <top-level>:15", "1"])
+    s.breaks := []
+    s.go()
+    alloc out := rest_of(s.stdout)
+    check("the program goes on with them", [out[:7], str.contains(out, ", \"many\", "), told(s.wait(5000))], ["[49, 1,", true, "ended 0"])
+}
+
+proc signals() {
+    same("counts", "signal_action(\"TERM\", \"count\")\nsignal_action(\"USR1\", \"count\")\nemit signal_action(\"INT\")\nprocess_signal(getpid(), \"TERM\")
+process_signal(getpid(), \"USR1\")\nprocess_signal(getpid(), \"USR1\")\nemit signals_seen()\nemit signals_seen()\nemit signal_action(\"TERM\")
+signal_action(\"TERM\", \"default\")\nemit \"now\"\nprocess_signal(getpid(), \"TERM\")\nemit \"never\"\n", [])
+    same("aborts", "emit 1\nprocess_signal(getpid(), \"KILL\")\n", [])
+    same("two", "alloc pid := fork()\nif pid == 0 { sleep_ms(50) emit \"child\" exit(4) }\nemit process_wait(pid, 5000)\nemit \"parent\"\n", [])
+    same("becomes", "emit \"before\"\nprocess_exec([\"/bin/sh\", \"-c\", \"echo after $0; exit 5\", \"it\"], {})\n", [])
+    same("cannot", "try { process_exec([\"/nowhere/at/all\"], {}) } except err { emit err[:10] }\nemit 2\n", [])
+
+    # A child ignores Ctrl-C if the program does.
+    alloc ASK := "proc ask() {
+    alloc p := process_start([\"/bin/sh\", \"-c\", \"kill -INT $$; echo still here\"], {stdout: \"pipe\"})
+    emit bytes_to_string(tcp_read(p.stdout, 100))
+    process_wait(p.process, 5000)
+}
+emit signal_action(\"INT\")
+ask()
+"
+    same("asks", ASK, [])
+    same("ignores", "signal_action(\"INT\", \"ignore\")\n" + ASK + "emit signal_action(\"INT\", \"default\")\nask()\n", [])
+    # Without a debugger the program would ignore Ctrl-C, as whatever a shell has put in the background.
+    alloc before := signal_action("INT")
+    signal_action("INT", "ignore")
+    same("ignored", ASK + "emit signal_action(\"INT\", \"count\")\nask()\n", [])
+    try { ctrl_c() } finally { signal_action("INT", before) }
+    ctrl_c()
+    children()
+}
+proc ctrl_c() {
+    alloc [ready, s] := session("interrupted", "alloc n := interrupted()
+emit \"now\"
+loop interrupted() == 0 { n += 1 }
+emit \"asked to stop\"
+")
+    s.start({argv: [ready.program], stdin: "null", stdout: "pipe"})
+    s.go()
+    check("it asks", next_of(s), "now\n")
+    process_signal(s.pid, "INT")
+    check("Ctrl-C is for the debugger", told(s.wait(5000)), "pause")
+    s.go()
+    check("and the program does not know", told(s.wait(50)), "nothing")
+    process_signal(s.pid, "TERM")
+    check("another one is for the program", [rest_of(s.stdout), told(s.wait(5000))], ["asked to stop\n", "ended 0"])
+}
+proc children() {
+    alloc [ready, s] := session("child", "alloc p := process_start([\"/bin/sh\", \"-c\", \"echo 1\"], {stdout: \"pipe\"})\nemit bytes_to_string(tcp_read(p.stdout, 100))\n")
+    s.start({argv: [ready.program], stdin: "null", stdout: "null"})
+    s.set_break(0, 3, {})
+    s.go()
+    s.wait(5000)
+    alloc pid := s.pid
+    check("it is there", alive(pid), true)
+    s.kill()
+    check("ended by the debugger", told(s.wait(5000)), "ended 137")
+    s.close()
+    check("and gone", alive(pid), false)
+
+    [ready, s] := session("alone", "loop true { sleep_ms(20) }\n")
+    s.start({argv: [ready.program], stdin: "null", stdout: "null"})
+    s.go()
+    s.wait(50)
+    pid := s.pid
+    tcp_close(s.link.handle)
+    for _ in 0..100 { if process_wait(s.process, 50) != none { break } }
+    check("without a debugger it does not stay behind", alive(pid), false)
+}
+proc alive(pid: Int): Bool { return process_wait(process_start(["/bin/sh", "-c", f"kill -0 {pid}"], {stderr: "null"}).process, 5000) == 0 }
+
+proc refused() {
+    alloc said := ""
+    try { session("raw", "proc f() { return __peek8(16) }\nf()\n") } except err { said := err }
+    check("a program in raw mode", str.contains(said, "raw mode"), true)
+    alloc [ready, s] := session("runs", "emit 1\n")
+    try { s.start({pid: getpid()}) } except err { said := err }
+    check("one that runs already", str.contains(said, "cannot be taken hold of"), true)
+    said := ""
+    try { begin.Ready(folder + "/runs.omg", folder, {vm: true, helper: [folder + "/nothing-there"]}).session().start({argv: ["x"]}) } except err { said := err }
+    check("nothing that runs it", length(said) > 0, true)
+}
+
+if length(args) > 3 {
+    for file in args[3:] { same_file(folder + "/" + file, []) }
+    exit(bad)
+}
+reading()
+ends()
+waiting()
+hidden()
+strangers()
+changing()
+refused()
+if windows { emit "(signals left out: Windows has none)" } else { signals() }
+exit(bad)

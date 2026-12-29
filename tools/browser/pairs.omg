@@ -11,14 +11,12 @@
 # d: its secret}, one of RSA {n, e, and for the secret half d, p, q, dp, dq, qi},
 # all of them bytes, highest first; those of RSA have no zeros in front.
 #
-# These keys last, so whatever works on them is in std/tls (p256.omg, p384.omg, p521.omg and
-# rsa.omg), where the steps and the places in memory do not depend on them. Here
-# the numbers get the form that scripts ask for. What is still done here with secrets are
-# making a pair for RSA and checking one that somebody brings: once for each key, in steps
-# that depend a little on its numbers (`left_of`, `by_short`, the search for primes).
+# These keys last, so the steps of a computation do not depend on them: a point is
+# multiplied by adding and doubling for each bit whatever it is, a power is taken
+# four bits at a time with a multiplication for each four, and what is multiplied
+# is mixed with chance first. How long a multiplication of two numbers takes and
+# which places of the memory it reads still depends a little on them.
 
-import "std/tls/numbers" as numbers
-import "std/tls/rsa" as rsa
 import "ciphers.omg" as ciphers
 import "pk.omg" as pk
 import "sha.omg" as sha
@@ -182,12 +180,16 @@ proc chance_below(m) {
 }
 
 proc new_ec(name) {
-    alloc [secret, point] := pk.library(name).pair()
-    return {curve: name, point: point, d: secret}
+    alloc c := pk.curve(name)
+    alloc d := chance_below(c.fn.n)
+    return {curve: name, point: point_of(c, d), d: plain(d, c.size)}
 }
 
 # The point that goes with the secret d.
-proc point_of(c, d) { return pk.library(c.name).public_key(plain(d, c.size)) }
+proc point_of(c, d) {
+    alloc [x, y] := pk.pt_affine(c, pt_times(c, d, c.g))
+    return to_bytes([4]) + plain(x, c.size) + plain(y, c.size)
+}
 
 # The secret of a key as a number, or false if it cannot be one.
 proc secret_of(c, b) {
@@ -198,7 +200,7 @@ proc secret_of(c, b) {
 # Does the secret d belong to the point, and is that one of the curve?
 proc is_ec(key) {
     alloc c := pk.curve(key.curve)
-    if not pk.library(key.curve).is_point(key.point) {
+    if pk.pt_decode(c, key.point) == false {
         return false
     }
     if has_key(key, "d") {
@@ -228,28 +230,49 @@ proc point_from(name, b) {
         }
         b := to_bytes([4]) + b[1:] + plain(y, c.size)
     }
-    return pk.library(name).is_point(b) ? b[:] : false
+    return pk.pt_decode(c, b) == false ? false : b[:]
 }
 
-# The secret that two agree on: x of d times the other's point. false if that is none.
+# The secret that two agree on: x of d times the other's point.
 proc agree(key, point) {
-    try {
-        return pk.library(key.curve).agree(whole(key), point)
-    } except _: ValueError {
-        return false
-    }
-}
-
-# The secret as long as the curve wants it.
-proc whole(key) {
     alloc c := pk.curve(key.curve)
-    return plain(number_in(c, key.d), c.size)
+    alloc p := pk.pt_decode(c, point)
+    alloc s := p == false ? false : pk.pt_affine(c, pt_times(c, number_in(c, key.d), p))
+    return s == false ? false : plain(s[0], c.size)
 }
 
 proc number_in(c, b) { return pk.limbs_of(b, c.k, true) }
 
 # r and s of ECDSA, each as long as the curve's numbers.
-proc ec_sign(key, alg, msg) { return pk.library(key.curve).sign(whole(key), hashed(alg, msg)) }
+proc ec_sign(key, alg, msg) {
+    alloc c := pk.curve(key.curve)
+    alloc fn := c.fn
+    alloc digest := hashed(alg, msg)
+    if length(digest) > c.size {
+        digest := digest[:c.size]
+    }
+    alloc e := pk.to_m(fn, pk.below(fn, number_in(c, digest)))
+    alloc d := pk.to_m(fn, number_in(c, key.d))
+    loop true {
+        # a number used once: from chance, and should that ever fail, also from
+        # the key and the message
+        alloc seed := key.d + random_bytes(64) + digest
+        alloc once := left_of(number(sha.sha512(seed + to_bytes([0])) + sha.sha512(seed + to_bytes([1]))), fn.n)
+        if pk.is_zero(once) {
+            continue
+        }
+        alloc p := pk.pt_affine(c, pt_times(c, once, c.g))
+        alloc r := pk.below(fn, p[0])
+        # both sides of the division are multiplied by the same chance number
+        alloc mix := chance_below(fn.n)
+        alloc under := pk.minv(fn, pk.mmul(fn, pk.to_m(fn, once), mix))
+        alloc sum := pk.madd(fn, pk.mmul(fn, e, mix), pk.mmul(fn, pk.mmul(fn, d, mix), pk.to_m(fn, r)))
+        alloc s := pk.from_m(fn, pk.mmul(fn, under, sum))
+        if not pk.is_zero(r) and not pk.is_zero(s) {
+            return plain(r, c.size) + plain(s, c.size)
+        }
+    }
+}
 
 proc ec_check(key, alg, msg, sig) {
     alloc size := pk.curve(key.curve).size
@@ -285,24 +308,22 @@ proc small_primes() {
 # Is n a prime? Each round lets through less than one in four of those that are
 # not (Miller and Rabin), of long numbers far fewer.
 proc is_prime(n, rounds) {
-    alloc m := numbers.modulus(for_library(n))
-    alloc one := numbers.sized([1], m.k)
-    alloc minus_one := numbers.minus(m.n, one)
+    alloc f := pk.field(n)
+    alloc minus_one := minus(n, f.one)
     alloc less := minus(n, [1])
     alloc twos := 0
     loop pk.bit_at(less, twos) == 0 {
         twos += 1
     }
-    alloc odd := for_library(shifted(less, twos))
-    alloc bits := numbers.bits_of(odd)
+    alloc odd := shifted(less, twos)
+    alloc bits := pk.bit_length(odd)
     for i in 0..rounds {
-        alloc x := numbers.power(m, numbers.into(m, for_library(chance_below(n))), odd, bits)
-        alloc said := numbers.out_of(m, x)
-        alloc good := said == one or said == minus_one
+        alloc x := power(f, chance_below(n), odd, bits)
+        alloc good := x == f.one or x == minus_one
         alloc j := 1
         loop not good and j < twos {
-            x := numbers.square(m, x)
-            good := numbers.out_of(m, x) == minus_one
+            x := pk.mmul(f, x, x)
+            good := x == minus_one
             j += 1
         }
         if not good {
@@ -310,12 +331,6 @@ proc is_prime(n, rounds) {
         }
     }
     return true
-}
-
-# A number of this file as one of std/tls/numbers.omg, whose limbs have 29 bits.
-proc for_library(x) {
-    alloc count := (length(x) * 28 + 7) // 8
-    return numbers.from_bytes(plain(x, count), numbers.limbs_for(8 * count))
 }
 
 proc shifted(x, by) {
@@ -429,32 +444,44 @@ proc bits_of(b) { return pk.bit_length(number(b)) }
 
 # m to the power e modulo n: what everybody can do. false if m is too large.
 proc rsa_open(key, m) {
-    try {
-        return rsa.open(rsa.public_key(key.n, key.e, false), m)
-    } except _: ValueError {
+    alloc n := number(key.n)
+    alloc x := pk.limbs_of(m, length(n), true)
+    if x == false or pk.geq(x, n) {
         return false
     }
+    alloc f := pk.field(n)
+    return plain(pk.from_m(f, pk.mexp(f, pk.to_m(f, x), number(key.e))), length(key.n))
 }
 
-# m to the power d modulo n. false if m is too large, or if the result was wrong, by a
-# fault or because the numbers of the key do not belong together.
+# m to the power d modulo n: by p and by q, which takes a quarter of the time.
+# Each power is taken with another multiple of p - 1 added to it every time.
 proc rsa_secret(key, m) {
-    try {
-        return rsa.close(rsa.secret_key(key), m)
-    } except _: ValueError | RuntimeError {
-        return false
+    alloc x := number(m)
+    alloc p := number(key.p)
+    alloc q := number(key.q)
+    alloc parts := []
+    for [prime, part] in [[p, key.dp], [q, key.dq]] {
+        alloc f := pk.field(prime)
+        alloc e := plus(number(part), times(minus(prime, [1]), number(random_bytes(8))))
+        append(parts, pk.from_m(f, power(f, pk.to_m(f, left_of(x, prime)), e, pk.bit_length(prime) + 64)))
     }
+    alloc fp := pk.field(p)
+    alloc h := pk.mmul(fp, pk.msub(fp, parts[0], left_of(parts[1], p)), pk.to_m(fp, pk.limbs_of(key.qi, length(p), true)))
+    alloc out := plain(plus(times(h, q), parts[1]), length(key.n))
+    # a result that is wrong by a fault would give the key away
+    return rsa_open(key, out) == pk.bytes_of(number(m), length(key.n), true) ? out : false
 }
 
 # --- what is signed ---
 
 # The message of a PKCS #1 v1.5 signature, as long as n; false if n is too short.
 proc old_text(key, alg, msg) {
-    try {
-        return rsa.pkcs1_text(hashed(alg, msg), length(key.n))
-    } except _: ValueError {
+    alloc tail := (alg == "sha1" ? pk.hex_bytes("3021300906052b0e03021a05000414") : pk.digest_info(alg)) + hashed(alg, msg)
+    alloc n := length(key.n)
+    if n < length(tail) + 11 {
         return false
     }
+    return to_bytes([0, 1]) + bytes_repeat(0xFF, n - length(tail) - 3) + to_bytes([0]) + tail
 }
 
 proc old_sign(key, alg, msg) {
@@ -468,9 +495,15 @@ proc old_check(key, alg, msg, sig) {
 }
 
 # `count` bytes that hide others, made from `seed` (MGF1).
-proc mask(alg, seed, count) { return rsa.mask(hasher(alg), seed, count) }
-
-proc hasher(alg) { return proc(b) { return hashed(alg, b) } }
+proc mask(alg, seed, count) {
+    alloc out := bytes_repeat(0, 0)
+    alloc i := 0
+    loop length(out) < count {
+        out := out + hashed(alg, seed + to_bytes([i >> 24, (i >> 16) & 0xFF, (i >> 8) & 0xFF, i & 0xFF]))
+        i += 1
+    }
+    return out[:count]
+}
 
 proc mixed(a, b) {
     alloc out := a[:]
@@ -481,20 +514,46 @@ proc mixed(a, b) {
 }
 
 proc pss_sign(key, alg, msg, salt_size) {
-    if salt_size > length(key.n) {
+    alloc bits := bits_of(key.n) - 1
+    alloc size := (bits + 7) // 8
+    alloc hs := ciphers.hash_size(alg)
+    if size < hs + salt_size + 2 {
         return false
     }
     alloc salt := salt_size == 0 ? bytes_repeat(0, 0) : random_bytes(salt_size)
-    try {
-        return rsa_secret(key, rsa.pss_text(hasher(alg), hashed(alg, msg), salt, bits_of(key.n)))
-    } except _: ValueError {
-        return false
-    }
+    alloc h := hashed(alg, bytes_repeat(0, 8) + hashed(alg, msg) + salt)
+    alloc text := bytes_repeat(0, size - hs - salt_size - 2) + to_bytes([1]) + salt
+    text := mixed(text, mask(alg, h, length(text)))
+    text[0] := text[0] & (0xFF >> (size * 8 - bits))
+    return rsa_secret(key, text + h + to_bytes([0xBC]))
 }
 
 proc pss_check(key, alg, msg, sig, salt_size) {
+    alloc bits := bits_of(key.n) - 1
+    alloc size := (bits + 7) // 8
+    alloc hs := ciphers.hash_size(alg)
     alloc text := length(sig) == length(key.n) ? rsa_open(key, sig) : false
-    return text != false and rsa.is_pss_text(hasher(alg), hashed(alg, msg), text, salt_size, bits_of(key.n))
+    if text == false or size < hs + salt_size + 2 {
+        return false
+    }
+    if size < length(text) {
+        if text[0] != 0 {
+            return false
+        }
+        text := text[1:]
+    }
+    alloc top := 0xFF >> (size * 8 - bits)
+    if text[size - 1] != 0xBC or (text[0] & (0xFF ^ top)) != 0 {
+        return false
+    }
+    alloc h := text[size - 1 - hs:size - 1]
+    alloc body := mixed(text[:size - 1 - hs], mask(alg, h, size - 1 - hs))
+    body[0] := body[0] & top
+    alloc zeros := length(body) - salt_size - 1
+    if body[:zeros] != bytes_repeat(0, zeros) or body[zeros] != 1 {
+        return false
+    }
+    return hashed(alg, bytes_repeat(0, 8) + hashed(alg, msg) + body[zeros + 1:]) == h
 }
 
 # --- what is hidden ---

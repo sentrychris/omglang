@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.5.0
+
+- **A debugger.** F5 on an OMG file: breakpoints, also with conditions,
+  steps, variables, expressions in the Debug Console, and a stop where an
+  error happens that nothing catches. It needs `omg-debug`, which belongs to
+  OMG. On Linux on x86-64 the program runs as machine code, on Windows, macOS
+  and ARM in the interpreter of OMG, which is slower.
+- **Another language server**, the one that OMG has for all editors, written
+  in OMG. The extension carries it and still needs nothing installed.
+  - Several syntax errors at once, each with its place.
+  - Values that cannot work with what is done to them, as in `"a" - 1`. The
+    setting `omg.diagnostics.kinds` turns it off.
+  - It knows more members, uses and types, and completes `else`, `except` and
+    the like only where they can stand.
+  - Six times as fast on a file of 10,000 lines, in a twentieth of the memory.
+  - `omg.server.path` names one that was built for your computer.
+  - **Format Document** gives what `omg-fmt` gives. Lines that were aligned by
+    hand under an open bracket get the usual indentation.
+- **Build Native Executable** offers Linux on ARM and macOS.
+- An error that ends a program run with **Run File** is among the problems, at
+  its line and column. So are all the syntax errors that `omg` finds, not only
+  the first. For tasks of your own there are the problem matchers `$omg`,
+  `$omg-traceback`, `$omg-traceback-built` (a program that was built shows no
+  source) and `$omg-check` (`omg --check`).
+- Colours and snippets for `defer` and `type NAME := ...`, and colours for types
+  of procs (`proc(Int): Bool`), in brackets, in patterns, loops and
+  comprehensions.
+
 ## 0.4.0
 
 - Types behind names, parameters and results (`proc add(a: Int): Int`) are

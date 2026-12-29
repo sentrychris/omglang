@@ -75,7 +75,6 @@ pl_window() {
     pid=$!
     sleep 2.5
     assert_eq "omg-planned opens a window and goes on" "running" "$(kill -0 $pid 2>/dev/null && echo running; cat "$PL/out.txt")"
-    kill $pid 2>/dev/null
-    wait $pid 2>/dev/null
+    stop_program $pid
 }
 with_display pl_window

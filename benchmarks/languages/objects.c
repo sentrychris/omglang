@@ -22,6 +22,6 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 100; i++) shapes[i] = i % 2 == 0 ? make(square_area, 1, i) : make(strip_area, 2, i);
     for (int64_t i = 0; i < n; i++) total += scaled(shapes[i % 100]);
     char answer[32];
-    sprintf(answer, "%ld", (long)total);
+    sprintf(answer, "%lld", (long long)total);
     finish(answer);
 }

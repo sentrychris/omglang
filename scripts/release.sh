@@ -1,29 +1,36 @@
 #!/bin/bash
 # Make the files of a release in dist/, from the last commit:
 #
-#   omg-VERSION-linux-x64.tar.gz      omg for Linux on x86-64
-#   omg-VERSION-linux-arm64.tar.gz    omg for Linux on 64-bit ARM
-#   omg-VERSION-macos-arm64.tar.gz    omg for macOS on Apple's processors
-#   omg-VERSION-macos-x64.tar.gz      omg for macOS on Intel's processors
-#   omg-VERSION-windows-x64.zip       omg.exe for Windows on x86-64
-#   omg-VERSION-c.tar.gz              omg as one C file, for anything else
-#                                     with a compiler
+#   omg-VERSION-linux-x64.tar.gz      omg, omg-pkg, omg-lsp and omg-debug for Linux
+#   omg-VERSION-linux-arm64.tar.gz    the same for Linux on 64-bit ARM
+#   omg-VERSION-macos-arm64.tar.gz    the same for macOS on Apple's processors
+#   omg-VERSION-macos-x64.tar.gz      the same for macOS on Intel's processors
+#   omg-VERSION-windows-x64.zip       the same for Windows on x86-64
+#   omg-VERSION-windows-arm64.zip     the same for Windows on 64-bit ARM
+#   omg-VERSION-c.tar.gz              omg and omg-debug as one C file each,
+#                                     for anything else with a compiler
+#   omglang_VERSION_amd64.deb         the same as a package for Debian and Ubuntu,
+#   omglang_VERSION_arm64.deb         and for Fedora and what is like them
+#   omglang-VERSION.x86_64.rpm        (scripts/packages.sh)
+#   omglang-VERSION.aarch64.rpm
 #   omg-os-VERSION.zip                OMG OS with its desktop and programs
 #   omg-os-kernel-VERSION.zip         the kernel and its console alone
 #   omg-language-support-VERSION.vsix the VS Code extension, which has a
 #                                     version of its own
 #   SHA256SUMS                        checksums of all of these
 #
-# and dist/notes.md, the version's part of CHANGELOG.md. Nothing is
-# published, tagged or uploaded: .github/workflows/release.yml does that,
-# for a tag, with what this script made. docs/agents/releasing.md has the
-# steps of a release.
+# and what is no file of the release: dist/notes.md, the version's part of
+# CHANGELOG.md, and dist/publish/, what winget, Homebrew, Scoop and Arch Linux
+# want to know of it. Nothing is published, tagged or uploaded:
+# .github/workflows/release.yml does that, for a tag, with what this script
+# made. docs/agents/releasing.md has the steps of a release.
 #
-# Usage: scripts/release.sh [--draft] [--no-extension]
+# Usage: scripts/release.sh [--draft] [--no-extension] [--no-os]
 #   --draft         the notes may come from "Unreleased", for a try before
 #                   the changelog has a heading for the version
 #   --no-extension  leave the VS Code extension out (it is the only part
 #                   that needs node, npm and the network)
+#   --no-os         leave OMG OS out, which takes most of the time
 #
 # VERSION is the one in src/omg.omg, which `omg --version` prints. It
 # runs on Linux x86-64, where omg can build for every system.
@@ -38,11 +45,13 @@ cd "$(dirname "$0")/.."
 
 DRAFT=
 EXTENSION=1
+OS=1
 for arg in "$@"; do
     case "$arg" in
         --draft) DRAFT=1 ;;
         --no-extension) EXTENSION= ;;
-        *) echo "usage: scripts/release.sh [--draft] [--no-extension]" >&2; exit 1 ;;
+        --no-os) OS= ;;
+        *) echo "usage: scripts/release.sh [--draft] [--no-extension] [--no-os]" >&2; exit 1 ;;
     esac
 done
 
@@ -50,7 +59,7 @@ if [ "$(uname -sm)" != "Linux x86_64" ]; then
     echo "scripts/release.sh runs on Linux x86-64, not on $(uname -sm)." >&2
     exit 1
 fi
-for tool in git tar gzip zip sha256sum ${EXTENSION:+npm}; do
+for tool in git tar gzip zip sha256sum dpkg-deb rpmbuild ${EXTENSION:+npm}; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "scripts/release.sh needs $tool." >&2
         exit 1
@@ -80,7 +89,9 @@ cd "$SOURCE"
 echo "== omg $VERSION, from $(git -C "$DIST" rev-parse --short HEAD)"
 scripts/build.sh
 bin/omg --emit-c src/omg.omg "$WORK/omg.c"
+bin/omg --emit-c tools/debugger/debug.omg "$WORK/omg-debug.c"
 bin/omg --build src/omg.omg "$WORK/omg-arm64" --target linux-arm64
+bin/omg --build src/omg.omg "$WORK/omg-arm64.exe" --target windows-arm64
 # Its name is part of its signature.
 for kind in macos-arm64 macos-x64; do
     mkdir "$WORK/$kind"
@@ -98,14 +109,43 @@ bin/omg scripts/imports.omg std/ui.omg | grep '^tools/' | while read -r file; do
 done
 cp tools/draw/fonts/{Inter,LiberationSans,LiberationMono}-*.ttf tools/draw/fonts/{Inter,Liberation}-LICENSE.txt "$WORK/ui/tools/draw/fonts/"
 
+echo "== The programs beside omg"
+for system in linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64 windows-arm64 c; do mkdir -p "$WORK/beside/$system"; done
+# beside NAME SOURCE [SYSTEM...]: a program that lies beside omg, for all systems or for these.
+beside() {
+    local name="$1" source="$2" system exe
+    shift 2
+    [ $# -gt 0 ] || set -- linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64 windows-arm64 c
+    for system in "$@"; do
+        exe=
+        case "$system" in
+            # Where omg itself is made from C, this is bytecode, which any omg runs.
+            c)
+                bin/omg --compile "$source" "$WORK/beside/c/$name.omgb"
+                printf '#!/bin/sh\nhere=$(dirname "$0")\nexec "$here/omg" "$here/%s.omgb" "$@"\n' "$name" > "$WORK/beside/c/$name"
+                chmod +x "$WORK/beside/c/$name"
+                continue ;;
+            windows-*) exe=.exe ;;
+        esac
+        bin/omg --build "$source" "$WORK/beside/$system/$name$exe" --target "$system"
+    done
+}
+beside omg-pkg tools/pkg/pkg.omg
+beside omg-lsp tools/lsp/lsp.omg
+# For the last kind it is a C file too: as bytecode the interpreter would run in an interpreter.
+beside omg-debug tools/debugger/debug.omg linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64 windows-arm64
+# What holds machine code for it. Without this the interpreter runs the program.
+bin/omg --build --raw tools/debugger/raw/trace.omg "$WORK/beside/linux-x64/omg-trace"
+
 # What every archive of omg holds beside omg itself: it reads these from
 # the folder it is in.
-# folder NAME: start one, and print its path.
+# folder SYSTEM: start one, and print its path.
 folder() {
-    local dir="$WORK/$1"
+    local dir="$WORK/omg-$VERSION-$1"
     mkdir -p "$dir/bin"
     cp -R bin/std bin/x64 bin/omg_rt.h bin/raw_rt.h bin/omg_rt.js "$dir/bin/"
     cp -R "$WORK/ui/." "$dir/bin/"
+    cp "$WORK/beside/$1/"* tools/pkg/packages.toml "$dir/bin/"
     cp -R examples "$dir/"
     cp LICENSE CHANGELOG.md "$dir/"
     echo "$dir"
@@ -113,11 +153,15 @@ folder() {
 
 # readme DIR HOW-TO-START: the README of an archive.
 readme() {
+    local debugger=
+    [ ! -e "$1/bin/omg-debug" ] && [ ! -e "$1/bin/omg-debug.exe" ] || debugger=" \`omg-debug\` goes through a program line by line."
     cat > "$1/README.md" <<EOF_README
 # OMG $VERSION
 
 OMG is a small programming language. This folder has \`omg\`, which runs
-programs, builds them into executables and is the whole toolchain.
+programs, builds them into executables and is the whole toolchain,
+\`omg-pkg\`, which gets packages that others have written, and \`omg-lsp\`,
+the language server for your editor.$debugger
 
 $2
 
@@ -129,9 +173,12 @@ omg examples/hello_world.omg            # run a program
 omg --build examples/hello_world.omg hello   # make it an executable
 omg                                     # try things out line by line
 omg --help
+omg-pkg --help                          # packages for your projects
+omg-lsp --help                          # what your editor starts
 \`\`\`
 
 - The manual: <$WEB/tree/v$VERSION/docs>
+- What to write into the settings of an editor: <$WEB/blob/v$VERSION/tools/lsp/README.md#editors>
 - What is new: [CHANGELOG.md](CHANGELOG.md)
 - The source, and where to report a problem: <$WEB>
 EOF_README
@@ -154,7 +201,7 @@ pack_zip() {
 # its README.
 unix() {
     local dir
-    dir=$(folder "omg-$VERSION-$1")
+    dir=$(folder "$1")
     cp "$2" "$dir/bin/omg"
     chmod +x "$dir/bin/omg"
     readme "$dir" "Nothing has to be installed. Put \`bin\` on your PATH:
@@ -178,33 +225,51 @@ macOS does not start programs that a browser has downloaded unless Apple knows
 who made them. This tells it that you want this one:
 
 \`\`\`sh
-xattr -d com.apple.quarantine bin/omg
+xattr -d com.apple.quarantine bin/omg bin/omg-pkg bin/omg-lsp bin/omg-debug
 \`\`\`"
 done
 
-echo "== Windows x86-64"
-dir=$(folder "omg-$VERSION-windows-x64")
-cp bin/omg.exe "$dir/bin/omg.exe"
-readme "$dir" "Nothing has to be installed. Put \`bin\` on your PATH, in PowerShell:
+# windows KIND OMG: the archive for this kind of Windows.
+windows() {
+    local dir
+    dir=$(folder "$1")
+    cp "$2" "$dir/bin/omg.exe"
+    readme "$dir" "Nothing has to be installed. Put \`bin\` on your PATH, in PowerShell:
 
 \`\`\`powershell
 \$env:Path = \"\$PWD\\bin;\$env:Path\"
 \`\`\`"
-pack_zip "omg-$VERSION-windows-x64"
+    pack_zip "omg-$VERSION-$1"
+}
+echo "== Windows"
+windows windows-x64 bin/omg.exe
+windows windows-arm64 "$WORK/omg-arm64.exe"
 
 echo "== C source, for other systems"
-dir=$(folder "omg-$VERSION-c")
-cp "$WORK/omg.c" "$dir/omg.c"
+dir=$(folder c)
+cp "$WORK/omg.c" "$WORK/omg-debug.c" "$dir/"
 readme "$dir" "Here it is one C file, for other systems with a C compiler.
-Compile it once, which takes a few minutes, and put \`bin\` on your PATH:
+Compile it once, and put \`bin\` on your PATH:
 
 \`\`\`sh
 cc -O3 -w omg.c -o bin/omg -lm          # add -ldl if the linker asks for dlopen
 export PATH=\"\$PWD/bin:\$PATH\"
 \`\`\`
 
+That takes about a quarter of an hour. With \`-O1\` it is done in a third of the time, and
+\`omg\` is then about a tenth slower.
+
+\`omg-debug\`, which goes through a program line by line, is another one, if you want it:
+
+\`\`\`sh
+cc -O1 -w omg-debug.c -o bin/omg-debug -lm
+\`\`\`
+
 \`omg --build\` uses the C compiler too on these systems."
 pack_tar "omg-$VERSION-c"
+
+echo "== Packages for Linux"
+scripts/packages.sh linux "$DIST"
 
 # os_folder NAME WHAT: a folder for an image of OMG OS, with what starts it.
 os_folder() {
@@ -235,31 +300,34 @@ How well each part works: <$WEB/blob/v$VERSION/STATUS.md>.
 EOF
 }
 
-echo "== OMG OS"
-os_folder "omg-os-$VERSION" "The whole system: the kernel, the desktop, its programs and commands, and
+whole_os() {
+    echo "== OMG OS"
+    os_folder "omg-os-$VERSION" "The whole system: the kernel, the desktop, its programs and commands, and
 \`omg\` itself. When it starts for the first time it asks who will use it.
 
 \`LICENSE\` is for what was written for OMG. What comes from others is not under it but
 under its own licence, which lies beside it on the disk. \`licenses/\` here has three of them:
 those of MediaTek and Intel, whose files for Wi-Fi chips are in \`/usr/lib/firmware\`, and that of
 the makers of AV1, whose patents the film player may use."
-# They are on the disk too. They want to be with whatever is given away.
-mkdir "$WORK/omg-os-$VERSION/licenses"
-cp tools/video/AV1-PATENTS.txt tools/wifi/firmware/mt7601u-LICENSE.txt tools/wifi/firmware/iwlwifi-LICENSE.txt "$WORK/omg-os-$VERSION/licenses/"
-mkdir -p "$WORK/whole"
-bin/omg tools/os/build_system.omg "$WORK/whole/omgos" >/dev/null
-mv "$WORK/whole/omgos.vhd" "$WORK/omg-os-$VERSION/"
-rm -r "$WORK/whole"
-pack_zip "omg-os-$VERSION"
+    # They are on the disk too. They want to be with whatever is given away.
+    mkdir "$WORK/omg-os-$VERSION/licenses"
+    cp tools/video/AV1-PATENTS.txt tools/wifi/firmware/mt7601u-LICENSE.txt tools/wifi/firmware/iwlwifi-LICENSE.txt "$WORK/omg-os-$VERSION/licenses/"
+    mkdir -p "$WORK/whole"
+    bin/omg tools/os/build_system.omg "$WORK/whole/omgos" >/dev/null
+    mv "$WORK/whole/omgos.vhd" "$WORK/omg-os-$VERSION/"
+    rm -r "$WORK/whole"
+    pack_zip "omg-os-$VERSION"
 
-os_folder "omg-os-kernel-$VERSION" "The kernel alone, on a small disk. It shows its own console, which has
+    os_folder "omg-os-kernel-$VERSION" "The kernel alone, on a small disk. It shows its own console, which has
 commands for files, disks, programs and the network, and no desktop."
-# Built first and then run: the builder holds a compiler, and as machine
-# code it takes a second and not a minute.
-bin/omg --build tools/os/build_os.omg tools/os/build_os >/dev/null
-tools/os/build_os "$WORK/kernel"
-mv "$WORK/kernel.vhd" "$WORK/omg-os-kernel-$VERSION/omgos.vhd"
-pack_zip "omg-os-kernel-$VERSION"
+    # Built first and then run: the builder holds a compiler, and as machine
+    # code it takes a second and not a minute.
+    bin/omg --build tools/os/build_os.omg tools/os/build_os >/dev/null
+    tools/os/build_os "$WORK/kernel"
+    mv "$WORK/kernel.vhd" "$WORK/omg-os-kernel-$VERSION/omgos.vhd"
+    pack_zip "omg-os-kernel-$VERSION"
+}
+[ -z "$OS" ] || whole_os
 
 if [ -n "$EXTENSION" ]; then
     echo "== VS Code extension"
@@ -276,8 +344,9 @@ echo "== Checksums and notes"
     cd "$DIST"
     shopt -s nullglob
     LC_ALL=C
-    sha256sum -- *.tar.gz *.zip *.vsix > SHA256SUMS
+    sha256sum -- *.tar.gz *.zip *.vsix *.deb *.rpm > SHA256SUMS
 )
+scripts/packages.sh lists "$DIST"
 heading=$VERSION
 if [ -n "$DRAFT" ] && ! grep -Eq "^## ${VERSION//./\\.}( |\$)" CHANGELOG.md; then
     echo "note: CHANGELOG.md has no heading for $VERSION yet, so the notes come from Unreleased."

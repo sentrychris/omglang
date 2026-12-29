@@ -330,6 +330,7 @@ With `-` behind the `%` a number has no zeros in front. The names are English.
 ```omg
 time.format(0, "%-d.%-m.%Y", "UTC")        # "1.1.1970"
 time.format(0, "%a %H:%M", "UTC")          # "Thu 00:00"
+time.format(0, "YYYY-MM-DD")               # ValueError
 ```
 
 ## iso
@@ -369,8 +370,9 @@ time.parse_as(text: String, pattern: String, zone: String := ""): Int
 
 The moment that a text means that is written after a pattern of `format`. Numbers may have
 fewer digits, a blank stands for any number of blanks, and a year of two digits is one from
-1969 to 2068. `%Z` is UTC, GMT or Z, as the letters of other zones mean several. The name
-of a day is read and counts for nothing.
+1969 to 2068. `%L` stands for the digits behind a point, three or not: `.5` is half a
+second. `%Z` is UTC, GMT or Z, as the letters of other zones mean several. The name of a day
+is read and counts for nothing.
 
 ```omg
 time.iso(time.parse_as("26.12.2026 09:30", "%d.%m.%Y %H:%M", "UTC"))   # "2026-12-26T09:30:00Z"

@@ -1,0 +1,408 @@
+;;;omg
+
+# tools/debugger/talk.omg
+#
+# The debugger in words: a line that somebody types, and what is said to it.
+# debug.omg reads the lines and shows the answers.
+#
+#     alloc t := talk.Talk(start, tell)
+#     t.answer("break 12")
+#
+# `start()` gives a new Session whose program stands before its first
+# instruction; `tell(text)` shows text at once.
+
+import "std/str" as str
+import "std/path" as path
+import "std/errors" as errors
+import "values.omg" as values
+import "express.omg" as express
+
+# name, other names, what it wants, what it does
+alloc COMMANDS := [
+    ["go", ["g", "c", "continue"], "", "Go on until something stops it"],
+    ["next", ["n"], "[HOW MANY]", "On to the next line, past the procs that this one calls"],
+    ["step", ["s"], "[HOW MANY]", "On to the next line, also inside a proc that this one calls"],
+    ["out", ["o", "finish"], "", "On until this proc is done"],
+    ["until", ["u"], "LINE", "On until this line of the file, once"],
+    ["break", ["b"], "[[FILE:]LINE | PROC] [if CONDITION]", "Stop there; without anything the list of all"],
+    ["log", [], "[FILE:]LINE TEXT", "Write the text whenever the program is there, with what is between { and } worked out"],
+    ["clear", ["d", "delete"], "NUMBER | all", "Take a breakpoint away"],
+    ["errors", [], "uncaught | all | none", "Stop at errors that nothing catches (as at the beginning), at each one, or at none"],
+    ["print", ["p"], "EXPRESSION", "Work it out where the program stands"],
+    ["set", [], "NAME := VALUE", "Give a variable, an item or a key another value"],
+    ["show", [], "EXPRESSION", "Print it whenever the program stops"],
+    ["hide", [], "NUMBER | all", "Do not print that any more"],
+    ["vars", ["v", "locals"], "", "The variables of this proc"],
+    ["globals", [], "[FILE]", "The variables at the left margin of a file"],
+    ["where", ["w", "bt"], "", "The calls that led here"],
+    ["up", [], "[HOW MANY]", "Look at the proc that called this one"],
+    ["down", [], "[HOW MANY]", "And back"],
+    ["list", ["l"], "[LINE]", "The lines around"],
+    ["files", [], "", "The files of the program"],
+    ["library", [], "on | off", "Does `step` go into the standard library?"],
+    ["restart", ["run", "r"], "", "End the program and start it again"],
+    ["quit", ["q", "exit"], "", "End it, and the debugger"],
+    ["help", ["h", "?"], "[COMMAND]", "What there is"],
+]
+
+alloc WIDTH := 100
+
+class Talk {
+    proc init(start, tell) {
+        self.start := start
+        self.tell := tell
+        self.session := none
+        self.level := 0                  # which of the frames is looked at
+        self.shows := []                 # [number, expression]
+        self.next_show := 1
+        self.quits := false
+        self.again := ""                 # what an empty line does
+        self.listed := 0                 # the last line that `list` has shown
+        self.points := []                # what was asked for with `break`, for `restart`
+        self.code := 0                   # the exit code of the program
+    }
+
+    proc frame() {
+        alloc all := self.session.frames(self.level + 1)
+        if length(all) == 0 { raise("ValueError", "the program is not in any proc") }
+        return all[self.level < length(all) ? self.level : -1]
+    }
+    proc stands() {
+        if self.session == none or self.session.ended { raise("ValueError", "the program does not run; `restart` starts it") }
+    }
+
+    # --- where it is ---
+
+    proc short_name(file: Int): String {
+        if file < 0 { return "?" }
+        alloc f := self.session.tables.files[file]
+        alloc here := current_dir + "/"
+        alloc root := self.session.root
+        alloc library := str.index_of(f, "/bin/std/")
+        if library >= 0 { return f[library + 5:] }
+        if str.starts_with(f, here) { return f[length(here):] }
+        return root != "" and str.starts_with(f, root + "/") ? f[length(root) + 1:] : f
+    }
+    proc place(f): String { return f"{f.routine.name}, {self.short_name(f.file)}:{f.line}" }
+
+    # A few lines, with a mark at the one where it is and at breakpoints.
+    proc lines(file: Int, from: Int, to: Int, mark: Int): String {
+        alloc s := self.session.source_of(file)
+        if s == none { return "    the source is not there" }
+        alloc out := []
+        alloc points := {}
+        for b in self.session.breaks { if b.file == file and b.number > 0 { points[b.line] := true } }
+        for i in (from < 1 ? 1 : from)..to + 1 {
+            if i > length(s.lines) { break }
+            append(out, (i == mark ? "=> " : (has_key(points, i) ? " * " : "   ")) + str.pad_left("" + i, 5, " ") + "  " + s.line(i))
+        }
+        return list_join(out, "\n")
+    }
+
+    proc tell_stop(e) {
+        if e.what == "ended" {
+            self.code := e.code
+            self.tell(e.code == 0 ? "The program has ended." : (e.code > 128 and e.code < 160 ? f"The program was ended by signal {e.code - 128}." : f"The program has ended with exit code {e.code}."))
+            return none
+        }
+        self.level := 0
+        alloc f := self.frame()
+        if e.why == "break" and not e.passing {
+            alloc what := list_join(["" + n for n in e.breaks], ", ")
+            self.tell(f"Breakpoint {what}: {self.place(f)}")
+        } elif e.why == "error" { self.tell(f"{e.text}\n  in {self.place(f)}") }
+        elif e.why == "signal" { self.tell(f"The program got {e.text} in {self.place(f)}") }
+        elif e.why == "pause" { self.tell(f"Stopped in {self.place(f)}") }
+        elif e.why == "start" or e.passing or f.routine.name + f.file != self.last_proc { self.tell(f"{self.place(f)}") }
+        if e.why != "error" and e.why != "signal" and e.text != "" { self.tell(e.text) }
+        self.last_proc := f.routine.name + f.file
+        if e.result != none and e.result[1] != values.NONE { self.tell(f"     gave {self.session.reading.short(e.result, WIDTH)}") }
+        self.tell(self.lines(f.file, f.line, f.line, f.line))
+        self.listed := 0
+        for [n, text] in self.shows { self.tell(f"{n}: {text} = {self.worked_out(text)}") }
+    }
+    alloc last_proc := ""
+
+    # Until it stops or ends. What happens meanwhile is told.
+    proc next_stop() {
+        loop true {
+            alloc e := self.session.wait(-1)
+            if e == none or e.what == "stopped" or e.what == "ended" { return e }
+            self.tell(e.what == "log" ? e.text : "The program has become another one, which is not looked at.")
+        }
+    }
+    proc follow() {
+        alloc e := self.next_stop()
+        if e != none { self.tell_stop(e) }
+        return e
+    }
+
+    proc worked_out(text: String): String {
+        try { return express.shown(self.session, self.session.evaluate(text, self.frame()), 2000) } except err { return "<" + without_kind(err) + ">" }
+    }
+
+    # --- commands ---
+
+    # The full name of what was typed, or "".
+    proc command_of(word: String): String {
+        for [name, others, _, _] in COMMANDS { if name == word or word in others { return name } }
+        alloc found := [c[0] for c in COMMANDS if str.starts_with(c[0], word)]
+        return length(found) == 1 ? found[0] : ""
+    }
+
+    proc answer(line: String) {
+        line := str.trim(line)
+        if line == "" { line := self.again }
+        if line == "" { return none }
+        alloc at := 0
+        loop at < length(line) and str.is_alpha(line[at]) { at += 1 }
+        if at == 0 and line[0] == "?" { at := 1 }
+        alloc name := self.command_of(line[:at])
+        alloc rest := str.trim(line[at:])
+        # An expression by itself is shown, and something := x stores it.
+        if name == "" or at < length(line) and line[at] != " " or str.starts_with(rest, ":=") {
+            name := "print"
+            rest := line
+        }
+        self.again := name in ["next", "step", "list", "up", "down"] ? (name == "list" ? "list" : line) : ""
+        try { self.obey(name, rest) } except err { self.tell(without_kind(err)) }
+    }
+
+    proc obey(name: String, rest: String) {
+        alloc s := self.session
+        if name in ["go", "next", "step", "out", "until", "print", "set", "vars", "globals", "where", "up", "down"] { self.stands() }
+        match name {
+            case "go" {
+                s.go()
+                self.follow()
+            }
+            case "next", "step" { self.steps(name, rest) }
+            case "out" {
+                alloc f := self.frame()
+                if f.routine.name == "<top-level>" { raise("ValueError", "nobody called this; `go` runs to the end") }
+                s.out(f)
+                self.follow()
+            }
+            case "until" {
+                self.set_break(rest, true)
+                s.go()
+                self.follow()
+            }
+            case "break" { if rest == "" { self.list_breaks() } else { self.set_break(rest, false) } }
+            case "log" {
+                alloc cut := str.index_of(rest, " ")
+                if cut < 0 { raise("ValueError", "log LINE TEXT") }
+                self.point(rest[:cut], {log: str.trim(rest[cut:])})
+            }
+            case "clear" {
+                if rest == "all" {
+                    s.breaks := []
+                    self.points := []
+                } else {
+                    alloc n := number(rest)
+                    if not s.clear_break(n) { raise("ValueError", f"there is no breakpoint {n}") }
+                    self.points := [p for p in self.points if p[2] != n]
+                }
+            }
+            case "errors" {
+                if rest == "" { self.tell(s.errors) return none }
+                if not (rest in ["uncaught", "all", "none"]) { raise("ValueError", "errors uncaught, errors all or errors none") }
+                s.errors := rest
+            }
+            case "print" { self.tell(express.shown(s, s.evaluate(rest, self.frame()), 10000)) }
+            case "set" {
+                if str.index_of(rest, "=") < 0 { raise("ValueError", "set NAME := VALUE") }
+                self.tell(express.shown(s, s.evaluate(rest, self.frame()), 2000))
+            }
+            case "show" {
+                if rest == "" {
+                    for [n, text] in self.shows { self.tell(f"{n}: {text} = {self.worked_out(text)}") }
+                    return none
+                }
+                append(self.shows, [self.next_show, rest])
+                self.next_show += 1
+                self.tell(f"{self.shows[-1][0]}: {rest} = {self.worked_out(rest)}")
+            }
+            case "hide" { self.shows := rest == "all" ? [] : [x for x in self.shows if x[0] != number(rest)] }
+            case "vars" {
+                alloc f := self.frame()
+                # What is in no proc has those of the file.
+                if f.routine.name == "<top-level>" { self.variables(s.locals(f) + s.globals(f.file), "There are none in this file.") } else { self.variables(s.locals(f), "This proc has no variables.") }
+            }
+            case "globals" {
+                alloc file := rest == "" ? self.frame().file : self.file_of(rest)
+                self.variables(s.globals(file), "There are none in this file.")
+            }
+            case "where" {
+                alloc all := s.frames(1000)
+                for i, f in all {
+                    if i >= 30 and i < length(all) - 10 {
+                        if i == 30 { self.tell(f"    ... {length(all) - 40} more ...") }
+                        continue
+                    }
+                    self.tell((i == self.level ? "=> " : "   ") + str.pad_left("" + i, 3, " ") + "  " + self.place(f))
+                }
+            }
+            case "up", "down" {
+                alloc by := rest == "" ? 1 : number(rest)
+                alloc to := name == "up" ? self.level + by : self.level - by
+                alloc all := s.frames(to + 1 > 1 ? to + 1 : 1)
+                if to < 0 or to >= length(all) { raise("ValueError", name == "up" ? "nobody called this one" : "this is where it stands") }
+                self.level := to
+                alloc f := self.frame()
+                self.tell(self.place(f))
+                self.tell(self.lines(f.file, f.line, f.line, f.line))
+                self.listed := 0
+            }
+            case "list" { self.list(rest) }
+            case "files" { for i, f in s.tables.files { if s.is_own(i) { self.tell("  " + self.short_name(i)) } } }
+            case "library" {
+                if rest != "" { s.everywhere := rest == "on" }
+                self.tell(s.everywhere ? "on" : "off")
+            }
+            case "restart" { self.restart() }
+            case "quit" { self.quits := true }
+            case "help" { self.help(rest) }
+        }
+    }
+
+    proc steps(name: String, rest: String) {
+        alloc many := rest == "" ? 1 : number(rest)
+        for i in 0..many {
+            if name == "next" { self.session.over(self.frame()) } else { self.session.into(self.frame()) }
+            # Only the last one is told.
+            alloc e := self.next_stop()
+            if e == none { return none }
+            if i == many - 1 or e.what != "stopped" or e.why != "step" {
+                self.tell_stop(e)
+                return none
+            }
+        }
+    }
+
+    proc file_of(name: String): Int {
+        alloc file := self.session.file_named(name)
+        if file < 0 { raise("ValueError", f"the program has no file {name}, or more than one") }
+        return file
+    }
+
+    proc set_break(rest: String, once: Bool) {
+        alloc condition := ""
+        alloc at := str.index_of(rest, " if ")
+        if at >= 0 {
+            condition := str.trim(rest[at + 4:])
+            rest := str.trim(rest[:at])
+            express.read(condition)
+        }
+        self.point(rest, {condition: condition, once: once})
+    }
+
+    # A breakpoint at FILE:LINE, LINE or a proc.
+    proc point(where: String, how: Dict) {
+        alloc b := self.put_point(where, how)
+        if not (has_key(how, "once") and how.once) {
+            # `restart` puts it there again, whatever file it stands in then.
+            append(self.points, [str.is_digit(where[0]) ? f"{self.session.tables.files[b.file]}:{where}" : where, how, b.number])
+            self.tell(f"{b.number}: {self.short_name(b.file)}:{b.line}" + (b.asked < b.line ? ", the next line with something to do" : (b.asked > b.line ? ", where that statement begins" : "")))
+        }
+    }
+    proc put_point(where: String, how: Dict) {
+        alloc s := self.session
+        alloc cut := str.last_index_of(where, ":")
+        alloc text := where[cut + 1:]
+        if text == "" { raise("ValueError", "a line, FILE:LINE or the name of a proc") }
+        if not str.is_digit(text[0]) {
+            alloc b := s.set_break_in(where, how)
+            if b == none { raise("ValueError", f"there is no proc {where}") }
+            return b
+        }
+        alloc file := cut < 0 ? (length(s.frames(1)) == 0 ? 0 : self.frame().file) : self.file_of(where[:cut])
+        alloc b := s.set_break(file, number(text), how)
+        if length(b.at) == 0 {
+            s.clear_break(b.number)
+            raise("ValueError", f"nothing is done in line {text} or behind it")
+        }
+        return b
+    }
+
+    proc list_breaks() {
+        if length(self.points) == 0 { self.tell("There are no breakpoints.") }
+        for b in self.session.breaks {
+            if b.number == 0 { continue }
+            alloc more := b.condition != "" ? f" if {b.condition}" : (b.log != "" ? f" writes {b.log}" : "")
+            self.tell(f"{b.number}: {self.short_name(b.file)}:{b.line}{more}" + (b.seen > 0 ? f", {b.seen} times" : ""))
+        }
+    }
+
+    proc variables(all: List, nothing: String) {
+        alloc there := [v for v in all if v[1][1] != values.UNSET]
+        if length(there) == 0 { self.tell(length(all) == 0 ? nothing : "None of its variables has a value yet.") }
+        for [name, value, _] in there { self.tell(f"  {name} = {self.session.reading.short(value, WIDTH)}") }
+    }
+
+    proc list(rest: String) {
+        alloc f := self.frame()
+        alloc from := f.line - 5
+        if rest != "" { from := number(rest) - 5 } elif self.listed > 0 { from := self.listed + 1 }
+        if from < 1 { from := 1 }
+        alloc text := self.lines(f.file, from, from + 10, f.line)
+        self.tell(text == "" ? "This is the end of the file." : text)
+        self.listed := from + 10
+    }
+
+    proc restart() {
+        alloc old := self.session
+        alloc s := self.start()
+        if old != none {
+            s.errors := old.errors
+            s.everywhere := old.everywhere
+            old.kill()
+            old.close()
+        }
+        self.session := s
+        self.level := 0
+        self.last_proc := ""
+        for p in self.points { p[2] := self.put_point(p[0], p[1]).number }
+        self.follow_start()
+    }
+    # To the first line of the program.
+    proc follow_start() {
+        self.session.stop_at_first(0)
+        self.session.go()
+        self.follow()
+    }
+
+    # What the word before `place` can become, for Tab: {from, items}, as tools/shell/line.omg
+    # wants it.
+    proc offers(text: String, place: Int): Dict {
+        alloc s := self.session
+        alloc [from, names] := length(s.frames(1)) == 0 ? [place, []] : s.offers(self.frame(), text, place)
+        alloc typed := text[from:place]
+        alloc before := str.trim(text[:from])
+        if before == "" { names := [c[0] for c in COMMANDS if str.starts_with(c[0], typed)] + names }
+        if self.command_of(before) in ["break", "until"] {
+            names := [p.name for p in s.tables.procs if p.file >= 0 and s.is_own(p.file) and str.starts_with(p.name, typed) and values.is_name(p.name)]
+        }
+        return {from: from, items: [{text: name, shown: name, end: before == "" ? " " : ""} for name in names]}
+    }
+
+    proc help(what: String) {
+        alloc one := what == "" ? "" : self.command_of(what)
+        for [name, others, wants, does] in COMMANDS {
+            if one != "" and name != one { continue }
+            alloc left := name + (wants == "" ? "" : " " + wants)
+            if one != "" { self.tell(f"{left}\n    {does}." + (length(others) > 0 ? f"\n    Also: {list_join(others, ", ")}" : "")) return none }
+            self.tell("  " + str.pad_right(name + (length(others) > 0 ? ", " + others[0] : ""), 14, " ") + does)
+        }
+        self.tell("A name or an expression by itself prints its value, and NAME := VALUE changes it.\nAn empty line does once more what the last one did.")
+    }
+}
+
+proc number(text: String): Int {
+    try { return int(text) } except _ { raise("ValueError", f"{text == "" ? "a number is missing" : text + " is no number"}") }
+}
+# "ValueError: x" as x, and what the system says without its kind: a person has done something
+# wrong, not the program.
+proc without_kind(err: String): String {
+    return errors.group(err) in ["ValueError", "FileError", "NetError", "ProcessError", "SystemError"] ? errors.text(err) : err
+}

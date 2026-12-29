@@ -367,7 +367,7 @@ assert_eq "no header: the error is reported on line 5 (built)" "1" "$actual"
 # === An import that is not reached ========================================
 section "Regression: a module whose first import is not reached"
 UNREACHED="$REPO_ROOT/tests/regression/unreached_import.omg"
-EXPECTED=$'2\n5\n[half, quarter]'
+EXPECTED=$'halves\n2\n5\n["half", "quarter"]'
 assert_eq "its procs are there for the next import (run)" "$EXPECTED" "$("$OMG_NATIVE" "$UNREACHED" 2>&1)"
 assert_eq "its procs are there for the next import (VM)" "$EXPECTED" "$("$OMG_NATIVE" --vm "$UNREACHED" 2>&1)"
 
@@ -495,6 +495,18 @@ log_together() {
 if [ "$(omg_default_target)" != c ]; then log_together "$(omg_default_target)"; fi
 if [ -n "$(omg_c_compiler)" ]; then log_together c; fi
 
+# === a class that nobody uses ==========================================
+# A class of a module stayed in every program that imports it, with all its
+# methods and what they call: a program that wants one digest of std/crypto had
+# all of them, 309 kB in place of 95.
+
+section "Regression: a class that nobody uses is left out"
+
+"$OMG_NATIVE" --emit-c tests/conformance/needed_classes.omg "$TMPDIR_TEST/classes.c" >/dev/null 2>&1
+"$OMG_NATIVE" --emit-c tests/conformance/needed_classes_all.omg "$TMPDIR_TEST/classes_all.c" >/dev/null 2>&1
+assert_eq "it is not in the program, and it is when the module is used as a value" "0 1" \
+    "$(grep -c 'nobody calls this' "$TMPDIR_TEST/classes.c") $(grep -c 'nobody calls this' "$TMPDIR_TEST/classes_all.c")"
+
 # === Several programs, one process ========================================
 section "Regression: a program is compiled the same after another one"
 SEVERAL="tests/raw/memory.omg tests/conformance/indexing.omg tests/conformance/values.omg $(cd "$REPO_ROOT" && ls tests/conformance/*.omg | awk 'NR % 7 == 0') tests/raw/layouts.omg"
@@ -504,6 +516,19 @@ SEVERAL="tests/raw/memory.omg tests/conformance/indexing.omg tests/conformance/v
 assert_eq "with every back end" "$(echo $SEVERAL | wc -w | tr -d ' ') programs, 0 differences" \
     "$(cd "$REPO_ROOT" && "$OMG_NATIVE" --build tests/regression/several_programs.omg "$TMPDIR_TEST/several_programs" > /dev/null &&
         "$TMPDIR_TEST/several_programs" $SEVERAL 2>&1 | tail -5 | tr -d '\r')"
+
+# === Only a program that makes coroutines carries them ====================
+section "Regression: a program without coroutines has nothing of them"
+printf ';;;omg\nproc twice(work, x) { return work(work(x)) }\nemit twice(proc(x) { return x + 1 }, 1)\n' > "$TMPDIR_TEST/without.omg"
+printf ';;;omg\nalloc c := co_make(proc() { co_rest(3) })\nco_run(c)\nemit co_value(c)\n' > "$TMPDIR_TEST/with.omg"
+for co_name in without with; do
+    "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/$co_name.omg" "$TMPDIR_TEST/$co_name.js" > /dev/null
+    "$OMG_NATIVE" --emit-c "$TMPDIR_TEST/$co_name.omg" "$TMPDIR_TEST/$co_name.c" > /dev/null
+done
+assert_eq "the plain JavaScript has no generators" "0 of 1" \
+    "$(grep -c 'function\*\|omg_co_\|class OmgCo' "$TMPDIR_TEST/without.js") of $(grep -c 'class OmgCo' "$TMPDIR_TEST/with.js")"
+assert_eq "the plain C does not ask for stacks" "0 of 1" \
+    "$(grep -c '^#define OMG_COROUTINES' "$TMPDIR_TEST/without.c") of $(grep -c '^#define OMG_COROUTINES' "$TMPDIR_TEST/with.c")"
 
 # === Every operator with every kind of value ==============================
 # About 50,000 lines. Nothing says what they should be, only that each way
@@ -548,6 +573,15 @@ OMG_EOF
     assert_eq "native-js: and the error comes after them" "RuntimeError: the end" "$(tail -n 1 "$TMPDIR_TEST/long_output.err")"
 fi
 
+# A program that never stops talking ends when nobody listens any more, as in `prog | head`.
+# Node has no signal for that and went on for ever. (The other ways: tests/process.sh.)
+if command -v node >/dev/null 2>&1; then
+    printf ';;;omg\nalloc n := 0\nloop true { emit "line number " + n n += 1 }\n' > "$TMPDIR_TEST/talks.omg"
+    "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/talks.omg" "$TMPDIR_TEST/talks.js" >/dev/null
+    first=$({ within 60 node "$TMPDIR_TEST/talks.js" 2>/dev/null; [ $? -ne 124 ] && echo ended > "$TMPDIR_TEST/ended"; } | head -n 1 | tr -d '\r')
+    assert_eq "native-js: a program ends when nobody reads its output" "line number 0, ended" "$first, $(cat "$TMPDIR_TEST/ended" 2>/dev/null)"
+fi
+
 # x := x + [y] and s := s + t write at the end of a value that nobody
 # else holds. Copying it each time takes these loops over 20 seconds.
 cat > "$TMPDIR_TEST/grow.omg" <<'OMG_EOF'
@@ -569,6 +603,22 @@ assert_eq "a list and a text grow in place, in builds" "1320000 true" "$("$TMPDI
 if [ -n "$(omg_c_compiler)" ]; then
     "$OMG_NATIVE" --build "$TMPDIR_TEST/grow.omg" "$TMPDIR_TEST/grow_c" --target c >/dev/null 2>&1
     assert_eq "a list and a text grow in place, in C builds" "1320000 true" "$("$TMPDIR_TEST/grow_c" 2>&1 | tr -d '\r' | tr '\n' ' ' | sed 's/ $//')"
+fi
+
+# Two texts that are equal and not the same one: JavaScript compared all of both for each
+# letter, which took this loop 20 seconds.
+if command -v node >/dev/null 2>&1; then
+    cat > "$TMPDIR_TEST/equal_texts.omg" <<'OMG_EOF'
+proc filled(n) { alloc parts := [] for i in 0..n { append(parts, "aΣ'") } return list_join(parts, "") }
+alloc [a, b] := [filled(160000), filled(160000)]
+alloc t := time_ms()
+alloc k := length(a)
+for i in 0..length(b) { if b[i] == "a" { k += 1 } }
+emit k
+emit time_ms() - t < 5000
+OMG_EOF
+    "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/equal_texts.omg" "$TMPDIR_TEST/equal_texts.js" >/dev/null 2>&1
+    assert_eq "going through one of two equal texts, in JavaScript" "640000 true" "$(node "$TMPDIR_TEST/equal_texts.js" 2>&1 | tr '\n' ' ' | sed 's/ $//')"
 fi
 
 BROKEN="$REPO_ROOT/tests/regression/broken_text.omg"
@@ -661,3 +711,25 @@ sum_pid=$!
 while kill -0 $sum_pid 2>/dev/null && [ $((SECONDS - sum_from)) -lt 30 ]; do sleep 0.2; done
 kill $sum_pid 2>/dev/null
 assert_stdout "a sum of 45,000 terms is compiled soon" "45000" "$OMG_NATIVE" --vm "$TMPDIR_TEST/long_sum.omgb"
+
+section "Regression: how long compiling takes goes with the length of a program"
+# Each of these took time by the square of its length once: a list of so many items 60 s, the texts
+# of a `match` 100 s, the keys of a dict 20 s and the constants 40 s. Together they take 3 s now.
+awk 'BEGIN {
+    printf "alloc items := [0"
+    for (i = 1; i < 200000; i++) printf ", %d", i
+    printf "]\nalloc fields := {k0: 0"
+    for (i = 1; i < 60000; i++) printf ", k%d: %d", i, i
+    print "}\nproc number(word) {\n    match word {"
+    for (i = 0; i < 40000; i++) printf "        case \"w%d\" { return %d }\n", i, i
+    print "    }\n    return -1\n}"
+    for (i = 0; i < 20000; i++) printf "alloc v%d := 1 << %d\n", i, i % 50
+    print "emit [items[199999], fields.k59999, number(\"w39999\"), number(\"no\"), v19949]"
+}' > "$TMPDIR_TEST/long.omg"
+assert_eq "a long list, a long dict and a long match" "[199999, 59999, 39999, -1, 562949953421312]" \
+    "$(within 40 "$OMG_NATIVE" "$TMPDIR_TEST/long.omg" 2>&1 | head -c 300)"
+within 40 "$OMG_NATIVE" --emit-c "$TMPDIR_TEST/long.omg" "$TMPDIR_TEST/long.c" > /dev/null 2>&1
+assert_eq "as C" 0 "$?"
+within 40 "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/long.omg" "$TMPDIR_TEST/long.js" > /dev/null 2>&1
+assert_eq "as JavaScript" 0 "$?"
+rm -f "$TMPDIR_TEST"/long.*

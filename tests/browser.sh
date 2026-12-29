@@ -86,7 +86,8 @@ wrong: 0" \
     "$(br crypto tests/browser/rsa-edges.txt)"
 
 # 7352 questions of Project Wycheproof, made to catch the mistakes that
-# code like this is known to make. Four files are done at a time.
+# code like this is known to make. A run takes about a minute of one
+# processor, so four files are done at a time.
 br_built wycheproof
 assert_eq "the Wycheproof vectors: ciphers, key agreement, signatures" \
 "aes_cbc_pkcs5_test: 216, wrong: 0
@@ -256,7 +257,7 @@ deflate: few bytes, 1000000, the page arrived damaged
 x-gzip: few bytes, 1000000, the page arrived damaged
 deflate: few bytes, 1000000, the page arrived damaged" "$(br packed)"
 assert_eq "what servers say in heads, damaged 30,000 times at random" "nothing went wrong" "$(br heads 1 30000)"
-assert_eq "a name of a server with 20,000 dots is judged at once" "[, false, false, false] at once" "$(br long)"
+assert_eq "a name of a server with 20,000 dots is judged at once" '["", false, false, false] at once' "$(br long)"
 
 # These are Pillow's pixels, for JPEG too: tools/draw/jpeg.omg rounds as
 # libjpeg does.
@@ -910,8 +911,7 @@ else
 fi
 
 curl -s -m 5 "$BR_AT/quit" >/dev/null 2>&1
-kill $BR_PID 2>/dev/null
-wait $BR_PID 2>/dev/null
+stop_program $BR_PID
 
 # === TLS =====================================================================
 section "Browser: TLS"
@@ -944,8 +944,7 @@ if [ -z "$OMG_WINDOWS" ] && command -v openssl >/dev/null 2>&1; then
             case "$BR_GOT" in *"could not connect"*) sleep 0.2 ;; *) break ;; esac
             tries=$((tries + 1))
         done
-        kill $pid 2>/dev/null
-        wait $pid 2>/dev/null
+        stop_program $pid
         BR_TLS_PORT=$((BR_TLS_PORT + 1))
     }
 
@@ -1030,8 +1029,7 @@ packed" "$(cat "$BR_W/leads.txt"; ls "$BR_W/safe")"
 safe 0
 safe 0" "$(br_way "")"
     assert_eq "... and believe nothing that the proxy itself says in its name" "" "$(br_way :444 | grep -E 'forged|safe| 0$')"
-    kill $br_pid $br_proxy 2>/dev/null
-    wait $br_pid $br_proxy 2>/dev/null
+    stop_program $br_pid $br_proxy
     BR_TLS_PORT=$((BR_TLS_PORT + 1))
 
     # Records as they come, and as they should not.
@@ -1039,10 +1037,10 @@ safe 0" "$(br_way "")"
         "$(cat tests/browser/want/records.txt)" "$(br records)"
 
     # Two files whose length nobody says. One server says goodbye at the end,
-    # the line to the other is cut.
+    # the line to the other is cut. The first has to wait for a browser that is slow to start.
     for br_c in whole cut; do
         openssl s_server -accept $BR_TLS_PORT -cert "$BR_W/ec.pem" -key "$BR_W/ec.key" -quiet -naccept 1 >/dev/null 2>&1 \
-            < <(printf 'HTTP/1.1 200 OK\r\nContent-Type: application/x-foo\r\n\r\nall of it'; sleep $([ $br_c = cut ] && echo 3 || echo 1)) &
+            < <(printf 'HTTP/1.1 200 OK\r\nContent-Type: application/x-foo\r\n\r\nall of it'; sleep 3) &
         br_pid=$!
         sleep 0.4
         "$BR_W/browser" --dump --wait 100 --ca-file "$BR_W/ec.pem" --downloads "$BR_W/ended" "https://127.0.0.1:$BR_TLS_PORT/$br_c" 2>&1 | sed -n 's/^browser: //p' &
@@ -1061,8 +1059,7 @@ whole" "$(cat "$BR_W/ended.txt"; ls "$BR_W/ended")"
     assert_eq "a server whose certificate nobody vouches for is refused" \
         "failed: the secure connection to 127.0.0.1 failed: its certificate was issued by localhost, which this computer does not know" \
         "$(br fetch "https://127.0.0.1:$BR_TLS_PORT/")"
-    kill $br_pid 2>/dev/null
-    wait $br_pid 2>/dev/null
+    stop_program $br_pid
 
     # --- revoked certificates
     # An authority made on the spot, with an issuer under it. LibreSSL's
@@ -1148,8 +1145,7 @@ $br_no (OMG Issuer) was revoked by OMG Top on $br_day
 $br_no (OMG Issuer) was revoked by OMG Top on $br_day
 200 top.crl []" slow
         curl -s -m 5 "$BR_AT/quit" >/dev/null 2>&1
-        kill $br_pid 2>/dev/null
-        wait $br_pid 2>/dev/null
+        stop_program $br_pid
     else
         echo "  (this openssl cannot send answers about certificates: revoked ones not tested over a line)"
     fi

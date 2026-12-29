@@ -42,6 +42,7 @@ Working with text. [More](str.md)
 - [`str.center(s: String, width: Int, ch: String := " "): String`](str.md#center): `s` in the middle of `width` characters.
 - [`str.wrap(s: String, width: Int): String`](str.md#wrap): `s` in lines of at most `width` characters, broken between words.
 - [`str.chars(s: String): [String]`](str.md#chars): The characters of a text as a list.
+- [`str.quoted(s: String): String`](str.md#quoted): `s` as it is written in a program: in quotes, with `\n` for the end of a line.
 - [`str.reverse(s: String): String`](str.md#reverse): `s` from its end to its beginning.
 - [`str.index_of(s: String, sub: String): Int`](str.md#index_of): Where `sub` begins in `s`, or -1.
 - [`str.last_index_of(s: String, sub: String): Int`](str.md#last_index_of): Where the last `sub` in `s` begins, or -1.
@@ -99,6 +100,7 @@ Rebuilding dicts, and asking them for what may not be there. [More](dict.md)
 - [`dict.get(d: Dict, key, default_val := none)`](dict.md#get): The value of a key, or `default_val` if there is no such key.
 - [`dict.copy(d: Dict): Dict`](dict.md#copy): A dict of its own with the same keys and values.
 - [`dict.merge(a: Dict, b: Dict): Dict`](dict.md#merge): What is in `a` and in `b`.
+- [`dict.options(given: Dict, usual: Dict, who: String): Dict`](dict.md#options): The settings of a call: those that are usual, with the given ones in their place.
 - [`dict.is_empty(d: Dict): Bool`](dict.md#is_empty): Is nothing in it?
 - [`dict.from_items(pairs: List): Dict`](dict.md#from_items): A dict out of pairs of a key and a value.
 - [`dict.filter(d: Dict, fn: Proc | Dict): Dict`](dict.md#filter): Only the entries that `fn(key, value)` says true to.
@@ -162,6 +164,23 @@ More to calculate with. [More](math.md)
 - [`math.stddev(xs: List): Float`](math.md#stddev): The square root of the variance, which is in the same unit as the numbers.
 - [`math.make_rng(seed: Int): Dict`](math.md#make_rng): Numbers that look like chance and are the same each time for the same `seed`.
 
+## std/decimal
+
+Exact numbers with digits behind the point, for money and everything else that is counted in tens. [More](decimal.md)
+
+- [`decimal.Decimal(n: Int, places: Int, big: List?)`](decimal.md#decimal): An exact number.
+- [`round(places: Int := 0, way: String := "half_even"): Decimal`](decimal.md#decimalround): Rounded to so many places behind the point.
+- [`divide(by: Decimal | Int, places: Int, way: String := "half_even"): Decimal`](decimal.md#decimaldivide): Divided by a number, and rounded once, to so many places.
+- [`fixed(places: Int, group: String := "", point: String := "."): String`](decimal.md#decimalfixed): A text with exactly so many places, for people.
+- [`places(): Int`](decimal.md#decimalplaces): How many digits it has behind the point.
+- [`abs(): Decimal`](decimal.md#decimalabs): The same number without its sign.
+- [`sign(): Int`](decimal.md#decimalsign): -1 for a number below 0, 1 for one above, and 0 for 0.
+- [`to_int(): Int`](decimal.md#decimalto_int): The same number as an Int.
+- [`to_float(): Float`](decimal.md#decimalto_float): The Float that is nearest to it.
+- [`decimal.of(value: String | Int | Decimal): Decimal`](decimal.md#of): The number that a text, an Int or another Decimal stands for.
+- [`decimal.from_float(value: Float): Decimal`](decimal.md#from_float): The number that a Float is shown as, with the fewest digits that mean this Float.
+- [`decimal.share(amount: String | Int | Decimal, weights: List, places: Int): [Decimal]`](decimal.md#share): An amount in parts that are as large as `weights` say, each with so many places, without losing or winning anything: together they are the amount.
+
 ## std/random
 
 Numbers, choices and words that nobody can foresee. [More](random.md)
@@ -218,8 +237,26 @@ Bytes as text (hex, Base64), and numbers in files and packets. [More](bytes.md)
 - [`bytes.u64_be(v: Int): List`](bytes.md#u64_be): `v` as 8 new bytes, highest first.
 - [`bytes.equal(a: List | String, b: List | String): Bool`](bytes.md#equal): Are they the same bytes?
 - [`bytes.concat(chunks: List): List`](bytes.md#concat): All of these bytes and texts, one behind the other.
-- [`bytes.find(haystack: List | String, needle: List | String, start: Int): Int`](bytes.md#find): Where `needle` begins in `haystack`, from `start` on: an index, or -1.
+- [`bytes.find(haystack: List | String, needle: List | String, start: Int := 0): Int`](bytes.md#find): Where `needle` begins in `haystack`, from `start` on: an index, or -1.
 - [`bytes.xor(a: List | String, b: List | String): List`](bytes.md#xor): Each byte of `a` with one of `b` in turn, by exclusive or: doing it twice gives `a` again.
+
+## std/text
+
+Working with whole texts: what changed between two, the words of a command line, an order for names with numbers, the word that was probably meant, sizes and times for people. [More](text.md)
+
+- [`text.changes(old: [String], new: [String]): [Dict]`](text.md#changes): How to make `new` from `old`: a list of pieces in their order, each of which is `{kind, old, new, items}`.
+- [`text.unified(old: String, new: String, options: Dict := {}): String`](text.md#unified): The changes between two texts, line by line, as `diff -u` and git show them and `patch` reads them.
+- [`text.command_words(line: String): [String]`](text.md#command_words): The words of a line as a shell would see them: blanks are between words, and mean nothing in quotes and behind a backslash.
+- [`text.command_line(words: [String]): String`](text.md#command_line): The line that a shell of Linux or macOS takes apart into these words again, for a command that is shown to people or given to `sh -c`.
+- [`text.natural(a: String, b: String): Int`](text.md#natural): The order of names with numbers in them, as people expect it: -1 when `a` comes first, 1 when `b` does, 0 when they are the same.
+- [`text.distance(a: String, b: String): Int`](text.md#distance): How many characters have to be changed, put in, left out or changed with the next one to make `b` of `a`.
+- [`text.nearest(word: String, words: [String]): String?`](text.md#nearest): The one of `words` that somebody probably meant who wrote `word`, or `none` when none is near: more than two characters differ, or more than one of a word with up to three.
+- [`text.indent(s: String, by: String): String`](text.md#indent): Each line that is not empty with `by` in front.
+- [`text.dedent(s: String): String`](text.md#dedent): A text without the blanks that all of its lines have in front.
+- [`text.size(bytes: Int): String`](text.md#size): A number of bytes for people, with three digits at most.
+- [`text.to_size(s: String): Int?`](text.md#to_size): The number of bytes that such a text means, or `none` when it means none.
+- [`text.duration(ms: Int): String`](text.md#duration): A length of time for people: its two largest parts, or milliseconds below a second.
+- [`text.to_duration(s: String): Int?`](text.md#to_duration): The milliseconds that such a text means, or `none` when it means none.
 
 ## std/unicode
 
@@ -253,7 +290,7 @@ Letters of all scripts. [More](unicode.md)
 
 Reading and writing files, and folders with everything in them. [More](files.md)
 
-- [`files.walk(dir: String): [String]`](files.md#walk): The path of everything below the folder `dir`, each folder before what is in it, by name.
+- [`files.walk(dir: String, leave_out: Bool := false): [String]`](files.md#walk): The path of everything below the folder `dir`, each folder before what is in it, by name.
 - [`files.remove_tree(path: String)`](files.md#remove_tree): Remove whatever is at `path`: a file, a link, or a folder with everything in it.
 - [`files.save(path: String, data: List | String)`](files.md#save): Write a whole file: a text, or a byte list.
 - [`files.add_to(path: String, data: List | String)`](files.md#add_to): Add a text or bytes to the end of a file.
@@ -266,11 +303,37 @@ Reading and writing files, and folders with everything in them. [More](files.md)
 - [`files.home(): String`](files.md#home): The folder of the user who runs this program.
 - [`files.data_dir(name: String): String`](files.md#data_dir): The folder in which the program `name` keeps what it has to remember, as it is usual on this system.
 
+## std/io
+
+Reading and writing piece by piece. [More](io.md)
+
+- [`io.Reader(source: String | List | Int | Dict, size: Int := 65536)`](io.md#reader): Gives the lines or bytes of a source one after the other.
+- [`read(most: Int := 65536): Bytes`](io.md#readerread): What is there, at most `most` bytes, without waiting for more than some.
+- [`line(most: Int? := none): String?`](io.md#readerline): The next line as a text, without what ends it (`\n` or `\r\n`), or `none` at the end.
+- [`each_line(fn: Proc | Dict)`](io.md#readereach_line): Call `fn` with one line after the other.
+- [`until(mark: Int | String | List, most: Int? := none): Bytes?`](io.md#readeruntil): The bytes up to a mark (a byte, a text or bytes), which is taken as well and is not among them.
+- [`exactly(count: Int): Bytes?`](io.md#readerexactly): So many bytes, for formats where a length comes first.
+- [`peek(count: Int := 1): Bytes`](io.md#readerpeek): The next `count` bytes, which stay there to be read.
+- [`skip(count: Int): Int`](io.md#readerskip): Leave out `count` bytes.
+- [`ended(): Bool`](io.md#readerended): Is nothing left?
+- [`rest(): Bytes`](io.md#readerrest): All that is left, as bytes.
+- [`text(): String`](io.md#readertext): All that is left, as a text.
+- [`close()`](io.md#readerclose): Closes what is read from, too.
+- [`io.Writer(target: String | List | Int | Dict | None := none, mode: String := "w", size: Int := 65536)`](io.md#writer): Collects what is written and passes it on in large pieces.
+- [`write(data: String | List)`](io.md#writerwrite): Write a text (its UTF-8) or bytes.
+- [`line(text: String := "")`](io.md#writerline): Write a text and `\n`.
+- [`flush()`](io.md#writerflush): Pass on all that waits here.
+- [`bytes(): Bytes`](io.md#writerbytes): What was written to memory.
+- [`text(): String`](io.md#writertext): The same as a text.
+- [`close()`](io.md#writerclose): Writes what waits and closes what is written to.
+- [`io.copy(source: String | List | Int | Dict, target: String | List | Int | Dict): Int`](io.md#copy): Everything that is left in `source`, to `target`.
+- [`io.input(): Reader`](io.md#input): The input of this program: what another program sends it, or what somebody types.
+
 ## std/path
 
 Taking paths of files apart and putting them together. [More](path.md)
 
-- [`path.is_abs(p: String): Bool`](path.md#is_abs): Does this path begin at the top, with `/`, `\` or a drive such as `C:/`?
+- [`path.is_abs(p: String): Bool`](path.md#is_abs): Does this path begin at the top, with `/`?
 - [`path.normalize(p: String): String`](path.md#normalize): The same path written in the shortest way: without `.`, `..`, doubled separators and one at the end.
 - [`path.join(a: String, b: String): String`](path.md#join): Two parts of a path put together.
 - [`path.join_all(parts: [String]): String`](path.md#join_all): Any number of parts put together.
@@ -286,6 +349,7 @@ Taking paths of files apart and putting them together. [More](path.md)
 
 What a program is told on the command line. [More](cli.md)
 
+- [`cli.warn(text: String)`](cli.md#warn): A line for the person who started the program: a warning, a mistake, how far it is.
 - [`cli.Program(name: String, about: String := "", version: String? := none)`](cli.md#program): A program, or one of its commands: `cli.Program("tasks", "Keep a list of things to do", "1.0")`.
 - [`flag(name: String, help: String := "", options: Dict := {})`](cli.md#programflag): Something that is switched on by its name: `--loud`.
 - [`option(name: String, help: String := "", options: Dict := {})`](cli.md#programoption): Something with a value: `--port 8080`.
@@ -302,7 +366,7 @@ Colours, tables and questions in a terminal. [More](term.md)
 
 - [`term.is_terminal(stream: Int := 1): Bool`](term.md#is_terminal): Is this stream a terminal, and not a file or a pipe?
 - [`term.size(): Dict`](term.md#size): How many rows and columns of text fit into the terminal: 24 and 80 where there is none.
-- [`term.colours(on: Bool? := none): Bool`](term.md#colours): Does `paint` give colours?
+- [`term.use_color(on: Bool? := none): Bool`](term.md#use_color): Does `paint` give colours?
 - [`term.paint(text: String, how: String): String`](term.md#paint): A text in a colour.
 - [`term.plain(text: String): String`](term.md#plain): A text without colours and other commands for the terminal.
 - [`term.width(text: String): Int`](term.md#width): How many columns a text takes in a terminal.
@@ -320,14 +384,60 @@ Colours, tables and questions in a terminal. [More](term.md)
 
 Run other programs, feed them, and keep what they say. [More](process.md)
 
-- [`process.pipeline(commands: [[String]], options: Dict): Dict`](process.md#pipeline): Run several programs at once, each reading what the one before it writes, as `a | b | c` does in a shell.
-- [`process.run(argv: [String], options: Dict): Dict`](process.md#run): Run one program and wait for it.
+- [`process.pipeline(commands: [[String]], options: Dict := {}): Dict`](process.md#pipeline): Run several programs at once, each reading what the one before it writes, as `a | b | c` does in a shell.
+- [`process.run(argv: [String], options: Dict := {}): Dict`](process.md#run): Run one program and wait for it.
+- [`process.text(argv: [String], options: Dict := {}): String`](process.md#text): What a program says, without the ends of lines behind it, as `$(...)` in a shell.
+
+## std/log
+
+What a program tells about its work, for whoever runs it. [More](log.md)
+
+- [`log.Logger(place: Dict, fields: Dict := {}, level: String? := none)`](log.md#logger): What writes lines that all have some fields.
+- [`with(fields: Dict, level: String? := none): Logger`](log.md#loggerwith): A logger with these fields as well, and with a level of its own if one is given.
+- [`enabled(level: String): Bool`](log.md#loggerenabled): Is a line of this level written?
+- [`close()`](log.md#loggerclose): Closes the file of `log.open`.
+- [`log.setup(options: Dict := {})`](log.md#setup): Say what is written, how and where.
+- [`log.open(options: Dict): Logger`](log.md#open): A second log, which has nothing to do with the first, such as one line for each request of a server.
+- [`log.debug(message: String, fields: Dict := {})`](log.md#debug): What only somebody who looks for a mistake wants to know.
+- [`log.info(message: String, fields: Dict := {})`](log.md#info): What happened, and was to be expected.
+- [`log.warn(message: String, fields: Dict := {})`](log.md#warn): What somebody should look at, although it went on.
+- [`log.error(message: String, fields: Dict := {})`](log.md#error): What did not work.
+- [`log.with(fields: Dict, level: String? := none): Logger`](log.md#with): A logger that writes these fields in each line, for one module or one request.
+- [`log.enabled(level: String): Bool`](log.md#enabled): Is a line of this level written?
+
+## std/config
+
+The settings of a program: what is usual, a file, and the environment, which wins. [More](config.md)
+
+- [`config.Value(kind: String | Dict, options: Dict)`](config.md#value): What is known about one setting.
+- [`config.value(kind: String, options: Dict := {}): Value`](config.md#value): One setting of a shape, when its usual value does not say enough.
+- [`config.load(shape: Dict, options: Dict := {}): Dict`](config.md#load): The settings of a program, as a dict that looks like the shape.
+- [`config.show(shape: Dict, settings: Dict): Dict`](config.md#show): The settings with `***` in place of each secret that is not empty, to write them into a log.
+- [`config.describe(shape: Dict, env: String? := none): String`](config.md#describe): A text for people with all settings, one in a line, for `--help`: the name, the variable of the environment when `env` is given, what is needed, what is usual, and `about`.
+- [`config.parse_env(text: String): {String}`](config.md#parse_env): The variables of a file such as `.env`, which many programs read:
+
+## std/errors
+
+Taking an error apart. [More](errors.md)
+
+- [`errors.kind(err: String): String`](errors.md#kind): The kind of an error with all its parts, `""` when the text does not begin with one.
+- [`errors.group(err: String): String`](errors.md#group): The first name of the kind.
+- [`errors.text(err: String): String`](errors.md#text): What happened, without the kind in front.
+- [`errors.is_kind(err: String, wanted: String): Bool`](errors.md#is_kind): Would `except _: wanted` take the error?
+- [`errors.again(err: String, doing: String)`](errors.md#again): Raise a caught error once more, with what the program was doing in front of its text.
 
 ## std/test
 
 Checks for your own programs. [More](test.md)
 
-- [`test.suite(name: String): Dict`](test.md#suite): Begin a set of checks with this name.
+- [`test.eq(actual, expected, label := none)`](test.md#eq): Is this value `expected`?
+- [`test.ne(actual, unexpected, label := none)`](test.md#ne): Is this value anything but `unexpected`?
+- [`test.check(cond, label := none)`](test.md#check): Is `cond` true?
+- [`test.approx(actual: Int | Float, expected: Int | Float, eps: Int | Float := 0.000000001, label := none)`](test.md#approx): Do two numbers differ by `eps` at most?
+- [`test.raises(fn: Proc | Dict, kind: String := "", label := none): String`](test.md#raises): Does calling `fn` raise an error of this kind, or any if none is named?
+- [`test.skip(why: String)`](test.md#skip): Leave the test that is running, because it cannot be done here.
+- [`test.run(module: Dict, only: String := "", all: Bool := false, before: Proc? := none): Dict`](test.md#run): Run the tests of a module: each proc whose name begins with `test_`, or only those with `only` in their names.
+- [`test.suite(name: String): Dict`](test.md#suite): The other way, for a program that is its own test: a set of checks that are counted, and go on after one that does not hold.
 
 ## std/time
 
@@ -372,18 +482,25 @@ Reading and writing JSON (RFC 8259). [More](json.md)
 
 - [`json.parse(text: String)`](json.md#parse): The value that a text in JSON stands for.
 - [`json.stringify(val): String`](json.md#stringify): A value as JSON on one line, without blanks: to send, or for a file with one value on each line.
-- [`json.pretty(val, indent_spaces: Int): String`](json.md#pretty): A value as JSON that people like to read: each thing on a line of its own, `indent_spaces` further in for each level.
+- [`json.pretty(val, indent_spaces: Int := 2): String`](json.md#pretty): A value as JSON that people like to read: each thing on a line of its own, `indent_spaces` further in for each level.
 
 ## std/csv
 
 Tables as text, as spreadsheets save and open them (CSV, RFC 4180). [More](csv.md)
 
-- [`csv.parse_with_delim(text: String, delim: String): [[String]]`](csv.md#parse_with_delim): The rows of a table with `delim`, one character, between the fields.
-- [`csv.parse(text: String): [[String]]`](csv.md#parse): The rows of a table, each a list of texts.
+- [`csv.parse(text: String, options: Dict := {}): [[String]]`](csv.md#parse): The rows of a table, each a list of texts.
+- [`csv.parse_dicts(text: String, options: Dict := {}): [{String}]`](csv.md#parse_dicts): A table whose first row has the names of the columns: a dict for each of the other rows.
+- [`csv.Reader(source: String | List | Int | Dict, options: Dict := {})`](csv.md#reader): A table that is read row by row, so that it may be larger than the memory.
+- [`next(): [String] | None`](csv.md#readernext): The next row, or `none` behind the last one.
+- [`next_dict(): {String} | None`](csv.md#readernext_dict): The next row as a dict, or `none`.
+- [`close()`](csv.md#readerclose): Closes the file, when a path was given.
+- [`csv.each(source: String | List | Int | Dict, fn: Proc | Dict, options: Dict := {})`](csv.md#each): Call `fn` with one row after the other of a table that may be larger than the memory.
+- [`csv.each_dict(source: String | List | Int | Dict, fn: Proc | Dict, options: Dict := {})`](csv.md#each_dict): As `each`, with a dict for each row, as `parse_dicts` makes them.
+- [`csv.stringify(rows: [List], options: Dict := {}): String`](csv.md#stringify): Rows as text, without a line end behind the last one.
+- [`csv.stringify_dicts(dicts: [Dict], options: Dict := {}): String`](csv.md#stringify_dicts): Dicts as a table whose first row has the names of the columns: all keys, in the order in which they are met.
+- [`csv.parse_with_delim(text: String, delim: String): [[String]]`](csv.md#parse_with_delim): The rows of a table with `delim` between the fields.
 - [`csv.parse_dicts_with_delim(text: String, delim: String): [{String}]`](csv.md#parse_dicts_with_delim): As `parse_dicts`, with `delim` between the fields.
-- [`csv.parse_dicts(text: String): [{String}]`](csv.md#parse_dicts): A table whose first row has the names of the columns: a dict for each of the other rows.
 - [`csv.stringify_with_delim(rows: [List], delim: String): String`](csv.md#stringify_with_delim): As `stringify`, with `delim` between the fields.
-- [`csv.stringify(rows: [List]): String`](csv.md#stringify): Rows as text, without a line end behind the last one.
 
 ## std/toml
 
@@ -391,6 +508,13 @@ Settings that people write by hand (TOML 1.0). [More](toml.md)
 
 - [`toml.parse(text: String): Dict`](toml.md#parse): The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for `[[name]]`.
 - [`toml.stringify(tbl): String`](toml.md#stringify): A dict as TOML, that `parse` makes the same dict of: first what is simple, then a `[section]` for each dict in it and `[[name]]` for each dict of a list.
+
+## std/ini
+
+Settings in lines with `name = value` below `[section]`, as many programs have them. [More](ini.md)
+
+- [`ini.parse(text: String, options: Dict := {}): Dict`](ini.md#parse): The settings: names above the first section stand in the dict itself, and each section is a dict in it.
+- [`ini.stringify(settings: Dict): String`](ini.md#stringify): The text for settings: first what stands in the dict itself, then a section for each dict in it.
 
 ## std/url
 

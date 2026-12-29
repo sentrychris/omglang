@@ -38,5 +38,5 @@ for text in ["{% for a in range(1000) %}{% for b in range(1000) %}{% for c in ra
 }
 emit "done"
 OMG
-template_said=$(timeout 180 "$OMG_NATIVE" "$TMPDIR_TEST/hostile.omg" 2>&1 | tr -d '\r')
+template_said=$(within 180 "$OMG_NATIVE" "$TMPDIR_TEST/hostile.omg" 2>&1 | tr -d '\r')
 if [ "$template_said" = done ]; then pass "std/template, templates that are made to take long"; else fail "std/template, templates that are made to take long" "$template_said"; fi

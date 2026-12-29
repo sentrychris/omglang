@@ -1,0 +1,491 @@
+;;;omg
+
+# tools/debugger/engine.omg
+#
+# What debugging a program is, however it is made to run: breakpoints, where
+# statements begin, what an error meets on its way, names of files. What a person or
+# an editor sees of it is elsewhere (debug.omg, dap.omg); they work with any engine.
+#
+#     alloc s := begin.session(program, how)
+#     s.start({argv: [program, "x"], pty: true})      stands before its first line
+#     s.set_break(file, 12, {condition: "n > 3"})
+#     s.go()                                          and s.over(f), s.into(f), s.out(f), f a Frame
+#     alloc e := s.wait(-1)                           an Event, or none when the time is up
+#
+# There are two. session.omg is for machine code on Linux on x86-64: the system
+# holds the program. interpreter.omg is for every system: the bytecode interpreter
+# runs it, in a process of its own (guest.omg). Each has, besides what is here:
+#
+#   start(how), kill(), close(), let_go()     let_go leaves it to itself
+#   go(), over(f), into(f), out(f), pause()
+#   meanwhile(change), wait(ms)
+#   handles(), patience()                     what to wait for with tcp_poll while it runs, and
+#                                             for how long: 0 when there is news already
+#   command(argv)                             what somebody else has to run instead, such as
+#                                             a terminal; then start({taken: true})
+#   frames(most), locals(f), globals(file)
+#   evaluate(text, f), offers(f, text, place), put(place, value)
+#   reading                                   values.Reading: what is in a value
+#
+# and when it has started `pid`, and `stdin`, `stdout`, `stderr` and `pty` as
+# process_start gives them.
+
+import "std/str" as str
+import "std/path" as path
+import "source.omg" as source
+import "express.omg" as express
+
+# What has happened. `what`:
+#   "stopped"   `why`: "start", "break", "step", "pause", "error", "signal"; `text` says more;
+#               `breaks`: the numbers of the breakpoints, `result`: the value that a proc gave
+#               back, when a step has left it
+#   "ended"     `code`: its exit code, 128 + the number when a signal ended it
+#   "log"       `text`: what a breakpoint had to write; the program runs on
+#   "changed"   it has become another program (exec), which is not looked at any more
+class Event {
+    alloc why := ""
+    alloc text := ""
+    alloc breaks := []
+    alloc passing := false           # only at a breakpoint that was meant for once
+    alloc result := none
+    alloc code := 0
+    alloc file := -1
+    alloc line := 0
+    proc init(what) { self.what := what }
+}
+
+class Break {
+    proc init(number, file, line) {
+        self.number := number
+        self.file := file                # its number in Tables.files
+        self.asked := line
+        self.line := line                # where there is code
+        self.at := []                    # places in Tables; none: there is no code
+        self.condition := ""
+        self.hits := 0                   # stop only from this time on
+        self.log := ""                   # write this and go on
+        self.once := false
+        self.on := true
+        self.named := ""                 # the proc that it is at the beginning of
+        self.seen := 0
+        self.id := 0                     # for an engine that tells another process of it
+    }
+}
+
+# A proc that runs, or waits for one that it has called.
+class Frame {
+    proc init(routine, address, base, cfa) {
+        self.routine := routine          # tables.Routine
+        self.address := address          # where it is; for one that waits, in the call
+        self.base := base                # no two that are there at once have the same; the way to its variables
+        self.cfa := cfa                  # where the stack was before the call; it stays while it runs
+        self.file := -1
+        self.line := 0
+        self.innermost := false          # does the program stand in it?
+    }
+}
+
+class Engine {
+    proc init(program, tables) {
+        self.program := program
+        self.tables := tables            # tables.Tables or code.Tables: files, procs, lines
+        self.pid := 0
+        self.stdin := none
+        self.stdout := none
+        self.stderr := none
+        self.pty := none
+        self.running := false
+        self.ended := false
+        self.breaks := []
+        self.next_number := 1
+        self.errors := "uncaught"        # "all", "none"
+        self.everywhere := false         # does `into` go into the standard library, too?
+        self.root := ""                  # files under this folder are the person's own
+        self.sources := {}
+        self.kept_rows := {}
+        self.kept_entries := {}
+        self.names_around := {}          # see is_around
+        self.reading := none
+        self.error := ""                 # the one that it has stopped at
+    }
+
+    # --- files ---
+
+    proc source_of(file: Int) {
+        if file < 0 { return none }
+        if not has_key(self.sources, "" + file) {
+            alloc s := none
+            try { s := source.Source(self.tables.files[file]) } except _ { }
+            self.sources["" + file] := s
+        }
+        return self.sources["" + file]
+    }
+
+    # The number of the file that somebody means: its path, or the end of it.
+    # -1: the program has none, or several that end so.
+    proc file_named(name: String): Int {
+        alloc whole := path.normalize(name)
+        for i, f in self.tables.files { if path.normalize(f) == whole { return i } }
+        alloc found := -1
+        for i, f in self.tables.files {
+            if str.ends_with(f, "/" + whole) {
+                if found >= 0 { return -1 }
+                found := i
+            }
+        }
+        return found
+    }
+
+    # Is this a file that somebody works on, and not the library?
+    proc is_own(file: Int): Bool {
+        if file < 0 { return false }
+        if self.everywhere { return true }
+        alloc f := self.tables.files[file]
+        if self.root != "" and not str.starts_with(f, self.root + "/") { return false }
+        return str.index_of(f, "/std/") < 0
+    }
+
+    # --- where statements begin ---
+
+    # The places in this proc where a step can end: where another statement begins than the
+    # one before it. Where only another proc or a class is written down nobody wants to stop.
+    proc rows_for(p): List {
+        alloc key := "" + p.from
+        if has_key(self.kept_rows, key) { return self.kept_rows[key] }
+        alloc t := self.tables
+        alloc out := []
+        alloc last := none
+        alloc entry := self.tables.entry_row(p)
+        alloc i := entry
+        alloc before := 0
+        loop i >= 0 and i < length(t.row_at) and t.row_at[i] < p.to {
+            # What a call leaves out is written down in the first line of a proc: this is still
+            # the statement with the call.
+            alloc head := (i > entry or p.name == "<top-level>") and self.is_head(t.row_file[i], t.row_line[i])
+            if t.row_line[i] > 0 and not head {
+                alloc now := self.statement_at(t.row_file[i], t.row_line[i])
+                alloc begins := t.row_begins[i] and now != last
+                # The end of the first block of a `try` counts as its first line.
+                alloc end := self.end_of_try(t.row_file[i], t.row_line[i])
+                if begins and (before <= t.row_line[i] or before > end) { append(out, t.row_at[i]) }
+                last := now
+                before := t.row_line[i]
+            }
+            i += 1
+        }
+        # What works out the values that a call leaves out goes on in the proc itself.
+        self.kept_rows[key] := out
+        for other in t.procs {
+            if other.from != p.from and other.line == p.line and other.file == p.file and other.name == p.name { out := [*out, *self.rows_for(other)] }
+        }
+        self.kept_rows[key] := out
+        return out
+    }
+    proc end_of_try(file: Int, line: Int): Int {
+        alloc s := self.source_of(file)
+        return s != none and has_key(s.ends, line) ? s.ends[line] : 0
+    }
+    proc is_head(file: Int, line: Int): Bool {
+        alloc s := self.source_of(file)
+        return s != none and has_key(s.heads, line)
+    }
+    proc statement_at(file: Int, line: Int): Int {
+        alloc s := self.source_of(file)
+        alloc at := s == none ? -1 : s.statement(line)
+        return (file << 32) + (at < 0 ? line : 1 << 24 | at)
+    }
+
+    # Where the procs begin that `into` goes into.
+    proc entries(): List {
+        alloc key := self.everywhere ? "all" : self.root
+        if has_key(self.kept_entries, key) { return self.kept_entries[key] }
+        alloc out := []
+        alloc own := [self.is_own(i) for i in 0..length(self.tables.files)]
+        for p in self.tables.procs {
+            if p.file < 0 or p.line <= 0 or not own[p.file] or self.is_maker(p) { continue }
+            alloc row := self.tables.entry_row(p)
+            if row >= 0 { append(out, self.tables.row_at[row]) }
+        }
+        self.kept_entries[key] := out
+        return out
+    }
+
+    # Do the procs that this one is written in have a variable with that name? The program keeps
+    # those for it that it uses, and they are among its own then.
+    proc is_around(p, name: String): Bool {
+        alloc key := "" + p.from
+        if not has_key(self.names_around, key) {
+            alloc names := {}
+            alloc s := self.source_of(p.file)
+            alloc line := p.line
+            loop s != none and has_key(s.around, "" + line) {
+                line := s.around["" + line]
+                for q in self.tables.procs { if q.file == p.file and q.line == line { for v in q.variables { names[shown_name(v.name)] := true } } }
+            }
+            self.names_around[key] := names
+        }
+        return has_key(self.names_around[key], name)
+    }
+
+    # What makes an object of a class: nobody has written it, and its `init` comes next.
+    proc is_maker(p): Bool {
+        alloc s := self.source_of(p.file)
+        return s != none and has_key(s.classes, p.name) and str.index_of(p.name, ".") < 0
+    }
+
+    # --- breakpoints ---
+
+    # In the line `line`, or the next one that has code.
+    proc set_break(file: Int, line: Int, how: Dict) {
+        alloc b := Break(self.next_number, file, line)
+        self.next_number += 1
+        for k, v in how { b[k] := v }
+        alloc t := self.tables
+        alloc has := t.of_line[file]
+        alloc s := self.source_of(file)
+        alloc most := s == none ? line + 20 : length(s.lines) + 1
+        loop b.line <= most {
+            alloc [first, last] := s == none ? [line, line] : s.whole(b.line)
+            if last > first {
+                b.at := self.beginnings(file, first, last)
+                if length(b.at) > 0 {
+                    b.line := first
+                    break
+                }
+            }
+            # Where a proc is written down its first statement is meant, not the moment in
+            # which the name gets it.
+            if self.is_head(file, b.line) {
+                b.at := [t.row_at[self.tables.entry_row(p)] for p in t.procs if p.file == file and p.line == b.line and self.tables.entry_row(p) >= 0 and not self.is_maker(p)]
+            } else { for row in has_key(has, b.line) ? has[b.line] : [] {
+                if self.is_begin(row, b.line) { append(b.at, t.row_at[row]) }
+            } }
+            if length(b.at) > 0 { break }
+            b.line += 1
+        }
+        if length(b.at) == 0 { b.line := line }
+        append(self.breaks, b)
+        return b
+    }
+    # Where the statement begins that goes from line `first` to `last`. What it does first can be
+    # in any of them.
+    proc beginnings(file: Int, first: Int, last: Int): List {
+        alloc t := self.tables
+        alloc out := []
+        alloc meant := self.statement_at(file, first)
+        for line in first..last + 1 {
+            for row in has_key(t.of_line[file], line) ? t.of_line[file][line] : [] {
+                alloc p := t.proc_at(t.row_at[row])
+                if p != none and self.statement_at(file, line) == meant and list_has(self.rows_for(p), t.row_at[row]) { append(out, t.row_at[row]) }
+            }
+        }
+        return out
+    }
+    # The file and the line to show for a place where the program stands: at the beginning of a
+    # statement that is the statement's first line.
+    proc stands_at(at: Int): List? {
+        alloc place := self.tables.place_at(at)
+        if place == none { return none }
+        alloc s := self.source_of(place[0])
+        alloc first := s == none ? place[1] : s.whole(place[1])[0]
+        if first == place[1] { return place }
+        alloc p := self.tables.proc_at(at)
+        return p != none and list_has(self.rows_for(p), at) ? [place[0], first] : place
+    }
+    proc is_begin(row: Int, line: Int): Bool {
+        alloc t := self.tables
+        if not t.row_begins[row] { return false }
+        alloc p := t.proc_at(t.row_at[row])
+        if p == none { return false }
+        alloc entry := self.tables.entry_row(p)
+        if row <= entry { return row == entry }
+        return t.row_line[row - 1] != line or t.row_file[row - 1] != t.row_file[row] or row - 1 == entry and t.row_at[row - 1] == p.from
+    }
+
+    # At the beginning of each proc that has this name. A method is Class.name.
+    proc set_break_in(name: String, how: Dict) {
+        for p in self.tables.procs {
+            if p.file < 0 or p.name != name and not str.ends_with(p.name, "." + name) { continue }
+            alloc row := self.tables.entry_row(p)
+            if row < 0 { continue }
+            alloc b := Break(self.next_number, p.file, p.line)
+            self.next_number += 1
+            for k, v in how { b[k] := v }
+            b.at := [self.tables.row_at[row]]
+            b.named := name
+            append(self.breaks, b)
+            return b
+        }
+        return none
+    }
+
+    # Returns whether there was one with this number.
+    proc clear_break(number: Int): Bool {
+        alloc before := length(self.breaks)
+        self.breaks := [b for b in self.breaks if b.number != number]
+        return length(self.breaks) < before
+    }
+    # All of a file, before an editor says which there are now.
+    proc clear_file(file: Int) { self.breaks := [b for b in self.breaks if b.file != file or b.named != "" or b.number == 0] }
+    proc clear_named() { self.breaks := [b for b in self.breaks if b.named == ""] }
+
+    # Lines from `from` to `to` that a breakpoint can be in.
+    proc lines_with_code(file: Int, from: Int, to: Int): List {
+        alloc has := self.tables.of_line[file]
+        return [line for line in from..to + 1 if has_key(has, line)]
+    }
+
+    # Stop before the first statement of the file with this number.
+    proc stop_at_first(file: Int): Bool {
+        for p in self.tables.procs {
+            if p.name != "<top-level>" { continue }
+            for at in self.rows_for(p) {
+                if self.tables.row_file[self.tables.row_of(at)] != file { continue }
+                alloc b := Break(0, file, 0)
+                b.once := true
+                b.at := [at]
+                append(self.breaks, b)
+                return true
+            }
+        }
+        return false
+    }
+
+    proc first_of(p): Int {
+        alloc row := self.tables.entry_row(p)
+        return row < 0 ? -1 : self.tables.row_at[row]
+    }
+    proc is_entry(here: Int): Bool {
+        alloc p := self.tables.proc_at(here)
+        return p != none and self.first_of(p) == here and p.line > 0 and self.is_own(p.file) and not self.is_maker(p)
+    }
+
+    # What the breakpoints there want: [those that stop it, what is wrong with a condition,
+    # what is to be written or none].
+    proc hits_at(here: Int): List {
+        alloc hit := []
+        alloc trouble := ""
+        alloc log := none
+        for b in self.breaks {
+            if not b.on or not list_has(b.at, here) { continue }
+            alloc yes := true
+            if b.condition != "" {
+                try { yes := express.holds(self, self.frames(1)[0], b.condition) } except err {
+                    trouble := f"the condition of breakpoint {b.number} is wrong: {err}"
+                    yes := true
+                }
+            }
+            if not yes { continue }
+            b.seen += 1
+            if b.seen < b.hits { continue }
+            if b.log != "" {
+                log := (log == none ? "" : log + "\n") + self.fill(b.log)
+                continue
+            }
+            append(hit, b)
+        }
+        if length(hit) > 0 { self.breaks := [b for b in self.breaks if not (b.once and list_has_break(hit, b))] }
+        return [hit, trouble, log]
+    }
+    proc break_event(hit: List, trouble: String): Event {
+        alloc e := Event("stopped")
+        e.why := hit[0].number == 0 ? "start" : "break"
+        e.text := trouble
+        e.breaks := [b.number for b in hit if b.number > 0]
+        e.passing := length([b for b in hit if not b.once]) == 0
+        return e
+    }
+    proc log_event(text: String, here: Int): Event {
+        alloc e := Event("log")
+        e.text := text
+        alloc place := self.stands_at(here)
+        if place != none {
+            e.file := place[0]
+            e.line := place[1]
+        }
+        return e
+    }
+
+    # Is there an `except` for this error on the way out? What runs the program only knows that
+    # there is something that wants to see it: a `finally`, or an `except` for other kinds.
+    # `active` says how many of these each frame has, by its `base`.
+    proc will_be_caught(text: String, active: Dict): Bool {
+        alloc kind := str.split(text, ":")[0]
+        for f in self.frames(1000000) {
+            if not has_key(active, f.base) { continue }
+            alloc s := self.source_of(f.file)
+            if s == none { return true }
+            alloc left := active[f.base]
+            for t in s.tries_at(f.line) {
+                if left <= 0 { break }
+                for kinds in t.handlers { if length(kinds) == 0 or list_has(kinds, kind) { return true } }
+                left -= t.has_finally and length(t.handlers) > 0 ? 2 : 1
+            }
+        }
+        return false
+    }
+
+    # --- names and expressions ---
+
+    # The file that is called `name` in this one, or -1.
+    proc imported(file: Int, name: String): Int {
+        alloc s := self.source_of(file)
+        if s == none or not has_key(s.imports, name) { return -1 }
+        alloc what := s.imports[name]
+        alloc whole := path.normalize(path.join(path.dirname(self.tables.files[file]), what))
+        for i, f in self.tables.files {
+            if path.normalize(f) == whole or str.starts_with(what, "std/") and str.ends_with(f, "/" + what) { return i }
+        }
+        return -1
+    }
+    # The proc with this name at the left margin of a file, or none.
+    proc proc_of(file: Int, name: String) {
+        for p in self.tables.procs { if p.file == file and p.name == name { return p } }
+        return none
+    }
+
+    proc call_here(at, called: List, args: List) { raise("ValueError", "procs of the program cannot be called from here") }
+
+    proc evaluate(text: String, frame) { return express.evaluate(self, frame, text) }
+    proc offers(frame, text: String, place: Int): List { return express.offers(self, frame, text, place) }
+
+    # The text of a log breakpoint, with what is between { and } filled in.
+    proc fill(text: String): String {
+        alloc out := ""
+        alloc rest := text
+        loop true {
+            alloc open := str.index_of(rest, "{")
+            alloc close := str.index_of(rest, "}")
+            if open < 0 or close < open { return out + rest }
+            alloc value := ""
+            try { value := express.shown(self, self.evaluate(rest[open + 1:close], self.frames(1)[0]), 400) } except err { value := "<" + err + ">" }
+            out += rest[:open] + value
+            rest := rest[close + 1:]
+        }
+    }
+}
+
+proc stopped_event(why: String): Event {
+    alloc e := Event("stopped")
+    e.why := why
+    return e
+}
+
+proc list_has(xs: List, x): Bool {
+    for y in xs { if y == x { return true } }
+    return false
+}
+proc list_has_break(xs: List, b): Bool {
+    for y in xs { if y.number == b.number and y.at == b.at { return true } }
+    return false
+}
+# A variable by the name that it has in the program, or "" for one that the compiler made.
+proc shown_name(name: String): String {
+    # Two files have one of this name.
+    if str.starts_with(name, "__mod_") {
+        alloc at := str_find(name, "__", 6)
+        return at < 0 ? "" : shown_name(name[at + 2:])
+    }
+    if str.starts_with(name, "__") { return "" }
+    return name
+}

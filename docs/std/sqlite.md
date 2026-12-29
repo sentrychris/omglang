@@ -48,9 +48,12 @@ about it. A file that cannot be opened is a FileError, one that is not there a
 FileError.NotFound. What a program itself does wrong is a ValueError or a TypeError.
 
 It needs the library: libsqlite3.so.0 on Linux (the package libsqlite3-0 or
-sqlite-libs), and what macOS and Windows bring along. The VM on Linux (omg
---vm), OMG OS and JavaScript cannot load libraries. Without the library, open()
-is a SystemError.NotFound.
+sqlite-libs), and what macOS and Windows bring along. OMG OS and JavaScript
+cannot load libraries. Without the library, open() is a SystemError.NotFound.
+
+Which SQL there is, its version decides, and systems bring versions of different
+ages: RETURNING, for example, needs SQLite 3.35 from 2021. `sqlite.version()` says
+which one it is.
 
 One program can have a file open several times, and several programs can have
 the same one. But a copy of the program (fork, std/workers) cannot use what the

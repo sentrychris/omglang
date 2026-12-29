@@ -8,12 +8,23 @@
 #     r.code                                     # 0
 #     r.stdout                                   # "fig\npear\n"
 #
+#     process.text(["echo", "two  words"])       # "two  words"
+#
 # A program and what it is told are a list, so a blank or a `;` in a name means nothing to
 # any shell: there is none.
 #
-# These wait until the programs have ended. To go on in the meantime, use the built-in
-# functions below them: `process_start`, `process_wait`, `process_stop`, and `tcp_read`,
-# `tcp_write` and `tcp_poll` on the pipes.
+# These wait until the programs have ended and keep all that they say. To go on in the
+# meantime, or to read a long output line by line, start the program with a builtin and put
+# a Reader of `std/io` on its pipe:
+#
+#     import "std/io" as io
+#     alloc p := process_start(["sort"], {stdin: "pipe", stdout: "pipe"})
+#     tcp_write(p.stdin, "pear\nfig\n")
+#     tcp_close(p.stdin)
+#     alloc out := io.Reader(p.stdout)
+#     out.line()                                 # "fig"
+#     out.close()
+#     process_wait(p.process, -1)                # 0
 #
 # | Option | |
 # | --- | --- |
@@ -23,23 +34,32 @@
 # | `stderr` | the same for errors; `"stdout"` puts them with the output |
 # | `dir`, `env` | the folder to start in, and changes to the environment |
 # | `user` | who the programs run as: `{uid, gid, groups}` (only root may) |
-# | `timeout_ms` | stop the programs when they take longer than this |
+# | `timeout_ms` | end the programs when they take longer than this |
+# | `group` | `true`: the time limit also ends all that the programs have started themselves, such as the compilers of a `make`. Ctrl-C in the terminal then no longer reaches them. Not on Windows |
+# | `most` | how many bytes of output and errors are kept at most. When there are more, the programs are ended and there is a ProcessError.Limit. A program that never stops to write would otherwise fill the memory |
 # | `bytes` | `true`: `stdout` and `stderr` as lists of bytes, not as text |
 #
-# None of them has to be there. The result is a dict: `code` (of the last program, 0 when
+# None of them has to be there, and one that is `none` counts as left out. The result is a dict: `code` (of the last program, 0 when
 # all went well), `codes` (of each), `stdout`, `stderr` (`""` for what was not kept) and
 # `timed_out`.
 
-proc _options(options) {
-    alloc known := ["input", "stdin", "stdout", "stderr", "dir", "env", "user", "timeout_ms", "bytes"]
+alloc _KNOWN := ["input", "stdin", "stdout", "stderr", "dir", "env", "user", "timeout_ms", "group", "most", "bytes"]
+
+# The options without those that are none.
+proc _given(options: Dict, who: String): Dict {
     for name in dict_keys(options) {
-        alloc ok := false
-        for k in known { ok := ok or k == name }
-        if not ok { raise("ValueError", f"process: there is no option '{name}'") }
+        if not (name in _KNOWN) {
+            raise("ValueError", f"process.{who}: there is no option '{name}', only {list_join(_KNOWN, ", ")}")
+        }
     }
-    if has_key(options, "input") and has_key(options, "stdin") {
-        raise("ValueError", "process: 'input' and 'stdin' cannot both be given")
+    alloc given := {name: value for name, value in options if value != none}
+    if has_key(given, "input") and has_key(given, "stdin") {
+        raise("ValueError", f"process.{who}: 'input' and 'stdin' cannot both be given")
     }
+    for name in ["timeout_ms", "most"] {
+        if has_key(given, name) and (type_of(given[name]) != 2 or given[name] < 0) { raise("ValueError", f"process.{who}: '{name}' is a number from 0 on") }
+    }
+    return given
 }
 
 # Write `data` to the pipe `into`, and read from the pipes `froms` until
@@ -47,8 +67,9 @@ proc _options(options) {
 # for another for ever. Appends what comes to the lists in `kept`,
 # as strings (which may begin or end in the middle of a character).
 # Returns false when the time was up first. Closes the pipes it got to
-# the end of, and puts none in their place.
-proc _talk(pipes, data, kept, deadline) {
+# the end of, and puts none in their place. More than `most` bytes are an error.
+proc _talk(pipes, data, kept, deadline, most: Int?) {
+    alloc size := 0
     alloc sent := 0
     if pipes[0] != none { tcp_nonblocking(pipes[0], true) }
     loop true {
@@ -83,6 +104,8 @@ proc _talk(pipes, data, kept, deadline) {
                     pipes[i] := none
                 } else {
                     append(kept[i], bytes_to_string(got))
+                    size += length(got)
+                    if most != none and size > most { raise("ProcessError.Limit", f"process: more than {most} bytes came") }
                 }
             }
         }
@@ -94,13 +117,20 @@ proc _talk(pipes, data, kept, deadline) {
 #
 #     alloc words := process.pipeline([["sort"], ["uniq"]], {input: "pear\nfig\npear\n"})
 #     words.stdout                               # "fig\npear\n"
-proc pipeline(commands: [[String]], options: Dict): Dict {
-    _options(options)
+proc pipeline(commands: [[String]], options: Dict := {}): Dict {
+    if length(commands) == 0 { raise("ValueError", "process.pipeline: there is no command") }
+    return _run(commands, options, "pipeline")
+}
+
+proc _run(commands: [[String]], options: Dict, who: String): Dict {
+    options := _given(options, who)
     alloc n := length(commands)
-    if n == 0 { raise("ValueError", "process: a pipeline needs a command") }
     alloc deadline := none
     if has_key(options, "timeout_ms") { deadline := clock_ms() + options.timeout_ms }
     alloc started := []
+    # The programs have a group of their own, whose number is that of the first.
+    alloc grouped := has_key(options, "group") and options.group
+    alloc group: Int? := none
     # Ours: the input, the output, and the errors of each program.
     alloc pipes := list_repeat(none, n + 2)
     alloc kept := [[] for i in 0..n + 2]
@@ -116,20 +146,24 @@ proc pipeline(commands: [[String]], options: Dict): Dict {
             if has_key(options, "dir") { o.dir := options.dir }
             if has_key(options, "env") { o.env := options.env }
             if has_key(options, "user") { o.user := options.user }
+            if grouped { o.group := group ?? true }
             alloc p := process_start(commands[i], o)
             append(started, p.process)
+            if grouped and group == none { group := p.pid }
             if i == 0 { pipes[0] := p.stdin }
             pipes[2 + i] := p.stderr
             if between != none { tcp_close(between) }
             between := none
             if i == n - 1 { pipes[1] := p.stdout } else { between := p.stdout }
         }
-        in_time := _talk(pipes, has_key(options, "input") ? to_bytes(options.input) : [], kept, deadline)
+        in_time := _talk(pipes, has_key(options, "input") ? to_bytes(options.input) : [], kept, deadline, has_key(options, "most") ? options.most : none)
         for p in started {
             alloc code := none
             if in_time { code := process_wait(p, deadline == none ? -1 : (deadline > clock_ms() ? deadline - clock_ms() : 0)) }
             if code == none {
                 in_time := false
+                # (While one of them is not waited for, nobody else can have the number.)
+                if group != none { process_kill(-group, true) }
                 process_stop(p, true)
                 code := process_wait(p, -1)
             }
@@ -138,6 +172,7 @@ proc pipeline(commands: [[String]], options: Dict): Dict {
     } finally {
         # After an error, nothing stays behind.
         for h in pipes + [between] { if h != none { tcp_close(h) } }
+        if group != none and length(codes) < length(started) { process_kill(-group, true) }
         for i in length(codes)..length(started) {
             process_stop(started[i], true)
             process_wait(started[i], -1)
@@ -150,8 +185,40 @@ proc pipeline(commands: [[String]], options: Dict): Dict {
     return {code: codes[n - 1], codes: codes, stdout: text[0], stderr: text[1], timed_out: not in_time}
 }
 
-# Run one program and wait for it.
+# Run one program and wait for it. What it is told stands in the list behind its name, each by
+# itself and without quotes: no shell takes it apart.
 #
+#     process.run(["echo", "a  b", "*"]).stdout  # "a  b *\n"
 #     process.run(["sort"], {input: "b\na\n"}).stdout  # "a\nb\n"
 #     process.run(["sleep", "5"], {timeout_ms: 20}).timed_out  # true
-proc run(argv: [String], options: Dict): Dict { return pipeline([argv], options) }
+proc run(argv: [String], options: Dict := {}): Dict { return _run([argv], options, "run") }
+
+# What a program says, without the ends of lines behind it, as `$(...)` in a shell. When it ends with
+# another code than 0, or takes longer than `timeout_ms`, that is an error whose
+# text has the code and the last line that the program wrote to its errors.
+#
+#     process.text(["sort"], {input: "b\na\n"})  # "a\nb"
+#     process.text(["sort", "no such file"])     # ProcessError
+#     process.text(["sleep", "5"], {timeout_ms: 20})  # ProcessError.Timeout
+proc text(argv: [String], options: Dict := {}): String {
+    for name in ["stdout", "bytes"] {
+        if has_key(options, name) and options[name] != none { raise("ValueError", f"process.text: '{name}' makes no sense here, use process.run") }
+    }
+    alloc r := _run([argv], options, "text")
+    if r.timed_out { raise("ProcessError.Timeout", f"{argv[0]} took longer than {options.timeout_ms} ms") }
+    if r.code != 0 {
+        alloc said := string_bytes(_trimmed(r.stderr))
+        alloc from := length(said)
+        loop from > 0 and said[from - 1] != 10 { from -= 1 }
+        raise("ProcessError", f"{argv[0]} ended with {r.code}" + (length(said) == 0 ? "" : ": " + bytes_to_string(said[from:])))
+    }
+    return _trimmed(r.stdout)
+}
+
+# `s` without the ends of lines behind it.
+proc _trimmed(s: String): String {
+    alloc b := string_bytes(s)
+    alloc to := length(b)
+    loop to > 0 and (b[to - 1] == 10 or b[to - 1] == 13) { to -= 1 }
+    return to == length(b) ? s : bytes_to_string(b[:to])
+}

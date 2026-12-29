@@ -69,7 +69,7 @@ db.close()
 ## Consequences
 
 - A program with `std/sqlite` needs the library where it runs, and on Linux the C library as well
-  ([known issues](../agents/known-issues.md)). It does not run on the VM on Linux, on OMG OS, or as
+  ([known issues](../agents/known-issues.md)). It does not run on OMG OS or as
   JavaScript, and raises a `SystemError.NotFound` there.
 - A list of zeros and ones cannot be told from a blob: a byte list is a blob, any other list is a
   TypeError.

@@ -42,6 +42,15 @@ assert_eq "multi-statement turn" "1
 emit 2
 quit')"
 
+# `help` and `?` as in other languages, unless a program has something of that name, and
+# `exit()` leaves as `exit` does.
+assert_contains "help says how to go on" "The guide is at https://" "$(run_repl 'help')"
+assert_eq "? and help() say the same" "$(run_repl 'help')" "$(run_repl '?')"
+assert_eq "a variable called help" "3" "$(run_repl 'alloc help := 3
+help
+exit()
+emit 5')"
+
 section "REPL: persistent state"
 
 # A binding from turn 1 is visible on turn 2.
@@ -186,6 +195,36 @@ n := 4
 emit n
 quit')"
 
+echo ';;;omg
+type T := Int | String' > "$TMPDIR_TEST/repl_types.omg"
+assert_eq "a type of a file is there on later lines, and one that was wrong can be written again" "1
+SyntaxError
+2" \
+    "$(run_repl 'import "'"$TMPDIR_TEST"'/repl_types.omg" as n
+alloc x: n.T := 1
+emit x
+type P := P
+type P := Int
+alloc y: P := 2
+emit y
+quit' | sed 's/^\(SyntaxError\):.*/\1/;/^ /d')"
+
+assert_eq "an f-string with an error does not move the columns of later lines" '  File "<repl>", line 1, column 3, in <top-level>' \
+    "$(run_repl 'alloc xs := [1, 2]
+emit f"{1 $ 2}"
+xs[7]
+quit' | grep '^  File' | tail -n 1)"
+# A proc may use what a later line declares, but a line with only the name of a builtin does nothing.
+assert_eq "the name of a builtin alone, in a proc" "UndefinedIdentError: raise (it is called like a proc: 'raise(\"ValueError\", \"what went wrong\")', or 'raise()' for the same error once more) on line 1 in <repl>
+  1:39 | proc again() { try { f() } except e { raise } }
+       |                                       ^^^^^
+3" \
+    "$(run_repl 'proc again() { try { f() } except e { raise } }
+proc later() { return more() }
+proc more() { return 3 }
+emit later()
+quit')"
+
 # Compile errors don't kill the REPL either.
 assert_contains "syntax error keeps REPL alive" "ok" \
     "$(run_repl 'this is not valid OMG
@@ -246,8 +285,8 @@ section "REPL: what was typed before"
 
 # Two procs of one name that are inside others, and two classes.
 assert_eq "nested procs of one name stay apart" "[1, 2]
-[A, B]
-[mk, mk2]" \
+[\"A\", \"B\"]
+[\"mk\", \"mk2\"]" \
     "$(run_repl 'proc f() { proc h() { return 1 } return h() }
 proc g() { proc h() { return 2 } return h() }
 emit [f(), g()]
@@ -314,6 +353,47 @@ proc k(x: [Int]) { return x }
 class Dict { proc init() { self.a := 8 } }
 emit Dict().a
 quit' | grep -v 'default value\|^ ')"
+
+section "REPL: classes with operators"
+
+# A line has to know what the classes of the lines before it say, and a proc what
+# those say that come after it.
+assert_eq "operators of a class that was typed before" "P5
+sum: P5
+true
+3
+P4
+neg" \
+    "$(run_repl 'proc add(a, b) { return a + b }
+class P { proc init(x) { self.x := x }
+proc __add__(o) { return P(self.x + o.x) }
+proc __eq__(o) { return self.x == o.x }
+proc __str__() { return "P" + self.x } }
+alloc p := P(2)
+emit p + P(3)
+emit "sum: " + add(p, P(3))
+emit [p] == [P(2)]
+emit add(1, 2)
+p += p
+emit p
+class N extends P { proc __neg__() { return "neg" } }
+emit -N(1)
+quit')"
+
+# What an expression gives is shown as its class says; inside of others as it is written.
+assert_eq "an object with __str__ alone, and in a list" "P5
+[P5]
+none there
+Q {}" \
+    "$(run_repl 'class P { proc init(x) { self.x := x }
+proc __str__() { return "P" + self.x }
+proc __getitem__(k) { return {x: self.x}[k] } }
+P(5)
+[P(5)]
+P(5)["y"] ?? "none there"
+class Q { }
+Q()
+quit' | sed 's/^"\(.*\)"$/\1/')"
 
 section "REPL: the rest is in the next line"
 

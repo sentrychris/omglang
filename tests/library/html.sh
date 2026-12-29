@@ -61,5 +61,5 @@ for [front, again] in [["", "<div>"], ["", "<b>"], ["<p>x", "<b id=1><i id=2><u>
 }
 emit "done"
 OMG
-html_said=$(timeout 120 "$OMG_NATIVE" "$TMPDIR_TEST/long.omg" 2>&1 | tr -d '\r')
+html_said=$(within 120 "$OMG_NATIVE" "$TMPDIR_TEST/long.omg" 2>&1 | tr -d '\r')
 if [ "$html_said" = done ]; then pass "std/html, texts that are made to take long"; else fail "std/html, texts that are made to take long" "$html_said"; fi

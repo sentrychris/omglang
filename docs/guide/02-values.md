@@ -30,7 +30,8 @@ emit round(2.6)                 # 3
 emit f"{0.1 + 0.2:.2}"          # 0.30
 ```
 
-So do not ask whether two of them are equal, round what you show, and count money in cents.
+So do not ask whether two of them are equal, round what you show, and count money in cents or with
+[`std/decimal`](../std/decimal.md), whose numbers are exact.
 
 ## Texts
 
@@ -89,7 +90,7 @@ import "std/str" as str
 emit str.upper("Grüße")                     # GRÜSSE
 emit str.trim("  much room  ")              # much room
 emit str.replace("one two", "two", "three") # one three
-emit str.split("red,green,blue", ",")       # [red, green, blue]
+emit str.split("red,green,blue", ",")       # ["red", "green", "blue"]
 emit str.starts_with("umbrella", "um")      # true
 ```
 

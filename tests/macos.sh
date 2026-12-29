@@ -38,8 +38,8 @@ proc busy(n) {
     for i in 0..n { total += i % 2 }
     return total
 }
-proc caller() { return 1 + busy(8000000) }
-if caller() != 4000001 { exit(1) }
+proc caller() { return 1 + busy(80000000) }
+if caller() != 40000001 { exit(1) }
 alloc lib := ffi_open(args[1])
 emit ffi_call(ffi_sym(lib, "profile_work"), "i64:", [])
 ffi_close(lib)
@@ -67,6 +67,28 @@ EOF
     assert_eq "sampling a library that borrows registers leaves the program running ($MAC_TARGET)" "0 42" "$code $out"
     assert_contains "the library was sampled ($MAC_TARGET)" "(a library or the system)" "$(cat "$MAC_D/stacks" 2>/dev/null)"
     assert_contains "calls in the program still have their callers ($MAC_TARGET)" "caller;busy" "$(cat "$MAC_D/stacks" 2>/dev/null)"
+}
+
+# Windows and sound, with what stands for AppKit, IOSurface and AudioQueue in
+# tests/macos/cocoa.h. It takes what a person does from window.events and writes
+# down what it is asked to show and to play; window.expected and sound.expected
+# have what the program says, and below it that.
+mac_shows() {
+    local name
+    for name in window sound; do
+        if ! mac_build "tests/macos/$name.omg" "$MAC_D/$name" > "$MAC_W/log" 2>&1; then
+            fail "$name.omg builds for $MAC_TARGET" "$(cat "$MAC_W/log")"
+            continue
+        fi
+        rm -f "$MAC_D/shown"
+        MACHRUN_EVENTS=tests/macos/window.events MACHRUN_LOG="$MAC_D/shown" mac "$MAC_D/$name" > "$MAC_D/said" 2>&1
+        assert_eq "$name.omg does what it says ($MAC_TARGET)" "$(cat "tests/macos/$name.expected")" \
+            "$(cat "$MAC_D/said"; echo "=="; cat "$MAC_D/shown" 2>/dev/null)"
+    done
+    assert_contains "no screen is an error ($MAC_TARGET)" "SystemError: window_open: " \
+        "$(MACHRUN_NO_SCREEN=1 mac "$MAC_D/window" 2>&1)"
+    assert_contains "nor is a computer without sound something else ($MAC_TARGET)" "SystemError: audio_open: " \
+        "$(MACHRUN_NO_SOUND=1 mac "$MAC_D/sound" 2>&1)"
 }
 
 for MAC_TARGET in macos-arm64 macos-x64; do
@@ -162,6 +184,9 @@ mac_all() {
         fi
         rm -rf "$there"
     done
+
+    section "Machine code for $MAC_TARGET, in a stand-in: windows and sound"
+    mac_shows
 
     section "Machine code for $MAC_TARGET, in a stand-in: omg itself"
     mkdir -p "$MAC_D/bin" "$MAC_D/there"

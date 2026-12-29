@@ -2,7 +2,8 @@
 # Programs of the kind that people run at work, written with nothing but std/: a web service
 # with a database, a worker that tells another server what has happened, the import of a price
 # list, a tool for logs, a program that sends log lines to a server, a web application where
-# people log in and put up files, and a program that keeps copies of a folder.
+# people log in and put up files, a program that keeps copies of a folder, one that finds links
+# which lead nowhere, and one that writes bills.
 # tests/work/all.omg builds them and runs them together.
 #
 # OMG_WORK=quick takes less data.

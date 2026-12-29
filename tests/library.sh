@@ -27,6 +27,8 @@ require_native_toolchain
 cd "$REPO_ROOT"
 
 library_cc="$(omg_c_compiler)"
+library_libs="-lm -ldl"
+[ -z "$OMG_WINDOWS" ] || library_libs="-static -lm -lws2_32"
 
 # library_way WAY PROGRAM OUT: run it that way, in the folder where we are.
 library_way() {
@@ -36,7 +38,7 @@ library_way() {
         vm) "$OMG_NATIVE" --vm "$program" "$data" ;;
         built) "$OMG_NATIVE" --build "$program" ../built > ../log 2>&1 || { cat ../log; return 9; }
             ../built "$data" ;;
-        c) "$OMG_NATIVE" --emit-c "$program" ../c.c > ../log 2>&1 && "$library_cc" -O1 -w ../c.c -I "$REPO_ROOT/bin" -o ../c -lm -ldl > ../log 2>&1 || { cat ../log; return 9; }
+        c) "$OMG_NATIVE" --emit-c "$program" ../c.c > ../log 2>&1 && "$library_cc" ${CFLAGS:--O1} -w ../c.c -I "$REPO_ROOT/bin" -o ../c $library_libs > ../log 2>&1 || { cat ../log; return 9; }
             ../c "$data" ;;
         js) "$OMG_NATIVE" --emit-js "$program" ../p.js > ../log 2>&1 || { cat ../log; return 9; }
             node ../p.js "$data" ;;

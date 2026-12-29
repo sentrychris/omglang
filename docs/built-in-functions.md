@@ -49,6 +49,8 @@ To split, trim, replace and compare texts: [`std/str`](std/str.md).
 | `pow(a, b)` | the same as `a ** b` |
 | `log(x)` | the natural logarithm |
 | `sin(x)` / `cos(x)` / `tan(x)` | of an angle in radians |
+| `add_wrap(a, b)` / `sub_wrap(a, b)` / `mul_wrap(a, b)` | `+`, `-` and `*` of whole numbers that never fail: what goes over 64 bits is dropped, as in C, Go and Java. For hashes and for random numbers |
+| `mul_high(a, b)` | what `mul_wrap` drops: the upper 64 bits of the product, both numbers taken as 0 to 2⁶⁴ - 1 |
 | `hex(n)` | a whole number in base 16: `hex(255)` is `ff` |
 | `binary(n)` / `binary(n, w)` | in base 2; with `w`, the last `w` digits, with zeros in front |
 | `float_bits(s)` | parse a float literal to its IEEE-754 i64 bit pattern |
@@ -62,6 +64,7 @@ emit round(2.5)                     # 2     ← to the even one of two that are 
 emit pow(2, 10)                     # 1024
 emit sqrt(2)                        # 1.4142135623730951
 emit hex(255)                       # ff
+emit add_wrap(9223372036854775807, 1)   # -9223372036854775808
 ```
 
 More of them, and chance: [`std/math`](std/math.md) and [`std/random`](std/random.md).
@@ -73,7 +76,7 @@ More of them, and chance: [`std/math`](std/math.md) and [`std/random`](std/rando
 | `append(list, item)` | put `item` at the end of this list. It gives nothing back |
 | `list_pop(list)` / `list_pop(list, index)` | take the last item out of the list, or the one at `index`, and give it |
 | `list_truncate(list, n)` | keep the first `n` items |
-| `list_repeat(item, n)` | a new list with `item` in it `n` times |
+| `list_repeat(item, n)` | a new list with `item` in it `n` times; SystemError.Limit when there is not so much memory |
 | `dict_keys(d)` | the keys, in the order in which they were put in |
 | `has_key(d, k)` | is there such a key? The same as `k in d` |
 | `dict_delete(d, k)` | take a key out; `true` if it was there |
@@ -88,7 +91,7 @@ emit xs                             # [1, 2]
 alloc ages := {ada: 36, grace: 45}
 emit has_key(ages, "ada")           # true
 dict_delete(ages, "ada")
-emit dict_keys(ages)                # [grace]
+emit dict_keys(ages)                # ["grace"]
 ```
 
 Sorting, searching and the rest: [`std/list`](std/list.md), [`std/dict`](std/dict.md),
@@ -99,8 +102,9 @@ A [byte list](03-language-tour.md#byte-lists) holds numbers from 0 to 255 in one
 | | |
 | --- | --- |
 | `to_bytes(x)` | a new byte list from a list of integers 0–255, from the UTF-8 bytes of a string, or a copy of a byte list |
-| `bytes_repeat(value, n)` | a new byte list holding `value` (0–255) `n` times |
+| `bytes_repeat(value, n)` | a new byte list holding `value` (0–255) `n` times; SystemError.Limit when there is not so much memory |
 | `bytes_copy(src, from, dst, to, count)` | copy `count` bytes of byte list `src`, from index `from`, into byte list `dst` at index `to` |
+| `bytes_find(b, what)` / `bytes_find(b, what, from)` | where a byte (0 to 255), a text or some bytes stand first in the byte list `b`, looking from index `from` on; `-1` if nowhere |
 | `value_to_bytes(v)` | any value as a byte list, to send or keep it; objects need `value_to_bytes(v, [Class, ...])` |
 | `bytes_to_value(b)` | the value again; `bytes_to_value(b, [Class, ...])` with the same classes |
 | `bytes_shared(n)` | a byte list of `n` zeros that this program and the copies that `fork()` makes of it have together; its length cannot change |
@@ -142,8 +146,9 @@ name on the command line is in the list `args`, and [`std/cli`](std/cli.md) read
 | | |
 | --- | --- |
 | `panic(msg)` / `raise(msg)` | raise a `RuntimeError` with this text |
-| `raise(kind, msg)` | raise an error of another kind: `raise("ValueError", "too long")`. Any name will do |
+| `raise(kind, msg)` | raise an error of another kind: `raise("ValueError", "too long")`. Any name will do, also one with parts: `"ConfigError.Missing"` |
 | `raise()` | in an `except` block: raise again what was caught |
+| `traceback()` | in an `except` block: where the error came from, the text that would have been printed if nothing had caught it, without its last line |
 | `exit_with_error(msg)` | write the text to the error output and end the program with exit code 1. Nothing catches that |
 
 ```omg
@@ -154,7 +159,9 @@ try {
 }
 ```
 
-How errors are caught: [the language tour](03-language-tour.md#try--except--finally).
+How errors are caught, and [which kinds there are](03-language-tour.md#kinds-of-errors): [the
+language tour](03-language-tour.md#try--except--finally). [`std/errors`](std/errors.md) takes an
+error apart.
 
 ## Files and folders
 
@@ -166,17 +173,18 @@ For a whole file:
 | `file_exists(path)` | is there such a file or folder? |
 | `file_size(path)` | its length in bytes |
 | `file_mtime(path)` | when a file was last changed, in ms since 1970 |
-| `file_remove(path)` | delete a file or a link, but no folder; a `ValueError` if there is none |
+| `file_remove(path)` | delete a file or a link, but no folder; a `FileError.NotFound` if there is none |
 | `file_rename(old, new)` | give a file or folder another name or place. A file that has the new name already is replaced |
 
 ```omg
 import "std/files" as files
 
-files.save("notes.txt", "first\nsecond\n")
-emit read_file("notes.txt")
-emit file_size("notes.txt")         # 13
-file_remove("notes.txt")
-emit file_exists("notes.txt")       # false
+alloc notes := files.temp_dir() + "/notes.txt"
+files.save(notes, "first\nsecond\n")
+emit read_file(notes)
+emit file_size(notes)               # 13
+file_remove(notes)
+emit file_exists(notes)             # false
 ```
 
 For folders:
@@ -207,10 +215,12 @@ A file piece by piece:
 | `file_seek(handle, position)`, `file_tell(handle)` | go to a byte of the file, and say at which one it is |
 
 ```omg
-alloc h := file_open("log.txt", "a")
+import "std/files" as files
+
+alloc log := files.temp_dir() + "/log.txt"
+alloc h := file_open(log, "a")
 file_write(h, "started\n")
 file_close(h)
-file_remove("log.txt")
 ```
 
 And the rest:
@@ -231,11 +241,12 @@ And the rest:
 | `disk_space(path)` | the disk that a path is on, in bytes: a dict with `total`, `used` and `free` (what this user can still write) |
 | `disk_sync()` | wait until all disks have all that was written (not on Windows) |
 
-- The path `""` names nothing: `file_exists("")` is `false`, and `read_dir("")` a `ValueError`.
+- The path `""` names nothing: `file_exists("")` is `false`, and `read_dir("")` a `FileError.NotFound`.
   The folder that the program was started in is `"."`, and its whole path is in `current_dir`.
-- What cannot be done is a `ValueError`, also when there is no more room: `file_write`,
-  `file_close`, `emit` and `print` raise one when the disk is full. (In JavaScript `emit` cannot
-  raise it. The program ends there with a message and exit code 1.)
+- What cannot be done is a [`FileError`](03-language-tour.md#kinds-of-errors), also when there is
+  no more room: `file_write`, `file_close`, `emit` and `print` raise `FileError.Full` when the
+  disk is full. (In JavaScript `emit` cannot raise it. The program ends there with a message and
+  exit code 1.)
 - Wherever a path stands, `[folder, name]` may stand too, with a `folder` from `open_dir`.
 
 ## Time and chance
@@ -268,7 +279,7 @@ them.
 
 | | |
 | --- | --- |
-| `subprocess([cmd, args...])` | run a program and wait for it; gives its exit code. A `ValueError` if it cannot be started |
+| `subprocess([cmd, args...])` | run a program and wait for it; gives its exit code. A `ProcessError` if it cannot be started |
 | `process_start(argv, options)` | start a program and go on, with its own streams (`stdin: "pipe"`, `stdout: ">log.txt"`, ...), directory (`dir`), environment (`env`), process group (`group`, `foreground`), as another user (`user`), a terminal of its own (`pty`) and more descriptors (`fds`); see [Starting programs](03-language-tour.md#starting-programs) |
 | `process_wait(p, ms)` | its exit code once it has ended, or `none` when `ms` have passed first |
 | `process_stop(p, force)` | ask it to end, or with `true` end it |
@@ -279,7 +290,7 @@ them.
 | `process_nice(pid[, nice])` | how much a process gives way to others, -20 to 19; with `nice`, change it (not on Windows) |
 | `process_limit(name[, now, most])` | how much of something (`"open_files"`, `"memory"`, ...) this program may have: `[now, most]`; with both, change it (not on Windows) |
 | `process_confine()` | from now on this program can only use what it has open (not on Windows) |
-| `fork()` | make a copy of this program, which goes on from here as well: 0 in the copy, and the number of the copy in the one that called it (not on Windows; [`std/workers`](std/workers.md) is easier) |
+| `fork()` | make a copy of this program, which goes on from here as well: 0 in the copy, and the number of the copy in the one that called it. On Windows it takes as long as [starting a program](08-windows.md) ([`std/workers`](std/workers.md) is easier) |
 | `signal_action(name[, how])` | what happens when a signal comes, `"default"`, `"ignore"` or `"count"`; with `how`, change it |
 | `signals_seen()` | the names of the counted signals that came since the last call |
 | `interrupted()` | how many times the program has been asked to stop (Ctrl-C, SIGTERM); from the first call on, those are counted instead of ending it |
@@ -351,7 +362,7 @@ They work in programs run by `omg` or built to machine code, on Linux and Window
 ## Libraries written in C
 
 [`std/ffi`](std/ffi.md) makes this comfortable. It works on Windows, Linux and macOS, but not in
-JavaScript, and on Linux not on the interpreter (`omg --vm`).
+JavaScript, and on Linux not on the interpreter (`omg --vm`): there it is a `SystemError.Unsupported`.
 
 | | |
 | --- | --- |
@@ -371,8 +382,21 @@ JavaScript, and on Linux not on the interpreter (`omg --vm`).
 | | |
 | --- | --- |
 | `type_of(v)` | what kind of value `v` is, as an int: `0` none, `1` bool, `2` int, `3` float, `4` string, `5` list, `6` dict, `7` proc |
+| `same(a, b)` | are they one and the same list, dict, object or proc? `==` compares what is in them. Texts, numbers, Bools and `none` are the same when they are of one kind and equal |
 | `call_builtin(name, args)` | call a built-in function by its name |
 | `executable_path()` | the path of the `omg`, or of the built program, that is running; `false` in a browser |
+
+The rest are not for programs. The compiler and the standard library use them, and they may
+change with any version ([decision 76](adr/0076-tasks.md)):
+
+| | |
+| --- | --- |
+| `co_make(work)` | a coroutine: `work` on a stack of its own, not begun yet |
+| `co_run(co, value)` | begins it or lets it go on until it rests, and gives `true` while it is not over |
+| `co_fail(co, error)` | lets it go on with an error |
+| `co_value(co)` | what it gave when it rested or ended |
+| `co_rest(value)`, `co_wait(value)` | stand still until the next `co_run`, in a generator and in a task |
+| `error_taken(error, bare)` | stands at the start of every `except` that a program writes |
 
 Every program also has three names that it did not make:
 

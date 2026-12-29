@@ -31,9 +31,13 @@ json.parse(read_file("notes.json")).titles # ["milk", "post"]
 | `true`, `false` | bool |
 | `null` | `none` |
 
-What is no JSON is a `ValueError` that says why. So is a number that JSON has no word for,
-such as infinity, and a text or a value with more than 128 lists and dicts inside each
-other. A proc or an object of a class is a `TypeError`.
+What is no JSON is a `ValueError` that says why, and in which line and column. So is a text
+or a value with more than 128 lists and dicts inside each other, a text that is not in
+UTF-8, and a number that JSON has no word for, such as infinity. A proc or an object of a
+class is a `TypeError`.
+
+Of a name that is twice in an object the last one counts. A number with more digits than an
+Int has becomes a Float, and one that is too large for that infinity.
 
 | | |
 | --- | --- |
@@ -55,6 +59,8 @@ json.parse("\"caf\\u00e9\"")               # "café"
 json.parse("[1, 2")                        # ValueError
 ```
 
+U+FEFF at the beginning, which some programs put into every file, does not matter.
+
 ## stringify
 
 ```omg
@@ -62,7 +68,7 @@ json.stringify(val): String
 ```
 
 A value as JSON on one line, without blanks: to send, or for a file with one value on each
-line.
+line. Bytes in a string that are no UTF-8 become U+FFFD.
 
 ```omg
 json.stringify([1, "two", {three: 3.0}])   # "[1,\"two\",{\"three\":3.0}]"
@@ -72,12 +78,13 @@ json.stringify(json.parse)                 # TypeError
 ## pretty
 
 ```omg
-json.pretty(val, indent_spaces: Int): String
+json.pretty(val, indent_spaces: Int := 2): String
 ```
 
 A value as JSON that people like to read: each thing on a line of its own, `indent_spaces`
 further in for each level.
 
 ```omg
-json.pretty({a: [1]}, 2)                   # "{\n  \"a\": [\n    1\n  ]\n}"
+json.pretty({a: [1]})                      # "{\n  \"a\": [\n    1\n  ]\n}"
+json.pretty([1], 0)                        # "[\n1\n]"
 ```

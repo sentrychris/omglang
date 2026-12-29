@@ -12,6 +12,7 @@ worth keeping. The rest of this page is for when you know what you are looking f
 | -------------------------------------------------- | ----------------------------- |
 | ...learn OMG, step by step                         | [guide/](guide/README.md)     |
 | ...see all of the language on one page             | [03-language-tour.md](03-language-tour.md) |
+| ...know exactly what a line means, or what is allowed | [spec/](spec/README.md), the rules of the language |
 | ...know what a module of the library can do        | [std/](std/README.md), or [all of it on one page](std/all.md) |
 | ...know what is there without an import            | [built-in-functions.md](built-in-functions.md) |
 | ...install OMG on any system, and see its commands | [01-quickstart.md](01-quickstart.md) |
@@ -22,7 +23,8 @@ worth keeping. The rest of this page is for when you know what you are looking f
 | ...read music files: MP3, FLAC, Ogg, Opus, M4A     | [tools/audio](../tools/audio/README.md) |
 | ...browse the web, or see how a browser works      | [11-browser.md](11-browser.md) |
 | ...write code with nothing under it, or a kernel   | [12-raw-mode.md](12-raw-mode.md) |
-| ...use other people's modules, or install programs | [13-packages.md](13-packages.md) |
+| ...use other people's modules, install programs, or give yours to others | [13-packages.md](13-packages.md) |
+| ...keep a public list of packages                  | [14-keeping-a-list.md](14-keeping-a-list.md) |
 
 ## To work on OMG itself
 
@@ -34,6 +36,8 @@ worth keeping. The rest of this page is for when you know what you are looking f
 | ...add a new builtin, opcode, or syntax form       | [05-extending.md](05-extending.md) |
 | ...understand what a built program carries with it | [06-runtime.md](06-runtime.md) |
 | ...make a manual like this from comments           | [tools/doc](../tools/doc/README.md) |
+| ...know what stays from version to version         | [decision 83](adr/0083-what-stays.md) |
+| ...know what is missing for real work              | [production.md](production.md) |
 | ...work here as a coding agent                     | [../AGENTS.md](../AGENTS.md) and [agents/](agents/) |
 
 ## TL;DR

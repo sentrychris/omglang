@@ -15,10 +15,6 @@ OMG
 sqlite_refused='"a"
 SystemError.NotFound
 SystemError.NotFound'
-if omg_linux; then
-    assert_eq "std/sqlite on the VM: an error that can be caught" "$sqlite_refused" \
-        "$("$OMG_NATIVE" --vm "$sqlite_dir/none.omg" 2>&1)"
-fi
 if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js "$sqlite_dir/none.omg" "$sqlite_dir/none.js" >/dev/null 2>&1
     assert_eq "std/sqlite as JavaScript: the same" "$sqlite_refused" \
