@@ -10,7 +10,7 @@ br_built noise
 assert_eq "a line can be told anything" "all of it was read" "$("$BR_W/noise" 1 200000 2>&1 | tr -d '\r')"
 
 assert_eq "on Windows, where a page comes in through a port, nobody else does" "strangers stay outside
-[[to the browser]] [[to the page]]
+[[\"to the browser\"]] [[\"to the page\"]]
 who comes later finds no door
 a stranger hears 0 bytes
 a stranger hears 0 bytes
