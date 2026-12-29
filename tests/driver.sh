@@ -968,6 +968,17 @@ line 12: nothing raises 'Dta': did you mean 'Data'?" \
     "$(printf '%s\n' "$chk_kinds_out" | sed 's/^File "[^"]*", //')"
 assert_exit_code "--check fails because of them" 1 \
     "$OMG_NATIVE" --check "$TMPDIR_TEST/chk-kinds.omg"
+# A kind that is worked out comes from somewhere in the program.
+cat > "$TMPDIR_TEST/chk-kinds2.omg" <<'EOF'
+;;;omg
+proc again(kind, why) { raise(kind + ".Lost", why) }
+try { again("NetEror", "x") } except e: NetEror.Lost { emit e }
+try { again("Data", "x") } except e: NetEror.Lost | ValueEror | TimeotError { emit e }
+EOF
+chk_kinds_out=$("$OMG_NATIVE" --check "$TMPDIR_TEST/chk-kinds2.omg" 2>&1 | tr -d '\r') && true
+assert_eq "--check names them too when a kind is worked out, but none that a text begins with" \
+    "line 4: nothing raises 'ValueEror': did you mean 'ValueError'?" \
+    "$(printf '%s\n' "$chk_kinds_out" | sed 's/^File "[^"]*", //')"
 
 # === omg -e / --eval =====================================================
 section "Driver: omg -e / --eval"
