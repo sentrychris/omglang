@@ -4,7 +4,8 @@ The kernel looks after keyboards, disks, network adapters and sound cards on
 USB. Everything else is left to programs, which speak with it through
 `/dev/bus/usb` as on Linux (`tools/os/README.md`, "USB devices for programs").
 This directory has what a program in OMG needs for that, and the files of
-cameras and phones as its first use. [`tools/print/usb`](../print/usb) is another one.
+cameras and phones as its first use. Others are printers ([`tools/print/usb`](../print/usb)) and
+webcams ([`tools/camera`](../camera/README.md)).
 
 | File | What it is |
 | ---- | ---------- |
@@ -25,14 +26,19 @@ device, the kernel and a person at the same time.
 ## Why there is a program between
 
 `ioctl` with structures full of addresses is nothing for a language without
-addresses. `talk.omg` is in raw mode, has no other use and 380 lines. When
+addresses. `talk.omg` is in raw mode, has no other use and 720 lines. When
 the program that uses it ends in whatever way, its input ends, and it gives
 everything back.
+
+A webcam sends thousands of small packets in a second, which are of no use one by
+one. So `talk.omg` also puts them together: with `film` in `link.omg` a program gets
+whole pictures. One that is not read in time is replaced by the next.
 
 ## Who may do that
 
 Whoever is in the group `plugdev` may open cameras and phones, that is devices
-with an interface for pictures (class 6), for printing (class 7), or with one
+with an interface for pictures (class 6), for printing (class 7), for films (class 14,
+webcams), or with one
 that is called "MTP", as phones with older versions of Android have it. All
 others belong to root.
 
