@@ -88,6 +88,7 @@ if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.
     fuzz_start fields programs --seed 1 --count 60 --fields 4 --ways "$FUZZ_WAYS"
     fuzz_start typed programs --seed 1 --count 60 --typed 3 --ways "$FUZZ_WAYS"
     fuzz_start coroutines programs --seed 1 --count 60 --coroutines 1 --ways "$FUZZ_WAYS"
+    fuzz_start small programs --seed 1 --count 60 --small 1 --ways "$FUZZ_WAYS"
     fuzz_result corpus "the reference gives the corpus's stated answers"
     if [ -n "$FUZZ_C" ]; then
         fuzz_start through_c programs --seed 1001 --count 12 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
@@ -105,6 +106,7 @@ if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.
     fuzz_result fields "random programs with many fields: $FUZZ_WAYS agree with the reference"
     fuzz_result typed "random programs with types of fields: $FUZZ_WAYS agree with the reference"
     fuzz_result coroutines "random programs with coroutines: $FUZZ_WAYS agree with the reference"
+    fuzz_result small "random programs of small procs: $FUZZ_WAYS agree with the reference"
     if [ -n "$FUZZ_C" ]; then
         fuzz_result through_c "random programs through C, the same"
         fuzz_result loops_c "random loops through C, the same"
