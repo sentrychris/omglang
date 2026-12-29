@@ -4,12 +4,13 @@
 #
 #     alloc r := odt.Reader(parts.open("letter.odt"))
 #     alloc doc := r.read()
-#     r.lost                                     # {comments: 3}: what is not in doc, by the names in texts.omg
+#     r.lost                                     # {drawings: 3}: what is not in doc, by the names in texts.omg
 #
 # The format is ISO 26300. Its styles without a name ("automatic") become what a paragraph or a run says
 # itself. Pages belong to styles there: where a paragraph asks for another kind of page, one of our
 # sections begins. Styles that Word knows get the names that Word has for them, see NAMES, so that
-# a document is the same whichever format it came from.
+# a document is the same whichever format it came from. Text that somebody has suggested to take away
+# is not in the text there but in a place of its own: it is put back where it was (review.omg).
 
 import "std/bytes" as bytes
 import "std/str" as str
@@ -20,6 +21,7 @@ import "edits.omg" as edits
 import "fonts.omg" as fonts
 import "model.omg" as model
 import "numerals.omg" as numerals
+import "review.omg" as review
 import "signs.omg" as signs
 import "tables.omg" as tables
 
@@ -173,6 +175,14 @@ class Reader {
         self.tables := 0
         self.of := none
         self.changed := false
+        self.regions := {}                       # id of a change that somebody has suggested -> {added, gone, there: a reader of what is gone}
+        self.adding := []                        # those that the text is in
+        self.change := {}                        # what they say about it: {added: [who, when], gone}
+        self.comments := {}                      # the name of a comment there -> here
+        self.about := []                         # the comments that are about the text that is read
+        self.seated := {}                        # those that have been about a letter
+        self.asked := {}                         # comment -> the name of the one that it answers
+        self.ending := none                      # the names of comments that say where their text ends
     }
     proc loses(kind) {
         self.lost[kind] := (has_key(self.lost, kind) ? self.lost[kind] : 0) + 1
@@ -190,6 +200,7 @@ class Reader {
         for name in ["settings.xml", "styles.xml", "content.xml"] {
             if not self.p.has(name) { continue }
             self.autos := {}
+            self.ending := none
             alloc r := xml.Reader(self.p.read(name), SPACES)
             loop r.next() != xml.DONE { if r.kind == xml.START { break } }
             r.kids(proc(name) { self.top(r, name) })
@@ -213,6 +224,7 @@ class Reader {
             case "office:automatic-styles" { r.kids(proc(name) { self.style(r, name, self.autos) }) }
             case "office:master-styles" { r.kids(proc(name) { if name == "style:master-page" { self.master(r) } }) }
             case "office:body" { r.kids(proc(name) { if name == "office:text" {
+                self.none_open()
                 self.first_section()
                 self.blocks(r, self.blocks_out, true)
             } }) }
@@ -793,6 +805,7 @@ class Reader {
             alloc [which, at] := where[name]
             alloc shown := r.get("style:display", "true") != "false"
             alloc blocks := []
+            self.none_open()
             self.blocks(r, blocks, false)
             if shown {
                 alloc story := f"{which} {at} {id}"
@@ -984,7 +997,18 @@ class Reader {
                 self.loses("contents")
                 r.kids(proc(name) { if name == "text:index-body" { self.blocks(r, out, body) } })
             }
-            case "text:tracked-changes" { r.kids(proc(name) { if name == "text:changed-region" { self.loses("changes") } }) }
+            case "text:tracked-changes" {
+                if body and r.get("text:track-changes", "true") == "true" { self.doc.settings.suggests := true }
+                r.kids(proc(name) { if name == "text:changed-region" { self.region(r) } })
+            }
+            case "text:change-start", "text:change-end" { self.inserted(r, name) }
+            case "text:change" {
+                # whole paragraphs or tables
+                alloc there := self.gone(r)
+                if there != none { self.within_change(there, proc(r) { self.blocks(r, out, false) }) }
+            }
+            case "office:annotation-end" { self.comment_ends(r, none) }
+            case "office:change-info" { }
             case "text:numbered-paragraph" {
                 self.loses("numbers")
                 self.blocks(r, out, body)
@@ -996,7 +1020,7 @@ class Reader {
                 self.inline(r, name, b, {})
                 self.waiting := [*self.waiting, b]
             }
-            case "text:soft-page-break", "text:sequence-decls", "text:variable-decls", "text:user-field-decls", "text:dde-connection-decls", "text:alphabetical-index-auto-mark-file", "text:change", "text:change-start", "text:change-end", "text:bookmark", "text:bookmark-start", "text:bookmark-end", "office:event-listeners", "table:named-expressions", "table:database-ranges" { }
+            case "text:soft-page-break", "text:sequence-decls", "text:variable-decls", "text:user-field-decls", "text:dde-connection-decls", "text:alphabetical-index-auto-mark-file", "text:bookmark", "text:bookmark-start", "text:bookmark-end", "office:event-listeners", "table:named-expressions", "table:database-ranges" { }
             else { self.loses("other") }
         }
         return none
@@ -1045,7 +1069,182 @@ class Reader {
     }
     alloc after := none                          # a section that begins with the next block
 
-    proc new_builder() { return {text: [], runs: [], names: [], behind: [], looks: {}, end: none, blank: true} }
+    # --- what somebody has suggested, and comments ---
+
+    # A new text begins.
+    proc none_open() {
+        self.about := []
+        self.adding := []
+        self.change := {}
+        return none
+    }
+    # A change, before the text: {added, gone}. What is gone is read when the text comes to its place.
+    proc region(r) {
+        alloc out := {there: none}
+        self.regions[r.get("text:id", r.get("xml:id", ""))] := out
+        r.kids(proc(name) {
+            if name == "text:insertion" { out.added := who(r) } elif name == "text:deletion" {
+                out.there := r.twin()
+                out.gone := who(r)
+            } else { self.loses("changed looks") }
+        })
+        return none
+    }
+    # The text from here on, or up to here, has been added. What is gone can stand in the text like this as well.
+    proc inserted(r, name) {
+        alloc id := r.get("text:change-id", "")
+        self.adding := [x for x in self.adding if x != id]
+        if name == "text:change-start" and has_key(self.regions, id) { append(self.adding, id) }
+        self.change := {}
+        for x in self.adding { self.change := {**self.change, **review.change_in(self.regions[x])} }
+        return none
+    }
+    # What is gone at this place, as [change, reader], or none. Each only once.
+    proc gone(r) {
+        alloc id := r.get("text:change-id", "")
+        if not has_key(self.regions, id) or self.regions[id].there == none { return none }
+        alloc g := self.regions[id]
+        alloc change := {gone: g.gone}
+        if has_key(g, "added") { change.added := g.added }
+        alloc there := g.there
+        g.there := none
+        return [change, there]
+    }
+    proc within_change(there, fn) {
+        alloc [before, list, adding] := [self.change, self.list, self.adding]
+        self.change := there[0]
+        self.list := none
+        self.adding := []
+        fn(there[1])
+        self.change := before
+        self.list := list
+        self.adding := adding
+        return none
+    }
+    # A paragraph with what is gone from it, where ends of paragraphs are gone too, so that it is several.
+    # gaps: [letter, blocks], and the first and the last of these blocks were a part of the text around them.
+    proc apart(p, gaps, out) {
+        alloc start := length(out)
+        alloc from := 0
+        alloc over := none                       # the paragraph that the text goes on in
+        proc piece(to) {
+            alloc runs := model.cut_runs(p.runs, from, to)
+            if over == none { return [p.text[from:to], runs] }
+            return [[*over.text, *p.text[from:to]], model.join_runs(over.runs, length(over.text), runs)]
+        }
+        # what is gone was a part of the same list
+        proc in_list(b) {
+            if b.kind != "para" or b.list == none or b.list.id == "" or p.list == none or p.list.id == "" { return b }
+            return model.with(b, {list: {id: p.list.id, level: b.list.level}})
+        }
+        for [at, some] in gaps {
+            alloc blocks := [in_list(b) for b in some]
+            alloc [text, runs] := piece(at)
+            if blocks[0].kind == "para" {
+                alloc one := blocks[0]
+                # an empty one between two that are gone was said twice, and a comment about it only once
+                alloc mark := over != none and length(over.text) == 0 ? over.mark : one.mark
+                append(out, model.with(one, {text: [*text, *one.text], runs: model.join_runs(runs, length(text), one.runs), mark: mark}))
+                blocks := blocks[1:]
+            } elif length(text) > 0 { append(out, model.with(over ?? p, {text: text, runs: runs, ends: none, names: [], begins: none})) }
+            over := length(blocks) > 0 and blocks[-1].kind == "para" ? list_pop(blocks) : none
+            for b in blocks { append(out, b) }
+            from := at
+        }
+        alloc [text, runs] := piece(length(p.text))
+        append(out, model.with(over ?? p, {text: text, runs: runs, ends: p.ends, names: [], begins: none}))
+        for k in start..length(out) { if out[k].kind == "para" { out[k].of := p.of } }
+        out[start].begins := p.begins
+        if out[start].kind == "para" { out[start].names := p.names }
+        return none
+    }
+
+    proc comment(r, b) {
+        alloc id := r.get("office:name", "")
+        alloc n := f"c{length(self.doc.comments) + 1}"
+        alloc c := {who: "", short: "", when: 0, to: "", done: r.get("loext:resolved", r.get("office:resolved", "false")) == "true", point: false}
+        self.doc.comments[n] := c
+        alloc to := r.get("loext:parent-name", r.get("office:parent-name", ""))
+        if to != "" { self.asked[n] := to }
+        if self.ending == none { self.ending := names_behind(r.b, "annotation-end") }
+        alloc ranged := id != "" and has_key(self.ending, id)
+        if id != "" { self.comments[id] := n }
+        alloc blocks := []
+        alloc kept := [self.list, self.of, self.change, self.about, self.adding]
+        self.list := none
+        self.of := none
+        self.change := {}
+        self.about := []
+        self.adding := []
+        r.kids(proc(name) {
+            match name {
+                case "dc:creator" { c.who := r.whole() }
+                case "dc:date" { c.when := parts.moment_here(r.whole()) ?? 0 }
+                case "meta:creator-initials", "loext:sender-initials" { c.short := r.whole() }
+                case "meta:date-string" { }
+                else { self.block(r, name, blocks, false) }
+            }
+        })
+        self.list := kept[0]
+        self.of := kept[1]
+        self.change := kept[2]
+        self.about := kept[3]
+        self.adding := kept[4]
+        self.stories[n] := model.story(n, "comment", closed(blocks))
+        if to != "" { return none }
+        if ranged { self.about := [*self.about, n] } else {
+            c.point := true
+            self.pin(b, n)
+        }
+        return none
+    }
+    proc comment_ends(r, b) {
+        alloc id := r.get("office:name", "")
+        if not has_key(self.comments, id) { return none }
+        alloc n := self.comments[id]
+        if not (n in self.about) { return none }
+        self.about := [x for x in self.about if x != n]
+        if has_key(self.seated, n) { return none }
+        # there was nothing between its beginning and its end
+        self.doc.comments[n].point := true
+        if b == none { return self.loses("comments") }
+        self.pin(b, n)
+        return none
+    }
+    # It goes with the letter before it, or the first one.
+    proc pin(b, n) {
+        if length(b.gaps) > 0 and b.gaps[-1][0] == length(b.text) {
+            alloc list := b.gaps[-1][1]
+            alloc p := list[-1]
+            if p.kind == "para" and length(p.text) > 0 {
+                alloc [runs, mark] := review.pinned(length(p.text), p.runs, p.mark, [[length(p.text) - 1, n]])
+                list[-1] := model.with(p, {runs: runs, mark: mark})
+                return none
+            }
+        }
+        append(b.points, [length(b.text) > 0 ? length(b.text) - 1 : 0, n])
+        return none
+    }
+    # Who answers whom, now that all of them are known. Each answer belongs to the first one of its talk.
+    proc settle_comments() {
+        for n, to in self.asked {
+            for _ in 0..100 { if has_key(self.comments, to) and has_key(self.asked, self.comments[to]) { to := self.asked[self.comments[to]] } }
+            if has_key(self.comments, to) and not has_key(self.asked, self.comments[to]) { self.doc.comments[n].to := self.comments[to] } else {
+                self.loses("comments")
+                dict_delete(self.stories, n)
+                dict_delete(self.doc.comments, n)
+            }
+        }
+        return none
+    }
+    # What is around the letters that are read.
+    proc marked(looks) {
+        if length(self.about) == 0 { return length(self.change) == 0 ? looks : {**looks, **self.change} }
+        for n in self.about { self.seated[n] := true }
+        return {**looks, **self.change, notes: self.about}
+    }
+
+    proc new_builder() { return {text: [], runs: [], names: [], behind: [], points: [], gaps: [], looks: {}, end: none, blank: true} }
 
     proc paragraph(r, heading, out, body) {
         alloc style := r.get("text:style-name", "")
@@ -1110,10 +1309,15 @@ class Reader {
             if heading and styled == none and self.outline != none and not bare and own == none and has_key(self.doc.lists, "outline") and (self.outline[level - 1].kind != "none" or self.outline[level - 1].text != "") { list := {id: "outline", level: level - 1} }
         }
         self.stand_in(shape, model.said_by(self.doc.styles, name, "shape", self.doc.base.shape), list != none and list.id != "" ? self.doc.lists[list.id].levels[list.level].left : none)
-        alloc p := model.new_para(b.text, b.runs, name, model.shape(shape), list, model.looks(length(b.text) == 0 and b.end != none ? b.end : b.looks))
+        alloc mark := model.looks(length(b.text) == 0 and b.end != none ? b.end : b.looks)
+        alloc runs := b.runs
+        if length(b.points) > 0 { [runs, mark] := review.pinned(length(b.text), runs, mark, b.points) }
+        alloc p := model.new_para(b.text, runs, name, model.shape(shape), list, mark)
         p.names := b.names
         p.of := self.of
+        if length(self.change) > 0 { p.ends := {**self.change} }
         self.put(p, auto, raw, out, body)
+        if length(b.gaps) > 0 { self.apart(list_pop(out), b.gaps, out) }
         for x in b.behind { append(out, x) }
         alloc ends := auto != none and has_key(auto, "ends") ? auto.ends : raw != none and has_key(raw, "ends") ? raw.ends : ""
         if ends != "" { self.broken := ends }
@@ -1188,7 +1392,7 @@ class Reader {
     }
     proc add(b, list) {
         if length(list) == 0 { return none }
-        alloc l := model.looks(b.looks)
+        alloc l := model.looks(self.marked(b.looks))
         alloc n := length(b.runs)
         for c in list { append(b.text, c) }
         if n > 0 and b.runs[n - 1][1].id == l.id { b.runs[n - 1][0] := length(b.text) } else { append(b.runs, [length(b.text), l]) }
@@ -1196,7 +1400,7 @@ class Reader {
     }
     proc put_thing(b, t) {
         append(b.text, model.THING)
-        append(b.runs, [length(b.text), model.looks({**b.looks, thing: t})])
+        append(b.runs, [length(b.text), model.looks({**self.marked(b.looks), thing: t})])
         b.blank := false
         return none
     }
@@ -1257,11 +1461,20 @@ class Reader {
                 b.looks := before
             }
             case "text:bookmark", "text:bookmark-start", "text:reference-mark", "text:reference-mark-start" { append(b.names, r.get("text:name", "")) }
-            case "text:bookmark-end", "text:reference-mark-end", "text:soft-page-break", "text:toc-mark", "text:toc-mark-start", "text:toc-mark-end", "text:change", "text:change-start", "text:change-end", "text:bibliography-mark-end", "office:annotation-end" { }
+            case "text:bookmark-end", "text:reference-mark-end", "text:soft-page-break", "text:toc-mark", "text:toc-mark-start", "text:toc-mark-end", "text:bibliography-mark-end" { }
+            case "text:change-start", "text:change-end" { self.inserted(r, name) }
+            case "text:change" {
+                alloc there := self.gone(r)
+                if there == none { return none }
+                alloc blocks := []
+                self.within_change(there, proc(r) { self.blocks(r, blocks, false) })
+                if length(blocks) == 1 and blocks[0].kind == "para" { self.take(b, {**blocks[0], behind: []}) } elif length(blocks) > 0 { append(b.gaps, [length(b.text), blocks]) }
+            }
             case "text:alphabetical-index-mark", "text:alphabetical-index-mark-start", "text:user-index-mark", "text:user-index-mark-start" { self.loses("index marks") }
             case "text:alphabetical-index-mark-end", "text:user-index-mark-end" { }
             case "text:note" { self.note(r, b) }
-            case "office:annotation" { self.loses("comments") }
+            case "office:annotation" { self.comment(r, b) }
+            case "office:annotation-end" { self.comment_ends(r, b) }
             case "text:page-number" {
                 alloc other := r.get("text:page-adjust", "0") != "0" or not (r.get("text:select-page", "current") in ["current"])
                 alloc says := r.whole()
@@ -1323,14 +1536,21 @@ class Reader {
         alloc blocks := []
         alloc list := self.list
         alloc of := self.of
+        alloc [change, about, adding] := [self.change, self.about, self.adding]
         self.list := none
         self.of := none
+        self.change := {}
+        self.about := []
+        self.adding := []
         r.kids(proc(name) {
             if name == "text:note-citation" and r.get("text:label", "") != "" { t.says := r.get("text:label", "") }
             if name == "text:note-body" { self.blocks(r, blocks, false) }
         })
         self.list := list
         self.of := of
+        self.change := change
+        self.about := about
+        self.adding := adding
         closed(blocks)
         alloc [of_note, of_place] := has_key(self.cited, t.end ? "endnote" : "footnote") ? self.cited[t.end ? "endnote" : "footnote"] : ["", ""]
         # LibreOffice leaves out the names of the styles that it takes by itself
@@ -1634,11 +1854,16 @@ class Reader {
         self.skip_cells := 0
         if length(cells) == 0 { return none }
         proc get(name, other) { return has_key(more, name) ? more[name] : other }
+        alloc change := {**self.change}
+        if length(change) == 0 and get("loext:text-changes-only", "true") == "false" {
+            change := changed_all(cells)
+            if length(change) > 0 { seen(cells) }
+        }
         alloc fixed := points(get("style:row-height", ""), 0.0)
         for _ in 0..times {
             append(t.rows, {
                 **model.row(times == 1 ? cells : [{**c, id: model.number()} for c in cells]), high: within(fixed > 0 ? fixed : points(get("style:min-row-height", ""), 0.0), 0.0, 1584.0), exact: fixed > 0, head: t.heads,
-                whole: get("fo:keep-together", "auto") == "always"
+                whole: get("fo:keep-together", "auto") == "always", **change
             })
         }
         return none
@@ -1683,6 +1908,7 @@ class Reader {
             for x in b.behind { append(blocks, x) }
         }
         closed(blocks)
+        self.settle_comments()
         if self.end_notes {
             self.doc.settings.ends_on := self.page_section("Endnote", none).id
         }
@@ -1693,8 +1919,82 @@ class Reader {
 }
 proc number_at(name) { return int(name[length(name) - 1:]) }
 proc at_of(d, k) { return has_key(d, k) ? d[k] : "" }
+# Who suggests something and when, in what is said of it, at the START of that.
+proc who(r) {
+    alloc out := ["", 0]
+    r.kids(proc(name) { if name == "office:change-info" { r.kids(proc(name) {
+        if name == "dc:creator" { out[0] := r.whole() }
+        if name == "dc:date" { out[1] := parts.moment_here(r.whole()) ?? 0 }
+    }) } })
+    return out
+}
+# The names that elements of this kind have, as it stands in the file.
+proc names_behind(b, element) {
+    alloc out := {}
+    alloc at := bytes.find(b, element, 0)
+    loop at >= 0 {
+        alloc end := bytes.find(b, ">", at)
+        if end < 0 { break }
+        alloc said := utf8.clean(b[at:end])
+        alloc from := str_find(said, "name=")
+        if from > 0 and from + 6 < length(said) {
+            alloc quote := said[from + 5]
+            alloc rest := said[from + 6:]
+            alloc to := str_find(rest, quote)
+            if to > 0 { out[rest[:to]] := true }
+        }
+        at := bytes.find(b, element, end)
+    }
+    return out
+}
+# A row that has been added, or that would go, as LibreOffice says it: all that is in it is. Without any text
+# there is a letter that nobody sees, also when the text says something else than the row.
+alloc UNSEEN := 0x200D
+proc changed_all(cells, around := none) {
+    alloc out := [none]
+    each_run(cells, around ?? {}, proc(own) { out[0] := out[0] == none ? own : {k: v for k, v in out[0] if has_key(own, k)} })
+    return out[0] ?? {}
+}
+# What is suggested about each piece of text in these cells, that of rows in them too.
+proc each_run(cells, around, fn) {
+    for c in cells {
+        if c.down == 0 { continue }
+        for b in c.blocks {
+            if b.kind != "para" {
+                for r in b.rows { each_run(r.cells, {**around, **review.change_in(r)}, fn) }
+                continue
+            }
+            for [_, l] in b.runs { fn({**around, **review.change_in(l)}) }
+        }
+    }
+    return none
+}
+# The paragraph for that letter, or none.
+proc for_unseen(cells) {
+    for c in cells { if c.down != 0 { return c.blocks[-1] } }
+    return none
+}
+# Is that what this row says, whose letters are written with what is suggested about it?
+proc says_all(cells, around) {
+    alloc all := changed_all(cells, around)
+    alloc p := for_unseen(cells)
+    return has_key(all, "added") == has_key(around, "added") and has_key(all, "gone") == has_key(around, "gone") and not (p != none and length(p.text) > 0 and p.text[-1] == UNSEEN)
+}
+proc seen(cells) {
+    alloc p := for_unseen(cells)
+    if p == none or length(p.text) == 0 or p.text[-1] != UNSEEN { return none }
+    alloc n := length(p.text) - 1
+    if n == 0 and has_key(p.runs[0][1], "notes") {
+        alloc own := has_key(p.mark, "notes") ? p.mark.notes : []
+        p.mark := edits.keep_thing(p.mark, {notes: [*own, *[c for c in p.runs[0][1].notes if not (c in own)]]})
+    }
+    p.text := p.text[:n]
+    p.runs := model.cut_runs(p.runs, 0, n)
+    return none
+}
 proc closed(blocks) {
     if length(blocks) == 0 or blocks[-1].kind != "para" { append(blocks, model.para([], "Normal")) }
+    if blocks[-1].ends != none { blocks[-1].ends := none }
     return blocks
 }
 proc no_levels() { return [model.level("none", "", 0.0, 0.0) for _ in 0..9] }
