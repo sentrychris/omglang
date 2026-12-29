@@ -106,6 +106,7 @@ replaced it.
 | [104](0104-one-way-to-write-a-program.md) | One way to write a program, and `omg --fmt` writes it | accepted; built |
 | [107](0107-a-wrong-number-of-values.md) | A call with a wrong number of arguments is an error before the program runs | accepted; built, tested |
 | [108](0108-an-import-runs-where-it-is-reached.md) | A file runs where an import of it is first reached | accepted; built, tested |
+| [111](0111-exact-decimal-numbers.md) | Exact decimal numbers: a class in std/decimal that never rounds by itself | accepted; built, tested |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.
