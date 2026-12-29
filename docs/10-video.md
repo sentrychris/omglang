@@ -1082,11 +1082,12 @@ in; 1,600 small mistakes were tried, and the suite notices every one of the 1,46
 anything at all.
 
 AV1 was compared with dav1d: 120 films of libaom, SVT-AV1 and rav1e with many settings, among them 16 of
-libaom's own tests, are the same in every sample. Here nobody made films at random
-yet, so this is weaker than for VP8 and VP9: no film went through [these parts](../tests/video/README.md#av1).
-13 small films are checked in. With several processors, 121 films came out the same as with one, in three
+libaom's own tests, are the same in every sample, and so are 23,500 films
+[made at random](../tests/video/README.md#av1), also in libaom's own decoder. 13 small films of encoders
+and 97 tiny ones made at random are checked in. With several processors, 121 films came out the same as with one, in three
 ways to share them. More than 3,000 damaged ones ended with an error that the decoder knows or
-in a picture, and 400 of them were decoded twice and came out the same.
+in a picture, and 400 of them were decoded twice and came out the same. The quick way for most
+blocks and the exact one for those with very large numbers agree on 800,000 blocks made at random.
 
 The window is tested on Linux with Xvfb, an X server that draws into
 memory, when it is installed: a program opens a window, draws, polls
