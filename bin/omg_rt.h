@@ -8751,7 +8751,7 @@ static Value omg_builtin_type_of(Value v) {
 }
 
 /* A type that is written in the program: v has to be of one of the kinds,
- * which are bits with the numbers of type_of. */
+ * which are bits with the numbers of type_of. 256 is a byte list. */
 static const unsigned char omg_kind_of_tag[] = {
     [OMG_NONE] = 0, [OMG_BOOL] = 1, [OMG_INT] = 2, [OMG_FLOAT] = 3, [OMG_STR] = 4,
     [OMG_LIST] = 5, [OMG_BYTES] = 5, [OMG_DICT] = 6, [OMG_CLOSURE] = 7
@@ -8764,7 +8764,8 @@ static void __attribute__((noinline, cold)) omg_expect_failed(int kind, const ch
 }
 static inline void omg_expect(Value v, int kinds, const char *what) {
     int kind = omg_kind_of_tag[v.tag];
-    if (__builtin_expect(!((kinds >> kind) & 1), 0)) omg_expect_failed(kind, what);
+    if (__builtin_expect(!((kinds >> kind) & 1), 0) && !(v.tag == OMG_BYTES && (kinds & 256)))
+        omg_expect_failed(kind, what);
 }
 
 /* random_bytes(n): n bytes nobody can guess, from the system, as a
