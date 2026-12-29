@@ -55,7 +55,6 @@ what the guides do not say.
   on USB that speak HID work on Linux and on OMG OS, at the login screen too; `tests/os-system.sh`
   plugs an imitated one into QEMU.
 - Cantonese and Cangjie, a font with the Japanese shapes of the signs.
-- Pictures of programs before they are installed (I13).
 - Programs without our toolkit say only their title.
 
 ## What nobody has tried
