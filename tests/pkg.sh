@@ -94,6 +94,8 @@ pkg w source new ../src2 home
 bad "a second source does not get the same key" "is there already"
 
 pkg w new colors
+good "a new package" "colors/ is there"
+same "whose tests pass" "$(run_in w/colors --test 2>&1 | tail -n 1 | cut -d'(' -f1-2)" "1 test(s): 1 passed, 0 failed "
 cat > "$PKG_W/w/colors/colors.omg" <<'X'
 ;;;omg
 proc red() { return "red" }
@@ -238,7 +240,7 @@ bad "it has to be a version that will do" "shapes needs colors 1.0, and the one 
 version_is w/colors 1.1.0
 pkg w/app remove colors
 good "back to that of the source" "+ colors 1.0.0"
-same "which stays where it is" "$(ls "$PKG_W/w/colors")" "$(printf 'colors.omg\nomg.toml')"
+same "which stays where it is" "$(ls "$PKG_W/w/colors" | LC_ALL=C sort)" "$(printf 'README.md\ncolors.omg\nomg.toml\ntests')"
 
 # --- over the web ----------------------------------------------------------
 
@@ -503,6 +505,9 @@ pkg w/net install shapes
 good "omg is found in PATH" "is installed"
 export OMG="$OMG_NATIVE"
 PATH="$pkg_path"
+pkg w withdraw ../src shapes 2.1.0 "forgets corners"
+pkg w/net upgrade
+good "whoever has a program is told that it was withdrawn" "shapes 2.1.0, which is installed, was withdrawn: forgets corners"
 pkg w install ./app --prefix "$PKG_W/opt"
 good "a package from a directory, for everybody" "app 0.1.0 is installed"
 same "it runs from there" "$("$PKG_W/opt/bin/app" | tr -d '\r')" "app: a red circle"
@@ -514,6 +519,27 @@ version_is w/app 0.2.0
 pkg w/app add colors --from web
 pkg w/app publish ../../src
 bad "nor published" "app cannot be built"
+
+# --- what was published once ------------------------------------------------
+
+# tests/pkg/site was made on 2026-12-29, and its key was thrown away. What is
+# in it has to be readable for good, whatever is added to the format.
+sample_key=RWQt4JW7D6teljO3rDYRwrpK9KYCND96c2VYyePsaxExESNk0idWafuJ
+pkg w/net source add sample "$REPO_ROOT/tests/pkg/site" --key $sample_key
+good "a list of 2026" "sample is known now: 2 packages, as of 2026-12-29T19:23:34Z"
+pkg w/net install wheels --from sample
+good "its packages can still be installed" "wheels 2.0.0 is installed: wheels"
+same "and work" "$("$PKG_BIN/wheels" four | tr -d '\r')" "(oooo)"
+pkg w/net uninstall wheels
+pkg w/net source remove sample
+
+# --- Git repositories --------------------------------------------------------
+
+if command -v git >/dev/null 2>&1; then
+    source "$REPO_ROOT/tests/pkg/git.sh"
+else
+    echo "  (Git repositories skipped: no git)"
+fi
 
 pkg w frobnicate
 [ "$rc" = 2 ] && [[ "$out" == *"there is no command frobnicate"* ]] && pass "a word that is no command" || fail "a word that is no command" "$out"

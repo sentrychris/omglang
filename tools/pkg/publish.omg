@@ -11,7 +11,6 @@
 import "std/str" as str
 import "std/files" as files
 import "std/crypto" as crypto
-import "../lib/http.omg" as http
 import "disk.omg" as disk
 import "names.omg" as names
 import "version.omg" as version
@@ -23,22 +22,14 @@ import "icon.omg" as icon
 import "resolve.omg" as resolve
 import "project.omg" as project
 import "programs.omg" as programs
-
-proc _two(n) { return n < 10 ? f"0{n}" : f"{n}" }
-
-# "2026-12-25T06:00:00Z"
-proc now() {
-    alloc s := time_ms() // 1000
-    alloc d := http.civil_from_days(s // 86400)
-    alloc t := s % 86400
-    return f"{d[0]}-{_two(d[1])}-{_two(d[2])}T{_two(t // 3600)}:{_two(t // 60 % 60)}:{_two(t % 60)}Z"
-}
+import "repos.omg" as repos
+import "reach.omg" as reach
 
 proc keys() { return f"{disk.config()}/keys" }
 
-proc _write(dir, pair, list) {
+proc write_list(dir, pair, list) {
     list.serial := list.serial + 1
-    list.made := now()
+    list.made := source.time_text()
     disk.write(f"{dir}/{source.LIST}", signify.signed(pair, list.name, source.write_list(list)), none)
     return true
 }
@@ -54,14 +45,21 @@ proc create(dir, name) {
     alloc pair := signify.new_pair()
     disk.write(secret, signify.secret_file(pair, name), 0o600)
     disk.write(f"{dir}/{source.KEY}", signify.public_file(pair, name), none)
-    _write(dir, pair, {name: name, serial: 0, made: "", packages: {}})
+    write_list(dir, pair, {name: name, serial: 0, made: "", submit: "", packages: {}})
     return secret
 }
 
-# The secret key of the source in `dir`: from `file`, or the one among ours.
-proc _pair(dir, file) {
+# The public key of the source in `dir`.
+proc root_of(dir) {
     alloc public := signify.read_public(disk.text(f"{dir}/{source.KEY}") ?? "")
     if public == none { panic(f"{dir} is no source: it has no {source.KEY}. omg-pkg source new makes one") }
+    return public
+}
+
+# The secret key of the source in `dir`: from `file`, or the one among ours.
+proc _pair(dir, file) { return pair_of(root_of(dir), file) }
+
+proc pair_of(public, file) {
     alloc all := file != "" ? [file] : []
     if file == "" and is_dir(keys()) { all := [f"{keys()}/{f}" for f in read_dir(keys()) if str.ends_with(f, ".sec")] }
     for f in all {
@@ -73,35 +71,55 @@ proc _pair(dir, file) {
     panic(file != "" ? f"{file} is not the key of this source" : f"the secret key of this source is not in {keys()}; say where it is with --key")
 }
 
-proc _list(dir) {
-    return source.read_list(signify.text_of(signify.read_public(disk.text(f"{dir}/{source.KEY}")), disk.bytes(f"{dir}/{source.LIST}") ?? to_bytes([]), f"{dir}/{source.LIST}"), f"{dir}/{source.LIST}")
+proc list_in(dir) {
+    alloc s := {name: dir, url: dir, key: signify.line(root_of(dir))}
+    return source.read_signed(s, disk.bytes(f"{dir}/{source.LIST}") ?? to_bytes([]), disk.bytes(f"{dir}/{source.SIGNER}"), f"{dir}/{source.LIST}")
+}
+
+# What the entry x gets from the list that it is to be in: {name: entry}.
+# Panics when something is missing.
+proc needs_in(list, x) {
+    alloc lists := {}
+    lists[list.name] := {**list.packages}
+    lists[list.name][x.name] := [x]
+    alloc root := {}
+    root[x.name] := {version: x.version, from: list.name, path: "", git: ""}
+    alloc chosen := resolve.resolve(root, lists, {})
+    dict_delete(chosen, x.name)
+    return chosen
 }
 
 # Does what was packed work for somebody who gets it from here? Its
 # programs are built, or for a library its main file is compiled. Gives
-# what is in it.
-proc _try(dir, list, x, packed, omg, there) {
-    alloc lists := {}
-    lists[list.name] := {}
-    for n in dict_keys(list.packages) { lists[list.name][n] := list.packages[n] }
-    lists[list.name][x.name] := [x]
-    alloc root := {}
-    root[x.name] := {version: x.version, from: list.name, path: ""}
-    alloc chosen := resolve.resolve(root, lists, {})
+# what is in it. `get(y)` gives the archives of what it needs.
+proc try_it(list, x, packed, get, omg, there) {
+    alloc chosen := needs_in(list, x)
     for n in dict_keys(chosen) { project.check_omg(f"{n} needs", chosen[n].omg, there) }
-    dict_delete(chosen, x.name)
+    project.check_omg(f"{x.name} needs", x.omg, there)
     alloc o := project.opened(x, packed)
     alloc work := f"{disk.directory(disk.cache())}/build/try-{x.name}-{version.text(x.version)}"
     files.remove_tree(work)
     try {
         disk.directory(work)
         archive.unpack(o, work)
-        project.fill({dir: work}, chosen, proc(y) { return disk.bytes(f"{dir}/{source.DIR}/{archive.file_name(y.name, y.version)}") ?? to_bytes([]) })
+        project.fill({dir: work}, chosen, get)
         programs.shared(o.manifest, [f[0] for f in o.files])
         for n in dict_keys(o.manifest.programs) { programs.build(omg, work, n, o.manifest.programs[n], f"{work}/.built{disk.WINDOWS ? ".exe" : ""}", {}) }
         if length(dict_keys(o.manifest.programs)) == 0 { programs.compile(omg, f"{work}/{x.name}.omg", x.name) }
     } finally { files.remove_tree(work) }
     return o
+}
+
+# The entry for a list of an opened archive, whose bytes are `packed`.
+proc entry_of(o, packed, omg) {
+    alloc m := o.manifest
+    alloc x := {
+        name: m.name, version: m.version, sha256: crypto.sha256_hex(packed), size: length(packed), content: o.content, needs: repos.needs_of(m, false), omg: m.omg,
+        title: m.title, description: m.description, license: m.license, website: m.website, withdrawn: "", icon: "",
+        programs: archive.by_name(dict_keys(m.programs)), git: "", repository: m.repository, commit: "", published: "", author: "", signature: "", reach: none
+    }
+    x.reach := project.reach_of(x, o, reach.std_of(omg))
+    return x
 }
 
 # Put the picture of the opened archive `o` into the source in `dir`. Gives
@@ -123,14 +141,12 @@ proc _picture(dir, o) {
 proc publish(dir, p, key, omg, there) {
     alloc m := manifest.check_package(p.manifest)
     alloc pair := _pair(dir, key)
-    alloc list := _list(dir)
+    alloc list := list_in(dir)
     alloc full := f"{m.name} {version.text(m.version)}"
     alloc faults := project.own_faults(p)
     if length(faults) > 0 { panic(str.join(faults, "\n")) }
-    alloc needs := {}
     for n in dict_keys(m.needs) {
         if m.needs[n].version == none { panic(f"{m.where}: {n} is needed from a directory, which nobody else has; say a version, too") }
-        needs[n] := m.needs[n].version
     }
     alloc packed := archive.pack(p.dir, m)
     alloc hash := crypto.sha256_hex(packed)
@@ -140,20 +156,25 @@ proc publish(dir, p, key, omg, there) {
         if x.sha256 == hash {
             if x.icon != "" { return false }
             x.icon := _picture(dir, project.opened(x, packed))
-            return x.icon != "" and _write(dir, pair, list)
+            return x.icon != "" and write_list(dir, pair, list)
         }
         panic(f"{full} is in {dir} already, and it is not the same. What was published stays as it is: give this one a new version")
     }
-    alloc x := {
-        name: m.name, version: m.version, sha256: hash, size: length(packed), needs: needs, omg: m.omg,
-        title: m.title, description: m.description, license: m.license, website: m.website, withdrawn: "", icon: "",
-        programs: archive.by_name(dict_keys(m.programs))
-    }
-    x.icon := _picture(dir, _try(dir, list, x, packed, omg, there))
+    alloc x := entry_of(archive.open(packed, full), packed, omg)
+    try_it(list, x, packed, proc(y) { return disk.bytes(f"{dir}/{source.DIR}/{archive.file_name(y.name, y.version)}") ?? to_bytes([]) }, omg, there)
+    put_in(dir, list, x, packed)
+    write_list(dir, pair, list)
+    return true
+}
+
+# The archive and the picture into the source in `dir`, and the entry into
+# its list, which is not written yet.
+proc put_in(dir, list, x, packed) {
+    x.icon := _picture(dir, archive.open(packed, x.name))
     disk.directory(f"{dir}/{source.DIR}")
-    disk.write(f"{dir}/{source.DIR}/{archive.file_name(m.name, m.version)}", packed, none)
-    list.packages[m.name] := version.sorted([*others, x], proc(y) { return y.version })
-    _write(dir, pair, list)
+    disk.write(f"{dir}/{source.DIR}/{archive.file_name(x.name, x.version)}", packed, none)
+    alloc others := has_key(list.packages, x.name) ? list.packages[x.name] : []
+    list.packages[x.name] := version.sorted([*others, x], proc(y) { return y.version })
     return true
 }
 
@@ -161,11 +182,11 @@ proc publish(dir, p, key, omg, there) {
 # whose lock file names it still do.
 proc withdraw(dir, name, v, why, key) {
     alloc pair := _pair(dir, key)
-    alloc list := _list(dir)
+    alloc list := list_in(dir)
     for x in has_key(list.packages, name) ? list.packages[name] : [] {
         if x.version == v {
             x.withdrawn := source.printable(why)
-            _write(dir, pair, list)
+            write_list(dir, pair, list)
             return true
         }
     }
