@@ -78,7 +78,7 @@ emit d                          # {name: "Ada Lovelace", "birth year": 1815}
 alloc d := {}
 d[1] := "one"
 emit [d["1"], 1 in d, none in d, d[none] ?? "nothing"]          # ["one", true, false, "nothing"]
-emit d[1.0]                     # KeyError
+emit d[1.0] ?? "not there"      # not there
 d[none] := 1                    # TypeError
 ```
 
