@@ -852,7 +852,10 @@ end:
   checked 64-bit integer arithmetic, exact int/float/NaN comparisons,
   full Unicode `chr`/`ascii`, and all 10 `ffi_*` builtins (zero-`libffi`
   ABI dispatch and pure-ISO-C 64-slot static callback trampoline pools
-  supporting Windows x64, System V AMD64, and AArch64,
+  supporting Windows x64, System V AMD64, and AArch64. Where whole numbers
+  and fractions come in registers of their own, two procs for each slot take
+  every signature; on Windows each signature with fractions needs procs of
+  its own, and only the usual ones have them,
   using `LoadLibraryW` on Windows and `dlopen`/`dlsym`/`dlclose` with
   `-ldl` passed by `run_c_compiler` in `src/omg.omg` on POSIX) match the
   other back ends (`tests/ffi.sh` tests C FFI and `std/ffi` across VM,
