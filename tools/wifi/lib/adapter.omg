@@ -3,8 +3,8 @@
 # tools/wifi/lib/adapter.omg
 #
 # One adapter, from the device to the network card: the way to the device, the driver of its
-# chip, the station on top of it, and the program that is the network card (raw/tap.omg). It is
-# plugged in on USB, where another program talks to it (tools/usb), or it is a card inside the
+# chip, and the two programs that are the station on top of it and the network card (apart.omg).
+# It is plugged in on USB, where another program talks to it (tools/usb), or it is a card inside the
 # computer, on PCI (tools/lib/pci.omg). `on` has
 #
 #     on.note(text)            what the card says about itself, for the log
@@ -19,10 +19,10 @@ import "std/str" as str
 import "../../usb/lib/devices.omg" as devices
 import "../../usb/lib/link.omg" as link
 import "../../lib/pci.omg" as pci
+import "apart.omg" as apart
 import "intel.omg" as intel
 import "limits.omg" as limits
 import "mt7601.omg" as mt7601
-import "station.omg" as station
 
 alloc CHIPS := [
     {name: "MediaTek MT7601U", devices: mt7601.DEVICES, radio: mt7601.Radio,
@@ -78,16 +78,16 @@ class Slot {
 }
 
 class Adapter {
-    # `use` has {talk, tap: how these programs are called, card: the name of the network card,
-    # firmware: those files, firmware.omg, failures: 0, which the adapters count up}.
+    # `use` has {talk, tap, station: how these programs are called, user: whom the last one runs
+    # as, or none, card: the name of the network card, firmware: those files, firmware.omg,
+    # failures: 0, which the adapters count up}.
     proc init(found, use, on) {
         self.use := use
         self.on := on
         self.over := false
-        self.tap := none
-        self.station := none
+        self.apart := none
+        self.station := none            # what the keeper takes for it
         self.radio := none
-        self.part := to_bytes([])       # of a frame of the computer, whose rest is still on its way
         self.link := none
         if found.card != none { return self._inside(found) }
         alloc code := self._file(found.needs)
@@ -149,28 +149,26 @@ class Adapter {
 
     proc ready() {
         try {
-            self.tap := process_start(self.use.tap + [self.use.card, bytes.to_hex(self.radio.address)], {stdin: "pipe", stdout: "pipe"})
-            # It says one byte when the card is there.
-            if length(tcp_read(self.tap.stdout, 1)) == 0 { return self._gone("there is no network card for it", "broken") }
+            self.apart := apart.Apart(self.radio, {tap: self.use.tap + [self.use.card, bytes.to_hex(self.radio.address)], station: self.use.station, user: self.use.user}, self)
         } except e { return self._gone(_said(e), "broken") }
-        self.station := station.Station(self.radio, self)
+        self.station := self.apart.front
         return self.on.ready(self)
     }
-    proc broken(why) { return self._gone(why, "broken") }
+    proc broken(why) {
+        if not self.over and self.station != none and self.station.fast != none { self.use.failures += 1 }
+        return self._gone(why, "broken")
+    }
 
     # --- from the station ---
 
-    proc ethernet(e) { return self._tell(bytes.u16_le(length(e)) + e) }
     proc up() { return self.on.up() }
     proc down(why, how) { return self.on.down(why, how) }
+    proc note(text) { return self.on.note(text) }
+    proc lost(why) { return self._gone(why, "broken") }
+    proc strange(why) { return self._gone(f"the part that speaks with networks says something strange ({why})", "broken") }
 
     # Whether somebody is at the other end.
-    proc carrier(yes) { return self._tell(to_bytes([0, 0, yes ? 1 : 0])) }
-    proc _tell(b) {
-        if self.tap == none { return none }
-        try { tcp_write(self.tap.stdin, b) } except e { return self._gone("its network card is gone", "broken") }
-        return none
-    }
+    proc carrier(yes) { return self.station == none ? none : self.station.carrier(yes) }
 
     # --- the loop ---
 
@@ -178,10 +176,10 @@ class Adapter {
         if self.link == none or self.over { return [[], [], -1] }
         alloc [r, w, ms] := self.link.wants()
         if self.radio != none { ms := _sooner(ms, self.radio.wait()) }
-        if self.station != none {
-            ms := _sooner(ms, self.station.wait())
-            # Frames wait in the computer as long as they cannot go out.
-            if self.tap != none and not self.radio.full() and not self.station.is_away() { r := r + [self.tap.stdout] }
+        if self.apart != none {
+            alloc [ar, aw] := self.apart.wants()
+            r := r + ar
+            w := w + aw
         }
         return [r, w, ms]
     }
@@ -189,22 +187,7 @@ class Adapter {
         if self.link == none or self.over { return none }
         self.link.turn(r, w)
         if not self.over and self.radio != none { self.radio.tick() }
-        if not self.over and self.station != none { self.station.tick() }
-        if not self.over and self.tap != none and self.tap.stdout in r { self._from_computer() }
-        return none
-    }
-    proc _from_computer() {
-        alloc more := tcp_read(self.tap.stdout, 16384)
-        if length(more) == 0 { return self._gone("its network card is gone", "broken") }
-        alloc b := length(self.part) == 0 ? more : self.part + more
-        alloc at := 0
-        loop at + 2 <= length(b) {
-            alloc n := bytes.read_u16_le(b, at)
-            if at + 2 + n > length(b) { break }
-            self.station.send(b[at + 2:at + 2 + n])
-            at += 2 + n
-        }
-        self.part := b[at:]
+        if not self.over and self.apart != none { self.apart.turn(r) }
         return none
     }
 
@@ -212,7 +195,6 @@ class Adapter {
 
     proc _gone(why, how) {
         if self.over { return none }
-        if how == "broken" and self.station != none and self.station.fast != none { self.use.failures += 1 }
         self.close()
         return self.on.gone(why, how)
     }
@@ -220,12 +202,8 @@ class Adapter {
         if self.over { return none }
         self.over := true
         if self.link != none { self.link.end() }
-        if self.tap != none {
-            # The card goes away with it.
-            tcp_close(self.tap.stdin)
-            tcp_close(self.tap.stdout)
-            process_wait(self.tap.process, 1000)
-        }
+        # The network card goes away with it.
+        if self.apart != none { self.apart.close() }
         return none
     }
 }

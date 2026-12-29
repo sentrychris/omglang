@@ -1,0 +1,665 @@
+;;;omg
+
+# tools/wifi/lib/apart.omg
+#
+# The station (station.omg) as a program of its own. It reads what anybody in reach can send,
+# so it has no rights: it runs as the user "wifi", and process_confine() takes everything from
+# it but the pipes that it has open. The service keeps what is worth something: the card, which
+# can reach all of the computer's memory, the files, the other passwords and the socket.
+#
+# There are two halves:
+#
+#   Front      is in the service. The keeper takes it for the station (station.omg says what
+#              that has), and the driver of the card too
+#   Worker     is in the other program, which has the real station. That takes it for the radio
+#
+# and pipes between them. Frames for the computer do not come by here: the other program has the pipes
+# of the network card (raw/tap.omg) itself.
+#
+# Nothing that the other program says is taken for true. What has another form than it should
+# ends it, and what it says about networks is only shown and compared. What it can do is what the
+# access point could do as well, and one thing more: it can say that a network is here, and so
+# get the password of that one.
+#
+# Each thing that one says to the other has four bytes in front: how long it is, the lowest byte
+# first, and in the highest one what it is.
+
+import "std/bytes" as bytes
+import "std/dict" as dict
+import "std/str" as str
+import "../../lib/users.omg" as users
+import "frames.omg" as frames
+import "jobs.omg" as jobs
+import "station.omg" as station
+
+# From the service.
+alloc BEGIN := 1        # [address, channels, looks, able] of the radio: the first one
+alloc HEARD := 2        # channel, strength + 128, frame
+alloc SKIPPED := 3      # [sort, first]
+alloc DONE := 4         # number, what became of it: 0 no, 1 yes, 2 nobody knows
+alloc ROOM := 5         # [how many frames it has taken so far, whether the radio is full]
+alloc LOOK := 6         # [number, names]
+alloc JOIN := 7         # [number, address, what the password says]
+alloc LEAVE := 8        # nothing
+alloc CARRIER := 9      # [whether frames get through]
+# From the station.
+alloc READY := 32       # [why it could not give up its rights, or ""]
+alloc SEND := 33        # number, rate or 255, frame
+alloc TUNE := 34        # [number, channel]
+alloc NETWORK := 35     # [the network, or none]
+alloc JOINED := 36      # [id, fast]
+alloc CHANGED := 37     # [fast]
+alloc HEAP := 38        # [number, sort, first, size]
+alloc ASK := 39         # [number, channels, names]
+alloc ENOUGH := 40      # nothing
+alloc NETS := 41        # [whether these are all, networks]
+alloc LOOKED := 42      # [number]
+alloc ABOUT := 43       # [number, strength, hidden, channel, pace, stats]
+alloc UP := 44          # [number, story]
+alloc DOWN := 45        # [number, why, how, story]
+alloc OVER := 46        # [why]
+
+alloc LARGEST := 1 << 18                # bytes in one of these
+alloc LONGEST := 2400                   # and in a frame that goes out
+alloc PIECE := 65536                    # so much is read at once
+alloc AHEAD := 32                       # frames that are on their way to the radio when it is full
+alloc STORY := 4000                     # letters in how a try went
+alloc UNREAD := 1 << 20                 # bytes that wait for the station, then frames are lost
+alloc NEWS := 1000                      # ms between two times that the station says how it is
+alloc PARTING := 1000                   # ms that it has to end in
+alloc USER := "wifi"
+
+# One end of the pipes.
+class Talk {
+    proc init() {
+        self.out := []                  # what the other one has not got yet
+        self.size := 0
+        self.part := to_bytes([])       # the beginning of something whose rest is on its way
+    }
+    proc say(kind, b) {
+        append(self.out, bytes.u32_le(length(b) | kind << 24))
+        append(self.out, b)
+        self.size += 4 + length(b)
+        return none
+    }
+    proc tell(kind, all) { return self.say(kind, value_to_bytes(all)) }
+    # Everything that is to go out.
+    proc all() {
+        alloc b := length(self.out) == 1 ? self.out[0] : bytes.concat(self.out)
+        self.out := []
+        self.size := 0
+        return b
+    }
+    # As much of it as the pipe takes.
+    proc pour(h) {
+        if self.size == 0 { return none }
+        alloc b := self.all()
+        alloc n := tcp_write(h, b)
+        if n < length(b) {
+            self.out := [n == 0 ? b : b[n:]]
+            self.size := length(b) - n
+        }
+        return none
+    }
+    # What is complete by now: [kind, bytes] for each.
+    proc take(b) {
+        if length(self.part) > 0 { b := self.part + b }
+        alloc [out, at] := [[], 0]
+        loop at + 4 <= length(b) {
+            alloc n := bytes.read_u32_le(b, at)
+            alloc size := n & 0xFFFFFF
+            if size > LARGEST { raise("it says more than it can have to say") }
+            if at + 4 + size > length(b) { break }
+            append(out, [n >> 24, b[at + 4:at + 4 + size]])
+            at += 4 + size
+        }
+        self.part := b[at:]
+        return out
+    }
+}
+
+# --- in the service -------------------------------------------------------------------------
+
+# `on` has up() and down(why, how), as for a station, note(text) for the log, and strange(why): it
+# says what nobody can mean, and is of no use any more.
+class Front {
+    proc init(radio, on) {
+        self.radio := radio
+        self.on := on
+        self.talk := Talk()
+        self.nets := {}                 # what the station has heard of, by address
+        self.net := none                # the network that the keeper wants to be in,
+        self.number := 0                # and which one that is: what is said about others is old
+        self.state := "off"             # "off", "auth" on the way in, and "up"
+        self.channel := 0
+        self.fast := none               # whether the radio does 802.11n
+        self.pace := 0
+        self.stats := {sent: 0, got: 0, twice: 0, bad: 0}
+        self.lost := 0                  # frames that it was too slow for
+        self.story := none
+        self.looks := {}
+        self.count := 0
+        self.taken := 0                 # frames that it has sent,
+        self.extra := 0                 # and how many of them since the radio is full
+        self.ended := false             # nobody wants anything of it any more
+        self.said := [0, false]
+        radio.on := self
+        self.talk.tell(BEGIN, [radio.address, radio.channels, radio.looks, radio.able])
+    }
+
+    # --- for the keeper: the same as station.Station ---
+
+    proc wait() { return -1 }
+    proc tick() { return none }
+    proc look(names, then) {
+        self.count += 1
+        self.looks[f"{self.count}"] := then
+        return self.talk.tell(LOOK, [self.count, names])
+    }
+    proc around() {
+        alloc out := [self.nets[k] for k in dict_keys(self.nets)]
+        return station.strongest(out)
+    }
+    proc join(net, secret) {
+        self.number += 1
+        self.net := net
+        self.state := "auth"
+        self.story := none
+        return self.talk.tell(JOIN, [self.number, net.address, secret])
+    }
+    proc leave() {
+        if self.net == none { return none }
+        self._out()
+        return self.talk.say(LEAVE, to_bytes([]))
+    }
+    proc _out() {
+        self.number += 1
+        self.net := none
+        self.state := "off"
+        return none
+    }
+    proc told() {
+        alloc s := self.story
+        self.story := none
+        return s
+    }
+    proc speeds() {
+        if self.net == none { return [0, 0] }
+        return [self.fast != none and self.radio.pace > 0 ? self.radio.pace : self.pace, self.radio.able == none ? 0 : self.radio.hears_at]
+    }
+    # And for whoever has the network card.
+    proc carrier(yes) { return self.talk.tell(CARRIER, [yes]) }
+
+    # --- from the driver ---
+
+    proc heard(f, channel, strength) {
+        # As with a cable that is faster than the computer.
+        if self.talk.size > UNREAD {
+            self.lost += 1
+            return self.lost == 1 ? self.on.note("more comes in than it can read, so some of it is lost") : none
+        }
+        return self.talk.say(HEARD, to_bytes([channel & 255, strength < -128 ? 0 : (strength > 127 ? 255 : strength + 128)]) + f)
+    }
+    proc skipped(sort, first) { return self.talk.tell(SKIPPED, [sort, first]) }
+    proc _done(number, there) { return self.talk.say(DONE, bytes.u32_le(number) + to_bytes([there == none ? 2 : (there ? 1 : 0)])) }
+
+    # --- from the station ---
+
+    # What has come out of the pipe.
+    proc take(b) {
+        alloc all := []
+        try { all := self.talk.take(b) } except e { return self.on.strange(_said(e)) }
+        for [kind, b] in all {
+            # The driver can fail in the middle of it.
+            if self.ended { return none }
+            alloc m := none
+            try { m := self._read(kind, b) } except e { return self.on.strange(f"{kind}: {_said(e)}") }
+            self._do(kind, m)
+        }
+        return none
+    }
+    # After that: how many frames it may send.
+    proc settle() {
+        alloc now := [self.taken, self.radio.full()]
+        if now[0] == self.said[0] and now[1] == self.said[1] { return none }
+        self.said := now
+        return self.talk.tell(ROOM, now)
+    }
+
+    # Whether it has the form that it should have, and only what belongs to it. Everything that
+    # goes on to the driver has been here.
+    proc _read(kind, b) {
+        if kind == SEND {
+            if length(b) < 5 + 24 or length(b) > 5 + LONGEST { raise("a frame of a wrong size") }
+            alloc f := b[5:]
+            if frames.header(f) == 0 { raise("no frame") }
+            alloc rate := b[4] == 255 ? none : _number(b[4], 0, length(frames.RATES) - 1)
+            if rate == none and self.fast == none { raise("a frame without a rate") }
+            return [bytes.read_u32_le(b, 0), rate, f]
+        }
+        if kind == ENOUGH { return none }
+        alloc m := _list(bytes_to_value(b), 8)
+        alloc some := self.radio.channels
+        if kind == TUNE { return [_number(m[0], 0, 0xFFFFFFFF), _one_of(m[1], some)] }
+        if kind == NETWORK {
+            alloc n := m[0]
+            if n == none { return [none] }
+            return [{
+                address: _bytes(n.address, 6, 6), channel: _one_of(n.channel, some), rates: _bytes(n.rates, 0, 255),
+                short: _yes(n.short), wmm: _yes(n.wmm), every: _number(n.every, 0, 0xFFFF),
+            }]
+        }
+        if kind == JOINED { return [_number(m[0], 0, 0x3FFF), self._read_fast(m[1])] }
+        if kind == CHANGED { return [self._read_fast(m[0])] }
+        if kind == HEAP { return [_number(m[0], 0, 0xFFFFFFFF), _number(m[1], 0, 15), _number(m[2], 0, 0xFFF), _number(m[3], 0, 64)] }
+        if kind == ASK { return [_number(m[0], 0, 0xFFFFFFFF), [_one_of(c, some) for c in _list(m[1], length(some))], [_bytes(n, 0, 32) for n in _list(m[2], 256)]] }
+        if kind == NETS {
+            alloc now := jobs.now()
+            return [_yes(m[0]), [_network(n, now) for n in _list(m[1], station.KEPT)]]
+        }
+        if kind == LOOKED { return [_number(m[0], 0, self.count)] }
+        if kind == ABOUT {
+            alloc n := [_number(n, 0, 1 << 60) for n in _list(m[5], 4)]
+            return [
+                _number(m[0], 0, self.number), _number(m[1], -200, 200), m[2] == none ? none : _yes(m[2]), _one_of(m[3], some),
+                _number(m[4], 0, 10000), {sent: n[0], got: n[1], twice: n[2], bad: n[3]},
+            ]
+        }
+        if kind == UP { return [_number(m[0], 0, self.number), m[1] == none ? none : _text(m[1], STORY)] }
+        if kind == DOWN { return [_number(m[0], 0, self.number), _text(m[1], 200), _text(m[2], 20), m[3] == none ? none : _text(m[3], STORY)] }
+        if kind == READY or kind == OVER { return [_text(m[0], 200)] }
+        raise("nobody knows what that is")
+    }
+    proc _read_fast(f) {
+        if f == none { return none }
+        if self.radio.able == none { raise("802.11n with a radio that has none") }
+        return {
+            rates: _number(f.rates, 1, 255), side: _number(f.side, -1, 1), short: _number(f.short, 0, 3), heap: _number(f.heap, 0, 3),
+            gap: _number(f.gap, 0, 7), guard: _number(f.guard, 0, 3),
+        }
+    }
+
+    proc _do(kind, m) {
+        alloc r := self.radio
+        if kind == SEND {
+            alloc number := m[0]
+            self.taken += 1
+            # It knows when the radio is full, and stops then.
+            self.extra := r.full() ? self.extra + 1 : 0
+            if self.extra > 8 * AHEAD { return self.on.strange("it does not stop when the radio is full") }
+            return r.send(m[2], m[1], number == 0 ? none : proc(there) { return self._done(number, there) })
+        }
+        if kind == NETS {
+            if m[0] { self.nets := {} }
+            for n in m[1] { self.nets[bytes.to_hex(n.address)] := n }
+            return length(dict_keys(self.nets)) > station.KEPT ? self.on.strange("it knows more networks than it can") : none
+        }
+        if kind == ABOUT {
+            if m[0] != self.number or self.net == none { return none }
+            self.net.strength := m[1]
+            self.net.hidden := m[2]
+            self.net.channel := m[3]
+            self.pace := m[4]
+            self.stats := m[5]
+            return none
+        }
+        if kind == TUNE {
+            self.channel := m[1]
+            return r.tune(m[1], proc() { return self._done(m[0], none) })
+        }
+        if kind == NETWORK {
+            self.fast := none
+            return r.network(m[0])
+        }
+        if kind == JOINED {
+            self.fast := m[1]
+            return r.joined(m[0], m[1])
+        }
+        if kind == CHANGED { return r.changed(m[0]) }
+        if kind == HEAP { return r.heap(m[1], m[2], m[3], proc(does) { return self._done(m[0], does) }) }
+        if kind == ASK { return r.look(m[1], m[2], proc() { return self._done(m[0], none) }) }
+        if kind == ENOUGH { return r.enough() }
+        if kind == LOOKED {
+            alloc then := dict.get(self.looks, f"{m[0]}", none)
+            if then == none { return none }
+            dict_delete(self.looks, f"{m[0]}")
+            return then()
+        }
+        if kind == UP {
+            if m[0] != self.number { return none }
+            self.state := "up"
+            self.story := m[1]
+            return self.on.up()
+        }
+        if kind == DOWN {
+            if m[0] != self.number { return none }
+            self._out()
+            self.story := m[3]
+            return self.on.down(m[1], m[2])
+        }
+        if kind == READY { return m[0] == "" ? none : self.on.note(f"the part that speaks with networks keeps some rights: {m[0]}") }
+        return self.on.strange(m[0])
+    }
+}
+
+# --- the form of things ---
+
+proc _number(v, least, most) {
+    if type_of(v) != type_of(0) or v < least or v > most { raise("a number that cannot be") }
+    return v
+}
+proc _yes(v) {
+    if type_of(v) != type_of(true) { raise("neither yes nor no") }
+    return v
+}
+proc _list(v, most) {
+    if type_of(v) != type_of([]) or length(v) > most { raise("no list, or a long one") }
+    return v
+}
+proc _one_of(v, all) {
+    if type_of(v) != type_of(0) or not (v in all) { raise("a channel that the radio does not have") }
+    return v
+}
+proc _bytes(v, least, most) {
+    _list(v, most)
+    if length(v) < least { raise("too few bytes") }
+    return to_bytes(v)
+}
+# For the log and for people: a line, without anything that a terminal would act on.
+proc _text(v, most) {
+    if type_of(v) != type_of("") or length(v) > most { raise("no text, or a long one") }
+    for c in string_bytes(v) { if c < 32 or c == 127 { raise("a text with something else in it") } }
+    return v
+}
+proc _network(v, now) {
+    alloc n := _list(v, 8)
+    return {
+        address: _bytes(n[0], 6, 6), name: _bytes(n[1], 0, 32), strength: _number(n[2], -200, 200), channel: _number(n[3], 0, 255),
+        hidden: n[4] == none ? none : _yes(n[4]), kind: _text(n[5], 20), fault: _text(n[6], 200), at: now - _number(n[7], 0, 1 << 40),
+    }
+}
+
+# --- without rights -------------------------------------------------------------------------
+
+# `card` has ethernet(frame), for a frame that is for the computer, and carrier(yes).
+class Worker {
+    proc init(card) {
+        self.card := card
+        self.talk := Talk()
+        self.station := none
+        self.on := none
+        self.thens := {}                # what is to be done when the radio has done something
+        self.count := 0
+        self.sent := 0
+        self.room := [0, false]
+        self.number := 0                # which network the service wants to be in
+        self.told := 0                  # when we have last said how it is
+        # What the station wants to know of a radio. How fast it is the service knows better.
+        self.address := none
+        self.channels := []
+        self.looks := false
+        self.able := none
+        self.pace := 0
+        self.hears_at := 0
+    }
+
+    # --- from the service ---
+
+    proc take(b) {
+        for [kind, b] in self.talk.take(b) { self._do(kind, b) }
+        return none
+    }
+    proc _do(kind, b) {
+        alloc s := self.station
+        if kind == HEARD { return s.heard(b[2:], b[0], b[1] - 128) }
+        if kind == DONE {
+            alloc key := f"{bytes.read_u32_le(b, 0)}"
+            alloc then := self.thens[key]
+            dict_delete(self.thens, key)
+            return then(b[4] == 2 ? none : b[4] == 1)
+        }
+        if kind == LEAVE { return s.leave() }
+        alloc m := bytes_to_value(b)
+        if kind == ROOM {
+            self.room := m
+            return none
+        }
+        if kind == BEGIN {
+            self.address := m[0]
+            self.channels := m[1]
+            self.looks := m[2]
+            self.able := m[3]
+            self.station := station.Station(self, self)
+            return none
+        }
+        if kind == SKIPPED { return s.skipped(m[0], m[1]) }
+        if kind == CARRIER { return self.card.carrier(m[0]) }
+        if kind == LOOK {
+            return s.look(m[1], proc() {
+                self._nets(true)
+                return self.talk.tell(LOOKED, [m[0]])
+            })
+        }
+        if kind == JOIN {
+            self.number := m[0]
+            alloc key := bytes.to_hex(m[1])
+            # Nobody has heard of it for so long that we have forgotten it.
+            if not has_key(s.nets, key) { return self.down("the access point does not answer", "away") }
+            return s.join(s.nets[key], m[2])
+        }
+        raise(f"the service says something that is not known: {kind}")
+    }
+
+    # How it is, when there is something new.
+    proc settle() {
+        if self.station == none or jobs.now() - self.told < NEWS { return none }
+        self._nets(false)
+        return self._about()
+    }
+    # Those that we have heard since the last time, or all.
+    proc _nets(all) {
+        alloc [now, nets, out] := [jobs.now(), self.station.nets, []]
+        for k in dict_keys(nets) {
+            alloc n := nets[k]
+            if all or n.at >= self.told { append(out, [n.address, n.name, n.strength, n.channel, n.hidden, n.kind, n.fault, now - n.at]) }
+        }
+        self.told := now
+        return all or length(out) > 0 ? self.talk.tell(NETS, [all, out]) : none
+    }
+    proc _about() {
+        alloc [s, n] := [self.station, self.station.net]
+        if n == none or s.state != "up" { return none }
+        return self.talk.tell(ABOUT, [self.number, n.strength, n.hidden, n.channel, s.speeds()[0], [s.stats.sent, s.stats.got, s.stats.twice, s.stats.bad]])
+    }
+
+    # --- from the station, which is told of a network card here ---
+
+    proc ethernet(e) { return self.card.ethernet(e) }
+    proc up() {
+        self._nets(false)
+        self._about()
+        return self.talk.tell(UP, [self.number, self._told()])
+    }
+    proc down(why, how) {
+        self._nets(false)
+        return self.talk.tell(DOWN, [self.number, why, how, self._told()])
+    }
+    proc _told() {
+        alloc s := self.station.told()
+        return s == none ? none : s[:STORY]
+    }
+
+    # --- and of a radio ---
+
+    proc full() { return self.room[1] or self.sent - self.room[0] >= AHEAD }
+    proc _then(then) {
+        if then == none { return 0 }
+        self.count := self.count % 0x7FFFFFFF + 1
+        self.thens[f"{self.count}"] := then
+        return self.count
+    }
+    proc tune(channel, then) { return self.talk.tell(TUNE, [self._then(proc(_) { return then() }), channel]) }
+    proc network(n) { return self.talk.tell(NETWORK, [n == none ? none : {address: n.address, channel: n.channel, rates: n.rates, short: n.short, wmm: n.wmm, every: n.every}]) }
+    proc joined(id, fast) { return self.talk.tell(JOINED, [id, fast]) }
+    proc changed(fast) { return self.talk.tell(CHANGED, [fast]) }
+    proc send(f, rate, then) {
+        # An access point can want a longer one, when it gives us much to say after it.
+        if length(f) > LONGEST { return then == none ? none : then(false) }
+        self.sent += 1
+        return self.talk.say(SEND, bytes.u32_le(self._then(then)) + to_bytes([rate == none ? 255 : rate]) + f)
+    }
+    proc heap(sort, first, size, then) { return self.talk.tell(HEAP, [self._then(then), sort, first, size]) }
+    proc look(channels, names, then) { return self.talk.tell(ASK, [self._then(proc(_) { return then() }), channels, names]) }
+    proc enough() { return self.talk.say(ENOUGH, to_bytes([])) }
+}
+
+# The program itself: its input and output are the pipes to the service, 3 is what comes from the
+# network card and 4 what goes there, as in raw/tap.omg.
+proc work() {
+    alloc [from, to] := [file_open("/dev/fd/0", "rb"), file_open("/dev/fd/1", "ab")]
+    alloc [card_from, card_to] := [file_open("/dev/fd/3", "rb"), file_open("/dev/fd/4", "ab")]
+    alloc trouble := ""
+    try { process_confine() } except e { trouble := _said(e) }
+    alloc card := {out: []}
+    alloc w := Worker({
+        ethernet: proc(e) {
+            append(card.out, bytes.u16_le(length(e)))
+            return append(card.out, e)
+        },
+        carrier: proc(yes) { return append(card.out, to_bytes([0, 0, yes ? 1 : 0])) },
+    })
+    w.talk.tell(READY, [trouble])
+    alloc part := to_bytes([])
+    # Whoever does not listen any more wants us to end.
+    alloc write := proc(h, b) {
+        alloc at := 0
+        try { loop at < length(b) { at += tcp_write(h, b, at) } } except e { exit(0) }
+        return none
+    }
+    loop true {
+        alloc s := w.station
+        alloc reads := [from]
+        # Frames wait in the computer as long as they cannot go out.
+        if s != none and not w.full() and not s.is_away() { append(reads, card_from) }
+        alloc ready := tcp_poll(reads, [], s == none ? -1 : s.wait())[0]
+        if from in ready {
+            alloc b := tcp_read(from, PIECE)
+            if length(b) == 0 { exit(0) }
+            w.take(b)
+        }
+        if w.station != none { w.station.tick() }
+        if card_from in ready {
+            alloc b := tcp_read(card_from, 16384)
+            if length(b) == 0 {
+                w.talk.tell(OVER, ["its network card is gone"])
+                write(to, w.talk.all())
+                exit(0)
+            }
+            if length(part) > 0 { b := part + b }
+            alloc at := 0
+            loop at + 2 <= length(b) {
+                alloc n := bytes.read_u16_le(b, at)
+                if at + 2 + n > length(b) { break }
+                s.send(b[at + 2:at + 2 + n])
+                at += 2 + n
+            }
+            part := b[at:]
+        }
+        w.settle()
+        if length(card.out) > 0 {
+            write(card_to, bytes.concat(card.out))
+            card.out := []
+        }
+        if w.talk.size > 0 { write(to, w.talk.all()) }
+    }
+}
+
+# --- both together --------------------------------------------------------------------------
+
+# Whom it runs as, for `user` in Apart. That is none on Linux, for the same user as this program:
+# there only the owner of a pipe can open it once more, as work() does.
+proc nobody() {
+    alloc system := "/proc/sys/kernel/ostype"
+    if not file_exists(system) { return none }
+    alloc h := file_open(system, "r")
+    alloc name := file_read(h)
+    file_close(h)
+    if str_find(name, "OMG") < 0 { return none }
+    for p in users.PEOPLE { if p[0] == USER { return {uid: p[1], gid: p[2], groups: []} } }
+    raise("there is no user " + USER)
+}
+
+# The two programs, that which is the network card and that with the station. `use` has
+#
+#     tap         how the first one is called, with everything
+#     station     how the second one is called: a program that calls work()
+#     user        whom that runs as, or none
+#
+# `on` is that of Front, and has lost(why): one of them has ended. It raises when they do not
+# start.
+class Apart {
+    proc init(radio, use, on) {
+        self.on := on
+        self.over := false
+        self.worker := none
+        self.tap := process_start(use.tap, {stdin: "pipe", stdout: "pipe"})
+        try {
+            # It says one byte when the card is there.
+            if length(tcp_read(self.tap.stdout, 1)) == 0 { raise("there is no network card for it") }
+            alloc how := {stdin: "pipe", stdout: "pipe", stderr: "pipe", dir: "/", fds: {"3": self.tap.stdout, "4": self.tap.stdin}}
+            if use.user != none { how.user := use.user }
+            self.worker := process_start(use.station, how)
+        } finally {
+            # When the one with the station ends, or never began, the card goes away.
+            tcp_close(self.tap.stdin)
+            tcp_close(self.tap.stdout)
+            if self.worker == none { _end(self.tap) }
+        }
+        tcp_nonblocking(self.worker.stdin, true)
+        tcp_nonblocking(self.worker.stderr, true)
+        self.front := Front(radio, on)
+    }
+    proc wants() {
+        if self.over { return [[], []] }
+        self.front.settle()
+        try { self.front.talk.pour(self.worker.stdin) } except e { }        # that it has ended we read
+        return [[self.worker.stdout], self.front.talk.size > 0 ? [self.worker.stdin] : []]
+    }
+    proc turn(r) {
+        if self.over or not (self.worker.stdout in r) { return none }
+        alloc b := tcp_read(self.worker.stdout, PIECE)
+        if length(b) > 0 { return self.front.take(b) }
+        self._last_words()
+        return self.on.lost("the part that speaks with networks has ended")
+    }
+    # Where the mistake was, if it was one: that belongs into the log. It cannot write there itself,
+    # or it could also take away what is in it.
+    proc _last_words() {
+        alloc b := tcp_read(self.worker.stderr, 4096)
+        if type_of(b) != type_of([]) { return none }
+        for line in str.split(bytes_to_string(to_bytes([c < 32 and c != 10 or c > 126 ? 63 : c for c in b])), "\n") { if line != "" { self.on.note(line) } }
+        return none
+    }
+    proc close() {
+        if self.over { return none }
+        self.over := true
+        tcp_close(self.worker.stdin)
+        tcp_close(self.worker.stdout)
+        tcp_close(self.worker.stderr)
+        self.front.ended := true
+        _end(self.worker)
+        return _end(self.tap)
+    }
+}
+proc _end(p) {
+    if process_wait(p.process, PARTING) != none { return none }
+    process_stop(p.process, true)
+    process_wait(p.process, -1)
+    return none
+}
+
+# What went wrong, without the kind of error in front.
+proc _said(e) {
+    alloc at := str_find(e, ": ")
+    return at < 0 ? e : e[at + 2:]
+}
