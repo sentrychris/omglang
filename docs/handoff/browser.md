@@ -44,7 +44,8 @@ What is missing, in this order:
   while four workers never end: `workers.script`.
 - 400 MB each way, 100,000 small messages, 300 workers of which each waits for its turn, 100 at once (3.5 s here on a busy machine, about 1 s in Chromium). After 3,000 workers
   that were ended, or forgotten, page and browser had the memory that they had after 500. The limits of memory were tried with smaller figures only.
-- openstreetmap.org shows its map, which it did not do without workers. The tutorial of svelte.dev starts its two workers, one of which loads its compiler; the other one wants WebAssembly, and there it ends.
+- openstreetmap.org shows its map, which it did not do without workers. The tutorial of svelte.dev starts its worker,
+  which loads the compiler of Svelte and then wants WebAssembly. There it ends.
 - What a script waits for in a worker must be in `dom.wait_ms()`: a worker that is idle by that, and that nobody holds, is ended (`all_said()`). Who lets
   requests run while the script goes on has to think of it, as for `rest()`.
 - Without a window the browser asks all pages and workers whether they rest, in rounds with a number (`hear_of_some()` in `browser.omg`). An answer from an older round
