@@ -206,6 +206,7 @@ alloc Thing := __layout({
     unsaved: 8,
     file: 8, opens: 8,
     names: 8,                               # of a directory: how many are in it
+    read: 8,                                # when it was used last, or 0: that may be lost
     marks: 8                                # one number for all its attributes
 })
 
@@ -292,6 +293,7 @@ proc thing_new(kind) {
             t.opens := 0
             t.names := 0
             t.marks := 0
+            t.read := 0
             __memset(mark(i, 0), 0, MARKS * __sizeof(Mark))
             t.mode := 0x1A4
             if kind == ENT_DIR { t.mode := 0x1ED }
@@ -1235,7 +1237,9 @@ proc change_time() {
         return 0
     }
     alloc when := time_pack(rnd(1 << 32), rnd(1_000_000_000))
-    alloc r := fs_set_times(node, TIME_SAME, when)
+    alloc read := rnd(2) == 0 ? TIME_SAME : (rnd(3) == 0 ? TIME_NOW : time_pack(rnd(1 << 32), rnd(1_000_000_000)))
+    alloc before := Ent(fs_node_ent(node)).atime
+    alloc r := fs_set_times(node, read, when)
     # That syncs the file.
     if disk_dead != 0 { state_next() }
     if t.opens != 0 and r != 0 - ENOSPC and r != 0 - ENOMEM { after_sync(i, 0) }
@@ -1245,6 +1249,8 @@ proc change_time() {
     if expect(r, 0) == 0 { return state_next() }
     if disk_dead == 0 and disk_refused == 0 {
         if fs_mtime(node) != when { wrong("the time of a file", c) }
+        t.read := Ent(fs_node_ent(node)).atime
+        if t.read != (read == TIME_SAME ? before : (read == TIME_NOW ? Ent(fs_node_ent(node)).ctime : read)) { wrong("when a file was used, as somebody said", c) }
     }
     return state_next()
 }
@@ -1321,6 +1327,62 @@ proc change_attr() {
     t.marks += hash - now.hash
     now.hash := hash
     return state_next()
+}
+
+# What reading does to the time of the last use. The disk gets to know it later.
+proc change_use() {
+    doing := "use something"
+    alloc c := call_some()
+    if c < 0 { return 0 }
+    path_of(c, path1)
+    alloc node := fs_find_as(FS_ROOT, path1, 0)
+    if node < 0 {
+        expect(node, 0)
+        return 0
+    }
+    alloc e := Ent(fs_node_ent(node))
+    alloc before := e.atime
+    alloc how := rnd(8) == 0 ? 1 << rnd(3) : 0
+    __poke64(fs_vol + V_TIMES, how)
+    fs_used(node)
+    __poke64(fs_vol + V_TIMES, 0)
+    e := Ent(fs_node_ent(node))
+    # By its own reckoning.
+    alloc old := time_seconds(before) * 1_000_000_000 + time_nanos(before)
+    alloc written := time_seconds(e.mtime) * 1_000_000_000 + time_nanos(e.mtime)
+    alloc changed := time_seconds(e.ctime) * 1_000_000_000 + time_nanos(e.ctime)
+    alloc want := old <= written or old <= changed or now * 1_000_000_000 - old >= 86400 * 1_000_000_000 or how == TIMES_ALWAYS
+    if how == TIMES_NEVER or (how == TIMES_NO_DIRS and e.kind == ENT_DIR) or __peek64(fs_vol + V_READONLY) != 0 or __peek64(fs_vol + V_DEAD) != 0 { want := 0 }
+    if want != 0 and time_seconds(e.atime) != now { wrong("something was used, and that is not seen", c) }
+    if want == 0 and e.atime != before { wrong("something is used, and that counts too often", c) }
+    alloc t := Thing(thing(Called(call(c)).thing))
+    if e.used != 0 { t.read := e.atime }
+    if rnd(6) == 0 {
+        doing := "write down what was used"
+        times_write(fs_vol)
+        if __peek64(fs_vol + V_USED) != 0 or __peek64(fs_vol + V_USED_N) != 0 { wrong("times of use are left over", __peek64(fs_vol + V_USED_N)) }
+        state_next()
+    }
+    return check_used()
+}
+
+# The list of new times has all of them, once.
+proc check_used() {
+    alloc n := 0
+    alloc e := Ent(__peek64(fs_vol + V_USED))
+    loop e != 0 and n < 10000 {
+        if e.used == 0 or ent_known(fs_vol, e.idx) != e { wrong("a time of use of something else", e.idx) }
+        n += 1
+        e := Ent(e.next_used)
+    }
+    e := Ent(__peek64(fs_vol + V_NEWEST))
+    alloc known := 0
+    loop e != 0 {
+        known += e.used != 0
+        e := e.older
+    }
+    if n != __peek64(fs_vol + V_USED_N) or n != known { wrong("how many times of use there are", n) }
+    return 0
 }
 
 proc change_read() {
@@ -1531,10 +1593,11 @@ proc change() {
     elif k < 67 { change_link() }
     elif k < 71 { change_name() }
     elif k < 78 { change_delete() }
-    elif k < 83 { change_rename() }
-    elif k < 85 { change_mode() }
-    elif k < 87 { change_time() }
-    elif k < 93 { change_attr() }
+    elif k < 82 { change_rename() }
+    elif k < 84 { change_mode() }
+    elif k < 86 { change_time() }
+    elif k < 91 { change_attr() }
+    elif k < 93 { change_use() }
     elif k < 94 { change_read() }
     elif k < 95 { change_settle() }
     elif k < 99 { change_daemon() }
@@ -1563,6 +1626,8 @@ proc compare_all() {
                 if fs_links(node) != t.links { wrong("how many names something has", i) }
                 if fs_mode(node) != t.mode { wrong("the permissions of something", i) }
                 if real_marks(node) != t.marks { wrong("the attributes of something", i) }
+                # A link is used by whoever comes along it.
+                if t.kind != ENT_LINK and Ent(fs_node_ent(node)).used != 0 and Ent(fs_node_ent(node)).atime != t.read { wrong("when something was used", i) }
                 if t.kind == ENT_DIR {
                     alloc l := List(fs_list(node))
                     if l == 0 {
@@ -2710,6 +2775,8 @@ proc look_around(dir, depth) {
         begin("the path of something")
         done(fs_path_of(node, path1, 4096))
         done(fs_entry_size(node))
+        begin("use something")
+        done(fs_used(node))
         begin("read attributes")
         alloc all := done(attr_ask(node, ATTR_LIST, attr_names, ATTR_LIST_MOST, 0))
         k := 0
@@ -2785,6 +2852,7 @@ proc touch_something() {
         begin("what the kernel does by itself")
         pit_ticks += 200
         done(fs_settle_old(fs_vol))
+        done(times_write(fs_vol))
         done(fs_reap(fs_vol))
     }
     begin("tidy")
@@ -3493,6 +3561,88 @@ proc attr_named(k, len) {
 
 proc attr_size(file, k) { return __umod(mix(file, k), ATTR_MOST + 1) }
 
+# Many files that are used, and nothing else: the disk gets to know it when enough of them
+# are waiting, and at the end. Not when it is full.
+proc special_times() {
+    doing := "times of use"
+    disk_of(3000, 0)
+    alloc files := 3 * TIMES_MOST + 7
+    alloc i := 0
+    loop i < files {
+        if i % 64 == 0 { sure(fs_mkdir(FS_ROOT, numbered("/dir", i // 64)) == 0, "a directory cannot be made", i) }
+        sure(fs_write(FS_ROOT, in_dirs(i), buf, 10) == 0, "a file cannot be written", i)
+        i += 1
+    }
+    again()
+    alloc before := disk_calls
+    alloc serial := Tree(__peek64(fs_vol + V_TREE)).serial
+    i := 0
+    loop i < files {
+        fs_used(fs_find_as(FS_ROOT, in_dirs(i), 0))
+        check_used()
+        sure(__peek64(fs_vol + V_USED_N) == i % TIMES_MOST + 1, "how many are waiting", i)
+        tidy()
+        i += 1
+    }
+    sure(Tree(__peek64(fs_vol + V_TREE)).serial == serial, "reading makes the disk write", 0)
+    sure(__peek64(fs_vol + V_PENDING) != 0, "what is waiting does not get there", 0)
+    alloc first := Ent(fs_node_ent(fs_find_as(FS_ROOT, in_dirs(0), 0))).atime
+    sure(fs_settle_whole(fs_vol) == 0, "it cannot be written", 0)
+    sure(__peek64(fs_vol + V_USED_N) == 0, "something is left over", __peek64(fs_vol + V_USED_N))
+    again()
+    alloc last := 0
+    i := 0
+    loop i < files {
+        alloc e := Ent(fs_node_ent(fs_find_as(FS_ROOT, in_dirs(i), 0)))
+        sure(i == 0 ? e.atime == first : time_seconds(e.atime) > last, "when a file was used, after a restart", i)
+        sure(time_seconds(e.atime) > time_seconds(e.ctime), "that is after it was made", i)
+        last := time_seconds(e.atime)
+        i += 1
+    }
+    # Some that go meanwhile, and others whose directory does.
+    i := 0
+    loop i < 100 {
+        alloc node := fs_find_as(FS_ROOT, in_dirs(i), 0)
+        alloc e := Ent(fs_node_ent(node))
+        e.atime := 0
+        fs_used(node)
+        if i % 3 == 0 { sure(fs_delete(FS_ROOT, path1) == 0, "it cannot be deleted", i) }
+        check_used()
+        i += 1
+    }
+    # On a full disk they stay in memory, and nothing is wrong.
+    alloc r := 0
+    loop r == 0 {
+        r := fs_write(FS_ROOT, numbered("/more", i), buf, 3000)
+        i += 1
+    }
+    fs_used(fs_find_as(FS_ROOT, in_dirs(1), 0))
+    times_write(fs_vol)
+    sure(__peek64(fs_vol + V_USED_N) == 0, "something waits for ever", 0)
+    sure(__peek64(fs_vol + V_READONLY) == 0, "the disk is not written any more", 0)
+    # And none when nobody can write.
+    fs_settle(fs_vol)
+    vol_wait(fs_vol)
+    __poke64(fs_vol + V_READONLY, RO_ASKED)
+    alloc node := fs_find_as(FS_ROOT, in_dirs(2), 0)
+    alloc e := Ent(fs_node_ent(node))
+    e.atime := 0
+    fs_used(node)
+    sure(e.atime == 0, "a time that the disk cannot have", 0)
+    __poke64(fs_vol + V_READONLY, 0)
+    check_counts()
+    return detach()
+}
+
+# The path of the i-th file, 64 in each directory.
+proc in_dirs(i) {
+    numbered("/dir", i // 64)
+    cstr_cat_omg(path1, "/file", 300)
+    cstr_append_char(path1, 48 + i % 64 // 10, 300)
+    cstr_append_char(path1, 48 + i % 64 % 10, 300)
+    return path1
+}
+
 proc attrs_limits() {
     doing := "attributes at their limits"
     disk_of(3000, 0)
@@ -3687,6 +3837,7 @@ proc special(name) {
     if all or cstr_eq_omg(name, "reap-repeated") { special_reap(0, 1) }
     if all or cstr_eq_omg(name, "names") { special_names() }
     if all or cstr_eq_omg(name, "attrs") { special_attrs() }
+    if all or cstr_eq_omg(name, "times") { special_times() }
     if all or cstr_eq_omg(name, "versions") { special_versions() }
     if all or cstr_eq_omg(name, "large") { special_large() }
     return put("the special cases are done\n")

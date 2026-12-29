@@ -221,6 +221,9 @@ one more byte, the number of the part.
 
 Seconds since 1970 in the lower 34 bits, and nanoseconds above.
 
+When a file was used can be older on the disk than what programs saw last: we write that
+only together with something else, and when the volume is unmounted.
+
 ## Removing a File
 
 When its last name goes, a file gets an item of kind 7. If a program still has it open, the
