@@ -14,6 +14,7 @@ problems second.
 | The same program another way | `omg foo.omg` against `omg --build foo.omg`, `--target c`, `--emit-js` |
 | C source      | `omg --emit-c foo.omg foo.c`                         |
 | JS source     | `omg --emit-js foo.omg foo.js`                       |
+| Line by line | `omg-debug foo.omg` (Linux and OMG OS)              |
 | Native binary | `omg --build --debug`, then gdb or perf; strace      |
 | Where the time goes | `omg --profile foo.omg`                        |
 
@@ -83,6 +84,40 @@ column 18, counted in characters) and often a hint. Errors further down
 are shown as well, so that one run is enough to mend several. When a `}`
 is missing, look at the second marker: it points at the `{` that was
 left open, judging by how the lines are indented.
+
+### Going through a program line by line
+
+`omg-debug` runs a program and stops where you say
+([tools/debugger](../tools/debugger/README.md)). It is there on OMG OS; on Linux on x86-64
+build it once:
+
+```sh
+omg --build tools/debugger/debug.omg omg-debug
+omg --build --raw tools/debugger/raw/trace.omg omg-trace     # has to lie beside it, or in PATH
+```
+
+```
+$ omg-debug shop.omg
+<top-level>, shop.omg:15
+=>    15  alloc b := Basket()
+(omg-debug) break total
+1: shop.omg:9
+(omg-debug) go
+Breakpoint 1: total, shop.omg:10
+=>    10      alloc sum := 0
+(omg-debug) basket.items
+[{name: "tea", price: 3}]
+(omg-debug) next 2
+=>    12      return sum
+(omg-debug) sum
+3
+```
+
+`next`, `step`, `out` and `go` go on, `vars` and `where` show the variables and the
+calls, and an expression by itself shows its value. When nothing catches an error, it stops
+where that happens, with all variables still there. `help` lists the rest, and so does its
+[help page](../tools/help/pages/en/commands/omg-debug.md). Editors use the same through
+`omg-debug --dap`.
 
 ### Disassembling bytecode
 

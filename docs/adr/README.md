@@ -69,12 +69,13 @@ replaced it.
 | [60](0060-pages-of-documents.md) | Pages of PDF documents: written anew when they change, never when somebody has signed; the time comes from a service that the user names | accepted; built |
 | [61](0061-passwords-that-programs-keep.md) | Passwords that programs keep: in an encrypted file that opens with the login | accepted; built |
 | [62](0062-mails-are-read-from-the-disk.md) | Mails are read from the disk, and one process for each account talks to the server | accepted; built, tried with made-up servers, Dovecot and Postfix only |
+| [63](0063-scripts-reach-into-frames.md) | Scripts that reach into a frame of their own site ask its process, and take turns | accepted; built |
+| [65](0065-a-debugger-of-our-own.md) | A debugger of our own: machine code, built so that every variable can be seen, held by a small program | accepted; built, Linux on x86-64 |
 | [67](0067-signed-and-encrypted-mails.md) | Signed and encrypted mails: the first key from an address counts, and one process has the secrets | accepted; built, compared with GnuPG and openssl only |
+| [68](0068-bluetooth-in-two-programs.md) | Bluetooth is two programs, and the one that listens to strangers does not keep a key | accepted; built, tried with imitated adapters and Bumble only |
 | [69](0069-the-high-tones-of-he-aac-are-left-out-of-builds.md) | The high tones of HE-AAC are in the repository and in no build by default | accepted by the coordinator, the owner has not decided; built |
 | [71](0071-copies-on-windows.md) | Copies of a program on Windows: started anew, with the memory of the first | accepted; built, tested in Wine |
 | [72](0072-several-programs-in-one-file.md) | Several programs in one file, which looks at its name | accepted; built, tested |
-| [68](0068-bluetooth-in-two-programs.md) | Bluetooth is two programs, and the one that listens to strangers does not keep a key | accepted; built, tried with imitated adapters and Bumble only |
-| [63](0063-scripts-reach-into-frames.md) | Scripts that reach into a frame of their own site ask its process, and take turns | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.
