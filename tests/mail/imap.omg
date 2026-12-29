@@ -1,0 +1,171 @@
+;;;omg
+
+# tests/mail/imap.omg PORT SECURE USER PASSWORD-FILE [log]: walks through all that
+# tools/mail/lib/imap.omg can do, at a server on this computer that has nothing in it which
+# anybody needs. Prints what is not as it should be, and then "N right, M wrong".
+
+import "std/json" as json
+import "std/str" as str
+import "../../tools/mail/lib/imap.omg" as imap
+import "../../tools/mail/lib/line.omg" as line
+import "../../tools/mail/lib/message.omg" as message
+import "../../tools/mail/lib/write.omg" as write
+
+alloc st := {right: 0, wrong: 0}
+proc same(what, want, got) {
+    if want == got {
+        st.right += 1
+        return true
+    }
+    st.wrong += 1
+    emit f"wrong: {what}\n  wanted {json.stringify(want)}\n  got    {json.stringify(got)}"
+    return false
+}
+proc yes(what, is_so) { return same(what, true, is_so) }
+
+# what is raised, or ""
+proc fault(work) {
+    try { work() } except e { return e }
+    return ""
+}
+
+alloc at := {host: "localhost", port: int(args[1]), secure: args[2]}
+alloc password := str.trim(read_file(args[4]))
+alloc options := {connect: 5000, wait: 10000}
+if length(args) > 5 { options.log := proc(t) { emit t } }
+
+if at.secure != "plain" {
+    alloc no := fault(proc() { imap.Imap(at, options) })
+    yes(f"a certificate that nobody signed is refused: {no}", str.starts_with(no, "MailCertificate: "))
+    # its sum, as somebody would read it on a card
+    alloc p := json.parse(read_file(args[4] + ".sum"))
+    line.trust(at.host, at.port, p)
+}
+
+alloc i := imap.Imap(at, options)
+yes("encrypted", i.l.is_secure() == (at.secure != "plain"))
+alloc e := fault(proc() { i.login(args[3], "wrong") })
+yes(f"a wrong password is told: {e}", str.starts_with(e, "MailLogin: "))
+i.login(args[3], password)
+
+# folders
+alloc f := i.folders()
+alloc uses := {}
+for x in f { if x.use != "" { uses[x.use] := x.name } }
+yes(f"the folders are known: {json.stringify(uses)}", has_key(uses, "inbox") and has_key(uses, "sent") and has_key(uses, "trash") and has_key(uses, "drafts") and has_key(uses, "junk"))
+alloc odd := "Test & Grüße 日本 😀 \"x\""
+alloc wire := imap.to_wire(odd)
+same("the name of a folder there and back", odd, imap.from_wire(wire))
+if str.contains(json.stringify([x.path for x in f]), "Test &") { i.remove(wire) }
+i.create(wire)
+yes("a folder is made", odd in [x.name for x in i.folders()])
+
+# mails
+proc mail(n) {
+    return write.mail({from: {name: "Ada", address: "ada@example.org"}, to: [{name: "Bob", address: "bob@example.org"}], subject: f"Grüße {n}", text: f"This is number {n}.\nPferd {n}\n",
+        moment: 1_790_000_000_000 + n * 60000, zone: "UTC", id: f"{n}@example.org"}, false)
+}
+alloc s := i.select(wire, false)
+same("it is empty", 0, s.count)
+yes("and can be changed", s.may_write)
+alloc uids := []
+for n in 1..6 {
+    alloc uid := i.put(wire, mail(n), n % 2 == 0 ? ["\\Seen"] : [])
+    append(uids, uid)
+}
+yes(f"each mail has a number: {json.stringify(uids)}", i.has("UIDPLUS") ? not (none in uids) : true)
+s := i.select(wire, false)
+same("five are there", 5, s.count)
+alloc all := i.fetch("1:*", imap.SHORT, none)
+same("all of them are told", 5, length(all))
+uids := [m.uid for m in all]
+alloc heads := [message.read(m.head) for m in all]
+same("their subjects", [f"Grüße {n}" for n in 1..6], [message.said(h, "Subject") for h in heads])
+same("their moments", [1_790_000_000_000 + n * 60000 for n in 1..6], [message.moment(h) for h in heads])
+same("who has been read", [false, true, false, true, false], ["\\Seen" in m.flags for m in all])
+same("how long they are", [length(mail(n)) for n in 1..6], [m.size for m in all])
+yes("when they came", all[0].came != none and all[0].came > 1_700_000_000_000)
+same("a whole one, byte for byte", bytes_to_string(mail(3))[200:], bytes_to_string(i.whole(uids[2]))[200:])
+same("one that is not there", none, i.whole(uids[4] + 1000))
+
+# marks
+i.mark([uids[0], uids[1]], ["\\Flagged"], true)
+i.mark([uids[1]], ["\\Seen"], false)
+alloc flags := i.flags("1:*", none)
+yes("a mark is set", "\\Flagged" in flags[f"{uids[0]}"] and "\\Flagged" in flags[f"{uids[1]}"] and not ("\\Flagged" in flags[f"{uids[2]}"]))
+yes("and one taken off", not ("\\Seen" in flags[f"{uids[1]}"]))
+if s.changed != none {
+    alloc now := i.select(wire, false).changed
+    yes("the number of changes grows", now > s.changed)
+    i.mark([uids[4]], ["\\Answered"], true)
+    same("only what changed since", [f"{uids[4]}"], dict_keys(i.flags("1:*", now)))
+}
+
+# searching
+same("searching for marks", [uids[0], uids[1]], i.search(["FLAGGED"]))
+same("for words", [uids[2]], i.search(["BODY ", imap.word("number 3")]))
+same("for other letters", 5, length(i.search(["SUBJECT ", imap.word("Grüße")])))
+same("for what is nowhere", [], i.search(["BODY ", imap.word("Schildkröte")]))
+
+# a second connection sees what happens
+alloc j := imap.Imap(at, options)
+j.login(args[3], password)
+j.select(wire, false)
+same("nothing happens for a moment", false, j.wait(300, none))
+i.put(wire, mail(6), [])
+yes("somebody else's mail is told", j.wait(5000, none))
+same("six now", 6, j.here.count)
+i.mark([uids[2]], ["\\Seen"], true)
+yes("and a mark that somebody else sets", j.wait(5000, none))
+j.close()
+
+# to other folders and away
+alloc there := i.move([uids[3], uids[4]], uses.trash)
+same("two are moved", 4, i.select(wire, false).count)
+if i.has("UIDPLUS") { same("their new numbers", 2, length(there)) }
+alloc st2 := i.status(uses.trash)
+yes(f"they are there: {json.stringify(st2)}", st2.count >= 2)
+i.drop([uids[0]])
+same("one is gone for good", 3, i.select(wire, false).count)
+# what other programs have marked is not removed with it
+if not i.has("UIDPLUS") {
+    i.mark([uids[1]], ["\\Deleted"], true)
+    i.drop([uids[2]])
+    same("both stay with their mark", [uids[1], uids[2]], i.search(["DELETED"]))
+    i.mark([uids[1], uids[2]], ["\\Deleted"], false)
+}
+# many at once
+for n in 10..40 { i.put(wire, mail(n), []) }
+i.select(wire, false)
+alloc many := i.search(["ALL"])
+same("all are found", 33, length(many))
+i.move(many, uses.trash)
+same("the folder is empty again", 0, i.select(wire, false).count)
+
+i.rename(wire, imap.to_wire("Anders"))
+yes("a folder gets another name", "Anders" in [x.name for x in i.folders()])
+i.select("INBOX", true)
+yes("a folder that is only looked at", not i.here.may_write)
+e := fault(proc() { i.select("Nowhere", false) })
+yes(f"a folder that is not there: {e}", str.starts_with(e, "MailRefused: "))
+i.remove(imap.to_wire("Anders"))
+yes("and is removed", not ("Anders" in [x.name for x in i.folders()]))
+
+# a large one
+alloc data := bytes_repeat(0, 3_000_000)
+for k in 0..3000 { data[k * 1000] := k & 255 }
+alloc big := write.mail({from: {name: "", address: "ada@example.org"}, subject: "Large", text: "x", files: [{name: "large.bin", kind: "", data: data}]}, false)
+alloc start := clock_ms()
+i.put(uses.drafts, big, ["\\Draft"])
+alloc sent := clock_ms() - start
+i.select(uses.drafts, false)
+alloc last := i.search(["ALL"])[-1]
+start := clock_ms()
+alloc back := i.whole(last)
+yes("a large mail comes back as it was", length(back) == length(big) and message.bytes(message.content(message.read(back)).files[0]) == data)
+if length(args) > 5 { emit f"4 MB there in {sent} ms and back in {clock_ms() - start} ms" }
+i.drop([last])
+i.close()
+
+emit f"{st.right} right, {st.wrong} wrong"
+exit(st.wrong == 0 ? 0 : 1)
