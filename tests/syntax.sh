@@ -143,6 +143,16 @@ bad_program "raise with two dots"        'raise("A..B", "x")\n'         "The kin
 bad_program "raise with a number for a part" 'raise("A.1", "x")\n'      "The kind of an error is a name such as 'ValueError'"
 bad_program "raise with an empty kind"   'raise("", "x")\n'             "The kind of an error is a name such as 'ValueError'"
 bad_program "lone finally"               'finally { emit 1 }\n'           "Unexpected token"
+# Methods for operators
+bad_program "a method for no operator"    'class C {\nproc __radd_(o) { return 1 }\nproc __foo__() { return 1 }\n}\n' "There is no operator for a method '__foo__' (such names are for operators) on line 4"
+bad_program "a misspelt operator"         'class C { proc __subb__(o) { return 1 } }\n' "There is no operator for a method '__subb__' (did you mean '__sub__'?) on line 2"
+bad_program "a constructor as in Python"  'class C { proc __init__(o) { self.o := o } }\n' "(the method that makes an object is called 'init')"
+bad_program "an ordering as in Python"    'class C { proc __lt__(o) { return true } }\n' "ask '__cmp__')"
+bad_program "an operator without its other side" 'class C { proc __add__() { return 1 } }\n' "'__add__' has to take one argument on line 2"
+bad_program "a sign with a parameter"     'class C { proc __neg__(o) { return 1 } }\n' "'__neg__' has to take no arguments on line 2"
+bad_program "a store with one parameter"  'class C { proc __setitem__(k) { return 1 } }\n' "'__setitem__' has to take two arguments on line 2"
+bad_program "a static operator"           'class C { static proc __add__(a, b) { return 1 } }\n' "'__add__' cannot be static on line 2"
+
 # defer
 bad_program "defer at the end of a block" 'proc f(x) { if x { defer emit 1 }\nemit 2 }\n' "Nothing follows this 'defer' in its block, so it would run at once on line 2"
 bad_program "defer at the end of a file"  'emit 1\ndefer emit 2\n\n# end\n'   "Nothing follows this 'defer' in its block, so it would run at once on line 3"
