@@ -381,6 +381,39 @@ emit account.cents                      # 500
 Such a field holds what it says for as long as the object is there. Each store is tested, in the methods and
 from outside, so `account.cents := "all of it"` is a TypeError that says `Account.cents must be Int, not String`.
 
+An interface says what something has to have, whatever it is. No class says that it fits one: it fits when the fields
+and methods are there.
+
+```omg
+interface Shape {
+    alloc name: String
+    proc area(): Float
+}
+class Square {
+    alloc name := "square"
+    alloc side := 2.0
+    proc area(): Float { return self.side * self.side }
+}
+proc describe(shape: Shape): String {
+    return f"a {shape.name} of {shape.area()}"
+}
+emit describe(Square())                 # a square of 4.0
+emit describe({name: "dot", area: proc() { return 0.0 }})       # a dot of 0.0
+```
+
+`is` asks whether a value fits a type. Any type that has a name can stand behind it:
+
+```omg
+type Id := Int | String
+interface Named { alloc name: String }
+proc show(x) {
+    if x is Named { return x.name }
+    if x is Id { return f"number {x}" }
+    return x is None ? "nothing" : "something else"
+}
+emit [show({name: "Ada"}), show(7), show(none), show([])]     # [Ada, number 7, nothing, something else]
+```
+
 Types are never needed, but what is written holds. This raises a
 TypeError that names the parameter, at the call and not three calls later:
 
@@ -397,7 +430,7 @@ items included. It also knows what operators and builtins take, so it
 finds `length(5)` in a program that has no types at all.
 
 Two decision records say why it is this way: [the first types](adr/0013-optional-types.md) and
-[types for whole programs](adr/0075-types-for-whole-programs.md), of which the first two steps are built.
+[types for whole programs](adr/0075-types-for-whole-programs.md), of which the first three steps are built.
 
 ## Classes & inheritance
 

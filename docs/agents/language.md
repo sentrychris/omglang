@@ -505,6 +505,7 @@ for key: String, value: Int in {a: 1} { emit key + value }
 | `proc(Int, String): Bool` | what can be called: a proc, a class, an object with `__call__`. What it takes and gives is for `--check`. Parameters may have names, `proc(line: Int)`; without `: Bool` nothing is said of the result |
 | `(proc(): Int)?` | brackets put a type together. `proc(): Int?` gives an `Int?`; `proc(): Int \| Bool` is a SyntaxError that asks for them |
 | `Json`, `m.Json` | what stands behind `type Json :=` here, or in the file that is imported as `m` |
+| `Shape`, `m.Shape` | what has all that the [interface](#interfaces) asks for |
 | `Any` | everything, the same as no type |
 
 - **What is written holds.** A value of another kind raises a TypeError
@@ -571,6 +572,50 @@ rex.owner := Person()
   the same fields write `{k: v for k, v in rex if k != "__class__"}`.
 - Fields that no class wrote down can be stored as ever, and `dict_delete(rex, "legs")` works.
 - A class with such types has `__types__` or `__static_types__`, which belong to the language: replacing them or taking them away is a TypeError.
+
+### Interfaces
+
+```omg
+interface Named { alloc name: String }
+interface Shape extends Named {
+    proc area(): Float
+    proc grow(by: Float)
+}
+
+class Square {
+    alloc name: String := "square"
+    alloc side := 2.0
+    proc area(): Float { return self.side * self.side }
+    proc grow(by: Float) { self.side *= by }
+}
+proc twice(s: Shape): Shape {
+    s.grow(2.0)
+    return s
+}
+emit twice(Square()).area()             # 16.0
+emit {name: "x"} is Named               # true
+emit {name: "x"} is Shape               # false
+```
+
+`twice({name: "dot"})` raises `TypeError: s of twice() must be Shape, not Dict, which has no 'area'`.
+
+- An interface says what an object has: `alloc NAME: TYPE` without a value and `proc NAME(...): TYPE`
+  without a body, nothing else. It `extends` any number of others.
+- **Nobody declares that they fit one.** What has all the names fits: an object, a dict, a class with
+  `static` members, an imported module. `class Square extends Shape` is a SyntaxError.
+- While the program runs only the names are looked for (`has_key` for a dict, methods and fields for an object), so a
+  field that has got no value yet is missing. What the fields hold and how the procs are called is for `omg --check`.
+- It is declared at the top level of a file, before or after it is used, and is a type like those of `type NAME :=`:
+  no value, one of the names that the file declares once, `m.Shape` in another file. `interface` is a word only in
+  front of a name; a variable may be called so.
+
+### Asking with `is`
+
+`x is TYPE` and `x is not TYPE` ask what a parameter of that type would test: `x is Int`, `x is Shape`,
+`x is m.Json`. Behind `is` stands one name. Give anything longer a name first: `type Id := Int | String` and
+`x is Id`; `x is Int | String` and `x is [Int]` are SyntaxErrors that say so. A variable, class or parameter of that
+name comes first, wherever the file or the proc declares it: `alloc Int := 4` makes `x is Int` a TypeError.
+`omg --check` goes by the answer: in `if x is Shape { ... }` it knows that `x` is one.
 
 ## Classes and OOP
 
@@ -683,7 +728,7 @@ Rules and semantics:
   `obj` is an instance of `Cls` or any subclass of `Cls`, and `false`
   for primitives, plain dicts, or classes themselves (`Dog is Animal` is
   `false`). The right-hand operand must be a class (`TypeError`
-  otherwise). `obj is not Cls` is the logical negation of `obj is Cls`.
+  otherwise) or [the name of a type](#asking-with-is). `obj is not Cls` is the logical negation of `obj is Cls`.
 
 ## Modules
 
