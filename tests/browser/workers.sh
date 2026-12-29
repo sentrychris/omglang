@@ -29,6 +29,10 @@ br_worker_page() {
 assert_eq "more workers than there can be at once have their turn one after the other" "200 have answered" \
     "$(br_page --proxy "127.0.0.1:$BR_PORT" "$(br_worker_page 'let n = 0
 for (let i = 0; i < 200; i++) made("postMessage(1); close()").onmessage = () => { if (++n === 200) console.log(n + " have answered") }')")"
+assert_eq "terminate() ends one that would never end, and makes room for others" "160 were ended" \
+    "$(br_page --proxy "127.0.0.1:$BR_PORT" "$(br_worker_page 'let n = 0
+const next = () => { const w = made("postMessage(1); for (;;);"); w.onmessage = () => { w.terminate(); if (++n === 160) console.log(n + " were ended"); else if (n <= 156) next() } }
+for (let i = 0; i < 4; i++) next()')")"
 assert_eq "much at once arrives, both ways, and nothing of it is lost" "from there 30 in order: true
 to there 30 in order: true
 40000 small ones in order: true" \
@@ -36,6 +40,7 @@ to there 30 in order: true
 const w = made("onmessage = e => { if (e.data === 1) { for (let i = 0; i < 30; i++) { const b = new Uint8Array(5e6); b[0] = i; postMessage(b, [b.buffer]) } onmessage = more; let n = 0, good = true; function more(e) { if (e.data === 2) { postMessage([n, good]); n = 0; good = true; onmessage = last } else good = good && e.data[0] === n++ } let k = 0; function last(e) { if (e.data === \"end\") postMessage([k, good]); else good = good && e.data === k++ } } }")
 let n = 0, good = true
 w.onmessage = e => { good = good && e.data[0] === n
+  if (n === 0) { const began = Date.now(); while (Date.now() - began < 1500); }
   if (++n === 30) { console.log("from there", n, "in order:", good)
     w.onmessage = e => { console.log("to there", e.data[0], "in order:", e.data[1])
       w.onmessage = e => { console.log(e.data[0], "small ones in order:", e.data[1]) }
