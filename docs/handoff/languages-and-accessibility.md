@@ -43,8 +43,9 @@ what the guides do not say.
 
 - **In English only:** everything on a terminal, with the help pages of the
   commands; the guides about the network, programming and the system; the page
-  about the film player; the installer without a window; the window "First try" on a
-  stick (`tools/apps/tryout`), because its report goes to whoever works on OMG OS; the screen that asks for the password of an
+  about the film player; the installer without a window; the report that "First try" writes on a stick,
+  because it goes to whoever works on OMG OS; what is wrong with a Wi-Fi adapter where only its
+  driver's author can do something about it (the window says that it is English); the screen that asks for the password of an
   encrypted disk when the computer starts (`tools/os/unlock`, which has only
   4 MiB on the disk and so draws its few letters itself; it is not read aloud
   either); errors inside TLS.
