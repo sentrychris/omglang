@@ -208,6 +208,65 @@ line=[abc]"
 actual=$(printf 'abc\r\n' | "$TMPDIR_TEST/readline_crlf")
 assert_eq "stdin_readline: strips trailing CRLF" "$expected" "$actual"
 
+section "Builtins: input is read as it comes"
+
+# Whoever writes the second half waits for an answer to the first, as somebody at a
+# terminal does. A program that wants to have all of it before it looks at the
+# first line would wait for ever.
+cat > "$TMPDIR_TEST/as_it_comes.omg" <<'EOF'
+;;;omg
+proc answer(name) {
+    alloc h := file_open(args[1] + name, "w")
+    file_write(h, "!")
+    file_close(h)
+}
+alloc input := none
+if args[2] == "lines" {
+    emit stdin_readline()
+    answer(".1")
+    emit stdin_readline()
+    emit stdin_read()
+} else {
+    input := file_open("/dev/stdin", "rb")
+    emit bytes_to_string(tcp_read(input, 100))
+    answer(".1")
+    emit file_read(input, 4)
+    emit bytes_to_string(tcp_read(input, 6))
+    emit tcp_read(input, 100)
+}
+emit stdin_readline()
+EOF
+
+as_it_comes() {
+    local name="$1" how="$2" answer="$TMPDIR_TEST/as_it_comes.$RANDOM"
+    shift 2
+    local expected actual rest
+    if [ "$how" = lines ]; then
+        rest='two\r\nthree\nfour'
+        expected=$'one\ntwo\nthree\nfour\nfalse'
+    else
+        rest='two\nthree\n'
+        expected=$'one\n\n[116, 119, 111, 10]\nthree\n\n[]\nfalse'
+    fi
+    actual=$( (
+        echo one
+        for _ in $(seq 400); do
+            [ -e "$answer.1" ] && break
+            sleep 0.05
+        done
+        [ -e "$answer.1" ] && printf "$rest"
+    ) | "$@" "$answer" "$how" | tr -d '\r')
+    assert_eq "$name" "$expected" "$actual"
+}
+as_it_comes "stdin_readline: omg" lines "$OMG_NATIVE" "$TMPDIR_TEST/as_it_comes.omg"
+as_it_comes "tcp_read of stdin: omg" pieces "$OMG_NATIVE" "$TMPDIR_TEST/as_it_comes.omg"
+as_it_comes "stdin_readline: the interpreter" lines "$OMG_NATIVE" --vm "$TMPDIR_TEST/as_it_comes.omg"
+if command -v node >/dev/null 2>&1; then
+    "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/as_it_comes.omg" "$TMPDIR_TEST/as_it_comes.js"
+    as_it_comes "stdin_readline: JavaScript" lines node "$TMPDIR_TEST/as_it_comes.js"
+    as_it_comes "tcp_read of stdin: JavaScript" pieces node "$TMPDIR_TEST/as_it_comes.js"
+fi
+
 section "Builtins: stdin_read / stdin_read_bytes"
 
 # stdin_read() slurps all of stdin to EOF as a UTF-8 string. The
