@@ -176,6 +176,7 @@ several() {
         (cd "/Volumes/$v" || exit; quiet; echo "$v" > "in $v"; mkdir "a $v"; seq 3000 > "a $v/numbers"; sync)
         part=$(diskutil info -plist "/Volumes/$v" | plutil -extract DeviceIdentifier raw -)
         diskutil unmount "$part" > /dev/null
+        [ "$v" != Secret ] || diskutil apfs unlockVolume "$part" -passphrase "größe 1" -nomount
         diskutil mount readOnly "$part" > /dev/null
         list "/Volumes/$v" several
         sed "s|^/|/$v/|" "$here/disks/several.txt" >> "$W/lists"

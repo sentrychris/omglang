@@ -258,7 +258,8 @@ should be checked. The kernel says so only in its messages.
   `tests/foreign/mac.sh` and keeps what it has made (such machines are few, so ask who else needs one). There
   `sudo` asks nothing. Images are attached with
   `hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage`. macOS 15 cannot make Core Storage
-  any more, nor can a program there make snapshots; [`core.omg`](../../tests/foreign/core.omg) puts a Core Storage around any other disk, whole or damaged.
+  any more. Only Time Machine can make snapshots, and it is switched off there:
+  `tests/foreign/mac_time.sh` switches it on. [`core.omg`](../../tests/foreign/core.omg) puts a Core Storage around any other disk, whole or damaged.
 - cryptsetup, exfatprogs, dosfstools, mtools, sleuthkit and ntfs-3g judge our disks. Without them
   those checks are skipped.
 
