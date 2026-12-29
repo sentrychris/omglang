@@ -770,7 +770,7 @@ name of one of its procs.
 | `list_join(parts, sep)` | joins a plain list of strings with separator `sep` in linear time (NUL-safe; rejects byte lists or non-string items with TypeError) |
 | `list_repeat(v, n)` | new list of `n` copies of `v` |
 | `bytes_repeat(v, n)` | new byte list of `n` copies of `v` (0..255) |
-| `bytes_shared(n)` | byte list of `n` zeros in memory that this program and the copies that `fork()` makes of it afterwards have together: what one writes there, the others see. Its length cannot change (`append`, `list_pop` and `list_truncate` are a ValueError); slices, `+` and `b[:]` give ordinary byte lists. Where there is no `fork` (Windows, JavaScript) it is a byte list like others, with that one rule. **There is no lock, and nothing says in which order others see what was written.** So tell them, over a `tcp_pair()` or a pipe: what was written before the message is there once it has been read |
+| `bytes_shared(n)` | byte list of `n` zeros in memory that this program and the copies that `fork()` makes of it afterwards have together: what one writes there, the others see. Its length cannot change (`append`, `list_pop` and `list_truncate` are a ValueError); slices, `+` and `b[:]` give ordinary byte lists. Where there is no `fork` (JavaScript, and through C on Windows) it is a byte list like others, with that one rule. **There is no lock, and nothing says in which order others see what was written.** So tell them, over a `tcp_pair()` or a pipe: what was written before the message is there once it has been read |
 | `shared_make(n)`, `shared_open(number)`, `shared_remove(number)` | the same between programs that were started apart. `shared_make` gives `[number, bytes]`; another program of the same user gets the bytes with the number, and the X server knows it too (MIT-SHM). `shared_remove` when all have opened it: nobody else can then, and the memory goes with the last one who has it. **What is never removed stays when all have ended.** The bytes are let go of when nothing refers to them any more (on the VM perhaps a few calls later). They are segments of System V; macOS takes 4 MB at once at most. Not on Windows (ValueError), not in JavaScript (RuntimeError) |
 | `to_bytes(x)` | new byte list from a list of 0..255, a string's UTF-8, or a byte list. `to_bytes([])` is an empty one |
 | `value_to_bytes(v)`, `value_to_bytes(v, classes)` | any value as a byte list, the same on all back ends: for a socket, a file, another program. Lists and dicts are copied. A proc, or an object of a class that is not in the list `classes`, is a TypeError; more than 1,000 lists and dicts in each other, or a cycle, a ValueError |
@@ -895,7 +895,7 @@ file_close(home)
 | `process_kill(pid, force)` | the same for any process, by its number, or for the process group g with `-g` (not on Windows). `true`, or `false` when there is no such process; one that this user may not end: ValueError |
 | `process_event(p, ms)`, `process_signal(pid, name)`, `signal_action(name[, how])`, `signals_seen()`, `terminal_group([group])` | [signals and job control](#signals-and-job-control) |
 | `user_ids()` | `{uid, gid, groups}` this program runs as (the effective ones); ValueError on Windows |
-| `fork()` | Unix fork; ValueError on Windows |
+| `fork()` | Unix fork: 0 in the copy, its number in the program. On Windows the program starts itself anew and takes over the memory, which takes as long as starting a program; ValueError there after `ffi_open` or `ffi_alloc`, and through C |
 | `pty_spawn(argv)`, `pty_read(h)`, `pty_write(h, s)`, `pty_resize(h, rows, cols)`, `pty_close(h)` | pseudo-terminals (Unix only, not in JS). `pty_read` gives `""` when there is nothing new and `false` at the end; `pty_write` how much was taken, 0 when the program takes no more for now. `pty_resize` also takes every terminal that `terminal_size` does. `tcp_poll`, `tcp_read` (`[]` at the end), `tcp_write` and `tcp_close` take the handle too. With a directory, an environment or a size: `process_start` with `pty`. On macOS a program does not end before what it wrote there has been read, or the terminal is closed: read to the end, then `process_wait` |
 | `terminal_size(t)` | `[rows, columns]` of a terminal: the one behind stdin (0), stdout (1) or stderr (2), one from `pty`, or a path such as `"/dev/tty"`; `none` when it is no terminal |
 | `terminal_settings(t)` | its settings as the system has them (`man termios`), `{input, output, control, local, chars}`: four Ints with a bit for each setting, and the keys with a meaning as a byte list; `none` when it is no terminal. The bits differ between Linux and macOS |
@@ -950,7 +950,7 @@ the other side reads the end, and its answer can still be read here),
 `tcp_close(h)`, `tcp_peer(h)`
 (`"address:port"` of the other end), `tcp_local(h)` (of this end, also of
 a listener: with the port 0 the system chose one),
-`tcp_pair()` (two connected sockets, for `fork`; not on Windows),
+`tcp_pair()` (two connected sockets, for `fork`; not through C on Windows),
 `tcp_nonblocking(h, on)`, `tcp_poll(reads, writes, ms)` →
 `[readable, writable]`. Not available in JavaScript output. Details:
 [`docs/09-http-server.md`](../09-http-server.md#the-builtins-underneath).
