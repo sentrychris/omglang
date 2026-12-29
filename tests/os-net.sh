@@ -430,6 +430,33 @@ osn_bluetooth() {
 }
 osn_later osn_bluetooth
 
+# osn_headphones: headphones are the only sound card of a machine, and something is played on them.
+osn_headphones() {
+    local run="$OSN_W/headphones" qemu adapter i
+    trap '' PIPE
+    mkfifo "$run.mon"
+    mkdir "$run.room"
+    printf '%s\n' plain "sound 66:77:88:99:AA:BB 3 late=180 loud=1 buttons=1 Headphones" > "$run.room/room"
+    touch "$run.room/do" "$run.room/heard"
+    "$OSN_QEMU" -m 256M -display none -snapshot -drive "format=raw,file=$OSN_W/bluetooth-disk.img" \
+        -serial "file:$run.log" -monitor stdio -nic none -device qemu-xhci,id=usb \
+        -chardev "socket,id=c1,server=on,wait=off,path=$run.sock" -device usb-redir,chardev=c1,id=adapter,bus=usb.0 \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial" < "$run.mon" > "$run.qemu" 2>&1 &
+    qemu=$!
+    exec 8> "$run.mon"
+    for i in $(seq 100); do [ -S "$run.sock" ] && break; sleep 0.1; done
+    "$OSN_W/usb_bluetooth" "$run.sock" "$run.room" > "$run.usb" 2>&1 &
+    adapter=$!
+    osn_wait "$run.log" '^\[OMG-OS\] Console ready'
+    osn_type "sh /check/headphones.sh"
+    osn_wait "$run.log" '^\[TERM\] That was all'
+    echo quit >&8 2>/dev/null
+    exec 8>&-
+    wait "$qemu"
+    kill $adapter 2>/dev/null
+}
+osn_later osn_headphones
+
 
 # A web server on this computer, which the machine sees as 10.0.2.2.
 osn_build=$("$OMG_NATIVE" --build tools/site/http_server.omg "$OSN_W/http_server" 2>&1)
@@ -499,7 +526,8 @@ assert_contains "a disk image with programs builds" "OMG-OS Image Build Complete
 osn_build=$("$OSN_W/build_os" --add "$OSN_W/usock=bin/usock" --add "$OSN_W/fixed=etc/network" "$OSN_W/fixed-disk" 2>&1)
 assert_contains "and one with an address in /etc/network" "OMG-OS Image Build Complete" "$osn_build"
 for osn_p in tools/wifi/wifi.omg:omg-wifi tools/shell/shell.omg:sh tools/unix/mkdir.omg:mkdir tools/unix/sleep.omg:sleep tools/unix/grep.omg:grep tests/os-net/flood.omg:flood tests/fixtures/os/usb_wifi.omg:usb_wifi tests/wifi/point.omg:wifi-point \
-    tools/bluetooth/bluetooth.omg:omg-bluetooth tests/fixtures/os/usb_bluetooth.omg:usb_bluetooth; do
+    tools/bluetooth/bluetooth.omg:omg-bluetooth tests/fixtures/os/usb_bluetooth.omg:usb_bluetooth \
+    tools/desktop/sound/soundd.omg:soundd tools/desktop/sound/volume.omg:volume tests/bluetooth/tone.omg:tone; do
     osn_build=$("$OMG_NATIVE" --build "${osn_p%:*}" "$OSN_W/${osn_p#*:}" 2>&1)
     assert_contains "${osn_p%:*} builds" "built:" "$osn_build"
 done
@@ -511,7 +539,8 @@ osn_build=$("$OSN_W/build_os" --size 64 --add "$OSN_W/sh=bin/sh" --add "$OSN_W/m
     --add tools/wifi/firmware=usr/lib/firmware --add tests/os-net/wifi.sh=check/wifi.sh "$OSN_W/wifi-disk" 2>&1)
 assert_contains "and one for Wi-Fi" "OMG-OS Image Build Complete" "$osn_build"
 osn_build=$("$OSN_W/build_os" --size 32 --add "$OSN_W/sh=bin/sh" --add "$OSN_W/mkdir=bin/mkdir" --add "$OSN_W/sleep=bin/sleep" --add "$OSN_W/grep=bin/grep" --add "$OSN_W/omg-bluetooth=bin/omg-bluetooth" --add "$OSN_W/omg-usb-talk=bin/omg-usb-talk" \
-    --add tools/bluetooth/firmware=usr/lib/firmware/intel --add tests/os-net/bluetooth.sh=check/bluetooth.sh "$OSN_W/bluetooth-disk" 2>&1)
+    --add tools/bluetooth/firmware=usr/lib/firmware/intel --add tests/os-net/bluetooth.sh=check/bluetooth.sh \
+    --add "$OSN_W/soundd=bin/soundd" --add "$OSN_W/volume=bin/volume" --add "$OSN_W/tone=bin/tone" --add tests/os-net/headphones.sh=check/headphones.sh "$OSN_W/bluetooth-disk" 2>&1)
 assert_contains "and one for Bluetooth" "OMG-OS Image Build Complete" "$osn_build"
 
 # osn_address: the machine for tests/os-net/peer_addr.omg, which says when it
@@ -1287,6 +1316,24 @@ Bluetooth is on.
   Small keyboard  C4:55:66:77:88:99  keyboard    connected" \
     "$(osn_said "$OSN_W/bluetooth.log" '/There is no adapter/,$s/^\[TERM\] \(There is no a.*\|  [MSb].*\|Bluetooth is on.\)/\1/p' | sed 's/, battery.*//; s/sh  *[0-9]* B/sh/')"
 assert_eq "and nothing panicked" "" "$(grep '^\[FAULT\]\|^\[PANIC\]\|BUG:' "$OSN_W/bluetooth.log")"
+
+section "OMG-OS: headphones on Bluetooth"
+assert_eq "they are the sound card, and a program that plays on them knows that it is heard later" \
+    "No sound card
+Looking for Headphones.
+Connected. From now on it comes by itself.
+* bluetooth-headphones  50 %    Headphones
+late, by more than a tenth of a second
+Headphones  66:77:88:99:AA:BB  headphones  connected" \
+    "$(osn_said "$OSN_W/headphones.log" '/^\[TERM\] No sound card/,/^\[TERM\] That was all/s/^\[TERM\] *//p' | sed '/^$/d; /^Bluetooth is on/d; /^That was all/d; s/^late by [1-9][0-9][0-9] ms$/late, by more than a tenth of a second/')"
+assert_eq "what they have got is what was played, and as loud as somebody wanted it" \
+    "1: is chosen, with 51 bits
+1: can play
+1: has the volume 64
+1: starts
+1: hears 400 Hz
+1: has the volume 104" "$(grep -v 'hears nothing\|rests' "$OSN_W/headphones.room/heard")"
+assert_eq "and nothing panicked" "" "$(grep '^\[FAULT\]\|^\[PANIC\]\|BUG:' "$OSN_W/headphones.log")"
 
 section "OMG-OS: several network cards, and one that does not interrupt"
 osn_cards() { grep '^\[OMG-OS\] Network: \|^\[NET\] address fe80\|answered' "$OSN_W/$1.log" | tr -d '\r' | sed 's/^\[[^ ]* //; s/, fastest.*//; s/ irq=[0-9][0-9]*/ irq/'; }

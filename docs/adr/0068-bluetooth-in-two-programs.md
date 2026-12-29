@@ -40,19 +40,27 @@ Works").
 
 **Whoever sits at the computer decides**, without a password of the system, as with Wi-Fi.
 
+**Headphones are a sound card without a device.** The sound server asks the service for them on its socket and sends the sound
+there; the worker makes it small and sends it on time. Only the user `sound` may do that. The worker says how late
+the headphones are, and the sound server counts it in, so that programs which play films need to know nothing of Bluetooth.
+Their volume is that of the card. SBC is the only codec, because all headphones have to know it.
+
 ## Why not something else
 
 - **In the kernel**, as Linux has the lower half. It is fast enough without: a keyboard says something 100 times
   a second at most, and sound over Bluetooth is 40 kB a second.
 - **One program for each device.** The adapter is one, and most of what goes wrong does so before it is
   clear which device is speaking.
+- **The coding of the sound in the sound server.** Then sound would go from there to the worker in packets that the service
+  cannot check, and the sound server would have to know how fast the radio is. The worker knows it, and takes fewer bits for a while.
 - **The keys in the worker**, and only the file in the service. It would be simpler by a table. But then a fault
   in one of the five protocols gives away all keyboards, also those that are not there, and for good.
 - **A list of what a keyboard may type.** Nobody can tell a stranger's typing from that of the owner.
 
 ## Consequences
 
-- Somebody who takes the worker over can type, move the mouse and tell lies about devices, until it ends. They cannot
+- Somebody who takes the worker over can type, move the mouse, hear what is played on headphones and tell lies about devices,
+  until it ends. They cannot
   get at files, the network, or the keys of devices that were paired before. In the moment when a person pairs
   they can be what is paired.
 - What is new between the two needs a check of its form in `lib/apart.omg`, and a new order for the adapter a line

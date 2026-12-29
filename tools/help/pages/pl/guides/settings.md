@@ -20,7 +20,7 @@ pyta tam o twoje hasło.
 - **Inna nazwa komputera**: strona „Ten komputer”. Inni w sieci znajdują go pod tą nazwą.
 - **Praca tutaj z innego komputera**: strona „Zdalne logowanie”.
 - **Inni mają się łączyć z programem tutaj**: strona „Zapora sieciowa”. Zobacz [Sieć](network.md).
-- **Klawiatura lub mysz bez kabla**: znajduje je i łączy strona „Bluetooth”.
+- **Klawiatura, mysz lub słuchawki bez kabla**: znajduje je i łączy strona „Bluetooth”.
 - **Brak sieci**: zobacz [Kiedy coś nie działa](trouble.md).
 - **Ekran się blokuje** po dziesięciu minutach bez naciśnięcia klawisza, u osób, które mają hasło. W części „Wygląd” jeszcze
   nie można tego zmienić: wpisz `lock = 30` w poniższym pliku, aby było to pół godziny, albo `0`, aby nigdy.

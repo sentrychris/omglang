@@ -117,7 +117,7 @@ weeks, after an update, or when the battery runs empty while it writes.
 
 ## Bluetooth
 
-Keyboards and mice ([guide](../../tools/bluetooth/README.md), [ADR 68](../adr/0068-bluetooth-in-two-programs.md)), written on
+Keyboards, mice and headphones ([guide](../../tools/bluetooth/README.md), [ADR 68](../adr/0068-bluetooth-in-two-programs.md)), written on
 29 December 2026. **No real adapter and no real device was ever near it.** The other side was Google's Bumble,
 and what we imitate ourselves ([how](../../tests/bluetooth/README.md)). What a real one may show first:
 
@@ -132,8 +132,15 @@ and what we imitate ourselves ([how](../../tests/bluetooth/README.md)). What a r
 - A device that is there and is called, and nothing comes of it: it is called again after a pause that gets longer, up to
   8 s, or a minute when it did not know our key. `omg-bluetooth connect NAME` ends the pause.
 
-Next: headphones (A2DP). The way into the sound server and the coding of the sound are missing. After that perhaps the
-battery of a mouse in the bar, and the file for adapters of Realtek, which many sticks have.
+- Headphones: the sound was only ever decoded by FFmpeg and by a decoder of ours, and nobody has listened to it. If it stutters,
+  the log says `the radio was too slow for N pieces of the sound`; if it does not, the times in
+  [`stream.omg`](../../tools/bluetooth/lib/stream.omg) are the place to look (`CROWD`, `JAM`, `BEHIND`).
+- Films with headphones that do not say how late they are: 150 ms is a guess (`LATE` in the service).
+- The sound server has them through [`far.omg`](../../tools/desktop/sound/far.omg). `volume cards` lists them as `bluetooth-NAME`.
+
+Next: microphones of headsets, which are another profile (HFP) and other packets (SCO, on isochronous endpoints of
+the adapter, which `omg-usb-talk` does not use yet). After that perhaps the battery of a mouse in the bar, and the file for
+adapters of Realtek, which many sticks have.
 
 ## Rules that are easy to break
 

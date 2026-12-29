@@ -22,7 +22,7 @@ computer, daarom vraagt het programma daar om uw wachtwoord.
   naam.
 - **Hier werken vanaf een andere computer**: de pagina ‘Op afstand aanmelden’.
 - **Anderen moeten een programma hier bereiken**: de pagina ‘Firewall’. Zie [Het netwerk](network.md).
-- **Een toetsenbord of muis zonder kabel**: de pagina ‘Bluetooth’ vindt en verbindt die.
+- **Een toetsenbord, muis of koptelefoon zonder kabel**: de pagina ‘Bluetooth’ vindt en verbindt die.
 - **Geen netwerk**: zie [Als er iets misgaat](trouble.md).
 - **Het scherm wordt vergrendeld** na tien minuten zonder toets, voor mensen met een wachtwoord. In ‘Uiterlijk’ kunt u
   dat nog niet veranderen: schrijf `lock = 30` in het bestand hieronder voor een half uur, of `0` voor nooit.
