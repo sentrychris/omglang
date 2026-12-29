@@ -39,7 +39,7 @@ What is being done in each lane, and what to take if nobody has it:
 | L | L37, then L46 | One thread at a time, so nothing until those are in |
 | K | K51, then K52 and K58 | The same. K30 is small and touches only the start from a BIOS |
 | D | The touchpad page (D2), Wi-Fi (K50) | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
-| G | G48, G53, G54 | G55: what waits by the time of day goes wrong when the clock is set |
+| G | G52, G53, G54 | G55: what waits by the time of day goes wrong when the clock is set |
 | I | The installer on real disks, I11 | I9 needs a person: no update can be published without a key |
 | T | T28: the browser runs what strangers write with all rights of the user | T30: a page with 50 pictures waits for each |
 
@@ -99,13 +99,12 @@ server, types and clicks, and compares pictures.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| G48 | S | taken | **Pages in the settings** for the date and its server, the firewall, the name of the computer, and SSH |
 | G41 | M | open | **What the Game Boy emulators still lack**: the exact timing of the Advance's cartridges (232 of mGBA's checks fail, mGBA itself fails 252), two rare cartridges, infrared ([list](tools/gb/ACCURACY.md)). In the window, status and lists speak English only |
 | G44 | S | open | **Scanning, what is left**: scanners that want a password, copying (scan, then print), old printers and scanners that need a driver ([scanning](tools/scan/README.md)) |
 | G49 | M | open | **The handheld**: sleep with the lid closed; its own kernel as the normal start once it has run for hours; on ARM no `ptrace`, core files, seccomp or USB ([handheld](docs/handoff/handheld.md)) |
 | G50 | S | open | **git**: signatures through `gpg` or `ssh-keygen -Y`, `git daemon`, a quarantine for what is pushed ([what else](tools/git/README.md)) |
 | G51 | S | open | **PDF documents**: notes of one's own, sums and formats that a form works out without scripts, signing |
-| G52 | S | taken, after G48 | **Files and time**: the file manager follows changes with inotify; the last step of an archive, and counting in Disk space, leave the window; `mv`, `cp`, `install`, `tar` and `zip` say it when `file_close` fails; a window for tasks at set times |
+| G52 | S | taken | **Files and time**: the file manager follows changes with inotify; the last step of an archive, and counting in Disk space, leave the window; `mv`, `cp`, `install`, `tar` and `zip` say it when `file_close` fails; a window for tasks at set times |
 | G53 | M | taken | **Texts that are English only**: errors of TLS, the installer, the password of an encrypted disk and the choice of systems at the start, the browser's dialogs for passwords and files. The Game Boy app, "First try", the notice about full memory and what is wrong with a Wi-Fi network are done, and the suite `lang` finds new ones ([languages](docs/handoff/languages-and-accessibility.md)) |
 | G54 | M | taken | **Films**: AV1 on several processors, and leaving out pictures that no other one needs; AVIF photos; VP9 with 10 bits; the upper half of HE-AAC; chapters; subtitles that are pictures ([media](docs/handoff/media.md)) |
 | G55 | S | open | **Waiting by the time of day** goes wrong when somebody sets the clock. The window server, the toolkit and the locked screen go by `clock_ms()` now; `grep -rn 'time_ms()' tools/desktop tools/apps tools/login` shows who does not. Set forward, a message of the shell goes at once, a program that was asked to end is ended without its time, and the place in a song jumps; the shell and the sound server already expect that it is set back, nobody has looked at that in the reader and the applications. `clock_ms()` starts near 0 with the computer, so a 0 that means "long ago" has to change with it (`st.last` in `shell/backups.omg`) |
