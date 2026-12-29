@@ -674,8 +674,8 @@ OMG ships 21 zero-dependency pure-OMG standard library modules:
   kinds below or any other name (`raise("ConfigError", "no port")`). Nothing
   declares a kind. A literal that is no name is a SyntaxError.
 - `raise()` in an `except` block raises what was caught again with the
-  same kind and text. The traceback keeps the original location unless
-  another error was caught in between ([L46](../handoff/language.md#nested-handlers)).
+  same kind and text. The traceback keeps the original location, also when
+  the block has caught other errors in between.
   Elsewhere, also in a proc that is written in the block, it is a
   RuntimeError without a text.
 - `try`/`except e` catches everything, `except e: KeyError` errors of that
