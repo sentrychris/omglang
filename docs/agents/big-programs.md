@@ -93,10 +93,10 @@ read by the built one and back).
 ## Video and sound: `tools/video/`
 
 - `film.omg` opens any film and hands out packets; behind it `mp4.omg` (MP4 and
-  MOV, also in pieces) and `mkv.omg` (Matroska, WebM). `words.omg` reads
+  MOV, also in pieces), `mkv.omg` (Matroska, WebM) and `ts.omg` with `streams.omg` (recordings of television and camcorders). `words.omg` reads
   subtitles, `tools/audio/packets.omg` the sound of a track, `colour.omg` makes
   pixels of a picture, `hdr.omg` what a usual screen can show of HDR. `h264.omg` (H.264 Baseline, Main and High decoder, 8-bit
-  4:2:0 progressive, bit-exact with ffmpeg), `vp8.omg` (VP8, bit-exact with libvpx;
+  4:2:0, also interlaced, bit-exact with ffmpeg), `mpeg2.omg` (MPEG-2 and MPEG-1; every proc in it begins with `m2_`), `vp8.omg` (VP8, bit-exact with libvpx;
   the half of it that WebP pictures need too is `tools/draw/vp8.omg`), `vp9.omg` (VP9 with
   8, 10 and 12 bits, bit-exact with libvpx, in seven files `vp9*.omg`), `av1film.omg` (AV1, bit-exact with
   dav1d for all films that were tried, in twelve files `av1*.omg`), `decoder.omg` (all
@@ -132,7 +132,7 @@ read by the built one and back).
 
 ## Music files: `tools/audio/`
 
-- `audio.omg` opens any kind: MP3, FLAC, Ogg Vorbis, Opus, AAC and Apple
+- `mp2.omg` is the sound of television, for films only. `audio.omg` opens any kind of music file: MP3, FLAC, Ogg Vorbis, Opus, AAC and Apple
   Lossless in MP4 files, WAV, AIFF. `tags.omg` reads titles and covers.
 - Only `+ - * /` in the arithmetic, so every back end gives the same numbers
   and `tests/audio/*/list.txt` keeps sums of them.

@@ -1487,7 +1487,7 @@ Some interesting starting points:
   a paged on-disk format, a recursive-descent SQL parser, and a SQLite-style
   REPL. See [`tools/db/README.md`](tools/db/README.md).
 - [`tools/video/`](tools/video/): a **video player** written in OMG: an MP4
-  reader, an H.264 decoder that matches ffmpeg bit for bit, an AAC
+  reader, decoders for H.264, MPEG-2, VP8, VP9 and AV1, an AAC
   decoder for the sound, a window opened by speaking X11 (Linux) or
   calling user32 (Windows) directly, and sound sent to PulseAudio or
   PipeWire (Linux) or winmm (Windows) the same way, with no library in
