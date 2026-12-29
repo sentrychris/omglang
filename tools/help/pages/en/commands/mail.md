@@ -14,6 +14,9 @@ read, `*` for one with a star. The number in front of a mail shows it: `mail 173
 - `-f FOLDER`, `--folder=FOLDER`: in this folder, such as `Sent`
 - `-n COUNT`, `--number=COUNT`: so many of them, and not 20
 - `-u`, `--unread`: only those that are not read
+- `-w WORDS`, `--words=WORDS`: only those in which all these words are, also in their texts and in the
+  names of their files. It reads what is on this computer. Words between double quotes have to stand
+  together: `mail -w '"tea party" bob'`
 - `-F`, `--fetch`: looks for new ones first
 - `-l`, `--folders`: the folders, each with how many are not read and how many there are
 - `-A ACCOUNT`, `--account=ACCOUNT`: with this account, by its address. Otherwise it is the first one
