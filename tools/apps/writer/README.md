@@ -25,7 +25,9 @@ What it does for its users is in its [help page](../../help/pages/en/programs/wr
 - **Macros are never run.** They are not even read, only counted, and no file that is written here
   has any. Nothing is fetched from the network, and links open only after a question.
 - **A document may come from anybody.** Every number in a file has a range, every depth an end, and a
-  file that is damaged is refused in words or opened, never half of either.
+  file that is damaged is refused in words or opened, never half of either. Two megabytes can hold
+  gigabytes of nothing: parts that nobody knows are not unpacked, all pictures together may have
+  512 MB (`keep` in [parts.omg](../../lib/parts.omg)), and what is larger is named as lost.
 
 ## How it works
 
