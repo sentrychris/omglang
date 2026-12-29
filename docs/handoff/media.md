@@ -9,7 +9,7 @@ State of 29 December 2026. The guides say how things work: [films](../10-video.m
 
 | Part | Where | Suite |
 | ---- | ----- | ----- |
-| Films: H.264, VP8, VP9 (8 bits), AV1, and H.265 if somebody builds it; MP4, MOV, MKV, WebM; subtitles | `tools/video/`, `tools/apps/films/` | `video`, `films`, `h265` |
+| Films: H.264, VP8, VP9 (8 bits), AV1, and H.265 if somebody builds it; MP4, MOV, MKV, WebM; chapters; subtitles, also those of DVD and Blu-ray | `tools/video/`, `tools/apps/films/` | `video`, `films`, `h265` |
 | Sound of films and songs: AAC-LC, AC-3, E-AC-3, MP3, Opus, Vorbis, FLAC, Apple Lossless, WAV, AIFF | `tools/audio/`, `tools/video/aac.omg` | `audio` |
 | Music player | `tools/apps/music/` | `music` |
 | Sound server | `tools/desktop/sound/` | `sound` |
@@ -138,6 +138,7 @@ of their loops finds procs by name alone.
 1. What AV1 lacks.
 2. The film player in the languages of the desktop, with help.
 3. VP9 with 10 bits (`tools/video/hdr.omg` has the light of HDR films already), VP8 and VP9 on several processors.
-4. The upper half of HE-AAC: such files play, but dull. DTS. Chapters. Subtitles that are pictures.
+4. The upper half of HE-AAC: such files play, but dull. DTS. Subtitles of television (DVB), with `.ts` files.
+   Matroska files whose chapters are to be played in another order.
 5. Colour profiles of photos in the picture viewer; animated WebP and PNG beyond the first picture.
 6. Ligatures for icon fonts, colour fonts, hinting.
