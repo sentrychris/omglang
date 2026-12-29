@@ -113,6 +113,14 @@ if [ "$KIND" != c ]; then
         bad "it builds for Windows, Linux and macOS" "$(cat other.log)"
     fi
 fi
+# A package from a folder, which needs nothing from outside.
+export XDG_CONFIG_HOME="$WORK/config" XDG_CACHE_HOME="$WORK/cache" APPDATA="$WORK/config" LOCALAPPDATA="$WORK/cache"
+if out=$(omg-pkg new greeter 2>&1 && omg-pkg new --program party 2>&1 && cd party && omg-pkg add --path ../greeter 2>&1); then
+    printf ';;;omg\nimport "packages/greeter" as greeter\nemit greeter.hello("Ada")\n' > party/main.omg
+    same "omg-pkg makes packages, and uses them" "Hello, Ada" "$(cd party && omg main.omg 2>&1 | tr -d '\r')"
+else
+    bad "omg-pkg makes packages, and uses them" "$out"
+fi
 if omg examples/hello_world.omg >example.log 2>&1; then ok "examples/hello_world.omg runs"; else bad "examples/hello_world.omg runs" "$(cat example.log)"; fi
 
 # The rest is the same on every system, so it is enough where the tools
