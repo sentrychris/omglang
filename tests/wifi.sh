@@ -113,7 +113,7 @@ wf_compare networks-intel networks-intel-two
 wf_compare networks-intel networks-intel-later
 wf_compare apart
 
-if [ "$(omg_default_target)" != windows-x64 ]; then
+if [ -z "$OMG_WINDOWS" ]; then
 section "Wi-Fi: the service and the command"
 
 mkdir -p "$WF_W/root/run"
