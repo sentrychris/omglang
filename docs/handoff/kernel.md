@@ -29,6 +29,9 @@ Locks
   down.
 - Never take a lock for tasks (`net_acquire`, `fs_enter`, `tl_take`) with interrupts off. `fs_enter`
   is also the lock for the memory of programs that show files or have threads.
+- All volumes share one way through a tree and its buffers, `/dev/shm` too. So everything that looks
+  up, reads or changes a file has `fs_enter`, also while the kernel starts: tasks run beside it from
+  `net_start` on. "BUG: a filesystem is used without its lock" in the log names who has not.
 - Whoever looks up a program by its number (`proc_find`, `thread_find`) keeps interrupts off until
   done with it, and copies from and to the caller's memory before or after.
 
