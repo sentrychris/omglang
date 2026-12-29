@@ -271,7 +271,7 @@ say end
 while ps -e -o comm= | grep -q -x hang; do sleep 0.2; done
 say ended
 rest=$(df -B1 --output=avail / | tail -n 1)
-ada /bin/sh -c "head -c $((rest - 16000000)) /dev/zero > /home/ada/large"
+ada /bin/sh -c "head -c $((rest - 40000000)) /dev/zero > /home/ada/large"
 until_said 'alert "The disk is nearly full"'
 grep -A 2 'alert "The disk' $said > /check/disk
 rm /home/ada/large
