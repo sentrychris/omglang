@@ -1,0 +1,944 @@
+;;;omg
+
+# tools/sheet/formula.omg
+#
+# Formulas as trees: reading them, writing them, and moving them about.
+#
+#     alloc tree := formula.parse("SUM(A1:A3) * 2", 4, 1, ways.typed(sheet_of))
+#     formula.print(tree, 5, 1, ways.typed(name_of))        # "SUM(A2:A4)*2": one row down
+#
+# A cell that a formula names is kept as the distance from the cell the formula
+# is in, unless there is a $ before it. So a formula that is copied down a
+# column is the same tree in all of its cells.
+#
+# A tree is a list; its first item says what it is:
+#
+#     [NUMBER, 1.5]  [WORD, "text"]  [TRUTH, true]  [WRONG, error]  [NOTHING, none]
+#     [CELL, sheet, r, c, fixed]              sheet: its id, OWN for the one the formula is in,
+#     [CELLS, sheet, r0, c0, r1, c1, fixed]   or [first, last] for all from one to another
+#     [NAMED, name]
+#     [CALL, number, arguments]               a function from learn()
+#     [SUM, a, b] and so on                   see SIGNS
+#     [MINUS, a]  [PLUS, a]  [PERCENT, a]  [ROUND, a]
+#     [LIST, rows, columns, values]           {1,2;3,4}
+#     [SPAN, a, b]  [BOTH, list]  [CROSS, a, b]      A1:INDEX(...), (A1,B2), A1:C1 B1:B5
+#     [ONE, a]                                @A1:A5, the one in the same row or column
+#     [SPILLED, a]                            A1#, all that a formula has put there
+#     [STRANGE, name, arguments]              a function that nobody here knows
+#     [FAR, text]                             something in another file
+
+import "std/str" as str
+import "values.omg" as v
+
+alloc NUMBER := 0
+alloc WORD := 1
+alloc TRUTH := 2
+alloc WRONG := 3
+alloc NOTHING := 4
+alloc CELL := 5
+alloc CELLS := 6
+alloc NAMED := 7
+alloc CALL := 8
+alloc MINUS := 9
+alloc PLUS := 10
+alloc PERCENT := 11
+alloc ROUND := 12
+alloc LIST := 13
+alloc SPAN := 14
+alloc BOTH := 15
+alloc CROSS := 16
+alloc ONE := 17
+alloc SPILLED := 18
+alloc STRANGE := 19
+alloc FAR := 20
+alloc SUM := 21
+alloc LESS := 22
+alloc TIMES := 23
+alloc OVER := 24
+alloc POWER := 25
+alloc JOIN := 26
+alloc EQUAL := 27
+alloc OTHER := 28
+alloc BELOW := 29
+alloc UPTO := 30
+alloc ABOVE := 31
+alloc FROM := 32
+alloc SIGNS := ["+", "-", "*", "/", "^", "&", "=", "<>", "<", "<=", ">", ">="]    # from SUM on
+alloc BINDS := [3, 3, 4, 4, 5, 2, 1, 1, 1, 1, 1, 1]
+
+alloc OWN := -1
+alloc GONE := -2                   # a sheet that is not there any more
+alloc ROW := 1                     # what is fixed with a $: the row and the column of a cell or of
+alloc COLUMN := 2                  # the first corner,
+alloc ROW2 := 4                    # and of the second one
+alloc COLUMN2 := 8
+alloc ALL_ROWS := 16               # A:C
+alloc ALL_COLUMNS := 32            # 3:5
+
+alloc DEEPEST := 200               # brackets in brackets
+
+# --- functions ----------------------------------------------------------------------------
+
+# The table is filled by functions.omg, since functions such as INDIRECT need this file.
+# An entry is [name, least, most, kinds, handler, flags]; see functions.omg.
+alloc entries := []
+alloc numbers := {}                # NAME -> its number in `entries`
+alloc aliases := {}                # what other programs call them
+proc learn(entry) {
+    numbers[entry[0]] := length(entries)
+    append(entries, entry)
+    return none
+}
+proc entry_named(name) {
+    if has_key(numbers, name) { return numbers[name] }
+    return has_key(aliases, name) ? entry_named(aliases[name]) : -1
+}
+
+# --- ways of writing --------------------------------------------------------------------------
+
+# How formulas are written somewhere:
+#
+#     kind       "typed" by people, "xlsx" or "ods"
+#     point      "." or "," in 1.5
+#     between    what stands between arguments, and between columns and rows of a {list}
+#     sheets     proc(name) -> id or none; for writing proc(id) -> name or none
+#     knows      proc(name) -> is that a name that somebody gave to cells? Only for reading; or none
+proc way(kind, point, sheets) {
+    alloc ods := kind == "ods"
+    return {kind: kind, point: point, between: ods or point == "," ? ";" : ",",
+        columns: ods ? ";" : (point == "," ? "\\" : ","), rows: ods ? "|" : ";", sheets: sheets, tables: none}
+}
+
+# --- reading ----------------------------------------------------------------------------------
+
+proc bad(text, more := "") { raise("FormulaError", more == "" ? text : f"{text}\n{more}") }
+
+alloc p := {b: to_bytes([]), n: 0, r: 0, c: 0, way: none, deep: 0}
+alloc i := 0
+alloc b := to_bytes([])
+alloc n := 0
+alloc base_r := 0
+alloc base_c := 0
+alloc how := none
+alloc deep := 0
+alloc ods := false
+
+# The tree of a formula without its "=", for the cell in row r and column c.
+# Raises a FormulaError with a sentence for the user (to be given to told()).
+proc parse(text, r, c, way) {
+    b := string_bytes(text)
+    n := length(b)
+    i := 0
+    base_r := r
+    base_c := c
+    how := way
+    ods := way.kind == "ods"
+    deep := 0
+    blanks()
+    if i >= n { bad("There is nothing to work out.") }
+    alloc tree := sum(1)
+    blanks()
+    if i < n {
+        if b[i] == 41 { bad("There is a \")\" too many.") }
+        bad("\"{1}\" means nothing here.", sign_here())
+    }
+    return tree
+}
+# The sentence of a FormulaError and what goes into its {1}: ["...", part or ""].
+proc told(e) {
+    alloc s := e[length("FormulaError: "):]
+    alloc at := str_find(s, "\n")
+    return at < 0 ? [s, ""] : [s[:at], s[at + 1:]]
+}
+
+proc blanks() {
+    loop i < n and (b[i] == 32 or b[i] == 10 or b[i] == 13 or b[i] == 9 or b[i] == 0xC2 and i + 1 < n and b[i + 1] == 0xA0) { i += b[i] == 0xC2 ? 2 : 1 }
+    return none
+}
+# The letter that stands here, for a message.
+proc sign_here() {
+    alloc end := i + 1
+    loop end < n and (b[end] & 0xC0) == 0x80 { end += 1 }
+    return bytes_to_string(b[i:end])
+}
+proc is_digit(c) { return c >= 48 and c <= 57 }
+proc is_letter(c) { return c >= 97 and c <= 122 or c >= 65 and c <= 90 or c == 95 or c == 92 or c >= 128 }
+proc in_name(c) { return is_letter(c) or is_digit(c) or c == 46 or c == 63 }
+
+# Which of SIGNS stands here and binds at least as strongly as `least`: its number, or -1.
+proc sign_at(least) {
+    if i >= n { return -1 }
+    alloc c := b[i]
+    alloc k := -1
+    if c == 43 { k := 0 } elif c == 45 { k := 1 } elif c == 42 { k := 2 } elif c == 47 { k := 3 } elif c == 94 { k := 4 } elif c == 38 { k := 5 } elif c == 61 { k := 6 } elif c == 60 {
+        k := i + 1 < n and b[i + 1] == 62 ? 7 : (i + 1 < n and b[i + 1] == 61 ? 9 : 8)
+    } elif c == 62 {
+        k := i + 1 < n and b[i + 1] == 61 ? 11 : 10
+    } elif c == 0xC3 and i + 1 < n and (b[i + 1] == 0x97 or b[i + 1] == 0xB7) {
+        k := b[i + 1] == 0x97 ? 2 : 3                              # × and ÷
+    } elif c == 0xE2 and i + 2 < n and b[i + 1] == 0x88 and b[i + 2] == 0x92 {
+        k := 1                                                     # −
+    } elif c == 0xE2 and i + 2 < n and b[i + 1] == 0x89 and b[i + 2] in [0xA0, 0xA4, 0xA5] {
+        k := b[i + 2] == 0xA0 ? 7 : (b[i + 2] == 0xA4 ? 9 : 11)    # ≠ ≤ ≥
+    }
+    return k >= 0 and BINDS[k] >= least ? k : -1
+}
+proc sign_length(k) {
+    alloc c := b[i]
+    return c == 0xC3 ? 2 : (c == 0xE2 ? 3 : (k == 7 or k == 9 or k == 11 ? 2 : 1))
+}
+
+proc sum(least) {
+    alloc left := part()
+    loop true {
+        blanks()
+        alloc k := sign_at(least)
+        if k < 0 { return left }
+        i += sign_length(k)
+        alloc right := sum(BINDS[k] + 1)
+        left := [SUM + k, left, right]
+    }
+}
+# One side of a sign: with what stands before and behind it.
+proc part() {
+    blanks()
+    if i >= n { bad("Something is missing at the end.") }
+    alloc c := b[i]
+    alloc out := none
+    if c == 45 or c == 43 or c == 0xE2 and sign_at(1) == 1 {
+        deep += 1
+        if deep > DEEPEST { bad("There are too many brackets.") }
+        i += c == 0xE2 ? 3 : 1
+        out := [c == 43 ? PLUS : MINUS, part()]
+        deep -= 1
+        return out
+    }
+    if c == 64 {
+        i += 1
+        return percents([ONE, joined()])
+    }
+    return percents(joined())
+}
+proc percents(tree) {
+    loop true {
+        blanks()
+        if i >= n or b[i] != 37 { return tree }
+        i += 1
+        tree := [PERCENT, tree]
+    }
+}
+# What makes one area out of two: ":", a blank, and in files of ODF "~" and "!".
+proc joined() {
+    alloc left := spanned()
+    loop true {
+        alloc at := i
+        blanks()
+        if i >= n { return left }
+        if ods {
+            if b[i] == 33 {
+                i += 1
+                left := [CROSS, left, spanned()]
+                continue
+            }
+            if b[i] == 126 {
+                i += 1
+                alloc right := spanned()
+                left := left[0] == BOTH ? [BOTH, [*left[1], right]] : [BOTH, [left, right]]
+                continue
+            }
+            return left
+        }
+        # A blank between two areas means what they have in common.
+        if i > at and is_area(left) and (is_letter(b[i]) or b[i] == 36 or b[i] == 39 or b[i] == 40) {
+            left := [CROSS, left, spanned()]
+            continue
+        }
+        return left
+    }
+}
+proc is_area(t) { return t[0] in [CELL, CELLS, NAMED, SPAN, CROSS, SPILLED] or t[0] == ROUND and is_area(t[1]) }
+proc spanned() {
+    alloc left := item()
+    loop true {
+        if i < n and b[i] == 35 and not ods and is_area(left) {
+            i += 1
+            left := [SPILLED, left]
+            continue
+        }
+        alloc at := i
+        blanks()
+        if i < n and b[i] == 58 {
+            i += 1
+            blanks()
+            left := [SPAN, left, item()]
+            continue
+        }
+        i := at
+        return left
+    }
+}
+
+proc item() {
+    blanks()
+    if i >= n { bad("Something is missing at the end.") }
+    alloc c := b[i]
+    if c == 34 { return [WORD, quoted(34)] }
+    if c == 40 { return bracket() }
+    if c == 123 { return list_of() }
+    if c == 35 { return error_here() }
+    if ods and c == 91 { return ods_area() }
+    if is_digit(c) or c == 46 or c == 44 and how.point == "," and i + 1 < n and is_digit(b[i + 1]) {
+        if not ods {
+            alloc rows := whole_rows(OWN)
+            if rows != none { return rows }
+        }
+        return [NUMBER, number_here()]
+    }
+    if c == 36 or c == 39 or c == 91 or is_letter(c) { return word_here() }
+    if c == 41 { bad("There is nothing in the brackets.") }
+    alloc k := sign_at(1)
+    if k >= 0 { bad("There is no number before \"{1}\".", SIGNS[k]) }
+    bad("\"{1}\" means nothing here.", sign_here())
+}
+# "with ""quotes"" in it": from here to behind the last one.
+proc quoted(mark) {
+    alloc out := []
+    alloc from := i + 1
+    i += 1
+    loop true {
+        if i >= n { bad(mark == 34 ? "A text has no \" at its end." : "The name of a sheet has no ' at its end.") }
+        if b[i] == mark {
+            if i + 1 < n and b[i + 1] == mark {
+                append(out, bytes_to_string(b[from:i + 1]))
+                i += 2
+                from := i
+                continue
+            }
+            append(out, bytes_to_string(b[from:i]))
+            i += 1
+            return length(out) == 1 ? out[0] : list_join(out, "")
+        }
+        i += 1
+    }
+}
+proc bracket() {
+    deep += 1
+    if deep > DEEPEST { bad("There are too many brackets.") }
+    i += 1
+    alloc one := sum(1)
+    blanks()
+    if not ods and i < n and b[i] == ascii(how.between) {
+        # (A1:A3,C1): several areas
+        alloc all := [one]
+        loop i < n and b[i] == ascii(how.between) {
+            i += 1
+            append(all, sum(1))
+            blanks()
+        }
+        one := [BOTH, all]
+    }
+    close()
+    deep -= 1
+    return [ROUND, one]
+}
+# A ")" that is missing at the very end is added for whoever types.
+proc close() {
+    blanks()
+    if i >= n {
+        if how.kind != "typed" { bad("Something is missing at the end.") }
+        return none
+    }
+    if b[i] != 41 { bad("\"{1}\" means nothing here.", sign_here()) }
+    i += 1
+    return none
+}
+proc number_here() {
+    alloc from := i
+    loop i < n and is_digit(b[i]) { i += 1 }
+    alloc s := bytes_to_string(b[from:i])
+    if i < n and b[i] == ascii(how.point) or how.point == "," and i + 1 < n and b[i] == 46 and is_digit(b[i + 1]) {
+        i += 1
+        from := i
+        loop i < n and is_digit(b[i]) { i += 1 }
+        s += "." + bytes_to_string(b[from:i])
+    }
+    if s == "." { bad("A number has one point, and digits.") }
+    if i < n and (b[i] | 32) == 101 {
+        alloc k := i + 1
+        if k < n and (b[k] == 43 or b[k] == 45) { k += 1 }
+        if k < n and is_digit(b[k]) {
+            loop k < n and is_digit(b[k]) { k += 1 }
+            s += "e" + bytes_to_string(b[i + 1 + (b[i + 1] == 43 ? 1 : 0):k])
+            i := k
+        }
+    }
+    if i < n and (is_letter(b[i]) or b[i] == 46) { bad("A number has one point, and digits.") }
+    alloc x := float(s)
+    if x - x != 0.0 { bad("The number is too large.") }
+    return x
+}
+alloc WRONGS := ["#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#SPILL!", "#CALC!", "#CIRCULAR!"]
+proc error_here() {
+    for name in WRONGS {
+        alloc m := length(name)
+        if i + m <= n and str.to_upper(bytes_to_string(b[i:i + m])) == name {
+            i += m
+            # what is left of an area of a sheet that has gone: #REF!A1
+            if name == "#REF!" { word_end() }
+            return [WRONG, v.ERRORS[name]]
+        }
+    }
+    bad("\"{1}\" means nothing here.", "#")
+}
+proc word_end() {
+    loop i < n and (in_name(b[i]) or b[i] == 36 or b[i] == 58 and i + 1 < n and (in_name(b[i + 1]) or b[i + 1] == 36)) { i += 1 }
+    return none
+}
+proc list_of() {
+    i += 1
+    alloc items := []
+    alloc rows := 1
+    alloc columns := 0
+    alloc across := ascii(how.columns)
+    alloc down := ascii(how.rows)
+    alloc k := 0
+    loop true {
+        blanks()
+        if i >= n { bad("Something is missing at the end.") }
+        alloc c := b[i]
+        alloc below := false
+        if c == 45 or c == 43 {
+            below := c == 45
+            i += 1
+            blanks()
+            c := i < n ? b[i] : 0
+        }
+        if c == 34 {
+            append(items, quoted(34))
+        } elif c == 35 {
+            append(items, error_here()[1])
+        } elif is_digit(c) or c == 46 or c == ascii(how.point) and i + 1 < n and is_digit(b[i + 1]) {
+            alloc x := number_here()
+            append(items, below ? 0.0 - x : x)
+        } elif is_letter(c) {
+            alloc from := i
+            loop i < n and is_letter(b[i]) { i += 1 }
+            alloc word := str.to_upper(bytes_to_string(b[from:i]))
+            if word != "TRUE" and word != "FALSE" { bad("Only numbers and texts can stand in a list.") }
+            append(items, word == "TRUE")
+            # of:={TRUE()}
+            if i + 1 < n and b[i] == 40 and b[i + 1] == 41 { i += 2 }
+        } elif c == across or c == down or c == 125 {
+            append(items, none)
+        } else {
+            bad("Only numbers and texts can stand in a list.")
+        }
+        k += 1
+        blanks()
+        if i >= n { bad("Something is missing at the end.") }
+        c := b[i]
+        i += 1
+        if c == across or c == 44 and how.kind == "typed" and how.point == "." { continue }
+        if c != down and c != 125 { bad("Only numbers and texts can stand in a list.") }
+        if columns == 0 { columns := k }
+        if k != columns { bad("The rows of a list have to be equally long.") }
+        if c == 125 { return [LIST, rows, columns, items] }
+        rows += 1
+        k := 0
+    }
+}
+
+# The place of a corner: from the cell the formula is in, or from the start of the sheet.
+proc corner(cell, at) {
+    # cell: [r, c, where it ends]
+    alloc fixed := 0
+    if b[at] == 36 { fixed := COLUMN }
+    alloc k := cell[2] - 1
+    loop is_digit(b[k]) { k -= 1 }
+    if b[k] == 36 { fixed |= ROW }
+    return [(fixed & ROW) != 0 ? cell[0] : cell[0] - base_r, (fixed & COLUMN) != 0 ? cell[1] : cell[1] - base_c, fixed]
+}
+# Does a word go on behind this place? Then A1 was not a cell but the start of a name.
+proc ends_at(at) { return at >= n or not (in_name(b[at]) or b[at] == 40 or b[at] == 33 or b[at] == 91) }
+
+# A cell or an area that begins here, without its sheet; or none.
+proc area_here(sheet) {
+    alloc one := v.read_cell(b, i)
+    if one != none {
+        if not ends_at(one[2]) { return none }
+        alloc a := corner(one, i)
+        i := one[2]
+        if i < n and b[i] == 58 {
+            alloc two := v.read_cell(b, i + 1)
+            if two != none and ends_at(two[2]) {
+                alloc z := corner(two, i + 1)
+                i := two[2]
+                return cells_of(sheet, one, a, two, z)
+            }
+        }
+        return [CELL, sheet, a[0], a[1], a[2]]
+    }
+    alloc columns := whole_columns(sheet)
+    if columns != none { return columns }
+    return whole_rows(sheet)
+}
+# Corners in the order in which they lie.
+proc cells_of(sheet, one, a, two, z) {
+    alloc fixed := 0
+    alloc rows := one[0] <= two[0] ? [a[0], a[2] & ROW, z[0], z[2] & ROW] : [z[0], z[2] & ROW, a[0], a[2] & ROW]
+    alloc columns := one[1] <= two[1] ? [a[1], a[2] & COLUMN, z[1], z[2] & COLUMN] : [z[1], z[2] & COLUMN, a[1], a[2] & COLUMN]
+    fixed := rows[1] | columns[1] | rows[3] << 2 | columns[3] << 2
+    return [CELLS, sheet, rows[0], columns[0], rows[2], columns[2], fixed]
+}
+# "$A": [column, is it fixed, where it ends], or none.
+proc column_at(at) {
+    alloc fixed := at < n and b[at] == 36
+    if fixed { at += 1 }
+    alloc c := 0
+    alloc from := at
+    loop at < n and ((b[at] | 32) >= 97 and (b[at] | 32) <= 122 and b[at] >= 65) and at - from < 4 {
+        c := c * 26 + (b[at] | 32) - 96
+        at += 1
+    }
+    return at == from or c > v.COLUMNS ? none : [c - 1, fixed, at]
+}
+proc row_at(at) {
+    alloc fixed := at < n and b[at] == 36
+    if fixed { at += 1 }
+    alloc r := 0
+    alloc from := at
+    loop at < n and is_digit(b[at]) and at - from < 8 {
+        r := r * 10 + b[at] - 48
+        at += 1
+    }
+    return at == from or r == 0 or r > v.ROWS ? none : [r - 1, fixed, at]
+}
+# Up to here nothing was read yet, so none may be given back at any point.
+proc whole_columns(sheet) {
+    alloc a := column_at(i)
+    if a == none or a[2] >= n or b[a[2]] != 58 { return none }
+    alloc from := a[2] + 1
+    if ods and from < n and b[from] == 46 { from += 1 }
+    alloc z := column_at(from)
+    if z == none or not ends_at(z[2]) { return none }
+    i := z[2]
+    if a[0] > z[0] { [a, z] := [z, a] }
+    return [CELLS, sheet, 0, a[1] ? a[0] : a[0] - base_c, v.ROWS - 1, z[1] ? z[0] : z[0] - base_c, ALL_ROWS | ROW | ROW2 | (a[1] ? COLUMN : 0) | (z[1] ? COLUMN2 : 0)]
+}
+proc whole_rows(sheet) {
+    alloc a := row_at(i)
+    if a == none or a[2] >= n or b[a[2]] != 58 { return none }
+    alloc from := a[2] + 1
+    if ods and from < n and b[from] == 46 { from += 1 }
+    alloc z := row_at(from)
+    if z == none or not ends_at(z[2]) { return none }
+    i := z[2]
+    if a[0] > z[0] { [a, z] := [z, a] }
+    return [CELLS, sheet, a[1] ? a[0] : a[0] - base_r, 0, z[1] ? z[0] : z[0] - base_r, v.COLUMNS - 1, ALL_COLUMNS | COLUMN | COLUMN2 | (a[1] ? ROW : 0) | (z[1] ? ROW2 : 0)]
+}
+
+# A word: a cell, a function, TRUE, a name, or a sheet with a "!" behind it.
+proc word_here() {
+    alloc from := i
+    if b[i] == 39 or b[i] == 91 { return on_sheet() }
+    alloc here := area_here(OWN)
+    if here != none { return here }
+    if b[i] == 36 { bad("\"{1}\" means nothing here.", "$") }
+    loop i < n and in_name(b[i]) { i += 1 }
+    # Sheet1!A1 and Sheet1:Sheet3!A1
+    alloc k := i
+    if k < n and b[k] == 58 {
+        k += 1
+        loop k < n and in_name(b[k]) { k += 1 }
+    }
+    if k < n and b[k] == 33 and not ods {
+        i := from
+        return on_sheet()
+    }
+    alloc word := bytes_to_string(b[from:i])
+    if i < n and b[i] == 91 { return in_table(word) }
+    alloc at := i
+    blanks()
+    if i < n and b[i] == 40 { return call(word) }
+    i := at
+    alloc big := str.to_upper(word)
+    if big == "TRUE" or big == "FALSE" { return [TRUTH, big == "TRUE"] }
+    # _xlnm.Print_Area and the like
+    return [NAMED, word]
+}
+# 'My sheet'!A1, Sheet1:Sheet3!A1, or [2]Sheet1!A1 for one in another file.
+proc on_sheet() {
+    alloc from := i
+    alloc name := ""
+    alloc last := ""
+    if b[i] == 39 {
+        name := quoted(39)
+        if i >= n or b[i] != 33 { bad("\"{1}\" means nothing here.", "'") }
+        # 'One:Three'!A1
+        alloc at := str_find(name, ":")
+        if at > 0 and str_find(name, "[") < 0 {
+            last := name[at + 1:]
+            name := name[:at]
+        }
+    } else {
+        loop i < n and b[i] != 33 and (in_name(b[i]) or b[i] == 91 or b[i] == 93 or b[i] == 45) { i += 1 }
+        name := bytes_to_string(b[from:i])
+        if i < n and b[i] == 58 {
+            alloc second := i + 1
+            loop i < n and b[i] != 33 { i += 1 }
+            last := bytes_to_string(b[second:i])
+        }
+        if i >= n or b[i] != 33 { bad("\"{1}\" means nothing here.", "[") }
+    }
+    i += 1
+    if str_find(name, "[") >= 0 {
+        # somewhere in another file
+        if i < n and b[i] == 35 { error_here() } else { word_end() }
+        return [FAR, bytes_to_string(b[from:i])]
+    }
+    alloc id := how.sheets(name)
+    if id == none { bad("There is no sheet called \"{1}\".", name) }
+    alloc sheet := id
+    if last != "" {
+        alloc id2 := how.sheets(last)
+        if id2 == none { bad("There is no sheet called \"{1}\".", last) }
+        sheet := [id, id2]
+    }
+    if i < n and b[i] == 35 { return error_here() }
+    alloc here := area_here(sheet)
+    if here != none { return here }
+    # a name that belongs to one sheet
+    from := i
+    loop i < n and in_name(b[i]) { i += 1 }
+    if i == from { bad("Something is missing behind the name of the sheet.") }
+    return [NAMED, bytes_to_string(b[from:i]), id]
+}
+# Table1[Price] and the like: the program knows where the table is.
+proc in_table(word) {
+    alloc from := i
+    alloc open := 0
+    loop i < n {
+        if b[i] == 39 { i += 1 } elif b[i] == 91 { open += 1 } elif b[i] == 93 {
+            open -= 1
+            if open == 0 { break }
+        }
+        i += 1
+    }
+    if i >= n { bad("Something is missing at the end.") }
+    i += 1
+    alloc area := how.tables == none ? none : how.tables(word, bytes_to_string(b[from + 1:i - 1]), base_r, base_c)
+    if area == none { bad("There is no table called \"{1}\".", word) }
+    return area
+}
+proc call(word) {
+    deep += 1
+    if deep > DEEPEST { bad("There are too many brackets.") }
+    alloc name := str.to_upper(word)
+    for front in ["_XLFN.", "_XLWS.", "COM.MICROSOFT.", "ORG.LIBREOFFICE.", "ORG.OPENOFFICE.", "COM.SUN.STAR.SHEET.ADDIN.ANALYSIS.GET"] {
+        if str.starts_with(name, front) {
+            name := name[length(front):]
+            word := word[length(front):]
+        }
+    }
+    i += 1
+    alloc list := []
+    blanks()
+    alloc between := ascii(how.between)
+    alloc closed := false
+    if i < n and b[i] == 41 {
+        i += 1
+        closed := true
+    }
+    loop not closed {
+        blanks()
+        if i >= n or b[i] == 41 or b[i] == between or b[i] == 59 {
+            append(list, [NOTHING, none])
+        } else {
+            append(list, sum(1))
+        }
+        blanks()
+        if i < n and (b[i] == between or b[i] == 59) {
+            i += 1
+            if i >= n { bad("Something is missing at the end.") }
+            continue
+        }
+        close()
+        closed := true
+    }
+    deep -= 1
+    alloc k := entry_named(name)
+    if k < 0 {
+        if (name == "TRUE" or name == "FALSE") and length(list) == 0 { return [TRUTH, name == "TRUE"] }
+        return [STRANGE, word, list]
+    }
+    alloc e := entries[k]
+    if length(list) < e[1] or length(list) > e[2] { bad("\"{1}\" does not take so many arguments, or needs more.", e[0]) }
+    return [CALL, k, list]
+}
+
+# --- as files of ODF write them ------------------------------------------------------------------
+
+# [.A1], [.A1:.B2], [$'My sheet'.$A$1], [.A:.C], ['file:///x.ods'#$Sheet1.A1]
+proc ods_area() {
+    alloc from := i
+    i += 1
+    alloc end := i
+    alloc inside := false
+    loop end < n and (inside or b[end] != 93) {
+        if b[end] == 39 { inside := not inside }
+        end += 1
+    }
+    if end >= n { bad("Something is missing at the end.") }
+    alloc whole := bytes_to_string(b[from:end + 1])
+    if str_find(whole, "'#") >= 0 {
+        i := end + 1
+        return [FAR, whole]
+    }
+    if str_find(whole, "#REF!") >= 0 {
+        i := end + 1
+        return [WRONG, v.REF]
+    }
+    alloc sheet := ods_sheet()
+    if sheet == none {
+        i := end + 1
+        return [WRONG, v.REF]
+    }
+    alloc columns := whole_columns(sheet)
+    if columns == none { columns := whole_rows(sheet) }
+    if columns != none {
+        if i != end { bad("\"{1}\" means nothing here.", "[") }
+        i := end + 1
+        return columns
+    }
+    alloc one := v.read_cell(b, i)
+    if one == none { bad("\"{1}\" means nothing here.", "[") }
+    alloc a := corner(one, i)
+    i := one[2]
+    alloc out := [CELL, sheet, a[0], a[1], a[2]]
+    if b[i] == 58 {
+        i += 1
+        alloc sheet2 := ods_sheet()
+        alloc two := v.read_cell(b, i)
+        if two == none { bad("\"{1}\" means nothing here.", "[") }
+        alloc z := corner(two, i)
+        i := two[2]
+        out := cells_of(sheet2 == OWN or sheet2 == none or sheet2 == sheet ? sheet : [sheet, sheet2], one, a, two, z)
+    }
+    if i != end { bad("\"{1}\" means nothing here.", "[") }
+    i := end + 1
+    return out
+}
+# The sheet before the "."; none for one that is not there.
+proc ods_sheet() {
+    if b[i] == 46 {
+        i += 1
+        return OWN
+    }
+    if b[i] == 36 { i += 1 }
+    alloc name := ""
+    if b[i] == 39 {
+        name := quoted(39)
+    } else {
+        alloc from := i
+        loop i < n and b[i] != 46 and b[i] != 93 { i += 1 }
+        name := bytes_to_string(b[from:i])
+    }
+    if i >= n or b[i] != 46 { bad("\"{1}\" means nothing here.", "[") }
+    i += 1
+    return how.sheets(name)
+}
+
+# --- writing --------------------------------------------------------------------------------------
+
+alloc NEW := {}                    # functions that Excel writes with a prefix: name -> prefix
+alloc ODS := {}                    # and those that ODF calls otherwise
+
+# The formula of the cell in row r and column c, without its "=".
+proc print(tree, r, c, way) {
+    alloc out := []
+    write(tree, r, c, way, out)
+    return list_join(out, "")
+}
+proc write(t, r, c, way, out) {
+    alloc k := t[0]
+    if k >= SUM {
+        write(t[1], r, c, way, out)
+        append(out, SIGNS[k - SUM])
+        return write(t[2], r, c, way, out)
+    }
+    if k == CELL or k == CELLS { return write_area(t, r, c, way, out) }
+    if k == NUMBER {
+        alloc s := v.plain_number(t[1], 17)
+        if way.point == "," { s := str.replace_all(s, ".", ",") }
+        return append(out, s)
+    }
+    if k == WORD { return append(out, "\"" + str.replace_all(t[1], "\"", "\"\"") + "\"") }
+    if k == TRUTH { return append(out, (t[1] ? "TRUE" : "FALSE") + (way.kind == "ods" ? "()" : "")) }
+    if k == WRONG { return append(out, t[1][1]) }
+    if k == NOTHING { return none }
+    if k == NAMED {
+        if length(t) > 2 and way.kind != "ods" { append(out, sheet_front(t[2], way)) }
+        return append(out, t[1])
+    }
+    if k == CALL or k == STRANGE {
+        alloc name := k == CALL ? entries[t[1]][0] : t[1]
+        if way.kind == "xlsx" and has_key(NEW, name) { append(out, NEW[name]) }
+        if way.kind == "ods" and has_key(ODS, name) { name := ODS[name] }
+        append(out, name)
+        append(out, "(")
+        for i, a in t[2] {
+            if i > 0 { append(out, way.between) }
+            write(a, r, c, way, out)
+        }
+        return append(out, ")")
+    }
+    if k == ROUND {
+        append(out, "(")
+        write(t[1], r, c, way, out)
+        return append(out, ")")
+    }
+    if k == MINUS or k == PLUS or k == ONE {
+        if k != ONE or way.kind == "typed" { append(out, k == MINUS ? "-" : (k == PLUS ? "+" : "@")) }
+        return write(t[1], r, c, way, out)
+    }
+    if k == PERCENT or k == SPILLED {
+        write(t[1], r, c, way, out)
+        return append(out, k == PERCENT ? "%" : "#")
+    }
+    if k == LIST {
+        append(out, "{")
+        for i, x in t[3] {
+            if i > 0 { append(out, i % t[2] == 0 ? way.rows : way.columns) }
+            alloc one := [WORD, x]
+            alloc kind := type_of(x)
+            if kind == 0 { continue }
+            if kind != 4 { one := [kind == 1 ? TRUTH : (kind == 5 ? WRONG : NUMBER), x] }
+            write(one, r, c, way, out)
+        }
+        return append(out, "}")
+    }
+    if k == SPAN or k == CROSS {
+        write(t[1], r, c, way, out)
+        append(out, k == SPAN ? ":" : (way.kind == "ods" ? "!" : " "))
+        return write(t[2], r, c, way, out)
+    }
+    if k == BOTH {
+        for i, a in t[1] {
+            if i > 0 { append(out, way.kind == "ods" ? "~" : way.between) }
+            write(a, r, c, way, out)
+        }
+        return none
+    }
+    if k == FAR { return append(out, t[1]) }
+    raise(f"formula.write: {k}")
+}
+
+proc plain_name(name) {
+    alloc b := string_bytes(name)
+    if length(b) == 0 or is_digit(b[0]) { return false }
+    for c in b { if not in_name(c) or c == 92 or c == 63 { return false } }
+    # one that looks like a cell, or like R1C1
+    if v.read_cell(b, 0) != none { return false }
+    return not (str.to_upper(name) in ["TRUE", "FALSE", "R", "C", "RC"])
+}
+proc quoted_name(name, all) { return plain_name(name) and all == "" ? name : "'" + str.replace_all(name + all, "'", "''") + "'" }
+proc sheet_front(sheet, way) {
+    if sheet == OWN { return "" }
+    if type_of(sheet) == 5 {
+        alloc one := way.sheets(sheet[0])
+        alloc two := way.sheets(sheet[1])
+        if one == none or two == none { return "#REF!" }
+        return quoted_name(one, plain_name(one) and plain_name(two) ? "" : ":" + two) + (plain_name(one) and plain_name(two) ? ":" + two : "") + "!"
+    }
+    alloc name := way.sheets(sheet)
+    return name == none ? "#REF!" : quoted_name(name, "") + "!"
+}
+proc write_area(t, r, c, way, out) {
+    alloc one := t[0] == CELL
+    alloc fixed := one ? t[4] : t[6]
+    alloc r0 := (fixed & ROW) != 0 ? t[2] : t[2] + r
+    alloc c0 := (fixed & COLUMN) != 0 ? t[3] : t[3] + c
+    alloc r1 := one ? r0 : ((fixed & ROW2) != 0 ? t[4] : t[4] + r)
+    alloc c1 := one ? c0 : ((fixed & COLUMN2) != 0 ? t[5] : t[5] + c)
+    if r0 < 0 or c0 < 0 or r1 >= v.ROWS or c1 >= v.COLUMNS or r1 < 0 or c1 < 0 or r0 >= v.ROWS or c0 >= v.COLUMNS { return append(out, way.kind == "ods" ? "[.#REF!]" : "#REF!") }
+    alloc columns := (fixed & ALL_COLUMNS) == 0
+    alloc rows := (fixed & ALL_ROWS) == 0
+    alloc a := (columns ? ((fixed & COLUMN) != 0 ? "$" : "") + v.column_name(c0) : "") + (rows ? ((fixed & ROW) != 0 ? "$" : "") + f"{r0 + 1}" : "")
+    alloc z := one ? "" : (columns ? ((fixed & COLUMN2) != 0 ? "$" : "") + v.column_name(c1) : "") + (rows ? ((fixed & ROW2) != 0 ? "$" : "") + f"{r1 + 1}" : "")
+    if way.kind == "ods" {
+        if t[1] == OWN { return append(out, one ? f"[.{a}]" : f"[.{a}:.{z}]") }
+        alloc first := type_of(t[1]) == 5 ? t[1][0] : t[1]
+        alloc name := way.sheets(first)
+        alloc name2 := type_of(t[1]) == 5 ? way.sheets(t[1][1]) : none
+        if name == none { return append(out, "[.#REF!]") }
+        alloc last := name2 == none ? "" : "$" + quoted_name(name2, "")
+        return append(out, one and name2 == none ? f"[${quoted_name(name, "")}.{a}]" : f"[${quoted_name(name, "")}.{a}:{last}.{one ? a : z}]")
+    }
+    append(out, sheet_front(t[1], way))
+    return append(out, one ? a : f"{a}:{z}")
+}
+
+# --- moving -------------------------------------------------------------------------------------
+
+# The same formula where cells have moved. `where` is given each cell or area as
+# [sheet, r0, c0, r1, c1] and tells where it is now in the same way, or none when it
+# has gone; `sheet` is that of the formula, which goes from (r, c) to (r2, c2) on
+# `sheet2`. The same tree comes back when nothing in it is different.
+proc moved(t, sheet, r, c, sheet2, r2, c2, where) {
+    alloc k := t[0]
+    if k == CELL or k == CELLS {
+        if type_of(t[1]) == 5 { return t }
+        alloc one := k == CELL
+        alloc fixed := one ? t[4] : t[6]
+        alloc a := (fixed & ROW) != 0 ? t[2] : t[2] + r
+        alloc x := (fixed & COLUMN) != 0 ? t[3] : t[3] + c
+        alloc z := one ? a : ((fixed & ROW2) != 0 ? t[4] : t[4] + r)
+        alloc y := one ? x : ((fixed & COLUMN2) != 0 ? t[5] : t[5] + c)
+        alloc id := t[1] == OWN ? sheet : t[1]
+        alloc to := where([id, a, x, z, y], fixed)
+        if to == none { return [WRONG, v.REF] }
+        alloc front := t[1] == OWN and to[0] == sheet2 ? OWN : to[0]
+        alloc a2 := (fixed & ROW) != 0 ? to[1] : to[1] - r2
+        alloc x2 := (fixed & COLUMN) != 0 ? to[2] : to[2] - c2
+        if one {
+            if front == t[1] and a2 == t[2] and x2 == t[3] { return t }
+            return [CELL, front, a2, x2, fixed]
+        }
+        alloc z2 := (fixed & ROW2) != 0 ? to[3] : to[3] - r2
+        alloc y2 := (fixed & COLUMN2) != 0 ? to[4] : to[4] - c2
+        if front == t[1] and a2 == t[2] and x2 == t[3] and z2 == t[4] and y2 == t[5] { return t }
+        return [CELLS, front, a2, x2, z2, y2, fixed]
+    }
+    if k <= NAMED or k == LIST or k == FAR { return t }
+    if k == CALL or k == STRANGE or k == BOTH {
+        alloc list := k == BOTH ? t[1] : t[2]
+        alloc new := none
+        for i, a in list {
+            alloc b := moved(a, sheet, r, c, sheet2, r2, c2, where)
+            if new == none and not is_same(a, b) { new := list[:] }
+            if new != none { new[i] := b }
+        }
+        if new == none { return t }
+        return k == BOTH ? [BOTH, new] : [k, t[1], new]
+    }
+    alloc a := moved(t[1], sheet, r, c, sheet2, r2, c2, where)
+    if length(t) == 2 { return is_same(a, t[1]) ? t : [k, a] }
+    alloc b := moved(t[2], sheet, r, c, sheet2, r2, c2, where)
+    return is_same(a, t[1]) and is_same(b, t[2]) ? t : [k, a, b]
+}
+# Whether moved() has given back what it got. Trees that are equal do as well.
+proc is_same(a, b) { return a == b }
+
+# Every tree in a tree, from the outside to the inside.
+proc each(t, fn) {
+    fn(t)
+    alloc k := t[0]
+    if k <= NAMED or k == LIST or k == FAR { return none }
+    if k == CALL or k == STRANGE or k == BOTH {
+        for a in k == BOTH ? t[1] : t[2] { each(a, fn) }
+        return none
+    }
+    each(t[1], fn)
+    if length(t) > 2 { each(t[2], fn) }
+    return none
+}
