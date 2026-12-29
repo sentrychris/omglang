@@ -192,6 +192,19 @@ Files of the kernel
 - The code for this is x86-64. `kernel/arm` joins the file as well, finds no such processor and
   stays at HLT; names in it must not be those of `kernel/arm/heat.omg`.
 
+## How bright the screen is (K48)
+
+- `tools/power/light.omg` sets it by the registers of Intel's graphics or by the tables, and hears
+  the keys ([how](../../tools/power/README.md#the-light-of-the-screen)). **No real screen has done
+  it.**
+- What to look for in the laptop's report: in `power.log` a line `the light of the screen: 48000 of
+  96000, board A082`. The second number is how long the wave is. "nobody knows the board" or "and
+  it is off" says why there is no sun in the bar. When the sun is there and the screen does not
+  change, it is told over its data line (AUX), and Linux's `intel_dp_aux_backlight.c` says how.
+- When the sun works and the notebook's keys do not: `omg-power` hears them as the event of a
+  display, 0x86 and 0x87. The tables of the first laptop send it only when their `DID1` is 0x400,
+  which comes from the list in the OpRegion that `tell_displays` fills.
+
 ## What comes next, in this order
 
 1. On [the first laptop](disks-and-devices.md#the-first-laptop), which runs it: the last words and
@@ -205,5 +218,5 @@ Files of the kernel
 4. `(deleted)` in `/proc/N/exe` and `cwd`; a core file for those who set `ulimit -c` while
    `omg-crash` is the reader; a help page for `omg-crash`.
 5. K48: what [the first laptop](disks-and-devices.md#the-first-laptop) says about the deeper idle
-   states and the processor's speed (below), and the keys for the brightness.
+   states, the processor's speed and the brightness (below).
 6. Storms with `pti=on` on several cores, and one with core files, as parts of `os-boot`.
