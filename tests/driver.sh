@@ -715,6 +715,19 @@ there is no option '-c'; did you mean 'omg -e'?
 there is no option '-x'; 'omg --help' lists them
 '.' is a folder, not a program" "$(tr -d '\r' <<< "$meant_out")"
 
+# A proc called main begins by itself in C, Go, Rust and Java.
+main_said() {
+    printf '%b' "$1" > "$TMPDIR_TEST/main_said.omg"
+    "$OMG_NATIVE" ${2:-} "$TMPDIR_TEST/main_said.omg" 2>&1 | tr -d '\r'
+}
+MAIN_ALONE="omg: main() does not start by itself: call it below, in a line of its own"
+assert_eq "a main that nobody calls" "$MAIN_ALONE" "$(main_said 'import "std/str" as str\nalloc n := 1\nproc main() { emit n }\n')"
+assert_eq "the same with parameters, on the interpreter" "$MAIN_ALONE" "$(main_said 'proc main(args) { emit 1 }\nproc other() { }\n' --vm)"
+assert_eq "a main that is called" "1" "$(main_said 'proc main() { emit 1 }\nmain()\n')"
+assert_eq "a main that is called by another proc" "" "$(main_said 'proc main() { emit 1 }\nproc run() { main() }\n')"
+assert_eq "a main in a program that does something" "2" "$(main_said 'proc main() { emit 1 }\nemit 2\n')"
+assert_eq "it is said beside the output, not in it" "" "$(main_said 'proc main() { emit 1 }\n' > /dev/null; "$OMG_NATIVE" "$TMPDIR_TEST/main_said.omg" 2> /dev/null)"
+
 # === Files that are not there ==========================================
 section "Driver: a file that cannot be read or written"
 
