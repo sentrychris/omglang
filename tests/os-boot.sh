@@ -296,7 +296,7 @@ assert_contains "and with full-screen programs on it" "13 files" "$osb_build"
 # raw mode and can make any system call. That mode has no import, so what they
 # share is put in front of each.
 osb_add=()
-for osb_p in uproc ulocal ulinux ulinks usignals uavx ujobs uusers ufuzz uscreen ukmsg usound uhear ucores; do
+for osb_p in uproc ulocal ulinux ulinks usignals uavx ujobs uusers ufuzz udents uscreen ukmsg usound uhear ucores; do
     { cat tests/fixtures/os/rawlib.omg
       [ $osb_p = uhear ] && sed '1d; /^# === Playing/,$d' tests/fixtures/os/usound.omg
       tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
@@ -317,7 +317,7 @@ elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
     fail "a C program builds" "${CC:-cc} -static does not work here"
 fi
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/spawn" 2>&1)
-assert_contains "and with programs that start programs on it" "$((26 + osb_c)) files" "$osb_build"
+assert_contains "and with programs that start programs on it" "$((27 + osb_c)) files" "$osb_build"
 
 # With one that makes random system calls, for the machine of osb_storm.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ustorm.omg; } > "$OSB_W/ustorm.omg"
@@ -764,6 +764,8 @@ osb_spawn() {
     osb_expect "and those for users and permissions" "uusers" '^\[TERM\] users done$'
     osb_expect "an ordinary program cannot break out by fuzzing the system calls with hostile arguments" \
         "ufuzz" '^\[TERM\] ufuzz done rounds 12$'
+    osb_expect "getdents leaves no stale bytes behind a directory entry's name" \
+        "udents" '^\[TERM\] dents ok$'
     osb_expect "a link that image.omg made leads to its file" "cat bin/by-link" '^\[TERM\] ;;;omg$'
     if [ "$osb_c" -eq 1 ]; then
         osb_expect "a C program with its C library runs" "uclib" '^\[TERM\] the end$'
@@ -1096,7 +1098,7 @@ osb_part_spawn() {
 section "OMG-OS: programs that start programs"
 osb_spawn > "$OSB_W/spawn.res"
 osb_log="$OSB_W/spawn.log"
-osb_report spawn $((23 + osb_c))
+osb_report spawn $((24 + osb_c))
 
 osb_ran=(uproc ulocal ulinux ulinks usignals uavx ujobs)
 if [ "$osb_c" -eq 1 ]; then osb_ran+=(uclib); fi
