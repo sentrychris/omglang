@@ -27,8 +27,8 @@ long as nothing fits, programs cannot save.
 
 ## The disk is damaged
 
-When the system says that something on the disk was damaged, or a file cannot be read, type this
-in a terminal:
+When something on a disk was damaged, a message says that it should be checked. "Check" in it opens a
+terminal that asks for your password. If a file cannot be read, you can type the same yourself:
 
     admin fsck
 

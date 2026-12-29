@@ -83,7 +83,7 @@ the next free one when the pull request goes in.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| K63 | S | open | **What is left of checking disks**: the installer's "Repair" repairs damaged files by itself, and a notice in the desktop when the kernel says that a disk should be checked |
+| K63 | S | open | **What is left of checking disks**: the installer's "Repair" repairs damaged files by itself. The desktop says when a disk should be checked |
 | K51 | S | open, after K52 | **Load, beside Linux, what is left**: fio and pgbench on OMG OS and on Linux in the same machine. stress-ng is done ([how](docs/handoff/kernel.md#how-to-test)) |
 | K52 | M | taken | **Calls that Linux has and OMG OS not**: a few small ones ([list](docs/handoff/kernel.md#what-comes-next-in-this-order)), extended attributes and times of reading (both written), `io_uring`, landlock, `rseq`, `name_to_handle_at`, seccomp filters that ask another program. What programs have used, `/proc`, `/sys`, holes in files, sealed files, `splice`, terminals and locks that lend priority are done |
 | K48 | M | waits for a notebook | **Longer on the battery.** Deep idle states, the processor's speed and the brightness of the screen are done, with imitated hardware only ([ADR 58](docs/adr/0058-how-deeply-a-processor-sleeps.md), [power](tools/power/README.md)). Left is what a real notebook says: `admin omg-power compare` with the cable out, eight minutes, and whether its keys and its screen do it; then `_DSM` of the device LPS0. [The first laptop](docs/handoff/disks-and-devices.md#the-first-laptop) lost 6% of its battery in 8 minutes in which it did next to nothing |
