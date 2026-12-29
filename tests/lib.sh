@@ -466,15 +466,19 @@ test_jobs() {
 # and their counts are added to ours. The items must not need each other
 # or write to the same files. A call that ends without reporting its
 # counts (one that exits, a shell that crashes) is a failed test, and so
-# is one that takes longer than OMG_TEST_LIMIT seconds: it is ended, and
-# what it had printed and was doing is shown. A suite that has nothing
-# more to do says `end_suite`.
+# is one that takes longer than OMG_TEST_LIMIT seconds, or in which no check
+# got done for OMG_TEST_STILL seconds: it is ended, and what it had printed
+# and was doing is shown. A suite that has nothing more to do says `end_suite`.
 SIDE_PIDS=""
 SIDE_TIMES=""                          # a line for each item: seconds, name
 SIDE_REPORT="${SIDE_REPORT:-}"         # suites read this file again
 side_by_side() {
     local call="$1" jobs dir worker i item counts tests passed failed
-    local limit="${OMG_TEST_LIMIT:-1500}"
+    local limit="${OMG_TEST_LIMIT:-1500}" still="${OMG_TEST_STILL:-900}" outer="$SIDE_REPORT"
+    local look=$SECONDS told=$SECONDS
+    local -a said moved
+    # Below another one, this one has to notice first: it knows better what stands still.
+    [ -z "$outer" ] || still=$((still * 9 / 10))
     shift
     jobs=$(test_jobs)
     dir=$(mktemp -d "$TMPDIR_TEST/side.XXXXXX")
@@ -492,10 +496,7 @@ side_by_side() {
         # A worker that was killed leaves its item unfinished for good.
         until [ -e "$dir/$i/done" ]; do
             kill -0 $SIDE_PIDS 2>/dev/null || break
-            if [ -s "$dir/$i/pid" ] && [ ! -e "$dir/$i/late" ] &&
-                [ $((SECONDS - $(cat "$dir/$i/started"))) -ge "$limit" ]; then
-                end_tree "$(cat "$dir/$i/pid")" > "$dir/$i/late"
-            fi
+            [ $((SECONDS - look)) -lt 1 ] || side_watch "$@"
             sleep 0.1
         done
         cat "$dir/$i/out" 2>/dev/null
@@ -508,7 +509,7 @@ side_by_side() {
             FAIL_COUNT=$((FAIL_COUNT+failed))
             FAILED_TESTS="$FAILED_TESTS$(cat "$dir/$i/failed")"
         elif [ -e "$dir/$i/late" ]; then
-            fail "$(basename "$item") was ended after $limit seconds" "$(cat "$dir/$i/late")"
+            fail "$(basename "$item") was ended after $(cat "$dir/$i/why")" "$(cat "$dir/$i/late")"
         else
             fail "$(basename "$item") stopped before its end"
         fi
@@ -516,6 +517,36 @@ side_by_side() {
     wait $SIDE_PIDS
     SIDE_PIDS="" CHECK_AT=$SECONDS
     rm -rf "$dir"
+}
+
+# side_watch <item>...: looks at all that are at work, for the `side_by_side` that calls it, and
+# ends one that has taken too long or stands still. What a suite prints is shown only when it is done, so
+# every five minutes this says which ones are at work: when the whole run is stopped from outside, that is all
+# that is left of it.
+side_watch() {
+    local n=0 item size began why names=""
+    # Each look starts a few programs, which is slow on Windows.
+    look=$((SECONDS + (still < 60 || limit < 60 ? 0 : 14)))
+    for item in "$@"; do
+        n=$((n+1))
+        { [ -s "$dir/$n/pid" ] && [ ! -e "$dir/$n/done" ] && [ ! -e "$dir/$n/late" ]; } || continue
+        names="$names, $(basename "$item")"
+        read -r began < "$dir/$n/started"
+        size=$(cat "$dir/$n/out" "$dir/$n/alive" 2>/dev/null | wc -c)
+        if [ "$size" != "${said[n]:-}" ]; then
+            said[n]=$size moved[n]=$SECONDS
+            [ -z "$outer" ] || echo >> "$outer/alive"
+        fi
+        if [ $((SECONDS - began)) -ge "$limit" ]; then why="$limit seconds"
+        elif [ $((SECONDS - moved[n])) -ge "$still" ]; then why="$still seconds without a check"
+        else continue; fi
+        echo "$why" > "$dir/$n/why"
+        end_tree "$(cat "$dir/$n/pid")" > "$dir/$n/late"
+    done
+    if [ -z "$outer" ] && [ $((SECONDS - told)) -ge "${OMG_TEST_TELL:-300}" ]; then
+        told=$SECONDS
+        echo "  (at work after $((SECONDS / 60)) minutes: ${names#, })"
+    fi
 }
 
 # wait_for_one: until one of the programs in the background may have ended. The bash of
@@ -609,6 +640,7 @@ side_by_side_worker() {
         rm -rf "$dir/$i/tmp"
         echo $((SECONDS - $(cat "$dir/$i/started"))) > "$dir/$i/seconds"
         : > "$dir/$i/done"
+        [ -z "$outer" ] || echo >> "$outer/alive"
     done
 }
 
