@@ -193,6 +193,16 @@ server safe: not supported: a volume of LVM of the kind raid1
 server behind: damaged: what LVM has written about this disk
 Linux files: true, [The volume root is not shown (what is on it is nothing that omg-mount can read).]
 numbers: [true, true, true], 4, true" "$("$FG_W/test" volumes "$FG_W/ext2.img" 2>&1 | tr -d '\r')"
+assert_eq "which volumes of LVM can be changed, and what is written gets where it belongs" "both: [root, home]
+one without WRITE: [root]
+one that is being moved: [root]
+one with a snapshot: [root]
+one on top of the other: []
+one on top of what is hidden: []
+a group to be read: []
+of several computers: []
+of another computer: []
+8192 bytes: true, nothing beside them: true, 1" "$("$FG_W/test" volumes-written 2>&1 | tr -d '\r')"
 
 # fg_encrypted NAME IMAGE VERSION CIPHER KEY HASH KDF SECTOR PASSWORD...: with the last password
 fg_encrypted() {
@@ -638,7 +648,23 @@ for fg_pair in "root ext4" "home inline"; do
     assert_eq "LVM: every file of $fg_name is the same through the kernel" "" "$($fg_root "$FG_W/test" tree "$fg_dir/$fg_name" 2>&1 | diff "$FG_DISKS/$fg_image.txt" - | head -8)"
 done
 assert_eq "no two files have the same number" "" "$($fg_root find "$fg_dir" -type d -printf '%i\n' | sort | uniq -d | head -3)"
+# Both changed at once.
+assert_eq "volumes of LVM with --write: nothing has to be said" "" "$($fg_root "$FG_W/omg-mount" --write "$FG_W/lvm.img" 2>&1)"
+$fg_root sh -c "cp -r tools/os/foreign $fg_dir/root/ours & cp -r tools/os/foreign $fg_dir/home/ours & wait"
+assert_eq "files are the same in both" "" "$($fg_root diff -r tools/os/foreign "$fg_dir/root/ours" 2>&1 | head -3)$($fg_root diff -r tools/os/foreign "$fg_dir/home/ours" 2>&1 | head -3)"
+assert_eq "they are two disks, and their names stay" "1 1 1" \
+    "$(for fg_what in "ln $fg_dir/root/ours/README.md $fg_dir/home/README.md" "mv $fg_dir/home $fg_dir/other" "mkdir $fg_dir/new"; do $fg_root $fg_what 2>&1 | grep -c "Invalid cross-device link\|not permitted"; done | tr '\n' ' ' | sed 's/ $//')"
 $fg_root umount "$fg_dir"
+fg_gone "$FG_W/lvm.img"
+for fg_pair in "root $FG_ROOT" "home 8 9 10 11 15 16"; do
+    fg_i=0
+    rm -f "$FG_W/volume.img"
+    for fg_name in ${fg_pair#* }; do
+        dd if="$FG_W/lvm.img" of="$FG_W/volume.img" bs=1M count=1 skip=$((fg_name + 1)) seek=$fg_i conv=notrunc 2> /dev/null
+        fg_i=$((fg_i + 1))
+    done
+    assert_eq "LVM: nothing is wrong with ${fg_pair%% *}" "well" "$(fg_check volume.img)"
+done
 
 # An encrypted one. The password is in nobody's arguments, and nowhere else in /proc.
 echo secret | $fg_root "$FG_W/omg-mount" --input "$FG_W/bit-togo.img" "$fg_dir"
