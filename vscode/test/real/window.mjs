@@ -139,7 +139,16 @@ export class Window {
     /** Saves the file in front, and gives what is on the disk then. */
     async saved(file) {
         await this.key('Control+S');
-        await this.wait('the file to be saved', async () => (await this.page.locator('.tab.active.dirty').count()) === 0);
+        let pressed = Date.now();
+        await this.wait('the file to be saved', async () => {
+            if ((await this.page.locator('.tab.active.dirty').count()) === 0) return true;
+            // A key that comes while the list of commands is closing is lost.
+            if (Date.now() - pressed > 2000) {
+                await this.key('Control+S');
+                pressed = Date.now();
+            }
+            return false;
+        });
         return readFileSync(file, 'utf8');
     }
 
