@@ -1,0 +1,652 @@
+;;;omg
+
+# tools/os/foreign/ext4_space.omg
+#
+# What the writer for ext4, ext3 and ext2 (ext4_write.omg) stands on: which blocks and inodes are
+# in use, changes that wait in memory, and how they get to the disk.
+#
+# - What says where files are (inodes, directories, what is in use) is changed in memory first, in
+#   `fresh`. All of that is written together: to the journal, then to its places (ext4_log.omg).
+#   If the power fails, Linux finds all of it or nothing. Without a journal (ext2) the disk is
+#   marked as "to be checked" meanwhile, as Linux does it.
+# - What is in a file is written at once, to places that nobody else has. Those that somebody has
+#   given back are used again only when it is on the disk that they were given back.
+# - A change that cannot be finished is taken back in memory, as if it had never begun. When the
+#   disk makes no sense somewhere, there are no more changes after that.
+#
+# What the numbers mean: the documentation of the Linux kernel, filesystems/ext4.
+
+import "disk.omg" as disk
+import "ext4.omg" as ext4
+import "ext4_log.omg" as logs
+import "std/list" as lists
+
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+alloc put16 := disk.put16
+alloc put32 := disk.put32
+alloc damaged := disk.damaged
+alloc refuse := disk.refuse
+alloc crc := disk.crc32c
+
+alloc EIO := 5
+alloc ENOSPC := 28
+alloc EROFS := 30
+
+alloc RO_GROUP_SUM := 0x10
+alloc RO_HUGE_FILE := 0x8
+
+alloc NO_NODES := 1                     # flags of a group: what is in use there was never written down
+alloc NO_BLOCKS := 2
+
+alloc MOST_FRESH := 16_777_216          # bytes that wait in memory
+alloc TWO_32 := 0x1_0000_0000
+
+proc now() { return time_us() * 1000 }
+proc least(a, b) { return a < b ? a : b }
+# The keys of a dictionary are text, and here they stand for numbers.
+proc numbers(of) { return lists.sort([int(k) for k in dict_keys(of)]) }
+proc number(n) {
+    alloc b := bytes_repeat(0, 4)
+    put32(b, 0, n)
+    return b
+}
+
+# The way of the older checksums of groups.
+proc _crc16(c, b, at, n) {
+    for i in at..at + n {
+        c := c ^ b[i]
+        for k in 0..8 { c := c & 1 == 1 ? (c >> 1) ^ 0xA001 : c >> 1 }
+    }
+    return c
+}
+
+# --- bits that say what is in use --------------------------------------------------------------
+
+proc _is_set(b, i) { return (b[i >> 3] >> (i & 7)) & 1 == 1 }
+
+# The first bit from `at` on that is 0, or `end`.
+proc _next_free(b, at, end) {
+    loop at < end {
+        if at & 7 == 0 and b[at >> 3] == 255 { at += 8 } elif _is_set(b, at) { at += 1 } else { return at }
+    }
+    return end
+}
+# How many are 0 from `at` on, up to `most`.
+proc _how_many_free(b, at, end, most) {
+    if end - at > most { end := at + most }
+    alloc i := at
+    loop i < end {
+        if i & 7 == 0 and b[i >> 3] == 0 { i += 8 } elif _is_set(b, i) { break } else { i += 1 }
+    }
+    return (i < end ? i : end) - at
+}
+# Sets or clears n of them, which all have to be different before.
+proc _mark(b, at, n, on) {
+    alloc end := at + n
+    loop at < end {
+        if at & 7 == 0 and end - at >= 8 {
+            if b[at >> 3] != (on ? 0 : 255) { damaged("what is in use on the disk") }
+            b[at >> 3] := on ? 255 : 0
+            at += 8
+            continue
+        }
+        if _is_set(b, at) == on { damaged("what is in use on the disk") }
+        b[at >> 3] := b[at >> 3] ^ (1 << (at & 7))
+        at += 1
+    }
+    return none
+}
+# How many of the first n are 0.
+proc _count_free(b, n) {
+    alloc free := 0
+    for i in 0..n >> 3 {
+        alloc v := b[i] ^ 255
+        loop v != 0 {
+            v := v & (v - 1)
+            free += 1
+        }
+    }
+    for i in (n >> 3) << 3..n { if not _is_set(b, i) { free += 1 } }
+    return free
+}
+
+class Space extends ext4.Ext4 {
+    proc init(d) {
+        self.fresh := {}                # blocks as they will be, by number
+        super.init(d)
+        self.wide := self.has & ext4.IN_64BIT != 0
+        self.sb := self.blocks(1024 // self.block, 1)[1024 % self.block:][:1024]        # the first block as it will be
+        self.sb_there := self.sb[:]             # and as it is on the disk
+        self.group_count := (self.count - self.first + self.per_group - 1) // self.per_group
+        self.group_sums := self.sums or self.may & RO_GROUP_SUM != 0
+        self.about := {}                # groups that were looked at
+        self.loose := {}                # and those that have other numbers now
+        self.sure := {}                 # whose bits were compared with those numbers
+        self.going := {}                # bits of blocks that are given back, by group
+        self.log := none
+        self.broken := false
+        self.open := false              # the disk says that somebody changes it
+        self.first_node := u32(self.sb, 0x4C) == 0 ? 11 : u32(self.sb, 0x54)
+        self.orphans := []              # files without a name that are still there, the last one in front
+        self.hints := {}                # where the last file of a group ended
+        self.scattered := false         # there are only small pieces left
+        self.most := least(4096, MOST_FRESH // self.block)
+        self.kept_back := u32(self.sb, 8) | (self.wide ? u32(self.sb, 0x154) << 32 : 0)
+        self.blocks_left := u32(self.sb, 12) | (self.wide ? u32(self.sb, 0x158) << 32 : 0)
+        self.coming := 0                # blocks that are given back, but not yet on the disk
+        self.nodes_left := u32(self.sb, 16)
+        if self.kept_back < 0 or self.kept_back > self.count { self.kept_back := 0 }
+        self._remember()
+        self._tell_free()
+    }
+
+    # Linux keeps some blocks for itself, so that a full disk can still be repaired.
+    proc _tell_free() {
+        alloc n := self.blocks_left + self.coming - self.kept_back
+        self.free := n < 0 ? 0 : n * self.block
+        return none
+    }
+
+    # --- a change, and how it is taken back -------------------------------------------------------
+
+    proc _remember() {
+        self.before := {}               # blocks in front of this change, none for those that were not fresh
+        self.about_before := {}         # the same for groups
+        self.going_before := {}
+        self.was := {sb: self.sb[:], orphans: self.orphans[:], blocks_left: self.blocks_left, coming: self.coming, nodes_left: self.nodes_left}
+        return none
+    }
+    proc _take_back() {
+        for nr, b in self.before { if b == none { dict_delete(self.fresh, nr) } else { self.fresh[nr] := b } }
+        for g, o in self.about_before { self.about[g] := o }
+        for g, b in self.going_before { if b == none { dict_delete(self.going, g) } else { self.going[g] := b } }
+        self.sb := self.was.sb
+        self.orphans := self.was.orphans
+        self.blocks_left := self.was.blocks_left
+        self.coming := self.was.coming
+        self.nodes_left := self.was.nodes_left
+        self.nodes := disk.Memory(1024)
+        self._remember()
+        return none
+    }
+
+    # Makes a change: act() does it, or says no with disk.refuse.
+    proc change(act) {
+        if self.broken or self.d.put == none { refuse(EROFS) }
+        if self._waiting() >= self.most // 2 or self.coming > 0 and self.blocks_left - self.kept_back < 4096 { self.commit() }
+        self._remember()
+        try {
+            alloc v := act()
+            self._remember()
+            self._tell_free()
+            return v
+        } except e {
+            self._take_back()
+            self._tell_free()
+            if disk.refused(e) == 0 { self.broken := true }
+            panic(disk.reason(e))
+        }
+    }
+
+    # In the middle of a large change, where the disk would be right as it is: writes it when it has
+    # become too much for once. Says whether it has.
+    proc step() {
+        if self._waiting() < self.most // 2 { return false }
+        self.commit()
+        self._remember()
+        return true
+    }
+    # Every group has a block of bits and one with its numbers.
+    proc _waiting() { return length(self.fresh) + 2 * length(self.going) + length(self.loose) + 1 }
+
+    # --- blocks -----------------------------------------------------------------------------------
+
+    proc blocks(at, n) {
+        if length(self.fresh) == 0 { return super.blocks(at, n) }
+        if n == 1 { return at in self.fresh ? self.fresh[at] : super.blocks(at, 1) }
+        for k in at..at + n {
+            if k in self.fresh { return disk.joined([self.blocks(i, 1) for i in at..at + n]) }
+        }
+        return super.blocks(at, n)
+    }
+
+    # Block nr to be changed. What it is now is remembered.
+    proc edit(nr) {
+        if nr in self.before { return self.fresh[nr] }
+        alloc there := nr in self.fresh
+        alloc b := there ? self.fresh[nr] : self.blocks(nr, 1)
+        self.before[nr] := there ? b : none
+        self.fresh[nr] := b[:]
+        return self.fresh[nr]
+    }
+    # The same for one that has nothing in it yet.
+    proc empty(nr) {
+        if not (nr in self.before) { self.before[nr] := nr in self.fresh ? self.fresh[nr] : none }
+        self.fresh[nr] := bytes_repeat(0, self.block)
+        return self.fresh[nr]
+    }
+    # One that does not say anything any more.
+    proc _drop(nr) {
+        if not (nr in self.fresh) { return none }
+        if not (nr in self.before) { self.before[nr] := self.fresh[nr] }
+        # A block that this change has made would come back as "none", which is right.
+        dict_delete(self.fresh, nr)
+        return none
+    }
+
+    # --- groups -----------------------------------------------------------------------------------
+
+    proc _sum_of(g, e) {
+        if self.sums {
+            alloc c := crc(crc(crc(self.seed, number(g), 0, 4), e, 0, 0x1E), to_bytes([0, 0]), 0, 2)
+            return crc(c, e, 0x20, self.desc_size - 0x20) & 0xFFFF
+        }
+        alloc c := _crc16(_crc16(_crc16(0xFFFF, self.sb, 0x68, 16), number(g), 0, 4), e, 0, 0x1E)
+        return self.wide ? _crc16(c, e, 0x20, self.desc_size - 0x20) : c
+    }
+    proc _group(g) {
+        if g in self.about { return self.about[g] }
+        alloc e := self._desc(g)
+        if self.group_sums and not self.sums and self._sum_of(g, e) != u16(e, 0x1E) { damaged(f"the description of group {g}") }
+        alloc wide := self.desc_size >= 64
+        alloc o := {
+            bits: u32(e, 0) | (wide ? u32(e, 0x20) << 32 : 0), nodes: u32(e, 4) | (wide ? u32(e, 0x24) << 32 : 0),
+            table: u32(e, 8) | (wide ? u32(e, 0x28) << 32 : 0), free: u16(e, 12) | (wide ? u16(e, 0x2C) << 16 : 0),
+            nodes_free: u16(e, 14) | (wide ? u16(e, 0x2E) << 16 : 0), dirs: u16(e, 16) | (wide ? u16(e, 0x30) << 16 : 0),
+            unused: u16(e, 0x1C) | (wide ? u16(e, 0x32) << 16 : 0), flags: self.group_sums ? u16(e, 0x12) : 0,
+            size: least(self.per_group, self.count - self.first - g * self.per_group), new_bits: false, new_nodes: false
+        }
+        for at in [o.bits, o.nodes, o.table] { if at <= self.first or at >= self.count { damaged(f"the description of group {g}") } }
+        if o.free > o.size or o.nodes_free > self.inodes_per_group or o.unused > self.inodes_per_group { damaged(f"the description of group {g}") }
+        self.about[g] := o
+        return o
+    }
+    # Its numbers, to be changed.
+    proc _touch(g) {
+        alloc o := self._group(g)
+        if not (g in self.about_before) {
+            self.about_before[g] := o
+            o := {**o}
+            self.about[g] := o
+        }
+        self.loose[g] := true
+        return o
+    }
+
+    # What is in use in a group before anybody has used something: what belongs to the filesystem.
+    proc _first_bits(g, o) {
+        alloc b := bytes_repeat(0, self.block)
+        alloc each := self.block // self.desc_size
+        alloc n := self._has_super(g) ? 1 : 0
+        if self.first_meta < 0 or g < self.first_meta * each {
+            if n == 1 { n += (self.first_meta < 0 ? (self.group_count + each - 1) // each : self.first_meta) + u16(self.sb, 0xCE) }
+        } elif g % each in [0, 1, each - 1] { n += 1 }
+        for i in 0..n { b[i >> 3] := b[i >> 3] | (1 << (i & 7)) }
+        alloc begin := self.first + g * self.per_group
+        for [at, many] in [[o.bits, 1], [o.nodes, 1], [o.table, (self.inodes_per_group * self.inode_size + self.block - 1) // self.block]] {
+            for i in at - begin..at - begin + many { if i >= 0 and i < o.size { b[i >> 3] := b[i >> 3] | (1 << (i & 7)) } }
+        }
+        return self._close_bits(b, o.size)
+    }
+    # Those behind the end of a group are in use.
+    proc _close_bits(b, n) {
+        alloc end := self.block * 8
+        loop n < end {
+            if n & 7 == 0 {
+                b[n >> 3] := 255
+                n += 8
+            } else {
+                b[n >> 3] := b[n >> 3] | (1 << (n & 7))
+                n += 1
+            }
+        }
+        return b
+    }
+
+    # Which blocks of a group are in use, to look at. The first time it is compared with what the
+    # group says about itself.
+    proc _bits_of(g) {
+        alloc o := self._group(g)
+        if o.flags & NO_BLOCKS == 0 {
+            alloc b := self.blocks(o.bits, 1)
+            if g in self.sure { return b }
+            if self.sums { self._compare(b, self.per_group // 8, self._desc(g), 0x18, 0x38) }
+            if _count_free(b, o.size) != o.free { damaged(f"what is in use in group {g}") }
+            self.sure[g] := true
+            return b
+        }
+        alloc b := self._first_bits(g, o)
+        if _count_free(b, o.size) != o.free { damaged(f"what is in use in group {g}") }
+        return b
+    }
+    proc _compare(b, n, e, at, more) {
+        alloc c := crc(self.seed, b, 0, n)
+        if c & 0xFFFF != u16(e, at) or self.desc_size >= 64 and c >> 16 != u16(e, more) { damaged("the list of what is in use") }
+        return none
+    }
+    proc _edit_bits(g) {
+        alloc b := self._bits_of(g)
+        alloc o := self._touch(g)
+        o.new_bits := true
+        if o.flags & NO_BLOCKS == 0 { return self.edit(o.bits) }
+        o.flags := o.flags & ~NO_BLOCKS
+        self.sure[g] := true
+        alloc new := self.empty(o.bits)
+        bytes_copy(b, 0, new, 0, self.block)
+        return new
+    }
+
+    # Up to `want` blocks that lie together, at `goal` or behind it if that can be: [where, how many].
+    proc take(goal, want) {
+        if self.blocks_left - self.kept_back < 1 { refuse(ENOSPC) }
+        if goal < self.first or goal >= self.count { goal := self.first }
+        alloc from := (goal - self.first) // self.per_group
+        loop true {
+            alloc need := self.scattered ? 1 : least(want, 64)
+            for i in 0..self.group_count + 1 {              # the first one twice: from the goal on, and all of it
+                alloc g := (from + i) % self.group_count
+                alloc o := self._group(g)
+                if o.free == 0 or i > 0 and o.free < need { continue }
+                alloc b := self._bits_of(g)
+                alloc at := i == 0 ? (goal - self.first) % self.per_group : 0
+                alloc n := 0
+                # Where the file ends now a short piece is better than a long one elsewhere.
+                if i == 0 { n := _how_many_free(b, at, o.size, want) }
+                loop n == 0 {
+                    at := _next_free(b, at, o.size)
+                    if at >= o.size { break }
+                    n := _how_many_free(b, at, o.size, want)
+                    if n < need {
+                        at += n
+                        n := 0
+                    }
+                }
+                if n > 0 {
+                    if n > self.blocks_left - self.kept_back { n := self.blocks_left - self.kept_back }
+                    _mark(self._edit_bits(g), at, n, true)
+                    o := self._touch(g)
+                    o.free -= n
+                    self.blocks_left -= n
+                    return [self.first + g * self.per_group + at, n]
+                }
+            }
+            if need == 1 { refuse(ENOSPC) }
+            self.scattered := true
+        }
+    }
+
+    # Gives n blocks back. They can be used again when that is on the disk.
+    proc give(at, n) {
+        if at <= self.first or n < 0 or n > self.count - at { damaged("something lies behind the end of the disk") }
+        loop n > 0 {
+            alloc g := (at - self.first) // self.per_group
+            alloc bit := (at - self.first) % self.per_group
+            alloc k := least(n, self.per_group - bit)
+            alloc b := self._bits_of(g)
+            if _next_free(b, bit, bit + k) < bit + k { damaged("what is in use on the disk") }
+            if not (g in self.going_before) {
+                self.going_before[g] := g in self.going ? self.going[g] : none
+                self.going[g] := g in self.going ? self.going[g][:] : bytes_repeat(0, self.block)
+            }
+            _mark(self.going[g], bit, k, true)
+            self.coming += k
+            if length(self.fresh) > 0 { for i in at..at + k { self._drop(i) } }
+            at += k
+            n -= k
+        }
+        return none
+    }
+
+    # --- inodes that are in use ---------------------------------------------------------------------
+
+    proc _nodes_of(g) {
+        alloc o := self._group(g)
+        if o.flags & NO_NODES != 0 { return self._close_bits(bytes_repeat(0, self.block), self.inodes_per_group) }
+        alloc b := self.blocks(o.nodes, 1)
+        alloc key := f"nodes {g}"
+        if key in self.sure { return b }
+        if self.sums { self._compare(b, self.inodes_per_group // 8, self._desc(g), 0x1A, 0x3A) }
+        if _count_free(b, self.inodes_per_group) != o.nodes_free { damaged(f"which inodes are in use in group {g}") }
+        self.sure[key] := true
+        return b
+    }
+    proc _edit_nodes(g) {
+        alloc b := self._nodes_of(g)
+        alloc o := self._touch(g)
+        o.new_nodes := true
+        if o.flags & NO_NODES == 0 { return self.edit(o.nodes) }
+        o.flags := o.flags & ~NO_NODES
+        self.sure[f"nodes {g}"] := true
+        alloc new := self.empty(o.nodes)
+        bytes_copy(b, 0, new, 0, self.block)
+        return new
+    }
+
+    # The number of an inode that nobody uses: near its directory, but those of directories in the
+    # topmost one far from each other, so that each has room around it.
+    proc take_node(dir_nr, is_dir) {
+        if self.nodes_left < 1 { refuse(ENOSPC) }
+        alloc from := (dir_nr - 1) // self.inodes_per_group
+        if is_dir and dir_nr == self.root {
+            alloc best := -1
+            for g in 0..least(self.group_count, 1024) {
+                alloc o := self._group(g)
+                alloc good := o.free * 8 // (o.size + 1) * 65536 + o.nodes_free - 64 * o.dirs
+                if o.nodes_free > 0 and good > best { [best, from] := [good, g] }
+            }
+        }
+        for i in 0..self.group_count {
+            alloc g := (from + i) % self.group_count
+            if self._group(g).nodes_free < 1 { continue }
+            alloc bit := _next_free(self._nodes_of(g), g == 0 ? self.first_node - 1 : 0, self.inodes_per_group)
+            if bit >= self.inodes_per_group { continue }
+            alloc o := self._group(g)
+            alloc used := o.flags & NO_NODES != 0 ? 0 : self.inodes_per_group - o.unused
+            _mark(self._edit_nodes(g), bit, 1, true)
+            o := self._touch(g)
+            if self.group_sums {
+                # What is behind those that were ever used was perhaps never written.
+                alloc each := self.block // self.inode_size
+                for k in (used + each - 1) // each..bit // each + 1 { self.empty(o.table + k) }
+            }
+            # Linux does not look for blocks in a group with inodes whose blocks were never written down.
+            if o.flags & NO_BLOCKS != 0 {
+                self._edit_bits(g)
+                o := self._touch(g)
+            }
+            o.nodes_free -= 1
+            if is_dir { o.dirs += 1 }
+            if self.inodes_per_group - bit - 1 < o.unused { o.unused := self.inodes_per_group - bit - 1 }
+            self.nodes_left -= 1
+            return g * self.inodes_per_group + bit + 1
+        }
+        refuse(ENOSPC)
+    }
+    proc give_node(nr, is_dir) {
+        alloc g := (nr - 1) // self.inodes_per_group
+        _mark(self._edit_nodes(g), (nr - 1) % self.inodes_per_group, 1, false)
+        alloc o := self._touch(g)
+        o.nodes_free += 1
+        if is_dir and o.dirs > 0 { o.dirs -= 1 }
+        self.nodes_left += 1
+        return none
+    }
+
+    # Writes an inode as it is in memory: `raw`, and in it what may have changed.
+    proc save(node) {
+        alloc b := node.raw
+        put16(b, 0, node.type | node.mode)
+        put16(b, 0x1A, node.links)
+        put32(b, 4, node.size)
+        put32(b, 0x6C, node.size >> 32)
+        put32(b, 0x20, node.flags & ~ext4.IS_HUGE)
+        bytes_copy(node.map, 0, b, 0x28, 60)
+        if node.blocks >> 32 != 0 and self.may & RO_HUGE_FILE == 0 { refuse(27) }
+        put32(b, 0x1C, node.blocks)
+        put16(b, 0x74, node.blocks >> 32)
+        node.flags := node.flags & ~ext4.IS_HUGE
+        alloc extra := self.inode_size > 128 ? u16(b, 0x80) : 0
+        if self.sums {
+            put16(b, 0x7C, 0)
+            if extra >= 4 { put16(b, 0x82, 0) }
+            alloc c := crc(node.seed, b, 0, self.inode_size)
+            put16(b, 0x7C, c)
+            if extra >= 4 { put16(b, 0x82, c >> 16) }
+        }
+        alloc at := (node.nr - 1) % self.inodes_per_group * self.inode_size
+        return bytes_copy(b, 0, self.edit(self._table_of((node.nr - 1) // self.inodes_per_group) + at // self.block), at % self.block, self.inode_size)
+    }
+
+    # --- to the disk ------------------------------------------------------------------------------
+
+    # Now those that were given back are free.
+    proc _give_back() {
+        for g in numbers(self.going) {
+            alloc gone := self.going[g]
+            alloc b := self._edit_bits(g)
+            alloc n := 0
+            for i in 0..self.block {
+                if gone[i] == 0 { continue }
+                if gone[i] & ~b[i] != 0 { damaged("what is in use on the disk") }
+                b[i] := b[i] & ~gone[i]
+                n += 8 - _count_free(to_bytes([gone[i]]), 8)
+            }
+            alloc o := self._touch(g)
+            o.free += n
+            self.blocks_left += n
+        }
+        if length(self.going) > 0 { self.scattered := false }
+        self.going := {}
+        self.coming := 0
+        return none
+    }
+
+    proc _put_groups() {
+        alloc wide := self.desc_size >= 64
+        for g in numbers(self.loose) {
+            alloc o := self.about[g]
+            alloc [at, from] := self._place_of(g)
+            alloc e := self.edit(at)[from:from + self.desc_size]
+            alloc put := proc(low, high, n) {
+                put16(e, low, n)
+                return wide ? put16(e, high, n >> 16) : none
+            }
+            put(12, 0x2C, o.free)
+            put(14, 0x2E, o.nodes_free)
+            put(16, 0x30, o.dirs)
+            if self.group_sums {
+                put(0x1C, 0x32, o.unused)
+                put16(e, 0x12, o.flags)
+                if self.sums and o.new_bits { put(0x18, 0x38, crc(self.seed, self.blocks(o.bits, 1), 0, self.per_group // 8)) }
+                if self.sums and o.new_nodes { put(0x1A, 0x3A, crc(self.seed, self.blocks(o.nodes, 1), 0, self.inodes_per_group // 8)) }
+                put16(e, 0x1E, self._sum_of(g, e))
+            }
+            o.new_bits := false
+            o.new_nodes := false
+            bytes_copy(e, 0, self.edit(at), from, self.desc_size)
+        }
+        self.loose := {}
+        put32(self.sb, 12, self.blocks_left)
+        if self.wide { put32(self.sb, 0x158, self.blocks_left >> 32) }
+        put32(self.sb, 16, self.nodes_left)
+        return none
+    }
+
+    # The first block, with or without the mark that says that the journal counts, or that
+    # the disk has to be checked.
+    proc _super(sb, open) {
+        sb := sb[:]
+        if self.log != none {
+            alloc has := u32(sb, 0x60)
+            put32(sb, 0x60, open ? has | ext4.IN_RECOVER : has & ~ext4.IN_RECOVER)
+        } else {
+            alloc state := u16(sb, 0x3A)
+            put16(sb, 0x3A, open ? state & ~1 : state | 1)
+        }
+        if self.sums { put32(sb, 0x3FC, crc(0xFFFF_FFFF, sb, 0, 0x3FC)) }
+        return sb
+    }
+    proc _put_super(open) {
+        alloc b := self._super(self.sb, open)
+        self.d.write(1024, b)
+        self.sb_there := b
+        self.open := open
+        return none
+    }
+    # What is in it besides how much is free. That is only written at the end, because everybody counts
+    # it again after a crash, and the fewer times the first block is written the better.
+    proc _weight(sb) {
+        sb := self._super(sb, true)
+        for at in [12, 0x158, 16, 0x30, 0x3FC] { put32(sb, at, 0) }
+        return sb
+    }
+
+    # Everything that has changed goes to the disk, and when this comes back it is there.
+    proc commit() {
+        if self.d.put == none { refuse(EROFS) }
+        alloc done := false
+        try {
+            self._give_back()
+            self._put_groups()
+            alloc changed := self._weight(self.sb) != self._weight(self.sb_there)
+            if length(self.fresh) == 0 and not changed {
+                self.d.sync()
+                done := true
+                return none
+            }
+            put32(self.sb, 0x30, time_us() // 1_000_000)
+            alloc list := [[nr, self.fresh[nr]] for nr in numbers(self.fresh)]
+            if not self.open {
+                self.d.write(1024, self._super(self.sb_there, true))
+                self.open := true
+                # Without a journal it is all that says that somebody has to look at the disk.
+                if self.log == none { self.d.sync() }
+            }
+            if self.log != none {
+                alloc all := list
+                if changed {
+                    alloc nr := 1024 // self.block
+                    alloc b := self.blocks(nr, 1)[:]
+                    bytes_copy(self._super(self.sb, true), 0, b, 1024 - nr * self.block, 1024)
+                    all := [*list, [nr, b]]
+                }
+                self.log.begin(all)
+                self.d.sync()
+                self.log.finish()
+            }
+            self.d.sync()
+            alloc i := 0
+            loop i < length(list) {
+                alloc n := 1
+                loop i + n < length(list) and n < 256 and list[i + n][0] == list[i][0] + n { n += 1 }
+                self.d.write(list[i][0] * self.block, disk.joined([x[1] for x in list[i:i + n]]))
+                i += n
+            }
+            if changed { self._put_super(true) }
+            self.d.sync()
+            if self.log != none {
+                # Before a block that was given back has something else in it.
+                self.log.clear()
+                self.d.sync()
+            }
+            self.fresh := {}
+            done := true
+        } finally {
+            # What is on the disk can be used, but it is not what is in memory.
+            if not done {
+                self.broken := true
+                self.d.put := none
+            }
+        }
+        return none
+    }
+
+    # The same, and the disk says that nobody has something to do with it any more.
+    proc close() {
+        self.commit()
+        if not self.open { return none }
+        self._put_super(false)
+        return self.d.sync()
+    }
+}
