@@ -1,0 +1,687 @@
+;;;omg
+
+# tools/os/foreign/apfs.omg
+#
+# Reads APFS, which Macs have on their disks since 2017. The rest of what a filesystem has to have
+# here is said in ext4.omg.
+#
+#     alloc c := apfs.Container(d)       # all of a partition: volumes that share its room
+#     c.volumes                          # each {name, role, locked, ...}, see below
+#     alloc fs := apfs.Volume(c, v)      # the files of one, as in ext4.omg
+#
+# Nothing on the disk is changed in its place. What is new goes to where nothing is, and when all of
+# that is there, a new first block says so, in a ring of them. So the disk is always whole: after a crash the
+# newest first block with a right checksum counts, and nothing has to be repaired.
+#
+# Most blocks have a number that is not their place, and a tree ("object map") says for each number
+# and each moment where it is. The files are in one more tree: under the number of a file lie its
+# inode, its attributes, where its contents are, and, if it is a directory, the names in it.
+#
+# What the numbers mean: "Apple File System Reference" by Apple, and what Joachim Metz has written
+# down for libfsapfs. Compressed files are read by apfs_packed.omg, and the keys of encrypted volumes
+# by apfs_keys.omg.
+
+import "../../lang/say.omg" as say
+import "../../lib/sha256.omg" as sha256
+import "../../lib/xts.omg" as xts
+import "apfs_packed.omg" as packed
+import "disk.omg" as disk
+import "std/str" as str
+
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+alloc u64 := disk.u64
+alloc damaged := disk.damaged
+
+alloc MAGIC := 0x4253_584E              # "NXSB"
+alloc VOLUME := 0x4253_5041             # "APSB"
+
+# What kinds of blocks there are.
+alloc IS_FIRST := 1
+alloc IS_TREE := 2
+alloc IS_NODE := 3
+alloc IS_SPACE := 5
+alloc IS_MAP := 11
+alloc IS_CHECKPOINT := 12
+alloc IS_VOLUME := 13
+alloc IS_FILES := 14
+alloc IS_SNAPSHOTS := 16
+alloc IS_INTEGRITY := 30
+alloc IS_PLACES := 31
+alloc AT_ITS_PLACE := 0x4000_0000       # the number of a block is where it is
+alloc HOW_KEPT := 0xC000_0000
+
+alloc IN_VERSION_2 := 2
+alloc IN_FUSION := 0x100
+
+# Of a volume: names without case, snapshots without data, new keys, names in any spelling of Unicode, one
+# that a program was still restoring, a sealed one.
+alloc HAS_NO_CASE := 1
+alloc HAS_ANY_SPELLING := 8
+alloc IS_RESTORING := 0x10
+alloc IS_SEALED := 0x20
+alloc VOLUME_KNOWN := 0x3F
+
+alloc IS_PLAIN := 1                     # flags of a volume: not encrypted,
+alloc HAS_ONE_KEY := 8                  # or with one key for all
+
+# What is under the number of a file.
+alloc AN_INODE := 3
+alloc AN_ATTRIBUTE := 4
+alloc A_PIECE := 8
+alloc A_NAME := 9
+
+alloc IS_COMPRESSED := 0x20             # flags of a file in macOS
+alloc IS_ELSEWHERE := 0x4000_0000
+
+alloc KINDS := ["", "other", "other", "", "dir", "", "other", "", "file", "", "link", "", "other", "", "other", ""]     # mode >> 12, and in a directory
+alloc ROOT := 2
+alloc DEEPEST := 16
+alloc MOST_VOLUMES := 100
+alloc MASK_60 := (1 << 60) - 1
+
+# Volumes with files of a person, by what they are for. The others are for macOS alone: to start, to
+# repair, to swap, for updates.
+alloc ROLES := {"0": "", "1": "system", "2": "user", "32": "", "64": "data", "384": "backup", "576": ""}
+
+# Is there one? Only the first look.
+proc is_at(d) { return d.size >= 1_048_576 and u32(d.read(32, 4), 0) == MAGIC }
+
+proc text_of(b) {
+    alloc n := 0
+    loop n < length(b) and b[n] != 0 { n += 1 }
+    return bytes_to_string(b[:n])
+}
+
+# The checksum of all but the first eight bytes, which have it: two numbers (Fletcher's, with 64 bits).
+proc sum_of(b) {
+    alloc m := 0xFFFF_FFFF
+    alloc [low, high, at] := [0, 0, 8]
+    loop at < length(b) {
+        # So few that nothing gets too large.
+        alloc end := at + 65536 < length(b) ? at + 65536 : length(b)
+        loop at < end {
+            low += b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)
+            high += low
+            at += 4
+        }
+        low := low % m
+        high := high % m
+    }
+    alloc first := m - (low + high) % m
+    return [first, m - (low + first) % m]
+}
+proc is_right(b) { return sum_of(b) == [u32(b, 0), u32(b, 4)] }
+
+# A number with 60 bits, and the kind of thing that it is, in the upper four.
+proc _number(b, at) { return u32(b, at) | ((u32(b, at + 4) & 0xFFF_FFFF) << 32) }
+# One with a sign: a time.
+proc _signed(b, at) { return u32(b, at) | (u32(b, at + 4) << 32) }
+
+# --- trees -------------------------------------------------------------------------------
+
+# Its nodes are sorted lists of keys, each with a value. In a leaf that is what is looked for, and
+# above it is the number of the node that begins with this key. In a node come first a table of where they are,
+# then the keys from the front, and the values from the end.
+#
+# `place(number)` gives {at, size, sealed}. `how` has {holds, kept, key, value}: what kind of things are in it, whether
+# the numbers are places, how large keys and values are if all are the same, and may have
+# `open(b, at)`, which decrypts a node, and `sums`, if each node says what the sums of those below it are.
+class Tree {
+    proc init(c, root, place, how) {
+        self.c := c
+        self.root := root
+        self.place := place
+        self.how := how
+        self.sum := "sum" in how ? how.sum : none
+        self.open := "open" in how ? how.open : none
+    }
+
+    proc _node(number, level, sum) {
+        alloc p := self.place(number)
+        alloc n := self.c.nodes.get(p.at)
+        if n == none { n := self._read(number, p, sum) }
+        # One that leads to itself would never end.
+        if level >= 0 and n.level != level or n.holds != self.how.holds { self._wrong() }
+        return n
+    }
+    proc _wrong() { return damaged("one of its trees") }
+
+    proc _read(number, p, sum) {
+        alloc b := self.c.d.read(p.at, p.size)
+        if self.open != none and p.sealed { self.open(b, p.at) }
+        alloc flags := u16(b, 32)
+        alloc is_root := flags & 1 != 0
+        if flags & 0x10 != 0 {
+            # In a sealed volume nodes have no checksum of their own.
+            if sum == none or _sha(b) != sum { self._wrong() }
+        } else {
+            alloc kind := u32(b, 24) & 0xFFFF
+            if not is_right(b) or u64(b, 8) != number or kind != (is_root ? IS_TREE : IS_NODE) or u32(b, 28) != self.how.holds { self._wrong() }
+        }
+        alloc level := u16(b, 34)
+        alloc count := u32(b, 36)
+        alloc table := 56 + u16(b, 40)
+        alloc room := u16(b, 42)
+        alloc fixed := flags & 4 != 0
+        alloc end := p.size - (is_root ? 40 : 0)
+        if level > DEEPEST or (level == 0) != (flags & 2 != 0) or count * (fixed ? 4 : 8) > room or table + room > end or fixed and not ("key" in self.how) { self._wrong() }
+        return self.c.nodes.put(p.at, {
+            b: b, holds: self.how.holds, level: level, count: count, table: table, keys: table + room, end: end, fixed: fixed,
+            key: fixed ? self.how.key : 0, value: level > 0 ? 8 : (fixed ? self.how.value : 0), sums: flags & 8 != 0
+        })
+    }
+
+    # Where key i is, and how long.
+    proc _key(n, i) {
+        alloc at := n.table + i * (n.fixed ? 4 : 8)
+        alloc size := n.fixed ? n.key : u16(n.b, at + 2)
+        alloc from := n.keys + u16(n.b, at)
+        if from + size > n.end or size < 8 { self._wrong() }
+        return [from, size]
+    }
+    proc _value(n, i) {
+        alloc at := n.table + i * (n.fixed ? 4 : 8)
+        alloc size := n.fixed ? n.value : u16(n.b, at + 6)
+        alloc back := u16(n.b, n.fixed ? at + 2 : at + 4)
+        if back > n.end - n.keys or size > back { self._wrong() }
+        return [n.end - back, size]
+    }
+    proc _below(n, i) {
+        alloc [at, size] := self._value(n, i)
+        if size < 8 or n.sums and size < 40 { self._wrong() }
+        return self._node(u64(n.b, at), n.level - 1, n.sums ? n.b[at + 8:at + 40] : none)
+    }
+
+    # How many keys of a node come before what is looked for. side(b, at, size) says of a key whether it does (-1), is
+    # it (0), or comes behind it (1). With `also` those are counted that are it.
+    proc _before(n, side, also) {
+        alloc [low, high] := [0, n.count]
+        loop low < high {
+            alloc mid := (low + high) // 2
+            alloc [at, size] := self._key(n, mid)
+            alloc s := side(n.b, at, size)
+            if s < 0 or also and s == 0 { low := mid + 1 } else { high := mid }
+        }
+        return low
+    }
+
+    # The last one that is it or comes before it: [bytes, where the key is, its size, where the value is, its size],
+    # or none.
+    proc last(side) {
+        alloc n := self._node(self.root, -1, self.sum)
+        loop true {
+            alloc i := self._before(n, side, true) - 1
+            if i < 0 { return none }
+            if n.level == 0 { return [n.b, *self._key(n, i), *self._value(n, i)] }
+            n := self._below(n, i)
+        }
+    }
+
+    # Gives all from there on to take(b, key, its size, value, its size), until that says false.
+    proc each(side, take) {
+        self._each(self._node(self.root, -1, self.sum), side, take)
+        return none
+    }
+    proc _each(n, side, take) {
+        alloc i := self._before(n, side, false)
+        if n.level == 0 {
+            loop i < n.count {
+                alloc [key, key_size] := self._key(n, i)
+                alloc [value, size] := self._value(n, i)
+                if not take(n.b, key, key_size, value, size) { return false }
+                i += 1
+            }
+            return true
+        }
+        # What is looked for can begin in the one before.
+        if i > 0 { i -= 1 }
+        loop i < n.count {
+            if not self._each(self._below(n, i), side, take) { return false }
+            i += 1
+        }
+        return true
+    }
+}
+
+proc _sha(b) {
+    alloc s := sha256.Sum()
+    s.add(b, 0, length(b))
+    return s.end()
+}
+
+# Which side of the pair (first, second) a key is on that begins with two numbers.
+proc _pair(first, second) {
+    return proc(b, at, size) {
+        if size < 16 { damaged("one of its trees") }
+        alloc a := u64(b, at)
+        if a != first { return a < first ? -1 : 1 }
+        a := u64(b, at + 8)
+        return a == second ? 0 : (a < second ? -1 : 1)
+    }
+}
+
+# --- all of a disk -----------------------------------------------------------------------
+
+class Container {
+    proc init(d) {
+        self.d := d
+        self.nodes := disk.Memory(2048)
+        self._begin()
+        alloc newest := none
+        # The first block is only a copy, which can be old.
+        for sb in self._first_blocks() {
+            try {
+                self._take(sb)
+                newest := sb
+            } except e { if str.starts_with(disk.reason(e), "not supported") { panic(disk.reason(e)) } }
+            if newest != none { break }
+        }
+        if newest == none { damaged("none of its first blocks is whole") }
+        self.volumes := []
+        for i in 0..MOST_VOLUMES {
+            alloc number := u64(newest, 184 + i * 8)
+            if number != 0 { append(self.volumes, self._volume(number)) }
+        }
+    }
+
+    # What does not change, from the copy at the beginning.
+    proc _begin() {
+        alloc b := self.d.read(0, 4096)
+        if u32(b, 32) != MAGIC { panic("this is no APFS") }
+        self.block := u32(b, 36)
+        if self.block < 4096 or self.block > 65536 or self.block & (self.block - 1) != 0 { damaged("the size of a block") }
+        if self.block > 4096 { b := self.d.read(0, self.block) }
+        self.old := b
+        return none
+    }
+
+    # `nr` is the number of a block.
+    proc at(nr) {
+        if nr < 0 or nr >= self.d.size // self.block { damaged("something lies behind the end of the disk") }
+        return nr * self.block
+    }
+    # One that has a checksum, of `kind`, with this number.
+    proc read(nr, size, kind, number) {
+        alloc b := self.d.read(self.at(nr), size)
+        if not is_right(b) or u32(b, 24) & 0xFFFF != kind or u64(b, 8) != number { damaged("one of its most important blocks") }
+        return b
+    }
+
+    # All first blocks that are whole, with the newest in front. They are in a ring, between lists of what else
+    # was written together with each.
+    proc _first_blocks() {
+        alloc many := u32(self.old, 104)
+        alloc start := u64(self.old, 112)
+        if many >= 0x8000_0000 { panic("not supported: the first blocks of this APFS are in pieces") }
+        if many < 2 or many > 1_048_576 { damaged("where its first blocks are") }
+        self.ring := {start: start, many: many}
+        alloc found := []
+        for i in 0..many {
+            alloc head := self.d.read(self.at(start + i), 40)
+            if u32(head, 32) != MAGIC or u32(head, 24) & 0xFFFF != IS_FIRST { continue }
+            append(found, [u64(head, 16), start + i])
+        }
+        alloc out := []
+        loop length(found) > 0 {
+            alloc best := 0
+            for i, f in found { if f[0] > found[best][0] { best := i } }
+            alloc b := self.d.read(self.at(found[best][1]), self.block)
+            if is_right(b) and u32(b, 36) == self.block { append(out, b) }
+            found := found[:best] + found[best + 1:]
+            # More than the last few are never needed.
+            if length(out) == 8 { break }
+        }
+        return out
+    }
+
+    # Uses the state of the disk that this first block belongs to, or raises an error when something is missing.
+    proc _take(sb) {
+        alloc has := u64(sb, 64)
+        if has & IN_FUSION != 0 { panic("not supported: this is a Fusion drive, whose files are on two disks") }
+        if has & ~IN_VERSION_2 != 0 or has == 0 { panic(f"not supported: this APFS is of a kind that is not known here (0x{hex(has)})") }
+        self.moment := u64(sb, 16)
+        self.count := u64(sb, 40)
+        if self.count > self.d.size // self.block { damaged("it is larger than the disk") }
+        self.size := self.count * self.block
+        self.id := sb[72:88]
+        self.keys := {at: u64(sb, 1296), many: u64(sb, 1304)}
+        self.free := self._free(sb)
+        self.map := self.map_at(u64(sb, 160))
+        # Whether that is whole shows when it is used.
+        self.map.last(_pair(0, 0))
+        return none
+    }
+
+    # Goes through what was written together with a first block, and gives the room that is free.
+    proc _free(sb) {
+        alloc [first, many] := [u32(sb, 136), u32(sb, 140)]
+        alloc want := u64(sb, 152)
+        alloc free := 0
+        if many < 1 or many > self.ring.many or first >= self.ring.many { damaged("what belongs to its first block") }
+        for i in 0..many {
+            alloc nr := self.ring.start + (first + i) % self.ring.many
+            alloc b := self.d.read(self.at(nr), self.block)
+            if not is_right(b) or u64(b, 16) != self.moment { damaged("what belongs to its first block") }
+            if u32(b, 24) & 0xFFFF != IS_CHECKPOINT { continue }
+            alloc count := u32(b, 36)
+            if count > (self.block - 40) // 40 { damaged("what belongs to its first block") }
+            for k in 0..count {
+                alloc e := 40 + k * 40
+                alloc size := u32(b, e + 8)
+                if size < self.block or size > 16 * 1_048_576 or size % self.block != 0 { damaged("what belongs to its first block") }
+                alloc there := self.d.read(self.at(u64(b, e + 32)), size)
+                if not is_right(there) or u64(there, 8) != u64(b, e + 24) { damaged("what belongs to its first block") }
+                if u64(b, e + 24) == want and u32(there, 24) & 0xFFFF == IS_SPACE { free := u64(there, 72) }
+            }
+        }
+        return free > self.count ? 0 : free * self.block
+    }
+
+    # The tree that says where something is, whose description is in block `nr`.
+    proc map_at(nr) {
+        alloc b := self.read(nr, self.block, IS_MAP, nr)
+        return self.tree_at(u64(b, 48), {holds: IS_MAP, key: 16, value: 16})
+    }
+    # A tree in which the numbers of nodes are their places.
+    proc tree_at(root, how) {
+        return Tree(self, root, proc(nr) { return {at: self.at(nr), size: self.block, sealed: false} }, how)
+    }
+
+    # Where number `number` was at that moment: {at, size, sealed}, or none.
+    proc find(map, number, moment) {
+        alloc e := map.last(_pair(number, moment))
+        if e == none or u64(e[0], e[1]) != number { return none }
+        alloc [b, _, _, at, size] := e
+        if size < 16 { damaged("one of its trees") }
+        alloc flags := u32(b, at)
+        if flags & 1 != 0 { return none }
+        alloc many := u32(b, at + 4)
+        if many < self.block or many > 65536 or many % self.block != 0 { damaged("one of its trees") }
+        return {at: self.at(u64(b, at + 8)), size: many, sealed: flags & 4 != 0}
+    }
+
+    # {name, id, role, locked, hint, why, b, map}: `role` is one of ROLES or "other", `locked` is "key" when something can open it, "chip"
+    # when only its Mac can, and otherwise "". If it cannot be read, `why` says why.
+    proc _volume(number) {
+        alloc v := {name: "", id: to_bytes([]), role: "", locked: "", why: "", b: none}
+        try {
+            alloc p := self.find(self.map, number, self.moment)
+            if p == none { damaged("one of its volumes") }
+            alloc b := self.d.read(p.at, self.block)
+            if not is_right(b) or u32(b, 32) != VOLUME or u64(b, 8) != number { damaged("one of its volumes") }
+            v.name := list_join(str.split(text_of(b[704:960]), "/"), ":")
+            v.id := b[240:256]
+            alloc role := f"{u16(b, 964)}"
+            v.role := role in ROLES ? ROLES[role] : "other"
+            alloc flags := u64(b, 264)
+            v.locked := flags & IS_PLAIN != 0 ? "" : (flags & HAS_ONE_KEY != 0 ? "key" : "chip")
+            v.b := b
+            alloc has := u64(b, 56)
+            if has & ~VOLUME_KNOWN != 0 { panic(f"not supported: this volume has something new in it that is not known here (0x{hex(has & ~VOLUME_KNOWN)})") }
+        } except e { v.why := disk.reason(e) }
+        return v
+    }
+}
+
+# --- the files of a volume ----------------------------------------------------------------
+
+class Volume {
+    alloc kind := "apfs"
+    alloc root := ROOT
+
+    # `key` opens an encrypted one: 32 bytes.
+    proc init(c, v, key) {
+        if v.why != "" { panic(v.why) }
+        self.c := c
+        self.d := c.d
+        self.block := c.block
+        self.size := c.size
+        self.free := c.free
+        self.label := v.name
+        self.notes := []
+        self.key := key == none ? none : xts.key(key)
+        self.dirs := disk.Names(disk.KEPT_NAMES)
+        self.inodes := disk.Memory(1024)
+        self.places := disk.Memory(4096)
+        self.files := packed.Files(self)
+        alloc b := v.b
+        self.moment := c.moment
+        alloc map := c.map_at(u64(b, 128))
+        # The volume of macOS itself is used as it was when somebody last sealed it, and one that is to go back to an
+        # older state does so when a Mac uses it the next time.
+        alloc then := u64(b, 160) != 0 ? u64(b, 160) : u64(b, 968)
+        if then != 0 {
+            self.moment := then
+            b := self._snapshot(u64(b, 152), then)
+        }
+        self.has := u64(b, 56)
+        self.hashed := self.has & (HAS_NO_CASE | HAS_ANY_SPELLING) != 0
+        if self.has & IS_RESTORING != 0 { append(self.notes, say.of("A Mac has not finished to restore the files on this volume. Some may be missing.")) }
+        alloc place := proc(number) {
+            alloc known := self.places.get(number)
+            if known != none { return known }
+            alloc p := c.find(map, number, self.moment)
+            if p == none { damaged("one of its trees") }
+            return self.places.put(number, p)
+        }
+        alloc how := {holds: IS_FILES, sum: none, open: self.key == none ? none : proc(b, at) { return xts.open(self.key, b, 0, length(b), at // 512) }}
+        self.pieces := none
+        if self.has & IS_SEALED != 0 {
+            alloc p := place(u64(b, 1024))
+            alloc seal := self.d.read(p.at, p.size)
+            if not is_right(seal) or u32(seal, 24) & 0xFFFF != IS_INTEGRITY { damaged("the seal of this volume") }
+            if u32(seal, 40) != 1 { panic("not supported: a sealed volume with sums that are not known here") }
+            alloc from := u32(seal, 44)
+            if from > p.size - 32 { damaged("the seal of this volume") }
+            how.sum := seal[from:from + 32]
+            self.pieces := c.tree_at(u64(b, 1032), {holds: IS_PLACES, key: 16, value: 16})
+        }
+        alloc files := u64(b, 136)
+        self.tree := u32(b, 116) & HOW_KEPT == AT_ITS_PLACE ? c.tree_at(files, how) : Tree(c, files, place, how)
+    }
+
+    # The first block of the volume as it was at some moment that is kept.
+    proc _snapshot(tree, then) {
+        alloc e := self.c.tree_at(tree, {holds: IS_SNAPSHOTS}).last(_side(then, 1))
+        if e == none or _number(e[0], e[1]) != then or e[0][e[1] + 7] >> 4 != 1 or e[4] < 16 { damaged("a snapshot is missing") }
+        alloc b := self.d.read(self.c.at(u64(e[0], e[3] + 8)), self.block)
+        if not is_right(b) or u32(b, 32) != VOLUME { damaged("a snapshot") }
+        return b
+    }
+
+    # The value of a kind of which there is one for each number: [bytes, where, size], or none.
+    proc _one(nr, kind) {
+        alloc e := self.tree.last(_side(nr, kind))
+        if e == none or _number(e[0], e[1]) != nr or e[0][e[1] + 7] >> 4 != kind { return none }
+        return [e[0], e[3], e[4]]
+    }
+    # All things of a kind that are under a number, for take(b, key, its size, value, its size).
+    proc _all(nr, kind, take) {
+        return self.tree.each(_side(nr, kind), proc(b, key, key_size, at, size) {
+            if _number(b, key) != nr or b[key + 7] >> 4 != kind { return false }
+            return take(b, key, key_size, at, size) ?? true
+        })
+    }
+
+    # --- inodes ---
+
+    proc inode(nr) {
+        alloc known := self.inodes.get(nr)
+        if known != none { return known }
+        alloc e := nr < 1 or nr > MASK_60 ? none : self._one(nr, AN_INODE)
+        if e == none or e[2] < 92 { damaged(f"there is no inode {nr}") }
+        alloc [b, at, size] := e
+        alloc mode := u16(b, at + 80)
+        alloc kind := KINDS[mode >> 12]
+        if kind == "" { damaged(f"the kind of inode {nr}") }
+        alloc more := _fields(b, at + 92, at + size)
+        alloc bytes := 0
+        alloc used := 0
+        if 8 in more {
+            if more[8][1] < 16 { damaged(f"inode {nr}") }
+            bytes := u64(b, more[8][0])
+            used := u64(b, more[8][0] + 8)
+        }
+        alloc number := 14 in more and more[14][1] >= 4 ? u32(b, more[14][0]) : 0
+        alloc [major, minor] := [number >> 24, number & 0xFF_FFFF]
+        alloc links := u32(b, at + 56)
+        alloc i := {
+            nr: nr, kind: kind, mode: mode & 0xFFF, size: kind == "file" ? bytes : 0, stream: u64(b, at + 8), long: bytes, flags: u32(b, at + 68),
+            uid: u32(b, at + 72), gid: u32(b, at + 76), links: kind == "dir" ? links + 2 : links,
+            type: mode & 0xF000, rdev: (minor & 0xFF) | (major << 8) | ((minor & ~0xFF) << 12),
+            mtime: _signed(b, at + 24), ctime: _signed(b, at + 32), atime: _signed(b, at + 40), blocks: used // 512
+        }
+        if kind == "link" { i.size := length(self._link(nr)) }
+        if kind == "file" and i.flags & IS_COMPRESSED != 0 { self.files.sized(i) }
+        return self.inodes.put(nr, i)
+    }
+    proc info(nr) { return self.inode(nr) }
+
+    # An attribute of a file: {b} with what is in it, or {stream, size, used} when that is stored like a file. None if there
+    # is none.
+    proc attribute(nr, name) {
+        alloc found := [none]
+        self._all(nr, AN_ATTRIBUTE, proc(b, key, key_size, at, size) {
+            if key_size < 10 or 10 + u16(b, key + 8) > key_size or size < 4 { damaged(f"the attributes of inode {nr}") }
+            if text_of(b[key + 10:key + 10 + u16(b, key + 8)]) != name { return true }
+            alloc n := u16(b, at + 2)
+            if 4 + n > size { damaged(f"the attributes of inode {nr}") }
+            if u16(b, at) & 1 == 0 { found[0] := {b: b[at + 4:at + 4 + n]} } else {
+                if n < 24 { damaged(f"the attributes of inode {nr}") }
+                found[0] := {stream: u64(b, at + 4), size: u64(b, at + 12), used: u64(b, at + 20)}
+            }
+            return false
+        })
+        return found[0]
+    }
+
+    proc _link(nr) {
+        alloc a := self.attribute(nr, "com.apple.fs.symlink")
+        if a == none or not ("b" in a) or length(a.b) < 2 or a.b[length(a.b) - 1] != 0 { damaged(f"the link {nr}") }
+        return a.b[:length(a.b) - 1]
+    }
+    proc target(nr) {
+        if self.inode(nr).kind != "link" { panic("this is no link") }
+        return self._link(nr)
+    }
+
+    # --- files ---
+
+    proc read(nr, at, n) {
+        alloc i := self.inode(nr)
+        if i.kind != "file" { panic("this is no file") }
+        if i.flags & IS_ELSEWHERE != 0 { panic("not here: this file is only in iCloud") }
+        if at >= i.size or n <= 0 { return to_bytes([]) }
+        if n > i.size - at { n := i.size - at }
+        return "packed" in i ? self.files.read(i, at, n) : self.stream(i.stream, i.long, at, n)
+    }
+
+    # `n` bytes of what is stored under a number, all of which are in it.
+    proc stream(id, size, at, n) {
+        if at < 0 or n < 0 or n > size - at { damaged(f"the contents of file {id}") }
+        alloc parts := []
+        alloc end := at + n
+        loop at < end {
+            alloc [where, long, tweak] := self._piece(id, at)
+            alloc take := long < end - at ? long : end - at
+            append(parts, where < 0 ? bytes_repeat(0, take) : (self.key == none ? self.d.read(where, take) : self._opened(where, take, tweak)))
+            at += take
+        }
+        return disk.joined(parts)
+    }
+
+    # Where byte `at` is on the disk, how many follow there, and the number that it is encrypted with. Where nothing was ever
+    # written, -1.
+    proc _piece(id, at) {
+        alloc e := none
+        if self.pieces != none {
+            e := self.pieces.last(_pair(id, at))
+            if e != none and u64(e[0], e[1]) != id { e := none }
+        } else {
+            e := self.tree.last(proc(b, key, size) {
+                alloc s := _order(b, key, id, A_PIECE)
+                if s != 0 { return s }
+                if size < 16 { damaged(f"where file {id} is") }
+                alloc begins := u64(b, key + 8)
+                return begins == at ? 0 : (begins < at ? -1 : 1)
+            })
+            if e != none and _order(e[0], e[1], id, A_PIECE) != 0 { e := none }
+        }
+        if e == none or e[4] < 16 { damaged(f"where file {id} is") }
+        alloc [b, key, _, value, size] := e
+        alloc begins := u64(b, key + 8)
+        alloc long := u32(b, value) | ((u32(b, value + 4) & 0xFF_FFFF) << 32)
+        if at >= begins + long or begins % self.block != 0 or long % self.block != 0 { damaged(f"where file {id} is") }
+        alloc skip := at - begins
+        alloc nr := u64(b, value + 8)
+        if nr == 0 { return [-1, long - skip, 0] }
+        # All of it has to be on the disk.
+        self.c.at(nr + long // self.block - 1)
+        return [self.c.at(nr) + skip, long - skip, self.key == none or size < 24 ? 0 : _signed(b, value + 16) * (self.block // 512) + skip // 512]
+    }
+
+    # Whole sectors of 512 bytes are encrypted, each with its own number.
+    proc _opened(where, n, tweak) {
+        alloc skip := where % 512
+        alloc all := (skip + n + 511) // 512 * 512
+        alloc b := self.d.read(where - skip, all)
+        xts.open(self.key, b, 0, all, tweak)
+        return skip == 0 and all == n ? b : b[skip:skip + n]
+    }
+
+    # --- directories ---
+
+    proc list(nr) {
+        if self.inode(nr).kind != "dir" { panic("this is no directory") }
+        alloc out := []
+        alloc head := self.hashed ? 12 : 10
+        self._all(nr, A_NAME, proc(b, key, key_size, at, size) {
+            alloc n := key_size < head ? 0 : u16(b, key + 8) & (self.hashed ? 0x3FF : 0xFFFF)
+            if n < 2 or head + n > key_size or b[key + head + n - 1] != 0 or size < 18 { damaged(f"directory {nr}") }
+            alloc name := bytes_to_string(b[key + head:key + head + n - 1])
+            if str_find(name, "/") >= 0 or str_find(name, chr(0)) >= 0 or name == "." or name == ".." { damaged("a name in a directory") }
+            alloc kind := KINDS[u16(b, at + 16) & 15]
+            append(out, [name, u64(b, at), kind == "" ? "other" : kind])
+            if length(out) > disk.MOST_NAMES { disk.too_many() }
+            return true
+        })
+        return out
+    }
+
+    proc look(nr, name) {
+        alloc names := self.dirs.get(nr)
+        if names == none {
+            names := {}
+            for [n, child, kind] in self.list(nr) { names[n] := child }
+            self.dirs.put(nr, names)
+        }
+        return name in names ? names[name] : none
+    }
+}
+
+# Which side of (number, kind) a key of the files is on. All that begin with the two are it.
+proc _order(b, at, nr, kind) {
+    alloc n := _number(b, at)
+    if n != nr { return n < nr ? -1 : 1 }
+    alloc k := b[at + 7] >> 4
+    return k == kind ? 0 : (k < kind ? -1 : 1)
+}
+proc _side(nr, kind) { return proc(b, at, size) { return _order(b, at, nr, kind) } }
+
+# What an inode has behind its fixed part: {kind: [where, size]}. A list of kinds and sizes comes first, and then what they are, each
+# at a multiple of 8 bytes.
+proc _fields(b, at, end) {
+    alloc out := {}
+    if at + 4 > end { return out }
+    alloc many := u16(b, at)
+    alloc from := at + 4 + many * 4
+    if from > end { damaged("an inode") }
+    for i in 0..many {
+        alloc size := u16(b, at + 4 + i * 4 + 2)
+        if from + size > end { damaged("an inode") }
+        out[b[at + 4 + i * 4]] := [from, size]
+        from += (size + 7) // 8 * 8
+    }
+    return out
+}
