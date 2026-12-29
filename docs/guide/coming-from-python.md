@@ -40,10 +40,12 @@ the     2
 | `a if c else b` | `c ? a : b` |
 | `match x: case 1: ... case _: ...` | `match x { case 1 { ... } else { ... } }` |
 | `print(x)` | `emit x` |
+| `print(x, file=sys.stderr)` | `cli.warn(text)`, of `std/cli` |
 | `input("Name? ")` | `term.ask("Name?")` of `std/term` |
 | `None`, `True`, `False` | `none`, `true`, `false` |
 | `len(x)`, `ord(c)` | `length(x)`, `ascii(c)` |
 | `str(x)` | `"" + x`, or `f"{x}"` |
+| `repr(text)` | `str.quoted(text)` of `std/str`; inside a list, texts have their quotes, as in Python |
 | `f"{x:.2f}"`, `f"{n:,}"` | `f"{x:.2}"`, `f"{n:,}"` |
 | `[*a, *b]`, `{**a, **b}` | the same |
 | `try: ... except ValueError as e:` | `try { ... } except e: ValueError { ... }` |

@@ -25,7 +25,7 @@ EOF
 # === Mode 1: omg <file.omg> ============================================
 section "Driver: omg <file.omg>"
 
-expected="args: [$TMPDIR_TEST/fixture.omg, foo, bar]
+expected="args: [\"$TMPDIR_TEST/fixture.omg\", \"foo\", \"bar\"]
 len: 3
 square(7) = 49"
 assert_stdout "compile and run with forwarded args" "$expected" \
@@ -50,7 +50,7 @@ section "Driver: omg <file.omgb>"
 
 # Compile fixture once, then run via the bytecode path.
 "$OMG_NATIVE" --compile "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture.omgb" >/dev/null
-expected="args: [$TMPDIR_TEST/fixture.omgb, x, y]
+expected="args: [\"$TMPDIR_TEST/fixture.omgb\", \"x\", \"y\"]
 len: 3
 square(7) = 49"
 assert_stdout "run precompiled bytecode" "$expected" \
@@ -59,11 +59,11 @@ assert_stdout "run precompiled bytecode" "$expected" \
 # === Machine code in memory, and omg --vm ==============================
 section "Driver: omg --vm"
 
-assert_stdout "--vm forwards arguments too" "args: [$TMPDIR_TEST/fixture.omg, x, y]
+assert_stdout "--vm forwards arguments too" "args: [\"$TMPDIR_TEST/fixture.omg\", \"x\", \"y\"]
 len: 3
 square(7) = 49" \
     "$OMG_NATIVE" --vm "$TMPDIR_TEST/fixture.omg" x y
-assert_stdout "--vm runs bytecode" "args: [$TMPDIR_TEST/fixture.omgb, x, y]
+assert_stdout "--vm runs bytecode" "args: [\"$TMPDIR_TEST/fixture.omgb\", \"x\", \"y\"]
 len: 3
 square(7) = 49" \
     "$OMG_NATIVE" --vm "$TMPDIR_TEST/fixture.omgb" x y
@@ -86,7 +86,7 @@ emit outer()
 EOF
 for way in "" --vm; do
     ways_out=$(echo "from stdin" | "$OMG_NATIVE" $way "$TMPDIR_TEST/ways.omg" a b 2>"$TMPDIR_TEST/ways.err") && ways_rc=0 || ways_rc=$?
-    assert_eq "omg ${way:-file.omg}: output, arguments and stdin" "[3, true, from stdin]" "$ways_out"
+    assert_eq "omg ${way:-file.omg}: output, arguments and stdin" '[3, true, "from stdin"]' "$ways_out"
     assert_eq "omg ${way:-file.omg}: an uncaught error → exit 1" "1" "$ways_rc"
     assert_eq "omg ${way:-file.omg}: the traceback" "line 10, column 6, in <top-level>
 line 7, column 18, in outer
@@ -339,7 +339,7 @@ is_executable "$TMPDIR_TEST/fixture-aot" && pass "--build produces an executable
 # first argument is its own path, which Windows spells its own way
 # (see assert_program_path), so that line is checked separately.
 aot_out=$("$TMPDIR_TEST/fixture-aot" p q 2>/dev/null)
-aot_self=$(printf '%s\n' "$aot_out" | sed -n '1s/^args: \[\(.*\), p, q\]$/\1/p')
+aot_self=$(printf '%s\n' "$aot_out" | sed -n '1s/^args: \["\(.*\)", "p", "q"\]$/\1/p' | sed 's/\\\\/\\/g')
 assert_program_path "AOT binary sees its own path and arguments" \
     "$TMPDIR_TEST/fixture-aot" "$aot_self"
 assert_eq "AOT binary produces correct output" \
@@ -532,14 +532,14 @@ many_says() {
     done | tr -d '\r'
 }
 many_wanted='shared begins
-[first, 2, 1, 7, x]
+["first", 2, 1, 7, "x"]
 first ends
 exit 0
 own begins
 shared begins
 of the second
 not yet
-[second, 1, 2]
+["second", 1, 2]
 exit 3
 third
 Traceback (most recent call last):
@@ -555,8 +555,8 @@ assert_eq "each program in it does what it does, and nothing of the others" "$ma
 if [ -z "$OMG_WINDOWS" ] && [ -z "${OMG_NATIVE_WRAPPED:-}" ]; then
     ln -s all "$MANY/first"
     ln -s all "$MANY/second"
-    assert_eq "a link to it is the program whose name that has" "[first, 2, 1, 7, a]" "$("$MANY/first" a | grep 7)"
-    assert_eq "with the arguments it would have" "[second, 1, 1]" "$("$MANY/second" | tail -n 1)"
+    assert_eq "a link to it is the program whose name that has" '["first", 2, 1, 7, "a"]' "$("$MANY/first" a | grep 7)"
+    assert_eq "with the arguments it would have" '["second", 1, 1]' "$("$MANY/second" | tail -n 1)"
 fi
 assert_contains "without a name it says which there are" "first, second, third" "$("$MANY/all" 2>&1)"
 assert_exit_code "and that is an error" 1 "$MANY/all" fourth
@@ -652,6 +652,24 @@ if [ -c /dev/full ] && [ -z "$OMG_WINDOWS" ]; then
     one_line "omg --build, disk full" "omg: cannot write '/dev/full'" --build "$TMPDIR_TEST/fixture.omg" /dev/full
 fi
 
+# A program that runs is built again, and an old one stays when the new one does not fit.
+if [ -z "$OMG_WINDOWS" ]; then
+    mkdir -p "$TMPDIR_TEST/anew"
+    printf ';;;omg\nemit "old"\nstdin_read()\n' > "$TMPDIR_TEST/anew.omg"
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew/p" > /dev/null
+    mkfifo "$TMPDIR_TEST/anew.in"
+    "$TMPDIR_TEST/anew/p" < "$TMPDIR_TEST/anew.in" > "$TMPDIR_TEST/anew.out" &
+    exec 9> "$TMPDIR_TEST/anew.in"
+    printf ';;;omg\nemit "new"\n' > "$TMPDIR_TEST/anew.omg"
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew/p" > /dev/null
+    assert_eq "a program that runs can be built again" "new" "$("$TMPDIR_TEST/anew/p" 2>&1)"
+    exec 9>&-
+    wait $!
+    assert_eq "and goes on as it was" "0 old" "$? $(cat "$TMPDIR_TEST/anew.out")"
+    (trap '' XFSZ; ulimit -f 4; "$OMG_NATIVE" --build "$REPO_ROOT/examples/hello_world.omg" "$TMPDIR_TEST/anew/p") > /dev/null 2>&1
+    assert_eq "without room for the new one, the old one stays" "1 new p" "$? $("$TMPDIR_TEST/anew/p" 2>&1) $(ls -A "$TMPDIR_TEST/anew")"
+fi
+
 # === What a program that is made for later calls its files =============
 section "Driver: a built program does not say where it was made"
 
@@ -736,7 +754,7 @@ section "Driver: one stage at a time"
     fail "--compile didn't produce output"
 
 # `omg foo.omgb` runs the bytecode directly, with nothing written to disk.
-expected_vm="args: [$TMPDIR_TEST/fixture-direct.omgb, hi]
+expected_vm="args: [\"$TMPDIR_TEST/fixture-direct.omgb\", \"hi\"]
 len: 2
 square(7) = 49"
 assert_stdout "omg runs .omgb in-process" "$expected_vm" \
@@ -776,7 +794,7 @@ fi
 # And the resulting binary runs correctly. Its own path is checked
 # apart from the rest, as for the --build fixture above.
 direct_out=$("$TMPDIR_TEST/fixture-direct" z 2>/dev/null)
-direct_self=$(printf '%s\n' "$direct_out" | sed -n '1s/^args: \[\(.*\), z\]$/\1/p')
+direct_self=$(printf '%s\n' "$direct_out" | sed -n '1s/^args: \["\(.*\)", "z"\]$/\1/p' | sed 's/\\\\/\\/g')
 assert_program_path "binary built from --emit-c output sees its own path" \
     "$TMPDIR_TEST/fixture-direct" "$direct_self"
 assert_eq "binary built from --emit-c output runs" \
@@ -1229,6 +1247,33 @@ exit code 0" "$(test_procs --test --only tea --all .)"
 assert_contains "--test on the interpreter" "5 test(s): 2 passed, 2 failed, 1 skipped" "$(test_procs --vm --test shop_test.omg)"
 printf ';;;omg\nimport "std/test" as test\nproc test_x() { test.eq(1, 1 }\n' > "$TMPDIR_TEST/test_procs/broken_test.omg"
 assert_contains "--test on a file that is not written correctly" "FAIL  broken_test.omg (" "$(test_procs --test broken_test.omg)"
+
+# A test that ends the program, or never ends, has failed, and it is said which one it was.
+mkdir -p "$TMPDIR_TEST/test_ends"
+cat > "$TMPDIR_TEST/test_ends/exit_test.omg" <<'EOF'
+;;;omg
+import "std/test" as test
+proc test_fails() { test.check(false, "seen") }
+proc test_exits() { exit(0) }
+proc test_never_run() { test.eq(1, 2) }
+EOF
+printf ';;;omg\nproc test_one() { }\nexit(0)\n' > "$TMPDIR_TEST/test_ends/first_test.omg"
+printf ';;;omg\nproc test_good() { }\nproc test_hangs() { loop true { } }\n' > "$TMPDIR_TEST/test_ends/hang_test.omg"
+printf ';;;omg\nloop true { sleep_ms(10) }\n' > "$TMPDIR_TEST/test_ends/old_test.omg"
+assert_eq "--test: a test that ends the program has failed, and one that never ends is stopped" "  FAIL  test_fails: this is not so: seen
+  FAIL  test_exits: it ended the program, with exit code 0
+        1 test after it did not run
+  FAIL  exit_test.omg (2 tests, N ms)
+  FAIL  first_test.omg: the program ended with exit code 0 before its tests began
+  FAIL  first_test.omg (N ms)
+  FAIL  test_hangs: it was not done after 1 s and was stopped (--timeout <seconds>)
+  FAIL  hang_test.omg (2 tests, N ms)
+  FAIL  old_test.omg: it was not done after 1 s and was stopped (--timeout <seconds>)
+  FAIL  old_test.omg (N ms)
+---
+6 test(s): 1 passed, 5 failed (N ms)
+exit code 1" "$(cd "$TMPDIR_TEST/test_ends" && "$OMG_NATIVE" --test --timeout 1 2>&1 | grep -v 'File "\|proc test_fails\|\^' |
+    tr -d '\r' | sed -E 's/[0-9]+ ms/N ms/'; echo "exit code ${PIPESTATUS[0]}")"
 
 # === omg --cover =========================================================
 section "Driver: omg --cover"

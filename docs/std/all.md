@@ -42,6 +42,7 @@ Working with text. [More](str.md)
 - [`str.center(s: String, width: Int, ch: String := " "): String`](str.md#center): `s` in the middle of `width` characters.
 - [`str.wrap(s: String, width: Int): String`](str.md#wrap): `s` in lines of at most `width` characters, broken between words.
 - [`str.chars(s: String): [String]`](str.md#chars): The characters of a text as a list.
+- [`str.quoted(s: String): String`](str.md#quoted): `s` as it is written in a program: in quotes, with `\n` for the end of a line.
 - [`str.reverse(s: String): String`](str.md#reverse): `s` from its end to its beginning.
 - [`str.index_of(s: String, sub: String): Int`](str.md#index_of): Where `sub` begins in `s`, or -1.
 - [`str.last_index_of(s: String, sub: String): Int`](str.md#last_index_of): Where the last `sub` in `s` begins, or -1.
@@ -242,7 +243,7 @@ Reading and writing files, and folders with everything in them. [More](files.md)
 
 Taking paths of files apart and putting them together. [More](path.md)
 
-- [`path.is_abs(p: String): Bool`](path.md#is_abs): Does this path begin at the top, with `/`, `\` or a drive such as `C:/`?
+- [`path.is_abs(p: String): Bool`](path.md#is_abs): Does this path begin at the top, with `/`?
 - [`path.normalize(p: String): String`](path.md#normalize): The same path written in the shortest way: without `.`, `..`, doubled separators and one at the end.
 - [`path.join(a: String, b: String): String`](path.md#join): Two parts of a path put together.
 - [`path.join_all(parts: [String]): String`](path.md#join_all): Any number of parts put together.
@@ -258,6 +259,7 @@ Taking paths of files apart and putting them together. [More](path.md)
 
 What a program is told on the command line. [More](cli.md)
 
+- [`cli.warn(text: String)`](cli.md#warn): A line for the person who started the program: a warning, a mistake, how far it is.
 - [`cli.Program(name: String, about: String := "", version: String? := none)`](cli.md#program): A program, or one of its commands: `cli.Program("tasks", "Keep a list of things to do", "1.0")`.
 - [`flag(name: String, help: String := "", options: Dict := {})`](cli.md#programflag): Something that is switched on by its name: `--loud`.
 - [`option(name: String, help: String := "", options: Dict := {})`](cli.md#programoption): Something with a value: `--port 8080`.
@@ -314,7 +316,7 @@ Checks for your own programs. [More](test.md)
 - [`test.approx(actual: Int | Float, expected: Int | Float, eps: Int | Float := 0.000000001, label := none)`](test.md#approx): Do two numbers differ by `eps` at most?
 - [`test.raises(fn: Proc | Dict, kind: String := "", label := none): String`](test.md#raises): Does calling `fn` raise an error of this kind, or any if none is named?
 - [`test.skip(why: String)`](test.md#skip): Leave the test that is running, because it cannot be done here.
-- [`test.run(module: Dict, only: String := "", all: Bool := false): Dict`](test.md#run): Run the tests of a module: each proc whose name begins with `test_`, or only those with `only` in their names.
+- [`test.run(module: Dict, only: String := "", all: Bool := false, before: Proc? := none): Dict`](test.md#run): Run the tests of a module: each proc whose name begins with `test_`, or only those with `only` in their names.
 - [`test.suite(name: String): Dict`](test.md#suite): The other way, for a program that is its own test: a set of checks that are counted, and go on after one that does not hold.
 
 ## std/time

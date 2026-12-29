@@ -618,9 +618,9 @@ EOF
 mkdir -p "$TMPDIR_TEST/info"
 assert_every_path "file_info tells what is at a path, remove_dir takes an empty directory away" \
     "$TMPDIR_TEST/file_info.omg" \
-    "[file, 5, true, 256]
-[dir, dir]
-[, , ]
+    "[\"file\", 5, true, 256]
+[\"dir\", \"dir\"]
+[none, none, none]
 5
 5
 TypeError
@@ -656,7 +656,7 @@ assert_every_path "std/files walks a directory and removes it" \
 /b/e
 /b/two
 /three
-[a]
+[\"a\"]
 true" yes "$TMPDIR_TEST/info"
 
 if [ -z "$OMG_WINDOWS" ]; then
@@ -688,9 +688,9 @@ EOF
     assert_every_path "file_info and links, permissions and devices" \
         "$TMPDIR_TEST/file_links.omg" \
         "416
-[link, file]
-[link, dir]
-[link, ]
+[\"link\", \"file\"]
+[\"link\", \"dir\"]
+[\"link\", none]
 [4, 5]
 other
 3
@@ -720,15 +720,15 @@ EOF
     stat_lines() {
         local name what
         for name in file again link pipe dir; do
-            what=""
-            [ "$name" = pipe ] && what=pipe
+            what='""'
+            [ "$name" = pipe ] && what='"pipe"'
             if [ "$(uname -s)" = Darwin ]; then
                 echo "[$(/usr/bin/stat -f '%d, %i, %b, %l, %a, %m, %c' "$TMPDIR_TEST/stat/$name"), $what, $(/usr/bin/stat -f %k "$TMPDIR_TEST/stat/$name")]"
             else
                 echo "[$(stat -c '%d, %i, %b, %h, %X, %Y, %Z' "$TMPDIR_TEST/stat/$name"), $what, $(stat -c %o "$TMPDIR_TEST/stat/$name")]"
             fi
         done
-        echo "[other, char, true]"
+        echo "[\"other\", \"char\", true]"
     }
     assert_every_path "file_info says what the system's stat says" "$TMPDIR_TEST/file_stat.omg" \
         "$(stat_lines)" yes "$TMPDIR_TEST/stat"
@@ -747,7 +747,7 @@ for bad in [proc() { disk_space(3) }, proc() { disk_space("no/such/place") }] {
 }
 EOF
 assert_every_path "disk_space tells how full a disk is" "$TMPDIR_TEST/disk_space.omg" \
-    "[total, used, free, files, files_free, block_size]
+    "[\"total\", \"used\", \"free\", \"files\", \"files_free\", \"block_size\"]
 true
 true
 true
@@ -810,7 +810,7 @@ for bad in [proc() { file_set_owner(f + "/none", -1, -1) }, proc() { file_set_ow
 }
 EOF
     assert_every_path "user_ids and file_set_owner" "$TMPDIR_TEST/user_ids.omg" \
-        "[uid, gid, groups]
+        "[\"uid\", \"gid\", \"groups\"]
 [true, true, 5]
 [true, true, true]
 FileError.NotFound
@@ -924,28 +924,26 @@ ValueError
 TypeError"
     proc_status=""
     [ -e /proc/self/status ] && proc_status="
-[0, Uid: 12345 12345 12345 12345.Gid: 77 77 77 77.Groups: 29 44 .]
-[0, Uid: 12345 12345 12345 12345.Gid: 77 77 77 77.Groups: .]"
+[0, \"Uid: 12345 12345 12345 12345.Gid: 77 77 77 77.Groups: 29 44 .\"]
+[0, \"Uid: 12345 12345 12345 12345.Gid: 77 77 77 77.Groups: .\"]"
     expected="$refused
 root
 [12345, 78]
 [12345, 79]
 [1, 12345]
-[0, 12345.77.]
-[0, 12345.77.]$proc_status
-[0, no.]
-[0, hidden.]
+[0, \"12345.77.\"]
+[0, \"12345.77.\"]$proc_status
+[0, \"no.\"]
+[0, \"hidden.\"]
 false
-[0, hidden.]
+[0, \"hidden.\"]
 FileError.Denied
 FileError.Denied
-[0, ]
-[12346, hi
-ho
-]
+[0, \"\"]
+[12346, \"hi\\nho\\n\"]
 FileError.Denied
 ProcessError.NotFound
-[0, mine]
+[0, \"mine\"]
 true"
     if [ "$(id -u)" != 0 ] && [ -z "$as_root" ]; then
         expected="$refused
@@ -1028,15 +1026,15 @@ EOF
 mkdir -p "$TMPDIR_TEST/make_link"
 assert_every_path "make_link makes a link, and link_target reads it" "$TMPDIR_TEST/make_link.omg" \
     "true
-[link, link, link]
-[dir, , true]
-[one, sub, 9]
+[\"link\", \"link\", \"link\"]
+[\"dir\", none, true]
+[\"one\", \"sub\", 9]
 FileError.Exists
 FileError.WrongKind
 FileError.NotFound
 TypeError
 TypeError
-[one]" yes "$TMPDIR_TEST/make_link"
+[\"one\"]" yes "$TMPDIR_TEST/make_link"
 
 # files.copy: no rights that somebody has lent to a program, through no link in the way, twice.
 cat > "$TMPDIR_TEST/copy.omg" <<'EOF'
@@ -1045,7 +1043,7 @@ import "std/files" as files
 alloc d := files.temp_dir()
 proc at(name) { return d + "/" + name }
 proc mode(name) { return f"{file_info(at(name)).mode:o}" }
-proc err(fn) { try { fn() } except e { return str_find(e, " is there, and is no ") > 0 ? "in the way" : e[:10] } return "fine" }
+proc err(fn) { try { fn() } except e { return str_find(e, " is there, and is no ") > 0 ? "in the way" : e[:str_find(e, ":")] } return "fine" }
 proc put(name, text) { files.save(at(name), text) }
 
 make_dir(at("su"))
@@ -1116,7 +1114,7 @@ chmod(at("there"), 0o777)
 
 # While it copies: a pipe in the place of a file that is read, so that it has to wait.
 make_fifo(at("pipe"), 0o600)
-try { files.copy(at("pipe"), at("x")) } except e { emit e[:11] }
+try { files.copy(at("pipe"), at("x")) } except e { emit e[:str_find(e, ":")] }
 make_fifo(at("private/in/pipe"), 0o600)
 try { files.copy(at("private"), at("public")) } except e { emit e[-20:] }
 emit file_exists(at("public"))
@@ -1130,21 +1128,115 @@ files.remove_tree(d)
 EOF
 if [ -z "$OMG_WINDOWS" ]; then
     assert_every_path "files.copy: permissions, links, and what is there already" "$TMPDIR_TEST/copy.omg" \
-        "[750, 755, 755]
-[in the way, precious, 700]
-[newer, file, new, precious]
-[two, 444, x, [link, more, x]]
-[in the way, ValueError]
-[file, link, ValueError]
-[link, three, [now, sub, x]]
+        "[\"750\", \"755\", \"755\"]
+[\"in the way\", \"precious\", \"700\"]
+[\"newer\", \"file\", \"new\", \"precious\"]
+[\"two\", \"444\", \"x\", [\"link\", \"more\", \"x\"]]
+[\"in the way\", \"FileError.Exists\"]
+[\"file\", \"link\", \"FileError.NotFound\"]
+[\"link\", \"three\", [\"now\", \"sub\", \"x\"]]
 deep" yes
     for way in "" --vm; do
-        assert_eq "files.copy: private folders stay private ($way)" "ValueError:
+        assert_eq "files.copy: private folders stay private ($way)" "FileError.WrongKind
 /in/pipe' is no file
 false
  and is no file
-[711, 700, 644]" "$("$OMG_NATIVE" $way "$TMPDIR_TEST/copy_private.omg" 2>&1)"
+[\"711\", \"700\", \"644\"]" "$("$OMG_NATIVE" $way "$TMPDIR_TEST/copy_private.omg" 2>&1)"
     done
+fi
+
+# std/zones has the past of all zones for systems without files of it. Where there are files of
+# the same release, both have to say the same at each change and at moments between them.
+cat > "$TMPDIR_TEST/zones_past.omg" <<'EOF'
+;;;omg
+import "std/random" as random
+import "std/str" as str
+import "std/time" as time
+import "std/zones" as zones
+alloc r := random.Source(5)
+alloc names := zones.names()
+for [_, its] in zones._OTHERS { for each in its { append(names, str.split(each, " ")[0]) } }
+emit length(names) > 590
+for name in names {
+    alloc files := time._zone_file("/usr/share/zoneinfo/" + name)
+    if files == none { continue }           # some are in a package of their own
+    alloc table := time._by_table(name)
+    alloc moments := [r.between(0, 4102444800) for _ in 0..40]
+    for sec in files.times { if sec > 3600 { append(moments, sec - 1) append(moments, sec) append(moments, sec + 3600) } }
+    alloc wrong := [time.iso(sec * 1000) for sec in moments if time._clock_at(files, sec) != time._clock_at(table, sec)]
+    if length(wrong) > 0 { emit f"{name}: {length(wrong)} differ, the first at {wrong[0]}" }
+}
+EOF
+if [ "$(head -n 1 /usr/share/zoneinfo/tzdata.zi 2>/dev/null)" = "# version $(sed -n 's/.*from release \([0-9a-z]*\) of the IANA.*/\1/p' std/zones.omg)" ]; then
+    assert_eq "std/zones: the past of all zones is that of the system's files" "true" "$("$OMG_NATIVE" "$TMPDIR_TEST/zones_past.omg" 2>&1)"
+fi
+
+# std/path: what separates the parts of a path is up to the system. It takes the variable OS
+# for that, so both ways can be tried on every one.
+cat > "$TMPDIR_TEST/path_ways.omg" <<'EOF'
+;;;omg
+import "std/path" as path
+for p in ["\\a", "C:/a", "C:\\a", "C:a", "C:", ":a", "a\\b/", "\\\\pc\\share\\x"] {
+    emit [p, path.is_abs(p), path.normalize(p), path.dirname(p), path.basename(p), path.split_parts(p)]
+}
+emit [path.normalize("C:\\foo\\bar\\..\\baz\\"), path.join("C:\\a", "b\\..\\c"), path.join("C:", "foo"), path.join("d", "one\\"), path.join("d", "\\x"), path.join("d", "..\\x")]
+emit [path.dirname("C:/"), path.basename("C:/"), path.with_ext("a.b\\c", "d"), path.stem("a\\b.c"), path.ext("a.b\\c")]
+emit [path.join_all(p) for p in [["C:", "a"], ["C:a", "..", "b"], ["./C:", "a", "b"], ["a", "C:", "..", "b"], ["C:/", "..", "a"], ["a", "b\\..", "\\c", "d"]]]
+EOF
+assert_eq "std/path on Windows: \\ separates, and there are drives" '["\\a", true, "/a", "/", "a", ["/", "a"]]
+["C:/a", true, "C:/a", "C:/", "a", ["C:/", "a"]]
+["C:\\a", true, "C:/a", "C:/", "a", ["C:/", "a"]]
+["C:a", false, "C:a", "C:", "a", ["C:", "a"]]
+["C:", false, "C:", "C:", "", ["C:"]]
+[":a", false, ":a", ".", ":a", [":a"]]
+["a\\b/", false, "a/b", "a", "b", ["a", "b"]]
+["\\\\pc\\share\\x", true, "//pc/share/x", "//pc/share/", "x", ["//pc/share/", "x"]]
+["C:/foo/baz", "C:/a/c", "C:foo", "d/one", "/x", "x"]
+["C:/", "", "a.b/c.d", "b", ""]
+["C:a", "C:b", "C:a/b", "a/b", "C:/a", "/c/d"]' "$(OS=Windows_NT "$OMG_NATIVE" "$TMPDIR_TEST/path_ways.omg" 2>&1 | tr -d '\r')"
+assert_eq "std/path elsewhere: \\ and : are letters of a name" '["\\a", false, "\\a", ".", "\\a", ["\\a"]]
+["C:/a", false, "C:/a", "C:", "a", ["C:", "a"]]
+["C:\\a", false, "C:\\a", ".", "C:\\a", ["C:\\a"]]
+["C:a", false, "C:a", ".", "C:a", ["C:a"]]
+["C:", false, "C:", ".", "C:", ["C:"]]
+[":a", false, ":a", ".", ":a", [":a"]]
+["a\\b/", false, "a\\b", ".", "a\\b", ["a\\b"]]
+["\\\\pc\\share\\x", false, "\\\\pc\\share\\x", ".", "\\\\pc\\share\\x", ["\\\\pc\\share\\x"]]
+["C:\\foo\\bar\\..\\baz\\", "C:\\a/b\\..\\c", "C:/foo", "d/one\\", "d/\\x", "d/..\\x"]
+[".", "C:", "a.d", "a\\b", ".b\\c"]
+["C:/a", "b", "C:/a/b", "a/b", "a", "a/b\\../\\c/d"]' "$(OS=other "$OMG_NATIVE" "$TMPDIR_TEST/path_ways.omg" 2>&1 | tr -d '\r')"
+
+# Files with such names, found with read_dir, are the ones that std/path and std/files open.
+cat > "$TMPDIR_TEST/path_names.omg" <<'EOF'
+;;;omg
+import "std/files" as files
+import "std/list" as list
+import "std/path" as path
+alloc d := files.temp_dir()
+make_dir(d + "/in")
+for name in ["one", "one\\", "two\\three", "..\\up", "C:", "C:x", "\\"] { files.save(d + "/in/" + name, "of " + name) }
+make_dir(d + "/in/a\\b")
+files.save(d + "/in/a\\b/c\\", "deep")
+alloc names := list.sort(read_dir(d + "/in"))
+emit length(names)
+for name in names {
+    alloc p := path.join(d + "/in", name)
+    if p != d + "/in/" + name { emit ["another path", p] }
+    if path.basename(p) != name or path.dirname(p) != d + "/in" { emit ["taken apart", p] }
+    if file_info(p).kind == "file" and read_file(p) != "of " + name { emit ["another file", p] }
+}
+files.copy(d + "/in", d + "/out")
+emit [p[length(d):] for p in files.walk(d + "/out", true)] == [str_find(p, "/in") == 0 ? "/out" + p[3:] : p for p in [q[length(d):] for q in files.walk(d + "/in", true)]]
+emit [p[length(d):] for p in files.matching(d + "/out", "*\\")]
+files.remove_tree(d + "/in")
+emit [file_exists(d + "/in"), length(read_dir(d + "/out"))]
+files.remove_tree(d)
+EOF
+if [ -z "$OMG_WINDOWS" ]; then
+    assert_every_path "files with \\ and : in their names" "$TMPDIR_TEST/path_names.omg" '8
+true
+["/out/\\", "/out/a\\b/c\\", "/out/one\\"]
+[false, 8]' yes
 fi
 
 # A folder that is closed for this user. root may look into every one.
@@ -1162,15 +1254,15 @@ chmod(d + "/closed", 0)
 proc short(paths) { return [str.replace(p, d + "/", "") for p in paths] }
 emit short(files.matching(d, "*.csv"))
 emit short(files.walk(d, true))
-try { files.walk(d) } except e: ValueError { emit str_find(e, "closed") > 0 }
-try { files.walk(d + "/closed", true) } except e: ValueError { emit "ValueError" }
+try { files.walk(d) } except e: FileError.Denied { emit str_find(e, "closed") > 0 }
+try { files.walk(d + "/closed", true) } except e: FileError.Denied { emit "Denied" }
 chmod(d + "/closed", 0o700)
 files.remove_tree(d)
 EOF
-    assert_eq "files.matching leaves out closed folders, files.walk only when it is told to" "[a/x.csv, z/x.csv]
-[a, a/x.csv, closed, z, z/x.csv]
+    assert_eq "files.matching leaves out closed folders, files.walk only when it is told to" "[\"a/x.csv\", \"z/x.csv\"]
+[\"a\", \"a/x.csv\", \"closed\", \"z\", \"z/x.csv\"]
 true
-ValueError" "$("$OMG_NATIVE" "$TMPDIR_TEST/closed.omg" 2>&1)"
+Denied" "$("$OMG_NATIVE" "$TMPDIR_TEST/closed.omg" 2>&1)"
 fi
 
 # A password as somebody types it, in a terminal: arrows and other keys that send
@@ -1207,13 +1299,13 @@ for keys in [["ab\x1b[Dc\r"], ["\x1b[3~x\x1bOPy\x1b[1;5C\r"], ["a", "\x1b", "[b\
 }
 EOF
     for way in "" --vm; do
-        assert_eq "term.secret takes keys as they are meant${way:+ ($way)}" "[abc] asked
-[xy] asked
-[a[b] asked
-[z] asked
-[ün] asked
-[right] asked
-[] asked" "$("$OMG_NATIVE" "$TMPDIR_TEST/secret_types.omg" "$OMG_NATIVE" "$way" "$TMPDIR_TEST/secret_asks.omg" "$TMPDIR_TEST/secret_out" 2>&1)"
+        assert_eq "term.secret takes keys as they are meant${way:+ ($way)}" "[\"abc\"] asked
+[\"xy\"] asked
+[\"a[b\"] asked
+[\"z\"] asked
+[\"ün\"] asked
+[\"right\"] asked
+[none] asked" "$("$OMG_NATIVE" "$TMPDIR_TEST/secret_types.omg" "$OMG_NATIVE" "$way" "$TMPDIR_TEST/secret_asks.omg" "$TMPDIR_TEST/secret_out" 2>&1)"
     done
 fi
 
@@ -1253,7 +1345,7 @@ if [ "$(uname)" = Linux ]; then
     cd "$TMPDIR_TEST/long_path" || exit 1
     assert_every_path "a relative path of 4,095 bytes" "$TMPDIR_TEST/long_path.omg" \
         "4095
-[4, true, here, file]
+[4, true, \"here\", \"file\"]
 [false, true, 1]
 FileError
 false" yes
@@ -1269,7 +1361,7 @@ for bad in [proc() { terminal_size(3) }, proc() { terminal_size(-1) }, proc() { 
 }
 EOF
 assert_every_path "terminal_size of what is no terminal" "$TMPDIR_TEST/terminal_size.omg" \
-    "[, , ]
+    "[none, none, none]
 ValueError
 ValueError
 TypeError" yes </dev/null
@@ -1320,7 +1412,7 @@ emit attempt(proc() { return make_dir(d + "/a/b/c") })
 emit is_dir(d + "/a/b/c")
 EOF
 mkdir -p "$TMPDIR_TEST/file_kinds"
-four_type_errors="[TypeError, TypeError, TypeError, TypeError]"
+four_type_errors="[\"TypeError\", \"TypeError\", \"TypeError\", \"TypeError\"]"
 assert_every_path "file builtins test the kinds of their arguments" "$TMPDIR_TEST/file_kinds.omg" \
     "$four_type_errors
 $four_type_errors
@@ -1330,7 +1422,7 @@ $four_type_errors
 $four_type_errors
 $four_type_errors
 $four_type_errors
-[TypeError, TypeError, 0]
+[\"TypeError\", \"TypeError\", \"0\"]
 FileError.NotFound
 FileError.Exists
 true
@@ -1379,7 +1471,7 @@ alloc big := string_bytes(list_join(list_repeat("x", 200000), ""))
 emit lost(big, "wb")
 EOF
     assert_every_path "writing a file to a full disk is an error" "$TMPDIR_TEST/full.omg" \
-        "[FileError.Full, FileError.Full, FileError.Full]
+        "[\"FileError.Full\", \"FileError.Full\", \"FileError.Full\"]
 FileError.Full" yes
     cat > "$TMPDIR_TEST/full_out.omg" <<'EOF'
 ;;;omg
@@ -1497,7 +1589,7 @@ two
 three
 oops
 [97, 98, 99]
-[defg, 0]
+[\"defg\", 0]
 four
 FileError.Exists" "$(printf 'abcdefg' | "$@" 2>&1 | tr -d '\r')"
 }
@@ -1927,6 +2019,27 @@ FileError.NotFound
 FileError.NotFound
 TypeError
 TypeError" yes "$TMPDIR_TEST/mv_a.txt" "$TMPDIR_TEST/mv_b.txt" "$TMPDIR_TEST/mv_c.txt"
+
+section "A line for the error output: cli.warn"
+
+cat > "$TMPDIR_TEST/warn.omg" <<'EOF'
+;;;omg
+import "std/cli" as cli
+cli.warn("warned: \u{e9}")
+emit "went on"
+EOF
+assert_every_path "it comes there, and the program goes on" "$TMPDIR_TEST/warn.omg" "warned: é
+went on" yes
+assert_eq "it is not in the output" "went on" "$("$OMG_NATIVE" "$TMPDIR_TEST/warn.omg" 2>/dev/null | tr -d '\r')"
+assert_eq "nobody sees it where the error output is closed, which is no mistake" "went on" \
+    "$("$OMG_NATIVE" "$TMPDIR_TEST/warn.omg" 2>&- | tr -d '\r')"
+
+section "Values inside lists are shown as they are written in a program"
+
+# Random ones, of all kinds and with every character that needs care (decision 103).
+"$OMG_NATIVE" tests/lists/shown.omg 500 1 "$TMPDIR_TEST/shown.omg"
+assert_every_path "what is shown of 500 values is a program that has them" "$TMPDIR_TEST/shown.omg" \
+    "$(cat "$TMPDIR_TEST/shown.omg.text")" yes
 
 section "Every builtin can be called by its name"
 

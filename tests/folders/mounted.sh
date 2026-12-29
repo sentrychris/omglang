@@ -161,7 +161,7 @@ done
 on_usb phone:plain:spills
 for size in 3000 20000000; do
     head -c $size "$D/large" > "$D/moved"
-    is "the file manager keeps a file of $size bytes that did not arrive" "[the disk cannot be read or written here, not all of it could be copied, so it is still here too] $size" \
+    is "the file manager keeps a file of $size bytes that did not arrive" "[\"the disk cannot be read or written here\", \"not all of it could be copied, so it is still here too\"] $size" \
         "$("$BIN/files_test" --move "$D/moved" "$at/moved" 2>&1) $(stat -c %s "$D/moved")"
 done
 is "and nothing of it stays there" "" "$(ls -A "$at" | grep "moved\|part")"
@@ -270,7 +270,7 @@ for i in 1 2 3 4; do ip address add 10.9.9.$i/32 dev lo; done
 ip route add 239.0.0.0/8 dev lo src 10.9.9.1 || exit 1
 "$1/neighbours" 5300 < "$2/go-on" > "$2/neighbours.log" 2>&1 &
 exec 3> "$2/go-on"
-for i in $(seq 100); do grep -q ready "$2/neighbours.log" && break; sleep 0.1; done
+for i in $(seq 100); do grep -q ready "$2/neighbours.log" 2> /dev/null && break; sleep 0.1; done
 OMG_NAMES_PORT=5300 "$1/omg-folder" find 2>&1 | sort
 END
 is "computers that say that they have folders for others" "Other smb://10.9.9.3

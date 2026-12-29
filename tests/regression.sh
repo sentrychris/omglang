@@ -367,7 +367,7 @@ assert_eq "no header: the error is reported on line 5 (built)" "1" "$actual"
 # === An import that is not reached ========================================
 section "Regression: a module whose first import is not reached"
 UNREACHED="$REPO_ROOT/tests/regression/unreached_import.omg"
-EXPECTED=$'2\n5\n[half, quarter]'
+EXPECTED=$'halves\n2\n5\n["half", "quarter"]'
 assert_eq "its procs are there for the next import (run)" "$EXPECTED" "$("$OMG_NATIVE" "$UNREACHED" 2>&1)"
 assert_eq "its procs are there for the next import (VM)" "$EXPECTED" "$("$OMG_NATIVE" --vm "$UNREACHED" 2>&1)"
 

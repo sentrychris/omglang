@@ -664,6 +664,15 @@ function omg_float_text(v) {
     return v.toExponential().replace(/e([+-])(\d)$/, 'e$10$2');
 }
 
+// What a List or Dict holds, as it is written in a program (ADR 103).
+const OMG_ESCAPED = { '"': '\\"', '\\': '\\\\', '\n': '\\n', '\t': '\\t', '\r': '\\r' };
+function omg_quoted(s) {
+    return '"' + s.replace(/["\\\x00-\x1f\x7f]/g, (c) => OMG_ESCAPED[c] || '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0')) + '"';
+}
+function omg_inside(v, seen) {
+    return v === null ? 'none' : typeof v === 'string' ? omg_quoted(v) : omg_to_string(v, seen);
+}
+
 // Mirrors omg_rt.h's omg_value_to_cstr / omg_print_value. Used by
 // `emit` and by string concatenation when one side is non-string.
 function omg_to_string(v, seen) {
@@ -679,7 +688,7 @@ function omg_to_string(v, seen) {
         if (seen === undefined) seen = new Set();
         if (seen.has(v)) return '[...]';
         seen.add(v);
-        const out = '[' + v.map((x) => omg_to_string(x, seen)).join(', ') + ']';
+        const out = '[' + v.map((x) => omg_inside(x, seen)).join(', ') + ']';
         seen.delete(v);
         return out;
     }
@@ -694,7 +703,7 @@ function omg_to_string(v, seen) {
         if (seen.has(v)) return before + '{...}';
         seen.add(v);
         const parts = [];
-        for (const [k, val] of v) if (!named || k !== '__class__') parts.push(k + ': ' + omg_to_string(val, seen));
+        for (const [k, val] of v) if (!named || k !== '__class__') parts.push((/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? k : omg_quoted(k)) + ': ' + omg_inside(val, seen));
         seen.delete(v);
         return before + '{' + parts.join(', ') + '}';
     }
@@ -976,7 +985,9 @@ function omg_compare(x, y) {
     const a = x instanceof OmgFloat ? x.v : x;
     const b = y instanceof OmgFloat ? y.v : y;
     if (omg_is_int(a) && omg_is_int(b)) return a < b ? -1 : a > b ? 1 : a == b ? 0 : NaN;
-    omg_panic('TypeError', _omg_a_kind(x) + ' and ' + _omg_a_kind(y) + ' have no order');
+    // `a < b < c` compares what `a < b` gives with `c`.
+    const chain = typeof x === 'boolean' && omg_is_int(b) ? ': a < b < c is written a < b and b < c' : '';
+    omg_panic('TypeError', _omg_a_kind(x) + ' and ' + _omg_a_kind(y) + ' have no order' + chain);
 }
 
 function omg_lt(a, b) {
@@ -2157,7 +2168,7 @@ function omg_file_rename(old_path, new_path) {
         omg_panic('FileError.Unsupported', 'file_rename() requires file I/O (node-only)');
     }
     try { _omg_fs.renameSync(old_path, new_path); }
-    catch (e) { _omg_refused('FileError', "cannot rename '" + old_path + "'", e); }
+    catch (e) { _omg_refused('FileError', "cannot rename '" + old_path + "' to '" + new_path + "'", e); }
     return null;
 }
 

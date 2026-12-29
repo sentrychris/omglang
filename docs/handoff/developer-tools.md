@@ -55,6 +55,9 @@ and `omg-trace` in raw mode). What they can do, how they work and what they cann
 - In a container that allows no ptrace the suite `debugger` says so and tests only the interpreter's engine.
 - A step that differs between the engines: `random_test` with `--vm` and without says at which stop. Where they
   differ the interpreter was right more often than not.
+- A suite that a shell starts in the background has SIGINT ignored, and bash 3.2 on a Mac cannot put it back. What tests
+  Ctrl+C has to pass with both.
+- Windows refuses to end a process that is just ending ("Access is denied"). For the debugger that is no mistake.
 - Wine can fail at once with "double free" when the environment is large. `env -i HOME=... PATH=... wine` helps.
 
 ## What nobody has tried
@@ -64,8 +67,8 @@ and `omg-trace` in raw mode). What they can do, how they work and what they cann
 - `omg-lsp` in Vim and Helix: their settings in its README come from their manuals. Neovim 0.9.5
   (`tests/lsp/neovim.sh`) and Emacs 29.3 were tried.
 - `omg-debug` in another editor than VS Code and OMG Code.
-- The interpreter's engine on a real Windows, on a Mac, and with Ctrl+C in a Windows console. It was tried in Wine 9,
-  in QEMU for ARM and built through C on Linux. CI runs the suite `debugger` on all of them.
+- The interpreter's engine by hand on Windows or a Mac, and with Ctrl+C in a Windows console. Its tests ran on GitHub's
+  machines with Windows, Linux on ARM and macOS on Intel, and in Wine 9. CI runs the suite `debugger` on all of them.
 - `omg-debug` with one program out of a file that holds several (`omg --build --many`).
 - The debugger on real hardware; its tests ran on Linux 6.x in a virtual machine and on OMG OS in
   QEMU.

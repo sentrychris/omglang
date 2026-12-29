@@ -10,7 +10,7 @@ import "std/str" as str
 import "std/list" as list
 
 emit str.pad_left("7", 3, "0")                # 007
-emit list.sort(["pear", "apple", "fig"])      # [apple, fig, pear]
+emit list.sort(["pear", "apple", "fig"])      # ["apple", "fig", "pear"]
 ```
 
 To look for something: [all of it on one page](all.md). What needs no import, such as `length`,
