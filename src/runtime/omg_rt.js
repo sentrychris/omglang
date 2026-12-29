@@ -1633,7 +1633,11 @@ function omg_bytes_to_string(bs) {
     if (bs instanceof OmgBytes) return new TextDecoder().decode(bs.a.subarray(0, bs.n));
     if (!Array.isArray(bs)) omg_panic('TypeError', 'bytes_to_string() expects a list of bytes');
     const buf = new Uint8Array(bs.length);
-    for (let i = 0; i < bs.length; i++) buf[i] = Number(omg_as_int(bs[i]));
+    for (let i = 0; i < bs.length; i++) {
+        const b = bs[i];
+        if (!omg_is_int(b) || b < 0 || b > 255) omg_panic('TypeError', 'bytes_to_string() expects a list of bytes (0-255)');
+        buf[i] = Number(b);
+    }
     return new TextDecoder().decode(buf);
 }
 
