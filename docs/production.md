@@ -138,7 +138,7 @@ and of `tests/kept` do.
 
 | Today | Better | Where it stands |
 | ----- | ------ | --------------- |
-| Nobody has looked at the names of the parameters in `std/`, and with [ADR 86](adr/README.md) callers can use them | One look at all of them, since they stay from 1.0 on | open, once ADR 86 is built |
+| With [ADR 86](adr/README.md) callers can use the names of parameters. About 35 of the 750 procs in `std/` call the same thing otherwise than the rest (`otherwise`, `default_val`, `other`) | One word for each thing, since they stay from 1.0 on | agreed, in one commit when the new modules are joined |
 
 What was on this list and stays as it is, with the reasons: [ADR 106](adr/0106-what-becomes-an-error-before-1-0.md#what-stays).
 
