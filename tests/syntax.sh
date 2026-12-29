@@ -627,6 +627,10 @@ SyntaxError: function 'some' expects 1 to 2 arguments, got 0 on line 8 in FILE
 SyntaxError: function 'raise' expects 0 to 2 arguments, got 3 on line 9 in FILE
   9:1 | raise(\"a\", \"b\", \"c\")
       | ^^^^^"
+names "something piped into traceback()" 'try { emit 1 / 0 } except e { emit e |> traceback() }\n' \
+"SyntaxError: function 'traceback' expects 0 arguments, got 1 on line 2 in FILE
+  2:41 | try { emit 1 / 0 } except e { emit e |> traceback() }
+       |                                         ^^^^^^^^^"
 names "a builtin that is not called" 'try { emit 1 / 0 } except e {\n    raise\n}\nproc f(raise) { raise }\nexit\n' \
 "UndefinedIdentError: raise (it is called like a proc: 'raise(\"ValueError\", \"what went wrong\")', or 'raise()' for the same error once more) on line 2 in FILE
   2:5 |     raise
