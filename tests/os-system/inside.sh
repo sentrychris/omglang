@@ -38,12 +38,8 @@ look() {
 
 again=
 if [ -e /home/ada/note.txt ]; then
-    # The second start. From now on others are let in.
+    # The second start.
     again=yes
-    service on sshd
-    firewall allow tcp 22
-    until [ -s /etc/ssh/ssh_host_ed25519_key.pub ]; do sleep 0.2; done
-    say "sshd: $(cat /etc/ssh/ssh_host_ed25519_key.pub)"
     say "note: $(head -n 1 /home/ada/note.txt)"
 fi
 
@@ -65,6 +61,26 @@ if [ -n "$again" ]; then
     echo "a good password" | ada /bin/omg-wifi join Home > /check/wifi 2>&1
     until_said 'button "Wi-Fi" = Home'
     say joined
+    # In the settings she lets others log in, which the firewall has to know too, and gives the
+    # computer another name. For both she is asked for her password once.
+    window=/tmp/said-settings
+    until_window() { until grep -q -e "$1" $window 2> /dev/null; do sleep 0.2; done; }
+    OMG_LOGIN=/run/login/1000 ada /bin/env OMG_OUTLINE=/tmp/said /bin/settings remote &
+    until_window 'switch "Others can log in here" \[unchecked\]'
+    # It can say so before it is on the screen, and then the keys go to another window.
+    until_said 'button "Settings".*\[pressed\]'
+    say settings
+    until_window 'textbox "Your password".*\[focused\]'
+    say "who are you"
+    until_window 'switch "Others can log in here" \[checked\]'
+    until [ -s /etc/ssh/ssh_host_ed25519_key.pub ]; do sleep 0.2; done
+    say "sshd: $(cat /etc/ssh/ssh_host_ed25519_key.pub)"
+    until_window 'textbox "Name".*\[focused\]'
+    say "which name"
+    until_window 'They call it kitchen.local.'
+    { hostname; uname -n; cat /etc/hostname; namesd status | head -n 1; firewall | grep "tcp 22"; } > /check/changed 2>&1
+    say changed
+    while ps -e -o comm= | grep -q -x settings; do sleep 0.2; done
     # A folder of another computer, which is this one: the login service opens it for her.
     printf '#!/bin/sh\ncase "$1" in *assword*) echo engine ;; *) echo yes ;; esac\n' > /tmp/answer
     chmod 755 /tmp/answer
