@@ -149,7 +149,8 @@ bt_life() {
     bt_says typed "key 272 0"
     touch "$dir/caps"
     bt_says heard "lights 2" 2
-    cat "$dir/typed"
+    # two devices at the same time: which of them is first is a matter of chance
+    LC_ALL=C sort -s -k 1,1 "$dir/typed"
     echo "== out of reach, and back"
     bt_there "1 vanish"
     bt_until "Small keyboard .*not here"
