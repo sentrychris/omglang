@@ -264,9 +264,16 @@ ssh_begin small "LoginGraceTime 2" "MaxStartups 6"
 assert_eq "ten who say nothing from one address" "3 taken, and not for long" "$(within 60 "$W/helper" silent "$PORT" 10)"
 assert_eq "and then others get in again" "in" "$($T -p "$PORT" 127.0.0.1 'echo in' < /dev/null 2> /dev/null)"
 kill $SSH_PID
+ssh_begin words "PerSourcePenalties no"
 # The work for a password grows with the square of its length. Who cannot read /etc/shadow
 # takes none, and ends the connection.
-assert_eq "a password of 25,000 letters keeps nobody busy" "soon" "$(within 60 "$W/helper" password "$HERE" 25000 | sed 's/.*, //')"
+assert_eq "a password of 25,000 letters keeps nobody busy" "soon" "$(within 60 "$W/helper" login "$PORT" nobody-like-that password 25000 | sed 's/.*, //')"
+within 60 "$W/helper" login "$PORT" $'eve\nroot is in from 10.0.0.1:22, with a password' other 1 > /dev/null
+within 60 "$W/helper" login "$PORT" "$(printf '%0100000d' 0)" other 1 > /dev/null
+assert_eq "nobody writes lines of their own into the log" "eve?root is in from 10.0.0.1:22, with a password from 127.0.0.1 was not let in (other)" \
+    "$(grep 'root is in' "$W/words.log" | sed 's/\(127.0.0.1\):[0-9]*/\1/')"
+assert_eq "nor long ones" "" "$(grep '.\{1000\}' "$W/words.log" | cut -c1-100)"
+kill $SSH_PID
 assert_eq "150 who say broken things" "some got in" "$(within 300 "$W/helper" broken "$HERE" "$W/one" 1 150)"
 # On a busy computer some of them are still busy with the last words of those. While they are,
 # nobody else from this address gets in.
