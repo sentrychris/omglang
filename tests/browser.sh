@@ -252,10 +252,10 @@ assert_eq "a gzip file unpacks to what was packed" \
     "14740 cd6584ac61db682c9ff7e4e8a0cb9db59aa6015c9b924caef45b7f770628d936" \
     "$(br gunzip tests/browser/pages/twenty.gz)"
 assert_eq "an answer that unpacks to more than may be is given up before the memory is" \
-    "gzip: few bytes, 1000000, the page arrived damaged
-deflate: few bytes, 1000000, the page arrived damaged
-x-gzip: few bytes, 1000000, the page arrived damaged
-deflate: few bytes, 1000000, the page arrived damaged" "$(br packed)"
+    "gzip: few bytes, 1000000, the answer is larger than 999999 bytes
+deflate: few bytes, 1000000, the answer is larger than 999999 bytes
+x-gzip: few bytes, 1000000, the answer is larger than 999999 bytes
+deflate: few bytes, 1000000, the answer is larger than 999999 bytes" "$(br packed)"
 assert_eq "what servers say in heads, damaged 30,000 times at random" "nothing went wrong" "$(br heads 1 30000)"
 assert_eq "a name of a server with 20,000 dots is judged at once" "[, false, false, false] at once" "$(br long)"
 
