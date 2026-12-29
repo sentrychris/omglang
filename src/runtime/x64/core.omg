@@ -2839,6 +2839,10 @@ alloc SHAPE_MOST := 67108863
 alloc FROZEN := 1
 alloc WATCHED := 2
 alloc FOR_CALL := 4            # only in what is noted
+# Of classes whose fields have types (see rt_types_test):
+alloc TYPED := 8               # an object of one
+alloc OWN_TYPED := 16          # it has types for its own fields
+alloc GIVES_TYPES := 32        # it has types for those of its objects
 
 alloc rt_shape_last := SHAPE_NONE      # the newest
 alloc rt_shape_steps := 0              # which key makes which shape of which: 16 bytes
@@ -2972,7 +2976,10 @@ proc rt_methods_changed() {
 # this hash, or loses it.
 proc rt_key_changed(d, h) {
     alloc shape := __peek32(d + D_CLASS)
-    if h == rt_hash_class and shape < HAS_SHAPES { __poke32(d + D_CLASS, SHAPE_NONE) }
+    if h == rt_hash_class {
+        if shape < HAS_SHAPES { __poke32(d + D_CLASS, SHAPE_NONE) }
+        __poke32(d + D_FROZEN, __peek32(d + D_FROZEN) & ~TYPED)
+    }
     if shape >= HAS_SHAPES and (h == rt_hash_methods or h == rt_hash_call or h == rt_str_hash("__new__")) {
         rt_methods_changed()
     }
@@ -2981,9 +2988,224 @@ proc rt_key_changed(d, h) {
 
 # A dict with something in D_FROZEN is about to change.
 proc rt_dict_guard(d) {
-    if __peek32(d + D_FROZEN) & FROZEN { rt_frozen_error() }
-    __poke32(d + D_FROZEN, 0)
-    return rt_methods_changed()
+    alloc marks := __peek32(d + D_FROZEN)
+    if marks & FROZEN { rt_frozen_error() }
+    if marks & WATCHED {
+        __poke32(d + D_FROZEN, marks & ~WATCHED)
+        rt_methods_changed()
+    }
+    return 0
+}
+
+# --- Fields with types ---
+#
+# A class whose fields have types has a frozen dict `__types__`: name -> a list of
+# [kinds, classes, "Dog.legs must be Int"], which a value has to fit all of. For its own
+# fields there is `__static_types__`. The class is marked for each, and its objects are
+# TYPED. So whoever stores into a dict only has to look at D_FROZEN, as it does anyway,
+# and all others pay nothing.
+
+# Is the value of this type? The bits of `kinds` are the numbers of type_of(), 256 is
+# a list of bytes, 512 what can be called and is no proc.
+proc rt_fits(tag, v, kinds, classes) {
+    if tag == T_DICT {
+        if kinds & 64 { return 1 }
+        if kinds & 512 {
+            if rt_dict_find(v, "__call__", rt_hash_call) != 0 or rt_method_of(v, "__call__", rt_hash_call) != 0 { return 1 }
+            if rt_dict_find(v, "__omg_class__", rt_str_hash("__omg_class__")) != 0 { return 1 }
+        }
+        alloc i := 0
+        loop i < __peek64(classes + L_LEN) {
+            alloc at := __peek64(classes + L_ITEMS) + i * 16
+            if __peek64(at + 8) == T_DICT and rt_is_a(v, __peek64(at)) { return 1 }
+            i := i + 1
+        }
+        return 0
+    }
+    return (kinds >> rt_kind_number(tag)) & 1 or tag == T_BYTES and kinds & 256 != 0
+}
+
+# What type_of() says.
+proc rt_kind_number(tag) {
+    if tag == T_INT { return 2 }
+    if tag == T_FLOAT { return 3 }
+    if tag == T_BOOL { return 1 }
+    if tag == T_STR { return 4 }
+    if tag == T_LIST or tag == T_BYTES { return 5 }
+    if tag == T_DICT { return 6 }
+    return tag == T_CLOSURE ? 7 : 0
+}
+
+# Is v an object of the class c, or of one below it?
+proc rt_is_a(v, c) { return rt_is_below(rt_dict_in(v, "__class__"), c) }
+
+# Is `up` the class c, or one below it?
+proc rt_is_below(up, c) {
+    alloc steps := 0
+    loop up != 0 and steps < 100000 {
+        if up == c or rt_same_id(up, c) { return 1 }
+        up := rt_dict_in(up, "__parent__")
+        steps := steps + 1
+    }
+    return 0
+}
+
+proc rt_same_id(a, b) {
+    alloc h := rt_str_hash("__id__")
+    alloc x := rt_dict_find(a, "__id__", h)
+    alloc y := rt_dict_find(b, "__id__", h)
+    return x != 0 and y != 0 and __peek64(x + 24) == T_INT and __peek64(y + 24) == T_INT and __peek64(x + 16) == __peek64(y + 16)
+}
+
+# What does not fit of all that is asked of a value, or 0: the address of [kinds, classes, text].
+proc rt_misfit(tests, tag, v) {
+    alloc at := __peek64(tests + L_ITEMS)
+    alloc end := at + __peek64(tests + L_LEN) * 16
+    loop at < end {
+        alloc one := __peek64(__peek64(at) + L_ITEMS)
+        if rt_fits(tag, v, __peek64(one), __peek64(one + 16)) == 0 { return one }
+        at := at + 16
+    }
+    return 0
+}
+
+# What is asked of the field `name`, as a list, or 0. Nothing is when a program has put
+# something else there.
+proc rt_tests_of(types, name, h) {
+    alloc e := types == 0 ? 0 : rt_dict_find(types, name, h)
+    if e == 0 or __peek64(e + 24) != T_LIST { return 0 }
+    alloc tests := __peek64(e + 16)
+    alloc at := __peek64(tests + L_ITEMS)
+    alloc end := at + __peek64(tests + L_LEN) * 16
+    loop at < end {
+        if __peek64(at + 8) != T_LIST or __peek64(__peek64(at) + L_LEN) != 3 { return 0 }
+        alloc one := __peek64(__peek64(at) + L_ITEMS)
+        if __peek64(one + 8) != T_INT or __peek64(one + 24) != T_LIST or __peek64(one + 40) != T_STR { return 0 }
+        at := at + 16
+    }
+    return tests
+}
+
+# "Dog.legs must be Int, not String"
+proc rt_misfit_error(one, tag, v) {
+    alloc b := rt_buf_new()
+    rt_buf_str(b, __peek64(one + 32))
+    rt_buf_str(b, ", not ")
+    alloc c := tag == T_DICT ? rt_dict_in(v, "__class__") : 0
+    alloc e := c == 0 ? 0 : rt_dict_find(c, "__name__", rt_str_hash("__name__"))
+    rt_buf_str(b, e != 0 and __peek64(e + 24) == T_STR ? __peek64(e + 16) : rt_kind(tag))
+    return rt_throw("TypeError", rt_buf_finish(b))
+}
+
+# Who has a Dog goes by the types of its fields. So it cannot become something else.
+proc rt_stays_error(c) {
+    alloc e := c == 0 ? 0 : rt_dict_find(c, "__name__", rt_str_hash("__name__"))
+    alloc name := e != 0 and __peek64(e + 24) == T_STR ? __peek64(e + 16) : "Dict"
+    alloc b := rt_buf_new()
+    rt_buf_str(b, "a ")
+    rt_buf_str(b, name)
+    rt_buf_str(b, " stays a ")
+    rt_buf_str(b, name)
+    rt_buf_str(b, ", because its fields have types")
+    return rt_throw("TypeError", rt_buf_finish(b))
+}
+
+# And a class cannot let go of them. This is for one of its names that begins with "__".
+proc rt_types_stay(marks, name) {
+    if marks & GIVES_TYPES and rt_str_eq(name, "__types__") or marks & OWN_TYPED and rt_str_eq(name, "__static_types__") {
+        rt_throw("TypeError", rt_str_concat("a class keeps the types of its fields", ""))
+    }
+    return 0
+}
+
+# May d, which has types for its fields, get this one?
+proc rt_types_test(d, name, tag, v) {
+    alloc marks := __peek32(d + D_FROZEN)
+    if __peek16(name + S_DATA) == UNDERSCORES { rt_types_stay(marks, name) }
+    alloc h := rt_str_hash(name)
+    if marks & TYPED {
+        alloc c := rt_dict_in(d, "__class__")
+        alloc tests := c == 0 ? 0 : rt_tests_of(rt_dict_in(c, "__types__"), name, h)
+        alloc one := tests == 0 ? 0 : rt_misfit(tests, tag, v)
+        if one != 0 { rt_misfit_error(one, tag, v) }
+        if h == rt_hash_class and rt_str_eq(name, "__class__") and (tag != T_DICT or rt_is_below(v, c) == 0) { rt_stays_error(c) }
+    }
+    if marks & OWN_TYPED {
+        alloc own := rt_tests_of(rt_dict_in(d, "__static_types__"), name, h)
+        alloc bad := own == 0 ? 0 : rt_misfit(own, tag, v)
+        if bad != 0 { rt_misfit_error(bad, tag, v) }
+    }
+    return 0
+}
+
+# Which entry of d does not fit the types of the class c, or 0. rt_misfit_at is what it does not fit.
+alloc rt_misfit_at := 0
+proc rt_types_bad(d, c) {
+    alloc types := rt_dict_in(c, "__types__")
+    if types == 0 { return 0 }
+    alloc i := 0
+    loop i < __peek64(types + D_USED) {
+        alloc t := __peek64(types + D_ENTRIES) + i * 32
+        i := i + 1
+        if __peek64(t) == 0 { continue }
+        alloc e := rt_dict_find(d, __peek64(t), __peek64(t + 8))
+        if e == 0 { continue }
+        alloc tests := rt_tests_of(types, __peek64(t), __peek64(t + 8))
+        if tests == 0 { continue }
+        rt_misfit_at := rt_misfit(tests, __peek64(e + 24), __peek64(e + 16))
+        if rt_misfit_at != 0 { return e }
+    }
+    return 0
+}
+
+# d is new, and was filled without looking at types. What does not fit is an error, and d goes.
+proc rt_types_made(d) {
+    alloc c := rt_dict_in(d, "__class__")
+    alloc e := c == 0 ? 0 : rt_types_bad(d, c)
+    if e == 0 { return 0 }
+    alloc tag := __peek64(e + 24)
+    alloc v := __peek64(e + 16)
+    return rt_misfit_error(rt_misfit_at, tag, v)
+}
+
+# The place that stores into fields called `name` has seen a TYPED object of this shape, and
+# the value fitted: note [16] the shape [20] the tags of all values that fit, a bit for
+# each [24] the shape of this value, when its class had to be looked at.
+proc rt_types_note(site, shape, d, name, tag, v) {
+    if shape <= SHAPE_NONE or shape >= PLAIN or __peek16(name + S_DATA) == UNDERSCORES { return 0 }
+    if __peek32(site + 16) != shape {
+        alloc c := rt_dict_in(d, "__class__")
+        alloc tests := c == 0 ? 0 : rt_tests_of(rt_dict_in(c, "__types__"), name, rt_str_hash(name))
+        alloc fit := -1
+        if tests != 0 {
+            alloc at := __peek64(tests + L_ITEMS)
+            alloc end := at + __peek64(tests + L_LEN) * 16
+            loop at < end {
+                alloc kinds := __peek64(__peek64(__peek64(at) + L_ITEMS))
+                alloc t := T_INT
+                loop t <= T_BYTES {
+                    if (kinds >> rt_kind_number(t)) & 1 == 0 and (t != T_BYTES or kinds & 256 == 0) { fit := fit & ~(1 << t) }
+                    t := t + 1
+                }
+                at := at + 16
+            }
+        }
+        __poke32(site + 16, shape)
+        __poke32(site + 20, fit)
+        __poke32(site + 24, 0)
+    }
+    if tag == T_DICT {
+        alloc its := __peek32(v + D_CLASS)
+        if its > SHAPE_NONE and its < PLAIN { __poke32(site + 24, its) }
+    }
+    return 0
+}
+
+# Is it certain from that that the value fits?
+proc rt_types_known(site, d, tag, v) {
+    if __peek32(d + D_FROZEN) != TYPED or __peek32(site + 16) != __peek32(d + D_CLASS) { return 0 }
+    if (__peek32(site + 20) >> tag) & 1 { return 1 }
+    return tag == T_DICT and __peek32(site + 24) != 0 and __peek32(site + 24) == __peek32(v + D_CLASS)
 }
 
 # The method m of the object d as a value.
@@ -3718,7 +3940,10 @@ proc rt_dict_put(d, key, tag, v) {
     alloc h := rt_str_hash(key)
     alloc e := rt_dict_find(d, key, h)
     if e != 0 {
-        if __peek16(key + S_DATA) == UNDERSCORES { rt_key_changed(d, h) }
+        if __peek16(key + S_DATA) == UNDERSCORES {
+            rt_key_changed(d, h)
+            if tag == T_DICT and __peek32(v + D_FROZEN) & (FROZEN | GIVES_TYPES) { rt_marks_for(d, key, v) }
+        }
         return rt_entry_put(e, tag, v)
     }
     return rt_dict_add(d, key, h, tag, v)
@@ -3734,6 +3959,18 @@ proc rt_entry_put(e, tag, v) {
     return 0
 }
 
+# d gets v, which has marks, under this key: are there types for the fields of d now?
+proc rt_marks_for(d, key, v) {
+    alloc mark := 0
+    if __peek32(v + D_FROZEN) & GIVES_TYPES and rt_str_eq(key, "__class__") { mark := TYPED }
+    if __peek32(v + D_FROZEN) & FROZEN {
+        if rt_str_eq(key, "__types__") { mark := GIVES_TYPES }
+        if rt_str_eq(key, "__static_types__") { mark := OWN_TYPED }
+    }
+    __poke32(d + D_FROZEN, __peek32(d + D_FROZEN) | mark)
+    return 0
+}
+
 # A new entry. Nothing in d may have this key, whose hash is h.
 proc rt_dict_add(d, key, h, tag, v) {
     alloc shape := __peek32(d + D_CLASS)
@@ -3741,6 +3978,7 @@ proc rt_dict_add(d, key, h, tag, v) {
         shape := __peek64(d + D_USED) >= PLAIN_MOST and shape >= PLAIN ? PLAIN + SHAPE_NONE : rt_shape_with(shape, key)
     }
     if h == rt_hash_call and shape >= HAS_SHAPES { rt_methods_changed() }
+    if tag == T_DICT and __peek32(v + D_FROZEN) & (FROZEN | GIVES_TYPES) { rt_marks_for(d, key, v) }
     if h == rt_hash_class and rt_str_eq(key, "__class__") {
         shape := SHAPE_NONE
         if tag == T_DICT and __peek64(d + D_USED) == 0 { shape := rt_shape_of_class(v) }
@@ -3800,6 +4038,8 @@ proc rt_dict_delete(d, key, h) {
     if __peek64(d + D_FROZEN) != PLAIN + SHAPE_NONE << 32 {
         alloc shape := __peek32(d + D_CLASS)
         if __peek32(d + D_FROZEN) & WATCHED { rt_dict_guard(d) }
+        if __peek32(d + D_FROZEN) & TYPED and h == rt_hash_class { rt_stays_error(rt_dict_in(d, "__class__")) }
+        if __peek32(d + D_FROZEN) & (GIVES_TYPES | OWN_TYPED) { rt_types_stay(__peek32(d + D_FROZEN), __peek64(e)) }
         if shape < HAS_SHAPES { __poke32(d + D_CLASS, (shape & PLAIN) + SHAPE_NONE) }
         rt_key_changed(d, h)
     }
@@ -3840,6 +4080,14 @@ proc rt_frozen_error() {
 proc rt_dict_store(d, ktag, k, tag, v) {
     if __peek32(d + D_FROZEN) {
         rt_dict_guard(d)
+        if ktag == T_STR { rt_types_test(d, k, tag, v) }
+    }
+    if tag == T_DICT and __peek32(v + D_FROZEN) & GIVES_TYPES and ktag == T_STR {
+        # What d has must fit, before it is an object of this class.
+        if rt_str_eq(k, "__class__") and rt_types_bad(d, v) != 0 {
+            alloc e := rt_types_bad(d, v)
+            rt_misfit_error(rt_misfit_at, __peek64(e + 24), __peek64(e + 16))
+        }
     }
     rt_inc(tag, v)
     if ktag == T_STR {
@@ -3923,6 +4171,7 @@ proc rt_dict_build(p, npairs) {
         rt_drop(T_STR, key)
         i := i + 1
     }
+    if __peek32(d + D_FROZEN) & TYPED { rt_types_made(d) }
     return d
 }
 
@@ -4028,7 +4277,8 @@ proc rt_object_new(key, c) {
     __poke64(d + D_ENTRIES, e)
     __poke64(d + D_INDEX, 0)
     __poke64(d + D_MASK, 0)
-    __poke64(d + D_FROZEN, (shapes & SHAPE_MOST) << 32)
+    # GIVES_TYPES of the class is TYPED of the object.
+    __poke64(d + D_FROZEN, (shapes & SHAPE_MOST) << 32 | (__peek32(c + D_FROZEN) & GIVES_TYPES) >> 2)
     __poke64(d + D_USED, 1)
     if cap > D_SCAN_MAX {
         alloc mask := rt_index_masks(cap)
@@ -4344,7 +4594,8 @@ proc rt_add_into(at, a, bt, b, slot, held, ct, c, kt, k) {
                 if k >= 0 and k < n { place := __peek64(c + L_ITEMS) + k * 16 }
             }
         } elif ct == T_DICT {
-            if __peek32(c + D_FROZEN) == 0 {
+            # The sum of texts or of lists fits where the one of them was, whatever types there are.
+            if (__peek32(c + D_FROZEN) & ~TYPED) == 0 and (at != T_BYTES or __peek32(c + D_FROZEN) == 0) {
                 alloc e := 0
                 if kt == T_STR {
                     e := rt_dict_find(c, k, rt_str_hash(k))
@@ -4970,7 +5221,7 @@ proc rt_store_index(bt, base, it, idx, vt, v) {
 # d.name := v with the entry noted, if d has that key and may be written.
 # Returns whether it did.
 proc rt_field_set(bt, base, vt, v, name, site) {
-    if bt == T_DICT and __peek32(base + D_FROZEN) == 0 {
+    if bt == T_DICT and (__peek32(base + D_FROZEN) == 0 or rt_types_known(site, base, vt, v)) {
         alloc e := rt_key_at(base, name, rt_str_hash(name), site)
         if e != 0 {
             alloc ot := __peek64(e + 24)
@@ -4991,7 +5242,7 @@ proc rt_store_attr_at(bt, base, vt, v, name, site) {
     alloc shape := 0
     if bt == T_DICT {
         shape := __peek32(base + D_CLASS)
-        if shape != 0 and __peek32(site + 8) == shape and __peek32(base + D_FROZEN) == 0 {
+        if shape != 0 and __peek32(site + 8) == shape and (__peek32(base + D_FROZEN) == 0 or rt_types_known(site, base, vt, v)) {
             alloc n := __peek64(base + D_USED)
             if n < __peek64(base + D_CAP) {
                 alloc e := __peek64(base + D_ENTRIES) + n * 32
@@ -5016,6 +5267,7 @@ proc rt_store_attr_at(bt, base, vt, v, name, site) {
         return 0
     }
     rt_store_attr(bt, base, vt, v, name)
+    if __peek32(base + D_FROZEN) == TYPED { rt_types_note(site, shape, base, name, vt, v) }
     alloc now := __peek32(base + D_CLASS)
     if shape > SHAPE_NONE and shape < now and now < HAS_SHAPES {
         __poke32(site + 8, shape)
@@ -5028,7 +5280,10 @@ proc rt_store_index_at(bt, base, vt, v, name, site) {
     if rt_field_set(bt, base, vt, v, name, site) {
         return 0
     }
-    return rt_store_index(bt, base, T_STR, name, vt, v)
+    alloc shape := bt == T_DICT ? __peek32(base + D_CLASS) : 0
+    rt_store_index(bt, base, T_STR, name, vt, v)
+    if bt == T_DICT and __peek32(base + D_FROZEN) == TYPED { rt_types_note(site, shape, base, name, vt, v) }
+    return 0
 }
 
 proc rt_store_attr(bt, base, vt, v, name) {

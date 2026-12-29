@@ -193,7 +193,10 @@ bad_program "a type that is not there"   'proc f(x: ) { return x }\n'          "
 bad_program "a type for a result"        'proc f(x): { return x }\n'           "Expected a type"
 bad_program "a type from elsewhere"      'proc f(x: string) { return x }\n'     "It is called 'String'"
 bad_program "another one, for bytes"     'proc f(x: bytes) { return x }\n'      "It is called 'Bytes'"
-bad_program "a field with a type"        'class A { alloc n: Int := 1 }\n'      "The fields of a class cannot have types"
+bad_program "a field without its type"   'class A { alloc n: }\n'               "Expected a type"
+bad_program "a field with neither"       'class A { alloc n }\n'                "Expected ':='"
+bad_program "a field's type from elsewhere" 'class A { static alloc n: int }\n' "It is called 'Int'"
+bad_program "two fields with types"      'class A { alloc n: Int  alloc n: Int }\n' "Duplicate field 'n' in class 'A'"
 bad_program "a list type left open"      'alloc x: [Int := []\n'                "Expected"
 bad_program "a type with the name of a kind" 'type Int := String\n'               "'Int' is a kind of value already"
 bad_program "a type and a class"         'class A {}\ntype A := Int\n'           "'A' is already declared at the top level on line 3"
@@ -475,6 +478,19 @@ UndefinedIdentError: Itm on line 2 in FILE
 UndefinedIdentError: Nmb on line 3 in FILE
   3:19 | proc g() { for n: Nmb in [] { } }
        |                   ^^^"
+names "in the types of fields" 'class A { alloc b: B?  alloc c: Ct := 1 }\nclass B { alloc many: [Dg]\n static alloc made: proc(A): Fx }\nproc p() { class D { alloc e: [E]  alloc g: [G] }\n class E { } }\n' \
+"UndefinedIdentError: Ct on line 1 in FILE
+  1:33 | class A { alloc b: B?  alloc c: Ct := 1 }
+       |                                 ^^
+UndefinedIdentError: Dg on line 2 in FILE
+  2:24 | class B { alloc many: [Dg]
+       |                        ^^
+UndefinedIdentError: Fx on line 3 in FILE
+  3:30 |  static alloc made: proc(A): Fx }
+       |                              ^^
+UndefinedIdentError: G on line 4 in FILE
+  4:46 | proc p() { class D { alloc e: [E]  alloc g: [G] }
+       |                                              ^"
 printf ';;;omg\nalloc limit := 4\nproc over(x) { return x > limt }\n' > "$TMPDIR_TEST/names_module.omg"
 names "of a module, and in one" 'import "std/str.omg" as str\nimport "names_module.omg" as m\nemit str.uper("a")\nemit m.ovr + m.other\nemit str.newer ?? 5\n' \
 "UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in $(cd "$TMPDIR_TEST" && pwd)/names_module.omg
