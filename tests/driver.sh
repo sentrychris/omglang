@@ -1276,6 +1276,33 @@ assert_contains "--test on the interpreter" "5 test(s): 2 passed, 2 failed, 1 sk
 printf ';;;omg\nimport "std/test" as test\nproc test_x() { test.eq(1, 1 }\n' > "$TMPDIR_TEST/test_procs/broken_test.omg"
 assert_contains "--test on a file that is not written correctly" "FAIL  broken_test.omg (" "$(test_procs --test broken_test.omg)"
 
+# A test that ends the program, or never ends, has failed, and it is said which one it was.
+mkdir -p "$TMPDIR_TEST/test_ends"
+cat > "$TMPDIR_TEST/test_ends/exit_test.omg" <<'EOF'
+;;;omg
+import "std/test" as test
+proc test_fails() { test.check(false, "seen") }
+proc test_exits() { exit(0) }
+proc test_never_run() { test.eq(1, 2) }
+EOF
+printf ';;;omg\nproc test_one() { }\nexit(0)\n' > "$TMPDIR_TEST/test_ends/first_test.omg"
+printf ';;;omg\nproc test_good() { }\nproc test_hangs() { loop true { } }\n' > "$TMPDIR_TEST/test_ends/hang_test.omg"
+printf ';;;omg\nloop true { sleep_ms(10) }\n' > "$TMPDIR_TEST/test_ends/old_test.omg"
+assert_eq "--test: a test that ends the program has failed, and one that never ends is stopped" "  FAIL  test_fails: this is not so: seen
+  FAIL  test_exits: it ended the program, with exit code 0
+        1 test after it did not run
+  FAIL  exit_test.omg (2 tests, N ms)
+  FAIL  first_test.omg: the program ended with exit code 0 before its tests began
+  FAIL  first_test.omg (N ms)
+  FAIL  test_hangs: it was not done after 1 s and was stopped (--timeout <seconds>)
+  FAIL  hang_test.omg (2 tests, N ms)
+  FAIL  old_test.omg: it was not done after 1 s and was stopped (--timeout <seconds>)
+  FAIL  old_test.omg (N ms)
+---
+6 test(s): 1 passed, 5 failed (N ms)
+exit code 1" "$(cd "$TMPDIR_TEST/test_ends" && "$OMG_NATIVE" --test --timeout 1 2>&1 | grep -v 'File "\|proc test_fails\|\^' |
+    tr -d '\r' | sed -E 's/[0-9]+ ms/N ms/'; echo "exit code ${PIPESTATUS[0]}")"
+
 # === omg --cover =========================================================
 section "Driver: omg --cover"
 

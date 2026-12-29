@@ -276,6 +276,9 @@ With many tests, `omg --test --only longest .` runs those with "longest" in thei
 `omg --test --cover .` says which lines of your programs no test ever ran; there is an example
 [on the page about a project](13-project.md#its-tests).
 
+A test that ends the whole program, with `exit(0)` say, has failed: what comes after it did not run. One that never
+ends is stopped after ten minutes, or after five seconds with `omg --test --timeout 5 .`
+
 ## Try it yourself
 
 Change `longest` so that it leaves out a comma or a point at the end of a word, and write the

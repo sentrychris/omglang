@@ -130,12 +130,13 @@ proc test_links() {
 ## run
 
 ```omg
-test.run(module: Dict, only: String := "", all: Bool := false): Dict
+test.run(module: Dict, only: String := "", all: Bool := false, before: Proc? := none): Dict
 ```
 
 Run the tests of a module: each proc whose name begins with `test_`, or only those with `only`
 in their names. `omg --test` does this with every file. What failed is printed, and with
-`all` also what did not. It gives `{passed, failed, skipped}`.
+`all` also what did not. It gives `{passed, failed, skipped}`. `before` is called before each
+test, with that as it is then and the name of the test.
 
 ```omg
 import "tip_test.omg" as tip_test
