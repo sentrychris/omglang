@@ -2,9 +2,10 @@
 
 section "Which systems CI tests a change on (scripts/ci-systems.sh)"
 
-ci_all='["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]'
-ci_some='["ubuntu-latest", "windows-latest"]'
-ci_systems() { printf '%s\n' "$@" | "$REPO_ROOT/scripts/ci-systems.sh"; }
+ci_some='ubuntu-latest 1/3, ubuntu-latest 2/3, ubuntu-latest 3/3, windows-latest 1/3, windows-latest 2/3, windows-latest 3/3'
+ci_all="$ci_some, ubuntu-24.04-arm 1/2, ubuntu-24.04-arm 2/2, macos-latest 1/3, macos-latest 2/3, macos-latest 3/3"
+ci_short() { sed -e 's/^\[{"os": "//' -e 's/"}\]$//' -e 's/"}, {"os": "/, /g' -e 's/", "part": "/ /g'; }
+ci_systems() { printf '%s\n' "$@" | "$REPO_ROOT/scripts/ci-systems.sh" | ci_short; }
 
 assert_eq "pages alone do without macOS and ARM" "$ci_some" "$(ci_systems README.md docs/adr/README.md)"
 assert_eq "OMG OS alone does without macOS"   "$ci_some" "$(ci_systems tools/os/kernel/console.omg tests/os-boot.sh)"
@@ -12,8 +13,61 @@ assert_eq "and so do its test programs"       "$ci_some" "$(ci_systems tests/fix
 assert_eq "one other file brings macOS back"  "$ci_all"  "$(ci_systems README.md src/vm.omg docs/README.md)"
 assert_eq "the tests themselves need macOS"   "$ci_all"  "$(ci_systems tests/run.sh)"
 assert_eq "a file nobody thought of does too" "$ci_all"  "$(ci_systems something/new)"
-assert_eq "a long list is read to its end"   "$ci_all 0" "$(set -o pipefail; seq -f 'src/a-file-with-number-%g.omg' 20000 | "$REPO_ROOT/scripts/ci-systems.sh" | tr '\n' ' '; echo "$?")"
+assert_eq "a long list is read to its end"   "$ci_all 0" "$(set -o pipefail; seq -f 'src/a-file-with-number-%g.omg' 20000 | "$REPO_ROOT/scripts/ci-systems.sh" | ci_short | tr '\n' ' '; echo "$?")"
 assert_eq "so does a change with no files"    "$ci_all"  "$(ci_systems)"
+assert_eq "what is left out and the others are all" "$ci_all" "$ci_some, $("$REPO_ROOT/scripts/ci-systems.sh" --rest | ci_short)"
+for ci_os in ubuntu-latest windows-latest ubuntu-24.04-arm macos-latest; do
+    ci_parts=$(tr ',' '\n' <<< "$ci_all" | sed -n "s/^ *$ci_os //p")
+    assert_eq "$ci_os does every part" "$(seq -s ' ' "${ci_parts##*/}")" "$(echo $(sed 's,/.*,,' <<< "$ci_parts"))"
+done
+
+section "Files that were tested before (scripts/ci-tested.sh)"
+
+ci_tree=57fdf6231801d125a0ce000212c1d9d8ff8bf49b
+mkdir -p "$TMPDIR_TEST/gh"
+cat > "$TMPDIR_TEST/gh/gh" <<'EOF'
+#!/bin/bash
+# gh api PATH --jq FILTER, with $CI_MARKS for what there is: lines "name expired home"
+[ "$CI_MARKS" != broken ] || exit 1
+name=${2##*name=}
+while read -r mark expired home; do
+    [ "$mark" = "$name" ] || continue
+    printf '{"artifacts": [{"name": "%s", "expired": %s, "workflow_run": {"repository_id": 1, "head_repository_id": %s}}]}' "$mark" "$expired" "$home" | jq -r "$4"
+done <<< "$CI_MARKS"
+EOF
+chmod +x "$TMPDIR_TEST/gh/gh"
+ci_tested() { CI_MARKS="$1" GITHUB_REPOSITORY=a/b PATH="$TMPDIR_TEST/gh:$PATH" "$REPO_ROOT/scripts/ci-tested.sh" "${2-$ci_tree}" | tr -d '\r'; }
+if command -v jq > /dev/null; then
+    assert_eq "on every system" "all" "$(ci_tested "tested-some-$ci_tree false 1
+tested-all-$ci_tree false 1")"
+    assert_eq "without the scarce ones" "some" "$(ci_tested "tested-some-$ci_tree false 1")"
+    assert_eq "other files were" "no" "$(ci_tested "tested-all-${ci_tree/5/6} false 1")"
+    assert_eq "a mark that has gone does not count" "no" "$(ci_tested "tested-all-$ci_tree true 1")"
+    assert_eq "nor does one from a fork" "no" "$(ci_tested "tested-all-$ci_tree false 2")"
+    assert_eq "nobody can tell" "no no" "$(ci_tested broken) $(ci_tested "tested-all- false 1" "")"
+else
+    echo "  (skipped: jq not installed)"
+fi
+
+section "Suites on several machines (tests/run.sh --part)"
+
+ci_list() { (unset TMPDIR_TEST; "$BASH" "$REPO_ROOT/tests/run.sh" --list "$@" | tr -d '\r'); }
+ci_suites=$(ci_list)
+for ci_n in 1 2 3; do
+    ci_got=$(for ((ci_k = 1; ci_k <= ci_n; ci_k++)); do ci_list --part "$ci_k/$ci_n"; done)
+    assert_eq "each suite is in one part of $ci_n" "$(LC_ALL=C sort <<< "$ci_suites")" "$(LC_ALL=C sort <<< "$ci_got")"
+done
+assert_eq "chosen ones are shared too" "docs repl" "$(echo $( (ci_list --part 1/2 repl docs; ci_list --part 2/2 repl docs) | LC_ALL=C sort))"
+for ci_part in 0/2 3/2 2 x/2 ""; do
+    assert_exit_code "there is no part '$ci_part'" 2 "$BASH" "$REPO_ROOT/tests/run.sh" --list --part "$ci_part"
+done
+# The parts of os-boot are in the file with the seconds as well.
+ci_machines=$(grep '^os-' <<< "$ci_suites" | sed 's,^,machines/,')
+ci_boot=$(sed -n 's/^OSB_PARTS="${OS_BOOT:-\(.*\)}"$/\1/p' "$REPO_ROOT/tests/os-boot.sh" | tr ' ' '\n' | sed 's,^,os-boot/,')
+assert_eq "every name in tests/seconds.txt is one that there is" "" \
+    "$(sed '/^#/d; s/^[0-9]* //' "$REPO_ROOT/tests/seconds.txt" | tr -d '\r' | grep -vxF "$ci_suites
+$ci_machines
+$ci_boot")"
 
 section "Tests side by side (side_by_side in tests/lib.sh)"
 

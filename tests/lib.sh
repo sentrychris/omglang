@@ -430,6 +430,7 @@ test_jobs() {
 # what it had printed and was doing is shown. A suite that has nothing
 # more to do says `end_suite`.
 SIDE_PIDS=""
+SIDE_TIMES=""                          # a line for each item: seconds, name
 SIDE_REPORT="${SIDE_REPORT:-}"         # suites read this file again
 side_by_side() {
     local call="$1" jobs dir worker i item counts tests passed failed
@@ -458,6 +459,8 @@ side_by_side() {
             sleep 0.1
         done
         cat "$dir/$i/out" 2>/dev/null
+        [ ! -s "$dir/$i/seconds" ] || SIDE_TIMES="$SIDE_TIMES$(cat "$dir/$i/seconds") $(basename "$item")
+"
         if [ -s "$dir/$i/counts" ]; then
             read -r tests passed failed < "$dir/$i/counts"
             TEST_COUNT=$((TEST_COUNT+tests))
@@ -482,6 +485,37 @@ if ( : & wait -n ) 2> /dev/null; then
 else
     wait_for_one() { sleep 0.1; }
 fi
+
+# show_times <what> <lines>: which of them took longest, from lines "seconds name".
+show_times() {
+    echo
+    echo "Seconds each $1 took, the longest first:"
+    printf '%s' "$2" | sort -rn | head -n 15 | sed 's/^/  /'
+}
+
+# part_of <k>/<n> <prefix> <name>...: which of the names the k-th of n computers does, a
+# line for each, in their order. Each name goes to exactly one of them. Those that take
+# longest, by tests/seconds.txt, are given out first, each to whoever has the least to
+# do. One that is not in there counts as ten seconds. <prefix> can stand before the names
+# there.
+part_of() {
+    local part="$1" prefix="$2"
+    shift 2
+    printf '%s\n' "$@" | awk -v part="${part%/*}" -v of="${part#*/}" -v prefix="$prefix" '
+        FILENAME != "-" { if ($0 !~ /^#/ && NF >= 2) takes[$2] = $1; next }
+        { name[++n] = $0; cost[n] = (prefix $0 in takes) ? takes[prefix $0] : ($0 in takes) ? takes[$0] : 10 }
+        END {
+            for (left = n; left > 0; left--) {
+                best = 0
+                for (i = 1; i <= n; i++) if (!(i in who) && (!best || cost[i] > cost[best])) best = i
+                to = 1
+                for (k = 2; k <= of; k++) if (sum[k] + 0 < sum[to] + 0) to = k
+                who[best] = to
+                sum[to] += cost[best]
+            }
+            for (i = 1; i <= n; i++) if (who[i] == part) print name[i]
+        }' "$TESTS_DIR/seconds.txt" -
+}
 
 # keep_logs <directory> <name>: with OMG_TEST_LOGS=<where>, copy the logs that
 # something that failed wrote in <directory>, and pictures of screens, to <where>/<name>, before they are
@@ -525,6 +559,7 @@ side_by_side_worker() {
             *) keep_logs "$dir/$i/tmp" "$(basename "$item")" ;;
         esac
         rm -rf "$dir/$i/tmp"
+        echo $((SECONDS - $(cat "$dir/$i/started"))) > "$dir/$i/seconds"
         : > "$dir/$i/done"
     done
 }
