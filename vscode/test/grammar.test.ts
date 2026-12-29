@@ -231,7 +231,8 @@ test('types', () => {
 });
 
 test('kinds of errors', () => {
-    const src = 'try { f() } except err: KeyError | Lost { emit {a: err} } except { raise() }';
+    const src = 'try { f() } except err: KeyError | Lost | FileError.NotFound { emit {a: err} } except { raise() }';
+    has(src, 'FileError.NotFound', 'entity.name.type');
     has(src, 'except', 'keyword.control.exception');
     has(src, 'err', 'variable.other.readwrite');
     has(src, 'KeyError', 'entity.name.type');
