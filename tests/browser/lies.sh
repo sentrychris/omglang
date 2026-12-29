@@ -1,0 +1,78 @@
+# What a page gets when its process no longer does what tools/browser/page.omg
+# says, but what somebody else wants. Part of tests/browser.sh: the server plays
+# every site at $BR_PORT. The pages are lists of what to say (liar.omg), and what
+# has to come of it stands beside them.
+
+BR_LIES=tests/browser/pages/js/lies
+br_built liar
+br_built noise
+
+assert_eq "a line can be told anything" "all of it was read" "$("$BR_W/noise" 1 200000 2>&1 | tr -d '\r')"
+
+assert_eq "on Windows, where a page comes in through a port, nobody else does" "strangers stay outside
+[[to the browser]] [[to the page]]
+who comes later finds no door
+a stranger hears 0 bytes
+a stranger hears 0 bytes
+a stranger hears 0 bytes
+a page that never came is given up: true" "$(br door)"
+
+br_lies() { "$BR_W/liar" --proxy "http://127.0.0.1:$BR_PORT" --console --dump "$@" 2>&1 | tr -d '\r' | sed '/^$/d'; }
+
+br_locked=$("$BR_W/browser" --verbose --dump about:blank 2>&1 | tr -d '\r' | grep 'locked in')
+if [ -z "$OMG_WINDOWS" ]; then
+    assert_eq "a page has given up its rights" "the page is locked in" "$br_locked"
+    assert_eq "... it has no way to files, programs and the network" "$(cat $BR_LIES/rights.expected)" "$(br_lies http://one.test/page/lies/rights.html)"
+else
+    assert_contains "on Windows nobody claims that a page is locked in" "the page is not locked in" "$br_locked"
+fi
+assert_eq "nor does the browser get it a file" "$(cat $BR_LIES/files.expected)" "$(br_lies http://one.test/page/lies/files.html)"
+assert_eq "... not even a page that is one, when it is not a picture or the like" "$(sed 's/ 0 error pages from .*/ 0 error this file is nothing that a page is made of {} []/
+    /^data/s/this file .* of {/scripts have no way to the files of this computer {/' $BR_LIES/files.expected)" "$(br_lies $BR_LIES/files.html)"
+curl -s -m 5 "$BR_AT/heard" > /dev/null 2>&1
+assert_eq "it hears nothing from another site that this does not want, and cannot ask as somebody else" "$(cat $BR_LIES/others.expected)" "$(br_lies http://one.test/page/lies/others.html)"
+assert_eq "it cannot call itself another site, and leads only where a link could" "$(cat $BR_LIES/moves.expected)" "$(br_lies http://one.test/page/lies/moves.html)"
+
+# `br_lie STEPS`: what the browser says first about a page that has just these
+br_lie() { br_lies "http://one.test/say/x?h=$(br_quoted "Content-Type: text/html")&b=$(br_quoted "[$1, [\"tell\", \"log\", \"log\", \"it goes on\"]]")" | head -n 1; }
+while IFS= read -r br_c; do
+    printf '%s: %s\n' "$br_c" "$(br_lie "$br_c")"
+done < $BR_LIES/nonsense.txt > "$BR_W/nonsense"
+assert_eq "what makes no sense is the end of the page, and not of the browser" "$(cat $BR_LIES/nonsense.expected)" "$(cat "$BR_W/nonsense")"
+# `br_says HOST STEPS`: the address of a page with these
+br_says() { printf 'http://%s/say/x?h=%s&b=%s' "$1" "$(br_quoted "Content-Type: text/html")" "$(br_quoted "$2")"; }
+# `br_wish KIND RULES`: how a page asks for something
+br_wish() { printf '{"kind": "%s", "method": "GET", "body": null, "headers": [], "policy": "", "mode": "no-cors", "credentials": "", "redirect": "", "ask_first": false, "upgrade": "", "integrity": "", "sandbox": [], "source": "", "rules": %s}' "$1" "$2"; }
+# (each of these takes the ten seconds that a page has)
+br_lies --script-limit 100 "$(br_says one.test '[["raw", "00000010000000000000", 1], ["wait", "nothing"]]')" > "$BR_W/silent-1" &
+br_pid=$!
+br_lies --script-limit 100 "$(br_says one.test "[[\"tell\", \"ask\", 1, \"fetch\", \"http://two.test/x\", $(br_wish picture true)], [\"again\", 1, 30000, \"status\", \"\"]]")" > "$BR_W/silent-2" &
+wait $br_pid $!
+assert_eq "one that begins to say something and never ends is not waited for" "browser: the page has ended (it does not answer)" "$(head -n 1 "$BR_W/silent-1")"
+assert_eq "... nor one that does not say whether its own rules let it go somewhere" "browser: the page has ended (it does not answer)" "$(head -n 1 "$BR_W/silent-2")"
+curl -s -m 5 "$BR_AT/heard" > /dev/null 2>&1
+br_lies --keys f5 "$(br_says two.test "[[\"tell\", \"go\", \"$(br_says one.test '[["tell", "nonsense"]]')\", $(br_wish page false), 0]]")" > /dev/null
+assert_eq "a page that ends itself is loaded again for whoever asked for it, not for the user" "GET two.test/say/x
+GET one.test/say/x Referer=http://two.test/
+GET one.test/say/x Referer=http://two.test/" "$(curl -s -m 5 "$BR_AT/heard" 2>&1 | tr -d '\r')"
+assert_eq "what looks right but is anything at all does no harm" "said all of it said all of it said all of it" \
+    "$(echo $(for br_c in 1 2 3; do br_lies "http://one.test/say/x?h=$(br_quoted "Content-Type: text/html")&b=$(br_quoted "[[\"any\", $br_c, 1500]]")" | head -n 1; done))"
+
+if declare -F br_at_window > /dev/null; then
+    printf '#!/bin/sh\nexec "%s" --profile "%s" --proxy 127.0.0.1:%s "$@"\n' "$BR_W/liar" "$BR_W/lying-kept" "$BR_PORT" > "$BR_W/lying"
+    chmod +x "$BR_W/lying"
+    assert_eq "a page that says that the user has done something gets a window only when that is so" "Tried: 1098x731 at 0,0 front
+
+before the user does something the page gets no window and no clipboard
+http://two.test/say/popup: 1098x731 at 1,28 front
+Clicked: 1098x731 at 0,0
+given
+and for one click it gets one window
+secret
+a page does not hear what is pasted into the address bar
+a page cannot lead elsewhere when the user goes somewhere
+http://one.test/page/lies/steps.html
+going back leads to the address that was there before
+and an answer that never comes takes nobody away from there, nor one that leads elsewhere
+a page that ends itself does not take the place of another one in the history" "$(br_at_window lying lying)"
+fi
