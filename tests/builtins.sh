@@ -1165,8 +1165,8 @@ try { files.walk(d + "/closed", true) } except e: FileError.Denied { emit "Denie
 chmod(d + "/closed", 0o700)
 files.remove_tree(d)
 EOF
-    assert_eq "files.matching leaves out closed folders, files.walk only when it is told to" "[a/x.csv, z/x.csv]
-[a, a/x.csv, closed, z, z/x.csv]
+    assert_eq "files.matching leaves out closed folders, files.walk only when it is told to" "[\"a/x.csv\", \"z/x.csv\"]
+[\"a\", \"a/x.csv\", \"closed\", \"z\", \"z/x.csv\"]
 true
 Denied" "$("$OMG_NATIVE" "$TMPDIR_TEST/closed.omg" 2>&1)"
 fi
