@@ -56,6 +56,9 @@ The backups on a disk of Time Machine are in its directory `Time Machine`, one f
 some older states of their own files. They are in `.snapshots`, which `ls` and the file manager only show when you
 type its name, for example `/media/Macintosh HD/.snapshots`.
 
+Names with more than 255 bytes, such as 86 Chinese characters, are too long for a directory here. They are cut,
+and end with `~` and a number, as in `~5f56ca41.txt`. On the disk the files keep their whole names.
+
 ## Examples
 
     admin omg-mount /dev/sda3
