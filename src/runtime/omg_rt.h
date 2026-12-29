@@ -1774,6 +1774,13 @@ static inline int64_t omg_shr_i64(int64_t a, int64_t b, int ln) {
  * error kinds and line numbers without touching omg_current_line on the hot
  * path. */
 
+#if defined(_WIN32) && defined(__GNUC__) && defined(__x86_64__)
+/* gcc makes old floating point instructions (fprem) of fmod, which Windows on
+ * ARM translates wrongly: 1.0 // 0.1 was 10.0. So it may not know the function. */
+static double (*volatile omg_fmod)(double, double) = fmod;
+#define fmod(a, b) omg_fmod(a, b)
+#endif
+
 /* a % b: the remainder with the sign of b, exact. A zero is 0.0. */
 static double omg_f64_mod(double a, double b) {
     double r = fmod(a, b);
