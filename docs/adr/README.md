@@ -101,6 +101,7 @@ replaced it.
 | [113](0113-yaml-as-its-standard-says.md) | YAML is read as version 1.2 of its standard says, and never guessed | accepted; built, tested |
 | [114](0114-an-object-says-what-is-written-for-it.md) | An object says itself what is written for it, with `to_data()` | accepted; built, tested |
 | [118](0118-a-uuid-is-a-text.md) | A UUID is a text | accepted; built, tested |
+| [121](0121-texts-that-are-not-utf-8.md) | Texts that are not UTF-8 are read by std/charset, and nothing is guessed unasked | accepted; built, tested |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

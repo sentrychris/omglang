@@ -302,6 +302,20 @@ Letters of all scripts. [More](unicode.md)
 - [`unicode.sort_key(s: String, options: Dict := {}): String`](unicode.md#sort_key): A text that says where s belongs in that order: for two keys that were made with the same options, < and == say what compare() says of the texts.
 - [`unicode.sort(items: List, options: Dict := {}): List`](unicode.md#sort): A new list with the same items in the order of compare().
 
+## std/charset
+
+Text that is not UTF-8: files of older programs, mails, web pages. [More](charset.md)
+
+- [`charset.decode(b: List | String, name: String := "UTF-8", options: Dict := {}): String`](charset.md#decode): The text that bytes stand for in a character set.
+- [`charset.text(b: List | String, label: String := ""): String`](charset.md#text): The text of bytes of which a stranger says that they are `label`, as in the header of a mail or a web page.
+- [`charset.Decoder(name: String := "UTF-8", options: Dict := {})`](charset.md#decoder): Reads a text that comes in pieces, for files that do not fit into memory.
+- [`add(b: List | String): String`](charset.md#decoderadd): The text of the next bytes, as far as it can be told.
+- [`end(): String`](charset.md#decoderend): The rest of the text.
+- [`charset.encode(text: String, name: String := "UTF-8", options: Dict := {}): Bytes`](charset.md#encode): The bytes that stand for a text in a character set.
+- [`charset.guess(b: List | String, options: Dict := {}): String`](charset.md#guess): In which character set these bytes most likely are.
+- [`charset.name_of(label: String): String?`](charset.md#name_of): The name that this module has for a set, or `none` for one that is not known.
+- [`charset.names(): [String]`](charset.md#names): The names of all sets that are known.
+
 ## std/files
 
 Reading and writing files, and folders with everything in them. [More](files.md)
