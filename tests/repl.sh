@@ -42,6 +42,15 @@ assert_eq "multi-statement turn" "1
 emit 2
 quit')"
 
+# `help` and `?` as in other languages, unless a program has something of that name, and
+# `exit()` leaves as `exit` does.
+assert_contains "help says how to go on" "The guide is at https://" "$(run_repl 'help')"
+assert_eq "? and help() say the same" "$(run_repl 'help')" "$(run_repl '?')"
+assert_eq "a variable called help" "3" "$(run_repl 'alloc help := 3
+help
+exit()
+emit 5')"
+
 section "REPL: persistent state"
 
 # A binding from turn 1 is visible on turn 2.
