@@ -1,0 +1,542 @@
+;;;omg
+
+# tests/pdf/bind_test.omg
+#
+# Tests of changing the pages of documents, tools/pdf/bind.omg and the part of changes.omg that is
+# about pages: turned, moved, left out, those of several documents in one. tests/pdf.sh builds it into a
+# program and runs it.
+#
+#     ./bind_test                          # with --quick fewer at random
+#     ./bind_test --random SEED COUNT      # a longer hunt with pages at random
+#     ./bind_test --damage SEED COUNT      # and with documents that are damaged
+
+import "std/list" as lists
+import "std/str" as str
+import "std/test" as test
+import "../../tools/pdf/about.omg" as about
+import "../../tools/pdf/bind.omg" as bind
+import "../../tools/pdf/changes.omg" as changes
+import "../../tools/pdf/document.omg" as document
+import "../../tools/pdf/file.omg" as files
+import "../../tools/pdf/forms.omg" as forms
+import "../../tools/pdf/looks.omg" as looks
+import "../../tools/pdf/marks.omg" as marks
+import "../../tools/pdf/objects.omg" as objects
+import "../../tools/pdf/words.omg" as words
+import "../../tools/pdf/write.omg" as write
+import "made.omg" as docs
+
+alloc t := test.suite("pdf")
+alloc HERE := "tests/pdf/"
+
+proc same(what, got, want) { return t.eq(got, want, what) }
+proc holds(what, yes) { return t.check(yes, what) }
+
+proc bytes_of(path) {
+    alloc h := file_open(path, "rb")
+    try { return file_read(h) } finally { file_close(h) }
+}
+proc opened(b, password) {
+    alloc d := document.open(b)
+    if d.locked { d.unlock(password) }
+    return d
+}
+proc has(b, text) {
+    alloc w := string_bytes(text)
+    return files.find(b, w, 0, length(b)) >= 0
+}
+
+# --- is a document sound? -----------------------------------------------------------------
+
+proc is_dict(v) { return type_of(v) == 6 and v is not objects.Text and v is not objects.Ref and v is not objects.Word }
+
+# Everything that something leads to is there, everything that is there is led to, and what leads up
+# leads to where it came from. Says what is wrong, or "".
+proc sound(d) {
+    alloc says := connected(d, true)
+    return says == "" ? structure(d) : says
+}
+proc connected(d, related) {
+    alloc file := d.file
+    if file.repaired { return "its tables are wrong" }
+    alloc met := {}
+    alloc todo := [["the trailer", file.trailer, -1]]
+    loop length(todo) > 0 {
+        alloc [name, v, from] := list_pop(todo)
+        if v is objects.Ref {
+            if has_key(met, v.num) { continue }
+            met[v.num] := true
+            alloc is_there := v.num < length(file.kind) and file.kind[v.num] != files.FREE
+            if not is_there { return f"{name} leads to {v.num}, which is not there" }
+            append(todo, [name, file.object(v.num), v.num])
+            continue
+        }
+        if v is objects.Stream { v := v.d }
+        if type_of(v) == 5 { for i, x in v { if type_of(x) in [5, 6] { append(todo, [f"{name} {i}", x, from]) } } } elif is_dict(v) {
+            for k, x in v { if type_of(x) in [5, 6] { append(todo, [f"{name} /{k}", x, from]) } }
+            # parents and children know each other
+            if related and has_key(v, "Kids") and not has_key(v, "Limits") and not has_key(v, "Nums") and not has_key(v, "Names") {
+                for k in file.at(v, "Kids") {
+                    alloc x := file.get(k)
+                    if is_dict(x) and not has_key(x, "Limits") and (not has_key(x, "Parent") or x.Parent is not objects.Ref or x.Parent.num != from) { return f"{name} has a child that has another parent" }
+                }
+            }
+        }
+    }
+    # in one that was damaged something may be left that nobody finds
+    for num in 1..(related ? length(file.kind) : 1) {
+        if file.kind[num] == files.FREE or has_key(met, num) { continue }
+        alloc v := file.object(num)
+        if v is objects.Stream and file.at(v.d, "Type") in ["ObjStm", "XRef"] { continue }
+        if v != none { return f"nothing leads to {num}: {v}" }
+    }
+    for i, p in d.pages {
+        alloc list := file.at(p.d, "Annots")
+        for a in list == none ? [] : list {
+            alloc x := file.get(a)
+            if has_key(x, "P") and (x.P is not objects.Ref or x.P.num != p.ref) { return f"something on page {i} is said to be on another" }
+        }
+    }
+    return ""
+}
+# What is said about paragraphs: each piece of a page that has a number belongs to one that says so.
+proc structure(d) {
+    alloc file := d.file
+    alloc root := file.at(d.root, "StructTreeRoot")
+    alloc wanted := {}
+    for i, p in d.pages {
+        alloc n := file.at(p.d, "StructParents")
+        if n != none { wanted[n] := i }
+    }
+    if root == none { return length(wanted) == 0 ? "" : "pages have numbers of paragraphs, and there are none" }
+    alloc given := {}
+    about.walk(file, file.at(root, "ParentTree"), "Nums", {}, 0, proc(n, v) { given[n] := file.get(v) })
+    for n, i in wanted {
+        if not has_key(given, n) { return f"nobody knows the paragraphs of page {i}" }
+        alloc list := given[n]
+        for m, ref in list {
+            if ref == none { continue }
+            alloc e := file.get(ref)
+            if not is_dict(e) { return f"piece {m} of page {i} belongs to nothing" }
+            alloc kids := type_of(file.at(e, "K")) == 5 ? file.at(e, "K") : [file.at(e, "K")]
+            alloc found := false
+            for k in kids {
+                alloc x := file.get(k)
+                if x == m and has_key(e, "Pg") and e.Pg.num == d.pages[i].ref { found := true }
+                if is_dict(x) and file.at(x, "Type") == "MCR" and file.at(x, "MCID") == m and (has_key(x, "Pg") ? x.Pg.num : e.Pg.num) == d.pages[i].ref { found := true }
+            }
+            if not found { return f"piece {m} of page {i} belongs to one that does not know it" }
+        }
+    }
+    return ""
+}
+
+# Does page `p` look like `q`, turned by as much more as that one? Small, that is enough.
+proc looks_like(p, q) {
+    alloc s := 0.4
+    alloc [w, h] := q.size()
+    if [round(x * 10) for x in p.size()] != [round(x * 10) for x in q.size()] { return f"it is {p.size()}, not {q.size()}" }
+    alloc box := [0, 0, ceil(w * s), ceil(h * s)]
+    if box[2] * box[3] > 4_000_000 { return "" }
+    alloc a := p.of.draw_part(p, s, 0, box).px
+    alloc b := q.of.draw_part(q, s, 0, box).px
+    for i in 0..length(b) { if a[i] != b[i] { return f"another colour at {i % box[2]}, {i // box[2]}" } }
+    return ""
+}
+
+# --- a document with everything ---------------------------------------------------------------
+
+# Three pages, each with words of its own, a layer, a heading for screen readers, a link to the next
+# page, and a name that leads to it. One file is attached to the document, and one to the second page.
+proc rich(word) {
+    alloc root := [
+        "<< /Type /Catalog /Version /1.7 /Pages 2 0 R /Lang (en) /Outlines 20 0 R /PageLabels << /Nums [0 << /S /r >> 1 << /S /D /P (A-) /St 5 >>] >>",
+        "/Names << /Dests << /Names [(one) [3 0 R /Fit] (three) [5 0 R /Fit] (two) << /D [4 0 R /XYZ 0 100 null] >>] >> /EmbeddedFiles << /Names [(list.txt) 30 0 R] >> >>",
+        "/OCProperties << /OCGs [24 0 R 25 0 R 26 0 R] /D << /Order [24 0 R [25 0 R 26 0 R]] /OFF [25 0 R] >> >> /MarkInfo << /Marked true >> /StructTreeRoot 32 0 R",
+        "/OpenAction [4 0 R /Fit] /ViewerPreferences << /DisplayDocTitle true >> >>"
+    ]
+    alloc out := [
+        list_join(root, " "),
+        "<< /Type /Pages /Count 3 /Kids [3 0 R 4 0 R 5 0 R] /MediaBox [0 0 200 300] /Resources 6 0 R >>"
+    ]
+    for i in 0..3 {
+        append(out, f"<< /Type /Page /Parent 2 0 R /Contents {7 + i} 0 R /Annots [{10 + i} 0 R{i == 1 ? " 13 0 R" : ""}] /StructParents {i} /Tabs /S >>")
+    }
+    append(out, "<< /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /Properties << /L0 24 0 R /L1 25 0 R /L2 26 0 R >> >>")
+    for i in 0..3 {
+        append(out, docs.stream(f"/H1 << /MCID 0 >> BDC BT /F 14 Tf 20 260 Td ({word} {i + 1}) Tj ET EMC\n/OC /L{i} BDC 0.{i + 2} 0.5 0.9 rg 20 {100 + i * 20} 100 50 re f EMC\n/P << /MCID 1 >> BDC BT /F 10 Tf 20 230 Td (More of {word} {i + 1}) Tj ET EMC"))
+    }
+    for i in 0..3 { append(out, f"<< /Type /Annot /Subtype /Link /P {3 + i} 0 R /Rect [20 20 100 40] /Border [0 0 1] {i == 0 ? "/Dest (two)" : i == 1 ? "/A << /S /GoTo /D [5 0 R /Fit] >>" : "/Dest [3 0 R /Fit]"} /StructParent {3 + i} >>") }
+    append(out, "<< /Type /Annot /Subtype /FileAttachment /P 4 0 R /Rect [150 20 170 40] /FS 31 0 R /Contents (attached) >>")
+    loop length(out) < 19 { append(out, "null") }
+    append(out, "<< /Type /Outlines /First 21 0 R /Last 23 0 R /Count 3 >>")
+    append(out, "<< /Title (First) /Parent 20 0 R /Next 22 0 R /Dest (one) >>")
+    append(out, "<< /Title (Second) /Parent 20 0 R /Prev 21 0 R /Next 23 0 R /A << /S /GoTo /D (two) >> >>")
+    append(out, "<< /Title (Third) /Parent 20 0 R /Prev 22 0 R /Dest [5 0 R /Fit] /C [1 0 0] /F 2 >>")
+    for i in 0..3 { append(out, f"<< /Type /OCG /Name (layer {word} {i + 1}) >>") }
+    loop length(out) < 28 { append(out, "null") }
+    append(out, f"<< /Type /EmbeddedFile /Length {length(word) + 5} >>\nstream\nlist {word}\nendstream")
+    append(out, "<< /Type /Filespec /F (list.txt) /EF << /F 29 0 R >> >>")
+    append(out, f"<< /Type /Filespec /F (own.txt) /Desc (only page 2 of {word}) >>")
+    # the headings: 32 the root, 33 a chapter, 34 to 39 two for each page, 40 to 42 the links
+    append(out, "<< /Type /StructTreeRoot /K 33 0 R /RoleMap << /Big /H1 >> /ParentTree << /Nums [0 [34 0 R 35 0 R] 1 [36 0 R 37 0 R] 2 [38 0 R 39 0 R] 3 40 0 R 4 41 0 R 5 42 0 R] >> /ParentTreeNextKey 6 >>")
+    append(out, "<< /Type /StructElem /S /Document /P 32 0 R /K [34 0 R 35 0 R 40 0 R 36 0 R 37 0 R 41 0 R 38 0 R 39 0 R 42 0 R] >>")
+    for i in 0..3 {
+        append(out, f"<< /Type /StructElem /S /Big /P 33 0 R /Pg {3 + i} 0 R /K 0 /Alt (heading of {word} {i + 1}) >>")
+        append(out, f"<< /Type /StructElem /S /P /P 33 0 R /Pg {3 + i} 0 R /K [<< /Type /MCR /MCID 1 >>] >>")
+    }
+    for i in 0..3 { append(out, f"<< /Type /StructElem /S /Link /P 33 0 R /Pg {3 + i} 0 R /K << /Type /OBJR /Obj {10 + i} 0 R >> >>") }
+    append(out, f"<< /Title (All about {word}) /Author (Ada) >>")
+    return docs.made(out, {**docs.FINE, more: "/Info 43 0 R"})
+}
+
+proc said_on(d) { return [d.text(p).whole() for p in d.pages] }
+proc chapters(list) { return [[e.title, e.to != none and has_key(e.to, "page") ? e.to.page : -1, chapters(e.kids)] for e in list] }
+
+proc test_rich() {
+    alloc d := document.open(rich("Whales"))
+    same("the document that is made here is sound", sound(d), "")
+    alloc b := bind.of([d], [[0, 0], [0, 1], [0, 2]], [""])
+    alloc e := document.open(b)
+    same("all of its pages, written anew", [e.count, sound(e)], [3, ""])
+    same("  look the same", [looks_like(p, d.pages[i]) for i, p in e.pages], ["", "", ""])
+    same("  and say the same", said_on(e), said_on(d))
+    same("  contents", about.outline(e), about.outline(d))
+    same("  names of pages", [about.labels(e), about.labels(d)], [["i", "A-5", "A-6"], ["i", "A-5", "A-6"]])
+    same("  links", [about.links(e, p) for p in e.pages], [about.links(d, p) for p in d.pages])
+    same("  title", about.info(e), about.info(d))
+    same("  language, and what else is said of all of it", [words.of(e.file.at(e.root, "Lang")), e.file.at(e.file.at(e.root, "ViewerPreferences"), "DisplayDocTitle"), e.file.at(e.root, "OpenAction")[0].num], ["en", true, e.pages[1].ref])
+    same("  what is attached", attached(e), [["list.txt", "list Whales"]])
+    same("  layers", layers_of(e), layers_of(d))
+    # but for the number that tells documents apart
+    same("  written twice it is the same", length(bind.of([d], [[0, 0], [0, 1], [0, 2]], [""])), length(b))
+
+    # without the second
+    b := bind.of([d], [[0, 2], [0, 0]], [""])
+    e := document.open(b)
+    same("two of them, the other way round", [said_on(e), sound(e)], [[said_on(d)[2], said_on(d)[0]], ""])
+    same("  look the same", [looks_like(e.pages[0], d.pages[2]), looks_like(e.pages[1], d.pages[0])], ["", ""])
+    for x in ["Whales 2", "own.txt", "(two)", "heading of Whales 2"] { holds(f"  nothing of the third is left: {x}", not has(b, x) and has(rich("Whales"), x)) }
+    holds("  what is attached to all of it is", has(b, "list Whales"))
+    same("  chapters", chapters(about.outline(e)), [["First", 1, []], ["Third", 0, []]])
+    same("  names of pages", about.labels(e), ["A-6", "i"])
+    same("  a link to what is gone leads nowhere", [length(about.links(e, e.pages[1])), about.links(e, e.pages[0])[0].to.page], [0, 1])
+    same("  and has its frame still", length(e.file.at(e.pages[1].d, "Annots")), 1)
+    same("  it does not begin with a page that is gone", e.file.at(e.root, "OpenAction"), none)
+    same("  one name is left for each", [has(b, "(one)"), has(b, "(three)")], [true, true])
+
+    # with another one
+    alloc other := document.open(rich("Birds"))
+    b := bind.of([d, other], [[0, 0], [1, 1], [1, 0], [0, 1], [0, 2]], ["", "About birds"])
+    e := document.open(b)
+    same("two documents", [[s[:s != "" and str_find(s, "\n") > 0 ? str_find(s, "\n") : length(s)] for s in said_on(e)], sound(e)], [["Whales 1", "Birds 2", "Birds 1", "Whales 2", "Whales 3"], ""])
+    same("  look the same", [looks_like(e.pages[i], q) for i, q in [d.pages[0], other.pages[1], other.pages[0], d.pages[1], d.pages[2]]], ["", "", "", "", ""])
+    same("  chapters", chapters(about.outline(e)), [["First", 0, []], ["About birds", 1, [["First", 2, []], ["Second", 1, []]]], ["Second", 3, []], ["Third", 4, []]])
+    same("  the links of each lead to its own", [[l.to.page for l in about.links(e, p)] for p in e.pages], [[3], [], [1], [4], [0]])
+    same("  both files are attached", [x[1] for x in attached(e)], ["list Whales", "list Birds"])
+    same("  the layers of both", [x[0] for x in layers_of(e)], ["layer Whales 1", "layer Whales 2", "layer Whales 3", "layer Birds 1", "layer Birds 2"])
+    same("  one that is not to be seen still is not", [x[1] for x in layers_of(e)], [true, false, true, true, false])
+
+    # one that is there twice, and one that is turned
+    b := bind.of([d], [[0, 0], [0, 0], [0, 1]], [""])
+    e := document.open(b)
+    same("the same page twice", [said_on(e)[0] == said_on(e)[1], sound(e)], [true, ""])
+    d.pages[0].turn := 90
+    e := document.open(bind.of([d], [[0, 0]], [""]))
+    same("a page that was turned", [e.pages[0].turn, looks_like(e.pages[0], d.pages[0])], [90, ""])
+    d.pages[0].turn := 0
+    return none
+}
+# Cells with nothing in them belong to no page. They stay with their row, and nothing else that is empty does.
+proc test_empty() {
+    alloc out := [
+        "<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot 7 0 R >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 200 300] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 5 0 R /StructParents 0 >>", "<< /Type /Page /Parent 2 0 R /Contents 6 0 R /StructParents 1 >>",
+        docs.stream("/TD << /MCID 0 >> BDC 1 1 9 9 re f EMC"), docs.stream("/TD << /MCID 0 >> BDC 2 2 9 9 re f EMC"),
+        "<< /Type /StructTreeRoot /K [8 0 R 18 0 R] /RoleMap << /Line /Row /Row /TR >> /ParentTree << /Nums [0 [11 0 R] 1 [14 0 R]] >> /ParentTreeNextKey 2 >>",
+        "<< /S /Document /P 7 0 R /K [9 0 R 16 0 R 17 0 R] >>", "<< /S /Table /P 8 0 R /K [10 0 R 13 0 R] >>",
+        "<< /S /Line /P 9 0 R /K [11 0 R 12 0 R] >>", "<< /S /TD /P 10 0 R /Pg 3 0 R /K 0 >>", "<< /S /TD /P 10 0 R /ID (a) >>",
+        "<< /S /TR /P 9 0 R /K [14 0 R 15 0 R] >>", "<< /S /TD /P 13 0 R /Pg 4 0 R /K 0 >>", "<< /S /TD /P 13 0 R /K [19 0 R] >>",
+        "<< /S /P /P 8 0 R >>", "<< /S /Figure /P 8 0 R /Pg 3 0 R /Alt (a line) >>", "<< /S /Sect /P 7 0 R >>", "<< /S /Span /P 15 0 R >>"
+    ]
+    proc shape(d) {
+        proc below(v) {
+            alloc x := d.file.get(v)
+            if not is_dict(x) { return none }
+            alloc k := d.file.at(x, "K")
+            return [has_key(x, "S") ? x.S : "", *[below(y) for y in type_of(k) == 5 ? k : k == none ? [] : [k] if below(y) != none]]
+        }
+        return below(d.root.StructTreeRoot)[1:]
+    }
+    alloc d := document.open(docs.made(out, docs.FINE))
+    alloc kept := []
+    for leaves in [[[0, 0]], [[0, 1]], [[0, 1], [0, 0]]] {
+        alloc e := document.open(bind.of([d], leaves, [""]))
+        append(kept, [shape(e), sound(e)])
+    }
+    alloc first := ["Line", ["TD"], ["TD"]]
+    alloc second := ["TR", ["TD"], ["TD", ["Span"]]]
+    same("empty cells stay with their row", kept, [
+        [[["Document", ["Table", first], ["Figure"]]], ""],
+        [[["Document", ["Table", second]]], ""],
+        [[["Document", ["Table", first, second], ["P"], ["Figure"]], ["Sect"]], ""]
+    ])
+    return none
+}
+# The files that are attached to all of it: [name, what is in it].
+proc attached(d) {
+    alloc out := []
+    about.walk(d.file, d.file.at(d.file.at(d.root, "Names"), "EmbeddedFiles"), "Names", {}, 0, proc(name, v) {
+        alloc f := d.file.get(v)
+        append(out, [words.of(d.file.at(f, "F")), bytes_to_string(d.file.data(d.file.at(d.file.at(f, "EF"), "F")))])
+    })
+    return out
+}
+proc layers_of(d) {
+    alloc p := d.file.at(d.root, "OCProperties")
+    alloc off := [r.num for r in d.file.at(d.file.at(p, "D"), "OFF") ?? []]
+    return [[words.of(d.file.at(d.file.get(r), "Name")), not r.num in off] for r in d.file.at(p, "OCGs")]
+}
+
+# --- forms, notes and passwords -------------------------------------------------------------------
+
+# Of two with the same name one is called "name_2" now.
+proc called(name) { return length(name) > 2 and name[-2] == "_" ? name[:-2] : name }
+proc values(d) {
+    alloc f := forms.of(d)
+    return f == none ? [] : [[p.page, called(f.label(p)), p.field.kind == "choice" ? f.said(p) : f.value(p)] for p in f.places if p.field.kind != "button"]
+}
+proc by_page(list) {
+    alloc out := []
+    for i in 0..60 { for x in list { if x[0] == i { append(out, x) } } }
+    return out
+}
+proc test_forms() {
+    alloc c := changes.of(document.open(docs.form("", [])))
+    alloc other := document.open(docs.form("", []))
+    same("another one is added", c.add(other, "Again", 1), true)
+    c.noted()
+    alloc f := c.parts[1].form
+    f.write(f.places[0], "Grace")
+    c.noted()
+    c.form.write(c.form.places[0], "Ada")
+    c.noted()
+    c.parts[1].marks.add(1, {kind: "note", at: [20, 30], color: 0xFFE14D, says: "look", by: "Ada"})
+    c.noted()
+    alloc d := document.open(c.saved())
+    same("a form that is there twice", [d.count, sound(d)], [4, ""])
+    alloc v := values(d)
+    same("  each with what is filled in", [[x[0], x[2]] for x in v if x[1] == "Full name"], [[0, "Ada"], [1, "Grace"]])
+    alloc g := forms.of(d)
+    alloc names := {}
+    for p in g.places { names[p.field.name] := true }
+    alloc many := {}
+    for p in c.form.places { many[p.field.name] := true }
+    same("  and names of its own", length(names), length(many) * 2)
+    g.write(g.places[0], "Hopper")
+    alloc now := values(document.open(d.file.b + write.behind(d.file)))
+    same("  one can be filled in without the other", [x[2] for x in now if x[1] == "Full name"], ["Hopper", "Grace"])
+    same("  the note is there", [[n.page, "look"] for n in marks.of(d).list if not n.gone], [[2, "look"]])
+
+    # one that adds up, twice: each its own
+    d := document.open(bind.of([document.open(docs.bill()), document.open(docs.bill())], [[0, 1], [1, 1]], ["", ""]))
+    same("a bill that is there twice", sound(d), "")
+    g := forms.of(d)
+    proc place(n, label) { return [p for p in g.places if p.page == n and g.label(p) == label][0] }
+    g.write(place(1, "Work"), "7,5")
+    g.write(place(0, "Work"), "3")
+    g.write(place(1, "Material"), "1")
+    same("  each adds up its own", [[g.said(p) for p in g.places if p.page == n and p.field.has(looks.READ_ONLY)][:1] for n in [0, 1]], [["3,00 EUR"], ["8,50 EUR"]])
+    same("  its fields", lists.sort([f.name for f in g.fields if f.name[:4] == "cost" or f.name[:3] == "sum"]), ["cost.a", "cost.b", "cost_2.a", "cost_2.b", "sum", "sum_2"])
+
+    # back and on again
+    alloc all := length(c.saved())
+    alloc n := 0
+    alloc first := c.d.file.b
+    loop length(c.steps) > 0 {
+        c.undo()
+        n += 1
+    }
+    same("taken back, step by step", [n, c.saved() == first, c.is_same()], [4, true, true])
+    loop length(c.undone) > 0 { c.redo() }
+    same("  and done again", length(c.saved()), all)
+
+    # what keeps its pages
+    alloc s := changes.of(document.open(bytes_of(f"{HERE}signed/two.pdf")))
+    same("a signed document keeps its pages", [s.closed(), s.turn([0], 90), s.move([0], 1), s.remove([0]), s.saved() == s.d.file.b], [changes.SIGNED, false, false, false, true])
+    d := document.open(s.some([0]))
+    same("  one page of it as a document", [d.count, sound(d), length([p for p in forms.of(d).places if p.field.kind == "sign" and not forms.of(d).can_sign(p)])], [1, "", 0])
+    same("the last page cannot be removed", [length(c.leaves) > 1, c.remove([i for i in 0..length(c.leaves)])], [true, false])
+
+    for name in ["locked-rc4-40", "locked-rc4-128", "locked-aes-128", "locked-aes-256"] {
+        alloc l := changes.of(opened(bytes_of(f"{HERE}files/{name}.pdf"), "owner"))
+        alloc allows := l.d.file.lock.allows()
+        alloc was := l.turn([0], 90)
+        same(f"{name}: pages are changed if its author allows it", was, allows.pages)
+        if not was {
+            same("  or else why not", l.closed(), changes.CLOSED)
+            continue
+        }
+        l.noted()
+        alloc b := l.saved()
+        same("  locked as before", [document.open(b).locked, opened(b, "wrong").locked, opened(b, "open").locked, opened(b, "owner").locked], [true, true, false, false])
+        d := opened(b, "open")
+        same("  it looks the same", [d.count, sound(d), looks_like(d.pages[0], l.d.pages[0])], [length(l.d.pages), "", ""])
+        same("  and says the same", said_on(d), said_on(l.d))
+    }
+    return none
+}
+
+# --- at random --------------------------------------------------------------------------------
+
+alloc seed := [0]
+proc random(n) {
+    seed[0] := (seed[0] * 1103515245 + 12345) % 2147483648
+    return (seed[0] // 65536) % n
+}
+proc sources() {
+    alloc out := []
+    for name in lists.sort(read_dir(HERE + "files")) { if name[-4:] == ".pdf" and name[:6] != "locked" { append(out, [name, bytes_of(f"{HERE}files/{name}")]) } }
+    return [*out, ["rich", rich("Whales")], ["birds", rich("Birds")], ["form", docs.form("", [])], ["bill", docs.bill()]]
+}
+
+# Pages of all these documents, turned and moved: what is written has to be what is said while they are.
+proc try_some(all, steps) {
+    alloc [name, b] := all[random(length(all))]
+    alloc c := changes.of(document.open(b))
+    alloc did := [name]
+    for i in 0..steps {
+        alloc n := length(c.leaves)
+        alloc some := [random(n) for k in 0..1 + random(random(3) == 0 ? n : 2)]
+        match random(6) {
+            case 0 {
+                c.turn(some, 90 * random(5))
+                append(did, f"turned {some}")
+            }
+            case 1, 2 {
+                alloc to := random(n + 1)
+                c.move(some, to)
+                append(did, f"moved {some} to {to}")
+            }
+            case 3 {
+                c.remove(some)
+                append(did, f"removed {some}")
+            }
+            case 4 {
+                if length(c.parts) < 4 {
+                    alloc [other, bytes] := all[random(length(all))]
+                    alloc at := random(n + 1)
+                    c.add(document.open(bytes), other, at)
+                    append(did, f"{other} at {at}")
+                }
+            }
+            case 5 {
+                if random(2) == 0 { c.undo() } else { c.redo() }
+                append(did, "back or on")
+            }
+        }
+        c.noted()
+    }
+    alloc wrong := ""
+    alloc e := document.open(c.saved())
+    if length(c.steps) > 0 and not c.is_same() { wrong := sound(e) }
+    if e.count != length(c.leaves) { wrong := f"{e.count} pages, not {length(c.leaves)}" }
+    if wrong == "" and chapters(about.outline(e)) != chapters(c.outline()) { wrong := f"chapters {chapters(about.outline(e))}, not {chapters(c.outline())}" }
+    if wrong == "" and (about.labels(e) ?? []) != (c.labels() ?? []) { wrong := f"names of pages {about.labels(e)}, not {c.labels()}" }
+    alloc fields := []
+    for k, p in c.parts { for x in values(p.d) { if c.place_of(k, x[0]) >= 0 { append(fields, [c.place_of(k, x[0]), x[1], x[2]]) } } }
+    if wrong == "" and length(fields) != length(values(e)) { wrong := f"{length(values(e))} fields, not {length(fields)}" }
+    if wrong == "" and by_page(fields) != by_page(values(e)) { wrong := f"what is filled in: {[x for x in by_page(values(e)) if not x in fields]}, not {[x for x in fields if not x in values(e)]}" }
+    if wrong == "" {
+        for i, [k, m] in c.leaves {
+            alloc q := c.parts[k].d.pages[m]
+            alloc links := [[l.box, c.here(k, l.to)] for l in about.links(q.of, q)]
+            links := [l for l in links if l[1] != none]
+            alloc there := [[l.box, l.to] for l in about.links(e, e.pages[i])]
+            if f"{there}" != f"{links}" { wrong := f"links on page {i}: {there}, not {links}" }
+            if e.text(e.pages[i]).whole() != q.of.text(q).whole() { wrong := f"the words on page {i}" }
+            if wrong == "" and (i < 3 or random(4) == 0) { wrong := looks_like(e.pages[i], q) }
+            if wrong != "" { break }
+        }
+    }
+    return wrong == "" ? "" : f"{wrong}: {list_join(did, ", ")}"
+}
+proc test_random(first, count) {
+    alloc all := sources()
+    alloc bad := []
+    for i in 0..count {
+        seed[0] := first + i
+        for k in 0..3 { random(2) }
+        alloc says := ""
+        try { says := try_some(all, 2 + random(8)) } except e { says := f"{e}" }
+        if says != "" { append(bad, f"seed {first + i}: {says}") }
+        if length(bad) > 5 { break }
+    }
+    return same(f"{count} times pages at random", list_join(bad, "\n"), "")
+}
+
+# Damaged ones: whatever comes of it, nothing ends the program or goes on for ever, and what is written can
+# be read again and has as many pages.
+proc spoiled(b) {
+    alloc n := length(b)
+    if random(6) == 0 { return b[:random(n)] }
+    b := b[:]
+    for i in 0..1 + random(random(4) == 0 ? 60 : 8) {
+        alloc at := random(n)
+        for k in 0..random(2) * 200 {
+            alloc q := (at + k) % n
+            if b[q] >= 48 and b[q] <= 57 {
+                at := q
+                break
+            }
+        }
+        b[at] := b[at] >= 48 and b[at] <= 57 and random(4) > 0 ? 48 + random(10) : random(256)
+    }
+    return b
+}
+# Says what is wrong, "" for nothing, or none when nothing can be done with it.
+proc try_damaged(all) {
+    alloc [name, b] := all[random(4) == 0 ? random(length(all)) : length(all) - 1 - random(4)]
+    alloc d := document.open(spoiled(b))
+    if d.count == 0 or d.locked { return none }
+    alloc c := changes.of(d)
+    c.outline()
+    c.labels()
+    c.move([0], length(c.leaves))
+    if random(3) == 0 { c.add(document.open(spoiled(rich("Birds"))), "Birds", random(length(c.leaves) + 1)) }
+    c.noted()
+    if c.closed() != "" { return none }
+    alloc e := document.open(c.saved())
+    if e.count != length(c.leaves) { return f"{name}: {e.count} pages, not {length(c.leaves)}" }
+    alloc says := length(c.steps) > 0 ? connected(e, false) : ""
+    return says == "" ? "" : f"{name}: {says}"
+}
+proc test_damage(first, count) {
+    alloc all := [x for x in sources() if length(x[1]) < 200_000]
+    alloc bad := []
+    alloc read := 0
+    for i in 0..count {
+        seed[0] := first + i
+        for k in 0..3 { random(2) }
+        alloc from := time_ms()
+        alloc says := ""
+        # one alone tells where it happens
+        if count == 1 { says := try_damaged(all) } else { try { says := try_damaged(all) } except e { says := f"{e}" } }
+        if says != none { read += 1 }
+        if time_ms() - from > 20000 { says := f"it takes {time_ms() - from} ms" }
+        if says != none and says != "" { append(bad, f"seed {first + i}, {says}") }
+        if length(bad) > 5 { break }
+    }
+    return same(f"{count} damaged documents, of which {read} have pages", list_join(bad, "\n"), "")
+}
+
+alloc quick := length(args) > 1 and args[1] == "--quick"
+if length(args) > 3 and args[1] == "--random" { test_random(int(args[2]), int(args[3])) } elif length(args) > 3 and args[1] == "--damage" { test_damage(int(args[2]), int(args[3])) } else {
+    test_rich()
+    test_empty()
+    test_forms()
+    test_random(1, quick ? 15 : 60)
+    test_damage(1, quick ? 60 : 250)
+}
+t.finish()

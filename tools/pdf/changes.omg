@@ -2,68 +2,286 @@
 
 # tools/pdf/changes.omg
 #
-# All that a reader can change in a document: what is filled into its form (forms.omg) and
-# notes on its pages (marks.omg), taken back in the order in which it was done.
+# All that a reader can change in a document: what is filled into its form (forms.omg),
+# notes on its pages (marks.omg), and which pages it has, taken back in the order in which it was done.
 #
 #     alloc c := changes.of(d)
 #     c.form.write(p, "Ada")                   # c.form is none when there is no form
 #     c.marks.add(0, {...})
 #     c.noted()                                # after each of them
-#     c.undo()                                 # and c.redo(): [places of the form, marks] that look different now
+#     c.turn([0, 1], 90)                       # these are noted by themselves; false: nothing has changed
+#     c.move([4, 5], 0)                        # to stand before the page that was the first
+#     c.remove([2])
+#     c.add(other, "Appendix", 3)              # all pages of another document, before the fourth
+#     c.undo()                                 # and c.redo(): {places, marks, pages}, see below
 #     c.saved()                                # the whole document with that in it, as bytes
+#     c.some([0, 1])                           # a new document of only these pages
+#     c.outline(), c.labels(), c.here(0, to)   # as about.omg has them, with the pages as they are now
+#
+# Which pages there are is in `leaves`: [a part, the number of its page], ... The first part is
+# the document itself, the others are those that were added. Each has a form and notes of its own, with
+# the page numbers of its own document.
 
+import "about.omg" as about
+import "bind.omg" as bind
 import "forms.omg" as forms
+import "looks.omg" as looks
 import "marks.omg" as marks
+import "signed.omg" as signed
 import "write.omg" as write
+
+# Why the pages have to stay as they are.
+alloc SIGNED := "Somebody has signed this document. Its pages have to stay as they are."
+alloc CLOSED := "The author of this document does not allow its pages to be changed."
+alloc NO_COPY := "The author of this document does not allow its pages to be copied."
+alloc MOST := 200_000                      # pages
+
+# Why pages of a document cannot be taken into another one, "" if they can.
+proc no_copy(d) { return not bind.can(d, false) or d.file.lock != none and not d.file.lock.allows().copy ? NO_COPY : "" }
+
+class Part {
+    proc init(d, name) {
+        self.d := d
+        self.name := name
+        self.form := none
+        try { self.form := forms.of(d) } except e { }
+        self.marks := marks.of(d)
+        self.seen := [0, 0]
+        self.outline := none                   # what about.omg says about it, once somebody has asked
+        self.labels := none
+    }
+}
 
 proc of(d) { return Changes(d) }
 
 class Changes {
     proc init(d) {
         self.d := d
-        self.form := none
-        try { self.form := forms.of(d) } except e { }
-        self.marks := marks.of(d)
-        self.steps := []                       # [who did it, a number]
+        self.parts := [Part(d, "")]
+        self.form := self.parts[0].form        # those of the document itself
+        self.marks := self.parts[0].marks
+        self.leaves := [[0, i] for i in 0..length(d.pages)]
+        self.steps := []                       # {serial, part, who: 0 the form, 1 the notes, 2 the pages, ...}
         self.undone := []
         self.serial := 0
-        self.seen := [0, 0]
+        self.why := none
+        self.places := none                    # where a page is now: ["part/page"], as places_now() has worked it out
     }
 
     # Was something done since the last time?
     proc noted() {
         alloc any := false
-        for i, x in [self.form, self.marks] {
-            if x == none or x.serial == self.seen[i] { continue }
-            self.seen[i] := x.serial
-            self.serial += 1
-            append(self.steps, [i, self.serial])
-            any := true
-        }
-        if any {
-            self.undone := []
-            if self.form != none { self.form.undone := [] }
-            self.marks.undone := []
+        for n, p in self.parts {
+            for i, x in [p.form, p.marks] {
+                if x == none or x.serial == p.seen[i] { continue }
+                p.seen[i] := x.serial
+                self.step({part: n, who: i})
+                any := true
+            }
         }
         return any
     }
+    proc step(s) {
+        self.serial += 1
+        s.serial := self.serial
+        append(self.steps, s)
+        self.undone := []
+        for p in self.parts {
+            if p.form != none { p.form.undone := [] }
+            p.marks.undone := []
+        }
+        return true
+    }
+    # What looks different now: {part, places: of its form, marks: of its notes, pages: are there others, or
+    # the same in another way?}
     proc undo() {
-        if length(self.steps) == 0 { return [[], []] }
+        if length(self.steps) == 0 { return {part: 0, places: [], marks: [], pages: false} }
         alloc s := list_pop(self.steps)
         append(self.undone, s)
-        return s[0] == 0 ? [self.form.undo(), []] : [[], self.marks.undo()]
+        if s.who == 2 { return self.go_to(s, true) }
+        alloc p := self.parts[s.part]
+        return {part: s.part, places: s.who == 0 ? p.form.undo() : [], marks: s.who == 1 ? p.marks.undo() : [], pages: false}
     }
     proc redo() {
-        if length(self.undone) == 0 { return [[], []] }
+        if length(self.undone) == 0 { return {part: 0, places: [], marks: [], pages: false} }
         alloc s := list_pop(self.undone)
         append(self.steps, s)
-        return s[0] == 0 ? [self.form.redo(), []] : [[], self.marks.redo()]
+        if s.who == 2 { return self.go_to(s, false) }
+        alloc p := self.parts[s.part]
+        return {part: s.part, places: s.who == 0 ? p.form.redo() : [], marks: s.who == 1 ? p.marks.redo() : [], pages: false}
     }
     # A number for how all of it is now: the same again after undo() as before.
-    proc state() { return length(self.steps) == 0 ? 0 : self.steps[length(self.steps) - 1][1] }
+    proc state() { return length(self.steps) == 0 ? 0 : self.steps[-1].serial }
 
+    # --- pages ---
+
+    # Why they cannot be changed, "" if they can.
+    proc closed() {
+        if self.why == none {
+            alloc file := self.d.file
+            alloc is_signed := looks.allowed(file) != 0 or self.form != none and self.form.signed
+            try { if length(looks.signatures(self.d.file)) > 0 { is_signed := true } } except e { }
+            self.why := is_signed ? SIGNED : not bind.can(self.d, true) or file.lock != none and not file.lock.allows().pages ? CLOSED : ""
+        }
+        return self.why
+    }
+    # The numbers of pages that there are, each once, in their order.
+    proc those(places) {
+        alloc wanted := {}
+        for i in places { wanted[i] := true }
+        return [i for i in 0..length(self.leaves) if has_key(wanted, i)]
+    }
+    proc turn(places, by) {
+        by := (by % 360 + 360) % 360
+        alloc list := [self.leaves[i] for i in self.those(places)]
+        if self.closed() != "" or length(list) == 0 or by == 0 or by % 90 != 0 { return false }
+        self.turned(list, by)
+        return self.step({part: 0, who: 2, turned: list, by: by})
+    }
+    proc turned(list, by) {
+        for [n, m] in list {
+            alloc d := self.parts[n].d
+            alloc p := d.pages[m]
+            p.turn := (p.turn + by) % 360
+            alloc one := {}
+            one[m] := true
+            d.forget_text(one)
+        }
+        return none
+    }
+    proc move(places, to) {
+        places := self.those(places)
+        alloc moved := {}
+        for i in places { moved[i] := true }
+        alloc out := []
+        for i in 0..=length(self.leaves) {
+            if i == to { for k in places { append(out, self.leaves[k]) } }
+            if i < length(self.leaves) and not has_key(moved, i) { append(out, self.leaves[i]) }
+        }
+        return length(out) == length(self.leaves) and self.arrange(out)
+    }
+    # One page has to stay.
+    proc remove(places) {
+        alloc gone := {}
+        for i in places { gone[i] := true }
+        return self.arrange([x for i, x in self.leaves if not has_key(gone, i)])
+    }
+    proc add(d, name, at) {
+        if self.closed() != "" or no_copy(d) != "" or length(d.pages) == 0 or length(self.leaves) + length(d.pages) > MOST { return false }
+        # those that were taken back again are not needed any more
+        alloc used := 1
+        for s in self.steps { if s.who == 2 and has_key(s, "now") { for x in s.now { if x[0] >= used { used := x[0] + 1 } } } }
+        self.parts := [*self.parts[:used], Part(d, name)]
+        alloc new := [[used, i] for i in 0..length(d.pages)]
+        return self.arrange([*self.leaves[:at], *new, *self.leaves[at:]])
+    }
+    proc arrange(now) {
+        if self.closed() != "" or length(now) == 0 or now == self.leaves { return false }
+        alloc was := self.leaves
+        self.leaves := now
+        self.places := none
+        return self.step({part: 0, who: 2, was: was, now: now})
+    }
+    proc go_to(s, back) {
+        if has_key(s, "by") { self.turned(s.turned, back ? 360 - s.by : s.by) } else {
+            self.leaves := back ? s.was : s.now
+            self.places := none
+        }
+        return {part: 0, places: [], marks: [], pages: true}
+    }
+    # Are they still those of the file?
+    proc is_same() {
+        if length(self.leaves) != length(self.d.pages) { return false }
+        for i, x in self.leaves { if x[0] != 0 or x[1] != i or self.d.pages[i].turn != self.d.pages[i].first_turn { return false } }
+        return true
+    }
+
+    # Where a page of a part is now, -1 if it is not there any more.
+    proc place_of(part, page) {
+        if self.places == none {
+            self.places := {}
+            for i, x in self.leaves { self.places[f"{x[0]}/{x[1]}"] := i }
+        }
+        alloc key := f"{part}/{page}"
+        return has_key(self.places, key) ? self.places[key] : -1
+    }
+
+    # --- what the document says about itself then ---
+
+    # Where something in a part leads, see about.target(): none when that page is gone.
+    proc here(part, to) {
+        if to == none or not has_key(to, "page") { return to }
+        alloc i := self.place_of(part, to.page)
+        return i < 0 ? none : {**to, page: i}
+    }
+    proc outline() {
+        alloc out := []
+        for n, p in self.parts {
+            alloc first := -1
+            for i, x in self.leaves { if x[0] == n { first := i  break } }
+            if first < 0 { continue }
+            if p.outline == none { p.outline := about.outline(p.d) }
+            alloc list := self.chapters(n, p.outline)
+            if p.name != "" { list := [{title: p.name, to: {page: first, x: none, y: none}, open: false, kids: list}] }
+            alloc at := 0
+            loop at < length(out) and _first(out[at]) < first { at += 1 }
+            out := [*out[:at], *list, *out[at:]]
+        }
+        return out
+    }
+    proc chapters(n, list) {
+        alloc out := []
+        for e in list {
+            alloc kids := self.chapters(n, e.kids)
+            alloc to := self.here(n, e.to)
+            if length(kids) == 0 and to == none and e.to != none { continue }
+            append(out, {title: e.title, to: to, open: e.open, kids: kids})
+        }
+        return out
+    }
+    proc labels() {
+        alloc all := []
+        for n, p in self.parts {
+            if p.labels == none { p.labels := about.labels(p.d) ?? [] }
+            append(all, p.labels)
+        }
+        alloc any := false
+        for x in self.leaves { if length(all[x[0]]) > 0 { any := true  break } }
+        if not any { return none }
+        return [length(all[x[0]]) == 0 ? f"{i + 1}" : all[x[0]][x[1]] for i, x in self.leaves]
+    }
+
+    # --- the document ---
+
+    # While its pages are the same, what was changed stands behind the file as it was. Otherwise all of it is
+    # written anew: see bind.omg.
     proc saved() {
         alloc b := self.d.file.b
-        return length(self.steps) == 0 ? b : b + write.behind(self.d.file)
+        if length(self.steps) == 0 { return b }
+        return self.is_same() ? b + write.behind(self.d.file) : self.bound(self.leaves)
     }
+    proc some(places) { return self.bound([self.leaves[i] for i in self.those(places)]) }
+    proc bound(leaves) {
+        # the document itself, and those of which there is a page
+        alloc at := {}
+        at[0] := 0
+        alloc parts := [self.parts[0]]
+        for [n, m] in leaves {
+            if not has_key(at, n) {
+                at[n] := length(parts)
+                append(parts, self.parts[n])
+            }
+        }
+        return bind.of([p.d for p in parts], [[at[x[0]], x[1]] for x in leaves], [p.name for p in parts])
+    }
+}
+
+# The page of a chapter, or of the first one below it that has one.
+proc _first(e) {
+    if e.to != none and has_key(e.to, "page") { return e.to.page }
+    for k in e.kids {
+        alloc i := _first(k)
+        if i >= 0 { return i }
+    }
+    return -1
 }
