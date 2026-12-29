@@ -1,0 +1,472 @@
+;;;omg
+
+# tests/settings/computer_test.omg
+#
+# The pages of the settings that change the computer itself: date and time, its name, the
+# firewall, and logging in from others. What omg-settings does as root happens here in a
+# directory that stands for the whole system, and the service and the clock are only told.
+#
+#   computer_test DIR        an empty directory; run it in the root of the repository
+
+import "std/json" as json
+import "std/str" as str
+import "std/test" as test
+import "../../tools/apps/settings/settime.omg" as settime
+import "../../tools/apps/settings/remote.omg" as remote
+import "../../tools/apps/settings/talk.omg" as talk
+import "../../tools/apps/settings/window.omg" as window
+import "../../tools/lib/clock.omg" as clock
+import "../../tools/lib/firewall.omg" as firewall
+import "../../tools/ssh/lib/serverfile.omg" as serverfile
+import "../../tools/ui/ui.omg" as ui
+import "user.omg" as user
+
+alloc t := test.suite("settings of the computer")
+alloc dir := args[1]
+alloc root := dir + "/system"
+alloc home := dir + "/ada"
+alloc keys := user.keys
+alloc said := user.said
+
+proc same(what, got, want) { return t.eq(got, want, what) }
+proc holds(what, yes) { return t.check(yes, what) }
+proc click(s, role, name) { return holds(f"there is a {role} {name}", user.click(s, role, name)) }
+proc type(s, name, text) {
+    alloc d := user.find(s.win.describe(), "textbox", name)
+    if d == none { d := user.find(s.win.describe(), "spinbutton", name) }
+    holds(f"there is a field {name}", d != none)
+    s.win.handle(["down", d.rect[0] + 8, d.rect[1] + d.rect[3] // 2, 1])
+    s.win.handle(["up", d.rect[0] + 8, d.rect[1] + d.rect[3] // 2, 1])
+    return user.type(s, s.win.focused, text)
+}
+proc pick(s, name, what) {
+    click(s, "combobox", name)
+    return click(s, "menuitem", what)
+}
+
+proc text(path) { return file_exists(root + path) ? read_file(root + path) : "" }
+proc write(path, what) {
+    alloc at := ""
+    for d in str.split(path, "/")[1:-1] {
+        at += "/" + d
+        make_dir(root + at)
+    }
+    alloc f := file_open(root + path, "wb")
+    file_write(f, string_bytes(what))
+    file_close(f)
+    return none
+}
+
+# --- the system -------------------------------------------------------------------------
+
+alloc did := []                      # what init and the clock were told
+alloc c := {sent: [], started: 0, stopped: 0, tell: none, end: none, refuses: ""}
+alloc o := {
+    root: root,
+    say: proc(line) { return c.tell(string_bytes(line + "\n")) },
+    service: proc(name, what) {
+        if c.refuses != "" { panic(c.refuses) }
+        append(did, f"{name} {what}")
+        if what != "restart" { services_file(name, what == "on") }
+        return none
+    },
+    set_time: proc(ms) { append(did, ms) },
+    sshd_fault: proc() { return str_find(text(serverfile.FILE), "Port 0") >= 0 ? "/etc/ssh/sshd_config line 1: bad port" : "" }
+}
+proc services_file(name, on) { return write(f"/etc/services/{name}.toml", f"enabled = {on ? "true" : "false"}\n") }
+
+# What a request does, without the window: "" or what is wrong.
+proc root_does(request) {
+    alloc was := c.tell
+    alloc its := {answer: none}
+    c.tell := proc(b) { its.answer := json.parse(bytes_to_string(b)) }
+    talk.take(o, type_of(request) == 4 ? request : json.stringify(request))
+    c.tell := was
+    return "done" in its.answer ? "" : its.answer["fault"]
+}
+
+proc start(on_bytes, on_end) {
+    c.started += 1
+    c.tell := on_bytes
+    c.end := on_end
+    return {send: proc(b) { append(c.sent, str.trim(bytes_to_string(b))) }, stop: proc() { c.stopped += 1 }}
+}
+
+proc open(page, w, h) {
+    alloc win := ui.Window("Settings", w, h)
+    win.clock := proc() { return 0 }
+    c.started := 0
+    c.sent := []
+    c.tell := none
+    did := []
+    alloc s := window.Settings(win, {file: dir + "/desktop.toml", page: page, system: root, rights: none, updates: none, disk: none, system_start: start, me: {name: "ada", home: home}, apps: []})
+    win.tick()
+    return s
+}
+# The part that runs as root does what it was asked for.
+proc pump(s) {
+    loop length(c.sent) > 0 { talk.take(o, list_pop(c.sent, 0)) }
+    s.win.tick()
+    return none
+}
+# So many seconds go by.
+proc wait(s, n) {
+    for i in 0..n { s.look_around() }
+    s.win.tick()
+    return none
+}
+
+proc new_system() {
+    for name in ["timed", "sshd"] { write(f"/usr/lib/services/{name}.toml", read_file(f"tools/desktop/usr/lib/services/{name}.toml")) }
+    write("/usr/lib/firewall", read_file("tools/desktop/usr/lib/firewall"))
+    write("/etc/passwd", "root:x:0:0:root:/root:/bin/sh\nada:x:1000:1000:Ada Lovelace:/home/ada:/bin/sh\nbo:x:1001:1001::/home/bo:/bin/sh\n")
+    write("/etc/group", "root:x:0:\nada:x:1000:\nbo:x:1001:\nadmin:x:10:ada\n")
+    write("/etc/hostname", "omgos\n")
+    write("/proc/sys/kernel/hostname", "omgos\n")
+    write("/proc/net/firewall", "state open\nfile /usr/lib/firewall\nrule 0 in allow ping from network\nrule 0 in allow udp 5353 from network\nrule 3 in refuse\n")
+    make_dir(home)
+    return none
+}
+
+# --- date and time ----------------------------------------------------------------------
+
+proc test_time() {
+    alloc s := open("time", 720, 620)
+    holds("servers set it", said(s, "switch \"Servers on the network set it\" [checked]"))
+    holds("none has said anything", said(s, "Asking the servers…"))
+    write("/run/timed/status.json", json.stringify({at: 1, right: true, ppm: 0, distance: 12400, servers: [
+        {name: "0.pool.ntp.org", address: "192.0.2.1", why: "", known: true, offset: 1_500_000, stratum: 2, used: true, delay: 1000},
+        {name: "1.pool.ntp.org", address: "192.0.2.2", why: "", known: true, offset: -2500, stratum: 2, used: true, delay: 1000},
+        {name: "ntp.example", address: "", why: "cannot be reached", known: false, offset: 0, stratum: 0, used: false, delay: 0}
+    ]}))
+    wait(s, 1)
+    holds("how right it is", said(s, "The clock is right, to within 12 ms."))
+    same("nobody was asked for a password yet", c.started, 0)
+
+    # Which servers.
+    click(s, "button", "Time servers…")
+    for line in ["1.5 s fast", "2.5 ms slow", "cannot be reached", "192.0.2.2"] { holds(f"in the list: {line}", said(s, line)) }
+    type(s, "Ask these", "ntp.example, a/b")
+    click(s, "button", "Save")
+    holds("a name that is none", said(s, "a/b is not the name of a server") and length(c.sent) == 0)
+    type(s, "Ask these", "ntp.example, 192.0.2.7 [2001:db8::1]:1234")
+    click(s, "checkbox", "Also those that the network names")
+    click(s, "button", "Save")
+    same("the password is asked for once", c.started, 1)
+    pump(s)
+    same("what the service reads", text("/etc/time.toml"), "servers = [\"ntp.example\", \"192.0.2.7\", \"[2001:db8::1]:1234\"]\nnetwork = false\n")
+    click(s, "button", "Time servers…")
+    holds("and the next time", said(s, "textbox \"Ask these\" = ntp.example, 192.0.2.7, [2001:db8::1]:1234") and not said(s, "\"Also those that the network names\" [checked]"))
+    type(s, "Ask these", "")
+    click(s, "button", "Save")
+    pump(s)
+    same("the usual ones again", str_find(text("/etc/time.toml"), "example"), -1)
+
+    # By hand.
+    clock.use("Europe/Berlin")
+    click(s, "button", "Set date and time…")
+    holds("what follows from it", said(s, "the servers do not set the clock any more"))
+    type(s, "Day", "31")
+    pick(s, "Month", "April")
+    type(s, "Year", "2027")
+    type(s, "Hour", "14")
+    type(s, "Minute", "5")
+    click(s, "button", "Set the clock")
+    holds("a day that is none", said(s, "April 2027 has 30 days") and length(c.sent) == 0)
+    type(s, "Day", "30")
+    click(s, "button", "Set the clock")
+    pump(s)
+    alloc close := length(did) == 2 and did[0] == "timed off" and did[1] - 1809086700000 >= 0 and did[1] - 1809086700000 < 60_000
+    holds(f"first the servers, then the clock: {did}", close)
+    holds("by hand now", not said(s, "\"Servers on the network set it\" [checked]") and said(s, "By hand is for a computer without a network"))
+    click(s, "switch", "Servers on the network set it")
+    pump(s)
+    same("back to the servers", did[-1], "timed on")
+    holds("and it shows", said(s, "\"Servers on the network set it\" [checked]"))
+
+    # It cannot be done, or the user would rather not.
+    c.refuses := "there is no init that listens"
+    click(s, "switch", "Servers on the network set it")
+    pump(s)
+    holds("why not", said(s, "The clock could not be left to the servers") and said(s, "There is no init that listens"))
+    click(s, "button", "OK")
+    holds("as it was", said(s, "\"Servers on the network set it\" [checked]"))
+    c.refuses := ""
+    s.asker.stop()
+    same("the part that is root ends with the window", c.stopped, 1)
+    alloc s := open("time", 720, 620)
+    click(s, "switch", "Servers on the network set it")
+    c.end(none, "")
+    s.win.tick()
+    holds("no password, no change, and no complaint", said(s, "\"Servers on the network set it\" [checked]") and not said(s, "dialog"))
+    clock.use("")
+
+    for [us, want] in [[400, "0.4 ms"], [1000, "1 ms"], [9960, "10 ms"], [12400, "12 ms"], [3_460_000, "3.5 s"], [90_000_000, "90 s"]] { same(f"{us} µs", settime.span(us), want) }
+    return none
+}
+
+# --- the name ---------------------------------------------------------------------------
+
+proc test_name() {
+    alloc s := open("about", 720, 520)
+    holds("what it is called", said(s, "heading \"omgos\"") or said(s, "\"omgos\""))
+    holds("no network", said(s, "There is no network at the moment."))
+    write("/run/names/status.json", "{\"name\": \"omgos\", \"near\": \"omgos.local\", \"state\": \"up\", \"servers\": []}")
+    wait(s, 1)
+    holds("how others find it", said(s, "They call it omgos.local.") and not said(s, "is another computer"))
+    click(s, "button", "Change name…")
+    for [name, why] in [["", "A name has 1 to 63 characters"], ["my computer", "Only letters, digits and hyphens can be in it"], ["-x", "It cannot begin or end with a hyphen"]] {
+        type(s, "Name", name)
+        click(s, "button", "Save")
+        holds(f"'{name}' is none", said(s, why) and length(c.sent) == 0)
+    }
+    type(s, "Name", "Kitchen-2")
+    keys(s, ["enter"])
+    pump(s)
+    same("for the next start", text("/etc/hostname"), "Kitchen-2\n")
+    same("and now", text("/proc/sys/kernel/hostname"), "Kitchen-2\n")
+    holds("it shows", said(s, "\"Kitchen-2\"") and not said(s, "dialog"))
+    write("/run/names/status.json", "{\"name\": \"kitchen-2-2\", \"near\": \"kitchen-2-2.local\", \"state\": \"up\", \"servers\": []}")
+    wait(s, 1)
+    holds("somebody has the name already", said(s, "They call it kitchen-2-2.local. kitchen-2.local is another computer."))
+    click(s, "switch", "Others on the network find it by its name")
+    pump(s)
+    same("others do not see it", text("/etc/names.toml"), "visible = false\n")
+    holds("and the page says it", said(s, "It finds the others all the same.") and not said(s, "\"Others on the network find it by its name\" [checked]"))
+    click(s, "switch", "Others on the network find it by its name")
+    pump(s)
+    same("and do again", text("/etc/names.toml"), "visible = true\n")
+    return none
+}
+
+# --- the firewall -----------------------------------------------------------------------
+
+proc rules() { return [l.line for l in firewall.current(root) if l.rule != none] }
+
+proc test_firewall() {
+    alloc s := open("firewall", 720, 760)
+    holds("it is on", said(s, "switch \"Firewall\" [checked]") and said(s, "Only calls that are in this list reach this computer."))
+    holds("in words", said(s, "Ping") and said(s, "this network") and said(s, "The name of this computer") and not said(s, "in refuse"))
+    holds("nobody was turned away", length(s.firewall.away.rows) == 0)
+    write("/proc/net/firewall", text("/proc/net/firewall") + "turned 3 70 in tcp 22 192.168.1.9\nturned 1 5 in udp 4000 192.168.1.8\nturned 1 7300 out tcp 25 198.51.100.4\n")
+    wait(s, 1)
+    for line in ["Remote login (SSH)", "1 min ago", "just now", "UDP 4000", "From here: TCP 25", "2 h ago"] { holds(f"who was: {line}", said(s, line)) }
+
+    click(s, "button", "Add…")
+    pick(s, "What", "Another port")
+    type(s, "Port", "80000")
+    click(s, "button", "Add")
+    holds("no such port", said(s, "A port from 1 to 65535") and length(c.sent) == 0)
+    type(s, "Port", "8000-8010")
+    pick(s, "From where", "One address")
+    type(s, "Address", "192.168.1")
+    click(s, "button", "Add")
+    holds("no address", said(s, "An address, such as 192.168.1.7") and length(c.sent) == 0)
+    type(s, "Address", "192.168.1.7")
+    click(s, "button", "Add")
+    pump(s)
+    same("the first one that fits counts, so it is the first", rules(), ["in allow tcp 8000-8010 from 192.168.1.7", "in allow ping from network", "in allow udp 5353 from network", "in refuse"])
+    holds("what the system brought is as it was", text("/usr/lib/firewall") == read_file("tools/desktop/usr/lib/firewall") and str.starts_with(text("/etc/firewall"), "# Who may call this machine."))
+    holds("it is in the list", said(s, "TCP 8000-8010") and said(s, "192.168.1.7"))
+
+    # Everybody cannot be let in that way.
+    click(s, "button", "Add…")
+    pick(s, "What", "Everything")
+    pick(s, "From where", "Everywhere")
+    holds("it says how that is done", said(s, "switches the firewall off"))
+    click(s, "button", "Add")
+    same("and does not do it", length(c.sent), 0)
+    click(s, "radio", "Refuse")
+    keys(s, ["escape"])
+
+    # Let in somebody who was turned away.
+    s.firewall.away.choose(1, 0)
+    s.win.tick()
+    click(s, "button", "Let in…")
+    holds("filled in", said(s, "combobox \"What\" = Remote login (SSH)") and said(s, "combobox \"From where\" = This network"))
+    click(s, "button", "Add")
+    pump(s)
+    holds("SSH from the network", "in allow tcp 22 from network" in rules())
+    s.firewall.away.choose(2, 0)
+    holds("a call from here is not let in", not s.firewall.letting.enabled)
+
+    # One away.
+    for i, r in s.firewall.list.rows { if r[0] == "TCP 8000-8010" { s.firewall.list.choose(i, 0) } }
+    s.win.tick()
+    click(s, "button", "Remove")
+    pump(s)
+    same("away", rules(), ["in allow tcp 22 from network", "in allow ping from network", "in allow udp 5353 from network", "in refuse"])
+
+    click(s, "switch", "Firewall")
+    pump(s)
+    same("off", [rules()[0], length(rules())], ["in allow", 5])
+    holds("the page says what that means", said(s, "can be reached from everywhere") and said(s, "The name of this computer") and not said(s, "\"Firewall\" [checked]"))
+    click(s, "switch", "Firewall")
+    pump(s)
+    same("on again, with all rules", rules(), ["in allow tcp 22 from network", "in allow ping from network", "in allow udp 5353 from network", "in refuse"])
+
+    # Somebody else changes them while the window has old ones.
+    write("/etc/firewall", "in allow tcp 80\nin refuse\n")
+    click(s, "switch", "Firewall")
+    pump(s)
+    holds("nothing of theirs is lost", said(s, "Somebody else has changed the rules meanwhile") and rules() == ["in allow tcp 80", "in refuse"])
+    click(s, "button", "OK")
+    holds("and the page has the new ones", said(s, "Web pages"))
+
+    # A mistake in the file.
+    write("/etc/firewall", "in allow tcp 80\nin alow tcp 81\nin refuse\n")
+    write("/proc/net/firewall", "state closed\nfile /etc/firewall\nerror line 2\n")
+    wait(s, 1)
+    holds("which line, and what follows", said(s, "Line 2 of /etc/firewall makes no sense. Until it is right nobody can call this computer."))
+    holds("nothing can be changed", not s.firewall.switch.enabled and not s.firewall.adding.enabled)
+    click(s, "button", "Use the first rules again…")
+    click(s, "button", "Use them")
+    pump(s)
+    write("/proc/net/firewall", "state open\nfile /etc/firewall\n")
+    wait(s, 1)
+    same("as in a new system", rules(), ["in allow ping from network", "in allow udp 5353 from network", "in refuse"])
+    holds("and all is well", s.firewall.switch.enabled and not said(s, "makes no sense"))
+    return none
+}
+
+# --- logging in from others --------------------------------------------------------------
+
+alloc KEY := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ada@laptop"
+
+proc test_remote() {
+    file_remove(root + "/etc/firewall")
+    write("/proc/net/tcp", "  sl  local_address\n   0: 00000000:0016 00000000:0000 0A 0\n")
+    alloc s := open("remote", 720, 900)
+    holds("nobody can", not said(s, "\"Others can log in here\" [checked]") and not said(s, "\"Copy\""))
+    click(s, "switch", "Others can log in here")
+    pump(s)
+    same("the service", did, ["sshd on"])
+    holds("and the firewall", "in allow tcp 22 from network" in rules())
+    write("/etc/ssh/ssh_host_ed25519_key.pub", KEY + "\n")
+    wait(s, 1)
+    holds("what to type somewhere else", said(s, "ssh ada@kitchen-2-2.local"))
+    holds("its key", said(s, "SHA256:"))
+    click(s, "button", "Copy")
+    same("to paste it", s.win.clip_text, "ssh ada@kitchen-2-2.local")
+    pick(s, "From where", "Everywhere")
+    pump(s)
+    same("from everywhere", rules(), ["in allow tcp 22", "in allow ping from network", "in allow udp 5353 from network", "in refuse"])
+    write("/etc/firewall", str.replace_all(text("/etc/firewall"), "in allow tcp 22\n", ""))
+    wait(s, 1)
+    holds("the firewall is in the way", said(s, "\"From where\" = Nowhere: the firewall is in the way"))
+    pick(s, "From where", "This network")
+    pump(s)
+    holds("not any more", "in allow tcp 22 from network" in rules() and said(s, "\"From where\" = This network"))
+
+    # With what, and who.
+    click(s, "switch", "With a password too")
+    pump(s)
+    same("only with a key", text(serverfile.FILE), "PasswordAuthentication no\n")
+    same("the service reads it", did[-1], "sshd restart")
+    holds("it says so", said(s, "Only whoever has a key gets in."))
+    holds("both may", said(s, "checkbox \"Ada Lovelace\" [checked]") and said(s, "checkbox \"bo\" [checked]"))
+    click(s, "checkbox", "bo")
+    pump(s)
+    same("only Ada", serverfile.value(text(serverfile.FILE), "allowusers"), "ada")
+    click(s, "checkbox", "Ada Lovelace")
+    pump(s)
+    holds("somebody has to be", said(s, "Somebody has to be able to log in"))
+    click(s, "button", "OK")
+    holds("so Ada still is", said(s, "checkbox \"Ada Lovelace\" [checked]"))
+    click(s, "checkbox", "bo")
+    pump(s)
+    same("everybody again", text(serverfile.FILE), "PasswordAuthentication no\n")
+    write(serverfile.FILE, "PasswordAuthentication no\nAllowGroups admin\n")
+    wait(s, 1)
+    holds("rules that the page cannot show", said(s, "/etc/ssh/sshd_config has rules of its own about that.") and said(s, "checkbox \"bo\" [unchecked] [disabled]") and said(s, "checkbox \"Ada Lovelace\" [checked] [disabled]"))
+    write(serverfile.FILE, "Port 0\n")
+    holds("a file with a mistake stays as it was", str_find(root_does({"do": "ssh-with", "passwords": true}), "bad port") >= 0 and text(serverfile.FILE) == "Port 0\n")
+    write(serverfile.FILE, "")
+
+    # Keys.
+    holds("no key", length(s.remote.own) == 0 and not s.remote.removing.enabled)
+    click(s, "button", "Add…")
+    for [line, why] in [["hello", "This is not a public key"], ["-----BEGIN OPENSSH PRIVATE KEY-----", "This is the secret part of a key"], ["ssh-ed25519 AAAA x", "This is not a public key"]] {
+        type(s, "Public key", line)
+        click(s, "button", "Add")
+        holds(f"'{line}' is none", said(s, why) and s.win.focused.label() == "Public key")
+    }
+    type(s, "Public key", KEY)
+    click(s, "button", "Add")
+    alloc mine := home + "/.ssh/authorized_keys"
+    same("in the file of the user", read_file(mine), KEY + "\n")
+    same("which nobody else can read", file_info(mine).mode & 0o777, 0o600)
+    holds("in the list", said(s, "option \"ada@laptop\"") and length(c.sent) == 0)
+    same("once is enough", remote.fault(KEY + " again", s.remote.own), "This key is there already")
+    click(s, "button", "Remove…")
+    holds("whose", said(s, "Remove the key ada@laptop?"))
+    click(s, "button", "Remove")
+    same("away", read_file(mine), "")
+
+    # The service has ended.
+    write("/proc/net/tcp", "  sl  local_address\n")
+    wait(s, 3)
+    holds("a moment is nothing", not said(s, "The service does not answer"))
+    wait(s, 4)
+    holds("it does not answer", said(s, "The service does not answer. In Logs, sshd says why."))
+
+    click(s, "switch", "Others can log in here")
+    pump(s)
+    same("off", did[-1], "sshd off")
+    same("and the way through the firewall is closed", rules(), ["in allow ping from network", "in allow udp 5353 from network", "in refuse"])
+    write("/etc/firewall", "in alow\n")
+    services_file("sshd", true)
+    did := []
+    holds("a mistake in the rules", str_find(root_does({"do": "ssh", "on": false, "from": "network"}), "1") >= 0)
+    same("does not keep it on", did, ["sshd off"])
+    file_remove(root + "/etc/firewall")
+    write(serverfile.FILE, "Port 2222\n")
+    s := open("remote", 720, 900)
+    click(s, "switch", "Others can log in here")
+    pump(s)
+    holds("another port", "in allow tcp 2222 from network" in rules() and said(s, "ssh -p 2222 ada@"))
+    return none
+}
+
+# --- what is refused ---------------------------------------------------------------------
+
+# Whoever talks to it knows the password, but may make mistakes.
+proc test_root() {
+    for [q, why] in [
+        ["no JSON", ""], ["[]", ""], ["{}", ""], [{"do": "format"}, "mean"], [{"do": "clock"}, "network is true or false"], [{"do": "clock", "network": 1}, "network is true or false"],
+        [{"do": "set", "ms": 1}, "2000 to 2099"], [{"do": "set", "ms": "x"}, "2000 to 2099"], [{"do": "set", "ms": 1.5e12}, "2000 to 2099"], [{"do": "set", "ms": 4_102_444_800_000}, "2000 to 2099"],
+        [{"do": "servers", "servers": ["a b"], "network": true}, ""], [{"do": "servers", "network": true}, ""],
+        [{"do": "name", "name": "a\nb"}, "only letters"], [{"do": "name", "name": "../x"}, "only letters"], [{"do": "name"}, "name is a text"],
+        [{"do": "firewall", "was": firewall.content(firewall.current(root)), "text": "in alow\n"}, ""],
+        [{"do": "firewall", "was": "", "text": "in refuse\n"}, "somebody else"],
+        [{"do": "firewall", "was": firewall.content(firewall.current(root)), "text": str.repeat("in allow tcp 80\n", 300)}, "too many"],
+        [{"do": "ssh", "on": true, "from": "here"}, "mean"], [{"do": "ssh", "on": true}, "from is a text"],
+        [{"do": "ssh-who", "people": []}, "somebody has to be"], [{"do": "ssh-who", "people": ["eve"]}, "there is no user eve"], [{"do": "ssh-who", "people": ["ada\nPermitRootLogin yes"]}, "there is no user"]
+    ] {
+        did := []
+        alloc before := [text(f) for f in ["/etc/firewall", "/etc/hostname", "/etc/time.toml", serverfile.FILE]]
+        alloc got := root_does(q)
+        holds(f"refused: {q}: {got}", got != "" and str_find(got, why) >= 0)
+        holds("and nothing is done", did == [] and before == [text(f) for f in ["/etc/firewall", "/etc/hostname", "/etc/time.toml", serverfile.FILE]])
+    }
+    alloc its := {all: ""}
+    alloc was := c.tell
+    c.tell := proc(b) { its.all += bytes_to_string(b) }
+    talk.take(o, "{\"do\": \"visible\", \"visible\": true, \"nr\": 7}")
+    c.tell := was
+    same("the answer has the number of the question", json.parse(its.all)["nr"], 7)
+    return none
+}
+
+# Without a login service, or on another system, there are no such pages.
+proc test_elsewhere() {
+    alloc win := ui.Window("Settings", 720, 520)
+    alloc s := window.Settings(win, {file: dir + "/desktop.toml", page: "firewall", system: root, rights: none, updates: none, disk: none, system_start: none, me: {name: "ada", home: home}, apps: []})
+    win.tick()
+    holds("no page about the firewall or SSH", not said(s, "option \"Firewall\"") and not said(s, "option \"Remote login\""))
+    return none
+}
+
+new_system()
+for run in [test_time, test_name, test_firewall, test_remote, test_root, test_elsewhere] { run() }
+t.finish()

@@ -3,8 +3,8 @@
 Colours, size, keyboard, clock, sound, network and people are in one window,
 which the launcher calls Settings.
 
-What you change counts at once, and only for you. The network and the list of
-people belong to the computer, so the program asks for your password there.
+What you change counts at once, and only for you. The network, the time, the firewall
+and the list of people belong to the computer, so the program asks for your password there.
 
 - **Everything is too small**: the page "Look" makes it larger, up to three times.
 - **Hard to see, to hear or to press**: the page "Accessibility". See
@@ -15,8 +15,13 @@ people belong to the computer, so the program asks for your password there.
 - **The wrong letters** appear: the page "Keyboard" has a list of 118 keyboards.
   See [Languages and keyboards](languages.md).
 - **The clock is wrong by hours**: choose your place on the page "Date and time".
-  When the time itself is wrong, `admin date -s "2026-12-25 18:30"` in the terminal
-  sets it.
+  When the time itself is wrong, "Set date and time…" on the same page sets it. With a
+  network that is not needed: servers there say what time it is.
+- **Another name for the computer**: the page "This computer". Others on the network find
+  it by that name.
+- **To work here from another computer**: the page "Remote login".
+- **A program here is to be reached by others**: the page "Firewall". See
+  [The network](network.md).
 - **No network**: see [when something goes wrong](trouble.md).
 - **The screen is locked** after ten minutes without a key, for people who have a
   password. "Look" is not the place for that yet: write `lock = 30` into the file
