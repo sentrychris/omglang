@@ -86,7 +86,9 @@ same as when the user chooses.
 Items of a menu are `item(text, key, fn)`, `tick(text, on, fn)`,
 `more(text, items)` and `line()`. The keys written in a bar, such as
 `"Ctrl+S"`, work whether its menu is open or not. Where a menu depends
-on what is going on, give a proc that returns the items. Every widget
+on what is going on, give a proc that returns the items. A menu whose title is
+one word for two things in English is `[say.meant("the looks of a text", "Format"), items, true]`:
+`true` says that the title is translated already. Every widget
 can have a `menu` for the right mouse button: items as well, or a proc.
 
 Dialogs return at once, and what comes after the answer goes into the
@@ -140,6 +142,8 @@ each class.
   `OMG_THEME` before the window is made, and on OMG's desktop from the
   settings while the program runs.
 - `win.copy(text)` and `win.paste()` are the clipboard.
+- `win.mouse_held` says which of `core.SHIFT` and its like were down when a button of the mouse was pressed or let go or
+  the mouse moved, and `win.wheel_held` when its wheel was turned.
 - `win.set_focus(widget)` gives the keyboard to a widget.
 - `win.to_front()` brings the window before those of other programs, for
   when the user has asked for it somewhere else. Only on an X server.

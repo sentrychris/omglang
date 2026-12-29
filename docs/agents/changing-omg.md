@@ -207,6 +207,7 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `pictures` | the picture viewer: scaling, damaged files, its helper process, a random user, its window |
 | `archives` | tar, zip, gzip, bzip2, xz and Zstandard: archives of other programs, trees at random there and back, archives made to do harm, damage at every byte |
 | `calculator` | the calculator: sums and functions against Python, its keys, a random user, sums as arguments |
+| `sheet` | the spreadsheet: formulas against LibreOffice and mpmath, what people do with a book and its undo, files there and back, damaged ones, every entry of its menus, a random user |
 | `keep` | `tools/lib/keep.omg`: a store cut off, damaged, and shared by several programs at once |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
 | `macos` | machine code for macOS on Linux: the corpus, `tests/process` and `omg` itself in a stand-in for macOS (needs `gcc-aarch64-linux-gnu` and `qemu-user`); on a Mac the signature |
