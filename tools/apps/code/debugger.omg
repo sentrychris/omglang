@@ -1,0 +1,313 @@
+;;;omg
+
+# tools/apps/code/debugger.omg
+#
+# omg-debug (tools/debugger) as the editor sees it: one program at a time
+# that is gone through line by line. It speaks the Debug Adapter Protocol.
+#
+#     alloc d := debugger.Debugger(win, "omg-debug")
+#     d.on_state := proc() { ... d.state, d.frames, d.why ... }
+#     d.breaks := {"/home/ada/a.omg": [{line: 3, on: true, condition: "", log: ""}]}
+#     d.start({program: "/home/ada/a.omg", args: [], dir: "/home/ada"})
+#     d.go(); d.over(); d.into(); d.out(); d.pause(); d.stop()
+#
+# Lines count from 0, as in the editor. There is one for each start: when
+# the program has ended, so has omg-debug.
+
+import "../../lang/errors.omg" as errors
+import "talk.omg" as talk
+
+alloc FRAMES := 200                # callers that are shown
+
+class Debugger {
+    alloc state := "off"           # "starting" (it is being built), "running", "stopped"
+    alloc talk := none
+    alloc why := ""                # why it has stopped: "breakpoint", "step", "exception", ...
+    alloc error := ""              # and at which error
+    alloc frames := []             # where it stands, the innermost first: [{id, name, path, line, own}, ...]
+    alloc at := 0                  # the one that is looked at
+    alloc code := none             # with which the program has ended
+    alloc breaks := {}             # path -> [{line, on, condition, log}, ...]
+    alloc placed := {}             # path -> for each of those that were sent [line, why it cannot be]
+    alloc errors := "uncaught"     # at which errors it stops: "uncaught", "all" or "none"
+    alloc on_state := none         # proc(): something of this is new
+    alloc on_output := none        # proc(which, text): "stdout", "stderr" or "console"
+    alloc on_refused := none       # proc(text): it could not begin, or do what was asked
+    alloc on_terminal := none      # proc(argv, dir, env) -> bool: run this in a terminal
+    alloc on_placed := none        # proc(path): it is known which breakpoints of this file count
+    alloc last := 0
+    alloc asked := {}
+    alloc turn := 0                # counts how often it has gone on: answers from before mean nothing
+
+    proc init(win, program) {
+        self.win := win
+        self.program := program
+    }
+    proc is_on() { return self.state != "off" }
+
+    # `how`: program, args, dir, env, terminal (does it run in one?), first
+    # (stop before the first line).
+    proc start(how) {
+        if self.talk != none { return false }
+        self.code := none
+        self.error := ""
+        self.frames := []
+        self.asked := {}
+        self.placed := {}
+        self.last := 0
+        try {
+            self.talk := talk.Talk(self.win, [self.program, "--dap"], {dir: how.dir}, proc(m) { self.take(m) }, proc(code) { self.gone(code) })
+        } except e {
+            self.refused(errors.told(e))
+            return false
+        }
+        self.set_state("starting")
+        self.ask("initialize", {adapterID: "omg", clientID: "omg-code", linesStartAt1: true, columnsStartAt1: true, supportsRunInTerminalRequest: self.on_terminal != none}, proc(r, bad) {
+            self.ask("launch", {
+                program: how.program, args: how.args, cwd: how.dir, env: has_key(how, "env") ? how.env : {},
+                console: has_key(how, "terminal") and how.terminal ? "integratedTerminal" : "internalConsole",
+                stopOnEntry: has_key(how, "first") and how.first
+            }, proc(r2, bad2) {
+                if bad2 != "" {
+                    self.refused(bad2)
+                    self.end()
+                }
+            })
+        })
+        return true
+    }
+    proc refused(text) {
+        if self.on_refused != none { self.on_refused(text) }
+        return none
+    }
+    proc set_state(state) {
+        self.state := state
+        if self.on_state != none { self.on_state() }
+        return none
+    }
+
+    # --- messages ---
+
+    # fn(answer, "") or fn(none, why not).
+    proc ask(command, arguments, fn) {
+        if self.talk == none { return fn == none ? none : fn(none, "no program runs") }
+        self.last += 1
+        if fn != none { self.asked[self.last] := fn }
+        alloc m := {seq: self.last, type: "request", command: command}
+        if arguments != none { m.arguments := arguments }
+        return self.talk.send(m)
+    }
+    proc take(m) {
+        if m.type == "response" {
+            if not has_key(self.asked, m.request_seq) { return none }
+            alloc fn := self.asked[m.request_seq]
+            dict_delete(self.asked, m.request_seq)
+            if m.success { return fn(has_key(m, "body") ? m.body : none, "") }
+            return fn(none, has_key(m, "message") ? m.message : "?")
+        }
+        if m.type == "request" {
+            alloc good := false
+            if m.command == "runInTerminal" and self.on_terminal != none {
+                good := self.on_terminal(m.arguments.args, m.arguments.cwd, has_key(m.arguments, "env") ? m.arguments.env : {})
+            }
+            self.last += 1
+            return self.talk.send({seq: self.last, type: "response", request_seq: m.seq, command: m.command, success: good, message: good ? "" : "there is no terminal"})
+        }
+        alloc body := has_key(m, "body") ? m.body : {}
+        match m.event {
+            case "initialized" { self.begin() }
+            case "output" { if self.on_output != none { self.on_output(body.category, body.output) } }
+            case "stopped" { self.stopped(body) }
+            case "exited" { self.code := body.exitCode }
+            case "terminated" { self.end() }
+            else { }
+        }
+        return none
+    }
+    # The program stands before its first line: now it gets its breakpoints.
+    proc begin() {
+        for p in self.breaks { self.send_breaks(p) }
+        self.tell_errors()
+        self.set_state("running")
+        self.ask("configurationDone", none, none)
+        return none
+    }
+    proc stopped(body) {
+        self.why := body.reason
+        self.error := has_key(body, "text") ? body.text : ""
+        self.at := 0
+        self.turn += 1
+        alloc turn := self.turn
+        self.ask("stackTrace", {threadId: 1, levels: FRAMES}, proc(r, bad) {
+            if turn != self.turn or self.talk == none { return none }
+            self.frames := r == none ? [] : [{
+                id: f.id, name: f.name, line: f.line - 1, own: not has_key(f, "presentationHint"),
+                path: has_key(f, "source") and has_key(f.source, "path") ? f.source.path : ""
+            } for f in r.stackFrames]
+            # an error in the library is looked at where it was called from here
+            if self.why == "exception" {
+                loop self.at < length(self.frames) - 1 and self.frames[self.at].own == false { self.at += 1 }
+                if self.at < length(self.frames) and self.frames[self.at].own == false { self.at := 0 }
+            }
+            self.set_state("stopped")
+        })
+        return none
+    }
+    # Its program has ended, or it is not wanted any more.
+    proc end() {
+        if self.talk == none { return none }
+        self.ask("disconnect", {}, none)
+        alloc t := self.talk
+        t.stop()
+        return none
+    }
+    proc gone(code) {
+        alloc said := self.talk.complaints
+        self.talk := none
+        self.frames := []
+        self.turn += 1
+        if self.code == none and said != "" and self.state != "off" { self.refused(said) }
+        self.asked := {}
+        return self.set_state("off")
+    }
+    # The window goes.
+    proc leave() {
+        if self.talk == none { return none }
+        self.ask("disconnect", {}, none)
+        self.talk.leave()
+        self.talk := none
+        self.state := "off"
+        return none
+    }
+
+    # --- going on ---
+
+    proc go() { return self.move("continue") }
+    proc over() { return self.move("next") }
+    proc into() { return self.move("stepIn") }
+    proc out() { return self.move("stepOut") }
+    proc move(command) {
+        if self.state != "stopped" { return false }
+        self.turn += 1
+        self.frames := []
+        self.error := ""
+        self.ask(command, {threadId: 1}, proc(r, bad) { if bad != "" { self.refused(bad) } })
+        self.set_state("running")
+        return true
+    }
+    # Goes on until this line, and is as before after that.
+    proc until(p, line) {
+        if self.state != "stopped" { return false }
+        self.passing := {path: p, line: line}
+        self.tell_breaks(p)
+        return self.go()
+    }
+    alloc passing := none
+    proc pause() {
+        if self.state == "running" { self.ask("pause", {threadId: 1}, proc(r, bad) { if bad != "" { self.refused(bad) } }) }
+        return none
+    }
+    # Ends the program; while it is still being built, that.
+    proc stop() {
+        if self.talk == none { return none }
+        self.end()
+        return none
+    }
+    # What it reads from stdin.
+    proc input(text) {
+        self.ask("omg/input", {text: text}, proc(r, bad) { if bad != "" { self.refused(bad) } })
+        return none
+    }
+
+    # --- breakpoints ---
+
+    proc tell_errors() {
+        if self.talk != none { self.ask("setExceptionBreakpoints", {filters: self.errors == "none" ? [] : (self.errors == "all" ? ["all"] : ["uncaught"])}, none) }
+        return none
+    }
+    # The ones of a file are others now.
+    proc tell_breaks(p) { return self.state == "running" or self.state == "stopped" ? self.send_breaks(p) : none }
+    proc send_breaks(p) {
+        alloc sent := has_key(self.breaks, p) ? [b for b in self.breaks[p] if b.on] : []
+        alloc list := []
+        for b in sent {
+            alloc one := {line: b.line + 1}
+            if b.condition != "" { one.condition := b.condition }
+            if b.log != "" { one.logMessage := b.log }
+            append(list, one)
+        }
+        if self.passing != none and self.passing.path == p {
+            append(list, {line: self.passing.line + 1})
+            append(sent, {line: self.passing.line})
+        }
+        self.ask("setBreakpoints", {source: {path: p}, breakpoints: list}, proc(r, bad) {
+            if r == none { return none }
+            alloc out := []
+            for i, b in r.breakpoints {
+                if i < length(sent) { append(out, [sent[i].line, b.verified ? "" : (has_key(b, "message") ? b.message : "?")]) }
+            }
+            self.placed[p] := out
+            if self.on_placed != none { self.on_placed(p) }
+        })
+        return none
+    }
+    # The place it was to go to has been reached, or something before it.
+    proc passed() {
+        if self.passing == none { return none }
+        alloc p := self.passing.path
+        self.passing := none
+        return self.tell_breaks(p)
+    }
+    # Why a breakpoint does not count, "" when it does.
+    proc why_not(p, line) {
+        if not has_key(self.placed, p) { return "" }
+        for [l, bad] in self.placed[p] { if l == line { return bad } }
+        return ""
+    }
+
+    # --- looking ---
+
+    proc frame() { return self.at < length(self.frames) ? self.frames[self.at] : none }
+    # The groups of variables there: fn([{name, ref}, ...]).
+    proc scopes(fn) {
+        alloc turn := self.turn
+        if self.frame() == none { return fn([]) }
+        self.ask("scopes", {frameId: self.frame().id}, proc(r, bad) {
+            if turn == self.turn { fn(r == none ? [] : [{name: s.name, ref: s.variablesReference} for s in r.scopes]) }
+        })
+        return none
+    }
+    # What is in one: fn([{name, value, type, ref, count, says}, ...]).
+    proc inside(ref, start, count, fn) {
+        alloc turn := self.turn
+        alloc a := {variablesReference: ref}
+        if count > 0 {
+            a.start := start
+            a.count := count
+        }
+        self.ask("variables", a, proc(r, bad) {
+            if turn == self.turn { fn(r == none ? [] : [variable_of(v) for v in r.variables]) }
+        })
+        return none
+    }
+    # The value of an expression: fn(variable, why not).
+    proc value(text, fn) {
+        alloc turn := self.turn
+        if self.frame() == none { return fn(none, "") }
+        self.ask("evaluate", {expression: text, frameId: self.frame().id, context: "watch"}, proc(r, bad) {
+            if turn == self.turn { fn(r == none ? none : variable_of({name: text, value: r.result, **r}), bad) }
+        })
+        return none
+    }
+    # Another value for a variable: fn(why not).
+    proc change(ref, name, text, fn) {
+        self.ask("setVariable", {variablesReference: ref, name: name, value: text}, proc(r, bad) { fn(bad) })
+        return none
+    }
+}
+proc variable_of(v) {
+    return {
+        name: v.name, value: v.value, type: has_key(v, "type") ? v.type : "", ref: v.variablesReference,
+        count: has_key(v, "indexedVariables") ? v.indexedVariables : 0, says: has_key(v, "evaluateName") ? v.evaluateName : ""
+    }
+}
