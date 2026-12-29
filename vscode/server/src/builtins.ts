@@ -240,6 +240,74 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         example: 'emit abs(-4)                  # → 4\nemit abs(-4.5)                # → 4.5'
     }),
     b({
+        name: 'add_wrap',
+        category: 'Numbers',
+        signatures: ['add_wrap(a, b)'],
+        params: [
+            { name: 'a', doc: 'An int.' },
+            { name: 'b', doc: 'An int.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: '`a + b` that wraps round and never fails.',
+        details: 'What goes over 64 bits is dropped, as in C, Go and Java. For hashes and random numbers.',
+        returns: 'An int.',
+        returnType: 'int',
+        raises: ['TypeError: one of them is not an int.'],
+        example: 'emit add_wrap(9223372036854775807, 1) # → -9223372036854775808',
+        see: ['sub_wrap', 'mul_wrap']
+    }),
+    b({
+        name: 'sub_wrap',
+        category: 'Numbers',
+        signatures: ['sub_wrap(a, b)'],
+        params: [
+            { name: 'a', doc: 'An int.' },
+            { name: 'b', doc: 'An int.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: '`a - b` that wraps round and never fails.',
+        details: 'What goes over 64 bits is dropped, as in C, Go and Java. For hashes and random numbers.',
+        returns: 'An int.',
+        returnType: 'int',
+        raises: ['TypeError: one of them is not an int.'],
+        example: 'emit sub_wrap(-9223372036854775807, 2) # → 9223372036854775807',
+        see: ['add_wrap', 'mul_wrap']
+    }),
+    b({
+        name: 'mul_wrap',
+        category: 'Numbers',
+        signatures: ['mul_wrap(a, b)'],
+        params: [
+            { name: 'a', doc: 'An int.' },
+            { name: 'b', doc: 'An int.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: '`a * b` that wraps round and never fails.',
+        details: 'What goes over 64 bits is dropped, as in C, Go and Java. For hashes and random numbers.',
+        returns: 'An int.',
+        returnType: 'int',
+        raises: ['TypeError: one of them is not an int.'],
+        example: 'emit mul_wrap(4294967296, 4294967297) # → 4294967296',
+        see: ['mul_high', 'add_wrap']
+    }),
+    b({
+        name: 'mul_high',
+        category: 'Numbers',
+        signatures: ['mul_high(a, b)'],
+        params: [
+            { name: 'a', doc: 'An int.' },
+            { name: 'b', doc: 'An int.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'The upper 64 bits of `a * b`: what `mul_wrap` drops.',
+        details: 'Both are taken as numbers from 0 to 2^64 - 1, so `-1` is the largest.',
+        returns: 'An int.',
+        returnType: 'int',
+        raises: ['TypeError: one of them is not an int.'],
+        example: 'emit mul_high(4294967296, 4294967297) # → 1',
+        see: ['mul_wrap']
+    }),
+    b({
         name: 'sqrt',
         category: 'Numbers',
         signatures: ['sqrt(x)'],
