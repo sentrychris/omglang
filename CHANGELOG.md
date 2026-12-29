@@ -107,6 +107,7 @@ larger changes are listed; the pull requests have the rest.
   - Services: a time zone in somebody's settings is a name and never a file, one user cannot take all
     places at the services for power, Wi-Fi and planned tasks, and the folder of the window servers'
     sockets is always root's.
+  - An acknowledgement of TCP costs the kernel little, however much is on its way.
 - D3. Webcams on USB: a driver, the command `camera`, and a window "Camera" with a preview, photos,
   a timer and the camera's settings ([guide](tools/camera/README.md)). Programs can use isochronous
   transfers of USB devices for it. The drawing library writes JPEG files.
@@ -143,6 +144,10 @@ larger changes are listed; the pull requests have the rest.
 - K50. Intel's Wi-Fi cards do 802.11ac, with up to 433 Mbit/s in the air in place of 150,
   where the access point and the country allow four channels at once. When nothing gets
   through that way, the next try is without it. So far only with an imitated card.
+- K50. Intel's Wi-Fi cards encrypt and open the frames themselves. The processor needs 1 to 3 µs for
+  a frame of 1,400 bytes in place of 33 to 52 (one core of a server at 2.3 GHz), and with WPA3 many
+  frames go out at a time, too. When a card does it wrong, the program does it as before. Tried with
+  an imitated card only.
 - K40. Files on disks of Windows (NTFS, also inside of BitLocker) can be changed:
   "Allow changes..." in Files, or `omg-mount --write`
   ([ADR 48](docs/adr/0048-writing-to-disks-of-windows.md)). `chkdsk` finds nothing wrong
@@ -201,6 +206,10 @@ larger changes are listed; the pull requests have the rest.
   a second (measured in the emulated handheld). After four hours, or a tenth of the battery,
   it switches itself off, with the place in the game kept. The page SYSTEM chooses which of
   the two systems on the card starts.
+- G49. On 64-bit ARM gdb, strace, seccomp filters and core files work as on Linux. Small system calls
+  that copy take about 30% fewer instructions there (647 in place of 921, counted in QEMU).
+  - Repaired, not only there: `/proc/N/maps` left out the zeros of a program (`.bss`) behind what its
+    file has, so core files written by gdb were not complete.
 - T37. The tests on GitHub run on more machines at once, each with a share of the suites, and
   the same files are not tested again after a merge
   ([ADR 57](docs/adr/0057-files-are-tested-once.md)). A pull request took 27 minutes and now takes
