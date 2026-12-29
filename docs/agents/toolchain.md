@@ -819,7 +819,8 @@ as C structs, with their sizes checked.
 `bi_*` and `rt_bi_init`), `coroutines.omg` (procs with a stack of their
 own that can stand still, for generators and tasks; the other back ends
 and the VM have theirs, [as told here](../engineering/2026-12-29-tasks.md)), and one system layer, `linux.omg` (with
-`macos.omg` on macOS) or `windows.omg` (`os_*` procs). They are joined and compiled on every
+`macos.omg` on macOS) or `windows.omg` (`os_*` procs). They are joined (`runtime_parts` in `native-x64.omg`
+says which, for everybody) and compiled on every
 `--build` (about 0.1 s) in **raw mode**: one untagged 64-bit word per
 value, wrapping arithmetic, UPPER_CASE top-level Int `alloc` as
 constants, memory and system calls through reserved names (`__peek64`,
