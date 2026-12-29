@@ -1,0 +1,133 @@
+;;;omg
+
+# tools/bluetooth/lib/hands.omg
+#
+# What people do with keyboards and mice on Bluetooth, on its way to the rest of the system: records as in Linux,
+# written to /dev/input/event0 and event1 (tools/os/kernel/events.omg), where they count like those of a keyboard and a mouse
+# with a cable.
+#
+#     alloc h := hands.Hands("/dev/input/event0", "/dev/input/event1", jobs, proc(caps) { ... })
+#     h.act(id, what)             `what` as lib/hid.omg has it
+#     h.let_go(id)                this device is gone, and whatever was down is up
+#     h.turn(ready)               when h.handles() have something: Caps Lock has another light, perhaps
+
+import "std/bytes" as bytes
+
+alloc RECORD := 24                      # bytes of one
+alloc KEY := 1                          # kinds,
+alloc MOVED := 2
+alloc LIGHT := 17
+alloc LEFT := 0x110                     # the left button, then the right one and that in the middle
+alloc WHEEL := 8                        # what has moved: 0 to the side, 1 up or down
+alloc SIDE := 6
+alloc CAPS := 1
+
+# Keys that are only held for others: they do not come again and again.
+alloc HELD := [29, 42, 54, 56, 58, 69, 70, 97, 100, 125, 126]
+alloc FIRST := 500                      # ms until a key comes again that somebody holds down,
+alloc NEXT := 33                        # and between two of those
+
+class Hands {
+    proc init(keyboard, mouse, jobs, lights) {
+        self.jobs := jobs
+        self.lights := lights
+        self.caps := false
+        self.down := {}                 # keys by device,
+        self.buttons := {}              # and buttons
+        self.told := 0                  # the buttons that the system knows of
+        self.again := none              # the key that is held, and when it comes again
+        self.wait := none
+        self.keyboard := file_open(keyboard, "rb+")
+        self.mouse := file_open(mouse, "rb+")
+        tcp_nonblocking(self.keyboard, true)
+    }
+    proc close() {
+        for id in dict_keys(self.down) { self.let_go(id) }
+        file_close(self.keyboard)
+        file_close(self.mouse)
+        return none
+    }
+
+    proc act(id, what) {
+        if not has_key(self.down, id) {
+            self.down[id] := {}
+            self.buttons[id] := 0
+        }
+        for [code, down] in what.keys { self._key(id, code, down) }
+        alloc out := []
+        for [code, v] in [[0, what.dx], [1, what.dy], [WHEEL, what.wheel], [SIDE, what.side]] { if v != 0 { append(out, _record(MOVED, code, v)) } }
+        self.buttons[id] := what.buttons
+        self._press(out)
+        return none
+    }
+    # One button is down as long as it is on any of them.
+    proc _press(out) {
+        alloc now := 0
+        for id, bits in self.buttons { now := now | bits }
+        for i in 0..3 {
+            alloc bit := 1 << i
+            if (now & bit) != (self.told & bit) { append(out, _record(KEY, LEFT + i, (now & bit) != 0 ? 1 : 0)) }
+        }
+        self.told := now
+        if out == [] { return none }
+        return tcp_write(self.mouse, bytes.concat([*out, _record(0, 0, 0)]))
+    }
+    proc _key(id, code, down) {
+        alloc key := f"{code}"
+        if down {
+            self.down[id][key] := true
+            self._type(code, 1)
+            if code in HELD { return none }
+            return self._hold(code)
+        }
+        if not has_key(self.down[id], key) { return none }
+        dict_delete(self.down[id], key)
+        for other, keys in self.down { if has_key(keys, key) { return none } }
+        if self.again == code { self._hold(none) }
+        return self._type(code, 0)
+    }
+    proc _type(code, value) { return tcp_write(self.keyboard, _record(KEY, code, value) + _record(0, 0, 0)) }
+    # The last key that went down is the one that comes again, as with any keyboard.
+    proc _hold(code) {
+        if self.wait != none { self.jobs.off(self.wait) }
+        self.wait := none
+        self.again := code
+        if code == none { return none }
+        proc more() {
+            self._type(code, 2)
+            self.wait := self.jobs.at(NEXT, more)
+            return none
+        }
+        self.wait := self.jobs.at(FIRST, more)
+        return none
+    }
+    proc let_go(id) {
+        if not has_key(self.down, id) { return none }
+        for key in dict_keys(self.down[id]) { self._key(id, int(key), false) }
+        dict_delete(self.down, id)
+        dict_delete(self.buttons, id)
+        return self._press([])
+    }
+
+    proc handles() { return [self.keyboard] }
+    proc turn(ready) {
+        if not (self.keyboard in ready) { return none }
+        alloc b := tcp_read(self.keyboard, 64 * RECORD)
+        if type_of(b) != type_of([]) { return none }
+        for i in 0..length(b) // RECORD {
+            alloc at := i * RECORD
+            if bytes.read_u16_le(b, at + 16) != LIGHT or bytes.read_u16_le(b, at + 18) != CAPS { continue }
+            self.caps := b[at + 20] != 0
+            self.lights(self.caps)
+        }
+        return none
+    }
+}
+
+proc _record(kind, code, value) {
+    alloc b := bytes_repeat(0, RECORD)
+    bytes.write_u16_le(b, 16, kind)
+    bytes.write_u16_le(b, 18, code)
+    bytes.write_u32_le(b, 20, value & 0xFFFFFFFF)
+    return b
+}
