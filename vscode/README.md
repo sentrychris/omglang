@@ -64,6 +64,7 @@ never:
 | Words from other languages (`while`, `def`, `null`, ...) | with the OMG way to say it |
 | Values that cannot work: `"a" - 1`, a call of a number, an argument that is not of the type written there | a moment after you stop typing |
 | Unused variables, parameters and imports; code after a `return` | faded, not underlined |
+| Something of a module that will go away ("Outdated since ...") | struck through, with a quick fix where only the name changes |
 
 ![The same file in OMG Light with two mistakes and the problems reported for them](images/preview-light.png)
 
