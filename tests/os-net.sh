@@ -507,7 +507,7 @@ for osn_p in tools/wifi/raw/tap.omg:omg-tap tools/usb/raw/talk.omg:omg-usb-talk;
     osn_build=$("$OMG_NATIVE" --build --raw "${osn_p%:*}" "$OSN_W/${osn_p#*:}" 2>&1)
     assert_contains "${osn_p%:*} builds" "built:" "$osn_build"
 done
-osn_build=$("$OSN_W/build_os" --size 32 --add "$OSN_W/sh=bin/sh" --add "$OSN_W/mkdir=bin/mkdir" --add "$OSN_W/sleep=bin/sleep" --add "$OSN_W/grep=bin/grep" --add "$OSN_W/omg-wifi=bin/omg-wifi" --add "$OSN_W/omg-tap=bin/omg-tap" --add "$OSN_W/omg-usb-talk=bin/omg-usb-talk" --add "$OSN_W/flood=bin/flood" \
+osn_build=$("$OSN_W/build_os" --size 64 --add "$OSN_W/sh=bin/sh" --add "$OSN_W/mkdir=bin/mkdir" --add "$OSN_W/sleep=bin/sleep" --add "$OSN_W/grep=bin/grep" --add "$OSN_W/omg-wifi=bin/omg-wifi" --add "$OSN_W/omg-tap=bin/omg-tap" --add "$OSN_W/omg-usb-talk=bin/omg-usb-talk" --add "$OSN_W/flood=bin/flood" \
     --add tools/wifi/firmware=usr/lib/firmware --add tests/os-net/wifi.sh=check/wifi.sh "$OSN_W/wifi-disk" 2>&1)
 assert_contains "and one for Wi-Fi" "OMG-OS Image Build Complete" "$osn_build"
 osn_build=$("$OSN_W/build_os" --size 32 --add "$OSN_W/sh=bin/sh" --add "$OSN_W/mkdir=bin/mkdir" --add "$OSN_W/sleep=bin/sleep" --add "$OSN_W/grep=bin/grep" --add "$OSN_W/omg-bluetooth=bin/omg-bluetooth" --add "$OSN_W/omg-usb-talk=bin/omg-usb-talk" \

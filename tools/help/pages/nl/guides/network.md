@@ -1,4 +1,4 @@
-<!-- Translated from English page 6ee67917. -->
+<!-- Translated from English page 1267be56. -->
 
 # Het netwerk
 
@@ -18,8 +18,8 @@ Met een kaart of adapter voor wifi die OMG OS kent, staat er een teken in de bal
 het uwe, typ het wachtwoord, en de computer maakt voortaan vanzelf verbinding. ‘Vergeten’ laat hem het netwerk en het wachtwoord
 vergeten. De pagina ‘Netwerk’ van de instellingen heeft dezelfde lijst, en in de terminal is het [omg-wifi](../commands/omg-wifi.md).
 
-- De computer kent tot nu toe twee soorten: de Intel Wireless-AC 9461, 9462 en 9560, AX101 en AX201 in laptops met een
-  Intel-processor van de 10e of 11e generatie en de AX200 in elke computer, en adapters voor USB met de chip MT7601U. **Een echte 9461 heeft tot nu toe met één netwerk verbinding gemaakt**, de hotspot
+- De computer kent tot nu toe twee soorten: de Intel Wireless-AC 9461, 9462 en 9560, AX101, AX201 en AX211 in laptops met een
+  Intel-processor van de 10e tot en met de 14e generatie en de AX200 en AX210 in elke computer, en adapters voor USB met de chip MT7601U. **Een echte 9461 heeft tot nu toe met één netwerk verbinding gemaakt**, de hotspot
   van een telefoon; niemand heeft een adapter voor USB geprobeerd. Laat ons alstublieft weten hoe het met de uwe ging.
 - Beide hebben een bestand van hun maker nodig. OMG OS heeft het, dus u hoeft niets te doen.
 - WPA2 en WPA3 met een wachtwoord werken, en netwerken zonder wachtwoord ook. Die van bedrijven, waar ieder een naam en een wachtwoord heeft,

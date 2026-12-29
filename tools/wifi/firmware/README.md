@@ -8,6 +8,10 @@
 | `iwlwifi-Qu-b0-jf-b0-77.ucode`, `iwlwifi-Qu-c0-jf-b0-77.ucode` | For a 9461 to 9560 in an Ice Lake or Jasper Lake, whose chip there is in two versions, 1,323,296 and 1,323,312 bytes | the same |
 | `iwlwifi-Qu-b0-hr-b0-77.ucode`, `iwlwifi-Qu-c0-hr-b0-77.ucode` | For an AX101 or AX201 there, 1,406,576 and 1,406,592 bytes | the same |
 | `iwlwifi-cc-a0-77.ucode` | For an AX200, 1,368,100 bytes | the same |
+| `iwlwifi-ty-a0-gf-a0-89.ucode`, `iwlwifi-so-a0-gf-a0-89.ucode`, `iwlwifi-ma-b0-gf-a0-89.ucode` | For a Wi-Fi 6E AX210, and for an AX211 beside a processor of the 12th to 14th generation and a first Core Ultra, version 89 (89.5afa0ea1.0), 1,679,180, 1,737,112 and 1,753,076 bytes | the same |
+| `iwlwifi-ty-a0-gf-a0.pnvm`, `iwlwifi-so-a0-gf-a0.pnvm`, `iwlwifi-ma-b0-gf-a0.pnvm` | Values for the radio of each of those, 55,020, 55,208 and 55,128 bytes | the same |
+| `iwlwifi-so-a0-hr-b0-89.ucode`, `iwlwifi-ma-b0-hr-b0-89.ucode` | For an AX101 or AX201 beside such processors, version 89, 1,527,004 and 1,539,836 bytes | the same |
+| `iwlwifi-so-a0-jf-b0-77.ucode` | For a 9461 to 9560 beside one of the 12th to 14th generation, version 77, 1,447,372 bytes | the same |
 
 **These are not under the MIT licence of OMG.** Nobody of OMG wrote them. All are
 unchanged from [linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/tree/),
