@@ -403,4 +403,4 @@ section "Syntax: the bytecode knows the place of each instruction"
 # tests/places/cases.omg says what can fail where; the other files are looked at for names
 # and operators that do not stand where the bytecode has them.
 assert_eq "cases, the standard library and the toolchain" "all in place" \
-    "$("$OMG_NATIVE" tests/places/places.omg tests/places/cases.omg std/*.omg examples/*.omg src/omg.omg 2>&1 | tr -d '\r' | tail -n +2)"
+    "$("$OMG_NATIVE" tests/places/places.omg tests/places/cases.omg std/*.omg examples/*.omg src/omg.omg tests/conformance/types.omg 2>&1 | tr -d '\r' | tail -n +2)"
