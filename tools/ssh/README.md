@@ -65,7 +65,9 @@ something that is not done. `sshd -t` only looks at the settings.
 
 In front of a key in `authorized_keys` there may be `restrict`, `command="..."`,
 `from="..."`, `expiry-time="..."`, `no-pty`, `pty`, `no-port-forwarding` and
-`port-forwarding`. With any other word there the key does not count.
+`port-forwarding`. With any other word there the key does not count. `from` has addresses,
+patterns of them and networks (`10.0.0.0/8`), also with a `!` in front, but no names of
+computers.
 
 What happens is in `/var/log/sshd.log`: who came from where with which key, and who was not
 let in.
