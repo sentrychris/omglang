@@ -1453,6 +1453,19 @@ function omg_has_key(d, k) {
     return d.has(key_str) || omg_method_of(d, key_str) !== null;
 }
 
+// What `??` asks before it looks: false when v[k] would be a KeyError of a dict or an
+// IndexError. For what cannot be looked into it says true, and looking raises the error.
+function omg__omg_has(v, k) {
+    if (v instanceof Map) return omg_has_key(v, k);
+    if (!omg_is_int(k)) return true;
+    let n;
+    if (Array.isArray(v)) n = v.length;
+    else if (v instanceof OmgBytes) n = v.n;
+    else if (typeof v === 'string') n = (_omg_letters(v) || v).length;
+    else return true;
+    return k < n && k >= -n;
+}
+
 function omg_dict_delete(d, k) {
     if (arguments.length !== 2) {
         omg_panic('TypeError', 'dict_delete() expects 2 arguments');
@@ -2430,6 +2443,7 @@ const _omg_builtins = {
     freeze: omg_freeze,
     dict_keys: omg_dict_keys,
     has_key: omg_has_key,
+    _omg_has: omg__omg_has,
     dict_delete: omg_dict_delete,
     list_repeat: omg_list_repeat,
     bytes_repeat: omg_bytes_repeat,
