@@ -81,6 +81,7 @@ echo "== omg $VERSION, from $(git -C "$DIST" rev-parse --short HEAD)"
 scripts/build.sh
 bin/omg --emit-c src/omg.omg "$WORK/omg.c"
 bin/omg --emit-c tools/debugger/debug.omg "$WORK/omg-debug.c"
+bin/omg --emit-c tools/pkg/pkg.omg "$WORK/omg-pkg.c"
 bin/omg --build src/omg.omg "$WORK/omg-arm64" --target linux-arm64
 # Its name is part of its signature.
 for kind in macos-arm64 macos-x64; do
@@ -231,7 +232,7 @@ pack_zip "omg-$VERSION-windows-x64"
 
 echo "== C source, for other systems"
 dir=$(folder c)
-cp "$WORK/omg.c" "$WORK/omg-debug.c" "$dir/"
+cp "$WORK/omg.c" "$WORK/omg-debug.c" "$WORK/omg-pkg.c" "$dir/"
 readme "$dir" "Here it is one C file, for other systems with a C compiler.
 Compile it once, and put \`bin\` on your PATH:
 
@@ -243,10 +244,13 @@ export PATH=\"\$PWD/bin:\$PATH\"
 That takes about a quarter of an hour. With \`-O1\` it is done in a third of the time, and
 \`omg\` is then about a tenth slower.
 
-\`omg-debug\`, which goes through a program line by line, is another one, if you want it:
+\`omg-debug\`, which goes through a program line by line, is another one, if you want it.
+\`omg-pkg\` works as it is, but it needs a minute to get anything from the web, and
+half a second when it is compiled, too:
 
 \`\`\`sh
 cc -O1 -w omg-debug.c -o bin/omg-debug -lm
+cc -O1 -w omg-pkg.c -o bin/omg-pkg -lm
 \`\`\`
 
 \`omg --build\` uses the C compiler too on these systems."
