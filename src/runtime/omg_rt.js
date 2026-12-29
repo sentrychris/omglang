@@ -694,6 +694,7 @@ function omg_print(v) {
         omg_panic('TypeError', 'print() expects a string (emit writes any value)');
     }
     _omg_print_raw(v);
+    return null;
 }
 
 // Writing to a pipe in node returns before the pipe has taken everything,
