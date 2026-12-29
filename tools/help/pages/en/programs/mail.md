@@ -20,6 +20,10 @@ for "IMAP" and "SMTP".
 
 "File" has the settings of each account, and "Another account…".
 
+If mails to other addresses come into the same account, write these into "Your other addresses" in its
+settings. Then "From" offers them when you write, and an answer goes out from the address that the
+mail was written to. Your provider has to allow it.
+
 ## Reading
 
 At the left are the folders, with the number of mails that you have not read. The mail that you
@@ -34,11 +38,21 @@ choose is shown below the list, and counts as read after a second.
 - `Shift` or `Ctrl` with a click chooses several. You can drag them to a folder
 - `F5`: looks for new mails. They also come by themselves
 
-"Search" finds names, addresses and subjects while you type. `Enter` lets the server look
-into the texts of the mails too.
+"Search" finds names, addresses and subjects while you type. `Enter` looks into the texts of the mails
+too, first on this computer and then on the server. All words have to be in the mail. Words that
+belong together stand in quotation marks: `"cup of tea"`.
 
 Mails that you have opened, and those of the last 30 days, are on this computer, and can be read
 without a network. What you do with them meanwhile is done at the server later.
+
+## Sorting new mails
+
+"Rules for new mails…" in the menu "File" puts new mails into folders, marks them as read or gives
+them a star. A rule names words from the sender, the receiver or the subject, and the first one that
+fits counts. "Sort mails like this one…" in the menu "Mail" begins a rule with the sender of the mail
+on show.
+
+Rules work while the mail program is running. A mail that you take back into the inbox stays there.
 
 ## Invitations
 

@@ -1,4 +1,4 @@
-<!-- Translated from English page 93abe6ba. -->
+<!-- Translated from English page c6ba4d26. -->
 
 # E-mail
 
@@ -22,6 +22,10 @@ les trouve pas, votre fournisseur indique leurs noms dans ses pages d’aide : c
 
 « Fichier » contient les réglages de chaque compte, et « Un autre compte… ».
 
+Si des e-mails pour d’autres adresses arrivent dans le même compte, écrivez celles-ci dans « Vos
+autres adresses », dans ses réglages. « De » les propose alors quand vous écrivez, et une réponse part
+de l’adresse à laquelle l’e-mail était écrit. Votre fournisseur doit le permettre.
+
 ## Lire
 
 À gauche se trouvent les dossiers, avec le nombre d’e-mails que vous n’avez pas lus. L’e-mail que vous
@@ -36,11 +40,22 @@ choisissez est montré sous la liste, et compte comme lu au bout d’une seconde
 - `Shift` ou `Ctrl` avec un clic en choisit plusieurs. Vous pouvez les faire glisser vers un dossier
 - `F5`: cherche de nouveaux e-mails. Ils arrivent aussi d’eux-mêmes
 
-« Rechercher » trouve des noms, des adresses et des objets pendant que vous tapez. Avec `Enter`, le
-serveur cherche aussi dans les textes des e-mails.
+« Rechercher » trouve des noms, des adresses et des objets pendant que vous tapez. `Enter` cherche
+aussi dans les textes des e-mails, d’abord sur cet ordinateur, puis sur le serveur. Tous les mots
+doivent être dans l’e-mail. Les mots qui vont ensemble se mettent entre guillemets : `"cup of tea"`.
 
 Les e-mails que vous avez ouverts et ceux des 30 derniers jours sont sur cet ordinateur, et se lisent
 sans réseau. Ce que vous en faites entre-temps est fait plus tard sur le serveur.
+
+## Classer les nouveaux e-mails
+
+« Règles pour les nouveaux e-mails… » dans le menu « Fichier » met les nouveaux e-mails dans des
+dossiers, les marque comme lus ou leur met une étoile. Une règle donne des mots de l’expéditeur, du
+destinataire ou de l’objet, et la première qui convient s’applique. « Classer les e-mails comme
+celui-ci… » dans le menu « E-mail » commence une règle avec l’expéditeur de l’e-mail affiché.
+
+Les règles agissent tant que le programme de messagerie est ouvert. Un e-mail que vous remettez dans
+la boîte de réception y reste.
 
 ## Invitations
 
