@@ -132,6 +132,7 @@ BESIDE=(
     os-arm
     os-system
     os-unix
+    os-develop
     os-install
     os-sticks
     os-stick
