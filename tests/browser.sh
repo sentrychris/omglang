@@ -788,19 +788,29 @@ click 4 Select me:24 Select me:24 none ""' \
             tests/browser/pages/js/writing-keys.html)"
     br_places() {
         while IFS='|' read -r br_name br_keys; do
-            br_page --page-only --size 400x200 --screenshot "$BR_W/places.png" --keys "$br_keys" "tests/browser/pages/js/writing-places.html#$br_name"
+            br_page --page-only --size 400x200 --screenshot "$BR_W/places.png" --keys "$br_keys" "$REPO_ROOT/tests/browser/pages/js/writing-places.html#$br_name"
         done < tests/browser/pages/js/writing-places.txt
     }
     assert_eq "... beside tables and islands, in boxes that scroll, and while scripts take away what is written on" \
         "$(tr -d '\r' < tests/browser/want/js-writing-places.txt)" "$(br_places)"
     br_holds() {
-        XDG_DATA_HOME="$BR_W/held-words" br_page --page-only --write-with cn --keys "$2" --size 400x200 --screenshot "$BR_W/places.png" "tests/browser/pages/js/writing-held.html$1"
+        XDG_DATA_HOME="$BR_W/held-words" br_page --page-only --write-with cn --keys "$2" --size 400x200 --screenshot "$BR_W/places.png" "$REPO_ROOT/tests/browser/pages/js/writing-held.html$1"
     }
     assert_eq "... and with an input method, also when the page takes the keyboard or the text away meanwhile" \
         "$(tr -d '\r' < tests/browser/want/js-writing-held.txt)" \
         "$(br_holds "" "Tab n i h a o Space n i Escape w o Enter"
            br_holds "#leaves" "down:12,14 up:12,14 n i Escape down:12,30 up:12,30 n i Space"
            br_holds "#empties" "down:12,14 up:12,14 n i h a o Space")"
+    assert_eq "... and in strange documents, where an error or a loop once ended the page, and without a trace in what nobody writes in" \
+        "$(tr -d '\r' < tests/browser/want/js-writing-odd.txt)" "$(br_page tests/browser/pages/js/writing-odd.html)"
+    # the browser with mistakes planted in writing.omg
+    br_stumbles() {
+        "$OMG_NATIVE" --build tests/browser/stumble.omg "$BR_W/stumble" >/dev/null 2>&1
+        "$BR_W/stumble" --console --page-only --size 400x200 --screenshot "$BR_W/places.png" --keys "Tab End x Enter y Shift+ArrowLeft Control+b z Control+z Control+z" \
+            tests/browser/pages/js/writing-stumble.html 2>&1 | tr -d '\r'
+    }
+    assert_eq "a mistake in writing.omg is said on the console, and what somebody has written stays" \
+        "$(tr -d '\r' < tests/browser/want/js-writing-stumble.txt)" "$(br_stumbles)"
     # pages twice as large in a window twice as large
     assert_eq "scripts measure the same on a page that is enlarged" \
         "$(tr -d '\r' < tests/browser/want/js-dom.txt)
