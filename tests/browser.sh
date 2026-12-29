@@ -257,7 +257,7 @@ deflate: few bytes, 1000000, the answer is larger than 999999 bytes
 x-gzip: few bytes, 1000000, the answer is larger than 999999 bytes
 deflate: few bytes, 1000000, the answer is larger than 999999 bytes" "$(br packed)"
 assert_eq "what servers say in heads, damaged 30,000 times at random" "nothing went wrong" "$(br heads 1 30000)"
-assert_eq "a name of a server with 20,000 dots is judged at once" "[, false, false, false] at once" "$(br long)"
+assert_eq "a name of a server with 20,000 dots is judged at once" '["", false, false, false] at once' "$(br long)"
 
 # These are Pillow's pixels, for JPEG too: tools/draw/jpeg.omg rounds as
 # libjpeg does.
