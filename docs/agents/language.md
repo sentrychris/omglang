@@ -1152,7 +1152,9 @@ its number as a text.
 ### Network, window, sound
 
 `tcp_listen(host, port)`, `tcp_accept(l)`, `tcp_connect(host, port[, ms])`
-(with `ms`, NetError.Timeout when nobody answered in that time; looking up a
+(the host `"fd:3"` in both: the socket that whoever started this program gave it as
+descriptor 3, see `fds` of `process_start`; none there: NetError.NotFound; not on Windows;
+with `ms`, NetError.Timeout when nobody answered in that time; looking up a
 name is not counted, and a negative number is no limit),
 `tcp_read(h, max)` (byte list, empty at end), `tcp_write(h, data
 [, offset])` (bytes sent), `tcp_finish(h)` (nothing more will be written:
