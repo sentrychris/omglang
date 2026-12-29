@@ -99,7 +99,7 @@ JOBS="$!"
 # the command
 (export HOME="$W/command" OMG_AGENDA="$W/command/door" TZ=UTC
 mkdir -p "$HOME"
-for words in "2027-03-05" "add Tea 2027-03-05 16:00 17:30" "add Holiday 2027-03-05" "2027-03-05 2" "add x 2027-02-29" "add x 2027-03-05 25:00" "import tests/calendar/some.ics tests/lib.sh" "2027-03-08" "calendars" "export nothing" "sync"; do
+for words in "2027-03-05" "add Tea 2027-03-05 16:00 17:30" "add Holiday 2027-03-05" "2027-03-05 2" "add x 2027-02-29" "add x 2027-03-05 25:00" "import tests/calendar/some.ics tests/lib.sh" "2027-03-08" "tasks" "task Milk" "task Taxes 2099-03-09" "task Bo 2099-03-09 16:00" "task" "tasks" "2099-03-09" "done a" "done milk" "done milk" "find taxes" "calendars" "export nothing" "sync"; do
     echo "> $words"
     "$W/bin/omg-agenda" $words 2>&1 | sed '/^usage/,$d'
 done
