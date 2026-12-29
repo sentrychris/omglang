@@ -121,98 +121,49 @@ for way in "" --vm; do
     assert_eq "omg ${way:-file.omg}: and none of a file that is gone" "Traceback (most recent call last):" "$(cat "$TMPDIR_TEST/lines.gone")"
 done
 
-# An error says what was probably meant: another name, how it is written here, an
-# import that is missing. Machine code and the interpreter say the same.
-cat > "$TMPDIR_TEST/lib_meant.omg" <<'EOF'
-;;;omg
-alloc limit := 4
-proc over(x) { return x > limt }
-proc other() { return ovr(3) }
-EOF
+# An error says what was probably meant: another key, or how it is written here.
+# Machine code and the interpreter say the same. (Names: tests/syntax.sh.)
 cat > "$TMPDIR_TEST/meant.omg" <<'EOF'
 ;;;omg
-import "std/math.omg" as math
-import "lib_meant.omg" as lib
 class Shape {
     proc init() { self.width := 1 }
-    proc area() { return widht }
-    proc wide() { return width }
-    proc twice() { return area() * 2 }
+    proc area() { return self.width }
 }
-alloc total := 1
 alloc myList := [1, 2]
 alloc text := "abc"
 alloc ages := {ada: 36, bob: 41}
 alloc shape := Shape()
-proc inside() { alloc secret := 1 return secret }
-proc outer() {
-    alloc count := 1
-    proc inner() { return cuont }
-    return inner()
-}
 alloc n := int(args[1])
-if n == 1 { emit totel }
-if n == 2 { emit lengh(text) }
-if n == 3 { append(my_list, 3) }
-if n == 4 { result := 1 }
-if n == 5 { emit null }
-if n == 6 { emit str(4) }
-if n == 7 { emit json.parse("1") }
-if n == 8 { emit secret }
-if n == 9 { emit shape.wide() }
-if n == 10 { emit shape.twice() }
-if n == 11 { emit shape.widht }
-if n == 12 { emit shape.aera() }
-if n == 13 { emit math.is_prim(4) }
-if n == 14 { emit ages.adda }
-if n == 15 { emit ages["bbo"] }
-if n == 16 { emit ages.keys() }
-if n == 17 { myList.push(3) }
-if n == 18 { emit text.length }
-if n == 19 { emit text.nothing }
-if n == 20 { emit outer() }
-if n == 21 { emit lib.over(1) }
-if n == 22 { emit lib.other() }
-if n == 23 { emit zz }
-if n == 24 { emit ages.cleo }
-if n == 25 { for x in 5 { emit x } }
-if n == 26 { try { emit ages.adda } except e { panic(e) } }
-if n == 27 { let x := 5 }
-if n == 28 { print(5) }
+if n == 1 { emit shape.widht }
+if n == 2 { emit shape.aera() }
+if n == 3 { emit ages.adda }
+if n == 4 { emit ages["bbo"] }
+if n == 5 { emit ages.keys() }
+if n == 6 { myList.push(3) }
+if n == 7 { emit text.length }
+if n == 8 { emit text.nothing }
+if n == 9 { emit ages.cleo }
+if n == 10 { for x in 5 { emit x } }
+if n == 11 { try { emit ages.adda } except e { panic(e) } }
+if n == 12 { print(5) }
 EOF
 cat > "$TMPDIR_TEST/meant.expected" <<'EOF'
-UndefinedIdentError: totel (did you mean 'total'?)
-UndefinedIdentError: lengh (did you mean 'length'?)
-UndefinedIdentError: my_list (did you mean 'myList'?)
-UndefinedIdentError: result (a new variable is made with alloc result := ...)
-UndefinedIdentError: null (did you mean 'none'?)
-UndefinedIdentError: str (text is made with "" + value)
-UndefinedIdentError: json (missing: import "std/json.omg" as json)
-UndefinedIdentError: secret (only 'inside' has a variable of that name)
-UndefinedIdentError: width (did you mean 'self.width'?)
-UndefinedIdentError: area (did you mean 'self.area'?)
 KeyError: Shape has no field or method 'widht' (did you mean 'width'?)
 KeyError: Shape has no field or method 'aera' (did you mean 'area'?)
-KeyError: Key 'is_prim' not found (did you mean 'is_prime'?)
 KeyError: Key 'adda' not found (did you mean 'ada'?)
 KeyError: Key 'bbo' not found (did you mean 'bob'?)
 KeyError: Key 'keys' not found (it is written dict_keys(d))
 TypeError: a List has no field or method 'push' (it is written append(xs, value))
 TypeError: a String has no field or method 'length' (it is written length(s))
 TypeError: a String has no field or method 'nothing'
-UndefinedIdentError: cuont (did you mean 'count'?)
-UndefinedIdentError: limt (did you mean 'limit'?)
-UndefinedIdentError: ovr (did you mean 'over'?)
-UndefinedIdentError: zz
 KeyError: Key 'cleo' not found
 TypeError: an Int has no length and nothing to go through
 RuntimeError: KeyError: Key 'adda' not found
-UndefinedIdentError: let (a variable is made with 'alloc name := value')
 TypeError: print() expects a string (emit writes any value)
 EOF
 "$OMG_NATIVE" --compile "$TMPDIR_TEST/meant.omg" "$TMPDIR_TEST/meant.omgb"
 for way in "" --vm; do
-    for meant_i in $(seq 28); do
+    for meant_i in $(seq 12); do
         meant_what=$TMPDIR_TEST/meant.omg
         # In a program that is compiled for later the names have it as well.
         [ $((meant_i % 5)) = 0 ] && meant_what=$TMPDIR_TEST/meant.omgb
