@@ -26,12 +26,17 @@ bin/omg --build tools/apps/documents/documents.omg omg-documents
   that in the file, and the window asks before anything is lost. Every other
   program shows what was filled in, in any script. Numbers and days are shown as the
   author wants them, can be typed as people write them, and are added up.
+- **Pages** can be turned, moved, removed, added from other documents, and saved as a document
+  of their own: in the list at the side with the mouse, the keyboard or the menu Pages. What was
+  on a page that is removed is not in the saved file any more. The pages of a signed document stay
+  as they are ([decision 60](../../../docs/adr/0060-pages-of-documents.md)).
 - **Notes**: mark text (Ctrl+H, underline Ctrl+U, strike out Ctrl+K), put a sheet
   on a page, write on it, draw. A list of all notes is at the side. They are written
   into the file as every other program knows them.
 - **Sign** (File), and see who has signed: over the page stands whose signatures
   there are and whether they are right, behind "Signatures..." when, why, what was
-  changed after them, and the document as it was signed.
+  changed after them, and the document as it was signed. What the author wants to have
+  locked after a signature is said before one signs, and stays locked. A service can confirm the time.
 - **Print** (Ctrl+P) with the window of [`tools/print`](../../print/README.md),
   which shows the pages as they will be on paper, with what was filled in.
 - **Presentation** (F5): one page after the other on all of the screen.
@@ -61,6 +66,7 @@ too. One that starts a program or runs a script does nothing.
 | `fields.omg` | what lies over a field of a form while somebody fills it in |
 | `read.omg` | the process that reads and draws, and how the window talks to it |
 | `notes.omg` | notes: their names and colours, the list at the side, lines while they are drawn |
+| `stamp.omg` | asking a service for the time of a signature, in a process of its own |
 | `sign.omg`, `signatures.omg` | the dialogs for signing; the user's own signatures and those they know, and what is said about one |
 | `keep.omg` | what is remembered |
 
@@ -105,6 +111,12 @@ A name in a signature proves nothing, as anybody can write one. The window there
 two things apart: whether the signature is right, and whether the user knows it. It does
 not ask over the network whether a certificate was taken back, and says so.
 
+When a service is to confirm the time, the program starts itself once more (`--clock
+ADDRESS`), with the signature on its standard input and the answer in one line. The service gets
+a checksum of the signature. The window checks the answer, puts it into the signature, and
+checks the document again as it is saved. There is no address until the user writes one, which is
+kept in `documents.json`. A proxy is taken from `https_proxy` and `http_proxy`.
+
 Without a second process (where the system cannot start one) everything
 works in the same way, a piece at a time.
 
@@ -114,7 +126,8 @@ works in the same way, a piece at a time.
   them; when a document has others the window says so, and those fields are filled in by hand.
   A button that sends a form does nothing. Not filled in are passwords, names of files,
   and forms that exist only as XFA.
-- Keys on cards and sticks cannot be used for signing, and no time stamps are fetched.
+- Keys on cards and sticks cannot be used for signing.
+- What is on a page cannot be changed, only written over with notes.
 - Text cannot be selected in a column alone when the document does not
   say what its columns are and the library does not see them.
 - What the library cannot read is in [its README](../../pdf/README.md#limits).
