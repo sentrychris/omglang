@@ -49,6 +49,7 @@ Take Five: 5.4
 | `const [a, b] = pair` | `alloc [a, b] := pair` |
 | `[...a, ...b]`, `{...a, x: 1}` | `[*a, *b]`, `{**a, x: 1}` |
 | `{name, age}` | `{name: name, age: age}` |
+| `{[key]: 1}` | `{[key]: 1}` |
 | `throw new Error("no")` | `raise("no")`, or `raise("ValueError", "no")` |
 | `try { } catch (e) { } finally { }` | `try { } except e { } finally { }` |
 | `import * as util from "./util.js"` | `import "util.omg" as util` |
