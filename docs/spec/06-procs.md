@@ -44,7 +44,7 @@ import "std/str" as str
 if false { emit str.trim("a", 2) }      # SyntaxError
 ```
 
-**[procs.defaults]** `b := e` gives a parameter a value for calls that leave it out. `e` is worked out in each such call, from left to right, and sees the parameters before it. Behind a parameter with a default value each has one, or it is a SyntaxError.
+**[procs.defaults]** `b := e` gives a parameter a value for calls that leave it out. `e` is worked out in each such call, from left to right, and sees the parameters before it. A name that is the parameter itself or a later one is a SyntaxError, also where a variable around the proc has that name. Behind a parameter with a default value each has one, or it is a SyntaxError.
 
 ```omg
 ;;;omg
