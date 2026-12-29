@@ -35,7 +35,7 @@ General rules for all of them:
 | `tools/dev/http-bench.omg` | HTTP load generator |
 | `tools/lib/lib.omg` | shared helpers: `split_lines`, `trim`, `starts_with`, `contains`, `sort_strings`, `parse_int`, `path_split`, ... |
 | `tools/lib/big.omg` | whole numbers of any size: `add`, `mul`, `split`, `power`, `text`, `parse`, ... |
-| `tools/lib/inflate.omg`, `deflate.omg` | unpack and pack gzip and zlib, as a whole or a piece at a time |
+| `tools/lib/inflate.omg`, `deflate.omg`, `gz.omg`, `zstd.omg`, `sum32.omg`, `xxh64.omg`, `window.omg` | the old names of what is in `std/deflate`, `std/zlib`, `std/gzip` and `std/zstd` now. New programs import those |
 | `tools/lib/brotli.omg` | unpacks Brotli, for web pages ("br") and WOFF2 fonts. Its dictionary, `brotli_words.omg`, is made by `make_brotli_words.omg` and adds 120 KB to a program |
 | `tools/lib/archives.omg` | whole archives for programs with a window. Under it `packed.omg` (unpacks gzip, bzip2, xz and Zstandard: `gz.omg`, `bz2.omg`, `xz.omg`, `zstd.omg`), `tar.omg`, `zip.omg`, and `place.omg`, which keeps what comes out inside one directory |
 | `tools/lib/lzo.omg` | unpacks LZO1X, which btrfs has |
@@ -323,7 +323,7 @@ Things to know before changing it:
   `share/omg-pkg/NAME.toml`).
 - An archive is the same bytes for the same files, forever: published
   hashes depend on it. A change in `archive.pack` or in
-  `tools/lib/deflate.omg` gives other hashes to what is packed from then
+  `std/deflate/packing.omg` gives other hashes to what is packed from then
   on, so `publish` of an unchanged version would be refused.
 - Suite: `tests/run.sh pkg`.
 

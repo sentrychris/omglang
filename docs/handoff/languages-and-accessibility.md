@@ -113,7 +113,7 @@ display or a screen reader every day, and one reader for each language.
 - Built programs contain the path of their source, so `omg-pkg` builds in a
   fixed directory to get the same bytes. For everybody that is
   `/var/cache/omg/packages/build`. Changing `archive.pack` or
-  `tools/lib/deflate.omg` changes the hashes of newly packed archives.
+  `std/deflate/packing.omg` changes the hashes of newly packed archives.
 - [OMGFS 3](../../tools/os/OMGFS.md) allows 255 bytes in a name.
   [Packages](../../tools/pkg/names.omg) keep their own limits of 40 bytes
   for a package or program and 56 for each part of a path.
