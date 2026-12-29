@@ -32,6 +32,10 @@ that can be caught. What that means for what programs can see now:
   hand that on.
 - *`executable_path()`* is the file at the end of a link on every system, so a program finds what lies
   beside it when it was started through one.
+- *`omg --build --window`* makes a program that lives in its window. Windows opens a terminal for every other one that
+  is started with a double click. Such a program has no terminal and no output, so what it says when an error ends it
+  comes in a box, and the helpers it starts with streams of their own get no terminal either. Everywhere else it is an
+  ordinary program, so the same line builds it on every system.
 - *`macos-x64`* is a target of `--build` like the other five, and the one that is meant on such a Mac.
 
 **One line installs it.** `scripts/install.sh` and `scripts/install.ps1` take the archive of the newest
@@ -55,6 +59,10 @@ publishes them.
   year; it can still come.
 - **Homebrew's and Debian's own collections.** They build from source and start from a compiler that they
   have. OMG is built with OMG. The way through C (`omg.c`) would do, later.
+
+- **Tell from the program that it has a window** and leave its terminal away without being asked. A program that opens
+  a window only for `--show`, or that says how far it is while the window is open, would lose its output
+  without a word.
 
 ## Consequences
 
