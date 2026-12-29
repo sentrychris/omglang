@@ -660,15 +660,18 @@ else
     for codec_case in "mixers behind the converters" "a selector and a mixer" "a shared selector, digital first" \
         "lists with ranges" "only HDMI" "a circle" \
         "a laptop" "headphones in" "they stay in" "headphones out" "in again" "no answer" "answers again" \
+        "no answer half way" "which is done later" \
         "a socket that must be told" "told" "told of the end" "it was in there before" \
         "one question is enough" "no wire for it" "nobody knows" \
         "no sense for it" "nobody can know" "a desktop PC" "something at the back" "and at the front" \
         "only the front" "nothing" \
         "nothing to record with" "two microphones" "the built-in one" "louder" "as loud as it goes" "softer" \
-        "nearly nothing" "one that is plugged in" "no answer, no change" "pulled out" "and it still plays" \
+        "nearly nothing" "one that is plugged in" "no answer, no change" "pulled out" "no answer half way there" "and it still plays" \
         "a socket that must look" "it has looked" "and again" "a socket that says nothing" \
         "rather the built-in one" "only that socket" "better than nothing" "a line input" \
-        "the line is not made louder" "a microphone comes first"; do
+        "the line is not made louder" "a microphone comes first" \
+        "one amplifier for all inputs" "it is open" "for the other one too" \
+        "one that the first number sets" "it is open as well" "and for the other one"; do
         assert_contains "HD Audio codec: $codec_case" "$codec_case: ok" "$codec_out"
     done
     assert_contains "the microphone stays out, a pin without a socket is left alone" "1 0 192" "$codec_out"
