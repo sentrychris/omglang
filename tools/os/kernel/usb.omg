@@ -101,7 +101,8 @@ alloc UD_LANGUAGE      := 408           # of its texts
 alloc UD_CONFIG_TEXT   := 416           # what it calls its configuration, or 0
 alloc UD_FOR_PEOPLE    := 424           # whether it is a phone or a Braille display, which its class does not say
 alloc UD_IFACE_TEXTS   := 432           # what it calls its interfaces: a table by their numbers, or 0
-alloc UD_SIZE          := 440
+alloc UD_TRIES         := 440           # how often it is tried again, if it does not work now
+alloc UD_SIZE          := 448
 
 alloc UD_NAME_MAX      := 48
 
@@ -156,7 +157,9 @@ proc usb_on_transfer(dev, endpoint, trb, cc, left) {
     }
     if endpoint != 1 {
         alloc us := __peek64(dev + UD_DISK)
-        if us != 0 {
+        if us != 0 and __peek64(us + US_UAS) != 0 {
+            if uas_on_transfer(us, endpoint, trb, cc) != 0 { return 0 }
+        } elif us != 0 {
             if endpoint == __peek64(us + US_IN) or endpoint == __peek64(us + US_OUT) {
                 return usb_disk_on_transfer(us, trb, cc)
             }
@@ -322,6 +325,12 @@ proc usb_exponent(dev, interval) {
 # interrupt, 1 and 5 isochronous. With `again`, it is one that it serves already, which
 # starts from the beginning.
 proc usb_open(dev, endpoint, kind, size, burst, exponent, ring, again) {
+    return usb_open_at(dev, endpoint, kind, size, burst, exponent << 16, ring_next(ring), again)
+}
+
+# The same with more to choose: `about` is the first number of its context, and `start` is
+# where its ring goes on, or the table with those of its streams.
+proc usb_open_at(dev, endpoint, kind, size, burst, about, start, again) {
     usb_input_new(dev)
     if again != 0 {
         __poke32(__peek64(__peek64(dev + UD_HC) + HC_INPUT), 1 << endpoint)
@@ -331,17 +340,49 @@ proc usb_open(dev, endpoint, kind, size, burst, exponent, ring, again) {
         __poke32(ctx, (__peek32(ctx) & 0x07FFFFFF) | (endpoint << 27))
     }
     ctx := usb_input_context(dev, endpoint)
-    __poke32(ctx, exponent << 16)
+    __poke32(ctx, about)
     # After an error it tries again, but isochronous ones have no time for that.
     alloc on_time := kind == 1 or kind == 5
     __poke32(ctx + 4, (on_time != 0 ? 0 : 3 << 1) | (kind << 3) | (burst << 8) | (size << 16))
-    __poke64(ctx + 8, ring_next(ring))
+    __poke64(ctx + 8, start)
     if kind == 3 or kind == 7 or on_time != 0 {
         __poke32(ctx + 16, size | ((size * (burst + 1)) << 16))
     } else {
         __poke32(ctx + 16, 1024)                # a guess at a usual length
     }
     return usb_input_give(dev, TRB_CONFIGURE, (1 << endpoint) | 1)
+}
+
+# How many packets more than one the endpoint takes at once, by what is said about it behind
+# its descriptor. That is there with USB 3 only.
+proc usb_burst(d, end) {
+    alloc more := usb_more(d, end)
+    return more != 0 ? __peek8(more + 2) & 15 : 0
+}
+
+# Where that is, or 0.
+proc usb_more(d, end) {
+    alloc more := d + __peek8(d)
+    return more + 6 <= end and __peek8(more) >= 6 and __peek8(more + 1) == 0x30 ? more : 0
+}
+
+# Put data into the ring of a bulk endpoint: one record, or two when it crosses a line of
+# 64 KiB, which none may. `packet` is how long the packets are. Returns the last one.
+proc usb_put_data(ring, buf, nbytes, inward, packet) {
+    alloc at := virt_to_phys(buf)
+    alloc first := min2(nbytes, 0x10000 - (at & 0xFFFF))
+    alloc say := inward != 0 ? TRB_SAY_SHORT : 0
+    if first < nbytes {
+        # with how many packets follow, 31 at most
+        alloc more := __udiv(nbytes + packet - 1, packet) - __udiv(first, packet)
+        trb_put(ring, at, first | (min2(more, 31) << 17), (TRB_NORMAL << 10) | TRB_CHAIN | say)
+        # What says that the ring goes on at its start must not break the two apart.
+        if __peek64(ring + XR_AT) == 0 {
+            alloc link := __peek64(ring + XR_TRBS) + (__peek64(ring + XR_SIZE) - 1) * 16 + 12
+            __poke32(link, __peek32(link) | TRB_CHAIN)
+        }
+    }
+    return trb_put(ring, at + (first < nbytes ? first : 0), nbytes - (first < nbytes ? first : 0), (TRB_NORMAL << 10) | TRB_IOC | say)
 }
 
 # === A New Device ===========================================================
@@ -446,6 +487,30 @@ proc usb_address_again(dev) {
     return 1
 }
 
+# Reset the device at its port, and bring it back to its configuration. All its endpoints are
+# to be opened again then. Returns 0 if it does not come back, or as another one.
+proc usb_start_over(dev) {
+    if __peek64(dev + UD_SAID) == 0 { return 0 }        # nobody knows yet what it is
+    alloc hc := __peek64(dev + UD_HC)
+    alloc parent := __peek64(dev + UD_PARENT)
+    alloc good := 0
+    if parent != 0 {
+        alloc port := __lsr(__peek64(dev + UD_ROUTE), (__peek64(dev + UD_DEPTH) - 1) * 4) & 15
+        good := usb_hub_reset(parent, port, 0) != 0
+        # A port of the computer goes on to the stronger reset by itself.
+        if good == 0 and usb_is_fast(parent) != 0 { good := usb_hub_reset(parent, port, 1) != 0 }
+    } else {
+        good := xhci_port_reset(hc, __peek64(dev + UD_ROOT), 1) != 0
+    }
+    if good == 0 { return 0 }
+    uf_close_pipes(dev, -1)
+    xhci_command(hc, 0, 0, (TRB_RESET_SLOT << 10) | (__peek64(dev + UD_SLOT) << 24))
+    ring_reset(dev + UD_RING, __peek64(dev + UD_RING + XR_TRBS), XH_RING, 1)
+    usb_sleep(2)
+    if usb_address_again(dev) == 0 or uf_is_same(dev) == 0 { return 0 }
+    return usb_control(dev, 0, UR_CONFIGURE, __peek64(dev + UD_CONFIG_NUMBER), 0, 0, 0) >= 0
+}
+
 # The device's own name, if it is in ASCII.
 proc usb_read_name(dev, index) {
     alloc buf := __peek64(__peek64(dev + UD_HC) + HC_BUF) + USB_ANSWER
@@ -529,12 +594,13 @@ proc usb_take_interfaces(dev, config, length) {
         }
         at += size
     }
-    if in_at != 0 and out_at != 0 {
+    if in_at == 0 or out_at == 0 { disk := 0 }
+    if disk != 0 or uas_find(0, config, length) != 0 {
         alloc open := usb_opened(dev)
-        alloc r := usb_disk_add(dev, disk - 1, __peek8(in_at + 2) & 15, __peek16(in_at + 4) & 0x7FF, __peek8(out_at + 2) & 15, __peek16(out_at + 4) & 0x7FF)
+        alloc r := usb_disk_add(dev, disk - 1, in_at, out_at, config, length)
         if r < 0 { __poke64(dev + UD_FAILED, __peek64(dev + UD_FAILED) + 1) }
         if r > 0 {
-            uf_drives(dev, disk - 1, UF_DISK)
+            uf_drives(dev, __peek64(__peek64(dev + UD_DISK) + US_IFACE), UF_DISK)
         } elif usb_shut(dev, open) {
             usb_disk_free(dev)                  # a program can have it, a DVD drive for example
         }
@@ -717,6 +783,7 @@ proc usb_attach(hc, root, parent, port, speed, tries) {
     __poke64(dev + UD_ROOT, root)
     __poke64(dev + UD_PARENT, parent)
     __poke64(dev + UD_SPEED, speed)
+    __poke64(dev + UD_TRIES, tries)
     if parent != 0 {
         alloc depth := __peek64(parent + UD_DEPTH)
         __poke64(dev + UD_DEPTH, depth + 1)
@@ -790,7 +857,8 @@ proc usb_root_port(hc, n) {
     alloc tries := USB_TRIES
     loop tries > 0 and dev == 0 and __peek64(hc + HC_DEAD) == 0 {
         tries -= 1
-        if xhci_port_reset(hc, n, 0) != 0 {
+        # After the first try it has an address, and only a reset takes that from it.
+        if xhci_port_reset(hc, n, tries < USB_TRIES - 1) != 0 {
             usb_sleep(5)
             dev := usb_attach(hc, n, 0, n, __lsr(xhci_port_state(hc, n), 10) & 15, tries)
         }

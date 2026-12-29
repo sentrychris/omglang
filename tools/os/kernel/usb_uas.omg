@@ -1,0 +1,531 @@
+# tools/os/kernel/usb_uas.omg
+#
+# Disks on USB that take several commands at a time: USB Attached SCSI, as the USB people
+# describe it in "UASP" 1.0. usb_disk.omg has the commands, and all that there is to know
+# about a disk. This file only takes them there another way.
+#
+# How it works: there are four endpoints, for commands, for how they went, for data from the
+# disk and for data to it. A command has a number, its tag. With USB 3 the last three
+# endpoints have streams, one for each tag (xHCI 1.2, 4.12): a ring each, and the disk says
+# which one it wants to go on with. So a command puts its answer and its data into the rings
+# of its tag first, and goes out itself then. The disk does them in the order that it likes.
+#
+# uas_rw cuts a long piece into commands and keeps the disk busy with UAS_SLOTS of them.
+# When any does not work, usb_disk.omg does the whole piece again, with one command at a
+# time and all its patience. uas_run is for one command.
+#
+# Many such disks have the older way too (bulk only), as setting 0 of their interface. When
+# one gets into trouble with this one, does not answer or answers something else, it is reset
+# at its port and goes on with the older way until it is plugged in again: uas_leave. Without
+# the older way it begins anew with this one.
+#
+# When a command fails before all its data has moved, what is left of it in the rings has to
+# be taken out: uas_drain. Like all commands to the controller, only the USB task does that.
+#
+# Not here: the same without streams, for USB 2. Such disks work the older way there.
+
+# As many as every controller has streams for, and nobody asks for more than 128 KiB at once.
+alloc UAS_SLOTS        := 3             # commands at a time. Tag 0 is not for use
+alloc UAS_WIDTH        := 1             # streams: 2 << this, with the one for tag 0
+alloc UAS_ORDERS       := 32            # records in the ring for commands,
+alloc UAS_RING         := 16            # and in one of a stream
+alloc UAS_LOSSES_MOST  := 3             # how often it begins anew,
+alloc UAS_FINE         := 100           # with less than this many commands that worked between
+
+alloc UAS_ORDER        := 0             # the four endpoints,
+alloc UAS_STATUS       := 1
+alloc UAS_IN           := 2
+alloc UAS_OUT          := 3
+
+alloc UAS_WAIT_STATUS  := 1             # and what is awaited from them
+alloc UAS_WAIT_DATA    := 2
+
+alloc UAS_IS_COMMAND   := 1             # what is in a message: a command,
+alloc UAS_IS_SENSE     := 3             # and how it went
+
+alloc SCSI_CHECK       := 2             # it did not work, and the disk says why
+alloc SCSI_IS_BUSY     := 8
+alloc SCSI_IS_FULL     := 0x28
+
+alloc UasTask := __layout({
+    waits: 8,
+    first: 8, last: 8,                  # the records of its data,
+    answer: 8,                          # and that of its answer
+    short: 8,                           # less data came than was asked for
+    inward: 8,
+    room: 8,                            # US_CHUNK sectors of DMA memory
+    at: 8, count: 8,                    # uas_rw: which sectors
+    status_ring: [8, 4], in_ring: [8, 4], out_ring: [8, 4]  # XR_TRBS and so on
+})
+
+alloc Uas := __layout({
+    us: 8,
+    iface: 8, setting: 8,
+    older: 8,                           # whether the disk has the older way too,
+    shared: 8,                          # and whether the device is more than a disk
+    ends: [8, 4],                       # what xHCI calls the endpoints
+    packets: [8, 4], bursts: [8, 4],
+    orders: [8, 4],                     # the ring for commands
+    page: 8,                            # DMA memory: UAS_AT_
+    slots: 8,                           # how many of the tasks have room
+    most: 8,                            # and how many the disk likes
+    broken: 8,                          # something came that does not belong here
+    losses: 8,                          # how often it began anew,
+    worked: 8,                          # and commands that worked since
+    tasks: [UasTask, UAS_SLOTS]
+})
+
+# Where things are in the page.
+alloc UAS_AT_ORDERS    := 0             # the ring for commands
+alloc UAS_AT_STREAMS   := 512           # for each other endpoint: where the ring of a tag is
+alloc UAS_AT_COMMANDS  := 1024          # for each tag a command,
+alloc UAS_COMMAND      := 32
+alloc UAS_AT_ANSWERS   := 1280          # an answer,
+alloc UAS_ANSWER       := 128
+alloc UAS_AT_RINGS     := 1792          # and three rings
+
+# === One Command ============================================================
+
+# News of an endpoint. Interrupts are off. Returns whether it was one of ours.
+proc uas_on_transfer(us, endpoint, trb, cc) {
+    alloc u := Uas(__peek64(us + US_UAS))
+    alloc which := 0
+    loop which < 4 and u.ends[which] != endpoint { which += 1 }
+    if which == 4 { return 0 }
+    # That uas_drain had it stop. It takes care of the task itself.
+    if cc >= 26 and cc <= 28 { return 1 }
+    alloc i := 0
+    loop i < u.slots {
+        alloc t := u.tasks[i]
+        if which == UAS_STATUS and (t.waits & UAS_WAIT_STATUS) != 0 and trb == t.answer {
+            t.waits := t.waits & ~UAS_WAIT_STATUS
+        } elif which > UAS_STATUS and (t.waits & UAS_WAIT_DATA) != 0 and (trb == t.last or trb == t.first) {
+            t.waits := t.waits & ~UAS_WAIT_DATA
+            t.short := cc != CC_OK
+        }
+        i += 1
+    }
+    if cc != CC_OK and cc != CC_SHORT { u.broken := 1 }
+    return 1
+}
+
+# Give the disk a command of `length` bytes, which is at `c`. Its data is, or will be, in the
+# room of task `i`, which has nothing to do.
+proc uas_give(u, i, c, length, inward, nbytes) {
+    u := Uas(u)
+    alloc t := u.tasks[i]
+    alloc dev := __peek64(u.us + US_DEV)
+    alloc hc := __peek64(dev + UD_HC)
+    alloc slot := __peek64(dev + UD_SLOT)
+    alloc order := u.page + UAS_AT_COMMANDS + i * UAS_COMMAND
+    alloc answer := u.page + UAS_AT_ANSWERS + i * UAS_ANSWER
+    alloc stream := (i + 1) << 16
+    __memset(order, 0, UAS_COMMAND)
+    __poke8(order, UAS_IS_COMMAND)
+    __poke8(order + 3, i + 1)
+    __memcpy(order + 16, c, length)
+    __memset(answer, 0, UAS_ANSWER)
+
+    alloc flags := hal_irq_save()
+    if __peek64(u.us + US_GONE) != 0 or __peek64(hc + HC_DEAD) != 0 or u.broken != 0 {
+        hal_irq_restore(flags)
+        return 0
+    }
+    t.short := 0
+    t.inward := inward
+    t.waits := UAS_WAIT_STATUS
+    t.answer := virt_to_phys(usb_put_data(t + UasTask.status_ring, answer, UAS_ANSWER, 1, u.packets[UAS_STATUS]))
+    xhci_ring_bell(hc, slot, u.ends[UAS_STATUS] | stream)
+    if nbytes > 0 {
+        alloc way := inward != 0 ? UAS_IN : UAS_OUT
+        alloc ring := t + (inward != 0 ? UasTask.in_ring : UasTask.out_ring)
+        t.waits := UAS_WAIT_STATUS | UAS_WAIT_DATA
+        t.first := ring_next(ring) & -16
+        t.last := virt_to_phys(usb_put_data(ring, t.room, nbytes, inward, u.packets[way]))
+        xhci_ring_bell(hc, slot, u.ends[way] | stream)
+    }
+    # Nobody needs to hear that it has arrived: the answer says that. An error is heard.
+    trb_put(u + Uas.orders, virt_to_phys(order), UAS_COMMAND, TRB_NORMAL << 10)
+    xhci_ring_bell(hc, slot, u.ends[UAS_ORDER])
+    hal_irq_restore(flags)
+    return 1
+}
+
+# What the answer for a task says: 0 when all is well, more when not, and -1 when it is none.
+proc uas_said(u, i) {
+    u := Uas(u)
+    alloc a := u.page + UAS_AT_ANSWERS + i * UAS_ANSWER
+    return __peek8(a) == UAS_IS_SENSE and __peek8(a + 2) == 0 and __peek8(a + 3) == i + 1 ? __peek8(a + 6) : -1
+}
+
+# Whether the disk is done with a task. One that did not work may have left data behind, and
+# with one that did, the last of the data can be heard of after the answer.
+proc uas_is_over(u, i) {
+    u := Uas(u)
+    alloc t := u.tasks[i]
+    if (t.waits & UAS_WAIT_STATUS) != 0 { return 0 }
+    return t.waits == 0 or uas_said(u, i) != 0
+}
+
+# How many of the tasks are not over, a bit for each.
+proc uas_going(u) {
+    u := Uas(u)
+    alloc bits := 0
+    alloc i := 0
+    loop i < u.slots {
+        if uas_is_over(u, i) == 0 { bits := bits | 1 << i }
+        i += 1
+    }
+    return bits
+}
+
+# Wait until one of `tasks` is over, which has a bit for each. Returns 0 when that takes too
+# long or nothing can come any more.
+proc uas_wait(u, tasks, limit_us) {
+    u := Uas(u)
+    alloc us := u.us
+    alloc hc := __peek64(__peek64(us + US_DEV) + UD_HC)
+    alloc row := __peek64(hc + HC_MSI)
+    alloc since := __rdtsc()
+    alloc deadline := deadline_us(limit_us)
+    loop 1 {
+        alloc late := deadline_passed(deadline)
+        alloc seen := msi_seen(row)
+        alloc flags := hal_irq_save()
+        alloc lost := __peek64(us + US_GONE) != 0 or __peek64(hc + HC_DEAD) != 0
+        if lost == 0 { xhci_poll(hc) }
+        hal_irq_restore(flags)
+        if lost != 0 or u.broken != 0 { return 0 }
+        if (uas_going(u) & tasks) != tasks { break }
+        if late != 0 {
+            __poke64(us + US_SILENT, __peek64(us + US_SILENT) + 1)
+            __poke64(us + US_CC, CC_NONE)
+            u.broken := 1                       # nobody waits for it once more
+            return 0
+        }
+        msi_wait(row, seen, since)
+    }
+    msi_done(row)
+    __poke64(us + US_SILENT, 0)
+    return 1
+}
+
+# How a task that is over went: 1 when it worked, 0 when not, and -1 when the answer is none,
+# and nobody can know what the disk is at. Why it did not work is in US_SENSE and US_CODE.
+proc uas_result(u, i) {
+    u := Uas(u)
+    alloc a := u.page + UAS_AT_ANSWERS + i * UAS_ANSWER
+    alloc status := uas_said(u, i)
+    if status == 0 {
+        u.worked += 1
+        return 1
+    }
+    if status < 0 {
+        u.broken := 1
+        return -1
+    }
+    if status == SCSI_CHECK {
+        # what kind of error, and the code: in one shape, or in the newer one
+        alloc length := __peek8(a + 14) << 8 | __peek8(a + 15)
+        alloc newer := (__peek8(a + 16) & 0x7F) >= 0x72
+        if length >= (newer ? 3 : 13) {
+            usb_disk_heed(u.us, __peek8(a + (newer ? 17 : 18)) & 15, __peek8(a + (newer ? 18 : 28)))
+        }
+    }
+    if status == SCSI_IS_FULL or status == SCSI_IS_BUSY { u.most := max2(1, u.most >> 1) }
+    return 0
+}
+
+# Take out what is left of the data of tasks that are over. Returns whether nothing is left.
+proc uas_clean(u) {
+    u := Uas(u)
+    if uas_going(u) != 0 or u.broken != 0 { return 0 }
+    alloc left := 0
+    alloc i := 0
+    loop i < u.slots {
+        left := left | u.tasks[i].waits
+        i += 1
+    }
+    return left == 0 or usb_disk_fix(u.us, US_DRAIN) != 0
+}
+
+# Run the command that is in the wrapper for the older way: see usb_disk_run.
+proc uas_run(us, inward, nbytes, limit_us) {
+    alloc u := Uas(__peek64(us + US_UAS))
+    alloc w := __peek64(us + US_PAGE) + US_WRAPPER
+    __poke64(us + US_BUSY, 1)
+    __poke64(us + US_CC, CC_OK)
+    if uas_give(u, 0, w + 15, __peek8(w + 14), inward, nbytes) == 0 { return -1 }
+    if uas_wait(u, 1, limit_us) == 0 { return -1 }
+    alloc r := uas_result(u, 0)
+    if r < 0 or uas_clean(u) == 0 { return -1 }
+    __poke64(us + US_BUSY, 0)
+    # What one of these says may be shorter than the room for it.
+    return u.tasks[0].short != 0 and __peek8(w + 15) != SCSI_INQUIRY ? 0 : r
+}
+
+# === Many Commands ==========================================================
+
+# Read or write sectors of 512 bytes, which are whole ones of the disk. Returns 0 when any of
+# it did not work.
+proc uas_rw(us, writing, lba, count, buf) {
+    alloc u := Uas(__peek64(us + US_UAS))
+    alloc c := __peek64(us + US_PAGE) + US_WRAPPER + 15
+    alloc good := 1
+    alloc busy := 0                             # a bit for each task
+    alloc done := 0                             # sectors that are on their way or over
+    __poke64(us + US_BUSY, 1)
+    __poke64(us + US_SENSE, 0)
+    __poke64(us + US_CODE, 0)
+    loop good != 0 and (done < count or busy != 0) {
+        alloc i := 0
+        loop i < min2(u.slots, u.most) and done < count and good != 0 {
+            if (busy >> i & 1) == 0 {
+                alloc t := u.tasks[i]
+                t.at := done
+                t.count := min2(count - done, US_CHUNK)
+                if writing != 0 { __memcpy(t.room, buf + done * 512, t.count * 512) }
+                usb_disk_new(us, 0, 0)
+                alloc length := usb_disk_aim(us, c, writing, lba + done, t.count)
+                good := uas_give(u, i, c, length, 1 - writing, t.count * 512)
+                busy := busy | 1 << i
+                done += t.count
+            }
+            i += 1
+        }
+        if good != 0 { good := uas_wait(u, busy, US_LIMIT_US) }
+        i := 0
+        loop i < u.slots and good != 0 {
+            if (busy >> i & 1) != 0 and uas_is_over(u, i) != 0 {
+                alloc t := u.tasks[i]
+                good := uas_result(u, i) == 1 and t.short == 0
+                alloc sense := __peek64(us + US_SENSE)
+                if sense != 0 and sense != SENSE_ATTENTION {
+                    usb_disk_warn(us, SCSI_READ + writing * (SCSI_WRITE - SCSI_READ), lba + t.at)
+                }
+                if good != 0 and writing == 0 { __memcpy(buf + t.at * 512, t.room, t.count * 512) }
+                busy := busy & ~(1 << i)
+            }
+            i += 1
+        }
+    }
+    # The others go on when one did not work.
+    if uas_quiet(u) == 0 { return 0 }
+    __poke64(us + US_BUSY, 0)
+    return good
+}
+
+# Wait for all that is still going on, also what a task has left that was ended while it
+# waited. Returns 0 when the disk has to begin anew.
+proc uas_quiet(u) {
+    u := Uas(u)
+    loop uas_going(u) != 0 {
+        if uas_wait(u, uas_going(u), US_LIMIT_US) == 0 { return 0 }
+    }
+    return uas_clean(u)
+}
+
+# === For the USB Task =======================================================
+
+# Take the rest of the data out of the rings. All tasks are over.
+proc uas_drain(u) {
+    u := Uas(u)
+    alloc dev := __peek64(u.us + US_DEV)
+    alloc hc := __peek64(dev + UD_HC)
+    alloc stopped := 0
+    alloc i := 0
+    loop i < u.slots {
+        alloc t := u.tasks[i]
+        if t.waits != 0 {
+            alloc end := u.ends[t.inward != 0 ? UAS_IN : UAS_OUT]
+            alloc ring := t + (t.inward != 0 ? UasTask.in_ring : UasTask.out_ring)
+            if (stopped >> end & 1) == 0 { usb_endpoint_command(dev, TRB_STOP_EP, end, 0) }
+            stopped := stopped | 1 << end
+            # The 2 says that this is where a ring is.
+            if xhci_command(hc, ring_next(ring) | 2, (i + 1) << 16, (TRB_MOVE_EP << 10) | (end << 16) | (__peek64(dev + UD_SLOT) << 24)) != CC_OK { return 0 }
+            t.waits := 0
+        }
+        i += 1
+    }
+    return 1
+}
+
+# Have the controller serve the endpoints, all of them from the beginning.
+proc uas_open(u) {
+    u := Uas(u)
+    alloc dev := __peek64(u.us + US_DEV)
+    ring_reset(u + Uas.orders, u.page + UAS_AT_ORDERS, UAS_ORDERS, 1)
+    __memset(u.page + UAS_AT_STREAMS, 0, 3 * 128)
+    alloc i := 0
+    loop i < UAS_SLOTS {
+        alloc t := u.tasks[i]
+        alloc which := 0
+        loop which < 3 {
+            alloc ring := t + UasTask.status_ring + which * 32
+            ring_reset(ring, u.page + UAS_AT_RINGS + (i * 3 + which) * UAS_RING * 16, UAS_RING, 1)
+            __poke64(u.page + UAS_AT_STREAMS + which * 128 + (i + 1) * 16, ring_next(ring) | 2)
+            which += 1
+        }
+        t.waits := 0
+        i += 1
+    }
+    u.broken := 0
+    if usb_open(dev, u.ends[UAS_ORDER], 2, u.packets[UAS_ORDER], u.bursts[UAS_ORDER], 0, u + Uas.orders, 0) == 0 { return 0 }
+    i := UAS_STATUS
+    loop i < 4 {
+        # Bit 15: a tag is the number of its place in the table.
+        alloc table := virt_to_phys(u.page + UAS_AT_STREAMS + (i - 1) * 128)
+        if usb_open_at(dev, u.ends[i], i == UAS_OUT ? 2 : 6, u.packets[i], u.bursts[i], 1 << 15 | UAS_WIDTH << 10, table, 0) == 0 { return 0 }
+        i += 1
+    }
+    return 1
+}
+
+# The disk got into trouble. Reset it, and go on with the older way if it has one. Returns
+# whether that worked. usb_disk_command hears then that the disk was reset, as it does when
+# somebody else has done that.
+proc uas_leave(u) {
+    u := Uas(u)
+    alloc us := u.us
+    alloc dev := __peek64(us + US_DEV)
+    if u.shared != 0 { return 0 }
+    if u.worked >= UAS_FINE { u.losses := 0 }
+    u.worked := 0
+    if u.older == 0 and u.losses >= UAS_LOSSES_MOST { return 0 }
+    u.losses += 1
+    u.broken := 1
+    alloc i := 0
+    loop i < 4 {
+        usb_endpoint_command(dev, TRB_STOP_EP, u.ends[i], 0)
+        i += 1
+    }
+    if usb_start_over(dev) == 0 { return 0 }
+    disk_lose(__peek64(us + US_DISK))
+    __poke64(us + US_SILENT, 0)
+    if u.older != 0 {
+        ser_puts("[OMG-OS] WARN: USB port ")
+        ser_dec(__peek64(dev + UD_ROOT))
+        ser_puts(": the disk goes on without UASP")
+        ser_nl()
+        uf_setting(dev, u.iface, 0)
+        uas_free(us)
+        return usb_disk_open(us)
+    }
+    return uas_begin(u)
+}
+
+proc uas_begin(u) {
+    u := Uas(u)
+    alloc dev := __peek64(u.us + US_DEV)
+    if u.setting != 0 and usb_control(dev, 1, UR_SET_SETTING, u.setting, u.iface, 0, 0) < 0 { return 0 }
+    uf_setting(dev, u.iface, u.setting)
+    return uas_open(u)
+}
+
+# === A New Disk =============================================================
+
+# Look for an interface that works this way, and note its endpoints in `u`, if that is not 0.
+# The descriptor behind that of an endpoint says what it is for. Returns whether all four are
+# there.
+proc uas_find(u, config, length) {
+    u := Uas(u)
+    alloc at := config
+    alloc end := config + length
+    alloc known := 0                            # it is such an interface
+    alloc last := 0                             # the descriptor of an endpoint
+    alloc found := 0
+    loop at + 2 <= end and __peek8(at) >= 2 and at + __peek8(at) <= end and found != 15 {
+        alloc size := __peek8(at)
+        alloc what := __peek8(at + 1)
+        if what == 4 and size >= 9 {
+            known := __peek8(at + 5) == 8 and __peek8(at + 6) == 6 and __peek8(at + 7) == 0x62
+            if u != 0 {
+                u.iface := __peek8(at + 2)
+                u.setting := __peek8(at + 3)
+            }
+            last := 0
+            found := 0
+        } elif what == 5 {
+            last := size >= 7 ? at : 0
+        } elif what == 0x24 and size >= 3 and known != 0 and last != 0 {
+            alloc which := __peek8(at + 2) - 1
+            alloc number := __peek8(last + 2) & 15
+            alloc inward := __peek8(last + 2) >> 7
+            alloc packet := __peek16(last + 4) & 0x7FF
+            alloc more := usb_more(last, end)
+            alloc streams := more != 0 ? __peek8(more + 3) & 31 : 0
+            if which >= 0 and which < 4 and number != 0 and packet != 0 and (__peek8(last + 3) & 3) == 2 {
+                if inward == (which == UAS_STATUS or which == UAS_IN) and (which == UAS_ORDER or streams > UAS_WIDTH) {
+                    if u != 0 {
+                        u.ends[which] := number * 2 + inward
+                        u.packets[which] := packet
+                        u.bursts[which] := usb_burst(last, end)
+                    }
+                    found := found | 1 << which
+                }
+            }
+        }
+        at += size
+    }
+    return found == 15
+}
+
+# Start using the disk this way, if it and the controller can do that. `iface` is the interface
+# that has the older way, or -1. Returns 1 when it worked, and -1 when it should have.
+proc uas_add(us, iface, config, length) {
+    alloc dev := __peek64(us + US_DEV)
+    alloc hc := __peek64(dev + UD_HC)
+    if usb_is_fast(dev) == 0 or __peek64(hc + HC_KIND) != 0 { return 0 }
+    # how many streams the controller has for an endpoint: 2 << this
+    if (__peek32(__peek64(hc + HC_REGS) + XH_CPARAMS) >> 12 & 15) < UAS_WIDTH { return 0 }
+    # To leave it the whole device is reset, also what a program does with the rest of it.
+    alloc shared := __peek8(config + 4) > 1
+    if shared != 0 and iface >= 0 { return 0 }
+    alloc u := Uas(kcalloc(__sizeof(Uas)))
+    if u == 0 { return -1 }
+    alloc before := usb_opened(dev)
+    __poke64(us + US_UAS, u)
+    alloc r := 0
+    u.us := us
+    u.shared := shared
+    if uas_find(u, config, length) != 0 and (iface < 0 or u.iface == iface) {
+        r := -1
+        u.older := iface >= 0
+        u.page := dma_alloc(PAGE_SIZE)
+        u.tasks[0].room := __peek64(us + US_BUF)
+        u.slots := 1
+        loop u.slots < UAS_SLOTS {
+            alloc room := dma_alloc(US_CHUNK * 512)
+            if room == 0 { break }
+            u.tasks[u.slots].room := room
+            u.slots += 1
+        }
+        u.most := u.slots
+        __poke64(us + US_IFACE, u.iface)
+        if u.page != 0 {
+            if uas_begin(u) != 0 { return 1 }
+            # What it has opened of the four endpoints is in the way of the older way.
+            usb_shut(dev, before)
+            if u.setting != 0 { usb_control(dev, 1, UR_SET_SETTING, 0, u.iface, 0, 0) }
+            uf_setting(dev, u.iface, 0)
+        }
+    }
+    uas_free(us)
+    return r
+}
+
+# Once the controller does not know the rings any more.
+proc uas_free(us) {
+    alloc u := Uas(__peek64(us + US_UAS))
+    if u == 0 { return 0 }
+    alloc flags := hal_irq_save()
+    __poke64(us + US_UAS, 0)
+    hal_irq_restore(flags)
+    alloc i := 1
+    loop i < u.slots {
+        dma_free(u.tasks[i].room, US_CHUNK * 512)
+        i += 1
+    }
+    dma_free(u.page, PAGE_SIZE)
+    return kfree(u)
+}
