@@ -100,6 +100,14 @@ Every run's answer is checked against `sizes.json`; a wrong one fails
 the benchmark. `peak memory` is the kernel's high-water mark for the
 process (Linux only).
 
+## Pictures on the desktop
+
+[`desktop/run.sh`](desktop/run.sh) counts how many whole pictures a program
+can show in a second, in a window as large as a screen of 1920x1080 and of
+3840x2160. The window server writes them into a file in memory in place of
+a graphics card. `SIZES="1280x720" WAYS=drawn` chooses. The last results are in
+[an engineering note](../docs/engineering/2026-12-29-pictures-to-the-screen.md).
+
 ## Adding one
 
 A program in `runtime/` that imports `../lib/bench.omg`, does work
