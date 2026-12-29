@@ -41,7 +41,7 @@ items stay in the list for later, and "taken" there means that the last of it is
 | L | L51, L52, L53 | Nothing: all changes to `src/` go through one thread, which rebuilds `bin/` for the others |
 | K | K52, then K51; disks of Macs (K64) | K63: what is left of checking disks |
 | D | Wi-Fi (K50), Bluetooth (D8) | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
-| G | G49, G54, G62, G66, G67, G68 | G61, G65, G69 and G70: what PDF documents, mail, the calendar and the word processor still lack |
+| G | G49, G54, G66, G67, G68, G70, G71 | G61, G65 and G69: what PDF documents, mail and the calendar still lack |
 | I | | I9 needs a person: no update can be published without a key |
 | T | T29, T30, T31, T38 | T39 |
 
@@ -120,8 +120,8 @@ server, types and clicks, and compares pictures.
 | G49 | M | taken | **The handheld**: what its sleep costs of the battery, from the log of the real one; its own kernel as the normal start once it has run for hours; on ARM no USB ([handheld](docs/handoff/handheld.md)) |
 | G61 | M | open | **PDF documents, what is left**: keys on cards and sticks for signing (they speak PKCS #15 or PIV over CCID; needs a reader driver), lists of authorities that vouch for people ([documents](docs/handoff/desktop-and-commands.md)) |
 | G54 | M | taken | **Films, what is left**: files of camcorders and television (`.mts`, `.ts`) with H.264 that is interlaced, and MPEG-2; subtitles of television (DVB); sound in DTS; VP8 and H.265 on several processors ([media](docs/handoff/media.md)). The high tones of HE-AAC are there, and in no build by default ([ADR 69](docs/adr/0069-the-high-tones-of-he-aac-are-left-out-of-builds.md)) |
-| G62 | L | taken | **A spreadsheet**: formulas, and CSV, `.xlsx` and `.ods` read and written |
-| G70 | M | open | **What the word processor still lacks** ([limits](tools/apps/writer/README.md#limits)): checking of spelling, comments, suggested changes, drawings and charts kept, cropping in the window; one look at its files in Word (needs somebody who has it) |
+| G70 | M | taken | **What the word processor still lacks** ([limits](tools/apps/writer/README.md#limits)): checking of spelling, drawings and charts kept, cropping in the window; one look at its files in Word (needs somebody who has it) |
+| G71 | M | taken | **What the spreadsheet still lacks** ([limits](tools/apps/sheets/README.md)): looks that depend on values, rules for what can be typed, charts, pictures, pivot tables, `LET` and `LAMBDA`, looks when cells are copied between two windows; one look at its files in Excel (needs somebody who has it) |
 | G69 | M | open | **What calendar and contacts still lack**: tasks (`VTODO` is kept and not shown), reminders of birthdays, printing a calendar, the free times of others, other guests for one time of a repeating event only. Google needs OAuth 2 (P2) |
 | G66 | L | taken | **An editor for programs**: projects, completion, mistakes while one types, and the debugger (L51) in it |
 | G65 | S | mostly finished | **Mail, what is left** ([mail](tools/mail/README.md#what-is-not-there)): looking for keys at the servers of an address (WKD), whether a certificate was taken back, invitations that are signed |

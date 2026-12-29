@@ -47,7 +47,26 @@ sh_test() {
         fail "$what" "$(printf '%s\n' "$out" | tail -n 25)"
     fi
 }
+# The formulas come to the same without machine code.
+sh_other() {
+    local way=$1 out
+    if [ "$way" = node ]; then
+        "$OMG_NATIVE" --emit-js tests/sheet/sheet_test.omg "$SH_W/formulas.js" > /dev/null 2>&1
+        out=$(sh_clean node "$SH_W/formulas.js" "$SH_W/$way" | tail -n 1)
+    else
+        out=$(sh_clean "$OMG_NATIVE" --vm tests/sheet/sheet_test.omg "$SH_W/$way" | tail -n 1)
+    fi
+    case "$out" in
+        PASS*) pass "formulas: $way" ;;
+        *) fail "formulas: $way" "$out" ;;
+    esac
+}
+mkdir -p "$SH_W/vm" "$SH_W/node"
+SH_WAYS="vm"
+if command -v node >/dev/null 2>&1; then SH_WAYS="vm node"; fi
+
 side_by_side sh_test sheet book files window
+side_by_side sh_other $SH_WAYS
 
 # The program as a command: from one kind of file to another.
 if build_for_test tools/apps/sheets/sheets.omg "$SH_W/omg-sheets" >/dev/null 2>&1; then
