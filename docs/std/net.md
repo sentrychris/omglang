@@ -108,10 +108,11 @@ say can be read here.
 ## Connection.waiting
 
 ```omg
-waiting(): Bool
+waiting(ms: Int := 0): Bool
 ```
 
-Whether `read` has an answer without waiting: something has come, or the end.
+Whether `read` has an answer without waiting: something has come, or the end. With `ms` it
+waits so long for that, and can come back earlier.
 
 ## Connection.close
 

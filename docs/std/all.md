@@ -498,7 +498,7 @@ Connections to other programs, on this computer and on others (TCP). [More](net.
 - [`read(most: Int := 65536): Bytes`](net.md#connectionread): The bytes that have come, as soon as there are any, and at most so many.
 - [`write(data: String | List)`](net.md#connectionwrite): Sends all of a text or of bytes.
 - [`finish()`](net.md#connectionfinish): Says that nothing more will be written: the other side reads the end.
-- [`waiting(): Bool`](net.md#connectionwaiting): Whether `read` has an answer without waiting: something has come, or the end.
+- [`waiting(ms: Int := 0): Bool`](net.md#connectionwaiting): Whether `read` has an answer without waiting: something has come, or the end.
 - [`close()`](net.md#connectionclose): Ends it for both directions.
 - [`net.connect(host: String, port: Int, options: Dict := {}): Connection`](net.md#connect): A connection to a port of a host.
 - [`net.Listener(handle, host, port, options)`](net.md#listener): Waits for connections at a port.
