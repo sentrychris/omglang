@@ -73,7 +73,7 @@ second. One that has to wait for something returns `pending()` and answers later
 | [`parse_http_date`](#parse_http_date) | The other way, in seconds since 1970; -1 when it is no such date. |
 | [`reason`](#reason) | What a status is called. |
 | [`server`](#server) | A server, which does nothing until `listen()`. |
-| [`Server`](#server) | What `server` gives. |
+| [`Server`](#server-1) | What `server` gives. |
 | [`Server.get`](#serverget) | Answers GET, and HEAD, for the paths of a pattern. |
 | [`Server.post`](#serverpost) | Answers POST, as `get` does GET. |
 | [`Server.put`](#serverput) | Answers PUT, as `get` does GET. |
