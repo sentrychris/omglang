@@ -46,7 +46,8 @@ mkdir -p "$TMPDIR_TEST"
 # in Windows, and is passed through unchanged.
 if [ -n "$OMG_WINDOWS" ] && command -v cygpath >/dev/null 2>&1; then
     REPO_ROOT=$(cygpath -m "$REPO_ROOT")
-    TMPDIR_TEST=$(cygpath -m "$TMPDIR_TEST")
+    # GitHub's is under "RUNNER~1", which programs print as "runneradmin".
+    TMPDIR_TEST=$(cygpath -m -l "$TMPDIR_TEST")
     case "$OMG_NATIVE" in /*) OMG_NATIVE=$(cygpath -m "$OMG_NATIVE") ;; esac
 fi
 
