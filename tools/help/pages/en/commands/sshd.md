@@ -1,6 +1,7 @@
 # sshd
 
-Lets others log in to this computer with [ssh](ssh.md). It is off until you turn it on.
+Lets others log in to this computer with [ssh](ssh.md). It is off until you turn it on, on
+the page "Remote login" of the [settings](../programs/settings.md) or with
 
     admin service on sshd
     admin firewall allow tcp 22 from network
