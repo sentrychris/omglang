@@ -1,0 +1,5186 @@
+
+# runtime/x64/windows.omg
+#
+# The operating system layer of the runtime for Windows on x86-64: the
+# os_* procs the rest of the runtime is written against, on top of
+# kernel32.dll and, for TCP, ws2_32.dll; a window adds user32.dll and
+# gdi32.dll. Raw mode, the last file of the runtime unit (see core.omg).
+# Nothing here goes through a C library.
+#
+# __import("dll!Name") is the address of a function the loader bound
+# when the program started; __wincallN calls it with N arguments in the
+# Windows calling convention. A function that returns a 32-bit value
+# leaves the upper half of the result undefined, hence os_u32.
+#
+# Text crosses the boundary as UTF-16: OMG strings are UTF-8 inside.
+# Where the rest of the runtime speaks of a descriptor, this layer
+# hands it a HANDLE (or a SOCKET); 0, 1 and 2 stand for the standard
+# streams. An error comes back as minus the Windows error code.
+
+alloc CP_UTF8 := 65001
+alloc ERROR_INVALID_HANDLE := 6
+alloc ERROR_NOT_SUPPORTED := 50
+alloc ERROR_DIRECTORY := 267
+alloc EPERM := 5                     # ERROR_ACCESS_DENIED
+alloc EISDIR := 336                  # ERROR_DIRECTORY_NOT_SUPPORTED
+alloc ERROR_CANT_ACCESS_FILE := 1920
+alloc E_NO_LINK := 4390               # ERROR_NOT_A_REPARSE_POINT
+alloc ENOENT := 2                    # ERROR_FILE_NOT_FOUND
+alloc ERROR_BROKEN_PIPE := 109
+alloc EEXIST := 80                   # ERROR_FILE_EXISTS
+alloc ERROR_HANDLE_DISK_FULL := 39
+alloc ERROR_DISK_FULL := 112
+alloc ERROR_WRITE_PROTECT := 19
+alloc E_NO_HOST := 11001           # WSAHOST_NOT_FOUND
+alloc os_no_host := 11001          # what getaddrinfo said the last time that it had nothing
+alloc E_WOULD_BLOCK := 10035       # WSAEWOULDBLOCK
+alloc WSAEAFNOSUPPORT := 10047
+alloc WSAECONNRESET := 10054
+alloc E_ADDR_IN_USE := 10048       # WSAEADDRINUSE
+alloc E_REFUSED := 10061           # WSAECONNREFUSED
+alloc FIONBIO := 2147772030        # 0x8004667E
+
+alloc os_scratch := 0              # a page for the system to write results to
+alloc os_args := 0                 # the command line as a list of strings
+alloc os_saved_cp := 0             # the console's code page before we set UTF-8
+
+proc os_u32(x) {
+    return x & 4294967295
+}
+
+proc os_last_error() {
+    alloc e := os_u32(__wincall0(__import("kernel32.dll!GetLastError")))
+    if e == 0 {
+        e := 1
+    }
+    return e
+}
+
+# A block that remembers its own size, for buffers handed to the system.
+proc os_tmp(size) {
+    alloc p := rt_alloc(size + 8)
+    __poke64(p, size + 8)
+    return p + 8
+}
+
+proc os_tmp_free(p) {
+    return rt_free(p - 8, __peek64(p - 8))
+}
+
+# The UTF-16 form of a NUL-terminated UTF-8 text, in an os_tmp block.
+proc os_wide(cstr) {
+    alloc n := os_u32(__wincall6(__import("kernel32.dll!MultiByteToWideChar"), CP_UTF8, 0, cstr, -1, 0, 0))
+    if n == 0 or n > 1073741824 {
+        n := 1
+    }
+    alloc w := os_tmp(n * 2 + 2)
+    __poke16(w, 0)
+    __wincall6(__import("kernel32.dll!MultiByteToWideChar"), CP_UTF8, 0, cstr, -1, w, n)
+    __poke16(w + n * 2, 0)
+    return w
+}
+
+# A NUL-terminated UTF-16 text as an owned string.
+proc os_utf8(w) {
+    alloc n := os_u32(__wincall8(__import("kernel32.dll!WideCharToMultiByte"), CP_UTF8, 0, w, -1, 0, 0, 0, 0))
+    if n == 0 or n > 1073741824 {
+        return rt_str_from(w, 0)
+    }
+    alloc buf := os_tmp(n + 1)
+    __wincall8(__import("kernel32.dll!WideCharToMultiByte"), CP_UTF8, 0, w, -1, buf, n, 0, 0)
+    alloc s := rt_str_from(buf, n - 1)
+    os_tmp_free(buf)
+    return s
+}
+
+# The HANDLE behind a descriptor.
+proc os_handle(fd) {
+    if fd == 0 {
+        return __wincall1(__import("kernel32.dll!GetStdHandle"), -10)
+    }
+    if fd == 1 {
+        return __wincall1(__import("kernel32.dll!GetStdHandle"), -11)
+    }
+    if fd == 2 {
+        return __wincall1(__import("kernel32.dll!GetStdHandle"), -12)
+    }
+    return fd
+}
+
+alloc os_raw_on := 0
+alloc os_con_have := 0             # os_con_saved is valid: raw mode is on
+alloc os_con_saved := 0            # the input mode before raw mode
+alloc os_con_vt := 0               # the console sends VT sequences itself
+alloc os_con_hi := 0               # first half of a UTF-16 pair, or 0
+alloc os_con_q := 0                # bytes decoded and not yet read
+alloc os_con_head := 0
+alloc os_con_len := 0
+alloc CON_QUEUE := 1024
+
+# Put back what this program changed for others.
+proc os_leave() {
+    if os_con_have {
+        __wincall2(__import("kernel32.dll!SetConsoleMode"), os_handle(0), os_con_saved)
+    }
+    if os_saved_cp != 0 {
+        __wincall1(__import("kernel32.dll!SetConsoleOutputCP"), os_saved_cp)
+    }
+    return 0
+}
+
+proc os_exit(code) {
+    os_leave()
+    os_hang_up()
+    os_profile_over()
+    __wincall1(__import("kernel32.dll!ExitProcess"), code)
+    return 0
+}
+
+# Write all n bytes at p. Returns 0, or minus the error code.
+proc os_write_all(fd, p, n) {
+    alloc h := os_handle(fd)
+    alloc cell := os_scratch + 8
+    loop n > 0 {
+        alloc step := n
+        if step > 1073741824 {
+            step := 1073741824
+        }
+        __poke32(cell, 0)
+        if os_u32(__wincall5(__import("kernel32.dll!WriteFile"), h, p, step, cell, 0)) == 0 {
+            return 0 - os_last_error()
+        }
+        alloc wrote := __peek32(cell)
+        p := p + wrote
+        n := n - wrote
+    }
+    return 0
+}
+
+# Whether an error says that there is no room: a full disk.
+proc os_is_full(code) {
+    return code == ERROR_DISK_FULL or code == ERROR_HANDLE_DISK_FULL
+}
+
+alloc OS_ARM64 := 0                # 1 there
+alloc OS_WINDOW := 0               # 1 in a program made with omg --build --window
+
+# What is said about an error that ends the program. One without a terminal
+# would be gone without a word, so it says it in a box.
+proc os_say(p, n) {
+    if os_write_all(2, p, n) >= 0 or OS_WINDOW == 0 {
+        return 0
+    }
+    alloc text := rt_str_from(p, n)
+    alloc w := os_wide(text + S_DATA)
+    alloc path := os_exe_path()
+    alloc title := path == 0 ? 0 : os_wide(path + S_DATA)
+    alloc name := title
+    alloc c := title
+    loop c != 0 and __peek16(c) != 0 {
+        if __peek16(c) == 92 {
+            name := c + 2
+        }
+        c := c + 2
+    }
+    # MB_ICONERROR, and in front of the program's own window
+    __wincall4(__import("user32.dll!MessageBoxW"), 0, w, name, 16 | 65536)
+    return 0
+}
+
+proc os_die(text) {
+    os_say(text + S_DATA, __peek64(text + S_BYTES))
+    return os_exit(1)
+}
+
+# Zero-filled pages at the address `at`, or 0. They are reserved as pages that
+# can only be read, and opened for writing after that. The system remembers
+# both, and so os_fork can tell the memory of this program from that of the
+# libraries of Windows.
+alloc OS_MARK := 2                 # PAGE_READONLY
+
+proc os_place(at, size) {
+    alloc p := __wincall4(__import("kernel32.dll!VirtualAlloc"), at, size, 8192, OS_MARK)      # MEM_RESERVE
+    if p == 0 {
+        return 0
+    }
+    if __wincall4(__import("kernel32.dll!VirtualAlloc"), p, size, 4096, 4) == 0 {              # MEM_COMMIT, PAGE_READWRITE
+        os_free(p, size)
+        return 0
+    }
+    return p
+}
+
+# The same at an address that this runtime chooses. A copy of the program needs
+# all of its memory at the same addresses, and must not find anything of the
+# system's there. So it begins somewhere between 16 and 24 TiB, where
+# Windows puts nothing by itself, and goes on from there. Where in between is
+# a matter of chance, as Windows does it, for the same reason: nobody should
+# know the addresses of a program. Windows before 8.1 has less room and
+# chooses itself.
+alloc OS_ROOM := 17592186044416    # 16 TiB
+alloc OS_ROOM_END := 70368744177664
+alloc os_room_at := 0              # the next address; -1: none can be chosen
+
+proc os_is_room(p) { return p >= OS_ROOM and p < OS_ROOM_END }
+
+# An address for `size` bytes, or 0.
+proc os_room_next(size) {
+    if os_room_at < 0 {
+        return 0
+    }
+    if os_room_at == 0 {
+        alloc chance := __rdtsc() ^ __rsp() >> 4 ^ os_u32(__wincall0(__import("kernel32.dll!GetCurrentProcessId"))) << 32
+        chance := chance * -7046029254386353131
+        os_room_at := OS_ROOM + ((chance >> 37 & 134217727) << 16)
+    }
+    alloc at := os_room_at
+    os_room_at := at + (size + 131071 & -65536)
+    if os_room_at > OS_ROOM_END {
+        os_room_at := OS_ROOM
+    }
+    return at
+}
+
+proc os_room(size) {
+    alloc at := os_room_next(size)
+    if at != 0 {
+        alloc p := os_place(at, size)
+        if p != 0 {
+            return p
+        }
+        os_room_at := -1
+    }
+    return os_place(0, size)
+}
+
+proc os_alloc(size) {
+    alloc p := os_room(size)
+    if p == 0 and rt_spare_empty() { p := os_room(size) }
+    if p == 0 {
+        os_die("out of memory\n")
+    }
+    return p
+}
+
+# Whether os_alloc would get so much.
+proc os_has_room(size) {
+    alloc p := os_place(0, size)
+    if p == 0 and rt_spare_empty() { p := os_place(0, size) }
+    if p == 0 { return false }
+    os_free(p, size)
+    return true
+}
+
+# Memory that copies of the program have together: a "section", and where it
+# is to be seen. A copy needs its handle, so there is a list of them: the
+# address, the size and the handle of each. 0: there is not so much memory.
+alloc os_views := 0
+alloc os_views_n := 0
+alloc os_views_cap := 0
+
+proc os_share(size) {
+    if os_views_n == os_views_cap {
+        alloc cap := os_views_cap * 2 + 16
+        alloc bigger := rt_alloc(cap * 24)
+        __memcpy(bigger, os_views, os_views_n * 24)
+        if os_views != 0 {
+            rt_free(os_views, os_views_cap * 24)
+        }
+        os_views := bigger
+        os_views_cap := cap
+    }
+    # PAGE_READWRITE, then FILE_MAP_WRITE | FILE_MAP_READ
+    alloc h := __wincall6(__import("kernel32.dll!CreateFileMappingW"), -1, 0, 4, size >> 32, os_u32(size), 0)
+    if h == 0 and rt_spare_empty() {
+        h := __wincall6(__import("kernel32.dll!CreateFileMappingW"), -1, 0, 4, size >> 32, os_u32(size), 0)
+    }
+    alloc p := 0
+    if h != 0 {
+        p := __wincall6(__import("kernel32.dll!MapViewOfFileEx"), h, 6, 0, 0, size, os_room_next(size))
+        if p == 0 {
+            p := __wincall6(__import("kernel32.dll!MapViewOfFileEx"), h, 6, 0, 0, size, 0)
+        }
+    }
+    if p == 0 {
+        if h != 0 { __wincall1(__import("kernel32.dll!CloseHandle"), h) }
+        return 0
+    }
+    alloc e := os_views + os_views_n * 24
+    __poke64(e, p)
+    __poke64(e + 8, size)
+    __poke64(e + 16, h)
+    os_views_n := os_views_n + 1
+    return p
+}
+
+proc os_heap(size) { return os_alloc(size) }
+
+proc os_regrow(p, size, more, large) { return 0 }
+
+proc os_free(p, size) {
+    __wincall3(__import("kernel32.dll!VirtualFree"), p, 0, 32768)
+    return 0
+}
+
+proc os_unshare(p, size) {
+    alloc e := os_views
+    alloc end := e + os_views_n * 24
+    loop e < end {
+        if __peek64(e) == p {
+            __wincall1(__import("kernel32.dll!UnmapViewOfFile"), p)
+            __wincall1(__import("kernel32.dll!CloseHandle"), __peek64(e + 16))
+            __memcpy(e, end - 24, 24)
+            os_views_n := os_views_n - 1
+            return 0
+        }
+        e := e + 24
+    }
+    return 0
+}
+
+# Memory that programs find by a number is a thing of Unix.
+proc os_segment_make(n) {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+proc os_segment_open(id, size) {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+proc os_segment_remove(id) {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+# From now on the pages can be run and not written. 0 if the system says
+# no.
+# Only Linux programs need this, for shared libraries.
+proc os_exec_image(p, n, name) {
+    return -1
+}
+
+# An ARM processor has to be told that there are new instructions, and on Windows
+# that is for the system to do.
+proc os_new_code(p, size) {
+    if OS_ARM64 { __wincall3(__import("kernel32.dll!FlushInstructionCache"), -1, p, size) }
+    return 0
+}
+
+proc os_make_code(p, size) {
+    os_new_code(p, size)
+    # PAGE_EXECUTE_READ
+    return os_u32(__wincall4(__import("kernel32.dll!VirtualProtect"), p, size, 32, os_scratch)) != 0
+}
+
+# Called first of all.
+proc os_init() {
+    os_scratch := os_alloc(4096)
+
+    # Windows starts a program with an x87 that rounds everything to 53
+    # bits. sin, pow and the like count on all 64.
+    if OS_ARM64 == 0 { __fninit() }
+
+    # The stack was reserved in one piece when the process started (64
+    # MiB, asked for in the header of the executable); the system says
+    # where the reservation ends. Generated code compares the stack
+    # pointer with rt_stack_limit on entry to every proc.
+    alloc sp := rt_entry_rsp
+    alloc mbi := os_scratch + 1024
+    if __wincall3(__import("kernel32.dll!VirtualQuery"), sp, mbi, 48) != 0 {
+        alloc low := __peek64(mbi + 8)
+        alloc size := sp - low
+        alloc reserve := 1048576
+        if size < 4194304 {
+            reserve := size >> 2
+        }
+        rt_stack_limit := low + reserve
+    }
+
+    # Windows Terminal reads ANSI escapes already; the classic console
+    # has to be asked. Fails harmlessly on a pipe.
+    alloc fd := 1
+    loop fd <= 2 {
+        alloc h := os_handle(fd)
+        if os_u32(__wincall2(__import("kernel32.dll!GetConsoleMode"), h, os_scratch)) != 0 {
+            __wincall2(__import("kernel32.dll!SetConsoleMode"), h, __peek32(os_scratch) | 4)
+        }
+        fd := fd + 1
+    }
+    # Strings are written as UTF-8 bytes, so the console must decode
+    # UTF-8. The code page belongs to the console, not to this process:
+    # os_exit puts the old one back.
+    alloc cp := os_u32(__wincall0(__import("kernel32.dll!GetConsoleOutputCP")))
+    if cp != 0 and cp != CP_UTF8 {
+        if os_u32(__wincall1(__import("kernel32.dll!SetConsoleOutputCP"), CP_UTF8)) != 0 {
+            os_saved_cp := cp
+        }
+    }
+    return 0
+}
+
+# Split the command line into arguments the way the C runtime and
+# CommandLineToArgvW do: blanks separate, double quotes group, and a
+# run of backslashes before a quote halves, an odd one escaping it.
+proc os_args_init() {
+    os_args := rt_list_new()
+    alloc line := os_utf8(__wincall0(__import("kernel32.dll!GetCommandLineW")))
+    alloc p := line + S_DATA
+    alloc n := __peek64(line + S_BYTES)
+    alloc i := 0
+    alloc first := 1
+    loop i < n {
+        loop i < n and (__peek8(p + i) == 32 or __peek8(p + i) == 9) {
+            i := i + 1
+        }
+        if i >= n and first == 0 {
+            break
+        }
+        alloc b := rt_buf_new()
+        if first {
+            # The program name: a quoted part runs to the next quote,
+            # with no escapes.
+            if i < n and __peek8(p + i) == 34 {
+                i := i + 1
+                loop i < n and __peek8(p + i) != 34 {
+                    rt_buf_byte(b, __peek8(p + i))
+                    i := i + 1
+                }
+                if i < n {
+                    i := i + 1
+                }
+            }
+            loop i < n and __peek8(p + i) != 32 and __peek8(p + i) != 9 {
+                rt_buf_byte(b, __peek8(p + i))
+                i := i + 1
+            }
+            first := 0
+        } else {
+            alloc quoted := 0
+            loop i < n {
+                alloc c := __peek8(p + i)
+                if quoted == 0 and (c == 32 or c == 9) {
+                    break
+                }
+                if c == 92 {
+                    alloc slashes := 0
+                    loop i < n and __peek8(p + i) == 92 {
+                        slashes := slashes + 1
+                        i := i + 1
+                    }
+                    if i < n and __peek8(p + i) == 34 {
+                        alloc k := 0
+                        loop k < slashes // 2 {
+                            rt_buf_byte(b, 92)
+                            k := k + 1
+                        }
+                        if (slashes & 1) != 0 {
+                            rt_buf_byte(b, 34)
+                            i := i + 1
+                        }
+                    } else {
+                        alloc k := 0
+                        loop k < slashes {
+                            rt_buf_byte(b, 92)
+                            k := k + 1
+                        }
+                    }
+                } elif c == 34 {
+                    if quoted and i + 1 < n and __peek8(p + i + 1) == 34 {
+                        rt_buf_byte(b, 34)
+                        i := i + 2
+                    } else {
+                        quoted := quoted == 0
+                        i := i + 1
+                    }
+                } else {
+                    rt_buf_byte(b, c)
+                    i := i + 1
+                }
+            }
+        }
+        rt_list_push(os_args, T_STR, rt_buf_finish(b))
+    }
+    rt_drop(T_STR, line)
+    return 0
+}
+
+proc os_argc() {
+    if os_args == 0 {
+        os_args_init()
+    }
+    return __peek64(os_args + L_LEN)
+}
+
+# Argument i as an owned string.
+proc os_arg(i) {
+    alloc s := __peek64(__peek64(os_args + L_ITEMS) + i * 16)
+    __poke64(s, __peek64(s) + 1)
+    return s
+}
+
+# The working directory as an owned string.
+proc os_getcwd() {
+    alloc n := os_u32(__wincall2(__import("kernel32.dll!GetCurrentDirectoryW"), 0, 0))
+    if n == 0 {
+        return "."
+    }
+    alloc w := os_tmp(n * 2 + 2)
+    __poke16(w, 0)
+    __wincall2(__import("kernel32.dll!GetCurrentDirectoryW"), n, w)
+    alloc s := os_utf8(w)
+    os_tmp_free(w)
+    return s
+}
+
+# --- files -----------------------------------------------------------------
+
+# What the system says about error `code`.
+proc os_err_text(code) {
+    if code == 2 { return "The system cannot find the file specified." }
+    if code == 3 { return "The system cannot find the path specified." }
+    if code == 5 { return "Access is denied." }
+    if code == 6 { return "The handle is invalid." }
+    if code == 8 { return "Not enough memory resources are available to process this command." }
+    if code == 19 { return "The media is write protected." }
+    if code == 32 { return "The process cannot access the file because it is being used by another process." }
+    if code == 50 { return "The request is not supported." }
+    if code == 80 { return "The file exists." }
+    if code == 87 { return "The parameter is incorrect." }
+    if code == 109 { return "The pipe has been ended." }
+    if code == 112 { return "There is not enough space on the disk." }
+    if code == 123 { return "The filename, directory name, or volume label syntax is incorrect." }
+    if code == 145 { return "The directory is not empty." }
+    if code == 183 { return "Cannot create a file when that file already exists." }
+    if code == 193 { return "This is not a valid Win32 application." }
+    if code == 206 { return "The filename or extension is too long." }
+    if code == 267 { return "The directory name is invalid." }
+    if code == 336 { return "An operation is not supported on a directory." }
+    if code == 1314 { return "A required privilege is not held by the client." }
+    if code == 4390 { return "The file or directory is not a reparse point." }
+    if code == 10004 { return "A blocking operation was interrupted." }
+    if code == 10013 { return "An attempt was made to access a socket in a way forbidden by its access permissions." }
+    if code == 10024 { return "Too many open sockets." }
+    if code == 10035 { return "A non-blocking socket operation could not be completed immediately." }
+    if code == 10038 { return "An operation was attempted on something that is not a socket." }
+    if code == 10040 { return "A message sent on a datagram socket was larger than the internal message buffer." }
+    if code == 10047 { return "An address incompatible with the requested protocol was used." }
+    if code == 10048 { return "Only one usage of each socket address is normally permitted." }
+    if code == 10049 { return "The requested address is not valid in its context." }
+    if code == 10051 { return "A socket operation was attempted to an unreachable network." }
+    if code == 10053 { return "An established connection was aborted by the software in your host machine." }
+    if code == 10054 { return "An existing connection was forcibly closed by the remote host." }
+    if code == 10060 { return "A connection attempt failed because the connected party did not properly respond." }
+    if code == 10061 { return "No connection could be made because the target machine actively refused it." }
+    if code == 11001 { return "No such host is known." }
+    if code == 11002 { return "No answer from a name server." }
+    return "error"
+}
+
+# What a program would act on when the system says `code`: see linux.omg.
+proc os_err_part(code) {
+    if code < 0 { return "NotFound" }                 # os_path_why
+    if code == 2 or code == 3 or code == 15 or code == 53 or code == 67 or code == 123 or code == 126 or code == 161 { return "NotFound" }
+    if code == 21 or code == 127 or code == 1168 or code == 11001 or code == 11004 { return "NotFound" }      # 21: no disc in the drive
+    if code == 80 or code == 183 { return "Exists" }
+    if code == 5 or code == ERROR_WRITE_PROTECT or code == 740 or code == 1314 or code == 10013 { return "Denied" }
+    if code == 65 or code == 86 or code == 1326 { return "Denied" }                         # a share and its password
+    if code == 225 or code == 1260 or code == 4551 { return "Denied" }                     # the virus scanner or a rule keeps a program from starting
+    if code == ERROR_DIRECTORY or code == EISDIR or code == ERROR_CANT_ACCESS_FILE or code == 193 or code == 216 { return "WrongKind" }       # 193, 216: no program
+    if code == 145 { return "NotEmpty" }
+    if os_is_full(code) or code == 1295 { return "Full" }
+    if code == 32 or code == 33 or code == 170 or code == 231 or code == 303 or code == 1224 or code == E_ADDR_IN_USE { return "Busy" }
+    if code == 17 { return "OtherDisk" }
+    if code == 4 or code == 8 or code == 14 or code == 1450 or code == 1455 or code == 1816 or code == 10024 or code == 10055 { return "Limit" }
+    if code == 1225 or code == E_REFUSED { return "Refused" }
+    if code == ERROR_BROKEN_PIPE or code == 64 or code == 232 or code == 233 or code == 1236 { return "Closed" }
+    if code == 10052 or code == 10053 or code == 10054 or code == 10057 or code == 10058 { return "Closed" }
+    if code == 1231 or code == 1232 or code == 10049 or code == 10050 or code == 10051 or code == 10064 or code == 10065 { return "Unreachable" }
+    if code == 121 or code == 1460 or code == 10060 or code == 11002 { return "Timeout" }
+    if code == 23 or code == 55 or code == 1117 or code == 1167 or code == 1392 or code == 1393 { return "Damaged" }  # 55, 1167: pulled out
+    if code == 1 or code == ERROR_NOT_SUPPORTED or code == 120 or code == 10043 or code == 10045 or code == 10046 or code == 10047 { return "Unsupported" }
+    return ""
+}
+
+proc os_is_abs(path) {
+    alloc c := __peek8(path + S_DATA)
+    if c == 47 or c == 92 {
+        return 1
+    }
+    return __peek64(path + S_BYTES) >= 2 and __peek8(path + S_DATA + 1) == 58
+}
+
+# Every call here that takes a path also takes the folder in which the path
+# starts: OS_HERE, or the handle of an open one. With such a folder a link
+# at the path is not followed. The path itself is whole in both cases,
+# because these calls of Windows know no folder to start from.
+alloc OS_HERE := -100
+alloc OS_PATH_MAX := 32000
+alloc OS_BACKSLASH := 1                    # \ goes between names, too
+
+# The path of a name in an open folder, or 0. Owned. The handle does not
+# let anybody rename or remove the folder or one that it is in, so what
+# Windows says of its place holds until it is closed.
+proc os_in_folder(at, name) {
+    alloc n := os_u32(__wincall4(__import("kernel32.dll!GetFinalPathNameByHandleW"), at, 0, 0, 0))
+    if n == 0 {
+        return 0
+    }
+    alloc w := os_tmp(n * 2 + 2)
+    n := os_u32(__wincall4(__import("kernel32.dll!GetFinalPathNameByHandleW"), at, w, n, 0))
+    alloc dir := os_utf8(w)
+    alloc last := n == 0 ? 0 : __peek16(w + n * 2 - 2)
+    os_tmp_free(w)
+    if n == 0 {
+        rt_drop(T_STR, dir)
+        return 0
+    }
+    # A path of this sort, which begins with \\?\, is taken as it stands:
+    # "." would be a name like any other.
+    if rt_str_eq(name, ".") {
+        return dir
+    }
+    alloc b := rt_buf_new()
+    rt_buf_str(b, dir)
+    if last != 92 {
+        rt_buf_byte(b, 92)
+    }
+    rt_buf_str(b, name)
+    rt_drop(T_STR, dir)
+    return rt_buf_finish(b)
+}
+
+# Is there a link, or a directory mounted, that must not be followed?
+proc os_link_there(at, path) {
+    if at == OS_HERE {
+        return 0
+    }
+    alloc a := os_attrs(path + S_DATA)
+    if a < 0 or (a & 1024) == 0 {          # FILE_ATTRIBUTE_REPARSE_POINT
+        return 0
+    }
+    alloc cell := rt_alloc(INFO_SIZE)
+    alloc link := os_info(at, path, 0, cell) == 0 and __peek64(cell) == INFO_LINK
+    rt_free(cell, INFO_SIZE)
+    return link
+}
+
+# Open a folder for names in it. It is opened to be listed, which others
+# may do as well, but not to rename or remove it.
+proc os_open_dir(at, path) {
+    if os_is_dir(at, path) == 0 {
+        return os_attrs(path + S_DATA) < 0 ? 0 - ENOENT : 0 - ERROR_DIRECTORY
+    }
+    alloc w := os_wide(path + S_DATA)
+    # FILE_LIST_DIRECTORY, and FILE_FLAG_BACKUP_SEMANTICS for a directory
+    alloc h := __wincall7(__import("kernel32.dll!CreateFileW"), w, 1, 3, 0, 3, 33554432 | os_no_follow(at), 0)
+    os_tmp_free(w)
+    if h == -1 or h == 0 {
+        return 0 - os_last_error()
+    }
+    return h
+}
+
+# FILE_FLAG_OPEN_REPARSE_POINT where links are not to be followed.
+proc os_no_follow(at) {
+    return at == OS_HERE ? 0 : 2097152
+}
+
+# Open a file: kind 0 to read, 1 to write from empty, 2 to append,
+# 3 to read and write, 4 to read and write from empty, 5 to write a file
+# that must not be there yet, 6 to read and write such a one.
+proc os_open(at, path, kind, allowed) {
+    if os_link_there(at, path) {
+        return kind >= 5 ? 0 - EEXIST : 0 - ERROR_CANT_ACCESS_FILE
+    }
+    alloc access := 2147483648             # GENERIC_READ
+    alloc how := 3                         # OPEN_EXISTING
+    if kind == 1 {
+        access := 1073741824               # GENERIC_WRITE
+        how := 2                           # CREATE_ALWAYS
+    }
+    if kind == 2 {
+        access := 4                        # FILE_APPEND_DATA
+        how := 4                           # OPEN_ALWAYS
+    }
+    if kind == 3 {
+        access := 3221225472
+    }
+    if kind == 4 {
+        access := 3221225472
+        how := 2
+    }
+    if kind >= 5 {
+        access := kind == 6 ? 3221225472 : 1073741824
+        how := 1                           # CREATE_NEW
+    }
+    alloc w := os_wide(path + S_DATA)
+    # Share with readers, writers and deleters; FILE_ATTRIBUTE_NORMAL.
+    alloc h := __wincall7(__import("kernel32.dll!CreateFileW"), w, access, 7, 0, how, 128 | os_no_follow(at), 0)
+    alloc e := os_last_error()
+    # For a folder it says no more than that access is denied.
+    if (h == -1 or h == 0) and e == EPERM {
+        alloc attrs := os_u32(__wincall1(__import("kernel32.dll!GetFileAttributesW"), w))
+        if attrs != 4294967295 and attrs & 16 { e := EISDIR }
+    }
+    os_tmp_free(w)
+    if h == -1 or h == 0 {
+        return 0 - e
+    }
+    return h
+}
+
+# Another handle for one of the first three streams, or minus the error
+# code. A stream that goes the other way than `kind` fails when used.
+proc os_own_stream(which, kind) {
+    if which > 2 {
+        return 0 - 2                       # ERROR_FILE_NOT_FOUND
+    }
+    alloc h := os_dup(os_handle(which))
+    if h < 0 {
+        return h
+    }
+    return os_inherit(h, 0)
+}
+
+# Users have no numbers on Windows, and a file is not given to one of
+# them without more rights than programs have.
+alloc os_user_size := 0
+proc os_user_ids() {
+    return 0
+}
+
+proc os_set_owner(at, path, uid, gid) {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+proc os_peer_user(s, out) {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+# Windows has no permissions that new files do not get.
+proc os_umask(mask) {
+    return 0
+}
+
+proc os_close(fd) {
+    __wincall1(__import("kernel32.dll!CloseHandle"), fd)
+    return 0
+}
+
+proc os_close_lost(code) {
+    return 1
+}
+
+# Read up to n bytes: the count, 0 at the end, or minus the error code.
+proc os_read(fd, p, n) {
+    alloc h := os_handle(fd)
+    if fd == 0 and os_u32(__wincall2(__import("kernel32.dll!GetConsoleMode"), h, os_scratch)) != 0 {
+        return os_con_read(h, p, n)
+    }
+    alloc cell := os_scratch + 16
+    if n > 1073741824 {
+        n := 1073741824
+    }
+    __poke32(cell, 0)
+    if os_u32(__wincall5(__import("kernel32.dll!ReadFile"), h, p, n, cell, 0)) == 0 {
+        alloc e := os_last_error()
+        if e == ERROR_BROKEN_PIPE {
+            return 0
+        }
+        return 0 - e
+    }
+    return __peek32(cell)
+}
+
+proc os_stdin_read(p, n) {
+    return os_read(0, p, n)
+}
+
+proc os_seek_from(fd, off, whence) {
+    alloc cell := os_scratch + 24
+    if os_u32(__wincall4(__import("kernel32.dll!SetFilePointerEx"), fd, off, cell, whence)) == 0 {
+        return 0 - os_last_error()
+    }
+    return __peek64(cell)
+}
+
+proc os_seek(fd, off) {
+    return os_seek_from(fd, off, 0)
+}
+
+proc os_tell(fd) {
+    return os_seek_from(fd, 0, 1)
+}
+
+# The attributes of a path, or -1 when there is nothing there.
+proc os_attrs(cpath) {
+    alloc w := os_wide(cpath)
+    alloc a := os_u32(__wincall1(__import("kernel32.dll!GetFileAttributesW"), w))
+    os_tmp_free(w)
+    if a == 4294967295 {
+        return -1
+    }
+    return a
+}
+
+# The size of a path in bytes and the time it was last written, in
+# milliseconds since 1970, into the two words at `out`. Returns 0, or
+# minus the error code.
+proc os_stat(at, path, out) {
+    alloc w := os_wide(path + S_DATA)
+    alloc data := os_tmp(40)
+    # GetFileExInfoStandard fills in a WIN32_FILE_ATTRIBUTE_DATA: the
+    # time of the last write at 20, the size at 28 (high) and 32 (low).
+    alloc ok := os_u32(__wincall3(__import("kernel32.dll!GetFileAttributesExW"), w, 0, data))
+    alloc r := 0
+    if ok == 0 {
+        r := 0 - os_last_error()
+    } else {
+        __poke64(out, (os_u32(__peek32(data + 28)) << 32) | os_u32(__peek32(data + 32)))
+        __poke64(out + 8, (__peek64(data + 20) - 116444736000000000) // 10000)
+    }
+    os_tmp_free(data)
+    os_tmp_free(w)
+    return r
+}
+
+# A time of Windows in milliseconds since 1970.
+proc os_filetime_ms(at) {
+    return (__peek64(at) - 116444736000000000) // 10000
+}
+
+# What only an open file tells: how many names it has, the volume it is on,
+# its number there, the room it takes and when anything of it changed. It is
+# opened to be looked at (access 0), not to be read. Where even that is
+# refused, what os_info has put there stays.
+proc os_info_open(w, follow, out) {
+    alloc flags := 33554432                # FILE_FLAG_BACKUP_SEMANTICS
+    if not follow {
+        flags := flags | 2097152           # FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    alloc h := __wincall7(__import("kernel32.dll!CreateFileW"), w, 0, 7, 0, 3, flags, 0)
+    if h == -1 or h == 0 {
+        return 0
+    }
+    alloc data := os_tmp(64)
+    if os_u32(__wincall2(__import("kernel32.dll!GetFileInformationByHandle"), h, data)) != 0 {
+        __poke64(out + 48, os_u32(__peek32(data + 40)))
+        __poke64(out + 56, os_u32(__peek32(data + 28)))
+        __poke64(out + 64, (os_u32(__peek32(data + 44)) << 32) | os_u32(__peek32(data + 48)))
+    }
+    alloc ex := __import("kernel32.dll!GetFileInformationByHandleEx")
+    if os_u32(__wincall4(ex, h, 1, data, 24)) != 0 {       # FileStandardInfo
+        __poke64(out + 72, __peek64(data) // 512)
+    }
+    if os_u32(__wincall4(ex, h, 0, data, 40)) != 0 {       # FileBasicInfo
+        if __peek64(data + 24) > 0 {
+            __poke64(out + 88, os_filetime_ms(data + 24))
+        }
+    }
+    os_tmp_free(data)
+    os_close(h)
+    return 0
+}
+
+# What is at a path, into the words at `out` (INFO_SIZE says which).
+# Returns 0, or minus the error code. The one permission of this sort that
+# Windows keeps is the one to write; the others are always there.
+proc os_info(at, path, follow, out) {
+    alloc w := os_wide(path + S_DATA)
+    alloc data := os_tmp(592)              # a WIN32_FIND_DATAW is the largest
+    alloc r := 0
+    alloc size := 28
+    if os_u32(__wincall3(__import("kernel32.dll!GetFileAttributesExW"), w, 0, data)) == 0 {
+        r := 0 - os_last_error()
+    }
+    alloc attrs := os_u32(__peek32(data))
+    alloc link := 0
+    if r == 0 and attrs & 1024 {           # FILE_ATTRIBUTE_REPARSE_POINT
+        if follow {
+            # Only the attributes (access 0), and FILE_FLAG_BACKUP_SEMANTICS
+            # for directories.
+            alloc h := __wincall7(__import("kernel32.dll!CreateFileW"), w, 0, 7, 0, 3, 33554432, 0)
+            if h == -1 or h == 0 {
+                r := 0 - os_last_error()
+            } else {
+                if os_u32(__wincall2(__import("kernel32.dll!GetFileInformationByHandle"), h, data)) == 0 {
+                    r := 0 - os_last_error()
+                }
+                os_close(h)
+                size := 32
+                attrs := os_u32(__peek32(data))
+            }
+        } else {
+            # A link or a directory mounted here is one; a file that is
+            # kept elsewhere until it is needed is not.
+            alloc f := __wincall2(__import("kernel32.dll!FindFirstFileW"), w, data)
+            if f != -1 {
+                __wincall1(__import("kernel32.dll!FindClose"), f)
+                alloc tag := os_u32(__peek32(data + 36))
+                link := tag == 2684354572 or tag == 2684354563
+            }
+        }
+    }
+    if r == 0 {
+        alloc kind := INFO_FILE
+        alloc mode := 438                  # rw-rw-rw-
+        if attrs & 16 {                    # FILE_ATTRIBUTE_DIRECTORY
+            kind := INFO_DIR
+            mode := 511
+        }
+        if attrs & 1 {                     # FILE_ATTRIBUTE_READONLY
+            mode := mode & 365
+        }
+        if link {
+            kind := INFO_LINK
+        }
+        __poke64(out, kind)
+        __poke64(out + 8, (os_u32(__peek32(data + size)) << 32) | os_u32(__peek32(data + size + 4)))
+        __poke64(out + 16, os_filetime_ms(data + 20))
+        __poke64(out + 24, mode)
+        __poke64(out + 32, 0)              # Windows has no numbers for these
+        __poke64(out + 40, 0)
+        __poke64(out + 48, 1)
+        __poke64(out + 56, 0)
+        __poke64(out + 64, 0)
+        __poke64(out + 72, (__peek64(out + 8) + 511) // 512)
+        __poke64(out + 80, os_filetime_ms(data + 12))
+        __poke64(out + 88, __peek64(out + 16))
+        __poke64(out + 96, 0)
+        __poke64(out + 104, 4096)          # a page: what Windows writes at once
+        os_info_open(w, follow, out)
+    }
+    os_tmp_free(data)
+    os_tmp_free(w)
+    return r
+}
+
+alloc os_link_text := 0
+
+# The text of the link at a path into os_link_text. 0, or minus the error
+# code.
+proc os_link_read(at, path) {
+    alloc w := os_wide(path + S_DATA)
+    # FILE_FLAG_OPEN_REPARSE_POINT: the link itself, and BACKUP_SEMANTICS
+    # for one that leads to a directory.
+    alloc h := __wincall7(__import("kernel32.dll!CreateFileW"), w, 0, 7, 0, 3, 35651584, 0)
+    alloc r := 0
+    if h == -1 or h == 0 {
+        r := 0 - os_last_error()
+        os_tmp_free(w)
+        return r
+    }
+    os_tmp_free(w)
+    alloc data := os_tmp(16384)            # the largest reparse point
+    alloc cell := os_scratch + 40
+    # FSCTL_GET_REPARSE_POINT
+    if os_u32(__wincall8(__import("kernel32.dll!DeviceIoControl"), h, 589992, 0, 0, data, 16384, cell, 0)) == 0 {
+        r := 0 - os_last_error()
+    } else {
+        # The kind, two lengths, then where the name for the system and
+        # the one for people are in the text behind.
+        alloc tag := os_u32(__peek32(data))
+        alloc text := data + 16
+        if tag == 2684354572 {             # a symbolic link has flags first
+            text := data + 20
+        }
+        if tag == 2684354572 or tag == 2684354563 {
+            alloc at := __peek16(data + 12)
+            alloc n := __peek16(data + 14)
+            if n == 0 {
+                at := __peek16(data + 8)
+                n := __peek16(data + 10)
+            }
+            __poke16(text + at + n, 0)
+            os_link_text := os_utf8(text + at)
+        } else {
+            r := 0 - E_NO_LINK
+        }
+    }
+    os_tmp_free(data)
+    os_close(h)
+    return r
+}
+
+# Windows wants to know whether a link will lead to a directory. Making
+# one takes a permission, or the developer mode of Windows 10 and later.
+proc os_link_make(target, at, path) {
+    alloc flags := 2                       # ..._ALLOW_UNPRIVILEGED_CREATE
+    alloc whole := target
+    rt_inc(T_STR, target)
+    if os_is_abs(target) == 0 {
+        alloc p := path + S_DATA
+        alloc n := __peek64(path + S_BYTES)
+        loop n > 0 and __peek8(p + n - 1) != 92 and __peek8(p + n - 1) != 47 {
+            n := n - 1
+        }
+        alloc dir := rt_str_from(p, n)
+        rt_drop(T_STR, whole)
+        whole := rt_str_concat(dir, target)
+        rt_drop(T_STR, dir)
+    }
+    if os_is_dir(OS_HERE, whole) {
+        flags := 3
+    }
+    rt_drop(T_STR, whole)
+    alloc wt := os_wide(target + S_DATA)
+    alloc p := wt
+    loop __peek16(p) != 0 {
+        if __peek16(p) == 47 {
+            __poke16(p, 92)                # a link knows only \
+        }
+        p := p + 2
+    }
+    alloc w := os_wide(path + S_DATA)
+    alloc r := 0
+    if (os_u32(__wincall3(__import("kernel32.dll!CreateSymbolicLinkW"), w, wt, flags)) & 255) == 0 {
+        r := 0 - os_last_error()
+    }
+    os_tmp_free(w)
+    os_tmp_free(wt)
+    return r
+}
+
+proc os_link_hard(from, old, at, path) {
+    alloc w := os_wide(old + S_DATA)
+    alloc wn := os_wide(path + S_DATA)
+    alloc r := 0
+    if (os_u32(__wincall3(__import("kernel32.dll!CreateHardLinkW"), wn, w, 0)) & 255) == 0 {
+        r := 0 - os_last_error()
+    }
+    os_tmp_free(wn)
+    os_tmp_free(w)
+    return r
+}
+
+proc os_fifo_make(at, path, allowed) {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+# What a program wrote. The names in a folder are in the journal of NTFS,
+# and there is nothing that a program could wait for.
+proc os_sync(h, folder) {
+    if folder == 0 and os_u32(__wincall1(__import("kernel32.dll!FlushFileBuffers"), h)) == 0 {
+        return 0 - os_last_error()
+    }
+    return 0
+}
+
+proc os_sync_all() {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+proc os_truncate(h, size) {
+    alloc cell := os_scratch + 40
+    __poke64(cell, size)
+    # FileEndOfFileInfo
+    if os_u32(__wincall4(__import("kernel32.dll!SetFileInformationByHandle"), h, 6, cell, 8)) != 0 { return 0 }
+    alloc why := os_last_error()
+    # A file that was opened to append has the right to do that and no other. If something
+    # can be written through `h` (nothing, here), the same file is opened once more to write.
+    if why != 5 or os_u32(__wincall5(__import("kernel32.dll!WriteFile"), h, cell, 0, cell + 8, 0)) == 0 {
+        return 0 - why                     # ERROR_ACCESS_DENIED
+    }
+    alloc again := __wincall4(__import("kernel32.dll!ReOpenFile"), h, 1073741824, 7, 0)
+    if again == -1 or again == 0 { return 0 - os_last_error() }
+    alloc r := 0
+    if os_u32(__wincall4(__import("kernel32.dll!SetFileInformationByHandle"), again, 6, cell, 8)) == 0 {
+        r := 0 - os_last_error()
+    }
+    __wincall1(__import("kernel32.dll!CloseHandle"), again)
+    return r
+}
+
+proc os_nice(pid) {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+proc os_nice_set(pid, nice) {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+proc os_limit(which, new, before) {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+# A program that is running cannot give up its rights here.
+proc os_confine() {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+# When a file was read and written last, in ms since 1970; TIME_KEEP leaves
+# one of them. With `follow` what a link leads to, but not in a folder.
+proc os_set_times(at, path, read, written, follow) {
+    alloc w := os_wide(path + S_DATA)
+    # FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS for a directory
+    alloc flags := 33554432 | (follow ? os_no_follow(at) : 2097152)
+    alloc h := __wincall7(__import("kernel32.dll!CreateFileW"), w, 256, 7, 0, 3, flags, 0)
+    alloc r := 0
+    if h == -1 or h == 0 {
+        r := 0 - os_last_error()
+        os_tmp_free(w)
+        return r
+    }
+    os_tmp_free(w)
+    alloc cell := os_scratch + 40
+    __poke64(cell, read * 10000 + 116444736000000000)
+    __poke64(cell + 8, written * 10000 + 116444736000000000)
+    alloc first := read == TIME_KEEP ? 0 : cell
+    alloc second := written == TIME_KEEP ? 0 : cell + 8
+    if os_u32(__wincall4(__import("kernel32.dll!SetFileTime"), h, 0, first, second)) == 0 {
+        r := 0 - os_last_error()
+    }
+    os_close(h)
+    return r
+}
+
+# The settings of a terminal, see linux.omg: a console has other ones.
+alloc TERMIOS_ROOM := 64
+alloc TERMIOS_CHARS := 17
+alloc TERMIOS_MANY := 19
+
+proc os_terminal_open(at, path) {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+proc os_terminal_get(fd, t) {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+proc os_terminal_set(fd, t) {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+# The rows of the console that stream n is, times 2 to the 32, and its
+# columns; -1 when it is no console. The one for input does not know, so
+# the one that is on the screen is asked.
+proc os_terminal_size(n) {
+    alloc own := os_pty_find(n)
+    if own != 0 {
+        return __peek64(own + PTY_SHAPE)
+    }
+    alloc info := os_tmp(24)
+    alloc h := os_handle(n)
+    alloc r := -1
+    if n == 0 {
+        if os_u32(__wincall2(__import("kernel32.dll!GetConsoleMode"), h, info)) == 0 {
+            os_tmp_free(info)
+            return -1
+        }
+        alloc name := os_wide("CONOUT$" + S_DATA)
+        h := __wincall7(__import("kernel32.dll!CreateFileW"), name, 3221225472, 3, 0, 3, 0, 0)
+        os_tmp_free(name)
+    }
+    # CONSOLE_SCREEN_BUFFER_INFO: from [10] on the part that can be seen,
+    # as left, top, right and bottom, 16 bits each
+    if os_u32(__wincall2(__import("kernel32.dll!GetConsoleScreenBufferInfo"), h, info)) != 0 {
+        alloc cols := (__peek16(info + 14) - __peek16(info + 10) + 1) & 65535
+        alloc rows := (__peek16(info + 16) - __peek16(info + 12) + 1) & 65535
+        r := (rows << 32) | cols
+    }
+    if n == 0 {
+        os_close(h)
+    }
+    os_tmp_free(info)
+    return r
+}
+
+# The bytes in all, in use, and free for this user, of the disk that a
+# path is on, the files it can hold and can still take (0: Windows has no
+# such limit), and the size of its blocks, into the six words at `out`.
+# Returns 0, or minus the error code.
+proc os_disk_space(at, path, out) {
+    alloc w := os_wide(path + S_DATA)
+    alloc a := os_u32(__wincall1(__import("kernel32.dll!GetFileAttributesW"), w))
+    if a == 4294967295 {
+        alloc e := os_last_error()
+        os_tmp_free(w)
+        return 0 - e
+    }
+    if (a & 16) == 0 {
+        # Only a directory can be asked: take the one that the file is in.
+        alloc end := w
+        alloc p := w
+        loop __peek16(p) != 0 {
+            if __peek16(p) == 92 or __peek16(p) == 47 {
+                end := p + 2
+            }
+            p := p + 2
+        }
+        __poke16(end, 0)
+    }
+    alloc r := 0
+    if os_u32(__wincall4(__import("kernel32.dll!GetDiskFreeSpaceExW"), w, out + 16, out, out + 8)) == 0 {
+        r := 0 - os_last_error()
+    } else {
+        __poke64(out + 8, __peek64(out) - __peek64(out + 8))
+        __poke64(out + 24, 0)
+        __poke64(out + 32, 0)
+        __poke64(out + 40, 0)
+        alloc n := os_tmp(16)              # sectors in a cluster, bytes in a sector
+        if os_u32(__wincall5(__import("kernel32.dll!GetDiskFreeSpaceW"), w, n, n + 4, n + 8, n + 12)) != 0 {
+            __poke64(out + 40, os_u32(__peek32(n)) * os_u32(__peek32(n + 4)))
+        }
+        os_tmp_free(n)
+    }
+    os_tmp_free(w)
+    return r
+}
+
+# Does an error of os_info say that there is nothing? (No such file, no
+# such path, a name that cannot be, no such network path.)
+proc os_not_there(r) {
+    return r == -2 or r == -3 or r == -123 or r == -53 or r == -67
+}
+
+proc os_exists(at, path) {
+    return os_attrs(path + S_DATA) >= 0
+}
+
+# Why something about a path failed: see linux.omg. Here it is a folder to start
+# a program in that is not there, of which the system says that it is none.
+proc os_path_why(at, path, code) {
+    return code == ERROR_DIRECTORY and os_exists(at, path) == 0 ? 0 - code : code
+}
+
+proc os_is_dir(at, path) {
+    alloc a := os_attrs(path + S_DATA)
+    return a >= 0 and (a & 16) != 0 and os_link_there(at, path) == 0
+}
+
+# Append the names in a directory to `list`, leaving out . and ..
+proc os_list_dir(at, path, list) {
+    if os_link_there(at, path) {
+        return 0 - ERROR_DIRECTORY
+    }
+    alloc b := rt_buf_new()
+    rt_buf_str(b, path)
+    alloc n := __peek64(path + S_BYTES)
+    if n > 0 and __peek8(path + S_DATA + n - 1) != 47 and __peek8(path + S_DATA + n - 1) != 92 {
+        rt_buf_byte(b, 92)
+    }
+    rt_buf_byte(b, 42)
+    alloc pattern := rt_buf_finish(b)
+    alloc w := os_wide(pattern + S_DATA)
+    rt_drop(T_STR, pattern)
+    alloc data := os_tmp(608)              # WIN32_FIND_DATAW
+    alloc find := __wincall2(__import("kernel32.dll!FindFirstFileW"), w, data)
+    os_tmp_free(w)
+    if find == -1 {
+        alloc e := os_last_error()
+        os_tmp_free(data)
+        if os_exists(at, path) and os_is_dir(at, path) == 0 { e := ERROR_DIRECTORY }
+        return 0 - e
+    }
+    loop true {
+        alloc name := data + 44
+        alloc dot := __peek16(name) == 46
+        alloc skip := dot and (__peek16(name + 2) == 0 or (__peek16(name + 2) == 46 and __peek16(name + 4) == 0))
+        if skip == 0 {
+            rt_list_push(list, T_STR, os_utf8(name))
+        }
+        if os_u32(__wincall2(__import("kernel32.dll!FindNextFileW"), find, data)) == 0 {
+            break
+        }
+    }
+    __wincall1(__import("kernel32.dll!FindClose"), find)
+    os_tmp_free(data)
+    return 0
+}
+
+# Create one directory; one that is already there is not an error.
+proc os_mkdir(at, cpath) {
+    alloc w := os_wide(cpath)
+    alloc ok := os_u32(__wincall2(__import("kernel32.dll!CreateDirectoryW"), w, 0))
+    alloc e := 0
+    if ok == 0 {
+        e := os_last_error()
+    }
+    os_tmp_free(w)
+    if ok != 0 {
+        return 0
+    }
+    alloc a := os_attrs(cpath)
+    if a >= 0 and (a & 16) != 0 and (at == OS_HERE or (a & 1024) == 0) {
+        return 0
+    }
+    return 0 - e
+}
+
+# There are no permission bits to set: only check that the file is there.
+proc os_chmod(at, path, mode) {
+    if os_attrs(path + S_DATA) < 0 {
+        return -2
+    }
+    return 0
+}
+
+# A link to a directory is a directory of its own kind here, which
+# DeleteFileW does not take.
+proc os_unlink(at, path) {
+    alloc a := os_attrs(path + S_DATA)
+    if a >= 0 and (a & 1040) == 1040 {     # a reparse point, a directory
+        return os_unlink_with(__import("kernel32.dll!RemoveDirectoryW"), path)
+    }
+    return os_unlink_with(__import("kernel32.dll!DeleteFileW"), path)
+}
+
+proc os_rmdir(at, path) {
+    alloc a := os_attrs(path + S_DATA)
+    if a >= 0 and (a & 1040) != 16 {
+        return 0 - ERROR_DIRECTORY
+    }
+    return os_unlink_with(__import("kernel32.dll!RemoveDirectoryW"), path)
+}
+
+proc os_unlink_with(call, path) {
+    alloc w := os_wide(path + S_DATA)
+    alloc ok := os_u32(__wincall1(call, w))
+    alloc e := 0
+    if ok == 0 {
+        e := os_last_error()
+    }
+    os_tmp_free(w)
+    if ok == 0 {
+        return 0 - e
+    }
+    return 0
+}
+
+proc os_rename(old_at, old_path, new_at, new_path) {
+    alloc wold := os_wide(old_path + S_DATA)
+    alloc wnew := os_wide(new_path + S_DATA)
+    # MOVEFILE_REPLACE_EXISTING = 1
+    alloc ok := os_u32(__wincall3(__import("kernel32.dll!MoveFileExW"), wold, wnew, 1))
+    alloc e := 0
+    if ok == 0 {
+        e := os_last_error()
+    }
+    os_tmp_free(wnew)
+    os_tmp_free(wold)
+    if ok == 0 {
+        return 0 - e
+    }
+    return 0
+}
+
+# --- the process and the clock ------------------------------------------------
+
+proc os_platform() {
+    return OS_ARM64 ? "windows-arm64" : "windows-x64"
+}
+
+proc os_getpid() {
+    return os_u32(__wincall0(__import("kernel32.dll!GetCurrentProcessId")))
+}
+
+# The path of the running program, or 0.
+proc os_exe_path() {
+    alloc w := os_tmp(65538)
+    alloc n := os_u32(__wincall3(__import("kernel32.dll!GetModuleFileNameW"), 0, w, 32768))
+    alloc s := 0
+    if n > 0 and n < 32768 {
+        __poke16(w + n * 2, 0)
+        os_link_end(w)
+        s := os_utf8(w)
+    }
+    os_tmp_free(w)
+    return s
+}
+
+# Where the link at w leads to in the end, into w, which holds 32768 units.
+# Nothing happens to the path of anything but a link. winget starts a program
+# through a link in a folder of its own, and what belongs to the program lies
+# beside the program. Linux and macOS give the end of the link, too.
+proc os_link_end(w) {
+    alloc a := os_u32(__wincall1(__import("kernel32.dll!GetFileAttributesW"), w))
+    if a == 4294967295 or (a & 1024) == 0 {        # FILE_ATTRIBUTE_REPARSE_POINT
+        return 0
+    }
+    alloc h := __wincall7(__import("kernel32.dll!CreateFileW"), w, 0, 7, 0, 3, 0, 0)
+    if h == -1 or h == 0 {
+        return 0
+    }
+    alloc far := os_tmp(65538)
+    alloc n := os_u32(__wincall4(__import("kernel32.dll!GetFinalPathNameByHandleW"), h, far, 32768, 0))
+    __wincall1(__import("kernel32.dll!CloseHandle"), h)
+    if n > 8 and n < 32768 {
+        # It says \\?\C:\... and \\?\UNC\server\...: people write neither.
+        alloc from := far + 8
+        if __peek16(far + 10) != 58 {
+            from := far + 12
+            __poke16(from, 92)
+        }
+        alloc i := 0
+        loop __peek16(from + i) != 0 {
+            __poke16(w + i, __peek16(from + i))
+            i := i + 2
+        }
+        __poke16(w + i, 0)
+    }
+    os_tmp_free(far)
+    return 0
+}
+
+# Set it: 0, or minus the error.
+proc os_time_set(ms) {
+    alloc cell := os_scratch + 32
+    alloc fields := os_tmp(16)
+    __poke64(cell, ms * 10000 + 116444736000000000)
+    alloc r := 0
+    if os_u32(__wincall2(__import("kernel32.dll!FileTimeToSystemTime"), cell, fields)) == 0 or os_u32(__wincall1(__import("kernel32.dll!SetSystemTime"), fields)) == 0 {
+        r := 0 - os_last_error()
+    }
+    os_tmp_free(fields)
+    return r
+}
+
+# Milliseconds on a clock that nobody sets, for how long something takes.
+proc os_clock_ms() {
+    alloc cell := os_scratch + 32
+    if os_clock_rate == 0 {
+        __wincall1(__import("kernel32.dll!QueryPerformanceFrequency"), cell)
+        os_clock_rate := __peek64(cell)
+    }
+    __wincall1(__import("kernel32.dll!QueryPerformanceCounter"), cell)
+    alloc n := __peek64(cell)
+    return n // os_clock_rate * 1000 + n % os_clock_rate * 1000 // os_clock_rate
+}
+
+alloc os_clock_rate := 0
+
+# Microseconds since 1970. The system counts 100 ns steps since 1601. The
+# precise time came with Windows 8; on an older one it moves in steps of up
+# to 16 ms.
+proc os_time_us() {
+    alloc cell := os_scratch + 32
+    if os_precise_time == 0 {
+        alloc name := os_wide("kernel32.dll" + S_DATA)
+        alloc lib := __wincall1(__import("kernel32.dll!LoadLibraryW"), name)
+        os_tmp_free(name)
+        os_precise_time := __wincall2(__import("kernel32.dll!GetProcAddress"), lib, "GetSystemTimePreciseAsFileTime" + S_DATA)
+        if os_precise_time == 0 {
+            os_precise_time := __import("kernel32.dll!GetSystemTimeAsFileTime")
+        }
+    }
+    __wincall1(os_precise_time, cell)
+    return __udiv(__peek64(cell) - 116444736000000000, 10)
+}
+
+alloc os_precise_time := 0
+
+# --- the time zone, as a rule ---
+#
+# "<+01>-1<+02>-2,M3.5.0/2,M10.5.0/3": the clock's name and how far it is behind
+# UTC, in winter and in summer, and when each begins. Windows has names for zones
+# too, but they are its own, and in the language of the user.
+
+proc os_zone_two(b, n) {
+    rt_buf_byte(b, 48 + n // 10)
+    return rt_buf_byte(b, 48 + n % 10)
+}
+
+# A clock that is so many minutes behind UTC.
+proc os_zone_clock(b, behind) {
+    alloc far := behind < 0 ? 0 - behind : behind
+    rt_buf_byte(b, 60)
+    rt_buf_byte(b, behind > 0 ? 45 : 43)
+    os_zone_two(b, far // 60)
+    if far % 60 { os_zone_two(b, far % 60) }
+    rt_buf_byte(b, 62)
+    if behind < 0 { rt_buf_byte(b, 45) }
+    rt_buf_int(b, far // 60)
+    if far % 60 {
+        rt_buf_byte(b, 58)
+        os_zone_two(b, far % 60)
+    }
+    return 0
+}
+
+# When a clock begins, from a SYSTEMTIME: a month, a day of the week, which one of
+# them in the month (5 is the last) and the time. With a year it is one date.
+proc os_zone_day(b, at) {
+    alloc which := __peek16(at + 6)
+    if __peek16(at) != 0 { which := (which - 1) // 7 + 1 }
+    rt_buf_str(b, ",M")
+    rt_buf_int(b, __peek16(at + 2))
+    rt_buf_byte(b, 46)
+    rt_buf_int(b, which)
+    rt_buf_byte(b, 46)
+    rt_buf_int(b, __peek16(at + 4))
+    # 23:59:59.999 is how some of them say midnight.
+    alloc sec := __peek16(at + 8) * 3600 + __peek16(at + 10) * 60 + __peek16(at + 12) + (__peek16(at + 14) + 500) // 1000
+    rt_buf_byte(b, 47)
+    rt_buf_int(b, sec // 3600)
+    if sec % 3600 {
+        rt_buf_byte(b, 58)
+        os_zone_two(b, sec // 60 % 60)
+        if sec % 60 {
+            rt_buf_byte(b, 58)
+            os_zone_two(b, sec % 60)
+        }
+    }
+    return 0
+}
+
+proc os_time_zone() {
+    alloc z := rt_alloc(176)                     # TIME_ZONE_INFORMATION
+    if (__wincall1(__import("kernel32.dll!GetTimeZoneInformation"), z) & 0xFFFFFFFF) == 0xFFFFFFFF {
+        rt_free(z, 176)
+        return "UTC0"
+    }
+    alloc winter := os_zone_minutes(z) + os_zone_minutes(z + 84)
+    alloc summer := os_zone_minutes(z) + os_zone_minutes(z + 168)
+    alloc changes := __peek16(z + 70) != 0 and __peek16(z + 154) != 0
+    alloc b := rt_buf_new()
+    if winter == 0 and changes == 0 {
+        rt_buf_str(b, "UTC0")
+    } else {
+        os_zone_clock(b, winter)
+    }
+    if changes {
+        os_zone_clock(b, summer)
+        os_zone_day(b, z + 152)
+        os_zone_day(b, z + 68)
+    }
+    rt_free(z, 176)
+    return rt_buf_finish(b)
+}
+
+proc os_zone_minutes(at) {
+    return __peek32(at) << 32 >> 32
+}
+
+proc os_time_ms() {
+    return __udiv(os_time_us(), 1000)
+}
+
+proc os_clock_us() {
+    os_clock_ms()                                # leaves its count in the cell
+    alloc n := __peek64(os_scratch + 32)
+    return n // os_clock_rate * 1000000 + n % os_clock_rate * 1000000 // os_clock_rate
+}
+
+# What steers the clock is Windows' own business.
+proc os_clock_adjust(p) {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+proc os_raw_us() {
+    return os_clock_us()
+}
+
+proc os_sleep_ms(ms) {
+    loop ms > 0 {
+        alloc step := ms
+        if step > 1000000000 {
+            step := 1000000000
+        }
+        __wincall1(__import("kernel32.dll!Sleep"), step)
+        ms := ms - step
+    }
+    return 0
+}
+
+# The value of an environment variable as an owned string, or 0 when unset.
+proc os_env_get(name) {
+    alloc wname := os_wide(name + S_DATA)
+    __wincall1(__import("kernel32.dll!SetLastError"), 0)
+    alloc n := os_u32(__wincall3(__import("kernel32.dll!GetEnvironmentVariableW"), wname, 0, 0))
+    if n == 0 {
+        alloc e := os_u32(__wincall0(__import("kernel32.dll!GetLastError")))
+        os_tmp_free(wname)
+        if e == 0 {
+            return rt_str_alloc(0)
+        }
+        return 0
+    }
+    alloc s := 0
+    loop true {
+        alloc wval := os_tmp(n * 2 + 2)
+        __poke16(wval, 0)
+        __wincall1(__import("kernel32.dll!SetLastError"), 0)
+        alloc got := os_u32(__wincall3(__import("kernel32.dll!GetEnvironmentVariableW"), wname, wval, n))
+        if got == 0 {
+            alloc e := os_u32(__wincall0(__import("kernel32.dll!GetLastError")))
+            os_tmp_free(wval)
+            if e == 0 {
+                s := rt_str_alloc(0)
+            }
+            break
+        }
+        if got < n {
+            __poke16(wval + got * 2, 0)
+            s := os_utf8(wval)
+            os_tmp_free(wval)
+            break
+        }
+        os_tmp_free(wval)
+        n := got
+    }
+    os_tmp_free(wname)
+    return s
+}
+
+# Append one argument to a command line, quoted the way os_args_init
+# (and every C program) will take apart again.
+proc os_cmd_arg(b, s) {
+    if __peek64(b + 8) > 0 {
+        rt_buf_byte(b, 32)
+    }
+    alloc p := s + S_DATA
+    alloc n := __peek64(s + S_BYTES)
+    alloc plain := n > 0
+    alloc i := 0
+    loop i < n {
+        alloc c := __peek8(p + i)
+        if c == 32 or c == 9 or c == 10 or c == 11 or c == 34 {
+            plain := 0
+        }
+        i := i + 1
+    }
+    if plain {
+        return rt_buf_str(b, s)
+    }
+    rt_buf_byte(b, 34)
+    i := 0
+    loop true {
+        alloc slashes := 0
+        loop i < n and __peek8(p + i) == 92 {
+            slashes := slashes + 1
+            i := i + 1
+        }
+        alloc out := slashes
+        if i >= n {
+            out := slashes * 2
+        } elif __peek8(p + i) == 34 {
+            out := slashes * 2 + 1
+        }
+        loop out > 0 {
+            rt_buf_byte(b, 92)
+            out := out - 1
+        }
+        if i >= n {
+            break
+        }
+        rt_buf_byte(b, __peek8(p + i))
+        i := i + 1
+    }
+    rt_buf_byte(b, 34)
+    return 0
+}
+
+# The strings of `list` as one command line, in an os_tmp block.
+proc os_cmd_line(list) {
+    alloc b := rt_buf_new()
+    alloc n := __peek64(list + L_LEN)
+    alloc i := 0
+    loop i < n {
+        os_cmd_arg(b, __peek64(__peek64(list + L_ITEMS) + i * 16))
+        i := i + 1
+    }
+    alloc cmd := rt_buf_finish(b)
+    alloc w := os_wide(cmd + S_DATA)
+    rt_drop(T_STR, cmd)
+    return w
+}
+
+# The exit code of a process that has ended.
+proc os_exit_code(process) {
+    alloc cell := os_scratch + 40
+    __poke32(cell, 4294967295)
+    __wincall2(__import("kernel32.dll!GetExitCodeProcess"), process, cell)
+    alloc code := __peek32(cell)
+    if code >= 2147483648 {
+        code := code - 4294967296
+    }
+    return code
+}
+
+# Run the strings of `list` as a child and wait for it. Returns its
+# exit code; when it could not be started, rt_spawn_error is set.
+proc os_subprocess(list, argv) {
+    alloc w := os_cmd_line(list)
+    alloc si := os_tmp(136)                # STARTUPINFOW, then PROCESS_INFORMATION
+    __memset(si, 0, 136)
+    __poke32(si, 104)
+    alloc pi := si + 104
+    rt_spawn_error := 0
+    alloc ok := os_u32(__wincall10(__import("kernel32.dll!CreateProcessW"), 0, w, 0, 0, 1, 0, 0, 0, si, pi))
+    if ok == 0 {
+        rt_spawn_error := os_last_error()
+        os_tmp_free(w)
+        os_tmp_free(si)
+        return -1
+    }
+    os_tmp_free(w)
+    alloc process := __peek64(pi)
+    __wincall2(__import("kernel32.dll!WaitForSingleObject"), process, 4294967295)
+    alloc code := os_exit_code(process)
+    __wincall1(__import("kernel32.dll!CloseHandle"), __peek64(pi + 8))
+    __wincall1(__import("kernel32.dll!CloseHandle"), process)
+    os_tmp_free(si)
+    return code
+}
+
+# --- programs with streams of their own ---------------------------------------------
+
+# May programs that we start have handle h? Only the three streams of a
+# child, and only while it starts.
+proc os_inherit(h, on) {
+    __wincall3(__import("kernel32.dll!SetHandleInformation"), h, 1, on)
+    return h
+}
+
+# A copy of a handle for a child.
+proc os_dup(h) {
+    alloc us := -1                         # the current process
+    alloc cell := os_scratch + 40
+    __poke64(cell, 0)
+    # DUPLICATE_SAME_ACCESS = 2
+    if os_u32(__wincall7(__import("kernel32.dll!DuplicateHandle"), us, h, us, cell, 0, 1, 2)) == 0 {
+        return 0 - os_last_error()
+    }
+    return __peek64(cell)
+}
+
+# Change the environment of this program as the dict `env` says. The
+# values there were go to `old`, a dict, to be put back.
+proc os_env_change(env, old) {
+    alloc e := __peek64(env + D_ENTRIES)
+    alloc end := e + __peek64(env + D_USED) * 32
+    loop e < end {
+        alloc name := __peek64(e)
+        if name != 0 {
+            if old != 0 {
+                alloc was := os_env_get(name)
+                if was != 0 {
+                    rt_dict_put(old, name, T_STR, was)
+                } else {
+                    rt_dict_put(old, name, T_NONE, 0)
+                }
+            }
+            alloc wname := os_wide(name + S_DATA)
+            alloc wval := 0
+            if __peek64(e + 24) == T_STR {
+                wval := os_wide(__peek64(e + 16) + S_DATA)
+            }
+            __wincall2(__import("kernel32.dll!SetEnvironmentVariableW"), wname, wval)
+            if wval != 0 {
+                os_tmp_free(wval)
+            }
+            os_tmp_free(wname)
+        }
+        e := e + 32
+    }
+    return 0
+}
+
+# Start the strings of `list` with its three streams as `io` says (see
+# rt_io_option in builtins.omg), in the directory `dir` and with the
+# environment `env` (0: ours). Returns the process, or minus the error
+# code, with what it was about in rt_start_stage. With os_start_self it
+# returns only when that failed.
+proc os_process_start(list, argv, io, dir, env, group, fds, user) {
+    if group > GROUP_JOIN or group == 3 or os_start_ignore != 0 {
+        rt_start_stage := 8
+        return 0 - ERROR_NOT_SUPPORTED
+    }
+    if user != 0 {
+        rt_start_stage := 6
+        return 0 - ERROR_NOT_SUPPORTED
+    }
+    if os_pty_new != 0 and fds == 0 {
+        return os_pty_process(list, dir, env)
+    }
+    if fds != 0 {
+        # Windows starts a program with three streams and no more. That it
+        # is not to have another one is always so.
+        alloc k := 0
+        loop k < __peek64(fds) {
+            if __peek64(fds + FDS_HEAD + k * 16 + 8) >= 0 {
+                rt_start_stage := 5
+                return 0 - ERROR_NOT_SUPPORTED
+            }
+            k := k + 1
+        }
+    }
+    alloc r := 0
+    alloc i := 0
+    loop i < 3 and r >= 0 {
+        alloc rec := io + i * IO_SIZE
+        alloc kind := __peek64(rec)
+        alloc h := 0
+        if kind == IO_PIPE {
+            alloc ends := os_scratch + 56
+            if os_u32(__wincall4(__import("kernel32.dll!CreatePipe"), ends, ends + 8, 0, 65536)) == 0 {
+                h := 0 - os_last_error()
+            } elif i == 0 {
+                h := __peek64(ends)
+                __poke64(rec + IO_OURS, __peek64(ends + 8))
+            } else {
+                h := __peek64(ends + 8)
+                __poke64(rec + IO_OURS, __peek64(ends))
+            }
+        } elif kind == IO_NULL {
+            alloc nul := rt_str_from_c("NUL" + S_DATA)
+            h := os_open(OS_HERE, nul, i > 0, 0)
+            rt_drop(T_STR, nul)
+        } elif kind == IO_READ or kind == IO_WRITE or kind == IO_APPEND {
+            h := os_open(OS_HERE, __peek64(rec + IO_VALUE), kind - IO_READ, 0)
+        } elif kind == IO_FD {
+            h := os_dup(os_handle(__peek64(rec + IO_VALUE)))
+        } elif kind == IO_STDOUT {
+            h := os_dup(__peek64(rec - IO_SIZE + IO_CHILD))
+        } else {
+            # A program with no console may have no streams to share.
+            h := os_dup(os_handle(i))
+            if h < 0 {
+                h := 0
+            }
+        }
+        if h < 0 {
+            r := h
+            rt_start_stage := i + 1
+        } elif h != 0 {
+            __poke64(rec + IO_CHILD, os_inherit(h, 1))
+        }
+        i := i + 1
+    }
+    if r >= 0 {
+        alloc w := os_cmd_line(list)
+        alloc wdir := 0
+        if dir != 0 {
+            wdir := os_wide(dir + S_DATA)
+        }
+        alloc old := 0
+        if env != 0 {
+            old := rt_dict_new()
+            os_env_change(env, old)
+        }
+        alloc si := os_tmp(136)            # STARTUPINFOW, then PROCESS_INFORMATION
+        __memset(si, 0, 136)
+        __poke32(si, 104)
+        __poke32(si + 60, 256)             # STARTF_USESTDHANDLES
+        i := 0
+        loop i < 3 {
+            alloc h := __peek64(io + i * IO_SIZE + IO_CHILD)
+            if h != -1 {
+                __poke64(si + 80 + i * 8, h)
+            }
+            i := i + 1
+        }
+        alloc pi := si + 104
+        alloc flags := 0
+        if group {
+            flags := 512                   # CREATE_NEW_PROCESS_GROUP
+        }
+        if OS_WINDOW and __peek64(io) + __peek64(io + IO_SIZE) + __peek64(io + 2 * IO_SIZE) != 3 * IO_SHARE {
+            # We have no terminal to share with it. One whose output goes
+            # elsewhere needs none of its own.
+            flags := flags | 134217728     # CREATE_NO_WINDOW
+        }
+        if os_u32(__wincall10(__import("kernel32.dll!CreateProcessW"), 0, w, 0, 0, 1, flags, 0, wdir, si, pi)) == 0 {
+            r := 0 - os_last_error()
+            # ERROR_DIRECTORY, or what a name gives that cannot be one
+            if dir != 0 and (r == 0 - ERROR_DIRECTORY or os_exists(OS_HERE, dir) == 0) {
+                rt_start_stage := 4
+            }
+        } else {
+            r := __peek64(pi)
+            rt_start_pid := __peek32(pi + 16)
+            __wincall1(__import("kernel32.dll!CloseHandle"), __peek64(pi + 8))
+        }
+        if env != 0 {
+            os_env_change(old, 0)
+            rt_drop(T_DICT, old)
+        }
+        os_tmp_free(si)
+        if wdir != 0 {
+            os_tmp_free(wdir)
+        }
+        os_tmp_free(w)
+    }
+    i := 0
+    loop i < 3 {
+        alloc rec := io + i * IO_SIZE
+        if __peek64(rec + IO_CHILD) != -1 {
+            __wincall1(__import("kernel32.dll!CloseHandle"), __peek64(rec + IO_CHILD))
+        }
+        if r < 0 and __peek64(rec + IO_OURS) != -1 {
+            __wincall1(__import("kernel32.dll!CloseHandle"), __peek64(rec + IO_OURS))
+        }
+        i := i + 1
+    }
+    if r > 0 and os_start_self {
+        # Windows cannot put a program in the place of this one. So this one
+        # stays, does nothing but wait, and ends as the other does. Ctrl-C
+        # is for the other one alone.
+        __wincall2(__import("kernel32.dll!SetConsoleCtrlHandler"), 0, 1)
+        alloc cell := os_scratch + 40
+        os_process_wait(r, -1, cell, 0)
+        os_exit(__peek64(cell + 8))
+    }
+    return r
+}
+
+# Has process p ended? Waits up to `timeout` milliseconds (negative:
+# without limit). Returns 1 with its exit code at `out`, 0 when it is
+# still running, or minus the error code.
+proc os_process_wait(p, timeout, out, all) {
+    if rt_co_task != 0 {
+        # In a task: a look now and then.
+        alloc until := timeout < 0 ? 0 : os_clock_ms() + timeout
+        alloc nap := 1
+        loop os_u32(__wincall2(__import("kernel32.dll!WaitForSingleObject"), p, 0)) == 258 {
+            if timeout >= 0 and os_clock_ms() >= until { break }
+            if rt_nap(nap) == 0 - E_STOPPED { return 0 - E_STOPPED }
+            if nap < 10 { nap := nap + 1 }
+        }
+        timeout := 0
+    }
+    alloc limit := timeout
+    if timeout < 0 {
+        limit := 4294967295                # INFINITE
+    } elif timeout > 4294967294 {
+        limit := 4294967294
+    }
+    alloc r := os_u32(__wincall2(__import("kernel32.dll!WaitForSingleObject"), p, limit))
+    if r == 258 {                          # WAIT_TIMEOUT
+        return 0
+    }
+    if r != 0 {
+        return 0 - os_last_error()
+    }
+    __poke64(out, HAS_ENDED)               # nothing else can happen to it here
+    __poke64(out + 8, os_exit_code(p))
+    return 1
+}
+
+# End process p. There is no polite way that every program hears, so
+# `force` only chooses the exit code, the one it would have on Linux.
+proc os_process_stop(p, force) {
+    alloc code := 143
+    if force {
+        code := 137
+    }
+    if os_u32(__wincall2(__import("kernel32.dll!TerminateProcess"), p, code)) == 0 {
+        # A process that has ended, or is just ending, says that access is
+        # denied. This program started it, so that is all it can mean.
+        alloc e := os_last_error()
+        if e != 5 {
+            return 0 - e
+        }
+    }
+    return 0
+}
+
+# What SIGTERM and SIGKILL do elsewhere, to any process: 1 when there was
+# one, 0 when there is none, or minus the error code; the signal 0 only
+# looks. Windows has no other signals, and no groups that can be ended.
+proc os_process_signal(pid, sig) {
+    if sig != 0 and sig != 9 and sig != 15 {
+        return 0 - ERROR_NOT_SUPPORTED
+    }
+    if pid < 0 {
+        return 0 - ERROR_NOT_SUPPORTED     # no groups that can be ended
+    }
+    if pid > 4294967295 {
+        return 0
+    }
+    # PROCESS_TERMINATE | SYNCHRONIZE
+    alloc p := __wincall3(__import("kernel32.dll!OpenProcess"), 1048577, 0, pid)
+    if p == 0 {
+        alloc e := os_last_error()
+        if e == 87 {
+            return 0
+        }
+        return 0 - e
+    }
+    alloc r := 1
+    # One that has ended is still there while somebody holds a handle.
+    if os_u32(__wincall2(__import("kernel32.dll!WaitForSingleObject"), p, 0)) == 0 {
+        r := 0
+    } elif sig != 0 {
+        if os_u32(__wincall2(__import("kernel32.dll!TerminateProcess"), p, 128 + sig)) == 0 {
+            # It could be opened for this, so 5 (access denied) means that it is just ending.
+            alloc e := os_last_error()
+            if e != 5 { r := 0 - e }
+        }
+    }
+    __wincall1(__import("kernel32.dll!CloseHandle"), p)
+    return r
+}
+
+proc os_process_forget(p) {
+    __wincall1(__import("kernel32.dll!CloseHandle"), p)
+    return 0
+}
+
+# How many bytes wait in a pipe that we read: -1 when the other end has
+# closed and all is read.
+proc os_pipe_waiting(h) {
+    if os_ptys != 0 {
+        os_pty_look(h)
+    }
+    alloc cell := os_scratch + 40
+    __poke32(cell, 0)
+    if os_u32(__wincall6(__import("kernel32.dll!PeekNamedPipe"), h, 0, 0, 0, cell, 0)) == 0 {
+        return -1
+    }
+    return __peek32(cell)
+}
+
+proc os_pipe_read(h, p, n, nowait) {
+    if nowait and os_pipe_waiting(h) == 0 {
+        return 0 - E_WOULD_BLOCK
+    }
+    return os_read(h, p, n)
+}
+
+# A pipe that must not wait takes what it has room for, possibly none.
+proc os_pipe_write(h, p, n, nowait) {
+    alloc own := os_pty_find(h)
+    if own != 0 {
+        h := __peek64(own + PTY_IN)
+    }
+    alloc cell := os_scratch + 40
+    alloc sent := 0
+    loop n > 0 {
+        alloc step := n
+        if step > 1073741824 {
+            step := 1073741824
+        }
+        __poke32(cell, 0)
+        if os_u32(__wincall5(__import("kernel32.dll!WriteFile"), h, p, step, cell, 0)) == 0 {
+            return 0 - os_last_error()
+        }
+        alloc wrote := __peek32(cell)
+        p := p + wrote
+        n := n - wrote
+        sent := sent + wrote
+        if nowait and wrote < step {
+            break
+        }
+    }
+    return sent
+}
+
+proc os_pipe_close(h) {
+    if rt_watched_n > 0 { rt_watch_over(h, 0) }
+    if os_pty_find(h) != 0 {
+        return os_pty_close(h)
+    }
+    __wincall1(__import("kernel32.dll!CloseHandle"), h)
+    return 0
+}
+
+# For the end we read, os_pipe_read looks first; the other end has a
+# mode for it, PIPE_NOWAIT.
+proc os_pipe_nonblocking(h, on, reading) {
+    if reading {
+        return 0
+    }
+    alloc own := os_pty_find(h)
+    if own != 0 {
+        __poke64(own + PTY_WAIT, on == 0)
+        h := __peek64(own + PTY_IN)
+    }
+    alloc cell := os_scratch + 40
+    __poke32(cell, on)
+    if os_u32(__wincall4(__import("kernel32.dll!SetNamedPipeHandleState"), h, cell, 0, 0)) == 0 {
+        return 0 - os_last_error()
+    }
+    return 0
+}
+
+# --- copies of this program ----------------------------------------------------
+#
+# Windows has no fork: it starts programs, and nothing else. So os_fork starts
+# this program once more, and before that one does anything, it takes over the
+# memory of the first (os_fork_back, called by the first instructions of every
+# program that has fork in it): the pages of the heap, the globals, the
+# stack, all at the addresses where they were. Then it goes on where the first
+# one was when it copied its registers.
+#
+#   the program                          its copy
+#   what it has open can be inherited
+#   notes its memory and its stack
+#   copies its registers
+#   starts itself
+#   hands its sockets over, waits  ->    finds a FORK_MAGIC in what it was
+#                                        started with
+#                                        makes room at the same addresses
+#                                        reads the memory of the program
+#                                        takes the registers
+#   gives back the notes        <-       says that it is done
+#   returns the id                       returns 0
+#
+# It works because Windows loads a program and its own libraries at the same
+# address in every process until it is started anew. Where anything is in the
+# way (the place of a stack or a heap is a matter of chance), the copy ends
+# without having done anything, and another one is started.
+#
+# What libraries keep in memory of their own is not copied. Windows' sockets
+# are started anew, and each socket is handed over by them. After ffi_open or
+# ffi_alloc there is no copy.
+
+alloc FORK_MAGIC := 5715694555210531633
+alloc FORK_TRIES := 6
+alloc FORK_COMMAND := 65536                # bytes for a path, and for a command line
+alloc FORK_SOCKET := 632                   # bytes for a WSAPROTOCOL_INFOW
+
+# The rows that say what is to be copied: what, address, size, and more.
+alloc FORK_ROW := 32
+alloc FORK_ROOM := 1                       # addresses to be reserved
+alloc FORK_PART := 2                       # pages there, and what they allow
+alloc FORK_DATA := 3                       # the globals: they are there already
+alloc FORK_VIEW := 4                       # shared memory, and its handle
+
+# The notes. They lie in memory that is copied as well.
+alloc Fork := __layout({
+    copy: 8,                               # 1 in the copy
+    size: 8,                               # of the notes with all behind them
+    back: 8,
+    parent: 8,                             # handles: the program that is copied,
+    event: 8,                              # and what tells it that the copy is done
+    rows: 8,                               # how many
+    rows_at: 8,
+    top: 8,                                # the stack: its end,
+    low: 8,                                # where it may grow to,
+    used: 8,                               # and how much of it is copied,
+    kept: 8,                               # to here
+    sockets: 8,                            # a WSAPROTOCOL_INFOW for each, in their order
+    called: [8, 3],                        # what the capture put on the stack
+    mine: 8,                               # where the copy keeps things until it is one
+    std: [8, 3],                           # were the three streams for children before?
+    wait: [8, 2],
+    cell: [8, 8],
+    info: [1, 104],                        # STARTUPINFOW
+    process: [1, 24],                      # PROCESS_INFORMATION
+    block: [1, 56],                        # what the copy finds in STARTUPINFOW:
+                                           # 0, FORK_MAGIC, a handle, where the
+                                           # notes are, their size, where the
+                                           # program is, and a place for itself
+    context: [1, 1248]
+})
+
+# Where the registers are in a CONTEXT, and what says which of them are wanted: all but
+# those for floats. ARM has these in its own (arm64.omg).
+alloc CTX_FLAGS := 48
+alloc CTX_WANTED := 1048579
+alloc CTX_PC := 248
+alloc CTX_STACK := 152
+alloc CTX_FRAME := 160
+alloc CTX_LINK := 0                        # only on ARM: x30
+alloc CTX_CALLED := 216                    # what __wincall keeps our stack in: R12 or x20
+
+# Has this copy ended? Then `out` gets what os_process_wait gives. Its handle stays open, so that
+# no other process gets its id as long as somebody may ask for it.
+proc os_kid_over(p, out) { return os_process_wait(p, 0, out, 0) == 1 }
+
+# Where Windows keeps what it knows about this thread. The bounds of its stack
+# are there: the end at 8, how far down it is in use at 16, and how far it
+# may grow at 5240. `cell` has room for 48 bytes.
+proc os_teb(cell) {
+    __poke64(cell + 8, 0)
+    __wincall5(__import("ntdll.dll!NtQueryInformationThread"), -2, 0, cell, 48, 0)
+    return __peek64(cell + 8)
+}
+
+# May the files, pipes and processes that this program has open go to the
+# programs it starts? Sockets go another way.
+proc os_fork_handles(on) {
+    alloc i := 0
+    loop i < FILES_MAX and rt_files != 0 {
+        if __peek64(rt_files + i * 16) != 0 {
+            os_inherit(__peek64(rt_files + i * 16) - 1, on)
+        }
+        i := i + 1
+    }
+    i := 0
+    loop i < rt_socks_room {
+        if __peek64(rt_socks + i * SOCK_SIZE) != 0 and rt_is_sock(__peek64(rt_socks + i * SOCK_SIZE + 8)) == 0 {
+            os_inherit(__peek64(rt_socks + i * SOCK_SIZE) - 1, on)
+        }
+        i := i + 1
+    }
+    i := 0
+    loop i < PROCS_MAX and rt_procs != 0 {
+        if __peek64(rt_procs + i * 8) != 0 {
+            os_inherit(__peek64(rt_procs + i * 8) - 1, on)
+        }
+        i := i + 1
+    }
+    i := 0
+    loop i < os_views_n {
+        os_inherit(__peek64(os_views + i * 24 + 16), on)
+        i := i + 1
+    }
+    return 0
+}
+
+# Hand the sockets to the process `pid`, or, in the copy (pid 0), take them.
+# Without any `f` only their number counts.
+proc os_fork_sockets(f, pid) {
+    alloc n := 0
+    alloc i := 0
+    loop i < rt_socks_room {
+        alloc e := rt_socks + i * SOCK_SIZE
+        if __peek64(e) != 0 and rt_is_sock(__peek64(e + 8)) {
+            if f != 0 {
+                alloc info := Fork(f).sockets + n * FORK_SOCKET
+                if pid != 0 {
+                    if os_u32(__wincall3(__import("ws2_32.dll!WSADuplicateSocketW"), __peek64(e) - 1, pid, info)) != 0 {
+                        return os_sock_error()
+                    }
+                } else {
+                    # WSA_FLAG_OVERLAPPED, as those of socket()
+                    alloc s := __wincall6(__import("ws2_32.dll!WSASocketW"), -1, -1, -1, info, 0, 1)
+                    __poke64(e, s + 1)
+                    os_inherit(s, 0)
+                }
+            }
+            n := n + 1
+        }
+        i := i + 1
+    }
+    return n
+}
+
+# The same for the three streams, which may have been for children before.
+proc os_fork_streams(f, on) {
+    f := Fork(f)
+    alloc i := 0
+    loop i < 3 {
+        if f.std[i] == 0 {
+            os_inherit(os_handle(i), on)
+        }
+        i := i + 1
+    }
+    return 0
+}
+
+# Write the rows to `at` (0: only count them), at most `room`. Returns how many
+# there are.
+proc os_fork_rows(at, room) {
+    alloc mbi := os_scratch + 1024
+    alloc base := __wincall1(__import("kernel32.dll!GetModuleHandleW"), 0)
+    alloc n := 0
+    alloc whole := 0                       # the row of the last FORK_ROOM,
+    alloc begins := 0                      # and its address
+    alloc p := 65536
+    loop __wincall3(__import("kernel32.dll!VirtualQuery"), p, mbi, 48) != 0 {
+        alloc size := __peek64(mbi + 24)
+        alloc state := __peek32(mbi + 32)
+        alloc allows := __peek32(mbi + 36)
+        alloc kind := __peek32(mbi + 40)
+        if kind == 131072 and state == 4096 and (__peek32(mbi + 16) == OS_MARK and allows != OS_MARK or os_is_room(__peek64(mbi + 8))) {
+            # MEM_PRIVATE, MEM_COMMIT. A page of the system is like this as
+            # well, but it stays read-only.
+            if __peek64(mbi + 8) != begins {
+                begins := __peek64(mbi + 8)
+                whole := at + n * FORK_ROW
+                os_fork_row(at, room, n, FORK_ROOM, begins, 0, __peek32(mbi + 16))
+                n := n + 1
+            }
+            # Of a block of stacks only the ends are there, that of the last one too.
+            if at != 0 and n <= room {
+                __poke64(whole + 16, p + size - begins)
+            }
+            os_fork_row(at, room, n, FORK_PART, p, size, allows)
+            n := n + 1
+        } elif kind == 16777216 and state == 4096 and __peek64(mbi + 8) == base and ((allows & 255) == 4 or (allows & 255) == 8) {
+            # MEM_IMAGE, PAGE_READWRITE or PAGE_WRITECOPY
+            os_fork_row(at, room, n, FORK_DATA, p, size, 0)
+            n := n + 1
+        }
+        p := p + size
+    }
+    alloc i := 0
+    loop i < os_views_n {
+        alloc e := os_views + i * 24
+        os_fork_row(at, room, n, FORK_VIEW, __peek64(e), __peek64(e + 8), __peek64(e + 16))
+        n := n + 1
+        i := i + 1
+    }
+    return n
+}
+
+proc os_fork_row(at, room, n, what, where, size, more) {
+    if n < room {
+        alloc row := at + n * FORK_ROW
+        __poke64(row, what)
+        __poke64(row + 8, where)
+        __poke64(row + 16, size)
+        __poke64(row + 24, more)
+    }
+    return 0
+}
+
+# fork(): 0 in the copy, its id in the program.
+proc os_fork() {
+    rt_kids_clear()
+    alloc teb := os_teb(os_scratch)
+    if os_ffi_used or teb == 0 or os_stacks_lost {
+        return 0 - ERROR_NOT_SUPPORTED
+    }
+    if rt_first_at == 0 {
+        alloc pid := os_fork_here(teb)
+        # The copy has a thread of its own.
+        if pid == 0 and os_thread != 0 { os_thread := os_teb(os_scratch) }
+        return pid
+    }
+    # A coroutine calls. The copy begins on the first stack, as every program, so that is
+    # where the two have to part; then both come back here.
+    os_stack_is(rt_co_main, rt_co_now)
+    __switch(__addr(os_fork_from), __peek64(rt_first_at) - 64 & -16, os_fork_first)
+    if os_forked == 0 { os_thread := os_teb(os_scratch) }
+    os_stack_is(rt_co_now, rt_co_main)
+    return os_forked
+}
+
+alloc os_fork_from := 0                    # the stack pointer of the coroutine
+alloc os_forked := 0
+
+proc os_fork_first() {
+    os_forked := os_fork_here(os_thread)
+    alloc here := 0
+    __switch(__addr(here), os_fork_from, 0)
+    return 0                               # never
+}
+
+proc os_fork_here(teb) {
+    alloc rows := os_fork_rows(0, 0) + 32
+    # Some more than there is now: what is called from here on.
+    alloc used := (__peek64(teb + 8) - __rsp() + 16384) & -16
+    alloc size := (__sizeof(Fork) + 15 & -16) + rows * FORK_ROW + 2 * FORK_COMMAND + os_fork_sockets(0, 0) * FORK_SOCKET + used + 16
+    alloc f := Fork(os_room(size))
+    if f == 0 {
+        return -8                          # ERROR_NOT_ENOUGH_MEMORY
+    }
+    f.size := size
+    f.back := __sym("fork_back")           # so that this program has os_fork_back
+    f.top := __peek64(teb + 8)
+    f.low := __peek64(teb + 5240)
+    alloc r := os_fork_ready(f, rows)
+    if r < 0 {
+        os_fork_done(f)
+        return r
+    }
+    # Here it parts. What the call has put on the stack for itself is read
+    # before anything else can be written there: it is a register.
+    alloc context := (f + Fork.context + 15) & -16
+    __wincall1(__import("kernel32.dll!RtlCaptureContext"), context)
+    alloc at := __peek64(context + CTX_CALLED)
+    f.called[0] := __peek64(at)
+    f.called[1] := __peek64(at + 8)
+    f.called[2] := __peek64(at + 16)
+    if f.copy {
+        return os_fork_began(f)
+    }
+    return os_fork_start(f)
+}
+
+# All that can be noted before.
+proc os_fork_ready(f, rows) {
+    f := Fork(f)
+    f.rows_at := f + (__sizeof(Fork) + 15 & -16)
+    alloc path := f.rows_at + rows * FORK_ROW
+    alloc command := path + FORK_COMMAND
+    f.sockets := command + FORK_COMMAND
+    f.kept := f.sockets + os_fork_sockets(0, 0) * FORK_SOCKET + 15 & -16
+    # CREATE: nobody else knows the event, and this program ends it by hand.
+    f.event := __wincall4(__import("kernel32.dll!CreateEventW"), 0, 1, 0, 0)
+    if f.event == 0 {
+        return 0 - os_last_error()
+    }
+    os_inherit(f.event, 1)
+    # PROCESS_VM_READ | SYNCHRONIZE, to be inherited
+    if os_u32(__wincall7(__import("kernel32.dll!DuplicateHandle"), -1, -1, -1, f + Fork.parent, 1048592, 1, 0)) == 0 {
+        return 0 - os_last_error()
+    }
+    # The path as it is now: a program that runs can be given another name,
+    # and another one may have its old one.
+    __poke64(f + Fork.cell, FORK_COMMAND >> 1)
+    if os_u32(__wincall4(__import("kernel32.dll!QueryFullProcessImageNameW"), -1, 0, path, f + Fork.cell)) == 0 {
+        return 0 - os_last_error()
+    }
+    alloc line := __wincall0(__import("kernel32.dll!GetCommandLineW"))
+    alloc i := 0
+    loop __peek16(line + i) != 0 and i < FORK_COMMAND - 2 {
+        __poke16(command + i, __peek16(line + i))
+        i := i + 2
+    }
+    f.cell[1] := path
+    f.cell[2] := command
+    alloc block := f + Fork.block
+    __poke64(block + 8, FORK_MAGIC)
+    __poke64(block + 16, f.parent)
+    __poke64(block + 24, f)
+    __poke64(block + 32, f.size)
+    __poke64(block + 40, __wincall1(__import("kernel32.dll!GetModuleHandleW"), 0))
+    # The copy may not use for itself what it needs for the memory of this
+    # program. Here nothing is at that place, so nothing has to go there.
+    f.mine := os_room(f.size + 4096)
+    if f.mine == 0 {
+        return -8
+    }
+    os_free(f.mine, 0)
+    __poke64(block + 48, f.mine)
+    alloc info := f + Fork.info
+    __poke32(info, 104)
+    __poke32(info + 60, 256)               # STARTF_USESTDHANDLES
+    __poke16(info + 66, 56)
+    __poke64(info + 72, block)
+    i := 0
+    loop i < 3 {
+        alloc h := os_handle(i)
+        __poke64(info + 80 + i * 8, h)
+        __poke64(f + Fork.cell, 0)
+        __wincall2(__import("kernel32.dll!GetHandleInformation"), h, f + Fork.cell)
+        f.std[i] := f.cell[0] & 1
+        i := i + 1
+    }
+    os_fork_handles(1)
+    os_fork_streams(f, 1)
+    # Last, since it has to know all of the memory.
+    f.rows := os_fork_rows(f.rows_at, rows)
+    if f.rows > rows {
+        return -8
+    }
+    return 0
+}
+
+# The program goes on here. From the start of the copy until its answer nothing
+# may be changed but the stack and the notes: the copy is reading.
+proc os_fork_start(f) {
+    f := Fork(f)
+    alloc from := __peek64(((f + Fork.context + 15) & -16) + CTX_CALLED)
+    f.used := f.top - from
+    __memcpy(f.kept, from, f.used)
+    __memcpy(f.kept, f + Fork.called, 24)
+    alloc flags := 4                       # CREATE_SUSPENDED
+    if os_u32(__wincall0(__import("kernel32.dll!GetConsoleCP"))) == 0 {
+        flags := 134217732                 # and CREATE_NO_WINDOW: this one has none
+    }
+    alloc r := 0
+    alloc tries := 0
+    alloc h := 0
+    loop tries < FORK_TRIES and h == 0 {
+        tries := tries + 1
+        if os_u32(__wincall10(__import("kernel32.dll!CreateProcessW"), f.cell[1], f.cell[2], 0, 0, 1, flags, 0, 0, f + Fork.info, f + Fork.process)) == 0 {
+            r := 0 - os_last_error()
+            break
+        }
+        h := __peek64(f + Fork.process)
+        alloc pid := __peek32(f + Fork.process + 16)
+        r := os_fork_sockets(f, pid)
+        if r < 0 {
+            __wincall2(__import("kernel32.dll!TerminateProcess"), h, 0 - r)
+        } else {
+            r := pid
+            __wincall1(__import("kernel32.dll!ResumeThread"), __peek64(f + Fork.process + 8))
+        }
+        __wincall1(__import("kernel32.dll!CloseHandle"), __peek64(f + Fork.process + 8))
+        f.wait[0] := f.event
+        f.wait[1] := h
+        if os_u32(__wincall4(__import("kernel32.dll!WaitForMultipleObjects"), 2, f + Fork.wait, 0, 4294967295)) != 0 {
+            # It has ended, and says why.
+            __wincall2(__import("kernel32.dll!GetExitCodeProcess"), h, f + Fork.cell + 32)
+            r := 0 - os_u32(f.cell[4])
+            if r == 0 {
+                r := -487                  # ERROR_INVALID_ADDRESS
+            }
+            __wincall1(__import("kernel32.dll!CloseHandle"), h)
+            h := 0
+        }
+    }
+    os_fork_done(f)
+    if h != 0 { rt_kid_add(h, r) }
+    return r
+}
+
+# What is open is this program's alone again, and the notes go.
+proc os_fork_done(f) {
+    f := Fork(f)
+    os_fork_handles(0)
+    os_fork_streams(f, 0)
+    if f.event != 0 {
+        __wincall1(__import("kernel32.dll!CloseHandle"), f.event)
+    }
+    if f.parent != 0 {
+        __wincall1(__import("kernel32.dll!CloseHandle"), f.parent)
+    }
+    os_free(f, f.size)
+    return 0
+}
+
+# The copy goes on here, with the stack and the heap of the program.
+proc os_fork_began(f) {
+    f := Fork(f)
+    alloc mine := f.mine
+    __wincall1(__import("kernel32.dll!SetEvent"), f.event)
+    if os_wsa_on {
+        os_wsa_on := 0
+        os_wsa_start()
+        os_fork_sockets(f, 0)
+    }
+    os_fork_done(f)
+    os_free(mine, 0)
+    # The other copies are the program's.
+    rt_kids_n := 0
+    # It put the console into its state and puts it back.
+    os_saved_cp := 0
+    os_con_have := 0
+    # The thread of --profile stayed there: see os_profile_over().
+    __poke64(rt_entry_rsp + 16, 0)
+    if os_ctrl != 0 {
+        __wincall2(__import("kernel32.dll!SetConsoleCtrlHandler"), os_ctrl - 64, 1)
+    }
+    return 0
+}
+
+# The first thing a program does that has fork in it: is it a copy? If so,
+# this does not return. Nothing of the runtime works yet, and what is stored
+# in a global is gone when those of the program come.
+proc os_fork_back() {
+    alloc info := __wincall4(__import("kernel32.dll!VirtualAlloc"), 0, 4096, 12288, 4)
+    if info == 0 {
+        return 0
+    }
+    __wincall1(__import("kernel32.dll!GetStartupInfoW"), info)
+    alloc block := 0
+    if __peek16(info + 66) == 56 {
+        block := __peek64(info + 72)
+    }
+    __wincall3(__import("kernel32.dll!VirtualFree"), info, 0, 32768)
+    if block != 0 {
+        if __peek64(block + 8) == FORK_MAGIC {
+            __wincall1(__import("kernel32.dll!ExitProcess"), os_fork_take(block))
+        }
+    }
+    return 0
+}
+
+# n bytes of the program, from its address `at` to `to`: 0, or an error code.
+proc os_fork_read(parent, at, to, n) {
+    if os_u32(__wincall5(__import("kernel32.dll!ReadProcessMemory"), parent, at, to, n, 0)) == 0 {
+        return os_last_error()
+    }
+    return 0
+}
+
+# Become the program. Returns only if that cannot be: an error code.
+proc os_fork_take(block) {
+    alloc parent := __peek64(block + 16)
+    alloc from := __peek64(block + 24)
+    alloc size := __peek64(block + 32)
+    alloc base := __wincall1(__import("kernel32.dll!GetModuleHandleW"), 0)
+    if base != __peek64(block + 40) {
+        return 487                         # ERROR_INVALID_ADDRESS
+    }
+    alloc cell := __peek64(block + 48)
+    if __wincall4(__import("kernel32.dll!VirtualAlloc"), cell, size + 4096, 12288, 4) != cell {
+        return 487
+    }
+    alloc f := Fork(cell + 4096)
+    alloc e := os_fork_read(parent, from, f, size)
+    if e == 0 {
+        e := os_fork_same(parent, base, cell)
+    }
+    alloc rows := f + (f.rows_at - from)
+    alloc end := rows + f.rows * FORK_ROW
+    alloc row := rows
+    loop row < end and e == 0 {
+        e := os_fork_row_in(parent, row, cell)
+        row := row + FORK_ROW
+    }
+    alloc teb := os_teb(cell)
+    alloc same := 0
+    alloc first := 0                       # the lowest page of the stack in use
+    if e == 0 and teb != 0 {
+        same := __peek64(teb + 5240) == f.low
+        if same == 0 {
+            first := f.top - f.used - 65536 & -4096
+            if first < f.low + 8192 {
+                first := f.low + 8192
+            }
+            e := os_fork_stack(f.low, first, f.top)
+        }
+    }
+    if e != 0 or teb == 0 {
+        return e
+    }
+    # The globals come last: from here on this is no longer a program of its
+    # own.
+    row := rows
+    loop row < end and e == 0 {
+        if __peek64(row) == FORK_DATA {
+            e := os_fork_read(parent, __peek64(row + 8), __peek64(row + 8), __peek64(row + 16))
+        }
+        row := row + FORK_ROW
+    }
+    if e != 0 {
+        return e
+    }
+    alloc g := Fork(from)
+    g.copy := 1
+    if same {
+        # The two have their stacks at the same place, and the one of the
+        # program is to be written over this one: not over what is in use.
+        os_fork_below(g, g.top - g.used - 65536)
+    }
+    __poke64(teb + 8, g.top)
+    __poke64(teb + 16, first)
+    __poke64(teb + 5240, g.low)
+    return os_fork_land(g)
+}
+
+# Has the system loaded its libraries at the addresses where the program has
+# them? The first procs of each say so: they are in the tables that the
+# loader fills in (the import descriptors, 20 bytes for each library).
+proc os_fork_same(parent, base, cell) {
+    alloc at := base + os_u32(__peek32(base + __peek32(base + 60) + 144))
+    loop __peek32(at + 16) != 0 {
+        alloc slot := base + os_u32(__peek32(at + 16))
+        alloc e := os_fork_read(parent, slot, cell, 8)
+        if e != 0 {
+            return e
+        }
+        if __peek64(cell) != __peek64(slot) {
+            return 487
+        }
+        at := at + 20
+    }
+    return 0
+}
+
+proc os_fork_row_in(parent, row, cell) {
+    alloc what := __peek64(row)
+    alloc at := __peek64(row + 8)
+    alloc size := __peek64(row + 16)
+    alloc more := __peek64(row + 24)
+    if what == FORK_ROOM {
+        if __wincall4(__import("kernel32.dll!VirtualAlloc"), at, size, 8192, more) != at {
+            return 487
+        }
+    } elif what == FORK_PART {
+        if __wincall4(__import("kernel32.dll!VirtualAlloc"), at, size, 4096, 4) != at {
+            return os_last_error()
+        }
+        # (PAGE_GUARD: the page below a stack, in which nothing is. Nobody can read it.)
+        alloc e := (more & 256) == 0 ? os_fork_read(parent, at, at, size) : 0
+        if e != 0 {
+            return e
+        }
+        if more != 4 {
+            __wincall4(__import("kernel32.dll!VirtualProtect"), at, size, more, cell)
+        }
+    } elif what == FORK_VIEW {
+        if __wincall6(__import("kernel32.dll!MapViewOfFileEx"), more, 6, 0, 0, size, at) != at {
+            return 487
+        }
+    }
+    return 0
+}
+
+# Room for the stack of the program, made as Windows makes one: reserved, the
+# end in use, and below that a page that lets it grow when it is touched.
+proc os_fork_stack(low, first, top) {
+    if __wincall4(__import("kernel32.dll!VirtualAlloc"), low, top - low, 8192, 4) != low {
+        return 487
+    }
+    if __wincall4(__import("kernel32.dll!VirtualAlloc"), first, top - first, 4096, 4) != first {
+        return os_last_error()
+    }
+    # PAGE_READWRITE | PAGE_GUARD
+    if __wincall4(__import("kernel32.dll!VirtualAlloc"), first - 4096, 4096, 4096, 260) == 0 {
+        return os_last_error()
+    }
+    return 0
+}
+
+# Call itself until the stack is below `at`.
+proc os_fork_below(f, at) {
+    if __rsp() > at {
+        alloc r := os_fork_below(f, at)
+        return r + 1
+    }
+    return os_fork_land(f)
+}
+
+# The stack of the program, then its registers: os_fork goes on after
+# RtlCaptureContext.
+proc os_fork_land(f) {
+    f := Fork(f)
+    __memcpy(f.top - f.used, f.kept, f.used)
+    __wincall2(__import("kernel32.dll!RtlRestoreContext"), (f + Fork.context + 15) & -16, 0)
+    return 0
+}
+
+# --- requests to stop ------------------------------------------------------------
+#
+# Ctrl-C, Ctrl-Break and the closing of the console arrive on a thread
+# the system starts for the purpose, as a call to a handler. The
+# handler is twenty bytes of machine code written here into a page of
+# its own: it adds one to a counter and says the request was dealt
+# with. Nothing else of the program runs on that thread.
+
+alloc os_ctrl := 0             # the counter's address, once asked for
+
+proc os_interrupts() {
+    if os_ctrl == 0 {
+        alloc page := os_room(4096)
+        if page == 0 {
+            return 0
+        }
+        # PAGE_EXECUTE_READWRITE
+        __wincall4(__import("kernel32.dll!VirtualProtect"), page, 4096, 64, os_scratch)
+        __poke64(page + 64, 0)
+        if OS_ARM64 {
+            __poke32(page, 0x10000209)     # adr x9, <the counter>
+            __poke32(page + 4, 0xC85FFD2A) # again: ldaxr x10, [x9]
+            __poke32(page + 8, 0x9100054A) # add x10, x10, #1
+            __poke32(page + 12, 0xC80BFD2A)    # stlxr w11, x10, [x9]
+            __poke32(page + 16, 0x35FFFFAB)    # cbnz w11, again
+            __poke32(page + 20, 0x52800020)    # mov w0, #1
+            __poke32(page + 24, 0xD65F03C0)    # ret
+            os_new_code(page, 64)
+        } else {
+            __poke8(page, 72)              # mov rax, <the counter>
+            __poke8(page + 1, 184)
+            __poke64(page + 2, page + 64)
+            __poke8(page + 10, 240)        # lock inc qword [rax]
+            __poke8(page + 11, 72)
+            __poke8(page + 12, 255)
+            __poke8(page + 13, 0)
+            __poke8(page + 14, 184)        # mov eax, 1
+            __poke32(page + 15, 1)
+            __poke8(page + 19, 195)        # ret
+        }
+        __wincall2(__import("kernel32.dll!SetConsoleCtrlHandler"), page, 1)
+        os_ctrl := page + 64
+    }
+    return __peek64(os_ctrl)
+}
+
+# Windows has no signals that a program could have treated otherwise. But
+# Ctrl-C is counted once interrupted() was called, and it has the name that
+# it has elsewhere.
+alloc os_sig_new := 0
+alloc os_ctrl_told := 0        # what the counter said at the last signals_seen()
+alloc os_start_ignore := 0
+alloc os_start_front := 0
+alloc os_start_self := 0
+alloc GROUP_JOIN := 16
+
+proc os_signal_names() {
+    return "HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM STKFLT CHLD CONT STOP TSTP TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH IO PWR SYS "
+}
+
+proc os_signal_action(sig, how) {
+    if how > SIG_USUAL {
+        return 0 - ERROR_NOT_SUPPORTED
+    }
+    return SIG_USUAL
+}
+
+proc os_sig_collect() {
+    if os_ctrl != 0 and __peek64(os_ctrl) != os_ctrl_told {
+        os_ctrl_told := __peek64(os_ctrl)
+        os_sig_new := os_sig_new | 4       # INT
+    }
+    return 0
+}
+
+proc os_terminal_group(group) {
+    return 0
+}
+
+# --- the console ----------------------------------------------------------------
+#
+# Raw mode is three console-mode flags; keys arrive as input records;
+# and the bytes handed to the program are the UTF-8 and VT sequences a
+# Unix terminal would have sent, so games and editors need nothing
+# special for Windows.
+
+proc os_set_raw(on) {
+    alloc h := os_handle(0)
+    if h == 0 or h == -1 or os_u32(__wincall2(__import("kernel32.dll!GetConsoleMode"), h, os_scratch)) == 0 {
+        return -6
+    }
+    alloc mode := __peek32(os_scratch)
+    # ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT
+    alloc cooked := 7
+    if on {
+        if os_con_have == 0 {
+            os_con_saved := mode
+            os_con_have := 1
+        }
+        alloc raw := mode & ~cooked
+        # ENABLE_VIRTUAL_TERMINAL_INPUT, where the console knows it.
+        if os_u32(__wincall2(__import("kernel32.dll!SetConsoleMode"), h, raw | 512)) != 0 {
+            os_con_vt := 1
+        } elif os_u32(__wincall2(__import("kernel32.dll!SetConsoleMode"), h, raw)) != 0 {
+            os_con_vt := 0
+        } else {
+            return 0 - os_last_error()
+        }
+    } else {
+        alloc restore := (mode | cooked) & ~512
+        if os_con_have {
+            restore := os_con_saved
+        }
+        os_con_have := 0
+        os_con_vt := 0
+        os_con_head := 0
+        os_con_len := 0
+        os_con_hi := 0
+        if os_u32(__wincall2(__import("kernel32.dll!SetConsoleMode"), h, restore)) == 0 {
+            return 0 - os_last_error()
+        }
+    }
+    os_raw_on := on
+    return 0
+}
+
+proc os_con_push(b) {
+    if os_con_q == 0 {
+        os_con_q := rt_alloc(CON_QUEUE)
+    }
+    if os_con_len < CON_QUEUE {
+        __poke8(os_con_q + (os_con_head + os_con_len) % CON_QUEUE, b)
+        os_con_len := os_con_len + 1
+    }
+    return 0
+}
+
+proc os_con_pop() {
+    if os_con_len == 0 {
+        return -1
+    }
+    alloc b := __peek8(os_con_q + os_con_head)
+    os_con_head := (os_con_head + 1) % CON_QUEUE
+    os_con_len := os_con_len - 1
+    return b
+}
+
+# Queue one UTF-16 unit as UTF-8, pairing surrogates.
+proc os_con_push_utf16(unit) {
+    alloc c := unit
+    if unit >= 55296 and unit <= 56319 {
+        os_con_hi := unit
+        return 0
+    }
+    if unit >= 56320 and unit <= 57343 {
+        if os_con_hi == 0 {
+            return 0
+        }
+        c := 65536 + ((os_con_hi - 55296) << 10) + (unit - 56320)
+    }
+    os_con_hi := 0
+    if c < 128 {
+        os_con_push(c)
+    } elif c < 2048 {
+        os_con_push(192 | (c >> 6))
+        os_con_push(128 | (c & 63))
+    } elif c < 65536 {
+        os_con_push(224 | (c >> 12))
+        os_con_push(128 | ((c >> 6) & 63))
+        os_con_push(128 | (c & 63))
+    } else {
+        os_con_push(240 | (c >> 18))
+        os_con_push(128 | ((c >> 12) & 63))
+        os_con_push(128 | ((c >> 6) & 63))
+        os_con_push(128 | (c & 63))
+    }
+    return 0
+}
+
+# Up to n bytes of what is typed at the console, once there are some, or 0
+# at its end. ReadFile would give them in the code page that the console has
+# for what is typed, an old one with few letters. So this asks for UTF-16.
+#
+# Ctrl-Z at the start of a line is the end, as it is for ReadFile.
+alloc CON_UNITS := 256                 # as UTF-8 never more than CON_QUEUE
+
+proc os_con_read(h, p, n) {
+    if n <= 0 {
+        return 0
+    }
+    loop os_con_len == 0 {
+        alloc units := os_tmp(CON_UNITS * 2)
+        alloc cell := os_scratch + 16
+        __poke32(cell, 0)
+        __wincall1(__import("kernel32.dll!SetLastError"), 0)
+        alloc ok := os_u32(__wincall5(__import("kernel32.dll!ReadConsoleW"), h, units, CON_UNITS, cell, 0))
+        alloc e := os_u32(__wincall0(__import("kernel32.dll!GetLastError")))
+        alloc got := __peek32(cell)
+        alloc first := __peek16(units)
+        # The end is asked for only where the line begins and only when lines
+        # are read as a whole.
+        if got > 0 and first == 26 and os_con_line and os_raw_on == 0 {
+            got := 0
+            e := 0
+        }
+        alloc i := 0
+        loop i < got {
+            os_con_push_utf16(__peek16(units + i * 2))
+            i := i + 1
+        }
+        if got > 0 {
+            os_con_line := __peek16(units + (got - 1) * 2) == 10
+        }
+        os_tmp_free(units)
+        if ok == 0 {
+            return 0 - (e == 0 ? 1 : e)
+        }
+        # Ctrl-C ends the call and not what is typed: ERROR_OPERATION_ABORTED.
+        # If the program does not count it, it is about to be ended.
+        if got == 0 and e != 995 {
+            return 0
+        }
+    }
+    alloc done := 0
+    loop done < n and os_con_len > 0 {
+        __poke8(p + done, os_con_pop())
+        done := done + 1
+    }
+    return done
+}
+
+alloc os_con_line := 1                 # the next that is typed begins a line
+
+# What follows ESC in the sequence a VT terminal sends for a
+# navigation key, or 0.
+proc os_con_vk(vk) {
+    if vk == 38 { return "[A" }
+    if vk == 40 { return "[B" }
+    if vk == 39 { return "[C" }
+    if vk == 37 { return "[D" }
+    if vk == 36 { return "[H" }
+    if vk == 35 { return "[F" }
+    if vk == 45 { return "[2~" }
+    if vk == 46 { return "[3~" }
+    if vk == 33 { return "[5~" }
+    if vk == 34 { return "[6~" }
+    return 0
+}
+
+# One byte from the keyboard, or -1 when none is waiting.
+proc os_read_key() {
+    alloc b := os_con_pop()
+    if b >= 0 {
+        return b
+    }
+    alloc h := os_handle(0)
+    if h == 0 or h == -1 {
+        return -1
+    }
+    if os_u32(__wincall2(__import("kernel32.dll!GetConsoleMode"), h, os_scratch)) == 0 {
+        # Not a console: a pipe or a file.
+        alloc cell := os_scratch + 48
+        if os_read(0, cell, 1) == 1 {
+            return __peek8(cell)
+        }
+        return -1
+    }
+    alloc rec := os_scratch + 64           # one INPUT_RECORD
+    loop true {
+        __poke32(os_scratch, 0)
+        if os_u32(__wincall2(__import("kernel32.dll!GetNumberOfConsoleInputEvents"), h, os_scratch)) == 0 {
+            return -1
+        }
+        if __peek32(os_scratch) == 0 {
+            return -1
+        }
+        __poke32(os_scratch, 0)
+        if os_u32(__wincall4(__import("kernel32.dll!ReadConsoleInputW"), h, rec, 1, os_scratch)) == 0 {
+            return -1
+        }
+        if __peek32(os_scratch) == 0 {
+            return -1
+        }
+        # A key going down: KEY_EVENT with bKeyDown set. A letter that the
+        # keyboard does not have, from the clipboard or typed as a number,
+        # comes when the Alt key (18) goes up.
+        if __peek16(rec) == 1 and (__peek32(rec + 4) != 0 or __peek16(rec + 10) == 18 and __peek16(rec + 14) != 0) {
+            alloc repeat := __peek16(rec + 8)
+            if repeat == 0 {
+                repeat := 1
+            }
+            alloc unit := __peek16(rec + 14)
+            if unit == 13 {
+                unit := 10                 # Enter, as the terminals of Unix have it
+            }
+            alloc seq := 0
+            if unit == 0 and os_con_vt == 0 {
+                seq := os_con_vk(__peek16(rec + 10))
+            }
+            loop repeat > 0 {
+                if unit != 0 {
+                    os_con_push_utf16(unit)
+                } elif seq != 0 {
+                    os_con_push(27)
+                    alloc i := 0
+                    loop i < __peek64(seq + S_BYTES) {
+                        os_con_push(__peek8(seq + S_DATA + i))
+                        i := i + 1
+                    }
+                }
+                repeat := repeat - 1
+            }
+            b := os_con_pop()
+            if b >= 0 {
+                return b
+            }
+        }
+    }
+    return -1
+}
+
+# --- terminals of our own ----------------------------------------------------------
+#
+# What Windows calls a pseudo console, since version 1809 of Windows 10: a
+# console without a window. What programs show in it comes out of a pipe as
+# text with escape sequences, and what is written to another pipe is typed.
+#
+# The descriptor of a terminal is our end of the first pipe, so everything that
+# waits for pipes and reads them knows it. The rest is in a table:
+
+alloc PTYS := 64
+alloc PTY_SIZE := 48
+alloc PTY_OUT := 0             # the descriptor, 0 when the entry is free
+alloc PTY_IN := 8              # our end of the pipe for what is typed
+alloc PTY_CONSOLE := 16        # the pseudo console, 0 once it is being closed
+alloc PTY_PROCESS := 24        # the program in it, or 0
+alloc PTY_SHAPE := 32          # rows << 32 | columns
+alloc PTY_WAIT := 40           # reading waits until there is something
+alloc os_ptys := 0
+alloc os_pty_new := 0          # the entry that os_process_start is to use
+alloc os_pty_slave := 0        # nothing: a program gets the console itself
+
+# A function of kernel32.dll that older versions of Windows do not have, or 0.
+proc os_kernel(name) {
+    alloc w := os_wide("kernel32.dll" + S_DATA)
+    alloc lib := __wincall1(__import("kernel32.dll!GetModuleHandleW"), w)
+    os_tmp_free(w)
+    return __wincall2(__import("kernel32.dll!GetProcAddress"), lib, name + S_DATA)
+}
+
+# The entry of a descriptor, or 0.
+proc os_pty_find(fd) {
+    if os_ptys == 0 or fd <= 0 {
+        return 0
+    }
+    alloc e := os_ptys
+    loop e < os_ptys + PTYS * PTY_SIZE {
+        if __peek64(e + PTY_OUT) == fd {
+            return e
+        }
+        e := e + PTY_SIZE
+    }
+    return 0
+}
+
+# A new terminal, 24 lines of 80 letters: its descriptor, or minus the error.
+proc os_pty_open() {
+    alloc make := os_kernel("CreatePseudoConsole")
+    if make == 0 {
+        return 0 - ERROR_NOT_SUPPORTED
+    }
+    if os_ptys == 0 {
+        os_ptys := rt_alloc(PTYS * PTY_SIZE)
+        __memset(os_ptys, 0, PTYS * PTY_SIZE)
+    }
+    alloc e := os_ptys
+    loop __peek64(e + PTY_OUT) != 0 {
+        e := e + PTY_SIZE
+        if e == os_ptys + PTYS * PTY_SIZE {
+            return -4                      # ERROR_TOO_MANY_OPEN_FILES
+        }
+    }
+    alloc ends := os_tmp(40)               # typed: to read, to write; shown: the same; the console
+    __memset(ends, 0, 40)
+    alloc r := 0
+    if os_u32(__wincall4(__import("kernel32.dll!CreatePipe"), ends, ends + 8, 0, 65536)) == 0 {
+        r := 0 - os_last_error()
+    } elif os_u32(__wincall4(__import("kernel32.dll!CreatePipe"), ends + 16, ends + 24, 0, 65536)) == 0 {
+        r := 0 - os_last_error()
+    } else {
+        alloc failed := os_u32(__wincall5(make, 24 << 16 | 80, __peek64(ends), __peek64(ends + 24), 0, ends + 32))
+        if failed != 0 {
+            r := 0 - (failed & 65535)      # an HRESULT; the error is its lower half
+        }
+    }
+    # The console has its own handles for its ends.
+    os_pty_drop(__peek64(ends))
+    os_pty_drop(__peek64(ends + 24))
+    if r < 0 {
+        os_pty_drop(__peek64(ends + 8))
+        os_pty_drop(__peek64(ends + 16))
+    } else {
+        r := __peek64(ends + 16)
+        __poke64(e + PTY_OUT, r)
+        __poke64(e + PTY_IN, __peek64(ends + 8))
+        __poke64(e + PTY_CONSOLE, __peek64(ends + 32))
+        __poke64(e + PTY_PROCESS, 0)
+        __poke64(e + PTY_SHAPE, 24 << 32 | 80)
+        os_pipe_nonblocking(__peek64(e + PTY_IN), 1, 0)
+        os_pty_new := e
+    }
+    os_tmp_free(ends)
+    return r
+}
+
+proc os_pty_drop(h) {
+    if h != 0 {
+        __wincall1(__import("kernel32.dll!CloseHandle"), h)
+    }
+    return 0
+}
+
+# Start the strings of `list` in the terminal that os_pty_open has just made.
+# As os_process_start.
+proc os_pty_process(list, dir, env) {
+    alloc e := os_pty_new
+    os_pty_new := 0
+    alloc w := os_cmd_line(list)
+    alloc wdir := dir != 0 ? os_wide(dir + S_DATA) : 0
+    alloc old := 0
+    if env != 0 {
+        old := rt_dict_new()
+        os_env_change(env, old)
+    }
+    # A list of one attribute, which says what console the program gets.
+    alloc cell := os_scratch + 40
+    __poke64(cell, 0)
+    __wincall4(__import("kernel32.dll!InitializeProcThreadAttributeList"), 0, 1, 0, cell)
+    alloc attributes := os_tmp(__peek64(cell) + 16)
+    alloc si := os_tmp(136)                # STARTUPINFOEXW, then PROCESS_INFORMATION
+    alloc pi := si + 112
+    __memset(si, 0, 136)
+    __poke32(si, 112)
+    # Streams of its own, and they are none: then it takes those of its console.
+    # Without this it gets ours, if ours are files or pipes.
+    __poke32(si + 60, 256)                 # STARTF_USESTDHANDLES
+    __poke64(si + 104, attributes)
+    alloc r := 0
+    # That we do not hear Ctrl-C, because whoever started us said so, would go on
+    # to the program. In a terminal of its own it is to hear it. Windows keeps this
+    # in the parameters of a process: PEB.ProcessParameters->ConsoleFlags.
+    alloc deaf := __peek32(__peek64(__wincall0(__import("ntdll.dll!RtlGetCurrentPeb")) + 32) + 24) & 1
+    if deaf { __wincall2(__import("kernel32.dll!SetConsoleCtrlHandler"), 0, 0) }
+    if os_u32(__wincall4(__import("kernel32.dll!InitializeProcThreadAttributeList"), attributes, 1, 0, cell)) == 0 {
+        r := 0 - os_last_error()
+    } else {
+        # PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, EXTENDED_STARTUPINFO_PRESENT
+        if os_u32(__wincall7(__import("kernel32.dll!UpdateProcThreadAttribute"), attributes, 0, 131094, __peek64(e + PTY_CONSOLE), 8, 0, 0)) == 0 or os_u32(__wincall10(__import("kernel32.dll!CreateProcessW"), 0, w, 0, 0, 0, 524288, 0, wdir, si, pi)) == 0 {
+            r := 0 - os_last_error()
+            if r == -267 {                 # ERROR_DIRECTORY
+                rt_start_stage := 4
+            }
+        } else {
+            r := __peek64(pi)
+            rt_start_pid := __peek32(pi + 16)
+            __wincall1(__import("kernel32.dll!CloseHandle"), __peek64(pi + 8))
+            alloc ours := os_dup(r)
+            __poke64(e + PTY_PROCESS, ours < 0 ? 0 : ours)
+        }
+        __wincall1(__import("kernel32.dll!DeleteProcThreadAttributeList"), attributes)
+    }
+    if deaf { __wincall2(__import("kernel32.dll!SetConsoleCtrlHandler"), 0, 1) }
+    if env != 0 {
+        os_env_change(old, 0)
+        rt_drop(T_DICT, old)
+    }
+    os_tmp_free(si)
+    os_tmp_free(attributes)
+    if wdir != 0 {
+        os_tmp_free(wdir)
+    }
+    os_tmp_free(w)
+    return r
+}
+
+proc os_pty_spawn(list, argv) {
+    alloc fd := os_pty_open()
+    if fd < 0 {
+        return fd
+    }
+    alloc p := os_pty_process(list, 0, 0)
+    if p < 0 {
+        os_pty_close(fd)
+        return p
+    }
+    __wincall1(__import("kernel32.dll!CloseHandle"), p)
+    return fd
+}
+
+# Close the console of an entry. Until Windows 11 24H2 that waits until all that
+# it still shows has been read, and we are the ones to read it. So a thread does
+# it: one whose only procedure is the function itself.
+proc os_pty_hang_up(e) {
+    alloc console := __peek64(e + PTY_CONSOLE)
+    if console != 0 {
+        __poke64(e + PTY_CONSOLE, 0)
+        os_pty_drop(__wincall6(__import("kernel32.dll!CreateThread"), 0, 0, os_kernel("ClosePseudoConsole"), console, 0, 0))
+    }
+    return 0
+}
+
+# Windows keeps a console open when the program in it has ended. Elsewhere the
+# terminal has come to its end then, once all is read. Called before a look into
+# pipe h.
+proc os_pty_look(h) {
+    alloc e := os_pty_find(h)
+    if e != 0 and __peek64(e + PTY_CONSOLE) != 0 and __peek64(e + PTY_PROCESS) != 0 {
+        if os_u32(__wincall2(__import("kernel32.dll!WaitForSingleObject"), __peek64(e + PTY_PROCESS), 0)) == 0 {
+            os_pty_hang_up(e)
+        }
+    }
+    return 0
+}
+
+proc os_pty_read(fd, buf, n) {
+    if fd < 0 {
+        return -1
+    }
+    alloc e := os_pty_find(fd)
+    if e != 0 and __peek64(e + PTY_WAIT) != 0 {
+        # In short steps: nothing but a look tells that the program has ended.
+        loop os_pipe_waiting(fd) == 0 {
+            os_sleep_ms(5)
+        }
+    }
+    return os_pipe_read(fd, buf, n, 1)
+}
+
+proc os_pty_write(fd, p, n) {
+    alloc e := os_pty_find(fd)
+    if e == 0 {
+        return -6                          # ERROR_INVALID_HANDLE
+    }
+    return os_pipe_write(__peek64(e + PTY_IN), p, n, 1)
+}
+
+# The programs in it are told that their console closes, which ends them.
+proc os_pty_close(fd) {
+    alloc e := os_pty_find(fd)
+    if e == 0 {
+        return 0
+    }
+    if os_pty_new == e {
+        os_pty_new := 0
+    }
+    # Nobody reads what it still shows: without this end it does not wait.
+    os_pty_drop(__peek64(e + PTY_IN))
+    os_pty_drop(__peek64(e + PTY_OUT))
+    os_pty_hang_up(e)
+    os_pty_drop(__peek64(e + PTY_PROCESS))
+    __memset(e, 0, PTY_SIZE)
+    return 0
+}
+
+proc os_pty_resize(fd, rows, cols) {
+    alloc e := os_pty_find(fd)
+    if e == 0 {
+        return 0 - ERROR_NOT_SUPPORTED
+    }
+    if rows < 1 or rows > 32767 or cols < 1 or cols > 32767 {
+        return -87                         # ERROR_INVALID_PARAMETER
+    }
+    if __peek64(e + PTY_CONSOLE) != 0 {
+        alloc failed := os_u32(__wincall2(os_kernel("ResizePseudoConsole"), __peek64(e + PTY_CONSOLE), rows << 16 | cols))
+        if failed != 0 {
+            return 0 - (failed & 65535)
+        }
+    }
+    __poke64(e + PTY_SHAPE, rows << 32 | cols)
+    return 0
+}
+
+# --- TCP -------------------------------------------------------------------------
+
+alloc os_wsa_on := 0
+
+proc os_sock_error() {
+    alloc e := os_u32(__wincall0(__import("ws2_32.dll!WSAGetLastError")))
+    if e == 0 {
+        e := 1
+    }
+    return 0 - e
+}
+
+proc os_wsa_start() {
+    if os_wsa_on == 0 {
+        alloc data := os_tmp(512)
+        __wincall2(__import("ws2_32.dll!WSAStartup"), 514, data)
+        os_tmp_free(data)
+        os_wsa_on := 1
+    }
+    return 0
+}
+
+# The addresses of a host and port (a list the system owns; free it
+# with freeaddrinfo), or 0.
+proc os_resolve(host, port, passive) {
+    os_no_host := E_NO_HOST
+    if rt_str_has_nul(host) {
+        return 0
+    }
+    # No name is every address of this machine for a listener, and nobody
+    # to connect to.
+    if __peek64(host + S_BYTES) == 0 {
+        if passive == 0 {
+            return 0
+        }
+        host := "0.0.0.0"
+    }
+    os_wsa_start()
+    alloc hints := os_tmp(64)
+    __memset(hints, 0, 64)
+    if passive {
+        __poke32(hints, 1)                 # AI_PASSIVE
+    }
+    __poke32(hints + 8, 1)                 # SOCK_STREAM
+    alloc service := rt_int_to_str(port)
+    alloc cell := os_scratch + 56
+    __poke64(cell, 0)
+    alloc r := os_u32(__wincall4(__import("ws2_32.dll!getaddrinfo"), host + S_DATA, service + S_DATA, hints, cell))
+    rt_drop(T_STR, service)
+    os_tmp_free(hints)
+    if r != 0 {
+        os_no_host := r
+        return 0
+    }
+    return __peek64(cell)
+}
+
+# The next address in such a list from ai on, IPv4 (want 1) or any other
+# (0). They are taken in this order, as in every back end.
+proc os_resolved(ai, want) {
+    loop ai != 0 and (__peek32(ai + 4) == 2) != want {
+        ai := __peek64(ai + 40)
+    }
+    return ai
+}
+
+# A socket for one address of the list, or -1. Programs that we start
+# do not get it; they would keep a connection open that we have closed.
+proc os_socket_for(ai) {
+    alloc s := __wincall3(__import("ws2_32.dll!socket"), __peek32(ai + 4), __peek32(ai + 8), __peek32(ai + 12))
+    if s != -1 {
+        os_inherit(s, 0)
+    }
+    return s
+}
+
+# A socket that is a file on this machine (Windows 10 and later), and
+# its address: 112 bytes.
+proc os_unix_socket() {
+    os_wsa_start()
+    alloc s := __wincall3(__import("ws2_32.dll!socket"), 1, 1, 0)
+    if s == -1 {
+        return os_sock_error()
+    }
+    return os_inherit(s, 0)
+}
+
+proc os_unix_addr(path) {
+    alloc sa := os_tmp(112)
+    __memset(sa, 0, 112)
+    __poke16(sa, 1)                        # AF_UNIX
+    __memcpy(sa + 2, path + S_DATA, __peek64(path + S_BYTES))
+    return sa
+}
+
+proc os_unix_connect(path) {
+    alloc s := os_unix_socket()
+    if s < 0 {
+        return s
+    }
+    alloc sa := os_unix_addr(path)
+    if os_u32(__wincall3(__import("ws2_32.dll!connect"), s, sa, 110)) != 0 {
+        alloc e := os_sock_error()
+        os_tmp_free(sa)
+        __wincall1(__import("ws2_32.dll!closesocket"), s)
+        # Windows says "refused" when there is no such file.
+        return os_exists(OS_HERE, path) ? e : -2
+    }
+    os_tmp_free(sa)
+    return s
+}
+
+# Is the folder there that a path leads to?
+proc os_folder_there(path) {
+    alloc b := rt_buf_new()
+    rt_buf_str(b, path)
+    rt_buf_str(b, "/..")
+    alloc folder := rt_buf_finish(b)
+    alloc r := os_exists(OS_HERE, folder)
+    rt_drop(T_STR, folder)
+    return r
+}
+
+# 0, or minus the error code.
+proc os_unix_bind(s, sa) {
+    if os_u32(__wincall3(__import("ws2_32.dll!bind"), s, sa, 110)) != 0 {
+        return os_sock_error()
+    }
+    return 0
+}
+
+proc os_unix_listen(path) {
+    alloc s := os_unix_socket()
+    if s < 0 {
+        return s
+    }
+    alloc sa := os_unix_addr(path)
+    alloc r := os_unix_bind(s, sa)
+    if r == 0 - E_ADDR_IN_USE {
+        # A socket's file stays when its server ends. When nobody answers
+        # there, it is one of those, and makes way. Such a file is a
+        # "reparse point" (1024); any other is not ours to remove.
+        alloc w := os_wide(path + S_DATA)
+        alloc attrs := os_u32(__wincall1(__import("kernel32.dll!GetFileAttributesW"), w))
+        os_tmp_free(w)
+        alloc other := os_unix_connect(path)
+        if other >= 0 {
+            __wincall1(__import("ws2_32.dll!closesocket"), other)
+        } elif other == 0 - E_REFUSED and attrs != 4294967295 and (attrs & 1024) != 0 {
+            os_unlink(OS_HERE, path)
+            r := os_unix_bind(s, sa)
+        }
+    }
+    os_tmp_free(sa)
+    if r < 0 and os_folder_there(path) == 0 {
+        r := -3                            # Windows calls it a network that is down
+    }
+    if r == 0 and os_u32(__wincall2(__import("ws2_32.dll!listen"), s, 511)) != 0 {
+        r := os_sock_error()
+    }
+    if r < 0 {
+        __wincall1(__import("ws2_32.dll!closesocket"), s)
+        return r
+    }
+    return s
+}
+
+# Why bind did not work. Nobody needs a right for a port here: what the
+# system calls "forbidden" is a port that another program has for itself, or
+# that the system keeps.
+proc os_bind_error() {
+    alloc e := os_sock_error()
+    return e == -10013 ? 0 - E_ADDR_IN_USE : e
+}
+
+# No program is handed a socket here (see `fds`).
+proc os_given_socket(fd, listens) { return -1 }
+
+proc os_tcp_listen(host, port) {
+    alloc res := os_resolve(host, port, 1)
+    if res == 0 {
+        return 0 - os_no_host
+    }
+    alloc ai := os_resolved(res, 1)
+    if ai == 0 {
+        ai := res
+    }
+    alloc s := os_socket_for(ai)
+    if s == -1 {
+        alloc e := os_sock_error()
+        __wincall1(__import("ws2_32.dll!freeaddrinfo"), res)
+        return e
+    }
+    if __peek32(ai + 4) == 23 {
+        # "::" takes IPv4 connections as well.
+        alloc cell := os_tmp(8)
+        __poke64(cell, 0)
+        __wincall5(__import("ws2_32.dll!setsockopt"), s, 41, 27, cell, 4)      # IPV6_V6ONLY
+        os_tmp_free(cell)
+    }
+    alloc r := os_u32(__wincall3(__import("ws2_32.dll!bind"), s, __peek64(ai + 32), __peek64(ai + 16)))
+    if r == 0 {
+        r := os_u32(__wincall2(__import("ws2_32.dll!listen"), s, 511))
+    }
+    alloc e := 0
+    if r != 0 {
+        e := os_bind_error()
+        __wincall1(__import("ws2_32.dll!closesocket"), s)
+    }
+    __wincall1(__import("ws2_32.dll!freeaddrinfo"), res)
+    if e != 0 {
+        return e
+    }
+    return s
+}
+
+# Is this result the error of a non-blocking call that would have had
+# to wait?
+proc os_would_block(r) {
+    return r == 0 - E_WOULD_BLOCK
+}
+
+# A connection fresh from accept or connect: send what is written at
+# once (TCP_NODELAY), as on Linux.
+proc os_tcp_tune(s) {
+    alloc cell := os_tmp(8)
+    __poke64(cell, 1)
+    __wincall5(__import("ws2_32.dll!setsockopt"), s, 6, 1, cell, 4)
+    os_tmp_free(cell)
+    return 0
+}
+
+# Nothing more will be written.
+proc os_tcp_finish(s) {
+    if os_u32(__wincall2(__import("ws2_32.dll!shutdown"), s, 1)) != 0 {      # SD_SEND
+        return os_sock_error()
+    }
+    return 0
+}
+
+proc os_tcp_nonblocking(s, on) {
+    alloc cell := os_tmp(8)
+    __poke64(cell, on != 0)
+    alloc r := os_u32(__wincall3(__import("ws2_32.dll!ioctlsocket"), s, FIONBIO, cell))
+    os_tmp_free(cell)
+    if r != 0 {
+        return os_sock_error()
+    }
+    return 0
+}
+
+# Two sockets that are connected with each other. Windows makes such pairs of
+# no kind, so the one calls the other on this machine; H_PAIR says so (see
+# rt_stream_read). A stranger who calls the listener first is sent away.
+alloc OS_PAIR_KIND := H_PAIR
+
+proc os_tcp_pair(both) {
+    os_wsa_start()
+    alloc sa := os_tmp(40)                 # two addresses and the length of one
+    __memset(sa, 0, 40)
+    __poke16(sa, 2)                        # AF_INET,
+    __poke32(sa + 4, 16777343)             # 127.0.0.1, any port
+    __poke32(sa + 32, 16)
+    alloc a := -1
+    alloc b := -1
+    alloc r := 0
+    alloc l := __wincall3(__import("ws2_32.dll!socket"), 2, 1, 6)
+    if l == -1 {
+        r := os_sock_error()
+    } else {
+        os_inherit(l, 0)
+        if os_u32(__wincall3(__import("ws2_32.dll!bind"), l, sa, 16)) != 0 or os_u32(__wincall2(__import("ws2_32.dll!listen"), l, 16)) != 0 or os_u32(__wincall3(__import("ws2_32.dll!getsockname"), l, sa, sa + 32)) != 0 {
+            r := os_sock_error()
+        }
+    }
+    if r == 0 {
+        a := __wincall3(__import("ws2_32.dll!socket"), 2, 1, 6)
+        if a == -1 {
+            r := os_sock_error()
+        } else {
+            os_inherit(a, 0)
+            if os_u32(__wincall3(__import("ws2_32.dll!connect"), a, sa, 16)) != 0 or os_u32(__wincall3(__import("ws2_32.dll!getsockname"), a, sa, sa + 32)) != 0 {
+                r := os_sock_error()
+            }
+        }
+    }
+    loop r == 0 and b == -1 {
+        __poke32(sa + 32, 16)
+        b := __wincall3(__import("ws2_32.dll!accept"), l, sa + 16, sa + 32)
+        if b == -1 {
+            r := os_sock_error()
+        } elif __peek64(sa + 16) != __peek64(sa) {     # family, port and address
+            __wincall1(__import("ws2_32.dll!closesocket"), b)
+            b := -1
+        }
+    }
+    if l != -1 {
+        __wincall1(__import("ws2_32.dll!closesocket"), l)
+    }
+    os_tmp_free(sa)
+    if r != 0 {
+        if a != -1 {
+            __wincall1(__import("ws2_32.dll!closesocket"), a)
+        }
+        return r
+    }
+    os_inherit(b, 0)
+    os_tcp_tune(a)
+    os_tcp_tune(b)
+    __poke32(both, a)
+    __poke32(both + 4, b)
+    return 0
+}
+
+# Is this result of reading from such a pair the end of the other program?
+# Elsewhere that is the end of what there is to read.
+proc os_pair_over(r) {
+    return r == 0 - WSAECONNRESET or r == -10053     # WSAECONNABORTED
+}
+
+# The sockets of a program that ends are closed one by one. Windows would do
+# it as well, but it tells the other end that the connection broke, and what
+# was written last can be lost.
+proc os_hang_up() {
+    if os_wsa_on and rt_socks != 0 {
+        alloc h := 0
+        loop h < rt_socks_room {
+            alloc e := rt_socks + h * SOCK_SIZE
+            if __peek64(e) != 0 and rt_is_sock(__peek64(e + 8)) {
+                __wincall1(__import("ws2_32.dll!closesocket"), __peek64(e) - 1)
+            }
+            h := h + 1
+        }
+    }
+    return 0
+}
+
+proc os_tcp_accept(s) {
+    alloc c := __wincall3(__import("ws2_32.dll!accept"), s, 0, 0)
+    if c == -1 {
+        return os_sock_error()
+    }
+    # Windows hands a connection the listener's mode. Every socket of
+    # ours starts out blocking, whatever it came from.
+    os_tcp_nonblocking(c, 0)
+    os_tcp_tune(c)
+    os_inherit(c, 0)
+    return c
+}
+
+# Wait until the socket s, which does not make its program wait, has its
+# connection. 0, or minus the error code. (WSAPoll of older systems does
+# not tell about a connection that failed; select does.)
+proc os_connected(s, ms) {
+    if rt_co_task == 0 { return os_connected_in(s, ms) }
+    # In a task: a look now and then.
+    alloc until := os_clock_ms() + ms
+    alloc nap := 1
+    loop true {
+        alloc r := os_connected_in(s, 0)
+        if r != -10060 or (ms >= 0 and os_clock_ms() >= until) { return r }
+        if rt_nap(nap) == 0 - E_STOPPED { return 0 - E_STOPPED }
+        if nap < 10 { nap := nap + 1 }
+    }
+    return 0
+}
+
+proc os_connected_in(s, ms) {
+    alloc sets := os_tmp(1056)             # two fd_sets of 520 bytes and a timeval
+    __poke64(sets, 1)
+    __poke64(sets + 8, s)
+    __poke64(sets + 520, 1)
+    __poke64(sets + 528, s)
+    __poke32(sets + 1040, ms // 1000)
+    __poke32(sets + 1044, ms % 1000 * 1000)
+    alloc n := os_u32(__wincall5(__import("ws2_32.dll!select"), 0, 0, sets, sets + 520, sets + 1040))
+    alloc r := 0
+    if n == 4294967295 {
+        r := os_sock_error()
+    } elif n == 0 {
+        r := -10060                        # WSAETIMEDOUT
+    } elif __peek32(sets + 520) != 0 {
+        __poke32(sets, 0)
+        __poke32(sets + 8, 4)
+        # SOL_SOCKET, SO_ERROR
+        __wincall5(__import("ws2_32.dll!getsockopt"), s, 65535, 4103, sets, sets + 8)
+        r := 0 - os_u32(__peek32(sets))
+        if r == 0 {
+            r := -10061
+        }
+    }
+    os_tmp_free(sets)
+    return r
+}
+
+# Connect, in at most `ms` milliseconds unless that is negative.
+proc os_tcp_connect(host, port, ms) {
+    if ms > 2147483647 {
+        ms := -1
+    }
+    alloc end := os_clock_ms() + ms
+    alloc res := os_resolve(host, port, 0)
+    if res == 0 {
+        return 0 - os_no_host
+    }
+    alloc result := 0 - os_no_host
+    alloc v4 := 1
+    alloc ai := os_resolved(res, v4)
+    loop ai != 0 or v4 {
+        if ai == 0 {
+            v4 := 0
+            ai := os_resolved(res, 0)
+            continue
+        }
+        alloc s := os_socket_for(ai)
+        if s == -1 {
+            result := os_sock_error()
+        } else {
+            result := s
+            alloc limited := ms >= 0 or rt_co_task != 0
+            if limited {
+                os_tcp_nonblocking(s, 1)
+            }
+            if os_u32(__wincall3(__import("ws2_32.dll!connect"), s, __peek64(ai + 32), __peek64(ai + 16))) != 0 {
+                result := os_sock_error()
+                if limited and os_would_block(result) {
+                    alloc left := ms < 0 ? -1 : end - os_clock_ms()
+                    if left < 0 and ms >= 0 {
+                        left := 0
+                    }
+                    result := os_connected(s, left)
+                    if result == 0 {
+                        result := s
+                    }
+                }
+            }
+            if result == s {
+                if limited {
+                    os_tcp_nonblocking(s, 0)
+                }
+                os_tcp_tune(s)
+                break
+            }
+            __wincall1(__import("ws2_32.dll!closesocket"), s)
+        }
+        ai := os_resolved(__peek64(ai + 40), v4)
+    }
+    __wincall1(__import("ws2_32.dll!freeaddrinfo"), res)
+    return result
+}
+
+proc os_tcp_read(s, p, n) {
+    if n > 1073741824 {
+        n := 1073741824
+    }
+    alloc r := os_u32(__wincall4(__import("ws2_32.dll!recv"), s, p, n, 0))
+    if r == 4294967295 {
+        return os_sock_error()
+    }
+    return r
+}
+
+# Send n bytes at p: all of them on a blocking socket, as many as there
+# is room for on a non-blocking one. Returns the count sent, or minus
+# the error code.
+proc os_tcp_write(s, p, n) {
+    alloc sent := 0
+    loop n > 0 {
+        alloc step := n
+        if step > 1073741824 {
+            step := 1073741824
+        }
+        alloc r := os_u32(__wincall4(__import("ws2_32.dll!send"), s, p, step, 0))
+        if r == 4294967295 {
+            alloc e := os_sock_error()
+            if os_would_block(e) {
+                break
+            }
+            return e
+        }
+        p := p + r
+        n := n - r
+        sent := sent + r
+    }
+    return sent
+}
+
+proc os_tcp_close(s) {
+    if rt_watched_n > 0 { rt_watch_over(s, 1) }
+    __wincall1(__import("ws2_32.dll!closesocket"), s)
+    return 0
+}
+
+# The other end of a connection as text (see rt_peer_v4), or this end of
+# a socket with a true `own`. 0 when there is none.
+proc os_tcp_name(s, own) {
+    # Room for a SOCKADDR_UN of 110 bytes, which is asked for even when
+    # the path is empty; then the length.
+    alloc sa := os_tmp(120)
+    __memset(sa, 0, 120)
+    __poke32(sa + 112, 112)
+    alloc r := 0
+    if own {
+        r := os_u32(__wincall3(__import("ws2_32.dll!getsockname"), s, sa, sa + 112))
+    } else {
+        r := os_u32(__wincall3(__import("ws2_32.dll!getpeername"), s, sa, sa + 112))
+    }
+    alloc text := 0
+    alloc port := __peek8(sa + 2) * 256 + __peek8(sa + 3)
+    if r == 0 and __peek16(sa) == 2 {                       # AF_INET
+        text := rt_peer_v4(sa + 4, port)
+    } elif r == 0 and __peek16(sa) == 23 {                  # AF_INET6
+        text := rt_peer_v6(sa + 8, port)
+    } elif r == 0 and __peek16(sa) == 1 {                   # AF_UNIX
+        text := rt_str_from_c("unix" + S_DATA)
+    }
+    os_tmp_free(sa)
+    return text
+}
+
+# --- UDP ----------------------------------------------------------------------
+
+# The address of a group of machines (multicast): 224.0.0.0 to
+# 239.255.255.255, and what begins with ff.
+proc os_is_group(sa) {
+    if __peek16(sa) == 2 {
+        return (__peek8(sa + 4) & 240) == 224
+    }
+    return __peek8(sa + 8) == 255
+}
+
+proc os_set_option(s, level, name, p, n) {
+    return os_u32(__wincall5(__import("ws2_32.dll!setsockopt"), s, level, name, p, n))
+}
+
+# Bind the socket to every address of this machine and enter the group at
+# sa: see linux.omg. 0, or minus the error code.
+proc os_join_group(s, sa) {
+    alloc cell := os_tmp(32)
+    alloc six := __peek16(sa) == 23
+    __poke64(cell, 1)
+    os_set_option(s, 65535, 4, cell, 4)                       # SO_REUSEADDR
+    __poke64(cell + 24, 255)
+    alloc size := 8
+    if six {
+        os_set_option(s, 41, 27, cell, 4)                     # IPV6_V6ONLY
+        if (__peek8(sa + 9) & 15) <= 2 {
+            os_set_option(s, 41, 10, cell + 24, 4)            # IPV6_MULTICAST_HOPS
+            os_set_option(s, 41, 4, cell + 24, 4)             # IPV6_UNICAST_HOPS
+        }
+        size := 20
+        __memcpy(cell, sa + 8, 20)
+        __memset(sa + 8, 0, 20)
+        if __peek32(cell + 16) != 0 {
+            os_set_option(s, 41, 9, cell + 16, 4)             # IPV6_MULTICAST_IF
+        }
+    } else {
+        if (__peek32(sa + 4) & 16777215) == 224 {
+            os_set_option(s, 0, 10, cell + 24, 4)             # IP_MULTICAST_TTL
+            os_set_option(s, 0, 4, cell + 24, 4)              # IP_TTL
+        }
+        __poke32(cell, __peek32(sa + 4))
+        __poke32(cell + 4, 0)
+        __poke32(sa + 4, 0)
+    }
+    alloc e := 0
+    if os_u32(__wincall3(__import("ws2_32.dll!bind"), s, sa, six ? 28 : 16)) != 0 {
+        e := os_sock_error()
+    } elif os_set_option(s, six ? 41 : 0, 12, cell, size) != 0 {      # IP_ADD_MEMBERSHIP
+        e := os_sock_error()
+    }
+    os_tmp_free(cell)
+    return e
+}
+
+# A socket for single packets, at a port of this machine. There are none for
+# the messages of ping.
+proc os_udp_open(host, port, icmp) {
+    if icmp {
+        return 0 - ERROR_NOT_SUPPORTED
+    }
+    alloc res := os_resolve(host, port, 1)
+    if res == 0 {
+        return 0 - os_no_host
+    }
+    alloc ai := os_resolved(res, 1)
+    if ai == 0 {
+        ai := res
+    }
+    alloc s := __wincall3(__import("ws2_32.dll!socket"), __peek32(ai + 4), 2, 17)
+    alloc e := 0
+    if s == -1 {
+        e := os_sock_error()
+    } else {
+        os_inherit(s, 0)
+        alloc cell := os_tmp(8)
+        __poke64(cell, 0)
+        if __peek32(ai + 4) == 23 {
+            __wincall5(__import("ws2_32.dll!setsockopt"), s, 41, 27, cell, 4)      # IPV6_V6ONLY
+        }
+        __poke64(cell, 1)
+        __wincall5(__import("ws2_32.dll!setsockopt"), s, 65535, 32, cell, 4)       # SO_BROADCAST
+        os_tmp_free(cell)
+        if os_is_group(__peek64(ai + 32)) {
+            e := os_join_group(s, __peek64(ai + 32))
+        } elif os_u32(__wincall3(__import("ws2_32.dll!bind"), s, __peek64(ai + 32), __peek64(ai + 16))) != 0 {
+            e := os_bind_error()
+        }
+        if e != 0 {
+            __wincall1(__import("ws2_32.dll!closesocket"), s)
+        }
+    }
+    __wincall1(__import("ws2_32.dll!freeaddrinfo"), res)
+    return e != 0 ? e : s
+}
+
+# Send the n bytes at p as one packet: 0, or minus the error code.
+proc os_udp_send(s, host, port, p, n) {
+    alloc res := os_resolve(host, port, 0)
+    if res == 0 {
+        return 0 - os_no_host
+    }
+    alloc sa := os_tmp(40)
+    __memset(sa, 0, 40)
+    __poke32(sa + 32, 28)
+    __wincall3(__import("ws2_32.dll!getsockname"), s, sa, sa + 32)
+    alloc family := __peek16(sa)
+    alloc to := 0
+    alloc ai := os_resolved(res, family == 2)
+    if ai != 0 {
+        to := __peek64(ai + 32)
+    } elif family == 23 {
+        # An IPv4 address, as a socket for IPv6 writes it: ::ffff:a.b.c.d
+        ai := __peek64(res + 32)
+        __memset(sa, 0, 28)
+        __poke16(sa, 23)
+        __poke16(sa + 2, __peek16(ai + 2))
+        __poke16(sa + 18, 65535)
+        __poke32(sa + 20, __peek32(ai + 4))
+        to := sa
+    }
+    alloc r := 0 - WSAEAFNOSUPPORT
+    if to != 0 {
+        r := 0
+        if os_u32(__wincall6(__import("ws2_32.dll!sendto"), s, p, n, 0, to, family == 2 ? 16 : 28)) == 4294967295 {
+            r := os_sock_error()
+        }
+    }
+    os_tmp_free(sa)
+    __wincall1(__import("ws2_32.dll!freeaddrinfo"), res)
+    return r
+}
+
+# What udp_set changes, see linux.omg: here only the hops that packets may
+# make, and whether they stay whole.
+proc os_udp_set(s, what, v) {
+    if what > 1 {
+        return 0 - ERROR_NOT_SUPPORTED
+    }
+    alloc sa := os_tmp(40)
+    __memset(sa, 0, 40)
+    __poke32(sa + 28, 28)
+    __wincall3(__import("ws2_32.dll!getsockname"), s, sa, sa + 28)
+    __poke32(sa + 32, v)
+    alloc option := what == 0 ? 4 : 14                  # IP_TTL and IPV6_UNICAST_HOPS, or
+    alloc r := os_set_option(s, 0, option, sa + 32, 4)      # IP_DONTFRAGMENT and IPV6_DONTFRAG
+    if __peek16(sa) == 23 {
+        r := os_set_option(s, 41, option, sa + 32, 4)
+    }
+    alloc e := r != 0 ? os_sock_error() : 0
+    os_tmp_free(sa)
+    return e
+}
+
+alloc os_udp_told := 0
+
+proc os_udp_error(s, p, n, to) {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+# Take a packet of up to n bytes to p, and where it came from to `from`:
+# a socket address in 28 bytes. The size of the packet, or minus the error
+# code; the one of os_would_block when there is none.
+proc os_udp_recv(s, p, n, from, tell) {
+    alloc one := os_tmp(16)
+    alloc r := 0 - WSAECONNRESET
+    # That one means that nobody wanted what this socket sent before.
+    loop r == 0 - WSAECONNRESET {
+        __poke64(one, s)
+        __poke64(one + 8, POLLRDNORM)
+        r := os_u32(__wincall3(__import("ws2_32.dll!WSAPoll"), one, 1, 0))
+        if r == 0 {
+            r := 0 - E_WOULD_BLOCK
+            break
+        }
+        __poke32(from + 28, 28)
+        r := os_u32(__wincall6(__import("ws2_32.dll!recvfrom"), s, p, n, 0, from, from + 28))
+        if r == 4294967295 {
+            r := os_sock_error()
+        }
+    }
+    os_tmp_free(one)
+    return r
+}
+
+# The addresses of a host as strings, in a list that the caller owns. 0
+# when there are none.
+proc os_host_addresses(host) {
+    alloc res := os_resolve(host, 0, 0)
+    if res == 0 {
+        return 0
+    }
+    alloc l := rt_list_new()
+    alloc v4 := 1
+    loop v4 >= 0 {
+        alloc ai := os_resolved(res, v4)
+        alloc from := __peek64(l + L_LEN)
+        loop ai != 0 and __peek64(l + L_LEN) < from + 8 {
+            if __peek32(ai + 4) == 2 or __peek32(ai + 4) == 23 {
+                rt_address_push(l, __peek64(ai + 32))
+            }
+            ai := os_resolved(__peek64(ai + 40), v4)
+        }
+        v4 := v4 - 1
+    }
+    __wincall1(__import("ws2_32.dll!freeaddrinfo"), res)
+    return l
+}
+
+# --- waiting for several sockets ----------------------------------------------
+#
+# An array of WSAPOLLFD: [0] socket (64 bits) [8] what to wait for
+# (16 bits) [10] what happened (16 bits). WSAPoll takes sockets only: the
+# handle of a pipe or a file goes into a second array behind the first,
+# and its entry gets -1, which WSAPoll passes over.
+
+alloc POLLRDNORM := 256
+alloc POLLWRNORM := 16
+alloc POLL_TROUBLE := 7        # POLLERR | POLLHUP | POLLNVAL
+alloc os_poll_others := 0      # where the second array starts, of the one that is being filled
+
+# Bytes for an array of n entries.
+proc os_poll_size(n) {
+    os_poll_others := (n + 1) * 16
+    return (n + 1) * 24
+}
+
+# Entry i: wait for descriptor s to be readable (want 1) or writable
+# (2); `sock` says if it is a socket.
+proc os_poll_set(arr, i, s, want, sock) {
+    alloc other := -1
+    if sock == 0 {
+        other := s
+        s := -1
+    }
+    # What it is stays behind what happened, for os_poll_sock().
+    __poke64(arr + os_poll_others + i * 8, other)
+    __poke64(arr + i * 16, s)
+    __poke64(arr + i * 16 + 8, 0)
+    if want == 1 {
+        __poke16(arr + i * 16 + 8, POLLRDNORM)
+    } else {
+        __poke16(arr + i * 16 + 8, POLLWRNORM)
+    }
+    __poke16(arr + i * 16 + 12, sock)
+    return 0
+}
+
+# What was put into entry i of n, and where it is. os_poll_lost: its file is not there any more.
+proc os_poll_entry(arr, i) { return arr + i * 16 }
+proc os_poll_fd(arr, i, n) { return __peek64(os_poll_sock(arr, i) ? arr + i * 16 : arr + (n + 1) * 16 + i * 8) }
+proc os_poll_want(arr, i) { return __peek16(arr + i * 16 + 8) == POLLRDNORM ? 1 : 2 }
+proc os_poll_sock(arr, i) { return __peek16(arr + i * 16 + 12) != 0 }
+proc os_poll_lost(entry) { return __poke16(entry + 14, 1) }
+
+# Look at the entries that are not sockets, or were lost: how many are ready.
+proc os_poll_look(arr, n) {
+    alloc others := arr + (n + 1) * 16
+    alloc ready := 0
+    alloc i := 0
+    loop i < n {
+        alloc h := __peek64(others + i * 8)
+        if __peek16(arr + i * 16 + 14) != 0 {
+            __poke16(arr + i * 16 + 10, 4)         # POLLNVAL
+            ready := ready + 1
+        } elif h != -1 {
+            alloc got := 0
+            if __peek16(arr + i * 16 + 8) == POLLWRNORM {
+                got := POLLWRNORM
+            } else {
+                alloc kind := os_u32(__wincall1(__import("kernel32.dll!GetFileType"), h))
+                if kind == 3 {                     # FILE_TYPE_PIPE
+                    if os_pipe_waiting(h) != 0 {
+                        got := POLLRDNORM
+                    }
+                } elif kind == 2 {                 # FILE_TYPE_CHAR: a console
+                    if os_con_len > 0 and h == os_handle(0) or os_u32(__wincall2(__import("kernel32.dll!WaitForSingleObject"), h, 0)) == 0 {
+                        got := POLLRDNORM
+                    }
+                } else {
+                    got := POLLRDNORM
+                }
+            }
+            __poke16(arr + i * 16 + 10, got)
+            if got != 0 {
+                ready := ready + 1
+            }
+        }
+        i := i + 1
+    }
+    return ready
+}
+
+# Wait up to `timeout` milliseconds (negative: without limit) for one
+# of n entries. Returns 0 or more, or minus the error code.
+#
+# Nothing tells when a pipe has something to read, so with one of those
+# in the array the wait goes in steps of up to 10 ms.
+#
+# Nothing wakes WSAPoll when the user asks the program to stop, so once
+# the program has said it wants to hear of that (os_interrupts), the
+# wait is taken in steps of a tenth of a second with a look at the
+# counter between them. WSAPoll also refuses an empty array, which
+# here is simply a sleep.
+proc os_poll_wait(arr, n, timeout) { return rt_poll(arr, n, timeout) }
+
+proc os_poll(arr, n, timeout) {
+    alloc left := timeout
+    alloc socks := 0
+    alloc i := 0
+    loop i < n {
+        if __peek16(arr + i * 16 + 14) != 0 { __poke64(arr + i * 16, -1) }
+        socks := socks + (__peek64(arr + i * 16) != -1)
+        i := i + 1
+    }
+    if left > 2147483647 {
+        left := 2147483647
+    }
+    alloc seen := 0
+    if os_ctrl != 0 {
+        seen := __peek64(os_ctrl)
+    }
+    alloc nap := 1
+    os_poll_stopped := 0
+    loop true {
+        alloc step := left
+        if os_ctrl != 0 and (step < 0 or step > 100) {
+            step := 100
+        }
+        alloc others := 0
+        if socks < n {
+            others := os_poll_look(arr, n)
+            if others > 0 {
+                step := 0
+            } elif step < 0 or step > nap {
+                step := nap
+            }
+            if nap < 10 {
+                nap := nap + 1
+            }
+        }
+        alloc r := 0
+        if socks == 0 {
+            if step < 0 {
+                step := 3600000
+            }
+            __wincall1(__import("kernel32.dll!Sleep"), step)
+        } else {
+            r := os_u32(__wincall3(__import("ws2_32.dll!WSAPoll"), arr, n, step))
+            if r == 4294967295 {
+                return os_sock_error()
+            }
+            # WSAPoll has written into the entries of the others, too.
+            if socks < n {
+                others := os_poll_look(arr, n)
+            }
+        }
+        if r + others > 0 {
+            return r + others
+        }
+        if os_ctrl != 0 and __peek64(os_ctrl) != seen {
+            os_poll_stopped := 1
+            return 0
+        }
+        if left >= 0 {
+            left := left - step
+            if left <= 0 {
+                return 0
+            }
+        }
+    }
+    return 0
+}
+
+# Did a request to stop, which the program counts, end this wait?
+proc os_poll_signalled(arr, n) {
+    return os_poll_stopped
+}
+
+alloc os_poll_stopped := 0
+
+# What happened to entry i: 1 when it can be read, 2 when it can be
+# written. Trouble counts as whichever was asked about.
+proc os_poll_got(arr, i) {
+    alloc want := __peek16(arr + i * 16 + 8)
+    alloc got := __peek16(arr + i * 16 + 10)
+    if want == POLLRDNORM {
+        if (got & (POLLRDNORM | 512 | POLL_TROUBLE)) != 0 {
+            return 1
+        }
+        return 0
+    }
+    if (got & (POLLWRNORM | POLL_TROUBLE)) != 0 {
+        return 2
+    }
+    return 0
+}
+
+# os_tcp_read for a local socket that waits. Windows does not always tell
+# a recv that waits already that the other end has closed, when that comes
+# right after its last bytes: then it waits for ever. WSAPoll knows, and so
+# does a recv that is called afterwards. So the waiting is done by WSAPoll,
+# in steps in case that misses it too.
+proc os_unix_read(s, p, n) {
+    if n == 0 {
+        return 0
+    }
+    alloc one := os_tmp(16)
+    alloc r := 0
+    loop r == 0 {
+        __poke64(one, s)
+        __poke64(one + 8, POLLRDNORM)
+        r := os_u32(__wincall3(__import("ws2_32.dll!WSAPoll"), one, 1, 200))
+    }
+    os_tmp_free(one)
+    return os_tcp_read(s, p, n)
+}
+
+# n random bytes at p, from the system (the function advapi32.dll has
+# under the name SystemFunction036, which is RtlGenRandom). 0, or a
+# negative error number.
+proc os_random(p, n) {
+    if (__wincall2(__import("advapi32.dll!SystemFunction036"), p, n) & 255) == 0 {
+        return -31
+    }
+    return 0
+}
+
+# --- a window -------------------------------------------------------------------
+#
+# user32.dll for the window and its messages, gdi32.dll to put pixels
+# in it. The window's procedure is the system's own DefWindowProcW:
+# everything this runtime wants to know about (keys, painting, the
+# window going away) can be seen from the message loop in
+# os_win_event, so no code of ours has to be called back by Windows.
+# The price is that while the user drags or resizes the window, which
+# Windows handles inside one long call, os_win_event does not return.
+
+#
+# Windows keeps the messages for each window apart, so the program is
+# told about the one it asks for and the others wait. Of the record of a
+# window (WIN_*, in builtins.omg), WIN_SYS_1 is the first half of a
+# character that comes as two, WIN_SYS_2 how far the wheel has turned,
+# short of a notch, and WIN_SYS_KEEP is 1 once the window class has been
+# registered. There is a class for each record, because the shape of the
+# pointer belongs to the class.
+
+alloc ow_info := 0             # a BITMAPINFOHEADER for the pixel block
+alloc ow_msg := 0              # a MSG, and room for a RECT after it
+
+# Open the window. Returns 0, or a string that says what went wrong.
+proc os_win_open(win, title, w, h) {
+    alloc inst := __wincall1(__import("kernel32.dll!GetModuleHandleW"), 0)
+    alloc b := rt_buf_new()
+    rt_buf_str(b, "OMGWindow")
+    rt_buf_int(b, (win - rt_wins) // WIN_SIZE)
+    alloc label := rt_buf_finish(b)
+    alloc name := os_wide(label + S_DATA)
+    rt_drop(T_STR, label)
+    if __peek64(win + WIN_SYS_KEEP) == 0 {
+        # WNDCLASSEXW
+        alloc wc := os_tmp(80)
+        __memset(wc, 0, 80)
+        __poke32(wc, 80)
+        __poke32(wc + 4, 3)                                  # CS_HREDRAW | CS_VREDRAW
+        __poke64(wc + 8, __import("user32.dll!DefWindowProcW"))
+        __poke64(wc + 24, inst)
+        __poke64(wc + 40, __wincall2(__import("user32.dll!LoadCursorW"), 0, 32512))
+        __poke64(wc + 48, __wincall1(__import("gdi32.dll!GetStockObject"), 4))    # BLACK_BRUSH
+        __poke64(wc + 64, name)
+        alloc atom := os_u32(__wincall1(__import("user32.dll!RegisterClassExW"), wc)) & 65535
+        os_tmp_free(wc)
+        if atom == 0 {
+            os_tmp_free(name)
+            return "the system would not register a window class"
+        }
+        __poke64(win + WIN_SYS_KEEP, 1)
+    }
+    if ow_msg == 0 {
+        ow_msg := rt_alloc(96)
+        ow_info := rt_alloc(48)
+    }
+    # The size asked for is that of the inside; the frame comes on top.
+    alloc style := 282001408                                 # WS_OVERLAPPEDWINDOW | WS_VISIBLE
+    alloc rect := ow_msg + 64
+    __poke32(rect, 0)
+    __poke32(rect + 4, 0)
+    __poke32(rect + 8, w)
+    __poke32(rect + 12, h)
+    __wincall4(__import("user32.dll!AdjustWindowRectEx"), rect, style, 0, 0)
+    alloc fw := __peek32(rect + 8) - __peek32(rect)
+    alloc fh := __peek32(rect + 12) - __peek32(rect + 4)
+    fw := fw & 4294967295
+    fh := fh & 4294967295
+    alloc wtitle := os_wide(title + S_DATA)
+    # CW_USEDEFAULT (2147483648) lets the system place the window.
+    alloc hwnd := __wincall12(__import("user32.dll!CreateWindowExW"), 0, name, wtitle, style, 2147483648, 2147483648, fw, fh, 0, 0, inst, 0)
+    os_tmp_free(wtitle)
+    os_tmp_free(name)
+    if hwnd == 0 {
+        return "the system would not create a window"
+    }
+    __poke64(win + WIN_ID, hwnd)
+    __poke64(win + WIN_SYS_W, w)
+    __poke64(win + WIN_SYS_H, h)
+    ow_class_cursor(hwnd, 0)                                 # an earlier window may have had another
+    return 0
+}
+
+# Put w x h pixels (4 bytes each, top row first) at the top left of the
+# window.
+proc os_win_blit(win, buf, w, h) {
+    alloc hwnd := __peek64(win + WIN_ID)
+    if hwnd == 0 {
+        return 0
+    }
+    alloc bi := ow_info
+    __memset(bi, 0, 40)
+    __poke32(bi, 40)
+    __poke32(bi + 4, w)
+    __poke32(bi + 8, 0 - h)                                  # negative: the first row is the top one
+    __poke16(bi + 12, 1)
+    __poke16(bi + 14, 32)
+    alloc dc := __wincall1(__import("user32.dll!GetDC"), hwnd)
+    if dc != 0 {
+        __wincall12(__import("gdi32.dll!SetDIBitsToDevice"), dc, 0, 0, w, h, 0, 0, 0, h, buf, bi, 0)
+        __wincall2(__import("user32.dll!ReleaseDC"), hwnd, dc)
+    }
+    return 0
+}
+
+# Which key a virtual-key code is, in the runtime's own numbering (see
+# rt_win_key_name); 0 for a key that is not reported from here. Keys
+# that print are not: what they print depends on the layout and on
+# Shift, and Windows works that out and sends it as WM_CHAR.
+proc ow_key(vk) {
+    if vk == 27 { return 256 }
+    if vk == 13 { return 257 }
+    if vk == 37 { return 258 }
+    if vk == 39 { return 259 }
+    if vk == 38 { return 260 }
+    if vk == 40 { return 261 }
+    if vk == 9 { return 262 }
+    if vk == 8 { return 263 }
+    if vk == 46 { return 264 }
+    if vk == 36 { return 265 }
+    if vk == 35 { return 266 }
+    if vk == 33 { return 267 }
+    if vk == 34 { return 268 }
+    if vk == 45 { return 269 }
+    if vk >= 112 and vk <= 123 { return 270 + vk - 112 }
+    return 0
+}
+
+# A key that prints, pressed with Ctrl: no WM_CHAR comes for it (or one
+# with a control code), so it is named from the key itself.
+proc ow_ctrl_key(vk) {
+    if vk >= 48 and vk <= 57 { return vk }
+    if vk >= 65 and vk <= 90 { return vk + 32 }
+    if vk >= 96 and vk <= 105 { return vk - 48 }             # the number pad
+    if vk == 187 or vk == 107 { return 43 }                  # + and =
+    if vk == 189 or vk == 109 { return 45 }                  # -
+    if vk == 188 { return 44 }
+    if vk == 190 { return 46 }
+    if vk == 191 { return 47 }
+    return 0
+}
+
+# What is held down: 1 Shift, 2 Ctrl, 4 Alt, added up.
+proc ow_mods() {
+    alloc m := 0
+    if (__wincall1(__import("user32.dll!GetKeyState"), 16) & 32768) != 0 {
+        m := m | 1
+    }
+    if (__wincall1(__import("user32.dll!GetKeyState"), 17) & 32768) != 0 {
+        m := m | 2
+    }
+    if (__wincall1(__import("user32.dll!GetKeyState"), 18) & 32768) != 0 {
+        m := m | 4
+    }
+    return m
+}
+
+proc ow_s16(v) {
+    v := v & 65535
+    if v >= 32768 {
+        return v - 65536
+    }
+    return v
+}
+
+# Look after the windows the program is not asking about. Those that
+# have to be painted again are, and what is for no window of the program
+# (the system makes some of its own, to help with typing) is handed on.
+# Returns 1 when there was such a message, 0 when there is none left.
+proc ow_rest() {
+    alloc msg := ow_msg
+    alloc h := 0
+    if os_u32(__wincall5(__import("user32.dll!PeekMessageW"), msg, 0, 15, 15, 1)) != 0 {    # WM_PAINT
+        h := __peek64(msg)
+        __wincall1(__import("user32.dll!DispatchMessageW"), msg)
+        alloc bare := rt_win_by_id(h)
+        if bare != 0 {
+            rt_win_paint(bare)
+        }
+        return 1
+    }
+    if os_u32(__wincall5(__import("user32.dll!PeekMessageW"), msg, 0, 0, 0, 0)) == 0 {
+        return 0
+    }
+    h := __peek64(msg)
+    if rt_win_by_id(h) != 0 {
+        return 0                                             # it waits for its window's turn
+    }
+    if h == 0 {
+        h := -1                                              # messages for the thread itself
+    }
+    if os_u32(__wincall5(__import("user32.dll!PeekMessageW"), msg, h, 0, 0, 1)) == 0 {
+        return 0
+    }
+    __wincall1(__import("user32.dll!TranslateMessage"), msg)
+    __wincall1(__import("user32.dll!DispatchMessageW"), msg)
+    return 1
+}
+
+# The next thing that happened to a window, without waiting: 0 nothing, 1
+# a key (its number in out, then what was held down with it: 1 Shift, 2
+# Ctrl, 4 Alt, added up) and 9 one let go, 2 the window is to close, 3 it
+# changed size (width and height in out), 5 the pointer moved
+# (x and y in out), 6 a mouse button went down and 7 up (x, y and the
+# button: 1 left, 2 middle, 3 right), 8 the wheel turned (x, y, and
+# the notches: positive away from the user). With 5 to 8 the fourth word
+# is what was held down, as with a key. With 1 and 9 the third is the number of
+# the key itself, from 1 to 511, or 0 when nobody knows, and then a key let go
+# need not have a name. 10: the keyboard is another window's now, which
+# matters while a key is down. Any window that has to be painted
+# again is, whichever the program asks about.
+proc os_win_event(win, out) {
+    alloc msg := ow_msg
+    alloc rect := ow_msg + 64
+    alloc hwnd := __peek64(win + WIN_ID)
+    if hwnd == 0 {
+        return 0
+    }
+    loop true {
+        if os_u32(__wincall1(__import("user32.dll!IsWindow"), hwnd)) == 0 {
+            # the user closed it, and DefWindowProcW has destroyed it
+            __poke64(win + WIN_ID, 0)
+            return 2
+        }
+        if os_u32(__wincall2(__import("user32.dll!GetClientRect"), hwnd, rect)) != 0 {
+            alloc nw := __peek32(rect + 8)
+            alloc nh := __peek32(rect + 12)
+            if (nw != __peek64(win + WIN_SYS_W) or nh != __peek64(win + WIN_SYS_H)) and nw > 0 and nh > 0 and nw < 65536 and nh < 65536 {
+                __poke64(win + WIN_SYS_W, nw)
+                __poke64(win + WIN_SYS_H, nh)
+                __poke64(out, nw)
+                __poke64(out + 8, nh)
+                return 3
+            }
+        }
+        # That the keyboard is another window's is sent past the program, to the
+        # class. While a key is down it is asked for.
+        alloc keys := __peek64(win + WIN_KEYS)
+        if keys != 0 and __peek64(keys + KEYS_HERE) != 0 {
+            if __wincall0(__import("user32.dll!GetFocus")) != hwnd {
+                __poke64(keys + KEYS_HERE, 0)
+                return 10
+            }
+        }
+        if os_u32(__wincall5(__import("user32.dll!PeekMessageW"), msg, hwnd, 0, 0, 1)) == 0 {
+            if ow_rest() {
+                continue
+            }
+            return 0
+        }
+        alloc what := __peek32(msg + 8)
+        alloc wparam := __peek64(msg + 16)
+        alloc lparam := __peek64(msg + 24)
+        alloc kind := 0
+        # Which key it is, also for the character that comes of it: the number
+        # that the keyboard has for it, and whether it is one of the added keys.
+        __poke64(out + 16, (lparam >> 16) & 511)
+        if what == 256 or what == 260 {                      # WM_KEYDOWN, WM_SYSKEYDOWN
+            alloc mods := ow_mods()
+            alloc key := ow_key(wparam & 65535)
+            if key == 0 and (mods & 6) == 2 {
+                key := ow_ctrl_key(wparam & 65535)
+            }
+            if key != 0 {
+                __poke64(out, key)
+                __poke64(out + 8, mods)
+                kind := 1
+            }
+        } elif what == 257 or what == 261 {                  # WM_KEYUP, WM_SYSKEYUP
+            alloc vk := wparam & 65535
+            alloc key := ow_key(vk)
+            if key == 0 {
+                if vk == 32 {
+                    key := 32
+                } else {
+                    key := ow_ctrl_key(vk)
+                }
+            }
+            if key != 0 or __peek64(out + 16) != 0 {
+                __poke64(out, key)
+                __poke64(out + 8, ow_mods())
+                kind := 9
+            }
+        } elif what == 258 {                                 # WM_CHAR: a UTF-16 unit
+            alloc c := wparam & 65535
+            alloc ch := 0
+            alloc high := __peek64(win + WIN_SYS_1)
+            if c >= 55296 and c < 56320 {
+                __poke64(win + WIN_SYS_1, c)
+            } elif c >= 56320 and c < 57344 {
+                if high != 0 {
+                    ch := 16777216 + 65536 + ((high - 55296) << 10) + (c - 56320)
+                }
+                __poke64(win + WIN_SYS_1, 0)
+            } elif c >= 32 and c < 127 {
+                ch := c
+            } elif c >= 160 {
+                ch := 16777216 + c
+            }
+            if ch != 0 {
+                __poke64(out, ch)
+                __poke64(out + 8, ow_mods() & 1)
+                kind := 1
+            }
+        } elif what == 512 {                                 # WM_MOUSEMOVE
+            __poke64(out, ow_s16(lparam))
+            __poke64(out + 8, ow_s16(lparam >> 16))
+            kind := 5
+        } elif what == 513 or what == 516 or what == 519 or what == 514 or what == 517 or what == 520 {
+            # a button down (513 left, 516 right, 519 middle) or, one more, up
+            alloc down := what == 513 or what == 516 or what == 519
+            alloc button := 1
+            if what == 516 or what == 517 {
+                button := 3
+            } elif what == 519 or what == 520 {
+                button := 2
+            }
+            __poke64(out, ow_s16(lparam))
+            __poke64(out + 8, ow_s16(lparam >> 16))
+            __poke64(out + 16, button)
+            if down {
+                # keep hearing of the pointer when it is dragged out of the window
+                __wincall1(__import("user32.dll!SetCapture"), hwnd)
+                kind := 6
+            } else {
+                __wincall0(__import("user32.dll!ReleaseCapture"))
+                kind := 7
+            }
+        } elif what == 522 {                                 # WM_MOUSEWHEEL, 120 to a notch
+            alloc wheel := __peek64(win + WIN_SYS_2) + ow_s16(wparam >> 16)
+            alloc notches := 0
+            loop wheel >= 120 {
+                wheel := wheel - 120
+                notches := notches + 1
+            }
+            loop wheel <= -120 {
+                wheel := wheel + 120
+                notches := notches - 1
+            }
+            __poke64(win + WIN_SYS_2, wheel)
+            if notches != 0 {
+                # the place comes in screen coordinates
+                __poke32(rect, ow_s16(lparam) & 4294967295)
+                __poke32(rect + 4, ow_s16(lparam >> 16) & 4294967295)
+                __wincall2(__import("user32.dll!ScreenToClient"), hwnd, rect)
+                alloc px := __peek32(rect)
+                alloc py := __peek32(rect + 4)
+                if px >= 2147483648 {
+                    px := px - 4294967296
+                }
+                if py >= 2147483648 {
+                    py := py - 4294967296
+                }
+                __poke64(out, px)
+                __poke64(out + 8, py)
+                __poke64(out + 16, notches)
+                kind := 8
+            }
+        }
+        __wincall1(__import("user32.dll!TranslateMessage"), msg)
+        __wincall1(__import("user32.dll!DispatchMessageW"), msg)
+        if what == 15 {                                      # WM_PAINT
+            rt_win_paint(win)
+        }
+        if kind != 0 {
+            if kind >= 5 and kind <= 8 {
+                __poke64(out + 24, ow_mods())
+            }
+            return kind
+        }
+    }
+    return 0
+}
+
+# Give the window a new title.
+proc os_win_title(win, title) {
+    alloc hwnd := __peek64(win + WIN_ID)
+    if hwnd == 0 {
+        return 0
+    }
+    alloc w := os_wide(title + S_DATA)
+    __wincall2(__import("user32.dll!SetWindowTextW"), hwnd, w)
+    os_tmp_free(w)
+    return 0
+}
+
+# The system's number for a pointer shape (see rt_win_shape).
+proc ow_shape(kind) {
+    if kind == 0 { return 32512 }                            # IDC_ARROW
+    if kind == 1 { return 32649 }                            # IDC_HAND
+    if kind == 2 { return 32513 }                            # IDC_IBEAM
+    if kind == 3 { return 32514 }                            # IDC_WAIT
+    if kind == 4 { return 32646 }                            # IDC_SIZEALL
+    if kind == 5 { return 32644 }                            # IDC_SIZEWE
+    if kind == 6 { return 32645 }                            # IDC_SIZENS
+    if kind == 7 { return 32642 }                            # IDC_SIZENWSE
+    return 32643                                             # IDC_SIZENESW
+}
+
+# The class's cursor is what Windows shows whenever the pointer moves
+# over the window. Returns the cursor.
+proc ow_class_cursor(hwnd, kind) {
+    alloc cur := __wincall2(__import("user32.dll!LoadCursorW"), 0, ow_shape(kind))
+    __wincall3(__import("user32.dll!SetClassLongPtrW"), hwnd, -12, cur)
+    return cur
+}
+
+# The shape of the pointer over the window; 0 is the usual arrow. When
+# the pointer is there now, it changes at once.
+proc os_win_cursor(win, kind) {
+    alloc hwnd := __peek64(win + WIN_ID)
+    if hwnd == 0 {
+        return 0
+    }
+    alloc cur := ow_class_cursor(hwnd, kind)
+    alloc at := ow_msg + 64
+    if os_u32(__wincall1(__import("user32.dll!GetCursorPos"), at)) != 0 {
+        if __wincall1(__import("user32.dll!WindowFromPoint"), __peek64(at)) == hwnd {
+            __wincall1(__import("user32.dll!SetCursor"), cur)
+        }
+    }
+    return 0
+}
+
+# The text on the clipboard, as an owned string; empty when there is none.
+proc os_clip_get(win) {
+    alloc s := 0
+    alloc hwnd := __peek64(win + WIN_ID)
+    if hwnd != 0 and os_u32(__wincall1(__import("user32.dll!OpenClipboard"), hwnd)) != 0 {
+        alloc h := __wincall1(__import("user32.dll!GetClipboardData"), 13)    # CF_UNICODETEXT
+        if h != 0 {
+            alloc w := __wincall1(__import("kernel32.dll!GlobalLock"), h)
+            if w != 0 {
+                s := os_utf8(w)
+                __wincall1(__import("kernel32.dll!GlobalUnlock"), h)
+            }
+        }
+        __wincall0(__import("user32.dll!CloseClipboard"))
+    }
+    if s == 0 {
+        s := rt_str_alloc(0)
+    }
+    return s
+}
+
+# Put a text on the clipboard. Windows takes over the block it is
+# handed, so nothing is kept here.
+proc os_clip_set(win, text) {
+    alloc hwnd := __peek64(win + WIN_ID)
+    if hwnd == 0 {
+        return 0
+    }
+    alloc w := os_wide(text + S_DATA)
+    alloc n := 0
+    loop __peek16(w + n * 2) != 0 {
+        n := n + 1
+    }
+    if os_u32(__wincall1(__import("user32.dll!OpenClipboard"), hwnd)) != 0 {
+        __wincall0(__import("user32.dll!EmptyClipboard"))
+        alloc h := __wincall2(__import("kernel32.dll!GlobalAlloc"), 2, (n + 1) * 2)    # GMEM_MOVEABLE
+        if h != 0 {
+            alloc d := __wincall1(__import("kernel32.dll!GlobalLock"), h)
+            if d != 0 {
+                __memcpy(d, w, (n + 1) * 2)
+                __wincall1(__import("kernel32.dll!GlobalUnlock"), h)
+                __wincall2(__import("user32.dll!SetClipboardData"), 13, h)
+            }
+        }
+        __wincall0(__import("user32.dll!CloseClipboard"))
+    }
+    os_tmp_free(w)
+    return 0
+}
+
+proc os_win_close(win) {
+    alloc hwnd := __peek64(win + WIN_ID)
+    if hwnd != 0 {
+        __wincall1(__import("user32.dll!DestroyWindow"), hwnd)
+        __poke64(win + WIN_ID, 0)
+    }
+    return 0
+}
+
+# --- sound ---------------------------------------------------------------------
+#
+# Sound goes out through winmm.dll's waveOut functions, the oldest and
+# plainest way Windows has: blocks of samples are handed over
+# (waveOutWrite) and Windows plays them one after another on a thread
+# of its own. Each block has a header in which Windows sets a flag when
+# it has finished with it; looking at those flags tells how much room
+# there is, so nothing here waits and nothing of ours is called back.
+#
+# There are SO_BLOCKS blocks of a thirty-second of a second each: about
+# a second of sound can wait.
+
+alloc SO_BLOCKS := 32
+alloc SO_HDR := 48             # sizeof(WAVEHDR)
+
+alloc so_dev := 0              # the HWAVEOUT
+alloc so_hdrs := 0             # SO_BLOCKS headers, then their data
+alloc so_size := 0             # bytes allocated at so_hdrs
+alloc so_block := 0            # bytes of data a block holds
+alloc so_next := 0             # the block to fill next
+alloc so_frame := 0            # bytes for one moment
+alloc so_rate := 0
+alloc so_cell := 0             # 16 bytes for small answers
+
+# Is block i free: never used, or played to its end?
+proc so_free(i) {
+    alloc flags := __peek32(so_hdrs + i * SO_HDR + 24)
+    return (flags & 16) == 0                     # not WHDR_INQUEUE
+}
+
+# Open a stream. Returns 0, or a string that says what went wrong.
+proc os_snd_open(rate, channels) {
+    if so_cell == 0 {
+        so_cell := rt_alloc(32)
+    }
+    so_frame := 2 * channels
+    so_rate := rate
+    # WAVEFORMATEX: plain PCM, 16 bits
+    alloc fmt := so_cell
+    __memset(fmt, 0, 32)
+    __poke16(fmt, 1)
+    __poke16(fmt + 2, channels)
+    __poke32(fmt + 4, rate)
+    __poke32(fmt + 8, rate * so_frame)
+    __poke16(fmt + 12, so_frame)
+    __poke16(fmt + 14, 16)
+    alloc cell := so_cell + 24
+    __poke64(cell, 0)
+    # device 4294967295 is WAVE_MAPPER: whichever the user has chosen
+    alloc r := os_u32(__wincall6(__import("winmm.dll!waveOutOpen"), cell, 4294967295, fmt, 0, 0, 0))
+    if r != 0 {
+        return "Windows has no device to play sound on"
+    }
+    so_dev := __peek64(cell)
+    so_block := (rate // 32) * so_frame
+    so_size := SO_BLOCKS * (SO_HDR + so_block)
+    so_hdrs := rt_alloc(so_size)
+    __memset(so_hdrs, 0, so_size)
+    so_next := 0
+    return 0
+}
+
+# How many bytes the stream will take now; -1 when it has gone. Blocks
+# are used in a ring, so that sound is always handed over in order: the
+# room is the run of free blocks from the next one on.
+proc os_snd_room() {
+    if so_dev == 0 {
+        return -1
+    }
+    alloc free := 0
+    loop free < SO_BLOCKS and so_free((so_next + free) % SO_BLOCKS) {
+        free := free + 1
+    }
+    return free * so_block
+}
+
+proc os_snd_write(p, n) {
+    if so_dev == 0 {
+        return -1
+    }
+    alloc left := n
+    loop left > 0 and so_free(so_next) {
+        alloc h := so_hdrs + so_next * SO_HDR
+        alloc data := so_hdrs + SO_BLOCKS * SO_HDR + so_next * so_block
+        if (__peek32(h + 24) & 2) != 0 {         # WHDR_PREPARED, from its last use
+            __wincall3(__import("winmm.dll!waveOutUnprepareHeader"), so_dev, h, SO_HDR)
+        }
+        alloc step := left
+        if step > so_block {
+            step := so_block
+        }
+        __memcpy(data, p, step)
+        __memset(h, 0, SO_HDR)
+        __poke64(h, data)
+        __poke32(h + 8, step)
+        __wincall3(__import("winmm.dll!waveOutPrepareHeader"), so_dev, h, SO_HDR)
+        if os_u32(__wincall3(__import("winmm.dll!waveOutWrite"), so_dev, h, SO_HDR)) != 0 {
+            return -1
+        }
+        so_next := (so_next + 1) % SO_BLOCKS
+        p := p + step
+        left := left - step
+    }
+    return n - left
+}
+
+# How many moments of sound have been heard: Windows keeps count.
+proc os_snd_played() {
+    if so_dev == 0 {
+        return 0
+    }
+    # MMTIME: what kind of answer is wanted (2 = samples), then the answer
+    alloc t := so_cell
+    __memset(t, 0, 16)
+    __poke32(t, 2)
+    if os_u32(__wincall3(__import("winmm.dll!waveOutGetPosition"), so_dev, t, 12)) != 0 {
+        return 0
+    }
+    alloc kind := __peek32(t)
+    alloc v := __peek32(t + 4)
+    if kind == 4 {                               # it answered in bytes
+        return v // so_frame
+    }
+    if kind == 1 {                               # in milliseconds
+        return v * so_rate // 1000
+    }
+    return v
+}
+
+proc os_snd_pause(on) {
+    if so_dev == 0 {
+        return -1
+    }
+    if on {
+        __wincall1(__import("winmm.dll!waveOutPause"), so_dev)
+    } else {
+        __wincall1(__import("winmm.dll!waveOutRestart"), so_dev)
+    }
+    return 0
+}
+
+proc os_snd_close() {
+    if so_dev == 0 {
+        return 0
+    }
+    # give every block back, then let go of them
+    __wincall1(__import("winmm.dll!waveOutReset"), so_dev)
+    alloc i := 0
+    loop i < SO_BLOCKS {
+        alloc h := so_hdrs + i * SO_HDR
+        if (__peek32(h + 24) & 2) != 0 {
+            __wincall3(__import("winmm.dll!waveOutUnprepareHeader"), so_dev, h, SO_HDR)
+        }
+        i := i + 1
+    }
+    __wincall1(__import("winmm.dll!waveOutClose"), so_dev)
+    rt_free(so_hdrs, so_size)
+    so_hdrs := 0
+    so_dev := 0
+    return 0
+}
+
+# --- native C FFI ------------------------------------------------------------
+
+alloc os_ffi_used := 0             # is there anything in this process that is C's?
+
+proc os_c_library_there() {
+    return 1
+}
+
+proc os_ffi_open(path) {
+    alloc w := os_wide(path + S_DATA)
+    alloc h := __wincall1(__import("kernel32.dll!LoadLibraryW"), w)
+    os_tmp_free(w)
+    os_ffi_used := 1
+    return h
+}
+
+# Why the last os_ffi_open failed: not known here.
+proc os_ffi_why() {
+    return 0
+}
+
+proc os_ffi_sym(lib, name) {
+    return __wincall2(__import("kernel32.dll!GetProcAddress"), lib, name + S_DATA)
+}
+
+proc os_ffi_close(lib) {
+    __wincall1(__import("kernel32.dll!FreeLibrary"), lib)
+    return 0
+}
+
+proc os_ffi_alloc(size) {
+    alloc heap := __wincall0(__import("kernel32.dll!GetProcessHeap"))
+    os_ffi_used := 1
+    # HEAP_ZERO_MEMORY = 8
+    return __wincall3(__import("kernel32.dll!HeapAlloc"), heap, 8, size)
+}
+
+proc os_ffi_free(ptr) {
+    alloc heap := __wincall0(__import("kernel32.dll!GetProcessHeap"))
+    __wincall3(__import("kernel32.dll!HeapFree"), heap, 0, ptr)
+    return 0
+}
+
+# --- where the time goes ---------------------------------------------------
+#
+# omg --profile; linux.omg has the same with a signal. Here it is a second
+# thread that stops the program for a moment, about every millisecond,
+# and looks. It must not touch the globals of the runtime: they are the
+# program's, and begin anew with it.
+
+alloc PROFILE_WORDS := 1000                # the most of one sample
+alloc PROFILE_SHORT := 5000000             # ns without a place that are told at once
+alloc PROFILE_MARK := 5715713291107648077  # beside the place of a Profile: see os_profile_over()
+
+alloc Profile := __layout({
+    fd: 8,
+    top: 8,                                # the stack of the program ends here
+    thread: 8,                             # the program's
+    rate: 8,                               # ticks of the clock in a second
+    clock: 8,                              # what it showed at the last sample
+    cycles: 8,                             # of the processor: the program's by then
+    counter: 8,                            # and all of them
+    short: 8,                              # ns without a place, not told yet
+    looking: 8,                            # 1 while a sample is taken and told
+    over: 8,                               # 1 when the program ends
+    cell: [8, 4],
+    out: [8, 1001],
+    room: [1, 16],
+    context: [1, 1232]
+})
+
+# 0, or -1.
+proc os_profile_start(fd, top) {
+    alloc p := Profile(os_alloc(__sizeof(Profile)))
+    p.fd := fd
+    p.top := top
+    p.short := 0
+    p.looking := 0
+    p.over := 0
+    __poke64(top + 8, p)
+    __poke64(top + 16, p ^ PROFILE_MARK)
+    alloc me := __wincall0(__import("kernel32.dll!GetCurrentProcess"))
+    alloc thread := __wincall0(__import("kernel32.dll!GetCurrentThread"))
+    if os_u32(__wincall7(__import("kernel32.dll!DuplicateHandle"), me, thread, me, p + Profile.thread, 0, 0, 2)) == 0 {
+        return -1
+    }
+    __wincall1(__import("winmm.dll!timeBeginPeriod"), 1)
+    __wincall1(__import("kernel32.dll!QueryPerformanceFrequency"), p + Profile.rate)
+    __wincall1(__import("kernel32.dll!QueryPerformanceCounter"), p + Profile.clock)
+    if os_u32(__wincall2(__import("kernel32.dll!QueryThreadCycleTime"), p.thread, p + Profile.cycles)) == 0 {
+        p.cycles := -1                     # Wine does not know them
+    }
+    p.counter := __rdtsc()
+    if __wincall6(__import("kernel32.dll!CreateThread"), 0, 0, __sym("profile_tick"), p, 0, 0) == 0 {
+        return -1
+    }
+    return 0
+}
+
+# The program ends. ExitProcess ends the other threads first; if ours has just
+# asked for the program to be stopped, the program stands still from then on,
+# with nobody left to let it go on. And Wine keeps the connection open if it was
+# just being used. So the sample that is being taken has to be over before.
+#
+# The program does not know the Profile, which was made before it began. Its
+# address is in the 32 bytes above the first return address: Windows leaves
+# them to the first proc of a process, and says nothing about what they hold.
+proc os_profile_over() {
+    alloc p := Profile(__peek64(rt_entry_rsp + 8))
+    if __peek64(rt_entry_rsp + 16) != p ^ PROFILE_MARK {
+        return 0
+    }
+    __xchg(p + Profile.over, 1)
+    loop p.looking != 0 {
+        __wincall1(__import("kernel32.dll!Sleep"), 0)
+    }
+    return 0
+}
+
+proc os_profile_say(b) {
+    alloc p := Profile(b)
+    return __wincall4(__import("ws2_32.dll!send"), p.fd, p.out, p.out[0] * 8, 0)
+}
+
+# How many ns of the processor the program had since this was asked last:
+# of the time that went by, the part of the processor's cycles that were
+# the program's. All of it where nobody counts them.
+proc os_profile_had(b) {
+    alloc p := Profile(b)
+    __wincall1(__import("kernel32.dll!QueryPerformanceCounter"), p.cell)
+    __wincall2(__import("kernel32.dll!QueryThreadCycleTime"), p.thread, p.cell + 8)
+    alloc counter := __rdtsc()
+    alloc ns := (p.cell[0] - p.clock) * 1000000 // (p.rate // 1000)
+    alloc all := counter - p.counter
+    alloc had := p.cell[1] - p.cycles
+    p.clock := p.cell[0]
+    if p.cycles == -1 {
+        return ns
+    }
+    p.cycles := p.cell[1]
+    p.counter := counter
+    if all <= 0 or had >= all {
+        return ns
+    }
+    return __f2i(__fdiv(__fmul(__i2f(ns), __i2f(had)), __i2f(all)))
+}
+
+# The thread: one sample after the other, until the process is over. A
+# sample has the words that linux.omg says.
+proc os_profile_tick(b) {
+    alloc p := Profile(b)
+    alloc out := p.out
+    alloc context := (p.context + 15) & -16
+    loop true {
+        __wincall1(__import("kernel32.dll!Sleep"), 1)
+        __xchg(p + Profile.looking, 1)
+        if p.over != 0 or os_u32(__wincall1(__import("kernel32.dll!SuspendThread"), p.thread)) == 4294967295 {
+            p.looking := 0
+            return 0
+        }
+        __poke32(context + CTX_FLAGS, CTX_WANTED)    # CONTEXT_CONTROL | CONTEXT_INTEGER
+        alloc seen := os_u32(__wincall2(__import("kernel32.dll!GetThreadContext"), p.thread, context))
+        alloc n := 4
+        if seen != 0 {
+            alloc ip := __peek64(context + CTX_PC)
+            alloc sp := __peek64(context + CTX_STACK)
+            alloc bp := __peek64(context + CTX_FRAME)
+            out[2] := ip
+            out[3] := OS_ARM64 ? __peek64(context + CTX_LINK) : __peek64(sp)
+            alloc op := __peek8(ip)
+            if OS_ARM64 {
+                # In a library x20 can be anything, but `sp` is right there; in the
+                # program it is the other way round, with x20 below it.
+                alloc other := __peek64(context + 256)
+                if sp > other or other - sp >= 67108864 { sp := other }
+                op := __peek32(ip)
+                if op == 0xA9BF7A9D or op == 0xD65F03C0 {      # stp x29, x30, [x20, #-16]!; ret
+                    out[n] := __peek64(context + CTX_LINK)
+                    n := n + 1
+                } elif op == 0xAA1403FD {                      # mov x29, x20
+                    out[n] := __peek64(sp + 8)
+                    n := n + 1
+                }
+            } elif op == 85 or op == 195 { # push rbp; ret
+                out[n] := __peek64(sp)
+                n := n + 1
+            } elif op == 72 and __peek16(ip + 1) == 58761 {      # mov rbp, rsp
+                out[n] := __peek64(sp + 8)
+                n := n + 1
+            }
+            alloc low := sp
+            loop bp >= low and bp < p.top and (bp & 7) == 0 and n < PROFILE_WORDS {
+                out[n] := __peek64(bp + 8)
+                n := n + 1
+                low := bp + 1
+                bp := __peek64(bp)
+            }
+        }
+        alloc had := os_profile_had(p)
+        __wincall1(__import("kernel32.dll!ResumeThread"), p.thread)
+        out[0] := n
+        out[1] := had
+        if seen == 0 or had < 100000 {
+            p.short := p.short + had
+            out[0] := 0
+            if p.short > PROFILE_SHORT {
+                out[0] := 4
+                out[1] := p.short
+                out[2] := 0
+                out[3] := 0
+                p.short := 0
+            }
+        }
+        alloc heard := out[0] == 0 or os_profile_say(p) >= 0
+        p.looking := 0
+        if heard == false {
+            return 0
+        }
+    }
+}
+
+# --- waiting for the files of many tasks (coroutines.omg) ----------------------------
+#
+# All of them are asked about each time: rt_watched_all().
+
+proc os_watches() { return 0 }
+proc os_watch(w) { return 0 }
+proc os_unwatch(w) { return 0 }
+proc os_watched(ms) { return 0 }
+proc os_known_forget() { return 0 }
+proc os_names_aside(c) { return 0 }
+proc os_names_back(c) { return 0 }
+
+# --- stacks for coroutines (coroutines.omg) ------------------------------------
+#
+# Windows keeps for each thread where its stack is, how far down that is in use, and how far
+# it may grow (os_teb). When a page is touched that is marked as the guard, it looks there
+# and makes the next one usable. So these three are changed with the stack.
+
+alloc STACK_ABOVE := 16        # what a new one leaves free at its top
+alloc STACK_READY := 16384     # so much of a new one can be used at once
+alloc os_thread := 0
+alloc os_first_end := 0         # the first stack has another size
+alloc os_stack_near := 0
+alloc os_stacks_lost := 0       # some are not where os_fork finds them
+
+proc os_stacks(size, n) {
+    alloc p := os_room_next(size * n)
+    # PAGE_READWRITE and not OS_MARK, as they grow with that. os_fork knows them by their addresses.
+    if p != 0 { p := __wincall4(__import("kernel32.dll!VirtualAlloc"), p, size * n, 8192, 4) }
+    if p == 0 {
+        p := __wincall4(__import("kernel32.dll!VirtualAlloc"), 0, size * n, 8192, 4)
+        os_stacks_lost := 1
+    }
+    if p == 0 { os_die("out of memory\n") }
+    alloc i := 1
+    loop i <= n {
+        alloc top := p + i * size
+        if __wincall4(__import("kernel32.dll!VirtualAlloc"), top - STACK_READY, STACK_READY, 4096, 4) == 0 { os_die("out of memory\n") }
+        # PAGE_READWRITE | PAGE_GUARD
+        __wincall4(__import("kernel32.dll!VirtualAlloc"), top - STACK_READY - 4096, 4096, 4096, 260)
+        i := i + 1
+    }
+    return p
+}
+
+proc os_stack_free(low, size) { return 0 }
+
+proc os_stack_first(main) {
+    main := Co(main)
+    alloc cell := rt_alloc(48)
+    os_thread := os_teb(cell)
+    rt_free(cell, 48)
+    main.low := __peek64(os_thread + 5240)
+    main.used := __peek64(os_thread + 16)
+    os_first_end := __peek64(os_thread + 8)
+    return 0
+}
+
+proc os_stack_used(low, size) { return low + size - STACK_READY }
+
+# We are still on the stack of `from`, and what puts a little more on it before we leave may be
+# the first to touch its guard. So that is done here, while Windows knows where it belongs.
+proc os_stack_is(to, from) {
+    to := Co(to)
+    from := Co(from)
+    os_stack_near := __peek8(__rsp() - 1024)
+    from.used := __peek64(os_thread + 16)
+    __poke64(os_thread + 5240, to.low)
+    __poke64(os_thread + 16, to.used)
+    __poke64(os_thread + 8, to == rt_co_main ? os_first_end : to.low + STACK_SIZE)
+    return 0
+}
