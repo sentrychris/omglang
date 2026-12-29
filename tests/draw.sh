@@ -33,6 +33,8 @@ dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --cff tests/draw/cff/ > "
 dr_cff_vm=$!
 dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --slide tests/draw/slide/ > "$DR_W/slide-vm.txt" &
 dr_slide_vm=$!
+dr "$OMG_NATIVE" --vm tests/draw/board_test.omg --picture > "$DR_W/board-vm.txt" &
+dr_board_vm=$!
 "$OMG_NATIVE" --build tests/draw/draw_test.omg "$DR_W/draw_test" >/dev/null 2>&1
 if is_executable "$DR_W/draw_test"; then
     pass "the tests build"
@@ -58,6 +60,19 @@ if [ -n "$dr_summary" ]; then
 else
     fail "SVG drawings" "$(printf '%s\n' "$dr_out2" | tail -n 11)"
 fi
+# Boards: what the <canvas> of a web page is drawn with.
+"$OMG_NATIVE" --build tests/draw/board_test.omg "$DR_W/board_test" >/dev/null 2>&1
+dr_out3=$(dr "$DR_W/board_test")
+dr_summary=$(printf '%s\n' "$dr_out3" | sed -n 's/^PASS \[board\]: \([0-9]*\/[0-9]*\) checks passed$/\1/p')
+if [ -n "$dr_summary" ]; then
+    pass "boards, sheets, clips, dashes: $dr_summary checks"
+else
+    fail "boards, sheets, clips, dashes" "$(printf '%s\n' "$dr_out3" | tail -n 11)"
+fi
+DR_BOARD="300361018"
+wait $dr_board_vm
+assert_eq "a board has the same pixels as machine code and on the VM" "$DR_BOARD $DR_BOARD" \
+    "$(dr "$DR_W/board_test" --picture) $(cat "$DR_W/board-vm.txt")"
 if command -v gunzip >/dev/null 2>&1; then
     assert_eq "gunzip reads what tools/lib/deflate.omg packs" "same" \
         "$(gunzip -c "$DR_W/packed.gz" 2>&1 | cmp - tools/draw/image.omg && echo same)"
@@ -88,6 +103,8 @@ if command -v node >/dev/null 2>&1; then
         "$(dr node "$DR_W/draw_test.js" "$DR_W" --cff tests/draw/cff/)"
     assert_eq "fonts with a sliding weight are the same as JavaScript" "[445, []]" \
         "$(dr node "$DR_W/draw_test.js" "$DR_W" --slide tests/draw/slide/)"
+    "$OMG_NATIVE" --emit-js tests/draw/board_test.omg "$DR_W/board_test.js" >/dev/null 2>&1
+    assert_eq "a board has the same pixels as JavaScript" "$DR_BOARD" "$(dr node "$DR_W/board_test.js" --picture)"
 fi
 # The same without being told where the fonts are.
 assert_eq "a program started in the repository finds the fonts" "$DR_PICTURE" \
