@@ -332,7 +332,7 @@ compiler's allowlist (`cc_builtins` in `compiler.omg`), the runtime's
 depends on which. [05-extending.md](05-extending.md) lists all of
 them under "Adding a new builtin".
 
-### `KeyError: "Key 'foo' not found"`
+### `KeyError: Key 'foo' not found`
 
 You did `dict["foo"]` (or `dict.foo`) on a dict that doesn't have that key. For an
 object it is `KeyError: Shape has no field or method 'foo'`.
