@@ -8,6 +8,7 @@ omg --build tools/code/code.omg omg-code      # some seconds
 omg-code                                      # an empty window
 omg-code FOLDER                               # a project
 omg-code FILE:12:3                            # a file, at a line and a column
+omg-code --help                               # the options, which are those of VS Code's `code`
 ```
 
 It is in the releases for Linux, macOS and Windows, beside `omg`, and on OMG OS. Nothing else has to be installed. For
@@ -17,6 +18,27 @@ languages other than OMG it uses what is there, as VS Code does: language server
 
 `F1` or `Ctrl+Shift+P` has every command by its name, with its key beside it. `Ctrl+P` opens a file by some letters of its
 name. On a Mac `Cmd` stands where `Ctrl` is here, as in VS Code.
+
+## Windows and folders
+
+`File > Open Folder...` (`Ctrl+K Ctrl+O`) opens a project in this window, `Ctrl+R` one of those that were open lately; with `Ctrl` held
+it gets a window of its own. `File > Add Folder to Workspace...` puts another one beside it. When a folder is opened again its tabs,
+groups and side bars are as they were, and so are texts that nobody has saved. After the last window was closed `omg-code` brings it
+back, after `File > Exit` (`Ctrl+Q`) all of them; `window.restoreWindows` changes that.
+
+Every window is a program of its own: one that goes down takes none with it.
+
+From a terminal a file opens in the window that has its folder, or in the last one, and the terminal is free again:
+
+| | |
+| --- | --- |
+| `omg-code -n FOLDER`, `omg-code -r FOLDER` | in a new window; in the one that is there |
+| `omg-code --wait FILE` | comes back when the file is closed: `git config --global core.editor "omg-code --wait"` |
+| `omg-code --diff A B` | compares two files |
+| `omg-code --add FOLDER` | beside the folder in the last window |
+| `ps aux \| omg-code -` | what another program writes |
+| `omg-code --install-extension NAME` | also `--uninstall-extension`, `--list-extensions`, `--update-extensions`: no window is needed |
+| `omg-code --user-data-dir FOLDER` | other settings and another memory; such windows know nothing of the usual ones |
 
 ## The terminal
 

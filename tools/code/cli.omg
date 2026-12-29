@@ -1,0 +1,469 @@
+;;;omg
+
+# tools/code/cli.omg
+#
+# omg-code as a command, with the options of VS Code's `code`:
+#
+#     omg-code [OPTIONS] [FOLDER ...] [FILE[:LINE[:COLUMN]] ...]
+#
+# What it opens goes to a window that is there, if one is and the settings want that (windows/). Else it becomes the window; from a terminal it
+# starts another program for that, so that the terminal is free again.
+
+import "std/path" as path
+import "std/str" as str
+import "std/files" as files
+import "std/list" as lists
+import "../lang/say.omg" as say
+import "../ui/ui.omg" as ui
+import "base/jsonc.omg" as jsonc
+import "base/run.omg" as run
+import "base/uri.omg" as uris
+import "base/util.omg" as util
+import "work/storage.omg" as storage
+import "work/preferences.omg" as preferences
+import "term/profiles.omg" as profiles
+import "ext/registry.omg" as registry
+import "ext/package.omg" as package
+import "ext/install.omg" as install
+import "ext/shop_server.omg" as shop_server
+import "windows/others.omg" as others
+import "windows/windows.omg" as windows
+import "windows/native.omg" as native
+import "version.omg" as version
+
+alloc COMING := 20000                  # ms that a window may take until it can be spoken to
+
+# name -> [what it is in the answer of parse(), the kind of its value: "" none, "one" or "list"]
+alloc OPTIONS := {
+    diff: ["diff", ""], merge: ["merge", ""], add: ["add", ""], goto: ["goto", ""], "new-window": ["new", ""], "reuse-window": ["reuse", ""], wait: ["wait", ""],
+    help: ["help", ""], version: ["version", ""], locale: ["locale", "one"], "user-data-dir": ["data", "one"], "extensions-dir": ["extensions", "one"],
+    "list-extensions": ["list", ""], "show-versions": ["versions", ""], category: ["category", "one"], "install-extension": ["install", "list"],
+    "force": ["force", ""], "pre-release": ["early", ""], "uninstall-extension": ["remove", "list"], "update-extensions": ["update", ""],
+    "disable-extensions": ["without", ""], "disable-extension": ["off", "list"],
+    # shells that somebody starts by hand in a terminal: see term/scripts.omg
+    "locate-shell-integration-path": ["script", "one"],
+    # for this program itself: a window that comes back as it was, or that begins with nothing; the process that has to go first
+    restored: ["restored", ""], fresh: ["fresh", ""], after: ["after", "one"]
+}
+alloc SHORT := {d: "diff", m: "merge", a: "add", g: "goto", n: "new-window", r: "reuse-window", w: "wait", h: "help", v: "version"}
+
+alloc HELP := [
+    "OMG Code VERSION",
+    "",
+    "Usage: omg-code [options] [paths...]",
+    "",
+    "To read from standard input, append '-' (e.g. 'ps aux | omg-code -')",
+    "",
+    "Options",
+    "  -d --diff <file> <file>           Compare two files with each other.",
+    "  -m --merge <path1> <path2> <base> <result>",
+    "                                    Merge three versions of a file: two changed ones, the one that both come from, and the",
+    "                                    file for the result.",
+    "  -a --add <folder>                 Add folders to the last active window.",
+    "  -g --goto <file:line[:character]> Open a file at the path on the specified line and character position.",
+    "  -n --new-window                   Force to open a new window.",
+    "  -r --reuse-window                 Force to open a file or folder in an already opened window.",
+    "  -w --wait                         Wait for the files to be closed before returning.",
+    "     --locale <locale>              The language of the program (e.g. en, de or zh-TW).",
+    "     --user-data-dir <dir>          The folder for settings and all that is remembered. Windows with different ones know",
+    "                                    nothing of each other.",
+    "  -h --help                         Print usage.",
+    "  -v --version                      Print version.",
+    "     --locate-shell-integration-path <shell>",
+    "                                    Print the script with which bash, zsh, fish or pwsh tells the terminal about its commands.",
+    "",
+    "Extensions Management",
+    "     --extensions-dir <dir>         The folder for extensions.",
+    "     --list-extensions              List the installed extensions.",
+    "     --show-versions                With --list-extensions: their versions too.",
+    "     --category <category>          With --list-extensions: only those of this category.",
+    "     --install-extension <ext-id | path>",
+    "                                    Install an extension of open-vsx.org by its name, 'publisher.name' or 'publisher.name@1.2.3',",
+    "                                    or one in a .vsix file. One that is there is brought up to date.",
+    "     --force                        With --install-extension: also over the same or a newer version.",
+    "     --uninstall-extension <ext-id> Remove an extension.",
+    "     --update-extensions            Bring all extensions up to date.",
+    "     --disable-extensions           Open a window in which no extension is switched on.",
+    "     --disable-extension <ext-id>   Open a window in which this extension is not switched on."
+]
+
+# "a.omg:12:3" -> ["a.omg", [11, 2]]; the place is none without one.
+proc place_in(word: String): List {
+    if file_info(word, true) != none { return [word, none] }
+    alloc numbers := []
+    alloc rest := word
+    loop length(numbers) < 2 {
+        alloc at := length(rest) - 1
+        loop at >= 0 and rest[at] >= "0" and rest[at] <= "9" { at -= 1 }
+        if at < 1 or rest[at] != ":" or at == length(rest) - 1 or length(rest) - at > 10 { break }
+        numbers := [int(rest[at + 1:]), *numbers]
+        rest := rest[:at]
+    }
+    if length(numbers) == 0 { return [word, none] }
+    return [rest, [util.most(0, numbers[0] - 1), length(numbers) > 1 ? util.most(0, numbers[1] - 1) : 0]]
+}
+proc wrong(text: String) { return raise("ValueError", text) }
+
+# The words after the name of the program. Raises a ValueError for what makes no sense.
+proc parse(words: [String]): Dict {
+    alloc o := {paths: [], stdin: false}
+    for _, [name, kind] in OPTIONS { o[name] := kind == "" ? false : (kind == "one" ? "" : []) }
+    alloc plain := false               # after "--"
+    alloc i := 0
+    loop i < length(words) {
+        alloc w := words[i]
+        i += 1
+        if plain or w == "" or w[0] != "-" or w == "-" {
+            if w == "-" and not plain { o.stdin := true } elif w != "" { append(o.paths, w) }
+            continue
+        }
+        if w == "--" {
+            plain := true
+            continue
+        }
+        alloc names := []
+        alloc value := none
+        if w[:2] == "--" {
+            alloc at := str_find(w, "=")
+            names := [at < 0 ? w[2:] : w[2:at]]
+            if at >= 0 { value := w[at + 1:] }
+        } else { names := [SHORT[c] ?? wrong(f"there is no option -{c}: omg-code --help lists them") for c in w[1:]] }
+        for n in names {
+            if not has_key(OPTIONS, n) { wrong(f"there is no option --{n}: omg-code --help lists them") }
+            alloc [what, kind] := OPTIONS[n]
+            if kind == "" {
+                o[what] := true
+                continue
+            }
+            if value == none {
+                if i >= length(words) { wrong(f"--{n} needs a value") }
+                value := words[i]
+                i += 1
+            }
+            if kind == "one" { o[what] := value } else { append(o[what], value) }
+        }
+    }
+    if o.diff and length(o.paths) != 2 { wrong("--diff compares two files") }
+    if o.merge and length(o.paths) != 4 { wrong("--merge needs four files: two versions, the one that both come from, and the one for the result") }
+    if o.new and o.reuse { wrong("either --new-window or --reuse-window") }
+    return o
+}
+# The same path from any folder.
+proc whole(p: String): String { return uris.clean(path.is_abs(p) ? p : path.join(current_dir, p)) }
+
+# --- extensions ---
+
+proc installed(top: String): Dict {
+    alloc out := {}
+    if not is_dir(top) { return out }
+    alloc notes := {}
+    try { notes := package.value_in(top + "/extensions.json") } except { }
+    alloc places := [top + "/" + n for n in read_dir(top) if n[0] != "."]
+    for _, n in notes { if type_of(n) == 6 and type_of(n.folder ?? none) == 4 { append(places, n.folder) } }
+    for p in places {
+        if not file_exists(p + "/package.json") { continue }
+        try {
+            alloc e := package.read(p, "en")
+            e.meta := notes[e.key] ?? {}
+            if not has_key(out, e.key) or package.compare(e.version, out[e.key].version) > 0 { out[e.key] := e }
+        } except { }
+    }
+    return out
+}
+proc complain(text: String) {
+    try {
+        alloc h := file_open("/dev/stderr", "a")
+        try { file_write(h, f"omg-code: {text}\n") } finally { file_close(h) }
+    } except { emit f"omg-code: {text}" }
+    return none
+}
+
+# One with all that it needs. seen: those that were looked at already.
+proc bring(o, base: String, name: String, seen: Dict): Bool {
+    alloc at := str_find(name, "@")
+    alloc id := at < 0 ? name : name[:at]
+    alloc want := at < 0 ? "" : name[at + 1:]
+    alloc key := str.to_lower(id)
+    if has_key(seen, key) { return true }
+    seen[key] := true
+    alloc r := none
+    if str.ends_with(str.to_lower(name), ".vsix") {
+        emit f"Installing {path.basename(name)} ..."
+        r := install.from_file(o.extensions, whole(name), {source: "file"}, "", shop_server.quiet)
+    } else {
+        if not package.is_name(id) or str_find(id, ".") < 1 { wrong(f"{name}: the name of an extension is 'publisher.name'") }
+        alloc was := installed(o.extensions)[key] ?? none
+        if was != none and was.linked { return true }
+        alloc d := shop_server.ASKS["about"]({base: base, name: id, version: want})
+        alloc there := package.text_of(d, "version")
+        if was != none and not o.force and package.compare(was.version, there) >= 0 {
+            emit f"{was.id} {was.version} is installed."
+            return true
+        }
+        emit f"Installing {id} {there} ..."
+        r := shop_server.ASKS["get"]({base: base, top: o.extensions, name: id, version: want, note: {pinned: want != ""}})
+    }
+    emit f"{r.id} {r.version} is installed now."
+    alloc good := true
+    for more in [*r.needs, *r.pack] { try { bring(o, base, more, seen) } except e {
+        complain(f"{more}: {shop_server.words_of(e)}")
+        good := false
+    } }
+    return good
+}
+# --list-extensions, --install-extension ... Returns the exit code.
+proc manage(o): Int {
+    alloc bad := 0
+    alloc base := wish(o, "extensions.gallery", shop_server.OPEN_VSX)
+    shop_server.now.quiet := true
+    shop_server.prepare()
+    shop_server.set_base(base)
+    alloc now := installed(o.extensions)
+    if o.list {
+        for key in lists.sort(dict_keys(now)) {
+            alloc e := now[key]
+            if o.category != "" and str.to_lower(o.category) not in [str.to_lower(c) for c in e.categories] { continue }
+            emit e.id + (o.versions ? "@" + e.version : "")
+        }
+        return 0
+    }
+    alloc seen := {}
+    alloc names := o.install
+    if o.update {
+        names := [*names, *[e2.id for _, e2 in now if (e2.meta.source ?? "") == "gallery" and not (e2.meta.pinned ?? false)]]
+        if length(names) == 0 { emit "No extension of open-vsx.org is installed." }
+    }
+    for name in names { try { if not bring(o, base, name, seen) { bad := 1 } } except e3 {
+        complain(f"{name}: {shop_server.words_of(e3)}")
+        bad := 1
+    } }
+    for name2 in o.remove {
+        alloc key2 := str.to_lower(name2)
+        if not has_key(now, key2) {
+            complain(f"{name2} is not installed")
+            bad := 1
+            continue
+        }
+        try {
+            install.remove(o.extensions, key2)
+            emit f"{now[key2].id} is gone."
+        } except e4 {
+            complain(f"{name2}: {shop_server.words_of(e4)}")
+            bad := 1
+        }
+    }
+    # windows that are open see it at once
+    for w in others.all(o.state) {
+        alloc l := others.ask(w, {"do": "extensions"}, windows.ANSWER)
+        if l != none { l.close() }
+    }
+    return bad
+}
+# A setting of the user, before there is a window.
+proc wish(o, id: String, other) {
+    try {
+        alloc v := (jsonc.value(read_file(o.config + "/settings.json"), {}))[id] ?? none
+        return type_of(v) == type_of(other) ? v : other
+    } except { return other }
+}
+
+# --- windows ---
+
+# What was asked for, as windows/ understands it.
+proc what_of(o): Dict {
+    alloc out := {folders: [], files: [], diff: [], merge: [], add: []}
+    if o.diff or o.merge {
+        out[o.diff ? "diff" : "merge"] := [whole(p) for p in o.paths]
+        return out
+    }
+    for p in o.paths {
+        if is_dir(p) {
+            append(out[o.add ? "add" : "folders"], whole(p))
+            continue
+        }
+        alloc [name, place] := place_in(p)
+        append(out.files, {uri: uris.of_path(whole(name)), selection: place})
+    }
+    if o.stdin {
+        alloc dir := files.temp_dir("omg-code-")
+        alloc file := dir + "/stdin.txt"
+        file_close(file_open(file, "x", 0o600))
+        append(out.files, {uri: uris.of_path(file), selection: none, quiet: true})
+        out.stdin := file
+    }
+    return out
+}
+# Nothing said what to open: what was there the last time. gone: windows that went down without saying so.
+proc come_back(o, gone: [Dict], opens: Bool): [[String]] {
+    alloc how := wish(o, "window.restoreWindows", "all")
+    if how == "none" or opens and how != "preserve" { return [] }
+    alloc list := [w.folders for w in (length(gone) > 0 ? gone : windows.last_ones(o.state))]
+    list := [[f for f in l if is_dir(f)] for l in list]
+    if how == "folders" { list := [l2 for l2 in list if length(l2) > 0] }
+    if how == "one" { list := list[:1] }
+    alloc out := []
+    for l3 in list { if l3 not in out { append(out, l3) } }
+    return out
+}
+# Which of these windows, if any, is to open it?
+proc choose(o, what: Dict, list: [Dict]): Dict? {
+    alloc opens := length(what.files) + length(what.diff) + length(what.merge) > 0
+    if o.new or length(list) == 0 { return none }
+    if length(what.add) > 0 { return list[0] }
+    if length(what.folders) > 0 {
+        for w in list { if w.folders == what.folders { return w } }
+        return o.reuse or wish(o, "window.openFoldersInNewWindow", "default") == "off" ? list[0] : none
+    }
+    if o.reuse { return opens ? others.fitting(list, [], paths_of(what)) : list[0] }
+    if opens { return wish(o, "window.openFilesInNewWindow", "off") == "off" ? others.fitting(list, [], paths_of(what)) : none }
+    return wish(o, "window.openWithoutArgumentsInNewWindow", util.MAC ? "off" : "on") == "off" ? list[0] : none
+}
+proc paths_of(what): [String] { return [*[uris.to_path(f.uri) for f in what.files], *what.diff, *what.merge[3:]] }
+
+# Stay until the files are closed, or the window.
+proc stay(l) {
+    l.hear(-1)
+    l.close()
+    return 0
+}
+# A window that is a program of its own. It gives the window as soon as others can speak to it, or an exit code when nothing came of it.
+proc set_off(o, words: [String], env: Dict) {
+    alloc log := files.temp_dir("omg-code-") + "/log"
+    try {
+        alloc p := windows.start_program(words, env, ">" + log)
+        alloc until := clock_ms() + COMING
+        loop clock_ms() < until {
+            for w in others.all(o.state) { if w.pid == p.pid { return w } }
+            alloc code := process_wait(p.process, 10)
+            if code == 0 { return 0 }
+            if code != none {
+                alloc says := str.trim(read_file(log))
+                complain(says == "" ? "the window did not open" : str.trim_prefix(says, "omg-code: "))
+                return 1
+            }
+        }
+        complain("the window did not open")
+        return 1
+    } finally { try { files.remove_tree(path.dirname(log)) } except { } }
+}
+# make(folders, how): app.omg's. Returns the exit code.
+proc start(words: [String], make: Proc): Int {
+    alloc o := {}
+    try { o := parse(words) } except e {
+        complain(shop_server.words_of(e))
+        return 2
+    }
+    if o.help {
+        emit str.replace_all(list_join(HELP, "\n"), "VERSION", version.VERSION)
+        return 0
+    }
+    if o.version {
+        emit version.VERSION
+        return 0
+    }
+    o.state := o.data != "" ? whole(o.data) + "/state" : storage.folder()
+    o.config := o.data != "" ? whole(o.data) + "/User" : preferences.usual_folder()
+    o.extensions := o.extensions != "" ? whole(o.extensions) : registry.usual_folder()
+    if o.list or o.update or length(o.install) + length(o.remove) > 0 { return manage(o) }
+
+    if o.script != "" {
+        alloc script := profiles.script_for({how: {state: o.state}}, o.script)
+        if script == "" {
+            complain("--locate-shell-integration-path takes bash, zsh, fish or pwsh")
+            return 1
+        }
+        emit script
+        return 0
+    }
+
+    alloc env := {OMG_CODE_STATE: o.state, OMG_CODE_CONFIG: o.config, OMG_CODE_EXTENSIONS: o.extensions}
+    if o.locale != "" { env.OMG_LANGUAGE := o.locale }
+    if o.after != "" { wait_for(o.after) }
+    alloc what := what_of(o)
+    alloc message := {"do": "open", **what, wait: o.wait}
+    alloc opens := length(words) > 0 and length(what.folders) + length(what.files) + length(what.diff) + length(what.merge) + length(what.add) > 0
+    alloc shell := terminal_size(1) != none or terminal_size(2) != none
+    if has_key(what, "stdin") { read_stdin(what.stdin) }
+
+    # a window that is there
+    alloc alive := []
+    alloc gone := []
+    if not o.new {
+        for w in others.all(o.state) {
+            alloc l := others.ask(w, {"do": "about"}, windows.ANSWER)
+            if l == none { append(gone, w) } else {
+                l.close()
+                append(alive, w)
+            }
+        }
+        alloc w2 := choose(o, what, alive)
+        if w2 != none {
+            alloc l2 := others.ask(w2, opens ? message : {"do": "front"}, COMING)
+            if l2 != none {
+                if o.wait { return stay(l2) }
+                l2.close()
+                return 0
+            }
+        }
+    }
+
+    # another one, and the terminal is free
+    alloc back := o.new or length(alive) > 0 ? [] : come_back(o, gone, opens)
+    if o.wait {
+        alloc w3 := set_off(o, ["--new-window", *(length(what.folders) > 0 ? what.folders : [])], env)
+        alloc l3 := type_of(w3) == 2 ? none : others.ask(w3, message, COMING)
+        return l3 == none ? 1 : stay(l3)
+    }
+    if shell and env_get("OMG_CODE_HERE") == none {
+        alloc again := [w4 for w4 in words if w4 != "-"]
+        if has_key(what, "stdin") { append(again, what.stdin) }
+        alloc w5 := set_off(o, again, env)
+        return type_of(w5) == 2 ? w5 : 0
+    }
+
+    # this one
+    native.hide_console()
+    if o.locale != "" { say.use(o.locale) }
+    ui.use_wishes()
+    alloc folders := [*what.folders, *what.add]
+    alloc restored := o.restored
+    if length(back) > 0 {
+        for f in back { if f != back[0] or length(folders) > 0 { windows.start_program(["--new-window", "--restored", *f], env) } }
+        if length(folders) == 0 {
+            folders := back[0]
+            restored := true
+        }
+    }
+    alloc wb := make(folders, {
+        state: o.state, config: o.config, extensions: o.extensions, files: length(what.files) + length(what.diff) + length(what.merge) > 0,
+        restored: restored, fresh: o.fresh, without: o.without ? true : [str.to_lower(id) for id in o.off]
+    })
+    wb.show()
+    wb.windows.show_files(what)
+    try { wb.win.start() } except e {
+        wb.windows.leave()
+        complain(f"no window can be opened: {shop_server.words_of(e)}")
+        return 1
+    }
+    wb.run()
+    return follow(wb.windows.next, wb.windows.env())
+}
+# What comes in the place of a window that has gone (windows.replace).
+proc follow(next, env): Int {
+    if next == none { return 0 }
+    alloc argv := [*run.this_program(), *next]
+    if not util.WINDOWS { try { process_exec(argv, {env: {**env, OMG_CODE_HERE: "1"}}) } except { } }
+    windows.start_program(["--after", "" + getpid(), *next], env)
+    return 0
+}
+proc wait_for(pid: String) {
+    alloc until := clock_ms() + COMING
+    try { loop clock_ms() < until and process_signal(int(pid), "0") { sleep_ms(20) } } except { }
+    return none
+}
+proc read_stdin(file: String) {
+    if terminal_size(0) != none { complain("type the text, and end it with Ctrl+D") }
+    alloc h := file_open(file, "wb")
+    try { file_write(h, to_bytes(stdin_read_bytes())) } finally { file_close(h) }
+    return none
+}

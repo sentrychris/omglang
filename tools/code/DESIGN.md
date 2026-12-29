@@ -27,6 +27,7 @@ them too: git, language servers, debug adapters, shells. ripgrep is not: search 
 | `debug/`, `term/`, `tasks/` | debugger, terminal, tasks | debug |
 | `search/` | search in files, quick open, symbols | search |
 | `ext/` | extensions | extensions |
+| `windows/`, `cli.omg` | several windows, what was open, the command line | extensions |
 
 `code.omg` is the program, `app.omg` puts the parts together. A part is a module with `proc start(wb)`, one line in
 `PARTS` in `app.omg`; it adds its commands, keys, menus, views, settings, status entries. It never reaches into another
@@ -72,7 +73,11 @@ The head of each file says how it is used. In short:
   gives a terminal with `send(text, enter)`, `kill()`, `show(focus)`, `view.screen` (its text), `marks` (its commands, their codes and output).
   `tasks/variables.omg` puts values for `${file}`, `${workspaceFolder}`, `${config:...}`, `${input:...}` and so on: `now(wb, text, how)`, `ask(wb, value, how, fn)`.
 - `wb.quit_asks`: procs that say what to ask before the window closes. `Page.question(n)`: the same for a tab when that is not about saving.
-- `wb.folders`: the open folders; `on_folders`. `wb.on_start`: the window is there. `wb.on_quit`.
+- `wb.folders`: the open folders; `set_folders(list)`, `on_folders`. `wb.on_start`: the window is there. `wb.on_quit`; `wb.on_stay`: the user did
+  not want to go after all.
+- `wb.windows` (windows/windows.omg): `open({folders, files: [{uri, selection}]}, {new, here})`, `another(what)`, `recent.add("files", path)`. Each
+  window is a program of its own. Another folder in this window is another beginning of the program, so `wb.folders[0]` never changes: keep what
+  belongs to a folder in `wb.storage.of_folder`, and pages say what they need to come back in `state()` and `restore()`.
 
 Shared widgets: `work/tree.omg` (every list and tree), `work/input.omg` (every field), `work/tool.omg` (small buttons with an icon, the line for work that goes on), `work/look.omg` (colours `look.c["..."]`, `look.sign` for icons, by any name that VS Code has, fonts), `../ui`.
 

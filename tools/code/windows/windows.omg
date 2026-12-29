@@ -1,0 +1,254 @@
+;;;omg
+
+# tools/code/windows/windows.omg
+#
+# Several windows, as `wb.windows`. Each is a program of its own (others.omg says how they find each other), so one that goes down takes none with it.
+#
+#     wb.windows.open({folders: [path, ...]}, {})                      # there, if they are open already; else as the settings window.open* want it
+#     wb.windows.open({files: [{uri, selection}]}, {new: true})        # {new: true}: another window, {here: true}: this one
+#     wb.windows.recent                                               # recent.omg
+#
+# Another folder in this window means another beginning: the program starts again in its place, with that folder (windows.next, see ../code.omg).
+
+import "std/files" as files
+import "std/json" as json
+import "std/path" as path
+import "../base/run.omg" as run
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "others.omg" as others
+import "recent.omg" as recent
+import "session.omg" as session
+import "native.omg" as native
+
+alloc ANSWER := 1500                   # ms that another window has for its answer
+
+# The arguments for ../cli.omg that say the same as this: {folders, files: [{uri, selection}], diff: [path, path], restored}
+proc argv_of(what: Dict): [String] {
+    alloc out := []
+    if what.restored ?? false { append(out, "--restored") }
+    if what.fresh ?? false { append(out, "--fresh") }
+    if what.without ?? false { append(out, "--disable-extensions") }
+    if length(what.diff ?? []) > 0 { out := [*out, "--diff", *what.diff] }
+    out := [*out, *(what.folders ?? [])]
+    for f in what.files ?? [] {
+        alloc p := uris.to_path(f.uri)
+        if p == "" { continue }
+        alloc s := f.selection ?? none
+        out := s == none ? [*out, p] : [*out, "--goto", f"{p}:{s[0] + 1}:{s[1] + 1}"]
+    }
+    return out
+}
+# state/last.json: the windows that were there at the end.
+proc last_file(state: String): String { return state + "/last.json" }
+proc last_ones(state: String): [Dict] {
+    try {
+        alloc v := json.parse(read_file(last_file(state)))
+        return [w for w in v.windows if type_of(w) == 6 and type_of(w.folders ?? none) == 5]
+    } except { return [] }
+}
+# A window of its own, that nobody waits for. env: as in process_start. log: where what it complains about goes, as in process_start.
+proc start_program(argv: [String], env: Dict, log: String := "null") {
+    alloc how := {stdin: "null", stdout: "null", stderr: log, env: env}
+    if not util.WINDOWS { how.session := true }
+    return process_start([*run.this_program(), *argv], how)
+}
+
+class Windows {
+    alloc here := none                 # this one among the others, none when nobody can find it
+    alloc next := none                 # what is to begin when this window has gone: the arguments of the program
+    alloc waits := []                  # programs that wait until files are closed: [{line, uris}]
+    alloc leaving := false             # all windows go
+    proc init(wb) {
+        self.wb := wb
+        self.state := wb.how.state
+        self.recent := recent.Recent(self.state)
+        self.starter := start_program  # tests have another one
+        wb.on_start.on(proc(x) { self.start() })
+        wb.on_quit.on(proc(x) { self.leave() })
+        wb.on_folders.on(proc(list) {
+            if self.here != none {
+                self.here.me.folders := list
+                self.here.write()
+            }
+            self.recent.add("folders", list)
+        })
+        wb.on_here.on(proc(yes) { if yes and self.here != none { self.here.used() } })
+        wb.editors.on_close.on(proc(p) { wb.win.after(0, proc() { self.look_who_waits() }) })
+    }
+    proc start() {
+        self.recent.add("folders", self.wb.folders)
+        if self.state == "" { return none }
+        alloc h := others.Here(self.state)
+        if not h.open(self.wb.folders) { return none }
+        self.here := h
+        return self.wb.win.hear(h.listener, proc() { self.accept() })
+    }
+    proc leave() {
+        for w in self.waits {
+            self.wb.win.deaf(w.line.handle)
+            w.line.close()
+        }
+        self.waits := []
+        if self.here == none { return none }
+        # the last one that goes is the one that comes back
+        if not self.leaving and self.next == none and length(self.living()) == 0 { self.write_last([self.wb.folders]) }
+        self.wb.win.deaf(self.here.listener)
+        self.here.close()
+        self.here := none
+        return none
+    }
+    proc write_last(list) {
+        try { files.save(last_file(self.state), json.stringify({windows: [{folders: f} for f in list]})) } except { }
+        return none
+    }
+
+    # --- what others ask ---
+
+    proc accept() {
+        alloc h := none
+        try { h := tcp_accept(self.here.listener) } except { return none }
+        alloc line := others.Line(h)
+        alloc win := self.wb.win
+        win.hear(h, proc() {
+            alloc m := none
+            try {
+                alloc b := tcp_read(h, 65536)
+                line.rest += bytes_to_string(b)
+                if length(b) > 0 and length(line.rest) < others.MOST and str_find(line.rest, "\n") < 0 { return none }
+                m := length(b) == 0 ? none : line.hear(0)
+            } except { }
+            win.deaf(h)
+            self.waits := [w for w in self.waits if w.line.handle != h]
+            if m == none or (m.key ?? "") != self.here.me.key { return line.close() }
+            alloc answer := {ok: true}
+            try { answer := self.told(m, line) } except e { answer := {ok: false, error: "" + e} }
+            try { line.send(answer) } except { return line.close() }
+            # who waits is heard no more, but it may go
+            if length([w for w in self.waits if w.line.handle == h]) == 0 { return line.close() }
+            win.hear(h, proc() {
+                win.deaf(h)
+                self.waits := [w for w in self.waits if w.line.handle != h]
+                line.close()
+            })
+            return self.look_who_waits()
+        })
+        return none
+    }
+    # m.do: "about", "open" (as open(), in this window), "front", "extensions" (others were installed), "close", "leave" (all windows go).
+    proc told(m: Dict, line): Dict {
+        alloc wb := self.wb
+        alloc what := m["do"] ?? ""
+        if what == "about" { return {ok: true, title: wb.win.title, dirty: length([p for p in wb.editors.pages() if p.is_dirty()]) > 0, folders: wb.folders} }
+        if what == "open" {
+            alloc fresh := [f for f in m.add ?? [] if f not in wb.folders]
+            if length(fresh) > 0 {
+                if length(wb.folders) == 0 { wb.win.after(0, proc() { self.replace({folders: fresh}) }) } else { wb.set_folders([*wb.folders, *fresh]) }
+            }
+            alloc folders := m.folders ?? []
+            if length(folders) > 0 and folders != wb.folders { wb.win.after(0, proc() { self.replace({folders: folders, files: m.files ?? []}) }) } else {
+                alloc uris_ := self.show_files(m)
+                if m.wait ?? false { append(self.waits, {line: line, uris: uris_}) }
+            }
+            self.front()
+        } elif what == "front" { self.front() } elif what == "extensions" { wb.win.after(0, proc() { wb.extensions.reload() }) } elif what == "close" or what == "leave" {
+            self.leaving := what == "leave"
+            wb.win.after(0, proc() { wb.quit() })
+        } else { return {ok: false, error: "?"} }
+        return {ok: true}
+    }
+    # Those who wait for files that nobody shows any more are told.
+    proc look_who_waits() {
+        for w in self.waits[:] {
+            if length(w.uris) == 0 { continue }
+            alloc open := false
+            for p in self.wb.editors.pages() { if p.uri in w.uris { open := true } }
+            if open { continue }
+            self.waits := [o for o in self.waits if o.line.handle != w.line.handle]
+            self.wb.win.deaf(w.line.handle)
+            try { w.line.send({closed: true}) } except { }
+            w.line.close()
+        }
+        return none
+    }
+    proc front() {
+        self.wb.win.to_front()
+        return native.to_front(self.wb.win.title)
+    }
+    # What is to be opened in this window. The URIs of what is there then.
+    proc show_files(what: Dict): [String] {
+        alloc wb := self.wb
+        alloc out := []
+        for f in what.files ?? [] {
+            alloc page := wb.editors.open(f.uri, {selection: f.selection ?? none, preview: false, new: true})
+            if page == none { continue }
+            append(out, page.uri)
+            if uris.to_path(f.uri) != "" and not (f.quiet ?? false) { self.recent.add("files", uris.to_path(f.uri)) }
+        }
+        for [id, list] in [["vscode.diff", what.diff ?? []], ["_open.mergeEditor", what.merge ?? []]] {
+            if length(list) == 0 { continue }
+            alloc urls := [uris.of_path(p) for p in list]
+            wb.commands.run(id, id == "vscode.diff" ? [*urls, none, {preview: false}] : [{input1: {uri: urls[0]}, input2: {uri: urls[1]}, base: urls[2], output: urls[3]}])
+            if wb.editors.active != none { append(out, wb.editors.active.uri) }
+        }
+        return out
+    }
+
+    # --- what this one asks ---
+
+    # The other windows that answer: [{..., title, dirty}]
+    proc living(): [Dict] {
+        alloc out := []
+        if self.state == "" { return out }
+        for w in others.all(self.state) {
+            alloc l := others.ask(w, {"do": "about"}, ANSWER)
+            if l == none { continue }
+            l.close()
+            append(out, {**w, title: l.answer.title ?? "", dirty: l.answer.dirty ?? false})
+        }
+        return out
+    }
+    proc ask(w: Dict, m: Dict): Bool {
+        alloc l := others.ask(w, m, ANSWER)
+        if l == none { return false }
+        l.close()
+        return l.answer.ok ?? false
+    }
+    # Another window for this.
+    proc another(what: Dict) {
+        alloc fn := self.starter
+        try { return fn(["--new-window", *argv_of(what)], self.env()) } except e { return self.wb.notify.error("" + e, []) }
+    }
+    # It keeps its things where this one does.
+    proc env(): Dict {
+        alloc how := self.wb.how
+        return {OMG_CODE_STATE: how.state, OMG_CODE_CONFIG: how.config, OMG_CODE_EXTENSIONS: how.extensions}
+    }
+    # The same window with something else in it. Texts with changes are looked after first.
+    proc replace(what: Dict) {
+        self.next := ["--new-window", *argv_of(what)]
+        if self.wb.may_quit() { return self.wb.win.shut_by_user() }
+        return none
+    }
+    # what: {folders, files, diff}. how: {new, here}; without either the settings say where.
+    proc open(what: Dict, how: Dict) {
+        alloc folders := [uris.clean(f) for f in what.folders ?? []]
+        what := {**what, folders: folders}
+        alloc wish := self.wb.settings.get(length(folders) > 0 ? "window.openFoldersInNewWindow" : "window.openFilesInNewWindow")
+        alloc new := how.new ?? false or not (how.here ?? false) and wish == "on"
+        if length(folders) == 0 and length(what.files ?? []) + length(what.diff ?? []) > 0 and not new { return self.show_files(what) }
+        if length(folders) > 0 {
+            if folders == self.wb.folders { return self.show_files(what) }
+            for w in others.all(self.state) { if w.folders == folders and self.ask(w, {"do": "open", files: what.files ?? []}) { return none } }
+        }
+        return new ? self.another(what) : self.replace(what)
+    }
+    # All windows go, and come back the next time.
+    proc quit_all() {
+        alloc list := self.living()
+        self.write_last([self.wb.folders, *[w.folders for w in list]])
+        self.leaving := true
+        for w in list { self.ask(w, {"do": "leave"}) }
+        return self.wb.quit()
+    }
+}

@@ -51,7 +51,8 @@ number that the file system of OMG OS takes by chance.
 
 1. **Version.** Set `VERSION` in `src/omg.omg`, run `scripts/build.sh`,
    and commit `bin/` in a commit of its own, as after any change to
-   `src/`. If `vscode/` changed since the last release, raise the version
+   `src/`. The same number goes into `tools/code/version.omg`, for
+   `omg-code --version`; `tests/code.sh windows` compares them. If `vscode/` changed since the last release, raise the version
    in `vscode/package.json` too (`npm version --no-git-tag-version`).
    Fetch the list of names that nobody owns again for the browser, as
    the beginning of `tools/browser/mksuffixes.omg` says.
