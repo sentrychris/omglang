@@ -1,0 +1,121 @@
+# tools/os/kernel/termios.omg
+#
+# How a terminal is set (raw-mode x86-64): struct termios in the four forms in which programs ask
+# for it, for the pseudo-terminals of pty.omg and the console of proc.omg. C libraries of 2025 and
+# later ask only for the newest one, also when they want to know whether something is a terminal.
+
+# What is kept is the newest form, struct termios2 of Linux: c_iflag, c_oflag, c_cflag and
+# c_lflag, a byte that is 0, 19 keys, and the speeds from and to it. The older one ends before
+# the speeds.
+alloc TERMIOS_OLD      := 36
+alloc TERMIOS_FROM     := 36
+alloc TERMIOS_TO       := 40
+alloc TERMIO_SIZE      := 18              # the oldest: words of 16 bits, a byte and 8 keys
+
+alloc TERMIOS_GIVE     := 0               # what is asked. The other three set it, and
+alloc TERMIOS_FLUSH    := 3               # the last one forgets what was typed
+
+alloc CFLAG_CSIZE      := 0x30
+alloc CFLAG_CREAD      := 0x80
+alloc CFLAG_PARENB     := 0x100
+alloc CFLAG_BAUD       := 0x100F
+alloc CFLAG_OTHER      := 0x1000          # a speed without a name
+
+# The form that a request of ioctl means and what it is to do, or -1 for any other request.
+alloc FORM_OLDEST      := 4
+alloc FORM_NEWEST      := 8
+proc termios_asked(request) {
+    if request >= 0x5401 and request <= 0x5404 { return request - 0x5401 }
+    if request >= 0x5405 and request <= 0x5408 { return (request - 0x5405) | FORM_OLDEST }
+    if request == 0x802C542A { return FORM_NEWEST }
+    if request >= 0x402C542B and request <= 0x402C542D { return (request - 0x402C542A) | FORM_NEWEST }
+    return -1
+}
+
+# The speed that these bits of c_cflag stand for, or `other` where they stand for none.
+proc baud_of(bits, other) {
+    if (bits & CFLAG_BAUD) == CFLAG_OTHER { return other }
+    alloc skip := (bits & 15) + ((bits & CFLAG_OTHER) != 0 ? 15 : 0)
+    alloc at := omg_cstr("0 50 75 110 134 150 200 300 600 1200 1800 2400 4800 9600 19200 38400 57600 115200 230400 460800 500000 576000 921600 1000000 1152000 1500000 2000000 2500000 3000000 3500000 4000000 ")
+    loop skip > 0 {
+        if __peek8(at) == 32 { skip -= 1 }
+        at += 1
+    }
+    alloc speed := 0
+    loop __peek8(at) != 32 {
+        speed := speed * 10 + __peek8(at) - 48
+        at += 1
+    }
+    return speed
+}
+
+# The usual settings of a terminal.
+proc termios_init(t) {
+    __memset(t, 0, TERMIOS_SIZE)
+    __poke32(t, IFLAG_ICRNL | IFLAG_IXON)
+    __poke32(t + TERMIOS_OFLAG, OFLAG_OPOST | OFLAG_ONLCR)
+    __poke32(t + TERMIOS_CFLAG, 0xBF)           # 38400 baud, 8 bits, CREAD
+    __poke32(t + TERMIOS_LFLAG, 0x8A3B)         # ISIG ICANON ECHO and their like
+    __poke32(t + TERMIOS_FROM, 38400)
+    __poke32(t + TERMIOS_TO, 38400)
+    # Ctrl+C, Ctrl+\, Delete, Ctrl+U, Ctrl+D, VTIME, VMIN, ...
+    return __memcpy(t + TERMIOS_CC, omg_cstr("\x03\x1c\x7f\x15\x04\x00\x01\x00\x11\x13\x1a\x00\x12\x0f\x17\x16"), 16)
+}
+
+# What termios_asked has found, with the settings at `t`. A pseudo-terminal always has 8 bits
+# and no parity (`pseudo`).
+proc termios_ioctl(p, t, asked, uarg, pseudo) {
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    alloc size := (asked & FORM_NEWEST) != 0 ? TERMIOS_SIZE : TERMIOS_OLD
+    alloc oldest := (asked & FORM_OLDEST) != 0
+    if oldest { size := TERMIO_SIZE }
+    if (asked & 3) == TERMIOS_GIVE {
+        __memcpy(buf, t, TERMIOS_SIZE)
+        if oldest {
+            alloc i := 0
+            loop i < 4 {
+                __poke16(buf + i * 2, __peek32(t + i * 4))
+                i += 1
+            }
+            __memcpy(buf + 8, t + TERMIOS_CC - 1, 9)
+            size := TERMIO_SIZE - 1             # the last byte is none of it
+        }
+        return copy_to_user(space, uarg, buf, size) == 0 ? 0 - EFAULT : 0
+    }
+    __memcpy(buf + 64, t, TERMIOS_SIZE)
+    if copy_from_user(space, oldest ? buf : buf + 64, uarg, oldest ? TERMIO_SIZE - 1 : size) == 0 {
+        return 0 - EFAULT
+    }
+    alloc new := buf + 64
+    if oldest {
+        alloc i := 0
+        loop i < 4 {
+            __poke16(new + i * 4, __peek16(buf + i * 2))
+            i += 1
+        }
+        __memcpy(new + TERMIOS_CC - 1, buf + 8, 9)
+    }
+    alloc bits := __peek32(new + TERMIOS_CFLAG)
+    alloc speed := baud_of(bits, __peek32(new + TERMIOS_TO))
+    __poke32(new + TERMIOS_TO, speed)
+    alloc other := (bits >> 16) & CFLAG_BAUD
+    __poke32(new + TERMIOS_FROM, other == 0 ? speed : baud_of(other, __peek32(new + TERMIOS_FROM)))
+    if pseudo { __poke32(new + TERMIOS_CFLAG, bits & (-1 ^ (CFLAG_CSIZE | CFLAG_PARENB)) | 0x30 | CFLAG_CREAD) }
+    alloc flags := hal_irq_save()
+    __memcpy(t, new, TERMIOS_SIZE)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Answers that are the same for every terminal, or 1 for anything else.
+proc terminal_ioctl(p, request, uarg) {
+    if request != 0x5456 and request != 0x5411 {
+        return 1
+    }
+    # TIOCGLCKTRMIOS: nobody can lock a setting here. TIOCOUTQ: what was written is out already.
+    alloc buf := __peek64(p + P_BUF)
+    alloc size := request == 0x5456 ? TERMIOS_OLD : 4
+    __memset(buf, 0, size)
+    return copy_to_user(__peek64(p + P_AS), uarg, buf, size) == 0 ? 0 - EFAULT : 0
+}
