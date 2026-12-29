@@ -134,5 +134,5 @@ Only I9 is open, and needs a person (above).
 | T29 | M | taken | **`Intl` for scripts**, half done on the branch `claude/project-thread-2auooj`, whose guide says what is missing ([browser](docs/handoff/browser.md)). Without it nodejs.org and archive.org stop |
 | T30 | S | taken | **Several requests at once.** A page with 50 pictures waits for each |
 | T31 | M | taken | **What else pages ask for**: workers, animations, `BigInt`, HTTP/2 |
-| T38 | M | taken | **Scripts reach into frames of their own site**: `contentDocument`, `frameElement`, an empty frame that a script writes into. Pages of one site then share a process ([ADR 53](docs/adr/0053-a-page-in-a-frame-is-a-page-of-its-own.md)), and the engine needs several global objects |
 | T39 | S | open | **A limit for the memory of a page's process** in the browser: a page can have as much as the computer gives ([browser](docs/handoff/browser.md)) |
+| T40 | M | taken | **Typing on pages where they can be written on** (`contenteditable`, `designMode`): the caret in rich text, `beforeinput` and `input`, `execCommand` as Chromium does it. The editors of mail and of blogs (CKEditor, TinyMCE) start and carry out their commands since scripts reach into frames, but nobody can type in them. Done when a user at a window writes, corrects and formats a text in both, as in Chromium |
