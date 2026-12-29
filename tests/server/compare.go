@@ -77,6 +77,7 @@ var known = map[string]string{
 	"path ..":                             "a path that climbs above the root is a mistake or an attack",
 	"path %2e":                            "the same",
 	"path %2e%2e%2f":                      "the same",
+	"path %ff":                            "a path is UTF-8 here, and what a program gets is always whole text",
 	"path NUL":                            "no file and no route has one, and other programs stop reading there",
 	"path *":                              "only OPTIONS has it, RFC 9112, 3.2.4",
 	"header folded":                       "RFC 9112, 5.2: refuse it, or change it",
@@ -89,7 +90,8 @@ var known = map[string]string{
 	"chunks 5%0d%0ahello%0d%0a0%0d%0aX:%20y%0a%0d%0a":       "the same",
 	"chunks 5%0d%0ahello%0d%0a0%0d%0aX%20:%20y%0d%0a%0d%0a": "a trailer is as strict as a header",
 	// Both take it:
-	"path #": "what is behind a # is not for the server; Go has it in the path",
+	"header value in Latin-1": "what is no UTF-8 is read as Latin-1, so that a program always gets text",
+	"path #":                  "what is behind a # is not for the server; Go has it in the path",
 }
 
 func reason(names []string, raw string) string {

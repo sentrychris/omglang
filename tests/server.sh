@@ -98,6 +98,18 @@ else
     echo "  (skipped: go not installed)"
 fi
 
+section "The web server: forms with files, beside Go's mime/multipart"
+if sv_there go; then
+    if (cd "$SV_W" && cp "$REPO_ROOT/tests/server/forms.go" . && go build -o forms forms.go && ./forms "${SERVER_SEED:-1}" 20000 forms.cases forms.want) >"$SV_W/forms.log" 2>&1; then
+        got=$("$OMG_NATIVE" tests/server/forms.omg "$SV_W/forms.cases" "$SV_W/forms.want" 2>&1)
+        assert_contains "20000 of them, half of them damaged, are read as there or refused" " 0 read otherwise" "$got"
+    else
+        fail "forms.go builds" "$(tail -n 5 "$SV_W/forms.log")"
+    fi
+else
+    echo "  (skipped: go not installed)"
+fi
+
 section "The web server: clients that others have written"
 if sv_there curl; then
     sv_curl() { curl -s -m 20 "$@" "http://127.0.0.1:23001$SV_PATH" 2>&1; }
@@ -107,6 +119,10 @@ if sv_there curl; then
     assert_eq "curl: a body of 90,000 bytes, after Expect" 90000 "$(head -c 89998 /dev/zero | tr '\0' x | sed 's/.*/"&"/' | sv_curl --data-binary @- -H 'Expect: 100-continue' | wc -c | tr -d ' ')"
     SV_PATH=/files/talk.omg
     assert_eq "curl: a file in two parts" "$(cksum < tests/server/talk.omg)" "$({ sv_curl -r 0-999; sv_curl -r 1000-; } | cksum)"
+    SV_PATH=/parts
+    assert_eq "curl: a form with files" "[{\"a\":[\"é\",\"two\"]},[[\"f\",\"talk.omg\",\"text/x\",$(wc -c < tests/server/talk.omg | tr -d ' '),\"$(sha256sum < tests/server/talk.omg | cut -c1-64)\"],[\"g\",\"q\\\"r.txt\",\"application/octet-stream\",0,\"$(sha256sum < /dev/null | cut -c1-64)\"]]]" \
+        "$(sv_curl -F 'a=é' -F 'a=two' -F 'f=@tests/server/talk.omg;type=text/x' -F 'g=@/dev/null;type=application/octet-stream;filename="q\"r.txt"')"
+    assert_eq "curl: a form that ends in the middle" "the form is broken: it ends in the middle" "$(printf -- '--x\r\nContent-Disposition: form-data; name="a"\r\n\r\nb' | sv_curl --data-binary @- -H 'Content-Type: multipart/form-data; boundary=x')"
     SV_PATH=/p
     assert_contains "curl: HTTP/1.0" "GET /p" "$(sv_curl --http1.0)"
 fi
