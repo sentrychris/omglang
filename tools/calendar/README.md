@@ -66,7 +66,7 @@ The command is in the help: [omg-agenda](../help/pages/en/commands/omg-agenda.md
 - **Who is asked about is told to one server only**, that of the account with the event, and only when somebody opens "Find a
   time…". The question holds no title. When the server wants to send it on to a stranger, it does not go.
 - A task that repeats is one task with the day when it is due next. Ticking it off moves that day on, as other programs do it, so
-  there is no list of those that are done.
+  there is no list of those that are done. The rule counts from the start (`DTSTART`), and the day when it is due stays as long after it.
 - An invitation is only changed by who has sent it, never by an older mail than the last one, and nobody can call off with a
   mail what is the user's own. `X-OMG-SENT` in an event says which version of it was answered, because a guest's own changes give
   it new numbers. Reminders, "hidden" and "free" are the guest's own business and no new version.
