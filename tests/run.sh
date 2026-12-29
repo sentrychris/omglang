@@ -110,6 +110,7 @@ BESIDE=(
     touchpad
     crash
     archives
+    pack
     keep
     library
     kept
