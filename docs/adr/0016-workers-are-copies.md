@@ -1,6 +1,6 @@
 # 16. Work on several processors is done by copies of the program
 
-2026-12-25. Accepted.
+2026-12-25. Accepted. On Windows there are copies since 2026-12-29: [decision 71](0071-copies-on-windows.md).
 
 ## Context
 

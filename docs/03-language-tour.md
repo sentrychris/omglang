@@ -1209,9 +1209,9 @@ their classes: `workers.map_with(work, items, {classes: [Point]})`. An
 error in `work` is an error of `map`, which names the item.
 
 It is worth it when the work takes longer than starting the copies, which
-is about half a millisecond for four. On Windows and in JavaScript
-programs cannot copy themselves, and the work is done one item after the
-other.
+is about half a millisecond for four. On Windows each copy takes as long as
+starting a program. In JavaScript, and through C on Windows, programs cannot
+copy themselves, and the work is done one item after the other.
 
 The copies send their results with `value_to_bytes(v)`, which makes a
 byte list of any value, and `bytes_to_value(b)`, which gives the value
