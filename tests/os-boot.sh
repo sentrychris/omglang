@@ -334,13 +334,13 @@ assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps uused upids ufull useals usplice umore ulog utty ulend uattrs uatimes uhandles upath uopen2 urseq utmpfs; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps uused upids ufull useals usplice umore ulog utty ulend uattrs uatimes uhandles upath uopen2 urseq utmpfs ulandlock; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "53 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "54 files" "$osb_build"
 
 # With one that looks after hardware, for that of osb_part_acpi, and one that leaves
 # something behind for the firmware, for osb_part_uefi.
@@ -3100,6 +3100,7 @@ osb_last() {
         uopen2*) echo "ways done" ;;
         utmpfs*) echo "mounts done" ;;
         urseq*) echo "pieces done" ;;
+        ulandlock*) echo "rules done" ;;
         *) echo "the end" ;;
     esac
 }
@@ -3234,6 +3235,8 @@ wait
 wait
 (osb_same rseq_one urseq 1) &
 (osb_same rseq_four urseq 3 -M q35 -cpu max -smp 4) &
+(osb_same landlock_disk "ulandlock /d" 2 -cpu max -smp 4) &
+(osb_same landlock_shm "ulandlock /dev/shm" 2 -M q35) &
 wait
 local osb_p osb_n
 for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync ucopy uareas utrace useccomp uipc uowntime uused ufull useals usplice umore utty; do
@@ -3265,7 +3268,7 @@ for osb_p in attrs atimes; do
     assert_eq "$osb_p of files in memory, 2 times" "$(cat "tests/fixtures/os/u$osb_p.expected"{,})" "$(osb_shown "u$osb_p /dev/shm")"
     assert_eq "no fault was the kernel's: ${osb_p}_shm" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$osb_log")"
 done
-for osb_p in handles path open2; do
+for osb_p in handles path open2 landlock; do
     for osb_n in disk:/d shm:/dev/shm; do
         osb_log="$OSB_W/${osb_p}_${osb_n%:*}.log"
         assert_eq "the same as on Linux: u$osb_p ${osb_n#*:}, 2 times" "$(cat "tests/fixtures/os/u$osb_p.expected"{,})" "$(osb_shown "u$osb_p ${osb_n#*:}")"

@@ -35,7 +35,7 @@ proc named_open(p, path, flags) {
     if cstr_starts_omg(path, "/proc/") == 0 {
         fs_enter()
         r := fs_find_as(__peek64(p + P_CWD), path, (flags & O_NOFOLLOW) == 0)
-        if r >= 0 { r := named_node(p, r, flags) }
+        if r >= 0 { r := named_node(p, r, fs_found_in, flags) }
         fs_leave()
     }
     if r == 0 - ENOENT {
@@ -67,8 +67,8 @@ proc named_link(p, path, flags) {
     return r >= 0 ? named_made(p, path, flags) : 0 - EINVAL
 }
 
-# The file or directory at a node. With the lock of the filesystem.
-proc named_node(p, node, flags) {
+# The file or directory at a node, found in directory `by`. With the lock of the filesystem.
+proc named_node(p, node, by, flags) {
     if fs_is_dir(node) {
         alloc fd := fd_open(p, FD_DIR, flags, fs_hold(node))
         if fd < 0 { fs_unhold(node) }
@@ -76,13 +76,18 @@ proc named_node(p, node, flags) {
     }
     if (flags & O_DIRECTORY) != 0 { return 0 - ENOTDIR }
     alloc f := of_get(fs_vol_of(node), node & NODE_MASK)
-    return f < 0 ? f : named_file(p, f, flags)
+    return f < 0 ? f : named_file(p, f, by, flags)
 }
 
 # An open file object, which is the caller's to give away.
-proc named_file(p, f, flags) {
+proc named_file(p, f, by, flags) {
     alloc fd := fd_open(p, FD_NAMED, flags, f)
-    if fd < 0 { of_put(f) }
+    if fd < 0 {
+        of_put(f)
+        return fd
+    }
+    alloc d := fd_any(p, fd)
+    if d != 0 { __poke64(d + FD_BY, by + 1) }
     return fd
 }
 
@@ -105,10 +110,10 @@ proc named_by_fd(p, fd, upath, how) {
 # === Opening What Is at a Node ==============================================
 
 # `flags` are those of open. Returns a descriptor or an error.
-proc node_open(p, node, flags) {
+proc node_open(p, node, by, flags) {
     if (flags & O_PATH) != 0 {
         fs_enter()
-        alloc r := node_is_there(node) ? named_node(p, node, flags & NAMED_FLAGS) : 0 - ESTALE
+        alloc r := node_is_there(node) ? named_node(p, node, by, flags & NAMED_FLAGS) : 0 - ESTALE
         fs_leave()
         return r
     }
@@ -118,7 +123,7 @@ proc node_open(p, node, flags) {
     alloc d := fd_ptr(p, fd)
     if d == 0 { return 0 - EBADF }              # another thread has closed it
     fs_enter()
-    alloc r := node_is_there(node) ? node_open_locked(d, node, flags) : 0 - ESTALE
+    alloc r := node_is_there(node) ? node_open_locked(d, node, by, flags) : 0 - ESTALE
     fs_leave()
     if r > 0 { r := open_pipe(p, d, r, flags) }
     if r < 0 {
@@ -129,10 +134,10 @@ proc node_open(p, node, flags) {
 }
 
 # As sys_open_locked.
-proc node_open_locked(d, node, flags) {
+proc node_open_locked(d, node, by, flags) {
     alloc kind := fs_node_kind(node)
     if kind == ENT_LINK { return 0 - ELOOP }
-    alloc r := sys_open_node(d, node, flags)
+    alloc r := sys_open_node(d, node, by, flags)
     if r != OPEN_GO_ON { return r }
     if (fs_mode(node) & MODE_TYPE) != 0 { return 0 - ENXIO }    # the name of a socket
     alloc f := of_get(fs_vol_of(node), node & NODE_MASK)
@@ -224,7 +229,7 @@ proc sys_open_by_handle(p, fd, uhandle, flags) {
     if has { has := __peek64(v + V_TREE) != 0 }
     alloc node := has ? fs_node(v, number - 1) : -1
     fs_leave()
-    return node < 0 ? 0 - ESTALE : node_open(p, node, flags)
+    return node < 0 ? 0 - ESTALE : node_open(p, node, -1, flags)
 }
 
 # === One More Name ==========================================================
@@ -239,7 +244,7 @@ proc named_link_to(p, d, new_fd, unew) {
     if path < 0 { return path }
     fs_enter()
     alloc node := fd_node(d)
-    alloc r := node < 0 ? 0 - ENOENT : fs_link_node(node, dir, path)
+    alloc r := node < 0 ? 0 - ENOENT : fs_link_node(node, fd_by(d, node), dir, path)
     fs_leave()
     return r
 }
@@ -266,7 +271,9 @@ proc nameless_open(p, upath, flags, mode) {
         alloc name := __peek64(p + P_BUF)
         __poke8(name, 35)
         of_was_in(r, dir, name, 1 + fmt_dec(name + 1, 1 + __peek64(r + OF_ENT)))
-        r := sys_open_file(d, r, flags & ~(O_DIRECTORY | O_TRUNC), 1)
+        alloc f := r
+        r := land_open(d, fs_node(__peek64(f + OF_VOL), __peek64(f + OF_ENT)), dir, flags, 1)
+        if r != 0 { of_put(f) } else { r := sys_open_file(d, f, flags & ~(O_DIRECTORY | O_TRUNC), 1) }
     }
     fs_leave()
     if r < 0 {
