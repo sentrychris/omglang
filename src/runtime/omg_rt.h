@@ -8618,6 +8618,9 @@ static Value omg_unix_connect(const OmgUnixAddr *sa, const char *host) {
 #ifdef _WIN32
         /* It says "refused" when there is no such file. */
         if (!omg_win_there(sa->path)) why = ERROR_FILE_NOT_FOUND;
+#elif defined(__APPLE__)
+        /* That is a file that is no socket, which is refused elsewhere. */
+        if (why == ENOTSOCK) why = ECONNREFUSED;
 #endif
         omg_fail_sock("NetError", why, "tcp_connect: cannot connect to '%s'", host);
     }
