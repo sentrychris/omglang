@@ -1,0 +1,176 @@
+;;;omg
+# tools/power/processor.omg
+#
+# How deeply the computer's processor may sleep while it has nothing to do, and how it chooses
+# its speed. The kernel does it (tools/os/kernel/idle.omg). What it takes from here is which
+# depths there are, which stands in the tables of the firmware, and what somebody wants.
+#
+#     processor.start(hooks, tables, chooses)     after machine.start: find the processors.
+#                                  `hooks` is a dict of procs: tell(text) to the kernel, true
+#                                  when it has taken it, wanted(name) what the settings say,
+#                                  deep() before it may sleep more deeply than C1 for the
+#                                  first time, say(text) for the log. `tables` as in machine.omg, and
+#                                  `chooses` is whether the processor can choose its speed
+#     processor.turn(mains)        tell the kernel what is new. `mains` as in machine.omg
+#     processor.heard(path)        a processor says that its depths are others now
+#     processor.wish(w)            in place of the settings: {idle: "light", speed: "fixed"}, or {}
+#
+# What comes of it is for measure.omg.
+#
+# A table does not say at once how deeply the processor sleeps: first the system has to say
+# what it understands (_OSC, or _PDC in older ones), and some firmware loads the table with
+# the depths only then.
+
+import "std/dict" as dict
+import "std/str" as str
+import "aml.omg" as aml
+import "machine.omg" as machine
+import "values.omg" as val
+
+alloc PROCESSOR        := "ACPI0007"
+alloc FIXED_HARDWARE   := 0x7F            # a "register" that is no register: an instruction
+alloc INTEL            := 1
+alloc MWAIT            := 2
+
+# What we understand, as Intel has numbered it for _OSC and _PDC: MWAIT for C1, C2 and C3 on
+# several processors (0x310), HLT (2). And that the processor chooses its speed itself.
+alloc UNDERSTOOD       := 0x312
+alloc CHOOSES          := 0x1000
+
+# "4077a616-290c-47be-9ebd-d87058713953", in the order that tables have it.
+alloc UUID := [0x16, 0xA6, 0x77, 0x40, 0x0C, 0x29, 0xBE, 0x47, 0x9E, 0xBD, 0xD8, 0x70, 0x58, 0x71, 0x39, 0x53]
+
+# How fast, for the kernel's word "gear": 0 is as fast as it can, 255 with as little power as
+# it can. As Linux has it, 128 at the mains and 192 on the battery.
+alloc GEARS := {quick: "0", mains: "128", battery: "192", saving: "192", fixed: "fixed"}
+
+alloc st := {hooks: none, nodes: [], depths: [], idle: "", gear: "", refused: [], wish: {}}
+
+# === The Tables =============================================================
+
+# The numbers of the processors that are there (MADT), or none when no table says so.
+proc present(tables) {
+    for t in tables {
+        if bytes_to_string(t[:4]) != "APIC" { continue }
+        alloc [out, at] := [[], 44]
+        loop at + 2 <= length(t) and t[at + 1] >= 2 and at + t[at + 1] <= length(t) {
+            if t[at] == 0 and t[at + 1] >= 8 and (t[at + 4] & 1) == 1 { append(out, t[at + 2]) }
+            if t[at] == 9 and t[at + 1] >= 16 and (t[at + 8] & 1) == 1 { append(out, val.bytes_number(t, at + 12, 4)) }
+            at += t[at + 1]
+        }
+        return out
+    }
+    return none
+}
+
+proc processors(there) {
+    alloc out := []
+    for n in aml.devices([val.DEVICE, val.PROCESSOR]) {
+        alloc id := none
+        if val.kind(n) == val.PROCESSOR { id := n.v.id } elif machine.is_one_of(n, [PROCESSOR]) { id := machine.ask(n, "_UID") }
+        if id == none or (there != none and type_of(id) == 2 and not (id in there)) { continue }
+        if (aml.status_of(n) & 1) == 1 { append(out, n) }
+    }
+    return out
+}
+
+proc buffer(numbers) {
+    alloc b := bytes_repeat(0, 4 * length(numbers))
+    for i in 0..length(numbers) { for j in 0..4 { b[4 * i + j] := (numbers[i] >> (8 * j)) & 0xFF } }
+    return {k: val.BUFFER, b: b}
+}
+
+# So that the firmware knows whom it deals with.
+proc introduce(n, understood) {
+    if has_key(n.kids, "_OSC") {
+        machine.ask(n, "_OSC", [{k: val.BUFFER, b: to_bytes(UUID)}, 1, 2, buffer([0, understood])])
+    } elif has_key(n.kids, "_PDC") {
+        machine.ask(n, "_PDC", [buffer([1, 1, understood])])
+    }
+    return none
+}
+
+# [number for MWAIT, microseconds to come back, microseconds that a sleep has to last] for
+# each depth, from light to deep. Those that are reached another way, through a port of the
+# chipset, are not for us.
+proc depths_of(n) {
+    alloc v := machine.ask(n, "_CST")
+    if val.kind(v) != val.PACKAGE { return [] }
+    alloc out := []
+    for x in v.items[1:] {
+        if val.kind(x) != val.PACKAGE or length(x.items) < 4 or val.kind(x.items[0]) != val.BUFFER { continue }
+        alloc [b, kind, back] := [x.items[0].b, x.items[1], x.items[2]]
+        if length(b) < 15 or b[0] != 0x82 or b[3] != FIXED_HARDWARE or b[4] != INTEL or b[5] != MWAIT { continue }
+        if type_of(kind) != 2 or type_of(back) != 2 { continue }
+        alloc hint := val.bytes_number(b, 7, 8)
+        # The table does not say what a sleep costs. That it has to be three times as long as the
+        # way back is what Linux assumes.
+        alloc worth := kind <= 1 ? back : back * 3
+        if hint < 0 or hint > 255 or back < 0 or back > 100000 { continue }
+        if out != [] and worth < out[-1][2] { continue }
+        append(out, [hint, back, worth])
+    }
+    return out
+}
+
+# C6 for the number 0x20, as people say it.
+proc name_of(hint) {
+    alloc c := hint >> 4 & 15
+    return c == 0 ? (hint == 1 ? "C1E" : "C1") : f"C{c == 1 ? 3 : c + 4}"
+}
+
+# === What the Kernel Is Told ================================================
+
+proc start(hooks, tables, chooses) {
+    for k, v in {hooks: hooks, idle: "", gear: "", refused: [], wish: {}} { st[k] := v }
+    st.nodes := processors(present(tables))
+    for n in st.nodes { introduce(n, UNDERSTOOD | (chooses ? CHOOSES : 0)) }
+    find_depths()
+    if st.depths != [] { hooks.say("the processor can sleep like this: " + str.join([name_of(d[0]) for d in st.depths], ", ")) }
+    return none
+}
+
+# All of them have the same, and some tables only say it for the first.
+proc find_depths() {
+    st.depths := []
+    for n in st.nodes { if st.depths == [] { st.depths := depths_of(n) } }
+    return none
+}
+
+proc heard(path) {
+    if st.nodes != [] and path in [aml.path_of(n) for n in st.nodes] { find_depths() }
+    return none
+}
+
+proc wish(w) {
+    st.wish := w
+    return none
+}
+
+proc setting(name) { return dict.get(st.wish, name, none) ?? st.hooks.wanted(name) }
+
+proc turn(mains) {
+    alloc deep := setting("idle")
+    alloc list := deep == "deep" ? st.depths : [d for d in st.depths if deep == "light" and d[0] < 0x10]
+    alloc idle := "idle\n" + str.join([f"{d[0]} {d[1]} {d[2]}\n" for d in list], "")
+    # Without a word from us it is HLT.
+    if idle != st.idle and (list != [] or st.idle != "") {
+        if [d for d in list if d[0] >= 0x10] != [] { st.hooks.deep() }
+        if say("idle", idle) { st.hooks.say("the processor may sleep as deeply as " + (list == [] ? "HLT" : name_of(list[-1][0]))) }
+        st.idle := idle
+    }
+    alloc speed := setting("speed")
+    if speed == "auto" { speed := mains == false ? "battery" : "mains" }
+    if speed == "firmware" or speed == st.gear { return none }
+    if say("gear", "gear " + GEARS[speed]) { st.hooks.say("the processor chooses its speed: " + speed) }
+    st.gear := speed
+    return none
+}
+
+# A processor that does not know something will not learn it.
+proc say(what, text) {
+    if what in st.refused { return false }
+    if st.hooks.tell(text) { return true }
+    append(st.refused, what)
+    return false
+}
