@@ -857,6 +857,9 @@ $(br_page --collect-always "$BR_AT/page/net.html")"
     section "Browser: files that it saves, and windows"
     source tests/browser/saving.sh
 
+    section "Browser: pages in frames"
+    source tests/browser/frames.sh
+
     section "Browser: pages that lie to it"
     source tests/browser/lies.sh
 
