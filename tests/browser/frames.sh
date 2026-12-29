@@ -36,6 +36,13 @@ for br_again in frames-talk frames-near-more frames-near-move frames-near-race; 
     assert_eq "... and the same while memory is collected at every chance ($br_again)" "$br_before" "$(br_frames $br_again --collect-always > /dev/null; sort "$BR_W/$br_again.txt")"
 done
 
+assert_eq "a page from the disk keeps its frames when the user goes back and forward in it" "1  mine
+2 #part1 mine
+3 #part2 mine
+4 #part1 mine
+5  mine
+6 #part1 mine
+7 #pushed mine" "$(br_page tests/browser/pages/js/frames-near-steps.html)"
 br_page --collect-always --verbose tests/browser/pages/js/frames-come.html > "$BR_W/frames-come.txt"
 assert_eq "frames come and go before the page is loaded, and what is left of them is freed" "40 rounds, all closed, loaded meanwhile
 the same number of objects" "$(grep '^40 rounds' "$BR_W/frames-come.txt"
