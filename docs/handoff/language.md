@@ -97,9 +97,17 @@ omg became 327 kB smaller (4.6 %) and as fast as before.
 L61. [Decision 75](../adr/0075-types-for-whole-programs.md) is built in steps; the first is `type NAME := TYPE`,
 `proc(Int): Int` as a type, and types of names in patterns, `for` and comprehensions. The compiler puts what a name
 means into the bytecode (`cc_opened`), and an `EXPECT` tests it, so no runtime knows of names. `cc_file_types` has the types of
-each file from the start, and of a file that is imported before it is compiled, because files may import each other.
+each file from the start, and of a file that is imported before it is compiled, because its types may be used above the import.
 A node of a type holds `[kinds, names, items, values, text, line, proc, file]`. `src/types.omg` and `src/flow.omg` keep the words
 that were written (`must be Pet`) beside what they mean. A comprehension says what is in it only where it stands.
+
+The second step is types of fields. The compiler makes no new instruction for them: `cc_emit_field_types` stores a frozen dict
+`__types__` (`__static_types__` for the class's own) with name -> `[[kinds, classes, "Dog.legs must be Int"], ...]`,
+those of the class above first. The runtimes look there: a class with such a dict is marked, an object that gets
+such a class is too (`TYPED` in `core.omg`, `OMG_TYPED` in `omg_rt.h`, `__omg_types` in `omg_rt.js`), and only a store into a dict with a mark
+looks further. In machine code a place that stores notes the shape of the object and a mask of tags that fit (`rt_types_note`), and
+compares those the next time. A class that is made later in the same block puts itself into the lists that wait for it (`cc_ahead`).
+In `src/flow.omg` what is read out of a field with a type is cut down to that type (`fit_field`), also of an object that anybody may have changed.
 
 `tools/lib` has them too, for what 35 suites give its procs. Where a list of bytes is asked for, the
 type is `[Int]`, because plain lists of numbers work as well. Loops that are worth it take `Bytes`
