@@ -1315,6 +1315,74 @@ if e.what == "stopped" {
 The programs of a pipeline belong together: start the first one with
 `foreground: true` and the others with `group: first.pid`.
 
+## Several things at once
+
+A proc that waits holds up the program. With `std/tasks`, the others go on meanwhile:
+
+```omg
+;;;omg
+import "std/tasks" as tasks
+
+alloc words := tasks.group(proc(g) {
+    alloc a := g.start(proc() { sleep_ms(30) return "slow" })
+    alloc b := g.start(proc() { sleep_ms(20) return "faster" })
+    return [a.result(), b.result()]
+})
+emit words    # [slow, faster]
+```
+
+That takes 30 milliseconds, not 50.
+
+`g.start` makes a **task** of a proc. A proc in a task is written as anywhere else, and may call what it
+likes. Another task can run only while this one waits: in `sleep_ms`, for a connection
+(`tcp_read` and its neighbours), a name, a packet, another program, a typed line, or another
+task. Between two of these nobody else changes what tasks share, so there is nothing to lock.
+
+`group` returns when all its tasks have ended. The first error in one of them ends the others
+where they wait, and is raised by `group`, so none is lost:
+
+```omg
+;;;omg
+import "std/tasks" as tasks
+
+try {
+    tasks.group(proc(g) {
+        g.start(proc() { try { sleep_ms(10000) } finally { emit "tidied up" } })
+        g.start(proc() { raise("NoTea", "the pot is empty") })
+    })
+} except err {
+    emit err
+}
+try {
+    tasks.within(20, proc() { sleep_ms(10000) })
+} except err: TimeoutError {
+    emit "it took too long"
+}
+```
+
+A server that answers all who call, each in a task of its own:
+
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/tasks" as tasks
+
+tasks.serve(tcp_listen("127.0.0.1", 8080), proc(connection) {
+    loop true {
+        alloc some := tcp_read(connection, 65536)
+        if length(some) == 0 { break }
+        tcp_write(connection, some)
+    }
+})
+```
+
+[`std/tasks`](std/tasks.md) also has channels, through which tasks hand each other values, and
+locks, and `map`, which does the same for many items at a time.
+
+**A task is ended with an error**, a `CancelledError`, where it waits. `finally` and `defer` run, but an
+`except` that names no kinds does not take it, because the task would go on. Reading
+and writing files, `emit` and calculations let nobody else run. JavaScript has no connections.
+
 ## Work on several processors
 
 A program uses one processor. When the same work is to be done for many
@@ -1333,20 +1401,48 @@ proc primes_below(n) {
     }
     return found
 }
-emit workers.map(primes_below, [10000, 20000, 30000, 40000])
+emit workers.map([10000, 20000, 30000, 40000], primes_below)
 ```
 
 It gives what `[primes_below(n) for n in ...]` gives, in the same order.
 The work is done by copies of the program, which see everything it has at
 that moment. What `work` changes, it changes in its copy; only what it
 returns comes back. That can be anything but a proc; for objects, name
-their classes: `workers.map_with(work, items, {classes: [Point]})`. An
+their classes: `workers.map_with(items, work, {classes: [Point]})`. An
 error in `work` is an error of `map`, which names the item.
 
 It is worth it when the work takes longer than starting the copies, which
 is about half a millisecond for four. On Windows each copy takes as long as
 starting a program. In JavaScript, and through C on Windows, programs cannot
 copy themselves, and the work is done one item after the other.
+
+When the work does not come all at once, a **crew** stays and gets one piece after the other. A piece costs a message and not a
+start, and while a task waits for the answer, others go on:
+
+```omg
+;;;omg
+import "std/workers" as workers
+
+alloc crew := workers.crew(proc(n) { return n * n }, 2)
+emit crew.ask(12)             # 144
+emit crew.map([1, 2, 3])      # [1, 4, 9]
+crew.close()
+```
+
+A server that should use all processors is a program that runs in copies. They accept from the same
+listener, one that crashes is replaced, and Ctrl-C ends them in order:
+
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/tasks" as tasks
+import "std/workers" as workers
+
+alloc listener := tcp_listen("127.0.0.1", 8080)
+workers.copies(proc(number) {
+    tasks.serve(listener, proc(connection) { tcp_write(connection, f"copy {number} is here\n") })
+})
+```
 
 The copies send their results with `value_to_bytes(v)`, which makes a
 byte list of any value, and `bytes_to_value(b)`, which gives the value
