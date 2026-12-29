@@ -1,0 +1,285 @@
+# tools/os/kernel/old_iso.omg
+#
+# Isochronous transfers on the controllers from before USB 3: sound, microphones, webcams.
+# This is a part of usb_old.omg, for the endpoints whose packets have their moment. The
+# packet for one interval of the bus is moved in it or not at all.
+#
+# An xHCI controller takes the next packet of a ring when the time has come for one. The old
+# ones have a table with a list for each of the next 1,024 milliseconds instead, and a packet
+# has to stand in the list for its own (EHCI, UHCI), or be marked with it (OHCI). So each
+# packet gets its time here, one interval after the one before. When a ring has run dry, the
+# next one gets a moment soon to come.
+#
+# As in usb_old.omg, a packet is a piece with a place, but there are no toggles, nothing is
+# tried again, and no error stops the endpoint. All of a packet is one piece. The rows for the
+# controller are in ehci_iso.omg, and in ohci.omg and uhci.omg.
+#
+# What is over is only looked at when its millisecond has passed, because until then the
+# controller may come back to the list that it is in.
+
+alloc OI_PLACES        := 256
+alloc OI_LEAD          := 2               # whole ms before it. The controller may have read what
+                                          # comes sooner, as it can read a list 1 ms ahead
+alloc OI_LATE          := 2               # ms after its own in which a packet can still be done
+alloc OI_AHEAD         := 900             # ms, less than the table has
+alloc OI_EVERY_MOST    := 12              # 2 ** this in 1/8 ms: half the table
+alloc OI_CLOCK_REST    := 50              # ticks after which the clock can show anything
+
+# How many units of the controller's time are in a millisecond.
+proc oi_unit(e) { return uo_kind(e) == UO_EHCI ? 8 : 1 }
+
+# The controller's time. Its register shows only the end of that, for 2 seconds or more, so
+# somebody has to look often enough while there is something to do. Interrupts are off.
+proc oi_now(hc) {
+    alloc own := OldHost(__peek64(hc + HC_OWN))
+    alloc kind := __peek64(hc + HC_KIND)
+    alloc shown := 0
+    alloc mask := 0x7FF
+    if kind == UO_EHCI {
+        shown := __peek32(__peek64(hc + HC_OP) + EH_FRAME)
+        mask := 0x3FFF
+    } elif kind == UO_OHCI {
+        shown := __peek32(oh_reg(hc) + OH_FRAME)
+        mask := 0xFFFF
+    } else {
+        shown := uh_get(hc, UH_FRAME)
+    }
+    alloc passed := (shown - own.time) & mask
+    # A register that is read while it changes must not make the clock go round once more.
+    if passed > __lsr(mask, 1) and pit_ticks - own.looked < OI_CLOCK_REST { passed := 0 }
+    own.looked := pit_ticks
+    own.time += passed
+    return own.time
+}
+
+# Find a place in the timetable for a new endpoint, and get the memory for its rows. Returns 0
+# when there is none.
+proc oi_open(e) {
+    e := OldEnd(e)
+    alloc kind := uo_kind(e)
+    alloc unit := oi_unit(e)
+    e.every := min2(e.every, OI_EVERY_MOST)
+    e.ahead := OI_AHEAD * unit
+    alloc start := 0
+    alloc good := 0
+    if kind == UO_EHCI {
+        good := ei_open(e)
+        if good and e.speed == USB_HIGH { start := ei_first(e.mask) }
+    } elif kind == UO_OHCI {
+        good := oh_open_timed(e)
+    } else {
+        good := uh_open_timed(e)
+    }
+    if good == 0 { return 0 }
+    e.step := unit == 8 ? 1 << e.every : 1 << max2(e.every - 3, 0)
+    e.phase := (e.branch * unit + start) & (min2(e.step, 32 * unit) - 1)
+    return 1
+}
+
+# When the next packet is due. Its moment stays free if it was missed.
+proc oi_next(e, now) {
+    e := OldEnd(e)
+    alloc unit := oi_unit(e)
+    alloc soon := (max2(now, e.late) | (unit - 1)) + 1 + OI_LEAD * unit
+    if e.due >= soon { return e.due }
+    return soon + ((e.phase - soon) & (min2(e.step, 32 * unit) - 1))
+}
+
+# Take one packet out of the ring, and put into uo_at where its bytes are: on one page, or up
+# to the end of one and from the start of another. Returns how many there are, or -1 for
+# something that no packet can be.
+proc oi_cut(e) {
+    e := OldEnd(e)
+    alloc len := 0
+    alloc parts := 0
+    alloc end := 0
+    alloc good := 1
+    alloc kind := TRB_ISOCH
+    __poke64(uo_at, virt_to_phys(e.page))
+    __poke64(uo_at + 8, virt_to_phys(e.page))
+    loop 1 {
+        alloc from := __peek64(e.take)
+        alloc size := __peek32(e.take + 8) & 0x1FFFF
+        alloc control := __peek32(e.take + 12)
+        if (__lsr(control, 10) & 63) != kind { good := 0 }
+        kind := TRB_NORMAL
+        loop size > 0 and good != 0 {
+            alloc part := min2(size, PAGE_SIZE - (from & (PAGE_SIZE - 1)))
+            if parts > 0 and from == end and (from & (PAGE_SIZE - 1)) != 0 {
+                # It goes on where the record before has ended.
+            } elif parts == 2 or (parts == 1 and ((from | end) & (PAGE_SIZE - 1)) != 0) {
+                good := 0
+            } else {
+                __poke64(uo_at + parts * 8, from)
+                parts += 1
+            }
+            from += part
+            size -= part
+            len += part
+            end := from
+        }
+        uo_step(e)
+        if (control & TRB_CHAIN) == 0 { break }
+    }
+    return good != 0 and len <= e.packet * (e.burst + 1) ? len : -1
+}
+
+# Give the controller what there is room and time for. Interrupts are off.
+proc oi_fill(e) {
+    e := OldEnd(e)
+    alloc now := oi_now(e.hc)
+    loop e.held == 0 and e.count < e.places - 1 and (__peek32(e.take + 12) & 1) == e.cycle {
+        alloc due := oi_next(e, now)
+        # What waits longer than that would need the rows of others, or the same lists.
+        alloc from := e.count > 0 ? min2(OldPiece(uo_piece(e, e.first)).when, now) : now
+        if due - from > e.ahead { break }
+        alloc place := uo_place(e, e.count)
+        alloc piece := OldPiece(uo_piece(e, place))
+        piece.td := e.take
+        piece.cycle := e.cycle
+        piece.what := UO_DATA
+        piece.last := 1
+        piece.toggle := 0
+        piece.when := due
+        piece.len := oi_cut(e)
+        if piece.len < 0 or oi_put(e, place, piece.len, due) == 0 {
+            e.take := piece.td
+            e.cycle := piece.cycle
+            if e.count > 0 { break }
+            uo_state(e, UO_HALTED)
+            return uo_tell(e, e.take, UO_DATA, 0, CC_BAD_RECORD)
+        }
+        e.count += 1
+        e.due := due + e.step
+        if uo_kind(e) == UO_OHCI { oh_go(e) }
+    }
+    return 0
+}
+
+# See what is over. Interrupts are off. Returns how many packets.
+proc oi_look(e) {
+    e := OldEnd(e)
+    alloc unit := oi_unit(e)
+    alloc now := oi_now(e.hc)
+    alloc over := 0
+    loop e.count > 0 {
+        alloc piece := OldPiece(uo_piece(e, e.first))
+        alloc late := now - (piece.when | (unit - 1)) - 1
+        if late < 0 { break }
+        alloc cc := oi_seen(e, e.first)
+        if cc < 0 {
+            # An OHCI controller says itself that it was too late, and one after the other.
+            if late < OI_LATE * unit or uo_kind(e) == UO_OHCI { break }
+            cc := CC_MISSED
+        }
+        if cc == CC_MISSED {
+            uo_left := piece.len
+            # One that gives up a packet in each millisecond would never catch up again.
+            if uo_kind(e) == UO_OHCI { e.late := now + e.count }
+        }
+        alloc td := piece.td
+        alloc moved := piece.len - uo_left
+        uo_drop(e)
+        over += 1
+        uo_tell(e, td, UO_DATA, moved, cc)
+        if e.state != UO_RUNS { return over }
+    }
+    if e.state != UO_RUNS or e.held != 0 { return over }
+    oi_fill(e)
+    if over > 0 and e.count == 0 and e.state == UO_RUNS {
+        # As xHCI says it: there is nothing for the next interval.
+        alloc dev := __peek64(__peek64(e.hc + HC_DEVS) + e.slot * 8)
+        if dev != 0 { usb_on_transfer(dev, e.number, 0, e.inward != 0 ? CC_FULL : CC_DRY, 0) }
+    }
+    return over
+}
+
+# Stop it. What has not been moved yet is given back to the ring.
+proc oi_stop(e) {
+    e := OldEnd(e)
+    e.held := 1
+    if uo_hold(e) == 0 { return CC_NONE }
+    alloc flags := hal_irq_save()
+    oi_look(e)
+    uo_state(e, UO_STOPPED)
+    uo_untake(e, 0)
+    uo_aim(e, 0)
+    uo_say_where(e)
+    e.due := 0                                  # what comes next comes soon
+    e.held := 0
+    hal_irq_restore(flags)
+    return CC_OK
+}
+
+# === Rows ===================================================================
+
+proc oi_put(e, place, len, when) {
+    alloc kind := uo_kind(e)
+    if kind == UO_EHCI { return ei_put(e, place, len, when) }
+    if kind == UO_OHCI { return oh_put_timed(e, place, len, when) }
+    return uh_put_timed(e, place, len, when)
+}
+
+# As uo_seen.
+proc oi_seen(e, place) {
+    alloc kind := uo_kind(e)
+    if kind == UO_EHCI { return ei_seen(e, place) }
+    if kind == UO_OHCI { return oh_seen_timed(e, place) }
+    return uh_seen_timed(e, place)
+}
+
+# The row of a piece is not needed any more. Its time is over, or it is in no list.
+proc oi_clear(e, place) {
+    alloc kind := uo_kind(e)
+    if kind == UO_EHCI { return ei_clear(e, place) }
+    if kind == UO_OHCI { return 0 }
+    return oi_take_out(e, uh_row(e, place))
+}
+
+# The two others have a list for each millisecond, that begins in the table. A row goes to
+# its front, before the queues. The end of the row says in which list it is, + 1.
+proc oi_list_of(e, when) {
+    e := OldEnd(e)
+    return OldHost(__peek64(e.hc + HC_OWN)).table + (when & 1023) * 4
+}
+
+proc oi_put_in(e, row, ms) {
+    alloc list := oi_list_of(e, ms)
+    __poke32(row, __peek32(list))
+    __poke32(row + OldEnd(e).stride - 4, (ms & 1023) + 1)
+    __mfence()
+    __poke32(list, virt_to_phys(row) | ei_type(e))
+    return 1
+}
+
+proc oi_take_out(e, row) {
+    alloc mark := row + OldEnd(e).stride - 4
+    alloc ms := __peek32(mark)
+    if ms == 0 { return 0 }
+    alloc before := oi_list_of(e, ms - 1)
+    alloc own := virt_to_phys(row)
+    alloc left := 256
+    loop left > 0 and (__peek32(before) & -16) != own {
+        before := phys_to_virt(__peek32(before) & -16)
+        left -= 1
+    }
+    if left > 0 { __poke32(before, __peek32(row)) }
+    return __poke32(mark, 0)
+}
+
+# Take all rows out of the lists, and wait until the controller has let go of them. The last
+# one comes first, so that what is done meanwhile has no gaps.
+proc oi_unlist(e) {
+    e := OldEnd(e)
+    alloc flags := hal_irq_save()
+    alloc n := e.count
+    loop n > 0 {
+        n -= 1
+        alloc place := uo_place(e, n)
+        oi_take_out(e, uo_kind(e) == UO_EHCI ? ei_row(e, place) : uh_row(e, place))
+    }
+    hal_irq_restore(flags)
+    alloc good := uo_kind(e) == UO_EHCI ? eh_wait_times(e.hc) : uh_wait(e.hc)
+    if good { e.listed := 0 }
+    return good
+}
