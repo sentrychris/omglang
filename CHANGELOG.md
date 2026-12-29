@@ -83,6 +83,11 @@ larger changes are listed; the pull requests have the rest.
   ([ADR 69](docs/adr/0069-the-high-tones-of-he-aac-are-left-out-of-builds.md)): the players start
   `omg-sound-heaac` if somebody has built it.
   - Repaired: a damaged AAC packet could give another error each time.
+- K52. Locks can lend priority: when an urgent program waits for a lock, the one that has it runs as
+  urgently until it gives it back (`PTHREAD_PRIO_INHERIT`, robust ones as well). Programs can wait for
+  up to 128 locks at once (`futex_waitv`), and the newest calls of that kind (`futex_wait`,
+  `futex_wake`, `futex_requeue`) are there. Wine and newer versions of glibc ask for these.
+  - The kernel says which code gives a page of memory back twice, instead of handing it to two programs.
 - K65. The attack on OMG OS by agents of this project is finished
   ([note](docs/engineering/2026-12-29-attack-on-omg-os.md)). The 20 repairs that mattered most are in
   0.3.0. These are the others, about 40, each with a test. It is no review from outside (K29).
