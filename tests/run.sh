@@ -67,6 +67,7 @@ BESIDE=(
     tools
     http
     fetch
+    websocket
     zones
     db
     draw
