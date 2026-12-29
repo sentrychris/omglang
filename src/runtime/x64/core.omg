@@ -51,8 +51,9 @@ alloc L_SIZE := 32
 #          [40] index mask [48] frozen (32 bits) [52] may be an instance
 #          (32 bits: a key "__class__" has been stored) [56] entries used
 #          entry (32 bytes): key string, hash, value payload, value tag
-#          index: 32-bit slots holding entry number + 1, 0 when empty;
-#          absent (0) while the dict is small enough to scan
+#          index: slots holding entry number + 1, 0 when empty, of 1, 2
+#          or 4 bytes (rt_index_put); absent (0) while the dict is small
+#          enough to scan
 #          A key deleted from an indexed dict leaves a hole: an entry
 #          whose key is 0 (and whose hash, 0, is no string's). So a
 #          walk over a dict goes through "entries used" and skips the
@@ -175,7 +176,7 @@ proc rt_carve(size) {
         # Never too small: the first chunk has 1 MiB, and what is asked for at
         # once is a block of 256 KiB at most or NODE_PAGES pages.
         alloc want := rt_chunk_size
-        alloc chunk := os_alloc(want)
+        alloc chunk := os_heap(want)
         __poke64(chunk, rt_chunks)
         __poke64(chunk + 8, want)
         rt_chunks := chunk
@@ -187,7 +188,7 @@ proc rt_carve(size) {
             rt_cycles_due := 1
         }
         rt_heap_ptr := chunk + 16
-        rt_heap_end := chunk + want
+        rt_heap_end := chunk + want - 16       # see rt_index_put
         if rt_chunk_size < 67108864 {
             rt_chunk_size := rt_chunk_size * 2
         }
@@ -211,7 +212,7 @@ proc rt_alloc(size) {
     if size >= BIG_BLOCK {
         size := rt_block_size(size)
         rt_big_asked(size)
-        return os_alloc(size)
+        return os_heap(size)
     }
     alloc k := rt_log2_up(size)
     rt_big_asked(1 << k)
@@ -245,6 +246,49 @@ proc rt_free(p, size) {
     __poke64(p, __peek64(bin))
     __poke64(bin, p)
     return 0
+}
+
+# The entries of a dict, 32 bytes each. A dict of 39 entries is not to take the room
+# of 64, so above 1024 bytes there are three more sizes for them between two powers
+# of two. This says for how many entries there is a block, if it is to have n.
+proc rt_entries_room(n) {
+    alloc step := 1
+    loop step << 3 < n { step := step << 1 }
+    if step < 8 { return n }
+    return (n + step - 1) & (0 - step)
+}
+
+# Where in rt_bins are the blocks of one of those sizes? 0: it is none.
+proc rt_entries_bin(size) {
+    if size >= BIG_BLOCK or rt_quick() == 0 { return 0 }
+    alloc k := rt_log2_up(size)
+    alloc between := (size >> k - 3) & 3
+    if between == 0 { return 0 }
+    return rt_bins + BIN_ENTRIES + ((k - 11) * 4 + between) * 8
+}
+
+proc rt_entries_alloc(cap) {
+    if cap * 2 <= rt_quick() {
+        alloc p := rt_take(rt_bins + cap * 16)
+        if p { return p }
+        return rt_carve(cap * 32)
+    }
+    alloc size := cap * 32
+    alloc bin := size <= 1024 ? 0 : rt_entries_bin(size)
+    if bin == 0 { return rt_alloc(size) }
+    rt_big_asked(size)
+    alloc p := rt_take(bin)
+    if p { return p }
+    return rt_carve(size + 64)
+}
+
+proc rt_entries_free(p, cap) {
+    if cap * 2 <= rt_quick() { return rt_give(rt_bins + cap * 16, p) }
+    alloc size := cap * 32
+    alloc bin := size <= 1024 ? 0 : rt_entries_bin(size)
+    if bin == 0 { return rt_free(p, size) }
+    rt_big_bytes := rt_big_bytes - size
+    return rt_give(bin, p)
 }
 
 # The items of a list are 16 bytes each, so as many as there are is the size class
@@ -374,10 +418,10 @@ proc rt_take_apart(tag, v) {
         }
         alloc cap := __peek64(v + D_CAP)
         if cap > 0 {
-            rt_free(entries, cap * 32)
+            rt_entries_free(entries, cap)
         }
         if __peek64(v + D_INDEX) != 0 {
-            rt_free(__peek64(v + D_INDEX), (__peek64(v + D_MASK) + 1) * 4)
+            rt_free(__peek64(v + D_INDEX), rt_index_size(__peek64(v + D_MASK)))
         }
         rt_node_free(rt_bins + BIN_DICT, v)
         return 0
@@ -461,6 +505,7 @@ alloc BIN_DICT := 1032
 alloc BIN_CELL := 1040
 alloc BIN_SPARE := 1088        # by tag: free bytes that the last search left
 alloc BIN_CLOSURES := 2048     # by size class, as for rt_alloc
+alloc BIN_ENTRIES := 3072      # of dicts, in the sizes of rt_entries_room
 alloc NODE_FIRST := 2097152    # search after this much was asked for
 alloc OLD_FIRST := 4194304     # and all of them when so much is old
 alloc BIG_FIRST := 8388608     # or when its larger blocks have grown by this much,
@@ -759,10 +804,10 @@ proc rt_node_empty(tag, v) {
             at := at + 32
         }
         if __peek64(v + D_CAP) > 0 {
-            rt_free(entries, __peek64(v + D_CAP) * 32)
+            rt_entries_free(entries, __peek64(v + D_CAP))
         }
         if __peek64(v + D_INDEX) != 0 {
-            rt_free(__peek64(v + D_INDEX), (__peek64(v + D_MASK) + 1) * 4)
+            rt_free(__peek64(v + D_INDEX), rt_index_size(__peek64(v + D_MASK)))
         }
         return rt_bins + BIN_DICT
     }
@@ -2583,7 +2628,7 @@ proc rt_method_of(d, key, h) {
 # D_CLASS of a dict says: 0, it has no "__class__"; 1, it has one, but no shape,
 # because a key was taken away or is not one of the program's own texts; more, its
 # shape. In a dict that is the class of others it is HAS_SHAPES, how much room they
-# need (the power of two, less 2) and the shape that they begin with.
+# need (rt_room_of) and the shape that they begin with.
 #
 # A shape is never used for something else later. So what is noted for a class that
 # is gone does no harm, and only a class whose methods are changed (rt_methods_changed)
@@ -2591,8 +2636,8 @@ proc rt_method_of(d, key, h) {
 # noted has WATCHED in D_FROZEN.
 alloc SHAPE_NONE := 1
 alloc HAS_SHAPES := 2147483648
-alloc SHAPE_ROOM := 28
-alloc SHAPE_MOST := 268435455
+alloc SHAPE_ROOM := 26
+alloc SHAPE_MOST := 67108863
 alloc FROZEN := 1
 alloc WATCHED := 2
 alloc FOR_CALL := 4            # only in what is noted
@@ -3340,24 +3385,71 @@ proc rt_dict_lookup(d, tag, k) {
 }
 
 # The index of a dict has the numbers of its entries, from 1 on, and 0 where
-# there is none. An entry is at the place that the lowest bits of its hash
-# say, so numbers that follow each other are next to each other. If that is
-# taken, it is at the first free place from the one that all the bits of the
-# hash say together.
+# there is none. Each takes one, two or four bytes, as few as will do. Where in
+# the index they are and what they are is found without asking for that: D_MASK has
+# two masks. The low 32 bits, `and` five times the hash, are how many bytes from the
+# start of the index an entry is to be found. The high 32 bits, `and` the four bytes
+# there, are its number. So what is read may be up to 3 bytes behind the index.
+#
+# Numbers that follow each other have places that are close to each other, and no
+# two the same as long as half of the index is free. If the place is taken, an entry
+# is at the first free one from that on which all the bits of the hash say together,
+# in steps of seven bytes, which are three places or one.
 proc rt_second_place(h) {
     return (h * 2177342782468422677 >> 32) & 4294967295
 }
 
-# Put entry number n, whose hash is h, into an index.
-proc rt_index_put(index, mask, h, n) {
-    alloc i := h & mask
-    if __peek32(index + i * 4) != 0 {
-        i := rt_second_place(h) & mask
-        loop __peek32(index + i * 4) != 0 {
-            i := (i + 1) & mask
-        }
+proc rt_index_size(masks) {
+    return (masks & 4294967295) + 4 & -4
+}
+
+# The masks of the index for a dict with this room: at least twice as many places.
+proc rt_index_masks(cap) {
+    alloc size := 32
+    loop size < cap * 2 { size := size * 2 }
+    if cap <= 255 { return size - 1 | 255 << 32 }
+    if size <= 65536 { return size - 1 << 1 | 65535 << 32 }
+    return size - 1 << 2 | -4294967296
+}
+
+# An index without any entries.
+proc rt_index_new(masks) {
+    alloc size := rt_index_size(masks)
+    alloc index := rt_alloc(size)
+    if size > 256 {
+        __memset(index, 0, size)
+        return index
     }
-    __poke32(index + i * 4, n)
+    alloc i := 0
+    loop i < size {
+        __poke64(index + i, 0)
+        __poke64(index + i + 8, 0)
+        __poke64(index + i + 16, 0)
+        __poke64(index + i + 24, 0)
+        i := i + 32
+    }
+    return index
+}
+
+# Put entry number n, whose hash is h, into an index. Nothing is at its place, so
+# what is there beside it can be written back with it.
+proc rt_index_put(index, masks, h, n) {
+    alloc at := index + (h * 5 & masks & 4294967295)
+    alloc there := __peek32(at)
+    if there & masks >> 32 { return rt_index_put_far(index, masks, h, n) }
+    __poke32(at, there | n)
+    return 0
+}
+
+proc rt_index_put_far(index, masks, h, n) {
+    alloc mask := masks & 4294967295
+    alloc at := rt_second_place(h) & mask
+    alloc there := __peek32(index + at)
+    loop there & masks >> 32 {
+        at := at + 7 & mask
+        there := __peek32(index + at)
+    }
+    __poke32(index + at, there | n)
     return 0
 }
 
@@ -3367,16 +3459,17 @@ proc rt_dict_find(d, key, h) {
     return __dict_find(d, key, h)
 }
 
-# Move a dict into room for `cap` entries (no fewer than it holds),
+# Move a dict into room for `cap` entries (no fewer than it holds) or a few more,
 # leaving its holes behind, and build the hash index over the result: at
 # least twice as many slots as entries, or none at all when there are
 # few enough to scan.
 proc rt_dict_resize(d, cap) {
+    cap := rt_entries_room(cap)
     alloc old := __peek64(d + D_ENTRIES)
     alloc ocap := __peek64(d + D_CAP)
     alloc used := __peek64(d + D_USED)
     alloc n := __peek64(d + D_LEN)
-    alloc entries := rt_alloc(cap * 32)
+    alloc entries := rt_entries_alloc(cap)
     if used == n {
         __memcpy(entries, old, n * 32)
     } else {
@@ -3395,10 +3488,10 @@ proc rt_dict_resize(d, cap) {
         }
     }
     if ocap > 0 {
-        rt_free(old, ocap * 32)
+        rt_entries_free(old, ocap)
     }
     if __peek64(d + D_INDEX) != 0 {
-        rt_free(__peek64(d + D_INDEX), (__peek64(d + D_MASK) + 1) * 4)
+        rt_free(__peek64(d + D_INDEX), rt_index_size(__peek64(d + D_MASK)))
     }
     __poke64(d + D_ENTRIES, entries)
     __poke64(d + D_CAP, cap)
@@ -3407,13 +3500,8 @@ proc rt_dict_resize(d, cap) {
     if cap <= D_SCAN_MAX {
         return 0
     }
-    alloc size := 32
-    loop size < cap * 2 {
-        size := size * 2
-    }
-    alloc index := rt_alloc(size * 4)
-    __memset(index, 0, size * 4)
-    alloc mask := size - 1
+    alloc mask := rt_index_masks(cap)
+    alloc index := rt_index_new(mask)
     alloc k := 0
     loop k < n {
         k := k + 1
@@ -3424,12 +3512,14 @@ proc rt_dict_resize(d, cap) {
     return 0
 }
 
-# Resize to the smallest capacity (4, 8, 16, ...) that leaves a dict no
-# more than half full. What a resize costs has then always been paid for
-# by as many insertions or deletions since the last one.
+# Resize to the smallest power of two (4, 8, 16, ...) with room for a quarter more
+# than there is. What a resize costs has then always been paid for by insertions
+# or deletions since the last one. A dict that grows has twice as much room after
+# each; the quarter is for one that began with exactly what it needed.
 proc rt_dict_refit(d) {
+    alloc n := __peek64(d + D_LEN)
     alloc cap := 4
-    loop cap < __peek64(d + D_LEN) * 2 {
+    loop cap < n + (n >> 2) {
         cap := cap * 2
     }
     return rt_dict_resize(d, cap)
@@ -3469,12 +3559,12 @@ proc rt_dict_add(d, key, h, tag, v) {
         if tag == T_DICT and __peek64(d + D_USED) == 0 { shape := rt_shape_of_class(v) }
         if shape != SHAPE_NONE and __peek64(d + D_CAP) == 0 {
             # As much room as the others needed.
-            rt_dict_resize(d, 4 << (__peek32(v + D_CLASS) >> SHAPE_ROOM & 7))
+            rt_dict_resize(d, rt_room_of(__peek32(v + D_CLASS)))
         }
     }
     if __peek64(d + D_USED) == __peek64(d + D_CAP) {
         rt_dict_refit(d)
-        if shape > SHAPE_NONE and shape < HAS_SHAPES { rt_shape_room(d) }
+        if shape > SHAPE_NONE and shape < HAS_SHAPES { rt_room_wanted(d) }
     }
     __poke32(d + D_CLASS, shape)
     alloc n := __peek64(d + D_USED)
@@ -3493,14 +3583,23 @@ proc rt_dict_add(d, key, h, tag, v) {
     return 0
 }
 
-# Note in the class of the object d how much room it has: up to 512 entries.
-proc rt_shape_room(d) {
-    alloc cap := __peek64(d + D_CAP)
+# Its class notes in five bits how many entries an object needs: 4, 5, 6, 7, 8, 10,
+# 12, 14, 16, 20 and so on to 896.
+proc rt_room_of(shapes) {
+    alloc room := shapes >> SHAPE_ROOM & 31
+    return (4 + (room & 3)) << (room >> 2)
+}
+
+# The object d is about to have one entry more than it began with. The next ones of
+# its class begin with room for it.
+proc rt_room_wanted(d) {
+    alloc need := __peek64(d + D_USED) + 1
     alloc c := __peek64(__peek64(d + D_ENTRIES) + 16)
-    if __peek32(c + D_CLASS) < HAS_SHAPES { return 0 }
-    alloc room := 0
-    loop room < 7 and 4 << room < cap { room := room + 1 }
-    __poke32(c + D_CLASS, __peek32(c + D_CLASS) & (HAS_SHAPES | SHAPE_MOST) | (room << SHAPE_ROOM))
+    alloc shapes := __peek32(c + D_CLASS)
+    if shapes < HAS_SHAPES or rt_room_of(shapes) >= need { return 0 }
+    alloc room := (shapes >> SHAPE_ROOM & 31) + 1
+    loop room < 31 and (4 + (room & 3)) << (room >> 2) < need { room := room + 1 }
+    __poke32(c + D_CLASS, shapes & (HAS_SHAPES | SHAPE_MOST) | (room << SHAPE_ROOM))
     return 0
 }
 
@@ -3643,8 +3742,8 @@ proc rt_dict_build(p, npairs) {
 # {"__class__": c}, for a class that had an object before. Takes over both counts.
 proc rt_object_new(key, c) {
     alloc shapes := __peek32(c + D_CLASS)
-    alloc cap := 4 << (shapes >> SHAPE_ROOM & 7)
-    alloc e := rt_alloc(cap * 32)
+    alloc cap := rt_room_of(shapes)
+    alloc e := rt_entries_alloc(cap)
     __poke64(e, key)
     __poke64(e + 8, rt_hash_class)
     __poke64(e + 16, c)
@@ -3659,11 +3758,11 @@ proc rt_object_new(key, c) {
     __poke64(d + D_FROZEN, (shapes & SHAPE_MOST) << 32)
     __poke64(d + D_USED, 1)
     if cap > D_SCAN_MAX {
-        alloc index := rt_alloc(cap * 8)
-        __memset(index, 0, cap * 8)
-        __poke32(index + (rt_hash_class & (cap * 2 - 1)) * 4, 1)
+        alloc mask := rt_index_masks(cap)
+        alloc index := rt_index_new(mask)
+        rt_index_put(index, mask, rt_hash_class, 1)
         __poke64(d + D_INDEX, index)
-        __poke64(d + D_MASK, cap * 2 - 1)
+        __poke64(d + D_MASK, mask)
     }
     return d
 }
