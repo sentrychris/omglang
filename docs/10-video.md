@@ -170,7 +170,9 @@ a window the system reports as not responding.
 
 **Limits.** There is no text drawing: it is a surface for pictures, and a program that wants letters draws them
 itself. A program that has a window is still a console
-program: `emit` goes to the terminal it was started from.
+program: `emit` goes to the terminal it was started from. When Windows starts one with a double
+click it opens a terminal beside it, unless the program was
+[built with `--window`](08-windows.md#using-it).
 
 **Where it works.** In a program run by `omg` or built with
 `omg --build` for Linux or Windows. Built through C
