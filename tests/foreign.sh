@@ -166,7 +166,7 @@ all are: damaged: none of its first blocks is whole
 the volume is: damaged: one of its volumes
 and now: true
 [Older states of these files are in the folder .snapshots, which lists do not show.]
-[8, by hand:1, 2026-12-24-101500, com.apple.TimeMachine.2026-12-24-101500.backup], in a list: false
+[its number, by hand:1, 2026-12-24-101500, com.apple.TimeMachine.2026-12-24-101500.backup], in a list: false
 2026-12-24-101500: true
 by hand:1: true
 each file has its number: true
@@ -184,10 +184,11 @@ the journal is never used: nothing, and if it was not ejected: nothing
 the journal is damaged: nothing, and if it was not ejected: This disk was not ejected on the Mac, and its journal cannot be used. The latest changes are missing here.
 what was there before: not supported: this disk has the HFS that Macs used before 1998
 with an HFS+ in it: true
+a link that nobody had written yet: link, 0 bytes
 after a crash: nothing
 when nobody knew of the newest changes: true
 or only of the first: true
-the last of them is damaged: nothing, older
+the last of them is damaged: nothing, not the newest
 in the middle: This disk was not ejected on the Mac, and its journal cannot be used. The latest changes are missing here." \
     "$("$FG_W/test" hfs "$FG_W/hfs.img" "$FG_W/hfs-crash.img" 2>&1 | tr -d '\r')"
 assert_eq "what Apple's own program has packed is unpacked" "158 bytes: true, and one more: damaged: compressed data
@@ -352,6 +353,25 @@ done
 # --- the command, without mounting anything ---
 
 fg_mount() { "$FG_W/omg-mount" "$@" 2>&1 | tr -d '\r'; }
+# Three volumes of a Mac. One of them is encrypted.
+gzip -dc "$FG_DISKS/apfs-several.pack.gz" > "$FG_W/several.pack"
+mkdir "$FG_W/several"
+"$FG_W/raid" unpack "$FG_W/several.pack" "$FG_W/several"
+assert_eq "an APFS with three volumes, one is encrypted: every file is the same" "" \
+    "$("$FG_W/test" list "$FG_W/several/1.img" "größe 1" 2>&1 | tr -d '\r' | grep '^/.*/' | LC_ALL=C sort | diff "$FG_DISKS/apfs-several.txt" - | head -8)"
+assert_eq "--look says so, with the hint" '{"kind":"apfs","label":"Secret"|"notes":["The hint for its password is: how large"],"locked":true,"ways":["password"],"ids":[],"optional":true}' \
+    "$(fg_mount --look "$FG_W/several/1.img" | sed 's/,"size.*"free":0,/|/')"
+assert_eq "without its password the others are there" "One/ Two/ One/ Two/" "$({ echo | fg_mount --input --list "$FG_W/several/1.img"; fg_mount --list "$FG_W/several/1.img" < /dev/null; } | awk '{ printf "%s%s", s, $2; s = " " }')"
+assert_eq "a wrong one opens nothing" "omg-mount: encrypted: That is not its password." "$(echo Größe 1 | fg_mount --input --list "$FG_W/several/1.img")"
+gzip -dc "$FG_DISKS/apfs-time.pack.gz" > "$FG_W/time.pack"
+mkdir "$FG_W/time"
+"$FG_W/raid" unpack "$FG_W/time.pack" "$FG_W/time"
+assert_eq "what Time Machine has made: both backups are the same as a Mac shows them" "" \
+    "$("$FG_W/test" list "$FG_W/time/1.img" 2>&1 | tr -d '\r' | grep -v 'Spotlight\|^/Time Machine dir\|^/Time Machine/[-0-9]* dir' | LC_ALL=C sort | diff "$FG_DISKS/apfs-time.txt" - | head -8)"
+assert_eq "they are where somebody looks for them" "The backups of Time Machine are in the folder Time Machine. 2026-12-29-172916/ 2026-12-29-172851/ 8893 numbers 4 one 18 numbers 5 four" \
+    "$({ "$FG_W/test" notes "$FG_W/time/1.img" | tr -d '\r'; fg_mount --list "$FG_W/time/1.img" "Time Machine" | awk '{ print $2 }'
+        for fg_when in 172851 172916; do fg_mount --list "$FG_W/time/1.img" "Time Machine/2026-12-29-$fg_when/Macintosh HD - Data/Users/runner/Documents/letters" | awk '{ print $1, $2 }'; done; } | tr '\n' ' ' | sed 's/ $//')"
+
 # The first byte is wrong, so only the second copy of what is in front of the files is right.
 cp "$FG_W/luks-2018.img" "$FG_W/luks-hurt.img"
 printf X | dd of="$FG_W/luks-hurt.img" bs=1 conv=notrunc 2> /dev/null
@@ -574,7 +594,7 @@ for fg_name in ext4 crash btrfs btrfs-crash xfs-crash apfs hfs-crash asleep; do
     assert_eq "$fg_name is mounted" "$([ "$fg_name" = asleep ] && echo "Windows is only asleep" || :)" "${fg_said%%,*}"
     # Links of Windows are where the disk is. The kernel counts the length of a link itself.
     assert_eq "$fg_name: every file is the same through the kernel" "" \
-        "$($fg_root "$FG_W/test" tree "$fg_dir" 2>&1 | sed "s| $fg_dir/| /|" | diff "$FG_DISKS/$fg_name.txt" - | head -8)"
+        "$($fg_root "$FG_W/test" tree "$fg_dir" 2>&1 | sed "s| $fg_dir/| /|" | diff <("$FG_W/test" kernel "$FG_DISKS/$fg_name.txt") - | head -8)"
     if [ "$fg_name" = ext4 ]; then
         assert_eq "nobody can write there" "1" "$($fg_root touch "$fg_dir/new" 2>&1 | grep -ci 'read-only')"
         assert_eq "the part that reads the disk has no rights" "65534 65534" \
@@ -622,6 +642,14 @@ $fg_root mv "$fg_dir/ours/README.md" "$fg_dir/ours/readme.md"
 $fg_root chmod a-w "$fg_dir/ours/readme.md"
 $fg_root touch -d "2001-02-03 04:05:06.789 UTC" "$fg_dir/ours/readme.md"
 assert_eq "a name in other letters, its time, and that nobody may write to it" "981173106 444" "$($fg_root stat -c '%Y %a' "$fg_dir/ours/readme.md")"
+# A name of more than 255 bytes. The kernel of Linux lets us make one.
+fg_long=$(printf '漢%.0s' $(seq 100))
+$fg_root mkdir "$fg_dir/long"
+$fg_root sh -c "echo one > '$fg_dir/long/$fg_long.txt'; echo two > '$fg_dir/long/$fg_long.text'"
+fg_short=$(cd "$fg_dir/long" && $fg_root ls | tr -d 漢 | tr '\n' ' ')
+assert_eq "names that are too long for a kernel are cut, and say so" "~3ca5024b.text ~5f56ca41.txt " "$fg_short"
+assert_eq "what is cut can be read, replaced, moved and removed" "one three two gone" "$($fg_root sh -c "cd '$fg_dir/long' &&
+    cat *.txt && echo three > new && mv new *.txt && cat *.txt && mv *.text .. && cat ../*.text && rm ../*.text && ls ../*.text 2> /dev/null || echo gone" | tr '\n' ' ' | sed 's/ $//')"
 # (the commands of Ubuntu 26.04 say "Permission denied" and "Invalid input" of the same two answers)
 assert_eq "what cannot be done there" "1 1 1" "$(for fg_what in "ln -s x $fg_dir/link" "chown 1:1 $fg_dir/ours" "touch $fg_dir/a:b"; do $fg_root $fg_what 2>&1 | grep -c "not permitted\|Invalid argument\|Permission denied\|Invalid input"; done | tr '\n' ' ' | sed 's/ $//')"
 if fg_calls=$(cat tests/fixtures/os/rawlib.omg <(tail -n +2 tests/folders/calls.omg)) && [ "$(uname -m)" = x86_64 ]; then
@@ -635,6 +663,7 @@ fi
 $fg_root umount "$fg_dir"
 fg_gone "$FG_W/write.img"
 assert_eq "and afterwards nothing is wrong with the disk" "all is well" "$("$FG_W/ntfs" check "$FG_W/write.img")"
+assert_eq "and what was cut has all of its name there" "             6  $fg_long.txt" "$(fg_mount --list "$FG_W/write.img" long)"
 # One whose files are there already, only to be read.
 $fg_root "$FG_W/omg-mount" --owner 12345:77 "$FG_W/write.img" "$fg_dir"
 $fg_root tail -f "$fg_dir/tiny" > /dev/null 2>&1 &

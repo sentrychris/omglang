@@ -6,6 +6,8 @@
 #                         is encrypted: the password, the recovery key or @FILE
 #   short IMAGE           the same as "list", while next to nothing of the disk is remembered
 #   tree DIR              the same of a directory, as this system shows it
+#   kernel FILE           such a list, with names cut to what a kernel can have
+#   needed IMAGE FILE     what of the disk is needed to read all of it, for `raid_test unpack`
 #   mounts DIR DISK-NAME...
 #                         on OMG OS: mounts each disk with omg-mount and says whether all is as
 #                         in the file /want/NAME
@@ -32,12 +34,14 @@
 #                         the sums made right again
 #   apfs IMAGE SEED N [SECRET]
 #                         the same with an APFS
+#   core IMAGE SEED N PASSWORD
+#                         the same with the lists of a Core Storage
 #   mac IMAGE             small things that go wrong on an APFS
 #   hfs IMAGE CRASHED     small things that go wrong on an HFS+, and in the journal of one that was not ejected
 #   unpacked              what Apple's own program has packed (LZFSE and LZVN)
 #   sums IMAGE SEED N     the same with the inodes, the directories, the trees and the log of an XFS
 #
-# See tests/foreign.sh and tests/foreign/make.sh.
+# See tests/foreign.sh, and make.sh, mac.sh and mac_time.sh in tests/foreign.
 
 import "std/bytes" as bytes
 import "std/crypto" as crypto
@@ -53,6 +57,7 @@ import "../../tools/os/foreign/hfs.omg" as hfs
 import "../../tools/os/foreign/hfs_log.omg" as hfs_log
 import "../../tools/os/foreign/luks.omg" as luks
 import "../../tools/os/foreign/lvm.omg" as lvm
+import "../../tools/lib/long_names.omg" as long_names
 import "../../tools/os/foreign/ntfs.omg" as ntfs
 import "../../tools/os/foreign/open.omg" as opening
 import "../../tools/os/foreign/serve.omg" as serve
@@ -89,10 +94,10 @@ proc line(path, i, mtime, more) {
 proc from(size) { return size > 50_000_000 ? size - 100_000 : 0 }
 
 proc list(fs, nr, path) {
-    alloc names := {}
-    for [name, child, kind] in fs.list(nr) { names[name] := child }
-    for name in lists.sort(dict_keys(names)) {
-        alloc child := names[name]
+    alloc there := {}
+    for [name, child, kind] in fs.list(nr) { there[name] := child }
+    for name in lists.sort(dict_keys(there)) {
+        alloc child := there[name]
         alloc i := fs.info(child)
         alloc more := ""
         if i.kind == "file" {
@@ -131,10 +136,57 @@ proc tree(top, path, say) {
     return none
 }
 
+# The disk as `raid_test unpack` wants it, with only those blocks that are needed to read all files. What
+# Spotlight has written about them (its files, not their names) is zeros then.
+proc needed(path, to) {
+    alloc h := file_open(path, "rb")
+    alloc size := disk.size_of(path)
+    alloc is_needed := {}
+    alloc fs := open_disk(disk.Disk(proc(at, n) {
+        for k in at // 4096..(at + n + 4095) // 4096 { is_needed[f"{k}"] := true }
+        file_seek(h, at)
+        return file_read(h, n)
+    }, size), none)
+    _touch(fs, fs.root, true)
+    alloc out := file_open(to, "wb")
+    alloc head := bytes_repeat(0, 16)
+    disk.put32(head, 0, 1)
+    disk.put64(head, 8, size)
+    file_write(out, head)
+    for k in lists.sort([int(k) for k in dict_keys(is_needed)]) {
+        alloc one := bytes_repeat(0, 12)
+        disk.put32(one, 4, k)
+        disk.put32(one, 8, 1)
+        file_seek(h, k * 4096)
+        file_write(out, one + file_read(h, 4096))
+    }
+    return file_close(out)
+}
+proc _touch(fs, nr, with_files) {
+    for [name, child, kind] in fs.list(nr) {
+        alloc i := fs.info(child)
+        alloc more := with_files and name != ".Spotlight-V100"
+        if i.kind == "file" and more { fs.read(child, 0, i.size) }
+        if i.kind == "link" { fs.target(child) }
+        if i.kind == "dir" { _touch(fs, child, more) }
+    }
+    return none
+}
+
+# A line of a list as it is through the kernel, for which names are not longer than 255 bytes.
+proc through_kernel(l) {
+    alloc end := length(l)
+    for kind in [" file ", " dir ", " link ", " other "] {
+        alloc at := str_find(l, kind)
+        if at >= 0 and at < end { end := at }
+    }
+    return str.join([long_names.short(n) for n in str.split(l[:end], "/")], "/") + l[end:]
+}
+
 # What `tree` finds has to be what is in the file with a list. Links that begin at the top of
 # the disk begin at `dir` here.
 proc same(file, dir) {
-    alloc want := str.split_lines(bytes_to_string(to_bytes(file_read(file_open(file, "rb")))))
+    alloc want := [through_kernel(l) for l in str.split_lines(bytes_to_string(to_bytes(file_read(file_open(file, "rb")))))]
     alloc s := {at: 0, wrong: 0}
     tree(dir, "", proc(l) {
         if s.at >= length(want) or want[s.at] != str.replace_all(l, f" {dir}/", " /") {
@@ -1051,7 +1103,7 @@ proc of_mac(path) {
     fs := open_disk(of_bytes(b), none)
     emit fs.notes
     alloc folder := fs.look(fs.root, ".snapshots")
-    emit f"{[e[0] for e in fs.list(folder)]}, in a list: {".snapshots" in [e[0] for e in fs.list(fs.root)]}"
+    emit f"{[e[0] == f"{now + 3}" ? "its number" : e[0] for e in fs.list(folder)]}, in a list: {".snapshots" in [e[0] for e in fs.list(fs.root)]}"
     for name in ["2026-12-24-101500", "by hand:1"] {
         alloc there := []
         _all(fs, fs.look(folder, name), "", there)
@@ -1117,9 +1169,9 @@ proc of_hfs(path, crashed) {
     # The journal
     alloc block := disk.be32(b, 1024 + 40)
     alloc about := disk.be32(b, 1024 + 12) * block
-    for [what, at, bytes] in [["on another disk", about, to_bytes([0, 0, 0, 2])], ["never used", about, to_bytes([0, 0, 0, 5])], ["damaged", disk.be32(b, about + 40) + 9, to_bytes([1])]] {
-        alloc was := b[at:at + length(bytes)]
-        bytes_copy(bytes, 0, b, at, length(bytes))
+    for [what, at, new] in [["on another disk", about, to_bytes([0, 0, 0, 2])], ["never used", about, to_bytes([0, 0, 0, 5])], ["damaged", disk.be32(b, about + 40) + 9, to_bytes([1])]] {
+        alloc was := b[at:at + length(new)]
+        bytes_copy(new, 0, b, at, length(new))
         big(1028, flags | closed, 4)
         alloc one := said(b)
         big(1028, flags & ~closed, 4)
@@ -1136,6 +1188,18 @@ proc of_hfs(path, crashed) {
     emit f"what was there before: {said(outer + b)}"
     bytes_copy(string_bytes("H+") + to_bytes([0, 2, 1, 0]), 0, outer, 1024 + 124, 6)
     emit f"with an HFS+ in it: {all(outer + b) == all(b)}"
+    # The link "far", wherever it is: old states of it are in the journal. How long it is comes 88 bytes behind
+    # the beginning of what is known of it.
+    alloc [name, link] := [to_bytes([0, 3, 0, 102, 0, 97, 0, 114, 0, 2]), 0]
+    loop true {
+        link := bytes.find(b, name, link)
+        if link < 0 { break }
+        link += length(name) - 2
+        big(link + 88, 0, 8)
+    }
+    alloc fs := hfs.open(of_bytes(b))
+    alloc nr := fs.look(fs.root, "far")
+    emit f"a link that nobody had written yet: {fs.info(nr).kind}, {length(fs.target(nr))} bytes"
 
     # One that was not ejected: without its journal, and with one that has more than its first sector knows of
     b := file_read(file_open(crashed, "rb"))
@@ -1163,8 +1227,10 @@ proc of_hfs(path, crashed) {
     alloc place := at + last + u32(b, at + 32) + 77
     if place >= at + size { place -= size - 512 }
     b[place] := b[place] ^ 1
-    alloc less := all(b)
-    emit f"the last of them is damaged: {said(b)}, {less == whole ? "the same" : "older"}"
+    # The Mac has begun to put its changes into their places, so this can be neither the old nor the new state.
+    alloc less := none
+    try { less := all(b) } except e { less := disk.reason(e)[:8] == "damaged:" ? none : e }
+    emit f"the last of them is damaged: {said(b)}, {less == whole ? "the same" : "not the newest"}"
     b[place] := b[place] ^ 1
     ends(end)
     b[at + lists[1] + 9] := b[at + lists[1] + 9] ^ 1
@@ -1262,6 +1328,8 @@ proc file_of(path) {
 alloc what := args[1]
 if what in ["change", "ask", "keys", "nodes", "sums", "apfs", "core"] { st.seed := int(args[3]) }
 if what == "tree" { tree(args[2], "", proc(l) { emit l }) }
+if what == "needed" { needed(args[2], args[3]) }
+if what == "kernel" { for l in str.split_lines(bytes_to_string(to_bytes(file_read(file_open(args[2], "rb"))))) { emit through_kernel(l) } }
 if what == "mounts" { mounts(args[2], args[3:]) }
 if what == "media" { media(args[2:]) }
 if what == "calls" { calls(args[2], args[3], args[4:]) }
