@@ -44,6 +44,7 @@ Take Five: 5.4
 | `` `Hi ${name}` `` | `f"Hi {name}"` |
 | `'text'` | `"text"` |
 | `console.log(x)` | `emit x` |
+| `console.error(x)` | `cli.warn(text)`, of `std/cli` |
 | `null`, `undefined` | `none` |
 | `const [a, b] = pair` | `alloc [a, b] := pair` |
 | `[...a, ...b]`, `{...a, x: 1}` | `[*a, *b]`, `{**a, x: 1}` |
