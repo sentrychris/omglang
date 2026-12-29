@@ -1708,11 +1708,11 @@ section "OMG-OS: USB sticks"
 # commands, and after that QEMU can keep a stick that was unplugged, and its node.
 cp "$osb_img" "$OSB_W/stick.img"
 cp "$OSB_W/other.img" "$OSB_W/other2.img"
-cp "$OSB_W/zero.img" "$OSB_W/empty6.img"
+cp "$OSB_W/zero.img" "$OSB_W/empty-stick.img"
 osb_start stick - -M q35 "${osb_audio[@]}" "${osb_full[@]}" -device qemu-xhci,id=usb \
     -blockdev "driver=raw,node-name=stick,file.driver=file,file.locking=off,file.filename=$OSB_W/stick.img" \
     -blockdev "driver=raw,node-name=again,file.driver=file,file.locking=off,file.filename=$OSB_W/stick.img" \
-    -blockdev "driver=raw,node-name=empty,file.driver=file,file.filename=$OSB_W/empty6.img" \
+    -blockdev "driver=raw,node-name=empty,file.driver=file,file.filename=$OSB_W/empty-stick.img" \
     -device usb-storage,id=st1,drive=stick,bus=usb.0,bootindex=0 \
     -drive "if=none,id=old,format=raw,snapshot=off,file=$OSB_W/other2.img" -device ide-hd,drive=old,bus=ide.0
 osb_wait '^\[OMG-OS\] Console ready'
@@ -1739,17 +1739,17 @@ osb_type "write back.txt and it can be written to"
 osb_wait '^\[TERM\] Saved' 2
 assert_eq "and new ones are saved" "0" "$?"
 osb_stop
-cmp -s "$OSB_W/other.img" "$OSB_W/other2.img" && cmp -s "$OSB_W/zero.img" "$OSB_W/empty6.img"
+cmp -s "$OSB_W/other.img" "$OSB_W/other2.img" && cmp -s "$OSB_W/zero.img" "$OSB_W/empty-stick.img"
 assert_eq "nothing was written to an empty stick or to an older system on a SATA disk" "0" "$?"
 
 # A card reader. What is saved must not end up on whatever card is in it now.
 cp "$osb_img" "$OSB_W/card.img"
-cp "$OSB_W/zero.img" "$OSB_W/empty7.img"
+cp "$OSB_W/zero.img" "$OSB_W/empty-card.img"
 osb_start card - -M q35 "${osb_full[@]}" -device qemu-xhci,id=usb -device usb-bot,id=reader,bus=usb.0 \
     -drive "if=none,id=card,format=raw,file=$OSB_W/card.img" \
     -device scsi-hd,removable=on,drive=card,bus=reader.0,scsi-id=0,lun=0
 osb_wait '^\[OMG-OS\] Console ready'
-osb_monitor "change card $OSB_W/empty7.img raw"
+osb_monitor "change card $OSB_W/empty-card.img raw"
 osb_type "write lost.txt gone"
 osb_wait '^\[TERM\] Error writing'
 assert_eq "with another card in the reader nothing is reported as saved" "0" "$?"
@@ -1762,7 +1762,7 @@ osb_wait '^\[TERM\] The files on the USB disk can be used now' && osb_type "writ
     && osb_wait '^\[TERM\] Saved'
 assert_eq "with the old card files are saved again" "0" "$?"
 osb_stop
-cmp -s "$OSB_W/zero.img" "$OSB_W/empty7.img"
+cmp -s "$OSB_W/zero.img" "$OSB_W/empty-card.img"
 assert_eq "and nothing was written to the other one" "0" "$?"
 
 osb_failing stick "USB port 1" usb-storage,drive=os,bus=usb.0,port=1 -device qemu-xhci,id=usb
@@ -2166,7 +2166,7 @@ osb_choose() {
     cp --sparse=always "$OSB_W/choose/$([ "$how" = large ] && echo large || echo disk).img" "$d/disk.img"
     for word in "$@"; do
         case "$word" in
-            [01]=*) "$OSB_W/record" new "$d/record" $(printf '%s' "${word#*=}" | tr , ' ')
+            [01]=*) "$OSB_W/choose/record" new "$d/record" $(printf '%s' "${word#*=}" | tr , ' ')
                 osb_sector "$d" "$d/record" $((16 + 16 * ${word%%=*})) ;;
             hurt?) dd if="$d/disk.img" of="$d/record" bs=512 skip=$((2064 + 16 * ${word#hurt})) count=1 status=none
                 printf '\001' | dd of="$d/record" bs=1 seek=100 conv=notrunc status=none
@@ -2215,7 +2215,7 @@ osb_choose() {
     osb_stop
     printf '%s: %s, %s\n' "$name" \
         "$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[OMG-OS\] This is system \([12]\)$/\1/p; s/^\[OMG-OS\] This is system \([12]\), on trial for \([0-9]*\) .*/\1 \2/p; s/^\[BOOT\] FATAL: there is no system.*/none/p' | head -n 1)" \
-        "$("$OSB_W/record" show "$d/disk.img")" > "$OSB_W/choose/$how-$name.res"
+        "$("$OSB_W/choose/record" show "$d/disk.img")" > "$OSB_W/choose/$how-$name.res"
     rm -rf "$d"
 }
 
@@ -2237,10 +2237,10 @@ osb_sector() {
 osb_part_choose() {
 section "OMG-OS: which of two systems is started"
 "$OMG_NATIVE" --build tools/os/install/install.omg "$OSB_W/install-tool" >/dev/null 2>&1
-"$OMG_NATIVE" --build tests/fixtures/os/record.omg "$OSB_W/record" >/dev/null 2>&1
 mkdir -p "$OSB_W/choose"
+"$OMG_NATIVE" --build tests/fixtures/os/record.omg "$OSB_W/choose/record" >/dev/null 2>&1
 "$OSB_W/install-tool" --from "$osb_img" --image "$OSB_W/choose/disk.img" --size 200M >/dev/null 2>&1
-assert_eq "a disk is made" "1 0 0 0 0" "$("$OSB_W/record" show "$OSB_W/choose/disk.img")"
+assert_eq "a disk is made" "1 0 0 0 0" "$("$OSB_W/choose/record" show "$OSB_W/choose/disk.img")"
 # The same in slot 2, and no record.
 dd if="$OSB_W/choose/disk.img" of="$OSB_W/choose/disk.img" bs=1M skip=9 seek=17 count=8 conv=notrunc status=none
 osb_sector "$OSB_W/choose" /dev/zero 16
@@ -2249,7 +2249,7 @@ if [ -n "$osb_ovmf" ]; then
     # That is always at the same place, so what changes one changes the other.
     "$OMG_NATIVE" --build tests/fixtures/os/locked.omg "$OSB_W/locked" >/dev/null 2>&1
     "$OSB_W/locked" install "$osb_img" "$OSB_W/choose/large.img" "" 4096
-    assert_eq "and one with sectors of 4096 bytes" "1 0 0 0 0" "$("$OSB_W/record" show "$OSB_W/choose/large.img")"
+    assert_eq "and one with sectors of 4096 bytes" "1 0 0 0 0" "$("$OSB_W/choose/record" show "$OSB_W/choose/large.img")"
     dd if="$OSB_W/choose/disk.img" of="$OSB_W/choose/large.img" bs=1M skip=17 seek=17 count=8 conv=notrunc status=none
 fi
 
@@ -2349,7 +2349,7 @@ osb_comes() {
 
 osb_record_is() {
     local got
-    got=$("$OSB_W/record" show "$2")
+    got=$("$OSB_W/update/record" show "$2")
     [ "$got" = "$3" ] && printf 'ok\t%s\n' "$1" || printf 'no\t%s: %s\n' "$1" "$got"
 }
 
@@ -2481,7 +2481,7 @@ osb_part_update() {
 section "OMG-OS: updates that can be undone"
 osb_d="$OSB_W/update"
 osb_updaters "$osb_d"
-"$OMG_NATIVE" --build tests/fixtures/os/record.omg "$OSB_W/record" >/dev/null 2>&1
+"$OMG_NATIVE" --build tests/fixtures/os/record.omg "$osb_d/record" >/dev/null 2>&1
 
 # A kernel that stops the processor before it can say why, and one that panics later.
 for osb_p in dead panic; do
