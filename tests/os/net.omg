@@ -1,0 +1,261 @@
+# What can somebody do to OMG OS who can only send it packets? This is the kernel's own code
+# for the network as a Linux program: see net_around.omg for what stands in for the rest.
+#
+#     net ROUNDS SEED
+#
+# First one test for each thing that was possible once. Then random packets: right ones of
+# every kind that the kernel knows, to and from sockets that are open, and then cut, longer
+# than they say, changed in one place, again, late, or in pieces that lie over each other.
+# Nothing outside of its memory may be touched, nothing may take long, no memory of the kernel
+# may be in what it sends, and in the end all memory has to be back.
+
+alloc US               := 0x0A000002      # 10.0.0.2/24
+alloc GATE             := 0x0A000001
+alloc NAMES            := 0x08080808      # the name server
+alloc FAR              := 0xC6336401      # 198.51.100.1
+
+alloc fr               := 0               # where a frame is made
+alloc outs             := 0               # the last frames that were sent:
+alloc OUTS             := 256             # so many,
+alloc OUT_SIZE         := 2048            # each with its length in front
+alloc out_n            := 0               # all since the start
+alloc saw              := 0               # a proc that looks at each of them, or 0
+alloc meanwhile        := 0               # one that is called while somebody waits, or 0
+
+proc out_at(i) { return outs + (i & (OUTS - 1)) * OUT_SIZE }
+
+proc wire_out(frame, len) {
+    alloc at := out_at(out_n)
+    __poke64(at, len)
+    __memcpy(at + 8, frame, len)
+    out_n += 1
+    if saw != 0 { __icall2(saw, at + 8, len) }
+    return 1
+}
+
+proc say(text) {
+    put(text)
+    return put_char(10)
+}
+
+proc expect(ok, text) {
+    if ok { return 1 }
+    put("WRONG: ")
+    return die(text)
+}
+
+# --- Sending to the Kernel --------------------------------------------------------------
+
+# A frame arrives. Behind it is nothing.
+proc arrives(frame, len) {
+    alloc p := kmalloc(len)
+    __memcpy(p, frame, len)
+    net_acquire()
+    net_input(p, len)
+    net_release()
+    return kfree(p)
+}
+
+# What sys/netd does all the time.
+proc net_round() {
+    pit_ticks += 1
+    if meanwhile != 0 { __icall0(meanwhile) }
+    net_acquire()
+    lo_poll()
+    if pit_ticks % 10 == 0 {
+        arp_tick()
+        mg_tick(net_cable())
+        nd_tick(net_cable())
+        a4_tick()
+        way_tick()
+        fr_tick()
+    }
+    if pit_ticks % 100 == 0 { sk_reap() }
+    pace_run()
+    tcp_tick()
+    pkr_tick()
+    net_release()
+    return 0
+}
+
+proc rounds(n) {
+    loop n > 0 {
+        net_round()
+        n -= 1
+    }
+    return 0
+}
+
+# The sum of the Internet, one word after the other.
+proc add16(sum, p, n) {
+    loop n > 1 {
+        sum += get_be16(p)
+        p += 2
+        n -= 2
+    }
+    if n == 1 { sum += __peek8(p) << 8 }
+    return sum
+}
+
+proc end16(sum) {
+    loop sum > 0xFFFF { sum := (sum & 0xFFFF) + __lsr(sum, 16) }
+    return sum ^ 0xFFFF
+}
+
+proc ether(type) {
+    __memcpy(fr, net_mac, 6)
+    __poke32(fr + 6, 0x12005452)
+    __poke16(fr + 10, 0x0100)
+    return put_be16(fr + 12, type)
+}
+
+# The header of IPv4 in front of `len` bytes that are at fr + 34 already, and the sum of what
+# they are. Returns how long the frame is.
+proc ip4_make(proto, src, dst, len) {
+    ether(0x0800)
+    alloc h := fr + 14
+    __poke8(h, 0x45)
+    __poke8(h + 1, 0)
+    put_be16(h + 2, 20 + len)
+    put_be16(h + 4, pick(65536))
+    put_be16(h + 6, 0)
+    __poke8(h + 8, 64)
+    __poke8(h + 9, proto)
+    put_be16(h + 10, 0)
+    put_be32(h + 12, src)
+    put_be32(h + 16, dst)
+    put_be16(h + 10, end16(add16(0, h, 20)))
+    sum_set(proto, h + 20, len, add16(proto + len, h + 12, 8))
+    return 34 + len
+}
+
+proc ip6_make(proto, src, dst, len, hops) {
+    ether(0x86DD)
+    alloc h := fr + 14
+    put_be32(h, 0x60000000)
+    put_be16(h + 4, len)
+    __poke8(h + 6, proto)
+    __poke8(h + 7, hops)
+    addr_copy(h + 8, src)
+    addr_copy(h + 24, dst)
+    sum_set(proto == 58 ? 158 : proto, h + 40, len, add16(proto + len, h + 8, 32))
+    return 54 + len
+}
+
+# `sum` is that of the addresses.
+proc sum_set(proto, p, len, sum) {
+    alloc at := -1
+    if proto == 6   { at := 16 }
+    if proto == 17  { at := 6 }
+    if proto == 158 { at := 2 }
+    if proto == 1 or proto == 2 {
+        at := 2
+        sum := 0
+    }
+    if at < 0 or len < at + 2 { return 0 }
+    put_be16(p + at, 0)
+    return put_be16(p + at, end16(add16(sum, p, len)))
+}
+
+proc udp_make(src, sport, dst, dport, len) {
+    alloc u := fr + 34
+    put_be16(u, sport)
+    put_be16(u + 2, dport)
+    put_be16(u + 4, 8 + len)
+    return ip4_make(17, src, dst, 8 + len)
+}
+
+# A segment without options, with `len` bytes of data that are at fr + 54.
+proc tcp_make(src, sport, dst, dport, seq, ack, flags, len) {
+    alloc t := fr + 34
+    put_be16(t, sport)
+    put_be16(t + 2, dport)
+    put_be32(t + 4, seq)
+    put_be32(t + 8, ack)
+    __poke8(t + 12, 0x50)
+    __poke8(t + 13, flags)
+    put_be16(t + 14, 65535)
+    put_be16(t + 18, 0)
+    return ip4_make(6, src, dst, 20 + len)
+}
+
+alloc FIN              := 1
+alloc SYN              := 2
+alloc RST              := 4
+alloc ACK              := 16
+
+# The last frame of this protocol of IPv4 that was sent since frame `from`, or 0.
+proc sent4(from, proto) {
+    alloc i := out_n
+    loop i > from and i > out_n - OUTS {
+        i -= 1
+        alloc f := out_at(i) + 8
+        if get_be16(f + 12) == 0x0800 and __peek8(f + 23) == proto { return f }
+    }
+    return 0
+}
+
+# --- A Machine on the Network -----------------------------------------------------------
+
+alloc addr_a           := 0               # addresses to work with
+alloc addr_b           := 0
+
+proc start() {
+    fr := sys_mmap(0x20000, -1, 0x22)
+    outs := sys_mmap(OUTS * OUT_SIZE, -1, 0x22)
+    addr_a := sys_mmap(4096, -1, 0x22)
+    addr_b := addr_a + 16
+    fenced := 1
+    expect(ip_init() and fw_init(), "the network starts")
+    fw_state := 0                           # as on a disk without rules: everybody may call
+    net_ready := 1
+    net_mac := kcalloc(8)
+    card_start(0, net_mac)
+    net_present := 1
+    net_irq_line := CARD_BY_MESSAGE
+    rt6_card_on(NET_IFACE)
+    cfg_now := kcalloc(CFG_SIZE)
+    rounds(300)                             # until our IPv6 address is ours
+    ip_configure(US, 0xFFFFFF00, GATE, NAMES, MADE_DHCP)
+    arp_heard(GATE)
+    return 0
+}
+
+# Somebody on the line says which address he has.
+proc arp_heard(ip) {
+    ether(0x0806)
+    alloc p := fr + 14
+    put_be32(p, 0x00010800)
+    put_be32(p + 4, 0x06040001)
+    __memcpy(p + 8, fr + 6, 6)
+    put_be32(p + 14, ip)
+    __memset(p + 18, 0, 6)
+    put_be32(p + 24, US)
+    __memset(p + 28, 0, 18)
+    return arrives(fr, 60)
+}
+
+# --- What Was Possible Once -------------------------------------------------------------
+
+# A header that says that it is longer than the packet: what is behind the packet is not ours.
+proc test_short() {
+    alloc n := 5
+    loop n <= 15 {
+        ip4_make(17, FAR, US, 0)
+        __poke8(fr + 14, 0x40 | n)
+        put_be16(fr + 24, 0)
+        put_be16(fr + 24, end16(add16(0, fr + 14, n * 4)))
+        arrives(fr, 34)
+        n += 1
+    }
+    return 0
+}
+
+# --- All of It --------------------------------------------------------------------------
+
+proc main(stack) {
+    start()
+    test_short()
+    say("ok what was possible once")
+    return 0
+}
