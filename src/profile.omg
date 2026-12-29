@@ -22,6 +22,12 @@ alloc ROWS := 15               # of each table
 alloc starts := []
 alloc names := []
 alloc files := []
+# The code of a small proc can stand where it is called. The lines of such code have the number
+# of a file behind the last real one, and for that there is here [the proc, the number
+# of the file of the call or -1, its line].
+alloc in_place := []
+alloc real_files := 0
+alloc first_line := {}         # proc that is only there in others -> "file:line"
 alloc line_at := []
 alloc line_file := []
 alloc line_no := []
@@ -42,7 +48,7 @@ alloc stacks := {}             # "a;b;c" -> time, if somebody asked
 alloc want_stacks := false
 
 alloc OUTSIDE := -1            # a place that is in neither code
-alloc places := {}             # address -> proc or OUTSIDE
+alloc places := {}             # address -> the procs that are there, the innermost first
 
 # The last entry of the sorted `list` that is not above `x`, or -1.
 proc find(list: List, x): Int {
@@ -75,6 +81,12 @@ proc read_map(text: String) {
             append(procs, [int(row[0:a]), row[a + 1:]])
         } elif what == "F" {
             append(files, row)
+            real_files := length(files)
+        } elif what == "C" {
+            alloc b := str_find(row, " ", a + 1)
+            alloc c := str_find(row, " ", b + 1)
+            append(files, files[int(row[:a])])
+            append(in_place, ["omg:" + row[c + 1:], int(row[a + 1:b]), int(row[b + 1:c])])
         } elif what == "L" {
             alloc b := str_find(row, " ", a + 1)
             append(line_at, int(row[0:a]))
@@ -92,14 +104,40 @@ proc read_map(text: String) {
         append(starts, p[0])
         append(names, p[1])
     }
+    name_in_place()
+}
+
+# The procs of `in_place` by their numbers in `names`, those that have no code of their own
+# behind the others.
+proc name_in_place() {
+    alloc known := {}
+    for p, name in names {
+        alloc i := is_ours(starts[p]) ? find(line_at, starts[p]) : -1
+        if i >= 0 { known[f"{files[line_file[i]]}:{name}"] := p }
+    }
+    for k, one in in_place {
+        alloc key := f"{files[real_files + k]}:{one[0]}"
+        if has_key(known, key) == false {
+            known[key] := length(names)
+            append(names, one[0])
+        }
+        one[0] := known[key]
+    }
+    alloc lowest := {}
+    for i, file in line_file {
+        if file < real_files { continue }
+        alloc p := in_place[file - real_files][0]
+        if p >= length(starts) and (has_key(lowest, p) == false or line_no[i] < line_no[lowest[p]]) { lowest[p] := i }
+    }
+    for p, i in lowest { first_line[p] := line_name(i) }
 }
 
 proc is_ours(address: Int): Bool {
     return address >= code_from and address < code_to
 }
 
-# The proc that an address is in.
-proc place(address: Int): Int {
+# The procs that an address is in, the innermost first.
+proc procs_at(address: Int): [Int] {
     if has_key(places, address) {
         return places[address]
     }
@@ -107,8 +145,18 @@ proc place(address: Int): Int {
     if is_ours(address) or address < runtime_to {
         p := find(starts, address)
     }
-    places[address] := p
-    return p
+    alloc found := []
+    alloc i := is_ours(address) ? find(line_at, address) : -1
+    alloc file := i < 0 ? 0 : line_file[i]
+    loop file >= real_files and length(in_place) > 0 {
+        alloc one := in_place[file - real_files]
+        append(found, one[0])
+        file := one[1]
+    }
+    # It was the last thing that the proc around it did: that one is over.
+    if file >= 0 { append(found, p) }
+    places[address] := found
+    return found
 }
 
 # What the back end wrote by hand to find the keys of dicts (gen_lookup).
@@ -135,13 +183,25 @@ proc shown(p: Int) {
 }
 
 # "file:line", with the file as short as it can be from here.
-proc line_name(i: Int): String {
-    alloc file := files[line_file[i]]
+proc line_name(i: Int): String { return short_name(files[line_file[i]]) + ":" + line_no[i] }
+
+proc short_name(file: String): String {
     alloc n := length(current_dir)
     if n > 0 and length(file) > n + 1 and file[0:n] == current_dir and (file[n] == "/" or file[n] == "\\") {
         file := file[n + 1:]
     }
-    return file + ":" + line_no[i]
+    return file
+}
+
+# The same for the first line of the proc that begins at `address`: that of the call if the
+# code of another proc comes first there.
+proc line_of_proc(address: Int): String {
+    alloc i := find(line_at, address)
+    alloc file := line_file[i]
+    if file < real_files or in_place[file - real_files][1] < 0 { return line_name(i) }
+    loop in_place[file - real_files][1] >= real_files { file := in_place[file - real_files][1] }
+    alloc one := in_place[file - real_files]
+    return short_name(files[one[1]]) + ":" + one[2]
 }
 
 proc add(counts: Dict, key, time: Int) {
@@ -160,19 +220,22 @@ proc count(time: Int, at: Int, top: Int, calls: List) {
     }
     samples := samples + 1
     total := total + time
-    alloc p := place(at)
-    alloc chain := [p]
-    alloc spots := [at]
+    alloc chain := []
+    alloc spots := []
+    proc add_procs(address) {
+        for p in procs_at(address) {
+            append(chain, p)
+            append(spots, address)
+        }
+    }
+    add_procs(at)
+    alloc p := chain[0]
     # A few pieces of code of the runtime have no frame of their own. After a call out of
     # one, `top` can be a place in itself.
-    if p >= 0 and names[p][0] == "." and (length(calls) == 0 or calls[0] != top) and place(top - 1) != p {
-        append(chain, place(top - 1))
-        append(spots, top - 1)
+    if p >= 0 and names[p][0] == "." and (length(calls) == 0 or calls[0] != top) and procs_at(top - 1)[0] != p {
+        add_procs(top - 1)
     }
-    for c in calls {
-        append(chain, place(c - 1))
-        append(spots, c - 1)
-    }
+    for c in calls { add_procs(c - 1) }
     alloc i := 0
     alloc inner := true
     for at in spots {
@@ -275,7 +338,7 @@ proc proc_row(p): String {
     alloc alone := has_key(own, p) ? own[p] : 0
     alloc name := shown(int(p))
     if name != "<top-level>" {
-        name := f"{name}  ({line_name(find(line_at, starts[int(p)]))})"
+        name := f"{name}  ({has_key(first_line, p) ? first_line[p] : line_of_proc(starts[int(p)])})"
     }
     # What comes before the program itself is in nobody's calls.
     return f"{share(alone)}     {share(has_key(whole, p) ? whole[p] : alone)}  {name}"
