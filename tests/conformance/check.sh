@@ -108,3 +108,33 @@ conformance_backend() {
         conformance_program "$1" "$2" "$f"
     done
 }
+
+# run_many LIST [FOLDER]: runs the programs in a list (tests/run_many.omg says how it is written), several at a time, by
+# one program: hundreds of small ones that a shell starts take ten times as long on Windows.
+run_many() { "$OMG_NATIVE" tests/run_many.omg "$1" "$(test_jobs)" "${OMG_TEST_LIMIT:-600}" ${2:+"$2"} || fail "$1 is run"; }
+
+# run_of FOLDER: what it said is looked at next. Sets CONF_DIR and CONF_RC, and says how long it took.
+run_of() {
+    local seconds=0
+    CONF_DIR="$1" CONF_RC="none"
+    [ ! -e "$1/code" ] || read -r CONF_RC seconds < "$1/code"
+    CHECK_AT=$((SECONDS - seconds))
+}
+
+# not_as_expected FOLDER FILE...: a line for each of these programs of the corpus that said anything else than it should,
+# also on stderr. FOLDER has a folder for each, by its name.
+not_as_expected() {
+    local all="$1" f name expected actual errors
+    shift
+    for f in "$@"; do
+        name=${f##*/} name=${name%.omg}
+        run_of "$all/$name"
+        conf_text expected "${f%.omg}.expected"
+        actual="" errors="nothing ran"
+        [ ! -e "$CONF_DIR/out" ] || conf_text actual "$CONF_DIR/out"
+        [ ! -e "$CONF_DIR/err" ] || conf_text errors "$CONF_DIR/err"
+        if [ "$CONF_RC" != 0 ] || [ -n "$errors" ] || [ "$actual" != "$expected" ]; then
+            echo "$name: exit code $CONF_RC ${errors:0:300}"
+        fi
+    done
+}

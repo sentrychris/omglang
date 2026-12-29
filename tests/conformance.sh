@@ -41,18 +41,6 @@ work_for() {
     esac
 }
 
-# run_many LIST: runs them, several at a time, by one program: hundreds of small ones that a shell starts take ten times
-# as long on Windows.
-run_many() { "$OMG_NATIVE" tests/run_many.omg "$1" "$(test_jobs)" "${OMG_TEST_LIMIT:-600}" || fail "$1 is run"; }
-
-# run_of FOLDER: what it said is looked at next. Sets CONF_DIR and CONF_RC, and says how long it took.
-run_of() {
-    local seconds=0
-    CONF_DIR="$1" CONF_RC="none"
-    [ ! -e "$1/code" ] || read -r CONF_RC seconds < "$1/code"
-    CHECK_AT=$((SECONDS - seconds))
-}
-
 # corpus WAY LABEL: the whole corpus one way.
 corpus() {
     local way="$1" label="$2" f name all="$CONF_DIR"
