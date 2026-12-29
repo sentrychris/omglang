@@ -560,6 +560,10 @@ and of two runs:
 | 800 x 600 | 438 to 569 | 619 to 633 |
 | 1000 x 700 | 322 to 389 | 452 to 455 |
 
+A window that covers all of the screen is not put into the picture of the screen
+first, and large pictures lie in memory that the server shares with programs:
+[what that is worth](../../docs/engineering/2026-12-29-pictures-to-the-screen.md).
+
 With nothing to do it uses no processor time that could be measured in
 five seconds, and 5 MB of memory at 1024 x 768.
 
