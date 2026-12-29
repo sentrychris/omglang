@@ -73,6 +73,15 @@ L48. `process_confine()` ([ADR 45](../adr/0045-a-program-gives-up-its-rights.md)
 through C opened `/dev/urandom` each time, which fails then: it asks `getrandom` now. qemu-aarch64
 has no seccomp, so the filter for ARM is tried on GitHub's ARM machines only.
 
+### Byte lists have a type
+
+L49. `Bytes` ([ADR 13](../adr/0013-optional-types.md)) is for loops over pixels, samples and
+packets: write `px: Bytes` for the parameter, or `alloc px: Bytes := picture.px`. In a syntax tree
+`List` has the bits 32 and 256 now and `Bytes` 256 alone; in `EXPECT` 32 still means every list, so
+bytecode without `Bytes` is the same as before. `--check` knows for most builtins whether they give or
+take a list of bytes, and [tables.omg](../../tests/types/tables.omg) compares that with what
+they do.
+
 ## Next, in this order
 
 1. L37. Add types to the shared libraries in `tools/lib` and `tools/ui` and to

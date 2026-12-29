@@ -26,6 +26,7 @@ alloc names: [String] := []
 | Type | Values |
 | ---- | ------ |
 | `Bool` `Int` `Float` `String` `List` `Dict` `Proc` `None` | of that kind. A byte list is a `List` |
+| `Bytes` | a byte list, and no other list (added on 2026-12-29, see below) |
 | `Dog` | an object of the class or of one that extends it |
 | `[Int]` | a list, whose items are Ints. Also `[[Int]]`, `[Dog]` |
 | `{Int}` | a dict, whose values are Ints |
@@ -81,6 +82,20 @@ well.
   now; the syntax is kept free, and writing one is a SyntaxError.
 - **Type parameters** (`proc first(xs: [T]): T`). Left out until there is
   a need that `Any` does not cover. The syntax has room for them.
+
+## Bytes, added later
+
+`type_of` gives 5 for every list, so `List` could not say that a list is one of bytes. The back
+ends compile an item of a byte list to one load and four neighbours to a single one, but only
+when they are certain, and a picture that comes out of a dict or an object never was.
+`Bytes` tests that when the value is given or stored. It is part of `List`: a `Bytes`
+goes wherever a `List` or an `[Int]` may. In `EXPECT` it is the bit 256, behind those for the
+numbers of `type_of`; a program without it has the same bytecode as before. Making four bytes of
+a pixel into a number, changing it and putting it back took 34 ms for twenty pictures of
+640 by 480, and takes 18 ms with the type; through C 66 and 9 ms.
+
+It is not called `[Byte]`, because a list of small numbers is not a byte list, and what is written
+between brackets is not tested while the program runs.
 
 ## Consequences
 

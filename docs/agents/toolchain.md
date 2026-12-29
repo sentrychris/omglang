@@ -384,7 +384,7 @@ every run, so the back ends leave out the tests that it answers.
   callers give. Where they can give something else, `start` makes two variables
   of the parameter, in the program itself: `x`, which only the test looks at,
   and `__sure_x`, which everything after it works with. That is done for
-  numbers and Bools; a parameter that another proc captures stays one.
+  numbers, Bools and `Bytes`; a parameter that another proc captures stays one.
 
 **Whoever adds a way for a value to get somewhere has to say so here.** A new
 opcode without a case in `body()` makes it give up on the program (`lost`):

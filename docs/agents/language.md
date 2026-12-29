@@ -448,6 +448,7 @@ class Dog { proc speak(times: Int): String { return "woof" + times } }
 | Type | Values |
 | ---- | ------ |
 | `None` `Bool` `Int` `Float` `String` `List` `Dict` `Proc` | of that kind; a byte list is a `List` |
+| `Bytes` | a byte list, and no other list |
 | `Dog`, `zoo.Dog` | an object of the class, or of one that extends it |
 | `[Int]`, `{Int}` | a list of Ints; a dict whose values are Ints |
 | `Int?` | an Int or `none` |
@@ -463,6 +464,11 @@ class Dog { proc speak(times: Int): String { return "woof" + times } }
 - Nothing is converted: an Int is no `Float`, and a Bool is no `Int`.
 - Only the outside is tested while the program runs. `[Int]` tests that
   it is a list; that its items are Ints is only looked at by `--check`.
+- Write `Bytes` where a loop goes over many bytes, for a parameter (`px: Bytes`)
+  or a variable (`alloc px: Bytes := picture.px`): what comes out of a dict or
+  an object could be anything, and behind the test the compiler knows that it
+  is one. `b[i] | b[i + 1] << 8 | ...` is one load then, and
+  `b[i] := v & 255`, `b[i + 1] := v >> 8 & 255`, ... one store.
 - `omg --check` finds lines that cannot be right without running them,
   also where no types are written (`length(5)`, `"-" * 20`). It says
   nothing when it does not know.
