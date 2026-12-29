@@ -3558,17 +3558,38 @@ static void omg_dict_set_val(OmgDict *d, Value key, Value v) {
 }
 
 /* A dict from n keys and values that follow each other. It takes the
- * values over and lets go of the keys. */
+ * values over and lets go of the keys. When one does not fit the types of the class
+ * that is among them, omg_refuse() throws all of it away. */
+static struct { Value dict; Value *rest, *end; } omg_in_work;
+
 OMG_NOINLINE static Value omg_dict_build(Value *kv, int n) {
     OMG_MAY_SEARCH();
     Value d;
     d.tag = OMG_DICT;
     d.v.d = omg_dict_alloc();
-    for (int i = 0; i < n; i++) {
-        omg_dict_set_val(d.v.d, kv[2 * i], kv[2 * i + 1]);
-        omg_dec(kv[2 * i]);
+    for (Value *end = kv + 2 * n; kv < end; kv += 2) {
+        if (d.v.d->types | (kv[1].tag == OMG_DICT && kv[1].v.d->types)) {
+            omg_in_work.dict = d;
+            omg_in_work.rest = kv;
+            omg_in_work.end = end;
+        }
+        omg_dict_set_val(d.v.d, kv[0], kv[1]);
+        omg_in_work.end = NULL;
+        omg_dec(kv[0]);
     }
     return d;
+}
+
+/* A value does not fit where it was to go, or a class wants to go. */
+OMG_NORETURN static void omg_refuse(const char *fmt, const char *a, const char *b) {
+    char text[512];
+    snprintf(text, sizeof(text), fmt, a, b);
+    if (omg_in_work.end) {
+        for (Value *v = omg_in_work.rest; v < omg_in_work.end; v++) omg_dec(*v);
+        omg_in_work.end = NULL;
+        omg_dec(omg_in_work.dict);
+    }
+    omg_panic("TypeError", text);
 }
 
 /* === Classes ===
@@ -3665,7 +3686,7 @@ static void omg_misfit_error(const char *what, Value v) {
         [OMG_LIST] = "List", [OMG_BYTES] = "List", [OMG_DICT] = "Dict", [OMG_CLOSURE] = "Proc"
     };
     const char *name = v.tag == OMG_DICT ? omg_class_name(v.v.d) : NULL;
-    omg_panicf("TypeError", "%s, not %s", what, name ? name : names[v.tag]);
+    omg_refuse("%s, not %s", what, name ? name : names[v.tag]);
 }
 
 /* What d has that does not fit the types of the class c: the text of the type, or NULL. */
@@ -3683,14 +3704,34 @@ static const char *omg_types_bad(OmgDict *d, OmgDict *c, Value *found) {
     return NULL;
 }
 
+/* Does the class c ask all of its fields that `old` asks? One that extends it does. One that got its
+ * `__parent__` by hand has types of its own, or none. */
+static int omg_types_cover(OmgDict *c, OmgDict *old) {
+    OmgDict *types = omg_dict_in(old, "__types__"), *its = omg_dict_in(c, "__types__");
+    for (int i = 0; types && types != its && i < types->used; i++) {
+        const OmgDictEntry *t = &types->entries[i];
+        if (!t->key || t->val.tag != OMG_LIST) continue;
+        int at = its ? omg_dict_find_nh(its, t->key, t->klen, t->hash) : -1;
+        if (at < 0 || its->entries[at].val.tag != OMG_LIST) return 0;
+        const OmgList *tests = t->val.v.l, *more = its->entries[at].val.v.l;
+        if (more->len < tests->len) return 0;
+        for (int k = 0; k < tests->len; k++) {
+            if (tests->items[k].tag != OMG_LIST || more->items[k].tag != OMG_LIST || tests->items[k].v.l->len != 3 || more->items[k].v.l->len != 3) return 0;
+            const Value *a = tests->items[k].v.l->items, *b = more->items[k].v.l->items;
+            if (!omg_values_equal(a[0], b[0]) || !omg_values_equal(a[2], b[2])) return 0;
+        }
+    }
+    return 1;
+}
+
 /* Who has a Dog goes by the types of its fields. So it cannot become something else. */
 static void omg_stays_error(OmgDict *d) {
     const char *name = omg_class_name(d);
-    omg_panicf("TypeError", "a %s stays a %s, because its fields have types", name ? name : "Dict", name ? name : "Dict");
+    omg_refuse("a %s stays a %s, because its fields have types", name ? name : "Dict", name ? name : "Dict");
 }
 
 static void omg_types_stay(void) {
-    omg_panic("TypeError", "a class keeps the types of its fields");
+    omg_refuse("a class keeps the types of its fields", NULL, NULL);
 }
 
 /* While a value is made from its bytes, what does not fit is not an error yet. */
@@ -3708,7 +3749,7 @@ OMG_NOINLINE static void omg_types_store(OmgDict *d, const char *key, size_t kle
     int is_class = klen == 9 && memcmp(key, "__class__", 9) == 0;
     if (is_class && d->types & OMG_TYPED && !omg_types_later) {
         OmgDict *c = omg_dict_in(d, "__class__");
-        if (c && !(v.tag == OMG_DICT && omg_is_below(v.v.d, c))) omg_stays_error(d);
+        if (c && !(v.tag == OMG_DICT && omg_is_below(v.v.d, c) && omg_types_cover(v.v.d, c))) omg_stays_error(d);
     }
     int is_types = klen == 9 && memcmp(key, "__types__", 9) == 0;
     int is_own = klen == 16 && memcmp(key, "__static_types__", 16) == 0;
