@@ -105,7 +105,7 @@ assert_eq "SMTP" "21 right, 0 wrong" "$(cat "$W/smtp-tls.out")"
 assert_eq "SMTP that begins without TLS, and the older way to log in" "21 right, 0 wrong" "$(cat "$W/smtp-start.out")"
 for mood in "${MOODS[@]}" strip; do assert_eq "a server that is not as it should be: $mood" "$mood: right" "$(cat "$W/mood-$mood.out")"; done
 assert_eq "the postman fetches, sends, and does without a network" "52 right, 0 wrong" "$(cat "$W/postman.out")"
-assert_eq "somebody at the window" "91 right, 0 wrong" "$(cat "$W/window.out")"
+assert_eq "somebody at the window" "108 right, 0 wrong" "$(cat "$W/window.out")"
 assert_eq "mails of other programs, and the command mail" "23 right, 0 wrong" "$(cat "$W/hand.out")"
 assert_eq "the same with a server that can do less" "52 right, 0 wrong" "$(cat "$W/postman-less.out")"
 
