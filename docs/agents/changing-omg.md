@@ -171,6 +171,8 @@ minutes on four processors: suites run beside each other, except
 `conformance`, `parity`, `bench` and `rebuild`, which run after the rest
 because the first two use every processor themselves, `bench` measures,
 and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `tests/run.sh`.
+`tests/run.sh language` runs those for the language, `std/` and the toolchain, `tests/run.sh programs`
+the others. A suite for a new program also goes into the list `PROGRAMS` there.
 
 | Suite | Checks |
 | ----- | ------ |
@@ -291,6 +293,20 @@ commit it), with clang as `cc`, and run `tests/run.sh`.
 
 No job installs Rust. `codeql.yml` scans the code, Rust included; leave
 it alone.
+
+### Trying a branch on Windows, ARM and macOS
+
+Before a pull request, with your commits on a branch on GitHub (`bin/` need not be built):
+
+```sh
+scripts/try.sh                       # the suites for the language, on Windows and ARM
+scripts/try.sh --on windows kinds    # one suite on one system: linux, windows, arm, intel-mac, mac
+scripts/try.sh --read                # how it is getting on, and what failed
+```
+
+All tries share a few machines, one after the other, because pull requests need them too, and there is one
+Mac of each kind. So name the suites that you need. `intel-mac` is easier to get, but omg goes through C
+on it; `mac` is for machine code on ARM.
 
 ## Testing Windows and other systems from Linux
 
