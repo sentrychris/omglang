@@ -188,14 +188,18 @@ console disk. It does not exercise account creation.
 - What a field works out is recognised by the text of its script (`rules.omg`). Scripts
   that another program writes in another way are not known; then the window says that the
   fields have to be filled in by hand.
-- Left: keys on cards and sticks, fetching time stamps, lists of authorities for people,
-  what an author locks with a signature (FieldMDP), changing pages.
+- Pages: `bind.omg` writes a document anew ([decision 60](../adr/0060-pages-of-documents.md)), and
+  `bind_test --random` and `--damage` hunt. An object that is left behind by mistake makes the
+  file larger and can give away what was removed, so the test looks for objects that nothing leads to.
+- The dialog for signing says what a service for the time gets to know. No address is set by
+  default, and none should be.
+- Left: keys on cards and sticks, lists of authorities for people, changing what is on a page.
 
 ## What comes next
 
 Most useful first. None of it is begun unless it says so.
 
-1. `lex`, `yacc` and `m4`; more than one window and colours in `vi`; what is left of
-   PDF documents (G61).
+1. `lex`, `yacc` and `m4`; more than one window and colours in `vi`; keys on cards
+   for PDF documents (G61).
 2. What git still lacks ([the list](../../tools/git/README.md#what-is-not-there)):
    first the commit graph, which makes `log` fast in large repositories.
