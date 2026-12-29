@@ -256,6 +256,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/checksum.omg`](kernel/checksum.omg) | CRC-32C, with the processor's instruction for it where there is one, and the hash of names |
 | [`tools/os/kernel/fstree.omg`](kernel/fstree.omg) | The tree of **OMGFS 3**, in which everything about files is: finding, changing and removing items, blocks that are never written over, and the commit that makes all of it permanent |
 | [`tools/os/kernel/fsfree.omg`](kernel/fsfree.omg) | Which blocks of a volume are free, a bit for each, in groups that are read when they are needed |
+| [`tools/os/kernel/held.omg`](kernel/held.omg) | A volume as it was at one moment, for a program that reads all of it while others go on writing: [`fsck`](check/README.md) |
 | [`tools/os/kernel/fsents.omg`](kernel/fsents.omg) | What is known about files and directories, their names, and removing them in steps |
 | [`tools/os/kernel/fsdisk.omg`](kernel/fsdisk.omg) | OMGFS volumes as a whole: mounting, room, commits, and what happens when the disk refuses one |
 | [`tools/os/kernel/files.omg`](kernel/files.omg) | Open files with their pages in memory: reading ahead, writing to new blocks, and giving memory back |
@@ -264,6 +265,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/fat.omg`](kernel/fat.omg) | FAT32, FAT16 and FAT12, for disks that other systems use too: the order in which changes are written, long names, and directories, which are read when somebody looks into them |
 | [`tools/os/kernel/exfat.omg`](kernel/exfat.omg) | What is different on exFAT disks: the map of clusters in use, files in one piece, and entries that take several slots with a checksum |
 | [`tools/os/kernel/mount.omg`](kernel/mount.omg) | Partition tables (MBR with logical partitions, GPT), which volume is at which directory, and the task `sys/diskd`, which finishes the changes on FAT disks a second or so after the last one |
+| [`tools/os/kernel/remount.omg`](kernel/remount.omg) | Mounted volumes that nobody writes to any more, or again, and what is on the disk when somebody has repaired it meanwhile |
 | [`tools/os/kernel/crypt.omg`](kernel/crypt.omg) | Encrypted partitions as disks, `/dev/crypt`, and the system that waits for its password |
 | [`tools/os/kernel/aes.omg`](kernel/aes.omg) | AES-256-XTS, with the processor's instructions or without them |
 | [`tools/os/kernel/blockdev.omg`](kernel/blockdev.omg) | Disks and partitions as files (`/dev/sda`, `/dev/nvme0n1p2`), and what `/proc/partitions` and `/sys/block` say about them |
@@ -815,6 +817,8 @@ sdb1, 14 GiB, FAT32, HOLIDAY is at /media/HOLIDAY
 
 Partitions of other disks are listed by `lsdisk` and mounted only when somebody asks: `mount sda2` puts one below `/media`, `mount sda2 /data` at `/data`. An OMGFS partition can be mounted too, so one system can look into another one's disk. Disks are called `sda`, `sdb` and so on in the order in which they were found, NVMe disks `nvme0n1`, virtio disks `vda` and `vdb`, and their partitions as on Linux: `sda1`, `nvme0n1p1`. All programs find the files on such a disk by their paths, and those that make Linux's system calls can use `mount`, `umount2`, `statfs` and `sync`.
 
+`mount -o remount,ro /data` has nobody write to a volume any more, and `mount -o remount,rw /data` gives it back. As on Linux the first one is refused (`EBUSY`) while a file is open for writing. With `remount,ro,force`, which Linux does not know, it is taken all the same, and programs with such files get `EROFS`. While a volume with OMGFS is read-only in this way, root may write to its partition; afterwards the kernel goes on from what is there.
+
 What was changed is on the disk after `fsync`, when a program closes the file, after `sync`, and otherwise after a second or two without changes. From then on the disk is marked as in order and can be pulled out without `umount`. A program that is in one of its directories then is nowhere: whatever it looks for or makes there is an error, until it goes to another directory. If it is pulled out earlier, or the power fails, what was finished before stays, and no file gets a part of another one, but space can be left that belongs to no file. The system says when that may have happened, the next time it sees the disk, and `fsck.fat` or `fsck.exfat` on Linux or "Error checking" on Windows gives the space back; OMG OS cannot do that itself.
 
 What FAT cannot do, or does differently: a file has less than 4 GiB, but with exFAT it can fill the disk. `HOLIDAY` and `holiday` are the same name. A name cannot have any of `\ : * ? " < > |` in it or a dot or space at its end, and has up to 255 characters. The only permission is whether a file can be written to, and files have no owners: all of the disk belongs to who owns the directory where it is mounted. That is root, until root gives it to somebody with `chown`. A program's local socket cannot have its name there, and there are no links. Times are taken to be in UTC, because the clock of the PC is. exFAT says how far a time is off from UTC, and that is heeded.
@@ -886,6 +890,8 @@ bin/omg tools/os/image.omg get omgos.img notes.txt
 bin/omg tools/os/image.omg link omgos.img hello bin/hi
 bin/omg tools/os/image.omg check omgos.img
 ```
+
+`check` is for scripts: it says what is wrong. To see what that means for the files, and to repair it, there is [`fsck`](check/README.md), on OMG OS and here: `bin/omg tools/os/check/fsck.omg omgos.img`.
 
 Disks and images with OMGFS 2, from before December 2026, cannot be read any more. They are refused with a message and not changed. Build a new one, and take files out of the old one with an `image.omg` of that time.
 
