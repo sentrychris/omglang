@@ -43,7 +43,28 @@ Type a line of a program to run it, `help` for more, or `exit` to leave.
 ```
 
 This is the place to find out what something does. The arrow keys bring back what you typed
-before, Tab completes a name, and `exit` leaves.
+before, Tab completes a name, and `exit` leaves. `help round` tells you about `round`, and outside,
+`omg --doc` does:
+
+```console
+$ omg --doc round
+round(x)
+  (built in: Numbers)
+
+  Rounds to the nearest whole number; a half goes to the even one.
+
+  This is banker's rounding: `round(2.5)` is 2 and `round(3.5)` is 4.
+
+  x  A number.
+
+  Gives:  An int.
+
+      emit round(2.4)               # → 2
+      emit round(2.5)               # → 2
+      emit round(3.5)               # → 4
+
+  See also: floor, ceil
+```
 
 ## A program
 

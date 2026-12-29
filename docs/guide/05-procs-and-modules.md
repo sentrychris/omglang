@@ -141,7 +141,8 @@ emit time.days_between(time.date(2026, 1, 1), time.date(2026, 12, 25))      # 35
 ```
 
 [All of them are here](../std/README.md). It is worth reading that page once: what a program
-needs is often there already.
+needs is often there already. `omg --doc time` lists what is in one, and `omg --doc days` everything that
+has to do with days.
 
 Your own files are modules as well. Here is one:
 
@@ -164,6 +165,17 @@ And here a program in the same folder that uses it:
 import "shapes.omg" as shapes
 
 emit f"{shapes.circle(2) + shapes.square(3):.1} square metres"     # 21.6 square metres
+```
+
+A comment right above a proc says what it is for, to whoever reads the file and to whoever asks:
+
+```console
+$ omg --doc shapes.omg circle
+shapes.circle(radius)
+
+  How large a circle is.
+
+  import "shapes.omg" as shapes        # line 5
 ```
 
 The path is seen from the file that has the `import` in it. The name behind `as` is yours to
