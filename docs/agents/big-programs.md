@@ -405,7 +405,8 @@ of it. Use it for new programs instead of drawing buttons by hand.
 ## Desktop applications: `tools/apps/`
 
 Programs for everyday work, on the toolkit: the text editor in
-[`edit/`](../../tools/apps/edit/README.md), the terminal in
+[`edit/`](../../tools/apps/edit/README.md), the editor for projects in
+[`code/`](../../tools/apps/code/README.md), the terminal in
 [`term/`](../../tools/apps/term/README.md) and the file manager in
 [`files/`](../../tools/apps/files/README.md). Their READMEs say what each
 file is for.
@@ -431,7 +432,9 @@ file is for.
 - The spreadsheet (`sheets/`) is a window over [`tools/sheet/`](../../tools/sheet/README.md), which has the cells,
   formulas and files. Cells change only through a `Work` of `book.omg`, or undo and the working out miss it. What a
   reader of files skips has to be counted (`strange.add`), so that people are told before it is lost.
-- Suites: `tests/run.sh edit term files settings sheet`.
+- `code/` is `edit/` with a project around it: a change of `edit/editor.omg` or `edit/syntax.omg` is
+  one of both, so run the suite `code` as well.
+- Suites: `tests/run.sh edit code term files settings sheet`.
 
 ## Desktop: `tools/desktop/`
 

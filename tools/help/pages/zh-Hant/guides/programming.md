@@ -1,4 +1,4 @@
-<!-- Translated from English page f7b4ce4e. -->
+<!-- Translated from English page 7a98ea17. -->
 
 # 編寫程式
 
@@ -52,6 +52,8 @@
 - 單獨使用`omg`可以逐行嘗試
 - `omg --profile hello.omg`說明時間花在哪裡
 - `omg --test tests`執行測試：參見[omg](../commands/omg.md)
+
+由多個檔案組成的程式可以用[OMG Code](../programs/code.md)編寫。它在您編寫時就指出錯誤，還能逐行偵錯程式。
 
 ## 桌面程式
 
