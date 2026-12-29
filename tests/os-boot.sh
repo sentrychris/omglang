@@ -334,13 +334,13 @@ assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps uused upids ufull useals usplice umore ulog utty ulend uattrs uatimes uhandles upath uopen2 urseq; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps uused upids ufull useals usplice umore ulog utty ulend uattrs uatimes uhandles upath uopen2 urseq utmpfs; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "52 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "53 files" "$osb_build"
 
 # With one that looks after hardware, for that of osb_part_acpi, and one that leaves
 # something behind for the firmware, for osb_part_uefi.
@@ -3098,6 +3098,7 @@ osb_last() {
         uhandles*) echo "handles done" ;;
         upath*) echo "names done" ;;
         uopen2*) echo "ways done" ;;
+        utmpfs*) echo "mounts done" ;;
         urseq*) echo "pieces done" ;;
         *) echo "the end" ;;
     esac
@@ -3228,6 +3229,9 @@ wait
 wait
 (osb_same open2_disk "uopen2 /d" 2 -cpu max) &
 (osb_same open2_shm "uopen2 /dev/shm" 2 -smp 2) &
+(osb_same tmpfs_one "utmpfs /d" 2 -smp 2) &
+(osb_same tmpfs_others "utmpfs /d /bin/upath" 1) &
+wait
 (osb_same rseq_one urseq 1) &
 (osb_same rseq_four urseq 3 -M q35 -cpu max -smp 4) &
 wait
@@ -3268,6 +3272,11 @@ for osb_p in handles path open2; do
         assert_eq "no fault was the kernel's: u$osb_p ${osb_n#*:}" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$osb_log")"
     done
 done
+osb_log="$OSB_W/tmpfs_one.log"
+assert_eq "directories in memory as on Linux: utmpfs /d, 2 times" "$(cat tests/fixtures/os/utmpfs.expected{,})" "$(osb_shown "utmpfs /d")"
+assert_eq "no fault was the kernel's: utmpfs /d" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$osb_log")"
+osb_log="$OSB_W/tmpfs_others.log"
+assert_eq "and in such a directory all of upath" "$(cat tests/fixtures/os/upath.expected; printf 'it = 0\nout = 0\nmounts done\n')" "$(osb_shown "utmpfs /d /bin/upath")"
 cp tests/fixtures/os/urseq.expected "$OSB_W/urseq.linux"
 osb_as_linux urseq rseq_one:1 rseq_four:3
 osb_as_linux uowntime owntime_one:2 owntime_two:2
