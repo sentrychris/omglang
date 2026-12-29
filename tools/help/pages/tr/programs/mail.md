@@ -1,4 +1,4 @@
-<!-- Translated from English page 93abe6ba. -->
+<!-- Translated from English page c6ba4d26. -->
 
 # E-posta
 
@@ -19,6 +19,10 @@ arayın.
 
 “Dosya” menüsünde her hesabın ayarları ve “Başka bir hesap…” bulunur.
 
+Aynı hesaba başka adreslere yazılmış e-postalar da geliyorsa, bu adresleri hesabın ayarlarında “Diğer adresleriniz” alanına
+yazın. O zaman yazarken “Kimden” alanında seçilebilirler ve bir yanıt, e-postanın yazıldığı adresten gider. Sağlayıcınızın
+buna izin vermesi gerekir.
+
 ## Okumak
 
 Solda, okumadığınız e-postaların sayısıyla birlikte klasörler vardır. Seçtiğiniz e-posta listenin altında gösterilir ve bir
@@ -33,10 +37,19 @@ saniye sonra okunmuş sayılır.
 - `Shift` ya da `Ctrl` ile tıklamak birkaçını seçer. Onları bir klasöre sürükleyebilirsiniz
 - `F5`: yeni e-postalara bakar. Kendiliklerinden de gelirler
 
-“Ara”, siz yazarken adları, adresleri ve konuları bulur. `Enter` ile sunucu e-postaların metinlerine de bakar.
+“Ara”, siz yazarken adları, adresleri ve konuları bulur. `Enter` e-postaların metinlerinde de arar, önce bu bilgisayarda,
+sonra sunucuda. Bütün sözcüklerin e-postada bulunması gerekir. Yan yana duran sözcükler tırnak içine yazılır: `"cup of tea"`.
 
 Açtığınız e-postalar ve son 30 günün e-postaları bu bilgisayardadır ve ağ olmadan okunabilir. Bu arada onlarla yaptıklarınız
 daha sonra sunucuda da yapılır.
+
+## Yeni e-postaları ayırmak
+
+“Dosya” menüsündeki “Yeni e-postalar için kurallar…” yeni e-postaları klasörlere koyar, okundu olarak işaretler ya da onlara
+yıldız verir. Bir kural gönderenden, alıcıdan ya da konudan sözcükler içerir ve uyan ilk kural geçerli olur. “E-posta”
+menüsündeki “Bunun gibi e-postaları ayır…”, gösterilen e-postanın göndereniyle bir kural başlatır.
+
+Kurallar e-posta programı çalıştığı sürece işler. Gelen kutusuna geri aldığınız bir e-posta orada kalır.
 
 ## Davetler
 
