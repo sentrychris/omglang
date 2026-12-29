@@ -131,6 +131,15 @@ proc now_of(s, name) {
     return s.items[name].trouble ? none : said
 }
 
+# What was changed here cannot be sent any more, since the server lets nobody write into this
+# calendar. What it has takes the place of it, but nobody shall lose it without a word.
+proc unsent(s, r, name) {
+    s.lay_aside(name)
+    append(r.trouble, {name: name, why: not_allowed(s)})
+    return none
+}
+proc not_allowed(s) { return say.fill("the server {1} does not allow it", [dav.host_of(s.address())]) }
+
 # The server has this now: what does that mean for us?
 proc settle(s, state, name, href, etag, theirs, r) {
     for turn in 0..TURNS {
@@ -145,6 +154,8 @@ proc settle(s, state, name, href, etag, theirs, r) {
             return none
         }
         if now_of(s, name) != ours { continue }
+        # changed here, where it can only be read
+        if s.readonly and ours != none and ours != was { if known { unsent(s, r, name) } else { s.lay_aside(name) } }
         # there is a file, and nobody can read it. Perhaps somebody can repair it
         if ours == none and file_info(path.join(s.dir, name)) != none { s.put_away(name) }
         s.put(name, new)
@@ -281,9 +292,9 @@ proc up(s, d, state, r) {
         if ours == none or has_key(state.items, name) and (state.items[name].bad or state.was(name) == ours) { continue }
         if s.readonly {
             if has_key(state.items, name) {
-                s.put_away(name)
+                unsent(s, r, name)
                 again(name)
-            }
+            } else { append(r.trouble, {name: name, why: not_allowed(s)}) }
             continue
         }
         if not is_there(s) { return none }
@@ -353,13 +364,16 @@ proc account(a, d, still) {
         alloc here := {}
         for s in store.all(kind) { if s.account == a.id { here[place_of(s.address())] := s } }
         for x in found[kind] {
-            # one that is only for tasks is none for us
-            if kind == "calendars" and length(x.sorts) > 0 and not ("VEVENT" in x.sorts) { continue }
+            # one that is only for notes, or for when somebody is busy, is none for us
+            alloc takes := [n for n in ["VEVENT", "VTODO"] if n in x.sorts]
+            if kind == "calendars" and length(x.sorts) > 0 and takes == [] { continue }
+            if length(takes) == 2 { takes := [] }
             alloc key := place_of(x.url)
             if not has_key(here, key) {
                 if key in without { continue }
                 alloc about := {name: x.name, account: a.id, address: x.url, readonly: x.readonly, there: {name: x.name, color: x.color}}
                 if x.color != "" { about.color := x.color }
+                if takes != [] { about.takes := takes }
                 store.make(kind, about)
                 append(out.added, x.name)
                 continue
@@ -373,6 +387,7 @@ proc account(a, d, still) {
             if x.color != "" and store.text(had, "color", "") != x.color { new.color := x.color }
             if s.readonly != x.readonly { new.readonly := x.readonly }
             if s.is_lost() { new.lost := none }
+            if (has_key(s.about, "takes") ? s.about.takes : []) != takes { new.takes := takes == [] ? none : takes }
             if s.address() != x.url { new.address := x.url }
             if new != {} { s.set_about({**new, there: {name: x.name, color: x.color}}) }
         }
@@ -394,13 +409,23 @@ proc place_of(address) { try { return dav.key_of(dav.folder(address)) } except e
 
 # === calendars that are published as a file ==================================
 
+# say: "this address wants a name and a password. Such a calendar has to be added as an account"
+alloc NAMED := "this address wants a name and a password. Such a calendar has to be added as an account"
+
 proc feed_address(text) {
     alloc t := str.trim(text)
     for old in ["webcal://", "webcals://"] { if str.starts_with(str.to_lower(t), old) { t := "https://" + t[length(old):] } }
+    # many are still written down like this, and nearly all of them can do better
+    if str.starts_with(str.to_lower(t), "http://") and not (dav.host_of(t) in dav.HERE) { t := "https://" + t[7:] }
     return str.contains(t, "://") ? t : "https://" + t
 }
+# A password in the address would be in a file, and wherever the address is shown.
+proc no_password(address) {
+    if dav.apart(address).user != "" { raise("DavServer", say.of(NAMED)) }
+    return none
+}
 proc calendar_in(d, a) {
-    if a.status == 401 { raise("DavServer", say.of("this address wants a name and a password. Such a calendar has to be added as an account")) }
+    if a.status == 401 { raise("DavServer", say.of(NAMED)) }
     d.good(a)
     alloc cals := [c for c in ical.read(a.body) if c.name == "VCALENDAR"]
     # an error of a server that comes as a page must not empty the calendar
@@ -413,10 +438,14 @@ proc calendar_in(d, a) {
 }
 proc name_in(cal) { return ical.text_in(ical.value(cal, "X-WR-CALNAME", ical.value(cal, "NAME", ""))) }
 # What a calendar there is called, "" when it does not say.
-proc published(d, address) { return name_in(calendar_in(d, d.ask("GET", address, [], none))) }
+proc published(d, address) {
+    no_password(address)
+    return name_in(calendar_in(d, d.ask("GET", address, [], none)))
+}
 # Fetches it, if it has changed, with a Dav that has no password. A name in it is returned as `name`.
 proc feed(s, d) {
     alloc r := {down: 0, up: 0, trouble: [], name: ""}
+    no_password(s.address())
     alloc state := State(s)
     alloc a := d.ask("GET", s.address(), [["If-None-Match", state.token == "" ? none : state.token], ["If-Modified-Since", state.mark == "" ? none : state.mark]], none)
     if a.status == 304 { return r }
@@ -428,16 +457,25 @@ proc feed(s, d) {
         for x in store.events_in(a.body) {
             alloc name := store.file_name(x.uid, s.kind)
             there[name] := true
-            if has_key(s.items, name) and s.items[name].text == x.text { continue }
+            alloc sum := crypto.sha256_hex(x.text)[:32]
+            alloc known := has_key(state.items, name) ? state.items[name].etag : ""
+            state.items[name] := {href: "", etag: sum, bad: false, sent: false}
+            if has_key(s.items, name) {
+                alloc now := s.items[name].text
+                if now == x.text { continue }
+                # somebody has changed it here
+                if known != "" and crypto.sha256_hex(now)[:32] != known { s.lay_aside(name) }
+            }
             s.put(name, x.text)
             r.down += 1
         }
         for name in dict_keys(s.items) {
             if not has_key(there, name) {
-                s.remove(name)
+                s.put_away(name)
                 r.down += 1
             }
         }
+        for name in dict_keys(state.items) { if not has_key(there, name) { dict_delete(state.items, name) } }
         return none
     })
     state.token := a.header("etag") ?? ""
