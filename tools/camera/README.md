@@ -96,8 +96,8 @@ These have all been tried with a camera that is a program, `tests/fixtures/os/us
 
 - It takes photos, and records no films. For that it needs an encoder that is fast enough.
 - H.264 and other films out of a camera are not read. Cameras that have them send JPEGs too.
-- Transfers that keep time need a controller for USB 3 (xHCI), which computers have had for some ten
-  years. On older ones only cameras with a bulk endpoint can work.
+- Computers from before USB 3 have less time to give away for transfers like these. Where there is not
+  enough for a size, the camera is told to send less: fewer pictures, or smaller ones.
 - Cameras in newer notebooks that are not on USB but on MIPI (Intel's IPU6) have no driver.
 - Any program of a user who is in the group `plugdev` can use the camera, as on Linux. Nothing on the
   bar says so yet; the light next to the camera, if it has one, is switched by the camera.
