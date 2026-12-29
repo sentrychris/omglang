@@ -62,6 +62,8 @@ larger changes are listed; the pull requests have the rest.
   compared with those of LibreOffice over 3,033 of its test documents: 95 of 100 have as many. No file of
   it has been opened in Word.
   - Carlito and Caladea come with it, fonts as wide as Calibri and Cambria (3 MB).
+- At the first start of OMG OS, Enter after the name goes on to the password. It made the user at once,
+  without a password and without a word.
 - G70, first part. The word processor keeps comments and suggested changes of `.docx` and `.odt`, and
   makes them: a menu "Review", a list beside the pages, `F8` from one to the next, accept or refuse one or
   all. Paper and PDF show suggestions only when the user wants that. What a file has no place for is said

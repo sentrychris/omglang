@@ -117,8 +117,8 @@ display or a screen reader every day, and one reader for each language.
 - [OMGFS 3](../../tools/os/OMGFS.md) allows 255 bytes in a name.
   [Packages](../../tools/pkg/names.omg) keep their own limits of 40 bytes
   for a package or program and 56 for each part of a path.
-- The whole system takes about 560 MiB. Its disk has 768 MiB, and the installer
-  wants about 1.1 GB, because it keeps room for a second system. Tests that
+- The whole system takes about 700 MB. Its disk has 1024 MiB, and the installer
+  wants about 1.5 GB, because it keeps room for a second system. Tests that
   install need disks larger than that: on a smaller one the installer does not
   go on, and the test only says that the next page never came.
 
