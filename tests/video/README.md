@@ -92,9 +92,24 @@ The others are mostly in what is only for damaged films or for several processor
 two fields, all kinds of motion, both scans and both tables of codes, matrices, vectors that hide errors. `old` is
 MPEG-1. 14 are checked in (`2-SEED.pk`, `1-SEED.pk`: each picture with its length in front), and `sums.txt` has the Adler-32
 of each picture, all three planes one after the other. The standard leaves open how exactly the transform is
-rounded. This decoder has the result of ffmpeg's `-idct faani`, which calculates with fractions; 1,000 random
-films were the same, sample for sample, once that rounds to the nearest number. Of 500 small mistakes in the
-decoder, 399 changed one of 181 films, or stopped it, and these 14 notice all of those. `mpeg2_test.omg` also decodes damaged films twice, with
+rounded, so two right decoders differ a little. This one was therefore compared in four ways:
+
+- **The transform alone, with the exact formula**: `python3 mpeg2/exact.py` follows IEEE 1180, which says how good
+  a transform has to be. It is never more than 1 beside, for about one sample in a thousand; the mean square error is 0.0011,
+  and 0.02 are allowed. `mpeg2_test.omg` looks that the decoder's quicker way has the same results as the sums in there.
+- **Films of an encoder, with ffmpeg 6.1.1 as it is** (`-idct faani`, which calculates with fractions): eight films of
+  ffmpeg's encoder, 800 pictures. No sample is more than 2 beside, and at most 0.24 % differ at all. The same holds for
+  three real recordings of television from ffmpeg's test files (`scte20.ts`, `mpeg2_field_encoding.ts`, `mp3ac325-4864-small.ts`,
+  246 pictures), but for two pictures of which a part is missing: each decoder fills holes in its own way.
+- **Random films, with ffmpeg repaired in three places**, but with its own transform: 240 films, 1,853 pictures, no
+  sample more than 1 beside. Random films go to limits that encoders stay away from, and there ffmpeg 6.1.1 does not do
+  what the standard says: it does not limit the numbers of a block to -2048 to 2047, does not leave a 0 as it is in
+  MPEG-1, and takes vectors in whole samples for halves where a B picture of MPEG-1 leaves out squares. As it is, it differs
+  a lot in such films. Nobody has told its makers.
+- **Random films, with this repaired ffmpeg and our own transform in it**, written plainly: 1,000 films, all the same. That
+  finds every mistake outside of the transform, and says nothing about the transform.
+
+`sums.txt` comes from the last of these. Of 500 small mistakes in the decoder, 399 changed one of 181 films, or stopped it, and these 14 notice all of those. `mpeg2_test.omg` also decodes damaged films twice, with
 others in between: the same must come out.
 
 ## Recordings
@@ -111,7 +126,7 @@ packets with their times, length and sum, and the sums of the pictures.
 | `subtitles.ts` | MPEG-2 with the subtitles of television |
 
 `ts_test.omg FOLDER` compares them, jumps in them, and reads 60 of which pieces are lost, wrong or too many. `--make FILE`
-writes what it finds, which was compared with ffprobe and ffmpeg.
+writes what it finds, which was compared with ffprobe and ffmpeg (for MPEG-2 with the one that has our transform, see above).
 
 ## VP8
 
