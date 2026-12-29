@@ -85,10 +85,6 @@ proc _of_program(trace: String): [String] {
 # Is this an answer, as handlers give it?
 proc _is_answer(v): Bool { return type_of(v) == 6 and has_key(v, "status") }
 
-# Where a socket has its place in the list of connections. Handles of sockets count from 65536 on,
-# and that many empty places would be looked at in every turn.
-proc _place(h: Int): Int { return h & 0xFFFF }
-
 # Whose connection it is, for counting: the address without its port. Somebody with IPv6 has
 # 2^64 addresses, so there the first half counts. "" for this computer itself.
 proc _whose(peer: String): String {
@@ -153,7 +149,7 @@ class Loop {
         self.on_error := none
         self.listener := none
         self.port := self.o.port        # the real one, once it listens
-        self.conns := []                # by _place(handle); none where there is none
+        self.conns := {}                # by their handles, which can be any numbers
         self.nconns := 0
         self.whose := _whose            # (a test puts something else here)
         self.addresses := {}            # how many connections each has
@@ -232,7 +228,7 @@ class Loop {
         c.deadline := 0
         self._let_go(c)
         try { tcp_close(c.h) } except _ { }
-        self.conns[_place(c.h)] := none
+        dict_delete(self.conns, c.h)
         self.nconns -= 1
         if c.whose != "" {
             self.addresses[c.whose] -= 1
@@ -262,9 +258,18 @@ class Loop {
         c.left := 0
     }
 
+    proc _at(h: Int): Connection? { return has_key(self.conns, h) ? self.conns[h] : none }
+
+    # All connections, for a walk on the way of which some may be closed.
+    proc _all(): List {
+        alloc all := []
+        for _, c in self.conns { append(all, c) }
+        return all
+    }
+
     # The connection a request arrived on, if it is still there and still on that request.
     proc of(req: Dict): Connection? {
-        alloc c := _place(req.conn) < length(self.conns) ? self.conns[_place(req.conn)] : none
+        alloc c := self._at(req.conn)
         return c == none or c.serial != req.serial ? none : c
     }
 
@@ -892,8 +897,8 @@ class Loop {
     # to close when there are too many.
     proc _oldest(whose: String): Connection? {
         alloc oldest := none
-        for c in self.conns {
-            if c == none or c.state != HEAD or c.started != 0 or length(c.inbuf) > 0 or whose != "" and c.whose != whose { continue }
+        for _, c in self.conns {
+            if c.state != HEAD or c.started != 0 or length(c.inbuf) > 0 or whose != "" and c.whose != whose { continue }
             if oldest == none or c.since < oldest.since { oldest := c }
         }
         return oldest
@@ -940,8 +945,7 @@ class Loop {
             if spare != none { self.close(spare) }
             alloc c := Connection(h, peer, whose, self.o.tls == none ? none : self.o.tls.engine(), self.now)
             c.deadline := self.now + (c.tls == none ? self.o.idle_timeout_ms : self.o.header_timeout_ms)
-            loop length(self.conns) <= _place(h) { append(self.conns, none) }
-            self.conns[_place(h)] := c
+            self.conns[h] := c
             self.nconns += 1
             if whose != "" { self.addresses[whose] := has_key(self.addresses, whose) ? self.addresses[whose] + 1 : 1 }
             self.accepted += 1
@@ -967,7 +971,7 @@ class Loop {
         self.draining := true
         self.last_look := true
         self.drain_deadline := self.now + within_ms
-        for c in self.conns { if c != none { c.close_after := true } }
+        for _, c in self.conns { c.close_after := true }
         return true
     }
 
@@ -975,8 +979,8 @@ class Loop {
     # about to, and gets a moment.
     proc _close_idle() {
         self.last_look := false
-        for c in self.conns {
-            if c == none or c.state != HEAD or c.started != 0 { continue }
+        for c in self._all() {
+            if c.state != HEAD or c.started != 0 { continue }
             if c.served > 0 {
                 self.close(c)
             } elif c.deadline > self.now + FIRST_MS {
@@ -993,7 +997,7 @@ class Loop {
     # Close everything, now.
     proc halt() {
         self._stop_listening()
-        for c in self.conns { if c != none { self.close(c) } }
+        for c in self._all() { self.close(c) }
         self.running := false
         self.draining := false
         return true
@@ -1038,8 +1042,7 @@ class Loop {
         alloc writes := []
         alloc wake := now + (max_wait < 0 ? 3_600_000 : max_wait)
         alloc idle := false
-        for c in self.conns {
-            if c == none { continue }
+        for _, c in self.conns {
             if c.want_read { append(reads, c.h) }
             if c.want_write { append(writes, c.h) }
             if c.started == 0 { idle := true }
@@ -1066,19 +1069,19 @@ class Loop {
             if h == self.listener {
                 knocks := true
             } else {
-                alloc c := self.conns[_place(h)]
+                alloc c := self._at(h)
                 if c != none { self._readable(c) }
             }
         }
         for h in got[1] {
-            alloc c := self.conns[_place(h)]
+            alloc c := self._at(h)
             if c != none and c.want_write { self._pump(c) }
         }
         if length(self.ready) > 0 {
             alloc again := self.ready
             self.ready := []
             for h in again {
-                alloc c := self.conns[_place(h)]
+                alloc c := self._at(h)
                 if c != none and c.state <= CHUNKED {
                     self._process(c)
                     if c.eof and c.state <= CHUNKED { self.close(c) }
@@ -1089,7 +1092,7 @@ class Loop {
         # Last, so that nobody gets the handle of a connection that was just looked at.
         if knocks and self.listener != none { self._accept() }
         if now >= wake {
-            for c in self.conns { if c != none and c.deadline > 0 and c.deadline <= now { self._expire(c) } }
+            for c in self._all() { if c.state != CLOSED and c.deadline > 0 and c.deadline <= now { self._expire(c) } }
             if length(self.timers) > 0 { self._run_timers() }
         }
         return self.running
