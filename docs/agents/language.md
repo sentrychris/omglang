@@ -820,9 +820,11 @@ the thing called `name` in a folder that `open_dir` has opened. See
 | `file_set_owner(p, uid, gid)` | whom a file belongs to; `-1` leaves one of them; a link itself, not what it leads to. Returns `none`. Not allowed, not there, or on Windows: ValueError |
 | `chmod(p, mode)` | permission bits as an Int (`0o755`, or `493`); Windows only checks the file exists |
 
-There is no `write_file`: open, write, close. A full disk is a
-ValueError from `file_write` or `file_close` (C writes some of it only
-then, and folders of other computers and devices take a file or refuse
+There is no `write_file`: open, write, close. What `file_write` returned
+from is in the file, for every program that looks, before `file_close`
+and also when that never comes. A full disk is a
+ValueError from `file_write` or `file_close` (folders of other computers
+and devices take a file or refuse
 it at the end: whoever moves a file must not delete the old one when
 `file_close` raises; the handle is closed all the same), and from `emit` and `print`; a program that catches nothing ends
 with exit code 1. In JavaScript output `emit` does not raise it, but the
