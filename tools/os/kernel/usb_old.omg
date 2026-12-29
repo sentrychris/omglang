@@ -21,6 +21,8 @@
 # Each brings the same set of procs, which the ones under "Which Kind" choose from. A piece
 # has a place in the ring of its endpoint, and that is all they have to know.
 #
+# Sound and webcams, whose packets have their moment, are in old_iso.omg.
+#
 # None of these controllers sends its interrupts as messages, so the timer looks at them, and
 # whoever waits for a transfer (xhci_poll).
 
@@ -48,7 +50,10 @@ alloc UO_STATUS        := 3
 
 alloc UO_PLACES_MOST   := 64
 alloc UO_ADDRESS_US    := 1_000_000
-alloc UO_LOAD_MOST     := 800             # microseconds of a millisecond, for interrupts
+# Microseconds of a millisecond for what is moved at a certain time, so that the rest gets
+# its turn: at 480 Mbit/s, and at 12.
+alloc UO_LOAD_MOST     := 800
+alloc UO_SLOW_LOAD_MOST := 900
 
 alloc UR_SET_ADDRESS   := 5
 alloc UR_CLEAR_BUFFER  := 8               # of a hub that translates
@@ -89,8 +94,20 @@ alloc OldEnd := __layout({
 
     page: 8, hard: 8, rows: 8, setups: 8,
     level: 4, branch: 4, load: 4,           # its place in the timetable
-    spare: 8,                               # memory for packets that lie on two pages (uhci.omg)
-    kept: 4, kept_since: 4                  # a place that must stay empty for a moment, + 1
+    spare: 8, spare_size: 4,                # memory for packets that lie on two pages (uhci.omg),
+                                            # and for more rows
+    lent: 8, lent_each: 4,
+    stride: 4,                              # from one row to the next
+    kept: 4, kept_since: 4,                 # a place that must stay empty for a moment, + 1
+    mask: 4,                                # in which eighths of a millisecond it is (ehci.omg)
+
+    # For old_iso.omg, in the controller's time: ms, or 1/8 ms with EHCI.
+    due: 8,                                 # when the next packet is to be moved,
+    step: 4,                                # how long from one to the next,
+    phase: 4,                               # and what is left when `due` is divided by that
+    ahead: 4,                               # how far in the future one can be
+    held: 4,                                # it is being stopped, so nothing new is to begin
+    late: 8                                 # until then the controller has old ones to give up
 })
 
 alloc OldPiece := __layout({
@@ -98,7 +115,8 @@ alloc OldPiece := __layout({
     what: 4,
     len: 4,
     toggle: 4,
-    last: 4                                 # of its transfer
+    last: 4,                                # of its transfer
+    when: 8                                 # its time (old_iso.omg)
 })
 
 # What a controller of this kind has besides the fields of xhci.omg, in HC_OWN.
@@ -114,7 +132,8 @@ alloc OldHost := __layout({
     loads: 8,                               # how much of each is taken (32 x 4 bytes), and for
                                             # ehci.omg of each eighth of it (32 x 8)
     idle: 4,                                # how long there was nothing to do
-    small: 4                                # has slower neighbours (ehci.omg)
+    small: 4,                               # has slower neighbours (ehci.omg)
+    time: 8, looked: 8                      # its clock, and the tick when that was read
 })
 
 alloc uo_left          := 0               # what uo_seen says besides: bytes that did not come
@@ -134,6 +153,7 @@ proc uo_kind(e) {
 # Make the memory of a new endpoint ready. It is not on any list yet.
 proc uo_open(e) {
     alloc kind := uo_kind(e)
+    if OldEnd(e).kind == 1 { return oi_open(e) }
     if kind == UO_EHCI { return eh_open(e) }
     if kind == UO_OHCI { return oh_open(e) }
     return uh_open(e)
@@ -173,6 +193,7 @@ proc uo_seen(e, place) {
 # The row of a piece is not needed any more.
 proc uo_clear(e, place) {
     alloc kind := uo_kind(e)
+    if OldEnd(e).kind == 1 { return oi_clear(e, place) }
     if kind == UO_EHCI { return eh_clear(e, place) }
     if kind == UO_OHCI { return 0 }
     return uh_clear(e, place)
@@ -192,6 +213,7 @@ proc uo_skipped(e) {
 proc uo_unlist(e) {
     alloc kind := uo_kind(e)
     if OldEnd(e).listed == 0 { return 1 }
+    if OldEnd(e).kind == 1 and kind != UO_OHCI { return oi_unlist(e) }
     if kind == UO_EHCI { return eh_unlist(e) }
     if kind == UO_OHCI { return oh_unlist(e) }
     return uh_unlist(e)
@@ -203,7 +225,9 @@ proc uo_list(e) {
     alloc kind := uo_kind(e)
     if e.listed == 0 {
         e.listed := 1
-        if kind == UO_EHCI {
+        if e.kind == 1 and kind != UO_OHCI {
+            # Each packet is in a list by itself.
+        } elif kind == UO_EHCI {
             eh_list(e)
         } elif kind == UO_OHCI {
             oh_list(e)
@@ -219,6 +243,7 @@ proc uo_list(e) {
 # size of packets.
 proc uo_aim(e, anew) {
     alloc kind := uo_kind(e)
+    if OldEnd(e).kind == 1 and kind != UO_OHCI { return 1 }
     if kind == UO_EHCI { return eh_aim(e, anew) }
     if kind == UO_OHCI { return oh_aim(e, anew) }
     return uh_aim(e, anew)
@@ -286,6 +311,7 @@ proc uo_start(hc) {
     __memset(__peek64(hc + HC_DEVS), 0, 256 * 8)
     __memset(__peek64(hc + HC_PORT_DEV), 0, 256 * 8)
     own.slots := 1                          # xHCI has no slot 0
+    own.time := 0
     hal_irq_restore(flags)
     alloc good := 0
     if kind == UO_EHCI {
@@ -433,6 +459,7 @@ proc uo_kept(e, place) { return OldEnd(e).kept == place + 1 and uh_kept(e) != 0 
 
 proc uo_fill(e) {
     e := OldEnd(e)
+    if e.kind == 1 { return oi_fill(e) }
     alloc whole := uo_kind(e) == UO_EHCI
     alloc before := e.count
     alloc bad := 0
@@ -556,6 +583,7 @@ proc uo_drop(e) {
 # See what the controller is done with. Interrupts are off. Returns how many transfers.
 proc uo_look(e) {
     e := OldEnd(e)
+    if e.kind == 1 { return oi_look(e) }
     alloc over := 0
     loop e.count > 0 {
         alloc cc := uo_seen(e, e.first)
@@ -634,12 +662,12 @@ proc uo_end(hc, slot, number) {
 # Does the hub that translates for a slow device still have a packet of this endpoint? It
 # keeps that until somebody fetches it, so an endpoint that goes on after it was stopped
 # loses nothing.
-proc uo_at_hub(e) { return uo_kind(e) == UO_EHCI ? eh_at_hub(e) : 0 }
+proc uo_at_hub(e) { return uo_kind(e) == UO_EHCI and OldEnd(e).kind != 1 ? eh_at_hub(e) : 0 }
 
 proc uo_bell(hc, slot, number) {
     if __peek64(hc + HC_DEAD) != 0 { return 0 }
     alloc e := OldEnd(uo_end(hc, slot, number))
-    if e == 0 { return 0 }
+    if e == 0 or e.held != 0 { return 0 }
     if e.state == UO_STOPPED { uo_state(e, UO_RUNS) }
     if e.state != UO_RUNS { return 0 }
     uo_fill(e)
@@ -675,7 +703,7 @@ proc uo_new(hc, slot, number, address, ctx) {
     e.hub := __peek32(device + 8) & 0xFF
     e.hub_port := __lsr(__peek32(device + 8), 8) & 0xFF
     e.page := dma_alloc(PAGE_SIZE)
-    e.pieces := kcalloc(UO_PLACES_MOST * __sizeof(OldPiece))
+    e.pieces := kcalloc((e.kind == 1 ? OI_PLACES : UO_PLACES_MOST) * __sizeof(OldPiece))
     if e.page == 0 or e.pieces == 0 or uo_open(e) == 0 {
         uo_free(e)
         return 0
@@ -704,7 +732,7 @@ proc uo_turn(e, at) {
 proc uo_free(e) {
     e := OldEnd(e)
     dma_free(e.page, PAGE_SIZE)
-    if e.spare != 0 { dma_free(e.spare, 2 * PAGE_SIZE) }
+    if e.spare != 0 { dma_free(e.spare, e.spare_size) }
     if e.pieces != 0 { kfree(e.pieces) }
     return kfree(e)
 }
@@ -713,6 +741,7 @@ proc uo_free(e) {
 proc uo_close(e) {
     e := OldEnd(e)
     alloc own := OldHost(__peek64(e.hc + HC_OWN))
+    e.held := 1
     if __peek64(e.hc + HC_DEAD) == 0 {
         if uo_hold(e) == 0 {
             xhci_quiet(e.hc)
@@ -771,6 +800,7 @@ proc uo_untake(e, n) {
 proc uo_stop(e) {
     e := OldEnd(e)
     if e.state != UO_RUNS { return CC_WRONG_STATE }
+    if e.kind == 1 { return oi_stop(e) }
     if uo_hold(e) == 0 { return CC_NONE }
     alloc flags := hal_irq_save()
     uo_look(e)
@@ -1050,13 +1080,13 @@ proc uo_take_time(e, load) {
             most := max2(most, __peek32(loads + ms * 4))
             ms += branches
         }
-        if best < 0 or most < least {
+        if (best < 0 or most < least) and (uo_kind(e) != UO_EHCI or eh_fits(e, b) != 0) {
             best := b
             least := most
         }
         b += 1
     }
-    if least + load > UO_LOAD_MOST { return 0 }
+    if best < 0 or least + load > (uo_kind(e) == UO_EHCI ? UO_LOAD_MOST : UO_SLOW_LOAD_MOST) { return 0 }
     e.branch := best
     e.load := load
     return uo_count_time(e, load)
@@ -1076,6 +1106,7 @@ proc uo_count_time(e, load) {
 # The same for a device of 12 or 1.5 Mbit/s, at a controller for those.
 proc uo_slow_load(e) {
     e := OldEnd(e)
+    if e.kind == 1 { return 10 + __udiv(e.packet * 4, 5) }
     return e.speed == USB_LOW ? 80 + e.packet * 6 : 10 + e.packet
 }
 
