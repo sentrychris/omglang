@@ -29,17 +29,21 @@ revoked.
 
 ## Where others say something else
 
-Of 6000 chains, Go 1.27 judged 136 in another way, for three reasons:
+Of 12,000 chains of servers, 6000 from each of two seeds, Go 1.27 judged 288 in another way, for three
+reasons:
 
-- 73 certificates do not let their key sign (`keyUsage` without
+- 152 certificates do not let their key sign (`keyUsage` without
   `digitalSignature`). TLS 1.3 needs it (RFC 8446, 4.4.2.2), and Go does not look here.
-- 11 are for `*.org` or `*.net`. Nobody owns all names there, so they are refused
+- 19 are for `*.org` or `*.net`. Nobody owns all names there, so they are refused
   here, as in browsers.
-- 52 lead to an authority on the list whose certificate is of version 3 and does not
+- 117 lead to an authority on the list whose certificate is of version 3 and does not
   say that it is one (no `basicConstraints`), but has a `keyUsage` for signing certificates. OpenSSL takes it as well.
 
-`openssl verify` (3.0.13, with `-partial_chain -auth_level 2 -purpose sslserver`) judged 724
-in another way:
+Of 4000 of clients it was 105: 58 and 45 for the first and the last of these, and 2 whose names
+are none (`*` and `w*.example.org`), below an issuer with limits: such are refused here.
+
+Of the first 6000, `openssl verify` (3.0.13, with `-partial_chain -auth_level 2 -purpose sslserver`)
+judged 724 in another way:
 
 - 212 ask for a name with a dot at the end, which it does not take off.
 - 180 are good until this very second, which it takes for too late. RFC 5280 counts that second in.

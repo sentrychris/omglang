@@ -1,6 +1,7 @@
 // Thousands of chains of certificates, right ones and wrong ones, with the verdict of Go (crypto/x509).
 //
 //     go run tests/trust/chains.go COUNT SEED > chains.txt
+//     go run tests/trust/chains.go COUNT SEED client > chains.txt     as those of clients, no HOST
 //
 // A line is NUMBER|HOST|WHAT IS SPECIAL|AUTHORITIES|CERTIFICATES SENT|VERDICT OF GO, the certificates in
 // base64 with commas between. The moment is 1800000000, 15 January 2027. See README.md.
@@ -362,9 +363,13 @@ func main() {
 			ss = append(ss, b64(d))
 		}
 		verdict := "good"
+		options := x509.VerifyOptions{DNSName: host, Roots: pool, Intermediates: inter, CurrentTime: now}
+		if len(os.Args) > 3 {
+			host, options.DNSName, options.KeyUsages = "", "", []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+		}
 		if lp == nil {
 			verdict = "unreadable: " + bad
-		} else if _, err := lp.Verify(x509.VerifyOptions{DNSName: host, Roots: pool, Intermediates: inter, CurrentTime: now}); err != nil {
+		} else if _, err := lp.Verify(options); err != nil {
 			verdict = strings.ReplaceAll(strings.ReplaceAll(err.Error(), "\n", " "), "|", "/")
 		}
 		fmt.Fprintf(w, "%d|%s|%s|%s|%s|%s\n", id, host, strings.Join(feats, ","), strings.Join(rs, ","), strings.Join(ss, ","), verdict)
