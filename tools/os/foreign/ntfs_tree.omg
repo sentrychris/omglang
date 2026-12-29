@@ -1,0 +1,466 @@
+;;;omg
+
+# tools/os/foreign/ntfs_tree.omg
+#
+# The sorted trees of NTFS, to be changed: the names in a directory, and some lists of the
+# filesystem itself. The top of a tree is an attribute in the record of the file, and all below
+# it lies in blocks of mostly 4096 bytes in another one. Each item in a node has the items that
+# come before it in a node below, and behind the last one there is one more of those. A third
+# attribute has a bit for each block that is in use.
+#
+# An item is kept here as its bytes, without the number of the node below:
+#     0 the file, or where in the item the data are    8 length    10 length of the key
+#     12 flags    16 the key, then the data
+#
+# `w` is the writer in ntfs_write.omg, which knows where attributes are and stores them.
+
+import "disk.omg" as disk
+
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+alloc u64 := disk.u64
+alloc put16 := disk.put16
+alloc put32 := disk.put32
+alloc put64 := disk.put64
+
+alloc INDEX_ROOT := 0x90
+alloc INDEX_BLOCKS := 0xA0
+alloc BITMAP := 0xB0
+alloc BELOW := 1                        # flags of an item: there is a node below it
+alloc LAST := 2                         # and it has no key, but stands behind all others
+alloc DEEPEST := 24
+alloc HEAD := 24                        # of a block, in front of the head of its items
+alloc NOTHING := -1
+
+# --- in which order they are -----------------------------------------------------------------
+
+# Names, first as if all letters were capital ones. `up` is the disk's own list of those.
+# A key is {up, raw}: the units of UTF-16 both ways. With an empty `raw` it stands in front of all
+# that only differ in that.
+proc by_name(up) {
+    return proc(item, key) {
+        alloc n := item[16 + 0x40]
+        alloc m := length(key.up)
+        alloc least := n < m ? n : m
+        for i in 0..least {
+            alloc c := up[u16(item, 16 + 0x42 + i * 2)]
+            if c != key.up[i] { return c < key.up[i] ? -1 : 1 }
+        }
+        if n != m { return n < m ? -1 : 1 }
+        if length(key.raw) == 0 { return 1 }
+        for i in 0..n {
+            alloc c := u16(item, 16 + 0x42 + i * 2)
+            if c != key.raw[i] { return c < key.raw[i] ? -1 : 1 }
+        }
+        return 0
+    }
+}
+
+# Numbers of 32 bits, one after the other. A key is a list of those.
+proc by_numbers(item, key) {
+    alloc n := u16(item, 10) // 4
+    alloc m := length(key)
+    alloc least := n < m ? n : m
+    for i in 0..least {
+        alloc c := u32(item, 16 + i * 4)
+        if c != key[i] { return c < key[i] ? -1 : 1 }
+    }
+    return n == m ? 0 : (n < m ? -1 : 1)
+}
+
+# -----------------------------------------------------------------------------------------
+
+proc _room_of(items, last) {
+    alloc n := last < 0 ? 16 : 24
+    for one in items { n += length(one[0]) + (one[1] < 0 ? 0 : 8) }
+    return n
+}
+
+class Tree {
+    proc init(w, f, name, order) {
+        self.w := w
+        self.f := f
+        self.name := name
+        self.order := order
+        alloc v := self._root().value
+        if length(v) < 32 { disk.damaged("the names in a directory") }
+        self.size := u32(v, 8)
+        if self.size < 512 or self.size > 65536 or self.size & (self.size - 1) != 0 { disk.damaged("the names in a directory") }
+        # Blocks are counted in clusters, or in 512 bytes where a cluster is larger than one.
+        self.step := self.size // (w.cluster <= self.size ? w.cluster : 512)
+        self.begin := HEAD + (0x28 - HEAD + (self.size // 512 + 1) * 2 + 7) // 8 * 8
+        self.space := self.size - self.begin
+        self.nodes := {}
+        self.changed := {}
+        self.top := self._node(v, 16, NOTHING)
+    }
+
+    proc _root() {
+        alloc a := self.w.part(self.f, INDEX_ROOT, self.name)
+        if a == none or a.far { disk.damaged("the names in a directory") }
+        return a
+    }
+
+    # {at, items: [[bytes, number of the node below or -1]], last, mark, log}
+    proc _node(b, head, at) {
+        alloc start := head + u32(b, head)
+        alloc end := head + u32(b, head + 4)
+        if end > length(b) { disk.damaged("the names in a directory") }
+        alloc items := []
+        loop true {
+            if start + 16 > end { disk.damaged("the names in a directory have no end") }
+            alloc n := u16(b, start + 8)
+            alloc flags := u16(b, start + 12)
+            alloc rest := flags & BELOW != 0 ? n - 8 : n
+            if rest < 16 or n % 8 != 0 or start + n > end { disk.damaged("the names in a directory") }
+            alloc below := flags & BELOW != 0 ? u64(b, start + n - 8) : NOTHING
+            if flags & LAST != 0 { return {at: at, items: items, last: below, mark: 0, log: none} }
+            alloc one := b[start:start + rest]
+            if 16 + u16(one, 10) > rest or length(items) > 0 and (items[0][1] < 0) != (below < 0) { disk.damaged("the names in a directory") }
+            put16(one, 8, rest)
+            put16(one, 12, flags & 0xFFFC)
+            append(items, [one, below])
+            start += n
+        }
+    }
+
+    proc _get(at) {
+        if at in self.nodes { return self.nodes[at] }
+        alloc blocks := self.w.part(self.f, INDEX_BLOCKS, self.name)
+        if blocks == none or at % self.step != 0 or (at // self.step + 1) * self.size > blocks.size { disk.damaged("the names in a directory") }
+        alloc b := self.w.get_part(blocks, at // self.step * self.size, self.size)
+        alloc [mark, log] := [u16(b, u16(b, 4)), b[8:16]]
+        b := self.w._fixed(b, "INDX")
+        if u64(b, 16) != at { disk.damaged("the names in a directory") }
+        alloc node := self._node(b, HEAD, at)
+        node.mark := mark
+        node.log := log
+        self.nodes[at] := node
+        return node
+    }
+
+    # The way to a key: [node, place in it] from the top on, where the place is that of the first
+    # item which is not before the key. And whether the last one is the key.
+    proc _way(key) {
+        alloc way := []
+        alloc node := self.top
+        loop true {
+            alloc [low, high] := [0, length(node.items)]
+            loop low < high {
+                alloc mid := (low + high) // 2
+                if self.order(node.items[mid][0], key) < 0 { low := mid + 1 } else { high := mid }
+            }
+            append(way, [node, low])
+            if low < length(node.items) and self.order(node.items[low][0], key) == 0 { return [way, true] }
+            alloc below := low < length(node.items) ? node.items[low][1] : node.last
+            if below < 0 { return [way, false] }
+            if length(way) >= DEEPEST { disk.damaged("the names in a directory") }
+            node := self._get(below)
+        }
+    }
+
+    # The bytes of an item, or none.
+    proc find(key) {
+        alloc [way, there] := self._way(key)
+        alloc [node, i] := way[-1]
+        return there ? node.items[i][0] : none
+    }
+
+    # The first item that is not before the key, or none at the end.
+    proc find_from(key) {
+        alloc [way, there] := self._way(key)
+        for k in 1..length(way) + 1 {
+            alloc [node, i] := way[-k]
+            if i < length(node.items) { return node.items[i][0] }
+        }
+        return none
+    }
+
+    proc is_empty() { return length(self.top.items) == 0 and self.top.last < 0 }
+
+    proc _dirty(node) {
+        self.changed[node.at] := node
+        return none
+    }
+
+    # Puts an item in, whose key is not there yet.
+    proc add(item, key) {
+        alloc [way, there] := self._way(key)
+        if there { disk.damaged("the names in a directory") }
+        alloc [node, i] := way[-1]
+        _insert(node.items, i, [item, NOTHING])
+        self._dirty(node)
+        return self._mend(way)
+    }
+
+    # Puts other bytes in the place of an item, as many as before and with the same key.
+    proc change(item, key) {
+        alloc [way, there] := self._way(key)
+        alloc [node, i] := way[-1]
+        if not there or length(node.items[i][0]) != length(item) { disk.damaged("the names in a directory") }
+        node.items[i][0] := item
+        return self._dirty(node)
+    }
+
+    # Takes an item out, and gives its bytes.
+    proc remove(key) {
+        alloc [way, there] := self._way(key)
+        if not there { disk.damaged("the names in a directory") }
+        alloc [node, i] := way[-1]
+        alloc old := node.items[i][0]
+        if node.items[i][1] < 0 {
+            self._dirty(node)
+            list_pop(node.items, i)
+            self._mend(way)
+            return old
+        }
+        # What comes right before it takes its place: the last one of all below.
+        alloc below := self._get(node.items[i][1])
+        loop true {
+            append(way, [below, length(below.items)])
+            if length(way) > DEEPEST { disk.damaged("the names in a directory") }
+            if below.last < 0 { break }
+            below := self._get(below.last)
+        }
+        if length(below.items) == 0 { disk.damaged("the names in a directory") }
+        # On a disk that is full there may be no room for a longer name up there.
+        if self.w.left < DEEPEST and _room_of(node.items, node.last) + length(below.items[-1][0]) - length(old) > (length(way) == 1 ? 256 : self.space) { disk.refuse(28) }
+        node.items[i][0] := list_pop(below.items)[0]
+        self._dirty(node)
+        self._dirty(below)
+        self._mend(way)
+        return old
+    }
+
+    # --- nodes that have become too large or too small ---
+
+    # From the last node of a way up to the top.
+    proc _mend(way) {
+        alloc k := length(way) - 1
+        loop k > 0 {
+            alloc node := way[k][0]
+            alloc [up, i] := way[k - 1]
+            alloc used := _room_of(node.items, node.last)
+            if used > self.space {
+                self._split(node, up, i, way[k][1] >= length(node.items) - 1)
+            } elif length(node.items) == 0 or used < self.space // 4 {
+                alloc again := self._join(node, up, i)
+                if again != none {
+                    # An item had to come out of the node above, and goes in anew.
+                    self._mend(way[:k])
+                    return self.add(again, self.w.key_of(self, again))
+                }
+            }
+            k -= 1
+        }
+        return self._mend_top()
+    }
+
+    # The front half goes into a new block, so whatever leads to this one still does. Where names
+    # come in order, one behind the other, the front is most of it.
+    proc _split(node, up, i, behind) {
+        alloc all := _room_of(node.items, node.last)
+        alloc want := behind ? all * 3 // 4 : all // 2
+        alloc [n, used] := [0, 0]
+        loop n < length(node.items) - 2 {
+            alloc more := length(node.items[n][0]) + (node.items[n][1] < 0 ? 0 : 8)
+            if used + more > want or used + more + 24 > self.space { break }
+            used += more
+            n += 1
+        }
+        if n == 0 { n := 1 }
+        alloc [middle, below] := node.items[n]
+        alloc front := self._new(node.items[:n], below)
+        node.items := node.items[n + 1:]
+        self._dirty(node)
+        _insert(up.items, i, [middle, front.at])
+        self._dirty(up)
+        # A long name between short ones: then one of the halves is still too large.
+        if _room_of(node.items, node.last) > self.space { return self._split(node, up, i + 1, behind) }
+        return none
+    }
+
+    # Joins a node with the one beside it, or shares out between both. `i` is where it hangs in
+    # the node above. Gives an item that has to be put in again, or none.
+    proc _join(node, up, i) {
+        if length(up.items) == 0 { return none }
+        alloc at := i > 0 ? i - 1 : 0           # the item between the two
+        alloc between := up.items[at][0]
+        alloc left := i > 0 ? self._get(up.items[at][1]) : node
+        alloc right := i > 0 ? node : self._get(at + 1 < length(up.items) ? up.items[at + 1][1] : up.last)
+        if (left.last < 0) == (right.last < 0) {
+            alloc items := [*left.items, [between, left.last], *right.items]
+            alloc all := _room_of(items, right.last)
+            if all <= self.space {
+                right.items := items
+                self._dirty(right)
+                self._drop(left)
+                list_pop(up.items, at)
+                self._dirty(up)
+            } elif length(node.items) == 0 {
+                alloc [n, used] := [0, 0]
+                loop n < length(items) - 2 and used < all // 2 {
+                    used += length(items[n][0]) + 8
+                    n += 1
+                }
+                if n == 0 { n := 1 }
+                left.items := items[:n]
+                left.last := items[n][1]
+                right.items := items[n + 1:]
+                up.items[at][0] := items[n][0]
+                self._dirty(left)
+                self._dirty(right)
+                self._dirty(up)
+            }
+            return none
+        }
+        if length(node.items) > 0 { return none }
+        # One of them has nodes below and the other has not, which Windows may do.
+        if node.last >= 0 {
+            # This one has nothing but a single node below: that takes its place.
+            if i < length(up.items) { up.items[i][1] := node.last } else { up.last := node.last }
+            self._drop(node)
+            self._dirty(up)
+            return none
+        }
+        if i < length(up.items) {
+            alloc again := list_pop(up.items, i)[0]
+            self._drop(node)
+            self._dirty(up)
+            return again
+        }
+        alloc [again, below] := list_pop(up.items)
+        up.last := below
+        self._drop(node)
+        self._dirty(up)
+        return again
+    }
+
+    proc _mend_top() {
+        alloc top := self.top
+        alloc most := self.w.room_for(self.f, self._root()) - 32
+        # What does not fit into the record of the file moves to a block.
+        if _room_of(top.items, top.last) > most and length(top.items) > 0 {
+            alloc one := self._new(top.items, top.last)
+            top.items := []
+            top.last := one.at
+            self._dirty(top)
+            if _room_of(one.items, one.last) > self.space { self._split(one, top, 0, false) }
+            return none
+        }
+        # And comes back when there is little left.
+        loop length(top.items) == 0 and top.last >= 0 {
+            alloc one := self._get(top.last)
+            if _room_of(one.items, one.last) > most // 2 { break }
+            top.items := one.items
+            top.last := one.last
+            self._drop(one)
+            self._dirty(top)
+        }
+        return none
+    }
+
+    # --- blocks ---
+
+    proc _new(items, last) {
+        alloc [w, f] := [self.w, self.f]
+        alloc bits := w.part(f, BITMAP, self.name)
+        if bits == none { bits := w.add_part(f, BITMAP, self.name, bytes_repeat(0, 8)) }
+        alloc blocks := w.part(f, INDEX_BLOCKS, self.name)
+        if blocks == none { blocks := w.add_far(f, INDEX_BLOCKS, self.name) }
+        alloc [k, n] := [NOTHING, bits.size]
+        alloc map := w.get_part(bits, 0, n)
+        for i in 0..n * 8 {
+            if map[i // 8] >> (i % 8) & 1 == 0 {
+                k := i
+                break
+            }
+        }
+        if k < 0 {
+            w.grow_part(f, bits, n + 8)
+            map := map + bytes_repeat(0, 8)
+            k := n * 8
+        }
+        w.put_part(f, bits, k // 8, to_bytes([map[k // 8] | 1 << (k % 8)]))
+        if (k + 1) * self.size > blocks.size { w.grow_part(f, blocks, (k + 1) * self.size) }
+        alloc node := {at: k * self.step, items: items, last: last, mark: 0, log: none}
+        self.nodes[node.at] := node
+        self._dirty(node)
+        return node
+    }
+
+    proc _drop(node) {
+        alloc [k, bits] := [node.at // self.step, self.w.part(self.f, BITMAP, self.name)]
+        alloc b := self.w.get_part(bits, k // 8, 1)
+        if b[0] >> (k % 8) & 1 == 0 { disk.damaged("the names in a directory") }
+        b[0] := b[0] ^ 1 << (k % 8)
+        self.w.put_part(self.f, bits, k // 8, b)
+        dict_delete(self.nodes, node.at)
+        if node.at in self.changed { dict_delete(self.changed, node.at) }
+        return none
+    }
+
+    # The head of the items of a node, and those, into b at `head`.
+    proc _write(node, b, head, start, space) {
+        alloc at := start
+        for [one, below] in node.items {
+            alloc n := length(one)
+            bytes_copy(one, 0, b, at, n)
+            if below >= 0 {
+                put16(b, at + 8, n + 8)
+                put16(b, at + 12, u16(one, 12) | BELOW)
+                put64(b, at + n, below)
+                n += 8
+            }
+            at += n
+        }
+        put16(b, at + 8, node.last < 0 ? 16 : 24)
+        put16(b, at + 12, node.last < 0 ? LAST : LAST | BELOW)
+        if node.last >= 0 { put64(b, at + 16, node.last) }
+        at += node.last < 0 ? 16 : 24
+        put32(b, head, start - head)
+        put32(b, head + 4, at - head)
+        put32(b, head + 8, space < 0 ? at - head : space)
+        put32(b, head + 12, node.last < 0 ? 0 : 1)
+        return none
+    }
+
+    # Writes all that has changed, and leaves it to whoever has called this to store the file.
+    proc save() {
+        alloc [w, f] := [self.w, self.f]
+        for at, node in self.changed {
+            if node.at < 0 { continue }
+            alloc b := bytes_repeat(0, self.size)
+            bytes_copy(string_bytes("INDX"), 0, b, 0, 4)
+            if node.log != none { bytes_copy(node.log, 0, b, 8, 8) }
+            put64(b, 16, node.at)
+            self._write(node, b, HEAD, self.begin, self.size - HEAD)
+            node.mark := w.seal(b, 0x28, node.mark)
+            w.put_part(f, w.part(f, INDEX_BLOCKS, self.name), node.at // self.step * self.size, b)
+        }
+        if NOTHING in self.changed {
+            alloc root := self._root()
+            alloc v := bytes_repeat(0, 32 + _room_of(self.top.items, self.top.last))
+            bytes_copy(root.value, 0, v, 0, 16)
+            self._write(self.top, v, 16, 32, -1)
+            w.set_value(f, root, v)
+            if self.top.last < 0 and w.part(f, INDEX_BLOCKS, self.name) != none {
+                w.drop_part(f, w.part(f, INDEX_BLOCKS, self.name))
+                w.drop_part(f, w.part(f, BITMAP, self.name))
+            }
+        }
+        self.changed := {}
+        return none
+    }
+}
+
+proc _insert(list, at, one) {
+    append(list, none)
+    alloc i := length(list) - 1
+    loop i > at {
+        list[i] := list[i - 1]
+        i -= 1
+    }
+    list[at] := one
+    return none
+}
