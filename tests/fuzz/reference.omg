@@ -33,7 +33,6 @@ alloc rf_sources := {}      # files that can be imported: path -> statements
 alloc rf_loaded := {}       # those that were: path -> the names of the file
 alloc rf_made := {}         # the procs that they have written down
 alloc rf_named := {}        # path -> [the types that the file declares, {name: path} of its imports]
-alloc rf_unrun := {}        # those of which only the procs are there
 alloc rf_steps := 0
 alloc rf_step_limit := 0
 # Why the run was given up, or "": too many steps, or a behaviour that is
@@ -2264,8 +2263,11 @@ proc exec_block(frame, block) {
             continue
         }
         if stmt[0] == "class" and length(rf_ahead) == blocks { classes_ahead(block[1], false) }
-        proc go_on() { return exec(frame, stmt) }
-        done := waiting == [] ? exec(frame, stmt) : attempt_this(frame, go_on)
+        proc go_on() {
+            if frame.top { run_for_procs(stmt, false) }
+            return exec(frame, stmt)
+        }
+        done := waiting == [] ? go_on() : attempt_this(frame, go_on)
         if done != false {
             break
         }
@@ -2571,10 +2573,6 @@ proc exec_statement(frame, stmt) {
         return false
     }
     if kind == "import" {
-        if stmt[3] != FIRST and has_key(rf_loaded, stmt[1]) == false {
-            declare(frame, stmt[2], procs_of(stmt[1]))
-            return false
-        }
         declare(frame, stmt[2], exports_of(stmt[1], frame.top))
         return false
     }
@@ -2711,8 +2709,8 @@ proc know_names(statements) {
     }
 }
 
-# A file whose first `import` stands inside a proc or a loop runs before the
-# statement at the top level which has that. `inside`: is `node` part of one?
+# An `import` inside of a proc or a loop counts as reached before the statement that has
+# that, in the block where it stands. `inside`: is `node` part of one?
 alloc RUN_BEFORE := ["func", "anon_func", "class", "loop", "for"]
 
 proc run_for_procs(node, inside) {
@@ -2720,38 +2718,14 @@ proc run_for_procs(node, inside) {
         return none
     }
     if node[0] == "import" and length(node) == 4 {
-        if inside and node[3] == FIRST { run_module(node[1]) }
+        if inside { run_module(node[1]) }
         return none
     }
+    # The statements in it get their own turn.
+    if node[0] == "block" and length(node) == 3 and not inside { return none }
     inside := inside or node[0] in RUN_BEFORE
     for part in node {
         run_for_procs(part, inside)
-    }
-}
-
-# In place of the line number: this `import` is the first of its file, in the
-# order of the text. In a block that is never reached it leaves the file out,
-# also for the imports further down.
-alloc FIRST := "first"
-
-# Find these in the statements of a file and in those of the files it imports.
-proc mark_imports(statements, seen) {
-    proc look(node, only_procs, inside) {
-        if type_of(node) != 5 or length(node) == 0 { return none }
-        if node[0] == "import" and length(node) == 4 {
-            if has_key(seen, node[1]) == false and (inside or only_procs == false) {
-                seen[node[1]] := true
-                node[3] := FIRST
-                if has_key(rf_sources, node[1]) { mark_imports(rf_sources[node[1]], seen) }
-            }
-            return none
-        }
-        alloc further_in := inside or node[0] in RUN_BEFORE
-        for part in node { look(part, only_procs, further_in) }
-    }
-    for stmt in statements {
-        look(stmt, true, false)
-        look(stmt, false, false)
     }
 }
 
@@ -2763,34 +2737,19 @@ proc run_module(path) {
     if has_key(rf_sources, path) == false {
         raise("reference: no such file: " + path)
     }
-    if has_key(rf_unrun, path) {
-        give_up("a file whose first import was reached after another one")
-    }
     alloc from := at_home()
     go_home([{**rf_given}, {}, {}, {}, path])
     rf_loaded[path] := rf_globals
     rf_made[path] := rf_procs
-    run_file(rf_sources[path])
+    # What ends with an error has not run: the next import runs it.
+    alloc well := false
+    try {
+        run_file(rf_sources[path])
+        well := true
+    } finally {
+        if not well { dict_delete(rf_loaded, path) }
+    }
     go_home(from)
-}
-
-# The first import of the file stands where the program did not get to. An import
-# further down does not run it then: of its names only the procs are there, and
-# that is an error when it has declared anything else.
-proc procs_of(path) {
-    for stmt in rf_sources[path] {
-        if stmt[0] in ["decl", "class", "destr_decl"] {
-            raise("UndefinedIdentError", "a file that has not run")
-        }
-    }
-    if has_key(rf_unrun, path) == false {
-        alloc from := at_home()
-        go_home([{**rf_given}, {}, {}, {}, path])
-        rf_unrun[path] := rf_globals
-        know_names(rf_sources[path])
-        go_home(from)
-    }
-    return freeze({stmt[1]: rf_unrun[path][stmt[1]] for stmt in rf_sources[path] if stmt[0] == "func"})
 }
 
 # What `import` gives a name to: a frozen dict with what the file declares
@@ -2828,7 +2787,7 @@ proc exports_of(path, at_top) {
 # === Entry point ==========================================================
 
 # Run a program, given as the list of its statements. `sources` has those
-# of the files that it can import, by path. Leaves marks in the trees.
+# of the files that it can import, by path.
 #
 #   out    the lines that it prints
 #   rest   what it prints behind the last of them
@@ -2853,7 +2812,6 @@ proc run_with(globals, program, sources, step_limit) {
     rf_signed := []
     rf_broken := false
     rf_loaded := {}
-    rf_unrun := {}
     rf_made := {}
     rf_bound := []
     rf_steps := 0
@@ -2861,7 +2819,6 @@ proc run_with(globals, program, sources, step_limit) {
     rf_abort := ""
     rf_depth := 0
     rf_ahead := []
-    mark_imports(program, {})
     alloc failed := error_of(proc() { run_file(program) })
     return {out: rf_out, rest: rf_line, error: failed, abort: rf_abort, steps: rf_steps, alarms: rf_alarms, caught: rf_caught}
 }
