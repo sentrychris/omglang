@@ -61,7 +61,7 @@ The head of each file says how it is used. In short:
   keyboard. `wb.new_editor(options)`: one more, for a diff, a peek, an input with colours.
 - `wb.folders`: the open folders; `on_folders`. `wb.on_start`: the window is there. `wb.on_quit`.
 
-Shared widgets: `work/tree.omg` (every list and tree), `work/input.omg` (every field), `work/tool.omg` (small buttons with an icon, the line for work that goes on), `work/look.omg` (colours `look.c["..."]`, `look.sign` for icons, fonts), `../ui`.
+Shared widgets: `work/tree.omg` (every list and tree), `work/input.omg` (every field), `work/tool.omg` (small buttons with an icon, the line for work that goes on), `work/look.omg` (colours `look.c["..."]`, `look.sign` for icons, by any name that VS Code has, fonts), `../ui`.
 
 ## The editor widget (`editor/editor.omg`)
 
