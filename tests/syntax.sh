@@ -169,6 +169,16 @@ bad_program "a deferred defer"            'defer defer emit 1\nemit 2\n'     "'d
 bad_program "a deferred import"           'defer import "x.omg" as x\nemit 2\n' "'import' cannot be deferred"
 bad_program "a block that does not end"   'proc f() { defer emit 1\n'         "Unexpected token '<eof>'"
 bad_program "return behind a text in a defer" 'proc f(x) { defer { emit f"{x}"\nreturn }\nemit 2 }\n' "'return' cannot lead out of a 'defer'"
+
+# yield
+bad_program "yield at the top level"      'yield 1\n'                      "'yield' outside of a proc on line 2"
+bad_program "yield in a loop at the top"  'for i in 0..2 {\nyield i }\n'   "'yield' outside of a proc on line 3"
+bad_program "yield behind a proc"         'proc f() { yield 1 }\nyield 2\n' "'yield' outside of a proc on line 3"
+bad_program "a result in a generator"     'proc f() { yield 1\nreturn 2 }\n' "so 'return' cannot have one on line 3"
+bad_program "a result before the yield"   'proc f(x) { if x { return [] }\nyield 1 }\n' "so 'return' cannot have one on line 2"
+bad_program "a result behind a text"      'proc f(x) { yield f"{x}"\nreturn x }\n' "so 'return' cannot have one on line 3"
+bad_program "yield in init"               'class C { proc init() {\nyield 1 } }\n' "'init' makes an object, so there can be no 'yield' in it on line 3"
+bad_program "two values"                  'proc f() { yield 1, 2 }\n'      "Unexpected token ','"
 bad_program "dup alloc in finally"       'try { emit 1 } finally { alloc x := 1\nalloc x := 2 }\n' "already declared"
 bad_program "dup alloc after finally"    'try { emit 1 } finally { alloc x := 1 }\nalloc x := 2\n' "already declared"
 bad_program "destr for non-ident"        'for [1, b] in [[1, 2]] {}\n'    "Expected identifier or '[' in destructuring pattern"
@@ -648,4 +658,4 @@ section "Syntax: the bytecode knows the place of each instruction"
 # tests/places/cases.omg says what can fail where; the other files are looked at for names
 # and operators that do not stand where the bytecode has them.
 assert_eq "cases, the standard library and the toolchain" "all in place" \
-    "$("$OMG_NATIVE" tests/places/places.omg tests/places/cases.omg std/*.omg examples/*.omg src/omg.omg tests/conformance/types.omg 2>&1 | tr -d '\r' | tail -n +2)"
+    "$("$OMG_NATIVE" tests/places/places.omg tests/places/cases.omg std/*.omg examples/*.omg src/omg.omg tests/conformance/types.omg tests/conformance/generators.omg 2>&1 | tr -d '\r' | tail -n +2)"

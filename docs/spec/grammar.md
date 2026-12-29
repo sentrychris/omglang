@@ -59,8 +59,9 @@ alloc and as break case class continue elif else emit except extends facts false
 import in is loop match none not or proc return self static super true try
 ```
 
-`defer` and `type` are names, and mean something else only at the beginning of a statement
-where the grammar below has them.
+`defer`, `type` and `yield` are names, and mean something else only at the beginning of a statement
+where the grammar below has them. In a file that declares something called `yield`, that is still a name in front of `(`,
+`[`, `-` and `+`.
 
 The signs:
 
@@ -109,13 +110,17 @@ statement = "alloc" ID [ ":" type ] ":=" expression
           | "break"
           | "continue"
           | "return" ( expression | & ( NL | "}" | EOF ) )
+          | "yield" & value expression
           | "proc" ID parameters block
           | "class" ID [ "extends" postfix ] nl "{" nl { member nl } "}" ;
+
+value     = ID | NUM | FNUM | STR | FSTR | "true" | "false" | "none" | "proc" | "self" | "super"
+          | "not" ! "in" | "~" | "-" | "+" | "(" | "[" | "{" ;
 
 target    = ID | ( ID | "self" ) step { step } ;
 step      = "." ID | "[" expression "]" ;
 assign    = ":=" | "+=" | "-=" | "*=" | "/=" | "//=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
-call      = ! ( "defer" begins | "type" ID ) & ( ID | "self" | "super" | "[" ) postfix { "|>" nl or } ;
+call      = ! ( "defer" begins | "type" ID | "yield" value ) & ( ID | "self" | "super" | "[" ) postfix { "|>" nl or } ;
 
 case      = "case" nl expression nl { "," nl ! "{" expression nl } [ "," nl ] block ;
 except    = "except" [ ID [ ":" nl kind { "|" nl kind } ] ] block ;
@@ -201,6 +206,7 @@ A text can fit the grammar and be no program all the same. Each of these is a Sy
 | | |
 | --- | --- |
 | `break` and `continue` outside of a loop, `return` outside of a proc | [statements.jumps](05-statements.md) |
+| `yield` outside of a proc or in an `init`, `return` with a value beside a `yield` | [procs.yield](06-procs.md) |
 | `return`, `break` or `continue` that lead out of a `defer` | [statements.defer](05-statements.md) |
 | a name that is declared twice at the top level of a file | [names.once](03-names.md) |
 | two parameters, or two members of a class, with one name | [procs.parameters](06-procs.md), [classes.members](07-classes.md) |

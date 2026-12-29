@@ -276,7 +276,7 @@ r[3] += 1
 emit [length(r), r[3], r[4], r[12] ?? "none", 5 in r]           # [10, 8, 0, none, true]
 ```
 
-**[classes.op-for]** `__iter__` gives something that `for` can go through.
+**[classes.op-for]** `__iter__` gives something that `for` can go through, also [a generator](06-procs.md).
 
 ```omg
 ;;;omg
