@@ -1,0 +1,127 @@
+;;;omg
+
+# tools/unix/lib/login.omg: what to say to a server that wants a name and a password
+# before it answers (401)
+#
+#     alloc c := login.best(a)                      # a is an answer of web.omg; none: no way that is known here
+#     q.auth := login.answer(c, "ada", "engine", "GET", "/file", 1, login.random_word())
+#
+# Two ways are known. With "Basic" (RFC 7617) the password itself is sent, so whoever hears
+# the line knows it, unless there is TLS. With "Digest" (RFC 7616) only a sum of it is, and
+# the server's own word, which it changes, is in that sum.
+
+import "../../lib/digests.omg" as digests
+import "std/str" as str
+import "sums.omg" as sums
+import "web.omg" as web
+
+# The sums, by the names that servers have for them, from the best one to the oldest.
+alloc SUMS := [["sha-256", "sha256"], ["md5", "md5"]]
+
+proc is_blank(c) { return c == " " or c == "\t" }
+proc skip(text, i, more) {
+    loop i < length(text) and (is_blank(text[i]) or text[i] == more) { i += 1 }
+    return i
+}
+# A word, and where it ends.
+proc word(text, i) {
+    alloc from := i
+    loop i < length(text) and not is_blank(text[i]) and not (text[i] in [",", "=", "\""]) { i += 1 }
+    return [text[from:i], i]
+}
+
+# What stands in a header WWW-Authenticate: [{way, says}], as in
+#     Digest realm="Office", nonce="abc", qop="auth,auth-int", Basic realm="Office"
+proc read(text) {
+    alloc out := []
+    alloc i := skip(text, 0, ",")
+    loop i < length(text) {
+        alloc [name, end] := word(text, i)
+        if name == "" { return out }                # it makes no sense from here on
+        alloc at := skip(text, end, "")
+        if at >= length(text) or text[at] != "=" or length(out) == 0 {
+            append(out, {way: str.to_lower(name), says: {}})
+            i := skip(text, at, ",")
+            continue
+        }
+        at := skip(text, at + 1, "")
+        alloc value := ""
+        if at < length(text) and text[at] == "\"" {
+            at += 1
+            loop at < length(text) and text[at] != "\"" {
+                if text[at] == "\\" and at + 1 < length(text) { at += 1 }
+                value += text[at]
+                at += 1
+            }
+            at += 1
+        } else {
+            [value, at] := word(text, at)
+        }
+        alloc says := out[length(out) - 1].says
+        # said twice, the first one counts
+        if not has_key(says, str.to_lower(name)) { says[str.to_lower(name)] := value }
+        i := skip(text, at, ",")
+    }
+    return out
+}
+
+proc sum_of(c) {
+    alloc name := str.to_lower(c.says.algorithm)
+    if str.ends_with(name, "-sess") { name := name[:-5] }
+    for [theirs, ours] in SUMS { if theirs == name { return ours } }
+    return none
+}
+
+# The best way that this answer offers, or none.
+proc best(a) {
+    alloc all := []
+    for [name, value] in a.headers { if str.to_lower(name) == "www-authenticate" { all := all + read(value) } }
+    alloc found := {}
+    for c in all {
+        if c.way == "digest" and has_key(c.says, "nonce") {
+            if not has_key(c.says, "algorithm") { c.says.algorithm := "MD5" }
+            alloc sum := sum_of(c)
+            # with "auth-int" alone it wants a sum of what is sent too, which nobody does
+            alloc words := [str.trim(w) for w in str.split(str.to_lower(has_key(c.says, "qop") ? c.says.qop : ""), ",")]
+            if sum == none or not ("auth" in words) and words != [""] { continue }
+            c.says.qop := "auth" in words ? "auth" : ""
+            if not has_key(found, sum) { found[sum] := c }
+        }
+        if c.way == "basic" and not has_key(found, "basic") { found.basic := c }
+    }
+    for way in [s[1] for s in SUMS] + ["basic"] { if has_key(found, way) { return found[way] } }
+    return none
+}
+
+# Can whoever listens read the password?
+proc is_open(c) { return c.way == "basic" }
+
+proc quoted(text) { return "\"" + str.replace_all(str.replace_all(text, "\\", "\\\\"), "\"", "\\\"") + "\"" }
+
+# A word that nobody can guess.
+proc random_word() { return sums.hex_of(random_bytes(16)) }
+
+# The header Authorization for a question. `count` is how often this word of the server has
+# been used, this time included, and `own` a word of ours.
+proc answer(c, user, password, method, path, count, own) {
+    for ch in user + password { if ch < " " { raise("there is an end of line in the name or the password") } }
+    if c.way == "basic" { return web.basic(user, password) }
+    alloc kind := sum_of(c)
+    alloc h := proc(text) {
+        alloc d := digests.of(kind)
+        alloc b := string_bytes(text)
+        d.add(b, 0, length(b))
+        return sums.hex_of(d.end())
+    }
+    alloc says := c.says
+    alloc realm := has_key(says, "realm") ? says.realm : ""
+    alloc secret := h(f"{user}:{realm}:{password}")
+    if str.ends_with(str.to_lower(says.algorithm), "-sess") { secret := h(f"{secret}:{says.nonce}:{own}") }
+    alloc times := str.pad_left(hex(count), 8, "0")
+    alloc what := h(f"{method}:{path}")
+    alloc sum := says.qop == "" ? h(f"{secret}:{says.nonce}:{what}") : h(f"{secret}:{says.nonce}:{times}:{own}:{says.qop}:{what}")
+    alloc out := [f"username={quoted(user)}", f"realm={quoted(realm)}", f"nonce={quoted(says.nonce)}", f"uri={quoted(path)}", f"algorithm={says.algorithm}", f"response=\"{sum}\""]
+    if has_key(says, "opaque") { append(out, f"opaque={quoted(says.opaque)}") }
+    if says.qop != "" { out := out + [f"qop={says.qop}", f"nc={times}", f"cnonce=\"{own}\""] }
+    return "Digest " + list_join(out, ", ")
+}
