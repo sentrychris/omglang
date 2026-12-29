@@ -294,6 +294,32 @@ shown "a file that imports itself" 'import "shown.omg" as a\n' \
 "ModuleImportError: recursive import of '$TMPDIR_TEST/shown.omg' on line 1 in FILE
   1:8 | import \"shown.omg\" as a
       |        ^^^^^^^^^^^"
+# Which line it is, behind texts that go on in the next one.
+shown "a backslash before the end of a line" 'alloc a := "x\\\ny"\nemit f"{ "\\\n" }\\\n{f"\\\n"}"\nemit 1 )\n' \
+"SyntaxError: Unexpected token ')' on line 7 in FILE
+  7:8 | emit 1 )
+      |        ^"
+shown "a width in two lines" 'emit f"{1:>{2)\n}}"\n' \
+"SyntaxError: Unexpected token ')' on line 1 in FILE
+  1:14 | emit f\"{1:>{2)
+       |              ^"
+shown "digits behind a width in two lines" 'emit f"{1.5:{\n2}.{\n3)}}"\n' \
+"SyntaxError: Unexpected token ')' on line 3 in FILE
+  3:2 | 3)}}\"
+      |  ^"
+# The compiler leaves out what never runs, and it has to be right all the same.
+shown "continue in a branch that never runs" 'if true { emit 1 } else { continue }\n' \
+"SyntaxError: 'continue' outside of loop on line 1 in FILE
+  1:27 | if true { emit 1 } else { continue }
+       |                           ^^^^^^^^"
+shown "a proc in a loop is outside of it" 'loop true {\n    alloc f := proc() { break }\n    break\n}\n' \
+"SyntaxError: 'break' outside of loop on line 2 in FILE
+  2:25 |     alloc f := proc() { break }
+       |                         ^^^^^"
+shown "a type in a list has a wrong name" 'proc f(a: {[string]}) { return a }\n' \
+"SyntaxError: There is no type 'string'. It is called 'String' on line 1 in FILE
+  1:13 | proc f(a: {[string]}) { return a }
+       |             ^^^^^^"
 shown "words of other languages" 'while true {\n    emit 1\n}\nfunction f(x) {\n}\nretrun 5\n' \
 "SyntaxError: Unexpected token 'true' on line 1 in FILE
   1:7 | while true {
