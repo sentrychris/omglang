@@ -242,14 +242,21 @@ static struct {
 
 #define BARE_MAX_INPUTS 16
 #define BARE_QUEUE 64
+#ifndef BARE_LEFT_ALONE                          /* a test does not wait that long */
+#define BARE_LEFT_ALONE 600                     /* seconds without a button until it is dark */
+#define BARE_DARK 600                           /* and from then until it is off */
+#endif
 
 static struct {
     int fd[BARE_MAX_INPUTS], count;
     struct { int down; const char *name; } q[BARE_QUEUE];
     int head, len;
-    int menu, start, escape, lid, lid_due;
+    int menu, start, escape, lid;
+    int dark_due;           /* the program has heard that it gets dark */
     int used;               /* another button was pressed while MENU was held */
+    int held;               /* so many are down */
     int64_t opened;         /* when, in us */
+    int64_t touched;        /* when one was pressed or let go the last time */
 } bare_in;
 
 /* The names are those the launcher knows from omg_sdl_hal.h. The letters on
@@ -287,7 +294,7 @@ static const char *bare_button(int code) {
 }
 
 static void bare_open_inputs(void) {
-    bare_in.opened = bare_us();
+    bare_in.opened = bare_in.touched = bare_us();
     for (int i = 0; i < 32 && bare_in.count < BARE_MAX_INPUTS; i++) {
         char path[32], name[80] = "?";
         snprintf(path, sizeof path, "/dev/input/event%d", i);
@@ -333,6 +340,8 @@ static void bare_set_light(int to) {
 }
 
 static void bare_key(int code, int down) {
+    bare_in.touched = bare_us();
+    bare_in.held = down ? bare_in.held + 1 : bare_in.held > 0 ? bare_in.held - 1 : 0;
     if (code == KEY_VOLUMEUP || code == KEY_VOLUMEDOWN) {
         int step = code == KEY_VOLUMEUP ? 1 : -1;
         if (!down) return;
@@ -374,29 +383,37 @@ static void bare_key(int code, int down) {
     bare_push(down, name);
 }
 
-/* The lid is closed: dark, quiet and waiting, so the battery lasts. After
- * ten minutes, or with the power key, the program is asked to end, which saves
- * the game. */
-static void bare_wait_for_lid(void) {
+/* The lid is closed, or nobody has pressed a button for ten minutes: dark, quiet and
+ * waiting, so the battery lasts. After ten more, or with the power key while the lid
+ * is closed, the program is asked to end, which saves the game. With the lid open any
+ * button goes on, and does nothing else. */
+static void bare_wait_dark(void) {
     bare_light(0);
     int sound = bare_snd.open && !bare_snd.paused;
     if (sound) bare_stop_pcm();
     int64_t begin = bare_us();
-    int off = 0;
-    while (bare_in.lid && !off) {
+    int off = 0, on = 0;
+    while (!on && !off) {
         struct pollfd p[BARE_MAX_INPUTS];
         for (int i = 0; i < bare_in.count; i++) p[i] = (struct pollfd){ .fd = bare_in.fd[i], .events = POLLIN };
         poll(p, (nfds_t)bare_in.count, 1000);
         for (int i = 0; i < bare_in.count; i++) {
             struct input_event ev;
             while (read(bare_in.fd[i], &ev, sizeof ev) == (ssize_t)sizeof ev) {
-                if (ev.type == EV_SW && ev.code == SW_LID) bare_in.lid = ev.value;
+                if (ev.type == EV_SW && ev.code == SW_LID) {
+                    if (bare_in.lid && !ev.value) on = 1;
+                    bare_in.lid = ev.value;
+                }
                 if (ev.type == EV_KEY && ev.value == 0) bare_key(ev.code, 0);
-                if (ev.type == EV_KEY && ev.value == 1 && ev.code == KEY_POWER) off = 1;
+                if (ev.type != EV_KEY || ev.value != 1) continue;
+                if (!bare_in.lid) on = 1;
+                else if (ev.code == KEY_POWER) off = 1;
+                if (ev.code == BTN_MODE) bare_in.used = 1;      /* no menu when it is let go */
             }
         }
-        if (bare_us() - begin > 600 * 1000000LL) off = 1;
+        if (bare_us() - begin > BARE_DARK * 1000000LL) off = !on;
     }
+    bare_in.touched = bare_us();
     if (off) bare_push(-1, NULL);
     if (sound) bare_start_pcm();
     bare_light(1);
@@ -414,14 +431,16 @@ static void bare_read_inputs(void) {
             }
         }
     }
+    int alone = bare_in.held == 0 && bare_us() - bare_in.touched > BARE_LEFT_ALONE * 1000000LL;
     /* The program hears of it first: what the game has just saved goes to the card. */
-    if (bare_in.lid && !was) {
+    if ((bare_in.lid && !was) || (alone && !bare_in.dark_due)) {
         bare_push(1, "lid");
         bare_push(0, "lid");
-        bare_in.lid_due = 1;
-    } else if (bare_in.lid_due && bare_in.len == 0) {
-        bare_in.lid_due = 0;
-        if (bare_in.lid) bare_wait_for_lid();
+        bare_in.dark_due = 1;
+    } else if (bare_in.dark_due && bare_in.len == 0) {
+        bare_in.dark_due = 0;
+        if (alone && !bare_in.lid) bare_say("nobody has pressed a button for ten minutes: dark");
+        if (alone || bare_in.lid) bare_wait_dark();
     }
 }
 
