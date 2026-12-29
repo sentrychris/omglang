@@ -1,4 +1,4 @@
-<!-- Translated from English page dff7d79a. -->
+<!-- Translated from English page b4959e02. -->
 
 # Tableur
 
@@ -80,6 +80,28 @@ proposent les textes qui sont déjà dans la colonne.
 « Garder lignes et colonnes visibles », dans le menu « Affichage », retient ce qui est au-dessus et
 à côté de la cellule où vous êtes : les noms des colonnes restent quand vous descendez.
 
+## Mise en forme conditionnelle
+
+Les cellules peuvent prendre une couleur d’après ce qu’elles contiennent : rouge pour tout ce qui
+est en dessous de zéro, ou vert pour les dix plus grandes valeurs. Sélectionnez les cellules et
+choisissez « Nouveau… » sous « Mise en forme conditionnelle », dans le menu « Format ». Vous y dites
+quand elle s’applique et quel aspect ont alors les cellules. Quand une valeur change, sa couleur
+change aussi. Le même menu propose également :
+
+- « Couleurs du plus petit au plus grand » : les petites valeurs ont une couleur, les grandes une
+  autre, et le reste une teinte intermédiaire
+- « Barres selon la valeur » : une barre dans chaque cellule
+- « Petites images » : une flèche, un feu ou un drapeau qui montre si la valeur est grande ou petite
+
+Avec une formule, la couleur peut dépendre d’une autre cellule. Pour les cellules `A2` à `D9`,
+`=$C2>100` colore toute une ligne quand sa cellule de la colonne `C` est supérieure à 100. La
+formule est celle de la première cellule, et les autres utilisent les cellules qui leur
+correspondent, comme quand on la copie.
+
+« Toutes celles de cette feuille… » en montre la liste, pour les modifier ou les supprimer. Quand
+deux d’entre elles s’appliquent à une même cellule, la plus haute dans la liste compte en premier ;
+« Déplacer vers le haut » et « Déplacer vers le bas » changent leur ordre.
+
 ## Impression
 
 « Page… », dans le menu « Fichier », a le papier, ce qui figure en haut et en bas de chaque page, et
@@ -114,7 +136,6 @@ Enregistrez-le alors si vous voulez le garder.
 
 ## Ce qu’il ne sait pas encore faire
 
-Il ne trace pas de graphiques, n’affiche pas d’images et n’a pas de tableaux croisés dynamiques. Les
-couleurs qui dépendent de la valeur d’une cellule et les règles pour ce qui peut être saisi ne sont
-pas affichées. Les classeurs d’avant 2007 (`.xls`) et ceux avec un mot de passe ne peuvent pas être
-ouverts.
+Il ne trace pas de graphiques, n’affiche pas d’images et n’a pas de tableaux croisés dynamiques. Il
+ne connaît pas les règles pour ce qui peut être saisi. Les classeurs d’avant 2007 (`.xls`) et ceux
+avec un mot de passe ne peuvent pas être ouverts.

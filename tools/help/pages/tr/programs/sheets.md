@@ -1,4 +1,4 @@
-<!-- Translated from English page dff7d79a. -->
+<!-- Translated from English page b4959e02. -->
 
 # Hesap tablosu
 
@@ -78,6 +78,26 @@ listeyi açar. Başka hücrelerde ise sütunda zaten bulunan metinleri önerir.
 “Görünüm” menüsündeki “Satır ve sütunları görünür tut”, bulunduğunuz hücrenin üstündekileri ve
 yanındakileri yerinde tutar; böylece aşağı indiğinizde sütunların adları görünür kalır.
 
+## Koşullu biçimlendirme
+
+Hücreler içlerindekine göre renk alabilir: örneğin sıfırın altındaki her şey kırmızı ya da en büyük
+on değer yeşil olur. Hücreleri seçin, sonra “Biçim” menüsünde “Koşullu biçimlendirme” altındaki
+“Yeni…” seçeneğine tıklayın. Biçimlendirmenin ne zaman geçerli olacağını ve hücrelerin o zaman nasıl
+görüneceğini orada söylersiniz. Bir değer değişince rengi de değişir. Aynı menüde şunlar da vardır:
+
+- “Küçükten büyüğe değişen renkler”: küçük değerler bir renk, büyükler başka bir renk, aradakiler de
+  ikisinin arasında bir renk alır
+- “Değere göre uzayan çubuklar”: her hücrede bir çubuk
+- “Küçük resimler”: değerin ne kadar büyük olduğunu gösteren ok, trafik ışığı ya da bayrak
+
+Bir formülle bu, başka bir hücreye de bağlı olabilir. `A2` ile `D9` arasındaki hücreler için
+`=$C2>100`, `C` sütunundaki hücresi 100’den büyük olan satırları baştan sona renklendirir. Formül ilk
+hücre içindir; ötekiler, formül kopyalandığında olduğu gibi, kendi yanlarındaki hücreleri kullanır.
+
+“Bu sayfadakilerin tümü…” hepsini listeler; onları orada değiştirebilir ya da kaldırabilirsiniz. Bir
+hücre için ikisi birden geçerliyse önce üstteki uygulanır; “Yukarı taşı” ve “Aşağı taşı” sıralarını
+değiştirir.
+
 ## Yazdırma
 
 “Dosya” menüsündeki “Sayfa…” kâğıdı, her sayfanın üstünde ve altında duranları ve her sayfada
@@ -110,6 +130,5 @@ dahaki açışınızda tablo yine oradadır. Saklamak istiyorsanız o zaman kayd
 
 ## Henüz yapamadıkları
 
-Grafik çizmez, resim göstermez ve özet tabloları yoktur. Bir hücrenin değerine bağlı renkler ve
-neyin yazılabileceğine ilişkin kurallar gösterilmez. 2007 öncesinden hesap tabloları (`.xls`) ve
-parolalı olanlar açılamaz.
+Grafik çizmez, resim göstermez ve özet tabloları yoktur. Hücrelere neyin yazılabileceğine ilişkin
+kuralları tanımaz. 2007 öncesinden hesap tabloları (`.xls`) ve parolalı olanlar açılamaz.
