@@ -86,7 +86,7 @@ This tells the compiler that calls to `square(...)` should compile to
 `square` takes one argument, which is what the compiler assumes. A builtin
 that takes another number, or a varying one, also needs an entry in
 `cc_builtin_counts`, a little further down in the same file. A call with
-any other number of arguments raises TypeError when it is reached.
+any other number of arguments is a SyntaxError before the program begins.
 
 ### Step B — The machine-code runtime
 

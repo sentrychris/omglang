@@ -3578,28 +3578,38 @@ proc cc_builtin_takes(name: String, n: Int): Bool {
     return n == 1
 }
 
-# A call of the builtin `name`. A call with a number of arguments that
-# it does not take becomes `call_builtin(name, [args])`, which raises
-# the TypeError when, and only when, the call is reached. The back ends
-# need to know nothing about it.
+# A call of the builtin `name`.
 proc compile_builtin_call(name: String, args: [List]): Bool {
     alloc n := length(args)
-    alloc fits := cc_builtin_takes(name, n)
-    if fits == false {
-        cc_emit(["PUSH_STR", name])
+    if cc_builtin_takes(name, n) == false {
+        cc_note_count(name, cc_counts_text(cc_counts_of(name)), n, cc_current_line)
+        return cc_compile_for_names(args)
     }
-    alloc i := 0
-    loop i < n {
-        compile_expr(args[i])
-        i := i + 1
-    }
-    if fits {
-        cc_emit(["BUILTIN", cc_asks and has_key(CC_ASKING_BUILTINS, name) ? [name, n, CC_ASKING_BUILTINS[name]] : [name, n]])
-    } else {
-        cc_emit(["BUILD_LIST", n])
-        cc_emit(["BUILTIN", ["call_builtin", 2]])
-    }
+    for arg in args { compile_expr(arg) }
+    cc_emit(["BUILTIN", cc_asks and has_key(CC_ASKING_BUILTINS, name) ? [name, n, CC_ASKING_BUILTINS[name]] : [name, n]])
     return false
+}
+
+proc cc_counts_of(name: String): [Int] { return has_key(cc_builtin_counts, name) ? cc_builtin_counts[name] : [1] }
+
+# How many arguments the call of a builtin, of a proc and of a module's proc needs is known before the
+# program runs (docs/adr/0107). Those with a wrong number are told together with the names that
+# nothing declares, all at once.
+proc cc_note_count(name: String, wanted: String, got: Int, place: Int) {
+    append(cc_unknown, ["function '" + name + "' expects " + wanted + ", got " + got, "COUNT", cc_current_file, place, name, false, cc_tree])
+}
+
+# The arguments of such a call, of which nothing will run: there may be more to say about them.
+proc cc_compile_for_names(args: [List]): Bool {
+    for arg in args { compile_expr(arg) }
+    cc_emit(["BUILD_LIST", length(args)])
+    return false
+}
+
+# "1 argument", "2 to 3 arguments", "1 or 3 arguments"
+proc cc_counts_text(counts: [Int]): String {
+    if length(counts) == 1 { return counts[0] + " argument" + (counts[0] == 1 ? "" : "s") }
+    return counts[0] + (counts[1] == counts[0] + 1 ? " to " : " or ") + counts[length(counts) - 1] + " arguments"
 }
 
 # RAISE-helper names map to ErrorKind codes.
@@ -3642,7 +3652,10 @@ proc compile_raise(name: String, kind: Int, args: [List]): Bool {
         return false
     }
     if length(args) > 1 {
-        return compile_builtin_call(name, args)
+        cc_note_count(name, cc_counts_text(name == "raise" ? [0, 1, 2] : [0, 1]), length(args), cc_current_line)
+        cc_compile_for_names(args)
+        cc_emit(["RAISE", kind])
+        return false
     }
     if length(args) == 1 {
         compile_expr(args[0])
@@ -3894,7 +3907,8 @@ proc cc_collect_declared(node: List, acc: Dict): Dict {
 # it is in or false, the statements of the file]
 alloc cc_unknown := []
 # The same for a name of a module: [module, name, file, place, the names it has]
-# is in there too, with "MEMBER" in the place of the second.
+# is in there too, with "MEMBER" in the place of the second, and calls with a wrong number of
+# arguments: [what to say, "COUNT", file, place, the name, false, the statements].
 alloc cc_names_open := false
 alloc cc_tree := []            # the statements of the file that is compiled
 alloc cc_class_now: Bool | List := false
@@ -3998,7 +4012,7 @@ proc cc_has_a_name(node: Any): Bool {
 # an error or none by what can be worked out before.
 proc cc_check_left_out(block: List) {
     if cc_names_can_come() or cc_has_a_name(block) == false { return none }
-    alloc saved := [chk_scopes, chk_file_top_names, chk_static_imports, chk_noting]
+    alloc saved := [chk_scopes, chk_file_top_names, chk_static_imports, chk_noting, chk_left_out_names]
     # At the top level a name that is declared further down is there, only without a value.
     # (The first of the scopes is the file's own; a name in the others hides that of a module.)
     chk_scopes := [{**cc_file_top_names, **cc_local_scopes[0]}] + [{**scope} for scope in cc_local_scopes[1:]]
@@ -4007,11 +4021,14 @@ proc cc_check_left_out(block: List) {
     chk_file_top_names := cc_file_top_names
     chk_static_imports := cc_static_imports
     chk_noting := true
+    chk_left_out_names := {**chk_left_out_names}
+    cc_collect_declared(block, chk_left_out_names)
     chk_block(block)
     chk_scopes := saved[0]
     chk_file_top_names := saved[1]
     chk_static_imports := saved[2]
     chk_noting := saved[3]
+    chk_left_out_names := saved[4]
 }
 
 # Ends the compile when there are such names. The error is about the first; unknown_names() has
@@ -4021,15 +4038,18 @@ proc cc_refuse_unknown() {
     # Only programs in raw mode call such a name, and what builds one knows more about it.
     for entry in cc_unknown {
         alloc name: String := entry[0]
-        if entry[1] == "CALL" and (cc_raw_names == none ? length(name) > 2 and name[0:2] == "__" : has_key(cc_raw_names, name)) { return none }
+        if entry[1] == "CALL" and (cc_raw_names == none ? length(name) > 2 and name[0:2] == "__" : has_key(cc_raw_names, name)) {
+            cc_unknown := [e for e in cc_unknown if e[1] == "COUNT"]
+            if length(cc_unknown) == 0 { return none }
+            break
+        }
     }
-    alloc first := unknown_names()[0]
-    panic("UndefinedIdentError: " + first[0] + " on line " + line_in(first[2]) + " in " + first[1])
+    panic(unknown_names()[0][5])
 }
 
-# The names that nothing declares, of the compile that has just failed for them, as
-# [what to say, file, place, length of the name, on how many more lines it is]: file by file,
-# each name once in a file, in the order of the text.
+# The names that nothing declares and the calls with a wrong number of arguments, of the compile that has
+# just failed for them, as [what to say, file, place, length of the name, on how many more lines
+# it is, the whole message]: file by file, each once in a file, in the order of the text.
 proc unknown_names(): [List] {
     alloc files := []
     alloc of_file := {}
@@ -4059,7 +4079,7 @@ proc unknown_names(): [List] {
                 continue
             }
             alloc said := key
-            if length(out) < CC_MANY_UNKNOWN {
+            if length(out) < CC_MANY_UNKNOWN and how != "COUNT" {
                 if how == "MEMBER" {
                     alloc other := cc_nearest(name, [dict_keys(there)])
                     if other != "" { said := key + " (did you mean '" + inside + "." + other + "'?)" }
@@ -4067,13 +4087,17 @@ proc unknown_names(): [List] {
                     said := key + cc_hint_for(name, how, there, inside, tree)
                 }
             }
-            first[key] := [said, file, place, length(name), 0]
+            first[key] := [said, file, place, how == "COUNT" ? cc_last_name(there) : length(name), 0,
+                (how == "COUNT" ? "SyntaxError: " : "UndefinedIdentError: ") + said + " on line " + line_in(place) + " in " + file]
             lines[key] := line_in(place)
             append(out, first[key])
         }
     }
     return out
 }
+
+# How long the last name in "str.trim" is, which is where a call of it is marked.
+proc cc_last_name(name: String): Int { return length(name) - (str_find(name, ".") + 1) }
 
 # In the order of their places. There are never many.
 proc cc_in_order(entries: [List]): [List] {
@@ -7491,8 +7515,8 @@ proc compile_node(node: List): Bool {
                 # is one of these; its argument count is known, so check
                 # it here.
                 alloc nested_key := cc_enclosing_nested_key(cname)
-                if nested_key != false {
-                    cc_check_direct_call_arity(cname, nested_key, length(args), cc_current_line)
+                if nested_key != false and cc_is_wrong_count(cname, nested_key, length(args)) {
+                    return cc_compile_for_names(args)
                 }
                 cc_check_waiting(cname)
                 if cc_is_value_binding(cname) == false { cc_check_declared(cname, "CALL") }
@@ -7508,7 +7532,7 @@ proc compile_node(node: List): Bool {
             cc_check_waiting(cname)
             cc_check_declared(cname, "CALL")
             alloc resolved_call_name := cc_resolve_call_name(cname)
-            cc_check_direct_call_arity(cname, resolved_call_name, length(args), cc_current_line)
+            if cc_is_wrong_count(cname, resolved_call_name, length(args)) { return cc_compile_for_names(args) }
             alloc target := cc_compile_args(args, resolved_call_name)
             cc_emit(["CALL", target])
             return false
@@ -7980,13 +8004,15 @@ proc cc_lookup_proc_arity(mangled: String): Int {
     return -1
 }
 
-# Reject a direct CALL/TCALL whose argument count doesn't match the
-# callee's declared parameter count. Mirrors the Rust compiler's
-# `check_direct_call_arity` so both frontends produce identical errors.
-proc cc_check_direct_call_arity(bare_name: String, resolved: String, got: Int, line: Int): Bool {
+# Does the proc `resolved`, which the call names `name`, take another number of arguments? It is
+# noted then.
+proc cc_is_wrong_count(name: String, resolved: String, got: Int): Bool {
     if cc_lookup_proc_arity(resolved) == -1 or cc_takes(resolved, got) { return false }
-    panic("SyntaxError: function '" + bare_name + "' expects " + cc_expected(resolved) + ", got " + got + " on line " + line_in(line) + " in " + cc_current_file)
+    cc_note_count(name, cc_expected(resolved), got, cc_current_line)
+    return true
 }
+
+proc cc_takes_or_unknown(mangled: String, got: Int): Bool { return cc_lookup_proc_arity(mangled) == -1 or cc_takes(mangled, got) }
 
 # Can the proc be called with this many arguments?
 proc cc_takes(mangled: String, got: Int): Bool {
@@ -7997,10 +8023,8 @@ proc cc_takes(mangled: String, got: Int): Bool {
 # "2 arguments", "1 to 3 arguments"
 proc cc_expected(mangled: String): String {
     alloc most := cc_proc_arity[mangled]
-    if has_key(cc_proc_defaults, mangled) {
-        return (most - length(cc_proc_defaults[mangled])) + " to " + most + " arguments"
-    }
-    return most + " argument" + (most == 1 ? "" : "s")
+    if has_key(cc_proc_defaults, mangled) == false { return cc_counts_text([most]) }
+    return (most - length(cc_proc_defaults[mangled])) + " to " + most + " arguments"
 }
 
 proc cc_find_loaded(resolved: String): Bool | List {
@@ -8753,10 +8777,8 @@ proc cc_resolve_static_import_call(callee: List, argc: Int): Bool | String {
         return false
     }
     alloc mangled := info[0] + member
-    if cc_lookup_proc_arity(mangled) == -1 or cc_takes(mangled, argc) == false {
-        return false
-    }
-    return mangled
+    if cc_lookup_proc_arity(mangled) == -1 { return false }
+    return cc_is_wrong_count(alias + "." + member, mangled, argc) ? false : mangled
 }
 
 proc cc_is_std_import(p: String): Bool {
@@ -11045,14 +11067,8 @@ proc compile_stmt(stmt: List): Bool {
         if expr[0] == "call" and expr[1][0] == "id" {
             alloc cname := expr[1][1]
             alloc rk := cc_raise_kind(cname)
-            if rk != -1 {
-                compile_raise(cname, rk, expr[2])
-                if length(expr[2]) > (cname == "raise" ? 2 : 1) {
-                    cc_emit_simple("RET")
-                }
-                return false
-            }
-            if cname != "_omg_traceback_of" and cc_calls_builtin(cname) == false and cc_calls_value(cname) == false and cc_lookup_comp_var(cname) == false and cc_try_depth == 0 and length(cc_finally_stack) == 0 and cc_result_fits(cc_resolve_call_name(cname), true) {
+            if rk != -1 { return compile_raise(cname, rk, expr[2]) }
+            if cname != "_omg_traceback_of" and cc_calls_builtin(cname) == false and cc_calls_value(cname) == false and cc_lookup_comp_var(cname) == false and cc_try_depth == 0 and length(cc_finally_stack) == 0 and cc_result_fits(cc_resolve_call_name(cname), true) and cc_takes_or_unknown(cc_resolve_call_name(cname), length(expr[2])) {
                 # Direct tail call of a top-level proc. Not inside a
                 # `try` block: a tail call gives up the current frame,
                 # and with it the handler, so an error raised by the
@@ -11060,7 +11076,6 @@ proc compile_stmt(stmt: List): Bool {
                 alloc args := expr[2]
                 cc_check_declared(cname, "CALL")
                 alloc resolved_tcall_name := cc_resolve_call_name(cname)
-                cc_check_direct_call_arity(cname, resolved_tcall_name, length(args), cc_current_line)
                 alloc target := cc_compile_args(args, resolved_tcall_name)
                 # Drain any open SETUP_EXCEPT blocks before transferring
                 # control out of this function.
@@ -12493,6 +12508,26 @@ alloc chk_noting := false
 alloc chk_tree := []
 
 # The same for a name that nothing defines, with what was probably meant.
+# In what is never compiled: is it a call with a wrong number of arguments? The rest of the
+# program is asked while its code is made.
+proc chk_count(name: String, got: Int, line: Int) {
+    if chk_noting == false or chk_in_function_scope(name) or has_key(chk_left_out_names, name) { return none }
+    if name == "raise" or name == "panic" {
+        if got > (name == "raise" ? 2 : 1) { cc_note_count(name, cc_counts_text(name == "raise" ? [0, 1, 2] : [0, 1]), got, line) }
+    } elif cc_calls_builtin(name) {
+        if cc_builtin_takes(name, got) == false { cc_note_count(name, cc_counts_text(cc_counts_of(name)), got, line) }
+    } elif cc_calls_value(name) == false {
+        chk_proc_count(name, cc_resolve_call_name(name), got, line)
+    }
+}
+
+proc chk_proc_count(name: String, mangled: String, got: Int, line: Int) {
+    if cc_takes_or_unknown(mangled, got) == false { cc_note_count(name, cc_expected(mangled), got, line) }
+}
+
+# What a block that never runs declares itself: a proc in there may take the place of another one.
+alloc chk_left_out_names := {}
+
 proc chk_undefined(what: String, name: String, line: Int, stored: Bool) {
     alloc there := chk_scopes[::-1] + [chk_file_top_names]
     alloc how := what == "function" ? "CALL" : what == "command" ? "ALONE" : stored ? "STORE" : "LOAD"
@@ -12736,6 +12771,7 @@ proc chk_expr(node: List): Bool {
         }
         if callee[0] == "id" {
             alloc cname := callee[1]
+            if cname != "_omg_traceback_of" { chk_count(cname, n, line) }
             if cc_is_builtin(cname) or cc_raise_kind(cname) != -1 or cname == "_omg_traceback_of" or chk_is_defined(cname) {
                 return false
             }
@@ -12755,12 +12791,7 @@ proc chk_expr(node: List): Bool {
                     chk_no_export(alias, member, info[3], line)
                     return false
                 }
-                if has_key(info[1], member) {
-                    alloc target := info[0] + member
-                    if chk_noting == false and cc_lookup_proc_arity(target) != -1 and cc_takes(target, n) == false {
-                        chk_error(line, "'" + alias + "." + member + "' expects " + cc_expected(target) + ", got " + n)
-                    }
-                }
+                if chk_noting and has_key(info[1], member) { chk_proc_count(alias + "." + member, info[0] + member, n, line) }
             }
             return false
         }
@@ -13091,6 +13122,11 @@ proc check_file(in_path: String): [String] {
         alloc u := cc_parsed_units[i]
         chk_unit(u[0], u[1])
         i := i + 1
+    }
+    # Calls with a wrong number of arguments were noted while the code was made.
+    for unit in [[abs_path]] + cc_parsed_units {
+        chk_file := unit[0]
+        for entry in cc_in_order([e for e in cc_unknown if e[1] == "COUNT" and e[2] == chk_file]) { chk_error(entry[3], entry[0]) }
     }
     chk_units := [[abs_path, ast]] + cc_parsed_units
     cc_parsed_units := []

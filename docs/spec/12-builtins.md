@@ -21,7 +21,7 @@ alloc measure := length
 emit [measure("abc"), [n |> hex for n in [10, 255]], measure == length]         # [3, [a, ff], true]
 ```
 
-**[builtins.arguments]** What is given is tested before anything happens: a wrong number of arguments is a TypeError. A value of a kind that the function does not take is a TypeError, and one of the right kind with which it can do nothing a ValueError.
+**[builtins.arguments]** What is given is tested before anything happens: a wrong number of arguments is a TypeError, and in a call by the name of the function a [SyntaxError](06-procs.md) before the program runs. A value of a kind that the function does not take is a TypeError, and one of the right kind with which it can do nothing a ValueError.
 
 ```omg
 ;;;omg
@@ -35,7 +35,14 @@ sqrt(-4)                        # ValueError
 
 ```omg
 ;;;omg
-emit sqrt(4, 2)                 # TypeError
+alloc root := sqrt
+emit root(4, 2)                 # TypeError
+```
+
+```omg
+;;;omg
+emit 1
+emit sqrt(4, 2)                 # SyntaxError
 ```
 
 **[builtins.nothing]** A function that has nothing to give gives `none`.
