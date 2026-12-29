@@ -1,0 +1,293 @@
+;;;omg
+# A webcam that does not exist (USB Video Class), for usb_thing.omg and tests/camera/stand_in.omg.
+# What it sends is from webcam_picture.omg, a new picture whenever it is time for one, whether
+# the one before has gone out or not. Moods:
+#
+#     jpeg, plain       it has only sizes with JPEGs, or only some that are not compressed
+#     bulk              its pictures come from a bulk endpoint
+#     old, new          version 1.0 and 1.5 of the standard, in place of 1.1
+#     stays             a bit that has to change with each picture does not
+#     noend             it does not say when a picture is over
+#     silent            it never sends anything
+#     strict            it refuses requests that are longer than those of version 1.0
+#     narrow            only 900 bytes a millisecond for it
+#     infrared          it has a second camera that sees grey only, and that one comes first
+#     bumpy             parts of its pictures are damaged now and then
+#
+# `complaints` says what one has done with it that is not right.
+
+import "usb_redir.omg" as redir
+import "webcam_picture.omg" as pictures
+import "../../../tools/draw/jpeg_write.omg" as jpeg
+
+alloc YUY2 := [0x59, 0x55, 0x59, 0x32, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]
+alloc Y800 := [0x59, 0x38, 0x30, 0x30, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]
+alloc SIZES := [[160, 120], [320, 240], [640, 480]]
+alloc RATES := [30, 15, 10, 5]
+
+# What can be set, by unit and number: [bytes, least, most, step, usual].
+alloc KNOBS := {
+    "2:2": [2, -64, 64, 1, 0], "2:3": [2, 0, 95, 1, 32], "2:5": [1, 0, 2, 1, 1], "2:11": [1, 0, 1, 1, 1], "2:10": [2, 2800, 6500, 10, 4600],
+    "1:2": [1, 1, 8, 9, 8], "1:4": [4, 3, 2047, 1, 250],
+}
+
+class Webcam extends redir.Device {
+    alloc numbers := [0x1209, 5]
+    alloc texts := ["OMG", "Test Camera", "1"]
+    alloc cls := 0xEF
+    alloc how := {}
+    alloc wanted := {}                  # what a stream was asked for (PROBE),
+    alloc agreed := {}                  # and what it is to do (COMMIT)
+    alloc set := {}
+    alloc complaints := []
+    alloc sending := false
+    alloc since := 0                    # when it began, in ms
+    alloc number := 0                   # of the picture that comes next
+    alloc packets := 0                  # so many are out, or it was time for them
+    alloc parts := []                   # of pictures, still to be sent
+    alloc cache := {}
+    alloc bumps := 1
+
+    proc init() { self.describe() }
+    proc mood(name) {
+        self.how[name] := true
+        self.describe()
+        return none
+    }
+    proc has_mood(name) { return has_key(self.how, name) }
+
+    # --- what it says about itself ---
+
+    proc version() { return self.has_mood("old") ? 0x100 : self.has_mood("new") ? 0x150 : 0x110 }
+
+    proc describe() {
+        alloc body := to_bytes([])
+        if self.has_mood("infrared") { body := body + self.one(2, 0x82, [[Y800, 8]], false) }
+        alloc formats := []
+        if not self.has_mood("jpeg") { append(formats, [YUY2, 16]) }
+        body := body + self.one(0, 0x81, formats, not self.has_mood("plain"))
+        self.configs := [redir.configuration(1, body)]
+        return none
+    }
+
+    proc one(first, address, formats, jpegs) {
+        alloc v := [self.version(), 2]
+        alloc says := redir.says
+        alloc units := says([0x24, 2, 1, [0x201, 2], 0, 0, [0, 2], [0, 2], [0, 2], 3, 0x0A, 0, 0])
+        units := units + says([0x24, 5, 2, 1, [0, 2], 2, 0x43, 0x14, 0] + (self.version() > 0x100 ? [0] : []))
+        units := units + says([0x24, 3, 3, [0x101, 2], 0, 2, 0])
+        alloc group := says([11, first, 2, 14, 3, 0, 0])
+        alloc out := group + redir.interface(first, 0, 1, 14, 1, 0)
+        out := out + says([0x24, 1, v, [13 + length(units), 2], [6_000_000, 4], 1, first + 1]) + units
+        out := out + redir.news(0x80 + 6 + first, 16, 8) + says([0x25, 3, [16, 2]])
+        alloc streams := to_bytes([])
+        alloc number := 0
+        for f in formats {
+            number += 1
+            streams := streams + says([0x24, 4, number, length(SIZES)] + f[0] + [f[1], 1, 0, 0, 0, 0])
+            for i, s in SIZES { streams := streams + self.size(5, i + 1, s, s[0] * s[1] * f[1] // 8) }
+            streams := streams + says([0x24, 13, 1, 1, 4])
+        }
+        if jpegs {
+            number += 1
+            streams := streams + says([0x24, 6, number, length(SIZES), 1, 1, 0, 0, 0, 0])
+            for i, s in SIZES { streams := streams + self.size(7, i + 1, s, s[0] * s[1] * 2) }
+            streams := streams + says([0x24, 13, 1, 1, 4])
+        }
+        alloc bulk := self.has_mood("bulk")
+        out := out + redir.interface(first + 1, 0, bulk ? 1 : 0, 14, 2, 0)
+        out := out + says([0x24, 1, number, [13 + number + length(streams), 2], address, 0, 3, 0, 0, 0, 1] + [0 for i in 0..number]) + streams
+        if bulk { return out + redir.bulk(address, 512) }
+        for i, room in self.rooms() { out := out + redir.interface(first + 1, i + 1, 1, 14, 2, 0) + redir.says([5, address, 5, [room, 2], 4]) }
+        return out
+    }
+    # For each setting how much the endpoint sends in a millisecond, as its descriptor has it:
+    # the packet, and in bits 11 and 12 how many more of them.
+    proc rooms() { return self.has_mood("narrow") ? [192, 900] : [192, 512, 1024, 1024 | (1 << 11), 1024 | (2 << 11)] }
+
+    proc size(kind, n, s, bytes) {
+        return redir.says([0x24, kind, n, 0, [s[0], 2], [s[1], 2], [bytes * 40, 4], [bytes * 240, 4], [bytes, 4], [333333, 4], length(RATES)] + [[10_000_000 // r, 4] for r in RATES])
+    }
+
+    # --- what it is told ---
+
+    proc wrong(what) {
+        if not (what in self.complaints) { append(self.complaints, what) }
+        return none
+    }
+
+    proc asked(kind, request, value, index, most, data) {
+        alloc [what, unit, face] := [value >> 8, index >> 8, index & 255]
+        if kind & 0x7F != 0x21 { return none }
+        if unit == 0 and face in [1, 3] and what in [1, 2] { return self.stream(face, what, request, most, data) }
+        alloc key := f"{unit}:{what}"
+        if not (face in [0, 2]) or not has_key(KNOBS, key) { return none }
+        alloc k := KNOBS[key]
+        if request == 1 {
+            alloc v := redir.from_little(data, 0, length(data))
+            if v >> (8 * length(data) - 1) == 1 { v -= 1 << (8 * length(data)) }
+            if length(data) != k[0] or v < k[1] or v > k[2] { return none }
+            self.set[key] := v
+            self.cache := {}
+            return to_bytes([])
+        }
+        if request == 0x86 { return to_bytes([3]) }
+        alloc v := request == 0x81 ? self.now(key) : request == 0x82 ? k[1] : request == 0x83 ? k[2] : request == 0x84 ? k[3] : k[4]
+        return redir.little(v, k[0])
+    }
+    proc now(key) { return has_key(self.set, key) ? self.set[key] : KNOBS[key][4] }
+
+    proc room() { return self.has_mood("strict") or self.has_mood("old") ? 26 : self.has_mood("new") ? 48 : 34 }
+    proc stream(face, what, request, most, data) {
+        if request == 0x85 { return redir.little(self.room(), 2) }
+        if request == 1 {
+            if length(data) != self.room() { return none }
+            alloc plan := self.plan(face, data)
+            if what == 1 {
+                self.wanted[face] := plan
+                return to_bytes([])
+            }
+            if plan == none { return none }
+            if not has_key(self.wanted, face) { self.wrong("it was told what to do before it was asked") }
+            if self.setting(face) != 0 { self.wrong("it was told what to do while it had room on the bus") }
+            self.agreed[face] := plan
+            return to_bytes([])
+        }
+        alloc p := has_key(self.wanted, face) ? self.wanted[face] : self.plan(face, bytes_repeat(0, 26))
+        if what == 2 { p := has_key(self.agreed, face) ? self.agreed[face] : p }
+        return redir.little(1, 2) + to_bytes([p.format, p.frame]) + redir.little(10_000_000 // p.rate, 4) + bytes_repeat(0, 10) + redir.little(p.most, 4) + redir.little(p.payload, 4) + bytes_repeat(0, self.room() - 26)
+    }
+    # What it makes of a wish: the nearest that it can do.
+    proc plan(face, b) {
+        alloc plain := not self.has_mood("jpeg")
+        alloc formats := (plain ? 1 : 0) + (self.has_mood("plain") ? 0 : 1)
+        alloc format := b[2] < 1 or b[2] > formats ? 1 : b[2]
+        alloc frame := b[3] < 1 or b[3] > length(SIZES) ? 1 : b[3]
+        alloc time := redir.from_little(b, 4, 4)
+        alloc rate := RATES[0]
+        for r in RATES { if abs(10_000_000 // r - time) < abs(10_000_000 // rate - time) { rate := r } }
+        alloc [w, h] := SIZES[frame - 1]
+        alloc kind := face == 3 and self.has_mood("infrared") ? "grey" : format == 1 and plain ? "yuy2" : "jpeg"
+        alloc most := kind == "yuy2" or kind == "jpeg" ? w * h * 2 : w * h
+        # Room for all of it, with the heads, and a little more. JPEGs are a tenth or less.
+        alloc need := (kind == "jpeg" ? most // 5 : most) * rate // 1000 * 9 // 8 + 12
+        alloc payload := 0
+        for r in self.rooms() {
+            alloc n := (r & 0x7FF) * ((r >> 11) + 1)
+            if payload < need { payload := n }
+        }
+        if self.has_mood("bulk") { payload := 16384 }
+        return {format: format, frame: frame, rate: rate, width: w, height: h, kind: kind, most: most, payload: payload}
+    }
+
+    # --- what it sends ---
+
+    proc changed() {
+        self.stop()
+        return none
+    }
+    proc stop() {
+        self.sending := false
+        self.pause := 100
+        self.parts := []
+        return none
+    }
+    proc begin(face) {
+        if not has_key(self.agreed, face) {
+            self.wrong("pictures are wanted, but nobody has said which")
+            return redir.REFUSED
+        }
+        self.plan_now := self.agreed[face]
+        self.sending := true
+        self.since := time_ms()
+        self.packets := 0
+        self.number := 0
+        self.parts := []
+        self.pause := 4
+        return redir.OK
+    }
+    alloc plan_now := none
+
+    proc film(address, on) {
+        if not on {
+            self.stop()
+            return redir.OK
+        }
+        alloc face := address == 0x82 ? 3 : 1
+        # With the infrared one, the other is 0x81 still but its interfaces are the first two.
+        return self.begin(face)
+    }
+
+    proc picture(n) {
+        alloc p := self.plan_now
+        alloc key := f"{p.kind}:{p.width}:{n % 32}"
+        if not has_key(self.cache, key) {
+            alloc im := pictures.make(n % 32 * 1000 + 7, p.width, p.height, self.now("2:2"))
+            self.cache[key] := p.kind == "yuy2" ? pictures.yuy2(im) : p.kind == "jpeg" ? jpeg.written(im, 85, true, true) : to_bytes([im[2][i * 4] for i in 0..p.width * p.height])
+        }
+        return self.cache[key]
+    }
+
+    # The next picture, if it is time for one, else none.
+    proc due() {
+        if not self.sending or self.has_mood("silent") or time_ms() - self.since < self.number * 1000 // self.plan_now.rate { return none }
+        alloc n := self.number
+        self.number += 1
+        return self.picture(n)
+    }
+
+    # A picture in parts of at most `room` bytes, each with its head.
+    proc cut(b, room) {
+        alloc bit := self.has_mood("stays") ? 0 : (self.number - 1) & 1
+        alloc out := []
+        alloc at := 0
+        loop at < length(b) {
+            alloc n := length(b) - at
+            if n > room - 12 { n := room - 12 }
+            alloc flags := 0x80 | bit | (at + n == length(b) and not self.has_mood("noend") ? 2 : 0)
+            if self.has_mood("bumpy") {
+                self.bumps := (self.bumps * 1103515245 + 12345) & 0x7FFFFFFF
+                if (self.bumps >> 8) % 40 == 0 { flags := flags | 0x40 }
+            }
+            append(out, to_bytes([12, flags, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) + b[at:at + n])
+            at += n
+        }
+        return out
+    }
+
+    proc tick() {
+        if self.has_mood("bulk") { return self.tick_bulk() }
+        if not self.sending { return none }
+        # The endpoint sends once in a millisecond, whether there is something or not.
+        alloc now := time_ms() - self.since
+        if now - self.packets > 60 { self.packets := now - 60 }
+        loop self.packets < now {
+            self.packets += 1
+            if length(self.parts) == 0 {
+                alloc b := self.due()
+                if b != none { self.parts := self.cut(b, self.plan_now.payload) }
+            }
+            alloc part := length(self.parts) > 0 ? list_pop(self.parts, 0) : to_bytes([])
+            self.send(redir.PIECE, self.packets, to_bytes([self.which(), redir.OK]) + redir.little(length(part), 2) + part)
+        }
+        return none
+    }
+    proc which() { return self.plan_now.kind == "grey" ? 0x82 : 0x81 }
+
+    # Bulk: somebody asks, and gets one part with each transfer.
+    proc tick_bulk() {
+        alloc asked := has_key(self.waits, 0x81) and length(self.waits[0x81]) > 0
+        if asked and not self.sending { return self.begin(1) }
+        if not self.sending { return none }
+        if length(self.parts) == 0 {
+            alloc b := self.due()
+            if b != none { self.parts := self.cut(b, self.plan_now.payload) }
+        }
+        loop length(self.parts) > 0 and has_key(self.waits, 0x81) and length(self.waits[0x81]) > 0 { self.say(0x81, list_pop(self.parts, 0)) }
+        return none
+    }
+    proc went_on(address) {
+        self.has := {}
+        return self.stop()
+    }
+}
