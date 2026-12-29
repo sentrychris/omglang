@@ -677,7 +677,8 @@ moving the rest one level in.
 
 The error kinds you'll see: `RuntimeError`, `TypeError`, `ValueError`,
 `IndexError`, `KeyError`, `ZeroDivisionError`, `AssertionError`,
-`UndefinedIdentError`, `ModuleImportError`, `FrozenWriteError`, and those
+`UndefinedIdentError`, `ModuleImportError`, `FrozenWriteError`, those of the
+system (`FileError`, `NetError`, `ProcessError`, `SystemError`), and those
 that programs make themselves.
 
 An `except` can say which kinds it is for. The first one that fits runs, one
@@ -706,6 +707,39 @@ try {
 A kind can have parts, with a dot between them: `raise("ConfigError.Missing", text)`.
 Then `except err: ConfigError` takes it together with every other `ConfigError`, and
 `except err: ConfigError.Missing` that one alone.
+
+What the system refuses has such a kind. The first name says what it was about, the
+second what a program could do about it, in the same words on Linux, Windows and
+macOS:
+
+```omg
+proc notes(path) {
+    try {
+        return read_file(path)
+    } except _: FileError.NotFound {
+        return ""                       # the first time: there are none yet
+    }                                   # everything else goes on to whoever called
+}
+
+try {
+    alloc c := tcp_connect("127.0.0.1", 9, 2000)
+} except err: NetError.Refused | NetError.Timeout {
+    emit "nobody is there: try later"
+} except err: NetError {
+    emit "no way to get there: " + err
+}
+```
+
+| | |
+| - | - |
+| `FileError` | files, folders and disks: `.NotFound`, `.Exists`, `.Denied`, `.WrongKind`, `.NotEmpty`, `.Full`, `.Busy`, `.OtherDisk`, `.Limit`, `.Damaged` |
+| `NetError` | connections and names of computers: `.NotFound`, `.Refused`, `.Timeout`, `.Closed`, `.Unreachable`, `.Busy`, `.Denied` |
+| `ProcessError` | other programs: `.NotFound`, `.Denied`, `.WrongKind`, `.Limit` |
+| `SystemError` | the clock, terminals, windows, sound, foreign libraries |
+
+Each of them can also be `.Unsupported`: this system does not have it. What
+[each part means](agents/language.md#errors-of-the-system) is in the reference. A
+wrong argument, such as a file handle that is closed, stays a `ValueError`.
 
 **Uncaught** errors print a Python-style traceback to stderr — file,
 line, its text, and the chain of `proc` calls that led to the failure — before
@@ -890,8 +924,8 @@ end it at once.
 `process_kill(pid, force)` does the same to any process, by the number
 that `getpid()` and `pid` give, and `process_kill(-pid, force)` to every
 process of the group that began with that one (see `group`; not on
-Windows). It returns `false` when there is no such process, and raises a
-`ValueError` when the process belongs to somebody else.
+Windows). It returns `false` when there is no such process, and raises
+`ProcessError.Denied` when the process belongs to somebody else.
 
 With `pty` the program has a terminal of its own, as in a terminal
 window: 24 rows of 80 columns, or the size you name. The result then has
@@ -984,7 +1018,7 @@ emit bytes_to_string(tcp_read(ours, 65536))    # 15 letters
 ```
 
 Everything it needs has to be open or read before. A system that cannot
-do it (Windows) raises a ValueError. Do not go on without it then, or say
+do it (Windows) raises `ProcessError.Unsupported`. Do not go on without it then, or say
 so to whoever uses the program.
 
 ### The settings of a terminal
@@ -1014,12 +1048,12 @@ A terminal is 0, 1 or 2 for the one behind standard input, output or
 errors, the `pty` of a program that was started, or a path such as
 `"/dev/tty"` or `"/dev/ttyS0"`. `terminal_size` takes the same, and so
 does `pty_resize(terminal, rows, columns)`, which gives it another size.
-The result is `none` for what is no terminal, and changing that is a
-`ValueError`.
+The result is `none` for what is no terminal, and changing that is
+`SystemError.WrongKind`.
 
 What is changed is changed for every program that uses the terminal, and
 stays when yours ends. (`stdin_set_raw` is undone then.) Windows has
-nothing like it: there `terminal_settings` is a `ValueError`.
+nothing like it: there `terminal_settings` raises `SystemError.Unsupported`.
 
 ### Signals and job control
 
