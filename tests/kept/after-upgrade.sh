@@ -3,7 +3,7 @@
 #
 #   tests/kept/after-upgrade.sh RELEASE OMG [PROCESSORS]      such as: tests/kept/after-upgrade.sh v0.3.0 bin/omg 3
 #
-# RELEASE is a tag or a commit. All programs in its tools/, examples/ and benchmarks/ are checked with OMG. What it
+# RELEASE is a tag or a commit. All programs in its tests/, tools/, examples/ and benchmarks/ are checked with OMG. What it
 # refuses is checked with the omg of the release too, and what that refused already does not count (raw-mode programs, mostly).
 # Prints each refusal with its reason, then a summary. Exit code 1 when there are any. About 4 minutes of one processor.
 set -euo pipefail
@@ -11,7 +11,7 @@ release=$1; omg=$(realpath "$2"); many=${3:-3}
 work=$(mktemp -d); trap 'rm -r -- "$work"' EXIT
 mkdir "$work/old"; git archive "$release" | tar -x -C "$work/old"
 cd "$work/old"; chmod +x bin/omg
-find tools examples benchmarks -name '*.omg' | sort > "$work/files"
+find tests tools examples benchmarks -name '*.omg' | sort > "$work/files"
 one() {  # omg file: its name and the reason in one line, if it is refused
     out=$("$1" --check "$2" 2>&1) || printf '%s\t%s\n' "$2" "$(printf %s "$out" | head -n 2 | tr '\n' ' ' | cut -c1-300)"
 }
