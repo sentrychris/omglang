@@ -8,7 +8,7 @@
 
 export type ValueType =
     | 'int' | 'float' | 'number' | 'string' | 'bool' | 'list' | 'dict'
-    | 'frozen dict' | 'none' | 'any' | 'never';
+    | 'frozen dict' | 'proc' | 'none' | 'any' | 'never';
 
 export interface ParamDoc {
     name: string;
