@@ -106,10 +106,18 @@ if [ -n "$again" ]; then
     say "greeter ended"
     until_said 'textbox "Search" = set'
     say "launcher after sleep"
-    # The clock was hours slow, and is set. She has not been away for that long.
+    # The clock was hours slow, and is set. She has not been away for that long,
+    # and a message of a minute has not been there for longer.
+    ada /bin/env XDG_RUNTIME_DIR=/run/user/1000 notify-send -t 60000 "Still here" >> /check/wifi 2>&1
+    until_said 'Still here'
     date -s "@$(($(date +%s) + 7200))" > /dev/null
     sleep 5
+    if grep -q 'Still here' $said; then say "message there"; else say "message gone"; fi
     if ps -e -o comm= | grep -q -x omg-greeter; then say "clock set, locked"; else say "clock set, open"; fi
+    # Now it is set back. The message goes when its minute is over, and not two hours later.
+    date -s "@$(($(date +%s) - 7200))" > /dev/null
+    while grep -q 'Still here' $said; do sleep 1; done
+    say "message over"
     exit
 fi
 echo '* * * * * echo a minute >> ~/minutes' | ada crontab -

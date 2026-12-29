@@ -2,7 +2,10 @@
 
 Shows a message at the edge of the desktop.
 
-    notify-send TITLE [TEXT]
+    notify-send [-t MS] TITLE [TEXT]
+
+It goes after six seconds, or after as many milliseconds as `-t` says. With
+`-t 0` it stays until somebody closes it.
 
 ## Examples
 
