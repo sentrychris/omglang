@@ -9,6 +9,7 @@
 #   omg <file.omg> [args...]           Compile and run
 #   omg <file.omgb> [args...]          Run precompiled bytecode
 #   omg --profile <file> [args...]     Run, and say where the time went
+#   omg --cover <file> [args...]       Run, and say which statements never ran
 #   omg -e | --eval <code> [args...]   Evaluate an inline OMG snippet
 #   omg --fmt [--check] <file.omg>...  Format OMG source files
 #   omg --test [--only TEXT] [--all] [path...]   Run the tests in *_test.omg files
@@ -30,6 +31,7 @@
 #   vm.omg           runs bytecode (what `omg file.omg` uses)
 #   bytecode.omg     reads a .omgb file back in
 #   profile.omg      adds up where the time went  (--profile)
+#   cover.omg        adds up which statements ran  (--cover)
 #   needed.omg       leaves out what a program cannot reach, for the next four
 #   native-x64.omg   bytecode -> x86-64 executable  (--build)
 #   native-c.omg     bytecode -> C     (--emit-c, --build --target c)
@@ -45,6 +47,7 @@ import "flow.omg" as flow
 import "vm.omg" as vm
 import "bytecode.omg" as bc
 import "profile.omg" as prof
+import "cover.omg" as cover
 import "backends/needed.omg" as needed
 import "backends/native-c.omg" as ncc
 import "typing.omg" as typing
@@ -286,6 +289,13 @@ alloc use_vm := false
 # it started to run the program.
 alloc profile_to := none
 
+# For omg --cover. In the process of the program: where to leave which statements ran, the
+# beginning of the names of two files. In the one that watches: what was asked for.
+alloc cover_to := ""
+alloc cover_std := false       # also the modules of std/
+alloc cover_lcov := ""         # a file for the report in the format of lcov
+alloc cover_least := 0         # with less than that many percent it fails
+
 # Where the runtime of this process is, or none if it is not one that
 # programs can run on.
 proc machine_code_host(): List? {
@@ -428,9 +438,13 @@ proc in_name(c: String): Bool {
 # hosted program's `args[1..]`.
 proc run_source_text(src: String, file_label: String, forward_args: [String]) {
     proc step() {
+        if cover_to != "" { cc.cover_into(cover_to + ".ran", cover_std) }
         return cc.compile_parts(src, file_label)
     }
     alloc compiled := compile_guarded(step, file_label, src)
+    if cover_to != "" {
+        cover.write_points(cover_to, [[file, cc.line_in(place), cc.column_in(place)] for [file, place] in cc.covered_points()])
+    }
     alloc parsed := bc.from_compiler(compiled)
     no_raw_mode(parsed, file_label)
     if use_vm == false {
@@ -1821,6 +1835,79 @@ proc fmt_files(argv: [String]) {
     }
 }
 
+# === --cover (which statements ran) ======================================
+
+# A name for files that go away again.
+proc temp_name(what: String): String {
+    alloc name := "omg-" + what + "-" + getpid() + "-" + time_ms()
+    for one in ["TMPDIR", "TEMP", "TMP", ""] {
+        alloc dir := one == "" ? "/tmp" : env_get(one) ?? ""
+        if dir != "" and is_dir(dir) { return dir + "/" + name }
+    }
+    return name
+}
+
+# If given[i] is an option of --cover, how many words it takes, else 0.
+proc cover_option(given: [String], i: Int): Int {
+    if given[i] == "--std" {
+        cover_std := true
+        return 1
+    }
+    if (given[i] in ["--lcov", "--at-least"]) == false or i + 1 >= length(given) { return 0 }
+    if given[i] == "--lcov" {
+        cover_lcov := given[i + 1]
+        return 2
+    }
+    try { cover_least := int(given[i + 1]) } except err: ValueError { return 0 }
+    return 2
+}
+
+# What the process of the program gets in front of its file.
+proc covered_args(base: String): [String] {
+    return ["--covered", base] + (cover_std ? ["--std"] : [])
+}
+
+# The report. Gives the exit code: `code`, or 1 when less ran than was asked for.
+proc cover_report(code: Int, tests: Bool, show: Proc): Int {
+    if length(cover.files) == 0 { return code }
+    alloc [lines, percent] := cover.report(current_dir, tests)
+    for line in lines { show(line) }
+    if cover_lcov != "" {
+        proc step() {
+            alloc h := file_open(cover_lcov, "w")
+            file_write(h, cover.lcov(current_dir, tests))
+            file_close(h)
+        }
+        or_say("write", cover_lcov, step)
+    }
+    if percent >= cover_least { return code }
+    show(f"omg --cover: {percent} percent ran, and {cover_least} were asked for")
+    return code == 0 ? 1 : code
+}
+
+# omg --cover [--std] [--lcov OUT] [--at-least N] FILE [args...]
+proc run_covered(given: [String]) {
+    alloc i := 0
+    loop i < length(given) {
+        alloc words := cover_option(given, i)
+        if words == 0 { break }
+        i := i + words
+    }
+    if i >= length(given) or given[i][:2] == "--" or ends_with(given[i], ".omgb") {
+        exit_with_error("usage: omg --cover [--std] [--lcov <out>] [--at-least <percent>] <file.omg> [args...]")
+    }
+    alloc start := test_runner_cmd(own_exe())
+    if start == false { exit_with_error("omg --cover: this omg cannot start another process") }
+    alloc base := temp_name("cover")
+    alloc code := cover.run(start + covered_args(base) + given[i:])
+    cover.add(base)
+    alloc out := file_open("/dev/stderr", "a")
+    proc show(line: String) { file_write(out, line + "\n") }
+    code := cover_report(code, false, show)
+    file_close(out)
+    exit(code)
+}
+
 # === --test (built-in test runner) =======================================
 
 proc test_skip_dir(name: String): Bool {
@@ -2011,8 +2098,9 @@ proc test_run_one(runner_cmd: Bool | List, test_file, args_for_it: [String]): Bo
     return true
 }
 
-# omg --test [--only TEXT] [--all] [path...]
+# omg --test [--only TEXT] [--all] [--cover and its options] [path...]
 proc run_tests(given: [String]) {
+    alloc covered := false
     alloc only := ""
     alloc all := false
     alloc paths := []
@@ -2023,8 +2111,12 @@ proc run_tests(given: [String]) {
         } elif given[i] == "--only" and i + 1 < length(given) {
             i := i + 1
             only := given[i]
+        } elif given[i] == "--cover" {
+            covered := true
+        } elif covered and cover_option(given, i) > 0 {
+            i := i + cover_option(given, i) - 1
         } elif given[i][:2] == "--" {
-            exit_with_error("usage: omg --test [--only TEXT] [--all] [path...]")
+            exit_with_error("usage: omg --test [--only TEXT] [--all] [--cover [--std] [--lcov <out>] [--at-least <percent>]] [path...]")
         } else {
             append(paths, given[i])
         }
@@ -2036,15 +2128,9 @@ proc run_tests(given: [String]) {
         return false
     }
     alloc runner_cmd := test_runner_cmd(own_exe())
+    if covered and runner_cmd == false { exit_with_error("omg --cover: this omg cannot start another process") }
     # Where the process of a file leaves how many of its tests passed.
-    alloc told := "omg-test-" + getpid() + "-" + time_ms()
-    for name in ["TMPDIR", "TEMP", "TMP", ""] {
-        alloc dir := name == "" ? "/tmp" : env_get(name) ?? ""
-        if dir != "" and is_dir(dir) {
-            told := dir + "/" + told
-            break
-        }
-    }
+    alloc told := temp_name("test")
     # Of all files. One without such procs is a test itself.
     alloc passed := 0
     alloc failed := 0
@@ -2056,7 +2142,9 @@ proc run_tests(given: [String]) {
         alloc names := [name for name in test_names(text, f) if str_find(name, only) >= 0]
         if length(names) == 0 and str_find(f, only) < 0 { continue }
         alloc began := time_ms()
-        alloc ok := test_run_one(runner_cmd, f, length(names) == 0 ? [f] : ["-e", test_program(f, only, all, told)])
+        alloc what := length(names) == 0 ? [f] : ["-e", test_program(f, only, all, told)]
+        alloc ok := test_run_one(runner_cmd, f, covered ? covered_args(told) + what : what)
+        if covered { cover.add(told) }
         alloc ms := time_ms() - began
         if ms < 0 { ms := 0 }
         total_ms := total_ms + ms
@@ -2076,9 +2164,13 @@ proc run_tests(given: [String]) {
     emit "---"
     alloc more := skipped > 0 ? ", " + skipped + " skipped" : ""
     emit "" + (passed + failed + skipped) + " test(s): " + passed + " passed, " + failed + " failed" + more + " (" + total_ms + " ms)"
-    if failed > 0 {
-        exit(1)
+    alloc code := failed > 0 ? 1 : 0
+    if covered {
+        emit ""
+        proc show(line: String) { emit line }
+        code := cover_report(code, true, show)
     }
+    if code > 0 { exit(code) }
 }
 
 # === Usage ===============================================================
@@ -2091,11 +2183,17 @@ proc usage() {
     emit "  omg --vm <file> [args...]           The same on the bytecode interpreter"
     emit "  omg --profile <file> [args...]      Run, and say where the time went"
     emit "      [--stacks <out>]                and write every stack of calls to a file"
+    emit "  omg --cover <file> [args...]        Run, and say which statements never ran"
+    emit "      [--lcov <out>]                  also as a file for editors and services"
+    emit "      [--at-least <percent>]          fail when less of the program ran"
+    emit "      [--std]                         tell of the standard library too"
     emit "  omg -e | --eval <code> [args...]    Evaluate an inline OMG snippet"
     emit "  omg --fmt [--check] <file.omg>...   Format OMG source files"
     emit "  omg --test [path...]                Run the tests in *_test.omg files: procs whose"
     emit "      [--only <text>] [--all]         names begin with test_. Only those with this text"
     emit "                                      in their names; say what passed too"
+    emit "      [--cover]                       and say which statements no test ran. The"
+    emit "                                      options of --cover may follow"
     emit "  omg --compile <in.omg> <out.omgb>   Compile to bytecode (no run)"
     emit "  omg --check <file.omg>              Static-check without running"
     emit "  omg --build <in.omg> [<out>]        Build a native executable"
@@ -2157,6 +2255,17 @@ if cmd == "--profile" {
         exit_with_error("omg --profile: only for programs that run as machine code, on Linux and on Windows x86-64")
     }
     exit(prof.watch([own_exe(), "--profiled"] + args_tail(2), stacks_to))
+}
+if cmd == "--cover" { run_covered(args_tail(2)) }
+if cmd == "--covered" {
+    cover_to := args[2]
+    list_pop(args, 1)
+    list_pop(args, 1)
+    if args[1] == "--std" {
+        cover_std := true
+        list_pop(args, 1)
+    }
+    cmd := args[1]
 }
 if cmd == "--profiled" {
     profile_to := prof.connect(args[2])
