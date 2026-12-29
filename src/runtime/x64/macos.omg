@@ -875,6 +875,123 @@ proc mac_library(which, a, b) {
     return __ccall(__import("exit"), a, 0, 0, 0, 0, 0, 0)
 }
 
+# --- the certificates of the system ---------------------------------------------------------
+#
+# What the person and the administrator have set for certificates. A setting is a dict of
+# the system (CFDictionary); Security.framework is loaded when it is asked for.
+
+alloc MAC_CERT_SAYS_NOTHING := 0
+alloc MAC_CERT_TRUSTED := 1
+alloc MAC_CERT_REFUSED := 3
+
+proc mac_authorities(trusted, refused) {
+    if mac_library(LIBC_DLOPEN, "/System/Library/Frameworks/Security.framework/Security" + S_DATA, 2) == 0 { return 0 - ENOENT }
+    alloc pool := mac_cf("objc_autoreleasePoolPush", 0, 0, 0, 0)
+    alloc cell := rt_alloc(16)
+    alloc code := 0
+    alloc domain := 0                    # of the person, then of the administrator
+    loop domain < 2 {
+        __poke64(cell, 0)
+        alloc r := mac_cf("SecTrustSettingsCopyCertificates", domain, cell, 0, 0) & 0xFFFFFFFF
+        alloc certs := __peek64(cell)
+        if r == 0 and certs != 0 {
+            alloc n := mac_cf("CFArrayGetCount", certs, 0, 0, 0)
+            alloc i := 0
+            loop i < n {
+                alloc cert := mac_cf("CFArrayGetValueAtIndex", certs, i, 0, 0)
+                alloc says := mac_cert_says(cert, 0, cell)
+                if domain == 1 {
+                    # The person's word goes first, and has been counted.
+                    says := says != MAC_CERT_SAYS_NOTHING ? MAC_CERT_SAYS_NOTHING : mac_cert_says(cert, 1, cell)
+                }
+                if says != MAC_CERT_SAYS_NOTHING { mac_add_cert(says == MAC_CERT_TRUSTED ? trusted : refused, cert) }
+                i := i + 1
+            }
+        } elif r != 0 and r != 0xFFFF9D51 {               # errSecNoTrustSettings: nobody has set anything
+            code := 0 - EIO
+        }
+        if certs != 0 { mac_cf("CFRelease", certs, 0, 0, 0) }
+        domain := domain + 1
+    }
+    rt_free(cell, 16)
+    mac_cf("objc_autoreleasePoolPop", pool, 0, 0, 0)
+    return code
+}
+
+proc mac_cf(name, a, b, c, d) { return __ccall(mac_library(LIBC_DLSYM, 0, name + S_DATA), a, b, c, d, 0, 0, 0) }
+
+proc mac_add_cert(list, cert) {
+    alloc data := mac_cf("SecCertificateCopyData", cert, 0, 0, 0)
+    if data == 0 { return 0 }
+    rt_list_push(list, T_BYTES, rt_bytes_from(mac_cf("CFDataGetBytePtr", data, 0, 0, 0), mac_cf("CFDataGetLength", data, 0, 0, 0)))
+    mac_cf("CFRelease", data, 0, 0, 0)
+    return 0
+}
+
+# What the settings of a domain say about a certificate, for servers of TLS: the first of
+# them that says anything.
+proc mac_cert_says(cert, domain, cell) {
+    __poke64(cell, 0)
+    alloc r := mac_cf("SecTrustSettingsCopyTrustSettings", cert, domain, cell, 0) & 0xFFFFFFFF
+    alloc settings := __peek64(cell)
+    if r != 0 or settings == 0 { return MAC_CERT_SAYS_NOTHING }
+    alloc own := mac_signs_itself(cert)
+    alloc n := mac_cf("CFArrayGetCount", settings, 0, 0, 0)
+    # No setting at all is "always trust this certificate".
+    alloc says := n == 0 and own ? MAC_CERT_TRUSTED : MAC_CERT_SAYS_NOTHING
+    alloc i := 0
+    loop i < n and says == MAC_CERT_SAYS_NOTHING {
+        says := mac_setting_says(mac_cf("CFArrayGetValueAtIndex", settings, i, 0, 0), own, cell)
+        i := i + 1
+    }
+    mac_cf("CFRelease", settings, 0, 0, 0)
+    return says
+}
+
+# Whether who signed the certificate has the same name as whom it is for.
+proc mac_signs_itself(cert) {
+    alloc by := mac_cf("SecCertificateCopyNormalizedIssuerSequence", cert, 0, 0, 0)
+    alloc whom := mac_cf("SecCertificateCopyNormalizedSubjectSequence", cert, 0, 0, 0)
+    alloc same := by != 0 and whom != 0 and (mac_cf("CFEqual", by, whom, 0, 0) & 255) != 0
+    if by != 0 { mac_cf("CFRelease", by, 0, 0, 0) }
+    if whom != 0 { mac_cf("CFRelease", whom, 0, 0, 0) }
+    return same
+}
+
+# What a CFDictionary has for a key, or 0.
+proc mac_cf_field(dict, name) {
+    alloc key := mac_cf("CFStringCreateWithCString", 0, name + S_DATA, 0x08000100, 0)     # UTF-8
+    alloc value := mac_cf("CFDictionaryGetValue", dict, key, 0, 0)
+    mac_cf("CFRelease", key, 0, 0, 0)
+    return value
+}
+
+proc mac_setting_says(setting, own, cell) {
+    # For one program or one name of a server only: that is no answer for all.
+    if mac_cf_field(setting, "kSecTrustSettingsApplication") != 0 { return MAC_CERT_SAYS_NOTHING }
+    if mac_cf_field(setting, "kSecTrustSettingsPolicyString") != 0 { return MAC_CERT_SAYS_NOTHING }
+    alloc policy := mac_cf_field(setting, "kSecTrustSettingsPolicy")
+    if policy != 0 {
+        alloc about := mac_cf("SecPolicyCopyProperties", policy, 0, 0, 0)
+        if about == 0 { return MAC_CERT_SAYS_NOTHING }
+        alloc oid := mac_cf("CFDictionaryGetValue", about, __peek64(mac_library(LIBC_DLSYM, 0, "kSecPolicyOid" + S_DATA)), 0, 0)
+        alloc tls := __peek64(mac_library(LIBC_DLSYM, 0, "kSecPolicyAppleSSL" + S_DATA))
+        alloc same := oid != 0 and (mac_cf("CFEqual", oid, tls, 0, 0) & 255) != 0
+        mac_cf("CFRelease", about, 0, 0, 0)
+        if not same { return MAC_CERT_SAYS_NOTHING }
+    }
+    alloc result := 1                                         # what it means when it is not there
+    alloc number := mac_cf_field(setting, "kSecTrustSettingsResult")
+    if number != 0 {
+        __poke64(cell, 0)
+        mac_cf("CFNumberGetValue", number, 3, cell, 0)       # kCFNumberSInt32Type
+        result := __peek32(cell)
+    }
+    if result == 3 { return MAC_CERT_REFUSED }
+    if result == 2 or (result == 1 and own) { return MAC_CERT_TRUSTED }     # as a root; a root
+    return MAC_CERT_SAYS_NOTHING
+}
+
 # A program is never made in memory alone (os_exec_image): there is no need.
 proc mac_memfd_create(name, flags) { return 0 - ENOSYS }
 proc mac_execveat(fd, path, argv, envp, flags) { return 0 - ENOSYS }
