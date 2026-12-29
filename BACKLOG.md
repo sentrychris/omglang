@@ -41,7 +41,7 @@ What is being done in each lane, and what to take if nobody has it:
 | D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
 | G | G53, G54 | G55: the timers of pages in the browser go wrong when the clock is set. Then G50 and G51: what `git` and the PDF documents still lack |
 | I | | I13, pictures of programs in sources. I9 needs a person: no update can be published without a key |
-| T | T28: the browser runs what strangers write with all rights of the user | T30: a page with 50 pictures waits for each |
+| T | T24: a page inside a page, which many logins and all payments use | T30: a page with 50 pictures waits for each |
 
 **Numbers.** New items take the next free one: L51, K63, D8, G60, I14, T36, P2.
 Those below them that are not in this list are given out. New decisions: 50, or
@@ -119,8 +119,7 @@ server, types and clicks, and compares pictures.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| T28 | L | taken | **Pages without rights.** The process that runs a page also holds the user's cookies and can read their files. It should have nothing but the page (seccomp, which Linux and OMG OS have), and a small one beside it the network, cookies and files ([browser](docs/handoff/browser.md)) |
 | T29 | M | begun | **`Intl` for scripts**, half done on the branch `claude/project-thread-2auooj`, whose guide says what is missing ([browser](docs/handoff/browser.md)). Without it nodejs.org and archive.org stop |
-| T24 | M | taken, after T28 | **Frames**: a page inside a page, kept apart as ADR 17 asks. Many logins and all payments use them |
+| T24 | M | taken | **Frames**: a page inside a page, kept apart as ADR 17 asks. Many logins and all payments use them |
 | T30 | S | open | **Several requests at once.** A page with 50 pictures waits for each |
 | T31 | M | open | **What else pages ask for**: workers, canvas, animations, `BigInt`, HTTP/2 |
