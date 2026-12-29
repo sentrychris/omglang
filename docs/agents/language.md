@@ -249,9 +249,9 @@ Rules:
   match), and runs the optional `else` block if none matched. `break`,
   `continue` and `return` work inside `match` arms.
 - A call with the wrong number of arguments is a SyntaxError before the
-  program begins where the call names what it calls: a proc of the file, a
-  builtin, or `module.name` of a file that is imported at the top level
-  (decision 107). Through a value (a closure, a parameter, an item of a list)
+  program begins where the call names what it calls: a proc or class of the
+  file, a builtin, `super.init`, or `module.name` of a file that is imported
+  at the top level (decision 107). Through a value (a closure, a parameter, an item of a list)
   and for `call_builtin` it is a TypeError at run time.
 - `module.name` where the module has no such name is an
   UndefinedIdentError before the program begins, too, when the file imports

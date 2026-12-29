@@ -56,7 +56,8 @@ class A { proc init(n) { self.n := n } }
 class B extends A { }
 emit B(7).n                     # 7
 class Empty { }
-Empty(1)                        # TypeError
+alloc e := Empty
+e(1)                            # TypeError
 ```
 
 **[classes.self]** `self` in a method, a static one left out, and in the value of a field is the object. It is no parameter that is written down, cannot be given another value, and in a nested proc it is still the object. Outside of a class it is a
