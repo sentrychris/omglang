@@ -5489,7 +5489,8 @@ static int omg_os_link_there(int at, const char *path) {
  * that this makes. */
 static FILE *omg_os_fopen(int at, const char *path, const char *mode, int allowed) {
 #ifdef _WIN32
-    if (omg_os_link_there(at, path)) { errno = mode[0] == 'x' ? EEXIST : EACCES; return NULL; }
+    if (omg_os_link_there(at, path)) { errno = mode[0] == 'x' ? EEXIST : ELOOP; return NULL; }
+    if (!path[0]) { errno = ENOENT; return NULL; }
     /* Always binary: text mode would rewrite line endings. */
     const wchar_t *wm = L"rb";
     if (mode[0] == 'w') wm = strchr(mode, '+') ? L"wb+" : L"wb";
@@ -7520,7 +7521,7 @@ static Value omg_builtin_file_open3(Value path, Value mode, Value allowed) {
     else if (fm[0] == 'x') errno = EEXIST;
     else fp = omg_os_own_stream(own, fm[0] != 'r');
 #ifdef _WIN32
-    if (!fp && errno == EACCES && omg_os_is_dir(at, full)) errno = EISDIR;
+    if (!fp && errno == EACCES && omg_os_is_dir(at, full)) errno = fm[0] == 'x' ? EEXIST : EISDIR;
 #endif
 #ifndef _WIN32
     /* Unix opens a directory to read, and then cannot read from it. */
@@ -7915,6 +7916,30 @@ static Value omg_builtin_file_set_times(Value path, Value read, Value written) {
     return omg_builtin_file_set_times4(path, read, written, omg_bool(1));
 }
 
+#ifdef _WIN32
+/* Is there a folder with this name? A link to one is none. */
+static int omg_real_dir(const char *path) {
+    DWORD a = omg_os_attrs(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY;
+}
+
+/* Why nothing could be made at `path`. Some calls say no more than that
+ * something is wrong when it is a place below a file: that is not there. */
+static DWORD omg_place_why(const char *path, DWORD why) {
+    size_t n = strlen(path);
+    if (why != ERROR_INVALID_PARAMETER) return why;
+    while (n > 0 && path[n - 1] != '/' && path[n - 1] != '\\') n--;
+    if (n < 2) return why;
+    char *folder = (char *)malloc(n);
+    if (!folder) return why;
+    memcpy(folder, path, n - 1);
+    folder[n - 1] = 0;
+    DWORD a = omg_os_attrs(folder);
+    free(folder);
+    return a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY) ? ERROR_PATH_NOT_FOUND : why;
+}
+#endif
+
 /* make_hard_link(old, new): one more name for a file, which is as much its
  * name as the first. For a link: for the link itself. */
 static Value omg_builtin_make_hard_link(Value old, Value path) {
@@ -7924,7 +7949,7 @@ static Value omg_builtin_make_hard_link(Value old, Value path) {
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(was), *wn = omg_os_wide(full);
     int ok = w && wn && CreateHardLinkW(wn, w, NULL);
-    DWORD e = GetLastError();
+    DWORD e = ok ? 0 : omg_place_why(full, GetLastError());
     free(w);
     free(wn);
     if (!ok) { SetLastError(e); omg_path_panic("make_hard_link: cannot make", at, full); }
@@ -8452,11 +8477,26 @@ static Value omg_builtin_file_rename(Value old_path, Value new_path) {
         free(wnew);
         omg_panicf("FileError.NotFound", "cannot rename '%s': invalid path", full_old);
     }
-    BOOL ok = MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING);
-    DWORD err = ok ? 0 : GetLastError();
+    /* What has the new name already is replaced, as on other systems: a file by a
+     * file and an empty folder by a folder. Windows would also put a folder where
+     * a file is, and no folder where another is. */
+    int folder = omg_real_dir(full_old);
+    DWORD there = folder ? omg_os_attrs(full_new) : INVALID_FILE_ATTRIBUTES;
+    DWORD err = 0;
+    if (there != INVALID_FILE_ATTRIBUTES && !(there & FILE_ATTRIBUTE_DIRECTORY)) err = ERROR_DIRECTORY;
+    else if (!MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING)) err = omg_place_why(full_new, GetLastError());
+    if ((err == ERROR_ACCESS_DENIED || err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) && omg_real_dir(full_new)) {
+        if (!folder) {
+            if (omg_os_attrs(full_old) != INVALID_FILE_ATTRIBUTES) err = 336;       /* ERROR_DIRECTORY_NOT_SUPPORTED */
+        } else if (!RemoveDirectoryW(wnew)) {
+            if (GetLastError() == ERROR_DIR_NOT_EMPTY) err = ERROR_DIR_NOT_EMPTY;
+        } else {
+            err = MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING) ? 0 : GetLastError();
+        }
+    }
     free(wnew);
     free(wold);
-    if (!ok) {
+    if (err) {
         omg_fail_win("FileError", err, "cannot rename '%s' to '%s'", full_old, full_new);
     }
 #else
