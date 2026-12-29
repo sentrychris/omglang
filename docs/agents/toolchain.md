@@ -628,6 +628,16 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
   code that changes the keys of a dict has to change the shape or end it
   (`SHAPE_NONE`), and what changes the methods of a class calls
   `rt_methods_changed`.
+- **Several fields of one variable are found together**
+  ([ADR 96](../adr/0096-fields-of-one-object-are-found-together.md)): every
+  dict has a shape, not only objects, and `mg_find_groups` looks for fields that
+  are read or set with nothing in between that could change the variable or
+  take a key away. The first one compares the shape with what the place has
+  noted (`mg_look_at`; `rt_fields_at` looks when it is a new one), the others take
+  their entry from there (`mg_to_field`). A field that is not there has the offset
+  -1 and goes the slow way. What a group may go across is in `MG_LOOKS`,
+  `MG_LOOKING`, `MG_CHANGING` and `MG_GROUP_CALM`: nothing that runs code of the
+  program.
 - **Values with a count that go into a list or a field** are stored after the
   body (`mg_store_counted`, `mg_set_counted`), without the runtime's help
   when the place is there: `mg_swap_in` puts the new one in and `.swap`, one
