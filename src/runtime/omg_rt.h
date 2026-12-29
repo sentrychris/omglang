@@ -9063,6 +9063,43 @@ static Value omg_unix_connect(const OmgUnixAddr *sa, const char *host) {
     return omg_local_socket(fd, OMG_H_CONN);
 }
 
+/* The number in a host of the form "fd:<number>", or -1 for any other host: "fd:3::1" is an address. */
+static int omg_given_number(const OmgStr *host) {
+    size_t n = strlen(host->data);
+    if (n < 4 || n > 8 || n != (size_t)host->len || strncmp(host->data, "fd:", 3) != 0) return -1;
+    return strspn(host->data + 3, "0123456789") == n - 3 ? atoi(host->data + 3) : -1;
+}
+
+/* Take over the socket that whoever started us has left open for us, one that listens or a connection. What
+ * we opened ourselves is closed when we become another program, and is none. */
+static Value omg_given_socket(int fd, int kind, const char *none_there) {
+#ifdef _WIN32
+    (void)fd;
+    (void)kind;
+    omg_panic("NetError.Unsupported", none_there);
+#else
+    union { struct sockaddr any; struct sockaddr_storage room; } sa;
+    socklen_t size = sizeof(sa);
+    int how = fcntl(fd, F_GETFD), found = 0;
+    if (how >= 0 && !(how & FD_CLOEXEC)) {
+        int connected = getpeername(fd, &sa.any, &size) == 0;
+        size = sizeof(sa);
+        if (getsockname(fd, &sa.any, &size) == 0) {
+            int listens = 0;
+            socklen_t len = sizeof(listens);
+            /* macOS does not say it: there it is one without a peer. */
+            if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listens, &len) != 0) listens = errno == ENOPROTOOPT;
+            found = kind == OMG_H_LISTENER ? listens && !connected : connected;
+        }
+    }
+    if (!found) omg_panic("NetError.NotFound", none_there);
+    omg_no_inherit(fd);
+    if (kind == OMG_H_CONN) omg_sock_prepare(fd);
+    if (sa.any.sa_family == AF_UNIX) return omg_local_socket(fd, kind);
+    return omg_int((int64_t)omg_tcp_alloc(fd, kind));
+#endif
+}
+
 static Value omg_builtin_tcp_listen(Value host, Value port) {
     if (host.tag != OMG_STR || port.tag != OMG_INT) {
         omg_panic("TypeError", "tcp_listen() expects (host: str, port: int)");
@@ -9071,6 +9108,8 @@ static Value omg_builtin_tcp_listen(Value host, Value port) {
         omg_panicf("ValueError", "tcp_listen: port %lld out of range 0..65535",
                    (long long)port.v.i);
     }
+    int given = omg_given_number(host.v.s);
+    if (given >= 0) return omg_given_socket(given, OMG_H_LISTENER, "tcp_listen: this program was started without a listening socket of that number");
     OmgUnixAddr un;
     if (omg_unix_addr(host, &un, "tcp_listen")) return omg_unix_listen(&un, host.v.s->data);
     struct addrinfo *res = omg_has_nul(host.v.s) ? NULL : omg_resolve_addr(host.v.s->data, (int)port.v.i, 1);
@@ -9239,6 +9278,8 @@ static Value omg_builtin_tcp_connect3(Value host, Value port, Value ms) {
         omg_panicf("ValueError", "tcp_connect: port %lld out of range 0..65535",
                    (long long)port.v.i);
     }
+    int given = omg_given_number(host.v.s);
+    if (given >= 0) return omg_given_socket(given, OMG_H_CONN, "tcp_connect: this program was started without a connection of that number");
     OmgUnixAddr un;
     if (omg_unix_addr(host, &un, "tcp_connect")) return omg_unix_connect(&un, host.v.s->data);
     struct addrinfo *res = omg_has_nul(host.v.s) ? NULL : omg_resolve_addr(host.v.s->data, (int)port.v.i, 0);
@@ -11314,7 +11355,9 @@ static OmgGiven *omg_fds_option(Value v, int *count) {
             omg_panicf("TypeError", "%s: the values of fds are handles or none", omg_start_name);
         }
         out[n].number = number;
-        out[n].fd = e->val.tag == OMG_INT ? (int)omg_stream_get(e->val.v.i, -1, omg_start_name).fd : -1;
+        OmgTcpEntry *any = e->val.tag == OMG_INT ? omg_tcp_get(e->val.v.i) : NULL;     /* a listener too */
+        if (any) out[n].fd = (int)any->fd;
+        else out[n].fd = e->val.tag == OMG_INT ? (int)omg_stream_get(e->val.v.i, -1, omg_start_name).fd : -1;
         n++;
     }
     *count = n;

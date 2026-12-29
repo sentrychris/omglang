@@ -113,6 +113,7 @@ places where Windows shows through.
 | Area | On Windows |
 | ---- | ---------- |
 | `fork()` | Works, though Windows has no such thing: the program starts itself once more and takes over the memory of the first ([how](adr/0071-copies-on-windows.md)). So a copy takes as long as starting a program, and longer the more memory there is. After `ffi_open` or `ffi_alloc`, and through C, it raises `ProcessError.Unsupported`. |
+| `tcp_listen("fd:3", 0)`, `tcp_connect("fd:3", 0)` | `NetError.Unsupported`: a program cannot be started with sockets that are open already, as `fds` is not there either. |
 | `interrupted()` | Counts Ctrl-C and Ctrl-Break in the console, where elsewhere it counts SIGINT and SIGTERM. A `tcp_poll` in progress notices within a tenth of a second. |
 | Sockets | The `tcp_*` builtins, `tcp_poll` included, behave as elsewhere, so the [HTTP server](09-http-server.md) serves many connections at once here too. |
 | A window | The `window_` builtins work as on Linux. An executable that uses them imports `user32.dll` and `gdi32.dll` beside `kernel32.dll`; others do not. While the user drags or resizes a window the program waits inside `window_poll`. See [10-video.md](10-video.md). |
