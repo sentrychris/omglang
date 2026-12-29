@@ -1266,9 +1266,9 @@ proc test_usage() { exit(0) }
 proc test_more() { emit "not reached" }
 EOF
 assert_eq "--test: a test that ends the program is not a pass" "  FAIL  test_count: expected 2, got 1
-          File \"ends_test.omg\", line 3, column 28, in test_count
+          File \"ends_test.omg\", line 3, column 26, in test_count
             proc test_count() { test.eq(1, 2) }
-                                       ^
+                                     ^^
   FAIL  the program ended before all of its tests had run: something in it calls exit()
   FAIL  ends_test.omg (N ms)
 ---
