@@ -59,10 +59,9 @@ Then:
 
 What the language is about to get is written only if you ask for it with
 `--with`, so that programs for the present toolchain stay what they are:
-`operators` (classes whose objects can be added, compared, indexed, shown, ADR 80),
-`defer` (ADR 85) and `parts` (kinds of errors with a dot in them, ADR 93). The
-reference knows all of them from the text of the decisions. Whoever finishes one
-of them takes its name out of `gn_with` in `generate.omg`.
+`operators` (classes whose objects can be added, compared, indexed, shown, ADR 80).
+The reference knows it from the text of the decision. Whoever finishes something
+of the kind takes its name out of `gn_with` in `generate.omg`.
 
 `reference.omg` is a small interpreter that walks the syntax tree. The
 four back ends share one compiler, so comparing them with each other
