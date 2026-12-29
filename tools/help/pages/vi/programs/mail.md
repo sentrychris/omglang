@@ -1,4 +1,4 @@
-<!-- Translated from English page 93abe6ba. -->
+<!-- Translated from English page c6ba4d26. -->
 
 # Email
 
@@ -19,6 +19,10 @@ hãy tìm “IMAP” và “SMTP”.
 
 Trong “Tệp” có cài đặt của từng tài khoản và “Tài khoản khác…”.
 
+Nếu thư gửi đến các địa chỉ khác cũng vào cùng tài khoản này, hãy ghi những địa chỉ đó vào “Các địa chỉ khác của bạn” trong
+cài đặt của tài khoản. Khi đó “Từ” cho bạn chọn chúng lúc viết, và thư trả lời được gửi từ địa chỉ mà thư đã được viết tới.
+Nhà cung cấp của bạn phải cho phép điều này.
+
 ## Đọc
 
 Bên trái là các thư mục, kèm số thư bạn chưa đọc. Thư bạn chọn hiện ở dưới danh sách, và được tính là đã đọc sau một giây.
@@ -32,10 +36,19 @@ Bên trái là các thư mục, kèm số thư bạn chưa đọc. Thư bạn ch
 - `Shift` hoặc `Ctrl` cùng một lần nhấp để chọn nhiều thư. Bạn có thể kéo chúng vào một thư mục
 - `F5`: xem có thư mới không. Thư cũng tự đến
 
-“Tìm” tìm tên, địa chỉ và chủ đề ngay khi bạn gõ. Với `Enter`, máy chủ tìm cả trong nội dung thư.
+“Tìm” tìm tên, địa chỉ và chủ đề ngay khi bạn gõ. `Enter` tìm cả trong nội dung thư, trước tiên trên máy tính này rồi trên máy
+chủ. Mọi từ đều phải có trong thư. Những từ đứng liền nhau được đặt trong dấu ngoặc kép: `"cup of tea"`.
 
 Những thư bạn đã mở và thư của 30 ngày gần đây nằm trên máy tính này, và đọc được khi không có mạng. Những gì bạn làm với chúng trong
 lúc đó sẽ được làm trên máy chủ sau.
+
+## Phân loại thư mới
+
+“Quy tắc cho thư mới…” trong menu “Tệp” đưa thư mới vào các thư mục, đánh dấu chúng là đã đọc hoặc gắn sao. Một quy tắc nêu
+các từ có trong người gửi, người nhận hoặc chủ đề, và quy tắc đầu tiên phù hợp sẽ được áp dụng. “Phân loại các thư như thư
+này…” trong menu “Email” bắt đầu một quy tắc với người gửi của thư đang hiện.
+
+Các quy tắc hoạt động khi chương trình thư đang chạy. Thư mà bạn đưa trở lại hộp thư đến sẽ ở lại đó.
 
 ## Lời mời
 
