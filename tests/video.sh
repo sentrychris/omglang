@@ -434,17 +434,17 @@ try {
 }
 EOF
 window_want="1
-
+none
 0
 ValueError: window_draw: the pixels do not make whole rows of the given width
 TypeError: window_draw() expects every pixel to be an integer
-
-
-
-
+none
+none
+none
+none
 ValueError: window_cursor: the shape must be \"arrow\", \"hand\", \"text\", \"wait\", \"move\", \"size-h\", \"size-v\", \"size-down\" or \"size-up\"
 copied by omg
-
+none
 ValueError: window_poll(): no such window
 ValueError: clipboard_get(): no such window"
 
