@@ -220,6 +220,9 @@ for way in digest sha; do
     assert_eq "one that nobody can read ($way)" "t.pdf: 3 pages" "$(who $way 3)"
     assert_eq "is right at once, also when the scanner wants its newest word" "2 0" "$(grep -c . "$W/questions") $(grep -c "wrong password" "$T/log")"
 done
+answers ada engine
+assert_eq "one that nobody could read is not sent so that everybody can" "scan: others in this network could read the password, because the scanner does not encrypt it
+scan: The scanner does not take this password. x3 0" "$(who "digest turns" 0 | uniq -c | sed 's/^ *1 //; s/^ *\([0-9]*\) \(.*\)/\2 x\1/') $(grep -c "for all to read" "$T/log")"
 answers ada motor ada engine
 assert_eq "a wrong one, and then the right one" "scan: The scanner does not take this password.
 t.pdf: 1 page" "$(who digest 0)"

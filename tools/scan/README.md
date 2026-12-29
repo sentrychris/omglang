@@ -72,7 +72,8 @@ one ([`trust.omg`](../print/lib/trust.omg), the same for printers with `ipps://`
 NAME` or a dialog takes a new one. Whoever is in between at the very first time is not
 noticed; `scanners show` says the sum of the certificate, to be compared with what the
 scanner says about itself. A password never goes without TLS to a computer that once had it,
-unless as a sum.
+unless as a sum. And one that was given to a scanner that only wanted a sum is asked for again,
+with the warning, when the scanner wants to see the password itself.
 
 ## Copies
 
