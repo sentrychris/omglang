@@ -1,8 +1,11 @@
 # Fixtures of the drawing library's tests
 
 `tests/draw.sh` builds and runs `draw_test.omg`, which tests
-[`tools/draw/`](../../tools/draw/README.md), and `svg_test.omg`, which
-tests the part of it that draws SVG.
+[`tools/draw/`](../../tools/draw/README.md), `svg_test.omg`, which
+tests the part of it that draws SVG, and `board_test.omg`, which tests
+the part that a web page's `<canvas>` is drawn with. What boards look
+like beside Chromium's is a test of the browser
+([`sketches.js`](../browser/README.md)).
 
 Where the expected answers come from:
 
@@ -24,6 +27,7 @@ Where the expected answers come from:
 | `cff/` | two fonts whose outlines are in the CFF format, and how many curves each glyph has, the box around it and its area | [`cff/make.py`](cff/make.py) wrote the fonts, whose letters are noise but use every command of the format. [FreeType](https://freetype.org/) says what they look like |
 | `slide/` | three fonts with a sliding weight, and what their letters, lines and kerning are at four places among their looks | [`slide/make.py`](slide/make.py) wrote the fonts, whose letters and changes are noise. [HarfBuzz](https://harfbuzz.github.io/) says what they look like |
 | `drawings.txt`, `drawings.png` | sixty SVG drawings, one to a line, and what they look like: ten in a row, 64 x 64 pixels each | the drawings were made up at random, out of everything that SVG has but text, and chosen from two thousand so that nothing is left out; `drawings.js` had Chromium draw them. Edges are softened differently, so each picture may differ a little |
+| the second checksum in `draw.sh` | the CRC-32 of a board with a gradient, a dashed line and its shadow, a pattern, a picture and a hole | the library itself, after the picture was looked at: `board_test --picture FILE.png`. It is the same as machine code, on the VM and as JavaScript |
 | the checksum in `draw.sh` | the CRC-32 of a picture with a bit of everything | the library itself, after the picture was looked at. It is the same as machine code, through C, on the VM and as JavaScript. To look at it: `draw_test FOLDER --picture` writes `FOLDER/picture.png` |
 
 Damaged fonts, which any web page can send, are tried with 30 fonts and
