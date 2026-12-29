@@ -1194,6 +1194,75 @@ if e.what == "stopped" {
 The programs of a pipeline belong together: start the first one with
 `foreground: true` and the others with `group: first.pid`.
 
+## Several things at once
+
+A proc that waits holds up the program. With `std/tasks`, the others go on meanwhile:
+
+```omg
+;;;omg
+import "std/tasks" as tasks
+
+alloc words := tasks.group(proc(g) {
+    alloc a := g.start(proc() { sleep_ms(30) return "slow" })
+    alloc b := g.start(proc() { sleep_ms(20) return "faster" })
+    return [a.result(), b.result()]
+})
+emit words    # [slow, faster]
+```
+
+That takes 30 milliseconds, not 50.
+
+`g.start` makes a **task** of a proc. A proc in a task is written as anywhere else, and may call what it
+likes. Another task can run only while this one waits: in `sleep_ms`, for a connection
+(`tcp_read` and its neighbours), a name, a packet, another program, a typed line, or another
+task. Between two of these nobody else changes what tasks share, so there is nothing to lock.
+
+`group` returns when all its tasks have ended. The first error in one of them ends the others
+where they wait, and is raised by `group`, so none is lost:
+
+```omg
+;;;omg
+import "std/tasks" as tasks
+
+try {
+    tasks.group(proc(g) {
+        g.start(proc() { try { sleep_ms(10000) } finally { emit "tidied up" } })
+        g.start(proc() { raise("NoTea", "the pot is empty") })
+    })
+} except err {
+    emit err
+}
+try {
+    tasks.within(20, proc() { sleep_ms(10000) })
+} except err: TimeoutError {
+    emit "it took too long"
+}
+```
+
+A server that answers all who call, each in a task of its own:
+
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/tasks" as tasks
+
+tasks.serve(tcp_listen("127.0.0.1", 8080), proc(connection) {
+    loop true {
+        alloc some := tcp_read(connection, 65536)
+        if length(some) == 0 { break }
+        tcp_write(connection, some)
+    }
+})
+```
+
+[`std/tasks`](std/tasks.md) also has channels, through which tasks hand each other values, and
+locks, and `map`, which does the same for many items at a time.
+
+**A task is ended with an error**, a `CancelledError`, where it waits. `finally` and `defer` run, but an
+`except` that names no kinds does not take it, because the task would go on. Reading
+and writing files, `emit` and calculations let nobody else run. In programs that are built through C and in
+`omg --vm` only `sleep_ms` and what is in `std/tasks` do so far, and JavaScript has no connections.
+
 ## Work on several processors
 
 A program uses one processor. When the same work is to be done for many

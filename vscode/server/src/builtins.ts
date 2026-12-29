@@ -1786,11 +1786,12 @@ export const BUILTINS: readonly BuiltinDoc[] = [
     b({
         name: 'co_value',
         category: 'Coroutines',
-        signatures: ['co_value(c)'],
+        signatures: ['co_value(c)', 'co_value(c, more)'],
         params: [
-            { name: 'c', doc: 'What co_make() gave.' }
+            { name: 'c', doc: 'What co_make() gave.' },
+            { name: 'more', doc: 'A text that is put behind that of the error, if there is one.' }
         ],
-        minArgs: 1, maxArgs: 1,
+        minArgs: 1, maxArgs: 2,
         summary: 'What a coroutine handed out when it stood still, or what its proc returned.',
         details: NOT_PROMISED,
         returns: 'That value.',
@@ -1832,17 +1833,33 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         see: ['co_make', 'co_rest']
     }),
     b({
+        name: 'co_ready',
+        category: 'Coroutines',
+        signatures: ['co_ready(ms)'],
+        params: [
+            { name: 'ms', doc: 'How long to wait at most; below 0 there is no limit.' }
+        ],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Waits until a task can go on that stands still in tcp_read() or another builtin that waits.',
+        details: NOT_PROMISED,
+        returns: 'The owners of those that can go on, or none when no task waits for anything and there is no limit.',
+        returnType: 'any',
+        raises: ['RuntimeError: called in a task.'],
+        example: 'alloc t := co_make(proc() { sleep_ms(5) }, "the task")\nco_run(t)\nemit co_ready(0) # → []',
+        see: ['co_wait', 'co_run']
+    }),
+    b({
         name: 'fork',
         category: 'Time and process',
-        signatures: ['fork()'],
-        params: [],
-        minArgs: 0, maxArgs: 0,
-        summary: 'Splits the process in two (POSIX `fork`).',
-        details: 'Finished children are cleaned up on their own; there is no `wait`.',
+        signatures: ['fork()', 'fork(keep)'],
+        params: [{ name: 'keep', doc: 'A list of handles: sockets and pipes.' }],
+        minArgs: 0, maxArgs: 1,
+        summary: 'Makes a copy of this program, which goes on from here as well.',
+        details: 'The copy has everything that the program has open. With a list of handles it keeps only these of the sockets and pipes, and the others are closed in it. Copies that have ended are cleaned up on their own; there is no `wait`.',
         returns: '0 in the child; the child\'s process id in the parent.',
         returnType: 'int',
-        raises: ['ProcessError: `.Limit` when there are too many processes, `.Unsupported` on Windows.'],
-        platform: 'Not on Windows, where it raises ProcessError.Unsupported.',
+        raises: ['ProcessError: `.Limit` when there are too many processes, `.Unsupported` on Windows after `ffi_open`, and there through C.'],
+        platform: 'On Windows a copy takes as long as starting a program.',
         example: 'alloc pid := fork()\nif pid == 0 {\n    emit "in the child"\n    exit(0)\n}\nemit "started child " + pid',
         runnable: false
     }),
