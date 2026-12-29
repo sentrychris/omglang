@@ -199,11 +199,12 @@ Rules:
   two branches of an `if`. Put the `if` into the proc, or give the two
   different names. Inside a proc, `alloc` again just rebinds, and each
   branch can have a proc of its own.
-- A proc of the top level can be called above the place where it stands.
-  Its name can be read (`h := f`) only below that. `f := other` gives it
-  another value, like that of any variable: every call of `f` in the file
-  means what the name holds then, so `f := memo(f)` works for a proc that
-  calls itself. In a file that does this, `f` holds the proc from the start.
+- A proc of the top level can be called above the place where it stands, and
+  its name can be used as a value there: `alloc table := {add: do_add}` may
+  come before `proc do_add`. (Classes and variables are there only below
+  their declaration.) `f := other` gives the name another value, like that
+  of any variable: every call of `f` in the file means what the name holds
+  then, so `f := memo(f)` works for a proc that calls itself.
 - `:=` and compound assignment (`+=`, etc.) to a name that was never
   declared raise UndefinedIdentError when they run. For `a[i] += v` and
   `a.k += v`, the base object and index are evaluated once.
