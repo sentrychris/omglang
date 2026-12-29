@@ -72,7 +72,7 @@ assert_eq "also when their parts are longer than a transfer" "2 faults 0 faults 
 
 section "USB: devices that misbehave"
 
-usb_odd=(sulks vague modest swaps hasty proud twins clings tired vast large)
+usb_odd=(sulks vague modest swaps hasty proud twins clings tired vast large ahead)
 for what in "${usb_odd[@]}"; do
     usb_try "odd-$what" odd "$what" &
     usb_all_done 6
