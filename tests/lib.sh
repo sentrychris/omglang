@@ -191,6 +191,10 @@ kernel_mistakes() {
     ! grep -aq "BUG:" "$1" || fail "the kernel finds no mistake of its own" "$(grep -a -A 1 "BUG:" "$1" | head -n 8)"
 }
 
+# whole_lines <file>: the lines of a log that are finished. What a machine writes at this moment
+# is left out: a line of which only the first half is there would be taken for all of it.
+whole_lines() { { cat "$1"; echo .; } | sed '$d'; }
+
 # `assert_contains <name> <substring> <haystack>` — pass if substring is in haystack.
 assert_contains() {
     local name="$1" needle="$2" haystack="$3"
