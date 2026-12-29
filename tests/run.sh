@@ -283,6 +283,7 @@ run_suite() {
     CHECK_AT=$SECONDS
     if [ "${OMG_TEST_C:-}" != full ] && [[ "$QUICK_C" == *" $1 "* ]]; then local -x CFLAGS="${CFLAGS:--O0}"; fi
     source "tests/$1.sh"
+    own_mistakes "$1"
 }
 
 # What a suite prints is shown when it has finished, in the order above.
