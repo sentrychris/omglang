@@ -727,6 +727,9 @@ proc os_close_lost(code) {
 # Read up to n bytes: the count, 0 at the end, or minus the error code.
 proc os_read(fd, p, n) {
     alloc h := os_handle(fd)
+    if fd == 0 and os_u32(__wincall2(__import("kernel32.dll!GetConsoleMode"), h, os_scratch)) != 0 {
+        return os_con_read(h, p, n)
+    }
     alloc cell := os_scratch + 16
     if n > 1073741824 {
         n := 1073741824
@@ -1105,6 +1108,10 @@ proc os_terminal_set(fd, t) {
 # columns; -1 when it is no console. The one for input does not know, so
 # the one that is on the screen is asked.
 proc os_terminal_size(n) {
+    alloc own := os_pty_find(n)
+    if own != 0 {
+        return __peek64(own + PTY_SHAPE)
+    }
     alloc info := os_tmp(24)
     alloc h := os_handle(n)
     alloc r := -1
@@ -1327,10 +1334,45 @@ proc os_exe_path() {
     alloc s := 0
     if n > 0 and n < 32768 {
         __poke16(w + n * 2, 0)
+        os_link_end(w)
         s := os_utf8(w)
     }
     os_tmp_free(w)
     return s
+}
+
+# Where the link at w leads to in the end, into w, which holds 32768 units.
+# Nothing happens to the path of anything but a link. winget starts a program
+# through a link in a folder of its own, and what belongs to the program lies
+# beside the program. Linux and macOS give the end of the link, too.
+proc os_link_end(w) {
+    alloc a := os_u32(__wincall1(__import("kernel32.dll!GetFileAttributesW"), w))
+    if a == 4294967295 or (a & 1024) == 0 {        # FILE_ATTRIBUTE_REPARSE_POINT
+        return 0
+    }
+    alloc h := __wincall7(__import("kernel32.dll!CreateFileW"), w, 0, 7, 0, 3, 0, 0)
+    if h == -1 or h == 0 {
+        return 0
+    }
+    alloc far := os_tmp(65538)
+    alloc n := os_u32(__wincall4(__import("kernel32.dll!GetFinalPathNameByHandleW"), h, far, 32768, 0))
+    __wincall1(__import("kernel32.dll!CloseHandle"), h)
+    if n > 8 and n < 32768 {
+        # It says \\?\C:\... and \\?\UNC\server\...: people write neither.
+        alloc from := far + 8
+        if __peek16(far + 10) != 58 {
+            from := far + 12
+            __poke16(from, 92)
+        }
+        alloc i := 0
+        loop __peek16(from + i) != 0 {
+            __poke16(w + i, __peek16(from + i))
+            i := i + 2
+        }
+        __poke16(w + i, 0)
+    }
+    os_tmp_free(far)
+    return 0
 }
 
 # Set it: 0, or minus the error.
@@ -1701,6 +1743,9 @@ proc os_process_start(list, argv, io, dir, env, group, fds, user) {
         rt_start_stage := 6
         return 0 - ERROR_NOT_SUPPORTED
     }
+    if os_pty_new != 0 and fds == 0 {
+        return os_pty_process(list, dir, env)
+    }
     if fds != 0 {
         # Windows starts a program with three streams and no more. That it
         # is not to have another one is always so.
@@ -1910,6 +1955,9 @@ proc os_process_forget(p) {
 # How many bytes wait in a pipe that we read: -1 when the other end has
 # closed and all is read.
 proc os_pipe_waiting(h) {
+    if os_ptys != 0 {
+        os_pty_look(h)
+    }
     alloc cell := os_scratch + 40
     __poke32(cell, 0)
     if os_u32(__wincall6(__import("kernel32.dll!PeekNamedPipe"), h, 0, 0, 0, cell, 0)) == 0 {
@@ -1927,6 +1975,10 @@ proc os_pipe_read(h, p, n, nowait) {
 
 # A pipe that must not wait takes what it has room for, possibly none.
 proc os_pipe_write(h, p, n, nowait) {
+    alloc own := os_pty_find(h)
+    if own != 0 {
+        h := __peek64(own + PTY_IN)
+    }
     alloc cell := os_scratch + 40
     alloc sent := 0
     loop n > 0 {
@@ -1950,6 +2002,9 @@ proc os_pipe_write(h, p, n, nowait) {
 }
 
 proc os_pipe_close(h) {
+    if os_pty_find(h) != 0 {
+        return os_pty_close(h)
+    }
     __wincall1(__import("kernel32.dll!CloseHandle"), h)
     return 0
 }
@@ -1959,6 +2014,11 @@ proc os_pipe_close(h) {
 proc os_pipe_nonblocking(h, on, reading) {
     if reading {
         return 0
+    }
+    alloc own := os_pty_find(h)
+    if own != 0 {
+        __poke64(own + PTY_WAIT, on == 0)
+        h := __peek64(own + PTY_IN)
     }
     alloc cell := os_scratch + 40
     __poke32(cell, on)
@@ -2624,8 +2684,11 @@ proc os_interrupts() {
     return __peek64(os_ctrl)
 }
 
-# Windows has no signals that a program could have treated otherwise.
+# Windows has no signals that a program could have treated otherwise. But
+# Ctrl-C is counted once interrupted() was called, and it has the name that
+# it has elsewhere.
 alloc os_sig_new := 0
+alloc os_ctrl_told := 0        # what the counter said at the last signals_seen()
 alloc os_start_ignore := 0
 alloc os_start_front := 0
 alloc os_start_self := 0
@@ -2643,6 +2706,10 @@ proc os_signal_action(sig, how) {
 }
 
 proc os_sig_collect() {
+    if os_ctrl != 0 and __peek64(os_ctrl) != os_ctrl_told {
+        os_ctrl_told := __peek64(os_ctrl)
+        os_sig_new := os_sig_new | 4       # INT
+    }
     return 0
 }
 
@@ -2750,6 +2817,60 @@ proc os_con_push_utf16(unit) {
     return 0
 }
 
+# Up to n bytes of what is typed at the console, once there are some, or 0
+# at its end. ReadFile would give them in the code page that the console has
+# for what is typed, an old one with few letters. So this asks for UTF-16.
+#
+# Ctrl-Z at the start of a line is the end, as it is for ReadFile.
+alloc CON_UNITS := 256                 # as UTF-8 never more than CON_QUEUE
+
+proc os_con_read(h, p, n) {
+    if n <= 0 {
+        return 0
+    }
+    loop os_con_len == 0 {
+        alloc units := os_tmp(CON_UNITS * 2)
+        alloc cell := os_scratch + 16
+        __poke32(cell, 0)
+        __wincall1(__import("kernel32.dll!SetLastError"), 0)
+        alloc ok := os_u32(__wincall5(__import("kernel32.dll!ReadConsoleW"), h, units, CON_UNITS, cell, 0))
+        alloc e := os_u32(__wincall0(__import("kernel32.dll!GetLastError")))
+        alloc got := __peek32(cell)
+        alloc first := __peek16(units)
+        # The end is asked for only where the line begins and only when lines
+        # are read as a whole.
+        if got > 0 and first == 26 and os_con_line and os_raw_on == 0 {
+            got := 0
+            e := 0
+        }
+        alloc i := 0
+        loop i < got {
+            os_con_push_utf16(__peek16(units + i * 2))
+            i := i + 1
+        }
+        if got > 0 {
+            os_con_line := __peek16(units + (got - 1) * 2) == 10
+        }
+        os_tmp_free(units)
+        if ok == 0 {
+            return 0 - (e == 0 ? 1 : e)
+        }
+        # Ctrl-C ends the call and not what is typed: ERROR_OPERATION_ABORTED.
+        # If the program does not count it, it is about to be ended.
+        if got == 0 and e != 995 {
+            return 0
+        }
+    }
+    alloc done := 0
+    loop done < n and os_con_len > 0 {
+        __poke8(p + done, os_con_pop())
+        done := done + 1
+    }
+    return done
+}
+
+alloc os_con_line := 1                 # the next that is typed begins a line
+
 # What follows ESC in the sequence a VT terminal sends for a
 # navigation key, or 0.
 proc os_con_vk(vk) {
@@ -2800,13 +2921,18 @@ proc os_read_key() {
         if __peek32(os_scratch) == 0 {
             return -1
         }
-        # A key going down: KEY_EVENT with bKeyDown set.
-        if __peek16(rec) == 1 and __peek32(rec + 4) != 0 {
+        # A key going down: KEY_EVENT with bKeyDown set. A letter that the
+        # keyboard does not have, from the clipboard or typed as a number,
+        # comes when the Alt key (18) goes up.
+        if __peek16(rec) == 1 and (__peek32(rec + 4) != 0 or __peek16(rec + 10) == 18 and __peek16(rec + 14) != 0) {
             alloc repeat := __peek16(rec + 8)
             if repeat == 0 {
                 repeat := 1
             }
             alloc unit := __peek16(rec + 14)
+            if unit == 13 {
+                unit := 10                 # Enter, as the terminals of Unix have it
+            }
             alloc seq := 0
             if unit == 0 and os_con_vt == 0 {
                 seq := os_con_vk(__peek16(rec + 10))
@@ -2833,32 +2959,265 @@ proc os_read_key() {
     return -1
 }
 
-# --- pseudo-terminals: not on Windows ----------------------------------------------
+# --- terminals of our own ----------------------------------------------------------
+#
+# What Windows calls a pseudo console, since version 1809 of Windows 10: a
+# console without a window. What programs show in it comes out of a pipe as
+# text with escape sequences, and what is written to another pipe is typed.
+#
+# The descriptor of a terminal is our end of the first pipe, so everything that
+# waits for pipes and reads them knows it. The rest is in a table:
 
-alloc os_pty_slave := 0
+alloc PTYS := 64
+alloc PTY_SIZE := 48
+alloc PTY_OUT := 0             # the descriptor, 0 when the entry is free
+alloc PTY_IN := 8              # our end of the pipe for what is typed
+alloc PTY_CONSOLE := 16        # the pseudo console, 0 once it is being closed
+alloc PTY_PROCESS := 24        # the program in it, or 0
+alloc PTY_SHAPE := 32          # rows << 32 | columns
+alloc PTY_WAIT := 40           # reading waits until there is something
+alloc os_ptys := 0
+alloc os_pty_new := 0          # the entry that os_process_start is to use
+alloc os_pty_slave := 0        # nothing: a program gets the console itself
 
+# A function of kernel32.dll that older versions of Windows do not have, or 0.
+proc os_kernel(name) {
+    alloc w := os_wide("kernel32.dll" + S_DATA)
+    alloc lib := __wincall1(__import("kernel32.dll!GetModuleHandleW"), w)
+    os_tmp_free(w)
+    return __wincall2(__import("kernel32.dll!GetProcAddress"), lib, name + S_DATA)
+}
+
+# The entry of a descriptor, or 0.
+proc os_pty_find(fd) {
+    if os_ptys == 0 or fd <= 0 {
+        return 0
+    }
+    alloc e := os_ptys
+    loop e < os_ptys + PTYS * PTY_SIZE {
+        if __peek64(e + PTY_OUT) == fd {
+            return e
+        }
+        e := e + PTY_SIZE
+    }
+    return 0
+}
+
+# A new terminal, 24 lines of 80 letters: its descriptor, or minus the error.
 proc os_pty_open() {
-    return 0 - ERROR_NOT_SUPPORTED
+    alloc make := os_kernel("CreatePseudoConsole")
+    if make == 0 {
+        return 0 - ERROR_NOT_SUPPORTED
+    }
+    if os_ptys == 0 {
+        os_ptys := rt_alloc(PTYS * PTY_SIZE)
+        __memset(os_ptys, 0, PTYS * PTY_SIZE)
+    }
+    alloc e := os_ptys
+    loop __peek64(e + PTY_OUT) != 0 {
+        e := e + PTY_SIZE
+        if e == os_ptys + PTYS * PTY_SIZE {
+            return -4                      # ERROR_TOO_MANY_OPEN_FILES
+        }
+    }
+    alloc ends := os_tmp(40)               # typed: to read, to write; shown: the same; the console
+    __memset(ends, 0, 40)
+    alloc r := 0
+    if os_u32(__wincall4(__import("kernel32.dll!CreatePipe"), ends, ends + 8, 0, 65536)) == 0 {
+        r := 0 - os_last_error()
+    } elif os_u32(__wincall4(__import("kernel32.dll!CreatePipe"), ends + 16, ends + 24, 0, 65536)) == 0 {
+        r := 0 - os_last_error()
+    } else {
+        alloc failed := os_u32(__wincall5(make, 24 << 16 | 80, __peek64(ends), __peek64(ends + 24), 0, ends + 32))
+        if failed != 0 {
+            r := 0 - (failed & 65535)      # an HRESULT; the error is its lower half
+        }
+    }
+    # The console has its own handles for its ends.
+    os_pty_drop(__peek64(ends))
+    os_pty_drop(__peek64(ends + 24))
+    if r < 0 {
+        os_pty_drop(__peek64(ends + 8))
+        os_pty_drop(__peek64(ends + 16))
+    } else {
+        r := __peek64(ends + 16)
+        __poke64(e + PTY_OUT, r)
+        __poke64(e + PTY_IN, __peek64(ends + 8))
+        __poke64(e + PTY_CONSOLE, __peek64(ends + 32))
+        __poke64(e + PTY_PROCESS, 0)
+        __poke64(e + PTY_SHAPE, 24 << 32 | 80)
+        os_pipe_nonblocking(__peek64(e + PTY_IN), 1, 0)
+        os_pty_new := e
+    }
+    os_tmp_free(ends)
+    return r
+}
+
+proc os_pty_drop(h) {
+    if h != 0 {
+        __wincall1(__import("kernel32.dll!CloseHandle"), h)
+    }
+    return 0
+}
+
+# Start the strings of `list` in the terminal that os_pty_open has just made.
+# As os_process_start.
+proc os_pty_process(list, dir, env) {
+    alloc e := os_pty_new
+    os_pty_new := 0
+    alloc w := os_cmd_line(list)
+    alloc wdir := dir != 0 ? os_wide(dir + S_DATA) : 0
+    alloc old := 0
+    if env != 0 {
+        old := rt_dict_new()
+        os_env_change(env, old)
+    }
+    # A list of one attribute, which says what console the program gets.
+    alloc cell := os_scratch + 40
+    __poke64(cell, 0)
+    __wincall4(__import("kernel32.dll!InitializeProcThreadAttributeList"), 0, 1, 0, cell)
+    alloc attributes := os_tmp(__peek64(cell) + 16)
+    alloc si := os_tmp(136)                # STARTUPINFOEXW, then PROCESS_INFORMATION
+    alloc pi := si + 112
+    __memset(si, 0, 136)
+    __poke32(si, 112)
+    # Streams of its own, and they are none: then it takes those of its console.
+    # Without this it gets ours, if ours are files or pipes.
+    __poke32(si + 60, 256)                 # STARTF_USESTDHANDLES
+    __poke64(si + 104, attributes)
+    alloc r := 0
+    # That we do not hear Ctrl-C, because whoever started us said so, would go on
+    # to the program. In a terminal of its own it is to hear it. Windows keeps this
+    # in the parameters of a process: PEB.ProcessParameters->ConsoleFlags.
+    alloc deaf := __peek32(__peek64(__wincall0(__import("ntdll.dll!RtlGetCurrentPeb")) + 32) + 24) & 1
+    if deaf { __wincall2(__import("kernel32.dll!SetConsoleCtrlHandler"), 0, 0) }
+    if os_u32(__wincall4(__import("kernel32.dll!InitializeProcThreadAttributeList"), attributes, 1, 0, cell)) == 0 {
+        r := 0 - os_last_error()
+    } else {
+        # PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, EXTENDED_STARTUPINFO_PRESENT
+        if os_u32(__wincall7(__import("kernel32.dll!UpdateProcThreadAttribute"), attributes, 0, 131094, __peek64(e + PTY_CONSOLE), 8, 0, 0)) == 0 or os_u32(__wincall10(__import("kernel32.dll!CreateProcessW"), 0, w, 0, 0, 0, 524288, 0, wdir, si, pi)) == 0 {
+            r := 0 - os_last_error()
+            if r == -267 {                 # ERROR_DIRECTORY
+                rt_start_stage := 4
+            }
+        } else {
+            r := __peek64(pi)
+            rt_start_pid := __peek32(pi + 16)
+            __wincall1(__import("kernel32.dll!CloseHandle"), __peek64(pi + 8))
+            alloc ours := os_dup(r)
+            __poke64(e + PTY_PROCESS, ours < 0 ? 0 : ours)
+        }
+        __wincall1(__import("kernel32.dll!DeleteProcThreadAttributeList"), attributes)
+    }
+    if deaf { __wincall2(__import("kernel32.dll!SetConsoleCtrlHandler"), 0, 1) }
+    if env != 0 {
+        os_env_change(old, 0)
+        rt_drop(T_DICT, old)
+    }
+    os_tmp_free(si)
+    os_tmp_free(attributes)
+    if wdir != 0 {
+        os_tmp_free(wdir)
+    }
+    os_tmp_free(w)
+    return r
 }
 
 proc os_pty_spawn(list, argv) {
-    return 0 - ERROR_NOT_SUPPORTED
+    alloc fd := os_pty_open()
+    if fd < 0 {
+        return fd
+    }
+    alloc p := os_pty_process(list, 0, 0)
+    if p < 0 {
+        os_pty_close(fd)
+        return p
+    }
+    __wincall1(__import("kernel32.dll!CloseHandle"), p)
+    return fd
+}
+
+# Close the console of an entry. Until Windows 11 24H2 that waits until all that
+# it still shows has been read, and we are the ones to read it. So a thread does
+# it: one whose only procedure is the function itself.
+proc os_pty_hang_up(e) {
+    alloc console := __peek64(e + PTY_CONSOLE)
+    if console != 0 {
+        __poke64(e + PTY_CONSOLE, 0)
+        os_pty_drop(__wincall6(__import("kernel32.dll!CreateThread"), 0, 0, os_kernel("ClosePseudoConsole"), console, 0, 0))
+    }
+    return 0
+}
+
+# Windows keeps a console open when the program in it has ended. Elsewhere the
+# terminal has come to its end then, once all is read. Called before a look into
+# pipe h.
+proc os_pty_look(h) {
+    alloc e := os_pty_find(h)
+    if e != 0 and __peek64(e + PTY_CONSOLE) != 0 and __peek64(e + PTY_PROCESS) != 0 {
+        if os_u32(__wincall2(__import("kernel32.dll!WaitForSingleObject"), __peek64(e + PTY_PROCESS), 0)) == 0 {
+            os_pty_hang_up(e)
+        }
+    }
+    return 0
 }
 
 proc os_pty_read(fd, buf, n) {
-    return -1
+    if fd < 0 {
+        return -1
+    }
+    alloc e := os_pty_find(fd)
+    if e != 0 and __peek64(e + PTY_WAIT) != 0 {
+        # In short steps: nothing but a look tells that the program has ended.
+        loop os_pipe_waiting(fd) == 0 {
+            os_sleep_ms(5)
+        }
+    }
+    return os_pipe_read(fd, buf, n, 1)
 }
 
 proc os_pty_write(fd, p, n) {
-    return 0 - ERROR_NOT_SUPPORTED
+    alloc e := os_pty_find(fd)
+    if e == 0 {
+        return -6                          # ERROR_INVALID_HANDLE
+    }
+    return os_pipe_write(__peek64(e + PTY_IN), p, n, 1)
 }
 
+# The programs in it are told that their console closes, which ends them.
 proc os_pty_close(fd) {
+    alloc e := os_pty_find(fd)
+    if e == 0 {
+        return 0
+    }
+    if os_pty_new == e {
+        os_pty_new := 0
+    }
+    # Nobody reads what it still shows: without this end it does not wait.
+    os_pty_drop(__peek64(e + PTY_IN))
+    os_pty_drop(__peek64(e + PTY_OUT))
+    os_pty_hang_up(e)
+    os_pty_drop(__peek64(e + PTY_PROCESS))
+    __memset(e, 0, PTY_SIZE)
     return 0
 }
 
 proc os_pty_resize(fd, rows, cols) {
-    return 0 - ERROR_NOT_SUPPORTED
+    alloc e := os_pty_find(fd)
+    if e == 0 {
+        return 0 - ERROR_NOT_SUPPORTED
+    }
+    if rows < 1 or rows > 32767 or cols < 1 or cols > 32767 {
+        return -87                         # ERROR_INVALID_PARAMETER
+    }
+    if __peek64(e + PTY_CONSOLE) != 0 {
+        alloc failed := os_u32(__wincall2(os_kernel("ResizePseudoConsole"), __peek64(e + PTY_CONSOLE), rows << 16 | cols))
+        if failed != 0 {
+            return 0 - (failed & 65535)
+        }
+    }
+    __poke64(e + PTY_SHAPE, rows << 32 | cols)
+    return 0
 }
 
 # --- TCP -------------------------------------------------------------------------
@@ -3629,7 +3988,7 @@ proc os_poll_look(arr, n) {
                         got := POLLRDNORM
                     }
                 } elif kind == 2 {                 # FILE_TYPE_CHAR: a console
-                    if os_u32(__wincall2(__import("kernel32.dll!WaitForSingleObject"), h, 0)) == 0 {
+                    if os_con_len > 0 and h == os_handle(0) or os_u32(__wincall2(__import("kernel32.dll!WaitForSingleObject"), h, 0)) == 0 {
                         got := POLLRDNORM
                     }
                 } else {
