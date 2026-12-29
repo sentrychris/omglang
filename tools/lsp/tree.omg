@@ -1,0 +1,1440 @@
+;;;omg
+
+# tools/lsp/tree.omg
+#
+# Tokens into a tree, as `parse_program` in src/compiler.omg does it: the same
+# grammar and the same errors in the same words. The compiler stops at the
+# first error and knows only lines. Here every node knows from where to where
+# it goes, and what is broken does not take the rest with it: somebody is
+# typing in this text, so it is wrong most of the time.
+#
+# read_chunk() reads one statement of the file, or a few that share a line,
+# with the comments above. That is as much as is read again after a change
+# (document.omg). It reads twice where something is wrong:
+#
+#   - strictly, as the compiler does, up to the first error, which is then the
+#     compiler's own;
+#   - and once more to get a tree. This time an error costs a line and not the
+#     file, and the statement ends where the next one begins at the left
+#     margin, even if a bracket is still open there.
+#
+# --- the nodes ---
+#
+# A node is a list: what it is, from which byte to which it goes, and then
+#
+#   expressions
+#     num        is it a Float?, text           str        value
+#     fstr       parts                          bool       value
+#     none                                      id         name, target
+#     self       class                          spread     expression
+#     list       items                          dict       pairs
+#     list_comp  item, target, target, list, condition
+#     dict_comp  key, value, target, target, list, condition
+#     index      object, index                  slice      object, from, to, step
+#     dot        object, name                   unary      operator, operand
+#     call       what is called, arguments, `(`, behind the `)`, checked?
+#     super_call name, arguments, `(`, behind the `)`, class
+#     bin        operator, left, right          range      from, to, with the end?
+#     ternary    condition, then, else          coalesce   left, right
+#     anon_func  parameters, result, body, end of the head, proc
+#   in a dict
+#     pair       key (a name), is it quoted?, value          or a spread
+#   names, and what a `for` or an `alloc` can have instead of one
+#     name       text, type, default value      pattern    items
+#   types
+#     type       parts                          part       kind, class, inner, optional?
+#   statements
+#     decl       name, value                    destr_decl   pattern, value
+#     assign     name, value, operator          destr_assign pattern, value
+#     attr_assign  object, name, value, operator
+#     index_assign object, index, value, operator
+#     expr, emit, facts  expression             import     path, [_, from, to] of it, alias
+#     if         condition, then, else (an if, a block or none), is it an elif?
+#     match      subject, arms, else            arm        patterns, body
+#     loop       condition, body                for        target, target, list, body
+#     break, continue                           return     value, is there none?
+#     func       name, parameters, result, body, end of the head, proc
+#     class      name, parent, members, closed?, class
+#     field      name, value, static?
+#     method     name, parameters, result, body, end of the head, proc, static?
+#     try        body, handlers, finally        handler    name, kinds, body
+#     block      statements, closed?
+#
+# What is not there is none. `target`, `class` and `proc` are filled in by
+# analysis.omg. A name and an id both have their text at 3, and a func, a
+# method and an anon_func are looked at with params_of() and the like.
+
+import "../../src/compiler.omg" as cc
+import "../../src/diagnostics.omg" as dg
+import "lexer.omg" as lexer
+
+alloc AUG_OPS := cc.CC_AUG_OPS
+alloc TYPE_KINDS := cc.TYPE_KINDS
+alloc ERROR_KINDS := cc.ERROR_KINDS
+
+alloc COMPARE := freeze({EQ: "eq", NE: "ne", LT: "lt", LE: "le", GT: "gt", GE: "ge"})
+# The operators from `|` to `*`: how strongly they bind, and their names.
+alloc BINDING := freeze({
+    PIPE: 1, CARET: 2, AMP: 3, SHL: 4, SHR: 4, PLUS: 5, MINUS: 5, STAR: 6, SLASH: 6, DSLASH: 6, PERCENT: 6
+})
+alloc NAMES := freeze({
+    PIPE: "bor", CARET: "bxor", AMP: "band", SHL: "shl", SHR: "shr", PLUS: "add", MINUS: "sub",
+    STAR: "mul", SLASH: "div", DSLASH: "floor_div", PERCENT: "mod"
+})
+
+# --- looking at nodes ---
+
+proc params_of(node: List): List { return node[0] == "anon_func" ? node[3] : node[4] }
+proc result_of(node: List): List? { return node[0] == "anon_func" ? node[4] : node[5] }
+proc body_of(node: List): List { return node[0] == "anon_func" ? node[5] : node[6] }
+proc head_end(node: List): Int { return node[0] == "anon_func" ? node[6] : node[7] }
+
+# --- what is being read ---
+
+alloc text: Bytes := bytes_repeat(0, 0)
+alloc base := 0
+alloc kinds := []
+alloc words := []
+alloc starts := []
+alloc ends := []
+alloc here := 0                 # the number of the token that is looked at
+alloc kind := ""                # and its kind
+
+alloc FAR := 1 << 60
+# The number of the token where the reading has to end: the first of the next
+# statement. It can be looked at, but nothing behind it.
+alloc stop := FAR
+alloc mending := false          # is this the second reading?
+alloc strays := 0               # `{` that were stepped over, whose `}` will turn up later
+alloc errors := []
+alloc failure: Dict := {}       # the error that ended the reading
+alloc exact: Dict? := none      # the one of the strict reading
+alloc fresh := false            # has a statement been read since the last error?
+alloc unclosed := false         # has it been said that a bracket is not closed?
+# The names that something is stored in, or in a key of theirs. Who wants to
+# know what a name of the file holds looks only at the chunks that have it.
+alloc stored := {}
+alloc imported := []            # and what is imported
+
+# Statements at the left margin that the strict reading was in when it
+# failed, by their place in the text: a statement of its own that starts there
+# fails in the same way. Without this, ten thousand open brackets in one file
+# would each mean a walk to its end.
+alloc known := {}
+alloc within := []
+
+proc kind_at(i: Int): String {
+    loop i >= length(kinds) {
+        if length(kinds) > 0 and kinds[-1] == "EOF" { return "EOF" }
+        lexer.more()
+    }
+    return i > stop ? "EOF" : kinds[i]
+}
+proc go(i: Int) {
+    here := i
+    kind := i < length(kinds) and i <= stop ? kinds[i] : kind_at(i)
+}
+proc next() { go(here + 1) }
+proc skip_newlines() { loop kind == "NL" { go(here + 1) } }
+# The number of the token that is behind the line ends from `i` on.
+proc behind_newlines(i: Int): Int {
+    loop kind_at(i) == "NL" { i += 1 }
+    return i
+}
+# Is there nothing left for this chunk?
+proc at_end(): Bool { return kind == "EOF" or here >= stop }
+
+# --- errors ---
+
+# An error at token `i`. At the end of a line there is nothing to underline,
+# so then what came before it is.
+proc error_at(what: String, i: Int, hint: String?): Dict {
+    if i >= length(kinds) { i := length(kinds) - 1 }
+    alloc t := i
+    if (kinds[i] == "NL" or kinds[i] == "EOF") and i > 0 and kinds[i - 1] != "NL" { t := i - 1 }
+    return {what: what, hint: hint, start: starts[t], end: ends[t], mark: starts[i], index: i, kind: kinds[i]}
+}
+proc fail_with(error: Dict) {
+    failure := error
+    raise("Misread", error.what)
+}
+proc fail(what: String, i: Int, hint: String?) {
+    # Behind the last token that may be looked at, only the strict reading
+    # has seen what is wrong.
+    if i > stop and exact != none { fail_with(exact) }
+    fail_with(error_at(what, i, hint))
+}
+
+proc expect_hint(want: String): String? {
+    if want == "LBRACE" and kind == "NL" { return "The `{` has to be on the same line." }
+    if want == "LBRACE" and kind == "COLON" { return "Blocks are wrapped in `{ }`, not opened with `:`." }
+    if want == "RBRACK" { return kind == "COLON" ? "Slices take at most two colons: `xs[start:end:step]`." : "Separate list elements with commas." }
+    if want == "RBRACE" { return "Separate dict entries with commas." }
+    if want == "RPAREN" and kind != "NL" and kind != "EOF" { return "Separate arguments with commas." }
+    if want == "ASSIGN" { return "Declare a variable with `alloc name := value`." }
+    if want == "AS" { return "Imports are written `import \"file.omg\" as name`." }
+    if want == "IN" { return "Write `for item in sequence { ... }`." }
+    return none
+}
+proc expect(want: String) {
+    if kind != want { fail("Expected '" + cc.tok_describe(want) + "' but got '" + cc.tok_describe(kind) + "'", here, expect_hint(want)) }
+    go(here + 1)
+}
+
+alloc MISPLACED := freeze({
+    ELSE: "`else` only follows the `}` of an `if` block.",
+    ELIF: "`elif` only follows the `}` of an `if` block.",
+    CASE: "`case` can only be used inside a `match` statement.",
+    EXCEPT: "`except` only follows the `}` of a `try` block.",
+    FINALLY: "`finally` only follows the `}` of a `try` or `except` block.",
+    EXTENDS: "`extends` is used in a class header: `class Sub extends Base { ... }`.",
+    STATIC: "`static` can only be used inside a `class` body.",
+    IS: "`is` tests whether a value is an instance of a class: `x is MyClass`.",
+    RBRACE: "There is no open `{` for this `}`.",
+    EOF: "The file ends in the middle of something. Check for a missing `}`."
+})
+
+proc unexpected() {
+    alloc before := here > 0 ? kinds[here - 1] : "NL"
+    alloc hint := none
+    if has_key(MISPLACED, kind) {
+        hint := MISPLACED[kind]
+    } elif kind == "ASSIGN" or has_key(AUG_OPS, kind) {
+        hint := "Only a name, `name.key` or `name[index]` can be assigned to."
+    } elif kind in ["NUM", "FNUM", "STR", "FSTR", "LPAREN", "MINUS"] and before in ["NL", "LBRACE", "RBRACE"] {
+        hint := "A statement starts with a keyword or a name. To print a value, use `emit`."
+    }
+    fail("Unexpected token '" + cc.tok_describe(kind) + "'", here, hint)
+}
+
+# --- expressions ---
+
+# The operand behind an operator, which may stand in the next line. A
+# statement there is none.
+proc to_operand() {
+    alloc i := here + 1
+    alloc j := behind_newlines(i)
+    alloc k := kind_at(j)
+    go(j != i and (has_key(lexer.NOT_IN_PARENS, k) or k == "RBRACE" or k == "EOF") ? i : j)
+}
+
+proc expression(): List {
+    alloc cond := coalesced()
+    if kind != "QUESTION" { return cond }
+    next()
+    skip_newlines()
+    alloc then := expression()
+    skip_newlines()
+    expect("COLON")
+    skip_newlines()
+    alloc other := expression()
+    return ["ternary", cond[1], other[2], cond, then, other]
+}
+
+proc coalesced(): List {
+    alloc left := piped(either())
+    loop kind == "QQ" {
+        next()
+        skip_newlines()
+        alloc right := piped(either())
+        left := ["coalesce", left[1], right[2], left, right]
+    }
+    return left
+}
+
+# `x |> f(y)` is f(x, y).
+proc piped(left: List): List {
+    loop kind == "PIPE_GT" {
+        next()
+        skip_newlines()
+        alloc right := either()
+        if right[0] == "call" {
+            left := ["call", left[1], right[2], right[3], [left, *right[4]], right[5], right[6], false]
+        } else {
+            left := ["call", left[1], right[2], right, [left], right[2], right[2], false]
+        }
+    }
+    return left
+}
+
+proc either(): List {
+    alloc left := both()
+    loop kind == "OR" {
+        to_operand()
+        alloc right := both()
+        left := ["bin", left[1], right[2], "or", left, right]
+    }
+    return left
+}
+proc both(): List {
+    alloc left := negated()
+    loop kind == "AND" {
+        to_operand()
+        alloc right := negated()
+        left := ["bin", left[1], right[2], "and", left, right]
+    }
+    return left
+}
+proc negated(): List {
+    if kind != "NOT" { return compared() }
+    alloc from := starts[here]
+    next()
+    alloc operand := negated()
+    return ["unary", from, operand[2], "not", operand]
+}
+
+proc compared(): List {
+    alloc left := ranged()
+    loop true {
+        alloc op := none
+        if has_key(COMPARE, kind) {
+            op := COMPARE[kind]
+        } elif kind == "IN" {
+            op := "in"
+        } elif kind == "NOT" and kind_at(here + 1) == "IN" {
+            op := "not_in"
+            next()
+        } elif kind == "IS" {
+            op := "is"
+            if kind_at(here + 1) == "NOT" {
+                op := "is_not"
+                next()
+            }
+        } else {
+            return left
+        }
+        to_operand()
+        alloc right := ranged()
+        left := ["bin", left[1], right[2], op, left, right]
+    }
+}
+
+proc ranged(): List {
+    alloc from := computed(1)
+    if kind != "DOTDOT" and kind != "DOTDOTEQ" { return from }
+    alloc whole := kind == "DOTDOTEQ"
+    to_operand()
+    alloc to := computed(1)
+    if kind == "DOTDOT" or kind == "DOTDOTEQ" {
+        fail("Range expressions cannot be chained", here, "A range has one start and one end: `a..b` or `a..=b`.")
+    }
+    return ["range", from[1], to[2], from, to, whole]
+}
+
+# Operators that bind at least as strongly as `least`.
+proc computed(least: Int): List {
+    alloc left := signed()
+    loop has_key(BINDING, kind) {
+        alloc binding := BINDING[kind]
+        if binding < least { return left }
+        alloc op := NAMES[kind]
+        to_operand()
+        alloc right := computed(binding + 1)
+        left := ["bin", left[1], right[2], op, left, right]
+    }
+    return left
+}
+
+proc signed(): List {
+    if kind == "MINUS" or kind == "TILDE" or kind == "PLUS" {
+        alloc from := starts[here]
+        alloc op := kind == "TILDE" ? "bnot" : (kind == "MINUS" ? "neg" : "plus")
+        next()
+        alloc operand := signed()
+        return ["unary", from, operand[2], op, operand]
+    }
+    alloc left := followed(primary())
+    if kind != "STARSTAR" { return left }
+    to_operand()
+    alloc right := signed()
+    return ["bin", left[1], right[2], "pow", left, right]
+}
+
+# What stands behind an expression directly: a call, an index, a name.
+proc followed(node: List): List {
+    loop true {
+        if kind == "LPAREN" {
+            alloc from := starts[here]
+            alloc args := arguments()
+            node := ["call", node[1], ends[here - 1], node, args, from, ends[here - 1], false]
+        } elif kind == "DOT" {
+            next()
+            if kind != "ID" { fail("Expected identifier after '.'", here, none) }
+            node := ["dot", node[1], ends[here], node, name()]
+        } elif kind == "LBRACK" {
+            next()
+            node := subscript(node)
+        } else {
+            return node
+        }
+    }
+}
+
+# From the `(` on, up to behind the `)`.
+proc arguments(): List {
+    next()
+    skip_newlines()
+    alloc args := []
+    loop kind != "RPAREN" {
+        append(args, expression())
+        skip_newlines()
+        if kind != "COMMA" { break }
+        next()
+        skip_newlines()
+    }
+    expect("RPAREN")
+    return args
+}
+
+proc subscript(node: List): List {
+    alloc from := none
+    alloc to := none
+    alloc step := none
+    if kind != "COLON" { from := expression() }
+    if kind != "COLON" {
+        expect("RBRACK")
+        return ["index", node[1], ends[here - 1], node, from]
+    }
+    next()
+    if kind != "COLON" and kind != "RBRACK" { to := expression() }
+    if kind == "COLON" {
+        next()
+        if kind != "RBRACK" { step := expression() }
+    }
+    expect("RBRACK")
+    return ["slice", node[1], ends[here - 1], node, from, to, step]
+}
+
+# The name that is looked at, and past it.
+proc name(): List {
+    alloc node := ["name", starts[here], ends[here], words[here], none, none]
+    go(here + 1)
+    return node
+}
+
+proc string_here(): String { return lexer.decoded(starts[here] + 1, closed_string(here) ? ends[here] - 1 : ends[here], false) }
+proc closed_string(i: Int): Bool { return ends[i] - starts[i] >= 2 and text[base + ends[i] - 1] == 34 }
+
+proc primary(): List {
+    alloc from := starts[here]
+    alloc to := ends[here]
+    if kind == "ID" {
+        alloc word := words[here]
+        go(here + 1)
+        return ["id", from, to, word, none]
+    }
+    if kind == "NUM" or kind == "FNUM" {
+        alloc float := kind == "FNUM"
+        next()
+        return ["num", from, to, float, lexer.said(from, to)]
+    }
+    if kind == "STR" {
+        alloc value := string_here()
+        next()
+        return ["str", from, to, value]
+    }
+    if kind == "FSTR" {
+        alloc node := ["fstr", from, to, formatted(from)]
+        next()
+        return node
+    }
+    if kind == "TRUE" or kind == "FALSE" {
+        alloc value := kind == "TRUE"
+        next()
+        return ["bool", from, to, value]
+    }
+    if kind == "NONE" {
+        next()
+        return ["none", from, to]
+    }
+    if kind == "SELF" {
+        next()
+        return ["self", from, to, none]
+    }
+    if kind == "LPAREN" {
+        next()
+        alloc inner := expression()
+        expect("RPAREN")
+        return inner
+    }
+    if kind == "LBRACK" { return listed(from) }
+    if kind == "LBRACE" { return mapped(from) }
+    if kind == "FUNC" {
+        next()
+        alloc [params, result, head] := parameters()
+        alloc body := block()
+        return ["anon_func", from, body[2], params, result, body, head, none]
+    }
+    if kind == "SUPER" {
+        next()
+        if kind != "DOT" { fail("Expected '.' after 'super'", here, "Write `super.method(args...)`.") }
+        next()
+        if kind != "ID" { fail("Expected method name after 'super.'", here, none) }
+        alloc method := name()
+        if kind != "LPAREN" { fail("Expected '(' after 'super." + method[3] + "'", here, none) }
+        alloc paren := starts[here]
+        alloc args := arguments()
+        return ["super_call", from, ends[here - 1], method, args, paren, ends[here - 1], none]
+    }
+    unexpected()
+    return []
+}
+
+# The values in an f-string are read as programs of their own.
+proc formatted(from: Int): List {
+    alloc out := []
+    for [what, start, end] in lexer.part_of(from) {
+        if what == "lit" {
+            append(out, ["str", start, end, lexer.decoded(start, end, true)])
+        } elif not lexer.is_blank(base + start, base + end) {
+            alloc value := inner(start, end)
+            if value != none { append(out, value) }
+        }
+    }
+    return out
+}
+
+proc inner(from: Int, to: Int): List? {
+    alloc reading := lexer.state()
+    alloc mine := [kinds, words, starts, ends, here, stop]
+    alloc out := none
+    alloc bad := none
+    lexer.begin(text, base, base + from, base + to)
+    [kinds, words, starts, ends] := lexer.tokens()
+    stop := FAR
+    try {
+        loop length(kinds) == 0 or kinds[-1] != "EOF" { lexer.more() }
+        alloc found := lexer.findings().errors
+        if length(found) > 0 { fail_with({**found[0], index: 0, kind: "FSTR"}) }
+        go(0)
+        skip_newlines()
+        if kind == "EOF" {
+            fail_with({what: "Empty expression in f-string", hint: "Put an expression inside `{...}`, or write `{{}}` for literal braces.", start: from, end: to, mark: from, index: 0, kind: "FSTR"})
+        }
+        out := expression()
+        skip_newlines()
+        if kind != "EOF" { unexpected() }
+    } except e: Misread {
+        out := none
+        bad := failure
+    }
+    lexer.restore(reading)
+    [kinds, words, starts, ends, here, stop] := mine
+    go(here)
+    if bad != none {
+        # Its number means nothing among the tokens of the statement.
+        bad := {**bad, index: here, inside: true}
+        if not mending { fail_with(bad) }
+        note(bad)
+    }
+    return out
+}
+
+# The expression between two places, for which there is no statement yet, or
+# none if it is not whole. `zero` is where places are counted from.
+proc expression_in(b: Bytes, zero: Int, from: Int, to: Int): List? {
+    text := b
+    base := zero
+    known := {}
+    lexer.begin(b, zero, from, to)
+    [kinds, words, starts, ends] := lexer.tokens()
+    stop := FAR
+    mending := false
+    try {
+        go(0)
+        alloc out := expression()
+        skip_newlines()
+        return kind == "EOF" and length(lexer.findings().errors) == 0 ? out : none
+    } except e: Misread { }
+    return none
+}
+
+# One or two names for what a `for` walks over, and the list.
+proc walked(what: String?): List {
+    alloc first := target(what, "'for'")
+    alloc second := none
+    skip_newlines()
+    if kind == "COMMA" {
+        next()
+        skip_newlines()
+        second := target(what, "','")
+        skip_newlines()
+    }
+    expect("IN")
+    skip_newlines()
+    alloc list := expression()
+    skip_newlines()
+    alloc cond := none
+    if kind == "IF" {
+        next()
+        skip_newlines()
+        cond := expression()
+        skip_newlines()
+    }
+    return [first, second, list, cond]
+}
+proc target(hint: String?, behind: String): List {
+    if kind == "LBRACK" { return pattern() }
+    if kind != "ID" { fail("Expected identifier after " + behind, here, hint) }
+    return name()
+}
+
+proc spread(from: Int): List {
+    alloc value := expression()
+    return ["spread", from, value[2], value]
+}
+
+proc listed(from: Int): List {
+    next()
+    skip_newlines()
+    alloc items := []
+    loop kind != "RBRACK" {
+        if kind == "STAR" {
+            alloc star := starts[here]
+            next()
+            append(items, spread(star))
+            skip_newlines()
+        } else {
+            append(items, expression())
+            skip_newlines()
+            if kind == "FOR" and length(items) == 1 {
+                next()
+                skip_newlines()
+                alloc [first, second, list, cond] := walked(none)
+                expect("RBRACK")
+                return ["list_comp", from, ends[here - 1], items[0], first, second, list, cond]
+            }
+        }
+        if kind != "COMMA" { break }
+        next()
+        skip_newlines()
+    }
+    expect("RBRACK")
+    return ["list", from, ends[here - 1], items]
+}
+
+alloc BAD_KEY := "A dict key is a name or a string: `{name: 1, \"two words\": 2}`."
+
+proc mapped(from: Int): List {
+    next()
+    skip_newlines()
+    alloc pairs := []
+    loop kind != "RBRACE" {
+        if kind == "STARSTAR" {
+            alloc star := starts[here]
+            next()
+            skip_newlines()
+            append(pairs, spread(star))
+        } else {
+            alloc first := here
+            alloc quoted := kind == "STR"
+            # Before a comma, `{a: 1}` could still become `{a: 1 for a in b}`.
+            alloc single := length(pairs) == 0
+            alloc colon := single ? behind_newlines(here + 1) : here + 1
+            if (quoted or kind == "ID") and (not single or kind_at(colon) == "COLON") {
+                alloc key := ["name", starts[here], ends[here], quoted ? string_here() : words[here], none, none]
+                go(colon)
+                expect("COLON")
+                skip_newlines()
+                alloc value := expression()
+                skip_newlines()
+                if single and kind == "FOR" {
+                    return mapped_from(from, quoted ? ["str", key[1], key[2], key[3]] : ["id", key[1], key[2], key[3], none], value)
+                }
+                append(pairs, ["pair", key[1], value[2], key, quoted, value])
+            } elif single {
+                alloc key := expression()
+                skip_newlines()
+                if kind != "COLON" { fail("Invalid dict key", first, BAD_KEY) }
+                next()
+                skip_newlines()
+                alloc value := expression()
+                skip_newlines()
+                if kind != "FOR" { fail("Invalid dict key", first, BAD_KEY) }
+                return mapped_from(from, key, value)
+            } else {
+                fail("Invalid dict key", first, BAD_KEY)
+            }
+        }
+        skip_newlines()
+        if kind != "COMMA" { break }
+        next()
+        skip_newlines()
+    }
+    expect("RBRACE")
+    return ["dict", from, ends[here - 1], pairs]
+}
+proc mapped_from(from: Int, key: List, value: List): List {
+    next()
+    skip_newlines()
+    alloc [first, second, list, cond] := walked(none)
+    expect("RBRACE")
+    return ["dict_comp", from, ends[here - 1], key, value, first, second, list, cond]
+}
+
+# --- parameters and types ---
+
+# From the `(` on: [the names, the type of the result, where the head ends].
+proc parameters(): List {
+    expect("LPAREN")
+    skip_newlines()
+    alloc params := []
+    loop kind != "RPAREN" {
+        if kind != "ID" { fail("Expected parameter name", here, none) }
+        alloc at := here
+        alloc param := name()
+        append(params, param)
+        skip_newlines()
+        if kind == "COLON" {
+            next()
+            skip_newlines()
+            param[4] := type_here()
+            skip_newlines()
+        }
+        if kind == "ASSIGN" {
+            next()
+            skip_newlines()
+            param[5] := expression()
+            skip_newlines()
+        } elif length(params) > 1 and params[-2][5] != none {
+            fail("'" + param[3] + "' needs a default value too, as a parameter before it has one", at, none)
+        }
+        if kind != "COMMA" { break }
+        next()
+        skip_newlines()
+    }
+    expect("RPAREN")
+    alloc result := none
+    if kind == "COLON" {
+        next()
+        result := type_here()
+    }
+    return [params, result, ends[here - 1]]
+}
+
+proc type_here(): List {
+    alloc all := [part_here()]
+    loop kind == "PIPE" {
+        next()
+        skip_newlines()
+        append(all, part_here())
+    }
+    return ["type", all[0][1], ends[here - 1], all]
+}
+
+proc part_here(): List {
+    alloc from := starts[here]
+    alloc part := ["part", from, ends[here], none, none, none, false]
+    if kind == "LBRACK" or kind == "LBRACE" {
+        alloc list := kind == "LBRACK"
+        next()
+        skip_newlines()
+        part[5] := type_here()
+        skip_newlines()
+        expect(list ? "RBRACK" : "RBRACE")
+        part[3] := list ? "List" : "Dict"
+    } elif kind == "ID" {
+        alloc word := words[here]
+        alloc id := ["id", from, ends[here], word, none]
+        if kind_at(here + 1) == "DOT" {
+            next()
+            next()
+            if kind != "ID" { fail("Expected the name of a class after '.'", here, none) }
+            part[4] := ["dot", from, ends[here], id, name()]
+        } else {
+            if has_key(TYPE_KINDS, word) { part[3] := word } else { part[4] := id }
+            next()
+        }
+    } elif kind == "NONE" {
+        fail("There is no type 'none'. It is called 'None'", here, none)
+    } elif kind == "FUNC" {
+        fail("There is no type 'proc'. It is called 'Proc'", here, none)
+    } else {
+        fail("Expected a type", here, none)
+    }
+    if kind == "QUESTION" {
+        part[6] := true
+        next()
+    }
+    part[2] := ends[here - 1]
+    return part
+}
+
+# `[a, [b, _]]`
+proc pattern(): List {
+    alloc from := starts[here]
+    expect("LBRACK")
+    skip_newlines()
+    alloc items := []
+    loop kind != "RBRACK" {
+        if kind == "LBRACK" {
+            append(items, pattern())
+        } elif kind == "ID" {
+            append(items, name())
+        } else {
+            fail("Expected identifier or '[' in destructuring pattern", here, "Write a variable name, `_`, or a nested `[...]` pattern.")
+        }
+        skip_newlines()
+        if kind != "COMMA" { break }
+        next()
+        skip_newlines()
+    }
+    expect("RBRACK")
+    return ["pattern", from, ends[here - 1], items]
+}
+
+proc store_pattern(pattern: List) {
+    for item in pattern[3] { if item[0] == "pattern" { store_pattern(item) } else { stored[item[3]] := true } }
+}
+
+# Is there a `:=` behind the `]` that belongs to this `[`?
+proc pattern_ahead(): Bool {
+    alloc depth := 0
+    alloc i := here
+    loop true {
+        alloc k := kind_at(i)
+        if k == "EOF" { return false }
+        if k == "LBRACK" { depth += 1 }
+        if k == "RBRACK" {
+            depth -= 1
+            if depth == 0 { return kind_at(i + 1) == "ASSIGN" }
+        }
+        i += 1
+    }
+}
+
+# --- statements ---
+
+proc note(error: Dict) {
+    alloc echo := length(errors) > 0 and (not fresh or error.kind == "RBRACE" or error.kind == "EOF")
+    if not echo { append(errors, error) }
+    fresh := false
+}
+
+# Where to go on after an error in the statement that starts at token `i`:
+# in the next line, or at a `}` that closes what is around it.
+proc resync(i: Int) {
+    alloc j := failure.index > i ? failure.index : i
+    if j > stop { j := stop }
+    if j == i and kind_at(j) != "EOF" and j < stop {
+        if kind_at(j) == "LBRACE" { strays += 1 }
+        j += 1
+    }
+    alloc depth := 0
+    loop j < stop {
+        alloc k := kind_at(j)
+        if k == "EOF" or j > 0 and kinds[j - 1] == "NL" { break }
+        if k == "LBRACE" {
+            depth += 1
+        } elif k == "RBRACE" {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        j += 1
+    }
+    strays += depth
+    go(j)
+}
+
+proc at_margin(i: Int): Bool {
+    alloc place := base + starts[i]
+    return place == 0 or text[place - 1] == 10
+}
+
+proc strict_statement(out: List) {
+    alloc margin := at_margin(here)
+    if margin {
+        alloc place := "" + (base + starts[here])
+        if has_key(known, place) {
+            alloc [error, zero, seen] := known[place]
+            alloc by := zero - base
+            fail_with({**error, start: error.start + by, end: error.end + by, mark: error.mark + by, index: FAR, seen: seen})
+        }
+        append(within, place)
+    }
+    append(out, statement())
+    if margin { list_pop(within) }
+}
+
+# Read one statement into `out`, and the line ends behind it.
+proc statement_into(out: List) {
+    if not mending {
+        strict_statement(out)
+    } else {
+        alloc first := here
+        try {
+            append(out, statement())
+            fresh := true
+        } except e: Misread {
+            note(failure)
+            resync(first)
+        }
+    }
+    skip_newlines()
+}
+
+# The bracket at token `i` is still open at the end.
+proc never_closed(i: Int, what: String) {
+    if not mending {
+        alloc error := error_at(what, here, "This `{` is never closed.")
+        fail_with({**error, start: starts[i], end: ends[i], open: true})
+    }
+    if not unclosed {
+        note({what: what, hint: "This `{` is never closed.", start: starts[i], end: ends[i], mark: exact != none ? exact.mark : starts[here], index: here, kind: "OPEN", open: true})
+    }
+    unclosed := true
+}
+
+proc block(): List {
+    alloc open := here
+    expect("LBRACE")
+    skip_newlines()
+    alloc out := []
+    loop true {
+        if at_end() {
+            never_closed(open, "Unexpected token '<eof>'")
+            return ["block", starts[open], here < length(starts) ? starts[here] : ends[-1], out, false]
+        }
+        if kind == "RBRACE" {
+            if strays == 0 { break }
+            strays -= 1
+            next()
+            skip_newlines()
+        } else {
+            statement_into(out)
+        }
+    }
+    next()
+    return ["block", starts[open], ends[here - 1], out, true]
+}
+
+proc statement(): List {
+    alloc from := starts[here]
+    alloc first := here
+    if kind == "ID" {
+        alloc second := kind_at(here + 1)
+        if second == "ASSIGN" or has_key(AUG_OPS, second) {
+            alloc to := name()
+            stored[to[3]] := true
+            alloc op := has_key(AUG_OPS, kind) ? AUG_OPS[kind] : none
+            next()
+            alloc value := expression()
+            return ["assign", from, value[2], to, value, op]
+        }
+        return assignment(from)
+    }
+    if kind == "ALLOC" { return declaration(from) }
+    if kind == "EMIT" or kind == "FACTS" {
+        alloc what := kind == "EMIT" ? "emit" : "facts"
+        next()
+        alloc value := expression()
+        return [what, from, value[2], value]
+    }
+    if kind == "RETURN" {
+        alloc to := ends[here]
+        next()
+        if kind == "NL" or kind == "RBRACE" or kind == "EOF" { return ["return", from, to, ["none", from, to], true] }
+        alloc value := expression()
+        return ["return", from, value[2], value, false]
+    }
+    if kind == "IF" { return condition(false) }
+    if kind == "FOR" {
+        next()
+        alloc one := target("Write `for item in sequence { ... }`.", "'for'")
+        alloc two := none
+        if kind == "COMMA" {
+            next()
+            two := target(none, "','")
+        }
+        expect("IN")
+        alloc list := expression()
+        alloc body := block()
+        return ["for", from, body[2], one, two, list, body]
+    }
+    if kind == "LOOP" {
+        next()
+        alloc cond := expression()
+        alloc body := block()
+        return ["loop", from, body[2], cond, body]
+    }
+    if kind == "BREAK" or kind == "CONTINUE" {
+        alloc what := kind == "BREAK" ? "break" : "continue"
+        next()
+        return [what, from, ends[first]]
+    }
+    if kind == "FUNC" {
+        next()
+        if kind != "ID" {
+            fail("Expected function name after 'proc'", here, kind == "LPAREN" ?
+                "An anonymous proc is an expression: assign it with `alloc f := proc(...) { ... }` or pass it to a call." : none)
+        }
+        alloc called := name()
+        alloc [params, result, head] := parameters()
+        alloc body := block()
+        return ["func", from, body[2], called, params, result, body, head, none]
+    }
+    if kind == "CLASS" { return class_here(from) }
+    if kind == "IMPORT" {
+        next()
+        if kind != "STR" { fail("Expected string literal after 'import'", here, "Imports are written `import \"file.omg\" as name`.") }
+        alloc path := string_here()
+        alloc place := ["", starts[here], ends[here]]
+        next()
+        expect("AS")
+        if kind != "ID" { fail("Expected identifier after 'as'", here, none) }
+        alloc alias := name()
+        append(imported, path)
+        return ["import", from, alias[2], path, place, alias]
+    }
+    if kind == "MATCH" { return match_here(from) }
+    if kind == "TRY" { return try_here(from) }
+    if kind == "LBRACK" {
+        if pattern_ahead() {
+            alloc to := pattern()
+            store_pattern(to)
+            expect("ASSIGN")
+            alloc value := expression()
+            return ["destr_assign", from, value[2], to, value]
+        }
+        return bare(from)
+    }
+    if kind == "SELF" {
+        alloc second := kind_at(here + 1)
+        if second == "ASSIGN" or has_key(AUG_OPS, second) {
+            fail("Cannot reassign 'self'", here, "`self` is bound to the current instance and cannot be reassigned.")
+        }
+        return assignment(from)
+    }
+    if kind == "SUPER" { return bare(from) }
+    unexpected()
+    return []
+}
+
+# An expression alone. What it can start with is what a statement can.
+proc bare(from: Int): List {
+    alloc value := piped(followed(primary()))
+    return ["expr", from, value[2], value]
+}
+
+# `a.b[c] := d`, or only an expression that starts like that.
+proc assignment(from: Int): List {
+    alloc to := kind == "SELF" ? ["self", from, ends[here], none] : ["id", from, ends[here], words[here], none]
+    next()
+    loop kind == "DOT" or kind == "LBRACK" {
+        if kind == "DOT" {
+            next()
+            if kind != "ID" { fail("Expected identifier after '.'", here, none) }
+            to := ["dot", from, ends[here], to, name()]
+        } else {
+            next()
+            alloc index := expression()
+            expect("RBRACK")
+            to := ["index", from, ends[here - 1], to, index]
+        }
+    }
+    if kind == "ASSIGN" or has_key(AUG_OPS, kind) {
+        alloc op := has_key(AUG_OPS, kind) ? AUG_OPS[kind] : none
+        next()
+        if to[3][0] == "id" { stored[to[3][3]] := true }
+        alloc value := expression()
+        if to[0] == "dot" { return ["attr_assign", from, value[2], to[3], to[4], value, op] }
+        return ["index_assign", from, value[2], to[3], to[4], value, op]
+    }
+    alloc value := piped(followed(to))
+    return ["expr", from, value[2], value]
+}
+
+proc declaration(from: Int): List {
+    next()
+    if kind == "LBRACK" {
+        alloc to := pattern()
+        expect("ASSIGN")
+        alloc value := expression()
+        return ["destr_decl", from, value[2], to, value]
+    }
+    if kind != "ID" { fail("Expected identifier after 'alloc'", here, "Write `alloc name := value`.") }
+    alloc to := name()
+    if kind == "COLON" {
+        next()
+        to[4] := type_here()
+    }
+    expect("ASSIGN")
+    alloc value := expression()
+    return ["decl", from, value[2], to, value]
+}
+
+proc condition(elif_: Bool): List {
+    alloc from := starts[here]
+    next()
+    alloc cond := expression()
+    alloc then := block()
+    alloc node := ["if", from, then[2], cond, then, none, elif_]
+    alloc after := behind_newlines(here)
+    alloc k := kind_at(after)
+    if after >= stop or k != "ELIF" and k != "ELSE" { return node }
+    go(after)
+    if k == "ELSE" {
+        next()
+        node[5] := kind == "IF" ? condition(true) : block()
+    } else {
+        node[5] := condition(true)
+    }
+    node[2] := node[5][2]
+    return node
+}
+
+proc match_here(from: Int): List {
+    next()
+    alloc subject := expression()
+    skip_newlines()
+    expect("LBRACE")
+    skip_newlines()
+    alloc arms := []
+    alloc other := none
+    loop kind == "CASE" and here < stop {
+        alloc start := starts[here]
+        next()
+        skip_newlines()
+        alloc patterns := [expression()]
+        skip_newlines()
+        loop kind == "COMMA" {
+            next()
+            skip_newlines()
+            if kind == "LBRACE" { break }
+            append(patterns, expression())
+            skip_newlines()
+        }
+        alloc body := block()
+        append(arms, ["arm", start, body[2], patterns, body])
+        skip_newlines()
+    }
+    if kind == "ELSE" and here < stop {
+        next()
+        skip_newlines()
+        other := block()
+        skip_newlines()
+    }
+    if kind != "RBRACE" {
+        if other != none { expect("RBRACE") }
+        fail("Expected 'case', 'else', or '}' in match statement", here, none)
+    }
+    next()
+    return ["match", from, ends[here - 1], subject, arms, other]
+}
+
+proc try_here(from: Int): List {
+    next()
+    alloc body := block()
+    alloc handlers := []
+    alloc last := none
+    alloc to := body[2]
+    alloc after := behind_newlines(here)
+    if kind_at(after) != "EXCEPT" and kind_at(after) != "FINALLY" or after >= stop {
+        fail("Expected 'except' or 'finally' after 'try' block", after, "Add an `except` or `finally` block after `try { ... }`.")
+    }
+    loop kind_at(after) == "EXCEPT" and after < stop {
+        go(after)
+        if length(handlers) > 0 and length(handlers[-1][4]) == 0 {
+            fail("Nothing is left for this 'except': the one before it takes every error", here, "An `except` without a kind comes last.")
+        }
+        alloc start := starts[here]
+        next()
+        alloc called := none
+        alloc wanted := []
+        if kind == "ID" {
+            alloc word := words[here]
+            if kind_at(here + 1) != "COLON" and word in ERROR_KINDS {
+                fail(f"'except {word}' takes every error and calls it '{word}'. For this kind alone write 'except err: {word}'", here, none)
+            }
+            called := name()
+            loop kind == (length(wanted) == 0 ? "COLON" : "PIPE") {
+                next()
+                skip_newlines()
+                if kind != "ID" {
+                    fail("Expected the name of a kind of error", here, "Such as `except err: KeyError | IndexError { ... }`.")
+                }
+                append(wanted, name())
+            }
+        }
+        alloc inside := block()
+        append(handlers, ["handler", start, inside[2], called, wanted, inside])
+        to := inside[2]
+        after := behind_newlines(here)
+    }
+    if kind_at(after) == "FINALLY" and after < stop {
+        go(after + 1)
+        last := block()
+        to := last[2]
+    }
+    return ["try", from, to, body, handlers, last]
+}
+
+proc class_here(from: Int): List {
+    next()
+    if kind != "ID" { fail("Expected class name after 'class'", here, none) }
+    alloc called := name()
+    alloc parent := none
+    if kind == "EXTENDS" {
+        next()
+        parent := followed(primary())
+    }
+    skip_newlines()
+    alloc open := here
+    expect("LBRACE")
+    skip_newlines()
+    alloc members := []
+    alloc fields := [{}, {}]                 # of an object, and of the class
+    alloc methods := [{}, {}]
+    loop kind != "RBRACE" {
+        if at_end() {
+            never_closed(open, "Expected '}' but got '<eof>'")
+            return ["class", from, here < length(starts) ? starts[here] : ends[-1], called, parent, members, false, none]
+        }
+        if not mending {
+            append(members, member(called[3], fields, methods))
+        } else {
+            alloc first := here
+            try {
+                append(members, member(called[3], fields, methods))
+                fresh := true
+            } except e: Misread {
+                note(failure)
+                resync(first)
+                skip_newlines()
+                # What is left of a method that could not be read is no member.
+                loop not at_end() and not (kind in ["FUNC", "ALLOC", "STATIC"]) and (kind != "RBRACE" or strays > 0) {
+                    if kind == "RBRACE" { strays -= 1 }
+                    if kind == "LBRACE" { strays += 1 }
+                    next()
+                }
+            }
+        }
+        skip_newlines()
+    }
+    next()
+    return ["class", from, ends[here - 1], called, parent, members, true, none]
+}
+
+proc member(class_name: String, fields: List, methods: List): List {
+    alloc from := starts[here]
+    alloc static_ := kind == "STATIC"
+    if static_ { next() }
+    alloc which := static_ ? 1 : 0
+    alloc word := static_ ? "static " : ""
+    if kind == "ALLOC" {
+        next()
+        if kind != "ID" { fail(f"Expected field name after '{word}alloc'", here, none) }
+        alloc called := name()
+        if has_key(fields[which], called[3]) { fail(f"Duplicate {word}field '{called[3]}' in class '{class_name}'", here - 1, none) }
+        if has_key(methods[which], called[3]) { fail(f"Duplicate {word}member '{called[3]}' in class '{class_name}'", here - 1, none) }
+        fields[which][called[3]] := true
+        if kind == "COLON" { fail("The fields of a class cannot have types, only variables, parameters and results", here, none) }
+        expect("ASSIGN")
+        alloc value := expression()
+        return ["field", from, value[2], called, value, static_]
+    }
+    if kind == "FUNC" {
+        next()
+        if kind != "ID" { fail(f"Expected method name after '{word}proc'", here, none) }
+        alloc called := name()
+        if has_key(methods[which], called[3]) { fail(f"Duplicate {word}method '{called[3]}' in class '{class_name}'", here - 1, none) }
+        if has_key(fields[which], called[3]) { fail(f"Duplicate {word}member '{called[3]}' in class '{class_name}'", here - 1, none) }
+        methods[which][called[3]] := true
+        alloc [params, result, head] := parameters()
+        alloc body := block()
+        return ["method", from, body[2], called, params, result, body, head, none, static_]
+    }
+    if static_ { fail("Expected 'alloc' or 'proc' after 'static' in class body", here, none) }
+    fail("Only 'alloc', 'proc', and 'static' declarations are allowed in a class body", here, none)
+    return []
+}
+
+# --- a piece of the file ---
+
+# One statement with the comments above it, or a few statements in one line.
+# All places in it count from `start`.
+class Chunk {
+    alloc statements := []
+    alloc comments := []        # [from, to, is it a block?]
+    alloc errors := []
+    alloc warnings := []
+    # Are the errors about characters and strings? Of these the compiler
+    # names the first, wherever it is, before it looks at any statement.
+    alloc lexical := false
+    alloc exact := none         # the error that the compiler has here
+    alloc cut := -1             # the string or comment whose end has been forgotten
+    alloc seen := 0             # a change from here on does not matter
+    alloc line := 0             # the number of its first line, from 0
+    alloc stored := {}          # names that something is stored in
+    alloc imports := []         # what is imported, as it is written
+    alloc raws := []            # where names with `__` in front are called, as in raw mode
+    # From analysis.omg: what it declares, what is in it, and where it is.
+    alloc tops := none
+    alloc found := none
+    alloc file := none
+    alloc number := 0
+    alloc kinds := none         # what is known of its values (server.omg)
+    alloc told := none          # its errors as an editor gets them (problems.omg)
+
+    proc init(start, end) {
+        self.start := start
+        self.end := end
+    }
+}
+
+# Is there a line at the left margin between these places that starts like a statement?
+alloc OPENERS := ["proc", "alloc", "class", "import", "emit", "loop", "match", "try", "return", "facts", "if", "for"]
+proc holds_code(from: Int, to: Int): Bool {
+    for i in base + from..base + to {
+        if text[i] == 10 {
+            alloc k := i + 1
+            loop k < length(text) and text[k] >= 97 and text[k] <= 122 { k += 1 }
+            if k > i + 1 and k < length(text) and text[k] == 32 and bytes_to_string(text[i + 1:k]) in OPENERS { return true }
+        }
+    }
+    return false
+}
+
+# The place of a string whose closing quote has been forgotten, or of such a
+# comment, or -1. The string has then taken lines of code with it, up to the
+# next quote, and what stood in that string is read as code.
+proc forgotten(): Int {
+    alloc bad := lexer.findings().errors
+    for e in bad {
+        if e.what == "Unterminated block comment starting" { return e.start }
+    }
+    for i, k in kinds {
+        if (k == "STR" or k == "FSTR") and holds_code(starts[i], ends[i]) {
+            alloc after := base + ends[i]
+            alloc next_byte := after < length(text) ? text[after] : 0
+            alloc close := failure.index > i and failure.index <= i + 3 or length(bad) > 0 and bad[0].start < ends[i] + 40
+            if not closed_string(i) or close or lexer.is_alnum(next_byte) or next_byte == 34 { return starts[i] }
+        }
+        if stop < FAR and i >= stop { break }
+    }
+    return -1
+}
+
+proc start_reading(from: Int, code: Int) {
+    lexer.begin(text, from, code, length(text))
+    [kinds, words, starts, ends] := lexer.tokens()
+    stop := FAR
+}
+
+# Forget what is known of another text.
+proc begin(b: Bytes) {
+    text := b
+    known := {}
+}
+
+# The piece that starts at `from`. `code` is behind the header, if one is there.
+proc read_chunk(from: Int, code: Int): Chunk {
+    base := from
+    errors := []
+    exact := none
+    stored := {}
+    imported := []
+    mending := false
+    strays := 0
+    within := []
+    start_reading(from, code)
+    alloc chunk := Chunk(from, length(text))
+    alloc fine := true
+    alloc seen := 0
+    try {
+        go(0)
+        loop kind != "EOF" {
+            strict_statement(chunk.statements)
+            if kind == "NL" {
+                chunk.end := from + ends[here]
+                break
+            }
+        }
+    } except e: Misread {
+        fine := false
+        exact := failure
+        if has_key(exact, "seen") { seen := exact.seen }
+        for place in within { known[place] := [exact, from, length(text) + 1] }
+    }
+    alloc found := lexer.findings()
+    for e in found.errors { if from + e.start < chunk.end { fine := false } }
+    if found.seen > seen { seen := found.seen }
+    chunk.seen := seen
+    if not fine { mend(chunk, code) }
+    found := lexer.findings()
+    alloc to := chunk.end - from
+    chunk.comments := [c for c in found.comments if c[0] < to]
+    chunk.warnings := [w for w in found.warnings if w.start < to]
+    chunk.raws := [r for r in found.raws if r < to]
+    chunk.stored := stored
+    chunk.imports := imported
+    return chunk
+}
+
+# Read a piece with an error again, for a tree.
+proc mend(chunk: Chunk, code: Int) {
+    alloc from := chunk.start
+    loop lexer.margin_now() < 0 and kinds[-1] != "EOF" { lexer.more() }
+    if lexer.margin_now() >= 0 { stop := lexer.margin_now() }
+    if exact != none { failure := exact } else { failure := {index: FAR} }
+    alloc cut := forgotten()
+    if cut >= 0 {
+        # What the compiler says is about a text in which strings and code
+        # have changed places from here on. Its first error can be anywhere.
+        loop kinds[-1] != "EOF" { lexer.more() }
+        alloc found := lexer.findings()
+        chunk.seen := found.seen
+        if length(found.errors) > 0 { chunk.exact := {**found.errors[0], lexical: true} } else { chunk.exact := exact }
+        chunk.cut := cut
+        start_reading(from, code)
+        lexer.cut_at(cut)
+        loop length(kinds) == 0 or lexer.margin_now() < 0 and kinds[-1] != "EOF" { lexer.more() }
+        if lexer.margin_now() >= 0 { stop := lexer.margin_now() }
+    } else {
+        chunk.exact := exact
+    }
+    mending := true
+    imported := []
+    strays := 0
+    fresh := false
+    unclosed := false
+    errors := []
+    alloc out := []
+    go(0)
+    loop not at_end() {
+        if kind == "RBRACE" and strays > 0 {
+            strays -= 1
+            next()
+            skip_newlines()
+        } else {
+            statement_into(out)
+        }
+    }
+    mending := false
+    chunk.statements := out
+    chunk.end := length(text)
+    if stop < FAR {
+        # The comments above the next statement belong to that one.
+        chunk.end := from + (stop > 0 and kinds[stop - 1] == "NL" ? ends[stop - 1] : starts[stop])
+    }
+    alloc lexical := [e for e in lexer.findings().errors if from + e.start < chunk.end]
+    if cut >= 0 {
+        alloc comment := text[from + cut] == 47
+        alloc wide := comment or text[from + cut] == 102
+        alloc error := {
+            what: comment ? "Unterminated block comment starting" : "Unterminated string starting",
+            hint: comment ? "Close it with `*/`." : "It goes on over the next lines. Is its closing quote missing?",
+            start: cut, end: wide ? cut + 2 : cut + 1, mark: cut
+        }
+        lexical := [error, *lexical]
+    }
+    chunk.lexical := length(lexical) > 0
+    chunk.errors := [plain(e) for e in chunk.lexical ? lexical : errors]
+    if chunk.exact != none { chunk.exact := plain(chunk.exact) }
+}
+# An error without the numbers of its tokens, which are gone.
+proc plain(e: Dict): Dict {
+    alloc out := {what: e.what, hint: e.hint, start: e.start, end: e.end, mark: e.mark}
+    if has_key(e, "lexical") { out.lexical := true }
+    return out
+}
