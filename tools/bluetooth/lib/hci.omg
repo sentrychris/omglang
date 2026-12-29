@@ -20,6 +20,8 @@
 import "std/bytes" as bytes
 
 alloc PATIENCE := 8000                  # ms that an adapter has for a command. Two are usual
+alloc FULL := 4000                      # and until one that takes no more commands is asked all the same
+alloc MOST := 400                       # packets that wait for one connection. Whoever makes us say more is not answered
 alloc SMALLEST := 16                    # bytes in one packet. One that takes less than that takes none
 
 # Commands: a group in the upper six bits, and a number in it.
@@ -120,7 +122,8 @@ alloc TOO_LONG_SILENT := 0x08
 alloc BY_THEM := 0x13
 alloc BY_US := 0x16
 alloc NOT_THERE := 0x3E
-alloc CLASHES := [0x0C, 0x23, 0x2A]     # both sides wanted something at once
+alloc BUSY := 0x0C
+alloc CLASHES := [BUSY, 0x23, 0x2A]     # both sides wanted something at once
 
 class Hci {
     proc init(port, on, jobs) {
@@ -129,6 +132,7 @@ class Hci {
         self.jobs := jobs
         self.asked := []                # commands: {code, b, then}. The first one is on its way
         self.under_way := false
+        self.takes := true              # it has said that it has room for a command
         self.watch := none
         self.over := false
         self.refused := none            # a proc that hears of commands that did not work and nobody asks about
@@ -151,16 +155,31 @@ class Hci {
     }
     proc _next() {
         if self.under_way or self.asked == [] or self.over { return none }
+        if not self.takes {
+            if self.watch == none { self.watch := self.jobs.at(FULL, proc() { return self._room_for(1) }) }
+            return none
+        }
         self.under_way := true
         alloc c := self.asked[0]
         self.watch := self.jobs.at(PATIENCE, proc() { return self._broken(f"it does not answer (command {c.code:04x})") })
         return self.port.command(bytes.u16_le(c.code) + to_bytes([length(c.b)]) + c.b)
     }
-    proc _through(code, status, b) {
-        if not self.under_way or self.asked[0].code != code { return none }
+    # With each answer it says how many more commands it takes. After 0 there is an event about nothing once it does again.
+    proc _room_for(n) {
+        self.takes := n > 0
+        if self.takes and not self.under_way and self.watch != none {
+            self.jobs.off(self.watch)
+            self.watch := none
+        }
+        return self._next()
+    }
+    proc _through(code, status, b, room) {
+        if not self.under_way or self.asked[0].code != code { return self._room_for(room) }
         alloc c := list_pop(self.asked, 0)
         self.under_way := false
+        self.takes := room > 0
         self.jobs.off(self.watch)
+        self.watch := none
         if c.then != none { c.then(status, b) } elif status != 0 and self.refused != none { self.refused(code, status) }
         return self._next()
     }
@@ -184,9 +203,9 @@ class Hci {
         alloc [code, b] := [all[0], all[2:]]
         if code == E_DONE {
             if length(b) < 3 { return none }
-            return self._through(bytes.read_u16_le(b, 1), length(b) > 3 ? b[3] : 0, b[4:])
+            return self._through(bytes.read_u16_le(b, 1), length(b) > 3 ? b[3] : 0, b[4:], b[0])
         }
-        if code == E_STATUS { return length(b) < 4 ? none : self._through(bytes.read_u16_le(b, 2), b[0], to_bytes([])) }
+        if code == E_STATUS { return length(b) < 4 ? none : self._through(bytes.read_u16_le(b, 2), b[0], to_bytes([]), b[1]) }
         if code == E_ROOM {
             for i in 0..(length(b) - 1) // 4 { self._more_room(bytes.read_u16_le(b, 1 + 4 * i), bytes.read_u16_le(b, 3 + 4 * i)) }
             return self._pour()
@@ -270,7 +289,7 @@ class Pipe {
         self.wants := 0                 # and how many it has. 0: none has begun
     }
     proc send(channel, b) {
-        if self.over { return none }
+        if self.over or length(self.out) >= MOST { return none }
         alloc all := bytes.u16_le(length(b)) + bytes.u16_le(channel) + b
         alloc size := self.le ? self.hci.le_size : self.hci.size
         if size < SMALLEST { return none }

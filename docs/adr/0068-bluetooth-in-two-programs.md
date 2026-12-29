@@ -33,8 +33,9 @@ person pairs, hands it over, and gets such a number in its place.
 **The service passes on only orders that it knows**, each as long as it has to be. Adapters have orders that write
 into their own memory, and a chip on USB is a computer of its own.
 
-**A person pairs.** The worker says "this one wants to be known", and that counts only while somebody
-has asked for just this one. Nothing is paired because the other side wants it, also not without a number ("Just
+**A person pairs.** The worker says "this one is to be remembered", and that counts only while somebody
+has asked for a device, and once. It cannot be the end of another one: a new device that says it has the address of
+one that is known has to have its name or its secret too. Nothing is paired because the other side wants it, also not without a number ("Just
 Works").
 
 **Whoever sits at the computer decides**, without a password of the system, as with Wi-Fi.
@@ -52,7 +53,8 @@ Works").
 ## Consequences
 
 - Somebody who takes the worker over can type, move the mouse and tell lies about devices, until it ends. They cannot
-  get at files, the network, or the keys of devices that were paired before.
+  get at files, the network, or the keys of devices that were paired before. In the moment when a person pairs
+  they can be what is paired.
 - What is new between the two needs a check of its form in `lib/apart.omg`, and a new order for the adapter a line
   in the table there.
 - A device that is paired without a number can have somebody in between, if that somebody is there at this moment.

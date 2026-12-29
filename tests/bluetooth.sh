@@ -15,7 +15,7 @@ mkdir -p "$BT_W"
 
 section "Bluetooth: ciphers and keys"
 
-for bt_p in secrets_test devices hostile serving; do
+for bt_p in secrets_test taken devices hostile serving; do
     build_for_test "tests/bluetooth/$bt_p.omg" "$BT_W/$bt_p" > "$BT_W/$bt_p.log" 2>&1 || fail "$bt_p.omg builds" "$(tail -n 5 "$BT_W/$bt_p.log")"
 done
 build_for_test tools/bluetooth/bluetooth.omg "$BT_W/omg-bluetooth" > "$BT_W/omg-bluetooth.log" 2>&1 || fail "omg-bluetooth builds" "$(tail -n 5 "$BT_W/omg-bluetooth.log")"
@@ -25,6 +25,12 @@ while IFS= read -r bt_line; do
         *) fail "a cipher or a key" "$bt_line" ;;
     esac
 done < <("$BT_W/secrets_test" tests/bluetooth/secrets.txt 2>&1)
+while IFS= read -r bt_line; do
+    case "${bt_line%$'\r'}" in
+        "ok "*) pass "${bt_line#ok }" ;;
+        *) fail "what the service takes from the part without rights" "$bt_line" ;;
+    esac
+done < <("$BT_W/taken" 2>&1)
 
 section "Bluetooth: the files of makers"
 
@@ -70,6 +76,8 @@ bt_begin() {
 bt_end() {
     kill "$pid"
     wait "$pid" 2> /dev/null
+    # what it leaves behind would look like the next one
+    rm -f "$dir/run/bluetooth"
 }
 bt_do() {
     echo "\$ omg-bluetooth $*"
@@ -211,7 +219,7 @@ bt_moods() {
         bt_begin "$mood" "intel $REPO_ROOT/tools/bluetooth/firmware $mood"
         cp tools/bluetooth/firmware/ibt-17-16-1.* "$dir/firmware/"
         touch "$dir/plugged"
-        case $mood in runs) bt_until "Bluetooth is on" ;; silent) sleep 21; bt_until "does not work" ;; *) bt_until "does not work" ;; esac
+        case $mood in runs) bt_until "Bluetooth is on" ;; *) bt_until "does not work" ;; esac
         echo "$mood"
         bt_do
         bt_end
@@ -219,11 +227,63 @@ bt_moods() {
         sort -u "$dir/log"
     done
 }
+# One adapter that lacks its file, and another one; and what stays, and what does not, when parts of all that go.
+bt_two() {
+    local dir pid i
+    bt_begin two "intel $REPO_ROOT/tools/bluetooth/firmware"
+    mkdir "$dir/two"
+    printf '%s\n' "plain" "le C4:55:66:77:88:02 3 Mouse" > "$dir/two/room"
+    touch "$dir/two/do" "$dir/two/heard" "$dir/plugged" "$dir/may" "$dir/power"
+    bt_until "needs a file"
+    echo "== another adapter is plugged in"
+    touch "$dir/two/plugged"
+    bt_until "Bluetooth is on"
+    bt_do pair Mouse
+    echo "== it is not to be here, also when the part that speaks with devices begins again"
+    bt_do leave Mouse
+    bt_until "Mouse .*not here"
+    touch "$dir/puzzle"
+    bt_says log "Stick: ready" 2
+    sleep 1
+    bt_do
+    bt_do connect Mouse
+    bt_until "Mouse .*  connected"
+    echo "== who says when the computer sleeps goes away just then"
+    bt_says log "power: {.wait"
+    touch "$dir/sleep"
+    bt_until "Mouse .*not here"
+    rm "$dir/power"
+    bt_until "Mouse .*  connected"
+    echo "== nothing can be written down"
+    rm "$dir/devices.json"
+    mkdir -p "$dir/devices.json/taken"
+    bt_do off
+    bt_do on
+    bt_until "Mouse .*  connected"
+    bt_do forget Mouse
+    bt_do pair Mouse
+    rm -r "$dir/devices.json"
+    bt_do off
+    bt_do
+    echo "== the other one is pulled out"
+    rm "$dir/two/plugged"
+    bt_do on
+    bt_until "needs a file"
+    bt_end
+    echo "== a file that nobody can read"
+    echo "{half" > "$dir/devices.json"
+    bt_begin two "intel $REPO_ROOT/tools/bluetooth/firmware"
+    bt_do off
+    bt_end
+    cat "$dir/devices.json.damaged"
+}
 bt_mistake > "$BT_W/mistake.out" 2>&1 &
+bt_two > "$BT_W/two.out" 2>&1 &
 bt_moods > "$BT_W/moods.out" 2>&1 &
 bt_life > "$BT_W/life.out" 2>&1
 wait
 assert_eq "what it says, and to whom" "" "$(diff tests/bluetooth/service.expected "$BT_W/life.out")"
+assert_eq "with two adapters, and when parts of all this go or cannot be written down" "" "$(diff tests/bluetooth/two.expected "$BT_W/two.out")"
 bt_log="$BT_W/life/log"
 assert_eq "its log has neither names nor addresses of devices" "0" "$(grep -ci 'c4:55\|66:77\|small\|old k' "$bt_log")"
 assert_eq "a device that is not known any more is not in the file" "Mouse

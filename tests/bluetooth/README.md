@@ -8,11 +8,12 @@ real adapter, keyboard or mouse has been tried** (2026-12-29).
 | --- | --- |
 | [`air.omg`](air.omg) | adapters as a computer sees them, and what is between two of them. They have moods: silent, slow, old, easily confused |
 | [`things.omg`](things.omg) | keyboards and mice, classic and LE, and what they can do wrong |
-| [`devices.omg`](devices.omg) | 26 situations as a story, with a clock of their own; `devices.expected` is how it goes |
-| [`hostile.omg`](hostile.omg) | everything that arrives is damaged, or nobody has asked for it. Whoever gets in without a key ("wolves") is a fault. `hostile SEED SECONDS` |
+| [`devices.omg`](devices.omg) | 35 situations as a story, with a clock of their own; `devices.expected` is how it goes |
+| [`hostile.omg`](hostile.omg) | what arrives is damaged now and then, or nobody has asked for it. When that is over a new keyboard has to work, and a program without rights that says anything ("wolf") has to be found out. `hostile SEED SECONDS` |
+| [`taken.omg`](taken.omg) | what the service does not take from the program without rights, when somebody has taken that over |
 | [`secrets_test.omg`](secrets_test.omg), `secrets.txt` | the computations against 21 results of Bumble. 280 others were the same, once |
 | [`chip.omg`](chip.omg) | Intel's chip: it wants its program, and compares every byte with the file |
-| [`talking.omg`](talking.omg), [`serving.omg`](serving.omg) | in place of `omg-usb-talk`, and the service with all that around it. `service.expected` and `moods.expected` are what the command says |
+| [`talking.omg`](talking.omg), [`serving.omg`](serving.omg) | in place of `omg-usb-talk`, and the service with all that around it. `service.expected`, `two.expected` and `moods.expected` are what the command says |
 | [`room.omg`](room.omg) | a room with an adapter and devices in it, told by files what to do. [`usb_bluetooth.omg`](../fixtures/os/usb_bluetooth.omg) plugs it into QEMU (`usb-redir`) |
 | [`bench.omg`](bench.omg), [`serve.omg`](serve.omg), [`bumble_keys.py`](bumble_keys.py) | for trying it against Bumble, see below |
 

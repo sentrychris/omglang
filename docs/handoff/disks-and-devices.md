@@ -128,6 +128,8 @@ and what we imitate ourselves ([how](../../tests/bluetooth/README.md)). What a r
 - An adapter shares its antenna with Wi-Fi. Nobody has looked at how the two get along.
 - Classic keyboards that want to call the computer: which side proves first who it is differs, and adapters
   give errors when both begin (`CLASHES`).
+- A device that is there and is called, and nothing comes of it: it is called again after a pause that gets longer, up to
+  8 s, or a minute when it did not know our key. `omg-bluetooth connect NAME` ends the pause.
 
 Next: headphones (A2DP). The way into the sound server and the coding of the sound are missing. After that perhaps the
 battery of a mouse in the bar, and the file for adapters of Realtek, which many sticks have.
