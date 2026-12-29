@@ -1,0 +1,210 @@
+;;;omg
+
+# tools/os/foreign/change.omg
+#
+# Answers the kernel for a filesystem that can be changed (ntfs_write.omg). For one that is only
+# read serve.omg does that, whose answers the kernel may keep for ever.
+#
+# What a program has written is on its way to the disk when its call returns. Some seconds after
+# the last change, and at the end, the filesystem puts everything right that is left: only then
+# the disk may be pulled out without a word.
+
+import "../../lib/fuse.omg" as fuse
+import "disk.omg" as disk
+import "serve.omg" as serve
+
+alloc QUIET := 1000                     # ms without a change until all is put right
+alloc LATEST := 10_000                  # and with changes all the time, until it is done all the same
+alloc KEEP := 5000                      # ms for which the kernel may believe what it was told
+alloc AT_ONCE := 500                    # names in one answer
+
+proc fault_of(e) {
+    alloc nr := disk.refused(e)
+    return nr != 0 ? nr : serve.error_of(e)
+}
+
+# `fs` and `o` are as in serve.omg. This is what tools/lib/fuse.omg asks.
+class Folder {
+    alloc trouble := none
+
+    proc init(fs, o) {
+        self.fs := fs
+        self.o := o
+        self.lists := {}                # of directories that somebody reads
+        self.count := 0
+        self.changed := 0               # when something was changed for the last time, or 0
+        self.since := 0                 # and for the first time since all was put right
+        self.told := {}
+        self.trouble := proc(e) { return self._tell(e) }
+    }
+
+    proc _tell(e) {
+        if disk.refused(e) != 0 and str_find(e, "Error") < 0 { return none }
+        e := disk.reason(e)
+        if e in self.told or length(self.told) >= 100 { return none }
+        self.told[e] := true
+        return self.o.say(e)
+    }
+
+    # The kernel wants the number 1 for the topmost directory.
+    proc _nr(id) { return id == 1 ? self.fs.root : id }
+    proc _id(nr) { return nr == self.fs.root ? 1 : nr }
+
+    # What act() gives is the answer, or its error.
+    proc _with(then, act) {
+        alloc [fault, value] := [0, none]
+        try { value := act() } except e {
+            fault := fault_of(e)
+            if disk.refused(e) == 0 or fault == 5 { self._tell(e) }
+        }
+        return then(fault, value)
+    }
+    proc _change(then, act) {
+        alloc now := clock_ms()
+        self.changed := now
+        if self.since == 0 { self.since := now }
+        return self._with(then, act)
+    }
+
+    # How long nothing has to be done, in ms, or -1 when there is nothing to do.
+    proc patience() {
+        if self.changed == 0 { return -1 }
+        alloc [a, b, now] := [self.changed + QUIET, self.since + LATEST, clock_ms()]
+        alloc left := (a < b ? a : b) - now
+        return left < 0 ? 0 : left
+    }
+    proc settle(then) {
+        self.changed := 0
+        self.since := 0
+        return self._with(then, proc() {
+            self.fs.settle()
+            return none
+        })
+    }
+
+    # --- files as the kernel knows them ---
+
+    proc _facts(nr) {
+        alloc i := self.fs.info(nr)
+        alloc [mode, uid, gid] := [i.kind == "dir" ? 0o755 : 0o644, i.uid, i.gid]
+        if self.o.owner != none {
+            [uid, gid] := self.o.owner
+            mode := i.kind == "dir" ? 0o700 : 0o600
+        }
+        if i.kind == "file" and i.readonly { mode := mode & 0o555 }
+        if i.kind == "link" { mode := 0o777 }
+        alloc size := i.kind == "link" ? length(serve.target_of(self.fs, nr, self.o.at)) : i.size
+        return {id: self._id(nr), shown: nr, kind: i.kind, type: i.type, rdev: i.rdev, size: size, mode: mode, uid: uid, gid: gid,
+            links: i.links, atime: i.atime, mtime: i.mtime, ctime: i.ctime, keep: KEEP}
+    }
+
+    proc look(id, name, then) {
+        return self._with(proc(fault, a) { return fault == 0 and a == none ? then(fuse.ENOENT, {keep: KEEP}) : then(fault, a) }, proc() {
+            alloc nr := self.fs.look(self._nr(id), name)
+            return nr == none ? none : self._facts(nr)
+        })
+    }
+    proc about(id, handle, then) { return self._with(then, proc() { return self._facts(self._nr(id)) }) }
+    proc link_of(id, then) { return self._with(then, proc() { return bytes_to_string(serve.target_of(self.fs, self._nr(id), self.o.at)) }) }
+    proc forget(id, times) { return none }
+
+    proc set(id, handle, want, then) {
+        return self._change(then, proc() {
+            alloc nr := self._nr(id)
+            alloc has := self._facts(nr)
+            # Everything belongs to one user here, and NTFS has other rights than these. What it has
+            # is that nobody may write to a file.
+            if has_key(want, "uid") and want.uid != has.uid or has_key(want, "gid") and want.gid != has.gid { disk.refuse(fuse.EPERM) }
+            if has_key(want, "size") { self.fs.cut(nr, want.size) }
+            alloc readonly := has_key(want, "mode") and has.kind == "file" ? want.mode & 0o200 == 0 : none
+            alloc [atime, mtime] := [_time(want, "atime"), _time(want, "mtime")]
+            if atime != none or mtime != none or readonly != none { self.fs.set(nr, mtime, atime, readonly) }
+            return self._facts(nr)
+        })
+    }
+
+    # --- names ---
+
+    proc make_dir(id, name, mode, then) { return self._change(then, proc() { return self._facts(self.fs.make(self._nr(id), name, true)) }) }
+    proc make_link(id, name, target, then) { return then(fuse.EPERM, none) }
+    proc remove(id, name, then) { return self._change(then, proc() { return self.fs.remove(self._nr(id), name, false) }) }
+    proc remove_dir(id, name, then) { return self._change(then, proc() { return self.fs.remove(self._nr(id), name, true) }) }
+    proc rename(id, name, to_id, to_name, keep, then) {
+        return self._change(then, proc() { return self.fs.rename(self._nr(id), name, self._nr(to_id), to_name, keep) })
+    }
+
+    # --- open files ---
+
+    proc create(id, name, flags, mode, then) {
+        return self._change(then, proc() {
+            alloc nr := self.fs.make(self._nr(id), name, false)
+            self.fs.hold(nr)
+            return [self._facts(nr), 0]
+        })
+    }
+    proc open(id, flags, then) {
+        alloc act := proc() {
+            alloc nr := self._nr(id)
+            self.fs.read(nr, 0, 1)              # whether that can be done at all is said now
+            if flags & fuse.O_EMPTY != 0 { self.fs.cut(nr, 0) } elif flags & 3 != 0 { self.fs.may_write(nr) }
+            self.fs.hold(nr)
+            return 0
+        }
+        return flags & fuse.O_EMPTY != 0 ? self._change(then, act) : self._with(then, act)
+    }
+    proc read(id, handle, at, n, then) { return self._with(then, proc() { return self.fs.read(self._nr(id), at, n) }) }
+    proc write(id, handle, at, b, then) { return self._change(then, proc() { return self.fs.write(self._nr(id), at, b) }) }
+    proc flush(id, handle, then) { return then(0, none) }
+    proc sync(id, handle, then) { return self._with(then, proc() { return self.fs.keep() }) }
+    proc release(id, handle, then) {
+        return self._with(then, proc() { return self.fs.release(self._nr(id)) })
+    }
+
+    # --- directories ---
+
+    proc open_dir(id, then) {
+        return self._with(then, proc() {
+            alloc nr := self._nr(id)
+            alloc list := self.fs.list(nr)
+            self.count += 1
+            self.lists[f"{self.count}"] := [[".", nr, "dir"], ["..", nr, "dir"], *list]
+            return self.count
+        })
+    }
+    proc names(id, handle, at, then) {
+        if not has_key(self.lists, f"{handle}") { return then(fuse.EBADF, none) }
+        alloc list := self.lists[f"{handle}"]
+        return then(0, at >= length(list) ? [] : list[at:at + AT_ONCE])
+    }
+    proc release_dir(id, handle, then) {
+        if has_key(self.lists, f"{handle}") { dict_delete(self.lists, f"{handle}") }
+        return then(0, none)
+    }
+
+    proc space(then) { return then(0, {total: self.fs.size, used: self.fs.size - self.fs.free, free: self.fs.free, files: 0, files_free: 0}) }
+}
+
+proc _time(want, which) {
+    if not has_key(want, which) { return none }
+    return want[which] == "now" ? time_us() * 1000 : want[which]
+}
+
+proc nobody(fault, v) { return none }
+
+# Until the disk is unmounted, or somebody ends this program. `h` is /dev/fuse to read from, and `to` the same to write to.
+proc run(fs, o, h, to, begun) {
+    alloc folder := Folder(fs, o)
+    alloc k := fuse.Kernel(h, to, folder)
+    for name in ["TERM", "HUP", "INT"] { signal_action(name, "count") }
+    loop not k.over and length(signals_seen()) == 0 {
+        alloc wait := folder.patience()
+        alloc [r, w] := tcp_poll([h], [], wait)
+        if length(r) > 0 { k.take() }
+        if folder.patience() == 0 { folder.settle(nobody) }
+        if begun != none and k.begun {
+            begun()
+            begun := none
+        }
+    }
+    return folder.settle(nobody)
+}
