@@ -12,15 +12,18 @@
 #     s.close()                          # give back the memory of its pictures
 #
 # "VP9 Bitstream & Decoding Process Specification" describes the format. The
-# samples are the same as those of libvpx and ffmpeg, to the last bit. Films with 8
-# bits a sample and half as much colour are read (profile 0), which almost all are.
+# samples are the same as those of libvpx and ffmpeg, to the last bit. Films with half as
+# much colour are read, with 8 bits a sample (profile 0), which almost all are, or with 10
+# or 12 (profile 2), as HDR films have. Of those a picture has the upper 8 bits, rounded;
+# all of them are in pic.exact, two bytes a sample, until the next packet is decoded.
 #
 # A picture is made of squares of 64 x 64 samples, each of which may be divided
 # into smaller blocks, down to 4 x 4. A block is guessed from what is around it, or
 # from one or two of the eight pictures that the film keeps (vp9guess.omg). What
 # the guess is wrong by comes as numbers, which a cosine transform turns into
 # differences (vp9turn.omg). Then the edges between the blocks are smoothed
-# (vp9smooth.omg).
+# (vp9smooth.omg). Samples with more than 8 bits have two bytes each: vp9wide.omg guesses
+# those, and the others have ways of their own for them.
 #
 # Everything in a packet is an answer to a question, coded with the chance that it
 # is a no. The chances change with what came before: a film has four sets of them,
@@ -31,6 +34,9 @@ import "vp9tables.omg" as tables
 import "vp9turn.omg" as turner
 import "vp9guess.omg" as guesser
 import "vp9smooth.omg" as smoother
+import "vp9wide.omg" as wider
+import "squeeze.omg" as eight
+import "steps.omg" as sizes_of
 
 alloc LARGEST := 1 << 26       # pixels that a film may have; a Stream can be told another number, `largest`
 
@@ -345,7 +351,9 @@ proc make_larger() {
 }
 alloc LARGER := make_larger()
 alloc BIG := [[159], [165, 145], [173, 148, 140], [176, 155, 140, 135], [180, 157, 141, 134, 130],
-    [254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129]]
+    [254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129],
+    [255, 255, 254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129],
+    [255, 255, 255, 255, 254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129]]
 alloc BIG_FROM := [5, 7, 11, 19, 35, 67]
 
 alloc sizes := bytes_repeat(0, 1024)   # how large each number was, 0 to 5
@@ -372,7 +380,8 @@ proc big_number(q) {
         k += bit(LARGER[q + 6 + (k >> 1) - 1])
     }
     alloc v := 0
-    for chance in BIG[k] { v := v + v + bit(chance) }
+    # the largest have two bits more for each bit that samples have more
+    for chance in BIG[k == 5 ? k + (more_bits >> 1) : k] { v := v + v + bit(chance) }
     return v + BIG_FROM[k]
 }
 
@@ -472,7 +481,7 @@ proc numbers(p, near, walk, many, dc, ac, half) {
         b -= n
         x := x >> half
         all += x
-        if x > 32767 { x := (x + 32768 & 65535) - 32768 }
+        if x > 32767 and more_bits == 0 { x := (x + 32768 & 65535) - 32768 }
         # its sign
         s := r >> 1
         if v >> b > s {
@@ -1232,6 +1241,9 @@ proc near_part(ref, at, part, r, c) {
 # The picture that is made: its three planes, and the length of their rows.
 alloc planes := [bytes_repeat(0, 0), bytes_repeat(0, 0), bytes_repeat(0, 0)]
 alloc strides := [0, 0, 0]
+# How many bits a sample has more than 8. Then it has two bytes, 1 << two of them.
+alloc more_bits := 0
+alloc two := 0
 # And the three others: their planes, the length of the rows, their size and
 # how much larger they are than this one, of 16384; 0: too much.
 alloc sources := []
@@ -1261,8 +1273,9 @@ proc fetch(pl, which, v, x, y, ox, oy, w, h, mean) {
     alloc luma_y := (y << sub) + oy
     x += ox
     y += oy
-    alloc o := y * st + x
+    alloc o := y * st + (x << two)
     if sx == 16384 and sy == 16384 {
+        if two == 1 { return wider.move_wide(s, ss, pw, ph, planes[pl], o, st, x, y, w, h, mx, my, curve * 128, mean) }
         return guesser.move(s, ss, pw, ph, planes[pl], o, st, x, y, w, h, mx, my, curve * 128, mean)
     }
     if sx == 0 { fail("a picture is guessed from one of another size") }
@@ -1282,6 +1295,7 @@ proc fetch(pl, which, v, x, y, ox, oy, w, h, mean) {
     alloc fy := (16 * luma_y * sy >> 14) & 15
     alloc px := (x * sx >> 14) * 16 + (mx * sx >> 14) + fx
     alloc py := (y * sy >> 14) * 16 + (my * sy >> 14) + fy
+    if two == 1 { return wider.move_wide_scaled(s, ss, pw, ph, planes[pl], o, st, px, py, w, h, sx * 16 >> 14, sy * 16 >> 14, curve * 128, mean) }
     return guesser.move_scaled(s, ss, pw, ph, planes[pl], o, st, px, py, w, h, sx * 16 >> 14, sy * 16 >> 14, curve * 128, mean)
 }
 
@@ -1346,11 +1360,13 @@ proc build(pl, r, c, uv_turn) {
     loop y < h and y < to_bottom {
         alloc x := 0
         loop x < w and x < to_right {
-            alloc o := (y4 + y) * 4 * st + (x4 + x) * 4
+            alloc o := (y4 + y) * 4 * st + (x4 + x << 2 + two)
             alloc kind := 0
             if not other {
                 alloc m := pl != 0 ? mode_uv : size < 3 ? part_modes[y * 2 + x] : mode
-                guesser.guess(p, o, st, 4 << t, m, x > 0 or c > tile_left, y > 0 or r > 0, x + step < w, (to_right - x) * 4, (to_bottom - y) * 4)
+                alloc on_left := x > 0 or c > tile_left
+                alloc is_above := y > 0 or r > 0
+                if two == 1 { wider.guess_wide(p, o, st, 4 << t, m, on_left, is_above, x + step < w, (to_right - x) * 4, (to_bottom - y) * 4) } else { guesser.guess(p, o, st, 4 << t, m, on_left, is_above, x + step < w, (to_right - x) * 4, (to_bottom - y) * 4) }
                 if pl == 0 and t < 3 { kind := TURN_OF[m] }
             }
             if empty == 0 {
@@ -1586,10 +1602,10 @@ proc smooth_row(r) {
     loop c < cols {
         alloc w := cols - c < 8 ? cols - c : 8
         alloc m := r * cols + c
-        smoother.square(planes[0], r * 8 * strides[0] + c * 8, strides[0], edges, m, cols, levels, m, 1, cols, w, h)
+        smoother.square(planes[0], r * 8 * strides[0] + (c * 8 << two), strides[0], edges, m, cols, levels, m, 1, cols, w, h)
         alloc pl := 1
         loop pl < 3 {
-            smoother.square(planes[pl], r * 4 * strides[pl] + c * 4, strides[pl], edges_uv, (r >> 1) * wide_uv + (c >> 1), wide_uv, levels, m, 2, cols * 2, w + 1 >> 1, h + 1 >> 1)
+            smoother.square(planes[pl], r * 4 * strides[pl] + (c * 4 << two), strides[pl], edges_uv, (r >> 1) * wide_uv + (c >> 1), wide_uv, levels, m, 2, cols * 2, w + 1 >> 1, h + 1 >> 1)
             pl += 1
         }
         c += 8
@@ -1605,6 +1621,8 @@ class Stream {
     proc init() {
         self.largest := LARGEST                # pixels that a picture may have
         self.pool := []                        # all pictures: {n, room, held, w, h, ys, cs, y, u, v}
+        self.views := []                       # what is shown of those with more than 8 bits
+        self.more := 0                         # so many more
         self.kept := list_repeat(-1, 8)        # the eight that others build on: places in the pool
         self.sets := []                        # four sets of chances
         self.w := 0
@@ -1623,8 +1641,9 @@ class Stream {
         self.forget()
     }
     proc close() {
-        for p in self.pool { still.give_back(p.room) }
+        for p in self.pool + self.views { still.give_back(p.room) }
         self.pool := []
+        self.views := []
         self.kept := list_repeat(-1, 8)
         self.last := none
         return none
@@ -1649,7 +1668,7 @@ class Stream {
         alloc p := self.last
         if p == none { fail("no picture yet") }
         return {width: p.w, height: p.h, coded_width: p.ys, coded_height: p.rows * 8, crop_left: 0, crop_top: 0,
-            pixel: [1, 1], colours: p.colours, full: p.full}
+            pixel: [1, 1], colours: p.colours, full: p.full, curve: 2, primaries: p.colours == 9 ? 9 : 2}
     }
 
     # The next picture. False when it is not to be shown.
@@ -1694,10 +1713,7 @@ class Stream {
         be := int(many)
         alloc after := self.head()
         if after < 0 {                         # an earlier picture is to be shown
-            alloc pic := self.pool[0 - 1 - after]
-            pic.held += 1                      # it may be on show already
-            self.last := pic
-            return pic
+            return self.view(self.pool[0 - 1 - after])
         }
         alloc pic := self.picture()
         alloc at := hp + 7 >> 3
@@ -1707,44 +1723,60 @@ class Stream {
         self.second_head()
         self.tiles(at + after, many)
         self.finish(pic)
-        if not self.shown { return false }
-        pic.held += 1
-        self.last := pic
-        return pic
+        return self.shown ? self.view(pic) : false
     }
 
-    # A place for a picture that nothing needs.
-    proc picture() {
-        alloc ys := self.cols * 8 + 63 & -64
-        alloc high := self.rows * 8 + 63 & -64
-        alloc found := none
-        for p in self.pool {
-            if found == none and p.held == 0 and not (p.n in self.kept) {
-                found := p
+    # A picture as it is to be shown. It may be on show already.
+    proc view(pic) {
+        self.last := pic
+        if pic.more > 0 {
+            self.last := self.unused(self.views, [])
+            self.fit(self.last, pic.ys >> 1, pic.high)
+            self.last.exact := pic
+            for name in ["w", "h", "rows", "colours", "full"] { self.last[name] := pic[name] }
+            for i in 0..3 {
+                alloc wide := i == 0 ? pic.ys : pic.cs
+                for y in 0..pic.rows * 8 >> (i == 0 ? 0 : 1) {
+                    eight.squeeze(still.planes[int(pic.room) + i], int(y * wide), int(wide >> 1), int(pic.more), still.planes[int(self.last.room) + i], int(y * wide >> 1))
+                }
             }
         }
-        if found == none {
-            found := {n: length(self.pool), room: 0 - 1, held: 0, ys: 0, high: 0, cs: 0, w: 0, h: 0, rows: 0, y: none, u: none, v: none, colours: 2, full: false}
-            append(self.pool, found)
-        }
-        if found.ys != ys or found.high != high {
-            if found.room >= 0 { still.give_back(found.room) }
-            # sixteen more, since eight samples are read at once
-            found.room := still.room(ys * high + 16, ys * high // 4 + 16)
-            found.ys := ys
-            found.cs := ys >> 1
-            found.high := high
-            alloc [y, u, v] := still.planes[found.room:found.room + 3]
-            found.y := y
-            found.u := u
-            found.v := v
-        }
-        found.w := self.w
-        found.h := self.h
-        found.rows := self.rows
-        found.colours := self.colours
-        found.full := self.full
-        return found
+        self.last.held += 1
+        return self.last
+    }
+
+    # A place in this list that nothing needs, or a new one. Those with these numbers are needed.
+    proc unused(list, kept) {
+        for p in list { if p.held == 0 and not p.n in kept { return p } }
+        append(list, {n: length(list), room: 0 - 1, held: 0, ys: 0, high: 0, cs: 0, w: 0, h: 0, rows: 0, y: none, u: none, v: none,
+            colours: 2, full: false, more: 0, exact: none})
+        return list[length(list) - 1]
+    }
+    # Its planes get so many rows of so many bytes.
+    proc fit(p, ys, high) {
+        if p.ys == ys and p.high == high { return none }
+        if p.room >= 0 { still.give_back(p.room) }
+        # sixteen more, since eight samples are read at once
+        p.room := still.room(ys * high + 16, ys * high // 4 + 16)
+        p.ys := ys
+        p.cs := ys >> 1
+        p.high := high
+        alloc [y, u, v] := still.planes[p.room:p.room + 3]
+        p.y := y
+        p.u := u
+        p.v := v
+        return none
+    }
+    proc picture() {
+        alloc p := self.unused(self.pool, self.kept)
+        self.fit(p, (self.cols * 8 + 63 & -64) << (self.more > 0 ? 1 : 0), self.rows * 8 + 63 & -64)
+        p.w := self.w
+        p.h := self.h
+        p.rows := self.rows
+        p.colours := self.colours
+        p.full := self.full
+        p.more := self.more
+        return p
     }
 
     # --- the first part of a packet ---
@@ -1754,7 +1786,7 @@ class Stream {
         if plain(2) != 2 { fail("this is not VP9") }
         alloc profile := plain(1)
         profile += plain(1) * 2
-        if profile != 0 { fail("only films with 8 bits and half as much colour can be decoded") }
+        if profile & 1 != 0 { fail("only films with half as much colour can be decoded") }
         if plain(1) == 1 {
             alloc n := self.kept[plain(3)]
             if n < 0 { fail("a picture to be shown is missing") }
@@ -1770,7 +1802,7 @@ class Stream {
         for i in 0..4 { turned[i] := 0 }
         if key {
             self.sync()
-            self.colour()
+            self.colour(profile)
             self.renew := 255
             self.sized()
             self.render()
@@ -1779,8 +1811,11 @@ class Stream {
             if not careful { reset := plain(2) }
             if self.alone {
                 self.sync()
-                self.colours := 2
-                self.full := false
+                if profile > 0 { self.colour(profile) } else {
+                    self.colours := 2
+                    self.full := false
+                    self.more := 0
+                }
                 self.renew := plain(8)
                 self.sized()
                 self.render()
@@ -1850,8 +1885,10 @@ class Stream {
         if plain(24) != 0x498342 { fail("a damaged picture") }
         return none
     }
-    # Which formula the colours have, in the numbers that H.264 has for it.
-    proc colour() {
+    # Which formula the colours have, in the numbers that H.264 has for it, and before that
+    # how many bits.
+    proc colour(profile) {
+        self.more := profile == 0 ? 0 : plain(1) == 1 ? 4 : 2
         alloc space := plain(3)
         if space == 7 { fail("films in red, green and blue cannot be decoded") }
         self.colours := [2, 6, 1, 6, 7, 9, 2][space]
@@ -1870,6 +1907,7 @@ class Stream {
 
     proc resize(w, h) {
         if w * h > self.largest { fail("the film is too large") }
+        alloc other := w != self.w or h != self.h
         self.w := w
         self.h := h
         alloc c := w + 7 >> 3
@@ -1885,7 +1923,7 @@ class Stream {
             self.rows := r
             for i in 0..8 { ways[self.way * 8 + i] := list_repeat(0, many) }
             for i in 0..2 { segment_maps[self.way * 2 + i] := bytes_repeat(0, many) }
-        }
+        } elif other { segment_maps[self.way * 2 + 1 - self.now_seg] := bytes_repeat(0, many) }
         rows := r
         cols := c
         return none
@@ -1941,10 +1979,11 @@ class Stream {
             alloc data := self.seg_data[i]
             alloc q := self.q
             if has[0] { q := bound(self.seg_absolute ? data[0] : q + data[0], 255) }
-            steps[i * 4] := tables.DC_STEPS[bound(q + self.q_y_dc, 255)]
-            steps[i * 4 + 1] := tables.AC_STEPS[q]
-            steps[i * 4 + 2] := tables.DC_STEPS[bound(q + self.q_uv_dc, 255)]
-            steps[i * 4 + 3] := tables.AC_STEPS[bound(q + self.q_uv_ac, 255)]
+            alloc list := (self.more >> 1) * 256
+            steps[i * 4] := sizes_of.DC_STEPS[list + bound(q + self.q_y_dc, 255)]
+            steps[i * 4 + 1] := sizes_of.AC_STEPS[list + q]
+            steps[i * 4 + 2] := sizes_of.DC_STEPS[list + bound(q + self.q_uv_dc, 255)]
+            steps[i * 4 + 3] := sizes_of.AC_STEPS[list + bound(q + self.q_uv_ac, 255)]
             seg_ref[i] := has[2] ? int(data[2]) : -1
             seg_empty[i] := has[3] ? 1 : 0
             alloc level := self.level
@@ -2006,6 +2045,10 @@ class Stream {
 
     proc begin(pic) {
         alloc many := rows * cols
+        more_bits := int(self.more)
+        two := more_bits > 0 ? 1 : 0
+        turner.choose_bits(more_bits)
+        if two == 1 { wider.choose_bits(more_bits) }
         # The set of chances that it builds on.
         first_chances_that_stay()
         bytes_copy(self.sets[self.set], 0, chances, 0, LEARNED)
@@ -2029,7 +2072,7 @@ class Stream {
             edges := bytes_repeat(0, many)
             edges_uv := bytes_repeat(0, (rows + 1 >> 1) * (cols + 1 >> 1))
             levels := bytes_repeat(0, many)
-            smoother.prepare(int(self.sharpness))
+            smoother.prepare(int(self.sharpness), more_bits)
         }
         # Blocks may reach out of the picture by less than one square.
         alloc wide := cols + 8
@@ -2048,6 +2091,7 @@ class Stream {
             sources := []
             for i in 0..3 {
                 alloc p := self.pool[self.refs[i]]
+                if p.more != self.more { fail("a picture is guessed from one with more or fewer bits") }
                 for k in 0..3 { append(sources, still.planes[int(p.room) + k]) }
                 source_about[i * 8] := int(p.ys)
                 source_about[i * 8 + 1] := int(p.cs)
