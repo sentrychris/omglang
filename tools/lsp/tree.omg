@@ -62,6 +62,7 @@
 #     method     name, parameters, result, body, end of the head, proc, static?
 #     try        body, handlers, finally        handler    name, kinds, body
 #     defer      body (without `{ }` there is one statement in it), has it `{ }`?
+#     yield      value
 #     block      statements, closed?
 #
 # What is not there is none. `target`, `class` and `proc` are filled in by
@@ -172,6 +173,9 @@ alloc fresh := false            # has a statement been read since the last error
 alloc unclosed := false         # has it been said that a bracket is not closed?
 alloc loops := 0                # around the statement that is read, in the same proc
 alloc deferred := false         # is it in a `defer`, in the same proc?
+alloc yields := -1              # the token of a `yield` in this proc; 0 none so far; -1 outside of all procs
+alloc returns := 0              # that of the last `return` with a value in this proc
+alloc yield_named := false      # does the file declare something called `yield`? See document.omg
 alloc blocks := 0               # around it, of all kinds
 # The names that something is stored in, or in a key of theirs. Who wants to
 # know what a name of the file holds looks only at the chunks that have it.
@@ -529,7 +533,7 @@ proc primary(): List {
     if kind == "FUNC" {
         next()
         alloc [params, result, head] := parameters()
-        alloc body := proc_body()
+        alloc body := proc_body("")
         return ["anon_func", from, body[2], params, result, body, head, none]
     }
     if kind == "SUPER" {
@@ -565,7 +569,7 @@ proc inner(from: Int, to: Int): List? {
     alloc reading := lexer.state()
     alloc mine := [kinds, words, starts, ends, here, stop]
     alloc deep := length(within)
-    alloc around := [loops, blocks, deferred]
+    alloc around := [loops, blocks, deferred, yields, returns]
     alloc out := none
     alloc bad := none
     lexer.begin(text, base, base + from, base + to)
@@ -594,7 +598,7 @@ proc inner(from: Int, to: Int): List? {
         # Its number means nothing among the tokens of the statement, nor do those
         # of statements in there.
         within := within[:deep]
-        [loops, blocks, deferred] := around
+        [loops, blocks, deferred, yields, returns] := around
         bad := {**bad, index: here, inside: true}
         if not mending { fail_with(bad) }
         note(bad)
@@ -1027,12 +1031,12 @@ proc statement_into(out: List) {
         strict_statement(out)
     } else {
         alloc first := here
-        alloc around := [loops, blocks, deferred]
+        alloc around := [loops, blocks, deferred, yields, returns]
         try {
             append(out, statement())
             fresh := true
         } except e: Misread {
-            [loops, blocks, deferred] := around
+            [loops, blocks, deferred, yields, returns] := around
             note(failure)
             resync(first)
         }
@@ -1094,16 +1098,24 @@ proc loop_body(): List {
     loops -= 1
     return body
 }
-proc proc_body(): List {
-    alloc around := loops
-    alloc inside := deferred
+proc proc_body(called: String): List {
+    alloc around := [loops, deferred, yields, returns]
     loops := 0
     deferred := false
+    yields := 0
+    returns := 0
     alloc body := block()
-    loops := around
-    deferred := inside
+    if yields > 0 and (returns > 0 or called == "init") {
+        alloc error := returns > 0 ? error_at(YIELD_RETURN, returns, "A plain `return` ends it.") : error_at(YIELD_INIT, yields, none)
+        if not mending { fail_with(error) }
+        note(error)
+    }
+    [loops, deferred, yields, returns] := around
     return body
 }
+alloc YIELD_RETURN := "A proc with 'yield' in it hands out its values with that, so 'return' cannot have one"
+alloc YIELD_INIT := "'init' makes an object, so there can be no 'yield' in it"
+
 # A `break` that is in no loop. What is wrong above may have taken the head of the loop.
 proc stray(what: String) {
     alloc error := {**error_at(deferred ? f"'{what}' cannot lead out of a 'defer'" : f"'{what}' outside of loop", here, none), kind: "LOOP"}
@@ -1135,11 +1147,26 @@ proc defer_here(from: Int): List {
 }
 proc defer_ahead(): Bool { return kind == "ID" and words[here] == "defer" and kind_at(here + 1) in cc.DEFER_START }
 
+# `yield` with a value behind it in the same line.
+proc yield_ahead(): Bool {
+    if kind != "ID" or words[here] != "yield" { return false }
+    alloc second := kind_at(here + 1)
+    if second == "NOT" and kind_at(here + 2) == "IN" { return false }
+    return second in cc.YIELD_START or second in cc.YIELD_PERHAPS and not yield_named
+}
+
 proc statement(): List {
     alloc from := starts[here]
     alloc first := here
     if kind == "ID" {
         if defer_ahead() { return defer_here(from) }
+        if yield_ahead() {
+            if yields < 0 { fail("'yield' outside of a proc", here, none) }
+            yields := here
+            next()
+            alloc value := expression()
+            return ["yield", from, value[2], value]
+        }
         alloc second := kind_at(here + 1)
         if second == "ID" and words[here] == "type" and same_line(here) { return type_declaration(from) }
         if second == "ASSIGN" or has_key(AUG_OPS, second) {
@@ -1165,6 +1192,7 @@ proc statement(): List {
         next()
         # What stands on a later line, behind a comment, is a statement of its own.
         if kind == "NL" or kind == "RBRACE" or kind == "EOF" or not same_line(here - 1) { return ["return", from, to, ["none", from, to], true] }
+        returns := here - 1
         alloc value := expression()
         return ["return", from, value[2], value, false]
     }
@@ -1203,7 +1231,7 @@ proc statement(): List {
         }
         alloc called := name()
         alloc [params, result, head] := parameters()
-        alloc body := proc_body()
+        alloc body := proc_body("")
         return ["func", from, body[2], called, params, result, body, head, none]
     }
     if kind == "CLASS" { return class_here(from) }
@@ -1433,12 +1461,12 @@ proc class_here(from: Int): List {
             append(members, member(called[3], fields, methods))
         } else {
             alloc first := here
-            alloc around := [loops, blocks, deferred]
+            alloc around := [loops, blocks, deferred, yields, returns]
             try {
                 append(members, member(called[3], fields, methods))
                 fresh := true
             } except e: Misread {
-                [loops, blocks, deferred] := around
+                [loops, blocks, deferred, yields, returns] := around
                 note(failure)
                 resync(first)
                 skip_newlines()
@@ -1486,7 +1514,7 @@ proc member(class_name: String, fields: List, methods: List): List {
         if has_key(fields[which], called[3]) { fail(f"Duplicate {word}member '{called[3]}' in class '{class_name}'", here - 1, none) }
         methods[which][called[3]] := true
         alloc [params, result, head] := parameters()
-        alloc body := proc_body()
+        alloc body := proc_body(static_ ? "" : called[3])
         return ["method", from, body[2], called, params, result, body, head, none, static_]
     }
     if static_ { fail("Expected 'alloc' or 'proc' after 'static' in class body", here, none) }
@@ -1529,7 +1557,7 @@ class Chunk {
 }
 
 # Is there a line at the left margin between these places that starts like a statement?
-alloc OPENERS := ["proc", "alloc", "class", "type", "import", "emit", "loop", "match", "try", "return", "facts", "if", "for", "defer"]
+alloc OPENERS := ["proc", "alloc", "class", "type", "import", "emit", "loop", "match", "try", "return", "facts", "if", "for", "defer", "yield"]
 proc holds_code(from: Int, to: Int): Bool {
     for i in base + from..base + to {
         if text[i] == 10 {
@@ -1585,8 +1613,9 @@ proc start_reading(from: Int, code: Int) {
 }
 
 # Forget what is known of another text.
-proc begin(b: Bytes) {
+proc begin(b: Bytes, named: Bool) {
     text := b
+    yield_named := named
     known := {}
     tries := 0
     lexer.remember(true)
@@ -1605,6 +1634,8 @@ proc read_chunk(from: Int, code: Int): Chunk {
     strays := 0
     loops := 0
     deferred := false
+    yields := -1
+    returns := 0
     blocks := 0
     within := []
     start_reading(from, code)
@@ -1682,6 +1713,8 @@ proc mend(chunk: Chunk, code: Int) {
     strays := 0
     loops := 0
     deferred := false
+    yields := -1
+    returns := 0
     blocks := 0
     fresh := false
     unclosed := false
