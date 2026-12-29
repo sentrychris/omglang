@@ -10856,7 +10856,11 @@ static Value omg_send_signal(int64_t n, int sig, const char *who) {
     if (p) {
         /* One that has ended is still there while somebody holds a handle. */
         if (WaitForSingleObject(p, 0) == WAIT_OBJECT_0) there = 0;
-        else if (sig != 0 && !TerminateProcess(p, 128 + (UINT)sig)) e = GetLastError();
+        else if (sig != 0 && !TerminateProcess(p, 128 + (UINT)sig)) {
+            /* It could be opened for this, so access denied means that it is just ending. */
+            e = GetLastError();
+            if (e == ERROR_ACCESS_DENIED) e = 0;
+        }
         CloseHandle(p);
     }
     if (e) omg_panicf("ValueError", "%s: os error %lu", who, (unsigned long)e);
