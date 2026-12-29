@@ -1,0 +1,98 @@
+;;;omg
+
+# Conformance: the parts of std/fetch that need no network. What servers send is read from a
+# connection that is a list of bytes, given in pieces of every size from 1 on. The client as a
+# whole is in tests/fetch/, with real servers and with some that lie.
+
+import "std/fetch/wire.omg" as wires
+import "std/fetch/cookies.omg" as cookies
+import "std/str" as str
+
+class Fake {
+    proc init(text, step) {
+        self.b := string_bytes(text)
+        self.at := 0
+        self.step := step
+        self.sent := []
+    }
+    proc read(most) {
+        alloc from := self.at
+        self.at := from + (most < self.step ? most : self.step)
+        return self.b[from:self.at]
+    }
+    proc write(data) {
+        append(self.sent, str.replace_all(bytes_to_string(to_bytes(data)), "\r\n", "|"))
+        return none
+    }
+}
+
+proc all_of(w, method) {
+    alloc h := w.answer(method)
+    alloc out := []
+    loop true {
+        alloc b := h.body.next(7)
+        if length(b) == 0 { break }
+        for c in b { append(out, c) }
+    }
+    return [h.status, h.reason, [name + "=" + value for name, value in h.headers], bytes_to_string(out), h.body.keep]
+}
+
+# The same for every size of the pieces, or an error of the same kind.
+proc read(text, method := "GET", steps := [1, 2, 3, 4, 5, 7, 11, 23, 64, 1000]) {
+    alloc first := none
+    for step in steps {
+        alloc got := none
+        try { got := all_of(wires.Wire(Fake(text, step), false), method) } except e { got := e[:str_find(e, ":")] }
+        if first == none { first := got }
+        if got != first { return ["not the same in pieces of", step, got, first] }
+    }
+    return first
+}
+
+alloc ok := "HTTP/1.1 200 OK\r\n"
+alloc chunks := ok + "Transfer-Encoding: chunked\r\n\r\n"
+
+emit "-- answers"
+emit read(ok + "Content-Length: 5\r\nX-A: 1\r\nx-a:2 \r\n\r\nhello")
+emit read(chunks + "3\r\nabc\r\n00a;x=\"y;\"\r\n0123456789\r\n0\r\nX-Sum: 1\r\n\r\n")
+emit read("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Hints\r\nLink: x\r\n\r\nHTTP/1.1 404\r\nConnection: x, Close\r\nContent-Length: 2, 2\r\n\r\nno")
+emit read("HTTP/1.0 200 OK\n\nto the end")
+emit read("HTTP/1.0 200 OK\r\nConnection: Keep-Alive\r\nContent-Length: 1\r\n\r\na")
+emit [read(ok + "Content-Length: 5\r\n\r\n", "HEAD"), read("HTTP/1.1 304 Same\r\nContent-Length: 5\r\n\r\n"), read("HTTP/1.1 204 None\r\n\r\n")]
+emit read(ok + "X: one\r\n  two\r\nY:\tÄ\r\nContent-Length: 0\r\n\r\n")
+# Something behind the end that nobody asked for: such a connection is not used again.
+alloc w := wires.Wire(Fake(ok + "Content-Length: 0\r\n\r\nHTTP/1.1 200 OK", 1000), false)
+emit [w.is_empty(), w.answer("GET").body.over, w.is_empty()]
+
+emit "-- answers that end too early"
+for text in ["", "HTTP/1.1 20", ok + "A: b\r\n", ok + "Content-Length: 3\r\n\r\nab", chunks + "3\r\nabc\r\n", chunks + "3\r\nabc", chunks + "5\r\nabc", chunks + "0\r\n", chunks + "3"] { emit read(text) }
+
+emit "-- answers that are none"
+for text in ["SSH-2.0-x\r\n", "HTTP/2 200 OK\r\n\r\n", "HTTP/1.1 099 No\r\n\r\n", "HTTP/1.1 2000 No\r\n\r\n", "HTTP/1.1 101 Other\r\n\r\n"] { emit read(text) }
+for size in ["3\r\nContent-Length: 4", "3, 4", "-1", "+1", "0x1", "1 1", "", "99999999999999999999", "5\r\nTransfer-Encoding: chunked"] { emit read(ok + f"Content-Length: {size}\r\n\r\nabcd") }
+for how in ["gzip, chunked", "identity", "chunked\r\nTransfer-Encoding: chunked"] { emit read(ok + f"Transfer-Encoding: {how}\r\n\r\n0\r\n\r\n") }
+for line in ["A: b\0c", "A: b\rc", "A : b", " A: b", "no header", ": x"] { emit read(ok + line + "\r\n\r\n") }
+for size in ["-1", "0x1", "g", "", "7fffffffffffffff", "ffffffffffffffff", "fffffffffffffffff", "1 1", "+1"] { emit read(chunks + size + "\r\na\r\n0\r\n\r\n") }
+# Between chunks a line ends with both, CR and LF: who takes less reads another answer than others do.
+for text in ["1\r\nab\r\n0\r\n\r\n", "1\r\na\n0\r\n\r\n", "1\na\r\n0\r\n\r\n", "1;a\rb\r\na\r\n0\r\n\r\n"] { emit read(chunks + text) }
+emit read(list_join(list_repeat("HTTP/1.1 100 On\r\n\r\n", 21), "") + ok + "\r\n", "GET", [1000])
+emit read(ok + list_join(list_repeat("A: b\r\n", 1001), "") + "\r\n", "GET", [1000])
+
+emit "-- what is sent"
+alloc f := Fake("", 1)
+w := wires.Wire(f, false)
+emit [w.send("GET / HTTP/1.1\r\n\r\n", none, none), w.send("A\r\n\r\n", to_bytes("abc"), none)]
+alloc pieces := ["ab", "0123456789abcdef", ""]
+w.send("B\r\n\r\n", proc() { return list_pop(pieces, 0) }, none)
+emit f.sent
+pieces := ["ab", ""]
+try { w.send("C\r\n\r\n", proc() { return list_pop(pieces, 0) }, 3) } except e: ValueError { emit "ValueError" }
+
+emit "-- cookies"
+alloc jar := cookies.Jar()
+for line in ["a=1", "b=2; Path=/x", "c=3; Domain=example.org", "d=4; Domain=other.org", "e=5; Secure", "f=6; Max-Age=0", "g=7; Expires=Thu, 01 Jan 1970 00:00:00 GMT"] { jar.set("www.example.org", "/x/y", true, line) }
+emit jar.header("www.example.org", "/x/y", true)
+emit jar.header("www.example.org", "/xy", false)
+emit jar.header("example.org", "/x/", false)
+jar.set("www.example.org", "/x/y", true, "a=; Max-Age=-1")
+emit jar.header("www.example.org", "/x/y", false)
