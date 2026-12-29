@@ -4131,9 +4131,15 @@ osb_crypt_tools() {
 }
 
 # osb_card <name> <language> <keyboard>: is the question on the screen, in this language?
+# It says so before it is drawn, which takes a slow machine some time.
 osb_card() {
-    osb_picture "$1"
-    "$osb_d/texts_test" "$osb_d/texts" on "$OSB_W/$1.ppm" "$2" "$3" 2>&1
+    local i said
+    for i in {1..20}; do
+        osb_picture "$1"
+        said=$("$osb_d/texts_test" "$osb_d/texts" on "$OSB_W/$1.ppm" "$2" "$3" 2>&1)
+        [ "$said" != "it is there" ] || break
+    done
+    echo "$said"
 }
 
 # A whole system with /bin/init and services on an encrypted disk: a new password, an
