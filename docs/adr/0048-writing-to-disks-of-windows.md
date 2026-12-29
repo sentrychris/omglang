@@ -55,7 +55,7 @@ there is one way to do that and not one for each kind of change.
 
 - `umount` waits until the program has written everything (`FUSE_SYNCFS`), and so do ejecting,
   logging out and switching off.
-- CI runs `chkdsk` on Windows, on disks that were changed at random. Our own check
+- CI runs `chkdsk` on Windows, on disks that were changed at random, with and without BitLocker. Our own check
   (`tests/foreign/ntfs_check.omg`) runs everywhere, but it knows only what we know of NTFS.
 - Not possible there: making links, other owners, changing files that Windows has encrypted, packed
   (`compact /exe`) or left in the cloud, and names that Windows does not take.
