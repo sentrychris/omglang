@@ -403,6 +403,8 @@ class Walker {
     private readonly nested: { name: string; sym: Sym; depth: number }[] = [];
     /** First top-level `proc` statement of each name: the compiler's arity table. */
     private readonly topArity = new Map<string, Arity>();
+    /** Calls of the file's procs. Which of their names get another value is known at the end. */
+    private readonly globalCalls: [Sym, IdExpr, CallExpr, Arity][] = [];
     /** Top-level `proc` statements after the first of their name, which the compiler refuses. */
     private readonly secondProcs = new Map<FuncStmt, FuncStmt>();
     private readonly topAllocated = new Set<string>();
@@ -1533,7 +1535,7 @@ class Walker {
                     const want = this.topArity.get(name);
                     if (want !== undefined) {
                         site.checked = true;
-                        this.checkArity(callee, e, name, want);
+                        this.globalCalls.push([sym, callee, e, want]);
                     }
                 } else if (!f.rawMode) {
                     site.checked = true;
@@ -1641,6 +1643,10 @@ class Walker {
 
     private finish(): void {
         const f = this.f;
+        for (const [sym, callee, e, want] of this.globalCalls) {
+            // After `f := memo(f)` a call means whatever the name holds.
+            if (sym.writes === 0) this.checkArity(callee, e, sym.name, want);
+        }
         for (const sym of f.symbols) {
             if (sym.reads > 0) continue;
             if (sym.name.startsWith('_')) continue;
