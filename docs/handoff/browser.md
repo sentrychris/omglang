@@ -37,7 +37,7 @@ What is missing, in this order:
 **IndexedDB** (2026-12-29, [xx](../adr/00xx-databases-of-pages.md)). `indexed.omg`, `keys.omg` and `shelf.omg` are the page's side; `stores.omg`, `keeper.omg` and
 `tapes.omg` the one that writes.
 
-- Compared with Chromium 3,600 programs made up at random (`indexed-random.html?seed=N&count=N&long=30`), a million lines: 13 differ. Ten times Chromium says
+- Compared with Chromium 3,900 programs made up at random (`indexed-random.html?seed=N&count=N&long=30`), 1.2 million lines: 16 differ. Thirteen times Chromium says
   "Backend aborted error" of a `getAll()` that was open when an upgrade failed, three times it finds nothing in a new index whose store is removed at once. What 900 programs had left was compared
   again after both browsers were started anew: no difference. The pages for the order of events, for wrong calls and for values (980 lines) are the same.
 - A window, its page or the keeper killed with `kill -9` at a random moment while it wrote, 190 times, and 80 times three windows that wrote at once, one after
