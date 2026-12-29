@@ -15,7 +15,7 @@ supported.
 | USB sticks in the desktop | [guide](../../tools/os/sticks/README.md), ADR 23 |
 | Backups | [guide](../../tools/backup/README.md), ADR 28 |
 | Beside Windows or Linux, the firmware's start menu | [guide](../../tools/os/firmware/README.md), ADR 29 |
-| Disks of Windows and Linux (NTFS, BitLocker, ext4, btrfs, LUKS, LVM), reading only | [guide](../../tools/os/foreign/README.md), ADR 30 |
+| Disks of Windows and Linux (NTFS, BitLocker, ext4, btrfs, LUKS, LVM), and writing to NTFS | [guide](../../tools/os/foreign/README.md), ADR 30, ADR 48 |
 | FAT, exFAT, FUSE, SATA, NVMe, xHCI, HD Audio, disks with 4096-byte sectors | [tools/os](../../tools/os/README.md) |
 
 Also there, or in the pull requests that are open on 2026-12-26:
@@ -206,6 +206,11 @@ out of memory does not use up those retries.
   end.
 - `tests/os-boot.sh`: parts run side by side. `OMG_STICK_PARTS="writes stops"` picks parts of
   `os-stick`.
+- `chkdsk` says little on the screen. All that it has corrected is in a file on the disk itself:
+  `tests/foreign/ntfs_test.omg chkdsk IMAGE` shows it. Copy a disk before `chkdsk /f`, or what was
+  wrong is gone. A disk for Windows is a `.vhd` that `diskpart` attaches (`tests/foreign/windows.ps1`).
+- The windows of the kernel's own terminal cannot wait for a program: `mkdir` and `cd` there do
+  not work in a directory that `omg-mount` looks after. Tests need a program for that.
 - cryptsetup, exfatprogs, dosfstools, mtools, sleuthkit and ntfs-3g judge our disks. Without them
   those checks are skipped.
 
@@ -221,5 +226,7 @@ out of memory does not use up those retries.
    its settings. A [stick for a try](../../tools/os/stick/README.md) writes nothing to the disks, so it
    can say what the driver finds there with VMD switched on.
 5. Scanners that want a password, copying (scan, then print), old printers that need a driver.
-6. Left out on purpose: writing to NTFS and to disks of Linux, shrinking partitions of others,
-   installing beside another system on an MBR disk.
+6. A disk with NTFS that somebody works with, changed by us and then checked by Windows. Until
+   that was done with some, nobody gets it without "Allow changes...".
+7. Left out on purpose: writing to disks of Linux, shrinking partitions of others, installing
+   beside another system on an MBR disk.
