@@ -85,6 +85,9 @@ bad_program "for missing second ident"  'for k, in [1] {}\n'           "Expected
 bad_program "nested proc reads a later local" \
     'proc outer() {\n  proc get() {\n    return late\n  }\n  alloc late := 1\n  return get()\n}\n' \
     "'late' is used in a nested proc before the enclosing proc declares it on line 4"
+bad_program "nested proc reads a later local with the name of a builtin" \
+    'proc outer() {\n  proc get() {\n    return hex\n  }\n  alloc hex := 1\n  return get()\n}\n' \
+    "'hex' is used in a nested proc before the enclosing proc declares it on line 4"
 bad_program "nested proc calls a later sibling" \
     'proc outer() {\n  proc a() {\n    return b()\n  }\n  proc b() {\n    return 1\n  }\n  return a()\n}\n' \
     "'b' is used in a nested proc before the enclosing proc declares it on line 4"

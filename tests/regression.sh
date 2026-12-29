@@ -680,7 +680,7 @@ assert_stdout "a sum of 45,000 terms is compiled soon" "45000" "$OMG_NATIVE" --v
 # it was told that it had called too deeply, and could go on.
 section "Regression: how long compiling takes goes with the length of a program"
 # Each of these took time by the square of its length once: a list of so many items 60 s, the texts
-# of a `match` 100 s and the keys of a dict 20 s. Together they take 2 s now.
+# of a `match` 100 s, the keys of a dict 20 s and the constants 40 s. Together they take 3 s now.
 awk 'BEGIN {
     printf "alloc items := [0"
     for (i = 1; i < 200000; i++) printf ", %d", i
@@ -689,9 +689,10 @@ awk 'BEGIN {
     print "}\nproc number(word) {\n    match word {"
     for (i = 0; i < 40000; i++) printf "        case \"w%d\" { return %d }\n", i, i
     print "    }\n    return -1\n}"
-    print "emit [items[199999], fields.k59999, number(\"w39999\"), number(\"no\")]"
+    for (i = 0; i < 20000; i++) printf "alloc v%d := 1 << %d\n", i, i % 50
+    print "emit [items[199999], fields.k59999, number(\"w39999\"), number(\"no\"), v19949]"
 }' > "$TMPDIR_TEST/long.omg"
-assert_eq "a long list, a long dict and a long match" "[199999, 59999, 39999, -1]" \
+assert_eq "a long list, a long dict and a long match" "[199999, 59999, 39999, -1, 562949953421312]" \
     "$(within 40 "$OMG_NATIVE" "$TMPDIR_TEST/long.omg" 2>&1 | head -c 300)"
 within 40 "$OMG_NATIVE" --emit-c "$TMPDIR_TEST/long.omg" "$TMPDIR_TEST/long.c" > /dev/null 2>&1
 assert_eq "as C" 0 "$?"
