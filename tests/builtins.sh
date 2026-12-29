@@ -1038,6 +1038,115 @@ TypeError:
 TypeError:
 [one]" yes "$TMPDIR_TEST/make_link"
 
+# files.copy: no rights that somebody has lent to a program, through no link in the way, twice.
+cat > "$TMPDIR_TEST/copy.omg" <<'EOF'
+;;;omg
+import "std/files" as files
+alloc d := files.temp_dir()
+proc at(name) { return d + "/" + name }
+proc mode(name) { return f"{file_info(at(name)).mode:o}" }
+proc err(fn) { try { fn() } except e { return str_find(e, " is there, and is no ") > 0 ? "in the way" : e[:10] } return "fine" }
+proc put(name, text) { files.save(at(name), text) }
+
+make_dir(at("su"))
+put("su/id", "x")
+chmod(at("su/id"), 0o4755)
+chmod(at("su"), 0o2750)
+files.copy(at("su"), at("su2"))
+files.copy(at("su/id"), at("id"))
+emit [mode("su2"), mode("su2/id"), mode("id")]
+
+make_dir(at("outside"))
+put("outside/x", "precious")
+chmod(at("outside"), 0o700)
+make_dir(at("t"))
+make_dir(at("s/sub"))
+put("s/sub/x", "new")
+make_link("../outside", at("t/sub"))
+emit [err(proc() { files.copy(at("s"), at("t")) }), read_file(at("outside/x")), mode("outside")]
+file_remove(at("t/sub"))
+put("s/x", "newer")
+make_link("../outside/x", at("t/x"))
+files.copy(at("s"), at("t"))
+emit [read_file(at("t/x")), file_info(at("t/x")).kind, read_file(at("t/sub/x")), read_file(at("outside/x"))]
+
+make_dir(at("a"))
+put("a/x", "one")
+make_link("x", at("a/link"))
+chmod(at("a/x"), 0o444)
+files.copy(at("a"), at("b"))
+put("b/more", "")
+put("a/x", "two")
+files.copy(at("a"), at("b"))
+emit [read_file(at("b/x")), mode("b/x"), link_target(at("b/link")), read_dir(at("b"))]
+emit [err(proc() { files.copy(at("a/x"), at("b")) }), err(proc() { files.copy(at("a"), at("b/x")) })]
+
+# The link that is named is what it leads to, those in a folder are links.
+make_link("a/x", at("now"))
+make_link("nowhere", at("dead"))
+files.copy(at("now"), at("t/now"))
+emit [file_info(at("t/now")).kind, file_info(at("b/link")).kind, err(proc() { files.copy(at("dead"), at("t/dead")) })]
+make_link("t/now", at("into"))
+put("a/x", "three")
+files.copy(at("a/x"), at("into"))
+emit [file_info(at("into")).kind, read_file(at("t/now")), read_dir(at("t"))]
+
+# As deep as a path can be long, with few folders open.
+alloc p := "deep"
+for i in 0..300 { p += "/d" }
+make_dir(at(p))
+put(p + "/f", "deep")
+files.copy(at("deep"), at("too"))
+emit read_file(at("too" + p[4:] + "/f"))
+files.remove_tree(d)
+EOF
+cat > "$TMPDIR_TEST/copy_private.omg" <<'EOF'
+;;;omg
+import "std/files" as files
+alloc d := files.temp_dir()
+proc at(name) { return d + "/" + name }
+proc mode(name) { return f"{file_info(at(name)).mode:o}" }
+make_dir(at("private/in"))
+files.save(at("private/a"), "secret")
+files.save(at("private/in/b"), "secret")
+chmod(at("private"), 0o711)
+chmod(at("private/in"), 0o700)
+make_dir(at("there"))
+chmod(at("there"), 0o777)
+
+# While it copies: a pipe in the place of a file that is read, so that it has to wait.
+make_fifo(at("pipe"), 0o600)
+try { files.copy(at("pipe"), at("x")) } except e { emit e[:11] }
+make_fifo(at("private/in/pipe"), 0o600)
+try { files.copy(at("private"), at("public")) } except e { emit e[-20:] }
+emit file_exists(at("public"))
+file_remove(at("private/in/pipe"))
+
+# A folder in the way of a file: what was made before has its permissions, and no more.
+make_dir(at("there/in/b"))
+try { files.copy(at("private"), at("there")) } except e { emit e[-15:] }
+emit [mode("there"), mode("there/in"), mode("there/a")]
+files.remove_tree(d)
+EOF
+if [ -z "$OMG_WINDOWS" ]; then
+    assert_every_path "files.copy: permissions, links, and what is there already" "$TMPDIR_TEST/copy.omg" \
+        "[750, 755, 755]
+[in the way, precious, 700]
+[newer, file, new, precious]
+[two, 444, x, [link, more, x]]
+[in the way, ValueError]
+[file, link, ValueError]
+[link, three, [now, sub, x]]
+deep" yes
+    for way in "" --vm; do
+        assert_eq "files.copy: private folders stay private ($way)" "ValueError:
+/in/pipe' is no file
+false
+ and is no file
+[711, 700, 644]" "$("$OMG_NATIVE" $way "$TMPDIR_TEST/copy_private.omg" 2>&1)"
+    done
+fi
+
 # A path as long as Linux takes: 4,095 bytes. It is relative, and with the
 # current directory before it, it would be too long. macOS takes 1,023.
 cat > "$TMPDIR_TEST/long_path.omg" <<'EOF'
