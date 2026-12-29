@@ -28,7 +28,9 @@ not start any more: "Repair the system on it…" on the first page. It gets
 the system that the computer runs now, beside its own, and keeps all files
 and settings ([how](../../os/install/README.md#repairing)). If they are
 encrypted, the password of the disk is asked for. The computer starts it
-first again, also where it had forgotten about it.
+first again, also where it had forgotten about it. When its files are
+damaged there is no such button, and the window says why. The other one,
+"Go on", erases the disk in both cases, and the window says that too.
 
 The window runs as whoever is logged in and writes to no disk itself.
 `omg-install --talk` does that as root, after the password of somebody
