@@ -1,0 +1,289 @@
+;;;omg
+
+# tools/apps/documents/sign.omg
+#
+# Signing in the window of the document viewer: with which of one's own signatures, making one, and
+# what there is to know about those in a document.
+#
+#     alloc s := sign.Signer(viewer, signatures.folder())
+#     s.begin(none)                # sign the document, at a place that the user points to
+#
+# The process that reads the document writes the signature's place into it (tools/pdf/signing.omg).
+# The key never leaves this one: it signs what comes back.
+
+import "std/path" as path
+import "std/str" as str
+import "../../lang/say.omg" as say
+import "../../lib/clock.omg" as clock
+import "../../lib/cms.omg" as cms
+import "../../lib/p12.omg" as p12
+import "../../pdf/signing.omg" as signing
+import "../../ui/dialogs.omg" as dialogs
+import "../../ui/ui.omg" as ui
+import "signatures.omg" as signatures
+
+alloc KINDS := [[say.of("Signatures (.p12, .pfx)"), [".p12", ".pfx"]], [say.of("All files"), []]]
+alloc SHORT := 8                       # letters of a password
+
+class Signer {
+    proc init(v, folder) {
+        self.v := v
+        self.store := signatures.Store(folder)
+        self.at := 0                   # which of one's own was used last
+        self.why := ""                 # and what was said then
+        self.key := none               # {key, certs} while the document is prepared
+        self.asks := ui.open_file
+        self.asks_where := ui.save_file
+    }
+
+    # where: {id} of an empty place, {page, x, y} of a point, none for the user to say where.
+    proc begin(where) {
+        alloc own := self.store.own()
+        if length(own) == 0 { return self.first(where) }
+        return self.ask(where, own)
+    }
+    # There is none yet.
+    proc first(where) {
+        alloc says := say.together([
+            say.of("With a signature others can see that a document comes from you, and that nothing was changed since you signed it."),
+            say.of("You have none yet. An authority may have given you one as a file. You can also make one yourself: others then know that it is yours once you have told them its number.")
+        ])
+        return ui.dialog(self.v.win, "Your signature", dialogs.telling("question", says), [
+            ["Cancel", none, ""],
+            ["From a file...", proc() { self.from_file(proc() { return self.begin(where) }) }, ""],
+            ["Make one...", proc() { self.make(proc() { return self.begin(where) }) }, "primary"]
+        ], none)
+    }
+    proc make(then) {
+        alloc name := ui.set(ui.Field("Your name", self.v.by, none), {width: 320})
+        alloc mail := ui.set(ui.Field("Mail address", "", none), {width: 320, hint: "Can be left empty"})
+        alloc word := ui.set(ui.Field("Password", "", none), {secret: true, width: 320})
+        alloc again := ui.set(ui.Field("Password again", "", none), {secret: true, width: 320})
+        alloc says := ui.set(ui.paragraph("Whoever has this password and the file with your signature can sign in your name. Nobody can give you the password back."), {color: "muted"})
+        ui.dialog(self.v.win, "Make a signature", ui.set(ui.Column([ui.labelled(name), ui.labelled(mail), ui.labelled(word), ui.labelled(again), says]), {gap: 10, width: 380}), [
+            ["Cancel", none, ""],
+            ["Make it", proc() {
+                alloc who := {name: str.trim(name.text()), mail: str.trim(mail.text())}
+                name.set_bad(who.name == "" ? "A signature needs a name." : "")
+                mail.set_bad(who.mail != "" and not _is_mail(who.mail) ? "That is not a mail address." : "")
+                word.set_bad(length(word.text()) < SHORT ? "At least 8 characters, please." : "")
+                again.set_bad(again.text() != word.text() ? "The two are not the same." : "")
+                for f in [name, mail, word, again] {
+                    if f.bad != "" {
+                        self.v.win.set_focus(f)
+                        return false
+                    }
+                }
+                try { self.took(self.store.make(who, word.text(), self.now() // 1000)) } except e { return self.failed(e) }
+                then()
+                return true
+            }, "primary"]
+        ], none)
+        return self.v.win.set_focus(name.text() == "" ? name : word)
+    }
+    proc now() { return self.v.win.clock == none ? time_ms() : self.v.win.now() }    # time of day: it is written into the signature
+    # It is the one to be used next.
+    proc took(one) {
+        for i, o in self.store.own() { if o.der == one.der { self.at := i } }
+        return none
+    }
+    proc failed(e) {
+        ui.message(self.v.win, "That did not work", self.v.why(e), "error")
+        return true
+    }
+    # One that somebody else has made, or that comes from another computer.
+    proc from_file(then) {
+        return self.asks(self.v.win, {title: say.of("A file with your signature"), folder: env_get("HOME") ?? current_dir, kinds: KINDS}, proc(p) {
+            alloc b := none
+            try { b := signatures.bytes_in(p) } except e { return self.failed(e) }
+            alloc word := ui.set(ui.Field("Password", "", none), {secret: true, width: 320})
+            alloc says := ui.paragraph(say.fill("The password of {1}.", [path.basename(p)]))
+            ui.dialog(self.v.win, "Your signature", ui.set(ui.Column([says, ui.labelled(word)]), {gap: 10, width: 360}), [
+                ["Cancel", none, ""],
+                ["Take it", proc() {
+                    try { self.took(self.store.take(b, word.text())) } except e { return self.wrong(word, e) }
+                    then()
+                    return true
+                }, "primary"]
+            ], none)
+            return self.v.win.set_focus(word)
+        })
+    }
+    # A password that does not fit keeps the dialog open. False.
+    proc wrong(word, e) {
+        if str_find(f"{e}", p12.LOCKED) < 0 { return self.failed(e) }
+        word.set_bad("That is not the password.")
+        self.v.win.set_focus(word)
+        return false
+    }
+
+    # With which one, and why.
+    proc ask(where, own) {
+        alloc v := self.v
+        if self.at >= length(own) { self.at := 0 }
+        alloc one := ui.set(ui.Choice("Signature", [o.mail == "" ? o.name : f"{o.name} <{o.mail}>" for o in own], self.at, proc(at) { self.at := at }), {grow: 1})
+        alloc state := {layer: none}
+        alloc more := ui.Button("Others...", proc() {
+            v.win.take_layer(state.layer)
+            return self.manage(proc() { return self.begin(where) })
+        })
+        alloc word := ui.set(ui.Field("Password", "", none), {secret: true, width: 340})
+        alloc why := ui.set(ui.Field("Reason", self.why, none), {width: 340, hint: "Can be left empty"})
+        alloc parts := [ui.labelled(ui.set(ui.Row([one, more]), {gap: 6, name: "Signature"})), ui.labelled(word), ui.labelled(why)]
+        # a place that the author has made is there to be seen
+        alloc seen := ui.Check("To be seen on the page", v.form.add == "seen", none)
+        if where == none or not has_key(where, "id") { append(parts, ui.set(seen, {enabled: v.form.add == "seen"})) }
+        append(parts, ui.set(ui.paragraph("The document is saved with it. Whoever changes it later cannot hide that."), {color: "muted"}))
+        state.layer := ui.dialog(v.win, "Sign the document", ui.set(ui.Column(parts), {gap: 10, width: 400}), [
+            ["Cancel", none, ""],
+            ["Sign", proc() {
+                alloc k := none
+                alloc mine := own[self.at]
+                try { k := self.store.open(mine, word.text()) } except e { return self.wrong(word, e) }
+                self.why := str.trim(why.text())
+                self.key := k
+                alloc at := self.now()
+                alloc t := clock.local(at)
+                alloc lines := [mine.name, say.fill("Signed on {1} at {2}", signatures.moment(at))]
+                if self.why != "" { append(lines, self.why) }
+                v.sign_with({
+                    do: "sign", name: mine.name, reason: self.why, lines: lines, room: _room(k), moment: _moment(t),
+                    where: where != none and has_key(where, "id") ? where : seen.on ? where ?? {} : {}
+                })
+                return true
+            }, "primary"]
+        ], none)
+        return v.win.set_focus(word)
+    }
+
+    # All of one's own: one more, a copy of one, one less.
+    proc manage(then) {
+        alloc v := self.v
+        alloc own := self.store.own()
+        if self.at >= length(own) { self.at := 0 }
+        alloc number := ui.set(ui.paragraph(""), {width: 400, name: "Number"})
+        proc tell() { return number.set_text(length(own) == 0 ? "" : say.about(say.of("Number"), signatures.number(own[self.at].print))) }
+        alloc one := ui.Choice("Your signatures", [o.mail == "" ? o.name : f"{o.name} <{o.mail}>" for o in own], self.at, proc(at) {
+            self.at := at
+            return tell()
+        })
+        alloc state := {layer: none}
+        proc again() { return self.manage(then) }
+        proc leave(fn) {
+            return proc() {
+                v.win.take_layer(state.layer)
+                return fn()
+            }
+        }
+        alloc some := length(own) > 0
+        alloc rows := ui.set(ui.Flow([
+            ui.Button("Make one...", leave(proc() { return self.make(again) })),
+            ui.Button("From a file...", leave(proc() { return self.from_file(again) })),
+            ui.set(ui.Button("Save a copy...", proc() { return self.copy(own[self.at]) }), {enabled: some}),
+            ui.set(ui.Button("Remove...", leave(proc() { return self.remove(own[self.at], again) })), {enabled: some})
+        ]), {gap: 6})
+        tell()
+        alloc says := ui.set(ui.paragraph("Others can compare this number with the one that they see in a document that you have signed."), {color: "muted", width: 400})
+        state.layer := ui.dialog(v.win, "Your signatures", ui.set(ui.Column(some ? [one, number, says, rows] : [ui.paragraph("There is none yet."), rows]), {gap: 10, width: 420}), [["Close", proc() {
+            then()
+            return true
+        }, "primary"]], none)
+        return none
+    }
+    proc copy(one) {
+        return self.asks_where(self.v.win, {title: say.of("Save a copy of your signature"), folder: env_get("HOME") ?? current_dir, name: one.name + ".p12", kinds: KINDS}, proc(to) {
+            alloc was := umask(63)
+            try {
+                alloc h := file_open(to, "wb")
+                try { file_write(h, signatures.bytes_in(one.file)) } finally { file_close(h) }
+            } except e { self.failed(e) } finally { umask(was) }
+            return none
+        })
+    }
+    proc remove(one, then) {
+        alloc says := say.fill("Without a copy of the file nobody can ever sign as {1} with this signature again. Documents that are signed stay as they are.", [one.name])
+        return ui.dialog(self.v.win, "Remove your signature?", dialogs.telling("warning", says), [["Cancel", proc() {
+            then()
+            return true
+        }, ""], ["Remove", proc() {
+            try { self.store.remove(one) } except e { return self.failed(e) }
+            then()
+            return true
+        }, "danger"]], none)
+    }
+
+    # The document with a place for the signature: the bytes to be written, or none.
+    proc finish(m, b) {
+        alloc k := self.key
+        self.key := none
+        if k == none { return none }
+        return signing.finish(b, m.at, cms.make(cms.of_bytes(signing.message(b, m.at)), k.key, k.certs))
+    }
+
+    # --- those in the document ---
+
+    # What there is to know of all of them.
+    proc show(list) {
+        alloc v := self.v
+        alloc state := {layer: none}
+        alloc parts := []
+        proc leave(fn) {
+            return proc() {
+                v.win.take_layer(state.layer)
+                return fn()
+            }
+        }
+        proc one(s) {
+            alloc lines := []
+            alloc sign := s.state == "wrong" or s.broken ? ["error", "danger"] : s.state != "right" or s.after == none or "other" in (s.after ?? []) ? ["warning", "warning"] : s.trust == "" ? ["info", "accent"] : ["check", "accent"]
+            append(lines, ui.set(ui.Row([dialogs.Sign(sign[0], sign[1], 20), ui.set(ui.paragraph(signatures.who(s)), {kind: "heading", grow: 1})]), {gap: 8}))
+            for [kind, text] in signatures.details(s) { append(lines, ui.set(ui.paragraph(text), {width: 440, color: kind == "bad" ? "danger" : kind == "" ? "muted" : "text"})) }
+            alloc does := []
+            if s.state == "right" and s.der != "" and not s.own {
+                if s.trust == "known" { append(does, ui.Button("I don't know it any more", leave(proc() { return self.forget(s) }))) } elif s.trust == "" { append(does, ui.Button("I know this signature...", leave(proc() { return self.know(s, list) }))) }
+            }
+            if s.state == "right" and not s.whole and length(s.after ?? ["other"]) > 0 { append(does, ui.Button("Show what was signed", leave(proc() { return v.show_signed(s) }))) }
+            if s.page >= 0 { append(does, ui.Button("Go there", leave(proc() { return v.view.show_area(s.page, s.box) }))) }
+            if length(does) > 0 { append(lines, ui.set(ui.Flow(does), {gap: 6})) }
+            return ui.set(ui.Column(lines), {gap: 5})
+        }
+        for i, s in list { append(parts, one(s)) }
+        append(parts, ui.set(ui.paragraph("Whether somebody has taken a signature back since then is not checked: that would tell others what you read."), {width: 440, color: "muted"}))
+        state.layer := ui.dialog(v.win, "Signatures", ui.set(ui.Column(parts), {gap: 18}), [["Close", none, "primary"]], none)
+        return none
+    }
+    # The user has asked the other one.
+    proc know(s, list) {
+        alloc says := ui.set(ui.paragraph(say.fill("Anybody can write the name {1} into a signature. Ask them for the number of theirs, by telephone for example, and compare it with this one:", [signatures.who(s)])), {width: 420})
+        alloc number := ui.set(ui.paragraph(signatures.number(s.print)), {width: 420, name: "Number", kind: "strong"})
+        return ui.dialog(self.v.win, "Do you know this signature?", ui.set(ui.Column([says, number]), {gap: 12}), [["Cancel", none, ""], ["It is the same", proc() {
+            try { self.store.know(s.cert) } except e { return self.failed(e) }
+            self.v.ask_signatures()
+            return true
+        }, "primary"]], none)
+    }
+    proc forget(s) {
+        try { self.store.forget(s.cert) } except e { return self.failed(e) }
+        return self.v.ask_signatures()
+    }
+}
+
+proc _is_mail(s) {
+    alloc at := str_find(s, "@")
+    if at < 1 or at == length(s) - 1 { return false }
+    for c in s { if ascii(c) <= 32 or ascii(c) > 126 or c in "<>()\"\\," { return false } }
+    return true
+}
+# How many bytes a signature needs: it holds all certificates.
+proc _room(k) {
+    alloc n := 2000
+    for c in k.certs { n += length(c) }
+    return n
+}
+# As documents have it: D:20261229130500+01'00'
+proc _moment(t) {
+    alloc two := say.two
+    alloc by := t.offset // 60
+    alloc ahead := by < 0 ? 0 - by : by
+    return f"D:{t.year}{two(t.month)}{two(t.day)}{two(t.hour)}{two(t.minute)}{two(t.second)}{by < 0 ? "-" : "+"}{two(ahead // 60)}'{two(ahead % 60)}'"
+}

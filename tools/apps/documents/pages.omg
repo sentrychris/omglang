@@ -10,6 +10,7 @@
 #     win.show(v.root)
 #     v.open("/home/ada/paper.pdf")
 
+import "std/bytes" as bytes
 import "std/path" as path
 import "std/str" as str
 import "../../lang/keys.omg" as keys
@@ -19,15 +20,31 @@ import "../../ui/core.omg" as core
 import "../../ui/files.omg" as files
 import "../../ui/dialogs.omg" as dialogs
 import "../../ui/menus.omg" as menus
+import "../../lib/users.omg" as users
 import "../../pdf/forms.omg" as forms
+import "../../pdf/marks.omg" as marks
 import "../../pdf/text.omg" as texts
 import "../../print/ask.omg" as printing
 import "keep.omg" as keep
+import "notes.omg" as notes
 import "read.omg" as read
+import "sign.omg" as sign
+import "signatures.omg" as signatures
 import "view.omg" as view
 
 alloc KINDS := [[say.of("PDF documents"), [".pdf"]], [say.of("All files"), []]]
 alloc PATIENCE := 250              # ms after the last letter until a search begins
+# How text can be marked, with its key.
+# say in these: 1
+alloc MARKERS := [["Highlight", "Ctrl+H", "highlight"], ["Underline", "Ctrl+U", "underline"], ["Strike out", "Ctrl+K", "strike"]]
+# What notes are written with, and what is to be done then.
+# say in these: 2 3
+alloc TOOLS := [
+    ["note", "Write a note", "Click where the note belongs, or press Enter."],
+    ["text", "Write on the page", "Click where the words belong, or press Enter, and write them. Escape ends each of them."],
+    ["ink", "Draw", "Draw with the mouse held down. What is drawn on one page stays together."]
+]
+alloc PLACE := say.of("Click where your signature belongs, or press Enter.")
 alloc SIZES := [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0]
 
 proc percent(z) { return say.percent(round(z * 100)) }
@@ -36,6 +53,11 @@ proc percent(z) { return say.percent(round(z * 100)) }
 # sentences, those of tools/pdf are not. From the system come others, which stay English.
 # say: "This file is empty.", "This is not a PDF document.", "There was not enough memory for it, or it is damaged."
 # say: "locked in a way that this program does not know"
+# And why it cannot be signed, which tools/pdf/signing.omg and tools/lib/p12.omg say.
+# say: "The author of this document does not allow it to be signed.", "there is not enough room for the signature"
+# say: "the document is locked", "the document is damaged", "there is no key in it", "it is locked in a way that is not known here"
+# say: "a key of this kind is not known here", "the certificate that belongs to its key is missing", "this key cannot sign"
+# say: "what stands there is damaged", "there is no place for it", "it could not be kept"
 proc why_not(why) {
     alloc says := say.of(why)
     return why[-1:] == "." ? says : say.sentence(says)
@@ -46,6 +68,16 @@ proc why_not(why) {
 proc is_web(to) {
     alloc s := core.lower(to[:8])
     return str.starts_with(s, "http://") or str.starts_with(s, "https://") or str.starts_with(s, "mailto:")
+}
+
+# Who writes the notes: as they like to be called.
+proc writer() {
+    alloc name := env_get("USER") ?? env_get("USERNAME") ?? ""
+    try {
+        alloc p := users.person(users.read(""), name)
+        if p != none and p.real != "" { return p.real }
+    } except e { }
+    return name
 }
 
 class Viewer {
@@ -78,7 +110,10 @@ class Viewer {
         self.found_from := 0
         self.over := none              # the link under the pointer
         self.full := false
-        self.form := none              # {closed, signed, sums}, when something can be filled in
+        self.form := none              # {closed, signed, by_hand, still}: what can be changed in it
+        self.form_says := ""           # over the page: what is special about the form,
+        self.trouble := ""             # and what is wrong with what was typed last
+        self.by := writer()
         self.form_state := 0           # which version of it is there, and
         self.form_kept := 0            # which one is in the file
         self.can := [false, false]     # undo, redo
@@ -86,6 +121,10 @@ class Viewer {
         self.declined := none          # the stamp of a version of the file that is not wanted
         self.then := none              # what comes after saving
         self.copy_to := ""
+        self.signer := sign.Signer(self, signatures.folder())
+        self.signed := []              # the signatures in it, as read.omg tells them
+        self.cut := none               # {end, path, says}: only what somebody has signed is shown
+        self.want_mark := ""           # how text is to be marked once the pages with it have been read
         self.asks := ui.open_file
         self.asks_where := ui.save_file
         self.start := none             # proc(address), opens it with another program; none: that is not possible
@@ -104,6 +143,11 @@ class Viewer {
         v.on_link := proc(to) { return self.follow(to) }
         v.on_over := proc(to) { return self.point(to) }
         v.on_fill := proc(serial, f, value) { return self.fill(serial, f, value) }
+        v.on_note := proc(serial, what) { return self.change_note(what) }
+        v.on_open := proc(n) { return self.show_note(n) }
+        v.on_sheet := proc(page, x, y) { return self.new_note(page, x, y) }
+        v.on_sign := proc(where) { return self.signer.begin(where) }
+        v.on_tool := proc() { return self.tell_tool() }
         v.menu := proc() { return self.menu_here() }
         v.takes := {
             offer: proc(k, load, part, held) { return load.kind == "paths" and length(load.data) == 1 ? say.of("Open it here") : "" },
@@ -113,8 +157,14 @@ class Viewer {
         self.contents := ui.set(view.Contents(say.of("Contents"), proc(to) { return self.jump(to) }), {grow: 1, rows_high: 16})
         self.thumbs := ui.set(view.Thumbs(say.of("Pages"), proc(i) { return self.jump({page: i, x: none, y: none}) }), {grow: 1})
         self.thumbs.on_need := proc() { return self.need() }
-        self.tabs := ui.TabRow([say.of("Contents"), say.of("Pages")], self.state.tab, proc(at) { return self.set_tab(at) })
-        self.side := ui.set(ui.Box(ui.set(ui.Column([self.tabs, self.contents, self.thumbs]), {gap: 6})), {pad: 6, fill: "window", shown: self.state.side})
+        self.notes := ui.set(notes.Notes(say.of("Notes"), proc(n) { return v.show_note(n.id) }), {grow: 1})
+        self.notes.page_name := proc(i) { return self.label_of(i) }
+        self.notes.words_of := proc(n) { return v.said(n) }
+        self.notes.on_open := proc(k) { return k.at >= 0 ? self.show_note(k.list[k.at]) : none }
+        self.notes.on_remove := proc(n) { return v.remove_note(n.id) }
+        self.notes.menu := proc() { return self.notes.at >= 0 ? self.items_of(self.notes.list[self.notes.at]) : [] }
+        self.tabs := ui.TabRow([say.of("Contents"), say.of("Pages"), say.of("Notes")], self.state.tab, proc(at) { return self.set_tab(at) })
+        self.side := ui.set(ui.Box(ui.set(ui.Column([self.tabs, self.contents, self.thumbs, self.notes]), {gap: 6})), {pad: 6, fill: "window", shown: self.state.side})
 
         # what the button does stands in a menu too, with its key
         proc small(icon, does, key, fn) {
@@ -131,17 +181,28 @@ class Viewer {
         self.size := ui.set(ui.Button("", proc() { return self.win_menu(self.size, self.size_items()) }), {flat: true, width: 72, name: "Size", tip: "How large the pages are"})
         self.larger := small("plus", "Larger", "Ctrl++", proc() { return self.zoom(1) })
         self.finder := small("search", "Find", "Ctrl+F", proc() { return self.show_find() })
+        self.penner := ui.set(ui.Button("", proc() { return self.win_menu(self.penner, self.note_items()) }), {icon: "edit", flat: true, name: "Write a note", tip: "Mark text, write notes and draw"})
         self.keeper := ui.set(small("save", "Save", "Ctrl+S", proc() { return self.save_now(none) }), {shown: false})
-        self.head := ui.set(ui.Box(ui.set(ui.Row([self.sider, self.before, self.after, self.number, self.count, self.says, self.smaller, self.size, self.larger, self.finder, self.keeper]), {gap: 4})), {pad: 5, fill: "head"})
+        self.head := ui.set(ui.Box(ui.set(ui.Row([self.sider, self.before, self.after, self.number, self.count, self.says, self.smaller, self.size, self.larger, self.finder, self.penner, self.keeper]), {gap: 4})), {pad: 5, fill: "head"})
 
-        self.notice_says := ui.set(ui.paragraph(""), {grow: 1})
+        self.notice_says := ui.set(ui.paragraph(""), {grow: 1, role: "alert"})
         self.notice := ui.set(ui.Box(ui.set(ui.Row([
             self.notice_says,
             ui.Button("Close", proc() {
-                self.notice.show(false)
+                self.say_notice("", "")
                 return self.win.set_focus(v)
             })
         ]), {gap: 8})), {pad: 8, fill: "hover", shown: false})
+
+        # who has signed it
+        self.sign_mark := dialogs.Sign("check", "accent", 20)
+        self.sign_says := ui.set(ui.paragraph(""), {grow: 1, role: "status"})
+        self.sign_more := ui.Button("Signatures...", proc() { return self.cut == none ? self.signer.show(self.signed) : self.open(self.path) })
+        self.sign_bar := ui.set(ui.Box(ui.set(ui.Row([self.sign_mark, self.sign_says, self.sign_more]), {gap: 8})), {pad: 8, fill: "hover", shown: false})
+
+        # while something is in the hand to write or to draw with
+        self.tool_says := ui.set(ui.paragraph(""), {grow: 1})
+        self.tool_bar := ui.set(ui.Box(ui.set(ui.Row([self.tool_says, ui.Button("Done", proc() { return self.put_down() })]), {gap: 8})), {pad: 8, fill: "hover", shown: false})
 
         self.words := ui.set(ui.Field("Find", "", proc(f) { return self.typed() }), {hint: "Find in the document", icon: "search", width: 260})
         self.words.on_enter := proc(f) { return self.go_found(1) }
@@ -162,6 +223,9 @@ class Viewer {
                     ui.set(ui.item("Save", "Ctrl+S", proc() { return self.save_now(none) }), {icon: "save", enabled: self.is_changed()}),
                     ui.set(ui.item("Save a copy...", "Ctrl+Shift+S", proc() { return self.ask_where() }), {enabled: self.path != "" and self.stamp != none}),
                     ui.set(ui.item("Print...", "Ctrl+P", proc() { return self.print() }), {enabled: self.doc != none and printing.is_here()}),
+                    ui.set(ui.item("Sign...", "", proc() { return self.sign() }), {icon: "edit", enabled: self.may_sign()}),
+                    ui.set(ui.item("Signatures...", "", proc() { return self.signer.show(self.signed) }), {enabled: length(self.signed) > 0}),
+                    ui.item("Your signatures...", "", proc() { return self.signer.manage(proc() { return none }) }),
                     ui.set(ui.item("Properties", "Alt+Enter", proc() { return self.show_about() }), {icon: "info", enabled: self.doc != none}),
                     ui.line(),
                     ui.item("Quit", "Ctrl+Q", proc() { return self.quit() })
@@ -180,6 +244,7 @@ class Viewer {
                     ui.set(ui.item("The one before", "Shift+F3", proc() { return self.go_found(-1) }), {enabled: self.found > 0})
                 ]
             }],
+            ["Notes", proc() { return self.note_items() }],
             ["View", proc() {
                 alloc there := self.doc != none
                 return [
@@ -213,8 +278,9 @@ class Viewer {
             }]
         ])
         self.root := ui.set(ui.Column([
-            self.bar, self.head, self.notice,
+            self.bar, self.head, self.sign_bar, self.notice,
             ui.set(ui.Split(self.side, v), {part: 0.24, grow: 1}),
+            self.tool_bar,                     # below, so that the page stays where it is
             self.bottom
         ]), {gap: 0})
         self.win.shortcut("Ctrl+=", proc() { return self.zoom(1) })
@@ -243,17 +309,19 @@ class Viewer {
 
     # --- a document ---
 
-    proc open(p) { return self.leave(proc() { return self.open_now(p) }) }
-    proc open_now(p) {
+    proc open(p) { return self.leave(proc() { return self.open_now(p, none) }) }
+    proc open_now(p, cut) {
         p := path.normalize(p)
         if not path.is_abs(p) { p := path.normalize(path.join(current_dir, p)) }
         self.present(false)
         self.remember()
         self.stop()
+        # the same file once more: its password was typed already
+        if p != self.path { self.password := "" }
         self.path := p
+        self.cut := cut
         self.doc := none
         self.no_form()
-        self.password := ""
         self.past := []
         self.next := []
         self.hide_find()
@@ -268,7 +336,7 @@ class Viewer {
             return self.tell()
         }
         self.view.set_says("", say.of("Reading..."))
-        self.reader := read.Reader(self.helper, p, proc(m, b) { return self.heard(m, b) })
+        self.reader := read.Reader(self.helper, cut == none ? p : [p, cut.end], proc(m, b) { return self.heard(m, b) })
         self.tell()
         return self.poll_soon()
     }
@@ -315,12 +383,12 @@ class Viewer {
     proc remember() {
         if self.memory == "" { return none }
         alloc place := none
-        if self.doc != none and not self.full {
+        if self.doc != none and not self.full and self.cut == none {
             alloc v := self.view
             alloc at := v.place()
             if at != none { place := {path: self.path, page: at.page, dx: at.dx, dy: at.dy, fit: v.fit, zoom: v.zoom, turn: v.turn, two: v.two} }
         }
-        keep.write_state(self.memory, self.side.shown, self.tabs.at, place)
+        keep.write_state(self.memory, {side: self.side.shown, tab: self.tabs.at, light: self.state.light, dark: self.state.dark}, place)
         self.state := keep.read_state(self.memory)
         return none
     }
@@ -366,6 +434,12 @@ class Viewer {
             if length(self.reader.reading) >= 8 { break }
             if not has_key(self.reader.reading, f"{i}") { self.reader.ask({do: "read", page: i}) }
         }
+        # the list at the side says what is marked, also on pages that nobody has looked at
+        if not self.notes.shown or not self.side.shown { return none }
+        for n in self.notes.list {
+            if length(self.reader.reading) >= 4 { break }
+            if self.view.is_unread(n) and not has_key(self.reader.reading, f"{n.page}") { self.reader.ask({do: "read", page: n.page}) }
+        }
         return none
     }
 
@@ -393,12 +467,13 @@ class Viewer {
             }
             case "page" {
                 v.set_text(m.page, texts.unpacked(m.text), m.links)
+                if v.learn(m.page) { self.notes.damage() }
                 if v.hit != none and v.hit[0] == m.page and self.found_from == -2 {
                     self.found_from := -1
                     v.show_hit(m.page, v.hit[1])
                 }
                 self.need_texts()
-                if v.want_copy { self.copy() }
+                if self.want_mark != "" { self.mark(self.want_mark) } elif v.want_copy { self.copy() }
                 # the pointer may be on a link, or on text
                 return self.win.pointer_again(true)
             }
@@ -406,14 +481,24 @@ class Viewer {
             case "filled" {
                 self.form_state := m.state
                 self.can := [m.undo, m.redo]
+                self.keeper.show(self.keeper.shown or m.state != 0)
                 self.thumbs.renew(v.filled(m))
-                if m.serial == 0 and length(m.fields) > 0 { v.show_field(m.fields[0][0]) }
+                if m.wrong != none {
+                    alloc name := length(m.fields) > 0 ? v.fields[m.fields[0][0]].label : ""
+                    alloc why := say.fill(m.wrong[0], m.wrong[1])
+                    self.say_notice(self.form_says, name == "" ? why : say.about(name, why))
+                } elif self.trouble != "" { self.say_notice(self.form_says, "") }
+                if length(m.notes) > 0 { self.notes.set_notes(v.all_notes()) }
+                if m.serial == 0 and length(m.fields) > 0 { v.show_field(m.fields[0][0]) } elif m.serial == 0 and length(m.areas) > 0 { v.show_area(m.areas[0][0], m.areas[0][1]) }
                 self.need()
                 return self.tell()
             }
             case "saved" { return self.saved(m, b) }
+            case "signatures" { return self.signatures_came(m.list) }
+            case "ready" { return self.signed_now(m, b) }
             case "unsaved" {
                 self.then := none
+                if m.why == "sign" { return ui.message(self.win, "The document was not signed", why_not(m.says), "error") }
                 return ui.message(self.win, "The file was not saved", why_not(m.says), "error")
             }
             case "found" { return m.id == self.find_id ? self.found_some(m.page, m.at) : none }
@@ -466,6 +551,10 @@ class Viewer {
         return self.win.set_title((title == "" ? path.basename(self.path) : title) + " - " + say.of("Documents"))
     }
     proc locked(wrong) {
+        if not wrong and self.password != "" {
+            self.reader.ask({do: "unlock", password: self.password})
+            return self.poll_soon()
+        }
         self.view.set_says("lock", say.of("This document is locked."))
         alloc f := ui.set(ui.Field("Password", "", none), {secret: true, width: 280})
         if wrong { f.set_bad("That is not the password.") }
@@ -486,7 +575,7 @@ class Viewer {
     # Once a second: has it been written again? What it has been changed to is
     # read once it stays as it is, and shown when it could be read.
     proc look_again() {
-        if self.path == "" or self.fresh != none and self.fresh.busy() { return none }
+        if self.path == "" or self.cut != none or self.fresh != none and self.fresh.busy() { return none }
         alloc now := stamp_of(self.path)
         if now == self.stamp or now == none { return none }
         if now != self.seen {
@@ -495,6 +584,10 @@ class Viewer {
         }
         # what was filled in here would be lost: saving asks about it
         if self.is_changed() { return none }
+        return self.read_again(now)
+    }
+    # The same file, which is another one now. The reader stays where they are.
+    proc read_again(now) {
         self.old_stamp := self.stamp
         self.stamp := now
         if self.doc == none { return self.open(self.path) }
@@ -554,8 +647,8 @@ class Viewer {
         return self.asks_where(self.win, {title: say.of("Save a copy"), folder: path.dirname(from), name: path.basename(from), kinds: KINDS}, proc(to) { return self.save(from, to) })
     }
     proc save(from, to) {
-        if path.normalize(to) == from { return self.save_now(none) }
-        if self.is_changed() {
+        if path.normalize(to) == from and self.cut == none { return self.save_now(none) }
+        if self.is_changed() or self.cut != none {
             self.copy_to := to
             return self.ask_for("copy")
         }
@@ -566,7 +659,7 @@ class Viewer {
     # The window of tools/print reads the file itself, and asks for its password again.
     proc print() {
         self.view.settle()
-        if self.is_changed() { return self.ask_for("print") }
+        if self.is_changed() or self.cut != none { return self.ask_for("print") }
         return self.print_with(proc() { return printing.file(self.path) })
     }
     proc print_with(fn) {
@@ -580,6 +673,9 @@ class Viewer {
 
     proc no_form() {
         self.view.set_fields([])
+        self.view.set_notes([])
+        self.view.set_tool("", 0, 2.0)
+        self.notes.set_notes([])
         self.form := none
         self.form_state := 0
         self.form_kept := 0
@@ -587,42 +683,280 @@ class Viewer {
         self.agreed := false
         self.declined := none
         self.then := none
-        self.notice.show(false)
+        self.signed := []
+        self.sign_bar.show(false)
+        self.say_notice("", "")
         self.keeper.show(false)
         return none
     }
     # say: "The author of this document does not allow it to be filled in."
     proc form_came(m) {
-        if length(m.fields) == 0 { return none }
         self.form := m
+        self.view.set_notes(m.notes)
+        for i in 0..length(self.view.sizes) { self.view.learn(i) }
+        self.notes.set_notes(self.view.all_notes())
+        self.need_texts()
+        self.keeper.show(false)
+        self.ask_signatures()
+        if length(m.fields) == 0 { return self.tell() }
         self.view.set_fields(m.fields)
         alloc open := self.view.has_open()
         self.keeper.show(open)
-        alloc says := m.closed ? say.of(forms.CLOSED) : open and m.sums ? say.of("This form adds up sums in other programs. Here they have to be filled in by hand.") : ""
-        self.notice_says.set_text(says)
-        self.notice.show(says != "" and not self.full)
+        self.say_notice(m.closed ? say.of(forms.CLOSED) : open and m.by_hand ? say.of("This document works some of its fields out with a program of its own. Here they have to be filled in by hand.") : "", "")
         self.told := open and not m.closed ? say.of("This document can be filled in.") : ""
         return self.tell()
     }
+    proc say_notice(form, trouble) {
+        self.form_says := form
+        self.trouble := trouble
+        alloc says := trouble != "" ? trouble : form
+        self.notice_says.set_text(says)
+        return self.notice.show(says != "" and not self.full)
+    }
+
+    # --- signatures ---
+
+    proc ask_signatures() {
+        if self.reader == none { return none }
+        self.reader.ask({do: "signatures", known: [bytes.base64_encode(der) for der in self.signer.store.known()]})
+        return self.poll_soon()
+    }
+    proc signatures_came(list) {
+        alloc own := [one.der for one in self.signer.store.own()]
+        for s in list {
+            s.cert := to_bytes(bytes.base64_decode(s.der))
+            s.own := s.cert in own
+        }
+        self.signed := list
+        return self.tell_signed()
+    }
+    proc tell_signed() {
+        alloc head := self.cut != none ? ["info", self.cut.says] : signatures.headline(self.signed)
+        if length(head) > 0 {
+            self.sign_mark.icon := head[0]
+            self.sign_mark.color := head[0] == "error" ? "danger" : head[0] == "warning" ? "warning" : "accent"
+            self.sign_mark.damage()
+            self.sign_says.set_text(head[1])
+            self.sign_more.set_text(self.cut == none ? say.of("Signatures...") : say.of("Back to the document"))
+        }
+        self.sign_bar.show(length(head) > 0 and not self.full)
+        return none
+    }
+    # Only what was in the file when it was signed.
+    proc show_signed(s) {
+        alloc says := s.at == 0 ? say.fill("This is the document as {1} has signed it.", [signatures.who(s)]) : say.fill("This is the document as {1} has signed it on {2} at {3}.", [signatures.who(s), *signatures.moment(s.at)])
+        return self.leave(proc() { return self.open_now(self.path, {end: s.end, says: says}) })
+    }
+    proc may_sign() { return self.reader != none and self.cut == none and self.form != none and (self.form.add != "" or self.empty_place() != none) }
+    # One that the author has made for a signature: the first that is seen, or else the first.
+    proc empty_place() {
+        alloc found := none
+        alloc [a, b] := self.view.seen()
+        for f in self.view.fields {
+            if f.kind != "sign" or not f.empty { continue }
+            if f.page >= a and f.page < b { return f }
+            found := found ?? f
+        }
+        return found
+    }
+    proc sign() {
+        if not self.may_sign() { return none }
+        self.view.settle()
+        alloc f := self.empty_place()
+        if f != none {
+            self.view.show_area(f.page, f.box)
+            return self.signer.begin({id: f.id})
+        }
+        if self.form.add == "unseen" { return self.signer.begin(none) }
+        self.view.set_tool("sign", 0, 2.0)
+        return self.win.set_focus(self.view)
+    }
+    # The user has said how: write a place for it into the document.
+    proc sign_with(what) {
+        self.view.settle()
+        if stamp_of(self.path) != self.stamp { return ui.message(self.win, "The document was not signed", say.of("Another program has changed the file. Open it again first."), "error") }
+        self.told := say.of("Signing...")
+        self.reader.ask(what)
+        self.tell()
+        return self.poll_soon()
+    }
+    proc signed_now(m, b) {
+        self.told := ""
+        try {
+            alloc done := self.signer.finish(m, b)
+            if done == none { return none }
+            put_file(self.path, done)
+        } except e { return ui.message(self.win, "The document was not signed", say.about(path.basename(self.path), self.why(e)), "error") }
+        self.form_state := self.form_kept
+        self.read_again(stamp_of(self.path))
+        self.seen := self.stamp
+        self.told := say.of("Signed and saved")
+        return self.tell()
+    }
+    proc why(e) { return why_not(read.plain(f"{e}")) }
     # Is there something that is not in the file?
     proc is_changed() { return self.form != none and (self.form_state != self.form_kept or length(self.view.pending) > 0 or self.view.is_typing()) }
 
     # False while the user has to be asked first.
     proc fill(serial, f, value) {
-        if self.reader == none { return false }
+        return self.may_change("Fill in", {do: "fill", serial: serial, id: f.id, value: value}, proc() { return self.view.fill(f, value) })
+    }
+    proc change_note(what) {
+        if what.do == "note" { what.by := self.by }
+        return self.may_change("Change it", what, proc() { return what.do == "note" and has_key(what, "quads") ? self.mark(what.kind) : self.view.send(what) })
+    }
+    # Ask the other process for that, or the user first: `again` does it once they have agreed.
+    # say: "Fill in", "Change it"
+    proc may_change(does, what, again) {
+        if self.reader == none or self.form == none { return false }
         if self.form.signed and not self.agreed {
-            ui.confirm(self.win, "Change a signed document?", say.of("Somebody has signed this document. Other programs may say that the signature no longer fits when something is filled in after it."), "Fill in", false, proc() {
+            ui.confirm(self.win, "Change a signed document?", say.of("Somebody has signed this document. Other programs may say that the signature no longer fits when something is changed after it."), does, false, proc() {
                 self.agreed := true
-                self.view.fill(f, value)
+                again()
                 return self.tell()
             })
             return false
         }
         self.told := ""
-        self.reader.ask({do: "fill", serial: serial, id: f.id, value: value})
+        self.reader.ask(what)
         self.win.after(0, proc() { return self.tell() })
         self.poll_soon()
         return true
+    }
+
+    # --- notes ---
+
+    # What can be done with notes: the menu of that name, and of the button with the pen.
+    # say: "The author of this document does not allow notes to be written in it."
+    proc note_items() {
+        alloc v := self.view
+        alloc open := self.form != none and not self.form.still
+        alloc out := []
+        if self.form != none and self.form.still {
+            append(out, ui.set(ui.item(marks.CLOSED, "", none), {enabled: false}))
+            append(out, ui.line())
+        }
+        for [says, key, kind] in MARKERS { append(out, ui.set(ui.item(says, key, proc() { return self.mark(kind) }), {enabled: open})) }
+        append(out, ui.line())
+        for [tool, says, _] in TOOLS { append(out, self.tool_item(tool, says, open)) }
+        append(out, ui.line())
+        append(out, ui.set(ui.more("Colour for marking text", self.colors("light", notes.LIGHT)), {enabled: open}))
+        append(out, ui.set(ui.more("Colour for writing and drawing", self.colors("dark", notes.DARK)), {enabled: open}))
+        alloc n := v.picked_note()
+        if n != none {
+            append(out, ui.line())
+            for it in self.items_of(n) {
+                # in the bar these keys would be taken from everything in the window
+                it.key := ""
+                append(out, it)
+            }
+        }
+        return out
+    }
+    proc tool_item(tool, says, open) {
+        return ui.set(ui.tick(says, self.view.tool == tool, proc(on) { return on ? self.take_tool(tool) : self.put_down() }), {enabled: open})
+    }
+    proc colors(which, list) {
+        alloc out := []
+        proc one(says, c) {
+            return ui.tick(says, self.state[which] == c, proc(on) {
+                self.state[which] := c
+                self.remember()
+                alloc v := self.view
+                if v.tool != "" { v.set_tool(v.tool, c, v.pen_wide) }
+                return none
+            })
+        }
+        for [says, c] in list { append(out, one(says, c)) }
+        return out
+    }
+    # What can be done with one note.
+    proc items_of(n) {
+        alloc out := [ui.set(ui.item("Open the note", "Enter", proc() { return self.view.open_note(n) }), {icon: "open"})]
+        if n.may.paint {
+            alloc list := []
+            proc one(says, c) { return ui.tick(says, n.color == c, proc(on) { return self.view.change_note(n.id, {color: c}) }) }
+            for [says, c] in n.kind in ["text", "ink", "underline", "wave", "strike"] ? notes.DARK : notes.LIGHT { append(list, one(says, c)) }
+            append(out, ui.more("Colour", list))
+        }
+        append(out, ui.set(ui.item("Remove the note", "Delete", proc() { return self.view.remove_note(n.id) }), {icon: "trash", enabled: n.may.remove}))
+        return out
+    }
+
+    proc mark(kind) {
+        if self.form == none or self.form.still { return none }
+        alloc v := self.view
+        if not v.can_mark() { return self.tell_soon(say.of("Select some text first.")) }
+        self.want_mark := v.mark_text(kind, kind == "highlight" ? self.state.light : kind == "strike" ? 0xD02020 : self.state.dark, self.by) ? "" : kind
+        if self.want_mark != "" {
+            v.want_copy := true
+            self.need_texts()
+        }
+        return self.poll_soon()
+    }
+    # Said in the middle of the bar until something else is.
+    proc tell_soon(says) {
+        self.told := says
+        return self.tell()
+    }
+    proc take_tool(tool) {
+        if self.form == none or self.form.still or self.full { return none }
+        self.view.set_tool(tool, self.state.dark, 2.0)
+        return self.win.set_focus(self.view)
+    }
+    proc put_down() {
+        self.view.settle()
+        self.view.set_tool("", 0, 2.0)
+        return self.win.set_focus(self.view)
+    }
+    # Another tool, or another note is chosen.
+    proc tell_tool() {
+        alloc v := self.view
+        for [tool, _, says] in TOOLS { if tool == v.tool { self.tool_says.set_text(say.of(says)) } }
+        if v.tool == "sign" { self.tool_says.set_text(PLACE) }
+        self.tool_bar.show(v.tool != "" and not self.full)
+        return self.notes.set_picked(v.picked)
+    }
+
+    proc new_note(page, x, y) {
+        alloc f := ui.set(ui.Area("Note", "", none), {width: 380, rows_high: 7, limit: 10000})
+        ui.dialog(self.win, "Write a note", f, [
+            ["Cancel", none, ""],
+            ["Write it", proc() {
+                if str.trim(f.text()) == "" { return false }
+                self.view.send({do: "note", page: page, kind: "note", at: [x, y], color: self.state.light, says: f.text()})
+                return true
+            }, "primary"]
+        ], none)
+        return self.win.set_focus(f)
+    }
+    # What a note says, and what others have answered.
+    proc show_note(n) {
+        alloc now := self.win.clock == none ? time_ms() : self.win.now()    # time of day: beside that of the note
+        alloc parts := []
+        alloc origin := notes.origin(n, now)
+        if origin != "" { append(parts, ui.set(ui.paragraph(origin), {color: "muted"})) }
+        alloc f := none
+        if n.may.write {
+            f := ui.set(ui.Area("Note", n.says, none), {width: 380, rows_high: 7, limit: 10000})
+            append(parts, f)
+        } else { append(parts, ui.set(ui.paragraph(n.says == "" ? say.of("There is nothing written in it.") : n.says), {width: 380})) }
+        for o in has_key(self.view.notes_on, n.page) ? self.view.notes_on[n.page] : [] {
+            if o.to != n.id or o.says == "" { continue }
+            append(parts, ui.set(ui.paragraph(notes.origin(o, now)), {color: "muted"}))
+            append(parts, ui.set(ui.paragraph(o.says), {width: 380}))
+        }
+        alloc buttons := []
+        if n.may.remove { append(buttons, ["Remove", proc() { self.view.remove_note(n.id)  return true }, "danger"]) }
+        if f == none { append(buttons, ["Close", none, "primary"]) } else {
+            append(buttons, ["Cancel", none, ""])
+            append(buttons, ["Change it", proc() {
+                if f.text() != n.says { self.view.change_note(n.id, {says: f.text()}) }
+                return true
+            }, "primary"])
+        }
+        ui.dialog(self.win, notes.name(n), ui.set(ui.Column(parts), {gap: 8}), buttons, none)
+        return f == none ? none : self.win.set_focus(f)
     }
     proc go_step(what) {
         self.view.settle()
@@ -681,6 +1015,7 @@ class Viewer {
         self.seen := self.stamp
         self.form_kept := m.state
         self.told := say.of("Saved")
+        if length(self.signed) > 0 { self.ask_signatures() }
         self.tell()
         return then == none ? none : then()
     }
@@ -765,10 +1100,13 @@ class Viewer {
         return none
     }
     proc point(to) {
-        self.over := to != none and (has_key(to, "field") or has_key(to, "does")) ? none : to
+        self.over := to != none and (has_key(to, "field") or has_key(to, "does") or has_key(to, "note")) ? none : to
         alloc says := ""
         if to != none {
-            if has_key(to, "field") { says := to.field.label } elif has_key(to, "web") { says := to.web } elif has_key(to, "file") { says := to.file } elif has_key(to, "page") { says := say.fill("Page {1}", [self.label_of(to.page)]) }
+            if has_key(to, "field") { says := to.field.label } elif has_key(to, "note") {
+                says := list_join([c == "\n" ? " " : c for c in to.note.says], "")
+                if says != "" and to.note.by != "" { says := say.about(to.note.by, says) }
+            } elif has_key(to, "web") { says := to.web } elif has_key(to, "file") { says := to.file } elif has_key(to, "page") { says := say.fill("Page {1}", [self.label_of(to.page)]) }
         }
         return self.view.set_note(says)
     }
@@ -794,7 +1132,8 @@ class Viewer {
     proc show_tab() {
         self.contents.show(self.tabs.at == 0)
         self.thumbs.show(self.tabs.at == 1)
-        return none
+        self.notes.show(self.tabs.at == 2)
+        return self.reader == none ? none : self.need_texts()
     }
     # Pages one by one on all of the screen.
     proc present(on) {
@@ -805,9 +1144,14 @@ class Viewer {
         }
         self.full := on
         for k in [self.bar, self.head] { k.show(not on) }
-        if on { self.notice.show(false) }
+        if on {
+            self.notice.show(false)
+            self.sign_bar.show(false)
+            self.put_down()
+        }
         self.side.show(not on and self.had[0])
         self.bottom.show(not on and self.had[1])
+        if not on { self.tell_signed() }
         alloc i := self.view.at()
         self.view.set_alone(on)
         if not on and self.had[2] != none and self.had[2].page == i { self.view.go_to(self.had[2]) }
@@ -820,6 +1164,8 @@ class Viewer {
     }
     proc escape() {
         if self.full { return self.present(false) }
+        if self.view.tool != "" { return self.put_down() }
+        if self.view.picked >= 0 { return self.view.pick(-1) }
         if self.bottom.shown { return self.hide_find() }
         return self.view.forget()
     }
@@ -847,7 +1193,14 @@ class Viewer {
             if has_key(to, "web") { append(out, ui.item("Copy the address", "", proc() { return self.win.copy(to.web) })) }
             append(out, ui.line())
         }
+        alloc n := self.view.picked_note()
+        if n != none {
+            out := [*out, *self.items_of(n), ui.line()]
+        }
         append(out, ui.set(ui.item("Copy", "Ctrl+C", proc() { return self.copy() }), {icon: "copy", enabled: self.view.span() != none}))
+        if self.view.can_mark() and self.form != none and not self.form.still {
+            for [says, key, kind] in MARKERS { append(out, ui.item(says, key, proc() { return self.mark(kind) })) }
+        }
         append(out, ui.set(ui.item("Select all", "Ctrl+A", proc() { return self.view.select_all() }), {enabled: self.doc != none}))
         return out
     }
@@ -942,7 +1295,7 @@ class Viewer {
     proc tell() {
         alloc there := self.doc != none and length(self.view.sizes) > 0
         alloc at := self.view.at()
-        for k in [self.before, self.after, self.number, self.smaller, self.size, self.larger, self.finder] { k.enable(there) }
+        for k in [self.before, self.after, self.number, self.smaller, self.size, self.larger, self.finder, self.penner] { k.enable(there) }
         if there {
             self.before.enable(at > 0)
             self.after.enable(at + (self.view.two ? 2 : 1) < self.doc.count)
