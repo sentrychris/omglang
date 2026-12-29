@@ -13,9 +13,12 @@ another way to answer its questions:
    that is chosen to begin with, and erasing all of it is the other choice.
 2. **The computer**: its name, and where it is.
 3. **Encryption**: whether the files shall be [encrypted](../../os/crypt/README.md),
-   and then the password, twice, and the keyboard that it is typed on when
-   the computer starts. It begins with the one of whoever is logged in, and
-   a password that it cannot write is refused. The login screen of the new
+   and then the keyboard that the password is typed on when the computer
+   starts, and the password, twice. The keyboard begins with the one of
+   whoever is logged in. Another one is for the desktop as well from then on,
+   and forgets what was typed: the same keys write other signs on it, and
+   the disk would have another password than the person thinks. A password
+   that the keyboard cannot write is refused. The login screen of the new
    system begins with this keyboard, and without encryption with the one of
    whoever is logged in.
 4. **The last question.** The disk once more, what will be lost or what
