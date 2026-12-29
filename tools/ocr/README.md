@@ -110,6 +110,8 @@ their order, says more about reading.
 - Formulas, music and what is written in circles become nonsense. Text over a photo is often lost.
 - Tables are read row by row with a tabulator between the columns; which cells belong together
   nobody knows afterwards.
+- A page in a window (the document viewer, the scanner) is given up after five minutes. A picture can be made of
+  patterns that look like thousands of short lines. The command has no limit: Ctrl+C ends it, and all files are as before.
 - One language to a page. English words in the others are read, German ones in a Russian text
   mostly not.
 - Greek with the accents of before 1982 is read with the new ones.

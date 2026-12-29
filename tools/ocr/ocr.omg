@@ -14,6 +14,7 @@ import "std/path" as path
 import "std/str" as str
 import "../draw/image.omg" as image
 import "../lang/say.omg" as say
+import "../lib/saving.omg" as saving
 import "../pdf/changes.omg" as changes
 import "../pdf/document.omg" as document
 import "../pdf/unseen.omg" as unseen
@@ -62,17 +63,21 @@ proc name_of(code) { return code == "el" ? "Ελληνικά" : say.LANGUAGES[co
 
 proc is_document(b) { return str_find(bytes_to_string([c < 128 ? c : 32 for c in b[:1024]]), "%PDF-") >= 0 }
 
-proc open(o, file, b) {
-    alloc d := none
-    try {
-        d := document.open(b)
-        if d.locked and o.P != none { d.unlock(o.P) }
-    } except e { cmd.fail(f"{file}: {cmd.why(e)}") }
-    if d.locked { cmd.fail(o.P == none ? f"{file}: needs a password: -P PASSWORD" : f"{file}: this is not the password") }
+# All of a file or an error, and never a part of it: what is made of it may take its place.
+proc bytes_of(file) {
+    if file != "-" and is_dir(file) { raise("Is a directory") }
+    alloc h := file == "-" ? cmd.stdin() : file_open(file, "rb")
+    try { return cmd.rest_of(h) } finally { cmd.close(h) }
+}
+
+proc open(o, b) {
+    alloc d := document.open(b)
+    if d.locked and o.P != none { d.unlock(o.P) }
+    if d.locked { raise(o.P == none ? "needs a password: -P PASSWORD" : "this is not the password") }
     return d
 }
 
-# "2-5,9": which pages are meant, all without it.
+# "2-5,9": which pages are meant, all without it. A range may end behind the last page, but not begin there.
 proc wanted(o, count) {
     alloc out := {}
     if o.p == none { return {**out, all: true} }
@@ -81,6 +86,8 @@ proc wanted(o, count) {
         if length(ends) > 2 or ends[0] == "" { cmd.bad_usage(f"pages are given like 2-5,9 and not like '{o.p}'") }
         alloc from := cmd.number(ends[0], "a page")
         alloc to := length(ends) == 1 ? from : ends[1] == "" ? count : cmd.number(ends[1], "a page")
+        if from < 1 or from > count { raise(f"there is no page {from}, only {count == 1 ? "one" : f"1 to {count}"}") }
+        if to < from { raise(f"no pages are from {from} to {to}") }
         for i in from..(to > count ? count : to) + 1 { out[f"{i - 1}"] := true }
     }
     return out
@@ -103,19 +110,16 @@ proc fixed(v) {
 # --- text ---------------------------------------------------------------------------------------------
 
 proc to_text(o, how) {
+    # The file is written when all is read: it may be there already, and even be one of those that are read.
     alloc out := []
-    alloc h := none
-    if o.o != none { try { h := file_open(o.o, "wb") } except e { cmd.fail(f"{o.o}: {cmd.why(e)}") } }
     proc give(text) {
-        if h == none {
-            cmd.put(string_bytes(text))
-            return cmd.flush()
-        }
-        return cmd.write_all(h, string_bytes(text))
+        if o.o != none { return append(out, string_bytes(text)) }
+        cmd.put(string_bytes(text))
+        return cmd.flush()
     }
     for file in o.rest {
         alloc b := none
-        try { b := cmd.all_of(file) } except e {
+        try { b := bytes_of(file) } except e {
             cmd.complain(f"{file}: {cmd.why(e)}")
             continue
         }
@@ -133,24 +137,36 @@ proc to_text(o, how) {
             give(o.w > 0 ? words(found, file, 0, found.w, found.h, none) : reading.text(found) + "\n")
             continue
         }
-        alloc d := open(o, file, b)
-        alloc those := wanted(o, d.count)
+        alloc d := none
+        alloc those := none
+        try {
+            d := open(o, b)
+            those := wanted(o, d.count)
+        } except e {
+            cmd.complain(f"{file}: {cmd.why(e)}")
+            continue
+        }
         for i in 0..d.count {
             if not is_wanted(those, i) { continue }
             alloc p := d.pages[i]
-            if o.a == 0 and not pages.is_silent(d, p) {
-                if o.w == 0 { give(d.text(p).whole() + "\n\x0C") }
-                continue
-            }
-            alloc t := clock_ms()
-            alloc found := reading.gray_page(pages.sheet(d, p).gray, how)
-            told(o, f"{file}, page {i + 1}", found, clock_ms() - t)
-            alloc [w, high] := p.size()
-            alloc s := pages.scale_of(p)
-            give(o.w > 0 ? words(found, file, i + 1, w, high, 1 / s) : reading.text(found) + "\n\x0C")
+            try {
+                if o.a == 0 and not pages.is_silent(d, p) {
+                    if o.w == 0 { give(d.text(p).whole() + "\n\x0C") }
+                    continue
+                }
+                alloc t := clock_ms()
+                alloc found := reading.gray_page(pages.sheet(d, p).gray, how)
+                told(o, f"{file}, page {i + 1}", found, clock_ms() - t)
+                alloc [w, high] := p.size()
+                alloc s := pages.scale_of(p)
+                give(o.w > 0 ? words(found, file, i + 1, w, high, 1 / s) : reading.text(found) + "\n\x0C")
+            } except e { cmd.complain(f"{file}, page {i + 1}: {cmd.why(e)}") }
         }
     }
-    if h != none { file_close(h) }
+    if o.o == none { return none }
+    # What was there is worth more than a part of what was asked for.
+    if cmd.st.code != 0 and file_exists(o.o) { return cmd.warn(f"{o.o} stays as it was, because not everything could be read") }
+    if cmd.st.code == 0 or length(out) > 0 { write_whole(o, cmd.join(out)) }
     return none
 }
 
@@ -212,7 +228,7 @@ proc words(found, file, page, w, h, by) {
 
 proc to_pdf(o, how) {
     alloc first := none
-    try { first := cmd.all_of(o.rest[0]) } except e { cmd.fail(f"{o.rest[0]}: {cmd.why(e)}") }
+    try { first := bytes_of(o.rest[0]) } except e { cmd.fail(f"{o.rest[0]}: {cmd.why(e)}") }
     if is_document(first) {
         if length(o.rest) > 1 { cmd.fail("one document at a time; pdfunite makes one of several") }
         return in_document(o, how, o.rest[0], first)
@@ -220,12 +236,13 @@ proc to_pdf(o, how) {
     alloc sheets := []
     for i, file in o.rest {
         alloc b := first
-        if i > 0 { try { b := cmd.all_of(file) } except e { cmd.fail(f"{file}: {cmd.why(e)}") } }
+        if i > 0 { try { b := bytes_of(file) } except e { cmd.fail(f"{file}: {cmd.why(e)}") } }
         if is_document(b) { cmd.fail(f"{file} is a document; pdfunite makes one of several") }
         append(sheets, sheet(o, how, file, b))
     }
-    write_whole(o, proc(out) { return save.pdf(sheets, path.stem(o.rest[0]), out) })
-    return none
+    alloc parts := []
+    try { save.pdf(sheets, path.stem(o.rest[0]), proc(b) { return append(parts, b) }) } except e { cmd.fail(f"{o.o}: {cmd.why(e)}") }
+    return write_whole(o, cmd.join(parts))
 }
 
 # A picture as a page, see save.omg.
@@ -296,10 +313,14 @@ proc plain(im, colors) {
 
 # Everything that was in the document stays as it is; the words are written behind its end.
 proc in_document(o, how, file, b) {
-    alloc d := open(o, file, b)
+    alloc d := none
+    alloc those := none
+    try {
+        d := open(o, b)
+        those := wanted(o, d.count)
+    } except e { cmd.fail(f"{file}: {cmd.why(e)}") }
     alloc why := changes.Changes(d).closed()
     if why != "" or not write.can(d.file) { cmd.fail(f"{file}: {why == "" ? changes.CLOSED : why}") }
-    alloc those := wanted(o, d.count)
     alloc w := unseen.Writer(d)
     alloc many := 0
     for i in 0..d.count {
@@ -313,15 +334,21 @@ proc in_document(o, how, file, b) {
         if w.put(p, pages.lines(found, s.back)) { many += 1 }
     }
     if many == 0 and o.q == 0 { cmd.warn(f"{file}: there was nothing to add") }
-    write_whole(o, proc(out) {
-        out(d.file.b)
-        return many == 0 ? none : out(write.behind(d.file))
-    })
-    return none
+    return write_whole(o, many == 0 ? d.file.b : cmd.join([d.file.b, write.behind(d.file)]))
 }
 
-proc write_whole(o, put) {
-    try { save.whole(o.o, put) } except e { cmd.fail(f"{o.o}: {cmd.why(e)}") }
+# What was there is whole until this is. A link stays one, and nobody may read it who could not before.
+proc write_whole(o, b) {
+    alloc before := interrupted()
+    alloc at := none
+    try { at := file_info(o.o) } except _ { }
+    try {
+        if at == none or at.kind == "file" { saving.put(o.o, b) } else {
+            alloc h := file_open(o.o, "wb")
+            try { cmd.write_all(h, b) } finally { file_close(h) }
+        }
+    } except e { cmd.fail(f"{o.o}: {cmd.why(e)}") }
+    if interrupted() > before { exit(130) }
     return none
 }
 

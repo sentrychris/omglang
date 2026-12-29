@@ -11,6 +11,7 @@
 #     ./ocr_test --random SEED COUNT      # a longer hunt with networks and pictures that are damaged
 
 import "std/list" as lists
+import "std/json" as json
 import "std/str" as str
 import "std/test" as test
 import "../../tools/lib/own.omg" as own
@@ -24,8 +25,11 @@ import "../../tools/ocr/layout.omg" as layout
 import "../../tools/ocr/model.omg" as model
 import "../../tools/ocr/read.omg" as reading
 import "../../tools/pdf/document.omg" as document
+import "../../tools/pdf/objects.omg" as objects
 import "../../tools/pdf/unseen.omg" as unseen
+import "../../tools/pdf/write.omg" as write
 import "../../tools/scan/lib/save.omg" as save
+import "../../tools/unix/lib/cmd.omg" as cmd
 import "../scan/picture.omg" as picture
 import "page.omg" as page
 
@@ -223,6 +227,36 @@ proc test_apart(folder) {
     a.ask("stopped", g, how)
     a.stop()
     same("nothing is left when it is stopped", [a.busy(), a.p, length(seen)], [false, none, 2])
+    # A picture without a word, but with a great many places that could be some.
+    alloc grid := bytes_repeat(255, 2480 * 3508)
+    for i in 0..length(grid) { if i % 2480 % 10 < 4 and i // 2480 % 10 < 4 { grid[i] := 0 } }
+    grid := ink.Gray(2480, 3508, grid)
+    seen := []
+    a.limit := 1500
+    a.ask("dots", grid, {**apart.usual(), workers: 1})
+    from := clock_ms()
+    loop a.busy() and clock_ms() - from < 60000 { a.step(20) }
+    same("a page that takes for ever is given up", seen, [["dots", ""]])
+    a.limit := apart.LIMIT
+    a.ask("after", g, how)
+    loop a.busy() and clock_ms() - from < 60000 { a.step(20) }
+    same("and the next one is read", seen[1], ["after", "Seven whales"])
+    a.stop()
+    # Whoever asked is gone, and could not say so.
+    for many in [1, 2] {
+        alloc p := process_start([*own.again(args), "--words"], {stdin: "pipe", stdout: "pipe", stderr: "null"})
+        for b in [string_bytes(json.stringify({id: "x", w: grid.w, h: grid.h, how: {**apart.usual(), workers: many}}) + "\n"), grid.dots] {
+            alloc sent := 0
+            loop sent < length(b) { sent += tcp_write(p.stdin, b, sent) }
+        }
+        sleep_ms(1000)
+        alloc was := process_wait(p.process, 0)
+        tcp_close(p.stdin)
+        tcp_close(p.stdout)
+        alloc end := process_wait(p.process, 20000)
+        if end == none { process_kill(p.process, true) }
+        same(f"nobody waits for it any more: {many} at work", [was, end != none], [none, true])
+    }
     # Without another process.
     alloc b := apart.Apart(none, proc(id, found) { append(seen, [id, str.trim(reading.text(found))]) })
     b.ask("here", g, how)
@@ -256,6 +290,56 @@ proc test_unseen() {
         alloc x := found.language == "ar" ? box[2] : box[0]
         holds("  at the same place", abs(x - at * 0.48) < 3 and box[1] < l.y * 0.48 and box[5] > l.y * 0.48)
     }
+    return none
+}
+
+# A page that leaves things turned, and says so nowhere.
+proc test_left_open() {
+    alloc g := paper("Seven whales are in the harbour", {})
+    alloc out := to_bytes([])
+    save.pdf([{file: "", width: g.w, height: g.h, colors: 1, dpi: 150, turns: 0, dots: proc() { return g.dots }}], "Open", proc(b) { out := out + b })
+    alloc lines := unseen.lines(read(g, {language: "en"}), unseen.of_picture(g.h, 150))
+    alloc boxes := []
+    for before in ["", "q 0.5 0 0 0.5 70 90 cm q 0 1 -1 0 9 9 cm q\n", "Q Q\n"] {
+        alloc d := document.open(out)
+        alloc p := d.pages[0]
+        alloc more := objects.Stream({}, 0, 0)
+        more.b := string_bytes(before)
+        p.d.Contents := [d.file.add(more), p.d.Contents]
+        d.file.change(p.ref, p.d)
+        holds("words on a page", unseen.Writer(d).put(p, lines))
+        alloc again := document.open(d.file.b + write.behind(d.file))
+        append(boxes, [round(v) for v in again.text(again.pages[0]).boxes(0, 1)[0]])
+    }
+    same("the words are where they belong, whatever a page leaves open", [boxes[1], boxes[2]], [boxes[0], boxes[0]])
+    return none
+}
+
+# --- files ------------------------------------------------------------------------------------------------
+
+# Half a file is an error, and what takes the place of a file is as private as that was.
+proc test_files(folder) {
+    alloc l := tcp_listen("127.0.0.1", 0)
+    alloc one := tcp_connect("127.0.0.1", int(str.split(tcp_local(l), ":")[1]))
+    alloc other := tcp_accept(l)
+    # What is closed while there is something to read breaks the connection.
+    tcp_write(one, to_bytes([1]))
+    tcp_poll([other], [], 5000)
+    tcp_write(other, bytes_repeat(7, 5000))
+    tcp_close(other)
+    alloc got := none
+    try { got := length(cmd.rest_of(one)) } except e { got := "an error" }
+    same("a file that can only be read in part", got, "an error")
+    tcp_close(one)
+    tcp_close(l)
+    if env_get("OS") == "Windows_NT" { return none }
+    alloc file := folder + "/private"
+    alloc h := file_open(file, "wb")
+    file_close(h)
+    chmod(file, 0o600)
+    make_link("private", folder + "/link")
+    save.whole(folder + "/link", proc(out) { return out(string_bytes("new")) })
+    same("a link stays one, and private what was", [file_info(folder + "/link", false).kind, file_info(file).mode & 0o777, bytes_to_string(bytes_of(file))], ["link", 0o600, "new"])
     return none
 }
 
@@ -309,6 +393,8 @@ if length(args) > 3 and args[1] == "--random" {
     if is_wanted("others") {
         test_direction()
         test_unseen()
+        test_left_open()
+        test_files(env_get("TMPDIR") ?? "/tmp")
         test_apart(env_get("TMPDIR") ?? "/tmp")
         test_damage(quick ? 40 : 200)
     }
