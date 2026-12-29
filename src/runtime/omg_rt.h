@@ -169,7 +169,9 @@ __asm__(
 #ifdef OMG_COROUTINES
 #ifndef _WIN32
 #include <sys/mman.h>
+#if defined(OMG_UCONTEXT) || !(defined(__aarch64__) || defined(__x86_64__) && !defined(__ILP32__))
 #include <ucontext.h>     /* for processors that omg_switch() is not written for */
+#endif
 #endif
 #ifndef __has_feature
 #define __has_feature(WHAT) 0
@@ -177,6 +179,7 @@ __asm__(
 #if defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)
 #define OMG_ASAN 1
 #include <sanitizer/common_interface_defs.h>
+#include <sanitizer/lsan_interface.h>
 #include <sanitizer/asan_interface.h>
 #endif
 #endif
@@ -5889,50 +5892,83 @@ static int omg_con_typed(void);
 static int omg_con_line_byte(void);
 #endif
 
-/* The next byte of stdin, or EOF. On macOS a program that was stopped while
+/* What was read of the standard input and is unread still. */
+static struct { char *p; size_t at, end, cap; int64_t times; } omg_in;
+
+/* Read some more of it: 0 at the end. On macOS a program that was stopped while
  * it waited for the terminal finds its read broken off when it goes on:
  * that is no end of the input. */
-static int omg_stdin_byte(void) {
+static int omg_in_more(void) {
+    omg_in.times++;
+    if (omg_in.at > 0) {
+        memmove(omg_in.p, omg_in.p + omg_in.at, omg_in.end - omg_in.at);
+        omg_in.end -= omg_in.at;
+        omg_in.at = 0;
+    }
+    if (omg_in.cap - omg_in.end < 32768) {
+        omg_in.cap = omg_in.cap * 2 + 65536;
+        omg_in.p = (char *)realloc(omg_in.p, omg_in.cap);
+        if (!omg_in.p) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
 #ifdef _WIN32
-    if (omg_con_typed()) return omg_con_line_byte();
+    if (omg_con_typed()) {
+        int b = omg_con_line_byte();
+        if (b != EOF) omg_in.p[omg_in.end++] = (char)b;
+        return b != EOF;
+    }
 #endif
     for (;;) {
-        errno = 0;
-        int c = fgetc(stdin);
-        if (c != EOF || !ferror(stdin) || errno != EINTR) return c;
-        clearerr(stdin);
+#ifdef _WIN32
+        int got = _read(0, omg_in.p + omg_in.end, (unsigned)(omg_in.cap - omg_in.end));
+#else
+        ssize_t got = read(0, omg_in.p + omg_in.end, omg_in.cap - omg_in.end);
+#endif
+        if (got > 0) omg_in.end += (size_t)got;
+        if (got >= 0 || errno != EINTR) return got > 0;
     }
 }
 
+/* The next byte of stdin, or EOF. */
+static int omg_stdin_byte(void) {
+    if (omg_in.at == omg_in.end && !omg_in_more()) return EOF;
+    return (unsigned char)omg_in.p[omg_in.at++];
+}
+
+#ifdef OMG_COROUTINES
+static void omg_in_wait(void);
+#endif
+
 /* stdin_readline(): read one line from stdin (no trailing newline).
  * Returns `false` on EOF (same convention as read_file). Used by the
- * OMG-native REPL. */
+ * OMG-native REPL. A line is taken out of the buffer when all of it is there, so
+ * nothing is lost if a task is told to end while it waits for the rest. */
 static Value omg_builtin_stdin_readline(void) {
-    /* Grow buffer dynamically. One byte at a time is simple and portable. */
-    size_t cap = 256, len = 0;
-    char *buf = (char *)malloc(cap);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
-    int c;
-    int saw_anything = 0;
-    while ((c = omg_stdin_byte()) != EOF) {
-        saw_anything = 1;
-        if (c == '\n') break;
-        if (len + 1 >= cap) {
-            cap *= 2;
-            char *nb = (char *)realloc(buf, cap);
-            if (!nb) { free(buf); fprintf(stderr, "out of memory\n"); exit(1); }
-            buf = nb;
+    size_t looked = 0, n, over;
+    int64_t times = omg_in.times;
+    for (;;) {
+        char *from = omg_in.p + omg_in.at;
+        n = omg_in.end - omg_in.at;
+        char *end = n > looked ? (char *)memchr(from + looked, '\n', n - looked) : NULL;
+        over = end != NULL;
+        if (end) { n = (size_t)(end - from); break; }
+        looked = n;
+#ifdef OMG_COROUTINES
+        omg_in_wait();
+        if (omg_in.times != times) {            /* somebody else has read meanwhile */
+            times = omg_in.times;
+            looked = 0;
+            continue;
         }
-        buf[len++] = (char)c;
+#endif
+        if (!omg_in_more()) break;
+        times = omg_in.times;
     }
-    if (!saw_anything) {
-        free(buf);
-        return omg_bool(0);
-    }
+    if (n == 0 && !over) return omg_bool(0);
     /* Strip trailing \r if present (Windows line endings). */
-    if (len > 0 && buf[len - 1] == '\r') len--;
-    buf[len] = 0;
-    return omg_str_take(buf, len);
+    size_t len = n > 0 && omg_in.p[omg_in.at + n - 1] == '\r' ? n - 1 : n;
+    Value line = omg_str_n(omg_in.p + omg_in.at, len);
+    omg_in.at += n + over;
+    return line;
 }
 
 /* === Values as bytes ===================================================
@@ -6400,10 +6436,16 @@ static Value omg_builtin_clock_adjust(Value changes) {
 }
 
 /* sleep_ms(n): pause this process for n ms. Negative / zero is a no-op. */
+#ifdef OMG_COROUTINES
+static int omg_co_sleeps(int64_t ms);
+#endif
 static Value omg_builtin_sleep_ms(Value v) {
     if (v.tag != OMG_INT) omg_panic("TypeError", "sleep_ms() expects an int");
     int64_t n = v.v.i;
     if (n <= 0) return omg_none();
+#ifdef OMG_COROUTINES
+    if (omg_co_sleeps(n)) return omg_none();
+#endif
     omg_os_sleep_ms(n);
     return omg_none();
 }
@@ -8420,6 +8462,7 @@ static Value omg_builtin_env_get(Value name) {
 #ifdef _WIN32
 typedef SOCKET omg_sock_t;
 #define OMG_SOCK_BAD(fd)            ((fd) == INVALID_SOCKET)
+#define OMG_SOCK_NONE               INVALID_SOCKET
 #define omg_sock_close(fd)          closesocket(fd)
 #define omg_sock_read(fd, buf, n)   recv((fd), (char *)(buf), (int)((n) > 0x40000000 ? 0x40000000 : (n)), 0)
 #define omg_sock_write(fd, buf, n)  send((fd), (const char *)(buf), (int)((n) > 0x40000000 ? 0x40000000 : (n)), 0)
@@ -8448,6 +8491,7 @@ static void omg_sock_init(void) {
 #else
 typedef int omg_sock_t;
 #define OMG_SOCK_BAD(fd)            ((fd) < 0)
+#define OMG_SOCK_NONE               (-1)
 #define omg_sock_close(fd)          close(fd)
 #define omg_sock_read(fd, buf, n)   read((fd), (buf), (n))
 /* send, not write: a connection the other side has closed must be an
@@ -8481,35 +8525,132 @@ typedef struct {
     int finished;   /* tcp_finish was called */
     int hops;       /* udp_recv tells the hops as well, and */
     int errors;     /* errors of what was sent are kept (udp_set) */
+    int tasks;      /* its descriptor never waits, though the handle does: omg_no_waiting() */
+    int64_t times;  /* so often was this entry given away before */
 } OmgTcpEntry;
 
-#define OMG_MAX_TCP 4096
+/* The lower 20 bits of a handle say which entry it is, and above them stands how often that was given
+ * away before. So one that was closed is never another that is open. */
+#define OMG_MAX_TCP 65536
+#define OMG_TCP_PLACES 1048576
 #define OMG_SOCK_BASE 65536
 static OmgTcpEntry omg_tcp_table[OMG_MAX_TCP];
+static int omg_tcp_low = 0, omg_tcp_high = 0;    /* none is free below the first, and none was used from the second on */
 
-static int omg_tcp_alloc(omg_sock_t fd, int kind) {
-    for (int i = 0; i < OMG_MAX_TCP; i++) {
+static int64_t omg_tcp_handle(int i) { return OMG_SOCK_BASE + 1 + i + omg_tcp_table[i].times * OMG_TCP_PLACES; }
+
+static int64_t omg_tcp_alloc(omg_sock_t fd, int kind) {
+    for (int i = omg_tcp_low; i < OMG_MAX_TCP; i++) {
         if (!omg_tcp_table[i].used) {
+            int64_t times = omg_tcp_table[i].times;
             memset(&omg_tcp_table[i], 0, sizeof(omg_tcp_table[i]));
             omg_tcp_table[i].fd = fd;
             omg_tcp_table[i].used = 1;
             omg_tcp_table[i].kind = kind;
-            return OMG_SOCK_BASE + i + 1;
+            omg_tcp_table[i].times = times;
+            omg_tcp_table[i].nowait = kind == OMG_H_PTY;    /* until somebody says otherwise */
+            omg_tcp_low = i + 1;
+            if (i >= omg_tcp_high) omg_tcp_high = i + 1;
+            return omg_tcp_handle(i);
         }
     }
     omg_panic("NetError.Limit", "too many open sockets");
     return -1;
 }
 
+/* This entry of the table is free. */
+static void omg_tcp_give(OmgTcpEntry *e) {
+    int i = (int)(e - omg_tcp_table);
+    e->used = 0;
+    e->times++;
+    if (i < omg_tcp_low) omg_tcp_low = i;
+}
+
 static OmgTcpEntry *omg_tcp_get(int64_t handle) {
     int64_t idx = handle - OMG_SOCK_BASE - 1;
-    if (idx < 0 || idx >= OMG_MAX_TCP || !omg_tcp_table[idx].used) return NULL;
+    int64_t times = idx / OMG_TCP_PLACES;
+    if (idx < 0 || (idx %= OMG_TCP_PLACES) >= OMG_MAX_TCP || !omg_tcp_table[idx].used || omg_tcp_table[idx].times != times) return NULL;
     return &omg_tcp_table[idx];
 }
 
+/* --- waiting, in a task and elsewhere ---
+ *
+ * A task (std/tasks) that would have to wait stands still, and others go on. An error that is to
+ * be raised where it waits is not raised in here, where somebody has memory of his own, but by
+ * omg_co_look(), which every builtin calls that got OMG_STOPPED. */
+#define OMG_STOPPED (-4000)
+static int omg_poll_many(const omg_sock_t *socks, const char *other, const char *want, char *ready, int n, int64_t ms, int signals);
+#ifdef OMG_COROUTINES
+static int omg_in_task(void);
+static void omg_co_look(void);
+static void omg_co_owns(void *memory);
+static int omg_co_awaits(omg_sock_t *socks, const char *other, const char *want, char *ready, int n, int64_t ms);
+static void omg_co_closed(omg_sock_t fd, int other);
+#else
+static int omg_in_task(void) { return 0; }
+static void omg_co_look(void) { }
+static void omg_co_owns(void *memory) { (void)memory; }
+static void omg_co_closed(omg_sock_t fd, int other) { (void)fd; (void)other; }
+#endif
+
+/* Wait up to `ms` milliseconds (below 0: for ever) until one of n descriptors can be read (want 1) or
+ * written (2); `other` are those that are no sockets. Sets their `ready`. 1 when there are some, 0
+ * when the time is up, -1 for an error, or OMG_STOPPED. */
+static int omg_wait_many(omg_sock_t *socks, const char *other, const char *want, char *ready, int n, int64_t ms) {
+#ifdef OMG_COROUTINES
+    if (omg_in_task()) return omg_co_awaits(socks, other, want, ready, n, ms);
+#endif
+    return omg_poll_many(socks, other, want, ready, n, ms, 1);
+}
+
+/* The system said that there is nothing to read from fd, or no room to write: wait until there is, or
+ * raise an error. */
+static void omg_stand_by(omg_sock_t fd, int other, int want) {
+    char o = (char)other, w = (char)want, ready = 0;
+    if (omg_wait_many(&fd, &o, &w, &ready, 1, -1) == OMG_STOPPED) omg_co_look();
+}
+
+/* A nap. OMG_STOPPED when the task is to end. */
+static int omg_nap(int64_t ms) {
+    if (omg_in_task()) return omg_wait_many(NULL, NULL, NULL, NULL, 0, ms) == OMG_STOPPED ? OMG_STOPPED : 0;
+    omg_os_sleep_ms(ms);
+    return 0;
+}
+
+static int omg_sock_set_nonblocking(omg_sock_t fd, int on);
+#ifdef _WIN32
+static HANDLE omg_pipe_in(omg_sock_t fd);
+#endif
+
+/* The handle of this entry waits, but its descriptor must not from now on, as this is a task. For
+ * others omg_stand_by() makes up for that. (Windows looks at a pipe before it reads.) */
+static void omg_no_waiting(OmgTcpEntry *e) {
+    if (!omg_in_task() || e->nowait || e->tasks) return;
+    e->tasks = 1;
+#ifdef _WIN32
+    if (!OMG_IS_SOCK(e->kind)) {
+        DWORD mode = PIPE_NOWAIT;
+        if (e->kind == OMG_H_WRITE || e->kind == OMG_H_PTY) SetNamedPipeHandleState(omg_pipe_in(e->fd), &mode, NULL, NULL);
+        return;
+    }
+#endif
+    omg_sock_set_nonblocking(e->fd, 1);
+}
+
+#ifdef OMG_COROUTINES
+static void omg_in_wait(void) {
+#ifdef _WIN32
+    /* A console tells of every key, and not of lines. */
+    if (omg_in_task() && GetFileType(GetStdHandle(STD_INPUT_HANDLE)) != FILE_TYPE_CHAR) omg_stand_by((omg_sock_t)GetStdHandle(STD_INPUT_HANDLE), 1, 1);
+#else
+    if (omg_in_task()) omg_stand_by(0, 1, 1);
+#endif
+}
+#endif
+
 /* A handle for a socket that is a file on this machine. */
 static Value omg_local_socket(omg_sock_t fd, int kind) {
-    int h = omg_tcp_alloc(fd, kind);
+    int64_t h = omg_tcp_alloc(fd, kind);
     omg_tcp_get(h)->local = 1;
     return omg_int((int64_t)h);
 }
@@ -8522,7 +8663,7 @@ static Value omg_local_socket(omg_sock_t fd, int kind) {
 static void omg_local_wait(const OmgTcpEntry *e) {
 #ifdef _WIN32
     WSAPOLLFD one;
-    if (!e->local || e->nowait) return;
+    if (!e->local || e->nowait || e->tasks) return;
     do {
         one.fd = e->fd;
         one.events = POLLRDNORM;
@@ -8897,9 +9038,14 @@ static Value omg_builtin_tcp_accept(Value h) {
     socklen_t peer_len = sizeof(peer);
     fflush(stdout);
     omg_sock_t client_fd;
+    omg_no_waiting(e);
     for (;;) {
         client_fd = accept(e->fd, (struct sockaddr *)&peer, &peer_len);
-        if (!OMG_SOCK_BAD(client_fd) || !OMG_SOCK_EINTR()) break;
+        if (!OMG_SOCK_BAD(client_fd)) break;
+        if (OMG_SOCK_WOULD_BLOCK() && !e->nowait) {
+            omg_stand_by(e->fd, 0, 1);
+            e = omg_sock_get(h.v.i, OMG_H_LISTENER, "tcp_accept");
+        } else if (!OMG_SOCK_EINTR()) break;
     }
     if (OMG_SOCK_BAD(client_fd)) {
         /* A non-blocking listener with nobody waiting. */
@@ -8946,8 +9092,8 @@ static int omg_sock_block(omg_sock_t fd, int wait) {
 #endif
 }
 
-/* connect(), but only until the clock says `end`. 0, or -1 with the
- * reason where OMG_SOCK_ERROR finds it. */
+/* connect(), but only until the clock says `end` (below 0: without a limit), and others go on
+ * meanwhile. 0, or -1 with the reason where OMG_SOCK_ERROR finds it, or OMG_STOPPED. */
 static int omg_connect_until(omg_sock_t fd, const struct sockaddr *addr, int len, int64_t end) {
     if (omg_sock_block(fd, 0) != 0) return -1;
     int r = connect(fd, addr, (socklen_t)len);
@@ -8955,15 +9101,23 @@ static int omg_connect_until(omg_sock_t fd, const struct sockaddr *addr, int len
     if (r != 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
         /* WSAPoll of older systems does not tell about a connection that
          * failed; select does. */
-        int64_t left = end - omg_ticks();
-        if (left < 0) left = 0;
         fd_set done, failed;
-        FD_ZERO(&done);
-        FD_ZERO(&failed);
-        FD_SET(fd, &done);
-        FD_SET(fd, &failed);
-        struct timeval tv = { (long)(left / 1000), (long)(left % 1000 * 1000) };
-        int n = select(0, NULL, &done, &failed, &tv), why = 0, size = sizeof(why);
+        int n, why = 0, size = sizeof(why);
+        for (int nap = 1;;) {
+            int64_t left = end < 0 ? 1000 : end - omg_ticks();
+            if (left < 0) left = 0;
+            int64_t step = omg_in_task() ? 0 : left;
+            FD_ZERO(&done);
+            FD_ZERO(&failed);
+            FD_SET(fd, &done);
+            FD_SET(fd, &failed);
+            struct timeval tv = { (long)(step / 1000), (long)(step % 1000 * 1000) };
+            n = select(0, NULL, &done, &failed, &tv);
+            if (n != 0 || left == 0 || (step > 0 && end >= 0)) break;
+            /* In a task: a look now and then. */
+            if (step == 0 && omg_nap(nap) == OMG_STOPPED) return OMG_STOPPED;
+            if (nap < 10) nap++;
+        }
         if (n > 0 && !FD_ISSET(fd, &failed)) r = 0;
         else {
             if (n == 0) why = WSAETIMEDOUT;
@@ -8973,12 +9127,13 @@ static int omg_connect_until(omg_sock_t fd, const struct sockaddr *addr, int len
     }
 #else
     if (r != 0 && (errno == EINPROGRESS || errno == EINTR)) {
-        struct pollfd p = { fd, POLLOUT, 0 };
+        char other = 0, want = 2, ready = 0;
         int n;
         do {
-            int64_t left = end - omg_ticks();
-            n = poll(&p, 1, left < 0 ? 0 : (int)left);
-        } while (n < 0 && errno == EINTR);
+            int64_t left = end < 0 ? -1 : end - omg_ticks();
+            n = omg_wait_many(&fd, &other, &want, &ready, 1, end >= 0 && left < 0 ? 0 : left);
+            if (n == OMG_STOPPED) return n;
+        } while ((n < 0 && errno == EINTR) || (n == 0 && end < 0));
         int why = 0;
         socklen_t size = sizeof(why);
         if (n == 0) why = ETIMEDOUT;
@@ -9021,13 +9176,18 @@ static Value omg_builtin_tcp_connect3(Value host, Value port, Value ms) {
         }
         fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (OMG_SOCK_BAD(fd)) { why = OMG_SOCK_ERROR(); continue; }
-        if ((limit < 0 ? connect(fd, p->ai_addr, (int)p->ai_addrlen)
-                       : omg_connect_until(fd, p->ai_addr, (int)p->ai_addrlen, end)) == 0) {
+        int got = limit < 0 && !omg_in_task() ? connect(fd, p->ai_addr, (int)p->ai_addrlen)
+                                              : omg_connect_until(fd, p->ai_addr, (int)p->ai_addrlen, limit < 0 ? -1 : end);
+        if (got == 0) {
             connected = 1;
             break;
         }
         why = OMG_SOCK_ERROR();
         omg_sock_close(fd);
+        if (got == OMG_STOPPED) {
+            freeaddrinfo(res);
+            omg_co_look();
+        }
     }
     freeaddrinfo(res);
     if (!connected) {
@@ -9125,7 +9285,7 @@ static int64_t omg_pipe_waiting(omg_sock_t fd) {
  * 0 at the end, -1 for an error, -2 when it would have to wait. */
 static int64_t omg_pipe_read(const OmgTcpEntry *e, void *buf, size_t n) {
 #ifdef _WIN32
-    if (e->nowait && omg_pipe_waiting(e->fd) == 0) return -2;
+    if ((e->nowait || e->tasks) && omg_pipe_waiting(e->fd) == 0) return -2;
     /* In short steps: nothing but a look tells that the program has ended. */
     while (e->kind == OMG_H_PTY && omg_pipe_waiting(e->fd) == 0) Sleep(5);
     DWORD got = 0;
@@ -9151,14 +9311,13 @@ static int64_t omg_pipe_read(const OmgTcpEntry *e, void *buf, size_t n) {
 static int64_t omg_pipe_write(const OmgTcpEntry *e, const unsigned char *buf, size_t n) {
     size_t sent = 0;
 #ifdef _WIN32
-    OmgPty *own = omg_pty_find(e->fd);
-    HANDLE to = own ? own->in : (HANDLE)e->fd;
+    HANDLE to = omg_pipe_in(e->fd);
     while (sent < n) {
         size_t step = n - sent > 0x40000000 ? 0x40000000 : n - sent;
         DWORD wrote = 0;
         if (!WriteFile(to, buf + sent, (DWORD)step, &wrote, NULL)) return -1;
         sent += wrote;
-        if (e->nowait && wrote < step) break;
+        if ((e->nowait || e->tasks) && wrote < step) break;
     }
 #else
     sigset_t only, before;
@@ -9183,6 +9342,14 @@ static int64_t omg_pipe_write(const OmgTcpEntry *e, const unsigned char *buf, si
 #endif
     return (int64_t)sent;
 }
+
+#ifdef _WIN32
+/* Where to write what goes in there. */
+static HANDLE omg_pipe_in(omg_sock_t fd) {
+    OmgPty *own = omg_pty_find(fd);
+    return own ? own->in : (HANDLE)fd;
+}
+#endif
 
 static void omg_pipe_close(omg_sock_t fd) {
 #ifdef _WIN32
@@ -9286,9 +9453,7 @@ static int omg_pty_start(OmgPty *e, wchar_t *cmd, const wchar_t *dir, PROCESS_IN
 }
 
 static Value omg_pty_handle(OmgPty *e) {
-    int h = omg_tcp_alloc((omg_sock_t)e->out, OMG_H_PTY);
-    omg_tcp_get(h)->nowait = 1;
-    return omg_int((int64_t)h);
+    return omg_int(omg_tcp_alloc((omg_sock_t)e->out, OMG_H_PTY));
 }
 
 /* Another size: 0, or the error. */
@@ -9358,8 +9523,9 @@ static Value omg_builtin_pty_close(Value fd_v) {
     if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_close() expects the handle of a terminal");
     OmgTcpEntry *e = omg_pty_entry(fd_v);
     if (e) {
+        omg_co_closed(e->fd, 1);
         omg_pipe_close(e->fd);
-        e->used = 0;
+        omg_tcp_give(e);
     }
     return omg_none();
 }
@@ -9451,8 +9617,9 @@ static Value omg_builtin_pty_close(Value fd_v) {
     if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_close() expects the handle of a terminal");
     if (omg_pty_of(fd_v) >= 0) {
         OmgTcpEntry *e = omg_tcp_get(fd_v.v.i);
+        omg_co_closed(e->fd, 1);
         close(e->fd);
-        e->used = 0;
+        omg_tcp_give(e);
     }
     return omg_none();
 }
@@ -9695,10 +9862,15 @@ static Value omg_builtin_tcp_read(Value h, Value maxbytes) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "tcp_read() expects a handle");
     if (maxbytes.tag != OMG_INT) omg_panic("TypeError", "tcp_read() expects an integer max_bytes");
     if (maxbytes.v.i < 0) omg_panic("ValueError", "tcp_read: max_bytes must be non-negative");
-    OmgTcpEntry e = omg_stream_get(h.v.i, OMG_H_WRITE, "tcp_read");
     /* No system hands out more than this in one go, whatever a program says it would take. */
     size_t cap = maxbytes.v.i > 16777216 ? 16777216 : (size_t)maxbytes.v.i;
+again:;
+    OmgTcpEntry e = omg_stream_get(h.v.i, OMG_H_WRITE, "tcp_read");
     if (cap == 0) return omg_bytes_from("", 0);
+    if (e.kind != OMG_H_FILE && omg_in_task()) {
+        omg_no_waiting(omg_tcp_get(h.v.i));
+        e = *omg_tcp_get(h.v.i);
+    }
     unsigned char *buf = (unsigned char *)malloc(cap);
     if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
     int64_t n;
@@ -9706,6 +9878,10 @@ static Value omg_builtin_tcp_read(Value h, Value maxbytes) {
         n = omg_pipe_read(&e, buf, cap);
         if (n < 0) {
             free(buf);
+            if (n == -2 && !e.nowait) {
+                omg_stand_by(e.fd, 1, 1);
+                goto again;
+            }
             if (n == -2) return omg_bool(0);
             omg_fail_os("NetError", OMG_OS_ERROR(), "tcp_read");
         }
@@ -9715,10 +9891,16 @@ static Value omg_builtin_tcp_read(Value h, Value maxbytes) {
         if (n >= 0 || !OMG_SOCK_EINTR()) break;
     }
     if (n < 0) {
+        int none_yet = OMG_SOCK_WOULD_BLOCK();
+        int why = OMG_SOCK_ERROR();
         free(buf);
+        if (none_yet && !e.nowait) {
+            omg_stand_by(e.fd, 0, 1);
+            goto again;
+        }
         /* A non-blocking socket with nothing to read yet. */
-        if (OMG_SOCK_WOULD_BLOCK()) return omg_bool(0);
-        omg_fail_sock("NetError", OMG_SOCK_ERROR(), "tcp_read");
+        if (none_yet) return omg_bool(0);
+        omg_fail_sock("NetError", why, "tcp_read");
     }
     Value out = omg_bytes_from(buf, (size_t)n);
     free(buf);
@@ -9729,12 +9911,21 @@ static Value omg_builtin_tcp_read(Value h, Value maxbytes) {
  * list of bytes) from byte `offset` on. Returns how many were sent:
  * all of them on a blocking socket, as many as there was room for
  * (possibly none) on a non-blocking one. */
-static Value omg_builtin_tcp_write3(Value h, Value data, Value offset) {
+static int64_t omg_tcp_length(Value data) {
+    return data.tag == OMG_STR ? (int64_t)data.v.s->len : data.tag == OMG_BYTES ? (int64_t)data.v.y->len : (int64_t)data.v.l->len;
+}
+
+static Value omg_tcp_send(Value h, Value data, Value offset, OmgTcpEntry *how) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "tcp_write() expects a handle");
     if (offset.tag != OMG_INT) {
         omg_panic("TypeError", "tcp_write() expects (handle: int, data: str | [int], offset: int)");
     }
     OmgTcpEntry e = omg_stream_get(h.v.i, OMG_H_READ, "tcp_write");
+    if (e.kind != OMG_H_FILE && omg_in_task()) {
+        omg_no_waiting(omg_tcp_get(h.v.i));
+        e = *omg_tcp_get(h.v.i);
+    }
+    *how = e;
 
     const unsigned char *buf = NULL;
     size_t len = 0;
@@ -9793,6 +9984,19 @@ static Value omg_builtin_tcp_write3(Value h, Value data, Value offset) {
     return omg_int((int64_t)total);
 }
 
+static Value omg_builtin_tcp_write3(Value h, Value data, Value offset) {
+    OmgTcpEntry e;
+    Value sent = omg_tcp_send(h, data, offset, &e);
+    if (e.kind == OMG_H_FILE || e.nowait) return sent;
+    /* (Who else has the list can make it shorter meanwhile.) */
+    while (sent.v.i < omg_tcp_length(data) - offset.v.i) {
+        omg_stand_by(e.fd, !OMG_IS_SOCK(e.kind), 2);
+        if (offset.v.i + sent.v.i > omg_tcp_length(data)) break;
+        sent.v.i += omg_tcp_send(h, data, omg_int(offset.v.i + sent.v.i), &e).v.i;
+    }
+    return sent;
+}
+
 static Value omg_builtin_tcp_write(Value h, Value data) {
     return omg_builtin_tcp_write3(h, data, omg_int(0));
 }
@@ -9801,9 +10005,10 @@ static Value omg_builtin_tcp_close(Value h) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "tcp_close() expects a handle");
     OmgTcpEntry *e = omg_tcp_get(h.v.i);
     if (!e) omg_panic("ValueError", "invalid tcp handle");
+    omg_co_closed(e->fd, !OMG_IS_SOCK(e->kind));
     if (!OMG_IS_SOCK(e->kind)) omg_pipe_close(e->fd);
     else omg_sock_close(e->fd);
-    e->used = 0;
+    omg_tcp_give(e);
     return omg_none();
 }
 
@@ -9840,6 +10045,7 @@ static Value omg_builtin_tcp_nonblocking(Value h, Value on) {
             omg_fail_os("NetError", OMG_OS_ERROR(), "tcp_nonblocking");
         }
         e->nowait = omg_truthy(on);
+        e->tasks = 0;
         return omg_none();
     }
 #endif
@@ -9847,6 +10053,7 @@ static Value omg_builtin_tcp_nonblocking(Value h, Value on) {
         omg_fail_sock("NetError", OMG_SOCK_ERROR(), "tcp_nonblocking");
     }
     e->nowait = omg_truthy(on);
+    e->tasks = 0;
     return omg_none();
 }
 
@@ -10147,43 +10354,15 @@ static Value omg_builtin_audio_close(Value a) {
 #include OMG_SDL2_HAL
 #endif
 
-/* tcp_poll(reads, writes, timeout_ms): wait until a handle in `reads`
- * has something to take (data, the end of the stream, or for a
- * listener a connection), or one in `writes` has room to send, or the
- * time is up. They can be sockets, pipes, open files and terminals that
- * the program made. A negative timeout waits without limit; 0 only looks.
- * Returns [readable, writable], the handles that are ready in the
- * order given. A socket in trouble counts as ready, so that the read
- * or write that follows finds out. Ends early when the program is
- * interrupted (see interrupted()). */
-static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
-    if (reads.tag != OMG_LIST || writes.tag != OMG_LIST || timeout.tag != OMG_INT) {
-        omg_panic("TypeError", "tcp_poll() expects (reads: [int], writes: [int], timeout_ms: int)");
-    }
-    int nr = (int)reads.v.l->len, nw = (int)writes.v.l->len, n = nr + nw;
-    omg_sock_t *socks = (omg_sock_t *)malloc(sizeof(omg_sock_t) * (size_t)(n + 1));
-    char *other = (char *)calloc((size_t)n + 1, 1);     /* not a socket */
-    char *ready = (char *)calloc((size_t)n + 1, 1);
-    if (!socks || !other || !ready) { fprintf(stderr, "out of memory\n"); exit(1); }
-    for (int i = 0; i < n; i++) {
-        Value v = i < nr ? reads.v.l->items[i] : writes.v.l->items[i - nr];
-        OmgTcpEntry *e = v.tag == OMG_INT ? omg_tcp_get(v.v.i) : NULL;
-        if (!e && v.tag == OMG_INT && omg_file_get(v.v.i)) {
-            socks[i] = omg_stream_get(v.v.i, -1, "tcp_poll").fd;
-            other[i] = 1;
-            continue;
-        }
-        if (!e) {
-            free(socks); free(other); free(ready);
-            omg_panic("ValueError", "tcp_poll: invalid tcp handle");
-        }
-        socks[i] = e->fd;
-        other[i] = !OMG_IS_SOCK(e->kind);
-    }
-    fflush(stdout);
-    int64_t left = timeout.v.i;
-    if (left > 2147483647) left = 2147483647;
+/* omg_wait_many(), but the whole program waits. One that was closed meanwhile (OMG_SOCK_BAD) is
+ * ready: whoever uses it finds out. */
+static int omg_poll_many(const omg_sock_t *socks, const char *other, const char *want, char *ready, int n, int64_t ms, int signals) {
+    int lost = 0, some_ready = 0;
+    for (int i = 0; i < n; i++) lost += ready[i] = OMG_SOCK_BAD(socks[i]);
+    if (lost) return lost;
+    if (ms > 2147483647) ms = 2147483647;
 #ifdef _WIN32
+    (void)signals;
     /* select() with sets sized for this call: an fd_set is a count and
      * an array, and Winsock reads as many entries as the count says. */
     size_t set_bytes = sizeof(u_int) * 2 + sizeof(SOCKET) * (size_t)(n + 1);
@@ -10192,11 +10371,11 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
     LONG seen = omg_interrupt_count;
     int others = 0, nap = 1;
     for (int i = 0; i < n; i++) others += other[i];
-    int64_t until = left > 0 ? omg_ticks() + left : 0;
+    int64_t until = ms > 0 ? omg_ticks() + ms : 0;
     for (;;) {
         /* Nothing wakes select when the user presses Ctrl-C, so once
          * the program listens for that the wait goes in short steps. */
-        int64_t step = left;
+        int64_t step = ms;
         if (omg_interrupt_armed && (step < 0 || step > 100)) step = 100;
         int got = 0, found = 0;
         if (others > 0) {
@@ -10205,7 +10384,7 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
             for (int i = 0; i < n; i++) {
                 if (!other[i]) continue;
                 HANDLE h = (HANDLE)socks[i];
-                DWORD kind = i < nr ? GetFileType(h) : 0;
+                DWORD kind = want[i] == 1 ? GetFileType(h) : 0;
                 if (kind == FILE_TYPE_PIPE) ready[i] = omg_pipe_waiting(socks[i]) != 0;
                 else if (kind == FILE_TYPE_CHAR) ready[i] = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
                 else ready[i] = 1;
@@ -10221,7 +10400,7 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
             rs->fd_count = 0; ws->fd_count = 0; es->fd_count = 0;
             for (int i = 0; i < n; i++) {
                 if (other[i]) continue;
-                if (i < nr) rs->fd_array[rs->fd_count++] = socks[i];
+                if (want[i] == 1) rs->fd_array[rs->fd_count++] = socks[i];
                 else ws->fd_array[ws->fd_count++] = socks[i];
                 es->fd_array[es->fd_count++] = socks[i];
             }
@@ -10230,13 +10409,15 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
             tv.tv_usec = (long)((step % 1000) * 1000);
             got = select(0, rs, ws, es, step < 0 ? NULL : &tv);
             if (got < 0) {
-                free(rs); free(ws); free(es); free(socks); free(other); free(ready);
-                omg_fail_sock("NetError", OMG_SOCK_ERROR(), "tcp_poll");
+                int why = WSAGetLastError();
+                free(rs); free(ws); free(es);
+                WSASetLastError(why);
+                return -1;
             }
             if (got > 0) {
                 for (int i = 0; i < n; i++) {
                     if (other[i]) continue;
-                    fd_set *set = i < nr ? rs : ws;
+                    fd_set *set = want[i] == 1 ? rs : ws;
                     for (u_int k = 0; k < set->fd_count; k++) if (set->fd_array[k] == socks[i]) ready[i] = 1;
                     for (u_int k = 0; k < es->fd_count; k++) if (es->fd_array[k] == socks[i]) ready[i] = 1;
                 }
@@ -10245,43 +10426,93 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
         }
         if (found > 0) break;
         if (omg_interrupt_count != seen) break;
-        if (left >= 0) {
-            left = until - omg_ticks();         /* a nap can take longer than it should */
-            if (left <= 0) break;
+        if (ms >= 0) {
+            ms = until - omg_ticks();         /* a nap can take longer than it should */
+            if (ms <= 0) break;
         }
     }
     free(rs); free(ws); free(es);
 #else
-    struct pollfd *fds = (struct pollfd *)calloc((size_t)n + 1, sizeof(struct pollfd));
+    (void)other;
+    struct pollfd some[8], *fds = some;
+    if (n > 7) fds = (struct pollfd *)malloc(((size_t)n + 1) * sizeof(struct pollfd));
     if (!fds) { fprintf(stderr, "out of memory\n"); exit(1); }
     for (int i = 0; i < n; i++) {
         fds[i].fd = socks[i];
-        fds[i].events = i < nr ? POLLIN : POLLOUT;
+        fds[i].events = want[i] == 1 ? POLLIN : POLLOUT;
+        fds[i].revents = 0;
     }
-    /* A signal that the program counts ends the wait. */
-    fds[n].fd = omg_sig_pipe[0];        /* below zero, it is left out */
+    /* A signal that the program counts ends the wait, but in a program with tasks one task
+     * looks for that, and the others wait on. */
+    fds[n].fd = signals ? omg_sig_pipe[0] : -1;     /* below zero, it is left out */
     fds[n].events = POLLIN;
-    int got = poll(fds, (nfds_t)n + 1, left < 0 ? -1 : (int)left);
-    if (got < 0 && errno != EINTR) {
-        free(fds); free(socks); free(other); free(ready);
-        omg_fail("NetError", errno, "tcp_poll");
+    fds[n].revents = 0;
+    int got = poll(fds, (nfds_t)n + 1, ms < 0 ? -1 : (int)ms), why = errno;
+    for (int i = 0; got > 0 && i < n; i++) {
+        if (fds[i].revents & (fds[i].events | POLLERR | POLLHUP | POLLNVAL)) ready[i] = 1;
     }
-    if (got > 0) {
-        for (int i = 0; i < n; i++) {
-            if (fds[i].revents & (fds[i].events | POLLERR | POLLHUP | POLLNVAL)) ready[i] = 1;
-        }
-    }
-    free(fds);
+    if (fds != some) free(fds);
+    errno = why;
+    if (got < 0 && why != EINTR) return -1;
 #endif
+    for (int i = 0; i < n; i++) some_ready += ready[i];
+    return some_ready;
+}
+
+/* tcp_poll(reads, writes, timeout_ms): wait until a handle in `reads`
+ * has something to take (data, the end of the stream, or for a
+ * listener a connection), or one in `writes` has room to send, or the
+ * time is up. They can be sockets, pipes, open files and terminals that
+ * the program made. A negative timeout waits without limit; 0 only looks.
+ * Returns [readable, writable], the handles that are ready in the
+ * order given. A socket in trouble counts as ready, so that the read
+ * or write that follows finds out. Ends early when the program is
+ * interrupted (see interrupted()). */
+static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
+    if (reads.tag != OMG_LIST || writes.tag != OMG_LIST || timeout.tag != OMG_INT) {
+        omg_panic("TypeError", "tcp_poll() expects (reads: [int], writes: [int], timeout_ms: int)");
+    }
+    int nr = (int)reads.v.l->len, nw = (int)writes.v.l->len, n = nr + nw;
+    size_t room = (size_t)n + 1;
+    /* With the handles themselves: another task can change the lists meanwhile. */
+    int64_t *handles = (int64_t *)calloc(room, sizeof(int64_t) + sizeof(omg_sock_t) + 3);
+    if (!handles) { fprintf(stderr, "out of memory\n"); exit(1); }
+    omg_sock_t *socks = (omg_sock_t *)(handles + room);
+    char *other = (char *)(socks + room);               /* not a socket */
+    char *want = other + room, *ready = want + room;
+    for (int i = 0; i < n; i++) {
+        Value v = i < nr ? reads.v.l->items[i] : writes.v.l->items[i - nr];
+        OmgTcpEntry *e = v.tag == OMG_INT ? omg_tcp_get(v.v.i) : NULL;
+        want[i] = i < nr ? 1 : 2;
+        if (!e && v.tag == OMG_INT && omg_file_get(v.v.i)) {
+            handles[i] = v.v.i;
+            socks[i] = omg_stream_get(v.v.i, -1, "tcp_poll").fd;
+            other[i] = 1;
+            continue;
+        }
+        if (!e) {
+            free(handles);
+            omg_panic("ValueError", "tcp_poll: invalid tcp handle");
+        }
+        handles[i] = v.v.i;
+        socks[i] = e->fd;
+        other[i] = !OMG_IS_SOCK(e->kind);
+    }
+    fflush(stdout);
+    omg_co_owns(handles);
+    int got = omg_wait_many(socks, other, want, ready, n, timeout.v.i);
+    omg_co_owns(NULL);
+    if (got < 0) {
+        int why = OMG_SOCK_ERROR();
+        free(handles);
+        if (got == OMG_STOPPED) omg_co_look();
+        omg_fail_sock("NetError", why, "tcp_poll");
+    }
     Value readable, writable, out;
     readable.tag = OMG_LIST; readable.v.l = omg_list_alloc(4);
     writable.tag = OMG_LIST; writable.v.l = omg_list_alloc(4);
-    for (int i = 0; i < n; i++) {
-        if (!ready[i]) continue;
-        if (i < nr) omg_list_push(readable.v.l, reads.v.l->items[i]);
-        else omg_list_push(writable.v.l, writes.v.l->items[i - nr]);
-    }
-    free(socks); free(other); free(ready);
+    for (int i = 0; i < n; i++) if (ready[i]) omg_list_push(i < nr ? readable.v.l : writable.v.l, omg_int(handles[i]));
+    free(handles);
     out.tag = OMG_LIST; out.v.l = omg_list_alloc(2);
     omg_list_push(out.v.l, readable);
     omg_list_push(out.v.l, writable);
@@ -10696,15 +10927,25 @@ static Value omg_builtin_udp_recv(Value h, Value timeout) {
         int64_t step = left;
         if (omg_interrupt_armed && (step < 0 || step > 100)) step = 100;
         if (step > 2147483647) step = 2147483647;
-        WSAPOLLFD one;
-        one.fd = e->fd;
-        one.events = POLLRDNORM;
-        one.revents = 0;
-        int got = WSAPoll(&one, 1, step < 0 ? -1 : (int)step);
+        int got;
+        if (omg_in_task()) {
+            char other = 0, want = 1, ready = 0;
+            omg_sock_t fd = e->fd;
+            omg_no_waiting(e);
+            got = omg_wait_many(&fd, &other, &want, &ready, 1, left);
+            if (got == OMG_STOPPED) omg_co_look();
+            e = omg_udp_get(h, "udp_recv");
+        } else {
+            WSAPOLLFD one;
+            one.fd = e->fd;
+            one.events = POLLRDNORM;
+            one.revents = 0;
+            got = WSAPoll(&one, 1, step < 0 ? -1 : (int)step);
+        }
         if (got != 0) {
             n = recvfrom(e->fd, (char *)buf, (int)most, 0, (struct sockaddr *)&from, &from_len);
-            /* Nobody wanted what this socket sent before. */
-            if (n < 0 && WSAGetLastError() == WSAECONNRESET) got = 0;
+            /* Nobody wanted what this socket sent before, or another task has it. */
+            if (n < 0 && (WSAGetLastError() == WSAECONNRESET || WSAGetLastError() == WSAEWOULDBLOCK)) got = 0;
         }
         if (got == 0) n = -2;
         else if (n < 0) n = -1;
@@ -10718,7 +10959,16 @@ static Value omg_builtin_udp_recv(Value h, Value timeout) {
         while (n < 0 && errno == EINTR);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) n = -2;
         if (n < 0 && e->errors && (n == -1 || woken)) return omg_none();
-        if (n == -2 && left != 0) {
+        if (n == -2 && left != 0 && omg_in_task()) {
+            char other = 0, want = 1, ready = 0;
+            omg_sock_t fd = e->fd;
+            int got = omg_wait_many(&fd, &other, &want, &ready, 1, left);
+            if (got == OMG_STOPPED) omg_co_look();
+            e = omg_udp_get(h, "udp_recv");
+            if (got < 0) omg_fail("NetError", errno, "udp_recv");
+            woken = got > 0;
+            if (woken) continue;
+        } else if (n == -2 && left != 0) {
             struct pollfd fds[2];
             fds[0].fd = e->fd;
             fds[0].events = POLLIN;
@@ -10793,6 +11043,10 @@ static void omg_kids_clear(void) {
 }
 #endif
 
+#ifdef OMG_COROUTINES
+static void omg_co_forked(void);
+#endif
+
 /* fork() — POSIX fork. Returns 0 in the child and the child's PID in
  * the parent (or panics on failure). */
 static Value omg_builtin_fork(void) {
@@ -10822,9 +11076,32 @@ static Value omg_builtin_fork(void) {
             omg_sig_pipe[0] = omg_sig_pipe[1] = -1;
             omg_sig_pipe_make();
         }
+#ifdef OMG_COROUTINES
+        omg_co_forked();
+#endif
     }
     return omg_int((int64_t)pid);
 #endif
+}
+
+/* fork(keep): of its sockets and pipes the copy has only those of the list
+ * `keep`; the others are closed there. */
+static Value omg_builtin_fork1(Value keep) {
+    if (keep.tag != OMG_LIST) omg_panic("TypeError", "fork() expects a list of handles");
+    for (size_t i = 0; i < keep.v.l->len; i++) {
+        Value h = keep.v.l->items[i];
+        if (h.tag != OMG_INT) omg_panic("TypeError", "fork() expects a list of handles");
+        if (!omg_tcp_get(h.v.i)) omg_panic("ValueError", "fork: invalid tcp handle");
+    }
+    Value pid = omg_builtin_fork();
+    if (pid.v.i != 0) return pid;
+    for (int k = 0; k < omg_tcp_high; k++) {
+        if (!omg_tcp_table[k].used) continue;
+        int kept = 0;
+        for (size_t i = 0; i < keep.v.l->len && !kept; i++) kept = keep.v.l->items[i].v.i == omg_tcp_handle(k);
+        if (!kept) omg_builtin_tcp_close(omg_int(omg_tcp_handle(k)));
+    }
+    return pid;
 }
 
 /* === Programs with streams of their own ================================== */
@@ -11850,11 +12127,13 @@ static Value omg_builtin_process_limit3(Value name, Value now, Value most) {
     return omg_limit(name, &now, &most);
 }
 
+static void omg_no_proc(const char *what) {
+    omg_panicf("ValueError", "%s: no such process, or its exit code was already given", what);
+}
+
 static int omg_proc_get(Value h, const char *what) {
     int64_t i = h.v.i - OMG_PROC_BASE - 1;
-    if (i < 0 || i >= OMG_MAX_PROCS || !omg_proc_table[i].used) {
-        omg_panicf("ValueError", "%s: no such process, or its exit code was already given", what);
-    }
+    if (i < 0 || i >= OMG_MAX_PROCS || !omg_proc_table[i].used) omg_no_proc(what);
     return (int)i;
 }
 
@@ -11868,8 +12147,20 @@ typedef enum { OMG_HAS_ENDED, OMG_WAS_KILLED, OMG_HAS_STOPPED, OMG_HAS_CONTINUED
 static int omg_proc_wait(int i, int64_t left, int all, OmgHappened *what, int64_t *number, const char *who) {
     fflush(stdout);
 #ifdef _WIN32
-    (void)all; (void)who;
+    (void)all;
     HANDLE p = omg_proc_table[i].p;
+    if (omg_in_task()) {                /* a look now and then, and others go on */
+        int64_t end = left > 0 ? omg_ticks() + left : 0;
+        for (int nap = 1; WaitForSingleObject(p, 0) == WAIT_TIMEOUT;) {
+            if (left == 0) return 0;
+            if (left > 0 && nap > left) nap = (int)left;
+            if (omg_nap(nap) == OMG_STOPPED) omg_co_look();
+            if (!omg_proc_table[i].used || omg_proc_table[i].p != p) omg_no_proc(who);
+            if (left > 0) left = end - omg_ticks();
+            if (left < 0 && end > 0) left = 0;
+            if (nap < 8) nap *= 2;
+        }
+    }
     DWORD r = WaitForSingleObject(p, left < 0 ? INFINITE : left > 0xFFFFFFFE ? 0xFFFFFFFE : (DWORD)left);
     if (r == WAIT_TIMEOUT) return 0;
     DWORD got = 0;
@@ -11881,19 +12172,24 @@ static int omg_proc_wait(int i, int64_t left, int all, OmgHappened *what, int64_
     int status = 0;
     /* By the clock: a nap can take much longer than it should. */
     int64_t until = left > 0 ? omg_ticks() + left : 0;
+    pid_t p = omg_proc_table[i].p;
+    int task = omg_in_task();
     for (int nap = 1;;) {
-        pid_t r = waitpid(omg_proc_table[i].p, &status, (left >= 0 ? WNOHANG : 0) | (all ? WUNTRACED | WCONTINUED : 0));
-        if (r == omg_proc_table[i].p) break;
+        pid_t r = waitpid(p, &status, (left >= 0 || task ? WNOHANG : 0) | (all ? WUNTRACED | WCONTINUED : 0));
+        if (r == p) break;
         if (r < 0 && errno != EINTR) {
             omg_proc_table[i].used = 0;
             omg_fail("ProcessError", errno, "%s", who);
         }
-        if (left < 0) continue;
+        if (left < 0 && !task) continue;
         if (left == 0) return 0;
-        if (nap > left) nap = (int)left;
-        omg_os_sleep_ms(nap);
-        left = until - omg_ticks();
-        if (left < 0) left = 0;
+        if (left > 0 && nap > left) nap = (int)left;
+        if (omg_nap(nap) == OMG_STOPPED) omg_co_look();
+        if (!omg_proc_table[i].used || omg_proc_table[i].p != p) omg_no_proc(who);      /* another task was told */
+        if (left > 0) {
+            left = until - omg_ticks();
+            if (left < 0) left = 0;
+        }
         if (nap < 8) nap *= 2;
     }
     if (WIFCONTINUED(status))     { *what = OMG_HAS_CONTINUED; *number = SIGCONT; }
@@ -13377,6 +13673,12 @@ typedef struct OmgCo {
     int state;
     int left;                   /* it stood still, and will never go on */
     int is_task;
+    /* What it waits for: the arrays of whoever waits, who stands still as long. */
+    omg_sock_t *socks;
+    const char *other, *want;
+    int waits;                  /* so many; 0 when it is not in the list of those that wait */
+    struct OmgCo *wait_next, *wait_before;
+    void *owns;                 /* memory of the builtin that waits, for when it never goes on */
     /* The variables of the runtime that belong to a stack, while another one runs. */
     Value *rows, *rows_end;
     OmgBlock *blocks;
@@ -13485,6 +13787,10 @@ static void omg_stack_new(OmgCo *c) {
         if (p == (char *)MAP_FAILED) { fprintf(stderr, "out of memory\n"); exit(1); }
 #ifdef MADV_NOHUGEPAGE
         madvise(p, size * n, MADV_NOHUGEPAGE);  /* the first word would cost 2 MiB */
+#endif
+#if defined(OMG_ASAN) && defined(__linux__)
+        /* What only a coroutine holds that stands still at the end is no leak. */
+        __lsan_register_root_region(p, size * n);
 #endif
         while (n-- > 0) {
             *(char **)(p + n * size) = omg_stacks;
@@ -13688,6 +13994,8 @@ static OmgCo *omg_co_of(Value v, const char *what) {
     return (OmgCo *)v.v.c->captured;
 }
 
+static OmgClosure *omg_co_copied;    /* after fork(), in the copy, the task that called it */
+
 /* Go on with it, with a value for the co_rest() at which it stands or an error to be
  * raised there; both are given away. True when it stands still once more, false when it
  * has ended. */
@@ -13725,6 +14033,10 @@ static Value omg_co_run(OmgCo *c, Value value, OmgStr *fail) {
     int more = c->state == OMG_CO_RESTS;
     if (!more) omg_stack_free(c);
     omg_dec(shell);
+    if (omg_co_copied == shell.v.c) {
+        omg_co_copied = NULL;
+        return omg_int(more);
+    }
     return omg_bool(more);
 }
 
@@ -13742,12 +14054,18 @@ static Value omg_builtin_co_fail(Value of, Value text) {
     return omg_co_run(c, omg_none(), text.v.s);
 }
 
-static Value omg_builtin_co_value(Value of) {
+static Value omg_builtin_co_value_2(Value of, Value more) {
     OmgCo *c = omg_co_of(of, "co_value");
     Value v = c->holds[OMG_CO_VALUE];
     if (c->state == OMG_CO_RUNS) omg_panic("RuntimeError", "this coroutine runs, and has no value yet");
+    if (more.tag != OMG_STR && more.tag != OMG_NONE) omg_panic("TypeError", "co_value() expects a string");
     omg_inc(v);
     if (c->state == OMG_CO_FAILED) {
+        if (more.tag == OMG_STR) {
+            Value whole = omg_str_concat(v, more);
+            omg_dec(v);
+            v = whole;
+        }
         if (c->trail.tag == OMG_BYTES) {
             omg_builtin_error_trail_back(v, c->trail);
             omg_again = OMG_AGAIN_HERE;
@@ -13756,6 +14074,7 @@ static Value omg_builtin_co_value(Value of) {
     }
     return v;
 }
+static Value omg_builtin_co_value_1(Value of) { return omg_builtin_co_value_2(of, omg_none()); }
 
 /* After standing still: the error that is to be raised here, or the value that co_run()
  * was given. Whoever waited takes over its count. */
@@ -13783,14 +14102,14 @@ static Value omg_builtin_co_rest(Value value) {
     return omg_co_back(c);
 }
 
-/* Can the task that runs be left standing here? */
-static void omg_co_check(void) {
+/* Can the task that runs not be left standing here? */
+static int omg_co_held_here(void) {
     int held = omg_co_held;
     for (OmgCo *c = omg_co_now; !held && c != omg_co_task;) {
         c = c->back;
         held = c->held;
     }
-    if (held) omg_panic("RuntimeError", OMG_CO_HELD_TEXT);
+    return held;
 }
 
 /* The task stands still. `until` is for whoever runs it. */
@@ -13806,9 +14125,175 @@ static OmgCo *omg_co_pause(Value until) {
 
 static Value omg_builtin_co_wait(Value until) {
     if (!omg_co_task) omg_panic("RuntimeError", "co_wait() outside of a task");
-    omg_co_check();
+    if (omg_co_held_here()) omg_panic("RuntimeError", OMG_CO_HELD_TEXT);
     omg_inc(until);
     return omg_co_back(omg_co_pause(until));
+}
+
+/* --- waiting for the system ---
+ * All tasks that wait for files are in one list, and co_ready() asks the system about all
+ * of them. */
+static OmgCo *omg_waiting = NULL, *omg_waiting_last = NULL;
+static int omg_waiting_n = 0;           /* so many things */
+static Value omg_co_can_go = { 0 };     /* the owners of those that can go on, a list, or no list */
+
+static int omg_in_task(void) { return omg_co_task != NULL; }
+static void omg_co_owns(void *memory) { if (omg_co_task) omg_co_task->owns = memory; }
+
+static void omg_co_look(void) {
+    OmgCo *c = omg_co_task;
+    if (!c || !c->fail) return;
+    OmgStr *text = c->fail;
+    c->fail = NULL;
+    omg_throw(text);
+}
+
+static void omg_co_waits_over(OmgCo *c) {
+    if (c->wait_before) c->wait_before->wait_next = c->wait_next; else omg_waiting = c->wait_next;
+    if (c->wait_next) c->wait_next->wait_before = c->wait_before; else omg_waiting_last = c->wait_before;
+    omg_waiting_n -= c->waits;
+    c->waits = 0;
+    Value shell;
+    shell.tag = OMG_CLOSURE;
+    shell.v.c = c->shell;
+    omg_dec(shell);
+}
+
+/* Stand still until one of these can be read or written, or until a moment (below 0: for ever). */
+static int omg_co_stands(omg_sock_t *socks, const char *other, const char *want, int n, int64_t until) {
+    OmgCo *c = omg_co_task;
+    if (omg_co_held_here()) {
+        Value text = omg_str("RuntimeError: " OMG_CO_HELD_TEXT);
+        c->fail = text.v.s;
+        return OMG_STOPPED;
+    }
+    if (n > 0) {
+        c->socks = socks;
+        c->other = other;
+        c->want = want;
+        c->waits = n;
+        c->wait_next = NULL;
+        c->wait_before = omg_waiting_last;
+        if (omg_waiting_last) omg_waiting_last->wait_next = c; else omg_waiting = c;
+        omg_waiting_last = c;
+        omg_waiting_n += n;
+        Value shell;
+        shell.tag = OMG_CLOSURE;
+        shell.v.c = c->shell;
+        omg_inc(shell);                 /* who waits is in use */
+    }
+    omg_co_pause(omg_int(until));
+    if (c->waits) omg_co_waits_over(c);
+    omg_assign(&c->holds[OMG_CO_VALUE], omg_none());
+    return c->fail ? OMG_STOPPED : 0;
+}
+
+/* omg_wait_many() in a task. */
+static int omg_co_awaits(omg_sock_t *socks, const char *other, const char *want, char *ready, int n, int64_t ms) {
+    int r = n > 0 ? omg_poll_many(socks, other, want, ready, n, 0, 0) : 0;
+    if (r != 0 || ms == 0) return r;
+    int64_t until = ms < 0 ? -1 : omg_ticks() + ms;
+    for (;;) {
+        if (omg_co_stands(socks, other, want, n, until) == OMG_STOPPED) return OMG_STOPPED;
+        if (n > 0) r = omg_poll_many(socks, other, want, ready, n, 0, 0);
+        if (r != 0 || (until >= 0 && omg_ticks() >= until)) return r;
+    }
+}
+
+/* Task c can go on. */
+static void omg_co_can(OmgCo *c) {
+    if (omg_co_can_go.tag != OMG_LIST) omg_co_can_go = omg_list_new();
+    omg_inc(c->holds[OMG_CO_OWNER]);
+    omg_list_push(omg_co_can_go.v.l, c->holds[OMG_CO_OWNER]);
+    omg_co_waits_over(c);
+}
+
+/* This one is closed now. Its number can be that of another file soon, and who waits for it
+ * goes on and finds out. */
+static void omg_co_closed(omg_sock_t fd, int other) {
+    for (OmgCo *c = omg_waiting, *next; c; c = next) {
+        int lost = 0;
+        next = c->wait_next;
+        for (int i = 0; i < c->waits; i++) {
+            if (c->socks[i] != fd || c->other[i] != other) continue;
+            c->socks[i] = OMG_SOCK_NONE;
+            lost = 1;
+        }
+        if (lost) omg_co_can(c);
+    }
+}
+
+/* fork() was called in a task, and this is the copy. Nobody else goes on in it, and nobody waits
+ * for them. The task stands still at once, and
+ * co_run() gives 1 instead of true, which tells whoever runs the tasks before the copy does
+ * anything. (On top of a call of C it cannot; then that is so the next time.) */
+static void omg_co_forked(void) {
+    while (omg_waiting) omg_co_waits_over(omg_waiting);
+    omg_dec(omg_co_can_go);
+    omg_co_can_go = omg_none();
+    if (!omg_co_task) return;
+    omg_co_copied = omg_co_task->shell;
+    if (!omg_co_held_here()) omg_dec(omg_co_back(omg_co_pause(omg_int(0))));
+}
+
+/* In a task others go on while it sleeps. */
+static int omg_co_sleeps(int64_t ms) {
+    if (!omg_co_task) return 0;
+    omg_dec(omg_builtin_co_wait(omg_int(omg_builtin_clock_ms().v.i + ms)));
+    return 1;
+}
+
+/* co_ready(ms): waits up to so many milliseconds (below 0: for ever) for what tasks wait
+ * for, and gives the owners of those that can go on; none when nobody waits for anything
+ * and that would be for ever. */
+static Value omg_builtin_co_ready(Value ms) {
+    if (ms.tag != OMG_INT) omg_panic("TypeError", "co_ready() expects milliseconds");
+    if (omg_co_task) omg_panic("RuntimeError", "co_ready() in a task");
+    if (!omg_waiting && omg_co_can_go.tag != OMG_LIST) {
+        if (ms.v.i < 0) return omg_none();
+        fflush(stdout);
+        if (ms.v.i > 0) omg_os_sleep_ms(ms.v.i);
+        return omg_list_new();
+    }
+    if (omg_waiting) {
+        static omg_sock_t *socks = NULL;
+        static char *other, *want, *ready;
+        static int room = 0;
+        int n = 0;
+        if (omg_waiting_n > room) {
+            room = omg_waiting_n * 2 + 64;
+            free(socks);
+            socks = (omg_sock_t *)malloc((size_t)room * (sizeof(omg_sock_t) + 3));
+            if (!socks) { fprintf(stderr, "out of memory\n"); exit(1); }
+            other = (char *)(socks + room);
+            want = other + room;
+            ready = want + room;
+        }
+        for (OmgCo *c = omg_waiting; c; c = c->wait_next) {
+            memcpy(socks + n, c->socks, (size_t)c->waits * sizeof(omg_sock_t));
+            memcpy(other + n, c->other, (size_t)c->waits);
+            memcpy(want + n, c->want, (size_t)c->waits);
+            n += c->waits;
+        }
+        int wait = omg_co_can_go.tag != OMG_LIST && ms.v.i != 0;
+        if (wait) fflush(stdout);
+        if (omg_poll_many(socks, other, want, ready, n, wait ? ms.v.i : 0, 0) < 0) {
+            /* Each finds out for itself what is wrong. */
+            if (wait) omg_os_sleep_ms(1);
+            memset(ready, 1, (size_t)n);
+        }
+        n = 0;
+        for (OmgCo *c = omg_waiting, *next; c; c = next) {
+            int some = 0;
+            next = c->wait_next;
+            for (int i = 0; i < c->waits; i++) some |= ready[n + i];
+            n += c->waits;
+            if (some) omg_co_can(c);
+        }
+    }
+    Value out = omg_co_can_go.tag == OMG_LIST ? omg_co_can_go : omg_list_new();
+    omg_co_can_go = omg_none();
+    return out;
 }
 
 /* --- nobody holds it any more --- */
@@ -13848,6 +14333,7 @@ static void omg_co_gone(OmgCo *c) {
             omg_co_let_go(c);
         }
         omg_dec(c->trail);
+        free(c->owns);
         free(c);
         c = waiting;
         if (!c) break;
@@ -13873,9 +14359,11 @@ static Value omg_co_none(const char *what) { omg_panicf("TypeError", "%s() expec
 static Value omg_builtin_co_run_1(Value c) { (void)c; return omg_co_none("co_run"); }
 static Value omg_builtin_co_run_2(Value c, Value v) { (void)c; (void)v; return omg_co_none("co_run"); }
 static Value omg_builtin_co_fail(Value c, Value t) { (void)c; (void)t; return omg_co_none("co_fail"); }
-static Value omg_builtin_co_value(Value c) { (void)c; return omg_co_none("co_value"); }
+static Value omg_builtin_co_value_1(Value c) { (void)c; return omg_co_none("co_value"); }
+static Value omg_builtin_co_value_2(Value c, Value v) { (void)c; (void)v; return omg_co_none("co_value"); }
 static Value omg_builtin_co_rest(Value v) { (void)v; omg_panic("RuntimeError", "co_rest() outside of a coroutine"); }
 static Value omg_builtin_co_wait(Value v) { (void)v; omg_panic("RuntimeError", "co_wait() outside of a task"); }
+static Value omg_builtin_co_ready(Value v) { (void)v; omg_panic("RuntimeError", "co_ready() without tasks"); }
 #endif
 
 /* === Reflective dispatch ================================================== */
@@ -13899,9 +14387,10 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "bytes_shared") == 0) return omg_builtin_bytes_shared(a[0]);
         if (strcmp(n, "co_make") == 0) return omg_builtin_co_make_1(a[0]);
         if (strcmp(n, "co_run") == 0) return omg_builtin_co_run_1(a[0]);
-        if (strcmp(n, "co_value") == 0) return omg_builtin_co_value(a[0]);
+        if (strcmp(n, "co_value") == 0) return omg_builtin_co_value_1(a[0]);
         if (strcmp(n, "co_rest") == 0) return omg_builtin_co_rest(a[0]);
         if (strcmp(n, "co_wait") == 0) return omg_builtin_co_wait(a[0]);
+        if (strcmp(n, "co_ready") == 0) return omg_builtin_co_ready(a[0]);
         if (strcmp(n, "shared_make") == 0) return omg_builtin_shared_make(a[0]);
         if (strcmp(n, "shared_open") == 0) return omg_builtin_shared_open(a[0]);
         if (strcmp(n, "shared_remove") == 0) return omg_builtin_shared_remove(a[0]);
@@ -13954,6 +14443,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "window_poll") == 0)     return omg_builtin_window_poll(a[0]);
         if (strcmp(n, "window_close") == 0)    return omg_builtin_window_close(a[0]);
         if (strcmp(n, "clipboard_get") == 0)   return omg_builtin_clipboard_get(a[0]);
+        if (strcmp(n, "fork") == 0)            return omg_builtin_fork1(a[0]);
         if (strcmp(n, "random_bytes") == 0)    return omg_builtin_random_bytes(a[0]);
         if (strcmp(n, "type_of") == 0)         return omg_builtin_type_of(a[0]);
         if (strcmp(n, "method_self") == 0)     return omg_builtin_method_self(a[0]);
@@ -14073,6 +14563,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "ffi_callback") == 0)  return omg_builtin_ffi_callback(a[0], a[1]);
         if (strcmp(n, "co_make") == 0) return omg_builtin_co_make_2(a[0], a[1]);
         if (strcmp(n, "co_run") == 0) return omg_builtin_co_run_2(a[0], a[1]);
+        if (strcmp(n, "co_value") == 0) return omg_builtin_co_value_2(a[0], a[1]);
         if (strcmp(n, "co_fail") == 0) return omg_builtin_co_fail(a[0], a[1]);
     }
     if (argc == 3) {
