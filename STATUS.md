@@ -23,8 +23,7 @@ else can repeat: a suite in CI, a benchmark, a boot log.
 
 - **The language is the strong half.** It compiles itself, runs four
   ways, and starts a program as machine code in a millisecond. Its weak
-  spots are that hardly anybody outside the project has used it and that
-  programs built through C keep some memory after a caught error.
+  spot is that hardly anybody outside the project has used it.
 - **The operating system runs ordinary programs**, those of Linux
   among them. It starts from BIOS and UEFI, can be installed on a disk
   or tried from a stick, asks who will use it, and shows a desktop in 19
@@ -47,10 +46,10 @@ else can repeat: a suite in CI, a benchmark, a boot log.
 | Bytecode VM | 4 | Runs the whole corpus and the REPL; `omg --vm` | Slow on loops, which matters little since `omg foo.omg` runs machine code |
 | x86-64 back end and runtime | 4 | Corpus, self-rebuild, second rebuild byte-identical; Linux and Windows in CI; 47,000 random procedures gave the same as on the VM. Faster than the C route on `nbody` and `matmul`, 1.2 to 1.9 times slower on `mandelbrot`, `gcd` and `sieve`. `memory` suite: a runtime that watches what it hands out and gets back. Objects have shapes ([ADR 36](docs/adr/0036-objects-have-shapes.md)), programs stand at another address each time ([ADR 40](docs/adr/0040-programs-anywhere-in-memory.md)) | |
 | ARM back end: Linux and macOS | 3 | The same optimiser and runtime as for x86-64 ([ADR 32](docs/adr/0032-machine-code-for-arm.md), [ADR 33](docs/adr/0033-machine-code-for-macos.md)). CI runs the suites on a real ARM machine and a real Mac, and `omg` builds itself there; every instruction is compared with the GNU assembler's | On macOS no windows, no sound and no `--debug`, and `omg FILE` interprets a program of more than about 4 MB of machine code without a word, 100 times slower than built (L56); the kernel for ARM goes through C |
-| C back end and runtime | 3 | Corpus passes under AddressSanitizer and UndefinedBehaviorSanitizer in CI; strings, lists and dicts are given back | A caught error leaves 111 to 1,081 bytes behind (L22); `omg` itself took gcc five minutes at `-O1` (L24) |
+| C back end and runtime | 3 | Corpus passes under AddressSanitizer and UndefinedBehaviorSanitizer in CI; strings, lists and dicts are given back, after a caught error too | `omg` itself took gcc five minutes at `-O1` (L24) |
 | JavaScript back end and runtime | 3 | Corpus passes under node; 3,866 random programs did the same as on the other back ends; runs the web playground. Whole numbers are Numbers since #174: the interpreter in the playground takes a quarter of the time | No sockets, windows or sound |
 | Memory management | 4 | Reference counting, and a search for values that hold each other ([ADR 18](docs/adr/0018-values-that-hold-each-other.md)); an error that is caught leaves nothing behind in machine code. The `cycles` suite runs the language's tests with a search at every 7th chance | The program stands still during a search: 1 to 4 ms with up to 1,000,000 values in use in machine code; through C each search still goes over everything |
-| Concurrency | 2 | One event loop over `tcp_poll`; `std/workers` shares a list of work out to copies of the program ([ADR 16](docs/adr/0016-workers-are-copies.md)): four of them take 81 ms for what takes one 272 | One after the other on Windows (L38) and in JavaScript; no threads, by design |
+| Concurrency | 2 | One event loop over `tcp_poll`; `std/workers` shares a list of work out to copies of the program ([ADR 16](docs/adr/0016-workers-are-copies.md)): four of them take 81 ms for what takes one 272 | On Windows tested in Wine only; one after the other in JavaScript; no threads, by design |
 | Foreign function interface | 3 | All ten builtins, callbacks included, on Linux, Windows and in C builds; tried with SQLite and SDL2 | Not in the interpreter and the REPL |
 | Standard library | 3 | 22 modules with conformance programs, processes, files, dates and time zones among them; its procs say with types what they take | Compression, HTTP and TLS are in `tools/lib`, not in `std/` |
 | Compile-time evaluation | 1 | Constants are folded | Nothing the programmer can ask for |

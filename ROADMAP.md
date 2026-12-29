@@ -27,7 +27,7 @@ Trust what is there before building on it.
 - The compiler is fuzzed and the C runtime runs under sanitizers in CI.
 - OMG OS boots in QEMU on every pull request.
 
-*Reached. Left over: L22, L24.*
+*Reached. Left over: L24.*
 
 ### 2. OMG programs run on OMG OS (reached)
 
@@ -106,7 +106,7 @@ These serve every milestone and wait for none.
 
 | Theme | Now | Next | Later |
 | ----- | --- | ---- | ----- |
-| Correct | Fuzzing and sanitizers in CI. Machine code gives back memory after caught errors in the `memory` suite | Memory after a caught error in C builds (L22) | |
+| Correct | Fuzzing and sanitizers in CI. Machine code and C give back memory after caught errors in the `memory` suite | | |
 | Helpful | Several errors at once with their lines, a profiler, debug information on Linux and Windows, error kinds in the standard library (L44) and a [TypeScript language server](vscode/server/src/server.ts) for VS Code | A debugger (L51), debug information on macOS (L33) | A language server in OMG that shares the compiler's front end |
 | Safe | Optional types, also in `std/`; names and kinds of values checked before running; `bin/` that anybody can check | | Types for fields of classes |
 | Low level | Raw mode with named layouts | The kernel uses them throughout | One language from kernel to application |
