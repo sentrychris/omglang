@@ -101,6 +101,23 @@ HTTP/1.1 101" "$(within 60 "$WS_W/client" silence 127.0.0.1:24014 2>&1)"
 NetError.Timeout: HOST: the time for it is over
 NetError.Closed: HOST: the other side is silent, and does not answer a ping either" "$(sed 's/127.0.0.1:[0-9]*/HOST/' "$WS_W/quick.log")"
 fi
+WS_PKI=tests/tls/pki
+if ws_start "$WS_W/secure.log" "$WS_W/echo" 24018 copies protocols=chat "secure=$WS_PKI"; then
+    assert_eq "through TLS, and only when the certificate is right" "/: 0 wrong, 4000 
+NetError.Timeout: wss://HOST/: no message in 150 ms, true
+still here
+NetError.Tls
+NetError.Tls" "$(within 60 "$WS_W/client" secure 127.0.0.1:24018 "$WS_PKI" 2>&1)"
+    if ws_there node && node -e 'process.exit(typeof WebSocket == "function" ? 0 : 1)'; then
+        printf '%s\n' "open chat permessage-deflate; server_no_context_takeover; client_no_context_takeover" "0 wrong" "closed 4001 as you say true" "closed 4002  true" "no connection" >"$WS_W/others.want"
+        ws_same "Node's client through TLS" "$WS_W/others.want" env NODE_EXTRA_CA_CERTS="$WS_PKI/ca.pem" node tests/websocket/client.mjs wss://127.0.0.1:24018/
+    fi
+fi
+if ws_start "$WS_W/known.log" "$WS_W/echo" 24019 copies "known=$WS_PKI"; then
+    assert_eq "a server that knows its visitors by their certificates" "visitor: /: 0 wrong, 4000 
+stranger: turned away
+: turned away" "$(within 60 "$WS_W/client" known 127.0.0.1:24019 "$WS_PKI" 2>&1)"
+fi
 if ws_start "$WS_W/chat.log" "$OMG_NATIVE" examples/chat.omg 24017; then
     assert_eq "examples/chat.omg gives a page, and tells all what one says" "HTTP/1.1 200 OK | <!doctype html><meta charset=utf-8><title>Chat</title>
  is here, 1 in all
