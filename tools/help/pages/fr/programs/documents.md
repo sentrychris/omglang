@@ -1,4 +1,4 @@
-<!-- Translated from English page 7dcbaa66. -->
+<!-- Translated from English page 8c1bbcd8. -->
 
 # Documents
 
@@ -17,7 +17,8 @@ avoir partout le même aspect.
 - `Alt+Left`: retour là où vous étiez avant de suivre un lien
 - `F5`: une présentation, une page après l’autre sur tout l’écran ; `Escape` la termine
 - `Ctrl+P`: l’imprime, voir [Imprimer](print.md)
-- `Ctrl+S`: enregistre ce que vous avez rempli ; `Ctrl+Shift+S` enregistre une copie
+- `Ctrl+H`, `Ctrl+U`, `Ctrl+K`: surligne les mots que vous avez marqués, les souligne, les barre
+- `Ctrl+S`: enregistre ce que vous avez rempli ou écrit ; `Ctrl+Shift+S` enregistre une copie
 
 Chaque document s’ouvre à la page où vous l’avez laissé. Quand son fichier change, la fenêtre montre
 le nouveau.
@@ -34,12 +35,42 @@ Rien n’est dans le fichier tant que vous ne l’enregistrez pas. La fenêtre d
 avec quelque chose qui n’est pas enregistré. Vous pouvez aussi imprimer un formulaire sans
 l’enregistrer.
 
-Les sommes ne sont pas calculées : remplissez-les vous-même. Un bouton qui envoie un formulaire par
-internet ne fait rien ici. Enregistrez le formulaire et envoyez le fichier.
+Les nombres et les dates prennent l’aspect que l’auteur a voulu. Écrivez-les comme vous voulez : la
+fenêtre dit ce qui ne va pas quand elle ne peut pas en lire un. Les sommes habituelles sont calculées
+pendant que vous écrivez. Quand un formulaire en a d’autres, la fenêtre dit que vous devez les remplir
+vous-même.
+
+Un bouton qui envoie un formulaire par internet ne fait rien ici. Enregistrez le formulaire et envoyez le
+fichier.
 
 Si quelqu’un a signé le document, la fenêtre demande avant le premier changement, parce que la
 signature ne vaudra peut-être plus ensuite. Certains auteurs ne permettent pas de remplir leurs
 formulaires ; la fenêtre le dit.
+
+## Notes
+
+Marquez des mots avec la souris et appuyez sur `Ctrl+H`. Le bouton avec le stylo en a davantage : une
+feuille avec une note, des mots que vous écrivez sur la page, et le dessin. Il change aussi les couleurs.
+Cliquez sur une note pour la choisir, et appuyez sur `Enter` pour la lire ou sur `Delete` pour la
+supprimer.
+
+Une liste de toutes les notes est sur le côté. Elles sont gardées dans le document quand vous
+l’enregistrez, si bien que les autres les voient aussi.
+
+## Signer
+
+« Signer… » dans le menu « Fichier » met votre signature dans le document. Cliquez à l’endroit où elle
+doit aller, ou appuyez sur `Enter`. La première fois, vous créez votre signature : un nom et un mot de
+passe. Si une autorité vous en a donné une sous forme de fichier (`.p12` ou `.pfx`), prenez celle-là.
+Gardez-en une copie, et le mot de passe : personne ne peut vous les rendre.
+
+Quand quelqu’un a signé un document, une ligne au-dessus de la page dit qui, et si la signature est
+correcte. Derrière « Signatures… », vous voyez quand il a été signé, ce qui a été changé ensuite, et le
+document comme il était alors.
+
+N’importe qui peut écrire n’importe quel nom dans une signature. Chaque signature a un numéro :
+demandez-le à la personne, par téléphone par exemple, et comparez les deux. Dites ensuite que vous
+connaissez cette signature. Le programme ne vérifie pas si quelqu’un a retiré la sienne.
 
 ## Sans danger à ouvrir
 
@@ -49,7 +80,8 @@ qu’après une question qui montre son adresse.
 
 ## Ce qu’il ne sait pas encore faire
 
-Il n’écrit pas de notes, et ne peut pas signer.
+Il ne change pas ce qui est sur les pages, ni quelles pages il y a. Les clés sur des cartes ne peuvent
+pas servir à signer.
 
 Dans un terminal, [pdftotext](../commands/pdftotext.md) écrit le texte d’un document,
 [pdfinfo](../commands/pdfinfo.md) dit ce qu’on en sait, et [pdftoppm](../commands/pdftoppm.md) fait des
