@@ -606,7 +606,9 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
   for the runtime (`__dict_find`), `.index` and `.has` for `a[b]` and
   `has_key()` in programs. They leave the registers of variables alone, and
   what is rare they hand to the procs of `core.omg` that can do all of it
-  (`rt_index`, `bi_has_key`): both have to agree on what a dict looks like.
+  (`rt_index`, `bi_has_key`): both have to agree on what a dict looks like. How
+  wide the numbers in an index are is in two masks of the dict (`rt_index_put`), so
+  that this code need not ask.
 - **Lists are made and given back without `rt_alloc()`** while there are free
   pieces of their size: `rt_quick()` says up to which size, `rt_take()` and
   `rt_give()` do it. The memory tests set `rt_quick()` to 0, so that all of it
