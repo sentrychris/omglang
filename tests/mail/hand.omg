@@ -1,0 +1,128 @@
+;;;omg
+
+# tests/mail/hand.omg FOLDER: another program has mails to send (tools/mail/lib/hand.omg), and
+# somebody uses the command `mail`. omg-mail lies beside this program, `mail` is a link to it.
+
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "../../tools/mail/lib/accounts.omg" as accounts
+import "../../tools/mail/lib/hand.omg" as hand
+import "../../tools/mail/lib/imap.omg" as imap
+import "../../tools/mail/lib/line.omg" as line
+import "../../tools/mail/lib/message.omg" as message
+import "../../tools/mail/lib/post.omg" as post
+import "../../tools/mail/lib/store.omg" as store
+import "../../tools/mail/lib/write.omg" as write
+
+alloc dir := args[1]
+alloc ports := json.parse(read_file(dir + "/ports"))
+alloc password := str.trim(read_file(dir + "/pw"))
+alloc NOW := time_ms()     # time of day: the dates of the mails
+
+alloc st := {right: 0, wrong: 0}
+proc same(what, want, got) {
+    if want == got {
+        st.right += 1
+        return true
+    }
+    st.wrong += 1
+    emit f"wrong: {what}\n  wanted {json.stringify(want)}\n  got    {json.stringify(got)}"
+    return false
+}
+proc yes(what, is_so) { return same(what, true, is_so) }
+proc until(what, ms, fn) {
+    alloc end := clock_ms() + ms
+    loop clock_ms() < end {
+        if fn() { return yes(what, true) }
+        sleep_ms(20)
+    }
+    return yes(what, false)
+}
+proc sent(what) { try { return hand.send(what) != "" ? "sent" : "" } except e { return e } }
+
+alloc other := imap.Imap({host: "localhost", port: ports.plain, secure: "plain"}, {})
+other.login("ada", password)
+alloc bob := imap.Imap({host: "localhost", port: ports.plain, secure: "plain"}, {})
+bob.login("bob", password)
+
+yes("the program is there", hand.is_here())
+alloc ics := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:1@example.org\r\nSUMMARY:Tee für zwei\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+alloc what := {account: "", to: [{name: "Bob", address: "bob@example.org"}], subject: "Tea on Friday", words: "Tea at four?\n", ics: ics, method: "REQUEST"}
+yes("without an account it says so", str.contains(sent(what), "no mail account is set up yet"))
+
+accounts.put({
+    id: "one", name: "Ada", address: "ada@example.org", user: "ada", signature: "", sent: "copy", ahead: 30,
+    imap: {host: "localhost", port: ports.imaps, secure: "tls"}, smtp: {host: "localhost", port: ports.smtps, secure: "tls"}
+})
+yes("an account that is not there", str.contains(sent({**what, account: "two"}), "there is no such account"))
+yes("an address that is none", str.contains(sent({**what, to: [{name: "", address: "bob"}]}), "bob"))
+
+# there is a network, but nobody has said the password: it waits
+same("it is taken", "sent", sent(what))
+alloc b := store.Box("one")
+same("and waits", ["Tea on Friday"], [o.subject for o in b.out()])
+line.trust("localhost", ports.imaps, ports.sum)
+line.trust("localhost", ports.smtps, ports.sum)
+alloc t := post.call("one", args)
+t.say({"do": "password", password: password})
+until("then it is sent", 9000, proc() { return b.out() == [] })
+until("and arrives", 5000, proc() { return bob.select("INBOX", true).count == 1 })
+alloc raw := bob.whole(1)
+alloc m := message.read(raw)
+alloc c := message.content(m)
+same("with its words", ["Tea on Friday", "Tea at four?\n"], [message.said(m, "Subject"), message.text(c.shown[0].plain)])
+yes("and the invitation as calendars want it", str.contains(bytes_to_string(raw), "multipart/alternative") and str.contains(str.to_lower(bytes_to_string(raw)), "method=request"))
+same("which is whole", [str.replace_all(ics, "\r\n", "\n"), "REQUEST"], [message.text(c.dates[0]), message.method_of(c.dates[0])])
+
+# === the command =============================================================
+
+alloc mail := path.join(path.dirname(executable_path()), "mail")
+proc run(words, input) {
+    alloc p := process_start([mail, *words], {stdin: "pipe", stdout: "pipe", stderr: "pipe"})
+    tcp_write(p.stdin, input)
+    tcp_close(p.stdin)
+    alloc out := []
+    for h in [p.stdout, p.stderr] {
+        alloc all := to_bytes([])
+        loop true {
+            alloc more := tcp_read(h, 65536)
+            if length(more) == 0 { break }
+            all := all + more
+        }
+        tcp_close(h)
+        append(out, bytes_to_string(all))
+    }
+    return [process_wait(p.process, -1), *out]
+}
+for n in 1..4 {
+    other.put("INBOX", write.mail({
+        from: {name: "Bob \x1b[31mMiller", address: "bob@example.org"}, to: [{name: "Ada", address: "ada@example.org"}], subject: f"Report {n}", text: f"This is\x1b]0;title\x07 number {n}.\n",
+        moment: NOW - 3_600_000 * (30 - n), id: f"{n}@example.org", files: n == 3 ? [{name: "a.txt", kind: "text/plain", data: string_bytes("a\n")}] : []
+    }, false), n == 1 ? ["\\Seen"] : [])
+}
+alloc r := run(["-F"], "")
+same("looking for new ones", [0, 3, ""], [r[0], length(str.split_lines(r[1])), r[2]])
+yes("the newest is the last", str.contains(str.split_lines(r[1])[2], "Report 3") and str.starts_with(r[1], "  ") and str.starts_with(str.split_lines(r[1])[2], "N"))
+yes("nothing in it is for the terminal", not str.contains(r[1], "\x1b"))
+r := run(["-l"], "")
+yes("the folders", str.contains(r[1], "     2       3  Inbox\n") and str.contains(r[1], "Spam"))
+r := run(["3"], "")
+yes("one is read", r[0] == 0 and str.contains(r[1], "Subject: Report 3\nFile: a.txt (2 bytes)\n\n") and str.contains(r[1], "This is]0;title number 3."))
+r := run(["-u"], "")
+yes("and counts as read then", length(str.split_lines(r[1])) == 1 and str.contains(r[1], "Report 2"))
+r := run(["99"], "")
+same("one that is not there", [1, "mail: there is no mail 99 in INBOX\n"], [r[0], r[2]])
+r := run(["-s", "A cat", "-a", dir + "/ports", "-c", "ada@example.org", "Bob <bob@example.org>"], "Look at this.\n")
+same("one is written", [0, "", ""], r)
+until("and arrives too", 9000, proc() { return bob.select("INBOX", true).count == 2 })
+m := message.read(bob.whole(2))
+c := message.content(m)
+same("as it was meant", ["A cat", "Look at this.\n", "ports", "ada@example.org"], [message.said(m, "Subject"), message.text(c.shown[0].plain), message.name_of(c.files[0]), message.people(m, "Cc")[0].address])
+r := run(["-s", "Nobody"], "x")
+same("without an address", 1, r[0])
+r := run(["-s", "Nobody", "nobody"], "x")
+yes("with one that is none", r[0] == 1 and str.contains(r[2], "nobody"))
+t.say({"do": "end"})
+emit f"{st.right} right, {st.wrong} wrong"
+exit(st.wrong == 0 ? 0 : 1)
