@@ -120,7 +120,7 @@ places where Windows shows through.
 | Sound | The `audio_` builtins work as on Linux, through the `waveOut` functions of `winmm.dll`, which only an executable that uses them imports. See [10-video.md](10-video.md#sound). |
 | `pty_spawn` and what goes with it, `process_start` with `pty` | Work from Windows 10 1809 on; before that they raise `ProcessError.Unsupported`. Windows draws what the program writes and sends on what has changed on its screen, so escape sequences arrive in Windows' words and not in the program's, and not always one for one. When the program has ended, `pty_read` still gives what is left, then `false`; what the program itself has started and left running ends with the terminal. `pty_resize` for 0, 1 and 2 is `SystemError.Unsupported`. |
 | `terminal_settings` | Raises `SystemError.Unsupported`: a console has other settings. `terminal_size` knows the console by 0, 1 and 2, not by a path. |
-| Paths | `/` and `\` both work as separators (in `std/path` too, but only on Windows: elsewhere `\` is a letter of a name), and `C:\dir` and `\\server\share` are absolute. `current_dir` and `executable_path()` are spelled the way Windows spells them, with backslashes. |
+| Paths | `/` and `\` both work as separators (in `std/path` too, but only on Windows: elsewhere `\` is a letter of a name), and `C:\dir` and `\\server\share` are absolute. `current_dir` and `executable_path()` are spelled the way Windows spells them, with backslashes. The path of a file or a folder may be longer than 260 characters; the one of a program that is started, and of the folder it starts in, may not. |
 | Files | Always bytes. Nothing turns `\n` into `\r\n` on the way out or back on the way in, for files or for standard input and output. |
 | Text | Strings are UTF-8. Paths, command lines and arguments are converted to and from UTF-16 where they meet Windows, so non-ASCII file names and arguments work. |
 | Console | Output is UTF-8 and ANSI escape sequences are switched on, so colours and cursor movement work in the classic console as well as in Windows Terminal. The console's previous code page is put back when the program ends. |
@@ -132,6 +132,7 @@ places where Windows shows through.
 | `process_nice`, `process_limit`, `make_fifo`, `disk_sync` | Raise `Unsupported`: there is nothing like them. |
 | `file_sync` | For a file that is open for writing. For a folder it does nothing: NTFS keeps a journal of the names. |
 | `process_kill` | Ends one process at once, as `process_stop` does. A negative number, elsewhere a process group, is `ProcessError.Unsupported`. |
+| `sleep_ms`, and waiting with a limit | To about a millisecond, from version 1803 of Windows 10 on. Before that, Windows waits in steps of 15.6 ms. |
 | `clock_adjust` | Raises `SystemError.Unsupported`: Windows steers its clock itself. |
 | `umask` | Always 0: Windows has nothing like it. |
 | `user_ids`, `file_set_owner`, `tcp_peer_user`, `process_start` with `user` | Raise `Unsupported`: users have no numbers on Windows. |
