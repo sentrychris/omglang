@@ -398,6 +398,134 @@ assert_eq "an error in --eval" "  1:10 | emit 1 + )" \
 assert_eq "an error in the REPL" "  hint: ':=' gives a variable a value, '==' compares" \
     "$(printf 'x = 1\n' | "$OMG_NATIVE" 2>&1 | tr -d '\r' | grep hint)"
 
+section "Names that nothing declares"
+
+# The program does not begin, whatever runs or builds it, and all of them are shown.
+names() {
+    local name="$1" body="$2" want="$3" out way rc
+    printf "$body" > "$TMPDIR_TEST/names.omg"
+    for way in "" --vm "--build names" "--compile names"; do
+        out=$(cd "$TMPDIR_TEST" && "$OMG_NATIVE" ${way%% *} names.omg ${way#"${way%% *}"} 2>&1); rc=$?
+        out=$(tr -d '\r' <<< "$out" | sed 's/ in [^ ]*names\.omg$/ in FILE/')
+        [ "$rc" = 1 ] || out="$out
+exit $rc"
+        [ "$out" = "$want" ] || break
+    done
+    assert_eq "$name${rc:+ (${way:-omg names.omg})}" "$want" "$out"
+}
+
+names "read, called and given a value" 'alloc total := 1\nif total == 2 {\n    emit totel\n    lengh("a")\n    result := 3\n}\n' \
+"UndefinedIdentError: totel (did you mean 'total'?) on line 3 in FILE
+  3:10 |     emit totel
+       |          ^^^^^
+UndefinedIdentError: lengh (did you mean 'length'?) on line 4 in FILE
+  4:5 |     lengh(\"a\")
+      |     ^^^^^
+UndefinedIdentError: result (a new variable is made with alloc result := ...) on line 5 in FILE
+  5:5 |     result := 3
+      |     ^^^^^^"
+names "each name once in a file" 'emit [zz, zz]\nemit zz\nproc f() { return zz + zz }\n' \
+"UndefinedIdentError: zz on line 1 in FILE
+  1:7 | emit [zz, zz]
+      |       ^^ and on 2 more lines"
+names "in what is never compiled" 'if false { emit gone_a }\nif true { emit 1 } elif gone_b { emit gone_c } else { emit gone_d }\nemit true ? 1 : gone_e\nemit false and gone_f\n' \
+"UndefinedIdentError: gone_a on line 1 in FILE
+  1:17 | if false { emit gone_a }
+       |                 ^^^^^^
+UndefinedIdentError: gone_b on line 2 in FILE
+  2:25 | if true { emit 1 } elif gone_b { emit gone_c } else { emit gone_d }
+       |                         ^^^^^^
+UndefinedIdentError: gone_c on line 2 in FILE
+  2:39 | if true { emit 1 } elif gone_b { emit gone_c } else { emit gone_d }
+       |                                       ^^^^^^
+UndefinedIdentError: gone_d on line 2 in FILE
+  2:60 | if true { emit 1 } elif gone_b { emit gone_c } else { emit gone_d }
+       |                                                            ^^^^^^
+UndefinedIdentError: gone_e on line 3 in FILE
+  3:17 | emit true ? 1 : gone_e
+       |                 ^^^^^^
+UndefinedIdentError: gone_f on line 4 in FILE
+  4:16 | emit false and gone_f
+       |                ^^^^^^"
+names "in types, also those that nothing tests" 'proc f(x: Strng, y: [Lst]): {Dct} { return {} }\ntype Many := [Itm]\nproc g() { for n: Nmb in [] { } }\n' \
+"UndefinedIdentError: Strng on line 1 in FILE
+  1:11 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
+       |           ^^^^^
+UndefinedIdentError: Lst on line 1 in FILE
+  1:22 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
+       |                      ^^^
+UndefinedIdentError: Dct on line 1 in FILE
+  1:30 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
+       |                              ^^^
+UndefinedIdentError: Itm on line 2 in FILE
+  2:15 | type Many := [Itm]
+       |               ^^^
+UndefinedIdentError: Nmb on line 3 in FILE
+  3:19 | proc g() { for n: Nmb in [] { } }
+       |                   ^^^"
+printf ';;;omg\nalloc limit := 4\nproc over(x) { return x > limt }\n' > "$TMPDIR_TEST/names_module.omg"
+names "of a module, and in one" 'import "std/str.omg" as str\nimport "names_module.omg" as m\nemit str.uper("a")\nemit m.ovr + m.other\nemit str.newer ?? 5\n' \
+"UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in $(cd "$TMPDIR_TEST" && pwd)/names_module.omg
+  3:27 | proc over(x) { return x > limt }
+       |                           ^^^^
+UndefinedIdentError: str.uper (did you mean 'str.upper'?) on line 3 in FILE
+  3:10 | emit str.uper(\"a\")
+       |          ^^^^
+UndefinedIdentError: m.ovr (did you mean 'm.over'?) on line 4 in FILE
+  4:8 | emit m.ovr + m.other
+      |        ^^^
+UndefinedIdentError: m.other on line 4 in FILE
+  4:16 | emit m.ovr + m.other
+       |                ^^^^^"
+
+# What was probably meant: what is said about each name in a program of its own line.
+cat > "$TMPDIR_TEST/meant_names.omg" <<'EOF'
+class Shape {
+    proc init() { self.width := 1 }
+    proc area() { return widht }
+    proc wide() { return width }
+    proc twice() { return area() * 2 }
+    proc round() { return aera() }
+}
+alloc myList := [1, 2]
+proc inside() { alloc secret := 1 return secret }
+proc outer() {
+    alloc count := 1
+    proc inner() { return cuont }
+    return inner()
+}
+append(my_list, 3)
+emit null
+emit str(4)
+emit json.parse("1")
+emit secret
+let x := 5
+emit x
+emit Shpe()
+EOF
+assert_eq "what was probably meant" "widht (did you mean 'self.width'?)
+width (did you mean 'self.width'?)
+area (did you mean 'self.area'?)
+aera (did you mean 'self.area'?)
+cuont (did you mean 'count'?)
+my_list (did you mean 'myList'?)
+null (did you mean 'none'?)
+str (text is made with \"\" + value)
+json (missing: import \"std/json.omg\" as json)
+secret (only 'inside' has a variable of that name)
+and 2 more" \
+    "$("$OMG_NATIVE" "$TMPDIR_TEST/meant_names.omg" 2>&1 | tr -d '\r' | sed -n 's/^UndefinedIdentError: \(.*\) on line [0-9]* in .*/\1/p; /^and/p')"
+assert_eq "and of the last two" "let (a variable is made with 'alloc name := value')
+Shpe (did you mean 'Shape'?)" \
+    "$({ sed -n 1,7p "$TMPDIR_TEST/meant_names.omg"; tail -n 3 "$TMPDIR_TEST/meant_names.omg"; } | sed '/widht\|wide\|twice\|aera/d' > "$TMPDIR_TEST/meant_last.omg"
+       "$OMG_NATIVE" "$TMPDIR_TEST/meant_last.omg" 2>&1 | tr -d '\r' | sed -n 's/^UndefinedIdentError: \(.*\) on line [0-9]* in .*/\1/p')"
+
+# In the REPL a proc can use what a later line declares. A module cannot.
+assert_eq "in the REPL a name can come later" "5
+UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in names_module.omg
+  3:27 | proc over(x) { return x > limt }" \
+    "$(cd "$TMPDIR_TEST" && printf 'proc f() { return later }\nalloc later := 5\nf()\nimport "names_module.omg" as m\nquit\n' | "$OMG_NATIVE" 2>&1 | tr -d '\r' | sed 's/^\(>>> \)*//' | sed -n '/^5/,/|/p')"
+
 section "Syntax: the bytecode knows the place of each instruction"
 
 # tests/places/cases.omg says what can fail where; the other files are looked at for names
