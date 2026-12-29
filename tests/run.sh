@@ -70,6 +70,7 @@ BESIDE=(
     audio
     ui
     edit
+    code
     lsp
     debugger
     term
