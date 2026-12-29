@@ -2,8 +2,13 @@
 
 # tools/os/foreign/change.omg
 #
-# Answers the kernel for a filesystem that can be changed (ntfs_write.omg). For one that is only
-# read serve.omg does that, whose answers the kernel may keep for ever.
+# Answers the kernel for a filesystem that can be changed (ntfs_write.omg, ext4_write.omg). For one
+# that is only read serve.omg does that, whose answers the kernel may keep for ever.
+#
+# One whose `has_rights` is true knows owners and rights as Unix has them. Without an owner for
+# everything (`o` in serve.omg) they are as on the disk, and what is new belongs to whoever has made
+# it. With one, everything is that user's own here, and what is new belongs on the disk to whom the
+# directory belongs: numbers of users mean something else on another computer.
 #
 # What a program has written is on its way to the disk when its call returns. Some seconds after
 # the last change, and at the end, the filesystem puts everything right that is left: only then
@@ -11,6 +16,7 @@
 
 import "../../lib/fuse.omg" as fuse
 import "disk.omg" as disk
+import "ext4_files.omg" as unix
 import "serve.omg" as serve
 
 alloc QUIET := 1000                     # ms without a change until all is put right
@@ -26,10 +32,12 @@ proc fault_of(e) {
 # `fs` and `o` are as in serve.omg. This is what tools/lib/fuse.omg asks.
 class Folder {
     alloc trouble := none
+    alloc who := none                   # whom a request comes from
 
     proc init(fs, o) {
         self.fs := fs
         self.o := o
+        self.has_rights := has_key(fs, "has_rights") and fs.has_rights
         self.lists := {}                # of directories that somebody reads
         self.count := 0
         self.changed := 0               # when something was changed for the last time, or 0
@@ -91,7 +99,10 @@ class Folder {
             [uid, gid] := self.o.owner
             mode := i.kind == "dir" ? 0o700 : 0o600
         }
-        if i.kind == "file" and i.readonly { mode := mode & 0o555 }
+        if self.has_rights {
+            # Whoever has everything can read all of it, and sees what the owner of a file may do besides.
+            if self.o.owner == none { mode := i.mode } else { mode := (i.kind == "dir" ? 0o500 : 0o400) | (i.mode & (i.kind == "dir" ? 0o200 : 0o300)) }
+        } elif i.kind == "file" and i.readonly { mode := mode & 0o555 }
         if i.kind == "link" { mode := 0o777 }
         alloc size := i.kind == "link" ? length(serve.target_of(self.fs, nr, self.o.at)) : i.size
         return {id: self._id(nr), shown: nr, kind: i.kind, type: i.type, rdev: i.rdev, size: size, mode: mode, uid: uid, gid: gid,
@@ -112,6 +123,7 @@ class Folder {
         return self._change(then, proc() {
             alloc nr := self._nr(id)
             alloc has := self._facts(nr)
+            if self.has_rights { return self._set_as_unix(nr, has, want) }
             # Everything belongs to one user here, and NTFS has other rights than these. What it has
             # is that nobody may write to a file.
             if has_key(want, "uid") and want.uid != has.uid or has_key(want, "gid") and want.gid != has.gid { disk.refuse(fuse.EPERM) }
@@ -123,10 +135,39 @@ class Folder {
         })
     }
 
+    proc _set_as_unix(nr, has, want) {
+        alloc new := {}
+        for which in ["atime", "mtime"] { if has_key(want, which) { new[which] := _time(want, which) } }
+        for which in ["uid", "gid"] {
+            if not has_key(want, which) or want[which] == has[which] { continue }
+            if self.o.owner != none { disk.refuse(fuse.EPERM) }
+            new[which] := want[which]
+        }
+        # Where all belongs to one user, only what the owner may do can be changed.
+        if has_key(want, "mode") and want.mode != has.mode { new.mode := self.o.owner == none ? want.mode : (self.fs.info(nr).mode & ~0o700) | (want.mode & 0o700) }
+        if has_key(want, "size") { self.fs.cut(nr, want.size) }
+        if length(new) > 0 or length(want) > 0 and not has_key(want, "size") { self.fs.set(nr, new) }
+        return self._facts(nr)
+    }
+
     # --- names ---
 
-    proc make_dir(id, name, mode, then) { return self._change(then, proc() { return self._facts(self.fs.make(self._nr(id), name, true)) }) }
-    proc make_link(id, name, target, then) { return then(fuse.EPERM, none) }
+    proc _make(dir, name, type, mode, target) {
+        if self.has_rights { return self.fs.make(dir, name, type, mode, self.o.owner == none ? self.who : none, target) }
+        return self.fs.make(dir, name, type == unix.DIR)
+    }
+    proc make_dir(id, name, mode, then) { return self._change(then, proc() { return self._facts(self._make(self._nr(id), name, unix.DIR, mode, none)) }) }
+    proc make_link(id, name, target, then) {
+        if not self.has_rights { return then(fuse.EPERM, none) }
+        return self._change(then, proc() { return self._facts(self._make(self._nr(id), name, unix.LINK, 0o777, string_bytes(target))) })
+    }
+    proc link(id, dir, name, then) {
+        if not self.has_rights { return then(fuse.EPERM, none) }
+        return self._change(then, proc() {
+            self.fs.link(self._nr(id), self._nr(dir), name)
+            return self._facts(self._nr(id))
+        })
+    }
     proc remove(id, name, then) { return self._change(then, proc() { return self.fs.remove(self._nr(id), name, false) }) }
     proc remove_dir(id, name, then) { return self._change(then, proc() { return self.fs.remove(self._nr(id), name, true) }) }
     proc rename(id, name, to_id, to_name, keep, then) {
@@ -137,7 +178,7 @@ class Folder {
 
     proc create(id, name, flags, mode, then) {
         return self._change(then, proc() {
-            alloc nr := self.fs.make(self._nr(id), name, false)
+            alloc nr := self._make(self._nr(id), name, unix.FILE, mode, none)
             self.fs.hold(nr)
             return [self._facts(nr), 0]
         })
@@ -181,7 +222,10 @@ class Folder {
         return then(0, none)
     }
 
-    proc space(then) { return then(0, {total: self.fs.size, used: self.fs.size - self.fs.free, free: self.fs.free, files: 0, files_free: 0}) }
+    proc space(then) {
+        alloc fs := self.fs
+        return then(0, {total: fs.size, used: fs.size - fs.free, free: fs.free, files: self.has_rights ? fs.inodes : 0, files_free: self.has_rights ? fs.nodes_left : 0})
+    }
 }
 
 proc _time(want, which) {
