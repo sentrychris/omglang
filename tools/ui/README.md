@@ -120,6 +120,10 @@ each class.
 - `win.hear(handle, fn)` calls it as soon as another program or a connection
   has said something that can be read there, and until then the window
   sleeps; `win.deaf(handle)` ends that.
+- `win.feed(handle, is_full, fn)` is for what is written there and can be more
+  than a pipe holds: while `is_full()` says that some is left, `fn` is called
+  whenever there is room. A program that only writes on when it has heard
+  something can wait for ever, because the other side waits for the rest.
 - `win.after(ms, fn)` and `win.every(ms, fn)` call a proc later;
   `win.cancel(id)` takes it back. A program does its work there or
   between its own calls of `win.turn()`, which is what `run()` repeats.
