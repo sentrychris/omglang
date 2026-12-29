@@ -61,7 +61,9 @@ function compilerVerdict(file: string, ours?: Verdict): Verdict | undefined {
             const m = /^SyntaxError: (.*?) on line (\d+) in /.exec(l);
             if (m) found.push({ message: m[1], line: Number(m[2]) });
         }
-        if (found.length === 0) return { message: lines[lines.length - 1] ?? '', line: -1 };
+        // Any other error, such as one about an import: that is a line which
+        // starts with its kind. The last one is the marker below the source.
+        if (found.length === 0) return { message: lines.find((l) => /^\w+Error: /.test(l)) ?? lines[0] ?? '', line: -1 };
         return found.find((v) => v.message === ours?.message && v.line === ours?.line) ?? found[0];
     } finally {
         fs.rmSync(out, { force: true });
