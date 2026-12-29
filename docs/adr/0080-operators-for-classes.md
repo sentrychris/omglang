@@ -25,7 +25,7 @@ A class can have methods with these names, which are those of Python. They are a
 | `__radd__(other)` and so on, an `r` in front of each of these twelve | the same when only the object on the right has a method for it; `other` is what stands on the left |
 | `__neg__()` `__invert__()` | `-a` `~a` |
 | `__eq__(other)`, gives a Bool | `==` and `!=`, also in `match`, in `x in list` and for items of lists and dicts that are compared |
-| `__cmp__(other)`, gives a number below, at or above 0, or `none` | `<` `<=` `>` `>=`, which are all false for `none`; and `==`, if there is no `__eq__` |
+| `__cmp__(other)`, gives a number below, at or above 0, or `none` | `<` `<=` `>` `>=`, which are all false for `none`; and `==` between objects of related classes, if there is no `__eq__` |
 | `__str__()`, gives a String | wherever a text is made of it: `emit`, `+` with a String, f-strings, `raise`, an item of a list that is shown, a key of a dict |
 | `__len__()`, gives an Int that is not below 0 | `length(a)` |
 | `__getitem__(key)` `__setitem__(key, value)` | `a[key]` and `a[key] := value` |
@@ -52,7 +52,10 @@ emit 3 * Money(250) + Money(1)         # 7.51 EUR
   with its `r` method if the left one has none. There is no third try: a method that does not know its operand
   raises an error, or asks for the other way itself with `return other.__radd__(self)`.
 - `==` asks the left one for `__eq__`, then `__cmp__`, then the right one. In `x in list` the item is on the left, in
-  `match` the subject. **An object is equal to itself and never to `none`; nobody is asked for that.** Testing for `none` is what
+  `match` the subject. **`==` never fails because the other value is of another kind**, and `"x" in prices` must not either. So `__cmp__` is
+  asked for it only when the other one is an object of the same class, or of one above or below it; without `__eq__` all others are
+  unequal. A number of one's own that is to be equal to an Int has an `__eq__` that says so.
+  **An object is equal to itself and never to `none`; nobody is asked for that.** Testing for `none` is what
   programs do all the time.
 - **A String on either side of `+` makes a text**, as always. No `__add__` is asked then, only `__str__`.
 - `a.name` is always a field or a method. `a["name"]` is too, unless the class has `__getitem__`.
