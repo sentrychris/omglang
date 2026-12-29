@@ -131,7 +131,7 @@ per-instruction source map (`(file_idx, place)` parallel to the code; a
 place is a line in its low 21 bits and a column above them, see
 [ADR 90](adr/0090-a-place-is-a-line-and-a-column.md)).
 The last two sections are what give runtime errors their
-`File "foo.omg", line 12, in <fn>` traceback context. `write_bytecode`
+`File "foo.omg", line 12, column 9, in <fn>` traceback context. `write_bytecode`
 writes into a byte-list buffer using dict-backed tables and an
 `O(F log F)` merge sort (~11× faster than the earlier quadratic writer).
 
