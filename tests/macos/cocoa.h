@@ -17,8 +17,8 @@ enum { K_CLASS = 1, K_OBJECT, K_STRING, K_NUMBER, K_DICT, K_ARRAY, K_WINDOW, K_V
        K_ITEM, K_APP, K_EVENT, K_SIGNATURE, K_CALL, K_COLOR, K_CURSOR, K_BOARD, K_SURFACE, K_TEXT, K_GONE };
 typedef struct Obj {
     long magic; int kind, refs; const char *name; char *text; long n; double box[4]; int type, code, button, precise;
-    long flags; struct Obj *window, *target, *view, *layer, *red, *contents, *to; long action; long args[8]; char out[32];
-    long w, h; unsigned char *pixels; int locked;
+    long flags; struct Obj *window, *target, *view, *layer, *red, *contents, *to; long action; long args[16]; char out[32];
+    long w, h; unsigned char *pixels; int locked, counted;
 } Obj;
 #define MAGIC 0x4F424A4543544F4DL
 static FILE *mw_log;
@@ -297,7 +297,12 @@ FN(objc_msgSend) { return mw_msg((Obj *)a, (char *)b, c, d, e, f); }
 FN(sel_registerName) { return mw_sel((char *)a); }
 FN(objc_getClass) { return (L)mw_one(K_CLASS, (char *)a); }
 FN(objc_autoreleasePoolPush) { return ++mw_pools; }
-FN(objc_autoreleasePoolPop) { if (a != mw_pools--) stop("pools in another order"); return 0; }
+static int trust_out;      /* what security.h has given out and not got back */
+FN(objc_autoreleasePoolPop) {
+    if (a != mw_pools--) stop("pools in another order");
+    if (trust_out) stop("%d things of Security.framework were not given back", trust_out);
+    return 0;
+}
 FN(IOSurfaceCreate) {
     Obj *w = (Obj *)a, *s = mw_make(K_SURFACE, "IOSurface");
     if (w->n != 4 || w->flags != 0x42475241 || w->w < 1 || w->h < 1) stop("another kind of surface");
@@ -315,7 +320,7 @@ FN(IOSurfaceUnlock) {
 FN(IOSurfaceGetBaseAddress) { return (L)((Obj *)a)->pixels; }
 FN(IOSurfaceGetBytesPerRow) { return ((Obj *)a)->w * 4 + 64; }
 FN(IOSurfaceIsInUse) { return 0x7F00000000; }
-FN(CFRelease) { Obj *o = (Obj *)a; if (--o->refs < 0) stop("released too often: %s", o->name); return 0; }
+FN(CFRelease) { Obj *o = (Obj *)a; if (--o->refs < 0) stop("released too often: %s", o->name); trust_out -= o->counted; return 0; }
 FN(CGSessionCopyCurrentDictionary) { return getenv("MACHRUN_NO_SCREEN") ? 0 : (L)mw_make(K_DICT, "session"); }
 FN(pthread_main_np) { return 0x7F00000001; }
 

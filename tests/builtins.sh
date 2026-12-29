@@ -2012,6 +2012,107 @@ section "Values inside lists are shown as they are written in a program"
 assert_every_path "what is shown of 500 values is a program that has them" "$TMPDIR_TEST/shown.omg" \
     "$(cat "$TMPDIR_TEST/shown.omg.text")" yes
 
+section "Builtins: system_authorities()"
+
+# Certificates are put into the stores of the system and taken out again, so this runs only
+# on machines of GitHub, which are thrown away afterwards. tests/conformance/authorities.omg looks at the
+# form everywhere.
+authority() {
+    local name="$1" uses="$2"
+    cat > "$AUTH/$name.cnf" <<EOF
+[req]
+prompt = no
+distinguished_name = who
+x509_extensions = what
+[who]
+CN = OMG test $name
+[what]
+basicConstraints = critical,CA:TRUE
+subjectKeyIdentifier = hash
+$uses
+EOF
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -config "$AUTH/$name.cnf" -keyout "$AUTH/$name.key" \
+        -out "$AUTH/$name.pem" 2> /dev/null && openssl x509 -in "$AUTH/$name.pem" -outform DER -out "$AUTH/$name.cer"
+}
+
+if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && { [ -n "$OMG_WINDOWS" ] || [ "$(uname -s)" = Darwin ]; }; then
+    AUTH="$TMPDIR_TEST/authorities"
+    mkdir -p "$AUTH"
+    cat > "$AUTH/where.omg" <<'EOF'
+;;;omg
+alloc all := system_authorities()
+proc within(certs, file) {
+    alloc h := file_open(file, "rb")
+    defer file_close(h)
+    alloc want := file_read(h)
+    for c in certs { if c == want { return true } }
+    return false
+}
+for file in args[1:] {
+    emit within(all.trusted, file) ? "trusted" : within(all.refused, file) ? "refused" : "neither"
+}
+EOF
+    for name in plain servers clients denied; do
+        case $name in
+            servers) authority $name "extendedKeyUsage = serverAuth" ;;
+            clients) authority $name "extendedKeyUsage = clientAuth" ;;
+            *) authority $name "" ;;
+        esac
+    done
+    none="neither
+neither
+neither
+neither"
+    in_store() { "$OMG_NATIVE" "$AUTH/where.omg" "$AUTH/plain.cer" "$AUTH/servers.cer" "$AUTH/clients.cer" "$AUTH/denied.cer" 2>&1; }
+    [ "$(in_store)" = "$none" ] && pass "certificates that nobody has put into the system are not there" ||
+        fail "certificates that nobody has put into the system are not there" "$(in_store)"
+    : > "$AUTH/log"
+    if [ -n "$OMG_WINDOWS" ]; then
+        for name in plain servers clients; do certutil -f -addstore Root "$(cygpath -w "$AUTH/$name.cer")" >> "$AUTH/log" 2>&1; done
+        certutil -f -addstore Disallowed "$(cygpath -w "$AUTH/denied.cer")" >> "$AUTH/log" 2>&1
+        want="trusted
+trusted
+neither
+refused"
+    else
+        keychain=/Library/Keychains/System.keychain
+        # Without a person at the screen macOS asks nobody and says no.
+        sudo security authorizationdb read com.apple.trust-settings.admin > "$AUTH/rule" 2>> "$AUTH/log"
+        sudo security authorizationdb write com.apple.trust-settings.admin allow >> "$AUTH/log" 2>&1
+        sudo security add-trusted-cert -d -r trustRoot -k $keychain "$AUTH/plain.cer" >> "$AUTH/log" 2>&1
+        sudo security add-trusted-cert -d -r trustRoot -p ssl -k $keychain "$AUTH/servers.cer" >> "$AUTH/log" 2>&1
+        sudo security add-trusted-cert -d -r trustRoot -p smime -k $keychain "$AUTH/clients.cer" >> "$AUTH/log" 2>&1
+        sudo security add-trusted-cert -d -r deny -k $keychain "$AUTH/denied.cer" >> "$AUTH/log" 2>&1
+        # One that merely lies in a keychain, and one that counts for a single server.
+        authority lying ""
+        authority one "extendedKeyUsage = serverAuth"
+        sudo security add-certificates -k $keychain "$AUTH/lying.cer" >> "$AUTH/log" 2>&1
+        sudo security add-trusted-cert -d -r trustRoot -p ssl -s one.example -k $keychain "$AUTH/one.cer" >> "$AUTH/log" 2>&1
+        assert_stdout "a certificate that only lies in a keychain or counts for one server is not trusted" "neither
+neither" "$OMG_NATIVE" "$AUTH/where.omg" "$AUTH/lying.cer" "$AUTH/one.cer"
+        want="trusted
+trusted
+neither
+refused"
+    fi
+    assert_every_path "what the administrator trusts for servers, trusts for something else and refuses" "$AUTH/where.omg" "$want" no \
+        "$AUTH/plain.cer" "$AUTH/servers.cer" "$AUTH/clients.cer" "$AUTH/denied.cer"
+    [ "$(in_store)" = "$want" ] || sed 's/^/      /' "$AUTH/log"
+    if [ -n "$OMG_WINDOWS" ]; then
+        for name in plain servers clients; do certutil -delstore Root "OMG test $name" >> "$AUTH/log" 2>&1; done
+        certutil -delstore Disallowed "OMG test denied" >> "$AUTH/log" 2>&1
+    else
+        for name in plain servers clients denied lying one; do
+            sudo security remove-trusted-cert -d "$AUTH/$name.cer" >> "$AUTH/log" 2>&1
+            sudo security delete-certificate -c "OMG test $name" $keychain >> "$AUTH/log" 2>&1
+        done
+        [ ! -s "$AUTH/rule" ] || sudo security authorizationdb write com.apple.trust-settings.admin < "$AUTH/rule" >> "$AUTH/log" 2>&1
+    fi
+    [ "$(in_store)" = "$none" ] && pass "and when they are taken out, they are gone" ||
+        fail "and when they are taken out, they are gone" "$(in_store)
+$(tail -n 40 "$AUTH/log")"
+fi
+
 section "Every builtin can be called by its name"
 
 # call_builtin is how the interpreter reaches them, and each runtime has a

@@ -257,6 +257,7 @@ And the rest:
 | `time_set(ms)` | sets the clock of the machine; only its administrator may |
 | `clock_adjust(changes)` | how the system steers its clock, for a program that keeps the time; `{}` only asks. Linux only |
 | `random_bytes(n)` | `n` bytes that nobody can guess |
+| `system_authorities()` | the certificates that Windows or macOS trusts for servers, and those it refuses: `{trusted, refused}`, each a list of byte lists (DER). Most programs want `std/tls`, not this (not on Linux) |
 
 ```omg
 alloc before := clock_ms()

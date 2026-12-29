@@ -306,3 +306,15 @@ emit stdin_readline() == false          # true
 ;;;omg
 read_file("there is no such file")      # FileError.NotFound
 ```
+
+**[builtins.authorities]** `system_authorities()` gives the certificates that the system trusts as authorities for servers of TLS and those that it refuses: a Dict with the Lists `trusted` and `refused`, each certificate as a byte list (DER). What is refused goes before what is trusted. The order in them means nothing, and the same certificate can be there twice. Where a system does not say it, as Linux and JavaScript, it is `SystemError.Unsupported`, not two empty Lists. Nobody is asked anything, and nothing is fetched from the network.
+
+```omg
+;;;omg
+try {
+    emit [type_of(l) == type_of([]) for l in list_of(system_authorities())] == [true, true]     # true
+} except _: SystemError.Unsupported {
+    emit true
+}
+proc list_of(all) { return [all.trusted, all.refused] }
+```

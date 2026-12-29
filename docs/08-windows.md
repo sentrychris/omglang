@@ -135,6 +135,7 @@ places where Windows shows through.
 | `sleep_ms`, and waiting with a limit | To about a millisecond, from version 1803 of Windows 10 on. Before that, Windows waits in steps of 15.6 ms. |
 | `clock_adjust` | Raises `SystemError.Unsupported`: Windows steers its clock itself. |
 | `umask` | Always 0: Windows has nothing like it. |
+| `system_authorities` | What the user, the administrator and the company trust and refuse. Windows fetches many of its own authorities only when they are first needed, so the list is never whole. |
 | `user_ids`, `file_set_owner`, `tcp_peer_user`, `process_start` with `user` | Raise `Unsupported`: users have no numbers on Windows. |
 | `file_info`, `chmod` | The only permission Windows keeps is the one to write, for files: `chmod(path, 0o444)` takes it away and `0o644` gives it back, and all other bits are left out. So `mode` is `0o666`, `0o444` for a file that is read-only, and `0o777` for a directory. A directory mounted at a path counts as a link. `uid`, `gid` and `rdev` are 0, and `block_size` is always 4096. `dev` is the serial number of the volume. A file that may not even be looked at has `dev` and `inode` 0. |
 | Files in use | A file that a program has open can be read, written, renamed, replaced and removed by others, as elsewhere, from version 1809 of Windows 10 on. Before that, and on disks that are not NTFS, a file that is open cannot be replaced, and one that is removed keeps its name until it is closed. Programs that are not in OMG may keep others from their files: then it is `FileError.Busy`. |

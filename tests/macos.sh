@@ -91,6 +91,20 @@ mac_shows() {
         "$(MACHRUN_NO_SOUND=1 mac "$MAC_D/sound" 2>&1)"
 }
 
+# The certificates that the person and the administrator trust and refuse, with what stands
+# for Security.framework in tests/macos/security.h.
+mac_trusts() {
+    if ! mac_build tests/macos/authorities.omg "$MAC_D/authorities" > "$MAC_W/log" 2>&1; then
+        fail "authorities.omg builds for $MAC_TARGET" "$(cat "$MAC_W/log")"
+        return
+    fi
+    assert_eq "what is set for certificates ($MAC_TARGET)" "$(cat tests/macos/authorities.expected)" \
+        "$(MACHRUN_TRUST=tests/macos/trust.settings mac "$MAC_D/authorities" 2>&1)"
+    echo "user fails" > "$MAC_D/no-trust"
+    assert_eq "settings that cannot be read are an error ($MAC_TARGET)" "SystemError
+SystemError" "$(MACHRUN_TRUST="$MAC_D/no-trust" mac "$MAC_D/authorities" 2>&1)"
+}
+
 for MAC_TARGET in macos-arm64 macos-x64; do
     mac_build examples/hello_world.omg "$MAC_W/hello-$MAC_TARGET" > "$MAC_W/log" 2>&1
     assert_eq "omg writes a program for $MAC_TARGET" "cffaedfe" "$(file_magic "$MAC_W/hello-$MAC_TARGET")"
@@ -187,6 +201,7 @@ mac_all() {
 
     section "Machine code for $MAC_TARGET, in a stand-in: windows and sound"
     mac_shows
+    mac_trusts
 
     section "Machine code for $MAC_TARGET, in a stand-in: omg itself"
     mkdir -p "$MAC_D/bin" "$MAC_D/there"

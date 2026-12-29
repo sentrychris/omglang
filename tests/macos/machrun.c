@@ -853,6 +853,7 @@ FN(freeaddrinfo) { USED; for (maddrinfo *m = (maddrinfo *)a; m;) { maddrinfo *n 
 
 /* --- libraries --- */
 #include "cocoa.h"
+#include "security.h"
 static void *stdout_p;
 FN(dlopen) {
     USED;
@@ -868,6 +869,7 @@ FN(dlsym) {
     }
     if (a == 0) stop("dlsym(0)");
     if (a == -2 && cocoa_find((char *)b)) return cocoa_find((char *)b);
+    if (a == -2 && security_find((char *)b)) return security_find((char *)b);
     return (L)dlsym(a == -2 ? RTLD_DEFAULT : (void *)a, (char *)b);
 }
 FN(dlclose) { USED; return ret(dlclose((void *)a)); }
