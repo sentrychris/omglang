@@ -29,6 +29,7 @@ program with several commands, as `git` has them, declares each with `command`.
 
 | | |
 | --- | --- |
+| [`warn`](#warn) | A line for the person who started the program: a warning, a mistake, how far it is. |
 | [`Program`](#program) | A program, or one of its commands: `cli.Program("tasks", "Keep a list of things to do", "1.0")`. |
 | [`Program.flag`](#programflag) | Something that is switched on by its name: `--loud`. |
 | [`Program.option`](#programoption) | Something with a value: `--port 8080`. |
@@ -38,6 +39,23 @@ program with several commands, as `git` has them, declares each with `command`.
 | [`Program.parse`](#programparse) | The same for any list of words, without ending the program: a mistake is a ValueError with the text of the message, and for `--help` and `--version` it gives none. |
 | [`Program.help`](#programhelp) | The text that `--help` shows. |
 | [`make_parser`](#make_parser) | The way from before `Program`; it keeps working. |
+
+## warn
+
+```omg
+cli.warn(text: String)
+```
+
+A line for the person who started the program: a warning, a mistake, how far it is. It goes
+to the error output, so it is seen when what the program gives goes into a file or to
+another program, and is not in there. A text alone; the name of the program in front is
+usual.
+
+```omg
+cli.warn(f"backup: cannot read {name}, left out")
+```
+
+Nothing happens when nobody can see it, because the error output is closed.
 
 ## Program
 
