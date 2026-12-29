@@ -58,5 +58,5 @@ starts it from its source in a repository. On which systems it works it says its
 - The JavaScript back end has a large program that people use every day. `npm test` runs the suite `lsp` against it.
 - Whoever builds the extension needs an `omg` for his system. On Linux and Windows on x86-64 it is
   in `bin/`; elsewhere `scripts/build.sh` makes one.
-- The package grew from 756 KB to 983 KB, 300 KB of it `std/` for computers without `omg`.
+- The package grew from 756 KB to 1.15 MB, a good part of it `std/` for computers without `omg`.
 - A server that starts takes a quarter of a second longer to show the first problems in a large file.
