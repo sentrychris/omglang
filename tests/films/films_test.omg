@@ -25,6 +25,7 @@ import "std/test" as test
 import "../../tools/apps/files/sys.omg" as sys
 import "../../tools/apps/films/decode.omg" as decode
 import "../../tools/apps/films/engine.omg" as engine
+import "../../tools/apps/films/letters.omg" as letters
 import "../../tools/apps/films/pages.omg" as pages
 import "../../tools/apps/films/state.omg" as state
 import "../../tools/apps/films/tongues.omg" as tongues
@@ -35,6 +36,7 @@ import "../../tools/audio/source.omg" as source
 import "../../tools/draw/canvas.omg" as canvas
 import "../../tools/video/colour.omg" as colour
 import "../../tools/video/hdr.omg" as hdr
+import "../../tools/video/drawn.omg" as drawn
 import "../../tools/video/film.omg" as film
 import "../../tools/video/decoder.omg" as decoder
 import "../../tools/video/mkv.omg" as mkv
@@ -218,6 +220,154 @@ proc test_random_mkv(folder) {
         }
         f.close()
     }
+    return none
+}
+
+# Subtitles that are pictures, made at random by tests/video/drawn/make.py: in a film,
+# and in files beside it.
+alloc DRAWN := "tests/video/drawn/"
+
+proc told_of(cues, track) {
+    alloc out := []
+    for c in cues.list {
+        alloc line := f"{track} {c.at} {c.end == drawn.FAR ? -1 : c.end} {c.drawn.w} {c.drawn.h}"
+        for p in c.drawn.pieces {
+            alloc a := 1
+            alloc b := 0
+            for v in drawn.pixels(p) {
+                for i in 0..8 {
+                    a := (a + (v >> 8 * i & 255)) % 65521
+                    b := (b + a) % 65521
+                }
+            }
+            line := f"{line} {p.x} {p.y} {p.w} {p.h} {b << 16 | a}"
+        }
+        append(out, line)
+    }
+    return out
+}
+proc test_drawn(folder) {
+    for name in read_dir(folder) {
+        if str_find(name, ".mkv") < 0 { continue }
+        alloc base := folder + name[0:-4]
+        alloc want := split(bytes_to_string(bytes_of(base + ".txt")), "\n")[0:-1]
+        alloc f := film.open(folder + name)
+        alloc readers := {}
+        for tr in f.tracks { if tr.format in drawn.FORMATS { readers[f"{tr.id}"] := drawn.Reader(tr) } }
+        alloc ids := [2, 3]
+        f.want(ids)
+        for p in packets_of(f) { readers[f"{p.track}"].take(p) }
+        same(f"subtitles in {name}", told_of(readers["2"].cues, 2) + told_of(readers["3"].cues, 3), [l for l in want if l[0:1] < "4"])
+        # some of it once more, as after jumps: nothing new, and nothing is lost
+        for i in 0..6 {
+            f.seek(random(20000))
+            for r in ["2", "3"] { readers[r].lost(random(20000000)) }
+            alloc all := packets_of(f)
+            for p in all[0:random(length(all) + 1)] { readers[f"{p.track}"].take(p) }
+        }
+        f.seek(0)
+        for r in ["2", "3"] { readers[r].lost(0) }
+        for p in packets_of(f) { readers[f"{p.track}"].take(p) }
+        same(f"... and after jumps", told_of(readers["2"].cues, 2) + told_of(readers["3"].cues, 3), [l for l in want if l[0:1] < "4"])
+        f.close()
+        alloc sup := drawn.read(base + ".sup", 0)
+        same(f"{name} as a .sup file", sup == false ? [] : told_of(sup, 2), [l for l in want if l[0:2] == "2 "])
+        same("... and the languages in the .idx file", drawn.inside(base + ".idx"), [{which: 0, language: "de"}, {which: 1, language: "fr"}])
+        same("... and their pictures", told_of(drawn.read(base + ".idx", 0), 4) + told_of(drawn.read(base + ".idx", 1), 5), [l for l in want if l[0:1] > "3"])
+    }
+    return none
+}
+
+# Damaged files: whatever they say, there is a list, and each picture in it has its pixels.
+proc test_drawn_damaged(folder, rounds) {
+    alloc dir := fresh_folder("damaged")
+    alloc names := [n[0:-4] for n in read_dir(folder) if str_find(n, ".mkv") >= 0]
+    alloc bad := ""
+    alloc some := 0
+    for i in 0..rounds {
+        alloc name := folder + names[i % length(names)]
+        for end in ["sup", "idx", "sub"] {
+            alloc b := bytes_of(f"{name}.{end}")
+            for k in 0..random(4) {
+                alloc at := random(length(b))
+                match random(4) {
+                    case 0 { b := b[:at] }
+                    case 1 { b := b[:at] + b[at + random(length(b) - at):] }
+                    else { b[at] := random(256) }
+                }
+                if length(b) == 0 { break }
+            }
+            write(f"{dir}/a.{end}", b)
+        }
+        for end in ["sup", "idx"] {
+            try {
+                for t in drawn.inside(f"{dir}/a.{end}") {
+                    alloc cues := drawn.read(f"{dir}/a.{end}", t.which)
+                    if cues == false { continue }
+                    for c in cues.list {
+                        some += 1
+                        if c.end <= c.at { bad := f"{i}: a cue that ends before it begins" }
+                        for p in c.drawn.pieces { if length(drawn.pixels(p)) != p.w * p.h { bad := f"{i}: {length(drawn.pixels(p))} pixels of {p.w} x {p.h}" } }
+                    }
+                }
+            } except err { bad := f"{i}, {end}: {err}" }
+        }
+    }
+    same("damaged files", bad, "")
+    holds("... of which something is left", some > rounds)
+    return none
+}
+
+# A file as Blu-ray has them, for a screen of 1280 x 720: a box of 480 x 60 pixels at
+# 400, 600 in the colours of `table` (Y, Cb, Cr, how much it covers), its left half in the
+# first and its right half in the second, from the first moment to the second (in ms).
+proc sup_of(from, to, table) {
+    proc two(v) { return [v >> 8, v & 255] }
+    alloc row := [0, 0x80 | 0x40, 240, 1, 0, 0x80 | 0x40, 240, 2, 0, 0]
+    alloc data := [*two(480), *two(60)]
+    for i in 0..60 { for v in row { append(data, v) } }
+    alloc out := []
+    proc put(ms, kind, content) {
+        for v in [80, 71, *two(ms * 90 >> 16), *two(ms * 90 & 65535), 0, 0, 0, 0, kind, *two(length(content)), *content] { append(out, v) }
+        return none
+    }
+    put(from, 0x16, [*two(1280), *two(720), 16, 0, 1, 0x80, 0, 0, 1, 0, 0, 0, 0, *two(400), *two(600)])
+    alloc colours := [0, 0]
+    for i, c in table { for v in [i + 1, c[0], c[2], c[1], c[3]] { append(colours, v) } }
+    put(from, 0x14, colours)
+    put(from, 0x15, [0, 0, 0, 0xC0, 0, *two(length(data)), *data])
+    put(from, 0x80, [])
+    put(to, 0x16, [*two(1280), *two(720), 16, 0, 2, 0, 0, 0, 0])
+    put(to, 0x80, [])
+    return to_bytes(out)
+}
+
+# Where they lie over the picture of a film, and how large.
+proc test_places() {
+    alloc one := {kind: "vobsub", x: 800, y: 900, w: 320, h: 60, data: bytes_repeat(0, 100), fields: [0, 0], colours: [0, 0, 0, 0], covers: [0, 0, 0, 0]}
+    proc at(sw, sh, piece, w, h, size, covered) {
+        return [[p.x, p.y, p.w, p.h, length(p.thin), length(p.ink)] for p in letters.pictures({w: sw, h: sh, pieces: [{**one, **piece}]}, w, h, size, covered)][0][0:4]
+    }
+    same("half as large", at(1920, 1080, {}, 960, 540, 1.0, 0), [400, 450, 160, 30])
+    same("a film without its black borders: never outside of it", at(1920, 1080, {}, 1920, 800, 1.0, 0), [800, 740, 320, 60])
+    same("... nor below the buttons", at(1920, 1080, {}, 1920, 800, 1.0, 42), [800, 698, 320, 60])
+    same("... in the upper half", [at(1920, 1080, {y: 200}, 1920, 800, 1.0, 0), at(1920, 1080, {y: 20}, 1920, 800, 1.0, 0)], [[800, 60, 320, 60], [800, 0, 320, 60]])
+    same("a film as an old television, on a wide screen", at(1920, 1080, {}, 1440, 1080, 1.0, 0), [560, 900, 320, 60])
+    same("the wide pixels of a DVD", at(720, 576, {x: 180, y: 500, w: 360, h: 40}, 1024, 576, 1.0, 0), [256, 500, 512, 40])
+    same("... and narrow ones", at(720, 480, {x: 180, y: 420, w: 360, h: 40}, 640, 480, 1.0, 0), [160, 420, 320, 40])
+    same("larger", at(1920, 1080, {}, 1920, 1080, 1.5, 0), [720, 870, 480, 90])
+    same("... but not wider than the film", at(1920, 1080, {x: 160, w: 1600}, 1920, 1080, 1.7, 0), [0, 888, 1920, 72])
+    same("smaller", at(1920, 1080, {}, 1920, 1080, 0.75, 0), [840, 915, 240, 45])
+    # a picture of one colour keeps it, and no size makes it brighter or darker
+    alloc plain := list_repeat(drawn.packed(200, 100, 50, 180), 12 * 7)
+    for [w, h] in [[5, 3], [12, 20], [31, 7], [24, 14], [1, 1], [100, 2]] {
+        alloc px := drawn.resized(plain, 12, 7, w, h)
+        same(f"one colour in {w} x {h}", [length(px), length([v for v in px if v != plain[0]])], [w * h, 0])
+    }
+    same("numbers in .idx files", [drawn.whole_of("00001aF0B"), drawn.whole_of("9"), drawn.whole_of("fF x"), drawn.whole_of("G")], [0x1AF0B, 9, 255, 0])
+    same("times there", [drawn.time_of(s) for s in ["01:02:03:004", "-00:00:01:500", "100:00:00:000", "00:00:01", "a:00:00:000"]], [3723004000, -1500000, 360000000000, 0, 0])
+    alloc edge := [k % 4 < 2 ? 255 : 0 for k in 0..16]
+    same("half of the width", drawn.resized(edge, 4, 4, 2, 4), [219, 36, 219, 36, 219, 36, 219, 36])
     return none
 }
 
@@ -890,6 +1040,24 @@ proc test_texts() {
     e.add_text(dir + "/notes.srt")
     same("one that is none", [e.text.name, e.trouble, length(e.texts)], ["Other.srt", "There are no subtitles in this file.", 5])
     e.close()
+    # pictures: Blu-ray has one language in a file, a DVD several
+    write(dir + "/Holiday.de.sup", sup_of(500, 1500, [[235, 128, 128, 255], [16, 128, 128, 128]]))
+    write(dir + "/Holiday.idx", bytes_of(DRAWN + "10242.idx") + to_bytes("\nid: xx, index: 1\nid: it, index: 2\n"))
+    write(dir + "/Holiday.sub", bytes_of(DRAWN + "10242.sub"))
+    write(dir + "/empty.sup", to_bytes([]))
+    e := new_film(dir + "/Holiday.mkv", "it")
+    same("beside it are pictures too", list.sort([x.name for x in e.texts if x.which >= 0]), ["Deutsch (Holiday.de.sup)", "Deutsch (Holiday.idx)", "Français (Holiday.idx)", "Holiday.idx", "Italiano (Holiday.idx)"])
+    same("a DVD has none in the user's language", [e.text, e.trouble], [none, "There are no subtitles in this file."])
+    e.add_text(dir + "/Holiday.de.sup")
+    alloc seen := []
+    for ms in [499, 500, 1499, 1500] {
+        e.seek(ms * 1000, false)
+        append(seen, length(e.cues()))
+    }
+    same("they come and go", seen, [0, 1, 1, 0])
+    e.add_text(dir + "/empty.sup")
+    same("a file without any", [e.text.name, e.trouble], ["Deutsch (Holiday.de.sup)", "There are no subtitles in this file."])
+    e.close()
     return none
 }
 # A user who does things at random. Whatever they do, what is seen and heard is
@@ -1361,6 +1529,42 @@ proc test_chapters() {
     return none
 }
 
+# Subtitles that are pictures, over the film.
+proc test_pictures_over() {
+    alloc dir := fresh_folder("over")
+    env_state(dir)
+    write(dir + "/film.mkv", bytes_of(FILMS + "film.mkv"))
+    write(dir + "/film.sup", sup_of(200, 2000, [[235, 128, 128, 255], [16, 128, 128, 128]]))
+    alloc f := open_window(640, 402)
+    alloc win := f.win
+    f.open(dir + "/film.mkv")
+    go_by(f, 100)
+    press(f, "space")
+    f.seek(1000000)
+    f.show_text([x for x in f.film.texts if x.which >= 0][0])
+    f.say("")
+    go_by(f, 100)
+    proc dot(x, y) { return win.host.px[(f.screen.y + y) * win.w + f.screen.x + x] & 0xFFFFFF }
+    alloc gray := dot(320, 250)
+    alloc dark := ((gray & 255) * 127 + 127) // 255
+    same("white on the left, half dark on the right, and the film around them", [dot(210, 315), dot(430, 315), dot(190, 315), dot(210, 290), dot(450, 315)],
+        [0xFFFFFF, dark * 0x10101, gray, gray, gray])
+    same("the window is whole", is_whole(f), "")
+    # when the buttons lie over the film, they go up
+    press(f, "f")
+    go_by(f, 100)
+    alloc box := f.screen.box
+    alloc bar := f.root.h - f.bar.h
+    alloc p := f.screen.words.pieces[0]
+    holds("they are above the buttons", f.screen.y + box[1] + p.y + p.h <= bar)
+    press(f, "escape")
+    f.seek(2100000)
+    go_by(f, 100)
+    same("and gone", dot(210, 315), dot(320, 250))
+    f.leave()
+    return none
+}
+
 # A user who does things at random. What the window shows has to be what it shows
 # when all of it is drawn anew, and the picture that belongs to the moment.
 proc test_random(steps, start) {
@@ -1454,6 +1658,12 @@ if length(args) > 2 and args[2] == "--engine" {
     test_leftovers(int(args[4]), int(args[3]))
 } elif length(args) > 2 and args[2] == "--matroska" {
     test_random_mkv(args[3])
+} elif length(args) > 2 and args[2] == "--drawn" {
+    test_drawn(args[3])
+    test_drawn_damaged(args[3], 300)
+    test_places()
+    test_texts()
+    test_pictures_over()
 } elif length(args) > 2 and args[2] == "--chapters" {
     test_files()
     test_chapters()
@@ -1462,6 +1672,9 @@ if length(args) > 2 and args[2] == "--engine" {
 } else {
     test_files()
     test_random_mkv(RANDOM)
+    test_drawn(DRAWN)
+    test_drawn_damaged(DRAWN, quick ? 20 : 100)
+    test_places()
     test_colours()
     test_bright_colours()
     test_words()
@@ -1474,6 +1687,7 @@ if length(args) > 2 and args[2] == "--engine" {
     test_engine_random(quick ? 60 : 400, 5)
     test_window()
     test_chapters()
+    test_pictures_over()
     test_random(quick ? 40 : 300, 6)
 }
 t.finish()
