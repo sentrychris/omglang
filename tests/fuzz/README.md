@@ -79,8 +79,9 @@ Then:
 
 What the language is about to get is written only if you ask for it with
 `--with`, so that programs for the present toolchain stay what they are:
-`operators` (classes whose objects can be added, compared, indexed, shown, ADR 80).
-The reference knows it from the text of the decision. Whoever finishes something
+`operators` (classes whose objects can be added, compared, indexed, shown, ADR 80), `generators`
+(ADR 84), `keys` (`{[a]: 1}`) and `names` (`f(1, width: 3)`, ADR 86).
+The reference knows them from the text of the decisions. Whoever finishes something
 of the kind takes its name out of `gn_with` in `generate.omg`.
 
 `reference.omg` is a small interpreter that walks the syntax tree. The
