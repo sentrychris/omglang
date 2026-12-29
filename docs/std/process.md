@@ -10,14 +10,27 @@ import "std/process" as process
 alloc r := process.run(["sort"], {input: "pear\nfig\n"})
 r.code                                     # 0
 r.stdout                                   # "fig\npear\n"
+
+process.text(["echo", "two  words"])       # "two  words"
 ```
 
 A program and what it is told are a list, so a blank or a `;` in a name means nothing to
 any shell: there is none.
 
-These wait until the programs have ended. To go on in the meantime, use the built-in
-functions below them: `process_start`, `process_wait`, `process_stop`, and `tcp_read`,
-`tcp_write` and `tcp_poll` on the pipes.
+These wait until the programs have ended and keep all that they say. To go on in the
+meantime, or to read a long output line by line, start the program with a builtin and put
+a Reader of `std/io` on its pipe:
+
+```omg
+import "std/io" as io
+alloc p := process_start(["sort"], {stdin: "pipe", stdout: "pipe"})
+tcp_write(p.stdin, "pear\nfig\n")
+tcp_close(p.stdin)
+alloc out := io.Reader(p.stdout)
+out.line()                                 # "fig"
+out.close()
+process_wait(p.process, -1)                # 0
+```
 
 | Option | |
 | --- | --- |
@@ -38,6 +51,7 @@ all went well), `codes` (of each), `stdout`, `stderr` (`""` for what was not kep
 | --- | --- |
 | [`pipeline`](#pipeline) | Run several programs at once, each reading what the one before it writes, as `a \| b \| c` does in a shell. |
 | [`run`](#run) | Run one program and wait for it. |
+| [`text`](#text) | What a program says, without the ends of lines behind it, as `$(...)` in a shell. |
 
 ## pipeline
 
@@ -66,4 +80,20 @@ itself and without quotes: no shell takes it apart.
 process.run(["echo", "a  b", "*"]).stdout  # "a  b *\n"
 process.run(["sort"], {input: "b\na\n"}).stdout  # "a\nb\n"
 process.run(["sleep", "5"], {timeout_ms: 20}).timed_out  # true
+```
+
+## text
+
+```omg
+process.text(argv: [String], options: Dict := {}): String
+```
+
+What a program says, without the ends of lines behind it, as `$(...)` in a shell. When it ends with
+another code than 0, or takes longer than `timeout_ms`, that is an error whose
+text has the code and the last line that the program wrote to its errors.
+
+```omg
+process.text(["sort"], {input: "b\na\n"})  # "a\nb"
+process.text(["sort", "no such file"])     # ProcessError
+process.text(["sleep", "5"], {timeout_ms: 20})  # ProcessError.Timeout
 ```
