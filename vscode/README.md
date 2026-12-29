@@ -134,6 +134,7 @@ variables still there. No `launch.json` is needed. With one:
 | `stopOnEntry` | Stand before the first line. |
 | `console` | `integratedTerminal` (as it is without this), `externalTerminal`, or `internalConsole`, the Debug Console, where the program cannot read what is typed. |
 | `library` | A step also goes into the standard library. |
+| `vm` | The interpreter runs the program, also where machine code would do (see below). |
 | `output` | Where the built program goes, for one that looks for files beside itself. |
 
 `"request": "attach"` with `"processId": "${command:pickProcess}"` takes hold
@@ -141,8 +142,12 @@ of a program that runs already and was built with `omg --build --steps`.
 
 The debugger is `omg-debug`, a program that belongs to OMG. The extension
 looks for it beside `omg`, then for its source in the repository that `omg`
-lies in, then on your `PATH`; `omg.debug.path` names another one. It says
-itself on which systems it works. Today that is Linux on x86-64
+lies in, then on your `PATH`; `omg.debug.path` names another one. On Linux on
+x86-64 the program runs as machine code. On Windows, macOS and ARM the
+interpreter of OMG runs it: the same stops, but slower where it only computes,
+and it cannot take hold of a program that runs already. `"vm": true` asks for
+that on Linux, too, where it is the faster way for a condition that is worked out
+a million times
 ([more](https://github.com/sentrychris/omglang/blob/main/tools/debugger/README.md)).
 
 ### And the small things
