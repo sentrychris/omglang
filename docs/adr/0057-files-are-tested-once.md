@@ -1,54 +1,59 @@
-# 54. The same files are tested once, by several machines
+# 57. The same files are tested once, by several machines
 
 2026-12-29. Accepted.
 
 ## Context
 
 About a dozen threads work on OMG, and a change goes in only when GitHub has tested it on
-top of `main`. A run had 13 jobs and took 27 minutes. Three of them set that time: all suites on one Linux, one
-Windows and one macOS machine. GitHub gives an account 20 machines at a time, 5 of them
-with macOS.
+top of `main`. A run took 27 minutes. One Linux, one Windows and one macOS machine set that time,
+because each did all suites. GitHub gives an account 20 machines at a time, 5 of them with
+macOS.
 
-After a merge the same happened again on `main`, with the same files: a branch that was
-rebased and is merged with "Rebase and merge" gives `main` exactly what its own run has tested. Of
-twelve such runs since 2026-12-27 four failed, all by chance, and each run took 13 machines from the
-next pull request.
+After the merge the same happened again on `main`, with the same files: a branch that was
+rebased gives `main` exactly what its own run has tested. All 25 runs on `main` between 26 and 29
+December were of that kind. Nine of them failed, in checks that fail now and then (at least two had
+found a real mistake that way), and each took the machines from the next pull request.
 
 ## Decision
 
-**The suites are shared among machines.** `tests/run.sh --part 1/2` does the half of the
-suites that the first of two machines gets. Who gets what is worked out from
-[`tests/seconds.txt`](../../tests/seconds.txt), how long each suite took: the longest first, each to
-whoever has the least to do. Each suite is in exactly one part, whatever the file says, and
-`tests/scripts.sh` checks that. `scripts/ci-systems.sh` says how many parts a system has.
+**The suites are shared among machines.** `tests/run.sh --part 1/3` does what the first of three
+machines gets. That is worked out from [`tests/seconds.txt`](../../tests/seconds.txt), which says how long
+each suite takes: the longest first, each to whoever has the least to do. Each suite is in
+exactly one part, whatever that file says, and `tests/scripts.sh` checks it.
+`scripts/ci-systems.sh` says how many machines a system has.
 
-**The files that were tested are known by their name in Git.** When everything in the run of a
-pull request has passed, its last job leaves an artifact named after the tree of the commit it
-tested. The run on `main` looks for the tree of its own commit (`scripts/ci-tested.sh`). If it is
-there, nothing is tested again, and the run is green. If the pull request did
-without macOS and ARM, those two are done now. If there is no such mark, or GitHub does not
-answer, everything is tested.
+**Files that were tested are known by the name that Git has for them.** When everything in the run of a
+pull request has passed, its last job leaves an artifact named after the tree of the commit
+that it tested. The run on `main` looks for the tree of its own commit
+(`scripts/ci-tested.sh`). If it is there, nothing is tested again, and the run is green. If the
+pull request did without macOS and ARM, those are tested now. If there is no such mark, or GitHub
+does not answer, everything is tested.
+
+The rule for merging stays: read by somebody, on top of `main`, and green on that version.
 
 ## Why not something else
 
-- **Leave out suites that a change cannot reach.** Somebody has to keep the list of what
-  reaches what, and nearly all programs use `std/`, `tools/ui` and `bin/`. The rule for macOS stays as
-  it is; a finer one can come when joined pull requests are not the usual way any more.
-- **Try a failed check again by itself.** About half of the checks that failed "by chance" had found a real mistake. They would not be
-  looked at any more.
-- **No runs on `main` at all.** A change that was merged without being on top of `main` would not be seen, and a
-  release asks for a green run there.
-- **Trust the number of the pull request, or its last commit.** GitHub tests the pull request merged into `main` as it was then. Only the tree says what that was.
+- **Leave out suites that a change cannot reach.** Somebody has to keep the list of what reaches
+  what, and nearly everything uses `std/`, `tools/ui` and `bin/`. Joined pull requests change
+  something everywhere anyway.
+- **Try a failed check again by itself.** About half of the checks that failed "by chance" had
+  found a real mistake, such as a kernel that stopped when its terminals were full. Nobody
+  would look at them any more.
+- **No runs on `main` at all.** Nobody would see that a change was merged without being on top of
+  `main`, and a release asks for a green run there.
+- **Trust the number of the pull request, or its last commit.** GitHub tests the pull request
+  merged into `main` as that was then. Only the tree says what it was.
 
 ## Consequences
 
-- A mark from a fork does not count: whoever can change the workflow there can make one.
-- A pull request that was not on top of `main` leaves a mark that fits nothing, and is tested again. So the rule "rebase
-  first" also saves the machines.
-- On `main` nothing is compiled anew on macOS any more unless something is tested there, so the kept
-  executables there ([`scripts/cc-cache`](../../scripts/cc-cache/cc)) get older. The first run of a pull request compiles what has
-  changed since, which is at most 3 minutes.
-- What fails only once in a hundred runs is seen less often, since there are fewer runs. The `Seconds each suite took` at the end
-  of a log and the logs of the machines say more about each.
-- When a suite gets much longer, change its line in `tests/seconds.txt`. A wrong number makes one machine wait for the
-  other, and nothing else.
+- A pull request that was not on top of `main` leaves a mark that fits nothing, and `main` is tested as
+  before.
+- A mark from a fork does not count: anybody could make one there. Whoever may push to this repository
+  could make one too, but could as well change the workflow.
+- What fails once in a hundred runs is seen less often, since there are fewer runs. So look at such
+  a failure when it comes, and do not only start it again.
+- The kept executables for macOS ([`scripts/cc-cache`](../../scripts/cc-cache/cc)) come from runs on
+  `main`. When nothing is compiled there, a new pull request compiles more in its first run. All of it is
+  about three minutes for one machine.
+- When a suite gets much longer, change its line in `tests/seconds.txt`. A wrong number makes one
+  machine finish later than the others, and nothing else.

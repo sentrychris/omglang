@@ -25,7 +25,7 @@ Nobody has to approve a design or a plan.
    it. Add a [decision record](docs/adr/README.md) when later work has
    to live with your choice.
 4. Open a pull request when it is finished, not before: every push takes
-   a dozen machines for half an hour. Say in its description what
+   twenty machines for a quarter of an hour. Say in its description what
    changed for the changelog and the ratings in `STATUS.md`.
 5. **Pull requests go in by their number, lowest first.** When yours is
    the lowest open one, rebase it on main, and merge it once somebody
