@@ -190,8 +190,8 @@ CI fails until the two match `cc_builtins`.
 
 ### Common mistakes
 
-- Forgetting the allowlist (Step A): `square` compiles as a regular
-  function call and you'll see `UndefinedIdentError: square`.
+- Forgetting the allowlist (Step A): `square` is a name that nothing
+  declares, and the program does not begin: `UndefinedIdentError: square`.
 - Forgetting `rt_bi_add` (Step B): a built executable works, and
   `omg --vm foo.omg` says the builtin does not exist, because the VM goes
   through `call_builtin`.
