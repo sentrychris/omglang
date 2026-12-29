@@ -738,6 +738,7 @@ Connections that nobody on the way can read or change (TLS 1.3 and 1.2). [More](
 - [`engine(): servers.Server`](tls.md#serverengine): The engine for one client, for programs that move the bytes themselves.
 - [`start(c): Connection`](tls.md#serverstart): The secure connection to a client that came.
 - [`tls.server(options: Dict): Server`](tls.md#server): The settings of a server.
+- [`tls.self_signed(names: [String] := ["localhost", "127.0.0.1", "::1"], days: Int := 365): Dict`](tls.md#self_signed): A certificate for these names and addresses, and its key, to try things out with.
 
 ## std/net
 
