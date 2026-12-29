@@ -1199,7 +1199,7 @@ of `process_start` and the handles of open files; `tcp_nonblocking` and
 `tcp_close` take the pipes and the `pty`, which starts out not waiting.
 Of a file that is a pipe or a terminal (`file_open("/dev/stdin", "rb")`), `tcp_read` gives what is
 there by now, where `file_read(h, max)` waits for all `max` bytes. For files
-`tcp_read` works in JavaScript, too.
+`tcp_read` and `tcp_write` work in JavaScript, too.
 
 `window_open(title, w, h)`, `window_draw(win, pixels, width)` (one Int
 `0xRRGGBB` per pixel, plain list, or a byte list with four bytes per pixel:

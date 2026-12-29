@@ -2638,11 +2638,14 @@ function omg_file_write(handle, data) {
         if (typeof data !== 'string') omg_panic('TypeError', 'file_write() text handle expects string');
         chunk = Buffer.from(data, 'utf8');
     }
+    return _omg_file_put(h, chunk);
+}
+
+function _omg_file_put(h, chunk) {
     if (h.own === undefined) {
         _omg_put_bytes(h, chunk);
         return chunk.length;
     }
-    if (h.mode.startsWith('r')) _omg_refused('FileError', 'file_write', _omg_no('EBADF', 'it was not opened for that'));
     if (h.own > 2) _omg_fs.writeSync(h.own, chunk);
     else if (h.own === 1 && _omg_out) _omg_out(chunk);
     else (h.own === 1 ? process.stdout : process.stderr).write(chunk);
@@ -3258,8 +3261,24 @@ function omg_tcp_read(handle, max) {
     _omg_opened_to(handle, 'tcp_read', false);
     return omg_bytes_from(_omg_read_piece(h, Math.min(Number(max), 1048576), 'tcp_read'));
 }
-function omg_tcp_write(_h, _data, _offset) {
-    omg_panic('NetError.Unsupported', 'tcp_write is not supported in the JS runtime');
+// To an open file: all from `offset` on.
+function omg_tcp_write(handle, data, offset) {
+    if (!omg_is_int(handle) || !(offset === undefined || omg_is_int(offset)) ||
+        !(typeof data === 'string' || data instanceof OmgBytes || Array.isArray(data))) {
+        omg_panic('TypeError', 'tcp_write() expects (handle: int, data: str | [int], offset: int)');
+    }
+    const h = _omg_handles.get(Number(handle));
+    if (h === undefined || h.folder !== undefined) {
+        omg_panic('NetError.Unsupported', 'tcp_write is not supported in the JS runtime, except for files');
+    }
+    _omg_opened_to(handle, 'tcp_write', true);
+    if (Array.isArray(data) && data.some(v => typeof v !== 'number' || v < 0 || v > 255)) {
+        omg_panic('TypeError', 'tcp_write() expects a list of bytes (0-255)');
+    }
+    const b = omg_to_bytes(data);
+    const from = offset === undefined ? 0 : Number(offset);
+    if (from < 0 || from > b.n) omg_panic('ValueError', 'tcp_write: offset is outside the data');
+    return _omg_file_put(h, Buffer.from(b.a.subarray(from, b.n)));
 }
 function omg_tcp_close(_h) {
     omg_panic('NetError.Unsupported', 'tcp_close is not supported in the JS runtime');
