@@ -2622,13 +2622,13 @@ OMG_NORETURN static void omg_arity_error(const char *name, int least, int most, 
         omg_panicf("TypeError", "function '%s' expects %d to %d arguments, got %d",
                    name, least, most, got);
     }
-    omg_panicf("TypeError", "function '%s' expects %d arguments, got %d",
-               name, most, got);
+    omg_panicf("TypeError", "function '%s' expects %d argument%s, got %d",
+               name, most, most == 1 ? "" : "s", got);
 }
 
 /* A LOAD or STORE of a name that nothing has been stored into yet. */
 OMG_NORETURN static void omg_undefined(const char *name) {
-    omg_panic("UndefinedIdentError", name);
+    omg_panicf("UndefinedIdentError", "%s has no value yet", name);
 }
 
 /* LOAD / STORE through a variable slot that holds a cell. The slot is

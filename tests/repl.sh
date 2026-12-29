@@ -157,7 +157,7 @@ section "REPL: error recovery"
 # Lines are counted from the first one that was typed for this turn.
 assert_eq "undefined name doesn't kill REPL" "Traceback (most recent call last):
   File \"<repl>\", line 1, column 6, in <top-level>
-UndefinedIdentError: nope
+UndefinedIdentError: nope has no value yet
 99" \
     "$(run_repl 'alloc keep := 99
 emit nope
@@ -180,7 +180,7 @@ assert_eq "an error in a proc leaves the proc" "Traceback (most recent call last
 ZeroDivisionError: integer division or modulo by zero
 Traceback (most recent call last):
   File \"<repl>\", line 1, column 6, in <top-level>
-UndefinedIdentError: held" \
+UndefinedIdentError: held has no value yet" \
     "$(run_repl 'proc inner(held) {
     return 1 // held
 }
@@ -319,9 +319,9 @@ emit list.contains(["a/b"], path.join("a", "b"))
 quit')"
 
 # A proc that is typed later, with other arguments than it is called with.
-assert_eq "a call of a proc that comes later" "UndefinedIdentError: notyet
+assert_eq "a call of a proc that comes later" "UndefinedIdentError: notyet has no value yet
 [1, 10]
-TypeError: function 'notyet' expects 1 arguments, got 2
+TypeError: function 'notyet' expects 1 argument, got 2
 100" \
     "$(run_repl 'proc now(x) { return notyet(x) }
 now(1)

@@ -104,7 +104,7 @@ EOF
 # The fix lives in vm.omg's step() handler; only the bytecode-VM paths
 # (omg --vm) exercise it. The built paths have no such wrapper;
 # tests/conformance/undefined_names.omg covers them.
-expected="caught: UndefinedIdentError: undefined_xyz"
+expected="caught: UndefinedIdentError: undefined_xyz has no value yet"
 assert_stdout "no doubled prefix: native interpreted" "$expected" \
     "$OMG_NATIVE" --vm "$TMPDIR_TEST/undef_caught.omg"
 
