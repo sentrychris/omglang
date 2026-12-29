@@ -71,8 +71,7 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 
 ## macOS
 
-- `omg --build --debug` and `--steps` are for Linux and Windows, raw programs
-  for Linux.
+- Raw programs (`omg --build --raw`) are for Linux.
 - What browsers download has to be let through by hand
   ([macOS](../01-quickstart.md#macos)).
 
