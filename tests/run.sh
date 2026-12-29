@@ -91,6 +91,7 @@ BESIDE=(
     pictures
     documents
     writer
+    slides
     pdf
     music
     films
