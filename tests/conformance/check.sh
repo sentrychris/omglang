@@ -49,14 +49,19 @@ conf_frames() { conf_norm | grep '^  File "\|^  \.\.\. ' | sed 's#File ".*[/\\]#
 
 # conformance_program BACKEND LABEL FILE: one program on one backend.
 conformance_program() {
-    local backend="$1" label="$2" f="$3" name expected actual kind last frames marked
+    : > "$CONF_DIR/out"; : > "$CONF_DIR/err"
+    conf_run "$1" "$3"
+    conformance_judge "$2" "$3"
+}
+
+# conformance_judge LABEL FILE: did it do what it should? It has been run: $CONF_DIR/out, $CONF_DIR/err and $CONF_RC.
+conformance_judge() {
+    local label="$1" f="$2" name expected actual kind last frames marked
     name=${f##*/}; name=${name%.omg}
     conf_text expected "${f%.omg}.expected"
-    : > "$CONF_DIR/out"; : > "$CONF_DIR/err"
     case "$f" in
         */fail/*) ;;
         *)
-            conf_run "$backend" "$f"
             conf_text actual "$CONF_DIR/out"
             if [ "$CONF_RC" = 0 ] && [ "$actual" = "$expected" ]; then
                 pass "$name ($label)"
@@ -69,7 +74,6 @@ $(conf_norm < "$CONF_DIR/err" | tail -n 6)"
     esac
     conf_text kind "$f"
     kind=${kind#*$'\n# expect: '}; kind=${kind%%$'\n'*}
-    conf_run "$backend" "$f"
     conf_text actual "$CONF_DIR/out"
     conf_text last "$CONF_DIR/err"
     last=${last##*$'\n'}

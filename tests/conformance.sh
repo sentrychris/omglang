@@ -28,56 +28,46 @@ CONF_DIR="$TMPDIR_TEST/conformance"
 mkdir -p "$CONF_DIR"
 source tests/conformance/check.sh
 
-conf_run() {
-    local backend="$1" f="$2"
-    case "$backend" in
-        run)
-            "$OMG_NATIVE" "$f" >"$CONF_DIR/out" 2>"$CONF_DIR/err"
-            CONF_RC=$? ;;
-        vm)
-            "$OMG_NATIVE" --vm "$f" >"$CONF_DIR/out" 2>"$CONF_DIR/err"
-            CONF_RC=$? ;;
-        covered)
-            # What `omg --cover` starts.
-            "$OMG_NATIVE" --covered "$CONF_DIR/ran" --std "$f" >"$CONF_DIR/out" 2>"$CONF_DIR/err"
-            CONF_RC=$?
-            [ -s "$CONF_DIR/ran.ran" ] || CONF_RC=9 ;;
-        aot)
-            # A build failure leaves its log where the caller looks.
-            [ ! -e "$CONF_DIR/prog" ] || rm -f "$CONF_DIR/prog"
-            if "$OMG_NATIVE" --build "$f" "$CONF_DIR/prog" >"$CONF_DIR/err" 2>&1; then
-                "$CONF_DIR/prog" >"$CONF_DIR/out" 2>"$CONF_DIR/err"
-                CONF_RC=$?
-            else
-                CONF_RC=9
-            fi ;;
-        aot_c)
-            [ ! -e "$CONF_DIR/prog" ] || rm -f "$CONF_DIR/prog"
-            if "$OMG_NATIVE" --build "$f" "$CONF_DIR/prog" --target c >"$CONF_DIR/err" 2>&1; then
-                "$CONF_DIR/prog" >"$CONF_DIR/out" 2>"$CONF_DIR/err"
-                CONF_RC=$?
-            else
-                CONF_RC=9
-            fi ;;
-        js)
-            if "$OMG_NATIVE" --emit-js "$f" "$CONF_DIR/p.js" >"$CONF_DIR/err" 2>&1; then
-                node "$CONF_DIR/p.js" >"$CONF_DIR/out" 2>"$CONF_DIR/err"
-                CONF_RC=$?
-            else
-                CONF_RC=9
-            fi ;;
+# work_for WAY FOLDER FILE: the line for tests/run_many.omg that runs a program this way.
+work_for() {
+    local dir="$2" f="$3" omg="$OMG_NATIVE" t=$'\t' prog="$2/prog${OMG_WINDOWS:+.exe}"
+    case "$1" in
+        run) echo "$dir$t$omg$t$f" ;;
+        vm) echo "$dir$t$omg$t--vm$t$f" ;;
+        covered) echo "$dir$t$omg$t--covered$t$dir/ran$t--std$t$f" ;;       # what `omg --cover` starts
+        aot) echo "$dir$t$omg$t--build$t$f$t$prog$t;$t$prog" ;;
+        aot_c) echo "$dir$t$omg$t--build$t$f$t$prog$t--target${t}c$t;$t$prog" ;;
+        js) echo "$dir$t$omg$t--emit-js$t$f$t$dir/p.js$t;${t}node$t$dir/p.js" ;;
     esac
 }
 
-# corpus BACKEND LABEL: the whole corpus on one backend, several
-# programs at a time. (The C compiler takes seconds over each.)
-corpus() {
-    CORPUS_BACKEND="$1" CORPUS_LABEL="$2"
-    side_by_side corpus_program tests/conformance/*.omg tests/conformance/fail/*.omg
+# run_many LIST: runs them, several at a time, by one program: hundreds of small ones that a shell starts take ten times
+# as long on Windows.
+run_many() { "$OMG_NATIVE" tests/run_many.omg "$1" "$(test_jobs)" "${OMG_TEST_LIMIT:-600}" || fail "$1 is run"; }
+
+# run_of FOLDER: what it said is looked at next. Sets CONF_DIR and CONF_RC, and says how long it took.
+run_of() {
+    local seconds=0
+    CONF_DIR="$1" CONF_RC="none"
+    [ ! -e "$1/code" ] || read -r CONF_RC seconds < "$1/code"
+    CHECK_AT=$((SECONDS - seconds))
 }
-corpus_program() {
-    CONF_DIR="$TMPDIR_TEST"
-    conformance_program "$CORPUS_BACKEND" "$CORPUS_LABEL" "$1"
+
+# corpus WAY LABEL: the whole corpus one way.
+corpus() {
+    local way="$1" label="$2" f name all="$CONF_DIR"
+    for f in tests/conformance/*.omg tests/conformance/fail/*.omg; do
+        name=${f#tests/conformance/} name=${name%.omg}
+        work_for "$way" "$all/$way/$name" "$f"
+    done > "$all/$way.list"
+    run_many "$all/$way.list"
+    for f in tests/conformance/*.omg tests/conformance/fail/*.omg; do
+        name=${f#tests/conformance/} name=${name%.omg}
+        run_of "$all/$way/$name"
+        [ "$way" != covered ] || [ -s "$CONF_DIR/ran.ran" ] || CONF_RC="$CONF_RC, and nothing says what ran"
+        conformance_judge "$label" "$f"
+    done
+    CONF_DIR="$all"
 }
 
 section "Conformance: omg prog.omg"
@@ -184,35 +174,51 @@ INSIDE_WAYS="run vm aot_c js"
 [ -n "$(omg_c_compiler)" ] || INSIDE_WAYS="run vm js"
 command -v node >/dev/null 2>&1 || INSIDE_WAYS="${INSIDE_WAYS% js}"
 INSIDE_BROKEN=$'\n(SyntaxError|UndefinedIdentError|ModuleImportError)'
-inside_a_coroutine() {
-    local name way text expected
-    CONF_DIR="$TMPDIR_TEST" name=${1##*/} name=${name%.omg}
-    conf_text text "$1"
+INSIDE="$CONF_DIR/inside" INSIDE_BEFORE=$TEST_COUNT
+mkdir -p "$INSIDE"
+cp -r tests/conformance/modules "$INSIDE/"
+INSIDE_ALL=""
+for f in tests/conformance/*.omg tests/conformance/fail/*.omg; do
+    case "$f" in */coroutine* | */deep_values.omg) continue ;; esac
     # In a task co_rest() is an error.
-    [[ $'\n'"$text" != *$'\n''import "std/tasks"'* ]] || return
-    if [[ "$text" == *modules/* ]]; then
-        ln -s "$REPO_ROOT/tests/conformance/modules" "$CONF_DIR/modules" 2>/dev/null
-        [ -e "$CONF_DIR/modules/util.omg" ] || cp -r tests/conformance/modules "$CONF_DIR/"
-    fi
-    awk -v direct="$CONF_DIR/direct.omg" -v standing="$CONF_DIR/standing.omg" -f tests/conformance/inside.awk "$1"
-    conf_run run "$CONF_DIR/direct.omg"
+    conf_text text "$f"
+    [[ $'\n'"$text" == *$'\n''import "std/tasks"'* ]] || INSIDE_ALL="$INSIDE_ALL $f"
+done
+# shellcheck disable=SC2086
+awk -v to="$INSIDE" -f tests/conformance/inside.awk $INSIDE_ALL
+for f in $INSIDE_ALL; do
+    name=${f##*/} name=${name%.omg}
+    work_for run "$INSIDE/direct/$name" "$INSIDE/$name.direct.omg"
+done > "$INSIDE/direct.list"
+run_many "$INSIDE/direct.list"
+INSIDE_NAMES=""
+for f in $INSIDE_ALL; do
+    name=${f##*/} name=${name%.omg}
+    run_of "$INSIDE/direct/$name"
     conf_text text "$CONF_DIR/err"
-    [[ ! $'\n'"$text" =~ $INSIDE_BROKEN ]] || return
-    conf_text expected "$CONF_DIR/out" exactly
-    expected="${expected}exit code $CONF_RC"
-    for way in $INSIDE_WAYS; do
-        if [ "$way" = aot_c ] && [ -z "${OMG_TEST_EVERY:-}" ] && [ $((${#name} % 4)) != 0 ]; then continue; fi
-        : > "$CONF_DIR/out"
-        CFLAGS=-O0 conf_run "$way" "$CONF_DIR/standing.omg"
+    [[ $'\n'"$text" =~ $INSIDE_BROKEN ]] || INSIDE_NAMES="$INSIDE_NAMES $name"
+done
+for way in $INSIDE_WAYS; do
+    names=""
+    for name in $INSIDE_NAMES; do
+        [ "$way" != aot_c ] || [ -n "${OMG_TEST_EVERY:-}" ] || [ $((${#name} % 4)) = 0 ] || continue
+        names="$names $name"
+        work_for "$way" "$INSIDE/$way/$name" "$INSIDE/$name.standing.omg"
+    done > "$INSIDE/$way.list"
+    CFLAGS=-O0 run_many "$INSIDE/$way.list"
+    for name in $names; do
+        run_of "$INSIDE/direct/$name"
+        conf_text expected "$CONF_DIR/out" exactly
+        expected="${expected}exit code $CONF_RC"
+        run_of "$INSIDE/$way/$name"
         conf_text text "$CONF_DIR/out" exactly
         text="${text}exit code $CONF_RC"
         if [ "$text" = "$expected" ]; then pass "$name ($way)"; continue; fi
         fail "$name ($way)" "$(diff <(echo "$expected") <(echo "$text") | head -n 5)$(
-            [ "$CONF_RC" -lt 2 ] || tail -n 3 "$CONF_DIR/err")"
+            case "$CONF_RC" in 0 | 1) ;; *) tail -n 3 "$CONF_DIR/err" ;; esac)"
     done
-}
-INSIDE_BEFORE=$TEST_COUNT
-side_by_side inside_a_coroutine $(ls tests/conformance/*.omg tests/conformance/fail/*.omg | grep -v "/coroutine\|/deep_values")
+done
+CONF_DIR="$TMPDIR_TEST/conformance"
 assert_eq "most programs could be tried that way" "yes" \
     "$([ $((TEST_COUNT - INSIDE_BEFORE)) -gt $((95 * $(echo ${INSIDE_WAYS/aot_c/} | wc -w))) ] && echo yes)"
 
