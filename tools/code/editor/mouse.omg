@@ -1,0 +1,373 @@
+;;;omg
+
+# tools/code/editor/mouse.omg
+#
+# What the mouse does in an editor. at() says what is at a pixel, and the procs below it do what VS Code does with a click there:
+#
+#     {place, part, line, sub, zone, mark, text, x, y, bar}
+#
+# part: "text", "empty" (right of the end of a line, or below the last one), "number", "glyph" (left of the numbers), "icon" (a sign there), "fold" (the arrow),
+# "stripe" (the mark of a change beside the numbers), "side" (between numbers and text), "dots" (what stands for a folded block), "zone", "mini", "bar".
+# mark: what model.decorate() was given for it, where the icon, the stripe or a text between the letters is hit.
+
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../base/util.omg" as util
+import "../text/model.omg" as models
+import "../text/words.omg" as words
+import "marks.omg" as marks
+
+proc at(e, x: Int, y: Int): Dict {
+    alloc g := e.box
+    alloc rx := e.to_real(x) - e.real_x()              # from the left edge of the editor, also in a window from right to left
+    alloc ry := y - e.y
+    alloc out := {place: [0, 0], part: "text", line: 0, sub: 0, zone: none, mark: none, text: none, x: x, y: y, rx: rx, ry: ry, bar: "", hangs: false, column: 0}
+    out.bar := e.bars.at(e.to_real(x), y)
+    alloc it := e.lines.at(ry + e.top)
+    out.line := it.line
+    out.sub := it.sub
+    out.zone := it.zone
+    alloc r := e.row(it.line, it.sub)
+    alloc tx := rx - g.text + e.left
+    alloc col := r.col_at(tx)
+    out.place := [it.line, col]
+    out.column := util.most(0, floor(tx / e.face.adv + 0.5))
+    out.hangs := col == r.to and not r.ends
+    if out.bar != "" {
+        out.part := "bar"
+        return out
+    }
+    if g.mini != none and rx >= g.mini.x and rx < g.mini.x + g.mini.w {
+        out.part := "mini"
+        return out
+    }
+    if it.zone != none {
+        out.part := "zone"
+        return out
+    }
+    alloc below := ry + e.top >= it.y + e.lines.row_h
+    alloc on := below ? [] : e.marks.on_lines(it.line, it.line)[it.line] ?? []
+    if rx < g.text {
+        if rx < g.numbers {
+            out.part := "glyph"
+            for m in on {
+                if (m[1].gutter ?? none) != none and m[0][0] == it.line and it.sub == 0 {
+                    out.part := "icon"
+                    out.mark := m[2]
+                }
+            }
+        } elif rx < g.marks { out.part := "number" } else {
+            out.part := "side"
+            alloc arrow := g.marks_w > theme.px(18) ? g.text - theme.px(18) : g.text
+            if rx >= arrow and it.sub == 0 and not below and e.folds.look(it.line) != "" { out.part := "fold" } else {
+                for m2 in on {
+                    if has_key(m2[1], "bar") {
+                        out.part := "stripe"
+                        out.mark := m2[2]
+                    }
+                }
+            }
+        }
+        return out
+    }
+    if below {
+        out.part := "empty"
+        # as VS Code: a click below all goes to the end
+        out.place := e.model.end()
+        out.hangs := false
+        return out
+    }
+    if tx >= r.w {
+        out.part := "empty"
+        if r.ends and e.folds.is_closed(it.line) and tx < r.w + e.dots_w() { out.part := "dots" }
+        return out
+    }
+    alloc l := r.letter_at(tx)
+    if l != none and l[1] != none {
+        out.text := l[1].how
+        out.mark := l[1].mark
+    }
+    return out
+}
+
+# What a click does. True when the button is ours until it is let go.
+proc press(e, x: Int, y: Int, button: Int, clicks: Int, held: Int): Bool {
+    alloc h := at(e, x, y)
+    if h.part == "bar" and button == 1 {
+        e.bars.press(h.bar, e.to_real(x), y)
+        e.pull := {kind: "bar"}
+        return true
+    }
+    if button == 3 { return false }
+    alloc told := {**h, button: button, clicks: clicks, held: held, taken: false}
+    e.on_click.fire(told)
+    if told.taken {
+        e.pull := {kind: "taken"}
+        return true
+    }
+    e.pull := {kind: "none"}
+    alloc p := h.place
+    if h.part == "fold" and button == 1 {
+        e.folds.toggle(h.line)
+        return true
+    }
+    if h.part == "dots" and button == 1 {
+        e.folds.open(h.line)
+        return true
+    }
+    if h.part in ["glyph", "icon", "stripe", "side", "mini"] { return true }
+    if h.part == "zone" and (h.zone.widget != none or h.zone.still) { return true }
+    if button != 1 and button != 2 { return true }
+    e.win.set_focus(e)
+    alloc how := {kind: "text", numbers: h.part == "number", count: button == 1 ? clicks : 1, button: button, selecting: (held & core.SHIFT) != 0, from: p, word: none, last: p, timer: 0,
+        rest: 0.0, outside: none, since: 0, lead: length(e.selections) - 1, column: h.column, row: row_number(e, h)}
+    e.pull := how
+    if h.part == "number" and not e.options.selectOnLineNumbers { return true }
+    if h.hangs { e.next_hang := p }
+    go(e, h, held)
+    # from now on it draws what is selected
+    how.selecting := true
+    return true
+}
+proc row_number(e, h) { return e.lines.row_of(h.line) + h.sub }
+
+# The keys that make more carets, and the others that a click can have.
+proc more_carets(e, held: Int): Bool {
+    return (held & (e.options.multiCursorModifier == "alt" ? core.ALT : core.CTRL)) != 0
+}
+proc table(e) { return words.table(e.options.wordSeparators) }
+proc line_range(m, line: Int): [Int] { return line + 1 < m.line_count() ? [line, 0, line + 1, 0] : [line, 0, line, m.line_length(line)] }
+
+# The selections as they are now that the mouse is at h.
+proc go(e, h, held) {
+    alloc d := e.pull
+    alloc m := e.model
+    alloc p := h.place
+    alloc more := more_carets(e, held)
+    alloc list := e.selections[:]
+    proc set(s) { return e.set_selections([s], "mouse") }
+    # the caret that came last goes, the others stay
+    proc set_last(s) {
+        list[d.lead] := s
+        return e.set_selections(list, "mouse")
+    }
+    if d.button == 2 { return column_select(e, h, d.selecting) }
+    if d.numbers or d.count == 3 {
+        if d.selecting and d.word == none {
+            # Shift with a click: from where the selection began
+            alloc s := more ? list[d.lead] : list[0]
+            d.word := line_range(m, s[0])
+        }
+        if not d.selecting {
+            d.word := line_range(m, p[0])
+            if more and d.numbers {
+                append(list, d.word)
+                d.lead := length(list) - 1
+                return e.set_selections(list, "mouse")
+            }
+            return more ? set_last(d.word) : set(d.word)
+        }
+        alloc now := line_range(m, p[0])
+        alloc s2 := p[0] >= d.word[0] ? [d.word[0], d.word[1], now[2], now[3]] : [d.word[2], d.word[3], now[0], now[1]]
+        return more ? set_last(s2) : set(s2)
+    }
+    if d.count >= 4 { return set(m.whole()) }
+    if d.count == 2 {
+        if h.text != none and d.word == none { return none }
+        if d.word == none {
+            alloc w := words.selected(m, p, table(e))
+            d.word := [p[0], w[0], p[0], w[1]]
+            return more ? set_last(d.word) : set(d.word)
+        }
+        alloc s3 := words.drawn(m, d.word, p, table(e))
+        return more ? set_last(s3) : set(s3)
+    }
+    if more {
+        alloc other := e.options.multiCursorModifier == "alt" ? core.CTRL : core.ALT
+        if (held & other) != 0 { return none }
+        if (held & core.SHIFT) != 0 { return column_select(e, h, true) }
+        if d.selecting { return set_last([list[d.lead][0], list[d.lead][1], *p]) }
+        # one that is there goes away again
+        if length(list) > 1 {
+            for i, s4 in list {
+                alloc r := e.ordered(s4)
+                if not models.before(p, [r[0], r[1]]) and not models.before([r[2], r[3]], p) {
+                    list := [*list[:i], *list[i + 1:]]
+                    d.lead := length(list) - 1
+                    d.kind := "none"
+                    return e.set_selections(list, "mouse")
+                }
+            }
+        }
+        append(list, [*p, *p])
+        d.lead := length(list) - 1
+        return e.set_selections(list, "mouse")
+    }
+    if d.selecting {
+        if (held & core.ALT) != 0 or e.options.columnSelection { return column_select(e, h, true) }
+        return set([list[0][0], list[0][1], *p])
+    }
+    return set([*p, *p])
+}
+
+# A block of text: a selection on each row between where it began and the mouse, over the same columns.
+proc column_select(e, h, selecting) {
+    alloc d := e.pull
+    alloc to := row_number(e, h)
+    if not has_key(d, "block") {
+        d.block := [d.row, d.column]
+        if selecting {
+            # it goes on from the caret that is there
+            alloc s := e.selections[0]
+            d.block := [e.lines.row_of(s[0]) + e.sub_of([s[0], s[1]]), e.columns_of([s[0], s[1]])]
+        }
+    }
+    return e.set_selections(e.block(d.block[0], d.block[1], to, h.column), "mouse")
+}
+
+proc drag(e, x: Int, y: Int) {
+    alloc d := e.pull
+    if d == none or e.box == none or e.model == none { return none }
+    if d.kind == "bar" { return e.bars.drag(e.to_real(x), y) }
+    if d.kind != "text" { return none }
+    alloc held := e.win.mouse_held
+    # outside it goes on scrolling, faster the further away
+    alloc rx := e.to_real(x) - e.real_x()
+    alloc g := e.box
+    alloc [up, down] := [e.y - y, y - (e.y + e.h)]
+    alloc [left, right] := [g.text - rx, rx - g.right]
+    if up > 0 or down > 0 or (left > 0 or right > 0) and not d.numbers {
+        d.outside := up > 0 ? ["y", 0 - up] : (down > 0 ? ["y", down] : (left > 0 ? ["x", 0 - left] : ["x", right]))
+        if d.timer == 0 {
+            d.since := e.clock()
+            pull_on(e)
+        }
+        return none
+    }
+    d.outside := none
+    alloc h := at(e, x, y)
+    if h.hangs { e.next_hang := h.place }
+    go(e, h, held)
+    e.reveal_caret()
+    return none
+}
+# While the mouse is outside: scroll and select, in steps of time.
+proc pull_on(e) {
+    alloc d := e.pull
+    if d == none or d.kind != "text" or d.outside == none or e.win == none { return none }
+    alloc now := e.clock()
+    alloc passed := util.between(now - d.since, 1, 100)
+    d.since := now
+    alloc [way, far] := d.outside
+    if way == "y" {
+        alloc by := whole_part(d, speed(e.h, abs(far), e.lines.row_h) * passed / 1000 * e.lines.row_h)
+        e.roll_to(e.top + (far < 0 ? 0 - by : by))
+        # the place in the last row under the mouse, or else the end of what one sees
+        alloc edge := e.lines.at(far < 0 ? e.top : e.top + e.h - 1)
+        alloc h := at(e, e.win.mouse[0], e.y + e.h - 1 - (e.wide > e.box.right - e.box.text ? e.box.flat_h : 0))
+        if h.zone == none {
+            if far < 0 or h.line != edge.line or h.sub != edge.sub or e.top + e.h >= e.lines.height() {
+                h.line := edge.line
+                h.sub := edge.sub
+                h.place := [edge.line, far < 0 ? e.row(edge.line, edge.sub).from : e.row(edge.line, edge.sub).to]
+                h.hangs := false
+            }
+            go(e, h, e.win.mouse_held)
+        }
+    } else {
+        alloc by2 := whole_part(d, speed(e.box.right - e.box.text, abs(far), e.face.wide) * passed / 1000 * e.face.wide * 0.5)
+        e.roll_x(e.left + (far < 0 ? 0 - by2 : by2))
+        alloc h2 := at(e, e.win.mouse[0], util.between(e.win.mouse[1], e.y, e.y + e.h - 1))
+        if h2.zone == none {
+            alloc r := e.row(h2.line, h2.sub)
+            h2.place := [h2.line, far < 0 ? r.from : r.to]
+            h2.hangs := far > 0 and not r.ends
+            if h2.hangs { e.next_hang := h2.place }
+            go(e, h2, e.win.mouse_held)
+        }
+    }
+    d.timer := e.win.after(16, proc() {
+        d.timer := 0
+        return pull_on(e)
+    })
+    return none
+}
+# Rows or letters in a second, as in VS Code: it follows from how far away the mouse is and how much one sees.
+proc speed(room: Int, far: Int, one: Int | Float): Float {
+    alloc [page, away] := [room / one, far / one]
+    if away <= 1.5 { return util.most(30, page * (1 + away)) * 1.0 }
+    if away <= 3 { return util.most(60, page * (2 + away)) * 1.0 }
+    return util.most(200, page * (7 + away)) * 1.0
+}
+# Pixels are whole, what is left over counts the next time.
+proc whole_part(d, n: Float): Int {
+    n += d.rest
+    alloc by := floor(n)
+    d.rest := n - by
+    return by
+}
+proc release(e, x: Int, y: Int, button: Int) {
+    alloc d := e.pull
+    e.pull := none
+    if d == none { return none }
+    if (d.timer ?? 0) != 0 and e.win != none { e.win.cancel(d.timer) }
+    if d.kind == "bar" { e.bars.release() }
+    return none
+}
+
+# The pointer goes over it without a button.
+proc moved(e, x: Int, y: Int) {
+    alloc h := at(e, x, y)
+    alloc side := h.rx < e.box.text and h.rx >= e.box.left
+    if side != e.over_side {
+        e.over_side := side
+        e.damage()
+    }
+    e.bars.set_over(h.bar, true)
+    alloc key := [h.part, h.place, h.line, h.zone == none ? 0 : h.zone.id, h.text]
+    if e.last_hit == key { return none }
+    e.last_hit := key
+    e.on_hover.fire(h)
+    return none
+}
+proc left(e) {
+    if e.over_side {
+        e.over_side := false
+        e.damage()
+    }
+    e.bars.set_over("", false)
+    if e.last_hit != none {
+        e.last_hit := none
+        e.on_hover.fire(none)
+    }
+    return none
+}
+proc pointer(e, x: Int, y: Int): String {
+    alloc h := at(e, x, y)
+    if h.part in ["text", "empty"] { return e.hot_link ? "hand" : "text" }
+    if h.part in ["fold", "dots", "icon", "stripe"] { return "hand" }
+    return h.part == "number" and e.options.selectOnLineNumbers ? "arrow" : "arrow"
+}
+
+# turn: 1 for a notch up
+proc wheel(e, turn: Int, x: Int, y: Int): Bool {
+    alloc o := e.options
+    alloc held := e.win.wheel_held
+    if (held & core.CTRL) != 0 and o.mouseWheelZoom {
+        e.zoom_by(turn)
+        return true
+    }
+    if not o["scrollbar.handleMouseWheel"] { return false }
+    alloc by := turn * theme.px(50) * o.mouseWheelScrollSensitivity
+    if (held & core.ALT) != 0 { by *= o.fastScrollSensitivity }
+    alloc was := e.top
+    e.scroll_by(0 - floor(by + 0.5))
+    return was != e.top or e.full_h() > e.h and (o["scrollbar.alwaysConsumeMouseWheel"] or e.focused())
+}
+proc slide(e, turn: Int, x: Int, y: Int): Bool {
+    if e.wide <= e.box.right - e.box.text { return false }
+    alloc by := turn * theme.px(50) * e.options.mouseWheelScrollSensitivity
+    if (e.win.wheel_held & core.ALT) != 0 { by *= e.options.fastScrollSensitivity }
+    e.roll_x(e.left + floor((e.win.mirrored ? 0 - by : by) + 0.5))
+    return true
+}

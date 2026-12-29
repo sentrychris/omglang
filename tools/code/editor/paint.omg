@@ -1,0 +1,774 @@
+;;;omg
+
+# tools/code/editor/paint.omg
+#
+# What an editor looks like. Every row of the screen is a picture of its own, with the number of the line, what lies behind the letters and the letters.
+# It is kept with a list of all that it was drawn from (`sig`), and drawn again only when one of these things is another now. So scrolling
+# draws what comes into sight, and typing one row. Carets, gaps, bars and the small picture come on top.
+
+import "../../draw/canvas.omg" as canvas
+import "../../draw/font.omg" as letters
+import "../../draw/shape.omg" as shape
+import "../../lib/utf8.omg" as utf8
+import "../../ui/theme.omg" as theme
+import "../base/util.omg" as util
+import "../text/model.omg" as models
+import "../work/look.omg" as look
+import "guides.omg" as guides
+import "marks.omg" as marks
+import "row.omg" as rows
+
+alloc WAVE := {}                       # "size" -> one step of a wave, and other small shapes
+
+proc rounded(n: Int | Float): Int { return floor(n + 0.5) }
+
+# What can be seen, from top to bottom: [{line, sub, y: counted from the top of all, zone}, ...]
+proc in_sight(e): [Dict] {
+    alloc out := []
+    alloc end := e.top + e.h
+    alloc at := e.lines.at(e.top)
+    alloc high := e.lines.height()
+    loop true {
+        append(out, at)
+        alloc next := at.y + (at.zone == none ? e.lines.row_h : at.zone.px)
+        if next >= end or next >= high { break }
+        at := e.lines.at(next)
+    }
+    return out
+}
+
+# Things that all rows of a picture need to know, worked out once for each.
+class Frame {
+    proc init(e, items: [Dict]) {
+        self.e := e
+        self.items := items
+        alloc first := items[0].line
+        alloc last := items[-1].line
+        self.first := first
+        self.last := last
+        self.marks := e.marks.on_lines(first, last)
+        self.tokens := e.model.tokens
+        self.palette := self.tokens == none ? none : self.tokens.palette ?? none
+        alloc o := e.options
+        alloc focused := e.focused()
+        self.focused := focused
+        alloc empty := true
+        alloc carets := {}
+        for s in e.selections {
+            if s[0] != s[2] or s[1] != s[3] { empty := false }
+            carets[s[2]] := true
+        }
+        self.carets := carets
+        self.empty := empty
+        alloc light := o.renderLineHighlight
+        alloc now := focused or not o.renderLineHighlightOnlyWhenFocus
+        self.line_light := now and empty and (light == "line" or light == "all")
+        self.side_light := now and (light == "gutter" or light == "all")
+        self.picked := list_repeat(none, length(items))
+        self.pick_color := look.c[focused ? "editor.selectionBackground" : "editor.inactiveSelectionBackground"] ?? 0
+        if not empty { for s2 in e.selections { if s2[0] != s2[2] or s2[1] != s2[3] { self.pick(e.ordered(s2)) } } }
+        alloc g := o["guides.indentation"]
+        self.guides := none
+        if g {
+            self.guides := e.guides()
+            alloc a := o["guides.highlightActiveIndentation"]
+            self.active := a == false ? [0, -1, 0] : self.guides.active(util.between(e.caret()[0], 0, e.model.line_count() - 1), first, last)
+        }
+        self.pairs := e.pair_guides(first, last)
+    }
+    # Where a selection lies on the rows: [left, right, corners], as VS Code rounds them: each corner is 0 when it is round, 1 when it is round
+    # inwards because the row beside it goes further, and 2 when that ends at the same place.
+    proc pick(s) {
+        alloc e := self.e
+        alloc adv := e.face.adv
+        alloc found := []
+        alloc gaps := false
+        for i, it in self.items {
+            if it.zone != none or it.line < s[0] or it.line > s[2] { continue }
+            alloc r := e.row(it.line, it.sub)
+            alloc a := it.line == s[0] ? util.most(s[1], r.from) : r.from
+            alloc b := it.line == s[2] ? util.least(s[3], r.to) : r.to
+            alloc on := it.line < s[2] and r.ends
+            if a > b or a == b and not on or a == r.to and not r.ends { continue }
+            alloc spans := a == b ? [[r.x_of(a), r.x_of(a)]] : r.spans(a, b)
+            if length(spans) == 0 { continue }
+            if on { spans[-1][1] += adv }
+            if length(spans) > 1 { gaps := true }
+            append(found, [i, spans])
+        }
+        alloc round := not gaps and e.options.roundedSelection
+        for k, f in found {
+            for sp in f[1] {
+                alloc c := [2, 2, 2, 2]                   # left above, left below, right above, right below
+                if round {
+                    c := [0, 0, 0, 0]
+                    if k > 0 {
+                        alloc p := found[k - 1][1][0]
+                        if abs(sp[0] - p[0]) < adv / 4 { c[0] := 2 } elif sp[0] > p[0] { c[0] := 1 }
+                        if abs(sp[1] - p[1]) < adv / 4 { c[2] := 2 } elif p[0] < sp[1] and sp[1] < p[1] { c[2] := 1 }
+                    }
+                    if k + 1 < length(found) {
+                        alloc n := found[k + 1][1][0]
+                        if abs(sp[0] - n[0]) < adv / 4 { c[1] := 2 } elif n[0] < sp[0] and sp[0] < n[1] { c[1] := 1 }
+                        if abs(sp[1] - n[1]) < adv / 4 { c[3] := 2 } elif sp[1] < n[1] { c[3] := 1 }
+                    }
+                }
+                if self.picked[f[0]] == none { self.picked[f[0]] := [] }
+                append(self.picked[f[0]], [sp[0], sp[1], *c])
+            }
+        }
+        return none
+    }
+    proc number(line: Int): String {
+        alloc how := self.e.options.lineNumbers
+        if type_of(how) == 7 { return how(line + 1) }
+        if how == "off" { return "" }
+        alloc here := self.e.caret()[0]
+        if how == "relative" and line != here { return "" + abs(here - line) }
+        if how == "interval" and line != here and (line + 1) % 10 != 0 and line + 1 != self.e.model.line_count() { return "" }
+        return "" + (line + 1)
+    }
+}
+
+# The whole editor.
+proc paint(e) {
+    alloc turned := canvas.mirror(false)
+    alloc x := turned ? canvas.other_side(e.x, e.w) : e.x
+    alloc clip := canvas.get_clip()
+    alloc g := e.box
+    alloc items := in_sight(e)
+    alloc f := Frame(e, items)
+    alloc bg := look.c["editor.background"]
+    alloc h := e.lines.row_h
+    alloc left := x + g.left
+    alloc keep := {}
+    alloc y := e.y
+    for i, it in items {
+        y := e.y + it.y - e.top
+        alloc high := it.zone == none ? h : it.zone.px
+        if y + high <= clip[1] or y >= clip[3] {
+            # not asked for now, but its picture can be of use
+            if it.zone == none {
+                alloc key := f"{it.line}/{it.sub}"
+                if has_key(e.pics, key) { keep[key] := e.pics[key] }
+            }
+            continue
+        }
+        if it.zone != none {
+            canvas.fill(left, y, g.right - g.left, high, bg)
+            paint_zone(e, it.zone, x, y)
+            continue
+        }
+        alloc p := picture(e, f, i, it)
+        keep[f"{it.line}/{it.sub}"] := p
+        canvas.paste(p.pic, left, y)
+    }
+    if items[0].y > e.top { canvas.fill(left, e.y, g.right - g.left, items[0].y - e.top, bg) }
+    y := e.y + items[-1].y - e.top + (items[-1].zone == none ? h : items[-1].zone.px)
+    if y < e.y + e.h {
+        canvas.fill(left, y, g.right - g.left, e.y + e.h - y, bg)
+        rulers(e, x, y, e.y + e.h - y)
+    }
+    # pictures that are not seen any more serve for others
+    for key2, p2 in e.pics { if not has_key(keep, key2) and length(e.spare) < 8 { append(e.spare, p2) } }
+    e.pics := keep
+    if e.model.line_count() == 1 and e.hint != "" and e.model.line_length(0) == 0 {
+        canvas.write(e.fonts[0], e.hint, x + g.text - e.left, e.y + e.lines.head - e.top + e.base, look.c["editor.placeholder.foreground"] ?? look.c["input.placeholderForeground"])
+    }
+    if e.held != none { held(e, x) }
+    carets(e, x)
+    if e.drop_at != none { drop_mark(e, x) }
+    if e.top > 0 and e.options["scrollbar.useShadows"] { shadow(x + g.left, e.y, g.right - g.left) }
+    e.sides_paint(x)
+    canvas.mirror(turned)
+    return none
+}
+
+# --- a row ------------------------------------------------------------------------------
+
+proc picture(e, f, i, it): Dict {
+    alloc r := e.row(it.line, it.sub)
+    alloc key := f"{it.line}/{it.sub}"
+    alloc g := e.box
+    alloc w := g.right - g.left
+    alloc on := f.marks[it.line] ?? none
+    alloc toks := f.tokens == none ? none : f.tokens.line(it.line)
+    alloc number := it.sub == 0 ? f.number(it.line) : ""
+    alloc fold := it.sub == 0 ? e.folds.look(it.line) : ""
+    alloc here := has_key(f.carets, it.line)
+    alloc lights := here ? (e.caret_row(it.line, it.sub) ? 2 : (e.cols > 0 ? 1 : 0)) : 0
+    alloc bars := guide_bars(e, f, it, r)
+    alloc short := length(r.b) < 5000
+    alloc sig := [e.look_key, e.left, w, number, here, lights, f.line_light, f.side_light, f.pick_color, fold, r.from, r.to, r.ends, r.x0, short ? r.b : e.model.version, toks,
+        on == none ? none : [[m[0], m[1]] for m in on], f.picked[i], bars, e.shows_spaces, fold == "open" and e.shows_folds(), r.more, r.texts == none ? none : [t.how for t in r.texts]]
+    alloc p := e.pics[key] ?? none
+    if p != none and p.sig == sig and p.w == w { return p }
+    if p == none or p.w != w or p.h != e.lines.row_h {
+        p := none
+        loop p == none and length(e.spare) > 0 {
+            p := list_pop(e.spare)
+            if p.w != w or p.h != e.lines.row_h { p := none }
+        }
+        if p == none { p := {pic: canvas.make(w, e.lines.row_h), w: w, h: e.lines.row_h, sig: none} }
+    }
+    p.sig := sig
+    e.drawn_rows += 1
+    alloc before := canvas.target(p.pic)
+    canvas.clip(0, 0, w, e.lines.row_h)
+    draw_row(e, f, i, it, r, on, toks, number, fold, lights, bars)
+    canvas.target(before)
+    return p
+}
+
+# In a picture of its own: its left edge is that of the numbers.
+proc draw_row(e, f, i, it, r, on, toks, number, fold, lights, bars) {
+    alloc c := look.c
+    alloc g := e.box
+    alloc h := e.lines.row_h
+    alloc w := g.right - g.left
+    alloc text := g.text - g.left                 # where the text begins when it is not scrolled
+    alloc bg := c["editor.background"]
+    canvas.fill(0, 0, w, h, bg)
+    alloc side := c["editorGutter.background"] ?? 0
+    if side != 0 and side != bg and text > 0 { canvas.fill(0, 0, text, h, side) }
+    alloc strong := look.now.type[:2] == "hc"
+    # --- the side ---
+    if on != none {
+        for m in on {
+            alloc s := m[1]
+            if has_key(s, "margin") { canvas.fill(0, 0, text, h, marks.color_of(s.margin, 0)) }
+        }
+    }
+    alloc light := c["editor.lineHighlightBackground"] ?? 0
+    alloc frame := c["editor.lineHighlightBorder"] ?? 0
+    alloc thick := theme.px(strong ? 1 : 2)
+    if lights > 0 and f.side_light {
+        if light != 0 { canvas.fill(0, 0, text, h, light) }
+        if lights == 2 and frame != 0 {
+            if f.line_light {
+                canvas.fill(0, 0, text, thick, frame)
+                canvas.fill(0, h - thick, text, thick, frame)
+                canvas.fill(0, 0, thick, h, frame)
+            } else { canvas.frame(0, 0, text, h, thick, frame) }
+        }
+    }
+    if number != "" {
+        alloc color := c[f.carets[it.line] ?? false ? "editorLineNumber.activeForeground" : "editorLineNumber.foreground"]
+        if it.line + 1 == e.model.line_count() and e.model.line_length(it.line) == 0 and (c["editorLineNumber.dimmedForeground"] ?? 0) != 0 { color := c["editorLineNumber.dimmedForeground"] }
+        if on != none { for m2 in on { if has_key(m2[1], "number") { color := marks.color_of(m2[1].number, color) } } }
+        alloc nf := e.fonts[0]
+        alloc nw := length(number) * letters.advance(nf, 48)
+        rows.put(nf, to_bytes(string_bytes(number)), 0, length(number), g.numbers + g.numbers_w - nw - g.left + 0.0, letters.advance(nf, 48) + 0.0, e.base, color)
+    }
+    if on != none {
+        for m3 in on {
+            alloc s3 := m3[1]
+            if has_key(s3, "gutter") and s3.gutter != none and it.sub == 0 and it.line == m3[0][0] and g.icons_w > 0 {
+                alloc size := util.least(theme.px(16), h)
+                look.sign(s3.gutter, g.icons - g.left + (g.icons_w - size) // 2, (h - size) // 2, size, marks.color_of(s3.gutter_color ?? none, c["icon.foreground"]))
+            }
+            if has_key(s3, "bar") and g.marks_w > 0 {
+                alloc color3 := marks.color_of(s3.bar, 0)
+                alloc x3 := g.marks - g.left + theme.px(5)
+                alloc wide := theme.px(3)
+                alloc bar := s3.bar_look ?? "solid"
+                if bar == "triangle" {
+                    if it.line == m3[0][2] and r.ends { canvas.polygon([x3, h - theme.px(4), x3 + theme.px(4), h, x3, h + theme.px(4)], color3) }
+                } elif bar == "dashed" {
+                    alloc y3 := 0 - (it.y % theme.px(6))
+                    loop y3 < h {
+                        canvas.fill(x3, y3, wide, theme.px(4), color3)
+                        y3 += theme.px(6)
+                    }
+                } else { canvas.fill(x3, 0, wide, h, color3) }
+            }
+        }
+    }
+    if fold != "" and (fold == "closed" or e.shows_folds()) {
+        alloc size2 := theme.px(e.options.fontSize * 1.15)
+        look.sign(fold == "closed" ? "chevron-right" : "chevron-down", g.marks - g.left + theme.px(2) + (g.marks_w - theme.px(2) - size2) // 2, (h - size2) // 2, size2, c["editorGutter.foldingControlForeground"])
+    }
+
+    # --- behind the text ---
+    canvas.clip(text, 0, w, h)
+    alloc x := text - e.left
+    alloc row_w := util.most(w - text, e.wide - e.left)
+    rulers_on(e, x, 0, h)
+    if on != none {
+        for m4 in on {
+            alloc s4 := m4[1]
+            if s4.whole_line ?? false {
+                canvas.fill(text, 0, w - text, h, marks.color_of(s4.background ?? none, 0))
+                alloc edge := marks.color_of(s4.border ?? none, 0)
+                if edge != 0 {
+                    if it.line == m4[0][0] and it.sub == 0 { canvas.fill(text, 0, w - text, theme.px(1), edge) }
+                    if it.line == m4[0][2] and r.ends { canvas.fill(text, h - theme.px(1), w - text, theme.px(1), edge) }
+                }
+            }
+        }
+    }
+    if fold == "closed" and e.options.foldingHighlight { canvas.fill(text, 0, w - text, h, c["editor.foldBackground"]) }
+    if lights > 0 and f.line_light {
+        if light != 0 { canvas.fill(text, 0, w - text, h, light) }
+        if lights == 2 and frame != 0 {
+            canvas.fill(text, 0, w - text, thick, frame)
+            canvas.fill(text, h - thick, w - text, thick, frame)
+            if not f.side_light { canvas.fill(x, 0, thick, h, frame) }
+            canvas.fill(x + e.left + row_w - thick, 0, thick, h, frame)
+        }
+    }
+    alloc picked := f.picked[i]
+    if picked != none { for s5 in picked { selection(x + s5[0], x + s5[1], h, s5, f.pick_color) } }
+    for b in bars {
+        if b[2] == "|" { canvas.fill(rounded(x + b[0]), 0, theme.px(1), h, b[1]) } else { canvas.fill(rounded(x + b[0]), b[2] == "^" ? 0 : h - theme.px(1), rounded(b[3]), theme.px(1), b[1]) }
+    }
+    if on != none { for m5 in on { if not (m5[1].whole_line ?? false) { behind(e, m5, it, r, x, h) } } }
+    if e.shows_spaces != "none" { spaces(e, f, i, it, r, x, h) }
+
+    if r.texts != none { for t in r.texts { behind_text(t, x + r.x0, h) } }
+
+    # --- the text ---
+    alloc pieces := pieces_of(e, f, r, toks, on, it, picked)
+    r.paint(pieces, x, e.base, text, w)
+    if toks != none and length(toks) > 0 { token_lines(e, r, toks, x, f.palette) }
+    if on != none { for m6 in on { over(e, m6, it, r, x, h) } }
+    if r.more > 0 { canvas.write(e.fonts[0], f"Show more ({amount(r.more)})", x + r.w, e.base, c["textLink.foreground"]) }
+    if fold == "closed" and r.ends { dots(x + r.w, h, e) }
+    canvas.clip(0, 0, w, h)
+    return none
+}
+
+# [first column, end, colour, font, ...] for the letters of a row.
+proc pieces_of(e, f, r, toks, on, it, picked): List {
+    alloc fg := look.c["editor.foreground"]
+    alloc out := []
+    alloc at := r.from
+    alloc to := r.to
+    if toks != none and f.palette != none {
+        alloc pal := f.palette
+        alloc n := length(pal)
+        alloc k := 0
+        alloc end := length(toks)
+        loop k < end and at < to {
+            alloc z := toks[k]
+            if z > at {
+                if z > to { z := to }
+                alloc ci := toks[k + 1]
+                append(out, at)
+                append(out, z)
+                append(out, ci < n and ci > 0 ? pal[ci] : fg)
+                append(out, toks[k + 2] & 3)
+                at := z
+            }
+            k += 3
+        }
+    }
+    if at < to or length(out) == 0 {
+        append(out, at)
+        append(out, to)
+        append(out, fg)
+        append(out, 0)
+    }
+    if on != none {
+        for m in on {
+            alloc s := m[1]
+            if has_key(s, "color") or has_key(s, "bold") or has_key(s, "italic") or has_key(s, "fade") {
+                alloc a := it.line == m[0][0] ? util.most(m[0][1], r.from) : r.from
+                alloc b := it.line == m[0][2] ? util.least(m[0][3], r.to) : r.to
+                if s.whole_line ?? false {
+                    a := r.from
+                    b := r.to
+                }
+                if a < b { out := changed(out, a, b, marks.color_of(s.color ?? none, 0), (s.italic ?? false ? 1 : 0) | (s.bold ?? false ? 2 : 0), fade_of(s.fade ?? 0)) }
+            }
+        }
+    }
+    alloc ink := look.c["editor.selectionForeground"] ?? 0
+    if ink != 0 and picked != none and f.focused {
+        for s2 in e.selections {
+            alloc q := e.ordered(s2)
+            if it.line < q[0] or it.line > q[2] { continue }
+            alloc a2 := it.line == q[0] ? util.most(q[1], r.from) : r.from
+            alloc b2 := it.line == q[2] ? util.least(q[3], r.to) : r.to
+            if a2 < b2 { out := changed(out, a2, b2, ink, 0, 0) }
+        }
+    }
+    return out
+}
+proc fade_of(v) { return type_of(v) == 4 ? ((look.c[v] ?? 0) == 0 ? 0 : 1 - (look.c[v] >> 24 & 255) / 255) : v }
+# The same pieces with other looks from column a to b.
+proc changed(list: List, a: Int, b: Int, color: Int, font: Int, fade: Int | Float): List {
+    alloc out := []
+    alloc k := 0
+    loop k < length(list) {
+        alloc [p, q, c, f] := [list[k], list[k + 1], list[k + 2], list[k + 3]]
+        k += 4
+        if q <= a or p >= b {
+            for v in [p, q, c, f] { append(out, v) }
+            continue
+        }
+        if p < a { for v2 in [p, a, c, f] { append(out, v2) } }
+        alloc c2 := color != 0 ? color : c
+        if fade != 0 { c2 := look.faded(c2, 1 - fade) }
+        for v3 in [p > a ? p : a, q < b ? q : b, c2, f | font] { append(out, v3) }
+        if q > b { for v4 in [b, q, c, f] { append(out, v4) } }
+    }
+    return out
+}
+
+# A selected part of a row.
+proc selection(x0, x1, h, s, color) {
+    alloc [a, b] := [rounded(x0), rounded(x1)]
+    if b <= a or color == 0 { return none }
+    alloc r := theme.px(3)
+    if b - a < r * 2 { r := (b - a) // 2 }
+    if s[2] == 2 and s[3] == 2 and s[4] == 2 and s[5] == 2 or r < 1 { return canvas.fill(a, 0, b - a, h, color) }
+    # the ends, corner by corner
+    canvas.fill(a + r, 0, b - a - r * 2, h, color)
+    canvas.fill(a, r, r, h - r * 2, color)
+    canvas.fill(b - r, r, r, h - r * 2, color)
+    for k in 0..4 {
+        alloc left := k < 2
+        alloc top := k % 2 == 0
+        alloc cx := left ? a : b - r
+        alloc cy := top ? 0 : h - r
+        if s[2 + k] == 0 { canvas.corner(cx, cy, r, 0, left ? a + r : b - r, top ? r : h - r, color) } else { canvas.fill(cx, cy, r, r, color) }
+        if s[2 + k] == 1 { hollow(left ? a - r : b, cy, r, left ? a - r : b + r, top ? r : h - r, color) }
+    }
+    return none
+}
+# What is left of a square when a quarter of a disc is taken out of it.
+proc hollow(x, y, r, cx, cy, color) {
+    for j in 0..r {
+        for i in 0..r {
+            alloc dx := x + i + 0.5 - cx
+            alloc dy := y + j + 0.5 - cy
+            alloc c := util.between(sqrt(dx * dx + dy * dy) - r + 0.5, 0, 1)
+            if c > 0 { canvas.dot(x + i, y + j, floor(c * 255), color) }
+        }
+    }
+    return none
+}
+
+# The columns of a row that a mark is on, or none.
+proc part_of(m, it, r) {
+    alloc a := it.line == m[0][0] ? util.most(m[0][1], r.from) : r.from
+    alloc b := it.line == m[0][2] ? util.least(m[0][3], r.to) : r.to
+    if a > b or a == b and not (m[0][0] == m[0][2] and m[0][1] == m[0][3] and it.line == m[0][0] and (a < r.to or r.ends or r.from == r.to)) { return none }
+    return [a, b]
+}
+proc behind(e, m, it, r, x, h) {
+    alloc s := m[1]
+    alloc color := marks.color_of(s.background ?? none, 0)
+    alloc edge := marks.color_of(s.border ?? none, 0)
+    if color == 0 and edge == 0 { return none }
+    alloc p := part_of(m, it, r)
+    if p == none or p[0] == p[1] and not (s.shows_empty ?? false) { return none }
+    for sp in p[0] == p[1] ? [[r.letter_x(p[0]), r.letter_x(p[0]) + theme.px(2)]] : r.marked(p[0], p[1]) {
+        alloc a := rounded(x + sp[0])
+        alloc w := rounded(x + sp[1]) - a
+        if color != 0 {
+            if s.round ?? false { canvas.round_rect(a, 0, w, h, theme.px(3), 0, color) } else { canvas.fill(a, 0, w, h, color) }
+        }
+        if edge != 0 { canvas.frame(a, 0, w, h, theme.px(1), edge) }
+    }
+    return none
+}
+# Lines under letters and through them.
+proc over(e, m, it, r, x, h) {
+    alloc s := m[1]
+    if not has_key(s, "underline") and not (s.strike ?? false) { return none }
+    alloc p := part_of(m, it, r)
+    if p == none { return none }
+    alloc fg := look.c["editor.foreground"]
+    alloc spans := p[0] == p[1] ? [[r.letter_x(p[0]), r.letter_x(p[0]) + e.face.adv]] : r.marked(p[0], p[1])
+    for sp in spans {
+        alloc a := rounded(x + sp[0])
+        alloc w := rounded(x + sp[1]) - a
+        if s.strike ?? false { canvas.fill(a, e.base - e.fonts[0].asc * 3 // 10, w, theme.px(1), marks.color_of(s.color ?? none, fg)) }
+        if (s.underline ?? none) != none { underline(e, s.underline, a, w, h, marks.color_of(s.underline_color ?? none, marks.color_of(s.color ?? none, fg))) }
+    }
+    return none
+}
+proc underline(e, kind, a, w, h, color) {
+    if color == 0 { return none }
+    alloc one := theme.px(1)
+    if kind == "line" { return canvas.fill(a, e.base + theme.px(2), w, one, color) }
+    if kind == "double" {
+        canvas.fill(a, h - one * 3, w, one, color)
+        return canvas.fill(a, h - one, w, one, color)
+    }
+    if kind == "dotted" or kind == "hint" {
+        alloc n := kind == "hint" ? 3 : w // theme.px(4) + 1
+        for k in 0..n {
+            alloc at := a + theme.px(4) * k
+            if kind == "dotted" and at >= a + w { break }
+            canvas.over(piece("dot"), at, h - theme.px(3), color)
+        }
+        return none
+    }
+    # a wave, in steps of six pixels, cut off at the end
+    alloc clip := canvas.get_clip()
+    canvas.clip(util.most(clip[0], a), clip[1], util.least(clip[2], a + w), clip[3])
+    alloc step := theme.px(6)
+    alloc x := a + util.most(0, (clip[0] - a) // step) * step
+    alloc end := util.least(a + w, clip[2])
+    loop x < end {
+        canvas.over(piece("wave"), x, h - theme.px(3), color)
+        x += step
+    }
+    return canvas.clip(clip[0], clip[1], clip[2], clip[3])
+}
+proc piece(name) {
+    alloc key := f"{name}{theme.now.scale}"
+    if not has_key(WAVE, key) {
+        alloc s := theme.px(6) / 6
+        alloc curves := []
+        if name == "wave" {
+            # the drawing of VS Code, moved by a step so that nothing is missing at the ends
+            for p in [[5.5, 0, 2.5, 3, 1.1, 3, 4.1, 0], [4, 0, 6, 2, 6, 0.6, 5.4, 0], [0, 2, 1, 3, 2.4, 3, 0, 0.6]] { append(curves, shape.poly([v * s for v in p])) }
+        } else { curves := [shape.circle(s, s, s)] }
+        WAVE[key] := shape.union(curves)
+    }
+    return WAVE[key]
+}
+# Lines that belong to the letters themselves: links in Markdown, what a theme underlines.
+proc token_lines(e, r, toks, x, palette) {
+    alloc at := 0
+    alloc k := 0
+    loop k < length(toks) {
+        alloc fl := toks[k + 2]
+        if (fl & 12) != 0 and toks[k] > r.from and at < r.to {
+            alloc color := palette != none and toks[k + 1] > 0 and toks[k + 1] < length(palette) ? palette[toks[k + 1]] : look.c["editor.foreground"]
+            for sp in r.marked(util.most(at, r.from), util.least(toks[k], r.to)) {
+                alloc a := rounded(x + sp[0])
+                if (fl & 4) != 0 { canvas.fill(a, e.base + theme.px(2), rounded(x + sp[1]) - a, theme.px(1), color) }
+                if (fl & 8) != 0 { canvas.fill(a, e.base - e.fonts[0].asc * 3 // 10, rounded(x + sp[1]) - a, theme.px(1), color) }
+            }
+        }
+        at := toks[k]
+        k += 3
+    }
+    return none
+}
+# The background and the frame of a text that is not in the file.
+proc behind_text(t, x, h) {
+    alloc how := t.how
+    alloc color := marks.color_of(how.background ?? none, 0)
+    alloc edge := marks.color_of(how.border ?? none, 0)
+    if color == 0 and edge == 0 { return none }
+    alloc a := rounded(x + t.from)
+    alloc w := rounded(x + t.to) - a
+    alloc r := theme.px(how.round ?? 3)
+    # as high as its letters, with a little room
+    alloc high := how.tall ?? false ? h : util.least(h, t.f.asc + t.f.desc + theme.px(2))
+    alloc y := (h - high) // 2
+    if color != 0 { canvas.round_rect(a, y, w, high, r, 0, color) }
+    if edge != 0 { canvas.round_rect(a, y, w, high, r, theme.px(1), edge) }
+    return none
+}
+proc amount(n: Int): String { return n < 1024 ? f"{n} chars" : (n < 1048576 ? f"{n / 1024:.1f}KB" : f"{n / 1048576:.1f}MB") }
+# Behind a line whose block is folded.
+proc dots(x, h, e) {
+    return canvas.write(e.fonts[0], "\u22ef", x + e.options.fontSize * theme.now.scale * 0.2, e.base, look.c["editor.foldPlaceholderForeground"])
+}
+
+# Dots for spaces and arrows for tabs.
+proc spaces(e, f, i, it, r, x, h) {
+    alloc how := e.shows_spaces
+    alloc b: Bytes := r.b
+    alloc picks := none
+    if how == "selection" {
+        if f.picked[i] == none { return none }
+        picks := []
+        for s in e.selections {
+            alloc q := e.ordered(s)
+            if it.line < q[0] or it.line > q[2] { continue }
+            alloc a := it.line == q[0] ? util.most(q[1], r.from) : r.from
+            alloc z := it.line == q[2] ? util.least(q[3], r.to) : r.to
+            if a < z { append(picks, [a, z]) }
+        }
+    }
+    if how == "trailing" and not r.ends { return none }
+    alloc first := r.from
+    loop first < r.to and (b[first] == 32 or b[first] == 9) { first += 1 }
+    alloc last := r.to - 1
+    loop last >= r.from and (b[last] == 32 or b[last] == 9) { last -= 1 }
+    alloc blank := first == r.to
+    alloc color := look.c["editorWhitespace.foreground"]
+    alloc adv := e.face.adv
+    # only what is in sight
+    alloc clip := canvas.get_clip()
+    alloc from := util.most(r.from, r.col_at(clip[0] - x) - 1)
+    alloc to := util.least(r.to, r.col_at(clip[2] - x) + 1)
+    if picks != none {
+        if length(picks) == 0 { return none }
+        from := util.most(from, picks[0][0])
+        to := util.least(to, util.most(picks[0][1], picks[-1][1]))
+    }
+    for k in from..to {
+        alloc ch := b[k]
+        if ch != 32 and ch != 9 { continue }
+        if how == "trailing" and not blank and k <= last { continue }
+        if how == "boundary" and not blank and k >= first and k <= last and ch == 32 and (k == 0 or b[k - 1] != 32) and (k + 1 >= r.to or b[k + 1] != 32) { continue }
+        if how == "boundary" and not r.ends and k == r.to - 1 and ch == 32 and k > 0 and b[k - 1] != 32 and b[k - 1] != 9 { continue }
+        if picks != none {
+            alloc yes := false
+            for p in picks { if k >= p[0] and k < p[1] { yes := true } }
+            if not yes { continue }
+        }
+        alloc at := x + r.letter_x(k)
+        canvas.over(space_shape(ch == 9 ? "tab" : "space", adv, h), rounded(at), 0, color)
+    }
+    return none
+}
+proc space_shape(kind, adv, h) {
+    alloc key := f"{kind}{adv}/{h}"
+    if not has_key(WAVE, key) {
+        alloc t := adv / 7
+        alloc m := h / 2
+        if kind == "space" { WAVE[key] := shape.union([shape.circle(adv / 2, m, t)]) } else {
+            alloc w := adv * 0.8
+            alloc p := [[0, t / 2], [w, t / 2], [w - 0.2 * w, t / 2 + 0.2 * w], [w - 0.1 * w, t / 2 + 0.3 * w], [w + 0.25 * w, t / 2 - 0.05 * w]]
+            alloc points := []
+            for q in p { points := [*points, q[0], m + q[1]] }
+            for q2 in p[::-1] { points := [*points, q2[0], m - q2[1]] }
+            WAVE[key] := shape.union([shape.poly(points)])
+        }
+    }
+    return WAVE[key]
+}
+
+# The guides on a row: [x, colour, "|" for one from top to bottom, "^" or "_" for one across, how long that is]
+proc guide_bars(e, f, it, r): List {
+    alloc out := []
+    if f.guides == none and f.pairs == none { return out }
+    alloc adv := e.face.adv
+    alloc mine := f.pairs == none ? [] : f.pairs[it.line] ?? []
+    alloc taken := {}
+    # a row that goes on from the one above has its letters further right, but guides stand where they stood
+    alloc base := 0
+    for p in mine {
+        if p.kind == "|" { taken[floor(p.x / adv + 0.5)] := true }
+    }
+    if f.guides != none {
+        alloc n := f.guides.level(it.line)
+        alloc o := e.options["guides.highlightActiveIndentation"]
+        for k in 0..n {
+            alloc col := k * f.guides.size
+            if has_key(taken, col) { continue }
+            alloc lit := f.active[2] == k + 1 and it.line >= f.active[0] and it.line <= f.active[1] and (o == "always" or length(mine) == 0)
+            alloc color := look.c[(lit ? "editorIndentGuide.activeBackground" : "editorIndentGuide.background") + (k % 6 + 1)] ?? 0
+            if color == 0 and k % 6 > 0 { color := look.c[lit ? "editorIndentGuide.activeBackground1" : "editorIndentGuide.background1"] ?? 0 }
+            append(out, [base + col * adv, color, "|", 0])
+        }
+    }
+    for p2 in mine { append(out, [p2.x, p2.color, p2.kind, p2.w ?? 0]) }
+    return out
+}
+
+# --- the rest ------------------------------------------------------------------------------
+
+proc rulers_on(e, x, y, h) {
+    for r in e.options.rulers {
+        alloc col := type_of(r) == 6 ? r.column ?? 0 : r
+        alloc color := type_of(r) == 6 and (r.color ?? none) != none ? look.read_color(r.color) ?? 0 : look.c["editorRuler.foreground"]
+        canvas.fill(rounded(x + col * e.face.adv), y, theme.px(1), h, color)
+    }
+    if e.options.wordWrapIndicator and e.cols > 0 { canvas.fill(rounded(x + e.cols * e.face.adv), y, theme.px(1), h, look.c["editorRuler.foreground"]) }
+    return none
+}
+proc rulers(e, x, y, h) {
+    if length(e.options.rulers) == 0 and not e.options.wordWrapIndicator { return none }
+    alloc clip := canvas.get_clip()
+    canvas.clip(util.most(clip[0], x + e.box.text), clip[1], util.least(clip[2], x + e.box.right), clip[3])
+    rulers_on(e, x + e.box.text - e.left, y, h)
+    return canvas.clip(clip[0], clip[1], clip[2], clip[3])
+}
+
+proc paint_zone(e, z, x, y) {
+    if z.paint == none { return none }
+    alloc g := e.box
+    alloc clip := canvas.get_clip()
+    alloc left := z.full ? g.left : g.text
+    alloc n := [util.most(clip[0], x + left), util.most(clip[1], y), util.least(clip[2], x + g.right), util.least(clip[3], y + z.px)]
+    if n[0] >= n[2] or n[1] >= n[3] { return none }
+    canvas.clip(n[0], n[1], n[2], n[3])
+    alloc fn := z.paint
+    fn(e, x + left - (z.full ? 0 : e.left), y, g.right - left, z.px)
+    canvas.clip(clip[0], clip[1], clip[2], clip[3])
+    return none
+}
+
+proc carets(e, x) {
+    if not e.lit or e.model == none or not e.shows_caret() { return none }
+    alloc g := e.box
+    alloc clip := canvas.get_clip()
+    canvas.clip(util.most(clip[0], x + g.text - theme.px(2)), clip[1], util.least(clip[2], x + g.right), clip[3])
+    alloc several := length(e.selections) > 1
+    alloc style := e.caret_style()
+    for i, s in e.caret_places() {
+        alloc color := look.c[several ? (i == 0 ? "editorMultiCursor.primary.foreground" : "editorMultiCursor.secondary.foreground") : "editorCursor.foreground"] ?? 0
+        if color == 0 { color := look.c["editorCursor.foreground"] }
+        one_caret(e, x + g.text - e.left + s[0], e.y + s[1] - e.top, s, style, color)
+    }
+    return canvas.clip(clip[0], clip[1], clip[2], clip[3])
+}
+# s: [x in the text, y from the top of all, width of the character, line, column]
+proc one_caret(e, x, y, s, style, color) {
+    alloc h := e.lines.row_h
+    if y + h < e.y or y > e.y + e.h { return none }
+    if style == "line" or style == "line-thin" {
+        alloc w := style == "line" ? util.least(theme.px(e.options.cursorWidth > 0 ? e.options.cursorWidth : 2), floor(e.face.adv)) : theme.px(1)
+        alloc high := e.options.cursorHeight > 0 ? util.least(h, theme.px(e.options.cursorHeight)) : h
+        alloc at := rounded(x)
+        if w >= 2 and s[0] >= 1 { at -= 1 }
+        canvas.fill(at, y + (h - high) // 2, w, high, color)
+        return none
+    }
+    alloc wide := s[2] < 1 ? e.face.adv : s[2]
+    alloc a := rounded(x)
+    alloc w2 := rounded(x + wide) - a
+    if style == "underline" or style == "underline-thin" { return canvas.fill(a, y + h - theme.px(style == "underline" ? 2 : 1), w2, theme.px(style == "underline" ? 2 : 1), color) }
+    if style == "block-outline" { return canvas.frame(a, y, w2, h, theme.px(1), color) }
+    canvas.fill(a, y, w2, h, color)
+    # the letter on it, in the colour that is left out
+    if s[3] < e.model.line_count() {
+        alloc b := e.model.line(s[3])
+        if s[4] < length(b) and b[s[4]] != 9 {
+            alloc ink := look.c["editorCursor.background"] ?? 0
+            alloc cps := utf8.decode_range(b, s[4], util.least(length(b), s[4] + 4))
+            if length(cps) > 0 { rows.one(e.fonts[0], cps[0], x + 0.0, y + e.base, ink != 0 ? ink : look.c["editor.background"] | 0xFF000000) }
+        }
+    }
+    return none
+}
+proc drop_mark(e, x) {
+    alloc s := e.content_spot(e.drop_at)
+    return canvas.fill(rounded(x + e.box.text - e.left + s[0]) - 1, e.y + s[1] - e.top, theme.px(2), e.lines.row_h, look.c["editorCursor.foreground"])
+}
+# What an input method has not finished yet is underlined.
+proc held(e, x) {
+    alloc a := e.held
+    alloc r := e.row_at(a.at)
+    alloc y := e.y + e.content_spot(a.at)[1] - e.top
+    for [from, to, strong] in a.parts {
+        for sp in r.spans(a.cols[from], a.cols[to]) {
+            alloc left := rounded(x + e.box.text - e.left + sp[0])
+            alloc high := theme.px(strong ? 2 : 1)
+            canvas.fill(left, y + e.lines.row_h - theme.px(1) - high, util.most(rounded(sp[1] - sp[0]) - theme.px(1), 1), high, look.c["editor.foreground"])
+        }
+    }
+    return none
+}
+# At the top edge while there is more above.
+proc shadow(x, y, w) {
+    alloc color := look.c["scrollbar.shadow"] ?? 0
+    if color == 0 { return none }
+    alloc n := theme.px(6)
+    for k in 0..n {
+        alloc p := 1 - (k + 0.5) / n
+        canvas.fill(x, y + k, w, 1, look.faded(color, p * p * 0.6))
+    }
+    return none
+}

@@ -73,18 +73,22 @@ edit(edits, after, join)      type_in(text)      undo()  redo()
 show_place(place, "near" | "center" | "center-if-far" | "top")   reveal_caret()   spot_of(place) -> [x, y, w, h]   place_at(x, y)
 seen() -> [first line, last line]        row_h()      font()     options (the settings "editor.*" without that beginning)
 context        services        state() restore(state)
-zones.add({line, height: rows or pixels, widget | paint, order}) -> a handle with remove(), update()      a gap below a line: peek, lenses, diffs, comments
-overlays.add(widget, proc(editor) -> [x, y, w, h] or none)  overlays.remove(widget)                       hover, suggestions, find
-folds.set(ranges)  folds.closed            hidden(ranges by owner)
-on_cursor {editor, reason}   on_scroll   on_model   on_focus   on_blur   on_type text   on_hover {place, x, y} or none   on_click {place, held, part}
+zones.add({line | above, rows | height, widget | paint, order, full}) -> a gap with remove(), update()      below or above a line: peek, lenses, diffs, comments (gaps.omg)
+overlays.add(widget, proc(editor) -> [x, y, w, h] or none, {outside})  overlays.remove(widget)             hover, suggestions, find (gaps.omg)
+folds.set(ranges)  toggle(line)  change(lines, closed)  closed()  at(line)      hidden(owner, ranges)      (folds.omg)
+set_options({lineNumbers: "off"})          options for this editor only
+decorate(owner, list)                      looks for this editor only       marks_at(place)
+next_row(place, by, left) -> [line, column, left]    row_start(place)  row_end(place)  page_rows()  block(...)     rows of the screen: broken and folded lines
+on_cursor {editor, reason}   on_scroll   on_model   on_focus   on_blur   on_type text   on_hover {place, part, mark, x, y ...} or none   on_click the same with {button, clicks, held}: set `taken` and nothing else happens (mouse.omg)
 ```
 
 **Looks of text**: `model.decorate(owner, [{range, style, grows}])`. A `style` is a dict: `{color, background, border, underline: "wavy" | "line" | "dotted" | "double", underline_color,
 bold, italic, strike, fade (0 to 1), whole_line, before: text, after: text, after_color, gutter: icon name, gutter_color, ruler: colour, minimap: colour, tip, class}`; colours are
-names of theme colours or 0xAARRGGBB. Registered names for styles: `editor/marks.omg`.
+names of theme colours or 0xAARRGGBB. All keys, and names for the usual ones ("error", "find match", ...): `editor/marks.omg`.
 
 **Colours of a line**: `model.tokens.line(i)` -> a flat list `[end column, colour index, flags, end column, ...]` (flags: 1 italic, 2 bold, 4 underline, 8 strike), made by `grammar/tokens.omg`; the view asks only for the lines it
-draws. Until a line is known, the list is empty and the text has the colour `editor.foreground`; `tokens.on_change` says which lines have become known. `model.tokens.kind_at(place)` -> "code", "comment", "string" or "regex", for
+draws. The colours are `model.tokens.palette[colour index]`, 0xAARRGGBB, where 0 is the foreground of the editor. Until a line is known, the list is empty and the text has the colour `editor.foreground`; `tokens.on_change` says which lines have become known, [first, last], or none for all.
+When `model.tokens` becomes another object, fire `model.on_state` with "tokens". `model.tokens.kind_at(place)` -> "code", "comment", "string" or "regex", for
 brackets, comments, suggestions.
 
 ## Languages

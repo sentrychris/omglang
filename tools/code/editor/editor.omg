@@ -7,70 +7,321 @@
 #
 # A selection is [line, column, line, column]: where it began, and where the caret is. There is always one at least, and
 # the first one is the main one.
+#
+# What it is made of: options.omg (the settings), box.omg (how the width is shared), layout.omg (which line is where), wrap.omg (where long lines are broken),
+# row.omg (where the letters are), marks.omg (looks that parts of the text have), guides.omg, folds.omg, gaps.omg (gaps between lines and widgets over the text), paint.omg (how
+# all that looks), bars.omg (for scrolling), mouse.omg.
+#
+# For who uses it, besides the names in ../DESIGN.md:
+#
+#     e.set_options({lineNumbers: "off"})    for this editor only, whatever the settings say
+#     e.decorate(owner, list)                like model.decorate(), for this editor only
+#     e.next_row(place, 1, left)             the place one row further down on the screen: [line, column, left], where `left` is how many columns the
+#                                            caret would like to stand further right: give it back the next time (0 at first)
+#     e.row_start(place)  e.row_end(place)   the ends of its row, which is a part of a line when that is broken
+#     e.page_rows()                          how many rows a page is
+#     e.hidden(owner, [[first line, last]])  lines that are not to be seen
+#     e.keep_place(fn)                       what fn() does to gaps and folds does not move the lines that one looks at
 
 import "../../draw/canvas.omg" as canvas
 import "../../draw/font.omg" as letters
-import "../../lib/utf8.omg" as utf8
 import "../../ui/core.omg" as core
 import "../../ui/theme.omg" as theme
-import "../../ui/scroll.omg" as scroll
 import "../base/event.omg" as event
 import "../base/util.omg" as util
 import "../text/buffer.omg" as buffer
 import "../text/model.omg" as models
 import "../work/look.omg" as look
+import "bars.omg" as bars
+import "box.omg" as boxes
+import "colors.omg" as _colors                    # the defaults for what a theme does not say
+import "folds.omg" as folding
+import "gaps.omg" as gaps
+import "guides.omg" as guides
+import "layout.omg" as layout
+import "marks.omg" as marks
+import "mouse.omg" as mouse
+import "options.omg" as settings
+import "paint.omg" as painting
+import "row.omg" as rows
+import "wrap.omg" as wrap
+import "../../lib/utf8.omg" as utf8
 
-class Editor extends scroll.Rolling {
+alloc BLINK := 500                     # ms
+alloc zoom := {level: 0, on_change: event.Event()}     # how much larger or smaller all editors are, in steps of a tenth
+
+# What nobody can set, but every editor has.
+alloc MORE := {readOnly: false, placeholder: "", lineDecorationsWidth: 10, lineNumbersMinChars: 5, overviewRulerLanes: 3, revealHorizontalRightPadding: 15, "scrollbar.useShadows": true, "scrollbar.handleMouseWheel": true, "scrollbar.alwaysConsumeMouseWheel": true, selectOnLineNumbers: true, stopRenderingLineAfter: 10000}
+alloc usual := [none]
+proc usual_options(): Dict {
+    if usual[0] == none { usual[0] := {**settings.defaults(), **MORE} }
+    return usual[0]
+}
+
+class Editor extends core.Widget {
     alloc role := "textbox"
     alloc focusable := true
     alloc plain_keys := true
+    alloc clips := true
     alloc model := none
     alloc selections := [[0, 0, 0, 0]]
     alloc options := {}                # the settings that begin with "editor.", for the language of the model, without that beginning
-    alloc clips := true
     alloc services := none
     alloc context := {editorTextFocus: true, editorFocus: true, textInputFocus: true, editorReadonly: false}      # what conditions can ask about this one: "editorReadonly", "suggestWidgetVisible", ...
+    alloc over := {}                   # options that this one has whatever the settings say: see set_options()
+    alloc top := 0                     # how far it is scrolled down, in pixels
+    alloc left := 0                    # and to the right
+    alloc overtype := false            # typing replaces what is there: the caret looks different
+
+    alloc box := none                  # see box.omg
+    alloc fonts := none                # plain, italic, bold, both
+    alloc face := none
+    alloc base := 0                    # how far below the top of a row its letters stand
+    alloc cols := 0                    # lines are broken after so many columns; 0: they are not
+    alloc row_cache := {}
+    alloc widest := 0.0                # of the rows that were seen
+    alloc wide := 0
+    alloc pics := {}                   # the drawn rows, see paint.omg
+    alloc spare := []
+    alloc drawn_rows := 0              # how many were drawn, for tests
+    alloc look_key := ""
+    alloc lines_serial := 0            # counts what moves lines on the screen
+    alloc known_guides := none
+    alloc wrapper := none
+    alloc wrap_key := none
+    alloc hint := ""
+    alloc shows_spaces := "none"
+    alloc hang := none                 # a caret at this place stands at the end of the row before it, not at the beginning of the next one
+    alloc next_hang := none
+    alloc lit := true
+    alloc blink := 0
+    alloc drop_at := none
+    alloc held := none
+    alloc keep := {}
+    alloc pull := none                 # what the mouse is doing, see mouse.omg
+    alloc last_hit := none
+    alloc catching := 0                # the timer that breaks lines
+    alloc settling := false
 
     # `services`: the workbench, or a dict with those of its fields that a test needs ({} will do)
     proc init(services) {
         super.init()
         self.services := services
         self.context := {**self.context}
+        self.over := {}
+        self.keep := {}
+        self.row_cache := {}
+        self.pics := {}
         self.name := "Editor"
+        self.bag := event.Bag()
         self.on_cursor := event.Event()        # {editor, reason}: the selections have changed
         self.on_scroll := event.Event()
         self.on_model := event.Event()         # another text is shown
         self.on_focus := event.Event()
         self.on_blur := event.Event()
         self.on_type := event.Event()          # the text that was typed, after it is there
+        self.on_hover := event.Event()         # what is under the pointer, as mouse.at() has it, whenever that is another thing; none when it has left
+        self.on_click := event.Event()         # the same with button, clicks, held (the keys); set `taken` and nothing else happens
+        self.on_options := event.Event()
+        self.on_layout := event.Event()        # it has another size, or its lines are elsewhere
+        self.lines := layout.Lines(1)
+        self.marks := marks.Marks(self)
+        self.folds := folding.Folds(self)
+        self.zones := gaps.Zones(self)
+        self.overlays := gaps.Overlays(self)
+        self.bars := bars.Bars(self)
         self.read_options()
     }
+
+    # --- options ---
+
     proc read_options() {
         alloc s := has_key(self.services, "settings") ? self.services.settings : none
-        alloc out := {fontSize: 14, fontFamily: "monospace", lineHeight: 0, tabSize: 4, insertSpaces: true, lineNumbers: "on", readOnly: false}
+        alloc out := {**usual_options()}
         if s != none {
-            for id in s.known { if id[:7] == "editor." { out[id[7:]] := s.get_for(id, self.model == none ? "" : self.model.language) } }
+            alloc language := self.model == none ? "" : self.model.language
+            for id in s.known { if id[:7] == "editor." { out[id[7:]] := s.get_for(id, language) } }
         }
+        for k, v in self.over { out[k] := v }
         self.options := out
-        self.style := 0
-        self.changed()
+        self.restyle()
+        self.on_options.fire(self)
         return none
     }
+    # Options for this editor only: {lineNumbers: "off", folding: false}. One that is none goes back to the setting.
+    proc set_options(some: Dict) {
+        for k, v in some { if v == none { if has_key(self.over, k) { dict_delete(self.over, k) } } else { self.over[k] := v } }
+        return self.read_options()
+    }
+    # Fonts and all that follows from them.
+    proc restyle() {
+        alloc o := self.options
+        alloc size := util.most(6, o.fontSize) * util.most(0.3, 1 + zoom.level * 0.1)
+        alloc px := size * theme.now.scale
+        alloc heavy := o.fontWeight == "bold" or type_of(o.fontWeight) == 1 and o.fontWeight >= 600 or type_of(o.fontWeight) == 4 and o.fontWeight[:1] in ["6", "7", "8", "9"]
+        alloc fonts := []
+        for bold in [false, true] {
+            for italic in [false, true] {
+                alloc f := look.mono(o.fontFamily, px, bold or heavy, italic)
+                append(fonts, f.fine ? f : letters.fine(f))
+            }
+        }
+        self.fonts := fonts
+        self.shows_spaces := o.renderWhitespace
+        self.hint := o.placeholder
+        self.face := rows.face(fonts, {tab: self.tab_size(), control: o.renderControlCharacters, twice: o.fullwidthCharacterWidth == "double", spacing: o.letterSpacing * theme.now.scale, key: ""})
+        alloc h := o.lineHeight == 0 ? size * (util.MAC ? 1.5 : 1.35) : (o.lineHeight < 8 ? o.lineHeight * size : o.lineHeight * size / util.most(6, o.fontSize))
+        self.lines.row_h := theme.px(util.most(8, floor(h + 0.5)))
+        self.lines.head := theme.px(o["padding.top"])
+        self.lines.stir()
+        self.base := floor((self.lines.row_h - fonts[0].asc - fonts[0].desc) / 2 + 0.5) + fonts[0].asc
+        self.context["editorReadonly"] := o.readOnly or self.model != none and self.model.readonly
+        self.styled := [look.now.serial, theme.now.serial]
+        self.option_serial += 1
+        self.look_key := f"{look.now.serial}/{theme.now.serial}/{self.option_serial}"
+        self.known_guides := none
+        self.row_cache := {}
+        self.pics := {}
+        self.spare := []
+        self.widest := 0.0
+        self.box := none
+        self.changed()
+        if self.win != none and self.w > 0 { self.lay_out() }
+        return none
+    }
+    alloc styled := []
+    alloc option_serial := 0
+    proc restyled() {
+        super.restyled()
+        return self.restyle()
+    }
+    proc tab_size(): Int { return util.most(1, self.options.tabSize) }
+    proc font(): Dict { return self.fonts[0] }
+    proc row_h(): Int { return self.lines.row_h }
+    proc gutter(): Int { return self.box == none ? 0 : self.box.text }
+
+    proc attach(win, up) {
+        super.attach(win, up)
+        if has_key(self.services, "settings") {
+            self.bag.add(self.services.settings.on_change.on(proc(e) { if e.affects("editor") { self.read_options() } }))
+        }
+        self.bag.add(zoom.on_change.on(proc(_) { self.restyle() }))
+        self.read_options()
+        return none
+    }
+    proc detach() {
+        self.bag.empty()
+        self.stop_blinking()
+        if self.win != none {
+            for t in [self.catching, self.bars.timer] { if t != 0 { self.win.cancel(t) } }
+        }
+        self.catching := 0
+        self.bars.timer := 0
+        self.pull := none
+        return super.detach()
+    }
+
+    # --- the model ---
+
     proc set_model(model) {
-        if self.stop != none { self.stop() }
+        if self.stop != none {
+            self.stop()
+            # what only this one has marked goes with it
+            if self.stop_tokens != none { self.stop_tokens() }
+            self.tokens := none
+            self.stop_tokens := none
+            alloc mine := f"@{self.id}"
+            for owner in dict_keys(self.model.decorations) { if length(owner) > length(mine) and owner[length(owner) - length(mine):] == mine { dict_delete(self.model.decorations, owner) } }
+        }
         self.model := model
         self.selections := [[0, 0, 0, 0]]
         self.top := 0
         self.left := 0
-        self.stop := model == none ? none : model.on_change.on(proc(e) { self.after_change(e) })
+        self.hang := none
+        self.next_hang := none
+        self.folds.list := []
+        self.folds.others := {}
+        self.folds.by_line := {}
+        self.zones.change([], self.zones.list)
+        self.lines.reset(model == none ? 1 : model.line_count())
+        self.marks.old := true
+        self.stop := none
+        if model != none {
+            alloc bag := event.Bag()
+            bag.add(model.on_change.on(proc(e) { self.after_change(e) }))
+            bag.add(model.on_marks.on(proc(owner) {
+                self.marks.old := true
+                self.marks_changed()
+            }))
+            bag.add(model.on_state.on(proc(what) { if what == "language" or what == "tokens" {
+                self.watch_tokens()
+                self.read_options()
+            } }))
+            self.stop := proc() { bag.empty() }
+        }
         self.read_options()
         self.on_model.fire(self)
         return none
     }
     alloc stop := none
+    # The colours of lines come from model.tokens, which can be put there later than the text, and be another one after a change of the language.
+    proc watch_tokens() {
+        alloc t := self.model.tokens
+        if self.stop_tokens != none { self.stop_tokens() }
+        self.tokens := t
+        self.stop_tokens := none
+        if t != none and has_key(t, "on_change") { self.stop_tokens := t.on_change.on(proc(range) { self.tokens_changed(range) }) }
+        return none
+    }
+    alloc tokens := none
+    alloc stop_tokens := none
+    proc marks_changed() {
+        self.marks.know()
+        if self.marks.has_texts or self.had_texts {
+            # texts between the letters make rows wider, and break them elsewhere
+            self.had_texts := self.marks.has_texts
+            self.row_cache := {}
+            self.break_marked()
+        }
+        self.settle()
+        return self.damage()
+    }
+    alloc had_texts := false
+    # Colours of lines first to last are known now; none: of all.
+    proc tokens_changed(range) {
+        if range == none or self.box == none or self.lines.blocks != none { return self.damage() }
+        alloc [first, last] := self.seen()
+        if range[1] >= first and range[0] <= last { self.damage() }
+        return none
+    }
+
     proc after_change(e) {
+        alloc at := self.anchor()
+        alloc list := []
+        for c in e.changes { append(list, [c.range[0], c.range[2], c.lines + 1]) }
+        for [a, z, now] in list {
+            self.lines.replace(a, z, now)
+            if at != none and at[0] > z { at[0] += now - (z - a + 1) } elif at != none and at[0] > a { at[0] := util.least(at[0], a + now - 1) }
+        }
+        self.lines_serial += 1
+        if self.folds.moved(list) { self.lines.set_hidden(self.folds.ranges()) }
+        self.marks.moved()
+        self.row_cache := {}
+        self.known_guides := none
+        if self.cols > 0 {
+            alloc by := 0
+            for k in 0..length(list) {
+                alloc [a2, z2, now2] := list[length(list) - 1 - k]
+                if now2 < layout.BLOCK { for i in a2 + by..a2 + by + now2 { self.break_line(i) } }
+                by += now2 - (z2 - a2 + 1)
+            }
+            self.break_rest()
+        }
+        if self.lines.n != self.model.line_count() { self.lines.reset(self.model.line_count()) }
+        if self.box != none and self.digits != length("" + self.lines.n) { self.measure() }
+        self.back_to(at)
         self.set_selections([self.carried(s, e.changes) for s in self.selections], "model")
-        self.changed()
+        self.on_layout.fire(self)
         return none
     }
     proc carried(s, changes) {
@@ -82,12 +333,23 @@ class Editor extends scroll.Rolling {
         }
         return [*a, *b]
     }
+    proc decorate(owner: String, list: [Dict]) { return self.model.decorate(f"{owner}@{self.id}", list) }
+    # What is marked at a place, the lowest first: the dicts that model.decorate() was given.
+    proc marks_at(p: [Int]): [Dict] {
+        return [m[2] for m in self.marks.on_lines(p[0], p[0])[p[0]] ?? [] if not models.before(p, [m[0][0], m[0][1]]) and models.before(p, [m[0][2], m[0][3]])]
+    }
 
     # --- selections ---
 
     # Selections that touch become one. reason: "keyboard", "mouse", "model", "command" ...
     proc set_selections(list: [[Int]], reason: String) {
         self.selections := list
+        self.hang := self.next_hang
+        self.next_hang := none
+        if reason != "model" and (length(self.folds.list) > 0) { for s in list { if self.lines.is_hidden(s[2]) { self.folds.show(s[2]) } } }
+        self.lit := true
+        self.start_blinking()
+        self.settle()
         self.damage()
         self.on_cursor.fire({editor: self, reason: reason})
         return none
@@ -129,111 +391,559 @@ class Editor extends scroll.Rolling {
         self.on_type.fire(text)
         return none
     }
+    # A selection as a range, from its beginning to its end.
+    proc ordered(s: [Int]): [Int] { return s[2] < s[0] or s[2] == s[0] and s[3] < s[1] ? [s[2], s[3], s[0], s[1]] : s }
 
-    # --- places on the screen ---
+    # --- where lines are ---
 
-    proc font(): Dict { return look.mono(self.options.fontFamily, self.options.fontSize * theme.now.scale, false, false) }
-    proc row_h(): Int {
-        alloc h := self.options.lineHeight
-        alloc size := self.options.fontSize
-        return theme.px(h == 0 ? size * 1.5 : (h < 8 ? h * size : h))
+    proc arrange() {
+        if self.styled != [look.now.serial, theme.now.serial] { self.restyle() }
+        return self.lay_out()
     }
-    proc gutter(): Int { return ceil(letters.advance(self.font(), 48) * util.most(5, length("" + self.model.line_count()) + 2)) + theme.px(18) }
-    proc full_h() { return self.model == none ? 0 : self.model.line_count() * self.row_h() + util.most(0, self.h - self.row_h()) }
-    # The rows from first to last that can be seen.
+    alloc laid := none                 # for which size
+    alloc digits := 0
+    proc lay_out() {
+        if self.w <= 0 { return none }
+        if self.box == none or self.laid != [self.w, self.h] {
+            alloc at := self.anchor()
+            self.measure()
+            self.back_to(at)
+            self.on_layout.fire(self)
+        } else { self.settle() }
+        return none
+    }
+    proc measure() {
+        self.laid := [self.w, self.h]
+        self.digits := length("" + self.lines.n)
+        alloc f := self.fonts[0]
+        self.box := boxes.measure(self.options, self.w, self.h, self.lines.row_h, letters.advance(f, 48) * 1.0, letters.advance(f, 110) * 1.0, self.lines.n, self.lines.row_count(), self.keep)
+        alloc o := self.options
+        alloc key := [self.box.cols, self.tab_size(), o.wrappingIndent, o.wordBreak, self.face.wide / self.face.adv, self.face.twice]
+        if key == self.wrap_key and (self.box.cols == 0 or self.lines.blocks != none) { return none }
+        self.wrap_key := key
+        self.cols := self.box.cols
+        self.row_cache := {}
+        self.widest := 0.0
+        self.lines.wrap(false)
+        self.lines.wrap(self.cols > 0)
+        self.lines_serial += 1
+        if self.cols > 0 {
+            if self.wrapper == none { self.wrapper := wrap.Wrapper(wrap.BREAK_BEFORE, wrap.BREAK_AFTER) }
+            self.wrap_how := {tab: self.tab_size(), indent: o.wrappingIndent, wide: self.face.wide / self.face.adv, keep: o.wordBreak == "keepAll", texts: none}
+            self.break_rest()
+        }
+        return none
+    }
+    alloc wrap_how := none
+    proc breaks_of(i: Int) {
+        alloc how := self.wrap_how
+        if self.marks.has_texts {
+            alloc t := self.marks.texts[i] ?? none
+            if t != none { how := {**how, texts: [[each.at, self.text_columns(each.how)] for each in t]} }
+        }
+        return self.wrapper.breaks(self.model.line(i), self.cols, how)
+    }
+    proc text_columns(how: Dict): Int { return util.most(1, ceil(self.text_item(how, 0).w / self.face.adv - 0.01)) }
+    proc break_line(i: Int) { return self.lines.set_breaks(i, self.breaks_of(i)) }
+    # Lines with texts between their letters: again.
+    proc break_marked() {
+        if self.cols == 0 { return none }
+        alloc at := self.anchor()
+        alloc now := {}
+        for i in self.marks.texts { now[i] := true }
+        for i2 in self.marked { now[i2] := true }
+        for i3 in now { if int(i3) < self.lines.n { self.break_line(int(i3)) } }
+        self.marked := dict_keys(self.marks.texts)
+        return self.back_to(at)
+    }
+    alloc marked := []
+    proc break_block(k: Int) {
+        alloc from := self.lines.lines_before(k)
+        alloc list := none
+        alloc n := self.lines.blocks[k].n
+        for i in 0..n {
+            alloc how := self.breaks_of(from + i)
+            if how != none {
+                if list == none { list := list_repeat(none, n) }
+                list[i] := how
+            }
+        }
+        return self.lines.set_block(k, list)
+    }
+    # The rows of the lines that can be seen have to be known, those of the others follow while nothing else is to be done.
+    proc know_screen() {
+        if self.cols == 0 or self.model == none { return none }
+        for turn in 0..50 {
+            alloc at := self.anchor()
+            alloc first := self.lines.block_of(self.lines.at(self.top).line)
+            alloc last := self.lines.block_of(self.lines.at(self.top + self.h).line)
+            alloc any := false
+            for k in first..=last {
+                if not self.lines.blocks[k].known {
+                    self.break_block(k)
+                    any := true
+                    break
+                }
+            }
+            if not any { break }
+            self.put_top(at)
+        }
+        return none
+    }
+    proc break_rest() {
+        if self.catching != 0 or self.win == none { return none }
+        self.catching := self.win.after(1, proc() {
+            self.catching := 0
+            if self.cols == 0 or self.win == none or self.model == none { return none }
+            alloc end := clock_ms() + 6
+            alloc at := self.anchor()
+            alloc any := false
+            alloc more := false
+            for k in 0..length(self.lines.blocks) {
+                if self.lines.blocks[k].known { continue }
+                if clock_ms() > end {
+                    more := true
+                    break
+                }
+                self.break_block(k)
+                any := true
+            }
+            if any {
+                self.lines_serial += 1
+                self.back_to(at)
+                self.damage()
+            }
+            if more { self.break_rest() }
+            return none
+        })
+        return none
+    }
+
+    # What one looks at, to come back to when lines above have moved: none at the very top, which stays the top.
+    proc anchor() {
+        if self.top <= 0 { return none }
+        alloc it := self.lines.at(self.top)
+        if it.zone != none { it := self.lines.at(it.y + it.zone.px) }
+        return [it.line, it.sub, self.top - it.y]
+    }
+    proc put_top(at) {
+        if at == none { return none }
+        alloc line := util.between(at[0], 0, self.lines.n - 1)
+        alloc sub := util.between(at[1], 0, self.lines.rows_of(line) - 1)
+        self.top := util.most(0, self.lines.top_of(line) + (self.lines.is_hidden(line) ? 0 : sub * self.lines.row_h) + at[2])
+        return none
+    }
+    proc back_to(at) {
+        alloc was := self.top
+        self.put_top(at)
+        self.settle()
+        if self.top != was { self.on_scroll.fire(self) }
+        return none
+    }
+    proc keep_place(fn: Proc) {
+        alloc at := self.anchor()
+        fn()
+        self.lines_serial += 1
+        self.back_to(at)
+        self.damage()
+        return none
+    }
+    # Everything on the screen is worked out, and the widgets are where they belong.
+    proc settle() {
+        if self.settling or self.box == none or self.model == none or self.w <= 0 { return none }
+        self.settling := true
+        self.know_screen()
+        self.top := util.between(self.top, 0, util.most(0, self.full_h() - self.h))
+        # how wide the text is follows from the rows that were seen
+        alloc y := self.top
+        alloc end := util.least(self.top + self.h, self.lines.height())
+        loop y < end {
+            alloc it := self.lines.at(y)
+            if it.zone != none { y := it.y + it.zone.px } else {
+                self.row(it.line, it.sub)
+                y := it.y + self.lines.row_h
+            }
+        }
+        self.wide := ceil(self.widest + (self.cols > 0 ? 0 : self.options.scrollBeyondLastColumn * self.face.adv + self.box.bar_w))
+        self.left := util.between(self.left, 0, util.most(0, self.wide - (self.box.right - self.box.text)))
+        if length(self.zones.list) > 0 { self.zones.place() }
+        if length(self.overlays.list) > 0 { self.overlays.place() }
+        self.settling := false
+        return none
+    }
+    proc full_h(): Int {
+        if self.model == none or self.box == none { return self.h }
+        alloc o := self.options
+        alloc below := theme.px(o["padding.bottom"])
+        if o.scrollBeyondLastLine { below := util.most(below, self.h - self.lines.row_h) } elif not o["scrollbar.ignoreHorizontalScrollbarInContentHeight"] and self.wide > self.box.right - self.box.text { below += self.box.flat_h }
+        return self.lines.height() + below
+    }
+    proc full_w(): Int { return self.wide }
+    # Lines that are not to be seen, see folds.omg.
+    proc hide_lines(list: [[Int]]) {
+        if self.model == none { return none }
+        return self.keep_place(proc() {
+            self.lines.set_hidden(list)
+            self.known_guides := none
+            # carets do not stay where nobody sees them
+            alloc out := []
+            alloc any := false
+            for s in self.selections {
+                alloc q := []
+                for p in [[s[0], s[1]], [s[2], s[3]]] {
+                    if self.lines.is_hidden(p[0]) {
+                        alloc l := self.lines.shown_from(p[0], -1)
+                        if l < 0 { p := [util.most(0, self.lines.shown_from(p[0], 1)), 0] } else { p := [l, self.model.line_length(l)] }
+                        any := true
+                    }
+                    q := [*q, *p]
+                }
+                append(out, q)
+            }
+            if any { self.set_selections(out, "model") }
+        })
+    }
+    proc hidden(owner: String, ranges: [[Int]]) { return self.folds.hide(owner, ranges) }
+
+    # The row `sub` of a line, see row.omg. Those in sight are kept.
+    proc row(line: Int, sub: Int): Dict {
+        alloc key := line * 100000 + sub
+        alloc cache := self.row_cache
+        if has_key(cache, key) { return cache[key] }
+        if length(cache) > 1000 {
+            self.row_cache := {}
+            cache := self.row_cache
+        }
+        alloc b := self.model.line(line)
+        alloc how := self.cols == 0 ? none : self.lines.breaks(line)
+        alloc from := 0
+        alloc to := length(b)
+        alloc n := how == none ? 0 : length(how.at)
+        if how != none {
+            sub := util.least(sub, n)
+            if sub > 0 { from := how.at[sub - 1] }
+            if sub < n { to := how.at[sub] }
+        }
+        alloc ends := sub == n
+        alloc most := self.options.stopRenderingLineAfter
+        alloc more := 0
+        if most > 0 and to - from > most {
+            alloc cut := column_after(b, from, to, most)
+            if cut < to {
+                more := to - cut
+                to := cut
+            }
+        }
+        alloc texts := none
+        self.marks.know()
+        if self.marks.has_texts {
+            alloc all := self.marks.texts[line] ?? none
+            if all != none {
+                texts := []
+                for t in all {
+                    if t.at < from or t.at > to or t.at == from and sub > 0 and t.first or t.at == to and not ends and not t.first { continue }
+                    append(texts, {**self.text_item(t.how, t.at), mark: t.mark})
+                }
+                if length(texts) == 0 { texts := none }
+            }
+        }
+        alloc r := rows.Row(self.face, b, from, to, {indent: sub == 0 ? 0 : how.indent, vis: sub == 0 ? 0 : how.vis[sub - 1], texts: texts})
+        r.ends := ends
+        r.more := more
+        cache[key] := r
+        if r.w > self.widest { self.widest := r.w * 1.0 }
+        return r
+    }
+    # A text that stands between letters, ready for a row: see marks.omg.
+    proc text_item(how: Dict, at: Int): Dict {
+        alloc size := how.size ?? 1
+        alloc f := self.fonts[(how.italic ?? false ? 1 : 0) + (how.bold ?? false ? 2 : 0)]
+        if size != 1 { f := letters.fine(letters.sized(f.face, f.px * size, f.bold, f.italic)) }
+        alloc cps := utf8.cps(how.text)
+        alloc w := 0.0
+        for cp in cps { w += letters.advance(f, cp) }
+        alloc pad := how.pad ?? none
+        pad := pad == none ? [0, 0] : [theme.px(pad[0]), theme.px(pad[1])]
+        return {at: at, cps: cps, f: f, color: marks.color_of(how.color ?? none, look.c["editor.foreground"]), lift: 0, how: how, pad: pad, w: w + pad[0] + pad[1], from: 0.0, to: 0.0}
+    }
+    proc sub_of(p: [Int]): Int {
+        if self.cols == 0 { return 0 }
+        alloc how := self.lines.breaks(p[0])
+        if how == none { return 0 }
+        alloc k := 0
+        for c in how.at { if c <= p[1] { k += 1 } }
+        if k > 0 and how.at[k - 1] == p[1] and self.hang != none and self.hang[0] == p[0] and self.hang[1] == p[1] { k -= 1 }
+        return k
+    }
+    proc row_at(p: [Int]): Dict { return self.row(p[0], self.sub_of(p)) }
+    # Is there a caret on this row?
+    proc caret_row(line: Int, sub: Int): Bool {
+        for s in self.selections { if s[2] == line and self.sub_of([s[2], s[3]]) == sub { return true } }
+        return false
+    }
+    # Where a place is in the text: [x from its left edge, y from the top of all, how wide the letter is]
+    proc content_spot(p: [Int]): List {
+        alloc sub := self.sub_of(p)
+        alloc r := self.row(p[0], sub)
+        alloc x := r.x_of(p[1])
+        alloc next := p[1] < r.to ? r.x_of(buffer.after(r.b, p[1])) - x : 0
+        return [x, self.lines.top_of(p[0]) + (self.lines.is_hidden(p[0]) ? 0 : sub * self.lines.row_h), abs(next)]
+    }
+    proc caret_places(): List {
+        alloc out := []
+        for s in self.selections {
+            if self.lines.is_hidden(s[2]) or s[2] >= self.lines.n { continue }
+            append(out, [*self.content_spot([s[2], s[3]]), s[2], s[3]])
+        }
+        return out
+    }
+    proc lines_from_top(): Int { return self.lines.at(self.top).line }
+
+    # The lines from first to last that can be seen.
     proc seen(): [Int] {
-        alloc first := self.top // self.row_h()
-        return [first, util.least(self.model.line_count() - 1, first + self.h // self.row_h() + 1)]
+        if self.model == none { return [0, 0] }
+        return [self.lines.at(self.top).line, self.lines.at(self.top + util.most(1, self.h) - 1).line]
     }
     # Where a place is, in pixels of the window: [x, y, width of the character, height]
     proc spot_of(p: [Int]): [Int] {
-        alloc b := self.model.line(p[0])
-        return [self.x + self.gutter() + self.x_of(b, p[1]) - self.left, self.y + p[0] * self.row_h() - self.top, theme.px(8), self.row_h()]
+        if self.box == none { return [self.x, self.y, 1, self.lines.row_h] }
+        alloc s := self.content_spot(p)
+        alloc w := floor((s[2] < 1 ? self.face.adv : s[2]) + 0.5)
+        return [self.from_real(floor(self.real_x() + self.box.text + s[0] - self.left + 0.5), w), self.y + s[1] - self.top, w, self.lines.row_h]
     }
-    proc x_of(b: Bytes, col: Int): Int {
-        alloc f := self.font()
-        alloc x := 0.0
-        alloc tab := letters.advance(f, 32) * self.options.tabSize
-        for cp in utf8.decode_range(b, 0, col) { x := cp == 9 ? (floor(x / tab + 0.001) + 1) * tab : x + letters.advance(f, cp) }
-        return floor(x + 0.5)
-    }
+    proc x_of(b: Bytes, col: Int): Int { return floor(rows.Row(self.face, b, 0, length(b), {indent: 0, vis: 0, texts: none}).x_of(col) + 0.5) }
     # The place at a pixel of the window.
     proc place_at(x: Int, y: Int): [Int] {
-        alloc line := util.between((y - self.y + self.top) // self.row_h(), 0, self.model.line_count() - 1)
-        alloc b := self.model.line(line)
-        alloc want := x - self.x - self.gutter() + self.left
-        alloc c := 0
-        alloc last := 0
-        loop c < length(b) {
-            alloc next := buffer.after(b, c)
-            alloc at := self.x_of(b, next)
-            if (last + at) / 2 >= want { return [line, c] }
-            last := at
-            c := next
+        alloc h := mouse.at(self, x, y)
+        self.next_hang := h.hangs ? h.place : none
+        return h.place
+    }
+    # The same place in the picture of the window, which is turned round in one from right to left while a text of a program is not.
+    proc real_x(): Int { return self.win != none and self.win.mirrored ? self.win.w - self.x - self.w : self.x }
+    proc to_real(x: Int): Int { return self.win != none and self.win.mirrored ? self.win.w - 1 - x : x }
+    proc from_real(x: Int, w: Int): Int { return self.win != none and self.win.mirrored ? self.win.w - x - w : x }
+    proc damage_real(x: Int, y: Int, w: Int, h: Int) {
+        if self.win == none { return none }
+        x := self.from_real(x, w)
+        return self.win.damage_rect(util.most(x, self.x), util.most(y, self.y), util.least(x + w, self.x + self.w), util.least(y + h, self.y + self.h))
+    }
+
+    # --- rows, for the keyboard ---
+
+    # A caret or a selection on each row from one to another, between two columns of the screen, as VS Code makes a block of text.
+    proc block(row: Int, column: Int, to_row: Int, to_column: Int): [[Int]] {
+        alloc tab := self.tab_size()
+        alloc out := []
+        alloc by := to_row < row ? -1 : 1
+        alloc rows := []
+        for k in 0..=abs(to_row - row) {
+            alloc at := self.lines.line_at(row + k * by)
+            append(rows, self.row(at[0], at[1]))
+            alloc r := rows[-1]
+            alloc a := place_of_column(r, column, tab)
+            alloc b := place_of_column(r, to_column, tab)
+            alloc va := columns_to(r, a, tab)
+            alloc vb := columns_to(r, b, tab)
+            if column < to_column and (va > to_column or vb < column) or column > to_column and (vb > column or va < to_column) { continue }
+            append(out, [at[0], a, at[0], b])
         }
-        return [line, length(b)]
+        if length(out) == 0 {
+            for k2 in 0..length(rows) {
+                alloc line := self.lines.line_at(row + k2 * by)[0]
+                append(out, [line, rows[k2].to, line, rows[k2].to])
+            }
+        }
+        return out
+    }
+    proc columns_of(p: [Int]): Int { return columns_to(self.row_at(p), p[1], self.tab_size()) }
+
+    proc page_rows(): Int { return util.most(1, self.h // self.lines.row_h - 2) }
+    # The place `by` rows further down (up: less than 0), in the column where one is, or as near to it as that row allows. left: how many columns
+    # further right one would like to be. Above the first row it is the beginning of the text, below the last one its end.
+    proc next_row(p: [Int], by: Int, left: Int): [Int] {
+        if self.cols > 0 { self.know_line(p[0]) }
+        alloc sub := self.sub_of(p)
+        alloc r := self.row(p[0], sub)
+        alloc tab := self.tab_size()
+        alloc want := columns_to(r, p[1], tab) + left
+        alloc to := self.lines.row_of(p[0]) + sub + by
+        if to < 0 { return [*(p[0] == 0 and p[1] == 0 ? p : [self.lines.line_at(0)[0], 0]), p[0] == 0 and p[1] == 0 ? 0 : want] }
+        if to >= self.lines.row_count() {
+            alloc end := [self.lines.line_at(self.lines.row_count() - 1)[0], 0]
+            end[1] := self.model.line_length(end[0])
+            alloc last := self.row_at(end)
+            return [*end, p[0] == end[0] and p[1] == end[1] ? 0 : want - columns_to(last, end[1], tab)]
+        }
+        alloc at := self.lines.line_at(to)
+        if self.cols > 0 {
+            self.know_line(at[0])
+            at := self.lines.line_at(self.lines.row_of(p[0]) + sub + by)
+        }
+        alloc q := self.row(at[0], at[1])
+        alloc col := place_of_column(q, want, tab)
+        self.next_hang := col == q.to and not q.ends ? [at[0], col] : none
+        return [at[0], col, want - columns_to(q, col, tab)]
+    }
+    proc know_line(line: Int) {
+        alloc k := self.lines.block_of(line)
+        if not self.lines.blocks[k].known {
+            alloc at := self.anchor()
+            self.break_block(k)
+            self.back_to(at)
+        }
+        return none
+    }
+    proc row_start(p: [Int]): [Int] { return [p[0], self.row_at(p).from] }
+    proc row_end(p: [Int]): [Int] {
+        alloc r := self.row_at(p)
+        alloc to := r.more > 0 ? r.to + r.more : r.to
+        self.next_hang := r.ends ? none : [p[0], to]
+        return [p[0], to]
+    }
+
+    # --- scrolling ---
+
+    proc clock(): Int { return self.win == none ? clock_ms() : self.win.now() }
+    proc roll_to(at: Int) {
+        if self.box == none {
+            self.top := util.most(0, at)
+            return none
+        }
+        alloc was := self.top
+        self.top := util.between(at, 0, util.most(0, self.full_h() - self.h))
+        if self.top == was { return none }
+        return self.rolled()
+    }
+    proc roll_x(at: Int) {
+        if self.box == none { return none }
+        alloc was := self.left
+        self.left := util.between(at, 0, util.most(0, self.wide - (self.box.right - self.box.text)))
+        if self.left == was { return none }
+        return self.rolled()
+    }
+    proc scroll_by(y: Int) { return self.roll_to(self.top + y) }
+    # All editors get larger or smaller letters.
+    proc zoom_by(n: Int) {
+        zoom.level := util.between(zoom.level + n, -5, 20)
+        return zoom.on_change.fire(zoom.level)
+    }
+    proc rolled() {
+        self.settle()
+        self.bars.wake()
+        self.damage()
+        self.on_scroll.fire(self)
+        return none
+    }
+    # Scroll as little as it takes to see what lies between y0 and y1, counted from the top of all.
+    proc roll_into(y0: Int, y1: Int) {
+        if y1 - self.top > self.h { self.roll_to(y1 - self.h) }
+        if y0 < self.top { self.roll_to(y0) }
+        return none
     }
     # Scroll so that a place can be seen: "near" (as little as it takes), "center", "top", or "center-if-far".
     proc show_place(p: [Int], how: String) {
-        alloc h := self.row_h()
-        alloc y := p[0] * h
-        if how == "center" or how == "center-if-far" and (y < self.top or y + h > self.top + self.h) {
-            self.roll_to(y - self.h // 2)
-        } elif how == "top" { self.roll_to(y) } else { self.roll_into(y, y + h) }
+        if self.model == none { return none }
+        if self.lines.is_hidden(p[0]) { self.folds.show(p[0]) }
+        if self.box == none {
+            self.waiting := [p, how]
+            return none
+        }
+        if self.cols > 0 { self.know_line(p[0]) }
+        alloc h := self.lines.row_h
+        alloc s := self.content_spot(p)
+        alloc y := s[1]
+        alloc around := util.least(self.options.cursorSurroundingLines, util.most(0, (self.h // h - 1) // 2)) * h
+        alloc seen := y >= self.top and y + h <= self.top + self.h
+        if how == "center" or how == "center-if-far" and not seen { self.roll_to(y - (self.h - h) // 2) } elif how == "top" { self.roll_to(y) } else {
+            alloc bottom := self.wide > self.box.right - self.box.text ? self.box.flat_h : 0
+            self.roll_into(util.most(0, y - around), y + h + util.most(around, bottom))
+        }
+        # to the side
+        alloc room := self.box.right - self.box.text - self.box.bar_w
+        alloc x0 := util.most(0, floor(s[0]) - theme.px(30))
+        alloc x1 := ceil(s[0] + s[2]) + theme.px(self.options.revealHorizontalRightPadding)
+        if x1 > self.left + room {
+            self.widest := util.most(self.widest, s[0])
+            self.roll_x(x1 - room)
+        }
+        if x0 < self.left { self.roll_x(x0) }
         return none
     }
+    alloc waiting := none
     proc reveal_caret() { return self.show_place(self.caret(), "near") }
-    proc spot() { return self.spot_of(self.caret()) }
+    proc spot() { return self.model == none ? [self.x, self.y, self.w, self.h] : self.spot_of(self.caret()) }
 
     # Where one was, to come back to after a restart.
-    proc state(): Dict { return {selections: self.selections, top: self.top // util.most(1, self.row_h())} }
+    proc state(): Dict { return {selections: self.selections, view: self.anchor(), left: self.left, folds: self.folds.state()} }
     proc restore(state: Dict) {
         self.set_selections([self.model.valid_range(s) for s in state.selections ?? [[0, 0, 0, 0]]], "command")
-        self.top := (state.top ?? 0) * self.row_h()
+        self.left := state.left ?? 0
+        self.put_top(state.view ?? none)
+        self.settle()
         return none
     }
 
     # --- drawing ---
 
     proc paint() {
-        alloc c := look.c
-        canvas.fill(self.x, self.y, self.w, self.h, c["editor.background"])
-        if self.model == none { return none }
-        alloc h := self.row_h()
-        alloc f := self.font()
-        alloc g := self.gutter()
-        alloc [first, last] := self.seen()
-        alloc lift := (h - f.asc - f.desc) // 2 + f.asc
-        for i in first..=last {
-            alloc y := self.y + i * h - self.top
-            alloc b := self.model.line(i)
-            alloc no := utf8.cps("" + (i + 1))
-            canvas.text(f, no, 0, length(no), self.x + g - theme.px(18) - letters.measure(f, no, 0, length(no)), y + lift, i == self.caret()[0] ? c["editorLineNumber.activeForeground"] : c["editorLineNumber.foreground"])
-            alloc old := scroll.clip_to(self.x + g, self.y, self.w - g, self.h)
-            if old == none { continue }
-            for s in self.selections {
-                alloc r := models.before([s[2], s[3]], [s[0], s[1]]) ? [s[2], s[3], s[0], s[1]] : s
-                if i < r[0] or i > r[2] or r[0] == r[2] and r[1] == r[3] { continue }
-                alloc x0 := i == r[0] ? self.x_of(b, r[1]) : 0
-                alloc x1 := i == r[2] ? self.x_of(b, r[3]) : self.x_of(b, length(b)) + theme.px(8)
-                canvas.fill(self.x + g + x0 - self.left, y, x1 - x0, h, c["editor.selectionBackground"])
-            }
-            alloc x := self.x + g - self.left
-            alloc cps := utf8.decode_range(b, 0, length(b))
-            alloc from := 0
-            for k, cp in cps {
-                if cp == 9 {
-                    canvas.text(f, cps, from, k, x + self.x_of(b, from), y + lift, c["editor.foreground"])
-                    from := k + 1
-                }
-            }
-            canvas.text(f, cps, from, length(cps), x + (from == 0 ? 0 : self.x_of(b, from)), y + lift, c["editor.foreground"])
-            for s2 in self.selections {
-                if s2[2] == i and self.focused() { canvas.fill(x + self.x_of(b, s2[3]), y, theme.px(2), h, c["editorCursor.foreground"]) }
-            }
-            scroll.clip_back(old)
+        if self.model == none or self.box == none { return canvas.fill(self.x, self.y, self.w, self.h, look.c["editor.background"]) }
+        if self.styled != [look.now.serial, theme.now.serial] { self.restyle() }
+        if self.stop_tokens == none and self.model.tokens != none { self.watch_tokens() }
+        return painting.paint(self)
+    }
+    proc sides_paint(x: Int) { return self.bars.paint(x) }
+    proc guides(): Dict {
+        if self.known_guides == none {
+            alloc off_side := false
+            self.known_guides := guides.Guides(self.model, self.tab_size(), self.options.indentSize == "tabSize" ? self.tab_size() : self.options.indentSize, off_side)
+        }
+        return self.known_guides
+    }
+    # The guides of brackets that belong together: line -> [{x, kind, color, w}, ...], or none.
+    proc pair_guides(first: Int, last: Int): Dict? { return none }
+    proc shows_folds(): Bool {
+        alloc how := self.options.showFoldingControls
+        return how == "always" or how == "mouseover" and self.over_side
+    }
+    alloc over_side := false
+    alloc hot_link := false
+    proc dots_w(): Int { return ceil(self.face.adv + self.options.fontSize * theme.now.scale * 0.4) }
+    proc shows_caret(): Bool { return self.focused() }
+    proc caret_style(): String { return self.overtype ? self.options.overtypeCursorStyle : self.options.cursorStyle }
+
+    proc start_blinking() {
+        self.stop_blinking()
+        if self.win == none or not self.focused() or self.options.cursorBlinking == "solid" { return none }
+        self.blink := self.win.every(BLINK, proc() {
+            self.lit := not self.lit
+            return self.damage_carets()
+        })
+        return none
+    }
+    proc stop_blinking() {
+        if self.blink != 0 and self.win != none { self.win.cancel(self.blink) }
+        self.blink := 0
+        return none
+    }
+    proc damage_carets() {
+        if self.box == none or self.model == none { return none }
+        for s in self.caret_places() {
+            self.damage_real(self.real_x() + self.box.text + floor(s[0]) - self.left - theme.px(2), self.y + s[1] - self.top, ceil(util.most(s[2], self.face.adv)) + theme.px(4), self.lines.row_h)
         }
         return none
+    }
+
+    # --- widgets in it: those in gaps first, and what lies over the text after them ---
+
+    proc add_kid(k) {
+        append(self.kids, k)
+        self.attached()
+        return k
+    }
+    proc drop_kid(k) {
+        k.detach()
+        self.kids := [o for o in self.kids if o.id != k.id]
+        return self.damage()
     }
 
     # --- the keyboard and the mouse ---
@@ -248,26 +958,59 @@ class Editor extends scroll.Rolling {
         return true
     }
     proc focus() {
+        self.lit := true
+        self.start_blinking()
         self.damage()
         self.on_focus.fire(self)
         return none
     }
     proc blur() {
+        self.stop_blinking()
         self.damage()
         self.on_blur.fire(self)
         return none
     }
-    proc pointer(x, y) { return x < self.x + self.gutter() ? "arrow" : "text" }
-    proc press(x, y, button, clicks, held) {
-        self.win.set_focus(self)
-        if self.model == none { return true }
-        alloc p := self.place_at(x, y)
-        self.set_selections([[*((held & core.SHIFT) != 0 ? self.selections[0][:2] : p), *p]], "mouse")
-        return true
+    proc pointer(x, y) { return self.box == none ? "arrow" : mouse.pointer(self, x, y) }
+    proc press(x, y, button, clicks, held) { return self.model == none or self.box == none ? false : mouse.press(self, x, y, button, clicks, held) }
+    proc drag(x, y) { return mouse.drag(self, x, y) }
+    proc release(x, y, button) { return mouse.release(self, x, y, button) }
+    proc moved(x, y) { return self.box == none or self.model == none ? none : mouse.moved(self, x, y) }
+    proc leave() {
+        super.leave()
+        return mouse.left(self)
     }
-    proc drag(x, y) {
-        if self.model != none { self.set_selections([[*self.selections[0][:2], *self.place_at(x, y)]], "mouse") }
-        return none
+    proc wheel(turn, x, y) { return self.box == none ? false : mouse.wheel(self, turn, x, y) }
+    proc slide(turn, x, y) { return self.box == none ? false : mouse.slide(self, turn, x, y) }
+    proc sideways() { return self.box != none and self.wide > self.box.right - self.box.text }
+    proc value() { return self.model == none ? "" : self.model.line_text(util.least(self.caret()[0], self.model.line_count() - 1)) }
+}
+
+# The place behind so many characters from `from` on, not behind `to`.
+proc column_after(b: Bytes, from: Int, to: Int, n: Int): Int {
+    alloc i := from
+    loop i < to and n > 0 {
+        i += 1
+        loop i < to and (b[i] & 0xC0) == 0x80 { i += 1 }
+        n -= 1
     }
-    proc value() { return self.model == none ? "" : self.model.line_text(self.caret()[0]) }
+    return i
+}
+# How many columns there are before a place in a row, and the place that is nearest to so many, as VS Code counts them.
+proc columns_to(r: Dict, col: Int, tab: Int): Int {
+    alloc v := floor(r.x0 / r.face.adv + 0.5)
+    for cp in utf8.decode_range(r.b, r.from, util.least(col, r.to)) { v += wrap.columns(cp, v, tab) }
+    return v
+}
+proc place_of_column(r: Dict, want: Int, tab: Int): Int {
+    alloc v := floor(r.x0 / r.face.adv + 0.5)
+    alloc c := r.from
+    loop c < r.to and v < want {
+        alloc next := buffer.after(r.b, c)
+        alloc w := v
+        for cp in utf8.decode_range(r.b, c, next) { w += wrap.columns(cp, w, tab) }
+        if w >= want { return w - want < want - v ? next : c }
+        v := w
+        c := next
+    }
+    return c
 }
