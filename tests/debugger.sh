@@ -64,7 +64,12 @@ x is not set yet
 42
 The program has ended." "$("$DB/bin/omg-debug" $vm -c "x" -c next -c "x" -c go "$DB_D/first.omg" 2>&1 < /dev/null | tr -d '\r' | sed "s|$DB_D/||g")"
             ;;
-        cases) db_run "$how: what was written down comes again" "$DB/bin/cases_test" $vm "$DB/bin/omg-debug" "$DB_D" tests/debugger/cases/*.txt ;;
+        cases)
+            # `others` starts programs of Unix.
+            files=$(ls tests/debugger/cases/*.txt)
+            [ -z "$OMG_WINDOWS" ] || files=$(grep -v /others <<< "$files")
+            db_run "$how: what was written down comes again" "$DB/bin/cases_test" $vm "$DB/bin/omg-debug" "$DB_D" $files
+            ;;
         session) db_run "$how: programs that run: stopped, changed, taken hold of, faults" "$DB/bin/session_test" $vm "$DB/bin/omg-debug" "$DB_D" ;;
         dap) db_run "$how: an editor, and thirty that ask at random" "$DB/bin/dap_test" $vm "$DB/bin/omg-debug" "$DB_D" 1 30 ;;
         # Every statement of these programs is stopped at, some tens of thousands.
