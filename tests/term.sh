@@ -28,10 +28,10 @@ else
 fi
 term_omg="$OMG_NATIVE"
 term_what="what it understands and sends, its window, real programs and a random user"
-if [ "$(omg_default_target)" = windows-x64 ]; then
+if [ -n "$OMG_WINDOWS" ]; then
     term_omg=""
     term_what="what it understands and sends, its window and a random user"
-    echo "  (real programs skipped: Windows has no pseudo-terminals for OMG programs)"
+    echo "  (real programs skipped: they are for Linux and macOS)"
 fi
 term_out=$(term "$TERM_W/term_test" "$TERM_W" ${term_omg:+"$term_omg"} $QUICK)
 term_summary=$(printf '%s\n' "$term_out" | sed -n 's/^PASS \[term\]: \([0-9]*\/[0-9]*\) checks passed$/\1/p')
