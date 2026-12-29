@@ -164,6 +164,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `tools/usb/` | Files of cameras and phones on USB |
 | `tools/camera/` | Webcams: the driver as a program, the command `camera` and the window |
 | `tools/touchpad/` | Touchpads of notebooks on I2C, as a program: the controller, HID over I2C, what fingers mean |
+| `tools/bluetooth/` | Keyboards and mice on Bluetooth, as a program: the adapter, HCI, pairing, HID |
 | `tools/wifi/` | Wireless networks, as a program: the adapter, 802.11, WPA2 and WPA3 |
 | `tools/` | Other large programs in OMG: HTTP server, SQL database, video player, readers for music files (`tools/audio`), web browser with its own JavaScript engine and TLS, the `nano` editor |
 | `docs/` | The human manual, numbered `01` to `12`; `docs/adr/` decisions, `docs/engineering/` dated notes |

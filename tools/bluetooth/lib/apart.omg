@@ -26,6 +26,7 @@ import "../../lib/halves.omg" as halves
 import "../../wifi/lib/jobs.omg" as jobs_of
 import "hci.omg" as hci
 import "host.omg" as host
+import "known.omg" as known_of
 
 # From the service.
 alloc BEGIN := 1        # [devices, our name, our class, whether we rest, whether Caps Lock is on]
@@ -63,6 +64,8 @@ alloc WORDS := 200                      # letters in a reason
 alloc NAME := 248                       # and in a name
 alloc SHAPE := 65536                    # bytes in what is to be remembered about a device
 alloc HEARD := 1 << 20                  # bytes that wait for the other program, and then something is wrong
+alloc NEWS := 200                       # times that it can have something new about devices that are known. A device may get
+                                        # another name or shape now and then, but each time goes to the disk
 
 # The commands, and how many bytes each has.
 alloc SIZES := {}
@@ -71,7 +74,7 @@ for [code, n] in [
     [hci.KEY_IS, 22], [hci.NO_KEY, 6], [hci.PIN_IS, 23], [hci.NO_PIN, 6], [hci.AUTHENTICATE, 2], [hci.ENCRYPT, 3], [hci.ASK_NAME, 10],
     [hci.ASK_NAME_CANCEL, 6], [hci.ABILITY_IS, 9], [hci.CONFIRM, 6], [hci.NOT_CONFIRM, 6], [hci.PASSKEY_IS, 10], [hci.NO_PASSKEY, 6], [hci.NO_ABILITY, 7],
     [hci.USUAL_POLICY, 2], [hci.EVENTS, 8], [hci.RESET, 0], [hci.NAME, 248], [hci.LISTEN, 1], [hci.CLASS, 3], [hci.INQUIRY_KIND, 1],
-    [hci.SIMPLE_PAIRING, 1], [hci.LE_HOST, 2], [hci.SECURE_HOST, 1], [hci.READ_VERSION, 0], [hci.READ_FEATURES, 0], [hci.READ_ROOM, 0], [hci.READ_ADDRESS, 0],
+    [hci.SIMPLE_PAIRING, 1], [hci.LE_HOST, 2], [hci.SECURE_HOST, 1], [hci.READ_VERSION, 0], [hci.READ_FEATURES, 0], [hci.READ_ROOM, 0], [hci.READ_ADDRESS, 0], [hci.READ_COMMANDS, 0],
     [hci.READ_KEY_SIZE, 2], [hci.LE_EVENTS, 8], [hci.LE_READ_ROOM, 0], [hci.LE_SCAN_HOW, 7], [hci.LE_SCAN, 2], [hci.LE_CONNECT, 25],
     [hci.LE_CONNECT_CANCEL, 0], [hci.LE_UPDATE, 14], [hci.LE_ENCRYPT, 28], [hci.LE_NO_KEY, 2], [hci.LE_PARAMETERS_YES, 14], [hci.LE_PARAMETERS_NO, 3],
 ] { SIZES[f"{code}"] := n }
@@ -86,9 +89,11 @@ class Front {
         self.port := port
         self.talk := talk
         self.on := on
-        self.known := {}                # by id
-        self.keys := {}                 # what the other one has for a key: [id or none, the key]
-        self.wanted := none             # whom a person wants to get to know
+        self.known := {}                # by id: {name, irk, hidden: what the other one has for its key, said: all of it}
+        self.keys := {}                 # what the other one has for a key: [id, the key]
+        self.wanted := none             # whom a person wants to get to know,
+        self.given := false             # and whether that has brought a device already
+        self.news := 0
         self.about := none
         self.over := false
     }
@@ -99,19 +104,28 @@ class Front {
     proc begin(devices, name, class_of_us, rests, caps) {
         alloc all := []
         for d in devices {
-            self.known[d.id] := true
-            append(all, {**d, key: self._hide(d.id, d.key)})
+            alloc hidden := self._hide(d.id, d.key)
+            self._knows(d, hidden)
+            append(all, {**d, key: hidden})
         }
         return self.talk.tell(BEGIN, [all, name, class_of_us, rests, caps])
     }
+    # A key that came to nothing goes when there is the next one, but not that with which the device is known.
     proc _hide(id, key) {
         alloc other := random_bytes(16)
+        alloc stays := has_key(self.known, id) ? self.known[id].hidden : ""
+        for k in dict_keys(self.keys) { if self.keys[k][0] == id and k != stays { dict_delete(self.keys, k) } }
         self.keys[bytes.to_hex(other)] := [id, key]
         return other
+    }
+    proc _knows(d, hidden) {
+        self.known[d.id] := {name: d.name, irk: dict.get(d, "irk", none), hidden: bytes.to_hex(hidden), said: _all_of(d)}
+        return none
     }
     proc look(yes) { return self.talk.tell(LOOK, [yes]) }
     proc pair(id) {
         self.wanted := id
+        self.given := false
         return self.talk.tell(PAIR, [id])
     }
     proc stop_pairing() { return self.wanted == none ? none : self.talk.tell(STOP, []) }
@@ -119,7 +133,7 @@ class Front {
     proc connect(id) { return self.talk.tell(CONNECT, [id]) }
     proc leave(id) { return self.talk.tell(LEAVE, [id]) }
     proc forget(id) {
-        self.known := {k: true for k in dict_keys(self.known) if k != id}
+        self.known := {k: v for k, v in self.known if k != id}
         for k in dict_keys(self.keys) { if self.keys[k][0] == id { dict_delete(self.keys, k) } }
         return self.talk.tell(FORGET, [id])
     }
@@ -207,9 +221,9 @@ class Front {
             case READY { return m[0] == "" ? none : self.on.note(f"the part that speaks with devices keeps some rights: {m[0]}") }
             case FOUND { return self.on.found(m) }
             # What was called off meanwhile is nobody's business any more.
-            case ASK { return self.wanted == none ? none : self.on.ask(m[0], m[1], m[2]) }
+            case ASK { return m[0] != self.wanted ? none : self.on.ask(m[0], m[1], m[2]) }
             case PAIRED {
-                if self.wanted == none { return none }
+                if m[0] != self.wanted { return none }
                 self.wanted := none
                 return self.on.paired(m[0], m[1], m[2])
             }
@@ -219,17 +233,34 @@ class Front {
             else { return none }
         }
     }
+    # Something about one that we know, with the key that it has: another name, or another shape. Or a new one, or one
+    # with a new key, and that only when a person wants it, and once.
     proc _keep(d) {
-        # A name that comes later is for one that we have.
-        if self.wanted == none and not has_key(self.known, d.id) { return self.talk.tell(FORGET, [d.id]) }
+        alloc old := dict.get(self.known, d.id, none)
         alloc real := dict.get(self.keys, bytes.to_hex(d.key), none)
-        if real != none and real[0] == d.id {
-            d.key := real[1]
-        } elif self.wanted == none { return none } else {
-            # With LE both have made the key themselves. It need not have it for longer than now.
-            self.talk.tell(KEY, [d.id, self._hide(d.id, d.key)])
+        if real != none and real[0] != d.id { return self.on.strange("it has the key of another device") }
+        alloc now := old == none ? none : self.keys[old.hidden][1]
+        if old != none and bytes.equal(real == none ? d.key : real[1], now) {
+            d.key := now
+            if bytes.equal(_all_of(d), old.said) { return none }
+            self.news += 1
+            if self.news > NEWS { return self.on.strange("there is always something new about a device") }
+            self._knows(d, bytes.from_hex(old.hidden))
+            return self.on.keep(d)
         }
-        self.known[d.id] := true
+        if self.wanted == none or self.given { return old == none ? self.talk.tell(FORGET, [d.id]) : none }
+        # It may say that it is somebody else, but not one that the person has already.
+        if old != none and d.id != self.wanted and not known_of.same(old, d) { return self.on.strange("it wants to be another device that is known") }
+        alloc hidden := d.key
+        if real != none { d.key := real[1] } else {
+            if d.kind == "classic" { return self.on.strange("it has a key that the adapter has not given") }
+            # With LE both have made the key themselves. It need not have it for longer than now.
+            hidden := self._hide(d.id, d.key)
+            self.talk.tell(KEY, [d.id, hidden])
+        }
+        if old != none { dict_delete(self.keys, old.hidden) }
+        self.given := true
+        self._knows(d, hidden)
         return self.on.keep(d)
     }
     # The key in place of what stands there for it.
@@ -317,6 +348,11 @@ class Worker {
 }
 
 proc work() { return halves.work(proc(talk, trouble) { return Worker(talk, trouble) }) }
+
+# All of a device but its key, to see whether something is new.
+proc _all_of(d) {
+    return value_to_bytes([d.kind, d.name, d.what, d.sure, d.shape, dict.get(d, "ediv", 0), dict.get(d, "rand", none), dict.get(d, "irk", none), dict.get(d, "stays", "")])
+}
 
 # --- both together ---------------------------------------------------------------------------------------
 
