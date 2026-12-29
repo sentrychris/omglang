@@ -514,6 +514,8 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "element.style and getComputedStyle() as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-style.txt)" \
         "$(br_page --page-only --size 1280x720 tests/browser/pages/js/style.html)"
+    assert_eq "small things that the scripts of real sites ask for, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-sites-ask.txt)" "$(br_page tests/browser/pages/js/sites-ask.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \
