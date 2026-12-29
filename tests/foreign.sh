@@ -355,6 +355,10 @@ if [ -n "$OMG_WINDOWS" ] && [ -n "${CI:-}" ]; then
     fg_said=$(pwsh -NoProfile -File tests/foreign/windows.ps1 "$(cygpath -w "$FG_W/ntfs")" "$(cygpath -w "$FG_W/windows")" 3 300 2>&1 | tr -d '\r')
     assert_eq "chkdsk of Windows finds nothing wrong, and Windows goes on with what we have made" "wrong: 0" "$(tail -1 <<< "$fg_said")"
     [ "$(tail -1 <<< "$fg_said")" = "wrong: 0" ] || echo "$fg_said" | head -100
+    mkdir "$FG_W/windows-locked"
+    fg_said=$(pwsh -NoProfile -File tests/foreign/windows.ps1 "$(cygpath -w "$FG_W/ntfs")" "$(cygpath -w "$FG_W/windows-locked")" 1 300 -Locked 2>&1 | tr -d '\r')
+    assert_eq "nor on disks that Windows has encrypted with BitLocker" "wrong: 0" "$(tail -1 <<< "$fg_said")"
+    [ "$(tail -1 <<< "$fg_said")" = "wrong: 0" ] || echo "$fg_said" | head -100
 fi
 
 # --- as ordinary files, through the real Linux ---
