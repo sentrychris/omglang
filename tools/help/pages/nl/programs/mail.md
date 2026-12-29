@@ -1,4 +1,4 @@
-<!-- Translated from English page 93abe6ba. -->
+<!-- Translated from English page c6ba4d26. -->
 
 # E-mail
 
@@ -20,6 +20,10 @@ dan staat op de hulppagina’s van uw provider hoe ze heten: zoek naar ‘IMAP�
 
 Onder ‘Bestand’ staan de instellingen van elk account, en ‘Nog een account…’.
 
+Komen er in hetzelfde account ook e-mails voor andere adressen binnen, vul die dan in bij ‘Je andere
+adressen’ in de instellingen ervan. Dan biedt ‘Van’ ze aan als u schrijft, en gaat een antwoord uit
+van het adres waaraan de e-mail was geschreven. Uw provider moet dat toestaan.
+
 ## Lezen
 
 Links staan de mappen, met het aantal e-mails dat u niet hebt gelezen. De e-mail die u kiest, staat onder
@@ -34,11 +38,21 @@ de lijst en geldt na een seconde als gelezen.
 - `Shift` of `Ctrl` met een klik kiest er meer. U kunt ze naar een map slepen
 - `F5`: kijkt of er nieuwe e-mails zijn. Ze komen ook vanzelf
 
-‘Zoeken’ vindt namen, adressen en onderwerpen terwijl u typt. Met `Enter` kijkt de server ook in de
-teksten van de e-mails.
+‘Zoeken’ vindt namen, adressen en onderwerpen terwijl u typt. `Enter` zoekt ook in de teksten van de
+e-mails, eerst op deze computer en dan op de server. Alle woorden moeten in de e-mail staan. Woorden
+die bij elkaar horen, zet u tussen aanhalingstekens: `"cup of tea"`.
 
 E-mails die u hebt geopend en die van de laatste 30 dagen staan op deze computer, en zijn zonder netwerk
 te lezen. Wat u er intussen mee doet, gebeurt later ook op de server.
+
+## Nieuwe e-mails sorteren
+
+‘Regels voor nieuwe e-mails…’ in het menu ‘Bestand’ zet nieuwe e-mails in mappen, markeert ze als
+gelezen of geeft ze een ster. Een regel noemt woorden uit de afzender, de ontvanger of het onderwerp,
+en de eerste die past telt. ‘E-mails zoals deze sorteren…’ in het menu ‘E-mail’ begint een regel met
+de afzender van de getoonde e-mail.
+
+Regels werken zolang het mailprogramma draait. Een e-mail die u terugzet in Postvak IN, blijft daar.
 
 ## Uitnodigingen
 

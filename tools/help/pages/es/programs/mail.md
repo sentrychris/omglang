@@ -1,4 +1,4 @@
-<!-- Translated from English page 93abe6ba. -->
+<!-- Translated from English page c6ba4d26. -->
 
 # Correo
 
@@ -20,6 +20,10 @@ encuentra, su proveedor dice en sus páginas de ayuda cómo se llaman: busque «
 
 En «Archivo» están los ajustes de cada cuenta y «Otra cuenta…».
 
+Si a la misma cuenta llegan correos para otras direcciones, escríbalas en «Sus otras direcciones», en
+los ajustes de la cuenta. Entonces «De» las ofrece al escribir, y una respuesta sale de la dirección
+a la que se escribió el correo. Su proveedor tiene que permitirlo.
+
 ## Leer
 
 A la izquierda están las carpetas, con el número de correos que usted no ha leído. El correo que
@@ -34,11 +38,22 @@ elija se muestra debajo de la lista, y cuenta como leído al cabo de un segundo.
 - `Shift` o `Ctrl` con un clic elige varios. Puede arrastrarlos a una carpeta
 - `F5`: mira si hay correos nuevos. También llegan solos
 
-«Buscar» encuentra nombres, direcciones y asuntos mientras escribe. Con `Enter`, el servidor mira
-también en los textos de los correos.
+«Buscar» encuentra nombres, direcciones y asuntos mientras escribe. `Enter` busca también en los
+textos de los correos, primero en este equipo y después en el servidor. Todas las palabras tienen que
+estar en el correo. Las palabras que van juntas se ponen entre comillas: `"cup of tea"`.
 
 Los correos que ha abierto y los de los últimos 30 días están en este equipo y se pueden leer sin
 red. Lo que haga con ellos mientras tanto se hará después en el servidor.
+
+## Clasificar los correos nuevos
+
+«Reglas para los correos nuevos…», en el menú «Archivo», pone los correos nuevos en carpetas, los
+marca como leídos o les pone una estrella. Una regla nombra palabras del remitente, del destinatario
+o del asunto, y vale la primera que coincide. «Clasificar los correos como este…», en el menú
+«Correo», empieza una regla con el remitente del correo que se muestra.
+
+Las reglas funcionan mientras el programa de correo está en marcha. Un correo que usted devuelve a la
+bandeja de entrada se queda allí.
 
 ## Invitaciones
 
