@@ -568,7 +568,7 @@ fi
 for oss_i in 1 2 3 4 5; do
     oss_ssh=$((20000 + RANDOM % 12000))
     oss_start uefi -bios "$OSS_OVMF" -device qemu-xhci,id=usb -device usb-kbd -acpitable file=tests/power/qemu.aml \
-        -device intel-hda -device hda-output,audiodev=snd0 -audiodev none,id=snd0 \
+        -device intel-hda -device hda-duplex,audiodev=snd0 -audiodev none,id=snd0 \
         -chardev "socket,id=adapter,server=on,wait=off,path=$OSS_W/adapter.sock" -device usb-redir,chardev=adapter,bus=usb.0 \
         -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$oss_ssh-:22" -device virtio-net-pci,netdev=n0
     sleep 0.5
@@ -589,6 +589,7 @@ oss_check softer "the volume keys of a USB keyboard change the volume"
 oss_check battery "the battery is in the bar"
 oss_check mails "her mails open with her own password: the command sends one and finds it"
 oss_check brightness "the notebook's keys and the bar change how bright the screen is"
+oss_check recorded "the bar shows a microphone as long as she records"
 oss_check joined "she joins a wireless network, and the bar says so"
 oss_check settings "the page about logging in from others opens"
 oss_keys tab spc
@@ -660,6 +661,10 @@ fi
 oss_quit
 assert_eq "after the service has asked for it" "The power button was pressed: the computer is switched off" \
     "$(oss_file var/log/power.log | tr -d '\r' | sed -n 's/^.*\(The power button\)/\1/p')"
+assert_eq "she has recorded silence, and somebody who is not at the computer nothing" "Built-in microphone, at 100 %
+/tmp/ada.wav: 3.0 seconds, and nothing but silence
+record: only who sits at the computer may do that
+head: /dev/dsp: Permission denied" "$(oss_file check/recorded; oss_file check/overheard)"
 assert_eq "its new name, for all who ask, and the rule that lets others in from the same network" "kitchen
 kitchen
 kitchen
