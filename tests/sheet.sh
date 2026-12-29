@@ -28,6 +28,7 @@ sh_test() {
         sheet) what="formulas, formats of numbers and dates" ;;
         book) what="typing, copying, moving, sorting, finding, undoing" ;;
         files) what="files there and back, those of others, damaged ones" ;;
+        rules) what="looks that depend on values" ;;
         window) what="the window, every item of its menus, a random user" ;;
     esac
     mkdir -p "$SH_W/$name"
@@ -36,7 +37,7 @@ sh_test() {
         return
     fi
     case "$name" in
-        files) out=$(sh_clean "$SH_W/files_test" "$SH_W/files") ;;
+        files | rules) out=$(sh_clean "$SH_W/${name}_test" "$SH_W/$name") ;;
         window) out=$(sh_clean "$SH_W/window_test" "$SH_W/window" $QUICK) ;;
         *) out=$(sh_clean "$SH_W/${name}_test") ;;
     esac
@@ -65,7 +66,7 @@ mkdir -p "$SH_W/vm" "$SH_W/node"
 SH_WAYS="vm"
 if command -v node >/dev/null 2>&1; then SH_WAYS="vm node"; fi
 
-side_by_side sh_test sheet book files window
+side_by_side sh_test sheet book rules files window
 side_by_side sh_other $SH_WAYS
 
 # The program as a command: from one kind of file to another.

@@ -1,4 +1,4 @@
-<!-- Translated from English page dff7d79a. -->
+<!-- Translated from English page b4959e02. -->
 
 # Hoja de cálculo
 
@@ -78,6 +78,26 @@ esa lista. En las demás celdas ofrece los textos que ya hay en la columna.
 «Mantener filas y columnas a la vista», en el menú «Ver», deja fijo lo que está encima y al lado de la
 celda en la que está, para que los nombres de las columnas sigan ahí cuando baje.
 
+## Formato condicional
+
+Las celdas pueden tomar un color según lo que hay en ellas: rojo para todo lo que está por debajo de
+cero, o verde para los diez valores más grandes. Seleccione las celdas y elija «Nuevo…» en «Formato
+condicional», en el menú «Formato». Allí se dice cuándo se aplica y qué aspecto tienen entonces las
+celdas. Cuando cambia un valor, cambia también su color. En el mismo menú están además:
+
+- «Colores de menor a mayor»: los valores pequeños tienen un color, los grandes otro, y los demás
+  uno intermedio
+- «Barras según el valor»: una barra en cada celda
+- «Imágenes pequeñas»: una flecha, un semáforo o una bandera que dice lo grande que es el valor
+
+Con una fórmula, el color puede depender de otra celda. Para las celdas de `A2` a `D9`, `=$C2>100`
+colorea una fila entera cuando su celda de la columna `C` es mayor que 100. La fórmula es la de la
+primera celda, y las demás usan las celdas que les corresponden, igual que cuando se copia.
+
+«Todos los de esta hoja…» los muestra en una lista, para cambiarlos o quitarlos. Cuando dos de ellos
+se aplican a la misma celda, cuenta primero el de más arriba; «Mover hacia arriba» y «Mover hacia
+abajo» cambian su orden.
+
 ## Imprimir
 
 «Página…», en el menú «Archivo», tiene el papel, lo que va arriba y abajo en cada página, y las filas
@@ -110,6 +130,6 @@ vuelve a estar ahí la próxima vez que abra la hoja de cálculo. Guárdela ento
 
 ## Lo que todavía no puede hacer
 
-No dibuja gráficos, no muestra imágenes y no tiene tablas dinámicas. No se muestran los colores que
-dependen del valor de una celda ni las reglas sobre lo que se puede escribir. Las tablas anteriores a
-2007 (`.xls`) y las que tienen contraseña no se pueden abrir.
+No dibuja gráficos, no muestra imágenes y no tiene tablas dinámicas. No conoce las reglas sobre lo
+que se puede escribir en una celda. Las tablas anteriores a 2007 (`.xls`) y las que tienen
+contraseña no se pueden abrir.
