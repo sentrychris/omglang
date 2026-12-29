@@ -1,4 +1,4 @@
-<!-- Translated from English page 42234efd. -->
+<!-- Translated from English page 694a5e80. -->
 
 # Kelime işlemci
 
@@ -28,8 +28,12 @@ kaydeder, düz metni de açar. Sayfalar yazıcıdan çıktıkları gibi görün�
 - `Ctrl+Shift+V`: yalnızca metni yapıştırır, görünümünü değil
 - `F9`: yanda başlıklar. Oraya gitmek için birini seçin
 - `Ctrl+F10`: boşluk ve paragraf işaretleri
+- `Ctrl+Shift+M`: seçili olan ya da imlecin bulunduğu sözcük hakkında bir yorum
+- `Ctrl+Shift+E`: bundan sonra değiştirdikleriniz yalnızca öneridir
+- `F8`, `Shift+F8`: sonraki yorum ya da öneri ve önceki
+- `Shift+F9`: tüm yorumlar ve öneriler yanda
 - `Ctrl++`, `Ctrl+-`: daha büyük, daha küçük
-- `F6`: metinden araçlara ve geri
+- `F6`: metinden çevresindekilere, sırayla, ve geri
 - `Escape`: bir dipnottan ya da sayfanın üstünden metne geri
 
 ## Stiller
@@ -65,11 +69,26 @@ Son hücrede `Tab` bir satır ekler.
 nerede duracağını sorar: bir harf gibi satırda ya da metnin yanında. Göremeyen okurlar için ne gösterdiğini de
 oraya yazın.
 
+## Yorumlar ve öneriler
+
+“Gözden geçir” menüsündeki “Yeni yorum…” metni değiştirmeden onun hakkında bir şey söyler. Yorumlar
+yanda durur. Onlara yanıt verilebilir; “Tamamlandı” ise artık bir şey gerektirmeyenler içindir.
+
+Aynı menüdeki “Değişiklik öner” hakkında başkasının karar verdiği metinler içindir. O zaman
+yazdıklarınızın altı çizilir, kaldırdıklarınızın üstü çizilir ve sayfanın kenarındaki bir çizgi yerini
+gösterir. Belgeyi alan kişi `F8` ile bir öneriden ötekine gider ve “Kabul et” ya da “Reddet” seçer. Bu,
+harfler, paragraflar ve tablo satırları için geçerlidir. Bir şeyin görünüşü ise hemen değişir.
+
+Yorumlar hiçbir zaman yazdırılmaz. Öneriler varsa pencere, kâğıtta görünsünler mi yoksa hepsini kabul
+etmişsiniz gibi mi görünsün diye sorar. Başka bir programın gizlediği öneriler burada görünür.
+
+“Adınız…” bütün bunların yanında duran addır.
+
 ## Başka programların belgeleri
 
-Başka programlar bunun yapamadığı şeyleri yapabilir: yorumlar, birinin önerdiği değişiklikler, çizimler. Bir
-belgede bunlardan varsa sayfanın üstündeki bir satır bunu söyler, “Neler olduğu…” da sıralar. Siz dosyayı
-kaydedene kadar hepsi hâlâ içindedir.
+Başka programlar bunun yapamadığı şeyleri yapabilir: çizimler, grafikler, doldurulacak alanlar. Bir
+belgede bunlardan varsa sayfanın üstündeki bir satır bunu söyler, “Neler olduğu…” da sıralar. Siz
+dosyayı kaydedene kadar hepsi hâlâ içindedir.
 
 Bir şey kaybolacaksa pencere kaydetmeden önce onu adıyla söyler. O zaman başka bir adla bir kopya kaydedin; ilk
 dosya olduğu gibi kalır.
@@ -89,5 +108,4 @@ bir dahaki açışınızda belge yine oradadır. Saklamak istiyorsanız o zaman 
 
 ## Henüz yapamadıkları
 
-Yazımınızı denetlemez. Yorumları yoktur ve kimin neyi değiştirdiğini not etmez. 2007 öncesinden belgeler
-(`.doc`) ve parolalı belgeler açılamaz.
+Yazımınızı denetlemez. 2007 öncesinden belgeler (`.doc`) ve parolalı belgeler açılamaz.

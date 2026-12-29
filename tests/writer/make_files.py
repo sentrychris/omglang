@@ -6,7 +6,8 @@
 report.docx and letter.odt are written here by hand, piece of XML by piece, and LibreOffice turns
 each into the other kind (report.odt, letter.docx): so there are documents of two programs that are
 not ours. tests/writer/expected has where LibreOffice puts every word of them, worked out with
-compare.py. lost.docx and lost.odt have one of everything that the word processor cannot keep.
+compare.py. review.docx has comments and suggested changes and becomes review.odt in the same way.
+lost.docx and lost.odt have one of everything that the word processor cannot keep.
 Needs LibreOffice (soffice) and pdfminer.six. All texts and pictures are made up here.
 """
 import os, shutil, struct, subprocess, sys, tempfile, zipfile, zlib
@@ -207,6 +208,42 @@ def report():
         ("rId6", "footer", "footer1.xml"), ("rId7", "image", "media/image1.png"), ("rId8", "hyperlink", "https://example.org/"), ("rId9", "settings", "settings.xml")])
 
 
+def review_docx():
+    """Comments, one of them with an answer, and suggestions of two people: letters, ends of paragraphs, text that was moved, rows."""
+    count = [100]
+
+    def edit(who, day=1):
+        count[0] += 1
+        return f'w:id="{count[0]}" w:author="{who}" w:date="2026-03-0{day}T09:30:00Z"'
+    new = lambda who, text, looks="": f"<w:ins {edit(who)}>{r(text, looks)}</w:ins>"
+    old = lambda who, text: f'<w:del {edit(who, 2)}><w:r><w:delText xml:space="preserve">{text}</w:delText></w:r></w:del>'
+    says = lambda n, text: f'<w:commentRangeStart w:id="{n}"/>{text}<w:commentRangeEnd w:id="{n}"/><w:r><w:commentReference w:id="{n}"/></w:r>'
+    end = lambda kind, who: f"<w:rPr><w:{kind} {edit(who)}/></w:rPr>"
+    line = '<w:tcW w:w="4500" w:type="dxa"/>'
+    row = lambda a, b, more="": f'<w:tr>{"<w:trPr>" + more + "</w:trPr>" if more else ""}' + "".join(f"<w:tc><w:tcPr>{line}</w:tcPr>{p(x)}</w:tc>" for x in (a, b)) + "</w:tr>"
+    body = [
+        p(r("The ") + says(1, says(2, r("kettle"))) + r(" is ") + old("Bob", "cold") + new("Ada", "warm", "<w:b/>") + r(" now.")),
+        p("This line and", end("del", "Bob")), p("the next one are to be one."),
+        p(new("Ada", "A line that is new."), end("ins", "Ada")),
+        p(r("First this, ") + f'<w:moveFromRangeStart w:id="50" w:name="move1" {edit("Bob").split(" ", 1)[1]}/><w:moveFrom {edit("Bob")}>{r("then that, ")}</w:moveFrom><w:moveFromRangeEnd w:id="50"/>' + r("and then what is left, ")
+          + f'<w:moveToRangeStart w:id="51" w:name="move1" {edit("Bob").split(" ", 1)[1]}/><w:moveTo {edit("Bob")}>{r("then that, ")}</w:moveTo><w:moveToRangeEnd w:id="51"/>' + r("and tea.")),
+        '<w:tbl><w:tblPr><w:tblW w:w="9000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid>'
+        + row("Cups", "4") + row(old("Bob", "Spoons"), old("Bob", "2"), f'<w:del {edit("Bob")}/>') + row(new("Ada", "Plates"), new("Ada", "3"), f'<w:ins {edit("Ada")}/>') + "</w:tbl>",
+        p(says(3, r("The last one."))),
+        '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>']
+    said = [(1, "Ada", "A", 3, "Is it?"), (2, "Bob", "B", 4, "It is."), (3, "Bob", "B", 5, "Good.")]
+    talk = "".join(f'<w:comment w:id="{n}" w:author="{who}" w:date="2026-03-0{day}T09:30:00Z" w:initials="{short}"><w:p w14:paraId="0000000{n}"><w:r><w:t>{text}</w:t></w:r></w:p></w:comment>' for n, who, short, day, text in said)
+    w14 = 'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"'
+    docx(os.path.join(FILES, "review.docx"), {
+        "document.xml": f'<w:document {SPACES}><w:body>{"".join(body)}</w:body></w:document>',
+        "styles.xml": STYLES.replace('<w:numPr><w:ilvl w:val="0"/><w:numId w:val="3"/></w:numPr>', "").replace('<w:numPr><w:ilvl w:val="1"/><w:numId w:val="3"/></w:numPr>', ""),
+        "comments.xml": f"<w:comments {W} {w14}>{talk}</w:comments>",
+        "commentsExtended.xml": '<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"><w15:commentEx w15:paraId="00000001" w15:done="1"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001" w15:done="1"/><w15:commentEx w15:paraId="00000003" w15:done="0"/></w15:commentsEx>',
+        "settings.xml": f"<w:settings {W}><w:trackRevisions/></w:settings>",
+    }, {"document.xml": f"{MAIN}document.main+xml", "styles.xml": f"{MAIN}styles+xml", "comments.xml": f"{MAIN}comments+xml", "commentsExtended.xml": f"{MAIN}commentsExtended+xml", "settings.xml": f"{MAIN}settings+xml"}, [
+        ("rId1", "styles", "styles.xml"), ("rId2", "comments", "comments.xml"), ("rId3", "settings", "settings.xml"), ("rId4", "http://schemas.microsoft.com/office/2011/relationships/commentsExtended", "commentsExtended.xml")])
+
+
 def lost_docx():
     edited = 'w:id="{}" w:author="Ada" w:date="2026-01-01T00:00:00Z"'
     box = ('<w:r><w:pict><v:shape style="width:100pt;height:40pt"><v:textbox><w:txbxContent>' + p("In a box") + '</w:txbxContent></v:textbox></v:shape></w:pict></w:r>')
@@ -333,6 +370,7 @@ def main():
     os.makedirs(EXPECTED, exist_ok=True)
     report()
     letter()
+    review_docx()
     lost_docx()
     lost_odt()
     sys.path.insert(0, HERE)
@@ -343,6 +381,7 @@ def main():
             return os.path.join(folder, name.rsplit(".", 1)[0] + "." + kind)
         shutil.copy(office("odt", "report.docx"), os.path.join(FILES, "report.odt"))
         shutil.copy(office("docx", "letter.odt"), os.path.join(FILES, "letter.docx"))
+        shutil.copy(office("odt", "review.docx"), os.path.join(FILES, "review.odt"))
         for name in ("report.docx", "report.odt", "letter.odt", "letter.docx"):
             pages, fonts = compare.letters_of_pdf(office("pdf", name))
             words, n = compare.words(pages)
