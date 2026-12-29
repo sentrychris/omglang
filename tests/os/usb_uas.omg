@@ -1,0 +1,928 @@
+# Disks on USB (tools/os/kernel/usb_disk.omg and usb_uas.omg) as a Linux program: this file
+# imitates the controller and a disk that takes several commands at a time, which may know
+# the older way too.
+#
+#   usb_uas ROUNDS SEED
+#
+# tests/os.sh puts both files in front, with the procs of usb.omg and xhci.omg that fill
+# rings. The disk does its commands in any order, a part at a time, and it is heard of the
+# data before or after the answer. Now and then one goes wrong: the disk refuses it before,
+# in the middle of or after the data, has too much to do, sends less than it was asked for,
+# answers something else, stops an endpoint or says nothing any more. Somebody can pull the
+# plug, and a task can be ended while it waits.
+#
+# What is checked: that what is read is what is on the disk, and that nothing else is written
+# than what was asked for; that one mistake alone is never heard of by whoever wants a file;
+# that the disk only gets messages that make sense, and no tag twice; that the controller finds
+# rings as its specification wants them, and is not at work in memory that was given back.
+
+alloc SECTORS          := 1024              # the part of the disk that is used here
+alloc QUEUE            := 8
+alloc DISK_USB         := 4
+alloc DK_LOCK          := 0
+alloc CHAN_CONSOLE     := 1
+
+# The endpoints, as xHCI numbers them.
+alloc OLD_IN           := 3
+alloc OLD_OUT          := 4
+alloc E_ORDER          := 6
+alloc E_STATUS         := 7
+alloc E_IN             := 9
+alloc E_OUT            := 10
+
+# What can go wrong with a command.
+alloc BAD_BEFORE       := 1                 # it is refused before any data,
+alloc BAD_MIDDLE       := 2
+alloc BAD_AFTER        := 3
+alloc BAD_BUSY         := 4                 # the disk has enough to do
+alloc BAD_SHORT        := 5                 # there is less data, and all is well
+alloc BAD_ANSWER       := 6                 # the answer is none
+alloc BAD_SILENT       := 7                 # there is no answer
+alloc BAD_STOP         := 8                 # an endpoint stops
+alloc BAD_KINDS        := 9
+
+alloc Order := __layout({
+    tag: 8,                                 # 0: there is none here
+    bad: 8,
+    writing: 8, at: 8, bytes: 8,            # what it moves, and where that is on the disk
+    said: 8,                                # what a command that is no reading or writing says
+    moved: 8, told: 8                       # its data is through
+})
+
+# A place in a ring where the controller goes on.
+alloc Way := __layout({ at: 8, cycle: 8, start: 8 })
+
+alloc orders           := Order(0)
+alloc ways             := Way(0)            # for each endpoint and tag
+alloc opened           := 0                 # endpoints that the controller serves, a bit each
+alloc going            := 0                 # and those that it is at work on
+alloc rung             := 0                 # for each endpoint: the tags that it has heard of
+alloc events           := 0                 # four numbers each: endpoint, record, how, what is left
+alloc event_count      := 0
+alloc setting          := 0                 # of its interface
+alloc noted            := 0                 # what the kernel thinks that it is
+alloc reason           := 0                 # the disk has done something to be reset for
+alloc fail_at          := 0                 # so many steps of beginning until one fails
+alloc is_shared        := 0                 # the device is more than a disk
+alloc older            := 0                 # it knows the older way,
+alloc newer            := 0                 # and the newer one: in this setting + 1
+alloc able             := 0                 # and the controller can do that
+alloc disk             := 0
+alloc model            := 0                 # what has to be on it
+alloc big              := 0
+alloc base             := 0                 # the first of the sectors that are used
+alloc sense_key        := 0                 # why the last command of the older way failed
+alloc sense_code       := 0
+alloc attention        := 0                 # it was reset, and says so once
+alloc bad_left         := 0                 # so many mistakes are still to come
+alloc bad_rate         := 0
+alloc bad_all          := 0                 # how many there were in this round
+alloc gone             := 0
+alloc pull_in          := 0                 # so many steps until somebody pulls the plug
+alloc the_dev          := 0
+alloc the_us           := 0
+alloc scratch          := 0
+alloc a_disk           := 0                 # what disk.omg keeps about it
+alloc work             := 0                 # the memory of whoever uses it, which ends here
+alloc now              := 0
+alloc pit_ticks        := 0
+alloc in_task          := 0                 # we are the USB task
+alloc usb_task_slot    := 1
+alloc usb_wanted       := 0
+alloc disk_news        := 0
+alloc in_use           := 0
+alloc present          := 0
+alloc losses           := 0
+alloc old_state        := 0                 # of the older way: 0 a command, 1 data, 2 the answer
+alloc old_order        := Order(0)
+alloc old_tag          := 0
+alloc commands         := 0
+alloc together         := 0                 # how many commands the disk had when it got one more
+alloc resets           := 0
+alloc resets_before    := 0                 # and in earlier rounds
+alloc failures         := 0
+
+# === The Rest of the Kernel =================================================
+
+proc interrupt() { return step() }
+proc deadline_us(us) { return now + us }
+proc deadline_passed(at) { return now >= at }
+proc msi_seen(row) { return 0 }
+proc msi_done(row) { return 0 }
+proc msi_wait(row, seen, since) { return wait_a_while() }
+proc sched_wake(channel) { return 0 }
+proc sched_yield() { return 0 }
+proc sched_wait(channel, ticks) {
+    # Only usb_disk_fix waits like this, for the USB task.
+    wait_a_while()
+    if gone == 0 or pick(2) == 0 {
+        in_task := 1
+        usb_disk_look_after(the_us)
+        in_task := 0
+    }
+    return 0
+}
+proc usb_is_task() { return in_task }
+proc usb_is_fast(dev) { return __peek64(dev + UD_SPEED) > USB_HIGH }
+proc ser_puts(text) { return 0 }
+proc ser_dec(n) { return 0 }
+proc ser_hex(n) { return 0 }
+proc ser_nl() { return 0 }
+proc tl_try(lock) { return 1 - in_use }
+proc tl_give(lock) { return 0 }
+proc disk_big_of(size) { return size == 512 ? 0 : size == 4096 ? 3 : -1 }
+proc disk_lose(d) {
+    if d != 0 { losses += 1 }
+    return 0
+}
+proc disk_in_use(d) { return in_use }
+proc disk_remove(d) {
+    if d != 0 { present := 0 }
+    return 0
+}
+proc disk_forget(d) { return 0 }
+proc disk_add_big(kind, unit, port, sectors, shift, name) {
+    if sectors != base + SECTORS or shift != big { wrong("the disk has another size") }
+    if __memcmp(name, "Some disk" + STR_DATA, 10) != 0 { wrong("the disk has another name") }
+    present := 1
+    return a_disk
+}
+proc uf_setting(dev, number, value) {
+    if number != 3 { wrong("a setting of another interface") }
+    noted := value
+    return 0
+}
+
+# Time goes on. When nobody has anything to do, it takes the longer.
+proc wait_a_while() {
+    alloc i := 1 + pick(6)
+    loop i > 0 {
+        step()
+        i -= 1
+    }
+    now += event_count != 0 ? 100 : 1 << pick(20)
+    pit_ticks := __udiv(now, 10_000)
+    return 0
+}
+
+# === The Controller =========================================================
+
+proc way(end, tag) { return Way(ways + (end * 4 + tag) * __sizeof(Way)) }
+
+proc open_way(end, tag, start) {
+    alloc w := Way(way(end, tag))
+    w.at := start & -16
+    w.cycle := start & 1
+    w.start := w.at
+    return 0
+}
+
+# Whether this step of the beginning fails.
+proc fails_now() {
+    if fail_at == 0 { return 0 }
+    fail_at -= 1
+    return fail_at == 0
+}
+
+proc usb_open(dev, end, kind, size, burst, exponent, ring, again) {
+    if again == 0 and (opened >> end & 1) != 0 { wrong("an endpoint is opened twice") }
+    if kind != ((end & 1) != 0 ? 6 : 2) or size != 1024 or burst != end { wrong("an endpoint is opened as another one") }
+    if fails_now() != 0 { return 0 }
+    opened := opened | 1 << end
+    __poke64(rung + end * 8, 0)
+    open_way(end, 0, ring_next(ring))
+    return 1
+}
+
+proc usb_open_at(dev, end, kind, size, burst, about, start, again) {
+    if (opened >> end & 1) != 0 { wrong("an endpoint is opened twice") }
+    if end != E_STATUS and end != E_IN and end != E_OUT { wrong("an endpoint without streams gets some") }
+    if kind != ((end & 1) != 0 ? 6 : 2) or size != 1024 or burst != end { wrong("an endpoint is opened as another one") }
+    if about != (1 << 15 | 1 << 10) or (start & 15) != 0 { wrong("the table of streams is not one") }
+    if fails_now() != 0 { return 0 }
+    opened := opened | 1 << end
+    __poke64(rung + end * 8, 0)
+    alloc tag := 1
+    loop tag < 4 {
+        alloc about_it := __peek64(start + tag * 16)
+        if (about_it & 14) != 2 { wrong("a stream has no ring") }
+        open_way(end, tag, about_it)
+        tag += 1
+    }
+    return 1
+}
+
+proc usb_opened(dev) { return opened }
+proc usb_shut(dev, before) {
+    opened := opened & before
+    return 1
+}
+
+proc usb_control(dev, to, request, value, index, length, buf) {
+    step()
+    if gone != 0 { return -1 }
+    if to == 1 and request == UR_SET_SETTING {
+        if index != 3 or (value != 0 and value != newer - 1) { wrong("a setting that is not there") }
+        if value != 0 and fails_now() != 0 { return -1 }
+        setting := value
+        return 0
+    }
+    if to == 0x21 and request == 0xFF {
+        if setting != 0 or older == 0 { wrong("the older way is reset, which is not in use") }
+        if reason == 0 { wrong("the older way is reset for nothing") }
+        reason := 0
+        old_state := 0
+        event_count := 0
+        return 0
+    }
+    if to == 2 and request == UR_CLEAR { return 0 }
+    return wrong("a request that this disk does not know")
+}
+
+proc usb_endpoint_command(dev, kind, end, param) {
+    step()
+    if in_task == 0 { wrong("somebody else than the USB task speaks with the controller") }
+    if kind == TRB_STOP_EP {
+        # What it was at is told, with one of three numbers.
+        if (going >> end & 1) != 0 and pick(2) == 0 { event(end, __peek64(way(end, pick(4))), 26 + pick(3), 0) }
+        going := going & ~(1 << end)
+        __poke64(rung + end * 8, 0)
+    }
+    return hear_all()
+}
+
+# News from before a command is over comes before the news that it is.
+proc hear_all() {
+    loop event_count > 0 { xhci_poll(0) }
+    return CC_OK
+}
+
+proc xhci_command(hc, param, status, control) {
+    step()
+    alloc end := control >> 16 & 31
+    alloc tag := status >> 16
+    if in_task == 0 { wrong("somebody else than the USB task speaks with the controller") }
+    if (control >> 10 & 63) != TRB_MOVE_EP or (control >> 24) != 5 { return wrong("another command for the controller") }
+    if (going >> end & 1) != 0 { wrong("a ring is moved on while the controller is at it") }
+    if tag < 1 or tag > 3 or (param & 14) != 2 { wrong("no stream is moved on") }
+    open_way(end, tag, param)
+    return hear_all()
+}
+
+proc xhci_ring_bell(hc, slot, target) {
+    alloc end := target & 0xFF
+    alloc tag := target >> 16
+    if slot != 5 or (opened >> end & 1) == 0 { return wrong("a bell for nobody") }
+    if (tag != 0) != (end == E_STATUS or end == E_IN or end == E_OUT) or tag > 3 { return wrong("a bell for no stream") }
+    __poke64(rung + end * 8, __peek64(rung + end * 8) | 1 << tag)
+    going := going | 1 << end
+    return 0
+}
+
+# News waits in a list, and comes in the order of its endpoint only.
+proc event(end, trb, cc, left) {
+    if event_count == 32 { return wrong("too much news") }
+    alloc at := event_count
+    loop at > 0 and __peek64(events + (at - 1) * 32) != end and pick(2) == 0 {
+        __memcpy(events + at * 32, events + (at - 1) * 32, 32)
+        at -= 1
+    }
+    alloc e := events + at * 32
+    __poke64(e, end)
+    __poke64(e + 8, trb)
+    __poke64(e + 16, cc)
+    __poke64(e + 24, left)
+    event_count += 1
+    return 0
+}
+
+proc xhci_poll(hc) {
+    alloc n := pick(event_count + 1)
+    alloc i := 0
+    loop i < n {
+        alloc e := events + i * 32
+        if __peek64(the_us + US_UAS) != 0 {
+            uas_on_transfer(the_us, __peek64(e), __peek64(e + 8), __peek64(e + 16))
+        } elif __peek64(e) == OLD_IN or __peek64(e) == OLD_OUT {
+            usb_disk_on_transfer(the_us, __peek64(e + 8), __peek64(e + 16))
+        }
+        i += 1
+    }
+    __memcpy(events, events + n * 32, (event_count - n) * 32)
+    event_count -= n
+    return n
+}
+
+# Whether there is a transfer for the endpoint, and how much it can move. -1 when not.
+proc transfer(end, tag) {
+    if (opened >> end & 1) == 0 or (going >> end & 1) == 0 or (__peek64(rung + end * 8) >> tag & 1) == 0 { return -1 }
+    alloc w := Way(way(end, tag))
+    alloc at := w.at
+    alloc cycle := w.cycle
+    alloc bytes := 0
+    alloc more := 1
+    loop more != 0 {
+        alloc control := __peek32(at + 12)
+        if (control & 1) != cycle { return bytes > 0 ? wrong("half a transfer") : -1 }
+        if (control >> 10 & 63) == TRB_LINK {
+            if bytes > 0 and (control & TRB_CHAIN) == 0 { wrong("the ring's end cuts a transfer") }
+            at := __peek64(at)
+            cycle := cycle ^ 1
+            continue
+        }
+        alloc from := __peek64(at)
+        alloc size := __peek32(at + 8) & 0x1FFFF
+        if (control >> 10 & 63) != TRB_NORMAL or size == 0 { wrong("another record in a ring") }
+        if from >> 16 != (from + size - 1) >> 16 { wrong("a record crosses a line of 64 KiB") }
+        bytes += size
+        more := control & TRB_CHAIN
+        at += 16
+    }
+    return bytes
+}
+
+# Move `n` bytes between `mem` and the transfer that is next, which is over then. With `inward`
+# they go to the computer. `mem` is 0 for data that nobody looks at.
+proc carry(end, tag, mem, n, inward) {
+    alloc w := Way(way(end, tag))
+    alloc more := 1
+    alloc told := 0
+    alloc short := 0
+    loop more != 0 {
+        alloc control := __peek32(w.at + 12)
+        if (control >> 10 & 63) == TRB_LINK {
+            w.at := __peek64(w.at)
+            w.cycle := w.cycle ^ 1
+            continue
+        }
+        alloc size := __peek32(w.at + 8) & 0x1FFFF
+        alloc part := min2(size, n)
+        if inward != 0 and mem != 0 { __memcpy(__peek64(w.at), mem, part) }
+        if inward == 0 and mem != 0 { __memcpy(mem, __peek64(w.at), part) }
+        if mem != 0 { mem += part }
+        n -= part
+        more := control & TRB_CHAIN
+        if part < size and short == 0 {
+            short := 1
+            if (control & (TRB_SAY_SHORT | TRB_IOC)) != 0 { event(end, w.at, CC_SHORT, size - part) }
+            # Some say it at the last record again.
+        } elif (control & TRB_IOC) != 0 and (short == 0 or pick(2) == 0) {
+            event(end, w.at, short != 0 ? CC_SHORT : CC_OK, short != 0 ? size : 0)
+        }
+        w.at += 16
+    }
+    return 0
+}
+
+# === The Disk ===============================================================
+
+proc get_be(at, n) {
+    alloc v := 0
+    loop n > 0 {
+        v := v << 8 | __peek8(at)
+        at += 1
+        n -= 1
+    }
+    return v
+}
+
+# What the command at `c` wants. Returns 0 when nobody knows it.
+proc understand(o, c, length) {
+    o := Order(o)
+    alloc what := __peek8(c)
+    o.writing := 0
+    o.at := -1
+    o.said := kind_said
+    o.moved := 0
+    o.told := 0
+    o.bad := 0
+    commands += 1
+    if what == SCSI_READ or what == SCSI_WRITE or what == SCSI_READ_16 or what == SCSI_WRITE_16 {
+        alloc long := what >= SCSI_READ_16
+        alloc at := (get_be(c + 2, long != 0 ? 8 : 4) << big) - base
+        alloc many := get_be(c + (long != 0 ? 10 : 7), long != 0 ? 4 : 2) << big
+        if length != (long != 0 ? 16 : 10) { wrong("a command has another length") }
+        if many == 0 or at < 0 or at + many > SECTORS { return wrong("sectors that nobody has asked for") }
+        o.writing := what == SCSI_WRITE or what == SCSI_WRITE_16
+        o.at := at
+        o.bytes := many * 512
+    } elif what == SCSI_INQUIRY {
+        o.bytes := min2(get_be(c + 3, 2), 36)
+        __memset(kind_said, 0, 64)
+        __memcpy(kind_said + 8, "Some    disk            " + STR_DATA, 24)
+    } elif what == SCSI_CAPACITY {
+        o.bytes := 8
+        alloc last := __lsr(base + SECTORS, big) - 1
+        put_be(kind_said, min2(last, 0xFFFFFFFF), 4)
+        put_be(kind_said + 4, 512 << big, 4)
+    } elif what == SCSI_CAPACITY_16 {
+        o.bytes := 32
+        __memset(kind_said, 0, 64)
+        put_be(kind_said, __lsr(base + SECTORS, big) - 1, 8)
+        put_be(kind_said + 8, 512 << big, 4)
+    } elif what == SCSI_SENSE {
+        o.bytes := 18
+        __memset(kind_said, 0, 64)
+        __poke8(kind_said, 0x70)
+        __poke8(kind_said + 2, sense_key)
+        __poke8(kind_said + 12, sense_code)
+        return 1
+    } elif what == SCSI_TEST_READY or what == SCSI_FLUSH {
+        o.bytes := 0
+    } else {
+        return wrong("a command that no disk knows")
+    }
+    if attention != 0 and what != SCSI_INQUIRY {
+        attention := 0
+        o.bad := BAD_BEFORE
+        sense_key := SENSE_ATTENTION
+        sense_code := 0x29
+    } elif bad_left > 0 and pick(bad_rate) == 0 {
+        bad_left -= 1
+        bad_all += 1
+        o.bad := 1 + pick(BAD_KINDS - 1)
+        if o.bad >= BAD_ANSWER or (o.bad == BAD_SHORT and o.writing != 0) { reason := 1 }
+        alloc why := pick(3)
+        sense_key := why == 0 ? 3 : why == 1 ? 4 : SENSE_NOT_READY
+        sense_code := why == 2 ? CODE_STARTING : 0x11
+    }
+    return 1
+}
+alloc kind_said        := 0
+
+proc put_be(at, v, n) {
+    loop n > 0 {
+        n -= 1
+        __poke8(at + n, v)
+        v := __lsr(v, 8)
+    }
+    return 0
+}
+
+# The computer has sent a message.
+proc hear(message) {
+    alloc tag := __peek8(message + 3)
+    if __peek8(message) != 1 or __peek8(message + 2) != 0 or tag < 1 or tag > 3 { return wrong("a message that is none") }
+    if __peek64(message + 8) != 0 or __peek32(message + 4) != 0 or __peek8(message + 1) != 0 { return wrong("a message for somebody else") }
+    if transfer(E_STATUS, tag) != 128 { return wrong("a command comes before there is room for its answer") }
+    alloc free := -1
+    alloc have := 0
+    alloc i := 0
+    loop i < QUEUE {
+        if orders[i].tag == tag { return wrong("a tag is used twice") }
+        if orders[i].tag == 0 { free := i } else { have += 1 }
+        i += 1
+    }
+    if have > together { together := have }
+    alloc o := orders[free]
+    o.tag := tag
+    # A command that moves nothing else says how long it is by its first number.
+    alloc what := __peek8(message + 16)
+    return understand(o, message + 16, what < 0x20 ? 6 : what < 0x60 ? 10 : 16)
+}
+
+# An answer for the command.
+proc answer(o, status) {
+    o := Order(o)
+    if (going >> E_STATUS & 1) == 0 { return 0 }            # the computer has stopped listening
+    if transfer(E_STATUS, o.tag) != 128 { return wrong("there is no room for the answer") }
+    alloc a := scratch + 512
+    alloc n := 16
+    __memset(a, 0, 64)
+    __poke8(a, 3)
+    __poke8(a + 3, o.tag)
+    __poke8(a + 6, status)
+    if status == 2 {
+        n := 34
+        __poke8(a + 15, 18)
+        if pick(2) == 0 {
+            __poke8(a + 16, 0x70 + pick(2))
+            __poke8(a + 18, 0x20 | sense_key)
+            __poke8(a + 28, sense_code)
+        } else {
+            n := 24
+            __poke8(a + 15, 8)
+            __poke8(a + 16, 0x72)
+            __poke8(a + 17, sense_key)
+            __poke8(a + 18, sense_code)
+        }
+    }
+    if o.bad == BAD_ANSWER {
+        alloc how := pick(3)
+        if how == 0 { __poke8(a, 4) }
+        if how == 1 { __poke8(a + 3, o.tag & 3 ^ 1) }
+        if how == 2 { __poke8(a, 0) }
+    }
+    carry(E_STATUS, o.tag, a, n, 1)
+    o.tag := 0
+    return 1
+}
+
+# Do something for one of the commands.
+proc serve(o) {
+    o := Order(o)
+    if o.tag == 0 { return 0 }
+    if o.bad == BAD_SILENT { return 0 }
+    if o.bad == BAD_STOP {
+        event(pick(2) == 0 ? E_STATUS : E_IN, 0, CC_STALL, 0)
+        o.bad := BAD_SILENT
+        return 0
+    }
+    if o.bad == BAD_BEFORE { return answer(o, 2) }
+    if o.bad == BAD_BUSY { return answer(o, pick(2) == 0 ? 8 : 0x28) }
+    if o.bytes > 0 and o.told == 0 {
+        alloc end := o.writing != 0 ? E_OUT : E_IN
+        alloc have := transfer(end, o.tag)
+        if have < 0 { return 0 }                    # the computer gets to that yet
+        if have < o.bytes or (o.at >= 0 and have != o.bytes) { return wrong("the room for the data is not as long as the data") }
+        if o.bad == BAD_MIDDLE or (o.bad == BAD_SHORT and o.writing != 0) {
+            # Some of it is on the disk, but the transfer is not over.
+            if o.writing != 0 { __memcpy(disk + o.at * 512, __peek64(__peek64(way(end, o.tag))), 512) }
+            return answer(o, o.bad == BAD_MIDDLE ? 2 : 0)
+        }
+        alloc n := o.bad == BAD_SHORT ? pick(o.bytes >> 9) * 512 : o.bytes
+        carry(end, o.tag, o.at >= 0 ? disk + o.at * 512 : o.said, n, 1 - o.writing)
+        o.told := 1
+        return 0
+    }
+    return answer(o, o.bad == BAD_AFTER ? 2 : 0)
+}
+
+# The older way: a command, data, and an answer, one after the other.
+proc serve_old() {
+    alloc o := old_order
+    if old_state == 0 {
+        if transfer(OLD_OUT, 0) < 0 { return 0 }
+        alloc w := scratch + 1024
+        if transfer(OLD_OUT, 0) != 31 { return wrong("a command of the older way has another length") }
+        carry(OLD_OUT, 0, w, 31, 0)
+        if __peek32(w) != 0x43425355 or __peek8(w + 13) != 0 { return wrong("no command of the older way") }
+        old_tag := __peek32(w + 4)
+        if understand(o, w + 15, __peek8(w + 14)) == 0 { return 0 }
+        if o.bytes > __peek32(w + 8) or (o.at >= 0 and o.bytes != __peek32(w + 8)) { return wrong("the older way has other data") }
+        if (__peek8(w + 12) == 0x80) != (o.bytes > 0 and o.writing == 0) { return wrong("data goes the other way") }
+        # The mistakes of the newer way that this one does not have.
+        if o.bad == BAD_BUSY or o.bad == BAD_ANSWER or o.bad == BAD_STOP { o.bad := BAD_BEFORE }
+        old_state := o.bytes > 0 ? 1 : 2
+        return 1
+    }
+    if o.bad == BAD_SILENT { return 0 }
+    if old_state == 1 {
+        alloc end := o.writing != 0 ? OLD_OUT : OLD_IN
+        if transfer(end, 0) < 0 { return 0 }
+        alloc n := o.bytes
+        if o.bad == BAD_BEFORE and o.writing == 0 { n := 0 }
+        if (o.bad == BAD_SHORT or o.bad == BAD_MIDDLE) and o.writing == 0 { n := pick(o.bytes >> 9) * 512 }
+        carry(end, 0, o.at < 0 ? o.said : o.bad == BAD_BEFORE and o.writing != 0 ? 0 : disk + o.at * 512, n, 1 - o.writing)
+        old_state := 2
+        return 1
+    }
+    if transfer(OLD_IN, 0) != 13 { return 0 }
+    alloc a := scratch + 1024
+    __poke32(a, 0x53425355)
+    __poke32(a + 4, old_tag)
+    __poke32(a + 8, 0)
+    __poke8(a + 12, o.bad != 0 and o.bad != BAD_SHORT)
+    carry(OLD_IN, 0, a, 13, 1)
+    old_state := 0
+    return 1
+}
+
+# The controller and the disk get on by a little.
+proc step() {
+    now += 10
+    if the_us == 0 and the_dev != 0 { the_us := __peek64(the_dev + UD_DISK) }
+    if pull_in > 0 {
+        pull_in -= 1
+        if pull_in == 0 { gone := 1 }
+    }
+    if gone != 0 {
+        # The USB task hears of it a little later.
+        if the_us != 0 and pick(8) == 0 { __poke64(the_us + US_GONE, 1) }
+        return 0
+    }
+    if pick(3) != 0 or the_us == 0 or opened == 0 { return 0 }
+    if (opened >> OLD_IN & 1) != 0 {
+        if setting != 0 or older == 0 { return wrong("the older way is used in another setting") }
+        return serve_old()
+    }
+    if newer == 0 or setting != newer - 1 { return wrong("the newer way is used in another setting") }
+    if pick(2) == 0 {
+        if transfer(E_ORDER, 0) < 0 { return 0 }
+        alloc message := scratch + 256
+        if transfer(E_ORDER, 0) != 32 { return wrong("a message has another length") }
+        carry(E_ORDER, 0, message, 32, 0)
+        return hear(message)
+    }
+    alloc i := pick(QUEUE)
+    alloc more := QUEUE
+    loop more > 1 and orders[i % QUEUE].tag == 0 {
+        i += 1
+        more -= 1
+    }
+    return serve(orders[i % QUEUE])
+}
+
+proc forget_all() {
+    __memset(orders, 0, QUEUE * __sizeof(Order))
+    event_count := 0
+    opened := 0
+    going := 0
+    old_state := 0
+    setting := 0
+    return 0
+}
+
+proc usb_start_over(dev) {
+    if in_task == 0 { wrong("somebody else than the USB task resets the disk") }
+    step()
+    if gone != 0 { return 0 }
+    if reason == 0 { wrong("the disk is reset for nothing") }
+    reason := 0
+    resets += 1
+    if is_shared != 0 { wrong("a device is reset that is more than a disk") }
+    forget_all()
+    attention := 1
+    return 1
+}
+
+# === Rounds =================================================================
+
+alloc told_at          := 0                 # where the next descriptor goes
+
+proc tell(a, b, c, d, e, f, g, h, i) {
+    alloc n := a
+    __poke8(told_at, a)
+    __poke8(told_at + 1, b)
+    __poke8(told_at + 2, c)
+    if n > 3 { __poke8(told_at + 3, d) }
+    if n > 4 { __poke8(told_at + 4, e) }
+    if n > 5 { __poke8(told_at + 5, f) }
+    if n > 6 { __poke8(told_at + 6, g) }
+    if n > 7 { __poke8(told_at + 7, h) }
+    if n > 8 { __poke8(told_at + 8, i) }
+    told_at += n
+    return told_at - n
+}
+
+# An endpoint, with what USB 3 says behind it. Its burst is its number, so that nobody can
+# take one for the other.
+proc tell_end(end, streams) {
+    alloc at := tell(7, 5, end >> 1 | (end & 1) << 7, 2, 0, 4, 0, 0, 0)
+    tell(6, 0x30, end, streams, 0, 0, 0, 0, 0)
+    return at
+}
+
+# A device can say anything about itself. Nobody may look behind the end of it.
+proc misread(config, length) {
+    alloc u := kcalloc(__sizeof(Uas))
+    alloc times := pick(4)
+    loop times > 0 {
+        alloc n := pick(length + 1)
+        alloc at := work - n
+        __memcpy(at, config, n)
+        if n > 0 { __poke8(at + pick(n), pick(pick(2) == 0 ? 16 : 256)) }
+        uas_find(pick(2) == 0 ? 0 : u, at, n)
+        times -= 1
+    }
+    return kfree(u)
+}
+
+proc fill(at, sectors) {
+    alloc i := 0
+    loop i < sectors * 64 {
+        seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        __poke64(at + i * 8, seed * 0x1_0001_0001)
+        i += 1
+    }
+    return 0
+}
+
+# A task was ended while it waited for the disk: its commands are still on their way.
+proc leave_behind(us) {
+    alloc u := Uas(__peek64(us + US_UAS))
+    if u == 0 or __peek64(us + US_BUSY) != 0 { return 0 }
+    __poke64(us + US_BUSY, 1)
+    alloc c := usb_disk_new(us, 0, 0)
+    alloc i := 0
+    loop i < u.slots {
+        if pick(2) == 0 {
+            __memset(c, 0, 16)
+            alloc length := usb_disk_aim(us, c, 0, base, 8)
+            uas_give(u, i, c, length, 1, 4096)
+        }
+        i += 1
+    }
+    return 0
+}
+
+proc round() {
+    fresh_memory()
+    irqs_off := 0
+    forget_all()
+    in_task := 1
+    gone := 0
+    pull_in := 0
+    attention := pick(2)
+    bad_left := 0
+    bad_all := 0
+    in_use := 0
+    present := 0
+    scarce := 0
+    noted := 0
+    reason := 0
+    resets_before := resets
+    fail_at := pick(6) == 0 ? 1 + pick(6) : 0
+    big := pick(3) == 0 ? 3 : 0
+    base := pick(3) == 0 ? (0xFFFFFFFF << big) - 512 : pick(1000) * 8
+    older := pick(4) != 0
+    newer := pick(5) != 0 or older == 0 ? 1 + older : 0
+    alloc streams := pick(6) == 0 ? pick(2) : 2 + pick(4)
+    able := newer != 0 and streams > 1
+    fill(disk, SECTORS)
+    __memcpy(model, disk, SECTORS * 512)
+
+    alloc dev := kcalloc(UD_SIZE)
+    alloc hc := kcalloc(HC_SIZE)
+    alloc regs := kcalloc(64)
+    __poke64(dev + UD_HC, hc)
+    __poke64(dev + UD_SLOT, 5)
+    __poke64(dev + UD_ROOT, 1)
+    __poke64(dev + UD_SPEED, USB_SUPER)
+    __poke64(dev + UD_TRIES, pick(3) == 0 ? pick(3) : USB_TRIES - 1)
+    __poke64(hc + HC_REGS, regs)
+    if pick(6) == 0 { able := 0 } else { __poke32(regs + XH_CPARAMS, 1 + pick(15) << 12) }
+    alloc config := kcalloc(256)
+    told_at := config
+    # Now and then it is more than a disk: then a reset would hit the rest as well.
+    alloc shared := pick(5) == 0
+    is_shared := shared
+    tell(9, 2, 0, 0, 1 + shared, 1, 0, 0, 0)
+    alloc in_at := 0
+    alloc out_at := 0
+    if older != 0 {
+        tell(9, 4, 3, 0, 2, 8, 6, 0x50, 0)
+        in_at := tell_end(OLD_IN, 0)
+        out_at := tell_end(OLD_OUT, 0)
+    }
+    if newer != 0 {
+        tell(9, 4, 3, newer - 1, 4, 8, 6, 0x62, 0)
+        tell_end(E_ORDER, 0)
+        tell(4, 0x24, 1, 0, 0, 0, 0, 0, 0)
+        tell_end(E_STATUS, streams)
+        tell(4, 0x24, 2, 0, 0, 0, 0, 0, 0)
+        tell_end(E_IN, streams)
+        tell(4, 0x24, 3, 0, 0, 0, 0, 0, 0)
+        tell_end(E_OUT, streams)
+        tell(4, 0x24, 4, 0, 0, 0, 0, 0, 0)
+    }
+    misread(config, told_at - config)
+    if pick(5) == 0 { scarce := 2 + pick(12) }
+    alloc would_fail := fail_at
+    the_dev := dev
+    alloc added := usb_disk_add(dev, older != 0 ? 3 : -1, in_at, out_at, config, told_at - config)
+    alloc us := __peek64(dev + UD_DISK)
+    if added == 1 and (us == 0 or present == 0) { wrong("the disk is there, and is not") }
+    # Setting 1, and four endpoints. When one of these fails, the older way is left.
+    alloc fast := able != 0 and (older == 0 or (__peek64(dev + UD_TRIES) == USB_TRIES - 1 and shared == 0))
+    alloc trouble := scarce
+    if fail_at == 0 and would_fail != 0 {
+        if older != 0 and fast != 0 and would_fail <= 5 { fast := 0 } else { trouble := 1 }
+    }
+    fail_at := 0
+    if added != 1 and trouble == 0 and (older != 0 or able != 0) { wrong("a disk that works is not used") }
+    if added == 1 and trouble == 0 {
+        if (__peek64(us + US_UAS) != 0) != fast { wrong("the disk does not get its commands the way it should") }
+    }
+    if added == 1 and noted != setting { wrong("the kernel thinks of another setting") }
+    scarce := 0
+    in_task := 0
+    if added == 1 { busy_time(us) }
+
+    in_task := 1
+    usb_disk_forget(dev)
+    # The controller does not know the disk any more.
+    forget_all()
+    the_dev := 0
+    the_us := 0
+    usb_disk_free(dev)
+    kfree(config)
+    kfree(regs)
+    kfree(hc)
+    kfree(dev)
+    if given != 0 { wrong("memory was not given back") }
+    return 0
+}
+
+# Somebody uses the disk.
+proc busy_time(us) {
+    alloc mistakes := pick(3)                   # none, one at a time, or as many as they like
+    alloc pulled := pick(8) == 0
+    if pulled { pull_in := 1 + pick(4000) }
+    bad_rate := 1 + pick(12)
+    alloc left := 1 + pick(8)
+    loop left > 0 {
+        left -= 1
+        bad_left := mistakes == 0 ? 0 : mistakes == 1 ? 1 : pick(12)
+        alloc mistakes_here := bad_left
+        if pick(6) == 0 { leave_behind(us) }
+        alloc at := pick(SECTORS)
+        alloc count := 1 + pick(pick(2) == 0 ? 16 : 400)
+        if big != 0 {
+            at := at & -8
+            count := count + 7 & -8
+        }
+        count := min2(count, SECTORS - at)
+        alloc buf := work - count * 512
+        alloc what := pick(5)
+        in_use := 1
+        alloc since := now
+        alloc silent := __peek64(us + US_SILENT)
+        alloc good := 1
+        if what == 0 {
+            good := usb_disk_flush(us)
+            count := 0
+        } elif what < 3 {
+            good := usb_disk_rw(us, 0, base + at, count, buf)
+            if good != 0 and __memcmp(buf, model + at * 512, count * 512) != 0 { wrong("what was read is not what is there") }
+        } else {
+            fill(buf, count)
+            good := usb_disk_rw(us, 1, base + at, count, buf)
+            if good != 0 {
+                __memcpy(model + at * 512, buf, count * 512)
+            } else {
+                # Any of it can be there, or not.
+                alloc i := 0
+                loop i < count {
+                    alloc there := disk + (at + i) * 512
+                    if __memcmp(there, buf + i * 512, 512) == 0 { __memcpy(model + (at + i) * 512, there, 512) }
+                    i += 1
+                }
+            }
+        }
+        in_use := 0
+        if good == 0 { failures += 1 }
+        # Twice in a row it may say nothing, and that is the end of it.
+        if good == 0 and what != 0 and gone == 0 and mistakes_here < 2 and silent == 0 and (older != 0 or (is_shared == 0 and resets - resets_before < UAS_LOSSES_MOST)) { wrong("one mistake was too many") }
+        if mistakes_here < 2 and now - since > (what == 0 ? 40_000_000 : 25_000_000) { wrong("one mistake took too long") }
+        if gone == 0 and __memcmp(disk, model, SECTORS * 512) != 0 {
+            wrong("the disk has something else than it should")
+            __memcpy(model, disk, SECTORS * 512)
+        }
+        if __peek64(us + US_CHANGED) != 0 or gone != 0 { left := 0 }
+        if left > 0 and noted != setting { wrong("the kernel thinks of another setting") }
+        if pick(4) == 0 and left > 0 {
+            in_task := 1
+            usb_disk_look_after(us)
+            in_task := 0
+        }
+    }
+    return 0
+}
+
+proc main(stack) {
+    alloc rounds := number(__peek64(stack + 16))
+    seed := number(__peek64(stack + 24))
+    heap := room(1 << 20, 3)
+    pages := room(1 << 24, 0)
+    orders := Order(room(PAGE_SIZE, 3))
+    old_order := Order(room(PAGE_SIZE, 3))
+    ways := Way(room(PAGE_SIZE, 3))
+    rung := room(PAGE_SIZE, 3)
+    events := room(PAGE_SIZE, 3)
+    kind_said := room(PAGE_SIZE, 3)
+    scratch := room(PAGE_SIZE, 3)
+    a_disk := room(PAGE_SIZE, 3)
+    work := room(SECTORS * 1024, 0) + SECTORS * 512
+    __syscall(10, work - SECTORS * 512, SECTORS * 512, 3, 0, 0, 0)
+    disk := room(SECTORS * 512, 3)
+    model := room(SECTORS * 512, 3)
+    alloc n := 0
+    loop n < rounds and faults < 20 {
+        alloc from := seed
+        alloc was := faults
+        round()
+        if faults != was {
+            put("round ")
+            put_int(n)
+            put(" seed ")
+            put_int(from)
+            put("\n")
+        }
+        n += 1
+    }
+    put("commands ")
+    put_int(commands)
+    put(" at once ")
+    put_int(together + 1)
+    put(" resets ")
+    put_int(resets)
+    put(" failures ")
+    put_int(failures)
+    put("\nrounds ")
+    put_int(n)
+    put(" faults ")
+    put_int(faults)
+    put("\n")
+    return faults > 0
+}
