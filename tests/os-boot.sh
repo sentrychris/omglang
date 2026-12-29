@@ -4554,13 +4554,24 @@ assert_eq "random calls give the same on an NTFS as on an ordinary disk" "umount
 cp "$osb_d/changed.img" "$osb_d/after.img"
 assert_eq "after umount everything is on the disk, and nothing is wrong with it" "the same
 all is well" "$("$osb_d/ntfs" same "$osb_d/after.img" x "$osb_d/ordinary" 2>&1; "$osb_d/ntfs" check "$osb_d/after.img" 2>&1)"
-# And an ext4, which can do all that an ordinary disk can.
-mkdir "$osb_d/ordinary4"
-assert_eq "random calls give the same on an ext4 as on an ordinary disk" "umount: , 0 left" \
-    "$(osb_printed "uforeign calls vdh /mnt 8 1500" "umount: " | diff <(cd "$osb_d/ordinary4" && "$osb_d/calls" 8 1500 2>&1 | sed 's/Größe 語/Gr??e ?/g') - | sed -n '/^[0-9]/d; s/^> //; 1,8p')"
+# And an ext4, which can do all that an ordinary disk can. The calls take rights away as well, which
+# does not keep root out there. So it has to be root here, too.
+osb_root=no
+[ "$(id -u)" != 0 ] || osb_root=""
+if [ "$osb_root" = no ] && [ -n "${CI:-}" ] && sudo -n true 2>/dev/null; then osb_root="sudo -n"; fi
+osb_said=$(osb_printed "uforeign calls vdh /mnt 8 1500" "umount: ")
 cp "$osb_d/changed4.img" "$osb_d/after4.img"
-assert_eq "and nothing is wrong with it either" "the same
-well" "$("$osb_d/ext" same "$osb_d/after4.img" x "$osb_d/ordinary4" 2>&1; ! command -v e2fsck >/dev/null || e2fsck -fn "$osb_d/after4.img" >"$osb_d/e2fsck.out" 2>&1 && echo well || head -8 "$osb_d/e2fsck.out")"
+if [ "$osb_root" = no ]; then
+    echo "  (random calls on an ext4 are not compared with an ordinary disk: that needs root)"
+else
+    mkdir "$osb_d/ordinary4"
+    assert_eq "random calls give the same on an ext4 as on an ordinary disk" "umount: , 0 left" \
+        "$(diff <($osb_root sh -c "cd '$osb_d/ordinary4' && '$osb_d/calls' 8 1500" 2>&1 | sed 's/Größe 語/Gr??e ?/g') <(printf '%s\n' "$osb_said") | sed -n '/^[0-9]/d; s/^> //; 1,8p')"
+    assert_eq "and the files are the same afterwards" "the same" "$($osb_root "$osb_d/ext" same "$osb_d/after4.img" x "$osb_d/ordinary4" 2>&1)"
+    $osb_root rm -rf "$osb_d/ordinary4"
+fi
+assert_eq "and nothing is wrong with it either" "well" \
+    "$(! command -v e2fsck >/dev/null || e2fsck -fn "$osb_d/after4.img" >"$osb_d/e2fsck.out" 2>&1 && echo well || head -8 "$osb_d/e2fsck.out")"
 
 osb_type "omg-mount /dev/sdg /mnt"
 osb_type "uforeign there /mnt"
