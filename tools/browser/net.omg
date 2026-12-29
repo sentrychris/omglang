@@ -21,6 +21,7 @@
 
 import "util.omg" as u
 import "hosts.omg" as hosts
+import "names.omg" as owners
 import "logins.omg" as logins
 import "mimes.omg" as mimes
 import "url.omg" as url
@@ -125,11 +126,12 @@ alloc GOOD := 600_000
 # One request to a server and what comes back, without any of the rules: those
 # are in Transfer below.
 class Exchange {
-    # `more` has headers, each [name, value], besides those that go with every request.
-    proc init(p, method, body, more, rank, silence) {
+    # `more` has headers, each [name, value], besides those that go with every request. `part`: see part_of()
+    proc init(p, method, body, more, rank, silence, part) {
         numbers += 1
         self.no := numbers
-        self.key := url.origin(p)
+        self.server := url.origin(p)
+        self.key := f"{self.server} {part}"      # which connections it can have
         self.p := p
         self.rank := rank
         self.silence := silence
@@ -341,7 +343,7 @@ proc find_ways() {
 }
 
 # Is this the first connection to a server of which nobody knows whether one is enough?
-proc is_first(l) { return l.secure and may_be.h2 and (has_key(speaks, l.key) ? speaks[l.key] == "h2" : clock_ms() - l.since < MOMENT) }
+proc is_first(l) { return l.secure and may_be.h2 and (has_key(speaks, l.server) ? speaks[l.server] == "h2" : clock_ms() - l.since < MOMENT) }
 
 proc has_room() { return length(lines) < fewer.most and carriers.room() > SPARE_LINES }
 
@@ -363,9 +365,9 @@ proc end_line(l) {
 
 proc open(x) {
     numbers += 1
-    alloc l := {no: numbers, line: none, key: x.key, host: x.p.host, secure: x.p.scheme == "https", busy: {}, most: 0, shared: false, served: 0, slow: false, since: clock_ms(), ends: false}
+    alloc l := {no: numbers, line: none, key: x.key, server: x.server, host: x.p.host, secure: x.p.scheme == "https", busy: {}, most: 0, shared: false, served: 0, slow: false, since: clock_ms(), ends: false}
     append(lines, l)
-    l.line := carriers.start(job_for(x.p, x.key, TIMEOUT, false), {get: get_list, shelf: none})
+    l.line := carriers.start(job_for(x.p, x.server, TIMEOUT, false), {get: get_list, shelf: none})
     if l.line == none { drop(l) }
     return none
 }
@@ -422,16 +424,16 @@ proc hear(l, m) {
     match m[0] {
         case "open" {
             l.shared := m[1].proto == "h2"
-            l.most := not l.shared ? 1 : has_key(wants, l.key) ? wants[l.key] : AT_ONCE
+            l.most := not l.shared ? 1 : has_key(wants, l.server) ? wants[l.server] : AT_ONCE
             l.since := now
-            if not (has_key(speaks, l.key) and speaks[l.key] == "older") { speaks[l.key] := m[1].proto }
+            if not (has_key(speaks, l.server) and speaks[l.server] == "older") { speaks[l.server] := m[1].proto }
             if l.shared {
                 # that is enough for this server
                 for other in lines { if other.key == l.key and other.no != l.no and length(other.busy) == 0 { end_line(other) } }
             }
             l.slow := m[1].slow
             quick[l.host] := m[1].at
-            if m[1].good != "" { good[l.key] := [m[1].good, now] }
+            if m[1].good != "" { good[l.server] := [m[1].good, now] }
         }
         case "shut" {
             drop(l)
@@ -445,7 +447,7 @@ proc hear(l, m) {
         case "last" { l.ends := true }
         case "most" {
             l.most := u.min(m[1], AT_ONCE)
-            wants[l.key] := l.most
+            wants[l.server] := l.most
         }
         case "list" { lists.wants(l.line, m[1], m[2], m[3]) }
         case "had" { lists.had(l.line, m[1]) }
@@ -472,8 +474,8 @@ proc hear(l, m) {
 # Something went wrong with what x has asked for on l. `began` when the server had begun to answer.
 proc lost(x, l, why, began) {
     if why == "older" {
-        speaks[l.key] := "older"
-        for other in lines { other.ends := other.ends or other.key == l.key and other.shared }
+        speaks[l.server] := "older"
+        for other in lines { other.ends := other.ends or other.server == l.server and other.shared }
     }
     if why == "full" and l.shared {
         let_go(x)
@@ -950,6 +952,16 @@ proc is_near(w, p) {
     return w.page == false or not w.apart and site.same_site(w.page, p) and length([1 for around in w.among if not site.same_site(around, p)]) == 0
 }
 
+# Which requests can share a connection, as the server sees that what comes on one comes from one
+# person: those of pages of the same site, that being the page around all others, and only
+# either those that say who the user is or those that do not.
+proc part_of(w, p, says_who) {
+    alloc top := w.kind == "page" and not w.framed ? p : length(w.among) > 0 ? w.among[-1] : w.page
+    if top == false or not site.is_web(top) { return f"{w.page == false ? "" : "apart"} {says_who}" }
+    alloc owner := owners.owned(top.host)
+    return f"{top.scheme} {owner == "" ? top.host : owner} {says_who}"
+}
+
 # Which of several requests gets a connection first: what the page needs before it can be
 # shown, then its scripts, then what can come later.
 alloc RANKS := {page: 0, frame: 1, style: 1, script: 2, font: 2, data: 3, picture: 4}
@@ -1164,7 +1176,7 @@ class Transfer {
         if length(names) > 0 { append(more, ["Access-Control-Request-Headers", list_join(names, ",")]) }
         alloc from := self.source == false ? "" : site.referrer(self.source, p, self.policy)
         if from != "" { append(more, ["Referer", from]) }
-        self.x := Exchange(p, "OPTIONS", false, more, self.rank, TIMEOUT)
+        self.x := Exchange(p, "OPTIONS", false, more, self.rank, TIMEOUT, part_of(self.w, p, false))
         self.at := "asked first"
         return none
     }
@@ -1228,7 +1240,7 @@ class Transfer {
         for [name, value] in all {
             if not site.is_token(name) or not site.is_value(value) { return self.fail(f"the header {name} is not one") }
         }
-        self.x := Exchange(p, self.method, self.body, all, self.rank, self.w.kind == "data" ? PATIENT : TIMEOUT)
+        self.x := Exchange(p, self.method, self.body, all, self.rank, self.w.kind == "data" ? PATIENT : TIMEOUT, part_of(self.w, p, self.with_cookies))
         self.x.request.hold := self.w.save != false
         self.at := "asked"
         return true

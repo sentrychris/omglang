@@ -1131,6 +1131,8 @@ its certificate is for six.test, not for [2001:db8::8]" "$(for br_c in 2001:db8:
             for br_n in {1..50}; do (echo > /dev/tcp/127.0.0.1/$BR_TLS_PORT) 2>/dev/null && break; sleep 0.1; done
             assert_eq "a page over HTTP/2 whose server refuses, resets, says goodbye and answers early, as in Chromium: $br_c" \
                 "$(tr -d '\r' < tests/browser/want/h2.txt)" "$(br_page --ca-file "$BR_W/ec.pem" "https://127.0.0.1:$BR_TLS_PORT/")"
+            assert_eq "... and does not see that somebody was there from the page of another site before" "the same connection: false and again: true
+end" "$(br_page --ca-file "$BR_W/ec.pem" "https://127.0.0.1:$BR_TLS_PORT/part")"
             kill $br_pid 2>/dev/null
             wait $br_pid 2>/dev/null
             BR_TLS_PORT=$((BR_TLS_PORT + 1))

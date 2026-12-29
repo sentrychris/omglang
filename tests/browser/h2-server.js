@@ -11,6 +11,7 @@ s.on('request', (q, r) => {
   q.on('error', () => {}); r.on('error', () => {}); if (st) st.on('error', () => {})
   const text = t => { r.setHeader('content-type', 'text/plain'); r.end(String(t)) }
   if (p == '/') { r.setHeader('content-type', 'text/html'); r.end(fs.readFileSync(__dirname + '/pages/h2.html')); return }
+  if (p == '/part') { r.setHeader('content-type', 'text/html'); r.end(fs.readFileSync(__dirname + '/pages/h2-part.html')); return }
   if (p == '/echo') { const h = crypto.createHash('sha1'); let n = 0; q.on('data', b => { n += b.length; h.update(b) }); q.on('end', () => text(n + ' ' + h.digest('hex'))); return }
   if (p == '/early') { text('no need'); return }                      // without reading the body
   if (p == '/big') { r.setHeader('content-type', 'application/octet-stream'); if (a('l')) r.setHeader('content-length', a('n')); let left = +a('n'), i = 0; const go = () => { while (left > 0) { const b = Buffer.alloc(Math.min(left, 50000), 97 + i++ % 26); left -= b.length; if (!r.write(b)) return r.once('drain', go) } r.end() }; go(); return }
