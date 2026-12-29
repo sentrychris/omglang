@@ -363,6 +363,14 @@ assert_eq "--look says so, with the hint" '{"kind":"apfs","label":"Secret"|"note
     "$(fg_mount --look "$FG_W/several/1.img" | sed 's/,"size.*"free":0,/|/')"
 assert_eq "without its password the others are there" "One/ Two/ One/ Two/" "$({ echo | fg_mount --input --list "$FG_W/several/1.img"; fg_mount --list "$FG_W/several/1.img" < /dev/null; } | awk '{ printf "%s%s", s, $2; s = " " }')"
 assert_eq "a wrong one opens nothing" "omg-mount: encrypted: That is not its password." "$(echo Größe 1 | fg_mount --input --list "$FG_W/several/1.img")"
+gzip -dc "$FG_DISKS/apfs-time.pack.gz" > "$FG_W/time.pack"
+mkdir "$FG_W/time"
+"$FG_W/raid" unpack "$FG_W/time.pack" "$FG_W/time"
+assert_eq "what Time Machine has made: both backups are the same as a Mac shows them" "" \
+    "$("$FG_W/test" list "$FG_W/time/1.img" 2>&1 | tr -d '\r' | grep -v 'Spotlight\|^/Time Machine dir\|^/Time Machine/[-0-9]* dir' | LC_ALL=C sort | diff "$FG_DISKS/apfs-time.txt" - | head -8)"
+assert_eq "they are where somebody looks for them" "The backups of Time Machine are in the folder Time Machine. 2026-12-29-172916/ 2026-12-29-172851/ 8893 numbers 4 one 18 numbers 5 four" \
+    "$({ "$FG_W/test" notes "$FG_W/time/1.img" | tr -d '\r'; fg_mount --list "$FG_W/time/1.img" "Time Machine" | awk '{ print $2 }'
+        for fg_when in 172851 172916; do fg_mount --list "$FG_W/time/1.img" "Time Machine/2026-12-29-$fg_when/Macintosh HD - Data/Users/runner/Documents/letters" | awk '{ print $1, $2 }'; done; } | tr '\n' ' ' | sed 's/ $//')"
 
 # The first byte is wrong, so only the second copy of what is in front of the files is right.
 cp "$FG_W/luks-2018.img" "$FG_W/luks-hurt.img"
