@@ -1,0 +1,141 @@
+;;;omg
+
+# A server and its clients in one program, one thread: talk to a server that this program has
+# started, in exactly the bytes that are said. Nothing here is fast or clever about HTTP on purpose,
+# so that it does not make the same mistakes as std/http.
+
+class Client {
+    proc init(app, engine := none) {
+        self.app := app
+        self.h := tcp_connect("127.0.0.1", app.port())
+        tcp_nonblocking(self.h, true)
+        self.engine := engine
+        self.over := false          # has the server closed?
+        self.said := to_bytes([])   # what came, opened
+        self.raw := 0               # and how many bytes of the network that were
+    }
+
+    proc _write(data) {
+        alloc at := 0
+        loop at < length(data) {
+            alloc n := 0
+            try { n := tcp_write(self.h, data, at) } except _ { break }
+            at += n
+            if n == 0 { self.turn() }
+        }
+    }
+
+    proc write(data) {
+        data := type_of(data) == 4 ? string_bytes(data) : to_bytes(data)
+        if self.engine != none {
+            self.engine.write(data)
+            data := self.engine.take()
+        }
+        self._write(data)
+        return self
+    }
+
+    # One turn for the server, and a look at what it says.
+    proc turn(ms := 0) {
+        self.app.poll(ms)
+        alloc b := false
+        try { b := tcp_read(self.h, 1 << 20) } except _ { b := to_bytes([]) }
+        if type_of(b) != 5 { return false }
+        if length(b) == 0 { self.over := true return true }
+        self.raw += length(b)
+        if self.engine != none {
+            self.engine.feed(b)
+            alloc more := self.engine.take()
+            if length(more) > 0 { self._write(more) }
+            b := self.engine.read(1 << 30)
+        }
+        self.said := self.said + b
+        return true
+    }
+
+    # Goes on until the server closes, or `done(text)` is true, or so many ms are over.
+    proc wait(ms := 20_000, done := none) {
+        alloc until := clock_ms() + ms
+        loop not self.over and clock_ms() < until {
+            if not self.turn(1) and done == none { continue }
+            if done != none and done(self.text()) { break }
+        }
+        return self
+    }
+    proc finish() { try { tcp_finish(self.h) } except _ { } return self }
+    proc close() { tcp_close(self.h) }
+    proc text() { return bytes_to_string(self.said) }
+}
+
+# Says `raw`, then nothing more, and gives all that comes back.
+proc say(app, raw) {
+    alloc c := Client(app)
+    c.write(raw).finish().wait()
+    c.close()
+    return c.over ? c.said : string_bytes("(the server did not close)")
+}
+
+# The answers in what a server has said: [{status, reason, headers, body}, ...]. `methods` says
+# what was asked, because an answer to HEAD has no body.
+proc answers(said, methods := []) {
+    alloc out := []
+    alloc at := 0
+    loop at < length(said) {
+        alloc end := _find(said, [13, 10, 13, 10], at)
+        if end < 0 { append(out, {status: 0, reason: "cut off", headers: {}, body: said[at:]}) break }
+        alloc lines := _lines(bytes_to_string(said[at:end]))
+        alloc r := {status: int(lines[0][9:12]), reason: lines[0][13:], headers: {}, body: to_bytes([]), version: lines[0][:8]}
+        for line in lines[1:] {
+            alloc colon := str_find(line, ": ")
+            alloc name := line[:colon]
+            r.headers[name] := has_key(r.headers, name) ? r.headers[name] + " | " + line[colon + 2:] : line[colon + 2:]
+        }
+        at := end + 4
+        alloc method := length(out) < length(methods) ? methods[length(out)] : "GET"
+        if r.status == 100 { append(out, r) methods := ["-"] + methods continue }
+        if method != "HEAD" and r.status != 204 and r.status != 304 {
+            if has_key(r.headers, "Transfer-Encoding") {
+                loop true {
+                    alloc eol := _find(said, [13, 10], at)
+                    if eol < 0 { r.reason := "chunks cut off" at := length(said) break }
+                    alloc n := _hex(bytes_to_string(said[at:eol]))
+                    r.body := r.body + said[eol + 2:eol + 2 + n]
+                    at := eol + 2 + n + 2
+                    if n == 0 { break }
+                }
+            } elif has_key(r.headers, "Content-Length") {
+                alloc n := int(r.headers["Content-Length"])
+                r.body := said[at:at + n]
+                if length(r.body) < n { r.reason := "body cut off" }
+                at += n
+            } else {
+                r.body := said[at:]
+                at := length(said)
+            }
+        }
+        append(out, r)
+    }
+    return out
+}
+
+proc _hex(s) {
+    alloc n := 0
+    for c in s { n := n * 16 + str_find("0123456789abcdef", c) }
+    return n
+}
+proc _find(b, what, at) {
+    loop at + length(what) <= length(b) {
+        if b[at] == what[0] and to_bytes(b[at:at + length(what)]) == to_bytes(what) { return at }
+        at += 1
+    }
+    return -1
+}
+proc _lines(s) {
+    alloc out := []
+    loop true {
+        alloc at := str_find(s, "\r\n")
+        if at < 0 { append(out, s) return out }
+        append(out, s[:at])
+        s := s[at + 2:]
+    }
+}

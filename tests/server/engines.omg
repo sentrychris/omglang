@@ -1,0 +1,110 @@
+;;;omg
+
+# Two engines that stand in for std/tls, to test how std/http uses one (the server's side and
+# the client's are the same class). `Open` hands bytes on as they are. `Sealed` begins with a
+# greeting of both sides, and puts everything into records whose bytes are changed by a key that
+# moves on: bytes that went to the network without the engine, or twice through it, or in another
+# order, come out as nonsense and end the connection.
+
+class _Engine {
+    proc init(client) {
+        self.client := client
+        self.ready := false
+        self.ended := false
+        self.info := {version: "stand-in"}
+        self.outgoing := to_bytes([])
+        self.plain := to_bytes([])
+        self.fed := 0
+    }
+    proc take() {
+        alloc b := self.outgoing
+        self.outgoing := to_bytes([])
+        return b
+    }
+    proc read(most) {
+        alloc b := to_bytes(self.plain[:most])
+        self.plain := to_bytes(self.plain[length(b):])
+        return b
+    }
+    proc end() { if not self.ended { raise("NetError.Closed", "the connection was cut off") } }
+}
+
+class Open extends _Engine {
+    proc init(client) {
+        super.init(client)
+        self.ready := true
+    }
+    proc feed(data) { self.plain := self.plain + to_bytes(data) }
+    proc write(data) { self.outgoing := self.outgoing + (type_of(data) == 4 ? string_bytes(data) : to_bytes(data)) }
+    proc finish() { }
+}
+
+# Records: a byte that says what it is (22 greeting, 23 data, 21 the end or an alert), two for the
+# length, and the bytes.
+class Sealed extends _Engine {
+    proc init(client) {
+        super.init(client)
+        self.input := to_bytes([])
+        self.key_out := client ? 7 : 101
+        self.key_in := client ? 101 : 7
+        if client { self._record(22, string_bytes("hello, I am a client")) }
+    }
+    proc _record(kind, data) {
+        alloc sealed := []
+        for b in data {
+            append(sealed, b ^ self.key_out)
+            self.key_out := (self.key_out * 5 + 3) & 255
+        }
+        self.outgoing := self.outgoing + to_bytes([kind, length(data) >> 8, length(data) & 255] + sealed)
+    }
+    proc feed(data) {
+        self.input := self.input + to_bytes(data)
+        loop length(self.input) >= 3 {
+            alloc kind := self.input[0]
+            if kind < 21 or kind > 23 {
+                self._record(21, [2])
+                raise("NetError.Tls", f"a record of the unknown kind {kind}")
+            }
+            alloc n := self.input[1] * 256 + self.input[2]
+            if length(self.input) < 3 + n { break }
+            alloc opened := []
+            for b in self.input[3:3 + n] {
+                append(opened, b ^ self.key_in)
+                self.key_in := (self.key_in * 5 + 3) & 255
+            }
+            self.input := to_bytes(self.input[3 + n:])
+            if kind == 22 {
+                if bytes_to_string(opened) != (self.client ? "hello, I am a server" : "hello, I am a client") {
+                    self._record(21, [1])
+                    raise("NetError.Tls", "a greeting that nobody knows")
+                }
+                if not self.client { self._record(22, string_bytes("hello, I am a server")) }
+                self.ready := true
+            } elif kind == 23 {
+                if not self.ready { raise("NetError.Tls", "data before the greeting") }
+                self.plain := self.plain + to_bytes(opened)
+            } else {
+                if opened[0] != 0 { raise("NetError.Tls", f"alert {opened[0]}") }
+                self.ended := true
+            }
+        }
+    }
+    proc write(data) {
+        data := type_of(data) == 4 ? string_bytes(data) : to_bytes(data)
+        alloc at := 0
+        loop at < length(data) {
+            self._record(23, data[at:at + 16000])
+            at += 16000
+        }
+    }
+    proc finish() { self._record(21, [0]) }
+}
+
+# What tls.server() gives, as far as std/http needs it.
+class Server {
+    proc init(kind) { self.kind := kind }
+    proc engine() {
+        alloc kind := self.kind
+        return kind(false)
+    }
+}

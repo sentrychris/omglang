@@ -66,6 +66,7 @@ BESIDE=(
     folders
     tools
     http
+    server
     fetch
     websocket
     zones
