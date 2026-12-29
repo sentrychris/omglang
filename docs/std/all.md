@@ -427,7 +427,7 @@ What a program tells about its work, for whoever runs it. [More](log.md)
 The settings of a program: what is usual, a file, and the environment, which wins. [More](config.md)
 
 - [`config.Value(kind: String | Dict, options: Dict)`](config.md#value): What is known about one setting.
-- [`config.value(kind: String, options: Dict := {}): Value`](config.md#value): One setting of a shape, when its usual value does not say enough.
+- [`config.value(kind: String, options: Dict := {}): Value`](config.md#value-1): One setting of a shape, when its usual value does not say enough.
 - [`config.load(shape: Dict, options: Dict := {}): Dict`](config.md#load): The settings of a program, as a dict that looks like the shape.
 - [`config.show(shape: Dict, settings: Dict): Dict`](config.md#show): The settings with `***` in place of each secret that is not empty, to write them into a log.
 - [`config.describe(shape: Dict, env: String? := none): String`](config.md#describe): A text for people with all settings, one in a line, for `--help`: the name, the variable of the environment when `env` is given, what is needed, what is usual, and `about`.
@@ -642,7 +642,7 @@ XML, read and written: feeds, maps of sites, drawings, answers of older services
 Texts with places to fill in, for web pages, mails and configuration files. [More](template.md)
 
 - [`template.Safe(text: String, sure: Bool := true)`](template.md#safe): HTML that is right as it is: `text` is not escaped. safe() makes one.
-- [`template.safe(text: String): Safe`](template.md#safe): A text that is HTML already, for the data of a template: it is written as it is.
+- [`template.safe(text: String): Safe`](template.md#safe-1): A text that is HTML already, for the data of a template: it is written as it is.
 - [`template.Template(text: String, options: Dict)`](template.md#template): A template that was read. compile() and Loader.load() make them.
 - [`render(data: Dict := {}): String`](template.md#templaterender): The text with everything filled in.
 - [`template.compile(text: String, options: Dict := {}): Template`](template.md#compile): Read a template, to fill it in later and perhaps many times.
