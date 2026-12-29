@@ -12,6 +12,7 @@ fill() {
     echo hello > a/hello.txt; seq 6000 > a/numbers; ln a/numbers a/b/linked; : > a/empty
     echo x > "größe.txt"; echo y > "漢字"; echo z > "😀 smile"; echo q > "with space/a file"; echo c > "a:colon"
     echo long > "$(printf 'n%.0s' $(seq 255))"
+    echo longer > "$(printf '漢%.0s' $(seq 200))"
     for i in $(seq 150); do echo "$i" > "many/file $i"; done
     ln -s a/hello.txt link; ln -s "$(printf 'far/%.0s' $(seq 250))" far
     mkfile -n 3m a/hole; echo middle | dd of=a/hole bs=1 seek=2000000 conv=notrunc
