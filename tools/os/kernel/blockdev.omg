@@ -5,13 +5,17 @@
 #
 # Such a file is as long as the disk or partition, and any bytes of it can be
 # read or written; a write returns when they are on the medium. While something
-# in it is mounted, writing is refused with EBUSY. That is asked again for every
+# in it is mounted, writing is refused with EBUSY, unless that is only for reading by now
+# (remount.omg). That is asked again for every
 # write, so a program cannot damage the running system or a stick in use, however
 # long ago it opened the disk. Only the program that looks after a volume itself
 # (fuse.omg) writes to that one. It says with fsync when that has to be on the medium.
 #
 # When a program closes a stick that it has written to, the stick is looked at as if it
 # had just been plugged in (mount_look_at): somebody may have formatted it.
+#
+# /sys/block/sda/sda2/held is a volume with OMGFS that is mounted from there, as it was when
+# this was opened (held.omg). Only root can read it, and only one program at a time.
 
 alloc FD_BLOCK         := 17              # FD_FILE: one of these
 alloc BF_DISK          := 0
@@ -22,10 +26,12 @@ alloc BF_NR            := 32              # of the partition, or 0
 alloc BF_WROTE         := 40              # something has been written
 alloc BF_LATE          := 48              # and is not on the medium yet for sure,
 alloc BF_MARK          := 56              # since disk_mark_on said this
-alloc BF_SIZE          := 64
+alloc BF_HELD          := 64              # the volume as it was, or 0
+alloc BF_SIZE          := 72
 
 alloc DEV_BLOCK        := 1 << 20         # plus the disk's place in the table, and a partition
 alloc DEV_BLOCK_NR     := 10              # bits for that
+alloc DEV_HELD         := 1 << 40         # plus that: the volume there as it was
 alloc BLOCK_CHUNK      := 128             # sectors moved at once
 alloc S_IFBLK          := 0x61B0          # rw-rw----
 
@@ -107,10 +113,12 @@ proc block_name(i, parts, out) {
 
 # The other way round: which one an open file is.
 proc block_dev(b) {
-    return DEV_BLOCK + (__udiv(__peek64(b + BF_DISK) - disk_table, DISK_STRIDE) << DEV_BLOCK_NR) + __peek64(b + BF_NR)
+    return (__peek64(b + BF_HELD) != 0 ? DEV_HELD : 0) + DEV_BLOCK + (__udiv(__peek64(b + BF_DISK) - disk_table, DISK_STRIDE) << DEV_BLOCK_NR) + __peek64(b + BF_NR)
 }
 
 proc block_open(p, dev, flags) {
+    alloc as_it_was := dev >= DEV_HELD
+    if as_it_was { dev -= DEV_HELD }
     alloc d := disk_ptr(__lsr(dev - DEV_BLOCK, DEV_BLOCK_NR))
     alloc nr := dev & ((1 << DEV_BLOCK_NR) - 1)
     if disk_present(d) == 0 {
@@ -140,8 +148,14 @@ proc block_open(p, dev, flags) {
         kfree(rows)
     }
     alloc err := 0
-    if __peek64(b + BF_SECTORS) == 0 {
+    if as_it_was and (flags & O_ACCMODE) != O_WRONLY { err := block_hold(b) }
+    if err < 0 {
+        # It is not mounted, or somebody holds it already.
+    } elif __peek64(b + BF_SECTORS) == 0 {
         err := 0 - ENXIO
+    } elif as_it_was {
+        err := (flags & O_ACCMODE) == O_WRONLY ? 0 - EACCES : fd_open(p, FD_BLOCK, flags, b)
+        as_secret(__peek64(p + P_AS))
     } elif (flags & O_ACCMODE) != 0 and volume_is_kept(d, __peek64(b + BF_LBA)) != 0 {
         err := 0 - EROFS
     } elif (flags & O_ACCMODE) != 0 and block_busy(b, __peek64(b + BF_LBA), 1) != 0 and mount_is_programs(d, __peek64(b + BF_LBA)) == 0 {
@@ -154,8 +168,74 @@ proc block_open(p, dev, flags) {
         err := fd_open(p, FD_BLOCK, flags, b)
         as_secret(__peek64(p + P_AS))
     }
-    if err < 0 { kfree(b) }
+    if err < 0 {
+        block_let_go(b)
+        kfree(b)
+    }
     return err
+}
+
+# The volume that starts there from now on as it is now. Returns 0 or an error.
+proc block_hold(b) {
+    fs_enter()
+    alloc v := block_volume(__peek64(b + BF_DISK), __peek64(b + BF_LBA))
+    alloc h := v == 0 ? 0 - ENXIO : held_begin(v)
+    if h > 0 {
+        __poke64(b + BF_HELD, h)
+        __poke64(b + BF_SECTORS, __peek64(v + V_SECTORS))
+        # What it leads to has to be on the medium, because that is read from there.
+        if __peek64(v + V_READONLY) == 0 and vol_promise(v) != 0 { h := 0 - EIO }
+    }
+    alloc safe := fs_leave()
+    if h < 0 { return h }
+    return safe
+}
+
+proc block_let_go(b) {
+    alloc h := Held(__peek64(b + BF_HELD))
+    if h == 0 {
+        return 0
+    }
+    fs_enter()
+    if h.vol != 0 { held_end(h.vol) }
+    fs_leave()
+    return held_free(h)
+}
+
+# A mounted volume with OMGFS that begins at this sector, or 0. With the lock.
+proc block_volume(d, lba) {
+    alloc node := mount_of(d, lba)
+    if node < 0 {
+        return 0
+    }
+    alloc v := fs_vol_of(node)
+    return kind_of(v) == kind_omgfs and __peek64(v + V_DEAD) == 0 ? v : 0
+}
+
+# How many bytes the one on the disk or partition with this number has, or 0: with one there
+# is "held" for it.
+proc block_can_be_held(dev) {
+    alloc nr := dev & ((1 << DEV_BLOCK_NR) - 1)
+    alloc d := disk_ptr(__lsr(dev - DEV_BLOCK, DEV_BLOCK_NR))
+    alloc rows := kcalloc(PART_MAX * PA_SIZE)
+    if rows == 0 {
+        return 0
+    }
+    alloc lba := nr == 0 ? 0 : -1
+    alloc n := nr == 0 ? 0 : part_scan(d, rows)
+    loop n > 0 {
+        n -= 1
+        if __peek64(rows + n * PA_SIZE + PA_NR) == nr { lba := __peek64(rows + n * PA_SIZE + PA_LBA) }
+    }
+    kfree(rows)
+    if lba < 0 {
+        return 0
+    }
+    fs_enter()
+    alloc v := block_volume(d, lba)
+    alloc size := v == 0 ? 0 : __peek64(v + V_SECTORS) * 512
+    fs_leave()
+    return size
 }
 
 # Whether nobody may write to these sectors: a volume in them is in use. On a
@@ -166,7 +246,7 @@ proc block_busy(b, lba, sectors) {
         sectors := disk_room(__peek64(b + BF_DISK))
     }
     alloc d := __peek64(b + BF_DISK)
-    return mount_overlaps(d, lba, sectors) != 0 or crypt_overlaps(d, lba, sectors) != 0
+    return mount_overlaps(d, lba, sectors, 1) != 0 or crypt_overlaps(d, lba, sectors) != 0
 }
 
 # Whether these sectors are in the volume that program p looks after. Called with the lock.
@@ -198,6 +278,7 @@ proc block_length(b) {
 # Read or write n bytes at `pos`: the number of bytes, or an error when it was
 # none.
 proc block_move(p, b, pos, ubuf, n, writing) {
+    if __peek64(b + BF_HELD) != 0 { return writing != OF_READ ? block_say_held(p, b, ubuf, n) : block_read_held(p, b, pos, ubuf, n) }
     alloc end := block_length(b)
     if pos >= end {
         if writing != OF_READ { return 0 - ENOSPC }
@@ -269,7 +350,79 @@ proc block_move(p, b, pos, ubuf, n, writing) {
     return err
 }
 
+# The same of a volume as it was. Whole blocks are read, without the lock: others may write to
+# the disk meanwhile, but not to what counts here, unless it is in memory by then.
+proc block_read_held(p, b, pos, ubuf, n) {
+    alloc end := block_length(b)
+    if pos >= end or n <= 0 {
+        return 0
+    }
+    n := min2(n, end - pos)
+    alloc buf := pmm_alloc_pages(BLOCK_CHUNK >> 3)
+    if buf == 0 {
+        return 0 - ENOMEM
+    }
+    alloc done := 0
+    alloc err := 0
+    loop done < n and err == 0 and __peek64(p + P_KILL) == 0 {
+        alloc skip := (pos + done) & (FS_BLOCK - 1)
+        alloc part := min2(n - done, BLOCK_CHUNK * 512 - skip)
+        alloc blocks := (skip + part + FS_BLOCK - 1) // FS_BLOCK
+        err := block_take_held(b, (pos + done) // FS_BLOCK, blocks, buf)
+        if err == 0 - EIO and blocks > 1 {
+            # Up to the one that cannot be read.
+            blocks := 1
+            part := min2(part, FS_BLOCK - skip)
+            err := block_take_held(b, (pos + done) // FS_BLOCK, 1, buf)
+        }
+        if err == 0 and copy_to_user(__peek64(p + P_AS), ubuf + done, buf + skip, part) == 0 { err := 0 - EFAULT }
+        if err == 0 { done += part }
+    }
+    pmm_free_range(buf, BLOCK_CHUNK >> 3)
+    if done > 0 { return done }
+    return err == 0 ? 0 - EINTR : err
+}
+
+# What a program has found out about it: "whole".
+proc block_say_held(p, b, ubuf, n) {
+    alloc word := kcalloc(16)
+    if word == 0 {
+        return 0 - ENOMEM
+    }
+    alloc r := n > 0 and n < 16 ? 0 : 0 - EINVAL
+    if r == 0 {
+        if copy_from_user(__peek64(p + P_AS), word, ubuf, n) == 0 { r := 0 - EFAULT }
+    }
+    if r == 0 {
+        if __peek8(word + n - 1) == 10 { __poke8(word + n - 1, 0) }
+        r := cstr_eq_omg(word, "whole") ? 0 : 0 - EINVAL
+    }
+    kfree(word)
+    if r != 0 { return r }
+    fs_enter()
+    r := held_whole(__peek64(b + BF_HELD))
+    alloc safe := fs_leave()
+    if r == 0 { r := safe }
+    return r == 0 ? n : r
+}
+
+proc block_take_held(b, block, n, buf) {
+    alloc h := Held(__peek64(b + BF_HELD))
+    alloc ok := block_io(b, 0, __peek64(b + BF_LBA) + block * FS_BLOCK_SECTORS, n * FS_BLOCK_SECTORS, buf)
+    fs_enter()
+    alloc r := h.vol == 0 ? 0 - ESTALE : 0
+    if r == 0 {
+        # What is in memory does not need the disk.
+        if ok == 0 { __memset(buf, 0, FS_BLOCK) }
+        alloc over := held_over(h, block, n, buf)
+        if over == 0 or (ok == 0 and (n > 1 or over < 2)) { r := 0 - EIO }
+    }
+    fs_leave()
+    return r
+}
+
 proc block_close(b) {
+    block_let_go(b)
     block_flush(b)
     if __peek64(b + BF_WROTE) != 0 and block_gone(b) == 0 { mount_look_at(__peek64(b + BF_DISK), LOOK_AGAIN) }
     return kfree(b)
