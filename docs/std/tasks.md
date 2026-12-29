@@ -25,7 +25,8 @@ another task, the others go on.
 `shielded`, `serve`, `map`, `first`, `pause`, `result()`, and what channels and locks do. Between two
 of them nobody else changes a list or a variable that tasks share. So a task that calculates
 for a long time holds up the others: let it call `pause()` now and then, or give the work
-to other processors with `std/workers`. Reading and writing files does not let others go on.
+to other processors with `std/workers`. Reading and writing files does not let others go on, nor
+does a proc of a library in C (`std/ffi`) that waits.
 Looking up a name does so on Linux only, and typed lines not at a console of Windows.
 
 **Every task belongs to a group, and `group` returns when all its tasks have ended.** So none
@@ -211,14 +212,14 @@ tasks.first([proc() { tasks.serve(listener, talk) }, tasks.until_interrupted])
 ## map
 
 ```omg
-tasks.map(work: Proc | Dict, items: List, most: Int := 100): List
+tasks.map(items: List, work: Proc | Dict, most: Int := 100): List
 ```
 
 Does `work(item)` for all of them, at most so many at a time, and returns the results in the order of
 the items. For what waits; calculations are for `workers.map`, which has the same form.
 
 ```omg
-tasks.map(proc(ms) { sleep_ms(ms) return ms * 2 }, [9, 1, 5])     # [18, 2, 10]
+tasks.map([9, 1, 5], proc(ms) { sleep_ms(ms) return ms * 2 })     # [18, 2, 10]
 ```
 
 ## first

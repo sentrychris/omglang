@@ -10,7 +10,7 @@ import "std/workers" as workers
 proc primes_below(n) {
     return length([p for p in 2..n if length([d for d in 2..p if p % d == 0]) == 0])
 }
-workers.map(primes_below, [10, 100, 200])  # [4, 25, 46]
+workers.map([10, 100, 200], primes_below)  # [4, 25, 46]
 ```
 
 `map` gives what `[primes_below(x) for x in list]` gives, in the same
@@ -59,19 +59,22 @@ How many processors this program may use.
 ## map
 
 ```omg
-workers.map(work: Proc | Dict, items: List): List
+workers.map(items: List | Proc | Dict, work: Proc | Dict | List): List
 ```
 
 What `work` makes of each item, in their order.
 
 ```omg
-workers.map(proc(n) { return n * n }, [1, 2, 3])  # [1, 4, 9]
+workers.map([1, 2, 3], proc(n) { return n * n })  # [1, 4, 9]
 ```
+
+Up to OMG 0.3 the work came first and the items after it. That still works, here and in
+`map_with`.
 
 ## map_with
 
 ```omg
-workers.map_with(work: Proc | Dict, items: List, options: Dict): List
+workers.map_with(items: List | Proc | Dict, work: Proc | Dict | List, options: Dict): List
 ```
 
 The same with options: `workers`, how many copies, at most one for each item, and
@@ -79,7 +82,7 @@ The same with options: `workers`, how many copies, at most one for each item, an
 
 ```omg
 class Point { proc init(x) { self.x := x } }
-workers.map_with(Point, [1, 2], {workers: 2, classes: [Point]})[1].x  # 2
+workers.map_with([1, 2], Point, {workers: 2, classes: [Point]})[1].x  # 2
 ```
 
 ## crew
