@@ -74,8 +74,8 @@ for the work left on these.*
 *The [network suite](tests/os-net.sh) does both. The browser on OMG OS
 opens a local HTTPS page, runs its script and refuses the same page from
 an untrusted server. Linux reads files from the web server on OMG OS.
-This tests the browser without a window. Real network cards (K27) and
-running pages with fewer rights (T28) are still ahead.*
+This tests the browser without a window. A page runs with no rights
+(T28). Real network cards (K27) are still ahead.*
 
 ### 6. Real machines
 
