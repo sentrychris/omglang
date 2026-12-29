@@ -1,5 +1,6 @@
 ;;;omg
-# ciphers.omg: the inner loops of AES and what goes with it as machine code (see kernels.omg).
+# ciphers.omg: the inner loops of AES and ChaCha20 and of what proves that nobody changed what
+# they enciphered, as machine code (see kernels.omg).
 #
 # AES comes in two ways: with the processor's instructions for it, and in bits. The second
 # way does eight blocks at once: the bits with the same number of all their bytes lie in one
@@ -449,13 +450,30 @@ proc with_key(q: [Int], base: Int, disp: Int): [Int] { return [xor(v, asm.a_load
 
 alloc ROOM := 20               # places on the stack for what has to wait
 
+proc room_on() { x.lea(RSP, RSP, -16 * ROOM) }
+# What waited there belongs to nobody else.
+proc room_off() {
+    x.mov_ri(RAX, 0)
+    for i in 0..2 * ROOM { x.store(RSP, 8 * i, RAX) }
+    x.lea(RSP, RSP, 16 * ROOM)
+}
+
 # Write the steps of `made`, which begin with what is in these registers, and end there.
 proc woven(them: [Int], made: Proc) {
     asm.steps_begin()
     alloc before := [asm.a_value() for v in them]
     alloc after := made(before)
-    alloc ends := after == none ? [] : [[after[i], them[i]] for i in 0..8]
-    alloc took := asm.weave([[before[i], them[i]] for i in 0..8], ends, 0)
+    alloc ends := after == none ? [] : [[after[i], v] for i, v in them]
+    alloc kept := length([v for v in them if v >= 100])
+    alloc took := asm.weave([[before[i], v] for i, v in them], ends, kept)
+    if took > ROOM { raise("ValueError", f"ciphers.omg: {took} places on the stack, there are {ROOM}") }
+}
+
+# The same for what begins with nothing in a register.
+proc woven_new(them: [Int], made: Proc) {
+    asm.steps_begin()
+    alloc after := made()
+    alloc took := asm.weave([], [[after[i], v] for i, v in them], length([v for v in them if v >= 100]))
     if took > ROOM { raise("ValueError", f"ciphers.omg: {took} places on the stack, there are {ROOM}") }
 }
 
@@ -464,7 +482,7 @@ proc woven(them: [Int], made: Proc) {
 proc aes_in_bits(back: Bool) {
     alloc them := on_arm ? [*16..24] : [*0..8]
     asm.enter(10, false)
-    x.lea(RSP, RSP, -16 * ROOM)
+    room_on()
     # Deciphering begins with the last key.
     if back { x.shift_i(4, RDX, 7) }
     asm.blocks(128, proc() {
@@ -496,10 +514,7 @@ proc aes_in_bits(back: Bool) {
             return none
         })
     })
-    # What waited there belongs to nobody else.
-    x.mov_ri(RAX, 0)
-    for i in 0..2 * ROOM { x.store(RSP, 8 * i, RAX) }
-    x.lea(RSP, RSP, 16 * ROOM)
+    room_off()
     asm.leave(10, false)
 }
 
@@ -507,12 +522,205 @@ proc aes_in_bits(back: Bool) {
 proc in_bits() {
     alloc them := on_arm ? [*16..24] : [*0..8]
     asm.enter(10, false)
-    x.lea(RSP, RSP, -16 * ROOM)
+    room_on()
     for i, v in them { asm.v_load(v, RSI, 16 * i) }
     woven(them, slice)
     for i, v in them { asm.v_store(RDI, 16 * i, v) }
-    x.lea(RSP, RSP, 16 * ROOM)
+    room_off()
     asm.leave(10, false)
+}
+
+# ---- ChaCha20 -------------------------------------------------------------
+#
+# RFC 8439. RDI has the sixteen words that a block begins with, whose thirteenth counts.
+
+proc add(a: Int, b: Int): Int { return asm.a_step("add32", a, b) }
+
+proc turned_left(v: Int, bits: Int): Int {
+    if bits == 16 {
+        if on_arm { return asm.a_step("halves16", v, 0) }
+        return asm.a_step("high_halves16", asm.a_step("low_halves16", v, 0), 0)
+    }
+    if bits == 8 and on_arm {
+        return asm.a_step("choose8", v, asm.a_load(DATA, asm.table("turn 8", proc() { return [(i + 3 & 3) + (i & 12) for i in 0..16] })))
+    }
+    return asm.a_step("or_", asm.a_step("left32", v, bits), asm.a_step("right32", v, 32 - bits))
+}
+
+proc quarter(a: Int, b: Int, c: Int, d: Int): [Int] {
+    for [one, two] in [[16, 12], [8, 7]] {
+        a := add(a, b)
+        d := turned_left(xor(d, a), one)
+        c := add(c, d)
+        b := turned_left(xor(b, c), two)
+    }
+    return [a, b, c, d]
+}
+
+proc one_to_three(): [Int] { return [i & 3 == 0 ? i // 4 : 0 for i in 0..16] }
+
+# Ten times `twice`, which begins and ends with what is in these places.
+proc ten_times(places: [Int], twice: Proc) {
+    alloc top := x.new_label()
+    x.mov_ri(RAX, 10)
+    x.bind(top)
+    woven(places, twice)
+    x.alu_ri(SUB, RAX, 1)
+    x.jcc(NE, top)
+}
+
+# The next number for the words at RDI, RCX blocks further.
+proc count_on(n: Int) {
+    x.load32(RAX, RDI, 48)
+    x.alu_ri(ADD, RAX, n)
+    x.store32(RDI, 48, RAX)
+}
+
+# RCX times four blocks at RSI: each register has the same word of four blocks.
+proc chacha_four() {
+    alloc places := on_arm ? [*16..32] : [*0..14, 100, 101]
+    # The words that all four begin with.
+    proc begins(): [Int] {
+        alloc out := []
+        for row in 0..4 {
+            alloc four := asm.a_load(RDI, 16 * row)
+            for i in 0..4 { append(out, asm.a_step(f"all{i}", four, 0)) }
+        }
+        out[12] := add(out[12], asm.a_load(DATA, asm.table("0 to 3", one_to_three)))
+        return out
+    }
+    asm.enter(10, false)
+    room_on()
+    asm.blocks(256, proc() {
+        woven_new(places, begins)
+        ten_times(places, proc(v) {
+            v := v + []
+            for [a, b, c, d] in [[0, 4, 8, 12], [1, 5, 9, 13], [2, 6, 10, 14], [3, 7, 11, 15], [0, 5, 10, 15], [1, 6, 11, 12], [2, 7, 8, 13], [3, 4, 9, 14]] {
+                alloc four := quarter(v[a], v[b], v[c], v[d])
+                for i, k in [a, b, c, d] { v[k] := four[i] }
+            }
+            return v
+        })
+        woven(places, proc(v) {
+            alloc first := begins()
+            for row in 0..4 {
+                alloc [a, b, c, d] := [add(v[4 * row + i], first[4 * row + i]) for i in 0..4]
+                alloc [ab, cd] := [asm.a_step("low32", a, b), asm.a_step("low32", c, d)]
+                alloc [ab_high, cd_high] := [asm.a_step("high32", a, b), asm.a_step("high32", c, d)]
+                for i, out in [asm.a_step("low64", ab, cd), asm.a_step("high64", ab, cd), asm.a_step("low64", ab_high, cd_high), asm.a_step("high64", ab_high, cd_high)] {
+                    alloc at := 64 * i + 16 * row
+                    asm.a_store(xor(out, asm.a_load(RSI, at)), RSI, at)
+                }
+            }
+            return none
+        })
+        count_on(4)
+    })
+    room_off()
+    asm.leave(10, false)
+}
+
+# RCX blocks at RSI, one after the other: each register has a row of four words.
+proc chacha_one() {
+    alloc places := on_arm ? [*16..20] : [*0..4]
+    asm.enter(10, false)
+    room_on()
+    asm.blocks(64, proc() {
+        for i, r in places { asm.v_load(r, RDI, 16 * i) }
+        ten_times(places, proc(v) {
+            for way in [["turn1", "turn2", "turn3"], ["turn3", "turn2", "turn1"]] {
+                v := quarter(v[0], v[1], v[2], v[3])
+                v := [v[0], *[asm.a_step(way[i], v[i + 1], 0) for i in 0..3]]
+            }
+            return v
+        })
+        woven(places, proc(v) {
+            for i in 0..4 { asm.a_store(xor(add(v[i], asm.a_load(RDI, 16 * i)), asm.a_load(RSI, 16 * i)), RSI, 16 * i) }
+            return none
+        })
+        count_on(1)
+    })
+    room_off()
+    asm.leave(10, false)
+}
+
+# ---- Poly1305 -------------------------------------------------------------
+#
+# RFC 8439. RDI has the sum so far in three words of 64 bits and the first half of the key in two,
+# with the bits cleared that have to be. RSI has RCX blocks of 16 bytes, RDX is what stands
+# above each: 1, or 0 for one that has its 1 in it.
+#
+# The sum is taken modulo 2 ** 130 - 5, so what is above 130 bits counts five times. The
+# lowest two bits of the second word of the key are 0: five quarters of it are a whole number.
+proc poly1305() {
+    alloc [h0, h1, h2, r0, r1, r1_more] := [8, 9, 10, 12, 13, 14]
+    alloc [a0, a1, b0, b1] := [RBX, RBP, 15, R11]
+    # Sums that hand their carry on to the next one: on ARM adds, adcs
+    proc sum(d, s) { if on_arm { arm.word(0xAB000000 | arm.REGS[s] << 16 | arm.REGS[d] << 5 | arm.REGS[d]) } else { x.alu_rr(ADD, d, s) } }
+    proc sum_on(d, s) { if on_arm { arm.word(0xBA000000 | arm.REGS[s] << 16 | arm.REGS[d] << 5 | arm.REGS[d]) } else { x.alu_rr(2, d, s) } }
+    # high:low := a * b, or that more
+    proc times(low, high, a, b, more) {
+        if on_arm {
+            alloc [l, h] := more ? [arm.REGS[RAX], arm.REGS[RDX]] : [arm.REGS[low], arm.REGS[high]]
+            arm.word(0x9B007C00 | arm.REGS[b] << 16 | arm.REGS[a] << 5 | l)            # mul
+            arm.word(0x9BC07C00 | arm.REGS[b] << 16 | arm.REGS[a] << 5 | h)            # umulh
+        } else {
+            x.mov_rr(RAX, a)
+            x.mul(b)
+            if not more {
+                x.mov_rr(low, RAX)
+                x.mov_rr(high, RDX)
+            }
+        }
+        if more {
+            sum(low, RAX)
+            sum_on(high, RDX)
+        }
+    }
+    asm.enter(0, true)
+    x.push(RDI)
+    x.push(RDX)
+    for i, r in [h0, h1, h2, r0, r1] { x.load(r, RDI, 8 * i) }
+    x.mov_rr(r1_more, r1)
+    x.shift_i(5, r1_more, 2)
+    x.alu_rr(ADD, r1_more, r1)
+    asm.blocks(16, proc() {
+        x.load(RAX, RSI, 0)
+        x.load(RDX, RSI, 8)
+        x.load(RDI, RSP, 0)
+        sum(h0, RAX)
+        sum_on(h1, RDX)
+        sum_on(h2, RDI)
+        times(a0, a1, h0, r0, false)
+        times(a0, a1, h1, r1_more, true)
+        times(b0, b1, h0, r1, false)
+        times(b0, b1, h1, r0, true)
+        # The third word is small: its products need one word.
+        x.mov_rr(RAX, h2)
+        x.imul_rr(RAX, r1_more)
+        x.mov_ri(RDX, 0)
+        sum(b0, RAX)
+        sum_on(b1, RDX)
+        x.imul_rr(h2, r0)
+        sum(b0, a1)
+        sum_on(h2, b1)
+        # a0, b0, h2 are the sum. What is above its two lowest bits in h2 comes back.
+        x.mov_rr(h0, h2)
+        x.mov_rr(RAX, h2)
+        x.shift_i(5, RAX, 2)
+        x.alu_ri(AND, h0, -4)
+        x.alu_rr(ADD, h0, RAX)
+        x.alu_ri(AND, h2, 3)
+        x.mov_ri(RDX, 0)
+        x.mov_rr(h1, b0)
+        sum(h0, a0)
+        sum_on(h1, RDX)
+        sum_on(h2, RDX)
+    })
+    x.pop(RDX)
+    x.pop(RDI)
+    for i, r in [h0, h1, h2] { x.store(RDI, 8 * i, r) }
+    asm.leave(0, true)
 }
 
 # ---- What native-x64.omg asks for ------------------------------------------
@@ -532,5 +740,8 @@ alloc KERNELS := {
     __ghash: both(ghash),
     __aes_bits_there: both(proc() { aes_in_bits(false) }),
     __aes_bits_back: both(proc() { aes_in_bits(true) }),
-    __in_bits: both(in_bits)
+    __in_bits: both(in_bits),
+    __chacha_four: both(chacha_four),
+    __chacha_one: both(chacha_one),
+    __poly1305: both(poly1305)
 }
