@@ -1037,10 +1037,10 @@ safe 0" "$(br_way "")"
         "$(cat tests/browser/want/records.txt)" "$(br records)"
 
     # Two files whose length nobody says. One server says goodbye at the end,
-    # the line to the other is cut.
+    # the line to the other is cut. The first has to wait for a browser that is slow to start.
     for br_c in whole cut; do
         openssl s_server -accept $BR_TLS_PORT -cert "$BR_W/ec.pem" -key "$BR_W/ec.key" -quiet -naccept 1 >/dev/null 2>&1 \
-            < <(printf 'HTTP/1.1 200 OK\r\nContent-Type: application/x-foo\r\n\r\nall of it'; sleep $([ $br_c = cut ] && echo 3 || echo 1)) &
+            < <(printf 'HTTP/1.1 200 OK\r\nContent-Type: application/x-foo\r\n\r\nall of it'; sleep 3) &
         br_pid=$!
         sleep 0.4
         "$BR_W/browser" --dump --wait 100 --ca-file "$BR_W/ec.pem" --downloads "$BR_W/ended" "https://127.0.0.1:$BR_TLS_PORT/$br_c" 2>&1 | sed -n 's/^browser: //p' &
