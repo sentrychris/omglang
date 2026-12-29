@@ -25,6 +25,15 @@ that:
 
 Type your password only when you have just asked for something that needs it.
 
+## Passwords that programs keep
+
+[Mail](../programs/mail.md) can keep the password of your account. It is in an encrypted file that opens with
+the password that you log in with, so without that one nothing is kept. The command
+[omg-keys](../commands/omg-keys.md) shows what is in it.
+
+When somebody else has given you a new password, the file still has the old one. Programs then
+say so: type the old password once, or let the file be forgotten.
+
 ## A forgotten password
 
 Somebody who may change the system can give you a new one, on the page "People".
