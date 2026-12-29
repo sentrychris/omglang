@@ -34,6 +34,7 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/random`](random.md) | Numbers, choices and words that nobody can foresee. |
 | [`std/regex`](regex.md) | Searching texts for a pattern. |
 | [`std/bytes`](bytes.md) | Bytes as text (hex, Base64), and numbers in files and packets. |
+| [`std/text`](text.md) | Working with whole texts: what changed between two, the words of a command line, an order for names with numbers, the word that was probably meant, sizes and times for people. |
 | [`std/unicode`](unicode.md) | Letters of all scripts. |
 
 ## Files, programs and the terminal
