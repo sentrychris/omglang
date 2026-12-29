@@ -79,6 +79,9 @@ costs everybody time. So:
 - Wait for the thing itself: a line on the serial line, a counter, the end of a
   program. A limit is for a broken kernel, and can be long.
 - "Not later than" is the best of several tries. "Not earlier than" always holds.
+- A part of `os-boot` writes only files that no other part has, and leaves alone what is made
+  before the parts begin. They run side by side, the longest first, so nobody knows which comes
+  before which.
 - Try new checks with a QEMU that stands still again and again, and next to
   programs that keep all processors busy:
 
