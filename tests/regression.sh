@@ -406,7 +406,7 @@ done
 section "Regression: a dict with something else as its class"
 printf ';;;omg\nalloc d := {"__class__": {a: 1}}\nemit d.foo\n' > "$TMPDIR_TEST/odd_class.omg"
 for way in "" --vm; do
-    assert_eq "the error is the program's (${way:-machine code})" "KeyError: \"Key 'foo' not found\"" \
+    assert_eq "the error is the program's (${way:-machine code})" "KeyError: Key 'foo' not found" \
         "$("$OMG_NATIVE" $way "$TMPDIR_TEST/odd_class.omg" 2>&1 | tail -n 1 | tr -d '\r')"
 done
 
