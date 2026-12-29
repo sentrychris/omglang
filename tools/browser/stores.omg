@@ -1,0 +1,562 @@
+;;;omg
+
+# tools/browser/stores.omg
+#
+# The databases that pages keep (IndexedDB), as the side sees them that has the
+# disk. A page has a database that it uses in its own memory (indexed.omg),
+# and answers its scripts from there. What is here is
+#
+#   - the tapes on the disk (tapes.omg): each transaction that changed
+#     something is written before the page hears that it is complete;
+#   - who has which database open, so that nobody changes its version, or
+#     removes it, under another one;
+#   - who may have transactions now. Of all pages that have a database open
+#     either any number may read, or one may do everything. Who has that may
+#     begin as many transactions as it likes without asking, and gives it back
+#     when it is told that another page waits;
+#   - what each page has to hear of what the others have written;
+#   - how much all of it may be.
+#
+# There is one of these for all windows, in a process of its own (keeper.omg),
+# and one in each browser for what is only held in memory: private windows, and pages that are
+# of no site.
+#
+# A page is known here as a text (`who`) that the browser has given it, and
+# `place` is what the browser says that it is: an origin, or one in frames of another site. All else comes from the
+# page, and it may lie. What it writes only pages of the same place get to see, so
+# nobody here looks into it. What it says goes through SHAPES, and what does not fit
+# into the state of things here has no effect.
+#
+# From a page: a word and what SHAPES says; its answers and what else it hears:
+#
+#   opened NUMBER VERSION SEQ ID PIECES ALL? SIZE LEFT      the database is open. PIECES is none when the page has it already;
+#                                      ALL? is whether it may do everything now; SIZE is that of the tape, LEFT what can still be written
+#   upgrade NUMBER OLD NEW SEQ ID PIECES SIZE LEFT   the same, but the version has to be changed first
+#   change NUMBER OLD NEW              somebody wants this version, or none to remove it. The page says "heard" when its scripts have been told
+#   blocked NUMBER OLD NEW             for the one who wants it: another one still has it open
+#   deleted NUMBER OLD, failed NUMBER ERROR WORDS, list NUMBER [[name, version] ...], usage NUMBER USED MOST
+#   yield NAME                         somebody waits: give it back when nothing runs any more
+#   yours NAME ALL?                    transactions may begin: those that read, or all
+#   done NUMBER SEQ SIZE LEFT, refused NUMBER ERROR WORDS     what has become of a transaction
+#   changed NAME SEQ PIECE WHOLE?      what another page has written
+#   lost                               everything is gone, and no database is open any more
+
+import "link.omg" as link
+import "tapes.omg" as tapes
+import "util.omg" as u
+import "profile.omg" as profile
+import "std/crypto" as crypto
+import "std/files" as files
+
+alloc SHAPES := {
+    open: "isi?s?i?",                # number (that is the connection from then on), name, version, and what the page still has: ID and SEQ
+    delete: "is", list: "i", usage: "i",
+    heard: "i", close: "i",          # a connection
+    want: "sb", give: "s",           # to read, or to do everything
+    commit: "isibi?bx",              # number, name, connection, really on the disk?, version, whole?, piece
+    quit: "i"                        # the change of a version has come to nothing
+}
+
+alloc EACH := 52428800               # bytes for one place,
+alloc OWN := 104857600               # those of one owner,
+alloc ALL := 524288000               # and all
+alloc IN_MEMORY := 134217728         # the same where they are only held in memory
+alloc LEAST := 4096                  # what a database counts for at least
+alloc MOST_OPEN := 2000              # connections and requests of one page
+alloc LONGEST := 1_000_000           # letters of a name
+alloc HOUR := 3600000
+
+# Whoever has nothing to say about the disk gets this.
+alloc BROKEN := ["UnknownError", "Internal error opening backing store for indexedDB.open."]
+alloc FULL := ["QuotaExceededError", "The current transaction exceeded its quota limitations."]
+
+class Stores {
+    # `dir` is the folder, or "" for memory. tell(who, message) brings a message to a page.
+    # may_write() is asked before anything is written.
+    proc init(dir, tell, may_write) {
+        self.dir := dir
+        self.tell := tell
+        self.may_write := may_write
+        self.bases := {}             # place and name -> what is open, or about to be
+        self.kept := {}              # the same -> tape, of those in memory
+        self.pages := {}             # who -> {place, much: how many connections and requests, bases: {place and name: true}}
+        self.places := {}            # folder of a place -> {used, last, open}
+        if dir != "" { self.look_around() }
+    }
+
+    # --- what a page says ---------------------------------------------------------------------
+
+    # False when that is nothing that a page says.
+    proc hear(who, place, verb, args) {
+        if not is_sound(verb, args) { return false }
+        if not has_key(self.pages, who) { self.pages[who] := {place: place, much: 0, bases: {}} }
+        alloc page := self.pages[who]
+        if page.place != place { return false }
+        match verb {
+            case "open" { self.ask(who, page, {kind: "open", no: args[0], name: args[1], version: args[2], id: args[3], seq: args[4]}) }
+            case "delete" { self.ask(who, page, {kind: "delete", no: args[0], name: args[1], version: none, id: none, seq: none}) }
+            case "list" { self.tell(who, ["list", args[0], self.names(place)]) }
+            case "usage" { self.tell(who, ["usage", args[0], self.used(place), EACH]) }
+            case "heard" {
+                for _, base in self.of_page(page) {
+                    if length(base.queue) > 0 and has_key(base.queue[0].waits, f"{who} {args[0]}") {
+                        dict_delete(base.queue[0].waits, f"{who} {args[0]}")
+                        self.go_on(base)
+                    }
+                }
+            }
+            case "close" { self.close(who, page, f"{who} {args[0]}") }
+            case "quit" { self.close(who, page, f"{who} {args[0]}") }
+            case "want" {
+                alloc base := self.base_of(who, page, args[0])
+                if base != none {
+                    base.wants := [*[one for one in base.wants if one[0] != who], [who, args[1]]]
+                    self.grant(base)
+                }
+            }
+            case "give" {
+                alloc base := self.base_of(who, page, args[0])
+                if base != none {
+                    self.take_back(base, who)
+                    self.grant(base)
+                }
+            }
+            case "commit" { self.commit(who, page, args) }
+        }
+        return true
+    }
+
+    # What this page has open, or has asked to open.
+    proc of_page(page) { return {key: self.bases[key] for key in page.bases if has_key(self.bases, key)} }
+
+    # The database of this name, if the page has it open.
+    proc base_of(who, page, name) {
+        alloc key := page.place + "\0" + name
+        if not has_key(self.bases, key) { return none }
+        return self.is_open_by(self.bases[key], who) ? self.bases[key] : none
+    }
+
+    proc is_open_by(base, who) {
+        for _, conn in base.conns { if conn.who == who { return true } }
+        return false
+    }
+
+    # A page has ended.
+    proc gone(who) {
+        if not has_key(self.pages, who) { return none }
+        alloc page := self.pages[who]
+        for _, base in self.of_page(page) {
+            for id in dict_keys(base.conns) { if base.conns[id].who == who { self.disconnect(base, id) } }
+            base.queue := [r for r in base.queue if r.who != who]
+            self.go_on(base)
+        }
+        dict_delete(self.pages, who)
+        return none
+    }
+
+    # --- opening and removing -----------------------------------------------------------------
+
+    proc ask(who, page, r) {
+        r.who := who
+        r.state := ""
+        r.waits := {}                # connections that have not said "heard" yet
+        r.old := 0
+        r.new := none
+        if page.much >= MOST_OPEN or length(r.name) > LONGEST {
+            self.tell(who, ["failed", r.no, *BROKEN])
+            return none
+        }
+        page.much += 1
+        alloc key := page.place + "\0" + r.name
+        if not has_key(self.bases, key) {
+            self.bases[key] := {
+                key: key, place: page.place, name: r.name, tape: none,
+                pieces: none,        # what was read when it was opened, for the first page that wants it
+                conns: {},           # "who number" -> {who, no}
+                queue: [],           # requests to open or remove it, one after the other
+                rights: {},          # who -> may it do everything, or only read?
+                wants: [],           # [who, everything?] of those that wait,
+                asked: {}            # and who has been asked to give it back
+            }
+        }
+        page.bases[key] := true
+        append(self.bases[key].queue, r)
+        if length(self.bases[key].queue) == 1 { self.go_on(self.bases[key]) }
+        return none
+    }
+
+    proc is_over(base, r) {
+        base.queue := [one for one in base.queue if one.no != r.no or one.who != r.who]
+        return none
+    }
+
+    # It is not open any more, or has never been.
+    proc less(who) {
+        if has_key(self.pages, who) { self.pages[who].much -= 1 }
+        return none
+    }
+
+    # Do what the requests for this database want, as far as that is possible now.
+    proc go_on(base) {
+        loop length(base.queue) > 0 {
+            alloc r := base.queue[0]
+            if r.state == "" and not self.begins(base, r) { continue }
+            if r.state == "asking" {
+                if length([1 for id in r.waits if has_key(base.conns, id)]) > 0 { return none }
+                r.state := "blocked"
+                if length(base.conns) > 0 { self.tell(r.who, ["blocked", r.no, r.old, r.new]) }
+            }
+            if r.state != "blocked" or length(base.conns) > 0 { return none }
+            if r.kind == "delete" {
+                self.erase(base.tape)
+                base.tape := none
+                base.pieces := none
+                self.is_over(base, r)
+                self.less(r.who)
+                self.tell(r.who, ["deleted", r.no, r.old])
+                continue
+            }
+            alloc pieces := self.pieces_for(base, r)
+            if pieces[0] { continue }
+            r.state := "changing"
+            base.conns[f"{r.who} {r.no}"] := {who: r.who, no: r.no}
+            base.rights := only(r.who)
+            self.tell(r.who, ["upgrade", r.no, r.old, r.new, base.tape.seq, base.tape.id, pieces[1], base.tape.size, self.left(base.place)])
+            return none
+        }
+        if length(base.conns) == 0 {
+            if base.tape != none { tapes.shut(base.tape) }
+            dict_delete(self.bases, base.key)
+            self.note_open(base.place)
+        }
+        return none
+    }
+
+    # The first look at a request. False when that was all.
+    proc begins(base, r) {
+        if base.tape == none { self.load(base) }
+        if base.tape.trouble != "" {
+            alloc newer := base.tape
+            base.tape := none
+            self.fails(base, r, BROKEN)
+            return false
+        }
+        r.old := base.tape.version
+        if r.kind == "open" {
+            r.new := r.version ?? u.max(r.old, 1)
+            if r.new < r.old or r.new < 1 {
+                self.fails(base, r, ["VersionError", f"The requested version ({r.new}) is less than the existing version ({r.old})."])
+                return false
+            }
+            if r.new == r.old {
+                alloc pieces := self.pieces_for(base, r)
+                if pieces[0] { return false }
+                alloc free := length([who for who in base.rights if who != r.who]) == 0 and length(base.wants) == 0
+                if free { base.rights := only(r.who) }
+                base.conns[f"{r.who} {r.no}"] := {who: r.who, no: r.no}
+                self.is_over(base, r)
+                self.note_open(base.place)
+                self.tell(r.who, ["opened", r.no, r.old, base.tape.seq, base.tape.id, pieces[1], free, base.tape.size, self.left(base.place)])
+                return false
+            }
+        }
+        r.state := "asking"
+        for id, conn in base.conns { r.waits[id] := true }
+        for _, conn in {**base.conns} { self.tell(conn.who, ["change", conn.no, r.old, r.new]) }
+        return true
+    }
+
+    proc fails(base, r, why) {
+        self.is_over(base, r)
+        self.less(r.who)
+        self.tell(r.who, ["failed", r.no, *why])
+        return none
+    }
+
+    # [has that failed?, what the page needs to have the database: all pieces, or none when it has them].
+    proc pieces_for(base, r) {
+        if self.is_open_by(base, r.who) or r.id == base.tape.id and r.seq == base.tape.seq { return [false, none] }
+        alloc pieces := base.pieces ?? tapes.pieces_of(base.tape)
+        base.pieces := none
+        if pieces == none {
+            self.fails(base, r, BROKEN)
+            return [true, none]
+        }
+        return [false, pieces]
+    }
+
+    proc close(who, page, id) {
+        for _, base in self.of_page(page) {
+            if has_key(base.conns, id) {
+                self.disconnect(base, id)
+                self.go_on(base)
+            }
+        }
+        return none
+    }
+
+    proc disconnect(base, id) {
+        alloc conn := base.conns[id]
+        dict_delete(base.conns, id)
+        self.less(conn.who)
+        if length(base.queue) > 0 and base.queue[0].state == "changing" and f"{base.queue[0].who} {base.queue[0].no}" == id {
+            # it was to get another version, and that has come to nothing
+            self.is_over(base, base.queue[0])
+        }
+        if not self.is_open_by(base, conn.who) {
+            self.take_back(base, conn.who)
+            base.wants := [one for one in base.wants if one[0] != conn.who]
+            self.grant(base)
+        }
+        return none
+    }
+
+    # --- transactions ---------------------------------------------------------------------------
+
+    proc take_back(base, who) {
+        for all in [base.rights, base.asked] { if has_key(all, who) { dict_delete(all, who) } }
+        return none
+    }
+
+    # Let those begin that wait, in their order.
+    proc grant(base) {
+        loop length(base.wants) > 0 {
+            alloc [who, all] := base.wants[0]
+            alloc others := [one for one, everything in base.rights if one != who and (all or everything)]
+            if length(others) > 0 {
+                for one in others {
+                    if not has_key(base.asked, one) {
+                        base.asked[one] := true
+                        self.tell(one, ["yield", base.name])
+                    }
+                }
+                return none
+            }
+            list_pop(base.wants, 0)
+            base.rights[who] := all or has_key(base.rights, who) and base.rights[who]
+            self.tell(who, ["yours", base.name, base.rights[who]])
+        }
+        return none
+    }
+
+    proc commit(who, page, args) {
+        alloc [no, name, conn, sure, version, whole, bytes] := args
+        alloc base := self.base_of(who, page, name)
+        if base == none or not has_key(base.conns, f"{who} {conn}") or not has_key(base.rights, who) or not base.rights[who] {
+            self.tell(who, ["refused", no, "AbortError", "The connection was closed."])
+            return none
+        }
+        # the version only changes for the one that was asked to change it
+        alloc changes := length(base.queue) > 0 and base.queue[0].state == "changing" and base.queue[0].who == who
+        if version != none and (not changes or base.queue[0].no != conn or base.queue[0].new != version) or version == none and changes {
+            self.tell(who, ["refused", no, "AbortError", "The transaction was aborted, so the request cannot be fulfilled."])
+            return none
+        }
+        alloc tape := base.tape
+        alloc before := counted(tape)
+        alloc after := u.max(LEAST, (whole or not tapes.is_there(tape) ? length(base.place) + length(name) + 200 : tape.size) + length(bytes) + tapes.BEFORE)
+        if not self.has_room(base.place, after - before) {
+            self.tell(who, ["refused", no, *FULL])
+            return none
+        }
+        if self.dir != "" and not tapes.is_there(tape) { self.make_place(base.place) }
+        if not self.may_write() or not tapes.add(tape, version ?? tape.version, bytes, whole, sure) {
+            self.tell(who, ["refused", no, "UnknownError", "Internal error committing transaction."])
+            return none
+        }
+        if self.dir == "" { self.kept[base.key] := tape }
+        base.pieces := none
+        self.grows(base.place, counted(tape) - before)
+        if not self.places[self.home_of(base.place)].open { self.note_open(base.place) }
+        self.tell(who, ["done", no, tape.seq, tape.size, self.left(base.place)])
+        alloc told := only(who)
+        for _, one in base.conns {
+            if not has_key(told, one.who) {
+                told[one.who] := true
+                self.tell(one.who, ["changed", name, tape.seq, bytes, whole])
+            }
+        }
+        if changes {
+            self.is_over(base, base.queue[0])
+            self.go_on(base)
+        }
+        return none
+    }
+
+    # --- what there is, and how much ---------------------------------------------------------------
+
+    proc folder(place) { return f"{self.dir}/{profile.owner_sum(place)}{crypto.sha256_hex(place)[:32]}" }
+    proc home_of(place) { return self.dir == "" ? place : self.folder(place) }
+    proc file_of(place, name) { return self.dir == "" ? "" : f"{self.folder(place)}/{crypto.sha256_hex(name)[:32]}.db" }
+
+    proc load(base) {
+        if has_key(self.kept, base.key) {
+            base.tape := self.kept[base.key]
+            return none
+        }
+        alloc path := self.file_of(base.place, base.name)
+        alloc got := path == "" ? none : tapes.read(path, true)
+        if got != none and got[0].trouble == "" and (got[0].place != base.place or got[0].name != base.name) { got := none }
+        base.tape := got == none ? tapes.new_tape(path, base.place, base.name) : got[0]
+        base.pieces := got == none ? none : got[1]
+        return none
+    }
+
+    proc erase(tape) {
+        if tapes.is_there(tape) {
+            alloc n := counted(tape)
+            if self.may_write() { tapes.remove(tape) }
+            self.grows(tape.place, -n)
+        }
+        if has_key(self.kept, tape.place + "\0" + tape.name) { dict_delete(self.kept, tape.place + "\0" + tape.name) }
+        return none
+    }
+
+    # [name, version] of all databases of a place, in the order of their names.
+    proc names(place) {
+        alloc out := []
+        if self.dir == "" {
+            for _, tape in self.kept { if tape.place == place { append(out, [tape.name, tape.version]) } }
+        } else {
+            alloc folder := self.folder(place)
+            alloc list := []
+            try { list := read_dir(folder) } except e { }
+            for file in list {
+                if not u.ends_with(file, ".db") { continue }
+                alloc got := tapes.read(f"{folder}/{file}", false)
+                if got != none and got[0].trouble == "" and got[0].place == place and tapes.is_there(got[0]) and self.file_of(place, got[0].name) == f"{folder}/{file}" {
+                    append(out, [got[0].name, got[0].version])
+                }
+            }
+        }
+        return out
+    }
+
+    proc used(place) {
+        alloc home := self.home_of(place)
+        return has_key(self.places, home) ? self.places[home].used : 0
+    }
+
+    proc left(place) { return u.max(0, EACH - self.used(place)) }
+
+    proc grows(place, by) {
+        alloc home := self.home_of(place)
+        if not has_key(self.places, home) { self.places[home] := {used: 0, last: time_ms(), open: false} }
+        self.places[home].used += by
+        return none
+    }
+
+    # Is a database of this place open? Then it stays, whatever else needs room.
+    proc note_open(place) {
+        alloc home := self.home_of(place)
+        if not has_key(self.places, home) { return none }
+        alloc now := time_ms()           # time of day: it is kept on the disk
+        alloc about := self.places[home]
+        about.open := length([1 for _, base in self.bases if base.place == place]) > 0
+        if about.open and self.dir != "" and (now - about.last > HOUR or now < about.last) { self.make_place(place) }
+        about.last := now
+        return none
+    }
+
+    # The folder of a place. The file "origin" says whose it is, and when somebody has been there.
+    proc make_place(place) {
+        try {
+            alloc folder := self.folder(place)
+            make_dir(folder)
+            alloc h := file_open(folder + "/origin", "wb", 0o600)
+            file_write(h, string_bytes(place + "\n"))
+            file_close(h)
+        } except e { }
+        return none
+    }
+
+    # May this place have so many bytes more? Those that nobody has open and that were not used
+    # for longest go for it.
+    proc has_room(place, more) {
+        if more <= 0 { return true }
+        if self.used(place) + more > EACH { return false }
+        alloc mine := self.home_of(place)
+        if self.dir != "" {
+            alloc owner := mine[:length(self.dir) + 18]
+            if not self.make_room([home for home in self.places if u.starts_with(home, owner)], mine, more, OWN) { return false }
+        }
+        return self.make_room(dict_keys(self.places), mine, more, self.dir == "" ? IN_MEMORY : ALL)
+    }
+
+    proc make_room(homes, mine, more, most) {
+        alloc total := more
+        for home in homes { total += self.places[home].used }
+        loop total > most {
+            alloc oldest := none
+            for home in homes {
+                if home == mine or not has_key(self.places, home) or self.places[home].open or self.places[home].used == 0 { continue }
+                if oldest == none or self.places[home].last < self.places[oldest].last { oldest := home }
+            }
+            if oldest == none { return false }
+            total -= self.places[oldest].used
+            self.remove_place(oldest)
+        }
+        return true
+    }
+
+    proc remove_place(home) {
+        if self.dir == "" {
+            for key in dict_keys(self.kept) { if self.kept[key].place == home { dict_delete(self.kept, key) } }
+        } elif self.may_write() {
+            try { files.remove_tree(home) } except e { }
+        }
+        dict_delete(self.places, home)
+        return none
+    }
+
+    # What is on the disk when we begin.
+    proc look_around() {
+        alloc all := []
+        try { all := read_dir(self.dir) } except e { }
+        for name in all {
+            alloc home := f"{self.dir}/{name}"
+            if not is_dir(home) { continue }
+            try {
+                alloc about := {used: 0, last: 0, open: false}
+                for file in read_dir(home) {
+                    if file == "origin" { about.last := file_mtime(f"{home}/{file}") }
+                    if u.ends_with(file, ".new") { file_remove(f"{home}/{file}") }      # nobody has finished it
+                    if u.ends_with(file, ".db") { about.used += u.max(LEAST, file_size(f"{home}/{file}")) }
+                }
+                self.places[home] := about
+            } except e { }
+        }
+        return none
+    }
+
+    proc shut() { for _, base in self.bases { if base.tape != none { tapes.shut(base.tape) } } }
+
+    # The user wants all of it forgotten.
+    proc forget() {
+        alloc told := self.pages
+        self.shut()
+        self.bases := {}
+        self.kept := {}
+        self.pages := {}
+        alloc good := true
+        if self.dir != "" {
+            for home in dict_keys(self.places) {
+                try { files.remove_tree(home) } except e { good := false }
+            }
+        }
+        self.places := {}
+        for who in told { self.tell(who, ["lost"]) }
+        return good
+    }
+}
+
+proc is_sound(verb, args) { return has_key(SHAPES, verb) and link.looks([verb, *args], SHAPES[verb]) }
+
+proc only(who) {
+    alloc out := {}
+    out[who] := true
+    return out
+}
+
+# What a tape counts for.
+proc counted(tape) { return tapes.is_there(tape) ? u.max(LEAST, tape.size) : 0 }

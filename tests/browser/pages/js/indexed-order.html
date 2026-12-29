@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<title>IndexedDB: what happens in which order</title>
+<script>
+// Each case is a page of its own as far as the database goes; what it hears is printed in the order in which it came
+let lines = []
+const say = (...a) => lines.push(a.map(v => typeof v == "string" ? v : v === undefined ? "undefined" : v instanceof DOMException ? v.name + " (" + v.message + ")" : JSON.stringify(v)).join(" "))
+const NAMES = new Map
+const name = (o, as) => (NAMES.set(o, as), o)
+const called = o => o === null ? "null" : NAMES.get(o) || Object.prototype.toString.call(o)
+function hear(o, as, stop) {
+    name(o, as)
+    for (const type of ["success", "error", "abort", "complete", "blocked", "upgradeneeded", "versionchange", "close"]) o.addEventListener(type, e => {
+        say(as + " hears " + type + (e.target == o ? "" : " of " + called(e.target)) + (e.bubbles ? " ^" : "") + (e.cancelable ? " x" : "") + (e.constructor == Event ? "" : " " + e.constructor.name + " " + e.oldVersion + ">" + e.newVersion) + " phase " + e.eventPhase + (o instanceof IDBRequest && type != "blocked" ? " " + o.readyState + (o.error ? " " + o.error.name : "") : ""))
+        if (type == "error" && stop) e.preventDefault()
+    })
+    return o
+}
+const wait = ms => new Promise(yes => setTimeout(yes, ms))
+const until = (o, ...types) => new Promise(yes => types.forEach(t => o.addEventListener(t, yes)))
+const cases = {
+    async "a database that is new"(db) {
+        const r = hear(indexedDB.open(db, 2), "open")
+        say(r.readyState, called(r.source), called(r.transaction))
+        r.onupgradeneeded = e => {
+            const d = hear(r.result, "db"), t = hear(r.transaction, "change")
+            say("in upgradeneeded", d.version, t.mode, r.readyState, [...d.objectStoreNames])
+            const s = d.createObjectStore("s")
+            hear(s.put(1, 1), "put 1"); hear(s.put(2, 2), "put 2")
+            Promise.resolve().then(() => { say("a promise"); hear(s.put(3, 3), "put 3") })
+        }
+        await until(r, "success"); say(called(r.transaction)); await wait(20); r.result.close()
+    },
+    async "a request after a request"(db, d) {
+        const t = hear(d.transaction("s", "readwrite"), "t"), s = t.objectStore("s")
+        const r = hear(s.put("x", 1), "one")
+        r.onsuccess = () => { say("handler", r.result); const q = hear(s.get(1), "two"); q.onsuccess = () => { say("value", q.result); Promise.resolve().then(() => Promise.resolve()).then(() => hear(s.count(), "three")) } }
+        await until(t, "complete")
+    },
+    async "one that fails and is let pass"(db, d) {
+        const t = hear(d.transaction("s", "readwrite"), "t"), s = t.objectStore("s")
+        s.put("x", 1); hear(s.add("y", 1), "add", true); const r = hear(s.get(1), "get")
+        await until(t, "complete"); say(r.result, t.error)
+    },
+    async "one that fails"(db, d) {
+        hear(d, "db")
+        const t = hear(d.transaction("s", "readwrite"), "t"), s = t.objectStore("s")
+        hear(s.put("x", 1), "put"); hear(s.add("y", 1), "add"); hear(s.get(1), "get"); hear(s.get(2), "get 2")
+        await until(t, "abort"); say(t.error); await wait(20)
+        const q = d.transaction("s").objectStore("s").get(1); await until(q, "success"); say(q.result)
+    },
+    async "stopped by its handler"(db, d) {
+        const t = hear(d.transaction("s", "readwrite"), "t"), s = t.objectStore("s")
+        const r = hear(s.add("y", 1), "add"); hear(s.add("z", 1), "add 2"); t.onerror = e => { say("onerror", e.target.error); e.preventDefault() }
+        await until(t, "complete")
+    },
+    async "a script that aborts"(db, d) {
+        hear(d, "db")
+        const t = hear(d.transaction("s", "readwrite"), "t"), s = t.objectStore("s")
+        const a = hear(s.put("x", 1), "put"); hear(s.get(1), "get")
+        a.onsuccess = () => { t.abort(); say("aborted", t.error, a.readyState); try { s.get(1) } catch (e) { say(e) } }
+        await until(t, "abort"); say(t.error)
+    },
+    async "aborted at once"(db, d) {
+        const t = hear(d.transaction("s", "readwrite"), "t"), s = t.objectStore("s")
+        const r = hear(s.put("x", 1), "put"); t.abort(); say(r.readyState, r.error); try { say(r.result) } catch (e) { say(e) }
+        await until(t, "abort"); say(r.error)
+    },
+    async "aborted with nothing in it"(db, d) { const t = hear(d.transaction("s", "readwrite"), "t"); t.abort(); say("after"); await until(t, "abort") },
+    async "nothing asked"(db, d) {
+        const t = hear(d.transaction("s"), "t"), u = hear(d.transaction("s", "readwrite"), "u")
+        hear(u.objectStore("s").get(1), "get")
+        await until(u, "complete")
+    },
+    async "a handler that throws"(db, d) {
+        window.onerror = m => { say("window", m); return true }
+        const t = hear(d.transaction("s", "readwrite"), "t"), s = t.objectStore("s"), r = hear(s.put("x", 1), "put")
+        hear(s.get(1), "get")
+        r.onsuccess = () => { throw new Error("oops") }
+        await until(t, "abort"); say(t.error)
+    },
+    async "a handler of an error that throws"(db, d) {
+        window.onerror = m => { say("window", m); return true }
+        const t = hear(d.transaction("s", "readwrite"), "t"), s = t.objectStore("s")
+        s.put(1, 1); const r = hear(s.add("x", 1), "add"); r.onerror = e => { e.preventDefault(); throw new Error("oops") }
+        await until(t, "abort"); say(t.error)
+    },
+    async "commit()"(db, d) {
+        const t = hear(d.transaction("s", "readwrite"), "t"), s = t.objectStore("s")
+        hear(s.put("x", 1), "put"); hear(s.get(1), "get"); t.commit(); try { s.get(1) } catch (e) { say(e) }
+        await until(t, "complete")
+    },
+    async "commit() and one that fails"(db, d) {
+        const t = hear(d.transaction("s", "readwrite"), "t"), s = t.objectStore("s")
+        hear(s.put("x", 1), "put"); hear(s.add("x", 1), "add", true); t.commit()
+        await until(t, "complete", "abort"); say(t.error)
+    },
+    async "those that write wait for each other"(db, d) {
+        // Which of two that may run at once comes first is not said anywhere: only who has to wait for whom is printed
+        const list = [], first = {}, last = {}; let at = 0
+        const all = [["r1", "s", "readonly"], ["r2", "s", "readonly"], ["w1", "s", "readwrite"], ["r3", "s", "readonly"], ["o1", "t", "readwrite"], ["w2", ["s", "t"], "readwrite"], ["o2", "t", "readonly"]]
+        for (const [as, stores, mode] of all) {
+            const t = d.transaction(stores, mode), s = t.objectStore([].concat(stores)[0]); list.push(until(t, "complete"))
+            let n = 0; const go = () => { if (n++ < 4) s.get(1).onsuccess = () => { first[as] = first[as] || ++at; last[as] = ++at; go() } }; go(); t.oncomplete = () => last[as] = ++at
+        }
+        await Promise.all(list)
+        for (const [i, [a, of, how]] of all.entries()) for (const [b, on, way] of all.slice(i + 1)) if ([].concat(of).some(s => [].concat(on).includes(s)) && (how == "readwrite" || way == "readwrite")) say(b, last[a] < first[b] ? "waits for" : "does not wait for", a)
+    },
+    async "another version"(db, d) {
+        hear(d, "db")
+        d.onversionchange = () => { say("asked to close"); d.close() }
+        const r = hear(indexedDB.open(db, 5), "open")
+        r.onupgradeneeded = () => { r.transaction.objectStore("s"); r.result.deleteObjectStore("t") }
+        await until(r, "success"); say(r.result.version, [...r.result.objectStoreNames]); r.result.close()
+    },
+    async "another version, and nobody closes"(db, d) {
+        hear(d, "db")
+        const r = hear(indexedDB.open(db, 5), "open")
+        await until(r, "blocked"); say("still open"); const t = d.transaction("s"); hear(t.objectStore("s").get(1), "get"); hear(t, "t"); d.close(); say("closed")
+        await until(r, "success"); r.result.close()
+    },
+    async "an older version"(db, d) { const r = hear(indexedDB.open(db, 1), "open"); await until(r, "error"); say(r.error); const q = hear(indexedDB.open(db), "again"); await until(q, "success"); say(q.result.version); q.result.close(); d.close(); const v = hear(indexedDB.open(db, 3), "three"); await until(v, "success"); v.result.close(); const w = hear(indexedDB.open(db, 2), "two"); await until(w, "error"); say(w.error); try { w.result } catch (e) { say(e) } },
+    async "a change that is aborted"(db, d) {
+        d.close()
+        const r = hear(indexedDB.open(db, 7), "open"); let was, store, made, index
+        r.onupgradeneeded = () => {
+            const e = hear(r.result, "db"), t = hear(r.transaction, "change"); was = e; store = t.objectStore("s"); made = e.createObjectStore("new"); index = store.createIndex("i", "a"); store.name = "renamed"; e.deleteObjectStore("t")
+            say(e.version, [...e.objectStoreNames], [...t.objectStoreNames], [...store.indexNames]); hear(store.put(1, 1), "put"); t.abort(); say(e.version, [...e.objectStoreNames], [...store.indexNames], store.name, made.name, index.name)
+            try { store.get(1) } catch (e) { say(e) }
+            try { made.get(1) } catch (e) { say(e) }
+            try { e.transaction("s") } catch (e) { say(e) }
+        }
+        await until(r, "error"); say(r.error, called(r.transaction)); try { r.result } catch (e) { say(e) }
+        say(was.version, [...was.objectStoreNames], store.name); try { was.transaction("s") } catch (e) { say(e) }
+        say(...(await indexedDB.databases()).filter(o => o.name == db).map(o => o.version))
+    },
+    async "a new one that is aborted"(db, d) {
+        const r = hear(indexedDB.open(db + "-b", 7), "open")
+        r.onupgradeneeded = () => { r.result.createObjectStore("s"); r.transaction.abort(); say(r.result.version, [...r.result.objectStoreNames]) }
+        await until(r, "error"); say((await indexedDB.databases()).filter(o => o.name == db + "-b"))
+    },
+    async "closed while it changes"(db, d) {
+        d.close(); const r = hear(indexedDB.open(db, 7), "open")
+        r.onupgradeneeded = () => { hear(r.transaction, "change"); const s = r.result.createObjectStore("u"); r.result.close(); hear(s.put(1, 1), "put") }
+        await until(r, "success", "error"); say(r.error)
+    },
+    async "a unique index that does not fit"(db, d) {
+        d.close(); const r = hear(indexedDB.open(db, 7), "open")
+        r.onupgradeneeded = () => { const t = hear(r.transaction, "change"), s = r.result.createObjectStore("u"); hear(s.put({ a: 1 }, 1), "put"); hear(s.put({ a: 1 }, 2), "put 2"); s.createIndex("i", "a", { unique: true }); hear(s.get(1), "get") }
+        await until(r, "success", "error"); say(r.error)
+    },
+    async "deleted"(db, d) {
+        hear(d, "db"); d.onversionchange = e => { say("asked", e.newVersion); d.close() }
+        const r = hear(indexedDB.deleteDatabase(db), "delete"), q = hear(indexedDB.open(db, 4), "open")
+        await until(r, "success"); say(r.result, called(r.source), called(r.transaction)); await until(q, "success"); say([...q.result.objectStoreNames]); q.result.close()
+        const n = hear(indexedDB.deleteDatabase(db + "none"), "none"); await until(n, "success")
+    },
+    async "deleted, and nobody closes"(db, d) { hear(d, "db"); const r = hear(indexedDB.deleteDatabase(db), "delete"); await until(r, "blocked"); await wait(20); d.close(); await until(r, "success") },
+    async "many ask at once"(db, d) {
+        d.close(); const all = [[db, 4], [db], [db, 6], [db, 6], [db, 5]].map(([n, v], i) => { const r = hear(indexedDB.open(n, v), "r" + i); r.addEventListener("success", () => { hear(r.result, "d" + i); r.result.onversionchange = () => r.result.close() }); return until(r, "success", "error") })
+        await Promise.all(all)
+    },
+    async "a cursor goes on"(db, d) {
+        const t = hear(d.transaction("s", "readwrite"), "t"), s = t.objectStore("s"); for (let i = 0; i < 4; i++) s.put("v" + i, i)
+        const r = s.openCursor(); NAMES.set(r, "cursor"); r.onsuccess = () => { const c = r.result; say(r.readyState, c && c.key); if (!c) return; if (c.key == 1) { hear(c.update("new"), "update"); hear(c.delete(), "delete") } c.continue(); say(r.readyState, c.key); try { say(c.value) } catch (e) { say(e) } }
+        await until(t, "complete"); say(r.result)
+    },
+    async "events with nobody's name"(db, d) {
+        const t = d.transaction("s", "readwrite"), s = t.objectStore("s"), r = s.add(1, 1)
+        for (const [o, as] of [[r, "request"], [t, "transaction"], [d, "database"]]) for (const c of [true, false]) o.addEventListener("success", e => say(as, c ? "down" : "up", e.eventPhase, e.composedPath().map(called).length), c)
+        const q = s.add(1, 1); for (const [o, as] of [[q, "request"], [t, "transaction"], [d, "database"]]) for (const c of [true, false]) o.addEventListener("error", e => { say(as, c ? "down" : "up", e.eventPhase, e.composedPath().length); e.preventDefault() }, c)
+        await until(t, "complete")
+    },
+    async "promises between listeners"(db, d) {
+        const t = d.transaction("s", "readwrite"), r = t.objectStore("s").put(1, 1)
+        for (const i of [1, 2]) r.addEventListener("success", () => { say("listener", i); Promise.resolve().then(() => say("promise", i)) })
+        t.addEventListener("success", () => say("transaction"), true); await until(t, "complete")
+    }
+}
+;(async () => {
+    let n = 0
+    const only = new URLSearchParams(location.search).get("only")
+    for (const [what, f] of Object.entries(cases)) {
+        if (only && !what.includes(only)) continue
+        lines = []; window.onerror = null
+        const db = "order-" + n++
+        indexedDB.deleteDatabase(db)
+        let d
+        if (f.length > 1) { const r = indexedDB.open(db, 3); r.onupgradeneeded = () => { r.result.createObjectStore("s"); r.result.createObjectStore("t") }; await until(r, "success"); d = r.result }
+        console.log("--- " + what)
+        try { await Promise.race([f(db, d), wait(3000).then(() => say("NEVER ENDS"))]) } catch (e) { say("threw", String(e)) }
+        await wait(10)
+        console.log(lines.join("\n"))
+        if (d) d.close()
+        indexedDB.deleteDatabase(db)
+    }
+    console.log("END")
+})()
+</script>

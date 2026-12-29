@@ -1,0 +1,325 @@
+;;;omg
+
+# tools/browser/keeper.omg
+#
+# Who keeps the databases of pages (stores.omg). Every window is a program of
+# its own (docs/adr/0041), and several can have the same database open. So
+# those that are kept on the disk have a process for themselves, the keeper: the first window that needs it
+# starts it, all of them talk to it, and it ends with the last one. No other process
+# touches the files. What is only held in memory, as in private windows, is kept here in the browser.
+#
+# There must not be two keepers for one folder. A keeper begins by making the
+# file `keeper.N` in there, with the next number N: of two that try the
+# system lets one have it. The highest number counts, so it stays there when the keeper has ended, and the next
+# one removes it when it has made its own. In the file is where to find the
+# keeper: a port of this computer and a secret, without which it hears nobody. Before each piece that it writes a
+# keeper looks whether there is a file with a higher number; then others have taken it for dead,
+# and it ends.
+#
+# When a keeper is killed its windows tell their pages that their databases are
+# closed (the event "close"), and start another one when a page wants one again. On the disk is what
+# had been written until then, whole transactions.
+#
+#   window -> keeper   ["page", who, place, verb, args]   ["gone", who]   ["forget"]
+#   keeper -> window   ["hello", VERSION]   ["to", who, message]   ["forgotten", did that work?]
+
+import "door.omg" as door
+import "link.omg" as link
+import "stores.omg" as stores
+import "util.omg" as u
+import "std/bytes" as bytes
+
+alloc VERSION := 1
+alloc FILE := "keeper."
+alloc PATIENCE := 10000              # ms for a keeper to come, or to answer
+alloc ALONE := 10000                 # ms that a keeper waits for its first window
+
+# --- the process -----------------------------------------------------------------------------------
+
+# The keeper with the highest number in this folder: [number, port, secret], 0 for none. The
+# port is 0 when it has not written it yet.
+proc highest(dir) {
+    alloc best := 0
+    try {
+        for name in read_dir(dir) {
+            if u.starts_with(name, FILE) { best := u.max(best, u.to_int(name[length(FILE):], 0)) }
+        }
+    } except e { }
+    if best == 0 { return [0, 0, none] }
+    try {
+        alloc h := file_open(f"{dir}/{FILE}{best}", "r")
+        alloc words := u.words(file_read(h, 200))
+        file_close(h)
+        alloc secret := bytes.from_hex(words[1])
+        if words[2] == "." and length(secret) == door.SECRET { return [best, u.to_int(words[0], 0), secret] }
+    } except e { }
+    return [best, 0, none]
+}
+
+# This process is the keeper for `dir`, unless another one was faster. `dead` is the number of the last one,
+# which does not answer.
+proc serve(dir, dead) {
+    make_dir(dir)
+    try { chmod(dir, 0o700) } except e { }
+    alloc number := highest(dir)[0] + 1
+    if number != dead + 1 { return none }
+    alloc listening := tcp_listen("127.0.0.1", 0)
+    alloc secret := random_bytes(door.SECRET)
+    alloc h := none
+    try { h := file_open(f"{dir}/{FILE}{number}", "xb", 0o600) } except e { return none }
+    file_write(h, string_bytes(f"{u.split(tcp_local(listening), ":")[1]} {bytes.to_hex(secret)} .\n"))
+    file_close(h)
+    if highest(dir)[0] != number { return none }
+    for name in read_dir(dir) {
+        if u.starts_with(name, FILE) and name != f"{FILE}{number}" { try { file_remove(f"{dir}/{name}") } except e { } }
+    }
+    emit "ready"                     # (the window that has started us waits for a sign)
+    alloc clients := {}
+    alloc is_last := true
+    proc tell(who, message) {
+        alloc [client, page] := u.split(who, "/")
+        if has_key(clients, client) { clients[client].send(["to", page, message]) }
+    }
+    proc may_write() {
+        is_last := is_last and not file_exists(f"{dir}/{FILE}{number + 1}")
+        return is_last
+    }
+    alloc all := stores.Stores(dir, tell, may_write)
+    alloc coming := []               # who has connected and not said the secret yet: [handle, what was said, since when]
+    alloc count := 0
+    alloc since := clock_ms()
+    loop is_last and (length(clients) > 0 or length(coming) > 0 or count == 0 and clock_ms() - since < ALONE) {
+        alloc ready := tcp_poll([listening, *[c[0] for c in coming], *[line.from for _, line in clients]], [line.to for _, line in clients if line.is_full()], length(clients) > 0 and length(coming) == 0 ? 1000 : 200)[0]
+        if listening in ready and length(coming) < door.AT_ONCE {
+            try {
+                alloc one := tcp_accept(listening)
+                tcp_nonblocking(one, true)
+                append(coming, [one, [], clock_ms()])
+            } except e { }
+        }
+        alloc stay := []
+        for c in coming {
+            if c[0] in ready {
+                alloc b := to_bytes([])
+                try { b := tcp_read(c[0], door.SECRET - length(c[1])) } except e { }
+                c[1] := [*c[1], *b]
+                if length(b) == 0 { c[2] := -door.PATIENCE }
+                if length(c[1]) == door.SECRET and door.is_same(c[1], secret) {
+                    count += 1
+                    clients[f"{count}"] := link.Link(c[0], c[0])
+                    clients[f"{count}"].send(["hello", VERSION])
+                    continue
+                }
+            }
+            if length(c[1]) < door.SECRET and clock_ms() - c[2] < door.PATIENCE { append(stay, c) } else { try { tcp_close(c[0]) } except e { } }
+        }
+        coming := stay
+        for client in dict_keys(clients) {
+            alloc line := clients[client]
+            line.flush()
+            for m in line.take() {
+                match m[0] {
+                    case "page" { if link.looks(m, "sssl") { all.hear(f"{client}/{m[1]}", m[2], m[3], m[4]) } }
+                    case "gone" { if link.looks(m, "s") { all.gone(f"{client}/{m[1]}") } }
+                    case "forget" { line.send(["forgotten", all.forget()]) }
+                }
+            }
+            if not line.open {
+                dict_delete(clients, client)
+                line.close()
+                for who in dict_keys(all.pages) { if u.starts_with(who, client + "/") { all.gone(who) } }
+            }
+        }
+    }
+    all.shut()
+    return none
+}
+
+# --- a window's end ---------------------------------------------------------------------------------
+
+alloc dir := ""                      # where they are kept, "" when nothing is
+alloc command := []                  # how to start the browser
+alloc here := none                   # those in memory
+alloc line := none                   # to the keeper: none, or a Link that has said hello or not (`met`)
+alloc met := false
+alloc number := 0                    # which keeper that is
+alloc begun := none                  # one that we have started: {process, stdout}
+alloc since := 0                     # when the search for one began
+alloc looked := 0
+alloc waiting := []                  # what it is to hear when it is there
+alloc users := {}                    # number of a page -> [page, is it the keeper that it talks to?]
+alloc forgot := none                 # what the keeper has said of forgetting
+
+# `folder` is that of the profile, or "". `stirs` is called when a page hears something.
+proc begin(folder, how, stirs) {
+    stirred := stirs
+    dir := folder == "" ? "" : folder + "/databases"
+    command := how
+    here := stores.Stores("", to_page, proc() { return true })
+    return none
+}
+
+alloc stirred := none
+
+proc to_page(who, message) {
+    stirred()
+    if has_key(users, who) and users[who][0].process != none { users[who][0].link.send(["shelf", message[0], message[1:]]) }
+    return none
+}
+
+# A page has said something of its databases. False when that was nonsense. `lasting`: is it to be kept?
+proc hear(page, place, lasting, verb, args) {
+    if here == none { return true }
+    if not stores.is_sound(verb, args) { return false }
+    alloc who := f"{page.no}"
+    if not has_key(users, who) { users[who] := [page, lasting and dir != ""] }
+    if not users[who][1] { return here.hear(who, place, verb, args) }
+    append(waiting, ["page", who, place, verb, args])
+    if line == none and begun == none { seek() }
+    go_on()
+    return true
+}
+
+# Look for the keeper, and start one when there is none.
+proc seek() {
+    since := clock_ms()
+    alloc [found, port, secret] := highest(dir)
+    loop found != 0 and port == 0 and clock_ms() - since < 200 {
+        # one is just writing where it is
+        sleep_ms(10)
+        [found, port, secret] := highest(dir)
+    }
+    number := found
+    if port != 0 and enter(port, secret) { return none }
+    start(found)
+}
+
+proc enter(port, secret) {
+    try {
+        alloc h := tcp_connect("127.0.0.1", port)
+        alloc sent := 0
+        loop sent < length(secret) { sent += tcp_write(h, secret, sent) }
+        tcp_nonblocking(h, true)
+        line := link.Link(h, h)
+        met := false
+        return true
+    } except e { return false }
+}
+
+proc start(dead) {
+    try {
+        begun := process_start([*command, "--databases", dir, f"{dead}"], {stdin: "null", stdout: "pipe", stderr: "null", group: true})
+    } except e {
+        begun := none
+        lost()
+    }
+}
+
+# Hear the keeper, and go on looking for one. To be called again and again.
+proc tick() {
+    for who, one in users {
+        if one[0].process == none {
+            dict_delete(users, who)
+            if not one[1] { here.gone(who) } else {
+                waiting := [m for m in waiting if m[0] != "page" or m[1] != who]
+                if met { line.send(["gone", who]) }
+            }
+        }
+    }
+    if begun != none and clock_ms() - looked >= 5 {
+        looked := clock_ms()
+        alloc over := process_wait(begun.process, 0) != none
+        # has it come, or was another one faster?
+        alloc [found, port, secret] := highest(dir)
+        if found > number and port != 0 {
+            number := found
+            alloc old := begun
+            begun := none
+            try { tcp_close(old.stdout) } except e { }
+            if not enter(port, secret) { start(found) }
+        } elif over or clock_ms() - since > PATIENCE {
+            try { process_stop(begun.process, true) } except e { }
+            begun := none
+            lost()
+        }
+    }
+    go_on()
+    return none
+}
+
+proc go_on() {
+    if line == none { return none }
+    if met {
+        for m in waiting { line.send(m) }
+        waiting := []
+    }
+    line.flush()
+    for m in line.take() {
+        match m[0] {
+            case "hello" {
+                if m[1] == VERSION {
+                    met := true
+                    for one in waiting { line.send(one) }
+                    waiting := []
+                }
+            }
+            case "to" { to_page(m[1], m[2]) }
+            case "forgotten" { forgot := m[1] }
+        }
+    }
+    if line.open and (met or clock_ms() - since < PATIENCE) { return none }
+    # nobody is there, or not any more
+    line.close()
+    line := none
+    if met {
+        met := false
+        lost()
+    } else { start(number) }
+    return none
+}
+
+# What the pages had there is not open any more.
+proc lost() {
+    waiting := []
+    for who, one in {**users} {
+        if one[1] {
+            to_page(who, ["lost"])
+            dict_delete(users, who)
+        }
+    }
+    return none
+}
+
+# What to wait for: [to read from, to write to].
+proc handles() {
+    if line != none { return [[line.from], line.is_full() ? [line.to] : []] }
+    return [begun != none and not door.is_needed() ? [begun.stdout] : [], []]
+}
+
+# Everything goes, also what other windows have open. Is it gone?
+proc forget() {
+    if here != none { here.forget() }
+    users := {who: one for who, one in users if one[1]}
+    if dir == "" or not is_dir(dir) { return true }
+    forgot := none
+    append(waiting, ["forget"])
+    if line == none and begun == none { seek() }
+    alloc until := clock_ms() + PATIENCE
+    loop forgot == none and clock_ms() < until and (line != none or begun != none) {
+        tick()
+        alloc on := handles()
+        if forgot == none { tcp_poll(on[0], on[1], 20) }
+    }
+    return forgot == true
+}
+
+proc close() {
+    if line != none {
+        alloc until := clock_ms() + 2000
+        loop not line.flush() and clock_ms() < until { sleep_ms(5) }
+        line.close()
+    }
+    line := none
+    met := false
+    return none
+}

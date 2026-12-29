@@ -1,0 +1,224 @@
+;;;omg
+
+# tools/browser/tapes.omg
+#
+# The file of one database of indexed.omg, for stores.omg. It is a tape: what
+# each transaction has changed goes behind what is there, and nothing that is
+# written is changed again. What the changes are nobody here has to know.
+#
+#   omg-shelf 1                        the first line, with the version of this format
+#   PIECE [whose it is, its name, a random name]
+#   PIECE changes of the first transaction
+#   PIECE changes of the second one ...
+#
+# Each PIECE begins with 32 bytes: how many bytes follow (8, the lowest
+# first), its number (8), the version of the database after it (8), a sum of
+# what follows (4) and one of these 28 bytes (4). What follows is a value of
+# OMG (value_to_bytes).
+#
+# When a program or the whole machine stops while something is written, the
+# last piece is not whole. It does not count then, and the next one takes its
+# place: the database is as it was after some transaction. The same holds for
+# what comes behind a piece that the disk has spoiled.
+#
+# When much of a tape does not count any more, a transaction comes with all that
+# is in the database after it. That goes to a new file, which then gets the
+# name of the old one: a tape can always be read from its beginning.
+#
+# Without a path a tape is only held in memory.
+
+import "std/crypto" as crypto
+
+alloc FIRST := "omg-shelf "
+alloc HEAD := "omg-shelf 1\n"
+alloc BEFORE := 32                   # bytes in front of each piece
+
+proc number(b, at, n) {
+    alloc out := 0
+    for i in 0..n { out += b[at + i] << 8 * i }
+    return out
+}
+
+proc set_number(b, at, n, v) { for i in 0..n { b[at + i] := (v >> 8 * i) & 255 } }
+
+# One piece with its head.
+proc framed(seq, version, bytes) {
+    alloc n := length(bytes)
+    alloc out := bytes_repeat(0, BEFORE + n)
+    set_number(out, 0, 8, n)
+    set_number(out, 8, 8, seq)
+    set_number(out, 16, 8, version)
+    set_number(out, 24, 4, crypto.crc32(bytes))
+    set_number(out, 28, 4, crypto.crc32(out[:28]))
+    bytes_copy(bytes, 0, out, BEFORE, n)
+    return out
+}
+
+# What the 32 bytes at `at` say, [length, number, version, sum], or none when they are not whole.
+proc head_at(b, at) {
+    if at + BEFORE > length(b) or crypto.crc32(b[at:at + 28]) != number(b, at + 28, 4) { return none }
+    alloc n := number(b, at, 8)
+    return n < 0 ? none : [n, number(b, at + 8, 8), number(b, at + 16, 8), number(b, at + 24, 4)]
+}
+
+# A database that is still to be written. `room` is what the smallest one counts for.
+proc new_tape(path, place, name) {
+    return {
+        path: path, place: place, name: name,
+        id: list_join([hex(b) for b in random_bytes(8)], "-"),       # one of this name that comes later has another
+        version: 0,
+        seq: 0,                      # the number of the last piece; 0 when nothing is on the disk
+        size: 0,                     # where the next one goes
+        pieces: [],                  # all of them, without a path
+        handle: none,
+        trouble: ""                  # why it cannot be used: "newer"
+    }
+}
+
+proc is_there(tape) { return tape.seq > 0 }
+
+# What its first piece says.
+proc about(tape) { return framed(0, 0, value_to_bytes([tape.place, tape.name, tape.id])) }
+
+# The tape in this file with its pieces: [tape, [bytes ...]]. Without `pieces` only what it is, which reads
+# little; none when there is nothing that can be read.
+proc read(path, pieces) {
+    alloc h := none
+    try { h := file_open(path, "rb") } except e { return none }
+    alloc out := none
+    try { out := read_from(h, path, pieces) } except e { }
+    file_close(h)
+    return out
+}
+
+# Has a later version of the browser written this, that knows what is in it?
+proc is_newer(text) {
+    alloc end := str_find(text, "\n")
+    if end <= length(FIRST) or text[:length(FIRST)] != FIRST { return false }
+    alloc digits := text[length(FIRST):end]
+    return length([1 for b in string_bytes(digits) if b < 48 or b > 57]) == 0 and digits != "1" and digits[0] != "0"
+}
+
+proc read_from(h, path, pieces) {
+    alloc tape := new_tape(path, "", "")
+    alloc total := file_size(path)
+    alloc b := file_read(h, pieces ? total : 4096)
+    alloc n := length(HEAD)
+    if length(b) < n or bytes_to_string(b[:n]) != HEAD {
+        if not is_newer(bytes_to_string(b[:24])) { return none }
+        tape.trouble := "newer"
+        return [tape, []]
+    }
+    alloc head := head_at(b, n)
+    if head == none or n + BEFORE + head[0] > total { return none }
+    if n + BEFORE + head[0] > length(b) {
+        file_seek(h, 0)
+        b := file_read(h, n + BEFORE + head[0])
+    }
+    alloc first := b[n + BEFORE:n + BEFORE + head[0]]
+    if crypto.crc32(first) != head[3] { return none }
+    alloc said := bytes_to_value(first)
+    if type_of(said) != 5 or length(said) != 3 or length([1 for one in said if type_of(one) != 4]) > 0 { return none }
+    tape.place := said[0]
+    tape.name := said[1]
+    tape.id := said[2]
+    alloc at := n + BEFORE + head[0]
+    tape.size := at
+    alloc out := []
+    loop at + BEFORE <= total {
+        if pieces { head := head_at(b, at) } else {
+            file_seek(h, at)
+            head := head_at(file_read(h, BEFORE), 0)
+        }
+        if head == none or head[1] <= tape.seq or at + BEFORE + head[0] > total { break }
+        if pieces {
+            alloc piece := b[at + BEFORE:at + BEFORE + head[0]]
+            if crypto.crc32(piece) != head[3] { break }
+            append(out, piece)
+        }
+        tape.seq := head[1]
+        tape.version := head[2]
+        at += BEFORE + head[0]
+        tape.size := at
+    }
+    return [tape, out]
+}
+
+# All pieces of a tape that is open, or none when they cannot be read any more.
+proc pieces_of(tape) {
+    if tape.path == "" or not is_there(tape) { return tape.pieces }
+    alloc again := read(tape.path, true)
+    return again == none or again[0].id != tape.id or again[0].seq < tape.seq ? none : again[1]
+}
+
+# A new file with all this in it takes the place of the old one.
+proc replace(tape, version, bytes, sync) {
+    alloc size := 0
+    shut(tape)
+    alloc h := file_open(tape.path + ".new", "wb", 0o600)
+    try {
+        for part in [string_bytes(HEAD), about(tape), framed(tape.seq + 1, version, bytes)] {
+            file_write(h, part)
+            size += length(part)
+        }
+        if sync { file_sync(h) }
+        file_close(h)
+        file_rename(tape.path + ".new", tape.path)
+    } except e {
+        try { file_close(h) } except f { }
+        try { file_remove(tape.path + ".new") } except f { }
+        return false
+    }
+    return has_grown(tape, version, size)
+}
+
+proc has_grown(tape, version, size) {
+    tape.size := size
+    tape.seq += 1
+    tape.version := version
+    return true
+}
+
+# The next transaction: the version of the database after it, and what it has
+# changed, or with `whole` all that is there now. With `sync` it is on the disk
+# when this returns. False when it was not written; then all is as before.
+proc add(tape, version, bytes, whole, sync) {
+    if tape.path == "" {
+        if whole { tape.pieces := [] }
+        append(tape.pieces, bytes)
+        return has_grown(tape, version, (whole ? 0 : tape.size) + BEFORE + length(bytes))
+    }
+    try {
+        # (what is on the disk already must not get lost when the machine stops)
+        if whole or not is_there(tape) { return replace(tape, version, bytes, sync or is_there(tape)) }
+        if tape.handle == none {
+            tape.handle := file_open(tape.path, "rb+")
+            file_truncate(tape.handle, tape.size)        # (what is behind that does not count, and never will)
+        }
+        alloc piece := framed(tape.seq + 1, version, bytes)
+        file_seek(tape.handle, tape.size)
+        file_write(tape.handle, piece)
+        if sync { file_sync(tape.handle) }
+        return has_grown(tape, version, tape.size + length(piece))
+    } except e {
+        try { file_truncate(tape.handle, tape.size) } except f { }
+        shut(tape)
+        return false
+    }
+}
+
+proc shut(tape) {
+    if tape.handle != none { try { file_close(tape.handle) } except e { } }
+    tape.handle := none
+    return none
+}
+
+proc remove(tape) {
+    shut(tape)
+    if tape.path != "" and is_there(tape) { try { file_remove(tape.path) } except e { } }
+    tape.pieces := []
+    tape.seq := 0
+    tape.version := 0
+    tape.size := 0
+    return none
+}

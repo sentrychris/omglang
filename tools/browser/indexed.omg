@@ -1,0 +1,1794 @@
+;;;omg
+
+# tools/browser/indexed.omg
+#
+# IndexedDB for scripts: databases that a page keeps from one visit to the next. A
+# part of dom.omg; the standard of the W3C, version 3.
+#
+# A database that is open is held here as a whole (shelf.omg), and what
+# scripts ask of it is answered from there. The browser only hears of each transaction that has
+# changed something, and writes it down before the page is told that it is
+# complete. What the two say to one another is in stores.omg.
+#
+# When a script asks for something in a transaction that runs, that is done at
+# once, and what has come of it waits for its turn to be told (`jobs`): later requests come later,
+# so nobody can see the difference. A transaction that has to wait for others
+# does it when it begins.
+#
+# An object for scripts is one of class 0 that holds a dict: its `role`, objects
+# that it must keep alive, and `at`, a proc that gives the rest. What a proc
+# holds the collector does not look through, and here that can be a whole
+# database.
+#
+#   base     a database in memory: {no, name, db (shelf.omg), id, seq, size, left: what the browser has told of its file,
+#            rights: "", "read" or "all", asked: the same, for what we wait, yielding: somebody else waits, conns: {number: conn}}
+#   conn     somebody has opened it: {no, base, h, version, state: "open", "closing" or "closed", names: when it is closed,
+#            change: the transaction that changes its version, or none, live: how many transactions}
+#   tx       {no, conn, base, h, mode, sure: "strict" when it is to be on the disk, scope: {number of a store: true} or none for all, names,
+#            state: "waiting", "running", "sealed" (commit() was called), "committing", "aborting", "over",
+#            active: may scripts ask now?, jobs, change (shelf.begin), stores: {number: object}, failed, fault: why, open: the request of a change}
+#   job      {h: the request, run: what is to be done, said: what has come of it, keep: an object that run() needs}
+#            `said` is [true, proc that makes the result] or [false, name of an error, words]
+
+import "js/core.omg" as c
+import "js/lib_promise.omg" as promise
+import "keys.omg" as keys
+import "shelf.omg" as shelf
+import "util.omg" as u
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc I := X["I"]
+alloc arg := X["arg"]
+alloc get := X["get"]
+alloc is_obj := X["is_obj"]
+alloc to_str := X["to_str"]
+alloc throw_type := X["throw_type"]
+alloc new_array := X["new_array"]
+alloc new_native_with := X["new_native_with"]
+alloc native_data := X["native_data"]
+alloc U := none
+
+alloc D := {}                        # what dom.omg lends
+
+alloc last := 0                      # the last number for a database, connection, transaction or question
+alloc BASES := {}                    # name -> base, of those that are open
+alloc KEPT := {}                     # and of some that were lately: only what is new has to come from the browser
+alloc CONNS := {}                    # number -> conn
+alloc TXS := []                      # those that are not over, in their order
+alloc FRESH := []                    # those that this piece of script has made
+alloc ASKED := {}                    # number -> who waits for an answer of the browser
+alloc EVENTS := []                   # what is to happen, each a proc
+alloc due := false                   # is there something to do now?
+alloc turn := 0                      # the number of the transaction that had the last turn
+
+alloc MOST_KEPT := 8                 # databases that are closed,
+alloc KEPT_SIZE := 16777216          # and bytes in each
+alloc SLACK := 1048576               # what may be in a file and does not count any more
+alloc MOST_VERSION := 9007199254740991.0
+alloc GONE := ["AbortError", "The transaction was aborted, so the request cannot be fulfilled."]
+
+proc number() {
+    last += 1
+    return last
+}
+
+proc is_nullish(v) { return type_of(v) == 0 or type_of(v) == 2 and v == 0 }
+
+proc role_of(v) {
+    if type_of(v) != 2 or v == 0 { return "" }
+    alloc o := H[v]
+    return o[0] == 0 and type_of(o[3]) == 6 and has_key(o[3], "role") ? o[3].role : ""
+}
+
+proc is_role(v, role) { return role_of(v) == role }
+
+# What the object of a method holds; an error when it is not one of this kind.
+proc mine(this, role) {
+    if role_of(this) != role { throw_type("Illegal invocation") }
+    return H[this][3]
+}
+
+proc rec(this, role) { return mine(this, role).at() }
+
+proc make(name, holds) {
+    alloc h := X["new_obj"](0, D.P[name])
+    H[h][3] := holds
+    return h
+}
+
+proc calls(method, of) { return f"Failed to execute '{method}' on '{of}': " }
+
+# --- an event ----------------------------------------------------------------------------------
+
+# The objects that an event of h goes to after it.
+proc above(h) {
+    alloc role := role_of(h)
+    if role == "request" { return H[h][3].tx == 0 or H[h][3].open ? [] : [H[h][3].tx, H[H[h][3].tx][3].db] }
+    return role == "tx" ? [H[h][3].db] : []
+}
+
+# [did somebody say that nothing is to follow from it?, did a listener throw?]
+proc send(h, name, bubbles, cancelable, props, kind) {
+    alloc heard := D.is_heard(h, name)
+    if not heard { for one in above(h) { heard := heard or D.is_heard(one, name) } }
+    if not heard { return [false, false] }
+    alloc x := D.send(h, name, bubbles, cancelable, props, kind)
+    promise.run_microtasks()
+    return [x[3], has_key(x[13], "@threw")]
+}
+
+proc tell(verb, args) {
+    if D.is_alone() { return false }
+    D.tell(["shelf", verb, args])
+    return true
+}
+
+proc happens(f) {
+    append(EVENTS, f)
+    due := true
+}
+
+# ... before all others.
+proc next_is(f) {
+    EVENTS := [f, *EVENTS]
+    due := true
+}
+
+# A name as scripts give it.
+proc text_from(v, what) {
+    if X["class_of"](v) == 7 { throw_type(what + "Cannot convert a Symbol value to a string") }
+    return to_str(v)
+}
+
+# --- requests ---------------------------------------------------------------------------------
+
+proc new_request(name, source, tx) {
+    return make(name, {role: "request", open: name == "IDBOpenDBRequest", ready: false, result: U, error: 0, source: source, tx: tx})
+}
+
+proc g_ready(this, args) { return mine(this, "request").ready ? "done" : "pending" }
+proc g_source(this, args) { return mine(this, "request").source }
+proc g_request_tx(this, args) { return mine(this, "request").tx }
+proc g_result(this, args) { return when_ready(this, "result") }
+proc g_error(this, args) { return when_ready(this, "error") }
+
+proc when_ready(this, key) {
+    alloc x := mine(this, "request")
+    if not x.ready { D.error("InvalidStateError", f"Failed to read the '{key}' property from 'IDBRequest': The request has not finished.") }
+    return x[key]
+}
+
+# Something is asked for in a transaction. run() does it.
+proc ask(tx, source, run, keep) {
+    alloc h := new_request("IDBRequest", source, tx.h)
+    ask_again(tx, h, run, keep)
+    return h
+}
+
+proc ask_again(tx, h, run, keep) {
+    alloc job := {h: h, run: run, said: none, keep: keep}
+    append(tx.jobs, job)
+    if tx.state == "running" { do_job(job) }
+    if tx.state in ["aborting", "over"] { job.said := [false, *GONE] }        # (what a value did while it was copied)
+    due := true
+}
+
+proc do_job(job) {
+    alloc run := job.run
+    try { job.said := run() } except e {
+        # (a value that cannot be put there after all)
+        X["caught"](e)
+        job.said := [false, "UnknownError", "Internal error."]
+    }
+    job.keep := 0
+    job.run := none
+}
+
+# Tell what has come of the next request of this transaction.
+proc tell_job(tx) {
+    alloc job := list_pop(tx.jobs, 0)
+    alloc x := H[job.h][3]
+    alloc said := job.said
+    x.ready := true
+    if said[0] {
+        alloc result := said[1]
+        try {
+            x.result := result()
+            x.error := 0
+        } except e {
+            X["caught"](e)
+            said := [false, "UnknownError", "Internal error."]
+        }
+    }
+    alloc open := tx.state != "aborting"
+    if said[0] {
+        tx.active := open
+        alloc [_, threw] := send(job.h, "success", false, false, {}, "Event")
+        tx.active := false
+        if threw { trip(tx) }
+        return none
+    }
+    x.result := U
+    x.error := D.exception(said[1], said[2])
+    tx.active := open
+    alloc [stopped, threw] := send(job.h, "error", true, true, {}, "Event")
+    tx.active := false
+    if not open { return none }
+    if threw and not tx.sealed { return trip(tx) }
+    if tx.state == "sealed" {
+        # nobody can do anything about it any more
+        tx.failed := true
+        if threw { trip(tx) }
+        if not stopped and type_of(tx.fault) == 0 { tx.fault := x.error }
+        return none
+    }
+    if not stopped {
+        if tx.state == "aborting" { H[tx.h][3].error := x.error }
+        abort(tx, x.error)
+    }
+    return none
+}
+
+# A script has thrown while it was told of something. After commit() that is only what is said when a request fails as well.
+proc trip(tx) {
+    alloc error := D.exception("AbortError", "Uncaught exception in event handler.")
+    if not tx.sealed { abort(tx, error) } elif type_of(tx.fault) == 0 { tx.fault := error }
+    return none
+}
+
+# --- transactions -------------------------------------------------------------------------------
+
+proc new_tx(conn, mode, scope, names, sure) {
+    alloc tx := {
+        no: number(), conn: conn, base: conn.base, h: 0, mode: mode, sure: sure, scope: scope, names: names, state: "waiting", active: false, jobs: [], sealed: false,
+        change: none, stores: {}, was: conn.base.db.version, fault: none, failed: false, open: 0
+    }
+    tx.h := make("IDBTransaction", {role: "tx", at: proc() { return tx }, db: conn.h, error: 0, stores: []})
+    conn.live += 1
+    append(TXS, tx)
+    due := true
+    return tx
+}
+
+proc is_writing(tx) { return tx.mode != "readonly" }
+
+proc overlap(a, b) {
+    if a == none or b == none { return true }
+    for id in a { if has_key(b, id) { return true } }
+    return false
+}
+
+# May it begin? Otherwise the browser is asked, when it is about others.
+proc may_begin(tx) {
+    alloc base := tx.base
+    for other in TXS {
+        if other.no == tx.no { break }
+        if other.base.no == base.no and (is_writing(tx) or is_writing(other)) and other.state != "aborting" and overlap(tx.scope, other.scope) { return false }
+    }
+    if base.yielding { return false }
+    if base.rights == "all" or base.rights == "read" and not is_writing(tx) { return true }
+    if is_writing(tx) and base.asked != "all" or base.asked == "" {
+        base.asked := is_writing(tx) ? "all" : "read"
+        tell("want", [base.name, is_writing(tx)])
+    }
+    return false
+}
+
+proc begins(tx) {
+    tx.state := "running"
+    tx.change := shelf.begin(tx.base.db)
+    alloc i := 0
+    loop i < length(tx.jobs) {
+        do_job(tx.jobs[i])
+        i += 1
+    }
+    if tx.sealed { tx.state := "sealed" }
+}
+
+# May scripts ask something of it now? `why` is what they did.
+proc need_active(tx, why) {
+    if tx.state in ["running", "waiting"] and tx.active and not tx.sealed { return none }
+    D.error("TransactionInactiveError", why + (tx.state in ["running", "waiting"] and not tx.sealed ? "The transaction is not active." : "The transaction has finished."))
+}
+
+proc is_finished(tx) { return tx.sealed or not (tx.state in ["running", "waiting"]) }
+
+# All that was asked for has been done, and nobody asks for more.
+proc commit(tx) {
+    alloc base := tx.base
+    if tx.failed { return abort(tx, type_of(tx.fault) == 0 ? D.exception("UnknownError", "") : tx.fault) }
+    alloc change := tx.mode == "versionchange"
+    alloc ops := is_writing(tx) ? shelf.ops_of(tx.change) : []
+    if length(ops) == 0 and not change {
+        complete(tx)
+        return none
+    }
+    tx.state := "committing"
+    alloc bytes := value_to_bytes(ops)
+    # when most of the file is of no use any more it is written anew
+    alloc live := base.db.size + 1000
+    alloc whole := base.size + length(bytes) > 2 * live + SLACK or base.left < length(bytes) and base.size > live + live // 4
+    if whole { bytes := value_to_bytes(shelf.all_of(base.db)) }
+    ASKED[f"{tx.no}"] := {what: "tx", tx: tx}
+    if not tell("commit", [tx.no, base.name, tx.conn.no, tx.sure == "strict", change ? base.db.version : none, whole, bytes]) { hear("refused", [tx.no, "UnknownError", "Internal error committing transaction."]) }
+    return none
+}
+
+proc complete(tx) {
+    is_over(tx)
+    freeze(tx, false)
+    alloc open := tx.open
+    if open != 0 {
+        tx.conn.change := none
+    }
+    send(tx.h, "complete", false, false, {}, "Event")
+    if open != 0 {
+        H[open][3].tx := 0
+        next_is(proc() { return tx.conn.state == "open" ? answer(open, tx.conn.h) : fails(open, "AbortError", "The connection was closed.") })
+    }
+}
+
+# Nothing of it is to stay. What was asked for hears of it first, then the
+# transaction itself.
+proc abort(tx, error) {
+    if tx.state in ["aborting", "over"] { return none }
+    alloc begun := tx.change != none
+    H[tx.h][3].error := error
+    tx.active := false
+    tx.state := "aborting"
+    if tx.open != 0 { tx.conn.version := tx.was }
+    for _, h in tx.stores {
+        alloc store := H[h][3].at()
+        store.label := name_of(store)
+        for _, index in store.indexes {
+            alloc one := H[index][3].at()
+            one.label := name_of(one)
+        }
+    }
+    if begun { shelf.undo(tx.change) }
+    if tx.open != 0 { tx.base.db.version := tx.was }
+    freeze(tx, true)
+    for job in tx.jobs { job.said := [false, *GONE] }
+    due := true
+    return none
+}
+
+proc aborted(tx) {
+    is_over(tx)
+    alloc open := tx.open
+    send(tx.h, "abort", true, false, {}, "Event")
+    if open != 0 {
+        tx.conn.change := none
+        H[open][3].tx := 0
+        H[open][3].result := U
+        tx.conn.state := "closing"
+        closed(tx.conn, "quit")
+        next_is(proc() { return fails(open, "AbortError", "Version change transaction was aborted in upgradeneeded event handler.") })
+    }
+}
+
+proc is_over(tx) {
+    tx.state := "over"
+    TXS := [one for one in TXS if one.no != tx.no]
+    tx.conn.live -= 1
+    due := true
+    may_give(tx.base)
+    if tx.conn.state == "closing" and tx.conn.live == 0 and tx.open == 0 { closed(tx.conn, "close") }
+}
+
+# Another page waits for the database, and nothing here uses it now.
+proc may_give(base) {
+    if not base.yielding { return none }
+    for tx in TXS { if tx.base.no == base.no and tx.state in ["running", "sealed", "committing"] { return none } }
+    base.yielding := false
+    base.rights := ""
+    base.asked := ""
+    tell("give", [base.name])
+    due := true
+    return none
+}
+
+proc tx_of(this) { return rec(this, "tx") }
+
+proc g_tx_db(this, args) { return mine(this, "tx").db }
+proc g_tx_mode(this, args) { return tx_of(this).mode }
+proc g_tx_sure(this, args) { return tx_of(this).sure }
+proc g_tx_error(this, args) { return mine(this, "tx").error }
+proc g_tx_names(this, args) {
+    alloc tx := tx_of(this)
+    return new_names(tx.mode == "versionchange" ? names_in(tx.conn) : tx.names)
+}
+
+proc n_tx_abort(this, args) {
+    alloc tx := tx_of(this)
+    if is_finished(tx) { D.error("InvalidStateError", calls("abort", "IDBTransaction") + "The transaction has finished.") }
+    abort(tx, 0)
+    return U
+}
+
+proc n_tx_commit(this, args) {
+    alloc tx := tx_of(this)
+    if is_finished(tx) { D.error("InvalidStateError", calls("commit", "IDBTransaction") + "The transaction has finished.") }
+    if not tx.active { D.error("InvalidStateError", calls("commit", "IDBTransaction") + "The transaction is not active.") }
+    tx.sealed := true
+    if tx.state == "running" { tx.state := "sealed" }
+    due := true
+    return U
+}
+
+proc n_tx_store(this, args) {
+    alloc tx := tx_of(this)
+    alloc what := calls("objectStore", "IDBTransaction")
+    D.need(args, 1, what[:-2])
+    alloc name := text_from(args[0], what)
+    if is_finished(tx) { D.error("InvalidStateError", what + "The transaction has finished.") }
+    alloc store := tx.mode == "versionchange" or name in tx.names ? shelf.store_named(tx.base.db, name) : none
+    if store == none { D.error("NotFoundError", what + "The specified object store was not found.") }
+    return store_object(tx, store)
+}
+
+# --- names ---------------------------------------------------------------------------------------
+
+# In the order of UTF-16.
+proc in_order(names) {
+    alloc rows := shelf.new_rows()
+    for name in names { shelf.put_row(rows, keys.key_of(name), name) }
+    alloc out := []
+    shelf.each_row(rows, "", shelf.END, length(names), proc(key, name) { append(out, name) })
+    return out
+}
+
+proc new_names(names) {
+    alloc h := make("DOMStringList", {role: "names", at: proc() { return names }})
+    for i, name in names { H[h][2][f"{i}"] := [0, 0, name, true] }
+    H[h][4] |= 1
+    return h
+}
+
+proc g_names_length(this, args) { return length(rec(this, "names")) * 1.0 }
+proc n_names_item(this, args) {
+    alloc names := rec(this, "names")
+    D.need(args, 1, "Failed to execute 'item' on 'DOMStringList'")
+    alloc i := int(X["to_uint32"](args[0]))
+    return i < length(names) ? names[i] : 0
+}
+proc n_names_contains(this, args) {
+    alloc names := rec(this, "names")
+    D.need(args, 1, "Failed to execute 'contains' on 'DOMStringList'")
+    return to_str(args[0]) in names
+}
+
+proc names_in(conn) { return conn.names ?? in_order([store.name for _, store in conn.base.db.stores]) }
+
+# --- databases -------------------------------------------------------------------------------------
+
+proc new_base(name) {
+    return {no: number(), name: name, db: shelf.new_db(), id: "", seq: 0, size: 0, left: 0, rights: "", asked: "", yielding: false, conns: {}}
+}
+
+proc new_conn(no, base, version) {
+    alloc conn := {no: no, base: base, h: 0, version: version, state: "open", names: none, change: none, live: 0}
+    conn.h := make("IDBDatabase", {role: "db", at: proc() { return conn }})
+    CONNS[f"{no}"] := conn
+    base.conns[f"{no}"] := conn
+    BASES[base.name] := base
+    if has_key(KEPT, base.name) { dict_delete(KEPT, base.name) }
+    return conn
+}
+
+# Nobody uses it any more. `verb` is what the browser hears.
+proc closed(conn, verb) {
+    if conn.state == "closed" { return none }
+    conn.names := names_in(conn)
+    conn.state := "closed"
+    dict_delete(CONNS, f"{conn.no}")
+    alloc base := conn.base
+    dict_delete(base.conns, f"{conn.no}")
+    tell(verb, [conn.no])
+    if length(base.conns) > 0 or not has_key(BASES, base.name) or BASES[base.name].no != base.no { return none }
+    base.rights := ""
+    base.asked := ""
+    base.yielding := false
+    dict_delete(BASES, base.name)
+    if base.db.size < KEPT_SIZE {
+        KEPT[base.name] := base
+        if length(KEPT) > MOST_KEPT { dict_delete(KEPT, dict_keys(KEPT)[0]) }
+    }
+    return none
+}
+
+proc conn_of(this) { return rec(this, "db") }
+
+proc g_db_name(this, args) { return conn_of(this).base.name }
+proc g_db_version(this, args) { return conn_of(this).version * 1.0 }
+proc g_db_names(this, args) { return new_names(names_in(conn_of(this))) }
+
+proc n_db_close(this, args) {
+    alloc conn := conn_of(this)
+    if conn.state != "open" { return U }
+    conn.state := "closing"
+    if conn.live == 0 { closed(conn, "close") }
+    return U
+}
+
+# The transaction that changes the version of this database.
+proc changing(conn, what) {
+    if conn.change == none { D.error("InvalidStateError", what + "The database is not running a version change transaction.") }
+    alloc tx := conn.change
+    if is_finished(tx) or not tx.active {
+        D.error("TransactionInactiveError", what + (is_finished(tx) ? "The transaction has finished." : "The transaction is not active."))
+    }
+    return tx
+}
+
+proc is_dict(v) { return type_of(v) == 0 or type_of(v) == 2 and (v == 0 or is_obj(v)) }
+
+# A key path as scripts give it: none for null, a text, or a list of texts.
+proc path_from(v) {
+    if is_obj(v) and X["is_callable"](get(v, "@@iterator")) { return [to_str(one) for one in X["iter_list"](v)] }
+    return to_str(v)
+}
+
+proc is_right_path(path) {
+    if type_of(path) == 4 { return keys.is_path(path) }
+    return length(path) > 0 and length([1 for one in path if not keys.is_path(one)]) == 0
+}
+
+proc n_create_store(this, args) {
+    alloc conn := conn_of(this)
+    alloc what := calls("createObjectStore", "IDBDatabase")
+    D.need(args, 1, what[:-2])
+    alloc name := text_from(args[0], what)
+    alloc options := arg(args, 1)
+    if not is_dict(options) { throw_type(what + "The provided value is not of type 'IDBObjectStoreParameters'.") }
+    alloc counts := false
+    alloc path := none
+    if is_obj(options) {
+        counts := X["to_bool"](get(options, "autoIncrement"))
+        alloc said := get(options, "keyPath")
+        path := is_nullish(said) ? none : path_from(said)
+    }
+    alloc tx := changing(conn, what)
+    if path != none and not is_right_path(path) { D.error("SyntaxError", what + "The keyPath option is not a valid key path.") }
+    if shelf.store_named(conn.base.db, name) != none { D.error("ConstraintError", what + "An object store with the specified name already exists.") }
+    if counts and (type_of(path) == 5 or path == "") { D.error("InvalidAccessError", what + "The autoIncrement option was set but the keyPath option was empty or an array.") }
+    alloc store := shelf.make_store(tx.change, name, path, counts)
+    alloc h := store_object(tx, store)
+    return h
+}
+
+proc n_delete_store(this, args) {
+    alloc conn := conn_of(this)
+    alloc what := calls("deleteObjectStore", "IDBDatabase")
+    D.need(args, 1, what[:-2])
+    alloc name := text_from(args[0], what)
+    alloc tx := changing(conn, what)
+    alloc store := shelf.store_named(conn.base.db, name)
+    if store == none { D.error("NotFoundError", what + "The specified object store was not found.") }
+    if has_key(tx.stores, store.id) { bury(H[tx.stores[store.id]][3].at()) }
+    shelf.drop_store(tx.change, store)
+    return U
+}
+
+proc n_transaction(this, args) {
+    alloc conn := conn_of(this)
+    alloc what := calls("transaction", "IDBDatabase")
+    D.need(args, 1, what[:-2])
+    alloc names := args[0]
+    names := is_obj(names) and X["is_callable"](get(names, "@@iterator")) ? [to_str(one) for one in X["iter_list"](names)] : [to_str(names)]
+    alloc mode := type_of(arg(args, 1)) == 0 ? "readonly" : to_str(args[1])
+    if not (mode in ["readonly", "readwrite", "versionchange"]) { throw_type(what + f"The provided value '{mode}' is not a valid enum value of type IDBTransactionMode.") }
+    if not is_dict(arg(args, 2)) { throw_type(what + "The provided value is not of type 'IDBTransactionOptions'.") }
+    alloc sure := is_obj(arg(args, 2)) ? get(args[2], "durability") : U
+    sure := type_of(sure) == 0 ? "default" : to_str(sure)
+    if not (sure in ["default", "relaxed", "strict"]) {
+        throw_type(what + f"Failed to read the 'durability' property from 'IDBTransactionOptions': The provided value '{sure}' is not a valid enum value of type IDBTransactionDurability.")
+    }
+    if conn.change != none { D.error("InvalidStateError", what + "A version change transaction is running.") }
+    if conn.state != "open" { D.error("InvalidStateError", what + "The database connection is closing.") }
+    if length(names) == 0 { D.error("InvalidAccessError", what + "The storeNames parameter was empty.") }
+    alloc scope := {}
+    alloc seen := {}
+    for name in names {
+        alloc store := shelf.store_named(conn.base.db, name)
+        if store == none { D.error("NotFoundError", what + "One of the specified object stores was not found.") }
+        scope[store.id] := true
+        seen[name] := true
+    }
+    if mode == "versionchange" { throw_type(what + "The mode provided ('versionchange') is not one of 'readonly' or 'readwrite'.") }
+    alloc tx := new_tx(conn, mode, scope, in_order(dict_keys(seen)), sure)
+    tx.active := true
+    append(FRESH, tx)
+    if may_begin(tx) { begins(tx) }
+    return tx.h
+}
+
+# --- object stores ----------------------------------------------------------------------------------
+#
+# What an object for a store or an index knows: {tx, id: of the store, index: that of the index or none, gone: was it
+# removed?, label: its name when nothing changes any more, names: of its indexes then, path, ...}
+
+proc store_object(tx, store) {
+    if has_key(tx.stores, store.id) { return tx.stores[store.id] }
+    alloc about := {tx: tx, id: store.id, index: none, gone: false, label: none, names: none, path: store.path, counts: store.counts, put_at: place_of(store), indexes: {}}
+    alloc h := make("IDBObjectStore", {role: "store", at: proc() { return about }, tx: tx.h, path: new_path(store.path), kept: []})
+    tx.stores[store.id] := h
+    append(H[tx.h][3].stores, h)
+    return h
+}
+
+proc new_path(path) { return path == none ? 0 : (type_of(path) == 5 ? new_array(path[:]) : path) }
+
+proc index_object(store_h, index) {
+    alloc store := H[store_h][3].at()
+    if has_key(store.indexes, index.id) { return store.indexes[index.id] }
+    alloc about := {tx: store.tx, id: store.id, index: index.id, gone: false, label: none, path: index.path, unique: index.unique, each: index.each, put_at: store.put_at}
+    alloc h := make("IDBIndex", {role: "index", at: proc() { return about }, store: store_h, path: new_path(index.path)})
+    store.indexes[index.id] := h
+    append(H[store_h][3].kept, h)
+    return h
+}
+
+# The store or the index as it is now, none when it is not there.
+proc live(about) {
+    alloc stores := about.tx.base.db.stores
+    if not has_key(stores, about.id) { return none }
+    if about.index == none { return stores[about.id] }
+    return has_key(stores[about.id].indexes, about.index) ? stores[about.id].indexes[about.index] : none
+}
+
+proc name_of(about) {
+    if about.label != none { return about.label }
+    alloc now := live(about)
+    return now == none ? "" : now.name
+}
+
+proc bury(about) {
+    about.label := name_of(about)
+    about.gone := true
+    if about.index == none {
+        about.names := []
+        for _, index in about.indexes {
+            if not H[index][3].at().gone { bury(H[index][3].at()) }
+        }
+    }
+}
+
+# The transaction has come to its end: what its objects say does not change any more.
+proc freeze(tx, undone) {
+    for _, h in tx.stores {
+        alloc store := H[h][3].at()
+        for _, one in store.indexes { settle(H[one][3].at(), undone) }
+        settle(store, undone)
+        store.names := live(store) == none ? [] : in_order([index.name for _, index in live(store).indexes])
+    }
+}
+
+proc settle(about, undone) {
+    alloc now := live(about)
+    if undone and now != none {
+        # (it may have been removed)
+        about.gone := false
+        about.label := now.name
+    } elif undone { about.gone := true } elif now != none { about.label := now.name }
+}
+
+proc g_store_name(this, args) { return name_of(rec(this, "store")) }
+proc g_store_path(this, args) { return mine(this, "store").path }
+proc g_store_tx(this, args) { return mine(this, "store").tx }
+proc g_store_counts(this, args) { return rec(this, "store").counts }
+proc g_store_indexes(this, args) {
+    alloc store := rec(this, "store")
+    return new_names(store.names ?? (live(store) == none ? [] : in_order([index.name for _, index in live(store).indexes])))
+}
+
+# A store or an index gets another name.
+proc s_name(this, args) {
+    alloc role := native_data()
+    alloc of := role == "store" ? "IDBObjectStore" : "IDBIndex"
+    alloc about := rec(this, role)
+    alloc name := to_str(arg(args, 0))
+    alloc what := f"Failed to set the 'name' property on '{of}': "
+    alloc tx := about.tx
+    if tx.mode != "versionchange" { D.error("InvalidStateError", what + "The database is not running a version change transaction.") }
+    need_there(about, what)
+    need_active(tx, what)
+    alloc now := live(about)
+    if now.name == name { return U }
+    alloc store := tx.base.db.stores[about.id]
+    if role == "store" and shelf.store_named(tx.base.db, name) != none { D.error("ConstraintError", what + "An object store with the specified name already exists.") }
+    if role == "index" and shelf.index_named(store, name) != none { D.error("ConstraintError", what + "An index with the specified name already exists.") }
+    shelf.rename(tx.change, now, name)
+    return U
+}
+
+proc need_there(about, what) {
+    if about.gone { D.error("InvalidStateError", what + (about.index == none ? "The object store has been deleted." : "The index or its object store has been deleted.")) }
+}
+
+proc n_create_index(this, args) {
+    alloc about := rec(this, "store")
+    alloc what := calls("createIndex", "IDBObjectStore")
+    D.need(args, 2, what[:-2])
+    alloc name := text_from(args[0], what)
+    alloc path := path_from(args[1])
+    alloc options := arg(args, 2)
+    if not is_dict(options) { throw_type(what + "The provided value is not of type 'IDBIndexParameters'.") }
+    alloc [each, unique] := is_obj(options) ? [X["to_bool"](get(options, "multiEntry")), X["to_bool"](get(options, "unique"))] : [false, false]
+    alloc tx := about.tx
+    if tx.mode != "versionchange" { D.error("InvalidStateError", what + "The database is not running a version change transaction.") }
+    need_there(about, what)
+    need_active(tx, what)
+    alloc store := live(about)
+    if shelf.index_named(store, name) != none { D.error("ConstraintError", what + "An index with the specified name already exists.") }
+    if not is_right_path(path) { D.error("SyntaxError", what + "The keyPath argument contains an invalid key path.") }
+    if each and type_of(path) == 5 { D.error("InvalidAccessError", what + "The keyPath argument was an array and the multiEntry option is true.") }
+    alloc index := shelf.make_index(tx.change, store, name, path, unique, each)
+    alloc h := index_object(this, index)
+    # the records that are there already
+    alloc all := []
+    shelf.each_row(store.rows, "", shelf.END, store.rows[2], proc(key, record) { append(all, [key, record]) })
+    alloc fits := true
+    for [key, record] in all {
+        alloc marks := []
+        try { marks := marks_of(index, value_in(about.put_at, key, record[0])) } except e { X["caught"](e) }
+        if length(marks) == 0 { continue }
+        fits := fits and shelf.taken(store, key, marks) == none
+        shelf.mark(tx.change, store, key, [*record[1], *marks])
+    }
+    if not fits {
+        # it is the change of the version that fails, when its turn has come and the store is still there (the index
+        # need not be)
+        append(tx.jobs, {h: 0, run: proc() { return live(about) != none }, said: [false, "ConstraintError", f"Unable to add key to index '{name}': at least one key does not satisfy the uniqueness requirements."], keep: 0})
+    }
+    return h
+}
+
+proc n_delete_index(this, args) {
+    alloc about := rec(this, "store")
+    alloc what := calls("deleteIndex", "IDBObjectStore")
+    D.need(args, 1, what[:-2])
+    alloc name := text_from(args[0], what)
+    alloc tx := about.tx
+    if tx.mode != "versionchange" { D.error("InvalidStateError", what + "The database is not running a version change transaction.") }
+    need_there(about, what)
+    need_active(tx, what)
+    alloc index := shelf.index_named(live(about), name)
+    if index == none { D.error("NotFoundError", what + "The specified index was not found.") }
+    if has_key(about.indexes, index.id) { bury(H[about.indexes[index.id]][3].at()) }
+    shelf.drop_index(tx.change, live(about), index)
+    return U
+}
+
+proc n_store_index(this, args) {
+    alloc about := rec(this, "store")
+    alloc what := calls("index", "IDBObjectStore")
+    D.need(args, 1, what[:-2])
+    alloc name := text_from(args[0], what)
+    need_there(about, what)
+    if is_finished(about.tx) { D.error("InvalidStateError", what + "The transaction has finished.") }
+    alloc index := shelf.index_named(live(about), name)
+    if index == none { D.error("NotFoundError", what + "The specified index was not found.") }
+    return index_object(this, index)
+}
+
+# --- writing ------------------------------------------------------------------------------------------
+
+# The keys of a value in this index, as shelf.omg wants them: number, key, number, key ...
+proc marks_of(index, value) {
+    alloc out := []
+    for key in keys.keys_by(value, index.path, index.each) {
+        append(out, index.id)
+        append(out, key)
+    }
+    return out
+}
+
+proc all_marks(store, value) {
+    alloc out := []
+    for _, index in store.indexes { out := [*out, *marks_of(index, value)] }
+    return out
+}
+
+proc need_writing(tx, what, words) { if tx.mode == "readonly" { D.error("ReadOnlyError", what + words) } }
+
+proc n_put(this, args) {
+    alloc method := native_data()
+    alloc about := rec(this, "store")
+    alloc what := calls(method, "IDBObjectStore")
+    D.need(args, 1, what[:-2])
+    alloc key := type_of(arg(args, 1)) == 0 ? none : keys.key_of(args[1]) ?? false
+    return write(this, about, args[0], key, method == "add", what, f"{method}' on 'IDBObjectStore'", false)
+}
+
+# Put a value into a store. `key` is none when nobody has said one, and false when that is none.
+# `cursor` is the key of the record that a cursor is at, or false.
+proc write(source, about, value, key, only_new, what, copying, cursor) {
+    alloc tx := about.tx
+    need_there(about, what)
+    need_active(tx, what)
+    need_writing(tx, what, "The transaction is read-only.")
+    # what the value says of itself while it is copied cannot use the transaction
+    tx.active := false
+    alloc copied := U
+    try { copied := D.copy(value, copying) } except e {
+        tx.active := not is_finished(tx)
+        X["throw_val"](X["caught"](e))
+    }
+    tx.active := not is_finished(tx)
+    alloc [path, counts] := [about.path, about.counts]
+    if path != none and key != none and cursor == false { D.error("DataError", what + "The object store uses in-line keys and the key parameter was provided.") }
+    if path == none and not counts and key == none { D.error("DataError", what + "The object store uses out-of-line keys and has no key generator and the key parameter was not provided.") }
+    if path != none {
+        alloc found := keys.key_by(copied, path)
+        if type_of(cursor) == 4 and found != cursor {
+            D.error("DataError", what + "The effective object store of this cursor uses in-line keys and evaluating the key path of the value parameter results in a different value than the cursor's effective key.")
+        }
+        if type_of(found) == 1 { D.error("DataError", what + "Evaluating the object store's key path yielded a value that is not a valid key.") }
+        if found == none {
+            if not counts { D.error("DataError", what + "Evaluating the object store's key path did not yield a value.") }
+            if not keys.has_place(copied, path) { D.error("DataError", what + "A generated key could not be inserted into the value.") }
+        }
+        key := found
+    }
+    if type_of(key) == 1 { D.error("DataError", what + "The parameter is not a valid key.") }
+    return ask(tx, source, proc() { return store_value(about, copied, key, only_new, copying) }, is_obj(copied) ? copied : 0)
+}
+
+proc store_value(about, value, key, only_new, copying) {
+    alloc [tx, store] := [about.tx, live(about)]
+    if store == none { return [false, *GONE] }
+    alloc next := 0
+    if key == none {
+        if store.next > shelf.MOST_COUNT { return [false, "ConstraintError", "Maximum key generator value reached."] }
+        next := store.next + 1
+        key := keys.key_of(store.next * 1.0)
+    } else {
+        if only_new and shelf.seek(store.rows, key) { return [false, "ConstraintError", "Key already exists in the object store."] }
+        if store.counts and key[:1] == "1" {
+            alloc n := keys.value_of(key)
+            if n >= shelf.MOST_COUNT * 1.0 { next := shelf.MOST_COUNT + 1 } elif n >= store.next * 1.0 { next := int(X["floor_f"](n)) + 1 }
+        }
+    }
+    if about.put_at != none { keys.put_in(value, about.put_at, keys.value_of(key)) }
+    alloc marks := length(store.indexes) == 0 ? [] : all_marks(store, value)
+    alloc other := length(marks) == 0 ? none : shelf.taken(store, key, marks)
+    if other != none { return [false, "ConstraintError", f"Unable to add key to index '{other.name}': at least one key does not satisfy the uniqueness requirements."] }
+    shelf.put(tx.change, store, key, D.pack(value, copying), marks)
+    if next > store.next { shelf.count(tx.change, store, next) }
+    return [true, proc() { return keys.value_of(key) }]
+}
+
+# --- which records -------------------------------------------------------------------------------------
+
+# What a script says of keys, as [from this text on, before that one].
+proc range_from(v, may_be_all, what) {
+    if is_role(v, "range") {
+        alloc r := H[v][3]
+        return keys.between(r.lower, r.upper, r.lower_open, r.upper_open)
+    }
+    if is_nullish(v) {
+        if may_be_all { return ["", shelf.END] }
+        D.error("DataError", what + "No key or key range specified.")
+    }
+    alloc key := keys.key_of(v)
+    if key == none { D.error("DataError", what + "The parameter is not a valid key.") }
+    return [key, key + shelf.AFTER]
+}
+
+# How many: a number of 32 bits, or all.
+proc count_from(v, what) {
+    if type_of(v) == 0 { return 0 }
+    alloc n := X["to_num"](v)
+    if n != n or n - n != 0.0 { throw_type(what + (n == n ? "Value is outside the 'unsigned long' value range." : "Value is not of type 'unsigned long'.")) }
+    n := X["trunc_f"](n)
+    if n < 0.0 or n > 4294967295.0 { throw_type(what + "Value is outside the 'unsigned long' value range.") }
+    return int(n)
+}
+
+alloc DIRECTIONS := ["next", "nextunique", "prev", "prevunique"]
+
+proc direction_from(v, what) {
+    alloc said := type_of(v) == 0 ? "next" : to_str(v)
+    if not (said in DIRECTIONS) { throw_type(what + f"The provided value '{said}' is not a valid enum value of type IDBCursorDirection.") }
+    return said
+}
+
+# The rows that a store or an index has.
+proc rows_of(about) { return live(about).rows }
+
+# The next record in this direction behind the one at `at`, [key, key of the record], or the first one when that is none; in
+# the range from `low` to `high`. none when there is no more. `least` is what the caller wants at least, or none.
+proc next_at(about, low, high, way, at, least) {
+    alloc rows := rows_of(about)
+    alloc back := way in ["prev", "prevunique"]
+    alloc unique := about.index != none and way in ["nextunique", "prevunique"]
+    if at != none {
+        alloc here := about.index == none ? at[0] : at[0] + at[1]
+        if back { high := lesser(high, unique ? at[0] : here) } else { low := greater(low, (unique ? at[0] : here) + shelf.AFTER) }
+    }
+    if least != none {
+        if back { high := lesser(high, least + shelf.AFTER) } else { low := greater(low, least) }
+    }
+    if not shelf.next_row(rows, low, high, back) { return none }
+    if about.index == none { return [shelf.found[0], shelf.found[0]] }
+    alloc key := shelf.found[0][:length(shelf.found[0]) - length(shelf.found[1])]
+    # of several with the same key the first record counts, also on the way back
+    if unique and back { shelf.next_row(rows, key, key + shelf.AFTER, false) }
+    return [key, shelf.found[1]]
+}
+
+proc lesser(a, b) { return a < b ? a : b }
+proc greater(a, b) { return a > b ? a : b }
+
+# Where the key of a record is put into its value when somebody reads it, or none: only where the store counts. (It can stand
+# there in a value that does not keep such things itself, like an array of bytes.)
+proc place_of(store) { return store.counts ? store.path : none }
+
+proc value_in(put_at, key, bytes) {
+    alloc value := D.unpack(bytes)
+    if put_at != none { keys.put_in(value, put_at, keys.value_of(key)) }
+    return value
+}
+
+proc bytes_at(about, key) { return shelf.value_at(about.tx.base.db.stores[about.id].rows, key)[0] }
+
+# At most `most` of them, 0 for all: [key, key of the record, bytes of the value].
+proc list(about, range, way, most) {
+    alloc out := []
+    if live(about) == none { return out }
+    if way == "next" {
+        alloc records := about.tx.base.db.stores[about.id].rows
+        shelf.each_row(rows_of(about), range[0], range[1], most == 0 ? rows_of(about)[2] : most, proc(key, what) {
+            append(out, about.index == none ? [key, key, what[0]] : [key[:length(key) - length(what)], what, none])
+        })
+        if about.index != none { for one in out { one[2] := shelf.value_at(records, one[1])[0] } }
+        return out
+    }
+    alloc at := next_at(about, range[0], range[1], way, none, none)
+    loop at != none and (most == 0 or length(out) < most) {
+        append(out, [at[0], at[1], bytes_at(about, at[1])])
+        at := next_at(about, range[0], range[1], way, at, none)
+    }
+    return out
+}
+
+# --- reading ----------------------------------------------------------------------------------------------
+
+# The methods that stores and indexes both have. The data of each is [method, "store" or "index"].
+proc source(this, args, needs) {
+    alloc [method, role] := native_data()
+    alloc about := rec(this, role)
+    alloc what := calls(method, role == "store" ? "IDBObjectStore" : "IDBIndex")
+    D.need(args, needs, what[:-2])
+    return [about, what, method, about.tx]
+}
+
+proc n_get(this, args) {
+    alloc [about, what, method, tx] := source(this, args, 1)
+    need_there(about, what)
+    need_active(tx, what)
+    alloc range := range_from(args[0], false, what)
+    return ask(tx, this, proc() {
+        alloc at := live(about) == none ? none : next_at(about, range[0], range[1], "next", none, none)
+        if at == none { return [true, proc() { return U }] }
+        if method == "getKey" { return [true, proc() { return keys.value_of(at[1]) }] }
+        alloc bytes := bytes_at(about, at[1])
+        return [true, proc() { return value_in(about.put_at, at[1], bytes) }]
+    }, 0)
+}
+
+proc n_get_all(this, args) {
+    alloc [about, what, method, tx] := source(this, args, 0)
+    alloc query := arg(args, 0)
+    alloc most := 0
+    alloc way := "next"
+    alloc in_dict := method == "getAllRecords" or is_obj(query) and not is_role(query, "range") and not is_key_like(query)
+    if in_dict {
+        if not is_dict(query) { throw_type(what + "The provided value is not of type 'IDBGetAllOptions'.") }
+        alloc options := query
+        query := U
+        if is_obj(options) {
+            most := count_from(get(options, "count"), what + "Failed to read the 'count' property from 'IDBGetAllOptions': ")
+            way := direction_from(get(options, "direction"), what + "Failed to read the 'direction' property from 'IDBGetAllOptions': ")
+            query := get(options, "query")
+        }
+    } else {
+        most := count_from(arg(args, 1), what)
+    }
+    need_there(about, what)
+    need_active(tx, what)
+    alloc range := range_from(query, true, what)
+    return ask(tx, this, proc() {
+        alloc all := list(about, range, way, most)
+        return [true, proc() {
+            if method == "getAllKeys" { return new_array([keys.value_of(one[1]) for one in all]) }
+            if method == "getAll" { return new_array([value_in(about.put_at, one[1], one[2]) for one in all]) }
+            return new_array([new_record(about.put_at, one) for one in all])
+        }]
+    }, 0)
+}
+
+# Could it be a key? Everything else that is an object says what is wanted in it.
+proc is_key_like(v) { return X["class_of"](v) in [1, 8, 18, 19, 20] }
+
+proc n_count(this, args) {
+    alloc [about, what, method, tx] := source(this, args, 0)
+    need_there(about, what)
+    need_active(tx, what)
+    alloc range := range_from(arg(args, 0), true, what)
+    return ask(tx, this, proc() {
+        alloc n := live(about) == none ? 0 : shelf.count_rows(rows_of(about), range[0], range[1])
+        return [true, proc() { return n * 1.0 }]
+    }, 0)
+}
+
+proc n_delete(this, args) {
+    alloc [about, what, method, tx] := source(this, args, 1)
+    need_there(about, what)
+    need_active(tx, what)
+    need_writing(tx, what, "The transaction is read-only.")
+    alloc range := range_from(args[0], false, what)
+    return ask(tx, this, proc() {
+        alloc store := live(about)
+        if store != none { for one in keys_in(store.rows, range) { shelf.remove(tx.change, store, one) } }
+        return [true, proc() { return U }]
+    }, 0)
+}
+
+proc keys_in(rows, range) {
+    alloc out := []
+    shelf.each_row(rows, range[0], range[1], rows[2], proc(key, record) { append(out, key) })
+    return out
+}
+
+proc n_clear(this, args) {
+    alloc [about, what, method, tx] := source(this, args, 0)
+    need_there(about, what)
+    need_active(tx, what)
+    need_writing(tx, what, "The transaction is read-only.")
+    return ask(tx, this, proc() {
+        if live(about) != none { shelf.clear(tx.change, live(about)) }
+        return [true, proc() { return U }]
+    }, 0)
+}
+
+proc g_index_name(this, args) { return name_of(rec(this, "index")) }
+proc g_index_store(this, args) { return mine(this, "index").store }
+proc g_index_path(this, args) { return mine(this, "index").path }
+proc g_index_each(this, args) { return rec(this, "index").each }
+proc g_index_unique(this, args) { return rec(this, "index").unique }
+
+# --- records of getAllRecords() -----------------------------------------------------------------------------
+
+proc new_record(put_at, one) {
+    return make("IDBRecord", {role: "record", at: proc() { return one }, put_at: put_at, made: {}})
+}
+
+# What is made of a record or a cursor when somebody asks for it, and stays the same object then.
+proc made_once(x, key, how) {
+    if not has_key(x.made, key) { x.made[key] := how() }
+    return x.made[key]
+}
+
+proc g_record(this, args) {
+    alloc key := native_data()
+    alloc x := mine(this, "record")
+    return made_once(x, key, proc() { return key == "value" ? value_in(x.put_at, x.at()[1], x.at()[2]) : keys.value_of(x.at()[key == "key" ? 0 : 1]) })
+}
+
+# --- cursors --------------------------------------------------------------------------------------------------
+
+# {about: where it goes, source, way, range, at: [key, key of the record] or none, bytes: of the value, or none for a
+#  cursor that has only keys, going: has it been asked to go on?}
+proc cursor_of(this) { return rec(this, "cursor") }
+
+proc n_open_cursor(this, args) {
+    alloc [about, what, method, tx] := source(this, args, 0)
+    alloc way := direction_from(arg(args, 1), what)
+    need_there(about, what)
+    need_active(tx, what)
+    alloc range := range_from(arg(args, 0), true, what)
+    alloc cursor := {about: about, way: way, range: range, at: none, bytes: none, only_keys: method == "openKeyCursor", going: true}
+    alloc h := make(cursor.only_keys ? "IDBCursor" : "IDBCursorWithValue", {role: "cursor", at: proc() { return cursor }, source: this, request: 0, made: {}})
+    alloc r := ask(tx, this, proc() { return go_on(h, cursor, none, 1) }, h)
+    H[h][3].request := r
+    return r
+}
+
+# Look for the record that it goes to. It is there when the request is told.
+proc go_on(h, cursor, least, steps) {
+    alloc about := cursor.about
+    alloc at := cursor.at
+    alloc there := none
+    if live(about) != none {
+        loop steps > 0 {
+            there := next_at(about, cursor.range[0], cursor.range[1], cursor.way, at, least)
+            if there == none { break }
+            at := there
+            steps -= 1
+        }
+    }
+    alloc bytes := there == none or cursor.only_keys ? none : bytes_at(about, there[1])
+    return [true, proc() {
+        cursor.going := there == none
+        if there == none { return 0 }          # (it still says where it was last)
+        cursor.at := there
+        cursor.bytes := bytes
+        H[h][3].made := {}
+        return h
+    }]
+}
+
+proc g_cursor_source(this, args) { return mine(this, "cursor").source }
+proc g_cursor_request(this, args) { return mine(this, "cursor").request }
+proc g_cursor_way(this, args) { return cursor_of(this).way }
+proc g_cursor(this, args) {
+    alloc key := native_data()
+    alloc x := mine(this, "cursor")
+    alloc cursor := x.at()
+    if cursor.at == none { return U }
+    return made_once(x, key, proc() {
+        if key == "value" { return cursor.bytes == none ? U : value_in(cursor.about.put_at, cursor.at[1], cursor.bytes) }
+        return keys.value_of(cursor.at[key == "key" ? 0 : 1])
+    })
+}
+
+# The cursor for a method that changes something or moves it on, and its request.
+proc moving(this, method) {
+    alloc x := mine(this, "cursor")
+    alloc what := calls(method, "IDBCursor")
+    return [x, x.at(), what, x.at().about.tx]
+}
+
+proc need_source(cursor, what) {
+    if cursor.about.gone { D.error("InvalidStateError", what + "The cursor's source or effective object store has been deleted.") }
+}
+
+proc need_still(cursor, what) {
+    if cursor.going { D.error("InvalidStateError", what + "The cursor is being iterated or has iterated past its end.") }
+}
+
+proc moves(x, cursor, h, least, steps) {
+    cursor.going := true
+    H[x.request][3].ready := false
+    ask_again(cursor.about.tx, x.request, proc() { return go_on(h, cursor, least, steps) }, 0)
+    return U
+}
+
+proc n_advance(this, args) {
+    alloc [x, cursor, what, tx] := moving(this, "advance")
+    D.need(args, 1, what[:-2])
+    alloc steps := count_from(args[0], what)
+    if steps == 0 { throw_type(what + "A count argument with value 0 (zero) was supplied, must be greater than 0.") }
+    need_active(tx, what)
+    need_source(cursor, what)
+    need_still(cursor, what)
+    return moves(x, cursor, this, none, steps)
+}
+
+proc n_continue(this, args) {
+    alloc [x, cursor, what, tx] := moving(this, "continue")
+    need_active(tx, what)
+    need_source(cursor, what)
+    need_still(cursor, what)
+    if is_nullish(arg(args, 0)) { return moves(x, cursor, this, none, 1) }
+    alloc key := keys.key_of(args[0])
+    if key == none { D.error("DataError", what + "The parameter is not a valid key.") }
+    need_behind(cursor, key, "", what)
+    return moves(x, cursor, this, key, 1)
+}
+
+# Is that where the cursor has not been yet?
+proc need_behind(cursor, key, primary, what) {
+    alloc here := cursor.at[0] + (primary == "" ? "" : cursor.at[1])
+    alloc to := key + primary
+    if cursor.way in ["next", "nextunique"] {
+        if to <= here { D.error("DataError", what + "The parameter is less than or equal to this cursor's position.") }
+    } elif to >= here {
+        D.error("DataError", what + "The parameter is greater than or equal to this cursor's position.")
+    }
+}
+
+proc n_continue_primary(this, args) {
+    alloc [x, cursor, what, tx] := moving(this, "continuePrimaryKey")
+    D.need(args, 2, what[:-2])
+    need_active(tx, what)
+    need_source(cursor, what)
+    if cursor.about.index == none { D.error("InvalidAccessError", what + "The cursor's source is not an index.") }
+    if not (cursor.way in ["next", "prev"]) { D.error("InvalidAccessError", what + "The cursor's direction is not 'next' or 'prev'.") }
+    need_still(cursor, what)
+    alloc key := keys.key_of(args[0])
+    alloc primary := keys.key_of(args[1])
+    if key == none or primary == none { D.error("DataError", what + "The parameter is not a valid key.") }
+    need_behind(cursor, key, primary, what)
+    return moves(x, cursor, this, key + primary, 1)
+}
+
+proc n_update(this, args) {
+    alloc [x, cursor, what, tx] := moving(this, "update")
+    D.need(args, 1, what[:-2])
+    need_active(tx, what)
+    need_writing(tx, what, "The record may not be updated inside a read-only transaction.")
+    need_source(cursor, what)
+    need_still(cursor, what)
+    if cursor.only_keys { D.error("InvalidStateError", what + "The cursor is a key cursor.") }
+    return write(this, store_about(cursor), args[0], cursor.at[1], false, what, "update' on 'IDBCursor'", cursor.at[1])
+}
+
+# The store that the cursor's records are in
+proc store_about(cursor) {
+    alloc about := cursor.about
+    return about.index == none ? about : H[about.tx.stores[about.id]][3].at()
+}
+
+proc n_cursor_delete(this, args) {
+    alloc [x, cursor, what, tx] := moving(this, "delete")
+    need_active(tx, what)
+    need_writing(tx, what, "The record may not be deleted inside a read-only transaction.")
+    need_source(cursor, what)
+    need_still(cursor, what)
+    if cursor.only_keys { D.error("InvalidStateError", what + "The cursor is a key cursor.") }
+    alloc key := cursor.at[1]
+    return ask(tx, this, proc() {
+        alloc store := live(store_about(cursor))
+        if store != none { shelf.remove(tx.change, store, key) }
+        return [true, proc() { return U }]
+    }, 0)
+}
+
+# --- ranges of keys ----------------------------------------------------------------------------------------------
+
+proc new_range(lower, upper, lower_open, upper_open) {
+    return make("IDBKeyRange", {role: "range", lower: lower, upper: upper, lower_open: lower_open, upper_open: upper_open})
+}
+
+proc key_for_range(v, what) {
+    alloc key := keys.key_of(v)
+    if key == none { D.error("DataError", what + "The parameter is not a valid key.") }
+    return key
+}
+
+proc n_only(this, args) {
+    alloc what := calls("only", "IDBKeyRange")
+    D.need(args, 1, what[:-2])
+    alloc key := key_for_range(args[0], what)
+    return new_range(key, key, false, false)
+}
+
+proc n_bound_at(this, args) {
+    alloc method := native_data()
+    alloc what := calls(method, "IDBKeyRange")
+    D.need(args, 1, what[:-2])
+    alloc key := key_for_range(args[0], what)
+    alloc open := X["to_bool"](arg(args, 1))
+    return method == "lowerBound" ? new_range(key, none, open, true) : new_range(none, key, true, open)
+}
+
+proc n_bound(this, args) {
+    alloc what := calls("bound", "IDBKeyRange")
+    D.need(args, 2, what[:-2])
+    alloc lower := key_for_range(args[0], what)
+    alloc upper := key_for_range(args[1], what)
+    alloc [a, b] := [X["to_bool"](arg(args, 2)), X["to_bool"](arg(args, 3))]
+    if lower > upper { D.error("DataError", what + "The lower key is greater than the upper key.") }
+    if lower == upper and (a or b) { D.error("DataError", what + "The lower key and upper key are equal and one of the bounds is open.") }
+    return new_range(lower, upper, a, b)
+}
+
+proc g_range(this, args) {
+    alloc x := mine(this, "range")
+    match native_data() {
+        case "lower" { return x.lower == none ? U : keys.value_of(x.lower) }
+        case "upper" { return x.upper == none ? U : keys.value_of(x.upper) }
+        case "lowerOpen" { return x.lower_open }
+    }
+    return x.upper_open
+}
+
+proc n_includes(this, args) {
+    alloc x := mine(this, "range")
+    alloc what := calls("includes", "IDBKeyRange")
+    D.need(args, 1, what[:-2])
+    alloc key := key_for_range(args[0], what)
+    alloc [low, high] := keys.between(x.lower, x.upper, x.lower_open, x.upper_open)
+    return key >= low and key < high
+}
+
+# --- indexedDB -------------------------------------------------------------------------------------------------------
+
+proc is_factory(this) { if not is_role(this, "factory") { throw_type("Illegal invocation") } }
+
+proc not_shut_in(what) {
+    if D.is_shut_in() { D.error("SecurityError", what + "access to the Indexed Database API is denied in this context.") }
+}
+
+proc version_from(v, what) {
+    alloc n := X["to_num"](v)
+    if n != n { throw_type(what + "Value is not of type 'unsigned long long'.") }
+    if n - n != 0.0 { throw_type(what + "Value is infinite and not of type 'unsigned long long'.") }
+    n := X["trunc_f"](n)
+    if n < 0.0 or n > MOST_VERSION { throw_type(what + "Value is outside the 'unsigned long long' value range.") }
+    if n == 0.0 { throw_type(what + "The version provided must not be 0.") }
+    return int(n)
+}
+
+proc n_open(this, args) {
+    is_factory(this)
+    alloc what := calls("open", "IDBFactory")
+    D.need(args, 1, what[:-2])
+    alloc name := text_from(args[0], what)
+    alloc version := type_of(arg(args, 1)) == 0 ? none : version_from(args[1], what)
+    not_shut_in(what)
+    alloc h := new_request("IDBOpenDBRequest", 0, 0)
+    alloc no := number()
+    alloc base := has_key(BASES, name) ? BASES[name] : (has_key(KEPT, name) ? KEPT[name] : none)
+    ASKED[f"{no}"] := {what: "open", h: h, name: name, base: base, blocked: false}
+    alloc have := base != none and base.id != ""
+    if not tell("open", [no, name, version, have ? base.id : none, have ? base.seq : none]) { nobody_there(no) }
+    return h
+}
+
+proc n_delete_database(this, args) {
+    is_factory(this)
+    alloc what := calls("deleteDatabase", "IDBFactory")
+    D.need(args, 1, what[:-2])
+    alloc name := text_from(args[0], what)
+    not_shut_in(what)
+    alloc h := new_request("IDBOpenDBRequest", 0, 0)
+    alloc no := number()
+    ASKED[f"{no}"] := {what: "delete", h: h, name: name, base: none, blocked: false}
+    if not tell("delete", [no, name]) { nobody_there(no) }
+    return h
+}
+
+# There is no browser around, only a program that shows pages: nothing can be kept.
+proc nobody_there(no) { hear("failed", [no, "UnknownError", "Internal error opening backing store for indexedDB.open."]) }
+
+proc n_databases(this, args) {
+    alloc p := promise.new_promise()
+    try { is_factory(this) } except e {
+        promise.reject_promise(p, X["caught"](e))
+        return p
+    }
+    if D.is_shut_in() {
+        promise.reject_promise(p, D.exception("SecurityError", calls("databases", "IDBFactory") + "Access to the IndexedDB API is denied in this context."))
+        return p
+    }
+    alloc no := number()
+    ASKED[f"{no}"] := {what: "list", h: p, blocked: false}
+    if not tell("list", [no]) { hear("list", [no, []]) }
+    return p
+}
+
+proc n_cmp(this, args) {
+    is_factory(this)
+    alloc what := calls("cmp", "IDBFactory")
+    D.need(args, 2, what[:-2])
+    alloc [a, b] := [keys.key_of(args[0]), none]
+    if a == none { D.error("DataError", what + "The parameter is not a valid key.") }
+    b := keys.key_of(args[1])
+    if b == none { D.error("DataError", what + "The parameter is not a valid key.") }
+    return a < b ? -1.0 : (a > b ? 1.0 : 0.0)
+}
+
+# --- navigator.storage --------------------------------------------------------------------------------------------------
+
+proc shut_out(method) {
+    alloc p := promise.new_promise()
+    promise.reject_promise(p, X["make_error"](9, calls(method, "StorageManager") + "The operation is not supported in this context."))
+    return p
+}
+
+proc n_estimate(this, args) {
+    if D.is_shut_in() { return shut_out("estimate") }
+    alloc p := promise.new_promise()
+    alloc no := number()
+    ASKED[f"{no}"] := {what: "usage", h: p, blocked: false}
+    if not tell("usage", [no]) { hear("usage", [no, 0, 0]) }
+    return p
+}
+
+# What a page keeps goes when nobody has been to its site for long, and nothing can change that.
+proc n_persist(this, args) {
+    if D.is_shut_in() { return shut_out(native_data()) }
+    alloc p := promise.new_promise()
+    promise.resolve_promise(p, false)
+    return p
+}
+
+# --- what the browser says -------------------------------------------------------------------------------------------------
+
+proc answer(h, result) {
+    alloc x := H[h][3]
+    x.ready := true
+    x.result := result
+    x.error := 0
+    send(h, "success", false, false, {}, "Event")
+}
+
+proc fails(h, name, words) {
+    alloc x := H[h][3]
+    x.ready := true
+    x.result := U
+    x.error := D.exception(name, words)
+    send(h, "error", true, true, {}, "Event")
+}
+
+proc version_event(h, name, old, new) {
+    alloc props := {oldVersion: old * 1.0, newVersion: new == none ? 0 : new * 1.0}
+    return send(h, name, false, false, props, "IDBVersionChangeEvent")
+}
+
+# The request with this number, which has its answer now.
+proc answered(no) {
+    alloc key := f"{no}"
+    if not has_key(ASKED, key) { return none }
+    alloc one := ASKED[key]
+    dict_delete(ASKED, key)
+    return one
+}
+
+# What is told here is true at once. Scripts hear of it when it is their turn.
+proc hear(verb, args) {
+    due := true
+    match verb {
+        case "opened" { is_open(args) }
+        case "upgrade" { is_to_change(args) }
+        case "change" {
+            alloc [no, old, new] := args
+            happens(proc() {
+                if has_key(CONNS, f"{no}") and CONNS[f"{no}"].state == "open" { version_event(CONNS[f"{no}"].h, "versionchange", old, new) }
+                return tell("heard", [no])
+            })
+        }
+        case "blocked" {
+            alloc [no, old, new] := args
+            if has_key(ASKED, f"{no}") {
+                alloc one := ASKED[f"{no}"]
+                one.blocked := true
+                happens(proc() { return version_event(one.h, "blocked", old, new) })
+            }
+        }
+        case "deleted" {
+            alloc one := answered(args[0])
+            if one != none {
+                if has_key(KEPT, one.name) { dict_delete(KEPT, one.name) }
+                happens(proc() {
+                    H[one.h][3].ready := true
+                    return version_event(one.h, "success", args[1], none)
+                })
+            }
+        }
+        case "failed" {
+            alloc one := answered(args[0])
+            if one != none { happens(proc() { return fails(one.h, args[1], args[2]) }) }
+        }
+        case "list" {
+            alloc one := answered(args[0])
+            if one != none {
+                alloc all := {}
+                for [name, version] in args[1] { all[name] := version }
+                promise.resolve_promise(one.h, new_array([about_database(name, all[name]) for name in in_order(dict_keys(all))]))
+            }
+        }
+        case "usage" {
+            alloc one := answered(args[0])
+            if one != none {
+                alloc out := X["new_object"]()
+                alloc details := X["new_object"]()
+                if args[1] > 0 { X["define"](details, "indexedDB", args[1] * 1.0) }
+                X["define"](out, "quota", args[2] * 1.0)
+                X["define"](out, "usage", args[1] * 1.0)
+                X["define"](out, "usageDetails", details)
+                promise.resolve_promise(one.h, out)
+            }
+        }
+        case "yield" {
+            if has_key(BASES, args[0]) {
+                BASES[args[0]].yielding := true
+                may_give(BASES[args[0]])
+            } else { tell("give", [args[0]]) }
+        }
+        case "yours" {
+            if has_key(BASES, args[0]) {
+                BASES[args[0]].rights := args[1] ? "all" : "read"
+                BASES[args[0]].asked := ""
+            }
+        }
+        case "done" {
+            alloc one := answered(args[0])
+            if one != none {
+                alloc base := one.tx.base
+                base.seq := args[1]
+                base.size := args[2]
+                base.left := args[3]
+                happens(proc() { return complete(one.tx) })
+            }
+        }
+        case "refused" {
+            alloc one := answered(args[0])
+            if one != none {
+                happens(proc() {
+                    abort(one.tx, D.exception(args[1], args[2]))
+                    return none
+                })
+            }
+        }
+        case "changed" { others_wrote(args) }
+        case "lost" { is_lost() }
+    }
+}
+
+proc about_database(name, version) {
+    alloc h := X["new_object"]()
+    X["define"](h, "name", name)
+    X["define"](h, "version", version * 1.0)
+    return h
+}
+
+# The database for an answer of the browser: what we have, or what it sends. none when that makes no sense.
+proc base_from(one, version, seq, id, pieces, size, left) {
+    alloc base := one.base
+    if pieces != none or base == none {
+        base := has_key(BASES, one.name) ? BASES[one.name] : new_base(one.name)
+        base.db := shelf.new_db()
+        try { for piece in pieces ?? [] { shelf.apply(base.db, bytes_to_value(piece)) } } except e { return none }
+    }
+    base.id := id
+    base.seq := seq
+    base.size := size
+    base.left := left
+    base.db.version := version
+    return base
+}
+
+proc is_open(args) {
+    alloc [no, version, seq, id, pieces, all, size, left] := args
+    alloc one := answered(no)
+    if one == none { return tell("close", [no]) }       # (we have given it up, see is_lost())
+    alloc base := base_from(one, version, seq, id, pieces, size, left)
+    if base == none {
+        tell("close", [no])
+        happens(proc() { return fails(one.h, "UnknownError", "Internal error opening backing store for indexedDB.open.") })
+        return none
+    }
+    alloc conn := new_conn(no, base, version)
+    if all { base.rights := "all" }
+    happens(proc() { return conn.state == "open" ? answer(one.h, conn.h) : fails(one.h, "AbortError", "The connection was closed.") })
+    return none
+}
+
+proc is_to_change(args) {
+    alloc [no, old, new, seq, id, pieces, size, left] := args
+    alloc one := answered(no)
+    if one == none { return tell("quit", [no]) }
+    alloc base := base_from(one, old, seq, id, pieces, size, left)
+    if base == none {
+        tell("quit", [no])
+        happens(proc() { return fails(one.h, "UnknownError", "Internal error opening backing store for indexedDB.open.") })
+        return none
+    }
+    alloc conn := new_conn(no, base, new)
+    base.rights := "all"
+    happens(proc() {
+        alloc tx := new_tx(conn, "versionchange", none, [], "default")
+        conn.change := tx
+        base.db.version := new
+        tx.open := one.h
+        begins(tx)
+        alloc x := H[one.h][3]
+        x.ready := true
+        x.result := conn.h
+        x.tx := tx.h
+        tx.active := true
+        alloc [_, threw] := version_event(one.h, "upgradeneeded", old, new)
+        tx.active := false
+        if threw { abort(tx, D.exception("AbortError", "Uncaught exception in event handler.")) }
+        return none
+    })
+    return none
+}
+
+# Another page of our site has changed the database.
+proc others_wrote(args) {
+    alloc [name, seq, piece, whole] := args
+    alloc base := has_key(BASES, name) ? BASES[name] : (has_key(KEPT, name) ? KEPT[name] : none)
+    if base == none { return none }
+    if whole or seq == base.seq + 1 {
+        try {
+            alloc version := base.db.version
+            if whole { base.db := shelf.new_db() }
+            shelf.apply(base.db, bytes_to_value(piece))
+            base.db.version := version
+            base.seq := seq
+            return none
+        } except e { }
+    }
+    # what we have is of no use any more
+    if has_key(KEPT, name) { dict_delete(KEPT, name) } else { end_all(base) }
+    return none
+}
+
+# Nobody can use this database any more, whatever the reason.
+proc end_all(base) {
+    for _, conn in {**base.conns} {
+        for tx in TXS { if tx.conn.no == conn.no { abort(tx, D.exception("AbortError", "The connection was closed.")) } }
+        alloc was := conn.state
+        if was == "open" { conn.state := "closing" }
+        closed(conn, "close")
+        if was == "open" { happens(proc() { return send(conn.h, "close", false, false, {}, "Event") }) }
+    }
+    if has_key(KEPT, base.name) { dict_delete(KEPT, base.name) }
+}
+
+# The browser has forgotten everything.
+proc is_lost() {
+    for _, base in {**BASES} { end_all(base) }
+    KEPT := {}
+    for no, one in {**ASKED} {
+        match one.what {
+            case "tx" { hear("refused", [int(no), "AbortError", "The connection was closed."]) }
+            case "list" { hear("list", [int(no), []]) }
+            case "usage" { hear("usage", [int(no), 0, 0]) }
+            else { hear("failed", [int(no), "AbortError", "The connection was closed."]) }
+        }
+    }
+}
+
+# --- turns ------------------------------------------------------------------------------------------------------------------
+
+# This piece of script is over, and the promises that it has led to: who has made a transaction cannot ask anything of it any more
+# until it is told something.
+proc task_over() {
+    if length(FRESH) == 0 { return none }
+    for tx in FRESH { tx.active := false }
+    FRESH := []
+    due := true
+    return none
+}
+
+# Do what is to be done, for `ms` at most. Was there something?
+proc step(ms) {
+    if not due { return false }
+    alloc until := clock_ms() + ms
+    alloc did := false
+    loop next() {
+        did := true
+        if clock_ms() >= until { return true }
+    }
+    due := false
+    return did
+}
+
+proc next() {
+    if length(EVENTS) > 0 {
+        alloc f := list_pop(EVENTS, 0)
+        f()
+        promise.run_microtasks()
+        return true
+    }
+    alloc first := none
+    for tx in TXS {
+        if not is_ready(tx) { continue }
+        if tx.no > turn {
+            first := tx
+            break
+        }
+        first := first ?? tx
+    }
+    if first == none { return false }
+    turn := first.no
+    if length(first.jobs) > 0 {
+        if first.jobs[0].h == 0 {
+            # an index that cannot be
+            alloc job := list_pop(first.jobs, 0)
+            alloc fits := job.run
+            if fits() { abort(first, D.exception(job.said[1], job.said[2])) }
+        } else { tell_job(first) }
+    } elif first.state == "aborting" { aborted(first) } else { commit(first) }
+    promise.run_microtasks()
+    return true
+}
+
+proc is_ready(tx) {
+    if tx.state == "waiting" {
+        if not may_begin(tx) { return false }
+        begins(tx)
+    }
+    return tx.state in ["running", "sealed", "aborting"] and (length(tx.jobs) > 0 or not tx.active)
+}
+
+# How long until step() has something to do: 0 now, -1 when nothing is in sight. For an answer of the browser it is a few ms.
+proc wait() {
+    if due { return 0 }
+    for _, one in ASKED { if one.what == "tx" or not one.blocked { return 20 } }
+    for _, base in BASES { if base.asked != "" { return 20 } }
+    return -1
+}
+
+# What must stay alive although no script holds it.
+proc gc_roots() {
+    alloc out := [FACTORY]
+    for _, conn in CONNS { append(out, conn.h) }
+    for _, one in ASKED { if one.what != "tx" { append(out, one.h) } }
+    for tx in TXS {
+        append(out, tx.h)
+        append(out, tx.open)
+        if type_of(tx.fault) == 2 { append(out, tx.fault) }
+        for job in tx.jobs {
+            append(out, job.h)
+            append(out, job.keep)
+        }
+    }
+    return out
+}
+
+# --- the interfaces ----------------------------------------------------------------------------------------------------------
+
+alloc FACTORY := 0
+
+proc begin(lent) {
+    D := lent
+    [BASES, KEPT, CONNS, TXS, FRESH, ASKED, EVENTS] := [{}, {}, {}, [], [], {}, []]
+    alloc P := D.P
+    alloc target := P["EventTarget"]
+    proc face(name, parent, reads, does, hears) {
+        D.iface(name, parent)
+        for key, what in reads {
+            alloc [read, data] := type_of(what) == 5 ? what : [what, 0]
+            alloc write := name in ["IDBObjectStore", "IDBIndex"] and key == "name" ? new_native_with(s_name, "set name", 1, name == "IDBIndex" ? "index" : "store") : 0
+            D.accessor(P[name], key, new_native_with(read, "get " + key, 0, data), write)
+        }
+        for key, what in does { D.method(name, key, what[0], what[1], length(what) > 2 ? what[2] : 0) }
+        for event in hears {
+            alloc [read, write] := D.handler("on" + event)
+            D.accessor(P[name], "on" + event, new_native_with(read, "get on" + event, 0, 0), new_native_with(write, "set on" + event, 1, 0))
+        }
+    }
+    alloc object := I[1]
+    face("DOMStringList", object, {length: g_names_length}, {contains: [n_names_contains, 1], item: [n_names_item, 1]}, [])
+    X["define_hidden"](P["DOMStringList"], "@@iterator", get(I[3], "values"))
+    face("IDBFactory", object, {}, {cmp: [n_cmp, 2], databases: [n_databases, 0], deleteDatabase: [n_delete_database, 1], open: [n_open, 1]}, [])
+    face("IDBRequest", target, {result: g_result, error: g_error, source: g_source, transaction: g_request_tx, readyState: g_ready}, {}, ["success", "error"])
+    face("IDBOpenDBRequest", P["IDBRequest"], {}, {}, ["blocked", "upgradeneeded"])
+    face("IDBDatabase", target, {name: g_db_name, version: g_db_version, objectStoreNames: g_db_names},
+        {close: [n_db_close, 0], createObjectStore: [n_create_store, 1], deleteObjectStore: [n_delete_store, 1], transaction: [n_transaction, 1]},
+        ["abort", "close", "error", "versionchange"])
+    face("IDBTransaction", target, {objectStoreNames: g_tx_names, mode: g_tx_mode, durability: g_tx_sure, db: g_tx_db, error: g_tx_error},
+        {abort: [n_tx_abort, 0], commit: [n_tx_commit, 0], objectStore: [n_tx_store, 1]}, ["abort", "complete", "error"])
+    proc reading(role) {
+        alloc out := {}
+        for key, what in {count: [n_count, 0], get: [n_get, 1], getAll: [n_get_all, 0], getAllKeys: [n_get_all, 0], getAllRecords: [n_get_all, 0], getKey: [n_get, 1], openCursor: [n_open_cursor, 0], openKeyCursor: [n_open_cursor, 0]} {
+            out[key] := [*what, [key, role]]
+        }
+        return out
+    }
+    face("IDBObjectStore", object, {name: g_store_name, keyPath: g_store_path, indexNames: g_store_indexes, transaction: g_store_tx, autoIncrement: g_store_counts}, {
+        **reading("store"), add: [n_put, 1, "add"], put: [n_put, 1, "put"], clear: [n_clear, 0, ["clear", "store"]], delete: [n_delete, 1, ["delete", "store"]],
+        createIndex: [n_create_index, 2], deleteIndex: [n_delete_index, 1], index: [n_store_index, 1]
+        }, [])
+    face("IDBIndex", object, {name: g_index_name, objectStore: g_index_store, keyPath: g_index_path, multiEntry: g_index_each, unique: g_index_unique}, reading("index"), [])
+    face("IDBRecord", object, {key: [g_record, "key"], primaryKey: [g_record, "primaryKey"], value: [g_record, "value"]}, {}, [])
+    face("IDBCursor", object, {source: g_cursor_source, direction: g_cursor_way, key: [g_cursor, "key"], primaryKey: [g_cursor, "primaryKey"], request: g_cursor_request}, {
+        advance: [n_advance, 1], "continue": [n_continue, 0], continuePrimaryKey: [n_continue_primary, 2], delete: [n_cursor_delete, 0], update: [n_update, 1]
+        }, [])
+    face("IDBCursorWithValue", P["IDBCursor"], {value: [g_cursor, "value"]}, {}, [])
+    face("IDBKeyRange", object, {lower: [g_range, "lower"], upper: [g_range, "upper"], lowerOpen: [g_range, "lowerOpen"], upperOpen: [g_range, "upperOpen"]}, {includes: [n_includes, 1]}, [])
+    alloc of_ranges := get(P["IDBKeyRange"], "constructor")
+    for key, what in {bound: [n_bound, 2], lowerBound: [n_bound_at, 1], only: [n_only, 1], upperBound: [n_bound_at, 1]} {
+        H[of_ranges][2][key] := new_native_with(what[0], key, what[1], key)
+    }
+    FACTORY := make("IDBFactory", {role: "factory"})
+    D.accessor(I[0], "indexedDB", new_native_with(proc(this, args) { return FACTORY }, "get indexedDB", 0, 0), 0)
+}
+
+# navigator.storage
+proc manager() {
+    D.iface("StorageManager", I[1])
+    for key, what in {estimate: n_estimate, persist: n_persist, persisted: n_persist} { D.method("StorageManager", key, what, 0, key) }
+    alloc only := make("StorageManager", {role: "manager"})
+    X["define_hidden"](D.P["StorageManager"], "@@only", only)
+    D.accessor(D.P["Navigator"], "storage", new_native_with(proc(this, args) { return only }, "get storage", 0, 0), 0)
+}

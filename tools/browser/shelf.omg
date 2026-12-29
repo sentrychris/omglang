@@ -1,0 +1,537 @@
+;;;omg
+
+# tools/browser/shelf.omg
+#
+# A database of indexed.omg as it is held in the memory of a page: stores with
+# records in the order of their keys, indexes, and what a transaction has
+# changed. Nothing here knows of scripts: a key is a text that is compared as
+# it stands (keys.omg makes them), a value is bytes (posts.pack).
+#
+# Records are in rows: [the keys, what belongs to them, how many], the first
+# two cut into pieces of PIECE at most, so that nothing long has to move when
+# something comes in between. Of a store what belongs to a key is
+#
+#   [the value, its keys in the indexes: number of the index, key, number, key ...]
+#
+# and of an index the key is that of the index with that of the record behind
+# it, and what belongs to it is the key of the record. No key begins with
+# another one (see keys.omg), so those of one index key stand together, in the
+# order of the records, and all of them come before that key with "6" behind
+# it: AFTER. A range is always "from this text on, and before that one".
+#
+# A transaction holds what it has changed (begin()). undo() makes everything as
+# it was; ops_of() says it in a list, which others apply() to theirs. That is
+# also what is on the disk:
+#
+#   ["p", store, key, value, index keys]   a record
+#   ["m", store, key, index keys]          a record has other index keys now
+#   ["d", store, key]                      it is gone
+#   ["c", store]                           all of the store's are gone
+#   ["n", store, number]                   the number that its next record gets
+#   ["x", store]                           the store is gone
+#   ["s", [[store, name, key path, does it count?, [[index, name, key path, unique?, for each?] ...]] ...], last]
+#                                          the stores that there are now, and the last number that one has got
+#
+# Stores and indexes are known by a number as text, which no other one of the
+# database gets later.
+
+alloc PIECE := 256
+alloc AFTER := "6"                   # behind a key: after all that begins with it, before all others
+alloc END := "9"                     # after all keys
+alloc MOST_COUNT := 9007199254740992      # the highest number that a store counts to
+
+# --- rows ----------------------------------------------------------------------------------
+
+proc new_rows() { return [[], [], 0] }
+
+alloc piece := 0                     # where seek() has come to
+alloc place := 0
+
+# Go to the first key that is not before `key`. Is it that one?
+proc seek(rows, key) {
+    alloc keys := rows[0]
+    alloc low := 0
+    alloc high := length(keys)
+    loop low < high {
+        alloc middle := (low + high) // 2
+        if keys[middle][0] <= key { low := middle + 1 } else { high := middle }
+    }
+    place := 0
+    piece := low
+    if low == 0 { return false }
+    alloc list := keys[low - 1]
+    low := 0
+    high := length(list)
+    loop low < high {
+        alloc middle := (low + high) // 2
+        if list[middle] < key { low := middle + 1 } else { high := middle }
+    }
+    if low == length(list) { return false }
+    piece -= 1
+    place := low
+    return list[low] == key
+}
+
+proc value_at(rows, key) { return seek(rows, key) ? rows[1][piece][place] : none }
+
+proc put_row(rows, key, value) {
+    if seek(rows, key) {
+        rows[1][piece][place] := value
+        return none
+    }
+    rows[2] += 1
+    if place == 0 and piece > 0 {
+        # behind the last of the piece before
+        piece -= 1
+        place := length(rows[0][piece])
+    }
+    if length(rows[0]) == 0 {
+        append(rows[0], [key])
+        append(rows[1], [value])
+        return none
+    }
+    alloc [keys, values] := [rows[0][piece], rows[1][piece]]
+    alloc n := length(keys)
+    if place == n and (n < PIECE or piece == length(rows[0]) - 1) {
+        # most come in their order
+        if n < PIECE {
+            append(keys, key)
+            append(values, value)
+        } else {
+            append(rows[0], [key])
+            append(rows[1], [value])
+        }
+        return none
+    }
+    keys := [*keys[:place], key, *keys[place:]]
+    values := [*values[:place], value, *values[place:]]
+    if n < PIECE {
+        rows[0][piece] := keys
+        rows[1][piece] := values
+        return none
+    }
+    alloc half := length(keys) // 2
+    rows[0] := [*rows[0][:piece], keys[:half], keys[half:], *rows[0][piece + 1:]]
+    rows[1] := [*rows[1][:piece], values[:half], values[half:], *rows[1][piece + 1:]]
+    return none
+}
+
+proc drop_row(rows, key) {
+    if not seek(rows, key) { return none }
+    rows[2] -= 1
+    if length(rows[0][piece]) == 1 {
+        list_pop(rows[0], piece)
+        list_pop(rows[1], piece)
+    } else {
+        list_pop(rows[0][piece], place)
+        list_pop(rows[1][piece], place)
+    }
+    return none
+}
+
+alloc found := ["", none]            # what next_row() has found: the key, and what belongs to it
+
+# The first row from `low` on, or the last one, of those before `high`. Is there one?
+proc next_row(rows, low, high, back) {
+    seek(rows, back ? high : low)
+    if back {
+        if place == 0 {
+            piece -= 1
+            if piece < 0 { return false }
+            place := length(rows[0][piece])
+        }
+        place -= 1
+    } elif piece >= length(rows[0]) {
+        return false
+    }
+    found[0] := rows[0][piece][place]
+    found[1] := rows[1][piece][place]
+    return back ? found[0] >= low : found[0] < high
+}
+
+# How many rows there are from `low` on and before `high`.
+proc count_rows(rows, low, high) {
+    if low == "" and high == END { return rows[2] }
+    if low >= high { return 0 }
+    seek(rows, low)
+    alloc [first, at] := [piece, place]
+    seek(rows, high)
+    alloc n := place - at
+    loop first < piece {
+        n += length(rows[0][first])
+        first += 1
+    }
+    return n
+}
+
+# Call each(key, what belongs to it) for those rows, `most` at most.
+proc each_row(rows, low, high, most, each) {
+    seek(rows, low)
+    alloc [p, i] := [piece, place]
+    loop most > 0 and p < length(rows[0]) {
+        alloc [keys, values] := [rows[0][p], rows[1][p]]
+        loop i < length(keys) {
+            if most == 0 or keys[i] >= high { return none }
+            each(keys[i], values[i])
+            most -= 1
+            i += 1
+        }
+        i := 0
+        p += 1
+    }
+    return none
+}
+
+# --- a database ----------------------------------------------------------------------------
+
+proc new_db() {
+    return {
+        version: 0,
+        stores: {},                  # number -> store
+        last: 0,                     # the last number that a store or index has got
+        size: 0                      # bytes that its records take, more or less
+    }
+}
+
+proc new_store(id, name, path, counts) {
+    return {id: id, name: name, path: path, counts: counts, next: 1, rows: new_rows(), indexes: {}}
+}
+
+proc new_index(id, name, path, unique, each) {
+    return {id: id, name: name, path: path, unique: unique, each: each, rows: new_rows()}
+}
+
+proc store_named(db, name) {
+    for _, store in db.stores { if store.name == name { return store } }
+    return none
+}
+
+proc index_named(store, name) {
+    for _, index in store.indexes { if index.name == name { return index } }
+    return none
+}
+
+proc weight(key, record) {
+    alloc n := 16 + length(key) + length(record[0])
+    alloc marks := record[1]
+    alloc i := 1
+    loop i < length(marks) {
+        n += 8 + length(marks[i])
+        i += 2
+    }
+    return n
+}
+
+# This key has that record from now on, or none.
+proc set_record(db, store, key, record) {
+    alloc old := value_at(store.rows, key)
+    alloc indexes := store.indexes
+    if old != none {
+        alloc marks := old[1]
+        db.size -= weight(key, old)
+        for i in 0..length(marks) // 2 {
+            if has_key(indexes, marks[2 * i]) { drop_row(indexes[marks[2 * i]].rows, marks[2 * i + 1] + key) }
+        }
+    }
+    if record == none {
+        if old != none { drop_row(store.rows, key) }
+        return old
+    }
+    put_row(store.rows, key, record)
+    db.size += weight(key, record)
+    alloc marks := record[1]
+    for i in 0..length(marks) // 2 {
+        if has_key(indexes, marks[2 * i]) { put_row(indexes[marks[2 * i]].rows, marks[2 * i + 1] + key, key) }
+    }
+    return old
+}
+
+# The index that has one of these keys for another record already, and may not; or none.
+proc taken(store, key, marks) {
+    for i in 0..length(marks) // 2 {
+        alloc [id, mark] := [marks[2 * i], marks[2 * i + 1]]
+        if not has_key(store.indexes, id) or not store.indexes[id].unique { continue }
+        alloc rows := store.indexes[id].rows
+        if next_row(rows, mark, mark + AFTER, false) and (found[1] != key or next_row(rows, mark + key + AFTER, mark + AFTER, false)) { return store.indexes[id] }
+    }
+    return none
+}
+
+# --- what a transaction changes --------------------------------------------------------------
+
+proc begin(db) {
+    return {
+        db: db,
+        back: [],                    # what to do, from the last to the first, to have it as it was
+        keys: {},                    # number of a store -> {key: has the value changed too?}
+        cleared: {},                 # stores that had been emptied before that
+        counted: {},                 # and those whose next number is another one
+        made: {},                    # stores that nobody else knows yet,
+        gone: [],                    # and those that are gone
+        shaped: false                # there are other stores or indexes now
+    }
+}
+
+proc is_changed(t) { return length(t.back) > 0 }
+
+proc touch(t, store, key, whole) {
+    if not has_key(t.keys, store.id) { t.keys[store.id] := {} }
+    alloc keys := t.keys[store.id]
+    if whole or not has_key(keys, key) { keys[key] := whole }
+    return none
+}
+
+proc put(t, store, key, value, marks) {
+    alloc old := set_record(t.db, store, key, [value, marks])
+    append(t.back, ["row", store, key, old])
+    touch(t, store, key, true)
+    return none
+}
+
+proc mark(t, store, key, marks) {
+    alloc old := value_at(store.rows, key)
+    if old == none { return none }
+    set_record(t.db, store, key, [old[0], marks])
+    append(t.back, ["row", store, key, old])
+    touch(t, store, key, false)
+    return none
+}
+
+proc remove(t, store, key) {
+    alloc old := set_record(t.db, store, key, none)
+    if old != none {
+        append(t.back, ["row", store, key, old])
+        touch(t, store, key, true)
+    }
+    return none
+}
+
+proc clear(t, store) {
+    if store.rows[2] == 0 { return none }
+    append(t.back, ["rows", store, store.rows, {id: index.rows for id, index in store.indexes}, t.db.size])
+    each_row(store.rows, "", END, store.rows[2], proc(key, record) { t.db.size -= weight(key, record) })
+    store.rows := new_rows()
+    for _, index in store.indexes { index.rows := new_rows() }
+    t.cleared[store.id] := true
+    t.keys[store.id] := {}
+    return none
+}
+
+proc count(t, store, next) {
+    append(t.back, ["next", store, store.next])
+    store.next := next
+    t.counted[store.id] := true
+    return none
+}
+
+proc new_number(db) {
+    db.last += 1
+    return f"{db.last}"
+}
+
+proc make_store(t, name, path, counts) {
+    alloc store := new_store(new_number(t.db), name, path, counts)
+    t.db.stores[store.id] := store
+    append(t.back, ["made", store])
+    t.made[store.id] := true
+    t.shaped := true
+    return store
+}
+
+proc drop_store(t, store) {
+    append(t.back, ["stores", {**t.db.stores}, t.db.size])
+    each_row(store.rows, "", END, store.rows[2], proc(key, record) { t.db.size -= weight(key, record) })
+    dict_delete(t.db.stores, store.id)
+    if not has_key(t.made, store.id) { append(t.gone, store.id) }
+    t.shaped := true
+    return none
+}
+
+proc make_index(t, store, name, path, unique, each) {
+    alloc index := new_index(new_number(t.db), name, path, unique, each)
+    append(t.back, ["indexes", store, {**store.indexes}])
+    store.indexes[index.id] := index
+    t.shaped := true
+    return index
+}
+
+proc drop_index(t, store, index) {
+    append(t.back, ["indexes", store, {**store.indexes}])
+    dict_delete(store.indexes, index.id)
+    t.shaped := true
+    return none
+}
+
+# A store or an index has another name.
+proc rename(t, one, name) {
+    append(t.back, ["name", one, one.name])
+    one.name := name
+    t.shaped := true
+    return none
+}
+
+proc undo(t) {
+    alloc db := t.db
+    alloc i := length(t.back) - 1
+    loop i >= 0 {
+        alloc one := t.back[i]
+        match one[0] {
+            case "row" { set_record(db, one[1], one[2], one[3]) }
+            case "rows" {
+                one[1].rows := one[2]
+                for id, rows in one[3] { one[1].indexes[id].rows := rows }
+                db.size := one[4]
+            }
+            case "next" { one[1].next := one[2] }
+            case "made" { dict_delete(db.stores, one[1].id) }
+            case "stores" {
+                db.stores := one[1]
+                db.size := one[2]
+            }
+            case "indexes" { one[1].indexes := one[2] }
+            case "name" { one[1].name := one[2] }
+        }
+        i -= 1
+    }
+    t.back := []
+    return none
+}
+
+# --- as a list -------------------------------------------------------------------------------
+
+proc shape_of(db) {
+    return ["s", [[store.id, store.name, store.path, store.counts, [[index.id, index.name, index.path, index.unique, index.each] for _, index in store.indexes]] for _, store in db.stores], db.last]
+}
+
+proc ops_of(t) {
+    alloc out := [["x", id] for id in t.gone]
+    if t.shaped { append(out, shape_of(t.db)) }
+    for id, store in t.db.stores {
+        if has_key(t.cleared, id) { append(out, ["c", id]) }
+        if has_key(t.counted, id) { append(out, ["n", id, store.next]) }
+        if not has_key(t.keys, id) { continue }
+        for key, whole in t.keys[id] {
+            alloc record := value_at(store.rows, key)
+            append(out, record == none ? ["d", id, key] : (whole ? ["p", id, key, record[0], record[1]] : ["m", id, key, record[1]]))
+        }
+    }
+    return out
+}
+
+# The same for a database with everything in it.
+proc all_of(db) {
+    alloc out := [shape_of(db)]
+    for id, store in db.stores {
+        append(out, ["n", id, store.next])
+        each_row(store.rows, "", END, store.rows[2], proc(key, record) { append(out, ["p", id, key, record[0], record[1]]) })
+    }
+    return out
+}
+
+# --- what others have written -----------------------------------------------------------------
+#
+# It comes from the disk or from another page of the same site, and nobody has
+# to believe either: what makes no sense ends it.
+
+proc wrong() { panic("this is no database") }
+proc need(yes) { if not yes { wrong() } }
+
+proc is_path(v) {
+    return v == none or type_of(v) == 4 or type_of(v) == 5 and length(v) > 0 and length([1 for one in v if type_of(one) != 4]) == 0
+}
+
+proc is_number(v) { return type_of(v) == 4 and length(v) > 0 and length(v) < 16 and length([1 for b in string_bytes(v) if b < 48 or b > 57]) == 0 and v[0] != "0" }
+
+# Does it begin like a key? The rest is seen when somebody asks for it.
+proc is_key(v) { return type_of(v) == 4 and v >= "1" and v < AFTER }
+
+proc are_marks(v) {
+    if type_of(v) != 5 or length(v) % 2 != 0 { return false }
+    for i in 0..length(v) // 2 { if type_of(v[2 * i]) != 4 or not is_key(v[2 * i + 1]) { return false } }
+    return true
+}
+
+proc apply(db, ops) {
+    need(type_of(ops) == 5)
+    for op in ops {
+        need(type_of(op) == 5 and length(op) > 1)
+        if op[0] == "s" {
+            need(length(op) == 3 and type_of(op[1]) == 5 and type_of(op[2]) == 2 and op[2] >= 0 and op[2] < 1_000_000_000_000_000)
+            reshape(db, op[1], op[2])
+            continue
+        }
+        need(type_of(op[0]) == 4 and type_of(op[1]) == 4 and has_key(db.stores, op[1]))
+        alloc store := db.stores[op[1]]
+        match op[0] {
+            case "p" {
+                need(length(op) == 5 and is_key(op[2]) and is_bytes(op[3]) and are_marks(op[4]))
+                set_record(db, store, op[2], [op[3], op[4]])
+            }
+            case "m" {
+                need(length(op) == 4 and is_key(op[2]) and are_marks(op[3]))
+                alloc old := value_at(store.rows, op[2])
+                need(old != none)
+                set_record(db, store, op[2], [old[0], op[3]])
+            }
+            case "d" {
+                need(length(op) == 3 and is_key(op[2]))
+                set_record(db, store, op[2], none)
+            }
+            case "c" {
+                clear(begin(db), store)
+            }
+            case "n" {
+                need(length(op) == 3 and type_of(op[2]) == 2 and op[2] >= 1 and op[2] <= MOST_COUNT + 1)
+                store.next := op[2]
+            }
+            case "x" {
+                drop_store(begin(db), store)
+            }
+            else { wrong() }
+        }
+    }
+    return db
+}
+
+proc is_bytes(v) {
+    if type_of(v) != 5 { return false }
+    try { bytes_copy(v, 0, bytes_repeat(0, 1), 0, length(v) == 0 ? 0 : 1) } except e { return false }
+    return true
+}
+
+proc reshape(db, list, last) {
+    db.last := larger(db.last, last)
+    alloc stores := {}
+    alloc names := {}
+    for one in list {
+        need(type_of(one) == 5 and length(one) == 5)
+        alloc [id, name, path, counts, indexes] := one
+        need(is_number(id) and not has_key(stores, id) and type_of(name) == 4 and not has_key(names, name) and is_path(path))
+        need(type_of(counts) == 1 and type_of(indexes) == 5)
+        names[name] := true
+        alloc store := has_key(db.stores, id) ? db.stores[id] : new_store(id, name, path, counts)
+        store.name := name
+        store.path := path
+        store.counts := counts
+        stores[id] := store
+        alloc have := {}
+        alloc called := {}
+        for two in indexes {
+            need(type_of(two) == 5 and length(two) == 5)
+            alloc [number, label, way, unique, each] := two
+            need(is_number(number) and not has_key(have, number) and type_of(label) == 4 and not has_key(called, label) and is_path(way) and way != none)
+            need(type_of(unique) == 1 and type_of(each) == 1)
+            called[label] := true
+            alloc index := has_key(store.indexes, number) ? store.indexes[number] : new_index(number, label, way, unique, each)
+            index.name := label
+            have[number] := index
+            need(int(number) <= last)
+        }
+        store.indexes := have
+        need(int(id) <= last)
+    }
+    db.stores := stores
+    return none
+}
+
+proc larger(a, b) { return a > b ? a : b }
