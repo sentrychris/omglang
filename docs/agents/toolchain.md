@@ -109,7 +109,8 @@ State lives in `cc_*` globals; `compile_reset` clears them.
   `[OPNAME, payload]`. Name resolution: `cc_resolve_load`,
   `cc_resolve_store`; builtins: `cc_builtins`, `cc_is_builtin`;
   `panic`/`raise` → `cc_raise_kind`, `compile_raise`; reserved globals `args`,
-  `module_file`, `current_dir` → `cc_is_reserved`.
+  `module_file`, `current_dir` → `cc_is_reserved`; an imported file that declares
+  one of them has its own (`cc_has_its_own`).
   - **Constant folding & dead-branch elimination**: `cc_const_val` /
     `cc_emit_const` evaluate pure compile-time literal expressions
     (integers, strings, booleans, `none`, short-circuit `and`/`or`,
