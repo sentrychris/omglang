@@ -383,6 +383,15 @@ SyntaxError: Expected '{' but got '-' on line 2 in FILE
   2:10 | proc h() -> Int { return 1 }
        |          ^
   hint: what a proc gives stands behind a colon: 'proc(x: Int): Int'"
+shown "a value for what cannot have one" 'alloc xs := [1]\nxs[0:1] := [2]\nlength(xs) += 1\n' \
+"SyntaxError: Unexpected token ':=' on line 2 in FILE
+  2:9 | xs[0:1] := [2]
+      |         ^^
+  hint: only a name, a field or an item can get a value: 'x', 'x.name', 'x[i]'
+SyntaxError: Unexpected token '+=' on line 3 in FILE
+  3:12 | length(xs) += 1
+       |            ^^
+  hint: only a name, a field or an item can get a value: 'x', 'x.name', 'x[i]'"
 shown "a type from another language" 'typedef Id = Int\n' \
 "SyntaxError: Unexpected character '=' on line 1 in FILE
   1:12 | typedef Id = Int
