@@ -19,6 +19,11 @@ A star stands before the usual one.
   `quality`, `sides`, `color`, `source` and `type`; `size=` takes it back
 - `test NAME`: prints a page that shows whether all is well
 - `identify NAME`: the printer blinks or makes a sound, if it can
+- `trust NAME`: this printer has a new certificate, and that is right
+
+A printer with an address that begins with `ipps://` speaks TLS. Its first certificate is
+believed and written down in `~/.config/omg/certificates.toml`. If it shows another one later,
+what you print waits until you say `trust`.
 
 Your printers are in `~/.config/omg/printers.toml`, and those for everybody on this
 computer in `/etc/printers.toml`.

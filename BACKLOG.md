@@ -39,11 +39,11 @@ What is being done in each lane, and what to take if nobody has it:
 | L | L37, then L46 | One thread at a time, so nothing until those are in |
 | K | K51, then K52 and K58 | The same. K30 is small and touches only the start from a BIOS |
 | D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
-| G | G44, G53, G54 | G55: the timers of pages in the browser go wrong when the clock is set |
+| G | G53, G54 | G55: the timers of pages in the browser go wrong when the clock is set. Then G50 and G51: what `git` and the PDF documents still lack |
 | I | | I13, pictures of programs in sources. I9 needs a person: no update can be published without a key |
 | T | T28: the browser runs what strangers write with all rights of the user | T30: a page with 50 pictures waits for each |
 
-**Numbers.** New items take the next free one: L51, K62, D7, G60, I14, T36, P2.
+**Numbers.** New items take the next free one: L51, K62, D8, G60, I14, T36, P2.
 Those below them that are not in this list are given out. New decisions: 48, or
 the next free one when the pull request goes in.
 
@@ -88,6 +88,7 @@ the next free one when the pull request goes in.
 | K50 | M | open; two kinds of chips are finished | **Wi-Fi, faster and with more chips.** Intel's cards do 802.11n, so far only with an imitated card: see how fast the real one is. Then 802.11n for the MT7601U (54 Mbit/s at most), RTL8188EU, AR9271 or MT7612U, and lower rights for the service ([decision](docs/adr/0037-wifi-as-a-program.md)) |
 | D2 | S | the driver and its settings are finished | **Touchpads on I2C**, which most notebooks have ([guide](tools/touchpad/README.md)). One real one works, an ELAN1200. Each user has settings for it, and two fingers also scroll to the sides, which nobody has tried on a real one. Then: controllers of other makers, touch screens |
 | D3 | M | taken | **USB that is still missing**: UASP, sound on controllers from before xHCI, recording. Disks behind Intel's VMD have a driver (`tools/os/kernel/vmd.omg`) that only an imitated one has tried: it needs a report from a real computer |
+| D7 | M | open | **Old printers and scanners that need a driver**: most that only scan and have only USB. Somebody needs one to try. And printers that want a password: a job waits when nobody is there to ask ([printing](tools/print/README.md#limits)) |
 
 ## Desktop
 
@@ -100,7 +101,6 @@ server, types and clicks, and compares pictures.
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
 | G41 | M | open | **What the Game Boy emulators still lack**: the exact timing of the Advance's cartridges (232 of mGBA's checks fail, mGBA itself fails 252), two rare cartridges, infrared ([list](tools/gb/ACCURACY.md)). In the window, status and lists speak English only |
-| G44 | S | taken | **Scanning, what is left**: scanners that want a password, copying (scan, then print), old printers and scanners that need a driver ([scanning](tools/scan/README.md)) |
 | G49 | M | open | **The handheld**: sleep with the lid closed; its own kernel as the normal start once it has run for hours; on ARM no `ptrace`, core files, seccomp or USB ([handheld](docs/handoff/handheld.md)) |
 | G50 | S | open | **git**: signatures through `gpg` or `ssh-keygen -Y`, `git daemon`, a quarantine for what is pushed ([what else](tools/git/README.md)) |
 | G51 | S | open | **PDF documents**: notes of one's own, sums and formats that a form works out without scripts, signing |

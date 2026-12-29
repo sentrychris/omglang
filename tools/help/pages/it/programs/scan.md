@@ -1,4 +1,4 @@
-<!-- Translated from English page ef7e0d4e. -->
+<!-- Translated from English page 79096dbc. -->
 
 # Scansionare
 
@@ -30,6 +30,22 @@ quando sono più d’una ricevono dei numeri. Lo sceglie dove scrive il nome.
 
 `Escape` ferma lo scanner. Quando non sta scansionando chiude la finestra, e prima chiede se ci sono
 pagine che non ha salvato.
+
+## Copie
+
+«Stampa…» o `Ctrl+P` passa le pagine alla finestra che [stampa](print.md). Lì sceglie la stampante e
+quante copie fare. Le pagine scansionate su due lati vengono stampate su due lati, se la stampante lo sa
+fare. Per questo non serve salvare le pagine.
+
+## Uno scanner che chiede una password
+
+Allora la chiede una finestra di dialogo. Molti scanner vogliono solo una password e nessun nome. La
+finestra la dimentica quando la chiude, e non viene scritta da nessuna parte. Se il dialogo dice che altri
+potrebbero leggere la password, lo scanner non cifra ciò che gli viene inviato. In quel caso ne usi una
+che non apre nient’altro.
+
+Se la finestra chiede se uno scanner è ancora lo stesso, vuol dire che mostra un certificato diverso da
+prima. È giusto se è stato configurato di nuovo. Se nessuno l’ha fatto, chieda a chi si occupa della rete.
 
 ## Quando non si trova nessuno scanner
 
