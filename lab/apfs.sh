@@ -73,6 +73,21 @@ links() {
     fill; mkdir -p backup/first/files/deep backup/second; echo one > backup/first/files/one; echo two > backup/first/files/deep/two
     sudo "$W/hln" backup/first/files backup/second/files; "$W/hln" backup/first/files backup/second/files; ls -laiR backup
 }
+# states of earlier times
+kept() {
+    local dev vol s names
+    mkfile -n 40m "$W/kept.img"; dev=$(attach "$W/kept.img"); newfs_apfs -v "Kept files" "$dev"; sleep 2; vol=$(part)
+    mkdir -p "$W/m" "$W/s"; sudo mount_apfs "/dev/$vol" "$W/m"; sudo chown "$(id -u)" "$W/m"; (cd "$W/m" && quiet; mkdir -p a/b; seq 3000 > a/numbers; echo one > one; echo x > a/b/x; ln one two); sync
+    sudo "$W/snap" "$W/m" first || sudo tmutil localsnapshot "$W/m"
+    (cd "$W/m"; rm one a/b/x; seq 5000 > a/numbers; echo new > new; mkdir c); sync; sleep 1
+    sudo "$W/snap" "$W/m" com.apple.TimeMachine.2026-12-24-101500.local || sudo tmutil localsnapshot "$W/m"
+    (cd "$W/m"; rm -r a; echo last > two; seq 700 > c/more); sync
+    names=$(diskutil apfs listSnapshots "$vol" | sed -n 's/.*Name: *//p'); echo "$names"; diskutil apfs listSnapshots "$vol"
+    list "$W/m" kept
+    for s in $names; do sudo mount_apfs -o rdonly -s "$s" "/dev/$vol" "$W/s" || sudo mount_apfs -o rdonly -s "$s" "$W/m" "$W/s"; list "$W/s" "kept-$s"; sudo umount "$W/s"; done
+    sudo umount "$W/m"; drop "$dev"; save kept
+}
+kept
 crash= work=fill
 one mac 40m -v "Mac files"
 one mac-exact 60m -e -b 16384 -v "Exact files"
@@ -99,3 +114,27 @@ sudo "$W/system" volumes "/dev/$store" "$size"
 sudo "$W/system" probe "/dev/$store" "$size" "$name"
 for what in /bin /usr/bin /usr/lib /sbin /System/Library/Fonts /System/Library/CoreServices /usr/share; do sudo "$W/system" compare "/dev/$store" "$size" "$name" "$what" "" ; done
 for what in /usr/local /Applications /Library /Users; do sudo "$W/system" compare "/dev/$store" "$size" "$data" "$what" /System/Volumes/Data; done
+
+# an older state of the disk of this Mac
+sudo mkdir -p /usr/local/states/deep; seq 100000 | sudo tee /usr/local/states/numbers > /dev/null; echo one | sudo tee /usr/local/states/deep/one; sync
+sudo tmutil localsnapshot; sudo rm /usr/local/states/deep/one; seq 300 | sudo tee /usr/local/states/numbers > /dev/null; echo two | sudo tee /usr/local/states/two; sync; sleep 3
+tmutil listlocalsnapshots /System/Volumes/Data; diskutil apfs listSnapshots /System/Volumes/Data
+sudo "$W/system" states "/dev/$store" "$size" "$data"
+s=$(tmutil listlocalsnapshots /System/Volumes/Data | grep com.apple.TimeMachine | tail -1); mkdir -p "$W/s"
+sudo mount_apfs -o rdonly -s "$s" /System/Volumes/Data "$W/s"; ls -R "$W/s/usr/local/states"
+sudo "$W/system" compare "/dev/$store" "$size" "$data" /usr/local "$W/s" "$s"
+sudo "$W/system" compare "/dev/$store" "$size" "$data" /usr/local /System/Volumes/Data
+sudo umount "$W/s"
+
+# Time Machine itself, with next to nothing to back up
+mkfile -n 6g "$W/time.img"; dev=$(attach "$W/time.img"); diskutil partitionDisk "$dev" GPT APFS Backups 100%; sleep 2
+mkdir -p ~/Documents/letters; echo one > ~/Documents/letters/one; seq 2000 > ~/Documents/letters/numbers
+for p in /Applications /Library /opt /private /usr /cores /Users/Shared $(ls -d ~/* ~/.[a-z]* | grep -v Documents); do sudo tmutil addexclusion -p "$p"; done
+limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+sudo tmutil setdestination /Volumes/Backups; tmutil destinationinfo
+limit 400 sudo tmutil startbackup --block; rm ~/Documents/letters/one; seq 9 > ~/Documents/letters/numbers; sleep 61
+limit 300 sudo tmutil startbackup --block; sudo tmutil status; sudo tmutil listbackups
+c=$(diskutil list "$dev" | grep -o "Container disk[0-9]*" | awk '{print $2}'); diskutil apfs list "$c"; diskutil apfs listSnapshots "${c}s1"; ls -la /Volumes/Backups /Volumes/.timemachine/*/*
+sudo diskutil unmountDisk force "$c"; drop "$dev"; save time; ls -la "$OUT/time.img.gz"
+start=$(fdisk "$W/time.img" | head -3; gpt -r show "$W/time.img" | sort -n -k2 | tail -3); echo "$start"
+[ "$(stat -f %z "$OUT/time.img.gz")" -lt 150000000 ] || rm "$OUT/time.img.gz"
