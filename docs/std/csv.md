@@ -19,6 +19,9 @@ All that is read is text: `int` and `float` make numbers of it. A field that con
 comma, a quote or the end of a line stands in quotes, with the quotes in it doubled. Lines
 may end as on Windows, and the mark that Excel puts at the front of a file is left out.
 
+A text in OMG is UTF-8. Files that Excel saved as "CSV" without "UTF-8" in the name are usually not: `charset.decode(read_bytes(path),
+"windows-1252")` of `std/charset` reads them, and `charset.encode(text, "UTF-8", {mark: true})` gives what Excel reads right.
+
 The last parameter of each proc is a dict of options, which may be left out:
 
 | Option | |
