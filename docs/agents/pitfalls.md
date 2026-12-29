@@ -50,8 +50,9 @@ them are in [language.md](language.md).
   declaration. So `proc length(x) { return length(x) + 1 }` calls itself
   for ever; `call_builtin("length", [x])` calls the builtin. Files that
   import this one, and that it imports, keep the builtin.
-- A *variable* named like a builtin does not: `alloc length := length(xs)`
-  is fine, and a call after it still calls the builtin.
+- A *variable* named like a builtin does so from its declaration on: `alloc length := length(xs)`
+  is fine, and a call `length(ys)` after it is a TypeError, since the variable is a number
+  ([ADR 105](../adr/0105-a-variable-is-called-by-its-name.md)).
 - A proc named `raise` or `panic` is never called.
 - The name of a builtin is a value: `list.map(words, length)`. So `emit [floor]` is no error
   but prints `[<proc>]`.

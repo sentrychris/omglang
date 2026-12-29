@@ -104,6 +104,7 @@ replaced it.
 | [102](0102-bytes-are-searched-by-a-builtin.md) | Bytes are searched by a builtin, `bytes_find` | accepted; built |
 | [103](0103-texts-in-lists-are-in-quotes.md) | Texts inside lists and dicts are shown in quotes, and `none` as a word | accepted; built, tested |
 | [104](0104-one-way-to-write-a-program.md) | One way to write a program, and `omg --fmt` writes it | accepted; built |
+| [105](0105-a-variable-is-called-by-its-name.md) | What a program declares goes before a builtin of the same name, also when it is called | accepted; built, tested |
 | [107](0107-a-wrong-number-of-values.md) | A call with a wrong number of arguments is an error before the program runs | accepted; built, tested |
 | [108](0108-an-import-runs-where-it-is-reached.md) | A file runs where an import of it is first reached | accepted; built, tested |
 | [111](0111-exact-decimal-numbers.md) | Exact decimal numbers: a class in std/decimal that never rounds by itself | accepted; built, tested |
