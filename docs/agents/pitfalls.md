@@ -42,9 +42,8 @@ them are in [language.md](language.md).
 - A *variable* named like a builtin does not: `alloc length := length(xs)`
   is fine, and a call after it still calls the builtin.
 - A proc named `raise` or `panic` is never called.
-- Builtins are not values: `alloc f := length` raises
-  UndefinedIdentError. Wrap one: `proc len(x) { return length(x) }`.
-- `panic` and `raise` are not values either.
+- The name of a builtin is a value: `list.map(words, length)`. So `emit [floor]` is no error
+  but prints `[<proc>]`.
 - `except KeyError { }` is a SyntaxError: it would take every error and call
   it `KeyError`. One kind alone is `except err: KeyError { }`.
 - `raise(err)` in an `except` block raises a new RuntimeError whose text has
