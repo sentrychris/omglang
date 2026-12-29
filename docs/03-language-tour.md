@@ -877,7 +877,8 @@ line. `err` is a string with the formatted error: `"<Kind>: <message>"`,
 and `except` is optional when `finally` is present (`try { ... } finally { ... }`).
 A `finally` block always executes on normal exit, after `except`, before
 re-raising an uncaught error (preserving its exact error kind), and on
-`return`, `break`, or `continue`.
+`return`, `break`, or `continue`. No jump leads out of the block itself: it would make an error
+disappear, so that is a SyntaxError.
 
 ### `defer`
 
