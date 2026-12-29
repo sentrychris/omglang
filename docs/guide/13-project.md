@@ -167,7 +167,7 @@ proc load(file: String) {
 proc add(file, given) {
     alloc trip := load(file)
     trip.pay(given.who, round(given.amount * 100), given.what, given.sharers)
-    files.save(file, json.pretty(trip.costs, 2) + "\n")
+    files.save(file, json.pretty(trip.costs) + "\n")
 }
 
 proc show(file) {
