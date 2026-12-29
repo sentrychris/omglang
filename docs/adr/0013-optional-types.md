@@ -1,6 +1,7 @@
 # 13. Types may be written, and what is written holds
 
-2026-12-25. Accepted.
+2026-12-25. Accepted. [Decision 75](0075-types-for-whole-programs.md) adds names for types, types
+of procs, fields and more; the rules here stay.
 
 ## Context
 
