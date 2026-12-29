@@ -42,9 +42,12 @@
 #   names, and what a `for` or an `alloc` can have instead of one
 #     name       text, type, default value      pattern    items
 #   types
-#     type       parts                          part       kind, class, inner, optional?
+#     type       parts                          part       kind, name, inner, optional?, [types, result]
+#                                               The name is of a class or a type. With an inner type the kind
+#                                               is List, Dict or `( )`; the last is for `proc(Int): Int`
 #   statements
 #     decl       name, value                    destr_decl   pattern, value
+#     type_decl  name, type
 #     assign     name, value, operator          destr_assign pattern, value
 #     attr_assign  object, name, value, operator
 #     index_assign object, index, value, operator
@@ -90,9 +93,13 @@ proc result_of(node: List): List? { return node[0] == "anon_func" ? node[4] : no
 proc body_of(node: List): List { return node[0] == "anon_func" ? node[5] : node[6] }
 proc type_text(t: List): String {
     alloc out := []
-    for [_, _, _, kind, cls, inner, optional] in t[3] {
+    for [_, _, _, kind, cls, inner, optional, signature] in t[3] {
         alloc text := kind ?? ""
-        if inner != none { text := kind == "List" ? f"[{type_text(inner)}]" : "{" + type_text(inner) + "}" }
+        if inner != none { text := kind[0] == "L" ? f"[{type_text(inner)}]" : (kind[0] == "(" ? f"({type_text(inner)})" : "{" + type_text(inner) + "}") }
+        if signature != none {
+            alloc takes := [(name == none ? "" : name[3] + ": ") + type_text(one) for [name, one] in signature[0]]
+            text := f"proc({list_join(takes, ", ")}){signature[1] == none ? "" : ": " + type_text(signature[1])}"
+        }
         if cls != none and cls[0] == "id" { text := cls[3] }
         if cls != none and cls[0] == "dot" { text := (cls[3][0] == "id" ? cls[3][3] : "") + "." + cls[4][3] }
         append(out, text + (optional ? "?" : ""))
@@ -125,6 +132,7 @@ alloc fresh := false            # has a statement been read since the last error
 alloc unclosed := false         # has it been said that a bracket is not closed?
 alloc loops := 0                # around the statement that is read, in the same proc
 alloc deferred := false         # is it in a `defer`, in the same proc?
+alloc blocks := 0               # around it, of all kinds
 # The names that something is stored in, or in a key of theirs. Who wants to
 # know what a name of the file holds looks only at the chunks that have it.
 alloc stored := {}
@@ -517,7 +525,7 @@ proc inner(from: Int, to: Int): List? {
     alloc reading := lexer.state()
     alloc mine := [kinds, words, starts, ends, here, stop]
     alloc deep := length(within)
-    alloc around := loops
+    alloc around := [loops, blocks, deferred]
     alloc out := none
     alloc bad := none
     lexer.begin(text, base, base + from, base + to)
@@ -546,7 +554,7 @@ proc inner(from: Int, to: Int): List? {
         # Its number means nothing among the tokens of the statement, nor do those
         # of statements in there.
         within := within[:deep]
-        loops := around
+        [loops, blocks, deferred] := around
         bad := {**bad, index: here, inside: true}
         if not mending { fail_with(bad) }
         note(bad)
@@ -576,13 +584,14 @@ proc expression_in(b: Bytes, zero: Int, from: Int, to: Int): List? {
 
 # One or two names for what a `for` walks over, and the list.
 proc walked(what: String?): List {
-    alloc first := target(what, "'for'")
+    alloc types := {}
+    alloc first := target(what, "'for'", types)
     alloc second := none
     skip_newlines()
     if kind == "COMMA" {
         next()
         skip_newlines()
-        second := target(what, "','")
+        second := target(what, "','", types)
         skip_newlines()
     }
     expect("IN")
@@ -598,10 +607,24 @@ proc walked(what: String?): List {
     }
     return [first, second, list, cond]
 }
-proc target(hint: String?, behind: String): List {
-    if kind == "LBRACK" { return pattern() }
+proc target(hint: String?, behind: String, types: Dict): List {
+    if kind == "LBRACK" { return pattern(types) }
     if kind != "ID" { fail("Expected identifier after " + behind, here, hint) }
-    return name()
+    return typed_name(types)
+}
+
+# A name that may have its type behind it, in a pattern or a `for`. `types` is what is
+# written so far, none where names are not declared.
+proc typed_name(types: Dict?): List {
+    alloc at := here
+    alloc node := name()
+    if kind != "COLON" { return node }
+    if types == none { fail(f"'{node[3]}' has its type where it is declared, behind alloc", here, none) }
+    next()
+    node[4] := type_here()
+    if has_key(types, node[3]) { fail(f"'{node[3]}' has a type already", at, none) }
+    types[node[3]] := true
+    return node
 }
 
 proc spread(from: Int): List {
@@ -751,7 +774,7 @@ proc type_here(): List {
 
 proc part_here(): List {
     alloc from := starts[here]
-    alloc part := ["part", from, ends[here], none, none, none, false]
+    alloc part := ["part", from, ends[here], none, none, none, false, none]
     if kind == "LBRACK" or kind == "LBRACE" {
         alloc list := kind == "LBRACK"
         next()
@@ -760,6 +783,17 @@ proc part_here(): List {
         skip_newlines()
         expect(list ? "RBRACK" : "RBRACE")
         part[3] := list ? "List" : "Dict"
+    } elif kind == "LPAREN" {
+        next()
+        skip_newlines()
+        part[5] := type_here()
+        skip_newlines()
+        expect("RPAREN")
+        part[3] := "( )"
+    } elif kind == "FUNC" and kind_at(here + 1) == "LPAREN" {
+        next()
+        part[3] := "Proc"
+        part[7] := signature_here()
     } elif kind == "ID" {
         alloc word := words[here]
         alloc id := ["id", from, ends[here], word, none]
@@ -775,7 +809,7 @@ proc part_here(): List {
     } elif kind == "NONE" {
         fail("There is no type 'none'. It is called 'None'", here, none)
     } elif kind == "FUNC" {
-        fail("There is no type 'proc'. It is called 'Proc'", here, none)
+        fail("There is no type 'proc'. It is called 'Proc', or proc(Int): Int with what it takes and gives", here, none)
     } else {
         fail("Expected a type", here, none)
     }
@@ -787,17 +821,69 @@ proc part_here(): List {
     return part
 }
 
+# `(Int, name: String): Bool` behind `proc`: [[name or none, type], ...] and the result
+proc signature_here(): List {
+    next()
+    skip_newlines()
+    alloc takes := []
+    loop kind != "RPAREN" {
+        alloc called := none
+        if kind == "ID" and kind_at(behind_newlines(here + 1)) == "COLON" {
+            called := name()
+            skip_newlines()
+            next()
+            skip_newlines()
+        }
+        append(takes, [called, type_here()])
+        skip_newlines()
+        if kind != "COMMA" { break }
+        next()
+        skip_newlines()
+    }
+    expect("RPAREN")
+    if kind != "COLON" { return [takes, none] }
+    next()
+    skip_newlines()
+    alloc part := part_here()
+    alloc gives := ["type", part[1], part[2], [part]]
+    if kind == "PIPE" {
+        alloc text := type_text(gives)
+        fail(f"Brackets have to say what '|' belongs to here: proc(...): ({text} | ...) or (proc(...): {text}) | ...", here, none)
+    }
+    return [takes, gives]
+}
+
+# Is the next token in the line of token `i`? There can be a comment of several lines between them.
+proc same_line(i: Int): Bool {
+    for at in base + ends[i]..base + starts[i + 1] { if text[at] == 10 { return false } }
+    return true
+}
+
+# `type Pet := Dog | Cat`
+proc type_declaration(from: Int): List {
+    # Where this is read on its own, because a `}` is missing further up, it is right.
+    if blocks > 0 { fail_with({**error_at("A type is declared at the top level of a file", here, none), alone: true}) }
+    next()
+    if has_key(TYPE_KINDS, words[here]) { fail(f"'{words[here]}' is a kind of value already", here, none) }
+    typed := true
+    alloc called := name()
+    expect("ASSIGN")
+    alloc means := type_here()
+    return ["type_decl", from, means[2], called, means]
+}
+
 # `[a, [b, _]]`
-proc pattern(): List {
+proc pattern(types: Dict?): List {
     alloc from := starts[here]
     expect("LBRACK")
     skip_newlines()
     alloc items := []
     loop kind != "RBRACK" {
         if kind == "LBRACK" {
-            append(items, pattern())
+            append(items, pattern(types))
         } elif kind == "ID" {
-            append(items, name())
+            if words[here] == "_" and kind_at(here + 1) == "COLON" { fail("'_' keeps nothing here, so it has no type", here + 1, none) }
+            append(items, typed_name(types))
         } else {
             fail("Expected identifier or '[' in destructuring pattern", here, "Write a variable name, `_`, or a nested `[...]` pattern.")
         }
@@ -891,14 +977,12 @@ proc statement_into(out: List) {
         strict_statement(out)
     } else {
         alloc first := here
-        alloc around := loops
-        alloc inside := deferred
+        alloc around := [loops, blocks, deferred]
         try {
             append(out, statement())
             fresh := true
         } except e: Misread {
-            loops := around
-            deferred := inside
+            [loops, blocks, deferred] := around
             note(failure)
             resync(first)
         }
@@ -926,9 +1010,11 @@ proc block(): List {
     expect("LBRACE")
     skip_newlines()
     alloc out := []
+    blocks += 1
     loop true {
         if at_end() {
             never_closed(open, "Unexpected token '<eof>'")
+            blocks -= 1
             return ["block", starts[open], here < length(starts) ? starts[here] : ends[-1], out, false]
         }
         if kind == "RBRACE" {
@@ -947,6 +1033,7 @@ proc block(): List {
             }
         }
     }
+    blocks -= 1
     next()
     return ["block", starts[open], ends[here - 1], out, true]
 }
@@ -987,7 +1074,9 @@ proc defer_here(from: Int): List {
     alloc braces := kind == "LBRACE"
     alloc body := none
     if braces { body := block() } else {
+        blocks += 1
         alloc one := statement()
+        blocks -= 1
         body := ["block", one[1], one[2], [one], true]
     }
     loops := around
@@ -1002,6 +1091,7 @@ proc statement(): List {
     if kind == "ID" {
         if defer_ahead() { return defer_here(from) }
         alloc second := kind_at(here + 1)
+        if second == "ID" and words[here] == "type" and same_line(here) { return type_declaration(from) }
         if second == "ASSIGN" or has_key(AUG_OPS, second) {
             alloc to := name()
             stored[to[3]] := true
@@ -1030,11 +1120,12 @@ proc statement(): List {
     if kind == "IF" { return condition(false) }
     if kind == "FOR" {
         next()
-        alloc one := target("Write `for item in sequence { ... }`.", "'for'")
+        alloc types := {}
+        alloc one := target("Write `for item in sequence { ... }`.", "'for'", types)
         alloc two := none
         if kind == "COMMA" {
             next()
-            two := target(none, "','")
+            two := target(none, "','", types)
         }
         expect("IN")
         alloc list := expression()
@@ -1081,7 +1172,7 @@ proc statement(): List {
     if kind == "TRY" { return try_here(from) }
     if kind == "LBRACK" {
         if pattern_ahead() {
-            alloc to := pattern()
+            alloc to := pattern(none)
             store_pattern(to)
             expect("ASSIGN")
             alloc value := expression()
@@ -1138,7 +1229,7 @@ proc assignment(from: Int): List {
 proc declaration(from: Int): List {
     next()
     if kind == "LBRACK" {
-        alloc to := pattern()
+        alloc to := pattern({})
         expect("ASSIGN")
         alloc value := expression()
         return ["destr_decl", from, value[2], to, value]
@@ -1292,14 +1383,12 @@ proc class_here(from: Int): List {
             append(members, member(called[3], fields, methods))
         } else {
             alloc first := here
-            alloc around := loops
-            alloc inside := deferred
+            alloc around := [loops, blocks, deferred]
             try {
                 append(members, member(called[3], fields, methods))
                 fresh := true
             } except e: Misread {
-                loops := around
-                deferred := inside
+                [loops, blocks, deferred] := around
                 note(failure)
                 resync(first)
                 skip_newlines()
@@ -1386,7 +1475,7 @@ class Chunk {
 }
 
 # Is there a line at the left margin between these places that starts like a statement?
-alloc OPENERS := ["proc", "alloc", "class", "import", "emit", "loop", "match", "try", "return", "facts", "if", "for", "defer"]
+alloc OPENERS := ["proc", "alloc", "class", "type", "import", "emit", "loop", "match", "try", "return", "facts", "if", "for", "defer"]
 proc holds_code(from: Int, to: Int): Bool {
     for i in base + from..base + to {
         if text[i] == 10 {
@@ -1462,6 +1551,7 @@ proc read_chunk(from: Int, code: Int): Chunk {
     strays := 0
     loops := 0
     deferred := false
+    blocks := 0
     within := []
     start_reading(from, code)
     alloc chunk := Chunk(from, length(text))
@@ -1483,6 +1573,7 @@ proc read_chunk(from: Int, code: Int): Chunk {
         alloc token := has_key(exact, "token") ? exact.token : (exact.index < length(starts) ? from + starts[exact.index] : FAR)
         alloc open := 0
         alloc i := 0
+        if has_key(exact, "alone") { within := [] }
         for [place, index] in within {
             loop i < index {
                 if kinds[i] == "LPAREN" or kinds[i] == "LBRACK" { open += 1 }
@@ -1537,6 +1628,7 @@ proc mend(chunk: Chunk, code: Int) {
     strays := 0
     loops := 0
     deferred := false
+    blocks := 0
     fresh := false
     unclosed := false
     errors := []
