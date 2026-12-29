@@ -6,8 +6,7 @@
 
 ## Files
 
-**[source.encoding]** A program is a text in UTF-8. A byte order mark at its beginning is ignored. Bytes that are no UTF-8 may only stand in
-comments; what a text holds that is written with some [differs](13-differences.md).
+**[source.encoding]** A program is a text in UTF-8, all of it: bytes that are no UTF-8 are a SyntaxError, also in a text or a comment. A byte order mark at its beginning is ignored.
 
 ```omg
 ;;;omg
