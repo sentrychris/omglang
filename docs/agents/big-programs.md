@@ -406,11 +406,25 @@ of it. Use it for new programs instead of drawing buttons by hand.
   Suite: `tests/run.sh drag`; `omg-desktop --script` has the steps
   `down`, `move`, `up` and `place` for more.
 
+## The code editor: `tools/code/`
+
+OMG Code is an editor for programs in any language that works as VS Code
+does, with the same names for commands, settings and keys, and with its
+extensions. [`README.md`](../../tools/code/README.md) is for who uses it,
+[`DESIGN.md`](../../tools/code/DESIGN.md) for who changes it: services,
+places, processes, and the rules that keep typing fast.
+
+- Look up what VS Code does before you decide what something should do.
+  Whoever comes from there notices every difference.
+- The window never waits: for the disk, for a program, for a long text.
+  Whatever may take more than some milliseconds goes into another process
+  (`omg-code --part NAME`) or into slices.
+- `tests/code.sh NAME` runs one of its test programs.
+
 ## Desktop applications: `tools/apps/`
 
 Programs for everyday work, on the toolkit: the text editor in
-[`edit/`](../../tools/apps/edit/README.md), the editor for projects in
-[`code/`](../../tools/apps/code/README.md), the terminal in
+[`edit/`](../../tools/apps/edit/README.md), the terminal in
 [`term/`](../../tools/apps/term/README.md) and the file manager in
 [`files/`](../../tools/apps/files/README.md). Their READMEs say what each
 file is for.

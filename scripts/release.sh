@@ -1,7 +1,7 @@
 #!/bin/bash
 # Make the files of a release in dist/, from the last commit:
 #
-#   omg-VERSION-linux-x64.tar.gz      omg, omg-pkg, omg-lsp and omg-debug for Linux
+#   omg-VERSION-linux-x64.tar.gz      omg, omg-pkg, omg-lsp, omg-debug and omg-code for Linux
 #   omg-VERSION-linux-arm64.tar.gz    the same for Linux on 64-bit ARM
 #   omg-VERSION-macos-arm64.tar.gz    the same for macOS on Apple's processors
 #   omg-VERSION-macos-x64.tar.gz      the same for macOS on Intel's processors
@@ -124,6 +124,8 @@ beside omg-pkg tools/pkg/pkg.omg
 beside omg-lsp tools/lsp/lsp.omg
 # For the last kind it is a C file too: as bytecode the interpreter would run in an interpreter.
 beside omg-debug tools/debugger/debug.omg linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64
+# An editor has to be quick, so it is not there as bytecode.
+beside omg-code tools/code/code.omg linux-x64 linux-arm64 macos-arm64 macos-x64 windows-x64
 # What holds machine code for it. Without this the interpreter runs the program.
 bin/omg --build --raw tools/debugger/raw/trace.omg "$WORK/beside/linux-x64/omg-trace"
 
@@ -136,6 +138,8 @@ folder() {
     cp -R bin/std bin/x64 bin/omg_rt.h bin/raw_rt.h bin/omg_rt.js "$dir/bin/"
     cp -R "$WORK/ui/." "$dir/bin/"
     cp "$WORK/beside/$1/"* tools/pkg/packages.toml "$dir/bin/"
+    # Colours, grammars and icons of omg-code, where it looks for them beside itself.
+    if [ "$1" != c ] && [ -d tools/code/share ]; then mkdir -p "$dir/bin/tools/code" && cp -R tools/code/share "$dir/bin/tools/code/"; fi
     cp -R examples "$dir/"
     cp LICENSE CHANGELOG.md "$dir/"
     echo "$dir"
@@ -145,6 +149,7 @@ folder() {
 readme() {
     local debugger=
     [ ! -e "$1/bin/omg-debug" ] && [ ! -e "$1/bin/omg-debug.exe" ] || debugger=" \`omg-debug\` goes through a program line by line."
+    [ ! -e "$1/bin/omg-code" ] && [ ! -e "$1/bin/omg-code.exe" ] || debugger="$debugger \`omg-code\` is an editor for programs."
     cat > "$1/README.md" <<EOF_README
 # OMG $VERSION
 
@@ -215,7 +220,7 @@ macOS does not start programs that a browser has downloaded unless Apple knows
 who made them. This tells it that you want this one:
 
 \`\`\`sh
-xattr -d com.apple.quarantine bin/omg bin/omg-pkg bin/omg-lsp bin/omg-debug
+xattr -d com.apple.quarantine bin/omg bin/omg-pkg bin/omg-lsp bin/omg-debug bin/omg-code
 \`\`\`"
 done
 

@@ -4,7 +4,7 @@ State of 2026-12-29. The code is `tools/lsp` (`omg-lsp`) and `tools/debugger` (`
 and `omg-trace` in raw mode). What they can do, how they work and what they cannot is in
 [`tools/lsp/README.md`](../../tools/lsp/README.md) and
 [`tools/debugger/README.md`](../../tools/debugger/README.md). Both are programs of OMG OS.
-The editor that uses them is `tools/apps/code` ([README](../../tools/apps/code/README.md)).
+The editor that uses them is `tools/code` ([README](../../tools/code/README.md)).
 
 ## What there is
 
@@ -20,8 +20,9 @@ The editor that uses them is `tools/apps/code` ([README](../../tools/apps/code/R
 - `vscode/`: the extension for VS Code. It carries `omg-lsp`, compiled to JavaScript, and starts
   `omg-debug` ([ADR 91](../adr/0091-one-language-server.md)). Nothing about the language is in it but
   the colours.
-- `omg-code` (G66): the text editor with a project, both of the above, `git`, terminals and `omg-pkg`
-  around it. Whole since 2026-12-29; nobody has worked with it for days yet.
+- `omg-code`: an editor for all languages that works as VS Code does, with both of the above, other
+  language servers and debuggers, `git`, terminals and VS Code's extensions
+  ([ADR 112](../adr/0112-a-code-editor-like-vs-code.md)). It has taken the place of a smaller one (G66).
 - Suites: `lsp`, `debugger`, `code`, and `os-develop` for both on OMG OS in QEMU.
 
 ## Rules that others rely on

@@ -2,13 +2,12 @@
 
 Programs with a window for everyday work, on Linux, on Windows and, in
 time, on OMG OS. All of them are built on [the toolkit](../ui/README.md),
-so they look and work alike.
+so they look and work alike. The code editor is larger than all of these and has a folder of its own, [`tools/code`](../code/README.md).
 
 | | |
 | --- | --- |
 | [`calculator/`](calculator/README.md) | a calculator with exact numbers, functions and other bases |
 | [`edit/`](edit/README.md) | a text editor, for people and for programmers |
-| [`code/`](code/README.md) | an editor for projects in OMG, with a debugger and git |
 | [`term/`](term/README.md) | a terminal, for a shell and for programs like nano and vim (Linux) |
 | [`installer/`](installer/README.md) | puts OMG OS on a disk, on OMG OS itself |
 | [`settings/`](settings/README.md) | the settings of the desktop: look, keyboard, date and time, sound |
