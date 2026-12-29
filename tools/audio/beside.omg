@@ -1,0 +1,154 @@
+;;;omg
+
+# tools/audio/beside.omg
+#
+# Sound that OMG does not come with a whole decoder for: HE-AAC, of which aac.omg
+# decodes the lower half of the pitches. When there is a program omg-sound-heaac beside
+# this one or in PATH (heaac.omg says how to build it, and why it is apart), that one
+# decodes all of it, and without it everything is as if this file did not exist.
+#
+#     import "beside.omg" as beside
+#     aac.set_asc(config)
+#     alloc whole := beside.start(config, false, packets)    # false: no such file, or no program
+#     whole.rate, whole.channels, whole.block                # moments a second, 2, moments of a packet
+#     alloc pcm := whole.decode(packet)                      # as of aac.decode; silence if it is broken
+#     whole.jump()                                           # the next packet is from somewhere else
+#     whole.close()
+
+import "../lib/own.omg" as own
+import "../video/aac.omg" as aac
+
+alloc PROGRAM := "omg-sound-heaac"
+alloc PATIENCE := 5000                 # ms that an answer may take
+alloc TRIES := 3                       # how often it is started again
+
+# The program's path, or "".
+proc found() {
+    try { return own.beside(PROGRAM) } except e { return "" }
+}
+
+# `boxed`: the config is as an MP4 file has it, and `packets` are one or more of the
+# first ones: not every file says in its config that there is an upper half.
+proc start(config, boxed, packets) {
+    alloc about := aac.info()
+    # with a higher rate than that it has to say so
+    if not about.sbr and about.rate > 24000 { return false }
+    alloc program := found()
+    if program == "" { return false }
+    if not about.sbr {
+        alloc any := false
+        for p in packets { any := any or aac.has_upper(p) }
+        if not any { return false }
+    }
+    alloc whole := Whole(program, config, boxed)
+    if whole.begin() { return whole }
+    whole.close()
+    return false
+}
+
+class Whole {
+    alloc rate := 0
+    alloc channels := 0
+    alloc block := 0
+
+    proc init(program, config, boxed) {
+        self.program := program
+        self.config := config
+        self.boxed := boxed
+        self.p := none
+        self.tries := 0
+    }
+
+    proc begin() {
+        try {
+            self.p := process_start([self.program, "--packets"], {stdin: "pipe", stdout: "pipe", stderr: "null"})
+            tcp_nonblocking(self.p.stdin, false)
+            self.tell(self.boxed ? "E" : "A", self.config)
+            alloc said := self.hear()
+            if said[0] != "I" or length(said[1]) != 12 { return false }
+            alloc now := [get32(said[1], 0), get32(said[1], 4), get32(said[1], 8)]
+            # started again it has to say what it said the first time
+            if self.rate > 0 and now != [self.rate, self.channels, self.block] { return false }
+            self.rate := now[0]
+            self.channels := now[1]
+            self.block := now[2]
+            return self.rate > 0 and self.channels == 2 and self.block > 0 and self.block <= 2048
+        } except e { return false }
+    }
+
+    proc tell(kind, body) {
+        alloc head := bytes_repeat(0, 5)
+        head[0] := to_bytes(kind)[0]
+        for i in 0..4 { head[1 + i] := length(body) >> 8 * i & 255 }
+        tcp_write(self.p.stdin, length(body) == 0 ? head : head + body)
+        return none
+    }
+
+    # The answer: [letter, bytes]. Raises when none comes.
+    proc hear() {
+        alloc head := self.bytes(5)
+        alloc size := get32(head, 1)
+        if size > 1 << 20 { raise("an answer that is too long") }
+        return [chr(head[0]), self.bytes(size)]
+    }
+    proc bytes(n) {
+        alloc b := bytes_repeat(0, 0)
+        loop length(b) < n {
+            if length(tcp_poll([self.p.stdout], [], PATIENCE)[0]) == 0 { raise("no answer") }
+            alloc more := tcp_read(self.p.stdout, n - length(b))
+            if length(more) == 0 { raise("it has ended") }
+            b := b + more
+        }
+        return b
+    }
+
+    proc decode(packet) {
+        alloc many := self.block * self.channels
+        alloc out := list_repeat(0, many)
+        if length(packet) == 0 or self.p == none and not self.again() { return out }
+        try {
+            self.tell("P", packet)
+            alloc said := self.hear()
+            alloc b := said[1]
+            if said[0] == "S" and length(b) == 2 * many {
+                for i in 0..many {
+                    alloc v := b[2 * i] | b[2 * i + 1] << 8
+                    out[i] := v > 32767 ? v - 65536 : v
+                }
+            }
+        } except e { self.close() }
+        return out
+    }
+
+    # It has ended, which it should not.
+    proc again() {
+        if self.tries == TRIES { return false }
+        self.tries += 1
+        if self.begin() { return true }
+        self.close()
+        return false
+    }
+
+    proc jump() {
+        if self.p != none { try { self.tell("J", []) } except e { self.close() } }
+        return none
+    }
+
+    proc close() {
+        if self.p == none { return none }
+        alloc p := self.p
+        self.p := none
+        try { tcp_close(p.stdin) } except e { }
+        try { tcp_close(p.stdout) } except e { }
+        # it ends by itself, but not always at once
+        try {
+            if process_wait(p.process, 0) == none {
+                process_stop(p.process, true)
+                process_wait(p.process, 2000)
+            }
+        } except e { }
+        return none
+    }
+}
+
+proc get32(b, p) { return b[p] | b[p + 1] << 8 | b[p + 2] << 16 | b[p + 3] << 24 }

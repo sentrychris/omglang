@@ -32,7 +32,7 @@ like. That is how the readers were compared, in December 2026:
 | Vorbis | libvorbis 1.3.7 | 400 random files at most 1 beside, but for 7 whose first page the standard has another opinion about |
 | Opus | libopus 1.4, built with numbers of 64 bits | 4,200 random files: 35 of them somewhere more than 1 beside, at most 6. Before that 8,000 rows of random packets: the state of the range decoder always the same after every packet, and what was more than 1 beside (26 rows, at most 5) was sound made up for packets that are missing |
 | Apple Lossless | ffmpeg 6.1 | 600 random files, no number wrong in the 555 that ffmpeg can read (it has no stereo with 32 bits) |
-| AAC | ffmpeg 6.1 | files of its encoder, at most 1 beside |
+| AAC | ffmpeg 6.1 | files of its encoder, at most 1 beside. For HE-AAC see [the films](../video/README.md#he-aac) |
 | AC-3 | ffmpeg 6.1 | 1,500 random files with what ffmpeg plays as the standard has it, and about 1,050 with everything beside a repaired ffmpeg (see below): at most 2 of 32,768 beside |
 | E-AC-3 | the same | about 850 (ours with ffmpeg's table for them) and 1,050 random files, at most 2 beside. 609 pairs of files that say the same with the bands of enhanced coupling, which ffmpeg does not know, and without: the same to the bit |
 | Titles and covers | what `tags/make.py` hid, and mutagen 1.48 | 14,000 random files |
