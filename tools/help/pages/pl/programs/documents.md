@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c1bbcd8. -->
+<!-- Translated from English page d597b93e. -->
 
 # Dokumenty
 
@@ -48,6 +48,20 @@ przeczytać, albo `Delete`, żeby ją usunąć.
 
 Lista wszystkich notatek jest z boku. Zostają w dokumencie, gdy się go zapisze, więc inni też je widzą.
 
+## Strony
+
+`F9` pokazuje małe obrazy wszystkich stron, a w menu „Strony” jest to, co można z nimi zrobić. Wybierz jedną
+kliknięciem, kilka z `Ctrl` albo `Shift`, i obróć je, przenieś albo usuń. Można je też przeciągnąć myszą w inne
+miejsce albo nacisnąć `Alt+Up`, `Alt+Down` i `Delete`. `Ctrl+Z` to cofa.
+
+„Wstaw inny dokument…” wstawia wszystkie strony innego pliku PDF za tymi, które są wybrane. „Zapisz te strony jako…”
+robi z nich osobny dokument.
+
+Po zapisaniu usuniętych stron nie ma już w pliku, razem ze wszystkim, co na nich było.
+
+Strony dokumentu, który ktoś podpisał, muszą zostać takie, jakie są. Można mimo to zapisać niektóre z nich jako osobny
+dokument, bez podpisu.
+
 ## Podpisywanie
 
 „Podpisz…” w menu „Plik” wstawia Twój podpis do dokumentu. Kliknij miejsce, w którym ma być, albo naciśnij
@@ -60,6 +74,13 @@ widać, kiedy dokument podpisano, co potem zmieniono, i dokument taki, jaki był
 Każdy może wpisać do podpisu dowolne nazwisko. Każdy podpis ma numer: zapytaj o niego tę osobę, na przykład
 przez telefon, i porównaj oba. Potem potwierdź, że znasz ten podpis. Nie sprawdza się, czy ktoś wycofał swój.
 
+Usługa w internecie może potwierdzić, kiedy dokument został podpisany, żeby inni nie musieli wierzyć Twojemu zegarowi.
+Zaznacz „Potwierdź czas przez usługę” i wpisz poniżej jej adres, tak jak go podaje urząd certyfikacji. Usługa dostaje
+liczbę i nie dowiaduje się niczego o dokumencie.
+
+Niektóre dokumenty ustalają, które pola po podpisie muszą zostać takie, jakie są. Okno mówi o tym przed podpisaniem, a
+potem nikt nie może już tutaj zmienić tych pól.
+
 ## Bezpieczne otwieranie
 
 Dokument może pochodzić od kogokolwiek. Nic w nim nigdy nie jest uruchamiane, a taki, który jest uszkodzony albo
@@ -68,7 +89,8 @@ pokazuje jego adres.
 
 ## Czego jeszcze nie potrafi
 
-Nie zmienia tego, co jest na stronach, ani tego, jakie są strony. Kluczami na kartach nie można podpisywać.
+Nie zmienia tego, co jest na stronach. Kluczami na kartach nie można podpisywać.
 
 W terminalu [pdftotext](../commands/pdftotext.md) wypisuje tekst dokumentu, [pdfinfo](../commands/pdfinfo.md) mówi, co
-o nim wiadomo, a [pdftoppm](../commands/pdftoppm.md) robi obrazy z jego stron.
+o nim wiadomo, a [pdftoppm](../commands/pdftoppm.md) robi obrazy z jego stron. [pdfunite](../commands/pdfunite.md)
+łączy dokumenty, a [pdfseparate](../commands/pdfseparate.md) rozdziela dokument na strony.

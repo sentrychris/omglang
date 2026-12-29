@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c1bbcd8. -->
+<!-- Translated from English page d597b93e. -->
 
 # Tài liệu
 
@@ -46,6 +46,20 @@ lên trang, và vẽ. Nút này cũng đổi màu. Nhấp vào một ghi chú đ
 
 Danh sách mọi ghi chú nằm ở bên cạnh. Chúng được giữ trong tài liệu khi bạn lưu, nên người khác cũng thấy.
 
+## Các trang
+
+`F9` hiện hình nhỏ của tất cả các trang, còn menu “Các trang” có những gì có thể làm với chúng. Chọn một trang bằng cách
+nhấp, nhiều trang với `Ctrl` hoặc `Shift`, rồi xoay, chuyển hoặc xóa chúng. Bạn cũng có thể kéo chúng đến chỗ khác bằng
+chuột, hoặc nhấn `Alt+Up`, `Alt+Down` và `Delete`. `Ctrl+Z` hoàn tác việc đó.
+
+“Chèn tài liệu khác…” đặt tất cả các trang của một tệp PDF khác vào sau những trang bạn đã chọn. “Lưu các trang này
+thành…” tạo từ chúng một tài liệu riêng.
+
+Khi bạn lưu, các trang đã xóa không còn trong tệp nữa, cùng với mọi thứ có trên đó.
+
+Các trang của một tài liệu mà có người đã ký phải giữ nguyên. Bạn vẫn có thể lưu một số trang thành tài liệu riêng,
+không có chữ ký.
+
 ## Ký
 
 “Ký…” trong menu “Tệp” đặt chữ ký của bạn vào tài liệu. Nhấp vào chỗ đặt chữ ký, hoặc nhấn `Enter`. Lần đầu tiên, bạn
@@ -59,6 +73,13 @@ Bất kỳ ai cũng có thể viết bất kỳ tên nào vào chữ ký. Mỗi 
 rồi so sánh hai số. Sau đó hãy xác nhận rằng bạn biết chữ ký này. Không kiểm tra xem có ai đã thu hồi chữ ký của mình
 hay không.
 
+Một dịch vụ trên internet có thể xác nhận bạn đã ký khi nào, để người khác không cần phải tin đồng hồ của bạn. Hãy đánh
+dấu “Nhờ một dịch vụ xác nhận thời gian” và viết địa chỉ của nó ở bên dưới, như tổ chức chứng thực đã cho biết. Dịch vụ
+nhận một con số và không biết gì về tài liệu.
+
+Một số tài liệu quy định những ô nào phải giữ nguyên sau khi ký. Cửa sổ cho bạn biết điều đó trước khi bạn ký, và sau đó
+không ai có thể thay đổi các ô này ở đây.
+
 ## An toàn khi mở
 
 Tài liệu có thể đến từ bất kỳ ai. Không có gì trong đó được chạy, và một tài liệu bị hỏng hoặc được làm ra để gây hại không
@@ -66,7 +87,9 @@ thể kéo cửa sổ sập theo. Liên kết đến web chỉ mở sau một c�
 
 ## Những gì chưa làm được
 
-Chương trình không thay đổi những gì có trên các trang, hoặc có những trang nào. Không thể ký bằng khóa nằm trên thẻ.
+Chương trình không thay đổi những gì có trên các trang. Không thể ký bằng khóa nằm trên thẻ.
 
-Trong cửa sổ dòng lệnh, [pdftotext](../commands/pdftotext.md) ghi ra văn bản của tài liệu, [pdfinfo](../commands/pdfinfo.md) nói những
-gì được biết về nó, và [pdftoppm](../commands/pdftoppm.md) tạo hình ảnh từ các trang của nó.
+Trong cửa sổ dòng lệnh, [pdftotext](../commands/pdftotext.md) ghi ra văn bản của tài liệu,
+[pdfinfo](../commands/pdfinfo.md) nói những gì được biết về nó, và [pdftoppm](../commands/pdftoppm.md) tạo hình ảnh từ
+các trang của nó. [pdfunite](../commands/pdfunite.md) nối các tài liệu, và [pdfseparate](../commands/pdfseparate.md)
+tách một tài liệu thành từng trang.
