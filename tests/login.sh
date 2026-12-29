@@ -48,6 +48,7 @@ lg_build() {
 }
 assert_eq "all programs build" "" "$(
     lg_build users_test tests/login/users_test.omg &
+    lg_build ours_test tests/login/ours_test.omg &
     lg_build asker tests/login/asker.omg &
     lg_build power tests/login/power.omg &
     lg_build typist tests/login/typist.omg &
@@ -64,6 +65,13 @@ assert_eq "all programs build" "" "$(
     lg_build settings tools/apps/settings/settings.omg &
     lg_build echo tests/desktop/echo.omg &
     wait)"
+
+mkdir "$LG/ours"
+assert_eq "a directory for everybody belongs to root, whoever was there first" "when nothing is there: dir 1777
+when it is there: dir 1777, 0 put away
+a link: dir 1777, 1 put away, what it leads to is still dir 755
+a file: dir 1777, 2 put away
+a directory of somebody else: dir 1777 with 0 files, 3 put away" "$("$LG/bin/ours_test" "$LG/ours" 2>&1)"
 
 # lg_same <file> <what>
 lg_same() {
