@@ -99,7 +99,7 @@ JOBS="$!"
 # the command
 (export HOME="$W/command" OMG_AGENDA="$W/command/door" TZ=UTC
 mkdir -p "$HOME"
-for words in "2027-03-05" "add Tea 2027-03-05 16:00 17:30" "add Holiday 2027-03-05" "2027-03-05 2" "add x 2027-02-29" "add x 2027-03-05 25:00" "import tests/calendar/some.ics tests/lib.sh" "2027-03-08" "calendars" "export nothing" "sync"; do
+for words in "2027-03-05" "add Tea 2027-03-05 16:00 17:30" "add Holiday 2027-03-05" "2027-03-05 2" "add x 2027-02-29" "add x 2027-03-05 25:00" "import tests/calendar/some.ics tests/lib.sh" "2027-03-08" "tasks" "task Milk" "task Taxes 2099-03-09" "task Bo 2099-03-09 16:00" "task" "tasks" "2099-03-09" "done a" "done milk" "done milk" "find taxes" "calendars" "export nothing" "sync"; do
     echo "> $words"
     "$W/bin/omg-agenda" $words 2>&1 | sed '/^usage/,$d'
 done
@@ -113,6 +113,8 @@ unset OMG_SCALE OMG_THEME OMG_LANGUAGE
 # The programs themselves, on a screen that nobody sees: they take what they are given, and one
 # that is started again hands it to the one that is open.
 mkdir -p "$W/programs/home" "$W/programs/run"
+printf '#!/bin/sh\n{ echo "$@"; cat; } > "$OMG_OUTLINE-printed"\n' > "$W/bin/omg-print"
+chmod +x "$W/bin/omg-print"
 sed "s|TEST|$W/programs|g; s|BIN|$W/bin|g; s|HERE|$REPO_ROOT|g" tests/calendar/programs.script > "$W/programs/script"
 HOME="$W/programs/home" XDG_RUNTIME_DIR="$W/programs/run" OMG_AGENDA="$W/programs/run/agenda" OMG_OUTLINE="$W/programs/said" \
     "$W/bin/omg-desktop" --script "$W/programs/script" 2>&1 | grep -v "^DISPLAY=" > "$W/programs/out" &
@@ -160,6 +162,7 @@ cal_said "on the disk, addresses, invitations, times in words" "$W/invite.out"
 assert_eq "the command omg-agenda" "$(cat tests/calendar/command.txt)" "$(cat "$W/command.out")"
 assert_eq "a day that is none" "omg-calendar: 2027-02-30 is not a date such as 2027-03-05" "$("$W/bin/omg-calendar" --day 2027-02-30 2>&1)"
 assert_eq "the calendar and the contacts start, and take what they are given" "calendar contacts" "$(xargs < "$W/programs/out")"
+assert_eq "what is printed is a whole PDF file" "%PDF-1.7 %%EOF" "$(sed -n '2p;$p' "$W/programs/said-printed" | xargs)"
 cal_said "the calendar with the mouse and the keys" "$W/window/out"
 for n in 31 32; do cal_said "  and somebody who does anything" "$W/window-$n/out"; done
 cal_said "the contacts with the mouse and the keys" "$W/contacts/out"
