@@ -1,0 +1,91 @@
+;;;omg
+
+# Brings a price list (CSV, from a file or a pipe) into the shop: new products are added, known
+# ones changed, lines that are wrong are reported with their number and left out.
+
+import "std/cli" as cli
+import "std/csv" as csv
+import "std/files" as files
+import "std/regex" as regex
+import "std/str" as str
+import "lib/config.omg" as config
+import "lib/store.omg" as store
+
+alloc PRICE := regex.compile("([0-9]{1,9})(?:[.,]([0-9]{2}))?")
+
+proc cents_of(text: String): Int {
+    alloc m := regex.whole(PRICE, text)
+    if m == none { raise("RowError", f"'{text}' is no price") }
+    return int(m.groups[0]) * 100 + int(m.groups[1] ?? "0")
+}
+
+proc count_of(text: String): Int {
+    try { return int(text) } except _: ValueError { raise("RowError", f"'{text}' is no number") }
+}
+
+alloc program := cli.Program("shop-import", "Brings a price list into the shop", "1.0")
+program.option("config", "the file with the settings", {short: "c", kind: "file", required: true})
+program.flag("dry-run", "only say what is wrong", {short: "n"})
+program.argument("file", "the list, with the columns sku, name, price and stock", {kind: "file"})
+alloc given := program.read()
+
+alloc shop := store.Store(config.Config(given.config).database)
+alloc began := clock_ms()
+alloc count := {read: 0, wrong: 0}
+alloc put := shop.db.prepare("INSERT INTO products (sku, name, cents, stock) VALUES (?, ?, ?, ?)
+    ON CONFLICT (sku) DO UPDATE SET name = excluded.name, cents = excluded.cents, stock = excluded.stock")
+
+proc take(row: Dict, line: Int) {
+    count.read += 1
+    try {
+        for name in ["sku", "name", "price", "stock"] { if name not in row { raise("RowError", f"no '{name}'") } }
+        if str.trim(row.sku) == "" { raise("RowError", "no sku") }
+        alloc values := [str.trim(row.sku), str.trim(row.name), cents_of(str.trim(row.price)), count_of(str.trim(row.stock))]
+        if not given.dry_run { put.run(values) }
+    } except err: RowError | DatabaseError.Constraint {
+        count.wrong += 1
+        if count.wrong <= 20 { emit f"line {line}: {err}" }
+    }
+}
+
+# std/csv wants the whole text at once. A list can be larger than the memory, and a field in quotes
+# can have a line end in it: so lines are put together until their quotes are closed.
+proc each_record(path: String, work: Proc) {
+    alloc open := ""
+    alloc number := 0
+    alloc first := 1
+    files.each_line(path, proc(line) {
+        number += 1
+        if open == "" { first := number }
+        alloc text := open == "" ? line : open + "\n" + line
+        if (length(str.split(text, "\"")) - 1) % 2 == 1 { open := text return true }
+        open := ""
+        if text != "" { work(csv.parse(text)[0], first) }
+        return true
+    })
+    if open != "" { raise("RowError", f"line {first}: a quote is not closed") }
+}
+
+alloc head := []
+alloc batch := []
+
+proc store_batch() {
+    shop.db.transaction(proc() { for [row, line] in batch { take(row, line) } })
+    batch := []
+}
+
+each_record(given.file, proc(fields, line) {
+    if length(head) == 0 {
+        head := [str.lower(str.trim(f)) for f in fields]
+        if length(head) > 0 and str.starts_with(head[0], "\u{FEFF}") { head[0] := head[0][1:] }
+        return none
+    }
+    append(batch, [{name: fields[i] ?? "" for i, name in head}, line])
+    if length(batch) == 5000 { store_batch() }
+})
+store_batch()
+put.close()
+shop.close()
+alloc took := clock_ms() - began
+emit f"{count.read:,} lines, {count.wrong:,} wrong, {took / 1000:.1} s"
+exit(count.wrong > 0 ? 1 : 0)

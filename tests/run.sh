@@ -106,6 +106,7 @@ BESIDE=(
     pack
     keep
     library
+    work
     parts
     keys
     lang

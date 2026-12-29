@@ -1,0 +1,130 @@
+;;;omg
+
+# weblog: what is in the access logs of a web server, from files (also packed ones) or a pipe.
+
+import "std/cli" as cli
+import "std/csv" as csv
+import "std/files" as files
+import "std/gzip" as gzip
+import "std/json" as json
+import "std/list" as list
+import "std/regex" as regex
+import "std/str" as str
+import "std/term" as term
+import "std/time" as time
+
+alloc LINE := regex.compile("(\\S+) (\\S+) (\\S+) \\[([^\\]]+)\\] \"(\\S+) (\\S+)[^\"]*\" (\\d{3}) (\\d+|-)(?: \"([^\"]*)\" \"([^\"]*)\")?.*")
+alloc FIELDS := ["host", "path", "status", "method", "agent", "hour", "day", "referer"]
+
+class Hit {
+    alloc host := ""
+    alloc path := ""
+    alloc status := ""
+    alloc method := ""
+    alloc agent := ""
+    alloc referer := ""
+    alloc bytes := 0
+    alloc at := 0
+    proc init(m) {
+        alloc g := m.groups
+        self.host := g[0]
+        self.at := time.parse_as(g[3], "%d/%b/%Y:%H:%M:%S %z")
+        self.method := g[4]
+        alloc q := str_find(g[5], "?")
+        self.path := q < 0 ? g[5] : g[5][:q]
+        self.status := g[6]
+        self.bytes := g[7] == "-" ? 0 : int(g[7])
+        self.referer := g[8] ?? "-"
+        self.agent := g[9] ?? "-"
+    }
+    proc get(name: String): String {
+        if name == "hour" { return time.format(self.at, "%F %H", "UTC") }
+        if name == "day" { return time.format(self.at, "%F", "UTC") }
+        return self[name]
+    }
+}
+
+class Report {
+    proc init(by: String, wanted: Dict) {
+        self.by := by
+        self.wanted := wanted
+        self.groups := {}
+        self.lines := 0
+        self.bad := 0
+        self.hits := 0
+    }
+    proc add(line: String) {
+        self.lines += 1
+        alloc m := regex.whole(LINE, line)
+        if m == none { self.bad += 1 return none }
+        alloc hit := none
+        try { hit := Hit(m) } except _: ValueError { self.bad += 1 return none }
+        if self.wanted.since != none and hit.at < self.wanted.since { return none }
+        if self.wanted.status != none and not str.starts_with(hit.status, self.wanted.status) { return none }
+        self.hits += 1
+        alloc key := hit.get(self.by)
+        if key not in self.groups { self.groups[key] := {hits: 0, bytes: 0, errors: 0} }
+        alloc g := self.groups[key]
+        g.hits += 1
+        g.bytes += hit.bytes
+        if hit.status >= "500" { g.errors += 1 }
+    }
+    proc rows(count: Int): [Dict] {
+        alloc all := []
+        for k, v in self.groups {
+            alloc row := {}
+            row[self.by] := k
+            append(all, {**row, **v})
+        }
+        return list.take(list.sort_by(all, proc(a, b) { return b.hits - a.hits }), count)
+    }
+}
+
+# Every line of a file, a packed file or, for "-", of what comes in.
+proc each_line(path: String, work: Proc) {
+    if path == "-" or path == "/dev/stdin" {
+        loop true {
+            alloc line := stdin_readline()
+            if line == false { return none }
+            work(line)
+        }
+    }
+    if not str.ends_with(path, ".gz") { return files.each_line(path, work) }
+    alloc f := file_open(path, "rb")
+    defer file_close(f)
+    alloc u := gzip.Unpacker()
+    alloc rest := to_bytes([])
+    loop true {
+        alloc b := file_read(f, 65536)
+        if length(b) == 0 { break }
+        alloc lines := str.split(bytes_to_string(rest + u.add(b)), "\n")
+        rest := string_bytes(list_pop(lines))
+        for line in lines { work(line) }
+    }
+    u.end()
+    if length(rest) > 0 { work(bytes_to_string(rest)) }
+}
+
+alloc program := cli.Program("weblog", "What is in the access logs of a web server", "1.0")
+program.option("by", "what to count by", {short: "b", default: "path", choices: FIELDS})
+program.option("count", "how many rows", {short: "n", default: 10})
+program.option("since", "only from this day on, as 2026-12-24", {})
+program.option("status", "only answers that begin so, such as 5 or 404", {short: "s"})
+program.option("format", "how to write it", {short: "f", default: "table", choices: ["table", "json", "csv"]})
+program.argument("file", "logs, packed ones too", {many: true, kind: "file", default: ["-"]})
+alloc given := program.read()
+alloc since := none
+if given.since != none {
+    try { since := time.parse(given.since, "UTC") } except _: ValueError { exit_with_error(f"weblog: '{given.since}' is no day") }
+}
+alloc report := Report(given.by, {since: since, status: given.status})
+for path in given.file { each_line(path, proc(line) { report.add(line) return true }) }
+alloc rows := report.rows(given.count)
+if given.format == "json" {
+    emit json.pretty(rows, 2)
+} elif given.format == "csv" {
+    emit csv.stringify([dict_keys(rows[0] ?? {}), *[[v for _, v in r] for r in rows]])
+} else {
+    emit term.table(rows)
+    emit f"{report.hits:,} hits in {report.lines:,} lines, {report.bad} of them unreadable"
+}

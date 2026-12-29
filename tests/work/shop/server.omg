@@ -1,0 +1,182 @@
+;;;omg
+
+# The shop's service: products and orders over HTTP, in JSON and as a page.
+
+import "std/cli" as cli
+import "std/crypto" as crypto
+import "std/json" as json
+import "std/str" as str
+import "std/template" as template
+import "std/csv" as csv
+import "lib/config.omg" as config
+import "../../../tools/lib/http.omg" as http
+import "lib/log.omg" as log
+import "lib/store.omg" as store
+
+type Handler := proc(Dict): Dict
+
+alloc PAGE := template.compile("<!doctype html>
+<title>{{ title }}</title>
+<h1>{{ title }}</h1>
+<table>
+{% for p in products %}<tr><td><a href=\"/products/{{ p.id }}\">{{ p.name }}</a><td>{{ p.price }}<td>{{ p.stock }}</tr>
+{% endfor %}</table>
+")
+
+proc answer(status: Int, value): Dict { return http.json(status, json.stringify(value)) }
+
+# What was asked for cannot be done, with the status that says why.
+proc refuse(status: Int, code: String, text: String): Dict {
+    return answer(status, {error: {code: code, text: text}})
+}
+
+# --- what comes from outside --------------------------------------------------
+
+proc number_of(req: Dict, name: String, usual: Int, least: Int, most: Int): Int {
+    alloc text := req.query[name] ?? none
+    if text == none { return usual }
+    alloc n := 0
+    try { n := int(text) } except _: ValueError { raise("Refused", f"'{name}' has to be a number") }
+    if n < least or n > most { raise("Refused", f"'{name}' has to be from {least} to {most}") }
+    return n
+}
+
+proc body_of(req: Dict): Dict {
+    alloc value := none
+    try { value := json.parse(http.body_text(req)) } except _: ValueError { raise("Refused", "the body is no JSON") }
+    if type_of(value) != type_of({}) { raise("Refused", "the body has to be an object") }
+    return value
+}
+
+proc field(from: Dict, name: String, kind: Int): Any {
+    if name not in from { raise("Refused", f"'{name}' is missing") }
+    if type_of(from[name]) != kind { raise("Refused", f"'{name}' is of the wrong kind") }
+    return from[name]
+}
+
+alloc INT := type_of(1)
+alloc TEXT := type_of("")
+alloc LIST := type_of([])
+
+# --- the service --------------------------------------------------------------
+
+class Shop {
+    proc init(settings) {
+        self.settings := settings
+        self.store := store.Store(settings.database)
+        self.app := http.server({port: settings.port, host: settings.host, log: false, max_connections: 2000})
+        self.app.before(self.check_key)
+        self.app.after(self.seen)
+        self.app.on_error(self.failed)
+        self.app.get("/", self.page)
+        self.app.get("/health", proc(req) { return answer(200, {ok: true}) })
+        self.app.get("/api/products", self.products)
+        self.app.post("/api/products", self.add_product)
+        self.app.get("/api/products/:id", self.product)
+        self.app.get("/api/products.csv", self.export)
+        self.app.post("/api/orders", self.add_order)
+        self.app.get("/api/orders/:id", self.order)
+        self.app.get("/api/counts", proc(req) { return answer(200, self.store.counts()) })
+    }
+
+    # Whoever changes something signs the body with a key: X-Key: name:hex of HMAC-SHA-256.
+    proc check_key(req: Dict) {
+        req.began := clock_us()
+        if req.method == "GET" or req.method == "HEAD" { return false }
+        alloc given := str.split(http.header(req, "X-Key"), ":")
+        if length(given) != 2 or given[0] not in self.settings.keys { return refuse(401, "key", "a key is needed") }
+        alloc wanted := crypto.hmac_hex("sha256", self.settings.keys[given[0]], req.body)
+        if wanted != given[1] { return refuse(401, "key", "the signature is wrong") }
+        req.user := given[0]
+        return false
+    }
+
+    proc seen(req: Dict, res: Dict): Dict {
+        log.debug("request", {method: req.method, path: req.path, status: res.status, us: clock_us() - (req.began ?? clock_us())})
+        return res
+    }
+
+    proc failed(req: Dict, err: String): Dict {
+        if str.starts_with(err, "Refused: ") { return refuse(400, "request", err[9:]) }
+        if str.starts_with(err, "ShopError.Unknown: ") { return refuse(404, "unknown", err[19:]) }
+        if str.starts_with(err, "ShopError.Stock: ") { return refuse(409, "stock", err[17:]) }
+        if str.starts_with(err, "DatabaseError.Busy") { return refuse(503, "busy", "try again") }
+        log.error("a request failed", {path: req.path, error: err})
+        return refuse(500, "server", "something went wrong here")
+    }
+
+    proc page(req: Dict): Dict {
+        alloc rows := [{**p, price: f"{p.cents // 100}.{p.cents % 100:02}"} for p in self.store.products(0, 100, none)]
+        return http.html(200, PAGE.render({title: "The shop", products: rows}))
+    }
+
+    proc products(req: Dict): Dict {
+        alloc rows := self.store.products(number_of(req, "after", 0, 0, 1 << 62), number_of(req, "count", 50, 1, 500), req.query["q"] ?? none)
+        return answer(200, {products: rows, next: length(rows) == 0 ? none : rows[-1].id})
+    }
+
+    proc product(req: Dict): Dict {
+        if not str.is_digit(req.params.id) { return refuse(404, "unknown", "no such product") }
+        alloc p := self.store.product(int(req.params.id))
+        return p == none ? refuse(404, "unknown", "no such product") : answer(200, p)
+    }
+
+    proc add_product(req: Dict): Dict {
+        alloc b := body_of(req)
+        try {
+            alloc p := self.store.add_product(field(b, "sku", TEXT), field(b, "name", TEXT), field(b, "cents", INT), field(b, "stock", INT))
+            log.info("new product", {sku: p.sku, by: req.user})
+            return answer(201, p)
+        } except _: DatabaseError.Constraint {
+            return refuse(409, "exists", "there is a product with this sku, or a number is below zero")
+        }
+    }
+
+    proc add_order(req: Dict): Dict {
+        alloc b := body_of(req)
+        alloc lines := field(b, "lines", LIST)
+        if length(lines) == 0 { raise("Refused", "an order needs lines") }
+        for line in lines {
+            if type_of(line) != type_of({}) { raise("Refused", "a line has to be an object") }
+            field(line, "sku", TEXT)
+            if field(line, "amount", INT) < 1 { raise("Refused", "'amount' has to be 1 or more") }
+        }
+        return answer(201, self.store.add_order(field(b, "customer", TEXT), lines, b["request"] ?? none))
+    }
+
+    proc order(req: Dict): Dict {
+        if not str.is_digit(req.params.id) { return refuse(404, "unknown", "no such order") }
+        alloc o := self.store.order(int(req.params.id))
+        return o == none ? refuse(404, "unknown", "no such order") : answer(200, o)
+    }
+
+    proc export(req: Dict): Dict {
+        alloc rows := [["sku", "name", "cents", "stock"]]
+        alloc after := 0
+        loop true {
+            alloc some := self.store.products(after, 1000, none)
+            if length(some) == 0 { break }
+            for p in some { append(rows, [p.sku, p.name, p.cents, p.stock]) }
+            after := some[-1].id
+        }
+        return http.response(200, {"Content-Type": "text/csv; charset=utf-8"}, csv.stringify(rows))
+    }
+
+    proc run() {
+        log.info("listening", {host: self.settings.host, port: self.settings.port})
+        self.app.listen()
+        self.store.close()
+        log.info("stopped")
+    }
+}
+
+alloc program := cli.Program("shop-server", "The shop's service", "1.0")
+program.option("config", "the file with the settings", {short: "c", kind: "file"})
+alloc given := program.read()
+try {
+    alloc settings := config.Config(given.config)
+    log.setup(settings.log_level, {service: "shop", pid: getpid()})
+    Shop(settings).run()
+} except err: ConfigError {
+    exit_with_error("shop-server: " + err)
+}

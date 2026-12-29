@@ -1,0 +1,177 @@
+;;;omg
+
+# Runs the programs of this folder together, as somebody would who has them at work, and looks
+# whether all is right in the end:  omg tests/work/all.omg OMG FOLDER [quick]
+#
+# OMG is the toolchain, FOLDER an empty folder. Also on Windows, where there is no shell to do it.
+
+import "std/crypto" as crypto
+import "std/csv" as csv
+import "std/fetch" as fetch
+import "std/files" as files
+import "std/gzip" as gzip
+import "std/json" as json
+import "std/path" as path
+import "std/process" as process
+import "std/str" as str
+import "std/test" as test
+
+alloc WINDOWS := env_get("OS") == "Windows_NT"
+alloc OMG := args[1]
+alloc PLACE := args[2]
+alloc QUICK := (args[3] ?? "") == "quick"
+alloc HERE := path.dirname(module_file)
+alloc t := test.suite("programs for work")
+
+proc in_place(name: String): String { return path.join(PLACE, name) }
+
+proc free_port(): Int {
+    alloc l := tcp_listen("127.0.0.1", 0)
+    alloc at := tcp_local(l)
+    tcp_close(l)
+    return int(str.split(at, ":")[-1])
+}
+
+proc build(name: String, source: String): String {
+    alloc out := in_place(name) + (WINDOWS ? ".exe" : "")
+    alloc r := process.run([OMG, "--build", path.join(HERE, source), out], {stderr: "stdout"})
+    t.eq(r.code, 0, f"{name} is built")
+    if r.code != 0 { emit r.stdout }
+    return out
+}
+
+alloc PORT := free_port()
+alloc HOOK_PORT := free_port()
+alloc API := f"http://127.0.0.1:{PORT}"
+alloc client := fetch.Client({timeout_ms: 20_000})
+
+proc start(argv: [String], name: String) {
+    return process_start(argv, {stdin: "null", stdout: f">{in_place(name + ".out")}", stderr: f">{in_place(name + ".err")}"})
+}
+
+proc wait_for(address: String) {
+    alloc until := clock_ms() + 15_000
+    loop true {
+        try { client.get(address) return none } except err: NetError { if clock_ms() > until { raise() } }
+        sleep_ms(50)
+    }
+}
+
+proc send(where: String, value): Dict {
+    alloc body := json.stringify(value)
+    alloc r := client.post(API + where, {body: body, headers: {"x-key": "tests:" + crypto.hmac_hex("sha256", "a secret for tests", body)}})
+    return {status: r.status, value: r.json()}
+}
+
+proc stop(p, name: String) {
+    process_stop(p.process, false)
+    alloc code := process_wait(p.process, 20_000)
+    if code == none { process_stop(p.process, true) process_wait(p.process, -1) }
+    t.eq(code, 0, f"{name} ends well when it is told to")
+}
+
+proc said(name: String): String { return file_exists(in_place(name)) ? read_file(in_place(name)) : "" }
+
+files.save(in_place("shop.toml"), f"port = {PORT}
+database = {json.stringify(in_place("shop.db"))}
+webhook = \"http://127.0.0.1:{HOOK_PORT}/hook\"
+
+[keys]
+tests = \"a secret for tests\"
+")
+alloc SETTINGS := in_place("shop.toml")
+
+alloc server := build("server", "shop/server.omg")
+alloc worker := build("worker", "shop/worker.omg")
+alloc hook := build("hook", "shop/hook.omg")
+alloc importer := build("import", "shop/import.omg")
+alloc weblog := build("weblog", "weblog.omg")
+if t.failed() > 0 { t.finish() }
+
+# --- a list comes in ---------------------------------------------------------
+
+alloc COUNT := QUICK ? 2_000 : 20_000
+alloc rows := [["SKU", "Name", "Price", "Stock"]]
+for i in 0..COUNT {
+    append(rows, [f"sku-{i}", i % 7 == 0 ? f"Two\nlines \"{i}\", ä" : f"Thing {i}", i % 1000 == 999 ? "free" : f"{i % 90}.{i % 100:02}", "1000000"])
+}
+files.save(in_place("list.csv"), "\u{FEFF}" + csv.stringify(rows) + "\r\n")
+alloc r := process.run([importer, "-c", SETTINGS, in_place("list.csv")], {stderr: "stdout"})
+t.eq(r.code, 1, "the import says that lines were wrong")
+t.check(str.contains(r.stdout, f"{COUNT:,} lines, {COUNT // 1000} wrong"), "and how many: " + r.stdout[-200:])
+
+# --- the service -------------------------------------------------------------
+
+alloc service := start([server, "-c", SETTINGS], "server")
+wait_for(API + "/health")
+t.eq(client.get(API + "/api/counts").json().products, COUNT - COUNT // 1000, "every product has arrived")
+t.eq(client.get(API + "/api/products/8").json().name, "Two\nlines \"7\", ä", "names come whole")
+t.eq(client.get(API + "/api/products", {query: {q: "Thing 1", count: 3}}).json().next, 12, "a search")
+t.eq(length(csv.parse_dicts(client.get(API + "/api/products.csv").text())), COUNT - COUNT // 1000, "the table has them all")
+t.eq(client.get(API + "/api/products?count=x").status, 400, "what is no number is refused")
+t.eq(client.post(API + "/api/orders", {json: {customer: "x"}}).status, 401, "nobody orders without a key")
+t.eq(send("/api/orders", {customer: "x", lines: []}).status, 400, "an order without lines")
+t.eq(send("/api/orders", {customer: "x", lines: [{sku: "sku-1", amount: 2_000_000}]}).status, 409, "more than there is")
+t.eq(send("/api/orders", {customer: "x", lines: [{sku: "none", amount: 1}]}).status, 404, "what there is not")
+t.eq(send("/api/products", {sku: "sku-1", name: "x", cents: 1, stock: 1}).status, 409, "a sku twice")
+alloc first := send("/api/orders", {customer: "Ada", request: "r", lines: [{sku: "sku-1", amount: 2}, {sku: "sku-7", amount: 1}]})
+t.eq([first.status, first.value.cents], [201, 2 * 101 + 707], "an order")
+t.eq(send("/api/orders", {customer: "Ada", request: "r", lines: [{sku: "sku-1", amount: 2}]}).value, first.value, "the same request makes no second order")
+
+# --- orders come, and the worker tells another server --------------------------
+
+alloc receiver := start([hook, "" + HOOK_PORT, "20"], "hook")
+wait_for(f"http://127.0.0.1:{HOOK_PORT}/")
+alloc working := start([worker, "-c", SETTINGS, "-n", "2"], "worker")
+alloc ORDERS := QUICK ? 100 : 300
+alloc bad := 0
+for i in 1..ORDERS {
+    if send("/api/orders", {customer: f"c{i}", lines: [{sku: f"sku-{i}", amount: 1}]}).status != (i % 1000 == 999 ? 404 : 201) { bad += 1 }
+}
+t.eq(bad, 0, "orders, one after the other")
+alloc until := clock_ms() + 60_000
+alloc counts := {}
+loop true {
+    counts := client.get(API + "/api/counts").json()
+    if length(counts.jobs) == 0 or clock_ms() > until { break }
+    sleep_ms(100)
+}
+t.eq(counts.jobs, {}, "the worker has done all jobs")
+alloc got := client.get(f"http://127.0.0.1:{HOOK_PORT}/").json()
+t.eq(got.orders, counts.orders, "the receiver knows every order")
+t.check(got.refused > 0, "although it refused some")
+
+# --- a server that is killed loses nothing that it had promised -----------------
+
+process_stop(service.process, true)
+process_wait(service.process, -1)
+service := start([server, "-c", SETTINGS], "server-2")
+wait_for(API + "/health")
+t.eq(client.get(API + "/api/counts").json().orders, counts.orders, "no order is lost when the server is killed")
+
+stop(working, "worker")
+stop(service, "server")
+stop(receiver, "hook")
+for name in ["server.err", "server-2.err", "worker.err", "hook.err"] {
+    alloc wrong := [line for line in str.split_lines(said(name)) if str.contains(line, "Traceback") or str.contains(line, "\"error\",\"message\"")]
+    t.eq(wrong, [], f"{name} has no errors")
+}
+
+# --- the tool for logs -----------------------------------------------------------
+
+alloc lines := []
+for i in 0..(QUICK ? 1000 : 20_000) {
+    append(lines, f"10.0.0.{i % 200} - - [{1 + i % 28:02}/Dec/2026:{i % 24:02}:00:00 +0100] \"GET /p/{i % 50}?x={i} HTTP/1.1\" {i % 10 == 0 ? 500 : 200} {i} \"-\" \"curl/8\"")
+}
+append(lines, "nonsense")
+alloc text := list_join(lines, "\n") + "\n"
+files.save(in_place("a.log"), text)
+files.save(in_place("a.log.gz"), gzip.pack(string_bytes(text)))
+alloc plain := process.run([weblog, "-f", "json", "-s", "5", in_place("a.log")], {})
+alloc packed := process.run([weblog, "-f", "json", "-s", "5", in_place("a.log.gz")], {})
+alloc piped := process.run([weblog, "-f", "json", "-s", "5"], {input: text})
+t.eq(length(json.parse(plain.stdout)), 5, "five pages had errors")
+t.eq(packed.stdout, plain.stdout, "a packed log is the same")
+t.eq(piped.stdout, plain.stdout, "and one from a pipe")
+t.eq(process.run([weblog, "--by", "nothing", in_place("a.log")], {}).code, 2, "a mistake on the command line")
+t.finish()

@@ -1,0 +1,152 @@
+;;;omg
+
+# The shop's data in SQLite.
+
+import "std/sqlite" as sqlite
+import "std/json" as json
+
+alloc MIGRATIONS := [
+    "
+    CREATE TABLE products (
+        id INTEGER PRIMARY KEY,
+        sku TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        cents INTEGER NOT NULL CHECK (cents >= 0),
+        stock INTEGER NOT NULL DEFAULT 0 CHECK (stock >= 0)
+    );
+    CREATE TABLE orders (
+        id INTEGER PRIMARY KEY,
+        customer TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'new',
+        cents INTEGER NOT NULL,
+        request TEXT UNIQUE,
+        made_ms INTEGER NOT NULL
+    );
+    CREATE TABLE order_lines (
+        order_id INTEGER NOT NULL REFERENCES orders (id) ON DELETE CASCADE,
+        product_id INTEGER NOT NULL REFERENCES products (id),
+        amount INTEGER NOT NULL CHECK (amount > 0),
+        cents INTEGER NOT NULL
+    );
+    CREATE INDEX order_lines_order ON order_lines (order_id);
+    ",
+    "
+    CREATE TABLE jobs (
+        id INTEGER PRIMARY KEY,
+        kind TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'waiting',
+        tries INTEGER NOT NULL DEFAULT 0,
+        due_ms INTEGER NOT NULL,
+        taken_by INTEGER,
+        error TEXT
+    );
+    CREATE INDEX jobs_due ON jobs (state, due_ms);
+    ",
+]
+
+class Store {
+    proc init(path: String) {
+        self.db := sqlite.open(path, {wal: true, timeout_ms: 5000})
+        self.migrate()
+    }
+
+    proc migrate() {
+        self.db.transaction(proc() {
+            alloc at := self.db.value("PRAGMA user_version")
+            for i, sql in MIGRATIONS {
+                if i >= at {
+                    self.db.script(sql)
+                    self.db.run(f"PRAGMA user_version = {i + 1}")
+                }
+            }
+        })
+    }
+
+    proc products(after: Int, count: Int, words: String?): [Dict] {
+        if words != none {
+            return self.db.query("SELECT * FROM products WHERE id > ? AND name LIKE '%' || ? || '%' ORDER BY id LIMIT ?", [after, words, count])
+        }
+        return self.db.query("SELECT * FROM products WHERE id > ? ORDER BY id LIMIT ?", [after, count])
+    }
+
+    proc product(id: Int): Dict? { return self.db.one("SELECT * FROM products WHERE id = ?", [id]) }
+
+    proc add_product(sku: String, name: String, cents: Int, stock: Int): Dict {
+        self.db.run("INSERT INTO products (sku, name, cents, stock) VALUES (?, ?, ?, ?)", [sku, name, cents, stock])
+        return self.product(self.db.last_id())
+    }
+
+    proc order(id: Int): Dict? {
+        alloc o := self.db.one("SELECT * FROM orders WHERE id = ?", [id])
+        if o == none { return none }
+        o.lines := self.db.query("SELECT p.sku, l.amount, l.cents FROM order_lines l JOIN products p ON p.id = l.product_id WHERE l.order_id = ?", [id])
+        return o
+    }
+
+    # Takes the goods from the stock, writes the order and the job that tells others, all or nothing.
+    proc add_order(customer: String, lines: [Dict], request: String?): Dict {
+        alloc id := self.db.transaction(proc() {
+            if request != none {
+                alloc before := self.db.value("SELECT id FROM orders WHERE request = ?", [request])
+                if before != none { return before }
+            }
+            alloc total := 0
+            alloc known := []
+            for line in lines {
+                alloc p := self.db.one("SELECT id, cents, stock FROM products WHERE sku = ?", [line.sku])
+                if p == none { raise("ShopError.Unknown", f"no product {line.sku}") }
+                if p.stock < line.amount { raise("ShopError.Stock", f"only {p.stock} left of {line.sku}") }
+                self.db.run("UPDATE products SET stock = stock - ? WHERE id = ?", [line.amount, p.id])
+                append(known, [p.id, line.amount, p.cents * line.amount])
+                total += p.cents * line.amount
+            }
+            self.db.run("INSERT INTO orders (customer, cents, request, made_ms) VALUES (?, ?, ?, ?)", [customer, total, request, time_ms()])
+            alloc id := self.db.last_id()
+            for [product, amount, cents] in known {
+                self.db.run("INSERT INTO order_lines VALUES (?, ?, ?, ?)", [id, product, amount, cents])
+            }
+            self.add_job("order.new", {order: id, cents: total})
+            return id
+        })
+        return self.order(id)
+    }
+
+    proc add_job(kind: String, payload: Dict, due_ms: Int := time_ms()) {
+        self.db.run("INSERT INTO jobs (kind, payload, due_ms) VALUES (?, ?, ?)", [kind, json.stringify(payload), due_ms])
+    }
+
+    proc take_job(who: Int): Dict? {
+        # A job that was taken comes back after a minute, for the case that its worker died.
+        # Without RETURNING, which came with SQLite 3.35: Windows has an older one.
+        return self.db.transaction(proc() {
+            alloc now := time_ms()
+            alloc job := self.db.one("SELECT * FROM jobs WHERE state IN ('waiting', 'taken') AND due_ms <= ? ORDER BY due_ms LIMIT 1", [now])
+            if job != none {
+                self.db.run("UPDATE jobs SET state = 'taken', taken_by = ?, tries = tries + 1, due_ms = ? WHERE id = ?", [who, now + 60_000, job.id])
+                job.tries += 1
+            }
+            return job
+        })
+    }
+
+    proc job_done(id: Int) { self.db.run("DELETE FROM jobs WHERE id = ?", [id]) }
+
+    proc job_failed(id: Int, error: String, again_ms: Int?) {
+        if again_ms == none {
+            self.db.run("UPDATE jobs SET state = 'dead', error = ? WHERE id = ?", [error, id])
+        } else {
+            self.db.run("UPDATE jobs SET state = 'waiting', due_ms = ?, error = ? WHERE id = ?", [time_ms() + again_ms, error, id])
+        }
+    }
+
+    proc counts(): Dict {
+        return {
+            products: self.db.value("SELECT count(*) FROM products"),
+            orders: self.db.value("SELECT count(*) FROM orders"),
+            jobs: {row.state: row.n for row in self.db.query("SELECT state, count(*) AS n FROM jobs GROUP BY state")},
+        }
+    }
+
+    proc close() { self.db.close() }
+}

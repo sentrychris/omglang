@@ -1,0 +1,110 @@
+;;;omg
+
+# Works on the jobs that the service has written down: tells another server about new orders.
+# Several copies share the work, and one that dies is started again.
+
+import "std/cli" as cli
+import "std/crypto" as crypto
+import "std/fetch" as fetch
+import "std/json" as json
+import "std/random" as random
+import "std/str" as str
+import "lib/config.omg" as config
+import "lib/log.omg" as log
+import "lib/store.omg" as store
+
+alloc MOST_TRIES := 8
+
+class Worker {
+    proc init(settings, number: Int) {
+        self.settings := settings
+        self.number := number
+        self.store := store.Store(settings.database)
+        self.client := fetch.Client({headers: {"user-agent": "shop-worker/1.0"}, timeout_ms: 5000, within_ms: 10_000})
+        self.done := 0
+    }
+
+    # An error that is raised here means: again later.
+    proc deliver(job: Dict) {
+        alloc body := json.stringify({id: job.id, kind: job.kind, data: json.parse(job.payload)})
+        alloc r := self.client.post(self.settings.webhook, {
+            body: body,
+            headers: {"content-type": "application/json", "x-signature": crypto.hmac_hex("sha256", "hook", body)},
+        })
+        if r.status == 410 { raise("JobError.Never", "the receiver wants no more") }
+        if not r.ok { raise("JobError", f"the receiver says {r.status}") }
+    }
+
+    proc work(job: Dict) {
+        try {
+            self.deliver(job)
+            self.store.job_done(job.id)
+            self.done += 1
+        } except err: JobError.Never {
+            self.store.job_failed(job.id, err, none)
+        } except err: NetError | JobError {
+            if job.tries >= MOST_TRIES {
+                log.error("a job is given up", {job: job.id, error: err})
+                self.store.job_failed(job.id, err, none)
+            } else {
+                alloc wait := (100 << job.tries) + random.between(0, 100)
+                log.debug("a job failed", {job: job.id, tries: job.tries, again_ms: wait, error: err})
+                self.store.job_failed(job.id, err, wait)
+            }
+        }
+    }
+
+    proc run() {
+        loop interrupted() == 0 {
+            alloc job := none
+            try { job := self.store.take_job(self.number) } except _: DatabaseError.Busy { }
+            if job == none { sleep_ms(50) } else { self.work(job) }
+        }
+        self.store.close()
+        log.info("worker stopped", {worker: self.number, done: self.done})
+    }
+}
+
+# Starts this program several times and looks after the copies until somebody says stop.
+proc supervise(config_path: String, count: Int) {
+    alloc copies := []
+    proc start(number) {
+        alloc self_ := executable_path() == false ? args[0] : executable_path()
+        return process_start([self_, "--config", config_path, "--one", "" + number], {stdin: "null"})
+    }
+    for n in 1..=count { append(copies, start(n)) }
+    loop interrupted() == 0 {
+        for i, copy in copies {
+            alloc code := process_wait(copy.process, 0)
+            if code != none {
+                log.warn("a worker ended, another one is started", {worker: i + 1, code: code})
+                copies[i] := start(i + 1)
+            }
+        }
+        sleep_ms(200)
+    }
+    for copy in copies { process_stop(copy.process, false) }
+    for copy in copies {
+        if process_wait(copy.process, 15_000) == none { process_stop(copy.process, true) }
+    }
+}
+
+alloc program := cli.Program("shop-worker", "Works on the shop's jobs", "1.0")
+program.option("config", "the file with the settings", {short: "c", kind: "file", required: true})
+program.option("workers", "how many copies", {short: "n", default: 2})
+program.option("one", "work as this copy, and start no others", {kind: "int"})
+alloc given := program.read()
+try {
+    alloc settings := config.Config(given.config)
+    if settings.webhook == none { raise("ConfigError.Missing", "no webhook") }
+    log.setup(settings.log_level, {service: "worker", pid: getpid()})
+    interrupted()
+    if given.one != none {
+        Worker(settings, given.one).run()
+    } else {
+        store.Store(settings.database).close()        # makes the tables, before there are several
+        supervise(given.config, given.workers)
+    }
+} except err: ConfigError {
+    exit_with_error("shop-worker: " + err)
+}
