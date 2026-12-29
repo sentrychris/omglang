@@ -101,7 +101,9 @@ BESIDE=(
     archives
     keep
     parts
+    keys
     lang
+    mail
     installer
     sticks
     backup
