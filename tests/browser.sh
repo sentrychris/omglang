@@ -506,6 +506,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-events.txt)" "$(br_page tests/browser/pages/js/events.html)"
     assert_eq "what scripts learn about drawings, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-drawing.txt)" "$(br_page tests/browser/pages/js/drawing.html)"
+    assert_eq "scripts go along the history, several places at once, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-history.txt)" "$(br_page tests/browser/pages/js/history.html)"
     assert_eq "scripts learn where boxes are that have been moved, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-moved.txt)" "$(br_page tests/browser/pages/js/moved.html)"
     assert_eq "newer rules of style sheets, seen from a script" \
@@ -903,6 +905,9 @@ $(br_page --collect-always "$BR_AT/page/net.html")"
 
     section "Browser: pages that lie to it"
     source tests/browser/lies.sh
+
+    section "Browser: pages that want too much memory"
+    source tests/browser/much.sh
 
     section "Browser: bookmarks"
     source tests/browser/bookmarks.sh
