@@ -11070,6 +11070,186 @@ static Value omg_builtin_random_bytes(Value n) {
     return out;
 }
 
+/* system_authorities(): the certificates that the system trusts for servers of
+ * TLS, and those that it refuses, as {trusted, refused}. std/tls asks. The
+ * libraries are loaded when somebody does, and their headers are not needed. */
+#ifdef _WIN32
+typedef struct { DWORD encoding; BYTE *data; DWORD size; void *info; void *store; } OmgWinCert;
+typedef struct { DWORD count; char **uses; } OmgWinUses;
+typedef const OmgWinCert *(WINAPI *OmgCertNext)(void *, const OmgWinCert *);
+typedef void *(WINAPI *OmgCertOpen)(const char *, DWORD, void *, DWORD, const void *);
+typedef BOOL (WINAPI *OmgCertClose)(void *, DWORD);
+typedef BOOL (WINAPI *OmgCertProperty)(const OmgWinCert *, DWORD, void *, DWORD *);
+typedef BOOL (WINAPI *OmgCertUsage)(const OmgWinCert *, DWORD, OmgWinUses *, DWORD *);
+
+/* Whether the certificate may be what servers of TLS are believed for, without
+ * a condition. An error is a no. */
+static int omg_win_for_servers(HMODULE lib, const OmgWinCert *cert) {
+    OmgCertProperty property = (OmgCertProperty)(void *)GetProcAddress(lib, "CertGetCertificateContextProperty");
+    OmgCertUsage usage = (OmgCertUsage)(void *)GetProcAddress(lib, "CertGetEnhancedKeyUsage");
+    /* Microsoft believes in it only for certificates from before some day:
+     * CERT_DISALLOWED_FILETIME_PROP_ID and CERT_NOT_BEFORE_FILETIME_PROP_ID. */
+    DWORD size = 0;
+    if (property(cert, 104, NULL, &size)) return 0;
+    size = 0;
+    if (property(cert, 126, NULL, &size)) return 0;
+    /* What it may be used for, by itself and by what the administrator has set. */
+    size = 0;
+    if (!usage(cert, 0, NULL, &size)) return 0;
+    size += sizeof(OmgWinUses);
+    OmgWinUses *uses = (OmgWinUses *)calloc(1, size);
+    if (!uses) { fprintf(stderr, "out of memory\n"); exit(1); }
+    int yes = 0;
+    if (usage(cert, 0, uses, &size)) {
+        /* None is written down: for everything (CRYPT_E_NOT_FOUND) or for nothing (0). */
+        if (uses->count == 0) yes = GetLastError() == 0x80092004;
+        for (DWORD i = 0; i < uses->count; i++) {
+            if (strcmp(uses->uses[i], "1.3.6.1.5.5.7.3.1") == 0 || strcmp(uses->uses[i], "2.5.29.37.0") == 0) yes = 1;
+        }
+    }
+    free(uses);
+    return yes;
+}
+
+/* Put the certificates of one store into `list`. What the user sees in a store of
+ * theirs has those of the computer, of its group policy and of the company in it. */
+static void omg_win_certificates(HMODULE lib, const wchar_t *name, OmgList *list, int for_servers) {
+    /* CERT_STORE_PROV_SYSTEM_W; the store of the user, to read. One of a user who has none yet
+     * shows those of the computer, so CERT_STORE_OPEN_EXISTING_FLAG would be wrong. */
+    OmgCertOpen open = (OmgCertOpen)(void *)GetProcAddress(lib, "CertOpenStore");
+    OmgCertNext next = (OmgCertNext)(void *)GetProcAddress(lib, "CertEnumCertificatesInStore");
+    OmgCertClose shut = (OmgCertClose)(void *)GetProcAddress(lib, "CertCloseStore");
+    void *store = open((const char *)10, 0, NULL, 0x10000 | 0x8000, name);
+    if (!store) omg_fail_win("SystemError", GetLastError(), "system_authorities");
+    const OmgWinCert *cert = NULL;
+    while ((cert = next(store, cert)) != NULL) {        /* which frees the one before */
+        if (!for_servers || omg_win_for_servers(lib, cert)) omg_list_push(list, omg_bytes_from(cert->data, cert->size));
+    }
+    shut(store, 0);
+}
+
+static void omg_authorities(OmgList *trusted, OmgList *refused) {
+    HMODULE lib = LoadLibraryExW(L"crypt32.dll", NULL, 0x800);        /* from the folder of the system */
+    if (!lib) omg_fail_win("SystemError", GetLastError(), "system_authorities");
+    omg_win_certificates(lib, L"ROOT", trusted, 1);
+    omg_win_certificates(lib, L"Disallowed", refused, 0);
+    FreeLibrary(lib);
+}
+#elif defined(__APPLE__)
+/* What the person and the administrator have set for certificates. A setting is a
+ * dict of the system (CFDictionary). */
+typedef const void *OmgCF;
+#define OMG_CF(result, name, takes) ((result (*) takes)dlsym(RTLD_DEFAULT, #name))
+enum { OMG_CERT_SAYS_NOTHING, OMG_CERT_TRUSTED, OMG_CERT_REFUSED };
+
+static void omg_cf_release(OmgCF what) { if (what) OMG_CF(void, CFRelease, (OmgCF))(what); }
+static int omg_cf_equal(OmgCF a, OmgCF b) { return OMG_CF(unsigned char, CFEqual, (OmgCF, OmgCF))(a, b) != 0; }
+
+/* What a CFDictionary has for a key, or NULL. */
+static OmgCF omg_cf_field(OmgCF dict, const char *name) {
+    OmgCF key = OMG_CF(OmgCF, CFStringCreateWithCString, (OmgCF, const char *, uint32_t))(NULL, name, 0x08000100);     /* UTF-8 */
+    OmgCF value = OMG_CF(OmgCF, CFDictionaryGetValue, (OmgCF, OmgCF))(dict, key);
+    omg_cf_release(key);
+    return value;
+}
+
+static int omg_mac_setting_says(OmgCF setting, int own) {
+    /* For one program or one name of a server only: that is no answer for all. */
+    if (omg_cf_field(setting, "kSecTrustSettingsApplication")) return OMG_CERT_SAYS_NOTHING;
+    if (omg_cf_field(setting, "kSecTrustSettingsPolicyString")) return OMG_CERT_SAYS_NOTHING;
+    OmgCF policy = omg_cf_field(setting, "kSecTrustSettingsPolicy");
+    if (policy) {
+        OmgCF about = OMG_CF(OmgCF, SecPolicyCopyProperties, (OmgCF))(policy);
+        if (!about) return OMG_CERT_SAYS_NOTHING;
+        OmgCF oid = OMG_CF(OmgCF, CFDictionaryGetValue, (OmgCF, OmgCF))(about, *(OmgCF *)dlsym(RTLD_DEFAULT, "kSecPolicyOid"));
+        int same = oid && omg_cf_equal(oid, *(OmgCF *)dlsym(RTLD_DEFAULT, "kSecPolicyAppleSSL"));
+        omg_cf_release(about);
+        if (!same) return OMG_CERT_SAYS_NOTHING;
+    }
+    int32_t result = 1;                                 /* what it means when it is not there */
+    OmgCF number = omg_cf_field(setting, "kSecTrustSettingsResult");
+    if (number) {
+        result = 0;
+        OMG_CF(unsigned char, CFNumberGetValue, (OmgCF, long, void *))(number, 3, &result);      /* kCFNumberSInt32Type */
+    }
+    if (result == 3) return OMG_CERT_REFUSED;
+    if (result == 2 || (result == 1 && own)) return OMG_CERT_TRUSTED;      /* as a root; a root */
+    return OMG_CERT_SAYS_NOTHING;
+}
+
+/* Whether who signed the certificate has the same name as whom it is for. */
+static int omg_mac_signs_itself(OmgCF cert) {
+    OmgCF by = OMG_CF(OmgCF, SecCertificateCopyNormalizedIssuerSequence, (OmgCF))(cert);
+    OmgCF whom = OMG_CF(OmgCF, SecCertificateCopyNormalizedSubjectSequence, (OmgCF))(cert);
+    int same = by && whom && omg_cf_equal(by, whom);
+    omg_cf_release(by);
+    omg_cf_release(whom);
+    return same;
+}
+
+/* What the settings of a domain say about a certificate, for servers of TLS: the
+ * first of them that says anything. */
+static int omg_mac_cert_says(OmgCF cert, int32_t domain) {
+    OmgCF settings = NULL;
+    int32_t r = OMG_CF(int32_t, SecTrustSettingsCopyTrustSettings, (OmgCF, int32_t, OmgCF *))(cert, domain, &settings);
+    if (r != 0 || !settings) return OMG_CERT_SAYS_NOTHING;
+    int own = omg_mac_signs_itself(cert);
+    long n = OMG_CF(long, CFArrayGetCount, (OmgCF))(settings);
+    /* No setting at all is "always trust this certificate". */
+    int says = n == 0 && own ? OMG_CERT_TRUSTED : OMG_CERT_SAYS_NOTHING;
+    for (long i = 0; i < n && says == OMG_CERT_SAYS_NOTHING; i++) {
+        says = omg_mac_setting_says(OMG_CF(OmgCF, CFArrayGetValueAtIndex, (OmgCF, long))(settings, i), own);
+    }
+    omg_cf_release(settings);
+    return says;
+}
+
+static void omg_authorities(OmgList *trusted, OmgList *refused) {
+    if (!dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW | RTLD_GLOBAL)) {
+        omg_fail("SystemError", ENOENT, "system_authorities");
+    }
+    void *pool = OMG_CF(void *, objc_autoreleasePoolPush, (void))();
+    int32_t failed = 0;
+    for (int32_t domain = 0; domain < 2; domain++) {     /* of the person, then of the administrator */
+        OmgCF certs = NULL;
+        int32_t r = OMG_CF(int32_t, SecTrustSettingsCopyCertificates, (int32_t, OmgCF *))(domain, &certs);
+        if (r != 0 && r != -25263) failed = r;           /* errSecNoTrustSettings: nobody has set anything */
+        long n = r == 0 && certs ? OMG_CF(long, CFArrayGetCount, (OmgCF))(certs) : 0;
+        for (long i = 0; i < n; i++) {
+            OmgCF cert = OMG_CF(OmgCF, CFArrayGetValueAtIndex, (OmgCF, long))(certs, i);
+            int says = omg_mac_cert_says(cert, 0);
+            /* The person's word goes first, and has been counted. */
+            if (domain == 1) says = says != OMG_CERT_SAYS_NOTHING ? OMG_CERT_SAYS_NOTHING : omg_mac_cert_says(cert, 1);
+            if (says == OMG_CERT_SAYS_NOTHING) continue;
+            OmgCF data = OMG_CF(OmgCF, SecCertificateCopyData, (OmgCF))(cert);
+            if (!data) continue;
+            omg_list_push(says == OMG_CERT_TRUSTED ? trusted : refused,
+                          omg_bytes_from(OMG_CF(const void *, CFDataGetBytePtr, (OmgCF))(data), (size_t)OMG_CF(long, CFDataGetLength, (OmgCF))(data)));
+            omg_cf_release(data);
+        }
+        omg_cf_release(certs);
+    }
+    OMG_CF(void, objc_autoreleasePoolPop, (void *))(pool);
+    if (failed) omg_fail("SystemError", EIO, "system_authorities");
+}
+#else
+static void omg_authorities(OmgList *trusted, OmgList *refused) {
+    (void)trusted; (void)refused;
+    omg_panic("SystemError.Unsupported", "system_authorities: this system has its list in a file");
+}
+#endif
+
+static Value omg_builtin_system_authorities(void) {
+    Value trusted = omg_list_new(), refused = omg_list_new();
+    omg_authorities(trusted.v.l, refused.v.l);
+    Value d;
+    d.tag = OMG_DICT;
+    d.v.d = omg_dict_alloc();
+    omg_dict_set(d.v.d, "trusted", trusted);
+    omg_dict_set(d.v.d, "refused", refused);
+    return d;
+}
+
 /* audio_open / audio_write / audio_played / audio_pause / audio_close:
  * sound, like the window, comes from OMG's own runtime, which speaks
  * to the sound server itself. A program built through C has none. */
@@ -15315,6 +15495,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "signals_seen") == 0)      return omg_builtin_signals_seen();
         if (strcmp(n, "terminal_group") == 0)    return omg_builtin_terminal_group();
         if (strcmp(n, "user_ids") == 0)          return omg_builtin_user_ids();
+        if (strcmp(n, "system_authorities") == 0) return omg_builtin_system_authorities();
         if (strcmp(n, "stdin_readline") == 0)    return omg_builtin_stdin_readline();
         if (strcmp(n, "stdin_read") == 0)        return omg_builtin_stdin_read();
         if (strcmp(n, "stdin_read_bytes") == 0)  return omg_builtin_stdin_read_bytes();
