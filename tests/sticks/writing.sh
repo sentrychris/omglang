@@ -1,12 +1,12 @@
 # Runs inside the machine of tests/os-sticks.sh when it starts for the second time, instead of
-# the rest of inside.sh. A stick and a disk of the computer have files of Windows, which Ada
-# wants to change. Windows has encrypted the disk.
+# the rest of inside.sh. A stick has files of Linux and a disk of the computer some of Windows, which
+# Ada wants to change. Windows has encrypted the disk.
 
 say() { echo "test: writing: $*" > /dev/kmsg; echo "writing: $*" > /tmp/word; }
 until_said() { until grep -q -e "$1" "/tmp/said-$2" 2> /dev/null; do sleep 0.2; done; }
 ada() { /check/as 1000 1000 27,29 "$@"; }
 # where <device> <ro|rw>: the directory of a disk, when it is there like that
-where() { sed -n "s/^\/dev\/$1 \([^ ]*\) fuse.omg-ntfs $2,.*/\1/p" /proc/mounts | sed 's/\\040/ /g'; }
+where() { sed -n "s/^\/dev\/$1 \([^ ]*\) fuse.omg-[a-z]* $2,.*/\1/p" /proc/mounts | sed 's/\\040/ /g'; }
 until_there() { until [ -n "$(where "$1" "$2")" ]; do sleep 0.2; done; where "$1" "$2"; }
 nobody_else() { /check/as 1001 1001 100 /bin/sh -c "echo no > '$1/no.txt'" 2> /dev/null && echo others || echo nobody else; }
 
@@ -19,7 +19,7 @@ until_said 'button ".* - Files".*\[pressed\]' ada
 say "files"
 until_said 'menuitem "Allow changes..."' files
 say "a menu"
-until_said 'dialog "Allow changes on Windows' files
+until_said 'dialog "Allow changes on Linux' files
 say "a question"
 stick=$(until_there sdb rw)
 until_said "button \"$(basename "$stick") - Files\".*\[pressed\]" ada
