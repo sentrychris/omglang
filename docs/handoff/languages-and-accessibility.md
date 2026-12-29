@@ -15,7 +15,7 @@ what the guides do not say.
 | Input methods, the list of emoji | `tools/typing/README.md`, `tests/typing/README.md` | [21](../adr/0021-input-methods-in-the-program.md) | `typing` |
 | Texts, dates, sorting in 18 languages besides English | `tools/lang/README.md` | [26](../adr/0026-the-desktop-in-other-languages.md) | `lang` |
 | Help pages, `man`, F1 | `tools/help/README.md` | | `help` |
-| Packages, `omg-pkg`, Software | `docs/13-packages.md` | [11](../adr/0011-packages.md) | `pkg`, `software` |
+| Packages, `omg-pkg`, Software | `docs/13-packages.md` | [11](../adr/0011-packages.md), [46](../adr/0046-programs-for-everybody.md) | `pkg`, `software` |
 
 ## What a new program with a window has to do
 
@@ -52,8 +52,7 @@ what the guides do not say.
   on USB that speak HID work on Linux and on OMG OS, at the login screen too; `tests/os-system.sh`
   plugs an imitated one into QEMU.
 - Cantonese and Cangjie, a font with the Japanese shapes of the signs.
-- Installing packages for everybody on OMG OS, and sources over https have
-  not been tried.
+- Pictures of programs before they are installed (I13).
 - Programs without our toolkit say only their title.
 
 ## What nobody has tried
@@ -69,6 +68,8 @@ Say so whenever these parts are described.
   the tests imitate two kinds (`tests/braille/things.omg`).
 - The texts of the film player, Wi-Fi, batteries and sound cards came last. They were
   looked at on the screen in three languages, not in all as the others.
+- `omg-pkg` over HTTPS only spoke with OpenSSL's server on the same computer,
+  and no source of anybody is on the web yet.
 
 The best next step is not more code. It is one person who uses such a
 display or a screen reader every day, and one reader for each language.
@@ -107,7 +108,8 @@ display or a screen reader every day, and one reader for each language.
 - Tests set `XDG_DATA_HOME`, or they change the learned words of whoever runs
   them. A script for `omg-desktop --script` ends with `quit`, or it waits 200 s.
 - Built programs contain the path of their source, so `omg-pkg` builds in a
-  fixed directory to get the same bytes. Changing `archive.pack` or
+  fixed directory to get the same bytes. For everybody that is
+  `/var/cache/omg/packages/build`. Changing `archive.pack` or
   `tools/lib/deflate.omg` changes the hashes of newly packed archives.
 - [OMGFS 3](../../tools/os/OMGFS.md) allows 255 bytes in a name.
   [Packages](../../tools/pkg/names.omg) keep their own limits of 40 bytes
