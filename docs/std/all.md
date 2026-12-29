@@ -484,6 +484,39 @@ Texts with places to fill in, for web pages, mails and configuration files. [Mor
 - [`load(name: String): Template`](template.md#loaderload): The same, and a ValueError when there is none.
 - [`render(name: String, data: Dict := {}): String`](template.md#loaderrender): Load a template and fill it in.
 
+## std/sqlite
+
+Databases in one file each, with the SQLite of the system. [More](sqlite.md)
+
+- [`sqlite.open(path: String, options: Dict := {}): Database`](sqlite.md#open): Open a database: a file, or ":memory:" for one that is gone when it is closed.
+- [`sqlite.version(library: String? := none): String`](sqlite.md#version): The version of SQLite, such as "3.45.1".
+- [`sqlite.quote_name(name: String): String`](sqlite.md#quote_name): A name of a table, a column or an index as SQL writes it, whatever is in it.
+- [`sqlite.Database(path: String, options: Dict := {})`](sqlite.md#database): An open database. open() makes one.
+- [`query(sql: String, values: List | Dict := []): [Dict]`](sqlite.md#databasequery): All rows of a SELECT, each a dict with the names of the columns as its keys, in their order.
+- [`rows(sql: String, values: List | Dict := []): [List]`](sqlite.md#databaserows): As query(), but each row is a list with the values in the order of the columns.
+- [`one(sql: String, values: List | Dict := []): Dict?`](sqlite.md#databaseone): The first row, or none when there is none.
+- [`value(sql: String, values: List | Dict := [])`](sqlite.md#databasevalue): The first column of the first row, or none when there is no row.
+- [`each(sql: String, values: List | Dict, work: Proc | Dict)`](sqlite.md#databaseeach): Call `work` with one row after the other, each a dict as from query().
+- [`run(sql: String, values: List | Dict := []): Int`](sqlite.md#databaserun): Run a statement, and return how many rows an INSERT, UPDATE or DELETE has changed.
+- [`script(sql: String)`](sqlite.md#databasescript): Run several statements that stand behind each other, with ; between them.
+- [`transaction(work: Proc | Dict, kind: String := "immediate")`](sqlite.md#databasetransaction): Call `work`, and do all that it changes in the database or nothing: an error in it undoes everything, and goes on.
+- [`prepare(sql: String): Statement`](sqlite.md#databaseprepare): A statement that is used many times, with other values each time.
+- [`last_id(): Int`](sqlite.md#databaselast_id): The number of the row that was added last with this connection: its INTEGER PRIMARY KEY, if the table has one.
+- [`changes(): Int`](sqlite.md#databasechanges): How many rows the last INSERT, UPDATE or DELETE has changed: what run() returned, also when it was query() or script() that did it.
+- [`tables(): [String]`](sqlite.md#databasetables): The names of the tables, sorted.
+- [`quote_name(name: String): String`](sqlite.md#databasequote_name): The same as sqlite.quote_name(), for code that does not know which kind of database it was given.
+- [`backup(path: String)`](sqlite.md#databasebackup): Copy the whole database into another file, as it is at this moment, also while other programs use it.
+- [`close()`](sqlite.md#databaseclose): Let go of the file.
+- [`sqlite.Statement(db: Database, sql: String)`](sqlite.md#statement): A statement that Database.prepare() made ready.
+- [`query(values: List | Dict := []): [Dict]`](sqlite.md#statementquery): All rows, each a dict.
+- [`rows(values: List | Dict := []): [List]`](sqlite.md#statementrows): All rows, each a list.
+- [`one(values: List | Dict := []): Dict?`](sqlite.md#statementone): The first row, or none.
+- [`value(values: List | Dict := [])`](sqlite.md#statementvalue): The first column of the first row, or none.
+- [`each(values: List | Dict, work: Proc | Dict)`](sqlite.md#statementeach): Call `work` with one row after the other.
+- [`run(values: List | Dict := []): Int`](sqlite.md#statementrun): Run it, and return how many rows were changed.
+- [`columns(): [String]`](sqlite.md#statementcolumns): The names of the columns that it gives, also when two are the same.
+- [`close()`](sqlite.md#statementclose): Let go of it.
+
 ## std/ui
 
 Programs with windows: buttons, texts, lists, tables, menus and dialogs. [More](ui.md)

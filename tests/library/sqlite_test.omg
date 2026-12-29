@@ -1,0 +1,486 @@
+;;;omg
+
+# not on: js
+#
+# As JavaScript there are no libraries: what happens then is in sqlite.sh, as is the
+# comparison with Python.
+
+import "../../std/sqlite.omg" as sqlite
+import "../../std/test.omg" as test
+
+alloc t := test.suite("sqlite")
+
+# Calls of a proc of the file itself are much less work for a C compiler than
+# those of t, and there are many.
+proc eq(actual, expected, label) { t.eq(actual, expected, label) }
+proc check(cond, label) { t.check(cond, label) }
+proc fails(kind, work, label) { t.eq(kind_of(work), kind, label) }
+
+proc kind_of(work) {
+    try { work() } except e { return e[:str_find(e, ":")] }
+    return "nothing"
+}
+
+# Is the library at least version `wanted`?
+proc newer_than(wanted) {
+    alloc said := sqlite.version()
+    alloc point := str_find(said, ".")
+    alloc second := str_find(said, ".", point + 1)
+    alloc has := [int(said[:point]), int(said[point + 1:second])]
+    return has[0] > wanted[0] or has[0] == wanted[0] and has[1] >= wanted[1]
+}
+
+proc remove(path) {
+    for end in ["", "-journal", "-wal", "-shm"] {
+        if file_exists(path + end) { file_remove(path + end) }
+    }
+}
+
+proc values() {
+    alloc db := sqlite.open(":memory:")
+    alloc smallest := -9223372036854775807 - 1
+    alloc wanted := [
+        [0, "integer"],
+        [-1, "integer"],
+        [9223372036854775807, "integer"],
+        [smallest, "integer"],
+        [4503599627370497, "integer"],
+        [0.1, "real"],
+        [-2.5, "real"],
+        [1e308, "real"],
+        [5e-324, "real"],
+        [float("inf"), "real"],
+        [-float("inf"), "real"],
+        [9007199254740993.0, "real"],
+        ["", "text"],
+        ["a", "text"],
+        ["a\0b\0", "text"],
+        ["\0", "text"],
+        ["größer 日本 🚀", "text"],
+        ["'; DROP TABLE t; --", "text"],
+        [list_join(list_repeat("long ü ", 20000), ""), "text"],
+        [to_bytes([]), "blob"],
+        [to_bytes([0]), "blob"],
+        [to_bytes([255, 0, 254, 39]), "blob"],
+        [bytes_repeat(7, 100000), "blob"],
+        [none, "null"]
+    ]
+    db.run("CREATE TABLE t (id INTEGER PRIMARY KEY, v)")
+    for i, [v, kind] in wanted {
+        alloc got := db.one("SELECT :v AS v, typeof(:v) AS kind", {v: v})
+        check(got.v == v and type_of(got.v) == type_of(v), f"value {i} comes back")
+        eq(got.kind, kind, f"kind of value {i}")
+        db.run("INSERT INTO t VALUES (?, ?)", [i, v])
+    }
+    for i, row in db.rows("SELECT v, typeof(v) FROM t ORDER BY id") {
+        check(row[0] == wanted[i][0], f"value {i} from a table")
+        eq(row[1], wanted[i][1], f"kind of value {i} in a table")
+    }
+    # A byte list comes back as one: nothing else than a byte fits in.
+    alloc blob := db.value("SELECT x'0102'")
+    check(kind_of(proc() { append(blob, 256) }) != "nothing", "a blob is a byte list")
+    eq(db.rows("SELECT ?, ?, typeof(?)", [true, false, true]), [[1, 0, "integer"]], "a Bool is 1 or 0")
+    eq(db.value("SELECT hex(?)", ["é"]), "C3A9", "text is UTF-8")
+    eq(float_bits("" + db.value("SELECT ?", [0.1 + 0.2])), float_bits("0.30000000000000004"), "all bits of a Float")
+    eq(db.value("SELECT -9223372036854775808"), smallest, "the smallest Int")
+    db.close()
+}
+
+proc wrong_values() {
+    alloc db := sqlite.open(":memory:")
+    db.run("CREATE TABLE t (a, b)")
+    alloc add := "INSERT INTO t VALUES (?, ?)"
+    for wrong in [[], [1], [1, 2, 3], {a: 1, b: 2}] {
+        fails("ValueError", proc() { db.run(add, wrong) }, f"values {wrong} for two ?")
+    }
+    alloc named := "INSERT INTO t VALUES (:a, $b)"
+    for wrong in [[], [1, 2], {}, {a: 1}, {a: 1, c: 1}, {a: 1, b: 1, c: 1}, {":a": 1, "$b": 1}] {
+        fails("ValueError", proc() { db.run(named, wrong) }, f"values {wrong} for two names")
+    }
+    fails("ValueError", proc() { db.run("INSERT INTO t VALUES (:a, ?)", {a: 1}) }, "a name and a ?")
+    fails("ValueError", proc() { db.run("INSERT INTO t VALUES ($2, $1)", [1, 2]) }, "$1 is a name here")
+    for wrong in [[1, [2]], [1, []], [1, {}], [1, kind_of]] {
+        fails("TypeError", proc() { db.run(add, wrong) }, "a value of another kind")
+    }
+    fails("ValueError", proc() { db.run(add, [1, float("nan")]) }, "NaN")
+    for wrong in ["ab", none, 5] { fails("TypeError", proc() { db.run(add, wrong) }, "no list and no dict") }
+    eq(db.value("SELECT count(*) FROM t"), 0, "none of them has run")
+    db.run(add, [1, 2])
+    db.run(named, {b: 4, a: 3})
+    db.run("INSERT INTO t VALUES (?2, ?1)", [6, 5])
+    eq(db.rows("SELECT * FROM t"), [[1, 2], [3, 4], [5, 6]], "the right ones have")
+    eq(db.value("SELECT @a + @a", {a: 4}), 8, "one name twice")
+    db.close()
+}
+
+proc statements() {
+    alloc db := sqlite.open(":memory:")
+    for wrong in ["", " ", ";", "-- nothing", "SELECT 1; SELECT 2", "SELECT 1; x", "SELECT 1\0"] {
+        fails("ValueError", proc() { db.query(wrong) }, f"the text '{wrong}'")
+    }
+    eq(db.value("/* a */ SELECT 1; ; -- b"), 1, "comments around it")
+    fails("DatabaseError", proc() { db.query("SELEC 1") }, "wrong SQL")
+    eq(db.last_error.name, "SQLITE_ERROR", "its name")
+    eq(db.last_error.sql, "SELEC 1", "its text")
+    fails("DatabaseError", proc() { db.query("SELECT 'é', nothing") }, "no such column")
+    if db.last_error.place != none { eq(db.last_error.sql[db.last_error.place:], "nothing", "where it is") }
+    fails("DatabaseError", proc() { db.query("SELECT abs(-9223372036854775807 - 1)") }, "an error while it runs")
+
+    eq(db.run("CREATE TABLE t (id INTEGER PRIMARY KEY, a)"), 0, "CREATE changes no rows")
+    eq(db.run("INSERT INTO t (a) VALUES (1), (2), (3)"), 3, "INSERT")
+    eq(db.last_id(), 3, "last_id")
+    eq(db.run("/* DELETE */ -- SELECT\n UPDATE t SET a = a + 1 WHERE id > 1"), 2, "UPDATE")
+    eq(db.run("CREATE TABLE u (a)"), 0, "CREATE after UPDATE")
+    eq(db.run("SELECT * FROM t"), 0, "SELECT")
+    eq(db.run("WITH n AS (SELECT 7 AS a) INSERT INTO t (a) SELECT a FROM n"), 1, "WITH and INSERT")
+    eq(db.run("REPLACE INTO t VALUES (1, 'new')"), 1, "REPLACE")
+    eq(db.run("DELETE FROM t WHERE id = 99"), 0, "DELETE of nothing")
+    eq(db.changes(), 0, "changes")
+    eq(db.rows("SELECT * FROM t"), [[1, "new"], [2, 3], [3, 4], [4, 7]], "all of it")
+    eq(db.query("SELECT * FROM t WHERE id > 100"), [], "no rows")
+    eq(db.one("SELECT * FROM t WHERE id > 100"), none, "no row")
+    eq(db.value("SELECT a FROM t WHERE id > 100"), none, "no value")
+    eq(db.one("SELECT * FROM t ORDER BY id DESC"), {id: 4, a: 7}, "one")
+    eq(dict_keys(db.one("SELECT 1 AS b, 2 AS a")), ["b", "a"], "in the order of the columns")
+    eq(db.query("SELECT 1 AS a, 2 AS a, 3 AS \"a:1\", 4 AS a"), [{a: 1, "a:2": 2, "a:1": 3, "a:3": 4}], "columns with one name")
+
+    if newer_than([3, 35]) {
+        eq(db.query("INSERT INTO t (a) VALUES (8), (9) RETURNING id"), [{id: 5}, {id: 6}], "RETURNING")
+        eq(db.changes(), 2, "changes after query")
+        eq(db.value("INSERT INTO t (a) VALUES (10), (11) RETURNING a"), 10, "RETURNING, the first value")
+        eq(db.run("DELETE FROM t WHERE id > 4 RETURNING id"), 4, "all were added")
+    }
+
+    # A stranger's table can have columns with any name.
+    alloc odd := db.one("SELECT 1 AS __class__, 2 AS __call__, 3 AS \"\", 4 AS \"a\nb\", 5 AS __class__")
+    eq([odd["__class__"], odd["__call__"], odd[""], odd["a\nb"], odd["__class__:1"], length(odd)], [1, 2, 3, 4, 5, 5], "odd names")
+
+    alloc seen := []
+    db.each("SELECT id FROM t WHERE id <= ?", [3], proc(row) {
+        # The same statement, while it is running.
+        append(seen, [row.id, db.rows("SELECT id FROM t WHERE id <= ?", [row.id])])
+    })
+    eq(seen, [[1, [[1]]], [2, [[1], [2]]], [3, [[1], [2], [3]]]], "each, with a query in it")
+    fails("MyError", proc() { db.each("SELECT * FROM t", [], proc(row) { raise("MyError", "enough") }) }, "an error in each")
+    eq(db.run("DROP TABLE t"), 0, "nothing holds the table after it")
+    fails("ValueError", proc() { db.each("VALUES (1)", [], proc(row) { db.close() }) }, "closed in each")
+}
+
+proc prepared() {
+    alloc db := sqlite.open(":memory:")
+    db.run("CREATE TABLE t (id INTEGER PRIMARY KEY, a)")
+    alloc add := db.prepare("INSERT INTO t (a) VALUES (?)")
+    for i in 0..10 { eq(add.run([i * i]), 1, "a row more") }
+    fails("ValueError", proc() { add.run([]) }, "without a value")
+    alloc get := db.prepare("SELECT * FROM t WHERE id >= :id")
+    eq(get.columns(), ["id", "a"], "columns")
+    eq(add.columns(), [], "no columns")
+    eq(get.query({id: 9}), [{id: 9, a: 64}, {id: 10, a: 81}], "query")
+    eq(get.rows({id: 10}), [[10, 81]], "rows")
+    eq(get.one({id: 5}), {id: 5, a: 16}, "one")
+    eq(get.value({id: 5}), 5, "value")
+    alloc sum := [0]
+    get.each({id: 8}, proc(row) {
+        sum[0] += row.a + get.value({id: row.id})
+    })
+    eq(sum[0], 49 + 64 + 81 + 8 + 9 + 10, "each, with the same one in it")
+    db.run("ALTER TABLE t ADD COLUMN b DEFAULT 'new'")
+    eq(get.one({id: 10}), {id: 10, a: 81, b: "new"}, "a column more")
+    if newer_than([3, 25]) {
+        db.run("ALTER TABLE t RENAME COLUMN a TO c")
+        eq(get.one({id: 10}), {id: 10, c: 81, b: "new"}, "another name")
+    }
+    eq(db.prepare("SELECT 1 AS x, 2 AS x").columns(), ["x", "x"], "one name twice")
+    fails("DatabaseError", proc() { db.prepare("SELECT FROM") }, "wrong SQL")
+    get.close()
+    get.close()
+    fails("ValueError", proc() { get.query({id: 1}) }, "closed")
+    db.close()
+    db.close()
+    fails("ValueError", proc() { add.run([1]) }, "closed with its database")
+    add.close()
+    fails("ValueError", proc() { db.query("SELECT 1") }, "a closed database")
+    fails("ValueError", proc() { db.transaction(proc() { }) }, "no transaction there")
+}
+
+# More statements than are kept ready.
+proc many_statements() {
+    alloc db := sqlite.open(":memory:")
+    alloc right := 0
+    for turn in 0..3 {
+        for i in 0..170 {
+            if db.value(f"SELECT {i} + ?", [turn]) == i + turn { right += 1 }
+            if db.value("SELECT 'often'") == "often" { right += 1 }
+        }
+    }
+    eq(right, 3 * 170 * 2, "each gives its own value")
+    db.each("VALUES (1), (2), (3)", [], proc(row) {
+        for i in 0..120 { db.value(f"SELECT {i} * {row.column1}") }
+    })
+    db.close()
+}
+
+proc broken_rules() {
+    alloc db := sqlite.open(":memory:")
+    db.script("
+        CREATE TABLE towns (name TEXT PRIMARY KEY);
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY, email TEXT UNIQUE, first TEXT NOT NULL, last TEXT,
+            age INTEGER CONSTRAINT grown CHECK (age >= 18), town TEXT REFERENCES towns (name),
+            UNIQUE (first, last));
+        INSERT INTO users VALUES (1, 'ada@x', 'Ada', 'L', 36, NULL);
+        CREATE TRIGGER no_bob BEFORE INSERT ON users WHEN NEW.first = 'Bob'
+            BEGIN SELECT RAISE(ABORT, 'no Bob; here'); END;
+    ")
+    alloc add := "INSERT INTO users VALUES (?, ?, ?, ?, ?, ?)"
+    proc try_it(row) {
+        fails("DatabaseError.Constraint", proc() { db.run(add, row) }, f"{row}")
+        alloc e := db.last_error
+        return [e.name, e.table, e.column, e.columns, e.constraint]
+    }
+    eq(try_it([2, "ada@x", "A", "B", 20, none]), ["SQLITE_CONSTRAINT_UNIQUE", "users", "email", ["email"], none], "UNIQUE")
+    eq(try_it([2, "b@x", "Ada", "L", 20, none]), ["SQLITE_CONSTRAINT_UNIQUE", "users", none, ["first", "last"], none], "UNIQUE of two")
+    eq(try_it([1, "b@x", "A", "B", 20, none]), ["SQLITE_CONSTRAINT_PRIMARYKEY", "users", "id", ["id"], none], "PRIMARY KEY")
+    eq(try_it([2, "b@x", none, "B", 20, none]), ["SQLITE_CONSTRAINT_NOTNULL", "users", "first", ["first"], none], "NOT NULL")
+    eq(try_it([2, "b@x", "A", "B", 17, none]), ["SQLITE_CONSTRAINT_CHECK", none, none, [], "grown"], "CHECK")
+    eq(try_it([2, "b@x", "A", "B", 20, "Atlantis"]), ["SQLITE_CONSTRAINT_FOREIGNKEY", none, none, [], none], "foreign key")
+    eq(try_it([2, "b@x", "Bob", "B", 20, none]), ["SQLITE_CONSTRAINT_TRIGGER", none, none, [], none], "a trigger")
+    eq(db.last_error.message, "no Bob; here", "what the trigger says")
+    eq(db.last_error.sql, add, "the statement")
+    eq(db.value("SELECT count(*) FROM users"), 1, "nothing was added")
+    db.run("CREATE TABLE \"a.b\" (\"c, d\" UNIQUE)")
+    db.run("INSERT INTO \"a.b\" VALUES (1)")
+    fails("DatabaseError.Constraint", proc() { db.run("INSERT INTO \"a.b\" VALUES (1)") }, "names with a point")
+    eq(db.last_error.table, none, "are not guessed")
+    db.close()
+    alloc free := sqlite.open(":memory:", {foreign_keys: false})
+    free.script("CREATE TABLE a (id INTEGER PRIMARY KEY); CREATE TABLE b (a REFERENCES a)")
+    eq(free.run("INSERT INTO b VALUES (5)"), 1, "without foreign keys")
+    free.close()
+}
+
+proc transactions() {
+    alloc db := sqlite.open(":memory:")
+    db.run("CREATE TABLE t (a INTEGER UNIQUE)")
+    proc all() { return [row[0] for row in db.rows("SELECT a FROM t ORDER BY a")] }
+    proc add(a) { db.run("INSERT INTO t VALUES (?)", [a]) }
+    eq(db.transaction(proc() { add(1) add(2) return "both" }), "both", "what it returns")
+    fails("DatabaseError.Constraint", proc() { db.transaction(proc() { add(3) add(1) }) }, "an error of SQLite")
+    fails("MyError", proc() { db.transaction(proc() { add(3) raise("MyError", "no") }) }, "an error of the program")
+    eq(all(), [1, 2], "both undone")
+    db.transaction(proc() {
+        add(3)
+        fails("DatabaseError.Constraint", proc() { db.transaction(proc() { add(4) add(1) }) }, "an error in the inner one")
+        db.transaction(proc() { add(5) db.transaction(proc() { add(6) }) })
+        eq(all(), [1, 2, 3, 5, 6], "only that one is undone")
+    })
+    eq(all(), [1, 2, 3, 5, 6], "and the rest is there")
+    fails("MyError", proc() { db.transaction(proc() { db.transaction(proc() { add(7) }) raise("MyError", "no") }) }, "an error in the outer one")
+    eq(all(), [1, 2, 3, 5, 6], "undoes the inner one too")
+    db.run("BEGIN")
+    db.transaction(proc() { add(8) })
+    kind_of(proc() { db.transaction(proc() { add(9) add(8) }) })
+    db.run("COMMIT")
+    eq(all(), [1, 2, 3, 5, 6, 8], "in one that the program began itself")
+
+    # What would go on without a transaction must not run.
+    for end in ["COMMIT", "ROLLBACK"] {
+        fails("DatabaseError", proc() { db.transaction(proc() { db.run(end) add(10) }) }, end + " in it")
+        fails("DatabaseError", proc() { db.transaction(proc() { db.run(end) }) }, end + " at its end")
+        fails("DatabaseError", proc() { db.transaction(proc() { db.script(end + "; INSERT INTO t VALUES (10)") }) }, end + " in a script")
+    }
+    fails("DatabaseError", proc() {
+        db.transaction(proc() {
+            add(10)
+            try { db.run("INSERT OR ROLLBACK INTO t VALUES (1)") } except _ { }
+            add(11)
+        })
+        }, "undone by SQLite")
+    eq(all(), [1, 2, 3, 5, 6, 8], "nothing has changed")
+    fails("ValueError", proc() { db.transaction(proc() { }, "fast") }, "an unknown kind")
+    for kind in ["immediate", "deferred", "exclusive"] { eq(db.transaction(proc() { return db.value("SELECT 1") }, kind), 1, kind) }
+    # A rule that is only looked at in the end.
+    db.script("CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (p REFERENCES p DEFERRABLE INITIALLY DEFERRED)")
+    fails("DatabaseError.Constraint", proc() { db.transaction(proc() { db.run("INSERT INTO c VALUES (1)") }) }, "an error of COMMIT")
+    eq(db.value("SELECT count(*) FROM c"), 0, "undoes everything")
+    eq(db.transaction(proc() { return db.value("SELECT 1") }), 1, "and the next one works")
+    db.close()
+}
+
+proc scripts() {
+    alloc db := sqlite.open(":memory:")
+    db.script("")
+    db.script("-- nothing")
+    db.script("CREATE TABLE a (x); INSERT INTO a VALUES (';'); -- one;\n INSERT INTO a VALUES ('é'); SELECT * FROM a;")
+    eq(db.rows("SELECT x FROM a"), [[";"], ["é"]], "several statements")
+    fails("ValueError", proc() { db.script("INSERT INTO a VALUES (3); INSERT INTO a VALUES (?)") }, "a script has no values")
+    fails("DatabaseError", proc() { db.script("INSERT INTO a VALUES (4); INSERT INTO nowhere VALUES (4); INSERT INTO a VALUES (5)") }, "an error in the middle")
+    eq(db.rows("SELECT x FROM a WHERE typeof(x) = 'integer'"), [[3], [4]], "what was before it is done")
+    fails("DatabaseError", proc() { db.script("BEGIN; INSERT INTO a VALUES (6); SELECT nothing") }, "with BEGIN")
+    eq(db.value("SELECT count(*) FROM a WHERE x = 6"), 0, "nothing of it is done")
+    db.run("CREATE TABLE \"B c\" (x)")
+    db.script("CREATE TEMP TABLE temporary (x); CREATE VIEW v AS SELECT * FROM a; CREATE TABLE sqlite1 (x INTEGER PRIMARY KEY AUTOINCREMENT)")
+    eq(db.tables(), ["B c", "a", "sqlite1"], "tables")
+    eq(db.value("SELECT count(*) FROM " + db.quote_name("B c")), 0, "quote_name")
+    for name in ["order", "a\"b", "\"\"", "", "x; DROP TABLE a", "ü"] {
+        db.run("CREATE TABLE " + sqlite.quote_name(name) + " (x)")
+        check(name in db.tables(), f"a table called {name}")
+    }
+    fails("ValueError", proc() { sqlite.quote_name("a\0b") }, "a zero character in a name")
+    db.close()
+}
+
+proc files() {
+    alloc path := "sqlite test ü.db"
+    alloc other := "sqlite other.db"
+    remove(path)
+    remove(other)
+    fails("FileError.NotFound", proc() { sqlite.open(path, {create: false}) }, "not there")
+    fails("FileError.NotFound", proc() { sqlite.open(path, {read_only: true}) }, "not there to read")
+    check(not file_exists(path), "and it was not made")
+    fails("FileError.NotFound", proc() { sqlite.open("no such folder/a.db") }, "no folder")
+    fails("FileError", proc() { sqlite.open(".") }, "a folder")
+    fails("ValueError", proc() { sqlite.open("") }, "no path")
+    fails("ValueError", proc() { sqlite.open(path, {readonly: true}) }, "an unknown option")
+    fails("TypeError", proc() { sqlite.open(path, {read_only: 1}) }, "an option of another kind")
+    fails("ValueError", proc() { sqlite.open(path, {timeout_ms: -1}) }, "a time out of range")
+    fails("SystemError.NotFound", proc() { sqlite.open(path, {library: "no such library.so"}) }, "no such library")
+
+    alloc db := sqlite.open(path)
+    eq([db.path, db.read_only, db.last_error, db.version == sqlite.version()], [path, false, none, true], "its fields")
+    db.run("CREATE TABLE t (a)")
+    db.run("INSERT INTO t VALUES ('kept')")
+    # The other one waits for nothing: timeout_ms is 0.
+    alloc second := sqlite.open(path, {timeout_ms: 0})
+    db.transaction(proc() {
+        fails("DatabaseError.Busy", proc() { second.run("INSERT INTO t VALUES (2)") }, "somebody else is writing")
+        eq(second.last_error.name, "SQLITE_BUSY", "its name")
+        fails("DatabaseError.Busy", proc() { second.transaction(proc() { check(false, "not called") }) }, "a transaction as well")
+        eq(second.value("SELECT a FROM t"), "kept", "reading is fine")
+    })
+    eq(second.run("INSERT INTO t VALUES (2)"), 1, "now it works")
+    second.close()
+    alloc reader := sqlite.open(path, {read_only: true})
+    eq([reader.read_only, reader.value("SELECT count(*) FROM t")], [true, 2], "only to read")
+    fails("DatabaseError", proc() { reader.run("INSERT INTO t VALUES (3)") }, "it cannot write")
+    eq(reader.last_error.name, "SQLITE_READONLY", "and says why")
+    eq(reader.transaction(proc() { return reader.value("SELECT count(*) FROM t") }), 2, "a transaction to read")
+    reader.close()
+    fails("ValueError", proc() { sqlite.open(path, {read_only: true, wal: true}) }, "the journal cannot change then")
+
+    db.backup(other)
+    db.run("INSERT INTO t VALUES (4)")
+    db.backup(other)
+    alloc copy := sqlite.open(other)
+    eq(copy.rows("SELECT a FROM t"), [["kept"], [2], [4]], "a backup over an older one")
+    copy.close()
+    fails("ValueError", proc() { db.backup(path) }, "a backup into itself")
+    fails("ValueError", proc() { db.backup("./" + path) }, "by another path")
+    fails("FileError.NotFound", proc() { db.backup("no such folder/a.db") }, "a backup into no folder")
+    fails("ValueError", proc() { db.transaction(proc() { db.backup(other) }) }, "a backup in a transaction")
+    db.close()
+
+    alloc wal := sqlite.open(path, {wal: true})
+    eq(wal.value("PRAGMA journal_mode"), "wal", "a write-ahead log")
+    alloc beside := sqlite.open(path, {timeout_ms: 0})
+    beside.each("SELECT a FROM t LIMIT 1", [], proc(row) { wal.run("INSERT INTO t VALUES (5)") })
+    eq(beside.value("SELECT count(*) FROM t"), 4, "one writes while another reads")
+    beside.close()
+    wal.close()
+    wal := sqlite.open(path)
+    eq(wal.value("PRAGMA journal_mode"), "wal", "it stays")
+    wal.close()
+    wal := sqlite.open(path, {wal: false})
+    eq(wal.value("PRAGMA journal_mode"), "delete", "until somebody changes it")
+    wal.close()
+    alloc memory := sqlite.open(":memory:", {wal: true})
+    eq(memory.value("PRAGMA journal_mode"), "memory", "in memory it means nothing")
+    memory.close()
+
+    # Something else than a database.
+    alloc h := file_open(other, "wb")
+    file_write(h, string_bytes(list_join(list_repeat("This is a text. ", 200), "")))
+    file_close(h)
+    fails("DatabaseError", proc() { sqlite.open(other) }, "no database")
+    fails("DatabaseError", proc() { sqlite.open(other, {read_only: true}) }, "no database to read")
+    db := sqlite.open(path)
+    fails("DatabaseError", proc() { db.backup(other) }, "a backup over something else")
+    eq(file_size(other), 3200, "which stays as it is")
+    db.close()
+    remove(path)
+    remove(other)
+    if env_get("OS") == "Windows_NT" { return none }        # no file can be called that
+    # A name that could be taken for an address with options in it.
+    db := sqlite.open("file:x.db?mode=memory")
+    db.close()
+    check(file_exists("file:x.db?mode=memory"), "a path is a path")
+    remove("file:x.db?mode=memory")
+}
+
+# A copy of the program cannot use what the original has open.
+proc copies() {
+    if env_get("OS") == "Windows_NT" { return none }
+    alloc path := "sqlite copies.db"
+    remove(path)
+    alloc db := sqlite.open(path)
+    db.run("CREATE TABLE t (a)")
+    alloc add := db.prepare("INSERT INTO t VALUES (?)")
+    proc in_copy(work) {
+        alloc [here, there] := tcp_pair()
+        if fork() == 0 {
+            tcp_close(here)
+            tcp_write(there, value_to_bytes(kind_of(work)))
+            tcp_close(there)
+            process_signal(getpid(), "KILL")
+        }
+        tcp_close(there)
+        alloc said := to_bytes([])
+        loop true {
+            alloc more := tcp_read(here, 1000)
+            if length(more) == 0 { break }
+            said := said + more
+        }
+        tcp_close(here)
+        return bytes_to_value(said)
+    }
+    eq(in_copy(proc() { db.query("SELECT 1") }), "ValueError", "a query in a copy")
+    eq(in_copy(proc() { add.run([1]) }), "ValueError", "a statement in a copy")
+    eq(in_copy(proc() { db.close() add.close() }), "nothing", "to close it is fine")
+    eq(in_copy(proc() {
+        alloc own := sqlite.open(path)
+        own.run("INSERT INTO t VALUES ('copy')")
+        own.close()
+        }), "nothing", "one of its own")
+    db.transaction(proc() {
+        add.run(["original"])
+        eq(in_copy(proc() { sqlite.open(path) }), "ValueError", "not while the original is in a transaction")
+        eq(in_copy(proc() { db.close() sqlite.open(path) }), "ValueError", "nor when the copy has closed it before")
+        eq(in_copy(proc() { sqlite.open(":memory:").close() }), "nothing", "another database is fine")
+    })
+    eq(db.rows("SELECT a FROM t"), [["copy"], ["original"]], "both have written")
+    db.close()
+    remove(path)
+}
+
+proc has_library() {
+    try { sqlite.version() } except _: SystemError { return false }
+    return true
+}
+
+if has_library() {
+    values()
+    wrong_values()
+    statements()
+    prepared()
+    many_statements()
+    broken_rules()
+    transactions()
+    scripts()
+    files()
+    copies()
+} else {
+    # GitHub's machines and others may have none. That is no fault of the module.
+    emit "std/sqlite was not tested: there is no SQLite here"
+    check(true, "skipped")
+}
+t.finish()
