@@ -20,7 +20,7 @@ emit dict_keys(shapes)          # ["sides", "area", "Square"]
 shapes.area := none             # FrozenWriteError
 ```
 
-**[modules.names]** `m.name` for a name that the file does not declare is an UndefinedIdentError before the program runs, but not on the left of [`??`](04-expressions.md). A name for a type is reached as `m.Name` in types only.
+**[modules.names]** `m.name` for a name that the file does not declare is an UndefinedIdentError before the program runs, but not on the left of [`??`](04-expressions.md), where it counts as `none`. A name for a type is reached as `m.Name` in types only.
 
 ```omg
 ;;;omg
