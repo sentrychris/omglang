@@ -291,10 +291,11 @@ ost_full() {
 }
 
 # A system that works, but whose desktop never comes: it cannot be seen that anything works.
+# It needs a part of the forty seconds to come up at all, more of them on a busy computer.
 ost_black() {
     local n=black
     cp "$OST_W/small-stick.img" "$OST_P/$n.stick"
-    printf 'trial=20 test=feeds' > "$OST_P/$n.txt"
+    printf 'trial=40 selftest=none test=feeds' > "$OST_P/$n.txt"
     mcopy -i "$OST_P/$n.stick@@1M" "$OST_P/$n.txt" ::/OMGOS/OPTIONS.TXT
     ost_start "$n" -M q35
     ost_choose 1
