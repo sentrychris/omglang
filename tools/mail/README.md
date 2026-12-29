@@ -21,7 +21,7 @@ Linux and OMG OS. On Windows and macOS it was never tried.
 ## Is it safe?
 
 - **Nobody outside of this project has checked its encryption.** TLS comes from
-  [the browser](../browser/README.md), and is as young as that. The program says so where an account is set up.
+  [the browser](../../docs/11-browser.md), and is as young as that. The program says so where an account is set up.
 - Every connection is encrypted before a password goes over it: TLS from the start, or `STARTTLS`, which has to
   succeed. A server that offers no encryption is refused. What it says before the encryption begins is
   thrown away, and it ends the connection when more of it comes than belongs there.
