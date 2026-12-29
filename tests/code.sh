@@ -31,7 +31,7 @@ co_part() {
     [ -e "$CO_W/$part-test.failed" ] && return
     mkdir -p "$home"
     env -u OMG_SCALE -u OMG_THEME -u OMG_LANGUAGE -u LC_ALL -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u XDG_DATA_HOME \
-        LANG=C PATH="$CO_W/bin:$PATH" HOME="$home" OMG_FONTS="$REPO_ROOT/tools/draw/fonts" OMG_CODE_STRICT=1 CODE_TEST_DIR="$CO_W/$part-files" OMG="$OMG_NATIVE" \
+        LANG=C PATH="$CO_W/bin:$PATH" HOME="$home" OMG_FONTS="$REPO_ROOT/tools/draw/fonts" OMG_CODE_STRICT=1 OMG_CODE_PROGRAM="$CO_W/bin/omg-code" CODE_TEST_DIR="$CO_W/$part-files" OMG="$OMG_NATIVE" \
         "$CO_W/bin/$part-test" > "$CO_W/$part.txt" 2>&1
 }
 
