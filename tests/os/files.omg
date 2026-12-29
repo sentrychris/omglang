@@ -205,12 +205,19 @@ alloc Thing := __layout({
     disk_hash: 8,
     unsaved: 8,
     file: 8, opens: 8,
-    names: 8                                # of a directory: how many are in it
+    names: 8,                               # of a directory: how many are in it
+    read: 8,                                # when it was used last, or 0: that may be lost
+    marks: 8                                # one number for all its attributes
 })
+
+# The attributes of something: up to MARKS of them.
+alloc MARKS            := 5
+alloc Mark := __layout({ used: 8, len: 8, hash: 8, name: [1, 256] })
 
 alloc Called := __layout({ thing: 8, dir: 8, used: 8, len: 8, text: [1, 256] })
 
 alloc things           := 0
+alloc marks            := 0
 alloc called           := 0
 alloc buf              := 0
 alloc back             := 0
@@ -223,6 +230,7 @@ alloc path2            := 0
 
 proc thing(i) { return Thing(things)[i] }
 proc call(i) { return Called(called)[i] }
+proc mark(i, k) { return Mark(marks)[i * MARKS + k] }
 
 proc wrong(what, i) {
     bad += 1
@@ -284,6 +292,9 @@ proc thing_new(kind) {
             t.file := 0
             t.opens := 0
             t.names := 0
+            t.marks := 0
+            t.read := 0
+            __memset(mark(i, 0), 0, MARKS * __sizeof(Mark))
             t.mode := 0x1A4
             if kind == ENT_DIR { t.mode := 0x1ED }
             if kind == ENT_LINK { t.mode := 0x1FF }
@@ -506,7 +517,7 @@ proc model_hash(d) {
         if c.used != 0 and c.dir == d {
             alloc t := Thing(thing(c.thing))
             alloc one := mix(mix_bytes(c.text, c.len), t.kind * 65536 + t.mode)
-            one := mix(one, t.links)
+            one := mix(mix(one, t.links), t.marks)
             if t.kind == ENT_DIR {
                 one := mix(one, model_hash(c.thing))
             } else {
@@ -517,6 +528,58 @@ proc model_hash(d) {
         i += 1
     }
     return h
+}
+
+# One number for the attributes of something on the disk. With `sum` it is the one that
+# `look` in omgfs-rules.omg says.
+alloc attr_names       := 0
+alloc attr_value       := 0
+
+proc real_marks(node) { return marks_of(node, 0) }
+
+proc marks_of(node, sum) {
+    alloc n := attr_ask(node, ATTR_LIST, attr_names, ATTR_LIST_MOST, 0)
+    if n < 0 {
+        wrong("the attributes cannot be listed", n)
+        return 0
+    }
+    alloc h := 0
+    alloc i := 0
+    loop i < n {
+        alloc len := cstr_len(attr_names + i)
+        __memcpy(attr_text, attr_names + i, len + 1)
+        alloc r := attr_ask(node, ATTR_GET, attr_value + 256, ATTR_MOST, 0)
+        if r < 0 {
+            wrong("an attribute that is there cannot be read", r)
+            return 0
+        }
+        if attr_ask(node, ATTR_GET, 0, 0, 0) != r { wrong("how long an attribute is", r) }
+        if sum {
+            # The name, a zero and the value.
+            __memcpy(attr_value + 255 - len, attr_names + i, len + 1)
+            h := (h + fs_sum(attr_value + 255 - len, len + 1 + r)) & 0xFFFFFFFF
+        } else {
+            h += mix(mix_bytes(attr_text, len), mix_bytes(attr_value + 256, r))
+        }
+        i += len + 1
+    }
+    return h
+}
+
+# What a system call would ask for: the attribute whose name is in attr_text.
+alloc attr_text        := 0
+alloc attr_call        := 0
+
+proc attr_ask(node, what, at, n, how) {
+    alloc a := Attr(attr_call)
+    a.what := what
+    a.how := how
+    a.at := at
+    a.n := n
+    a.all := 1
+    a.len := cstr_len(attr_text)
+    __memcpy(a.name, attr_text, a.len + 1)
+    return attrs_tree(fs_vol, node & NODE_MASK, a)
 }
 
 proc real_hash(dir) {
@@ -533,7 +596,7 @@ proc real_hash(dir) {
         alloc kind := fs_node_kind(node)
         if kind == ENT_FREE { wrong("a name leads nowhere", node) }
         alloc one := mix(mix_bytes(text, cstr_len(text)), kind * 65536 + fs_mode(node))
-        one := mix(one, fs_links(node))
+        one := mix(mix(one, fs_links(node)), real_marks(node))
         if kind == ENT_DIR {
             if fs_up(node) != dir { wrong("a directory is in another one", node) }
             one := mix(one, real_hash(node))
@@ -1174,7 +1237,9 @@ proc change_time() {
         return 0
     }
     alloc when := time_pack(rnd(1 << 32), rnd(1_000_000_000))
-    alloc r := fs_set_times(node, TIME_SAME, when)
+    alloc read := rnd(2) == 0 ? TIME_SAME : (rnd(3) == 0 ? TIME_NOW : time_pack(rnd(1 << 32), rnd(1_000_000_000)))
+    alloc before := Ent(fs_node_ent(node)).atime
+    alloc r := fs_set_times(node, read, when)
     # That syncs the file.
     if disk_dead != 0 { state_next() }
     if t.opens != 0 and r != 0 - ENOSPC and r != 0 - ENOMEM { after_sync(i, 0) }
@@ -1184,8 +1249,140 @@ proc change_time() {
     if expect(r, 0) == 0 { return state_next() }
     if disk_dead == 0 and disk_refused == 0 {
         if fs_mtime(node) != when { wrong("the time of a file", c) }
+        t.read := Ent(fs_node_ent(node)).atime
+        if t.read != (read == TIME_SAME ? before : (read == TIME_NOW ? Ent(fs_node_ent(node)).ctime : read)) { wrong("when a file was used, as somebody said", c) }
     }
     return state_next()
+}
+
+# One of eight names, of which one is as long as they can be.
+proc attr_text_some() {
+    alloc k := rnd(8)
+    cstr_copy_omg(attr_text, k == 7 ? "trusted." : "user.", 64)
+    if k == 6 { __memset(attr_text + 5, 120, 249) }
+    return cstr_append_char(attr_text, 97 + k, 256)
+}
+
+# How long its value is: often so that it just fits in one or more parts, or just does not.
+proc attr_some_size() {
+    alloc k := rnd(10)
+    if k < 5 { return rnd(80) }
+    if k < 7 { return rnd(2500) }
+    if k < 9 { return min2(attr_part(cstr_len(attr_text)) * (1 + rnd(8)) + rnd(3) - 1, ATTR_MOST) }
+    return rnd(ATTR_MOST + 1)
+}
+
+proc change_attr() {
+    doing := "change an attribute"
+    alloc c := call_some()
+    if c < 0 { return 0 }
+    alloc i := Called(call(c)).thing
+    alloc t := Thing(thing(i))
+    path_of(c, path1)
+    alloc node := fs_find_as(FS_ROOT, path1, 0)
+    if node < 0 {
+        expect(node, 0)
+        return 0
+    }
+    attr_text_some()
+    alloc some := Mark(mark(i, rnd(MARKS)))
+    if some.used != 0 and rnd(2) == 0 { __memcpy(attr_text, some.name, some.len + 1) }
+    alloc len := cstr_len(attr_text)
+    alloc m := 0                                # what it is in the model,
+    alloc room := 0                             # and where there is room for one more
+    alloc k := 0
+    loop k < MARKS {
+        alloc one := Mark(mark(i, k))
+        if one.used == 0 { room := one }
+        elif one.len == len {
+            if __memcmp(one.name, attr_text, len) == 0 { m := one }
+        }
+        k += 1
+    }
+    if rnd(4) == 0 {
+        doing := "remove an attribute"
+        if expect(attr_ask(node, ATTR_REMOVE, 0, 0, 0), m != 0 ? 0 : 0 - ENODATA) == 0 { return 0 }
+        alloc gone := Mark(m)
+        t.marks -= gone.hash
+        gone.used := 0
+        return state_next()
+    }
+    if m == 0 and room == 0 { return 0 }
+    alloc n := attr_some_size()
+    fill(buf, n)
+    alloc how := rnd(8)
+    alloc want := 0
+    if how == ATTR_CREATE and m != 0 { want := 0 - EEXIST }
+    if how == ATTR_REPLACE and m == 0 { want := 0 - ENODATA }
+    if how > ATTR_REPLACE { how := 0 }
+    if expect(attr_ask(node, ATTR_SET, buf, n, how), want) == 0 { return 0 }
+    alloc now := Mark(m != 0 ? m : room)
+    if m == 0 {
+        now.used := 1
+        now.len := len
+        now.hash := 0
+        __memcpy(now.name, attr_text, len + 1)
+    }
+    alloc hash := mix(mix_bytes(attr_text, len), mix_bytes(buf, n))
+    t.marks += hash - now.hash
+    now.hash := hash
+    return state_next()
+}
+
+# What reading does to the time of the last use. The disk gets to know it later.
+proc change_use() {
+    doing := "use something"
+    alloc c := call_some()
+    if c < 0 { return 0 }
+    path_of(c, path1)
+    alloc node := fs_find_as(FS_ROOT, path1, 0)
+    if node < 0 {
+        expect(node, 0)
+        return 0
+    }
+    alloc e := Ent(fs_node_ent(node))
+    alloc before := e.atime
+    alloc how := rnd(8) == 0 ? 1 << rnd(3) : 0
+    __poke64(fs_vol + V_TIMES, how)
+    fs_used(node)
+    __poke64(fs_vol + V_TIMES, 0)
+    e := Ent(fs_node_ent(node))
+    # By its own reckoning.
+    alloc old := time_seconds(before) * 1_000_000_000 + time_nanos(before)
+    alloc written := time_seconds(e.mtime) * 1_000_000_000 + time_nanos(e.mtime)
+    alloc changed := time_seconds(e.ctime) * 1_000_000_000 + time_nanos(e.ctime)
+    alloc want := old <= written or old <= changed or now * 1_000_000_000 - old >= 86400 * 1_000_000_000 or how == TIMES_ALWAYS
+    if how == TIMES_NEVER or (how == TIMES_NO_DIRS and e.kind == ENT_DIR) or __peek64(fs_vol + V_READONLY) != 0 or __peek64(fs_vol + V_DEAD) != 0 { want := 0 }
+    if want != 0 and time_seconds(e.atime) != now { wrong("something was used, and that is not seen", c) }
+    if want == 0 and e.atime != before { wrong("something is used, and that counts too often", c) }
+    alloc t := Thing(thing(Called(call(c)).thing))
+    if e.used != 0 { t.read := e.atime }
+    if rnd(6) == 0 {
+        doing := "write down what was used"
+        times_write(fs_vol)
+        if __peek64(fs_vol + V_USED) != 0 or __peek64(fs_vol + V_USED_N) != 0 { wrong("times of use are left over", __peek64(fs_vol + V_USED_N)) }
+        state_next()
+    }
+    return check_used()
+}
+
+# The list of new times has all of them, once.
+proc check_used() {
+    alloc n := 0
+    alloc e := Ent(__peek64(fs_vol + V_USED))
+    loop e != 0 and n < 10000 {
+        if e.used == 0 or ent_known(fs_vol, e.idx) != e { wrong("a time of use of something else", e.idx) }
+        n += 1
+        e := Ent(e.next_used)
+    }
+    e := Ent(__peek64(fs_vol + V_NEWEST))
+    alloc known := 0
+    loop e != 0 {
+        known += e.used != 0
+        e := e.older
+    }
+    if n != __peek64(fs_vol + V_USED_N) or n != known { wrong("how many times of use there are", n) }
+    return 0
 }
 
 proc change_read() {
@@ -1396,9 +1593,11 @@ proc change() {
     elif k < 67 { change_link() }
     elif k < 71 { change_name() }
     elif k < 78 { change_delete() }
-    elif k < 85 { change_rename() }
-    elif k < 87 { change_mode() }
-    elif k < 89 { change_time() }
+    elif k < 82 { change_rename() }
+    elif k < 84 { change_mode() }
+    elif k < 86 { change_time() }
+    elif k < 91 { change_attr() }
+    elif k < 93 { change_use() }
     elif k < 94 { change_read() }
     elif k < 95 { change_settle() }
     elif k < 99 { change_daemon() }
@@ -1426,6 +1625,9 @@ proc compare_all() {
                 if fs_node_kind(node) != t.kind { wrong("the kind of something", i) }
                 if fs_links(node) != t.links { wrong("how many names something has", i) }
                 if fs_mode(node) != t.mode { wrong("the permissions of something", i) }
+                if real_marks(node) != t.marks { wrong("the attributes of something", i) }
+                # A link is used by whoever comes along it.
+                if t.kind != ENT_LINK and Ent(fs_node_ent(node)).used != 0 and Ent(fs_node_ent(node)).atime != t.read { wrong("when something was used", i) }
                 if t.kind == ENT_DIR {
                     alloc l := List(fs_list(node))
                     if l == 0 {
@@ -1691,7 +1893,7 @@ proc look_item(file, place, p, len) {
     if s == 0 {
         # Only of a file that is being removed, some items may be gone.
         look_loose := 1
-    } elif s.kind == 4 and kind != 4 {
+    } elif s.kind == 4 and kind != 4 and kind != 5 {
         look_wrong("a directory has something else in it than names", file)
     } elif s.kind != 4 and kind == 4 {
         look_wrong("a file has names in it", file)
@@ -1732,6 +1934,8 @@ proc look_item(file, place, p, len) {
         if __lsr(rest, 4) != h { look_wrong("the hash of a name", file) }
         look_names += 1
         look_name(file, place, __peek64(p), __peek8(p + 8))
+    } elif kind == 5 {
+        look_attr(file, __lsr(rest, 4), p, len)
     } elif kind == 6 {
         if len != 16 { look_wrong("a second name", file) }
         alloc h := name_hash(__peek64(block_at(0) + 168), p, 16) & HASH_MASK
@@ -1740,6 +1944,54 @@ proc look_item(file, place, p, len) {
         if s != 0 { s.seconds += 1 }
     } else {
         look_wrong("an item of an unknown kind", place)
+    }
+    return 0
+}
+
+# A part of an attribute. Whether all of them are there is seen when the file ends.
+alloc ATTRS_MOST       := 512
+alloc look_attrs       := 0               # where they are, of this file
+alloc look_attrs_n     := 0
+
+proc look_attr(file, hash, p, len) {
+    alloc n := __peek8(p)
+    alloc part := __peek8(p + 1)
+    if n == 0 or len > 2004 or len != 4 + n + __peek16(p + 2) { return look_wrong("an attribute", file) }
+    # The hash is that of the name, and of the number behind it when that is not 0.
+    alloc key := look_attrs + ATTRS_MOST * 8
+    __memcpy(key, p + 4, n)
+    __poke8(key + n, part)
+    if hash != name_hash(__peek64(block_at(0) + 168), key, n + (part != 0)) & HASH_MASK { look_wrong("the hash of an attribute", file) }
+    if look_attrs_n == ATTRS_MOST { die("too many attributes for the test") }
+    __poke64(look_attrs + look_attrs_n * 8, p)
+    look_attrs_n += 1
+    return 0
+}
+
+proc look_attr_part(p, part) {
+    alloc found := 0
+    alloc i := 0
+    loop i < look_attrs_n {
+        alloc q := __peek64(look_attrs + i * 8)
+        if __peek8(q) == __peek8(p) and __peek8(q + 1) == part {
+            found += __memcmp(q + 4, p + 4, __peek8(p)) == 0
+        }
+        i += 1
+    }
+    return found
+}
+
+# Each part is there once. A full one has one behind it, and any other has not.
+proc look_attrs_all(file) {
+    alloc i := 0
+    loop i < look_attrs_n {
+        alloc p := __peek64(look_attrs + i * 8)
+        alloc part := __peek8(p + 1)
+        alloc full := 4 + __peek8(p) + __peek16(p + 2) == 2004
+        if look_attr_part(p, part) != 1 { look_wrong("a part of an attribute is there twice", file) }
+        if look_attr_part(p, part + 1) != full { look_wrong("the part behind one of an attribute", file) }
+        if part != 0 and look_attr_part(p, part - 1) != 1 { look_wrong("the part before one of an attribute", file) }
+        i += 1
     }
     return 0
 }
@@ -1757,11 +2009,13 @@ proc look_file_ends() {
             } elif look_blocks != look_want and s.links != 0 {
                 look_wrong("how many blocks a file has", look_last_file)
             }
+            if s.links != 0 or look_last_file == 1 { look_attrs_all(look_last_file) }
         } elif look_is_gone(look_last_file) == 0 {
             look_wrong("items of no file", look_last_file)
         }
     }
     look_small := 0
+    look_attrs_n := 0
     look_end := 0
     look_blocks := 0
     look_names := 0
@@ -2385,6 +2639,12 @@ proc worsen_node() {
         if rnd(2) == 0 { return __poke64(p + at, disk_blocks - 256 + rnd(300)) }
         return __poke64(p + at, rnd(disk_blocks))
     }
+    if k <= 8 and __peek8(e + 15) == 5 and len >= 4 {
+        # The length of a name, the number of a part, or how much is there.
+        if k == 6 { return worsen_word(p + at, 1) }
+        if k == 7 { return worsen_word(p + at + 1, 1) }
+        return worsen_word(p + at + 2, 2)
+    }
     if k <= 8 and __peek8(e + 15) == 4 and len > 12 {
         # A name for something else, best of all for a directory above it.
         if k == 7 { return __poke64(p + at, 1) }
@@ -2515,6 +2775,18 @@ proc look_around(dir, depth) {
         begin("the path of something")
         done(fs_path_of(node, path1, 4096))
         done(fs_entry_size(node))
+        begin("use something")
+        done(fs_used(node))
+        begin("read attributes")
+        alloc all := done(attr_ask(node, ATTR_LIST, attr_names, ATTR_LIST_MOST, 0))
+        k := 0
+        loop k < all {
+            alloc size := cstr_len(attr_names + k)
+            if size > 255 or k + size >= all { die("a list of attributes that has no end") }
+            __memcpy(attr_text, attr_names + k, size + 1)
+            done(attr_ask(node, ATTR_GET, attr_value, rnd(ATTR_MOST + 1), 0))
+            k += size + 1
+        }
         begin("find something")
         alloc there := done(fs_find_as(dir, text, 0))
         if there < 0 { continue }
@@ -2546,7 +2818,15 @@ proc touch_something() {
     alloc c2 := call_some()
     path_of(c2, path2)
     if rnd(2) == 0 { cstr_cat_omg(path2, "x", 2000) }
-    alloc k := rnd(12)
+    alloc k := rnd(14)
+    if k >= 12 {
+        attr_text_some()
+        alloc node := fs_find_as(FS_ROOT, path1, 0)
+        if node >= 0 {
+            begin(k == 12 ? "set an attribute" : "remove an attribute")
+            if k == 12 { done(attr_ask(node, ATTR_SET, buf, attr_some_size(), 0)) } else { done(attr_ask(node, ATTR_REMOVE, 0, 0, 0)) }
+        }
+    }
     if k <= 3 {
         begin("open")
         alloc f := done(of_open(FS_ROOT, path1, 0))
@@ -2572,6 +2852,7 @@ proc touch_something() {
         begin("what the kernel does by itself")
         pit_ticks += 200
         done(fs_settle_old(fs_vol))
+        done(times_write(fs_vol))
         done(fs_reap(fs_vol))
     }
     begin("tidy")
@@ -3145,6 +3426,284 @@ proc special_names() {
     return detach()
 }
 
+# Attributes at their limits.
+proc special_attrs() {
+    attrs_fill(100, 16)
+    attrs_fill(300, 255)
+    attrs_fill(1200, 40)
+    attrs_fill(1200, 255)
+    attrs_fill(3000, 40)
+    attrs_damaged()
+    return attrs_limits()
+}
+
+# An attribute whose numbers are wrong, on a disk whose checksums are all right: nobody gets
+# more than there is.
+proc attrs_damaged() {
+    doing := "an attribute with wrong numbers"
+    alloc i := 0
+    loop i < 4 * 6 {
+        run_nr := i
+        disk_of(300, 0)
+        sure(fs_write(FS_ROOT, numbered("/file", 1), buf, 10) == 0, "a file cannot be written", 1)
+        attr_named(0, 20)
+        sure(attr_ask(fs_find_as(FS_ROOT, path1, 0), ATTR_SET, buf, 100, 0) == 0, "an attribute cannot be set", 0)
+        again()
+        detach()
+        # Each byte of its length, its number and how much is there, with some values.
+        alloc found := 0
+        alloc k := 0
+        loop k < tree_blocks_n {
+            alloc p := block_at(__peek64(tree_blocks + k * 8))
+            alloc e := p + 40
+            loop __peek8(p + 28) == 0 and e < p + 40 + __peek16(p + 30) * 24 {
+                if __peek8(e + 15) == 5 {
+                    alloc at := p + __peek16(e + 16) + i % 4
+                    alloc by := i // 4
+                    __poke8(at, by == 0 ? 0 : (by == 1 ? 255 : __peek8(at) ^ (1 << (by - 2) * 2)))
+                    found += 1
+                }
+                e += 24
+            }
+            k += 1
+        }
+        sure(found != 0, "where is it?", i)
+        reseal_all()
+        attach()
+        alloc node := fs_find_as(FS_ROOT, numbered("/file", 1), 0)
+        # A number that was 0 already is as it was.
+        alloc same := i // 4 == 0 and (i % 4 == 1 or i % 4 == 3)
+        alloc r := attr_ask(node, ATTR_GET, attr_value, ATTR_MOST, 0)
+        sure(same ? r == 100 : r == 0 - ENODATA or r == 0 - EIO, "what is read of it", r)
+        r := attr_ask(node, ATTR_LIST, attr_names, ATTR_LIST_MOST, 0)
+        sure(same ? r == 21 : r == 0, "which are there", r)
+        r := attr_ask(node, ATTR_REMOVE, 0, 0, 0)
+        sure(same ? r == 0 : r < 0, "to remove it", r)
+        detach()
+        i += 1
+    }
+    return 0
+}
+
+# Attributes of all lengths until the disk is full. None may be there in part, and all that
+# were there before still are.
+proc attrs_fill(blocks, len) {
+    doing := "a disk full of attributes"
+    run_nr := blocks
+    disk_of(blocks, 1)
+    alloc free := free_now_on()
+    alloc files := 0
+    alloc last := 0
+    alloc r := 0
+    loop r == 0 {
+        sure(fs_write(FS_ROOT, numbered("/file", files), buf, 10) == 0 or files > 0, "a file cannot be written", files)
+        alloc node := fs_find_as(FS_ROOT, path1, 0)
+        if node < 0 { break }
+        files += 1
+        last := 0
+        loop r == 0 and last < 20 {
+            attr_named(last, len)
+            r := attr_ask(node, ATTR_SET, buf + last, attr_size(files, last), 0)
+            last += r == 0
+            if disk_n > CACHE_MAX >> 1 { disk_n := 0 }
+        }
+    }
+    if r != 0 { sure(r == 0 - ENOSPC, "what a full disk says", r) }
+    # Others in their place, which need more or less.
+    alloc i := 0
+    loop i < files {
+        alloc node := fs_find_as(FS_ROOT, numbered("/file", i), 0)
+        alloc k := 0
+        loop k < (i == files - 1 ? last : 20) {
+            attr_named(k, len)
+            alloc n := attr_size(i + 1, k)
+            sure(attr_ask(node, ATTR_GET, attr_value, ATTR_MOST, 0) == n, "an attribute on a full disk", n)
+            sure(__memcmp(attr_value, buf + k, n) == 0, "the value of an attribute on a full disk", n)
+            r := attr_ask(node, ATTR_SET, buf, ATTR_MOST - n, 0)
+            sure(r == 0 or r == 0 - ENOSPC, "another value on a full disk", r)
+            alloc want := r == 0 ? ATTR_MOST - n : n
+            sure(attr_ask(node, ATTR_GET, attr_value, ATTR_MOST, 0) == want, "its length afterwards", want)
+            sure(__memcmp(attr_value, r == 0 ? buf : buf + k, want) == 0, "its value afterwards", want)
+            k += 1
+        }
+        if disk_n > CACHE_MAX >> 1 { disk_n := 0 }
+        i += 1
+    }
+    check_counts()
+    detach()
+    check_disk()
+    attach()
+    # Half of them are removed one by one, and the others with their files.
+    i := 0
+    loop i < files {
+        alloc node := fs_find_as(FS_ROOT, numbered("/file", i), 0)
+        alloc k := 0
+        loop k < (i == files - 1 ? last : 20) {
+            attr_named(k, len)
+            if k % 2 == 0 { sure(attr_ask(node, ATTR_REMOVE, 0, 0, 0) == 0, "it cannot be removed from a full disk", k) }
+            k += 1
+        }
+        sure(fs_delete(FS_ROOT, path1) == 0, "a file cannot be deleted from a full disk", i)
+        if disk_n > CACHE_MAX >> 1 { disk_n := 0 }
+        i += 1
+    }
+    again()
+    sure(free_now_on() == free, "how much is free afterwards", free_now_on() - free)
+    return detach()
+}
+
+proc attr_named(k, len) {
+    __memset(attr_text, 122, len)
+    __poke8(attr_text + len, 0)
+    __poke8(attr_text + 1, 65 + k)
+    return attr_text
+}
+
+proc attr_size(file, k) { return __umod(mix(file, k), ATTR_MOST + 1) }
+
+# Many files that are used, and nothing else: the disk gets to know it when enough of them
+# are waiting, and at the end. Not when it is full.
+proc special_times() {
+    doing := "times of use"
+    disk_of(3000, 0)
+    alloc files := 3 * TIMES_MOST + 7
+    alloc i := 0
+    loop i < files {
+        if i % 64 == 0 { sure(fs_mkdir(FS_ROOT, numbered("/dir", i // 64)) == 0, "a directory cannot be made", i) }
+        sure(fs_write(FS_ROOT, in_dirs(i), buf, 10) == 0, "a file cannot be written", i)
+        i += 1
+    }
+    again()
+    alloc before := disk_calls
+    alloc serial := Tree(__peek64(fs_vol + V_TREE)).serial
+    i := 0
+    loop i < files {
+        fs_used(fs_find_as(FS_ROOT, in_dirs(i), 0))
+        check_used()
+        sure(__peek64(fs_vol + V_USED_N) == i % TIMES_MOST + 1, "how many are waiting", i)
+        tidy()
+        i += 1
+    }
+    sure(Tree(__peek64(fs_vol + V_TREE)).serial == serial, "reading makes the disk write", 0)
+    sure(__peek64(fs_vol + V_PENDING) != 0, "what is waiting does not get there", 0)
+    alloc first := Ent(fs_node_ent(fs_find_as(FS_ROOT, in_dirs(0), 0))).atime
+    sure(fs_settle_whole(fs_vol) == 0, "it cannot be written", 0)
+    sure(__peek64(fs_vol + V_USED_N) == 0, "something is left over", __peek64(fs_vol + V_USED_N))
+    again()
+    alloc last := 0
+    i := 0
+    loop i < files {
+        alloc e := Ent(fs_node_ent(fs_find_as(FS_ROOT, in_dirs(i), 0)))
+        sure(i == 0 ? e.atime == first : time_seconds(e.atime) > last, "when a file was used, after a restart", i)
+        sure(time_seconds(e.atime) > time_seconds(e.ctime), "that is after it was made", i)
+        last := time_seconds(e.atime)
+        i += 1
+    }
+    # Some that go meanwhile, and others whose directory does.
+    i := 0
+    loop i < 100 {
+        alloc node := fs_find_as(FS_ROOT, in_dirs(i), 0)
+        alloc e := Ent(fs_node_ent(node))
+        e.atime := 0
+        fs_used(node)
+        if i % 3 == 0 { sure(fs_delete(FS_ROOT, path1) == 0, "it cannot be deleted", i) }
+        check_used()
+        i += 1
+    }
+    # On a full disk they stay in memory, and nothing is wrong.
+    alloc r := 0
+    loop r == 0 {
+        r := fs_write(FS_ROOT, numbered("/more", i), buf, 3000)
+        i += 1
+    }
+    fs_used(fs_find_as(FS_ROOT, in_dirs(1), 0))
+    times_write(fs_vol)
+    sure(__peek64(fs_vol + V_USED_N) == 0, "something waits for ever", 0)
+    sure(__peek64(fs_vol + V_READONLY) == 0, "the disk is not written any more", 0)
+    # And none when nobody can write.
+    fs_settle(fs_vol)
+    vol_wait(fs_vol)
+    __poke64(fs_vol + V_READONLY, RO_ASKED)
+    alloc node := fs_find_as(FS_ROOT, in_dirs(2), 0)
+    alloc e := Ent(fs_node_ent(node))
+    e.atime := 0
+    fs_used(node)
+    sure(e.atime == 0, "a time that the disk cannot have", 0)
+    __poke64(fs_vol + V_READONLY, 0)
+    check_counts()
+    return detach()
+}
+
+# The path of the i-th file, 64 in each directory.
+proc in_dirs(i) {
+    numbered("/dir", i // 64)
+    cstr_cat_omg(path1, "/file", 300)
+    cstr_append_char(path1, 48 + i % 64 // 10, 300)
+    cstr_append_char(path1, 48 + i % 64 % 10, 300)
+    return path1
+}
+
+proc attrs_limits() {
+    doing := "attributes at their limits"
+    disk_of(3000, 0)
+    alloc free := free_now_on()
+    sure(fs_write(FS_ROOT, numbered("/file", 1), buf, 100) == 0, "a file cannot be written", 1)
+    alloc node := fs_find_as(FS_ROOT, path1, 0)
+    # Each length around those that fill one part or several, one after the other in the same
+    # attribute, with a short name and with the longest.
+    alloc k := 0
+    loop k < 2 {
+        cstr_copy_omg(attr_text, "user.x", 64)
+        if k == 1 {
+            __memset(attr_text, 121, 255)
+            __poke8(attr_text + 255, 0)
+        }
+        alloc full := attr_part(cstr_len(attr_text))
+        alloc i := 0
+        loop i < 60 {
+            alloc n := ((i * 7) % 10) * full + i % 3 - 1
+            if n < 0 { n := 0 }
+            if n > ATTR_MOST { n := ATTR_MOST }
+            sure(attr_ask(node, ATTR_SET, buf + i, n, 0) == 0, "an attribute cannot be set", n)
+            sure(attr_ask(node, ATTR_GET, attr_value, ATTR_MOST, 0) == n, "how long an attribute is", n)
+            sure(__memcmp(attr_value, buf + i, n) == 0, "the value of an attribute", n)
+            if n > 1 { sure(attr_ask(node, ATTR_GET, attr_value, n - 1, 0) == 0 - ERANGE, "less room than it has", n) }
+            if i % 9 == 0 {
+                fs_settle(fs_vol)
+                vol_wait(fs_vol)
+                check_disk()
+            }
+            i += 1
+        }
+        sure(attr_ask(node, ATTR_SET, buf, ATTR_MOST + 1, 0) == 0 - ENOSPC, "one that is too long", k)
+        sure(attr_ask(node, ATTR_REMOVE, 0, 0, 0) == 0, "it cannot be removed", k)
+        sure(attr_ask(node, ATTR_REMOVE, 0, 0, 0) == 0 - ENODATA, "it can be removed twice", k)
+        k += 1
+    }
+    # As many as one list can have names.
+    k := 0
+    alloc r := 0
+    loop r == 0 {
+        __memset(attr_text, 121, 255)
+        __poke8(attr_text, 48 + k // 100)
+        __poke8(attr_text + 1, 48 + k // 10 % 10)
+        __poke8(attr_text + 2, 48 + k % 10)
+        r := attr_ask(node, ATTR_SET, buf, 3, 0)
+        k += r == 0
+    }
+    sure(r == 0 - ENOSPC and k == ATTR_LIST_MOST // 256, "how many there can be", k)
+    sure(attr_ask(node, ATTR_LIST, attr_names, ATTR_LIST_MOST, 0) == ATTR_LIST_MOST, "the longest list", 0)
+    sure(attr_ask(node, ATTR_LIST, attr_names, ATTR_LIST_MOST - 1, 0) == 0 - ERANGE, "less room than it needs", 0)
+    again()
+    node := fs_find_as(FS_ROOT, numbered("/file", 1), 0)
+    sure(attr_ask(node, ATTR_LIST, 0, 0, 0) == ATTR_LIST_MOST, "the list after a restart", 0)
+    # All of them go with the file.
+    sure(fs_delete(FS_ROOT, path1) == 0, "the file cannot be deleted", 0)
+    check_counts()
+    sure(free_now_on() == free, "how much is free afterwards", free_now_on() - free)
+    return detach()
+}
+
 proc no_disk(what) {
     fs_vol := fs_mount_disk(disk_row, 0, disk_blocks * 8)
     if fs_vol != 0 {
@@ -3277,6 +3836,8 @@ proc special(name) {
     if all or cstr_eq_omg(name, "reap-memory") { special_reap(1, 0) }
     if all or cstr_eq_omg(name, "reap-repeated") { special_reap(0, 1) }
     if all or cstr_eq_omg(name, "names") { special_names() }
+    if all or cstr_eq_omg(name, "attrs") { special_attrs() }
+    if all or cstr_eq_omg(name, "times") { special_times() }
     if all or cstr_eq_omg(name, "versions") { special_versions() }
     if all or cstr_eq_omg(name, "large") { special_large() }
     return put("the special cases are done\n")
@@ -3285,7 +3846,7 @@ proc special(name) {
 # === A Filesystem from Elsewhere ============================================
 
 # A line for each name below a directory: the path, the type, the mode, the size, how many
-# names it has, and the checksum of what is in it.
+# names it has, the checksum of what is in it, and one of its attributes.
 proc list_all(dir, path, n) {
     alloc l := List(fs_list(dir))
     if l == 0 { die("a directory cannot be read") }
@@ -3311,13 +3872,14 @@ proc list_all(dir, path, n) {
         }
         write(path, cstr_len(path))
         alloc k := 0
-        loop k < 5 {
+        loop k < 6 {
             put(" ")
             if k == 0 { put_int(kind) }
             if k == 1 { put_int(fs_mode(node) & 0xFFF) }
             if k == 2 { put_int(size) }
             if k == 3 { put_int(fs_links(node)) }
             if k == 4 { put_int(sum) }
+            if k == 5 { put_int(marks_of(node, 1)) }
             k += 1
         }
         put("\n")
@@ -3512,7 +4074,13 @@ proc main(stack) {
     __poke64(disk_row + DK_KIND, DISK_USB)
     __poke64(disk_row + DK_SECTORS, disk_blocks * 8)
     things := sys_mmap(THINGS * __sizeof(Thing), -1, 0x22)
+    marks := sys_mmap(THINGS * MARKS * __sizeof(Mark), -1, 0x22)
     called := sys_mmap(NAMES * __sizeof(Called), -1, 0x22)
+    attr_names := sys_mmap(ATTR_LIST_MOST + 4096, -1, 0x22)
+    attr_value := sys_mmap(ATTR_MOST + 4096, -1, 0x22)
+    attr_text := kcalloc(300)
+    attr_call := kcalloc(__sizeof(Attr))
+    look_attrs := kcalloc(ATTRS_MOST * 8 + 256)
     buf := sys_mmap(DATA_MOST + 8192, -1, 0x22)
     back := sys_mmap(DATA_MOST + 8192, -1, 0x22)
     path1 := sys_mmap(8192, -1, 0x22)
