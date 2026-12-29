@@ -11030,18 +11030,47 @@ static Value omg_builtin_dns_lookup(Value name) {
 
 /* === Process control: fork() ============================================= */
 
+/* What happened to a process, with the number that comes with it: its exit
+ * code, or a signal. */
+typedef enum { OMG_HAS_ENDED, OMG_WAS_KILLED, OMG_HAS_STOPPED, OMG_HAS_CONTINUED } OmgHappened;
+
 #ifndef _WIN32
-/* The children fork() made. A program does not wait for them, so the
- * ones that have ended are cleared away here, each time it makes another.
- * (Ignoring SIGCHLD would also lose the exit codes of processes that are
- * waited for.) */
-static pid_t *omg_kids = NULL;
+static OmgHappened omg_happened(int status, int64_t *number) {
+    if (WIFCONTINUED(status)) { *number = SIGCONT; return OMG_HAS_CONTINUED; }
+    if (WIFSTOPPED(status))   { *number = WSTOPSIG(status); return OMG_HAS_STOPPED; }
+    if (WIFSIGNALED(status))  { *number = WTERMSIG(status); return OMG_WAS_KILLED; }
+    *number = WEXITSTATUS(status);
+    return OMG_HAS_ENDED;
+}
+
+/* The copies that fork() made, the oldest first. Nobody has to wait for them, so each time the
+ * program makes another one, those that have ended are cleared away, and how the last ones of
+ * them ended is kept for process_wait and process_event. (Ignoring SIGCHLD would also lose the
+ * exit codes of processes that are waited for.) */
+#define OMG_KIDS_KEPT 256
+typedef struct { pid_t pid; int over; OmgHappened what; int64_t number; } OmgKid;
+static OmgKid *omg_kids = NULL;
 static size_t omg_kids_n = 0, omg_kids_cap = 0;
 
+static OmgKid *omg_kid(int64_t pid) {
+    for (size_t i = omg_kids_n; i-- > 0;) if (omg_kids[i].pid == pid) return &omg_kids[i];
+    return NULL;
+}
+
+static void omg_kid_forget(OmgKid *k) {
+    if (k) memmove(k, k + 1, (size_t)(omg_kids + --omg_kids_n - k) * sizeof(OmgKid));
+}
+
 static void omg_kids_clear(void) {
-    for (size_t i = 0; i < omg_kids_n;) {
-        if (waitpid(omg_kids[i], NULL, WNOHANG) != 0) omg_kids[i] = omg_kids[--omg_kids_n];
-        else i++;
+    int over = 0;
+    for (size_t i = omg_kids_n; i-- > 0;) {
+        OmgKid *k = &omg_kids[i];
+        int status = 255 << 8;              /* when somebody else has seen it */
+        if (!k->over && waitpid(k->pid, &status, WNOHANG) != 0) {
+            k->over = 1;
+            k->what = omg_happened(status, &k->number);
+        }
+        if (k->over && ++over > OMG_KIDS_KEPT) omg_kid_forget(k);
     }
 }
 #endif
@@ -11061,7 +11090,7 @@ static Value omg_builtin_fork(void) {
     omg_kids_clear();
     if (omg_kids_n == omg_kids_cap) {
         omg_kids_cap = omg_kids_cap * 2 + 16;
-        pid_t *more = (pid_t *)realloc(omg_kids, omg_kids_cap * sizeof(pid_t));
+        OmgKid *more = (OmgKid *)realloc(omg_kids, omg_kids_cap * sizeof(OmgKid));
         if (!more) { fprintf(stderr, "out of memory\n"); exit(1); }
         omg_kids = more;
     }
@@ -11070,7 +11099,9 @@ static Value omg_builtin_fork(void) {
         omg_fail("ProcessError", errno, "fork");
     }
     if (pid > 0) {
-        omg_kids[omg_kids_n++] = pid;
+        OmgKid *k = &omg_kids[omg_kids_n++];
+        memset(k, 0, sizeof *k);
+        k->pid = pid;
     } else {
         omg_kids_n = 0;
         if (omg_sig_pipe[0] >= 0) {     /* that one tells the parent */
@@ -11133,9 +11164,9 @@ typedef struct {
 } OmgIo;
 
 /* Handle OMG_PROC_BASE + 1 + i is entry i: the process on Windows, its
- * id elsewhere. */
+ * id elsewhere. No system has an id that large: the copies of fork() go by theirs. */
 #define OMG_MAX_PROCS 1024
-#define OMG_PROC_BASE 131072
+#define OMG_PROC_BASE 1099511627776LL
 #ifdef _WIN32
 typedef HANDLE omg_proc_t;
 #else
@@ -12134,31 +12165,46 @@ static void omg_no_proc(const char *what) {
     omg_panicf("ValueError", "%s: no such process, or its exit code was already given", what);
 }
 
-static int omg_proc_get(Value h, const char *what) {
-    int64_t i = h.v.i - OMG_PROC_BASE - 1;
-    if (i < 0 || i >= OMG_MAX_PROCS || !omg_proc_table[i].used) omg_no_proc(what);
-    return (int)i;
+/* The process that such a number stands for: a handle, or what fork() returned. */
+static omg_proc_t omg_proc_get(int64_t h, const char *what) {
+    int64_t i = h - OMG_PROC_BASE - 1;
+    if (i >= 0 && i < OMG_MAX_PROCS && omg_proc_table[i].used) return omg_proc_table[i].p;
+#ifndef _WIN32
+    if (h > 0 && omg_kid(h)) return (pid_t)h;
+#endif
+    omg_no_proc(what);
+    return 0;
 }
 
-/* What happened to a process, with the number that comes with it: its exit
- * code, or a signal. */
-typedef enum { OMG_HAS_ENDED, OMG_WAS_KILLED, OMG_HAS_STOPPED, OMG_HAS_CONTINUED } OmgHappened;
+static int omg_proc_is(int64_t h, omg_proc_t p) {
+#ifndef _WIN32
+    if (h <= OMG_PROC_BASE) return omg_kid(h) != NULL;
+#endif
+    return omg_proc_table[h - OMG_PROC_BASE - 1].used && omg_proc_table[h - OMG_PROC_BASE - 1].p == p;
+}
 
-/* Wait for that, up to so many milliseconds (negative: without limit; 0
+static void omg_proc_over(int64_t h) {
+#ifndef _WIN32
+    if (h <= OMG_PROC_BASE) { omg_kid_forget(omg_kid(h)); return; }
+#endif
+    omg_proc_table[h - OMG_PROC_BASE - 1].used = 0;
+}
+
+/* Wait until something happened to it, up to so many milliseconds (negative: without limit; 0
  * only looks). With `all` also for a stop and what follows it. 0 when the
  * time is up. A process that is gone also leaves the table. */
-static int omg_proc_wait(int i, int64_t left, int all, OmgHappened *what, int64_t *number, const char *who) {
+static int omg_proc_wait(int64_t h, int64_t left, int all, OmgHappened *what, int64_t *number, const char *who) {
+    omg_proc_t p = omg_proc_get(h, who);
     fflush(stdout);
 #ifdef _WIN32
     (void)all;
-    HANDLE p = omg_proc_table[i].p;
     if (omg_in_task()) {                /* a look now and then, and others go on */
         int64_t end = left > 0 ? omg_ticks() + left : 0;
         for (int nap = 1; WaitForSingleObject(p, 0) == WAIT_TIMEOUT;) {
             if (left == 0) return 0;
             if (left > 0 && nap > left) nap = (int)left;
             if (omg_nap(nap) == OMG_STOPPED) omg_co_look();
-            if (!omg_proc_table[i].used || omg_proc_table[i].p != p) omg_no_proc(who);
+            if (!omg_proc_is(h, p)) omg_no_proc(who);
             if (left > 0) left = end - omg_ticks();
             if (left < 0 && end > 0) left = 0;
             if (nap < 8) nap *= 2;
@@ -12175,32 +12221,36 @@ static int omg_proc_wait(int i, int64_t left, int all, OmgHappened *what, int64_
     int status = 0;
     /* By the clock: a nap can take much longer than it should. */
     int64_t until = left > 0 ? omg_ticks() + left : 0;
-    pid_t p = omg_proc_table[i].p;
     int task = omg_in_task();
     for (int nap = 1;;) {
+        OmgKid *k = h <= OMG_PROC_BASE ? omg_kid(h) : NULL;
+        if (k && k->over) {             /* it was cleared away, also while this waited */
+            *what = k->what;
+            *number = k->number;
+            omg_kid_forget(k);
+            return 1;
+        }
         pid_t r = waitpid(p, &status, (left >= 0 || task ? WNOHANG : 0) | (all ? WUNTRACED | WCONTINUED : 0));
         if (r == p) break;
         if (r < 0 && errno != EINTR) {
-            omg_proc_table[i].used = 0;
-            omg_fail("ProcessError", errno, "%s", who);
+            int e = errno;
+            omg_proc_over(h);
+            omg_fail("ProcessError", e, "%s", who);
         }
         if (left < 0 && !task) continue;
         if (left == 0) return 0;
         if (left > 0 && nap > left) nap = (int)left;
         if (omg_nap(nap) == OMG_STOPPED) omg_co_look();
-        if (!omg_proc_table[i].used || omg_proc_table[i].p != p) omg_no_proc(who);      /* another task was told */
+        if (!omg_proc_is(h, p)) omg_no_proc(who);      /* another task was told */
         if (left > 0) {
             left = until - omg_ticks();
             if (left < 0) left = 0;
         }
         if (nap < 8) nap *= 2;
     }
-    if (WIFCONTINUED(status))     { *what = OMG_HAS_CONTINUED; *number = SIGCONT; }
-    else if (WIFSTOPPED(status))  { *what = OMG_HAS_STOPPED; *number = WSTOPSIG(status); }
-    else if (WIFSIGNALED(status)) { *what = OMG_WAS_KILLED; *number = WTERMSIG(status); }
-    else                          { *what = OMG_HAS_ENDED; *number = WEXITSTATUS(status); }
+    *what = omg_happened(status, number);
 #endif
-    if (*what <= OMG_WAS_KILLED) omg_proc_table[i].used = 0;
+    if (*what <= OMG_WAS_KILLED) omg_proc_over(h);
     return 1;
 }
 
@@ -12213,7 +12263,7 @@ static Value omg_builtin_process_wait(Value h, Value timeout) {
     }
     OmgHappened what;
     int64_t number;
-    if (!omg_proc_wait(omg_proc_get(h, "process_wait"), timeout.v.i, 0, &what, &number, "process_wait")) return omg_none();
+    if (!omg_proc_wait(h.v.i, timeout.v.i, 0, &what, &number, "process_wait")) return omg_none();
     return omg_int(what == OMG_WAS_KILLED ? 128 + number : number);
 }
 
@@ -12228,7 +12278,7 @@ static Value omg_builtin_process_event(Value h, Value timeout) {
     static const char *const names[4] = { "ended", "killed", "stopped", "continued" };
     OmgHappened what;
     int64_t number;
-    if (!omg_proc_wait(omg_proc_get(h, "process_event"), timeout.v.i, 1, &what, &number, "process_event")) return omg_none();
+    if (!omg_proc_wait(h.v.i, timeout.v.i, 1, &what, &number, "process_event")) return omg_none();
     Value out;
     out.tag = OMG_DICT;
     out.v.d = omg_dict_alloc();
@@ -12244,10 +12294,9 @@ static Value omg_builtin_process_event(Value h, Value timeout) {
  * the one it would have on Linux. */
 static Value omg_builtin_process_stop(Value h, Value force) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "process_stop() expects (process: int, force: bool)");
-    int i = omg_proc_get(h, "process_stop");
+    omg_proc_t p = omg_proc_get(h.v.i, "process_stop");
     int hard = omg_truthy(force);
 #ifdef _WIN32
-    HANDLE p = omg_proc_table[i].p;
     if (!TerminateProcess(p, hard ? 137 : 143)) {
         /* A process that has ended, or is just ending, says that access is
          * denied. This program started it, so that is all it can mean. */
@@ -12257,7 +12306,9 @@ static Value omg_builtin_process_stop(Value h, Value force) {
         }
     }
 #else
-    if (kill(omg_proc_table[i].p, hard ? SIGKILL : SIGTERM) != 0) {
+    OmgKid *k = h.v.i <= OMG_PROC_BASE ? omg_kid(h.v.i) : NULL;
+    if (k && k->over) return omg_none();        /* its id may be another's by now */
+    if (kill(p, hard ? SIGKILL : SIGTERM) != 0) {
         omg_fail("ProcessError", errno, "process_stop");
     }
 #endif
@@ -13703,7 +13754,7 @@ static OmgCo *omg_co_task = NULL;       /* the task that runs */
  * upwards, and behind them the stack, which grows down. Free ones are kept; the first word
  * has the next. On Windows the stack is that of a fiber, which goes on with the next
  * coroutine when it has ended one. */
-#define OMG_CO_STACK ((size_t)1 << 20)
+#define OMG_CO_STACK ((size_t)1 << (sizeof(void *) == 8 ? 21 : 20))
 #define OMG_CO_STACK_KEPT ((size_t)1 << 18)     /* at its end, for functions that do not look */
 #define OMG_CO_WARM ((size_t)1 << 15)
 static char *omg_stacks = NULL;
