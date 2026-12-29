@@ -469,6 +469,21 @@ HTML, read as a browser reads it. [More](html.md)
 - [`html.SCHEMES`](html.md#schemes)
 - [`html.clean(source: String, options: Dict := {}): String`](html.md#clean): HTML from somebody else, a comment or a mail, with nothing left in it but what is allowed: no scripts, no styles, nothing that happens on a click, and only addresses that are harmless.
 
+## std/template
+
+Texts with places to fill in, for web pages, mails and configuration files. [More](template.md)
+
+- [`template.Safe(text: String, sure: Bool := true)`](template.md#safe): HTML that is right as it is: `text` is not escaped. safe() makes one.
+- [`template.safe(text: String): Safe`](template.md#safe): A text that is HTML already, for the data of a template: it is written as it is.
+- [`template.Template(text: String, options: Dict)`](template.md#template): A template that was read. compile() and Loader.load() make them.
+- [`render(data: Dict := {}): String`](template.md#templaterender): The text with everything filled in.
+- [`template.compile(text: String, options: Dict := {}): Template`](template.md#compile): Read a template, to fill it in later and perhaps many times.
+- [`template.render(text: String, data: Dict := {}, options: Dict := {}): String`](template.md#render): Fill in a text at once.
+- [`template.Loader(source: String | Dict | Proc, options: Dict := {})`](template.md#loader): Templates that belong together, by their names: a folder, a dict of texts, or a proc that gives the text of a name, or none.
+- [`get(name: String): Template?`](template.md#loaderget): The template of that name, or none when there is none.
+- [`load(name: String): Template`](template.md#loaderload): The same, and a ValueError when there is none.
+- [`render(name: String, data: Dict := {}): String`](template.md#loaderrender): Load a template and fill it in.
+
 ## std/ui
 
 Programs with windows: buttons, texts, lists, tables, menus and dialogs. [More](ui.md)
