@@ -28,6 +28,7 @@ like. That is how the readers were compared, in December 2026:
 | Format | Compared with | How it went |
 | ------ | ------------- | ----------- |
 | MP3 | ffmpeg 6.1 and mpg123 | about 800 random files and files of LAME: at most 1 of 32,768 beside |
+| MP2, MP1 | ffmpeg 6.1 | 180 files of `mp2/make.py OUT SEED FRAMES` and five recordings: at most 1 beside. 17 are checked in: of 478 small mistakes in `mp2.omg`, 398 changed one of 120 files, and these notice all but 12 of them |
 | FLAC | the numbers that `flac/make.py` hid, and `flac -d` | 1,000 random files, no number wrong |
 | Vorbis | libvorbis 1.3.7 | 400 random files at most 1 beside, but for 7 whose first page the standard has another opinion about |
 | Opus | libopus 1.4, built with numbers of 64 bits | 4,200 random files: 35 of them somewhere more than 1 beside, at most 6. Before that 8,000 rows of random packets: the state of the range decoder always the same after every packet, and what was more than 1 beside (26 rows, at most 5) was sound made up for packets that are missing |

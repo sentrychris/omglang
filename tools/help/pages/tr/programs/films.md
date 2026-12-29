@@ -1,8 +1,9 @@
-<!-- Translated from English page b3a687d9. -->
+<!-- Translated from English page fea30589. -->
 
 # Filmler
 
 Filmleri sesi ve altyazılarıyla oynatır: adı `.mp4`, `.mov`, `.mkv` ya da `.webm` ile biten dosyalar.
+Televizyon ve video kamera kayıtlarını da oynatır: `.ts`, `.mts` ve `.m2ts`.
 
 Birini [Dosyalar](files.md) içinde iki tıklamayla açın, pencerenin üstüne bırakın ya da `Ctrl+O` tuşlarına
 basın. Bir filmi yeniden açtığınızda kaldığınız yerden sürer.
@@ -38,5 +39,5 @@ Pek çok filmin bölümleri vardır. Resmin altındaki çizgide boşluklar böl�
 - `Home`: başı
 - `Q`: pencereyi kapatır
 
-H.264, VP8, VP9 ve AV1 görüntülerini, AAC, AC-3, MP3, Opus, Vorbis ve FLAC seslerini bilir. Şarkılar
+H.264, MPEG-2, VP8, VP9 ve AV1 görüntülerini, AAC, AC-3, MP3, MP2, Opus, Vorbis ve FLAC seslerini bilir. Şarkılar
 [Müzik](music.md) içindir.
