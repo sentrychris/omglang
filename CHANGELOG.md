@@ -20,6 +20,15 @@ larger changes are listed; the pull requests have the rest.
   keep them together (`mail -w WORDS` in the terminal). An account can have several addresses,
   and an answer goes out from the one that the mail was written to. Rules put new mails into
   folders, mark them as read or give them a star.
+- G65. Mail signs, encrypts, opens and checks mails, with certificates (S/MIME) and with keys of
+  OpenPGP, in the window and in the terminal (`mail -E`, `-S`, `-P`). It makes a key or takes one
+  from a file, sends it along, keeps the keys that come with mails, and says when a different one
+  comes from an address. Above a mail stands who has signed it, or what is wrong; what was changed
+  on the way is not shown. Drafts and mails that wait lie encrypted on the disk
+  ([ADR 67](docs/adr/0067-signed-and-encrypted-mails.md)). Compared in both directions with GnuPG and
+  openssl; nobody outside of the project has checked the encryption.
+  - `tools/pgp` reads and writes keys and messages of OpenPGP (RFC 9580 and 4880),
+    `tools/lib/envelope.omg` encrypted envelopes for certificates (CMS).
 - T24. The web browser shows pages inside of pages (`<iframe>`, `<frameset>`), as logins, payments,
   films and maps need them. Each has a process of its own without rights, so the page around cannot
   see what is typed into the one inside, nor the other way. Scripts of both talk with
@@ -68,6 +77,31 @@ larger changes are listed; the pull requests have the rest.
   than HD catch up when they are late.
   - Repaired: in VP9 a rare wrong picture after a small change of size, and 4 MB of memory that were
     kept after each jump in a film of 1920x1080.
+- G54. All of HE-AAC can be played, high tones and the stereo of version 2: 71 files of the standard,
+  12 of Fraunhofer's encoder and 1,000 made at random as from ffmpeg and Fraunhofer's decoder. Like
+  H.265 it is in no build by default
+  ([ADR 69](docs/adr/0069-the-high-tones-of-he-aac-are-left-out-of-builds.md)): the players start
+  `omg-sound-heaac` if somebody has built it.
+  - Repaired: a damaged AAC packet could give another error each time.
+- K65. The attack on OMG OS by agents of this project is finished
+  ([note](docs/engineering/2026-12-29-attack-on-omg-os.md)). The 20 repairs that mattered most are in
+  0.3.0. These are the others, about 40, each with a test. It is no review from outside (K29).
+  - Network: strangers can no longer find out what other connections do, from which port a name is
+    asked for, or how much the computer sends. Name servers and routers that are gone make room for
+    those that are there, a connection goes on when a router says that packets must be shorter, and a
+    computer that wakes without an address gets one.
+  - SSH server: a few silent callers do not keep others out, the time of an answer does not say who
+    exists, and a list of keys behind a link is judged where it lies.
+  - TLS: nothing that comes in the clear counts after the keys are there, and a server that sends
+    nothing for ever is given up, so `curl -m` ends in time.
+  - Wi-Fi: made-up networks do not hide the real one, and a new key for everybody begins at the right
+    number.
+  - Browser, archives, films, documents, editor: files and answers that need very much time or memory
+    are given up early. On Windows the file manager asks before it opens a link or an installer.
+  - Folders of other computers and phones go on after an answer that makes no sense.
+  - Services: a time zone in somebody's settings is a name and never a file, one user cannot take all
+    places at the services for power, Wi-Fi and planned tasks, and the folder of the window servers'
+    sockets is always root's.
 - D3. Webcams on USB: a driver, the command `camera`, and a window "Camera" with a preview, photos,
   a timer and the camera's settings ([guide](tools/camera/README.md)). Programs can use isochronous
   transfers of USB devices for it. The drawing library writes JPEG files.
