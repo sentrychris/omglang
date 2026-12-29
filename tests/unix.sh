@@ -119,7 +119,7 @@ done
 
 # The words on stderr are not compared, but none of them may be about the
 # program, as when `date -r nothing` said "value has no attribute 'mtime'".
-ux_inside="has no attribute|must be [A-Z][a-z]+[^:]*, not|Invalid literal|out of range for|takes [0-9]+ argument|is not callable|cannot (add|index|compare)|unsupported|Undefined"
+ux_inside="has no attribute|Key .* not found|must be [A-Z][a-z]+[^:]*, not|Invalid literal|out of range for|takes [0-9]+ argument|is not callable|cannot (add|index|compare)|unsupported|Undefined"
 assert_eq "what they complain about is never a mistake of their own" "" "$(grep -aE "$ux_inside" "$UX"/*.err | head -n 20)"
 
 # GNU's cp cannot do this one, so there is nothing to compare it with.
