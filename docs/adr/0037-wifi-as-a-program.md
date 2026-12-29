@@ -94,3 +94,7 @@ only the few lines that make addresses can do that, and none of them reads what 
 Such a card does part of the work by itself. It looks for networks on all channels, and stays
 with an access point. The "radio" can say so, and the part above leaves that to it. The
 ciphers stay in the program.
+
+How strongly such a card may send, so close to a person, only the maker of the computer knows,
+and has written it into the tables of the firmware. The service of the battery, `omg-power`,
+reads those tables already, so `omg-wifi` asks it and does not read them itself.
