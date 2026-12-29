@@ -2,7 +2,7 @@
 
 [`std/http`](std/http.md) is an HTTP/1.1 server written in OMG. A program imports it, says which
 proc answers for which path, and calls `listen()`. It is one process with one loop: a client that is
-slow holds up nobody else, and a thousand open connections take three megabytes. The same code runs on
+slow holds up nobody else, and a thousand open connections take a few megabytes. The same code runs on
 Linux, macOS and Windows, interpreted or built.
 
 This page goes through it once. [Its reference](std/http.md) has every call and every option.
@@ -327,6 +327,10 @@ These limits are there from the start; all of them are [options](std/http.md#ser
 | large requests | 16 KiB of headers and 100 of them (431), 1 MiB of body (413) |
 | requests that two servers read in two ways | two lengths, a length and chunks, blanks before a colon, folded headers, chunks with other line ends and the like are a 400, and the connection is closed |
 | web pages that talk to a server on your own computer through a name of theirs | `hosts: ["localhost", "127.0.0.1"]`: requests for other names are a 421 |
+
+Behind a proxy on another machine everybody comes from one address, that of the proxy: `req.peer` is
+the proxy then, and `max_connections_per_address` has to be as large as `max_connections`. The log
+says when connections of one address are turned away.
 
 What a server may use at most is `max_connections` times `max_body_bytes`: with the usual options
 that is 512 MiB, if as many addresses as it takes send bodies at the same time.
