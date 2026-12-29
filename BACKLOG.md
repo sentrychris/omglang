@@ -39,7 +39,7 @@ What is being done in each lane, and what to take if nobody has it:
 | L | L37, then L46; L51 to L56 beside them | Nothing: all changes to `src/` go through one thread, which rebuilds `bin/` for the others |
 | K | K58, then K52; disks of Macs (K64); holes that an attack finds (K65) | The same |
 | D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
-| G | G54, G60 to G64, G66 | |
+| G | G54 | G61: what the PDF documents still lack |
 | I | | I9 needs a person: no update can be published without a key |
 | T | T29, then T30 and T31: `Intl`, several requests at once, what else pages ask for | T38: scripts reach into frames of their own site |
 
@@ -57,6 +57,7 @@ the next free one when the pull request goes in.
 | I9 | **Who signs updates.** The key of the project has to be made and kept by a person. With it, updates from the network and a job that makes them |
 | G47 | **Readers for 18 languages, and users of the screen reader.** No native speaker has read the translations, heard the voices or written with the input methods; nobody blind has used the reader, and no real Braille display was plugged in |
 | P1 | **A name at pool.ntp.org.** Its time servers want an application from whoever gives out a system ([network](docs/handoff/network.md)). Until then OMG OS asks another server |
+| P2 | **Mail from Microsoft, and from Google without an app password.** Their servers want a program that somebody has registered with them (OAuth 2), which needs an account and saying yes to their terms. Without it Outlook.com and Hotmail do not work in [Mail](tools/mail/README.md), and Google only with an app password |
 
 ## Language
 
@@ -116,6 +117,7 @@ server, types and clicks, and compares pictures.
 | G63 | L | taken | **A word processor**: styles, lists, tables, pictures and pages; `.docx` and `.odt` read and written |
 | G64 | L | taken | **A calendar and an address book**: events that repeat, reminders, iCalendar, vCard, CalDAV and CardDAV |
 | G66 | L | taken | **An editor for programs**: projects, completion, mistakes while one types, and the debugger (L51) in it |
+| G65 | M | open | **Mail, what is left** ([mail](tools/mail/README.md#what-is-not-there)): rules that sort mails into folders, several addresses for one account, mails that are encrypted or signed (PGP, S/MIME), looking through the texts on this computer without a server |
 | G67 | M | taken | **Reading the words in scanned pages**, so that PDF documents and pictures from the scanner can be searched and copied from |
 | G27 | S | mostly finished | **`lex`, `yacc` and `m4`**, if somebody misses them |
 
