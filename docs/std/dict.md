@@ -21,6 +21,7 @@ here: `d.key`, `d["key"]`, `has_key(d, "key")`, `dict_delete(d, "key")`,
 | [`get`](#get) | The value of a key, or `default_val` if there is no such key. |
 | [`copy`](#copy) | A dict of its own with the same keys and values. |
 | [`merge`](#merge) | What is in `a` and in `b`. |
+| [`options`](#options) | The settings of a call: those that are usual, with the given ones in their place. |
 | [`is_empty`](#is_empty) | Is nothing in it? |
 | [`from_items`](#from_items) | A dict out of pairs of a key and a value. |
 | [`filter`](#filter) | Only the entries that `fn(key, value)` says true to. |
@@ -104,6 +105,25 @@ What is in `a` and in `b`. Where both have a key, the value is that of `b`.
 
 ```omg
 dict.merge({size: 1, color: "red"}, {size: 5})     # {size: 5, color: "red"}
+```
+
+## options
+
+```omg
+dict.options(given: Dict, usual: Dict, who: String): Dict
+```
+
+The settings of a call: those that are usual, with the given ones in their place. A name that
+is not among the usual ones is a ValueError, because a misspelt setting would do
+nothing and say nothing. `who` begins the text of that error.
+
+```omg
+proc draw(options := {}) {
+    alloc o := dict.options(options, {width: 80, color: "red"}, "draw")
+    return f"{o.width} {o.color}"
+}
+draw({width: 20})                          # "20 red"
+draw({colour: "blue"})                     # ValueError
 ```
 
 ## is_empty
