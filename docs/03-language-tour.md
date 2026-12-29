@@ -1280,14 +1280,14 @@ proc primes_below(n) {
     }
     return found
 }
-emit workers.map(primes_below, [10000, 20000, 30000, 40000])
+emit workers.map([10000, 20000, 30000, 40000], primes_below)
 ```
 
 It gives what `[primes_below(n) for n in ...]` gives, in the same order.
 The work is done by copies of the program, which see everything it has at
 that moment. What `work` changes, it changes in its copy; only what it
 returns comes back. That can be anything but a proc; for objects, name
-their classes: `workers.map_with(work, items, {classes: [Point]})`. An
+their classes: `workers.map_with(items, work, {classes: [Point]})`. An
 error in `work` is an error of `map`, which names the item.
 
 It is worth it when the work takes longer than starting the copies, which
