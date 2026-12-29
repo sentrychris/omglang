@@ -176,7 +176,7 @@ Exact numbers with digits behind the point, for money and everything else that i
 - [`abs(): Decimal`](decimal.md#decimalabs): The same number without its sign.
 - [`sign(): Int`](decimal.md#decimalsign): -1 for a number below 0, 1 for one above, and 0 for 0.
 - [`to_int(): Int`](decimal.md#decimalto_int): The same number as an Int.
-- [`to_data(): String`](decimal.md#decimalto_data): Its text, which is what JSON, YAML and others write for it.
+- [`to_data(): String`](decimal.md#decimalto_data): Its text, which is what JSON, YAML and others write for it, without zeros at the end.
 - [`to_float(): Float`](decimal.md#decimalto_float): The Float that is nearest to it.
 - [`decimal.of(value: String | Int | Decimal): Decimal`](decimal.md#of): The number that a text, an Int or another Decimal stands for.
 - [`decimal.from_float(value: Float | Int): Decimal`](decimal.md#from_float): The number that a Float is shown as, with the fewest digits that mean this Float.
@@ -510,20 +510,6 @@ The settings of many other programs, and any data that people should be able to 
 - [`yaml.stringify(value): String`](yaml.md#stringify): The text for a value: a line for each key and each item, in their order, with two spaces for each level.
 - [`yaml.stringify_all(values: List): String`](yaml.md#stringify_all): The text for several documents, each behind a line `---`.
 
-## std/toml
-
-Settings that people write by hand (TOML 1.0). [More](toml.md)
-
-- [`toml.parse(text: String): Dict`](toml.md#parse): The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for `[[name]]`.
-- [`toml.stringify(tbl): String`](toml.md#stringify): A dict as TOML, that `parse` makes the same dict of: first what is simple, then a `[section]` for each dict in it and `[[name]]` for each dict of a list.
-
-## std/ini
-
-Settings in lines with `name = value` below `[section]`, as many programs have them. [More](ini.md)
-
-- [`ini.parse(text: String, options: Dict := {}): Dict`](ini.md#parse): The settings: names above the first section stand in the dict itself, and each section is a dict in it.
-- [`ini.stringify(settings: Dict): String`](ini.md#stringify): The text for settings: first what stands in the dict itself, then a section for each dict in it.
-
 ## std/csv
 
 Tables as text, as spreadsheets save and open them (CSV, RFC 4180). [More](csv.md)
@@ -541,6 +527,20 @@ Tables as text, as spreadsheets save and open them (CSV, RFC 4180). [More](csv.m
 - [`csv.parse_with_delim(text: String, delim: String): [[String]]`](csv.md#parse_with_delim): The rows of a table with `delim` between the fields.
 - [`csv.parse_dicts_with_delim(text: String, delim: String): [{String}]`](csv.md#parse_dicts_with_delim): As `parse_dicts`, with `delim` between the fields.
 - [`csv.stringify_with_delim(rows: [List], delim: String): String`](csv.md#stringify_with_delim): As `stringify`, with `delim` between the fields.
+
+## std/toml
+
+Settings that people write by hand (TOML 1.0). [More](toml.md)
+
+- [`toml.parse(text: String): Dict`](toml.md#parse): The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for `[[name]]`.
+- [`toml.stringify(tbl): String`](toml.md#stringify): A dict as TOML, that `parse` makes the same dict of: first what is simple, then a `[section]` for each dict in it and `[[name]]` for each dict of a list.
+
+## std/ini
+
+Settings in lines with `name = value` below `[section]`, as many programs have them. [More](ini.md)
+
+- [`ini.parse(text: String, options: Dict := {}): Dict`](ini.md#parse): The settings: names above the first section stand in the dict itself, and each section is a dict in it.
+- [`ini.stringify(settings: Dict): String`](ini.md#stringify): The text for settings: first what stands in the dict itself, then a section for each dict in it.
 
 ## std/url
 
