@@ -1,4 +1,4 @@
-<!-- Translated from English page 6239503d. -->
+<!-- Translated from English page 1004319d. -->
 
 # Aparat
 
@@ -20,7 +20,7 @@ Zdjęcie jest w folderze Obrazy, a „Pokaż” je otwiera.
   50 Hz w Europie i większości Azji, 60 Hz w Ameryce Północnej
 
 Kamera jest włączona, dopóki to okno jest otwarte, i wyłączona, gdy tylko je zamkniesz. Nie jest
-zachowywany żaden obraz, którego nie zrobisz jako zdjęcia.
+zachowywany żaden obraz, którego nie zrobisz jako zdjęcia. Dopóki jakikolwiek program używa kamery, na pasku jest czerwona kamera.
 
 ## Gdy nie ma obrazu
 

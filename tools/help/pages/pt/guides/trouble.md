@@ -1,4 +1,4 @@
-<!-- Translated from English page b5eb81be. -->
+<!-- Translated from English page db183d46. -->
 
 # Quando algo dá errado
 
@@ -51,6 +51,12 @@ A página “Rede” das configurações diz o que o computador sabe. No termina
 
 Está mudo? A barra tem um sinal com um alto-falante, e nele um controle para cada programa. Se não há sinal, nenhuma placa de som foi
 encontrada, ou o serviço terminou: `service log sound` diz por quê, e `admin service restart sound` o inicia de novo.
+
+## Os outros não me ouvem
+
+Clique em “Experimentar o microfone” na página “Som” das configurações e fale: a barra ao lado tem de se mover. Se ela quase não se
+move, leve para a direita o controle acima dela. Se há vários microfones, escolha o certo. Alguns fones têm um interruptor próprio.
+Enquanto um programa está ouvindo, há um microfone vermelho na barra da borda da tela, e um clique nele diz qual é.
 
 ## Letras erradas
 

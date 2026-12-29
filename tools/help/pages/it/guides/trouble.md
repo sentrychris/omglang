@@ -1,4 +1,4 @@
-<!-- Translated from English page b5eb81be. -->
+<!-- Translated from English page db183d46. -->
 
 # Quando qualcosa non va
 
@@ -52,6 +52,12 @@ La pagina «Rete» delle impostazioni dice ciò che il computer sa. Nel terminal
 
 È silenziato? La barra ha un segno con un altoparlante, e al suo interno un cursore per ogni programma. Se il segno non c’è, non è stata
 trovata una scheda audio, o il servizio è terminato: `service log sound` dice perché, e `admin service restart sound` lo riavvia.
+
+## Gli altri non mi sentono
+
+Prema «Prova il microfono» alla pagina «Audio» delle impostazioni e parli: la barra accanto deve muoversi. Se si muove appena,
+sposti a destra il cursore qui sopra. Se ci sono più microfoni, scelga quello giusto. Alcune cuffie hanno un interruttore proprio.
+Finché un programma è in ascolto, nella barra al bordo dello schermo c’è un microfono rosso, e un clic dice quale è.
 
 ## Lettere sbagliate
 
