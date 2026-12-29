@@ -1635,14 +1635,15 @@ alloc task := co_make(proc() {
 emit [co_run(task), co_value(task)]
 emit [co_run(task, "went on"), co_value(task)]
 EOF
-        if [ "$(omg_default_target)" != c ]; then
-            for ffi_way in run built; do
-                ffi_co() { "$OMG_NATIVE" "$TMPDIR_TEST/ffi_coroutines.omg" "$FFI_CBLIB_PATH"; }
-                if [ "$ffi_way" = built ]; then
-                    "$OMG_NATIVE" --build "$TMPDIR_TEST/ffi_coroutines.omg" "$TMPDIR_TEST/ffi_coroutines" >/dev/null 2>&1
-                    ffi_co() { "$TMPDIR_TEST/ffi_coroutines" "$FFI_CBLIB_PATH"; }
-                fi
-                assert_eq "C that takes seven megabytes of stack, called by coroutines ($ffi_way)" "6
+        for ffi_way in run "$(omg_default_target)" c; do
+            # (where there is no machine code, "run" interprets)
+            [ "$ffi_way $(omg_default_target)" != "run c" ] || continue
+            ffi_co() { "$OMG_NATIVE" "$TMPDIR_TEST/ffi_coroutines.omg" "$FFI_CBLIB_PATH"; }
+            if [ "$ffi_way" != run ]; then
+                "$OMG_NATIVE" --build "$TMPDIR_TEST/ffi_coroutines.omg" "$TMPDIR_TEST/ffi_coroutines_$ffi_way" --target "$ffi_way" >/dev/null 2>&1
+                ffi_co() { "$TMPDIR_TEST/ffi_coroutines_$ffi_way" "$FFI_CBLIB_PATH"; }
+            fi
+            assert_eq "C that takes seven megabytes of stack, called by coroutines ($ffi_way)" "6
 [6, 7]
 [8, end]
 [9]
@@ -1654,8 +1655,7 @@ RuntimeError
 [true, 5]
 went on
 [false, fine]" "$(ffi_co 2>&1 | tr -d '\r')"
-            done
-        fi
+        done
     fi
 else
     echo "  skip  compiled C callback library tests (no C compiler found)"
