@@ -1,0 +1,554 @@
+;;;omg
+
+# tools/code/text/find.omg
+#
+# Finding in a text, as VS Code's find widget does it, and what is put in place of what was found.
+#
+#     alloc f := find.Finder({text: "colou?r", regex: true, same_case: false, word: false, separators: e.options.wordSeparators})
+#     f.wrong                                   # "" or what is wrong with the regular expression
+#     f.all(model, none, 19999)                 # ranges in the order of the text; the second is where to look, or none for all of it
+#     f.next(model, place)                      # the first range that begins at a place or behind it, then from the top; or none
+#     f.before(model, place)                    # the last that ends at a place or before it, then from the end; or none
+#     f.replacement(model, range, "$1", false)  # a String. The last says: keep small and capital letters as they were
+#     f.replacements(model, ranges, "$1", false)      # for many: edits for model.edit
+#
+# 100 MB of plain text take about 50 ms. For what may take longer, a regular expression, there is a hunt that can be interrupted:
+#
+#     alloc h := f.hunt(model, none, 19999)
+#     loop not h.go(5) { ... h.found ... }      # on for 5 ms; true when it is done
+#
+# or find.start(win, h, proc(ranges, done) { ... }), which does so beside the work of the window. The text must not change meanwhile: begin again when it does.
+#
+# What counts, as in VS Code: matches do not overlap. Without a "\n" in what is looked for (in a regular expression also "\r" and "\W") each line is
+# looked at alone, so that "\s" and "[^x]" stay in it; with one it is the whole text. `word` asks for a word separator, a blank or an
+# end on both sides, one step inside or outside of the match. A place where to look cuts the text: its ends are ends of words.
+
+import "std/str" as str
+import "scan.omg" as scan
+import "words.omg" as words
+import "buffer.omg" as buffer
+
+# Letters by how often they are in programs, the rarest is what is looked for first.
+alloc COMMON := " etarnisolcdupmhfg\t.,()_=-\"';:/bvyxwk0123456789<>[]{}TSECRINAPLDFMOBUG*#+&|"
+alloc MANY := 4000                     # matches, after which a hunt looks at the clock
+alloc ranks := [none]
+proc rank(b: Int): Int {
+    if ranks[0] == none {
+        alloc all := bytes_repeat(0, 256)
+        for i, c in to_bytes(COMMON) { all[c] := 200 - i }
+        for i in 128..256 { all[i] := 60 }
+        ranks[0] := all
+    }
+    return ranks[0][b]
+}
+
+# --- letters that are the same but for their size ---
+
+alloc families := [none]
+# One letter for all that are the same: "s" for s, S and the long one. As in regular expressions of JavaScript with "iu".
+proc fold(c: String): String {
+    if c < "\x80" { return str.to_lower(c) }
+    if c == "ı" { return c }
+    alloc u := str.upper(c)
+    alloc l := str.lower(length(u) == 1 ? u : c)
+    return length(l) == 1 ? l : c
+}
+# All letters that are the same as this one, itself too.
+proc family(c: String): [String] {
+    if c < "\x80" {
+        alloc l := str.to_lower(c)
+        alloc u := str.to_upper(c)
+        if l == u { return [c] }
+        return l == "k" ? ["k", "K", "\u212a"] : (l == "s" ? ["s", "S", "\u017f"] : [l, u])
+    }
+    if families[0] == none {
+        alloc all := {}
+        for [first, last] in [[0x80, 0x2FFF], [0xA640, 0xABFF], [0xFF21, 0xFF5A], [0x10400, 0x10FFF], [0x118A0, 0x118DF], [0x16E40, 0x16E7F], [0x1E900, 0x1E943]] {
+            for n in first..=last {
+                alloc x := chr(n)
+                alloc f := fold(x)
+                if f != x {
+                    if not has_key(all, f) { all[f] := [f] }
+                    append(all[f], x)
+                }
+            }
+        }
+        families[0] := all
+    }
+    alloc found := families[0][fold(c)] ?? [c]
+    return c == "ſ" ? ["s", "S", c] : (c == "\u212a" ? ["k", "K", c] : found)
+}
+
+# --- plain text ---
+
+# What is looked for, taken apart: {bytes, lines, anchor, at} for one that has to be the same byte by byte,
+# {ways, anchor, first, second, wide} where small and capital letters are the same: `ways` has for each letter the bytes it can be.
+proc needle(text: String, same_case: Bool): Dict {
+    alloc b := to_bytes(string_bytes(text))
+    alloc lines := scan.count(b, 10, 0, length(b))
+    if not same_case {
+        alloc ways := []
+        alloc cased := false
+        for c in text {
+            alloc f := family(c)
+            if length(f) > 1 { cased := true }
+            append(ways, [to_bytes(string_bytes(x)) for x in f])
+        }
+        if cased {
+            alloc best := 0
+            alloc least := 1000
+            for i, w in ways {
+                # two bytes to look for at most; else each byte is looked at
+                alloc r := 0
+                for x in w { if rank(x[0]) > r { r := rank(x[0]) } }
+                if length(w) > 2 or length(w[0]) > 1 { r += 500 }
+                if r < least { [best, least] := [i, r] }
+            }
+            alloc w := ways[best]
+            alloc table := bytes_repeat(0, 256)
+            for x in w { table[x[0]] := 1 }
+            # nearly all texts are ASCII: the small and the capital letters of it
+            alloc ascii := true
+            for w2 in ways { if length(w2[0]) > 1 { ascii := false } }
+            alloc small := ascii ? to_bytes([w2[0][0] for w2 in ways]) : b
+            alloc large := ascii ? to_bytes([w2[length(w2) > 1 ? 1 : 0][0] for w2 in ways]) : b
+            return {ways: ways, bytes: b, lines: lines, anchor: best, first: w[0][0], second: length(w) > 1 ? w[1][0] : w[0][0], quick: least < 500, table: table,
+                ascii: ascii, small: small, large: large}
+        }
+    }
+    alloc at := 0
+    for i, c in b { if rank(c) < rank(b[at]) { at := i } }
+    return {ways: none, bytes: b, lines: lines, at: at}
+}
+# The first one that begins at `from` or later and ends at `to` or before: [from, to], or none.
+proc seek(n: Dict, b: Bytes, from: Int, to: Int): [Int]? {
+    if n.ways != none { return seek_any_case(n, b, from, to) }
+    alloc w: Bytes := n.bytes
+    alloc size := length(w)
+    alloc at: Int := n.at
+    alloc c := w[at]
+    alloc last := to - size + at + 1
+    alloc p := from + at
+    loop true {
+        p := scan.next(b, c, p, last)
+        if p < 0 { return none }
+        alloc s := p - at
+        alloc i := 0
+        loop i < size and b[s + i] == w[i] { i += 1 }
+        if i == size { return [s, s + size] }
+        p += 1
+    }
+    return none
+}
+proc seek_any_case(n: Dict, b: Bytes, from: Int, to: Int): [Int]? {
+    alloc ways := n.ways
+    alloc anchor: Int := n.anchor
+    alloc table: Bytes := n.table
+    alloc p := from
+    alloc small: Bytes := n.small
+    alloc large: Bytes := n.large
+    alloc size := n.ascii ? length(small) : 0
+    alloc first: Int := n.first
+    alloc second: Int := n.second
+    alloc quick: Bool := n.quick
+    loop true {
+        if quick {
+            p := scan.either(b, first, second, p, to)
+            if p < 0 { return none }
+        } else {
+            loop p < to and table[b[p]] == 0 { p += 1 }
+            if p >= to { return none }
+        }
+        alloc i := anchor
+        if size > 0 {
+            alloc s := p - anchor
+            if s >= from and s + size <= to {
+                i := 0
+                loop i < size and (b[s + i] == small[i] or b[s + i] == large[i]) { i += 1 }
+                if i == size { return [s, s + size] }
+                if b[s + i] < 128 {
+                    # letters of more than one byte could only be between here and p
+                    if i > anchor or scan.wide(b, s + i, p) < 0 {
+                        p += 1
+                        continue
+                    }
+                }
+            }
+            i := anchor
+        }
+        alloc z := p
+        loop i < length(ways) {
+            z := fits(ways[i], b, z, to)
+            if z < 0 { break }
+            i += 1
+        }
+        if z >= 0 {
+            alloc a := p
+            i := anchor - 1
+            loop i >= 0 {
+                a := fits_before(ways[i], b, a, from)
+                if a < 0 { break }
+                i -= 1
+            }
+            if a >= 0 { return [a, z] }
+        }
+        p += 1
+    }
+    return none
+}
+# Behind the one of these that is at p, or -1; and where the one begins that ends at p.
+proc fits(ways: List, b: Bytes, p: Int, to: Int): Int {
+    for w: Bytes in ways {
+        alloc n := length(w)
+        if p + n > to { continue }
+        alloc i := 0
+        loop i < n and b[p + i] == w[i] { i += 1 }
+        if i == n { return p + n }
+    }
+    return -1
+}
+proc fits_before(ways: List, b: Bytes, p: Int, from: Int): Int {
+    for w: Bytes in ways {
+        alloc s := p - length(w)
+        if s < from { continue }
+        alloc i := 0
+        loop i < length(w) and b[s + i] == w[i] { i += 1 }
+        if i == length(w) { return s }
+    }
+    return -1
+}
+
+# Is a..z a word of its own in b, of which the part from lo to hi counts?
+proc is_whole(t: Dict, b: Bytes, a: Int, z: Int, lo: Int, hi: Int): Bool {
+    proc letter(i) { return words.class_of(t, b, i) == words.LETTER }
+    return (a == lo or b[a - 1] == 10 or not letter(a - 1) or z > a and not letter(a)) and (z == hi or b[z] == 10 or not letter(z) or z > a and not letter(z - 1))
+}
+
+# Does a regular expression look at more than one line? VS Code goes by these signs in it.
+proc is_long(source: String): Bool {
+    alloc b := string_bytes(source)
+    alloc i := 0
+    loop i < length(b) {
+        if b[i] == 10 { return true }
+        if b[i] == 92 {
+            i += 1
+            if i < length(b) and (b[i] == 110 or b[i] == 114 or b[i] == 87) { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+class Finder {
+    alloc wrong := ""
+    # how: {text, regex, same_case, word, separators}, all but the text optional
+    proc init(how: Dict) {
+        self.text := how.text
+        self.regex := how.regex ?? false
+        self.same_case := how.same_case ?? false
+        self.table := (how.word ?? false) ? words.table(how.separators ?? words.USUAL) : none
+        self.needle := none
+        self.rule := none
+        if self.text == "" { return none }
+        if self.regex { self.wrong := "Regular expressions are not there yet" } else {
+            self.needle := needle(str.replace_all(str.replace_all(self.text, "\r\n", "\n"), "\r", "\n"), self.same_case)
+        }
+    }
+    proc is_empty(): Bool { return self.needle == none and self.rule == none }
+    proc is_long(): Bool { return self.regex ? is_long(self.text) : self.needle != none and self.needle.lines > 0 }
+
+    proc hunt(m, where, most: Int?) { return Hunt(self, m, where ?? m.whole(), [0, 0], most) }
+    proc all(m, where, most: Int?): [[Int]] {
+        alloc h := self.hunt(m, where, most)
+        h.go(none)
+        return h.found
+    }
+    proc next(m, p: [Int]): [Int]? {
+        alloc h := Hunt(self, m, m.whole(), p, 1)
+        h.go(none)
+        if length(h.found) == 0 and (p[0] > 0 or p[1] > 0) {
+            h := Hunt(self, m, self.is_long() ? m.whole() : [0, 0, p[0], m.line_length(p[0])], [0, 0], 1)
+            h.go(none)
+        }
+        return h.found[0] ?? none
+    }
+    proc before(m, p: [Int]): [Int]? {
+        alloc end := m.end()
+        return self.last_in(m, [0, 0, *p]) ?? (p[0] == end[0] and p[1] == end[1] ? none : self.last_in(m, [self.is_long() ? 0 : p[0], 0, *end]))
+    }
+    # The last one in a range that begins with a line: from behind, piece by piece. One that goes over several lines
+    # depends on those before it, which it does not overlap, so there it begins at the top.
+    proc last_in(m, r: [Int]): [Int]? {
+        if self.is_empty() { return none }
+        alloc lines := self.is_long() ? r[2] + 1 : 200
+        alloc to := [r[2], r[3]]
+        loop true {
+            alloc l := to[0] - lines
+            if l < r[0] { l := r[0] }
+            alloc h := self.hunt(m, [l, 0, *to], none)
+            h.go(none)
+            if length(h.found) > 0 { return h.found[length(h.found) - 1] }
+            if l == r[0] { return none }
+            to := [l - 1, m.line_length(l - 1)]
+            lines *= 4
+        }
+        return none
+    }
+
+    # --- what comes in place of it ---
+
+    # The text for one match. `with` of a regular expression can have $1 to $99, $& and $0 (all of it), $$, \n, \t, \\, and \u \l \U \L before a
+    # group: its first letter or all of it large or small.
+    proc replacement(m, r: [Int], with: String, preserve_case: Bool): String { return self.filled(self.pieces(with), m, r, preserve_case) }
+    # The edits for many matches.
+    proc replacements(m, ranges: [[Int]], with: String, preserve_case: Bool): [Dict] {
+        alloc pieces := self.pieces(with)
+        if length(pieces) == 1 and type_of(pieces[0]) == 4 and not preserve_case {
+            alloc b := to_bytes(string_bytes(pieces[0]))
+            return [{range: r, text: b} for r in ranges]
+        }
+        return [{range: r, text: self.filled(pieces, m, r, preserve_case)} for r in ranges]
+    }
+    proc pieces(with: String): List { return self.regex ? pieces_of(with) : [with] }
+    proc filled(pieces: List, m, r: [Int], preserve_case: Bool): String {
+        if length(pieces) == 0 { return "" }
+        if length(pieces) == 1 and type_of(pieces[0]) == 4 { return preserve_case ? cased_like(m.text_in(r), pieces[0]) : pieces[0] }
+        alloc groups := self.groups(m, r)
+        alloc out := []
+        for p in pieces {
+            if type_of(p) == 4 {
+                append(out, p)
+                continue
+            }
+            append(out, with_letters(group_of(groups, p.group), p.letters))
+        }
+        return list_join(out, "")
+    }
+    # The texts of a match and of its groups; "" for one that took no part.
+    proc groups(m, r: [Int]): [String] {
+        return [m.text_in(r)]
+    }
+}
+
+# A replacement of a regular expression: texts, and {group, letters} for what comes from the match.
+proc pieces_of(with: String): List {
+    alloc out := []
+    alloc now := []                              # a text that is not done yet
+    alloc letters := []
+    alloc all := str.chars(with)
+    alloc n := length(all)
+    alloc i := 0
+    proc group(number) {
+        if length(now) > 0 { append(out, list_join(now, "")) }
+        now := []
+        append(out, {group: number, letters: letters})
+        letters := []
+        return none
+    }
+    loop i < n {
+        alloc c := all[i]
+        alloc d := i + 1 < n ? all[i + 1] : ""
+        if c != "\\" and c != "$" or d == "" {
+            append(now, c)
+            i += 1
+            continue
+        }
+        i += 2
+        if c == "\\" {
+            match d {
+                case "\\" { append(now, d) }
+                case "n" { append(now, "\n") }
+                case "t" { append(now, "\t") }
+                case "u", "U", "l", "L" { append(letters, d) }
+                else { append(now, c + d) }
+            }
+        } elif d == "$" { append(now, d) } elif d == "0" or d == "&" { group(0) } elif d >= "1" and d <= "9" {
+            if i < n and all[i] >= "0" and all[i] <= "9" {
+                group(int(d + all[i]))
+                i += 1
+            } else { group(int(d)) }
+        } else { append(now, c + d) }
+    }
+    if length(now) > 0 { append(out, list_join(now, "")) }
+    return out
+}
+# $12 where there are only two groups is $1 and a 2.
+proc group_of(groups: [String], number: Int): String {
+    if number == 0 { return groups[0] }
+    alloc rest := ""
+    loop number > 0 {
+        if number < length(groups) { return groups[number] + rest }
+        rest := (number % 10) + rest
+        number := number // 10
+    }
+    return "$" + rest
+}
+proc with_letters(text: String, letters: [String]): String {
+    if length(letters) == 0 { return text }
+    alloc out := []
+    alloc k := 0
+    for i, c in str.chars(text) {
+        if k == length(letters) {
+            append(out, c)
+            continue
+        }
+        alloc how := letters[k]
+        append(out, how == "u" or how == "U" ? str.upper(c) : str.lower(c))
+        if how == "u" or how == "l" { k += 1 }
+    }
+    return list_join(out, "")
+}
+# "Preserve case": `with` in the letters of what was there. ABC: all large, abc: all small, Abc: the first one; one-two and one_two part by part.
+proc cased_like(was: String, with: String): String {
+    if was == "" { return with }
+    alloc hyphens := parts_alike(was, with, "-")
+    alloc lines := parts_alike(was, with, "_")
+    if hyphens != lines {
+        alloc sign := hyphens ? "-" : "_"
+        alloc parts := str.split(was, sign)
+        return list_join([cased_like(parts[i], p) for i, p in str.split(with, sign)], sign)
+    }
+    if str.upper(was) == was { return str.upper(with) }
+    if str.lower(was) == was { return str.lower(with) }
+    if with == "" { return with }
+    if str.lower(was[0]) != was[0] { return str.upper(with[0]) + with[1:] }
+    if str.upper(was[0]) != was[0] { return str.lower(with[0]) + with[1:] }
+    return with
+}
+proc parts_alike(a: String, b: String, sign: String): Bool {
+    return sign in a and sign in b and length(str.split(a, sign)) == length(str.split(b, sign))
+}
+
+# Looking through a text. It goes from chunk to chunk of the buffer, each of which has whole lines.
+class Hunt {
+    alloc found := []
+    alloc done := false
+    # where: a range of the text, whose ends are ends of words. begin: a place in it, from where on matches count.
+    proc init(finder, m, where: [Int], begin: [Int], most: Int?) {
+        self.finder := finder
+        self.buffer := m.buffer
+        self.most := most ?? 0x7FFFFFFFFFFFFFFF
+        if finder.is_empty() or self.most < 1 {
+            self.done := true
+            return none
+        }
+        alloc b := self.buffer
+        self.lo := b.offset(where[0], where[1])
+        self.hi := b.offset(where[2], where[3])
+        self.at := b.offset(begin[0], begin[1])
+        if self.at < self.lo { self.at := self.lo }
+        if self.hi <= self.lo { self.done := true }
+        if length(b.chunks) > 0 { b.know(length(b.chunks) - 1) }
+        self.chunk := length(b.chunks) > 0 ? buffer.below(b.bytes_to, self.at) : 0
+        self.line := [0, 0]                          # in this chunk: how many lines are behind us, and where the one begins that we are in
+    }
+    # Go on for so many ms, or to the end with none. Returns whether that is it.
+    proc go(ms: Int?): Bool {
+        alloc end := ms == none ? 0 : clock_us() + ms * 1000
+        loop not self.done {
+            self.plain()
+            if ms != none and clock_us() > end { break }
+        }
+        return self.done
+    }
+    # The matches that begin in one chunk, or some thousands of them.
+    proc plain() {
+        alloc buf := self.buffer
+        alloc k := self.chunk
+        alloc n := self.finder.needle
+        alloc before := buf.bytes_to[k]
+        alloc b: Bytes := buf.chunks[k].b
+        alloc own := length(b)                       # where the bytes of the next chunk begin
+        if n.lines > 0 and k + 1 < length(buf.chunks) {
+            # with so many lines of what follows
+            alloc parts := [b]
+            alloc need := n.lines
+            alloc j := k + 1
+            loop need > 0 and j < length(buf.chunks) {
+                alloc c := buf.chunks[j]
+                if c.n < need or j + 1 == length(buf.chunks) and c.n == need {
+                    append(parts, c.b)
+                    need -= c.n
+                } else {
+                    alloc at := buffer.starts(c)
+                    append(parts, c.b[:need + 1 < length(at) ? at[need + 1] : length(c.b)])
+                    need := 0
+                }
+                j += 1
+            }
+            b := joined(parts)
+        }
+        alloc lo := self.lo > before ? self.lo - before : 0
+        alloc hi := self.hi - before < length(b) ? self.hi - before : length(b)
+        alloc p := self.at - before
+        alloc table := self.finder.table
+        alloc line := buf.lines_to[k] + self.line[0]
+        alloc from := self.line[1]
+        alloc enough := length(self.found) + MANY
+        loop true {
+            if length(self.found) >= enough {
+                self.at := before + p
+                self.line := [line - buf.lines_to[k], from]
+                return none
+            }
+            alloc hit := seek(n, b, p, hi)
+            if hit == none or hit[0] >= own { break }
+            alloc [a, z] := hit
+            p := z
+            # an end of what is looked at in the middle of a line is an end of a word; else the "\n" says so
+            if table != none and not is_whole(table, b, a, z, lo, hi) { continue }
+            alloc nl := scan.next(b, 10, from, a)
+            loop nl >= 0 {
+                line += 1
+                from := nl + 1
+                nl := scan.next(b, 10, from, a)
+            }
+            if n.lines == 0 { append(self.found, [line, a - from, line, z - from]) } else {
+                alloc start := z
+                loop b[start - 1] != 10 {
+                    start -= 1
+                    if start == a { break }
+                }
+                append(self.found, [line, a - from, line + n.lines, z - start])
+            }
+            if length(self.found) >= self.most {
+                self.done := true
+                return none
+            }
+        }
+        self.chunk := k + 1
+        self.line := [0, 0]
+        self.at := before + (p > own ? p : own)
+        if k + 1 >= length(buf.chunks) or self.at >= self.hi { self.done := true }
+        return none
+    }
+}
+proc joined(parts: [Bytes]): Bytes {
+    alloc n := 0
+    for p in parts { n += length(p) }
+    alloc out := bytes_repeat(0, n)
+    n := 0
+    for p in parts {
+        bytes_copy(p, 0, out, n, length(p))
+        n += length(p)
+    }
+    return out
+}
+
+# Beside the work of the window: fn(what was found so far, whether that is all) at the end and each time that 200 ms have gone. Returns a proc that stops it.
+proc start(win, h, fn: Proc): Proc {
+    alloc stopped := false
+    alloc told := clock_ms()
+    proc step() {
+        if stopped { return none }
+        if h.go(6) { return fn(h.found, true) }
+        if clock_ms() - told > 200 {
+            told := clock_ms()
+            fn(h.found, false)
+        }
+        win.after(1, step)
+        return none
+    }
+    step()
+    return proc() { stopped := true }
+}
