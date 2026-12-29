@@ -23,6 +23,7 @@ once, other programs when they are started the next time.
 | `keys.omg` | what keys are called: Ctrl+Shift+Left is Strg+Umschalt+Links |
 | `places.omg` | what the places of time zones are called: Europe/Vienna is Wien, Österreich |
 | `errors.omg` | what an error of the system means: "No space left on device" is "the disk is full" |
+| `heard.omg` | finds what a command or a service said in English in a table, and shows it in the language of the user |
 | `keyboards.omg` | what keyboards are called: German (Switzerland) is Deutsch (Schweiz) |
 | `collect.omg` | finds the texts in the programs, for those who translate |
 | `make_formats.omg` | makes `data/CODE.txt` and `data/places` from Unicode's CLDR |
@@ -62,6 +63,11 @@ say.sentence(why)                                 # capital in front, full stop 
   table at the top of a file holds the English ones.
 - An error is shown with `errors.told(e)` or, as a sentence, `errors.sentence(e)`,
   never with `f"{e}"`: people read what it means, not what the call was named.
+- A window that shows what a command or a service of ours said has a table of its
+  sentences with their gaps, and shows them with `heard.shown(text, WHY)`: see
+  `tools/print/lib/choose.omg`, `tools/scan/lib/dialog.omg` and
+  `tools/folders/window/texts.omg`. A new sentence there gets a line in the table; the
+  suite `lang` finds lines whose sentence is not said any more.
 - What programs write into files, what they read, and what goes to a
   terminal stays in English. A program that does something as root for a window
   (`omg-sticks`, `omg-backup`, `omg-update`, `omg-disk`, with `--talk`) answers in the

@@ -25,7 +25,7 @@ what the guides do not say.
    `collect.omg --check` and the suite `lang` find what is left. Never build a
    sentence out of pieces: `say.fill("Copy {1} to {2}", [...])`. A word with
    two meanings: `say.meant("of a stick", "Format")`. An error of the system is
-   shown with `tools/lang/errors.omg`, never with `f"{e}"`.
+   shown with `tools/lang/errors.omg`, never with `f"{e}"`, and what a command or a service said with `tools/lang/heard.omg`.
 2. Every control has a name. A line that changes by itself has the role
    `status` and a short form in `news`; a warning has the role `alert`; pages
    that take turns have the role `region` and a name; a list says with `empty`
@@ -45,7 +45,8 @@ what the guides do not say.
   commands; the guides about the network, programming and the system; the page
   about the film player; the installer without a window; the report that "First try" writes on a stick,
   because it goes to whoever works on OMG OS; what is wrong with a Wi-Fi adapter where only its
-  driver's author can do something about it (the window says that it is English); the
+  driver's author can do something about it (the window says that it is English); why a disk of Windows or Linux cannot
+  be read, where that is rare (`not supported: …` in `tools/os/foreign`); what a printer says in its own words; the
   two menus at the start that choose between systems (they show only when somebody holds a key, and the one of the BIOS
   has no letters but those of ASCII); errors inside TLS.
 - The screen that asks for the password of an encrypted disk speaks all languages
