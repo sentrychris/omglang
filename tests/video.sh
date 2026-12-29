@@ -78,6 +78,14 @@ want=$(tr -d '\r' < tests/video/bframes.h264.frames)
 assert_eq "a raw stream with B pictures comes out in the order it is shown" "$want" \
     "$(frames_of "$TMPDIR_TEST/mp4info" tests/video/bframes.h264 --frames)"
 
+# Files of 50 bytes that ask for all the memory there is: pictures of 64000
+# x 64000, and 999 pictures that are kept.
+said_of() { (ulimit -v 3000000 2>/dev/null; "$TMPDIR_TEST/mp4info" "$1" --frames 2>&1) | tr -d '\r' | tail -n 1; }
+printf '\x00\x00\x00\x01\x67\x42\x00\x33\xda\x00\x0f\xa0\x00\x1f\x41\x90\x00\x00\x00\x01\x68\xce\x38\x80\x00\x00\x00\x01\x65\x88\x84\x93\xc0\x00\x00\x00\x01\x41\x9a\x22\x00\x00\x03\x03\xd0\x90\x06' > "$TMPDIR_TEST/huge.h264"
+printf '\x00\x00\x00\x01\x67\x42\x00\x33\xd8\x03\xe8\x10\x99\x00\x00\x00\x01\x68\xce\x38\x80\x00\x00\x00\x01\x65\x88\x84\x93\xc0\x00\x00\x00\x01\x41\x9a\x22\x11\x80' > "$TMPDIR_TEST/many.h264"
+assert_eq "a picture of 64000x64000 in 47 bytes is not made room for" "RuntimeError: h264: a picture of 64000x64000" "$(said_of "$TMPDIR_TEST/huge.h264")"
+assert_eq "... nor are 999 pictures that are kept" "RuntimeError: h264: a film that keeps 999 pictures" "$(said_of "$TMPDIR_TEST/many.h264")"
+
 # === VP8 and VP9 ==============================================================
 section "Video: VP8 and VP9 decoders (tools/video/vp8.omg, vp9.omg)"
 
