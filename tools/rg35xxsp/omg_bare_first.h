@@ -218,6 +218,8 @@ static long bare_number(const char *path) {
     return v;
 }
 
+static long bare_megahertz(void) { return bare_number("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") / 1000; }
+
 /* The warmest of the processor's sensors, in degrees; 0: not known. */
 static long bare_heat(void) {
     char path[] = "/sys/class/thermal/thermal_zone0/temp";
@@ -238,7 +240,7 @@ static void bare_say_cost(int64_t wall) {
                  (long long)(bare_cost.work / bare_cost.frames), (long long)bare_cost.work_most, (long long)bare_cost.over,
                  (long long)bare_cost.card, (long long)bare_cost.card_most, bare_cost.late,
                  (long long)(bare_snd.breaks - bare_cost.dry),
-                 bare_number("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") / 1000, bare_heat());
+                 bare_megahertz(), bare_heat());
     bare_cost.work = bare_cost.work_most = bare_cost.card = bare_cost.card_most = bare_cost.over = 0;
     bare_cost.frames = bare_cost.late = 0;
     bare_cost.dry = bare_snd.breaks;
@@ -270,6 +272,12 @@ static void bare_note_frame(int w) {
     bare_cost.last_wall = bare_us();
     bare_cost.last_took = bare_files.took;
     bare_cost.last_files = bare_files.cpu;
+}
+
+/* So long the program slept: no picture was late because of that. */
+static void bare_cost_skip(int64_t us) {
+    bare_cost.begin += us;
+    bare_cost.last_wall += us;
 }
 
 static int bare_boot_number(void) {

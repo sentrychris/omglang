@@ -53,6 +53,8 @@ static void bare_say(const char *fmt, ...) {
     va_end(ap);
 }
 
+static long bare_megahertz(void);
+
 static int64_t bare_us(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -98,6 +100,7 @@ static void bare_show_buffer(BareBuffer *b);
 static void bare_close_screen(void);
 static void bare_brightness(int percent);
 static void bare_light(int on);
+static void bare_screen(int on);                /* the panel and all that makes its picture; back when it shows one */
 static void bare_open_mixer(void);
 static void bare_set_volume(int step);          /* 0 to 10 */
 static int bare_open_pcm(int rate, int channels);
@@ -143,6 +146,7 @@ static void bare_line(uint32_t *out, const uint32_t *in, const BareSteps *x) {
 
 static void bare_hud(uint32_t *mem, int stride);
 static void bare_note_frame(int w);
+static void bare_cost_skip(int64_t us);
 static void bare_read_cmdline(void);
 static int bare_option(const char *name, char *to, size_t room);
 static void bare_ask_screen(void);
@@ -242,10 +246,6 @@ static struct {
 
 #define BARE_MAX_INPUTS 16
 #define BARE_QUEUE 64
-#ifndef BARE_LEFT_ALONE                          /* a test does not wait that long */
-#define BARE_LEFT_ALONE 600                     /* seconds without a button until it is dark */
-#define BARE_DARK 600                           /* and from then until it is off */
-#endif
 
 static struct {
     int fd[BARE_MAX_INPUTS], count;
@@ -383,41 +383,7 @@ static void bare_key(int code, int down) {
     bare_push(down, name);
 }
 
-/* The lid is closed, or nobody has pressed a button for ten minutes: dark, quiet and
- * waiting, so the battery lasts. After ten more, or with the power key while the lid
- * is closed, the program is asked to end, which saves the game. With the lid open any
- * button goes on, and does nothing else. */
-static void bare_wait_dark(void) {
-    bare_light(0);
-    int sound = bare_snd.open && !bare_snd.paused;
-    if (sound) bare_stop_pcm();
-    int64_t begin = bare_us();
-    int off = 0, on = 0;
-    while (!on && !off) {
-        struct pollfd p[BARE_MAX_INPUTS];
-        for (int i = 0; i < bare_in.count; i++) p[i] = (struct pollfd){ .fd = bare_in.fd[i], .events = POLLIN };
-        poll(p, (nfds_t)bare_in.count, 1000);
-        for (int i = 0; i < bare_in.count; i++) {
-            struct input_event ev;
-            while (read(bare_in.fd[i], &ev, sizeof ev) == (ssize_t)sizeof ev) {
-                if (ev.type == EV_SW && ev.code == SW_LID) {
-                    if (bare_in.lid && !ev.value) on = 1;
-                    bare_in.lid = ev.value;
-                }
-                if (ev.type == EV_KEY && ev.value == 0) bare_key(ev.code, 0);
-                if (ev.type != EV_KEY || ev.value != 1) continue;
-                if (!bare_in.lid) on = 1;
-                else if (ev.code == KEY_POWER) off = 1;
-                if (ev.code == BTN_MODE) bare_in.used = 1;      /* no menu when it is let go */
-            }
-        }
-        if (bare_us() - begin > BARE_DARK * 1000000LL) off = !on;
-    }
-    bare_in.touched = bare_us();
-    if (off) bare_push(-1, NULL);
-    if (sound) bare_start_pcm();
-    bare_light(1);
-}
+#include "omg_bare_rest.h"
 
 static void bare_read_inputs(void) {
     int was = bare_in.lid;
@@ -466,6 +432,7 @@ static Value omg_builtin_window_open(Value t, Value w, Value h) {
     if (!bare_open_screen()) omg_panic("ValueError", "window_open: there is no screen");
     bare_open_inputs();
     bare_ask_screen();
+    bare_put(BARE_SPEED, "performance");            /* if it stopped while it slept */
     if (pthread_create(&bare.thread, NULL, bare_show, NULL) != 0) omg_panic("ValueError", "window_open: no second thread");
     bare_open_mixer();
     bare.open = 1;
