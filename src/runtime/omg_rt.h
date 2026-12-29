@@ -498,7 +498,7 @@ static int omg_frame_top = 0;
 /* Calls deeper than OMG_MAX_FRAMES are counted here instead of being
  * recorded, so each pop still pairs with its own push and the recorded
  * frames are intact once the recursion unwinds. Only tracebacks care,
- * and they print the outermost OMG_MAX_FRAMES frames. */
+ * and they only say how many there are. */
 static int omg_frame_dropped = 0;
 
 static inline void omg_frame_push(const char *name, uint32_t fi, uint32_t ln) {
@@ -613,6 +613,10 @@ static void omg_trail_note(const OmgStr *full, int depth) {
     omg_trail.of = full;
 }
 
+/* Of many calls a traceback shows this many of the outermost and as many of the
+ * innermost, and says how many there are between them. As in the other runtimes. */
+#define OMG_TRACE_ENDS 20
+
 static void omg_emit_traceback(const char *fullmsg) {
     omg_err_text("Traceback (most recent call last):\n");
     /* Top-level entry: where main called the outermost frame from. */
@@ -622,9 +626,19 @@ static void omg_emit_traceback(const char *fullmsg) {
     }
     /* Each intermediate frame's call site sits inside the previous
      * frame's function; name it accordingly. */
+    /* The calls that were too deep to be recorded are the innermost. */
+    int tail = omg_frame_top;
+    if (omg_frame_dropped == 0) tail -= OMG_TRACE_ENDS - (omg_again ? 0 : 1);
     for (int i = 1; i < omg_frame_top; i++) {
         const OmgFrame *f = &omg_frame_stack[i];
-        omg_trace_line(f->call_file_idx, f->call_line, omg_frame_stack[i - 1].name);
+        if (i < OMG_TRACE_ENDS || i >= tail) {
+            omg_trace_line(f->call_file_idx, f->call_line, omg_frame_stack[i - 1].name);
+        } else if (i == OMG_TRACE_ENDS) {
+            int more = tail - OMG_TRACE_ENDS + omg_frame_dropped;
+            char text[48];
+            snprintf(text, sizeof(text), "  ... %d more call%s ...\n", more, more == 1 ? "" : "s");
+            omg_err_text(text);
+        }
     }
     /* Error site: pc -> omg_current_*, function is whichever frame
      * we're currently inside (or top-level for zero-frame errors). */
