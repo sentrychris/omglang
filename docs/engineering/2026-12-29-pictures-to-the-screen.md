@@ -138,12 +138,32 @@ one processor 42 ms at 3840x2160. Two things changed:
   colours of each row once, not for every row of the screen: 24 ms in place of 42.
 - Up to three more processes do part of the rows ([painters.omg](../../tools/apps/films/painters.omg)).
 
+## Films larger than HD (G59)
+
+Measured later the same day, on the same kind of machine. Two copies less for each picture:
+
+- A window with two spare pictures lends the server one. The server puts the screen together from
+  the program's memory, where it had made a copy first, and leaves out a picture when a newer
+  one has come already.
+- The process that decodes writes large pictures into memory that the helpers read as well. They
+  went through a pipe before, 12 MB for each of 3840x2160.
+
+Pictures shown in a second, the best of two or three runs, the versions taking turns:
+
+| Film | Screen | Before | Now |
+| --- | --- | --- | --- |
+| 3840x2160, 24 a second | 3840x2160 | 17 | 23, all but a few |
+| 3840x2160, 24 a second | 1920x1080 | 16 | 24, all of them |
+| 1920x1080, 60 a second | 3840x2160 | 29 | 34 |
+| 1920x1080, 60 a second | 1920x1080 | 59 | 60, all of them |
+
+What a picture costs at 3840x2160, in ms of processor time: the program 18 to 27 before and 10 to 11
+now, the server 19 to 21 before and 8 to 9 now.
+
 ## What follows
 
-- A film that is itself 3840x2160 (G59 in the backlog). Decoding it, with nothing else to do, gives
-  31 pictures a second on all four processors, and 12 MB for each go through a pipe.
-- The server needs 19 ms for a picture of this size. It compares it with the last one, so
-  that only what changed goes to the graphics card.
+- A film with 60 pictures a second still loses half of them at 3840x2160. The decoder, the
+  helpers and the server share four processors, and each picture has 32 MB when it is shown.
 - Programs that open their window with `window_open`, without the toolkit, still send
   their pictures through the socket.
 - Nobody has seen any of this on a real screen of that size.
