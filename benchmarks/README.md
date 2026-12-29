@@ -126,6 +126,7 @@ program spends its time on:
 | `matmul` | nested lists of Floats |
 | `nbody` | Float arithmetic on dict fields |
 | `dicts` | string keys: insert, look up, delete |
+| `words` | counting and grouping with `??`, defaults for options |
 | `strings` | building, joining, splitting, scanning text |
 | `sort` | calling a closure (`std/list`) |
 | `objects` | class instances and virtual calls |
