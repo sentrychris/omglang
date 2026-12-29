@@ -94,7 +94,7 @@ its page says how to install it from here. For Neovim, Emacs, Helix and others t
 | `omg --build` (make an executable)           | ✓, nothing needed | ✓, nothing needed | ✓, nothing needed; on Intel through a C compiler |
 | Build for the other system (`--target`)      | ✓ | ✓ | ✓ |
 | Raw-mode keyboard input (`stdin_set_raw`, `stdin_read_key`), so the games run | ✓ | ✓ | ✓ |
-| Pseudo-terminals and `fork` (`pty_*`, `fork`) | ✓ | raise a catchable `ValueError` | ✓ |
+| Pseudo-terminals (`pty_*`) | ✓ | raise a catchable `ProcessError` | ✓ |
 | Native C FFI (`ffi_*`, `std/ffi`)            | ✓, with the C library of the system | ✓ (`bin\omg.exe`, `--build`, `--target c`) | ✓ |
 
 CI builds and tests all three, on Linux and Windows on machines that have no compiler
