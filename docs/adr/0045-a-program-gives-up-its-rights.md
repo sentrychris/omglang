@@ -57,4 +57,6 @@ Windows that is always so.
   94, and 300,000 `file_read` of 100 bytes 60 ms instead of 53: 6 to 20 ns a call. Linux and OMG OS
   both remember which numbers are always allowed. On OMG OS it has not been measured.
 - macOS has one set of rules that comes near ("pure-computation"), which Apple calls deprecated and
-  uses itself. It does not say anything about memory that can be run.
+  uses itself. It says nothing about memory that can be run. On GitHub's Mac it also left accepting
+  at a socket that listens already, a new pair of sockets, opening a folder (nothing in it could
+  be opened or listed), the space on a disk and the program's own limits.
