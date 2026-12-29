@@ -25,7 +25,9 @@ instructions of ARM in their place.
 
 - Sixteen registers of ARM stand for the sixteen of x86-64, three more are for
   in between. ARM has 31, so an address with an offset or a number of
-  64 bits always has a place to be made in.
+  64 bits always has a place to be made in. Since 2026-12-29 five others are used
+  as well: one for where global data is, one for the lower part of a frame, three
+  for variables of loops.
 - The stack of the program is x20, not `sp`.
 - The return address goes on the stack at the start of what is called. A frame
   is what it is on x86-64, and with it `try`, tracebacks, the profiler and the
@@ -53,7 +55,7 @@ instructions of ARM in their place.
 - **The price** is code that is not what one would write for ARM: an operation
   on memory is a load, the operation and a store; two registers where ARM would
   let three. The pairs that come up most (pushes, frames, a move before an
-  operation) are put together again.
+  operation, two loads side by side) are put together again.
 - **LLVM or a C compiler** would write better code, and be the thing that has to
   be installed.
 
