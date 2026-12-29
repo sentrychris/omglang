@@ -247,6 +247,29 @@ The 13 were chosen from 170 as above: of 928 mistakes in `heif.omg` and `heic.om
 the 170, and the 13 notice all of those. The others change nothing, or only for damaged files;
 for four of them `heic_test.omg` has checks of its own.
 
+## AVIF photos
+
+`avif/` has 16 small AVIF files, and `sums.txt` for each its size and a sum of its pixels, and the same of the small
+copy in it, or of the photo where there is none. `make.py FOLDER SEED HOW_MANY` writes such files at random, with
+libaom through ffmpeg and the boxes of `../heic/make.py`: black and white, 4:2:0, 4:2:2 and 4:4:4, 8, 10 and 12 bits,
+the formulas for colours that AVIF allows (also green, blue and red without loss), with transparency, also already
+multiplied into the colours, grids, turned, mirrored, cut, with a small copy. `layers.avif` and `progressive.avif` hold several pictures of one photo, one
+better than the other. They are from the encoder of libavif, `avifenc`.
+
+186 photos at random were compared with those of libavif 1.0.4 (`avifdec -d 16 -u nearest`, turned and cut by the
+script that compared them, since avifdec does not). Those of 8 bits were at most 1 of 255 away, those of 10 and 12
+bits at most 3, because OMG makes 8 bits of the samples before it works out the colours. In one photo that is
+almost transparent and has its colours multiplied already, the difference was 5. With `-d 8` avifdec takes a faster
+way that is less exact, up to 20 of 255. By default it also mixes the colours of neighbours where there are fewer
+than pixels; OMG takes the nearest, as in films. Not compared, because avifdec does something else or refuses them:
+photos put together from others lying over each other, photos with a colour profile and those whose colours go
+further than those of screens. The checks of HEIC cover that code.
+
+The 16 were chosen from 300 as above: of 1,100 mistakes in `avif.omg`, `photos.omg`, `heif.omg` and the part of `colour.omg` that photos
+use, 845 changed one of the 300, and the 16 notice all of those. The others change nothing, or only for damaged
+files, or for what is in HEIC files only, of which the 13 in `heic/` see more. `avif_test --broken SEED FILES FILE...` damages files; 9,000 ended with a
+picture or with an error that the reader knows.
+
 ## Matroska files at random
 
 `mkv/make.py FOLDER FROM TO` writes Matroska files that use what the format allows, and

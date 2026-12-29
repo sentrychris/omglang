@@ -763,6 +763,27 @@ What comes out is the same to the bit. After a jump all copies stop in the middl
 the same empty books again. A copy that finds one of the others gone ends, and the player goes on with
 one process.
 
+### Photos: AVIF
+
+Many web sites send photos as AVIF files: one picture of AV1, or a grid of them, in the boxes of
+an MP4 file. `tools/draw/heif.omg` reads the boxes, `tools/video/avif.omg` makes the picture, and
+[OMG Pictures](../tools/apps/pictures/README.md) shows it:
+
+```omg
+import "avif.omg" as avif
+import "../draw/heif.omg" as heif
+
+alloc im := avif.decode(bytes, 0)        # [width, height, red, green, blue, alpha, red...]
+alloc small := avif.decode(bytes, 96)    # a small copy that is in the file will do, if it has 96 pixels
+emit heif.kind_of(bytes)                 # "AVIF", "HEIC" or "": the first bytes are enough
+```
+
+It knows all ways to store colours, also as green, blue and red without loss, 8, 10 and 12 bits, grids,
+alpha, and pictures that come in several layers, and it turns, mirrors and cuts as the file asks for. Of a file
+with a film in it, it shows the picture that stands for the film. A photo of 4000x3000 takes 1.3 seconds on one
+processor, one that is busy with other things. What it has in common with [HEIC files](#photos-heic) is in
+`tools/video/photos.omg`.
+
 ## Decoding H.265
 
 `tools/video/h265.omg` decodes H.265, which is also called HEVC: iPhones and many other
@@ -837,7 +858,8 @@ alloc f := heif.File(bytes)
 emit f.w, f.h, f.camera()                # without unpacking anything
 ```
 
-It puts grids and overlays together, does the turning, mirroring and cutting that the file
+It puts grids and overlays together ([`photos.omg`](../tools/video/photos.omg) does that for both kinds
+of files), does the turning, mirroring and cutting that the file
 asks for, reads alpha, and shows wide colours and HDR as a usual screen can. Of the
 photos of phones that it was tried with, all came out as from libheif, which is what Linux
 programs use, but for one or two of 255 steps. OMG Pictures shows such files with a program
@@ -857,6 +879,7 @@ of its size. `tools/video/colour.omg` makes the red, green and blue of it:
 | `choose_for(info)` | Take the formula that the film names: BT.709 for HD, BT.601 for older television, and some rarer ones. If it names none, BT.709 from 1280 columns or 577 rows on, as other players take it. |
 | `show(y, u, v, stride, x, y0, w, h, out, ow, oh)` | The part `w` x `h` at (`x`, `y0`) of a picture in any other size, as a byte list with blue, green, red and 0 for each pixel, which is how window servers take it. |
 | `show_whole(b, w, h, out, ow, oh)` | The same for all of a picture whose planes follow one another in one byte list. |
+| `show_planes(y, u, v, line, line2, ssx, ssy, w, h, out)` | All of a picture in its own size, which may have more colours than others: half as many as pixels only across, or as many. |
 | `numbers(...)` | The same without another size, as `window_draw` takes it. |
 
 A smaller picture is made of the means of what lies in each pixel, a larger one by

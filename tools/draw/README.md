@@ -21,7 +21,7 @@ of the OMG desktop. It needs nothing but OMG: no C, no system library.
 | [`symbols.omg`](symbols.omg) | Pointers and the marks of a window's buttons, sharp at every scale |
 | [`image.omg`](image.omg) | Reads PNG, JPEG, GIF and WebP files, animated GIFs too (`Film`), turns photographs as the camera was held (`upright`), and scales pictures |
 | [`jpeg.omg`](jpeg.omg), [`webp.omg`](webp.omg), [`vp8.omg`](vp8.omg) | What it reads JPEG and WebP files with. `jpeg.eighth` gives a large picture at an eighth of its size, without needing the memory for all of it; `vp8.omg` is also half of the [decoder for films](../../docs/10-video.md#decoding-vp8) in VP8 |
-| [`heif.omg`](heif.omg) | The boxes of HEIC files, the photos of many phones: what is in them and where. [`tools/video/heic.omg`](../../docs/10-video.md#photos-heic) unpacks the pictures, and OMG does not come with it built |
+| [`heif.omg`](heif.omg) | The boxes of AVIF files, the photos of many web sites, and of HEIC files, those of many phones: what is in them and where. [`tools/video/avif.omg`](../../docs/10-video.md#photos-avif) and [`heic.omg`](../../docs/10-video.md#photos-heic) there unpack the pictures, and OMG does not come with the second one built |
 | [`svg.omg`](svg.omg) | Reads and draws SVG |
 | [`path.omg`](path.omg) | Outlines as SVG writes them: curves, strokes, dashes, how long they are, and from there to pixels |
 | [`layer.omg`](layer.omg) | Pictures with colours in fractions and their own see-through parts: gradients, patterns, blurring, mixing |
