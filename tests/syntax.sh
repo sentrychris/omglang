@@ -429,6 +429,21 @@ assert_eq "an error in --eval" "  1:10 | emit 1 + )" \
 assert_eq "an error in the REPL" "  hint: ':=' gives a variable a value, '==' compares" \
     "$(printf 'x = 1\n' | "$OMG_NATIVE" 2>&1 | tr -d '\r' | grep hint)"
 
+section "Syntax: a byte order mark"
+
+# Some editors on Windows put one in front of every text.
+marked="$TMPDIR_TEST/marked.omg"
+printf '\357\273\277;;;omg\nemit "one"\n' > "$marked"
+assert_stdout "in front of the first line" "one" "$OMG_NATIVE" "$marked"
+assert_stdout "on the interpreter" "one" "$OMG_NATIVE" --vm "$marked"
+"$OMG_NATIVE" --fmt "$marked" > /dev/null 2>&1
+assert_stdout "after omg --fmt" "one" "$OMG_NATIVE" "$marked"
+printf '\357\273\277emit "one" 2\n' > "$marked"
+assert_eq "columns are counted without it" "  1:12" "$("$OMG_NATIVE" "$marked" 2>&1 | sed -n '2s/ |.*//p')"
+printf 'emit "\357\273\277" == "\\u{FEFF}"\nemit 1 \357\273\277\n' > "$marked"
+assert_eq "anywhere else it is a character like others" "SyntaxError: Unexpected character" \
+    "$("$OMG_NATIVE" "$marked" 2>&1 | head -1 | cut -c1-33)"
+
 section "Syntax: hints for people who know another language"
 
 # In tests/fixtures/hints.txt what they write, and below it what they are told: behind
