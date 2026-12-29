@@ -41,6 +41,8 @@ for cyc_target in $(omg_default_target) c; do
         "$("$CYC_W/standing_$cyc_target" 2>&1 | tr -d '\r')"
     [ "$(omg_default_target)" != c ] || break
 done
+assert_eq "and what coroutines hold (VM)" "$(printf '%s: freed\n' $cyc_standing)"$'\n[]' \
+    "$("$OMG_NATIVE" --vm "$CYC_STANDING" 15000 2>&1 | tr -d '\r')"
 
 cyc_webs="[416624, 1240, 5691]"
 "$OMG_NATIVE" --build "$CYC_WEBS" "$CYC_W/webs" >/dev/null 2>&1
