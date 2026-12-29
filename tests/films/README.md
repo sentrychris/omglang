@@ -30,6 +30,9 @@ server.
   that works alone and to one with helpers, and compares every picture: whole films,
   jumps, damaged films, a film whose pictures get another size, and helpers that are
   killed.
+- **From decoded pictures to pixels.** `painters_test.omg`: pictures shown twice as large
+  beside the formula, in parts and at once, and by one, two and four processes, one of which
+  is ended on the way.
 - **The window**, with keys and mouse, and somebody who presses anything in it, 300
   times. After every step it is compared with one that is drawn anew, and the
   colour in its middle must be that of the picture that belongs to the moment.
