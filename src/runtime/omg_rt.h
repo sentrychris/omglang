@@ -5353,11 +5353,26 @@ static char *omg_os_utf8(const wchar_t *w) {
     return s;
 }
 
+/* Attributes, times and size of what is at a path. Of a file that the system
+ * keeps for itself, such as C:/pagefile.sys, only the folder tells. 0 when
+ * there is nothing, or it may not be known. */
+static int omg_attrs_data(const wchar_t *w, WIN32_FILE_ATTRIBUTE_DATA *d) {
+    if (GetFileAttributesExW(w, GetFileExInfoStandard, d)) return 1;
+    WIN32_FIND_DATAW f;
+    HANDLE h = GetLastError() == ERROR_SHARING_VIOLATION ? FindFirstFileW(w, &f) : INVALID_HANDLE_VALUE;
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    FindClose(h);
+    memcpy(d, &f, sizeof *d);           /* it begins with the same */
+    return 1;
+}
+
 /* Attributes of `path`, or INVALID_FILE_ATTRIBUTES. */
 static DWORD omg_os_attrs(const char *path) {
     wchar_t *w = omg_os_wide_path(path);
     if (!w) return INVALID_FILE_ATTRIBUTES;
     DWORD a = GetFileAttributesW(w);
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (a == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_SHARING_VIOLATION && omg_attrs_data(w, &d)) a = d.dwFileAttributes;
     free(w);
     return a;
 }
@@ -5418,6 +5433,20 @@ static int omg_os_link_there(int at, const char *path) {
 }
 #endif
 
+#ifdef _WIN32
+/* The errno of the same kind as an error of Windows. */
+static int omg_win_errno(DWORD e) {
+    static const struct { const char *part; int e; } same[] = {
+        { ".NotFound", ENOENT }, { ".Exists", EEXIST }, { ".Denied", EACCES }, { ".WrongKind", ENOTDIR }, { ".Full", ENOSPC },
+        { ".Busy", EBUSY }, { ".Limit", EMFILE }, { ".Damaged", EIO }, { ".Unsupported", ENOSYS },
+    };
+    for (int i = 0; i < (int)(sizeof same / sizeof same[0]); i++) {
+        if (strcmp(same[i].part, omg_win_part(e)) == 0) return same[i].e;
+    }
+    return EINVAL;
+}
+#endif
+
 /* fopen. `mode` is one of r, w, a, rb, wb, ab, rb+, wb+, and xb and xb+ for
  * a file that must not be there yet; `allowed` the permissions of a file
  * that this makes. */
@@ -5425,23 +5454,28 @@ static FILE *omg_os_fopen(int at, const char *path, const char *mode, int allowe
 #ifdef _WIN32
     if (omg_os_link_there(at, path)) { errno = mode[0] == 'x' ? EEXIST : ELOOP; return NULL; }
     if (!path[0]) { errno = ENOENT; return NULL; }
-    /* Always binary: text mode would rewrite line endings. */
-    const wchar_t *wm = L"rb";
-    if (mode[0] == 'w') wm = strchr(mode, '+') ? L"wb+" : L"wb";
-    else if (mode[0] == 'a') wm = L"ab";
-    else if (strchr(mode, '+')) wm = L"rb+";
+    int plus = strchr(mode, '+') != NULL;
+    DWORD access = mode[0] == 'a' ? FILE_APPEND_DATA : plus ? GENERIC_READ | GENERIC_WRITE : mode[0] == 'r' ? GENERIC_READ : GENERIC_WRITE;
+    DWORD how = mode[0] == 'r' ? OPEN_EXISTING : mode[0] == 'a' ? OPEN_ALWAYS : mode[0] == 'x' ? CREATE_NEW : CREATE_ALWAYS;
     wchar_t *w = omg_os_wide_path(path);
     if (!w) { errno = EINVAL; return NULL; }
-    FILE *fp = NULL;
-    if (mode[0] == 'x') {
-        /* Not every C library here knows fopen's own "x". */
-        int plus = strchr(mode, '+') != NULL;
-        int fd = _wopen(w, (plus ? _O_RDWR : _O_WRONLY) | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
-        if (fd >= 0) fp = _wfdopen(fd, plus ? L"wb+" : L"wb");
-    } else {
-        fp = _wfopen(w, wm);
+    /* Not _wfopen, because others may remove or replace the file meanwhile, and
+     * a program that this one starts does not get it. */
+    HANDLE h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, how, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD e = GetLastError(), a = h == INVALID_HANDLE_VALUE ? GetFileAttributesW(w) : 0;
+    if (h == INVALID_HANDLE_VALUE && e == ERROR_ACCESS_DENIED && how == CREATE_ALWAYS && a != INVALID_FILE_ATTRIBUTES &&
+        !(a & FILE_ATTRIBUTE_DIRECTORY) && (a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) {
+        /* A hidden file cannot be made again, only be emptied. */
+        h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        e = GetLastError();
     }
     free(w);
+    if (h == INVALID_HANDLE_VALUE) { errno = omg_win_errno(e); return NULL; }
+    /* Always binary: text mode would rewrite line endings. */
+    int fd = _open_osfhandle((intptr_t)h, _O_BINARY | _O_NOINHERIT | (mode[0] == 'a' ? _O_APPEND : 0) | (mode[0] == 'r' && !plus ? _O_RDONLY : 0));
+    if (fd < 0) { CloseHandle(h); errno = EMFILE; return NULL; }
+    FILE *fp = _wfdopen(fd, mode[0] == 'a' ? L"ab" : mode[0] == 'r' ? (plus ? L"rb+" : L"rb") : plus ? L"wb+" : L"wb");
+    if (!fp) _close(fd);
     (void)allowed;
     return fp;
 #else
@@ -5490,9 +5524,10 @@ static int omg_os_stat(int at, const char *path, int64_t *size, int64_t *mtime_m
     wchar_t *w = omg_os_wide_path(path);
     if (!w) { errno = EINVAL; return -1; }
     WIN32_FILE_ATTRIBUTE_DATA d;
-    BOOL ok = GetFileAttributesExW(w, GetFileExInfoStandard, &d);
+    int ok = omg_attrs_data(w, &d);
+    if (!ok) errno = omg_win_errno(GetLastError());
     free(w);
-    if (!ok) { errno = ENOENT; return -1; }
+    if (!ok) return -1;
     *size = (int64_t)(((uint64_t)d.nFileSizeHigh << 32) | (uint64_t)d.nFileSizeLow);
     *mtime_ms = omg_os_file_ms(d.ftLastWriteTime);
     return 0;
@@ -5580,7 +5615,7 @@ static int omg_os_info(int from, const char *path, int follow, OmgFileInfo *out)
     if (!w) { errno = EINVAL; return -1; }
     if (omg_os_info_quick(w, out)) { free(w); return 0; }
     WIN32_FILE_ATTRIBUTE_DATA d;
-    int ok = GetFileAttributesExW(w, GetFileExInfoStandard, &d), link = 0;
+    int ok = omg_attrs_data(w, &d), link = 0;
     if (ok && (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
         if (follow) {
             BY_HANDLE_FILE_INFORMATION at;
@@ -5614,8 +5649,7 @@ static int omg_os_info(int from, const char *path, int follow, OmgFileInfo *out)
     DWORD e = GetLastError();
     if (!ok) {
         free(w);
-        errno = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_INVALID_NAME ||
-                e == ERROR_BAD_NETPATH || e == ERROR_BAD_NET_NAME ? ENOENT : EACCES;
+        errno = omg_win_errno(e);
         return -1;
     }
     omg_os_info_put(out, d.dwFileAttributes, link, (int64_t)(((uint64_t)d.nFileSizeHigh << 32) | (uint64_t)d.nFileSizeLow));
@@ -8194,6 +8228,14 @@ static Value omg_builtin_file_truncate(Value h, Value size) {
     if (ok) {
         ok = SetEndOfFile(file);
         DWORD why = GetLastError();
+        if (!ok && why == ERROR_ACCESS_DENIED) {
+            /* A file that was opened to append has the right to do that and no
+             * other, so the same file is opened once more to write. */
+            HANDLE again = ReOpenFile(file, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+            ok = again != INVALID_HANDLE_VALUE && SetFilePointerEx(again, end, NULL, FILE_BEGIN) && SetEndOfFile(again);
+            why = GetLastError();
+            if (again != INVALID_HANDLE_VALUE) CloseHandle(again);
+        }
         SetFilePointerEx(file, was, NULL, FILE_BEGIN);
         SetLastError(why);
     }
@@ -8340,15 +8382,24 @@ static Value omg_builtin_make_dir(Value path) {
 
 /* chmod(path, mode) — set a file's permission bits (0o755 is 493). The
  * native back end writes executables itself and has to mark them
- * runnable. Windows has no such bits, so there it only checks that the
- * file exists. */
+ * runnable. Windows has one of these bits: may the file be written? A folder
+ * that is read-only means something else there, so it stays as it is. */
 static Value omg_builtin_chmod(Value path, Value mode) {
     if (mode.tag != OMG_INT) omg_panic("TypeError", "chmod() expects (path, int)");
     int at;
     const char *full = omg_path_arg(path, &at, "chmod() expects (path, int)");
 #ifdef _WIN32
-    if (!omg_os_exists(at, full)) {
+    DWORD a = omg_os_attrs(full);
+    if (a == INVALID_FILE_ATTRIBUTES) {
         omg_panicf("FileError.NotFound", "cannot chmod '%s': no such file", full);
+    }
+    DWORD wanted = mode.v.i & 0200 ? a & ~(DWORD)FILE_ATTRIBUTE_READONLY : a | FILE_ATTRIBUTE_READONLY;
+    if (wanted != a && !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+        wchar_t *w = omg_os_wide_path(full);
+        BOOL ok = w && SetFileAttributesW(w, wanted);
+        DWORD err = GetLastError();
+        free(w);
+        if (!ok) omg_fail_win("FileError", err, "cannot chmod '%s'", full);
     }
 #else
 #ifndef __linux__
@@ -8365,6 +8416,58 @@ static Value omg_builtin_chmod(Value path, Value mode) {
 #endif
     return omg_bool(1);
 }
+
+#ifdef _WIN32
+/* Change a file through a handle that may delete it, whoever has it open and
+ * also when it is read-only: Windows can do that from version 1809 of Windows 10
+ * on, and on its own disks (NTFS). */
+static int omg_change_open(const wchar_t *w, int what, void *data, DWORD size) {
+    HANDLE h = CreateFileW(w, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    BOOL ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)what, data, size);
+    CloseHandle(h);
+    return ok != 0;
+}
+
+/* DeleteFileW, or RemoveDirectoryW for a folder and a link to one. A file that
+ * is read-only goes too, as elsewhere. Returns 0 or the error. */
+static DWORD omg_delete(const wchar_t *w, int folder) {
+    if (folder ? RemoveDirectoryW(w) : DeleteFileW(w)) return 0;
+    DWORD err = GetLastError(), a = GetFileAttributesW(w);
+    if (err != ERROR_ACCESS_DENIED || a == INVALID_FILE_ATTRIBUTES ||
+        (a & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY)) != FILE_ATTRIBUTE_READONLY) return err;
+    ULONG how = 19;                 /* delete it, also when open, also when read-only */
+    if (omg_change_open(w, 21 /* FileDispositionInfoEx */, &how, sizeof how)) return 0;
+    if (!SetFileAttributesW(w, a & ~(DWORD)FILE_ATTRIBUTE_READONLY)) return err;
+    if (DeleteFileW(w)) return 0;
+    SetFileAttributesW(w, a);
+    return err;
+}
+
+/* MoveFileExW, which replaces a file by a file. That is refused when somebody
+ * has the old file open, or when it may not be written; elsewhere neither
+ * matters. Returns 0 or the error. */
+static DWORD omg_move(const wchar_t *wold, const wchar_t *wnew) {
+    if (MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING)) return 0;
+    DWORD err = GetLastError(), there = GetFileAttributesW(wnew);
+    if (err != ERROR_ACCESS_DENIED || there == INVALID_FILE_ATTRIBUTES || (there & FILE_ATTRIBUTE_DIRECTORY)) return err;
+    typedef struct { DWORD how; HANDLE folder; DWORD bytes; wchar_t name[1]; } Rename;     /* FILE_RENAME_INFO */
+    size_t n = wcslen(wnew) * sizeof(wchar_t), size = sizeof(Rename) + n;
+    Rename *r = (Rename *)calloc(1, size);
+    if (!r) return err;
+    r->how = 67;                    /* replace it, also when open, also when read-only */
+    r->bytes = (DWORD)n;
+    memcpy(r->name, wnew, n);
+    int done = omg_change_open(wold, 22 /* FileRenameInfoEx */, r, (DWORD)size);
+    free(r);
+    if (done) return 0;
+    if (!(there & FILE_ATTRIBUTE_READONLY) || !SetFileAttributesW(wnew, there & ~(DWORD)FILE_ATTRIBUTE_READONLY)) return err;
+    if (MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING)) return 0;
+    SetFileAttributesW(wnew, there);
+    return err;
+}
+#endif
 
 /* file_remove(path) takes away a file or a link, whatever that leads
  * to, and remove_dir(path) a directory with nothing in it. */
@@ -8386,10 +8489,9 @@ static Value omg_remove(Value path, int dir) {
         free(w);
         omg_panicf("FileError.WrongKind", "cannot remove '%s': not a directory", full);
     }
-    BOOL ok = dir || dir_link ? RemoveDirectoryW(w) : DeleteFileW(w);
-    DWORD err = ok ? 0 : GetLastError();
+    DWORD err = omg_delete(w, dir || dir_link);
     free(w);
-    if (!ok) {
+    if (err) {
         /* For a folder it says no more than that access is denied. */
         if (err == ERROR_ACCESS_DENIED && !dir && omg_os_is_dir(at, full)) err = 336;
         omg_fail_win("FileError", err, "cannot remove '%s'", full);
@@ -8428,7 +8530,7 @@ static Value omg_builtin_file_rename(Value old_path, Value new_path) {
     DWORD there = folder ? omg_os_attrs(full_new) : INVALID_FILE_ATTRIBUTES;
     DWORD err = 0;
     if (there != INVALID_FILE_ATTRIBUTES && !(there & FILE_ATTRIBUTE_DIRECTORY)) err = ERROR_DIRECTORY;
-    else if (!MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING)) err = omg_place_why(full_new, GetLastError());
+    else if ((err = omg_move(wold, wnew)) != 0) err = omg_place_why(full_new, err);
     if ((err == ERROR_ACCESS_DENIED || err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) && omg_real_dir(full_new)) {
         if (!folder) {
             if (omg_os_attrs(full_old) != INVALID_FILE_ATTRIBUTES) err = 336;       /* ERROR_DIRECTORY_NOT_SUPPORTED */
