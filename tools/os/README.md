@@ -238,7 +238,9 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/virtio_rng.omg`](kernel/virtio_rng.omg) | Random numbers from the host of a virtual machine, taken in once at the start |
 | [`tools/os/kernel/xhci.omg`](kernel/xhci.omg) | USB controllers (xHCI): starting them, taking them over from the firmware, their rings and ports |
 | [`tools/os/kernel/usb_old.omg`](kernel/usb_old.omg) | USB controllers from before xHCI: an xHCI controller in software in front of them, so that the drivers of the devices need not know. Cuts transfers into pieces, gives devices their addresses, and shares out the time for interrupts |
+| [`tools/os/kernel/old_iso.omg`](kernel/old_iso.omg) | Isochronous transfers on these: the moment for each packet of sound or of a webcam, and what became of it |
 | [`tools/os/kernel/ehci.omg`](kernel/ehci.omg) | EHCI, for fast devices, and for slow ones behind a hub that translates |
+| [`tools/os/kernel/ehci_iso.omg`](kernel/ehci_iso.omg) | Their rows in EHCI's lists, also for slow devices behind a hub that translates |
 | [`tools/os/kernel/ohci.omg`](kernel/ohci.omg) | OHCI, for slow devices, beside EHCI in PCs with a chipset from AMD, ATI or NVIDIA |
 | [`tools/os/kernel/uhci.omg`](kernel/uhci.omg) | UHCI, for slow devices, beside EHCI in PCs with a chipset from VIA, or from Intel before 2009 |
 | [`tools/os/kernel/usb.omg`](kernel/usb.omg) | USB devices: the task `sys/usbd` finds them, also behind hubs, gives them an address, asks what they are, and notices when they are unplugged |
@@ -685,7 +687,7 @@ The kernel answers these Linux system calls:
 
 #### Headsets and Loudspeakers on USB
 
-A headset, a loudspeaker or an adapter with a socket for headphones can be plugged in and pulled out while the system runs. It has to be on an xHCI controller ([older ones](#usb-controllers) have no sound yet), directly or behind a hub, and to follow USB Audio 1.0, as nearly all headsets do, or 2.0. `lsusb` says `sound` when it is used, and `not used` when it is not. On a whole system the sound [goes there by itself](../desktop/sound/README.md#several-sound-cards), and back when it is pulled out. The microphone of a headset belongs to the same card. One that stands alone, or that of a camera, is a card that can only record; `/proc/asound/cards` says so.
+A headset, a loudspeaker or an adapter with a socket for headphones can be plugged in and pulled out while the system runs, on [any controller](#usb-controllers), directly or behind a hub. It has to follow USB Audio 1.0, as nearly all headsets do, or 2.0. `lsusb` says `sound` when it is used, and `not used` when it is not. On a whole system the sound [goes there by itself](../desktop/sound/README.md#several-sound-cards), and back when it is pulled out. The microphone of a headset belongs to the same card. One that stands alone, or that of a camera, is a card that can only record; `/proc/asound/cards` says so.
 
 The driver takes the setting of a device that is nearest to 48,000 frames a second of 16-bit stereo. When a device has other rates only, or more bits or channels, it makes what the device wants. If the device's clock is not the computer's, the device says how much it wants and gets that.
 
@@ -706,9 +708,9 @@ Computers since about 2012 have an xHCI controller, which takes devices of every
 | OHCI | slow ones: keyboards, mice | beside EHCI in PCs with a chipset from AMD, ATI or NVIDIA |
 | UHCI | slow ones | beside EHCI in PCs with a chipset from VIA, or from Intel before 2009 |
 
-What does not work on the older three yet: sound, and any device that has to have its data at a fixed time. The keys on a headset do work. The line `Older USB controllers` in the kernel's messages says how many there are. They are asked a hundred times a second what is new, and whenever somebody waits, so they need no interrupt line.
+Sound, microphones and webcams work on the older three as well. They have to have their data at a fixed time, and there is less of it to give away than on xHCI: a device that finds no room any more is refused, and a webcam goes on with a smaller setting. A slow device behind EHCI's translating hub can have packets of 860 bytes in each millisecond, all of them there together. That is enough for a headset, and for the small pictures of a webcam from that time. The line `Older USB controllers` in the kernel's messages says how many there are. They are asked a hundred times a second what is new, and whenever somebody waits, so they need no interrupt line.
 
-**Nobody has tried them in a real computer.** QEMU has all three, and OMG OS starts there from a stick on EHCI. It has no hub that translates. That part was only tried with [a program](../../tests/os/usb_old.omg) that imitates such a hub and the three controllers, loses packets, refuses, stops transfers in the middle and pulls devices out, and says so when a byte is lost, comes twice or is waited for in vain.
+**Nobody has tried them in a real computer.** QEMU has all three. OMG OS starts there from a stick on EHCI, and imitated sound cards and webcams on each of them say that nothing is missing. It has no hub that translates. That part was only tried with [a program](../../tests/os/usb_old.omg) that imitates such a hub and the three controllers, loses packets, refuses, stops transfers in the middle and pulls devices out, and says so when a byte is lost, comes twice or is waited for in vain.
 
 #### Hubs of USB 3
 
@@ -748,7 +750,7 @@ For a USB device that the kernel has no driver for, a program can be the driver.
 It differs from Linux in this:
 
 - A driver of the kernel never gives a device away (`USBDEVFS_DISCONNECT` says `EBUSY`), so keyboards, sticks, network adapters and sound cards are only to be looked at. A device that the kernel uses cannot be reset by a program, and the controller itself, which looks like a hub, cannot be opened.
-- Isochronous transfers, which webcams need, work with a controller for USB 3 only (xHCI), which serves older devices as well. A whole transfer has to fit in 254 records of the controller: 128 packets of 3 KiB do. There are no streams, no `mmap` of memory for transfers, and no device ever sleeps.
+- Isochronous transfers, which webcams need, work with every kind of controller. A whole transfer has to fit in 254 records of the controller: 128 packets of 3 KiB do. There are no streams, no `mmap` of memory for transfers, and no device ever sleeps.
 - The news are only about USB, and only `add` and `remove`.
 
 This was compared with Linux 6.8 on the same machine in QEMU, with a program that imitates a device with USB 2 and with USB 3. **Nobody has tried a real device.**
