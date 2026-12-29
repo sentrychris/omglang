@@ -1,6 +1,6 @@
 # 120. The certificates that the system trusts
 
-2026-12-29. Proposed. Part of L67; asked for by std/tls (L64, ADR 79).
+2026-12-29. Accepted; built. Part of L67; asked for by std/tls (L64, ADR 79).
 
 ## Context
 
@@ -29,7 +29,7 @@ without `refused`. A program need not know of the builtin.
   a chain with. A certificate that merely lies in the system is not in it.
 - **`refused` goes before `trusted`.** It can hold certificates of authorities and of servers.
 - Nobody is asked anything, no window comes up and nothing is fetched from the network.
-- The same certificate can be in a list twice, and one can have run out: who checks a chain looks at its
+- The order means nothing. The same certificate can be in a list twice, and one can have run out: who checks a chain looks at its
   dates anyway.
 - **On Linux and in JavaScript it is a `SystemError.Unsupported`**: on Linux the list is a file, where every
   distribution has its own, and `std/tls` reads it; JavaScript has no way to ask. Not two empty lists,
