@@ -35,8 +35,15 @@ alloc MASK := (1 << 33) - 1
 alloc SECOND := 90000
 alloc MANY := 1024                      # so many pieces are read at once
 alloc PROBE := 12 << 20                 # bytes in which everything has to be said once
-alloc PLACES := 16                      # so many times is looked for jumps of the clock
+alloc PLACES := 16                      # so many times is looked for jumps of the clock,
+alloc MORE_PLACES := 64                 # and in files larger than this, where they are further apart
+alloc LARGE := 256 << 20
 alloc MOST_JUMPS := 500
+alloc MOST_ROWS := 64                   # of a program
+alloc MOST_CHANGES := 1000              # so often a table may say something else until the next jump
+alloc ALL := 1 << 60
+alloc WINDOW := 4 << 20                 # there is a time in so many bytes, or nothing any more
+alloc LONG := 6 * 3600 * SECOND         # so far a time is counted from the one before it
 
 # From a time to a later one, less than nothing if it is an earlier one.
 proc between(a, b) {
@@ -178,6 +185,9 @@ class Parcels {
         self.count := -1               # the number of the last piece
         self.before := none            # what was in it
         self.last := none              # the last time, in microseconds of the film
+        self.sure := false             # and one before it fits to it
+        self.step := 0                 # how long that was
+        self.odd := none               # one that does not fit: [its place, what it says, when it was taken to be]
         self.stream.forget()
         return none
     }
@@ -216,6 +226,9 @@ class File {
         self.part := 0
         self.reference := none         # the row whose times say where in the film we are
         self.hidden := 0               # pieces that only somebody with a key can read
+        self.limit := src.size         # nothing comes behind this place
+        self.patience := 0             # next() returns none after so many bytes without anything, 0: never
+        self.reached := 0              # up to where all was read, in microseconds
         self.queue := []
         self.head := 0
         self.start(0)
@@ -230,6 +243,9 @@ class File {
         for r in self.rows { r.forget() }
         for key in dict_keys(self.tables) { self.tables[key].n := 0 }
         self.part := 0
+        self.changes := 0
+        self.goal := none              # about when that is, if somebody knows it,
+        self.guide := none             # and the row for which it is so
         return none
     }
 
@@ -253,7 +269,8 @@ class File {
             t.b := t.b[size:]
             if size < 12 or s == t.last or sum_of(s) != 0 { continue }
             # only what is true now
-            if s[5] & 1 == 0 { continue }
+            if s[5] & 1 == 0 or self.changes >= MOST_CHANGES { continue }
+            self.changes += 1
             if pid == 0 and s[0] == 0 { self.read_programs(s) } elif s[0] == 2 { self.read_program(pid, s) } else { continue }
             t.last := s
         }
@@ -281,7 +298,7 @@ class File {
             found := {}
             found[same[0]] := self.program
         }
-        for i in 0..8192 { if self.what[i] == 2 { self.what[i] := 0 } }
+        for k in dict_keys(self.programs) { if self.what[int(k)] == 2 { self.what[int(k)] := 0 } }
         self.programs := found
         for k in dict_keys(found) { self.what[int(k)] := 2 }
         return none
@@ -295,7 +312,7 @@ class File {
         if p > end { return none }
         alloc disc := self.step == 192 or name_in(notes(s, 12, p)) == "HDMV"
         alloc found := []
-        loop p + 5 <= end {
+        loop p + 5 <= end and length(found) < MOST_ROWS {
             alloc to := p + 5 + ((s[p + 3] & 15) << 8 | s[p + 4])
             if to > end { break }
             alloc e := entry(s[p], (s[p + 1] & 31) << 8 | s[p + 2], notes(s, p + 5, to), disc)
@@ -315,17 +332,19 @@ class File {
 
     # The table of the program has changed: a row may have another number now.
     proc moved(found, rows) {
-        alloc here := [e.pid for e in found]
-        alloc ours := [r.pid for r in rows]
+        alloc here := {}
+        alloc ours := {}
+        for e in found { here[f"{e.pid}"] := true }
+        for r in rows { ours[f"{r.pid}"] := true }
         for i, r in self.rows {
-            if r.pid in here or not r.pid in ours { continue }
+            if has_key(here, f"{r.pid}") or not has_key(ours, f"{r.pid}") { continue }
             for e in found {
-                if e.pid in ours or e.kind != r.about.kind or e.reader != r.about.reader or e.language != r.about.language { continue }
+                if has_key(ours, f"{e.pid}") or e.kind != r.about.kind or e.reader != r.about.reader or e.language != r.about.language { continue }
                 if self.what[r.pid] == 3 + i { self.what[r.pid] := 0 }
                 r.forget()
                 r.pid := e.pid
                 self.what[e.pid] := 3 + i
-                append(ours, e.pid)
+                ours[f"{e.pid}"] := true
                 break
             }
         }
@@ -336,7 +355,7 @@ class File {
 
     # Reads on. False at the end of the file.
     proc pump(many) {
-        alloc b := self.src.bytes(self.at, self.step * many)
+        alloc b := self.at < self.limit ? self.src.bytes(self.at, self.step * many) : to_bytes([])
         alloc n := length(b)
         alloc step := int(self.step)
         alloc what := self.what
@@ -468,35 +487,81 @@ class File {
     }
 
     # When that is, in microseconds of the film.
+    #
+    # One time that is wrong happens, where bits were lost, and says nothing about the others.
+    # So one that does not fit to the one before it is not believed until the next one fits to it.
+    # Until then the row goes on as if it had said nothing.
     proc when(r, t, place) {
         alloc k := self.part
         loop k + 1 < length(self.parts) and self.parts[k + 1][0] <= place { k += 1 }
         self.part := k
         alloc us := self.in_part(k, t)
-        if r.last != none and (us < r.last - 1000000 or us > r.last + 10000000) {
+        # those of subtitles come when they like
+        if r.about.kind == "words" { return us }
+        if r.last == none { return self.starts(r, us) }
+        # after a long pause there is often another one
+        alloc most := 3 * r.step < 2000000 ? 2000000 : 3 * r.step
+        if not near_to(us, r.last, most) {
             # around a jump the rows do not change at the same place
             for other in [k - 1, k + 1] {
                 if other < 0 or other >= length(self.parts) { continue }
                 alloc v := self.in_part(other, t)
-                if v >= r.last - 1000000 and v <= r.last + 10000000 { return v }
+                if near_to(v, r.last, most) {
+                    self.fits(r, v)
+                    return v
+                }
             }
-            if r == self.reference and length(self.parts) < MOST_JUMPS {
-                # nobody has seen this one before
-                alloc at := r.last + r.stream.long
-                alloc more := at - us
-                for j in k + 1..length(self.parts) { self.parts[j][2] += more }
-                self.parts := self.parts[0:k + 1] + [[place, t, at]] + self.parts[k + 1:]
-                self.length += more // 1000
-                self.part := k + 1
-                us := at
+            # the first one of all may have been the wrong one
+            if not r.sure { return self.starts(r, us) }
+            alloc odd := r.odd
+            if odd == none or not near_to(between(odd[1], t) * 100 // 9, 0, 10000000) {
+                r.last += r.stream.long
+                r.odd := [place, t, r.last]
+                return r.last
+            }
+            if not near_to(us, r.last, 10000000) and length(self.parts) < MOST_JUMPS {
+                # nobody has seen this jump of the clock before
+                self.jumped(odd)
+                us := self.in_part(self.part, t)
             }
         }
-        if r.about.kind != "words" { r.last := us }
+        self.fits(r, us)
         return us
     }
+    # The first one after a jump. If it says something from far away, it is wrong. For the row by which
+    # the place was found that is known well.
+    proc starts(r, us) {
+        r.last := us
+        if self.goal == none { return us }
+        if r == self.guide {
+            if abs(us - self.goal) > 1000000 { r.last := self.goal }
+            r.sure := true
+            return r.last
+        }
+        return abs(us - self.goal) > 10000000 ? self.goal : us
+    }
+    proc fits(r, us) {
+        r.step := us - r.last
+        r.last := us
+        r.sure := true
+        r.odd := none
+        return none
+    }
 
-    # The times of a row between two places, [place, time] each, only the first with `one`.
-    proc times(r, from, to, one) {
+    # The clock jumps at a place where nobody knew it: [place, the time there, when that is].
+    proc jumped(j) {
+        alloc k := 0
+        loop k + 1 < length(self.parts) and self.parts[k + 1][0] <= j[0] { k += 1 }
+        alloc more := j[2] - self.in_part(k, j[1])
+        for i in k + 1..length(self.parts) { self.parts[i][2] += more }
+        self.parts := self.parts[0:k + 1] + [j] + self.parts[k + 1:]
+        self.length += more // 1000
+        self.part := k + 1
+        return none
+    }
+
+    # The times of a row between two places, [place, time] each, `most` at most.
+    proc times(r, from, to, most) {
         alloc out := []
         alloc at := from <= self.zero ? self.zero : self.zero + (from - self.zero) // self.step * self.step
         alloc step := int(self.step)
@@ -518,7 +583,7 @@ class File {
                         if t != none {
                             if at + p >= to { return out }
                             append(out, [at + p, t])
-                            if one { return out }
+                            if length(out) >= most { return out }
                         }
                     }
                 }
@@ -529,9 +594,33 @@ class File {
         }
         return out
     }
+    # The first one, if there is one soon. It counts if the next one fits to it.
     proc near(r, from, to) {
-        alloc found := self.times(r, from, to, true)
-        return length(found) > 0 ? found[0] : none
+        if to > from + WINDOW { to := from + WINDOW }
+        alloc found := self.times(r, from, to, 2)
+        if length(found) == 0 { return none }
+        if length(found) == 1 or follows(found[0], found[1]) { return found[0] }
+        alloc more := self.times(r, found[1][0], to, 2)
+        return length(more) == 2 and follows(more[0], more[1]) ? more[0] : found[0]
+    }
+    # The last one of the file. Who records makes room for more than there is yet, so the end may be empty.
+    proc final(r, first) {
+        alloc size := self.src.size
+        for back in [1 << 20, WINDOW] {
+            alloc all := self.times(r, size > back ? size - back : 0, size, ALL)
+            if length(all) > 0 { return last_of(all) }
+            if back >= size { return first }
+        }
+        alloc low := first[0]
+        alloc high := size - WINDOW
+        loop high - low > WINDOW {
+            alloc middle := low + (high - low) // 2
+            alloc m := self.near(r, middle, high)
+            if m == none { high := middle } else { low := m[0] }
+        }
+        alloc all := self.times(r, low, low + 2 * WINDOW, ALL)
+        self.limit := low + 3 * WINDOW < size ? low + 3 * WINDOW : size
+        return length(all) > 0 ? last_of(all) : first
     }
 
     # How long the film is, and where its clock jumps.
@@ -541,27 +630,21 @@ class File {
         alloc marks := []
         alloc first := self.near(r, 0, size)
         if first == none { return none }
+        alloc end := self.final(r, first)
+        size := int(self.limit)
         alloc jumps := []
         if size < 4 << 20 {
             marks := [first]
             self.jumps(first, [size, 0], 0, jumps)
         } else {
             marks := [first]
-            for i in 1..PLACES {
-                alloc m := self.near(r, size // PLACES * i, size // PLACES * (i + 1))
+            alloc places := size < LARGE ? PLACES : MORE_PLACES
+            for i in 1..places {
+                alloc m := self.near(r, size // places * i, size // places * (i + 1))
                 if m != none and m[0] > marks[length(marks) - 1][0] { append(marks, m) }
             }
         }
-        # the last time
-        alloc end := none
-        alloc back := 1 << 20
-        loop end == none {
-            alloc all := self.times(r, size > back ? size - back : 0, size, false)
-            if length(all) > 0 { end := all[length(all) - 1] }
-            if back >= size { break }
-            back := back * 4
-        }
-        if size >= 4 << 20 and end != none and end[0] > marks[length(marks) - 1][0] {
+        if size >= 4 << 20 and end[0] > marks[length(marks) - 1][0] {
             append(marks, end)
             # what is usual here
             alloc paces := []
@@ -572,12 +655,27 @@ class File {
             alloc pace := length(paces) == 0 ? 0.0 : lists.sort(paces)[length(paces) // 2]
             for i in 1..length(marks) { self.jumps(marks[i - 1], marks[i], pace, jumps) }
         }
+        alloc k := 0
         for j in jumps {
+            k := self.further(marks, k, j[0])
             alloc at := self.in_part(length(self.parts) - 1, j[2]) + r.stream.long
             append(self.parts, [j[0], j[1], at])
         }
-        if end != none { self.length := (self.in_part(length(self.parts) - 1, end[1]) + r.stream.long) // 1000 }
+        self.further(marks, k, size + 1)
+        self.length := (self.in_part(length(self.parts) - 1, end[1]) + r.stream.long) // 1000
         return none
+    }
+
+    # A time can only be told from one a day later if it is counted from a place that is not too far away.
+    # So long recordings have parts that go on where the one before them ends. Up to the place `to`, from mark k on.
+    proc further(marks, k, to) {
+        loop k < length(marks) and marks[k][0] < to {
+            alloc [place, t] := marks[k]
+            alloc last := self.parts[length(self.parts) - 1]
+            if place > last[0] and between(last[1], t) > LONG { append(self.parts, [place, t, self.in_part(length(self.parts) - 1, t)]) }
+            k += 1
+        }
+        return k
     }
 
     # Finds jumps between two places: [place, the time there, the time before].
@@ -587,7 +685,7 @@ class File {
         alloc small := wide <= 1 << 20 or pace == 0
         if not small {
             alloc d := between(from[1], to[1])
-            if d >= 0 and d < 10 * SECOND + 4 * pace * wide { return none }
+            if d >= 0 and d < 10 * SECOND + 1.5 * pace * wide { return none }
             alloc middle := self.near(self.reference, from[0] + wide // 2, to[0])
             if middle != none and middle[0] > from[0] and middle[0] < to[0] {
                 self.jumps(from, middle, pace, out)
@@ -596,10 +694,14 @@ class File {
             if wide > 1 << 25 { return none }
         }
         alloc before := from
-        alloc all := self.times(self.reference, from[0] + self.step, to[0] + self.step, false)
-        for t in all {
+        alloc all := self.times(self.reference, from[0] + self.step, to[0] + self.step, ALL)
+        for i, t in all {
             alloc d := between(before[1], t[1])
-            if (d < -SECOND or d > 10 * SECOND) and length(out) < MOST_JUMPS { append(out, [t[0], t[1], before[1]]) }
+            if d < -SECOND or d > 2 * SECOND {
+                # only this one is wrong
+                if i + 1 < length(all) ? lonely(before, t, all[i + 1]) : t[0] != to[0] { continue }
+                if (d < 0 or d > 10 * SECOND) and length(out) < MOST_JUMPS { append(out, [t[0], t[1], before[1]]) }
+            }
             before := t
         }
         return none
@@ -655,6 +757,8 @@ class File {
             append(self.tracks, t)
         }
         self.reference := rows[0]
+        alloc first := self.near(rows[0], 0, self.src.size)
+        if first != none and not goes_on([0, rows[0].first], first) { rows[0].first := first[1] }
         # The film begins with the first picture that can be seen. What is heard before that
         # is before the film.
         self.parts := [[0, rows[0].first, 0]]
@@ -669,6 +773,7 @@ class File {
         self.survey()
         self.want([])
         self.start(0)
+        self.goal := 0
         return true
     }
 
@@ -677,12 +782,17 @@ class File {
         return none
     }
 
+    # The next packet; false at the end. With `patience` also none, if nothing comes for a while.
+    # Then `reached` says how far that is, and it goes on with the next call.
     proc next() {
+        alloc from := self.at
         loop self.head >= length(self.queue) {
             if self.over { return false }
+            if self.patience > 0 and self.at - from >= self.patience { return none }
             self.queue := []
             self.head := 0
             self.pump(MANY)
+            if self.reference.sure { self.reached := self.reference.last }
         }
         alloc p := self.queue[self.head]
         self.queue[self.head] := none
@@ -696,31 +806,57 @@ class File {
         for kind in ["words", "sound", "video"] { for x in self.rows { if x.wanted and x.about.kind == kind and (r == none or r.about.kind != kind) { r := x } } }
         if r == none or r.about.kind == "words" { r := self.reference }
         self.start(0)
+        self.goal := us > 0 ? us : 0
+        self.reached := 0
         if us <= 0 { return none }
         alloc k := 0
         loop k + 1 < length(self.parts) and self.parts[k + 1][2] <= us { k += 1 }
         alloc low := self.parts[k][0]
         # right after a jump of the clock the picture may still be one from before it
         alloc floor := self.parts[k > 0 ? k - 1 : 0][0]
-        alloc high := k + 1 < length(self.parts) ? self.parts[k + 1][0] : self.src.size
+        alloc high := k + 1 < length(self.parts) ? self.parts[k + 1][0] : self.limit
         loop high - low > 65536 {
             alloc middle := low + (high - low) // 2
             alloc m := self.near(r, middle, high)
             if m == none or self.in_part(k, m[1]) > us { high := middle } else { low := m[0] > low ? m[0] : middle }
         }
         # the last one in what is left
-        for t in self.times(r, low, high, false) { if self.in_part(k, t[1]) <= us { low := t[0] } }
-        if r.about.kind == "video" and r.about.reader != "" { low := self.key_before(r, low, floor, us) }
+        alloc late := 0
+        alloc goal := none
+        alloc all := []
+        for back in [1 << 17, 1 << 20] {
+            # with some around it, which say whether it is right itself
+            alloc from := low - back > self.parts[k][0] ? low - back : self.parts[k][0]
+            all := self.times(r, from, high + back, ALL)
+            if from == self.parts[k][0] or length(all) > 1 and all[1][0] <= low { break }
+        }
+        for i, t in all {
+            if t[0] >= high { break }
+            if i > 0 and i + 1 < length(all) and lonely(all[i - 1], t, all[i + 1]) { continue }
+            alloc at := self.in_part(k, t[1])
+            if at <= us {
+                low := t[0]
+                goal := at
+                late := 0
+            } else {
+                late += 1
+                if late == 2 { break }
+            }
+        }
+        if r.about.kind == "video" and r.about.reader != "" { [low, goal] := self.key_before(r, low, floor, us) }
         self.start(low)
+        if goal != none { self.guide := r }
+        self.goal := goal == none ? us : goal
         return none
     }
 
-    # Where the last picture is that needs no other and is shown at `us` or before.
+    # Where the last picture is that needs no other and is shown at `us` or before, and when that is.
     proc key_before(r, place, floor, us) {
         alloc wanted := [x.wanted for x in self.rows]
         for x in self.rows { x.wanted := x == r }
         r.stream.looking := true
         alloc best := -1
+        alloc at := none
         alloc end := place + 1
         alloc back := 1 << 20
         try {
@@ -731,7 +867,7 @@ class File {
                 loop going {
                     going := self.pump(256)
                     for p in self.queue {
-                        if p.key and p.at <= us and p.place >= from and p.place < end { best := p.place }
+                        if p.key and p.at <= us and p.place >= from and p.place < end { [best, at] := [p.place, p.at] }
                         if p.place >= end { going := false }
                     }
                     self.queue := []
@@ -744,12 +880,37 @@ class File {
             r.stream.looking := false
             for i, x in self.rows { x.wanted := wanted[i] }
         }
-        return best < 0 ? floor : best
+        return [best < 0 ? floor : best, at]
     }
 
     proc measure() { return self.length }
     proc close() { return self.src.close() }
 }
+
+# Does a [place, time] come some seconds after another one?
+proc goes_on(a, b) {
+    alloc d := between(a[1], b[1])
+    return d >= -SECOND and d <= 10 * SECOND
+}
+proc follows(a, b) {
+    alloc d := between(a[1], b[1])
+    return d >= -SECOND and d <= 2 * SECOND
+}
+# Is the one in the middle wrong, because the others fit better to each other than to it?
+proc lonely(a, t, b) {
+    if not goes_on(a, b) { return false }
+    alloc apart := abs(between(a[1], b[1]))
+    return apart + SECOND < abs(between(t[1], b[1])) and apart + SECOND < abs(between(a[1], t[1]))
+}
+# The last one of which the one before it is not far away.
+proc last_of(all) {
+    alloc i := length(all) - 1
+    loop i > 0 and not goes_on(all[i - 1], all[i]) { i -= 1 }
+    return i > 0 ? all[i] : all[length(all) - 1]
+}
+
+# Is it at most one second before this and `most` after it?
+proc near_to(us, last, most) { return us >= last - 1000000 and us <= last + most }
 
 # Where the next piece begins behind something that is none.
 proc after(b, p, n, step) {
