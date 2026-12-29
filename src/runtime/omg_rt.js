@@ -311,19 +311,21 @@ function omg_overflow(what) { omg_panic('ValueError', 'integer overflow in ' + w
 // A letter beyond U+FFFF takes two places in a text of JavaScript. This is
 // null for a text without any, whose places are its letters; otherwise a
 // list of its letters. A loop over a text asks once for each letter, so the
-// answer for the last two long texts is kept.
+// answer for the last two long texts is kept. Two equal texts can be two strings, which
+// are compared letter by letter: the one that was asked for last stays, as it comes again.
 const _OMG_SURROGATE_RE = /[\uD800-\uDFFF]/;
 const _omg_letters_of = [{ text: '', letters: null }, { text: '', letters: null }];
 
 function _omg_letters(s) {
     if (s.length < 32) return _OMG_SURROGATE_RE.test(s) ? Array.from(s) : null;
     let k = _omg_letters_of[0];
-    if (k.text === s) return k.letters;
-    k = _omg_letters_of[1];
-    if (k.text !== s) {
+    if (k.text === s) {
         k.text = s;
-        k.letters = _OMG_SURROGATE_RE.test(s) ? Array.from(s) : null;
+        return k.letters;
     }
+    k = _omg_letters_of[1];
+    if (k.text !== s) k.letters = _OMG_SURROGATE_RE.test(s) ? Array.from(s) : null;
+    k.text = s;
     _omg_letters_of[1] = _omg_letters_of[0];
     _omg_letters_of[0] = k;
     return k.letters;
@@ -1867,7 +1869,7 @@ function omg_string_bytes(s) {
     return omg_bytes_from(new TextEncoder().encode(s));
 }
 function omg_bytes_to_string(bs) {
-    if (bs instanceof OmgBytes) return new TextDecoder().decode(bs.a.subarray(0, bs.n));
+    if (bs instanceof OmgBytes) return new TextDecoder('utf-8', { ignoreBOM: true }).decode(bs.a.subarray(0, bs.n));
     if (!Array.isArray(bs)) omg_panic('TypeError', 'bytes_to_string() expects a list of bytes');
     const buf = new Uint8Array(bs.length);
     for (let i = 0; i < bs.length; i++) {
@@ -1875,7 +1877,7 @@ function omg_bytes_to_string(bs) {
         if (!omg_is_int(b) || b < 0 || b > 255) omg_panic('TypeError', 'bytes_to_string() expects a list of bytes (0-255)');
         buf[i] = Number(b);
     }
-    return new TextDecoder().decode(buf);
+    return new TextDecoder('utf-8', { ignoreBOM: true }).decode(buf);
 }
 
 function omg_float_bits(s) {
