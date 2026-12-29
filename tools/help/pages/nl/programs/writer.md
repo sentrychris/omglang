@@ -1,4 +1,4 @@
-<!-- Translated from English page 42234efd. -->
+<!-- Translated from English page 694a5e80. -->
 
 # Tekstverwerker
 
@@ -28,8 +28,12 @@ Het programma opent en bewaart de bestanden van Microsoft Word sinds 2007 (`.doc
 - `Ctrl+Shift+V`: plakt alleen de tekst, zonder hoe hij eruitzag
 - `F9`: de koppen aan de zijkant. Kies er een om erheen te gaan
 - `Ctrl+F10`: tekens voor spaties en alinea’s
+- `Ctrl+Shift+M`: een opmerking over wat geselecteerd is, of over het woord bij de cursor
+- `Ctrl+Shift+E`: wat u vanaf nu wijzigt, is alleen een voorstel
+- `F8`, `Shift+F8`: de volgende opmerking of het volgende voorstel, en de vorige
+- `Shift+F9`: alle opmerkingen en voorstellen aan de zijkant
 - `Ctrl++`, `Ctrl+-`: groter, kleiner
-- `F6`: van de tekst naar de hulpmiddelen, en terug
+- `F6`: van de tekst naar wat eromheen staat, het een na het ander, en terug
 - `Escape`: terug naar de tekst, uit een voetnoot of vanaf de bovenkant van de pagina
 
 ## Stijlen
@@ -66,11 +70,29 @@ verwijdert ze, voegt cellen samen en trekt lijnen. Sleep de lijn tussen twee kol
 klikken erop vragen waar hij staat: in de regel als een letter, of naast de tekst. Schrijf daar ook wat hij
 toont, voor lezers die hem niet kunnen zien.
 
+## Opmerkingen en voorstellen
+
+‘Nieuwe opmerking…’ in het menu ‘Controleren’ zegt iets over de tekst zonder die te veranderen. De
+opmerkingen staan aan de zijkant. U kunt erop antwoorden, en ‘Afgehandeld’ is voor opmerkingen waar
+niets meer mee hoeft te gebeuren.
+
+‘Wijzigingen voorstellen’ in hetzelfde menu is voor teksten waar iemand anders over beslist. Wat u
+schrijft is dan onderstreept, wat u weghaalt is doorgestreept, en een streep aan de rand van de pagina
+laat zien waar. Wie het document krijgt, gaat met `F8` van het ene voorstel naar het volgende en kiest
+‘Accepteren’ of ‘Afwijzen’. Dat werkt met letters, alinea’s en rijen van tabellen. Hoe iets eruitziet
+verandert meteen.
+
+Opmerkingen worden nooit afgedrukt. Zijn er voorstellen, dan vraagt het venster of ze op papier te zien
+moeten zijn, of dat het eruit moet zien alsof u ze allemaal hebt geaccepteerd. Voorstellen die een ander
+programma heeft verborgen, zijn hier te zien.
+
+‘Je naam…’ is de naam die bij dit alles staat.
+
 ## Documenten van andere programma’s
 
-Andere programma’s kunnen dingen die dit niet kan: opmerkingen, wijzigingen die iemand heeft voorgesteld,
-tekeningen. Als een document daar iets van heeft, zegt een regel boven de pagina dat, en
-‘Wat dat is…’ somt ze op. Ze zitten nog in het bestand tot u het opslaat.
+Andere programma’s kunnen dingen die dit niet kan: tekeningen, grafieken, velden om in te vullen. Als
+een document daar iets van heeft, zegt een regel boven de pagina dat, en ‘Wat dat is…’ somt ze op. Ze
+zitten nog in het bestand tot u het opslaat.
 
 Als er iets verloren zou gaan, noemt het venster het voor het opslaan. Sla dan een kopie op onder een andere
 naam, en het eerste bestand blijft zoals het is.
@@ -92,5 +114,5 @@ het wilt houden.
 
 ## Wat het nog niet kan
 
-Het controleert uw spelling niet. Het heeft geen opmerkingen, en het schrijft niet op wie wat heeft veranderd.
-Documenten van voor 2007 (`.doc`) en documenten met een wachtwoord kunnen niet worden geopend.
+Het controleert uw spelling niet. Documenten van voor 2007 (`.doc`) en documenten met een wachtwoord
+kunnen niet worden geopend.

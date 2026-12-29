@@ -4,13 +4,13 @@
 #
 #     alloc r := docx.Reader(parts.open("letter.docx"))
 #     alloc doc := r.read()
-#     r.lost                                     # {comments: 3, changes: 12}: what is not in doc
+#     r.lost                                     # {drawings: 3, changes: 12}: what is not in doc
 #
-# The format is ISO 29500. What it says in tables of styles is written into the cells here, the
-# colours and fonts of its theme become colours and fonts, and changes that somebody followed are
-# read as if all of them had been accepted. Whatever this knows nothing of is counted in `lost`, by the
-# names in texts.omg, so that the window can say so before anything is saved. Macros are only
-# counted, never read.
+# The format is ISO 29500. What it says in tables of styles is written into the cells here, and the
+# colours and fonts of its theme become colours and fonts. Text that somebody has suggested to add or to
+# take away is marked so (review.omg), what has moved as both; a change of looks alone counts as followed.
+# Whatever this knows nothing of is counted in `lost`, by the names in texts.omg, so that the window can say
+# so before anything is saved. Macros are only counted, never read.
 
 import "std/bytes" as bytes
 import "std/str" as str
@@ -20,6 +20,7 @@ import "../../lib/xml.omg" as xml
 import "fonts.omg" as fonts
 import "model.omg" as model
 import "numerals.omg" as numerals
+import "review.omg" as review
 import "signs.omg" as signs
 import "tables.omg" as tables
 
@@ -32,7 +33,7 @@ alloc SPACES := {
     "http://schemas.microsoft.com/office/word/2010/wordprocessingShape": "wps",
     "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup": "wpg",
     "http://schemas.openxmlformats.org/officeDocument/2006/math": "m", "http://purl.oclc.org/ooxml/officeDocument/math": "m",
-    "http://schemas.microsoft.com/office/word/2010/wordml": "w14",
+    "http://schemas.microsoft.com/office/word/2010/wordml": "w14", "http://schemas.microsoft.com/office/word/2012/wordml": "w15",
     "urn:schemas-microsoft-com:vml": "v", "urn:schemas-microsoft-com:office:word": "w10", "urn:schemas-microsoft-com:office:office": "o"
 }
 # Fields that show a few words, which this program leaves as they are.
@@ -102,6 +103,8 @@ alloc UNDER := {
     dashLongHeavy: "dashed", dotDash: "dashed", dashDotHeavy: "dashed", dotDotDash: "dashed", dashDotDotHeavy: "dashed", wave: "wave", wavyHeavy: "wave", wavyDouble: "wave"
 }
 alloc NUMBERS := {decimalZero: "01", lowerLetter: "a", upperLetter: "A", lowerRoman: "i", upperRoman: "I", bullet: "bullet"}
+# Who suggests or says something, and when: the time of a clock there, whatever Word writes behind it.
+proc who(r) { return [r.get("w:author", ""), parts.moment_here(r.get("w:date", "")) ?? 0] }
 # How numbers are written, at the START of what says so: a name from numerals.omg, or none.
 proc number_kind(r, name) {
     alloc v := r.get(name, "decimal")
@@ -137,6 +140,11 @@ class Reader {
         self.dirs := {}                          # styles of tables
         self.old := true                         # it says that it is of Word 2010 or before
         self.across := none
+        self.change := {}                        # what is suggested about the letters that are read: {added: [who, when], gone}
+        self.comments := {}                      # the id of a comment there -> here
+        self.about := []                         # the comments that are about the letters that are read
+        self.placed := {}                        # those that have their place in the text
+        self.last_id := ""                       # of the paragraph that was read last
     }
     proc loses(kind) {
         self.lost[kind] := (has_key(self.lost, kind) ? self.lost[kind] : 0) + 1
@@ -166,6 +174,7 @@ class Reader {
         self.read_styles()
         self.read_numbers()
         self.stories := {}
+        self.read_comments()
         self.read_notes("footnotes", "f")
         self.read_notes("endnotes", "e")
         self.links := self.p.relations(self.p.main)
@@ -180,6 +189,14 @@ class Reader {
         })
         self.end_fields(blocks)
         self.put_sections(blocks, sections)
+        for n in dict_keys(self.doc.comments) {
+            alloc c := self.doc.comments[n]
+            if has_key(self.placed, c.to == "" ? n : c.to) { continue }
+            # nothing in the text leads to it
+            self.loses("comments")
+            dict_delete(self.stories, n)
+        }
+        self.doc.comments := {n: c for n, c in self.doc.comments if has_key(self.stories, n)}
         self.stories.body := model.story("body", "body", closed(blocks))
         self.doc.stories := self.stories
         self.doc := model.with_part(self.doc, "about", self.p.about())
@@ -242,6 +259,7 @@ class Reader {
                     case "w:defaultTabStop" { s.tab := within(length_of(r.get("w:val", ""), 36.0), 1.0, 1000.0) }
                     case "w:evenAndOddHeaders" { self.even := is_on(r) }
                     case "w:mirrorMargins" { s.mirrored := is_on(r) }
+                    case "w:trackRevisions" { if is_on(r) { s.suggests := true } }
                     case "w:autoHyphenation" { if is_on(r) { s.hyphens := true } }
                     case "w:mailMerge" { self.loses("mail merge") }
                     case "w:displayBackgroundShape" { self.shows_back := is_on(r) }
@@ -397,7 +415,7 @@ class Reader {
     proc letters(r) {
         alloc l := {}
         alloc other := {}                        # the same for scripts from right to left
-        alloc out := {looks: l, right: false, gone: false, changed: false}
+        alloc out := {looks: l, right: false, ends: {}}
         r.kids(proc(name) {
             match name {
                 case "w:b" { l.bold := is_on(r) }
@@ -446,8 +464,9 @@ class Reader {
                 case "w:bCs" { other.bold := is_on(r) }
                 case "w:iCs" { other.italic := is_on(r) }
                 case "w:szCs" { other.size := size_of(r) }
-                case "w:del", "w:moveFrom" { out.gone := true }
-                case "w:ins", "w:rPrChange", "w:moveTo" { out.changed := true }
+                case "w:del", "w:moveFrom" { out.ends.gone := who(r) }
+                case "w:ins", "w:moveTo" { out.ends.added := who(r) }
+                case "w:rPrChange" { self.loses("changed looks") }
                 case "w:outline", "w:shadow", "w:emboss", "w:imprint", "w:effect", "w:em", "w14:textOutline", "w14:textFill", "w14:shadow", "w14:glow", "w14:reflection", "w14:props3d", "w14:scene3d", "w14:stylisticSets", "w14:numForm", "w14:numSpacing", "w:bdr", "w:fitText", "w:eastAsianLayout" { if is_on(r) and r.get("w:val", "") != "none" { self.loses("effects") } }
                 case "w14:ligatures" { if r.get("w14:val", "none") != "none" { self.loses("effects") } }
                 case "w:w" { if r.int("w:val", 100) != 100 { self.loses("effects") } }
@@ -524,7 +543,7 @@ class Reader {
     # What is said of a paragraph, at the START of a w:pPr: {style, shape, list, mark, section, gone, tabs}
     proc paragraph(r) {
         alloc s := {}
-        alloc out := {style: none, shape: s, list: none, mark: {}, section: none, gone: false}
+        alloc out := {style: none, shape: s, list: none, mark: {}, section: none, ends: none}
         r.kids(proc(name) {
             match name {
                 case "w:pStyle" { out.style := r.get("w:val", "") }
@@ -587,17 +606,16 @@ class Reader {
                             n.level := within(r.int("w:val", 0), 0, 8)
                             n.said := true
                         }
-                        if name == "w:ins" { self.loses("changes") }
+                        if name == "w:ins" { self.loses("changed looks") }
                     })
                     out.list := n
                 }
                 case "w:rPr" {
                     alloc l := self.letters(r)
                     out.mark := l.looks
-                    out.gone := l.gone
-                    if l.gone or l.changed { self.loses("changes") }
+                    if length(l.ends) > 0 { out.ends := l.ends }
                 }
-                case "w:pPrChange" { self.loses("changes") }
+                case "w:pPrChange" { self.loses("changed looks") }
                 case "w:framePr" { if r.get("w:dropCap", "none") != "none" or r.has("w:x") or r.has("w:y") or r.has("w:xAlign") or r.has("w:hAnchor") { self.loses("frames") } }
                 case "w:sectPr" { out.section := self.section(r) }
             }
@@ -809,7 +827,7 @@ class Reader {
                 case "w:endnotePr" { self.note_kind(r, self.doc.settings, "end_how") }
                 case "w:pgBorders" { self.loses("page frames") }
                 case "w:lnNumType" { self.loses("line numbers") }
-                case "w:sectPrChange" { self.loses("changes") }
+                case "w:sectPrChange" { self.loses("changed looks") }
             }
         })
         if s.w - s.left - s.right < 20.0 {
@@ -827,6 +845,8 @@ class Reader {
         alloc part := self.part
         alloc fields := self.fields
         alloc contents := self.contents
+        alloc about := self.about
+        self.about := []
         self.fields := []
         self.contents := none
         self.links := self.p.relations(to)
@@ -834,6 +854,7 @@ class Reader {
         alloc r := self.into(to, "")
         self.blocks(r, blocks, false)
         self.links := links
+        self.about := about
         self.fields := fields
         self.contents := contents
         self.stories[id] := model.story(id, kind, closed(blocks))
@@ -880,11 +901,8 @@ class Reader {
             }
             case "w:sdt" { self.control(r, proc(name) { self.block(r, name, out, body) }) }
             case "w:customXml", "w:smartTag" { self.blocks(r, out, body) }
-            case "w:ins", "w:moveTo" {
-                self.loses("changes")
-                self.blocks(r, out, body)
-            }
-            case "w:del", "w:moveFrom" { self.loses("changes") }
+            case "w:ins", "w:moveTo", "w:del", "w:moveFrom" { self.suggested(r, name, proc(name) { self.block(r, name, out, body) }) }
+            case "w:commentRangeStart", "w:commentRangeEnd" { self.range(r, name) }
             case "w:sectPr" { if body { append(self.sections, [length(out), self.section(r)]) } }
             case "w:altChunk" { self.loses("other") }
             case "m:oMathPara", "m:oMath" {
@@ -912,13 +930,49 @@ class Reader {
         return none
     }
 
-    proc new_builder() { return {text: [], runs: [], names: [], behind: [], said: none, of: self.contents} }
+    # What is in one of these elements is there because somebody has suggested it, or would go.
+    proc suggested(r, name, fn) {
+        alloc before := self.change
+        self.change := {**before}
+        self.change[name in ["w:del", "w:moveFrom"] ? "gone" : "added"] := who(r)
+        r.kids(fn)
+        self.change := before
+        return none
+    }
+    # Where the text begins or ends that a comment is about. Answers are about the same.
+    proc range(r, name) {
+        alloc id := r.get("w:id", "")
+        if not has_key(self.comments, id) or self.doc.comments[self.comments[id]].to != "" { return none }
+        alloc n := self.comments[id]
+        self.about := name == "w:commentRangeStart" and not (n in self.about) ? [*self.about, n] : [x for x in self.about if x != n]
+        return none
+    }
+    # A comment stands here. When it is about no text it goes with the letter before it, or the first one.
+    proc refer(b, id) {
+        if not has_key(self.comments, id) { return none }
+        alloc n := self.comments[id]
+        if has_key(self.placed, n) or n in self.about or self.doc.comments[n].to != "" { return none }
+        self.placed[n] := true
+        self.doc.comments[n].point := true
+        append(b.points, [length(b.text) > 0 ? length(b.text) - 1 : 0, n])
+        return none
+    }
+    # What is around the letters that are read.
+    proc marked(looks) {
+        if length(self.about) == 0 { return length(self.change) == 0 ? looks : {**looks, **self.change} }
+        for n in self.about { self.placed[n] := true }
+        return {**looks, **self.change, notes: self.about}
+    }
+
+    proc new_builder() { return {text: [], runs: [], names: [], behind: [], points: [], of: self.contents} }
     # Letters behind those that are there.
     proc add(b, list, looks) {
         if length(self.fields) > 0 {
             alloc f := self.fields[-1]
             if not f.showing { return none }
             if f.held != none {
+                # a number that was another one before the change
+                if has_key(self.change, "gone") and not f.gone { return none }
                 f.held := f.held + utf8.encode(list)
                 if f.looks == none { f.looks := looks }
                 return none
@@ -926,7 +980,7 @@ class Reader {
             if f.link != "" { looks := {**looks, link: f.link} }
         }
         if length(list) == 0 { return none }
-        alloc l := model.looks(looks)
+        alloc l := model.looks(self.marked(looks))
         for c in list { append(b.text, c) }
         alloc n := length(b.runs)
         if n > 0 and b.runs[n - 1][1].id == l.id { b.runs[n - 1][0] := length(b.text) } else { append(b.runs, [length(b.text), l]) }
@@ -935,31 +989,25 @@ class Reader {
     proc put_thing(b, thing, looks) {
         if length(self.fields) > 0 and (not self.fields[-1].showing or self.fields[-1].held != none) { return none }
         append(b.text, model.THING)
-        append(b.runs, [length(b.text), model.looks({**looks, thing: thing})])
+        append(b.runs, [length(b.text), model.looks({**self.marked(looks), thing: thing})])
         return none
     }
 
     proc one_paragraph(r, out, body) {
-        alloc b := self.pending ?? self.new_builder()
-        self.pending := none
+        alloc b := self.new_builder()
+        self.last_id := r.get("w14:paraId", "")
         alloc said := [none]
         r.kids(proc(name) { if name == "w:pPr" { said[0] := self.paragraph(r) } else { self.inline(r, name, b, {}) } })
-        if said[0] != none and said[0].gone and said[0].section == none {
-            # its end was taken away: it goes on with the next one
-            self.pending := b
-            if b.said == none { b.said := said[0] }
-            return none
-        }
-        if said[0] != none and said[0].section != none and body and length(b.text) == 0 and b.said == none and length(b.behind) == 0 and length(out) > (length(self.sections) > 0 ? self.sections[-1][0] : 0) {
+        if said[0] != none and said[0].section != none and body and length(b.text) == 0 and length(b.points) == 0 and length(b.behind) == 0 and length(out) > (length(self.sections) > 0 ? self.sections[-1][0] : 0) {
             # A paragraph that is only there to end a section takes no room.
+            if said[0].ends != none { self.loses("changes") }
             return append(self.sections, [length(out), said[0].section])
         }
-        append(out, self.built(b, b.said ?? said[0]))
+        append(out, self.built(b, said[0]))
         for x in b.behind { append(out, x) }
         if said[0] != none and said[0].section != none and body { append(self.sections, [length(out), said[0].section]) }
         return none
     }
-    alloc pending := none
     alloc shows_back := false
     alloc contents := none                       # the table of contents that we are in
     proc built(b, said) {
@@ -982,9 +1030,12 @@ class Reader {
             if said.list != none { list := self.list_here(self.which_list(said.list, said.style ?? "")) }
             mark := model.looks(said.mark)
         }
-        alloc p := model.new_para(b.text, b.runs, style, model.shape(shape), list, mark)
+        alloc runs := b.runs
+        if length(b.points) > 0 { [runs, mark] := review.pinned(length(b.text), runs, mark, b.points) }
+        alloc p := model.new_para(b.text, runs, style, model.shape(shape), list, mark)
         p.names := b.names
         p.of := b.of
+        if said != none { p.ends := said.ends }
         return p
     }
 
@@ -1000,11 +1051,8 @@ class Reader {
                 if r.get("w:anchor", "") != "" { to := to + "#" + r.get("w:anchor", "") }
                 r.kids(proc(name) { self.inline(r, name, b, to == "" ? more : {**more, link: to}) })
             }
-            case "w:ins", "w:moveTo" {
-                self.loses("changes")
-                r.kids(proc(name) { self.inline(r, name, b, more) })
-            }
-            case "w:del", "w:moveFrom" { self.loses("changes") }
+            case "w:ins", "w:moveTo", "w:del", "w:moveFrom" { self.suggested(r, name, proc(name) { self.inline(r, name, b, more) }) }
+            case "w:commentRangeStart", "w:commentRangeEnd" { self.range(r, name) }
             case "w:smartTag", "w:customXml", "w:dir", "w:bdo" { r.kids(proc(name) { self.inline(r, name, b, more) }) }
             case "w:sdt" { self.control(r, proc(name) { self.inline(r, name, b, more) }) }
             case "w:fldSimple" {
@@ -1021,7 +1069,7 @@ class Reader {
             }
             case "m:oMath", "m:oMathPara" { self.equation(r, b) }
             case "w:permStart" { self.loses("protection") }
-            case "w:pPr", "w:bookmarkEnd", "w:proofErr", "w:permEnd", "w:commentRangeStart", "w:commentRangeEnd" { }
+            case "w:pPr", "w:bookmarkEnd", "w:proofErr", "w:permEnd" { }
             else { if not str.contains(name, "Range") { self.loses("other") } }
         }
         return none
@@ -1050,14 +1098,13 @@ class Reader {
             match name {
                 case "w:rPr" {
                     alloc said := self.letters(r)
-                    if said.changed { self.loses("changes") }
                     l[0] := {**said.looks, **more}
                     if has_key(said.looks, "font") and signs.is_one(said.looks.font) {
                         l[1] := said.looks.font
                         dict_delete(l[0], "font")
                     }
                 }
-                case "w:t" {
+                case "w:t", "w:delText" {
                     # blanks at the ends only count when it says so
                     alloc keep := r.get("xml:space", "") == "preserve"
                     alloc s := r.whole()
@@ -1102,7 +1149,7 @@ class Reader {
                         self.end_field(b)
                     }
                 }
-                case "w:instrText" { if length(self.fields) > 0 and not self.fields[-1].showing { self.fields[-1].code := self.fields[-1].code + r.whole() } }
+                case "w:instrText", "w:delInstrText" { if length(self.fields) > 0 and not self.fields[-1].showing { self.fields[-1].code := self.fields[-1].code + r.whole() } }
                 case "w:footnoteReference", "w:endnoteReference" {
                     alloc end := name == "w:endnoteReference"
                     alloc key := (end ? "e" : "f") + r.get("w:id", "")
@@ -1114,7 +1161,7 @@ class Reader {
                 case "w:footnoteRef", "w:endnoteRef" { if self.note != "" { self.put_thing(b, {kind: "field", what: "number", story: self.note, says: ""}, looks) } }
                 case "w:drawing" { self.drawing(r, b, looks) }
                 case "w:pict", "w:object" { self.old_drawing(r, b, looks, name == "w:object") }
-                case "w:commentReference" { self.loses("comments") }
+                case "w:commentReference" { self.refer(b, r.get("w:id", "")) }
                 case "w:ruby" { r.kids(proc(name) { if name == "w:rubyBase" { r.kids(proc(name) { self.inline(r, name, b, more) }) } elif name == "w:rt" { self.loses("effects") } }) }
             }
         })
@@ -1124,7 +1171,7 @@ class Reader {
 
     # --- fields ---
 
-    proc field(code) { return {code: code, showing: false, held: none, looks: none, link: "", what: "", box: ""} }
+    proc field(code) { return {code: code, showing: false, held: none, looks: none, link: "", what: "", box: "", gone: has_key(self.change, "gone")} }
     # What a field is, once all of its code is there.
     proc know(f) {
         alloc words := [w for w in str.split(str.trim(f.code), " ") if w != ""]
@@ -1171,10 +1218,6 @@ class Reader {
     proc end_fields(blocks) {
         self.fields := []
         self.contents := none
-        if self.pending != none {
-            append(blocks, self.built(self.pending, self.pending.said))
-            self.pending := none
-        }
         return none
     }
 
@@ -1285,10 +1328,10 @@ class Reader {
     }
     proc box(r, t) {
         alloc blocks := []
-        alloc pending := self.pending
         alloc fields := self.fields
         alloc contents := self.contents
-        self.pending := none
+        alloc about := self.about
+        self.about := []
         self.fields := []
         self.contents := none
         if self.deep < DEEPEST {
@@ -1296,7 +1339,7 @@ class Reader {
             self.blocks(r, blocks, false)
             self.deep -= 1
         } else { r.skip() }
-        self.pending := pending
+        self.about := about
         self.fields := fields
         self.contents := contents
         for b in blocks { if b.kind != "para" or length(b.text) > 0 {
@@ -1400,10 +1443,53 @@ class Reader {
             alloc blocks := []
             self.blocks(r, blocks, false)
             self.end_fields(blocks)
+            self.about := []
             self.note := ""
             self.stories[story] := model.story(story, "note", closed(blocks))
             self.notes[letter + id] := story
         })
+        return none
+    }
+
+    # What people have said about the text. Who answers whom stands in a part of its own since Word 2013.
+    proc read_comments() {
+        alloc name := self.related("comments")
+        if name == none { return none }
+        self.links := self.p.relations(name)
+        alloc talk := {}                         # the number of the last paragraph -> the comment
+        alloc r := self.into(name, "")
+        r.kids(proc(name) {
+            if name != "w:comment" { return none }
+            alloc id := r.get("w:id", "")
+            if has_key(self.comments, id) { return none }
+            alloc [by, when] := who(r)
+            alloc n := f"c{length(self.comments) + 1}"
+            self.comments[id] := n
+            self.doc.comments[n] := {who: by, short: r.get("w:initials", ""), when: when, to: "", done: false, point: false}
+            alloc blocks := []
+            self.last_id := ""
+            self.blocks(r, blocks, false)
+            self.end_fields(blocks)
+            if self.last_id != "" { talk[self.last_id] := n }
+            self.stories[n] := model.story(n, "comment", closed(blocks))
+        })
+        name := self.related("commentsExtended")
+        if name == none { return none }
+        r := self.into(name, "")
+        r.kids(proc(name) {
+            alloc id := r.get("w15:paraId", "")
+            if name != "w15:commentEx" or not has_key(talk, id) { return none }
+            alloc c := self.doc.comments[talk[id]]
+            alloc to := r.get("w15:paraIdParent", "")
+            if has_key(talk, to) and talk[to] != talk[id] { c.to := talk[to] }
+            c.done := r.get("w15:done", "0") in ["1", "true", "on"]
+        })
+        # each answer belongs to the first one of its talk
+        for n, c in self.doc.comments {
+            alloc first := c.to
+            for _ in 0..100 { if first != "" and self.doc.comments[first].to != "" { first := self.doc.comments[first].to } }
+            c.to := first == n or first != "" and self.doc.comments[first].to != "" ? "" : first
+        }
         return none
     }
 
@@ -1424,7 +1510,9 @@ class Reader {
                 }
                 case "w:tr" { self.row(r, t) }
                 case "w:sdt" { self.control(r, proc(name) { if name == "w:tr" { self.row(r, t) } }) }
-                case "w:ins", "w:customXml" { r.kids(proc(name) { if name == "w:tr" { self.row(r, t) } }) }
+                case "w:customXml" { r.kids(proc(name) { if name == "w:tr" { self.row(r, t) } }) }
+                case "w:ins", "w:del", "w:moveFrom", "w:moveTo" { self.suggested(r, name, proc(name) { if name == "w:tr" { self.row(r, t) } }) }
+                case "w:commentRangeStart", "w:commentRangeEnd" { self.range(r, name) }
             }
         })
         return none
@@ -1452,13 +1540,13 @@ class Reader {
                         if v >= 0 { t.look := v }
                     }
                 }
-                case "w:tblPrChange" { self.loses("changes") }
+                case "w:tblPrChange" { self.loses("changed looks") }
             }
         })
         return none
     }
     proc row(r, t) {
-        alloc row := {cells: [], high: 0.0, exact: false, head: false, whole: false, gone: false, before: 0, after: 0}
+        alloc row := {cells: [], high: 0.0, exact: false, head: false, whole: false, change: {**self.change}, before: 0, after: 0}
         r.kids(proc(name) {
             match name {
                 case "w:trPr" {
@@ -1472,21 +1560,20 @@ class Reader {
                             case "w:cantSplit" { row.whole := is_on(r) }
                             case "w:gridBefore" { row.before := within(r.int("w:val", 0), 0, 63) }
                             case "w:gridAfter" { row.after := within(r.int("w:val", 0), 0, 63) }
-                            case "w:del" {
-                                row.gone := true
-                                self.loses("changes")
-                            }
-                            case "w:ins" { self.loses("changes") }
+                            case "w:del" { row.change.gone := who(r) }
+                            case "w:ins" { row.change.added := who(r) }
+                            case "w:trPrChange" { self.loses("changed looks") }
                         }
                     })
                 }
                 case "w:tblPrEx" { }
+                case "w:commentRangeStart", "w:commentRangeEnd" { self.range(r, name) }
                 case "w:tc" { self.cell(r, row) }
                 case "w:sdt" { self.control(r, proc(name) { if name == "w:tc" { self.cell(r, row) } }) }
                 case "w:customXml" { r.kids(proc(name) { if name == "w:tc" { self.cell(r, row) } }) }
             }
         })
-        if not row.gone and length(row.cells) > 0 { append(t.rows, row) }
+        if length(row.cells) > 0 { append(t.rows, row) }
         return none
     }
     proc cell(r, row) {
@@ -1503,6 +1590,8 @@ class Reader {
                         case "w:tcMar" { c.pads := self.pads(r, [none, none, none, none]) }
                         case "w:vAlign" { c.stand := standing(r) }
                         case "w:tcW" { c.width := [r.get("w:type", "dxa"), r.get("w:w", "")] }
+                        case "w:tcPrChange" { self.loses("changed looks") }
+                        case "w:cellIns", "w:cellDel", "w:cellMerge" { self.loses("changes") }
                         case "w:textDirection" { if r.get("w:val", "lrTb") != "lrTb" { self.loses("turned") } }
                     }
                 })
@@ -1510,7 +1599,6 @@ class Reader {
                 self.block(r, name, c.blocks, false)
             }
         })
-        if self.pending != none { self.end_fields(c.blocks) }
         if has_key(c, "beside") and length(row.cells) > 0 {
             row.cells[-1].span += c.span
             return none
@@ -1619,7 +1707,7 @@ class Reader {
                 append(cells, cell)
                 x += c.span
             }
-            append(rows, {**model.row(cells), high: row.high, exact: row.exact and row.high > 0, head: row.head and (r == 0 or rows[-1].head), whole: row.whole})
+            append(rows, {**model.row(cells), high: row.high, exact: row.exact and row.high > 0, head: row.head and (r == 0 or rows[-1].head), whole: row.whole, **row.change})
         }
         alloc out := {**model.table(widths, rows), align: t.align, pads: pads}
         out.left := t.align == "start" ? t.left - (self.old ? pads[3] : 0.0) : 0.0
@@ -1753,6 +1841,7 @@ proc mixed(a, b, part) {
 # Every story and cell ends with a paragraph.
 proc closed(blocks) {
     if length(blocks) == 0 or blocks[-1].kind != "para" { append(blocks, model.para([], "Normal")) }
+    if blocks[-1].ends != none { blocks[-1] := model.with(blocks[-1], {ends: none}) }
     return blocks
 }
 proc plain_levels() { return [model.level("none", "", 0.0, 0.0) for _ in 0..9] }
