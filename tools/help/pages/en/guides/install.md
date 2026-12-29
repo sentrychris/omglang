@@ -47,6 +47,12 @@ one. The desktop can restart into them, too, where it is switched off.
 ## An installed system does not start any more
 
 Start from the stick, open "Install OMG OS", choose the disk and "Repair the system on it…". It puts
-the system of the stick beside the one on the disk. Everything in `/home` and `/etc` stays.
+the system of the stick beside the one on the disk. Everything in `/home` and `/etc` stays. A
+newer version on a stick gets onto the disk in the same way.
+
+If the window says instead that its files are damaged, it cannot be repaired, and "Go on" erases the
+disk. Does it still start? Then make a [backup](../programs/backup.md) there first, on another stick: it
+says which files could not be saved. After that, install OMG OS again and get your files back from
+the backup.
 
 [omg-install](../commands/omg-install.md) has what it can do in the terminal.
