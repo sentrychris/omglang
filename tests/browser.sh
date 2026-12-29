@@ -340,6 +340,12 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "canvases look as in Chromium" "21 parts, 0 differ" \
         "$(br alike "$BR_W/canvas.png" tests/browser/shown/canvas.png 133 103 1.5)"
 
+    # and the lines under, over and through text; the text itself cannot be seen
+    OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/lines.html --page-only --size 800x515 \
+        --screenshot "$BR_W/lines.png" >/dev/null 2>&1
+    assert_eq "lines under text look as in Chromium" "35 parts, 0 differ" \
+        "$(br alike "$BR_W/lines.png" tests/browser/shown/lines.png 133 103 1.5)"
+
     # Letters filled with a gradient, behind other things in the same line:
     # as if those were empty.
     br_letters() {
@@ -357,7 +363,7 @@ if [ "$(br fonts)" = "found" ]; then
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/text.html --page-only --size 330x300 \
         --screenshot "$BR_W/text.png" >/dev/null 2>&1
     assert_eq "... and so is one with text, in our own fonts" \
-        "58401fef7ac94ca9e556778653932054a104a2d1038229610f00baf407dec686" "$(br sum "$BR_W/text.png")"
+        "560966176ef8372b641003399c984e8b7d98cf42e7e4e6b24fc01033fc2dd43f" "$(br sum "$BR_W/text.png")"
 
     assert_eq "selected text stays where it is, in colours of high contrast" \
         "letters, 0 points of them gone, 0 where there were none" "$(OMG_FONTS=tools/draw/fonts br marked tests/browser/pages/marked.html 500)"
@@ -370,11 +376,11 @@ if [ "$(br fonts)" = "found" ]; then
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/ways.html --page-only --size 420x700 \
         --screenshot "$BR_W/ways.png" >/dev/null 2>&1
     assert_eq "Hebrew, Arabic and Thai are painted to the same pixels everywhere" \
-        "34da63717aa7ddfaf104082ed3e1200f85cd87ce0a195179deee30a81e95eb55" "$(br sum "$BR_W/ways.png")"
+        "3974797850beabd542f86f78d301857cc657bf32068819d6aff3bba3475ae729" "$(br sum "$BR_W/ways.png")"
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/scripts.html --page-only --size 480x640 \
         --screenshot "$BR_W/scripts.png" >/dev/null 2>&1
     assert_eq "... and so are Hindi, Khmer, Burmese and others" \
-        "a58267bb61ac322b031fe8f429c56a787476582f2a081a656646b123b06e0b38" "$(br sum "$BR_W/scripts.png")"
+        "58426f0ae377cdfcfaa3f74e42384cc416a618d42c3f01baf72109960acfa89a" "$(br sum "$BR_W/scripts.png")"
 
     "$BR_W/browser" tests/browser/pages/dom.html --screenshot "$BR_W/dom.png" >/dev/null 2>&1
     assert_eq "a page with text is drawn (the window as a PNG file)" "89504e47" \
@@ -528,6 +534,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-text-wrap.txt)" "$(br_page tests/browser/pages/js/text-wrap.html)"
     assert_eq "container queries are answered as Chromium answers them" \
         "$(tr -d '\r' < tests/browser/want/js-containers.txt)" "$(br_page tests/browser/pages/js/containers.html)"
+    assert_eq "what scripts hear of the lines under text" \
+        "$(tr -d '\r' < tests/browser/want/js-text-lines.txt)" "$(br_page tests/browser/pages/js/text-lines.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \
