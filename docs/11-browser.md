@@ -1928,7 +1928,7 @@ Chromium's answer beside them.
 ## What is not there
 
 - **In JavaScript**: no `Intl.DateTimeFormat`, no resizable or shared
-  `ArrayBuffer`, no `Atomics`. `toLocaleString()` of a date takes no notice of the language. An array has no holes, a string counts characters and not UTF-16
+  `ArrayBuffer`, no `Atomics`. `toLocaleString()` of a date takes no notice of the language. A string counts characters and not UTF-16
   units (so `.` in a regular expression without the flag `u` is a whole emoji),
   and dates are in UTC. A proxy
   believes what its traps say, also where the standard has it look whether that can be. Items of an

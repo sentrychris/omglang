@@ -38,10 +38,12 @@
 #                    function's code, a date's time
 #     [4] flags      1: props holds lists; 2: frozen; 4: every property
 #                    is hidden from for-in; 8: not extensible; 32: no
-#                    property can be deleted
+#                    property can be deleted; 64: an array with holes
 #     [5] hidden     a dict of the keys for-in does not see, or false
 #     [6] count      arrays only: how many items of [3] are in use (OMG
 #                    lists cannot shrink)
+#     [7] stored     arrays with holes only: see is_hole()
+#     [8] looks      ... and store_holed()
 #
 # Code. compile.omg turns a function into a "template": a list of
 # numbers to be run by exec() below, a stack machine. Local variables
@@ -1407,12 +1409,115 @@ proc get_elem(v, key) {
     return getv(v, to_key(key))
 }
 
+# --- holes in arrays ------------------------------------------------------------------------
+#
+# Array(3) has three places and nothing in them: map() passes them over,
+# `0 in Array(3)` is false. In the list of such an array they are `none`,
+# like an undefined that was put there, so that reading an item needs to
+# know nothing of this. What tells the two apart is only asked when the
+# array has flag 64: there `none` is a hole, unless the dict [7] has its
+# place because somebody did store undefined.
+
+proc is_hole(o, i) {
+    return (o[4] & 64) != 0 and type_of(o[3][i]) == 0 and not has_key(o[7], i)
+}
+
+# There may be holes from now on. The undefined that are there stay.
+proc make_holed(o) {
+    if (o[4] & 64) != 0 {
+        return true
+    }
+    o[4] |= 64
+    alloc stored := {}
+    alloc a := o[3]
+    alloc n := o[6]
+    alloc i := 0
+    loop i < n {
+        if type_of(a[i]) == 0 {
+            stored[i] := true
+        }
+        i := i + 1
+    }
+    if length(o) > 7 {
+        o[7] := stored
+    } else {
+        append(o, stored)
+        append(o, 0)
+    }
+    return true
+}
+
+# All holes are undefined now.
+proc fill_holes(o) {
+    o[4] := o[4] & ~64
+    o[7] := {}
+    return true
+}
+
+# Items are about to move. Holes move with them as they are; undefined that
+# was stored beside holes is rare, and then the holes are filled.
+proc before_moving(o) {
+    if (o[4] & 64) != 0 and length(o[7]) > 0 {
+        fill_holes(o)
+    }
+    return true
+}
+
+# The array h, new, has holes at these places.
+proc give_holes(h, places) {
+    alloc o := H[h]
+    if length(places) == 0 or o[0] != 1 {
+        return h
+    }
+    make_holed(o)
+    for i in places {
+        dict_delete(o[7], i)
+    }
+    return h
+}
+
+# Where the holes of an array are, from one place to another, counted from `at`.
+proc holes_of(o, from, to, at) {
+    return (o[4] & 64) == 0 ? [] : [i - from + at for i in from..to if is_hole(o, i)]
+}
+
+# a[i] := v in an array with holes, i being one of its places. When the last
+# one is written there is often no hole left, and the array is like others
+# again; to look for that is only worth it a few times.
+proc store_holed(o, i, v) {
+    alloc a := o[3]
+    a[i] := v
+    if type_of(v) == 0 {
+        o[7][i] := true
+    } elif i == o[6] - 1 and o[8] < 3 {
+        o[8] += 1
+        alloc j := 0
+        loop j < i {
+            if is_hole(o, j) {
+                return true
+            }
+            j := j + 1
+        }
+        fill_holes(o)
+    }
+    return true
+}
+
 proc arr_set(o, i, v) {
     alloc n := o[6]
     alloc a := o[3]
     if i < n {
+        if (o[4] & 64) != 0 {
+            return store_holed(o, i, v)
+        }
         a[i] := v
         return true
+    }
+    if i > n {
+        make_holed(o)
+    }
+    if (o[4] & 64) != 0 and type_of(v) == 0 {
+        o[7][i] := true
     }
     alloc cap := length(a)
     if i < cap {
@@ -1454,10 +1559,15 @@ proc arr_set_length(o, n2) {
             }
         }
         o[6] := n2
+        if (o[4] & 64) != 0 and length(o[7]) > 0 {
+            o[7] := {i: true for i in o[7] if int(i) < n2}
+        }
         return true
     }
     if n2 > n {
+        make_holed(o)
         arr_set(o, n2 - 1, U)
+        dict_delete(o[7], n2 - 1)
     }
     return true
 }
@@ -1648,6 +1758,16 @@ proc put_elem(target, key, v) {
                 return ta_set(o[3], it, v)
             }
         }
+        if o[0] == 1 and (o[4] & 2) == 0 {
+            alloc ia := int(key)
+            if ia == key {
+                if ia < o[6] - 1 and type_of(v) != 0 {
+                    o[3][ia] := v
+                    return true
+                }
+                return arr_set(o, ia, v)
+            }
+        }
     }
     return putv(target, to_key(key), v)
 }
@@ -1722,7 +1842,7 @@ proc has_own(h, k) {
             return true
         }
         alloc i := index_of_key(k)
-        return i >= 0 and i < o[6]
+        return i >= 0 and i < o[6] and not ((o[4] & 64) != 0 and is_hole(o, i))
     }
     if c == 2 {
         return type_of(func_prop(h, o, k)) != 5
@@ -1836,7 +1956,9 @@ proc delete_prop(h, k) {
     if o[0] == 1 {
         alloc i := index_of_key(k)
         if i >= 0 and i < o[6] {
+            make_holed(o)
             o[3][i] := U
+            dict_delete(o[7], i)
         }
     }
     return true
@@ -1875,7 +1997,12 @@ proc own_keys(h, all) {
     if c == 1 {
         alloc i := 0
         alloc n := o[6]
+        alloc holed := (o[4] & 64) != 0
         loop i < n {
+            if holed and is_hole(o, i) {
+                i := i + 1
+                continue
+            }
             append(out, "" + i)
             i := i + 1
         }
@@ -5071,7 +5198,7 @@ proc exec(base) {
                                     done := false
                                     if type_of(b) == 3 and type_of(a) == 2 and a != 0 {
                                         o := H[a]
-                                        if o[0] == 1 and b >= 0.0 and b < 4294967295.0 and (o[4] & 2) == 0 {
+                                        if o[0] == 1 and b >= 0.0 and b < 4294967295.0 and (o[4] & 66) == 0 {
                                             i := int(b)
                                             if i == b {
                                                 if i < o[6] {
@@ -7068,7 +7195,7 @@ proc exports() {
         describe: describe, index_of_key: index_of_key, func_name: func_name,
         put_or_throw: put_or_throw, proto_of: proto_of, set_proto: set_proto, symbol_keys: symbol_keys, can_construct: can_construct,
         func_prop: func_prop, get_r: get_r, get: get, getv: getv, get_elem: get_elem,
-        arr_set: arr_set, arr_set_length: arr_set_length, put_r: put_r, put: put, putv: putv,
+        arr_set: arr_set, arr_set_length: arr_set_length, is_hole: is_hole, fill_holes: fill_holes, before_moving: before_moving, give_holes: give_holes, holes_of: holes_of, make_holed: make_holed, put_r: put_r, put: put, putv: putv,
         put_elem: put_elem, define: define, hide: hide, define_hidden: define_hidden,
         define_accessor: define_accessor, has_own: has_own, has_prop: has_prop,
         own_raw: own_raw, delete_prop: delete_prop, note_symbol: note_symbol,

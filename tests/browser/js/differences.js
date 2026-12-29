@@ -2,10 +2,6 @@
 // in want/differences.txt are this engine's own; what a standard
 // engine prints is in the comment on each line.
 
-// An array has no holes: the gap is filled with undefined.
-var b = [1, 2, 3]; b.length = 1; b[3] = 4;
-console.log(b.hasOwnProperty(1), Object.keys(b).join());            // false 0,3
-
 // A string is a list of code points, not of UTF-16 units.
 console.log("😀".length, "😀".charCodeAt(0));                         // 2 55357
 
