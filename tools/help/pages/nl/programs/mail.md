@@ -1,4 +1,4 @@
-<!-- Translated from English page c6ba4d26. -->
+<!-- Translated from English page 8109f095. -->
 
 # E-mail
 
@@ -82,6 +82,29 @@ als u het programma de volgende keer opent.
 Een e-mail die de server weigert, blijft in ‘Wacht op verzending’, met de reden. Open hem om hem te
 wijzigen, en verstuur hem opnieuw.
 
+## Ondertekende en versleutelde e-mails
+
+Een ondertekende e-mail laat zien van wie hij is en dat niemand hem heeft gewijzigd. Een versleutelde
+kan alleen worden gelezen door wie hem krijgt; elke andere kan worden gelezen door iedereen die
+onderweg een server beheert. Voor allebei hebt u een sleutel nodig: ‘Je sleutels…’ in het menu
+‘Bestand’, onder uw adres, maakt er een of haalt er een uit een bestand. Dat kan een certificaat van
+uw bedrijf zijn (S/MIME) of een sleutel van een ander programma (OpenPGP).
+
+- ‘Ondertekenen’, als u een e-mail schrijft: uw sleutel gaat mee, zodat anderen versleuteld kunnen
+  antwoorden
+- ‘Versleutelen’: daarvoor is een sleutel nodig van iedereen die de e-mail krijgt. Die komt met een
+  e-mail die zij hebben ondertekend, of uit een bestand, met ‘Sleutels van anderen…’ in het menu
+  ‘Bestand’
+- Boven een ondertekende e-mail staat wie hem heeft ondertekend, of wat er niet klopt. ‘Details…’ zegt
+  meer
+- Iedereen kan een sleutel met elke naam maken. Vraag om zeker te zijn de eigenaar naar het nummer,
+  bijvoorbeeld per telefoon, en vergelijk het: ‘Het nummer vergelijken…’
+- ‘Een kopie opslaan…’, bij uw sleutels: zonder uw sleutel kan niemand de e-mails lezen die voor u
+  zijn versleuteld, ook u niet
+
+Anderen kunnen nog steeds zien wie aan wie schrijft, en wanneer. ‘Zoeken’ vindt niet wat er in
+versleutelde e-mails staat.
+
 ## Wat niet wordt getoond
 
 - Afbeeldingen die niet in de e-mail zitten, worden nooit opgehaald: de afzender zou zien wanneer en
@@ -92,7 +115,8 @@ wijzigen, en verstuur hem opnieuw.
   andere zijn dan die van de pagina: lees die in de vraag
 - Een bestand dat een programma zou kunnen zijn, wordt hier niet geopend. U kunt het bewaren als u weet wie
   het heeft gestuurd en waarom
-- Versleutelde e-mails (PGP, S/MIME) zijn niet te lezen, en handtekeningen worden niet gecontroleerd
+- Een versleutelde e-mail die onderweg is gewijzigd, wordt niet getoond, en ook niet een voor een
+  sleutel die u niet hebt. Er staat dan dat het zo is
 
 ## Is het veilig?
 

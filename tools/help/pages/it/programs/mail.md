@@ -1,4 +1,4 @@
-<!-- Translated from English page c6ba4d26. -->
+<!-- Translated from English page 8109f095. -->
 
 # E-mail
 
@@ -83,6 +83,27 @@ quando apre il programma la volta dopo.
 Un’e-mail che il server rifiuta resta in «In attesa di essere inviate», con il motivo. La apra per
 cambiarla, e la invii di nuovo.
 
+## E-mail firmate e cifrate
+
+Un’e-mail firmata mostra di chi è e che nessuno l’ha cambiata. Una cifrata la possono leggere solo i
+destinatari; ogni altra la può leggere chiunque gestisca un server lungo il percorso. Per entrambe le
+cose serve una chiave: «Le tue chiavi…» nel menu «File», sotto il Suo indirizzo, ne crea una o la
+prende da un file. Può essere un certificato della Sua azienda (S/MIME) o una chiave di un altro
+programma (OpenPGP).
+
+- «Firma», quando scrive un’e-mail: la Sua chiave va con essa, così possono risponderLe in modo
+  cifrato
+- «Cifra»: serve una chiave di tutti i destinatari. Arriva con un’e-mail che hanno firmato, o da un
+  file, con «Chiavi di altri…» nel menu «File»
+- Sopra un’e-mail firmata è scritto chi l’ha firmata, o che cosa non va. «Dettagli…» dice di più
+- Chiunque può creare una chiave con qualsiasi nome. Per essere sicuri, chieda il numero al
+  proprietario, per esempio al telefono, e lo confronti: «Confronta il numero…»
+- «Salva una copia…», nelle Sue chiavi: senza la Sua chiave nessuno può leggere le e-mail cifrate per
+  Lei, nemmeno Lei
+
+Gli altri possono comunque vedere chi scrive a chi, e quando. «Cerca» non trova ciò che è scritto
+nelle e-mail cifrate.
+
 ## Che cosa non viene mostrato
 
 - Le immagini che non sono nell’e-mail non vengono mai scaricate: il mittente vedrebbe quando e dove la
@@ -93,7 +114,8 @@ cambiarla, e la invii di nuovo.
   rispetto a quello della pagina: legga quello nella domanda
 - Un file che potrebbe essere un programma non si apre da qui. Può salvarlo se sa chi l’ha mandato e
   perché
-- Le e-mail cifrate (PGP, S/MIME) non si possono leggere, e le firme non vengono controllate
+- Un’e-mail cifrata che è stata cambiata lungo il percorso non viene mostrata, e nemmeno una per una
+  chiave che Lei non ha. Al suo posto è scritto questo
 
 ## È sicuro?
 

@@ -1,4 +1,4 @@
-<!-- Translated from English page c6ba4d26. -->
+<!-- Translated from English page 8109f095. -->
 
 # E-mail
 
@@ -81,6 +81,27 @@ você abrir o programa da próxima vez.
 
 Um e-mail que o servidor recusa fica em “Aguardando envio”, com o motivo. Abra-o para mudá-lo, e envie de novo.
 
+## E-mails assinados e criptografados
+
+Um e-mail assinado mostra de quem é e que ninguém o alterou. Um criptografado só pode ser lido por
+quem o recebe; qualquer outro pode ser lido por todos os que cuidam de um servidor no caminho. Para as
+duas coisas você precisa de uma chave: “Suas chaves…” no menu “Arquivo”, abaixo do seu endereço, cria
+uma ou a traz de um arquivo. Pode ser um certificado da sua empresa (S/MIME) ou uma chave de outro
+programa (OpenPGP).
+
+- “Assinar”, quando você escreve um e-mail: sua chave vai junto, para que possam responder de forma
+  criptografada
+- “Criptografar”: é preciso uma chave de todos os que recebem o e-mail. Ela vem com um e-mail que eles
+  assinaram, ou de um arquivo, com “Chaves de outras pessoas…” no menu “Arquivo”
+- Acima de um e-mail assinado está escrito quem o assinou, ou o que está errado. “Detalhes…” diz mais
+- Qualquer pessoa pode criar uma chave com qualquer nome. Para ter certeza, pergunte o número a quem
+  ela pertence, por telefone, por exemplo, e compare: “Comparar o número…”
+- “Salvar uma cópia…”, nas suas chaves: sem a sua chave ninguém consegue ler os e-mails criptografados
+  para você, nem você
+
+Outros ainda podem ver quem escreve para quem, e quando. “Pesquisar” não encontra o que está nos
+e-mails criptografados.
+
 ## O que não é mostrado
 
 - Imagens que não estão no e-mail nunca são buscadas: o remetente veria quando e onde você o lê
@@ -89,7 +110,8 @@ Um e-mail que o servidor recusa fica em “Aguardando envio”, com o motivo. Ab
 - Um link diz aonde leva, e pergunta antes de abrir o navegador. O nome no texto pode ser outro que não o da
   página: leia o que está na pergunta
 - Um arquivo que poderia ser um programa não é aberto daqui. Você pode salvá-lo se souber quem o enviou e por quê
-- E-mails criptografados (PGP, S/MIME) não podem ser lidos, e assinaturas não são verificadas
+- Um e-mail criptografado que foi alterado no caminho não é mostrado, nem um para uma chave que você
+  não tem. No lugar dele, isso é dito
 
 ## É seguro?
 
