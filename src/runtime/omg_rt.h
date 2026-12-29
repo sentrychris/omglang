@@ -179,6 +179,7 @@ __asm__(
 #if defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)
 #define OMG_ASAN 1
 #include <sanitizer/common_interface_defs.h>
+#include <sanitizer/lsan_interface.h>
 #include <sanitizer/asan_interface.h>
 #endif
 #endif
@@ -13786,6 +13787,10 @@ static void omg_stack_new(OmgCo *c) {
         if (p == (char *)MAP_FAILED) { fprintf(stderr, "out of memory\n"); exit(1); }
 #ifdef MADV_NOHUGEPAGE
         madvise(p, size * n, MADV_NOHUGEPAGE);  /* the first word would cost 2 MiB */
+#endif
+#if defined(OMG_ASAN) && defined(__linux__)
+        /* What only a coroutine holds that stands still at the end is no leak. */
+        __lsan_register_root_region(p, size * n);
 #endif
         while (n-- > 0) {
             *(char **)(p + n * size) = omg_stacks;

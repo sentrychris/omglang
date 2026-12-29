@@ -54,7 +54,8 @@ one item after the other, with the same result.
 workers.count(): Int
 ```
 
-How many processors this program may use.
+How many processors this program may use. In a container that may use so much of them, such as 1.5, it is
+that number, rounded up.
 
 ## map
 
