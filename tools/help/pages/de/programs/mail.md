@@ -1,4 +1,4 @@
-<!-- Translated from English page 93abe6ba. -->
+<!-- Translated from English page c6ba4d26. -->
 
 # E-Mail
 
@@ -22,6 +22,11 @@ Sie nach „IMAP“ und „SMTP“.
 
 Unter „Datei“ stehen die Einstellungen jedes Kontos und „Weiteres Konto …“.
 
+Kommen in demselben Konto auch E-Mails an andere Adressen an, tragen Sie diese in den
+Einstellungen bei „Ihre anderen Adressen“ ein. Dann stehen sie beim Schreiben unter „Von“ zur
+Wahl, und eine Antwort geht von der Adresse aus, an die die E-Mail geschrieben war. Ihr Anbieter
+muss das erlauben.
+
 ## Lesen
 
 Links stehen die Ordner mit der Zahl der E-Mails, die Sie noch nicht gelesen haben. Die E-Mail,
@@ -36,12 +41,23 @@ die Sie wählen, steht unter der Liste und gilt nach einer Sekunde als gelesen.
 - `Shift` oder `Ctrl` und ein Klick wählt mehrere aus. Sie lassen sich in einen Ordner ziehen
 - `F5`: sieht nach neuen E-Mails. Sie kommen auch von selbst
 
-„Suchen“ findet Namen, Adressen und Betreffe, während Sie tippen. Mit `Enter` sieht der Server
-auch in den Texten der E-Mails nach.
+„Suchen“ findet Namen, Adressen und Betreffe, während Sie tippen. `Enter` durchsucht auch die
+Texte der E-Mails, erst auf diesem Computer und dann auf dem Server. Alle Wörter müssen in der
+E-Mail stehen. Wörter, die zusammengehören, stehen in Anführungszeichen: `"cup of tea"`.
 
 E-Mails, die Sie geöffnet haben, und die der letzten 30 Tage liegen auf diesem Computer und
 lassen sich ohne Netz lesen. Was Sie inzwischen mit ihnen tun, geschieht später auch auf dem
 Server.
+
+## Neue E-Mails einsortieren
+
+„Regeln für neue E-Mails …“ im Menü „Datei“ legt neue E-Mails in Ordner, markiert sie als gelesen
+oder gibt ihnen einen Stern. Eine Regel nennt Wörter aus Absender, Empfänger oder Betreff, und die
+erste passende gilt. „E-Mails wie diese einsortieren …“ im Menü „E-Mail“ beginnt eine Regel mit
+dem Absender der angezeigten E-Mail.
+
+Regeln wirken, solange das Mailprogramm läuft. Eine E-Mail, die Sie in den Posteingang
+zurückholen, bleibt dort.
 
 ## Einladungen
 
