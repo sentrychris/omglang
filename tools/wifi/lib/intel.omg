@@ -91,7 +91,10 @@ alloc ORDER := 0x20000                  # what they say, each in 2048 bytes,
 alloc FRAME := 0x40000                  # and the frames, the same
 alloc HEARD := 0xC0000                  # what it hears, each time in 4096
 alloc CODE := 0x2C0000                  # what its processors run
-alloc MEMORY := 0x480000
+alloc FRAMES_2 := 0x480000              # the queue of frames that it sends many at a time,
+alloc FRAME_2 := 0x490000               # what they say,
+alloc COUNTS_2 := 0x4800                # and how long they are
+alloc MEMORY := 0x510000
 
 alloc PIECE := 2048
 alloc PAGE := 4096
@@ -100,7 +103,8 @@ alloc LONGEST := PIECE - 28             # the largest frame
 # Places in the queues.
 alloc ORDERS_MOST := 32
 alloc FRAMES_MOST := 256
-alloc MOST_OUT := 64                    # frames that it may have at once, so that none waits long
+alloc MOST_OUT := 64                    # frames that it may have at once, so that none waits long,
+alloc MOST_FAST := 128                  # and with 802.11n: 64 on their way, and the next 64
 alloc FREE_ALL := 512                   # places for what it hears
 alloc FREE_MOST := 504                  # as many as we use: it wants a multiple of 8
 
@@ -191,6 +195,7 @@ alloc O_STAY := [3, 0x05]
 alloc O_WARM := [4, 0x04]
 alloc O_RECEIVER := [5, 0x08]
 alloc O_RATES := [5, 0x0F]
+alloc O_HEAP := [5, 0x16]
 alloc O_QUEUE := [5, 0x17]
 alloc O_READ := [12, 0x00]
 alloc O_ABOUT := [12, 0x02]
@@ -201,7 +206,7 @@ alloc VERSIONS := [
     [O_CHANNEL, 4], [O_LOOK_SETUP, 5], [O_LOOK, 15], [O_LOOK_END, 1], [O_STATION, 12], [O_STATION_GONE, 2], [O_FRAME, 9],
     [O_FLUSH, 2], [O_MEMBER, 5], [O_BIND, 2], [O_POWER, 6], [O_ANTENNAS, 1], [O_BLUETOOTH, 6], [O_MEMBER_POWER, 1],
     [O_COUNTRY, 1], [O_GROUPS, 1], [O_STORE, 3], [O_BEACONS, 4], [O_CHIPS, 2], [O_STAY, 1], [O_WARM, 1], [O_RECEIVER, 2],
-    [O_RATES, 4], [O_QUEUE, 3],
+    [O_RATES, 4], [O_HEAP, 2], [O_QUEUE, 3],
 ]
 
 # What it says by itself, by number.
@@ -212,15 +217,20 @@ alloc S_LOOKED := 0x0F
 alloc S_SENT := 0x1C
 alloc S_HEARD := 0xC1
 alloc S_COUNTRY := 0xC9
+alloc S_SKIPPED := 0xC2
+alloc S_ANSWERED := 0xC5
+alloc S_PACE := 0xF7                    # of the group of O_RATES
 
 alloc ADD := 1
 alloc CHANGE := 2
 alloc REMOVE := 3
 alloc NONE := 0xFFFFFFFF
+alloc ALL_SORTS := 15                   # the queue for whatever has none of its own
 
 alloc ANSWER := 2000                    # ms for an answer
 alloc LOOKING := 20000                  # and for a look at all channels
 alloc QUIET := 300                      # until the last frames are out
+alloc STUCK := 15000                    # frames that are not out after that long will never be
 alloc STAY := 900                       # so long it leaves a channel for nothing when we join
                                         # (in units of 1.024 ms)
 
@@ -332,8 +342,15 @@ class Radio {
         self.tables := none             # where it writes why its program has stopped
         self.net := none
         self.place := none              # our place in a network
+        self.able := none               # what it can do with 802.11n (frames.ht)
+        self.plain := false             # whoever has made us wants to do without that
         self.queue := none
+        self.many := none               # the queue for frames that go out many at a time
+        self.heaps := []                # sorts of traffic that come many at a time
         self.early := []                # frames that wait until there is a queue for them
+        self.settling := false          # or until we may use it
+        self.pace := 0                  # Mbit/s at which it begins to send a frame,
+        self.hears_at := 0              # and at which the last one came
         self.looking := none
         self.beacon := none             # when the access point has last said who it is
         self.stays := false
@@ -347,7 +364,11 @@ class Radio {
         self.jobs.tick()
         return self.card.interrupts ? none : self.interrupted()
     }
-    proc full() { return length(self.early) + (self.queue == none ? 0 : self.queue.out) >= MOST_OUT }
+    proc full() {
+        alloc out := length(self.early)
+        for q in [self.queue, self.many] { if q != none { out += q.out } }
+        return out >= (self.many == none ? MOST_OUT : MOST_FAST)
+    }
 
     proc _fail(why) {
         if self.over { return none }
@@ -649,6 +670,8 @@ class Radio {
         loop self.speaks >> self.antenna & 1 == 0 { self.antenna += 1 }
         self.sorts := bytes.read_u32_le(b, 8)
         self.asks := b[20] != 0
+        # 65535 bytes at once, with 4 us between two frames of them.
+        if self.sorts & 4 != 0 and not self.plain { self.able := {wide: [], heap: 3, gap: 5} }
         self._allowed(b, 24)
         self.address := self._own_address()
         if self.address == none { return self._fail("it has no address") }
@@ -659,11 +682,18 @@ class Radio {
         if length(b) < at + 4 { return none }
         alloc n := bytes.read_u32_le(b, at)
         if n == 0 or n > 128 or length(b) < at + 4 + 4 * n { return none }
-        alloc out := []
+        alloc [out, wide] := [[], []]
         for i, c in CHANNELS {
-            if i < n and bytes.read_u32_le(b, at + 4 + 4 * i) & 1 != 0 and self.sorts & (c < 15 ? 1 : 2) != 0 { append(out, c) }
+            if i >= n { break }
+            alloc may := bytes.read_u32_le(b, at + 4 + 4 * i)
+            if may & 1 == 0 or self.sorts & (c < 15 ? 1 : 2) == 0 { continue }
+            append(out, c)
+            # Together with the one beside it, but not on 2.4 GHz, where that is in the way of
+            # nearly everybody.
+            if may & 0x200 != 0 and c > 14 { append(wide, c) }
         }
         if length(out) > 0 { self.channels := out }
+        if self.able != none { self.able.wide := wide }
         return none
     }
     proc _own_address() {
@@ -802,12 +832,15 @@ class Radio {
             if number & 0x8000 == 0 and number >> 8 == 0 { self._answered(number & 255, group & 0x40 != 0, body) }
             elif group & 0x3F <= 1 { self._says(code, body) }
             elif group == 3 and code == 0xFB and length(body) >= 12 { self.stays := bytes.read_u32_le(body, 8) != 0 }
+            elif group == 5 and code == S_PACE and length(body) >= 12 and body[4] & 1 != 0 { self.pace := speed(bytes.read_u32_le(body, 8)) }
         }
         return none
     }
     proc _says(code, b) {
         if code == S_HEARD { return self._frame(b) }
         if code == S_SENT { return self._sent(b) }
+        if code == S_ANSWERED { return self._answered_many(b) }
+        if code == S_SKIPPED and length(b) >= 8 { return self.on == none ? none : self.on.skipped(b[0] & 15, bytes.read_u16_le(b, 4) & 0xFFF) }
         if code == S_ALIVE { return self._alive(b) }
         if code == S_BEGUN { self.begun := true }
         if code == S_LOOKED { return self._looked() }
@@ -912,10 +945,17 @@ class Radio {
     proc tune(channel, then) {
         if self.net != none {
             self._call(proc() {
-                self.place.channel := channel
-                return none
+                alloc p := self.place
+                p.channel := channel
+                if p.side != 0 {
+                    # Alone at first. The access point says there which one goes with it.
+                    p.side := 0
+                    p.fast := {**p.fast, side: 0}
+                    self._rates(p)
+                    self._station(p, 1)
+                }
+                return self._channel(CHANGE)
             })
-            self._channel(CHANGE)
         }
         return self._call(then)
     }
@@ -923,70 +963,145 @@ class Radio {
     # The access point that we belong to, or none.
     proc network(net) {
         if self.net != none { self._leave() }
+        self.pace := 0
+        self.hears_at := 0
         if net == none { return none }
         self.net := net
         self.beacon := none
-        alloc p := {net: net, channel: net.channel, inside: false, id: 0}
+        alloc p := {net: net, channel: net.channel, side: 0, inside: false, id: 0, fast: none}
         self._call(proc() {
             self.place := p
             return none
         })
         self._channel(ADD)
-        self._order(O_RECEIVER, bytes.u32_le(0) + bytes.u32_le(self.hears << 1 | 1 << 10 | 1 << 12) + bytes_repeat(0, 24), none)
         self._member(p, ADD)
         self._order(O_MEMBER_POWER, bytes_repeat(0, 6) + bytes.u16_le(25) + bytes_repeat(0, 32), none)
         self._bind(ADD)
         self._station(p, 0)
-        self._order(O_QUEUE, bytes.u32_le(0) + bytes.u32_le(1) + bytes.u32_le(15) + bytes.u32_le(0) + bytes.u32_le(5) +
-            bytes.u64_le(self.card.memory + COUNTS) + bytes.u64_le(self.card.memory + FRAMES), proc(b) {
-            if length(b) < 6 { return self._fail("it has no queue for frames") }
-            alloc at := bytes.read_u16_le(b, 4) & 255
-            self.queue := {id: bytes.read_u16_le(b, 0), at: at, done: at, out: 0, waits: {}}
+        self._queue(ALL_SORTS, FRAMES, FRAME, COUNTS, proc(q) {
+            self.queue := q
             return none
         })
         # It stays on this channel until we are in, or that much time has gone.
         self._order(O_STAY, bytes.u32_le(0) + bytes.u32_le(ADD) + bytes.u32_le(0) + bytes.u32_le(STAY) + bytes_repeat(0, 8), none)
         self._call(proc() {
             self.stays := true
-            alloc all := self.early
-            self.early := []
-            for f in all { self._put(f[0], f[1], f[2]) }
-            return none
+            return self._send_early()
         })
         return none
     }
+    # A queue for frames of one sort of traffic, and then(it).
+    proc _queue(sort, frames_at, says_at, counts_at, then) {
+        return self._order(O_QUEUE, bytes.u32_le(0) + bytes.u32_le(1) + bytes.u32_le(sort) + bytes.u32_le(0) + bytes.u32_le(5) +
+            bytes.u64_le(self.card.memory + counts_at) + bytes.u64_le(self.card.memory + frames_at), proc(b) {
+            if length(b) < 6 { return self._fail("it has no queue for frames") }
+            alloc at := bytes.read_u16_le(b, 4) & 255
+            return then({id: bytes.read_u16_le(b, 0), sort: sort, at: at, done: at, out: 0, number: at, waits: {}, frames: frames_at, says: says_at, counts: counts_at, watch: none, moved: 0})
+        })
+    }
     # The access point has taken us.
-    proc joined(id) {
+    proc joined(id, fast) {
+        # Frames wait until everything is ready for them.
+        if fast != none { self.settling := true }
         return self._call(proc() {
             alloc p := self.place
             if p == none { return none }
             p.id := id & 0x3FFF
             p.inside := true
+            p.fast := fast
+            if fast != none {
+                p.side := fast.side
+                if p.side != 0 { self._channel(CHANGE) }
+            }
             self._station(p, 1)
             if self.beacon != none { self._member(p, CHANGE) }
-            alloc rates := 0
-            for r in p.net.rates { for i, speed in frames.RATES { if r & 0x7F == speed { rates := rates | 1 << i } } }
-            # 20 MHz, and only the rates of before 802.11n.
-            self._order(O_RATES, bytes.u32_le(0) + to_bytes([0, 0, self.speaks, 0, 0, 0]) + bytes.u16_le(rates) + bytes_repeat(0, 16), none)
+            self._rates(p)
             self._store(true)
             # What is for groups comes in, all of it.
-            return self._order(O_GROUPS, to_bytes([1, 0, 0, 1]) + p.net.address + to_bytes([0, 0]), none)
+            self._order(O_GROUPS, to_bytes([1, 0, 0, 1]) + p.net.address + to_bytes([0, 0]), none)
+            if fast == none { return none }
+            self._queue(0, FRAMES_2, FRAME_2, COUNTS_2, proc(q) {
+                self.many := q
+                return none
+            })
+            return self._call(proc() {
+                self.settling := false
+                return self._send_early()
+            })
         })
+    }
+    # It does 802.11n another way from now on. When it uses less, we stop first to send that way.
+    proc changed(fast) {
+        return self._call(proc() {
+            alloc p := self.place
+            if p == none or not p.inside { return none }
+            alloc less := fast.side == 0
+            alloc was := p.side
+            p.fast := fast
+            p.side := fast.side
+            if less {
+                self._rates(p)
+                self._station(p, 1)
+            }
+            if p.side != was { self._channel(CHANGE) }
+            if less { return self._member(p, CHANGE) }
+            self._station(p, 1)
+            self._member(p, CHANGE)
+            return self._rates(p)
+        })
+    }
+    # How it may send: it finds out by itself what is best.
+    proc _rates(p) {
+        alloc rates := 0
+        for r in p.net.rates { for i, speed in frames.RATES { if r & 0x7F == speed { rates := rates | 1 << i } } }
+        alloc f := p.fast
+        if f == none { return self._order(O_RATES, bytes.u32_le(0) + to_bytes([0, 0, self.speaks, 0, 0, 0]) + bytes.u16_le(rates) + bytes_repeat(0, 16), none) }
+        return self._order(O_RATES, bytes.u32_le(0) + to_bytes([f.side == 0 ? 0 : 1, 1, self.speaks, f.side == 0 ? f.short & 1 : f.short, 0, 0]) + bytes.u16_le(rates) +
+            bytes.u16_le(f.rates) + bytes_repeat(0, 10) + bytes.u16_le(3839) + bytes_repeat(0, 2), none)
+    }
+
+    # Say with one answer which of many frames have arrived, or not any more.
+    proc heap(sort, first, size, then) {
+        return self._call(proc() {
+            alloc p := self.place
+            if p == none or not p.inside { return size == 0 ? none : then(false) }
+            if size == 0 { return sort in self.heaps ? self._no_heap(sort) : none }
+            return self._order(O_HEAP, bytes.u32_le(0) + bytes.u32_le(1) + bytes.u32_le(sort) + bytes.u16_le(first) + bytes.u16_le(size), proc(b) {
+                # It says in which of its 32 places. It can have none for one more.
+                alloc fine := length(b) >= 4 and bytes.read_u32_le(b, 0) < 32
+                if fine { append(self.heaps, sort) }
+                return then(fine)
+            })
+        })
+    }
+    proc _no_heap(sort) {
+        self.heaps := [s for s in self.heaps if s != sort]
+        return self._order(O_HEAP, bytes.u32_le(2) + bytes.u32_le(1) + bytes.u32_le(sort) + bytes_repeat(0, 4), none)
+    }
+
+    proc _send_early() {
+        alloc all := self.early
+        self.early := []
+        for f in all { self._put(f[0], f[1], f[2]) }
+        return none
     }
 
     proc _leave() {
         self.net := none
-        self._until(proc() { return self.queue == none or self.queue.out == 0 }, QUIET, proc() { return none })
+        self._until(proc() { return (self.queue == none or self.queue.out == 0) and (self.many == none or self.many.out == 0) }, QUIET, proc() { return none })
         return self._call(proc() {
             alloc p := self.place
+            for sort in self.heaps { self._no_heap(sort) }
+            alloc many := self.many != none
             self._order(O_FLUSH, bytes.u32_le(0) + bytes.u32_le(0xFFFF), none)
             self._call(proc() {
-                alloc q := self.queue
+                alloc all := [q for q in [self.queue, self.many] if q != none]
                 self.queue := none
+                self.many := none
+                self.settling := false
                 for f in self.early { f[2](false) }
                 self.early := []
-                if q == none { return none }
-                for k in dict_keys(q.waits) { q.waits[k](false) }
+                for q in all { for k in dict_keys(q.waits) { q.waits[k](false) } }
                 return none
             })
             if p.inside {
@@ -995,7 +1110,7 @@ class Radio {
                 self._member(p, CHANGE)
             }
             if self.stays { self._order(O_STAY, bytes.u32_le(0) + bytes.u32_le(REMOVE) + bytes_repeat(0, 16), none) }
-            self._order(O_QUEUE, bytes.u32_le(1) + bytes.u32_le(1) + bytes.u32_le(15) + bytes_repeat(0, 24), none)
+            for sort in many ? [0, ALL_SORTS] : [ALL_SORTS] { self._order(O_QUEUE, bytes.u32_le(1) + bytes.u32_le(1) + bytes.u32_le(sort) + bytes_repeat(0, 24), none) }
             self._order(O_STATION_GONE, bytes.u32_le(0), none)
             self._bind(REMOVE)
             self._order(O_MEMBER, bytes.u32_le(0) + bytes.u32_le(REMOVE) + bytes_repeat(0, 140), none)
@@ -1009,19 +1124,29 @@ class Radio {
     }
 
     proc _channel(what) {
-        return self._order(O_CHANNEL, proc() {
-            alloc c := self.place.channel
-            return bytes.u32_le(0) + bytes.u32_le(what) + bytes.u32_le(c) + to_bytes([c < 15 ? 1 : 0, 0, 0, 0]) + bytes_repeat(0, 16)
+        self._order(O_CHANNEL, proc() {
+            alloc [c, side] := [self.place.channel, self.place.side]
+            # Alone, or with the one behind or before it: that we are above the middle then.
+            return bytes.u32_le(0) + bytes.u32_le(what) + bytes.u32_le(c) + to_bytes([c < 15 ? 1 : 0, side == 0 ? 0 : 1, side < 0 ? 4 : 0, 0]) + bytes_repeat(0, 16)
         }, none)
+        # With which antennas it hears there.
+        return what == REMOVE ? none : self._order(O_RECEIVER, bytes.u32_le(0) + bytes.u32_le(self.hears << 1 | 1 << 10 | 1 << 12) + bytes_repeat(0, 24), none)
     }
     proc _bind(what) {
         alloc who := what == ADD ? 0 : NONE
         return self._order(O_BIND, bytes.u32_le(0) + bytes.u32_le(what) + bytes.u32_le(who) + bytes.u32_le(NONE) + bytes.u32_le(NONE) + bytes_repeat(0, 8), none)
     }
     proc _station(p, change) {
-        # No frames in heaps, and nothing about more than one antenna or more than 20 MHz.
-        return self._order(O_STATION, to_bytes([change, 0, 0xFF, 0xFF]) + bytes.u32_le(0) + (change == 1 ? bytes_repeat(0, 6) : p.net.address) + bytes_repeat(0, 10) +
-            bytes.u32_le(0x3C000000) + bytes_repeat(0, 20), proc(b) {
+        # Nothing about more than one antenna. How many bytes it takes at once and the pause
+        # between two frames only counts with 802.11n, and pauses below 2 us are none to the card.
+        alloc [flags, about] := [0, 0x3C020000]
+        alloc f := p.fast
+        if f != none {
+            flags := (f.side == 0 ? 0 : 1 << 26) | f.heap << 19 | (f.gap < 4 ? 0 : f.gap << 23)
+            about := about | 0xF << 19 | 7 << 23
+        }
+        return self._order(O_STATION, to_bytes([change, 0, 0xFF, 0xFF]) + bytes.u32_le(0) + (change == 1 ? bytes_repeat(0, 6) : p.net.address) + bytes_repeat(0, 6) +
+            bytes.u32_le(flags) + bytes.u32_le(about) + bytes_repeat(0, 20), proc(b) {
             if length(b) < 4 or b[0] != 1 { return self._fail(f"it does not take an access point (number {length(b) < 4 ? 0 : b[0]})") }
             return none
         })
@@ -1039,9 +1164,12 @@ class Radio {
             bytes.write_u32_le(b, 32, cck)
             bytes.write_u32_le(b, 36, ofdm)
             bytes.write_u32_le(b, 48, net.short ? 0x10 : 0)
+            # Older radios that hear us have to be told that somebody speaks.
+            alloc f := p.fast
+            if f != none and (f.guard == 1 or f.guard == 3 or f.guard == 2 and f.side != 0) { bytes.write_u32_le(b, 40, 0x1800000) }
             # Frames for groups, and beacons.
             bytes.write_u32_le(b, 52, 0x44)
-            bytes.write_u32_le(b, 56, net.wmm ? 1 : 0)
+            bytes.write_u32_le(b, 56, (net.wmm ? 1 : 0) | (f == none ? 0 : 2))
             # How long each sort of traffic waits for its turn, the least urgent first, and which
             # queue inside of it that is.
             for i, v in net.wmm ? TURNS : [[15, 1023, 2, 0] for i in 0..4] {
@@ -1077,13 +1205,21 @@ class Radio {
             self._call(proc() { return then(false) })
             return none
         }
-        if self.queue == none or length(self.early) > 0 { return append(self.early, [f, rate, then]) }
+        if self.queue == none or self.settling or length(self.early) > 0 { return append(self.early, [f, rate, then]) }
         return self._put(f, rate, then)
     }
     proc _put(f, rate, then) {
-        alloc q := self.queue
         alloc head := frames.header(f)
+        alloc q := self.queue
+        # Ordinary traffic goes the fast way. There the number of a frame has to be that of its
+        # place: the card tells by it which ones the access point has.
+        if self.many != none and f[0] == frames.QOS and f[24] & 15 == 0 {
+            q := self.many
+            f[22] := q.number << 4 & 0xF0
+            f[23] := q.number >> 4 & 255
+        }
         if q.out >= FRAMES_MOST - 8 or head == 0 { return then(false) }
+        q.number := q.number + 1 & 0xFFF
         alloc at := q.at
         # What is behind the header begins at a multiple of 4.
         alloc gap := -head & 3
@@ -1092,28 +1228,56 @@ class Radio {
         bytes.write_u16_le(b, 2, q.id << 8 | at)
         bytes.write_u16_le(b, 4, length(f))
         bytes.write_u16_le(b, 6, head // 2 << 8 | (gap > 0 ? 0x2000 : 0))
-        # At the rate that we say, and without a key of its own.
-        bytes.write_u32_le(b, 8, 3)
-        bytes.write_u32_le(b, 20, 1 << 14 + self.antenna | (rate < 4 ? rate : 0x100 | rate - 4))
+        # Without a key of its own, and at the rate that we say, or that it finds best.
+        bytes.write_u32_le(b, 8, rate == none ? 2 : 3)
+        if rate != none { bytes.write_u32_le(b, 20, 1 << 14 + self.antenna | (rate < 4 ? rate : 0x100 | rate - 4)) }
         b := gap == 0 ? b + f : b + f[:head] + bytes_repeat(0, gap) + f[head:]
         alloc sizes := [20, 4 + head + gap]
         if length(f) > head { append(sizes, length(f) - head) }
-        self.card.put(FRAME + PIECE * at, b)
-        self._describe(FRAMES + 256 * at, FRAME + PIECE * at, sizes)
+        self.card.put(q.says + PIECE * at, b)
+        self._describe(q.frames + 256 * at, q.says + PIECE * at, sizes)
         # How many words the frame has, and how many times 64 bytes describe it, less one.
-        self.card.put(COUNTS + 2 * at, bytes.u16_le((length(f) + 3) // 4 | (2 + 10 * length(sizes) + 63) // 64 - 1 << 12))
+        self.card.put(q.counts + 2 * at, bytes.u16_le((length(f) + 3) // 4 | (2 + 10 * length(sizes) + 63) // 64 - 1 << 12))
         q.waits[f"{at}"] := then
+        if q.out == 0 { q.moved := jobs.now() }
         q.out += 1
+        self._watch(q)
         q.at := at + 1 & 255
         return self._set(DOORBELL, q.id << 16 | q.at)
     }
+    # A card that does not send any more says nothing about it.
+    proc _watch(q) {
+        if q.watch != none { return none }
+        q.watch := self.jobs.at(q.moved + STUCK - jobs.now(), proc() {
+            q.watch := none
+            if q.out == 0 or q != self.queue and q != self.many { return none }
+            if jobs.now() - q.moved >= STUCK { return self._fail(f"it does not send ({q.out} frames for {q.sort})") }
+            return self._watch(q)
+        })
+        return none
+    }
     # It says what became of a frame, and up to where it is done.
     proc _sent(b) {
-        alloc q := self.queue
-        if length(b) < 48 or q == none or bytes.read_u16_le(b, 36) != q.id { return none }
-        alloc there := b[40] == 1 or b[40] == 2
-        alloc until := bytes.read_u32_le(b, 44) & 255
+        # Of many at once it says that with S_ANSWERED.
+        if length(b) < 48 or b[0] > 1 { return none }
+        return self._sent_until(bytes.read_u16_le(b, 36), bytes.read_u32_le(b, 44), b[40] == 1 or b[40] == 2)
+    }
+    # The access point has answered many of them.
+    proc _answered_many(b) {
+        if length(b) < 32 { return none }
+        alloc some := bytes.read_u16_le(b, 16) > 0
+        for i in 0..bytes.read_u16_le(b, 28) {
+            if 40 + 8 * i > length(b) { return none }
+            self._sent_until(bytes.read_u16_le(b, 32 + 8 * i), bytes.read_u16_le(b, 34 + 8 * i), some)
+        }
+        return none
+    }
+    proc _sent_until(id, until, there) {
+        alloc q := self.many != none and self.many.id == id ? self.many : self.queue
+        if q == none or q.id != id { return none }
+        until := until & 255
         if until - q.done & 255 > q.out { return none }
+        if until != q.done { q.moved := jobs.now() }
         loop q.done != until {
             alloc key := f"{q.done}"
             q.done := q.done + 1 & 255
@@ -1140,8 +1304,13 @@ class Radio {
         }
         alloc strength := -100
         for v in [b[32], b[33]] { if v != 0 and -v > strength { strength := -v } }
-        # It takes apart what holds several, and leaves the mark that says so.
-        if b[3] & 0x40 != 0 and f[0] & 0x8C == 0x88 and length(f) >= 26 { f[24] := f[24] & 0x7F }
+        # It takes apart what holds several, if nobody has locked it, and leaves the mark that
+        # says so. They have one number, so those after the first are not the same once again.
+        if b[3] & 0x40 != 0 and f[1] & frames.PROTECTED == 0 and f[0] & 0x8C == 0x88 and length(f) >= 26 {
+            f[24] := f[24] & 0x7F
+            if b[4] & 0x7F != 0 { f[1] := f[1] & ~frames.AGAIN }
+        }
+        if f[0] & 0x0C == 8 and f[4:10] == self.address { self.hears_at := speed(bytes.read_u32_le(b, 28)) }
         if f[0] == frames.BEACON and self.place != none and f[10:16] == self.place.net.address { self._beacon(f, bytes.read_u32_le(b, 36)) }
         return self.on.heard(f, b[34], strength)
     }
@@ -1197,4 +1366,16 @@ proc _answers(net) {
     for i in 0..4 { if i == 0 or i < slow { cck := cck | 1 << i } }
     for i in [0, 2, 4] { if i == 0 or i < fast { ofdm := ofdm | 1 << i } }
     return [cck, ofdm]
+}
+
+# How fast that is in the air, in Mbit/s, or 0 for a number that we do not know: what the card
+# calls a rate.
+proc speed(rate) {
+    alloc [kind, wide, short] := [rate >> 8 & 7, rate >> 11 & 7, rate >> 20 & 1]
+    if kind == 0 { return [1, 2, 5, 11][rate & 3] }
+    if kind == 1 { return [6, 9, 12, 18, 24, 36, 48, 54][rate & 7] }
+    if kind != 2 or rate & 0x18 != 0 or wide > 1 { return 0 }
+    alloc v := [65, 130, 195, 260, 390, 520, 585, 650][rate & 7]
+    if wide == 1 { v := v * 108 // 52 }
+    return short == 1 ? v // 9 : v // 10
 }

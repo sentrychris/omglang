@@ -45,9 +45,11 @@ Translations were not read by native speakers.
 - To try it for real: a stick with that chip (USB numbers in `lib/mt7601.omg`), and
   `service log wifi`. Most likely to be wrong are values that the imitation does not check: transmit
   power, calibration, how strong a signal is.
-- It works against the real hostapd (imitated air) with WPA2, WPA3 and without a password. Still
-  slow: rates of 802.11b and g only (54 Mbit/s). Next: 802.11n with block acknowledgement, then
-  other chips (RTL8188EU, AR9271, MT7612U), lower rights for the service, OWE.
+- It works against the real hostapd (imitated air) with WPA2, WPA3 and without a password. Intel's
+  cards do 802.11n since 29 December 2026, so far only with the imitated card; the MT7601U still has
+  the rates of 802.11g (54 Mbit/s). Next: how fast the real 9461 is (`omg-wifi` says it, and the line
+  `after a minute` in the log), then other chips (RTL8188EU, AR9271, MT7612U), lower rights for the
+  service, OWE.
 - "The password is wrong" is only said when the access point has acknowledged our proof twice and
   did not go on. A first failure does not count, or the computer ends in a weaker network and
   stays there.
@@ -154,7 +156,7 @@ certificate they made themselves.
 ## What I would do next
 
 1. Try a real computer: a wired card first, then a stick with an MT7601U.
-2. 802.11n in the driver; then a second chip.
+2. Measure 802.11n on the real Intel card; then a second chip.
 3. The time servers of pool.ntp.org want an application from whoever gives out a system
    (ntppool.org/vendors). `timed` asks `time.cloudflare.com` until somebody has done that.
 4. The runtime of OMG could read the clock from the page too (now it makes the call).
