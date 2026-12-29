@@ -525,7 +525,8 @@ function _omg_error_of(e) {
 
 // Where the error that was caught last came from: [file, line, proc] from the
 // proc with the `try` to the one that raised it, and the text of the error. One
-// that is raised again is shown with them, and not as if it began there.
+// that is raised again is shown with them, and not as if it began there. The
+// handler keeps them until then (error_trail) and gives them back.
 let omg_trail = [];
 let omg_trail_text = '';
 const OMG_TRAIL_MAX = 32;
@@ -551,6 +552,14 @@ function omg_caught(e, depth, file) {
     omg_depth = depth;
     omg_file = file;
     return omg_trail_text = e.kind + ': ' + e.omgMessage;
+}
+
+function omg_error_trail() { return omg_trail; }
+
+function omg_error_trail_back(text, places) {
+    omg_trail_text = text;
+    omg_trail = places;
+    return false;
 }
 
 // An error that nothing caught: a traceback, then `Kind: message`.
