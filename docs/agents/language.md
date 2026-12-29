@@ -188,7 +188,9 @@ Rules:
 
 - `alloc` of a name already declared at the top level of the same file
   is a SyntaxError. Inside a proc, `alloc` again just rebinds.
-- Two procs of one name at the top level of a file are a SyntaxError too.
+- Two procs of one name at the top level of a file are a SyntaxError too,
+  also in the two branches of an `if`. Put the `if` into the proc, or give
+  the procs two names. Inside a proc, each branch can have its own.
 - `:=` and compound assignment (`+=`, etc.) to a name that was never
   declared raise UndefinedIdentError when they run. For `a[i] += v` and
   `a.k += v`, the base object and index are evaluated once.
