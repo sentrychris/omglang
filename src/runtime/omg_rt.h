@@ -2107,13 +2107,27 @@ static unsigned omg_chances = 0;
 #define OMG_MAY_SEARCH() do { if (omg_cycles_due) omg_collect(); } while (0)
 #endif
 
-static OmgList *omg_list_alloc(int cap) {
+/* The room for n items or bytes. A list counts them with an int here, and more than that is
+ * more than there is: machine code goes on beyond it. */
+static int omg_room(int64_t n) {
+    if (n > INT32_MAX) { fprintf(stderr, "out of memory\n"); exit(1); }
+    return n < 0 ? 0 : (int)n;
+}
+
+/* Twice as much, or as much as there can be. */
+static int omg_room_more(int cap, int least) {
+    if (cap == INT32_MAX) omg_room((int64_t)cap + 1);
+    return cap < least ? least : cap > INT32_MAX / 2 ? INT32_MAX : cap * 2;
+}
+
+static OmgList *omg_list_alloc(int64_t room) {
+    int cap = omg_room(room);
     OmgList *l = (OmgList *)malloc(sizeof(OmgList));
     if (!l) { fprintf(stderr, "out of memory\n"); exit(1); }
     l->rc = 1;
     l->at = omg_node_add(l, OMG_NODE_LIST);
     l->len = 0;
-    l->cap = cap < 0 ? 0 : cap;
+    l->cap = cap;
     omg_block(0, (size_t)l->cap * sizeof(Value));
     l->items = l->cap > 0 ? (Value *)malloc(l->cap * sizeof(Value)) : NULL;
     if (l->cap > 0 && !l->items) { fprintf(stderr, "out of memory\n"); exit(1); }
@@ -2124,7 +2138,7 @@ static int omg_list_len(OmgList *l) { return l ? l->len : 0; }
 
 static void omg_list_push(OmgList *l, Value v) {
     if (l->len == l->cap) {
-        int newcap = l->cap < 4 ? 4 : l->cap * 2;
+        int newcap = omg_room_more(l->cap, 4);
         Value *items = (Value *)realloc(l->items, newcap * sizeof(Value));
         if (!items) { fprintf(stderr, "out of memory\n"); exit(1); }
         omg_block((size_t)l->cap * sizeof(Value), (size_t)newcap * sizeof(Value));
@@ -2169,7 +2183,7 @@ static Value omg_list_repeat(Value item, Value count) {
                    "list_repeat() count must be non-negative, got %lld",
                    (long long)count.v.i);
     }
-    int n = (int)count.v.i;
+    int n = omg_room(count.v.i);
     Value v;
     v.tag = OMG_LIST;
     v.v.l = omg_list_alloc(n);
@@ -2310,7 +2324,7 @@ static void omg_list_set_index(OmgList *l, int64_t idx, Value v) {
 static Value omg_list_concat(OmgList *a, OmgList *b) {
     Value v;
     v.tag = OMG_LIST;
-    v.v.l = omg_list_alloc(a->len + b->len);
+    v.v.l = omg_list_alloc((int64_t)a->len + b->len);
     /* The result list takes its own references to each element; both
      * source lists keep theirs (a + b never mutates either operand). */
     for (int i = 0; i < a->len; i++) {
@@ -2347,12 +2361,13 @@ typedef struct OmgBytes {
     unsigned char *data;
 } OmgBytes;
 
-static OmgBytes *omg_bytes_alloc(int cap) {
+static OmgBytes *omg_bytes_alloc(int64_t room) {
+    int cap = omg_room(room);
     OmgBytes *b = (OmgBytes *)malloc(sizeof(OmgBytes));
     if (!b) { fprintf(stderr, "out of memory\n"); exit(1); }
     b->rc = 1;
     b->len = 0;
-    b->cap = cap < 0 ? 0 : cap;
+    b->cap = cap;
     omg_block(0, (size_t)b->cap);
     b->data = b->cap > 0 ? (unsigned char *)malloc((size_t)b->cap) : NULL;
     if (b->cap > 0 && !b->data) { fprintf(stderr, "out of memory\n"); exit(1); }
@@ -2415,7 +2430,7 @@ static void omg_bytes_fixed(OmgBytes *b) {
 static Value omg_bytes_from(const void *p, size_t n) {
     Value v;
     v.tag = OMG_BYTES;
-    v.v.y = omg_bytes_alloc((int)n);
+    v.v.y = omg_bytes_alloc((int64_t)n);
     if (n > 0) memcpy(v.v.y->data, p, n);
     v.v.y->len = (int)n;
     return v;
@@ -2455,7 +2470,7 @@ static unsigned char omg_byte_check(Value v) {
 static void omg_bytes_push(OmgBytes *b, unsigned char c) {
     omg_bytes_fixed(b);
     if (b->len == b->cap) {
-        int newcap = b->cap < 16 ? 16 : b->cap * 2;
+        int newcap = omg_room_more(b->cap, 16);
         unsigned char *data = (unsigned char *)realloc(b->data, (size_t)newcap);
         if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
         omg_block((size_t)b->cap, (size_t)newcap);
@@ -2503,7 +2518,7 @@ static Value omg_mixed_concat(Value a, Value b) {
 static Value omg_bytes_concat(OmgBytes *a, OmgBytes *b) {
     Value v;
     v.tag = OMG_BYTES;
-    v.v.y = omg_bytes_alloc(a->len + b->len);
+    v.v.y = omg_bytes_alloc((int64_t)a->len + b->len);
     if (a->len > 0) memcpy(v.v.y->data, a->data, (size_t)a->len);
     if (b->len > 0) memcpy(v.v.y->data + a->len, b->data, (size_t)b->len);
     v.v.y->len = a->len + b->len;
@@ -2523,7 +2538,7 @@ static Value omg_builtin_bytes_repeat(Value item, Value count) {
     unsigned char c = omg_byte_check(item);
     Value v;
     v.tag = OMG_BYTES;
-    v.v.y = omg_bytes_alloc((int)count.v.i);
+    v.v.y = omg_bytes_alloc(count.v.i);
     if (count.v.i > 0) memset(v.v.y->data, c, (size_t)count.v.i);
     v.v.y->len = (int)count.v.i;
     return v;
@@ -4329,8 +4344,8 @@ static void omg_str_extend(OmgStr *a, Value b) {
 static void omg_list_extend(OmgList *a, OmgList *b) {
     int n = b->len;
     if (a->cap - a->len < n) {
-        int cap = a->cap < 1 << 29 ? a->cap * 2 : a->cap;
-        if (cap < a->len + n) cap = a->len + n;
+        int cap = a->cap < 1 << 29 ? a->cap * 2 : a->cap, need = omg_room((int64_t)a->len + n);
+        if (cap < need) cap = need;
         Value *items = (Value *)realloc(a->items, (size_t)cap * sizeof(Value));
         if (!items) { fprintf(stderr, "out of memory\n"); exit(1); }
         omg_block((size_t)a->cap * sizeof(Value), (size_t)cap * sizeof(Value));
@@ -4347,8 +4362,8 @@ static void omg_list_extend(OmgList *a, OmgList *b) {
 static void omg_bytes_extend(OmgBytes *a, OmgBytes *b) {
     int n = b->len;
     if (a->cap - a->len < n) {
-        int cap = a->cap < 1 << 29 ? a->cap * 2 : a->cap;
-        if (cap < a->len + n) cap = a->len + n;
+        int cap = a->cap < 1 << 29 ? a->cap * 2 : a->cap, need = omg_room((int64_t)a->len + n);
+        if (cap < need) cap = need;
         unsigned char *data = (unsigned char *)realloc(a->data, (size_t)cap);
         if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
         omg_block((size_t)a->cap, (size_t)cap);
@@ -5361,7 +5376,7 @@ static Value omg_pk_make(Value v, const OmgList *known) {
     out.tag = OMG_BYTES;
     out.v.y = omg_bytes_alloc(0);
     out.v.y->data = b.p;
-    out.v.y->len = (int)b.len;
+    out.v.y->len = omg_room((int64_t)b.len);
     out.v.y->cap = b.cap > INT32_MAX ? INT32_MAX : (int)b.cap;
     omg_block(0, (size_t)out.v.y->cap);
     return out;
@@ -5419,7 +5434,7 @@ static Value omg_pk_get(OmgUnpack *u, int depth) {
         case 7:
             n = omg_pk_get_len(u);
             out.tag = OMG_BYTES;
-            out.v.y = omg_bytes_alloc((int)n);
+            out.v.y = omg_bytes_alloc((int64_t)n);
             if (n) memcpy(out.v.y->data, u->p, n);
             out.v.y->len = (int)n;
             u->p += n;
