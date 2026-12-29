@@ -1526,6 +1526,7 @@ change is undone, and lets the same code serve keys, pastes and `document.execCo
   and `compositionend`, and is in the document while it is still being chosen.
 - **What a page may do meanwhile**: anything. When a script changes the document in the middle of a change, takes away what is
   written on, or calls `execCommand()` from inside of one, the rest is left out or refused; it is never done to a node that is gone.
+  A mistake in `writing.omg` itself is a line on the console: the document stays as it was before the key.
 - **Safety**: pasted text goes in as text. `insertHTML` is a script's own HTML and may bring along what it likes, as `innerHTML` may.
 
 The outcome is meant to be Chromium's, to the last `<br>`. On purpose it is another one here in these cases:
@@ -1963,7 +1964,7 @@ Chromium's answer beside them.
   followed inside of a frame. Ctrl+F, the list of headings and the caret of F7 are for the page around only.
   A frame that is turned shows upright, one that is enlarged is less sharp, and `filter` does not change it.
 - **On pages that can be written on**: `document.designMode` stays "off". Text is copied and pasted without its look. `contenteditable="plaintext-only"` takes Ctrl+B all the same, and
-  makes paragraphs where Chromium makes lines. Text that an input method has not finished is not underlined. A new look for
+  makes paragraphs where Chromium makes lines. Text that an input method has not finished is not underlined, and `compositionend` does not come when a script takes the keyboard away meanwhile. A new look for
   a thousand separate pieces of text at once takes two seconds, and longer when they stand in many elements inside of one another.
   Spelling is not looked at.
 - **AVIF pictures.** Animated GIFs and WebPs stand still. `sizes="auto"` counts
