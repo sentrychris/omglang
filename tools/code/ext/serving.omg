@@ -1,0 +1,525 @@
+;;;omg
+
+# tools/code/ext/serving.omg
+#
+# What the program of an extension can ask the editor for, beside what a language server can (../lang/capabilities.omg): the methods that begin
+# with "editor/" and "views/". docs/agents/extensions.md describes them for who writes extensions; the two belong together.
+#
+# All that comes in is from a program that can be wrong: client.omg catches an error in one of these, writes it down and refuses the question.
+# What an extension has put into the window goes when its program ends.
+
+import "std/files" as files
+import "std/str" as str
+import "../../draw/colors.omg" as colors
+import "../../lang/say.omg" as say
+import "../../ui/ui.omg" as ui
+import "../base/uri.omg" as uris
+import "../lang/features.omg" as features
+import "../lang/settings.omg" as sections
+import "../lang/units.omg" as units
+import "../work/look.omg" as look
+import "treeview.omg" as treeview
+
+proc is_dark(): Bool { return look.now.type == "dark" or look.now.type == "hcDark" }
+proc text(d, name: String): String { return type_of(d[name] ?? none) == 4 ? d[name] : "" }
+proc list(d, name: String): List { return type_of(d[name] ?? none) == 5 ? d[name] : [] }
+proc number(d, name: String, other) { return type_of(d[name] ?? none) in [2, 3] ? d[name] : other }
+
+class Serving {
+    alloc entries := {}                # id -> an entry of the status bar
+    alloc looks := {}                  # id of a look -> a style, as editor.omg has them
+    alloc given := {}                  # "editor look" -> [editor, owner]: where a look is in use
+    alloc commands := {}               # id -> a proc that takes it away: those that package.json does not have
+    alloc trees := {}                  # id of a view -> treeview.Source
+    alloc pickers := {}                # id -> a list or a field that is open
+    alloc works := {}                  # token -> {note or entry, title}
+    alloc said := ""                   # what was told last about editors
+    alloc timer := 0
+    alloc last := 0
+
+    proc init(host) {
+        self.host := host
+        self.wb := host.wb
+        self.c := host.client
+        self.ext := host.ext
+        self.answer_all()
+        alloc wb := self.wb
+        alloc soon := proc(x) { self.editors_soon() }
+        for ev in [wb.editors.on_active, wb.editors.on_open, wb.editors.on_close, wb.editors.on_groups] { host.bag.add(ev.on(soon)) }
+        host.bag.add(self.c.on_offers.on(proc(methods) { self.offer_commands() }))
+        self.watched := {}                 # id of an editor -> procs that stop listening
+    }
+    # It runs.
+    proc begin() {
+        self.said := ""
+        self.offer_commands()
+        return self.tell_editors()
+    }
+    # It does not any more.
+    proc clear() {
+        for _, e in self.entries { e.remove() }
+        self.entries := {}
+        for _, g in self.given { if g[0].model != none { decorate(g[0], g[1], []) } }
+        self.given := {}
+        self.looks := {}
+        for _, stop in self.commands { stop() }
+        self.commands := {}
+        for _, t in self.trees { t.gone() }
+        self.trees := {}
+        for _, p in self.pickers { p.close() }
+        self.pickers := {}
+        for _, w in self.works { if has_key(w, "note") { w.note.close() } else { w.entry.remove() } }
+        self.works := {}
+        for _, stops in self.watched { for s in stops { s() } }
+        self.watched := {}
+        return none
+    }
+
+    # --- commands ---
+
+    # Those that it registers and has not declared: they can be run by their id, and are not in the palette.
+    proc offer_commands() {
+        alloc want := []
+        for o in self.c.offers_of("workspace/executeCommand", none) { want := [*want, *list(o, "commands")] }
+        for id in dict_keys(self.commands) {
+            if id not in want {
+                alloc stop := self.commands[id]
+                stop()
+                dict_delete(self.commands, id)
+            }
+        }
+        for id2 in want {
+            if type_of(id2) != 4 or self.wb.commands.has(id2) { continue }
+            self.commands[id2] := self.wb.commands.add(id2, {title: "", from: self.ext.id, run: proc(args) { return self.wb.extensions.runs[self.ext.key].command(id2, args) }})
+        }
+        return none
+    }
+    # A command of whoever has it. fn(what it returns, error or none)
+    proc run(id: String, args: List, fn: Proc) {
+        alloc wb := self.wb
+        alloc c := wb.commands.get(id)
+        if c == none { return fn(none, f"command '{id}' not found") }
+        alloc other := has_key(c, "from") ? (wb.extensions.runs[str.to_lower(c.from)] ?? none) : none
+        if other != none and has_key(other, "ask") { return other.ask(id, args, proc(v, e) { return fn(v, e == none ? none : e.message) }) }
+        alloc v2 := wb.commands.run(id, length(args) == 0 ? none : (length(args) == 1 ? args[0] : args))
+        return fn(can_be_said(v2, 0) ? v2 : none, none)
+    }
+
+    # --- editors ---
+
+    proc editors(): List { return [g.active.editor for g in self.wb.editors.groups() if g.active != none and g.active.editor != none and g.active.editor.model != none] }
+    proc editor_of(p) {
+        alloc id := p.editor ?? none
+        for e in self.editors() { if id != none and "" + e.id == "" + id or id == none and has_key(p, "uri") and e.model.uri == p.uri { return e } }
+        if id == none and not has_key(p, "uri") and self.wb.editor() != none { return self.wb.editor() }
+        raise("ValueError", "there is no such editor any more")
+    }
+    proc range(e, r): [Int] { return units.range(self.c.lines_of(e.model), r, self.c.encoding) }
+    proc span(e, r) { return units.span(self.c.lines_of(e.model), r, self.c.encoding) }
+    proc editors_soon() {
+        if self.timer != 0 { return none }
+        self.timer := self.wb.win.after(20, proc() {
+            self.timer := 0
+            if self.host.state == "on" { self.tell_editors() }
+        })
+        return none
+    }
+    # "editor/didChangeEditors" when something about them is another: which there are, what is selected and what can be seen in them.
+    proc tell_editors() {
+        alloc all := self.editors()
+        alloc wb := self.wb
+        for e in all {
+            if has_key(self.watched, "" + e.id) { continue }
+            alloc soon := proc(x) { self.editors_soon() }
+            self.watched["" + e.id] := [e.on_cursor.on(soon), e.on_scroll.on(soon), e.on_model.on(soon)]
+        }
+        alloc now := wb.editor()
+        alloc out := []
+        for i, g in wb.editors.groups() {
+            alloc p := g.active
+            if p == none or p.editor == none or p.editor.model == none { continue }
+            alloc e2 := p.editor
+            self.c.open(e2.model)
+            alloc seen := e2.seen()
+            append(out, {id: "" + e2.id, uri: e2.model.uri, column: i + 1, selections: [self.span(e2, s) for s in e2.selections], first: seen[0], last: seen[1],
+                tabSize: number(e2.options, "tabSize", 4), insertSpaces: e2.options.insertSpaces ?? true})
+        }
+        alloc what := {active: now == none ? none : "" + now.id, editors: out}
+        alloc mark := f"{what}"
+        if mark == self.said { return none }
+        self.said := mark
+        self.c.flush()
+        return self.c.tell("editor/didChangeEditors", what)
+    }
+    proc settings_changed(e) {
+        if self.host.state != "on" { return none }
+        alloc out := {}
+        for s in self.c.spec.settings {
+            alloc v := sections.section(self.wb, s, self.c.root())
+            if v != none { sections.put(out, sections.split(s), v) }
+        }
+        return self.c.tell("workspace/didChangeConfiguration", {settings: out, changed: {id: self.wb.settings.get(id) for id in e.ids}})
+    }
+
+    # --- all that it can ask ---
+
+    proc answer_all() {
+        alloc wb := self.wb
+        alloc a := self.c.answers
+        alloc h := self.c.hears
+        # What needs no other answer than that it was done, and may as well come as a notice.
+        proc both(method, fn) {
+            h[method] := fn
+            a[method] := proc(p, answer, refuse) {
+                try { fn(p) } except e { return refuse(words_of(e)) }
+                return answer(none)
+            }
+            return none
+        }
+
+        a["editor/executeCommand"] := proc(p, answer, refuse) { return self.run(p.command, list(p, "arguments"), proc(v, e) { return e == none ? answer(v) : refuse(e) }) }
+        both("editor/setContext", proc(p) { return wb.context.set(p.key, p.value ?? none) })
+        both("editor/setState", proc(p) {
+            alloc store := text(p, "scope") == "here" ? wb.storage.of_folder : wb.storage
+            alloc now := {**store.get("ext:" + self.ext.key, {})}
+            if (p.value ?? none) == none { dict_delete(now, p.key) } else { now[p.key] := p.value }
+            store.set("ext:" + self.ext.key, now)
+            return store.write()
+        })
+        both("editor/setConfiguration", proc(p) {
+            alloc layer := text(p, "target") == "workspace" and length(wb.folders) > 0 ? "workspace" : "user"
+            return wb.settings.set(p.key, p.value ?? none, layer, text(p, "language"))
+        })
+        both("editor/copy", proc(p) { return wb.win.copy(text(p, "text")) })
+        both("editor/openExternal", proc(p) { return wb.commands.run("vscode.open", [text(p, "uri")]) })
+        both("editor/setLanguage", proc(p) {
+            for m in wb.files.all() { if m.uri == p.uri { return m.set_language(p.language) } }
+            return none
+        })
+        a["editor/open"] := proc(p, answer, refuse) {
+            # a text that is not shown anywhere, or a page: {uri, show, selection, preview, focus, column}
+            if (p.show ?? true) == false {
+                alloc m := wb.files.open(p.uri)
+                self.c.open(m)
+                return answer({uri: m.uri, language: m.language})
+            }
+            alloc page := wb.commands.run("_workbench.open", [p.uri, {preview: p.preview ?? true, preserveFocus: not (p.focus ?? true), viewColumn: number(p, "column", -1)}])
+            if page == none { return refuse(f"{p.uri} cannot be shown") }
+            if (p.selection ?? none) != none and page.editor != none { page.reveal(self.range(page.editor, p.selection)) }
+            self.tell_editors()
+            return answer({uri: page.uri, editor: page.editor == none ? none : "" + page.editor.id})
+        }
+
+        self.windows(both, a, h)
+        self.texts(both, a, h)
+        a["views/register"] := proc(p, answer, refuse) {
+            alloc id := text(p, "view")
+            if not has_key(wb.views.views, id) { return refuse(f"the view {id} is not declared in package.json") }
+            if has_key(self.trees, id) { self.trees[id].gone() }
+            self.trees[id] := treeview.Source(self, id, p)
+            return answer(none)
+        }
+        for name in ["changed", "reveal", "update", "unregister"] {
+            both("views/" + name, proc(p) {
+                alloc t := self.trees[text(p, "view")] ?? none
+                if t == none { return none }
+                if name == "unregister" {
+                    dict_delete(self.trees, p.view)
+                    return t.gone()
+                }
+                return name == "changed" ? t.renew(p.item ?? none) : (name == "reveal" ? t.reveal(p) : t.update(p))
+            })
+        }
+        return none
+    }
+
+    # --- words and questions ---
+
+    proc windows(both, a, h) {
+        alloc wb := self.wb
+        a["editor/showMessage"] := proc(p, answer, refuse) {
+            alloc kind := {"1": "error", "2": "warning"}["" + (p.type ?? 3)] ?? "info"
+            alloc items := [type_of(x) == 4 ? x : text(x, "title") for x in list(p, "items")]
+            if p.modal ?? false { return wb.ask(text(p, "message"), text(p, "detail"), items, proc(title) { return answer(title) }, {kind: kind}) }
+            alloc told := [false]
+            proc once(v) {
+                if told[0] { return none }
+                told[0] := true
+                return answer(v)
+            }
+            alloc show := kind == "error" ? wb.notify.error : (kind == "warning" ? wb.notify.warn : wb.notify.info)
+            alloc n := show(text(p, "message"), [{title: t, run: proc() { return once(t) }} for t in items])
+            if n == none { return once(none) }
+            n.on_close := proc() { return wb.win.after(1, proc() { once(none) }) }
+            return none
+        }
+        both("editor/output", proc(p) {
+            alloc name := text(p, "channel") == "" ? self.ext.title : p.channel
+            alloc ch := wb.output.channel(name)
+            alloc what := text(p, "do")
+            if what == "clear" or what == "replace" { ch.clear() }
+            if text(p, "text") != "" { ch.write(p.text) }
+            return what == "show" ? ch.show(p.focus ?? false) : none
+        })
+        both("editor/status", proc(p) {
+            alloc id := text(p, "id")
+            if (p.shown ?? true) == false or text(p, "text") == "" {
+                if has_key(self.entries, id) { self.entries[id].remove() }
+                dict_delete(self.entries, id)
+                return none
+            }
+            alloc cmd := p.command ?? ""
+            alloc how := {text: p.text, tip: text(p, "tip"), command: type_of(cmd) == 6 ? text(cmd, "command") : cmd, args: type_of(cmd) == 6 ? (cmd.arguments ?? none) : none, color: text(p, "color"), background: text(p, "background")}
+            if has_key(self.entries, id) { return self.entries[id].update(how) }
+            self.entries[id] := wb.status.add({id: f"{self.ext.key}.{id}", name: text(p, "name") == "" ? self.ext.title : p.name, side: text(p, "side") == "right" ? "right" : "left", priority: number(p, "priority", 0), **how})
+            return none
+        })
+
+        a["editor/pick"] := proc(p, answer, refuse) {
+            alloc id := has_key(p, "id") ? "" + p.id : ""
+            alloc many := p.many ?? false
+            alloc rows := []
+            proc made(list_) {
+                rows := []
+                for i, x in list_ {
+                    if (x.kind ?? 0) == -1 { append(rows, {kind: "line", text: text(x, "label")}) } else {
+                        append(rows, {n: i, text: text(x, "label"), detail: text(x, "description"), note: text(x, "detail"), checked: x.picked ?? false, always: x.alwaysShow ?? false,
+                            buttons: [{icon: self.icon(b.icon ?? "") == "" ? "circle-outline" : self.icon(b.icon), tip: text(b, "tip"), run: proc(it) { return self.c.tell("editor/didPressPickButton", {id: id, item: i, button: k}) }} for k, b in list(x, "buttons")]})
+                    }
+                }
+                return rows
+            }
+            proc numbers(it) { return it == none ? none : (type_of(it) == 5 ? [x.n for x in it] : [it.n]) }
+            alloc how := {hint: text(p, "placeholder"), title: text(p, "title"), many: many, value: text(p, "value"), keep: p.keep ?? false, busy: p.busy ?? false, match_detail: p.matchOnDescription ?? false, match_note: p.matchOnDetail ?? false, sort: false}
+            alloc told := [false]
+            proc once(v) {
+                if told[0] { return none }
+                told[0] := true
+                dict_delete(self.pickers, id)
+                return answer(v)
+            }
+            if id != "" {
+                how.on_type := proc(t) { return self.c.tell("editor/didChangePick", {id: id, value: t}) }
+                how.on_move := proc(it) { return self.c.tell("editor/didChangePick", {id: id, active: it == none ? [] : [it.n]}) }
+                if p.stays ?? false { how.on_accept := proc(it, w) { return self.c.tell("editor/didAcceptPick", {id: id, items: numbers(it) ?? []}) } }
+            }
+            alloc picker := wb.quick.pick(made(list(p, "items")), how, proc(it) { return once(numbers(it)) })
+            if id != "" { self.pickers[id] := {picker: picker, made: made, close: proc() { return picker.close() }} }
+            return none
+        }
+        both("editor/updatePick", proc(p) {
+            alloc one := self.pickers["" + p.id] ?? none
+            if one == none { return none }
+            if p.close ?? false { return one.close() }
+            alloc made := one.made
+            if has_key(p, "items") and made != none { one.picker.set_items(made(p["items"])) }
+            if has_key(p, "busy") { one.picker.set_busy(p.busy) }
+            if has_key(p, "value") { one.picker.set_text(p.value) }
+            if has_key(p, "title") or has_key(p, "placeholder") { one.picker.change({title: text(p, "title"), hint: text(p, "placeholder")}) }
+            if has_key(p, "says") { one.picker.say(p.says, p.wrong ?? false ? "error" : "info") }
+            return none
+        })
+        a["editor/input"] := proc(p, answer, refuse) {
+            alloc id := has_key(p, "id") ? "" + p.id : ""
+            alloc known := {text: none, says: ""}
+            alloc picker := none
+            alloc how := {hint: text(p, "placeholder"), title: text(p, "title"), says: text(p, "prompt"), value: text(p, "value"), secret: p.password ?? false, keep: p.keep ?? false}
+            if type_of(p.select ?? none) == 5 { how.select := p.select }
+            if p.validate ?? false {
+                # the extension says whether it will do, a moment after each letter; what it has not said yet does not stop anybody
+                how.check := proc(t) {
+                    if known.text != t {
+                        self.c.ask("editor/validateInput", {id: id, value: t}, proc(v, e) {
+                            known := {text: t, says: type_of(v) == 4 ? v : (type_of(v) == 6 ? text(v, "message") : "")}
+                            if picker != none { picker.say(known.says, "error") }
+                        })
+                        return ""
+                    }
+                    return known.says
+                }
+            }
+            if id != "" { how.on_type := proc(t) { return self.c.tell("editor/didChangePick", {id: id, value: t}) } }
+            picker := wb.quick.input(how, proc(t) {
+                dict_delete(self.pickers, id)
+                return answer(t)
+            })
+            if id != "" { self.pickers[id] := {picker: picker, made: none, close: proc() { return picker.close() }} }
+            return none
+        }
+        a["editor/dialog"] := proc(p, answer, refuse) {
+            # {kind: "open" | "folder" | "save", title, folder, name, many, kinds: [["Images", [".png"]]]}
+            alloc how := {title: text(p, "title"), folder: text(p, "folder") != "" ? uris.to_path(p.folder) : (length(wb.folders) > 0 ? wb.folders[0] : current_dir), kinds: list(p, "kinds")}
+            proc given(v) { return answer(v == none or v == "" ? none : [uris.of_path(f) for f in type_of(v) == 5 ? v : [v]]) }
+            alloc kind := text(p, "kind")
+            if kind == "folder" { return ui.choose_folder(wb.win, how, given) }
+            if kind == "save" { return ui.save_file(wb.win, {**how, name: text(p, "name")}, given) }
+            return ui.open_file(wb.win, {**how, many: p.many ?? false}, given)
+        }
+
+        # work that goes on: in a corner with a line for how far it is, or as words in the status bar
+        h["$/progress"] := proc(p) {
+            alloc token := "" + p.token
+            alloc v := p.value
+            alloc kind := text(v, "kind")
+            if kind == "begin" and not has_key(self.works, token) {
+                alloc title := text(v, "title")
+                proc give_up() { return self.c.tell("window/workDoneProgress/cancel", {token: p.token}) }
+                if text(v, "where") == "notification" {
+                    self.works[token] := {title: title, note: wb.notify.progress(title, (v.cancellable ?? false) ? give_up : none)}
+                } else { self.works[token] := {title: title, entry: wb.status.add({id: f"{self.ext.key}.{token}", name: self.ext.title, side: "left", priority: -1000, text: "$(sync~spin) " + title})} }
+            }
+            alloc w := self.works[token] ?? none
+            if w == none { return none }
+            if kind == "end" {
+                if has_key(w, "note") { w.note.close() } else { w.entry.remove() }
+                dict_delete(self.works, token)
+                return none
+            }
+            alloc says := text(v, "message") == "" ? w.title : (w.title == "" ? v.message : f"{w.title}: {v.message}")
+            if has_key(w, "note") { return w.note.update({text: says, **(number(v, "percentage", none) == none ? {} : {part: v.percentage / 100.0})}) }
+            return w.entry.update({text: "$(sync~spin) " + says})
+        }
+        return none
+    }
+
+    # --- texts ---
+
+    proc texts(both, a, h) {
+        both("editor/select", proc(p) {
+            alloc e := self.editor_of(p)
+            alloc ranges := [self.range(e, r) for r in list(p, "selections")]
+            return length(ranges) == 0 ? none : e.set_selections(ranges, "extension")
+        })
+        both("editor/reveal", proc(p) {
+            alloc e := self.editor_of(p)
+            return e.show_place(self.range(e, p.range)[:2], {"1": "center", "2": "center-if-far", "3": "top"}["" + (p.how ?? 0)] ?? "near")
+        })
+        a["editor/edit"] := proc(p, answer, refuse) {
+            alloc e := self.editor_of(p)
+            if has_key(p, "version") and p.version != e.model.version or not e.writes() { return answer({applied: false}) }
+            e.edit([{range: self.range(e, x.range), text: str.replace_all(text(x, "newText"), "\r\n", "\n")} for x in list(p, "edits")], none, p.join ?? false)
+            self.c.flush()
+            return answer({applied: true})
+        }
+        a["editor/snippet"] := proc(p, answer, refuse) {
+            alloc e := self.editor_of(p)
+            if length(list(p, "ranges")) > 0 { e.set_selections([self.range(e, r) for r in p["ranges"]], "extension") }
+            if not self.wb.commands.has("editor.action.insertSnippet") { return refuse("snippets are not there") }
+            self.wb.focus_on(e)
+            self.wb.commands.run("editor.action.insertSnippet", {snippet: text(p, "snippet")})
+            self.c.flush()
+            return answer({applied: true})
+        }
+        # looks of texts: first a look with a number, then where it is
+        both("editor/look", proc(p) {
+            if (p.look ?? none) == none {
+                for key in dict_keys(self.given) {
+                    if str.ends_with(key, " " + p.id) {
+                        decorate(self.given[key][0], self.given[key][1], [])
+                        dict_delete(self.given, key)
+                    }
+                }
+                dict_delete(self.looks, "" + p.id)
+                return none
+            }
+            self.looks["" + p.id] := self.style({**p.look, **(p.look[is_dark() ? "dark" : "light"] ?? {})})
+            return none
+        })
+        both("editor/decorate", proc(p) {
+            alloc e := self.editor_of(p)
+            alloc base := self.looks["" + p.look] ?? none
+            if base == none { return none }
+            alloc owner := f"{self.ext.key} {p.look}"
+            self.given[f"{e.id} {p.look}"] := [e, owner]
+            alloc out := []
+            for r in list(p, "ranges") {
+                alloc more := type_of(r.look ?? none) == 6 ? self.style({**r.look, **(r.look[is_dark() ? "dark" : "light"] ?? {})}) : {}
+                if text(r, "tip") != "" { more.tip := r.tip }
+                append(out, {range: self.range(e, r.range ?? r), style: length(more) == 0 ? base : {**base, **more}, grows: base.grows})
+            }
+            return decorate(e, owner, out)
+        })
+        return none
+    }
+    # "$(add)" or "add", a path in the folder of the extension, or {dark, light} of them.
+    proc icon(v): String | Dict {
+        if type_of(v) == 6 {
+            alloc out := {dark: self.file(v.dark ?? ""), light: self.file(v.light ?? "")}
+            return out.dark == "" ? "" : out
+        }
+        if type_of(v) != 4 { return "" }
+        if v[:2] == "$(" { return v[2:length(v) - 1] }
+        if str_find(v, "/") < 0 and str_find(v, ".") < 0 { return v }
+        alloc p := self.file(v)
+        return p == "" ? "" : {dark: p, light: p}
+    }
+    proc file(v): String {
+        if type_of(v) != 4 or v == "" { return "" }
+        alloc p := str.starts_with(v, "file:") ? uris.clean(uris.to_path(v)) : v
+        if str.starts_with(p, self.ext.folder + "/") { return p }
+        # one that it has made itself, in its own folder for such things
+        if self.wb.storage.where != "" and str.starts_with(p, uris.clean(self.wb.storage.where) + "/extensions/" + self.ext.key + "/") and str_find(p, "/../") < 0 { return p }
+        return self.ext.file(p)
+    }
+    # A look with the names that CSS and VS Code have for it, as the editor draws it.
+    proc style(d: Dict): Dict {
+        alloc out := {}
+        for from, name in {color: "color", backgroundColor: "background", overviewRulerColor: "ruler", borderColor: "border"} {
+            alloc c := color(d[from] ?? none)
+            if c != none { out[name] := c }
+        }
+        # "1px solid #f00"
+        for from2, name2 in {border: "border", outline: "border"} {
+            for word in str.words(text(d, from2)) { if color(word) != none and word != "none" { out[name2] := color(word) } }
+        }
+        alloc line := text(d, "textDecoration")
+        for word2 in str.words(str.replace_all(line, ";", " ")) {
+            if word2 == "underline" { out.underline := out.underline ?? "line" } elif word2 in ["wavy", "dotted", "double"] { out.underline := word2 } elif word2 == "line-through" { out.strike := true } elif has_key(out, "underline") and color(word2) != none { out.underline_color := color(word2) }
+        }
+        if text(d, "fontStyle") == "italic" { out.italic := true }
+        if text(d, "fontWeight") in ["bold", "bolder", "600", "700", "800", "900"] { out.bold := true }
+        alloc clear := type_of(d.opacity ?? none) == 4 ? str.to_float(d.opacity) : number(d, "opacity", none)
+        if clear != none { out.fade := clear * 1.0 }
+        if d.isWholeLine ?? false { out.whole_line := true }
+        out.grows := ["both", "none", "before", "after"][number(d, "rangeBehavior", 0) % 4]
+        for side in ["before", "after"] {
+            alloc s := d[side] ?? none
+            if type_of(s) != 6 or text(s, "contentText") == "" { continue }
+            out[side] := s.contentText
+            alloc c2 := color(s.color ?? none)
+            if c2 != none { out[side + "_color"] := c2 }
+        }
+        alloc icon := self.icon(d.gutterIconPath ?? "")
+        if icon != "" { out.gutter := icon }
+        return out
+    }
+}
+# A colour of CSS as a number, the name of a colour of the theme ({id: "..."}), or none.
+proc color(v): Int | String? {
+    if type_of(v) == 6 { return text(v, "id") == "" ? none : v.id }
+    if type_of(v) != 4 or v == "" { return none }
+    alloc c := colors.read(v)
+    return c == false ? none : c
+}
+proc decorate(e, owner: String, items: [Dict]) { return has_key(e, "decorate") ? e.decorate(owner, items) : e.model.decorate(owner, items) }
+# Can this be written as JSON? What a command of ours returns is often a page or a widget.
+proc can_be_said(v, deep: Int): Bool {
+    if deep > 20 { return false }
+    if type_of(v) == 5 { return length([x for x in v if not can_be_said(x, deep + 1)]) == 0 }
+    if type_of(v) == 6 { return length([k for k, x in v if type_of(k) != 4 or not can_be_said(x, deep + 1)]) == 0 }
+    return type_of(v) in [0, 1, 2, 3, 4]
+}
+# What a command gets, as another program can be told: menus give dicts with pages and rows in them, and what is said of those is a URI or
+# the id of a row, with a list of all that are chosen after it.
+proc arguments_of(args): List {
+    if args == none { return [] }
+    if type_of(args) == 5 { return [can_be_said(a, 0) ? a : none for a in args] }
+    if type_of(args) != 6 { return can_be_said(args, 0) ? [args] : [] }
+    if has_key(args, "item") and has_key(args, "items") { return args.item == none ? [] : [treeview.said(args.item), [treeview.said(i) for i in args["items"]]] }
+    if type_of(args.uris ?? none) == 5 { return [(args.uri ?? "") == "" ? none : args.uri, args.uris] }
+    return can_be_said(args, 0) ? [args] : []
+}
+proc words_of(e: String): String {
+    alloc at := str_find(e, "Error: ")
+    return at < 0 ? e : e[at + 7:]
+}

@@ -1,0 +1,225 @@
+;;;omg
+
+# talk.omg: what an extension for OMG Code that is written in OMG needs to talk with the editor.
+#
+# Copy this file into the folder of your extension: it needs nothing but the standard library, and your extension then works with the copy that
+# it was written with. docs/agents/extensions.md in the repository of OMG says what can be asked for; an example is
+# todo.omg, beside this one.
+#
+#     import "talk.omg" as talk
+#
+#     alloc me := talk.Extension()
+#     me.command("hello.greet", proc(args) {
+#         alloc name := me.ask("editor/input", {prompt: "What is your name?"})
+#         if name != none { me.message("Hello, " + name) }
+#     })
+#     me.run()
+#
+# ask() waits for the answer, and does meanwhile what else comes in. Nothing may be written with `emit`, since the editor reads what this
+# program writes; me.log("...") puts a line into the view "Output".
+
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+
+alloc HEX := "0123456789ABCDEF"
+
+# "file:///home/ada/a%20b.omg" and the path of that file. The editor has one name for a file, so names that are made here must look like its own.
+proc path_of(uri: String): String {
+    alloc b := string_bytes(uri[7:])
+    alloc out := []
+    alloc i := 0
+    loop i < length(b) {
+        if b[i] == 37 and i + 2 < length(b) {
+            append(out, str_find(HEX, str.to_upper(chr(b[i + 1]))) * 16 + str_find(HEX, str.to_upper(chr(b[i + 2]))))
+            i += 3
+        } else {
+            append(out, b[i])
+            i += 1
+        }
+    }
+    alloc p := bytes_to_string(out)
+    return length(p) > 2 and p[2] == ":" ? p[1:] : p
+}
+proc uri_of(p: String): String {
+    p := path.normalize(p)
+    if length(p) > 1 and p[1] == ":" and p[0] >= "A" and p[0] <= "Z" { p := chr(ascii(p[0]) + 32) + p[1:] }
+    alloc out := []
+    for b in string_bytes(p) {
+        alloc c := b < 128 ? chr(b) : ""
+        alloc plain := c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c != "" and str_find("/-_.~!$'()*+,;=@", c) >= 0
+        append(out, plain ? c : "%" + HEX[b >> 4] + HEX[b & 15])
+    }
+    return (p[:1] == "/" ? "file://" : "file:///") + list_join(out, "")
+}
+
+# "ValueError: that is no number" without the kind, for people.
+proc words(e: String): String {
+    alloc at := str_find(e, "Error: ")
+    return at < 0 or " " in e[:at] ? e : e[at + 7:]
+}
+
+class Extension {
+    alloc start := {}                  # what the editor said first: {extension: {id, path, version}, storage: {folder, global, here}, language, dark, why}
+    alloc folders := []                # the open folders, as URIs
+    alloc asks := {}                   # method -> proc(params) -> the answer
+    alloc ears := {}                   # method -> proc(params), for notices
+    alloc offers := {}                 # for a language server's own abilities: see offer()
+    alloc commands := []
+    alloc views := {}
+    alloc ready := []                  # procs that are called when the editor is there
+    alloc answers := {}
+    alloc last := 0
+    alloc open := true
+    alloc come := []                   # bytes that belong to no message yet, in pieces
+    alloc texts := {}                  # uri -> {text, version, language} of what is open
+
+    proc init() {
+        self.input := file_open("/dev/stdin", "rb")
+        self.output := file_open("/dev/stdout", "wb")
+        self.asks["initialize"] := proc(p) {
+            self.start := p.initializationOptions ?? {}
+            self.folders := [f.uri for f in p.workspaceFolders ?? []]
+            return {capabilities: {positionEncoding: "utf-32", textDocumentSync: {openClose: true, change: 1, save: {}}, executeCommandProvider: {commands: self.commands}, **self.offers}, serverInfo: {name: "talk.omg"}}
+        }
+        self.ears["initialized"] := proc(p) {
+            for id, v in self.views { self.ask("views/register", {view: id, message: v.message ?? "", many: v.many ?? false}) }
+            for fn in self.ready { fn() }
+        }
+        self.asks["shutdown"] := proc(p) { return none }
+        self.ears["exit"] := proc(p) { self.open := false }
+        self.asks["workspace/executeCommand"] := proc(p) {
+            alloc fn := self.done[p.command]
+            return fn(p.arguments ?? [])
+        }
+        self.asks["views/children"] := proc(p) {
+            alloc fn := self.views[p.view].children
+            return fn(p.item ?? none)
+        }
+        self.ears["textDocument/didOpen"] := proc(p) { self.texts[p.textDocument.uri] := {text: p.textDocument.text, version: p.textDocument.version, language: p.textDocument.languageId} }
+        self.ears["textDocument/didChange"] := proc(p) {
+            alloc t := self.texts[p.textDocument.uri]
+            t.text := p.contentChanges[-1].text
+            t.version := p.textDocument.version
+            alloc fn := self.ears["changed"] ?? none
+            if fn != none { fn(p.textDocument.uri) }
+        }
+        self.ears["textDocument/didClose"] := proc(p) { dict_delete(self.texts, p.textDocument.uri) }
+        self.done := {}
+    }
+
+    # --- what the extension can do ---
+
+    # A command of package.json, or one that only this program knows. fn(args) gets a list; what it returns goes to whoever has called it.
+    proc command(id: String, fn: Proc) {
+        append(self.commands, id)
+        self.done[id] := fn
+        return none
+    }
+    # The rows of a view that is declared in package.json. how: {children: proc(item) -> [row, ...], message, many}. item is the id of a row, or none for the
+    # view itself; a row is {id, label, description, tooltip, icon, collapsible: 0, 1 (closed) or 2 (open), command, contextValue}.
+    proc view(id: String, how: Dict) {
+        self.views[id] := how
+        return none
+    }
+    # The rows of a view, or those below one of them, have changed.
+    proc renew(id: String, item) { return self.tell("views/changed", {view: id, item: item}) }
+    # An ability of language servers: me.offer("hoverProvider", true, "textDocument/hover", proc(params) { return {contents: "..."} })
+    proc offer(name: String, options, method: String, fn: Proc) {
+        self.offers[name] := options
+        self.asks[method] := fn
+        return none
+    }
+    # Something that the editor says by itself: "editor/didChangeEditors", "textDocument/didSave" ..., and "changed" with the URI of a text.
+    proc on(method: String, fn: Proc) {
+        self.ears[method] := fn
+        return none
+    }
+    proc on_start(fn: Proc) { return append(self.ready, fn) }
+
+    # --- talking ---
+
+    proc tell(method: String, params) { return self.send({jsonrpc: "2.0", method: method, params: params}) }
+    # Ask, and wait. Raises a ValueError with the words of the editor when it refuses.
+    proc ask(method: String, params) {
+        self.last += 1
+        alloc id := "" + self.last
+        self.send({jsonrpc: "2.0", id: self.last, method: method, params: params})
+        loop self.open and not has_key(self.answers, id) { self.step(-1) }
+        if not has_key(self.answers, id) { return none }
+        alloc a := self.answers[id]
+        dict_delete(self.answers, id)
+        if has_key(a, "error") { raise("ValueError", a.error.message) }
+        return a.result ?? none
+    }
+    proc message(text: String) { return self.tell("window/showMessage", {type: 3, message: text}) }
+    proc log(text: String) { return self.tell("editor/output", {text: text + "\n"}) }
+    # Remember something: set("count", 3), get("count", 0). here: for this folder only.
+    proc set(key: String, value, here := false) {
+        alloc where := here ? "here" : "global"
+        if not has_key(self.start, "storage") { self.start.storage := {global: {}, here: {}} }
+        self.start.storage[where][key] := value
+        return self.tell("editor/setState", {scope: where, key: key, value: value})
+    }
+    proc get(key: String, other, here := false) { return ((self.start.storage ?? {})[here ? "here" : "global"] ?? {})[key] ?? other }
+
+    # Do what comes in, until the editor goes.
+    proc run() {
+        loop self.open { self.step(-1) }
+        return none
+    }
+    # One round: wait up to `ms` (-1: as long as it takes), and do what has come.
+    proc step(ms: Int) {
+        if length(tcp_poll([self.input], [], ms)[0]) == 0 { return none }
+        alloc b := tcp_read(self.input, 1 << 20)
+        if length(b) == 0 {
+            self.open := false
+            return none
+        }
+        self.come := length(self.come) == 0 ? b : self.come + b
+        loop self.open {
+            alloc m := self.next()
+            if m == none { return none }
+            self.take(m)
+        }
+        return none
+    }
+    # "Content-Length: 52\r\n\r\n" and so many bytes of JSON.
+    proc next(): Dict? {
+        alloc b := self.come
+        alloc at := 0
+        loop at + 3 < length(b) and not (b[at] == 13 and b[at + 1] == 10 and b[at + 2] == 13 and b[at + 3] == 10) { at += 1 }
+        if at + 3 >= length(b) { return none }
+        alloc size := 0
+        for c in b[:at] { if c >= 48 and c <= 57 { size := size * 10 + c - 48 } }
+        if length(b) < at + 4 + size { return none }
+        self.come := b[at + 4 + size:]
+        return json.parse(bytes_to_string(b[at + 4:at + 4 + size]))
+    }
+    proc take(m: Dict) {
+        if not has_key(m, "method") {
+            self.answers["" + m.id] := m
+            return none
+        }
+        if not has_key(m, "id") {
+            alloc ear := self.ears[m.method] ?? none
+            if ear != none { ear(m.params ?? none) }
+            return none
+        }
+        alloc fn := self.asks[m.method] ?? none
+        if fn == none { return self.send({jsonrpc: "2.0", id: m.id, error: {code: -32601, message: f"{m.method} is not known here"}}) }
+        try { self.send({jsonrpc: "2.0", id: m.id, result: fn(m.params ?? {})}) } except e { self.send({jsonrpc: "2.0", id: m.id, error: {code: -32603, message: words(e)}}) }
+        return none
+    }
+    proc send(m: Dict) {
+        alloc text := string_bytes(json.stringify(m))
+        alloc b := string_bytes(f"Content-Length: {length(text)}\r\n\r\n") + text
+        alloc at := 0
+        loop at < length(b) {
+            alloc n := tcp_write(self.output, b, at)
+            if n == 0 { tcp_poll([], [self.output], 1000) }
+            at += n
+        }
+        return none
+    }
+}

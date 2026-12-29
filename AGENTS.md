@@ -182,6 +182,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | learn the language exactly (syntax, values, every builtin) | [docs/agents/language.md](docs/agents/language.md) |
 | avoid the traps that catch everyone | [docs/agents/pitfalls.md](docs/agents/pitfalls.md) |
 | write a program in OMG: idioms, modules, building, testing it | [docs/agents/writing-programs.md](docs/agents/writing-programs.md) |
+| write an extension for the code editor, OMG Code | [docs/agents/extensions.md](docs/agents/extensions.md) |
 | understand the compiler, bytecode, VM, back ends and runtimes | [docs/agents/toolchain.md](docs/agents/toolchain.md) |
 | change the language or the toolchain, and test it | [docs/agents/changing-omg.md](docs/agents/changing-omg.md) |
 | work on the big programs in `tools/` | [docs/agents/big-programs.md](docs/agents/big-programs.md) |

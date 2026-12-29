@@ -1,0 +1,348 @@
+;;;omg
+
+# tools/code/ext/host.omg
+#
+# The code of extensions, each in a process of its own: `wb.extensions.hosts`. The other end is a program in any language that speaks as a
+# language server does (JSON-RPC over its stdin and stdout), and says a little more: commands, views, words in the status bar, looks of texts,
+# questions to the user. docs/agents/extensions.md is the description for who writes one; what the methods do is in serving.omg.
+#
+# In the package.json of such an extension:
+#
+#     "omgCode": {"run": ["./todo.omg"]}               a program of the folder ("./" in front), run by omg when it ends in .omg
+#     "omgCode": {"run": ["python3", "./main.py"], "windows": ["py", "./main.py"]}
+#
+# Nothing is started before one of its "activationEvents" happens or one of its commands or views is used, and never before the user has said
+# that this extension may: a program can do whatever its user can. One that crashes is started again, up to five times in three minutes.
+
+import "std/path" as path
+import "std/str" as str
+import "../../lang/say.omg" as say
+import "../base/event.omg" as event
+import "../base/glob.omg" as glob
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "../lang/client.omg" as client
+import "../lang/features.omg" as features
+import "../lang/servers.omg" as servers
+import "package.omg" as package
+import "serving.omg" as serving
+
+alloc MOST_LOOKED := 50_000            # so many files are looked at for "workspaceContains"
+
+# How the program of an extension is started, or none when it has none that runs here.
+proc argv_of(wb, e): [String]? {
+    alloc how := e.manifest.omgCode ?? none
+    if type_of(how) == 6 { how := how[util.WINDOWS ? "windows" : (util.MAC ? "macos" : "linux")] ?? how["run"] ?? none }
+    if type_of(how) == 4 { how := [how] }
+    if type_of(how) != 5 or length(how) == 0 { return none }
+    alloc out := []
+    for w in how {
+        if type_of(w) != 4 { return none }
+        if w[:2] != "./" {
+            append(out, w)
+            continue
+        }
+        alloc p := e.file(w)
+        if p != "" and util.WINDOWS and not file_exists(p) and file_exists(p + ".exe") { p := p + ".exe" }
+        if p == "" or not file_exists(p) { return none }
+        append(out, p)
+    }
+    if str.ends_with(out[0], ".omg") { out := [omg_here(), *out] } elif not path.is_abs(out[0]) { out[0] := servers.find_program(out[0], []) }
+    return out[0] == "" ? none : out
+}
+# The omg beside this program, or the one that is installed.
+proc omg_here(): String {
+    alloc me := executable_path()
+    if type_of(me) == 4 {
+        alloc p := path.join(path.dirname(me), util.WINDOWS ? "omg.exe" : "omg")
+        if file_exists(p) and not is_dir(p) { return p }
+    }
+    alloc wish := env_get("OMG") ?? ""
+    return wish != "" and file_exists(wish) ? wish : servers.find_program("omg", [])
+}
+
+class Host {
+    alloc state := "off"               # "asking" the user, "starting", "on", "failed"
+    alloc client := none
+    alloc waiting := []                # procs that want to know when it runs: fn(true), or fn(false) when it will not
+    alloc bag := none
+    proc init(hosts, e, argv: [String]) {
+        self.hosts := hosts
+        self.wb := hosts.wb
+        self.ext := e
+        self.key := e.key
+        self.argv := argv
+        self.events := package.texts_of(e.manifest, "activationEvents")
+        for l in e.of("languages") { if type_of(l) == 6 and package.text_of(l, "id") != "" { append(self.events, "onLanguage:" + l.id) } }
+        for v in e.of("views") {
+            for _, list in type_of(v) == 6 ? v : {} { for one in type_of(list) == 5 ? list : [] { if type_of(one) == 6 and package.text_of(one, "id") != "" { append(self.events, "onView:" + one.id) } } }
+        }
+    }
+    proc waits_for(what: String): Bool { return what in self.events or what == "onStartupFinished" and "*" in self.events }
+    # Start it, if it does not run yet. fn is called when it does.
+    proc wake(why: String, fn: Proc) {
+        if self.state == "on" { return fn(true) }
+        append(self.waiting, fn)
+        if self.state == "asking" or self.state == "starting" { return none }
+        if self.hosts.may(self.ext) { return self.start(why) }
+        self.state := "asking"
+        return self.hosts.ask(self.ext, proc(yes) {
+            if yes { return self.start(why) }
+            self.state := "off"
+            return self.settle(false)
+        })
+    }
+    proc settle(ok: Bool) {
+        alloc list := self.waiting
+        self.waiting := []
+        for fn in list { fn(ok) }
+        return none
+    }
+    proc start(why: String) {
+        alloc wb := self.wb
+        self.state := "starting"
+        self.bag := event.Bag()
+        alloc e := self.ext
+        alloc top := wb.storage.where == "" ? "" : f"{wb.storage.where}/extensions/{self.key}"
+        alloc sections := []
+        for v in e.of("configuration") { if type_of(v) == 6 and type_of(v.properties ?? none) == 6 { for id in v.properties { if str.split(id, ".")[0] not in sections { append(sections, str.split(id, ".")[0]) } } } }
+        alloc c := client.Client(wb, {id: "extension " + self.key, name: e.title, trace: self.key, argv: self.argv, languages: ["*"], settings: sections, init: proc(x) {
+            return {extension: {id: e.id, path: e.folder, version: e.version}, why: why, language: say.now.code, dark: serving.is_dark(),
+                storage: {folder: top, global: wb.storage.get("ext:" + self.key, {}), here: wb.storage.of_folder.get("ext:" + self.key, {})}, **(self.hosts.more_for(self))}
+        }}, wb.folders[:])
+        self.client := c
+        features.attach(c)
+        self.serving := serving.Serving(self)
+        for _, m in wb.files.open_ones { c.open(m) }
+        self.bag.add(c.on_state.on(proc(x) { self.changed() }))
+        c.start()
+        return none
+    }
+    proc changed() {
+        alloc c := self.client
+        if c.state == "running" {
+            self.state := "on"
+            self.wb.servers.tell_settings(c)
+            self.serving.begin()
+            return self.settle(true)
+        }
+        if c.state == "starting" { return none }
+        self.serving.clear()
+        if c.state == "failed" {
+            self.state := "failed"
+            self.hosts.tell_of(self, c.why)
+            return self.settle(false)
+        }
+        # it has died, and the client starts it again in a moment
+        if self.state == "on" { self.state := "starting" }
+        return none
+    }
+    # A command that the extension has declared or registered. fn gets what it returns, and what went wrong, or none.
+    proc command(id: String, args, fn: Proc) {
+        return self.wake("onCommand:" + id, proc(ok) {
+            if not ok { return fn(none, {message: say.of("The extension does not run."), told: true}) }
+            return self.client.ask("workspace/executeCommand", {command: id, arguments: serving.arguments_of(args)}, fn)
+        })
+    }
+    proc stop() {
+        if self.client != none {
+            self.serving.clear()
+            for owner in [self.client.spec.id, self.client.spec.id + " "] { self.wb.markers.clear(owner) }
+            self.client.stop()
+            self.bag.empty()
+        }
+        self.client := none
+        self.state := "off"
+        return self.settle(false)
+    }
+    # For a new try after it has failed.
+    proc again() {
+        self.stop()
+        return self.wake("restart", proc(ok) { })
+    }
+}
+
+class Hosts {
+    alloc list := {}                   # key of an extension -> Host
+    alloc runners := []                # proc(e) -> argv or none, for extensions that are no programs by themselves: node.omg
+    alloc begun := false               # the window is there
+    alloc seen := {}                   # things that have happened, for an extension that comes later
+    proc init(wb) {
+        self.wb := wb
+        self.runners := [proc(e) { return argv_of(wb, e) }]
+        wb.extensions.on_change.on(proc(keys) { self.look(keys) })
+        self.look([])
+        wb.files.on_open.on(proc(m) {
+            self.language(m)
+            m.on_state.on(proc(what) { if what == "language" { self.language(m) } })
+            for h in self.running() { h.client.open(m) }
+        })
+        wb.files.on_close.on(proc(m) { for h in self.running() { h.client.close(m) } })
+        wb.files.on_save.on(proc(m) { for h in self.running() { h.client.saved(m) } })
+        wb.files.on_disk.on(proc(e) { self.disk(e) })
+        wb.settings.on_change.on(proc(e) { for h in self.running() { h.serving.settings_changed(e) } })
+        wb.on_folders.on(proc(e) {
+            for h in self.running() { h.again() }
+            self.search()
+        })
+        wb.on_start.on(proc(w) {
+            self.begun := true
+            for m in wb.files.all() { self.language(m) }
+            # after the window has been drawn
+            wb.win.after(100, proc() {
+                self.happened("onStartupFinished")
+                self.search()
+            })
+        })
+        wb.on_quit.on(proc(w) {
+            for h in self.running() { h.client.leave() }
+            for h2 in self.running() { h2.client.finish() }
+        })
+    }
+    proc running(): List { return [h for _, h in self.list if h.client != none] }
+    # More for the first words to a program, for runners that need it.
+    proc more_for(host): Dict { return {} }
+    # Which extensions have a program? Those that came, went or changed are looked at again.
+    proc look(keys: [String]) {
+        alloc ext := self.wb.extensions
+        for key in dict_keys(self.list) {
+            alloc e := ext.get(key)
+            if e == none or not e.enabled or key in keys {
+                self.list[key].stop()
+                dict_delete(self.list, key)
+                ext.set_runs(key, none)
+            }
+        }
+        for _, e2 in ext.list {
+            if not e2.enabled or has_key(self.list, e2.key) { continue }
+            alloc argv := none
+            for r in self.runners { if argv == none { argv := r(e2) } }
+            if argv == none { continue }
+            alloc h := Host(self, e2, argv)
+            self.list[e2.key] := h
+            ext.set_runs(e2.key, {command: proc(id, args) {
+                h.command(id, args, proc(v, error) { return self.failed(e2, id, error) })
+                return none
+            }, ask: proc(id, args, fn) { return h.command(id, args, fn) }})
+            if self.begun { for what in self.seen { if h.waits_for(what) { h.wake(what, proc(ok) { }) } } }
+        }
+        return none
+    }
+    proc failed(e, id, error) {
+        if error == none or error.code == client.CANCELLED or (error.told ?? false) { return none }
+        return self.wb.notify.error(f"{e.title}: {error.message}", [])
+    }
+    # Something that extensions wait for: "onLanguage:python", "onView:todo.list" ...
+    # A view can be opened again and again: one that the user did not allow at first is asked about once more.
+    proc happened(what: String) {
+        if has_key(self.seen, what) and what[:7] != "onView:" { return none }
+        self.seen[what] := true
+        for _, h in self.list { if h.waits_for(what) { h.wake(what, proc(ok) { }) } }
+        return none
+    }
+    proc language(m) {
+        if not self.begun { return none }
+        self.happened("onLanguage")
+        return self.happened("onLanguage:" + m.language)
+    }
+    proc disk(e) {
+        for h in self.running() {
+            if h.state != "on" { continue }
+            alloc list := []
+            for what, number in {created: 1, changed: 2, deleted: 3} { for p in e[what] ?? [] { if self.wb.servers.watches(h.client, p, number) { append(list, {uri: uris.of_path(p), "type": number}) } } }
+            if length(list) > 0 { h.client.tell("workspace/didChangeWatchedFiles", {changes: list}) }
+        }
+        return none
+    }
+
+    # "workspaceContains:**/Cargo.toml": is there such a file? Names without stars are looked up at once, for the others the folder is
+    # gone through in slices, wide before deep.
+    proc search() {
+        alloc want := []               # [event, matcher], those that nobody has found yet
+        for _, h in self.list {
+            for what in h.events {
+                if what[:18] != "workspaceContains:" or has_key(self.seen, what) or what in [w[0] for w in want] { continue }
+                alloc pattern := what[18:]
+                if str_find(pattern, "*") < 0 and str_find(pattern, "{") < 0 and str_find(pattern, "?") < 0 {
+                    for f in self.wb.folders { if file_info(f + "/" + pattern, true) != none { self.happened(what) } }
+                } else { append(want, [what, glob.matcher(pattern, {})]) }
+            }
+        }
+        alloc dirs := [[f, ""] for f in self.wb.folders]
+        alloc looked := 0
+        alloc folders := self.wb.folders
+        proc slice() {
+            alloc until := clock_ms() + 5
+            loop length(want) > 0 and length(dirs) > 0 and looked < MOST_LOOKED and clock_ms() < until {
+                alloc [top, at] := dirs[0]
+                dirs := dirs[1:]
+                alloc names := []
+                try { names := read_dir(at == "" ? top : top + "/" + at) } except { continue }
+                for n in names {
+                    looked += 1
+                    alloc p := at == "" ? n : at + "/" + n
+                    for w in want {
+                        alloc fits := w[1]
+                        if fits(p) == true {
+                            self.happened(w[0])
+                            want := [o for o in want if o != w]
+                        }
+                    }
+                    if n not in [".git", "node_modules", ".hg", ".svn"] and is_dir(top + "/" + p) and file_info(top + "/" + p, false).kind == "dir" { append(dirs, [top, p]) }
+                }
+            }
+            if length(want) > 0 and length(dirs) > 0 and looked < MOST_LOOKED and folders == self.wb.folders { self.wb.win.after(1, slice) }
+        }
+        if length(want) > 0 { slice() }
+        return none
+    }
+
+    # --- may it? ---
+
+    # Asked once for each extension; one that its author works on, and has linked by hand, may.
+    proc may(e): Bool { return e.linked or e.key in self.wb.storage.get("extensions.allowed", []) }
+    proc ask(e, fn: Proc) {
+        alloc done := false
+        proc answer(yes) {
+            if done { return none }
+            done := true
+            if yes {
+                self.wb.storage.set("extensions.allowed", [*self.wb.storage.get("extensions.allowed", []), e.key])
+                self.wb.storage.write_all()
+            }
+            return fn(yes)
+        }
+        alloc n := self.wb.notify.warn(f"{e.title} ({e.id}) {say.of("wants to run its program. It can then do whatever you can: read and change files, and use the network. Allow it only if you know who made it.")}", [
+            {title: "Allow", run: proc() { return answer(true) }}, {title: "Not Now", run: proc() { return answer(false) }},
+            {title: "Disable Extension", run: proc() {
+                answer(false)
+                return self.wb.extensions.set_on(e.key, false, false)
+            }}
+        ])
+        if n != none { n.on_close := proc() { return self.wb.win.after(1, proc() { answer(false) }) } }
+        return none
+    }
+    proc tell_of(host, why) {
+        return self.wb.notify.error(f"{host.ext.title} {say.of("has stopped:")} {why}", [
+            {title: "Show Output", run: proc() { return host.client.log.show(false) }}, {title: "Restart", run: proc() { return host.again() }}
+        ])
+    }
+}
+
+proc start(wb) {
+    wb.extensions.hosts := Hosts(wb)
+    wb.commands.add("workbench.action.restartExtensionHost", {title: "Restart Extension Host", category: "Developer", run: proc(args) {
+        for h in wb.extensions.hosts.running() { h.again() }
+        return none
+    }})
+    # what runs, with how to restart or stop one
+    wb.commands.add("workbench.action.showRuntimeExtensions", {title: "Show Running Extensions", category: "Developer", run: proc(args) {
+        alloc list := [{text: h.ext.title, detail: h.state == "on" ? f"{say.of("runs as process")} {h.client.program.p.pid}" : say.of({off: "has not been needed yet", asking: "waits for your answer", starting: "is starting", failed: "has stopped"}[h.state]), host: h,
+            buttons: h.client == none ? [] : [{icon: "debug-restart", tip: say.of("Restart"), run: proc(it) {
+                h.again()
+                return "close"
+            }}]} for _, h in wb.extensions.hosts.list]
+        return wb.quick.pick(list, {hint: length(list) == 0 ? "No extension with a program is installed" : "Extensions with a program"}, proc(it) { if it != none { wb.commands.run("extension.open", [it.host.ext.id, {}]) } })
+    }})
+    return none
+}

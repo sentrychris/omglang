@@ -29,3 +29,4 @@ good to read after the [guide](../docs/guide/README.md), and to change into what
 | [`donut`](donut.omg), [`samurai`](samurai.omg) | pictures in the terminal |
 | [`ffi_demo`](ffi_demo.omg), [`win32_window`](win32_window.omg) | libraries in C, without a compiler |
 | [`games/`](games) | games for the terminal |
+| [`omg-code-extension/`](omg-code-extension/README.md) | an extension of the code editor, [OMG Code](../tools/code/README.md) |
