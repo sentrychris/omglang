@@ -2508,7 +2508,7 @@ proc parse_block(i: Int): List {
     alloc k := length(open) - 1
     loop k >= 0 {
         alloc [before, last, at] := open[k]
-        stmts := before + [["try", ["block", stmts, at], false, false, last, at]]
+        stmts := before + [["try", ["block", stmts, "rest", at], false, false, last, at]]
         k := k - 1
     }
     alloc block := ["block", stmts, line]
@@ -2582,7 +2582,7 @@ proc open_try(last: List, line: Int): List {
 }
 
 proc is_open_try(node: List): Bool {
-    return node[0] == "try" and length(node[1]) == 4
+    return node[0] == "try" and node[1][-1] == "open"
 }
 
 proc defers_nested(stmts: [List]): [List] {
@@ -5688,17 +5688,30 @@ proc cc_calls_value(name: String): Bool {
 }
 
 # At the top level each name is declared once, whether by `alloc`, `proc`, `class`
-# or `import`, and also in different blocks: anything else is nearly always a
-# slip. (There is one proc of a name, and it would be the last of them,
-# whichever block runs; a direct call does not ask what the name holds.) A
-# module has names of its own. Inside a proc an `alloc` in each branch is common.
-proc cc_declare_once(name: String, line: Int) {
+# or `import`: anything else is nearly always a slip. (There is one proc of a name, and
+# it would be the last of them, whichever block runs; a direct call does not ask what the
+# name holds.) Only `alloc` may stand again in another block, as in the other branch of an
+# `if` or the next loop (ADR 116), if neither of the two is in the other. It is the same
+# variable. A module has names of its own.
+proc cc_declare_once(name: String, line: Int, by_alloc: Bool) {
     if length(cc_local_scopes) != 1 or cc_skip_top_dup_check { return none }
     alloc mangled := cc_mangle(name)
-    if has_key(cc_top_level_declared, mangled) {
-        panic("SyntaxError: '" + name + "' is already declared at the top level on line " + line_in(line) + " in " + cc_current_file)
+    alloc before := cc_top_level_declared[mangled] ?? []        # where an `alloc` of it stands
+    # What is no `alloc` is in the way of all others.
+    alloc here := by_alloc ? [b for b in cc_blocks if b[0] != "r"] : []
+    for blocks in before {
+        if cc_is_around(blocks, here) or cc_is_around(here, blocks) {
+            panic("SyntaxError: '" + name + "' is already declared at the top level on line " + line_in(line) + " in " + cc_current_file)
+        }
     }
-    cc_top_level_declared[mangled] := true
+    append(before, here)
+    cc_top_level_declared[mangled] := before
+}
+
+# Is a place in the blocks `outer` around one in the blocks `inner`, or in the same one?
+proc cc_is_around(outer: [String], inner: [String]): Bool {
+    alloc deep := length(outer)
+    return deep == 0 or deep <= length(inner) and outer[deep - 1] == inner[deep - 1]
 }
 
 proc cc_declare_local(name: String) {
@@ -7734,9 +7747,10 @@ alloc cc_open_blocks := 0      # blocks around what is being compiled
 alloc cc_blocks := []          # a name for each of them, that of the top level first
 alloc cc_block_count := 0
 
-proc cc_enter_block() {
+# `rest`: is it what stands behind a `defer`, which is in no block of its own in the program?
+proc cc_enter_block(rest: Bool) {
     cc_block_count := cc_block_count + 1
-    append(cc_blocks, "" + cc_block_count)
+    append(cc_blocks, (rest ? "rest" : "") + cc_block_count)
 }
 
 proc compile_block_node(block: List): Bool {
@@ -7745,7 +7759,7 @@ proc compile_block_node(block: List): Bool {
         alloc i := 0
         alloc n := length(stmts)
         cc_open_blocks := cc_open_blocks + 1
-        cc_enter_block()
+        cc_enter_block(length(block) == 4)
         append(cc_ahead, cc_classes_of(stmts))
         alloc loads := cc_block_imports and length(cc_local_scopes) == 1 and cc_for_depth == 0 and length(cc_loop_starts) == 0
         loop i < n {
@@ -10284,7 +10298,7 @@ proc cc_compile_class(stmt: List): Bool {
     alloc line := stmt[7]
     cc_check_no_type(cls_name, "a class")
 
-    cc_declare_once(cls_name, line)
+    cc_declare_once(cls_name, line, false)
 
     cc_need_class_helpers := true
     alloc cid := cc_next_tmp()
@@ -10697,7 +10711,7 @@ proc compile_stmt(stmt: List): Bool {
         return false
     }
     if kind == "decl" {
-        cc_declare_once(stmt[1], stmt[3])
+        cc_declare_once(stmt[1], stmt[3], true)
         compile_expr(stmt[2])
         cc_emit_expect_for(stmt[1], stmt[2])
         # Declare before resolving the storage name so resolve_store sees
@@ -10708,14 +10722,14 @@ proc compile_stmt(stmt: List): Bool {
         return false
     }
     if kind == "type" {
-        cc_declare_once(stmt[1], stmt[3])
+        cc_declare_once(stmt[1], stmt[3], false)
         cc_check_type_names(stmt[2])
         cc_check_type(stmt[2])
         cc_opened([0, [["id", stmt[1], stmt[3]]], false, false, stmt[1], stmt[3], false, cc_current_file])
         return false
     }
     if kind == "destr_decl" {
-        for bound in cc_collect_pattern_names(stmt[1], []) { cc_declare_once(bound[0], bound[1]) }
+        for bound in cc_collect_pattern_names(stmt[1], []) { cc_declare_once(bound[0], bound[1], true) }
         alloc dtmp := "__destr_" + cc_next_tmp()
         compile_expr(stmt[2])
         cc_current_line := stmt[3]
@@ -10815,7 +10829,7 @@ proc compile_stmt(stmt: List): Bool {
         return false
     }
     if kind == "import" {
-        cc_declare_once(stmt[2], stmt[3])
+        cc_declare_once(stmt[2], stmt[3], false)
         compile_import(stmt[1], stmt[2], stmt[3])
         return false
     }
@@ -11090,7 +11104,7 @@ proc compile_stmt(stmt: List): Bool {
         alloc try_line := stmt[-1]
         if is_open_try(stmt) {
             append(cc_open_defers, [cc_placeholder("SETUP_EXCEPT"), fin_body, try_line, {**cc_static_imports}])
-            cc_enter_block()        # what follows may not be reached before the block runs
+            cc_enter_block(true)    # what follows may not be reached before the block runs
             cc_try_depth := cc_try_depth + 1
             return false
         }
@@ -11152,7 +11166,7 @@ proc compile_stmt(stmt: List): Bool {
         alloc own_scope := false
         alloc own_name := true
         alloc sig := length(stmt) > 5 ? stmt[5] : false
-        cc_declare_once(name, stmt[4])
+        cc_declare_once(name, stmt[4], false)
         if nested {
             cc_module_counter := cc_module_counter + 1
             mangled := "__mod_" + cc_module_counter + "__" + name

@@ -33,7 +33,7 @@ windows or sound do not work as JavaScript.
 Keep top-level code small: declare globals, define procs, call
 `main()`. Code inside procs gets fresh variables per call, real tail
 calls and closures that behave; top-level names are globals that every
-proc shares and that cannot be declared twice.
+proc shares.
 
 <!-- omg: part -->
 ```omg
