@@ -135,7 +135,7 @@ A step in which an error happens goes to where it is caught.
 **The program** runs in `omg-debug` once more, started with a hidden option and the name of a file that says where to
 connect and with which secret. The file is gone as soon as both have met.
 
-**Stopping.** In the interpreter's code there is `OP_LOOK` where something may have to be done, with the
+**Stopping.** In the interpreter's code there is `VM_LOOK` where something may have to be done, with the
 instruction that belongs there in it (`vm_watch` in `src/vm.omg`). The debugger's side is asked first there: is
 it a breakpoint, does the condition hold, does the step end? Every few milliseconds the interpreter comes back by itself, to
 see whether the debugger has said something.

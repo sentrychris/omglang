@@ -389,7 +389,7 @@ native C call-in (supporting `qsort`, Win32 `WndProc`, `EnumWindows`,
 and C event hooks).
 
 The debugger works with it on systems where it cannot hold machine code
-(`tools/debugger/guest.omg`). `OP_LOOK` (256, so it is in no file) stands in
+(`tools/debugger/guest.omg`). `VM_LOOK` (256, so it is in no file) stands in
 `vm_code` where the debugger wants to be asked, with the instruction that
 belongs there inside it; `vm_watch` says who is asked. `vm_state` hands out
 the machine's own lists, `vm_run_for` is `run` for so many instructions, and

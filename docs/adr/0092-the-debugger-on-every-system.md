@@ -23,7 +23,7 @@ about values are (`guest.omg`), since an expression over real values needs no co
 connection on 127.0.0.1, which every system has. The first message has to hold a secret of 128 bits from a file that only the
 user can read; whoever else connects is sent away.
 
-**The interpreter knows nothing of breakpoints.** It has one more instruction, `OP_LOOK`, which is in no file. The
+**The interpreter knows nothing of breakpoints.** It has one more instruction, `VM_LOOK`, which is in no file. The
 debugger puts it where the program has to be looked at, with the one that belongs there inside it. So what is not
 looked at runs as fast as ever: a million turns with a call in each take 1.7 s in `omg --vm`, and as long with the debugger.
 A condition that is worked out a million times adds 3 s. (With ptrace each time costs 0.3 ms, which would be
