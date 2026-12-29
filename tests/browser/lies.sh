@@ -41,6 +41,9 @@ assert_eq "... not even a page that is one, when it is not a picture or the like
 curl -s -m 5 "$BR_AT/heard" > /dev/null 2>&1
 assert_eq "it hears nothing from another site that this does not want, and cannot ask as somebody else" "$(cat $BR_LIES/others.expected)" "$(br_lies http://one.test/page/lies/others.html)"
 assert_eq "a page in a frame has a say about itself and its own frames, and about nothing else in the window" "$(cat $BR_LIES/frames.expected)" "$(br_lies http://one.test/page/lies/frames.html)"
+curl -s -m 5 "$BR_AT/heard" > /dev/null 2>&1
+assert_eq "a worker has the rights of its page and no more, whatever the two say of it, and what only pages can do is its end" "$(cat $BR_LIES/workers.expected)" "$(br_lies http://one.test/page/lies/workers.html)"
+assert_eq "what scripts have made addresses for, and what they say on channels, goes to pages of the same origin only" "$(cat $BR_LIES/shared.expected)" "$(br_lies http://one.test/page/lies/shared.html)"
 assert_eq "it cannot call itself another site, and leads only where a link could" "$(cat $BR_LIES/moves.expected)" "$(br_lies http://one.test/page/lies/moves.html)"
 
 # `br_lie STEPS`: what the browser says first about a page that has just these

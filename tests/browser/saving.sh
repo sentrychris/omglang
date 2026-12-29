@@ -120,7 +120,7 @@ if [ "$(omg_default_target)" = linux-x64 ]; then
     br_at_window() {
         local place="$BR_W/user-$1"
         mkdir -p "$place/home" "$place/run"
-        sed -e "s|START|$BR_W/$2|" -e "s|DOWN|$place/home/Downloads|g" -e "s|SITE|localhost:$BR_PORT|g" -e "s|POUR|$BR_POUR|" -e "s|MAILED|$BR_W/mailed|" "tests/browser/$1.script" > "$place/script"
+        sed -e "s|START|$BR_W/$2|" -e "s|DOWN|$place/home/Downloads|g" -e "s|SITE|localhost:$BR_PORT|g" -e "s|POUR|$BR_POUR|" -e "s|MAILED|$BR_W/mailed|" -e "s|run COUNT|run $BR_W/count|" -e "s|COUNTED|$BR_W/counted|" "tests/browser/$1.script" > "$place/script"
         env -u XDG_DATA_HOME HOME="$place/home" XDG_CONFIG_HOME=/nowhere XDG_DATA_DIRS=/nowhere XDG_RUNTIME_DIR="$place/run" \
             OMG_FONTS="$REPO_ROOT/tools/draw/fonts" "$BR_W/desk" --size 1100x760 --script "$place/script" 2>&1 | grep -v '^DISPLAY='
     }
