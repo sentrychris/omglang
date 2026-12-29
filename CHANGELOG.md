@@ -32,6 +32,8 @@ larger changes are listed; the pull requests have the rest.
   the program runs as machine code, and one that runs already can be taken hold of. On Windows, macOS and ARM, or with
   `--vm`, the bytecode interpreter runs it, with the same commands
   ([ADR 92](docs/adr/0092-the-debugger-on-every-system.md)).
+  - A program no longer ends, or stands for ever, when its debugger goes or a pause comes while a proc ends with a call,
+    and `next` stops after `return f()`.
 - L57. **VS Code has a debugger, and the same language server as every other editor**, written in OMG and carried as
   JavaScript, so nothing has to be installed ([ADR 91](docs/adr/0091-one-language-server.md)). On a file of 10,700
   lines problems come 16 ms after a key instead of 93, and it takes 286 MB instead of 5,400. It shows several syntax
@@ -46,7 +48,8 @@ larger changes are listed; the pull requests have the rest.
     days old is left alone while an older one will do, also one that a package needs.
   - A package whose code imports files outside of itself, or a package that it does not name, is refused, and so is a
     project whose `packages` is a link. `upgrade` also asks when something that a program needs has another author.
-- `omg-pkg`, `omg-lsp` and `omg-debug` lie beside `omg` in the releases.
+- `omg-pkg`, `omg-lsp` and `omg-debug` lie beside `omg` in the releases. The archive with C source has `omg-pkg.c`,
+  too: as bytecode `omg-pkg` needs a minute for one request over https there, compiled half a second.
 - Windows: a program that waits for a pipe and a connection at the same time hears of the pipe.
 - L60, second part. A [guide](docs/guide/README.md) from the first line to a window, a
   [page for each module](docs/std/README.md) of the library with examples that the tests run, and
@@ -161,6 +164,118 @@ larger changes are listed; the pull requests have the rest.
   ([ADR 56](docs/adr/0056-calendars-are-files-that-programs-share.md)). Mail finds addresses in the same
   address books, and invitations go through both programs. Google and Microsoft cannot be kept in step
   with, and no account of a real provider has been tried.
+- G71, first piece. In the spreadsheet the look of a cell can depend on its value: rules for values,
+  texts, dates, the largest, the average, what is there twice, or a formula; colours on a scale, bars, and
+  22 sets of small pictures. They are read from and written to `.xlsx` and `.ods`. 320 books made at
+  random had the same colours here and in LibreOffice 24.2 in all 198,412 cells that were compared; what
+  is known to differ is [listed](tests/sheet/README.md#looks-that-depend-on-values). Not compared with
+  Excel. One cell at the very end of a sheet no longer makes finding, sorting, moving, printing and
+  `.csv` hang.
+- G69, first part. The calendar has a list of tasks with dates, reminders and levels, in the window, in
+  `omg-agenda` and in step with servers; reminders of birthdays; months, weeks, days, lists and tasks on
+  paper or as a PDF; and "Find a time…", which asks a server when those who are invited are busy.
+  Repaired: a second note, title or picture of a card and a second person of a `.vcf` stay when it is
+  changed; an older file or answer does not replace what is newer; a rule with a huge number of times does
+  not keep the calendar busy; addresses of other computers are asked with encryption only.
+- Repaired in what opens and saves documents: what is not saved is kept when the desktop crashes (word
+  processor, mail). The old document stays whole when the disk is full, also when it has a second name,
+  and one of somebody else stays theirs. The word processor names everything that it cannot keep, also
+  what it has never heard of, and small damaged documents cannot fill the memory.
+- Mail no longer goes offline for a few seconds when two mails come shortly after each other and a rule
+  moves them.
+- G66. OMG Code, an editor for projects in OMG on OMG OS and Linux: mistakes while one writes,
+  completion, renaming, searching in all files, running, a debugger, git and terminals
+  ([guide](tools/apps/code/README.md)). Opening a folder starts no program that the folder names, and
+  replacing everywhere, renaming and repairs never write over what was typed meanwhile. Nobody has worked with
+  it for days yet.
+- G67. The words in scans, photos of letters and PDF documents that are only pictures can be read
+  ([guide](tools/ocr/README.md), [ADR 66](docs/adr/0066-reading-scans.md)). The command `ocr` gives the text, or
+  writes it behind the picture of a PDF document, so that every program can search in it. The document viewer
+  reads such pages by itself, and the scanner window and `scan -w` save documents that can be searched. 20
+  languages in 10 scripts, and nothing leaves the computer. The networks come from Tesseract (13 MB), all
+  around them is written in OMG. No handwriting, and no Japanese or Chinese from top to bottom.
+- D8. Bluetooth keyboards, mice, headphones and loudspeakers: a driver for adapters on USB, with Intel's
+  program for the one in the first laptop, for classic Bluetooth and Bluetooth LE; the command
+  `omg-bluetooth`, and a page in the settings that the screen reader reads. Headphones are a sound card like
+  any other: one volume for both, their buttons are for the music player, and films wait for the sound. A
+  keyboard that was paired without comparing a number is called that. It is two programs: what strangers
+  send is read by one without rights, which never has a key of a device
+  ([guide](tools/bluetooth/README.md), [ADR 68](docs/adr/0068-bluetooth-in-two-programs.md)). Tried with
+  Google's Bumble and with adapters and devices that programs of our own imitate. **No real adapter or
+  device has been tried, and nobody has listened to it.** No microphones of headsets, and no codec but SBC.
+- K50. Wi-Fi: Intel's cards up to Wi-Fi 6E work: AX200, AX201, AX101, AX210 and AX211, and the older ones
+  (Wireless-AC 9461 to 9560) beside newer processors too, up to the 14th generation. They speak 802.11ac
+  and 802.11n, not 802.11ax, and not on 6 GHz. Those with two antennas send two frames at once: up to
+  867 Mbit/s in the air. Tried with imitated cards only, which Linux's own driver takes for real.
+- K64. Disks of Macs can be read: APFS and HFS+ ("Mac OS Extended"), also encrypted with a password or a
+  recovery key, with files that macOS packed, and after they were pulled out without ejecting. So can
+  disks that Macs encrypted before APFS (FileVault 2). On a disk of Time Machine each backup is a folder
+  in `Time Machine`; older states on other disks are in the hidden `.snapshots`
+  ([guide](tools/os/foreign/README.md)). Compared with macOS 15 on Macs of GitHub: 39,000 files of its own
+  disk and older states of it, and 50 small disks. No disk that somebody works with has been tried.
+  Nothing is written. The built-in disk of a Mac with Apple's chip (T2, M1 and later) can only be read by
+  that Mac.
+- G54. The film player opens recordings of television and camcorders (`.ts`, `.mts`, `.m2ts`): interlaced H.264,
+  MPEG-2 and MPEG-1, MP2 sound, and the subtitles of television (DVB). Where pieces of a recording are
+  missing, the picture is filled from the one before. The file manager tells such a `.ts` file from a
+  program in TypeScript by what is in it. The player no longer stands still when subtitles lie far ahead
+  of their sound. Not there: interlaced films show combs at moving edges; DTS, `.mpg`, `.vob`, teletext.
+- K40. Files on disks of Windows that are packed as its own programs ("Compact OS", `compact /exe`) can be
+  read, and changed: they are unpacked first, as Windows does it. 8,700 files that Windows Server 2025 and
+  Windows 11 packed had the same contents, and `chkdsk` found nothing wrong on 44 disks with such files
+  after random changes.
+  Packed files whose pieces are damaged or end too early give an error now, where some gave wrong
+  contents; so does damage in the journal of an HFS+. Files packed with LZVN or LZFSE have no sums:
+  damage in those can still go unnoticed.
+- A file name with more than 255 bytes (from 86 Chinese or Japanese characters on) no longer hides its
+  file or its whole folder, on disks of Windows and Macs and in folders of other computers: it is cut and
+  gets a number, and the file can be opened, renamed and removed.
+- K63. When a disk of OMG OS should be checked, or cannot be written to any more, the desktop says so,
+  with a button that opens a terminal with `admin fsck`.
+- K63. `mount -t tmpfs` puts an empty directory that is only in memory over another one, with Linux's
+  options for its size, the number of files, mode and owner; `remount` changes them.
+- K52. Files have extended attributes, and times at which they were used last, as with Linux's `relatime`.
+  Programs find `O_PATH`, `O_TMPFILE`, handles of files, `openat2`, names that change places in one step
+  (`RENAME_EXCHANGE`), pieces of code that begin again when another task had its turn (`rseq`) and all of
+  `membarrier`. Programs can shut themselves in, with Linux's calls for that (Landlock): they say which files and
+  which ports of TCP they will still need, and whoever takes them over gets to no others. Test programs print
+  the same as on Linux 6.8.
+- Repaired in the kernel: with `O_ASYNC` a program could get a signal for a TCP connection to which nothing new
+  had come. A computer whose cable is plugged in tells switches of its IPv6 address before it asks about it.
+- G49. The kernel for 64-bit ARM has the USB drivers of x86-64. The handheld RG35XXSP plays games from a USB
+  stick at its USB-C socket, and a keyboard works as its buttons, with both of its systems: tried in the
+  emulated handheld only. Mixing pictures against flicker takes 4.1 ms of work in place of 5.2, in the
+  emulated handheld too. Its log says what games, menus and sleep use of the battery.
+- T38. Scripts in the web browser reach into frames of their own site: `contentDocument`, `parent.save()`,
+  `frames[0].Array`, an empty frame that a script writes into. Each page keeps a process of its own, and
+  one of another site stays out of reach ([ADR 63](docs/adr/0063-scripts-reach-into-frames.md)). A step
+  into another page costs about 0.1 ms.
+- T40. In the web browser people can write on pages that can be written on (`contenteditable`): text,
+  paragraphs, lists, bold and the like, with keys, mouse, input methods and `document.execCommand()`, and
+  taken back with Ctrl+Z. CKEditor 4 and TinyMCE 5 and 7 work. What is copied loses its look.
+- T39. A web page can no longer use up the memory of the computer. One that wants more than its share is
+  ended, and the window says so; when memory runs out all the same, pages are ended before programs of the
+  user. Files and answers that become very large when they are unpacked are refused, or written to the disk
+  piece by piece. What waits for all pages of a window together has a limit too. On Linux and OMG OS; on
+  Windows and macOS only scripts have a limit.
+- T41, first part. Pages need about half the memory: the HTML standard in one piece takes 2.1 GB, before 4.3;
+  a long page of Wikipedia 220 MB, before 300. Large arrays of bytes in scripts are filled and copied as
+  fast as bytes can be.
+- L53. The browser's JavaScript writes and reads numbers with all their digits, reads dates in all the forms
+  that Chrome reads, keeps frozen and sealed objects as they are, sorts as Chrome does when the comparison
+  only says true or false, has `Math.asinh`, `acosh` and `atanh`, and runs `for await` in the same order as
+  other engines. Scripts that watch objects or functions through a proxy work as in Chrome. About fifty
+  mistakes, found by running random scripts beside Node. `history.go(-3)` of a page goes back three places; it
+  went back one.
+- The manual can be read and searched on the website, and the standard library works in its playground. `omg
+  web/pages.omg SITE` makes the pages from `docs/`: the guide and a page for each module of the library too,
+  with examples that run in the page. Programs there can ask their reader for a line.
+- An archive or an answer from the network that was cut off on the way is always reported as damaged.
+- Keys for encrypted mail that OMG makes can always be used in GnuPG.
+- T42. Tests: a change to the language alone is tested on every system with the suites for the language, and with the
+  programs on Linux, before it is merged; the rest follows right after it
+  ([ADR 94](docs/adr/0094-the-language-is-tested-first.md)). A suite that stands still for 15 minutes is ended and
+  named. `scripts/try.sh` tries a branch on Windows (also on ARM), Linux on ARM and Macs before there is a pull request.
 
 ## 0.3.1 (2026-12-30)
 

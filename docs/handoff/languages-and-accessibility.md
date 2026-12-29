@@ -16,7 +16,7 @@ what the guides do not say.
 | Texts, dates, sorting in 18 languages besides English | `tools/lang/README.md` | [26](../adr/0026-the-desktop-in-other-languages.md) | `lang` |
 | Help pages, `man`, F1 | `tools/help/README.md` | | `help` |
 | Reading scans | `tools/ocr/README.md` | [66](../adr/0066-reading-scans.md) | `ocr`, `scan`, `documents` |
-| Packages, `omg-pkg`, Software | `docs/13-packages.md` | [11](../adr/0011-packages.md), [46](../adr/0046-programs-for-everybody.md) | `pkg`, `software` |
+| Packages, `omg-pkg`, Software | `docs/13-packages.md`, `docs/14-keeping-a-list.md` | [11](../adr/0011-packages.md), [46](../adr/0046-programs-for-everybody.md), [81](../adr/0081-packages-for-everybody.md) | `pkg`, `software`; `tests/pkg/web.sh` by hand |
 
 ## What a new program with a window has to do
 
