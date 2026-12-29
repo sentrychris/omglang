@@ -65,6 +65,7 @@ omg --build foo.omg foo   # Build a standalone executable
 | `omg --check foo.omg` | Static-check names, module calls and kinds of values (no run) | diagnostics | catch typos and wrong types before running |
 | `omg --fmt [--check] foo.omg` | Format source files (`--check` exits 1 on diff) | formatted `.omg` | keep code tidy / CI |
 | `omg --test [path...]` | Run the procs `test_*` of `*_test.omg` files | pass/fail summary | run tests |
+| `omg --cover foo.omg` | The same, and say which statements never ran | report on stderr | find what no test looks at |
 | `omg foo.omg`  | Compile + run in-process (no temp files)      | runs   | dev loop               |
 | `omg --compile foo.omg foo.omgb` | Save bytecode             | `.omgb` file   | distribute portable bc |
 | `omg --build foo.omg foo`        | Full AOT                  | native executable | ship a binary       |
@@ -157,6 +158,7 @@ omg --fmt --check foo.omg
 # Run the tests: each proc in a *_test.omg file whose name begins with test_
 omg --test [path...]
 omg --test --only share [path...]    # those with "share" in their names
+omg --test --cover [path...]         # and say which statements no test ran
 
 # Run without building
 omg foo.omg [args...]
