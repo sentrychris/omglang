@@ -105,7 +105,7 @@ if command -v python3 > /dev/null && command -v openssl > /dev/null; then
     JOBS="$JOBS $!"
     cal_with secure "--tls" "$W/bin/moods" "" FOLDER PORT &
     JOBS="$JOBS $!"
-    OMG_AGENDA="$W/door" cal_with service "" "$W/bin/service_test" "$W/bin/omg-agenda" FOLDER PORT &
+    OMG_AGENDA="$W/service/door" cal_with service "" "$W/bin/service_test" "$W/bin/omg-agenda" FOLDER PORT &
     JOBS="$JOBS $!"
     cal_with open "--tls --mood open" "$W/bin/moods" open FOLDER PORT &
     JOBS="$JOBS $!"
