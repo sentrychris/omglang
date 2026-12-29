@@ -442,6 +442,62 @@ proc mac_poll(p, n, ms) {
     return mac_int(__ccall(__import("poll"), p, n, ms, 0, 0, 0, 0))
 }
 
+# epoll is kqueue here. That has one thing to wait for in each entry, so there are two for a
+# descriptor: that it can be read and that it can be written. They speak up when something
+# changes (EV_CLEAR), as linux.omg asks for with EPOLLET. struct kevent, 32 bytes: the descriptor, 16 bits
+# for the filter, 16 for flags, 32 more, two words. A copy of the program does not have it.
+alloc KEVENT := 32
+alloc mac_kevents := 0
+
+proc mac_epoll_create1(flags) {
+    alloc r := mac_int(__ccall(__import("kqueue"), 0, 0, 0, 0, 0, 0, 0))
+    if r >= 0 { mac_fcntl(r, 2, 1) }                                 # F_SETFD, FD_CLOEXEC
+    return r
+}
+
+# op is always EPOLL_CTL_ADD, for both and with EPOLLET.
+proc mac_epoll_ctl(ep, op, fd, event) {
+    alloc change := rt_alloc(KEVENT)
+    alloc r := 0
+    alloc filter := -1                     # EVFILT_READ, then EVFILT_WRITE
+    alloc known := 0
+    loop filter >= -2 {
+        __memset(change, 0, KEVENT)
+        __poke64(change, fd)
+        __poke16(change + 8, filter)
+        __poke16(change + 10, 0x21)        # EV_ADD | EV_CLEAR
+        alloc one := mac_int(__ccall(__import("kevent"), ep, change, 1, 0, 0, 0, 0))
+        # One end of a pipe has only one of them.
+        if one < 0 { r := one } else { known := 1 }
+        filter := filter - 1
+    }
+    rt_free(change, KEVENT)
+    return known ? 0 : r
+}
+
+proc mac_epoll_pwait(ep, events, most, ms, mask, size) {
+    if mac_kevents == 0 { mac_kevents := rt_alloc(EP_EVENTS * KEVENT + 16) }
+    alloc time := mac_kevents + EP_EVENTS * KEVENT
+    __poke64(time, ms // 1000)
+    __poke64(time + 8, ms % 1000 * 1000000)
+    alloc n := mac_int(__ccall(__import("kevent"), ep, 0, 0, mac_kevents, most, ms < 0 ? 0 : time, 0))
+    alloc i := 0
+    loop i < n {
+        alloc from := mac_kevents + i * KEVENT
+        alloc over := (__peek16(from + 10) & 0x8000) != 0            # EV_EOF
+        alloc what := 0
+        if (__peek16(from + 8) & 1) != 0 {                           # -1, EVFILT_READ, is odd
+            what := over ? 0x2001 : 1                                # EPOLLIN, EPOLLRDHUP
+        } else {
+            what := over ? 0x14 : 4                                  # EPOLLOUT, EPOLLHUP
+        }
+        __poke32(events + i * EP_EVENT, what)
+        __poke64(events + i * EP_EVENT + EP_DATA, __peek64(from))
+        i := i + 1
+    }
+    return n
+}
+
 # 256 bytes at once are the most.
 proc mac_getrandom(p, n) {
     if n > 256 { n := 256 }
