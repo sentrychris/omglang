@@ -432,7 +432,8 @@ rejected at load time with a clear "recompile your .omgb" SyntaxError
 The current format carries a source-file table and a per-instruction
 source map (parallel to the code blob) that the VM and the back ends
 use to render Python-style tracebacks. Both sections were added at the
-v1 → v2 bump.
+v1 → v2 bump. Since `0x000201` an entry of the map has the column too, in
+the same number as the line; what only wants lines asks `be.plain_lines`.
 
 ### Refcount discipline
 
