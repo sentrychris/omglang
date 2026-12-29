@@ -329,6 +329,7 @@ s -i p .
 s -i p sub/f
 s -i.b p sub/f
 s '-ibk/*' p sub/f
+s -i p -
 s -n '/two/,/six/{//!p}'
 s -n '2{p;q}'
 s -n '/three/{n;p}'
@@ -436,3 +437,5 @@ seq 12 | sed 'p;N;N;P;H;x;G;h;s/\n/,/g'
 seq 9 | sed -n 'H;g;p;x;G;l'
 sed p real > /dev/full; echo "= $?"
 chmod 600 real; umask 022; sed -i s/a/b/ real; stat -c %a real
+# in place, - is a file like any other
+printf 'a\n' > ./-; sed -i s/a/b/ - < real; echo "= $?"; cat ./-; rm ./-
