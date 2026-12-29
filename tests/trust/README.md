@@ -20,8 +20,9 @@ under them: `chains.omg`, `x509.omg`, `answers.omg`, `keys.omg`, `locked.omg`,
   certificates, in answers about them (OCSP) and in keys.
 - **`keys.omg`** signs with the keys that `openssl` made, in every form it writes, and
   `openssl` looks at the signatures.
-- **`make.py`** made the certificates in
-  [`tests/conformance/tls_trust.omg`](../conformance/tls_trust.omg).
+- **`make.py`** made the certificates and answers in
+  [`tests/conformance/tls_trust.omg`](../conformance/tls_trust.omg), which are also in `server.pem`,
+  `good.der` and `revoked.der`.
 
 More goes through the same code in [`tests/browser.sh`](../browser.sh): 170 chains
 that are hard to judge, after those of x509-limbo, and 91 cases of certificates that were
