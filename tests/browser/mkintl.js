@@ -150,7 +150,7 @@ const metaZones = core("metaZones").metaZones, zoneInfo = {};
 for (const id of ["Africa/Casablanca", "Africa/El_Aaiun"]) if (zoneInfo[id][zoneInfo[id].length - 1].usesMetazone._to) zoneInfo[id].push({ usesMetazone: { _mzone: "Europe_Western", _from: "2026-09-20 01:00" } });
 const regions = core("currencyData").currencyData.region;
 const CURRENCIES = [...new Set(Object.values(regions).flat().flatMap(e => Object.keys(e).filter(c => !e[c]._to)).concat("ANG BGN CUC HRK SLL SVC XDR XSU ZWL".split(" ")))].sort();
-const USED = new Set(Object.values(zoneInfo).map(l => l[l.length - 1].usesMetazone).filter(m => !m._to).map(m => m._mzone));
+const USED = new Set(Object.values(zoneInfo).flat().map(l => l.usesMetazone._mzone));
 
 // --- one language or country ------------------------------------------------------------------
 
@@ -383,7 +383,7 @@ texts.tags = text(all); all.clear();
 const zones = read("bcp47/bcp47/timezone.json").keyword.u.tz;
 for (const t in zones) {
     const names = zones[t]._alias; if (!names || zones[t]._preferred) continue;
-    const list = names.split(" "), id = list[0], country = zones[t]._region || (t.length == 5 ? t.slice(0, 2).toUpperCase() : "");
+    const list = names.split(" "), id = list[0], country = zones[t]._region || (id.startsWith("Etc/") || !id.includes("/") ? "" : t.slice(0, 2).toUpperCase());
     const used = (zoneInfo[id] || []).map(x => x.usesMetazone).map(x => [x._mzone, x._from || "", x._to || ""].join(","));
     put("zone." + id, country, used.join(";"));
     for (const a of list.slice(1)) put("zone." + a, "=", id);
