@@ -27,9 +27,10 @@ the user presses "Make room" in the message that the disk is nearly full.
   that. The button says how much it is.
 - **F5** counts again.
 
-It counts in small pieces, so the window goes on answering, and shows
-what it knows until then. On Linux it took 1.1 seconds for 275,000 files
-that the system had read before (December 2026, a shared cloud machine).
+A second process counts, so the window goes on answering when a disk is
+slow, or does not answer at all, and it shows what is known until then. On
+Linux it took 1.6 seconds for 198,000 files that the system had read before
+(December 2026, a shared cloud machine, beside other work).
 
 ## What is counted
 
