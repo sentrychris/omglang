@@ -57,7 +57,10 @@ lands in all four in one change, with a test that runs on all four.
 8. `src/backends/kinds.omg`: `BUILTINS` if it always gives the same kind,
    `READERS` if it keeps nothing of what it is given. Without either it is
    taken to do anything, which is right but slower. One that calls a proc
-   it is given must be said there, as `ffi_callback` is.
+   it is given must be said there, as `ffi_callback` is. One during which
+   other procs of the program can run belongs in `RUNS_PROCS` of
+   `backend.omg`, and never in `MG_LOOKING` of `native-x64.omg`. A `bi_*`
+   proc may not store into its parameters: the caller gives them back.
 9. The editors: an entry in `tools/lsp/words.omg`, with an example that
    runs, and the name in the builtin list of
    `vscode/syntaxes/omg.tmLanguage.json`. The `lsp` suite fails until both
