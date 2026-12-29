@@ -41,6 +41,7 @@ esac
 # of its own. Those that take longest, by tests/seconds.txt, are started first.
 BESIDE=(
     browser
+    curves
     apps
     fuzz
     ffi
