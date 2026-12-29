@@ -1,0 +1,290 @@
+;;;omg
+
+# tools/calendar/zone.omg: what a clock on the wall shows in a time zone, and the other way round
+#
+#     alloc id := zone.known("Europe/Berlin", none)     # what is passed on as `zone`
+#     zone.moment(wall, id)                              # ms since 1970, as time_ms() has them
+#     zone.wall(ms, id)                                  # seconds since 1970 on that clock
+#     zone.described("Europe/Berlin", ms)                # a VTIMEZONE that says how it goes from then on
+#
+# A zone is "" (wherever this computer is), "UTC", or a name. Calendars bring a description of
+# each zone that they use (VTIMEZONE). It counts only when we do not know the name ourselves,
+# because what others wrote down about Berlin is often wrong about the past or the future.
+
+import "repeat.omg" as repeat
+import "windows.omg" as windows
+import "std/crypto" as crypto
+import "std/list" as lists
+import "std/str" as str
+import "std/time" as time
+
+alloc DAY := 86400
+alloc SAME := ["GMT", "UCT", "Zulu", "Z", "Etc/GMT", "Etc/UTC", "Etc/UCT", "Etc/Zulu", "Etc/Greenwich", "Greenwich", "GMT0", "Etc/GMT0"]
+
+alloc st := {
+    made: {},                       # what descriptions say: id -> {ats: [s], offsets: [s], first}
+    names: {}                       # names that were looked up, with what they mean
+}
+
+# The zone that a calendar calls `name`. `v` is its description there, a VTIMEZONE as ical.omg
+# reads it, or none. "" when nobody knows: then the time is taken as one of this place.
+proc known(name, v) {
+    if name == "" { return "" }
+    if has_key(st.names, name) and (st.names[name] != "" or v == none) { return st.names[name] }
+    alloc id := found(name)
+    if id == "" and v != none { return described_by(name, v) }
+    if length(st.names) > 2000 { st.names := {} }
+    st.names[name] := id
+    return id
+}
+proc found(name) {
+    alloc n := str.trim(name)
+    if n == "UTC" or n in SAME { return "UTC" }
+    if has_key(windows.PLACES, n) { return windows.PLACES[n] }
+    # Etc/GMT+5 is five hours behind, whatever it looks like
+    if str.starts_with(n, "Etc/GMT") and length(n) >= 9 and length(n) <= 10 {
+        alloc hours := repeat.whole(n[7:])
+        if hours != none and hours >= -14 and hours <= 14 { return offset_name(-3600 * hours) }
+    }
+    if is_place(n) { return n }
+    # "/mozilla.org/20050126_1/Europe/Berlin", "/citadel.org/20250101/America/Argentina/Salta"
+    alloc parts := str.split(n, "/")
+    for many in [3, 2] {
+        if length(parts) > many {
+            alloc end := list_join(parts[length(parts) - many:], "/")
+            if is_place(end) { return end }
+        }
+    }
+    # "(UTC+01:00) Amsterdam, Berlin, ..." is what Exchange writes sometimes
+    if n[:4] == "(UTC" or n[:4] == "(GMT" {
+        alloc end := str_find(n, ")")
+        if end == 4 { return "UTC" }
+        if end == 10 and time.is_zone(n[4:10]) and str_find(n[4:10], ":") == 3 and not str.contains(n, "Berlin") { return "" }
+    }
+    return ""
+}
+# Not a rule or a file of the system, which the name of a zone can be as well.
+proc is_place(n) {
+    if n == "" or not str.contains(n, "/") and not (n in ["Japan", "Singapore", "Israel", "Turkey", "Egypt", "Iran", "Cuba", "Jamaica", "Hongkong", "Portugal", "Poland", "Eire", "Iceland", "Libya", "Navajo", "PRC", "ROC", "ROK", "CET", "EET", "MET", "WET", "EST", "MST", "HST", "EST5EDT", "CST6CDT", "MST7MDT", "PST8PDT"]) { return false }
+    if n[0] == "/" or str.contains(n, "..") or str.contains(n, ",") { return false }
+    try { return time.is_zone(n) } except e { return false }
+}
+proc offset_name(sec) {
+    if sec == 0 { return "UTC" }
+    alloc a := abs(sec) // 60
+    return f"{sec < 0 ? "-" : "+"}{a // 60:02}:{a % 60:02}"
+}
+
+proc is_made(id) { return id[:1] == "=" }
+
+# === Clocks =================================================================
+
+proc offset_at(sec, id) {
+    if not is_made(id) { return time.fields(sec * 1000, id).offset }
+    if not has_key(st.made, id) { return 0 }
+    alloc z := st.made[id]
+    if length(z.ats) == 0 or sec < z.ats[0] { return z.first }
+    alloc low := 0
+    alloc high := length(z.ats)
+    loop high - low > 1 {
+        alloc mid := (low + high) // 2
+        if z.ats[mid] <= sec { low := mid } else { high := mid }
+    }
+    return z.offsets[low]
+}
+
+proc wall(ms, id) {
+    alloc sec := ms // 1000
+    return id == "UTC" ? sec : sec + offset_at(sec, id)
+}
+
+# An hour that comes twice is meant the first time; one that is left out is as late as it
+# would be had the clock not been changed. So RFC 5545 wants it, and so does std/time.
+proc moment(w, id) {
+    if id == "UTC" { return w * 1000 }
+    alloc before := offset_at(w - DAY, id)
+    alloc after := offset_at(w + DAY, id)
+    if before == after { return (w - before) * 1000 }
+    if offset_at(w - before, id) != before and offset_at(w - after, id) == after { return (w - after) * 1000 }
+    return (w - before) * 1000
+}
+
+# What people call it: "Europe/Berlin", or the name in the calendar.
+proc title(id) { return is_made(id) ? id[1:str_find(id, "\n")] : id }
+
+# === Descriptions ===========================================================
+
+proc value_of(c, name) {
+    for l in c.props { if l.name == name { return str.trim(l.value) } }
+    return ""
+}
+# "+0530", "-083000" in seconds
+proc offset(text) {
+    if length(text) != 5 and length(text) != 7 { return none }
+    alloc n := repeat.whole(text[1:])
+    if n == none or text[0] != "+" and text[0] != "-" { return none }
+    alloc hms := length(text) == 7 ? n : n * 100
+    alloc sec := hms // 10000 * 3600 + hms // 100 % 100 * 60 + hms % 100
+    return sec > 86400 ? none : text[0] == "-" ? -sec : sec
+}
+# "20270328T020000" as a wall, a Z behind it left out; none when it is no time.
+proc stamp(text) {
+    if length(text) < 8 { return none }
+    for c in text[:8] { if c < "0" or c > "9" { return none } }
+    alloc [y, m, d] := [int(text[:4]), int(text[4:6]), int(text[6:8])]
+    if m < 1 or m > 12 or d < 1 or d > time.days_in(y, m) { return none }
+    alloc w := time.days_of(y, m, d) * DAY
+    if length(text) == 8 { return w }
+    if text[8] != "T" and text[8] != "t" or length(text) < 13 { return none }
+    alloc digits := text[9:length(text) >= 15 ? 15 : 13]
+    for c in digits { if c < "0" or c > "9" { return none } }
+    alloc [hh, mm, ss] := [int(digits[:2]), int(digits[2:4]), length(digits) == 6 ? int(digits[4:6]) : 0]
+    # some write midnight as the end of the day before
+    if hh > 24 or mm > 59 or ss > 60 { return none }
+    return w + hh * 3600 + mm * 60 + (ss > 59 ? 59 : ss)
+}
+
+# The clock changes that a VTIMEZONE speaks of, until 2100.
+proc described_by(name, v) {
+    alloc text := [name]
+    for c in v.kids { for l in c.props { append(text, l.name + ":" + l.value) } }
+    alloc id := "=" + str.replace_all(name, "\n", " ") + "\n" + crypto.sha256_hex(list_join(text, "\n"))[:12]
+    if has_key(st.made, id) { return id }
+    alloc end := time.days_of(2100, 1, 1) * DAY
+    alloc changes := []
+    for c in v.kids {
+        if c.name != "STANDARD" and c.name != "DAYLIGHT" { continue }
+        alloc from := offset(value_of(c, "TZOFFSETFROM"))
+        alloc to := offset(value_of(c, "TZOFFSETTO"))
+        alloc start := stamp(value_of(c, "DTSTART"))
+        if to == none or start == none { continue }
+        from := from ?? to
+        alloc walls := [start]
+        for l in c.props {
+            if l.name == "RDATE" { for p in str.split(l.value, ",") { if stamp(p) != none { append(walls, stamp(p)) } } }
+            if l.name == "RRULE" {
+                alloc r := repeat.read(l.value)
+                if r == none { continue }
+                if r.until != "" {
+                    r.last := stamp(r.until)
+                    if r.last != none and str.ends_with(r.until, "Z") { r.last += from }
+                }
+                # daily changes of a clock are nonsense that costs time
+                if r.freq == "YEARLY" { for w in repeat.between(r, start, start + 1, end, 1000) { append(walls, w) } }
+            }
+        }
+        for w in walls { append(changes, [w - from, to, from]) }
+    }
+    if length(changes) == 0 { return "" }
+    changes := lists.sort_by(changes, proc(a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0 })
+    if length(st.made) > 500 { st.made := {} }
+    st.made[id] := {ats: [c[0] for c in changes], offsets: [c[1] for c in changes], first: changes[0][2]}
+    return id
+}
+
+# The changes of a clock from `sec` until the end of the year `year`: [[when, before, after]].
+proc changes_of(id, sec, year) {
+    alloc out := []
+    alloc end := time.days_of(year + 1, 1, 1) * DAY
+    alloc at := sec
+    alloc now := offset_at(at, id)
+    # In Gaza a summer can be as short as some days between Ramadan and winter.
+    alloc step := 3 * DAY
+    loop at < end {
+        alloc next := at + step
+        alloc then := offset_at(next, id)
+        if then != now {
+            alloc low := at
+            alloc high := next
+            loop high - low > 1 {
+                alloc mid := (low + high) // 2
+                if offset_at(mid, id) == now { low := mid } else { high := mid }
+            }
+            append(out, [high, now, offset_at(high, id)])
+            now := offset_at(high, id)
+            at := high
+        } else {
+            at := next
+        }
+    }
+    return out
+}
+
+proc two(n) { return f"{n:02}" }
+proc written(w) {
+    alloc [y, m, d] := time.date_of(w // DAY)
+    alloc s := w % DAY
+    return f"{y:04}{two(m)}{two(d)}T{two(s // 3600)}{two(s // 60 % 60)}{two(s % 60)}"
+}
+proc offset_text(sec) {
+    alloc a := abs(sec)
+    return (sec < 0 ? "-" : "+") + two(a // 3600) + two(a // 60 % 60) + (a % 60 == 0 ? "" : two(a % 60))
+}
+
+alloc FAR := 28                     # after so many years the days of the week are the same again
+alloc told := {}
+
+# How the clock goes in a zone from a moment on, as a VTIMEZONE: {name, props, kids}. Each
+# change that comes back every year on "the last Sunday of March" is one rule.
+proc described(id, ms) {
+    alloc year := time.date_of(ms // 1000 // DAY)[0]
+    alloc key := f"{id} {year}"
+    if has_key(told, key) { return told[key] }
+    alloc from := time.days_of(year, 1, 1) * DAY
+    alloc here := time.date_of(time_ms() // 1000 // DAY)[0]
+    alloc last := (year > here ? year : here) + FAR
+    alloc all := changes_of(id, from - DAY, last)
+    alloc kids := []
+    alloc first := offset_at(from - DAY, id)
+    # which it had before the first change
+    append(kids, part("STANDARD", from - DAY, first, first, ""))
+    # as far back as each year has the same two changes, they are a rule
+    alloc many := none
+    alloc start := last + 1
+    loop start > year {
+        alloc of := [c for c in all if time.date_of((c[0] + c[1]) // DAY)[0] == start - 1]
+        if many != none and length(of) != many or length([c for c in of if rule_for(c, all, last) == ""]) > 0 { break }
+        many := length(of)
+        start -= 1
+    }
+    for c in all {
+        alloc w := c[0] + c[1]
+        alloc y := time.date_of(w // DAY)[0]
+        if y > start or y == start and y > last { continue }
+        if y < start { append(kids, part(c[2] > c[1] ? "DAYLIGHT" : "STANDARD", w, c[1], c[2], "")) }
+        else { append(kids, part(c[2] > c[1] ? "DAYLIGHT" : "STANDARD", w, c[1], c[2], rule_for(c, all, last))) }
+    }
+    alloc v := {name: "VTIMEZONE", props: [{group: "", name: "TZID", params: {}, value: title(id)}], kids: kids}
+    if length(told) > 200 { for k in dict_keys(told) { dict_delete(told, k) } }
+    told[key] := v
+    return v
+}
+proc part(kind, w, from, to, rule) {
+    alloc props := [["DTSTART", written(w)], ["TZOFFSETFROM", offset_text(from)], ["TZOFFSETTO", offset_text(to)]]
+    if rule != "" { append(props, ["RRULE", rule]) }
+    return {name: kind, props: [{group: "", name: p[0], params: {}, value: p[1]} for p in props], kids: []}
+}
+
+# "FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU" when all later changes to the same time go by it, or "".
+proc rule_for(c, all, last) {
+    alloc w := c[0] + c[1]
+    alloc [y, m, d] := time.date_of(w // DAY)
+    alloc like := []
+    for x in all {
+        alloc xw := x[0] + x[1]
+        if xw >= w and x[1] == c[1] and x[2] == c[2] { append(like, xw) }
+    }
+    if length(like) != last - y + 1 { return "" }
+    alloc day := time.weekday_of(w // DAY)
+    for nth in [-1, (d - 1) // 7 + 1] {
+        alloc r := repeat.read(f"FREQ=YEARLY;BYMONTH={m};BYDAY={nth}{repeat.DAYS[day]}")
+        if repeat.between(r, w, w, time.days_of(last + 1, 1, 1) * DAY, 1000) == like { return repeat.write(r) }
+    }
+    # "the first Sunday from the 2nd on", as in Chile
+    alloc dates := [time.date_of(x // DAY) for x in like]
+    alloc low := 31
+    for x in dates { if x[2] < low { low := x[2] } }
+    if low > 25 { return "" }
+    alloc r := repeat.read(f"FREQ=YEARLY;BYMONTH={m};BYMONTHDAY={list_join([f"{x}" for x in low..low + 7], ",")};BYDAY={repeat.DAYS[day]}")
+    return repeat.between(r, w, w, time.days_of(last + 1, 1, 1) * DAY, 1000) == like ? repeat.write(r) : ""
+}
