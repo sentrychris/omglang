@@ -8,7 +8,8 @@
 #     k.person(123456)            what somebody types on it, or whether they push "yes"
 #
 # `how` has {able: what it can do for a person, 0 shows, 1 shows and asks, 2 has keys, 3 nothing; wrong: it does this
-# wrong}, for Le also {curve: whether it knows Secure Connections, moves: whether its address changes}. `on` has asked(way,
+# wrong}, for Le also {curve: whether it knows Secure Connections, moves: whether its address changes, stays: the address that it
+# says it has besides, open: whether it lets everybody find it}. `on` has asked(way,
 # number), which is what a person sees on the device, note(text), and lights(b).
 
 import "std/bytes" as bytes
@@ -30,7 +31,7 @@ class Thing {
     proc init(air, address, name, how, on) {
         self.jobs := air.jobs
         self.name := name
-        self.how := {able: 3, wrong: "", curve: true, moves: false, **how}
+        self.how := {able: 3, wrong: "", curve: true, moves: false, stays: "", open: true, **how}
         self.on := on
         self.adapter := air.adapter(address, {event: proc(b) { return self.hci.event(b) }, data: proc(b) { return self.hci.data(b) }})
         self.key := none                # of the computer that it knows
@@ -116,7 +117,8 @@ class Classic extends Thing {
                 self.channels.serve(0x11, proc(ch) { return self._channel("control") })
                 self.channels.serve(0x13, proc(ch) { return self._channel("messages") })
                 if self.how.wrong == "early" { self.channels.connect(0x13, self._channel("messages")) }
-                return self.called ? h.ask(hci.AUTHENTICATE, b[1:3]) : none
+                if self.called and self.how.wrong in ["waits", "clashes"] { self.channels.connect(0x11, self._channel("control")) }
+                return self.called and self.how.wrong != "waits" ? h.ask(hci.AUTHENTICATE, b[1:3]) : none
             }
             case hci.E_AUTHENTICATED { return b[0] == 0 ? h.ask(hci.ENCRYPT, b[1:3] + to_bytes([1])) : self.on.note(f"not trusted ({b[0]})") }
             case hci.E_GONE {
@@ -149,7 +151,7 @@ class Classic extends Thing {
                 if b[0] != 0 or b[3] == 0 { return none }
                 self.safe := true
                 self.channels.settle(true)
-                if self.called { self.channels.connect(0x11, self._channel("control")) }
+                if self.called and not (self.how.wrong in ["waits", "clashes"]) { self.channels.connect(0x11, self._channel("control")) }
                 return none
             }
             else { return none }
@@ -188,7 +190,7 @@ alloc WHICH := 0x2908
 class Le extends Thing {
     proc init(air, address, name, how, on) {
         super.init(air, address, name, how, on)
-        self.stays := hci.address_bytes(address)
+        self.stays := hci.address_bytes(self.how.stays == "" ? address : self.how.stays)
         self.irk := random_bytes(16)
         self.level := 87
         self.table := []                # [kind, value], the first one has the number 1
@@ -206,8 +208,13 @@ class Le extends Thing {
         return self._add(kind, v)
     }
     proc _fill() {
+        self.table := []
+        self._add(SERVICE, bytes.u16_le(0x1801))
+        self.changes := self._value(0x2A05, 0x20, to_bytes([1, 0, 255, 255]))
+        self._add(TELLS, to_bytes([0, 0]))
         self._add(SERVICE, bytes.u16_le(0x1800))
         self._value(0x2A00, 2, string_bytes(self.name))
+        if self.how.wrong == "updated" { self._value(0x2A01, 2, to_bytes([0, 0])) }
         self._add(SERVICE, bytes.u16_le(0x180F))
         self.battery := self._value(0x2A19, 0x12, to_bytes([self.level]))
         self._add(TELLS, to_bytes([0, 0]))
@@ -225,6 +232,14 @@ class Le extends Thing {
         return none
     }
 
+    # Its program is another one from now on, and with that everything has another place in its table.
+    proc update() {
+        self.how.wrong := self.how.wrong == "updated" ? "" : "updated"
+        alloc tells := dict.get(self.told, f"{self.changes}", false)
+        self._fill()
+        self.told := {}
+        return tells ? self._say(to_bytes([0x1D]) + bytes.u16_le(self.changes) + to_bytes([1, 0, 255, 255])) : none
+    }
     proc begin() {
         alloc h := self.hci
         h.ask(hci.RESET, to_bytes([]))
@@ -241,7 +256,7 @@ class Le extends Thing {
         alloc h := self.hci
         alloc name := string_bytes(self.name)[:20]
         h.ask(0x2006, bytes.u16_le(32) + bytes.u16_le(48) + to_bytes([0, 1]) + bytes_repeat(0, 7) + to_bytes([7, 0]))
-        alloc b := to_bytes([2, 1, 6, 3, 0x19, self.how.wrong == "mouse" ? 0xC2 : 0xC1, 3, 3, 3, 0x12, 0x18])
+        alloc b := to_bytes([2, 1, self.how.open ? 6 : 4, 3, 0x19, self.how.wrong == "mouse" ? 0xC2 : 0xC1, 3, 3, 3, 0x12, 0x18])
         h.ask(0x2008, to_bytes([length(b)]) + b + bytes_repeat(0, 31 - length(b)))
         alloc more := to_bytes([length(name) + 1, 9]) + name
         h.ask(0x2009, to_bytes([length(more)]) + more + bytes_repeat(0, 31 - length(more)))
@@ -269,8 +284,23 @@ class Le extends Thing {
             self.smp := none
             alloc pipe := h.open(self.handle, true, proc(n, b) { return self.channels.heard(n, b) })
             self.channels := l2cap.Channels(pipe, true, self.jobs)
-            self.channels.fixed(4, proc(b) { return self._asked(b) })
+            self.answered := self.how.wrong != "asks"
+            self.waited := none
+            self.channels.fixed(4, proc(b) {
+                if not self.answered and b[0] == 3 {
+                    self.answered := true
+                    self.on.note("has an answer")
+                    return self.waited == none ? none : self.channels.heard(6, self.waited)
+                }
+                return self._asked(b)
+            })
+            if not self.answered { self._say(to_bytes([2, 185, 0])) }
             self.channels.fixed(6, proc(b) {
+                # It wants to know first how long messages may be.
+                if not self.answered {
+                    self.waited := b
+                    return none
+                }
                 if b[0] == 1 { self.smp := Answerer(proc(b) { return self.channels.send(6, b) }, self) }
                 return self.smp == none ? none : self.smp.heard(b)
             })
@@ -317,12 +347,14 @@ class Le extends Thing {
         alloc [kind, v] := self.table[at - 1]
         # What is behind the keys is only for somebody who is known.
         if not self.safe and kind >= 0x2A00 and kind != 0x2A00 { return self._wrong(what, at, 0x0F) }
+        if self.how.wrong == "mute" and kind == 0x2A4B { return none }
         if what == 0x0A { return self._say(to_bytes([0x0B]) + v[:most]) }
         if what == 0x0C {
             alloc from := bytes.read_u16_le(b, 3)
             return from > length(v) ? self._wrong(what, at, 7) : self._say(to_bytes([0x0D]) + v[from:from + most])
         }
         if what == 0x12 or what == 0x52 {
+            if what == 0x12 and not (kind in [TELLS, 0x2A4C, 0x2A4D]) { return self._wrong(what, at, 3) }
             if what == 0x12 { self._say(to_bytes([0x13])) }
             if kind == TELLS { self.told[f"{at - 1}"] := b[3] != 0 }
             if kind == TELLS and at - 1 == self.at["3"] { self.on.note("works") }
@@ -461,8 +493,9 @@ class Answerer {
             # The number that says which key it is comes in front here, and behind the random one with the adapter.
             self._say(7, sort[8:] + sort[:8])
         }
-        self._say(8, secrets.turned(self.thing.irk))
-        self._say(9, to_bytes([1]) + self.thing.stays)
+        alloc none_at_all := self.thing.how.wrong == "zeros"
+        self._say(8, none_at_all ? bytes_repeat(0, 16) : secrets.turned(self.thing.irk))
+        self._say(9, none_at_all ? bytes_repeat(0, 7) : to_bytes([1]) + self.thing.stays)
         return self.thing.paired(key, sort)
     }
 }
