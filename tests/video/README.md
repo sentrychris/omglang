@@ -151,6 +151,8 @@ the standard:
 
 `av1_test tests/video/av1 --broken SEED FILMS` damages films, decodes them twice with others in between,
 and complains if something differs or if a mistake is not one that the decoder knows.
+Of the films that a player can show, a second decoder leaves out the pictures that no other one needs (17), and has to get
+the same for the rest. Several processors are tested with the [film player](../films/README.md).
 A script that writes films at random, as those for VP8 and VP9 do, would be the next step.
 
 ## H.265

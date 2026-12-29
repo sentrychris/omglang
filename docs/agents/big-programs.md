@@ -94,11 +94,12 @@ read by the built one and back).
   4:2:0 progressive, bit-exact with ffmpeg), `vp8.omg` (VP8, bit-exact with libvpx;
   the half of it that WebP pictures need too is `tools/draw/vp8.omg`), `vp9.omg` (VP9 with
   8 bits, bit-exact with libvpx, in five files `vp9*.omg`), `av1film.omg` (AV1, bit-exact with
-  dav1d for all films that were tried, in ten files `av1*.omg`), `decoder.omg` (all
+  dav1d for all films that were tried, in twelve files `av1*.omg`), `decoder.omg` (all
   of them used in one way), `team.omg` (the same on several
   processors: copies of the program that share the pictures; whatever changes the
   books of `h264.omg` has to do so in all of them alike, also for pictures that they do
-  not decode), `aac.omg` (AAC-LC), `play.omg` (a simple player in one file),
+  not decode), `av1team.omg` (AV1 on several processors: one copy reads the bits and the others
+  build the pictures, in bands), `aac.omg` (AAC-LC), `play.omg` (a simple player in one file),
   `mp4info.omg` and `aacinfo.omg` (checksums per picture or per block of sound).
 - H.265 is apart from these: `h265.omg` (Main and Main 10, five files `h265*.omg`),
   `heic.omg` with `tools/draw/heif.omg` (HEIC photos). Nothing that OMG or OMG OS comes

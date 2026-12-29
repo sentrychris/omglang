@@ -57,8 +57,9 @@ Several processes, all of them this program:
 
 - **One decodes** (`--pictures`, [`decode.omg`](decode.omg)) and sends the pictures
   through a pipe, so that the window goes on while a large one takes its time. From
-  about 640x480 on it has [help](../../../docs/10-video.md#on-several-processors): a copy
-  for each processor, at most six, that decode one picture each. It is told now and then
+  about 640x480 on it has help from a copy for each processor: for H.264 at most six, that
+  [decode one picture each](../../../docs/10-video.md#on-several-processors), for AV1 at most twelve, that
+  [build pieces of all pictures](../../../docs/10-video.md#av1-on-several-processors). It is told now and then
   where the film is. When it is late it leaves out pictures that no other one
   needs, and when it is a second and a half late it goes on at the next one that
   needs no others. A file that brings it down does not take the window with it:
@@ -119,7 +120,8 @@ that costs nothing.
 ## What is not there
 
 - VP9 with 10 bits a sample. AV1 with 10 bits plays, also HDR films, as a usual screen can show them.
-- AV1 at full speed when it is large: see [how fast it is](../../../docs/10-video.md#how-fast-it-is).
+- VP8, VP9 and H.265 on more than one processor, and AV1 in 1920x1080 at full speed on fewer than three or
+  four: see [how fast they are](../../../docs/10-video.md#how-fast-it-is).
 - DTS, which some films from discs have for sound; the upper half of HE-AAC.
 - Subtitles that are pictures (those of DVD and Blu-ray); the movements and shapes
   that SubStation can draw.

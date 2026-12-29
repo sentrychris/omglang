@@ -29,7 +29,7 @@ server.
 - **Several processors.** `crew_test.omg` gives the same orders to a decoding process
   that works alone and to one with helpers, and compares every picture: whole films,
   jumps, damaged films, a film whose pictures get another size, and helpers that are
-  killed.
+  killed. First H.264, then AV1, where the work is shared in another way.
 - **From decoded pictures to pixels.** `painters_test.omg`: pictures shown twice as large
   beside the formula, in parts and at once, and by one, two and four processes, one of which
   is ended on the way.
@@ -55,7 +55,8 @@ bin/omg --build tests/films/crew_test.omg crew_test
 `FOLDER` is where the test may write. Before this was checked in: 18,000 steps with the
 engine, 12,000 in the window, 40,200 damaged films, 16,000 with damaged pictures and
 2,000 Matroska files at random. With helpers: 1,600 rounds of jumps, as many damaged
-films, 800 killed helpers, and 4,500 steps with the engine.
+films, 800 killed helpers, and 4,500 steps with the engine. In AV1: 750 rounds of jumps, as many damaged
+films, and 375 killed helpers.
 Where omg builds through C, the suite builds without optimisation and passes `--quick`,
 which makes them shorter.
 
