@@ -1,0 +1,183 @@
+;;;omg
+
+# tools/apps/settings/talk.omg
+#
+# omg-settings for another program: omg-settings --talk. The window of the settings runs as
+# whoever is logged in and asks this one, which runs as root, for what belongs to the
+# computer and not to one user. Each line of the input is a request in JSON:
+#
+#   {"do": "clock", "network": true}               time servers set the clock from now on, or not
+#   {"do": "set", "ms": 1767000000000}             somebody does it by hand, so they do not any more
+#   {"do": "servers", "servers": ["ntp.example"], "network": true}
+#                                                  which ones, and also those that the network names
+#   {"do": "name", "name": "kitchen"}              what this computer is called
+#   {"do": "visible", "visible": true}             others on the network find it by its name
+#   {"do": "firewall", "was": "…", "text": "…"}    the rules, in place of those that somebody saw
+#   {"do": "ssh", "on": true, "from": "network"}   others can log in: from the same "network", from
+#                                                  everywhere, "", or as far as the rules let them, "rules"
+#   {"do": "ssh-with", "passwords": false}         with a key only
+#   {"do": "ssh-who", "people": ["ada"]}           only they; none: everybody
+#
+# and each line of the output an answer, {"done": true} or {"fault": "..."}. A request can
+# have a number, "nr", and its answer has the same one then.
+
+import "std/files" as files
+import "std/json" as json
+import "std/str" as str
+import "../../init/services.omg" as services
+import "../../lang/errors.omg" as errors
+import "../../lang/say.omg" as lang
+import "../../lib/firewall.omg" as rules
+import "../../lib/host.omg" as host
+import "../../lib/users.omg" as users
+import "../../names/visible.omg" as visible
+import "../../ssh/lib/serverfile.omg" as serverfile
+import "../../timed/settings.omg" as servers
+
+# The clock of a PC has two digits for the year.
+alloc FIRST := 946_684_800_000          # 2000
+alloc LAST := 4_102_444_800_000         # 2100
+
+# `o` has hear() -> a line, or false at the end, and say(line); root, which is in front of
+# all files; service(name, what), which tells init to do what, "on", "off" or "restart",
+# and raises when it cannot; set_time(ms); and sshd_fault(), "" or what is wrong with the
+# settings of sshd.
+proc serve(o) {
+    loop true {
+        alloc line := o.hear()
+        if line == false { return none }
+        take(o, line)
+    }
+}
+
+# One line, for tests.
+proc take(o, line) {
+    alloc its := {nr: none}
+    alloc say := proc(what) {
+        if its.nr != none { what["nr"] := its.nr }
+        return o.say(json.stringify(what))
+    }
+    try {
+        alloc q := json.parse(line)
+        if "nr" in q { its.nr := q["nr"] }
+        act(o, q)
+        say({"done": true})
+    } except e { say({"fault": errors.told(e)}) }
+    return none
+}
+
+proc a_yes(q, key) {
+    if not (key in q) or type_of(q[key]) != 1 { panic(f"{key} is true or false") }
+    return q[key]
+}
+proc a_text(q, key) {
+    if not (key in q) or type_of(q[key]) != 4 { panic(f"{key} is a text") }
+    return q[key]
+}
+
+proc act(o, q) {
+    alloc what := a_text(q, "do")
+    if what == "clock" { return o.service("timed", a_yes(q, "network") ? "on" : "off") }
+    if what == "set" {
+        alloc ms := "ms" in q ? q["ms"] : 0
+        if type_of(ms) != 2 or ms < FIRST or ms >= LAST { panic(lang.of("the clock of this computer goes from 2000 to 2099")) }
+        o.service("timed", "off")
+        return o.set_time(ms)
+    }
+    if what == "servers" { return servers.change_all(o.root, {servers: q["servers"], network: a_yes(q, "network")}) }
+    if what == "name" {
+        alloc why := host.fault(a_text(q, "name"))
+        if why != "" { panic(lang.of(why)) }
+        return host.set(o.root, q["name"])
+    }
+    if what == "visible" { return visible.set(o.root, a_yes(q, "visible")) }
+    if what == "firewall" { return set_rules(o, a_text(q, "was"), a_text(q, "text")) }
+    if what == "ssh" { return ssh(o, a_yes(q, "on"), a_text(q, "from")) }
+    if what == "ssh-with" { return change_ssh(o, proc(text) { return serverfile.with_value(text, "passwordauthentication", a_yes(q, "passwords") ? "yes" : "no") }) }
+    if what == "ssh-who" {
+        if q["people"] != none {
+            alloc db := users.read(o.root)
+            if length(q["people"]) == 0 { panic(lang.of("somebody has to be able to log in, or it can be switched off")) }
+            for name in q["people"] { if users.person(db, name) == none { panic(f"there is no user {name}") } }
+        }
+        return change_ssh(o, proc(text) { return serverfile.with_people(text, q["people"]) })
+    }
+    panic(f"what does '{what}' mean?")
+}
+
+# --- the firewall -----------------------------------------------------------------------
+
+proc rules_now(o) {
+    alloc lines := rules.current(o.root)
+    if rules.bad(lines) > 0 { panic(lang.fill("line {1} of the rules makes no sense and has to be right first", [rules.bad(lines)])) }
+    return lines
+}
+
+# Somebody else may have changed them since the window looked.
+proc set_rules(o, was, text) {
+    if rules.content(rules.current(o.root)) != was { panic(lang.of("somebody else has changed the rules meanwhile")) }
+    return write_rules(o, rules.read(text))
+}
+
+proc write_rules(o, lines) {
+    alloc text := rules.content(lines)
+    if rules.bad(lines) > 0 { panic(lines[rules.bad(lines) - 1].why) }
+    if length(rules.rules(lines)) > rules.MOST or length(string_bytes(text)) > rules.LONGEST { panic(lang.of("there are too many rules")) }
+    return rules.save(o.root, lines)
+}
+
+# --- letting others in ------------------------------------------------------------------
+
+proc ssh_text(o) { return file_exists(o.root + serverfile.FILE) ? read_file(o.root + serverfile.FILE) : "" }
+
+proc ssh(o, on, from) {
+    if not (from in ["network", "", "rules"]) { panic(f"what does from '{from}' mean?") }
+    if on {
+        # If one of them cannot be done nobody gets in.
+        o.service("sshd", "on")
+        return open_ports(o, true, from)
+    }
+    # Each of them keeps others out, so the second is done when the first cannot be as well.
+    try { open_ports(o, false, from) } finally { o.service("sshd", "off") }
+    return none
+}
+
+proc open_ports(o, on, from) {
+    if from == "rules" { return none }
+    alloc lines := rules_now(o)
+    alloc new := lines
+    for port in serverfile.ports(ssh_text(o)) { new := with_port(new, port, on, from) }
+    return rules.content(new) == rules.content(lines) ? none : write_rules(o, new)
+}
+
+# The rules with calls to this port let in, from there. One that is there already keeps
+# its place, because the first one that fits counts.
+proc with_port(lines, port, on, from) {
+    alloc [all, near] := [f"in allow tcp {port}", f"in allow tcp {port} from network"]
+    alloc wanted := from == "network" ? near : all
+    alloc out := []
+    alloc done := not on
+    for l in lines {
+        if l.rule == none or not (rules.text(l.rule) in [all, near]) {
+            append(out, l)
+        } elif not done {
+            append(out, {line: wanted, rule: rules.rule(wanted), why: ""})
+            done := true
+        }
+    }
+    return done ? out : rules.put(out, rules.rule(wanted))
+}
+
+# sshd reads its settings when it starts. Those who are in stay in.
+proc change_ssh(o, change) {
+    alloc was := ssh_text(o)
+    alloc there := file_exists(o.root + serverfile.FILE)
+    make_dir(o.root + "/etc/ssh")
+    files.save(o.root + serverfile.FILE, change(was))
+    alloc why := o.sshd_fault()
+    if why != "" {
+        if there { files.save(o.root + serverfile.FILE, was) } else { file_remove(o.root + serverfile.FILE) }
+        panic(why)
+    }
+    return services.read(o.root, "sshd").enabled ? o.service("sshd", "restart") : none
+}
