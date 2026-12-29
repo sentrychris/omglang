@@ -148,9 +148,10 @@ fi
 section "Video: films of television and camcorders (tools/video/mpeg2.omg, ts.omg)"
 
 # Films made at random with the sums of ffmpeg's pictures, and damaged ones; then recordings
-# (.ts, .m2ts): what is in them, their pictures, jumps, and lost or wrong pieces.
+# (.ts, .m2ts): what is in them, their pictures, jumps, and lost or wrong pieces; and some made
+# by the test: with wrong times, joined, cut, for many hours, with tables that never end.
 assert_eq "omg --check finds nothing wrong" "" \
-    "$("$OMG_NATIVE" --check tests/video/mpeg2/mpeg2_test.omg 2>&1; "$OMG_NATIVE" --check tests/video/ts/ts_test.omg 2>&1)"
+    "$("$OMG_NATIVE" --check tests/video/mpeg2/mpeg2_test.omg 2>&1; "$OMG_NATIVE" --check tests/video/ts/ts_test.omg 2>&1; "$OMG_NATIVE" --check tests/video/ts/odd_test.omg 2>&1)"
 assert_eq "nothing makes the busiest loops slow" "" "$("$OMG_NATIVE" tests/video/certain.omg tools/apps/films/decode.omg \
     m2_look m2_take m2_start m2_columns_none m2_columns_short m2_columns_long m2_rows m2_flat m2_numbers_of m2_turn m2_bring \
     m2_plane m2_move m2_half_vector m2_vector m2_direction m2_alone m2_slice m2_outside m2_order 2>&1 | tr -d '\r')"
@@ -164,11 +165,14 @@ tv_libs="-lm -ldl"
 (
     "$OMG_NATIVE" --build tests/video/ts/ts_test.omg "$TMPDIR_TEST/ts_test" >/dev/null 2>&1
     "$TMPDIR_TEST/ts_test" tests/video/ts > "$TMPDIR_TEST/tv-ts.txt" 2>&1
+    "$OMG_NATIVE" --build tests/video/ts/odd_test.omg "$TMPDIR_TEST/odd_test" >/dev/null 2>&1
+    "$TMPDIR_TEST/odd_test" > "$TMPDIR_TEST/tv-odd.txt" 2>&1
 ) &
 (
     "$OMG_NATIVE" --vm tests/video/mpeg2/mpeg2_test.omg tests/video/mpeg2 --few 2
     "$OMG_NATIVE" --vm tests/video/ts/ts_test.omg tests/video/ts --few latm
 ) > "$TMPDIR_TEST/tv-vm.txt" 2>&1 &
+"$OMG_NATIVE" --vm tests/video/ts/odd_test.omg --few > "$TMPDIR_TEST/tv-odd-vm.txt" 2>&1 &
 if [ -n "$(omg_c_compiler)" ]; then
     (
         "$OMG_NATIVE" --emit-c tests/video/mpeg2/mpeg2_test.omg "$TMPDIR_TEST/mpeg2_test.c"
@@ -181,6 +185,8 @@ if command -v node >/dev/null 2>&1; then
     (
         "$OMG_NATIVE" --emit-js tests/video/mpeg2/mpeg2_test.omg "$TMPDIR_TEST/mpeg2_test.js"
         node "$TMPDIR_TEST/mpeg2_test.js" tests/video/mpeg2 --few 14 > "$TMPDIR_TEST/tv-js.txt" 2>&1
+        "$OMG_NATIVE" --emit-js tests/video/ts/odd_test.omg "$TMPDIR_TEST/odd_test.js"
+        node "$TMPDIR_TEST/odd_test.js" --few > "$TMPDIR_TEST/tv-odd-js.txt" 2>&1
     ) >/dev/null 2>&1 &
 fi
 wait
@@ -190,6 +196,9 @@ assert_eq "recordings hold what they should, whatever is missing (built)" "PASS:
     "$(tr -d '\r' < "$TMPDIR_TEST/tv-ts.txt")"
 assert_eq "... and interpreted" "PASS: 2 films, 13 pictures, 6 damaged films
 PASS: 1 recordings, 3 broken ones" "$(tr -d '\r' < "$TMPDIR_TEST/tv-vm.txt")"
+assert_eq "wrong times, joined and cut recordings, a day of film, tables without end (built)" "PASS: 199 checks" \
+    "$(tr -d '\r' < "$TMPDIR_TEST/tv-odd.txt")"
+assert_eq "... some of it interpreted" "PASS: 22 checks" "$(tr -d '\r' < "$TMPDIR_TEST/tv-odd-vm.txt")"
 if [ -n "$(omg_c_compiler)" ]; then
     assert_eq "MPEG-2 and MPEG-1 decode to the pictures ffmpeg gets (through C)" \
         "PASS: 14 films, 93 pictures, 150 damaged films" "$(tr -d '\r' < "$TMPDIR_TEST/tv-c.txt")"
@@ -197,6 +206,7 @@ fi
 if command -v node >/dev/null 2>&1; then
     assert_eq "MPEG-2 and MPEG-1 decode to the pictures ffmpeg gets (as JavaScript)" \
         "PASS: 14 films, 93 pictures, 6 damaged films" "$(tr -d '\r' < "$TMPDIR_TEST/tv-js.txt")"
+    assert_eq "recordings with wrong times (as JavaScript)" "PASS: 22 checks" "$(tr -d '\r' < "$TMPDIR_TEST/tv-odd-js.txt")"
 fi
 
 # === AV1 ======================================================================

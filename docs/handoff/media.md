@@ -79,6 +79,16 @@ through `tools/audio/beside.omg` if it is there. The suite `heaac` builds it, an
 - **A recording has no end and no table.** The length comes from the clocks in it, piece by piece where recordings were
   joined, and a jump looks for the next place that it can begin at. Packets are given out only when the next
   one shows that they are whole; where a piece is missing, what was there is given out first (`sure` in `streams.omg`).
+- **A time counts only if the next one fits to it** (`when`, `lonely` and `follows` in `ts.omg`): in the row, when the file is
+  surveyed, and when a place is searched for a jump. A jump of the clock that nobody knew becomes a new part
+  (`jumped`), whichever row meets it first.
+- **The window and the decoder each have the file open.** They survey it alike, but a cut that was too short for the survey
+  (the guide says how short) is noticed by each when it gets there. Who jumps to a place behind it in the second or two
+  in between can have sound and picture apart by as much, until both have passed it. Nobody has seen that; it follows from
+  the code. To repair it, `engine.omg` could send its `parts` along with a jump.
+- **The window reads sound and subtitles itself**, so what is slow there makes it stand still. That is why there are limits for
+  everything that a file can ask for: `PATIENCE` in `engine.omg`, `MOST_ROWS` and `MOST_CHANGES` in `ts.omg`, `MOST_WORDS` in
+  `streams.omg`, `MOST_PLACES` and `MOST_WORK` in `drawn.omg`, `MOST_PIXELS` in `letters.omg`.
 - **Subtitles may come long before their sound.** The player reads on until it has sound again, up to a limit (`FAR` in `engine.omg`).
 - **A helper of the H.264 team that can no longer reach another one ends itself** (`exit(0)`). The leader sees that it is gone and
   goes on alone. If it reported an error instead, the film would be called broken.
