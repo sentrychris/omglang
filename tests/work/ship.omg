@@ -1,0 +1,120 @@
+;;;omg
+
+# ship: follows log files, also when they are rotated, and sends new lines in packed batches to a server.
+# Where it stands is kept in a file, so that nothing is lost and little is sent twice when it is started again.
+
+import "std/cli" as cli
+import "std/dict" as dict
+import "std/fetch" as fetch
+import "std/files" as files
+import "std/gzip" as gzip
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+
+class Tail {
+    # `known` is what the state says: {inode, at}, or none.
+    proc init(name: String, known: Dict?) {
+        self.name := name
+        self.file := none
+        self.inode := known == none ? -1 : known.inode
+        self.at := known == none ? 0 : known.at
+        self.rest := to_bytes([])
+    }
+
+    proc open(): Bool {
+        alloc info := file_info(self.name)
+        if info == none { return false }
+        if info.inode != self.inode or info.size < self.at { self.at := 0 }     # another file, or cut
+        self.file := file_open(self.name, "rb")
+        self.inode := file_info(self.name).inode
+        file_seek(self.file, self.at)
+        self.rest := to_bytes([])
+        return true
+    }
+
+    # Whole lines that are new, at most about `most` bytes.
+    proc more(most: Int): [String] {
+        if self.file == none and not self.open() { return [] }
+        alloc b := file_read(self.file, most)
+        if length(b) == 0 {
+            # The end. Is this still the file of that name?
+            alloc now := file_info(self.name)
+            if now == none or now.inode != self.inode or now.size < self.at + length(self.rest) {
+                file_close(self.file)
+                self.file := none
+                self.at := 0
+                self.inode := -1
+                if self.open() { return self.more(most) }
+            }
+            return []
+        }
+        alloc all := self.rest + b
+        alloc end := length(all)
+        loop end > 0 and all[end - 1] != 10 { end -= 1 }
+        self.rest := all[end:]
+        self.at += end
+        return end == 0 ? [] : str.split_lines(bytes_to_string(all[:end - 1]))
+    }
+
+    proc state(): Dict { return {inode: self.inode, at: self.at} }
+}
+
+class Shipper {
+    proc init(given: Dict) {
+        self.given := given
+        self.known := file_exists(given.state) ? json.parse(read_file(given.state)) : {}
+        self.tails := {}
+        self.client := fetch.Client({timeout_ms: 10_000})
+        self.sent := 0
+    }
+
+    # New files can come at any time.
+    proc look() {
+        for name in files.matching(self.given.folder, self.given.pattern) {
+            alloc full := path.join(self.given.folder, name)
+            if full not in self.tails { self.tails[full] := Tail(full, self.known[full] ?? none) }
+        }
+    }
+
+    proc send(batch: [Dict]): Bool {
+        alloc body := gzip.pack(string_bytes(list_join([json.stringify(line) for line in batch], "\n") + "\n"), 3)
+        try {
+            alloc r := self.client.post(self.given.to, {body: body, headers: {"content-type": "application/x-ndjson", "content-encoding": "gzip"}})
+            if not r.ok { emit f"the server says {r.status}" }
+            return r.ok
+        } except err: NetError {
+            emit err
+            return false
+        }
+    }
+
+    proc run() {
+        alloc wait := 100
+        loop interrupted() == 0 {
+            self.look()
+            alloc batch := []
+            for name, tail in self.tails {
+                for line in tail.more(1 << 18) { append(batch, {file: path.basename(name), line: line}) }
+            }
+            if length(batch) == 0 { sleep_ms(200) continue }
+            loop not self.send(batch) {
+                if interrupted() > 0 { return none }           # not sent: the state still says so
+                sleep_ms(wait)
+                wait := wait * 2 > 5000 ? 5000 : wait * 2
+            }
+            wait := 100
+            self.sent += length(batch)
+            self.known := dict.map_values(self.tails, proc(t) { return t.state() })
+            files.save(self.given.state, json.stringify(self.known))
+        }
+        emit f"{self.sent} lines sent"
+    }
+}
+
+alloc program := cli.Program("ship", "Sends new lines of log files to a server", "1.0")
+program.option("to", "the server", {required: true})
+program.option("state", "the file that says how far it is", {default: "ship.state"})
+program.option("pattern", "which files", {default: "*.log"})
+program.argument("folder", "where the logs are", {kind: "folder"})
+Shipper(program.read()).run()
