@@ -66,7 +66,7 @@ proc load() {
 }
 
 proc store(tasks) {
-    files.save(STORE, json.pretty(tasks, 2) + "\n")
+    files.save(STORE, json.pretty(tasks) + "\n")
 }
 
 proc add(text, due) {
