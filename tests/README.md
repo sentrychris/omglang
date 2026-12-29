@@ -14,6 +14,10 @@ tests/run.sh
 tests/run.sh builtins
 tests/run.sh repl regression
 
+# Those for the language, std/ and the toolchain, or those for the programs written in it
+tests/run.sh language
+tests/run.sh programs
+
 # One thing at a time, when a test only fails in company
 OMG_TEST_JOBS=1 tests/run.sh
 
@@ -67,7 +71,8 @@ OS_BOOT_PART=1/2 tests/run.sh os-boot    # the same for the parts of os-boot
 [`seconds.txt`](seconds.txt) says about how long each suite takes; the longest are given out first,
 each to whoever has the least to do. A new suite needs no line there, only one that takes minutes
 does. Each run shows at its end how long the longest took, and `OMG_TEST_TIMES=FILE` keeps
-all of them. A check that took 20 seconds says so, and with `OMG_TEST_LONG=2` one that took two. How many machines there are for each system stands in `scripts/ci-systems.sh`.
+all of them. A check that took 20 seconds says so, and with `OMG_TEST_LONG=2` one that took two.
+How many machines there are for each system stands in `scripts/ci-systems.sh`.
 
 ### Tests of OMG OS on a crowded computer
 
