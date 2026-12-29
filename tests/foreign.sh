@@ -185,16 +185,36 @@ the journal is damaged: nothing, and if it was not ejected: This disk was not ej
 what was there before: not supported: this disk has the HFS that Macs used before 1998
 with an HFS+ in it: true
 a link that nobody had written yet: link, 0 bytes
+14 packed files that nothing is known of: 14 errors
 after a crash: nothing
 when nobody knew of the newest changes: true
 or only of the first: true
 the last of them is damaged: nothing, not the newest
-in the middle: This disk was not ejected on the Mac, and its journal cannot be used. The latest changes are missing here." \
+in the middle: This disk was not ejected on the Mac, and its journal cannot be used. The latest changes are missing here.
+in a block: the same each time" \
     "$("$FG_W/test" hfs "$FG_W/hfs.img" "$FG_W/hfs-crash.img" 2>&1 | tr -d '\r')"
 assert_eq "what Apple's own program has packed is unpacked, and what is rare in the way of Windows" "158 bytes: true, and one more: damaged: compressed data
 53 bytes: true, and one more: damaged: compressed data
 183 bytes: true, and one more: damaged: compressed data
-hello world, and one more: damaged: compressed data" "$("$FG_W/test" unpacked 2>&1 | tr -d '\r')"
+hello world, and one more: damaged: compressed data
+zlib: true, with something behind it: true, without its sum: true, other contents without an error for one wrong bit: 0" "$("$FG_W/test" unpacked 2>&1 | tr -d '\r')"
+fg_harm=()
+for fg_name in loop hfs-tree apfs-tree states slash names attributes ring written; do
+    gzip -dc "$FG_DISKS/harm-$fg_name.img.gz" > "$FG_W/harm-$fg_name.img"
+    fg_harm+=("$FG_W/harm-$fg_name.img")
+done
+assert_eq "disks that were made to do harm give an error, and soon" "harm-loop: a damaged: where file 16 is
+harm-hfs-tree: damaged: one of its trees
+harm-apfs-tree: damaged: one of its trees
+harm-states: What this volume keeps of earlier times cannot be read.
+harm-slash: Older states of these files are in the folder .snapshots, which lists do not show. :etc:shadow:aaaaa
+harm-names: The volume X^[]0;owned^G^[[31mRED
+omg-mount: all is well is not shown (not supported: this volume has something new in it that is not known here (0x4000)). a
+harm-attributes: f000 damaged: the compressed file 100
+harm-ring: damaged: none of its first blocks is whole
+harm-written: damaged: none of its first blocks is whole
+a list in itself: damaged: what Core Storage has written about this disk
+groups in groups: true" "$("$FG_W/test" harm "${fg_harm[@]}" 2>&1 | tr -d '\r' | sed $'s/\e/^[/g; s/\a/^G/g')"
 assert_eq "what is wrong or strange on an NTFS" "notes: 0
 Windows is only asleep or was not shut down properly
 closed: 0
@@ -402,6 +422,8 @@ assert_eq "such files are unpacked before they are changed" "300 changes, all is
     "$("$FG_W/ntfs" random "$FG_W/packed-write.img" "${OMG_FOREIGN_SEED:-1}" 300 2>&1 | tail -1 | cut -d: -f1), $("$FG_W/ntfs" check "$FG_W/packed-write.img" 2>&1 | head -3 | tr -d '\r')"
 cp "$FG_W/packed.img" "$FG_W/packed-write.img"
 assert_eq "and damage there gives errors and nothing worse" "changes and errors" "$("$FG_W/ntfs" hurt "$FG_W/packed-write.img" "${OMG_FOREIGN_SEED:-1}" "${OMG_FOREIGN_TIMES:-300}" 2>&1 | tr -d '\r')"
+assert_eq "a piece that ends too early is noticed" "all pieces are right, and 0 that end too early give something else without an error" "$("$FG_W/test" cut "$FG_W/packed.img" 2>&1 | tr -d '\r')"
+assert_eq "nor does it obey a name in an error" "omg-mount: there is no \\033[2J" "$(fg_mount --get "$FG_W/ntfs.img" $'\e[2J' "$FG_W/nothing")"
 assert_eq "a name that is not there" "omg-mount: there is no a/nothing" "$(fg_mount --get "$FG_W/ntfs.img" a/nothing "$FG_W/nothing")"
 echo "as before" > "$FG_W/copy"
 for fg_what in packed short linux; do
