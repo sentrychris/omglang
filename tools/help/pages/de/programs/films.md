@@ -1,8 +1,9 @@
-<!-- Translated from English page b3a687d9. -->
+<!-- Translated from English page fea30589. -->
 
 # Filme
 
 Spielt Filme mit Ton und Untertiteln: Dateien, die auf `.mp4`, `.mov`, `.mkv` oder `.webm` enden.
+Auch Aufnahmen vom Fernsehen und von Camcordern: `.ts`, `.mts` und `.m2ts`.
 
 Öffnen Sie einen mit zwei Klicks in [Dateien](files.md), lassen Sie ihn auf das Fenster
 fallen, oder drücken Sie `Ctrl+O`. Wenn Sie einen Film wieder öffnen, geht es dort weiter, wo Sie
@@ -39,5 +40,5 @@ zum nächsten, `PageUp` zum vorigen, und im Menü stehen alle mit ihren Namen.
 - `Home`: der Anfang
 - `Q`: schließt das Fenster
 
-Es kennt Bilder in H.264, VP8, VP9 und AV1 und Ton in AAC, AC-3, MP3, Opus, Vorbis und FLAC. Für Lieder
+Es kennt Bilder in H.264, MPEG-2, VP8, VP9 und AV1 und Ton in AAC, AC-3, MP3, MP2, Opus, Vorbis und FLAC. Für Lieder
 gibt es [Musik](music.md).
