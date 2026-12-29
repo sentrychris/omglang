@@ -97,6 +97,7 @@ try {
 } except err {
     emit "caught: " + err
 }
+alloc undefined_xyz := 1
 EOF
 
 # Should emit a SINGLE prefix: "UndefinedIdentError: undefined_xyz".
@@ -386,12 +387,14 @@ cat > "$TMPDIR_TEST/line_four.omg" <<'EOF'
 alloc big := 9223372036854775807
 alloc one := length(args)
 if one > 5 { emit big + one } elif one > 4 { emit gone }
+alloc gone := 1
 EOF
 cat > "$TMPDIR_TEST/line_four_too.omg" <<'EOF'
 ;;;omg
 import "line_four.omg" as a
 alloc [big, one] := [a.big, a.one]
 if one == 1 { emit big + one } elif one == 2 { emit gone }
+alloc gone := 1
 EOF
 for way in "" --vm; do
     for what in "" more; do
