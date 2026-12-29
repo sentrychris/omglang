@@ -15,11 +15,11 @@ only when the maintainer has said so for this version.
 
 | File | For |
 | ---- | --- |
-| `omg-VERSION-linux-x64.tar.gz` | Linux x86-64: `bin/omg`, [`omg-pkg`](../13-packages.md), the runtime and standard library they need beside them, the examples |
-| `omg-VERSION-linux-arm64.tar.gz` | Linux on 64-bit ARM: the same |
-| `omg-VERSION-macos-arm64.tar.gz` | macOS on Apple's processors: the same |
-| `omg-VERSION-windows-x64.zip` | Windows x86-64: the same with `bin/omg.exe` |
-| `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile. `omg-pkg` is bytecode there, started by a script |
+| `omg-VERSION-linux-x64.tar.gz` | Linux x86-64: `bin/omg`, [`omg-pkg`](../13-packages.md), [`omg-lsp`](../../tools/lsp/README.md) for editors, [`omg-debug`](../../tools/debugger/README.md), the runtime and standard library they need beside them, the examples |
+| `omg-VERSION-linux-arm64.tar.gz` | Linux on 64-bit ARM: the same without the debugger |
+| `omg-VERSION-macos-arm64.tar.gz` | macOS on Apple's processors: the same without the debugger |
+| `omg-VERSION-windows-x64.zip` | Windows x86-64: the same with `bin/omg.exe`, without the debugger |
+| `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile. `omg-pkg` and `omg-lsp` are bytecode there, started by scripts |
 | `omg-os-VERSION.zip` | OMG OS with its desktop and programs: `omgos.vhd` and the scripts that start it in QEMU and VirtualBox. 180 MB, and 1024 unpacked |
 | `omg-os-kernel-VERSION.zip` | The same with the kernel and its console alone |
 | `omg-language-support-N.vsix` | the VS Code extension |
@@ -29,6 +29,8 @@ only when the maintainer has said so for this version.
 `VERSION` is the one in `src/omg.omg`, which `omg --version` prints. The
 extension has its own, in `vscode/package.json`, because it changes at
 its own pace.
+
+`beside` in the script puts a program into the archives, and says for which systems.
 
 Beside `omg-pkg` lies `packages.toml`, the public lists of packages that it
 knows without being told. It comes from `tools/pkg/packages.toml`, and
