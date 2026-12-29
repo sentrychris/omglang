@@ -590,6 +590,25 @@ Passwords are in [`tools/keys/`](../../tools/keys/README.md) ([ADR 61](../adr/00
 - Suite: `tests/run.sh mail keys`. `tests/mail/window.omg FOLDER OMG-KEYS PICTURES` saves what the window looks like,
   and `sealing.omg` what it looks like with keys.
 
+## Calendar and contacts: `tools/calendar/`, `tools/apps/calendar/`, `tools/apps/contacts/`
+
+[`tools/calendar/README.md`](../../tools/calendar/README.md) lists the parts and the rules, and [ADR 56](../adr/0056-calendars-are-files-that-programs-share.md) says why
+they are cut like that.
+
+- **Never near an account of a person**, as with mail. `sync_test.omg` runs against any server of your own; Radicale and Xandikos come
+  with `pip`, SabreDAV with `composer`.
+- Read the RFC before you change a rule: 5545 (events), 5546 and 6047 (invitations), 6350 (cards), 4791, 6352 and 6578 (servers).
+  `tests/calendar/compare.py` says where two other programs see it otherwise.
+- A change is made in the lines of a file (`ical.set`, `card.with`). A new file made out of our fields would lose what others have
+  put there.
+- Only `service.omg` talks to servers. A window that waits for one is a mistake.
+- Times are `{wall, zone, day}`: what a clock on the wall shows, whose clock, and whether only the day counts. `zone.moment` makes ms of
+  them. Never add 86,400,000 ms for a day.
+- Every rule and every text of a file can come from somebody who means harm: count the steps, and show texts with `as_is`.
+- The mail program uses `invite.omg` and `book.omg`, the desktop's bar `omg-agenda --glance`. Keep what they take and give.
+- Suite: `tests/run.sh calendar`. After a change in the windows let somebody do anything in them:
+  `HOME=/tmp/empty OMG_FONTS=tools/draw/fonts ./window_test FOLDER --random SEED 2000`.
+
 ## The editor vi: `tools/vi/`
 
 - One record in `state.omg` is what all parts share. The text changes only through

@@ -35,9 +35,11 @@ fi
 W="$TMPDIR_TEST/calendar"
 mkdir -p "$W/bin" "$W/home"
 export HOME="$W/home" TZ=Europe/Berlin LANG=C.UTF-8
+# nobody is asked but the servers of this test
+unset http_proxy https_proxy HTTPS_PROXY all_proxy ALL_PROXY
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR OMG_AGENDA OMG_CALENDARS OMG_CALENDAR_ACCOUNTS OMG_KEYS DISPLAY LC_ALL
 
-PARTS=(calendar_test invite_test sync_test moods service_test window_test contacts_test)
+PARTS=(calendar_test invite_test sync_test trouble_test moods service_test window_test contacts_test)
 "$OMG_NATIVE" --build tools/calendar/agenda.omg "$W/bin/omg-agenda" > "$W/bin/agenda.build" 2>&1 &
 JOBS="$!"
 for each in calendar contacts; do
@@ -45,6 +47,10 @@ for each in calendar contacts; do
     JOBS="$JOBS $!"
 done
 "$OMG_NATIVE" --build tools/apps/contacts/contacts.omg "$W/bin/omg-contacts" > "$W/bin/contacts.build" 2>&1 &
+JOBS="$JOBS $!"
+"$OMG_NATIVE" --build tools/apps/calendar/calendar.omg "$W/bin/omg-calendar" > "$W/bin/calendar.build" 2>&1 &
+JOBS="$JOBS $!"
+"$OMG_NATIVE" --build tools/desktop/server/server.omg "$W/bin/omg-desktop" > "$W/bin/desktop.build" 2>&1 &
 JOBS="$JOBS $!"
 for part in "${PARTS[@]}"; do
     ("$OMG_NATIVE" --check "tests/calendar/$part.omg" > "$W/bin/$part.check" 2>&1
@@ -104,6 +110,13 @@ JOBS="$JOBS $!"
 # only the fonts that come with OMG, and nobody's own scale or theme
 export OMG_FONTS="$REPO_ROOT/tools/draw/fonts"
 unset OMG_SCALE OMG_THEME OMG_LANGUAGE
+# The programs themselves, on a screen that nobody sees: they take what they are given, and one
+# that is started again hands it to the one that is open.
+mkdir -p "$W/programs/home" "$W/programs/run"
+sed "s|TEST|$W/programs|g; s|BIN|$W/bin|g; s|HERE|$REPO_ROOT|g" tests/calendar/programs.script > "$W/programs/script"
+HOME="$W/programs/home" XDG_RUNTIME_DIR="$W/programs/run" OMG_AGENDA="$W/programs/run/agenda" OMG_OUTLINE="$W/programs/said" \
+    "$W/bin/omg-desktop" --script "$W/programs/script" 2>&1 | grep -v "^DISPLAY=" > "$W/programs/out" &
+JOBS="$JOBS $!"
 for words in "window" "window --random 31 1500" "window --random 32 1500" "contacts" "contacts --random 33 1500" "contacts --pictures $W/bin/omg-contacts"; do
     set -- $words
     d="$W/$1${3:+-${3##*/}}"
@@ -124,6 +137,9 @@ if command -v python3 > /dev/null && command -v openssl > /dev/null; then
         cal_with "$mood" "--mood $mood" "$W/bin/moods" "$mood" FOLDER PORT &
         JOBS="$JOBS $!"
     done
+    # with a proxy that does not exist: a server on this computer is asked without it
+    OMG_AGENDA="$W/trouble/door" http_proxy=http://127.0.0.1:1 cal_with trouble "" "$W/bin/trouble_test" FOLDER PORT &
+    JOBS="$JOBS $!"
     cal_with good "" "$W/bin/moods" "" FOLDER PORT &
     JOBS="$JOBS $!"
     cal_with secure "--tls" "$W/bin/moods" "" FOLDER PORT &
@@ -136,10 +152,14 @@ if command -v python3 > /dev/null && command -v openssl > /dev/null; then
     JOBS="$JOBS $!"
 fi
 wait $JOBS
+# the windows have started it, and it stays as long as somebody is logged in
+pkill -f -x -- "$W/bin/omg-agenda --serve"
 
 cal_said "iCalendar, vCard, repetitions, time zones, and events changed at random" "$W/formats.out"
 cal_said "on the disk, addresses, invitations, times in words" "$W/invite.out"
 assert_eq "the command omg-agenda" "$(cat tests/calendar/command.txt)" "$(cat "$W/command.out")"
+assert_eq "a day that is none" "omg-calendar: 2027-02-30 is not a date such as 2027-03-05" "$("$W/bin/omg-calendar" --day 2027-02-30 2>&1)"
+assert_eq "the calendar and the contacts start, and take what they are given" "calendar contacts" "$(xargs < "$W/programs/out")"
 cal_said "the calendar with the mouse and the keys" "$W/window/out"
 for n in 31 32; do cal_said "  and somebody who does anything" "$W/window-$n/out"; done
 cal_said "the contacts with the mouse and the keys" "$W/contacts/out"
@@ -154,6 +174,7 @@ for i in "${!KINDS[@]}"; do
     cal_said "  the same at random" "$W/random$i.out"
 done
 for mood in "${MOODS[@]}" open; do cal_said "a server that breaks or does not mean well ($mood)" "$W/$mood.out"; done
+cal_said "a server where one thing goes wrong, and what somebody does at the same moment" "$W/trouble.out"
 cal_said "reminders, and servers in the background" "$W/service.out"
 cal_said "an account that is added in the window" "$W/account.out"
 cal_said "an account on a server" "$W/good.out"

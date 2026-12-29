@@ -21,7 +21,12 @@
 # what we think (If-Match). A file is written here first, then its copy, then the state: whoever
 # pulls the plug at any moment finds the two the same at the next time, or changed on both sides.
 # What a server has removed is kept for 30 days in .gone/.
+#
+# A large calendar comes in portions, and after each the state is written: when the line breaks
+# in the middle, the next time goes on from there. What the server cannot give, one bad event of
+# a thousand, is in `trouble`, and is asked for again the next time.
 
+import "../lib/keep.omg" as keep
 import "../lib/utf8.omg" as utf8
 import "../lang/say.omg" as say
 import "dav.omg" as dav
@@ -61,9 +66,11 @@ class State {
             }
         } except e { self.token := "" }
         self.address := s.address()
+        # Only here. Later on it would make the folder of a calendar again that somebody has taken
+        # away in the meantime.
+        if not is_dir(self.dir) { keep.in_private(proc() { return make_dir(self.dir) }) }
     }
     proc save() {
-        store.make_all(self.dir)
         store.save(path.join(self.dir, "state.json"), json.stringify({address: self.address, token: self.token, mark: self.mark, items: self.items}))
         return none
     }
@@ -72,7 +79,6 @@ class State {
         try { return utf8.clean(store.whole(path.join(self.dir, name))) } except e { return "" }
     }
     proc set(name, href, etag, said) {
-        store.make_all(self.dir)
         store.save(path.join(self.dir, name), said)
         self.items[name] := {href: href, etag: etag, bad: false, sent: false}
         return none
@@ -100,14 +106,21 @@ proc escaped(name) {
 
 proc shelf(s, d) {
     alloc r := {down: 0, up: 0, trouble: []}
+    if not is_there(s) { return r }
     s.look()
     alloc state := State(s)
     try {
-        store.in_one_go(proc() { return down(s, d, state, r) })
-    } finally { state.save() }
-    try { up(s, d, state, r) } finally { state.save() }
+        try { down(s, d, state, r) } finally { if is_there(s) { state.save() } }
+        try { up(s, d, state, r) } finally { if is_there(s) { state.save() } }
+    } except e {
+        # somebody has taken it away while we were at it
+        if not is_there(s) { return r }
+        raise()
+    }
     return r
 }
+# Is it still the calendar that it was, or has somebody taken it away?
+proc is_there(s) { return is_dir(s.dir) and store.Shelf(s.kind, s.dir).address() == s.address() }
 
 # What the file is right now, or none. Another program may have written it a moment ago.
 proc now_of(s, name) {
@@ -132,6 +145,8 @@ proc settle(s, state, name, href, etag, theirs, r) {
             return none
         }
         if now_of(s, name) != ours { continue }
+        # there is a file, and nobody can read it. Perhaps somebody can repair it
+        if ours == none and file_info(path.join(s.dir, name)) != none { s.put_away(name) }
         s.put(name, new)
         state.set(name, href, etag, theirs)
         r.down += 1
@@ -161,18 +176,59 @@ proc down(s, d, state, r) {
     if c.looked {
         for name, i in state.items {
             if i.sent and not has_key(there, dav.key_of(i.href)) and not (dav.key_of(i.href) in gone) { append(unsure, i.href) }
-            i.sent := false
         }
     }
     for href in unsure { append(wanted, {href: href, etag: ""}) }
 
-    alloc got := d.fetch(s.address(), s.kind, [x.href for x in wanted])
-    for href in unsure { if not has_key(got, href) { append(gone, dav.key_of(href)) } }
     # one that we have, and never handed over as far as we know: the line broke behind it
     alloc by_uid := {}
     for name, i in s.items { if not has_key(state.items, name) and i.uid != "" { by_uid[i.uid] := name } }
-    for x in wanted {
-        if not has_key(got, x.href) { continue }
+    alloc missed := false
+    alloc at := 0
+    loop at < length(wanted) {
+        alloc some := wanted[at:at + dav.AT_ONCE]
+        at += dav.AT_ONCE
+        alloc got := d.fetch(s.address(), s.kind, [x.href for x in some])
+        for href, why in d.missed {
+            append(r.trouble, {name: has_key(names, dav.key_of(href)) ? names[dav.key_of(href)] : href, why: why})
+            missed := true
+        }
+        # all of them: then it is the server, and it need not be asked for a thousand more
+        if length(some) >= 10 and length(d.missed) == length(some) { raise("DavServer", r.trouble[length(r.trouble) - 1].why) }
+        for x in some { if x.href in unsure and not has_key(got, x.href) and not has_key(d.missed, x.href) { append(gone, dav.key_of(x.href)) } }
+        if not is_there(s) { return none }
+        store.in_one_go(proc() { return take(s, state, [x for x in some if has_key(got, x.href)], got, names, by_uid, r) })
+        state.save()
+    }
+    if not is_there(s) { return none }
+    store.in_one_go(proc() {
+        for key in gone {
+            if not has_key(names, key) or not has_key(state.items, names[key]) { continue }
+            alloc name := names[key]
+            alloc ours := now_of(s, name)
+            # changed here in the meantime: then it is a new one for the server
+            if ours != none and (ours == state.was(name) or s.readonly) {
+                s.put_away(name)
+                r.down += 1
+            }
+            state.forget(name)
+        }
+        return none
+    })
+    # what is missing would never be named again
+    if missed {
+        state.mark := ""
+        return none
+    }
+    if c.looked { for name, i in state.items { i.sent := false } }
+    state.token := c.token
+    state.mark := c.mark
+    return none
+}
+
+# Puts these in their places: [{href, etag}], with what is in them in `got`.
+proc take(s, state, list, got, names, by_uid, r) {
+    for x in list {
         alloc g := got[x.href]
         alloc said := utf8.clean(string_bytes(g.text))
         alloc item := store.item(s.kind, "", said, string_bytes(said))
@@ -182,7 +238,7 @@ proc down(s, d, state, r) {
         if name == "" {
             alloc parts := str.split(key, "/")
             name := parts[length(parts) - 1]
-            if not store.is_name(name, s.kind) or has_key(state.items, name) or has_key(s.items, name) { name := crypto.sha256_hex(key)[:32] + store.ENDS[s.kind] }
+            if not store.is_name(name, s.kind) or has_key(state.items, name) or file_info(path.join(s.dir, name)) != none { name := crypto.sha256_hex(key)[:32] + store.ENDS[s.kind] }
         }
         alloc etag := g.etag == "" ? x.etag : g.etag
         if item.trouble {
@@ -193,30 +249,32 @@ proc down(s, d, state, r) {
         settle(s, state, name, x.href, etag, said, r)
         names[key] := name
     }
-    for key in gone {
-        if not has_key(names, key) or not has_key(state.items, names[key]) { continue }
-        alloc name := names[key]
-        alloc ours := now_of(s, name)
-        # changed here in the meantime: then it is a new one for the server
-        if ours != none and (ours == state.was(name) or s.readonly) {
-            s.put_away(name)
-            r.down += 1
-        }
-        state.forget(name)
-    }
-    state.token := c.token
-    state.mark := c.mark
     return none
 }
 
 proc up(s, d, state, r) {
+    alloc n := [0]
+    # what was handed over is written down now and then
+    proc go(name) {
+        one(s, d, state, r, name)
+        n[0] += 1
+        if n[0] % dav.AT_ONCE == 0 and is_there(s) { state.save() }
+        return none
+    }
+    # as the server has it. Without our copy of that everything has to come again
+    proc again(name) {
+        alloc was := state.was(name)
+        if was != "" { return s.put(name, was) }
+        state.forget(name)
+        state.token := ""
+        state.mark := ""
+        return none
+    }
     for name in dict_keys(state.items) {
         if state.items[name].bad or file_info(path.join(s.dir, name)) != none { continue }
-        if s.readonly {
-            s.put(name, state.was(name))
-            continue
-        }
-        one(s, d, state, r, name)
+        # with the whole calendar gone, nobody wants its events to go on the server
+        if not is_there(s) { return none }
+        if s.readonly { again(name) } else { go(name) }
     }
     for name in dict_keys(s.items) {
         alloc ours := now_of(s, name)
@@ -224,11 +282,12 @@ proc up(s, d, state, r) {
         if s.readonly {
             if has_key(state.items, name) {
                 s.put_away(name)
-                s.put(name, state.was(name))
+                again(name)
             }
             continue
         }
-        one(s, d, state, r, name)
+        if not is_there(s) { return none }
+        go(name)
     }
     return none
 }
@@ -236,10 +295,11 @@ proc up(s, d, state, r) {
 # Hands over one, or takes it away there. What goes wrong with one does not hold up the others,
 # unless it is the server itself.
 proc one(s, d, state, r, name) {
+    alloc other := name                    # what a new one is called there
     try {
         for turn in 0..TURNS {
             alloc known := has_key(state.items, name)
-            alloc href := known ? state.items[name].href : web.text_of(web.led_to(web.address(s.address()), escaped(name)))
+            alloc href := known ? state.items[name].href : web.text_of(web.led_to(web.address(dav.folder(s.address())), escaped(other)))
             alloc etag := known ? state.items[name].etag : none
             alloc ours := now_of(s, name)
             if ours == none and file_info(path.join(s.dir, name)) != none { return none }
@@ -261,8 +321,15 @@ proc one(s, d, state, r, name) {
                 return none
             } except e: DavChanged | DavGone {
                 alloc got := d.fetch(s.address(), s.kind, [href])
-                if has_key(got, href) { settle(s, state, name, href, got[href].etag, utf8.clean(string_bytes(got[href].text)), r) }
-                else { state.forget(name) }
+                if has_key(d.missed, href) { raise("DavServer", d.missed[href]) }
+                if not has_key(got, href) { state.forget(name) continue }
+                alloc theirs := utf8.clean(string_bytes(got[href].text))
+                # a new one of ours, and there is another event with this name already
+                if not known and ours != none and store.item(s.kind, "", theirs, string_bytes(theirs)).uid != s.items[name].uid {
+                    other := crypto.sha256_hex(f"{s.items[name].uid} {turn}")[:32] + store.ENDS[s.kind]
+                    continue
+                }
+                settle(s, state, name, href, got[href].etag, theirs, r)
             }
         }
         append(r.trouble, {name: name, why: say.of("it was changed on the server in the meantime")})
@@ -275,19 +342,22 @@ proc one(s, d, state, r, name) {
 # === which there are =========================================================
 
 # Brings the shelves of an account in line with what the server has. Returns {added, lost}: the
-# names of new ones, and of those that are not there any more, which stay here.
-proc account(a, d) {
+# names of new ones, and of those that are not there any more, which stay here, and `trouble`:
+# [{name, why}]. `still` says whether somebody has taken the account away in the meantime.
+proc account(a, d, still) {
     alloc found := d.find(a.address)
-    alloc out := {added: [], lost: []}
+    alloc out := {added: [], lost: [], trouble: []}
+    if not still() { return out }
+    alloc without := [place_of(w) for w in a.without]
     for kind in ["calendars", "contacts"] {
         alloc here := {}
-        for s in store.all(kind) { if s.account == a.id { here[dav.key_of(s.address())] := s } }
+        for s in store.all(kind) { if s.account == a.id { here[place_of(s.address())] := s } }
         for x in found[kind] {
             # one that is only for tasks is none for us
             if kind == "calendars" and length(x.sorts) > 0 and not ("VEVENT" in x.sorts) { continue }
-            alloc key := dav.key_of(x.url)
+            alloc key := place_of(x.url)
             if not has_key(here, key) {
-                if x.url in a.without { continue }
+                if key in without { continue }
                 alloc about := {name: x.name, account: a.id, address: x.url, readonly: x.readonly, there: {name: x.name, color: x.color}}
                 if x.color != "" { about.color := x.color }
                 store.make(kind, about)
@@ -306,6 +376,11 @@ proc account(a, d) {
             if s.address() != x.url { new.address := x.url }
             if new != {} { s.set_about({**new, there: {name: x.name, color: x.color}}) }
         }
+        # what did not answer this time is not lost
+        if found.failed[kind] != "" {
+            if length(here) > 0 and length(found[kind]) == 0 { append(out.trouble, {name: a.name, why: why(found.failed[kind])}) }
+            continue
+        }
         for key, s in here {
             if not s.is_lost() { append(out.lost, s.name) }
             s.set_about({lost: true})
@@ -313,6 +388,9 @@ proc account(a, d) {
     }
     return out
 }
+
+# The address of a folder without what can be written in several ways.
+proc place_of(address) { try { return dav.key_of(dav.folder(address)) } except e { return address } }
 
 # === calendars that are published as a file ==================================
 
@@ -327,6 +405,10 @@ proc calendar_in(d, a) {
     alloc cals := [c for c in ical.read(a.body) if c.name == "VCALENDAR"]
     # an error of a server that comes as a page must not empty the calendar
     if length(cals) == 0 { raise("DavServer", say.of("there is no calendar at this address")) }
+    # nor may one of which the end is missing: what is not in it would be taken away here
+    if not str.ends_with(str.to_upper(str.trim(bytes_to_string(a.body[length(a.body) > 100 ? length(a.body) - 100 : 0:]))), "END:VCALENDAR") {
+        raise("DavServer", say.fill("the server {1} says something that makes no sense", [dav.host_of(a.url)]))
+    }
     return cals[0]
 }
 proc name_in(cal) { return ical.text_in(ical.value(cal, "X-WR-CALNAME", ical.value(cal, "NAME", ""))) }
