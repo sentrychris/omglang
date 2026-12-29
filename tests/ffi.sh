@@ -17,12 +17,9 @@ FFI_DEFAULT_TARGET="$(omg_default_target)"
 FFI_HAS_NODE=""
 command -v node >/dev/null 2>&1 && FFI_HAS_NODE=1
 
-# Can programs that omg makes without a C compiler load libraries here, and
-# how does `omg` run one that does?
+# Can programs that omg makes without a C compiler load libraries here?
 FFI_LIBRARIES=1
-FFI_RUN=--vm
 if omg_linux; then
-    FFI_RUN=""
     FFI_LIBRARIES=""
     case "$FFI_DEFAULT_TARGET" in
         *-x64) ffi_linkers="/lib64/ld-linux-x86-64.so.2 /lib/ld-musl-x86_64.so.1" ;;
@@ -106,14 +103,15 @@ ffi_assert_dl_paths() {
 
     if [ -n "$FFI_LIBRARIES" ]; then
         ran=1
-        # The VM of Linux is part of a static program, which has no C
-        # library: there it is machine code that runs.
-        got=$("$OMG_NATIVE" $FFI_RUN "$src" "$@" 2>&1); rc=$?
-        got=$(printf '%s' "$got" | ffi_norm)
-        if [ "$rc" != 0 ] || [ "$got" != "$expected" ]; then
-            problems="$problems
-      run${FFI_RUN:+ with $FFI_RUN} (rc=$rc): $(printf '%q' "$got")"
-        fi
+        local how
+        for how in "" --vm; do
+            got=$("$OMG_NATIVE" $how "$src" "$@" 2>&1); rc=$?
+            got=$(printf '%s' "$got" | ffi_norm)
+            if [ "$rc" != 0 ] || [ "$got" != "$expected" ]; then
+                problems="$problems
+      run${how:+ with $how} (rc=$rc): $(printf '%q' "$got")"
+            fi
+        done
 
         if "$OMG_NATIVE" --build "$src" "$stem-built" >/dev/null 2>&1; then
             got=$(ffi_run_bin "$stem-built" "$@" 2>&1); rc=$?
@@ -700,20 +698,31 @@ the end 3"
             got=$("$TMPDIR_TEST/ffi_libc_debug" one 2>&1; echo " $?")
             assert_eq "libc in an executable with debug information" "$ffi_wanted" "$got"
         fi
+        got=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/ffi_libc.omg" one 2>&1; echo " $?")
+        assert_eq "libc on the VM" "$ffi_wanted" "$got"
+        "$OMG_NATIVE" --compile "$TMPDIR_TEST/ffi_libc.omg" "$TMPDIR_TEST/ffi_libc.omgb"
+        got=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/ffi_libc.omgb" one 2>&1; echo " $?")
+        assert_eq "libc on the VM, compiled before" "$ffi_wanted" "$got"
+        # On Linux omg becomes another program for that, which has no file. A
+        # program that starts itself again asks for this path all the same.
+        got=$(printf 'alloc h := ffi_open("%s")\nh != none\nexecutable_path()\n' "$FFI_LIBC" | "$OMG_NATIVE" 2>&1 | grep '^>>>' | sed 's/^\(>>> \)*//' | sed 1q)
+        assert_eq "a library in the REPL" "true" "$got"
+        if omg_linux; then
+            got=$(printf 'executable_path()\n' | "$OMG_NATIVE" 2>&1 | grep '^>>> "' | tr -d '">')
+            assert_eq "where omg is, asked in the REPL" " $("$OMG_NATIVE" -e 'emit executable_path()')" "$got"
+            got=$("$OMG_NATIVE" -e 'if false { ffi_open("x") } emit executable_path()')
+            assert_eq "where omg is, asked beside a library" "$("$OMG_NATIVE" -e 'emit executable_path()')" "$got"
+        fi
+        if [ "$FFI_DEFAULT_TARGET" = linux-x64 ] || [ "$FFI_DEFAULT_TARGET" = windows-x64 ]; then
+            got=$("$OMG_NATIVE" --profile "$TMPDIR_TEST/ffi_libc.omg" one 2>/dev/null; echo " $?")
+            assert_eq "libc in a program that is profiled" "$ffi_wanted" "$got"
+        fi
         got=$("$TMPDIR_TEST/ffi_libc" panic 2>/dev/null | tail -1; echo " ${PIPESTATUS[0]}")
         assert_eq "C's buffers are written after an error too" "the end 1" "$got"
     else
         got=$("$OMG_NATIVE" "$TMPDIR_TEST/ffi_libc.omg" 2>&1; echo " $?")
         assert_eq "no C library here: an error that can be caught" "SystemError.Unsupported
  4" "$got"
-    fi
-    if omg_linux; then
-        got=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/ffi_libc.omg" 2>&1; echo " $?")
-        assert_eq "the VM has no C library: an error that can be caught" "SystemError.Unsupported
- 4" "$got"
-    else
-        got=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/ffi_libc.omg" one 2>&1; echo " $?")
-        assert_eq "libc on the VM" "$ffi_wanted" "$got"
     fi
 fi
 
