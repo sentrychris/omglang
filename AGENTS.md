@@ -138,6 +138,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `src/vm.omg` | The bytecode interpreter behind `omg --vm`, the REPL and every system without x86-64 code |
 | `src/diagnostics.omg` | Shows a syntax error with its line, a marker and a hint, and finds the ones after it |
 | `src/types.omg` | Finds wrong kinds of values for `omg --check`, from types that are written and from what is stored where |
+| `src/flow.omg` | The same for the whole program: follows every value from the line that makes it to those that use it |
 | `src/profile.omg` | Watches a program for `omg --profile` and writes the report |
 | `src/bytecode.omg` | Reads `.omgb` back in for the back ends and `--disasm` |
 | `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers) with `arm64.omg` (its instructions for ARM), `native-c.omg`, `native-js.omg`, `raw-c.omg` (raw mode as C, for other processors), `backend.omg` (shared scope analysis), `needed.omg` (leaves out the procs that nothing can reach), `kinds.omg` (what variables and lists can hold, for certain), `sources.omg` (which lists hold bytes, a guess), `homes.omg` (which variables of raw mode get a register), `inline.omg` (small procs of raw mode without a call), `rows.omg` (rows of tests as one jump), `dwarf.omg` (debug information) |
