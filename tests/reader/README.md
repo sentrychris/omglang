@@ -20,6 +20,7 @@ with a number for each text, and makes no sound.
 | `shell` | the launcher, the bar and its calendar, a message; the keys of the reader |
 | `terminal` | what is typed, what programs write, and selecting with the keys |
 | `web` | `page.html` in the browser: links, fields, a message, finding text |
+| `asked` | what the browser itself asks: files for a page, a name and a password for a server (`asked.html`; the server is `tests/browser/server.omg`) |
 | `settings` | the page for all of this in the settings |
 | `signs` | looking for an emoji by its name, and going over it in a text |
 | `edit` | a text in the [editor](../../tools/apps/edit/README.md) |
