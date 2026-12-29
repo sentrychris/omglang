@@ -50,7 +50,7 @@
 #  15. The test can fail: a kernel that is broken on purpose is reported.
 #
 # These parts run side by side (OMG_TEST_JOBS), and some of them start several
-# machines at once.
+# machines at once. What looks at who gets a processor comes after them, alone (OSB_ALONE).
 #
 # Everything is read from COM1. The kernel prints one line per self-test
 # check and a verdict, `[SELFTEST] RESULT PASS ok=11 fail=0 skip=0`, and with
@@ -3039,6 +3039,20 @@ wait
 osb_as_linux uthreads threads_one:2 threads_two:4 threads_four:6
 }
 
+# Who gets a processor, and how soon. That can only be seen where there are processors to
+# be had, so nothing else runs beside these machines (OSB_ALONE). Among four parts with
+# others beside them one try after the other failed: the kernel was told late that a
+# time had come.
+osb_part_turns() {
+section "OMG-OS: programs share the processors"
+(osb_same shares_one ushares 1) &
+(osb_same shares_four ushares 2 -M q35 -smp 4) &
+wait
+# not from here, because it needs root on Linux
+cp tests/fixtures/os/ushares.expected "$OSB_W/ushares.linux"
+osb_as_linux ushares shares_one:1 shares_four:2
+}
+
 # Waiting for many files and for time, and how exactly, calls that programs seldom
 # make, locks on parts of files, files with several names or none, semaphores and messages
 # between programs, what a program may use at most, and what it leaves behind when a signal
@@ -3049,8 +3063,6 @@ section "OMG-OS: epoll, timers, locks and names of files, messages, limits, and 
 # a computer with four processors.
 (osb_same fine_one ufine 2) &
 (osb_same fine_two ufine 2 -M q35 -smp 2) &
-(osb_same shares_one ushares 1) &
-(osb_same shares_four ushares 2 -M q35 -smp 4) &
 (osb_same cpu_two ucpu 2 -smp 2) &
 wait
 (osb_same epoll_two uepoll 2 -cpu max -smp 2) &
@@ -3110,9 +3122,7 @@ for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo uholes unotify uli
 done
 osb_as_linux uepoll epoll_two:2
 osb_as_linux ufine fine_one:2 fine_two:2
-cp tests/fixtures/os/ushares.expected "$OSB_W/ushares.linux"
-osb_as_linux ushares shares_one:1 shares_four:2
-# Nor these, which need root on Linux,
+# not from here, because these need root on Linux
 cp tests/fixtures/os/uatonce.expected "$OSB_W/uatonce.linux"
 osb_as_linux uatonce atonce_one:1 atonce_two:1
 cp tests/fixtures/os/upinned.expected "$OSB_W/upinned.linux"
@@ -4530,11 +4540,15 @@ osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
-OSB_PARTS="${OS_BOOT:-main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles pci phones usbprint braille panic broken}"
+OSB_PARTS="${OS_BOOT:-main programs spawn storm maps threads turns calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles pci phones usbprint braille panic broken}"
 # OS_BOOT_PART=1/2: only what the first of two computers does.
 [ -z "${OS_BOOT_PART:-}" ] || OSB_PARTS=$(part_of "$OS_BOOT_PART" os-boot/ $OSB_PARTS)
-side_by_side osb_part $OSB_PARTS
-show_times "part of it" "$SIDE_TIMES"
+OSB_ALONE=" turns "                      # one after the other, when the others are done
+OSB_BESIDE=""
+for osb_p in $OSB_PARTS; do case "$OSB_ALONE" in *" $osb_p "*) ;; *) OSB_BESIDE="$OSB_BESIDE $osb_p" ;; esac; done
+[ -z "$OSB_BESIDE" ] || side_by_side osb_part $OSB_BESIDE
+for osb_p in $OSB_PARTS; do case "$OSB_ALONE" in *" $osb_p "*) osb_part "$osb_p" ;; esac; done
+[ -z "$OSB_BESIDE" ] || show_times "part of it" "$SIDE_TIMES"
 # A part that needs another kernel makes a directory for it. In the common one it would give
 # that kernel to all parts that build after it.
 assert_eq "no part has changed the source that all of them build from" "" \
