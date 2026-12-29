@@ -93,8 +93,9 @@ that comes out in QEMU.
   files. Sleep and wake on a real notebook still need to be tried.
 - `OMG_NATIVE=/path/to/omg` lets the suites use another compiler. The
   suites for OMG OS use `bin/` of the tree they are in.
-- CI runs on pull requests: about 15 minutes for Linux and OMG OS, 25 for Windows;
-  macOS takes 20 and often waits for a machine first. A change goes in when
+- CI runs on pull requests: about a quarter of an hour, on twenty machines that share the suites.
+  macOS often waits for a machine first. After the merge `main` has the same files, and
+  they are not tested again ([ADR 57](adr/0057-files-are-tested-once.md)). A change goes in when
   somebody read it, it is rebased on `main`, and CI is green on that
   version, [one after the other by their numbers](../AGENTS.md#starting-work).
 - [docs/agents/releasing.md](agents/releasing.md) has the steps for a
