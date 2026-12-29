@@ -502,7 +502,7 @@ section "Syntax: hints for people who know another language"
 while IFS= read -r written && IFS= read -r told; do
     printf ';;;omg\n%b\n' "$written" > "$TMPDIR_TEST/hint.omg"
     said=$("$OMG_NATIVE" "$TMPDIR_TEST/hint.omg" 2>&1 | tr -d '\r' |
-        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-zA-Z.]* (\(.*\)) on line .*$/    \1/p' \
+        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-zA-Z._]* (\(.*\)) on line .*$/    \1/p' \
             -e 's/^ModuleImportError: .* (\(.*\)) on line .*$/    \1/p' | head -n 1)
     printf '%s\n%s\n' "$written" "$said"
 done < tests/fixtures/hints.txt > "$TMPDIR_TEST/hints.txt"
@@ -523,7 +523,7 @@ assert_contains "and they are said" "a List has no field or method 'forEach' (it
 
 # What all of these say of the library is there.
 hints_std=$({ sed -n '/^alloc CC_IN_STD := /,/^})/p' src/compiler.omg | grep -o '"[a-z]*\.[a-z_]*"' | tr -d '"'
-    sed -n '/^alloc CC_OTHER_MEMBERS := /,/^})/p' src/compiler.omg | grep -oE '\b(json|csv|random|time|math|str|list|dict|regex|files|path|process)\.[a-z_]+' 
+    sed -n '/^alloc CC_OTHER_MEMBERS := /,/^})/p' src/compiler.omg | grep -oE '\b(json|csv|random|time|math|str|list|dict|regex|files|path|process|crypto|bytes)\.[a-z0-9_]+' 
     printf '%s\n' "$hints_ways" | sed -n 's/^.*=\([a-z]*\.[a-z_]*\)(.*, from std\/[a-z]*$/\1/p'; } | sort -u)
 assert_eq "the library has what the hints say" "" "$(for one in ${hints_std:-none.at_all}; do
     grep -qE "^(proc|class) ${one#*.}\\b" "std/${one%%.*}.omg" || echo "$one"
@@ -607,13 +607,13 @@ UndefinedIdentError: math.gone_b on line 3 in FILE
   3:35 | proc f() { if false { return math.gone_b(1) } }
        |                                   ^^^^^^"
 names "in types, also those that nothing tests" 'proc f(x: Strng, y: [Lst]): {Dct} { return {} }\ntype Many := [Itm]\nproc g() { for n: Nmb in [] { } }\n' \
-"UndefinedIdentError: Strng on line 1 in FILE
+"UndefinedIdentError: Strng (did you mean 'String'?) on line 1 in FILE
   1:11 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
        |           ^^^^^
-UndefinedIdentError: Lst on line 1 in FILE
+UndefinedIdentError: Lst (did you mean 'List'?) on line 1 in FILE
   1:22 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
        |                      ^^^
-UndefinedIdentError: Dct on line 1 in FILE
+UndefinedIdentError: Dct (did you mean 'Dict'?) on line 1 in FILE
   1:30 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
        |                              ^^^
 UndefinedIdentError: Itm on line 2 in FILE
