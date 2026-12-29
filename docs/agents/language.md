@@ -359,8 +359,9 @@ Bool against an Int and raises TypeError.
 - `+`: if either side is a string, both are turned into text and
   joined (`"a" + 1` is `a1`, `"x" + [1]` is `x[1]`). Two lists (or byte
   lists) are joined into a new one. Otherwise numeric.
-- `- * // %` and the bit operators coerce their operands to numbers:
-  `"5" - 2` is `3`, `true + 1` is `2`, `"a" * 3` is a TypeError.
+- `- * / // % **`, the bit operators, `+x` and `-x` want numbers, and a Bool
+  counts as 1 or 0. A string is none, whatever is in it:
+  `"5" - 2` is a TypeError (`int("5") - 2` is `3`), `true + 1` is `2`.
   `none` and lists raise TypeError in arithmetic everywhere (`none + 1`,
   `[1] + 1`), and `floor`/`ceil`/`round` reject non-numbers such as
   Bool or String with TypeError. There is no string or list repetition;
@@ -949,7 +950,7 @@ name that it uses.
 | `str_find(s, sub)` / `str_find(s, sub, start)` | code-point index of first occurrence of `sub` in `s` at or after `start` (negative counts from end), or `-1`. NUL-safe |
 | `string_bytes(s)` | UTF-8 bytes of `s` as a byte list |
 | `bytes_to_string(b)` | string from a byte list or list of bytes (UTF-8 not validated) |
-| `int(x)` | Int from a Float (truncates), Bool, or a decimal string. `int("0x10")`, `int(" 12 ")` and a number that does not fit are a ValueError, `int([])` is a TypeError |
+| `int(x)` | Int from a Float (truncates), Bool, or a decimal string. `int("0x10")`, `int(" 12 ")` and a number that does not fit are a ValueError, `int([])` and `int(none)` are a TypeError |
 | `float(x)` | Float from an Int or a decimal string: an optional sign, digits with an optional `.`, an optional exponent; or `inf`, `infinity`, `nan` in any case. No blanks, no `_`, no hexadecimal. Too large gives `inf`, too small `0.0` |
 | `hex(n)` | lowercase hex, no prefix; `hex(-255)` is `-ff` |
 | `binary(n)` / `binary(n, w)` | binary digits; with `w`, the low `w` two's-complement bits, zero padded |

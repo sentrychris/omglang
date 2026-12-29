@@ -138,19 +138,10 @@ and of `tests/kept` do.
 
 | Today | Better | Where it stands |
 | ----- | ------ | --------------- |
-| `"5" * 3` is 15 but `"5" + 2` is `"52"`, `"2" ** 3` is 8.0, `"3" & 1` is 1, `-"5"` is -5, and `sqrt("4")` is 2.0 where `floor("4")` is a TypeError: texts are numbers in some places | A TypeError. `int()` says what is meant | open; first count who uses it |
-| `int(none)` is 0, `+none` is `none`, `+[]` is `[]`, `+true` is `true` where `-true` is -1 and `true + 1` is 2 | A TypeError | open |
-| `["1", none]` is shown as `[1, ]`, so nobody sees what is a text and what is nothing | As it is written in a program: `["1", none]` | done ([ADR 103](adr/0103-texts-in-lists-are-in-quotes.md)) |
 | `"total: " + none` is `"total: "`, and `emit none` prints an empty line | `none` as a word, or a TypeError for `+` | open |
-| A file that is no UTF-8, one saved as Latin-1, compiles, and its texts have broken letters | A SyntaxError with the line | done |
-| Every key is a text: `d[none]` and `d[""]` are the same entry, and so are `d[1]` and `d["1"]`, `d[[1]]` and `d["[1]"]` | A key that is no text and no whole number is a TypeError, until there are maps with any key (ADR 89) | open |
-| `stdin_readline()`, `pty_read()` and `executable_path()` give `false` when there is nothing, `env_get()` and `udp_recv()` give `none` | `none` everywhere | open |
-| `type_of()` gives numbers | Names, as in types: `"Int"` | open |
-| `file_mtime`, `time_ms` count in ms, `file_info` has more; two ways to ask the same | One | open |
-| `0 ** -1` is `inf` and `(-8) ** 0.5` is `nan`, but `1 / 0` and `sqrt(-8)` are errors | A ZeroDivisionError and a ValueError | open |
-| A file whose first import was passed over (`if`, `try`) does not run at the next one, whose names are then not there | It runs where an import of it is first reached | open |
-| `return`, `break` and `continue` in `finally` make an error disappear | A SyntaxError, as they are in `defer` already | open |
-| A call of a built-in function with a wrong number of values fails when the line is reached, one of the file's own procs before the program runs | Before it runs, both | open |
-| `ascii("ab")` and `bytes_to_string([300])` are a TypeError, `to_bytes([300])` a ValueError | A ValueError: the kind is right | open |
-| `if false { import "nothing" }` runs, while a name that nothing declares is an error there | An error | open |
+| A file whose first import was passed over (`if`, `try`) does not run at the next one, whose names are then not there | It runs where an import of it is first reached | being built (ADR 108) |
+| A call of a built-in function with a wrong number of values fails when the line is reached, one of the file's own procs before the program runs | Before it runs, both | being built (ADR 107) |
+| `if false { import "nothing" }` runs, while a name that nothing declares is an error there | An error | being built (ADR 108) |
+
+What was on this list and stays as it is, with the reasons: [ADR 106](adr/0106-what-becomes-an-error-before-1-0.md#what-stays).
 

@@ -71,15 +71,15 @@ alloc b := a
 emit [same(a, b), same(a, [1]), a == [1]]       # [true, false, true]
 ```
 
-**[builtins.int]** `int(x)` is an Int as it is, a Float without what stands behind its point, 1 or 0 for a Bool, 0 for `none`, and for a String the number that it writes: decimal digits, a sign in front or none, and nothing else. A number that does not fit, `nan` and any other String are a ValueError.
+**[builtins.int]** `int(x)` is an Int as it is, a Float without what stands behind its point, 1 or 0 for a Bool, and for a String the number that it writes: decimal digits, a sign in front or none, and nothing else. A number that does not fit, `nan` and any other String are a ValueError, and other values a TypeError, `none` too.
 
 ```omg
 ;;;omg
-emit [int(3.9), int(-3.9), int("-12"), int("+7"), int(true), int(none)]         # [3, -3, -12, 7, 1, 0]
+emit [int(3.9), int(-3.9), int("-12"), int("+7"), int(true), int(none ?? 0)]    # [3, -3, -12, 7, 1, 0]
 int("1_000")                    # ValueError
 ```
 
-**[builtins.float]** `float(x)` is the Float for a number, a Bool or `none`, and for a String the Float that is nearest to what it writes: digits with an optional sign, point and exponent, or `inf`, `infinity` or `nan` in letters of any size. Anything else is a ValueError.
+**[builtins.float]** `float(x)` is the Float for a number or a Bool, and for a String the Float that is nearest to what it writes: digits with an optional sign, point and exponent, or `inf`, `infinity` or `nan` in letters of any size. Any other String is a ValueError, and other values a TypeError.
 
 ```omg
 ;;;omg
