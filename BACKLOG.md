@@ -37,7 +37,7 @@ What is being done in each lane, and what to take if nobody has it:
 | Lane | Being done | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
 | L | L37, then L46 | One thread at a time, so nothing until those are in |
-| K | K54, then K51 and K52 | The same. K30 is small and touches only the start from a BIOS |
+| K | K51, then K52 and K58 | The same. K30 is small and touches only the start from a BIOS |
 | D | The touchpad page (D2), Wi-Fi (K50) | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
 | G | G31, G48, G53, G54 | G55: what waits by the time of day goes wrong when the clock is set |
 | I | The installer on real disks, I11 | I9 needs a person: no update can be published without a key |
@@ -74,8 +74,8 @@ the next free one when the pull request goes in.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| K54 | M | taken | **OMGFS at startup.** One [update guest](docs/handoff/disks-and-devices.md#a-damaged-tree-at-startup) reported keys outside a block's range while init was making the first accounts. Reproduce it, find how the tree went wrong and add a regression test for the fix |
-| K51 | M | taken, after K54 | **Load, beside Linux.** stress-ng, fio and pgbench on OMG OS and on Linux in the same machine. The lists and runners are described in [kernel](docs/handoff/kernel.md); no run was made |
+| K58 | S | taken, after K52 | **Checking a disk from the running system.** The kernel says that a disk "should be checked", and only `image.omg check` on another computer can. A command for the disk with the system and for others, which says what is wrong, and `mend` for what can be repaired |
+| K51 | M | taken | **Load, beside Linux.** stress-ng, fio and pgbench on OMG OS and on Linux in the same machine. The lists and runners are described in [kernel](docs/handoff/kernel.md); no run was made |
 | K52 | M | taken, after K51 | **Calls that Linux has and OMG OS not**: about 25 small ones ([list](docs/handoff/kernel.md)), extended attributes, `io_uring`, landlock, futexes with priority inheritance, seccomp filters that ask another program, times of reading |
 | K48 | M | open | **Deep idle states, the processor's frequency, keys for the brightness**, so that a notebook lasts longer. Only worth it with a real one. [The first laptop](docs/handoff/disks-and-devices.md#the-first-laptop) lost 6% of its battery in 8 minutes in which it did next to nothing |
 | K40 | L | taken, after I11; reading is finished | **Disks of other systems**: writing to them, unlocking BitLocker with the chip in the computer, btrfs over several disks, XFS, APFS |

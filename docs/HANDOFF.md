@@ -22,8 +22,8 @@ Since then, on `main`:
   what a handler may expect.
 - The network suite opens a page over HTTPS
   [with the browser on OMG OS](handoff/network.md#the-browser-in-the-guest), in QEMU.
-- [A warning about a damaged tree](handoff/disks-and-devices.md#a-damaged-tree-at-startup)
-  came once at the start, in QEMU, and is not explained (K54).
+- [Starting could damage the disk](handoff/disks-and-devices.md#a-damaged-tree-at-startup),
+  rarely and mostly without a warning, and no longer does (K54).
 
 The rest is in [CHANGELOG.md](../CHANGELOG.md) under "Unreleased". What to do next
 is at the top of the [backlog](../BACKLOG.md), with who does what now.

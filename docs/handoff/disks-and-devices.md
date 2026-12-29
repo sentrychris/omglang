@@ -135,60 +135,58 @@ weeks, after an update, or when the battery runs empty while it writes.
 
 ## A damaged tree at startup
 
-K54 is open. On 2026-12-27 [one QEMU run on `3acc266d`](https://github.com/sentrychris/omglang/actions/runs/52039075096/job/160903314135)
+K54 is solved. On 2026-12-27 [one QEMU run on `3acc266d`](https://github.com/sentrychris/omglang/actions/runs/52039075096/job/160903314135)
 reported keys outside the range of a tree block nine times before init failed to open
-`/etc/group.new`. Neither service had started. Later the kernel could not finish writing
-the tree and stopped writes. Only **after reboot** did it report that blocks being given
-back were free already. Start with the first warning in `update-good.log`.
+`/etc/group.new`.
 
-Other guests started from copies of the same image without that warning. Only the logs
-survived. Three fresh runs of the update tests passed locally. Another 280 boots from
-snapshots of one fresh image reached `init: update: done` without the warning, 160 of
-them with pauses in QEMU. Those boots only tested startup. The cause is unknown.
+**The cause.** All volumes share one way through a tree (`tree_way`), and the filesystem's lock
+keeps apart those who go it. `shm_init`, which makes `/dev/shm` while the kernel starts, did not
+take the lock. At that moment the firewall's task has just begun and looks for its rules on the
+disk. When the two met, `/dev/shm`'s first item was put into a block of the disk's tree, and the
+block above did not know of the change. Then either the kernel found keys that do not belong
+there, or nothing was said and later changes to that block never got to the disk.
 
-There is a separate way to get a wrong answer from a damaged tree. In a tree
-with leaves `[10, 20]` and `[30, 40]`, move their separator from 30 to 40.
-Before the fix, a seek for 35 returned 30. Going straight to the same leaf
-reported damage. We have no evidence that the update guest had this fault.
+**How it was proven.** The kernel was given pauses at that place. The firewall's task was held
+after its K-th lookup, for K from 1 to 12. For K = 2 to 8 and 10 the disk was damaged, and for 2
+to 7 of these without any warning: `image.omg check` found 8 problems afterwards. With other names
+on the disk, one of 12 runs gave the warning of the guest on GitHub, with the same words. With
+the lock and the same pauses the disk stays whole.
 
-Both ways into a leaf now check its first and last keys against every block
-above it. [The tree tests](../../tests/os/tree.omg) change one separator,
-commit the tree with valid checksums, close it and open it again. They cover
-both bounds, including a bound that only the grandparent supplies.
+**Who may have it.** Only a computer with a network card that the kernel itself knew when it
+started, because the firewall's task begins at the start only there. A card that a program drives
+(Wi-Fi) comes later. That is from reading the code. What the two tasks do must also meet within
+microseconds, and it was seen once in all runs on GitHub. A disk that was damaged like that stays
+so. The kernel says at the next start "Something on this disk was damaged" if it noticed, and
+"Repair the system on it" in the installer refuses such a disk. No command on an installed
+system checks its disk yet (K58).
 
-On the first range error outside the self-test, find the lines starting
-with `[FS] Tree` in the serial log. `descent` means a lookup from the root.
-`after` gives the last key of the previous leaf. Read down from the root,
-matching each child number to the next block and its header. Compare the
-owner, commit and changed flags, then check the leaf against every `low`
-(inclusive) and `high` (exclusive). A key is shown as file number/place.
+**What looks for such faults now:**
 
-The [file tests](../../tests/os/files.omg) also cover the first pass over files
-left without names after a restart. We reproduced two errors in `fs_reap_one`.
-If the first tree read failed, cleanup could stop with blocks still allocated.
-If the entry could not be loaded for lack of memory, cleanup could erase it
-without checking it. Both lookups now return the error and keep the marker.
-The disk task retries on another turn. After four failed reads it leaves the
-marker for a remount or the next request for deferred cleanup. Running out of
-memory does not use up those retries. These tests do not explain the original
-startup warning.
+- What begins to use a tree asks `fs_is_mine()`. Without the lock the kernel says "BUG: a
+  filesystem is used without its lock", with the callers. All suites that start OMG OS fail when
+  a log has such a line. The kernel from before said it at every start.
+- What changes a block looks whether the block above knows of the change (`node_own`). Before a
+  block is written, its keys are looked at (`node_in_order`). If something is wrong, the disk
+  keeps the state of its last commit and takes nothing more. In the old kernel this saves the
+  disk in most cases, not in all: one that has looked up the wrong thing writes a sound tree with
+  the wrong contents.
+- Both ways into a leaf check its first and last keys against every block above it. Before, a
+  seek in the gap between two leaves could return an earlier key when a separator was wrong.
+  [The tree tests](../../tests/os/tree.omg) have all of these.
 
-```sh
-OMG_TEST_LOGS="$PWD/machine-logs" OS_BOOT=update OMG_OS_REQUIRE_QEMU=1 tests/run.sh os-boot
-```
+On the first range error outside the self-test, find the lines starting with `[FS] Tree` in the
+serial log. `descent` means a lookup from the root. `after` gives the last key of the previous
+leaf. Read down from the root, matching each child number to the next block and its header.
+Compare the owner, commit and changed flags, then check the leaf against every `low` (inclusive)
+and `high` (exclusive). A key is shown as file number/place. Items of another volume there mean
+that somebody had no lock.
 
-This command saves the serial log under `machine-logs/alone/` on failure.
-CI puts it under `machine-logs/os-boot/`. On a filesystem warning or a failed disk
-check, both runs save the disks under `machine-logs/os-boot/`.
-`update-before.img.gz` holds the unbooted test disk and `update-after.img.gz` the
-copy used by the ordinary update, after QEMU stopped. Unpack each to a separate
-file and run `bin/omg tools/os/image.omg check FILE`. Keep the originals. Boot
-copies of the first one with the options in `osb_updating` and `osb_sata` in
-[`tests/os-boot.sh`](../../tests/os-boot.sh). Compare the bounds in the log
-with the contents of the blocks. Check which tree
-`fs_reap_one` and `tree_write` were working on before looking at the later error
-in `fsfree.omg`.
-
+The [file tests](../../tests/os/files.omg) also cover the first pass over files left without names
+after a restart. If its first read failed, cleanup could stop with blocks still allocated. If the
+entry could not be loaded for lack of memory, cleanup could erase it without checking it. Both now
+return the error and keep the marker, and the disk's task tries again on another turn. After four
+failed reads it leaves the marker for a remount or the next request for deferred cleanup. Running
+out of memory does not use up those retries.
 ## Traps in tests
 
 - A disk started from UEFI in QEMU: give the variables a writable copy as pflash. With `-bios`
