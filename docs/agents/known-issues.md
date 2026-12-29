@@ -57,7 +57,10 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 
 ## Windows
 
-- `fork`, `pty_*` and `terminal_settings` raise ValueError.
+- `pty_*` and `terminal_settings` raise ValueError, and through C `fork` and `tcp_pair` as
+  well. As machine code `fork` raises it after `ffi_open` or `ffi_alloc`. A copy has no
+  locks of files, no window and no sound of the program's
+  ([ADR 71](../adr/0071-copies-on-windows.md)).
 - Raw-mode keyboard input (`stdin_set_raw`, `stdin_read_key`) on a real
   console has never been tested automatically, and Ctrl-C stopping the
   HTTP server has been tested only under Wine. Ask the maintainer to
