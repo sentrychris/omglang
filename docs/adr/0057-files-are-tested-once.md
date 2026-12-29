@@ -29,6 +29,12 @@ that it tested. The run on `main` looks for the tree of its own commit
 pull request did without macOS and ARM, those are tested now. If there is no such mark, or GitHub
 does not answer, everything is tested.
 
+A pull request looks for that mark as well. Large changes stand on top of each other, and each is
+tested together with all below it while the first one still waits to be merged. When it is its turn,
+it is rebased on `main`. That gives its commits new names and leaves every file as it was, so the run
+of the rebased version finds the mark and is green at once. One byte that is different, and
+everything is tested again.
+
 **What had no machine is started again.** GitHub cancels a job that got no machine for a quarter of an
 hour. That happened to 30 of the last 188 jobs for macOS, and each time the pull request stood
 still until somebody had seen it. When everything else in the run has passed, `scripts/ci-again.sh`
