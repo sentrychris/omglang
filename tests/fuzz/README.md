@@ -23,6 +23,8 @@ bin/omg --build tests/fuzz/fuzz.omg /tmp/fuzz
 /tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --coroutines 1
 # only files that import each other from everywhere
 /tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --imports 4
+# only small procs that call each other
+/tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --small 1
 # damaged programs, for ten minutes
 /tmp/fuzz syntax tests/conformance/*.omg std/*.omg tools/*/*.omg \
     --seed $RANDOM$RANDOM --count 1000000 --seconds 600
@@ -79,6 +81,10 @@ code makes there may be made twice. The other ways show it.
 `imports.omg` writes a seventh sort (`--imports 4`): files that import each other from
 branches, loops, procs, classes, `finally` and `defer`. Each says when it runs, and some fail
 the first times.
+`small.omg` writes an eighth sort, as text (`--small 1`): small procs that call each other
+and are called from loops, whose code machine code puts where the call was
+(`src/backends/small.omg`). They change what they were given and what is global, end in
+several ways, and other values wait meanwhile.
 Then:
 
 - the text parses to the same tree again;
@@ -181,6 +187,7 @@ test the area again.
 | `typed.omg` | writes classes whose fields have types, and what stores into them |
 | `coroutines.omg` | writes procs that stand still and go on later, and who runs them |
 | `imports.omg` | writes files that import each other from everywhere |
+| `small.omg` | writes small procs that call each other, whose code machine code puts in place of the calls |
 | `damage.omg` | breaks real programs |
 | `mistakes.omg`, `mistakes.txt` | puts mistakes into the toolchain to see whether the fuzzer finds them |
 | `prelude.omg` | a few procs at the top of every random program, which print values in a way that shows their types |
