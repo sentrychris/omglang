@@ -228,7 +228,7 @@ Things to know before changing it:
 
 - **A page runs in a process without rights** ([ADR 49](../adr/0049-pages-without-rights.md)),
   started by the browser with `--page`. In everything that `page.omg` imports, opening a
-  file, starting a program or connecting raises a ValueError: ask the browser with
+  file, starting a program or connecting raises an error: ask the browser with
   `pane.ask()` or `pane.fetch()`, or open it before `confine.now()`. A new message or question needs
   a line in `guard.omg`, an answer that does no harm to the user when somebody evil asks, and
   a lie in `tests/browser/pages/js/lies/`.
