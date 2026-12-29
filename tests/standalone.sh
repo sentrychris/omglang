@@ -102,8 +102,10 @@ for target in linux-x64 linux-arm64; do
         *) fail "--target $target writes a Linux executable" ;;
     esac
 done
-"$OMG_NATIVE" --build examples/hello_world.omg "$TMPDIR_TEST/cross-macos-arm64" --target macos-arm64 >/dev/null 2>&1
-assert_eq "--target macos-arm64 writes a macOS executable" cffaedfe "$(file_magic "$TMPDIR_TEST/cross-macos-arm64")"
+for target in macos-arm64 macos-x64; do
+    "$OMG_NATIVE" --build examples/hello_world.omg "$TMPDIR_TEST/cross-$target" --target $target >/dev/null 2>&1
+    assert_eq "--target $target writes a macOS executable" cffaedfe "$(file_magic "$TMPDIR_TEST/cross-$target")"
+done
 # The one for this system has to run, whichever it is.
 ran=""
 case "$default" in
