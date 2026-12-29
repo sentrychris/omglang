@@ -491,7 +491,7 @@ UndefinedIdentError: Nmb on line 3 in FILE
        |                   ^^^"
 printf ';;;omg\nalloc limit := 4\nproc over(x) { return x > limt }\n' > "$TMPDIR_TEST/names_module.omg"
 names "of a module, and in one" 'import "std/str.omg" as str\nimport "names_module.omg" as m\nemit str.uper("a")\nemit m.ovr + m.other\nemit str.newer ?? 5\n' \
-"UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in $(cd "$TMPDIR_TEST" && pwd)/names_module.omg
+"UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in $TMPDIR_TEST/names_module.omg
   3:27 | proc over(x) { return x > limt }
        |                           ^^^^
 UndefinedIdentError: str.uper (did you mean 'str.upper'?) on line 3 in FILE
