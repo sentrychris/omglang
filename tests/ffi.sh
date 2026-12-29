@@ -1215,6 +1215,46 @@ ffi_assert_native_paths "numbers in use in a loop survive a callback from C" \
     "true
 [337, 4826, 23079, 36941, 96432449]"
 
+# Whole numbers and fractions in any order, all that a signature can have.
+cat > "$TMPDIR_TEST/ffi_cb_mixed.omg" <<'EOF'
+;;;omg
+proc through(sig, f, args) {
+    alloc cb := ffi_callback(sig, f)
+    alloc given := ffi_call(cb, sig, args)
+    ffi_callback_free(cb)
+    return given
+}
+emit through("f64:i32,f32,str,f64,u8,f32", proc(a, b, c, d, e, f) { emit [a, b, c, d, e, f] return b * d }, [-7, 0.5, "seven", 1e100, 255, -2.25])
+emit through("f32:f64,ptr,f32", proc(a, b, c) { emit [a, b, c] return a + b + c }, [0.25, 4096, 1.5])
+emit through("str:f32,f32,f32,f32,f32,f64", proc(a, b, c, d, e, f) { return f"{a} {b} {c} {d} {e} {f}" }, [1, 2.5, 3, 4.5, 5, 6.125])
+emit through("i8:f64,i64,f64,i64,f64,i64", proc(a, b, c, d, e, f) { emit [a, b, c, d, e, f] return -128 }, [1.5, 9000000000000000000, 2.5, -1, 3.5, 0])
+through("void:f32,i16", proc(a, b) { emit [a, b] }, [-0.125, -32768])
+# All that there can be at once.
+proc adds(n) { return ffi_callback("f64:f64", proc(x) { return x + n }) }
+alloc many := [adds(n) for n in 0..64]
+alloc sum := 0.0
+for cb in many { sum += ffi_call(cb, "f64:f64", [0.5]) }
+emit sum
+for cb in many { ffi_callback_free(cb) }
+EOF
+
+# Windows passes a fraction in the register of its place, and what goes through C
+# has procs there for the usual signatures only (docs/agents/known-issues.md).
+ffi_cc_kept="$FFI_CC"
+[ -z "$OMG_WINDOWS" ] || FFI_CC=""
+ffi_assert_native_paths "whole numbers and fractions in any order in a callback, 64 of them at once" \
+    "$TMPDIR_TEST/ffi_cb_mixed.omg" \
+    "[-7, 0.5, seven, 1e+100, 255, -2.25]
+5e+99
+[0.25, 4096, 1.5]
+4097.75
+1.0 2.5 3.0 4.5 5.0 6.125
+[1.5, 9000000000000000000, 2.5, -1, 3.5, 0]
+-128
+[-0.125, -32768]
+2048.0"
+FFI_CC="$ffi_cc_kept"
+
 section "FFI: real C qsort() with OMG capturing closure comparator"
 
 cat > "$TMPDIR_TEST/ffi_cb_qsort.omg" <<'EOF'
