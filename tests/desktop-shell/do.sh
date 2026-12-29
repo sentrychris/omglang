@@ -175,6 +175,15 @@ p = "paint"' ;;
         chmod +x "$DIR/player"
         printf '[Desktop Entry]\nType=Application\nName=Songs\nExec=%s/player %%F\nX-OMG-MusicKeys=true\n' "$DIR" > "$DIR/data/applications/songs.desktop"
         echo installed > "$DIR/songs" ;;
+    # the calendar, with something today and tomorrow, and what it is told to show
+    agenda)
+        printf '[Desktop Entry]\nType=Application\nName=Calendar\nExec=%s/do.sh %s day %%U\n' "$BIN" "$DIR" > "$DIR/data/applications/calendar.desktop"
+        "$BIN/omg-agenda" add Tea "$(date +%Y-%m-%d)" > "$DIR/added"
+        "$BIN/omg-agenda" add Dentist "$(date -d tomorrow +%Y-%m-%d)" 10:00 11:00 >> "$DIR/added" ;;
+    day)
+        [ "$3" = "--day=$(date +%Y-%m-%d)" ] && echo today > "$DIR/opened"
+        exec "$BIN/other" Calendar 300 200 886644 "$DIR/shown" ;;
+    next) sed -n '/region\|grid/,$p' "$DIR/said" | grep -v '20[0-9][0-9]' > "$DIR/next" ;;
     tone) echo $$ > "$DIR/tone.pid"; exec "$BIN/tone" 60 ;;
     quiet) kill "$(cat "$DIR/tone.pid")" ;;
     silence) kill "$(cat "$DIR/pulse.pid")" ;;
