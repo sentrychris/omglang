@@ -561,6 +561,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-style-shadows.txt)" "$(br_page tests/browser/pages/js/style-shadows.html)"
     assert_eq "what this is in callbacks" \
         "$(tr -d '\r' < tests/browser/want/js-this-of.txt)" "$(br_page tests/browser/pages/js/this-of.html)"
+    assert_eq "what is placed goes by the height that the box around it gets late, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-late-heights.txt)" "$(br_page tests/browser/pages/js/late-heights.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \
