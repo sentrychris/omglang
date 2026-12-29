@@ -2065,10 +2065,10 @@ alloc rt_start_stage := 0
 alloc rt_start_pid := 0
 
 # Handle PROC_BASE + 1 + i is entry i of 8 bytes: the system's process
-# + 1, or 0 when free.
+# + 1, or 0 when free. No system has an id that large, and the copies of fork() go by theirs.
 alloc rt_procs := 0
 alloc PROCS_MAX := 1024
-alloc PROC_BASE := 131072
+alloc PROC_BASE := 1099511627776
 
 # What process_start allocates before the child runs: a list that is dropped
 # in one go. When a wrong option raises an error on the way, the next call
@@ -2611,6 +2611,10 @@ proc rt_process_begin(lt, l, ot, opts, here) {
 
 # The entry of a process that has not been waited for.
 proc rt_proc_entry(h, what) {
+    if h <= PROC_BASE {
+        alloc k := rt_kid(h)
+        return k == 0 ? rt_no_proc(what) : k
+    }
     h := h - PROC_BASE
     if rt_procs == 0 or h < 1 or h > PROCS_MAX or __peek64(rt_procs + (h - 1) * 8) == 0 {
         return rt_no_proc(what)
@@ -2620,6 +2624,109 @@ proc rt_proc_entry(h, what) {
 
 proc rt_no_proc(what) {
     return rt_throw("ValueError", rt_str_concat(what, ": no such process, or its exit code was already given"))
+}
+
+# --- the copies that fork() made ---
+#
+# Nobody has to wait for them. So each time the program makes another one, those that have
+# ended are cleared away (os_kid_over), and how the last KIDS_KEPT of them ended is kept for
+# whoever still asks.
+
+alloc Kid := __layout({
+    entry: 8,                  # as those of rt_procs: the system's process + 1, or 0
+    id: 8,                     # what fork() returned
+    over: 8,                   # has it ended? Then this is what os_process_wait would say:
+    what: 8,
+    number: 8
+})
+alloc KIDS_KEPT := 256
+alloc rt_kids := 0             # where they are, the oldest first
+alloc rt_kids_n := 0
+alloc rt_kids_cap := 0
+alloc rt_kids_free := 0        # none of them is given back: another task may still ask about it
+
+proc rt_kid(id) {
+    alloc i := rt_kids_n
+    loop i > 0 {
+        i := i - 1
+        alloc k := Kid(__peek64(rt_kids + i * 8))
+        if k.id == id { return k }
+    }
+    return 0
+}
+
+proc rt_kid_add(p, id) {
+    if rt_kids_n == rt_kids_cap {
+        alloc cap := rt_kids_cap * 2 + 16
+        alloc bigger := rt_alloc(cap * 8)
+        __memcpy(bigger, rt_kids, rt_kids_n * 8)
+        if rt_kids != 0 { rt_free(rt_kids, rt_kids_cap * 8) }
+        rt_kids := bigger
+        rt_kids_cap := cap
+    }
+    alloc k := Kid(rt_kids_free)
+    if k == 0 { k := rt_alloc(__sizeof(Kid)) } else { rt_kids_free := k.id }
+    k.entry := p + 1
+    k.id := id
+    k.over := 0
+    __poke64(rt_kids + rt_kids_n * 8, k)
+    rt_kids_n := rt_kids_n + 1
+    return 0
+}
+
+proc rt_kid_forget(k) {
+    k := Kid(k)
+    alloc i := 0
+    loop i < rt_kids_n and __peek64(rt_kids + i * 8) != k { i := i + 1 }
+    if i == rt_kids_n { return 0 }
+    rt_kids_n := rt_kids_n - 1
+    loop i < rt_kids_n {
+        __poke64(rt_kids + i * 8, __peek64(rt_kids + i * 8 + 8))
+        i := i + 1
+    }
+    os_process_forget(k.entry - 1)
+    k.entry := 0
+    k.id := rt_kids_free
+    rt_kids_free := k
+    return 0
+}
+
+proc rt_kids_clear() {
+    alloc over := 0
+    alloc i := rt_kids_n
+    loop i > 0 {
+        i := i - 1
+        alloc k := Kid(__peek64(rt_kids + i * 8))
+        if k.over == 0 { k.over := os_kid_over(k.entry - 1, k + Kid.what) }
+        over := over + k.over
+        if over > KIDS_KEPT {
+            rt_kid_forget(k)
+            over := over - 1
+        }
+    }
+    return 0
+}
+
+# os_process_wait for the process of entry e.
+proc rt_proc_wait(h, e, timeout, cell, all) {
+    alloc p := __peek64(e)
+    if h > PROC_BASE { return os_process_wait(p - 1, timeout, cell, all) }
+    alloc k := Kid(e)
+    alloc r := k.over ? 0 - 1 : os_process_wait(p - 1, timeout, cell, all)
+    # It may also have been cleared away while this waited, for a fork() in another task.
+    if r < 0 and k.entry == p and k.over {
+        __memcpy(cell, k + Kid.what, 16)
+        return 1
+    }
+    return r
+}
+
+# The process of entry e was waited for.
+proc rt_proc_over(h, e) {
+    if h <= PROC_BASE { return rt_kid_forget(e) }
+    os_process_forget(__peek64(e) - 1)
+    __poke64(e, 0)
+    return 0
 }
 
 # What os_process_wait says happened, with the number that comes with it.
@@ -2645,7 +2752,7 @@ proc bi_process_event(pt, h, tt, timeout) {
     rt_out_flush()
     alloc cell := rt_alloc(16)
     alloc p := __peek64(e) - 1
-    alloc r := os_process_wait(p, timeout, cell, 1)
+    alloc r := rt_proc_wait(h, e, timeout, cell, 1)
     if r == 0 - E_STOPPED or __peek64(e) != p + 1 {
         rt_free(cell, 16)
         rt_co_look()
@@ -2653,8 +2760,7 @@ proc bi_process_event(pt, h, tt, timeout) {
     }
     alloc what := __peek64(cell)
     if r < 0 or (r == 1 and what <= WAS_KILLED) {
-        os_process_forget(__peek64(e) - 1)
-        __poke64(e, 0)
+        rt_proc_over(h, e)
     }
     if r <= 0 {
         rt_free(cell, 16)
@@ -2858,7 +2964,7 @@ proc bi_process_wait(pt, h, tt, timeout) {
     rt_out_flush()
     alloc cell := rt_alloc(16)
     alloc p := __peek64(e) - 1
-    alloc r := os_process_wait(p, timeout, cell, 0)
+    alloc r := rt_proc_wait(h, e, timeout, cell, 0)
     alloc code := r == 1 ? rt_exit_code(cell) : 0
     rt_free(cell, 16)
     if r == 0 - E_STOPPED or __peek64(e) != p + 1 {
@@ -2869,8 +2975,7 @@ proc bi_process_wait(pt, h, tt, timeout) {
         rt_tag := T_NONE
         return 0
     }
-    os_process_forget(__peek64(e) - 1)
-    __poke64(e, 0)
+    rt_proc_over(h, e)
     if r < 0 {
         return rt_os_error("ProcessError", "process_wait", 0, 0 - r)
     }
@@ -2885,7 +2990,8 @@ proc bi_process_stop(pt, h, ft, force) {
         return rt_type_error("process_stop() expects (process: int, force: bool)")
     }
     alloc e := rt_proc_entry(h, "process_stop")
-    alloc r := os_process_stop(__peek64(e) - 1, rt_truthy(ft, force))
+    alloc over := h <= PROC_BASE ? __peek64(e + Kid.over) : 0     # its id may be another's by now
+    alloc r := over ? 0 : os_process_stop(__peek64(e) - 1, rt_truthy(ft, force))
     if r < 0 {
         return rt_os_error("ProcessError", "process_stop", 0, 0 - r)
     }
