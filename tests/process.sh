@@ -1,7 +1,8 @@
 #!/bin/bash
 # Programs that a program starts and talks to (process_start,
 # process_wait, process_stop, std/process), the sockets that are a file on this
-# machine, and tcp_poll with files and pipes. The checks are in
+# machine, memory that programs have together, programs that give up their rights,
+# and tcp_poll with files and pipes. The checks are in
 # tests/process/*.omg; here they are run on the VM, as machine code and
 # through C. The JavaScript runtime has none of this.
 
@@ -39,7 +40,7 @@ $(printf '%s\n' "$out" | grep -v '^ok: ')"
 process_suite() {
     local name label target what
     section "Programs started by a program, and local sockets (tests/process)"
-    for name in process_test exec_test signals_test terminal_test address_test udp_test local_test std_test workers_test shared_test; do
+    for name in process_test exec_test signals_test terminal_test address_test udp_test local_test std_test workers_test shared_test segments_test confine_test; do
         process_check "$name" "VM" "$OMG_NATIVE" --vm "$REPO_ROOT/tests/process/$name.omg"
     done
     for target in "" c; do
@@ -51,7 +52,7 @@ process_suite() {
             fi
         fi
         label="${target:+through C}"
-        for name in process_test exec_test signals_test terminal_test address_test udp_test local_test std_test workers_test shared_test; do
+        for name in process_test exec_test signals_test terminal_test address_test udp_test local_test std_test workers_test shared_test segments_test confine_test; do
             what="$PROC_W/$name$target"
             if ! "$OMG_NATIVE" --build "tests/process/$name.omg" "$what" ${target:+--target $target} >"$PROC_W/log" 2>&1; then
                 fail "$name builds (${label:-built})" "$(cat "$PROC_W/log")"

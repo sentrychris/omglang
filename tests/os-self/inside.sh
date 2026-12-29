@@ -9,6 +9,16 @@ mkdir -p "${where%/*}"
 mv /repo "$where"
 cd "$where" || exit 1
 
+# What only a kernel can say: memory that programs find by a number, and giving up rights.
+for test in segments confine; do
+    mkdir "/work/$test"
+    if omg "/check/process/${test}_test.omg" "/work/$test" omg "/check/process/${test}_test.omg" > "/work/$test.log" 2>&1; then
+        say "$test: $(tail -n 1 "/work/$test.log")"
+    else
+        tail -n 5 "/work/$test.log" > /dev/kmsg
+    fi
+done
+
 if omg --build "$where/src/omg.omg" /work/omg > /work/omg.log 2>&1; then
     say "the compiler is built"
 else

@@ -45,6 +45,7 @@
 #include <sys/time.h>
 #include <sys/resource.h>
 #include <sys/random.h>
+#include <sys/shm.h>
 #include <ucontext.h>
 #include <grp.h>
 #include "mac_const.h"
@@ -475,6 +476,28 @@ static int limit_of(L m) {
     if (m < 0 || m > 8) stop("rlimit %ld", m);
     return map[m];
 }
+/* Memory that programs find by a number. IPC_PRIVATE, IPC_CREAT, IPC_STAT and
+ * IPC_RMID have the same numbers there. */
+FN(shmget) { USED; if (c & ~01777L) stop("shmget %lx", c); return ret(shmget((key_t)a, (size_t)b, (int)c)); }
+FN(shmat) { USED; return retl((L)shmat((int)a, (void *)b, (int)c)); }
+FN(shmdt) { USED; return ret(shmdt((void *)a)); }
+FN(shmctl) {
+    USED;
+    if (b == IPC_RMID) return ret(shmctl((int)a, IPC_RMID, NULL));
+    if (b != IPC_STAT) stop("shmctl %ld", b);
+    struct shmid_ds i;
+    if (shmctl((int)a, IPC_STAT, &i) != 0) return ret(-1);
+    /* One that was removed has no number any more there. */
+    if (i.shm_perm.mode & 01000) return ret((errno = EINVAL, -1));
+    memset((void *)c, 0, 80);
+    *(uint16_t *)(c + 16) = i.shm_perm.mode & 0777;
+    *(uint64_t *)(c + 24) = i.shm_segsz;
+    return ret(0);
+}
+/* There are no such rules here. */
+FN(sandbox_init) { USED; if (c) *(char **)c = strdup("not in the stand-in"); return ret((errno = EPERM, -1)); }
+FN(sandbox_free_error) { USED; free((void *)a); return 0; }
+
 FN(getrlimit) {
     USED; struct rlimit r; uint64_t *m = (uint64_t *)b;
     if (getrlimit(limit_of(a), &r) != 0) return ret(-1);
@@ -782,6 +805,7 @@ static const struct { const char *name; L (*fn)(A);
                                 T(getpid) T(_exit) T(exit) T(fork) T(execve) T(wait4) T(waitid) T(kill) T(setpgid)
                                     T(getpgid) T(setsid) T(getuid) T(geteuid) T(getegid) T(setuid) T(setgid)
                                         T(getgroups) T(setgroups) T(getpriority) T(setpriority) T(getrlimit)
+                                            T(shmget) T(shmat) T(shmdt) T(shmctl) T(sandbox_init) T(sandbox_free_error)
                                             T(setrlimit) T(sigaction) T(sigprocmask) T(sigpending) T(sigwait)
                                                 T(setitimer) T(socket) T(socketpair) T(accept) T(connect) T(bind)
                                                     T(listen) T(shutdown) T(getsockname) T(getpeername) T(sendto)

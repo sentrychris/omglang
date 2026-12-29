@@ -4,7 +4,8 @@
 # A machine starts from a disk with the toolchain and the sources on it. There omg
 # compiles its own source, and what comes out builds the kernel and a disk to start from.
 # Both have to be what Linux builds from the same source, byte for byte, and the disk has
-# to start: its kernel tests itself.
+# to start: its kernel tests itself. Before that, two of the tests in tests/process run
+# there.
 #
 # Needs qemu-system-x86_64, or is skipped, unless OMG_OS_REQUIRE_QEMU=1, when that is a
 # failure. Takes about a minute without KVM.
@@ -52,7 +53,7 @@ for part in bin src std tools/browser tools/desktop tools/draw/unicode.omg tools
     osf_add+=(--add "$REPO_ROOT/$part=repo/$part")
 done
 osf_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list "$OSF_W/list.toml" --size 160 "${osf_add[@]}" \
-    --add "$OSF_W/empty=work" --add "$OSF_W/where=check/where" --add tests/os-self/inside.sh=check/inside.sh \
+    --add "$OSF_W/empty=work" --add "$REPO_ROOT/tests/process=check/process" --add "$OSF_W/where=check/where" --add tests/os-self/inside.sh=check/inside.sh \
     --add tests/os-self/self.toml=etc/services/self.toml "$OSF_W/os" 2>&1)
 assert_eq "a disk with the toolchain and the sources is built" "0" "$?"
 [ -e "$OSF_W/os.img" ] || { echo "$osf_said" | tail -n 20; end_suite; }
@@ -81,6 +82,9 @@ osf_run() {
 osf_run os ""
 wait
 
+assert_contains "programs that were started apart have memory together on OMG OS" "test: segments: all passed" \
+    "$(tr -d '\r' < "$OSF_W/os.log" | tail -n 40)"
+assert_contains "a program there can give up its rights" "test: confine: all passed" "$(tr -d '\r' < "$OSF_W/os.log" | tail -n 40)"
 for line in "the compiler is built" "the disk is built"; do
     assert_contains "$line on OMG OS" "test: $line" "$(tr -d '\r' < "$OSF_W/os.log" | tail -n 30)"
 done

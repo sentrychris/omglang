@@ -1,0 +1,164 @@
+;;;omg
+# Memory that programs find by its number (shared_make, shared_open,
+# shared_remove), between programs that were started apart. Run by
+# tests/process.sh, once for each way of running a program:
+#
+#   segments_test DIR COMMAND...
+
+alloc ON_WINDOWS := length(current_dir) > 1 and current_dir[1] == ":"
+alloc at := 1
+loop at < length(args) and args[at] != "--child" { at := at + 1 }
+
+# --- the child ---------------------------------------------------------
+
+# It is told a number, looks at the bytes, writes its own, and does so again
+# when it is told to.
+if at < length(args) {
+    alloc b := shared_open(int(args[at + 1]))
+    alloc sum := 0
+    for v in b { sum += v }
+    print(f"{length(b)} {sum}\n")
+    b[0] := 200
+    b[length(b) - 1] := 201
+    print("written\n")
+    stdin_readline()
+    print(f"{b[1]}\n")
+    exit(0)
+}
+
+# --- the tests ---------------------------------------------------------
+
+alloc COMMAND := args[2:]
+alloc failed := []
+
+proc check(what, got, want) {
+    alloc ok := f"{got}" == f"{want}"
+    emit (ok ? "ok: " : "NOT OK: ") + what + (ok ? "" : f": {got} instead of {want}")
+    if not ok { append(failed, what) }
+}
+
+proc kind(f) {
+    try { f() } except e { return e[0:str_find(e, ":")] }
+    return "nothing"
+}
+
+# How many programs have the segment, by the system; -1 when it is not there.
+proc held(id) {
+    for i, line in lines_of(read_file("/proc/sysvipc/shm")) {
+        alloc words := [w for w in words_of(line) if w != ""]
+        if i > 0 and length(words) > 6 and int(words[1]) == id { return int(words[6]) }
+    }
+    return -1
+}
+proc lines_of(text) { return parts(text, "\n") }
+proc words_of(text) { return parts(text, " ") }
+proc parts(text, by) {
+    alloc out := []
+    loop true {
+        alloc to := str_find(text, by)
+        if to < 0 { return out + [text] }
+        append(out, text[:to])
+        text := text[to + 1:]
+    }
+}
+
+# One line of what a program says.
+proc line(h) {
+    alloc got := []
+    loop true {
+        alloc b := tcp_read(h, 1)
+        if length(b) == 0 or b[0] == 10 { return bytes_to_string(got) }
+        append(got, b[0])
+    }
+}
+
+proc test_two_programs() {
+    alloc made := shared_make(3000001)
+    alloc [id, b] := made
+    check("as many zeros as asked for", [length(b), b[0], b[3000000]], [3000001, 0, 0])
+    b[7] := 5
+    b[2999999] := 6
+    alloc p := process_start(COMMAND + ["--child", f"{id}"], {stdin: "pipe", stdout: "pipe"})
+    check("another program finds them, and what is in them", line(p.stdout), "3000001 11")
+    check("it writes", line(p.stdout), "written")
+    check("... and that is here", [b[0], b[3000000]], [200, 201])
+    b[1] := 9
+    if ON_LINUX { check("two programs have it", held(id), 2) }
+    shared_remove(id)
+    if ON_LINUX { check("removed, it stays for those who have it", held(id), 2) }
+    check("nobody else can open it", kind(proc() { shared_open(id) }), "ValueError")
+    tcp_write(p.stdin, "\n")
+    check("they still see each other", line(p.stdout), "9")
+    check("the other one ends well", process_wait(p.process, 20000), 0)
+    if ON_LINUX { check("now there is one", held(id), 1) }
+    tcp_close(p.stdin)
+    tcp_close(p.stdout)
+    return id
+}
+
+# In a proc of its own, where nothing is left of the bytes afterwards.
+proc made_and_dropped() {
+    alloc made := shared_make(100)
+    alloc again := shared_open(made[0])
+    again[3] := 4
+    check("twice in one program", [made[1][3], again[3]], [4, 4])
+    if ON_LINUX { check("... counts twice", held(made[0]), 2) }
+    return made[0]
+}
+
+proc test_let_go() {
+    alloc id := made_and_dropped()
+    # The interpreter lets go of it when it needs the place on its stack again.
+    if ON_LINUX and not ("--vm" in COMMAND) { check("nobody has it, and it is still there", held(id), 0) }
+    alloc back := shared_open(id)
+    check("with what was in it", back[3], 4)
+    shared_remove(id)
+    back := 0
+    check("nobody has it, and it was removed", kind(proc() { shared_open(id) }), "ValueError")
+    if ON_LINUX { check("then it is gone", held(id), -1) }
+}
+
+proc test_many() {
+    alloc sum := 0
+    for i in 0..200 {
+        alloc made := shared_make(1 << 20)
+        shared_remove(made[0])
+        made[1][1000000] := i & 127
+        sum += made[1][1000000]
+    }
+    check("200 of them, one after the other", sum, 10684)
+}
+
+proc test_refused() {
+    check("none, less than none, no number", [kind(proc() { shared_make(0) }), kind(proc() { shared_make(-1) }), kind(proc() { shared_make("1") })],
+        ["ValueError", "ValueError", "TypeError"])
+    for f in [proc(id) { shared_open(id) }, proc(id) { shared_remove(id) }] {
+        check("numbers that nothing has", [kind(proc() { f(-1) }), kind(proc() { f(1 << 40) }), kind(proc() { f("1") })],
+            ["ValueError", "ValueError", "TypeError"])
+    }
+}
+
+alloc ON_LINUX := file_exists("/proc/sysvipc/shm")
+alloc tests := [test_two_programs, test_let_go, test_many, test_refused]
+if ON_WINDOWS {
+    check("not on Windows", [kind(proc() { shared_make(1) }), kind(proc() { shared_open(1) }), kind(proc() { shared_remove(1) })],
+        ["ValueError", "ValueError", "ValueError"])
+    tests := []
+}
+for test in tests {
+    try { test() } except e {
+        emit "NOT OK: an error: " + e
+        append(failed, e)
+    }
+}
+if ON_LINUX and length(tests) > 0 {
+    # All of this program are gone with it, but none was left before that.
+    check("none is left", [w for w in lines_of(read_file("/proc/sysvipc/shm")) if str_find(w, f" {getpid()} ") >= 0], [])
+}
+if length(tests) > 0 {
+    alloc made := shared_make(10)
+    shared_remove(made[0])
+    check("the length cannot change", kind(proc() { append(made[1], 1) }), "ValueError")
+}
+emit length(failed) == 0 ? "all passed" : "" + length(failed) + " failed"
+exit(length(failed) == 0 ? 0 : 1)

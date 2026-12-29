@@ -471,7 +471,52 @@ export const BUILTINS: readonly BuiltinDoc[] = [
             'TypeError: `count` is not an int.'
         ],
         example: 'alloc b := bytes_shared(4)\nb[1] := 255\nemit b                        # → [0, 255, 0, 0]',
-        see: ['bytes_repeat', 'fork', 'tcp_pair']
+        see: ['bytes_repeat', 'fork', 'tcp_pair', 'shared_make']
+    }),
+    b({
+        name: 'shared_make',
+        category: 'Strings and collections',
+        signatures: ['shared_make(count)'],
+        params: [{ name: 'count', doc: 'How many bytes. One or more.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'A new byte list of `count` zeros in memory that other programs of this user can have too, and its number.',
+        details: 'Tell the number to the other program, which calls `shared_open(number)`. Call `shared_remove(number)` as soon as it has done so: the memory stays for those who have it, and goes with the last of them. What was never removed stays when all programs have ended. Its length cannot change, and there is no lock, as with `bytes_shared`. Not on Windows, and not in JavaScript.',
+        returns: 'The number and the byte list, `[number, bytes]`.',
+        returnType: 'list',
+        raises: ['ValueError: the system has no such memory, or not as much.', 'TypeError: `count` is not an int.'],
+        example: 'alloc made := shared_make(4096)\nemit length(made[1])           # → 4096\nshared_remove(made[0])',
+        runnable: false,
+        see: ['shared_open', 'shared_remove', 'bytes_shared']
+    }),
+    b({
+        name: 'shared_open',
+        category: 'Strings and collections',
+        signatures: ['shared_open(number)'],
+        params: [{ name: 'number', doc: 'What `shared_make` gave, in this program or another one of this user.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'The bytes that another program made with `shared_make`: what one writes there, the others see.',
+        details: 'They are given back when nothing refers to them any more. The X server\'s MIT-SHM uses the same numbers. Not on Windows, and not in JavaScript.',
+        returns: 'A byte list whose length cannot change.',
+        returnType: 'list',
+        raises: ['ValueError: nothing has this number any more, or it belongs to another user.', 'TypeError: `number` is not an int.'],
+        example: 'alloc made := shared_make(4)\nalloc b := shared_open(made[0])\nb[1] := 7\nemit made[1]                   # → [0, 7, 0, 0]\nshared_remove(made[0])',
+        runnable: false,
+        see: ['shared_make', 'shared_remove']
+    }),
+    b({
+        name: 'shared_remove',
+        category: 'Strings and collections',
+        signatures: ['shared_remove(number)'],
+        params: [{ name: 'number', doc: 'What `shared_make` gave.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'From now on nobody can open this memory. It goes when the last program that has it lets go of it.',
+        details: 'Not on Windows, and not in JavaScript.',
+        returns: '`none`.',
+        returnType: 'none',
+        raises: ['ValueError: nothing has this number, or it belongs to another user.', 'TypeError: `number` is not an int.'],
+        example: 'shared_remove(made[0])',
+        runnable: false,
+        see: ['shared_make', 'shared_open']
     }),
     b({
         name: 'to_bytes',
@@ -1485,7 +1530,22 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         raises: ['ValueError: there is no such limit, or this user may not do that.'],
         example: 'emit process_limit("open_files")   # → [1024, 524288]',
         runnable: false,
-        see: ['process_nice', 'process_start']
+        see: ['process_nice', 'process_start', 'process_confine']
+    }),
+    b({
+        name: 'process_confine',
+        category: 'Time and process',
+        signatures: ['process_confine()'],
+        params: [],
+        minArgs: 0, maxArgs: 0,
+        summary: 'From now on this program can use what it has open, and nothing else: for one that reads what strangers have made.',
+        details: 'Reading and writing files, pipes and sockets that are open goes on, and so do memory, clocks, `sleep_ms`, `random_bytes` and ending. Opening files, asking about paths, connections, names of computers, UDP to an address, starting programs, `fork` and signals to others raise a ValueError. Nothing takes that back. Linux and OMG OS; on macOS the system has a similar set of rules. Not on Windows, and not in JavaScript.',
+        returns: '`none`.',
+        returnType: 'none',
+        raises: ['ValueError: this system cannot do that, and nothing was given up; or the terminal is in raw mode.'],
+        example: 'process_confine()',
+        runnable: false,
+        see: ['process_limit', 'fork', 'tcp_pair']
     }),
     b({
         name: 'process_wait',
