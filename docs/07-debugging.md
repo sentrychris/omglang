@@ -45,7 +45,7 @@ right:
 ```
 File "shop.omg", line 12: argument 2 of add() must be Int, not String
 File "shop.omg", line 15: `-` does not work for List and Int
-File "shop.omg", line 21: Basket has no field or method 'totl'
+File "shop.omg", line 21: Basket has no field or method 'totl' (did you mean 'total'?)
 ```
 
 It works out what each variable can hold from everything that is stored
@@ -243,6 +243,25 @@ A few quirks:
 - **Empty source map** (hand-built bytecode) falls back to a bare
   `Kind: message` line with no `File ...` prefix.
 
+### What was probably meant
+
+Errors that a typing mistake or a habit from another language leads to end with
+what was probably meant:
+
+```
+UndefinedIdentError: totel (did you mean 'total'?)
+UndefinedIdentError: result (a new variable is made with alloc result := ...)
+UndefinedIdentError: json (missing: import "std/json.omg" as json)
+KeyError: Basket has no field or method 'totl' (did you mean 'total'?)
+TypeError: a List has no field or method 'push' (it is written append(xs, value))
+```
+
+It is a guess: a name that differs only in capitals and `_`, or by one letter or
+two that have changed places. For names that nothing defines it stands behind the
+name in every kind of program, and `omg --check` says it as well. For
+fields, methods and keys only an error that nobody catches has it, from machine
+code and the interpreter; C and JavaScript give the error without it.
+
 ### `UndefinedIdentError: foo`
 
 The name `foo` was referenced but never bound.
@@ -285,17 +304,22 @@ them under "Adding a new builtin".
 
 ### `KeyError: "Key 'foo' not found"`
 
-You did `dict["foo"]` (or `dict.foo`) on a dict that doesn't have that key.
+You did `dict["foo"]` (or `dict.foo`) on a dict that doesn't have that key. For an
+object it is `KeyError: Shape has no field or method 'foo'`.
 
 If this happens during *code generation* (`omg --build` or `--emit-c`
 errors out with this), it usually means the back end doesn't recognize
 an instruction or builtin in the bytecode. Run `--disasm` to see what's
 there.
 
-### `TypeError: cannot order-compare these values`
+### `TypeError: a String and an Int have no order`
 
 `<`/`<=`/`>`/`>=` only work on numbers (any of int/float) and on string-vs-string.
 Comparing a string with a number, or any other type combination, errors.
+
+### `TypeError: an Int has no length and nothing to go through`
+
+`length(5)`, or `for x in 5`. A range is written `for i in 0..5`.
 
 ### `ZeroDivisionError`
 
