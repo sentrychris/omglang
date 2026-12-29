@@ -86,6 +86,7 @@ replaced it.
 | [83](0083-what-stays.md) | What stays from version to version, and how something goes away | accepted; what holds from 1.0 on is a proposal |
 | [84](0084-generators.md) | Generators: a proc with a `yield` hands out one value after the other, and a `for` ends it however it ends | accepted; built, tested |
 | [85](0085-defer.md) | `defer` does something when the block ends, whichever way | accepted; built, tested |
+| [86](0086-arguments-with-names.md) | `f(1, width: 3)`: an argument can name its parameter, whatever is called | accepted; built, tested |
 | [90](0090-a-place-is-a-line-and-a-column.md) | A place is a line and a column in one number, and each instruction has the place of what fails in it | accepted; built |
 | [91](0091-one-language-server.md) | One language server for every editor; VS Code carries it as JavaScript | accepted; built, tested in VS Code and Neovim |
 | [92](0092-the-debugger-on-every-system.md) | The debugger on every system: where machine code cannot be held, the bytecode interpreter runs the program | accepted; built, tested on Linux on x86-64, in Wine and in QEMU for ARM |
