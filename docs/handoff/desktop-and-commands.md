@@ -93,6 +93,12 @@ console disk. It does not exercise account creation.
   the request. There is no setuid bit, on purpose.
 - The shell ends a program by the property `_OMG_PROCESS`, which only the
   window server can write. Whoever could write it could have others ended.
+- What the settings change for the whole computer (clock, name, firewall, SSH) goes
+  through `omg-settings` as lines of JSON. A new page of that kind adds a request to
+  [`talk.omg`](../../tools/apps/settings/talk.omg), which checks it again, and asks
+  through the window's one `Asker`, so that the password is asked for once. Its test
+  is `tests/settings/computer_test.omg`: the same requests, done in a directory. Never
+  start `omg-settings --talk` as root on the computer that you develop on.
 - The kernel's own console belongs to root and asks nobody, so it takes no keys
   while `/bin/init` runs.
 
@@ -148,13 +154,11 @@ console disk. It does not exercise account creation.
 
 Most useful first. None of it is begun unless it says so.
 
-1. **Pages in the settings** for the date and its server, the firewall,
-   the name of the computer and SSH (G48).
-2. **Signatures in git**, through `gpg` or `ssh-keygen -Y` as programs of
+1. **Signatures in git**, through `gpg` or `ssh-keygen -Y` as programs of
    their own. Until then the settings that ask for them are ignored
    ([what else git lacks](../../tools/git/README.md)).
-3. **`git daemon` and `git shell`**, and a quarantine for what is pushed.
-4. A window for tasks at set times; `lex`, `yacc` and `m4`; more than one
+2. **`git daemon` and `git shell`**, and a quarantine for what is pushed.
+3. A window for tasks at set times; `lex`, `yacc` and `m4`; more than one
    window and colours in `vi`; notes and signing in PDF documents.
-5. The file manager could follow changes with inotify. The last step of an
+4. The file manager could follow changes with inotify. The last step of an
    archive, and counting in Disk space, still happen in the window.
