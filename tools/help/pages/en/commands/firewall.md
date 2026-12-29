@@ -30,4 +30,5 @@ Other computers in the house may reach a program that waits at port 8000:
 
 The rules are in `/etc/firewall`. While there is no such file, those in
 `/usr/lib/firewall` count: nobody gets in, but a ping from the same network is
-answered. See also [The network](../guides/network.md).
+answered. The page "Firewall" of the [settings](../programs/settings.md) shows and changes them
+too. See also [The network](../guides/network.md).
