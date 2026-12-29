@@ -94,6 +94,7 @@ an exponent (`1e-05`, `1e+20`), and `nan`, `inf`, `-inf`.
 
 ## Statements
 
+<!-- omg: part -->
 ```omg
 alloc x := 1            # declare a name (and give it a value)
 alloc [a, b] := [1, 2]  # destructuring declaration (nested patterns and `_` wildcard ok)
@@ -647,6 +648,7 @@ Rules and semantics:
 
 ## Modules
 
+<!-- omg: part -->
 ```omg
 import "geometry/shapes.omg" as shapes
 emit shapes.area(3)
@@ -697,31 +699,18 @@ package in such a folder itself, among its neighbours. `"packages/shapes"`
 is `packages/shapes/shapes.omg`, and `"packages/shapes/round"` is
 `packages/shapes/round.omg`. Nothing outside the project is searched.
 
-OMG ships 21 zero-dependency pure-OMG standard library modules:
+**Look into [the library on one page](../std/all.md) before you write a helper**: every proc of
+every module, with its parameters, their types and one sentence. Each module has
+[a page](../std/README.md) with examples that the tests run. In short:
 
-| Module | What it provides |
-| ------ | ---------------- |
-| `std/str` | `trim`, `trim_left`, `trim_right`, `split`, `split_lines`, `join`, `starts_with`, `ends_with`, `contains`, `count`, `replace`, `replace_all`, `to_upper`, `to_lower`, `capitalize`, `repeat`, `pad_left`, `pad_right`, `center`, `chars`, `reverse`, `index_of`, `last_index_of`, `is_space`, `is_digit`, `is_alpha`, `is_alnum`, `is_hex_digit` |
-| `std/list` | `map`, `filter`, `reduce`, `any`, `all`, `find`, `find_index`, `contains`, `index_of`, `count`, `copy`, `reverse`, `concat`, `flatten`, `chunk`, `zip`, `enumerate`, `take`, `drop`, `unique`, `range`, `sum`, `min_val`, `max_val`, stable O(N log N) `sort`/`sort_by`, `binary_search`, `group_by` |
-| `std/dict` | `keys`, `values`, `items`, `get`, `copy`, `merge`, `is_empty`, `from_items`, `filter`, `map_values`, `invert`, `pick`, `omit` |
-| `std/math` | Constants (`PI`, `TAU`, `E`, `SQRT2`, `LN2`, `LN10`), `min`, `max`, `clamp`, `sign`, `lerp`, `approx_eq`, `gcd`, `lcm`, `is_prime`, `factorial`, `deg_to_rad`, `rad_to_deg`, `hypot`, `exp`, `log2`, `log10`, `atan`, `atan2`, `asin`, `acos`, `mean`, `median`, `variance`, `stddev`, deterministic `make_rng(seed)` (xoshiro128++) |
-| `std/path` | Cross-platform POSIX/Windows `is_abs`, `normalize`, `join`, `join_all`, `dirname`, `basename`, `ext`, `stem`, `with_ext`, `split_parts` |
-| `std/files` | `walk(dir)`: every path below it, each directory before what is in it; `remove_tree(path)`: a file, a link or a directory with everything in it. Neither follows a link, and `remove_tree` cannot be led elsewhere by one that somebody puts in its way. `save(path, data)`: a file as a whole, a text or a byte list; whatever happens meanwhile, there is the new one or the old one, and once it returns the disk has it. Keeps the permissions, and replaces the file that a link leads to |
-| `std/test` | `suite(name)` returning a frozen test harness (`check`, `eq`, `ne`, `approx`, `raises`, `passed`, `failed`, `summary`, `finish`) |
-| `std/json` | RFC 8259 `parse`, `stringify`, `pretty` (full `\uXXXX` and UTF-16 surrogate pairs) |
-| `std/bytes` | `to_hex`, `from_hex`, RFC 4648 `base64_encode`/`base64_decode`, LE/BE `u16`/`u32`/`u64` pack/read/write, `equal`, `concat`, `find`, repeating-key `xor` |
-| `std/crypto` | FIPS 180-4 `sha256`/`sha256_hex`, RFC 2104 `hmac_sha256`/`hmac_sha256_hex`, IEEE `crc32`, `fnv1a_64`, `constant_time_eq` |
-| `std/csv` | RFC 4180 `parse`, `parse_with_delim`, `parse_dicts`, `parse_dicts_with_delim`, `stringify`, `stringify_with_delim` |
-| `std/regex` | Linear-time Thompson-NFA `compile`, `is_match`, `find`, `find_all`, `replace`, `replace_all`, `split` (immune to catastrophic backtracking) |
-| `std/cli` | Declarative CLI parser `make_parser(name, description)` returning `{flag, option, parse, help_text}` (`--long`, `-s`, bundled `-vf`, `--no-flag`, typed `"str"`/`"int"`/`"float"`, `--`, `-h`/`--help`) |
-| `std/heap` | Binary heap & priority queue `make_heap(cmp_fn)`, `make_min_heap()`, `make_max_heap()`, O(N log N) `heap_sort(xs)`, O(N log k) `nlargest(xs, k)` / `nsmallest(xs, k)` |
-| `std/set` | Insertion-ordered, cross-type-safe hash set `make()`, `from_list(xs)` with `add`, `remove`, `has`, `size`, `is_empty`, `clear`, `to_list`, `union`, `intersect`, `diff`, `sym_diff`, `is_subset`, `is_superset`, `is_disjoint` |
-| `std/url` | RFC 3986 URL & query codec: `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query`, `parse`, `format` (IPv6 literals, userinfo, ports, relative URLs) |
-| `std/time` | Dates and time zones. A moment is an Int, the ms of `time_ms()`; the last argument of nearly all is a zone: `""` (default) is where the computer is, `"UTC"`, `"Europe/Berlin"`, `"+05:30"`, a POSIX rule. `fields(ms, zone)` gives `{year, month, day, hour, minute, second, ms, weekday (0 is Sunday), yearday, offset, zone}`, `moment(fields, zone)` the way back, `date(y, m, d, zone)`; `format(ms, "%Y-%m-%d %H:%M", zone)`, `iso(ms, zone := "UTC")`, `parse(text, zone)` for ISO 8601, `parse_as(text, pattern, zone)`; `add(ms, {months: 1, days: -1}, zone)`, `days_between(from, to, zone)`, `start_of(ms, "week", zone)`, `week_of(ms, zone)`; `is_zone(name)`, `zone_names()`; `days_of(y, m, d)`, `date_of(days)`, `days_in(y, m)`, `is_leap(y)`; `SECOND` to `WEEK`, `MONTHS`, `DAYS`. A wrong date, text or zone raises a RuntimeError |
-| `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, arrays of tables `[[...]]`, dotted keys, inline tables, multiline & literal strings, Unicode escapes, radix integers, `inf` and `nan`). Dates and times raise ValueError |
-| `std/process` | `run(argv, options)` and `pipeline(commands, options)`: run programs, feed them `input`, and get `{code, codes, stdout, stderr, timed_out}`; options also `stdin`, `stdout`, `stderr`, `dir`, `env`, `user`, `timeout_ms`, `bytes`. Not in JavaScript |
-| `std/workers` | `map(work, items)` and `map_with(work, items, {workers, classes})`: what `[work(x) for x in items]` gives, made by copies of the program on all processors (one after the other on Windows and in JavaScript). What `work` changes stays in its copy; results are what `value_to_bytes` takes. An error is a RuntimeError `item N: ...`, for the first item that has one. `count()`: how many processors |
-| `std/ffi` | Native C FFI OOP wrappers: `Library` (`open`, `sym`, `call`, `bind` returning exact-arity 0–6 arg closures, `close`), `Buffer` (`from_bytes`, `from_cstr`, `read`, `write`, `bytes`, `cstr`, `free`), `Struct` / `StructInstance` (automatic 64-bit C ABI alignment & padding, inline arrays, `allocate`/`new`, `wrap`, `get`, `set`, `to_dict`, `free`), `Callback` (`Callback(sig, fn)` / `callback(sig, fn)` with `.ptr`, `.sig`, idempotent `.free()`), plus `sizeof`, `alignof`, `libc` |
+- `str`, `list`, `dict`, `set`, `heap`, `math`, `random`, `regex`, `bytes`
+- `files`, `path`, `cli`, `term` (colours, tables and questions), `process`, `test`
+- `time` (dates and zones; a moment is an Int, the milliseconds of `time_ms()`)
+- `json`, `csv`, `toml`, `url`, `crypto`
+- `ui` (programs with windows), `workers` (the same work on all processors), `ffi` (libraries in C)
+
+These pages are made from the comments in `std/`
+([how](../../tools/doc/README.md)). A new proc needs a comment there, and no line here.
 
 ## Errors
 
@@ -892,6 +881,7 @@ directories that others can write to, somebody can put a link where a
 directory was, and `file_remove("a/b/c")` then removes `c` somewhere else.
 `[folder, name]` leads nowhere else:
 
+<!-- omg: part -->
 ```omg
 alloc home := open_dir("/home/ada")
 for name in read_dir([home, "."]) {

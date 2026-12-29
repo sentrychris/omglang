@@ -34,6 +34,7 @@ Keep top-level code small: declare globals, define procs, call
 calls and closures that behave; top-level names are globals that every
 proc shares and that cannot be declared twice.
 
+<!-- omg: part -->
 ```omg
 ;;;omg
 # usage: omg main.omg FILE
@@ -73,114 +74,28 @@ proc main() {
 main()
 ```
 
-## Standard library and helpers
+## The library first
 
-OMG has no methods on built-in strings or lists (`list_join` and
-`str_find` are built in), so reach for the **20-module pure-OMG
-standard library** first (`import "std/<name>" as <alias>`, `.omg`
-optional):
-
-- Core & collections: `std/str`, `std/list`, `std/dict`, `std/set`,
-  `std/heap`
-- Math, paths, testing, CLI: `std/math`, `std/path`, `std/test`,
-  `std/cli`
-- Dates and time zones: `std/time`
-- Other programs: `std/process`
-- The same work for many items, on all processors: `std/workers`
-- Data formats & crypto: `std/json`, `std/toml`, `std/csv`, `std/url`,
-  `std/regex`, `std/bytes`, `std/crypto`
+OMG has no methods on texts or lists. What other languages have there is in
+`std/str`, `std/list` and `std/dict`, and a good deal more in the other modules.
+[The library on one page](../std/all.md) has every proc with its parameters and one
+sentence: look there before you write a helper.
 
 ```omg
-import "std/str" as str
-import "std/list" as list
 import "std/json" as json
+import "std/list" as list
+import "std/str" as str
 
 alloc words := "  alpha, beta, gamma  " |> str.trim |> str.split(", ")
 emit words |> list.reverse |> json.stringify   # ["gamma","beta","alpha"]
+emit list.sort_on(words, proc(w) { return length(w) })   # [beta, alpha, gamma]
 ```
 
-See the full module table in [language.md](language.md#standard-library-std).
-If you need a self-contained helper without `std/` (or are working
-inside `tools/` which uses `tools/lib/lib.omg`), here is the pattern for
-writing small utilities like `split`, `trim`, and `sort_by`:
+A proc passed as an argument (named, or an inline `proc(w) { ... }`) is called like any
+other. A top-level proc of the calling file can be passed into a module.
 
-```omg
-;;;omg
-# split("a,b,,c", ",") -> ["a", "b", "", "c"]
-proc split(s, sep) {
-    alloc out := []
-    alloc m := length(sep)
-    alloc start := 0
-    loop true {
-        alloc pos := str_find(s, sep, start)
-        if pos < 0 {
-            append(out, s[start:])
-            return out
-        }
-        append(out, s[start:pos])
-        start := pos + m
-    }
-}
-
-proc is_space(c) {
-    return c == " " or c == "\t" or c == "\n" or c == "\r"
-}
-
-proc trim(s) {
-    alloc a := 0
-    alloc b := length(s)
-    loop a < b and is_space(s[a]) {
-        a += 1
-    }
-    loop b > a and is_space(s[b - 1]) {
-        b -= 1
-    }
-    return s[a:b]
-}
-
-# Stable merge sort; less(a, b) says whether a goes before b.
-proc sort_by(xs, less) {
-    alloc n := length(xs)
-    if n <= 1 {
-        return xs[:]
-    }
-    alloc mid := n // 2
-    alloc left := sort_by(xs[:mid], less)
-    alloc right := sort_by(xs[mid:], less)
-    alloc out := []
-    alloc i := 0
-    alloc j := 0
-    loop i < length(left) and j < length(right) {
-        if less(right[j], left[i]) {
-            append(out, right[j])
-            j += 1
-        } else {
-            append(out, left[i])
-            i += 1
-        }
-    }
-    loop i < length(left) {
-        append(out, left[i])
-        i += 1
-    }
-    loop j < length(right) {
-        append(out, right[j])
-        j += 1
-    }
-    return out
-}
-
-proc lines_of(path) {
-    if not file_exists(path) {
-        return false
-    }
-    return split(read_file(path), "\n")
-}
-```
-
-A proc passed as an argument (`less` above — either a named proc or an
-inline `proc(a, b) { ... }`) is called like any other. A top-level
-proc of the calling file can be passed into a module.
+Programs in `tools/` import the library the same way. A program that several others are
+built from has its own helpers beside it, not in `std/`.
 
 ## Building strings
 
@@ -311,6 +226,7 @@ proc parse_port(text) {
 
 ## Input and output
 
+<!-- omg: part -->
 ```omg
 # every line of stdin
 loop true {
