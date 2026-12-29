@@ -3674,14 +3674,10 @@ static OmgDict *omg_dict_in(OmgDict *d, const char *key) {
     return i >= 0 && d->entries[i].val.tag == OMG_DICT ? d->entries[i].val.v.d : NULL;
 }
 
-/* Is `up` the class c, or one below it? */
+/* Is `up` the class c, or one below it? The class itself counts, not a copy of it. */
 static int omg_is_below(OmgDict *up, OmgDict *c) {
-    int id = omg_dict_find_n(c, "__id__", 6);
     for (int steps = 0; up && steps < 100000; up = omg_dict_in(up, "__parent__"), steps++) {
         if (up == c) return 1;
-        int its = omg_dict_find_n(up, "__id__", 6);
-        if (id >= 0 && its >= 0 && c->entries[id].val.tag == OMG_INT && up->entries[its].val.tag == OMG_INT
-            && c->entries[id].val.v.i == up->entries[its].val.v.i) return 1;
     }
     return 0;
 }

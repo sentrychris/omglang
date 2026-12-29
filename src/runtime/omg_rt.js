@@ -1399,10 +1399,10 @@ function omg_attr(base, name) {
 // there is `__static_types__`. __omg_gives of a class is the first of them. __omg_frozen of a
 // dict is `true`, or the one that whatever is stored into it has to fit.
 
-// Is `up` the class c, or one below it?
+// Is `up` the class c, or one below it? The class itself counts, not a copy of it.
 function _omg_is_below(up, c) {
     for (let steps = 0; up instanceof Map && steps < 100000; up = up.get('__parent__'), steps++) {
-        if (up === c || up.has('__id__') && up.get('__id__') === c.get('__id__')) return true;
+        if (up === c) return true;
     }
     return false;
 }
