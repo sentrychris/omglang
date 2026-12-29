@@ -22,14 +22,15 @@ fi
 # A site with nothing but a front page: head and foot come from there.
 WEB_SITE="$TMPDIR_TEST/site"
 mkdir -p "$WEB_SITE/learn"
-echo '<header class="nav"><a class="nav-link" href="learn/">Learn</a></header><main></main><footer class="footer">the foot</footer>' >"$WEB_SITE/index.html"
+echo '<header class="nav"><a class="nav-link" href="guide/">Learn</a></header><main></main><footer class="footer">the foot</footer>' >"$WEB_SITE/index.html"
 echo '<header class="nav">old</header><main>mine</main><footer class="footer">old</footer>' >"$WEB_SITE/learn/index.html"
 if (cd "$REPO_ROOT" && "$OMG_NATIVE" web/pages.omg "$WEB_SITE") >"$TMPDIR_TEST/web-pages.log" 2>&1; then
     pass "web/pages.omg makes the pages, and every link in them leads somewhere"
     if grep -q -r 'href="none' "$WEB_SITE/manual" ||
-       ! grep -q '<a class="nav-link" href="../learn/" aria-current="page">Learn</a>' "$WEB_SITE/learn/index.html" ||
+       ! grep -q '<a class="nav-link" href="../guide/" aria-current="page">Learn</a>' "$WEB_SITE/learn/index.html" ||
        ! grep -q '<main>mine</main><footer class="footer">the foot</footer>' "$WEB_SITE/learn/index.html" ||
-       ! grep -q 'href="../../learn/">Learn</a>' "$WEB_SITE/manual/language/index.html" ||
+       ! grep -q 'href="../../guide/">Learn</a>' "$WEB_SITE/manual/language/index.html" ||
+       ! grep -q '<pre class="code" data-omg data-try=";;;omg' "$WEB_SITE/library/str/index.html" ||
        ! grep -q '"to":"manual/language/#' "$WEB_SITE/assets/search.json"; then
         fail "the pages have the head and foot of the front page, and the search finds them" "$(head -c 400 "$WEB_SITE/learn/index.html")"
     else

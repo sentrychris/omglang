@@ -25,7 +25,7 @@ const s = serve(root, async () => {
       let l = '';
       for (let i = 0; i < 60; i++) {
         l = await st();
-        if (/done|error|fail|stop/i.test(l)) break;
+        if (/done|error|fail|stop|waiting/i.test(l)) break;
         await p.waitForTimeout(100);
       }
       if (
@@ -38,11 +38,11 @@ const s = serve(root, async () => {
       await p.waitForTimeout(200);
       for (let i = 0; i < 80; i++) {
         l = await st();
-        if (/done|error|fail/i.test(l)) break;
+        if (/done|error|fail|waiting/i.test(l)) break;
         await p.waitForTimeout(100);
       }
       const out = await p.locator('#pane-output').textContent();
-      if (/Error|Traceback/.test(out) || !/done/.test(l) || !out.trim())
+      if (/Error|Traceback/.test(out) || !/done|waiting/.test(l) || !out.trim())
         res.push(t + ' [' + l + '] ' + (out.match(/.*Error.*/) || [out.slice(0, 80)])[0]);
     }
     console.log(
