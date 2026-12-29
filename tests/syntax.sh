@@ -670,6 +670,24 @@ SyntaxError: function 'some' expects 1 to 2 arguments, got 0 on line 8 in FILE
 SyntaxError: function 'raise' expects 0 to 2 arguments, got 3 on line 9 in FILE
   9:1 | raise(\"a\", \"b\", \"c\")
       | ^^^^^"
+# An object that is made, also of a class that stands further down, and `super.init`. Not where the class above
+# is what an expression gives, where the name gets another value, and where a parameter has it.
+names "objects that are made with a wrong number of arguments" 'proc make() { return [Dog("a"), Cub()] }\nclass Animal { proc init(name, legs := 4) { self.name := name } }\nclass Dog extends Animal { proc init() { super.init() } }\nclass Cub extends Animal { static proc of(n) { return Cub(n, 4, 5) } }\nclass Odd extends (make == none ? Dog : Animal) { }\nclass Plain { }\nclass Given { }\nGiven := Animal\nif false { Plain(1) }\nproc f(Plain) { class Dog { proc init(a, b, c) { } } return [Plain(1), Dog(1, 2, 3)] }\nemit [Odd("a").name, Given("b").name, [Plain][0](1), f(length)]\n' \
+"SyntaxError: function 'Dog' expects 0 arguments, got 1 on line 1 in FILE
+  1:23 | proc make() { return [Dog(\"a\"), Cub()] }
+       |                       ^^^
+SyntaxError: function 'Cub' expects 1 to 2 arguments, got 0 on line 1 in FILE
+  1:33 | proc make() { return [Dog(\"a\"), Cub()] }
+       |                                 ^^^
+SyntaxError: function 'super.init' expects 1 to 2 arguments, got 0 on line 3 in FILE
+  3:48 | class Dog extends Animal { proc init() { super.init() } }
+       |                                                ^^^^
+SyntaxError: function 'Cub' expects 1 to 2 arguments, got 3 on line 4 in FILE
+  4:55 | class Cub extends Animal { static proc of(n) { return Cub(n, 4, 5) } }
+       |                                                       ^^^
+SyntaxError: function 'Plain' expects 0 arguments, got 1 on line 9 in FILE
+  9:12 | if false { Plain(1) }
+       |            ^^^^^"
 names "a builtin that is not called" 'try { emit 1 / 0 } except e {\n    raise\n}\nproc f(raise) { raise }\nexit\n' \
 "UndefinedIdentError: raise (it is called like a proc: 'raise(\"ValueError\", \"what went wrong\")', or 'raise()' for the same error once more) on line 2 in FILE
   2:5 |     raise
