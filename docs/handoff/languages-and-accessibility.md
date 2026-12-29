@@ -16,7 +16,7 @@ what the guides do not say.
 | Texts, dates, sorting in 18 languages besides English | `tools/lang/README.md` | [26](../adr/0026-the-desktop-in-other-languages.md) | `lang` |
 | Help pages, `man`, F1 | `tools/help/README.md` | | `help` |
 | Reading scans | `tools/ocr/README.md` | [66](../adr/0066-reading-scans.md) | `ocr`, `scan`, `documents` |
-| Packages, `omg-pkg`, Software | `docs/13-packages.md` | [11](../adr/0011-packages.md), [46](../adr/0046-programs-for-everybody.md) | `pkg`, `software` |
+| Packages, `omg-pkg`, Software | `docs/13-packages.md`, `docs/14-keeping-a-list.md` | [11](../adr/0011-packages.md), [46](../adr/0046-programs-for-everybody.md), [81](../adr/0081-packages-for-everybody.md) | `pkg`, `software`; `tests/pkg/web.sh` by hand |
 
 ## What a new program with a window has to do
 
@@ -126,6 +126,13 @@ display or a screen reader every day, and one reader for each language.
   fixed directory to get the same bytes. For everybody that is
   `/var/cache/omg/packages/build`. Changing `archive.pack` or
   `tools/lib/deflate.omg` changes the hashes of newly packed archives.
+- The content hash in `omg.lock`, `releases/` of a list and authors' signatures is
+  that of the uncompressed archive, so `deflate.omg` may change. The order and the headers in
+  `archive.packed` may not: every signature would be wrong.
+- What a new builtin can reach has to go into `BY` or `HARMLESS` in `tools/pkg/reach.omg`.
+  Until then it counts as able to do anything, and `tests/pkg/parts.omg` fails.
+- The public list of packages is prepared and not set up (2026-12-29). That needs an account, and keys that only
+  its owner has: [the steps](../14-keeping-a-list.md#setting-one-up). Its two workflows have never run on GitHub.
 - [OMGFS 3](../../tools/os/OMGFS.md) allows 255 bytes in a name.
   [Packages](../../tools/pkg/names.omg) keep their own limits of 40 bytes
   for a package or program and 56 for each part of a path.

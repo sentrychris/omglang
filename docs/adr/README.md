@@ -79,6 +79,7 @@ replaced it.
 | [72](0072-several-programs-in-one-file.md) | Several programs in one file, which looks at its name | accepted; built, tested |
 | [85](0085-defer.md) | `defer` does something when the block ends, whichever way | accepted; built, tested |
 | [93](0093-kinds-of-errors-have-parts.md) | A kind of error can have parts, and errors of the system say what they are | accepted; the compiler has it, the runtimes follow |
+| [81](0081-packages-for-everybody.md) | Packages for everybody: Git repositories, and a list that needs no server | accepted; built, tested; the list is not set up |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

@@ -304,9 +304,12 @@ Things to know before changing it:
 
 ## Packages: `tools/pkg/`
 
-`omg-pkg`: packages for projects, and programs to install. The guide is
-[`docs/13-packages.md`](../13-packages.md), the reasons are in
-[decision record 11](../adr/0011-packages.md).
+`omg-pkg`: packages for projects, and programs to install; `omg-index`: a
+public list of packages. The guides are
+[`docs/13-packages.md`](../13-packages.md) and
+[`docs/14-keeping-a-list.md`](../14-keeping-a-list.md), the reasons are in the
+decision records [11](../adr/0011-packages.md) and
+[81](../adr/0081-packages-for-everybody.md).
 
 | File | What it does |
 | ---- | ------------ |
@@ -316,6 +319,11 @@ Things to know before changing it:
 | `archive.omg` | packing, and reading archives that nobody vouches for |
 | `signify.omg`, `../lib/ed25519.omg` | keys and signed files as OpenBSD's `signify` has them |
 | `source.omg`, `publish.omg` | using a source, and running one |
+| `git.omg`, `repos.omg` | reading a Git repository over https, and packages that are one |
+| `reach.omg` | what the code of a package can do outside of the program |
+| `author.omg`, `submit.omg` | what authors sign; `publish` and `withdraw` for a public list |
+| `alike.omg` | names that can be taken for others |
+| `index.omg`, `keep.omg`, `pages.omg`, `list/` | `omg-index`: checking what people send, signing, the pages to look through, the files of a new list |
 | `resolve.omg`, `project.omg` | which versions; `omg.lock` and `packages/` |
 | `programs.omg` | installing, upgrading, taking away |
 
@@ -324,11 +332,14 @@ Things to know before changing it:
 - Nothing that somebody made is overwritten. What `omg-pkg` put there it
   knows by its hash (`packages/NAME/.omg-package`,
   `share/omg-pkg/NAME.toml`).
+- What is fetched from a stranger has a limit before it is unpacked: bytes,
+  files, depth. A new way in needs one, too.
 - An archive is the same bytes for the same files, forever: published
   hashes depend on it. A change in `archive.pack` or in
   `tools/lib/deflate.omg` gives other hashes to what is packed from then
   on, so `publish` of an unchanged version would be refused.
-- Suite: `tests/run.sh pkg`.
+- Suite: `tests/run.sh pkg`. `tests/pkg/web.sh` does the same with real
+  repositories on the internet, and is not part of any run.
 
 ## Drawing library: `tools/draw/`
 

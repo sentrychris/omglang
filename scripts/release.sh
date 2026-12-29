@@ -1,7 +1,7 @@
 #!/bin/bash
 # Make the files of a release in dist/, from the last commit:
 #
-#   omg-VERSION-linux-x64.tar.gz      omg for Linux on x86-64
+#   omg-VERSION-linux-x64.tar.gz      omg and omg-pkg for Linux on x86-64
 #   omg-VERSION-linux-arm64.tar.gz    omg for Linux on 64-bit ARM
 #   omg-VERSION-macos-arm64.tar.gz    omg for macOS on Apple's processors
 #   omg-VERSION-windows-x64.zip       omg.exe for Windows on x86-64
@@ -83,14 +83,27 @@ bin/omg --build src/omg.omg "$WORK/omg-arm64" --target linux-arm64
 # Its name is part of its signature.
 mkdir "$WORK/macos"
 bin/omg --build src/omg.omg "$WORK/macos/omg" --target macos-arm64
+echo "== omg-pkg"
+mkdir "$WORK/pkg"
+for system in linux-x64 linux-arm64 macos-arm64 windows-x64; do
+    mkdir "$WORK/pkg/$system"
+    case "$system" in windows-*) name=omg-pkg.exe ;; *) name=omg-pkg ;; esac
+    bin/omg --build tools/pkg/pkg.omg "$WORK/pkg/$system/$name" --target "$system"
+done
+# Where omg itself is made from C, omg-pkg is bytecode, which any omg runs.
+mkdir "$WORK/pkg/c"
+bin/omg --compile tools/pkg/pkg.omg "$WORK/pkg/c/omg-pkg.omgb"
+printf '#!/bin/sh\nhere=$(dirname "$0")\nexec "$here/omg" "$here/omg-pkg.omgb" "$@"\n' > "$WORK/pkg/c/omg-pkg"
+chmod +x "$WORK/pkg/c/omg-pkg"
 
 # What every archive of omg holds beside omg itself: it reads these from
 # the folder it is in.
-# folder NAME: start one, and print its path.
+# folder SYSTEM: start one, and print its path.
 folder() {
-    local dir="$WORK/$1"
+    local dir="$WORK/omg-$VERSION-$1"
     mkdir -p "$dir/bin"
     cp -R bin/std bin/x64 bin/omg_rt.h bin/raw_rt.h bin/omg_rt.js "$dir/bin/"
+    cp "$WORK/pkg/$1/"* tools/pkg/packages.toml "$dir/bin/"
     cp -R examples "$dir/"
     cp LICENSE CHANGELOG.md "$dir/"
     echo "$dir"
@@ -102,7 +115,8 @@ readme() {
 # OMG $VERSION
 
 OMG is a small programming language. This folder has \`omg\`, which runs
-programs, builds them into executables and is the whole toolchain.
+programs, builds them into executables and is the whole toolchain, and
+\`omg-pkg\`, which gets packages that others have written.
 
 $2
 
@@ -114,6 +128,7 @@ omg examples/hello_world.omg            # run a program
 omg --build examples/hello_world.omg hello   # make it an executable
 omg                                     # try things out line by line
 omg --help
+omg-pkg --help                          # packages for your projects
 \`\`\`
 
 - The manual: <$WEB/tree/v$VERSION/docs>
@@ -139,7 +154,7 @@ pack_zip() {
 # its README.
 unix() {
     local dir
-    dir=$(folder "omg-$VERSION-$1")
+    dir=$(folder "$1")
     cp "$2" "$dir/bin/omg"
     chmod +x "$dir/bin/omg"
     readme "$dir" "Nothing has to be installed. Put \`bin\` on your PATH:
@@ -162,11 +177,11 @@ macOS does not start programs that a browser has downloaded unless Apple knows
 who made them. This tells it that you want this one:
 
 \`\`\`sh
-xattr -d com.apple.quarantine bin/omg
+xattr -d com.apple.quarantine bin/omg bin/omg-pkg
 \`\`\`"
 
 echo "== Windows x86-64"
-dir=$(folder "omg-$VERSION-windows-x64")
+dir=$(folder windows-x64)
 cp bin/omg.exe "$dir/bin/omg.exe"
 readme "$dir" "Nothing has to be installed. Put \`bin\` on your PATH, in PowerShell:
 
@@ -176,7 +191,7 @@ readme "$dir" "Nothing has to be installed. Put \`bin\` on your PATH, in PowerSh
 pack_zip "omg-$VERSION-windows-x64"
 
 echo "== C source, for other systems"
-dir=$(folder "omg-$VERSION-c")
+dir=$(folder c)
 cp "$WORK/omg.c" "$dir/omg.c"
 readme "$dir" "Here it is one C file, for other systems with a C compiler.
 Compile it once, which takes a few minutes, and put \`bin\` on your PATH:
