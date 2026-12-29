@@ -162,6 +162,8 @@ back end does not cover, and a second opinion on it where it does.
 `CC` names another compiler and `CFLAGS` more options for it, behind the
 `-O3` it always gets: `CC=clang CFLAGS="-O1 -g" omg --build calc.omg calc --target c`. With
 `-O0` procs that call each other at their end without limit run out of stack.
+gcc from version 10 on shares a program of some size among all processors, if `make`
+is there too (`-flto=auto`; `CFLAGS=-fno-lto` does without).
 
 ## Standard library imports
 
@@ -319,12 +321,13 @@ toolchain out as one C file, copy it over, and compile it:
 
 ```sh
 bin/omg --emit-c src/omg.omg omg.c       # on Linux or Windows
-cc -O3 -w omg.c -o bin/omg -lm           # on the other system
+cc -O3 -flto=auto -w omg.c -o bin/omg -lm # on the other system
 scripts/build.sh                         # from now on it rebuilds itself
 ```
 
-The second line takes about a quarter of an hour with gcc 13. With `-O1` it
-is done in a third of the time, and `omg` is about a tenth slower.
+The second line takes a minute and a half with gcc 13 and `make` on four processors.
+Leave out `-flto=auto` for clang and for gcc before version 10: gcc 13 takes six minutes
+that way.
 
 The file has no dependencies beyond the C library. CI tries exactly
 this on macOS, and keeps the `omg.c` it wrote as an artifact

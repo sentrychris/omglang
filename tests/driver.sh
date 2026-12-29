@@ -469,6 +469,18 @@ square(7) = 49" \
         chmod +x "$TMPDIR_TEST/my-cc"
         CC="$TMPDIR_TEST/my-cc -DONE" CFLAGS=" -O0  -DTWO=2" "$OMG_NATIVE" --build "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-mycc" --target c >/dev/null 2>&1
         assert_contains "CC and CFLAGS choose the compiler and its options" "-DONE -O3 -foptimize-sibling-calls -w -O0 -DTWO=2 /" "$(cat "$TMPDIR_TEST/cc-args" 2>/dev/null)"
+        # A large program is shared among the processors, where gcc can do that.
+        printf ';;;omg\nalloc long := "%s"\nemit length(long)\n' "$(printf 'x%.0s' {1..150000})" > "$TMPDIR_TEST/large.omg"
+        gcc_version=$(printf '#ifndef __clang__\n__GNUC__\n#endif\n' | "$(omg_c_compiler)" -E -P - 2>/dev/null | tr -d '[:space:]')
+        case "$gcc_version" in
+            1[0-9] | [2-9][0-9]) if command -v make >/dev/null; then shared_as="-flto=auto -O3"; else shared_as="-O3"; fi ;;
+            *) shared_as="-O3" ;;
+        esac
+        for large_flags in "" "-O0"; do
+            CC="$TMPDIR_TEST/my-cc" CFLAGS="$large_flags" "$OMG_NATIVE" --build "$TMPDIR_TEST/large.omg" "$TMPDIR_TEST/large" --target c >/dev/null 2>&1
+            assert_eq "a large program with CFLAGS=\"$large_flags\"" "150000 $([ -z "$large_flags" ] && echo "$shared_as" || echo "-O3") -foptimize-sibling-calls" \
+                "$("$TMPDIR_TEST/large" 2>&1) $(sed 's/-foptimize-sibling-calls.*/-foptimize-sibling-calls/' "$TMPDIR_TEST/cc-args" 2>/dev/null)"
+        done
         assert_contains "a CC that is not there is named" "no \`no-such-cc\` on PATH" \
             "$(CC=no-such-cc "$OMG_NATIVE" --build "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-nocc" --target c 2>&1)"
     fi
