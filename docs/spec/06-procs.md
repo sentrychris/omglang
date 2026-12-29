@@ -73,6 +73,134 @@ alloc ten := adder(10)
 emit [five(1), ten(1)]          # [6, 11]
 ```
 
+**[procs.generator]** A proc with a `yield` in its own block, wherever that stands in it, is a generator proc. A call gives values to its parameters and tests their types, and carries out nothing of the block. It gives a new object of the class `Generator`, which every file knows without an import; a name that the program declares comes first.
+
+```omg
+;;;omg
+proc count(to: Int) {
+    emit "begins"
+    for i in 0..to { yield i }
+}
+alloc g := count(2)
+emit g is Generator
+emit g.next()
+count("two")                    # TypeError
+```
+
+```output
+true
+begins
+0
+```
+
+**[procs.yield]** `yield e` gives the value of `e` to whoever asked the generator, which stands still there until it is asked again. `return` and the end of the block end it. `return e` in a generator proc, and a `yield` outside of all procs or in an `init`, is a SyntaxError.
+
+```omg
+;;;omg
+proc some(n) {
+    yield "a"
+    if n == 1 { return }
+    yield "b"
+}
+emit [[*some(1)], [*some(2)]]           # [[a], [a, b]]
+```
+
+```omg
+;;;omg
+proc both() { yield 1 return 2 }        # SyntaxError
+```
+
+**[procs.next]** `g.next()` runs the generator on to its next `yield` and gives that value. Once the generator has ended it gives `none`, and `g.next(v)` gives `v`. An error in the block comes out here and ends the generator. Asked by its own block, it raises a RuntimeError.
+
+```omg
+;;;omg
+proc one() { yield 1 }
+alloc g := one()
+emit [g.next(), g.next("over"), g.next("over")]         # [1, over, over]
+proc bad() { yield 1 raise("ValueError", "no") }
+alloc b := bad()
+b.next()
+try { b.next() } except err { emit err }                # ValueError: no
+emit b.next("over")                                     # over
+alloc me := none
+proc itself() { yield me.next() }
+me := itself()
+me.next()                                               # RuntimeError
+```
+
+**[procs.generator-for]** `for` asks a generator for one value for each turn, and `for i, x in g` counts them from 0. However the loop ends, the generator ends with it, as by `g.close()`; a value behind `return` is worked out before.
+
+```omg
+;;;omg
+proc count() {
+    alloc n := 0
+    loop true {
+        n += 1
+        yield n
+    }
+}
+for i, x in count() {
+    if x == 3 { break }
+    emit [i, x]
+}
+```
+
+```output
+[0, 1]
+[1, 2]
+```
+
+**[procs.close]** `g.close()` ends the generator. If it stands at a `yield`, that raises a `CancelledError`, so that `finally` and `defer` are carried out. This error goes no further than `close()`; another one that comes out of the block does, in place of one that is under way. A `yield` on this way out is a RuntimeError. Closed once more, or before its block has begun, nothing happens.
+
+```omg
+;;;omg
+proc open() {
+    try { yield 1 } finally { emit "closed" }
+}
+for x in open() { break }                               # closed
+alloc g := open()
+g.close()
+g.close()
+proc stubborn() {
+    try { yield 1 } finally { yield 2 }
+}
+for x in stubborn() { break }                           # RuntimeError
+```
+
+**[procs.generator-once]** A `for`, a comprehension, `[*g]`, `x in g` and `close()` each have the generator for good. Going through it once more is a ValueError. After `next()` they get what is left.
+
+```omg
+;;;omg
+proc three() { yield 1 yield 2 yield 3 }
+alloc g := three()
+g.next()
+emit [x * 10 for x in g]                                # [20, 30]
+for x in g { emit x }                                   # ValueError
+```
+
+**[procs.generator-all]** Comprehensions and `[*g]` ask for all values first. `x in g` asks until one is equal, and closes the generator.
+
+```omg
+;;;omg
+proc two() {
+    yield 1
+    emit "between"
+    yield 2
+}
+emit 1 in two()
+emit [*two()]
+```
+
+```output
+true
+between
+[1, 2]
+```
+
+**[procs.generator-left]** When a generator that has not ended is held by nobody any more, nothing of its block is carried out, no `finally` either.
+
+Not tested: that something does not happen, at a time that is [left open](11-memory.md).
+
 **[procs.tail]** `return f(x)` for a proc of the top level, outside of a `try` and a `defer`, takes no more room however often it goes on like that. Not in [JavaScript](13-differences.md).
 
 <!-- omg: not in JavaScript -->

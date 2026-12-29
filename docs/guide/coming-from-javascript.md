@@ -35,6 +35,7 @@ Take Five: 5.4
 | `while (c) { }` | `loop c { }` |
 | `for (let i = 0; i < 5; i++) { }` | `for i in 0..5 { }` |
 | `for (const x of xs) { }` | `for x in xs { }` |
+| `function* f() { yield 1 }`, `g.next().value` | `proc f() { yield 1 }`, `g.next()`, which is `none` at the end |
 | `for (const [k, v] of Object.entries(o)) { }` | `for k, v in o { }` |
 | `switch (x) { case 1: ...; break; default: ... }` | `match x { case 1 { ... } else { ... } }` |
 | `!a`, `a && b`, `a \|\| b` | `not a`, `a and b`, `a or b` |

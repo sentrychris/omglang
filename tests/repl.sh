@@ -410,6 +410,38 @@ assert_contains "an empty line ends it" "Expected 'except' or 'finally' after 't
 
 quit')"
 
+section "REPL: procs with a yield"
+
+# What was compiled before the first `yield` goes through a generator too.
+assert_eq "a generator across turns" "0
+3
+2
+true
+[0, 1]
+[4]
+true
+9" \
+    "$(run_repl 'proc total(xs) { alloc n := 0 for x in xs { n += x } return n }
+proc up(n) { for i in 0..n { yield i } }
+alloc g := up(3)
+g.next()
+total(g)
+total([1, 1])
+g is Generator
+[*up(2)]
+proc up(n) { yield n }
+[*up(4)]
+4 in up(4)
+alloc Generator := 9
+Generator
+quit')"
+assert_contains "and one that has been gone through" "ValueError: this generator has been gone through already" \
+    "$(run_repl 'proc one() { yield 1 }
+alloc g := one()
+[*g]
+for x in g { x }
+quit')"
+
 section "REPL: at a terminal"
 
 # Windows has no terminals that a program can make: there the keys are tested alone.
