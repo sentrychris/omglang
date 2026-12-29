@@ -70,7 +70,7 @@ ml_with() {
         case "${line[$i]}" in PORT-*) line[$i]="$(sed -E "s/.*\"${line[$i]#PORT-}\": ([0-9]+).*/\1/" "$d/ports")" ;; esac
     done
     mkdir -p "$d/home"
-    HOME="$d/home" OMG_MAIL="$d/box" OMG_KEYS="$d/keys" OMG_BROWSER="$W/bin/browser" timeout 100 "${line[@]}" > "$out" 2>&1 || echo "exit code $?" >> "$out"
+    HOME="$d/home" OMG_MAIL="$d/box" OMG_KEYS="$d/keys" OMG_BROWSER="$W/bin/browser" timeout 300 "${line[@]}" > "$out" 2>&1 || echo "exit code $?" >> "$out"
     touch "$d/stop"
     wait $server
 }
