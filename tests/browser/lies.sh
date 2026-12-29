@@ -113,7 +113,9 @@ http://one.test/page/lies/steps.html
 going back leads to the address that was there before
 and an answer that never comes takes nobody away from there, nor one that leads elsewhere
 a page that ends itself does not take the place of another one in the history
-http://one.test/page/lies/steps.html
+http://one.test/page/%E2%80%AEmoc.knab
+a page cannot write its address so that it looks like another, nor lead somewhere to have that above it
+http://one.test/page/%E2%80%AEmoc.knab
 a frame that the user has not touched gets no key, no window and no clipboard
 given
 after a click there it does
