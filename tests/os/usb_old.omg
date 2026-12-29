@@ -51,7 +51,15 @@ proc get32(at) {
     return __peek32(at)
 }
 
+# The driver stands still for some milliseconds, whatever it is doing.
+proc late() {
+    alloc until := now + pick(8000)
+    loop now < until { step() }
+    return 0
+}
+
 proc set32(at, v) {
+    if tardy != 0 and in_step == 0 and pick(200) == 0 { late() }
     if pick(quick) == 0 { step() }
     if at >= regs and at < regs + PAGE_SIZE { return reg_write(at - regs, v) }
     __poke32(at, v)
@@ -215,6 +223,8 @@ alloc Pipe := __layout({
     met: 8,                                 # and of the packet that the device had last
     before: 8, before_at: 8,                # what was told last, and when that was moved
     tiny: 8,                                # so many since then were too short for a number
+    heard: 8, told: 8,                      # bytes to the device, and what is said about them
+    dry: 4,                                 # it has to be said that nothing is left
     times: 8                                # when each of the last 256 packets was moved
 })
 alloc PIPES            := 8               # each device
@@ -258,7 +268,9 @@ alloc total_stops      := 0
 alloc total_refused    := 0
 alloc total_timed      := 0               # packets with a time
 alloc total_gaps       := 0
+alloc total_missed     := 0
 alloc beats            := 0               # the controller's time from the start on
+alloc tardy            := 0               # the driver may be too late
 alloc slowly           := 0               # steps in a millisecond, so that a driver can be in time
 alloc lull             := 0
 
@@ -432,6 +444,7 @@ proc timed(address, end, pid, most) {
     if talk { show(pid == PID_IN ? "TIMED IN from" : "TIMED OUT to", address * 100 + end) }
     if pid == PID_OUT {
         if wire_len > full { wrong("more than can be sent in one interval") }
+        p.heard += wire_len
         if lost or wire_len < 4 { return R_ACK }
         n := __peek32(wire)
         if n <= p.met { wrong("a packet with a time comes twice, or too late") }
@@ -816,6 +829,9 @@ proc eh_fast_packet() {
         } else {
             state := (state & ~0x0FFF0000) | 0x10000000 | (pick(200) << 16)
         }
+    } elif pick(2) {
+        # Nobody has promised that this stays when a packet goes out.
+        state := (state & ~0x0FFF0000) | (pick(200) << 16)
     }
     return __poke32(spot, state)
 }
@@ -871,7 +887,10 @@ proc eh_split_packet() {
         } elif (parts & 7) != max2(__udiv(left + 187, 188), 1) or ((parts >> 3) == 0) != ((parts & 7) == 1) {
             wrong("the parts of a packet do not add up")
         }
-        if ((mask & 0xFF) >> eighth) != (1 << (parts & 7)) - 1 { wrong("the parts of a packet have the wrong eighths") }
+        if ((mask & 0xFF) >> eighth) != (1 << (parts & 7)) - 1 {
+            # A driver that is late can put it there in the middle of its millisecond.
+            return tardy ? 0 : wrong("the parts of a packet have the wrong eighths")
+        }
         alloc n := min2(left, 188)
         eh_split_buffer(n, 0)
         hub_take(address, end, parts >> 3, n)
@@ -881,7 +900,7 @@ proc eh_split_packet() {
         if left == 0 { state := state & ~0x80 }
         __poke32(eh_row_copy + 20, (__peek32(eh_row_copy + 20) & ~31) | parts)
     } elif (state & 2) == 0 {
-        if ((mask >> eighth) & 1) == 0 { return wrong("the hub is asked before it was told to begin") }
+        if ((mask >> eighth) & 1) == 0 { return tardy ? 0 : wrong("the hub is asked before it was told to begin") }
         hub_begin(address, end, left)
         state := state | 2
     } else {
@@ -2092,6 +2111,7 @@ proc ask_timed(p) {
         m.page := dma_alloc(m.pages * PAGE_SIZE)
     }
     alloc flags := hal_irq_save()
+    if p.first == 0 and p.dry { wrong("nobody has said that nothing is left") }
     p.newest += 1
     m.from := p.newest
     if p.inward == 0 and m.bytes > 0 {
@@ -2141,6 +2161,7 @@ proc news_timed(p, trb, cc, left) {
     alloc d := p.dev
     if trb == 0 {
         if cc != (p.inward ? CC_FULL : CC_DRY) { wrong("news without a record") }
+        p.dry := 0
         return 0
     }
     alloc m := Move(p.first)
@@ -2160,8 +2181,9 @@ proc news_timed(p, trb, cc, left) {
     alloc got := before + size - left
     if cc != CC_OK and cc != CC_SHORT {
         total_errors += 1
+        if cc == CC_MISSED { total_missed += 1 }
         if got != 0 { wrong("a packet has failed, and brought something") }
-        if cc != CC_LOST or (rough == 0 and d.there) {
+        if cc != CC_LOST and (cc != CC_MISSED or tardy == 0) or (rough == 0 and d.there and tardy == 0) {
             wrong("a packet with a time fails for nothing")
             show("of kind", cc)
             show("  every", p.every)
@@ -2171,6 +2193,7 @@ proc news_timed(p, trb, cc, left) {
     } else {
         if (cc == CC_SHORT) != (got < m.bytes) { wrong("it is not said that less has come") }
         if p.inward == 0 and got < m.bytes { wrong("a packet to the device was not sent as a whole") }
+        if p.inward == 0 { p.told += got }
         alloc n := m.from
         if p.inward and got >= 4 {
             n := 0
@@ -2198,7 +2221,10 @@ proc news_timed(p, trb, cc, left) {
         total_timed += 1
     }
     p.first := m.next
-    if p.first == 0 { p.last := 0 }
+    if p.first == 0 {
+        p.last := 0
+        p.dry := 1
+    }
     move_free(m)
     if pick(8) == 0 { bell(p) }
     return 0
@@ -2218,7 +2244,7 @@ proc on_time(p, m, n) {
         if (at >> fine) > (right >> fine) {
             # That may be when it was not there in time.
             total_gaps += 1
-            if m.rung and right - p.step * (m.from - p.before - 1) > m.beat + 5 * ms + p.step {
+            if tardy == 0 and m.rung and right - p.step * (m.from - p.before - 1) > m.beat + 5 * ms + p.step {
                 wrong("a packet with a time comes too late")
                 show("  every", p.every)
                 show("  right", right)
@@ -2244,7 +2270,11 @@ proc stop_timed(p) {
     usb_sleep(1 + pick(2))
     if p.since != quiet { wrong("an endpoint is not still after it has stopped") }
     alloc m := Move(p.first)
-    if rough == 0 and d.there and p.inward == 0 and m != 0 and p.met >= m.from { wrong("a packet with a time was moved, and nobody says so") }
+    p.dry := 0
+    if rough == 0 and d.there and p.inward == 0 {
+        if m != 0 and p.met >= m.from { wrong("a packet with a time was moved, and nobody says so") }
+        if p.heard != p.told { wrong("the device has got more or less than it is said") }
+    }
     if rough == 0 and d.there and p.inward and p.met != p.past + p.tiny { wrong("a packet from the device was fetched, and nobody says so") }
     if pick(2) {
         forget_moves(p)
@@ -2648,6 +2678,7 @@ proc round(n) {
     quick := 2 + pick(20)
     with_time := pick(2)
     slowly := 0
+    tardy := 0
     lull := 0
     hub_free := 0
     hub_ms := -1
@@ -2726,6 +2757,8 @@ proc round(n) {
     }
 
     if with_time {
+        # Now and then the driver comes too late.
+        tardy := pick(6) == 0
         slowly := 150
         quick := 8 + pick(20)
     }
@@ -2858,6 +2891,8 @@ proc main(stack) {
     put_int(total_timed)
     put(" gaps ")
     put_int(total_gaps)
+    put(" missed ")
+    put_int(total_missed)
     put("\nrounds ")
     put_int(n)
     put(" faults ")
