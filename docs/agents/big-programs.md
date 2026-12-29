@@ -605,7 +605,7 @@ they are cut like that.
 
 - **Never near an account of a person**, as with mail. `sync_test.omg` runs against any server of your own; Radicale and Xandikos come
   with `pip`, SabreDAV with `composer`.
-- Read the RFC before you change a rule: 5545 (events), 5546 and 6047 (invitations), 6350 (cards), 4791, 6352 and 6578 (servers).
+- Read the RFC before you change a rule: 5545 (events), 5546 and 6047 (invitations), 6350 (cards), 4791, 6352 and 6578 (servers), 6638 (the times of others).
   `tests/calendar/compare.py` says where two other programs see it otherwise.
 - A change is made in the lines of a file (`ical.set`, `card.with`). A new file made out of our fields would lose what others have
   put there.

@@ -13,6 +13,12 @@ server can do besides:
   mark       no getctag and no sync-token among the properties
   multiget   no REPORT for several events, so each has to be asked for
   digest     Basic instead of Digest
+  outbox     nobody can ask when others have time (RFC 6638)
+
+FOLDER/busy says when others have no time, with lines such as "bo@example.org
+BUSY-TENTATIVE 20270310T090000Z/PT1H,20270310T120000Z/20270310T130000Z". Whoever has no line in it is
+not known here, and "bo@example.org FREE" has time for everything. FOLDER/outbox is another address
+at which to ask for that, and FOLDER/lead one to which such a question is sent on.
 
 A test can also write FOLDER/fail while it runs, with lines such as "GET /ada/cal/two 500":
 questions of this kind for addresses with this in them get this answer, and so does an event
@@ -53,8 +59,8 @@ SHORT = {v: k for k, v in NS.items()}
 
 
 class Collection:
-    def __init__(self, kind, name, color=""):
-        self.kind, self.name, self.color = kind, name, color
+    def __init__(self, kind, name, color="", sorts=("VEVENT", "VTODO")):
+        self.kind, self.name, self.color, self.sorts = kind, name, color, sorts
         self.items, self.history, self.made = {}, [], 0
 
     def put(self, name, data):
@@ -171,6 +177,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return False
         return True
 
+    def kept(self, name):
+        name = os.path.join(folder, name)
+        return open(name).read().strip() if os.path.exists(name) else ""
+
     def failure(self, method, path):
         try:
             with open(os.path.join(folder, "fail")) as f:
@@ -187,6 +197,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         have = {"D:current-user-principal": "<D:href>/ada/</D:href>"}
         col = ALL.get(path[1]) if len(path) > 1 else None
         if path == ["ada"]:
+            if "outbox" not in WITHOUT:
+                have.update({"C:schedule-outbox-URL": f"<D:href>{self.kept('outbox') or '/ada/outbox/'}</D:href>", "C:calendar-user-address-set": "<D:href>/ada/</D:href><D:href>mailto:Ada@example.org</D:href>"})
             have.update({"D:resourcetype": "<D:collection/><D:principal/>", "C:calendar-home-set": "<D:href>/ada/</D:href>", "A:addressbook-home-set": "<D:href>/ada/</D:href>"})
         elif len(path) == 2 and col:
             calendar = col.kind == "calendar"
@@ -201,7 +213,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if "sync" not in WITHOUT:
                     have["D:sync-token"] = col.token()
             if calendar:
-                have["C:supported-calendar-component-set"] = '<C:comp name="VEVENT"/>'
+                have["C:supported-calendar-component-set"] = "".join(f'<C:comp name="{s}"/>' for s in col.sorts)
                 if col.color:
                     have["I:calendar-color"] = col.color + "ff"
         elif len(path) == 3 and col and path[2] in col.items:
@@ -328,6 +340,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.say(409)
             if self.where()[1] == "readonly":
                 return self.say(403)
+            # an event in a list of tasks, or a task in a calendar for events alone (RFC 4791, 5.3.2.1)
+            if col.kind == "calendar" and not any(b"BEGIN:" + s.encode() in data for s in col.sorts):
+                return self.say(403)
             if not self.fits(col, name):
                 return self.say(412)
             new = name not in col.items
@@ -337,6 +352,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if "etag" in WITHOUT:
                 return self.say(201 if new else 204)
             self.say(201 if new else 204, ETag=col.items[name][1])
+
+    def do_POST(self):
+        asked = self.body().decode().replace("\r\n ", "")
+        if self.moody() or not self.allowed():
+            return
+        if self.where() != ["ada", "outbox"] or "outbox" in WITHOUT:
+            return self.say(404)
+        if self.kept("lead"):
+            return self.say(307, Location=self.kept("lead"))
+        if "\r\nORGANIZER:mailto:ada@example.org\r\n" not in asked or "\r\nMETHOD:REQUEST\r\n" not in asked or not self.headers.get("Content-Type", "").startswith("text/calendar"):
+            return self.say(403)
+        with open(os.path.join(folder, "asked"), "a") as f:
+            f.write(asked)
+        known = {}
+        if os.path.exists(os.path.join(folder, "busy")):
+            for line in open(os.path.join(folder, "busy")):
+                who, kind, *times = line.split()
+                known.setdefault(who, []).extend(f"FREEBUSY;FBTYPE={kind}:{t}" for t in times)
+        out = ""
+        for who in re.findall(r"\r\nATTENDEE[^:\r]*:(?i:mailto:)([^\r]+)", asked):
+            text = "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:x", "METHOD:REPLY", "BEGIN:VFREEBUSY", "UID:x", "ATTENDEE:mailto:" + who, *known.get(who, []), "END:VFREEBUSY", "END:VCALENDAR", ""])
+            out += f"<C:response><C:recipient><D:href>mailto:{escape(who)}</D:href></C:recipient><C:request-status>{'2.0;Success' if who in known else '3.7;Could not find principal'}</C:request-status>{'<C:calendar-data>' + escape(text) + '</C:calendar-data>' if who in known else ''}</C:response>"
+        self.say(200, f'<?xml version="1.0"?><C:schedule-response {SPACES}>{out}</C:schedule-response>'.encode())
 
     def do_DELETE(self):
         self.body()
@@ -382,11 +420,14 @@ os.makedirs(folder, exist_ok=True)
 with open(os.path.join(folder, "pw"), "w") as f:
     f.write(PASSWORD)
 event = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:one\r\nDTSTAMP:20270101T000000Z\r\nDTSTART:20270101T100000Z\r\nSUMMARY:One\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
-ALL["cal"] = Collection("calendar", "Work", "#3584e4")
+ALL["cal"] = Collection("calendar", "Work", "#3584e4", ("VEVENT",))
 ALL["cal"].put("one.ics", event)
 ALL["cal"].put("two with blank.ics", event.replace(b"one", b"two").replace(b"One", b"Two"))
 ALL["readonly"] = Collection("calendar", "Holidays")
 ALL["readonly"].put("one.ics", event)
+ALL["todo"] = Collection("calendar", "To do", "", ("VTODO",))
+ALL["todo"].put("milk.ics", b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VTODO\r\nUID:milk\r\nDTSTAMP:20270101T000000Z\r\nSUMMARY:Milk\r\nEND:VTODO\r\nEND:VCALENDAR\r\n")
+ALL["notes"] = Collection("calendar", "Notes", "", ("VJOURNAL",))
 ALL["people"] = Collection("addressbook", "People")
 server = Server(("127.0.0.1", 0), Handler)
 if "--tls" in words:
