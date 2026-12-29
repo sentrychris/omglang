@@ -355,6 +355,9 @@ if [ "$(br fonts)" = "found" ]; then
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/dark.html --page-only --size 800x309 --screenshot "$BR_W/dark.png" >/dev/null 2>&1
     assert_eq "controls and pages in the dark look as in Chromium" "21 parts, 0 differ" \
         "$(br alike "$BR_W/dark.png" tests/browser/shown/dark.png 133 103 1.5)"
+    OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/mixed.html --page-only --size 800x721 --wait 100 --screenshot "$BR_W/mixed.png" >/dev/null 2>&1
+    assert_eq "colours that are mixed look as in Chromium" "49 parts, 0 differ" \
+        "$(br alike "$BR_W/mixed.png" tests/browser/shown/mixed.png 133 103 1.5)"
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/columns.html --page-only --size 800x412 --screenshot "$BR_W/columns.png" >/dev/null 2>&1
     assert_eq "text in columns, and boxes that go on in the next one, look as in Chromium" "28 parts, 0 differ" \
         "$(br alike "$BR_W/columns.png" tests/browser/shown/columns.png 133 103 1.5)"
@@ -642,6 +645,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-first-signs.txt)" "$(br_page tests/browser/pages/js/first-signs.html)"
     assert_eq "a first letter in a box of its own is still part of its text" \
         "$(tr -d '\r' < tests/browser/want/js-first-chosen.txt)" "$(br_page tests/browser/pages/js/first-chosen.html)"
+    assert_eq "backgrounds say how they are mixed" \
+        "$(tr -d '\r' < tests/browser/want/js-mixing-words.txt)" "$(br_page tests/browser/pages/js/mixing-words.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \

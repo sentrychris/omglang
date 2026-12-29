@@ -415,6 +415,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `align.omg`, `tracks.omg` | 620 | How room is shared out; columns, rows and lines of a grid. |
 | `columns.omg` | 650 | Text in columns: how high they are, and where what stands in them is cut. |
 | `initials.omg` | 170 | `::first-letter`: which signs belong to it, and a box for them. |
+| `mixing.omg` | 170 | `mix-blend-mode`: how the colours of two pictures go together. |
 | `rolls.omg` | 510 | Boxes that scroll: how much there is in them, how far each is moved, what sticks. |
 | `controls.omg` | 360 | How buttons, fields, menus, sliders and bars look, and how large they are. |
 | `menus.omg` | 200 | Which lines a menu has, and which of them are chosen. |
@@ -868,8 +869,15 @@ Chromium takes them, those with `-moz-` never.
 `contain`, `content-visibility`, `will-change`, `perspective`,
 `transform-style`, `isolation` and `mix-blend-mode` count for what they
 do to the boxes around them: which box a placed one is measured from,
-and what is drawn as one pile. Nothing is mixed by `mix-blend-mode`, and
-`contain: size` leaves a box the size it has.
+and what is drawn as one pile. `contain: size` leaves a box the size it
+has.
+
+**Colours that are mixed** (`mixing.omg`): `mix-blend-mode` and
+`background-blend-mode` in all the ways Chromium has. A box is mixed with
+what lies under it in the same pile, so a pile that holds one is a picture
+of its own; it is spared that where it begins with a solid colour behind
+all of what is mixed. A page without a colour of its own counts as glass:
+then all of it is such a picture, and each time it is drawn costs twice.
 
 **Counters** (`counters.omg`) are counted once through the page, in the
 order of the tree: the numbers of lists are one of them, `list-item`.
