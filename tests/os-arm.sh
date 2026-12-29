@@ -82,7 +82,7 @@ osa_needs clang ld.lld llvm-objcopy qemu-system-aarch64 || end_suite
 
 # These say the same on Linux and on OMG OS. The others of tests/fixtures/os have
 # machine code for x86-64 in them, or ask for what is not here.
-OSA_ALIKE=(uareas uasync ucores ucpu uepoll ufds ufifo ulimits ulinks ulocal ulocks umap unames unotify urest userve uused)
+OSA_ALIKE=(uareas uasync ucores ucpu uepoll ufds ufifo ulimits ulinks ulocal ulocks umap unames unotify urest userve uused ufull)
 
 {
     echo '#define ARM_CALLS \'
