@@ -2,7 +2,7 @@
 
 In the desktop, a USB stick with files of Windows (NTFS) or Linux (ext4, ext3, ext2, btrfs, XFS) shows them by itself, in the file manager and in `/media`, to who is logged in and nobody else. "Eject" lets go of it, and logging out does, too. The disks of the computer itself are in the file manager as well, and ask for the password of somebody who may change the system. If Windows (BitLocker) or Linux (LUKS) has encrypted a disk, the desktop asks for its recovery key or password, each time, and does not store it. For all others, and without the desktop, there is a command:
 
-`omg-mount` shows the files on such a disk in a directory. They can only be read, but those of Windows can be changed when somebody asks for that ([below](#changing-files-of-windows)). It is an ordinary program: the kernel passes on what others ask of the files, and `omg-mount` answers.
+`omg-mount` shows the files on such a disk in a directory. They can only be read, but with NTFS and ext4 they can be changed when somebody asks for that ([below](#changing-files)). It is an ordinary program: the kernel passes on what others ask of the files, and `omg-mount` answers.
 
 **It has never seen a real disk, nor all of the disk of a computer with Windows or Linux on it.** What it was tried with is [at the end](#what-it-was-tried-with).
 
@@ -61,21 +61,32 @@ A file whose contents it cannot get gives an error, never zeros or something wro
 
 Absolute links on a disk of Windows lead to the same disk, wherever it is mounted, and those to other drives lead nowhere. Large and small letters are different in names, as they are on Linux. Attributes, streams beside the contents, and who may read what on a disk of Windows are not shown. set-user-ID bits are left out.
 
-## Changing files of Windows
+## Changing files
 
-In the file manager, "Allow changes..." in the menu of a stick or disk with NTFS does it, after a question, and `omg-mount --write` without the desktop. Why nobody gets it without asking is [decision 48](../../../docs/adr/0048-writing-to-disks-of-windows.md).
+In the file manager, "Allow changes..." in the menu of a stick or disk with NTFS, ext4, ext3 or ext2 does it, after a question, and `omg-mount --write` without the desktop. Why nobody gets it without asking is [decision 48](../../../docs/adr/0048-writing-to-disks-of-windows.md).
 
-**It is new. Windows found nothing wrong with the disks that were changed like this, but all of them were made for that. Nobody has tried it with a disk that somebody works with.**
+**It is new. Windows and Linux found nothing wrong with the disks that were changed like this, but all of them were made for that. Nobody has tried it with a disk that somebody works with.**
 
-It works on disks with NTFS, also when BitLocker has encrypted them. Then the recovery key or the password is asked for again. Files and directories can be made, written, made longer and shorter, renamed, moved and removed, get other times, and be marked so that nobody writes to them. A disk is only read when
+Files and directories can be made, written, made longer and shorter, renamed, moved and removed, and get other times. If something on the disk is damaged, or it has a switch against writing, it is only read. A disk that the system itself has mounted, or has made something of (LVM, RAID), is refused.
+
+### On disks of Windows
+
+It works with NTFS, also when BitLocker has encrypted it. Then the recovery key or the password is asked for again. Files can also be marked so that nobody writes to them. A disk is only read when
 
 - Windows is asleep on it, or it was pulled out while something was written to it. Windows has to look at it first;
-- something on it is damaged, or it has a switch against writing;
 - BitLocker has not finished encrypting all of it, or is taking that back.
 
 While something is being changed the disk is marked as "to be checked". That goes away one second after the last change, or after ten seconds with changes all the time, and at `umount`, which waits for it. So if the power fails, Windows checks the disk the next time that it sees it, and until then nothing can be changed here either.
 
 What cannot be done there: links, other owners and permissions (what is made gets those of its directory, as in Windows), names with any of `\ : * ? " < > |` or a dot or a space at the end, and changing files that Windows has encrypted by itself, packed with `compact /exe` or left in the cloud. Compressed files are written without compressing what is new. Large and small letters are different, but two names that differ only in them cannot be in one directory. When the list of all files (`$MFT`) is in very many pieces, the disk can be "full" for new files before it is.
+
+### On disks of Linux
+
+It works with ext4, ext3 and ext2, whatever their settings, but not with quotas, with clusters of blocks (`bigalloc`) or with a protection against two computers at once (`mmp`). There are links, several names of one file, owners and permissions as well. With `--owner`, and so in the desktop, everything is shown as one user's own. What is new then belongs on the disk to whom its directory belongs, and only what the owner of a file may do with it can be changed.
+
+The journal of the disk is used as Linux does it ([decision 52](../../../docs/adr/0052-writing-to-disks-of-linux.md)). So if the power fails, a disk is in order the next time, here and on Linux: what is missing is at most what was written in the last second, or ten seconds with changes all the time, and nothing that a program has made sure of (`fsync`). If a Linux was not shut down, its journal is finished here with the first change. When that cannot be done for sure, and always with ext2, which has no journal, Linux has to check the disk first.
+
+What cannot be done there: pipes, sockets and devices, changing the mode of a file with a list of rights (ACL), and changing anything in directories that Linux has encrypted, or in which large and small letters are the same. What is new gets no ACL and no label of SELinux.
 
 ## How it works
 
@@ -90,6 +101,7 @@ What cannot be done there: links, other owners and permissions (what is made get
 | [`change.omg`](change.omg) | Answers the kernel for files that can be changed, and says when all has to be on the disk |
 | [`ntfs_write.omg`](ntfs_write.omg) | Changes NTFS. The rules that keep a disk whole are at its top |
 | [`ntfs_bits.omg`](ntfs_bits.omg), [`ntfs_tree.omg`](ntfs_tree.omg), [`ntfs_rights.omg`](ntfs_rights.omg) | Which clusters are free, the sorted names of directories, and who may do what with a new file |
+| [`ext4_write.omg`](ext4_write.omg) | Changes ext4 and the older two. What it stands on: [`ext4_space.omg`](ext4_space.omg) (what is in use, and how changes get to the disk), [`ext4_files.omg`](ext4_files.omg), [`ext4_dirs.omg`](ext4_dirs.omg), [`ext4_log.omg`](ext4_log.omg) (the journal), [`ext4_hash.omg`](ext4_hash.omg) (how names in large directories are sorted) |
 | [`fat.omg`](fat.omg) | Reads FAT and exFAT |
 | [`bitlocker.omg`](bitlocker.omg), [`luks.omg`](luks.omg), [`lvm.omg`](lvm.omg) | Make a disk out of what is inside of one. The first can also write |
 | [`open.omg`](open.omg) | Finds out what is on a disk, and what is in that, and asks for a key |
@@ -123,6 +135,8 @@ The part `foreign` of `tests/os-boot.sh` does it on OMG OS: nine of the disks ha
 
 What writes to NTFS is tested by [`ntfs_test.omg`](../../../tests/foreign/ntfs_test.omg): it makes random changes and compares all files with what they should be, then [`ntfs_check.omg`](../../../tests/foreign/ntfs_check.omg) looks at every record, index and cluster. Damaged disks are changed as well, which may only give errors. Through the kernel, random calls have to give the same as on an ordinary disk, on Linux and on OMG OS. On GitHub [`windows.ps1`](../../../tests/foreign/windows.ps1) does this on Windows, with disks that Windows has made, and with some that it has encrypted with BitLocker: `chkdsk` has to find nothing, and Windows has to see the same files. By hand: `ntfs_test random IMAGE SEED COUNT`. What `chkdsk` has corrected is in `System Volume Information\Chkdsk` on the disk, in more words than on the screen.
 
+For ext4 there is [`ext4_test.omg`](../../../tests/foreign/ext4_test.omg), which does the same (both use [`changes.omg`](../../../tests/foreign/changes.omg)) and asks Linux' `e2fsck`. `ext4_test crash IMAGE SEED COUNT TIMES` lets the power fail: of what was written since the disk was last told to keep all, only some arrives, in pieces of 512 bytes. Then the disk has to be as it was after one group of changes or after the next, for Linux and for us, and what was sure has to be there. Half of these failures are right before the disk is told to keep all, when the most is on its way: a write that comes too early was not found without that.
+
 `tests/os-sticks.sh` changes a stick from the desktop and ejects it, changes a disk before somebody logs out, and once more right before the machine is switched off.
 
 ## What it was tried with
@@ -132,6 +146,7 @@ By hand, beside the tests above. "The same" is every name, time and content.
 - **NTFS**: 7 small disks that Windows itself has made, from the test data of [dfVFS](https://github.com/log2timeline/dfvfs) and [libbde](https://github.com/libyal/libbde): the same as with ntfs-3g.
 - **BitLocker**: 21 disks that Windows 10 and 11 have encrypted, from the tests of cryptsetup. Whoever published them has wiped the files, but says what has to come out: 19 of them give that, byte for byte, with every key, password and file that there is. Windows had not finished encrypting the other two, and they are refused. And a stick (To Go) of Windows 7 with files on it, from dfVFS. Written to: disks that Windows 11 (on ARM) and Windows Server 2025 have encrypted on GitHub, in each of the four ways that they know, 16 times 300 random changes on either. `chkdsk` found nothing wrong, and Windows had the same files.
 - **LUKS**: 9 kinds of disks that cryptsetup 2.7 has made, one of them with the settings that Ubuntu uses. LUKS1 and LVM from dfVFS.
+- **ext4, ext3, ext2**, written to: 64 disks of 16 kinds with 1000 random changes each, looked at by `e2fsck` 1.47 after every 50; 48 disks for which the power failed 50 to 60 times each; directories with 30,000 names and with 66,000 directories, a file in 3000 pieces and one with something 2 TB from its beginning. Linux 6.17 in a virtual machine read 30 of our disks, 20 of them after a power failure, changed them, and we changed them again: the same each time.
 - **btrfs**: 8 kinds of disks that Linux 6.18 and btrfs-progs 6.6 have made, with 1,248 names each: the same as with Linux. Two disks with everything on both (RAID1): each of them alone.
 - **XFS**: 6 kinds with checksums, made by Linux 6.18 and xfsprogs 6.6, with blocks of 1 to 64 KiB and up to 5,421 files, and 4 without, made by Ubuntu's Linux 6.17 in a virtual machine: the same as with Linux. About 65 disks after a crash in the middle of random work, some with a log whose last part was not written, one that had gone round, shared pieces, holes that were made later and many attributes: each has the files that Linux finds after it has repaired the disk.
 
@@ -139,7 +154,7 @@ None of these came from a computer that somebody works with.
 
 ## Not there yet
 
-- Writing to disks of Linux, and to NTFS in LVM or in a LUKS that the kernel does not know. Files can go the other way on a stick with exFAT.
+- Writing to btrfs and XFS, and to anything in LVM or in a LUKS that the kernel does not know. Files can go the other way on a stick with exFAT.
 - BitLocker with a key that only the chip of the computer has (TPM), without a recovery key. The chip gives it only to the Windows that it was made for.
 - LUKS with other ciphers than AES, with a file for a key, or with its header on another disk. LVM with volumes on several disks, thin ones, snapshots and RAID.
 - btrfs with files spread over several disks (RAID0, 10, 5, 6). After a crash, what programs had saved in the last half minute (the tree that Linux calls the log) is missing, and it says so.

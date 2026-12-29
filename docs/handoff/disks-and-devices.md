@@ -15,7 +15,7 @@ supported.
 | USB sticks in the desktop | [guide](../../tools/os/sticks/README.md), ADR 23 |
 | Backups | [guide](../../tools/backup/README.md), ADR 28 |
 | Beside Windows or Linux, the firmware's start menu | [guide](../../tools/os/firmware/README.md), ADR 29 |
-| Disks of Windows and Linux (NTFS, BitLocker, ext4, btrfs, XFS, LUKS, LVM), and writing to NTFS | [guide](../../tools/os/foreign/README.md), ADR 30, ADR 48 |
+| Disks of Windows and Linux (NTFS, BitLocker, ext4, btrfs, XFS, LUKS, LVM), and writing to NTFS and ext4 | [guide](../../tools/os/foreign/README.md), ADR 30, ADR 48, ADR 52 |
 | FAT, exFAT, FUSE, SATA, NVMe, xHCI, HD Audio, disks with 4096-byte sectors | [tools/os](../../tools/os/README.md) |
 
 Also there, or in the pull requests that are open on 2026-12-26:
