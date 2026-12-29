@@ -32,6 +32,8 @@ $ ls /mnt/Users
 | `--talk` | For programs that ask in a window: a line of JSON says what is needed, and a line is the answer. When that was wrong it says so, and asks again |
 | `--language CODE` | The language of what it says to such a program, such as `de`. On a terminal it speaks English |
 
+Names on disks of Windows and Macs can be longer than the 255 bytes that Linux and OMG OS have for one: 86 Chinese or Japanese characters are enough. In the directory such a name is cut, and `~`, a number and its ending follow, as in `長い…名~5f56ca41.txt`. The file can be used with that name like any other, and on its disk it keeps the whole one, which `--list` shows.
+
 What opens an encrypted disk is never an argument, because everybody can read those. The exit code is 2 when it does not open the disk, 3 when it is needed and nobody can be asked, and 1 for all else.
 
 DISK can be a file with a partition in it. It runs on Linux too, with FUSE.
@@ -103,6 +105,7 @@ What cannot be done there: pipes, sockets and devices, changing the mode of a fi
 | ---- | ------------ |
 | [`mount.omg`](mount.omg) | The command |
 | [`serve.omg`](serve.omg) | Answers the kernel, in the protocol that Linux has for this: FUSE, version 7. The other side in OMG OS is [`kernel/fuse.omg`](../kernel/fuse.omg) |
+| [`names.omg`](names.omg) | Names of more than 255 bytes, which Windows and Macs allow and kernels do not |
 | [`ext4.omg`](ext4.omg), [`journal.omg`](journal.omg) | Reads ext4 and the older two, and their journal |
 | [`btrfs.omg`](btrfs.omg), [`btrfs_log.omg`](btrfs_log.omg), [`parity.omg`](parity.omg) | Reads btrfs, what is only in its log, and what was on a disk of a RAID5 or RAID6 that is gone |
 | [`others.omg`](others.omg) | Which disks of the computer may have the rest of a btrfs |
@@ -117,6 +120,7 @@ What cannot be done there: pipes, sockets and devices, changing the mode of a fi
 | [`ext4_write.omg`](ext4_write.omg) | Changes ext4 and the older two. What it stands on: [`ext4_space.omg`](ext4_space.omg) (what is in use, and how changes get to the disk), [`ext4_files.omg`](ext4_files.omg), [`ext4_dirs.omg`](ext4_dirs.omg), [`ext4_log.omg`](ext4_log.omg) (the journal), [`ext4_hash.omg`](ext4_hash.omg) (how names in large directories are sorted) |
 | [`fat.omg`](fat.omg) | Reads FAT and exFAT |
 | [`bitlocker.omg`](bitlocker.omg), [`luks.omg`](luks.omg), [`corestorage.omg`](corestorage.omg), [`lvm.omg`](lvm.omg) | Make a disk out of what is inside of one. The first and the last can also write |
+| [`plist.omg`](plist.omg) | The lists in which macOS keeps what it knows about such a disk |
 | [`open.omg`](open.omg) | Finds out what is on a disk, and what is in that, and asks for a key |
 | [`disk.omg`](disk.omg) | Reads pieces of a disk, never beyond its end, and keeps the last ones. Numbers and checksums |
 
