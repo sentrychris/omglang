@@ -101,7 +101,23 @@ What is saved after that is on the card and whole.
    which Linux does and the own kernel does not; that is the largest difference left between
    the registers of both (traced with `-d unimp`).
 3. Make the own kernel the normal start once it has run for hours.
-4. For ARM: `usercopy.omg` (`usercopy_can` returns 0), `ptrace`, core files and the report of
-   `laststop.omg`, which know the registers of x86-64 only, seccomp (its filters would have to
-   see ARM's numbers of the calls); USB; accesses that are ordered only
-   where the kernel needs it.
+4. For ARM: USB; accesses that are ordered only where the kernel needs it; `clone3` and `rseq`,
+   which x86-64 does not have either (C libraries do without).
+
+## Debuggers, filters and core files on ARM
+
+`kernel/arm/debug.omg` has all of it, and `kernel/arm/copy.omg` the copying from and to programs.
+They are not in the version on the card.
+
+- `tests/os-arm/trace.c`, `filters.c` and `cores.c` say what they find, and the `.expected` beside
+  each is what Linux 7.3.5 for ARM said in the same machine of QEMU. `tests/os-arm/record.sh`
+  records them again, and says how to build that Linux.
+- gdb 16.3 and strace 6.13 of Debian 13 for ARM ran on it unmodified (2026-12-29, by hand, in QEMU):
+  breakpoints, watchpoints, steps, threads, calling a function, writing and reading core files.
+- The kernel works with the numbers of x86-64 for system calls. What a program, a filter or a
+  debugger sees goes through `call_told` and `call_known`. A call that the kernel does not know has
+  a number from `CALL_STRANGE` on, so that a filter can still tell which one it was.
+- In x0 are the first argument and the result. `IFRAME_RDI` keeps the argument.
+- A debugger never sees a call that a signal has cut short: Linux for ARM has set the program back
+  in front of it by then. `trace_shown` does that, and `trace_shown_no_more` takes it back.
+- After a step over `svc` Linux says twice that it is behind it, we once. The test allows for that.
