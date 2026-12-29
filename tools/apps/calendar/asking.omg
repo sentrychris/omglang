@@ -1,0 +1,574 @@
+;;;omg
+
+# tools/apps/calendar/asking.omg
+#
+# The dialog for an event: a new one, or one that is there already.
+#
+#     asking.ask(win, {x: none, from: s, to: s, whole: false, shelves: [...], shelf: "work", ...}, proc(a) { ... })
+#
+# `x` is one of almanac.omg, and otherwise `from` and `to` are seconds on the clock of the user.
+# `shelves` are the calendars that it can be put into, `me` the addresses that invitations can
+# come from, {name, address, account}, and `answers` false where the event is somebody else's:
+# then there is only a little that can be changed. fn is given {what, shelf, guests, from}:
+# `what` has what is different, as event.omg takes it, `guests` is none when they stay as they
+# are, and `from` is the one of `me` who invites.
+
+import "../../calendar/book.omg" as book
+import "../../calendar/event.omg" as event
+import "../../calendar/ical.omg" as ical
+import "../../calendar/invite.omg" as invite
+import "../../calendar/repeat.omg" as repeat
+import "../../calendar/when.omg" as when
+import "../../calendar/zone.omg" as zone
+import "../../lang/places.omg" as places
+import "../../lang/say.omg" as say
+import "../../lib/clock.omg" as clock
+import "../../lib/utf8.omg" as utf8
+import "../../mail/lib/message.omg" as message
+import "../../ui/ui.omg" as ui
+import "grid.omg" as grid
+import "pick.omg" as pick
+import "std/list" as lists
+import "std/str" as str
+
+alloc DAY := 86400
+alloc MINUTE := 60
+alloc BEFORE := [0, 300, 600, 900, 1800, 3600, 7200, DAY, 2 * DAY, 7 * DAY]      # seconds, for reminders
+alloc USUAL := 900
+
+# How often, by its place in the list.
+alloc NEVER := 0
+alloc DAILY := 1
+alloc WORKDAYS := 2
+alloc WEEKLY := 3
+alloc MONTHLY := 4
+alloc YEARLY := 5
+alloc OWN := 6
+# say these
+alloc OFTEN := ["Never", "Every day", "Monday to Friday", "Every week", "Every month", "Every year", "In another way…"]
+# say these
+alloc UNITS := ["days", "weeks", "months", "years"]
+alloc FREQS := ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"]
+# say these
+alloc ENDS := ["For ever", "So many times", "Until a day"]
+
+# --- how often -------------------------------------------------------------------------------
+
+# The rule that the dialog makes out of a simple choice; `day` is the weekday, 0 is Sunday.
+proc simple(at) {
+    match at {
+        case 1 { return "FREQ=DAILY" }
+        case 2 { return "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR" }
+        case 3 { return "FREQ=WEEKLY" }
+        case 4 { return "FREQ=MONTHLY" }
+        case 5 { return "FREQ=YEARLY" }
+        else { return "" }
+    }
+}
+
+# The part of the dialog about repeating. `fn` is called when something in it changes.
+class Often {
+    # `text` is the rule that there is, and `start` a proc that gives the start as it stands.
+    proc init(today, text, start, fn) {
+        self.text := text
+        self.start := start
+        self.fn := fn
+        self.strange := false                  # a rule of others that cannot be shown here
+        alloc again := proc(w) { return self.changed() }
+        alloc r := text == "" ? none : repeat.read(text)
+        self.choice := ui.set(ui.Choice("Repeats", OFTEN, NEVER, again), {enter_opens: false})
+        self.step := ui.set(ui.Number("Every", 1, 999, 1, again), {width: 70})
+        self.unit := ui.set(ui.Choice("Unit", UNITS, 1, again), {width: 130})
+        self.order := when.week()
+        self.days := [ui.Check(say.now.forms.days[d], false, again) for d in self.order]
+        # say: "On the same day of the month", "On the same weekday, counted from the beginning", "On the last such weekday"
+        self.month := ui.Choice("Which day", ["", "", ""], 0, again)
+        self.ends := ui.set(ui.Choice("How long", ENDS, 0, again), {width: 150})
+        self.count := ui.set(ui.Number("Times", 1, 9999, 10, again), {width: 80})
+        self.until := pick.Day("Last day", today, start().wall // DAY + 90, again)
+        self.told := ui.set(ui.paragraph(""), {kind: "small", color: "muted", widest: 440, role: "status"})
+        if r != none { self.take(r) }
+        self.own := [
+            ui.set(ui.Row([ui.Label("Every"), self.step, self.unit]), {gap: 6}), ui.set(ui.Flow(self.days), {width: 380}), self.month
+        ]
+        self.lasts := ui.set(ui.Row([self.ends, self.count, self.until]), {gap: 6})
+        self.names_of_month()
+        self.arrange()
+    }
+    proc take(r) {
+        alloc plain := {**r, count: none, until: ""}
+        alloc text := repeat.write(plain)
+        alloc start := self.start()
+        alloc weekday := clock.weekday_of(start.wall // DAY)
+        alloc mday := grid.fields(start.wall // DAY).day
+        for i in 1..OWN { if text == simple(i) { self.choice.at := i } }
+        # many programs say the day as well
+        alloc letters := repeat.DAYS[weekday]
+        if text in [f"FREQ=WEEKLY;BYDAY={letters}"] { self.choice.at := WEEKLY }
+        if text in [f"FREQ=MONTHLY;BYMONTHDAY={mday}"] { self.choice.at := MONTHLY }
+        if self.choice.at == NEVER {
+            self.choice.at := OWN
+            self.step.set_at(r.interval)
+            self.unit.at := lists.index_of(FREQS, r.freq)
+            for i, d in self.order { self.days[i].on := lists.any(r.byday, proc(b) { return b == [0, d] }) }
+            if r.freq == "MONTHLY" and length(r.byday) == 1 { self.month.at := r.byday[0][0] == -1 ? 2 : 1 }
+            # what comes back is not the same: it stays as it is until somebody chooses another one
+            self.strange := self.unit.at < 0 or repeat.write({**(repeat.read(self.own_rule()) ?? r), count: none, until: ""}) != text
+        }
+        if r.count != none {
+            self.ends.at := 1
+            self.count.set_at(r.count)
+        } elif r.until != "" {
+            self.ends.at := 2
+            alloc end := zone.stamp(r.until)
+            if end != none { self.until.at := (r.until[-1] == "Z" and not start.day ? when.here({wall: end, zone: "UTC", day: false}) : end) // DAY }
+        }
+        return none
+    }
+    # "On day 5", "On the second Friday", "On the last Friday"
+    proc names_of_month() {
+        alloc day := self.start().wall // DAY
+        alloc f := grid.fields(day)
+        alloc nth := (f.day - 1) // 7
+        # say these
+        alloc on_the := ["On the first {1}", "On the second {1}", "On the third {1}", "On the fourth {1}", "On the fifth {1}"]
+        alloc names := [say.fill("On day {1}", [f"{f.day}"]), say.fill(on_the[nth], [say.now.forms.days[f.weekday]]), say.fill("On the last {1}", [say.now.forms.days[f.weekday]])]
+        if names != self.month.options { self.month.set_options(names) }
+        return none
+    }
+    proc own_rule() {
+        alloc out := "FREQ=" + FREQS[self.unit.at]
+        if self.step.at > 1 { out += f";INTERVAL={self.step.at}" }
+        if self.unit.at == 1 {
+            alloc on := [repeat.DAYS[self.order[i]] for i, c in self.days if c.on]
+            if on != [] { out += ";BYDAY=" + list_join(on, ",") }
+        }
+        if self.unit.at == 2 and self.month.at > 0 {
+            alloc f := grid.fields(self.start().wall // DAY)
+            out += f";BYDAY={self.month.at == 2 ? -1 : (f.day - 1) // 7 + 1}{repeat.DAYS[f.weekday]}"
+        }
+        return out
+    }
+    # The rule as it stands now, "" for none.
+    proc rule() {
+        if self.choice.at == NEVER { return "" }
+        if self.strange { return self.text }
+        alloc out := self.choice.at == OWN ? self.own_rule() : simple(self.choice.at)
+        if self.ends.at == 1 { out += f";COUNT={self.count.at}" }
+        if self.ends.at == 2 {
+            alloc start := self.start()
+            alloc end := {wall: self.until.at * DAY, zone: start.zone, day: true}
+            # the last moment of the day, which is said in UTC
+            out += ";UNTIL=" + (start.day ? ical.written(end) : start.zone == "" ? ical.written({wall: end.wall + DAY - 1, zone: "", day: false}) : ical.utc(zone.moment(end.wall + DAY - 1, start.zone)))
+        }
+        alloc now := repeat.read(out)
+        # the same in other words is no change
+        alloc was := self.text == "" ? none : repeat.read(self.text)
+        return was != none and now == was ? self.text : out
+    }
+    proc changed() {
+        self.strange := false
+        self.arrange()
+        return self.fn()
+    }
+    proc arrange() {
+        alloc own := self.choice.at == OWN and not self.strange
+        self.own[0].show(own)
+        self.own[1].show(own and self.unit.at == 1)
+        self.own[2].show(own and self.unit.at == 2)
+        self.lasts.show(self.choice.at != NEVER and not self.strange)
+        self.count.show(self.ends.at == 1)
+        self.until.show(self.ends.at == 2)
+        self.names_of_month()
+        alloc text := self.rule()
+        self.told.set_text(self.choice.at == NEVER ? "" : when.rule(text, self.start()))
+        self.told.show(self.choice.at == OWN or self.strange)
+        return none
+    }
+    # The first time is the start of the event. Another one that does not fit the rule would be a
+    # time of its own beside it: then the event begins at the first that fits.
+    proc first(start) {
+        alloc r := self.rule() == "" ? none : repeat.read(self.rule())
+        if r == none { return start }
+        alloc w := repeat.next(r, start.wall, start.wall)
+        return w == none ? none : {**start, wall: w}
+    }
+}
+
+# --- guests ----------------------------------------------------------------------------------
+
+# Those who are offered: one click takes one, and the arrow keys only go there.
+class Offers extends ui.List {
+    alloc on_take := none
+    proc take_row(i, held) {
+        if i < 0 or i >= length(self.items) { return none }
+        self.set_at(i)
+        return self.on_take()
+    }
+}
+class People extends ui.Field {
+    alloc offers := none
+    proc key(name, held) {
+        alloc l := self.offers
+        if l.shown and held == 0 and length(l.items) > 0 {
+            if name == "down" or name == "up" {
+                alloc n := length(l.items)
+                l.set_at(l.at < 0 ? (name == "down" ? 0 : n - 1) : (l.at + (name == "down" ? 1 : n - 1)) % n)
+                return true
+            }
+            if (name == "enter" or name == "tab") and l.at >= 0 {
+                l.on_take()
+                return true
+            }
+            if name == "escape" {
+                l.show(false)
+                return true
+            }
+        }
+        return super.key(name, held)
+    }
+}
+
+# say these
+alloc SAYS := {yes: "is coming", no: "is not coming", maybe: "may be coming", open: "has not answered"}
+proc called(p) { return p.name == "" ? p.address : f"{p.name} ({p.address})" }
+
+class Guests {
+    proc init(list, me) {
+        self.list := [{**g} for g in list]
+        self.changed := false
+        self.known := []
+        self.field := ui.set(People("Invite", "", proc(f) { return self.offer() }), {hint: say.of("Name or address"), on_enter: proc(f) { return self.add_typed() }, grow: 1})
+        self.field.offers := ui.set(Offers("People", [], none), {rows_high: 4, on_take: proc() { return self.take_offer() }})
+        self.field.offers.focusable := false
+        self.field.offers.show(false)
+        self.field.leads := self.field.offers
+        self.add := ui.Button("Add", proc() { return self.add_typed() })
+        self.rows := ui.set(ui.List("Guests", [], proc(l) { return self.remover.enable(l.at >= 0) }), {rows_high: 5, grow: 1, empty: say.of("Nobody is invited")})
+        self.remover := ui.Button("Remove", proc() { return self.remove() })
+        self.rows.on_remove := proc() { return self.remove() }
+        # say: "Invitations come from"
+        self.from := ui.set(ui.Choice("Invitations come from", [called(m) for m in me], length(me) > 0 ? 0 : -1, none), {enter_opens: false})
+        # say: "Whoever is invited gets a mail, which the mail program sends when you save."
+        # say: "Nobody can be invited yet, because the mail program has no account."
+        self.all := ui.set(ui.Column([
+            ui.set(ui.Row([self.field, self.add]), {gap: 6}), self.field.offers, self.rows, ui.set(ui.Row([self.remover]), {gap: 6}), *(length(me) > 1 ? [ui.labelled(self.from)] : []),
+            ui.set(ui.paragraph(me == [] ? "Nobody can be invited yet, because the mail program has no account." : "Whoever is invited gets a mail, which the mail program sends when you save."), {kind: "small", color: "muted", widest: 440})
+        ]), {gap: 8})
+        self.fill(-1)
+        if me == [] { for w in [self.field, self.add] { w.enable(false) } }
+    }
+    proc fill(at) {
+        self.rows.set_items([{text: called(g), note: say.of(SAYS[g.state]), icon: "user"} for g in self.list])
+        self.rows.set_at(at)
+        return self.remover.enable(at >= 0)
+    }
+    proc offer() {
+        self.field.set_bad("")
+        alloc typed := str.trim(self.field.text())
+        alloc there := {g.address: true for g in self.list}
+        self.known := typed == "" ? [] : [p for p in book.find(typed, 8) if not has_key(there, str.to_lower(p.address))]
+        self.field.offers.set_items([{text: called(p), icon: "user"} for p in self.known])
+        self.field.offers.set_at(length(self.known) > 0 ? 0 : -1)
+        return self.field.offers.show(length(self.known) > 0)
+    }
+    proc take_offer() {
+        alloc at := self.field.offers.at
+        if at >= 0 and at < length(self.known) { self.put(self.known[at]) }
+        return none
+    }
+    proc put(p) {
+        alloc address := str.to_lower(p.address)
+        alloc at := lists.find_index(self.list, proc(g) { return g.address == address })
+        if at < 0 {
+            append(self.list, {name: p.name, address: address, state: "open"})
+            self.changed := true
+            at := length(self.list) - 1
+        }
+        self.fill(at)
+        self.field.set_text("")
+        self.known := []
+        return self.field.offers.show(false)
+    }
+    # True when nothing is left in the field that is no address.
+    proc add_typed() {
+        alloc typed := str.trim(self.field.text())
+        if typed == "" { return true }
+        alloc found := [p for p in message.addresses(typed) if is_address(p.address)]
+        if found == [] {
+            self.field.set_bad("This is no address for mail")
+            return false
+        }
+        for p in found { self.put(p) }
+        return true
+    }
+    proc remove() {
+        alloc at := self.rows.at
+        if at < 0 { return none }
+        list_pop(self.list, at)
+        self.changed := true
+        return self.fill(at < length(self.list) ? at : length(self.list) - 1)
+    }
+}
+proc is_address(a) {
+    alloc at := str.last_index_of(a, "@")
+    return at > 0 and at < length(a) - 1 and not str.contains(a, " ") and length(a) < 255
+}
+
+# --- the dialog ------------------------------------------------------------------------------
+
+# "In {1} it is ...": the zone of an event that is not that of the user.
+proc zone_name(id) { return id == "" ? say.of("The clock of whoever looks at it") : id == "UTC" ? "UTC" : zone.is_made(id) ? zone.title(id) : places.called(id) }
+
+class Ask {
+    proc init(win, o, fn) {
+        self.win := win
+        self.o := o
+        self.fn := fn
+        alloc x := o.x
+        alloc c := x == none ? none : x.o.c
+        alloc here := zone.here()
+        self.start := x != none ? x.o.start : {wall: o.from, zone: o.whole ? "" : here, day: o.whole}
+        self.end := x != none ? x.o.end : {wall: o.to, zone: o.whole ? "" : here, day: o.whole}
+        self.zone := self.start.day ? here : self.start.zone
+        self.answers := o.answers
+        self.rule_was := x == none or x.o.e.main == none ? "" : ical.value(x.o.e.main, "RRULE", "")
+        self.before_was := c == none ? [] : event.before_of(c)
+        # those with a time get a reminder, those of a day do not
+        alloc before := x != none ? self.before_was : o.whole ? [] : [USUAL]
+
+        alloc again := proc(w) { return self.check() }
+        self.title := ui.set(ui.Field("What", c == none ? (has_key(o, "title") ? o.title : "") : ical.words(c, "SUMMARY", ""), again), {limit: 500})
+        self.place := ui.set(ui.Field("Where", c == none ? "" : str.replace_all(ical.words(c, "LOCATION", ""), "\n", ", "), none), {limit: 500})
+        alloc at := 0
+        for i, s in o.shelves { if s.id == o.shelf { at := i } }
+        self.shelf := ui.set(ui.Choice("Calendar", ["" for s in o.shelves], at, none), {enter_opens: false})
+        self.shelf.options := [s.name for s in o.shelves]
+        self.shelf.cps := [utf8.cps(s.name) for s in o.shelves]
+        self.whole := ui.Check("The whole day", self.start.day, proc(on) { return self.turn_whole(on) })
+        alloc last := self.start.day ? core_most(self.end.wall // DAY - 1, self.start.wall // DAY) : self.end.wall // DAY
+        self.day := pick.Day("Begins", o.today, self.start.wall // DAY, proc(d) { return self.move_start(d, self.hour.at) })
+        self.last := pick.Day("Ends", o.today, last, again)
+        # say: "Hour of the start", "Hour of the end"
+        self.hour := pick.Hour("Hour of the start", self.start.day ? 540 : self.start.wall % DAY // 60, o.hours, proc(m) { return self.move_start(self.day.at, m) })
+        self.till := pick.Hour("Hour of the end", self.start.day ? 600 : self.end.wall % DAY // 60, o.hours, again)
+        self.was := [self.day.at, self.hour.at]
+        self.often := Often(o.today, self.rule_was, proc() { return self.start_now() }, again)
+        self.reminders := []
+        self.reminds := ui.set(ui.Column([]), {gap: 4})
+        self.notes := ui.set(ui.Area("Notes", c == none ? "" : ical.words(c, "DESCRIPTION", ""), none), {rows_high: 3, wrap: true, grow: 1})
+        self.told := ui.set(ui.paragraph(""), {kind: "small", widest: 460, role: "status"})
+        # one that repeats has its rule for all of them: this one alone, moved elsewhere, has none
+        self.set_reminders(before)
+
+        self.link := ui.set(ui.Field("Address on the web", c == none ? "" : ical.value(c, "URL", ""), none), {limit: 2000, hint: "https://"})
+        self.free := ui.Check("I have time for other things then", c != none and event.is_free(c), none)
+        self.hidden := ui.Check("Private: others who see this calendar only see that I am busy", c != none and event.is_hidden(c), none)
+        self.zones := ui.set(ui.Choice("Time zone", [""], 0, proc(i) { return self.choose_zone(i) }), {})
+        self.fill_zones()
+        self.guests_were := c == none ? [] : invite.guests(c)
+        self.guests := Guests(self.guests_were, o.me)
+
+        alloc one := proc(name, kids) { return ui.set(ui.Row(kids), {name: say.of(name), gap: 6}) }
+        # say: "Begins", "Ends"
+        self.form := ui.form([
+            self.title, self.place, self.shelf, ui.set(self.whole, {name: ""}), one("Begins", [self.day, self.hour]), one("Ends", [self.last, self.till]), self.often.choice,
+            *[ui.set(w, {name: w.name}) for w in self.often.own], ui.set(self.often.lasts, {name: say.of("How long")}), ui.set(self.reminds, {name: say.of("Reminder")}), self.notes
+        ])
+        alloc main := ui.set(ui.Column([self.form, self.often.told, self.told]), {gap: 10})
+        alloc more := ui.set(ui.Column([ui.labelled(self.zones), ui.labelled(self.link), self.free, self.hidden]), {gap: 12})
+        self.pages := ui.Tabs([["Event", main], ["Guests", self.guests.all], ["More", more]])
+        self.check()
+        if not self.answers { self.only_mine() }
+    }
+    # An invitation of somebody else: when and what is theirs to change.
+    proc only_mine() {
+        for w in [self.title, self.place, self.whole, self.day, self.last, self.hour, self.till, self.often.choice, self.zones, self.link, self.guests.field, self.guests.add, self.guests.rows] { w.enable(false) }
+        for w in [*self.often.own, self.often.lasts] { for k in w.kids { k.enable(false) } }
+        self.notes.readonly := true
+        return none
+    }
+
+    # --- when ---
+
+    proc start_now() { return self.time_of(self.day.at, self.hour.at) }
+    proc time_of(day, minute) { return self.whole.on ? {wall: day * DAY, zone: "", day: true} : {wall: day * DAY + minute * MINUTE, zone: self.zone, day: false} }
+    proc end_now() { return self.whole.on ? {wall: (self.last.at + 1) * DAY, zone: "", day: true} : self.time_of(self.last.at, self.till.at) }
+    # The end goes along with the start.
+    proc move_start(day, minute) {
+        alloc by := (day - self.was[0]) * 1440 + minute - self.was[1]
+        self.was := [day, minute]
+        alloc end := self.last.at * 1440 + self.till.at + (self.whole.on ? (by // 1440) * 1440 : by)
+        self.last.set_at(end // 1440)
+        self.till.set_at(end % 1440)
+        return self.check()
+    }
+    proc turn_whole(on) {
+        if on {
+            # until midnight is not one day more
+            if self.till.at == 0 and self.last.at > self.day.at { self.last.set_at(self.last.at - 1) }
+            if self.reminders != [] and self.o.x == none { self.set_reminders([]) }
+        } elif self.last.at == self.day.at and self.till.at <= self.hour.at {
+            self.till.set_at((self.hour.at + 60) % 1440)
+            if self.till.at < self.hour.at { self.last.set_at(self.last.at + 1) }
+        }
+        return self.check()
+    }
+    proc check() {
+        alloc whole := self.whole.on
+        self.hour.show(not whole)
+        self.till.show(not whole)
+        self.often.arrange()
+        alloc says := []
+        alloc why := self.wrong()
+        if why != "" { says := [why] } elif not whole and self.zone != "" and self.zone != zone.here() {
+            says := [say.fill("These are times in {1}. Here it is {2}.", [zone_name(self.zone), when.span(self.start_now(), self.end_now())])]
+        }
+        self.told.color := why != "" ? "danger" : "muted"
+        self.told.set_text(say.together(says))
+        self.told.show(says != [])
+        if self.often.choice.at != NEVER and self.o.x == none and why == "" {
+            alloc first := self.often.first(self.start_now())
+            if first != none and first.wall // DAY != self.day.at {
+                self.told.set_text(say.fill("The first time is {1}.", [when.date(first.wall, "full")]))
+                self.told.show(true)
+            }
+        }
+        return self.win.layout()
+    }
+    proc wrong() {
+        alloc [a, b] := [self.start_now(), self.end_now()]
+        if b.wall < a.wall or a.day and b.wall <= a.wall { return say.of("It ends before it begins.") }
+        if self.often.rule() != "" and self.often.first(a) == none { return say.of("With this rule it never happens.") }
+        return ""
+    }
+
+    # --- reminders ---
+
+    proc set_reminders(list) {
+        self.reminders := list
+        self.reminds.clear()
+        for i in 0..=length(list) {
+            if i >= 5 { break }
+            alloc all := lists.sort(i < length(list) and not (list[i] in BEFORE) ? [*BEFORE, list[i]] : BEFORE)
+            # say: "None", "Another one…"
+            alloc names := [i == length(list) and i > 0 ? say.of("Another one…") : say.of("None"), *[when.before(s) for s in all]]
+            self.reminds.add(ui.set(ui.Choice("Reminder", names, i < length(list) ? 1 + lists.index_of(all, list[i]) : 0, proc(at) {
+                alloc new := [*list[:i], *(at == 0 ? [] : [all[at - 1]]), *list[i + 1:]]
+                # not while the choice that calls this is still at it
+                self.win.after(0, proc() {
+                    self.set_reminders(new)
+                    alloc k := i < length(self.reminds.kids) ? i : length(self.reminds.kids) - 1
+                    self.win.layout()
+                    self.win.set_focus(self.reminds.kids[k])
+                    return none
+                })
+                return none
+            }), {enter_opens: false}))
+        }
+        return none
+    }
+
+    # --- zones ---
+
+    proc fill_zones() {
+        alloc list := []
+        for z in [zone.here(), self.zone, self.start.day ? "" : self.start.zone, "UTC"] { if z != "" and not (z in list) { append(list, z) } }
+        if self.o.x != none and not self.start.day and self.start.zone == "" { append(list, "") }
+        self.zone_list := list
+        self.zones.set_options([*[zone_name(z) for z in list], say.of("Another place…")])
+        return self.zones.set_at(lists.index_of(list, self.zone))
+    }
+    proc choose_zone(i) {
+        if i < length(self.zone_list) {
+            self.zone := self.zone_list[i]
+            return self.check()
+        }
+        self.zones.set_at(lists.index_of(self.zone_list, self.zone))
+        return ask_zone(self.win, proc(z) {
+            self.zone := z
+            self.fill_zones()
+            return self.check()
+        })
+    }
+
+    # --- the answer ---
+
+    # What is different from before, or all of a new one.
+    proc take() {
+        if self.wrong() != "" {
+            self.pages.turn_to(0)
+            return false
+        }
+        if not self.guests.add_typed() {
+            self.pages.turn_to(1)
+            self.win.set_focus(self.guests.field)
+            return false
+        }
+        alloc link := str.trim(self.link.text())
+        if link != "" and not str.contains(link, ":") { link := "https://" + link }
+        alloc start := self.start_now()
+        alloc end := self.end_now()
+        alloc rule := self.often.rule()
+        alloc now := {
+            title: str.trim(self.title.text()), place: str.trim(self.place.text()), notes: str.trim_right(self.notes.text()), link: link, start: start, end: end, rule: rule,
+            before: self.reminders, free: self.free.on, hidden: self.hidden.on
+        }
+        alloc c := self.o.x == none ? none : self.o.x.o.c
+        if c == none {
+            alloc first := self.often.first(start)
+            if first != none and first.wall != start.wall {
+                now.start := first
+                now.end := {**end, wall: end.wall + first.wall - start.wall}
+            }
+        } else {
+            alloc was := {
+                title: str.trim(ical.words(c, "SUMMARY", "")), place: str.trim(str.replace_all(ical.words(c, "LOCATION", ""), "\n", ", ")), notes: str.trim_right(ical.words(c, "DESCRIPTION", "")), link: ical.value(c, "URL", ""),
+                start: self.start, end: self.end, rule: self.rule_was, before: self.before_was, free: event.is_free(c), hidden: event.is_hidden(c)
+            }
+            if now.start != was.start { was.end := none }
+            if now.end != was.end { was.start := none }
+            now := {k: v for k, v in now if v != was[k]}
+        }
+        alloc guests := self.guests.changed ? self.guests.list : none
+        return self.fn({what: now, shelf: self.o.shelves[self.shelf.at], guests: guests, from: self.o.me == [] ? none : self.o.me[self.guests.from.at < 0 ? 0 : self.guests.from.at]})
+    }
+}
+proc core_most(a, b) { return a > b ? a : b }
+
+proc ask(win, o, fn) {
+    alloc a := Ask(win, o, fn)
+    # say: "A new event", "Change the event", "An invitation"
+    alloc title := o.x == none ? "A new event" : a.answers ? "Change the event" : "An invitation"
+    alloc content := ui.set(ui.Scroll(ui.set(ui.Box(a.pages), {pad: 4})), {squeezes: true, width: 500})
+    ui.dialog(win, title, content, [["Cancel", none, ""], [o.x == none ? "Add" : "Save", proc() { return a.take() }, "primary"]], none)
+    win.set_focus(a.answers ? a.title : a.shelf)
+    return a
+}
+
+# All zones there are, found by the name of a city or a country.
+proc ask_zone(win, fn) {
+    alloc st := {found: places.names()}
+    alloc list := ui.set(ui.List("Places", [], none), {rows_high: 10, grow: 1, empty: say.of("No place is called that")})
+    alloc fill := proc() {
+        list.set_items([{text: places.called(z)} for z in st.found])
+        return list.set_at(length(st.found) > 0 ? 0 : -1)
+    }
+    alloc field := ui.set(ui.Field("Search", "", proc(f) {
+        alloc typed := str.trim(f.text())
+        st.found := [z for z in places.names() if typed == "" or places.fits(z, typed)]
+        return fill()
+    }), {icon: "search", hint: say.of("City or country"), leads: list})
+    field.name := say.of("City or country")
+    fill()
+    alloc st_layer := ui.dialog(win, "Time zone", ui.set(ui.Column([field, list]), {gap: 8, width: 380}), [["Cancel", none, ""], ["Choose", proc() {
+        if list.at < 0 { return false }
+        fn(st.found[list.at])
+        return true
+    }, "primary"]], none)
+    list.on_open := proc(l) {
+        fn(st.found[l.at])
+        return win.take_layer(st_layer)
+    }
+    return win.set_focus(field)
+}
