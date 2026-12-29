@@ -83,6 +83,25 @@ you open the program the next time.
 A mail that the server refuses stays in "Waiting to be sent", with the reason. Open it to
 change it, and send it again.
 
+## Signed and encrypted mails
+
+A signed mail shows whose it is, and that nobody has changed it. An encrypted one can only be read by
+those who get it; any other can be read by everybody who runs a server on the way. For both you need a
+key: "Your keys…" in the menu "File", below your address, makes one or brings one from a file. That
+can be a certificate from your company (S/MIME) or a key of another program (OpenPGP).
+
+- "Sign", when you write a mail: your key goes along, so that others can write back encrypted
+- "Encrypt": this needs a key of everybody who gets the mail. It comes with a mail that they have
+  signed, or from a file, with "Keys of others…" in the menu "File"
+- Above a mail that is signed stands who has signed it, or what is wrong. "Details…" says more
+- Anybody can make a key with any name. To be sure, ask its owner for the number, by telephone for
+  example, and compare it: "Compare the number…"
+- "Save a copy…", with your keys: without your key nobody can read the mails that were encrypted for
+  you, not even you
+
+Others can still see who writes to whom, and when. "Search" does not find what stands in encrypted
+mails.
+
 ## What is not shown
 
 - Pictures that are not in the mail are never fetched: the sender would see when and where you
@@ -93,7 +112,8 @@ change it, and send it again.
   another one than that of the page: read the one in the question
 - A file that could be a program is not opened from here. You can save it if you know who sent
   it and why
-- Encrypted mails (PGP, S/MIME) cannot be read, and signatures are not checked
+- An encrypted mail that was changed on the way is not shown, and neither is one for a key that you do
+  not have. It says so instead
 
 ## Is it safe?
 

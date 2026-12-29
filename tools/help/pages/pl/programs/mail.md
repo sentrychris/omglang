@@ -1,4 +1,4 @@
-<!-- Translated from English page c6ba4d26. -->
+<!-- Translated from English page 8109f095. -->
 
 # E-mail
 
@@ -82,6 +82,27 @@ następnym razem otworzysz program.
 E-mail, którego serwer nie przyjmie, zostaje w „Czeka na wysłanie” razem z powodem. Otwórz go, żeby go zmienić, i
 wyślij jeszcze raz.
 
+## E-maile podpisane i zaszyfrowane
+
+Podpisany e-mail pokazuje, od kogo jest i że nikt go nie zmienił. Zaszyfrowany mogą przeczytać tylko
+odbiorcy; każdy inny może przeczytać każdy, kto prowadzi jakiś serwer po drodze. Do obu rzeczy
+potrzebny jest klucz: „Twoje klucze…” w menu „Plik”, pod twoim adresem, tworzy go albo bierze z pliku.
+Może to być certyfikat z twojej firmy (S/MIME) albo klucz z innego programu (OpenPGP).
+
+- „Podpisz”, gdy piszesz e-mail: twój klucz idzie razem z nim, żeby inni mogli odpisać w sposób
+  zaszyfrowany
+- „Zaszyfruj”: potrzebne są klucze wszystkich odbiorców. Klucz przychodzi z e-mailem, który ktoś
+  podpisał, albo z pliku, przez „Klucze innych osób…” w menu „Plik”
+- Nad podpisanym e-mailem jest napisane, kto go podpisał albo co jest nie tak. „Szczegóły…” mówi
+  więcej
+- Każdy może utworzyć klucz z dowolną nazwą. Aby mieć pewność, zapytaj właściciela o numer, na
+  przykład przez telefon, i porównaj go: „Porównaj numer…”
+- „Zapisz kopię…”, przy twoich kluczach: bez twojego klucza nikt nie przeczyta e-maili zaszyfrowanych
+  dla ciebie, ty też nie
+
+Inni nadal mogą zobaczyć, kto do kogo pisze i kiedy. „Szukaj” nie znajduje tego, co jest w
+zaszyfrowanych e-mailach.
+
 ## Czego nie widać
 
 - Obrazy, których nie ma w samym e-mailu, nigdy nie są pobierane: nadawca zobaczyłby, kiedy i gdzie go
@@ -92,7 +113,8 @@ wyślij jeszcze raz.
   strony: czytaj tę w pytaniu
 - Plik, który mógłby być programem, nie otworzy się stąd. Możesz go zapisać, jeśli wiesz, kto go przysłał i
   dlaczego
-- Zaszyfrowanych e-maili (PGP, S/MIME) nie da się przeczytać, a podpisy nie są sprawdzane
+- Zaszyfrowany e-mail, który po drodze został zmieniony, nie jest pokazywany, podobnie jak e-mail dla
+  klucza, którego nie masz. Zamiast niego jest o tym informacja
 
 ## Czy to bezpieczne?
 

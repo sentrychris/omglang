@@ -1,4 +1,4 @@
-<!-- Translated from English page c6ba4d26. -->
+<!-- Translated from English page 8109f095. -->
 
 # Email
 
@@ -74,6 +74,23 @@ Những gì bạn viết được lưu trong lúc bạn viết. Nếu máy tính
 
 Thư mà máy chủ từ chối nằm lại trong “Đang chờ gửi”, kèm lý do. Mở thư để sửa, rồi gửi lại.
 
+## Thư đã ký và thư mã hóa
+
+Thư đã ký cho thấy nó là của ai và không ai thay đổi nó. Thư mã hóa chỉ những người nhận mới đọc được; mọi thư khác thì ai
+quản lý một máy chủ trên đường đi cũng đọc được. Cả hai đều cần một khóa: “Khóa của bạn…” trong menu “Tệp”, dưới địa chỉ của
+bạn, tạo một khóa hoặc lấy khóa từ một tệp. Đó có thể là chứng chỉ của công ty bạn (S/MIME) hoặc khóa của một chương trình
+khác (OpenPGP).
+
+- “Ký”, khi bạn viết thư: khóa của bạn đi cùng, để người khác có thể trả lời bằng thư mã hóa
+- “Mã hóa”: cần có khóa của mọi người nhận. Khóa đến cùng một thư mà họ đã ký, hoặc từ một tệp, bằng “Khóa của người khác…”
+  trong menu “Tệp”
+- Phía trên một thư đã ký có ghi ai đã ký, hoặc có gì không đúng. “Chi tiết…” cho biết thêm
+- Ai cũng có thể tạo khóa với bất kỳ tên nào. Để chắc chắn, hãy hỏi chủ của nó số khóa, chẳng hạn qua điện thoại, và so sánh:
+  “So sánh số…”
+- “Lưu một bản sao…”, trong các khóa của bạn: không có khóa của bạn thì không ai đọc được thư đã mã hóa cho bạn, kể cả bạn
+
+Người khác vẫn có thể thấy ai viết cho ai, và khi nào. “Tìm” không tìm thấy những gì viết trong thư mã hóa.
+
 ## Những gì không hiện
 
 - Hình ảnh không nằm trong thư sẽ không bao giờ được tải về: nếu không, người gửi sẽ thấy bạn đọc thư khi nào và ở đâu
@@ -81,7 +98,8 @@ Thư mà máy chủ từ chối nằm lại trong “Đang chờ gửi”, kèm 
 - Liên kết cho biết nó dẫn đến đâu, và hỏi trước khi mở trình duyệt. Tên trong nội dung có thể khác với tên của trang: hãy đọc tên trong câu
   hỏi
 - Tệp có thể là một chương trình thì không mở được từ đây. Bạn có thể lưu nó nếu biết ai đã gửi và vì sao
-- Thư mã hóa (PGP, S/MIME) không đọc được, và chữ ký không được kiểm tra
+- Thư mã hóa đã bị thay đổi trên đường đi thì không hiện, thư dành cho khóa mà bạn không có cũng vậy. Thay vào đó có ghi điều
+  này
 
 ## Có an toàn không?
 
