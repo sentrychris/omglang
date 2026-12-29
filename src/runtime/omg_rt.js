@@ -2309,6 +2309,23 @@ function omg_disk_sync() {
     omg_panic('RuntimeError', 'disk_sync is not supported in the JS runtime');
 }
 
+// What was opened to append may only append on Windows. So the file is opened once more
+// by its name, if that still leads to the same one.
+function _omg_truncate_named(h, size) {
+    let other;
+    try {
+        other = _omg_fs.openSync(h.path, 'r+');
+        const a = _omg_fs.fstatSync(other, { bigint: true }), b = _omg_fs.fstatSync(h.made, { bigint: true });
+        if (a.ino !== b.ino || a.dev !== b.dev) return false;
+        _omg_fs.ftruncateSync(other, size);
+        return true;
+    } catch (e) {
+        return false;
+    } finally {
+        if (other !== undefined) _omg_fs.closeSync(other);
+    }
+}
+
 // file_truncate(handle, size): cut a file to that length, or make it that
 // long with zeros. Where the handle stands stays the same.
 function omg_file_truncate(handle, size) {
@@ -2318,7 +2335,10 @@ function omg_file_truncate(handle, size) {
     const h = _omg_file_of(handle, 'file_truncate');
     if (size < 0) omg_panic('ValueError', 'file_truncate: a file has no negative length');
     try { _omg_fs.ftruncateSync(h.own !== undefined ? h.own : h.made, Number(size)); }
-    catch (e) { omg_panic('ValueError', 'file_truncate: ' + ((e && e.code) || 'error')); }
+    catch (e) {
+        if (_omg_on_windows && h.mode.startsWith('a') && _omg_truncate_named(h, Number(size))) return null;
+        omg_panic('ValueError', 'file_truncate: ' + ((e && e.code) || 'error'));
+    }
     return null;
 }
 
