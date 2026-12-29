@@ -168,6 +168,7 @@ bad_program "a deferred return"           'proc f() { defer return 1\nemit 2 }\n
 bad_program "a deferred defer"            'defer defer emit 1\nemit 2\n'     "'defer' cannot be deferred"
 bad_program "a deferred import"           'defer import "x.omg" as x\nemit 2\n' "'import' cannot be deferred"
 bad_program "a block that does not end"   'proc f() { defer emit 1\n'         "Unexpected token '<eof>'"
+bad_program "return behind a text in a defer" 'proc f(x) { defer { emit f"{x}"\nreturn }\nemit 2 }\n' "'return' cannot lead out of a 'defer'"
 bad_program "dup alloc in finally"       'try { emit 1 } finally { alloc x := 1\nalloc x := 2 }\n' "already declared"
 bad_program "dup alloc after finally"    'try { emit 1 } finally { alloc x := 1 }\nalloc x := 2\n' "already declared"
 bad_program "destr for non-ident"        'for [1, b] in [[1, 2]] {}\n'    "Expected identifier or '[' in destructuring pattern"
