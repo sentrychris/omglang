@@ -134,8 +134,9 @@ emit aples / 4
 $ omg later.omg
 Counting ...
 Traceback (most recent call last):
-  File "...later.omg", line 4, in <top-level>
+  File "...later.omg", line 4, column 6, in <top-level>
     emit aples / 4
+         ^^^^^
 UndefinedIdentError: aples (did you mean 'apples'?)
 ```
 
