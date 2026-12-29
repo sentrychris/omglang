@@ -29,6 +29,6 @@ for part in tools/keys/keys tests/keys/check; do
     "$OMG_NATIVE" --build "$part.omg" "$W/${part##*/}" > "$W/build" 2>&1 || cat "$W/build"
 done
 OMG_KEYS_FILE="$W/keys.json" timeout 100 "$W/check" "$W/keys" "$W/run" > "$W/out" 2>&1
-assert_eq "they are kept, opened, shut and forgotten" "53 right, 0 wrong" "$(cat "$W/out")"
+assert_eq "they are kept, opened, shut and forgotten" "55 right, 0 wrong" "$(cat "$W/out")"
 
 end_suite
