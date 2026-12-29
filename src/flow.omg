@@ -1,0 +1,2495 @@
+;;;omg
+
+# What `omg --check` finds by following the values of a whole program.
+#
+# src/types.omg looks at a proc by itself: what a caller may give it, it only
+# knows where a type is written. This follows every value from the line that
+# makes it through variables, calls, fields, lists and dicts to the lines that
+# use it, for a program and all it imports. So a misspelt field is found
+# where no types are written: nothing in the whole program puts anything into
+# a field of that name.
+#
+# How it works. Every list, dict, object, class and proc that a line of the
+# program makes is one *thing*, however often the line runs. A *type* says
+# which kinds of value and which things there can be. Whatever holds a value
+# (a variable, a field, the items of a list, what a proc returns) is a *cell*
+# with a type, and a type only ever grows. A proc is read again when a cell
+# that it has read has grown, until nothing changes. A proc that nothing
+# calls is not read at all.
+#
+# What is certain. A type may have too much in it and never too little. So
+# when an operation fails for all that can be there, the line fails each time
+# it runs, and that is what is reported. Tests in the program count: behind
+# `if x != none` x is not none, and a block behind a test that never holds is
+# not looked at.
+
+import "compiler.omg" as cc
+import "types.omg" as types
+import "std/list.omg" as list
+
+# The kinds, as in types.omg: a bit for each number that type_of gives.
+alloc NONE := 1
+alloc BOOL := 2
+alloc INT := 4
+alloc FLOAT := 8
+alloc STRING := 16
+alloc LIST := 32
+alloc DICT := 64
+alloc PROC := 128
+alloc BYTES := 256
+alloc LISTS := 288          # LIST | BYTES
+alloc THINGS := 480         # LIST | DICT | PROC | BYTES
+alloc TRUE := 512           # with BOOL: it may be true
+alloc FALSE := 1024         # and this, that it may be false: many a flag is only ever one of them
+alloc BOOLS := 1538         # BOOL | TRUE | FALSE
+alloc ALL := 2047
+
+
+# === Types ==================================================================
+
+# A type is a number. These have its kinds, and the things that its lists,
+# dicts and procs can be, in order. 0 is the type of what never gets there.
+alloc kinds: [Int] := []
+alloc things: [[Int]] := []
+alloc SLOTS := 32768
+alloc newest: [Int] := []        # how kinds and things add up -> the last type with that sum
+alloc older: [Int] := []         # type -> the one before it with the same
+
+# What was worked out before: a and b at the same place, and what came out.
+alloc MEMO := 65536
+alloc memo_a: List := []
+alloc memo_b: List := []
+alloc memo_r: List := []
+
+# So many things in one type, and it is taken for anything of its kinds.
+alloc MOST := 400
+
+proc type_number(k: Int, all: [Int]): Int {
+    alloc h := k
+    for t in all { h := (h * 1000003 + t) & 0xFFFFFFFFFF }
+    h := (h ^ h >> 17) & SLOTS - 1
+    alloc at := newest[h]
+    loop at >= 0 {
+        if kinds[at] == k and things[at] == all { return at }
+        at := older[at]
+    }
+    append(kinds, k)
+    append(things, all)
+    append(older, newest[h])
+    newest[h] := length(kinds) - 1
+    return length(kinds) - 1
+}
+
+# Of the outside: values that nothing is known about.
+alloc OUT_LIST := 0
+alloc OUT_DICT := 1
+alloc OUT_PROC := 2
+alloc SOME_BYTES := 3
+alloc MANY_LISTS := 4       # so many that they are not told apart any more
+alloc MANY_DICTS := 5
+alloc MANY_PROCS := 6
+
+alloc ANY := 0
+alloc T_NONE := 0
+alloc T_BOOL := 0
+alloc T_TRUE := 0
+alloc T_FALSE := 0
+alloc T_INT := 0
+alloc T_FLOAT := 0
+alloc T_STRING := 0
+alloc T_BYTES := 0
+alloc T_LIST := 0
+alloc T_DICT := 0
+
+proc join(a: Int, b: Int): Int {
+    if a == b or b == 0 { return a }
+    if a == 0 { return b }
+    alloc at := (a * 7919 + b) & MEMO - 1
+    if memo_a[at] == a and memo_b[at] == b { return memo_r[at] }
+    alloc x := things[a]
+    alloc y := things[b]
+    alloc all := x
+    if length(y) > 0 and x != y {
+        all := []
+        alloc i := 0
+        for t in y {
+            loop i < length(x) and x[i] < t {
+                append(all, x[i])
+                i += 1
+            }
+            if i < length(x) and x[i] == t { i += 1 }
+            append(all, t)
+        }
+        loop i < length(x) {
+            append(all, x[i])
+            i += 1
+        }
+    }
+    alloc k := kinds[a] | kinds[b]
+    alloc r := length(all) > MOST or has_many(all) ? too_many(k, all) : type_number(k, all)
+    memo_a[at] := a
+    memo_b[at] := b
+    memo_r[at] := r
+    return r
+}
+
+proc unknown(of: Int): Int {
+    alloc k := of & BOOL != 0 ? of | BOOLS : of
+    alloc all := []
+    if k & LIST != 0 { append(all, OUT_LIST) }
+    if k & DICT != 0 { append(all, OUT_DICT) }
+    if k & PROC != 0 { append(all, OUT_PROC) }
+    if k & BYTES != 0 { append(all, SOME_BYTES) }
+    return type_number(k, all)
+}
+
+proc has_many(all: [Int]): Bool {
+    for t in all {
+        if t > MANY_PROCS { return false }
+        if t >= MANY_LISTS { return true }
+    }
+    return false
+}
+
+# All of one kind become one that anything may be stored into, unseen. What
+# is joined to them later goes the same way, so that a type still only grows.
+proc too_many(k: Int, all: [Int]): Int {
+    alloc left := []
+    for group in [[LISTS, MANY_LISTS], [DICT, MANY_DICTS], [PROC, MANY_PROCS]] {
+        alloc its := [t for t in all if kind_of[t] & group[0] != 0]
+        if length(its) > MOST / 3 or group[1] in its {
+            for t in its { open(t) }
+            append(left, group[1])
+        } else {
+            left := left + its
+        }
+    }
+    return type_number(k, list.sort(left))
+}
+
+# The part of a type that is of these kinds.
+proc keep(t: Int, wanted: Int): Int {
+    alloc k := wanted & (TRUE | FALSE) & kinds[t] == 0 ? wanted & ~BOOLS : wanted
+    alloc have := kinds[t]
+    if have & ~k == 0 { return t }
+    if have & k & THINGS == 0 { return have & k == 0 ? 0 : type_number(have & k, []) }
+    return type_number(have & k, [x for x in things[t] if kind_of[x] & k != 0])
+}
+
+# === Cells ==================================================================
+
+alloc c_type: [Int] := []
+alloc c_readers: [[Int]] := []   # the units that have read it
+alloc unit := -1                 # the one being read
+alloc waiting: [Int] := []
+alloc is_waiting: [Bool] := []
+
+proc cell(): Int {
+    append(c_type, 0)
+    append(c_readers, [])
+    append(c_now, -1)
+    append(c_owner, -1)
+    append(c_shared, false)
+    append(c_want, false)
+    append(c_value, none)
+    append(c_stores, 0)
+    return length(c_type) - 1
+}
+
+proc get(c: Int): Int {
+    if unit >= 0 {
+        alloc r := c_readers[c]
+        if length(r) == 0 or r[-1] != unit { append(r, unit) }
+    }
+    return c_type[c]
+}
+
+proc put(c: Int, t: Int) {
+    alloc was := c_type[c]
+    alloc now := join(was, t)
+    if now != was {
+        c_type[c] := now
+        touch(c)
+    }
+}
+
+proc touch(c: Int) {
+    alloc r := c_readers[c]
+    if length(r) > 0 {
+        c_readers[c] := []
+        for u in r { wake(u) }
+    }
+}
+
+proc wake(u: Int) {
+    if not is_waiting[u] {
+        is_waiting[u] := true
+        append(waiting, u)
+    }
+}
+
+# Variables are cells that know more.
+alloc c_now: [Int] := []         # its type in this place of the unit being read, or -1
+alloc c_owner: [Int] := []       # the unit that declares it
+alloc c_shared: [Bool] := []     # does another unit store into it?
+alloc c_want: List := []         # the type that is written, or false
+alloc c_value: List := []        # the number it is made with
+alloc c_stores: [Int] := []      # how many lines store into it
+
+# === Things =================================================================
+
+alloc A_LIST := 0
+alloc A_DICT := 1
+alloc AN_OBJECT := 2
+alloc A_CLASS := 3
+alloc A_PROC := 4
+alloc A_MODULE := 5
+alloc OUTSIDE := 6
+
+alloc what: [Int] := []
+alloc kind_of: [Int] := []
+alloc is_open: [Bool] := []      # may anything have been stored into it, unseen?
+alloc changes: [Int] := []       # a cell for those who have to know that is_open, mixed or its keys change
+alloc everything: [Int] := []    # what all its items or values are together
+alloc anywhere: [Int] := []      # what was stored under an index or key that was worked out
+alloc named: [{Int}] := []       # key or field -> cell
+alloc places: [[Int]] := []      # the first items of a list that is written out
+alloc added: [Int] := []         # what `append` put behind them
+alloc mixed: [Bool] := []        # did items change their places?
+alloc about: List := []          # the class of an object or class, the unit of a proc
+
+proc thing(w: Int, k: Int, info): Int {
+    append(what, w)
+    append(kind_of, k)
+    append(is_open, w == OUTSIDE)
+    append(changes, cell())
+    append(everything, cell())
+    append(anywhere, cell())
+    append(named, {})
+    append(places, [])
+    append(added, cell())
+    append(mixed, false)
+    append(about, info)
+    return length(what) - 1
+}
+
+proc open(t: Int) {
+    if not is_open[t] {
+        is_open[t] := true
+        touch(changes[t])
+        # What is in it can be taken out and changed unseen as well.
+        if what[t] == A_PROC {
+            called_from_outside(about[t])
+            units[about[t]].outside := true
+            open_all(c_type[units[about[t]].result])
+        }
+        if what[t] == A_CLASS { open(about[t].object) }
+        if what[t] == AN_OBJECT {
+            alloc c := about[t]
+            start_fields(c, t)
+            for name, u in c.methods {
+                put(units[u].me, of_thing(t))
+                open(proc_thing(u))
+            }
+            for p in c.parents { open(about[p].object) }
+        }
+        for x in things[c_type[everything[t]]] { open(x) }
+    }
+}
+
+proc of_thing(t: Int): Int {
+    return type_number(kind_of[t], [t])
+}
+
+proc mix(t: Int) {
+    if not mixed[t] {
+        mixed[t] := true
+        touch(changes[t])
+    }
+}
+
+# The cell for a key or a field. A cell that nothing was stored into has
+# the type 0.
+proc key_cell(t: Int, key: String): Int {
+    alloc d := named[t]
+    if not has_key(d, key) { d[key] := cell() }
+    return d[key]
+}
+
+proc put_key(t: Int, key: String, type: Int) {
+    alloc c := key_cell(t, key)
+    if c_type[c] == 0 and type != 0 { touch(changes[t]) }
+    put(c, type)
+    put(everything[t], type)
+    if is_open[t] { open_all(type) }
+}
+
+proc put_anywhere(t: Int, type: Int) {
+    put(anywhere[t], type)
+    put(everything[t], type)
+    if is_open[t] { open_all(type) }
+}
+
+proc open_all(type: Int) {
+    for x in things[type] { open(x) }
+}
+
+# What a list has at a place that is known.
+proc at_place(t: Int, i: Int): Int {
+    get(changes[t])
+    if is_open[t] { return ANY }
+    alloc first := places[t]
+    if mixed[t] or i < 0 { return get(everything[t]) }
+    return i < length(first) ? join(get(first[i]), get(anywhere[t])) : join(get(added[t]), get(anywhere[t]))
+}
+
+proc put_place(t: Int, i: Int, type: Int) {
+    if i >= 0 and i < length(places[t]) and not mixed[t] {
+        put(places[t][i], type)
+        put(everything[t], type)
+        if is_open[t] { open_all(type) }
+    } else {
+        put_anywhere(t, type)
+    }
+}
+
+# What a dict or an object has under a key: 0 when nothing ever puts any
+# there.
+proc at_key(t: Int, key: String): Int {
+    if what[t] == A_MODULE {
+        alloc names := about[t].names
+        return has_key(names, key) ? get(names[key]) : 0
+    }
+    if key == "__class__" and what[t] == AN_OBJECT { return join(ANY, of_thing(about[t].thing)) }
+    if is_open[t] or key[:2] == "__" and key != "__call__" { return ANY }
+    get(changes[t])
+    if is_open[t] { return ANY }
+    alloc rest := get(anywhere[t])
+    alloc r := join(get(key_cell(t, key)), rest)
+    # Copied in a loop over all keys: what is under which is not known.
+    alloc some := kinds[rest] & ~(NONE | TRUE | FALSE)
+    if some & some - 1 != 0 { r := join(r, ANY) }
+    if what[t] == AN_OBJECT { return join(r, method(about[t], key, t)) }
+    if what[t] == A_CLASS { return join(r, static_of(about[t], key)) }
+    return r
+}
+
+# === Classes ================================================================
+
+# A method of a class or of the one it extends, for the object `t`, or 0.
+proc method(c: Dict, name: String, t: Int): Int {
+    get(c.above)
+    if c.unknown_above { return ANY }
+    if has_key(c.methods, name) {
+        alloc u := c.methods[name]
+        put(units[u].me, of_thing(t))
+        return of_thing(proc_thing(u))
+    }
+    alloc r := 0
+    for p in c.parents { r := join(r, method(about[p], name, t)) }
+    return r
+}
+
+proc static_of(c: Dict, name: String): Int {
+    get(c.above)
+    if c.unknown_above { return ANY }
+    alloc r := 0
+    for p in c.parents { r := join(r, at_key(p, name)) }
+    return r
+}
+
+proc comes_from(c: Dict, parent: Dict): Bool {
+    if c.id == parent.id or c.unknown_above { return true }
+    for p in c.parents { if comes_from(about[p], parent) { return true } }
+    return false
+}
+
+# The names that something of this class has.
+proc names_in(t: Int): [String] {
+    alloc all := [name for name, c in named[t] if c_type[c] != 0]
+    if what[t] == A_MODULE { return dict_keys(about[t].names) }
+    if what[t] == AN_OBJECT or what[t] == A_CLASS {
+        alloc c := about[t]
+        if what[t] == AN_OBJECT { all := all + dict_keys(c.methods) }
+        for p in c.parents { all := all + names_in(what[t] == A_CLASS ? p : about[p].object) }
+    }
+    return all
+}
+
+proc new_object(t: Int, args: [Int], spread: Bool): Int {
+    alloc c := about[t]
+    get(c.above)
+    if c.unknown_above {
+        open(c.object)
+    }
+    start_fields(c, c.object)
+    alloc init := constructor(c)
+    if init < 0 {
+        if c.unknown_above or spread or length(args) == 0 { return of_thing(c.object) }
+        trouble := c.name + "() takes 0 arguments, not " + length(args)
+        return 0
+    }
+    put(units[init].me, of_thing(c.object))
+    return call_unit(init, args, spread, c.name + "()") == 0 and not returns(init) ? 0 : of_thing(c.object)
+}
+
+# Does it ever come back? Its result is not used.
+proc returns(u: Int): Bool {
+    return get(units[u].result) != 0
+}
+
+proc start_fields(c: Dict, object: Int) {
+    for p in c.parents { start_fields(about[p], object) }
+    if c.fields >= 0 {
+        put(units[c.fields].me, of_thing(object))
+        reach(c.fields)
+    }
+}
+
+proc constructor(c: Dict): Int {
+    if has_key(c.methods, "init") { return c.methods["init"] }
+    for p in c.parents {
+        alloc u := constructor(about[p])
+        if u >= 0 { return u }
+    }
+    return -1
+}
+
+# === Units ==================================================================
+
+# A unit is what is read at once: the top level of a file, the body of a
+# proc, or what the fields of a class start with.
+alloc units: [Dict] := []
+
+proc new_unit(name: String, outer: Int, file): Int {
+    append(units, {
+        name: name, file: file, outer: outer, body: false, params: [], names: [], least: 0, defaults: [],
+        left_out: [], result: cell(), want: false, me: -1, in_class: false, thing: -1, reached: false, outside: false, fields: false
+    })
+    append(is_waiting, false)
+    return length(units) - 1
+}
+
+proc proc_thing(u: Int): Int {
+    if units[u].thing < 0 { units[u].thing := thing(A_PROC, PROC, u) }
+    return units[u].thing
+}
+
+proc reach(u: Int) {
+    if not units[u].reached {
+        units[u].reached := true
+        wake(u)
+    }
+}
+
+# Something that is not in the program may call it.
+proc called_from_outside(u: Int) {
+    alloc it := units[u]
+    for p in it.params { put(p, c_want[p] == false ? ANY : written(c_want[p])) }
+    for i in 0..length(it.left_out) { it.left_out[i] := true }
+    if it.me >= 0 and c_type[it.me] == 0 { return none }
+    reach(u)
+    wake(u)
+}
+
+alloc trouble := ""     # why the last call cannot work
+alloc why_type := 0      # and of what type the value is that does not fit
+
+# Call a proc of the program with these types. 0 when it cannot work, or
+# never comes back.
+proc call_unit(u: Int, args: [Int], spread: Bool, name: String): Int {
+    alloc it := units[u]
+    alloc count := length(it.params)
+    alloc n := length(args)
+    if not spread and (n < it.least or n > count) {
+        alloc range := it.least == count ? "" : it.least + " to "
+        trouble := name + " takes " + range + count + " argument" + (count == 1 and it.least == 1 ? "" : "s") + ", not " + n
+        return 0
+    }
+    alloc given := []
+    for i, t in args {
+        if i >= count { break }
+        alloc p := it.params[i]
+        alloc fits := c_want[p] == false ? t : fitting(t, c_want[p])
+        if fits == 0 {
+            trouble := "argument " + (i + 1) + " of " + name + " must be " + c_want[p][5] + ", not " + show(t)
+            why_type := t
+            return 0
+        }
+        append(given, fits)
+    }
+    for i, t in given { put(it.params[i], t) }
+    if spread { for p in it.params { put(p, loose) } }
+    for i in it.least..count {
+        if (i >= n or spread) and not it.left_out[i - it.least] {
+            it.left_out[i - it.least] := true
+            if it.reached { wake(u) }
+        }
+    }
+    reach(u)
+    return get(it.result)
+}
+
+# === What is written behind a colon =========================================
+
+# [kinds, the expressions that are classes, the type of the items, of the
+# values, may it be any dict, its text]
+proc convert_type(type: Bool | List): Bool | List {
+    if type == false { return false }
+    alloc k := type[0]
+    if length(type[1]) > 0 { k := k | DICT }
+    if k & BOOL != 0 { k := k | BOOLS }
+    return [k, [convert(node) for node in type[1]], convert_type(type[2]), convert_type(type[3]), type[0] & DICT != 0, type[4]]
+}
+
+# The classes, or none when that is not known (yet).
+proc wanted_classes(want: List): List | None {
+    if length(want[1]) == 0 or want[4] { return none }
+    alloc all := []
+    for node in want[1] {
+        alloc t := value(node)
+        if t == 0 or kinds[t] != DICT { return none }
+        for x in things[t] {
+            if what[x] != A_CLASS { return none }
+            append(all, about[x])
+        }
+    }
+    return all
+}
+
+# What of a type can get past the test.
+proc fitting(t: Int, want: List): Int {
+    alloc k := want[0]
+    # A list with no type for its items may have been made one of bytes.
+    alloc r := keep(t, k & LIST != 0 ? k | BYTES : k)
+    if length(want[1]) > 0 and kinds[r] & DICT != 0 {
+        alloc classes := wanted_classes(want)
+        if classes != none {
+            alloc left := [x for x in things[r] if kind_of[x] != DICT or fits_class(x, classes)]
+            alloc still := 0
+            for x in left { still := still | kind_of[x] }
+            r := kinds[r] & (ALL - DICT) | still == 0 ? 0 : type_number(kinds[r] & (ALL - DICT) | still, left)
+        }
+    }
+    return r
+}
+
+proc fits_class(x: Int, classes: [Dict]): Bool {
+    if what[x] == OUTSIDE or what[x] == A_DICT and is_open[x] { return true }
+    if what[x] != AN_OBJECT { return false }
+    for c in classes { if comes_from(about[x], c) { return true } }
+    return false
+}
+
+# A value of a written type that comes from outside.
+proc written(want: List): Int {
+    alloc t := unknown(want[0])
+    alloc classes := wanted_classes(want)
+    if classes == none { return t }
+    t := keep(t, ALL - DICT)
+    for c in classes { t := join(t, of_thing(c.object)) }
+    return t
+}
+
+proc show(t: Int): String {
+    alloc k := kinds[t]
+    if k & 255 == 255 { return "Any" }
+    alloc parts := []
+    for i, name in types.KIND_NAMES {
+        if i == 6 and k & DICT != 0 {
+            alloc plain := false
+            for x in things[t] {
+                if what[x] == AN_OBJECT or what[x] == A_CLASS {
+                    append(parts, (what[x] == A_CLASS ? "the class " : "") + about[x].name)
+                } elif kind_of[x] == DICT {
+                    plain := true
+                }
+            }
+            if plain { append(parts, "Dict") }
+        } elif i == 5 and k & LISTS == BYTES {
+            append(parts, "Bytes")
+        } elif (k >> i) & 1 == 1 or i == 5 and k & BYTES != 0 {
+            append(parts, name)
+        }
+    }
+    if length(parts) > 6 { parts := parts[:6] + ["..."] }
+    if k & NONE != 0 and length(parts) == 2 { return parts[1] + "?" }
+    return list_join(parts, " | ")
+}
+
+# === From the parser's tree to the one that is read here ====================
+#
+# Names are looked up once, and a node has the one it came from in the same
+# place: [what, source, ...]. The last item of a source is its line. A node
+# that makes something has a last item for the thing.
+
+alloc files: {Dict} := {}        # path -> {path, names, procs, thing, unit}
+alloc file: Dict | Bool := false
+alloc scopes: [Dict] := []
+alloc self_cell := -1
+alloc class_now := none
+alloc in_unit := -1              # the unit whose body is converted
+alloc assigning: [List] := []    # for each loop and `try` around: the variables that are stored into
+
+proc new_scope(above: Dict | None): Dict {
+    return {names: {}, procs: {}, modules: {}, above: above}
+}
+
+proc new_variable(scope: Dict, name: String, how: Bool | String) {
+    alloc c := cell()
+    c_owner[c] := in_unit
+    scope.names[name] := c
+    if how == "proc" { scope.procs[name] := true }
+    return c
+}
+
+# The scope that a name is found in, or none. See lookup in types.omg.
+proc scope_of(name: String): Dict | None {
+    alloc later := none
+    alloc inside := true
+    alloc i := length(scopes) - 1
+    loop i >= 0 {
+        alloc scope := scopes[i]
+        if has_key(scope.names, name) {
+            if scope.above == none { return i == 0 and later != none ? later : scope }
+            if has_key(scope.above, name) { return scope }
+            if inside { later := scope }
+        }
+        if scope.above != none { inside := false }
+        i -= 1
+    }
+    return later
+}
+
+proc is_builtin(name: String): Bool {
+    if not cc.cc_is_builtin(name) { return false }
+    for s in scopes { if has_key(s.procs, name) { return false } }
+    return true
+}
+
+proc declare(target: Bool | String | List) {
+    if target != false and scopes[-1].above != none { cc.cc_collect_target_names(target, scopes[-1].above) }
+}
+
+# The variable that a line stores into, or -1.
+proc stored(name: String): Int {
+    alloc scope := scope_of(name)
+    if scope == none { return -1 }
+    alloc c := scope.names[name]
+    c_stores[c] += 1
+    if c_owner[c] != in_unit { c_shared[c] := true }
+    for l in assigning { append(l, c) }
+    return c
+}
+
+proc convert_all(nodes: [List]): [List] {
+    return [convert(n) for n in nodes]
+}
+
+proc convert_target(target: Bool | String | List): Bool | Int | List {
+    if target == false { return false }
+    if type_of(target) == 4 { return stored(target) }
+    return [item[0] == "pattern" ? convert_target(item) : (item[1] == "_" ? -1 : stored(item[1])) for item in target[1]]
+}
+
+proc convert(node: List): List {
+    alloc kind := node[0]
+    alloc source := node
+    match kind {
+        case "num" { return ["const", source, T_INT, node[1]] }
+        case "str" {
+            known_names[node[1]] := true
+            return ["const", source, T_STRING, node[1]]
+        }
+        case "fnum" { return ["const", source, T_FLOAT, none] }
+        case "bool" { return ["const", source, node[1] ? T_TRUE : T_FALSE, node[1]] }
+        case "none" { return ["const", source, T_NONE, none] }
+        case "self" { return self_cell < 0 ? ["const", source, ANY, none] : ["var", source, self_cell, "self"] }
+        case "id" {
+            alloc scope := scope_of(node[1])
+            if scope == none { return ["const", source, ANY, none] }
+            if has_key(scope.modules, node[1]) { return ["const", source, of_thing(scope.modules[node[1]]), none] }
+            return ["var", source, scope.names[node[1]], node[1]]
+        }
+        case "bin" {
+            if node[1] == "and" or node[1] == "or" or node[1] == "eq" or node[1] == "ne" {
+                return [node[1], source, convert(node[2]), convert(node[3])]
+            }
+            return ["bin", source, node[1], convert(node[2]), convert(node[3]), -1]
+        }
+        case "call" {
+            alloc args := [convert(a[0] == "spread" ? a[1] : a) for a in node[2]]
+            alloc spread := length([a for a in node[2] if a[0] == "spread"]) > 0
+            if node[1][0] == "id" {
+                alloc name := node[1][1]
+                if is_builtin(name) { return ["builtin", source, name, args, spread, -1] }
+                if name == "raise" or name == "panic" or name == "_omg_raise_again" { return ["raise", source, args] }
+            }
+            return ["call", source, node[1][0] == "id" ? callee(node[1]) : convert(node[1]), args, spread]
+        }
+        case "dot" {
+            alloc base := convert(node[1])
+            if base[0] == "const" and kinds[base[2]] == DICT {
+                # A module: the name means the variable there.
+                alloc its := about[things[base[2]][0]].names
+                return has_key(its, node[2]) ? ["var", source, its[node[2]], node[1][1] + "." + node[2]] : ["const", source, ANY, none]
+            }
+            return ["dot", source, base, node[2]]
+        }
+        case "index" {
+            # Reading a key is no sign that there is one.
+            alloc at := node[2][0] == "str" ? ["const", source, T_STRING, node[2][1]] : convert(node[2])
+            return ["index", source, convert(node[1]), at]
+        }
+        case "fstr" { return ["fstr", source, convert_all(node[1])] }
+        case "format" { return ["format", source, convert_all(node[1]), node[2]] }
+        case "list" {
+            alloc spread := [p[0] == "spread" for p in node[1]]
+            return ["list", source, [convert(p[0] == "spread" ? p[1] : p) for p in node[1]], spread, -1]
+        }
+        case "dict" {
+            for p in node[1] { if length(p) != 3 { known_names[p[0]] := true } }
+            return ["dict", source, [[length(p) == 3 ? none : p[0], convert(p[1])] for p in node[1]], -1]
+        }
+        case "slice", "slice_step" {
+            return ["slice", source, convert(node[1]), [convert(p) for p in node[2:-1] if p != false], -1]
+        }
+        case "unary" {
+            if node[1] == "not" { return ["not", source, convert(node[2])] }
+            return ["unary", source, node[1], convert(node[2])]
+        }
+        case "in", "is" { return [kind, source, convert(node[1]), convert(node[2])] }
+        case "not_in" { return ["not", source, ["in", source, convert(node[1]), convert(node[2])]] }
+        case "is_not" { return ["not", source, ["is", source, convert(node[1]), convert(node[2])]] }
+        case "range" { return ["range", source, convert(node[1]), convert(node[2])] }
+        case "ternary" { return ["ternary", source, convert(node[1]), convert(node[2]), convert(node[3])] }
+        case "coalesce" { return ["coalesce", source, convert(node[1]), convert(node[2])] }
+        case "list_comp" { return convert_comprehension(node[2], node[3], node[4], node[5], [node[1]], source) }
+        case "dict_comp" { return convert_comprehension(node[3], node[4], node[5], node[6], [node[1], node[2]], source) }
+        case "anon_func" { return ["proc", source, convert_proc("", node[1], node[2], types.sig_at(node, 4))] }
+        case "super_call" { return ["super", source, node[1], convert_all(node[2]), class_now, self_cell] }
+    }
+    return ["const", source, ANY, none]
+}
+
+# A call of a name that the proc itself declares further down is one of the
+# file's proc with that name.
+proc callee(node: List): List {
+    alloc scope := scope_of(node[1])
+    if scope != none and scope.above != none and not has_key(scope.above, node[1]) and has_key(scopes[0].procs, node[1]) {
+        return ["var", node, scopes[0].names[node[1]], node[1]]
+    }
+    return convert(node)
+}
+
+proc convert_comprehension(var1, var2, iter: List, cond: Bool | List, parts: [List], source: List): List {
+    alloc over := convert(iter)
+    alloc scope := new_scope(none)
+    for name in dict_keys(cc.cc_collect_target_names(var2, cc.cc_collect_target_names(var1, {}))) { new_variable(scope, name, false) }
+    append(scopes, scope)
+    alloc r := ["comp", source, convert_target(var1), convert_target(var2), over, cond == false ? false : convert(cond), convert_all(parts), -1]
+    list_pop(scopes)
+    return r
+}
+
+proc convert_proc(name: String, params: [String], block: List, sig: Bool | List): Int {
+    alloc u := new_unit(name, in_unit, file)
+    alloc it := units[u]
+    alloc outer := in_unit
+    alloc loops := assigning
+    assigning := []
+    in_unit := u
+    it.me := -1
+    alloc scope := new_scope({})
+    append(scopes, scope)
+    alloc wants := sig == false ? {} : {n: convert_type(t) for n, t in sig[0]}
+    if sig != false and sig[1] != false { it.want := convert_type(sig[1]) }
+    alloc values := types.defaults_of(sig)
+    it.least := length(params) - length(values)
+    # A default value sees the parameters before its own.
+    for i, p in params {
+        if i >= it.least {
+            append(it.defaults, convert(values[i - it.least]))
+            append(it.left_out, false)
+        }
+        alloc c := new_variable(scope, p, false)
+        scope.above[p] := true
+        if has_key(wants, p) { c_want[c] := wants[p] }
+        c_stores[c] := 1
+        append(it.params, c)
+    }
+    for n, how in cc.cc_collect_declared(block, {}) { if not has_key(scope.names, n) { new_variable(scope, n, how) } }
+    write_types(block, scope)
+    it.body := convert_statement(block)
+    list_pop(scopes)
+    in_unit := outer
+    assigning := loops
+    return u
+}
+
+proc write_types(block: List, scope: Dict) {
+    for name, type in cc.cc_collect_types(block, {}) { c_want[scope.names[name]] := convert_type(type) }
+}
+
+proc convert_block(node: Bool | List): Bool | List {
+    return node == false ? false : convert_statement(node)
+}
+
+proc convert_statement(stmt: List): List {
+    alloc kind := stmt[0]
+    alloc source := stmt
+    match kind {
+        case "block" { return ["block", source, [convert_statement(s) for s in stmt[1]]] }
+        case "decl", "assign" {
+            alloc v := convert(stmt[2])
+            if kind == "decl" { declare(stmt[1]) }
+            alloc c := stored(stmt[1])
+            if c >= 0 and kind == "decl" and v[0] == "const" and v[2] == T_INT { c_value[c] := v[3] }
+            return ["store", source, c, v, stmt[1]]
+        }
+        case "aug_assign" {
+            alloc v := convert(stmt[3])
+            alloc was := convert(["id", stmt[1], stmt[-1]])
+            return ["store", source, stored(stmt[1]), ["bin", source, stmt[2], was, v, -1], stmt[1]]
+        }
+        case "destr_decl", "destr_assign" {
+            alloc v := convert(stmt[2])
+            if kind == "destr_decl" { declare(stmt[1]) }
+            return ["take", source, convert_target(stmt[1]), v]
+        }
+        case "attr_assign" {
+            known_names[stmt[2]] := true
+            return ["put_field", source, convert(stmt[1]), stmt[2], convert(stmt[3]), false]
+        }
+        case "aug_attr_assign" { return ["put_field", source, convert(stmt[1]), stmt[2], convert(stmt[4]), stmt[3], -1] }
+        case "index_assign" { return ["put_item", source, convert(stmt[1]), convert(stmt[2]), convert(stmt[3]), false] }
+        case "aug_index_assign" { return ["put_item", source, convert(stmt[1]), convert(stmt[2]), convert(stmt[4]), stmt[3], -1] }
+        case "emit", "facts", "expr_stmt" { return ["do", source, convert(stmt[1])] }
+        case "return" { return ["return", source, convert(stmt[1])] }
+        case "break", "continue" { return [kind, source] }
+        case "if" { return ["if", source, convert(stmt[1]), convert_statement(stmt[2]), convert_block(stmt[3])] }
+        case "loop" {
+            alloc into := []
+            append(assigning, into)
+            alloc r := ["loop", source, convert(stmt[1]), convert_statement(stmt[2]), into]
+            list_pop(assigning)
+            return r
+        }
+        case "for" {
+            alloc over := convert(stmt[2])
+            alloc into := []
+            append(assigning, into)
+            declare(stmt[1])
+            declare(stmt[4])
+            alloc r := ["for", source, convert_target(stmt[1]), convert_target(stmt[4]), over, convert_statement(stmt[3]), into]
+            list_pop(assigning)
+            return r
+        }
+        case "match" {
+            return ["match", source, convert(stmt[1]), [[convert_all(arm[0]), convert_statement(arm[1])] for arm in stmt[2]], convert_block(stmt[3])]
+        }
+        case "caught" {
+            declare(stmt[1])
+            return ["store", source, stored(stmt[1]), ["const", source, T_STRING, none], stmt[1]]
+        }
+        case "try" {
+            alloc into := []
+            append(assigning, into)
+            alloc body := convert_statement(stmt[1])
+            list_pop(assigning)
+            alloc name := -1
+            if stmt[2] != false {
+                declare(stmt[2])
+                name := stored(stmt[2])
+            }
+            return ["try", source, body, name, convert_block(stmt[3]), convert_block(stmt[4]), into]
+        }
+        case "func" {
+            declare(stmt[1])
+            alloc u := convert_proc(stmt[1], stmt[2], stmt[3], types.sig_at(stmt, 5))
+            alloc c := stored(stmt[1])
+            # The procs of a file are there before its first line runs.
+            if length(scopes) == 1 { put(c, of_thing(proc_thing(u))) }
+            return ["store", source, c, ["proc", source, u], stmt[1]]
+        }
+        case "class" { return convert_class(stmt) }
+        case "import" {
+            alloc path := cc.cc_resolve_import_path(stmt[1], file.path)
+            declare(stmt[2])
+            alloc scope := scope_of(stmt[2])
+            if scope != none and has_key(scope.modules, stmt[2]) { return ["block", source, []] }
+            return ["store", source, stored(stmt[2]), ["const", source, has_key(files, path) ? of_thing(files[path].thing) : ANY, none], stmt[2]]
+        }
+    }
+    return ["block", source, []]
+}
+
+alloc classes_made := 0
+
+proc convert_class(stmt: List): List {
+    alloc source := stmt
+    alloc parent := stmt[2] == false ? false : convert(stmt[2])
+    classes_made += 1
+    alloc c := {
+        id: classes_made, name: stmt[1], parents: [], unknown_above: false, above: cell(), methods: {}, fields: -1, object: -1, thing: -1
+    }
+    c.object := thing(AN_OBJECT, DICT, c)
+    c.thing := thing(A_CLASS, DICT, c)
+    declare(stmt[1])
+    alloc its := stored(stmt[1])
+    alloc self_outside := self_cell
+    alloc class_outside := class_now
+    self_cell := -1
+    class_now := none
+    alloc statics := [[m[0], convert_proc(stmt[1] + "." + m[0], m[1], m[2], types.sig_at(m, 4))] for m in stmt[6]]
+    self_cell := self_outside
+    class_now := class_outside
+    alloc values := [[f[0], convert(f[1]), f[-1]] for f in stmt[4]]
+    class_now := c
+    if length(stmt[3]) > 0 {
+        c.fields := new_unit(stmt[1], in_unit, file)
+        alloc it := units[c.fields]
+        it.fields := true
+        alloc outer := in_unit
+        in_unit := c.fields
+        self_cell := cell()
+        it.me := self_cell
+        append(scopes, new_scope({}))
+        it.body := [[f[0], convert(f[1]), f[-1]] for f in stmt[3]]
+        list_pop(scopes)
+        in_unit := outer
+    }
+    for m in stmt[5] {
+        self_cell := cell()
+        alloc own := self_cell
+        alloc u := convert_proc(m[0], m[1], m[2], types.sig_at(m, 4))
+        units[u].me := own
+        c.methods[m[0]] := u
+    }
+    self_cell := self_outside
+    class_now := class_outside
+    return ["class", source, its, parent, c, statics, values, stmt[1]]
+}
+
+# === What a test says about what it tests ===================================
+#
+# In a place of the program a variable can have less than its cell: what was
+# stored last, or what a test left over. c_now has that. So can a field that
+# was tested, as in `if self.next != none`, until something is called or
+# stored that could change it: `paths` has those.
+
+alloc undo: [Int] := []          # variable, what c_now was
+alloc undo_was: [Int] := []
+alloc touched: [Int] := []       # the variables with a c_now, to forget them after the unit
+alloc depth := 0
+alloc paths: {Int} := {}
+alloc path_undo: [String] := []
+alloc path_was: [Int] := []
+alloc fragile: [Int] := []       # variables that others store into: a call ends what is known of them
+alloc aliases: [List] := []      # [t, x] after `alloc t := type_of(x)`
+alloc kills := 0
+
+proc mark(): [Int] {
+    depth += 1
+    return [length(undo), length(path_undo), length(aliases)]
+}
+
+proc back(to: [Int]) {
+    depth -= 1
+    loop length(undo) > to[0] { c_now[list_pop(undo)] := list_pop(undo_was) }
+    loop length(path_undo) > to[1] {
+        alloc text := list_pop(path_undo)
+        alloc was := list_pop(path_was)
+        if was >= 0 { paths[text] := was } elif has_key(paths, text) { dict_delete(paths, text) }
+    }
+    if length(aliases) > to[2] { list_truncate(aliases, to[2]) }
+}
+
+proc set_now(c: Int, t: Int) {
+    if depth > 0 {
+        append(undo, c)
+        append(undo_was, c_now[c])
+    }
+    append(touched, c)
+    c_now[c] := t
+    if c_shared[c] { append(fragile, c) }
+}
+
+proc set_path(text: String, t: Int) {
+    append(path_undo, text)
+    append(path_was, has_key(paths, text) ? paths[text] : -1)
+    paths[text] := t
+}
+
+# It is stored into: what was known of it before is over, also after the block.
+proc forget(c: Int) {
+    kills += 1
+    c_now[c] := -1
+    for i in 0..length(undo) { if undo[i] == c { undo_was[i] := -1 } }
+    for a in aliases { if a[0] == c or root(a[1]) == c { a[0] := -1 } }
+    if length(paths) > 0 { forget_paths() }
+}
+
+proc forget_paths() {
+    if length(paths) > 0 {
+        kills += 1
+        paths := {}
+    }
+    for i in 0..length(path_was) { path_was[i] := -1 }
+    for a in aliases { if a[1][0] != "var" { a[0] := -1 } }
+}
+
+# Something of the program ran.
+proc called_something() {
+    if length(paths) > 0 or length(path_undo) > 0 { forget_paths() }
+    if length(fragile) > 0 {
+        for c in fragile { forget(c) }
+        fragile := []
+    }
+}
+
+proc root(node: List): Int {
+    alloc n := node
+    loop n[0] == "dot" { n := n[2] }
+    return n[0] == "var" ? n[2] : -1
+}
+
+# A text for `x.y.z`, or "" for what is no variable or field of one.
+proc path(node: List): String {
+    if node[0] == "var" { return "" + node[2] }
+    if node[0] == "dot" {
+        alloc base := path(node[2])
+        return base == "" ? "" : base + "." + node[3]
+    }
+    return ""
+}
+
+proc has_path(node: List): Bool {
+    return node[0] == "var" or node[0] == "dot" and has_path(node[2])
+}
+
+proc is_plain(node: List): Bool {
+    return node[0] == "const" or has_path(node)
+}
+
+alloc quiet := 0
+
+proc type_now(node: List): Int {
+    quiet += 1
+    alloc t := value(node)
+    quiet -= 1
+    return t
+}
+
+# It has this type from here on. False when it can have none.
+proc narrow(node: List, t: Int): Bool {
+    if t == 0 { return false }
+    if node[0] == "var" { set_now(node[2], t) } else { set_path(path(node), t) }
+    return true
+}
+
+proc narrow_kinds(node: List, k: Int): Bool {
+    alloc t := type_now(node)
+    return t == 0 or narrow(node, keep(t, k))
+}
+
+# What stands in `type_of(x)`, also when that was put into a variable before.
+proc tested(node: List): List | None {
+    if node[0] == "builtin" and node[2] == "type_of" and length(node[3]) == 1 and has_path(node[3][0]) { return node[3][0] }
+    if node[0] == "var" { for a in aliases { if a[0] == node[2] { return a[1] } } }
+    return none
+}
+
+proc constant(node: List) {
+    if node[0] == "const" { return node[2] == T_INT ? node[3] : none }
+    return node[0] == "var" and c_stores[node[2]] == 1 ? c_value[node[2]] : none
+}
+
+proc kind_numbered(n: Int): Int {
+    return n == 5 ? LISTS : (n == 1 ? BOOLS : (n >= 0 and n < 8 ? 1 << n : 0))
+}
+
+proc is_nothing(t: Int): Bool {
+    return kinds[t] & ~(NONE | BOOL | FALSE) == 0
+}
+
+# The kinds that can be equal to one of these.
+proc alike(of: Int): Int {
+    # true is not false: the kind alone is not enough.
+    alloc k := of & BOOL != 0 and of & TRUE == 0 ? of : of
+    return k | (k & (INT | FLOAT) != 0 ? INT | FLOAT : 0) | (k & LISTS != 0 ? LISTS : 0)
+}
+
+# Can a == b be (or not be)? Then it is so from here on.
+# The kind that a type_of() is compared with: a number, or `other`, whose
+# type_of() it is. 0 when that can be more than one.
+proc kind_told(node: List, other: List?): Int {
+    if other != none {
+        alloc its := kinds[type_now(other)]
+        for one in [NONE, INT, FLOAT, STRING, LISTS, DICT, PROC, BOOLS] { if its != 0 and its & ~one == 0 { return one } }
+    }
+    alloc n := constant(node)
+    return n == none ? 0 : kind_numbered(n)
+}
+
+proc suppose_equal(a: List, b: List, sense: Bool): Bool {
+    alloc x := tested(a)
+    alloc y := tested(b)
+    if x != none or y != none {
+        # type_of(x) == 5, or type_of(x) == type_of(y) where y is always of one kind
+        alloc k := x == none ? 0 : kind_told(b, y)
+        if k != 0 { return narrow_kinds(x, sense ? k : ALL & ~k) }
+        k := y == none ? 0 : kind_told(a, x)
+        if k != 0 { return narrow_kinds(y, sense ? k : ALL & ~k) }
+    }
+    if not is_plain(a) and not is_plain(b) { return true }
+    alloc ta := type_now(a)
+    alloc tb := type_now(b)
+    if ta == 0 or tb == 0 { return true }
+    if sense {
+        if kinds[ta] & alike(kinds[tb]) == 0 { return false }
+        if has_path(a) and not narrow(a, keep(ta, alike(kinds[tb]))) { return false }
+        return not has_path(b) or narrow(b, keep(tb, alike(kinds[ta])))
+    }
+    # Only of these there is no more than one.
+    if ta == tb and ta in [T_NONE, T_TRUE, T_FALSE] { return false }
+    if tb in [T_NONE, T_TRUE, T_FALSE] and has_path(a) { return narrow(a, keep(ta, ALL & ~(kinds[tb] & ~BOOL))) }
+    if ta in [T_NONE, T_TRUE, T_FALSE] and has_path(b) { return narrow(b, keep(tb, ALL & ~(kinds[ta] & ~BOOL))) }
+    return true
+}
+
+proc suppose_is(node: List, class_node: List, sense: Bool): Bool {
+    if not has_path(node) { return true }
+    alloc t := type_now(node)
+    alloc of := type_now(class_node)
+    if t == 0 or of == 0 { return true }
+    alloc classes := []
+    for x in things[of] {
+        if what[x] != A_CLASS { return true }
+        append(classes, about[x])
+    }
+    alloc left := []
+    alloc k := sense ? 0 : kinds[t] & (ALL - DICT)
+    for x in things[t] {
+        if kind_of[x] != DICT {
+            if not sense { append(left, x) }
+            continue
+        }
+        alloc fits := fits_class(x, classes)
+        if sense ? fits : (not fits or what[x] == OUTSIDE or is_open[x] or about[x].unknown_above or length(classes) > 1) {
+            append(left, x)
+            k := k | DICT
+        }
+    }
+    return k != 0 and narrow(node, type_number(k, left))
+}
+
+# has_key(d, "x"), "x" in d
+proc suppose_key(node: List, key: String, sense: Bool, in_text: Bool): Bool {
+    if not sense { return true }
+    alloc t := is_plain(node) ? type_now(node) : ANY
+    if t == 0 { return true }
+    # Only a dict has keys; a text can have a text in it, and a list too.
+    if kinds[t] & DICT == 0 { return in_text }
+    alloc left := [x for x in things[t] if kind_of[x] != DICT or at_key(x, key) != 0]
+    alloc k := in_text ? kinds[t] & (ALL - DICT) : 0
+    for x in left { if in_text or kind_of[x] == DICT { k := k | kind_of[x] } }
+    if k == 0 { return false }
+    if in_text and kinds[t] & DICT != 0 and k & DICT == 0 { return true }
+    return not has_path(node) or narrow(node, type_number(k, in_text ? left : [x for x in left if kind_of[x] == DICT]))
+}
+
+# Is this the length of what never has anything in it? What the program does
+# with a list that is not empty is then nothing that this one gets to.
+proc is_empty(node: List): Bool {
+    if node[0] != "builtin" or node[2] != "length" or length(node[3]) != 1 or not is_plain(node[3][0]) { return false }
+    alloc t := type_now(node[3][0])
+    if t == 0 or kinds[t] & ~(LISTS | DICT) != 0 { return false }
+    for x in things[t] {
+        get(changes[x])
+        if x == SOME_BYTES or what[x] != A_LIST and what[x] != A_DICT or is_open[x] or get(everything[x]) != 0 { return false }
+    }
+    return true
+}
+
+# `length(x) > 0` and the like for such an x: does it hold? None: who knows.
+proc of_empty(op: String, a: List, b: List): Bool | None {
+    alloc n := constant(b)
+    if n == none or not is_empty(a) { return none }
+    match op {
+        case "eq" { return 0 == n }
+        case "ne" { return 0 != n }
+        case "lt" { return 0 < n }
+        case "le" { return 0 <= n }
+        case "gt" { return 0 > n }
+        case "ge" { return 0 >= n }
+    }
+    return none
+}
+
+# Go on as if this held (or did not). False when that cannot be.
+proc suppose(node: List, sense: Bool): Bool {
+    if node[0] == "eq" or node[0] == "ne" or node[0] == "bin" {
+        alloc its := node[0] == "bin" ? of_empty(node[2], node[3], node[4]) : of_empty(node[0], node[2], node[3])
+        if its != none { return its == sense }
+    }
+    match node[0] {
+        case "not" { return suppose(node[2], not sense) }
+        case "and" { return sense ? suppose(node[2], true) and suppose(node[3], true) : one_or_other(node[2], node[3], false) }
+        case "or" { return sense ? one_or_other(node[2], node[3], true) : suppose(node[2], false) and suppose(node[3], false) }
+        case "eq" { return suppose_equal(node[2], node[3], sense) }
+        case "ne" { return suppose_equal(node[2], node[3], not sense) }
+        case "is" { return suppose_is(node[2], node[3], sense) }
+        case "in" {
+            if node[2][0] == "const" and node[2][2] == T_STRING {
+                return suppose_key(node[3], node[2][3], sense, true)
+            }
+            alloc x := tested(node[2])
+            if x != none and node[3][0] == "list" {
+                alloc k := 0
+                for part in node[3][2] {
+                    alloc n := constant(part)
+                    if n == none { return true }
+                    k := k | kind_numbered(n)
+                }
+                return narrow_kinds(x, sense ? k : ALL & ~k)
+            }
+            return true
+        }
+        case "builtin" {
+            if node[2] == "has_key" and length(node[3]) == 2 and node[3][1][0] == "const" and node[3][1][2] == T_STRING {
+                return suppose_key(node[3][0], node[3][1][3], sense, false)
+            }
+            return true
+        }
+        case "const" {
+            return kinds[node[2]] & ~(BOOLS | NONE) != 0 or (node[2] == T_TRUE) == sense
+        }
+        case "var", "dot" {
+            if not has_path(node) { return true }
+            alloc t := type_now(node)
+            if t == 0 { return true }
+            # All kinds but procs have a value that counts as false.
+            return sense ? narrow(node, keep(t, ALL - NONE - FALSE)) : narrow(node, keep(t, ALL - PROC - TRUE))
+        }
+    }
+    return true
+}
+
+# `a or b` holds, or `a and b` does not (sense false): one of them is so.
+proc one_or_other(a: List, b: List, sense: Bool): Bool {
+    alloc m := mark()
+    alloc first := suppose(a, sense)
+    alloc after_first := since(m)
+    back(m)
+    m := mark()
+    alloc second := suppose(a, not sense) and suppose(b, sense)
+    alloc after_second := since(m)
+    back(m)
+    if not first and not second { return false }
+    if not second { return suppose(a, sense) }
+    if not first { return suppose(a, not sense) and suppose(b, sense) }
+    for text, t in after_first {
+        if has_key(after_second, text) { set_now(int(text), join(t, after_second[text])) }
+    }
+    return true
+}
+
+# The variables that are known better than at the mark: {variable: type}
+proc since(m: [Int]): {Int} {
+    alloc all := {}
+    for i in m[0]..length(undo) { all["" + undo[i]] := c_now[undo[i]] }
+    return {c: t for c, t in all if t >= 0}
+}
+
+# === Reading expressions =====================================================
+
+alloc reporting := false
+alloc found: [String] := []
+alloc found_set := {}
+alloc failing: [List] := []      # the statements and expressions of the parser that fail
+alloc in_try := 0
+alloc maybe := 0         # tests on the way here in this unit, any of which could go the other way
+alloc first_file := ""
+alloc known_names := {}  # what the program calls a key or a field where it stores one, or writes as a text
+
+# When nothing changes any more, what fails is certain. Then it is read once
+# more as if what failed gave something, to find what is wrong behind it.
+alloc going_on := false
+alloc failures := 0
+
+proc failed(): Int {
+    failures += 1
+    return going_on ? ANY : 0
+}
+
+# `source` is what fails each time it runs.
+proc wrong(source: List, text: String) {
+    if not reporting or quiet > 0 { return none }
+    alloc full := "File \"" + file.path + "\", line " + source[-1] + ": " + text
+    append(failing, source)
+    if not has_key(found_set, full) {
+        found_set[full] := true
+        append(found, full)
+    }
+}
+
+# Is a line that needs this one for what this program does? What an imported
+# file does behind a test may be for what only other programs give it. So may
+# be a line there that finds nothing at all, `none` or `false`.
+proc is_ours(t: Int): Bool {
+    return file.path == first_file or not is_nothing(t) and (maybe == 0 or kinds[t] & THINGS != 0)
+}
+
+proc not_right(source: List, t: Int, text: String) {
+    if is_ours(t) { wrong(source, text) }
+}
+
+# The thing that a node makes.
+proc made(node: List, w: Int, k: Int): Int {
+    if node[-1] < 0 { node[-1] := thing(w, k, none) }
+    return node[-1]
+}
+
+# What the items of all lists of a type are, 0 when there are none.
+proc items_of(t: Int): Int {
+    alloc r := 0
+    for x in things[t] {
+        if kind_of[x] & LISTS != 0 { r := join(r, all_of(x)) }
+    }
+    return r
+}
+
+proc values_of(t: Int): Int {
+    alloc r := 0
+    for x in things[t] {
+        if kind_of[x] & DICT != 0 { r := join(r, all_of(x)) }
+    }
+    return r
+}
+
+proc all_of(x: Int): Int {
+    if what[x] == A_MODULE {
+        alloc r := 0
+        for name, c in about[x].names { r := join(r, get(c)) }
+        return r
+    }
+    get(changes[x])
+    return is_open[x] ? ANY : get(everything[x])
+}
+
+# A new list with items of this type.
+proc new_list(node: List, k: Int, items: Int): Int {
+    alloc x := made(node, A_LIST, k)
+    if items != 0 { put_anywhere(x, items) }
+    return of_thing(x)
+}
+
+# What a test gives: true or false, or only one of them.
+proc truth(node: List): Int {
+    quiet += 1
+    alloc m := mark()
+    alloc r := suppose(node, true) ? T_TRUE : 0
+    back(m)
+    m := mark()
+    if suppose(node, false) { r := join(r, T_FALSE) }
+    back(m)
+    quiet -= 1
+    return r == 0 ? T_BOOL : r
+}
+
+proc may_hold(t: Int): Bool { return kinds[t] & ~(NONE | BOOL | FALSE) != 0 }
+proc may_not_hold(t: Int): Bool { return kinds[t] & ~(PROC | BOOL | TRUE) != 0 }
+
+proc opposite(t: Int): Int {
+    if t == 0 { return 0 }
+    return may_hold(t) ? (may_not_hold(t) ? T_BOOL : T_FALSE) : T_TRUE
+}
+
+# The value of an expression. 0 when it never has one: it fails each time,
+# or something in it never comes back.
+proc value(node: List): Int { return read(node, true) }
+
+# The same for something that is tested: whether it is true comes from suppose.
+proc test(node: List): Int { return read(node, false) }
+
+proc read(node: List, exact: Bool): Int {
+    match node[0] {
+        case "const" { return node[2] }
+        case "var" {
+            alloc now := c_now[node[2]]
+            return now >= 0 ? now : get(node[2])
+        }
+        case "dot" {
+            alloc base := value(node[2])
+            if base == 0 { return 0 }
+            if length(paths) > 0 {
+                alloc text := path(node)
+                if text != "" and has_key(paths, text) { return paths[text] }
+            }
+            return member(base, node[3], node[1])
+        }
+        case "call" { return call(node) }
+        case "builtin" {
+            alloc r := builtin(node)
+            return r != 0 and exact and node[2] == "has_key" ? truth(node) : r
+        }
+        case "index" { return index(node) }
+        case "bin" {
+            alloc a := value(node[3])
+            alloc b := value(node[4])
+            return a == 0 or b == 0 ? 0 : operate(node[2], a, b, node)
+        }
+        case "eq", "ne" {
+            if value(node[2]) == 0 or value(node[3]) == 0 { return 0 }
+            return exact ? truth(node) : T_BOOL
+        }
+        case "and", "or" {
+            alloc left := test(node[2])
+            if left == 0 { return 0 }
+            if node[0] == "and" and not may_hold(left) { return T_FALSE }
+            if node[0] == "or" and not may_not_hold(left) { return T_TRUE }
+            alloc m := mark()
+            # The right side may fail: then it is not one that is always read.
+            maybe += 1
+            if suppose(node[2], node[0] == "and") { test(node[3]) }
+            maybe -= 1
+            back(m)
+            return exact ? truth(node) : T_BOOL
+        }
+        case "not" {
+            alloc t := opposite(test(node[2]))
+            return t == T_BOOL and exact ? truth(node) : t
+        }
+        case "fstr" {
+            for part in node[2] { if value(part) == 0 { return 0 } }
+            return T_STRING
+        }
+        case "format" {
+            for part in node[2] { if value(part) == 0 { return 0 } }
+            return T_STRING
+        }
+        case "list" { return list_of(node) }
+        case "dict" { return dict_of(node) }
+        case "slice" {
+            alloc t := value(node[2])
+            for part in node[3] { if value(part) == 0 { return 0 } }
+            if t == 0 { return 0 }
+            alloc k := kinds[t] & (STRING | LISTS)
+            if k == 0 {
+                not_right(node[1], t, "there is no part of " + show(t))
+                return failed()
+            }
+            alloc r := k & STRING != 0 ? T_STRING : 0
+            if k & LISTS == 0 { return r }
+            return join(r, k & LISTS == BYTES ? T_BYTES : new_list(node, k & LISTS, items_of(t)))
+        }
+        case "unary" {
+            alloc t := value(node[3])
+            if t == 0 or node[2] == "plus" { return t }
+            alloc k := types.operator_kinds(node[2] == "neg" ? "sub" : "bxor", INT, kinds[t] & 511)
+            if k == 0 {
+                wrong(node[1], "`" + (node[2] == "neg" ? "-" : "~") + "` does not work for " + show(t))
+                return failed()
+            }
+            return type_number(k, [])
+        }
+        case "in" {
+            alloc a := value(node[2])
+            alloc t := value(node[3])
+            if a == 0 or t == 0 { return 0 }
+            if kinds[t] & (STRING | LISTS | DICT) == 0 {
+                not_right(node[1], t, "nothing can be in " + show(t))
+                return failed()
+            }
+            return exact ? truth(node) : T_BOOL
+        }
+        case "is" {
+            alloc a := value(node[2])
+            alloc t := value(node[3])
+            if a == 0 or t == 0 { return 0 }
+            if kinds[t] & DICT == 0 {
+                not_right(node[1], t, "`is` needs a class, not " + show(t))
+                return failed()
+            }
+            return exact ? truth(node) : T_BOOL
+        }
+        case "range" {
+            for side in [node[2], node[3]] {
+                alloc t := value(side)
+                if t == 0 { return 0 }
+                if kinds[t] & INT == 0 {
+                    wrong(node[1], "a range goes from an Int to an Int, not " + show(t))
+                    return failed()
+                }
+            }
+            return T_BYTES
+        }
+        case "ternary" {
+            alloc t := test(node[2])
+            if t == 0 { return 0 }
+            alloc r := 0
+            maybe += 1
+            alloc m := mark()
+            if may_hold(t) and suppose(node[2], true) { r := value(node[3]) }
+            back(m)
+            m := mark()
+            if may_not_hold(t) and suppose(node[2], false) { r := join(r, value(node[4])) }
+            back(m)
+            maybe -= 1
+            return r
+        }
+        case "coalesce" {
+            alloc a := value(node[2])
+            if a == 0 or kinds[a] & NONE == 0 { return a }
+            return join(keep(a, ALL - NONE), value(node[3]))
+        }
+        case "comp" { return comprehension(node) }
+        case "proc" { return of_thing(proc_thing(node[2])) }
+        case "raise" {
+            for a in node[2] { open_all(value(a)) }
+            return 0
+        }
+        case "super" { return super_call(node) }
+    }
+    return ANY
+}
+
+proc list_of(node: List): Int {
+    alloc x := node[-1]
+    if x < 0 {
+        x := made(node, A_LIST, LIST)
+        # Long ones are tables, where one item is like the other.
+        if length(node[2]) <= 24 and not (true in node[3]) { places[x] := [cell() for p in node[2]] }
+    }
+    alloc fixed := length(places[x]) > 0
+    for i, part in node[2] {
+        alloc t := value(part)
+        if t == 0 { return 0 }
+        if fixed {
+            put_place(x, i, t)
+        } elif node[3][i] {
+            t := spread_items(t, node[1])
+            if t != 0 { put_anywhere(x, t) }
+        } else {
+            put_anywhere(x, t)
+        }
+    }
+    return of_thing(x)
+}
+
+proc spread_items(t: Int, source: List): Int {
+    return kinds[t] & STRING != 0 ? join(T_STRING, items_of(t)) : items_of(t)
+}
+
+proc dict_of(node: List): Int {
+    alloc x := made(node, A_DICT, DICT)
+    alloc r := of_thing(x)
+    for pair in node[2] {
+        alloc t := value(pair[1])
+        if t == 0 { return 0 }
+        if pair[0] != none {
+            put_key(x, pair[0], t)
+            continue
+        }
+        for from in things[t] {
+            if kind_of[from] != DICT { continue }
+            get(changes[from])
+            if is_open[from] or what[from] == A_MODULE {
+                open(x)
+                continue
+            }
+            for key, c in named[from] {
+                alloc its := get(c)
+                if its != 0 { put_key(x, key, its) }
+            }
+            alloc rest := get(anywhere[from])
+            if rest != 0 { put_anywhere(x, rest) }
+            # The copy of an object is one too.
+            if what[from] == AN_OBJECT { r := join(r, of_thing(from)) }
+        }
+    }
+    return r
+}
+
+proc comprehension(node: List): Int {
+    alloc t := value(node[4])
+    if t == 0 { return 0 }
+    alloc x := made(node, length(node[6]) == 1 ? A_LIST : A_DICT, length(node[6]) == 1 ? LIST : DICT)
+    if go_through(node[2], node[3], t, node[4], node[1]) {
+        alloc m := mark()
+        alloc goes := true
+        if node[5] != false {
+            goes := test(node[5]) != 0 and suppose(node[5], true)
+        }
+        if goes {
+            alloc last := 0
+            for part in node[6] { last := value(part) }
+            if last != 0 { put_anywhere(x, last) }
+        }
+        back(m)
+    }
+    return of_thing(x)
+}
+
+# The names of a loop. False when there is never anything to go through.
+proc go_through(first: Bool | Int | List, second: Bool | Int | List, t: Int, over: List, source: List): Bool {
+    alloc each := [source[-1]]       # what is wrong for each item is not wrong where there is none
+    if over[0] == "range" {
+        store_into(first, T_INT, each)
+        if second != false { store_into(second, T_INT, each) }
+        return true
+    }
+    alloc k := kinds[t]
+    if k & (STRING | LISTS | DICT) == 0 {
+        not_right(source, t, "there is nothing to go through in " + show(t))
+        return failed() != 0
+    }
+    alloc one := 0
+    alloc number := 0
+    alloc item := 0
+    if k & STRING != 0 {
+        one := T_STRING
+        number := T_INT
+        item := T_STRING
+    }
+    if k & LISTS != 0 {
+        alloc its := items_of(t)
+        if its != 0 {
+            one := join(one, its)
+            number := T_INT
+            item := join(item, its)
+        }
+    }
+    if k & DICT != 0 {
+        alloc its := values_of(t)
+        if its != 0 {
+            one := join(one, T_STRING)
+            number := join(number, T_STRING)
+            item := join(item, its)
+        }
+    }
+    if one == 0 { return false }
+    if second == false {
+        store_into(first, one, each)
+    } else {
+        store_into(first, number, each)
+        store_into(second, item, each)
+    }
+    return true
+}
+
+proc store_into(target: Bool | Int | List, t: Int, source: List) {
+    if type_of(target) == 2 {
+        if target >= 0 { store(target, t, source, "it") }
+        return true
+    }
+    if t == 0 { return false }
+    if kinds[t] & LISTS == 0 {
+        not_right(source, t, "only a list can be taken apart, not " + show(t))
+        return failed() != 0
+    }
+    for i, part in target {
+        alloc its := 0
+        for x in things[t] { if kind_of[x] & LISTS != 0 { its := join(its, at_place(x, i)) } }
+        if type_of(part) == 5 or part >= 0 { store_into(part, its, source) }
+    }
+    return true
+}
+
+proc store(c: Int, t: Int, source: List, name: String): Bool {
+    if t == 0 { return false }
+    alloc want := c_want[c]
+    alloc fits := t
+    if want != false {
+        fits := fitting(t, want)
+        if fits == 0 {
+            wrong(source, name + " must be " + want[5] + ", not " + show(t))
+            return failed() != 0
+        }
+    }
+    put(c, fits)
+    if c_now[c] >= 0 or length(undo) > 0 or length(aliases) > 0 or length(paths) > 0 { forget(c) }
+    set_now(c, fits)
+    return true
+}
+
+# --- Fields and items --------------------------------------------------------
+
+proc a_kind(t: Int): String {
+    return show(t)
+}
+
+proc near(name: String, t: Int): String {
+    alloc names := []
+    for x in things[t] { if kind_of[x] == DICT and what[x] != OUTSIDE { names := names + names_in(x) } }
+    alloc other := cc.cc_nearest(name, [names])
+    return other == "" ? "" : " (did you mean '" + other + "'?)"
+}
+
+# `x.name` or x["name"]
+proc member(t: Int, name: String, source: List): Int {
+    alloc r := 0
+    for x in things[t] { if kind_of[x] == DICT { r := join(r, at_key(x, name)) } }
+    if r != 0 { return r }
+    if reporting and quiet == 0 {
+        alloc dicts := keep(t, DICT)
+        if dicts == 0 {
+            not_right(source, t, show(t) + " has no field '" + name + "'")
+        } elif in_try == 0 {
+            say_missing(source, dicts, name)
+        }
+    }
+    return failed()
+}
+
+proc say_missing(source: List, t: Int, name: String) {
+    for x in things[t] {
+        if what[x] == A_DICT {
+            # Another dict in the program has it: this line may be for that.
+            if not has_key(known_names, name) and (maybe == 0 or file.path == first_file) { wrong(source, "nothing in the program puts '" + name + "' into this dict" + near(name, t)) }
+            return none
+        }
+    }
+    wrong(source, show(t) + " has no field or method '" + name + "'" + near(name, t))
+}
+
+proc index(node: List): Int {
+    alloc t := value(node[2])
+    alloc at := value(node[3])
+    if t == 0 or at == 0 { return 0 }
+    return item(t, at, node[3], node[1])
+}
+
+proc item(t: Int, at: Int, at_node: List, source: List): Int {
+    alloc k := kinds[t]
+    if k & (STRING | LISTS | DICT) == 0 {
+        not_right(source, t, show(t) + " has no items")
+        return failed()
+    }
+    if k & DICT == 0 and kinds[at] & INT == 0 {
+        wrong(source, "an item of " + show(t) + " has an Int as its number, not " + show(at))
+        return failed()
+    }
+    alloc r := k & STRING != 0 and kinds[at] & INT != 0 ? T_STRING : 0
+    alloc number := none
+    if k & LISTS != 0 and kinds[at] & INT != 0 { number := place_of(at_node) }
+    alloc key := at_node[0] == "const" and at_node[2] == T_STRING ? at_node[3] : none
+    for x in things[t] {
+        if kind_of[x] & LISTS != 0 {
+            if kinds[at] & INT != 0 { r := join(r, number == none ? all_of(x) : at_place(x, number)) }
+        } elif kind_of[x] == DICT {
+            if key != none {
+                r := join(r, at_key(x, key))
+            } else {
+                r := join(r, all_of(x))
+                if what[x] == AN_OBJECT {
+                    r := join(r, ANY)
+                    for name in names_in(x) { r := join(r, at_key(x, name)) }
+                }
+            }
+        }
+    }
+    if r == 0 and k == DICT and key != none and in_try == 0 { say_missing(source, t, key) }
+    return r == 0 and (k == DICT and key != none) ? failed() : r
+}
+
+proc place_of(node: List) {
+    if node[0] == "unary" and node[2] == "neg" { return -1 }
+    return constant(node)
+}
+
+# --- Operators -----------------------------------------------------------------
+
+proc operate(op: String, a: Int, b: Int, node: List): Int {
+    alloc k := types.operator_kinds(op, kinds[a] & 511, kinds[b] & 511)
+    if k == 0 {
+        not_right(node[1], is_nothing(a) ? a : b, "`" + types.OPERATORS[op] + "` does not work for " + show(a) + " and " + show(b))
+        return failed()
+    }
+    alloc r := k & (ALL - LISTS) == 0 ? 0 : unknown(k & (ALL - LISTS))
+    if k & LISTS == 0 { return r }
+    if k & LISTS == BYTES { return join(r, T_BYTES) }
+    return join(r, new_list(node, k & LISTS, join(items_of(a), items_of(b))))
+}
+
+# --- Calls ------------------------------------------------------------------------
+
+proc call(node: List): Int {
+    alloc callee := value(node[2])
+    alloc args := [value(a) for a in node[3]]
+    if callee == 0 or 0 in args { return 0 }
+    if node[4] { args := spread_args(args, node) }
+    alloc name := called(node[2])
+    trouble := ""
+    why_type := 0
+    alloc r := call_type(callee, args, node[4], name, 0)
+    if r == 0 and trouble != "" and trouble != "-" {
+        if why_type == 0 { wrong(node[1], trouble) } else { not_right(node[1], why_type, trouble) }
+        r := failed()
+    }
+    called_something()
+    return r
+}
+
+alloc loose := 0        # with `*xs` among the arguments, what each of them may be
+
+proc spread_args(args: [Int], node: List): [Int] {
+    loose := ANY
+    for a in args { loose := join(loose, join(a, spread_items(a, node))) }
+    return []
+}
+
+proc called(node: List): String {
+    if node[0] == "var" { return node[3] + "()" }
+    if node[0] == "dot" { return node[3] + "()" }
+    return "the proc"
+}
+
+# Call whatever is in `t`. `trouble` says why, when nothing in it can be
+# called like this; it is "-" when something can.
+proc call_type(t: Int, args: [Int], spread: Bool, name: String, hops: Int): Int {
+    alloc r := 0
+    alloc works := false
+    alloc why := ""
+    if kinds[t] & STRING != 0 {
+        # The text of a name calls the proc with that name. What is unknown only
+        # because something failed calls none.
+        if not going_on or kinds[t] == STRING { call_by_name() }
+        works := true
+        r := ANY
+    }
+    for x in things[t] {
+        if kind_of[x] & (PROC | DICT) == 0 { continue }
+        alloc one := 0
+        trouble := ""
+        match what[x] {
+            case 4 { one := call_unit(about[x], args, spread, name) }
+            case 3 { one := new_object(x, args, spread) }
+            case 6 {
+                one := ANY
+                for a in args { open_all(a) }
+                if spread { open_all(loose) }
+            }
+            case 5 { trouble := "a module cannot be called" }
+            else {
+                alloc own := is_open[x] ? ANY : at_key(x, "__call__")
+                if own == 0 {
+                    trouble := show(of_thing(x)) + " cannot be called"
+                } elif hops < 8 {
+                    one := call_type(own, args, spread, name, hops + 1)
+                    if trouble == "-" { trouble := "" }
+                } else {
+                    one := ANY
+                }
+            }
+        }
+        if trouble == "" { works := true } else { why := trouble }
+        r := join(r, one)
+    }
+    if works {
+        trouble := "-"
+    } elif why != "" {
+        trouble := why
+    } else {
+        trouble := show(t) + " cannot be called"
+        why_type := t
+    }
+    return r
+}
+
+alloc by_name := false
+
+# Every proc whose name stands somewhere as a text may be called. What it
+# gives is then something unknown for the caller, and nothing is said about
+# that; so it is not opened here.
+proc call_by_name() {
+    if by_name { return none }
+    by_name := true
+    for path, f in files {
+        for name in dict_keys(f.procs) {
+            for x in things[c_type[f.names[name]]] { if what[x] == A_PROC { called_from_outside(about[x]) } }
+        }
+    }
+}
+
+proc super_call(node: List): Int {
+    alloc args := [value(a) for a in node[3]]
+    if 0 in args { return 0 }
+    if node[4] == none or node[5] < 0 { return ANY }
+    alloc c := node[4]
+    alloc own := get(node[5])
+    get(c.above)
+    alloc r := 0
+    trouble := ""
+    alloc known := false
+    for p in c.parents {
+        alloc u := node[2] == "init" ? constructor(about[p]) : method_unit(about[p], node[2])
+        if u < 0 {
+            if node[2] == "init" { r := join(r, T_NONE) }
+            continue
+        }
+        known := true
+        put(units[u].me, own)
+        r := join(r, call_unit(u, args, false, "super." + node[2] + "()"))
+    }
+    if c.unknown_above {
+        r := ANY
+        for a in args { open_all(a) }
+    }
+    if r == 0 and trouble != "" {
+        wrong(node[1], trouble)
+        r := failed()
+    }
+    if not known and r == 0 and in_try == 0 and length(c.parents) > 0 {
+        wrong(node[1], "no class above has a method '" + node[2] + "'")
+        r := failed()
+    }
+    called_something()
+    return r
+}
+
+proc method_unit(c: Dict, name: String): Int {
+    if has_key(c.methods, name) { return c.methods[name] }
+    for p in c.parents {
+        alloc u := method_unit(about[p], name)
+        if u >= 0 { return u }
+    }
+    return -1
+}
+
+# What builtins do to what they are given, besides what types.omg knows.
+proc builtin(node: List): Int {
+    alloc name := node[2]
+    alloc args := [value(a) for a in node[3]]
+    if 0 in args { return 0 }
+    if name in ["exit", "exit_with_error", "process_exec"] { return 0 }
+    if node[4] {
+        for a in args { open_all(join(a, items_of(a))) }
+        return ANY
+    }
+    alloc source := node[1]
+    if not has_key(types.BUILTINS, name) {
+        for a in args { open_all(a) }
+        return ANY
+    }
+    alloc known := types.builtin_type(name)
+    alloc wants := known[0]
+    if length(args) < known[1] or length(args) > length(wants) {
+        wrong(source, name + "() takes " + (known[1] == length(wants) ? "" : known[1] + " to ") + length(wants) + " argument" + (length(wants) == 1 ? "" : "s") + ", not " + length(args))
+        return failed()
+    }
+    for i, a in args {
+        if kinds[a] & wants[i][0] == 0 {
+            not_right(source, a, name + "() takes " + types.show(wants[i]) + (length(wants) > 1 ? " as argument " + (i + 1) : "") + ", not " + show(a))
+            return failed()
+        }
+    }
+    match name {
+        case "append" {
+            for x in things[args[0]] {
+                if kind_of[x] & LISTS == 0 { continue }
+                if what[x] == OUTSIDE {
+                    open_all(args[1])
+                } else {
+                    put(mixed[x] ? anywhere[x] : added[x], args[1])
+                    put(everything[x], args[1])
+                    if is_open[x] { open_all(args[1]) }
+                }
+            }
+            return T_NONE
+        }
+        case "list_pop" {
+            for x in things[args[0]] { if kind_of[x] & LISTS != 0 { mix(x) } }
+            return items_of(args[0])
+        }
+        case "list_truncate" {
+            for x in things[args[0]] { if kind_of[x] & LISTS != 0 { mix(x) } }
+            return T_NONE
+        }
+        case "list_repeat" { return new_list(node, LISTS, args[0]) }
+        case "freeze" { return keep(args[0], DICT) }
+        case "abs" { if kinds[args[0]] == INT or kinds[args[0]] == FLOAT { return args[0] } }
+        case "call_builtin" {
+            for a in args { open_all(a) }
+            return ANY
+        }
+    }
+    alloc r := known[2]
+    if r[0] == types.LIST and r[2] != false { return new_list(node, LIST, T_STRING) }
+    return unknown(r[0])
+}
+
+# === Reading statements =======================================================
+
+alloc broke := false     # did a `break` leave the loop being read?
+alloc here := -1
+
+# Does it go on behind it?
+proc statement(stmt: List): Bool {
+    match stmt[0] {
+        case "block" {
+            for s in stmt[2] {
+                if not statement(s) { return false }
+            }
+            return true
+        }
+        case "store" {
+            alloc t := value(stmt[3])
+            if stmt[2] < 0 { return t != 0 }
+            if not store(stmt[2], t, stmt[1], stmt[4]) { return false }
+            alloc x := tested(stmt[3])
+            if x != none and root(x) != stmt[2] and not c_shared[stmt[2]] { append(aliases, [stmt[2], x]) }
+            return true
+        }
+        case "do" { return value(stmt[2]) != 0 }
+        case "if" { return choice(stmt) }
+        case "return" {
+            alloc t := value(stmt[2])
+            if t != 0 { give(t, stmt[1]) }
+            return false
+        }
+        case "put_field" {
+            alloc t := value(stmt[2])
+            alloc v := value(stmt[4])
+            if t == 0 or v == 0 { return false }
+            if kinds[t] & DICT == 0 {
+                not_right(stmt[1], t, show(t) + " can have no field '" + stmt[3] + "'")
+                return failed() != 0
+            }
+            if stmt[5] != false {
+                alloc was := member(t, stmt[3], stmt[1])
+                if was == 0 { return false }
+                v := operate(stmt[5], was, v, stmt)
+                if v == 0 { return false }
+            }
+            for x in things[t] {
+                if kind_of[x] != DICT { continue }
+                if what[x] == OUTSIDE { open_all(v) } elif what[x] != A_MODULE { put_key(x, stmt[3], v) }
+            }
+            if length(paths) > 0 or length(path_undo) > 0 { forget_paths() }
+            return true
+        }
+        case "put_item" { return put_item(stmt) }
+        case "take" {
+            alloc t := value(stmt[3])
+            return t != 0 and store_into(stmt[2], t, stmt[1])
+        }
+        case "for" {
+            alloc t := value(stmt[4])
+            if t == 0 { return false }
+            alloc outer := broke
+            broke := false
+            alloc m := mark()
+            for c in stmt[6] { forget(c) }
+            forget_paths()
+            if go_through(stmt[2], stmt[3], t, stmt[4], stmt[1]) { statement(stmt[5]) }
+            back(m)
+            broke := outer
+            return kinds[t] & (STRING | LISTS | DICT) != 0
+        }
+        case "loop" {
+            alloc outer := broke
+            broke := false
+            for c in stmt[4] { forget(c) }
+            forget_paths()
+            alloc t := test(stmt[2])
+            if t == 0 {
+                broke := outer
+                return false
+            }
+            alloc m := mark()
+            if may_hold(t) and suppose(stmt[2], true) { statement(stmt[3]) }
+            back(m)
+            alloc left := broke
+            broke := outer
+            if left { return true }
+            return may_not_hold(t) and suppose(stmt[2], false)
+        }
+        case "break" {
+            broke := true
+            return false
+        }
+        case "continue" { return false }
+        case "match" { return matching(stmt) }
+        case "try" {
+            for c in stmt[6] { forget(c) }
+            forget_paths()
+            alloc m := mark()
+            if stmt[4] != false { in_try += 1 }
+            alloc on := statement(stmt[2])
+            if stmt[4] != false { in_try -= 1 }
+            back(m)
+            if stmt[4] != false {
+                m := mark()
+                if stmt[3] >= 0 { store(stmt[3], T_STRING, stmt[1], "it") }
+                alloc tests := maybe
+                maybe += 1
+                if statement(stmt[4]) { on := true }
+                maybe := tests
+                back(m)
+            }
+            if stmt[5] != false {
+                # It runs whichever way the rest was left.
+                m := mark()
+                if not statement(stmt[5]) { on := false }
+                back(m)
+            }
+            return on
+        }
+        case "class" { return a_class(stmt) }
+    }
+    return true
+}
+
+proc give(t: Int, source: List) {
+    alloc it := units[here]
+    alloc fits := it.want == false ? t : fitting(t, it.want)
+    if fits == 0 {
+        wrong(source, "the result of " + (it.name == "" ? "the proc" : it.name + "()") + " must be " + it.want[5] + ", not " + show(t))
+        return none
+    }
+    put(it.result, fits)
+    if it.outside { open_all(fits) }
+}
+
+proc choice(stmt: List): Bool {
+    alloc t := test(stmt[2])
+    if t == 0 { return false }
+    alloc tests := maybe
+    alloc m := mark()
+    alloc can_not := may_not_hold(t) and suppose(stmt[2], false)
+    back(m)
+    m := mark()
+    alloc before := kills
+    alloc can := may_hold(t) and suppose(stmt[2], true)
+    if can and can_not { maybe := tests + 1 }
+    alloc then_on := can and statement(stmt[3])
+    alloc changed := kills != before
+    back(m)
+    maybe := can and can_not ? tests + 1 : tests
+    m := mark()
+    alloc else_on := can_not and suppose(stmt[2], false) and (stmt[4] == false or statement(stmt[4]))
+    if then_on and else_on { maybe := tests }
+    if else_on and not then_on {
+        # From here on the test did not hold.
+        depth -= 1
+        return true
+    }
+    back(m)
+    if then_on and not else_on and not changed { suppose(stmt[2], true) }
+    return then_on or else_on
+}
+
+proc matching(stmt: List): Bool {
+    if value(stmt[2]) == 0 { return false }
+    alloc x := tested(stmt[2])
+    alloc left := x == none ? 0 : ALL
+    alloc on := false
+    alloc tests := maybe
+    for arm in stmt[3] {
+        alloc can := false
+        alloc k := 0
+        alloc m := mark()
+        for p in arm[0] {
+            if value(p) == 0 { continue }
+            alloc n := x == none ? none : constant(p)
+            if n != none {
+                k := k | kind_numbered(n)
+                left := left & ~kind_numbered(n)
+            } else {
+                k := ALL
+                alloc m2 := mark()
+                if suppose_equal(stmt[2], p, true) { can := true }
+                back(m2)
+            }
+        }
+        if x != none { can := k != 0 and narrow_kinds(x, k) }
+        maybe := tests + 1
+        if can and statement(arm[1]) { on := true }
+        back(m)
+    }
+    alloc m := mark()
+    if x == none or left != 0 and narrow_kinds(x, left) {
+        maybe := tests + 1
+        if stmt[4] == false or statement(stmt[4]) { on := true }
+    }
+    back(m)
+    maybe := tests
+    return on
+}
+
+proc put_item(stmt: List): Bool {
+    alloc t := value(stmt[2])
+    alloc at := value(stmt[3])
+    alloc v := value(stmt[4])
+    if t == 0 or at == 0 or v == 0 { return false }
+    if kinds[t] & (LISTS | DICT) == 0 {
+        not_right(stmt[1], t, "nothing can be stored into " + show(t))
+        return failed() != 0
+    }
+    if kinds[t] & DICT == 0 and kinds[at] & INT == 0 {
+        wrong(stmt[1], "an item of " + show(t) + " has an Int as its number, not " + show(at))
+        return failed() != 0
+    }
+    if stmt[5] != false {
+        alloc was := item(t, at, stmt[3], stmt[1])
+        if was == 0 { return false }
+        v := operate(stmt[5], was, v, stmt)
+        if v == 0 { return false }
+    }
+    alloc key := stmt[3][0] == "const" and stmt[3][2] == T_STRING ? stmt[3][3] : none
+    for x in things[t] {
+        if what[x] == OUTSIDE {
+            open_all(v)
+        } elif what[x] == A_MODULE {
+            continue
+        } elif kind_of[x] & LISTS != 0 {
+            if kinds[at] & INT == 0 { continue }
+            alloc number := place_of(stmt[3])
+            if number == none { put_anywhere(x, v) } else { put_place(x, number, v) }
+        } elif key != none {
+            put_key(x, key, v)
+        } else {
+            put_anywhere(x, v)
+        }
+    }
+    if length(paths) > 0 or length(path_undo) > 0 { forget_paths() }
+    return true
+}
+
+proc a_class(stmt: List): Bool {
+    alloc c := stmt[4]
+    if stmt[3] != false {
+        alloc p := value(stmt[3])
+        if p == 0 { return false }
+        alloc unknown := false
+        for x in things[p] {
+            if what[x] == A_CLASS {
+                if not (x in c.parents) and not comes_from(about[x], c) {
+                    append(c.parents, x)
+                    touch(c.above)
+                    if is_open[c.object] { open(about[x].object) }
+                }
+            } elif is_open[x] {
+                unknown := true
+            }
+        }
+        if unknown and not c.unknown_above {
+            c.unknown_above := true
+            touch(c.above)
+            open(c.object)
+        }
+    }
+    if stmt[2] >= 0 { store(stmt[2], of_thing(c.thing), stmt[1], c.name) }
+    for m in stmt[5] { put_key(c.thing, m[0], of_thing(proc_thing(m[1]))) }
+    for f in stmt[6] {
+        alloc t := value(f[1])
+        if t == 0 { return false }
+        put_key(c.thing, f[0], t)
+    }
+    return true
+}
+
+# === The whole program ============================================================
+
+proc read_unit(u: Int) {
+    alloc it := units[u]
+    here := u
+    unit := reporting ? -1 : u
+    file := it.file
+    depth := 0
+    in_try := 0
+    maybe := 0
+    if it.fields {
+        for f in it.body {
+            alloc t := value(f[1])
+            if t == 0 { break }
+            for x in things[get(it.me)] { put_key(x, f[0], t) }
+        }
+    } else {
+        for i, d in it.defaults {
+            if it.left_out[i] {
+                alloc t := value(d)
+                alloc p := it.params[it.least + i]
+                if t != 0 { put(p, c_want[p] == false ? t : fitting(t, c_want[p])) }
+            }
+        }
+        # Many a proc never gets to its end, and says so in no way that shows here.
+        if statement(it.body) and (it.want == false or fitting(T_NONE, it.want) != 0) { give(T_NONE, it.body[1]) }
+    }
+    for c in touched { c_now[c] := -1 }
+    touched := []
+    undo := []
+    undo_was := []
+    paths := {}
+    path_undo := []
+    path_was := []
+    fragile := []
+    aliases := []
+}
+
+proc start() {
+    kinds := []
+    things := []
+    newest := list_repeat(-1, SLOTS)
+    older := []
+    memo_a := list_repeat(-1, MEMO)
+    memo_b := list_repeat(-1, MEMO)
+    memo_r := list_repeat(-1, MEMO)
+    c_type := []
+    c_readers := []
+    c_now := []
+    c_owner := []
+    c_shared := []
+    c_want := []
+    c_value := []
+    c_stores := []
+    what := []
+    kind_of := []
+    is_open := []
+    changes := []
+    everything := []
+    anywhere := []
+    named := []
+    places := []
+    added := []
+    mixed := []
+    about := []
+    units := []
+    waiting := []
+    is_waiting := []
+    files := {}
+    scopes := []
+    self_cell := -1
+    class_now := none
+    in_unit := -1
+    assigning := []
+    reporting := false
+    going_on := false
+    found := []
+    found_set := {}
+    failing := []
+    by_name := false
+    unit := -1
+    quiet := 0
+    type_number(0, [])
+    T_NONE := type_number(NONE, [])
+    T_BOOL := type_number(BOOLS, [])
+    T_TRUE := type_number(BOOL | TRUE, [])
+    T_FALSE := type_number(BOOL | FALSE, [])
+    T_INT := type_number(INT, [])
+    T_FLOAT := type_number(FLOAT, [])
+    T_STRING := type_number(STRING, [])
+    thing(OUTSIDE, LIST, none)
+    thing(OUTSIDE, DICT, none)
+    thing(OUTSIDE, PROC, none)
+    thing(A_LIST, BYTES, none)
+    thing(OUTSIDE, LISTS, none)
+    thing(OUTSIDE, DICT, none)
+    thing(OUTSIDE, PROC, none)
+    put_anywhere(SOME_BYTES, T_INT)
+    ANY := unknown(ALL)
+    T_BYTES := unknown(BYTES)
+    T_LIST := unknown(LIST)
+    T_DICT := unknown(DICT)
+}
+
+
+# `units_read` is a list of [path, statements], the program first and then
+# what it imports. Returns lines to show.
+proc check(parts: [List]): [String] {
+    start()
+    known_names := {}
+    first_file := length(parts) > 0 ? parts[0][0] : ""
+    alloc all_args := thing(A_LIST, LIST, none)
+    put_anywhere(all_args, T_STRING)
+    for part in parts {
+        alloc scope := new_scope(none)
+        alloc f := {path: part[0], names: scope.names, procs: scope.procs, scope: scope, unit: 0, thing: 0}
+        file := f
+        f.unit := new_unit("", -1, f)
+        f.thing := thing(A_MODULE, DICT, f)
+        in_unit := f.unit
+        files[part[0]] := f
+        for name, t in {args: of_thing(all_args), module_file: T_STRING, current_dir: T_STRING} { put(new_variable(scope, name, false), t) }
+        for name, how in cc.cc_collect_top_names(part[1]) {
+            if has_key(scope.names, name) { put(scope.names[name], ANY) } else { new_variable(scope, name, how) }
+        }
+    }
+    for part in parts {
+        file := files[part[0]]
+        for stmt in part[1] {
+            if stmt[0] == "import" {
+                alloc path := cc.cc_resolve_import_path(stmt[1], part[0])
+                if has_key(files, path) { file.scope.modules[stmt[2]] := files[path].thing }
+            }
+        }
+    }
+    for part in parts {
+        file := files[part[0]]
+        in_unit := file.unit
+        scopes := [file.scope]
+        for stmt in part[1] { write_types(stmt, file.scope) }
+        units[file.unit].body := ["block", [0], [convert_statement(stmt) for stmt in part[1]]]
+    }
+    scopes := []
+    # What is imported runs before what imports it.
+    alloc paths_there := dict_keys(files)
+    for i in 0..length(paths_there) { reach(files[paths_there[length(paths_there) - 1 - i]].unit) }
+    settle()
+    failures := 0
+    report()
+    if failures > 0 {
+        going_on := true
+        for u in 0..length(units) { if units[u].reached { wake(u) } }
+        settle()
+        report()
+    }
+    return found
+}
+
+proc settle() {
+    alloc next := 0
+    loop next < length(waiting) {
+        alloc u := waiting[next]
+        next += 1
+        is_waiting[u] := false
+        read_unit(u)
+        if next > 20000 {
+            waiting := waiting[next:]
+            next := 0
+        }
+    }
+    waiting := []
+}
+
+proc report() {
+    reporting := true
+    for u in 0..length(units) { if units[u].reached { read_unit(u) } }
+    reporting := false
+}
+
+# For the fuzzer: the reference interpreter sees whether they do fail.
+proc failing_nodes(): [List] { return types.failing_nodes() + failing }
+
+# What types.omg finds in each proc by itself and what is found here, file by
+# file and line by line. Where both have something to say, it is the same.
+proc check_all(parts: [List]): [String] {
+    alloc rows := []
+    alloc said := {}
+    alloc order := {}
+    for i, part in parts { order[part[0]] := i }
+    proc add(all, others) {
+        for text in all {
+            alloc end := str_find(text, "\", line ")
+            alloc colon := str_find(text, ": ", end)
+            if has_key(others, text[:colon]) { continue }
+            said[text[:colon]] := true
+            append(rows, [order[text[6:end]], int(text[end + 8:colon]), text])
+        }
+    }
+    add(types.check(parts), {})
+    add(check(parts), {**said})
+    return [row[2] for row in list.sort_by(rows, proc(a, b) { return a[0] == b[0] ? a[1] - b[1] : a[0] - b[0] })]
+}

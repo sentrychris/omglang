@@ -51,7 +51,9 @@ lands in all four in one change, with a test that runs on all four.
    included.
 7. `src/types.omg`: what it takes and gives, in `BUILTINS`, for
    `omg --check`, and a right call of it in `tests/types/tables.omg`. A
-   builtin that is not in the table may take and give anything.
+   builtin that is not in the table may take and give anything. One in the
+   table that keeps what it is given, or gives it back, has to be said in
+   `builtin()` of `src/flow.omg` as well.
 8. `src/backends/kinds.omg`: `BUILTINS` if it always gives the same kind,
    `READERS` if it keeps nothing of what it is given. Without either it is
    taken to do anything, which is right but slower. One that calls a proc
