@@ -330,6 +330,7 @@ With `-` behind the `%` a number has no zeros in front. The names are English.
 ```omg
 time.format(0, "%-d.%-m.%Y", "UTC")        # "1.1.1970"
 time.format(0, "%a %H:%M", "UTC")          # "Thu 00:00"
+time.format(0, "YYYY-MM-DD")               # ValueError
 ```
 
 ## iso
