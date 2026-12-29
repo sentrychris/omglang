@@ -28,10 +28,11 @@ tools/
 ├── browser/     a web browser: HTTP, TLS, HTML, CSS, layout, fonts, pictures
 ├── draw/        the drawing library: fonts, shapes, pictures, and the fonts that come with OMG
 ├── ui/          the toolkit: buttons, text fields, lists, menus, dialogs, and a gallery of them
-├── apps/        desktop applications: a text editor, a terminal, a system monitor, a log viewer, what takes room on a disk, a picture viewer, a calculator, a word processor, installing programs
+├── apps/        desktop applications: a text editor, a terminal, a system monitor, a log viewer, what takes room on a disk, a picture viewer, a calculator, a word processor, a calendar, contacts, installing programs
 ├── backup/      omg-backup: older versions of files on a USB stick
 ├── print/       printing: lp and its friends, a window that shows the pages, a queue
 ├── mail/        a mail program with a window, and the command mail
+├── calendar/    events and address books: formats, repetitions, CalDAV and CardDAV servers, reminders, and the command omg-agenda
 ├── keys/        omg-keys: passwords that programs keep, encrypted
 ├── folders/     folders of other computers (SFTP, SMB) as if they were on this one
 ├── shell/       a command shell: pipes, jobs, history, completion
@@ -123,6 +124,8 @@ Larger, demo-quality programs that compose the smaller tools.
 | `desktop/sound/soundd.omg` | A sound server for OMG OS that also runs on Linux: plays several programs at once, each with a volume, by answering the PulseAudio commands that the `audio_` builtins send. `desktop/sound/volume.omg` lists what is playing and sets volumes. See [`desktop/sound/README.md`](desktop/sound/README.md). |
 | `names/namesd.omg` | Finds the addresses behind names for all programs on OMG OS: asks name servers and remembers what they say, and finds the computers on the same network under names such as `laptop.local`, as they find this one (multicast DNS). `namesd status`, `namesd find NAME`, `namesd list`. See [`names/README.md`](names/README.md). |
 | `mail/mail.omg` | A mail program (IMAP, SMTP): a window with folders, a list and the mail, windows to write in, invitations, and under the name `mail` a command for scripts. Mails lie on this computer and can be read and written without a network. Designed mails are drawn by a process without rights that gets nothing from outside. See [`mail/README.md`](mail/README.md). |
+| `apps/calendar/calendar.omg`, `apps/contacts/contacts.omg` | A calendar and an address book: months, weeks, days, events that repeat, invitations, people with their pictures, `.ics` and `.vcf` files. See [`apps/calendar/README.md`](apps/calendar/README.md) and [`apps/contacts/README.md`](apps/contacts/README.md). |
+| `calendar/agenda.omg` | `omg-agenda` shows and writes the same calendars in a terminal, and in the background it reminds and keeps them in step with servers (CalDAV, CardDAV). See [`calendar/README.md`](calendar/README.md). |
 | `keys/keys.omg` | `omg-keys` keeps passwords for programs, encrypted with the password that somebody logs in with. See [`keys/README.md`](keys/README.md). |
 | `print/print.omg` | Printing on network and USB printers without drivers (IPP): a window with the pages as they will be, and under other names the commands `lp`, `lpstat`, `cancel` and `printers`. Draws texts, pictures and PDF files itself, writes PDF, and has a queue that waits for printers that are away. See [`print/README.md`](print/README.md). |
 | `scan/scan.omg` | Scanning with network and USB scanners without drivers (eSCL): a window with the pages before they are saved, and under other names the commands `scan` and `scanners`. Writes PDF, JPEG and PNG. See [`scan/README.md`](scan/README.md). |
