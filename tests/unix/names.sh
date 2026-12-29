@@ -4,7 +4,7 @@ t() { printf '%s\n' "\$ $*"; "$@"; echo "= $?"; }
 echo "-- pathchk"
 long=$(printf '%0300d' 0)
 t pathchk a/b/c; t pathchk ""; t pathchk "$long" | tail -n 1; t pathchk -p "a b"; t pathchk -p "fifteen_letters"; t pathchk -p good.name_1
-t pathchk -P -- -x; t pathchk -P ""; t pathchk --portability "ok" "not ok"; : > plain; t pathchk plain/x; t pathchk; t pathchk -p "a/-b"
+t pathchk -P -- -x; t pathchk -P ""; t pathchk --portability "ok" "not ok"; t pathchk --portability ok; : > plain; t pathchk plain/x; t pathchk; t pathchk -p "a/-b"
 echo "-- tput"
 for what in bold sgr0 "setaf 1" "setab 4" "setaf 12" "cup 4 9" clear el smul rmul rev civis cnorm smcup rmcup cuu1 "cuf 3" home; do printf '%s: ' "$what"; tput -T xterm-256color $what | od -An -c; done
 t tput -T xterm-256color colors; t tput -T dumb colors; t tput -T dumb bold; t tput -T xterm nothing; t tput -T no-such-terminal bold; t tput -T xterm am
