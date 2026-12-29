@@ -49,6 +49,11 @@ Locks of threads
 Waiting
 - A wait asks `called_away(p)` each time it wakes and returns `cut_short(done)`, or signals do not
   get through. What can be polled says so with `poll_wake_at(object)`, or epoll never tells.
+- What follows epoll lists that are in other lists takes a number from `epoll_walk` and goes into
+  each list once. How deep they lie is limited in both directions (`epoll_fits`): a task's stack in
+  the kernel has 16 KiB, so nothing may call itself as often as a program likes.
+- What a program gives can change until it is read for the last time. Copy it once and look at the
+  copy. Where it has to be read twice (`pieces_size`, `pieces_copy`), what is missing is an error.
 - Who makes a task ready calls `turn_ready(slot)`. Setting `TASK_STATE` alone loses it.
 - `pit_ticks` can go up by 100 at once or not at all: compare with `>=`, never `==`. While the
   computer rests (`rest.omg`) ticks and timeouts stand still. What keeps a value of the TSC over
