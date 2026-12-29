@@ -86,7 +86,7 @@ osa_needs clang ld.lld llvm-objcopy qemu-system-aarch64 || end_suite
 
 # These say the same on Linux and on OMG OS. The others of tests/fixtures/os have
 # machine code for x86-64 in them, or ask for what is not here.
-OSA_ALIKE=(uareas uasync ucopy ucores ucpu uepoll ufds ufifo ulimits ulinks ulocal ulocks umap unames unotify urest userve uused ufull useals usplice umore utty ulend uattrs uatimes uhandles upath uopen2)
+OSA_ALIKE=(uareas uasync ucopy ucores ucpu uepoll ufds ufifo ulimits ulinks ulocal ulocks umap unames unotify urest userve uused ufull useals usplice umore utty ulend uattrs uatimes uhandles upath uopen2 ulandlock)
 
 # These look at what is different on ARM: the registers of programs. What they print was
 # recorded on Linux 7.3.5 for ARM in the same machine of QEMU (NAME.expected).
@@ -209,7 +209,7 @@ osa_usb() {
 # In a session of its own: uasync sends signals to its whole group.
 # What root alone can do was done on Linux before.
 osa_here() {
-    if [[ " ulend uattrs uatimes uhandles upath uopen2 " == *" $1 "* ]]; then
+    if [[ " ulend uattrs uatimes uhandles upath uopen2 ulandlock " == *" $1 "* ]]; then
         { cat "tests/fixtures/os/$1.expected" && echo "ended"; } > "$OSA_W/linux/$1.out"
         return
     fi
