@@ -52,6 +52,7 @@ alloc FASTMAIL := "Fastmail wants a password that is made for one program (an �
 alloc YAHOO := "Yahoo wants a password that is made for one program (an “app password”), from the page about the safety of your account."
 alloc GOOGLE := "Google lets programs into its calendars only through a page of its own to log in, which this program does not have. Its calendars can be read with their secret address (iCal format)."
 alloc MICROSOFT := "Microsoft has no calendars that other programs can ask for. A calendar there can be published and read with its address."
+alloc st := {named: proc(name) { return named(name) }}    # who says what the names of a domain are (for tests)
 alloc KNOWN := {
     "icloud.com": {calendars: "https://caldav.icloud.com/", contacts: "https://contacts.icloud.com/", hint: APPLE},
     "fastmail.com": {calendars: "https://caldav.fastmail.com/", contacts: "https://carddav.fastmail.com/", hint: FASTMAIL},
@@ -75,21 +76,36 @@ proc domain_of(text) {
 proc fail(kind, text) { raise(kind, text) }
 
 class Dav {
-    # options: user, password; `look`, a proc that is called now and then, false gives up
+    # options: user, password; `alive`, a proc that is called with each question, for somebody
+    # who waits for us; `wait`, ms for which a server may say nothing
     proc init(options) {
         self.user := options.user
         self.password := options.password
         self.log := has_key(options, "log") ? options.log : none
         self.wait := has_key(options, "wait") ? options.wait : 60000
+        self.alive := has_key(options, "alive") ? options.alive : none
         self.first := none                 # the server that was named: only its owner gets the password
         self.ways := {}                    # by server: how it wants the password, and how often it was sent
         self.strange := none               # {host, port, sum, why}: a certificate that nobody vouches for
+        self.missed := {}                  # href -> why: what fetch() could not get the last time
     }
+
+    # Who gets the password: the server that somebody has typed, and others of the same owner. What
+    # the names of a domain say does not count for that. Those answers come without any proof, and
+    # whoever sits on the line can write them.
+    proc trusts(text) {
+        alloc t := str.trim(text)
+        alloc special := known(domain_of(t))
+        self.first := self.place(str.contains(t, "://") ? t : "https://" + (special != none and has_key(special, "calendars") ? host_of(special.calendars) : domain_of(t)))
+        return none
+    }
+    proc is_owner(p) { return p.host == self.first.host or site.same_site(url.parse(web.text_of(p)), url.parse(web.text_of(self.first))) }
 
     # One question, wherever it leads. {status, headers (a proc), body, url}
     proc ask(method, address, headers, body) {
         alloc p := self.place(address)
         if self.first == none { self.first := p }
+        if self.alive != none { alloc alive := self.alive alive() }
         for turn in 0..8 {
             alloc a := self.once(method, p, headers, body)
             if a.status in web.MOVED and a.where != none {
@@ -109,9 +125,11 @@ class Dav {
 
     proc once(method, p, headers, body) {
         alloc key := web.origin(p)
-        alloc owner := p.host == self.first.host or site.same_site(url.parse(web.text_of(p)), url.parse(web.text_of(self.first)))
+        alloc owner := self.is_owner(p)
         for try_ in 0..3 {
             alloc q := web.question(method, p)
+            # what is on this computer is no business of a proxy
+            if p.host in HERE { q.via := none }
             q.headers := [["User-Agent", "OMG-Calendar/1.0"], ["Accept", "*/*"], *headers]
             if body != none {
                 alloc b := string_bytes(body)
@@ -132,11 +150,13 @@ class Dav {
             if way != none and not stale { return fail("DavLogin", say.fill("the server {1} does not take this name with this password", [p.host])) }
             if c == none { return fail("DavServer", say.fill("the server {1} wants another way to log in than a password", [p.host])) }
             if p.scheme != "https" and not (p.host in HERE) { return fail("DavServer", say.fill("the server {1} is asked without encryption, and gets no password. Its address has to begin with https://", [p.host])) }
-            if not owner { return fail("DavServer", say.fill("the server {1} sends us to {2}, which wants the password. It belongs to somebody else", [self.first.host, p.host])) }
+            if not owner { return self.stranger(p) }
             self.ways[key] := {c: c, count: 0}
         }
         return fail("DavLogin", say.fill("the server {1} does not take this name with this password", [p.host]))
     }
+
+    proc stranger(p) { return fail("DavServer", say.fill("the server {1} sends us to {2}, which wants the password. It belongs to somebody else", [self.first.host, p.host])) }
 
     proc send(q, p) {
         alloc was := [web.st.knows, web.st.until, web.st.quiet, web.st.connect]
@@ -223,9 +243,11 @@ class Dav {
 
     # Everything that belongs to somebody. `text` is an address of the web, the name of a server
     # or an address for mail. {calendars, contacts}: [{url, name, color, kind, readonly, sorts}],
-    # and `homes`: the folder for new ones of each kind, or "".
+    # `homes`: the folder for new ones of each kind, or "", and `failed`: what went wrong with each
+    # kind on the way, or "". Then something may be missing in the list that is still there.
     proc find(text) {
-        alloc out := {calendars: [], contacts: [], homes: {calendars: "", contacts: ""}}
+        self.trusts(text)
+        alloc out := {calendars: [], contacts: [], homes: {calendars: "", contacts: ""}, failed: {calendars: "", contacts: ""}}
         alloc trouble := none
         alloc any := false
         alloc silent := {}                 # who did not answer is not asked again
@@ -233,8 +255,13 @@ class Dav {
         if special != none and has_key(special, "cannot") { fail("DavServer", say.of(special["cannot"])) }
         for kind in ["calendars", "contacts"] {
             for start in self.starts(text, kind) {
-                if has_key(silent, web.origin(self.place(start))) { continue }
+                alloc p := self.place(start)
+                if has_key(silent, web.origin(p)) {
+                    if out.failed[kind] == "" { out.failed[kind] := silent[web.origin(p)] }
+                    continue
+                }
                 try {
+                    if not self.is_owner(p) { self.stranger(p) }
                     alloc [list, home] := self.under(start, kind)
                     any := true
                     if home != "" { out.homes[kind] := home }
@@ -244,7 +271,8 @@ class Dav {
                 } except e: DavLogin | DavCertificate {
                     raise()
                 } except e {
-                    if str.starts_with(e, "DavLine") { silent[web.origin(self.place(start))] := true }
+                    if str.starts_with(e, "DavLine") { silent[web.origin(p)] := e }
+                    if out.failed[kind] == "" and not str.starts_with(e, "DavGone") { out.failed[kind] := e }
                     # an address that is in none of the places is no news; one that does not answer is
                     if trouble == none or str.starts_with(trouble, "DavGone") { trouble := e }
                 }
@@ -266,7 +294,8 @@ class Dav {
         alloc way := kind == "calendars" ? "caldav" : "carddav"
         alloc out := []
         if not str.contains(domain, "/") {
-            alloc place := named(f"_{way}s._tcp.{domain}")
+            alloc ask := st.named
+            alloc place := ask(f"_{way}s._tcp.{domain}")
             if place != none { append(out, f"https://{place.host}{place.port == 443 ? "" : f":{place.port}"}{place.path ?? f"/.well-known/{way}"}") }
             append(out, f"https://{domain}/.well-known/{way}")
             append(out, f"https://{domain}/")
@@ -317,7 +346,7 @@ class Dav {
             name := length(parts) == 0 ? host_of(x.href) : web.decoded(parts[length(parts) - 1])
         }
         alloc color := str.to_lower(xml.text(x.props, "calendar-color", ""))
-        return {url: x.href, name: web.shown(name), kind: type, color: length(color) >= 7 ? color[:7] : "", readonly: not list_any(["all", "write", "write-content", "bind"], may), sorts: sorts == none ? [] : [has_key(k.notes, "name") ? str.to_upper(k.notes["name"]) : "" for k in sorts.kids]}
+        return {url: folder(x.href), name: web.shown(name), kind: type, color: length(color) >= 7 ? color[:7] : "", readonly: not list_any(["all", "write", "write-content", "bind"], may), sorts: sorts == none ? [] : [has_key(k.notes, "name") ? str.to_upper(k.notes["name"]) : "" for k in sorts.kids]}
     }
 
     # --- what is in one ---
@@ -346,8 +375,9 @@ class Dav {
         return {changed: out, gone: [], token: "", mark: new, all: true, looked: true}
     }
     proc since(address, token) {
-        alloc changed := []
-        alloc gone := []
+        # by address: what one answer says about something counts more than an earlier one
+        alloc changed := {}
+        alloc gone := {}
         alloc now := token
         for turn in 0..1000 {
             alloc a := self.report(address, "0", f"<D:sync-collection {SPACES}><D:sync-token>{xml.safe(now)}</D:sync-token><D:sync-level>1</D:sync-level><D:prop><D:getetag/><D:resourcetype/></D:prop></D:sync-collection>")
@@ -357,19 +387,27 @@ class Dav {
             for x in r.list {
                 if x.status == 507 { more := true continue }
                 if not is_near(x.href, r.url) or same_place(x.href, r.url) { continue }
-                if x.status == 404 or x.status == 410 { append(gone, x.href) continue }
-                if not is_folder(x.props) { append(changed, {href: x.href, etag: xml.text(x.props, "getetag", "")}) }
+                alloc key := key_of(x.href)
+                if x.status == 404 or x.status == 410 {
+                    gone[key] := x.href
+                    if has_key(changed, key) { dict_delete(changed, key) }
+                } elif not is_folder(x.props) {
+                    changed[key] := {href: x.href, etag: xml.text(x.props, "getetag", "")}
+                    if has_key(gone, key) { dict_delete(gone, key) }
+                }
             }
             if r.token == "" or more and r.token == now { fail("DavServer", "no token") }
             now := r.token
-            if not more { return {changed: changed, gone: gone, token: now, all: token == "", looked: true} }
+            if not more { return {changed: [x for key, x in changed], gone: [x for key, x in gone], token: now, all: token == "", looked: true} }
         }
         return fail("DavServer", "it does not end")
     }
 
-    # The contents of these: {href: {etag, text}}. One that is not there is left out.
+    # The contents of these: {href: {etag, text}}. One that is not there is left out, and one that
+    # the server does not want to give is in `missed` afterwards.
     proc fetch(address, kind, hrefs) {
         alloc out := {}
+        self.missed := {}
         alloc wanted := {}
         for h in hrefs { wanted[key_of(h)] := h }
         alloc [tag, data] := kind == "calendars" ? ["C:calendar-multiget", "calendar-data"] : ["A:addressbook-multiget", "address-data"]
@@ -390,9 +428,16 @@ class Dav {
         # what a server has kept to itself is asked for alone
         for h in hrefs {
             if has_key(out, h) { continue }
-            alloc a := self.ask("GET", h, [], none)
-            if a.status in [404, 410] { continue }
-            self.good(a)
+            alloc a := none
+            try {
+                a := self.ask("GET", h, [], none)
+                if a.status in [404, 410] { continue }
+                self.good(a)
+            } except e: DavServer | DavChanged | DavLogin {
+                # with a wrong password nothing at all would have come
+                self.missed[h] := e[str_find(e, ": ") + 2:]
+                continue
+            }
             out[h] := {etag: a.header("etag") ?? "", text: bytes_to_string(a.body)}
         }
         return out
@@ -439,6 +484,11 @@ proc matching(etag) {
 proc list_any(a, b) {
     for x in a { if x in b { return true } }
     return false
+}
+# The address of a folder ends with "/": without it, what is put into it would land beside it.
+proc folder(address) {
+    alloc p := web.address(address)
+    return str.ends_with(p.path, "/") ? address : web.text_of({**p, path: p.path + "/"})
 }
 proc host_of(address) { try { return web.address(address).host } except e { return address } }
 proc status_of(line) {

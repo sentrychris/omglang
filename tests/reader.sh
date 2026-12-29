@@ -93,7 +93,7 @@ rd_run() {
     printf '#!/bin/sh\necho "braille_view = true" >> "%s/home/.config/omg/desktop.toml"\n' "$at" > "$at/view"
     chmod +x "$at/sh" "$at/more" "$at/view"
     sed -e "s|DIR|$at|g" -e "s|BIN|$RD/bin|g" -e "s|PAGE|$REPO_ROOT/tests/reader/page.html|" \
-        -e "s|TODAY|$(date -u '+%A, %-d %B %Y')|" -e "s|LASTMONTH|$(date -u -d "$(date -u +%Y-%m-15) -1 month" '+%B %Y')|" "tests/reader/$1.script" > "$at/script"
+        -e "s|TODAY|$(date -u '+%A, %-d %B %Y')|" -e "s|DAYBEFORE|$(date -u -d yesterday '+%A, %-d %B %Y')|" "tests/reader/$1.script" > "$at/script"
     local usb=()
     if [[ "$1" = braille* ]]; then
         mkdir "$at/usb"
@@ -108,8 +108,8 @@ rd_run() {
     # the time is another one every time, and a file takes another room on
     # each kind of disk
     { cat "$at/heard"; desktop_log "$at/log"; } 2>&1 |
-        sed -E -e "s|$at|DIR|g" -e "s|$REPO_ROOT|REPO|g" -e 's/ [0-9]{2}:[0-9]{2}, button, .*/ TIME, button, DATE/' -e 's/, table, [A-Z][a-z]+ [0-9]{4}$/, table, MONTH/' \
-        -e 's/, Today [0-9]{2}:[0-9]{2}, /, TODAY, /' -e '/^[0-9]+ Line [0-9]+ has /d' -e 's/^([0-9]+) (January|February|March|April|May|June|July|August|September|October|November|December) [0-9]{4}$/\1 MONTH/' \
+        sed -E -e "s|$at|DIR|g" -e "s|$REPO_ROOT|REPO|g" -e 's/ [0-9]{2}:[0-9]{2}, button, .*/ TIME, button, DATE/' -e 's/[A-Z][a-z]+day, [0-9]+ [A-Z][a-z]+ [0-9]{4}, gridcell, [0-9]+ of [0-9]+$/A DAY, gridcell/' \
+        -e 's/, Today [0-9]{2}:[0-9]{2}, /, TODAY, /' -e '/^[0-9]+ Line [0-9]+ has /d' \
         -e 's/[0-9.]+ [kM]B/ROOM/g' -e '/ROOM/s/[0-9]+%/PART/' -e 's/(says nonsense: [A-Za-z]+): .*/\1/' > "$RD/$1.out"
 }
 
