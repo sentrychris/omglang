@@ -207,6 +207,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/heap.omg`](kernel/heap.omg) | The kernel's own memory in any size (`kmalloc`, `kcalloc`, `kfree`), aligned to 16 bytes. It takes the same time however much is given out, grows by whole pages when it is full, and gives them back |
 | [`tools/os/kernel/tasklock.omg`](kernel/tasklock.omg) | Locks for tasks, which sleep until it is their turn: the one of the filesystem and one for each disk |
 | [`tools/os/kernel/mem_sched.omg`](kernel/mem_sched.omg) | Up to 1024 tasks, with 16 KiB of stack each, and one idle task for each core: starting and ending them, changing from one to another (on IRQ 0 and `__yield`), `sched_wait` and `sched_wake` to sleep until something happens |
+| [`tools/os/kernel/idle.omg`](kernel/idle.omg) | How deeply a core sleeps that has nothing to do, how the processor chooses its speed, and `/proc/idle`, which says what comes of it |
 | [`tools/os/kernel/turns.omg`](kernel/turns.omg) | Who runs next: each task has a clock of its own that runs while it does, faster the nicer it is, and the one furthest behind is next. Also who wakes up when |
 | [`tools/os/kernel/urgent.omg`](kernel/urgent.omg) | Tasks that have to run at once, `SCHED_FIFO` and `SCHED_RR`: they go before all others, and on each core have no more than 950 ms of a second while others wait |
 | [`tools/os/kernel/vmm.omg`](kernel/vmm.omg) | Virtual memory: the kernel's page tables (nothing is both writable and executable, page 0 is absent), mapping and unmapping 4 KiB pages, kernel stacks with guard pages |
@@ -533,6 +534,8 @@ Random numbers for the network and for programs come from ChaCha20. Its key take
 The kernel reads the ACPI tables that the firmware leaves in memory. A table is used only when it lies where the kernel can read it, has a sensible length, and adds up to its checksum. To switch the machine off, the kernel needs two numbers from the package `\_S5`. That package is in the part of the tables that is a program (AML), which a full ACPI system would run. The kernel does not: it looks for the bytes of the package. So a machine whose firmware has to prepare something before it goes off may not do so properly.
 
 The power button shuts the system down as `shutdown` does. All of this is tested in QEMU, on its PC and Q35 boards and on one without ACPI tables. [One real laptop](../../docs/handoff/disks-and-devices.md#the-first-laptop) switches off, too; no other real machine has been tried.
+
+A core that has nothing to do sleeps until its next interrupt. At first that is `hlt`. When the service `omg-power` has read in the tables which deeper sleeps the processor has ([its page](../power/README.md#the-processor)), the kernel chooses among them ([`idle.omg`](kernel/idle.omg)): the deepest that is worth it for the time until the core's timer, and that most of the last sleeps were long enough for. It does this only when the timer and the clock of the processor go on in all depths. It also passes on to the processor whether it should be quick or save power. `/proc/idle` says how often and how long each core was how deep, how warm and how fast it is and, for root, how much energy it has used; the temperature is in `/sys/class/thermal/thermal_zone0` as well. No real processor has slept deeply under this kernel yet.
 
 ### Processor Cores
 
@@ -1050,6 +1053,8 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | `init=none` | `/bin/init` is not started, if there is one |
 | `terminal=root` | For tests: the console takes commands also while `/bin/init` runs. All of them are root's |
 | `cpus=2` | Use no more than two processor cores |
+| `idle=hlt`, `idle=6` | A core with nothing to do only stops, or sleeps no deeper than C6, whatever the tables of the firmware offer ([above](#power)) |
+| `idle=any` | For tests: the depths are also used on a processor that does not say that its clocks go on meanwhile |
 | `pti=on`, `pti=off` | Programs have page tables without the kernel, or not, whatever the processor is ([above](#processors-that-give-memory-away)) |
 | `panic=30` | What `/proc/sys/kernel/panic` says at the start: after a panic the machine starts again, here after 30 seconds. A system from a stick does it after 60 without this |
 | `watchdog_thresh=20` | The same for `/proc/sys/kernel/watchdog_thresh` |
