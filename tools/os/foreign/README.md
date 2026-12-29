@@ -105,7 +105,7 @@ What cannot be done there: pipes, sockets and devices, changing the mode of a fi
 | ---- | ------------ |
 | [`mount.omg`](mount.omg) | The command |
 | [`serve.omg`](serve.omg) | Answers the kernel, in the protocol that Linux has for this: FUSE, version 7. The other side in OMG OS is [`kernel/fuse.omg`](../kernel/fuse.omg) |
-| [`names.omg`](names.omg) | Names of more than 255 bytes, which Windows and Macs allow and kernels do not |
+| [`long_names.omg`](../../lib/long_names.omg) | Names of more than 255 bytes, which Windows and Macs allow and kernels do not |
 | [`ext4.omg`](ext4.omg), [`journal.omg`](journal.omg) | Reads ext4 and the older two, and their journal |
 | [`btrfs.omg`](btrfs.omg), [`btrfs_log.omg`](btrfs_log.omg), [`parity.omg`](parity.omg) | Reads btrfs, what is only in its log, and what was on a disk of a RAID5 or RAID6 that is gone |
 | [`others.omg`](others.omg) | Which disks of the computer may have the rest of a btrfs |
