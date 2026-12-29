@@ -1380,10 +1380,30 @@ function _omg_fits(v, kinds, classes) {
     if (v instanceof OmgBytes) return (kinds & 256) !== 0;
     if (!(v instanceof Map)) return false;
     if (kinds & 512 && (omg_has_key(v, '__call__') || v.has('__omg_class__'))) return true;
+    // Classes, and for an interface a list with the names that it asks for.
     for (const c of classes) {
-        if (c instanceof Map && _omg_is_below(v.get('__class__'), c)) return true;
+        if (c instanceof Map ? _omg_is_below(v.get('__class__'), c) : Array.isArray(c) && c.every(name => omg_has_key(v, name))) return true;
     }
     return false;
+}
+
+// What stands where a class has to: false, or an error if it is none.
+function _omg_need_class(c) {
+    if (!(c instanceof Map) || c.get('__omg_class__') !== true) omg_panic('TypeError', 'is operator right-hand side must be a class');
+    return false;
+}
+
+// Is v of a type? `classes` is a class, a list, or none. With 1024 in `kinds` this is
+// `v is classes`, which needs a class there whatever v is.
+function omg__omg_fits(v, kinds, classes) {
+    if (Array.isArray(classes)) {
+        if (_omg_fits(v, kinds, classes)) return true;
+        if (v instanceof Map) for (const c of classes) if (!Array.isArray(c)) _omg_need_class(c);
+        return false;
+    }
+    if (!(kinds & 1024) && _omg_fits(v, kinds, [])) return true;
+    if (classes instanceof Map && v instanceof Map && _omg_is_below(v.get('__class__'), classes)) return true;
+    return kinds & 1024 || classes !== null ? _omg_need_class(classes) : false;
 }
 
 // The text of what this value does not fit, or null.
@@ -2729,6 +2749,7 @@ const _omg_builtins = {
     dict_keys: omg_dict_keys,
     has_key: omg_has_key,
     _omg_has: omg__omg_has,
+    _omg_fits: omg__omg_fits,
     dict_delete: omg_dict_delete,
     list_repeat: omg_list_repeat,
     bytes_repeat: omg_bytes_repeat,

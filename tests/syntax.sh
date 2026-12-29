@@ -227,6 +227,22 @@ bad_program "types where nothing is declared" 'alloc a := 1\n[a: Int] := [2]\n' 
 bad_program "two types in one pattern"   'alloc [a: Int, a: Int] := [1, 2]\n'    "'a' has a type already"
 bad_program "two loops, two types"       'proc f() {\n  for x: Int in [] {}\n  for x: String in [] {}\n}\n' "'x' cannot be String, it is Int on line 3"
 bad_program "a class behind a variable"  'class D {}\ntype P := D | Int\nproc f(D, x: P) { return x }\n' "'D' is a variable here"
+bad_program "an interface in a proc"     'proc f() {\n  interface A { alloc x: Int }\n}\n' "An interface is declared at the top level of a file on line 3"
+bad_program "an interface without a name" 'interface { alloc x: Int }\n'         "Unexpected token"
+bad_program "an interface with a kind's name" 'interface Int { alloc x: Int }\n' "'Int' is a kind of value already"
+bad_program "a field without a type in an interface" 'interface A { alloc x := 5 }\n' "A field of an interface needs a type"
+bad_program "a value in an interface"    'interface A { alloc x: Int := 5 }\n'  "A field of an interface has no value"
+bad_program "a body in an interface"     'interface A { proc f() { } }\n'       "A proc of an interface has no body"
+bad_program "a name alone in an interface" 'interface A { x: Int }\n'           "An interface has only fields"
+bad_program "a name twice in an interface" 'interface A { alloc x: Int  proc x() }\n' "Duplicate name 'x' in interface 'A'"
+bad_program "an interface left open"     'interface A { alloc x: Int\n'         "Expected '}'"
+bad_program "an interface above that is a class" 'class C {}\ninterface A extends C { }\nemit 5 is A\n' "'C' is not an interface"
+bad_program "an interface above itself"  'interface A extends B { }\ninterface B extends A { }\nemit 5 is A\n' "extends itself"
+bad_program "a class below an interface" 'interface A { }\nclass C extends A { }\n' "'A' is an interface. A class does not name those that it fits"
+bad_program "an interface that is called" 'interface A { }\nemit A()\n'         "'A' is a type, not a value on line 3"
+bad_program "a wrong name behind is"     'emit 1 is int\n'                      "There is no type 'int'. It is called 'Int'"
+bad_program "two types behind is"        'emit 1 is Int | String\n'             "Behind 'is' stands one name"
+bad_program "a list type behind is"      'emit [1] is [Int]\n'                  "Behind 'is' stands one name"
 bad_program "is missing rhs"             'emit 1 is\n'                          "Unexpected token"
 bad_program "is not missing rhs"         'emit 1 is not\n'                      "Unexpected token"
 # Expressions over several lines: what is missing is missing in its line.
@@ -527,6 +543,22 @@ UndefinedIdentError: Itm on line 2 in FILE
 UndefinedIdentError: Nmb on line 3 in FILE
   3:19 | proc g() { for n: Nmb in [] { } }
        |                   ^^^"
+names "in an interface" 'interface A extends Nmd { alloc a: Agd\n proc f(b: [Bd]): Res }\nemit 5 is Shp\n' \
+"UndefinedIdentError: Nmd on line 1 in FILE
+  1:21 | interface A extends Nmd { alloc a: Agd
+       |                     ^^^
+UndefinedIdentError: Agd on line 1 in FILE
+  1:36 | interface A extends Nmd { alloc a: Agd
+       |                                    ^^^
+UndefinedIdentError: Bd on line 2 in FILE
+  2:13 |  proc f(b: [Bd]): Res }
+       |             ^^
+UndefinedIdentError: Res on line 2 in FILE
+  2:19 |  proc f(b: [Bd]): Res }
+       |                   ^^^
+UndefinedIdentError: Shp on line 3 in FILE
+  3:11 | emit 5 is Shp
+       |           ^^^"
 names "in the types of fields" 'class A { alloc b: B?  alloc c: Ct := 1 }\nclass B { alloc many: [Dg]\n static alloc made: proc(A): Fx }\nproc p() { class D { alloc e: [E]  alloc g: [G] }\n class E { } }\n' \
 "UndefinedIdentError: Ct on line 1 in FILE
   1:33 | class A { alloc b: B?  alloc c: Ct := 1 }
