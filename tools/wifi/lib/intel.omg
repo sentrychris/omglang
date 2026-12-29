@@ -230,6 +230,7 @@ alloc NONE := 0xFFFFFFFF
 alloc ALL_SORTS := 15                   # the queue for whatever has none of its own
 
 alloc ANSWER := 2000                    # ms for an answer
+alloc LINGERS := 100000                 # microseconds from the last frame until it may sleep
 alloc LOOKING := 20000                  # and for a look at all channels
 alloc QUIET := 300                      # until the last frames are out
 alloc STUCK := 15000                    # frames that are not out after that long will never be
@@ -358,6 +359,9 @@ class Radio {
         self.looking := none
         self.beacon := none             # when the access point has last said who it is
         self.stays := false
+        self.can_save := true
+        self.saves := 0                 # how much it may sleep,
+        self.sleepy := false            # and whether it knows that it may at all
     }
 
     proc wait() {
@@ -384,8 +388,11 @@ class Radio {
     proc _puzzled(why) {
         if self.over { return none }
         alloc said := [self._get(CONFIG), self._get(CONTROL), self._get(WHY), self._get(WHY_LISTS)]
-        if said[1] & (CLOCK | SLEEPS) == CLOCK {
-            self._on(CONTROL, HOLD)
+        # It may only be asleep.
+        self._on(CONTROL, HOLD)
+        alloc began := clock_ms()
+        loop self._get(CONTROL) & (CLOCK | SLEEPS) != CLOCK and clock_ms() - began < 30 { }
+        if self._get(CONTROL) & (CLOCK | SLEEPS) == CLOCK {
             said := said + [self._deep_get(STARTED), self._deep_get(STARTED + 4)]
         }
         return self._fail(f"{why} ({str.join([f"{v:x}" for v in said], " ")})")
@@ -654,7 +661,6 @@ class Radio {
         # It is a part of the computer, and how long that needs to wake up.
         self._order(O_CHIPS, bytes.u32_le(0x0A) + bytes.u32_le(12000), none)
         self._order(O_WARM, bytes_repeat(0, 20), none)
-        # It never sleeps.
         self._order(O_POWER, bytes.u32_le(0), none)
         self._call(proc() { return self.asks ? self._country(string_bytes("ZZ"), 0x10) : none })
         self._order(O_LOOK_SETUP, proc() { return bytes.u32_le(0) + bytes.u32_le(self.speaks) + bytes.u32_le(self.hears) }, none)
@@ -662,6 +668,7 @@ class Radio {
         self._store(false)
         self._call(proc() {
             self.works := true
+            self._may_sleep()
             return self.limit(self.limits)
         })
         return self._call(proc() { return self.told.ready() })
@@ -991,6 +998,8 @@ class Radio {
     # The access point that we belong to, or none.
     proc network(net) {
         if self.net != none { self._leave() }
+        # Until somebody says that we are in the next one.
+        if self.saves == 2 { self.saves := 1 }
         self.pace := 0
         self.hears_at := 0
         if net == none { return none }
@@ -1003,7 +1012,7 @@ class Radio {
         })
         self._channel(ADD)
         self._member(p, ADD)
-        self._order(O_MEMBER_POWER, bytes_repeat(0, 6) + bytes.u16_le(25) + bytes_repeat(0, 32), none)
+        self._sleeps(p)
         self._bind(ADD)
         self._station(p, 0)
         self._queue(ALL_SORTS, FRAMES, FRAME, COUNTS, proc(q) {
@@ -1078,6 +1087,48 @@ class Radio {
             return self._rates(p)
         })
     }
+    # How much it may sleep. 0: never. 1: while we are in no network. 2: also between the beacons of
+    # the access point that we belong to, for which we have to be in, keys and all. Its program does
+    # the rest: it tells the access point, wakes up for the beacons that say whether something
+    # waits, and stays awake for a while when there was something.
+    proc save(how) {
+        if how == self.saves { return none }
+        self.saves := how
+        # Else it hears of it when it begins to work.
+        return self.works ? self._call(proc() { return self._may_sleep() }) : none
+    }
+    proc _may_sleep() {
+        alloc yes := self.saves > 0
+        if yes != self.sleepy {
+            self.sleepy := yes
+            self._order(O_POWER, bytes.u32_le(yes ? 1 : 0), none)
+        }
+        if self.place == none { return none }
+        if self.place.inside { self._member(self.place, CHANGE) }
+        return self._sleeps(self.place)
+    }
+    # Without a beacon it does not know when to wake up.
+    proc _naps(p) { return self.saves == 2 and p.inside and self.beacon != none }
+    # The numbers are those of Linux, byte for byte, also where it is not clear what they are good
+    # for: the last four and the third and fourth time are for a way to sleep that we do not use.
+    proc _sleeps(p) {
+        return self._order(O_MEMBER_POWER, proc() {
+            alloc b := bytes_repeat(0, 40)
+            bytes.write_u16_le(b, 4, self.saves > 0 ? 1 : 0)
+            # So often, in seconds, it says that it is still there, and not more often than every
+            # third time that there is something for groups.
+            alloc still := self.beacon == none ? 0 : (3 * self.beacon.each * (p.net.every < 1 ? 100 : p.net.every) * 1024 + 999999) // 1000000
+            bytes.write_u16_le(b, 6, still < 25 ? 25 : still)
+            if not self._naps(p) { return b }
+            # Slow beacons can be heard with less of the receiver, down to -75 dBm.
+            alloc slow := self.beacon.pace == 1 or self.beacon.pace == 6
+            bytes.write_u16_le(b, 4, slow ? 0x1803 : 0x1003)
+            for i, v in [LINGERS, LINGERS, LINGERS // 2, LINGERS // 2] { bytes.write_u32_le(b, 8 + 4 * i, v) }
+            b[24] := slow ? 75 : 0
+            for i, v in [20, 8, 50, 50] { b[34 + i] := v }
+            return b
+        }, none)
+    }
     # How it may send: it finds out by itself what is best.
     proc _rates(p) {
         alloc rates := 0
@@ -1135,6 +1186,7 @@ class Radio {
             if p.inside {
                 self._store(false)
                 p.inside := false
+                if self.saves > 0 { self._sleeps(p) }
                 self._member(p, CHANGE)
             }
             if self.stays { self._order(O_STAY, bytes.u32_le(0) + bytes.u32_le(REMOVE) + bytes_repeat(0, 16), none) }
@@ -1195,8 +1247,9 @@ class Radio {
             # Older radios that hear us have to be told that somebody speaks.
             alloc f := p.fast
             if f != none and (f.guard == 1 or f.guard == 3 or f.guard == 2 and f.side != 0) { bytes.write_u32_le(b, 40, 0x1800000) }
-            # Frames for groups, and beacons.
-            bytes.write_u32_le(b, 52, 0x44)
+            # Frames for groups, and beacons: also those of others, unless it is to sleep. They come
+            # at any time.
+            bytes.write_u32_le(b, 52, self._naps(p) ? 0x04 : 0x44)
             bytes.write_u32_le(b, 56, (net.wmm ? 1 : 0) | (f == none ? 0 : 2))
             # How long each sort of traffic waits for its turn, the least urgent first, and which
             # queue inside of it that is.
@@ -1339,19 +1392,24 @@ class Radio {
             if b[4] & 0x7F != 0 { f[1] := f[1] & ~frames.AGAIN }
         }
         if f[0] & 0x0C == 8 and f[4:10] == self.address { self.hears_at := speed(bytes.read_u32_le(b, 28)) }
-        if f[0] == frames.BEACON and self.place != none and f[10:16] == self.place.net.address { self._beacon(f, bytes.read_u32_le(b, 36)) }
+        if f[0] == frames.BEACON and self.place != none and f[10:16] == self.place.net.address { self._beacon(f, bytes.read_u32_le(b, 36), speed(bytes.read_u32_le(b, 28))) }
         return self.on.heard(f, b[34], strength)
     }
     # When the access point next sends what is for groups: it wants to know that.
-    proc _beacon(f, at) {
+    proc _beacon(f, at, pace) {
         if length(f) < 36 { return none }
         alloc when := frames.find(frames.elements(f, 36), 5)
         if when == none or length(when) < 2 or when[1] == 0 { return none }
         alloc first := self.beacon == none
-        self.beacon := {at: at, time: bytes.read_u64_le(f, 24), left: when[0], each: when[1]}
+        self.beacon := {at: at, time: bytes.read_u64_le(f, 24), left: when[0], each: when[1], pace: pace}
         if not first { return none }
         # Somebody may leave before it comes to this.
-        return self._call(proc() { return self.place != none and self.place.inside ? self._member(self.place, CHANGE) : none })
+        return self._call(proc() {
+            alloc p := self.place
+            if p == none or not p.inside { return none }
+            self._member(p, CHANGE)
+            return self.saves == 2 ? self._sleeps(p) : none
+        })
     }
 
     # --- the end --------------------------------------------------------------------
