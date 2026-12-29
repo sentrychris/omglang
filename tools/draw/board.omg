@@ -1,0 +1,737 @@
+;;;omg
+
+# tools/draw/board.omg
+#
+# Drawing step by step on a sheet (sheet.omg), as the <canvas> of a web page is drawn on:
+# with a matrix, a clip, a path that is made piece by piece, and colours that stay until
+# there are others. tools/browser/sketch.omg is what scripts see of it.
+#
+#     import "board.omg" as board
+#     alloc b := board.make(300, 150, false)
+#     b.state.fill := {kind: "color", color: 0xFFE53935}
+#     board.fill(b, board.area(b, 10, 10, 50, 20))
+#     alloc p := b.path
+#     board.arc(p, b.state.m, 100, 75, 40, 40, 0, 0, 6.3, false)
+#     board.stroke(b, p.subs, b.state.line)
+#
+# What is drawn is a "shape": proc(dx, dy, w, h) gives the coverage map of it, moved by (dx, dy),
+# on w x h pixels. So the same shape serves for itself and for its shadow, which may be seen where
+# the shape is not.
+#
+# What it is drawn with is a "source":
+#   {kind: "color", color}                     0xAARRGGBB
+#   {kind: "linear", at: [x0, y0, x1, y1], stops}
+#   {kind: "circles", at: [x0, y0, r0, x1, y1, r1], stops}
+#   {kind: "around", at: [angle, x, y], stops}
+#   {kind: "tiles", tile, m, across, down}     a sheet again and again; m: from its pixels to the drawing
+#   {kind: "picture", tile, m, stays}          a sheet once, see picture()
+#
+# Paths are kept in pixels: each point goes through the matrix that holds when it is given.
+# Compared with Chromium: tests/browser/sketches.js.
+
+import "font.omg" as font
+import "truetype.omg" as truetype
+import "layer.omg" as layer
+import "path.omg" as path
+import "sheet.omg" as sheet
+import "std/math" as maths
+
+alloc PI := 3.141592653589793
+alloc FAR := 100000000.0           # no point is further away
+alloc FINE := 0.1                  # how far off a curve may be, in pixels
+alloc MOST_SIDE := 32767           # as in Chromium
+alloc MOST := 67108864             # pixels: 256 MB
+alloc SOFTEST := 150.0             # shadows do not go softer
+alloc BLACK := {kind: "color", color: 0xFF000000}
+
+# --- boards ------------------------------------------------------------------------------------
+
+proc make(w, h, solid) {
+    alloc b := {w: 0, h: 0, solid: solid, sheet: none, state: none, kept: [], path: none}
+    renew(b, w, h)
+    return b
+}
+
+# Begin again with w x h pixels. Too large a board has none, and all that is drawn on it is lost.
+proc renew(b, w, h) {
+    b.w := w
+    b.h := h
+    b.sheet := fits(w, h) ? sheet.make(w, h) : sheet.make(0, 0)
+    if b.solid and b.sheet.w > 0 { sheet.set(b.sheet, 0, 0, b.sheet.w, b.sheet.h, 0xFF000000) }
+    b.state := first_state(b.sheet)
+    b.kept := []
+    b.path := begun(FINE)
+    return none
+}
+proc fits(w, h) { return w > 0 and h > 0 and w <= MOST_SIDE and h <= MOST_SIDE and w * h <= MOST }
+
+proc first_state(s) {
+    return {
+        m: path.SAME, clip: sheet.whole(s), fill: BLACK, line: BLACK, alpha: 1.0, how: "source-over", smooth: true,
+        width: 1.0, cap: "butt", join: "miter", limit: 10.0, dash: [], from: 0.0, shade: 0, sx: 0.0, sy: 0.0, soft: 0.0
+    }
+}
+
+proc save(b) { append(b.kept, {**b.state}) }
+proc restore(b) {
+    if length(b.kept) > 0 { b.state := list_pop(b.kept, -1) }
+}
+
+# --- paths ---------------------------------------------------------------------------------------
+
+proc held(v) { return v > FAR ? FAR : (v < 0 - FAR ? 0 - FAR : (v == v ? v : 0.0)) }
+proc x_of(m, x, y) { return held(m[0] * x + m[2] * y + m[4]) }
+proc y_of(m, x, y) { return held(m[1] * x + m[3] * y + m[5]) }
+
+# The way back through m; false when m makes everything flat, or its numbers are none to work with.
+proc back(m) {
+    alloc det := m[0] * m[3] - m[1] * m[2]
+    if det == 0 or det - det != 0 { return false }
+    alloc inv := [m[3] / det, 0 - m[1] / det, 0 - m[2] / det, m[0] / det, (m[2] * m[5] - m[3] * m[4]) / det, (m[1] * m[4] - m[0] * m[5]) / det]
+    for v in inv {
+        if not (abs(v) < 1000000000000.0) { return false }
+    }
+    return inv
+}
+
+proc begun(tol) {
+    alloc p := path.start(tol)
+    p.ends := tol / 5
+    return p
+}
+
+proc move(p, m, x, y) {
+    # (one point after the other makes no more of them)
+    if length(p.subs) > 0 and length(p.pts) == 2 {
+        list_pop(p.subs, -1)
+    }
+    return path.move_to(p, x_of(m, x, y), y_of(m, x, y))
+}
+
+proc line(p, m, x, y) { return go(p, x_of(m, x, y), y_of(m, x, y)) }
+proc go(p, x, y) { return length(p.subs) == 0 ? path.move_to(p, x, y) : path.line_to(p, x, y) }
+
+# With no path yet, one begins at (x, y).
+proc started(p, m, x, y) {
+    if length(p.subs) == 0 { move(p, m, x, y) }
+}
+
+proc quad(p, m, x1, y1, x, y) {
+    started(p, m, x1, y1)
+    return path.quad_to(p, x_of(m, x1, y1), y_of(m, x1, y1), x_of(m, x, y), y_of(m, x, y))
+}
+
+proc curve(p, m, x1, y1, x2, y2, x, y) {
+    started(p, m, x1, y1)
+    return path.curve_to(p, x_of(m, x1, y1), y_of(m, x1, y1), x_of(m, x2, y2), y_of(m, x2, y2), x_of(m, x, y), y_of(m, x, y))
+}
+
+proc close(p) { return length(p.subs) == 0 or path.close(p) }
+
+# (angles beyond that have no digits left for where they are)
+proc angle(a) { return a > 1000000000000.0 ? 1000000000000.0 : (a < -1000000000000.0 ? -1000000000000.0 : (a == a ? a : 0.0)) }
+
+# Along an ellipse that is turned by `turn`, from one angle to the other, with `back` the other way
+# around. Before that a line goes to where it begins.
+proc arc(p, m, cx, cy, rx, ry, turn, from, to, back) {
+    alloc round := 2 * PI
+    from := angle(from)
+    to := angle(to)
+    alloc sweep := back ? from - to : to - from
+    if sweep >= round { sweep := round } else {
+        sweep := sweep - floor(sweep / round) * round
+    }
+    if back { sweep := 0 - sweep }
+    alloc c := cos(turn)
+    alloc s := sin(turn)
+    proc at(a) {
+        alloc ex := rx * cos(a)
+        alloc ey := ry * sin(a)
+        return line(p, m, cx + c * ex - s * ey, cy + s * ex + c * ey)
+    }
+    at(from)
+    if sweep == 0 or rx == 0 and ry == 0 { return true }
+    alloc large := (rx > ry ? rx : ry) * largest(m)
+    alloc n := ceil(abs(sweep) / path.step_of(held(large), FINE))
+    # (and a point next to each end, as path.start() has it)
+    alloc bit := large > 0 ? FINE / 5 / large : 0.0
+    bit := bit * 4 * n < abs(sweep) ? (sweep < 0 ? 0 - bit : bit) : 0.0
+    if bit != 0 { at(from + bit) }
+    for i in 1..n { at(from + sweep * i / n) }
+    if bit != 0 { at(from + sweep - bit) }
+    return at(from + sweep)
+}
+
+# How much longer m makes the direction that it stretches most, more or less.
+proc largest(m) {
+    alloc a := sqrt(m[0] * m[0] + m[1] * m[1])
+    alloc b := sqrt(m[2] * m[2] + m[3] * m[3])
+    return a > b ? a : b
+}
+
+# Around the corner (x1, y1) towards (x2, y2), with a circle of radius r that touches both lines.
+proc corner(p, m, x1, y1, x2, y2, r) {
+    if length(p.subs) == 0 { return move(p, m, x1, y1) }
+    alloc inv := back(m)
+    if inv == false { return line(p, m, x1, y1) }
+    alloc ax := inv[0] * p.x + inv[2] * p.y + inv[4] - x1
+    alloc ay := inv[1] * p.x + inv[3] * p.y + inv[5] - y1
+    alloc bx := x2 - x1
+    alloc by := y2 - y1
+    alloc la := sqrt(ax * ax + ay * ay)
+    alloc lb := sqrt(bx * bx + by * by)
+    if r == 0 or la < 0.0000001 or lb < 0.0000001 { return line(p, m, x1, y1) }
+    ax /= la
+    ay /= la
+    bx /= lb
+    by /= lb
+    alloc cross := ax * by - ay * bx
+    alloc dot := ax * bx + ay * by
+    if abs(cross) < 0.0000001 { return line(p, m, x1, y1) }
+    # tan(half the angle between them) = |cross| / (1 + dot)
+    alloc far := r * (1 + dot) / abs(cross)
+    alloc sx := x1 + ax * far
+    alloc sy := y1 + ay * far
+    alloc turn := cross < 0 ? 1.0 : -1.0
+    # the middle lies across from the first line, on the side of the second
+    alloc cx := sx + (0 - ay) * r * (0 - turn)
+    alloc cy := sy + ax * r * (0 - turn)
+    alloc from := maths.atan2(sy - cy, sx - cx)
+    alloc to := maths.atan2(y1 + by * far - cy, x1 + bx * far - cx)
+    return arc(p, m, cx, cy, r, r, 0, from, to, turn < 0)
+}
+
+proc rect(p, m, x, y, w, h) {
+    move(p, m, x, y)
+    line(p, m, x + w, y)
+    line(p, m, x + w, y + h)
+    line(p, m, x, y + h)
+    path.close(p)
+    return move(p, m, x, y)
+}
+
+# `radii`: [x, y] for the corners at (x, y), (x + w, y), (x + w, y + h) and (x, y + h).
+proc round_rect(p, m, x, y, w, h, radii) {
+    alloc [[ax, ay], [bx, by], [cx, cy], [dx, dy]] := radii
+    alloc wide := abs(w)
+    alloc high := abs(h)
+    # so much smaller that they have room
+    alloc k := 1.0
+    for [sum, room] in [[ax + bx, wide], [cx + dx, wide], [ay + dy, high], [by + cy, high]] {
+        if room > 0 and sum * k > room { k := room / sum }
+    }
+    if wide == 0 or high == 0 { k := 0.0 }
+    # from the corner (x, y) in the directions that w and h have
+    alloc fx := w < 0 ? -1.0 : 1.0
+    alloc fy := h < 0 ? -1.0 : 1.0
+    alloc n := path.times(m, [fx, 0.0, 0.0, fy, x, y])
+    [ax, ay, bx, by, cx, cy, dx, dy] := [v * k for v in [ax, ay, bx, by, cx, cy, dx, dy]]
+    move(p, n, ax, 0)
+    line(p, n, wide - bx, 0)
+    if bx > 0 and by > 0 { arc(p, n, wide - bx, by, bx, by, 0, 0 - PI / 2, 0, false) }
+    line(p, n, wide, high - cy)
+    if cx > 0 and cy > 0 { arc(p, n, wide - cx, high - cy, cx, cy, 0, 0, PI / 2, false) }
+    line(p, n, dx, high)
+    if dx > 0 and dy > 0 { arc(p, n, dx, high - dy, dx, dy, 0, PI / 2, PI, false) }
+    line(p, n, 0, ay)
+    if ax > 0 and ay > 0 { arc(p, n, ax, ay, ax, ay, 0, PI, PI * 1.5, false) }
+    path.close(p)
+    return move(p, m, x, y)
+}
+
+# What SVG writes in "d".
+proc read(p, m, text) {
+    alloc one := begun(FINE / (largest(m) > 0.0001 ? largest(m) : 0.0001))
+    path.parse(one, text)
+    if length(p.pts) == 2 and length(one.subs) > 0 { list_pop(p.subs, -1) }
+    for sub in moved(one.subs, m) { append(p.subs, sub) }
+    alloc n := length(p.subs)
+    if n > 0 {
+        alloc last := p.subs[n - 1]
+        p.pts := last[1] ? [] : last[0]
+        p.x := x_of(m, one.x, one.y)
+        p.y := y_of(m, one.x, one.y)
+        p.x0 := last[0][0]
+        p.y0 := last[0][1]
+    }
+    return true
+}
+
+# The same pieces after a matrix.
+proc moved(subs, m) {
+    alloc out := []
+    for sub in subs {
+        alloc pts := sub[0]
+        alloc new := list_repeat(0.0, length(pts))
+        for i in 0..length(pts) // 2 {
+            new[i * 2] := x_of(m, pts[i * 2], pts[i * 2 + 1])
+            new[i * 2 + 1] := y_of(m, pts[i * 2], pts[i * 2 + 1])
+        }
+        append(out, [new, sub[1]])
+    }
+    return out
+}
+
+# Is (x, y) inside, or on the line itself?
+proc is_inside(subs, x, y, odd) {
+    alloc times := 0
+    for sub in subs {
+        alloc pts := sub[0]
+        alloc n := length(pts)
+        if n < 4 { continue }
+        alloc ax := pts[n - 2]
+        alloc ay := pts[n - 1]
+        for i in 0..n // 2 {
+            alloc bx := pts[i * 2]
+            alloc by := pts[i * 2 + 1]
+            alloc side := (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+            if abs(side) < 0.000001 and x >= sheet.min(ax, bx) and x <= sheet.max(ax, bx) and y >= sheet.min(ay, by) and y <= sheet.max(ay, by) { return true }
+            if ay <= y {
+                if by > y and side > 0 { times += 1 }
+            } elif by <= y and side < 0 { times -= 1 }
+            ax := bx
+            ay := by
+        }
+    }
+    return odd ? times % 2 != 0 : times != 0
+}
+
+# --- shapes ----------------------------------------------------------------------------------------
+
+proc shape(subs, odd) {
+    return proc(dx, dy, w, h) { return path.cover_rows(subs, [1.0, 0.0, 0.0, 1.0, dx * 1.0, dy * 1.0], w, h, odd) }
+}
+
+proc is_near(v) { return abs(v - floor(v + 0.5)) < 0.002 }
+
+# A box between these pixels, or between places in them.
+proc upright(x0, y0, x1, y1) {
+    return proc(dx, dy, w, h) {
+        if is_near(x0 + dx) and is_near(y0 + dy) and is_near(x1 + dx) and is_near(y1 + dy) {
+            alloc ax := floor(sheet.max(x0 + dx + 0.5, 0.0))
+            alloc ay := floor(sheet.max(y0 + dy + 0.5, 0.0))
+            alloc bx := floor(sheet.min(x1 + dx + 0.5, w * 1.0))
+            alloc by := floor(sheet.min(y1 + dy + 0.5, h * 1.0))
+            return bx <= ax or by <= ay ? false : sheet.box(ax, ay, bx - ax, by - ay)
+        }
+        return path.cover([[[x0, y0, x1, y0, x1, y1, x0, y1], true]], [1.0, 0.0, 0.0, 1.0, dx * 1.0, dy * 1.0], w, h, false)
+    }
+}
+
+# The box x, y, w, h after the matrix.
+proc area(b, x, y, w, h) {
+    alloc m := b.state.m
+    alloc ax := x_of(m, x, y)
+    alloc ay := y_of(m, x, y)
+    alloc cx := x_of(m, x + w, y + h)
+    alloc cy := y_of(m, x + w, y + h)
+    if m[1] == 0 and m[2] == 0 or m[0] == 0 and m[3] == 0 {
+        return upright(sheet.min(ax, cx), sheet.min(ay, cy), sheet.max(ax, cx), sheet.max(ay, cy))
+    }
+    return shape([[[ax, ay, x_of(m, x + w, y), y_of(m, x + w, y), cx, cy, x_of(m, x, y + h), y_of(m, x, y + h)], true]], false)
+}
+
+# The same for a picture: when it stands upright it has whole pixels, those whose middle is in the box.
+# Pictures that lie next to one another then meet without a seam. What is thinner than `least` pixels
+# fades instead, or it could vanish.
+proc hard(b, x, y, w, h, least) {
+    alloc m := b.state.m
+    if m[1] == 0 and m[2] == 0 or m[0] == 0 and m[3] == 0 {
+        alloc ax := x_of(m, x, y)
+        alloc ay := y_of(m, x, y)
+        alloc cx := x_of(m, x + w, y + h)
+        alloc cy := y_of(m, x + w, y + h)
+        if abs(cx - ax) >= least and abs(cy - ay) >= least {
+            return upright(ceil(sheet.min(ax, cx) - 0.5), ceil(sheet.min(ay, cy) - 0.5), ceil(sheet.max(ax, cx) - 0.5), ceil(sheet.max(ay, cy) - 0.5))
+        }
+    }
+    return area(b, x, y, w, h)
+}
+
+proc least(list) {
+    alloc out := list[0]
+    for v in list { out := v < out ? v : out }
+    return out
+}
+
+# The outline of what the pen draws along `subs`, which are pixels. `view` [x0, y0, x1, y1]: where it can
+# be seen.
+proc outline(b, subs, view) {
+    alloc st := b.state
+    alloc m := st.m
+    # one point is no line
+    subs := [sub for sub in subs if length(sub[0]) > 2]
+    if length(subs) == 0 { return [] }
+    alloc pen := {**path.pen(st.width), cap: st.cap, join: st.join, limit: st.limit, dash: st.dash, offset: st.from}
+    alloc even := m[0] == m[3] and m[1] == 0 - m[2] or m[0] == 0 - m[3] and m[1] == m[2]
+    alloc k := path.scale_of(m)
+    if even {
+        if k == 0 or k - k != 0 { return [] }
+        if k != 1 {
+            pen.width := pen.width * k
+            pen.dash := [d * k for d in pen.dash]
+            pen.offset := pen.offset * k
+        }
+        pen.width := sheet.min(pen.width, FAR * 4)
+        pen.view := view
+        return path.stroke(subs, pen, FINE)
+    }
+    # a pen that is no circle on the picture: along the line as it was before the matrix
+    alloc inv := back(m)
+    if inv == false { return [] }
+    pen.width := sheet.min(pen.width, FAR * 4)
+    alloc [seen] := moved([[[view[0], view[1], view[2], view[1], view[2], view[3], view[0], view[3]], true]], inv)
+    alloc xs := [seen[0][i] for i in [0, 2, 4, 6]]
+    alloc ys := [seen[0][i] for i in [1, 3, 5, 7]]
+    pen.view := [least(xs), least(ys), 0 - least([0 - x for x in xs]), 0 - least([0 - y for y in ys])]
+    return moved(path.stroke(moved(subs, inv), pen, FINE / k), m)
+}
+
+# --- drawing ------------------------------------------------------------------------------------------
+
+proc fill(b, shape) { return put(b, shape, b.state.fill) }
+
+proc stroke(b, subs, source) {
+    alloc st := b.state
+    alloc c := st.clip
+    # where the line or its shadow is seen
+    alloc sx := held(st.sx)
+    alloc sy := held(st.sy)
+    alloc more := st.soft > 0 ? sheet.min(st.soft / 2, SOFTEST) * 3 + 1 : 0.0
+    alloc view := [c.x0 - sheet.max(sx, 0.0) - more, c.y0 - sheet.max(sy, 0.0) - more, c.x1 - sheet.min(sx, 0.0) + more, c.y1 - sheet.min(sy, 0.0) + more]
+    return put(b, shape(outline(b, subs, view), false), source)
+}
+
+proc is_empty(clip) { return clip.x1 <= clip.x0 or clip.y1 <= clip.y0 }
+
+proc put(b, shape, source) {
+    alloc st := b.state
+    alloc c := st.clip
+    if is_empty(c) { return none }
+    if st.how == "clear" {
+        sheet.paint(b.sheet, placed(shape, 0, 0, c.x0, c.y0, c.x1, c.y1), layer.plain(0xFF000000), 1.0, c, b.solid ? "source-over" : "destination-out")
+        return none
+    }
+    if st.shade >> 24 & 255 != 0 and (st.soft > 0 or st.sx != 0 or st.sy != 0) and st.how != "copy" { shadow(b, shape, source) }
+    sheet.paint(b.sheet, placed(shape, 0, 0, c.x0, c.y0, c.x1, c.y1), paint_of(source, st.m, st.smooth), st.alpha, c, st.how)
+    if b.solid and st.how != "source-over" { sheet.harden(b.sheet, c.x0, c.y0, c.x1, c.y1) }
+    return none
+}
+
+# The part of a shape, moved by (dx, dy), that lies between these pixels.
+proc placed(shape, dx, dy, x0, y0, x1, y1) {
+    alloc map := shape(dx - x0, dy - y0, x1 - x0, y1 - y0)
+    return map == false ? false : [map[0], map[1], map[2] + x0, map[3] + y0, *map[4:]]
+}
+
+proc shadow(b, shape, source) {
+    alloc st := b.state
+    alloc c := st.clip
+    alloc s := st.soft / 2 > SOFTEST ? SOFTEST : st.soft / 2
+    alloc more := s > 0 ? ceil(s * 3) + 1 : 0
+    alloc x0 := c.x0 - more
+    alloc y0 := c.y0 - more
+    alloc x1 := c.x1 + more
+    alloc y1 := c.y1 + more
+    alloc sx := held(st.sx)
+    alloc sy := held(st.sy)
+    alloc map := placed(shape, sx, sy, x0, y0, x1, y1)
+    if map == false { return none }
+    alloc opacity := st.alpha
+    if source.kind == "color" { opacity := opacity * (source.color >> 24 & 255) / 255.0 } else {
+        # the shadow of what can be seen through is lighter
+        alloc t := sheet.make(x1 - x0, y1 - y0)
+        alloc p := paint_of(source, path.times([1.0, 0.0, 0.0, 1.0, sx - x0, sy - y0], st.m), st.smooth)
+        sheet.paint(t, [map[0], map[1], map[2] - x0, map[3] - y0, map[4]], p, 1.0, sheet.whole(t), "source-over")
+        map := sheet.shade(t, x0, y0)
+    }
+    map := sheet.soften(map, s, [x0, y0, x1, y1])
+    sheet.paint(b.sheet, map, layer.plain(st.shade), opacity, c, st.how)
+    return none
+}
+
+# A source as a paint for sheet.paint(), when the drawing goes through m.
+proc paint_of(source, m, smooth) {
+    if source.kind == "color" { return layer.plain(source.color) }
+    if source.kind == "tiles" or source.kind == "picture" {
+        alloc inv := back(path.times(m, source.m))
+        if inv == false { return layer.plain(0) }
+        return source.kind == "tiles" ? sheet.tiles(source.tile, inv, source.across, source.down, false, smooth) : shrunk(source, inv, smooth)
+    }
+    if length(source.stops) == 0 or back(m) == false { return layer.plain(0) }
+    if has_key(source, "made") and source.made[0] == m and source.made[1] == length(source.stops) { return source.made[2] }
+    alloc at := source.at
+    alloc p := layer.plain(0)
+    match source.kind {
+        case "linear" {
+            if at[0] != at[2] or at[1] != at[3] { p := sheet.along(at[0], at[1], at[2], at[3], source.stops, m) }
+        }
+        case "circles" {
+            if at[0] != at[3] or at[1] != at[4] or at[2] != at[5] { p := sheet.circles(at[0:3], at[3:6], source.stops, m) }
+        }
+        case "around" { p := sheet.around(at[1], at[2], angle(at[0]), source.stops, m) }
+    }
+    source.made := [m, length(source.stops), p]
+    return p
+}
+
+# A picture that gets much smaller is halved first, so that every pixel of it counts.
+proc shrunk(source, inv, smooth) {
+    alloc tile := source.tile
+    if smooth {
+        alloc fx := sqrt(inv[0] * inv[0] + inv[1] * inv[1])
+        alloc fy := sqrt(inv[2] * inv[2] + inv[3] * inv[3])
+        alloc by := fx < fy ? fx : fy
+        loop by > 2 and (tile.w > 1 or tile.h > 1) {
+            if not has_key(tile, "small") {
+                alloc small := sheet.half(tile)
+                if source.stays { tile.small := small }
+                tile := small
+            } else { tile := tile.small }
+            inv := [v / 2 for v in inv]
+            by := by / 2
+        }
+    }
+    return sheet.tiles(tile, inv, false, false, [0, 0, tile.w, tile.h], smooth)
+}
+
+# The part sx, sy, sw, sh of a sheet, stretched to the box dx, dy, dw, dh. `stays`: it does not change
+# later, so what is made of it may be kept with it.
+proc picture(b, tile, sx, sy, sw, sh, dx, dy, dw, dh, stays) {
+    if sw == 0 or sh == 0 or dw == 0 or dh == 0 { return none }
+    alloc kx := dw * 1.0 / sw
+    alloc ky := dh * 1.0 / sh
+    if sx >= tile.w or sy >= tile.h or sx + sw <= 0 or sy + sh <= 0 { return none }
+    # what lies in the picture next to that part is mixed into its rim, as the standard wants it
+    return put(b, hard(b, dx, dy, dw, dh, 1), {kind: "picture", tile: tile, m: [kx, 0.0, 0.0, ky, dx - sx * kx, dy - sy * ky], stays: stays})
+}
+
+# Nothing is left between these.
+proc clear(b, x, y, w, h) {
+    alloc c := b.state.clip
+    if is_empty(c) { return none }
+    alloc map := placed(hard(b, x, y, w, h, 0), 0, 0, c.x0, c.y0, c.x1, c.y1)
+    if map == false { return none }
+    if map[4] == false and c.map == false {
+        sheet.set(b.sheet, map[2], map[3], map[2] + map[0], map[3] + map[1], b.solid ? 0xFF000000 : 0)
+        return none
+    }
+    sheet.paint(b.sheet, map, layer.plain(0xFF000000), 1.0, c, b.solid ? "source-over" : "destination-out")
+    return none
+}
+
+# Only inside of this is drawn from now on.
+proc cut(b, subs, odd) {
+    alloc c := b.state.clip
+    alloc one := [sub[0] for sub in subs if length(sub[0]) > 2]
+    if length(one) == 1 and length(one[0]) == 8 {
+        # upright, and along the pixels?
+        alloc p := one[0]
+        alloc flat := p[1] == p[3] and p[2] == p[4] and p[5] == p[7] and p[6] == p[0]
+        if (flat or p[0] == p[2] and p[3] == p[5] and p[4] == p[6] and p[7] == p[1]) and length([1 for v in p if not is_near(v)]) == 0 {
+            alloc at := [floor(v + 0.5) for v in p]
+            alloc x0 := sheet.min(at[0], at[4])
+            alloc y0 := sheet.min(at[1], at[5])
+            b.state.clip := sheet.narrower(c, sheet.box(x0, y0, sheet.max(at[0], at[4]) - x0, sheet.max(at[1], at[5]) - y0))
+            return none
+        }
+    }
+    b.state.clip := is_empty(c) ? c : sheet.narrower(c, path.cover(subs, path.SAME, b.sheet.w, b.sheet.h, odd))
+    return none
+}
+
+# --- text ---------------------------------------------------------------------------------------------
+#
+# Glyphs are [font, outline, x, up] each, in a list: where each one stands right of the beginning of the
+# text and above its line, as font.line() has them.
+
+# Those of a line that font.line() has laid out.
+proc glyphs_of(l) {
+    if not l.plain { return [g[:4] for g in l.glyphs] }
+    alloc out := []
+    for i in l.from..l.to {
+        if font.invisible(l.list[i]) { continue }
+        alloc [f, g] := font.locate(l.f, l.list[i])
+        append(out, [f, g, l.at[i - l.from], 0])
+    }
+    return out
+}
+
+# The text in the colours of `source`, or its outline drawn with the pen.
+proc write(b, glyphs, x, y, source, as_line) {
+    alloc m := b.state.m
+    alloc drawn := [g for g in glyphs if g[0].face.colr == 0]
+    if length(drawn) > 0 {
+        if as_line {
+            stroke(b, letters(drawn, x, y, m), source)
+        } else {
+            alloc how := stamps(drawn, x, y, m)
+            put(b, how == false ? shape(letters(drawn, x, y, m), false) : how, source)
+        }
+    }
+    if length(drawn) < length(glyphs) {
+        for g in glyphs {
+            if g[0].face.colr != 0 { sticker(b, g, x, y, source) }
+        }
+    }
+    return none
+}
+
+# Letters that stand upright are taken from those that the font keeps; false when that does not go.
+proc stamps(glyphs, x, y, m) {
+    alloc k := m[0]
+    if m[1] != 0 or m[2] != 0 or m[3] != k or k <= 0 { return false }
+    alloc known := {**{}}
+    alloc sized := []
+    for g in glyphs {
+        alloc f := g[0]
+        if f.px * k > 200 or k != 1 and f.px * k * 4 != floor(f.px * k * 4) { return false }
+        append(sized, k == 1 ? f : font.at_size(f.face, f.px * k, f.bold, f.italic, true))
+    }
+    return proc(dx, dy, w, h) {
+        alloc all := []
+        alloc box := [w, h, 0, 0]
+        for i, g in glyphs {
+            alloc at := floor(held(k * (x + g[2]) + m[4] + dx) * 4 + 0.5)
+            alloc map := font.outline_at(sized[i], g[1], at & 3)
+            if map[0] == 0 or map[1] == 0 { continue }
+            alloc px := (at >> 2) + map[2]
+            alloc py := floor(held(k * (y - g[3]) + m[5] + dy) + 0.5) + map[3]
+            if px >= w or py >= h or px + map[0] <= 0 or py + map[1] <= 0 { continue }
+            append(all, [map, px, py])
+            box := [sheet.min(box[0], px), sheet.min(box[1], py), sheet.max(box[2], px + map[0]), sheet.max(box[3], py + map[1])]
+        }
+        if length(all) == 0 { return false }
+        alloc x0 := sheet.max(box[0], 0)
+        alloc y0 := sheet.max(box[1], 0)
+        alloc wide := sheet.min(box[2], w) - x0
+        alloc high := sheet.min(box[3], h) - y0
+        alloc out := bytes_repeat(0, wide * high)
+        for [map, px, py] in all { stamp(map[4], map[0], map[1], px - x0, py - y0, out, wide, high) }
+        return [wide, high, x0, y0, out]
+    }
+}
+
+proc stamp(bm: Bytes, w, h, x, y, out: Bytes, wide, high) {
+    for row in sheet.max(0, 0 - y)..sheet.min(h, high - y) {
+        alloc i := row * w
+        alloc o := (row + y) * wide + x
+        for c in sheet.max(0, 0 - x)..sheet.min(w, wide - x) {
+            alloc v := bm[i + c]
+            if v != 0 {
+                v += out[o + c]
+                out[o + c] := v > 255 ? 255 : v
+            }
+        }
+    }
+    return none
+}
+
+# The outlines of letters as pieces of a path, in pixels.
+proc letters(glyphs, x, y, m) {
+    alloc p := path.start(FINE)
+    for g in glyphs {
+        alloc f := g[0]
+        alloc before := length(p.subs)
+        try {
+            alloc cs := truetype.outline(f.face, g[1], 0)
+            # from the font's units to pixels
+            alloc n := path.times(m, [f.scale, 0.0, f.shear * f.scale, 0 - f.scale, x + g[2] - f.face.down * f.shear * f.scale, y - g[3] + f.face.down * f.scale])
+            for c in cs { bent(p, c, n) }
+        } except e { }                               # a damaged font
+        alloc inv := f.bold ? back(m) : false
+        if inv != false {
+            # made thicker, as in the font's own pictures of it
+            for sub in moved(path.stroke(moved(p.subs[before:], inv), path.pen(1), FINE), m) { append(p.subs, sub) }
+        }
+    }
+    return p.subs
+}
+
+# One closed curve of a font: points on it, and points that pull (see truetype.outline).
+proc bent(p, c, m) {
+    alloc n := length(c) // 3
+    if n < 2 { return none }
+    alloc first := 0
+    loop first < n and c[first * 3 + 2] != 1 { first += 1 }
+    alloc sx := 0.0
+    alloc sy := 0.0
+    if first == n {
+        # none is on it: one is half way between any two
+        first := 0
+        sx := (c[0] + c[(n - 1) * 3]) / 2.0
+        sy := (c[1] + c[(n - 1) * 3 + 1]) / 2.0
+    } else {
+        sx := c[first * 3]
+        sy := c[first * 3 + 1]
+        first += 1
+        n -= 1
+    }
+    move(p, m, sx, sy)
+    alloc many := length(c) // 3
+    alloc pulls := false
+    alloc kx := 0.0
+    alloc ky := 0.0
+    for k in 0..n {
+        alloc at := (first + k) % many * 3
+        alloc x := c[at]
+        alloc y := c[at + 1]
+        if c[at + 2] == 1 {
+            if pulls { quad(p, m, kx, ky, x, y) } else { line(p, m, x, y) }
+            pulls := false
+        } else {
+            if pulls { quad(p, m, kx, ky, (kx + x) / 2.0, (ky + y) / 2.0) }
+            kx := x
+            ky := y
+            pulls := true
+        }
+    }
+    if pulls { quad(p, m, kx, ky, sx, sy) }
+    path.close(p)
+    return none
+}
+
+# A letter that has colours of its own (an emoji).
+proc sticker(b, g, x, y, source) {
+    alloc k := path.scale_of(b.state.m)
+    alloc size := floor(g[0].px * k + 0.5)
+    size := size < 1 ? 1 : (size > 200 ? 200 : size)
+    alloc map := font.outline_at(font.at_size(g[0].face, size, false, false, true), g[1], 0)
+    if map[0] == 0 or map[1] == 0 { return none }
+    if length(map) < 6 {
+        return put(b, shape(letters([g], x, y, b.state.m), false), source)
+    }
+    alloc tile := sheet.make(map[0], map[1])
+    for i in 0..map[0] * map[1] {
+        alloc c := map[5][i]
+        tile.px[i * 4] := c & 255
+        tile.px[i * 4 + 1] := c >> 8 & 255
+        tile.px[i * 4 + 2] := c >> 16 & 255
+        tile.px[i * 4 + 3] := map[4][i]
+    }
+    alloc by := g[0].px * 1.0 / size
+    # (what the colour lets through goes for it as well)
+    alloc keep := b.state.alpha
+    if source.kind == "color" { b.state.alpha := keep * (source.color >> 24 & 255) / 255.0 }
+    picture(b, tile, 0, 0, map[0], map[1], x + g[2] + map[2] * by, y - g[3] + map[3] * by, map[0] * by, map[1] * by, false)
+    b.state.alpha := keep
+    return none
+}
+
+# How far these reach: [left, top, right, bottom] around the beginning of their line, whole pixels
+# around each letter as when they are drawn; false when none shows.
+proc reach(glyphs) {
+    alloc out := false
+    for g in glyphs {
+        alloc f := g[0]
+        alloc got := none
+        try { got := truetype.box(f.face, g[1]) } except e { }
+        if got == none or got[2] <= got[0] or got[3] <= got[1] { continue }
+        alloc x0 := g[2] + floor(got[0] * f.scale)
+        alloc x1 := g[2] + ceil(got[2] * f.scale + (f.bold ? 1 : 0))
+        alloc y0 := 0 - g[3] - ceil(got[3] * f.scale)
+        alloc y1 := 0 - g[3] - floor(got[1] * f.scale)
+        out := out == false ? [x0, y0, x1, y1] : [sheet.min(out[0], x0), sheet.min(out[1], y0), sheet.max(out[2], x1), sheet.max(out[3], y1)]
+    }
+    return out
+}
