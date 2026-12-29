@@ -129,9 +129,10 @@ class Found {
 class Tops {
     alloc syms := {}            # the first of each name
     alloc declared := {}        # names that get a value where they stand
-    alloc allocated := {}       # those with `alloc` or `class`
+    alloc allocated := {}       # those with `alloc`, `proc`, `class` or `import`, which can be there only once
     alloc classes := {}
-    alloc procs := []           # the statements that are not in a block
+    alloc procs := []           # the statements, also those in blocks
+    alloc given := {}           # does `f := x` in here mean the `f` of the file? What was asked, see gives()
     alloc direct := {}          # what is not in a block, for who imports the file
     alloc typed := {}           # variables with a type: [it, where the name is]
 }
@@ -141,8 +142,9 @@ class Global {
     alloc declared := -1        # the first chunk where it gets a value
     alloc allocated := -1
     alloc is_class := false
-    alloc proc_at := -1         # the first chunk that has a proc of that name outside of blocks
+    alloc proc_at := -1         # the first chunk that has a proc of that name
     alloc proc_node := none
+    alloc given := false        # is there a proc, and does its name get another value somewhere? Calls ask what it holds then
     alloc exported := none
     alloc typ := ""             # what is written behind the variable
     proc init(sym, at) {
@@ -238,7 +240,6 @@ alloc globals := {}
 class Scope {
     alloc declared := {}
     alloc all := {}
-    alloc loops := 0
     # While default values are read: the parameters, of which one can use
     # only those before it.
     alloc waiting := none
@@ -246,7 +247,7 @@ class Scope {
     proc init(info) { self.info := info }
 }
 alloc scopes := []              # of the procs around, the innermost last
-alloc loops := 0                # outside of all procs
+alloc never := 0                # blocks around that never run
 alloc lists := []               # comprehensions around: [names, how many scopes there were]
 alloc nested := []              # procs around that are in others: [name, symbol, how many scopes]
 alloc allow_self := false
@@ -275,6 +276,7 @@ proc answer(g, at: Int): Int {
         alloc want := arity(tree.params_of(g.proc_node))
         out += 256 + (want[0] << 9) + (want[1] << 20)
         if g.proc_at < at { out += 1 << 31 }
+        if g.given { out += 1 << 50 }
     }
     if g.typ != "" {
         alloc sum := 1
@@ -318,7 +320,7 @@ proc predeclare(statements: List, all: Dict, owner, direct: Bool, into) {
         } elif tag == "func" {
             alloc sym := declare_in(all, owner, s[3], "proc", s, direct, into)
             if sym.from == s[1] { sym.params := s[4] }
-            if into != none and direct { append(into.procs, s) }
+            if into != none { append(into.procs, s) }
         } elif tag == "class" {
             declare_in(all, owner, s[3], "class", s, direct, into)
             if into != none { into.classes[s[3][3]] := true }
@@ -326,16 +328,9 @@ proc predeclare(statements: List, all: Dict, owner, direct: Bool, into) {
             alloc sym := declare_in(all, owner, s[5], "import", s, false, into)
             if sym.from == s[1] { sym.path := s[3] }
         } elif tag == "if" {
-            predeclare(s[4][3], all, owner, false, into)
-            alloc other := s[5]
-            loop other != none {
-                if other[0] == "block" {
-                    predeclare(other[3], all, owner, false, into)
-                    break
-                }
-                predeclare(other[4][3], all, owner, false, into)
-                other := other[5]
-            }
+            # What never runs is not in the program, so it declares nothing for the file.
+            if into == none or settled(s[3]) != false { predeclare(s[4][3], all, owner, false, into) }
+            if s[5] != none and (into == none or settled(s[3]) != true) { predeclare(s[5][0] == "block" ? s[5][3] : [s[5]], all, owner, false, into) }
         } elif tag == "for" {
             for i in 0..2 {
                 alloc target := s[3 + i]
@@ -364,6 +359,40 @@ proc predeclare(statements: List, all: Dict, owner, direct: Bool, into) {
             if s[5] != none { predeclare(s[5][3], all, owner, false, into) }
         }
     }
+}
+
+# Is a condition written so that everybody knows how it ends? none if not.
+proc settled(e: List): Bool? {
+    if e[0] == "bool" { return e[3] }
+    if e[0] == "none" { return false }
+    if e[0] == "unary" and e[3] == "not" {
+        alloc inner := settled(e[4])
+        return inner == none ? none : not inner
+    }
+    return none
+}
+
+# Does something in `node` give the name of the file another value? What procs declare
+# themselves is another one. (`cc_names_given`)
+proc gives(node: List, name: String): Bool {
+    if length(node) == 0 { return false }
+    alloc tag := node[0]
+    if tag == "assign" and node[3][3] == name { return true }
+    if tag == "destr_assign" { for one in pattern_names(node[3]) { if one[3] == name { return true } } }
+    if tag == "func" or tag == "method" or tag == "anon_func" {
+        for p in tree.params_of(node) { if p[5] != none and gives(p[5], name) { return true } }
+        for p in tree.params_of(node) { if p[3] == name { return false } }
+        alloc own := {}
+        alloc before := [local, typed]
+        local := []
+        typed := {}
+        predeclare(tree.body_of(node)[3], own, none, false, none)
+        local := before[0]
+        typed := before[1]
+        return not has_key(own, name) and gives(tree.body_of(node)[3], name)
+    }
+    for part in node { if type_of(part) == 5 and gives(part, name) { return true } }
+    return false
 }
 
 alloc typed := {}               # the names with a type of the body that is read, or of the chunk
@@ -407,7 +436,7 @@ proc declare_in(all: Dict, owner, name: List, kind: String, node: List, direct: 
     }
     if into != none {
         if kind != "proc" { into.declared[text] := true }
-        if kind == "var" or kind == "class" { into.allocated[text] := true }
+        if kind != "loopvar" and kind != "except" { into.allocated[text] := true }
         if direct and not has_key(into.direct, text) {
             if sym.start != name[1] {
                 sym := Sym(text, kind, chunk, node, name, node)
@@ -636,10 +665,13 @@ proc already_declared(name: List, how: String) {
     p.related := [[["global", name[3]], "First declared here."]]
     if how != "" { p.fix := "assign" }
 }
-# A second `alloc` of a name of the file is refused.
+# A name of the file is declared once, whether by `alloc`, `proc`, `class` or `import`.
 proc allocate(name: List, how: String) {
-    if length(scopes) > 0 { return none }
-    if is_allocated(global(name[3])) { already_declared(name, how) }
+    if length(scopes) > 0 or never > 0 { return none }
+    alloc g := global(name[3])
+    # that a proc or a class cannot have a type has been said
+    alloc told := g != none and g.typ != "" and (g.proc_at >= 0 or g.is_class)
+    if is_allocated(g) and not told { already_declared(name, how) }
     allocated_here[name[3]] := true
 }
 
@@ -650,18 +682,6 @@ proc assign(name: List, change: Bool, reads: Bool) {
     if reads {
         alloc u := target[0] == "sym" ? target[1] : uses(target[1])
         u.reads += 1
-    }
-}
-
-proc loop_body(body: List) {
-    if length(scopes) == 0 {
-        loops += 1
-        block(body[3])
-        loops -= 1
-    } else {
-        scopes[-1].loops += 1
-        block(body[3])
-        scopes[-1].loops -= 1
     }
 }
 
@@ -683,8 +703,13 @@ proc statement(s: List) {
         written_type(s[3][4])
     } elif tag == "if" {
         expression(s[3])
+        alloc how := settled(s[3])
+        if how == false { never += 1 }
         block(s[4][3])
+        if how == false { never -= 1 }
+        if how == true { never += 1 }
         if s[5] != none { if s[5][0] == "block" { block(s[5][3]) } else { statement(s[5]) } }
+        if how == true { never -= 1 }
     } elif tag == "return" {
         if length(scopes) == 0 {
             problem("error", "return-outside-proc", "SyntaxError: 'return' outside of a proc. To stop the program, use `exit(0)`.", s[1], s[1] + 6)
@@ -707,10 +732,10 @@ proc statement(s: List) {
         expression(s[5])
         for name in target_names(s[3]) { declare(name) }
         for name in target_names(s[4]) { declare(name) }
-        loop_body(s[6])
+        block(s[6][3])
     } elif tag == "loop" {
         expression(s[3])
-        loop_body(s[4])
+        block(s[4][3])
     } elif tag == "func" {
         func(s)
     } elif tag == "class" {
@@ -718,12 +743,9 @@ proc statement(s: List) {
     } elif tag == "emit" or tag == "facts" {
         expression(s[3])
     } elif tag == "import" {
+        allocate(s[5], "")
         declare(s[5])
         append(found.imports, s)
-    } elif tag == "break" or tag == "continue" {
-        if (length(scopes) == 0 ? loops : scopes[-1].loops) == 0 {
-            problem("error", tag + "-outside-loop", f"SyntaxError: '{tag}' outside of loop", s[1], s[2])
-        }
     } elif tag == "match" {
         expression(s[3])
         for arm in s[4] {
@@ -772,16 +794,9 @@ proc func(s: List) {
     alloc first := inside ? own != none : g != none and g.at == number and own != none
     if known != none {
         mark(name[1], name[2], inside ? ["sym", known] : ["global", text], false, true, true)
-        # The compiler refuses a second proc of a name outside of blocks.
-        alloc second := false
-        if not inside {
-            for one in tops.procs { if one[1] == s[1] { second := g.proc_at < number or g.proc_node[1] != s[1] } }
-        }
+        alloc second := not inside and never == 0 and is_allocated(g)
         alloc told := is_typed(name, "a proc")
-        if second and not told {
-            alloc p := problem("error", "duplicate-alloc", f"SyntaxError: '{text}' is already declared at the top level", name[1], name[2])
-            p.related := [[["first_proc", text], "First declared here."]]
-        } elif not first and not told {
+        if second and not told { already_declared(name, "") } elif not first and not told and never == 0 {
             alloc how := known.kind == "proc" ? ". The later definition replaces the earlier one." : " as a variable."
             alloc p := problem("warning", "redefined", f"'{text}' is already defined in this {inside ? "proc" : "file"}{how}", name[1], name[2])
             p.related := [[inside ? known : ["global", text], "First defined here."]]
@@ -790,6 +805,7 @@ proc func(s: List) {
     if not raw and has_key(words.RAISERS, text) {
         problem("warning", "shadows-builtin", f"A call to {text}(...) always raises an error and never runs this proc. Pick another name.", name[1], name[2])
     }
+    if not inside and never == 0 { allocated_here[text] := true }
     alloc sym := own
     if sym == none {
         # A second one of that name has a body too, for a symbol that nobody else sees.
@@ -1069,10 +1085,9 @@ proc call(e: List) {
                     e[7] := true
                     check_arity(e, name, arity(g.proc_node[4]))
                 }
-            } elif not raw {
+            } elif not raw and length(scopes) == 0 {
                 e[7] := true
-                problem("warning", "call-before-alloc", [f"'{name}' is a variable declared further down (line ", ["global", name],
-                    "). A call written above the `alloc` looks for a proc of that name and fails with an UndefinedIdentError. Move the `alloc` above this code."], callee[1], callee[2])
+                problem("warning", "call-before-alloc", [f"'{name}' is called before its `alloc` on line ", ["global", name], " has run."], callee[1], callee[2])
             }
         }
     } elif target[0] == "unresolved" and not raw {
@@ -1098,11 +1113,12 @@ proc check_arity(e: List, name: String, want: [Int]) {
     problem("error", "arity", f"SyntaxError: function '{name}' expects {arity_text(want)}, got {length(e[4])}", e[3][1], e[6])
 }
 
-# `cc_is_value_binding`: has it got a value above, or is it a class of the file?
+# `cc_calls_value`: has it got a value above, is it a class of the file, or the name of a
+# proc that gets another value anywhere?
 proc is_value(name: String, g): Bool {
     if list_variable(name) != none { return true }
     for s in scopes { if has_key(s.declared, name) { return true } }
-    return g != none and (is_declared(g) or g.is_class)
+    return g != none and (is_declared(g) or g.is_class or g.given)
 }
 # `cc_calls_builtin`: is there a proc or class of this name in reach, wherever it stands?
 proc has_own_proc(name: String): Bool {
@@ -1182,6 +1198,15 @@ proc tops_of(f, c) {
     return out
 }
 
+proc has_given(c, name: String): Bool {
+    if not has_key(c.tops.given, name) {
+        chunk := c
+        c.tops.given[name] := gives(c.statements, name)
+        chunk := none
+    }
+    return c.tops.given[name]
+}
+
 proc walk(f, c, at: Int) {
     file := f
     chunk := c
@@ -1193,7 +1218,7 @@ proc walk(f, c, at: Int) {
     declared_here := {}
     allocated_here := {}
     scopes := []
-    loops := 0
+    never := 0
     lists := []
     nested := []
     local := []
@@ -1286,6 +1311,12 @@ class File {
                 }
             }
         }
+        for c in self.doc.chunks {
+            for name in c.stored {
+                if has_key(globals, name) and globals[name].proc_at >= 0 and not globals[name].given { globals[name].given := has_given(c, name) }
+            }
+        }
+        for name in globals { if globals[name].proc_at >= 0 and globals[name].declared >= 0 { globals[name].given := true } }
         self.globals := globals
         if is_raw != self.raw {
             self.raw := is_raw
