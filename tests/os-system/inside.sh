@@ -21,7 +21,7 @@ look() {
     echo "On the screen:"
     tail -c 1500 $said
     # What the window that this is about has said (also in tests/sticks and tests/installer)
-    for more in /tmp/said-ada-locked /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents /tmp/said-films /tmp/said-software /tmp/said-settings /tmp/said-planned /tmp/said-mail; do
+    for more in /tmp/said-ada-locked /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents /tmp/said-writer /tmp/said-films /tmp/said-software /tmp/said-settings /tmp/said-planned /tmp/said-mail; do
         [ -e $more ] && echo "$more:" && tail -c 1500 $more
     done
     tail -n 5 /var/log/desktop.log
@@ -228,6 +228,17 @@ ls -l /home/ada | grep form > /check/form
 say filled
 while ps -e -o comm= | grep -q -x documents; do sleep 0.2; done
 say closed
+
+# She writes in a document out of Word and saves it.
+ada /bin/cp /check/letter.docx /home/ada/letter.docx
+ada /bin/env OMG_OUTLINE=/tmp/said /bin/writer /home/ada/letter.docx &
+until_said 'button "letter.docx - Word processor".*\[open\]'
+until grep -q 'text "Page 1 of 2"' /tmp/said-writer 2> /dev/null; do sleep 0.2; done
+say letter
+while cmp -s /check/letter.docx /home/ada/letter.docx; do sleep 0.2; done
+say "letter written"
+while ps -e -o comm= | grep -q -x writer; do sleep 0.2; done
+say "letter closed"
 
 # The file manager copies a file, which a second process does, and takes it back.
 ada /bin/sh -c 'mkdir /home/ada/Letters; echo "Dear Bob" > "/home/ada/Letters/to Bob.txt"'

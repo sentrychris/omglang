@@ -1,10 +1,10 @@
-<!-- Translated from English page 02e088d9. -->
+<!-- Translated from English page 241e4f17. -->
 
 # Afdrukken
 
 Drukt teksten, afbeeldingen en documenten af, en toont de printers en wat op ze wacht.
 
-‘Afdrukken…’ staat in het menu ‘Bestand’ van de [teksteditor](edit.md), van [Afbeeldingen](pictures.md) en
+‘Afdrukken…’ staat in het menu ‘Bestand’ van de [teksteditor](edit.md), van de [tekstverwerker](writer.md), van [Afbeeldingen](pictures.md) en
 van [Documenten](documents.md), en `Ctrl+P` opent het ook. Het venster toont elke pagina zoals ze uit de
 printer zal komen.
 
