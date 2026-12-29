@@ -2,56 +2,40 @@
 
 # std/tls.omg: connections that nobody on the way can read or change (TLS 1.3 and 1.2).
 #
-#   import "std/tls" as tls
+#     # (not run)
+#     import "std/tls" as tls
 #
-#   alloc c := tls.connect("example.org", 443)
-#   c.write("GET / HTTP/1.0\r\nHost: example.org\r\n\r\n")
-#   print(bytes_to_string(c.read()))
-#   c.close()
+#     alloc c := tls.connect("example.org", 443)
+#     try {
+#         c.write("GET / HTTP/1.0\r\nHost: example.org\r\n\r\n")
+#         emit bytes_to_string(c.read())
+#     } finally { c.close() }
 #
-# What comes back is a connection like those of std/net, with one thing more: `info`, a dict with
-# version ("TLS 1.3"), cipher, protocol (the one both agreed on, or none), certificate (that of
-# the other side, in DER, or none) and resumed (whether it went quicker with a ticket of a connection
-# before).
+# A server has a certificate and its key. It takes connections of [std/net](net.md) and starts TLS
+# on each:
 #
-# The certificate of a server has to lead to an authority that is believed, has to be good today
-# and for the name that was asked for. There is no option to do without that. For servers of one's
-# own there is `ca`, the certificate of one's own authority.
+#     # (not run)
+#     alloc settings := tls.server({cert: "site.pem", key: "site.key"})
+#     alloc l := net.listen(8443)
+#     loop true {
+#         alloc below := l.accept()
+#         try {
+#             alloc c := settings.start(below)
+#             c.write("hello\n")
+#             c.close()
+#         } except e: NetError { emit e } finally { below.close() }
+#     }
 #
-#   alloc settings := tls.server({cert: "site.pem", key: "site.key"})
-#   alloc l := net.listen(8443)
-#   loop true {
-#       alloc bottom := l.accept()
-#       try {
-#           alloc c := settings.start(bottom)
-#           c.write("hello\n")
-#           c.close()
-#       } except e: NetError { emit e } finally { bottom.close() }
-#   }
+# The certificate of a server has to lead to an authority that is believed, has to be good today,
+# and has to be for the name that was asked for. There is no option to do without that. For servers
+# of one's own there is the option `ca`: the certificate of one's own authority.
 #
-# Options for a client (connect, start, client):
+# Whatever is wrong with the other side, and whatever was changed on the way, is a `NetError.Tls`.
+# So is a connection that ends without the good-bye of TLS: something may be missing then. The
+# other parts of `NetError` are those of std/net. JavaScript has no such connections.
 #
-#   ca, trust     which authorities are believed: see std/tls/trust.omg
-#   protocols     what we want to talk about (ALPN), the best first: ["h2", "http/1.1"]
-#   cert, key     who we are, for servers that ask: PEM files, or their text
-#   versions      ["TLS 1.3", "TLS 1.2"] if left out
-#   timeout_ms    as in std/net; the handshake has to be done in this time as well
-#   deadline      a moment of clock_ms(), for connect
-#
-# and for a server:
-#
-#   cert, key     the certificate, with those that lead to its authority behind it, and its key
-#   names         more of them, [{cert: ..., key: ...}, ...]: each client gets the one that is
-#                 for the name it asks for, and the first one if there is none
-#   protocols     what we can talk about, the best first
-#   client_ca     the authority whose certificates visitors have to show
-#   versions      as above
-#
-# client() and server(...).engine() give the engine alone, which knows no network, for programs
-# that have many connections at once: see std/tls/engine.omg.
-#
-# Everything that is wrong with the other side or was changed on the way is a NetError.Tls. A
-# connection that ends without the good-bye of TLS is one too: something may be missing then.
+# `client(host, options)` and `server(options).engine()` give the engine alone, which knows no
+# network, for programs that have many connections at once: `std/tls/engine.omg` says how.
 
 import "crypto.omg" as crypto
 import "net.omg" as net
@@ -89,7 +73,19 @@ proc _versions(options: Dict): [Int] {
 
 # --- connections ------------------------------------------------------------------------------
 
-# TLS on top of the connection `bottom`. Made by connect and start.
+# A connection with TLS on top of another one. `connect` and `start` make them.
+#
+# It has what a connection of [std/net](net.md) has, `timeout_ms` and `deadline` among it, and also
+# `info`, a dict with what the two sides agreed on:
+#
+# | Name | What it is |
+# | --- | --- |
+# | `version` | `"TLS 1.3"` or `"TLS 1.2"` |
+# | `cipher` | its name in the rules of TLS |
+# | `protocol` | the one that both can talk (ALPN), or `none` |
+# | `certificate` | that of the other side, in DER, or `none` for a client that shows none |
+# | `resumed` | whether a ticket of a connection before made it quicker. `certificate` is the one that was shown then |
+# | `host` | for a server: the name that the client asked for, or `""` |
 class Connection {
     proc init(bottom, engine, host: String) {
         self.bottom := bottom
@@ -157,6 +153,8 @@ class Connection {
 
     proc _open() { if self._closed { raise("NetError.Closed", f"{self.host}: the connection is closed") } }
 
+    # The bytes that have come, as soon as there are any, and at most so many. None at all means
+    # that the other side has said good-bye.
     proc read(most: Int := 65536): Bytes {
         self._open()
         if most < 1 { raise("ValueError", "tls: read takes at least one byte") }
@@ -170,6 +168,7 @@ class Connection {
         }
     }
 
+    # Sends all of a text or of bytes.
     proc write(data: String | List) {
         self._open()
         self._limits()
@@ -185,7 +184,7 @@ class Connection {
         return none
     }
 
-    # Nothing more will be written.
+    # Says that nothing more will be written. What the other side still has to say can be read.
     proc finish() {
         if self._closed { return none }
         self._limits()
@@ -193,7 +192,7 @@ class Connection {
         return self._send()
     }
 
-    # Has read() an answer without waiting?
+    # Whether `read` has an answer without waiting: something has come, or the end.
     proc waiting(): Bool {
         alloc e := self.engine
         loop not (self._closed or e.ended or e.waiting() > 0) {
@@ -203,7 +202,7 @@ class Connection {
         return true
     }
 
-    # The end, also for the connection below.
+    # Ends it, and the connection below as well. Doing it again does no harm.
     proc close() {
         if self._closed { return none }
         self._closed := true
@@ -220,7 +219,8 @@ class Connection {
 # The tickets of servers that we have been to.
 alloc _sessions := tickets.Sessions()
 
-# The engine of a client for the server `host`.
+# The engine of a client for the server `host`, with the options of `connect`, for programs that
+# move the bytes themselves.
 proc client(host: String, options: Dict := {}): clients.Client {
     _check(options, _FOR_CLIENT)
     if host[:1] == "[" and host[length(host) - 1:] == "]" { host := host[1:length(host) - 1] }
@@ -237,8 +237,9 @@ proc client(host: String, options: Dict := {}): clients.Client {
     return clients.Client(str.to_lower(host), trust.Rules(about), o)
 }
 
-# TLS on top of a connection that is there already. When this fails the connection below is still
-# open, and has to be closed by whoever made it; afterwards close() closes both.
+# TLS on top of a connection that is there already, with the options of `connect`. When this
+# fails, the connection below is still open and has to be closed by whoever made it. After that,
+# closing the new one closes both.
 proc start(c, host: String, options: Dict := {}): Connection {
     alloc e := client(host, options)
     alloc out := Connection(c, e, host)
@@ -248,6 +249,15 @@ proc start(c, host: String, options: Dict := {}): Connection {
     return out
 }
 
+# A connection to a port of a host, once it is secure.
+#
+# | Option | What it is |
+# | --- | --- |
+# | `ca`, `trust` | which authorities are believed: `std/tls/trust.omg` says more |
+# | `protocols` | what we want to talk (ALPN), the best first: `["h2", "http/1.1"]` |
+# | `cert`, `key` | who we are, for servers that ask: PEM files, or their text |
+# | `versions` | `["TLS 1.3", "TLS 1.2"]`, or one of them |
+# | `timeout_ms`, `deadline` | as in std/net. The whole handshake has to be done in `timeout_ms` as well |
 proc connect(host: String, port: Int, options: Dict := {}): Connection {
     alloc o := {}
     for name in ["timeout_ms", "deadline"] { if has_key(options, name) { o[name] := options[name] } }
@@ -265,7 +275,7 @@ proc connect(host: String, port: Int, options: Dict := {}): Connection {
 
 # --- servers --------------------------------------------------------------------------------------
 
-# What a server needs for its connections: made once, with all files read.
+# What a server needs for all its connections, with the files read. `server` makes it, once.
 class Server {
     proc init(options: Dict) {
         _check(options, _FOR_SERVER)
@@ -281,11 +291,11 @@ class Server {
         if has_key(options, "client_ca") and options.client_ca != none { self._options.rules := trust.Rules({ca: options.client_ca}) }
     }
 
-    # The engine for one client.
+    # The engine for one client, for programs that move the bytes themselves.
     proc engine(): servers.Server { return servers.Server(self._options) }
 
-    # The connection to a client that came, once the handshake is done. When this fails the
-    # connection below is still open, and has to be closed by whoever made it.
+    # The secure connection to a client that came. When this fails, the connection below is still
+    # open and has to be closed by whoever made it.
     proc start(c): Connection {
         alloc e := self.engine()
         if has_key(c, "peer") and c.peer != "" { e.name(c.peer + ": ") }
@@ -295,4 +305,13 @@ class Server {
     }
 }
 
+# The settings of a server.
+#
+# | Option | What it is |
+# | --- | --- |
+# | `cert`, `key` | its certificate, with those that lead to its authority behind it, and its key: PEM files, or their text |
+# | `names` | more of them, `[{cert: ..., key: ...}, ...]`. Each client gets the one for the name it asks for, and the first one if there is none |
+# | `protocols` | what it can talk (ALPN), the best first |
+# | `client_ca` | the authority whose certificates visitors have to show |
+# | `versions` | `["TLS 1.3", "TLS 1.2"]`, or one of them |
 proc server(options: Dict): Server { return Server(options) }
