@@ -352,6 +352,9 @@ if [ "$(br fonts)" = "found" ]; then
     "$BR_W/browser" tests/browser/shown/ontop.html --page-only --size 800x309 --screenshot "$BR_W/ontop.png" >/dev/null 2>&1
     assert_eq "popovers and dialogs stand above the page as in Chromium" "21 parts, 0 differ" \
         "$(br alike "$BR_W/ontop.png" tests/browser/shown/ontop.png 133 103 1.5)"
+    OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/shown/dark.html --page-only --size 800x309 --screenshot "$BR_W/dark.png" >/dev/null 2>&1
+    assert_eq "controls and pages in the dark look as in Chromium" "21 parts, 0 differ" \
+        "$(br alike "$BR_W/dark.png" tests/browser/shown/dark.png 133 103 1.5)"
 
     # Letters filled with a gradient, behind other things in the same line:
     # as if those were empty.
@@ -601,14 +604,18 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-own-layers.txt)" "$(br_page tests/browser/pages/js/own-layers.html)"
     assert_eq "an element that becomes a container is measured when a script asks, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-containers-late.txt)" "$(br_page tests/browser/pages/js/containers-late.html)"
+    assert_eq "tabs are as wide as tab-size says" \
+        "$(tr -d '\r' < tests/browser/want/js-tab-size.txt)" "$(br_page tests/browser/pages/js/tab-size.html)"
+    assert_eq "color-scheme and light-dark() choose colours" \
+        "$(tr -d '\r' < tests/browser/want/js-dark-colours.txt)" "$(br_page tests/browser/pages/js/dark-colours.html)"
+    assert_eq "a page says in <meta> whether it is dark" \
+        "$(tr -d '\r' < tests/browser/want/js-page-scheme.txt)" "$(br_page tests/browser/pages/js/page-scheme.html)"
+    assert_eq "room between letters in hundredths, and what may be selected" \
+        "$(tr -d '\r' < tests/browser/want/js-letters-apart.txt)" "$(br_page tests/browser/pages/js/letters-apart.html)"
     assert_eq "frame, rules, border and bordercolor of tables" \
         "$(tr -d '\r' < tests/browser/want/js-table-lines.txt)" "$(br_page tests/browser/pages/js/table-lines.html)"
     assert_eq "any text is a colour in old attributes" \
         "$(tr -d '\r' < tests/browser/want/js-old-colours.txt)" "$(br_page tests/browser/pages/js/old-colours.html)"
-    assert_eq "tabs are as wide as tab-size says" \
-        "$(tr -d '\r' < tests/browser/want/js-tab-size.txt)" "$(br_page tests/browser/pages/js/tab-size.html)"
-    assert_eq "room between letters in hundredths, and what may be selected" \
-        "$(tr -d '\r' < tests/browser/want/js-letters-apart.txt)" "$(br_page tests/browser/pages/js/letters-apart.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \

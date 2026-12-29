@@ -841,7 +841,7 @@ comes out a little different from other browsers.
 | - | - |
 | Boxes | `display` (block, inline, inline-block, list-item, none, flex, inline-flex, grid, the table values, contents), `position` (static, relative, absolute, fixed, sticky), `float`, `clear`, `width`, `height`, their `min-` and `max-`, `box-sizing`, `margin`, `padding`, `border` and its parts, `inset` and `top` to `left`, `z-index`, `overflow`, `overscroll-behavior`, `scrollbar-width`, `scrollbar-color`, `visibility`, `aspect-ratio`, `clip-path` (`inset()`, `circle()`, `ellipse()`, `polygon()`, `rect()`, `xywh()`), `clip`, `pointer-events` |
 | Text | `font` and its parts (`font-variant` changes nothing), `font-stretch`, `font-synthesis`, `font-optical-sizing`, `font-variation-settings`, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration` with its style, colour and thickness, `text-underline-offset`, `text-underline-position`, `text-decoration-skip-ink`, `text-transform`, `letter-spacing`, `word-spacing`, `tab-size` (a tab behind the place where a line was cut between words counts from where the text began), `caret-color`, `user-select`, `direction`, `unicode-bidi`, `white-space`, `text-wrap`, `word-break`, `line-break`, `overflow-wrap`, `hyphens` (`auto` is as `manual`), `text-overflow`, `-webkit-line-clamp`, `vertical-align` |
-| Paint | `background` and `mask` with any number of layers and all their parts (pictures; `linear-`, `radial-` and `conic-gradient()`, repeating ones too, mixed `in` any space; `background-clip: text`; `mask-composite`), `border-radius` (each corner, also as an ellipse), `outline`, `box-shadow`, `text-shadow`, `filter` and `backdrop-filter` (every function but `url()`), `opacity`, `object-fit`, `object-position`, `image-rendering` |
+| Paint | `background` and `mask` with any number of layers and all their parts (pictures; `linear-`, `radial-` and `conic-gradient()`, repeating ones too, mixed `in` any space; `background-clip: text`; `mask-composite`), `border-radius` (each corner, also as an ellipse), `outline`, `box-shadow`, `text-shadow`, `filter` and `backdrop-filter` (every function but `url()`), `opacity`, `object-fit`, `object-position`, `image-rendering`, `color-scheme`, `accent-color`, `appearance` |
 | Moves | `transform` (every function; what turns a box out of the page is seen from straight ahead, without perspective), `translate`, `rotate`, `scale`, `transform-origin`, `backface-visibility` |
 | Drawings | what SVG adds: `fill`, `stroke` and its parts, `clip-path: url()`, `mask`, `filter: url()`, `marker` and the others, from attributes and from style sheets |
 | Lists and tables | `list-style` (every style with a name, texts, pictures), `counter-reset`, `counter-set`, `counter-increment`, `quotes`, `border-collapse`, `border-spacing`, `caption-side`, `table-layout` |
@@ -892,6 +892,13 @@ and the page is not laid out again.
 rules set on an element is a layer of its own, which lies on that of its parent (`layer_on()`);
 an element on which none are set has its parent's. What `@property` says is not inherited
 lies on top, in a layer that children do not get.
+
+**Light and dark**: `color-scheme`, or `<meta name="color-scheme">` where no style says it,
+choose which half of `light-dark()` and of the browser's own colours (`canvas`, `field`,
+`buttonface` ...) counts for an element, how its controls and scroll bars are drawn, and what
+is behind the page. Where a page can do both, what the user wishes counts. A declaration with
+such a colour is kept as text until the element is known, like those with `var()`. A control
+with `accent-color` is drawn as in the other half if one could not see its mark otherwise.
 
 ## Layout
 
