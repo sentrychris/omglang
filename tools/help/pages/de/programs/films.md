@@ -1,4 +1,4 @@
-<!-- Translated from English page 2cb938b2. -->
+<!-- Translated from English page b3a687d9. -->
 
 # Filme
 
@@ -13,16 +13,23 @@ Bild füllen den Bildschirm. Die Knöpfe verschwinden dort, bis Sie die Maus bew
 
 ## Untertitel
 
-Im Knopf für Untertitel stehen die, die im Film sind, und die in Dateien daneben, die mit
-seinem Namen beginnen, wie `Holiday.en.srt` für `Holiday.mkv`. Sie erscheinen von selbst, wenn der
-Film eine andere Sprache spricht als Sie. Andere Dateien mit Untertiteln können Sie auf das
-Fenster fallen lassen. Im selben Menü steht, wie groß die Schrift ist.
+Im Knopf für Untertitel stehen die, die im Film sind, und die in Dateien daneben, die mit seinem Namen
+beginnen, wie `Holiday.en.srt` für `Holiday.mkv`. Sie erscheinen von selbst, wenn der Film eine andere
+Sprache spricht als Sie. Andere Dateien mit Untertiteln können Sie auf das Fenster fallen lassen. Im
+selben Menü steht, wie groß die Schrift ist. Auch Untertitel, die Bilder sind, wie auf DVDs und
+Blu-ray-Discs, werden gezeigt, ebenso aus Dateien mit `.sup` und mit `.idx` und `.sub`.
+
+## Kapitel
+
+Viele Filme haben Kapitel. Lücken in der Linie unter dem Bild zeigen, wo sie beginnen. `PageDown` geht
+zum nächsten, `PageUp` zum vorigen, und im Menü stehen alle mit ihren Namen.
 
 ## Tasten
 
 - `Space`: hält den Film an und spielt weiter
 - `Left`, `Right`: fünf Sekunden zurück, fünf Sekunden weiter, mit `Shift` eine Minute
 - `J`, `L`: zehn Sekunden zurück, zehn Sekunden weiter
+- `PageDown`, `PageUp`: das nächste Kapitel, das vorige
 - `Up`, `Down`: lauter, leiser
 - `M`: ohne Ton
 - `F`: der ganze Bildschirm und zurück; auch `Escape` geht zurück
@@ -32,5 +39,5 @@ Fenster fallen lassen. Im selben Menü steht, wie groß die Schrift ist.
 - `Home`: der Anfang
 - `Q`: schließt das Fenster
 
-Es kennt Bilder in H.264, VP8 und VP9 und Ton in AAC, AC-3, MP3, Opus, Vorbis und FLAC. Für Lieder
+Es kennt Bilder in H.264, VP8, VP9 und AV1 und Ton in AAC, AC-3, MP3, Opus, Vorbis und FLAC. Für Lieder
 gibt es [Musik](music.md).
