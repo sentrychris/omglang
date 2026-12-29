@@ -1,0 +1,164 @@
+;;;omg
+
+# tools/os/foreign/ext4_log.omg
+#
+# Writes to the journal of ext3 and ext4, in the form that Linux reads after a crash
+# (journal.omg, and JBD2 in the documentation of the Linux kernel). One group of changes at a
+# time: it is in the journal as a whole, then the blocks are written to their places, and then
+# the journal is empty again. If the power fails, Linux finds all of a group or nothing of it.
+
+import "disk.omg" as disk
+import "journal.omg" as journal
+
+alloc be32 := disk.be32
+alloc crc := disk.crc32c
+
+alloc SMALLEST := 64                    # blocks, or there is no room for a change
+
+proc put_be32(b, at, n) {
+    b[at] := (n >> 24) & 255
+    b[at + 1] := (n >> 16) & 255
+    b[at + 2] := (n >> 8) & 255
+    b[at + 3] := n & 255
+    return none
+}
+proc _number(n) {
+    alloc b := to_bytes([0, 0, 0, 0])
+    put_be32(b, 0, n)
+    return b
+}
+alloc NOTHING := to_bytes([0, 0, 0, 0])
+
+class Log {
+    # `run_of` and `blocks` are as in journal.omg, and put(at, bytes) writes from block `at` of the
+    # disk on. `next` is the number of the next group. Nothing that is in the journal counts any more when
+    # something is written. Raises an error when this journal is not one that can be written here.
+    proc init(run_of, blocks, put, size, next) {
+        self.run_of := run_of
+        self.put := put
+        self.size := size
+        self.places := []               # where its blocks are: [first, count, where]
+        alloc b := blocks(self._place(0), 1)
+        self.head := b[:1024]
+        alloc type := be32(b, 4)
+        if be32(b, 0) != journal.MAGIC or type != 3 and type != 4 or be32(b, 12) != size { disk.damaged("the journal") }
+        self.total := be32(b, 16)
+        self.first := be32(b, 20)
+        self.seq := next
+        self.has := type == 4 ? be32(b, 40) : 0
+        if self.has & ~63 != 0 { panic("not supported: a journal with something new in it") }
+        if self.has & journal.IN_FAST != 0 { self.total -= be32(b, 84) == 0 ? 256 : be32(b, 84) }
+        # Linux has noted an error in it.
+        if be32(b, 32) != 0 { disk.damaged("the journal") }
+        self.sums := self.has & (journal.IN_CSUM_2 | journal.IN_CSUM_3) != 0
+        if self.sums and crc(0xFFFF_FFFF, self._without(self.head, 252), 0, 1024) != be32(self.head, 252) { disk.damaged("the journal") }
+        self.seed := crc(0xFFFF_FFFF, b, 48, 16)
+        if self.first < 1 or self.total - self.first < SMALLEST { panic("not supported: such a small journal") }
+        self.tag := self.has & journal.IN_CSUM_3 != 0 ? 16 : 8 + (self.has & journal.IN_CSUM_2 != 0 ? 2 : 0) + (self.has & journal.IN_64BIT != 0 ? 4 : 0)
+        # So many blocks are named in one that says what comes behind it.
+        self.each := (size - 12 - 16 - (self.sums ? 4 : 0)) // self.tag
+        alloc room := self.total - self.first
+        # How many blocks a group can have, with the mark at its end.
+        self.most := room - 1 - (room + self.each) // self.each
+    }
+
+    proc _without(b, at) {
+        b := b[:]
+        put_be32(b, at, 0)
+        return b
+    }
+
+    # Where block nr of the journal is.
+    proc _place(nr) {
+        for p in self.places { if nr >= p[0] and nr < p[0] + p[1] { return p[2] + nr - p[0] } }
+        alloc [where, n] := self.run_of(nr, 32768)
+        if where < 0 or n < 1 { disk.damaged("the journal has a hole") }
+        append(self.places, [nr, n, where])
+        return where
+    }
+
+    # Writes these blocks from block nr of the journal on, those that lie together at once.
+    proc _write(nr, list) {
+        alloc i := 0
+        loop i < length(list) {
+            alloc [where, n] := [self._place(nr + i), 1]
+            loop i + n < length(list) and n < 256 and self._place(nr + i + n) == where + n { n += 1 }
+            self.put(where, disk.joined(list[i:i + n]))
+            i += n
+        }
+        return none
+    }
+
+    proc _head(type) {
+        alloc b := bytes_repeat(0, self.size)
+        put_be32(b, 0, journal.MAGIC)
+        put_be32(b, 4, type)
+        put_be32(b, 8, self.seq)
+        return b
+    }
+
+    proc _say(start) {
+        put_be32(self.head, 24, self.seq)
+        put_be32(self.head, 28, start)
+        if self.sums { put_be32(self.head, 252, crc(0xFFFF_FFFF, self._without(self.head, 252), 0, 1024)) }
+        return self.put(self._place(0), self.head)
+    }
+
+    # A group of blocks, [[number, bytes], ...], `most` of them at the most. It counts only
+    # after finish(), and the disk has to have everything before that.
+    proc begin(list) {
+        alloc [out, i] := [[], 0]
+        loop i < length(list) {
+            alloc n := length(list) - i < self.each ? length(list) - i : self.each
+            alloc d := self._head(journal.DESCRIPTOR)
+            append(out, d)
+            alloc at := 12
+            for k in 0..n {
+                alloc [nr, b] := list[i + k]
+                alloc flags := (k > 0 ? journal.SAME_UUID : 0) | (k == n - 1 ? journal.LAST : 0)
+                # It must not look like a block of the journal itself.
+                if be32(b, 0) == journal.MAGIC {
+                    b := self._without(b, 0)
+                    flags := flags | journal.ESCAPED
+                }
+                alloc sum := self.sums ? crc(crc(self.seed, _number(self.seq), 0, 4), b, 0, self.size) : 0
+                put_be32(d, at, nr & 0xFFFF_FFFF)
+                if self.has & journal.IN_CSUM_3 != 0 {
+                    put_be32(d, at + 4, flags)
+                    put_be32(d, at + 12, sum)
+                } else { put_be32(d, at + 4, ((sum & 0xFFFF) << 16) | flags) }
+                if self.has & journal.IN_64BIT != 0 { put_be32(d, at + 8, nr >> 32) } elif nr >> 32 != 0 { disk.damaged("the journal is too old for this disk") }
+                at += self.tag
+                if k == 0 {
+                    bytes_copy(self.head, 48, d, at, 16)
+                    at += 16
+                }
+                append(out, b)
+            }
+            if self.sums { put_be32(d, self.size - 4, crc(crc(self.seed, d, 0, self.size - 4), NOTHING, 0, 4)) }
+            i += n
+        }
+        self.end := self.first + length(out)
+        if self.end >= self.total { panic("too many changes at once") }
+        self._say(self.first)
+        return self._write(self.first, out)
+    }
+
+    # The mark behind it: from now on it counts.
+    proc finish() {
+        alloc b := self._head(journal.COMMIT)
+        alloc t := time_us()
+        put_be32(b, 48, t // 1_000_000 >> 32)
+        put_be32(b, 52, t // 1_000_000 & 0xFFFF_FFFF)
+        put_be32(b, 56, t % 1_000_000 * 1000)
+        if self.sums { put_be32(b, 16, crc(self.seed, b, 0, self.size)) }
+        return self._write(self.end, [b])
+    }
+
+    # All of it is in its place: the journal is empty.
+    proc clear() {
+        self.seq := (self.seq + 1) & 0xFFFF_FFFF
+        return self.reset()
+    }
+    proc reset() { return self._say(0) }
+}

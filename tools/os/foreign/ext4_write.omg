@@ -1,0 +1,190 @@
+;;;omg
+
+# tools/os/foreign/ext4_write.omg
+#
+# Changes files on ext4, ext3 and ext2. An object as in ext4.omg, and besides:
+#
+#   why_not()              why nothing can be changed here, as a word, or none:
+#                          "linux" (Linux has to check it first), "strange", "damaged"
+#   make(dir, name, type, mode, who, target), remove(dir, name, is_dir),
+#   rename(dir, name, to_dir, to_name, keep), write(nr, at, bytes), cut(nr, size),
+#   link(nr, dir, name), set(nr, want), may_write(nr), hold(nr), release(nr)
+#   keep()                 everything until now is on the disk when this comes back
+#   settle()               the same, when nothing was changed for some time
+#
+# They say no with disk.refuse, and then nothing is different. How a change gets to the disk is at
+# the top of ext4_space.omg. What does all of this has these layers, each on top of the one before:
+# ext4.omg reads, ext4_space.omg knows what is in use, ext4_files.omg what is in a file, and
+# ext4_dirs.omg changes directories.
+#
+# After a crash the journal is read and what is in it gets to its place, as Linux does it when it
+# mounts a disk. That happens with the first change: until then nothing at all is written.
+
+import "disk.omg" as disk
+import "ext4.omg" as ext4
+import "ext4_dirs.omg" as dirs
+import "ext4_files.omg" as files
+import "ext4_log.omg" as logs
+import "ext4_space.omg" as space
+import "journal.omg" as journal
+
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+alloc put16 := disk.put16
+alloc put32 := disk.put32
+alloc refuse := disk.refuse
+alloc damaged := disk.damaged
+
+alloc EROFS := 30
+
+alloc HAS_JOURNAL := 0x4
+alloc IN_ONLY_ONCE := 0x100             # a block that keeps others from mounting it at the same time
+# What Linux may have in it of which nothing has to be known to change something: old hints for making
+# files, a journal, attributes, room to grow, indexes, copies of the first block, short changes, inodes
+# that stay, a file with orphans.
+alloc HAS_KNOWN := 0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x200 | 0x400 | 0x800 | 0x1000
+# Few copies, large files, checksums, many directories, more times, files that nobody changes.
+alloc MAY_KNOWN := 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400 | 0x8000
+alloc MAY_ORPHANS := 0x10000            # there are some in the file for that
+
+class Writer extends dirs.Directories {
+    alloc has_rights := true
+
+    proc init(d) {
+        self.ready := false
+        super.init(d)
+    }
+
+    proc why_not() {
+        try { return self._why_not() } except e { return "damaged" }
+    }
+    proc _why_not() {
+        # Another system than Linux uses some places for something else.
+        if u32(self.sb, 0x48) != 0 or length(self.d.taken) > 0 or self.has & IN_ONLY_ONCE != 0 { return "strange" }
+        if self.may & ~(MAY_KNOWN | MAY_ORPHANS) != 0 or self.compat & ~HAS_KNOWN != 0 { return "strange" }
+        alloc state := u16(self.sb, 0x3A)
+        if state & 2 != 0 or self.may & MAY_ORPHANS != 0 { return "linux" }
+        if self.compat & HAS_JOURNAL == 0 {
+            if state & 1 == 0 or self.has & ext4.IN_RECOVER != 0 { return "linux" }
+        } else {
+            if self.journal == 0 { return "strange" }
+            if self.replayed != none and not self.replayed.sure { return "linux" }
+            alloc of := self.inode(self.journal)
+            alloc run_of := proc(nr, n) { return self.run_of(of, nr, n) }
+            alloc blocks := proc(at, n) { return self.d.read(at * self.block, n * self.block) }
+            # When the disk does not say that the journal counts, there can still be the beginning of a group
+            # in it, whose number is not to be used again.
+            alloc next := (self.replayed ?? journal.replay(run_of, blocks, self.block)).next
+            self.log := logs.Log(run_of, blocks, proc(at, b) { return self.d.write(at * self.block, b) }, self.block, next)
+            self.most := files.least(self.most, self.log.most - 8)
+        }
+        self._bits_of(0)
+        self._nodes_of(0)
+        return none
+    }
+
+    proc change(act) {
+        if not self.ready and not self.broken and self.d.put != none {
+            if self.why_not() != none { refuse(EROFS) }
+            try { self._begin() } except e {
+                self.broken := true
+                panic(e)
+            }
+        }
+        return super.change(act)
+    }
+
+    # Before the first change: what the last one who had this disk has not finished.
+    proc _begin() {
+        if self.replayed != none { self._replay() }
+        self.ready := true
+        alloc nr := u32(self.sb, 0xE8)
+        if nr == 0 { return none }
+        alloc list := []
+        loop nr != 0 {
+            if nr < self.first_node or nr > self.inodes or nr in list or length(list) >= 100_000 { damaged("the list of files that go away") }
+            append(list, nr)
+            self.orphans := list
+            nr := u32(self.inode(nr).raw, 0x14)
+        }
+        # The last one first, because it needs nobody else.
+        for i in 0..length(list) {
+            super.change(proc() {
+                alloc node := self.inode(list[length(list) - 1 - i])
+                if node.links == 0 { return self.destroy(node) }
+                if node.kind == "file" { self._cut_from(node, (node.size + self.block - 1) // self.block) }
+                self.unlist_orphan(node)
+                return self.save(node)
+            })
+        }
+        return none
+    }
+
+    proc _replay() {
+        # Until all of it is in its place, the disk has to say that the journal counts.
+        for nr in space.numbers(self.newer) {
+            alloc b := self.blocks(nr, 1)
+            if nr == 1024 // self.block {
+                b := b[:]
+                bytes_copy(self._super(self.sb, true), 0, b, 1024 % self.block, 1024)
+            }
+            self.d.write(nr * self.block, b)
+        }
+        self.d.sync()
+        self.log.reset()
+        self.d.sync()
+        self.newer := {}
+        self.has := self.has & ~ext4.IN_RECOVER
+        # Linux does not write these two every time.
+        self.blocks_left := 0
+        self.nodes_left := 0
+        for g in 0..self.group_count {
+            self.blocks_left += self._group(g).free
+            self.nodes_left += self._group(g).nodes_free
+        }
+        put32(self.sb, 12, self.blocks_left)
+        if self.wide { put32(self.sb, 0x158, self.blocks_left >> 32) }
+        put32(self.sb, 16, self.nodes_left)
+        self.sb := self._super(self.sb, false)
+        self._put_super(false)
+        self.d.sync()
+        self.replayed := none
+        return self._remember()
+    }
+
+    # `want` can have mtime and atime, in ns since 1970, mode, uid and gid.
+    proc set(nr, want) {
+        return self.change(proc() {
+            alloc node := self.inode(nr)
+            if node.flags & (files.IS_FIXED | files.IS_APPEND) != 0 { refuse(files.EPERM) }
+            if has_key(want, "mode") and self.has_attribute(node, files.RIGHTS) { refuse(files.EOPNOTSUPP) }
+            for which in ["mtime", "atime"] { if has_key(want, which) { self.put_time(node, which, want[which]) } }
+            if has_key(want, "mode") { node.mode := want.mode & 0xFFF }
+            if has_key(want, "uid") {
+                node.uid := want.uid
+                put16(node.raw, 2, want.uid)
+                put16(node.raw, 0x78, want.uid >> 16)
+            }
+            if has_key(want, "gid") {
+                node.gid := want.gid
+                put16(node.raw, 0x18, want.gid)
+                put16(node.raw, 0x7A, want.gid >> 16)
+            }
+            self.put_time(node, "ctime", files.now())
+            return self.save(node)
+        })
+    }
+
+    proc keep() {
+        if not self.ready or self.d.put == none { return none }
+        self.commit()
+        return self._tell_free()
+    }
+    proc settle() {
+        if not self.ready or self.d.put == none { return none }
+        self.close()
+        return self._tell_free()
+    }
+}
+
+proc open(d) { return Writer(d) }

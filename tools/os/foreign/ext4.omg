@@ -45,6 +45,7 @@ alloc IN_CSUM_SEED := 0x2000
 # of attributes, large directories, data in the inode, encryption, names without case.
 alloc IN_KNOWN := 0x2 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x2000 | 0x4000 | 0x8000 | 0x10000 | 0x20000
 alloc RO_CSUM := 0x400
+alloc HAS_TWO_COPIES := 0x200           # of the first block, and not as many as usual
 
 alloc IS_ENCRYPTED := 0x800
 alloc IS_INDEXED := 0x1000
@@ -76,6 +77,7 @@ class Ext4 {
         self._take(d.read(1024, 1024))
         self.dirs := disk.Names(disk.KEPT_NAMES)
         self.newer := {}                # blocks that are newer in the journal: where there
+        self.replayed := none           # what was found in it
         if self.has & IN_RECOVER != 0 {
             if self.journal == 0 {
                 append(self.notes, say.of("Linux was not shut down, and its latest changes are on another disk. They are missing here."))
@@ -83,6 +85,7 @@ class Ext4 {
             }
             alloc found := journal.replay(proc(nr, n) { return self.run_of(self.inode(self.journal), nr, n) }, proc(at, n) { return self.blocks(at, n) }, self.block)
             self.newer := found.newer
+            self.replayed := found
             for n in found.notes { append(self.notes, n) }
             # The first block can be newer, too: the disk may have been made larger.
             alloc nr := 1024 // self.block
@@ -98,6 +101,8 @@ class Ext4 {
         alloc rev := u32(sb, 0x4C)
         self.has := rev == 0 ? 0 : u32(sb, 0x60)
         self.may := rev == 0 ? 0 : u32(sb, 0x64)
+        self.compat := rev == 0 ? 0 : u32(sb, 0x5C)
+        self.copies := [u32(sb, 0x24C), u32(sb, 0x250)]
         if self.has & 8 != 0 { panic("not supported: this disk has only the journal of another one") }
         if self.has & ~IN_KNOWN != 0 { panic(f"not supported: this ext4 has something new in it that is not known here (0x{hex(self.has & ~IN_KNOWN)})") }
         alloc wide := self.has & IN_64BIT != 0
@@ -157,6 +162,7 @@ class Ext4 {
     }
 
     proc _has_super(g) {
+        if self.compat & HAS_TWO_COPIES != 0 { return g == 0 or g in self.copies }
         if g < 2 or self.may & 1 == 0 { return true }
         for k in [3, 5, 7] {
             alloc n := k
@@ -166,25 +172,33 @@ class Ext4 {
         return false
     }
 
-    # Where the inodes of a group begin.
-    proc _table_of(g) {
-        alloc known := self.groups.get(g)
-        if known != none { return known }
+    # Where the description of a group is: [block, byte in it].
+    proc _place_of(g) {
         alloc each := self.block // self.desc_size
         alloc at := self.first + self.shifted + 1 + g // each
         if self.first_meta >= 0 and g // each >= self.first_meta {
             alloc head := g // each * each
             at := self.first + head * self.per_group + (self._has_super(head) ? 1 : 0) + (head == 0 ? self.shifted : 0)
         }
-        alloc b := self.blocks(at, 1)
-        alloc from := g % each * self.desc_size
-        alloc e := b[from:from + self.desc_size]
+        return [at, g % each * self.desc_size]
+    }
+    proc _desc(g) {
+        alloc [at, from] := self._place_of(g)
+        alloc e := self.blocks(at, 1)[from:from + self.desc_size]
         if self.sums {
             alloc c := disk.crc32c(self.seed, to_bytes([g & 255, (g >> 8) & 255, (g >> 16) & 255, g >> 24]), 0, 4)
             c := disk.crc32c(disk.crc32c(c, e, 0, 0x1E), to_bytes([0, 0]), 0, 2)
             c := disk.crc32c(c, e, 0x20, self.desc_size - 0x20)
             if c & 0xFFFF != u16(e, 0x1E) { damaged(f"the description of group {g}") }
         }
+        return e
+    }
+
+    # Where the inodes of a group begin.
+    proc _table_of(g) {
+        alloc known := self.groups.get(g)
+        if known != none { return known }
+        alloc e := self._desc(g)
         return self.groups.put(g, u32(e, 8) | (self.desc_size >= 64 ? u32(e, 0x28) << 32 : 0))
     }
 
@@ -197,7 +211,10 @@ class Ext4 {
         alloc g := (nr - 1) // self.inodes_per_group
         alloc at := (nr - 1) % self.inodes_per_group * self.inode_size
         alloc b := self.blocks(self._table_of(g) + at // self.block, 1)
-        b := b[at % self.block:at % self.block + self.inode_size]
+        return self.nodes.put(nr, self._parsed(nr, b[at % self.block:at % self.block + self.inode_size]))
+    }
+    # What an inode says in its bytes, which are `raw`.
+    proc _parsed(nr, b) {
         alloc extra := self.inode_size > 128 ? u16(b, 0x80) : 0
         if extra > self.inode_size - 128 { damaged(f"inode {nr}") }
         alloc seed := 0
@@ -217,7 +234,7 @@ class Ext4 {
             if disk.crc32c(seed, clear, 0, self.inode_size) & mask != want { damaged(f"inode {nr}") }
         }
         alloc mode := u16(b, 0)
-        if mode == 0 or u16(b, 0x1A) == 0 and nr > 10 { damaged(f"inode {nr} is not in use") }
+        if mode == 0 or u16(b, 0x1A) == 0 and nr > 10 and not self._may_be_nameless(nr) { damaged(f"inode {nr} is not in use") }
         alloc kind := KINDS[mode >> 12]
         if kind == "" { damaged(f"the kind of inode {nr}") }
         alloc time := proc(at, more) {
@@ -235,16 +252,17 @@ class Ext4 {
         alloc size := u32(b, 4) | (u32(b, 0x6C) << 32)
         if flags & IS_INLINE != 0 and kind == "file" { blocks += (size + 511) // 512 }        # as Linux says it
         if size < 0 or size > 1 << 60 { damaged(f"the size of inode {nr}") }
-        return self.nodes.put(nr, {
-            nr: nr, kind: kind, mode: mode & 0xFFF, size: size, seed: seed, flags: flags, map: b[0x28:0x64],
+        return {
+            nr: nr, raw: b, kind: kind, mode: mode & 0xFFF, size: size, seed: seed, flags: flags, map: b[0x28:0x64],
             uid: u16(b, 2) | (u16(b, 0x78) << 16), gid: u16(b, 0x18) | (u16(b, 0x7A) << 16), links: u16(b, 0x1A),
             type: mode & 0xF000, rdev: kind != "other" ? 0 : (u32(b, 0x28) != 0 ? u32(b, 0x28) : u32(b, 0x2C)),
             atime: time(8, 0x8C), ctime: time(0xC, 0x84), mtime: time(0x10, 0x88), blocks: blocks,
             inline: flags & IS_INLINE != 0 ? b[0x28:0x64] + self._inline_rest(b, 0x80 + extra) : none
-        })
+        }
     }
 
     proc info(nr) { return self.inode(nr) }
+    proc _may_be_nameless(nr) { return false }
 
     # What of a small file did not fit into the first 60 bytes: the attribute system.data.
     proc _inline_rest(b, at) {
