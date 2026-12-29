@@ -1,0 +1,241 @@
+;;;omg
+
+# tools/bluetooth/lib/intel.omg
+#
+# Bluetooth in Intel's wireless cards. The chip knows only how to take a program when it is switched on,
+# and we have to give it one: a file of Intel, which firmware/README.md is about. The driver
+# iwmbtfw of FreeBSD (BSD licence) shows how; this one was written after it.
+#
+#     alloc s := intel.Start(port, on, jobs)
+#     s.begin()
+#
+# `port` has command(b) for ordinary commands and quick(b), which sends one the way that data goes: that is
+# faster, and the chip takes parts of its program only like that. What comes goes into s.event(b). `on` has
+#
+#   needs(name)       bytes of this file, or none
+#   note(text)
+#   ready()           from now on it is an adapter like all others
+#   failed(why, file) `file` is the name of the one that is missing, or ""
+
+import "std/bytes" as bytes
+import "hci.omg" as hci
+
+alloc VENDOR := 0x8087
+
+alloc VERSION := 0xFC05
+alloc ABOUT := 0xFC0D
+alloc PART := 0xFC09
+alloc BOOT := 0xFC01
+alloc SETTING := 0xFC8B
+alloc EVENTS := 0xFC52
+alloc BEGIN_AT := 0xFC0E                # a command in the file: where the program begins
+
+alloc WAITS := 0x06                     # the chip has no program,
+alloc RUNS := 0x23                      # and it has one
+alloc PLATFORM := 0x37
+
+# The parts of the file, and how many bytes of them go at once: what it is about, the key and the signature,
+# with four bytes in between that nobody wants.
+alloc HEAD := 644
+alloc PIECES := [[0, 128, 0], [128, 128, 3], [256, 128, 3], [388, 128, 2], [516, 128, 2]]
+alloc BODY := 1
+alloc LARGEST := 252
+alloc AHEAD := 8                        # parts that are on their way at once
+
+alloc PATIENCE := 5000                  # ms for an answer,
+alloc LOADS := 20000                    # for the whole program
+alloc BOOTS := 5000                     # and until it runs
+
+# The product numbers that begin like this. Newer ones do it in another way, and older ones too.
+alloc PRODUCTS := {
+    "2602": "Wireless-AC 8260", "2603": "Wireless-AC 8265", "2730": "Wireless-AC 9560",
+    "37": "Wireless-AC 9260", "38": "Wi-Fi 6 AX201", "41": "Wi-Fi 6 AX200",
+}
+proc knows(vendor, product) { return vendor == VENDOR and has_key(PRODUCTS, f"{product}") }
+
+class Start {
+    proc init(port, on, jobs) {
+        self.port := port
+        self.on := on
+        self.jobs := jobs
+        self.state := ""
+        self.watch := none
+        self.version := none
+        self.sends := []                # parts that have not gone yet,
+        self.next := 0
+        self.away := 0                  # and how many are not answered
+        self.boots_at := 0
+        self.settings := []
+        self.over := false
+    }
+    proc _go(state, ms) {
+        self.state := state
+        if self.watch != none { self.jobs.off(self.watch) }
+        self.watch := self.jobs.at(ms, proc() { return self._fail(f"it does not answer ({state})") })
+        return none
+    }
+    proc _fail(why, file := "") {
+        if self.over { return none }
+        self.end()
+        return self.on.failed(why, file)
+    }
+    proc end() {
+        self.over := true
+        if self.watch != none { self.jobs.off(self.watch) }
+        return none
+    }
+    proc _ask(code, b) { return self.port.command(bytes.u16_le(code) + to_bytes([length(b)]) + b) }
+
+    proc begin() {
+        self._go("version", PATIENCE)
+        # Newer chips tell more with this byte, and older ones do not look at it.
+        return self._ask(VERSION, to_bytes([0xFF]))
+    }
+
+    proc event(all) {
+        if self.over or length(all) < 3 or length(all) != 2 + all[1] { return none }
+        alloc [code, b] := [all[0], all[2:]]
+        # What is only for the maker: 6 says that all parts have come, and 2 that the program runs.
+        if code == hci.E_MAKER {
+            if b[0] == 6 and self.state in ["parts", "last"] {
+                if length(b) > 1 and b[1] != 0 { return self._fail(f"it does not take its program (number {b[1]})") }
+                self.state := "loaded"
+                return self._boot()
+            }
+            return b[0] == 2 and self.state == "boots" ? self._runs() : none
+        }
+        if code != hci.E_DONE or length(b) < 4 { return none }
+        alloc [to, status] := [bytes.read_u16_le(b, 1), b[3]]
+        if to == VERSION and self.state == "version" { return self._version(status, b[3:]) }
+        if to == ABOUT and self.state == "about" { return self._about(status, b[3:]) }
+        if to == PART and self.state in ["parts", "last"] {
+            if status != 0 { return self._fail(f"it does not take its program (number {status})") }
+            self.away -= 1
+            return self._more()
+        }
+        if to == SETTING and self.state == "settings" { return self._setting() }
+        if to == EVENTS and self.state == "events" {
+            self.end()
+            return self.on.ready()
+        }
+        return none
+    }
+
+    # status, platform, variant, revision, what it does, its revision, build, week, year, patch
+    proc _version(status, v) {
+        if status != 0 { return self._fail("it does not say what it is") }
+        if length(v) != 10 or v[1] != PLATFORM { return self._fail("this chip of Intel is newer than its driver here") }
+        self.version := v
+        if v[4] == RUNS {
+            self.on.note(f"its program runs already: build {v[6]} of week {v[7]} in {2000 + v[8]}")
+            return self._settings()
+        }
+        if v[4] != WAITS or v[2] < 0x0B or v[2] > 0x14 { return self._fail(f"this chip of Intel ({v[2]}, {v[4]}) is one that the driver does not know") }
+        self._go("about", PATIENCE)
+        return self._ask(ABOUT, to_bytes([]))
+    }
+    proc _name(what) {
+        alloc v := self.version
+        return v[2] <= 0x0C ? f"ibt-{v[2]}-{self.revision}.{what}" : f"ibt-{v[2]}-{v[3]}-{v[5]}.{what}"
+    }
+    proc _about(status, v) {
+        if status != 0 or length(v) < 21 { return self._fail("it does not say which program it needs") }
+        self.revision := bytes.read_u16_le(v, 4)
+        # Some want each part answered in another way.
+        if v[21 - 2] != 0 { return self._fail("it wants its program in a way that the driver does not know") }
+        alloc name := self._name("sfi")
+        alloc b := self.on.needs(name)
+        if b == none { return self._fail(f"it needs a file of its maker, {name}", name) }
+        alloc why := fits(b)
+        if why != "" { return self._fail(f"{name}: {why}", name) }
+        # The settings are for the same one, and by then it calls itself something else.
+        self.settings_file := self.on.needs(self._name("ddc"))
+        self.on.note(f"gets its program, {name}")
+        self.sends := pieces(b)
+        self.boots_at := begins_at(b)
+        self._go("parts", LOADS)
+        return self._more()
+    }
+    proc _more() {
+        loop self.away < AHEAD and self.next < length(self.sends) and not self.over {
+            alloc p := self.sends[self.next]
+            self.next += 1
+            self.away += 1
+            self.port.quick(bytes.u16_le(PART) + to_bytes([length(p)]) + p)
+        }
+        if self.next == length(self.sends) and self.state == "parts" { self.state := "last" }
+        return none
+    }
+    proc _boot() {
+        self._go("boots", BOOTS)
+        self.sends := []
+        # There is no answer to this. When the program runs it says so.
+        return self._ask(BOOT, to_bytes([0, 1, 0, 1]) + bytes.u32_le(self.boots_at))
+    }
+    proc _runs() {
+        self.on.note("its program runs")
+        return self._settings()
+    }
+    # Each one has a byte in front that says how long it is.
+    proc _settings() {
+        alloc b := self.settings_file
+        alloc at := 0
+        loop b != none and at < length(b) and at + 1 + b[at] <= length(b) {
+            append(self.settings, b[at:at + 1 + b[at]])
+            at += 1 + b[at]
+        }
+        self._go("settings", PATIENCE)
+        return self._setting()
+    }
+    proc _setting() {
+        if self.settings == [] {
+            self._go("events", PATIENCE)
+            return self._ask(EVENTS, to_bytes([0x87, 0x0C, 0, 0, 0, 0, 0, 0]))
+        }
+        self._go("settings", PATIENCE)
+        return self._ask(SETTING, list_pop(self.settings, 0))
+    }
+}
+
+# --- the file ------------------------------------------------------------------------------------------
+
+# Why this cannot be such a file, or "". What is in it beyond that is Intel's business: the chip looks
+# at the signature.
+proc fits(b) {
+    if length(b) < HEAD + 3 or bytes.read_u32_le(b, 0) != 6 or bytes.read_u32_le(b, 8) != 0x00010000 { return "this is no program for a chip of Intel's Bluetooth" }
+    alloc at := HEAD
+    loop at + 3 <= length(b) { at += 3 + b[at + 2] }
+    return at == length(b) ? "" : "it is cut off"
+}
+# What goes to the chip, each with its kind in front. Of the commands in the file as many go together as
+# there is room for, and only so that the length can be divided by four.
+proc pieces(b) {
+    alloc out := []
+    for [at, n, kind] in PIECES { append(out, to_bytes([kind]) + b[at:at + n]) }
+    alloc [from, at] := [HEAD, HEAD]
+    loop at < length(b) {
+        alloc next := at + 3 + b[at + 2]
+        if next - from > LARGEST {
+            # One command can be longer than what goes at once. It is cut then.
+            loop next - from > LARGEST {
+                append(out, to_bytes([BODY]) + b[from:from + LARGEST])
+                from += LARGEST
+            }
+        }
+        if next > from and (next - from) % 4 == 0 {
+            append(out, to_bytes([BODY]) + b[from:next])
+            from := next
+        }
+        at := next
+    }
+    if from < length(b) { append(out, to_bytes([BODY]) + b[from:]) }
+    return out
+}
+proc begins_at(b) {
+    alloc at := HEAD
+    loop at + 3 <= length(b) {
+        if bytes.read_u16_le(b, at) == BEGIN_AT and b[at + 2] >= 4 { return bytes.read_u32_le(b, at + 3) }
+        at += 3 + b[at + 2]
+    }
+    return 0
+}
