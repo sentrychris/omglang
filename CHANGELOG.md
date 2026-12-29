@@ -42,6 +42,26 @@ and its console alone. A stick for a real PC is built from the source
   write a tree that is wrong in memory. A search looks at each key against all
   blocks above it, and cleaning up after a restart keeps its work on the disk
   when it cannot read the tree.
+- K65. A thread of the project tried to break in, and what it found first is repaired here. Most
+  of it was so in 0.2.0 too. Nobody outside the project has looked yet.
+  - The browser, `curl`, `wget` and `omg-pkg` believe nothing that a proxy says in the name
+    of an HTTPS server.
+  - The browser shows the address of the page that is on the screen, also while that page leads
+    somewhere else, and a script cannot put a name or a password into it.
+  - `git` agrees with itself about the host in an address, so a password goes to no other one.
+  - A Wi-Fi network that was joined with WPA3 is not joined with less, and one with a password
+    not without it, also when somebody chooses it in the list. Whoever has made their network
+    weaker forgets it first. Two kinds of frames that could end the Wi-Fi service no longer do.
+  - `sshd`: passwords longer than 1,024 bytes are refused at once; `ForceCommand` goes before
+    the command of a key; all lines with `DenyUsers` and its like count, also in Settings, and a
+    name that could keep nobody out is refused; `from=` knows networks, and what makes no sense there keeps
+    out; what a stranger says cannot look like a line of the log; it listens for others at
+    addresses only.
+  - `ssh` refuses names of computers and users with signs of a shell in them.
+  - A password for a scanner that nobody could read is not sent so that everybody can.
+  - A JPEG with a second head takes no more memory than its first one says, and a login question
+    without its last quote no longer ends the browser. In archives, a link cannot take the place of a folder whose name
+    differs only in capitals, on disks that take both for the same.
 - K62. Several programs that write much to one terminal at the same time, as
   `make -j` does, could stop the computer after 20 seconds. It has been like that in
   every version before.
