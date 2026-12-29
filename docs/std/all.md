@@ -180,13 +180,15 @@ Numbers, choices and words that nobody can foresee. [More](random.md)
 
 Searching texts for a pattern. [More](regex.md)
 
-- [`regex.compile(pattern: String): Dict`](regex.md#compile): Read a pattern once, for one that is used many times.
+- [`regex.compile(pattern: String, options: Dict := {}): Dict`](regex.md#compile): Read a pattern once, for one that is used many times.
 - [`regex.is_match(pattern: String | Dict, text: String): Bool`](regex.md#is_match): Is there a place in the text where the pattern fits?
-- [`regex.find(pattern: String | Dict, text: String): Dict?`](regex.md#find): The first place where the pattern fits, as `{start, end, text}`, or none.
+- [`regex.find(pattern: String | Dict, text: String, from: Int := 0): Dict?`](regex.md#find): The first place where the pattern fits, or none:
+- [`regex.whole(pattern: String | Dict, text: String): Dict?`](regex.md#whole): The match if the pattern fits the whole text, from its beginning to its end, or none.
 - [`regex.find_all(pattern: String | Dict, text: String): [Dict]`](regex.md#find_all): All places where the pattern fits, one behind the other.
-- [`regex.replace(pattern: String | Dict, text: String, repl: String): String`](regex.md#replace): The text with `repl` in the first place where the pattern fits.
-- [`regex.replace_all(pattern: String | Dict, text: String, repl: String): String`](regex.md#replace_all): The text with `repl` in every place where the pattern fits.
-- [`regex.split(pattern: String | Dict, text: String): [String]`](regex.md#split): The parts of the text between the places where the pattern fits.
+- [`regex.replace(pattern: String | Dict, text: String, by: String | Proc | Dict): String`](regex.md#replace): The text with `by` in the first place where the pattern fits.
+- [`regex.replace_all(pattern: String | Dict, text: String, by: String | Proc | Dict): String`](regex.md#replace_all): The text with `by` in every place where the pattern fits.
+- [`regex.split(pattern: String | Dict, text: String, most: Int := -1): [String]`](regex.md#split): The parts of the text between the places where the pattern fits.
+- [`regex.escape(text: String): String`](regex.md#escape): A pattern that fits this text and nothing else: with a `\` before every sign that means something.
 
 ## std/bytes
 
