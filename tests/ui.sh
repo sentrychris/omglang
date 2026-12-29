@@ -45,6 +45,11 @@ assert_eq "the pages of the gallery look as they should" \
     "$(tr -d '\r' < tests/ui/pictures.txt)" \
     "$(printf '%s\n' "$ui_out" | sed -n 's/^picture //p')"
 
+assert_eq "std/ui: a picture of a window, what is no picture, and a theme that is not there" "[200, 100]
+ValueError
+ValueError
+ValueError" "$(ui "$OMG_NATIVE" tests/ui/std_ui.omg "$UI_W")"
+
 if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js tests/ui/ui_test.omg "$UI_W/ui_test.js" >/dev/null 2>&1
     assert_eq "a small window has the same pixels as JavaScript" "$UI_SMALL" \
