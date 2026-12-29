@@ -178,6 +178,8 @@ console disk. It does not exercise account creation.
   the principals need a `getACL` with `{DAV:}read` for `{DAV:}authenticated`.
 - What comes up while `omg-agenda` talks to a server is noted (`again` in `service.omg`): the end of that talk
   sets the time for the next one, and forgot it once.
+- What is left is G69 in the [backlog](../../BACKLOG.md). Next would be a published calendar that wants a password: it is
+  refused with the advice to add an account, and an account finds no calendar that is only a file.
 
 **Commands**
 - Compare after every change: `tests/unix/compare.py` makes up calls and asks
