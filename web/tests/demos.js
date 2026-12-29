@@ -206,7 +206,7 @@ const s = serve(root, async () => {
           (await p.locator('#osFps').textContent()),
       );
       await p.context().close();
-      const q = await open('');
+      const q = await open('os/');
       await q.waitForTimeout(1500);
       ok(
         await q.evaluate(() => {
