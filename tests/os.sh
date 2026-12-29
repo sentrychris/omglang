@@ -979,8 +979,11 @@ last_counts() {
 FILES_W="$OS_W/files"
 mkdir -p "$FILES_W"
 kernel_files files | last_counts > "$FILES_W/files.omg"
-# With few different hashes and few entries in a block of the tree.
+# With few different hashes, few entries in a block of the tree, and what is known about
+# the blocks of a file in small pieces.
 sed -e 's/^alloc HASH_MASK  *:= .*/alloc HASH_MASK := 0x1F/' \
+    -e 's/^alloc CHUNK_SHIFT  *:= .*/alloc CHUNK_SHIFT := 2/' \
+    -e 's/^alloc CHUNK_BLOCKS  *:= .*/alloc CHUNK_BLOCKS := 4/' \
     -e 's/^alloc CHILDREN_MOST  *:= .*/alloc CHILDREN_MOST := 10/' "$FILES_W/files.omg" > "$FILES_W/few.omg"
 kernel_files tree "checksum fstree fsfree" > "$FILES_W/tree.omg"
 files_built=1
@@ -990,8 +993,8 @@ for program in files few tree; do
 done
 build_out=$("$OMG_NATIVE" --build tests/fixtures/os/omgfs-rules.omg "$FILES_W/rules" 2>&1)
 is_executable "$FILES_W/rules" || { files_built=0; fail "omgfs-rules.omg builds" "$build_out"; }
-assert_eq "few hashes and small blocks are really that" "2" \
-    "$(grep -c -e '^alloc HASH_MASK := 0x1F$' -e '^alloc CHILDREN_MOST := 10$' "$FILES_W/few.omg")"
+assert_eq "few hashes and small blocks are really that" "4" \
+    "$(grep -c -e '^alloc HASH_MASK := 0x1F$' -e '^alloc CHUNK_SHIFT := 2$' -e '^alloc CHUNK_BLOCKS := 4$' -e '^alloc CHILDREN_MOST := 10$' "$FILES_W/few.omg")"
 if [ "$files_built" = 0 ]; then
     echo "  (not run, because not everything was built)"
 elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
