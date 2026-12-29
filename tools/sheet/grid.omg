@@ -1,0 +1,534 @@
+;;;omg
+
+# tools/sheet/grid.omg
+#
+# Where the cells are: a Book with its sheets. calc.omg works out the formulas in it,
+# book.omg is what a program with a window calls.
+#
+# A sheet has room for 17 billion cells, and most of them are empty. Each column is
+# cut into pieces of 128 rows, and only those with something in them are there. A sum
+# over a column then goes through lists of numbers that lie one behind the other, and a
+# cell that nobody uses costs nothing.
+#
+#     sheet table     [column or none, ...]
+#     column          [pieces, stamp, formulas, waiting]
+#     piece           [values, formulas, looks, stamp, formulas in it, waiting, saved]
+#
+# `stamp` is the last pass of the calculation in which a value there has changed, and
+# `waiting` how many formulas there have not been worked out yet in this pass. Both are
+# there for calc.omg, which looks at them in place of each cell.
+#
+# A formula is a list too, because a sheet can have a million of them: see SHEET to
+# NUMBER below. All of a column share the tree of it (formula.omg), as long as they
+# differ only in where they are.
+
+import "std/str" as str
+import "formula.omg" as formula
+import "values.omg" as v
+
+alloc SIZE := 128
+
+# In a formula:
+alloc SHEET := 0
+alloc ROW := 1
+alloc COLUMN := 2
+alloc CODE := 3
+alloc DONE := 4                    # the pass in which it was worked out last
+alloc GRAY := 5                    # it has begun, and waits for another one
+alloc SCAN := 6                    # how far it has looked for those that it waits for
+alloc HIGH := 7                    # how many cells it fills
+alloc WIDE := 8
+alloc KIND := 9
+alloc SAYS := 10                   # as it was written, if nobody here can work it out
+alloc DIRTY := 11                  # it has to be worked out in the next pass, whatever has changed
+alloc CHAINED := 12                # it is in the list of all
+alloc NUMBER := 13                 # each one has another
+
+# Its kind:
+alloc PLAIN := 0
+alloc ARRAY := 1                   # {=...}: fills the cells that it was given
+alloc SPILLS := 2                  # fills as many cells as it needs
+alloc KEPT := 3                    # has something in it that is not known here, so it keeps the value that the file has
+
+# In what the formulas of a column share:
+alloc TREE := 0
+alloc NEEDS := 1                   # the cells and areas in it, as CELL and CELLS of formula.omg
+alloc FLAGS := 2
+alloc OFTEN := 1                   # has to be worked out each time: NOW(), INDIRECT(...)
+alloc HAS_NAMES := 2
+alloc UNKNOWN := 4                 # a function or a file that is not known here
+alloc TOTALS := 8                  # SUBTOTAL and AGGREGATE, which leave each other out, and what is hidden
+
+# The tables of the book that is in use, by the ids of its sheets, and the sheets.
+alloc tables := []
+alloc sheets := []
+alloc now := {book: none}
+
+proc new_piece() { return [list_repeat(none, 128), none, none, 0, 0, 0, 0] }
+proc new_column() { return [[], 0, 0, 0] }
+
+# --- reading ----------------------------------------------------------------------------------
+
+proc value(id: Int, r: Int, c: Int) {
+    alloc t := tables[id]
+    if t == none or c >= length(t) { return none }
+    alloc column := t[c]
+    if column == none { return none }
+    alloc pieces := column[0]
+    alloc k := r >> 7
+    if k >= length(pieces) { return none }
+    alloc piece := pieces[k]
+    return piece == none ? none : piece[0][r & 127]
+}
+proc piece_at(id: Int, r: Int, c: Int) {
+    alloc t := tables[id]
+    if t == none or c >= length(t) { return none }
+    alloc column := t[c]
+    if column == none or r >> 7 >= length(column[0]) { return none }
+    return column[0][r >> 7]
+}
+proc formula_at(id: Int, r: Int, c: Int) {
+    alloc piece := piece_at(id, r, c)
+    return piece == none or piece[1] == none ? none : piece[1][r & 127]
+}
+# The number of its look, or -1 where it has none of its own.
+proc look_at(id: Int, r: Int, c: Int) {
+    alloc piece := piece_at(id, r, c)
+    return piece == none or piece[2] == none ? -1 : piece[2][r & 127]
+}
+
+# How many rows and columns are in use: [rows, columns]. With `looks` cells that only
+# look different count too.
+proc extent(id, looks := false) {
+    alloc t := tables[id]
+    alloc rows := 0
+    alloc columns := 0
+    if t == none { return [0, 0] }
+    for c, column in t {
+        if column == none { continue }
+        alloc k := length(column[0]) - 1
+        loop k >= 0 {
+            alloc piece := column[0][k]
+            alloc i := piece == none ? -1 : 127
+            loop i >= 0 and piece[0][i] == none and (piece[1] == none or piece[1][i] == none) and not (looks and piece[2] != none and piece[2][i] > 0) { i -= 1 }
+            if i >= 0 {
+                if k * 128 + i + 1 > rows { rows := k * 128 + i + 1 }
+                columns := c + 1
+                break
+            }
+            k -= 1
+        }
+    }
+    return [rows, columns]
+}
+
+# --- a sheet and a book --------------------------------------------------------------------------
+
+# What a sheet has beside its cells. Nothing in it is ever changed in place: whoever
+# changes it puts a new list or dict there, so that undoing is putting the old one back.
+proc new_facts(name) {
+    return {
+        name: name, hidden: false, color: none,
+        widths: {}, heights: {},                 # number -> size for a scale of 1, where it is not the usual one
+        column_looks: {}, row_looks: {},         # number -> look
+        hidden_columns: {}, hidden_rows: {},     # number -> true
+        filtered: {},                            # rows that a filter hides
+        filter: none,                            # {area, by: {column: [what is shown, ...]}}
+        merges: [],                              # [r0, c0, r1, c1]
+        held: [0, 0],                            # rows and columns that stay when it is scrolled
+        notes: {}, links: {},                    # "r,c" -> text, address
+        width: 80, height: 22, lines: true, zoom: 100, from_right: false, printed: none, breaks: []
+    }
+}
+
+class Sheet {
+    proc init(id, name) {
+        self.id := id
+        self.about := new_facts(name)
+        self.at := [0, 0]              # the cell that the user is in
+        self.top := [0, 0]
+    }
+}
+
+alloc serial := [0]
+
+class Book {
+    alloc pass := 0
+    alloc epoch := -25569              # the day 0 of its dates, in days since 1970: 1899-12-30, or 1904-01-01 (-24107)
+    alloc stale := true                # is there anything to work out?
+    alloc run := none                  # the pass that goes on: calc.omg
+    alloc removed := false             # are there formulas in `chain` that are no more?
+
+    proc init() {
+        self.tables := []              # by id; none for a sheet that was deleted
+        self.sheets := []
+        self.order := []               # ids, as they are shown
+        self.names := {}               # NAME, or "3!NAME" for one of a sheet -> {name, tree, sheet, hidden}
+        self.looks := [{}]             # what cells look like, see looks.omg
+        self.look_ids := {}
+        self.codes := {}
+        self.chain := []               # all formulas, each behind those that it needs, as the last pass has found it
+        self.fresh := []               # and new ones
+        self.spills := []              # those that did not fit into their place in this pass
+        self.step := none              # what is being done, for undo: see begin()
+        self.serial := 0
+    }
+    proc enter() {
+        if now.book != none and now.book.tables_id == self.tables_id and length(tables) == length(self.tables) { return none }
+        now.book := self
+        v.epoch[0] := self.epoch
+        self.refresh()
+        return none
+    }
+    alloc tables_id := 0
+    proc refresh() {
+        list_truncate(tables, 0)
+        list_truncate(sheets, 0)
+        for i, t in self.tables { append(tables, i in self.order ? t : none) }      # none for one that was deleted
+        for s in self.sheets { append(sheets, s) }
+        return none
+    }
+    proc set_table(id, t) {
+        self.tables[id] := t
+        self.refresh()
+        return none
+    }
+
+    proc add_sheet(name, at := -1) {
+        alloc id := length(self.tables)
+        append(self.tables, [])
+        append(self.sheets, Sheet(id, name))
+        alloc new := self.order[:]
+        if at < 0 or at > length(new) { at := length(new) }
+        self.order := [*new[:at], id, *new[at:]]
+        self.refresh()
+        return id
+    }
+    proc is_there(id) { return id >= 0 and id < length(self.tables) and id in self.order }
+    # The id of a sheet by its name, or none.
+    proc sheet_named(name) {
+        alloc big := str.to_lower(name)
+        for id in self.order {
+            if self.sheets[id].about.name == name { return id }
+        }
+        for id2 in self.order {
+            if v.same_text(self.sheets[id2].about.name, name) { return id2 }
+        }
+        return none
+    }
+    proc name_of(id) { return self.is_there(id) ? self.sheets[id].about.name : none }
+
+    # --- names ---
+
+    # The name as it is meant on this sheet, or none.
+    proc named(name, sheet) {
+        alloc big := str.to_upper(name)
+        alloc own := f"{sheet}!{big}"
+        if has_key(self.names, own) { return self.names[own] }
+        return has_key(self.names, big) ? self.names[big] : none
+    }
+
+    # --- what is written into cells ---
+
+    # The piece for a cell, made if there is none, and kept for undo before it changes.
+    proc piece(id: Int, r: Int, c: Int) {
+        alloc t := self.tables[id]
+        loop length(t) <= c { append(t, none) }
+        if t[c] == none { t[c] := new_column() }
+        alloc pieces := t[c][0]
+        alloc k := r >> 7
+        loop length(pieces) <= k { append(pieces, none) }
+        if pieces[k] == none {
+            pieces[k] := new_piece()
+        }
+        alloc piece := pieces[k]
+        if self.step != none and piece[6] != self.step.number { self.save(piece) }
+        return piece
+    }
+    proc save(piece) {
+        piece[6] := self.step.number
+        append(self.step.pieces, [piece, copied(piece)])
+        self.step.cost += 128
+        return none
+    }
+
+    # Put a value there, in place of whatever there was.
+    proc put(id: Int, r: Int, c: Int, value) {
+        alloc piece := self.piece(id, r, c)
+        alloc i := r & 127
+        if piece[1] != none and piece[1][i] != none { self.drop(piece[1][i]) }
+        piece[0][i] := value
+        self.touched(id, c, piece)
+        return none
+    }
+    # The value there may be another one now.
+    proc touched(id: Int, c: Int, piece) {
+        piece[3] := self.pass + 1
+        self.tables[id][c][1] := self.pass + 1
+        self.stale := true
+        return none
+    }
+    # A formula. `value` is what it has come to, if somebody knows.
+    proc put_formula(id: Int, r: Int, c: Int, code, kind := 0, high := 1, wide := 1, says := "", value := none, fresh := true) {
+        self.serial += 1
+        alloc f := [id, r, c, code, 0, false, none, high, wide, kind, says, fresh, false, self.serial]
+        self.place(f, value)
+        return f
+    }
+    # Into all cells that it fills.
+    proc place(f, value) {
+        alloc id := f[0]
+        for r in f[1]..f[1] + f[7] {
+            for c in f[2]..f[2] + f[8] {
+                self.put(id, r, c, value)
+                self.link(f, r, c)
+            }
+        }
+        if not f[12] {
+            f[12] := true
+            append(self.fresh, f)
+        }
+        self.stale := true
+        return none
+    }
+    proc link(f, r, c) {
+        alloc piece := self.piece(f[0], r, c)
+        if piece[1] == none { piece[1] := list_repeat(none, 128) }
+        piece[1][r & 127] := f
+        piece[4] += 1
+        self.tables[f[0]][c][2] += 1
+        return none
+    }
+    # It is gone, from all cells that it fills. What they show goes too.
+    proc drop(f) {
+        for r in f[1]..f[1] + f[7] {
+            for c in f[2]..f[2] + f[8] {
+                alloc piece := self.piece(f[0], r, c)
+                alloc i := r & 127
+                if piece[1] == none or piece[1][i] == none or piece[1][i][13] != f[13] { continue }
+                piece[1][i] := none
+                piece[0][i] := none
+                piece[4] -= 1
+                self.tables[f[0]][c][2] -= 1
+                self.touched(f[0], c, piece)
+            }
+        }
+        self.removed := true
+        return none
+    }
+    proc is_alive(f) {
+        if not self.is_there(f[0]) { return false }
+        alloc piece := piece_at(f[0], f[1], f[2])
+        alloc there := piece == none or piece[1] == none ? none : piece[1][f[1] & 127]
+        return there != none and there[13] == f[13]
+    }
+    proc put_look(id: Int, r: Int, c: Int, look: Int) {
+        alloc piece := self.piece(id, r, c)
+        if piece[2] == none {
+            if look < 0 { return none }
+            piece[2] := list_repeat(-1, 128)
+        }
+        piece[2][r & 127] := look
+        return none
+    }
+
+    # --- code ---
+
+    # What formulas with this tree share. The same for each tree that is the same.
+    proc code_of(tree) {
+        alloc key := formula.print(tree, 500000, 8000, KEYS)
+        if has_key(self.codes, key) { return self.codes[key] }
+        alloc code := [tree, [], 0]
+        self.look_into(code, tree, 0)
+        self.codes[key] := code
+        return code
+    }
+    proc look_into(code, tree, depth) {
+        proc each(t, position) {
+            alloc k := t[0]
+            if k == formula.CELL or k == formula.CELLS {
+                if not position { append(code[1], t) }
+            } elif k == formula.NAMED {
+                code[2] |= HAS_NAMES
+                # what the name stands for differs from sheet to sheet at worst
+                if depth < 8 {
+                    for key, name in self.names {
+                        if name.tree != none and str.to_upper(name.name) == str.to_upper(t[1]) { self.look_into(code, at_start(name.tree, name.sheet), depth + 1) }
+                    }
+                }
+            } elif k == formula.CALL {
+                alloc e := formula.entries[t[1]]
+                if e[5] { code[2] |= OFTEN }
+                if e[0] == "SUBTOTAL" or e[0] == "AGGREGATE" { code[2] |= TOTALS }
+                for i, a in t[2] { each(a, i < length(e[3]) and e[3][i] == 112) }
+            } elif k == formula.STRANGE or k == formula.FAR {
+                code[2] |= UNKNOWN
+                if k == formula.STRANGE { for a2 in t[2] { each(a2, false) } }
+            } elif k == formula.BOTH {
+                for a3 in t[1] { each(a3, position) }
+            } elif k == formula.SPAN or k == formula.SPILLED {
+                # how far that goes is only known when it is worked out
+                code[2] |= OFTEN
+                each(t[1], position)
+                if k == formula.SPAN { each(t[2], position) }
+            } elif k >= formula.MINUS and k != formula.LIST {
+                each(t[1], position and (k == formula.ROUND or k == formula.CROSS))
+                if length(t) > 2 { each(t[2], position and k == formula.CROSS) }
+            }
+        }
+        each(tree, false)
+        return none
+    }
+    # The names are different now, so all that uses one needs to be looked at again.
+    proc names_changed() {
+        for key, code in self.codes {
+            if (code[2] & HAS_NAMES) != 0 {
+                code[1] := []
+                code[2] := 0
+                self.look_into(code, code[0], 0)
+            }
+        }
+        for f in [*self.chain, *self.fresh] {
+            if (f[3][2] & HAS_NAMES) != 0 { f[11] := true }
+        }
+        self.stale := true
+        return none
+    }
+    # Rows were hidden or shown.
+    proc rows_changed() {
+        for f in [*self.chain, *self.fresh] {
+            if (f[3][2] & TOTALS) != 0 {
+                f[11] := true
+                self.stale := true
+            }
+        }
+        return none
+    }
+    proc all_dirty() {
+        for f in self.chain { f[11] := true }
+        for f2 in self.fresh { f2[11] := true }
+        self.stale := true
+        return none
+    }
+
+    # --- undo ---
+
+    # What follows, until end(), is one step for the user: `says` is what it was.
+    proc begin(says) {
+        serial[0] += 1
+        self.step := {says: says, number: serial[0], pieces: [], tables: self.tables[:], order: self.order, names: self.names,
+            about: [s.about for s in self.sheets], cost: 1, whole: false}
+        for i, s in self.sheets { s.about := {**s.about} }
+        return none
+    }
+    # The step, for turn_back(); none if nothing was begun.
+    proc end() {
+        alloc step := self.step
+        self.step := none
+        return step
+    }
+    # Make a step undone. Returns the one that does it again.
+    proc turn_back(step) {
+        self.begin(step.says)
+        alloc again := self.step
+        self.step := none
+        for [piece, old] in step.pieces {
+            append(again.pieces, [piece, copied(piece)])
+            for k in 0..5 { piece[k] := old[k] }
+        }
+        again.cost := step.cost
+        again.whole := step.whole
+        for i, t in step.tables { self.tables[i] := t }
+        for i2, about in step.about { self.sheets[i2].about := about }
+        # a sheet that did not exist then stays in the list of all, but nobody sees it
+        self.order := step.order
+        alloc names := step.names != self.names
+        self.names := step.names
+        self.refresh()
+        for [piece2, old2] in step.pieces { self.woken(piece2, old2) }
+        if step.whole { self.count_all() }
+        self.count_columns()
+        self.removed := true
+        if names { self.names_changed() }
+        self.stale := true
+        return again
+    }
+    # The formulas in a piece that has come back.
+    proc woken(piece, old) {
+        piece[3] := self.pass + 1
+        if piece[1] == none { return none }
+        for f in piece[1] {
+            if f == none { continue }
+            f[11] := true
+            if not f[12] {
+                f[12] := true
+                append(self.fresh, f)
+            }
+        }
+        return none
+    }
+    # After pieces were exchanged: how many formulas each column has.
+    proc count_columns() {
+        for t in self.tables {
+            if t == none { continue }
+            for column in t {
+                if column == none { continue }
+                alloc n := 0
+                alloc last := column[1]
+                for piece in column[0] {
+                    if piece == none { continue }
+                    n += piece[4]
+                    if piece[3] > last { last := piece[3] }
+                }
+                column[2] := n
+                column[1] := last
+            }
+        }
+        return none
+    }
+    # Everything may be somewhere else now.
+    proc count_all() {
+        self.chain := []
+        self.fresh := []
+        for id in self.order {
+            for column in self.tables[id] {
+                if column == none { continue }
+                for piece in column[0] {
+                    if piece == none { continue }
+                    piece[3] := self.pass + 1
+                    column[1] := self.pass + 1
+                    if piece[1] == none { continue }
+                    for f in piece[1] { if f != none { f[12] := false } }
+                }
+            }
+        }
+        for id2 in self.order {
+            for column2 in self.tables[id2] {
+                if column2 == none { continue }
+                for piece2 in column2[0] {
+                    if piece2 == none or piece2[1] == none { continue }
+                    for f2 in piece2[1] {
+                        if f2 == none or f2[12] { continue }
+                        f2[12] := true
+                        f2[11] := true
+                        append(self.fresh, f2)
+                    }
+                }
+            }
+        }
+        self.stale := true
+        return none
+    }
+}
+alloc KEYS := formula.way("typed", ".", proc(id) { return id == none ? none : f"s{id}" })
+
+proc copied(p) { return [p[0][:], p[1] == none ? none : p[1][:], p[2] == none ? none : p[2][:], p[3], p[4], 0, 0] }
+proc at_start(tree, sheet) { return tree }
+
+alloc books := [0]
+proc new_book() {
+    alloc b := Book()
+    books[0] += 1
+    b.tables_id := books[0]
+    return b
+}

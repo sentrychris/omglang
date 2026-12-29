@@ -1,0 +1,855 @@
+;;;omg
+
+# tools/sheet/calc.omg
+#
+# Works out the formulas of a book.
+#
+#     calc.start(book)                     # after something has changed
+#     loop not calc.step(book, 20) { ... } # 20 ms at a time, until it says that it is done
+#
+# Only what has to be is worked out. All formulas stand in one list, each behind those
+# that it needs. A pass goes through that list and asks of each formula whether
+# something that it needs has changed in this pass. The pieces of the sheets know that
+# (grid.omg), so the question costs much less than the answer. When a formula finds
+# another one that is not done yet, that one goes first, and the list is in the right
+# order for the next time.
+#
+# Formulas that need each other in a circle become #CIRCULAR!.
+
+import "range.omg" as range
+import "formula.omg" as formula
+import "grid.omg" as grid
+import "values.omg" as v
+
+alloc wanted := [none]             # the formula that has to go first, with a "Need"
+alloc slips := []                  # errors of our own, which no formula should ever cause; for tests
+alloc careful := false             # is each cell to be looked at whether it is done?
+alloc pass := 0
+alloc deep := 0
+alloc DEEPEST := 400               # names in names, INDIRECT in names
+
+# --- cells and areas ---------------------------------------------------------------------------
+
+# A CELL or CELLS of a formula as an AREA, or a UNION for several sheets.
+proc area_of(t, f) {
+    alloc one := t[0] == 5
+    alloc fixed := one ? t[4] : t[6]
+    alloc r0 := (fixed & 1) != 0 ? t[2] : t[2] + f[1]
+    alloc c0 := (fixed & 2) != 0 ? t[3] : t[3] + f[2]
+    alloc r1 := one ? r0 : ((fixed & 4) != 0 ? t[4] : t[4] + f[1])
+    alloc c1 := one ? c0 : ((fixed & 8) != 0 ? t[5] : t[5] + f[2])
+    if r1 < r0 { [r0, r1] := [r1, r0] }
+    if c1 < c0 { [c0, c1] := [c1, c0] }
+    if r0 < 0 or c0 < 0 or r1 >= v.ROWS or c1 >= v.COLUMNS { return v.REF }
+    alloc id := t[1]
+    if type_of(id) == 5 {
+        alloc order := grid.now.book.order
+        alloc from := -1
+        alloc to := -1
+        for k, x in order {
+            if x == id[0] { from := k }
+            if x == id[1] { to := k }
+        }
+        if from < 0 or to < 0 { return v.REF }
+        if from > to { [from, to] := [to, from] }
+        return [3, [[1, order[k], r0, c0, r1, c1] for k in from..=to]]
+    }
+    if id < 0 { id := f[0] }
+    if grid.tables[id] == none { return v.REF }
+    return [1, id, r0, c0, r1, c1]
+}
+# Raises a "Need" when something in this area is not worked out yet.
+proc ready(a) {
+    if type_of(a) != 5 or a[0] == 0 or a[0] == 2 { return none }
+    if a[0] == 3 {
+        for x in a[1] { ready(x) }
+        return none
+    }
+    alloc t := grid.tables[a[1]]
+    if t == none { return none }
+    for c in a[3]..=(a[5] < length(t) ? a[5] : length(t) - 1) {
+        alloc column := t[c]
+        if column == none or column[3] == 0 { continue }
+        alloc last := a[4] >> 7
+        if last >= length(column[0]) { last := length(column[0]) - 1 }
+        for k in (a[2] >> 7)..=last {
+            alloc piece := column[0][k]
+            if piece == none or piece[5] == 0 { continue }
+            alloc start := k << 7
+            for i in (a[2] > start ? a[2] - start : 0)..=(a[4] < start + 127 ? a[4] - start : 127) {
+                alloc g := piece[1][i]
+                if g != none and g[4] != pass {
+                    wanted[0] := g
+                    raise("Need", "")
+                }
+            }
+        }
+    }
+    return none
+}
+
+# --- working out ------------------------------------------------------------------------------
+
+# What a tree comes to for the formula f: a value, or a MATRIX of them. An area gives the
+# cell in the row or column of f, or with `wide` all of its values: that is what {=...} means.
+proc work(t, f, wide) {
+    alloc k := t[0]
+    if k == 5 and not careful {
+        alloc id := t[1]
+        if type_of(id) == 2 {
+            alloc fixed := t[4]
+            alloc r := (fixed & 1) != 0 ? t[2] : t[2] + f[1]
+            alloc c := (fixed & 2) != 0 ? t[3] : t[3] + f[2]
+            if id < 0 { id := f[0] }
+            if r < 0 or c < 0 or r >= 1048576 or c >= 16384 or grid.tables[id] == none { return v.REF }
+            return grid.value(id, r, c)
+        }
+    }
+    if k <= 4 { return t[1] }
+    if k >= 21 {
+        alloc a := work(t[1], f, wide)
+        alloc b := work(t[2], f, wide)
+        if type_of(a) == 5 and a[0] == 2 or type_of(b) == 5 and b[0] == 2 { return spread(k, a, b) }
+        return sign(k, a, b)
+    }
+    if k == 12 { return work(t[1], f, wide) }
+    if k == 13 { return [2, t[1], t[2], t[3]] }
+    if k == 9 or k == 10 or k == 11 {
+        alloc a := work(t[1], f, wide)
+        if type_of(a) == 5 and a[0] == 2 { return [2, a[1], a[2], [one_side(k, x) for x in a[3]]] }
+        return one_side(k, a)
+    }
+    return single(operand(t, f, wide), f, wide)
+}
+# An area as values: all of them, or the one that is meant.
+proc single(x, f, wide) {
+    if type_of(x) != 5 or x[0] == 0 or x[0] == 2 { return x }
+    if x[0] == 3 {
+        if length(x[1]) == 1 { return single(x[1][0], f, wide) }
+        return v.VALUE
+    }
+    if x[2] == x[4] and x[3] == x[5] {
+        if careful { ready(x) }
+        return grid.value(x[1], x[2], x[3])
+    }
+    if wide {
+        if careful { ready(x) }
+        # whole columns: as far as the sheet is used
+        if x[4] - x[2] > 100000 {
+            alloc rows := grid.extent(x[1])[0]
+            if rows <= x[2] { rows := x[2] + 1 }
+            if x[4] >= rows { x := [1, x[1], x[2], x[3], rows - 1, x[5]] }
+        }
+        if x[5] - x[3] > 10000 {
+            alloc columns := grid.extent(x[1])[1]
+            if columns <= x[3] { columns := x[3] + 1 }
+            if x[5] >= columns { x := [1, x[1], x[2], x[3], x[4], columns - 1] }
+        }
+        return range.matrix(x)
+    }
+    alloc r := x[2] == x[4] ? x[2] : f[1]
+    alloc c := x[3] == x[5] ? x[3] : f[2]
+    if x[2] != x[4] and x[3] != x[5] { return v.VALUE }
+    if r < x[2] or r > x[4] or c < x[3] or c > x[5] { return v.VALUE }
+    if careful { ready([1, x[1], r, c, r, c]) }
+    return grid.value(x[1], r, c)
+}
+
+# What a function gets that can work with areas: an AREA stays one.
+proc operand(t, f, wide) {
+    alloc k := t[0]
+    if k == 5 or k == 6 {
+        alloc a := area_of(t, f)
+        if careful { ready(a) }
+        return a
+    }
+    if k == 8 { return call(t, f, wide) }
+    if k == 12 { return operand(t[1], f, wide) }
+    if k == 7 { return named(t, f, wide) }
+    if k == 15 {
+        alloc list := []
+        for a in t[1] {
+            alloc x := operand(a, f, wide)
+            if v.is_error(x) { return x }
+            if not range.is_area(x) and not (range.is_many(x) and x[0] == 3) { return v.VALUE }
+            list := [*list, *range.parts(x)]
+        }
+        return [3, list]
+    }
+    if k == 14 or k == 16 {
+        alloc a := operand(t[1], f, wide)
+        alloc b := operand(t[2], f, wide)
+        if v.is_error(a) { return a }
+        if v.is_error(b) { return b }
+        if not range.is_area(a) or not range.is_area(b) or a[1] != b[1] { return v.VALUE }
+        if k == 14 {
+            alloc all := [1, a[1], a[2] < b[2] ? a[2] : b[2], a[3] < b[3] ? a[3] : b[3], a[4] > b[4] ? a[4] : b[4], a[5] > b[5] ? a[5] : b[5]]
+            ready(all)
+            return all
+        }
+        alloc both := [1, a[1], a[2] > b[2] ? a[2] : b[2], a[3] > b[3] ? a[3] : b[3], a[4] < b[4] ? a[4] : b[4], a[5] < b[5] ? a[5] : b[5]]
+        return both[2] > both[4] or both[3] > both[5] ? v.NULL : both
+    }
+    if k == 17 { return single(operand(t[1], f, false), f, false) }
+    if k == 18 {
+        # A1#: all that the formula in A1 has filled
+        alloc a := operand(t[1], f, wide)
+        if not range.is_area(a) { return v.REF }
+        ready([1, a[1], a[2], a[3], a[2], a[3]])
+        alloc g := grid.formula_at(a[1], a[2], a[3])
+        if g == none or g[1] != a[2] or g[2] != a[3] { return v.REF }
+        return [1, a[1], a[2], a[3], a[2] + g[7] - 1, a[3] + g[8] - 1]
+    }
+    if k == 19 or k == 20 { return v.NAME }
+    return work(t, f, wide)
+}
+proc named(t, f, wide) {
+    alloc name := grid.now.book.named(t[1], length(t) > 2 ? t[2] : f[0])
+    if name == none or name.tree == none { return v.NAME }
+    deep += 1
+    if deep > DEEPEST {
+        deep := 0
+        v.fault("#NAME?")
+    }
+    try {
+        return operand(name.tree, f, wide)
+    } finally {
+        deep -= 1
+    }
+}
+
+# --- signs --------------------------------------------------------------------------------------
+
+proc one_side(k, a) {
+    if v.is_error(a) { return a }
+    if k == 10 { return a }
+    alloc x := type_of(a) == 3 ? a : v.number(a)
+    return k == 9 ? 0.0 - x : x / 100.0
+}
+proc sign(k, a, b) {
+    if type_of(a) == 3 and type_of(b) == 3 {
+        if k == 21 {
+            alloc r := a + b
+            if r != 0.0 and (a < 0.0) != (b < 0.0) and v.alike(a, 0.0 - b) { return 0.0 }
+            return r - r == 0.0 ? r : v.NUM
+        }
+        if k == 22 {
+            alloc r := a - b
+            if r != 0.0 and (a < 0.0) == (b < 0.0) and v.alike(a, b) { return 0.0 }
+            return r - r == 0.0 ? r : v.NUM
+        }
+        if k == 23 {
+            alloc r := a * b
+            return r - r == 0.0 ? r : v.NUM
+        }
+        if k == 24 {
+            if b == 0.0 { return v.DIV0 }
+            alloc r := a / b
+            return r - r == 0.0 ? r : v.NUM
+        }
+        if k == 27 { return a == b or v.alike(a, b) }
+        if k == 28 { return a != b and not v.alike(a, b) }
+    }
+    if type_of(a) == 5 { return a[0] == 0 ? a : v.VALUE }
+    if type_of(b) == 5 { return b[0] == 0 ? b : v.VALUE }
+    if k == 26 { return v.text(a) + v.text(b) }
+    if k >= 27 {
+        if k <= 28 { return v.same(a, b) == (k == 27) }
+        alloc o := v.order_of(a, b)
+        return k == 29 ? o < 0 : (k == 30 ? o <= 0 : (k == 31 ? o > 0 : o >= 0))
+    }
+    if k == 25 { return power(v.number(a), v.number(b)) }
+    return sign(k, v.number(a), v.number(b))
+}
+proc power(a: Float, b: Float) {
+    if a == 0.0 {
+        if b == 0.0 { return v.NUM }
+        return b < 0.0 ? v.DIV0 : 0.0
+    }
+    if a < 0.0 and floor_of(b) != b { return v.NUM }
+    if abs(b) == 0.5 and a > 0.0 { return b > 0.0 ? sqrt(a) : 1.0 / sqrt(a) }
+    alloc r := a ** b
+    return r - r == 0.0 ? r : v.NUM
+}
+proc floor_of(x: Float): Float { return abs(x) < 9.0e15 ? float(floor(x)) : x }
+
+# The same for lists: what is one row or one column long goes along all others.
+proc shape(list) {
+    alloc rows := 1
+    alloc columns := 1
+    for x in list {
+        if type_of(x) == 5 and x[0] == 2 {
+            if x[1] > rows { rows := x[1] }
+            if x[2] > columns { columns := x[2] }
+        }
+    }
+    return [rows, columns]
+}
+proc pick(x, r, c) {
+    if type_of(x) != 5 or x[0] != 2 { return x }
+    if x[1] == 1 { r := 0 }
+    if x[2] == 1 { c := 0 }
+    return r < x[1] and c < x[2] ? x[3][r * x[2] + c] : v.NA
+}
+proc spread(k, a, b) {
+    alloc s := shape([a, b])
+    alloc out := []
+    for r in 0..s[0] {
+        for c in 0..s[1] {
+            try {
+                append(out, sign(k, pick(a, r, c), pick(b, r, c)))
+            } except e: Fault {
+                append(out, v.ERRORS[e[7:]])
+            }
+        }
+    }
+    return [2, s[0], s[1], out]
+}
+
+# --- functions ----------------------------------------------------------------------------------
+
+# An argument whose errors are the function's to deal with.
+proc safely(t, f, wide, areas) {
+    try {
+        return areas ? operand(t, f, wide) : work(t, f, wide)
+    } except e: Fault {
+        return v.ERRORS[e[7:]]
+    }
+}
+# See functions.omg for what the kinds of arguments mean.
+proc call(t, f, wide) {
+    alloc e := formula.entries[t[1]]
+    alloc kinds := e[3]
+    alloc list := []
+    alloc lists := false
+    if kinds[0] == 110 {
+        try {
+            return e[4](t[2], f, wide)
+        } except e2: Fault {
+            return v.ERRORS[e2[7:]]
+        }
+    }
+    try {
+        for i, a in t[2] {
+            alloc k := i < length(kinds) ? kinds[i] : kinds[length(kinds) - e[6] + (i - length(kinds)) % e[6]]
+            alloc x := none
+            if k == 118 {
+                x := work(a, f, wide)
+                if type_of(x) == 5 {
+                    if x[0] == 0 { return x }
+                    lists := true
+                }
+            } elif k == 114 {
+                x := safely(a, f, wide, true)
+            } elif k == 97 {
+                x := safely(a, f, true, true)
+            } elif k == 101 {
+                x := safely(a, f, wide, false)
+                if type_of(x) == 5 and x[0] == 2 { lists := true }
+            } elif k == 112 {
+                alloc was := careful
+                careful := false
+                try { x := safely(a, f, wide, true) } finally { careful := was }
+            }
+            append(list, x)
+        }
+        if lists { return lifted(e, kinds, list, f) }
+        alloc r := e[4](list, f)
+        if e[5] and type_of(r) == 5 and (r[0] == 1 or r[0] == 3) { ready(r) }
+        return r
+    } except e3: Fault {
+        return v.ERRORS[e3[7:]]
+    }
+}
+# A function that takes one value was given a list: it is called for each.
+proc lifted(e, kinds, list, f) {
+    alloc many := []
+    for i, x in list {
+        alloc k := i < length(kinds) ? kinds[i] : kinds[length(kinds) - e[6] + (i - length(kinds)) % e[6]]
+        append(many, (k == 118 or k == 101) and type_of(x) == 5 and x[0] == 2)
+    }
+    alloc s := shape([x for i, x in list if many[i]])
+    alloc out := []
+    for r in 0..s[0] {
+        for c in 0..s[1] {
+            alloc given := []
+            alloc wrong := none
+            for i, x in list {
+                alloc y := many[i] ? pick(x, r, c) : x
+                append(given, y)
+                if wrong == none and many[i] and type_of(y) == 5 and (i < length(kinds) ? kinds[i] : 118) == 118 { wrong := y }
+            }
+            if wrong != none {
+                append(out, wrong)
+                continue
+            }
+            try {
+                alloc y := single(e[4](given, f), f, false)
+                append(out, type_of(y) == 5 and y[0] == 2 ? y[3][0] : y)
+            } except e2: Fault {
+                append(out, v.ERRORS[e2[7:]])
+            }
+        }
+    }
+    return [2, s[0], s[1], out]
+}
+
+# --- which way to go -------------------------------------------------------------------------------
+#
+# These get their arguments as trees, and work out only those that they need.
+
+# For a list of conditions each value comes from the argument that its condition chooses.
+proc choose(test, which, f, wide) {
+    # which(value) gives the tree that is meant, or a value in a list of one
+    if type_of(test) == 5 and test[0] == 2 {
+        alloc kept := {}
+        alloc trees := []
+        alloc numbers := []
+        for x in test[3] {
+            alloc w := none
+            try { w := which(x) } except e: Fault { w := [formula.WRONG, v.ERRORS[e[7:]]] }
+            append(trees, w)
+        }
+        alloc parts := []
+        for w in trees {
+            alloc key := f"{w}"
+            if not has_key(kept, key) {
+                kept[key] := length(parts)
+                append(parts, safely(w, f, wide, false))
+            }
+            append(numbers, kept[key])
+        }
+        alloc s := shape([test, *parts])
+        alloc out := []
+        for r in 0..s[0] {
+            for c in 0..s[1] {
+                alloc k := pick([2, test[1], test[2], numbers], r, c)
+                append(out, type_of(k) == 5 ? k : pick(parts[k], r, c))
+            }
+        }
+        return [2, s[0], s[1], out]
+    }
+    return operand(which(test), f, wide)
+}
+proc if_(list, f, wide) {
+    return choose(work(list[0], f, wide), proc(x) {
+        if v.truth(x) { return list[1][0] == formula.NOTHING ? [formula.NUMBER, 0.0] : list[1] }
+        if length(list) < 3 { return [formula.TRUTH, false] }
+        return list[2][0] == formula.NOTHING ? [formula.NUMBER, 0.0] : list[2]
+    }, f, wide)
+}
+proc ifs(list, f, wide) {
+    if length(list) % 2 != 0 { v.fault("#N/A") }
+    for k in 0..length(list) // 2 {
+        alloc x := single(work(list[k * 2], f, false), f, false)
+        if type_of(x) == 5 and x[0] == 2 { x := x[3][0] }
+        if v.truth(x) { return operand(list[k * 2 + 1], f, wide) }
+    }
+    return v.NA
+}
+proc if_wrong(list, f, wide, only) {
+    alloc x := safely(list[0], f, wide, true)
+    if range.is_area(x) and (wide or x[2] == x[4] and x[3] == x[5]) { x := single(x, f, wide) } elif range.is_area(x) { x := single(x, f, false) }
+    if type_of(x) != 5 { return x }
+    if x[0] == 0 { return only and x[1] != "#N/A" ? x : operand(list[1], f, wide) }
+    if x[0] != 2 { return x }
+    alloc other := none
+    alloc known := false
+    alloc out := []
+    for i, y in x[3] {
+        if v.is_error(y) and (not only or y[1] == "#N/A") {
+            if not known {
+                other := safely(list[1], f, wide, false)
+                known := true
+            }
+            append(out, pick(other, i // x[2], i % x[2]))
+        } else {
+            append(out, y)
+        }
+    }
+    return [2, x[1], x[2], out]
+}
+proc iferror(list, f, wide) { return if_wrong(list, f, wide, false) }
+proc ifna(list, f, wide) { return if_wrong(list, f, wide, true) }
+proc choose_(list, f, wide) {
+    return choose(work(list[0], f, wide), proc(x) {
+        alloc k := v.whole(x)
+        if k < 1 or k >= length(list) { v.fault("#VALUE!") }
+        return list[k][0] == formula.NOTHING ? [formula.NUMBER, 0.0] : list[k]
+    }, f, wide)
+}
+proc switch(list, f, wide) {
+    return choose(work(list[0], f, wide), proc(x) {
+        if v.is_error(x) { return [formula.WRONG, x] }
+        alloc k := 1
+        loop k + 1 < length(list) {
+            alloc y := work(list[k], f, false)
+            if v.is_error(y) { return [formula.WRONG, y] }
+            if (type_of(x) == type_of(y) or x == none or y == none) and v.same(x, y) { return list[k + 1] }
+            k += 2
+        }
+        return k < length(list) ? list[k] : [formula.WRONG, v.NA]
+    }, f, wide)
+}
+alloc TABLE := [
+    ["IF", 2, 3, "n", if_], ["IFS", 2, 254, "n", ifs], ["IFERROR", 2, 2, "n", iferror], ["IFNA", 2, 2, "n", ifna],
+    ["CHOOSE", 2, 254, "n", choose_], ["SWITCH", 3, 254, "n", switch]
+]
+
+# --- one formula ---------------------------------------------------------------------------------
+
+# Work it out and put the result into its cells. Raises a "Need".
+proc attempt(f) {
+    alloc r := none
+    deep := 0
+    try {
+        r := f[9] == 0 ? work(f[3][0], f, false) : operand(f[3][0], f, true)
+        if f[9] != 0 { r := single(r, f, true) }
+    } except e: Fault {
+        r := v.ERRORS[e[7:]]
+    } except e2: ZeroDivisionError {
+        r := v.DIV0
+    } except e3: Need {
+        raise()
+    } except e4 {
+        append(slips, f"{e4} in {formula.print(f[3][0], f[1], f[2], grid.KEYS)}")
+        r := v.VALUE
+    }
+    alloc k := type_of(r)
+    if k == 5 and r[0] == 2 {
+        if f[9] != 0 { return store_many(f, r) }
+        r := length(r[3]) == 0 ? v.CALC : r[3][0]
+        k := type_of(r)
+    }
+    if k == 0 { r := 0.0 } elif k == 3 {
+        if r - r != 0.0 { r := v.NUM }
+        if r == 0.0 { r := 0.0 }
+    } elif k == 2 {
+        r := float(r)
+    }
+    if f[9] != 0 { return store_many(f, [2, 1, 1, [r]]) }
+    return store(f[0], f[1], f[2], r)
+}
+proc store(id, r, c, x) {
+    alloc column := grid.tables[id][c]
+    alloc piece := column[0][r >> 7]
+    alloc i := r & 127
+    alloc was := piece[0][i]
+    if type_of(was) != type_of(x) or was != x {
+        piece[0][i] := x
+        piece[3] := pass
+        column[1] := pass
+    }
+    return none
+}
+proc store_many(f, m) {
+    if f[9] == 2 and (m[1] != f[7] or m[2] != f[8]) {
+        # it needs other cells than before: they are given to it when the pass is over
+        append(grid.now.book.spills, [f, m])
+        if f[7] * f[8] > 1 or m[1] * m[2] == 0 { return none }
+        return store(f[0], f[1], f[2], length(m[3]) == 0 ? v.CALC : (m[3][0] ?? 0.0))
+    }
+    for r in 0..f[7] {
+        for c in 0..f[8] {
+            alloc x := (m[1] == 1 or r < m[1]) and (m[2] == 1 or c < m[2]) ? pick(m, r, c) : v.NA
+            if x == none { x := 0.0 } elif type_of(x) == 2 { x := float(x) }
+            store(f[0], f[1] + r, f[2] + c, x)
+        }
+    }
+    return none
+}
+
+# --- a pass ----------------------------------------------------------------------------------------
+
+# Is there anything for this formula to do?
+proc has_work(f) {
+    if f[11] or (f[3][2] & 1) != 0 { return true }
+    for t in f[3][1] {
+        alloc a := none
+        if t[0] == 5 and type_of(t[1]) == 2 {
+            alloc id := t[1] < 0 ? f[0] : t[1]
+            alloc c := (t[4] & 2) != 0 ? t[3] : t[3] + f[2]
+            alloc table := grid.tables[id]
+            if table == none or c < 0 or c >= length(table) { continue }
+            alloc column := table[c]
+            if column == none or column[1] != pass { continue }
+            alloc r := (t[4] & 1) != 0 ? t[2] : t[2] + f[1]
+            if r < 0 or r >> 7 >= length(column[0]) { continue }
+            alloc piece := column[0][r >> 7]
+            if piece != none and piece[3] == pass { return true }
+            continue
+        }
+        for b in range.parts(area_of(t, f)) {
+            if b[0] != 1 { continue }
+            alloc table := grid.tables[b[1]]
+            for c in b[3]..=(b[5] < length(table) ? b[5] : length(table) - 1) {
+                alloc column := table[c]
+                if column == none or column[1] != pass { continue }
+                alloc last := b[4] >> 7
+                if last >= length(column[0]) { last := length(column[0]) - 1 }
+                for k in (b[2] >> 7)..=last {
+                    if column[0][k] != none and column[0][k][3] == pass { return true }
+                }
+            }
+        }
+    }
+    return false
+}
+# The next formula that this one needs and that is not done, or none. Sets `saw` when one
+# of them waits for this one.
+alloc saw := false
+proc waits_for(f) {
+    alloc needs := f[3][1]
+    alloc scan := f[6]
+    alloc i := scan == none ? 0 : scan[0]
+    if scan != none and scan[3] { saw := true }
+    loop i < length(needs) {
+        alloc t := needs[i]
+        if t[0] == 5 and type_of(t[1]) == 2 {
+            alloc id := t[1] < 0 ? f[0] : t[1]
+            alloc c := (t[4] & 2) != 0 ? t[3] : t[3] + f[2]
+            alloc table := grid.tables[id]
+            i += 1
+            if table == none or c < 0 or c >= length(table) { continue }
+            alloc column := table[c]
+            if column == none or column[3] == 0 { continue }
+            alloc r := (t[4] & 1) != 0 ? t[2] : t[2] + f[1]
+            if r < 0 or r >> 7 >= length(column[0]) { continue }
+            alloc piece := column[0][r >> 7]
+            if piece == none or piece[5] == 0 { continue }
+            alloc g := piece[1][r & 127]
+            if g == none or g[4] == pass { continue }
+            if g[5] {
+                saw := true
+                continue
+            }
+            f[6] := [i, 0, 0, saw]
+            return g
+        }
+        alloc parts := range.parts(area_of(t, f))
+        alloc c0 := scan == none ? -1 : scan[1]
+        alloc r0 := scan == none ? 0 : scan[2]
+        scan := none
+        for b in parts {
+            if b[0] != 1 { continue }
+            alloc table := grid.tables[b[1]]
+            for c in (length(parts) == 1 and c0 > b[3] ? c0 : b[3])..=(b[5] < length(table) ? b[5] : length(table) - 1) {
+                alloc column := table[c]
+                if column == none or column[3] == 0 { continue }
+                alloc last := b[4] >> 7
+                if last >= length(column[0]) { last := length(column[0]) - 1 }
+                alloc first := c == c0 and r0 > b[2] ? r0 : b[2]
+                for k in (first >> 7)..=last {
+                    alloc piece := column[0][k]
+                    if piece == none or piece[5] == 0 { continue }
+                    alloc start := k << 7
+                    for j in (first > start ? first - start : 0)..=(b[4] < start + 127 ? b[4] - start : 127) {
+                        alloc g := piece[1][j]
+                        if g == none or g[4] == pass { continue }
+                        if g[5] {
+                            saw := true
+                            continue
+                        }
+                        f[6] := [i, c, start + j, saw]
+                        return g
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return none
+}
+proc finish(book, f) {
+    f[4] := pass
+    f[5] := false
+    f[6] := none
+    f[11] := false
+    append(book.run.done, f)
+    alloc table := grid.tables[f[0]]
+    for r in f[1]..f[1] + f[7] {
+        for c in f[2]..f[2] + f[8] {
+            table[c][3] -= 1
+            table[c][0][r >> 7][5] -= 1
+        }
+    }
+    return none
+}
+
+# This one, and before it all that it needs.
+proc settle(book, first) {
+    alloc stack := none
+    alloc f := first
+    loop true {
+        if f[4] != pass {
+            f[5] := true
+            saw := false
+            alloc g := waits_for(f)
+            if g != none {
+                if stack == none { stack := [f] }
+                append(stack, g)
+                f := g
+                continue
+            }
+            if f[9] != 3 and has_work(f) {
+                careful := saw
+                try {
+                    attempt(f)
+                } except e: Need {
+                    g := wanted[0]
+                }
+                careful := false
+                if g != none {
+                    if stack == none { stack := [f] }
+                    if g[5] {
+                        # in a circle, from there to here
+                        alloc k := length(stack) - 1
+                        loop stack[k][13] != g[13] { k -= 1 }
+                        loop length(stack) > k {
+                            alloc h := list_pop(stack)
+                            for r in 0..h[7] { for c in 0..h[8] { store(h[0], h[1] + r, h[2] + c, v.CIRCULAR) } }
+                            finish(book, h)
+                        }
+                        if length(stack) == 0 { return none }
+                        f := stack[length(stack) - 1]
+                        continue
+                    }
+                    append(stack, g)
+                    f := g
+                    continue
+                }
+            }
+            finish(book, f)
+        }
+        if stack == none or length(stack) <= 1 { return none }
+        list_pop(stack)
+        f := stack[length(stack) - 1]
+    }
+}
+
+# Begin a pass. One that goes on already is given up, and nothing of it is lost.
+proc start(book) {
+    book.enter()
+    if book.run != none { give_up(book) }
+    if book.removed {
+        alloc list := []
+        for f in [*book.chain, *book.fresh] { if book.is_alive(f) { append(list, f) } else { f[12] := false } }
+        book.chain := list
+        book.fresh := []
+        book.removed := false
+    }
+    if length(book.fresh) > 0 {
+        book.chain := [*book.chain, *book.fresh]
+        book.fresh := []
+    }
+    book.pass += 1
+    book.stale := false
+    pass := book.pass
+    for t in grid.tables {
+        if t == none { continue }
+        for column in t {
+            if column == none { continue }
+            column[3] := column[2]
+            if column[2] == 0 { continue }
+            for piece in column[0] { if piece != none { piece[5] := piece[4] } }
+        }
+    }
+    book.spills := []
+    book.run := {at: 0, done: []}
+    return none
+}
+proc give_up(book) {
+    alloc run := book.run
+    alloc rest := []
+    for k in run.at..length(book.chain) {
+        alloc f := book.chain[k]
+        if f[4] == book.pass { continue }
+        f[5] := false
+        f[6] := none
+        f[11] := true
+        append(rest, f)
+    }
+    for s in book.spills { s[0][11] := true }
+    book.chain := [*run.done, *rest]
+    book.run := none
+    book.stale := true
+    return none
+}
+# Go on for so many ms, or to the end with 0. Returns whether all is done.
+proc step(book, ms := 0) {
+    if book.run == none { return true }
+    book.enter()
+    pass := book.pass
+    alloc run := book.run
+    alloc list := book.chain
+    alloc n := length(list)
+    alloc until := clock_ms() + ms
+    loop run.at < n {
+        alloc f := list[run.at]
+        run.at += 1
+        if f[4] != pass { settle(book, f) }
+        if ms > 0 and (run.at & 31) == 0 and clock_ms() >= until { return false }
+    }
+    book.chain := run.done
+    book.run := none
+    return not give_room(book)
+}
+# How far it has come, from 0 to 1.
+proc part_done(book) { return book.run == none or length(book.chain) == 0 ? 1.0 : 1.0 * book.run.at / length(book.chain) }
+
+# Formulas that need other cells than they had get them now. True if the pass has to
+# be followed by another one.
+alloc rounds := 0
+proc give_room(book) {
+    if length(book.spills) == 0 {
+        rounds := 0
+        return false
+    }
+    alloc list := book.spills
+    book.spills := []
+    rounds += 1
+    alloc step := book.step
+    book.step := none                  # nobody has to undo that: it comes again by itself
+    for [f, m] in list {
+        if not book.is_alive(f) { continue }
+        alloc high := m[1]
+        alloc wide := m[2]
+        alloc free := high * wide > 0 and rounds < 20 and f[1] + high <= v.ROWS and f[2] + wide <= v.COLUMNS
+        if free {
+            for r in f[1]..f[1] + high {
+                for c in f[2]..f[2] + wide {
+                    alloc piece := grid.piece_at(f[0], r, c)
+                    if piece == none { continue }
+                    alloc g := piece[1] == none ? none : piece[1][r & 127]
+                    if g != none ? g[13] != f[13] : piece[0][r & 127] != none { free := false }
+                }
+            }
+        }
+        book.drop(f)
+        f[7] := free ? high : 1
+        f[8] := free ? wide : 1
+        book.place(f, none)
+        f[4] := book.pass
+        f[11] := false
+        if free {
+            pass := book.pass + 1
+            store_many(f, m)
+        } else {
+            pass := book.pass + 1
+            store(f[0], f[1], f[2], high * wide == 0 ? v.CALC : v.SPILL)
+        }
+        pass := book.pass
+    }
+    book.removed := false
+    book.step := step
+    start(book)
+    return true
+}
+# All of it, now.
+proc run(book) {
+    loop book.stale or book.run != none {
+        if book.run == none { start(book) }
+        step(book, 0)
+    }
+    return none
+}
