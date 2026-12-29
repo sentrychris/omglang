@@ -231,6 +231,13 @@ comes again after `finally` or with `raise()` (the text has its kind in
 front, and the place where it began is kept), 7 one with a kind that the
 program chose (`raise(kind, text)`: the text has it in front too).
 
+A runtime knows where the error came from that was caught last. A handler that
+may raise its own again, and the copy of a `finally` block for an error, begins
+with BUILTIN `error_trail`, which gives these places as a value, and keeps it in
+a variable beside the text of the error. BUILTIN `error_trail_back` with both
+comes right before RAISE 6. What the value is only the runtime knows. Programs
+cannot call the two: they are not in `cc_builtins`.
+
 Layout and conventions (see them with `bin/omg --disasm f.omg`):
 
 - Top-level code first, ending in HALT; proc bodies after it. Jump
