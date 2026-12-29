@@ -128,6 +128,30 @@ compiler, and VP9 took 30 ms for a picture of 1280 x 720 instead of 18.
 libvpx's own test films (`vp90-2-*.webm` and others, 159 of profile 0) are too large to be
 here. They were decoded like libvpx after each step of the work.
 
+### 10 and 12 bits
+
+`vp9/make.py FOLDER SEED FILMS SIDE BITS` makes films with 10 or 12 bits a sample when `BITS` says so. A libvpx that can
+decode them has to be built with `--enable-vp9-highbitdepth`; the one in ffmpeg of Debian and Ubuntu is.
+The films 33 to 41 are such ones, chosen as above from 699 with 1,000 small mistakes in the parts of the decoder
+that are only for them: 909 were noticed, and those by these nine films or the tests with blocks and edges below.
+87 changed no picture of any film, as `<` or `<=` where both are the same, or what a list holds before it is filled; and 4
+let the decoder run without end.
+The sums are of the samples as they were packed, two bytes each. `web_test` also looks whether what
+the player gets is the same picture with 8 bits, rounded.
+
+`web_test vp9` smooths 5,000 random edges with 8, 10 and 12 bits, four samples at once as the decoder does, beside
+the formula of the standard for one sample, and some of the random blocks that are turned in both ways have
+10 and 12 bits.
+
+One film in 300 has numbers of more than 20 bits, which no film may have. Our decoder and libvpx make different
+things of them. ffmpeg's own decoder differs from libvpx in one random film of ten, because of steps and
+levels that are out of range.
+
+Two mistakes with 8 bits that nobody had noticed came out here. When a film changed its size
+by so little that the number of its blocks stayed, the decoder kept what it knew of their segments (film 32, one of two
+that show it among 10,000 with 8 bits). And a film that was opened and closed again and again, as a player does when somebody
+jumps, kept a few megabytes each time.
+
 ## AV1
 
 `av1/` has 13 small films from three encoders, libaom, SVT-AV1 and rav1e, made of test patterns of ffmpeg with

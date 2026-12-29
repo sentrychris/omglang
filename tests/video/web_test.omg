@@ -12,6 +12,7 @@
 import "../../tools/video/vp8.omg" as vp8
 import "../../tools/video/vp9.omg" as vp9
 import "../../tools/video/vp9turn.omg" as turn
+import "../../tools/video/vp9smooth.omg" as smoother
 
 alloc nine := args[1] == "vp9"
 proc stream() { return nine ? vp9.Stream() : vp8.Stream() }
@@ -50,6 +51,7 @@ proc packets_of(path) {
 
 # Adler-32 of what is to be seen of a picture, beginning with 0 as ffmpeg does.
 proc sum_of(pic, s) {
+    if nine and pic.exact != none { return exact_sum(pic, s) }
     alloc a := 0
     alloc b := 0
     for plane in 0..3 {
@@ -69,6 +71,38 @@ proc sum_of(pic, s) {
         }
     }
     return b << 16 | a
+}
+
+# The same for samples of 10 or 12 bits, two bytes each. What is shown has to be the
+# same picture with 8 bits, rounded.
+proc exact_sum(pic, s) {
+    alloc from := pic.exact
+    alloc a := 0
+    alloc b := 0
+    alloc off := 0
+    for i in 0..3 {
+        alloc half := i == 0 ? 0 : 1
+        alloc p := [from.y, from.u, from.v][i]
+        alloc q := [pic.y, pic.u, pic.v][i]
+        for y in 0..s.height + half >> half {
+            alloc at := y * (i == 0 ? from.ys : from.cs)
+            alloc to := y * (s.coded_width >> half)
+            for x in 0..s.width + half >> half {
+                alloc lower := p[at]
+                alloc upper := p[at + 1]
+                a += lower
+                b += a
+                a += upper
+                b += a
+                alloc v := (upper << 8 | lower) + (1 << from.more >> 1) >> from.more
+                if q[to + x] != (v > 255 ? 255 : v) { off += 1 }
+                at += 2
+            }
+            a := a % 65521
+            b := b % 65521
+        }
+    }
+    return off > 0 ? 0 - off : b << 16 | a
 }
 
 # The sums of all pictures; "" for one that is not to be shown. At most `hold` are
@@ -152,12 +186,14 @@ proc broken(films, start, many) {
 
 # VP9 turns blocks in two ways: a quick one for numbers that together are less
 # than its most, and the way of the standard for all others, which films seldom
-# need. Random blocks have to come out the same from both.
+# need. Random blocks have to come out the same from both, with 8, 10 and 12 bits.
 proc turned_both_ways(many) {
     seed[0] := 7
-    alloc quick := bytes_repeat(0, 32 * 32)
-    alloc plain := bytes_repeat(0, 32 * 32)
     for i in 0..many {
+        alloc more := i % 4 == 0 ? 2 : i % 4 == 1 ? 4 : 0
+        turn.choose_bits(more)
+        alloc two := more > 0 ? 2 : 1
+        alloc quick := bytes_repeat(0, 32 * 32 * two)
         alloc n := 2 + random(4)
         alloc kind := n == 5 ? 0 : random(4)
         alloc numbers := list_repeat(0, 1024)
@@ -178,20 +214,118 @@ proc turned_both_ways(many) {
                 left -= v
             }
         }
+        alloc most := (256 << more) - 1
         alloc grey := random(2) == 0
         for j in 0..1024 {
-            quick[j] := grey ? random(256) : random(2) * 255
-            plain[j] := quick[j]
+            alloc v := grey ? random(most + 1) : random(2) * most
+            quick[j * two] := v & 255
+            if two == 2 { quick[j * 2 + 1] := v >> 8 }
         }
+        alloc plain := quick[:]
         for j in 0..1024 { turn.co[j] := numbers[j] }
-        turn.add(quick, 0, 32, n, kind, sum, places)
+        turn.add(quick, 0, 32 * two, n, kind, sum, places)
         alloc rest := [v for v in turn.co if v != 0]
         for j in 0..1024 { turn.co[j] := numbers[j] }
-        turn.add(plain, 0, 32, n, kind, 1 << 30, places)
+        turn.add(plain, 0, 32 * two, n, kind, 1 << 30, places)
         if length(rest) > 0 { same(f"block {i}: numbers that stayed behind", rest, []) }
         if quick != plain {
-            alloc wrong := [j for j in 0..1024 if quick[j] != plain[j]]
-            same(f"block {i}, {1 << n} samples wide, of kind {kind}: samples that differ", wrong[0:8], [])
+            alloc wrong := [j for j in 0..length(quick) if quick[j] != plain[j]]
+            same(f"block {i}, {1 << n} samples wide, of kind {kind}, {8 + more} bits: bytes that differ", wrong[0:8], [])
+            return none
+        }
+    }
+    return none
+}
+
+# One place of an edge of VP9 as the standard smooths it (8.8.2 to 8.8.5), from p7 to q7.
+proc smoothed(s, kind, level, sharp, more) {
+    alloc limit := level >> (sharp > 4 ? 2 : sharp > 0 ? 1 : 0)
+    if sharp > 0 and limit > 9 - sharp { limit := 9 - sharp }
+    if limit < 1 { limit := 1 }
+    alloc p := [s[7 - i] for i in 0..8]
+    alloc q := s[8:]
+    alloc smooth := size_of(p[0] - q[0]) * 2 + size_of(p[1] - q[1]) // 2 <= 2 * (level + 2) + limit << more
+    for i in 0..3 { smooth := smooth and size_of(p[i + 1] - p[i]) <= limit << more and size_of(q[i + 1] - q[i]) <= limit << more }
+    if not smooth { return s }
+    alloc flat := kind >= 2
+    for i in 1..4 { flat := flat and size_of(p[i] - p[0]) <= 1 << more and size_of(q[i] - q[0]) <= 1 << more }
+    alloc flatter := flat and kind == 3
+    for i in 4..8 { flatter := flatter and size_of(p[i] - p[0]) <= 1 << more and size_of(q[i] - q[0]) <= 1 << more }
+    alloc out := s[:]
+    if flat {
+        # the mean of the 7 or 15 around it, itself counted twice
+        alloc n := flatter ? 7 : 3
+        for i in 8 - n..8 + n {
+            alloc sum := n + 1 + s[i]
+            for j in i - n..i + n + 1 { sum += s[j < 7 - n ? 7 - n : j > 8 + n ? 8 + n : j] }
+            out[i] := sum // (2 * n + 2)
+        }
+        return out
+    }
+    alloc steep := size_of(p[1] - p[0]) > level >> 4 << more or size_of(q[1] - q[0]) > level >> 4 << more
+    alloc half := 128 << more
+    alloc f := held((steep ? held(p[1] - q[1], half) : 0) + 3 * (q[0] - p[0]), half)
+    alloc f1 := held(f + 4, half) >> 3
+    alloc f2 := held(f + 3, half) >> 3
+    out[8] := held(q[0] - half - f1, half) + half
+    out[7] := held(p[0] - half + f2, half) + half
+    if not steep {
+        out[9] := held(q[1] - half - (f1 + 1 >> 1), half) + half
+        out[6] := held(p[1] - half + (f1 + 1 >> 1), half) + half
+    }
+    return out
+}
+proc size_of(v) { return v < 0 ? 0 - v : v }
+proc held(v, half) { return v < 0 - half ? 0 - half : v >= half ? half - 1 : v }
+
+# The decoder smooths four places at once, in Ints that hold four numbers. Random edges,
+# upright and level, have to come out as each place by itself does.
+proc smoothed_alone(many) {
+    seed[0] := 11
+    for i in 0..many {
+        alloc more := [0, 2, 4][random(3)]
+        alloc two := more > 0 ? 2 : 1
+        alloc most := (256 << more) - 1
+        alloc sharp := random(3) > 0 ? 0 : random(8)
+        alloc level := random(3) == 0 ? 63 : 1 + random(63)
+        alloc kind := 1 + random(3)
+        alloc upright := random(2) == 0
+        # Eight places of 16 samples, all much the same, with steps where blocks meet and
+        # some elsewhere. One place in six is wild: that must not harm those beside it.
+        alloc step := [1, 2, 4, 16, 64, most][random(6)] << (random(2) == 0 ? 0 : more)
+        alloc middle := random(4) == 0 ? [0, most][random(2)] : random(most + 1)
+        alloc places := []
+        for k in 0..8 {
+            alloc wild := random(6) == 0
+            alloc v := middle
+            alloc s := []
+            for j in 0..16 {
+                if j == 8 or random(8) == 0 { v += random(step * 4 + 1) - step * 2 }
+                alloc x := wild ? [0, most, random(most + 1)][random(3)] : v + random(3) - 1
+                append(s, x < 0 ? 0 : x > most ? most : x)
+            }
+            append(places, s)
+        }
+        alloc plane := bytes_repeat(0, 32 * 32 * two)
+        alloc want := bytes_repeat(0, 32 * 32 * two)
+        for k, s in places {
+            alloc after := smoothed(s, kind, level, sharp, more)
+            for j in 0..16 {
+                alloc at := (upright ? (8 + k) * 32 + j : j * 32 + 8 + k) * two
+                plane[at] := s[j] & 255
+                want[at] := after[j] & 255
+                if two == 2 {
+                    plane[at + 1] := s[j] >> 8
+                    want[at + 1] := after[j] >> 8
+                }
+            }
+        }
+        smoother.prepare(sharp, more)
+        alloc at := (8 * 32 + 8) * two
+        if upright { smoother.edge_left(plane, at, 32 * two, kind, level) } else { smoother.edge_above(plane, at, 32 * two, kind, level) }
+        if plane != want {
+            alloc wrong := [j for j in 0..length(plane) if plane[j] != want[j]]
+            same(f"edge {i} of kind {kind}, level {level}, {8 + more} bits, {places}: bytes that differ", wrong[0:8], [])
             return none
         }
     }
@@ -231,7 +365,10 @@ for line in split(bytes_to_string(bytes_of(args[2] + "/sums.txt")), "\n") {
 if how == "--broken" { broken(films, int(args[4]), int(args[5])) } else {
     if spared == 0 and not nine { same("pictures that can be left out", 0, "some") }
     broken(films, 1, how == "--few" ? 10 : 300)
-    if nine { turned_both_ways(how == "--few" ? 100 : 5000) }
+    if nine {
+        turned_both_ways(how == "--few" ? 100 : 5000)
+        smoothed_alone(how == "--few" ? 100 : 5000)
+    }
 }
 alloc spares := nine ? "" : f", {spared} of them left out"
 emit length(failed) == 0 ? f"PASS [{args[1]}]: {length(films)} films, {pictures} pictures{spares}" : f"FAIL [{args[1]}]: {length(failed)}"
