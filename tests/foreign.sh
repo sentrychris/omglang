@@ -436,7 +436,8 @@ $fg_root mv "$fg_dir/ours/README.md" "$fg_dir/ours/readme.md"
 $fg_root chmod a-w "$fg_dir/ours/readme.md"
 $fg_root touch -d "2001-02-03 04:05:06.789 UTC" "$fg_dir/ours/readme.md"
 assert_eq "a name in other letters, its time, and that nobody may write to it" "981173106 444" "$($fg_root stat -c '%Y %a' "$fg_dir/ours/readme.md")"
-assert_eq "what cannot be done there" "1 1 1" "$(for fg_what in "ln -s x $fg_dir/link" "chown 1:1 $fg_dir/ours" "touch $fg_dir/a:b"; do $fg_root $fg_what 2>&1 | grep -c "not permitted\|Invalid argument"; done | tr '\n' ' ' | sed 's/ $//')"
+# (the commands of Ubuntu 26.04 say "Permission denied" and "Invalid input" of the same two answers)
+assert_eq "what cannot be done there" "1 1 1" "$(for fg_what in "ln -s x $fg_dir/link" "chown 1:1 $fg_dir/ours" "touch $fg_dir/a:b"; do $fg_root $fg_what 2>&1 | grep -c "not permitted\|Invalid argument\|Permission denied\|Invalid input"; done | tr '\n' ' ' | sed 's/ $//')"
 if fg_calls=$(cat tests/fixtures/os/rawlib.omg <(tail -n +2 tests/folders/calls.omg)) && [ "$(uname -m)" = x86_64 ]; then
     echo "$fg_calls" > "$FG_W/calls.omg"
     "$OMG_NATIVE" --build --raw "$FG_W/calls.omg" "$FG_W/calls" > /dev/null 2>&1
