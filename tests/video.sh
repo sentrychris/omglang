@@ -133,9 +133,10 @@ assert_eq "omg --check finds nothing wrong" "" "$("$OMG_NATIVE" --check tests/vi
 # Its patents are free for whoever passes this text on, word for word.
 assert_eq "the licence of its patents lies beside it, unchanged" "661fb8e504744e95587b556b94a58343448300606a41bea8c7a9b97125696e61" \
     "$({ sha256sum < tools/video/AV1-PATENTS.txt 2> /dev/null || shasum -a 256 < tools/video/AV1-PATENTS.txt; } | cut -c 1-64)"
-assert_eq "nothing makes the player's loop slow" "" "$("$OMG_NATIVE" tests/video/certain.omg tools/apps/films/decode.omg squeeze 2>&1 | tr -d '\r')"
+assert_eq "nothing makes its busiest loops slow" "" "$("$OMG_NATIVE" tests/video/certain.omg tools/apps/films/decode.omg \
+    squeeze ring direction wiener bend bend_again settle few four four_upright quickly turned 2>&1 | tr -d '\r')"
 "$OMG_NATIVE" --build tests/video/av1_test.omg "$TMPDIR_TEST/av1_test" >/dev/null 2>&1
-assert_eq "films decode to the pictures dav1d gets, damaged ones end well (built)" "PASS: 13 films, 85 pictures" \
+assert_eq "films decode to the pictures dav1d gets, damaged ones end well (built)" "PASS: 13 films, 85 pictures, 17 of them left out" \
     "$("$TMPDIR_TEST/av1_test" tests/video/av1 2>&1 | tr -d '\r')"
 # The other ways to run a program are slower, so they do it at the same time.
 "$OMG_NATIVE" --vm tests/video/av1_test.omg tests/video/av1 --few 1 > "$TMPDIR_TEST/av1-vm.txt" 2>&1 &
