@@ -1,0 +1,720 @@
+;;;omg
+
+# tools/code/lang/rules.omg
+#
+# What can be known of a text without a language server: the outline of Markdown, JSON, YAML, INI, TOML, CSS, Makefiles, Dockerfiles and shell scripts,
+# found by simple rules, and the parts of Markdown and CSS that can be folded. Names and kinds are those that VS Code shows.
+
+import "../base/jsonc.omg" as jsonc
+
+alloc BIG := 5 << 20                   # bytes; more is not looked through
+alloc MOST := 5000                     # symbols that are shown, as "json.maxItemsComputed" has it
+
+proc node(name: String, detail: String, kind: String, range: [Int], selection: [Int]): Dict { return {name: name, detail: detail, kind: kind, range: range, selection: selection, kids: [], deprecated: false} }
+proc is_blank(c): Bool { return c == 32 or c == 9 }
+proc indent(b: Bytes): Int {
+    alloc i := 0
+    loop i < length(b) and is_blank(b[i]) { i += 1 }
+    return i
+}
+proc trimmed(b: Bytes, from: Int, to: Int): [Int] {
+    loop from < to and is_blank(b[from]) { from += 1 }
+    loop to > from and is_blank(b[to - 1]) { to -= 1 }
+    return [from, to]
+}
+proc part(b: Bytes, from: Int, to: Int): String { return bytes_to_string(b[from:to]) }
+# Put `s`, which is `level` deep, below the last one that is less deep. open: [[symbol, level], ...]
+proc hang(roots, open, s, level) {
+    loop length(open) > 0 and open[-1][1] >= level { list_pop(open) }
+    append(length(open) == 0 ? roots : open[-1][0].kids, s)
+    append(open, [s, level])
+    return none
+}
+# Those that are open reach down to the end of `line`.
+proc reach(open, level, model, line) {
+    for o in open { if o[1] >= level and line >= o[0].range[0] { o[0].range := [o[0].range[0], o[0].range[1], line, model.line_length(line)] } }
+    return none
+}
+
+# --- Markdown ----------------------------------------------------------------------------
+
+# [[level, line, last line of the heading itself, text], ...], and [first, last] of each block of code.
+proc headings(model): [List] {
+    alloc out := []
+    alloc fences := []
+    alloc fence := 0                   # its letter, when we are in one
+    alloc size := 0
+    alloc start := 0
+    alloc before := 0                  # bytes in the line before when it can be a heading with === or --- below it
+    alloc from := 0
+    alloc n := model.line_count()
+    if n > 0 and part(model.line(0), 0, model.line_length(0)) == "---" {
+        # YAML in front
+        for i in 1..n {
+            alloc l := model.line_text(i)
+            if l == "---" or l == "..." {
+                append(fences, [0, i])
+                from := i + 1
+                break
+            }
+        }
+    }
+    for i in from..n {
+        alloc b: Bytes := model.line(i)
+        alloc at := indent(b)
+        alloc end := length(b)
+        if fence != 0 {
+            alloc k := at
+            loop k < end and b[k] == fence { k += 1 }
+            if at < 4 and k - at >= size and trimmed(b, k, end)[0] >= end {
+                append(fences, [start, i])
+                fence := 0
+            }
+            before := 0
+            continue
+        }
+        if at >= end or at >= 4 {
+            if at >= end { before := 0 }
+            continue
+        }
+        alloc c := b[at]
+        if c == 96 or c == 126 {
+            alloc k2 := at
+            loop k2 < end and b[k2] == c { k2 += 1 }
+            if k2 - at >= 3 and (c == 126 or 96 not in b[k2:]) {
+                [fence, size, start] := [c, k2 - at, i]
+                before := 0
+                continue
+            }
+        }
+        if c == 35 {
+            alloc k3 := at
+            loop k3 < end and b[k3] == 35 { k3 += 1 }
+            if k3 - at <= 6 and (k3 == end or is_blank(b[k3])) {
+                alloc [a, z] := trimmed(b, k3, end)
+                alloc y := z
+                loop y > a and b[y - 1] == 35 { y -= 1 }
+                if y == a or is_blank(b[y - 1]) { z := trimmed(b, a, y)[1] }
+                append(out, [k3 - at, i, i, part(b, a, z)])
+                before := 0
+                continue
+            }
+        }
+        if (c == 61 or c == 45) and before > 0 {
+            alloc k4 := at
+            loop k4 < end and b[k4] == c { k4 += 1 }
+            if trimmed(b, k4, end)[0] >= end {
+                alloc l2: Bytes := model.line(i - 1)
+                alloc [a2, z2] := trimmed(l2, 0, length(l2))
+                append(out, [c == 61 ? 1 : 2, i - 1, i, part(l2, a2, z2)])
+                before := 0
+                continue
+            }
+        }
+        # a list, a quote or a table is no text that a line below makes a heading of
+        before := c == 62 or c == 124 or (c == 45 or c == 42 or c == 43) and at + 1 < end and is_blank(b[at + 1]) ? 0 : end
+    }
+    if fence != 0 { append(fences, [start, n - 1]) }
+    return [out, fences]
+}
+# The words of a heading, without what makes them bold, links or pictures.
+proc plain(s: String): String {
+    alloc out := ""
+    alloc i := 0
+    loop i < length(s) {
+        alloc c := s[i]
+        if c == "\\" and i + 1 < length(s) {
+            out += s[i + 1]
+            i += 2
+            continue
+        }
+        if c == "`" {
+            alloc n := i
+            loop n < length(s) and s[n] == "`" { n += 1 }
+            alloc end := str_find(s, s[i:n], n)
+            if end >= 0 {
+                out += s[n:end]
+                i := end + n - i
+                continue
+            }
+        }
+        if c == "[" or c == "!" and i + 1 < length(s) and s[i + 1] == "[" {
+            alloc from := c == "!" ? i + 2 : i + 1
+            alloc depth := 1
+            alloc j := from
+            loop j < length(s) and depth > 0 {
+                if s[j] == "[" { depth += 1 } elif s[j] == "]" { depth -= 1 }
+                j += 1
+            }
+            alloc close := j < length(s) and depth == 0 and s[j] == "(" ? str_find(s, ")", j) : (j < length(s) and depth == 0 and s[j] == "[" ? str_find(s, "]", j) : -1)
+            if close >= 0 {
+                out += plain(s[from:j - 1])
+                i := close + 1
+                continue
+            }
+        }
+        if c == "*" or c == "_" and (i == 0 or s[i - 1] == " " or i + 1 >= length(s) or s[i + 1] == " " or s[i + 1] == "_" or s[i - 1] == "_") {
+            i += 1
+            continue
+        }
+        out += c
+        i += 1
+    }
+    return out
+}
+proc markdown(model): [Dict] {
+    alloc roots := []
+    alloc open := []
+    alloc list := headings(model)[0]
+    alloc last := model.line_count() - 1
+    for i, h in list {
+        if i >= MOST { break }
+        # to the next one that is not deeper
+        alloc j := i + 1
+        loop j < length(list) and list[j][0] > h[0] { j += 1 }
+        alloc end := j < length(list) ? list[j][1] - 1 : last
+        alloc sharps := ""
+        for k in 0..h[0] { sharps += "#" }
+        hang(roots, open, node(sharps + " " + plain(h[3]), "", "string", [h[1], 0, end, model.line_length(end)], [h[1], 0, h[2], model.line_length(h[2])]), h[0])
+    }
+    return roots
+}
+# The mark of a list at `at`, "- " or "12. ": where the words behind it begin, or -1.
+proc after_mark(b: Bytes, at: Int): Int {
+    alloc k := at
+    if k < length(b) and (b[k] == 45 or b[k] == 42 or b[k] == 43) { k += 1 } else {
+        loop k < length(b) and b[k] >= 48 and b[k] <= 57 and k - at < 9 { k += 1 }
+        if k == at or k >= length(b) or b[k] != 46 and b[k] != 41 { return -1 }
+        k += 1
+    }
+    if k >= length(b) { return k + 1 }
+    if not is_blank(b[k]) { return -1 }
+    alloc j := k
+    loop j < length(b) and is_blank(b[j]) { j += 1 }
+    return j >= length(b) or j - k > 4 ? k + 1 : j
+}
+proc is_rule(b: Bytes, at: Int): Bool {
+    alloc c := b[at]
+    if c != 45 and c != 42 and c != 95 { return false }
+    alloc n := 0
+    for k in at..length(b) { if b[k] == c { n += 1 } elif not is_blank(b[k]) { return false } }
+    return n >= 3
+}
+# Headings with what is below them, blocks of code, points of lists, tables, HTML, and <!-- #region -->.
+proc markdown_folds(model): [Dict] {
+    alloc [list, fences] := headings(model)
+    alloc out := []
+    proc fold(a, z, kind) {
+        if z > a { append(out, {"from": a, "to": z, kind: kind}) }
+        return none
+    }
+    for i, h in list {
+        alloc j := i + 1
+        loop j < length(list) and list[j][0] > h[0] { j += 1 }
+        alloc end := j < length(list) ? list[j][1] - 1 : model.line_count() - 1
+        loop end > h[2] and indent(model.line(end)) >= model.line_length(end) { end -= 1 }
+        fold(h[1], end, "")
+    }
+    alloc items := []                  # [line, where its words begin]
+    alloc regions := []
+    alloc block := none                # [first line, what it is]: a table or HTML
+    alloc full := -1                   # the last line that is not blank
+    alloc blank := true                # was the line before blank?
+    alloc f := 0
+    alloc n := model.line_count()
+    alloc k := 0
+    if length(fences) > 0 and fences[0][0] == 0 and model.line_text(0) == "---" { k := fences[0][1] + 1 }
+    loop k < n {
+        alloc b: Bytes := model.line(k)
+        alloc at := indent(b)
+        if at >= length(b) {
+            if block != none { fold(block[0], full, "") }
+            block := none
+            blank := true
+            k += 1
+            continue
+        }
+        loop f < length(fences) and fences[f][0] < k { f += 1 }
+        alloc fence := f < length(fences) and fences[f][0] == k
+        alloc mark := is_rule(b, at) ? -1 : after_mark(b, at)
+        # a line that only goes on with the text of a point may stand further left
+        if blank or mark >= 0 or fence or b[at] == 35 or b[at] == 62 or is_rule(b, at) {
+            loop length(items) > 0 and at < items[-1][1] { fold(list_pop(items)[0], full, "") }
+        }
+        if mark >= 0 and (at < 4 or length(items) > 0) {
+            append(items, [k, mark])
+            loop mark < length(b) {
+                alloc more := after_mark(b, mark)
+                if more < 0 { break }
+                append(items, [k, more])
+                mark := more
+            }
+        }
+        if fence {
+            if block != none { fold(block[0], full, "") }
+            block := none
+            fold(k, fences[f][1], "")
+            full := fences[f][1]
+            k := full + 1
+            blank := false
+            continue
+        }
+        alloc t := bytes_to_string(b)
+        if str_find(t, "<!--") >= 0 and str_find(t, "#region") >= 0 { append(regions, k) } elif str_find(t, "<!--") >= 0 and str_find(t, "#endregion") >= 0 {
+            if length(regions) > 0 { fold(list_pop(regions), k, "region") }
+        } elif block == none and blank and b[at] == 60 and at + 1 < length(b) and (b[at + 1] == 33 or b[at + 1] == 47 or b[at + 1] >= 97 and b[at + 1] <= 122 or b[at + 1] >= 65 and b[at + 1] <= 90) and str_find(t, "://") < 0 { block := [k, "html"] } elif block == none and k + 1 < n and 124 in b and is_line_of_table(model.line(k + 1)) { block := [k, "table"] }
+        full := k
+        blank := false
+        k += 1
+    }
+    if block != none { fold(block[0], full, "") }
+    loop length(items) > 0 { fold(list_pop(items)[0], full, "") }
+    return out
+}
+proc is_line_of_table(b: Bytes): Bool {
+    alloc dashes := false
+    alloc bars := false
+    for c in b { if c == 45 { dashes := true } elif c == 124 { bars := true } elif c != 58 and not is_blank(c) { return false } }
+    return dashes and bars
+}
+
+# --- JSON ----------------------------------------------------------------------------------
+
+proc kind_of(v): String {
+    alloc t := type_of(v)
+    return t == 6 ? "module" : (t == 5 ? "array" : (t == 4 ? "string" : (t == 1 ? "boolean" : (v == none ? "variable" : "number"))))
+}
+proc detail_of(n): String {
+    if type_of(n.value) == 6 { return length(n.kids) == 0 ? "{}" : "" }
+    if type_of(n.value) == 5 { return length(n.kids) == 0 ? "[]" : "" }
+    return n.value == none ? "null" : (type_of(n.value) == 1 ? (n.value ? "true" : "false") : f"{n.value}")
+}
+proc json_of(model): [Dict] {
+    alloc tree := jsonc.read(model.bytes()).tree
+    alloc left := MOST
+    proc range(a, b) { return [*model.place(a), *model.place(b)] }
+    proc walk(n) {
+        alloc out := []
+        if n == none { return out }
+        if type_of(n.value) == 6 {
+            for k in n.kids {
+                if k.node == none { continue }
+                if left <= 0 { break }
+                left -= 1
+                alloc s := node(blank_name(k.key), detail_of(k.node), kind_of(k.node.value), range(k.key_from, k.node.to), range(k.key_from, k.key_to))
+                s.kids := walk(k.node)
+                append(out, s)
+            }
+        } elif type_of(n.value) == 5 {
+            for i, v in n.kids {
+                if left <= 0 { break }
+                left -= 1
+                alloc r := range(v["from"], v["to"])
+                alloc s2 := node(i + "", "", kind_of(v.value), r, r)
+                s2.kids := walk(v)
+                append(out, s2)
+            }
+        }
+        return out
+    }
+    return walk(tree)
+}
+proc blank_name(key: String): String {
+    for c in key { if c != " " and c != "\t" { return key } }
+    return f"\"{key}\""
+}
+
+# --- by the indentation: YAML ----------------------------------------------------------------
+
+proc yaml(model): [Dict] {
+    alloc roots := []
+    alloc open := []
+    alloc text := -1                   # deeper lines than this belong to a text ("key: |")
+    alloc counts := {}                 # how many "- " a list has had, by its depth
+    alloc full := 0
+    for i in 0..model.line_count() {
+        alloc b: Bytes := model.line(i)
+        alloc at := indent(b)
+        alloc end := length(b)
+        if at >= end or b[at] == 35 { continue }
+        if text >= 0 {
+            if at > text { full := i  continue }
+            text := -1
+        }
+        if at == 0 and end >= 3 and (part(b, 0, 3) == "---" or part(b, 0, 3) == "...") {
+            loop length(open) > 0 { ended(model, open, 0, full) }
+            continue
+        }
+        alloc level := at
+        alloc first := true
+        loop true {
+            # "- " begins one of a list, and what follows is deeper
+            if b[level] == 45 and (level + 1 >= end or is_blank(b[level + 1])) {
+                loop length(open) > 0 and open[-1][1] > level or length(open) > 0 and open[-1][1] == level and open[-1][2] { ended(model, open, open[-1][1], full) }
+                alloc host := length(open) == 0 ? none : open[-1][0]
+                alloc list := host == none ? roots : host.kids
+                alloc s := node(length(list) + "", "", "module", [i, level, i, end], [i, level, i, end])
+                append(list, s)
+                append(open, [s, level, true])
+                alloc next := level + 1
+                loop next < end and is_blank(b[next]) { next += 1 }
+                if next < end {
+                    s.range := [i, next, i, end]
+                    s.selection := s.range
+                }
+                if next >= end or b[next] == 35 { break }
+                if not (key_end(b, next, end) > 0 or b[next] == 45 and next + 1 < end and is_blank(b[next + 1])) {
+                    s.kind := "string"
+                    break
+                }
+                level := next
+                continue
+            }
+            alloc colon := key_end(b, level, end)
+            if colon < 0 { break }
+            loop length(open) > 0 and (open[-1][1] > level or open[-1][1] == level and not open[-1][2]) { ended(model, open, open[-1][1], full) }
+            alloc name := unquoted(part(b, level, colon))
+            alloc value := value_in(b, colon + 1, end)
+            alloc s2 := node(name, value, value == "" ? "module" : "string", [i, level, i, end], [i, level, i, colon])
+            alloc quoted := part(b, trimmed(b, colon + 1, end)[0], end)[:1] in ["\"", "'"]
+            if value != "" and not quoted {
+                if value[0] == "|" or value[0] == ">" { text := at } elif value[0] == "[" { s2.kind := "array" } elif value[0] == "{" { s2.kind := "module" } elif value == "true" or value == "false" { s2.kind := "boolean" } elif is_number(value) { s2.kind := "number" }
+            }
+            append(length(open) == 0 ? roots : open[-1][0].kids, s2)
+            append(open, [s2, level, false])
+            break
+        }
+        full := i
+    }
+    loop length(open) > 0 { ended(model, open, 0, full) }
+    return roots
+}
+# The last one that is open ends with `line`.
+proc ended(model, open, level, line) {
+    alloc s := list_pop(open)[0]
+    if line > s.range[0] { s.range := [s.range[0], s.range[1], line, model.line_length(line)] }
+    if s.kind == "module" and length(s.kids) > 0 and s.kids[0].name == "0" { s.kind := "array" }
+    return none
+}
+proc is_number(s: String): Bool {
+    try {
+        float(s)
+        return true
+    } except { return false }
+}
+# Where the ":" behind a key is, or -1.
+proc key_end(b: Bytes, from: Int, end: Int): Int {
+    alloc i := from
+    if i < end and (b[i] == 34 or b[i] == 39) {
+        alloc q := b[i]
+        i += 1
+        loop i < end and b[i] != q { i += b[i] == 92 and q == 34 ? 2 : 1 }
+        i += 1
+        loop i < end and is_blank(b[i]) { i += 1 }
+        return i < end and b[i] == 58 and (i + 1 >= end or is_blank(b[i + 1])) ? i : -1
+    }
+    if i < end and b[i] in [91, 123, 124, 62, 38, 42, 33, 37, 64, 96] and b[i] != 42 and b[i] != 38 { return -1 }
+    loop i < end {
+        if b[i] == 58 and (i + 1 >= end or is_blank(b[i + 1])) { return i }
+        if b[i] == 35 and i > from and is_blank(b[i - 1]) { return -1 }
+        i += 1
+    }
+    return -1
+}
+proc value_in(b: Bytes, from: Int, end: Int): String {
+    alloc i := from
+    loop i < end and is_blank(b[i]) { i += 1 }
+    if i >= end or b[i] == 35 { return "" }
+    if b[i] == 34 or b[i] == 39 {
+        alloc j := i + 1
+        loop j < end and b[j] != b[i] { j += 1 }
+        return part(b, i + 1, j)
+    }
+    alloc j2 := i
+    loop j2 < end and not (b[j2] == 35 and is_blank(b[j2 - 1])) { j2 += 1 }
+    alloc [a, z] := trimmed(b, i, j2)
+    return part(b, a, z)
+}
+proc unquoted(s: String): String {
+    loop length(s) > 0 and (s[-1] == " " or s[-1] == "\t") { s := s[:-1] }
+    return length(s) >= 2 and (s[0] == "\"" or s[0] == "'") and s[-1] == s[0] ? s[1:-1] : s
+}
+
+# --- INI, TOML, properties --------------------------------------------------------------------
+
+proc ini(model): [Dict] {
+    alloc roots := []
+    alloc section := none
+    alloc last := 0
+    alloc quote := ""
+    for i in 0..model.line_count() {
+        alloc b: Bytes := model.line(i)
+        alloc [at, end] := trimmed(b, 0, length(b))
+        if at >= end { continue }
+        if quote != "" {
+            last := i
+            if str_find(part(b, at, end), quote) >= 0 { quote := "" }
+            continue
+        }
+        if b[at] == 35 or b[at] == 59 { continue }
+        if b[at] == 91 {
+            alloc close := end - 1
+            loop close > at and b[close] != 93 { close -= 1 }
+            if close <= at { continue }
+            if section != none { section.range := [*section.range[:2], last, model.line_length(last)] }
+            alloc from := at
+            loop from < close and b[from] == 91 { from += 1 }
+            loop close > from and b[close - 1] == 93 { close -= 1 }
+            section := node(part(b, from, close), "", "module", [i, at, i, length(b)], [i, at, i, end])
+            append(roots, section)
+            last := i
+            continue
+        }
+        alloc eq := at
+        loop eq < end and b[eq] != 61 and not (b[eq] == 58 and model.language != "toml") { eq += 1 }
+        if eq >= end { continue }
+        alloc [a, z] := trimmed(b, at, eq)
+        alloc value := part(b, trimmed(b, eq + 1, end)[0], end)
+        for q in ["\"\"\"", "'''"] { if value[:3] == q and str_find(value, q, 3) < 0 { quote := q } }
+        append(section == none ? roots : section.kids, node(unquoted(part(b, a, z)), value, "key", [i, at, i, end], [i, a, i, z]))
+        last := i
+    }
+    if section != none { section.range := [*section.range[:2], last, model.line_length(last)] }
+    return roots
+}
+
+# --- CSS, SCSS, Less ---------------------------------------------------------------------------
+
+proc css(model): [Dict] {
+    alloc b: Bytes := model.bytes()
+    alloc n := length(b)
+    alloc roots := []
+    alloc open := []                   # [symbols of this block, the list it is in], one for each "{"
+    alloc from := 0                    # where the words before "{" begin
+    alloc i := 0
+    proc range(a, z) { return [*model.place(a), *model.place(z)] }
+    proc here() {
+        for k in 0..length(open) {
+            alloc o := open[length(open) - 1 - k]
+            if length(o) > 0 { return o[-1].kids }
+        }
+        return roots
+    }
+    loop i < n {
+        alloc c := b[i]
+        if c == 47 and i + 1 < n and b[i + 1] == 42 {
+            alloc start := i
+            i += 2
+            loop i + 1 < n and not (b[i] == 42 and b[i + 1] == 47) { i += 1 }
+            i += 2
+            if word_before(b, from, start) == "" { from := i }
+            continue
+        }
+        if c == 47 and i + 1 < n and b[i + 1] == 47 and model.language != "css" {
+            alloc start2 := i
+            loop i < n and b[i] != 10 { i += 1 }
+            if word_before(b, from, start2) == "" { from := i }
+            continue
+        }
+        if c == 34 or c == 39 {
+            i += 1
+            loop i < n and b[i] != c and b[i] != 10 { i += b[i] == 92 ? 2 : 1 }
+            i += 1
+            continue
+        }
+        if c == 35 and i + 1 < n and b[i + 1] == 123 {
+            # #{...} of SCSS is a part of a name
+            loop i < n and b[i] != 125 { i += 1 }
+            i += 1
+            continue
+        }
+        if c == 40 {
+            alloc depth := 0
+            loop i < n {
+                if b[i] == 40 { depth += 1 } elif b[i] == 41 { depth -= 1 }
+                i += 1
+                if depth <= 0 { break }
+            }
+            continue
+        }
+        if c == 59 {
+            alloc [a, z] := around(b, from, i)
+            if a < z and (b[a] == 36 or b[a] == 64) {
+                alloc k := a
+                loop k < z and b[k] != 58 and b[k] != 40 and b[k] > 32 { k += 1 }
+                if k < z and (b[k] == 58 or b[k] <= 32 and b[around(b, k, z)[0]] == 58) { append(here(), node(part(b, a, k), "", "variable", range(a, z), range(a, k))) }
+            }
+            from := i + 1
+        } elif c == 123 {
+            alloc [a2, z2] := around(b, from, i)
+            alloc made := []
+            if a2 < z2 {
+                alloc says := part(b, a2, z2)
+                alloc kind := "class"
+                if says[0] == "@" {
+                    # only these are shown, as in VS Code
+                    alloc name := says
+                    alloc at := a2             # where what it is called begins
+                    loop at < z2 and b[at] > 32 { at += 1 }
+                    if says[:6] == "@media" { kind := "module" } elif model.language == "less" and says[-1] == ":" {
+                        kind := "variable"
+                        name := says[:-1]
+                        at := a2
+                    } elif says[:7] == "@mixin " {
+                        kind := "method"
+                        name := head(says[7:])
+                    } elif says[:10] == "@function " {
+                        kind := "function"
+                        name := head(says[10:])
+                    } elif says[:11] != "@keyframes " and says[:10] != "@font-face" { name := "" }
+                    alloc from2 := around(b, at, z2)[0]
+                    if name != "" { made := [node(one_line(name), "", kind, range(a2, z2), range(from2, kind == "module" or kind == "class" ? z2 : from2 + length(string_bytes(name))))] }
+                } else {
+                    alloc paren := str_find(says, "(")
+                    if says[:2] == "--" { a2 := z2 } elif model.language == "less" and paren > 1 and (says[0] == "." or says[0] == "#") and says[-1] == ")" and str_find(says[:paren], " ") < 0 and str_find(says[:paren], ":") < 0 {
+                        made := [node(says[:paren], "", "method", range(a2, z2), range(a2, a2 + length(string_bytes(says[:paren]))))]
+                        a2 := z2
+                    }
+                    # one for each selector, with what is in the block below the first... as the block belongs to all, they share its symbols
+                    alloc s0 := a2
+                    alloc deep := 0
+                    for k2 in a2..=z2 {
+                        if k2 < z2 and (b[k2] == 40 or b[k2] == 91) { deep += 1 }
+                        if k2 < z2 and (b[k2] == 41 or b[k2] == 93) { deep -= 1 }
+                        if k2 == z2 or b[k2] == 44 and deep == 0 {
+                            alloc [p, q] := around(b, s0, k2)
+                            if p < q { append(made, node(one_line(part(b, p, q)), "", kind, range(p, z2), range(p, q))) }
+                            s0 := k2 + 1
+                        }
+                    }
+                }
+            }
+            alloc where := here()
+            if length(open) > 0 and length(open[-1]) > 0 and open[-1][-1].name[:11] == "@keyframes " { made := [] }
+            for m in made { append(where, m) }
+            append(open, made)
+            from := i + 1
+        } elif c == 125 {
+            if length(open) > 0 {
+                alloc made2 := list_pop(open)
+                for m2 in made2 { m2.range := [*m2.range[:2], *model.place(i + 1)] }
+            }
+            from := i + 1
+        }
+        i += 1
+    }
+    for o2 in open { for m3 in o2 { m3.range := [*m3.range[:2], *model.end()] } }
+    return roots
+}
+proc around(b: Bytes, from: Int, to: Int): [Int] {
+    loop from < to and b[from] <= 32 { from += 1 }
+    loop to > from and b[to - 1] <= 32 { to -= 1 }
+    return [from, to]
+}
+proc word_before(b, from, to): String {
+    alloc [a, z] := around(b, from, to)
+    return part(b, a, z)
+}
+proc head(s: String): String {
+    alloc at := str_find(s, "(")
+    return unquoted(at < 0 ? s : s[:at])
+}
+proc one_line(s: String): String {
+    alloc out := ""
+    for c in s {
+        alloc blank := c == "\n" or c == "\t" or c == " " or c == "\r"
+        if blank and (out == "" or out[-1] == " ") { continue }
+        out += blank ? " " : c
+    }
+    return out
+}
+
+# --- line by line: Makefiles, Dockerfiles, shell scripts ------------------------------------------
+
+proc makefile(model): [Dict] {
+    alloc out := []
+    for i in 0..model.line_count() {
+        alloc b: Bytes := model.line(i)
+        alloc end := length(b)
+        if end == 0 or b[0] == 9 or b[0] == 32 or b[0] == 35 {
+            if length(out) > 0 and end > 0 and b[0] == 9 and out[-1].kind == "function" { out[-1].range := [*out[-1].range[:2], i, end] }
+            continue
+        }
+        alloc k := 0
+        loop k < end and b[k] != 58 and b[k] != 61 { k += 1 }
+        if k >= end { continue }
+        if b[k] == 58 and (k + 1 >= end or b[k + 1] != 61 and not (b[k + 1] == 58 and k + 2 < end and b[k + 2] == 61)) {
+            alloc name := part(b, 0, trimmed(b, 0, k)[1])
+            if name[:1] == "." and name[:6] != ".PHONY" or name == ".PHONY" { continue }
+            append(out, node(name, "", "function", [i, 0, i, end], [i, 0, i, k]))
+        } else {
+            loop k > 0 and b[k - 1] in [32, 9, 63, 43, 58, 33] { k -= 1 }
+            append(out, node(part(b, 0, k), "", "variable", [i, 0, i, end], [i, 0, i, k]))
+        }
+    }
+    return out
+}
+proc dockerfile(model): [Dict] {
+    alloc out := []
+    alloc stage := none
+    alloc last := 0
+    for i in 0..model.line_count() {
+        alloc t := model.line_text(i)
+        alloc at := indent(model.line(i))
+        alloc word := t[at:at + 5]
+        if length(t) > at { last := i }
+        if word == "FROM " or word == "from " {
+            alloc name := t[at + 5:]
+            alloc says := str_find(name, " AS ") >= 0 ? str_find(name, " AS ") : str_find(name, " as ")
+            stage := says >= 0 ? node(name[says + 4:], name[:says], "class", [i, 0, i, model.line_length(i)], [i, at, i, model.line_length(i)]) : node(name, "", "class", [i, 0, i, model.line_length(i)], [i, at, i, model.line_length(i)])
+            append(out, stage)
+        } elif stage != none { stage.range := [*stage.range[:2], last, model.line_length(last)] }
+    }
+    return out
+}
+proc shell(model): [Dict] {
+    alloc out := []
+    alloc open := none
+    for i in 0..model.line_count() {
+        alloc b: Bytes := model.line(i)
+        alloc end := length(b)
+        if open != none and end > 0 and b[0] == 125 {
+            open.range := [*open.range[:2], i, end]
+            open := none
+            continue
+        }
+        alloc at := indent(b)
+        alloc k := at
+        alloc with_word := false
+        if part(b, at, at + 9) == "function " {
+            with_word := true
+            k := trimmed(b, at + 9, end)[0]
+        }
+        alloc from := k
+        loop k < end and (b[k] >= 97 and b[k] <= 122 or b[k] >= 65 and b[k] <= 90 or b[k] >= 48 and b[k] <= 58 or b[k] == 95 or b[k] == 45 or b[k] == 46) { k += 1 }
+        if k == from { continue }
+        alloc p := trimmed(b, k, end)[0]
+        if not with_word and not (p + 1 < end and b[p] == 40 and trimmed(b, p + 1, end)[0] < end and b[trimmed(b, p + 1, end)[0]] == 41) { continue }
+        alloc s := node(part(b, from, k), "", "function", [i, at, i, end], [i, from, i, k])
+        append(out, s)
+        if at == 0 and 125 not in b { open := s }
+    }
+    return out
+}
+
+alloc OUTLINES := {
+    markdown: markdown, json: json_of, jsonc: json_of, jsonl: json_of, yaml: yaml, dockercompose: yaml, ini: ini, properties: ini, toml: ini, css: css, scss: css, less: css, makefile: makefile, dockerfile: dockerfile, shellscript: shell
+}
+proc start(wb) {
+    for id, fn in OUTLINES {
+        wb.languages.provide("symbols", id, {name: "rules", applies: proc(model) { return model.buffer.size <= BIG }, ask: proc(model, how, give) {
+            give(fn(model))
+            return none
+        }})
+    }
+    wb.languages.provide("folding", "markdown", {name: "rules", applies: proc(model) { return model.buffer.size <= BIG }, ask: proc(model, how, give) {
+        give(markdown_folds(model))
+        return none
+    }})
+    return none
+}
