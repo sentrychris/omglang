@@ -14,6 +14,9 @@
 #     {do: "accounts"}                 there is another account, or one less
 #     {do: "make", id, kind, name, color}       a new calendar ("calendars") or address book
 #                                      ("contacts") with that account
+#     {do: "busy", n, id, me, people, from, to}     when have these people no time? It asks the server
+#                                      of that account, see others(). The answer goes to the one who
+#                                      asks: {busy: {n, kind, why, people: {ADDRESS: [{from, to, sure}]}}}
 #     {do: "end"}
 # What it says to all who listen:
 #     {works: true | false, state: {id: {when, kind, why, ...}}}
@@ -23,7 +26,8 @@
 # The servers are spoken to by a second program (`omg-agenda --fetch`), which gets the passwords
 # through a pipe. So a server that takes its time does not hold up a reminder, and what comes
 # from outside is read by a program that ends right after it. The windows have the same for an
-# account that is only tried: `omg-agenda --try`, see attempt().
+# account that is only tried: `omg-agenda --try`, see attempt(). The times of others are asked
+# for by one more, `omg-agenda --busy`.
 
 import "../desktop/notify.omg" as notify
 import "../keys/ask.omg" as keys
@@ -33,9 +37,11 @@ import "../lib/talk.omg" as talk
 import "../lib/utf8.omg" as utf8
 import "accounts.omg" as accounts
 import "almanac.omg" as almanac
+import "busy.omg" as busy
 import "dav.omg" as dav
 import "event.omg" as event
 import "ical.omg" as ical
+import "invite.omg" as invite
 import "store.omg" as store
 import "sync.omg" as sync
 import "task.omg" as task
@@ -56,6 +62,9 @@ alloc ALIVE := 10_000                  # ms after which that one says that it is
 alloc LOOK := 15_000                   # ms between looks at the calendars on the disk
 alloc AHEAD := 3600_000                # ms for which reminders are worked out at once
 alloc LATE := 86_400_000               # ms after which nobody wants to be reminded any more
+alloc PATIENCE := 60_000               # ms that a question for the times of others may take,
+alloc ASKS := 4                        # how many of those there are at once,
+alloc PEOPLE := 40                     # and for how many people the server is asked at once
 alloc MOST_LATE := 4                   # reminders that were missed, before they become one
 
 proc place() {
@@ -98,6 +107,8 @@ class Service {
         self.makes := []                   # what is to be made on the servers
         self.shelves := {}
         self.books := {}                   # address books with an account -> when their folders were changed
+        self.again := {}                   # what came up while a server was asked: id -> "soon" or "now"
+        self.asks := []                    # who wants to know the times of others: [{n, talk, c}], c as `child`
         self.births := []                  # who has a birthday, when there are reminders of them
         self.cards := none                 # what the address books were like then
         self.before := []                  # and those reminders, in seconds before the day
@@ -246,6 +257,13 @@ class Service {
     proc soon(id) {
         alloc at := clock_ms() + SOON
         if not has_key(self.next, id) or self.next[id] > at { self.next[id] := at }
+        if self.child != none and not has_key(self.again, id) { self.again[id] := "soon" }
+        return none
+    }
+    # Somebody waits for it. The one who asks the servers now has not heard of it.
+    proc at_once(id) {
+        self.next[id] := clock_ms()
+        if self.child != none { self.again[id] := "now" }
         return none
     }
     # What has to be asked now: [{id, ...}] as fetch() wants it.
@@ -296,15 +314,47 @@ class Service {
     }
     proc start(job) {
         self.job := job
-        alloc p := process_start([*self.me, "--fetch"], {stdin: "pipe", stdout: "pipe", stderr: "null", env: {OMG_LANGUAGE: say.now.code}})
+        for j in job { dict_delete(self.again, name_of(j)) }
+        self.child := self.second("--fetch", job)
+        self.tell()
+        return none
+    }
+    proc second(word, job) {
+        alloc p := process_start([*self.me, word], {stdin: "pipe", stdout: "pipe", stderr: "null", env: {OMG_LANGUAGE: say.now.code}})
         try {
             alloc b := string_bytes(json.stringify(job) + "\n")
             alloc at := 0
             loop at < length(b) { at += tcp_write(p.stdin, b, at) }
         } except e { }
         tcp_close(p.stdin)
-        self.child := {p: p, t: talk.Talk(p.stdout), heard: clock_ms()}
-        self.tell()
+        return {p: p, t: talk.Talk(p.stdout), heard: clock_ms()}
+    }
+
+    # --- the times of others ---
+
+    proc ask_others(m, t) {
+        proc no(kind, why) { return t.say({busy: {n: m.n, kind: kind, why: why, people: {}}}) }
+        alloc a := none
+        try { a := accounts.one(m.id) } except e { }
+        if a == none { return no("DavServer", say.of("there is no such account")) }
+        alloc password := has_key(self.passwords, a.id) ? self.passwords[a.id] : keys.get(accounts.key(a.id))
+        if password == none { return no("Password", say.fill("the password for {1} is missing", [a.name])) }
+        if length(self.asks) >= ASKS { return no("DavLine", say.of("too much is asked at once")) }
+        append(self.asks, {n: m.n, talk: t, c: self.second("--busy", {account: a, password: password, me: m.me, people: m.people, from: m.from, to: m.to})})
+        return none
+    }
+    proc hear_others() {
+        for x in self.asks {
+            alloc said := x.c.t.hear()
+            alloc late := clock_ms() - x.c.heard > PATIENCE
+            if said == [] and not late { continue }
+            alloc r := said != none and said != [] ? said[0] : {kind: "DavLine", why: late ? say.of("the server does not answer") : say.of("the program omg-agenda has ended unexpectedly"), people: {}}
+            x.talk.say({busy: {n: x.n, kind: r.kind, why: r.why, people: r.people}})
+            if late { try { process_stop(x.c.p.process, true) } except e { } }
+            try { process_wait(x.c.p.process, 2000) } except e { }
+            x.c.t.close()
+        }
+        self.asks := [x for x in self.asks if x.c.t.h != none]
         return none
     }
     proc tell() {
@@ -321,7 +371,9 @@ class Service {
         for r in said ?? [] {
             if has_key(r, "alive") { continue }
             self.job := [j for j in self.job if name_of(j) != r.id]
-            self.next[r.id] := clock_ms() + (r.kind == "DavLine" ? AGAIN : r.feed ? FEEDS : ROUND)
+            alloc wish := has_key(self.again, r.id) ? self.again[r.id] : ""
+            dict_delete(self.again, r.id)
+            self.next[r.id] := clock_ms() + (wish == "now" ? 0 : wish == "soon" and r.kind == "" ? SOON : r.kind == "DavLine" ? AGAIN : r.feed ? FEEDS : ROUND)
             self.set_state(r.id, {kind: r.kind, why: r.why, strange: r.strange, trouble: r.trouble})
             if r.kind != "" and has_key(self.found, r.id) { dict_delete(self.found, r.id) }
             self.looked := none
@@ -341,10 +393,12 @@ class Service {
         return none
     }
 
-    proc hear(m) {
+    # `t` is the talk with the one who says it.
+    proc hear(m, t) {
         match m["do"] {
+            case "busy" { self.ask_others(m, t) }
             case "now" {
-                for id in has_key(m, "id") ? [m.id] : dict_keys(self.next) { self.next[id] := clock_ms() }
+                for id in has_key(m, "id") ? [m.id] : dict_keys(self.next) { self.at_once(id) }
                 self.looked := none
             }
             case "changed" {
@@ -354,15 +408,15 @@ class Service {
             case "accounts" {
                 self.looked := none
                 self.found := {}
-                for a in accounts.all() { self.next[a.id] := clock_ms() }
+                for a in accounts.all() { self.at_once(a.id) }
             }
             case "make" {
                 append(self.makes, {id: m.id, kind: m.kind, name: m.name, color: m.color})
-                self.next[m.id] := clock_ms()
+                self.at_once(m.id)
             }
             case "password" {
                 self.passwords[m.id] := m.password
-                self.next[m.id] := clock_ms()
+                self.at_once(m.id)
                 if has_key(self.told, m.id) { dict_delete(self.told, m.id) }
             }
             case "end" { self.over := true }
@@ -379,9 +433,10 @@ class Service {
             t.say(self.news())
             append(self.talks, t)
         }
-        for t in self.talks { for m in t.hear() ?? [] { if type_of(m) == type_of({}) and has_key(m, "do") { try { self.hear(m) } except e: KeyError { } } } }
+        for t in self.talks { for m in t.hear() ?? [] { if type_of(m) == type_of({}) and has_key(m, "do") { try { self.hear(m, t) } except e: KeyError { } } } }
         self.talks := [t for t in self.talks if t.h != none]
         if self.child != none { self.hear_child() }
+        self.hear_others()
         self.look()
         self.remind()
         if self.child == none {
@@ -409,11 +464,11 @@ class Service {
                 alloc rest := self.turn()
                 if self.over { break }
                 # one that has gone while we spoke to it has no line any more
-                tcp_poll([self.door, *[t.h for t in self.talks if t.h != none], *(self.child == none or self.child.t.h == none ? [] : [self.child.t.h])], [], rest)
+                tcp_poll([self.door, *[t.h for t in self.talks if t.h != none], *(self.child == none or self.child.t.h == none ? [] : [self.child.t.h]), *[x.c.t.h for x in self.asks]], [], self.asks != [] and rest > 2000 ? 2000 : rest)
             }
         } finally {
             self.remember()
-            if self.child != none { try { process_stop(self.child.p.process, true) } except e { } }
+            for c in [*(self.child == none ? [] : [self.child]), *[x.c for x in self.asks]] { try { process_stop(c.p.process, true) } except e { } }
             talk.shut_door(self.door, place())
         }
         return none
@@ -517,6 +572,33 @@ proc make(d, account, m) {
     alloc name := list_join([f"{x:02x}" for x in random_bytes(8)], "")
     d.make(home + (str.ends_with(home, "/") ? "" : "/") + name + "/", m.kind, m.name, m.color)
     return none
+}
+
+# When do others have no time? `what` is {account, password, me, people, from, to}. Returns {kind,
+# why, people: {address: [{from, to, sure}]}}. Of whom the server knows nothing there is nothing
+# in it: that is something else than having time.
+proc others(what) {
+    alloc r := {kind: "", why: "", people: {}}
+    alloc d := dav.Dav({user: what.account.user, password: what.password, wait: has_key(what, "wait") ? what.wait : 20000})
+    try {
+        alloc box := d.outbox(what.account.address)
+        if box == none { return {**r, kind: "DavServer", why: say.fill("the server of {1} does not say when others have time", [what.account.name])} }
+        # it answers only to somebody whom it knows
+        alloc mine := [a for a in [invite.address_of(x) for x in box.me] if a != ""]
+        alloc me := what.me in mine or mine == [] ? what.me : mine[0]
+        for at in 0..(length(what.people) + PEOPLE - 1) // PEOPLE {
+            alloc some := what.people[at * PEOPLE:(at + 1) * PEOPLE]
+            for x in d.post(box.url, busy.question(me, some, what.from, what.to)) {
+                alloc who := invite.address_of(x.address)
+                if x.status[:1] != "2" or x.text == "" or not (who in some) { continue }
+                try { r.people[who] := busy.read(ical.read(x.text), what.from, what.to) } except e { }
+            }
+        }
+    } except e {
+        r.kind := sync.kind_of(e)
+        r.why := sync.why(e)
+    }
+    return r
 }
 
 # Is this a server with calendars, and does it take the password? `what` is {address, user,

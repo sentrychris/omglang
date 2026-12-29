@@ -33,7 +33,7 @@ console disk. It does not exercise account creation.
 - Signed and encrypted mails with somebody who uses Thunderbird or Outlook. GnuPG and openssl
   have read them and written some.
 - [The calendar and the contacts](../../tools/calendar/README.md) with an account of a real provider, with invitations from and to Outlook
-  and Google, and in step with a telephone. Radicale, Xandikos and SabreDAV were on the same machine.
+  and Google, and in step with a telephone. Radicale, Xandikos and SabreDAV were on the same machine. Its pages on real paper.
 - `git daemon` in a network that strangers reach. Broken, slow and very many requests
   were tried on one computer.
 - The login, `admin` and the locked screen by an attacker from outside. Two
@@ -174,6 +174,10 @@ console disk. It does not exercise account creation.
   text than that (`tests/calendar/server.py --without etag`).
 - `--check` does not see that a widget has no attribute of a name, or that an attribute hides a method.
   Both fail only when the line runs, so every dialog has a test that opens it.
+- SabreDAV answers when others have time only if one user may see that another one is there. By default it hides them:
+  the principals need a `getACL` with `{DAV:}read` for `{DAV:}authenticated`.
+- What comes up while `omg-agenda` talks to a server is noted (`again` in `service.omg`): the end of that talk
+  sets the time for the next one, and forgot it once.
 
 **Commands**
 - Compare after every change: `tests/unix/compare.py` makes up calls and asks
