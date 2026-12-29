@@ -52,7 +52,9 @@ number that the file system of OMG OS takes by chance.
    bin/omg scripts/release-notes.omg CHANGELOG.md X.Y.Z
    ```
 
-3. **Merge** both, and wait until CI has passed on `main`.
+3. **Merge** both, and wait until CI has passed on `main`. That takes a minute when the pull
+   request was tested with the same files
+   ([ADR 57](../adr/0057-files-are-tested-once.md)).
 4. **Dry run.** Start the Release workflow by hand on `main` (Actions,
    Release, Run workflow). It does everything except publish, shows the
    notes and keeps the files for a week.

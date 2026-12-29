@@ -160,7 +160,7 @@ in the pull request. The Speed workflow compares `bin/` with the one on
 `main` there too, and warns about what got more than a tenth slower or
 larger: read it before you merge.
 
-Suites, run as `tests/run.sh NAME...`. A full run takes about four
+Suites, run as `tests/run.sh NAME...`. A full run takes about ten
 minutes on four processors: suites run beside each other, except
 `conformance`, `parity`, `bench` and `rebuild`, which run after the rest
 because the first two use every processor themselves, `bench` measures,
