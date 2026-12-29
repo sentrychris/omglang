@@ -1,9 +1,14 @@
 #!/bin/bash
-# Machine code for macOS on Apple's processors, on Linux: the language's tests, those
-# of programs that start others, and omg itself, in a stand-in for macOS
-# (tests/macos/machrun.c). It needs a C compiler for 64-bit ARM, and on other
-# processors qemu-aarch64. On a Mac check the signature and exercise the
-# profiler against real system libraries.
+# Machine code for macOS, for Apple's processors and for Intel's, on Linux: the
+# language's tests, those of programs that start others, and omg itself, in a
+# stand-in for macOS (tests/macos/machrun.c). On x86-64 it runs programs for Intel's
+# processors as they are and those for Apple's in qemu-aarch64, which needs a C
+# compiler for 64-bit ARM; on 64-bit ARM only the latter. On a Mac all other suites
+# run such programs, so there only the signature is looked at, which only macOS can
+# do, what the other suites do not run (a program for the other processor), and the
+# profiler with real libraries of the system.
+#
+# MAC_ONLY=macos-x64 or macos-arm64: only that.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -13,16 +18,17 @@ cd "$REPO_ROOT"
 section "Machine code for macOS"
 
 MAC_W="$TMPDIR_TEST/macos"
+MAC_D="$MAC_W"
 mkdir -p "$MAC_W"
-mac_build() { "$OMG_NATIVE" --build "$1" "$2" --target macos-arm64; }
+mac_build() { "$OMG_NATIVE" --build "$1" "$2" --target "$MAC_TARGET"; }
 
 # Use the real profiler on a Mac. In the stand-in only the profiled
 # process needs the emulator, so start it from the host's profile.watch.
 mac_profile() {
     local code out kind=-shared
     if [ "$(uname -s)" = Darwin ]; then kind=-dynamiclib; fi
-    if ! "$mac_cc" "$kind" -fPIC tests/macos/profile.S -o "$MAC_W/lib.dylib" > "$MAC_W/log" 2>&1; then
-        fail "the library that borrows x20 builds" "$(cat "$MAC_W/log")"
+    if ! "$mac_cc" "$kind" -fPIC tests/macos/profile.S -o "$MAC_D/lib.dylib" > "$MAC_W/log" 2>&1; then
+        fail "the library that borrows registers builds ($MAC_TARGET)" "$(cat "$MAC_W/log")"
         return
     fi
     cat > "$MAC_W/work.omg" <<'EOF'
@@ -39,39 +45,52 @@ emit ffi_call(ffi_sym(lib, "profile_work"), "i64:", [])
 ffi_close(lib)
 EOF
     if [ "$(uname -s)" = Darwin ]; then
-        out=$("$OMG_NATIVE" --profile --stacks "$MAC_W/stacks" "$MAC_W/work.omg" "$MAC_W/lib.dylib" 2> "$MAC_W/log")
+        out=$("$OMG_NATIVE" --profile --stacks "$MAC_D/stacks" "$MAC_W/work.omg" "$MAC_D/lib.dylib" 2> "$MAC_W/log")
         code=$?
     else
         {
             echo '#!/bin/bash'
             printf 'exec '
-            printf '%q ' "${MAC_RUN[@]}" "$MAC_W/bin/omg" "$MAC_W/bin/omg"
+            printf '%q ' "${MAC_RUN[@]}" "$MAC_D/bin/omg" "$MAC_D/bin/omg"
             echo '"$@"'
-        } > "$MAC_W/child"
-        chmod +x "$MAC_W/child"
+        } > "$MAC_D/child"
+        chmod +x "$MAC_D/child"
         cat > "$MAC_W/watch.omg" <<EOF
 ;;;omg
 import "$REPO_ROOT/src/profile.omg" as prof
 exit(prof.watch([args[1], "--profiled", args[2], args[3]], args[4]))
 EOF
-        out=$("$OMG_NATIVE" "$MAC_W/watch.omg" "$MAC_W/child" "$MAC_W/work.omg" "$MAC_W/lib.dylib" "$MAC_W/stacks" 2> "$MAC_W/log")
+        out=$("$OMG_NATIVE" "$MAC_W/watch.omg" "$MAC_D/child" "$MAC_W/work.omg" "$MAC_D/lib.dylib" "$MAC_D/stacks" 2> "$MAC_W/log")
         code=$?
     fi
     [ "$code" = 0 ] || cat "$MAC_W/log"
-    assert_eq "sampling a library that uses x20 leaves the program running" "0 42" "$code $out"
-    assert_contains "the library was sampled" "(a library or the system)" "$(cat "$MAC_W/stacks" 2>/dev/null)"
-    assert_contains "calls in the program still have their callers" "caller;busy" "$(cat "$MAC_W/stacks" 2>/dev/null)"
+    assert_eq "sampling a library that borrows registers leaves the program running ($MAC_TARGET)" "0 42" "$code $out"
+    assert_contains "the library was sampled ($MAC_TARGET)" "(a library or the system)" "$(cat "$MAC_D/stacks" 2>/dev/null)"
+    assert_contains "calls in the program still have their callers ($MAC_TARGET)" "caller;busy" "$(cat "$MAC_D/stacks" 2>/dev/null)"
 }
 
-mac_build examples/hello_world.omg "$MAC_W/hello" > "$MAC_W/log" 2>&1
-assert_eq "omg writes a program for macOS" "cffaedfe" "$(file_magic "$MAC_W/hello")"
+for MAC_TARGET in macos-arm64 macos-x64; do
+    mac_build examples/hello_world.omg "$MAC_W/hello-$MAC_TARGET" > "$MAC_W/log" 2>&1
+    assert_eq "omg writes a program for $MAC_TARGET" "cffaedfe" "$(file_magic "$MAC_W/hello-$MAC_TARGET")"
+done
 
 if [ "$(uname -s)" = Darwin ]; then
-    assert_eq "macOS finds its signature right" "" "$(codesign --verify --strict "$MAC_W/hello" 2>&1)"
-    cp "$MAC_W/hello" "$MAC_W/again"
-    mac_build examples/hello_world.omg "$MAC_W/again" > "$MAC_W/log" 2>&1
-    [ "$(uname -m)" != arm64 ] || assert_eq "one that is written over another runs" "Hello, World!" "$("$MAC_W/again" 2>&1)"
-    if [ "$(omg_default_target)" = macos-arm64 ]; then
+    for MAC_TARGET in macos-arm64 macos-x64; do
+        assert_eq "macOS finds its signature right ($MAC_TARGET)" "" "$(codesign --verify --strict "$MAC_W/hello-$MAC_TARGET" 2>&1)"
+        # Apple's processors run programs for Intel's where Rosetta is installed.
+        if [ "$MAC_TARGET" = macos-x64 ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            echo "  (running $MAC_TARGET skipped: no Rosetta here)"
+            continue
+        fi
+        if [ "$MAC_TARGET" = macos-arm64 ] && [ "$(uname -m)" != arm64 ]; then continue; fi
+        cp "$MAC_W/hello-$MAC_TARGET" "$MAC_W/again"
+        mac_build examples/hello_world.omg "$MAC_W/again" > "$MAC_W/log" 2>&1
+        assert_eq "one that is written over another runs ($MAC_TARGET)" "Hello, World!" "$("$MAC_W/again" 2>&1)"
+        mac_build tests/smoke/regressions.omg "$MAC_W/again" > "$MAC_W/log" 2>&1
+        assert_eq "so does a larger one ($MAC_TARGET)" "$(cat tests/smoke/regressions.expected)" "$("$MAC_W/again" 2>&1)"
+    done
+    MAC_TARGET=$(omg_default_target)
+    if [ "$MAC_TARGET" != c ]; then
         if command -v cc >/dev/null; then
             mac_cc=cc
             mac_profile
@@ -88,81 +107,90 @@ if [ "$(uname -s)" = Darwin ]; then
     return 0 2>/dev/null || exit 0
 fi
 
-MAC_RUN=()
-case "$(uname -s)-$(uname -m)" in
-    Linux-aarch64) mac_cc=cc ;;
-    Linux-*)
-        mac_cc=aarch64-linux-gnu-gcc
-        if command -v qemu-aarch64 >/dev/null; then MAC_RUN=(qemu-aarch64 -L /usr/aarch64-linux-gnu); else mac_cc="qemu-aarch64"; fi ;;
-    *) mac_cc=none ;;
-esac
-if [ "$mac_cc" = none ]; then
-    echo "  (running it skipped: the stand-in for macOS is a program for Linux)"
-    return 0 2>/dev/null || exit 0
-fi
-if ! command -v $mac_cc >/dev/null 2>&1; then
-    echo "  (running it skipped: no $mac_cc here)"
-    return 0 2>/dev/null || exit 0
-fi
-# Kernels are built with the compiler alone, without a C library for ARM.
-if ! printf '#include <stdio.h>\nint main(void) { return puts("") < 0; }\n' | $mac_cc -x c -o "$MAC_W/library" - >/dev/null 2>&1; then
-    echo "  (running it skipped: $mac_cc has no C library here; Debian's package is libc6-dev-arm64-cross)"
-    return 0 2>/dev/null || exit 0
-fi
-if ! $mac_cc -O1 -w -o "$MAC_W/machrun" tests/macos/machrun.c -ldl -lutil > "$MAC_W/log" 2>&1; then
-    fail "the stand-in for macOS builds" "$(cat "$MAC_W/log")"
-    return 0 2>/dev/null || exit 0
-fi
-MAC_RUN+=("$MAC_W/machrun")
 # mac FILE ARGUMENTS: a program for macOS.
 mac() { "${MAC_RUN[@]}" "$1" "$@"; }
 
-section "Machine code for macOS, in a stand-in: the language's tests"
-CONF_DIR="$MAC_W/conformance"
-mkdir -p "$CONF_DIR"
-source tests/conformance/check.sh
-conf_run() {
-    if mac_build "$2" "$CONF_DIR/program" > "$CONF_DIR/err" 2>&1; then
-        mac "$CONF_DIR/program" > "$CONF_DIR/out" 2> "$CONF_DIR/err"
-        CONF_RC=$?
-    else
-        CONF_RC=9
+# Everything with programs for MAC_TARGET in a stand-in that `mac_cc` compiles and
+# MAC_RUN starts.
+mac_all() {
+    [ "${MAC_ONLY:-$MAC_TARGET}" = "$MAC_TARGET" ] || return
+    local name there command wanted target
+    MAC_D="$MAC_W/$MAC_TARGET"
+    mkdir -p "$MAC_D"
+    if ! command -v "$mac_cc" >/dev/null 2>&1; then
+        echo "  (running $MAC_TARGET skipped: no $mac_cc here)"
+        return
     fi
+    # Kernels are built with the compiler alone, without a C library for ARM.
+    if ! printf '#include <stdio.h>\nint main(void) { return puts("") < 0; }\n' | "$mac_cc" -x c -o "$MAC_D/library" - >/dev/null 2>&1; then
+        echo "  (running $MAC_TARGET skipped: $mac_cc has no C library here; Debian's package is libc6-dev-arm64-cross)"
+        return
+    fi
+    if ! "$mac_cc" -O1 -w -o "$MAC_D/machrun" tests/macos/machrun.c -ldl -lutil > "$MAC_W/log" 2>&1; then
+        fail "the stand-in for macOS builds ($MAC_TARGET)" "$(cat "$MAC_W/log")"
+        return
+    fi
+    MAC_RUN+=("$MAC_D/machrun")
+
+    section "Machine code for $MAC_TARGET, in a stand-in: the language's tests"
+    CONF_DIR="$MAC_D/conformance"
+    mkdir -p "$CONF_DIR"
+    source tests/conformance/check.sh
+    conf_run() {
+        if mac_build "$2" "$CONF_DIR/program" > "$CONF_DIR/err" 2>&1; then
+            mac "$CONF_DIR/program" > "$CONF_DIR/out" 2> "$CONF_DIR/err"
+            CONF_RC=$?
+        else
+            CONF_RC=9
+        fi
+    }
+    conformance_backend macos "$MAC_TARGET"
+
+    section "Machine code for $MAC_TARGET, in a stand-in: programs that start others"
+    for name in process_test exec_test signals_test terminal_test address_test udp_test local_test std_test workers_test shared_test segments_test; do
+        if ! mac_build "tests/process/$name.omg" "$MAC_D/$name" > "$MAC_W/log" 2>&1; then
+            fail "$name builds for $MAC_TARGET" "$(cat "$MAC_W/log")"
+            continue
+        fi
+        there=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/omgp.XXXXXX")" && pwd -P)
+        command=("${MAC_RUN[@]}" "$MAC_D/$name" "$MAC_D/$name")
+        (umask 000; OMG_TEST_SET=yes within 180 "${command[@]}" "$there" "${command[@]}" "$there") > "$MAC_D/said" 2>&1
+        if [ "$(tail -n 1 "$MAC_D/said")" = "all passed" ]; then
+            pass "$name: $(grep -c '^ok: ' "$MAC_D/said") checks ($MAC_TARGET)"
+        else
+            fail "$name ($MAC_TARGET)" "$(grep -v '^ok: ' "$MAC_D/said")"
+        fi
+        rm -rf "$there"
+    done
+
+    section "Machine code for $MAC_TARGET, in a stand-in: omg itself"
+    mkdir -p "$MAC_D/bin" "$MAC_D/there"
+    cp -r "${OMG_NATIVE%/*}/x64" "${OMG_NATIVE%/*}/std" "$MAC_D/bin/"
+    mac_build src/omg.omg "$MAC_D/bin/omg" > "$MAC_W/log" 2>&1
+    wanted="$(cat tests/smoke/regressions.expected)"
+    assert_eq "it runs a program ($MAC_TARGET)" "$wanted" "$(mac "$MAC_D/bin/omg" tests/smoke/regressions.omg 2>&1)"
+    assert_eq "and on the VM ($MAC_TARGET)" "$wanted" "$(mac "$MAC_D/bin/omg" --vm tests/smoke/regressions.omg 2>&1)"
+    mac_profile
+    for target in "$MAC_TARGET" linux-x64; do
+        "$OMG_NATIVE" --build tests/smoke/regressions.omg "$MAC_D/regressions" --target "$target" > "$MAC_W/log" 2>&1
+        mac "$MAC_D/bin/omg" --build tests/smoke/regressions.omg "$MAC_D/there/regressions" --target "$target" >> "$MAC_W/log" 2>&1
+        if cmp -s "$MAC_D/regressions" "$MAC_D/there/regressions"; then
+            pass "and writes what omg writes here for $target ($MAC_TARGET)"
+        else
+            fail "and writes what omg writes here for $target ($MAC_TARGET)" "$(cat "$MAC_W/log")"
+        fi
+    done
 }
-conformance_backend macos "macOS"
 
-section "Machine code for macOS, in a stand-in: programs that start others"
-for mac_name in process_test exec_test signals_test terminal_test address_test udp_test local_test std_test workers_test shared_test segments_test; do
-    if ! mac_build "tests/process/$mac_name.omg" "$MAC_W/$mac_name" > "$MAC_W/log" 2>&1; then
-        fail "$mac_name builds for macOS" "$(cat "$MAC_W/log")"
-        continue
-    fi
-    mac_dir=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/omgp.XXXXXX")" && pwd -P)
-    mac_command=("${MAC_RUN[@]}" "$MAC_W/$mac_name" "$MAC_W/$mac_name")
-    (umask 000; OMG_TEST_SET=yes within 180 "${mac_command[@]}" "$mac_dir" "${mac_command[@]}" "$mac_dir") > "$MAC_W/said" 2>&1
-    if [ "$(tail -n 1 "$MAC_W/said")" = "all passed" ]; then
-        pass "$mac_name: $(grep -c '^ok: ' "$MAC_W/said") checks (macOS)"
-    else
-        fail "$mac_name (macOS)" "$(grep -v '^ok: ' "$MAC_W/said")"
-    fi
-    rm -rf "$mac_dir"
-done
-
-section "Machine code for macOS, in a stand-in: omg itself"
-mkdir -p "$MAC_W/bin"
-cp -r "${OMG_NATIVE%/*}/x64" "${OMG_NATIVE%/*}/std" "$MAC_W/bin/"
-mac_build src/omg.omg "$MAC_W/bin/omg" > "$MAC_W/log" 2>&1
-mac_smoke="$(cat tests/smoke/regressions.expected)"
-assert_eq "it runs a program" "$mac_smoke" "$(mac "$MAC_W/bin/omg" tests/smoke/regressions.omg 2>&1)"
-assert_eq "and on the VM" "$mac_smoke" "$(mac "$MAC_W/bin/omg" --vm tests/smoke/regressions.omg 2>&1)"
-mac_profile
-mkdir -p "$MAC_W/there"
-for mac_target in macos-arm64 linux-x64; do
-    "$OMG_NATIVE" --build tests/smoke/regressions.omg "$MAC_W/regressions" --target $mac_target > "$MAC_W/log" 2>&1
-    mac "$MAC_W/bin/omg" --build tests/smoke/regressions.omg "$MAC_W/there/regressions" --target $mac_target >> "$MAC_W/log" 2>&1
-    if cmp -s "$MAC_W/regressions" "$MAC_W/there/regressions"; then
-        pass "and writes what omg writes here for $mac_target"
-    else
-        fail "and writes what omg writes here for $mac_target" "$(cat "$MAC_W/log")"
-    fi
-done
+case "$(uname -s)-$(uname -m)" in
+    Linux-aarch64)
+        MAC_TARGET=macos-arm64 mac_cc=cc MAC_RUN=()
+        mac_all ;;
+    Linux-x86_64)
+        MAC_TARGET=macos-x64 mac_cc=cc MAC_RUN=()
+        mac_all
+        MAC_TARGET=macos-arm64 mac_cc=aarch64-linux-gnu-gcc MAC_RUN=(qemu-aarch64 -L /usr/aarch64-linux-gnu)
+        command -v qemu-aarch64 >/dev/null || mac_cc=qemu-aarch64
+        mac_all ;;
+    *) echo "  (running it skipped: the stand-in for macOS is a program for Linux)" ;;
+esac
