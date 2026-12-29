@@ -601,6 +601,10 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-own-layers.txt)" "$(br_page tests/browser/pages/js/own-layers.html)"
     assert_eq "an element that becomes a container is measured when a script asks, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-containers-late.txt)" "$(br_page tests/browser/pages/js/containers-late.html)"
+    assert_eq "frame, rules, border and bordercolor of tables" \
+        "$(tr -d '\r' < tests/browser/want/js-table-lines.txt)" "$(br_page tests/browser/pages/js/table-lines.html)"
+    assert_eq "any text is a colour in old attributes" \
+        "$(tr -d '\r' < tests/browser/want/js-old-colours.txt)" "$(br_page tests/browser/pages/js/old-colours.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \

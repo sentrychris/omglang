@@ -789,7 +789,7 @@ then, 2 the old ones. In an old page here:
 
 Style comes from the browser's own sheet, `<link rel="stylesheet">`,
 `<style>`, `style="..."` and the old attributes (`bgcolor`, `width`,
-`align`, `cellspacing`, `<font>` and the like), put together by the
+`align`, `cellspacing`, `border`, `rules`, `frame`, `<font>` and the like), put together by the
 rules of the cascade: origin, `!important`, layers, specificity, order.
 Rules may stand inside of rules, with `&`.
 
