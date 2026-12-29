@@ -1,4 +1,4 @@
-<!-- Translated from English page 8c1bbcd8. -->
+<!-- Translated from English page d597b93e. -->
 
 # Documenten
 
@@ -52,6 +52,21 @@ notitie om haar te kiezen, en druk op `Enter` om haar te lezen of op `Delete` om
 Een lijst van alle notities staat aan de zijkant. Ze blijven in het document als u het opslaat, zodat
 anderen ze ook zien.
 
+## Pagina’s
+
+`F9` toont kleine afbeeldingen van alle pagina’s, en in het menu ‘Pagina’s’ staat wat u ermee kunt doen.
+Kies er een met een klik, meer met `Ctrl` of `Shift`, en draai, verplaats of verwijder ze. U kunt ze ook
+met de muis naar een andere plaats slepen, of op `Alt+Up`, `Alt+Down` en `Delete` drukken. `Ctrl+Z` maakt
+het ongedaan.
+
+‘Een ander document invoegen…’ zet alle pagina’s van een ander PDF-bestand achter die u hebt gekozen. ‘Deze
+pagina’s opslaan als…’ maakt er een eigen document van.
+
+Als u opslaat, zijn verwijderde pagina’s uit het bestand verdwenen, met alles wat erop stond.
+
+De pagina’s van een document dat iemand heeft ondertekend, moeten blijven zoals ze zijn. U kunt er toch een
+paar als eigen document opslaan, zonder de handtekening.
+
 ## Ondertekenen
 
 ‘Ondertekenen…’ in het menu ‘Bestand’ zet uw handtekening in het document. Klik waar ze hoort, of druk op
@@ -67,6 +82,13 @@ Iedereen kan elke naam in een handtekening schrijven. Elke handtekening heeft ee
 persoon ernaar, bijvoorbeeld per telefoon, en vergelijk de twee. Zeg dan dat u deze handtekening kent. Of
 iemand zijn handtekening heeft ingetrokken, wordt niet gecontroleerd.
 
+Een dienst op internet kan bevestigen wanneer u hebt ondertekend, zodat anderen uw klok niet hoeven te
+geloven. Kruis ‘De tijd door een dienst laten bevestigen’ aan en schrijf eronder zijn adres, zoals de
+certificaatautoriteit het noemt. De dienst krijgt een getal en komt niets over het document te weten.
+
+Sommige documenten leggen vast welke velden na een handtekening moeten blijven zoals ze zijn. Het venster
+zegt het voordat u ondertekent, en daarna kan niemand die velden hier nog wijzigen.
+
 ## Veilig te openen
 
 Een document kan van iedereen komen. Niets erin wordt ooit uitgevoerd, en een dat beschadigd is of gemaakt
@@ -75,9 +97,10 @@ adres toont.
 
 ## Wat het nog niet kan
 
-Het verandert niet wat er op de pagina’s staat, of welke pagina’s er zijn. Sleutels op kaarten kunnen
-niet worden gebruikt om te ondertekenen.
+Het verandert niet wat er op de pagina’s staat. Sleutels op kaarten kunnen niet worden gebruikt om te
+ondertekenen.
 
 In een terminal schrijft [pdftotext](../commands/pdftotext.md) de tekst van een document, zegt
 [pdfinfo](../commands/pdfinfo.md) wat erover bekend is, en maakt [pdftoppm](../commands/pdftoppm.md)
-afbeeldingen van zijn pagina’s.
+afbeeldingen van zijn pagina’s. [pdfunite](../commands/pdfunite.md) voegt documenten samen, en
+[pdfseparate](../commands/pdfseparate.md) haalt er een uit elkaar.

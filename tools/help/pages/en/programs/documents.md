@@ -54,6 +54,22 @@ it or `Delete` to remove it.
 A list of all notes is at the side. They are kept in the document when you save
 it, so that others see them too.
 
+## Pages
+
+`F9` shows small pictures of all pages, and the menu Pages has what can be done with
+them. Choose one with a click, several with `Ctrl` or `Shift`, and turn, move or
+remove them. You can also drag them to another place with the mouse, or press
+`Alt+Up`, `Alt+Down` and `Delete`. `Ctrl+Z` takes it back.
+
+"Insert another document..." puts all pages of another PDF file behind those that
+you have chosen. "Save these pages as..." makes a document of its own out of them.
+
+When you save, pages that you have removed are gone from the file, with everything
+that was on them.
+
+The pages of a document that somebody has signed have to stay as they are. You can
+still save some of them as a document of their own, without the signature.
+
 ## Signing
 
 "Sign..." in the menu File puts your signature into the document. Click where it
@@ -69,6 +85,15 @@ Anybody can write any name into a signature. Each signature has a number: ask
 the person for it, by telephone for example, and compare the two. Then say that you
 know this signature. Whether somebody has taken theirs back is not checked.
 
+A service on the internet can confirm when you have signed, so that others need not
+believe your clock. Tick "Have the time confirmed by a service" and write its
+address below, as the authority names it. The service gets a number, and learns
+nothing of the document.
+
+Some documents say which fields have to stay as they are after a signature. The
+window tells you before you sign, and nobody can change these fields here after
+that.
+
 ## Safe to open
 
 A document may come from anybody. Nothing in it is ever run, and one that is
@@ -77,9 +102,10 @@ the web opens only after a question that shows its address.
 
 ## What it cannot do yet
 
-It does not change what is on the pages, or which pages there are. Keys on cards
-cannot be used for signing.
+It does not change what is on the pages. Keys on cards cannot be used for signing.
 
-In a terminal, [pdftotext](../commands/pdftotext.md) writes the text of a
-document, [pdfinfo](../commands/pdfinfo.md) says what is known about it, and
+In a terminal, [pdftotext](../commands/pdftotext.md) writes the text of a document,
+[pdfinfo](../commands/pdfinfo.md) says what is known about it, and
 [pdftoppm](../commands/pdftoppm.md) makes pictures of its pages.
+[pdfunite](../commands/pdfunite.md) joins documents, and
+[pdfseparate](../commands/pdfseparate.md) takes one apart.
