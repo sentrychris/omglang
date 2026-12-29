@@ -53,6 +53,10 @@ errors that a program passes on from texts.
 - The kind is found by comparing up to the colon, so a kind is a name: letters,
   digits and `_`. A literal that is not is refused by the compiler.
 - There is no kind that includes others. `except err: A | B` lists them.
+- The places belong to the handler, which can catch other errors before it raises
+  its own again. It keeps them in a variable of the compiler, beside the text (since
+  29 December 2026; before that the last error that was caught took their place).
+  That costs an error on its way through such a handler about 30 ns in machine code.
 - 32 places are kept, the innermost. An error from deeper inside, raised again,
   shows a gap.
 - New kinds that the runtimes raise go into `ERROR_KINDS` in
