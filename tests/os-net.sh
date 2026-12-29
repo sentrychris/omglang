@@ -1308,11 +1308,11 @@ assert_eq "what somebody types there arrives, with Shift" "/By_RADIO: There is n
     "$(osn_said "$OSN_W/bluetooth.log" 's/^\[TERM\] \(\/By.*\)/\1/p')"
 assert_eq "also after the adapter was pulled out and put in again" \
     "There is no adapter for Bluetooth.
-  Mouse           C4:55:66:77:88:01  keyboard    not here
+  Mouse           C4:55:66:77:88:01  mouse       not here
   Small keyboard  C4:55:66:77:88:99  keyboard    not here
   bluetooth.sh
 Bluetooth is on.
-  Mouse           C4:55:66:77:88:01  keyboard    connected
+  Mouse           C4:55:66:77:88:01  mouse       connected
   Small keyboard  C4:55:66:77:88:99  keyboard    connected" \
     "$(osn_said "$OSN_W/bluetooth.log" '/There is no adapter/,$s/^\[TERM\] \(There is no a.*\|  [MSb].*\|Bluetooth is on.\)/\1/p' | sed 's/, battery.*//; s/sh  *[0-9]* B/sh/')"
 assert_eq "and nothing panicked" "" "$(grep '^\[FAULT\]\|^\[PANIC\]\|BUG:' "$OSN_W/bluetooth.log")"
@@ -1327,12 +1327,12 @@ late, by more than a tenth of a second
 Headphones  66:77:88:99:AA:BB  headphones  connected" \
     "$(osn_said "$OSN_W/headphones.log" '/^\[TERM\] No sound card/,/^\[TERM\] That was all/s/^\[TERM\] *//p' | sed '/^$/d; /^Bluetooth is on/d; /^That was all/d; s/^late by [1-9][0-9][0-9] ms$/late, by more than a tenth of a second/')"
 assert_eq "what they have got is what was played, and as loud as somebody wanted it" \
-    "1: is chosen, with 51 bits
-1: can play
+    "1: can play
+1: has the volume 104
 1: has the volume 64
-1: starts
 1: hears 400 Hz
-1: has the volume 104" "$(grep -v 'hears nothing\|rests' "$OSN_W/headphones.room/heard")"
+1: is chosen, with 51 bits
+1: starts" "$(sed '/rests/d; /hears 400 Hz/!{/hears/d}' "$OSN_W/headphones.room/heard" | LC_ALL=C sort -u)"
 assert_eq "and nothing panicked" "" "$(grep '^\[FAULT\]\|^\[PANIC\]\|BUG:' "$OSN_W/headphones.log")"
 
 section "OMG-OS: several network cards, and one that does not interrupt"

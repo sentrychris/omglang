@@ -17,7 +17,10 @@ DEVICE is meant by its name or by its address, such as `C4:0F:08:12:34:56`.
 - `look`: which devices are near and want to be found, for two minutes or until `Ctrl+C`. Most have to
   be told so: hold their button for Bluetooth, or that for switching on, until a light blinks
 - `pair DEVICE`: gets to know this one. A keyboard mostly wants a number, which is shown here and
-  typed there, with Enter behind it. From then on it comes back by itself, also after a restart
+  typed there, with Enter behind it. From then on it comes back by itself, also after a restart.
+  Some keyboards want no number, or one of an older kind. The list then says `not paired safely`: somebody nearby
+  who was listening at that moment could read what is typed on it. Where others are near, forget it and pair
+  it at another place. A device that had a number before is not taken without one, until it is forgotten
 - `connect DEVICE`: this one shall be here now
 - `leave DEVICE`: not now, until somebody says `connect` or the computer starts again
 - `forget DEVICE`: this computer does not know it any more. To use it again, it has to be paired anew
