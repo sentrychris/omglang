@@ -488,7 +488,11 @@ static const char *const *omg_src_files = NULL;
 static int omg_src_files_n = 0;
 
 static uint32_t omg_current_file_idx = 0;
+/* The line in the low 21 bits and the column above them, which is 0 when it is not known:
+ * a place, as in the bytecode (docs/adr/0090). So are the `ln` of what follows. */
 static uint32_t omg_current_line = 0;
+#define OMG_LINE_IN(place) ((unsigned)((place) & 2097151u))
+#define OMG_COLUMN_IN(place) ((unsigned)((place) >> 21))
 
 typedef struct OmgFrame {
     const char *name;        /* bare function name (no module prefix) */
@@ -568,11 +572,13 @@ static void omg_err_line(const char *p, size_t n) {
 /* A Python-style traceback for stderr. Identical layout to the
  * Rust runtime's `format_traceback` (rust/src/vm.rs) so AOT, native
  * interp, and Rust all share the same error UX. */
-static void omg_trace_line(uint32_t file, unsigned line, const char *name) {
+static void omg_trace_line(uint32_t file, uint32_t place, const char *name) {
     /* Line 0 is in a proc that the compiler wrote, as for `x is C`. */
-    if (line == 0) return;
-    char number[32];
-    snprintf(number, sizeof(number), "\", line %u, in ", line);
+    if (OMG_LINE_IN(place) == 0) return;
+    char number[48];
+    int n = snprintf(number, sizeof(number), "\", line %u", OMG_LINE_IN(place));
+    if (OMG_COLUMN_IN(place) > 0) n += snprintf(number + n, sizeof(number) - (size_t)n, ", column %u", OMG_COLUMN_IN(place));
+    snprintf(number + n, sizeof(number) - (size_t)n, ", in ");
     omg_err_text("  File \"");
     omg_err_text(omg_lookup_file(file));
     omg_err_text(number);
@@ -3855,16 +3861,22 @@ static inline void omg_bset_val(OmgBytes *b, unsigned char *data, int64_t len,
 }
 
 /* Item at + add of the byte list, for a number that is made of several. */
-static int64_t omg_byte_at(const OmgBytes *b, int64_t at, int add, int ln) {
+static int64_t omg_byte_at(const OmgBytes *b, int64_t at, int add, int add_ln, int ln) {
+    int64_t i = omg_add_i64(at, add, add_ln);
     omg_current_line = (uint32_t)ln;
-    return omg_normalise_index(omg_add_i64(at, add, ln), b->len, "list");
+    return omg_normalise_index(i, b->len, "list");
 }
 
-OMG_NOINLINE static int64_t omg_bytes_join_slow(const OmgBytes *b, int64_t at, int first, int many, int high_first, int ln) {
+/* `places` has two numbers for each byte: where `at + n` is and where the byte is read. */
+OMG_NOINLINE static int64_t omg_bytes_join_slow(const OmgBytes *b, int64_t at, int first, int many, int high_first, const char *places) {
     uint32_t saved_ln = omg_current_line;
     uint64_t out = 0;
     for (int k = 0; k < many; k++) {
-        uint64_t v = b->data[omg_byte_at(b, at, first + k, ln)];
+        char *next;
+        int add_ln = (int)strtol(places, &next, 10);
+        int ln = (int)strtol(next, &next, 10);
+        uint64_t v = b->data[omg_byte_at(b, at, first + k, add_ln, ln)];
+        places = next;
         out = high_first ? out << 8 | v : out | v << 8 * k;
     }
     omg_current_line = saved_ln;
@@ -3879,7 +3891,7 @@ OMG_NOINLINE static int64_t omg_bytes_join_slow(const OmgBytes *b, int64_t at, i
 
 /* The number of 2, 4 or 8 bytes that is in the byte list from item at + first on. */
 static inline int64_t omg_bytes_join(const OmgBytes *b, const unsigned char *data, int64_t len,
-                                     int64_t at, int first, int many, int high_first, int ln) {
+                                     int64_t at, int first, int many, int high_first, const char *places) {
     if (__builtin_expect(len >= first + many && (uint64_t)at <= (uint64_t)(len - first - many), 1)) {
         const unsigned char *from = data + at + first;
         if (many == 2) {
@@ -3896,7 +3908,7 @@ static inline int64_t omg_bytes_join(const OmgBytes *b, const unsigned char *dat
         memcpy(&v, from, 8);
         return (int64_t)(high_first == OMG_HIGH_FIRST ? v : __builtin_bswap64(v));
     }
-    return omg_bytes_join_slow(b, at, first, many, high_first, ln);
+    return omg_bytes_join_slow(b, at, first, many, high_first, places);
 }
 
 /* The other way round. Gives 0 if these items are not all there; then the
@@ -3922,9 +3934,9 @@ static inline int omg_bytes_split(OmgBytes *b, unsigned char *data, int64_t len,
     return 1;
 }
 
-OMG_NOINLINE static void omg_bytes_put(OmgBytes *b, int64_t at, int add, int64_t v, int shift, int ln) {
+OMG_NOINLINE static void omg_bytes_put(OmgBytes *b, int64_t at, int add, int64_t v, int shift, int add_ln, int ln) {
     uint32_t saved_ln = omg_current_line;
-    b->data[omg_byte_at(b, at, add, ln)] = (unsigned char)(v >> shift);
+    b->data[omg_byte_at(b, at, add, add_ln, ln)] = (unsigned char)(v >> shift);
     omg_current_line = saved_ln;
 }
 
