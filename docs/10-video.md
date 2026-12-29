@@ -701,6 +701,7 @@ can still say how the blocks of the next one move.
 | `vp9smooth.omg` | smooths the edges between blocks |
 | `vp9wide.omg` | guesses blocks whose samples have 10 or 12 bits |
 | `vp9tables.omg` | the numbers that the standard gives |
+| `vp9team.omg` | the same with [several processors](#vp9-on-several-processors) |
 | `steps.omg` | how large the steps of the numbers are, which AV1 took over from VP9 |
 
 What is different from VP8:
@@ -732,6 +733,23 @@ which curve and colours a film has where VP9 can say it, but it can say little: 
 stands only in the file around it, and [`film.omg`](#films-of-any-kind) hands it on as `track.curve` and
 `track.primaries`.
 
+### VP9 on several processors
+
+`tools/video/vp9team.omg` shares a film as [AV1 does](#av1-on-several-processors), for the same reason: the chances with which a
+picture begins are those with which another one ended. One process reads the bits and writes down what it
+finds, and up to twelve others build the pictures from that, each every so-manieth row of squares of 64x64 samples. What the
+two have in common is in `readers.omg`; what the reader writes down, and when a square can be built, in
+`vp9.omg`, "several copies of the program".
+
+- **A square is built when two more of the row above it are there.** Nothing in it is guessed from further to the right.
+- **A row is smoothed when the one below it is built**, as that is guessed from its samples as they were before. It goes
+  from square to square too, two behind the row above, so several rows are smoothed at the same time.
+- **The rows of a picture are as they stay up to 16 above the next row of squares.** Blocks of later pictures that are
+  guessed from further down wait.
+
+What comes out is the same to the bit. The room for the pictures is made when the first one is there. Few films
+make their pictures larger than that later; there `t.outgrown()` says why it failed, and the player goes on with one process.
+
 ## Decoding AV1
 
 `tools/video/av1.omg` decodes AV1, which came after VP9 and in which large web sites send
@@ -760,7 +778,7 @@ emit s.droppable(packet)            # true: no other picture needs what is in it
 | `av1tables.omg` | the numbers that the standard gives |
 | `av1show.omg` | makes of a finished picture what a player wants: one byte for each sample, with grain |
 | `av1film.omg` | pictures for a player |
-| `av1team.omg` | the same with [several processors](#av1-on-several-processors) |
+| `av1team.omg` | the same with [several processors](#av1-on-several-processors). `readers.omg` has what VP9 needs for that too |
 
 What is different from VP9:
 
@@ -1058,8 +1076,26 @@ runs, in ms a picture):
 | VP9 with 10 bits, 1280x720 | 23 | 15 | 6.0, 4.3 |
 | VP9 with 10 bits, 1920x1080 | 48 | 34 | 14, 11 |
 
-Both are decoded by one processor only, so a hard film of 1920x1080 with 30 pictures a
-second loses some of them.
+VP8 is decoded by one processor only. [Several](#vp9-on-several-processors) share a film in VP9. The same films,
+as the player uses them (the best of five runs, in ms a picture; those of 3840x2160 were made with `-crf 28 -b:v 30M -cpu-used 5`):
+
+| Video | One | Two copies and the reader | Three | Four | Six |
+| ----- | --- | ------------------------- | ----- | ---- | --- |
+| 640x360, hard | 5.6 | 3.2 | 3.0 | 3.5 | 3.8 |
+| 640x360, easy | 3.2 | 1.6 | 2.0 | 2.2 | 2.6 |
+| 1280x720, hard | 18 | 8.1 | 8.5 | 8.0 | 8.4 |
+| 1280x720, easy | 10 | 5.6 | 4.8 | 5.8 | 6.5 |
+| 1920x1080, hard | 32 | 22 | 14 | 18 | 19 |
+| 1920x1080, easy | 21 | 12 | 12 | 14 | 14 |
+| 1920x1080, 10 bits, hard | 51 | 31 | 26 | 27 | 26 |
+| 1920x1080, 10 bits, easy | 35 | 26 | 20 | 21 | 22 |
+| 3840x2160, hard | 80 | 67 | 56 | 49 | 54 |
+| 3840x2160, easy | 76 | 43 | 36 | 41 | 45 |
+| 3840x2160, 10 bits, hard | 168 | 100 | 76 | 66 | 68 |
+| 3840x2160, 10 bits, easy | 133 | 87 | 70 | 66 | 69 |
+
+This computer has only four processors. The reader alone needs 13 ms a picture for the hard film of 1920x1080, which has 50 KB
+in each: that is the limit with more of them. Five processes need 84 MB together for 1920x1080 and 236 MB for 3840x2160.
 
 AV1 takes twice as long on one processor, and [several](#av1-on-several-processors) share it. Two seconds of the
 same two sources from `ffmpeg -c:v libsvtav1 -crf 35 -preset 8`, and 60 pictures of three films from a camera
@@ -1154,6 +1190,8 @@ so do its two official test films. The exceptions are random films with numbers 
 Nine tiny ones are checked in, chosen as before: of 1,000 small mistakes put into what is only for them, 909 are noticed,
 4 never come to an end, and 87 change no picture.
 Six million edges made at random are smoothed as the formula of the standard does it, one sample at a time.
+With several processors, 1,372 of 1,423 random films, 900 damaged ones and 12 large ones of up to 3840x2160 came out the same as with
+one; in the other 51 the pictures become larger than the first, which the player decodes alone.
 This also showed a mistake with 8 bits: when a film changed its size by so little that the number of its blocks
 stayed, the decoder kept what it knew of their segments. Two random films of 10,000 have that.
 

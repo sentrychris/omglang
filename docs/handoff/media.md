@@ -57,12 +57,14 @@ are left out when it falls behind. Photos are pictures of AV1, too: AVIF (`avif.
 film, the reader is the limit: 18 to 40 ms a picture for real films of 1920x1080. A picture with several tiles could be read by
 several, one tile each; few films have them.
 
-Rules of the shared decoder, for whoever changes it (`av1team.omg`, and "several copies of the program" in `av1.omg`):
+Rules of the shared decoder, for whoever changes it (`readers.omg`, `av1team.omg`, and "several copies of the program" in `av1.omg`):
 
 - All copies read all heads, and have to come to the same books: which places are free, which picture has
   which number, who builds the next band. Whatever changes these must not depend on who is faster. So all wait until the
   reader says that a picture is whole before they go on to the next, and after an error in one of them (`again`)
   all begin anew, with empty books and a number that the leader gives.
+- In VP9 the places of pictures are those that the player holds, too, which only the leader knows. So it says for each
+  picture which place it gets (`together` in `vp9.omg`), and the others follow.
 - A place that is given back rests until all pictures that were on their way then are finished: others may still read it.
 - A copy that waits looks first whether it is still wanted (`go_on`), then into the socket.
 - Look with `crew_test`: `./crew_test FOLDER 150 SEED` with several seeds at once, so that the computer is
@@ -135,8 +137,7 @@ of their loops finds procs by name alone.
 
 ## What comes next, most useful first
 
-1. VP9 on several processors, as AV1 is (`tools/video/av1team.omg`); VP8 is seldom large enough to need it.
-2. The upper half of HE-AAC: such files play, but dull. DTS. Subtitles of television (DVB), with `.ts` files.
+1. The upper half of HE-AAC: such files play, but dull. DTS. Subtitles of television (DVB), with `.ts` files.
    Matroska files whose chapters are to be played in another order.
-3. Colour profiles of photos in the picture viewer; animated WebP and PNG beyond the first picture.
-4. Ligatures for icon fonts, colour fonts, hinting.
+2. Colour profiles of photos in the picture viewer; animated WebP and PNG beyond the first picture.
+3. Ligatures for icon fonts, colour fonts, hinting.
