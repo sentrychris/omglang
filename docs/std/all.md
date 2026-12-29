@@ -463,6 +463,13 @@ Settings that people write by hand (TOML 1.0). [More](toml.md)
 - [`toml.parse(text: String): Dict`](toml.md#parse): The dict that a text in TOML stands for: a dict in it for each `[name]`, a list of dicts for `[[name]]`.
 - [`toml.stringify(tbl): String`](toml.md#stringify): A dict as TOML, that `parse` makes the same dict of: first what is simple, then a `[section]` for each dict in it and `[[name]]` for each dict of a list.
 
+## std/ini
+
+Settings in lines with `name = value` below `[section]`, as many programs have them. [More](ini.md)
+
+- [`ini.parse(text: String, options: Dict := {}): Dict`](ini.md#parse): The settings: names above the first section stand in the dict itself, and each section is a dict in it.
+- [`ini.stringify(settings: Dict): String`](ini.md#stringify): The text for settings: first what stands in the dict itself, then a section for each dict in it.
+
 ## std/url
 
 Addresses of the web, taken apart and put together. [More](url.md)
