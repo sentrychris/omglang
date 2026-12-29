@@ -949,6 +949,9 @@ file_close(home)
 | `random_bytes(n)` | `n` unpredictable bytes from the system, as a byte list |
 | `call_builtin(name, args)` | call a builtin by name with a list of up to 5 arguments |
 
+The builtins `co_make`, `co_run`, `co_fail`, `co_value`, `co_rest` and `co_wait` are for the standard
+library only ([decision 76](../adr/0076-tasks.md)): they may change with any version, and are in machine code only so far.
+
 #### Signals and job control
 
 What a shell needs, and a program that looks after others. A signal is a
