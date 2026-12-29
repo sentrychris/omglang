@@ -263,7 +263,8 @@ value.
   `name.proc(...)` (with matching arity) directly to `CALL`/`TCALL`
   with no dict-lookup overhead; only dynamic, reassigned, or shadowed
   aliases pay the dict-lookup cost.
-- `bin/omg --fmt [--check] file.omg...` formats source files;
+- `bin/omg --fmt [--check] file.omg...` writes files, or all files in a folder, in the one style there is
+  ([ADR 104](../adr/0104-one-way-to-write-a-program.md)): spaces, indentation, empty lines. Line breaks and columns stay yours;
   `tools/dev/omg-deps.omg` prints an import tree.
 
 ## Checking a program on every back end

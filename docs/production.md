@@ -81,7 +81,7 @@ What stands between today and 1.0, the most important first. The number is the i
 | | What has to be true | How it is seen | Today |
 | - | ------------------- | -------------- | ----- |
 | **1.0** | What `omg --check` calls wrong is wrong | `types`: 15,040 lines of random programs that it called wrong did fail | yes |
-| **1.0** | The formatter changes no program and does nothing the second time | `fuzz` formats what it makes; all files of this repository | yes |
+| **1.0** | The formatter changes no program and does nothing the second time. There is one for the command, the editors and `tools/dev` | `fuzz` formats what it makes; `fmt` gives programs other spaces, and they have to come out the same; all files of this repository | yes |
 | | The debugger works on every system, for every program | `debug` on Linux, Windows, macOS, x86-64 and ARM | partly: at full speed on Linux with x86-64, through the interpreter elsewhere; not yet seen on a real Mac |
 | | An editor shows mistakes, names and help in less than 50 ms after a key, for a file of 10,000 lines | `lsp` | yes on Linux |
 | | `--profile` names the procs and lines that take the time, and `--test` runs tests beside each other | `driver` | partly |
