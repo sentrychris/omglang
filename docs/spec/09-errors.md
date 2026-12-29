@@ -139,7 +139,7 @@ emit [f(true), f(false)]
 ```output
 finally
 finally
-[1, caught]
+[1, "caught"]
 ```
 
 **[errors.finally-leaves]** A `return`, `break` or `continue` that leads out of the block behind `finally`, or an error that does, takes the place of what was going on: an error that was under way is gone, and so is the value of a `return`. *This may change before 1.0*: do not leave a `finally`.

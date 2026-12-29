@@ -52,7 +52,7 @@ count    = digit { digit } | "{" expression "}" ;
 `letter` is one of `a` to `z` and `A` to `Z`, `digit` one of `0` to `9`. `character` in a text is any one but `"` and `\`, line ends too; in an
 f-string also not `{` and `}`. A `\` in front of any other character stands for itself.
 
-The words of the language, none of which can be a name:
+The words of the language, none of which can be a name (all of them can be keys, `{if: 1}`):
 
 ```text
 alloc and as break case class continue elif else emit except extends facts false finally for if
@@ -176,7 +176,11 @@ list       = "[" nl [ item nl { "," nl item nl } [ "," nl ] ] "]"
 item       = [ "*" ] expression ;
 dict       = "{" nl [ entry nl { "," nl entry nl } [ "," nl ] ] "}"
            | "{" nl expression nl ":" nl expression nl comprehension "}" ;
-entry      = ( ID | STR ) nl ":" nl expression | "**" nl expression ;
+entry      = key nl ":" nl expression | "**" nl expression ;
+key        = ID | STR
+           | "alloc" | "and" | "as" | "break" | "case" | "class" | "continue" | "elif" | "else" | "emit" | "except"
+           | "extends" | "facts" | "false" | "finally" | "for" | "if" | "import" | "in" | "is" | "loop" | "match"
+           | "none" | "not" | "or" | "proc" | "return" | "self" | "static" | "super" | "true" | "try" ;
 comprehension = "for" nl loop_name nl [ "," nl loop_name nl ] "in" nl expression nl
                 [ "if" nl expression nl ] ;
 ```
