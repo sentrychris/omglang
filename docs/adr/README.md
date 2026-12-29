@@ -62,6 +62,7 @@ replaced it.
 | [53](0053-a-page-in-a-frame-is-a-page-of-its-own.md) | A page in a frame is a page of its own, and the browser puts pictures, clicks and messages together | accepted; built |
 | [57](0057-files-are-tested-once.md) | The same files are tested once, by several machines | accepted; built |
 | [58](0058-how-deeply-a-processor-sleeps.md) | How deeply a processor sleeps: a program says what there is, and the kernel chooses | accepted; built, on no real processor yet |
+| [59](0059-checking-a-disk-in-use.md) | The disk of a running system is checked from a state that is held, and repaired by a program | accepted; built, no disk tried that broke by itself |
 | [60](0060-pages-of-documents.md) | Pages of PDF documents: written anew when they change, never when somebody has signed; the time comes from a service that the user names | accepted; built |
 | [61](0061-passwords-that-programs-keep.md) | Passwords that programs keep: in an encrypted file that opens with the login | accepted; built |
 | [62](0062-mails-are-read-from-the-disk.md) | Mails are read from the disk, and one process for each account talks to the server | accepted; built, tried with made-up servers, Dovecot and Postfix only |

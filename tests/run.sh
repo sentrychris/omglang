@@ -129,6 +129,7 @@ BESIDE=(
     os-sticks
     os-stick
     os-backup
+    os-check
     os-self
     os-net
     os-ssh
