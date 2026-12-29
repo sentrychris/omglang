@@ -39,7 +39,7 @@ What is being done in each lane, and what to take if nobody has it:
 | L | L37, then L46 | One thread at a time, so nothing until those are in |
 | K | K51, then K52 and K58 | The same. K30 is small and touches only the start from a BIOS |
 | D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
-| G | G52, G53, G54 | G55: the timers of pages in the browser go wrong when the clock is set |
+| G | G44, G53, G54 | G55: the timers of pages in the browser go wrong when the clock is set |
 | I | | I13, pictures of programs in sources. I9 needs a person: no update can be published without a key |
 | T | T28: the browser runs what strangers write with all rights of the user | T30: a page with 50 pictures waits for each |
 
@@ -100,11 +100,10 @@ server, types and clicks, and compares pictures.
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
 | G41 | M | open | **What the Game Boy emulators still lack**: the exact timing of the Advance's cartridges (232 of mGBA's checks fail, mGBA itself fails 252), two rare cartridges, infrared ([list](tools/gb/ACCURACY.md)). In the window, status and lists speak English only |
-| G44 | S | open | **Scanning, what is left**: scanners that want a password, copying (scan, then print), old printers and scanners that need a driver ([scanning](tools/scan/README.md)) |
+| G44 | S | taken | **Scanning, what is left**: scanners that want a password, copying (scan, then print), old printers and scanners that need a driver ([scanning](tools/scan/README.md)) |
 | G49 | M | open | **The handheld**: sleep with the lid closed; its own kernel as the normal start once it has run for hours; on ARM no `ptrace`, core files, seccomp or USB ([handheld](docs/handoff/handheld.md)) |
 | G50 | S | open | **git**: signatures through `gpg` or `ssh-keygen -Y`, `git daemon`, a quarantine for what is pushed ([what else](tools/git/README.md)) |
 | G51 | S | open | **PDF documents**: notes of one's own, sums and formats that a form works out without scripts, signing |
-| G52 | S | taken | **Files and time**: the file manager follows changes with inotify; the last step of an archive, and counting in Disk space, leave the window; `mv`, `cp`, `install`, `tar` and `zip` say it when `file_close` fails; a window for tasks at set times |
 | G53 | M | taken | **Texts that are English only**: errors of TLS, the installer, the password of an encrypted disk and the choice of systems at the start, the browser's dialogs for passwords and files. The Game Boy app, "First try", the notice about full memory and what is wrong with a Wi-Fi network are done, and the suite `lang` finds new ones ([languages](docs/handoff/languages-and-accessibility.md)) |
 | G54 | M | taken | **Films**: AV1 films made at random; AVIF photos; VP9 with 10 bits; the upper half of HE-AAC; chapters; subtitles that are pictures ([media](docs/handoff/media.md)) |
 | G55 | S | open | **Waiting by the time of day, what is left**: the browser and [the handheld](docs/handoff/handheld.md). Set forward, all timers of a page are due at once; set back, they stand still for as long. The desktop, its applications, the services and the web server go by `clock_ms()` ([why](docs/agents/pitfalls.md#values-and-types)); `grep -rn 'time_ms()' tools/browser tools/rg35xxsp` shows the others. The browser's cookies, its cache and its history want the time of day |
