@@ -686,8 +686,9 @@ OMG ships 21 zero-dependency pure-OMG standard library modules:
 - Kinds: RuntimeError, SyntaxError, TypeError, ValueError, IndexError,
   KeyError, ZeroDivisionError, AssertionError, UndefinedIdentError,
   FrozenWriteError, ModuleImportError.
-- Uncaught, an error prints a Python-style traceback on stderr and the
-  program exits with status 1. `exit(n)` exits with `n`;
+- Uncaught, an error prints a Python-style traceback on stderr (with the
+  lines of the source where `omg FILE` runs it; of more than 40 calls the
+  outermost and innermost 20) and the program exits with status 1. `exit(n)` exits with `n`;
   `exit_with_error(msg)` prints `msg` to stderr and exits 1 (cannot be
   caught).
 - `break`, `continue` and `return` inside `try` work.
