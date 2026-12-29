@@ -30,6 +30,7 @@ proc path_get_as(p, uva, last) {
         return buf
     }
     alloc r := link_follow(p, buf, last)
+    if r == 0 and __peek64(p + P_WAYS) != 0 { r := ways_allow(p, buf) }
     if r < 0 {
         return r
     }
@@ -46,7 +47,7 @@ proc path_copy(p, uva) {
         }
         return 0 - EFAULT
     }
-    if __peek64(p + P_ROOT) != 0 and path_made_up(buf) {
+    if (__peek64(p + P_ROOT) != 0 or ways_are_shut(p)) and path_made_up(buf) {
         # /dev, /proc and /sys are in the real root. Shut in as it is, the program means
         # directories on the disk with these names, and "/./dev" is only ever that.
         if n + 3 > PATH_MAX { return 0 - ENAMETOOLONG }
@@ -88,6 +89,7 @@ alloc O_DIRECTORY      := 65536
 alloc O_NOFOLLOW       := 131072
 alloc O_NOATIME        := 262144          # for the owner: nobody is to see that it was read
 alloc O_CLOEXEC        := 524288
+alloc O_NAMELESS       := 0x400000        # with O_DIRECTORY it is O_TMPFILE: a file that has no name
 alloc O_PATH           := 0x200000        # only its name counts: see named.omg
 
 alloc S_IFREG          := 0x81A4          # a file, rw-r--r--
@@ -125,7 +127,11 @@ proc sys_umask(p, mask) {
 }
 
 proc sys_open(p, upath, flags, mode) {
-    if (flags & O_PATH) != 0 { flags := flags & NAMED_FLAGS }
+    if (flags & O_PATH) != 0 {
+        flags := flags & NAMED_FLAGS
+    } elif (flags & O_NAMELESS) != 0 {
+        return nameless_open(p, upath, flags, new_mode(p, mode))
+    }
     alloc new_only := (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)
     alloc path := path_get_as(p, upath, new_only == 0 and (flags & O_NOFOLLOW) == 0)
     if path < 0 {
@@ -852,6 +858,7 @@ proc stat_entry(p, idx, ustat) {
     }
     alloc e := Ent(fs_node_ent(idx))                # E_KIND and the like are at the same places
     alloc size := 0
+    alloc unsaved := 0
     alloc kind := S_IFDIR & 0xF000
     alloc mtime := e.mtime
     if e.kind != ENT_DIR {
@@ -863,6 +870,7 @@ proc stat_entry(p, idx, ustat) {
         alloc f := of_find(fs_vol_of(idx), idx & NODE_MASK)
         if f != 0 {
             size := __peek64(f + OF_LEN)
+            unsaved := __peek64(f + OF_DIRTY) + __peek64(f + OF_LOOSE)
             if __peek64(f + OF_CHANGED) != 0 { mtime := __peek64(f + OF_WHEN) }
         }
     } elif fs_is_left(idx) {
@@ -874,7 +882,16 @@ proc stat_entry(p, idx, ustat) {
         alloc r := __icall3(more, fs_vol_of(idx), e, __peek64(p + P_BUF))
         if r != 0 { return r }
     }
+    stat_unsaved(__peek64(p + P_BUF), size, unsaved)
     return stat_give(p, ustat)
+}
+
+# So many pages of a file wait for the disk, or are there and the tree does not say so yet: each
+# has a block of its own then, if it has none now.
+proc stat_unsaved(st, size, pages) {
+    alloc whole := __lsr(size + 4095, 12) * 8
+    if pages == 0 or size <= SMALL_MOST or __peek64(st + 64) >= whole { return 0 }
+    return __poke64(st + 64, min2(whole, __peek64(st + 64) + pages * 8))
 }
 
 # The later one of two times.
@@ -1352,6 +1369,7 @@ alloc NAMES_NEW        := 0               # rename, and there must be nothing by
 alloc NAMES_REPLACE    := 1               # rename
 alloc NAMES_BOTH       := 2               # the file has both from now on
 alloc NAMES_BOTH_END   := 3               # the same with the file that a link leads to
+# NAMES_SWAP, 4: fs.omg
 
 proc two_names(p, old_dir, uold, new_dir, unew, how) {
     alloc old := path_get_in(p, old_dir, uold, how == NAMES_BOTH_END)
@@ -1366,12 +1384,15 @@ proc two_names(p, old_dir, uold, new_dir, unew, how) {
     cstr_copy(saved, old, PATH_MAX)
     alloc r := path_get_in(p, new_dir, unew, 0)
     if r >= 0 {
-        if how == NAMES_BOTH or how == NAMES_BOTH_END {
+        alloc open := how == NAMES_BOTH_END ? procfd_of(saved) : -1
+        if open >= 0 {
+            r := procfd_link(p, open, new_dir, r)
+        } elif how == NAMES_BOTH or how == NAMES_BOTH_END {
             r := fs_link(old_dir, saved, how == NAMES_BOTH_END, new_dir, r)
         } else {
             r := fs_rename_to(old_dir, saved, new_dir, r, how)
         }
-        if r == 0 - ENOENT and dev_find(saved) > 0 { r := 0 - EXDEV }
+        if r == 0 - ENOENT and open < 0 and (dev_find(saved) > 0 or procfd_of(saved) >= 0) { r := 0 - EXDEV }
     }
     kfree(saved)
     return r

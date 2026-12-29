@@ -1,0 +1,113 @@
+# tools/os/kernel/ways.omg
+#
+# openat2: open a file only if the way to it is one that the program allows (raw-mode x86-64).
+# A server opens like that what somebody else has named, and cannot be led out of its directory
+# by a link or by "..", whatever happens to the names in the meantime.
+#
+# What is allowed is in P_WAYS for as long as the call takes. fs_walk_names keeps to it where a
+# path is on a disk, and ways_link and ways_allow do for /dev, /proc and /sys.
+
+alloc OPEN2_SIZE         := 24              # struct open_how: flags, mode, ways
+alloc OPEN2_FLAGS       := 0x7FFFC3        # those that open knows
+
+# May the program be told for this call where it may go? Everything is there at once here, or
+# has to come from the disk, and nobody knows before. So with WAYS_KNOWN, which is not to wait
+# for a disk, the answer is always that it would, and the program asks again without it.
+proc sys_openat2(p, fd, upath, uhow, size) {
+    if __ult(size, OPEN2_SIZE) { return 0 - EINVAL }
+    if __ult(PAGE_SIZE, size) { return 0 - E2BIG }
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, uhow, size) == 0 { return 0 - EFAULT }
+    alloc i := OPEN2_SIZE
+    loop i < size {                             # of a newer kernel, which this program knows
+        if __peek8(buf + i) != 0 { return 0 - E2BIG }
+        i += 1
+    }
+    alloc flags := __peek64(buf)
+    alloc mode := __peek64(buf + 8)
+    alloc ways := __peek64(buf + 16)
+    if (flags & ~OPEN2_FLAGS) != 0 or (ways & ~WAYS_ALL) != 0 { return 0 - EINVAL }
+    if (ways & WAYS_SCOPED) == WAYS_SCOPED { return 0 - EINVAL }
+    alloc makes := (flags & (O_CREAT | O_NAMELESS)) != 0
+    if (mode & ~(makes ? 0xFFF : 0)) != 0 { return 0 - EINVAL }
+    if (flags & (O_DIRECTORY | O_CREAT)) == (O_DIRECTORY | O_CREAT) { return 0 - EINVAL }
+    if (flags & O_PATH) != 0 and (flags & ~NAMED_FLAGS) != 0 { return 0 - EINVAL }
+    if ways == 0 { return at_call(p, fd, 2, upath, flags, mode) }
+    if (ways & WAYS_KNOWN) != 0 { return 0 - EAGAIN }
+    alloc dir := 0
+    if (ways & WAYS_SCOPED) == 0 {
+        dir := at_dir(p, fd, upath)
+        if dir >= 0 {
+            if copy_from_user(__peek64(p + P_AS), buf, upath, 1) == 0 { return 0 - EFAULT }
+            if __peek8(buf) == 47 { dir := __peek64(p + P_ROOT) > 0 ? __peek64(p + P_ROOT) - 1 : FS_ROOT }     # there the way begins
+        }
+    } else {
+        dir := to_int(fd) == AT_FDCWD ? dir_keep(p) : fd_dir(p, fd)
+        if copy_from_user(__peek64(p + P_AS), buf, upath, 1) == 0 { return 0 - EFAULT }
+        if __peek8(buf) == 47 and ((ways & WAYS_BENEATH) != 0 or (dir >= 0 and node_is_made(dir))) { return 0 - EXDEV }
+    }
+    if dir < 0 { return dir }
+    __poke64(p + P_WAYS_TOP, dir)
+    __poke64(p + P_WAYS, ways)
+    alloc was := dir_other(p, dir)
+    alloc r := sys_open(p, upath, flags, mode)
+    dir_back(p, was)
+    __poke64(p + P_WAYS, 0)
+    return r
+}
+
+# Whether /dev, /proc and /sys are for this call only names in a directory that stands for the
+# root, as they are after chroot.
+proc ways_are_shut(p) {
+    return (__peek64(p + P_WAYS) & WAYS_ROOT) != 0 and __peek64(p + P_WAYS_TOP) != FS_ROOT
+}
+
+# Is the next link on the way of `path`, which is in one of those three, one that may be
+# followed? Some of those in /proc are none that could be read and gone along: they lead right
+# to a file, wherever that is. Returns 0 or an error.
+proc ways_link(ways, path, last) {
+    if procfd_std(path) != 0 {                  # /dev/stdin and so on
+        if last == 0 and __peek8(path + 5 + path_name_len(path + 5, PATH_MAX)) == 0 { return 0 }
+        if (ways & WAYS_NO_LINKS) != 0 { return 0 - ELOOP }
+        return (ways & (WAYS_BENEATH | WAYS_ONE_DISK)) != 0 ? 0 - EXDEV : 0
+    }
+    if cstr_starts_omg(path, "/proc/") == 0 { return 0 }
+    alloc end := path + 6 + path_name_len(path + 6, PATH_MAX)
+    alloc is_self := cstr_starts_omg(path, "/proc/self") != 0 or cstr_starts_omg(path, "/proc/thread-self") != 0
+    if is_self and (last != 0 or __peek8(end) != 0) and (ways & WAYS_NO_LINKS) != 0 { return 0 - ELOOP }
+    alloc name := path_rest(path + 6)
+    if cstr_starts_omg(name, "task/") != 0 { name := path_rest(path_rest(name)) }
+    alloc len := path_name_len(name, PATH_MAX)
+    if cstr_starts_omg(name, "fd/") != 0 {
+        name += 3
+        len := path_name_len(name, PATH_MAX)
+        if len == 0 { return 0 }
+    } elif (len != 3 or cstr_starts_omg(name, "exe") == 0 and cstr_starts_omg(name, "cwd") == 0) and (len != 4 or cstr_starts_omg(name, "root") == 0) {
+        return 0
+    }
+    if last == 0 and __peek8(name + len) == 0 { return 0 }
+    if (ways & (WAYS_NO_LINKS | WAYS_NO_MAGIC)) != 0 { return 0 - ELOOP }
+    return 0 - EXDEV                            # it can leave a directory and a disk
+}
+
+# The path has been followed as far as the kernel's own directories go. Is it still where it may
+# be? 0 or an error.
+proc ways_allow(p, path) {
+    alloc ways := __peek64(p + P_WAYS)
+    alloc dir := __peek64(p + P_CWD)
+    alloc in_made := node_is_made(dir)
+    alloc is_made := path_made_up(path)
+    if in_made == 0 and ((ways & WAYS_ONE_DISK) == 0 or is_made == 0) { return 0 }
+    if in_made == 0 { return 0 - EXDEV }
+    alloc top := kmalloc(PATH_MAX)
+    if top == 0 { return 0 - ENOMEM }
+    alloc n := made_path(dir, top)
+    alloc r := 0
+    if (ways & WAYS_ONE_DISK) != 0 and (is_made == 0 or made_disk(top) != made_disk(path)) { r := 0 - EXDEV }
+    if (ways & WAYS_SCOPED) != 0 {
+        alloc behind := __peek8(path + n)
+        if __memcmp(path, top, n) != 0 or (behind != 0 and behind != 47) { r := 0 - EXDEV }
+    }
+    kfree(top)
+    return r
+}
