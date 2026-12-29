@@ -98,7 +98,10 @@ weeks, after an update, or when the battery runs empty while it writes.
 - Hubs of USB 3: their fast half has only been tried with
   [an imitation](../../tools/os/README.md#hubs-of-usb-3). What does not work there goes on at the
   speed of USB 2, and the log says so.
-- No driver at all: volumes of a RAID, UASP, sound over HDMI, sound over USB on EHCI, OHCI and UHCI.
+- Disks on USB that take several commands at a time (UASP): only tried with
+  [QEMU's and imitated ones](../../tools/os/README.md#fast-usb-disks). One that gets into trouble goes
+  on the older way, and the log says `goes on without UASP`.
+- No driver at all: volumes of a RAID, sound over HDMI, sound over USB on EHCI, OHCI and UHCI.
 
 ## Rules that are easy to break
 
