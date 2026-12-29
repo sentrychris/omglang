@@ -1232,7 +1232,7 @@ alloc words := tasks.group(proc(g) {
     alloc b := g.start(proc() { sleep_ms(20) return "faster" })
     return [a.result(), b.result()]
 })
-emit words    # [slow, faster]
+emit list_join(words, " and ")    # slow and faster
 ```
 
 That takes 30 milliseconds, not 50.
