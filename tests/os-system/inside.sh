@@ -64,6 +64,14 @@ if [ -n "$again" ]; then
     until mails -F | grep -q "after the restart"; do sleep 1; done
     mails | sed 's/  */ /g; s/[0-9][0-9]:[0-9][0-9]/TIME/' >> /check/mails
     say mails
+    # A key of the notebook makes the screen darker, and then Ada wants it otherwise. She asks
+    # the login service, as her bar does.
+    until_said 'button "Brightness" = 100%'
+    printf '\004' | dd of=/dev/port bs=1 seek=1007 conv=notrunc 2> /dev/null
+    until_said 'button "Brightness" = 75%'
+    echo '{"do": "light", "to": 40}' | ada /bin/nc -w 2 -U /run/login/1000 > /check/light 2>&1
+    until_said 'button "Brightness" = 40%'
+    say brightness
     # Who sits at the computer may join a wireless network. It is there again after a rest.
     until_said 'button "Wi-Fi"'
     echo "a good password" | ada /bin/omg-wifi join Home > /check/wifi 2>&1

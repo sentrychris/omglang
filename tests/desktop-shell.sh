@@ -25,6 +25,7 @@
 #   leave     out of the desktop, with a window that does not close
 #   silent    a program that does not answer: waiting, and ending it
 #   trouble   a disk that fills up, a battery that runs down, and no memory left
+#   light     how bright the screen is, and that it is dark when nobody is there
 #   phones    a camera and phones on USB
 #   print     pictures of the screen and of a window with the key Print
 #   memory    windows, messages and the calendar 40 times: it gives all back
@@ -89,6 +90,20 @@ ds_run() {
         sound=$!
         echo "$sound" > "$at/pulse.pid"
     fi
+    local lamp=""
+    if [ "$1" = light ]; then
+        # The program that locks the screen is beside the shell.
+        mkdir -p "$at/bin"
+        cp "$DS/bin/omg-shell" "$at/bin/"
+        printf '#!/bin/sh\nexec "%s/bin/lamp" "%s" lock\n' "$DS" "$at" > "$at/bin/omg-greeter"
+        chmod +x "$at/bin/omg-greeter"
+        sed -i "s|$DS/bin/omg-shell|$at/bin/omg-shell|" "$at/session"
+        export OMG_POWER="$at/power.socket" OMG_LOGIN="$at/login.socket"
+        : > "$at/lamp"
+        "$DS/bin/lamp" "$at" > "$at/lamp.log" 2>&1 &
+        lamp=$!
+        echo "$lamp" > "$at/lamp.pid"
+    fi
     # the disk, the battery and the networks of this machine are none of our business
     mkdir -p "$at/trouble/run"
     local air=""
@@ -101,7 +116,7 @@ ds_run() {
     OMG_TROUBLE="$at/trouble" PULSE_SERVER="unix:$at/pulse" HOME="$at/home" XDG_RUNTIME_DIR="$at/run" XDG_DATA_HOME="$at/data" XDG_DATA_DIRS=/nowhere XDG_CONFIG_DIRS="$at/etc" USER=ada TZ=UTC \
         "$DS/bin/omg-desktop" --script "$at/script" --session "$at/session" >> "$at/log" 2>&1
     echo "ended with $?" >> "$at/log"
-    [ -z "$sound$air" ] || kill $sound $air 2> /dev/null
+    [ -z "$sound$air$lamp" ] || kill $sound $air $lamp 2> /dev/null
     # the time is another one every time
     desktop_log "$at/log" | sed -E -e "s|$at|DIR|g" -e 's/button "[0-9]{1,2}:[0-9]{2}( [AP]M)?"/button "TIME\1"/; s/Screenshot [-0-9]{10} [.0-9]{8}( \([0-9]\))?/Screenshot NOW/' > "$DS/$1.out"
 }
@@ -141,6 +156,7 @@ else
         ds_build many tests/desktop-shell/many.omg &
         ds_build soundd tools/desktop/sound/soundd.omg &
         ds_build tone tests/desktop-shell/tone.omg &
+        ds_build lamp tests/desktop-shell/lamp.omg &
         ds_build shots tests/desktop-shell/shots.omg &
         ds_build air tests/wifi/serving.omg &
         wait)"
@@ -160,7 +176,7 @@ else
     assert_eq "every program has an entry and a picture" "all of them" \
         "$("$OMG_NATIVE" tests/desktop-shell/entries.omg "$DS/icons" 2>&1)"
 
-    for name in launcher bar messages settings follow volume wireless songs keyboards typing language keys crash reports leave silent trouble phones print memory; do ds_run $name & done
+    for name in launcher bar messages settings follow volume light wireless songs keyboards typing language keys crash reports leave silent trouble phones print memory; do ds_run $name & done
     wait
     ds_check launcher "the launcher finds programs and starts them"
     ds_check bar "the bar shows windows, and its menus and the logo key work"
@@ -170,6 +186,7 @@ else
     ds_check settings "settings change while it runs"
     ds_check follow "frames, keyboard and pointer follow them too"
     ds_check volume "the volume, for everything and for one program"
+    ds_check light "how bright the screen is, and its light when nobody is there"
     ds_check wireless "wireless networks, from no adapter to one that is pulled out"
     ds_check songs "the keys for music"
     ds_check keyboards "the bar says which alphabet is on, and numbers are keys"
