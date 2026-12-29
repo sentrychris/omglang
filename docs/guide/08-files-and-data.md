@@ -149,7 +149,7 @@ proc show(lines, title) {
     alloc table := [["", *[f"{m:>10}" for m in months]]]
     for group, in_group in list.group_by(lines, proc(l) { return l.group }) {
         alloc by_month := list.group_by(in_group, proc(l) { return l.month })
-        append(table, [group] + [cents(dict.get(by_month, m, [])) for m in months])
+        append(table, [group] + [cents(by_month[m] ?? []) for m in months])
     }
     emit f"{title}\n\n{term.table(table)}"
 }
