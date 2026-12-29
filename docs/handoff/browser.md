@@ -112,9 +112,8 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 - What scripts no longer reach is freed when 100,000 new objects are there, and an element counts as one of them although it takes
   about 4 KB with its style. A script that made 300,000 `<div>` and threw them away had 540 MB at its highest.
 - No password for a proxy (407). `showModal()` does not lie above everything.
-  No `document.evaluate`, `elementsFromPoint`, `XMLSerializer`.
-- Letters are a whole number of pixels wide and not kerned; fonts that write pictures for
-  words (Material Icons) show the words.
+  No `document.evaluate`.
+- Letters that a font draws as one (fi) stay two, but for the words that a font of icons draws as a picture.
 
 ## Working on it
 
@@ -147,7 +146,8 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 | `letters.js`, `charsets.js` | regular expressions; old encodings |
 | `bigints.js` | expressions with `BigInt` and every other kind of value |
 
-- Use Liberation Mono at 10 or 20 pixels in pages made to be compared: other fonts have widths in fractions there.
+- Widths of text are Chromium's to a 64th of a pixel since December 2026, so pages made to be compared can use any
+  font that both have. `sans-serif` and `system-ui` are what the machine says there, and Liberation Sans here.
 - When laying out or painting raises an error, `trip()` in `page.omg` shows a page that
   says so, and all later measurements of scripts are 0. A test full of zeros has this cause.
 - Before a commit: `omg --check` on the changed files and `npm test` in `vscode/`, which finds

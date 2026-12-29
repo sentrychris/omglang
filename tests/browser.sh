@@ -583,6 +583,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-all-there.txt)" "$(br_page tests/browser/pages/js/all-there.html)"
     assert_eq "element.hidden: what the values of scripts mean" \
         "$(tr -d '\r' < tests/browser/want/js-hidden-values.txt)" "$(br_page tests/browser/pages/js/hidden-values.html)"
+    assert_eq "documents in XML are read and written" \
+        "$(tr -d '\r' < tests/browser/want/js-xml-text.txt)" "$(br_page tests/browser/pages/js/xml-text.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \

@@ -449,6 +449,8 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `subtle.omg` | 990 | `crypto.subtle`: the keys of scripts and what they may be used for. |
 | `around.omg` | 690 | What a window has around its document: `navigator`, `screen`, `performance`, `matchMedia()` and more. |
 | `beside.omg` | 630 | More of the same, in a small way: `navigator.storage` and `locks`, `Notification`, `trustedTypes`, subtitles. |
+| `papers.omg` | 180 | Documents of XML for scripts: `DOMParser`, `createDocument()`, `XMLSerializer`, and how names count in them. |
+| `xml.omg` | 670 | Reads XML into a tree, up to the first mistake, and writes a tree as XML. |
 | `drawn.omg` | 810 | What elements of drawings say in numbers: `baseVal`, `getCTM()`, `createSVGPoint()`, where the letters of a text are. |
 | `rects.omg` | 110 | `DOMRect`: where something is, as scripts are told. |
 | `sketch.omg` | 1,310 | `<canvas>` for scripts: the 2D context, gradients, patterns, `Path2D`, `ImageData`, `ImageBitmap`, `OffscreenCanvas`. |
@@ -1954,9 +1956,10 @@ Chromium's answer beside them.
   no AES keys of 192 bits (as Chromium). There is one registry of elements that
   scripts define, not one for a part of the page; `formStateRestoreCallback` is never called, and the
   properties that name other elements for a screen reader
-  (`ariaLabelledByElements` and its like) are missing. There are
-  no documents of XML: `DOMParser` reads them as HTML. There is no
-  `rejectionhandled` event. Requests are carried out one at a
+  (`ariaLabelledByElements` and its like) are missing. Documents of XML are
+  for scripts only: a page that a server calls `application/xhtml+xml` is read as HTML. In them
+  `innerHTML = ...` reads HTML, and no entities are known but those that a document makes itself. There is no
+  `document.evaluate()` and no `rejectionhandled` event. Requests are carried out one at a
   time while the page waits. There are no `storage` events: a page finds
   what another window has put into `localStorage`, but is not told. Windows cannot
   reach each other (`opener`).
@@ -1982,7 +1985,7 @@ Chromium's answer beside them.
   `view()`, `animation-range`); a transition to or from `auto`
   (`interpolate-size`) and `overlay` are not there; two pictures as backgrounds change in the middle and do not fade into one another.
   `offset-path` moves nothing.
-- **In CSS**: no `@scope`; no `tab-size`, `caret-color`, `zoom`;
+- **In CSS**: no `@scope`; no `tab-size`, `zoom`;
   in `@container` no `scroll-state()`; no perspective; what is scaled up is enlarged as a
   picture, letters too; no `border-image`; a background with `fixed` moves with its box; no
   `subgrid`, no text in columns (`column-count`), no vertical writing;
