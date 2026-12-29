@@ -1,0 +1,249 @@
+;;;omg
+
+# tools/code/git/changing.omg
+#
+# The commands that show what has changed in a file, and those that stage, unstage or take back a part of it.
+#
+# A part goes into the index as VS Code does it: the text in the index gets the chosen lines, and the result is stored as the new content
+# of the file there. It is done with bytes, so that all other lines stay what they are, with their ends and in their character set.
+
+import "std/path" as path
+import "../base/uri.omg" as uris
+import "../text/encodings.omg" as encodings
+import "model.omg" as model
+import "hunks.omg" as hunks
+
+# [left, right] of the comparison that shows a change, "" where there is no file, as VS Code chooses them.
+proc sides_of(f: Dict): [String] {
+    proc at(ref) { return model.uri_of(f.path, ref) }
+    if f.sub != "" { return ["", ""] }
+    alloc old := f.from != "" ? f.from : f.path
+    alloc k := f.kind
+    if k in ["index-modified", "index-renamed"] { return [model.uri_of(old, "HEAD"), at("")] }
+    if k == "type-changed" { return [at("HEAD"), f.group == "index" ? at("") : f.uri] }
+    if k == "intent-to-rename" { return [model.uri_of(old, "HEAD"), f.uri] }
+    if k in ["index-added", "index-copied"] { return ["", at("")] }
+    if k in ["index-deleted", "deleted"] { return [at(k == "deleted" ? "~" : "HEAD"), ""] }
+    if k == "modified" { return [at("~"), f.uri] }
+    if k == "deleted-by-us" { return [at("~1"), at("~3")] }
+    if k == "deleted-by-them" { return [at("~1"), at("~2")] }
+    if k == "both-deleted" { return [at("~1"), ""] }
+    return ["", f.uri]
+}
+proc title_of(f: Dict): String { return path.basename(f.path) + model.KINDS[f.kind][4] }
+
+proc add(o) {
+    alloc wb := o.wb
+    alloc m := o.model
+    alloc made := o.made
+    alloc TREE := ["workingTree", "untracked", "index", "merge"]
+
+    # --- showing ---
+
+    proc show_submodule(f) {
+        # "Subproject commit 1234...", on both sides
+        alloc h := f.hold
+        return h.r.ask(["--literal-pathspecs", "diff", "--submodule=log", *(f.group == "index" ? ["--cached"] : []), "--", f.name], {quiet: true}, proc(r) { return o.show_text(path.basename(f.path) + model.KINDS[f.kind][4], bytes_to_string(r.stdout)) })
+    }
+    proc open_change(f: Dict, how: Dict) {
+        if f.sub != "" { return show_submodule(f) }
+        alloc [left, right] := sides_of(f)
+        if f.kind in ["both-modified", "both-added"] and o.set("mergeEditor") == true and wb.commands.has("git.openMergeEditor") { return wb.commands.run("git.openMergeEditor", f.uri) }
+        if left != "" and right != "" { return wb.commands.run("vscode.diff", [left, right, title_of(f), how]) }
+        # only one side: it is shown by itself
+        alloc one := left != "" ? left : right
+        return m.versions.get_all([one], proc() { wb.editors.open(one, how) })
+    }
+    proc open_file(uri: String, how: Dict) {
+        # where the caret is in the page that shows another version of it
+        alloc e := wb.editors.editor()
+        alloc now := wb.editors.active
+        alloc more := {}
+        if e != none and e.model != none and now != none and now.uri != uri {
+            alloc u := e.model.uri
+            alloc p := u[:4] == "git:" ? model.version_of(u).path : uris.to_path(u)
+            if p == uris.to_path(uri) { more.selection := e.selections[0] }
+        }
+        return wb.editors.open(uri, {preview: false, **more, **how})
+    }
+    # a row of the view: what opens it. how: {preview, focus, side}
+    m.opens := proc(f, how) {
+        if o.set("openDiffOnClick") == false and f.kind not in ["deleted", "index-deleted"] { return wb.editors.open(f.uri, how) }
+        return open_change(f, how)
+    }
+
+    o.on("git.openChange", proc(a) {
+        for f in o.files_of(a, TREE) { open_change(f, {preview: length(a.files) <= 1}) }
+        return none
+    })
+    o.on("git.openAllChanges", proc(a) {
+        return o.with_hold(a, proc(h) {
+            for f in [*h.tree, *h.untracked] { if f.kind not in ["deleted", "deleted-by-them", "deleted-by-us", "both-deleted"] and f.sub == "" { wb.editors.open(f.uri, {preview: false, behind: true}) } }
+        })
+    })
+    proc file(a) {
+        if length(a.files) > 0 {
+            for f in a.files { if f.kind not in ["deleted", "index-deleted"] { open_file(f.uri, {focus: length(a.files) > 1 or a.item == none}) } }
+            return none
+        }
+        alloc uri := a.uri
+        if uri == "" {
+            alloc e := wb.editor()
+            uri := e != none and e.model != none ? e.model.uri : (wb.editors.active == none ? "" : wb.editors.active.subject())
+        }
+        if uri == "" { return none }
+        if uri[:4] == "git:" { uri := uris.of_path(model.version_of(uri).path) }
+        if uris.to_path(uri) == "" { return none }
+        if not file_exists(uris.to_path(uri)) { return wb.notify.warn(f"The file \"{path.basename(uris.to_path(uri))}\" is not there any more.", []) }
+        return open_file(uri, {})
+    }
+    o.on("git.openFile", file)
+    o.on("git.openFile2", file)
+    o.on("git.openHEADFile", proc(a) {
+        for f in o.files_of(a, TREE) {
+            alloc left := sides_of(f)[0]
+            if left == "" { return wb.notify.warn(f"HEAD version of \"{path.basename(f.path)}\" is not available.", []) }
+            return m.versions.get_all([left], proc() { wb.editors.open(left, {preview: length(a.files) == 0}) })
+        }
+        return none
+    })
+    # In another folder of the same repository: with the file as it is in the main one.
+    o.on("git.compareWithWorkspace", proc(a) {
+        for f in a.files {
+            alloc main := path.dirname(f.hold.r.place.common)
+            alloc there := path.join(main, f.name)
+            if f.hold.r.place.common == f.hold.r.place.git or not file_exists(there) { open_change(f, {preview: true}) } else { wb.commands.run("vscode.diff", [uris.of_path(there), sides_of(f)[1], title_of(f)]) }
+        }
+        return none
+    })
+    o.on("git.closeAllDiffEditors", proc(a) {
+        return wb.editors.close_all([p for p in wb.editors.pages() if p.kind in ["diff", "multidiff", "merge"]], proc(yes) { })
+    })
+    o.on("git.closeAllUnmodifiedEditors", proc(a) {
+        alloc changed := {}
+        for h in m.holds { for f in [*h.merge, *h.index, *h.tree, *h.untracked] { changed[f.path] := true } }
+        return wb.editors.close_all([p for p in wb.editors.pages() if p.kind in ["text", "image", "binary"] and not p.is_dirty() and uris.to_path(p.subject()) != "" and not has_key(changed, uris.to_path(p.subject()))], proc(yes) { })
+    })
+
+    # --- a part of a file ---
+
+    alloc none_there := "The selection range does not contain any changes."
+    # The editor that is meant and what it is compared with: {editor, left: URI, old: model, changes, view: the comparison, or none}, or none.
+    proc compared() {
+        alloc e := wb.editor()
+        if e == none or e.model == none { return none }
+        alloc k := e.up
+        loop k != none {
+            if has_key(k, "is_diff") { return {editor: k.b, left: k.a.model.uri, old: k.a.model, changes: k.changes, view: k} }
+            k := k.up
+        }
+        return m.marks == none ? none : m.marks.of_editor(e)
+    }
+    # What is in the index for a file, or in HEAD, as it lies there; fn gets bytes.
+    proc stored(uri, fn) { return m.versions.get(uri, proc(b) { return fn(b ?? bytes_repeat(0, 0)) }) }
+    # UTF-8 without a mark, and the way back
+    proc opened(b: Bytes, encoding: String): Dict {
+        alloc e := encodings.detect(b, {guess: false, candidates: [], otherwise: encoding})
+        return {text: encodings.decode(e.mark > 0 ? b[e.mark:] : b, e.id), id: e.id, mark: b[:e.mark]}
+    }
+    proc back(text: Bytes, o: Dict): Bytes {
+        alloc b := o.id in ["utf8", "utf8bom"] ? text : encodings.encode(text, o.id).bytes
+        return length(o.mark) == 0 ? b : hunks.joined([o.mark, b])
+    }
+    # These changes of the text go into the index.
+    proc stage(c: Dict, changes: [Dict]) {
+        alloc f := c.editor.model
+        alloc p := uris.to_path(f.uri)
+        alloc h := p == "" ? none : m.of(p)
+        if h == none or length(changes) == 0 { return none }
+        return stored(c.left, proc(b) {
+            alloc was := opened(b, f.encoding)
+            # a new file, or one in the index without anything in it, gets the character set that the file has
+            if length(b) == 0 { was := {**was, id: f.encoding, mark: encodings.mark(f.encoding)} }
+            return h.r.stage_text(h.r.inside(p), back(hunks.carried(was.text, f.file_bytes(), changes), was), o.told())
+        })
+    }
+    proc unstage(c: Dict, changes: [Dict]) {
+        alloc right := c.editor.model.uri
+        alloc v := model.version_of(right)
+        alloc h := m.of(v.path)
+        if h == none or length(changes) == 0 { return none }
+        return stored(c.left, proc(old) {
+            stored(right, proc(new) {
+                alloc a := opened(old, "utf8")
+                alloc b := opened(new, "utf8")
+                h.r.stage_text(h.r.inside(v.path), back(hunks.undone(a.text, b.text, changes), b), o.told())
+            })
+        })
+    }
+    # The lines of the old text come back, and the file is saved.
+    proc revert(c: Dict, changes: [Dict]) {
+        alloc e := c.editor
+        if e.model.readonly or length(changes) == 0 { return none }
+        e.edit([hunks.take_back(x, c.old, e.model) for x in changes], none, false)
+        if c.view != none { c.view.compute() }
+        if uris.to_path(e.model.uri) != "" { wb.files.save(e.model, {reason: "explicit"}, proc(ok) { }) }
+        return none
+    }
+    # [the comparison, the changes that the selections have to do with], or none and the user is told
+    proc chosen(whole: Bool) {
+        alloc c := compared()
+        if c == none { return none }
+        alloc list := []
+        if whole {
+            for l in hunks.lines_of(c.editor.selections) { for x in c.changes { if length(hunks.within([x], l[0], l[1])) > 0 and x not in list { append(list, x) } } }
+        } else { list := hunks.within_all(c.changes, c.editor.selections) }
+        if length(list) == 0 {
+            wb.notify.info(none_there, [])
+            return none
+        }
+        return [c, list]
+    }
+    made["git.stageSelectedRanges"] := proc(args) {
+        alloc x := chosen(false)
+        return x == none ? none : stage(x[0], x[1])
+    }
+    made["git.unstageSelectedRanges"] := proc(args) {
+        alloc x := chosen(false)
+        return x == none or x[0].editor.model.uri[:4] != "git:" ? none : unstage(x[0], x[1])
+    }
+    made["git.revertSelectedRanges"] := proc(args) {
+        alloc x := chosen(true)
+        return x == none ? none : revert(x[0], x[1])
+    }
+    # From buttons: {view, changes} beside a change, {editor, old, left, changes} in the peek; without any, the change at the caret.
+    proc given(args) {
+        if type_of(args) != 6 or not has_key(args, "changes") {
+            alloc c := compared()
+            if c == none { return none }
+            alloc line := c.editor.caret()[0]
+            alloc at := [x for x in c.changes if length(hunks.within([x], line, line + 1)) > 0]
+            if length(at) == 0 {
+                wb.notify.info("No hunk found at cursor position.", [])
+                return none
+            }
+            return [c, at[:1]]
+        }
+        if has_key(args, "view") and args.view != none { return [{editor: args.view.b, left: args.view.a.model.uri, old: args.view.a.model, view: args.view}, args.changes] }
+        return [{**args, view: none}, args.changes]
+    }
+    alloc stage_given := proc(args) {
+        alloc x := given(args)
+        return x == none ? none : stage(x[0], x[1])
+    }
+    made["git.diff.stageHunk"] := stage_given
+    made["git.diff.stageSelection"] := stage_given
+    made["git.stageChange"] := stage_given
+    made["git.unstageChange"] := proc(args) {
+        alloc x := given(args)
+        if x == none { return none }
+        alloc c := x[0]
+        # beside a text that is being edited the marks of what is staged are between HEAD and the index
+        return c.editor.model.uri[:4] == "git:" ? unstage(c, x[1]) : unstage({**c, editor: {model: {uri: model.uri_of(uris.to_path(c.editor.model.uri), "")}}}, x[1])
+    }
+    made["git.revertChange"] := proc(args) {
+        alloc x := given(args)
+        return x == none ? none : revert(x[0], x[1])
+    }
+    return none
+}

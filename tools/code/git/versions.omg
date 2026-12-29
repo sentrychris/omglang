@@ -1,0 +1,193 @@
+;;;omg
+
+# tools/code/git/versions.omg
+#
+# Files as they were: texts and pictures with a `git:` address, for editors and for whoever compares.
+#
+#     alloc u := model.uri_of("/home/ada/hello/a.omg", "HEAD")
+#     wb.git.versions.get(u, proc(b) { ... })       # the bytes, or none when there is no such file: at once if they are known
+#     wb.files.open(u)                              # a model that is empty until they are here, and read-only
+#
+# The part behind "ref": a commit or a branch; "" the index; "~" the index, or HEAD for a file that is not in it; "~1", "~2", "~3" the base, ours and
+# theirs of a conflict. What the index and HEAD have is looked at again when they are others: one question for all files together.
+
+import "std/path" as path
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../text/encodings.omg" as encodings
+import "model.omg" as model
+import "parse.omg" as parse
+
+alloc KEPT := 100                      # so many versions are kept that nobody shows
+
+class Versions {
+    alloc known := {}                  # uri -> {bytes, or none; id: of the object, "" when it is not known}
+    alloc waits := {}                  # uri -> those who wait for it
+    alloc stamps := {}                 # folder of a repository -> what the index and HEAD were
+    proc init(m) {
+        self.model := m
+        self.wb := m.wb
+        self.on_change := event.Event()        # the address of a version that is here now, or another one
+        m.on_change.on(proc(h) { return h == none ? self.retry() : self.check(h) })
+        self.wb.files.readers["git"] := proc(uri) { return self.read(uri) }
+        # one side of a comparison where there is no file
+        self.wb.files.readers["empty"] := proc(uri) { return {bytes: bytes_repeat(0, 0), readonly: true, language: self.language(uris.decode(uri[6:]), "")} }
+    }
+    proc language(p: String, first: String): String { return self.wb.languages.language_of(p, first) }
+
+    proc get(uri: String, fn: Proc) {
+        if has_key(self.known, uri) { return fn(self.known[uri].bytes) }
+        if has_key(self.waits, uri) { return append(self.waits[uri], fn) }
+        self.waits[uri] := [fn]
+        return self.ask(uri)
+    }
+    # Several, one after the other in time but beside each other in work: fn is called once, when all are here.
+    proc get_all(list: [String], fn: Proc) {
+        alloc need := [u for u in list if u[:4] == "git:"]
+        alloc left := length(need)
+        if left == 0 { return fn() }
+        for u in need {
+            self.get(u, proc(b) {
+                left -= 1
+                if left == 0 { fn() }
+            })
+        }
+        return none
+    }
+    proc ask(uri: String) {
+        alloc v := model.version_of(uri)
+        alloc h := v.path == "" ? none : self.model.of(v.path)
+        if h == none {
+            # its repository is not open yet: perhaps it will be
+            if self.model.state == "initialized" and v.path != "" and not has_key(self.asked, uri) {
+                self.asked[uri] := true
+                self.model.look_at(uris.of_path(v.path))
+                h := self.model.of(v.path)
+            }
+            if h == none { return self.model.state == "initialized" ? self.come(uri, none) : none }
+        }
+        alloc name := h.r.inside(v.path)
+        alloc ref := v.ref in ["~1", "~2", "~3"] ? v.ref[1:] : (v.ref == "~" ? "" : v.ref)
+        return h.r.content(name, ref, proc(b, r) {
+            if b == none and v.ref == "~" { return h.r.content(name, "HEAD", proc(b2, r2) { self.come(uri, b2) }) }
+            return self.come(uri, b)
+        })
+    }
+    alloc asked := {}
+    proc come(uri: String, b) {
+        if length(self.known) > KEPT { self.tidy() }
+        self.known[uri] := {bytes: b, id: has_key(self.known, uri) ? self.known[uri].id : ""}
+        alloc list := self.waits[uri] ?? []
+        dict_delete(self.waits, uri)
+        self.fill(uri)
+        for fn in list { fn(b) }
+        return self.on_change.fire(uri)
+    }
+    # Is it here, so that what is shown is what it is?
+    proc is_ready(uri: String): Bool { return uri[:4] != "git:" or has_key(self.known, uri) }
+    proc tidy() {
+        for u in dict_keys(self.known)[:KEPT // 2] { if self.wb.files.get(u) == none { dict_delete(self.known, u) } }
+        return none
+    }
+    # The repositories are others: those who have waited for one get it now.
+    proc retry() {
+        for u in dict_keys(self.waits) { if self.model.of(model.version_of(u).path) != none { self.ask(u) } }
+        return none
+    }
+    # Nobody will come any more.
+    proc over() {
+        for u in dict_keys(self.waits) { if self.model.of(model.version_of(u).path) == none { self.ask(u) } }
+        return none
+    }
+
+    # --- as texts ---
+
+    # In UTF-8. The character set is that of the file as it is open, else what the settings say.
+    proc text(uri: String, b: Bytes): Bytes {
+        alloc p := model.version_of(uri).path
+        alloc s := self.wb.settings
+        alloc m := self.wb.files.get(uris.of_path(p))
+        alloc e := encodings.detect(b, {guess: s.get("files.autoGuessEncoding") == true, candidates: s.get("files.candidateGuessEncodings") ?? [], otherwise: m != none and encodings.is_known(m.encoding) ? m.encoding : s.get("files.encoding") ?? "utf8"})
+        return encodings.decode(e.mark > 0 ? b[e.mark:] : b, e.id)
+    }
+    proc read(uri: String): Dict {
+        alloc p := model.version_of(uri).path
+        if not has_key(self.known, uri) {
+            # its text comes later
+            self.wb.win.after(0, proc() { self.get(uri, proc(b) { }) })
+            return {bytes: bytes_repeat(0, 0), readonly: true, language: self.language(p, "")}
+        }
+        alloc b := self.known[uri].bytes ?? bytes_repeat(0, 0)
+        alloc t := self.text(uri, b)
+        return {bytes: t, readonly: true, language: self.language(p, bytes_to_string(t[:200]))}
+    }
+    proc fill(uri: String) {
+        alloc m := self.wb.files.get(uri)
+        if m == none { return none }
+        alloc b := self.known[uri].bytes ?? bytes_repeat(0, 0)
+        m.set_text(self.text(uri, b), {reason: "disk"})
+        m.mark_saved()
+        return none
+    }
+
+    # --- when the index or HEAD are others ---
+
+    proc check(h) {
+        alloc i := file_info(path.join(h.r.place.git, "index"))
+        alloc stamp := (i == none ? "-" : f"{i.mtime}.{i.size}.{i.inode}") + " " + h.r.oid
+        if (self.stamps[h.top] ?? "") == stamp { return none }
+        self.stamps[h.top] := stamp
+        alloc index := {}
+        alloc head := {}
+        for u in dict_keys(self.known) {
+            alloc v := model.version_of(u)
+            alloc name := h.r.inside(v.path)
+            if name == none or is_id(v.ref) { continue }
+            alloc by := v.ref in ["", "~"] ? index : (v.ref == "HEAD" ? head : none)
+            # sides of conflicts, branches: they are asked for again
+            if by == none { self.again(u) } else { by[name] := [*(by[name] ?? []), u] }
+        }
+        proc compare(by, rows, at) {
+            alloc ids := {}
+            for row in rows {
+                alloc tab := str_find(row, "\t")
+                alloc w := parse.cut(row[:tab], " ")
+                # a file that is in a conflict has none
+                if at == 1 and w[2] != "0" { continue }
+                ids[row[tab + 1:]] := w[at]
+            }
+            for name, list in by {
+                for u in list {
+                    alloc id := ids[name] ?? "gone"
+                    if not has_key(self.known, u) { continue }
+                    if self.known[u].id == id { continue }
+                    self.known[u].id := id
+                    # what was asked for just now can be older or newer than this
+                    self.again(u)
+                }
+            }
+            return none
+        }
+        if length(index) > 0 { h.r.ask(["--literal-pathspecs", "ls-files", "--stage", "-z", "--", *dict_keys(index)], {quiet: true}, proc(r) { return r.code == 0 ? compare(index, parse.zeros(r.stdout, false), 1) : none }) }
+        if length(head) > 0 and h.r.oid != "" { h.r.ask(["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", *dict_keys(head)], {quiet: true}, proc(r2) { return r2.code == 0 ? compare(head, parse.zeros(r2.stdout, false), 2) : none }) }
+        return none
+    }
+    # Ask for it again. The old one stays until the new one is here.
+    proc again(uri: String) {
+        # nobody shows it: the next one who asks gets the new one
+        if self.wb.files.get(uri) == none {
+            dict_delete(self.known, uri)
+            return none
+        }
+        if has_key(self.waits, uri) { return none }
+        self.waits[uri] := []
+        return self.ask(uri)
+    }
+}
+
+# Is it the whole number of a commit? Then it always means the same.
+proc is_id(ref: String): Bool {
+    if length(ref) != 40 and length(ref) != 64 { return false }
+    for c in ref { if not (c >= "0" and c <= "9" or c >= "a" and c <= "f") { return false } }
+    return true
+}

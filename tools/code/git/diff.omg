@@ -1,0 +1,882 @@
+;;;omg
+
+# tools/code/git/diff.omg
+#
+# Two texts compared: beside each other, or as one with what is gone between its lines. The page for the editor area is in diffpage.omg.
+#
+#     alloc d := diff.DiffView(wb, {})
+#     d.set_models(left, right)          # models of ../text/model.omg; whoever made them closes them
+#     d.changes                          # [{old: [from, to], new: [from, to], inner}, ...], see changes.omg, and d.on_change when they are worked out
+#     d.go(1)   d.go(-1)                 # the next change, the one before
+#     d.set_how({inline: true})          # whatever the settings say. trim, hides, high: as high as its text, embedded: in a peek or a list
+#
+# `a` is the editor with the old text and `b` the one with the new text. When they are beside each other, gaps keep both level. When there is only
+# one, `a` is not seen, but its rows are drawn into gaps of `b`.
+
+import "../../draw/canvas.omg" as canvas
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../../ui/menus.omg" as menus
+import "../base/event.omg" as event
+import "../base/util.omg" as util
+import "../editor/paint.omg" as paint
+import "../work/look.omg" as look
+import "changes.omg" as changes
+import "hunks.omg" as hunks
+
+alloc OWNER := "diff"
+alloc LINE_ADDED := {background: "diffEditor.insertedLineBackground", margin: ["diffEditorGutter.insertedLineBackground", "diffEditor.insertedLineBackground"], whole_line: true}
+alloc LINE_GONE := {background: "diffEditor.removedLineBackground", margin: ["diffEditorGutter.removedLineBackground", "diffEditor.removedLineBackground"], whole_line: true}
+alloc ALL_ADDED := {background: "diffEditor.insertedTextBackground", border: "diffEditor.insertedTextBorder", whole_line: true}
+alloc ALL_GONE := {background: "diffEditor.removedTextBackground", border: "diffEditor.removedTextBorder", whole_line: true}
+alloc TEXT_ADDED := {background: "diffEditor.insertedTextBackground", border: "diffEditor.insertedTextBorder", shows_empty: true}
+alloc TEXT_GONE := {background: "diffEditor.removedTextBackground", border: "diffEditor.removedTextBorder", shows_empty: true}
+
+alloc STRIP := 35                      # the column with the buttons for a change
+alloc RULER := 30                      # the overview at the right
+alloc FOLD := 24                       # the row in the place of hidden lines
+
+# --- the overview ------------------------------------------------------------------------------------
+
+class Ruler extends core.Widget {
+    alloc hovers := true
+    proc init(view) {
+        super.init()
+        self.view := view
+    }
+    proc describe(): Dict { return {role: "none", name: "", value: "", states: [], rect: [self.x, self.y, 0, 0], kids: []} }
+    proc press(x, y, button, clicks, held) {
+        if button != 1 { return false }
+        self.to(y)
+        return true
+    }
+    proc drag(x, y) { return self.to(y) }
+    proc to(y) {
+        alloc e := self.view.b
+        return e.roll_to((y - self.y) * e.full_h() // util.most(1, self.h) - e.h // 2)
+    }
+    proc wheel(turn, x, y) { return self.view.b.wheel(turn, self.view.b.x + 1, y) }
+    proc paint() {
+        alloc v := self.view
+        alloc e := v.b
+        alloc c := look.c
+        canvas.fill(self.x, self.y, self.w, self.h, c["editor.background"])
+        if e.box == none or e.model == none { return none }
+        alloc all := util.most(1, e.full_h())
+        alloc red := strong(c["diffEditorOverview.removedForeground"], c["diffEditor.removedTextBackground"])
+        alloc green := strong(c["diffEditorOverview.insertedForeground"], c["diffEditor.insertedTextBackground"])
+        alloc half := self.w // 2
+        for r in v.rects() {
+            alloc y := self.y + r[0] * self.h // all
+            alloc h := util.most(theme.px(3), (r[0] + r[1]) * self.h // all - r[0] * self.h // all)
+            if r[2].old[1] > r[2].old[0] { canvas.fill(self.x, y, half, h, red) }
+            if r[2].new[1] > r[2].new[0] { canvas.fill(self.x + half, y, self.w - half, h, green) }
+        }
+        if e.full_h() > e.h { canvas.fill(self.x, self.y + e.top * self.h // all, self.w, util.most(theme.px(20), e.h * self.h // all), c["scrollbarSlider.background"]) }
+        return none
+    }
+}
+# A colour that is only laid thinly over a text, for a mark that has to be seen alone.
+proc strong(own: Int, other: Int): Int { return own != 0 ? own : look.faded(other, 0.75 / util.most(0.05, (other >> 24 & 255) / 255.0)) }
+
+# --- the buttons of a change --------------------------------------------------------------------------
+
+class Strip extends core.Widget {
+    alloc role := "toolbar"
+    alloc hovers := true
+    alloc mark := none                 # the button under the pointer
+    proc init(view) {
+        super.init()
+        self.view := view
+        self.name := "Actions for Changes"
+    }
+    # [{x, y, w, h, icon, tip, command, args, on: is its change the one in use?}, ...]
+    proc buttons(): [Dict] {
+        alloc v := self.view
+        alloc e := v.b
+        alloc wb := v.wb
+        alloc out := []
+        if e.box == none or e.model == none { return out }
+        alloc size := theme.px(22)
+        proc column(menu, y, high, args, on) {
+            alloc list := [it for it in wb.menus.live(menu, v.conditions) if it.icon != ""]
+            alloc x := self.x + (self.w - size) // 2
+            # beside each other where there is only one row, else one below the other
+            for k, it in list {
+                alloc bx := length(list) * size <= self.w ? self.x + (self.w - length(list) * size) // 2 + k * size : x
+                alloc by := length(list) * size <= self.w ? y + (util.least(high, theme.px(40)) - size) // 2 : y + k * size
+                if by + size < self.y or by > self.y + self.h { continue }
+                append(out, {x: bx, y: by, w: size, h: size, icon: it.icon, tip: it.title, command: it.command, args: args, on: on})
+            }
+            return none
+        }
+        alloc picked := [s for s in e.selections if s[0] != s[2] or s[1] != s[3]]
+        alloc some := length(picked) > 0 and e.focused() ? hunks.within_all(v.changes, picked) : []
+        if length(some) > 0 {
+            alloc first := hunks.lines_of(picked)[0][0]
+            column("diffEditor/gutter/selection", e.y + e.lines.top_of(first) - e.top, e.lines.row_h, {view: v, changes: some}, true)
+            return out
+        }
+        for r in v.rects() {
+            alloc y := e.y + r[0] - e.top
+            if y > self.y + self.h { break }
+            if y + r[1] < self.y { continue }
+            column("diffEditor/gutter/hunk", util.most(y, self.y), r[1], {view: v, changes: [r[2]]}, v.is_used(r[2]))
+        }
+        return out
+    }
+    proc under(x, y) {
+        for b in self.buttons() { if x >= b.x and x < b.x + b.w and y >= b.y and y < b.y + b.h { return b } }
+        return none
+    }
+    proc moved(x, y) {
+        self.mark := [x, y]
+        alloc b := self.under(x, y)
+        self.tip := b == none ? "" : b.tip
+        return self.damage()
+    }
+    proc leave() {
+        self.mark := none
+        self.damage()
+        return super.leave()
+    }
+    proc press(x, y, button, clicks, held) {
+        alloc b := self.under(x, y)
+        if button != 1 or b == none { return false }
+        self.view.wb.commands.run(b.command, b.args)
+        return true
+    }
+    proc wheel(turn, x, y) { return self.view.b.wheel(turn, self.view.b.x + 1, y) }
+    proc parts() { return [{role: "button", name: b.tip, value: "", states: [], rect: [b.x, b.y, b.w, b.h], kids: []} for b in self.buttons()] }
+    proc paint() {
+        alloc c := look.c
+        canvas.fill(self.x, self.y, self.w, self.h, c["editorGutter.background"] == 0 ? c["editor.background"] : c["editorGutter.background"])
+        alloc e := self.view.b
+        for b in self.buttons() {
+            alloc hot := self.mark != none and self.mark[0] >= b.x and self.mark[0] < b.x + b.w and self.mark[1] >= b.y and self.mark[1] < b.y + b.h
+            if hot { canvas.round_rect(b.x, b.y, b.w, b.h, theme.px(5), 0, c["toolbar.hoverBackground"] ?? c["list.hoverBackground"]) }
+            look.sign(b.icon, b.x + theme.px(3), b.y + theme.px(3), theme.px(16), hot or b.on or self.mark != none ? c["icon.foreground"] : look.faded(c["icon.foreground"], 0.45))
+        }
+        return none
+    }
+}
+
+# The line between both, to share the width in another way.
+class Split extends core.Widget {
+    alloc hovers := true
+    alloc from := 0
+    proc init(view) {
+        super.init()
+        self.view := view
+    }
+    proc describe(): Dict { return {role: "none", name: "", value: "", states: [], rect: [self.x, self.y, 0, 0], kids: []} }
+    proc pointer(x, y) { return "size-h" }
+    proc press(x, y, button, clicks, held) {
+        if button != 1 { return false }
+        self.from := x - self.x
+        if clicks == 2 {
+            self.view.ratio := 0.5
+            self.view.changed()
+        }
+        return true
+    }
+    proc drag(x, y) {
+        alloc v := self.view
+        v.ratio := util.between((x - self.from - v.x) * 1.0 / util.most(1, v.w - v.ruler_w()), 0.1, 0.9)
+        v.on_split.fire(v.ratio)
+        return v.changed()
+    }
+    proc paint() { return none }
+}
+
+# --- hidden lines -----------------------------------------------------------------------------------------------
+
+class Fold extends core.Widget {
+    alloc role := "button"
+    alloc hot := false
+    alloc pull := none
+    proc init(view, region) {
+        super.init()
+        self.view := view
+        self.region := region
+        self.name := f"{region.n} hidden lines"
+        self.tip := "Double-click to show all; drag the upper or the lower edge to show some of them"
+    }
+    proc tall(w) { return [theme.px(FOLD), theme.px(FOLD)] }
+    proc edge(y): Int { return y < self.y + theme.px(6) ? 1 : (y >= self.y + self.h - theme.px(6) ? 2 : 0) }
+    proc pointer(x, y) { return self.edge(y) != 0 ? "size-v" : "hand" }
+    proc press(x, y, button, clicks, held) {
+        if button != 1 { return false }
+        if clicks == 2 or x < self.x + theme.px(40) {
+            self.view.unfold(self.region, self.region.n, 0)
+            return true
+        }
+        if self.edge(y) != 0 { self.pull := {edge: self.edge(y), y: y, done: 0} }
+        return true
+    }
+    # Pulling an edge shows lines one by one.
+    proc drag(x, y) {
+        if self.pull == none { return none }
+        alloc n := util.most(0, (self.pull.edge == 1 ? y - self.pull.y : self.pull.y - y) // self.view.b.row_h())
+        if n > self.pull.done {
+            self.pull.done := n
+            self.pull.moved := true
+        }
+        return none
+    }
+    proc release(x, y, button) {
+        alloc p := self.pull
+        self.pull := none
+        if p == none { return none }
+        # a click on an edge shows a number of lines, see the settings
+        alloc n := p.done > 0 ? p.done : self.view.wb.settings.get("diffEditor.hideUnchangedRegions.revealLineCount") ?? 20
+        return self.view.unfold(self.region, p.edge == 1 ? n : 0, p.edge == 2 ? n : 0)
+    }
+    proc moved(x, y) {
+        self.hot := true
+        return self.damage()
+    }
+    proc leave() {
+        self.hot := false
+        self.damage()
+        return super.leave()
+    }
+    proc paint() {
+        alloc c := look.c
+        canvas.fill(self.x, self.y, self.w, self.h, c["diffEditor.unchangedRegionBackground"])
+        alloc edge := look.faded(c["diffEditor.unchangedRegionShadow"], 0.5)
+        canvas.fill(self.x, self.y, self.w, theme.px(1), edge)
+        canvas.fill(self.x, self.y + self.h - theme.px(1), self.w, theme.px(1), edge)
+        alloc ink := c["diffEditor.unchangedRegionForeground"]
+        look.sign("unfold", self.x + theme.px(12), self.y + theme.px(5), theme.px(14), ink)
+        core.text_in(utf8.cps(self.region.says), "small", self.x + theme.px(38), self.y, self.w - theme.px(40), self.h, "start", self.hot ? ink : look.faded(ink, 0.75))
+        return none
+    }
+}
+
+# --- both ------------------------------------------------------------------------------------------------------------
+
+class DiffView extends core.Widget {
+    alloc is_diff := true
+    alloc role := "group"
+    alloc waiting := false             # the texts are not here yet: nothing is compared
+    alloc clips := true
+    alloc changes := []
+    alloc known := false               # have they been worked out?
+    alloc gave_up := ""                # why they are not
+    alloc ratio := 0.5
+    alloc inline_now := false
+    alloc serial := 0
+    alloc zones_a := []
+    alloc zones_b := []
+    alloc shown_parts := []            # hidden regions of which the user has seen something: [{new, n, top, bottom}]
+    alloc regions := []
+    alloc aligned := none
+    alloc rolling := false
+    alloc places := none               # for rects()
+
+    proc init(wb, how: Dict) {
+        super.init()
+        self.wb := wb
+        self.how := {inline: none, trim: none, hides: none, high: false, embedded: false, strip: true, ruler: true, writes_left: false, **how}
+        self.name := "Diff Editor"
+        self.conditions := {}
+        self.on_change := event.Event()        # the changes are known, or others
+        self.on_split := event.Event()
+        self.bag := event.Bag()
+        self.a := wb.new_editor({name: "Original", context: {}})
+        self.b := wb.new_editor({name: "Modified", context: {}})
+        alloc both := {editorTextFocus: true, editorFocus: true, textInputFocus: true, editorReadonly: false, isInDiffEditor: true, inDiffEditor: true, isEmbeddedDiffEditor: self.how.embedded}
+        self.a.context := {**both, isInDiffLeftEditor: true, isInDiffRightEditor: false}
+        self.b.context := {**both, isInDiffLeftEditor: false, isInDiffRightEditor: true}
+        self.strip := Strip(self)
+        self.ruler := Ruler(self)
+        self.split := Split(self)
+        self.kids := [self.a, self.b, self.strip, self.ruler, self.split]
+        self.later := util.Later(wb.win, 200, proc() { self.compute() })
+        self.level := util.Later(wb.win, 0, proc() { self.align() })
+        self.read_options()
+        self.bag.add(self.b.on_scroll.on(proc(e) { self.follow(self.b, self.a) }))
+        self.bag.add(self.a.on_scroll.on(proc(e) { if not self.inline_now { self.follow(self.a, self.b) } }))
+        self.bag.add(self.b.on_layout.on(proc(e) { self.other_layout() }))
+        self.bag.add(self.a.on_layout.on(proc(e) { self.other_layout() }))
+        self.bag.add(self.b.on_cursor.on(proc(e) {
+            self.strip.damage()
+            self.last_side := self.b
+        }))
+        self.last_side := self.b
+        self.bag.add(self.a.on_focus.on(proc(e) { self.last_side := self.a }))
+        self.bag.add(self.b.on_focus.on(proc(e) { self.last_side := self.b }))
+        self.bag.add(self.b.on_click.on(proc(e) { self.clicked(e) }))
+        self.bag.add(wb.settings.on_change.on(proc(e) {
+            if not e.affects("diffEditor") and not e.affects("editor") { return none }
+            self.read_options()
+            self.compute()
+            return self.changed()
+        }))
+    }
+    proc set(id: String) { return self.wb.settings.get("diffEditor." + id) }
+    proc set_how(how: Dict) {
+        for k, v in how { self.how[k] := v }
+        self.read_options()
+        if self.a.model != none { self.compute() }
+        return self.changed()
+    }
+    proc trims(): Bool { return self.how.trim ?? (self.set("ignoreTrimWhitespace") != false) }
+    proc hides(): Bool { return self.how.hides ?? (self.set("hideUnchangedRegions.enabled") == true) }
+    proc wants_inline(w: Int): Bool {
+        if self.how.inline != none { return self.how.inline }
+        if self.set("renderSideBySide") == false { return true }
+        return self.set("useInlineViewWhenSpaceIsLimited") != false and w > 0 and w < self.breakpoint()
+    }
+    # So narrow that both do not fit beside each other.
+    proc breakpoint(): Int { return theme.px(self.set("renderSideBySideInlineBreakpoint") ?? 900) }
+    proc strip_w(): Int { return self.how.strip and self.set("renderGutterMenu") != false and (self.conditions.diffEditorModifiedWritable ?? false) ? theme.px(STRIP) : 0 }
+    proc ruler_w(): Int { return self.how.ruler ? theme.px(RULER) : 0 }
+    proc read_options() {
+        alloc wrap := self.set("wordWrap") ?? "inherit"
+        alloc both := {
+            "minimap.enabled": false, folding: false, "stickyScroll.enabled": self.hides() or self.how.embedded or self.how.high ? false : none, codeLens: self.set("codeLens") == true, "scrollbar.verticalHasArrows": false,
+            showFoldingControls: "never", lineDecorationsWidth: 14, lineNumbers: none, lineNumbersMinChars: none, overviewRulerLanes: 0, wordWrap: wrap == "inherit" ? none : wrap
+        }
+        if self.how.high { both := {**both, "scrollbar.vertical": "hidden", scrollBeyondLastLine: false, "scrollbar.alwaysConsumeMouseWheel": false} }
+        if self.inline_now {
+            alloc digits := util.most(3, length("" + util.most(self.a.model == none ? 0 : self.a.model.line_count(), self.b.model == none ? 0 : self.b.model.line_count())))
+            alloc one := self.set("hideOriginalLineNumbers") == true
+            both := {**both, lineNumbersMinChars: one ? digits + 1 : digits * 2 + 2}
+            self.b.set_options({**both, glyphMargin: self.how.embedded ? false : none, lineNumbers: proc(n) {
+                alloc was := one ? 0 : self.old_line(n - 1)
+                return (one ? "" : padded(was < 0 ? 0 : was + 1, digits) + " ") + padded(n, digits)
+            }})
+            # its lines are drawn between those of the other one
+            self.a.set_options({**both, glyphMargin: self.b.options.glyphMargin, wordWrap: self.b.options.wordWrap, readOnly: true, lineNumbers: proc(n) { return one ? "" : padded(n, digits) + list_join(list_repeat(" ", digits + 1), "") }})
+        } else {
+            self.a.set_options({**both, "scrollbar.vertical": "hidden", readOnly: not self.how.writes_left, glyphMargin: not self.how.embedded})
+            self.b.set_options({**both, glyphMargin: self.how.embedded ? false : none})
+        }
+        return none
+    }
+
+    # --- the texts ---
+
+    proc set_models(left, right) {
+        for stop in self.stops { stop() }
+        self.changes := []
+        self.known := false
+        self.regions := []
+        self.shown_parts := []
+        self.clear_zones()
+        self.a.set_model(left)
+        self.b.set_model(right)
+        self.stops := left == none ? [] : [left.on_change.on(proc(e) { self.text_changed(e) }), right.on_change.on(proc(e) { self.text_changed(e) })]
+        if left == none { return none }
+        self.tell()
+        self.read_options()
+        return self.compute()
+    }
+    alloc stops := []
+    # What conditions can ask.
+    proc tell() {
+        alloc right := self.b.model
+        self.conditions := {
+            diffEditorOriginalUri: self.a.model.uri, diffEditorModifiedUri: right.uri, diffEditorOriginalWritable: self.how.writes_left, diffEditorModifiedWritable: not right.readonly, diffEditorInlineMode: self.inline_now,
+            diffEditorHasChanges: length(self.changes) > 0, diffEditorRenderSideBySideInlineBreakpointReached: self.w < self.breakpoint()
+        }
+        self.context := self.conditions
+        self.a.context.editorReadonly := not self.how.writes_left
+        self.b.context.editorReadonly := right.readonly
+        return none
+    }
+    proc text_changed(e) {
+        # another text altogether is compared at once, what somebody types when there is a pause
+        if (e.reason ?? "") == "disk" { return self.compute() }
+        return self.later.call()
+    }
+    proc close() {
+        self.set_models(none, none)
+        self.later.stop()
+        self.level.stop()
+        self.bag.empty()
+        return none
+    }
+    proc compute() {
+        self.later.stop()
+        alloc a := self.a.model
+        alloc b := self.b.model
+        if a == none or self.waiting { return none }
+        alloc most := (self.set("maxFileSize") ?? 50) * 1000000
+        alloc x := a.bytes()
+        alloc y := b.bytes()
+        self.gave_up := ""
+        if most > 0 and (length(x) > most or length(y) > most) {
+            self.gave_up := "These files are too large to be compared (diffEditor.maxFileSize)."
+            self.changes := []
+        } else { self.changes := changes.lines(x, y, {trim: self.trims()}).changes }
+        self.known := true
+        self.serial += 1
+        self.find_regions()
+        self.tell()
+        self.dress()
+        self.on_change.fire(self)
+        return none
+    }
+    # The line of the old text that line n of the new one was, or -1.
+    proc old_line(n: Int): Int {
+        alloc c := self.change_before(n)
+        if c == none { return n }
+        return n < c.new[1] ? -1 : n - c.new[1] + c.old[1]
+    }
+    # The last change that begins at or before line n of the new text.
+    proc change_before(n: Int): Dict? {
+        alloc lo := 0
+        alloc hi := length(self.changes)
+        loop lo < hi {
+            alloc m := (lo + hi) // 2
+            if self.changes[m].new[0] <= n { lo := m + 1 } else { hi := m }
+        }
+        return lo == 0 ? none : self.changes[lo - 1]
+    }
+
+    # --- how it is shown ---
+
+    # Colours and gaps for the changes.
+    proc dress() {
+        alloc signs := self.set("renderIndicators") != false
+        alloc left := []
+        alloc right := []
+        alloc gone := signs ? {**LINE_GONE, sign: "remove"} : LINE_GONE
+        alloc added := signs ? {**LINE_ADDED, sign: "add"} : LINE_ADDED
+        for c in self.changes {
+            alloc one_sided := c.old[0] == c.old[1] or c.new[0] == c.new[1]
+            if c.old[1] > c.old[0] { append(left, {range: self.whole(self.a, c.old), style: gone}) }
+            if c.new[1] > c.new[0] { append(right, {range: self.whole(self.b, c.new), style: added}) }
+            if one_sided {
+                if c.old[1] > c.old[0] { append(left, {range: self.whole(self.a, c.old), style: ALL_GONE}) }
+                if c.new[1] > c.new[0] { append(right, {range: self.whole(self.b, c.new), style: ALL_ADDED}) }
+            } else {
+                for i in c.inner {
+                    append(left, {range: i.old, style: TEXT_GONE})
+                    append(right, {range: i.new, style: TEXT_ADDED})
+                }
+            }
+        }
+        self.a.decorate(OWNER, left)
+        self.b.decorate(OWNER, right)
+        self.aligned := none
+        self.align()
+        self.strip.damage()
+        self.ruler.damage()
+        return none
+    }
+    proc whole(e, lines) { return [lines[0], 0, lines[1] - 1, e.model.line_length(lines[1] - 1)] }
+    proc clear_zones() {
+        self.a.zones.change([], self.zones_a)
+        self.b.zones.change([], self.zones_b)
+        self.zones_a := []
+        self.zones_b := []
+        return none
+    }
+    # How many pixels lines are high, without gaps.
+    proc high(e, from: Int, to: Int): Int {
+        if to <= from { return 0 }
+        if e.lines.blocks == none { return (to - from) * e.lines.row_h }
+        if e.cols > 0 and to - from < 2000 { for i in from..to { e.know_line(i) } }
+        return ((to >= e.lines.n ? e.lines.raw_total() : e.lines.raw_before(to)) - e.lines.raw_before(from)) * e.lines.row_h
+    }
+    # The gaps, so that what belongs together stands side by side.
+    proc align() {
+        self.level.stop()
+        alloc a := self.a
+        alloc b := self.b
+        if a.model == none or a.box == none or b.box == none { return none }
+        alloc key := [self.serial, self.inline_now, a.cols, b.cols, a.lines.row_h, a.cols > 0 ? [a.lines.raw_total(), b.lines.raw_total()] : 0, self.region_key]
+        if key == self.aligned { return none }
+        self.aligned := key
+        alloc za := []
+        alloc zb := []
+        if self.inline_now {
+            for c in self.changes {
+                if c.old[1] == c.old[0] { continue }
+                alloc h := self.high(a, c.old[0], c.old[1])
+                append(zb, {above: c.new[0], height: h, full: true, still: true, data: c, order: 5, paint: proc(e, x, y, w, h) { return self.paint_gone(c, x, y) }})
+            }
+        } else {
+            alloc at := [0, 0]
+            proc gap(list, line, px) { return append(list, {line: line - 1, height: px, full: true, still: true, order: 5, paint: self.how.embedded ? none : stripes}) }
+            proc emit_to(o, n) {
+                if o < at[0] or n < at[1] or o == at[0] and n == at[1] { return none }
+                alloc ha := self.high(a, at[0], o)
+                alloc hb := self.high(b, at[1], n)
+                at := [o, n]
+                if ha < hb { gap(za, o, hb - ha) } elif hb < ha { gap(zb, n, ha - hb) }
+                return none
+            }
+            # lines that are the same can be broken into another number of rows
+            proc same_to(o, n) {
+                if a.cols == 0 and b.cols == 0 {
+                    at := [o, n]
+                    return none
+                }
+                if self.high(a, at[0], o) == self.high(b, at[1], n) {
+                    at := [o, n]
+                    return none
+                }
+                loop at[0] < o { emit_to(at[0] + 1, at[1] + 1) }
+                return none
+            }
+            for c2 in self.changes {
+                same_to(c2.old[0], c2.new[0])
+                for i in c2.inner {
+                    # text before or behind a change in a line that is the same on both sides holds these lines together
+                    if i.old[1] > 0 and i.new[1] > 0 { emit_to(i.old[0], i.new[0]) }
+                    if i.old[3] < a.model.line_length(i.old[2]) and i.new[3] < b.model.line_length(i.new[2]) { emit_to(i.old[2], i.new[2]) }
+                }
+                emit_to(c2.old[1], c2.new[1])
+            }
+            same_to(a.model.line_count(), b.model.line_count())
+        }
+        for r in self.regions {
+            if r.n <= 0 { continue }
+            append(zb, {line: r.new - 1, height: theme.px(FOLD), full: true, order: 9, widget: Fold(self, r)})
+            append(za, {line: r.old - 1, height: theme.px(FOLD), full: true, order: 9, widget: Fold(self, r)})
+        }
+        alloc hide := self.regions
+        a.hidden(OWNER, [[r2.old, r2.old + r2.n - 1] for r2 in hide if r2.n > 0])
+        b.hidden(OWNER, [[r3.new, r3.new + r3.n - 1] for r3 in hide if r3.n > 0])
+        self.zones_a := a.zones.change(za, self.zones_a)
+        self.zones_b := b.zones.change(zb, self.zones_b)
+        self.places := none
+        self.follow(b, a)
+        if self.how.high and self.win != none { self.changed() }
+        return none
+    }
+    alloc region_key := 0
+    proc other_layout() {
+        self.places := none
+        self.strip.damage()
+        self.ruler.damage()
+        return self.level.soon()
+    }
+    # Both are scrolled together.
+    proc follow(from, to) {
+        if self.rolling { return none }
+        self.rolling := true
+        if self.inline_now {
+            self.a.left := self.b.left
+        } else {
+            to.roll_to(from.top)
+            to.roll_x(from.left)
+        }
+        self.rolling := false
+        self.strip.damage()
+        self.ruler.damage()
+        return none
+    }
+    # Where the changes are: [[y, height, change], ...], counted from the top of the new text, gaps and all.
+    proc rects(): List {
+        if self.places != none { return self.places }
+        alloc e := self.b
+        alloc out := []
+        alloc n := e.model.line_count()
+        for c in self.changes {
+            alloc y0 := c.new[0] >= n ? e.lines.height() : e.lines.top_of(c.new[0])
+            alloc y1 := c.new[1] >= n ? e.lines.height() : e.lines.top_of(c.new[1])
+            alloc here := self.high(e, c.new[0], c.new[1])
+            alloc there := self.high(self.a, c.old[0], c.old[1])
+            # the gap is above the lines when all is one, below them when they are beside each other
+            if self.inline_now { append(out, [y0 - there, util.most(here + there, theme.px(4)), c]) } elif here == 0 { append(out, [y1 - there, there, c]) } else { append(out, [y0, util.most(here, there), c]) }
+        }
+        self.places := out
+        return out
+    }
+
+    # Lines of the old text in a gap of the new one: they are drawn as the old editor would.
+    proc paint_gone(c, x, y) {
+        alloc a := self.a
+        alloc clip := canvas.get_clip()
+        alloc h := a.lines.row_h
+        alloc items := []
+        alloc at := y
+        for line in c.old[0]..c.old[1] {
+            for sub in 0..a.lines.rows_of(line) {
+                if at + h > clip[1] and at < clip[3] { append(items, {line: line, sub: sub, y: at, zone: none}) }
+                at += h
+            }
+            if at >= clip[3] { break }
+        }
+        if length(items) == 0 { return none }
+        if length(a.pics) > 300 { a.pics := {} }
+        alloc f := paint.Frame(a, items)
+        f.carets := {}
+        for i, it in items {
+            alloc p := paint.picture(a, f, i, it)
+            a.pics[f"{it.line}/{it.sub}"] := p
+            canvas.paste(p.pic, x, it.y)
+        }
+        return none
+    }
+
+    # --- its place ---
+
+    proc wide() { return [theme.px(200), theme.px(800)] }
+    # As high as all of it, for lists of comparisons.
+    proc tall(w: Int): [Int] {
+        if not self.how.high { return [theme.px(100), theme.px(400)] }
+        alloc h := util.most(self.b.lines.height(), self.inline_now ? 0 : self.a.lines.height())
+        return [h, h]
+    }
+    proc arrange() {
+        alloc inline := self.wants_inline(self.w)
+        if inline != self.inline_now {
+            self.inline_now := inline
+            if self.b.model != none { self.tell() }
+            self.clear_zones()
+            self.aligned := none
+            self.read_options()
+        }
+        alloc strip := self.strip_w()
+        alloc ruler := self.ruler_w()
+        alloc rest := self.w - ruler
+        self.strip.shown := strip > 0
+        self.ruler.shown := ruler > 0
+        self.split.shown := not inline
+        self.a.shown := not inline
+        if inline {
+            self.strip.put(self.x, self.y, strip, self.h)
+            self.b.put(self.x + strip, self.y, rest - strip, self.h)
+            self.a.put(self.x + strip, self.y, rest - strip, self.h)
+        } else {
+            alloc left := util.between(floor(rest * self.ratio), theme.px(80), util.most(theme.px(80), rest - theme.px(80) - strip))
+            self.a.put(self.x, self.y, left, self.h)
+            self.strip.put(self.x + left, self.y, strip, self.h)
+            self.b.put(self.x + left + strip, self.y, rest - left - strip, self.h)
+            self.split.put(self.x + left - theme.px(2), self.y, theme.px(4), self.h)
+        }
+        if ruler > 0 { self.ruler.put(self.x + rest, self.y, ruler, self.h) }
+        self.places := none
+        return self.align()
+    }
+    proc focus() { return self.wb.win.set_focus(self.last_side.shown ? self.last_side : self.b) }
+    proc paint() { return canvas.fill(self.x, self.y, self.w, self.h, look.c["editor.background"]) }
+    proc paint_after() {
+        if not self.inline_now and self.strip_w() == 0 { canvas.fill(self.b.x - theme.px(1), self.y, theme.px(1), self.h, look.faded(look.c["foreground"], 0.15)) }
+        return none
+    }
+
+    # --- moving ---
+
+    proc is_used(c: Dict): Bool {
+        alloc line := self.b.caret()[0]
+        return self.b.focused() and (line >= c.new[0] and line < c.new[1] or c.new[0] == c.new[1] and line == c.new[0])
+    }
+    # The next change behind the caret, or the one before it; round and round.
+    proc go(by: Int): Dict? {
+        if length(self.changes) == 0 { return none }
+        alloc line := self.b.caret()[0]
+        alloc to := none
+        if by > 0 {
+            for c in self.changes { if to == none and c.new[0] > line { to := c } }
+            if to == none { to := self.changes[0] }
+        } else {
+            for c2 in self.changes { if c2.new[0] < line { to := c2 } }
+            if to == none { to := self.changes[-1] }
+        }
+        self.go_to(to)
+        return to
+    }
+    proc go_to(c: Dict) {
+        alloc e := self.b
+        alloc line := util.least(c.new[0], e.model.line_count() - 1)
+        self.show_line(line)
+        e.set_selections([[line, 0, line, 0]], "command")
+        for p in self.rects() {
+            if p[2].new[0] != c.new[0] { continue }
+            # all of it in the middle, or its beginning at the top when it is too high for that
+            e.roll_to(p[1] > e.h ? p[0] - e.lines.row_h : p[0] - (e.h - p[1]) // 2)
+        }
+        return none
+    }
+    # A line of the new text that is folded away comes back with those around it.
+    proc show_line(line: Int) {
+        for r in self.regions { if r.n > 0 and line >= r.new and line < r.new + r.n { return self.unfold(r, r.n, 0) } }
+        return none
+    }
+    # The place on the other side that belongs to the caret.
+    proc switch_side() {
+        alloc to := self.last_side.id == self.a.id ? self.b : self.a
+        if not to.shown { return none }
+        alloc from := self.last_side
+        alloc p := from.caret()
+        alloc line := p[0]
+        if from.id == self.b.id {
+            alloc was := self.old_line(line)
+            alloc c := self.change_before(line)
+            line := was >= 0 ? was : c.old[0] + util.least(line - c.new[0], util.most(0, c.old[1] - c.old[0] - 1))
+        } else {
+            alloc by := 0
+            for c2 in self.changes {
+                if c2.old[0] > line { break }
+                if line < c2.old[1] {
+                    line := c2.new[0] + util.least(line - c2.old[0], util.most(0, c2.new[1] - c2.new[0] - 1))
+                    by := 0
+                    break
+                }
+                by := c2.new[1] - c2.old[1]
+            }
+            line += by
+        }
+        line := util.between(line, 0, to.model.line_count() - 1)
+        alloc v := to.model.valid([line, p[1]])
+        self.wb.win.set_focus(to)
+        return to.set_selections([[*v, *v]], "command")
+    }
+
+    # --- hidden lines ---
+
+    # What is not changed is folded away but for some lines around each change.
+    proc find_regions() {
+        alloc before := self.regions
+        self.regions := []
+        self.region_key += 1
+        if not self.hides() or self.gave_up != "" { return none }
+        alloc edge := util.most(1, self.set("hideUnchangedRegions.contextLineCount") ?? 3)
+        alloc least := util.most(1, self.set("hideUnchangedRegions.minimumLineCount") ?? 3)
+        alloc na := self.a.model.line_count()
+        alloc nb := self.b.model.line_count()
+        alloc o := 0
+        alloc n := 0
+        for c in [*self.changes, {old: [na, na], new: [nb, nb]}] {
+            alloc count := c.new[0] - n
+            alloc first := o == 0 and n == 0
+            alloc last := c.new[0] == nb and c.old[0] == na
+            alloc skip := 0
+            alloc size := 0
+            if first or last {
+                if count >= edge + least {
+                    skip := first ? 0 : edge
+                    size := count - (first and last ? 0 : edge)
+                }
+            } elif count >= edge * 2 + least {
+                skip := edge
+                size := count - edge * 2
+            }
+            if size > 0 {
+                alloc r := {old: o + skip, new: n + skip, n: size, all: size, says: ""}
+                # what the user has made visible of it stays so
+                for b in before {
+                    if b.all == b.n or b.new > r.new + r.n or b.new + b.n < r.new { continue }
+                    alloc top := util.between(b.new - r.new, 0, r.n)
+                    alloc bottom := util.between(r.new + r.n - (b.new + b.n), 0, r.n - top)
+                    r := {old: r.old + top, new: r.new + top, n: r.n - top - bottom, all: r.all, says: ""}
+                }
+                append(self.regions, r)
+            }
+            o := c.old[1]
+            n := c.new[1]
+        }
+        for r2 in self.regions { r2.says := self.say_region(r2) }
+        return none
+    }
+    proc say_region(r): String {
+        alloc says := r.n == 1 ? "1 hidden line" : f"{r.n} hidden lines"
+        if r.n > 0 and has_key(self.wb, "symbols") {
+            alloc names := []
+            try { for s in self.wb.symbols.path_at(self.b.model, [r.new + r.n - 1, 0]) { append(names, s.name) } } except { }
+            if length(names) > 0 { says += "  ·  " + list_join(names, " › ") }
+        }
+        return says
+    }
+    proc unfold(r: Dict, top: Int, bottom: Int) {
+        for x in self.regions {
+            if x.new != r.new { continue }
+            top := util.between(top, 0, x.n)
+            bottom := util.between(bottom, 0, x.n - top)
+            x.new += top
+            x.old += top
+            x.n -= top + bottom
+            x.says := self.say_region(x)
+        }
+        self.region_key += 1
+        return self.align()
+    }
+    proc show_all(yes: Bool) {
+        if yes {
+            for r in self.regions { r.n := 0 }
+        } else {
+            for r2 in self.regions { r2.all := r2.n }
+            self.regions := []
+            self.find_regions()
+        }
+        self.region_key += 1
+        return self.align()
+    }
+
+    # --- changing ---
+
+    # The changes that a command is for: those that came with the button, or those that the selections have to do with.
+    proc meant(args): [Dict] {
+        if type_of(args) == 6 and has_key(args, "changes") { return args.changes }
+        return hunks.within_all(self.changes, self.b.selections)
+    }
+    # Put the old text back in the place of these changes.
+    proc revert(list: [Dict]) {
+        if self.b.model.readonly or length(list) == 0 { return none }
+        self.b.edit([hunks.take_back(c, self.a.model, self.b.model) for c in list], none, false)
+        return self.compute()
+    }
+    # The right button on lines that are gone, where they are shown between those that are there.
+    proc clicked(e) {
+        if e.part != "zone" or not self.inline_now or e.zone == none or e.zone.data == none { return none }
+        if e.button != 3 { return none }
+        e.taken := true
+        alloc c := e.zone.data
+        alloc line := util.least(c.old[0] + (e.y - self.b.y + self.b.top - self.b.lines.zone_top(e.zone)) // self.a.lines.row_h, c.old[1] - 1)
+        alloc win := self.wb.win
+        alloc list := [
+            menus.item(c.old[1] - c.old[0] == 1 ? "Copy Deleted Line" : "Copy Deleted Lines", "", proc() { win.copy(bytes_to_string(self.a.model.bytes_in(self.whole(self.a, c.old))) + "\n") }),
+            *(c.old[1] - c.old[0] > 1 ? [menus.item(f"Copy Deleted Line ({line + 1})", "", proc() { win.copy(self.a.model.line_text(line)) })] : [])
+        ]
+        if not self.b.model.readonly { list := [*list, menus.line(), menus.item("Revert This Change", "", proc() { self.revert([c]) })] }
+        return menus.open_at(win, list, e.x, e.y)
+    }
+}
+
+proc padded(n: Int, digits: Int): String {
+    alloc s := n <= 0 ? "" : "" + n
+    return length(s) >= digits ? s : list_join(list_repeat(" ", digits - length(s)), "") + s
+}
+
+# The pattern of a gap where there is nothing on this side.
+alloc tiles := {}
+proc stripes(e, x, y, w, h) {
+    alloc c := look.c["diffEditor.diagonalFill"]
+    if c == 0 { return none }
+    alloc step := theme.px(8)
+    alloc wide := step * 32
+    alloc key := f"{look.now.serial}/{step}"
+    if not has_key(tiles, key) {
+        for k in dict_keys(tiles) { dict_delete(tiles, k) }
+        alloc p := canvas.make(wide, step)
+        alloc before := canvas.target(p)
+        canvas.clip(0, 0, wide, step)
+        canvas.fill(0, 0, wide, step, look.c["editor.background"])
+        for i in -1..33 { canvas.polygon([i * step, step, i * step + step, 0, i * step + step + step // 8 + 1, 0, i * step + step // 8 + 1, step], c) }
+        canvas.target(before)
+        tiles[key] := p
+    }
+    alloc clip := canvas.get_clip()
+    # the pattern stays where it is while the text is scrolled
+    alloc y0 := y
+    loop y0 < y + h {
+        if y0 + step > clip[1] and y0 < clip[3] {
+            alloc x0 := x
+            loop x0 < x + w {
+                canvas.paste(tiles[key], x0, y0)
+                x0 += wide
+            }
+        }
+        y0 += step
+    }
+    return none
+}
