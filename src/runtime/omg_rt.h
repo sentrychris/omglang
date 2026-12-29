@@ -3264,7 +3264,7 @@ static Value omg_builtin_method_self(Value p) {
 OMG_NORETURN static void omg_no_key(OmgDict *d, const char *key, size_t klen) {
     const char *of = omg_class_name(d);
     if (of) omg_panicf("KeyError", "%s has no field or method '%.*s'", of, (int)klen, key);
-    omg_panicf("KeyError", "\"Key '%.*s' not found\"", (int)klen, key);
+    omg_panicf("KeyError", "Key '%.*s' not found", (int)klen, key);
 }
 
 static Value omg_dict_get_nh(OmgDict *d, const char *key, size_t klen, uint64_t h) {
@@ -4397,12 +4397,27 @@ static inline Value omg_add_onto(Value a, Value b, const Value *slot) {
 /* int(x) — truncate float toward zero, parse string, pass-through int. */
 static Value omg_builtin_int(Value v) {
     if (v.tag == OMG_NONE) return omg_int(0);
+    /* A text is the right kind for int(), and not for an operator: what it says is wrong. */
+    if (v.tag == OMG_STR) {
+        int64_t n;
+        if (!omg_parse_int(v.v.s->data, v.v.s->len, &n)) {
+            omg_panicf("ValueError", "cannot make an Int of '%.*s'", (int)v.v.s->len, v.v.s->data);
+        }
+        return omg_int(n);
+    }
     return omg_int(omg_as_int(v));
 }
 
 /* float(x) — widen int, parse string, pass-through float. */
 static Value omg_builtin_float(Value v) {
     if (v.tag == OMG_NONE) return omg_float(0.0);
+    if (v.tag == OMG_STR) {
+        double d;
+        if (!omg_parse_float(v.v.s->data, v.v.s->len, &d)) {
+            omg_panicf("ValueError", "cannot make a Float of '%.*s'", (int)v.v.s->len, v.v.s->data);
+        }
+        return omg_float(d);
+    }
     return omg_float(omg_as_double(v));
 }
 
@@ -5495,7 +5510,7 @@ static Value omg_builtin_stdin_read_bytes(void) {
 
 /* print(s): like emit, but no trailing newline. Used for REPL prompts. */
 static Value omg_builtin_print(Value v) {
-    if (v.tag != OMG_STR) omg_panic("TypeError", "print() expects a string");
+    if (v.tag != OMG_STR) omg_panic("TypeError", "print() expects a string (emit writes any value)");
     if (v.v.s->len > 0) fwrite(v.v.s->data, 1, v.v.s->len, stdout);
     if (fflush(stdout) != 0 || ferror(stdout)) omg_out_failed();
     return omg_none();

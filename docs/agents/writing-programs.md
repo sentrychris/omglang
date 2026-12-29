@@ -293,7 +293,7 @@ proc parse_port(text) {
             raise("ValueError", "port out of range: " + text)
         }
         return p
-    } except e: TypeError | ValueError {    # int() raises a TypeError for "http"
+    } except e: ValueError {        # int() raises one for "http" as well
         emit "bad port (" + e + ")"
         return false
     }
