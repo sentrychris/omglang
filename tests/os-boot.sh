@@ -4193,6 +4193,120 @@ assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
 
 # Webcams that do not exist, through the kernel: tests/camera.sh has the same without it. Their
 # pictures come in packets that keep time, some 8,000 of them in a second.
+# Sound, microphones and webcams on the USB controllers from before USB 3. QEMU has no hub that
+# translates for slow devices, so those are at an OHCI or a UHCI controller here
+# (tests/os/usb_old.omg has the hub).
+osb_part_oldsound() {
+local ohci="-device pci-ohci,id=usb" uhci="-device piix3-usb-uhci,id=usb" ehci="-device usb-ehci,id=usb" kind
+section "OMG-OS: sound and webcams on USB controllers from before USB 3"
+for kind in ohci uhci; do
+    (
+        for osb_i in 1 2 3; do
+            # shellcheck disable=SC2086
+            osb_start "olddsp-$kind" "$OSB_W/spawn.img" -snapshot -M q35 ${!kind} "${osb_full[@]}" \
+                -device usb-audio,bus=usb.0,audiodev=snd0 -audiodev "wav,id=snd0,path=$OSB_W/olddsp-$kind.wav,out.frequency=48000"
+            osb_wait '^\[OMG-OS\] Console ready'
+            osb_wait 'QEMU USB Audio.*, sound'
+            sleep 1.2
+            osb_type "usound"
+            osb_wait '^\[TERM\] sound done$'
+            sleep 0.5
+            osb_stop
+            osb_log="$OSB_LOG"
+            echo "$(osb_shown usound | sed '/^usound (pid/d') $(osb_notes "$OSB_W/olddsp-$kind.wav")" > "$OSB_W/olddsp-$kind.said"
+            [ "$(cat "$OSB_W/olddsp-$kind.said")" = "$(cat tests/fixtures/os/usound.expected) 6" ] && break
+        done
+    ) &
+done
+wait
+for kind in ohci uhci; do
+    assert_eq "a loudspeaker on ${kind^^}, and its notes are heard" "$(cat tests/fixtures/os/usound.expected) 6" "$(cat "$OSB_W/olddsp-$kind.said")"
+done
+
+if ! "$OSB_QEMU" -device help 2>/dev/null | grep -q '"usb-redir"'; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "QEMU has usb-redir" "OMG_OS_REQUIRE_QEMU is set and this QEMU cannot do that"
+    else
+        echo "  (skipped: this QEMU has no usb-redir)"
+    fi
+    return
+fi
+
+# The imitated cards check every sample that they get.
+local source what
+for source in tests/fixtures/os/usb_card tests/fixtures/os/uplug tests/camera/camera_test; do
+    "$OMG_NATIVE" --build "$source.omg" "$OSB_W/old-${source##*/}" >/dev/null 2>&1 &
+done
+"$OMG_NATIVE" --build tests/fixtures/os/usb_thing.omg "$OSB_W/old-thing" >/dev/null 2>&1 &
+"$OMG_NATIVE" --build --raw tools/usb/raw/talk.omg "$OSB_W/old-talk" >/dev/null 2>&1 &
+wait
+osb_build=$("$OSB_W/build_os" --size 64 --add "$OSB_W/old-uplug=bin/uplug" --add "$OSB_W/old-camera_test=bin/camera_test" \
+    --add "$OSB_W/old-talk=bin/omg-usb-talk" "$OSB_W/oldsound-os" 2>&1)
+assert_contains "the disk with programs that play and that film builds" "13 files" "$osb_build"
+old_redir() {
+    echo "-chardev socket,id=card,path=$OSB_W/$1.sock,server=on,wait=off -device usb-redir,chardev=card,bus=usb.0"
+}
+local -A cards=([ohci]="headset desk odd mono old" [uhci]="headset desk mono stubborn torn" [ehci]="adapter studio high")
+for kind in ohci uhci ehci; do
+    (
+        # shellcheck disable=SC2046,SC2086
+        osb_start "oldcards-$kind" "$OSB_W/oldsound-os.img" -snapshot -M q35 -audiodev none,id=snd0 ${!kind} \
+            -fw_cfg "name=opt/omgos/cmdline,string=console=serial" $(old_redir "oldcards-$kind")
+        osb_wait '^\[OMG-OS\] Console ready'
+        osb_type "uplug 0 24000"
+        osb_wait '^\[TERM\] uplug: ready'
+        # shellcheck disable=SC2086
+        timeout $((OSB_TIMEOUT * 4)) "$OSB_W/old-usb_card" "$OSB_W/oldcards-$kind.sock" 24000 ${cards[$kind]} headset \
+            > "$OSB_W/oldcards-$kind.txt" 2>&1 &
+        osb_says "^headset: plugged in" "$OSB_W/oldcards-$kind.txt" "$([ $kind = ehci ] && echo 1 || echo 2)"
+        kill $!
+        osb_stop
+    ) &
+done
+wait
+for kind in ohci uhci ehci; do
+    assert_eq "cards on ${kind^^}, and each hears every sample" \
+        "$(for what in ${cards[$kind]}; do grep "^$what:" tests/fixtures/os/usb_card.expected; done)" \
+        "$(sed '/: plugged in$/d' "$OSB_W/oldcards-$kind.txt")"
+done
+
+# Their microphones, where no sample may be missing.
+for kind in ohci uhci ehci; do
+    cp tests/fixtures/os/uhear.expected "$OSB_W/oldhears-$kind.want"
+    # shellcheck disable=SC2086
+    (osb_hear "oldhears-$kind" "$([ $kind = ehci ] && echo meeting || echo headset)" ${!kind} \
+        -chardev "socket,id=card,path=$OSB_W/oldhears-$kind.sock,server=on,wait=off" -device usb-redir,chardev=card,bus=usb.0) &
+done
+wait
+for kind in ohci uhci ehci; do
+    assert_eq "a microphone on ${kind^^} is heard, every sample" "$(cat "$OSB_W/oldhears-$kind.want")" "$(cat "$OSB_W/oldhears-$kind.said")"
+done
+
+# A webcam at 480 Mbit/s, and one at 12.
+for kind in ehci ohci uhci; do
+    what=webcam
+    [ $kind = ehci ] || what=webcam:slow
+    (
+        # shellcheck disable=SC2046,SC2086
+        osb_start "oldeye-$kind" "$OSB_W/oldsound-os.img" -snapshot -m 512M -M q35 ${!kind} \
+            -fw_cfg "name=opt/omgos/cmdline,string=console=serial" $(old_redir "oldeye-$kind")
+        osb_wait '^\[OMG-OS\] Console ready'
+        timeout $((OSB_TIMEOUT * 4)) "$OSB_W/old-thing" "$OSB_W/oldeye-$kind.sock" $what > /dev/null 2>&1 &
+        osb_wait '^\[OMG-OS\] USB .* port .*not used'
+        osb_type "camera_test /bin/omg-usb-talk $what@/dev/bus/usb/001/002"
+        osb_wait '^\[TERM\] webcam.*: \(ok\|[0-9]* faults\)'
+        osb_stop
+        kill $!
+        tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] //p' | grep 'WRONG\|^webcam.*: \|rror' > "$OSB_W/oldeye-$kind.said"
+    ) &
+done
+wait
+for kind in ehci ohci uhci; do
+    assert_eq "the pictures of a webcam on ${kind^^}" "webcam$([ $kind = ehci ] || echo :slow): ok" "$(cat "$OSB_W/oldeye-$kind.said")"
+done
+assert_eq "nothing else went wrong" "" "$(grep -h 'PANIC\|BUG' "$OSB_W"/old{dsp,cards,hears,eye}-*.log)"
+}
+
 osb_part_webcam() {
 section "OMG-OS: webcams"
 if ! "$OSB_QEMU" -device help 2>/dev/null | grep -q '"usb-redir"'; then
@@ -4814,7 +4928,7 @@ for osb_p in $OSB_PARTS; do case "$OSB_ALONE" in *" $osb_p "*) ;; *) OSB_BESIDE=
 [ -z "$OSB_BESIDE" ] || side_by_side osb_part $OSB_BESIDE
 for osb_p in $OSB_PARTS; do case "$OSB_ALONE" in *" $osb_p "*) osb_part "$osb_p" ;; esac; done
 [ -z "$OSB_BESIDE" ] || show_times "part of it" "$SIDE_TIMES"
-side_by_side osb_part ${OS_BOOT:-main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks uasp liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound usbfiles pci phones webcam usbprint braille panic broken}
+side_by_side osb_part ${OS_BOOT:-main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb oldusb sticks uasp liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound oldsound usbfiles pci phones webcam usbprint braille panic broken}
 assert_eq "no line was waited for in vain" "" "$(cat "$OSB_W/in-vain" 2>/dev/null)"
 
 trap - PIPE

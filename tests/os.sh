@@ -763,12 +763,13 @@ section "OMG-OS: older USB controllers"
     cat tests/raw/lib.omg
     echo 'alloc XH_RING := 64'
     grep -h '^alloc \(USB_\(FULL\|LOW\|HIGH\) \|XR_\|TRB_\|CC_\|HC_\|PORT_\|XH_SLOT_MOST\|CHAN_USB \)' \
-        tools/os/kernel/usb.omg tools/os/kernel/xhci.omg tools/os/kernel/usb_files.omg
+        tools/os/kernel/usb.omg tools/os/kernel/xhci.omg tools/os/kernel/usb_files.omg tools/os/kernel/usb_iso.omg
     sed -nE '/^proc (ring_[a-z]*|trb_put)\(/,/^}/p' tools/os/kernel/xhci.omg
     sed -n '/^proc uf_take_back(/,/^}/p' tools/os/kernel/usb_files.omg
     sed 's/__peek32(/get32(/g; s/__poke32(/set32(/g; s/__inw(/get16(/g; s/__out[wl](/set16(/g
         s/__rdtsc()/get_time()/g; s/__pause()/step()/g' tools/os/kernel/usb_old.omg \
-        tools/os/kernel/ehci.omg tools/os/kernel/ohci.omg tools/os/kernel/uhci.omg
+        tools/os/kernel/old_iso.omg tools/os/kernel/ehci.omg tools/os/kernel/ehci_iso.omg \
+        tools/os/kernel/ohci.omg tools/os/kernel/uhci.omg
     cat tests/os/usb_around.omg tests/os/usb_old.omg
 } > "$OS_W/usb_old.omg"
 old_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/usb_old.omg" "$OS_W/usb_old" 2>&1)
