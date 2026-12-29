@@ -14,6 +14,9 @@
 import "client.omg" as sound
 import "out.omg" as out
 
+alloc HEAD := 44                # bytes in front of the sound
+alloc LONGEST := 4_294_967_000  # bytes of sound: the head has room for no larger number
+
 proc usage() {
     exit_with_error("usage: record [--time SECONDS] [--rate N] [--channels 1|2] [--quiet] FILE.wav | -")
     return none
@@ -24,6 +27,15 @@ proc number(name, text, least, most) {
     try { n := int(text) } except e { }
     if n < least or n > most { exit_with_error(f"record: {name} has to be a number from {least} to {most}") }
     return n
+}
+
+# Whether somebody has asked it to stop. A signal that comes while it waits ends the waiting.
+alloc hung_up := []
+proc ends() {
+    for name in signals_seen() {
+        if name == "HUP" { append(hung_up, name) }
+    }
+    return interrupted() > 0 or length(hung_up) > 0
 }
 
 proc trouble(e) {
@@ -38,6 +50,14 @@ proc head(rate, channels, size) {
     out.put32(b, 28, rate * 2 * channels)
     out.put16(b, 32, 2 * channels)
     return b
+}
+
+# Tell the head of the file how much sound there is, and go on behind it.
+proc tell(f, rate, channels, size) {
+    file_seek(f, 0)
+    file_write(f, head(rate, channels, size))
+    file_seek(f, HEAD + size)
+    return size
 }
 
 # How far the loudest sample of a piece is from silence.
@@ -105,19 +125,25 @@ proc main() {
         if wav { file_write(f, head(rate, channels, 0)) }
     } except e { trouble(e) }
 
-    interrupted()                           # from here on Ctrl+C only ends the recording
+    # From here on Ctrl+C only ends the recording, and so does closing the terminal's window.
+    interrupted()
+    if signal_action("HUP") != "ignore" { signal_action("HUP", "count") }
     if wav and not quiet {
         emit f"{mic.title}, {mic.muted ? "muted" : f"at {mic.percent} %"}" + (time == 0 ? ". Ctrl+C ends the recording." : "")
     }
     alloc frame := 2 * channels
-    alloc most := time == 0 ? 4_294_967_000 : time * rate * frame
-    most -= most % frame
+    # What goes to another program has no end by itself.
+    alloc longest := LONGEST - LONGEST % frame
+    alloc most := time == 0 ? (wav ? longest : 1 << 60) : time * rate * frame
+    alloc short := wav and most > longest
+    most := short ? longest : most
     alloc size := 0
+    alloc told := 0                         # what the head says: about a second less at most
     alloc loud := 0
     alloc silent := 0
     alloc why := ""
     try {
-        loop size < most and interrupted() == 0 {
+        loop size < most and not ends() {
             alloc b := sound.heard(c, 500)
             if b == false {
                 why := "the sound server has ended the recording"
@@ -125,7 +151,7 @@ proc main() {
             }
             if b == none {
                 silent += 1
-                if silent >= 6 and interrupted() == 0 {
+                if silent >= 6 and not ends() {
                     why := "nothing comes from the microphone any more"
                     break
                 }
@@ -135,17 +161,19 @@ proc main() {
             if length(b) > most - size { b := b[:most - size] }
             file_write(f, b)
             size += length(b)
+            if wav and size - told >= rate * frame {
+                # What cannot be wound back, a pipe for example, hears of that only at the end.
+                try { told := tell(f, rate, channels, size) } except e { told := LONGEST }
+            }
             alloc v := loudest(b)
             loud := v > loud ? v : loud
         }
     } except e { why := e[(str_find(e, ": ") < 0 ? -2 : str_find(e, ": ")) + 2:] }
     try {
-        if wav {
-            file_seek(f, 0)
-            file_write(f, head(rate, channels, size))
-        }
+        if wav { tell(f, rate, channels, size) }
         file_close(f)
     } except e { why := why == "" ? e : why }
+    if why == "" and size == most and (short or time == 0) { why := "a WAV file cannot be longer" }
     if wav and not quiet { emit f"{path}: " + about(float(size) / float(rate * frame), loud) }
     if why != "" { exit_with_error(f"record: {why}") }
     return none
