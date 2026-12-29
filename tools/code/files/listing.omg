@@ -1,0 +1,209 @@
+;;;omg
+
+# tools/code/files/listing.omg
+#
+# What is in a folder, as the explorer shows it: without what files.exclude hides, in the order of explorer.sortOrder, with files below others. A
+# folder with a hundred thousand files takes a while, so the work is done in pieces and the window goes on meanwhile; small ones are ready at once.
+#
+#     alloc l := listing.Lister(wb)
+#     l.read("/home/ada/src", "/home/ada", proc(r) { ... r.list ... })
+#         r: {list: [{id, text, path, dir, below: [the same, ...]}, ...], stamp, error}; stamp changes when something is added to the folder or removed
+
+import "std/path" as path
+import "../base/glob.omg" as glob
+import "../base/order.omg" as order
+import "naming.omg" as naming
+
+alloc AT_ONCE := 40                    # ms that it may take before the window has its turn
+alloc PIECE := 8                       # ms for each piece after that
+
+# Do one piece of work after the other: each proc in `parts` is called until it says that it is done, true.
+proc in_pieces(win, parts: List, done: Proc) {
+    alloc at := 0
+    proc go(ms) {
+        alloc until := clock_ms() + ms
+        loop at < length(parts) {
+            alloc part := parts[at]
+            if part() { at += 1 }
+            if at < length(parts) and clock_ms() >= until and win != none {
+                win.after(0, proc() { go(PIECE) })
+                return none
+            }
+        }
+        return done()
+    }
+    return go(AT_ONCE)
+}
+
+# Sorts a long list a bit at a time.
+class Sorter {
+    proc init(list: List, less: Proc) {
+        self.fn := less
+        self.list := list
+        self.runs := []                # sorted pieces
+        self.next := []                # those of the next round
+        self.at := 0
+        self.out := none               # two of them on their way into one: [a, b, i, k]
+    }
+    proc step(): Bool {
+        alloc fn := self.fn
+        if self.at < length(self.list) {
+            append(self.runs, order.sorted(self.list[self.at:self.at + 256], fn))
+            self.at += 256
+            return length(self.list) <= 256
+        }
+        if self.out == none {
+            if length(self.runs) == 0 {
+                if length(self.next) <= 1 { return true }
+                self.runs := self.next
+                self.next := []
+            }
+            if length(self.runs) == 1 {
+                append(self.next, list_pop(self.runs))
+                return length(self.next) == 1
+            }
+            # pairs in the order of the list: equal ones stay as they were
+            alloc a := self.runs[0]
+            alloc b := self.runs[1]
+            self.runs := self.runs[2:]
+            if fn(b[0], a[-1]) >= 0 {
+                append(self.next, [*a, *b])
+                return false
+            }
+            self.out := [a, b, 0, 0, []]
+        }
+        alloc [a2, b2, i, k, made] := self.out
+        alloc left := 512
+        loop left > 0 and i < length(a2) and k < length(b2) {
+            if fn(b2[k], a2[i]) < 0 {
+                append(made, b2[k])
+                k += 1
+            } else {
+                append(made, a2[i])
+                i += 1
+            }
+            left -= 1
+        }
+        if i < length(a2) and k < length(b2) {
+            self.out[2] := i
+            self.out[3] := k
+            return false
+        }
+        append(self.next, [*made, *a2[i:], *b2[k:]])
+        self.out := none
+        return false
+    }
+    proc result(): List { return length(self.runs) > 0 ? self.runs[0] : (length(self.next) > 0 ? self.next[0] : []) }
+}
+
+class Lister {
+    proc init(wb) {
+        self.wb := wb
+        self.of_root := {}             # workspace folder -> what its settings say
+    }
+    # Settings have changed: ask for them again.
+    proc forget() { self.of_root := {} }
+    proc rules(root: String): Dict {
+        if has_key(self.of_root, root) { return self.of_root[root] }
+        alloc ask := proc(id) { return self.wb.settings.get(id) }
+        alloc nested := ask("explorer.fileNesting.enabled") == true
+        alloc r := {
+            hide: glob.Rules(ask("files.exclude") ?? {}, {folders: true}), sort: ask("explorer.sortOrder"), back: ask("explorer.sortOrderReverse") == true,
+            names: {upper: order.by_upper, lower: order.by_lower, unicode: order.by_unicode}[ask("explorer.sortOrderLexicographicOptions")] ?? order.by_name,
+            nests: nested ? naming.Nests(ask("explorer.fileNesting.patterns") ?? {}) : none, compact: ask("explorer.compactFolders") == true
+        }
+        self.of_root[root] := r
+        return r
+    }
+    # Does the explorer leave it out?
+    proc is_hidden(p: String, root: String): Bool { return p != root and self.rules(root).hide.has(p[length(root == "/" ? "" : root) + 1:], proc(name) { return file_exists(path.dirname(p) + "/" + name) }) }
+
+    proc read(folder: String, root: String, done: Proc) {
+        alloc r := self.rules(root)
+        alloc names := []
+        alloc stamp := stamp_of(folder)
+        try { names := read_dir(folder) } except problem { return done({list: [], stamp: stamp, error: str_error(problem)}) }
+        alloc start := folder == "/" ? "/" : folder + "/"
+        alloc inside := length(folder) > length(root) ? folder[length(root == "/" ? "" : root) + 1:] + "/" : ""
+        alloc all := none
+        proc beside(name) {
+            if all == none { all := {n: true for n in names} }
+            return has_key(all, name)
+        }
+        alloc [dirs, files, times, nests] := [[], [], {}, {}]
+        alloc at := 0
+        alloc timed := r.sort == "modified"
+        alloc no_rules := r.hide.is_empty()
+        proc look() {
+            for i in at..(at + 200 < length(names) ? at + 200 : length(names)) {
+                alloc name := names[i]
+                if not no_rules and r.hide.find(inside + name, beside) != none { continue }
+                if is_dir(start + name) { append(dirs, name) } else { append(files, name) }
+                if timed { times[name] := (file_info(start + name, true) ?? {mtime: 0}).mtime }
+            }
+            at += 200
+            return at >= length(names)
+        }
+        alloc fn := r.names
+        proc by_time(a, b) { return times[a] != times[b] ? (times[a] < times[b] ? 1 : -1) : fn(a, b) }
+        proc by_type(a, b) { return order.by_type(a, b, fn) }
+        proc turned(f) { return r.back ? proc(a, b) { return f(b, a) } : f }
+        alloc file_fn := turned(r.sort == "type" ? by_type : (timed ? by_time : fn))
+        alloc dir_fn := turned(timed ? by_time : fn)
+        alloc [first, second] := [none, none]
+        proc nest() {
+            if r.nests != none { nests := r.nests.order(files, path.basename(folder)) }
+            if r.nests != none { files := [f for f in files if has_key(nests, f)] }
+            if r.sort == "mixed" {
+                alloc kind := {d: true for d in dirs}
+                first := Sorter([*dirs, *files], turned(fn))
+                second := Sorter([], fn)
+                times := kind
+            } else {
+                first := Sorter(dirs, dir_fn)
+                second := Sorter(files, file_fn)
+            }
+            return true
+        }
+        alloc list := []
+        proc item(name, dir) {
+            alloc it := {id: start + name, text: name, path: start + name, dir: dir}
+            alloc under := nests[name] ?? []
+            if not dir and length(under) > 0 { it.below := [item(n, false) for n in order.sorted(under, file_fn)] }
+            return it
+        }
+        alloc made := none
+        alloc k := 0
+        proc make() {
+            if made == none {
+                if r.sort == "mixed" { made := [[n, has_key(times, n)] for n in first.result()] } else {
+                    alloc d := [[n, true] for n in first.result()]
+                    alloc f := [[n, false] for n in second.result()]
+                    if r.sort == "foldersNestsFiles" {
+                        alloc over := proc(n) { return length(nests[n[0]] ?? []) > 0 }
+                        f := r.back ? [*[n for n in f if not over(n)], *[n for n in f if over(n)]] : [*[n for n in f if over(n)], *[n for n in f if not over(n)]]
+                    }
+                    # turned around, folders are at the end, too
+                    made := (r.sort == "filesFirst") != r.back ? [*f, *d] : [*d, *f]
+                }
+            }
+            for i in k..(k + 500 < length(made) ? k + 500 : length(made)) { append(list, item(made[i][0], made[i][1])) }
+            k += 500
+            return k >= length(made)
+        }
+        return in_pieces(self.wb.win, [look, nest, proc() { return first.step() }, proc() { return second.step() }, make], proc() { done({list: list, stamp: stamp, error: ""}) })
+    }
+}
+
+proc stamp_of(folder: String): Int {
+    alloc i := file_info(folder, true)
+    if i == none { return -1 }
+    # what is added in the same moment would not be seen: ask once more
+    alloc now := time_ms()
+    return now - i.mtime < 50 and now >= i.mtime ? 0 : i.mtime
+}
+proc str_error(problem): String {
+    alloc s := "" + problem
+    alloc at := str_find(s, ": ")
+    return at < 0 ? s : s[at + 2:]
+}

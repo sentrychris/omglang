@@ -1,0 +1,542 @@
+;;;omg
+
+# tools/code/files/explorer.omg
+#
+# The tree of the folders that are open. Folders are read when they are opened (listing.omg) and again when the disk says that something was added or
+# removed. It keeps the file of the active editor in sight, shows what `wb.decorations` knows about files, and folders with nothing in them but
+# another folder share its row ("src / main / java"). What is done with files from here is in orders.omg.
+#
+#     wb.explorer.show_file("/home/ada/work/src/a.omg", {focus: true})      # open all above it, choose it, show it
+#     wb.explorer.chosen()                                               # the items that a command is about: {path, text, dir, root, ...}
+
+import "std/path" as path
+import "../../ui/core.omg" as core
+import "../base/fuzzy.omg" as fuzzy
+import "../base/glob.omg" as glob
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "../work/look.omg" as look
+import "../work/tree.omg" as tree
+import "about.omg" as about
+import "icons.omg" as icons
+import "labels.omg" as labels
+import "listing.omg" as listing
+
+alloc VIEW := "workbench.explorer.fileView"
+alloc CONTAINER := "workbench.view.explorer"
+alloc MOST := 1000                     # so many names are found at most when all folders are looked through
+
+class Explorer extends tree.Tree {
+    alloc timer := none
+    alloc turn := 0                    # one more with each other workspace
+    alloc cut := none                  # {path: true} of what was cut and not pasted yet, for its colour
+    alloc fresh := none                # the row for a file or folder that gets its name now: {in, item}
+    alloc last_reveal := none          # what is on its way into sight
+    proc init(wb) {
+        super.init("Files Explorer")
+        self.wb := wb
+        self.services := wb
+        self.menu_id := "explorer/context"
+        self.lister := listing.Lister(wb)
+        self.stamps := {}              # path of a folder that was read -> {stamp, item: its row}
+        self.reading := {}             # id -> [what to do with its kids, ...], while it is being read
+        self.done := {}                # id -> true: self.loaded has all of it
+        self.links := {}               # path -> is it a link, and other things that are asked for once: see fact_of
+        self.icons_of_folders := false
+        self.context := {**self.context, filesExplorerFocus: true, explorerViewletFocus: true, explorerResourceIsFolder: true, explorerResourceIsRoot: true, explorerResourceReadonly: false,
+            explorerResourceParentReadonly: false, explorerResourceCut: false, explorerResourceMoveableToTrash: true, explorerViewletCompressedFocus: false,
+            explorerViewletCompressedFirstFocus: false, explorerViewletCompressedLastFocus: false}
+        self.reader := proc(item, fn) { return self.read(item, fn) }
+        self.dress := proc(item) { return self.dress_of(item) }
+        self.args_of := proc(item, items) { return self.about(item, items) }
+        self.seek := proc(text, done) { return self.look_everywhere(text, done) }
+        self.on_open.on(proc(e) {
+            return wb.editors.open(uris.of_path(end_of(e.item).path), {preview: e.preview, focus: e.focus, side: e.side})
+        })
+        self.on_fold.on(proc(e) { self.remember() })
+        self.options()
+        self.fill()
+    }
+    proc folders(): [String] { return self.wb.folders }
+    proc options() {
+        alloc ask := proc(id) { return self.wb.settings.get(id) }
+        self.colors := ask("explorer.decorations.colors") != false
+        self.badges := ask("explorer.decorations.badges") != false
+        self.compact := ask("explorer.compactFolders") != false
+        self.unfold_nests := ask("explorer.fileNesting.expand") != false
+        self.never := glob.Rules(ask("explorer.autoRevealExclude") ?? {}, {folders: true})
+        self.lister.forget()
+        return none
+    }
+
+    # --- what is in it ---
+
+    # The folders of the workspace: one alone is not shown itself, only what is in it.
+    proc fill() {
+        self.icons_of_folders := icons.has_folders(self.wb)
+        self.aligned := not self.icons_of_folders
+        self.stamps := {}
+        self.reading := {}
+        self.turn += 1
+        self.done := {}
+        self.loaded := {}
+        self.links := {}
+        self.roots := [self.dressed_item({id: f, text: path.basename(f) == "" ? f : path.basename(f), path: f, dir: true, root: true}) for f in self.folders()]
+        if length(self.roots) == 1 {
+            self.only := self.roots[0]
+            self.folded[self.only.id] := true
+            self.set_items([])
+            return self.with_kids(self.only, proc(list) { self.set_items(list) })
+        }
+        self.only := none
+        return self.set_items(self.roots)
+    }
+    # An entry of listing.omg as a row.
+    proc dressed_item(e: Dict): Dict {
+        e.name := e.text
+        e.icon := e.dir and not self.icons_of_folders ? "" : "file"
+        if e.dir { e.kids := self.reader } elif has_key(e, "below") {
+            e.kids := [self.dressed_item(b) for b in e.below]
+            e.open := self.unfold_nests
+            e.opens := true
+        }
+        return e
+    }
+    proc root_of(p: String): String { return labels.folder_of(self.folders(), p) ?? p }
+
+    # Read a folder for the tree; fn gets its rows, maybe later.
+    proc read(item: Dict, fn: Proc) {
+        if has_key(self.reading, item.id) {
+            append(self.reading[item.id], fn)
+            return none
+        }
+        self.reading[item.id] := [fn]
+        alloc turn := self.turn
+        self.gather(item, item.path, [], proc(list, chain, error) {
+            # the workspace is another one now
+            if turn != self.turn { return none }
+            if length(chain) > 0 { item.chain := [{id: item.id, text: item.name, path: item.path, dir: true, name: item.name}, *chain] } elif has_key(item, "chain") { dict_delete(item, "chain") }
+            item.text := length(chain) == 0 ? item.name : list_join([c.name for c in item.chain], "/")
+            item.error := error
+            self.done[item.id] := true
+            alloc fns := self.reading[item.id]
+            dict_delete(self.reading, item.id)
+            for f in fns { f(list) }
+            return none
+        })
+        return none
+    }
+    # What is in `folder`, or, where that is one folder alone, what is in there: `chain` has those on the way.
+    proc gather(item: Dict, folder: String, chain: List, fn: Proc) {
+        return self.lister.read(folder, self.root_of(folder), proc(r) {
+            self.stamps[folder] := {stamp: r.stamp, item: item}
+            alloc list := [self.dressed_item(e) for e in r.list]
+            if self.compact and not (item.root ?? false) and length(list) == 1 and list[0].dir and length(chain) < 200 {
+                alloc one := list[0]
+                return self.gather(item, one.path, [*chain, {id: one.id, text: one.text, path: one.path, dir: true, name: one.text}], fn)
+            }
+            return fn(self.kept(item, list), chain, r.error)
+        })
+    }
+    # Rows that were there before stay the same ones: what is open in them, and what they share their row with.
+    proc kept(item: Dict, list: List): List {
+        alloc before := self.loaded[item.id] ?? (item == self.only ? self.items : [])
+        if length(before) == 0 { return list }
+        alloc old := {o.id: o for o in before if o.dir}
+        return [e.dir and has_key(old, e.id) ? old[e.id] : e for e in list]
+    }
+    # Its rows, read now if need be.
+    proc with_kids(item: Dict, fn: Proc) {
+        if type_of(item.kids) == 5 { return fn(item.kids) }
+        if has_key(self.done, item.id) { return fn(item == self.only ? self.items : self.loaded[item.id] ?? []) }
+        return self.read(item, proc(list) {
+            if item != self.only { self.loaded[item.id] := list }
+            fn(list)
+        })
+    }
+    proc set_items(items: [Dict]) {
+        # as in tree.omg, but what was read stays
+        self.items := items
+        return self.rebuild()
+    }
+    # Read this folder again and show what is different; fn afterwards.
+    proc renew(item: Dict, fn: Proc) {
+        if has_key(self.reading, item.id) {
+            append(self.reading[item.id], proc(list) { self.renew(item, fn) })
+            return none
+        }
+        return self.read(item, proc(list) {
+            alloc before := item == self.only ? self.items : self.loaded[item.id] ?? []
+            if not same_rows(before, list) or has_key(item, "chain") {
+                if item == self.only { self.items := list } else { self.loaded[item.id] := list }
+                self.links := {}
+                self.rebuild()
+            }
+            return fn()
+        })
+    }
+    # All that is open, from the disk.
+    proc refresh_all(fn: Proc) {
+        alloc list := []
+        alloc seen := {}
+        for _, s in self.stamps {
+            if has_key(seen, s.item.id) { continue }
+            seen[s.item.id] := true
+            append(list, s.item)
+        }
+        self.links := {}
+        alloc i := 0
+        proc next() {
+            if i >= length(list) { return fn() }
+            i += 1
+            alloc it := list[i - 1]
+            if not it.dir or not is_dir(it.path) { return next() }
+            return self.renew(it, next)
+        }
+        return next()
+    }
+    # Has something been added to a folder that is seen, or removed? Asked once a second while the tree is seen: a look at the time of each folder.
+    proc look_at_disk() {
+        alloc start := clock_ms()
+        alloc todo := {}
+        for p, s in self.stamps {
+            if has_key(todo, s.item.id) or not self.is_seen(s.item) { continue }
+            alloc i := file_info(p, true)
+            if (i == none ? -1 : i.mtime) != s.stamp { todo[s.item.id] := s.item }
+        }
+        for _, it in todo { if not has_key(self.reading, it.id) { self.renew(it, proc() { }) } }
+        # a disk that is far away and slow is asked less often
+        return util.most(1000, (clock_ms() - start) * 50)
+    }
+    proc is_seen(item: Dict): Bool { return item == self.only or self.is_open(item) }
+    proc keep_watch() {
+        if self.timer != none or self.win == none { return none }
+        proc turn() {
+            self.timer := none
+            if self.win == none or not self.is_in_sight() { return none }
+            alloc wait := self.look_at_disk()
+            self.timer := self.win.after(wait, turn)
+        }
+        self.timer := self.win.after(1000, turn)
+        return none
+    }
+    proc is_in_sight(): Bool { return self.shown and self.h > 0 and self.wb.views.is_shown(VIEW) }
+    proc arrange() {
+        self.keep_watch()
+        return super.arrange()
+    }
+    proc fold(item: Dict, open: Bool) {
+        # what is in it may have changed while it was closed
+        if open and item.dir and has_key(self.done, item.id) {
+            alloc other := false
+            for one in item.chain ?? [item] { if has_key(self.stamps, one.path) and (file_info(one.path, true) ?? {mtime: -1}).mtime != self.stamps[one.path].stamp { other := true } }
+            if other { self.renew(item, proc() { }) }
+        }
+        return super.fold(item, open)
+    }
+
+    # --- what a row looks like ---
+
+    proc dress_of(item: Dict): Dict {
+        alloc p := end_of(item).path
+        alloc typed := self.field != none and self.field.id == item.id ? self.field.widget.text() : ""
+        alloc shown := typed == "" or self.fresh == none ? p : path.join(path.dirname(p), typed)
+        alloc how := {dir: item.dir, open: item.dir and self.is_open(item), root: item.root ?? false}
+        alloc out := {}
+        if (item.icon ?? "") != "" { out.icon := proc(x, y, size) { return icons.draw(self.wb, shown, how, x, y, size) } }
+        alloc d := item.dir ? self.wb.decorations.of_folder(p) : self.wb.decorations.of(p)
+        alloc tip := labels.tilde(p)
+        if d != none {
+            if self.colors and d.color != none { out.color := d.color }
+            if self.badges {
+                if d.dot ?? false { out.dot := true } else { out.badge := d.badge }
+            }
+            out.strike := d.strike
+            out.italic := d.italic
+            if d.tip != "" { tip += " • " + d.tip }
+        }
+        alloc fact := self.fact_of(p)
+        if fact.link {
+            tip += " • Symbolic Link"
+            if (out.badge ?? "") == "" { out.badge := "⤷" }
+        }
+        if (item.error ?? "") != "" {
+            tip += " • Unable to read this folder: " + item.error
+            out.badge := "!"
+            out.color := "list.errorForeground"
+        }
+        if self.cut != none and has_key(self.cut, p) { out.faded := true }
+        out.tip := tip
+        return out
+    }
+    # What is asked of the disk only for rows that are seen, and once.
+    proc fact_of(p: String): Dict {
+        if not has_key(self.links, p) {
+            alloc i := file_info(p)
+            self.links[p] := {link: i != none and i.kind == "link"}
+        }
+        return self.links[p]
+    }
+
+    # --- what commands are about ---
+
+    # The dict of about.omg for the menu of this row: without one, it is about the folder that is open.
+    proc about(item, items: List): Dict {
+        if item == none { return about.of_paths(self.only == none ? "" : self.only.path, self.only == none ? [] : [self.only.path], "explorer") }
+        return about.of_paths(item.path, [i.path for i in items], "explorer")
+    }
+    proc menu_context(): Dict {
+        # without a row it is about the folder that is open
+        self.tell_context()
+        return self.context
+    }
+    proc menu_at(x, y) {
+        if (y < 0 ? self.at : self.under(x, y)) < 0 and self.only == none { return none }
+        return super.menu_at(x, y)
+    }
+    proc said() {
+        super.said()
+        return self.remember()
+    }
+    proc tell_context() {
+        alloc now := self.current()
+        alloc c := self.context
+        alloc root := now == none or now.path in self.folders()
+        alloc dir := now == none or now.dir
+        c["explorerResourceIsFolder"] := dir
+        c["explorerResourceIsRoot"] := root
+        alloc p := now == none ? (self.only == none ? "" : self.only.path) : now.path
+        c["explorerResourceCut"] := self.cut != none and has_key(self.cut, p)
+        alloc chain := self.at >= 0 and self.at < length(self.flat) ? self.flat[self.at].item.chain ?? [] : []
+        alloc link := self.link < 0 ? length(chain) - 1 : self.link
+        c["explorerViewletCompressedFocus"] := length(chain) > 1
+        c["explorerViewletCompressedFirstFocus"] := length(chain) > 1 and link == 0
+        c["explorerViewletCompressedLastFocus"] := length(chain) > 1 and link == length(chain) - 1
+        for k, v in about.context(self.wb, p == "" ? "" : uris.of_path(p)) { c[k] := v }
+        c["explorerResourceAvailableEditorIds"] := dir ? "" : "default"
+        return super.tell_context()
+    }
+
+    # --- to a file ---
+
+    # Open all folders above this one, choose it and scroll to it. how: {focus: true gives it the keyboard, scroll: false leaves the tree where it is,
+    # auto: true when nobody asked for it: then explorer.autoRevealExclude counts}. fn(yes) is told whether it is in the tree.
+    proc show_file(p: String, how: Dict, fn: Proc := proc(ok) { }) {
+        alloc root := labels.folder_of(self.folders(), p)
+        if root == none { return fn(false) }
+        alloc automatic := how.auto ?? false
+        if automatic {
+            # this file, or a folder that it is in
+            alloc one := p
+            loop length(one) > length(root) {
+                alloc over := path.dirname(one)
+                if self.never.has(one[length(root == "/" ? "" : root) + 1:], proc(name) { return file_exists(over + "/" + name) }) { return fn(false) }
+                one := over
+            }
+        }
+        alloc mark := {path: p}
+        self.last_reveal := mark
+        proc end(row) {
+            if self.last_reveal != mark { return fn(false) }
+            self.last_reveal := none
+            if row != none {
+                self.rebuild()
+                alloc i := self.find(p)
+                # it is chosen already, alone or with others: leave them
+                if i >= 0 and not (automatic and self.is_picked(i) and i == self.at) {
+                    self.at := i
+                    self.from := i
+                    self.link := self.link_of(i, p)
+                    self.picked := {}
+                    self.picked[self.flat[i].item.id] := true
+                    self.said()
+                }
+                if i >= 0 and (how.scroll ?? true) { self.show_middle(i) }
+            }
+            if how.focus ?? false { self.wb.focus_on(self) }
+            return fn(row != none)
+        }
+        # `item` is a folder above it
+        proc into(item) {
+            self.folded[item.id] := true
+            return self.with_kids(item, proc(list) {
+                for it in list {
+                    if it.id == p { return end(it) }
+                    if has_key(it, "below") { for b in it.below { if b.id == p {
+                        self.folded[it.id] := true
+                        return end(b)
+                    } } }
+                    if it.dir and p[:length(it.id) + 1] == it.id + "/" {
+                        return self.with_kids(it, proc(more) {
+                            # one of those that share its row?
+                            for one in it.chain ?? [] { if one.id == p { return end(it) } }
+                            return into(it)
+                        })
+                    }
+                }
+                return end(none)
+            })
+        }
+        for r in self.roots { if r.path == root {
+            if r.path == p { return end(r == self.only ? none : r) }
+            return into(r)
+        } }
+        return end(none)
+    }
+    # Read all folders on the way to these files, without opening any.
+    proc read_to(list: [String], fn: Proc) {
+        alloc i := 0
+        proc next() {
+            if i >= length(list) { return fn() }
+            i += 1
+            alloc p := list[i - 1]
+            proc into(items) {
+                for it in items { if it.dir and it.id != p and p[:length(it.id) + 1] == it.id + "/" { return self.with_kids(it, into) } }
+                return next()
+            }
+            return self.only == none ? into(self.roots) : self.with_kids(self.only, into)
+        }
+        return next()
+    }
+    # What the filter over the tree looks for is also in folders that nobody has opened: go through all of them, a bit at a time.
+    proc look_everywhere(text: String, done: Proc) {
+        self.search += 1
+        alloc mine := self.search
+        alloc found := []
+        alloc todo := [[f, f] for f in self.folders()]
+        alloc want := core.lower(text)
+        alloc loose := self.looks.loose
+        proc look() {
+            if mine != self.search or length(todo) == 0 or length(found) >= MOST or text == "" { return true }
+            alloc [folder, root] := list_pop(todo)
+            alloc hide := self.lister.rules(root).hide
+            alloc names := []
+            try { names := read_dir(folder) } except { }
+            alloc start := folder == "/" ? "/" : folder + "/"
+            alloc inside := length(start) > length(root) + 1 ? start[length(root == "/" ? "" : root) + 1:] : ""
+            for name in names {
+                if hide.find(inside + name, proc(n) { return n in names }) != none { continue }
+                alloc p := start + name
+                # links lead back to where one was
+                if is_dir(p) and file_info(p).kind != "link" { append(todo, [p, root]) }
+                if loose ? fuzzy.somewhere(text, name) != none : str_find(core.lower(name), want) >= 0 { append(found, p) }
+            }
+            return false
+        }
+        return listing.in_pieces(self.win, [look], proc() {
+            if mine != self.search { return none }
+            return self.read_to(found, done)
+        })
+    }
+    alloc search := 0
+    # The file of the active editor, when explorer.autoReveal says so.
+    proc follow_editor() {
+        alloc way := self.wb.settings.get("explorer.autoReveal")
+        alloc page := self.wb.editors.active
+        alloc p := page == none ? "" : uris.to_path(page.uri)
+        if way == false or p == "" or self.field != none { return none }
+        if not self.is_in_sight() {
+            self.missed := true
+            return none
+        }
+        self.missed := false
+        return self.show_file(p, {auto: true, scroll: way != "focusNoScroll"})
+    }
+    alloc missed := false              # the editor has changed while the tree was not seen
+
+    # --- what comes back ---
+
+    proc remember() {
+        if self.wait_to_keep { return none }
+        self.wait_to_keep := true
+        proc keep() {
+            self.wait_to_keep := false
+            alloc open := [id for id, yes in self.folded if yes and id not in self.folders()]
+            alloc now := self.current()
+            return self.wb.storage.of_folder.set("explorer", {open: open, at: now == none ? "" : now.path, closed: [id for id in self.folders() if self.folded[id] == false]})
+        }
+        if self.win == none { return keep() }
+        self.win.after(500, keep)
+        return none
+    }
+    alloc wait_to_keep := false
+    # As it was the last time.
+    proc bring_back() {
+        alloc v := self.wb.storage.of_folder.get("explorer", none)
+        if type_of(v) != 6 { return none }
+        for id in v.open ?? [] { if labels.folder_of(self.folders(), id) != none { self.folded[id] := true } }
+        for r in self.roots { if r != self.only { self.folded[r.id] := r.id not in (v.closed ?? []) } }
+        self.rebuild()
+        if (v.at ?? "") != "" and self.at < 0 {
+            alloc i := self.find(v.at)
+            if i >= 0 { self.set_at(i) }
+        }
+        return none
+    }
+}
+
+proc end_of(item: Dict): Dict { return length(item.chain ?? []) > 0 ? item.chain[-1] : item }
+proc same_rows(a: List, b: List): Bool {
+    if length(a) != length(b) { return false }
+    for i, x in a {
+        alloc y := b[i]
+        if x.id != y.id or x.dir != y.dir or length(x.below ?? []) != length(y.below ?? []) { return false }
+        if has_key(x, "below") { for k, u in x.below { if u.id != y.below[k].id { return false } } }
+    }
+    return true
+}
+
+proc start(wb) {
+    wb.views.add_container({id: CONTAINER, title: "Explorer", icon: "files", place: "sidebar", order: 0})
+    alloc x := Explorer(wb)
+    wb.explorer := x
+    x.bring_back()
+    proc name_view() {
+        alloc v := wb.views.views[VIEW]
+        alloc title := length(wb.folders) == 1 ? x.roots[0].text : "Workspace"
+        if v.title != title {
+            v.title := title
+            wb.views.on_change.fire(none)
+        }
+        return none
+    }
+    wb.views.add({id: VIEW, container: CONTAINER, title: "Folders", order: 1, weight: 4, when: "workspaceFolderCount != 0", make: proc(w) { return x }})
+    name_view()
+    # the names that VS Code has for it
+    proc tell() {
+        wb.context.set("explorerViewletVisible", wb.layout.is_shown("sidebar") and wb.views.active["sidebar"] == CONTAINER)
+        wb.context.set("foldersViewVisible", x.is_in_sight() or wb.views.is_shown(VIEW))
+        if x.missed { x.follow_editor() }
+        return x.keep_watch()
+    }
+    wb.views.on_change.on(proc(v) {
+        if wb.win == none { return none }
+        wb.win.after(0, tell)
+    })
+    wb.on_start.on(proc(v) {
+        tell()
+        x.follow_editor()
+    })
+    wb.editors.on_active.on(proc(p) {
+        if wb.win != none { wb.win.after(0, proc() { x.follow_editor() }) }
+    })
+    wb.decorations.on_change.on(proc(list) { x.damage() })
+    wb.on_folders.on(proc(v) {
+        x.folded := {}
+        x.picked := {}
+        x.at := -1
+        x.fill()
+        x.bring_back()
+        name_view()
+    })
+    wb.settings.on_change.on(proc(e) {
+        if e.affects("explorer") or e.affects("files.exclude") or e.affects("workbench.iconTheme") {
+            x.options()
+            alloc at := x.current()
+            x.fill()
+            if at != none { x.pick(at.path) }
+        }
+        return none
+    })
+    return x
+}
