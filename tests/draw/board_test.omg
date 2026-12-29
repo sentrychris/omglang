@@ -1,0 +1,346 @@
+;;;omg
+
+# tests/draw/board_test.omg
+#
+# Tests of tools/draw/board.omg and sheet.omg, which draw step by step on something that can be seen
+# through, and of what path.omg does for them. Run from the root of the repository:
+#
+#     omg --build tests/draw/board_test.omg board_test
+#     ./board_test
+#     ./board_test --picture [FILE.png]     # only the checksum of a drawing with a bit of everything
+#
+# What the same drawings look like in Chromium is compared in tests/browser (sketches.js).
+
+import "std/test" as test
+import "std/crypto" as crypto
+import "../../tools/draw/board.omg" as board
+import "../../tools/draw/sheet.omg" as sheet
+import "../../tools/draw/path.omg" as path
+import "../../tools/draw/font.omg" as font
+import "../../tools/draw/layer.omg" as layer
+import "../../tools/draw/png.omg" as png
+
+alloc t := test.suite("board")
+
+alloc seed := 1
+proc rnd(n) {
+    seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    return (seed >> 8) % n
+}
+
+# The four parts of a pixel, blue first, multiplied by its alpha.
+proc at(s, x, y) { return [v for v in s.px[(y * s.w + x) * 4:(y * s.w + x + 1) * 4]] }
+proc is_near(a, b, by) {
+    for i, v in a {
+        if abs(v - b[i]) > by { return false }
+    }
+    return true
+}
+
+# --- sheets ---------------------------------------------------------------------------------------
+
+proc test_pixels() {
+    # what is written comes back, as far as so little alpha can hold it
+    alloc data := to_bytes([rnd(256) for _ in 0..40 * 30 * 4])
+    alloc s := sheet.make(50, 40)
+    sheet.write(s, data, 40, 5, 6, 0, 0, 40, 30)
+    alloc back := sheet.read(s, 5, 6, 40, 30)
+    alloc wrong := 0
+    for i in 0..40 * 30 {
+        alloc a := data[i * 4 + 3]
+        if back[i * 4 + 3] != a { wrong += 1 }
+        for k in 0..3 {
+            if a != 0 and abs(back[i * 4 + k] - data[i * 4 + k]) * a > 255 { wrong += 1 }
+        }
+    }
+    t.eq(wrong, 0, "pixels that are written come back")
+    t.eq([at(s, 4, 6), at(s, 45, 35), at(s, 44, 36)], list_repeat([0, 0, 0, 0], 3), "... and nothing is written around them")
+    alloc all := sheet.read(s, -10, -10, 70, 60)
+    t.eq([length(all), all[(16 * 70 + 15) * 4 + 3], all[3]], [70 * 60 * 4, data[3], 0], "what lies outside is clear")
+    sheet.write(s, data, 40, 5000000000, -5000000000, 0, 0, 40, 30)
+    sheet.write(s, data, 40, -39, -29, 0, 0, 40, 30)
+    t.eq(at(s, 0, 0)[3], data[(29 * 40 + 39) * 4 + 3], "written over an edge")
+
+    alloc odd := sheet.make(3, 1)
+    sheet.write(odd, to_bytes([0, 0, 0, 255, 100, 100, 100, 255, 40, 0, 8, 255]), 3, 0, 0, 0, 0, 3, 1)
+    alloc small := sheet.half(odd)
+    t.eq([small.w, small.h, at(small, 0, 0), at(small, 1, 0)], [2, 1, [50, 50, 50, 255], [8, 0, 40, 255]], "half as large, with an odd pixel at the side")
+}
+
+# The rules of Porter and Duff: how much counts of what is drawn and of what is there, out of their alphas.
+alloc PARTS := {
+    "source-over": proc(s, d) { return [1, 1 - s] }, "source-in": proc(s, d) { return [d, 0] }, "source-out": proc(s, d) { return [1 - d, 0] },
+    "source-atop": proc(s, d) { return [d, 1 - s] }, "destination-over": proc(s, d) { return [1 - d, 1] }, "destination-in": proc(s, d) { return [0, s] },
+    "destination-out": proc(s, d) { return [0, 1 - s] }, "destination-atop": proc(s, d) { return [1 - d, s] }, "copy": proc(s, d) { return [1, 0] },
+    "xor": proc(s, d) { return [1 - d, 1 - s] }, "lighter": proc(s, d) { return [1, 1] }
+}
+
+proc test_mixing() {
+    for how, parts in PARTS {
+        alloc far := 0
+        for _ in 0..200 {
+            alloc s := sheet.make(3, 1)
+            alloc under := layer.wet(rnd(256) << 24 | rnd(0x1000000))
+            alloc over := rnd(256) << 24 | rnd(0x1000000)
+            sheet.set(s, 0, 0, 3, 1, under)
+            alloc p := layer.plain(over)
+            sheet.paint(s, sheet.box(1, 0, 1, 1), p, 1.0, sheet.whole(s), how)
+            alloc [fs, fd] := parts((p.px >> 24) / 255.0, (under >> 24) / 255.0)
+            alloc got := at(s, 1, 0)
+            for i in 0..4 {
+                alloc want := (p.px >> i * 8 & 255) * fs + (under >> i * 8 & 255) * fd
+                far := sheet.max(far, abs(got[i] - sheet.min(want, 255)))
+            }
+            # beside the box there is nothing to draw, which can change something, too
+            alloc left := how in sheet.AROUND ? 0 : under
+            if at(s, 0, 0) != [left & 255, left >> 8 & 255, left >> 16 & 255, left >> 24] { far := 1000 }
+        }
+        t.check(far <= 1.01, f"{how} is what Porter and Duff say ({far})")
+    }
+}
+
+# --- coverage -----------------------------------------------------------------------------------------
+
+proc test_cover() {
+    alloc wrong := 0
+    for round in 0..300 {
+        alloc p := path.start(0.1)
+        path.move_to(p, rnd(140) - 20.0, rnd(120) - 20.0)
+        for _ in 0..2 + rnd(5) {
+            if rnd(2) == 0 { path.line_to(p, rnd(1400) / 10.0 - 20, rnd(1200) / 10.0 - 20) } else {
+                path.quad_to(p, rnd(140) - 20.0, rnd(120) - 20.0, rnd(140) - 20.0, rnd(120) - 20.0)
+            }
+        }
+        alloc map := path.cover_rows(p.subs, path.SAME, 100, 80, round % 2 == 1)
+        if map == false { continue }
+        # what there is lies between the first and the last pixel that a row says it has
+        for y in 0..map[1] {
+            for x in 0..map[0] {
+                if map[4][y * map[0] + x] != 0 and (x < map[5][y] or x >= map[6][y]) { wrong += 1 }
+            }
+        }
+        if path.cover(p.subs, path.SAME, 100, 80, round % 2 == 1) != map[:5] { wrong += 1 }
+    }
+    t.eq(wrong, 0, "a coverage map says where its rows begin and end")
+
+    # one so large that it is made in several rounds
+    alloc p := path.start(0.1)
+    path.ellipse(p, 1500, 1200, 1400, 1100)
+    alloc map := path.cover(p.subs, path.SAME, 3000, 2400, false)
+    alloc sum := 0
+    for v in map[4] { sum += v }
+    t.approx(sum / 255.0 / (1400 * 1100 * path.PI), 1.0, 0.0001, "a large ellipse has the surface of one")
+}
+
+proc drawn(subs) {
+    alloc map := path.cover(subs, path.SAME, 100, 80, false)
+    alloc out := bytes_repeat(0, 100 * 80)
+    if map != false {
+        for y in 0..map[1] {
+            for x in 0..map[0] { out[(y + map[3]) * 100 + x + map[2]] := map[4][y * map[0] + x] }
+        }
+    }
+    return out
+}
+
+# Dashes that nobody sees are left out: the others must be where they were.
+proc test_dashes() {
+    alloc far := 0
+    alloc made := [0, 0]
+    for round in 0..200 {
+        alloc p := path.start(0.1)
+        path.move_to(p, rnd(100), rnd(80))
+        for _ in 0..1 + rnd(4) {
+            alloc away := [100, 1000, 20000][rnd(3)]
+            path.line_to(p, rnd(away * 2) - away, rnd(away * 2) - away)
+            if rnd(2) == 0 { path.line_to(p, rnd(100), rnd(80)) }
+        }
+        if rnd(3) == 0 { path.close(p) }
+        alloc pen := {**path.pen(1.0 + rnd(12)), cap: ["butt", "round", "square"][rnd(3)], join: ["miter", "round", "bevel"][rnd(3)], dash: [rnd(30) + 1.0, rnd(20) * 1.0, rnd(9) + 3.0][0:2 + rnd(2)], offset: rnd(100) * 1.0}
+        alloc whole := path.stroke(p.subs, pen, 0.1)
+        pen.view := [0, 0, 100, 80]
+        alloc seen := path.stroke(p.subs, pen, 0.1)
+        made := [made[0] + length(whole), made[1] + length(seen)]
+        alloc b := drawn(seen)
+        for i, v in drawn(whole) { far := sheet.max(far, abs(v - b[i])) }
+    }
+    t.check(far <= 2, f"dashes are where they are without the ones that nobody sees ({far})")
+    t.check(made[1] * 10 < made[0], f"... and there are fewer of them ({made})")
+}
+
+# --- boards ----------------------------------------------------------------------------------------------
+
+proc color(v) { return {kind: "color", color: v} }
+
+proc test_boards() {
+    alloc b := board.make(60, 40, false)
+    board.fill(b, board.area(b, 10, 10, 20, 10))
+    t.eq([at(b.sheet, 9, 10), at(b.sheet, 10, 10), at(b.sheet, 29, 19), at(b.sheet, 30, 19)], [[0, 0, 0, 0], [0, 0, 0, 255], [0, 0, 0, 255], [0, 0, 0, 0]], "a box")
+    board.clear(b, 12, 12, 3, 3)
+    t.eq([at(b.sheet, 12, 12), at(b.sheet, 15, 12)], [[0, 0, 0, 0], [0, 0, 0, 255]], "... with a hole")
+    board.save(b)
+    b.state.m := [2.0, 0.0, 0.0, 2.0, 10.0, 0.0]
+    b.state.fill := color(0xFF0000FF)
+    board.fill(b, board.area(b, 15, 10, 5, 5))
+    board.restore(b)
+    t.eq([at(b.sheet, 40, 20), at(b.sheet, 39, 20), b.state.m], [[255, 0, 0, 255], [0, 0, 0, 0], path.SAME], "a matrix, and the state before it")
+
+    # a clip, along the pixels and not
+    alloc c := board.make(60, 40, false)
+    board.save(c)
+    board.cut(c, [[[10, 10, 30, 10, 30, 30, 10, 30], true]], false)
+    t.eq([c.state.clip.x0, c.state.clip.y1, c.state.clip.map], [10, 30, false], "a clip that is a box needs no map")
+    board.fill(c, board.area(c, 0, 0, 60, 40))
+    board.cut(c, [[[0, 0, 60, 0, 0, 60], true]], false)
+    c.state.fill := color(0xFFFF0000)
+    board.fill(c, board.area(c, 0, 0, 60, 40))
+    t.eq([at(c.sheet, 9, 20), at(c.sheet, 12, 12), at(c.sheet, 29, 29), at(c.sheet, 30, 29)], [[0, 0, 0, 0], [0, 0, 255, 255], [0, 0, 255, 255], [0, 0, 0, 0]], "one clip after the other")
+    c.state.fill := color(0xFF00FF00)
+    board.cut(c, [[[40, 0, 60, 0, 60, 60], true]], false)
+    board.fill(c, board.area(c, 0, 0, 60, 40))
+    t.eq(at(c.sheet, 25, 25), [0, 0, 255, 255], "nothing is left between two that do not meet")
+
+    # what is inside of a path
+    alloc p := board.begun(0.1)
+    board.rect(p, path.SAME, 10, 10, 30, 30)
+    board.rect(p, path.SAME, 20, 20, 10, 10)
+    t.eq([board.is_inside(p.subs, 25, 25, odd) for odd in [false, true]], [true, false], "twice around is inside or not")
+    t.eq([board.is_inside(p.subs, x, 15, false) for x in [9.9, 10, 40, 40.1]], [false, true, true, false], "the line itself belongs to it")
+
+    # a picture that is made much smaller counts whole
+    alloc tile := sheet.make(64, 64)
+    for y in 0..64 {
+        for x in 0..64 { sheet.set(tile, x, y, x + 1, y + 1, (x + y) % 2 == 0 ? 0xFFFFFFFF : 0xFF000000) }
+    }
+    alloc d := board.make(8, 8, false)
+    board.picture(d, tile, 0, 0, 64, 64, 0, 0, 8, 8, true)
+    t.check(is_near(at(d.sheet, 0, 0) + at(d.sheet, 7, 7) + at(d.sheet, 3, 4), [128, 128, 128, 255, 128, 128, 128, 255, 128, 128, 128, 255], 2), "chess fields become grey")
+
+    # the shadow is where the thing is not
+    alloc e := board.make(100, 80, false)
+    e.state.shade := 0xFF0000FF
+    e.state.sx := 40.0
+    e.state.sy := 30.0
+    board.fill(e, board.area(e, 10, 10, 20, 20))
+    t.eq([at(e.sheet, 15, 15), at(e.sheet, 55, 45), at(e.sheet, 35, 35)], [[0, 0, 0, 255], [255, 0, 0, 255], [0, 0, 0, 0]], "a shadow far away")
+    alloc f := board.make(100, 80, false)
+    f.state.shade := 0xFF0000FF
+    f.state.sx := 1000.0
+    f.state.soft := 10.0
+    board.fill(f, board.area(f, -990, 20, 60, 40))
+    t.check(at(f.sheet, 40, 40) == [255, 0, 0, 255] and is_near(at(f.sheet, 70, 40), [120, 0, 0, 120], 20), "... of something that is off the board")
+
+    # one that cannot be seen through
+    alloc solid := board.make(4, 4, true)
+    solid.state.how := "destination-out"
+    board.fill(solid, board.area(solid, 0, 0, 2, 2))
+    board.clear(solid, 2, 2, 2, 2)
+    t.eq([at(solid.sheet, 0, 0)[3], at(solid.sheet, 3, 3)], [255, [0, 0, 0, 255]], "a solid board stays solid")
+
+    alloc huge := [board.make(w, h, false) for [w, h] in [[32768, 1], [8193, 8192], [0, 5], [2147483647, 2147483647]]]
+    for each in huge { board.fill(each, board.area(each, 0, 0, 10, 10)) }
+    t.eq([length(each.sheet.px) for each in huge], [0, 0, 0, 0], "a board that is too large has no pixels")
+}
+
+# Numbers that make no sense are drawn somewhere or not at all, and soon.
+proc test_wild() {
+    alloc V := [0.0, 0.5, -1.0, 1e-9, 1e9, -1e30, 1e100, -1e100, 5e-324, 32768.0, 1e300 * 1e10, 0.0 / 1.0]
+    proc v() { return rnd(4) != 0 ? rnd(400) - 100.0 : V[rnd(length(V))] }
+    alloc f := font.pick(["sans-serif"], 20, false, false)
+    alloc began := time_ms()
+    alloc b := board.make(120, 90, false)
+    alloc bad := []
+    for i in 0..3000 {
+        alloc st := b.state
+        try {
+            match rnd(16) {
+                case 0 { board.move(b.path, st.m, v(), v()) }
+                case 1 { board.line(b.path, st.m, v(), v()) }
+                case 2 { board.curve(b.path, st.m, v(), v(), v(), v(), v(), v()) }
+                case 3 { board.arc(b.path, st.m, v(), v(), abs(v()), abs(v()), v(), v(), v(), rnd(2) == 0) }
+                case 4 { board.corner(b.path, st.m, v(), v(), v(), v(), abs(v())) }
+                case 5 { board.round_rect(b.path, st.m, v(), v(), v(), v(), list_repeat([abs(v()), abs(v())], 4)) }
+                case 6 { board.fill(b, board.shape(b.path.subs, rnd(2) == 0)) }
+                case 7 { board.stroke(b, b.path.subs, st.line) }
+                case 8 { st.m := rnd(3) == 0 ? [v(), v(), v(), v(), v(), v()] : path.SAME }
+                case 9 {
+                    st.width := abs(v()) + 0.1
+                    st.dash := rnd(2) == 0 ? [] : [abs(v()), abs(v())]
+                    st.from := v()
+                }
+                case 10 {
+                    st.shade := rnd(2) == 0 ? 0 : 0xFF000000
+                    st.sx := v()
+                    st.sy := v()
+                    st.soft := abs(v())
+                }
+                case 11 { st.fill := {kind: ["linear", "circles"][rnd(2)], at: [v(), v(), abs(v()), v(), v(), abs(v())], stops: [[0.0, 0xFFFF0000], [1.0, 0xFF0000FF]]} }
+                case 12 { st.fill := {kind: "around", at: [v(), v(), v()], stops: [[0.5, 0xFFFF0000]]} }
+                case 13 { board.fill(b, board.area(b, v(), v(), v(), v())) }
+                case 14 { board.write(b, f == false ? [] : board.glyphs_of(font.line(f, [87, 111], 0, 2, font.FROM_LEFT)), v(), v(), st.fill, rnd(2) == 0) }
+                case 15 { b.path := board.begun(board.FINE) }
+            }
+        } except e { append(bad, f"{i}: {e}") }
+    }
+    t.eq(bad, [], "3,000 steps with wild numbers raise nothing")
+    t.check(time_ms() - began < 60000, "... and come to an end")
+}
+
+# --- a picture ---------------------------------------------------------------------------------------------
+
+proc picture() {
+    alloc b := board.make(200, 150, false)
+    alloc st := b.state
+    st.fill := {kind: "linear", at: [0, 0, 200, 150], stops: [[0.0, 0xFF204060], [0.6, 0x80F0C040], [1.0, 0xFFFFFFFF]]}
+    board.fill(b, board.area(b, 5, 5, 190, 140))
+    alloc p := board.begun(board.FINE)
+    board.move(p, st.m, 20, 130)
+    board.curve(p, st.m, 60, 10, 90, 160, 180, 30)
+    st.width := 7.0
+    st.cap := "round"
+    st.dash := [18.0, 12.0]
+    st.shade := 0x80000000
+    st.sx := 4.0
+    st.sy := 5.0
+    st.soft := 6.0
+    board.stroke(b, p.subs, color(0xFFC03050))
+    st.shade := 0
+    st.how := "multiply"
+    st.fill := {kind: "circles", at: [60, 60, 5, 70, 60, 40], stops: [[0.0, 0xFFFFFF00], [1.0, 0xFF00A0A0]]}
+    alloc q := board.begun(board.FINE)
+    board.arc(q, st.m, 65, 60, 45, 30, 0.4, 0, 7, false)
+    board.fill(b, board.shape(q.subs, false))
+    st.how := "source-over"
+    alloc tile := sheet.copied(b.sheet)
+    st.m := [0.3, 0.1, -0.1, 0.3, 150.0, 60.0]
+    board.picture(b, tile, 10, 10, 150, 130, 0, 0, 150, 130, true)
+    st.m := path.SAME
+    st.fill := {kind: "tiles", tile: sheet.half(sheet.half(tile)), m: path.SAME, across: true, down: false}
+    st.alpha := 0.7
+    board.fill(b, board.area(b, 12.5, 100.25, 170, 40))
+    st.how := "destination-out"
+    st.fill := color(0xC0000000)
+    alloc r := board.begun(board.FINE)
+    board.round_rect(r, st.m, 100, 100, 60, 35, list_repeat([10, 8], 4))
+    board.rect(r, st.m, 115, 110, 30, 12)
+    board.fill(b, board.shape(r.subs, true))
+    return b.sheet
+}
+
+if length(args) > 1 and args[1] == "--picture" {
+    alloc data := sheet.picture(picture())
+    if length(args) > 2 {
+        alloc file := file_open(args[2], "wb")
+        file_write(file, png.encode(data))
+        file_close(file)
+    }
+    emit f"{crypto.crc32(data[2])}"
+} else {
+    test_pixels()
+    test_mixing()
+    test_cover()
+    test_dashes()
+    test_boards()
+    test_wild()
+    t.finish()
+}

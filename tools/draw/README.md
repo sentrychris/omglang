@@ -24,6 +24,8 @@ of the OMG desktop. It needs nothing but OMG: no C, no system library.
 | [`heif.omg`](heif.omg) | The boxes of AVIF files, the photos of many web sites, and of HEIC files, those of many phones: what is in them and where. [`tools/video/avif.omg`](../../docs/10-video.md#photos-avif) and [`heic.omg`](../../docs/10-video.md#photos-heic) there unpack the pictures, and OMG does not come with the second one built |
 | [`svg.omg`](svg.omg) | Reads and draws SVG |
 | [`path.omg`](path.omg) | Outlines as SVG writes them: curves, strokes, dashes, how long they are, and from there to pixels |
+| [`sheet.omg`](sheet.omg) | A picture that can be seen through and is drawn into many times: coverage maps, clips, gradients, patterns, and the 26 ways of `globalCompositeOperation` |
+| [`board.omg`](board.omg) | Drawing on a sheet step by step, as on the `<canvas>` of a web page: matrix, path, clip, lines, shadows, text |
 | [`layer.omg`](layer.omg) | Pictures with colours in fractions and their own see-through parts: gradients, patterns, blurring, mixing |
 | [`gradients.omg`](gradients.omg) | Colours that run into one another: along a line, out from a point, around one |
 | [`shadows.omg`](shadows.omg) | Shadows of boxes, soft or sharp, behind them and into them |
