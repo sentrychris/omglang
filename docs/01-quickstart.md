@@ -273,8 +273,8 @@ one of Intel's (macOS 10.15 or later), or make one wherever `omg` runs.
 bin/omg --build src/omg.omg omg-mac --target macos-arm64     # or macos-x64
 ```
 
-As `bin/omg` it does all that it does on Linux but show windows and play sound,
-and `scripts/build.sh` rebuilds it. No Xcode and no C compiler are needed. What
+As `bin/omg` it does all that it does on Linux, and `scripts/build.sh` rebuilds
+it. No Xcode and no C compiler are needed. What
 it builds is signed as Apple's linker signs a program, without a name, and
 runs on any such Mac. A Mac with an Apple processor also runs what was built
 for Intel's, through Rosetta.
