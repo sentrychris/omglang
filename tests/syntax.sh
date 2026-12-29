@@ -178,6 +178,15 @@ bad_program "a deferred import"           'defer import "x.omg" as x\nemit 2\n' 
 bad_program "a block that does not end"   'proc f() { defer emit 1\n'         "Unexpected token '<eof>'"
 bad_program "dup alloc in finally"       'try { emit 1 } finally { alloc x := 1\nalloc x := 2 }\n' "already declared"
 bad_program "dup alloc after finally"    'try { emit 1 } finally { alloc x := 1 }\nalloc x := 2\n' "already declared"
+bad_program "alloc in a block, then below it" 'for i in 0..2 { alloc x := 1 }\nalloc x := 2\n' "'x' is already declared at the top level on line 3"
+bad_program "alloc, then in a block"     'alloc x := 1\nif 1 in [1] { alloc x := 2 }\n' "already declared"
+bad_program "alloc in a block in a block" 'if 1 in [1] { alloc x := 1\nfor i in 0..2 { alloc x := 2 } }\n' "already declared"
+bad_program "alloc behind a block with it" 'if 1 in [1] { for i in 0..2 { alloc x := 2 }\nalloc x := 1 }\n' "already declared"
+bad_program "an alloc and an import in two blocks" 'if 1 in [1] { alloc f := 1 } else { import "std/str" as f }\n' "already declared"
+bad_program "a class and an alloc in two blocks" 'if 1 in [1] { class f {} } else { alloc f := 1 }\n' "already declared"
+bad_program "an alloc in a defer and beside it" 'if 1 in [1] { defer { alloc x := 1 }\nalloc x := 2 }\n' "already declared"
+bad_program "an alloc in a defer of the file" 'defer { alloc x := 1 }\nalloc x := 2\n' "already declared"
+bad_program "an alloc with two types"    'if 1 in [1] { alloc x: Int := 1 } else { alloc x: String := "a" }\n' "'x' cannot be String, it is Int"
 bad_program "destr for non-ident"        'for [1, b] in [[1, 2]] {}\n'    "Expected identifier or '[' in destructuring pattern"
 bad_program "destr lc non-ident"         'emit [a for [1, a] in [[1, 2]]]\n' "Expected identifier or '[' in destructuring pattern"
 bad_program "destr dc non-ident"         'emit {a: 1 for [1, a] in [[1, 2]]}\n' "Expected identifier or '[' in destructuring pattern"
@@ -328,6 +337,12 @@ shown "a name the compiler finds later" 'alloc count := 1\nproc f(a) { return a 
       |       ^^^^^
   1:7 | alloc count := 1
       |       ^^^^^ it is declared here first"
+shown "one of three allocs is in the way" 'if 1 in [1] { alloc x := 1 }\nif 1 in [1] {\n    alloc x := 2\n    if 1 in [1] { alloc x := 3 }\n}\n' \
+"SyntaxError: 'x' is already declared at the top level on line 4 in FILE
+  4:25 |     if 1 in [1] { alloc x := 3 }
+       |                         ^
+  3:11 |     alloc x := 2
+       |           ^ it is declared here first"
 shown "a proc in both branches" 'proc f(a: {Int}): {Int} { alloc sep := 1 return a }\nif f({}) == {} {\n    proc sep() { return 1 }\n} else { proc sep() { return sep() } }\n' \
 "SyntaxError: 'sep' is already declared at the top level on line 4 in FILE
   4:15 | } else { proc sep() { return sep() } }

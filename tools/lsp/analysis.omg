@@ -134,7 +134,8 @@ class Tops {
     alloc syms := {}            # the first of each name
     alloc declared := {}        # names that get a value where they stand
     alloc allocated := {}       # those with `alloc`, `proc`, `class` or `import`, which can be there only once
-    alloc late := {}            # which of them are in a `defer` of the file and there when all else has run: with `alloc` or the like?
+    alloc in_blocks := {}       # those with an `alloc` in a block, which can stand in another block again
+    alloc late := {}            # which of them are in a `defer` of the file and there when all else has run: [is it in allocated, in in_blocks?]
     alloc classes := {}
     alloc procs := []           # the statements, also those in blocks
     alloc given := {}           # does `f := x` in here mean the `f` of the file? What was asked, see gives()
@@ -147,8 +148,10 @@ class Tops {
 class Global {
     alloc declared := -1        # the first chunk where it gets a value
     alloc allocated := -1
+    alloc in_blocks := -1
     alloc late := -1            # the last chunk that is a `defer` and declares it
     alloc late_allocated := -1
+    alloc late_in_blocks := -1
     alloc is_class := false
     alloc proc_at := -1         # the first chunk that has a proc of that name
     alloc proc_node := none
@@ -242,7 +245,9 @@ alloc raw := false
 alloc found := none
 alloc tops := none
 alloc declared_here := {}       # names of the file that have got a value in this chunk
-alloc allocated_here := {}
+alloc allocated_here := {}      # and in which blocks it stands each time
+alloc blocks := []              # numbers of the blocks around, the innermost last
+alloc block_count := 0
 alloc globals := {}
 
 # The names of a proc. `declared` grows in the order in which the compiler
@@ -294,6 +299,8 @@ proc answer(g, unset: Bool, at: Int): Int {
     if g.declared >= 0 { out += 1 << 51 }
     if g.late > at { out += 1 << 52 }
     if g.late_allocated > at { out += 1 << 53 }
+    if g.in_blocks >= 0 and g.in_blocks < at { out += 1 << 54 }
+    if g.late_in_blocks > at { out += 1 << 55 }
     if written != "" {
         alloc sum := 1
         for c in string_bytes(written) { sum := (sum * 31 + c) & 0xffff }
@@ -315,10 +322,20 @@ proc is_declared(g): Bool {
     if g == none { return false }
     return g.declared >= 0 and (at_end or g.declared < number) or at_end and g.late > number or has_key(declared_here, g.sym.name)
 }
-proc is_allocated(g): Bool {
+# Does the file declare it already, where `here` cannot do that again? That is so above it in the
+# same blocks and in those around it or in it, and everywhere if one of the two is no `alloc`: such
+# a one counts as if it stood in no block.
+proc is_allocated(g, here: [Int]): Bool {
     if g == none { return false }
-    return g.allocated >= 0 and (at_end or g.allocated < number) or at_end and g.late_allocated > number or has_key(allocated_here, g.sym.name)
+    if g.allocated >= 0 and (at_end or g.allocated < number) or at_end and g.late_allocated > number { return true }
+    if length(here) == 0 and (g.in_blocks >= 0 and (at_end or g.in_blocks < number) or at_end and g.late_in_blocks > number) { return true }
+    for other in allocated_here[g.sym.name] ?? [] {
+        alloc shared := length(other) < length(here) ? length(other) : length(here)
+        if other[:shared] == here[:shared] { return true }
+    }
+    return false
 }
+proc now_allocated(name: String, here: [Int]) { allocated_here[name] := (allocated_here[name] ?? []) + [here] }
 
 proc uses(name: String) {
     if not has_key(found.uses, name) { found.uses[name] := {refs: [], reads: 0, writes: 0} }
@@ -397,12 +414,14 @@ proc predeclare(statements: List, all: Dict, owner, direct: Bool, into) {
             }
             if s[5] != none { predeclare(s[5][3], all, owner, false, into) }
         } elif tag == "defer" {
-            alloc before := into != none and direct ? {**into.declared, **into.allocated} : none
+            alloc before := into != none and direct ? names_of(into) : none
             predeclare(s[3][3], all, owner, false, into)
-            if before != none { for name in {**into.declared, **into.allocated} { if not has_key(before, name) { into.late[name] := has_key(into.allocated, name) } } }
+            if before != none { for name in names_of(into) { if not has_key(before, name) { into.late[name] := [has_key(into.allocated, name), has_key(into.in_blocks, name)] } } }
         }
     }
 }
+
+proc names_of(into): Dict { return {**into.declared, **into.allocated, **into.in_blocks} }
 
 # The compiler knows these names, but they never have a value.
 proc left_out(statements: List, into) { for name in own_names(statements) { into.left_out[name] := true } }
@@ -709,6 +728,8 @@ proc block(statements: List) {
     alloc last := length(statements) - 1
     alloc outer := ahead
     ahead := {s[3][3]: true for s in statements if s[0] == "class"}
+    block_count += 1
+    append(blocks, block_count)
     alloc put_off := []
     for i, s in statements {
         if s[0] == "defer" { append(put_off, s) } else { statement(s) }
@@ -716,6 +737,7 @@ proc block(statements: List) {
     }
     # The compiler has them behind the others, the last one first.
     for s in put_off[::-1] { block(s[3][3]) }
+    list_pop(blocks)
     ahead := outer
     if dead >= 0 {
         problem("hint", "unreachable", f"Unreachable code: nothing after `{ender(statements[dead])}` runs.", statements[dead + 1][1], statements[last][2])
@@ -734,15 +756,17 @@ proc already_declared(name: List, how: String) {
     p.related := [[["global", name[3]], "First declared here."]]
     if how != "" { p.fix := "assign" }
 }
-# A name of the file is declared once, whether by `alloc`, `proc`, `class` or `import`.
-proc allocate(name: List, how: String) {
+# A name of the file is declared once, whether by `alloc`, `proc`, `class` or `import`. Only `alloc`
+# may stand again in a block that is neither around the other nor in it (docs/adr/0116).
+proc allocate(name: List, how: String, by_alloc: Bool) {
     if length(scopes) > 0 or never > 0 { return none }
+    alloc here := by_alloc ? blocks[:] : []
     alloc g := global(name[3])
     # that a proc or a class cannot have a type has been said
     alloc told := g != none and g.typ != "" and (g.proc_at >= 0 or g.is_class)
     if g != none and g.sym.kind == "type" { how := "" }
-    if is_allocated(g) and not told { already_declared(name, how) }
-    allocated_here[name[3]] := true
+    if is_allocated(g, here) and not told { already_declared(name, how) }
+    now_allocated(name[3], here)
 }
 
 proc assign(name: List, change: Bool, reads: Bool) {
@@ -781,7 +805,7 @@ proc statement(s: List) {
         # `x += 1` reads x before it writes it back.
         assign(s[3], s[5] != none, s[5] != none)
     } elif tag == "decl" {
-        allocate(s[3], DROP)
+        allocate(s[3], DROP, true)
         expression(s[4])
         declare(s[3])
         written_type(s[3][4])
@@ -828,7 +852,7 @@ proc statement(s: List) {
     } elif tag == "emit" or tag == "facts" {
         expression(s[3])
     } elif tag == "import" {
-        allocate(s[5], "")
+        allocate(s[5], "", false)
         declare(s[5])
         append(found.imports, s)
     } elif tag == "match" {
@@ -849,7 +873,7 @@ proc statement(s: List) {
         block(s[3][3])
     } elif tag == "destr_decl" {
         alloc names := pattern_names(s[3])
-        for name in names { allocate(name, DROP) }
+        for name in names { allocate(name, DROP, true) }
         expression(s[4])
         for name in names { declare(name) }
         types_of_names([s[3]])
@@ -884,7 +908,7 @@ proc func(s: List) {
     alloc first := inside ? own != none : g != none and g.at == number and own != none
     if known != none {
         mark(name[1], name[2], inside ? ["sym", known] : ["global", text], false, true, true)
-        alloc second := not inside and never == 0 and is_allocated(g)
+        alloc second := not inside and never == 0 and is_allocated(g, [])
         alloc told := is_typed(name, "a proc")
         if second and not told { already_declared(name, "") } elif not first and not told and never == 0 {
             alloc how := known.kind == "proc" ? ". The later definition replaces the earlier one." : " as a variable."
@@ -895,7 +919,7 @@ proc func(s: List) {
     if not raw and has_key(words.RAISERS, text) {
         problem("warning", "shadows-builtin", f"A call to {text}(...) always raises an error and never runs this proc. Pick another name.", name[1], name[2])
     }
-    if not inside and never == 0 { allocated_here[text] := true }
+    if not inside and never == 0 { now_allocated(text, []) }
     alloc sym := own
     if sym == none {
         # A second one of that name has a body too, for a symbol that nobody else sees.
@@ -958,7 +982,7 @@ proc member_symbol(m: List, owner) {
 proc class_statement(s: List) {
     alloc name := s[3]
     if never == 0 { is_typed(name, "a class") }
-    allocate(name, "")
+    allocate(name, "", false)
     if length(scopes) == 0 and file.typed and has_key(tree.TYPE_KINDS, name[3]) {
         problem("error", "other-type", f"SyntaxError: '{name[3]}' cannot be a class in a file with types, where it is a kind of value", name[1], name[2])
     }
@@ -1021,7 +1045,7 @@ proc class_statement(s: List) {
 
 proc type_statement(s: List) {
     alloc name := s[3]
-    allocate(name, "")
+    allocate(name, "", false)
     alloc text := name[3]
     append(uses(text).refs, [name[1], name[2], true, true])
     mark(name[1], name[2], ["global", text], false, true, true)
@@ -1444,6 +1468,8 @@ proc walk(f, c, at: Int) {
     found := Found()
     declared_here := {}
     allocated_here := {}
+    blocks := []
+    block_count := 0
     scopes := []
     never := 0
     at_end := false
@@ -1534,10 +1560,12 @@ class File {
                 alloc g := globals[name]
                 if has_key(t.late, name) {
                     g.late := i
-                    if t.late[name] { g.late_allocated := i }
+                    if t.late[name][0] { g.late_allocated := i }
+                    if t.late[name][1] { g.late_in_blocks := i }
                 } else {
                     if g.declared < 0 and has_key(t.declared, name) { g.declared := i }
                     if g.allocated < 0 and has_key(t.allocated, name) { g.allocated := i }
+                    if g.in_blocks < 0 and has_key(t.in_blocks, name) { g.in_blocks := i }
                 }
                 if has_key(t.classes, name) { g.is_class := true }
                 if g.exported == none and has_key(t.direct, name) { g.exported := t.direct[name] }
