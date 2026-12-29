@@ -54,11 +54,11 @@ wait
 # wf_compare <name> [other]: a part of the output for each situation. The other one is a run in which
 # the same is expected.
 wf_part() { awk -v name="--- $1" '$0 == name { on = 1; next } /^--- / { on = 0 } on' "$2"; }
+# Windows has no permissions of this kind, and says 0666 of every file.
+wf_said() { tr -d '\r' < "$WF_W/$1.raw" | sed "${OMG_WINDOWS:+s/permissions 438\$/permissions 384/}"; }
 wf_compare() {
     local name run="${2:-$1}"
-    tr -d '\r' < "$WF_W/$run.raw" > "$WF_W/$run.out"
-    # Windows has no permissions of this kind, and says 0666 of every file.
-    if [ -n "$OMG_WINDOWS" ]; then sed -i 's/permissions 438$/permissions 384/' "$WF_W/$run.out"; fi
+    wf_said "$run" > "$WF_W/$run.out"
     while IFS= read -r name; do
         assert_eq "$name" "$(wf_part "$name" "tests/wifi/$1.expected")" "$(wf_part "$name" "$WF_W/$run.out")"
     done < <(sed -n 's/^--- //p' "tests/wifi/$1.expected")
@@ -74,7 +74,7 @@ wf_compare networks-intel
 wf_compare intel
 wf_compare limits
 wf_times() { sed -E 's/^  [0-9]+\.[0-9] s /  a while /' "$@"; }
-assert_eq "and while the card sleeps between beacons" "" "$(diff <(wf_times tests/wifi/networks-intel.expected) <(tr -d '\r' < "$WF_W/networks-intel-saves.raw" | wf_times))"
+assert_eq "and while the card sleeps between beacons" "" "$(diff <(wf_times tests/wifi/networks-intel.expected) <(wf_said networks-intel-saves | wf_times))"
 
 # tools/wifi/lib/apart.omg: what reads the frames of strangers has no rights, and what it says is
 # not taken for true.
@@ -130,6 +130,8 @@ wf_inside() {
 }
 # The part that speaks with networks makes a mistake. It is a program of its own, and the service
 # begins again with another one.
+wf_root=no
+if [ "$(id -u)" = 0 ]; then wf_root=""; elif [ -n "${CI:-}" ] && sudo -n true 2> /dev/null; then wf_root="sudo -n"; fi
 wf_mistake() {
     local dir="$WF_W/mistake" out="$WF_W/mistake.out" pid station
     mkdir -p "$dir/run"
@@ -143,7 +145,8 @@ wf_mistake() {
     if [ -r "/proc/$pid/status" ]; then
         station=$(pgrep -P "$pid" -f -- --station)
         sed -n 's/^\(NoNewPrivs\|Seccomp\):[[:space:]]*/\1 /p' "/proc/$station/status"
-        for wf_i in "/proc/$station/fd/"*; do readlink "$wf_i"; done | sed 's/:.*//' | sort | uniq -c
+        # only root may see what a program has open that nobody may look into
+        case $wf_root in no) ;; *) $wf_root ls -l "/proc/$station/fd" | sed -n 's/^.* -> //p' | sed 's/:.*//' | sort | uniq -c ;; esac
     fi
     touch "$dir/puzzle"
     wf_says "ready" 2 "$out"
@@ -276,8 +279,7 @@ wait "$wf_mistake"
 if [ -d /proc/self/fd ]; then
     assert_eq "the part that speaks with networks has given up its rights, and has pipes open and nothing else" "Connected with Home.
 NoNewPrivs 1
-Seccomp 2
-      9 pipe" "$(cat "$WF_W/mistake.log")"
+Seccomp 2$([ "$wf_root" = no ] || printf '\n      9 pipe')" "$(cat "$WF_W/mistake.log")"
 fi
 assert_eq "when it makes a mistake the log says where, and the service begins again" "An adapter: Traceback (most recent call last):
 An adapter: RuntimeError: the service says something that is not known: 99

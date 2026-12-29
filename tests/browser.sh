@@ -376,7 +376,8 @@ if [ "$(br fonts)" = "found" ]; then
                 "$line" >"$BR_W/absurd.html"
             "$BR_W/browser" "$BR_W/absurd.html" --verbose --size 900x700 \
                 --screenshot "$BR_W/absurd.png" >"$BR_W/absurd.log" 2>&1 || echo "line $n ends with $?"
-            grep -q 'Error: ' "$BR_W/absurd.log" && echo "line $n cannot be shown"
+            # (that a page is not locked in is no mistake of this page: Windows cannot do it)
+            grep -v '^the page is not locked in: ' "$BR_W/absurd.log" | grep -q 'Error: ' && echo "line $n cannot be shown"
         done <tests/browser/absurd.txt
         echo "$n pages"
     }
