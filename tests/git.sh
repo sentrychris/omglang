@@ -30,6 +30,15 @@ SCRIPTS=tests/git/scripts
 assert_eq "omg --check finds nothing wrong" "" "$("$OMG_NATIVE" --check tools/unix/git.omg 2>&1)"
 assert_eq "git builds" "" "$("$OMG_NATIVE" --build tools/unix/git.omg "$OURS" 2>&1 > /dev/null)"
 
+assert_eq "all of git sees the same host in an address" "https://one.example/x.git: one.example
+https://ada@one.example:8443/x.git: one.example:8443
+https://ada:a%2Fb@one.example/x.git: one.example
+https://one.example?@two.example/x.git: one.example
+https://one.example#@two.example/x.git: one.example
+https://one.example/@two.example/x.git: one.example
+https://a@b@one.example/x.git: one.example
+https://ada@one.example?@two.example/x.git: one.example" "$("$OMG_NATIVE" tests/git/hosts.omg 2>&1)"
+
 # play <git> <name> <to>
 play() { mkdir -p "$TMPDIR_TEST/$3" && bash tests/git/play.sh "$1" "$SCRIPTS/$2.sh" "$TMPDIR_TEST/$3/$2" > "$TMPDIR_TEST/$3/$2.txt" 2>&1; }
 
