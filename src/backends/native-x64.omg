@@ -474,6 +474,14 @@ proc x_alu_rm(op: Int, dst: Int, base: Int, disp: Int) {
     x_modrm_mem(dst, base, disp, 0)
 }
 
+# dst := dst <op> [base + index * 2^scale_bits + disp]
+proc x_alu_rx(op: Int, dst: Int, base: Int, index: Int, scale_bits: Int, disp: Int) {
+    if x_arm { return arm.x_alu_rx(op, dst, base, index, scale_bits, disp) }
+    x_rex_sib(dst, base, index)
+    append(x_code, op * 8 + 3)
+    x_sib(dst, base, index, scale_bits, disp)
+}
+
 # [base + disp] := [base + disp] <op> src
 proc x_alu_mr(op: Int, base: Int, disp: Int, src: Int) {
     if x_arm { return arm.x_alu_mr(op, base, disp, src, x_mem_fix) }
@@ -759,11 +767,11 @@ proc x_store16_x(base: Int, index: Int, disp: Int, src: Int) {
     x_sib(src, base, index, 0, disp)
 }
 
-proc x_load32_x(dst: Int, base: Int, index: Int, disp: Int) {
-    if x_arm { return arm.indexed(arm.LOAD32, 2, arm.REGS[dst], base, index, 0, disp) }
+proc x_load32_x(dst: Int, base: Int, index: Int, disp: Int, scale_bits: Int := 0) {
+    if x_arm { return arm.indexed(arm.LOAD32, 2, arm.REGS[dst], base, index, scale_bits, disp) }
     x_byte(64 + ((dst >> 3) & 1) * 4 + ((index >> 3) & 1) * 2 + ((base >> 3) & 1))
     append(x_code, 139)
-    x_sib(dst, base, index, 0, disp)
+    x_sib(dst, base, index, scale_bits, disp)
 }
 
 proc x_store32_x(base: Int, index: Int, disp: Int, src: Int) {
@@ -1700,6 +1708,7 @@ alloc RW_INTRINSICS := {
     __insw: 3, __outsw: 3,
     __xchg: 2, __cmpxchg: 3, __xadd: 2, __mfence: 0, __sync_code: 2,
     __addr: 1, __sizeof: 1,
+    __dict_find: 3,                                # the runtime's own (gen_lookup)
     __asm0: 1, __asm1: 2, __mrs: 1, __msr: 2       # through C only (raw-c.omg)
 }
 
@@ -3452,6 +3461,11 @@ proc rw_intrinsic(name: String) {
         x_bytes3(15, 190, 192)          # movsx rax, al
         return rw_push([RK_REG, RAX, 0])
     }
+    if name == "__dict_find" {
+        rw_take_fixed([RCX, RDI, RDX])
+        x_call(rw_need(".find"))
+        return rw_push([RK_REG, RAX, 0])
+    }
     if name == "__udiv" { return rw_divide(false, false) }
     if name == "__umod" { return rw_divide(true, false) }
     if name == "__lsr" { return rw_shift(5) }
@@ -4380,9 +4394,13 @@ proc rw_emit_pending(): Bool {
     alloc at := 0
     loop at < length(rw_queue) {
         alloc name := rw_queue[at]
+        at := at + 1
+        if name in GEN_LOOKUPS {
+            gen_lookup(name)
+            continue
+        }
         alloc range := rw_ranges[name]
         rw_body(name, rw_funcs[name][0], range[0], range[1], rw_labels[name])
-        at := at + 1
     }
     rw_queue := []
     return false
@@ -6710,6 +6728,7 @@ proc mg_int_check2(l: List, loff: Int, r: List, roff: Int, slow: Int): Bool {
 proc mg_helper(name: String, ops: [List], extras: [List], rty: Int): Bool {
     alloc n := length(ops)
     if mg_under == none { mg_nothing_waits(ops) }
+    if has_key(MG_IN_REGS, name) { return mg_look_up(MG_IN_REGS[name], ops) }
     for e in ops {
         alloc k := e[0]
         if k == VK_STK {
@@ -6796,6 +6815,70 @@ proc mg_helper(name: String, ops: [List], extras: [List], rty: Int): Bool {
         x_alu_ri(ALU_ADD, RSP, 16 * n + 8 * nx)
     }
     return false
+}
+
+# Runtime procs of two operands that have a front written by hand (gen_lookup).
+alloc MG_IN_REGS := {rt_index: ".index", bi_has_key: ".has"}
+
+# The same for one of those: it gets the first operand in RCX with its tag in RAX,
+# and the second in RDI and RDX. The result is in RAX:RDX.
+proc mg_look_up(front: String, ops: [List]): Bool {
+    alloc held := mg_under == none ? mg_owned(mg_vn - 2) : mg_under[0][:]
+    alloc under := mg_under == none ? mg_stk_n : mg_under[1]
+    alloc many := 0
+    for e in ops {
+        if e[0] == VK_STK {
+            many := many + 1
+            if mg_under == none { under := under - 1 }
+        }
+    }
+    # Something with a count has to be where it can be given back from.
+    alloc kept := mg_needs_drop(ops[0]) and ops[0][0] == VK_ACC ? 0 : mg_needs_drop(ops[1]) and ops[1][0] == VK_ACC ? 1 : -1
+    if kept >= 0 {
+        x_push(RDX)
+        x_push(RAX)
+        many := many + 1
+    }
+    alloc on_stack := [ops[0][0] == VK_STK or kept == 0, ops[1][0] == VK_STK or kept == 1]
+    alloc offs := [on_stack[1] ? 16 : 0, 0]
+    mg_load(RDI, mg_loc(ops[1], offs[1]))
+    mg_load(RCX, mg_loc(ops[0], offs[0]))
+    if ops[0][0] == VK_ACC {
+        mg_load_tag(RAX, ops[0], offs[0])
+        mg_load_tag(RDX, ops[1], offs[1])
+    } else {
+        mg_load_tag(RDX, ops[1], offs[1])
+        mg_load_tag(RAX, ops[0], offs[0])
+    }
+    x_call(rw_need(front))
+    for k, e in ops {
+        if on_stack[k] == false { continue }
+        if mg_needs_drop(e) { append(held, under) }
+        under := under + 1
+    }
+    mg_note_held(held)
+    for k, e in ops {
+        if on_stack[k] and mg_needs_drop(e) {
+            x_lea(RDI, RSP, offs[k])
+            x_call(mg_stub_drop)
+        }
+    }
+    if many > 0 { x_alu_ri(ALU_ADD, RSP, 16 * many) }
+    return false
+}
+
+# reg := the tag of the entry, that of RAX:RDX in RDX.
+proc mg_load_tag(reg: Int, e: List, off: Int) {
+    alloc tag := mg_const_tag(e)
+    if tag >= 0 {
+        x_mov_ri(reg, tag)
+    } elif e[0] == VK_VAR {
+        x_load(reg, e[1], e[2] + 8)
+    } elif e[0] == VK_STK {
+        x_load(reg, RSP, off + 8)
+    } else {
+        x_mov_rr(reg, RDX)
+    }
 }
 
 # The same, in line, on the top `nops` entries of the virtual stack.
@@ -12162,6 +12245,291 @@ proc gen_drop_stubs_arm() {
     x_ret()
 }
 
+# --- finding a key ---------------------------------------------------------
+#
+# A program that works with texts and objects spends more time on finding keys in
+# dicts than on anything else, so that is written by hand as well. All three are
+# there if anybody needs them (rw_need), and leave the registers of variables alone,
+# but no others:
+#
+#   .find    the dict in RCX, the key in RDI, a text, or 0 for a number, and its
+#            hash in RDX. RAX is the entry, or 0. RCX, RDX and RDI stay as they are.
+#   .has     has_key(a, b) with a in RCX, b in RDI and their tags in RAX and RDX:
+#            RAX is 1 or 0 (mg_look_up).
+#   .index   a[b], the same way: RAX:RDX, with a count for whoever asked. Also a
+#            letter of a text.
+#
+# What is rare they leave to the runtime: keys that are neither texts nor numbers,
+# methods, keys that are missing, and containers that are none.
+alloc GEN_LOOKUPS := [".find", ".has", ".index"]
+alloc GEN_HASH_NUMBER := 4611686018427387904       # HASH_NUMBER in runtime/x64/core.omg
+alloc GEN_SECOND := 2177342782468422677            # and rt_second_place()
+
+proc gen_lookup(name: String) {
+    alloc label := rw_labels[name]
+    alloc missing := x_new_label()
+    if x_arm { arm.islands() }
+    append(gen_symtab, x_here())
+    append(gen_symtab, name)
+    x_bind(label)
+    if x_arm { arm.leaf(label) }
+    if name == ".find" {
+        alloc find := gen_find(true, true, missing)
+        x_alu_ri(ALU_SUB, RAX, 32)
+        gen_leaf_ret()
+        gen_find_on(find)
+        x_bind(missing)
+        x_mov_ri(RAX, 0)
+        gen_leaf_ret()
+        return
+    }
+    alloc no_dict := x_new_label()
+    alloc no_text := x_new_label()
+    alloc unknown := x_new_label()
+    alloc call := x_new_label()
+    alloc no_number := x_new_label()
+    x_alu_ri(ALU_CMP, RAX, TAG_DICT)
+    x_jcc(CC_NE, no_dict)
+    alloc again := x_new_label()
+    x_bind(again)
+    x_alu_ri(ALU_CMP, RDX, TAG_STR)
+    x_jcc(CC_NE, no_text)
+    x_load(RDX, RDI, 24)
+    x_test_rr(RDX, RDX)
+    x_jcc(CC_E, unknown)
+    alloc find := gen_find(false, true, missing)
+    gen_found(name)
+    gen_find_on(find)
+    x_bind(missing)
+    if name == ".has" {
+        alloc object := x_new_label()
+        x_cmp32_mi(RCX, 52, 0)
+        x_jcc(CC_NE, object)           # it may have a method of that name
+        x_mov_ri(RAX, 0)
+        gen_leaf_ret()
+        x_bind(object)
+    }
+    x_mov_ri(RDX, TAG_STR)
+    x_jmp(call)
+
+    # A number that has fewer than 57 bits: rt_number_hash().
+    x_bind(no_text)
+    x_test_rr(RDX, RDX)
+    x_jcc(CC_NE, call)
+    x_mov_rr(RSI, RDI)
+    x_sar_i(RSI, 56)
+    x_alu_ri(ALU_ADD, RSI, 1)
+    x_alu_ri(ALU_CMP, RSI, 1)
+    x_jcc(CC_A, call)
+    x_mov_rr(RDX, RDI)
+    x_shl_i(RDX, 2)
+    x_shr_i(RDX, 2)
+    x_mov_ri(RSI, GEN_HASH_NUMBER)
+    x_alu_rr(ALU_OR, RDX, RSI)
+    find := gen_find(true, false, no_number)
+    gen_found(name)
+    gen_find_on(find)
+    x_bind(no_number)
+    if name == ".has" {
+        x_mov_ri(RAX, 0)
+        gen_leaf_ret()
+        x_bind(no_dict)
+        x_mov_ri(RAX, 0)
+        gen_leaf_ret()
+    } else {
+        x_mov_ri(RDX, TAG_INT)
+    }
+
+    x_bind(call)
+    x_mov_ri(RAX, TAG_DICT)
+    alloc any := x_new_label()
+    if name == ".index" {
+        x_jmp(any)
+        x_bind(no_dict)
+        x_alu_ri(ALU_CMP, RAX, TAG_STR)
+        x_jcc(CC_NE, any)
+        x_test_rr(RDX, RDX)
+        x_jcc(CC_NE, any)
+        x_load(RSI, RCX, 8)
+        x_alu_rr(ALU_CMP, RDI, RSI)
+        x_jcc(CC_AE, any)
+        x_alu_rm(ALU_CMP, RSI, RCX, 16)
+        x_jcc(CC_NE, any)
+        x_load8_x(RSI, RCX, RDI, 32)
+        x_alu_ri(ALU_CMP, RSI, 127)
+        x_jcc(CC_A, any)
+        x_load(RAX, BSS, rw_global("rt_chars"))
+        x_load_x(RAX, RAX, RSI, 3, 0)
+        x_mov_ri(RDX, TAG_STR)
+        gen_leaf_ret()
+    }
+    x_bind(any)
+    if x_arm { gen_put_link() }
+    x_enter()
+    x_push(RAX)
+    x_push(RCX)
+    x_push(RDX)
+    x_push(RDI)
+    x_call(rw_need(name == ".has" ? "bi_has_key" : "rt_index_any"))
+    if name == ".index" { x_load(RDX, BSS, rw_global("rt_tag")) }
+    x_leave()
+    x_ret()
+
+    # A text whose hash nobody has asked for yet. Then once more.
+    x_bind(unknown)
+    if x_arm { gen_put_link() }
+    x_enter()
+    x_push(RCX)
+    x_push(RDI)
+    x_push(RDI)
+    x_call(rw_need("rt_str_hash"))
+    x_alu_ri(ALU_ADD, RSP, 8)
+    x_pop(RDI)
+    x_pop(RCX)
+    x_pop_frame()
+    if x_arm {
+        arm.take_link()
+        if x_debug { x_frame(dwarf.BARE) }
+    }
+    x_mov_ri(RDX, TAG_STR)
+    x_jmp(again)
+}
+
+proc gen_leaf_ret() {
+    if x_arm { arm.return_from_leaf() } else { x_ret() }
+}
+
+proc gen_put_link() {
+    arm.put_link()
+    if x_debug { x_frame(dwarf.LINKED) }
+}
+
+# What .has and .index say about the entry before RAX.
+proc gen_found(name: String) {
+    if name == ".has" {
+        x_mov_ri(RAX, 1)
+        return gen_leaf_ret()
+    }
+    x_load(RDX, RAX, -8)
+    x_load(RAX, RAX, -16)
+    x_alu_ri(ALU_CMP, RDX, 8)
+    alloc plain := x_jcc_short(CC_B)
+    x_inc_m(RAX, 0)
+    x_patch_short(plain)
+    gen_leaf_ret()
+}
+
+# RAX := the end of the entry with the hash RDX in the dict RCX, whose key is the
+# text RDI, or a number (`numbers`: then RDI is 0 if `texts` are possible too).
+# The code that follows this is for an entry that was found. gen_find_on() has to
+# come somewhere behind it, with what this returns. `missing`: no such entry.
+proc gen_find(numbers: Bool, texts: Bool, missing: Int): List {
+    alloc find := [x_new_label(), x_new_label(), x_new_label(), x_new_label(), numbers, texts, missing]
+    alloc found := find[0]
+    x_load(R8, RCX, 24)
+    x_load(R9, RCX, 32)
+    x_test_rr(R9, R9)
+    x_jcc(CC_E, find[3])
+    x_mov_rr(RAX, RDX)
+    x_alu_rm(ALU_AND, RAX, RCX, 40)
+    x_load32_x(RAX, R9, RAX, 0, 2)
+    x_test_rr(RAX, RAX)
+    x_jcc(CC_E, missing)
+    x_shl_i(RAX, 5)
+    x_alu_rr(ALU_ADD, RAX, R8)
+    x_alu_rm(ALU_CMP, RDX, RAX, -24)
+    x_jcc(CC_NE, find[1])
+    if texts { gen_same_key(numbers, found, find[2]) }
+    x_bind(found)
+    return find
+}
+
+# Is the key of the entry before RAX the one in RDI, which has the same hash? Goes
+# on behind this code or to `found` if so, and else to `differs`. R9 and R11 are used.
+proc gen_same_key(numbers: Bool, found: Int, differs: Int) {
+    if numbers {
+        x_test_rr(RDI, RDI)
+        x_jcc(CC_E, found)
+    }
+    x_load(RSI, RAX, -32)
+    x_alu_rr(ALU_CMP, RSI, RDI)
+    x_jcc(CC_E, found)
+    x_load(R11, RDI, 16)
+    x_alu_rm(ALU_CMP, R11, RSI, 16)
+    x_jcc(CC_NE, differs)
+    # Texts have zeros up to a whole word: words, the last one first.
+    x_alu_ri(ALU_SUB, R11, 1)
+    x_jcc(CC_B, found)
+    x_alu_ri(ALU_AND, R11, -8)
+    alloc word := x_new_label()
+    x_bind(word)
+    x_load_x(R9, RSI, R11, 0, 32)
+    x_alu_rx(ALU_CMP, R9, RDI, R11, 0, 32)
+    x_jcc(CC_NE, differs)
+    x_alu_ri(ALU_SUB, R11, 8)
+    x_jcc(CC_NS, word)
+}
+
+proc gen_find_on(find: List) {
+    alloc found := find[0]
+    alloc numbers := find[4]
+    alloc texts := find[5]
+    alloc missing := find[6]
+    # Not at the first place: from the second on.
+    alloc place := x_new_label()
+    alloc next := x_new_label()
+    alloc here := x_new_label()
+    if texts {
+        x_bind(find[2])
+        x_load(R9, RCX, 32)
+    }
+    x_bind(find[1])
+    x_mov_ri(RAX, GEN_SECOND)
+    x_imul_rr(RAX, RDX)
+    x_shr_i(RAX, 32)
+    x_bind(place)
+    x_alu_rm(ALU_AND, RAX, RCX, 40)
+    x_mov_rr(R10, RAX)
+    x_load32_x(RAX, R9, RAX, 0, 2)
+    x_test_rr(RAX, RAX)
+    x_jcc(CC_E, missing)
+    x_shl_i(RAX, 5)
+    x_alu_rr(ALU_ADD, RAX, R8)
+    x_alu_rm(ALU_CMP, RDX, RAX, -24)
+    x_jcc(CC_E, texts ? here : found)
+    x_bind(next)
+    x_lea(RAX, R10, 1)
+    x_jmp(place)
+    if texts {
+        alloc differs := x_new_label()
+        x_bind(here)
+        gen_same_key(numbers, found, differs)
+        x_jmp(found)
+        x_bind(differs)
+        x_load(R9, RCX, 32)
+        x_jmp(next)
+    }
+    # Few entries and no index: one after the other.
+    alloc again := x_new_label()
+    alloc one := x_new_label()
+    x_bind(find[3])
+    x_mov_rr(RAX, R8)
+    x_bind(again)
+    x_load(R9, RCX, 8)
+    x_shl_i(R9, 5)
+    x_alu_rr(ALU_ADD, R9, R8)
+    x_bind(one)
+    x_alu_rr(ALU_CMP, RAX, R9)
+    x_jcc(CC_AE, missing)
+    x_alu_ri(ALU_ADD, RAX, 32)
+    x_alu_rm(ALU_CMP, RDX, RAX, -24)
+    x_jcc(CC_NE, one)
+    if texts {
+        gen_same_key(numbers, found, again)
+    }
+    x_jmp(found)
+}
+
 # Where the system enters os_profile_tick (runtime/x64/linux.omg) for a
 # signal, with its arguments in registers, and what it returns to. Only
 # in an omg that can run programs on its own runtime.
@@ -12737,6 +13105,10 @@ proc generate_with(program: List, runtime: List, target: String, source_path: St
     debug_source := source_path
     elf_libraries := gen_os == "linux" and uses_libraries(program)
     rw_setup(runtime)
+    for name in GEN_LOOKUPS {
+        rw_labels[name] := x_new_label()
+        rw_nparams[name] := 0
+    }
     alloc entry := gen_program(program, argv)
     rw_emit_init()
     rw_emit_pending()
