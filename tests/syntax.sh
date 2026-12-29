@@ -91,6 +91,9 @@ bad_program "nested proc calls a later sibling" \
 bad_program "nested proc called with the wrong argument count" \
     'proc outer() {\n  proc f(a) {\n    return f(1, 2)\n  }\n  return f(1)\n}\n' \
     "function 'f' expects 1 argument, got 2"
+bad_program "a call above a proc in an if" \
+    'alloc n := length("x")\nproc g() { return f(1) }\nif n > 0 {\n  proc f(a, b) { return a }\n}\n' \
+    "function 'f' expects 2 arguments, got 1 on line 3"
 # Wave 5 syntax errors: ranges, ternary, comprehensions, destructuring,
 # bare return, match/case, and membership.
 bad_program "chained range"              'emit 1..2..3\n'                 "Range expressions cannot be chained"
