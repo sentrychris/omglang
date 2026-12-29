@@ -1079,10 +1079,10 @@ assert_eq "--fmt is quiet when already formatted" "" "$fmt_again_out"
 fmt_lines=$(sed -n '/elif/,/return/p' "$TMPDIR_TEST/fmt-sample.omg")
 assert_eq "--fmt indents what carries on an expression" \
 "    } elif x == 0 and
-        x < 1 or # a comment
+        x < 1 or  # a comment
 
         (x == 9 and
-        x > 8) {
+            x > 8) {
         return [\"zero\", \"\"]" "$fmt_lines"
 
 # A comment that goes on under one behind some code stays there.
@@ -1093,7 +1093,7 @@ proc f() {
                      # and more
                      # of it
     1,          # one
-                     # not under it
+              # nearly under it
   ]
 
                  # alone
@@ -1111,7 +1111,7 @@ proc f() {
                        # and more
                        # of it
         1,          # one
-        # not under it
+                    # nearly under it
     ]
 
     # alone
@@ -1123,8 +1123,36 @@ f()" "$(cat "$TMPDIR_TEST/fmt-notes.omg")"
 fmt_after_run=$("$OMG_NATIVE" "$TMPDIR_TEST/fmt-sample.omg")
 assert_eq "formatted file runs identically to original" "$fmt_before_run" "$fmt_after_run"
 
-assert_exit_code "--fmt --check passes on src/omg.omg" 0 \
-    "$OMG_NATIVE" --fmt --check "$REPO_ROOT/src/omg.omg"
+assert_exit_code "--fmt --check passes on its own source" 0 \
+    "$OMG_NATIVE" --fmt --check "$REPO_ROOT/src/format.omg" "$REPO_ROOT/src/omg.omg"
+
+# Spaces and empty lines, all files in a folder, and a program from stdin.
+mkdir -p "$TMPDIR_TEST/fmt-folder/in/.hidden"
+printf ';;;omg\r\nproc f( a,b ){\r\nreturn a+b\r\n}\r\n\r\n\r\n\r\nemit f(1 , 2)' > "$TMPDIR_TEST/fmt-folder/in/a.omg"
+cp "$TMPDIR_TEST/fmt-folder/in/a.omg" "$TMPDIR_TEST/fmt-folder/in/.hidden/b.omg"
+cp "$TMPDIR_TEST/fmt-folder/in/a.omg" "$TMPDIR_TEST/fmt-folder/in/c.txt"
+fmt_folder_out=$("$OMG_NATIVE" --fmt "$TMPDIR_TEST/fmt-folder" 2>&1 | tr -d '\r')
+assert_eq "--fmt of a folder names what it has changed" "formatted: $TMPDIR_TEST/fmt-folder/in/a.omg" "$fmt_folder_out"
+fmt_wanted=";;;omg
+proc f(a, b) {
+    return a + b
+}
+
+emit f(1, 2)"
+assert_eq "--fmt writes spaces, empty lines and ends of lines" "$fmt_wanted" "$(cat "$TMPDIR_TEST/fmt-folder/in/a.omg")"
+assert_eq "--fmt - writes to stdout" "$fmt_wanted" "$("$OMG_NATIVE" --fmt - < "$TMPDIR_TEST/fmt-folder/in/c.txt" | tr -d '\r')"
+fmt_in_out=$("$OMG_NATIVE" --fmt --check - < "$TMPDIR_TEST/fmt-folder/in/c.txt" 2>&1) && fmt_in_rc=0 || fmt_in_rc=$?
+assert_eq "--fmt --check - only looks" "1 needs formatting: <stdin>" "$fmt_in_rc $(printf '%s' "$fmt_in_out" | tr -d '\r')"
+
+# What is no program stays as it is; the others are done.
+printf 'emit [1 2]\nemit   3\n' > "$TMPDIR_TEST/fmt-folder/in/a.omg"
+printf 'emit   4\n' > "$TMPDIR_TEST/fmt-folder/in/d.omg"
+fmt_bad_out=$("$OMG_NATIVE" --fmt "$TMPDIR_TEST/fmt-folder" 2>&1) && fmt_bad_rc=0 || fmt_bad_rc=$?
+assert_eq "--fmt ends with 1 after a syntax error" "1" "$fmt_bad_rc"
+assert_contains "--fmt shows the syntax error" "SyntaxError: Expected ']'" "$fmt_bad_out"
+assert_eq "--fmt leaves the file alone and does the next" "emit [1 2]
+emit   3
+emit 4" "$(cat "$TMPDIR_TEST/fmt-folder/in/a.omg" "$TMPDIR_TEST/fmt-folder/in/d.omg")"
 
 # === omg --test ==========================================================
 section "Driver: omg --test"
