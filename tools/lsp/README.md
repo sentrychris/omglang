@@ -223,5 +223,5 @@ use up to two seconds.
   dot in front, are left out.
 - The trees of files that are not open are kept for about 4 MB of text. While they are
   collected again the server can stand still for up to a tenth of a second.
-- It has been built and tested on Linux. The parts that differ on Windows
-  (addresses with a drive, pipes) are written for it but have not been tried there.
+- Its tests pass on Linux (x86-64 and 64-bit ARM) and on Windows. Nobody has used it
+  with an editor on Windows, and on macOS it has not been tried at all.
