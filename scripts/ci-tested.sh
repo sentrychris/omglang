@@ -8,9 +8,9 @@
 # a mark, an artifact that is called after the tree of the commit it tested:
 # Git's name for what is in all of its files. This prints
 #
-#   all     such a run has tested these files on every system
-#   some    one has, but without macOS and Linux on ARM (scripts/ci-systems.sh)
-#   no      none has, or nobody can tell
+#   all, language or some   with what such a run has tested these files (scripts/ci-systems.sh),
+#                           the first of them if there were several
+#   no                      none has, or nobody can tell
 #
 # The dry run of a release (.github/workflows/release.yml) leaves the same kind of
 # mark with another word, "tried" for "tested". It has no "some".
@@ -30,7 +30,7 @@ marks() {
 tree="${1:-}"
 word="${2:-tested}"
 if ! [[ "$tree" =~ ^[0-9a-f]{40,64}$ ]]; then echo no; exit 0; fi
-for how in all some; do
+for how in all language some; do
     if marks "$word-$how-$tree" | grep -qx "$word-$how-$tree"; then echo "$how"; exit 0; fi
 done
 echo no
