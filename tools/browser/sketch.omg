@@ -1,0 +1,1312 @@
+;;;omg
+
+# tools/browser/sketch.omg
+#
+# <canvas> for scripts: getContext("2d") and all that one can do with it, gradients, patterns,
+# Path2D, ImageData, ImageBitmap and OffscreenCanvas. A part of dom.omg; the drawing itself is in
+# tools/draw/board.omg. HTML standard, "The canvas element" and "ImageBitmap and animations".
+#
+# Every object is of one class (D.number) and holds a dict whose `kind` says what it is:
+#   context    {on, wide}                on: the surface it draws on; wide: is it an OffscreenCanvas's?
+#   surface    of an OffscreenCanvas     see new_surface()
+#   gradient, pattern  {source, clean}   source: as board.omg wants it
+#   path       {steps, many}             see trace()
+#   metrics    {width, ...}
+#   data       {w, h, data}              data: the Uint8ClampedArray
+#   bitmap     {sheet, clean, closed}
+#   matrix, point                        see matrix.omg
+#
+# A <canvas> has its surface in node.surface, once a script has asked for a context; paint.omg shows
+# what is on it, and marks the element when it did: only then a change has to be drawn again.
+#
+# What comes from another site can be drawn but not read (`clean`): a surface that has seen some of it
+# gives its pixels to nobody, and neither does what is made from it.
+
+import "js/core.omg" as c
+import "js/lib_typed.omg" as typed
+import "js/lib_promise.omg" as promise
+import "../draw/board.omg" as board
+import "../draw/sheet.omg" as sheet
+import "../draw/font.omg" as font
+import "../draw/path.omg" as path
+import "../draw/png.omg" as png
+import "../lib/utf8.omg" as utf8
+import "blobs.omg" as blobs
+import "computed.omg" as computed
+import "css.omg" as css
+import "faces.omg" as faces
+import "matrix.omg" as matrix
+import "pictures.omg" as pictures
+import "shorts.omg" as shorts
+import "util.omg" as u
+import "webfonts.omg" as webfonts
+import "std/list" as lists
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc arg := X["arg"]
+alloc get := X["get"]
+alloc to_num := X["to_num"]
+alloc to_str := X["to_str"]
+alloc throw_type := X["throw_type"]
+alloc is_obj := X["is_obj"]
+alloc is_nullish := X["is_nullish"]
+alloc U := none
+
+alloc D := {}                      # what dom.omg lends, see begin()
+alloc FAILED := "Failed to execute"
+alloc BOTH := ["CanvasRenderingContext2D", "OffscreenCanvasRenderingContext2D"]
+alloc MOST_LETTERS := 100000
+alloc LARGEST_FONT := 10000.0        # pixels, as in Chromium
+alloc MOST_STEPS := 1000000        # of a Path2D
+
+# --- objects ---------------------------------------------------------------------------------------
+
+proc new(name, payload) {
+    alloc h := X["new_obj"](D.number, D.P[name])
+    H[h][3] := payload
+    return h
+}
+proc ours(v, kind) { return type_of(v) == 2 and v != 0 and H[v][0] == D.number and H[v][3].kind == kind }
+
+proc held_by(this, kind) {
+    if not ours(this, kind) { throw_type("Illegal invocation") }
+    return H[this][3]
+}
+
+# What the collector has to go on with: [nodes, objects].
+proc held(x) {
+    match x.kind {
+        case "context" {
+            alloc out := [x.on.object]
+            for st in [x.on.board.state, *x.on.board.kept] {
+                for one in [st.fill_said, st.line_said] {
+                    if type_of(one) == 2 { append(out, one) }
+                }
+            }
+            return [x.on.node == false ? [] : [x.on.node.nid], out]
+        }
+        case "surface" { return [[], [x.object, x.context]] }
+        case "data" { return [[], [x.data]] }
+    }
+    return [[], []]
+}
+
+# (these three are for posts.omg)
+proc is_bitmap(h) { return ours(h, "bitmap") }
+proc is_closed(h) { return H[h][3].closed }
+
+# For structuredClone(): another one like h, 0 when it is nothing that can be copied.
+proc again(h) {
+    alloc x := H[h][3]
+    match x.kind {
+        case "matrix" { return matrix.again(h) }
+        case "point" { return matrix.again(h) }
+        case "data" { return new_data(x.w, x.h, bytes_in(x)[:]) }
+        case "bitmap" {
+            if x.closed { D.error("DataCloneError", "An ImageBitmap is detached and could not be cloned.") }
+            if not x.clean { D.error("DataCloneError", "Non-origin-clean ImageBitmap cannot be cloned.") }
+            return new("ImageBitmap", {**x})
+        }
+    }
+    return 0
+}
+
+# `args` as n numbers, false when one of them is none that can be drawn with. (None is larger than 1e100,
+# so that what is reckoned with them stays a number.)
+proc numbers(args, n, where) {
+    D.need(args, n, where)
+    alloc good := true
+    alloc out := list_repeat(0.0, n)
+    for i in 0..n {
+        alloc v := args[i]
+        v := (type_of(v) == 3 ? v : to_num(v)) * 1.0
+        out[i] := v > 1e100 ? 1e100 : (v < -1e100 ? -1e100 : v)
+        if not (v - v == 0) { good := false }
+    }
+    return good ? out : false
+}
+proc say_where(key, wide) { return f"{FAILED} '{key}' on '{BOTH[wide ? 1 : 0]}'" }
+
+# The engine is told of so many pixels before they are made: it collects in time what nobody holds any
+# more, and stops a page that takes too much.
+proc room(w, h) { if w * h < 1000000000 { X["room"](w * h * 4) } }
+
+# --- surfaces ----------------------------------------------------------------------------------------
+
+# What is drawn on: the board, and whose it is. `node` is the <canvas>, or false; `object` what scripts
+# call it, `context` its context or 0.
+proc new_surface(node, object, w, h, solid) {
+    room(w, h)
+    alloc on := {kind: "surface", node: node, object: object, context: 0, board: board.make(w, h, solid), clean: true, version: 0, shown: false}
+    begins(on)
+    return on
+}
+
+# How large a <canvas> says it is.
+proc size_of(node) {
+    return [faces.number(has_key(node.attrs, name) ? node.attrs[name] : none, ["u", usual]) for [name, usual] in [["width", 300], ["height", 150]]]
+}
+
+# The state that text needs besides that of the board.
+proc begins(on) {
+    alloc st := on.board.state
+    st.fill_said := "#000000"
+    st.line_said := "#000000"
+    st.shade_said := "rgba(0, 0, 0, 0)"
+    st.quality := "low"
+    st.font := {said: "10px sans-serif", families: ["sans-serif"], look: webfonts.PLAIN, size: 10.0}
+    st.align := "start"
+    st.baseline := "alphabetic"
+    st.direction := "inherit"
+    st.apart := ["0px", 0.0]
+    st.words := ["0px", 0.0]
+}
+
+# Somebody has drawn: the page is to be drawn again, if it shows this.
+proc touch(on) {
+    on.version += 1
+    if on.node != false and has_key(on.node, "drawn") and on.node.drawn {
+        on.node.drawn := false
+        D.drawn()
+    }
+}
+
+# The attribute `name` of a <canvas> was set, even to what it was: all begins anew.
+proc attribute(node, name) {
+    if (name == "width" or name == "height") and has_key(node, "surface") { resize(node.surface, size_of(node)) }
+}
+proc resize(on, size) {
+    renew(on, size)
+    on.clean := true                             # nothing is left that others could have told
+}
+proc renew(on, size) {
+    room(size[0], size[1])
+    board.renew(on.board, size[0], size[1])
+    begins(on)
+    touch(on)
+}
+
+proc context_of(on, name, settings, wide) {
+    if on.context == 0 {
+        on.context := new(name, {kind: "context", on: on, wide: wide})
+    }
+    return on.context
+}
+
+# canvas.getContext(kind, settings)
+proc n_get_context(this, args) {
+    alloc node := D.node_of(this)
+    if node == false or node.tag != "canvas" { throw_type("Illegal invocation") }
+    D.need(args, 1, f"{FAILED} 'getContext' on 'HTMLCanvasElement'")
+    alloc kind := to_str(args[0])
+    alloc solid := asks_solid(arg(args, 1))
+    if kind != "2d" { return 0 }
+    return context_of(surface_of(node, solid), BOTH[0], 0, false)
+}
+proc asks_solid(settings) {
+    if not is_obj(settings) { return false }
+    alloc v := get(settings, "alpha")
+    return type_of(v) != 0 and not X["to_bool"](v)
+}
+proc surface_of(node, solid) {
+    if not has_key(node, "surface") {
+        alloc size := size_of(node)
+        node.surface := new_surface(node, 0, size[0], size[1], solid)
+    }
+    return node.surface
+}
+
+# What a <canvas> holds that nobody has drawn on.
+proc unseen(node) {
+    alloc size := size_of(node)
+    return new_surface(node, 0, size[0], size[1], false)
+}
+
+proc on_of(this) { return held_by(this, "context").on }
+
+# --- colours, gradients and patterns ------------------------------------------------------------------
+
+alloc known := {}                  # what texts mean as colours, false for those that mean none
+
+proc color_in(text, node) {
+    if has_key(known, text) { return known[text] }
+    alloc word := u.lower(u.trim(text))
+    if word == "currentcolor" {
+        if node != false { D.fresh(true) }
+        alloc st := node == false ? false : D.style_of(node)
+        alloc color := st == false ? 0xFF000000 : css.get(st, "color")
+        return type_of(color) == 2 ? color : 0xFF000000
+    }
+    alloc color := false
+    if not (word in shorts.WIDE) and css.is_right("color", text) and str_find(word, "var(") < 0 {
+        alloc toks := [t for t in css.tokenize_str(text) if t[0] != 6]
+        color := length(toks) == 1 ? css.color_of(toks[0]) : false
+        color := type_of(color) == 2 ? color : false
+        if str_find(word, "currentcolor") >= 0 { return color }
+    }
+    if length(known) > 2000 { known := {} }
+    known[text] := color
+    return color
+}
+
+proc hex(v) { return "0123456789abcdef"[v >> 4 & 15] + "0123456789abcdef"[v & 15] }
+proc color_text(color) {
+    return color >> 24 & 255 == 255 ? f"#{hex(color >> 16)}{hex(color >> 8)}{hex(color)}" : computed.color(color)
+}
+
+# fillStyle and strokeStyle, for which st has `one` (fill, line).
+proc g_style(one) { return proc(this, args) { return on_of(this).board.state[one + "_said"] } }
+proc s_style(one) {
+    return proc(this, args) {
+        alloc on := on_of(this)
+        alloc st := on.board.state
+        alloc v := arg(args, 0)
+        if ours(v, "gradient") or ours(v, "pattern") {
+            alloc x := H[v][3]
+            on.clean := on.clean and x.clean
+            st[one] := x.source
+            st[one + "_said"] := v
+            return U
+        }
+        alloc color := color_in(to_str(v), on.node)
+        if color != false {
+            st[one] := {kind: "color", color: color}
+            st[one + "_said"] := color_text(color)
+        }
+        return U
+    }
+}
+
+proc finite(args, n, where) {
+    alloc list := numbers(args, n, where)
+    if list == false { throw_type(f"{where}: The provided double value is non-finite.") }
+    return list
+}
+
+proc new_gradient(kind, at) { return new("CanvasGradient", {kind: "gradient", clean: true, source: {kind: kind, at: at, stops: []}}) }
+proc n_linear(this, args) {
+    on_of(this)
+    return new_gradient("linear", finite(args, 4, say_where("createLinearGradient", H[this][3].wide)))
+}
+proc n_radial(this, args) {
+    on_of(this)
+    alloc where := say_where("createRadialGradient", H[this][3].wide)
+    alloc at := finite(args, 6, where)
+    for [name, i] in [["r0", 2], ["r1", 5]] {
+        if at[i] < 0 { D.error("IndexSizeError", f"{where}: The {name} provided ({X["num_to_str"](at[i])}) is less than 0.") }
+    }
+    return new_gradient("circles", at)
+}
+proc n_conic(this, args) {
+    on_of(this)
+    return new_gradient("around", finite(args, 3, say_where("createConicGradient", H[this][3].wide)))
+}
+
+proc n_add_stop(this, args) {
+    alloc source := held_by(this, "gradient").source
+    alloc where := f"{FAILED} 'addColorStop' on 'CanvasGradient'"
+    alloc [at] := finite(args, D.need(args, 2, where) ?? 1, where)
+    alloc text := to_str(args[1])
+    if at < 0 or at > 1 { D.error("IndexSizeError", f"{where}: The provided value ({X["num_to_str"](at)}) is outside the range (0.0, 1.0).") }
+    alloc color := color_in(text, false)
+    if color == false { D.error("SyntaxError", f"{where}: The value provided ('{text}') could not be parsed as a color.") }
+    # behind those at the same place
+    alloc i := length(source.stops)
+    loop i > 0 and source.stops[i - 1][0] > at { i -= 1 }
+    source.stops := source.stops[:i] + [[at, color]] + source.stops[i:]
+    return U
+}
+
+alloc WAYS := {repeat: [true, true], "repeat-x": [true, false], "repeat-y": [false, true], "no-repeat": [false, false], "": [true, true]}
+
+proc n_pattern(this, args) {
+    on_of(this)
+    alloc where := say_where("createPattern", H[this][3].wide)
+    D.need(args, 2, where)
+    alloc how := args[1] == 0 and type_of(args[1]) == 2 ? "" : to_str(args[1])
+    alloc im := picture_in(args[0], where)
+    if not has_key(WAYS, how) {
+        D.error("SyntaxError", f"{where}: The provided type ('{how}') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.")
+    }
+    if im == false { return 0 }
+    if not im.stays { room(im.sheet.w, im.sheet.h) }
+    alloc tile := im.stays ? im.sheet : sheet.copied(im.sheet)
+    alloc [across, down] := WAYS[how]
+    # (a picture for a finer screen counts as smaller)
+    alloc own := tile.w == 0 or tile.h == 0 ? path.SAME : [im.w * 1.0 / tile.w, 0.0, 0.0, im.h * 1.0 / tile.h, 0.0, 0.0]
+    return new("CanvasPattern", {kind: "pattern", clean: im.clean, own: own, source: {kind: "tiles", tile: tile, m: own, across: across, down: down}})
+}
+
+proc n_pattern_matrix(this, args) {
+    alloc x := held_by(this, "pattern")
+    alloc m := matrix.six(matrix.given(arg(args, 0), f"{FAILED} 'setTransform' on 'CanvasPattern': ")[0])
+    if length([1 for v in m if not (v - v == 0)]) == 0 { x.source.m := path.times(m, x.own) }
+    return U
+}
+
+# --- pictures ---------------------------------------------------------------------------------------------
+
+# What can be drawn: {sheet, w, h, clean, stays}, where w x h is how large it counts and `stays` says
+# that nobody changes the sheet later. False when there is nothing to see yet.
+proc picture_in(v, where) {
+    if ours(v, "bitmap") {
+        alloc x := H[v][3]
+        if x.closed { D.error("InvalidStateError", f"{where}: The image source is detached.") }
+        return {sheet: x.sheet, w: x.sheet.w, h: x.sheet.h, clean: x.clean, stays: true}
+    }
+    if ours(v, "surface") { return picture_on(H[v][3], where) }
+    alloc node := D.node_of(v)
+    alloc tag := node == false or node.t != 1 or has_key(node, "ns") ? "" : node.tag
+    if tag == "canvas" { return picture_on(has_key(node, "surface") ? node.surface : unseen(node), where) }
+    if tag == "video" { return false }
+    if tag != "img" {
+        throw_type(f"{where}: The provided value is not of type '(CanvasImageSource)'.")
+    }
+    if not has_key(node, "img") {
+        if has_key(node, "pic") and node.pic.state == 3 { D.error("InvalidStateError", f"{where}: The HTMLImageElement provided is in the 'broken' state.") }
+        return false
+    }
+    alloc im := node.img
+    alloc size := pictures.whole_size(node)
+    if size[0] == 0 or size[1] == 0 { return false }
+    return {sheet: sheet_of(im, size[0], size[1]), w: size[0], h: size[1], clean: not D.is_from_others(node), stays: true, drawing: im[4] != false ? im : false}
+}
+
+proc picture_on(on, where) {
+    alloc b := on.board
+    if b.w == 0 or b.h == 0 { D.error("InvalidStateError", f"{where}: The image argument is a canvas element with a width or height of 0.") }
+    if b.sheet.w == 0 { return false }
+    return {sheet: b.sheet, w: b.w, h: b.h, clean: on.clean, stays: false}
+}
+
+# A picture of image.omg as a sheet, kept with it. A drawing is made as large as it is wanted.
+proc sheet_of(im, w, h) {
+    alloc drawing := im[4] != false
+    alloc key := drawing ? f"sheet {w} {h}" : "sheet"
+    if has_key(im[3], key) { return im[3][key] }
+    return pictures.keep(im[3], key, sheet.of_picture(drawing ? pictures.at(im, w, h, pictures.PLAIN) : im))
+}
+
+proc n_draw_image(this, args) {
+    alloc on := on_of(this)
+    alloc where := say_where("drawImage", H[this][3].wide)
+    D.need(args, 3, where)
+    alloc n := length(args)
+    if n != 3 and n != 5 and n < 9 { throw_type(f"{where}: Valid arities are: [3, 5, 9], but {n} arguments provided.") }
+    n := n > 9 ? 9 : n
+    alloc im := picture_in(args[0], where)
+    alloc at := numbers(args[1:n], n - 1, where)
+    if im == false or at == false { return U }
+    alloc [sx, sy, sw, sh] := [0.0, 0.0, im.w * 1.0, im.h * 1.0]
+    alloc [dx, dy, dw, dh] := [at[0], at[1], sw, sh]
+    if n == 5 { [dw, dh] := at[2:4] }
+    if n == 9 { [sx, sy, sw, sh, dx, dy, dw, dh] := at }
+    if sw < 0 { [sx, sw] := [sx + sw, 0 - sw] }
+    if sh < 0 { [sy, sh] := [sy + sh, 0 - sh] }
+    if dw < 0 { [dx, dw] := [dx + dw, 0 - dw] }
+    if dh < 0 { [dy, dh] := [dy + dh, 0 - dh] }
+    if sw == 0 or sh == 0 or dw == 0 or dh == 0 { return U }
+    # only what there is of the picture, and that part of the place
+    alloc kx := dw / sw
+    alloc ky := dh / sh
+    alloc x0 := sheet.max(sx, 0.0)
+    alloc y0 := sheet.max(sy, 0.0)
+    alloc x1 := sheet.min(sx + sw, im.w * 1.0)
+    alloc y1 := sheet.min(sy + sh, im.h * 1.0)
+    if x1 <= x0 or y1 <= y0 { return U }
+    [dx, dy, dw, dh] := [dx + (x0 - sx) * kx, dy + (y0 - sy) * ky, (x1 - x0) * kx, (y1 - y0) * ky]
+    alloc b := on.board
+    alloc tile := im.sheet
+    if has_key(im, "drawing") and im.drawing != false {
+        # lines of a drawing are as fine as the place allows
+        alloc k := board.largest(b.state.m)
+        alloc wide := ceil(sheet.min(im.w * kx * k, 2048.0))
+        alloc high := ceil(sheet.min(im.h * ky * k, 2048.0))
+        if wide >= 1 and high >= 1 { tile := sheet_of(im.drawing, wide, high) }
+    }
+    if tile.px == b.sheet.px and not im.stays { tile := sheet.copied(tile) }
+    on.clean := on.clean and im.clean
+    alloc fx := tile.w * 1.0 / im.w
+    alloc fy := tile.h * 1.0 / im.h
+    board.picture(b, tile, x0 * fx, y0 * fy, (x1 - x0) * fx, (y1 - y0) * fy, dx, dy, dw, dh, im.stays)
+    touch(on)
+    return U
+}
+
+# --- pixels ------------------------------------------------------------------------------------------------
+
+proc new_data(w, h, bytes) { return new("ImageData", {kind: "data", w: w, h: h, data: typed.new_typed(2, bytes, 0, w * h * 4, 0)}) }
+
+# The bytes of an ImageData, from its first pixel on.
+proc bytes_in(x) {
+    alloc t := H[x.data][3]
+    if length(t[0]) < t[1] + x.w * x.h * 4 { D.error("InvalidStateError", "The source data has been detached.") }
+    return t[1] == 0 ? t[0] : t[0][t[1]:t[1] + x.w * x.h * 4]
+}
+
+# A whole number that has to be one: nothing is cut off to make it fit.
+proc whole(v, where) {
+    v := to_num(v) * 1.0
+    if v - v != 0 { throw_type(f"{where}: Value is not of type 'long'.") }
+    if not (v > -2147483649 and v < 2147483648) { throw_type(f"{where}: Value is outside the 'long' value range.") }
+    return v < 0 ? ceil(v) : floor(v)
+}
+
+# w x h for pixels, as whole numbers other than 0.
+proc sizes(w, h, where) {
+    alloc out := []
+    for v in [w, h] {
+        append(out, whole(v, where))
+    }
+    for i, name in ["width", "height"] {
+        if out[i] == 0 { D.error("IndexSizeError", f"{where}: The source {name} is 0.") }
+    }
+    if abs(out[0]) * abs(out[1]) > board.MOST { throw_range(f"{where}: Out of memory at ImageData creation.") }
+    return out
+}
+proc throw_range(text) { X["throw_range"](text) }
+
+proc n_data(this, args) {
+    alloc where := "Failed to construct 'ImageData'"
+    if type_of(X["new_target"]()) == 0 {
+        throw_type(f"{where}: Please use the 'new' operator, this DOM object constructor cannot be called as a function.")
+    }
+    D.need(args, 2, where)
+    alloc a := args[0]
+    if is_obj(a) and X["class_of"](a) == 19 and H[a][3][3] == 2 {
+        alloc n := H[a][3][2]
+        if n == 0 { D.error("InvalidStateError", f"{where}: The input data has zero elements.") }
+        if n % 4 != 0 { D.error("InvalidStateError", f"{where}: The input data length is not a multiple of 4.") }
+        alloc w := X["to_uint32"](args[1])
+        if w == 0 { D.error("IndexSizeError", f"{where}: The source width is zero or not a number.") }
+        if n // 4 % w != 0 { D.error("IndexSizeError", f"{where}: The input data length is not a multiple of (4 * width).") }
+        alloc h := n // 4 // w
+        if type_of(arg(args, 2)) != 0 and not is_obj(args[2]) and X["to_uint32"](args[2]) != h {
+            D.error("IndexSizeError", f"{where}: The input data length is not equal to (4 * width * height).")
+        }
+        return new("ImageData", {kind: "data", w: w, h: h, data: a})
+    }
+    alloc [w, h] := [X["to_uint32"](args[0]), X["to_uint32"](args[1])]
+    if w == 0 or h == 0 { D.error("IndexSizeError", f"{where}: The source {w == 0 ? "width" : "height"} is zero or not a number.") }
+    if w > 0x7FFFFFFF or h > 0x7FFFFFFF { D.error("IndexSizeError", f"{where}: The requested image size exceeds the supported range.") }
+    if w * h > board.MOST or w > board.MOST or h > board.MOST { throw_range(f"{where}: Out of memory at ImageData creation.") }
+    return new_data(w, h, bytes_repeat(0, w * h * 4))
+}
+
+proc n_create_data(this, args) {
+    on_of(this)
+    alloc where := say_where("createImageData", H[this][3].wide)
+    D.need(args, 1, where)
+    if ours(args[0], "data") {
+        alloc x := H[args[0]][3]
+        return new_data(x.w, x.h, bytes_repeat(0, x.w * x.h * 4))
+    }
+    if length(args) == 1 { throw_type(f"{where}: parameter 1 is not of type 'ImageData'.") }
+    alloc [w, h] := sizes(args[0], args[1], where)
+    return new_data(abs(w), abs(h), bytes_repeat(0, abs(w) * abs(h) * 4))
+}
+
+proc n_get_data(this, args) {
+    alloc on := on_of(this)
+    alloc where := say_where("getImageData", H[this][3].wide)
+    D.need(args, 4, where)
+    alloc [x, y] := [whole(args[0], where), whole(args[1], where)]
+    alloc [w, h] := sizes(args[2], args[3], where)
+    if not on.clean { D.error("SecurityError", f"{where}: The canvas has been tainted by cross-origin data.") }
+    if w < 0 { [x, w] := [x + w, 0 - w] }
+    if h < 0 { [y, h] := [y + h, 0 - h] }
+    return new_data(w, h, sheet.read(on.board.sheet, x, y, w, h))
+}
+
+proc n_put_data(this, args) {
+    alloc on := on_of(this)
+    alloc where := say_where("putImageData", H[this][3].wide)
+    D.need(args, 3, where)
+    if not ours(args[0], "data") { throw_type(f"{where}: parameter 1 is not of type 'ImageData'.") }
+    alloc x := H[args[0]][3]
+    alloc at := [whole(v, where) for v in args[1:length(args) >= 7 ? 7 : 3]]
+    if length(args) > 3 and length(args) < 7 { throw_type(f"{where}: Valid arities are: [3, 7], but {length(args)} arguments provided.") }
+    alloc [fx, fy, fw, fh] := length(at) == 6 ? at[2:6] : [0, 0, x.w, x.h]
+    if fw < 0 { [fx, fw] := [fx + fw, 0 - fw] }
+    if fh < 0 { [fy, fh] := [fy + fh, 0 - fh] }
+    alloc b := on.board
+    sheet.write(b.sheet, bytes_in(x), x.w, at[0], at[1], sheet.max(fx, 0), sheet.max(fy, 0), sheet.min(fx + fw, x.w), sheet.min(fy + fh, x.h))
+    if b.solid and b.sheet.w > 0 { sheet.harden(b.sheet, 0, 0, b.sheet.w, b.sheet.h) }
+    touch(on)
+    return U
+}
+
+# --- the picture as a file -----------------------------------------------------------------------------------
+
+# The file of a surface, always PNG: this browser cannot write others, and says so with the type.
+proc file_of(on) {
+    alloc s := on.board.sheet
+    return s.w == 0 or s.h == 0 ? false : png.encode(sheet.picture(s))
+}
+
+proc canvas_surface(this, key) {
+    alloc node := D.node_of(this)
+    if node == false or node.tag != "canvas" { throw_type("Illegal invocation") }
+    alloc on := has_key(node, "surface") ? node.surface : unseen(node)
+    if not on.clean { D.error("SecurityError", f"{FAILED} '{key}' on 'HTMLCanvasElement': Tainted canvases may not be exported.") }
+    return on
+}
+
+proc n_to_data_url(this, args) {
+    alloc bytes := file_of(canvas_surface(this, "toDataURL"))
+    return bytes == false ? "data:," : "data:image/png;base64," + blobs.base64(bytes)
+}
+
+proc n_to_blob(this, args) {
+    alloc where := f"{FAILED} 'toBlob' on 'HTMLCanvasElement'"
+    D.need(args, 1, where)
+    if not X["is_callable"](args[0]) { throw_type(f"{where}: parameter 1 is not of type 'Function'.") }
+    alloc on := canvas_surface(this, "toBlob")
+    alloc s := on.board.sheet
+    # (as it is now, whatever is drawn before it is written)
+    promise.add_timer(X["new_native_with"](n_blob_ready, "", 0, [args[0], blob_of(on)]), 0, -1, [])
+    return U
+}
+proc blob_of(on) {
+    alloc bytes := file_of(on)
+    return bytes == false ? 0 : blobs.new_blob(bytes, "image/png")
+}
+proc n_blob_ready(this, args) {
+    alloc [f, blob] := X["native_data"]()
+    return X["call"](f, U, [blob])
+}
+
+# --- state ------------------------------------------------------------------------------------------------------
+
+proc n_save(this, args) {
+    board.save(on_of(this).board)
+    return U
+}
+proc n_restore(this, args) {
+    board.restore(on_of(this).board)
+    return U
+}
+proc n_reset(this, args) {
+    alloc on := on_of(this)
+    renew(on, [on.board.w, on.board.h])
+    return U
+}
+
+# Properties that are only remembered: [what scripts call it, its place in the state, what may be in it].
+proc g_number(place) { return proc(this, args) { return on_of(this).board.state[place] } }
+proc s_number(place, good) {
+    return proc(this, args) {
+        alloc v := to_num(arg(args, 0)) * 1.0
+        alloc st := on_of(this).board.state
+        if v - v == 0 and good(v) { st[place] := v }
+        return U
+    }
+}
+proc g_word(place) { return proc(this, args) { return on_of(this).board.state[place] } }
+proc s_word(place, words) {
+    return proc(this, args) {
+        alloc v := to_str(arg(args, 0))
+        alloc st := on_of(this).board.state
+        if place == "how" and v == "normal" { v := "source-over" }
+        if v in words { st[place] := v }
+        return U
+    }
+}
+
+proc g_shade(this, args) { return on_of(this).board.state.shade_said }
+proc s_shade(this, args) {
+    alloc on := on_of(this)
+    alloc color := color_in(to_str(arg(args, 0)), on.node)
+    if color != false {
+        on.board.state.shade := color
+        on.board.state.shade_said := color_text(color)
+    }
+    return U
+}
+
+proc g_smooth(this, args) { return on_of(this).board.state.smooth }
+proc s_smooth(this, args) {
+    alloc st := on_of(this).board.state
+    st.smooth := X["to_bool"](arg(args, 0))
+    return U
+}
+
+proc n_set_dash(this, args) {
+    alloc on := on_of(this)
+    alloc where := say_where("setLineDash", H[this][3].wide)
+    D.need(args, 1, where)
+    if not is_obj(args[0]) { throw_type(f"{where}: The provided value cannot be converted to a sequence.") }
+    alloc list := [to_num(v) * 1.0 for v in X["iter_list"](args[0])]
+    for v in list {
+        if not (v >= 0 and v - v == 0) { return U }
+    }
+    on.board.state.dash := length(list) % 2 == 1 ? list + list : list
+    return U
+}
+proc n_get_dash(this, args) { return X["new_array"](on_of(this).board.state.dash[:]) }
+
+# --- the matrix -----------------------------------------------------------------------------------------------------
+
+proc turned(on, m) { on.board.state.m := path.times(on.board.state.m, m) }
+
+proc n_scale(this, args) {
+    alloc on := on_of(this)
+    alloc a := numbers(args, 2, say_where("scale", H[this][3].wide))
+    if a != false { turned(on, [a[0], 0.0, 0.0, a[1], 0.0, 0.0]) }
+    return U
+}
+proc n_rotate(this, args) {
+    alloc on := on_of(this)
+    alloc a := numbers(args, 1, say_where("rotate", H[this][3].wide))
+    if a != false { turned(on, [cos(a[0]), sin(a[0]), 0 - sin(a[0]), cos(a[0]), 0.0, 0.0]) }
+    return U
+}
+proc n_translate(this, args) {
+    alloc on := on_of(this)
+    alloc a := numbers(args, 2, say_where("translate", H[this][3].wide))
+    if a != false { turned(on, [1.0, 0.0, 0.0, 1.0, a[0], a[1]]) }
+    return U
+}
+proc n_transform(this, args) {
+    alloc on := on_of(this)
+    alloc a := numbers(args, 6, say_where("transform", H[this][3].wide))
+    if a != false { turned(on, a) }
+    return U
+}
+proc n_set_transform(this, args) {
+    alloc on := on_of(this)
+    alloc where := say_where("setTransform", H[this][3].wide)
+    alloc n := length(args)
+    if n >= 6 {
+        alloc a := numbers(args, 6, where)
+        if a != false { on.board.state.m := a }
+        return U
+    }
+    if n > 1 { throw_type(f"{where}: Valid arities are: [0, 1, 6], but {n} arguments provided.") }
+    alloc m := matrix.six(matrix.given(arg(args, 0), where + ": ")[0])
+    if length([1 for v in m if not (v - v == 0)]) == 0 { on.board.state.m := m }
+    return U
+}
+proc n_reset_transform(this, args) {
+    alloc st := on_of(this).board.state
+    st.m := path.SAME
+    return U
+}
+proc n_get_transform(this, args) { return matrix.new_matrix(matrix.sixteen(on_of(this).board.state.m), true) }
+
+# --- paths ------------------------------------------------------------------------------------------------------------
+
+# How a path goes on, for contexts and for Path2D: name -> [how many numbers, proc(path, matrix, numbers)].
+alloc STEPS := {
+    moveTo: [2, proc(p, m, a) { board.move(p, m, a[0], a[1]) }],
+    lineTo: [2, proc(p, m, a) { board.line(p, m, a[0], a[1]) }],
+    quadraticCurveTo: [4, proc(p, m, a) { board.quad(p, m, a[0], a[1], a[2], a[3]) }],
+    bezierCurveTo: [6, proc(p, m, a) { board.curve(p, m, a[0], a[1], a[2], a[3], a[4], a[5]) }],
+    arcTo: [5, proc(p, m, a) { board.corner(p, m, a[0], a[1], a[2], a[3], a[4]) }],
+    arc: [5, proc(p, m, a) { board.arc(p, m, a[0], a[1], a[2], a[2], 0.0, a[3], a[4], a[5]) }],
+    ellipse: [7, proc(p, m, a) { board.arc(p, m, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]) }],
+    rect: [4, proc(p, m, a) { board.rect(p, m, a[0], a[1], a[2], a[3]) }],
+    roundRect: [4, proc(p, m, a) { board.round_rect(p, m, a[0], a[1], a[2], a[3], a[4]) }],
+    closePath: [0, proc(p, m, a) { board.close(p) }]
+}
+
+proc n_step(this, args) {
+    alloc [key, n, does] := X["native_data"]()
+    if ours(this, "context") {
+        alloc x := H[this][3]
+        alloc a := step_of(key, n, args, x.wide ? BOTH[1] : BOTH[0])
+        if a != false { does(x.on.board.path, x.on.board.state.m, a) }
+        return U
+    }
+    alloc x := held_by(this, "path")
+    alloc a := step_of(key, n, args, "Path2D")
+    if a != false { put_step(x, [key, a], 1) }
+    return U
+}
+
+proc put_step(x, step, many) {
+    x.many += many
+    if x.many > MOST_STEPS { throw_range("This path is too long") }
+    append(x.steps, step)
+}
+
+proc step_of(key, n, args, whose) {
+    alloc where := f"{FAILED} '{key}' on '{whose}'"
+    if n == 0 { return [] }
+    alloc a := numbers(args, n, where)
+    proc small(v, name) {
+        if v < 0 { D.error("IndexSizeError", f"{where}: The {name} provided ({X["num_to_str"](v)}) is negative.") }
+    }
+    if key == "roundRect" {
+        alloc radii := radii_in(arg(args, 4), where)
+        return a == false or radii == false ? false : a + [radii]
+    }
+    if a == false { return false }
+    match key {
+        case "arcTo" { small(a[4], "radius") }
+        case "arc" {
+            small(a[2], "radius")
+            append(a, X["to_bool"](arg(args, 5)))
+        }
+        case "ellipse" {
+            small(a[2], "major-axis radius")
+            small(a[3], "minor-axis radius")
+            append(a, X["to_bool"](arg(args, 7)))
+        }
+    }
+    return a
+}
+
+# Radii for four corners out of one to four that a script gives: numbers or {x, y}.
+proc radii_in(v, where) {
+    alloc list := type_of(v) == 0 ? [0.0] : (is_obj(v) and type_of(get(v, "@@iterator")) != 0 ? X["iter_list"](v) : [v])
+    if length(list) == 0 or length(list) > 4 { throw_range(f"{where}: {length(list)} radii provided. Between one and four radii are necessary.") }
+    alloc out := []
+    for one in list {
+        alloc pair := is_obj(one) ? matrix.point_of(one, where + ": ")[:2] : list_repeat(one == 0 and type_of(one) == 2 ? 0.0 : to_num(one) * 1.0, 2)
+        if not (pair[0] - pair[0] == 0 and pair[1] - pair[1] == 0) { return false }
+        for r in pair {
+            if r < 0 { throw_range(f"{where}: Radius value {X["num_to_str"](r)} is negative.") }
+        }
+        append(out, pair)
+    }
+    match length(out) {
+        case 1 { return [out[0], out[0], out[0], out[0]] }
+        case 2 { return [out[0], out[1], out[0], out[1]] }
+        case 3 { return [out[0], out[1], out[2], out[1]] }
+    }
+    return out
+}
+
+# The steps of a Path2D as a path in pixels.
+proc trace(steps, m, p) {
+    for [key, a] in steps {
+        match key {
+            case "text" { board.read(p, m, a) }
+            case "path" { trace(a[0], path.times(m, a[1]), p) }
+            else { STEPS[key][1](p, m, a) }
+        }
+    }
+    return p
+}
+
+proc n_path(this, args) {
+    alloc where := "Failed to construct 'Path2D'"
+    if type_of(X["new_target"]()) == 0 {
+        throw_type(f"{where}: Please use the 'new' operator, this DOM object constructor cannot be called as a function.")
+    }
+    alloc from := arg(args, 0)
+    alloc x := {kind: "path", steps: [], many: 0}
+    if ours(from, "path") {
+        x.steps := H[from][3].steps[:]
+        x.many := H[from][3].many
+    } elif type_of(from) != 0 {
+        alloc text := to_str(from)
+        put_step(x, ["text", text], 1 + length(text) // 4)
+    }
+    return new("Path2D", x)
+}
+
+proc n_add_path(this, args) {
+    alloc x := held_by(this, "path")
+    alloc where := f"{FAILED} 'addPath' on 'Path2D'"
+    D.need(args, 1, where)
+    if not ours(args[0], "path") { throw_type(f"{where}: parameter 1 is not of type 'Path2D'.") }
+    alloc m := matrix.six(matrix.given(arg(args, 1), where + ": ")[0])
+    if length([1 for v in m if not (v - v == 0)]) > 0 { return U }
+    alloc from := H[args[0]][3]
+    put_step(x, ["path", [from.steps[:], m]], from.many)
+    return U
+}
+
+proc n_begin(this, args) {
+    alloc b := on_of(this).board
+    b.path := board.begun(board.FINE)
+    return U
+}
+
+# What fill(), clip() and isPointInPath() are given: [the pieces in pixels, even-odd?, what is left of `args`]
+proc pieces_in(this, args, key, points) {
+    alloc x := H[this][3]
+    alloc b := x.on.board
+    alloc subs := b.path.subs
+    alloc where := say_where(key, x.wide)
+    if ours(arg(args, 0), "path") and (not points or length(args) > 2) {
+        subs := trace(H[args[0]][3].steps, b.state.m, board.begun(board.FINE)).subs
+        args := args[1:]
+    } elif key == "isPointInStroke" and length(args) > 2 { throw_type(f"{where}: parameter 1 is not of type 'Path2D'.") }
+    alloc rule := arg(args, points ? 2 : 0)
+    alloc odd := false
+    if type_of(rule) != 0 {
+        rule := to_str(rule)
+        if not (rule in ["nonzero", "evenodd"]) { throw_type(f"{where}: The provided value '{rule}' is not a valid enum value of type CanvasFillRule.") }
+        odd := rule == "evenodd"
+    }
+    return [subs, odd, args]
+}
+
+proc n_fill(this, args) {
+    alloc on := on_of(this)
+    alloc [subs, odd, _] := pieces_in(this, args, "fill", false)
+    board.fill(on.board, board.shape(subs, odd))
+    touch(on)
+    return U
+}
+proc n_stroke(this, args) {
+    alloc on := on_of(this)
+    if length(args) > 0 and not ours(args[0], "path") { throw_type(f"{say_where("stroke", H[this][3].wide)}: parameter 1 is not of type 'Path2D'.") }
+    board.stroke(on.board, pieces_in(this, args[:1], "stroke", false)[0], on.board.state.line)
+    touch(on)
+    return U
+}
+proc n_clip(this, args) {
+    alloc on := on_of(this)
+    alloc [subs, odd, _] := pieces_in(this, args, "clip", false)
+    board.cut(on.board, subs, odd)
+    return U
+}
+
+proc n_in_path(this, args) {
+    on_of(this)
+    alloc [subs, odd, rest] := pieces_in(this, args, "isPointInPath", true)
+    alloc at := numbers(rest, 2, say_where("isPointInPath", H[this][3].wide))
+    return at != false and board.is_inside(subs, at[0], at[1], odd)
+}
+proc n_in_stroke(this, args) {
+    alloc on := on_of(this)
+    alloc [subs, _, rest] := pieces_in(this, args[:3], "isPointInStroke", true)
+    alloc at := numbers(rest, 2, say_where("isPointInStroke", H[this][3].wide))
+    return at != false and board.is_inside(board.outline(on.board, subs, [at[0] - 1, at[1] - 1, at[0] + 1, at[1] + 1]), at[0], at[1], false)
+}
+
+# --- boxes ----------------------------------------------------------------------------------------------------------------
+
+proc n_fill_rect(this, args) {
+    alloc on := on_of(this)
+    alloc a := numbers(args, 4, say_where("fillRect", H[this][3].wide))
+    if a == false or a[2] == 0 or a[3] == 0 { return U }
+    board.fill(on.board, board.area(on.board, a[0], a[1], a[2], a[3]))
+    touch(on)
+    return U
+}
+proc n_clear_rect(this, args) {
+    alloc on := on_of(this)
+    alloc a := numbers(args, 4, say_where("clearRect", H[this][3].wide))
+    if a == false or a[2] == 0 or a[3] == 0 { return U }
+    board.clear(on.board, a[0], a[1], a[2], a[3])
+    touch(on)
+    return U
+}
+proc n_stroke_rect(this, args) {
+    alloc on := on_of(this)
+    alloc a := numbers(args, 4, say_where("strokeRect", H[this][3].wide))
+    if a == false or a[2] == 0 and a[3] == 0 { return U }
+    alloc p := board.begun(board.FINE)
+    alloc m := on.board.state.m
+    if a[2] == 0 or a[3] == 0 {
+        # only a line
+        board.move(p, m, a[0], a[1])
+        board.line(p, m, a[0] + a[2], a[1] + a[3])
+    } else { board.rect(p, m, a[0], a[1], a[2], a[3]) }
+    board.stroke(on.board, p.subs, on.board.state.line)
+    touch(on)
+    return U
+}
+
+# --- text ------------------------------------------------------------------------------------------------------------------
+
+proc g_font(this, args) { return on_of(this).board.state.font.said }
+proc s_font(this, args) {
+    alloc on := on_of(this)
+    alloc said := to_str(arg(args, 0))
+    D.fresh(true)
+    alloc st := on.node == false ? false : D.style_of(on.node)
+    alloc found := css.font_with_size(said, st == false ? 10.0 : css.get(st, "font-size") / css.zoomed(1.0))
+    if found == false { return U }
+    found.size := found.size > LARGEST_FONT ? LARGEST_FONT : found.size
+    alloc parts := []
+    if found.slope != "normal" { append(parts, type_of(found.slope) == 4 ? found.slope : f"oblique {X["num_to_str"](found.slope * 1.0)}deg") }
+    if found.look.weight != 400 { append(parts, found.look.weight == 700 ? "bold" : f"{found.look.weight}") }
+    append(parts, computed.number(found.size) + "px")
+    append(parts, list_join([computed.family(name) for name in found.families], ", "))
+    on.board.state.font := {said: list_join(parts, " "), families: found.families, look: {**webfonts.PLAIN, **found.look}, size: found.size}
+    return U
+}
+
+# letterSpacing and wordSpacing: [as it was said, pixels].
+proc s_apart(place) {
+    return proc(this, args) {
+        alloc st := on_of(this).board.state
+        alloc said := u.lower(u.trim(to_str(arg(args, 0))))
+        alloc toks := css.tokenize_str(said)
+        alloc l := length(toks) == 1 ? css.len_of(toks[0]) : false
+        if l == false or toks[0][0] == 2 and toks[0][2] == "" { return U }
+        # (the number as it is meant, the unit in small letters)
+        said := computed.number(toks[0][1]) + toks[0][2]
+        l := css.comp_len(l, st.font.size * css.zoomed(1.0))
+        if l[0] == 0 { st[place] := [said, l[1] / css.zoomed(1.0)] }
+        return U
+    }
+}
+proc g_apart(place) { return proc(this, args) { return on_of(this).board.state[place][0] } }
+
+proc is_backwards(on) {
+    alloc way := on.board.state.direction
+    if way != "inherit" { return way == "rtl" }
+    alloc st := on.node == false ? false : D.style_of(on.node)
+    return st != false and css.get(st, "direction") == "rtl"
+}
+
+proc is_space(cp) { return cp == 32 or cp == 0xA0 }
+
+# A text laid out: {glyphs, width, f}, or false when there is no font.
+proc laid(on, text) {
+    alloc st := on.board.state
+    D.fresh(false)
+    # (sizes go in steps of a 64th, as in Chromium's fonts)
+    alloc f := webfonts.fine(st.font.families, floor(st.font.size * 64) / 64.0, st.font.look)
+    if f == false { return false }
+    alloc cps := [cp >= 9 and cp <= 13 ? 32 : cp for cp in utf8.cps(text)[:MOST_LETTERS]]
+    alloc l := font.line(f, cps, 0, length(cps), is_backwards(on) ? font.FROM_RIGHT : font.FROM_LEFT)
+    alloc glyphs := board.glyphs_of(l)
+    alloc width := l.width * 1.0
+    if st.apart[1] != 0 or st.words[1] != 0 {
+        # room between the letters, and more between the words
+        alloc more := 0.0
+        alloc spaces := l.plain ? [l.at[i] for i, cp in cps if is_space(cp)] : lists.sort([cell[2] for cell in l.cells if is_space(cps[cell[0]])])
+        alloc k := 0
+        for i, g in glyphs {
+            loop k < length(spaces) and spaces[k] < g[2] {
+                more += st.words[1]
+                k += 1
+            }
+            g[2] := g[2] + st.apart[1] * i + more
+        }
+        width += st.apart[1] * length(cps) + st.words[1] * length(spaces)
+    }
+    return {glyphs: glyphs, width: width, f: f}
+}
+
+# How far the line of the letters lies below the one that is meant, and how far left the text begins.
+proc below(st, f) {
+    alloc em := st.font.size
+    # the font's own share of the em above and below the line
+    alloc [up, down] := f.face.typo
+    alloc asc := up - down > 0 ? em * up * 1.0 / (up - down) : (f.asc + f.desc > 0 ? em * f.asc / (f.asc + f.desc) : em)
+    match st.baseline {
+        case "top" { return asc }
+        case "hanging" { return f.asc * 0.8 }
+        case "middle" { return (asc - (em - asc)) / 2 }
+        case "bottom" { return asc - em }
+        case "ideographic" { return 0 - f.desc }
+    }
+    return 0.0
+}
+proc before(on, width) {
+    alloc how := on.board.state.align
+    if how == "center" { return width / 2 }
+    alloc backwards := is_backwards(on)
+    return how == "right" or how == "end" and not backwards or how == "start" and backwards ? width : 0.0
+}
+
+proc n_text(this, args) {
+    alloc [key, as_line] := X["native_data"]()
+    alloc on := on_of(this)
+    alloc where := say_where(key, H[this][3].wide)
+    D.need(args, 3, where)
+    alloc text := to_str(args[0])
+    alloc at := numbers(args[1:], 2, where)
+    alloc room := type_of(arg(args, 3)) == 0 ? -1.0 : to_num(args[3]) * 1.0
+    if at == false or type_of(arg(args, 3)) != 0 and not (room > 0) { return U }
+    alloc l := laid(on, text)
+    if l == false or length(l.glyphs) == 0 { return U }
+    alloc b := on.board
+    alloc st := b.state
+    alloc y := at[1] + below(st, l.f)
+    alloc keep := st.m
+    if room > 0 and l.width > room {
+        # as narrow as it has to be
+        alloc k := room / l.width
+        st.m := path.times(keep, [k, 0.0, 0.0, 1.0, at[0], 0.0])
+        at[0] := 0.0
+    }
+    board.write(b, l.glyphs, at[0] - before(on, l.width), y, as_line ? st.line : st.fill, as_line)
+    st.m := keep
+    touch(on)
+    return U
+}
+
+alloc MEASURES := ["width", "actualBoundingBoxLeft", "actualBoundingBoxRight", "fontBoundingBoxAscent", "fontBoundingBoxDescent",
+    "actualBoundingBoxAscent", "actualBoundingBoxDescent", "hangingBaseline", "alphabeticBaseline", "ideographicBaseline"]
+
+proc n_measure(this, args) {
+    alloc on := on_of(this)
+    D.need(args, 1, say_where("measureText", H[this][3].wide))
+    alloc l := laid(on, to_str(args[0]))
+    alloc out := {kind: "metrics"}
+    if l == false {
+        for name in MEASURES { out[name] := 0.0 }
+        return new("TextMetrics", out)
+    }
+    alloc down := below(on.board.state, l.f)
+    alloc from := before(on, l.width)
+    alloc box := board.reach(l.glyphs)
+    if box == false { box := [0.0, 0.0, 0.0, 0.0] }
+    out.width := l.width
+    out.actualBoundingBoxLeft := from - box[0]
+    out.actualBoundingBoxRight := box[2] - from
+    out.fontBoundingBoxAscent := l.f.asc - down
+    out.fontBoundingBoxDescent := l.f.desc + down
+    out.actualBoundingBoxAscent := 0.0 - box[1] - down
+    out.actualBoundingBoxDescent := box[3] + down
+    out.hangingBaseline := l.f.asc * 0.8 - down
+    out.alphabeticBaseline := 0.0 - down
+    out.ideographicBaseline := 0.0 - l.f.desc - down
+    for name in MEASURES { out[name] := out[name] * 1.0 }
+    return new("TextMetrics", out)
+}
+
+# --- ImageBitmap and OffscreenCanvas -------------------------------------------------------------------------------------------
+
+proc g_side(this, args) {
+    alloc [kind, i] := X["native_data"]()
+    alloc x := held_by(this, kind)
+    match kind {
+        case "bitmap" { return x.closed ? 0.0 : (i == 0 ? x.sheet.w : x.sheet.h) * 1.0 }
+        case "surface" { return (i == 0 ? x.board.w : x.board.h) * 1.0 }
+    }
+    return (i == 0 ? x.w : x.h) * 1.0
+}
+proc s_side(this, args) {
+    alloc i := X["native_data"]()
+    alloc x := held_by(this, "surface")
+    alloc v := side_in(arg(args, 0), f"Failed to set the '{i == 0 ? "width" : "height"}' property on 'OffscreenCanvas'")
+    resize(x, i == 0 ? [v, x.board.h] : [x.board.w, v])
+    return U
+}
+proc side_in(v, where) {
+    v := to_num(v)
+    if not (v - v == 0) { throw_type(f"{where}: Value is {v != v ? "not a finite floating-point value" : "infinite"}.") }
+    if v <= -1 or v >= 9007199254740992 { throw_type(f"{where}: Value is outside the 'unsigned long long' value range.") }
+    return floor(v < 0 ? 0 : v)
+}
+
+proc n_close(this, args) {
+    alloc x := held_by(this, "bitmap")
+    x.closed := true
+    x.sheet := sheet.make(0, 0)
+    return U
+}
+
+proc n_offscreen(this, args) {
+    alloc where := "Failed to construct 'OffscreenCanvas'"
+    if type_of(X["new_target"]()) == 0 {
+        throw_type(f"{where}: Please use the 'new' operator, this DOM object constructor cannot be called as a function.")
+    }
+    D.need(args, 2, where)
+    alloc size := [side_in(args[0], where), side_in(args[1], where)]
+    alloc h := new("OffscreenCanvas", {kind: "none"})
+    H[h][3] := new_surface(false, h, size[0], size[1], false)
+    return h
+}
+
+proc n_offscreen_context(this, args) {
+    alloc on := held_by(this, "surface")
+    alloc where := f"{FAILED} 'getContext' on 'OffscreenCanvas'"
+    D.need(args, 1, where)
+    alloc kind := to_str(args[0])
+    if not (kind in ["2d", "webgl", "webgl2", "bitmaprenderer", "webgpu"]) {
+        throw_type(f"{where}: The provided value '{kind}' is not a valid enum value of type OffscreenRenderingContextType.")
+    }
+    if kind != "2d" { return 0 }
+    if on.context == 0 and asks_solid(arg(args, 1)) {
+        on.board := board.make(on.board.w, on.board.h, true)
+        begins(on)
+    }
+    return context_of(on, BOTH[1], 0, true)
+}
+
+proc n_take_bitmap(this, args) {
+    alloc on := held_by(this, "surface")
+    alloc where := f"{FAILED} 'transferToImageBitmap' on 'OffscreenCanvas'"
+    if on.context == 0 { D.error("InvalidStateError", f"{where}: Cannot transfer an ImageBitmap from an OffscreenCanvas with no context") }
+    alloc b := on.board
+    if b.sheet.w == 0 { D.error("InvalidStateError", f"{where}: ImageBitmap construction failed") }
+    alloc taken := b.sheet
+    room(b.w, b.h)
+    b.sheet := sheet.make(b.w, b.h)
+    if b.solid { sheet.set(b.sheet, 0, 0, b.w, b.h, 0xFF000000) }
+    return new("ImageBitmap", {kind: "bitmap", sheet: taken, clean: on.clean, closed: false})
+}
+
+# A promise for what `make` gives, or for what goes wrong in it.
+proc promised(make) {
+    alloc p := promise.new_promise()
+    try {
+        promise.resolve_promise(p, make())
+    } except e {
+        promise.reject_promise(p, X["caught"](e))
+    }
+    return p
+}
+
+proc n_convert(this, args) {
+    alloc on := held_by(this, "surface")
+    alloc where := f"{FAILED} 'convertToBlob' on 'OffscreenCanvas'"
+    return promised(proc() {
+        if on.board.w == 0 or on.board.h == 0 { D.error("IndexSizeError", f"{where}: The size of the OffscreenCanvas is zero.") }
+        if not on.clean { D.error("SecurityError", f"{where}: Tainted OffscreenCanvas may not be exported.") }
+        return blob_of(on)
+    })
+}
+
+# createImageBitmap(source, options) or (source, x, y, w, h, options)
+proc n_create_bitmap(this, args) { return promised(proc() { return bitmap_of(args) }) }
+
+proc bitmap_of(args) {
+    alloc where := f"{FAILED} 'createImageBitmap' on 'Window'"
+    D.need(args, 1, where)
+    alloc n := length(args)
+    if n > 2 and n < 5 { throw_type(f"{where}: Valid arities are: [1, 2, 5, 6], but {n} arguments provided.") }
+    alloc im := false
+    if ours(args[0], "data") {
+        alloc x := H[args[0]][3]
+        im := {sheet: sheet.of_picture([x.w, x.h, bytes_in(x)]), w: x.w, h: x.h, clean: true, stays: true}
+    } elif blobs.is_blob(args[0]) {
+        alloc got := false
+        try { got := pictures.decode(blobs.bytes_of(args[0])) } except e { }
+        if got == false or got[1] == 0 or got[4] != false { D.error("InvalidStateError", f"{where}: The source image could not be decoded.") }
+        im := {sheet: sheet.of_picture(got), w: got[0], h: got[1], clean: true, stays: true}
+    } else {
+        im := picture_in(args[0], where)
+        if im == false { D.error("InvalidStateError", f"{where}: The provided element has no picture yet.") }
+    }
+    alloc at := n >= 5 ? [X["to_int32"](v) for v in args[1:5]] : [0, 0, im.w, im.h]
+    alloc [x, y, w, h] := at
+    if w == 0 or h == 0 { throw_range(f"{where}: The crop rect {w == 0 ? "width" : "height"} is 0.") }
+    if w < 0 { [x, w] := [x + w, 0 - w] }
+    if h < 0 { [y, h] := [y + h, 0 - h] }
+    alloc options := arg(args, n >= 5 ? 5 : 1)
+    alloc sizes := []
+    alloc smooth := true
+    alloc over := false
+    if is_obj(options) {
+        for key in ["resizeWidth", "resizeHeight"] {
+            alloc v := get(options, key)
+            append(sizes, type_of(v) == 0 ? -1 : X["to_uint32"](v))
+            if sizes[length(sizes) - 1] == 0 { D.error("InvalidStateError", f"{where}: The resize {key == "resizeWidth" ? "width" : "height"} is 0.") }
+        }
+        proc said(key, words) {
+            alloc v := get(options, key)
+            alloc word := type_of(v) == 0 ? "" : to_str(v)
+            if type_of(v) != 0 and not (word in words) {
+                throw_type(f"{where}: Failed to read the '{key}' property from 'ImageBitmapOptions': The provided value '{word}' is not a valid enum value.")
+            }
+            return word
+        }
+        said("colorSpaceConversion", ["none", "default"])
+        over := said("imageOrientation", ["none", "from-image", "flipY"]) == "flipY"
+        said("premultiplyAlpha", ["none", "premultiply", "default"])
+        smooth := said("resizeQuality", ["pixelated", "low", "medium", "high"]) != "pixelated"
+    } elif not is_nullish(options) { throw_type(f"{where}: The provided value is not of type 'ImageBitmapOptions'.") }
+    alloc [out_w, out_h] := length(sizes) == 2 ? sizes : [-1, -1]
+    if out_w < 0 and out_h < 0 { [out_w, out_h] := [w, h] }
+    if out_w < 0 { out_w := ceil(w * 1.0 * out_h / h) }
+    if out_h < 0 { out_h := ceil(h * 1.0 * out_w / w) }
+    if not board.fits(out_w, out_h) { D.error("InvalidStateError", f"{where}: The ImageBitmap could not be allocated.") }
+    room(out_w, out_h)
+    alloc b := board.make(out_w, out_h, false)
+    b.state.smooth := smooth
+    b.state.m := [out_w * 1.0 / w, 0.0, 0.0, out_h * 1.0 / h, 0 - x * out_w * 1.0 / w, 0 - y * out_h * 1.0 / h]
+    if over { b.state.m := path.times([1.0, 0.0, 0.0, -1.0, 0.0, out_h * 1.0], b.state.m) }
+    board.picture(b, im.sheet, 0, 0, im.sheet.w, im.sheet.h, 0, 0, im.w, im.h, im.stays)
+    return new("ImageBitmap", {kind: "bitmap", sheet: b.sheet, clean: im.clean, closed: false})
+}
+
+# --- setting it up -----------------------------------------------------------------------------------------------------------------
+
+# `lent`: P, number (the class of our objects), iface(name, parent, fn, nargs, data), prop(name, key, read,
+# write), method(name, key, fn, nargs, data), need(args, n, where), error(name, text), node_of(value),
+# style_of(node), is_from_others(node), drawn() for when the page has to be drawn again and fresh() for
+# when a text is to have the fonts that the page has by now.
+proc begin(lent) {
+    D := lent
+    known := {}
+    alloc object := X["I"][1]
+    alloc illegal := proc(this, args) { throw_type("Illegal constructor") }
+    matrix.begin({P: D.P, iface: D.iface, prop: D.prop, method: D.method, error: D.error, "new": new, "is": ours})
+    for name in [*BOTH, "CanvasGradient", "CanvasPattern", "TextMetrics"] { D.iface(name, object, illegal, 0, name) }
+    D.iface("Path2D", object, n_path, 0, 0)
+    D.iface("ImageData", object, n_data, 2, 0)
+    D.iface("ImageBitmap", object, illegal, 0, 0)
+    D.iface("OffscreenCanvas", D.P["EventTarget"], n_offscreen, 2, 0)
+    alloc caps := ["butt", "round", "square"]
+    alloc positive := proc(v) { return v > 0 }
+    alloc any := proc(v) { return true }
+    for i, name in BOTH {
+        D.prop(name, "canvas", proc(this, args) {
+            alloc on := on_of(this)
+            return on.node == false ? on.object : D.wrap(on.node)
+        }, false)
+        D.prop(name, "fillStyle", g_style("fill"), s_style("fill"))
+        D.prop(name, "strokeStyle", g_style("line"), s_style("line"))
+        D.prop(name, "globalAlpha", g_number("alpha"), s_number("alpha", proc(v) { return v >= 0 and v <= 1 }))
+        D.prop(name, "globalCompositeOperation", g_word("how"), s_word("how", [*sheet.WAYS, "clear"]))
+        D.prop(name, "imageSmoothingEnabled", g_smooth, s_smooth)
+        D.prop(name, "imageSmoothingQuality", g_word("quality"), s_word("quality", ["low", "medium", "high"]))
+        D.prop(name, "shadowBlur", g_number("soft"), s_number("soft", proc(v) { return v >= 0 }))
+        D.prop(name, "shadowColor", g_shade, s_shade)
+        D.prop(name, "shadowOffsetX", g_number("sx"), s_number("sx", any))
+        D.prop(name, "shadowOffsetY", g_number("sy"), s_number("sy", any))
+        D.prop(name, "lineWidth", g_number("width"), s_number("width", positive))
+        D.prop(name, "lineCap", g_word("cap"), s_word("cap", caps))
+        D.prop(name, "lineJoin", g_word("join"), s_word("join", ["miter", "round", "bevel"]))
+        D.prop(name, "miterLimit", g_number("limit"), s_number("limit", positive))
+        D.prop(name, "lineDashOffset", g_number("from"), s_number("from", any))
+        D.prop(name, "font", g_font, s_font)
+        D.prop(name, "textAlign", g_word("align"), s_word("align", ["start", "end", "left", "right", "center"]))
+        D.prop(name, "textBaseline", g_word("baseline"), s_word("baseline", ["top", "hanging", "middle", "alphabetic", "ideographic", "bottom"]))
+        D.prop(name, "direction", g_word("direction"), s_word("direction", ["ltr", "rtl", "inherit"]))
+        D.prop(name, "letterSpacing", g_apart("apart"), s_apart("apart"))
+        D.prop(name, "wordSpacing", g_apart("words"), s_apart("words"))
+        for key, does in {
+            save: [n_save, 0], restore: [n_restore, 0], reset: [n_reset, 0], isContextLost: [proc(this, args) { return false }, 0],
+            scale: [n_scale, 2], rotate: [n_rotate, 1], translate: [n_translate, 2], transform: [n_transform, 6], setTransform: [n_set_transform, 0],
+            resetTransform: [n_reset_transform, 0], getTransform: [n_get_transform, 0], createLinearGradient: [n_linear, 4],
+            createRadialGradient: [n_radial, 6], createConicGradient: [n_conic, 3], createPattern: [n_pattern, 2], drawImage: [n_draw_image, 3],
+            createImageData: [n_create_data, 1], getImageData: [n_get_data, 4], putImageData: [n_put_data, 3], setLineDash: [n_set_dash, 1],
+            getLineDash: [n_get_dash, 0], beginPath: [n_begin, 0], fill: [n_fill, 0], stroke: [n_stroke, 0], clip: [n_clip, 0],
+            isPointInPath: [n_in_path, 2], isPointInStroke: [n_in_stroke, 2], fillRect: [n_fill_rect, 4], strokeRect: [n_stroke_rect, 4],
+            clearRect: [n_clear_rect, 4], measureText: [n_measure, 1]
+        } { D.method(name, key, does[0], does[1], 0) }
+        D.method(name, "getContextAttributes", n_settings, 0, 0)
+        D.method(name, "fillText", n_text, 3, ["fillText", false])
+        D.method(name, "strokeText", n_text, 3, ["strokeText", true])
+        for key, step in STEPS { D.method(name, key, n_step, step[0], [key, step[0], step[1]]) }
+    }
+    for key, step in STEPS { D.method("Path2D", key, n_step, step[0], [key, step[0], step[1]]) }
+    D.method("Path2D", "addPath", n_add_path, 1, 0)
+    D.method("CanvasGradient", "addColorStop", n_add_stop, 2, 0)
+    D.method("CanvasPattern", "setTransform", n_pattern_matrix, 0, 0)
+    for name in MEASURES { D.prop("TextMetrics", name, proc(this, args) { return held_by(this, "metrics")[name] }, false) }
+    for name, kind in {ImageData: "data", ImageBitmap: "bitmap", OffscreenCanvas: "surface"} {
+        for i, key in ["width", "height"] {
+            D.side(name, key, g_side, [kind, i], kind == "surface" ? s_side : false, i)
+        }
+    }
+    D.prop("ImageData", "data", proc(this, args) { return held_by(this, "data").data }, false)
+    D.prop("ImageData", "colorSpace", proc(this, args) { return held_by(this, "data") != false ? "srgb" : "" }, false)
+    D.method("ImageBitmap", "close", n_close, 0, 0)
+    D.method("OffscreenCanvas", "getContext", n_offscreen_context, 1, 0)
+    D.method("OffscreenCanvas", "convertToBlob", n_convert, 0, 0)
+    D.method("OffscreenCanvas", "transferToImageBitmap", n_take_bitmap, 0, 0)
+    D.global("createImageBitmap", n_create_bitmap, 1)
+}
+
+proc n_settings(this, args) {
+    alloc on := on_of(this)
+    alloc o := X["new_object"]()
+    for key, v in {alpha: not on.board.solid, colorSpace: "srgb", desynchronized: false, willReadFrequently: false} { X["put"](o, key, v) }
+    return o
+}
