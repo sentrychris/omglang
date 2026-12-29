@@ -678,8 +678,11 @@ once. [ADR 0032](../adr/0032-machine-code-for-arm.md) says why.
 
 - **Registers**: `REGS` maps the sixteen of x86-64. RSP is x20 and not the
   real `sp`, which has to be a multiple of 16 at every load and store and stays
-  32 pages above it for signals (`apart`). x16, x17, x15 and d17 are for in
-  between and never live from one `x_*` to the next.
+  32 pages above it for signals (`apart`). x17, x15 and d17 are for in
+  between and never live from one `x_*` to the next. x28 is where the zero-filled
+  section begins (`GLOBALS`), from the start of the program on: a variable in its
+  first 32 KB takes one instruction and not two. Whatever C or the system calls
+  sets it anew (`start()`).
 - **Flags**: ARM sets the carry the other way round after a subtraction and
   has no flags after most other instructions. `fl` knows what set them last,
   and `cond(cc)` turns a condition of x86-64 into one of ARM; one that cannot
@@ -693,9 +696,21 @@ once. [ADR 0032](../adr/0032-machine-code-for-arm.md) says why.
 - **Reach**: a conditional jump reaches 1 MB. `islands()` puts jumps in
   between where a proc is longer. Calls reach 128 MB.
 - **Peepholes** look back at the last word: two pushes are `stp`, a frame and
-  its return address too, a move before an operation is folded into it.
+  its return address too, a move before an operation or a load is folded into it.
+  Two loads or stores side by side are `ldp` or `stp` (`both()`), a comparison with
+  0 and a jump are `cbz` or `cbnz` (`branch()`), and `x_give(dst, src)` lets the
+  instruction that has just made `src` make `dst`. Each notes the position behind
+  the last word and what that word did; `bound()` forgets it all, because somebody
+  may jump there. Never write `x_mov_rr` where `x_give` would do: say it when the
+  other register is not needed any more.
+- **Two addresses are kept** as long as nothing changes what they are made of:
+  that of an item in x16 (`sum_base`), for its tag and then its value, and x29 less
+  a multiple of 4096 in x14 (`lower()`), for variables more than 256 bytes down in
+  a frame. `sum_after()` sees every word and forgets them in time.
 - Longer pieces (copying, atomics) are words from an assembler:
-  `tests/raw/check/arm64.s` is their source, and `raw.sh` compares.
+  `tests/raw/check/arm64.s` is their source, and `raw.sh` compares. `CASES` in
+  `arm64.omg` beside it has sequences for the peepholes, what they join and what
+  they must leave alone.
 - The numbers of system calls are those of x86-64 everywhere; `SYSCALLS` has
   ARM's. A call it does not have is -38.
 - What x86-64 does by itself: `__sync_code` after code was written, `sdiv`
