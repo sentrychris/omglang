@@ -1,5 +1,6 @@
 // What Go's crypto/tls says to a server on std/tls, and what its server says to a client on it.
 //
+//	others mlkem                     does it know X25519MLKEM768?
 //	others client PKI PORT           all versions and groups, with and without a certificate
 //	others again PKI PORT            three times, with tickets
 //	others server PKI PORT KEY GROUP VERSION [visitor]
@@ -12,6 +13,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 )
 
 func must(err error) {
@@ -37,6 +39,9 @@ func pair(name string) tls.Certificate {
 
 var groups = map[string]tls.CurveID{"x25519": tls.X25519, "p256": tls.CurveP256, "p384": tls.CurveP384, "p521": tls.CurveP521, "mlkem": tls.CurveID(4588)}
 
+// X25519MLKEM768 is in Go from 1.24 on.
+func knowsMlkem() bool { return !strings.HasPrefix(tls.CurveID(4588).String(), "CurveID(") }
+
 func client() {
 	big := make([]byte, 300000)
 	for i := range big {
@@ -45,7 +50,7 @@ func client() {
 	for _, version := range []uint16{tls.VersionTLS13, tls.VersionTLS12} {
 		for _, group := range []string{"mlkem", "x25519", "p256", "p384", "p521"} {
 			for _, with := range []bool{false, true} {
-				if version == tls.VersionTLS12 && group == "mlkem" {
+				if group == "mlkem" && (version == tls.VersionTLS12 || !knowsMlkem()) {
 					continue
 				}
 				c := &tls.Config{ServerName: "site.test", RootCAs: pool(), MinVersion: version, MaxVersion: version, NextProtos: []string{"http/1.1"}}
@@ -115,7 +120,9 @@ func server() {
 }
 
 func main() {
-	if os.Args[1] == "client" {
+	if os.Args[1] == "mlkem" {
+		fmt.Println(knowsMlkem())
+	} else if os.Args[1] == "client" {
 		client()
 	} else if os.Args[1] == "again" {
 		again()
