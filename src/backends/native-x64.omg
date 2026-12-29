@@ -4046,7 +4046,7 @@ proc rw_debug(name: String, params: [String], lo: Int) {
     alloc place := [-1, 0]
     if gen_raw {
         for v in rw_locals {
-            append(vars, [v, rw_locals[v], false, v in params, has_key(rw_var_types, v) ? rw_var_types[v] : false])
+            append(vars, [v, rw_locals[v], false, v in params, has_key(rw_var_types, v) ? rw_var_types[v] : false, none])
         }
         place := gen_place(name, rw_code, rw_lines, lo)
         append(gen_lines, x_here())
@@ -4548,6 +4548,8 @@ alloc mg_first_call := 0
 alloc mg_fn_labels := {}
 alloc mg_rows := {}            # name of a proc that can be called with fewer arguments -> its row in the table of those
 alloc mg_linetab := []         # flat: code offset, file index, line
+alloc mg_asides := {}          # offsets in it of code that is not at its place: no statement begins there
+alloc mg_aside := false        # and is such code being made?
 alloc mg_fntab := []           # flat: label, display name, np, nslots, locals_base
 alloc mg_held := []             # what the machine stack holds where something can raise (mg_note_held)
 alloc mg_held_at := []          # flat, for every MG_HELD_STEP of them: code offset, position in mg_held
@@ -4660,6 +4662,9 @@ proc mg_note_line(i: Int): Bool {
     if fl[0] != mg_last_file or fl[1] != mg_last_line {
         mg_last_file := fl[0]
         mg_last_line := fl[1]
+        # After a `finally` a `return` goes on; it has been there before.
+        alloc back := mg_code[i][0] == "LOAD" and mg_code[i][1][:10] == "__fin_ret_"
+        if mg_aside or back { mg_asides["" + length(x_code)] := true }
         append(mg_linetab, length(x_code))
         append(mg_linetab, fl[0])
         append(mg_linetab, fl[1])
@@ -11327,13 +11332,14 @@ alloc MG_MAKES := {ADD: 1, SUB: 1, MUL: 1, MOD: 1, FLOOR_DIV: 1, NEG: 1, INDEX: 
 # For debug information: the proc being compiled and its variables. The
 # frame is made, so a second row for its first line begins here: that is
 # where a debugger stops when it is told to stop in the proc.
-proc mg_debug(display: String, lo: Int) {
+proc mg_debug(display: String, lo: Int, hi: Int) {
     alloc vars := []
+    alloc places := gen_stores(lo, hi)
     for name, v in mg_vars {
         # What a parameter holds behind its test, see part_tested in kinds.omg.
         alloc shown := name[:length(kinds.SURE)] == kinds.SURE ? name[length(kinds.SURE):] : has_key(mg_vars, kinds.SURE + name) ? "" : gen_shown(name)
         if shown != "" {
-            append(vars, [shown, v[1], v[0] == MV_BOXED, v[1] > 0, false])
+            append(vars, [shown, v[1], v[0] == MV_BOXED, v[1] > 0, false, has_key(places, name) ? places[name] : none])
         }
     }
     gen_debug(display, vars, gen_place(mg_name, mg_code, mg_lines, lo))
@@ -11526,7 +11532,7 @@ proc mg_body(name: String, lo: Int, hi: Int, label: Int): Bool {
     append(mg_fntab, fn_np)
     append(mg_fntab, fn_nslots)
     append(mg_fntab, fn_base)
-    if x_debug { mg_debug(display, lo) }
+    if x_debug { mg_debug(display, lo, hi) }
 
     mg_dl_at := -1
     mg_deopts := {}
@@ -11595,7 +11601,9 @@ proc mg_body(name: String, lo: Int, hi: Int, label: Int): Bool {
         mg_two := false
         mg_parts := false
     }
+    mg_aside := true
     mg_emit_deferred()
+    mg_aside := false
     return false
 }
 
@@ -11856,6 +11864,25 @@ proc gen_place(name: String, code: [List], lines: [[Int]], lo: Int): [Int] {
     return lo < length(lines) ? lines[lo] : [-1, 0]
 }
 
+# Where the instructions [lo, hi) first give each variable a value: that is
+# where the source declares it.
+proc gen_stores(lo: Int, hi: Int): {[Int]} {
+    alloc out := {}
+    for i in lo..hi {
+        alloc op := mg_code[i][0]
+        if i >= length(mg_lines) { break }
+        if op == "STORE_LOCAL" or op == "STORE" or op == "MAKE_FUNC" {
+            alloc name := mg_code[i][1]
+            if op == "MAKE_FUNC" {
+                alloc bare := be.strip_mod_prefix(name)
+                if bare != false { name := bare }
+            }
+            if has_key(out, name) == false { out[name] := mg_lines[i] }
+        }
+    }
+    return out
+}
+
 # The name of a variable as in the source, or "" for one that the
 # compiler made.
 proc gen_shown(name: String): String {
@@ -11864,17 +11891,18 @@ proc gen_shown(name: String): String {
     return length(bare) > 1 and bare[0:2] == "__" ? "" : bare
 }
 
-# The program's globals for dwarf.omg: [name, address, type]. Those of the
+# The program's globals for dwarf.omg: [name, address, type, place]. Those of the
 # program itself go first, and a module's under its own name if no other
 # has it.
 proc debug_globals(bss_addr: Int): [List] {
     alloc out := []
     if gen_raw {
         for name in rw_globals {
-            append(out, [name, bss_addr + rw_globals[name], has_key(rw_global_types, name) ? rw_global_types[name] : false])
+            append(out, [name, bss_addr + rw_globals[name], has_key(rw_global_types, name) ? rw_global_types[name] : false, none])
         }
         return out
     }
+    alloc places := gen_stores(0, length(mg_code))
     alloc taken := {}
     for own in [true, false] {
         for name, at in mg_globals {
@@ -11882,7 +11910,7 @@ proc debug_globals(bss_addr: Int): [List] {
             if (be.strip_mod_prefix(name) == false) == own and shown != "" {
                 if has_key(taken, shown) { shown := name }
                 taken[shown] := true
-                append(out, [shown, bss_addr + at, false])
+                append(out, [shown, bss_addr + at, false, has_key(places, name) ? places[name] : none])
             }
         }
     }
@@ -11910,6 +11938,7 @@ proc debug_sections(code_addr: Int, bss_addr: Int): {[Int]} {
         size: code_len,
         files: gen_raw ? rw_files : mg_files,
         lines: gen_raw ? gen_lines : mg_linetab,
+        asides: mg_asides,
         lines_end: gen_raw ? code_len : debug_end,
         procs: procs,
         frames: x_frames,
@@ -11960,6 +11989,18 @@ proc elf_with_sections(out: [Int], code_off: Int, code_addr: Int, data_off: Int,
         append(heads, [part[0], part[1], part[0] == ".dynamic" ? 3 : 2, data_addr + at, data_off + at, part[3], number[part[4]], part[5], part[6] == 0 ? 1 : 8, part[6]])
     }
     append(heads, [".bss", 8, 3, bss_addr, data_off + data_len, x_bss_size, 0, 0, 8, 0])
+    if x_debug and not gen_raw {
+        # What the runtime notes, such as the errors that somebody waits for.
+        for name, at in rw_globals {
+            img_u32(table, length(names))
+            append(table, 1)            # a variable of this file
+            append(table, 0)
+            img_u16(table, length(heads) - 1)
+            img_u64(table, bss_addr + at)
+            img_u64(table, 8)
+            dwarf.text(names, name)
+        }
+    }
     if x_debug {
         for name, section in debug_sections(code_addr, bss_addr) {
             append(heads, [name, 1, 0, 0, length(out), length(section), 0, 0, 1, 0])
@@ -13113,6 +13154,7 @@ proc mg_setup(parsed: List): Int {
     mg_files := parsed[2]
     mg_lines := parsed[3]
     mg_linetab := []
+    mg_asides := {}
     mg_held := []
     mg_held_at := []
     mg_held_n := 0
