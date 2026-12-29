@@ -558,6 +558,42 @@ HTML, read as a browser reads it. [More](html.md)
 - [`html.SCHEMES`](html.md#schemes)
 - [`html.clean(source: String, options: Dict := {}): String`](html.md#clean): HTML from somebody else, a comment or a mail, with nothing left in it but what is allowed: no scripts, no styles, nothing that happens on a click, and only addresses that are harmless.
 
+## std/xml
+
+XML, read and written: feeds, maps of sites, drawings, answers of older services, and the files inside of documents. [More](xml.md)
+
+- [`xml.Reader(source: String | List | Int | Dict, options: Dict := {})`](xml.md#reader): Goes through XML from the front to the end, in any size: a file, a connection, bytes.
+- [`next(): String?`](xml.md#readernext): Go on to what comes next.
+- [`get(name: String, other: Any := none): Any`](xml.md#readerget): The value of an attribute of the element that began just now, or `other`.
+- [`attributes(): {String}`](xml.md#readerattributes): All attributes of the element that began just now.
+- [`text(): String`](xml.md#readertext): The text that it stands at, "" at a start or an end.
+- [`read_text(): String`](xml.md#readerread_text): All the text in the element that began just now, also that of the elements in it, up to its end.
+- [`read(): Element`](xml.md#readerread): The element that began just now with all that is in it, up to its end.
+- [`skip()`](xml.md#readerskip): Go to the end of the element that began just now.
+- [`line(): Int`](xml.md#readerline): The line in which what it stands at begins, from 1 on.
+- [`close()`](xml.md#readerclose): Closes the file, when a path was given.
+- [`xml.Element(name: String, attributes: Dict? := none, children: List | String | Element := [])`](xml.md#element): An element with all that is in it. parse() makes them, and a program can make its own.
+- [`get(name: String, other: Any := none): Any`](xml.md#elementget): The value of an attribute, or `other` when there is none of that name.
+- [`text(): String`](xml.md#elementtext): All the text in it, also that of the elements in it.
+- [`find(way: String): Element?`](xml.md#elementfind): The first element in this one that a way leads to, or none.
+- [`find_all(way: String): [Element]`](xml.md#elementfind_all): All elements in this one that a way leads to, in the order of the file.
+- [`text_at(way: String, other: Any := none): Any`](xml.md#elementtext_at): The text of the first element that a way leads to, or `other` when there is none.
+- [`add(child: Element | String): Element`](xml.md#elementadd): Put an element or a text into this one, at its end.
+- [`xml(options: Dict := {}): String`](xml.md#elementxml): The element as XML, without `<?xml ...?>` in front of it.
+- [`xml.parse(text: String | List, options: Dict := {}): Element`](xml.md#parse): The tree of a text: its outermost element.
+- [`xml.each(source: String | List | Int | Dict, way: String, fn: Proc | Dict, options: Dict := {})`](xml.md#each): Reads XML of any size and calls `fn` with each element that `way` leads to, one after the other, without keeping them.
+- [`xml.stringify(e: Element, options: Dict := {}): String`](xml.md#stringify): An element with all that is in it as a file: a text that parse() reads again as the same.
+- [`xml.Writer(target: String | List | Int | Dict | None := none, options: Dict := {})`](xml.md#writer): Writes XML from the front to the end, for a file that is larger than the memory, or without a tree.
+- [`start(name: String, attributes: Dict? := none)`](xml.md#writerstart): Begin an element.
+- [`text(s: String)`](xml.md#writertext): A text in the element that is open.
+- [`end()`](xml.md#writerend): End the element that was begun last.
+- [`element(name: String, attributes: Dict? := none, text: String := "")`](xml.md#writerelement): An element with nothing but a text in it, or with nothing at all.
+- [`comment(text: String)`](xml.md#writercomment): A comment.
+- [`add(e: Element | String)`](xml.md#writeradd): An element with all that is in it, or a text.
+- [`xml(): String`](xml.md#writerxml): All that was written, with the elements ended that are still open.
+- [`flush()`](xml.md#writerflush): Pass on to the file what was written so far.
+- [`close()`](xml.md#writerclose): End all elements that are still open, and close the file.
+
 ## std/template
 
 Texts with places to fill in, for web pages, mails and configuration files. [More](template.md)
