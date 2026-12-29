@@ -1,0 +1,119 @@
+# tools/os/kernel/remount.omg
+#
+# Mounted volumes that nobody writes to any more, or again (raw-mode x86-64): mount with
+# MS_REMOUNT, as `mount -o remount,ro /` and `mount -o remount,rw /` ask for it.
+#
+# Once a volume with OMGFS is only for reading, a program may write to its partition itself
+# (blockdev.omg): that is how the disk with the running system is repaired. Afterwards the
+# volume goes on from the newest state that is on the disk then, whoever has written it.
+#
+# As on Linux, a volume with files that are open for writing is not taken from those who
+# write. OMG OS knows one more option, "force", with which it is: they get EROFS.
+
+alloc MS_REMOUNT       := 32
+
+proc sys_remount(p, utarget, flags, udata) {
+    alloc path := path_get(p, utarget)
+    if path < 0 {
+        return path
+    }
+    alloc node := fs_find_as(__peek64(p + P_CWD), path, 1)
+    if node < 0 {
+        return node
+    }
+    if (node & NODE_MASK) != FS_ROOT or node_is_made(node) {
+        return 0 - EINVAL                       # nothing is mounted there
+    }
+    alloc force := 0
+    if udata != 0 {
+        if copy_cstr_from_user(__peek64(p + P_AS), __peek64(p + P_BUF), udata, PATH_MAX) < 0 { return 0 - EFAULT }
+        force := has_word(__peek64(p + P_BUF), "force")
+    }
+    fs_enter()
+    alloc v := fs_vol_of(node)
+    alloc r := 0 - EINVAL
+    if v == 0 {
+        r := 0 - ENOENT
+    } elif __peek64(v + V_FUSE) == 0 {
+        r := (flags & MS_RDONLY) != 0 ? vol_only_read(v, force) : vol_write_again(v)
+    }
+    fs_leave()
+    return r
+}
+
+# Whether one of the words between commas is this one.
+proc has_word(at, word) {
+    alloc n := omg_slen(word)
+    loop __peek8(at) != 0 {
+        alloc len := 0
+        loop __peek8(at + len) != 0 and __peek8(at + len) != 44 { len += 1 }
+        if len == n and cstr_starts_omg(at, word) { return 1 }
+        at += len + (__peek8(at + len) == 44)
+    }
+    return 0
+}
+
+# Everything so far gets to the disk, and nothing after it. With the lock.
+proc vol_only_read(v, force) {
+    alloc why := __peek64(v + V_READONLY)
+    if why == RO_BROKEN and kind_of(v) == kind_omgfs {
+        vol_wait(v)                             # what is on its way there is the last
+        __poke64(v + V_READONLY, RO_LEFT)
+    }
+    if why != 0 {
+        return 0
+    }
+    if force == 0 and vol_is_written(v) != 0 {
+        return 0 - EBUSY
+    }
+    of_sync_open(v)
+    alloc r := __icall1(Kind(kind_of(v)).settle, v)
+    if r != 0 or vol_wait(v) == 0 {
+        return 0 - EIO
+    }
+    __poke64(v + V_READONLY, RO_ASKED)
+    return 0
+}
+
+proc vol_write_again(v) {
+    alloc why := __peek64(v + V_READONLY)
+    if why == 0 {
+        return 0
+    }
+    if (why != RO_ASKED and why != RO_FROM_START) or __peek64(v + V_DEAD) != 0 {
+        return 0 - EROFS
+    }
+    if kind_of(v) == kind_omgfs and __peek64(v + V_LAZY) != LAZY_NEVER {
+        if fs_reopen(v) == 0 { return 0 - EIO }
+    }
+    __poke64(v + V_READONLY, 0)
+    return 0
+}
+
+# Whether some program has a file on it open for writing.
+proc vol_is_written(v) {
+    alloc found := 0
+    alloc flags := hal_irq_save()
+    alloc p := proc_list
+    loop p != 0 and found == 0 {
+        alloc fd := 0
+        loop fd < fd_room(p) and found == 0 {
+            alloc d := fd_look(p, fd)
+            fd += 1
+            if d == 0 { continue }
+            if __peek64(d + FD_KIND) == FD_DISK and (__peek64(d + FD_FLAGS) & O_ACCMODE) != 0 {
+                found := File(__peek64(d + FD_FILE)).vol == v
+            }
+        }
+        p := __peek64(p + P_NEXT)
+    }
+    hal_irq_restore(flags)
+    return found
+}
+
+# Whether a program may write to where this volume is: it has been taken from the others. Then
+# it finds its way back, or it was broken, and can be used again after the next start.
+proc vol_is_left(v) {
+    alloc why := __peek64(v + V_READONLY)
+    return (why == RO_ASKED and kind_of(v) == kind_omgfs) or why == RO_LEFT
+}
