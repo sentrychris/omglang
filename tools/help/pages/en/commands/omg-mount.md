@@ -23,6 +23,8 @@ In the desktop, [Files](../programs/files.md) does all this with sticks and disk
 - `--list`: only show what is in a directory there
 - `--get`: copy one file from it
 - `--owner UID:GID`: everything belongs to this user, and nobody else sees it
+- `--with DISK`: another disk that has more of the same files, for btrfs on several disks (RAID). You
+  only need it when they are in files, or when one is a stick and another is not. All others are found
 - `--key FILE`: open a disk with BitLocker with the file that Windows has made for that
   (`.BEK`)
 - `--input`: read the password from the input, without asking
@@ -41,6 +43,9 @@ cannot be done for sure, Linux has to check it first.
 **Writing is new.** Windows and Linux have checked many disks that were changed like this, but all of
 them were made for that. Have a copy of what is important. Before a disk is pulled out, `umount` has to have
 ended without an error.
+
+If a disk of a btrfs with RAID1, RAID10, RAID5 or RAID6 is missing, all files can still be read, as with
+Linux. It says how many disks are there.
 
 ## Examples
 
