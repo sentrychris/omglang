@@ -377,6 +377,39 @@ assert_eq "both are there (VM)" "[45, 100, 45]" "$("$OMG_NATIVE" --vm "$ALIKE" 2
 "$OMG_NATIVE" --emit-c "$ALIKE" "$TMPDIR_TEST/alike.c" >/dev/null 2>&1
 assert_eq "what nobody calls is left out" "add_up" "$(grep -o 'add_up\|nobody_calls_this' "$TMPDIR_TEST/alike.c" | sort -u)"
 
+# === The same line of two files ===========================================
+# Two errors of the same kind on line 4, one in a module and one in the program: machine
+# code had one piece of code for both, and named the wrong file.
+section "Regression: errors on the same line of two files"
+cat > "$TMPDIR_TEST/line_four.omg" <<'EOF'
+;;;omg
+alloc big := 9223372036854775807
+alloc one := length(args)
+if one > 5 { emit big + one } elif one > 4 { emit gone }
+EOF
+cat > "$TMPDIR_TEST/line_four_too.omg" <<'EOF'
+;;;omg
+import "line_four.omg" as a
+alloc [big, one] := [a.big, a.one]
+if one == 1 { emit big + one } elif one == 2 { emit gone }
+EOF
+for way in "" --vm; do
+    for what in "" more; do
+        assert_eq "it is the program's (${way:-machine code}, ${what:-overflow})" 1 \
+            "$("$OMG_NATIVE" $way "$TMPDIR_TEST/line_four_too.omg" $what 2>&1 | grep -c 'line_four_too.omg", line 4,')"
+    done
+done
+
+# === What looks like an object ============================================
+# The hint for a field that is missing asked for the methods of whatever the dict has as
+# its class, and the VM failed there itself.
+section "Regression: a dict with something else as its class"
+printf ';;;omg\nalloc d := {"__class__": {a: 1}}\nemit d.foo\n' > "$TMPDIR_TEST/odd_class.omg"
+for way in "" --vm; do
+    assert_eq "the error is the program's (${way:-machine code})" "KeyError: \"Key 'foo' not found\"" \
+        "$("$OMG_NATIVE" $way "$TMPDIR_TEST/odd_class.omg" 2>&1 | tail -n 1 | tr -d '\r')"
+done
+
 # === Objects that are not like the ones before ============================
 # What a place in the program notes about an object holds only for those that
 # are like it. The conformance programs object_shapes and class_changes have each
