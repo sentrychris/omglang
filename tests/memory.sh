@@ -67,7 +67,7 @@ mem_wrong "a list that is written to after it was freed" \
 mem_wrong "a value that is held and not counted" \
     "            __poke64(v, __peek64(v) + 1)" "            __poke64(v, __peek64(v) + 0)" "a value is held that was freed"
 mem_wrong "a value that is counted and not held" \
-    "rt_drop(t, __peek64(it))" "rt_drop(0, 0)" "nobody holds this value, and it is still there"
+    "rt_drop_held(t, __peek64(it))" "rt_drop(0, 0)" "nobody holds this value, and it is still there"
 
 section "The language's tests look after their memory"
 mem_one() {
