@@ -80,6 +80,9 @@ if [ "$KIND" = c ]; then
     [ "$(uname -s)" != Linux ] || LIBS=-ldl
     # shellcheck disable=SC2086
     if out=$(cc -O3 -w omg.c -o bin/omg -lm $LIBS 2>&1); then ok "omg.c compiles"; else bad "omg.c compiles" "$out"; fi
+    # Without -O1, which takes minutes: this looks whether it works, not how fast.
+    # shellcheck disable=SC2086
+    if out=$(cc -O0 -w omg-debug.c -o bin/omg-debug -lm $LIBS 2>&1); then ok "omg-debug.c compiles"; else bad "omg-debug.c compiles" "$out"; fi
 fi
 PATH="$PWD/bin:$PATH"
 same "omg --version" "omg $VERSION" "$(omg --version 2>&1 | tr -d '\r')"
@@ -138,14 +141,17 @@ alloc said := process.run(args[1:], {timeout_ms: 60000, input: message({id: 1, m
 emit f"{said.code} {str_find(said.stdout, "proc reverse(") > 0}"
 OMG
 same "omg-lsp tells an editor what a name is" "0 true" "$(omg ask.omg omg-lsp 2>&1 | tr -d '\r')"
-if [ "$KIND" = linux-x64 ]; then
-    printf ';;;omg\nproc twice(amount) {\n    return amount * 2\n}\nemit twice(21)\n' > steps.omg
-    out=$(omg-debug --go -b twice -c amount -c go steps.omg 2>&1 </dev/null)
+printf ';;;omg\nproc twice(amount) {\n    return amount * 2\n}\nemit twice(21)\n' > steps.omg
+steps() { # steps WHAT [OPTION]
+    local out
+    out=$(omg-debug ${2:-} --go -b twice -c amount -c go steps.omg 2>&1 </dev/null)
     case "$out" in
         *"does not let this user"*) echo "  (omg-debug: no program may hold another one here)" ;;
-        *) same "omg-debug stops in a proc and shows a variable" "yes" "$(case "$out" in *21*42*) echo yes ;; *) echo "$out" ;; esac)" ;;
+        *) same "omg-debug stops in a proc and shows a variable$1" "yes" "$(case "$out" in *21*42*) echo yes ;; *) echo "$out" ;; esac)" ;;
     esac
-fi
+}
+steps ""
+[ "$KIND" != linux-x64 ] || steps ", in the interpreter" --vm
 if omg examples/hello_world.omg >example.log 2>&1; then ok "examples/hello_world.omg runs"; else bad "examples/hello_world.omg runs" "$(cat example.log)"; fi
 
 # The rest is the same on every system, so it is enough where the tools

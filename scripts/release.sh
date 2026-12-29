@@ -2,11 +2,11 @@
 # Make the files of a release in dist/, from the last commit:
 #
 #   omg-VERSION-linux-x64.tar.gz      omg, omg-pkg, omg-lsp and omg-debug for Linux
-#   omg-VERSION-linux-arm64.tar.gz    omg for Linux on 64-bit ARM
-#   omg-VERSION-macos-arm64.tar.gz    omg for macOS on Apple's processors
-#   omg-VERSION-windows-x64.zip       omg.exe for Windows on x86-64
-#   omg-VERSION-c.tar.gz              omg as one C file, for anything else
-#                                     with a compiler
+#   omg-VERSION-linux-arm64.tar.gz    the same for Linux on 64-bit ARM
+#   omg-VERSION-macos-arm64.tar.gz    the same for macOS on Apple's processors
+#   omg-VERSION-windows-x64.zip       the same for Windows on x86-64
+#   omg-VERSION-c.tar.gz              omg and omg-debug as one C file each,
+#                                     for anything else with a compiler
 #   omg-os-VERSION.zip                OMG OS with its desktop and programs
 #   omg-os-kernel-VERSION.zip         the kernel and its console alone
 #   omg-language-support-VERSION.vsix the VS Code extension, which has a
@@ -79,6 +79,7 @@ cd "$SOURCE"
 echo "== omg $VERSION, from $(git -C "$DIST" rev-parse --short HEAD)"
 scripts/build.sh
 bin/omg --emit-c src/omg.omg "$WORK/omg.c"
+bin/omg --emit-c tools/debugger/debug.omg "$WORK/omg-debug.c"
 bin/omg --build src/omg.omg "$WORK/omg-arm64" --target linux-arm64
 # Its name is part of its signature.
 mkdir "$WORK/macos"
@@ -106,8 +107,9 @@ beside() {
 }
 beside omg-pkg tools/pkg/pkg.omg
 beside omg-lsp tools/lsp/lsp.omg
-# The debugger, and what holds the program for it, where both work.
-beside omg-debug tools/debugger/debug.omg linux-x64
+# For the last kind it is a C file too: as bytecode the interpreter would run in an interpreter.
+beside omg-debug tools/debugger/debug.omg linux-x64 linux-arm64 macos-arm64 windows-x64
+# What holds machine code for it. Without this the interpreter runs the program.
 bin/omg --build --raw tools/debugger/raw/trace.omg "$WORK/beside/linux-x64/omg-trace"
 
 # What every archive of omg holds beside omg itself: it reads these from
@@ -126,7 +128,7 @@ folder() {
 # readme DIR HOW-TO-START: the README of an archive.
 readme() {
     local debugger=
-    [ ! -e "$1/bin/omg-debug" ] || debugger=" \`omg-debug\` goes through a program line by line."
+    [ ! -e "$1/bin/omg-debug" ] && [ ! -e "$1/bin/omg-debug.exe" ] || debugger=" \`omg-debug\` goes through a program line by line."
     cat > "$1/README.md" <<EOF_README
 # OMG $VERSION
 
@@ -196,7 +198,7 @@ macOS does not start programs that a browser has downloaded unless Apple knows
 who made them. This tells it that you want this one:
 
 \`\`\`sh
-xattr -d com.apple.quarantine bin/omg bin/omg-pkg bin/omg-lsp
+xattr -d com.apple.quarantine bin/omg bin/omg-pkg bin/omg-lsp bin/omg-debug
 \`\`\`"
 
 echo "== Windows x86-64"
@@ -211,13 +213,19 @@ pack_zip "omg-$VERSION-windows-x64"
 
 echo "== C source, for other systems"
 dir=$(folder c)
-cp "$WORK/omg.c" "$dir/omg.c"
+cp "$WORK/omg.c" "$WORK/omg-debug.c" "$dir/"
 readme "$dir" "Here it is one C file, for other systems with a C compiler.
 Compile it once, which takes a few minutes, and put \`bin\` on your PATH:
 
 \`\`\`sh
 cc -O3 -w omg.c -o bin/omg -lm          # add -ldl if the linker asks for dlopen
 export PATH=\"\$PWD/bin:\$PATH\"
+\`\`\`
+
+\`omg-debug\`, which goes through a program line by line, is another one, if you want it:
+
+\`\`\`sh
+cc -O1 -w omg-debug.c -o bin/omg-debug -lm
 \`\`\`
 
 \`omg --build\` uses the C compiler too on these systems."
