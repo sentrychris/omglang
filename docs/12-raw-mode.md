@@ -15,6 +15,7 @@ machine code for x86-64 or [64-bit ARM](#on-64-bit-arm), or
 `omg --build --raw` turns a raw-mode file into a Linux executable with
 nothing in it but what the program reaches:
 
+<!-- omg: part -->
 ```omg
 ;;;omg
 alloc STR_BYTES := 16       # where a string keeps its length in bytes
@@ -185,6 +186,7 @@ one jump.
 A layout says what is where in a piece of memory, so that a program can
 write `t.state` and not `__peek32(t + TASK_STATE)`:
 
+<!-- omg: part -->
 ```omg
 ;;;omg
 alloc NAME_MAX := 24
@@ -266,6 +268,7 @@ gives the word as it was before.
 | `__mfence()` | only the barrier |
 | `__sync_code(p, n)` | the `n` bytes at `p`, which were just written, can be run from now on. x86-64 sees that by itself |
 
+<!-- omg: part -->
 ```omg
 proc lock(p) {
     loop __xchg(p, 1) != 0 {

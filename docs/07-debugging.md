@@ -53,6 +53,7 @@ it through calls, fields, lists and dicts to the lines that use it, in all
 files together. Types need not be written for that. In this program, two
 lines are reported:
 
+<!-- omg: wrong -->
 ```omg
 class Basket {
     proc init() { self.items := [] }
