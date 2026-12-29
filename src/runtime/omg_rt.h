@@ -1888,6 +1888,16 @@ static inline double omg_log_f64(double x, int ln) {
     return log(x);
 }
 
+static inline double omg_pow_f64(double x, double y, int ln) {
+    if (__builtin_expect(x <= 0.0, 0)) {
+        if (x == 0.0 && y < 0.0) omg_panic_ln(ln, "ZeroDivisionError", "0 to a power below 0");
+        if (x < 0.0 && isfinite(x) && isfinite(y) && y != floor(y)) {
+            omg_panic_ln(ln, "ValueError", "a number below 0 to a power that is not whole");
+        }
+    }
+    return pow(x, y);
+}
+
 OMG_NORETURN static void omg_f64_to_i64_fail(double f, const char *what, int ln) {
     omg_current_line = (uint32_t)ln;
     if (isnan(f) || isinf(f)) {
@@ -5439,7 +5449,8 @@ static Value omg_builtin_pow(Value a, Value b) {
         }
         return omg_int(result);
     }
-    return omg_float(pow(omg_as_double(a), omg_as_double(b)));
+    double x = omg_as_double(a), y = omg_as_double(b);
+    return omg_float(omg_pow_f64(x, y, omg_current_line));
 }
 static Value omg_builtin_log(Value v) {
     double x = omg_as_double(v);
