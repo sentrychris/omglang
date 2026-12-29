@@ -40,6 +40,13 @@ larger changes are listed; the pull requests have the rest.
   - Signing: what an author locks with a signature stays locked and is said before; a service that the user
     names can confirm the time. It gets a checksum and nothing else.
   - Repaired: "Save a copy" copied whatever stood in the file, also when another program had written only half of it.
+- K58. `fsck` checks the disk that OMG OS runs from while others go on writing to it, and
+  repairs it without a restart; also other disks of OMG OS, encrypted ones (it asks for the
+  password) and images. It says in plain words what is damaged and which files that concerns, and
+  asks before it changes anything ([guide](tools/os/check/README.md),
+  [ADR 59](docs/adr/0059-checking-a-disk-in-use.md)). `mount -o remount,ro` and `remount,rw` are there.
+  Tried on about 8,000 disks damaged at random and in four machines; no disk that broke by itself has
+  been tried.
 - K48. The processor sleeps deeply while it has nothing to do (MWAIT, with the depths that the firmware's
   tables name) and chooses its speed itself, saving more on the battery. `omg-power processor`
   shows it, `omg-power compare` measures whether it helps, `idle` and `speed` in `/etc/power.toml` change it. A
