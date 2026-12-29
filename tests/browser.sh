@@ -942,6 +942,9 @@ $(br_page --collect-always "$BR_AT/page/net.html")"
     section "Browser: pages in frames"
     source tests/browser/frames.sh
 
+    section "Browser: workers"
+    source tests/browser/workers.sh
+
     section "Browser: pages that lie to it"
     source tests/browser/lies.sh
 

@@ -43,6 +43,9 @@ w.onmessage = e => { good = good && e.data[0] === n
     for (let i = 0; i < 30; i++) { const b = new Uint8Array(size); b[0] = i; w.postMessage(b, [b.buffer]) } w.postMessage(2) } }
 w.postMessage(1)')")"
 
+assert_eq "without a window a page has what its scripts have put into it, though a timer of theirs is an hour away" \
+    "$(tr -d '\r' < tests/browser/want/js-settled.txt)" "$(br_page tests/browser/pages/js/settled.html)"
+
 br_began=$SECONDS
 br_c=$("$BR_W/browser" --dump --wait 500 --proxy "127.0.0.1:$BR_PORT" "$(br_worker_page 'made("for (;;);"); made("const all = []; for (;;) all.push(new Date)"); document.title = "It is shown"')" 2>&1 | tr -d '\r')
 assert_contains "a picture or the text of a page does not wait for workers that never end" "<title>It is shown</title>" "$br_c"
