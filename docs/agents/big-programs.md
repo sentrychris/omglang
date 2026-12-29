@@ -206,6 +206,7 @@ bin/omg --build tools/browser/js/run.omg jsrun
 | ---- | ----- |
 | the browser: window, address bar, network, files, which page is on show, its own pages (history, bookmarks, files) | `browser.omg` |
 | pages inside of pages (ADR 53) | in the browser: `family.omg` (who is in whom, one picture of all), `hands.omg` (whose the mouse and keys are), `wires.omg` (message ports), "frame" in `browser.omg`; in the page: `framed.omg` (`<iframe>`), `others.omg` (`parent`, `contentWindow`), `posts.omg` (values as bytes) |
+| scripts that reach into frames of their own site (ADR 63) | in the page: `near.omg` (objects of another page), `moved.omg` (nodes that go there); in the browser: `turns.omg` (whose turn it is) |
 | the page: loading what belongs to it, forms, the mouse and keys, what scripts ask of the window | `page.omg` |
 | between the two | `pages.omg` (starting and ending the processes), `link.omg` and `door.omg` (how messages go over), `pane.omg` (the page's end), **`guard.omg` (what a page may say, and what it gets)**, `confine.omg`, `own.omg` |
 | other windows, which are other programs; files that are saved; what is kept on the disk | `windows.omg`, `saving.omg`, `profile.omg` |

@@ -34,6 +34,22 @@ What is missing, in this order:
 
 ## What came last, and how far it was checked
 
+**Scripts reach into frames of their own site** (T38, 2026-12-29, [63](../adr/0063-scripts-reach-into-frames.md)): `contentDocument`, `parent.foo()`,
+`frameElement`, an empty frame that a script writes into. Pages keep a process each; `near.omg` sends every step to the page that has the object, `moved.omg`
+takes nodes over, and in the browser `turns.omg` lets one script at a time do so.
+
+- Compared with Chromium: eleven pages `pages/js/frames-near*.html` (objects, lists, functions, errors, nodes that move, documents that are written, events, the
+  focus, four pages at once). CKEditor 4.22 and TinyMCE 5.10 and 7.6 in a frame start, and 20 commands give what they give in Chromium, but for
+  one that differs without a frame too. They are not in the repository (their licences).
+- Pages that lie: `pages/js/lies/near*.html`, 270,000 wishes and 80 series of answers made up at random. Objects that hold one another across pages are
+  freed (400 circles in `frames.sh`).
+- A review by somebody who had not seen the work found nine mistakes, all repaired; most were things that go wrong half way (a page that
+  is stopped, a node that may not stand there). `frames-near-keep.html` and `lies/near-left.html` have them.
+- A step costs 0.1 ms. Before you add to that, count the steps: most were questions whose answer never changes (`lasting` in `near.omg`).
+- `navigator.product` is "Gecko" and the user agent names neither WebKit nor `rv:`, so CKEditor 4 thinks that we are an old Firefox and refuses. It works with
+  `CKEDITOR.env.isCompatible` set by the page.
+- Not tried: old logins in frames of real sites, frames in a window on Windows or a Mac.
+
 **Pages in frames** (2026-12-29, [53](../adr/0053-a-page-in-a-frame-is-a-page-of-its-own.md)). Each has a process of its own; `family.omg`,
 `hands.omg` and `wires.omg` are the browser's side, `framed.omg`, `others.omg` and `posts.omg` the page's.
 
@@ -160,8 +176,8 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 
 ## What comes next
 
-1. Scripts that reach into frames of their own site ([T38](../../BACKLOG.md)): editors and old
-logins write into an empty frame. 2. A review of `guard.omg`,
+1. Typing in `contenteditable` ([T40](../../BACKLOG.md)): editors in frames
+start, but nobody can write in them. 2. A review of `guard.omg`,
 `site.omg`, `net.omg`, `tls.omg`, `cookies.omg` by somebody who did not write them. 3. `Intl` with time zones. 4. Several
 requests at once: a page with 50 pictures waits for each. 5. Rights for a page on Windows: a token without any
 and a job object, which `process_start` cannot give yet. 6. Text in SVG, text in columns, animations.

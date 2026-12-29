@@ -323,6 +323,11 @@ Neither can read the other. The shop does not learn what is typed into the bank'
 - **Scripts** of two pages talk with `postMessage()` and `MessageChannel`. The browser says from whom a message comes, and delivers
   it only to the origin that it is for. Apart from that a script can count the frames of another page, ask whether it is closed, and send
   it to another address, where the standard allows that.
+- **Scripts of the same origin** may do with each other what they like: `frame.contentDocument`, `parent.save()`, `frameElement`, an empty frame that
+  a script writes into. What a script does to an object of the other page is done there, by that page's process, and the browser carries it over after it has
+  compared the origins ([ADR 63](adr/0063-scripts-reach-into-frames.md)). Nodes can be moved from one page to the other and stay the same objects. Such pages
+  take turns, so that no script sees another one half done. A step costs about 0.1 ms: some thousands are fine, millions are not.
+  Editors that work in a frame (CKEditor 4, TinyMCE 5 and 7) start and carry out their commands; typing in them has to wait for `contenteditable`.
 - **Cookies and storage**: in the page of another site a frame gets only cookies with `SameSite=None; Secure`, and what it keeps
   is kept for this pair of sites. A site that is in many pages cannot follow somebody through them with its storage. With its cookies it can,
   as in Chromium.
@@ -346,11 +351,12 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `browser.omg` | 3,450 | The browser: the window with its bar, history, the network, files, dialogs; which page is on show. |
+| `browser.omg` | 3,550 | The browser: the window with its bar, history, the network, files, dialogs; which page is on show. |
 | `family.omg` | 450 | The pages inside of a page: who is in whom, how large, and one picture of them all. |
-| `hands.omg` | 270 | Which of them the mouse and the keys are for. |
+| `hands.omg` | 310 | Which of them the mouse and the keys are for. |
 | `wires.omg` | 80 | Where the ends of a `MessageChannel` are that goes from one page to another. |
-| `page.omg` | 6,150 | The process of a page: loading what belongs to it, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
+| `turns.omg` | 150 | Pages of one origin whose scripts reach into each other: whose turn it is. |
+| `page.omg` | 6,300 | The process of a page: loading what belongs to it, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
 | `pages.omg`, `link.omg`, `door.omg` | 490 | Starting and ending these processes; what the two say to each other, and how it goes over. |
 | `guard.omg` | 390 | What a page may say and what it gets: every question of it is answered here. |
 | `pane.omg`, `confine.omg` | 170 | The page's end of the line, its picture; giving up the rights. |
@@ -418,7 +424,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `sources.omg` | 190 | Which of several files an `<img>` shows: `srcset`, `sizes`, `<picture>`. |
 | `backdrop.omg` | 320 | What is behind the text of a box: its layers of pictures and gradients, its shadows. |
 | `../draw/gradients.omg`, `shadows.omg`, `filters.omg` | 780 | Colours that run into one another, shadows of boxes, blurring and changing the colours of what is drawn. |
-| `dom.omg` | 9,780 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `dom.omg` | 9,960 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `faces.omg` | 390 | Which interface each element has, which properties stand on it, and those that are an attribute under another name. |
 | `lists.omg` | 140 | Lists of nodes, most of which follow what happens to the page. |
 | `customs.omg` | 780 | Elements that scripts define (`customElements`): the registry, making them, what they are told and when. |
@@ -434,8 +440,10 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `walk.omg` | 370 | `TreeWalker` and `NodeIterator`. |
 | `frames.omg` | 630 | What happens once for each picture that is drawn: `requestAnimationFrame()`, `ResizeObserver`, `IntersectionObserver`. |
 | `posts.omg` | 760 | Values that a page sends, and copies of them: `structuredClone()`, `MessageChannel`, `BroadcastChannel`, `postMessage()`; the same as bytes for another page. |
-| `framed.omg` | 300 | `<iframe>` and `<frame>` in the page around them: what they load, how large they are, when they are told `load`. |
-| `others.omg` | 180 | The window of another page as a script sees it: `parent`, `top`, `frames[0]`, `contentWindow`. |
+| `framed.omg` | 320 | `<iframe>` and `<frame>` in the page around them: what they load, how large they are, when they are told `load`. |
+| `others.omg` | 240 | The window of another page as a script sees it: `parent`, `top`, `frames[0]`, `contentWindow`. |
+| `near.omg` | 1,020 | Objects of another page of the same origin: what a script does to them is done there, and what other pages want is done here; which of them somebody still needs. |
+| `moved.omg` | 160 | Nodes that go from one page to another. |
 | `happen.omg` | 600 | The kinds of events, what each of them carries, and how a script makes one. |
 | `subtle.omg` | 990 | `crypto.subtle`: the keys of scripts and what they may be used for. |
 | `around.omg` | 690 | What a window has around its document: `navigator`, `screen`, `performance`, `matchMedia()` and more. |
@@ -458,7 +466,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `fetches.omg` | 680 | `fetch()`, `Request`, `Response` and their bodies. |
 | `xhr.omg` | 500 | `XMLHttpRequest`. |
 | `loader.omg` | 360 | Modules: fetching them, and the names a page gives them. |
-| `js/` | 24,600 | The JavaScript engine, eighteen files. See [JavaScript](#javascript). |
+| `js/` | 24,800 | The JavaScript engine, eighteen files. See [JavaScript](#javascript). |
 | `util.omg`, `../lib/utf8.omg` | 440 | Helpers for strings and bytes. |
 
 A page goes through them in this order, the first two steps and the last in the browser, all others in the page's process:
@@ -1245,8 +1253,8 @@ after `z`, it does not know.
 | ---- | ----- | ---------- |
 | `parse.omg` | 2,420 | From the text of a script to a tree. |
 | `compile.omg` | 2,890 | From the tree to code for the stack machine. |
-| `core.omg` | 6,520 | Values, objects, the loop that runs the code, the collector. |
-| `lib_base.omg` | 1,830 | `Object`, `Function`, `Symbol`, the errors, `JSON`, `Reflect`, `Proxy`. |
+| `core.omg` | 6,810 | Values, objects, the loop that runs the code, the collector. |
+| `lib_base.omg` | 1,940 | `Object`, `Function`, `Symbol`, the errors, `JSON`, `Reflect`, `Proxy`. |
 | `lib_array.omg`, `lib_string.omg` | 3,110 | `Array`; `String`, `Number`, `Math`. |
 | `pattern.omg` | 1,020 | Reading a regular expression, and what is wrong with it. |
 | `matcher.omg` | 1,110 | The program for one, and the machine that runs it. |
@@ -1849,13 +1857,16 @@ Chromium's answer beside them.
   scripts define, not one for a part of the page; `formStateRestoreCallback` is never called, and the
   properties that name other elements for a screen reader
   (`ariaLabelledByElements` and its like) are missing. There are
-  no documents of XML: `DOMParser` reads them as HTML. There is no
+  no documents of XML: `DOMParser` reads them as HTML, and `XMLSerializer` is missing. There is no
   `rejectionhandled` event. Requests are carried out one at a
   time while the page waits. There are no `storage` events: a page finds
   what another window has put into `localStorage`, but is not told. Windows cannot
   reach each other (`opener`).
-- **In frames**: a script cannot reach into the document of a frame, not even of its own site or an empty one
-  (`contentDocument` is `null`, `frameElement` too); sites that write into an empty frame go without. "Back" does not undo what was
+- **In frames**: a few built-in functions take no object of another page, even of the same origin, such as `setAttributeNode()` and those of
+  `crypto.subtle`. `console.log()` shows such an object by its kind only.
+  A `<canvas>` that moves to another page takes its picture along, but not its context; a custom element becomes an ordinary one there.
+  What a script puts on the window of a frame before its page has come is lost when it comes. The objects of a frame that
+  was taken out are empty; elsewhere they live on. "Back" does not undo what was
   followed inside of a frame. Ctrl+F, the list of headings and the caret of F7 are for the page around only.
   A frame that is turned shows upright, one that is enlarged is less sharp, and `filter` does not change it.
 - **AVIF pictures.** Animated GIFs and WebPs stand still. `sizes="auto"` counts
