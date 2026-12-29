@@ -1,4 +1,4 @@
-<!-- Translated from English page d597b93e. -->
+<!-- Translated from English page 04d210e5. -->
 
 # Documentos
 
@@ -51,6 +51,19 @@ escolhê-la, e pressione `Enter` para lê-la ou `Delete` para removê-la.
 Uma lista de todas as notas fica ao lado. Elas são guardadas no documento quando você o salva, e assim os
 outros também as veem.
 
+## Páginas digitalizadas
+
+Uma página digitalizada é uma imagem. A janela lê as palavras que há nela um momento depois de
+você chegar à página. Então você pode marcá-las e copiá-las, e o leitor de tela as diz. Quando
+você procura algo, todas as páginas são lidas, o que leva um ou dois segundos para cada uma.
+
+“Tornar pesquisáveis as páginas digitalizadas”, no menu “Páginas”, escreve essas palavras no
+documento, onde ninguém as vê, para que outros programas também as encontrem. Salve-o para
+mantê-las.
+
+O que é impresso é lido, o que é escrito à mão não. Em cópias ruins há erros: compare nomes e
+números com a imagem.
+
 ## Páginas
 
 `F9` mostra imagens pequenas de todas as páginas, e o menu “Páginas” tem o que se pode fazer com elas.
@@ -98,6 +111,8 @@ que mostra o endereço dele.
 Não muda o que há nas páginas. Chaves em cartões não podem ser usadas para assinar.
 
 Em um terminal, [pdftotext](../commands/pdftotext.md) escreve o texto de um documento,
-[pdfinfo](../commands/pdfinfo.md) diz o que se sabe sobre ele, e [pdftoppm](../commands/pdftoppm.md) faz
-imagens das suas páginas. [pdfunite](../commands/pdfunite.md) junta documentos, e
-[pdfseparate](../commands/pdfseparate.md) separa um.
+[pdfinfo](../commands/pdfinfo.md) diz o que se sabe sobre ele, e
+[pdftoppm](../commands/pdftoppm.md) faz imagens das suas páginas.
+[pdfunite](../commands/pdfunite.md) junta documentos, e
+[pdfseparate](../commands/pdfseparate.md) separa um. [ocr](../commands/ocr.md) lê páginas
+digitalizadas.

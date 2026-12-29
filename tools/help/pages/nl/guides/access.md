@@ -1,4 +1,4 @@
-<!-- Translated from English page 0f64cedc. -->
+<!-- Translated from English page ea59f828. -->
 
 # Zien, horen en handen
 
@@ -41,6 +41,13 @@ Op een nieuwe computer helpt de schermlezer ook bij de eerste stappen: druk op d
 - `Ctrl+Shift+H`: een lijst van de koppen; `Enter` gaat naar een ervan
 - `F7`: een cursor op de pagina, die met de pijltoetsen door de tekst gaat
 - `H`, `Shift+H`, `1` tot `6`: met de cursor, naar de volgende kop, die ervoor, de volgende van dat niveau
+
+### Brieven op papier
+
+Met een scanner leest de computer u een brief voor. Open [Scannen](../programs/scan.md), scan de
+pagina en ga er met `Tab` naartoe: de schermlezer zegt wat er staat. In
+[Documenten](../programs/documents.md) doet hij hetzelfde met pdf-bestanden die alleen uit
+afbeeldingen bestaan.
 
 ## Zonder muis
 
