@@ -125,9 +125,9 @@ display or a screen reader every day, and one reader for each language.
 - Built programs contain the path of their source, so `omg-pkg` builds in a
   fixed directory to get the same bytes. For everybody that is
   `/var/cache/omg/packages/build`. Changing `archive.pack` or
-  `tools/lib/deflate.omg` changes the hashes of newly packed archives.
+  `std/deflate/packing.omg` changes the hashes of newly packed archives.
 - The content hash in `omg.lock`, `releases/` of a list and authors' signatures is
-  that of the uncompressed archive, so `deflate.omg` may change. The order and the headers in
+  that of the uncompressed archive, so the packing may change. The order and the headers in
   `archive.packed` may not: every signature would be wrong.
 - What a new builtin can reach has to go into `BY` or `HARMLESS` in `tools/pkg/reach.omg`.
   Until then it counts as able to do anything, and `tests/pkg/parts.omg` fails.
