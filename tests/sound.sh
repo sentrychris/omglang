@@ -467,6 +467,29 @@ start_mics
 assert_eq "the choice and the volumes are still so when the server starts again" \
     $'* desk-microphone\tmuted\tDesk Microphone\n  test-headset\t150 %\tTest Headset' "$(mics_when desk)"
 at mics "$WORK/volume" mic unmute
+
+# A recording can be listened to however its program ends. said_and_there FILE: how many
+# whole seconds its head says, and whether they are there.
+said_and_there() {
+    local said there
+    said=$(od -An -tu4 -j40 -N4 "$1" | tr -d ' ')
+    there=$(($(wc -c < "$1") - 44))
+    [ "$said" -le "$there" ] && [ $((there - said)) -lt 240000 ] && echo "$((said / 192000)) seconds" || echo "$said of $there bytes"
+}
+start_at mics rec4.txt "$WORK/record" --quiet "$WORK/rec4.wav"
+p_rec4=$!
+start_at mics rec5.txt "$WORK/record" --quiet "$WORK/rec5.wav"
+p_rec5=$!
+for _ in $(seq 100); do
+    [ "$(wc -c < "$WORK/rec4.wav")" -gt 250000 ] && [ "$(wc -c < "$WORK/rec5.wav")" -gt 250000 ] && break
+    sleep 0.05
+done
+kill -KILL $p_rec4
+kill -HUP $p_rec5
+wait $p_rec4 2>/dev/null
+wait $p_rec5
+assert_eq "closing the terminal ends a recording well" "0, , 1 seconds" "$?, $(cat "$WORK/rec5.txt"), $(said_and_there "$WORK/rec5.wav")"
+assert_eq "one whose program was killed says what it has" "1 seconds" "$(said_and_there "$WORK/rec4.wav")"
 stop_sound $server
 
 # On OMG OS all who may play can open the socket. Who has logged in from elsewhere must not
@@ -481,8 +504,16 @@ if [ "$(id -u)" != 0 ] || [ ${#as_other[@]} -gt 0 ]; then
     other=$( [ "$(id -u)" = 0 ] && echo 65534 || id -u )
     assert_eq "only who sits at the computer may record" "record: only who sits at the computer may do that" \
         "$(at mics "${as_other[@]}" "$WORK/record" --time 1 - 2>&1)"
+    assert_eq "or switch the microphone off" "volume: only who sits at the computer may do that" \
+        "$(at mics "${as_other[@]}" "$WORK/volume" mic mute 2>&1)"
     mkdir "$MICS/run/login/$other"
     assert_eq "and does" "192000" "$(at mics "${as_other[@]}" "$WORK/record" --time 1 - 2>/dev/null | wc -c | tr -d ' ')"
+    at mics "${as_other[@]}" "$WORK/record" --time 20 - 2>"$WORK/rec6.txt" >/dev/null &
+    p_rec6=$!
+    for _ in $(seq 100); do [ "$(mic_on 1)" = on ] && break; sleep 0.05; done
+    rmdir "$MICS/run/login/$other"
+    wait $p_rec6
+    assert_eq "for as long as they are there" "1, record: the sound server has ended the recording" "$?, $(cat "$WORK/rec6.txt")"
 fi
 if command -v parec >/dev/null 2>&1; then
     at mics timeout -s INT 2 parecord --format=s16le --rate=48000 --channels=2 "$WORK/parecord.wav" 2>/dev/null
