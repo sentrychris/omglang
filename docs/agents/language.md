@@ -755,7 +755,7 @@ name of one of its procs.
 | `str_find(s, sub)` / `str_find(s, sub, start)` | code-point index of first occurrence of `sub` in `s` at or after `start` (negative counts from end), or `-1`. NUL-safe |
 | `string_bytes(s)` | UTF-8 bytes of `s` as a byte list |
 | `bytes_to_string(b)` | string from a byte list or list of bytes (UTF-8 not validated) |
-| `int(x)` | Int from a Float (truncates), Bool, or a decimal string. `int("0x10")` and `int(" 12 ")` are TypeError |
+| `int(x)` | Int from a Float (truncates), Bool, or a decimal string. `int("0x10")`, `int(" 12 ")` and a number that does not fit are a ValueError, `int([])` is a TypeError |
 | `float(x)` | Float from an Int or a decimal string: an optional sign, digits with an optional `.`, an optional exponent; or `inf`, `infinity`, `nan` in any case. No blanks, no `_`, no hexadecimal. Too large gives `inf`, too small `0.0` |
 | `hex(n)` | lowercase hex, no prefix; `hex(-255)` is `-ff` |
 | `binary(n)` / `binary(n, w)` | binary digits; with `w`, the low `w` two's-complement bits, zero padded |

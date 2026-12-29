@@ -349,6 +349,14 @@ function _omg_whole(r, what) {
     return BigInt(r);
 }
 
+// The Int a text spells, or null: digits with a sign or without, nothing else.
+function omg_parse_int(s) {
+    if (!/^[+-]?\d+$/.test(s)) return null;
+    if (s.length < 16) return Number(s) + 0;
+    const n = BigInt(s);
+    return n < OMG_I64_MIN || n > OMG_I64_MAX ? null : omg_int_of(n);
+}
+
 function omg_as_int(v) {
     if (typeof v === 'number' || typeof v === 'bigint') return v;
     if (typeof v === 'boolean') return v ? 1 : 0;
@@ -356,19 +364,9 @@ function omg_as_int(v) {
         return omg_raw_int(v.v);
     }
     if (typeof v === 'string') {
-        // Match Rust's Value::as_int and omg_rt.h's omg_as_int:
-        // strict integer parse, no whitespace, no junk tail.
-        if (!/^[+-]?\d+$/.test(v)) {
-            throw new OmgError('TypeError',
-                "cannot make an Int of '" + v + "'");
-        }
-        if (v.length < 16) return Number(v) + 0;
-        const n = BigInt(v);
-        if (n < OMG_I64_MIN || n > OMG_I64_MAX) {
-            throw new OmgError('TypeError',
-                "cannot make an Int of '" + v + "'");
-        }
-        return omg_int_of(n);
+        const n = omg_parse_int(v);
+        if (n === null) throw new OmgError('TypeError', "cannot make an Int of '" + v + "'");
+        return n;
     }
     throw new OmgError('TypeError', _omg_a_kind(v) + ' is not a number');
 }
@@ -679,7 +677,7 @@ function omg_emit(v) { _omg_write(omg_to_string(v)); }
 let _omg_print_raw = (s) => { process.stdout.write(s); };
 function omg_print(v) {
     if (typeof v !== 'string') {
-        omg_panic('TypeError', 'print() expects a string');
+        omg_panic('TypeError', 'print() expects a string (emit writes any value)');
     }
     _omg_print_raw(v);
 }
@@ -1303,7 +1301,7 @@ function omg_dict_get(d, key) {
     if (of instanceof Map && typeof of.get('__name__') === 'string') {
         omg_panic('KeyError', of.get('__name__') + " has no field or method '" + key + "'");
     }
-    omg_panic('KeyError', "\"Key '" + key + "' not found\"");
+    omg_panic('KeyError', "Key '" + key + "' not found");
 }
 
 // What `base.name(...)` calls with base as its first argument, or null
@@ -1358,8 +1356,20 @@ function omg_ascii(s) {
     }
     return cp;
 }
-function omg_int(v)   { return v === null ? 0 : omg_as_int(v); }
-function omg_float(v) { return v instanceof OmgFloat ? v : new OmgFloat(v === null ? 0 : omg_as_float(v)); }
+// A text is the right kind for int() and float(), and not for an operator: what it says is wrong.
+function omg_int(v) {
+    if (typeof v !== 'string') return v === null ? 0 : omg_as_int(v);
+    const n = omg_parse_int(v);
+    if (n === null) omg_panic('ValueError', "cannot make an Int of '" + v + "'");
+    return n;
+}
+function omg_float(v) {
+    if (v instanceof OmgFloat) return v;
+    if (typeof v !== 'string') return new OmgFloat(v === null ? 0 : omg_as_float(v));
+    const f = omg_parse_float(v);
+    if (f === null) omg_panic('ValueError', "cannot make a Float of '" + v + "'");
+    return new OmgFloat(f);
+}
 function omg_floor(v) {
     if (omg_is_int(v)) return v;
     if (!(v instanceof OmgFloat)) omg_panic('TypeError', 'floor() expects one number');
