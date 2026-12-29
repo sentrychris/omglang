@@ -878,7 +878,8 @@ emit shapes.area(3, 4)                # 12
 ```
 
 The imported file's top-level bindings become attributes of the alias.
-Its code runs once, where it is first imported. An import inside a proc
+Its code runs once, where an import of it is first reached: one in an `if`
+that is not taken does not count. An import inside a proc
 or a loop runs it before the statement that defines the proc or before the
 loop, not each time.
 Imports are resolved at compile time and inlined into the bytecode.

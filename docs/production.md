@@ -148,8 +148,6 @@ and of `tests/kept` do.
 | `type_of()` gives numbers | Names, as in types: `"Int"` | open |
 | `file_mtime`, `time_ms` count in ms, `file_info` has more; two ways to ask the same | One | open |
 | `0 ** -1` is `inf` and `(-8) ** 0.5` is `nan`, but `1 / 0` and `sqrt(-8)` are errors | A ZeroDivisionError and a ValueError | open |
-| A file whose first import was passed over (`if`, `try`) does not run at the next one, whose names are then not there | It runs where an import of it is first reached | open |
 | `return`, `break` and `continue` in `finally` make an error disappear | A SyntaxError, as they are in `defer` already | open |
 | `ascii("ab")` and `bytes_to_string([300])` are a TypeError, `to_bytes([300])` a ValueError | A ValueError: the kind is right | open |
-| `if false { import "nothing" }` runs, while a name that nothing declares is an error there | An error | open |
 
