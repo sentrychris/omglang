@@ -946,7 +946,7 @@ file_close(home)
 | `call_builtin(name, args)` | call a builtin by name with a list of up to 5 arguments |
 
 The builtins `co_make`, `co_run`, `co_fail`, `co_value`, `co_rest` and `co_wait` are for the standard
-library only ([decision 76](../adr/0076-tasks.md)): they may change with any version, and are in machine code only so far.
+library only ([decision 76](../adr/0076-tasks.md)): they may change with any version, and the interpreter and JavaScript do not have them yet.
 
 #### Signals and job control
 
