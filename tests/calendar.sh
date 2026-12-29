@@ -1,0 +1,115 @@
+#!/bin/bash
+# Calendars and address books (tools/calendar).
+#
+#   1. The formats iCalendar and vCard, repetitions and time zones, and events that are changed
+#      at random (tests/calendar/calendar_test.omg).
+#   2. What is on the disk, invitations and addresses (tests/calendar/invite_test.omg).
+#   3. Two computers and a server, as a server should be and with less in it
+#      (tests/calendar/sync_test.omg, server.py).
+#   4. Servers that break or do not mean well (tests/calendar/moods.omg).
+#
+# Nothing here has ever been near the account of a person. Beside this it was compared by hand
+# with other programs and tried with three other servers (tools/calendar/README.md).
+#
+# Linux only, like OMG OS programs. The server needs Python and openssl.
+
+set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+require_native_toolchain
+
+cd "$REPO_ROOT"
+
+section "Calendars and address books (tools/calendar)"
+
+if ! omg_linux; then
+    echo "  - skipped (Linux only)"
+    end_suite
+fi
+
+W="$TMPDIR_TEST/calendar"
+mkdir -p "$W/bin" "$W/home"
+export HOME="$W/home" TZ=Europe/Berlin LANG=C.UTF-8
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR OMG_CALENDARS OMG_CALENDAR_ACCOUNTS OMG_KEYS DISPLAY LC_ALL
+
+PARTS=(calendar_test invite_test sync_test moods)
+JOBS=""
+for part in "${PARTS[@]}"; do
+    ("$OMG_NATIVE" --check "tests/calendar/$part.omg" > "$W/bin/$part.check" 2>&1
+    "$OMG_NATIVE" --build "tests/calendar/$part.omg" "$W/bin/$part" > "$W/bin/$part.build" 2>&1) &
+    JOBS="$JOBS $!"
+done
+wait $JOBS
+for part in "${PARTS[@]}"; do
+    assert_eq "omg --check finds nothing wrong with $part" "" "$(cat "$W/bin/$part.check")"
+    assert_contains "$part builds" "built" "$(cat "$W/bin/$part.build")"
+done
+
+# cal_said <what> <file>: did all checks of a program pass?
+cal_said() {
+    local summary
+    summary=$(sed -n 's/^PASS \[[a-z]*\]: \([0-9]*\/[0-9]*\) checks passed$/\1/p' "$2")
+    if [ -n "$summary" ]; then pass "$1: $summary checks"; else fail "$1" "$(tail -n 20 "$2")"; fi
+}
+
+# cal_with <name> <words for the server> <command>...: runs it with a server of its own.
+# FOLDER, PORT and PASSWORD in it are filled in. What it says goes to $W/<name>.out.
+cal_with() {
+    local d="$W/$1" out="$W/$1.out" words="$2" i args=() a
+    shift 2
+    mkdir -p "$d/home"
+    mkfifo "$d/end"
+    python3 -I tests/calendar/server.py "$d" $words < "$d/end" > "$d/server" 2>&1 &
+    local server=$!
+    exec 7> "$d/end"
+    for i in $(seq 200); do [ -f "$d/port" ] && break; sleep 0.1; done
+    for a in "$@"; do
+        a="${a//FOLDER/$d}"
+        a="${a//PORT/$(cat "$d/port")}"
+        args+=("${a//PASSWORD/$(cat "$d/pw")}")
+    done
+    HOME="$d/home" timeout 120 "${args[@]}" > "$out" 2>&1
+    exec 7>&-
+    wait $server
+}
+
+"$W/bin/calendar_test" > "$W/formats.out" 2>&1 &
+JOBS="$!"
+"$W/bin/invite_test" > "$W/invite.out" 2>&1 &
+JOBS="$JOBS $!"
+if command -v python3 > /dev/null && command -v openssl > /dev/null; then
+    # what a server can do, and what it cannot
+    KINDS=("" "--without sync" "--without etag" "--without mark,digest" "--without sync,multiget,mark" "--mood pieces" "--mood old" "--mood stale" "--without etag,sync,mark,multiget,digest")
+    for i in "${!KINDS[@]}"; do
+        (cal_with "usual$i" "${KINDS[$i]}" "$W/bin/sync_test" FOLDER/w http://localhost:PORT/ ada PASSWORD
+        cal_with "random$i" "${KINDS[$i]}" "$W/bin/sync_test" FOLDER/w http://localhost:PORT/ ada PASSWORD --random "$((i + 1))" 100) &
+        JOBS="$JOBS $!"
+    done
+    MOODS=(garbage entities deep huge cut silent circle away wrong page names busy full)
+    for mood in "${MOODS[@]}"; do
+        cal_with "$mood" "--mood $mood" "$W/bin/moods" "$mood" FOLDER PORT &
+        JOBS="$JOBS $!"
+    done
+    cal_with good "" "$W/bin/moods" "" FOLDER PORT &
+    JOBS="$JOBS $!"
+    cal_with secure "--tls" "$W/bin/moods" "" FOLDER PORT &
+    JOBS="$JOBS $!"
+    cal_with open "--tls --mood open" "$W/bin/moods" open FOLDER PORT &
+    JOBS="$JOBS $!"
+fi
+wait $JOBS
+
+cal_said "iCalendar, vCard, repetitions, time zones, and events changed at random" "$W/formats.out"
+cal_said "on the disk, addresses, invitations, times in words" "$W/invite.out"
+if [ -z "${KINDS+x}" ]; then
+    echo "  - the rest is skipped (it needs python3 and openssl)"
+    end_suite
+fi
+for i in "${!KINDS[@]}"; do
+    cal_said "two computers and a server${KINDS[$i]:+ (${KINDS[$i]#--})}" "$W/usual$i.out"
+    cal_said "  the same at random" "$W/random$i.out"
+done
+for mood in "${MOODS[@]}" open; do cal_said "a server that breaks or does not mean well ($mood)" "$W/$mood.out"; done
+cal_said "an account on a server" "$W/good.out"
+cal_said "the same with TLS, and a certificate that nobody vouches for" "$W/secure.out"
+
+end_suite

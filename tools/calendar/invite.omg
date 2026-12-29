@@ -1,0 +1,380 @@
+;;;omg
+
+# tools/calendar/invite.omg: invitations by mail (iTIP and iMIP, RFC 5546 and 6047)
+#
+#     alloc v := invite.look(text, "REQUEST", {from: "bo@example.org", me: ["ada@example.org"]})
+#     v.kind, v.title, v.when, v.place       # what there is to show; none: nothing of the sort
+#     if v.asks { ... }                      # buttons for yes, maybe and no
+#     alloc a := invite.answer(v, "yes", "") # in the calendar now; and the mail to send, or none
+#     if v.takes { invite.take(v) }          # a time that was called off, or somebody's answer
+#
+# and for whoever invites others:
+#
+#     cal := invite.with_guests(cal, [{name, address}], me)
+#     invite.request(cal, before)            # the mails to send: [{to, subject, words, ics, method}]
+#
+# A mail can come from anybody and say anything. Nothing goes into a calendar before somebody
+# has pushed a button. What is there already is only changed by the one who has it from: an
+# invitation with the number of another event of yours is refused, and so is calling off what
+# somebody else has planned. Reminders, and files that are not on the web, are left out.
+
+import "../lang/say.omg" as say
+import "event.omg" as event
+import "ical.omg" as ical
+import "lines.omg" as lines
+import "store.omg" as store
+import "when.omg" as when
+import "zone.omg" as zone
+import "std/list" as lists
+import "std/str" as str
+
+alloc LARGEST := 1 << 20
+alloc STATES := {yes: "ACCEPTED", maybe: "TENTATIVE", no: "DECLINED"}
+alloc USUAL_BEFORE := 900              # seconds: a reminder for what somebody says yes to
+
+# --- texts and addresses of others -----------------------------------------------------------
+
+# Without what is not seen and what turns the letters around.
+proc plain(text, most) {
+    alloc out := []
+    for c in text[:most] {
+        alloc n := ascii(c)
+        if n == 10 { append(out, c) continue }
+        if n < 32 or n >= 127 and n < 160 or n == 0xAD or n >= 0x200B and n <= 0x200F or n >= 0x2028 and n <= 0x202E or n >= 0x2060 and n <= 0x206F or n == 0xFEFF { continue }
+        append(out, c)
+    }
+    return str.trim(list_join(out, ""))
+}
+proc one_line(text, most) { return str.replace_all(plain(text, most), "\n", " ") }
+
+# "mailto:Ada@Example.org" -> "ada@example.org", or "" for what is no address for mail.
+proc address_of(value) {
+    alloc a := str.trim(value)
+    if str.to_lower(a[:7]) == "mailto:" { a := a[7:] }
+    if not str.contains(a, "@") or length(a) > 254 { return "" }
+    for c in a { if c <= " " or c in "<>,;\"\\" or ascii(c) == 127 { return "" } }
+    return str.to_lower(a)
+}
+# Whom a line ORGANIZER or ATTENDEE names: {name, address, state}
+proc person(l) {
+    alloc address := address_of(l.value)
+    if address == "" { address := address_of(lines.param(l, "EMAIL", "")) }
+    alloc state := str.to_upper(lines.param(l, "PARTSTAT", ""))
+    alloc said := "open"
+    for k, v in STATES { if v == state { said := k } }
+    return {name: one_line(lines.param(l, "CN", ""), 200), address: address, state: said}
+}
+proc organizer(c) {
+    alloc l := ical.first(c, "ORGANIZER")
+    return l == none ? none : person(l)
+}
+proc guests(c) { return [p for p in [person(l) for l in ical.all(c, "ATTENDEE")] if p.address != ""] }
+
+proc mail_line(name, person_, params) {
+    alloc all := {**params}
+    if person_.name != "" and person_.name != person_.address { all.CN := [person_.name] }
+    return lines.with(name, all, "mailto:" + person_.address)
+}
+
+# --- what comes ------------------------------------------------------------------------------
+
+# In which shelf something is: [shelf, item], or none.
+proc there(uid) {
+    if uid == "" { return none }
+    for s in store.all("calendars") {
+        s.look()
+        alloc i := s.by_uid(uid)
+        if i != none and i.event != none { return [s, i] }
+    }
+    return none
+}
+
+# How new a version is: [SEQUENCE, DTSTAMP]
+proc age(c) { return [event.version(c), ical.value(c, "DTSTAMP", "")] }
+proc older(a, b) { return a[0] != b[0] ? a[0] < b[0] : a[1] < b[1] }
+
+# `who` has `from`, the address that the mail came from, and `me`, all of the user. Returns none
+# when there is no event in it. The rest is for the window:
+#     kind        "request", "cancel", "reply", or "publish" for one that nobody has to answer
+#     title, when, repeats, place, notes, organizer, guests
+#     mine        what the user has said to it: "yes", "maybe", "no" or "open"
+#     asks        are there questions to answer?
+#     takes       can it be taken into the calendar without an answer?
+#     says        sentences about it, for example that it was changed since
+proc look(text, method, who) {
+    if length(text) > LARGEST { return none }
+    alloc cal := none
+    for c in ical.read(text) { if c.name == "VCALENDAR" and cal == none { cal := c } }
+    if cal == none { return none }
+    alloc events := [c for c in cal.kids if c.name == "VEVENT"]
+    if length(events) == 0 { return none }
+    alloc c := events[0]
+    for x in events { if not ical.has(x, "RECURRENCE-ID") { c := x break } }
+    alloc uid := ical.value(c, "UID", "")
+    # one file, one event: nothing else can hide behind it
+    cal.kids := [k for k in cal.kids if k.name == "VTIMEZONE" or k.name == "VEVENT" and ical.value(k, "UID", "") == uid]
+    alloc e := event.open(cal)
+    if e == none { return none }
+    alloc id := ical.at(c, "RECURRENCE-ID", e.zones)
+    alloc o := id != none ? event.at_id(e, id) : e.main != none ? event.time_of(e, c, e.start, e.start, e.long, none) : none
+    if o == none { return none }
+    alloc said := method != "" ? str.to_upper(method) : str.to_upper(ical.value(cal, "METHOD", "PUBLISH"))
+    alloc kind := said == "REQUEST" ? "request" : said == "CANCEL" ? "cancel" : said == "REPLY" ? "reply" : "publish"
+    if said in ["COUNTER", "REFRESH", "DECLINECOUNTER"] { return none }
+    alloc me := [str.to_lower(str.trim(a)) for a in who.me]
+    alloc from := has_key(who, "from") ? address_of(who.from) : ""
+    alloc by := organizer(c)
+    alloc v := {
+        kind: kind, cal: cal, c: c, o: o, id: id, uid: uid, me: me, from: from,
+        title: one_line(event.title(c), 300), when: when.span(o.start, o.end), start: o.from, end: o.to,
+        repeats: id == none ? when.rule(ical.value(c, "RRULE", ""), o.start) : "",
+        place: one_line(ical.words(c, "LOCATION", ""), 300), notes: plain(ical.words(c, "DESCRIPTION", ""), 5000),
+        organizer: by, guests: guests(c)[:200], mine: "open", asks: false, takes: false, says: []
+    }
+    if v.title == "" { v.title := say.of("An event without a name") }
+    if uid == "" { return kind == "publish" ? {**v, takes: true} : none }
+
+    alloc have := there(uid)
+    alloc known := have == none ? none : stored(have[1].event, id, e.zones)
+    alloc owner := known == none ? none : organizer(known) ?? (have[1].event.main == none ? none : organizer(have[1].event.main))
+    alloc theirs := owner != none and by != none and owner.address == by.address
+    if known != none { for g in guests(known) { if g.address in me { v.mine := g.state } } }
+
+    match kind {
+        case "request" {
+            if by == none or by.address == "" { return {**v, kind: "publish", takes: have == none, says: have == none ? [] : [say.of("It is in your calendar already.")]} }
+            if by.address in me { append(v.says, say.of("This is your own invitation.")) return v }
+            if have != none and not theirs { append(v.says, say.of("It has the number of another event in your calendar, which is not from this person. It is left alone.")) return v }
+            if known != none and older(age(c), age(known)) { append(v.says, say.of("This is an old version. Your calendar has a newer one.")) return v }
+            if from != "" and from != by.address { append(v.says, say.fill("The mail comes from {1}, but the invitation is from {2}.", [from, by.address])) }
+            if known != none and older(age(known), age(c)) and v.mine != "open" and changed(have[1].event, known, c, o) {
+                append(v.says, say.of("It was changed since you have answered."))
+                v.mine := "open"
+            }
+            v.asks := true
+        }
+        case "cancel" {
+            if have == none or known == none { append(v.says, say.of("It was called off. It is not in your calendar.")) return v }
+            if not theirs { append(v.says, say.of("It has the number of another event in your calendar, which is not from this person. It is left alone.")) return v }
+            if from != "" and from != owner.address { append(v.says, say.fill("The mail comes from {1}, but the invitation is from {2}.", [from, owner.address])) }
+            append(v.says, say.of("It was called off."))
+            v.takes := true
+        }
+        case "reply" {
+            alloc g := length(v.guests) > 0 ? v.guests[0] : none
+            if g == none { return none }
+            alloc name := g.name == "" ? g.address : g.name
+            append(v.says, g.state == "yes" ? say.fill("{1} is coming.", [name]) : g.state == "no" ? say.fill("{1} is not coming.", [name]) : g.state == "maybe" ? say.fill("{1} may be coming.", [name]) : say.fill("{1} has not decided yet.", [name]))
+            if from != "" and from != g.address { append(v.says, say.fill("The mail comes from {1}, but the answer is from {2}.", [from, g.address])) }
+            if known == none or owner == none or not (owner.address in me) { append(v.says, say.of("It is not in your calendar.")) return v }
+            alloc old := [x for x in guests(known) if x.address == g.address]
+            # somebody who was not invited can say what they like
+            if old == [] { append(v.says, say.of("This person was not invited.")) return v }
+            v.takes := old[0].state != g.state
+        }
+        else {
+            v.takes := have == none
+            if have != none { append(v.says, say.of("It is in your calendar already.")) }
+        }
+    }
+    return v
+}
+
+# The part of a stored event that is meant, or the main one that gives it.
+proc stored(e, id, zones) {
+    if id != none { for x in e.others { if x.ms == ical.moment(id) { return x.c } } }
+    return e.main ?? (length(e.others) > 0 ? e.others[0].c : none)
+}
+# Is it another time or place than what was answered?
+proc changed(e, known, c, o) {
+    alloc was := none
+    for x in e.others { if x.c == known { was := x.start } }
+    if was == none { was := e.start }
+    return ical.moment(was) != o.from or ical.value(known, "RRULE", "") != ical.value(c, "RRULE", "") or ical.words(known, "LOCATION", "") != ical.words(c, "LOCATION", "")
+}
+
+# What of a stranger's event goes into a calendar.
+proc cleaned(c, before) {
+    alloc own := ical.copy(c)
+    own.kids := []
+    own.props := [l for l in own.props if l.name != "ATTACH" or str.starts_with(str.to_lower(l.value), "https://") or str.starts_with(str.to_lower(l.value), "http://")]
+    if before != none { event.set_before(own, [before]) }
+    return own
+}
+
+# Puts it into a calendar with this answer ("yes", "maybe" or "no"), and returns the mail that
+# tells the one who has invited: {to: [{name, address}], subject, words, ics, method}. `account`
+# is the address to answer from when nobody of the invited is known as the user, "" for the first.
+proc answer(v, state, account) {
+    if not v.asks { raise("ValueError", "nobody asks") }
+    alloc mine := none
+    for g in v.guests { if mine == none and g.address in v.me { mine := g } }
+    # invited through a list, or under another address
+    if mine == none { mine := {name: "", address: address_of(account) == "" ? v.me[0] : address_of(account), state: "open"} }
+    alloc have := there(v.uid)
+    alloc shelf := have != none ? have[0] : store.usual("calendars", say.of("Calendar"))
+    alloc outside := shelf.account != ""
+
+    proc reminder(c) {
+        # what the user has set for it stays
+        if have != none { alloc old := stored(have[1].event, v.id, none) if old != none { alloc b := event.before_of(old) return length(b) > 0 ? b[0] : none } }
+        return state == "no" or v.o.start.day ? none : USUAL_BEFORE
+    }
+    proc answered(c) {
+        alloc own := cleaned(c, reminder(c))
+        alloc found := false
+        own.props := [l.name == "ATTENDEE" and person(l).address == mine.address ? {**l, params: {**{k: x for k, x in l.params if k != "RSVP"}, PARTSTAT: [STATES[state]]}} : l for l in own.props]
+        for g in guests(own) { if g.address == mine.address { found := true } }
+        if not found { append(own.props, mail_line("ATTENDEE", mine, {PARTSTAT: [STATES[state]]})) }
+        # the server would send an answer of its own beside ours (RFC 6638)
+        if outside { own.props := [l.name == "ORGANIZER" ? {**l, params: {**l.params, "SCHEDULE-AGENT": ["CLIENT"]}} : l for l in own.props] }
+        if state == "no" { ical.set(own, "TRANSP", lines.line("TRANSP", "TRANSPARENT")) }
+        return own
+    }
+    alloc new := [answered(k) for k in v.cal.kids if k.name == "VEVENT"]
+    if have == none {
+        if state != "no" {
+            alloc cal := event.empty_calendar()
+            cal.kids := [*[k for k in v.cal.kids if k.name == "VTIMEZONE"], *new]
+            shelf.put("", ical.write(ical.add_zones(cal)))
+        }
+    } else {
+        alloc cal := ical.copy(have[1].cal)
+        put_in(cal, new, have[1].event.zones, ical.zones_of(v.cal), v.id == none)
+        for k in v.cal.kids { if k.name == "VTIMEZONE" and not has_key(have[1].event.zones, ical.value(k, "TZID", "")) { append(cal.kids, k) } }
+        shelf.put_over(have[1].name, have[1].text, ical.write(ical.add_zones(cal)))
+    }
+    v.mine := state
+    return letter(v, mine, state)
+}
+# Puts the events in place of those that they are a new version of. With `whole` they are all
+# there is.
+proc put_in(cal, new, old_zones, zones, whole) {
+    alloc ids := [ms_of(c, zones) for c in new]
+    cal.kids := [*[k for k in cal.kids if k.name != "VEVENT" or not whole and not (ms_of(k, old_zones) in ids)], *new]
+    return cal
+}
+proc ms_of(c, zones) {
+    alloc id := ical.at(c, "RECURRENCE-ID", zones)
+    return id == none ? 0 : ical.moment(id)
+}
+
+proc letter(v, mine, state) {
+    if v.organizer.address == "" { return none }
+    alloc c := ical.component("VEVENT")
+    for l in v.c.props { if l.name in ["UID", "SEQUENCE", "RECURRENCE-ID", "DTSTART", "DTEND", "DURATION", "SUMMARY", "ORGANIZER"] { append(c.props, l) } }
+    ical.set(c, "DTSTAMP", lines.line("DTSTAMP", ical.utc(time_ms())))
+    append(c.props, mail_line("ATTENDEE", mine, {PARTSTAT: [STATES[state]]}))
+    alloc cal := event.empty_calendar()
+    append(cal.props, lines.line("METHOD", "REPLY"))
+    cal.kids := [*[k for k in v.cal.kids if k.name == "VTIMEZONE"], c]
+    alloc subject := state == "yes" ? say.fill("Yes: {1}", [v.title]) : state == "no" ? say.fill("No: {1}", [v.title]) : say.fill("Maybe: {1}", [v.title])
+    alloc words := state == "yes" ? say.of("I am coming.") : state == "no" ? say.of("I am not coming.") : say.of("I may be coming.")
+    return {to: [{name: v.organizer.name, address: v.organizer.address}], subject: subject, words: f"{words}\n\n{v.title}\n{v.when}", ics: ical.write(ical.add_zones(cal)), method: "REPLY"}
+}
+
+# What needs no answer: a published event, one that is called off, or somebody's answer.
+proc take(v) {
+    if not v.takes { raise("ValueError", "there is nothing to take") }
+    if v.kind == "publish" {
+        alloc cal := event.empty_calendar()
+        cal.kids := [k.name == "VEVENT" ? cleaned(k, v.o.start.day ? none : USUAL_BEFORE) : k for k in v.cal.kids]
+        for k in cal.kids { if k.name == "VEVENT" and ical.value(k, "UID", "") == "" { ical.set(k, "UID", lines.line("UID", event.new_uid())) } }
+        store.usual("calendars", say.of("Calendar")).put("", ical.write(ical.add_zones(cal)))
+        v.takes := false
+        return none
+    }
+    alloc [s, i] := there(v.uid)
+    alloc said := ""
+    if v.kind == "cancel" {
+        if v.id == none {
+            s.remove(i.name)
+            v.takes := false
+            return none
+        }
+        alloc cal := event.remove_one(i.event, v.id)
+        if cal == none {
+            s.remove(i.name)
+            v.takes := false
+            return none
+        }
+        said := ical.write(cal)
+    } else {
+        alloc g := v.guests[0]
+        alloc cal := ical.copy(i.cal)
+        for c in cal.kids {
+            if c.name != "VEVENT" or v.id != none and ms_of(c, i.event.zones) != ical.moment(v.id) and ical.has(c, "RECURRENCE-ID") { continue }
+            c.props := [l.name == "ATTENDEE" and person(l).address == g.address ? {**l, params: {**{k: x for k, x in l.params if k != "RSVP"}, PARTSTAT: [STATES[g.state]]}} : l for l in c.props]
+        }
+        said := ical.write(cal)
+    }
+    s.put_over(i.name, i.text, said)
+    v.takes := false
+    return none
+}
+
+# --- inviting others -------------------------------------------------------------------------
+
+# The calendar with these guests, `me` as the one who invites: {name, address}. Those who have
+# answered keep their answers.
+proc with_guests(cal, list, me, outside) {
+    alloc out := ical.copy(cal)
+    for c in out.kids {
+        if c.name != "VEVENT" { continue }
+        alloc old := {}
+        for l in ical.all(c, "ATTENDEE") { old[person(l).address] := l }
+        ical.drop(c, "ATTENDEE")
+        ical.drop(c, "ORGANIZER")
+        if list == [] { continue }
+        append(c.props, mail_line("ORGANIZER", me, outside ? {"SCHEDULE-AGENT": ["CLIENT"]} : {}))
+        for g in list { append(c.props, has_key(old, str.to_lower(g.address)) ? old[str.to_lower(g.address)] : mail_line("ATTENDEE", {name: g.name, address: str.to_lower(g.address)}, {ROLE: ["REQ-PARTICIPANT"], PARTSTAT: ["NEEDS-ACTION"], RSVP: ["TRUE"]})) }
+    }
+    return out
+}
+
+proc main_of(cal) {
+    for c in cal.kids { if c.name == "VEVENT" and not ical.has(c, "RECURRENCE-ID") { return c } }
+    for c in cal.kids { if c.name == "VEVENT" { return c } }
+    return none
+}
+
+# The mails after an event was made or changed: to all who are invited, and to those who are not
+# any more. `now` or `before` is none when it was taken away, or is new.
+proc request(now, before) {
+    alloc out := []
+    alloc c := now == none ? none : main_of(now)
+    alloc old := before == none ? none : main_of(before)
+    alloc invited := c == none ? [] : guests(c)
+    alloc gone := old == none ? [] : [g for g in guests(old) if not (g.address in [x.address for x in invited])]
+    if invited != [] { append(out, mail_to(now, c, invited, "REQUEST")) }
+    if gone != [] { append(out, mail_to(before, old, gone, "CANCEL")) }
+    return out
+}
+proc mail_to(cal, c, people, method) {
+    alloc sent := ical.copy(cal)
+    ical.set(sent, "METHOD", lines.line("METHOD", method))
+    for k in sent.kids {
+        if k.name != "VEVENT" { continue }
+        # reminders are ours alone, and the word to the server is none for others
+        k.kids := []
+        k.props := [l.name in ["ORGANIZER", "ATTENDEE"] ? {**l, params: {n: x for n, x in l.params if n != "SCHEDULE-AGENT" and n != "SCHEDULE-STATUS"}} : l for l in k.props if l.name != "CLASS"]
+        if method == "CANCEL" {
+            ical.set(k, "STATUS", lines.line("STATUS", "CANCELLED"))
+            ical.set(k, "SEQUENCE", lines.line("SEQUENCE", f"{event.version(k) + 1}"))
+            ical.drop(k, "ATTENDEE")
+            for g in people { append(k.props, mail_line("ATTENDEE", g, {})) }
+        }
+    }
+    alloc e := event.open(cal)
+    alloc start := e.main != none ? e.start : e.others[0].start
+    alloc long := e.main != none ? e.long : e.others[0].long
+    alloc title := event.title(c)
+    alloc words := [title, when.span(start, ical.later(start, long))]
+    alloc again := when.rule(ical.value(c, "RRULE", ""), start)
+    for more in [again, ical.words(c, "LOCATION", ""), ical.words(c, "DESCRIPTION", "")] { if more != "" { append(words, more) } }
+    return {
+        to: [{name: p.name, address: p.address} for p in people],
+        subject: method == "CANCEL" ? say.fill("Called off: {1}", [title]) : say.fill("Invitation: {1}", [title]),
+        words: list_join(words, "\n"), ics: ical.write(ical.add_zones(sent)), method: method
+    }
+}
