@@ -48,7 +48,7 @@ if command -v qemu-system-x86_64 >/dev/null 2>&1; then
     QPID=$!; exec 9> "$MON"
     typ() { local c; for c in $(echo "$1" | sed 's/./& /g'); do echo "sendkey $c 20" >&9; sleep 0.04; done; echo "sendkey ret 20" >&9; }
     waitfor() { local i; for ((i=0;i<$2;i++)); do grep -aq "$1" "$LOG" && return 0; grep -aq '^\[PANIC\]' "$LOG" && return 1; kill -0 "$QPID" 2>/dev/null || return 1; sleep 0.1; done; }
-    waitfor 'omg@bare:/\$' 1500
+    waitfor 'Console ready' 1500; sleep 0.5
     typ mem; sleep 2
     typ osbench; waitfor 'osbench done' 2000; sleep 0.3
     typ netbench; waitfor 'net done' 2000; sleep 0.3
