@@ -28,7 +28,7 @@ tools/
 ├── browser/     a web browser: HTTP, TLS, HTML, CSS, layout, fonts, pictures
 ├── draw/        the drawing library: fonts, shapes, pictures, and the fonts that come with OMG
 ├── ui/          the toolkit: buttons, text fields, lists, menus, dialogs, and a gallery of them
-├── apps/        desktop applications: a text editor, a terminal, a system monitor, a log viewer, what takes room on a disk, a picture viewer, a calculator, installing programs
+├── apps/        desktop applications: a text editor, a terminal, a system monitor, a log viewer, what takes room on a disk, a picture viewer, a calculator, a word processor, installing programs
 ├── backup/      omg-backup: older versions of files on a USB stick
 ├── print/       printing: lp and its friends, a window that shows the pages, a queue
 ├── mail/        a mail program with a window, and the command mail
