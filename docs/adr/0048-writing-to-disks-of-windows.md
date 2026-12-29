@@ -1,7 +1,7 @@
 # 48. Disks of Windows can be changed, when somebody asks for it
 
 Accepted, December 2026. It changes a point of [decision 30](0030-filesystems-as-programs.md),
-which left writing out.
+which left writing out. [Decision 52](0052-writing-to-disks-of-linux.md) is about disks of Linux.
 
 ## Context
 
