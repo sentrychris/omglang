@@ -2197,7 +2197,7 @@ function omg_file_rename(old_path, new_path) {
         omg_panic('FileError.Unsupported', 'file_rename() requires file I/O (node-only)');
     }
     try { (_omg_on_windows ? _omg_windows_rename : _omg_fs.renameSync)(old_path, new_path); }
-    catch (e) { _omg_refused('FileError', "cannot rename '" + old_path + "'", _omg_place_why(new_path, e)); }
+    catch (e) { _omg_refused('FileError', "cannot rename '" + old_path + "' to '" + new_path + "'", _omg_place_why(new_path, e)); }
     return null;
 }
 
