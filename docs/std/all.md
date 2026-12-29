@@ -221,6 +221,34 @@ Bytes as text (hex, Base64), and numbers in files and packets. [More](bytes.md)
 - [`bytes.find(haystack: List | String, needle: List | String, start: Int): Int`](bytes.md#find): Where `needle` begins in `haystack`, from `start` on: an index, or -1.
 - [`bytes.xor(a: List | String, b: List | String): List`](bytes.md#xor): Each byte of `a` with one of `b` in turn, by exclusive or: doing it twice gives `a` again.
 
+## std/unicode
+
+Letters of all scripts. [More](unicode.md)
+
+- [`unicode.upper(s: String, language: String := ""): String`](unicode.md#upper): The text in capital letters.
+- [`unicode.lower(s: String, language: String := ""): String`](unicode.md#lower): The text in small letters.
+- [`unicode.title(s: String, language: String := ""): String`](unicode.md#title): The text with a capital letter at the beginning of each word, and small ones behind it.
+- [`unicode.fold(s: String, language: String := ""): String`](unicode.md#fold): The text in a form for comparing it with others when capital and small letters are to be the same.
+- [`unicode.normalize(s: String, form: String := "NFC"): String`](unicode.md#normalize): The text in a normal form, so that texts which look the same and mean the same are the same:
+- [`unicode.is_normal(s: String, form: String := "NFC"): Bool`](unicode.md#is_normal): Whether the text has this form already.
+- [`unicode.strip_marks(s: String): String`](unicode.md#strip_marks): The text without the marks on its letters, for file names, addresses and simple searches.
+- [`unicode.category(c: String | Int): String`](unicode.md#category): The category of a character, as the two letters that Unicode has for it.
+- [`unicode.is_letter(s: String | Int): Bool`](unicode.md#is_letter): Whether there is something in the text and all of it is letters, of any script.
+- [`unicode.is_upper(s: String | Int): Bool`](unicode.md#is_upper): Whether all of it is capital letters.
+- [`unicode.is_lower(s: String | Int): Bool`](unicode.md#is_lower): Whether all of it is small letters.
+- [`unicode.is_mark(s: String | Int): Bool`](unicode.md#is_mark): Whether all of it is marks, which stand on, below or in the letter before them.
+- [`unicode.is_number(s: String | Int): Bool`](unicode.md#is_number): Whether all of it is numbers: digits of any script, and characters such as "½" and "Ⅷ".
+- [`unicode.is_punctuation(s: String | Int): Bool`](unicode.md#is_punctuation): Whether all of it is punctuation.
+- [`unicode.is_symbol(s: String | Int): Bool`](unicode.md#is_symbol): Whether all of it is symbols: of mathematics, of money, pictures and others.
+- [`unicode.is_space(s: String | Int): Bool`](unicode.md#is_space): Whether all of it is white space: spaces of any width, tabs and the ends of lines.
+- [`unicode.digit(c: String | Int): Int?`](unicode.md#digit): The value of a digit, 0 to 9, in any script that writes numbers with ten digits, or none for a character that is no such digit.
+- [`unicode.graphemes(s: String): [String]`](unicode.md#graphemes): The text as a list of what people see as one character, each with all that belongs to it: marks, the parts of an emoji, the two letters that make a flag, the letters of a Korean syllable.
+- [`unicode.words(s: String, all: Bool := false): [String]`](unicode.md#words): The words of a text, by the rules of Unicode's annex 29.
+- [`unicode.width(s: String): Int`](unicode.md#width): How many cells of a terminal the text takes.
+- [`unicode.compare(a: String, b: String, options: Dict := {}): Int`](unicode.md#compare): Which of two texts comes first in a list for people: -1 for a, 1 for b, 0 when they are equal.
+- [`unicode.sort_key(s: String, options: Dict := {}): String`](unicode.md#sort_key): A text that says where s belongs in that order: for two keys that were made with the same options, < and == say what compare() says of the texts.
+- [`unicode.sort(items: List, options: Dict := {}): List`](unicode.md#sort): A new list with the same items in the order of compare().
+
 ## std/files
 
 Reading and writing files, and folders with everything in them. [More](files.md)
