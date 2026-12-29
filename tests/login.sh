@@ -54,6 +54,7 @@ assert_eq "all programs build" "" "$(
     lg_build piped tests/login/piped.omg &
     lg_build admin tools/unix/admin.omg &
     lg_build passwd tools/unix/passwd.omg &
+    lg_build omg-keys tools/keys/keys.omg &
     lg_build omg-login tools/login/login.omg &
     lg_build omg-greeter tools/login/greeter.omg &
     lg_build omg-desktop tools/desktop/server/server.omg &
@@ -121,6 +122,8 @@ echo "$name \$n: \$USER \$HOME \$XDG_RUNTIME_DIR \$DISPLAY \$XAUTHORITY \$PWD"
 exec "$LG/bin/asker" "tests/login/$name-\$n.txt"
 EOF
 done
+
+cp "$LG/bin/omg-keys" "$LG/service/bin/"
 
 # It is started for somebody who has not said their password, and gets no words of theirs.
 lg_wrapper "$LG/service" omg-sticks <<EOF
