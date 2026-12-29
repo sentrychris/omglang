@@ -142,6 +142,7 @@ sudo ./omg-usb-printers             # on another Linux, when no ipp-usb runs the
 | [`lib/printer.omg`](lib/printer.omg) | What a printer can do, what is wrong with it, how a job is asked for |
 | [`lib/find.omg`](lib/find.omg), [`lib/known.omg`](lib/known.omg), [`lib/choose.omg`](lib/choose.omg) | Printers in the network and on USB, those written down, and which one is meant |
 | [`lib/queue.omg`](lib/queue.omg) | The queue and the sender |
+| [`lib/trust.omg`](lib/trust.omg), [`lib/doubt.omg`](lib/doubt.omg) | Certificates that printers and scanners have signed themselves, and what a window asks when one has changed |
 | [`lib/files.omg`](lib/files.omg), [`lib/pages.omg`](lib/pages.omg), [`lib/book.omg`](lib/book.omg), [`lib/testpage.omg`](lib/testpage.omg) | Files become pages; `book.omg` those of a PDF file |
 | [`lib/paper.omg`](lib/paper.omg), [`lib/raster.omg`](lib/raster.omg), [`lib/pdf.omg`](lib/pdf.omg), [`lib/make.omg`](lib/make.omg) | Pages become what printers take |
 | [`lib/task.omg`](lib/task.omg) | Work in a second process, while the window goes on |
@@ -157,9 +158,12 @@ sudo ./omg-usb-printers             # on another Linux, when no ipp-usb runs the
 - Printers on USB were only tried with some that do not exist: `tests/print/printer.omg` and
   `ippeveprinter` behind an imitated cable that is odd in seventeen ways. One that needs a
   driver is not even listed there.
-- Printers that want a password, or that only speak TLS (`ipps:`) with a certificate that
-  nobody has signed, do not work. A document goes through the network unencrypted, as with
-  most printers at home.
+- Printers that want a password do not work: a job may wait until nobody is there to ask.
+- One that is found with and without TLS is used without it, because the TLS of many printers is
+  too old for us. Then a document goes through the network unencrypted, as with most printers
+  at home. An address with `ipps://` changes that. No authority signs certificates for printers, so
+  the first one is believed and written down, and no other one after that
+  ([`lib/trust.omg`](lib/trust.omg)); `printers trust NAME` or a dialog takes a new one.
 - What a PDF file says about who may print it is not looked at.
 - Printers of others, such as one behind this computer, are not shared.
 - Windows has no `omg-print`: "Print..." is grey there.
