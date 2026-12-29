@@ -1476,6 +1476,10 @@ proc main() {
         } except e {
             emit err_kind(e)
         }
+        # A kind of the program's own, however long, comes out as it was.
+        alloc cbown := ffi.callback("i32:i32", proc(x) { raise("Own.KindWithANameThatIsLongerThanSixtyThreeLettersBecauseThatWasOnceTheMost", "text: " + x) })
+        try { cthrow(cbown.ptr, 1) } except e: Own { emit e }
+        cbown.free()
         # Runtime remains completely healthy after caught callback exceptions!
         emit cthrow(cbboom.ptr, 9)
     } finally {
@@ -1521,6 +1525,7 @@ hi:omg
 110
 RuntimeError
 ZeroDivisionError
+Own.KindWithANameThatIsLongerThanSixtyThreeLettersBecauseThatWasOnceTheMost: text: 1
 118" "$FFI_CBLIB_PATH"
     fi
 else
