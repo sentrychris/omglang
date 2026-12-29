@@ -7,7 +7,8 @@
 # read or written; a write returns when they are on the medium. While something
 # in it is mounted, writing is refused with EBUSY. That is asked again for every
 # write, so a program cannot damage the running system or a stick in use, however
-# long ago it opened the disk.
+# long ago it opened the disk. Only the program that looks after a volume itself
+# (fuse.omg) writes to that one. It says with fsync when that has to be on the medium.
 #
 # When a program closes a stick that it has written to, the stick is looked at as if it
 # had just been plugged in (mount_look_at): somebody may have formatted it.
@@ -19,7 +20,9 @@ alloc BF_LBA           := 16
 alloc BF_SECTORS       := 24
 alloc BF_NR            := 32              # of the partition, or 0
 alloc BF_WROTE         := 40              # something has been written
-alloc BF_SIZE          := 48
+alloc BF_LATE          := 48              # and is not on the medium yet for sure,
+alloc BF_MARK          := 56              # since disk_mark_on said this
+alloc BF_SIZE          := 64
 
 alloc DEV_BLOCK        := 1 << 20         # plus the disk's place in the table, and a partition
 alloc DEV_BLOCK_NR     := 10              # bits for that
@@ -164,6 +167,27 @@ proc block_busy(b, lba, sectors) {
     return mount_overlaps(d, lba, sectors) != 0 or crypt_overlaps(d, lba, sectors) != 0
 }
 
+# Whether these sectors are in the volume that program p looks after. Called with the lock.
+proc block_is_own(p, b, lba, sectors) {
+    alloc v := fuse_volume_of(p)
+    if v == 0 {
+        return 0
+    }
+    return __peek64(v + V_DISK) == __peek64(b + BF_DISK) and lba >= __peek64(v + V_LBA) and lba + sectors <= __peek64(v + V_LBA) + __peek64(v + V_SECTORS)
+}
+
+# What was written without waiting for the medium is there after this. Returns 0 or an error.
+proc block_flush(b) {
+    if __peek64(b + BF_LATE) == 0 {
+        return 0
+    }
+    __poke64(b + BF_LATE, 0)
+    if block_gone(b) != 0 or disk_flush_on(__peek64(b + BF_DISK), __peek64(b + BF_MARK)) == 0 {
+        return 0 - EIO
+    }
+    return 0
+}
+
 proc block_length(b) {
     return __peek64(b + BF_SECTORS) * 512
 }
@@ -188,6 +212,7 @@ proc block_move(p, b, pos, ubuf, n, writing) {
     alloc mark := disk_mark_on(d)
     alloc done := 0
     alloc err := 0
+    alloc own := 0
     loop done < n and err == 0 and __peek64(p + P_KILL) == 0 {
         alloc first := (pos + done) >> 9
         alloc skip := (pos + done) & 511
@@ -205,7 +230,11 @@ proc block_move(p, b, pos, ubuf, n, writing) {
             # else can write to the same sectors.
             fs_enter()
             if block_busy(b, lba, sectors) != 0 {
-                err := 0 - EBUSY
+                own := block_is_own(p, b, lba, sectors)
+                if own == 0 { err := 0 - EBUSY }
+            }
+            if err != 0 {
+                # It stays as it is.
             } elif ((skip + part) & 511) != 0 or skip != 0 {
                 # What shares a sector with it has to stay.
                 if block_io(b, 0, lba, sectors, buf) == 0 { err := 0 - EIO }
@@ -223,7 +252,12 @@ proc block_move(p, b, pos, ubuf, n, writing) {
     pmm_free_range(buf, pages)
     if writing != OF_READ and done > 0 {
         __poke64(b + BF_WROTE, 1)
-        if block_gone(b) != 0 or disk_flush_on(d, mark) == 0 { return 0 - EIO }
+        if own != 0 {
+            if __peek64(b + BF_LATE) == 0 { __poke64(b + BF_MARK, mark) }
+            __poke64(b + BF_LATE, 1)
+        } elif block_gone(b) != 0 or disk_flush_on(d, mark) == 0 {
+            return 0 - EIO
+        }
     }
     if done > 0 { return done }
     if err == 0 { return 0 - EINTR }
@@ -231,6 +265,7 @@ proc block_move(p, b, pos, ubuf, n, writing) {
 }
 
 proc block_close(b) {
+    block_flush(b)
     if __peek64(b + BF_WROTE) != 0 and block_gone(b) == 0 { mount_look_at(__peek64(b + BF_DISK), LOOK_AGAIN) }
     return kfree(b)
 }
