@@ -236,6 +236,12 @@ kill $SSH_PID
 ssh_again -o "DenyUsers $USER" -o "StrictModes no"
 assert_eq "somebody who is not wanted" "255" "$($T -p "$PORT" 127.0.0.1 true < /dev/null > /dev/null 2>&1; echo $?)"
 kill $SSH_PID
+# Whoever may only do one thing can still write their own list of keys.
+ssh_again -o "ForceCommand echo only this" -o "StrictModes no"
+echo "command=\"echo what I want\" $(cat "$W/one.pub")" > "$W/keys/mine"
+assert_eq "the command of the computer counts before that of a key" "only this" "$($T -p "$PORT" 127.0.0.1 id < /dev/null 2> /dev/null)"
+cat "$W/one.pub" > "$W/keys/mine"
+kill $SSH_PID
 for wrong in "Nonsense yes" "PermitEmptyPasswords yes" "PermitRootLogin maybe" "MaxAuthTries many" "Port 99999" "Match User ada"; do
     echo "$wrong" > "$W/wrong.conf"
     assert_eq "a setting that makes no sense: $wrong" "1" "$("$W/bin/sshd" -t -f "$W/wrong.conf" -h "$W/host" > "$W/out" 2>&1; echo $?)"
