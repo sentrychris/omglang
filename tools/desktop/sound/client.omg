@@ -10,9 +10,14 @@
 #     }
 #     sound.set_volume(c, sound.ALL, 50)
 #
-# For a volume control on the desktop, and for `volume.omg`. It speaks to
-# soundd.omg, and to PulseAudio and PipeWire as well, because the
-# commands are theirs. What goes wrong is raised as an error.
+# and to record:
+#
+#     sound.listen(c, 48000, 1, "what for")
+#     alloc bytes := sound.heard(c, 1000)
+#
+# For a volume control on the desktop, and for `volume.omg` and `record.omg`.
+# It speaks to soundd.omg, and to PulseAudio and PipeWire as well, because
+# the commands are theirs. What goes wrong is raised as an error.
 
 import "wire.omg" as w
 
@@ -23,8 +28,11 @@ proc usual_path() {
     return w.usual_path()
 }
 
-proc connect(path) {
-    alloc c := {h: tcp_connect("unix:" + path, 0), tag: 0, sink: false, changed: false}
+proc connect(path) { return connect_as(path, "volume") }
+
+# With the name that others see in their lists.
+proc connect_as(path, name) {
+    alloc c := {h: tcp_connect("unix:" + path, 0), tag: 0, sink: false, changed: false, sound: [], ended: false}
     alloc b := w.command(w.AUTH, next(c))
     w.put_u32(b, w.VERSION)
     append(b, 120)
@@ -32,7 +40,7 @@ proc connect(path) {
     w.put_bytes(b, bytes_repeat(0, 256))
     ask(c, b)
     b := w.command(w.SET_CLIENT_NAME, next(c))
-    w.put_props(b, {"application.name": "volume"})
+    w.put_props(b, {"application.name": name})
     ask(c, b)
     return c
 }
@@ -64,7 +72,8 @@ proc read_all(c, n) {
     return out
 }
 
-# The next command from the server, as a reader: [number, tag, reader].
+# The next command from the server, as a reader: [number, tag, reader]. A piece of a
+# recording is put aside for heard(), and has the number -1.
 proc receive(c) {
     alloc head := read_all(c, 20)
     alloc size := w.u32_at(head, 0)
@@ -72,11 +81,17 @@ proc receive(c) {
         w.broken()
     }
     alloc body := read_all(c, size)
+    if w.u32_at(head, 4) != w.NONE {
+        append(c.sound, body)
+        return [-1, 0, false]
+    }
     alloc r := w.reader(body, 0)
     alloc number := w.get_u32(r)
     alloc tag := w.get_u32(r)
     if number == w.EVENT {
         c.changed := true
+    } elif number == w.RECORD_KILLED {
+        c.ended := true
     }
     return [number, tag, r]
 }
@@ -95,7 +110,7 @@ proc ask(c, b) {
         }
         if got[1] == c.tag and got[0] == w.ERROR {
             alloc why := w.get_u32(got[2])
-            raise(why == w.E_NO_ENTITY ? "there is no such program" : f"the sound server says no ({why})")
+            raise(why == w.E_NO_ENTITY ? "there is no such program" : (why == w.E_ACCESS ? "only who sits at the computer may do that" : f"the sound server says no ({why})"))
         }
     }
     return none
@@ -243,12 +258,117 @@ proc choose(c, name) {
     return none
 }
 
+# --- microphones
+
+# All that there are now, as `outputs` has the cards.
+proc microphones(c) {
+    alloc r := ask(c, w.command(w.SOURCE_LIST, next(c)))
+    alloc out := []
+    loop r.at < length(r.b) { append(out, output(r)) }
+    # PulseAudio also has what each output plays among them.
+    return [o for o in out if o.name[length(o.name) - 8:] != ".monitor"]
+}
+
+# The one that is listened to, or none.
+proc microphone(c) {
+    alloc b := w.command(w.SOURCE_INFO, next(c))
+    w.put_u32(b, w.NONE)
+    w.put_text(b, "@DEFAULT_SOURCE@")
+    alloc o := output(ask(c, b))
+    return o.name == "none" or o.name[length(o.name) - 8:] == ".monitor" ? none : o
+}
+
+# `name` is that of one of `microphones`; `to` is in percent.
+proc set_microphone_volume(c, name, to) {
+    alloc b := w.command(w.SOURCE_VOLUME, next(c))
+    alloc v := ((to < 0 ? 0 : to) * w.FULL + 50) // 100
+    w.put_u32(b, w.NONE)
+    w.put_text(b, name)
+    w.put_volume(b, [v, v])
+    ask(c, b)
+    return none
+}
+
+proc set_microphone_muted(c, name, on) {
+    alloc b := w.command(w.SOURCE_MUTE, next(c))
+    w.put_u32(b, w.NONE)
+    w.put_text(b, name)
+    w.put_bool(b, on)
+    ask(c, b)
+    return none
+}
+
+# Listen to another one from now on.
+proc choose_microphone(c, name) {
+    alloc b := w.command(w.DEFAULT_SOURCE, next(c))
+    w.put_text(b, name)
+    ask(c, b)
+    return none
+}
+
+# Every program that records: a list of {id, name, title}.
+proc recorders(c) {
+    alloc r := ask(c, w.command(w.OUTPUT_LIST, next(c)))
+    alloc out := []
+    loop r.at < length(r.b) {
+        alloc p := {id: w.get_u32(r), title: text_of(w.get_text(r))}
+        w.get_u32(r)
+        w.get_u32(r)
+        w.get_u32(r)
+        w.get_format(r)
+        w.get_places(r)
+        w.get_usec(r)
+        w.get_usec(r)
+        w.get_text(r)
+        w.get_text(r)
+        alloc props := w.get_props(r)
+        p.name := has_key(props, "application.name") ? text_of(props["application.name"]) : ""
+        append(out, p)
+    }
+    return out
+}
+
+# --- recording
+
+# Begin to record: 16 bits, 4,000 to 192,000 moments a second, one or two channels. The
+# microphone is on until the connection is closed. A connection has one recording.
+proc listen(c, rate, channels, title) {
+    alloc b := w.command(w.CREATE_RECORD, next(c))
+    w.put_format(b, channels, rate)
+    w.put_places(b, channels)
+    w.put_u32(b, w.NONE)                    # the microphone of now, and always the best
+    w.put_no_text(b)
+    w.put_u32(b, w.NONE)
+    w.put_bool(b, false)
+    w.put_u32(b, 2 * channels * (rate // 20))
+    for i in 0..8 { w.put_bool(b, false) }
+    w.put_bool(b, true)                     # as fast as we asked for
+    w.put_props(b, {"media.name": title})
+    w.put_u32(b, w.NONE)
+    c.sound := []
+    ask(c, b)
+    return none
+}
+
+# The next piece of it: bytes, the lower ones first and left before right. Waits for it up
+# to `ms`. With none there was nothing, and with false the server has ended it.
+proc heard(c, ms) {
+    alloc until := clock_ms() + ms
+    loop length(c.sound) == 0 {
+        if c.ended { return false }
+        alloc left := until - clock_ms()
+        if left <= 0 or length(tcp_poll([c.h], [], left)[0]) == 0 { return none }
+        receive(c)
+    }
+    return list_pop(c.sound, 0)
+}
+
 # --- hearing of changes
 
 # From now on, `changed` says when a program, an output or a volume changes.
 proc watch(c) {
     alloc b := w.command(w.SUBSCRIBE, next(c))
-    w.put_u32(b, 1 | 4 | 128)
+    w.put_u32(b, 1 | 2 | 4 | 8 | 128)
     ask(c, b)
     return none
 }
