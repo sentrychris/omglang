@@ -1,8 +1,9 @@
-<!-- Translated from English page b3a687d9. -->
+<!-- Translated from English page fea30589. -->
 
 # 동영상
 
 소리와 자막이 있는 동영상을 재생합니다. 이름이 `.mp4`, `.mov`, `.mkv`, `.webm`으로 끝나는 파일입니다.
+텔레비전과 캠코더의 녹화(`.ts`, `.mts`, `.m2ts`)도 재생합니다.
 
 [파일](files.md)에서 두 번 클릭하거나, 창에 끌어다 놓거나, `Ctrl+O`를 눌러 여세요. 동영상을 다시 열면 멈췄던 곳에서
 이어집니다.
@@ -35,4 +36,4 @@
 - `Home`: 처음
 - `Q`: 창을 닫습니다
 
-H.264, VP8, VP9, AV1 영상과 AAC, AC-3, MP3, Opus, Vorbis, FLAC 소리를 압니다. 노래는 [음악](music.md)에서 듣습니다.
+H.264, MPEG-2, VP8, VP9, AV1 영상과 AAC, AC-3, MP3, MP2, Opus, Vorbis, FLAC 소리를 압니다. 노래는 [음악](music.md)에서 듣습니다.
