@@ -199,6 +199,7 @@ the others. A suite for a new program also goes into the list `PROGRAMS` there.
 | `ui` | the toolkit: widgets driven by events with no window, pictures of the gallery at two scales, a random user |
 | `edit` | the text editor: files, colours, finding, drafts, running programs, a random user, its window |
 | `lsp` | the language server: what an editor asks for, the protocol, problems compared with the compiler on broken files, random typing |
+| `debugger` | `omg-debug`: written-down sessions, an editor, programs at random gone through line by line. Notices a change to the layout of values or the names of the runtime |
 | `term` | the terminal: compared with tmux, keys, pictures, `nano.omg` in it, a random program and user, its window |
 | `settings` | the settings window: every page, the files it writes, the table of time zones |
 | `zones` | `std/time` where a computer's time zone comes from: `TZ`, damaged and made-up zone files, a computer with none; the names in the table against the system's |
