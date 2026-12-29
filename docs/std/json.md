@@ -72,12 +72,13 @@ json.stringify(json.parse)                 # TypeError
 ## pretty
 
 ```omg
-json.pretty(val, indent_spaces: Int): String
+json.pretty(val, indent_spaces: Int := 2): String
 ```
 
 A value as JSON that people like to read: each thing on a line of its own, `indent_spaces`
 further in for each level.
 
 ```omg
-json.pretty({a: [1]}, 2)                   # "{\n  \"a\": [\n    1\n  ]\n}"
+json.pretty({a: [1]})                      # "{\n  \"a\": [\n    1\n  ]\n}"
+json.pretty([1], 0)                        # "[\n1\n]"
 ```
