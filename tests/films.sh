@@ -18,7 +18,7 @@ mkdir -p "$FI_W/files" "$FI_W/home" "$FI_W/run"
 section "Film player (tools/apps/films)"
 
 assert_eq "omg --check finds nothing wrong" "" "$(
-    for f in tools/apps/films/films.omg tests/films/films_test.omg tests/films/crew_test.omg tests/films/painters_test.omg; do "$OMG_NATIVE" --check "$f" 2>&1; done)"
+    for f in tools/apps/films/films.omg tests/films/films_test.omg tests/films/crew_test.omg tests/films/painters_test.omg tests/films/places_test.omg; do "$OMG_NATIVE" --check "$f" 2>&1; done)"
 if build_for_test tests/films/films_test.omg "$FI_W/films_test" >/dev/null 2>&1; then
     pass "the tests build"
 else
@@ -48,6 +48,12 @@ fi_out=$("$FI_W/painters_test" $([ -n "$QUICK" ] && echo 20 || echo 100) 2>&1 | 
 case "$fi_out" in
     "PASS [painters]"*) pass "pictures made larger, in parts and by helpers that are killed: the same as by one" ;;
     *) fail "pictures made larger, in parts and by helpers that are killed: the same as by one" "$(printf '%s\n' "$fi_out" | tail -n 25 | cut -c 1-1500)" ;;
+esac
+"$OMG_NATIVE" --build tests/films/places_test.omg "$FI_W/places_test" >/dev/null 2>&1 || fail "places_test builds"
+fi_out=$("$FI_W/places_test" $([ -n "$QUICK" ] && echo 2 || echo 6) 2>&1 | tr -d '\r')
+case "$fi_out" in
+    "PASS [places]"*) pass "decoded pictures in memory that window and decoder see: the same as through a pipe" ;;
+    *) fail "decoded pictures in memory that window and decoder see: the same as through a pipe" "$(printf '%s\n' "$fi_out" | tail -n 25 | cut -c 1-1500)" ;;
 esac
 fi_out=$(env -u OMG_SCALE -u OMG_THEME OMG_FONTS=tools/draw/fonts OMG_FILMS_CREW=3 HOME="$FI_W/home" "$FI_W/films_test" "$FI_W/files" --engine 4 $([ -n "$QUICK" ] && echo 60 || echo 300) 2>&1 | tr -d '\r')
 case "$fi_out" in
