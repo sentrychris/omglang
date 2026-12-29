@@ -22,10 +22,15 @@ echo ';;;omg
 alloc x := 41
 emit x + 1' > /home/first.omg
 go command omg-debug -c x -c next -c x -c go /home/first.omg
-go cases /check/cases_test /bin/omg-trace /home/cases /check/cases/blocks.txt /check/cases/calls.txt /check/cases/errors.txt /check/cases/others.txt /check/cases/walk.txt
-go session /check/session_test /bin/omg-trace /home/session
-go random /check/random_test /bin/omg-trace /home/random 1 3
+talks="/check/cases/blocks.txt /check/cases/calls.txt /check/cases/ends.txt /check/cases/errors.txt /check/cases/others.txt /check/cases/walk.txt"
+go cases /check/cases_test /bin/omg-debug /home/cases $talks
+go session /check/session_test /bin/omg-debug /home/session
+go random /check/random_test /bin/omg-debug /home/random 1 3
 go dap /check/dap_test /bin/omg-debug /home/dap 1 5
+# With the interpreter.
+go vm-cases /check/cases_test --vm /bin/omg-debug /home/vm-cases $talks
+go vm-inside /check/inside_test /bin/omg-debug /home/vm-inside
+go vm-random /check/random_test --vm /bin/omg-debug /home/vm-random 1 3
 cd /check/repo
 go lsp /check/lsp_test /bin/omg-lsp /home/lsp --quick
 poweroff

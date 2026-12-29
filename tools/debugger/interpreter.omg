@@ -1,0 +1,346 @@
+;;;omg
+
+# tools/debugger/interpreter.omg
+#
+# The engine for every system (engine.omg says what an engine is): the bytecode
+# interpreter runs the program, in a process of its own, which is this program once
+# more (guest.omg). There everything about the program is worked out, since there its
+# values are. Here are the breakpoints, and the questions to it (wire.omg).
+#
+#     alloc s := interpreter.Interpreted(program, about, helper)
+#
+# `program` is a .omgb file, `about` says {source, omg, folder}, and `helper` is how
+# this program is started: a list of texts, behind which "--interpret" comes.
+
+import "std/str" as str
+import "std/path" as path
+import "engine.omg" as engine
+import "code.omg" as code
+import "values.omg" as values
+import "express.omg" as express
+import "wire.omg" as wire
+
+alloc PATIENCE := 20000                  # ms for the other process to begin
+
+# What is in a value that lies in the other process: its payload is a number there. Small
+# ones have come over as they are.
+class Remote extends values.Reading {
+    proc init(s) { self.s := s }
+    proc is_small(v: List): Bool { return v[1] < values.STR or type_of(v[0]) == 4 }
+
+    proc at(place): List { return self.s.ask(["at", place]) }
+    proc plain(v: List) { return v[0] }
+    proc text_of(v: List, most: Int): List { return [v[0][:most], length(v[0])] }
+    proc short(v: List, most: Int): String { return self.is_small(v) ? super.short(v, most) : self.s.ask(["short", v, most]) }
+    proc kind(v: List): String { return v[1] == values.DICT ? self.s.ask(["kind", v]) : super.kind(v) }
+    proc many(v: List): Int { return self.is_small(v) ? (v[1] == values.STR ? length(v[0]) : -1) : self.s.ask(["many", v]) }
+    proc parts(v: List, from: Int, count: Int): List {
+        return self.is_small(v) ? [] : [values.Part(name, value, place) for [name, value, place] in self.s.ask(["parts", v, from, count])]
+    }
+}
+
+class Interpreted extends engine.Engine {
+    proc init(program, about, helper) {
+        super.init(program, code.Tables(program))
+        self.tables.files := whole_names(self.tables.files, path.dirname(about.source), path.dirname(about.omg))
+        self.about := about
+        self.helper := helper
+        self.link := none
+        self.listener := none
+        self.process := none             # of the program, if it was started here
+        self.secret := ""
+        self.pausing := false
+        self.told_code := none           # what it said it would end with
+        self.becoming := 0               # since when it is about to become another program, 0: it is not
+        self.foreign := false            # has it become one?
+        self.next_id := 1
+        self.kept_frames := none
+        self.reading := Remote(self)
+    }
+
+    # --- the beginning and the end ---
+
+    # What runs the program with argv[1:], and then looks for us here.
+    proc command(argv: List): List {
+        self.listener := tcp_listen("127.0.0.1", 0)
+        self.secret := list_join([hex(x + 256)[1:] for x in random_bytes(16)], "")
+        alloc place := f"{self.about.folder}/link-{self.secret[:8]}"
+        alloc h := file_open(place, "wb")
+        try { file_write(h, value_to_bytes({port: int(str.split(tcp_local(self.listener), ":")[1]), secret: self.secret, program: self.program, source: self.about.source, omg: self.about.omg, files: self.tables.files})) } finally { file_close(h) }
+        self.place := place
+        return [*self.helper, "--interpret", place, *argv[1:]]
+    }
+
+    # `how`: `argv`, and what process_start takes; or {taken: true}: somebody else runs `command`.
+    proc start(how: Dict) {
+        if has_key(how, "pid") { raise("ValueError", "a program that runs already cannot be taken hold of: the interpreter does not run it") }
+        try {
+            if not has_key(how, "taken") {
+                alloc options := {}
+                for k, v in how { if k != "argv" { options[k] := v } }
+                alloc p := process_start(self.command(how.argv), options)
+                self.process := p.process
+                for name in ["stdin", "stdout", "stderr"] { self[name] := p[name] }
+                if has_key(p, "pty") { self.pty := p.pty }
+            }
+            self.link := self.somebody()
+        } finally {
+            if self.listener != none { tcp_close(self.listener) }
+            self.listener := none
+            if file_exists(self.place) { file_remove(self.place) }
+            if self.link == none { self.close() }
+        }
+    }
+    # Waits for the one that knows the secret. Others who find the way here are sent away.
+    proc somebody() {
+        alloc until := clock_ms() + PATIENCE
+        loop clock_ms() < until {
+            if length(tcp_poll([self.listener], [], 100)[0]) == 0 {
+                if self.process != none and process_wait(self.process, 0) != none {
+                    self.process := none
+                    break
+                }
+                continue
+            }
+            alloc link := wire.Link(tcp_accept(self.listener))
+            alloc m := link.hear(2000)
+            if m != none and type_of(m) == 5 and length(m) == 3 and m[0] == "here" and m[1] == self.secret {
+                self.pid := m[2]
+                return link
+            }
+            link.close()
+        }
+        raise("ValueError", f"{self.about.source} cannot be started")
+    }
+
+    proc close() {
+        if self.link != none { self.link.close() }
+        self.link := none
+        self.running := false
+        self.ended := true
+        if self.process == none { return none }
+        if process_wait(self.process, 0) == none {
+            process_kill(self.process_number(), true)
+            process_wait(self.process, 5000)
+        }
+        self.process := none
+    }
+    proc process_number(): Int { return self.pid }
+
+    proc kill() {
+        if self.link == none or self.ended { return none }
+        process_kill(self.pid, true)
+        self.running := true
+    }
+    proc let_go() {
+        if self.link == none or self.ended or self.running { return none }
+        self.link.say(["free"])
+        self.process := none
+        self.close()
+    }
+
+    # --- going on ---
+
+    proc go() { self.move("go", 0) }
+    proc over(frame) { self.move("over", frame.base) }
+    proc into(frame) { self.move("into", frame.base) }
+    proc out(frame) { self.move("out", frame.base) }
+    proc move(kind: String, base: Int) {
+        self.tell_plan()
+        self.link.say(["go", kind, base])
+        self.running := true
+        self.kept_frames := none
+        self.error := ""
+    }
+    proc pause() {
+        if not self.running or self.pausing { return none }
+        self.pausing := true
+        self.link.say(["pause"])
+    }
+    proc meanwhile(change: Proc): List {
+        change()
+        if self.running and not self.ended { self.tell_plan() }
+        return []
+    }
+    proc tell_plan() {
+        for b in self.breaks {
+            if b.id == 0 {
+                b.id := self.next_id
+                self.next_id += 1
+            }
+        }
+        alloc said := [{id: b.id, number: b.number, file: b.file, line: b.line, at: b.at, condition: b.condition, hits: b.hits, log: b.log, once: b.once, on: b.on} for b in self.breaks]
+        self.link.say(["plan", {breaks: said, errors: self.errors, everywhere: self.everywhere, root: self.root}])
+    }
+
+    # --- what happens ---
+
+    proc handles(): List { return self.link == none or self.link.gone ? [] : [self.link.handle] }
+    # How long to wait for these: 0 when there is news already, -1 for ever.
+    proc patience(): Int {
+        if self.link == none or self.link.has_more() { return 0 }
+        return self.foreign or self.becoming != 0 or self.link.gone ? 50 : -1
+    }
+
+    proc wait(ms: Int) {
+        alloc until := clock_ms() + ms
+        loop not self.ended {
+            alloc left := ms < 0 ? -1 : until - clock_ms()
+            if ms >= 0 and left < 0 { left := 0 }
+            if self.foreign {
+                alloc code := self.process == none ? 0 : process_wait(self.process, left)
+                if code == none { return none }
+                self.process := none
+                return self.end(code)
+            }
+            alloc m := self.link.hear(self.becoming != 0 and (left < 0 or left > 50) ? 50 : left)
+            if self.link.gone {
+                if self.becoming != 0 { return self.changed() }
+                return self.end(self.code_of_end())
+            }
+            if m != none {
+                alloc e := self.look(m)
+                if e != none { return e }
+                continue
+            }
+            # On Windows the process stays and waits for the other program.
+            if self.becoming != 0 and clock_ms() - self.becoming > 1000 { return self.changed() }
+            if ms >= 0 and clock_ms() >= until { return none }
+        }
+        return none
+    }
+    proc changed() {
+        self.foreign := true
+        return engine.Event("changed")
+    }
+    proc end(code: Int) {
+        self.close()
+        alloc e := engine.Event("ended")
+        e.code := code
+        return e
+    }
+    proc code_of_end(): Int {
+        if self.process != none {
+            alloc code := process_wait(self.process, 10000)
+            if code != none {
+                self.process := none
+                return code
+            }
+        }
+        return self.told_code ?? 137
+    }
+
+    # One message. Returns an Event, or none.
+    proc look(m: List) {
+        match m[0] {
+            case "stopped" {
+                alloc e := engine.Event("stopped")
+                for k in ["why", "text", "breaks", "passing", "result"] { e[k] := m[1][k] }
+                self.running := false
+                self.pausing := false
+                self.count(m[1])
+                if e.why == "error" { self.error := e.text }
+                return e
+            }
+            case "log" {
+                alloc e := engine.Event("log")
+                for k in ["text", "file", "line"] { e[k] := m[1][k] }
+                self.count(m[1])
+                return e
+            }
+            case "ending" { self.told_code := m[1] }
+            case "becoming" { self.becoming := clock_ms() }
+            case "stayed" { self.becoming := 0 }
+            else { }
+        }
+        return none
+    }
+    proc count(said: Dict) {
+        for [id, seen] in said.seen { for b in self.breaks { if b.id == id { b.seen := seen } } }
+        self.breaks := [b for b in self.breaks if not (b.id in said.gone)]
+    }
+
+    # --- questions ---
+
+    proc ask(question: List) {
+        if self.link == none or self.ended or self.running { raise("ValueError", "the program does not stand") }
+        self.link.say(["ask", *question])
+        alloc m := none
+        loop m == none and not self.link.gone { m := self.link.hear(-1) }
+        if m == none { raise("ValueError", "the program is gone") }
+        if m[1] { return m[2] }
+        alloc cut := str.index_of(m[2], ": ")
+        if cut < 0 { raise("ValueError", m[2]) }
+        raise(m[2][:cut], m[2][cut + 2:])
+    }
+
+    proc frames(most: Int): List {
+        if self.link == none or self.running or self.ended { return [] }
+        if self.kept_frames == none or self.kept_frames[1] < most and length(self.kept_frames[0]) == self.kept_frames[1] {
+            alloc out := []
+            for [routine, address, base, file, line, innermost] in self.ask(["frames", most]) {
+                alloc f := engine.Frame(self.tables.proc_at(routine), address, base, 0)
+                f.file := file
+                f.line := line
+                f.innermost := innermost
+                append(out, f)
+            }
+            self.kept_frames := [out, most]
+        }
+        return length(self.kept_frames[0]) > most ? self.kept_frames[0][:most] : self.kept_frames[0]
+    }
+    proc locals(frame): List { return self.ask(["locals", frame.base]) }
+    proc globals(file: Int): List { return self.ask(["globals", file]) }
+    proc evaluate(text: String, frame) { return self.unpacked(self.ask(["evaluate", text, frame == none ? -1 : frame.base])) }
+    proc offers(frame, text: String, place: Int): List { return self.ask(["offers", frame.base, text, place]) }
+    proc put(place, value) {
+        self.ask(["put", place, self.packed(value)])
+        self.kept_frames := none
+    }
+
+    # A proc goes over the line by where it begins.
+    proc unpacked(x) {
+        if type_of(x) == 5 { return [self.unpacked(y) for y in x] }
+        if type_of(x) != 6 or x is express.Far or x is express.Module { return x }
+        if x is express.Code { return express.Code(self.tables.proc_at(x.routine)) }
+        alloc out := {}
+        for k, y in x { out[k] := self.unpacked(y) }
+        return out
+    }
+    proc packed(x) {
+        if type_of(x) == 5 { return [self.packed(y) for y in x] }
+        if type_of(x) != 6 or x is express.Far or x is express.Module { return x }
+        if x is express.Code { return express.Code(x.routine.from) }
+        alloc out := {}
+        for k, y in x { out[k] := self.packed(y) }
+        return out
+    }
+}
+
+# In a .omgb files are named from the folder of the program, and those of the library
+# std/NAME.omg. `beside` is where `omg` is.
+proc whole_names(files: List, folder: String, beside: String): List {
+    alloc out := []
+    for f in files {
+        alloc places := str.starts_with(f, "std/") ? [folder, beside, current_dir, path.dirname(beside), folder] : [folder]
+        for i, place in places {
+            alloc whole := path.is_abs(f) ? f : path.normalize(path.join(place, f))
+            if i < length(places) - 1 and not file_exists(whole) { continue }
+            append(out, whole)
+            break
+        }
+    }
+    return out
+}
+
+# --- the other end ---
+
+# The process that `Interpreted.command` starts: what guest.omg wants, [link, about].
+proc called(place: String): List {
+    alloc about := none
+    alloc h := file_open(place, "rb")
+    try { about := bytes_to_value(to_bytes(file_read(h))) } finally { file_close(h) }
+    alloc link := wire.Link(tcp_connect("127.0.0.1", about.port))
+    link.say(["here", about.secret, getpid()])
+    return [link, about]
+}
