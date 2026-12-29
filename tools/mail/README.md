@@ -35,6 +35,12 @@ Linux and OMG OS. On Windows and macOS it was never tried.
 - Files that can be programs are not opened from here. What is opened lies in a folder that only its owner can
   look into, until the window closes.
 
+- **Nobody outside of this project has checked signed and encrypted mails either**, nor [`tools/pgp`](../pgp/README.md). GnuPG and OpenSSL
+  understand what is written here, and the other way round. Calculations take a different time for different
+  secrets, which another program on this computer could measure.
+- Secrets of keys are only in the memory of `omg-mail --vault`, which ends with the window. On the disk they are locked with a
+  password.
+
 ## The parts
 
 | | |
@@ -45,6 +51,7 @@ Linux and OMG OS. On Windows and macOS it was never tried.
 | [`invited.omg`](invited.omg) | the box with an invitation. What is in it, and the calendar, are the business of [`tools/calendar/invite.omg`](../calendar/invite.omg); names come from [`tools/calendar/book.omg`](../calendar/book.omg) |
 | [`setup.omg`](setup.omg), [`asking.omg`](asking.omg) | setting up an account; passwords and certificates |
 | [`sorting.omg`](sorting.omg), [`lib/rules.omg`](lib/rules.omg) | the dialog with the rules for new mails; which mail a rule fits, and what is done with it |
+| [`stamp.omg`](stamp.omg), [`verdict.omg`](verdict.omg), [`keybox.omg`](keybox.omg) | what a mail on show says about its signature, the words for it, and the dialogs about keys |
 | [`command.omg`](command.omg) | `mail` |
 | [`lib/message.omg`](lib/message.omg), [`lib/write.omg`](lib/write.omg) | reads and writes mails (RFC 5322, MIME) |
 | [`lib/line.omg`](lib/line.omg), [`lib/imap.omg`](lib/imap.omg), [`lib/smtp.omg`](lib/smtp.omg) | the connection, and what is said over it |
@@ -52,6 +59,9 @@ Linux and OMG OS. On Windows and macOS it was never tried.
 | [`lib/store.omg`](lib/store.omg), [`lib/accounts.omg`](lib/accounts.omg) | mails and accounts on the disk |
 | [`lib/post.omg`](lib/post.omg) | the postman |
 | [`lib/sight.omg`](lib/sight.omg) | a mail in HTML, by a process without rights |
+| [`lib/vault.omg`](lib/vault.omg) | the process that has the secrets of keys, and how a window asks it |
+| [`lib/sealed.omg`](lib/sealed.omg) | opens and checks a whole mail, signs and encrypts one |
+| [`lib/seals.omg`](lib/seals.omg), [`lib/known.omg`](lib/known.omg) | the user's own keys; those of others |
 | [`lib/hand.omg`](lib/hand.omg), [`lib/outbox.omg`](lib/outbox.omg) | for other programs that have a mail to send |
 
 ### The postman
@@ -78,6 +88,22 @@ elsewhere or are marked as read. A mail that a rule has moved gets the mark `$So
 and its id is remembered in `settled`: whoever takes it back into the inbox, also with another program, finds it there the
 next time, too. Other programs that sort mails on the server (Sieve) know nothing of these rules.
 
+### Signed and encrypted mails
+
+Why it is as it is stands in [ADR 67](../../docs/adr/0067-signed-and-encrypted-mails.md). OpenPGP is in [`tools/pgp`](../pgp/README.md), certificates (S/MIME) are in
+[`tools/lib/cms.omg`](../lib/cms.omg) and [`tools/lib/envelope.omg`](../lib/envelope.omg).
+
+`sealed.looks(m)` says whether there is anything to do. Then the window asks the vault to `open` the mail, and shows what comes back: a mail like
+every other, with the header that was protected inside it, and beside it what is known: `locked`, `signs`, `why` it does not open. What stands
+around the encrypted or signed part is not in it. `verdict.omg` has the words, the same ones as for signatures in documents where the same is meant.
+
+`outbox.put_sealed()` writes them. Who gets a copy in secret gets a mail of their own (`others` in the outbox), and the copy among the
+sent ones is encrypted for the user alone. A mail that is to be encrypted is on the disk only as `writing/NAME/text.sealed`, a mail to
+oneself.
+
+Keys are taken from a mail when it is opened, but not in the folders for spam and what was deleted. Everything that the
+vault can be asked for is at the top of [`lib/vault.omg`](lib/vault.omg).
+
 ### Looking for words
 
 [`lib/seek.omg`](lib/seek.omg) looks through the mails on this computer, in a process beside the window, 2,000 mails (137 MB) in 0.8 s. The
@@ -89,6 +115,8 @@ server is asked for the others at the same time. The window says when it cannot 
 - `~/.config/omg/certificates.toml`: certificates that somebody has said yes to, as for printers
 - `~/.local/share/omg/mail/ID/`: the mails, as [`lib/store.omg`](lib/store.omg) describes it. The server has all of it, except `todo`, `out`,
   `settled` and `writing`: what is not told or sent yet, what no rule moves again, and what is being written
+- `~/.local/share/omg/signatures/`: keys, those of the document viewer among them. `.p12` and `.asc` are the user's own, locked with a
+  password; `people` has those of others
 
 ### Which servers an address has
 
@@ -101,16 +129,18 @@ would learn who has a mailbox where.
 
 - OAuth 2. Outlook.com lets nobody in without it, Google only with an app password. A program has to be registered
   with the provider for it, which a person has to do
-- PGP and S/MIME: such mails say that they are encrypted or signed, and no more
+- For signed and encrypted mails: looking for keys at servers, asking an authority whether a certificate was taken back, words in encrypted mails
+  when searching, and what [`tools/pgp`](../pgp/README.md) does not know. Mails that the calendar sends are not signed
 - POP3, writing in HTML
 - Rules on the server (Sieve). The ones here work while the program is running
 - An invitation cannot be written here: that is done in the calendar, which sends it through `lib/hand.omg`
 
 ## Tests
 
-`tests/run.sh mail` (45 s), with a server that is made up ([`tests/mail/server.py`](../../tests/mail/server.py)). It can leave out what servers
+`tests/run.sh mail` (60 s), with a server that is made up ([`tests/mail/server.py`](../../tests/mail/server.py)). It can leave out what servers
 need not know, and it can misbehave in nine ways. Python's `email` package reads what is
-written here and the other way round.
+written here and the other way round. GnuPG and openssl do the same for signed and encrypted mails
+([`vault.py`](../../tests/mail/vault.py), [`ciphers.py`](../../tests/mail/ciphers.py)), with keys that are made for it.
 
 By hand it was also tried with Dovecot 2.3 and Postfix 3.8 on this machine. **It has never been near an account with a
 real provider**, so what is said about them above comes from their help pages.

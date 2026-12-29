@@ -564,13 +564,17 @@ Passwords are in [`tools/keys/`](../../tools/keys/README.md) ([ADR 61](../adr/00
 - A folder, its name and a subject are what a stranger wrote. In a window `as_is` keeps them from being translated; the command
   sends them through `clean()`, so that they do nothing to a terminal.
 - A mail in HTML gets nothing from outside. A new question of the page process has to be refused in `sight.omg`, and its default is no.
+- Only `omg-mail --vault` has secrets of keys ([ADR 67](../adr/0067-signed-and-encrypted-mails.md)). What was encrypted is never written to the disk as it is, and what
+  belongs to a signed or encrypted mail is shown without anything that stood around it. Ask what the other half of the mail could be whenever you
+  change `sealed.omg`: that is how other programs were fooled. Then `tests/mail/vault.py PROGRAM FOLDER 2500` with a few values of `SEED`.
 - Errors that a user sees are texts of `say.fill`, raised with one of the kinds `MailLine` (try again later), `MailServer` (it says
   something that makes no sense), `MailRefused` (it does not want this), `MailLogin`, `MailCertificate`. The postman decides by the
   kind what he does next.
 - An invitation does nothing before the user pushes a button: no entry, no answer, no word to the sender.
 - Other programs send through `lib/hand.omg`. Keep what it takes as it is: the calendar uses it.
 - New oddities of real servers belong into `server.py` first, as something that `--without` leaves out or as a mood.
-- Suite: `tests/run.sh mail keys`. `tests/mail/window.omg FOLDER OMG-KEYS PICTURES` saves what the window looks like.
+- Suite: `tests/run.sh mail keys`. `tests/mail/window.omg FOLDER OMG-KEYS PICTURES` saves what the window looks like,
+  and `sealing.omg` what it looks like with keys.
 
 ## The editor vi: `tools/vi/`
 
