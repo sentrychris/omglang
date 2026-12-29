@@ -202,6 +202,7 @@ side_item() {
         slowly) for side_n in 1 2 3 4 5 6 7 8 9 10; do sleep 1; pass "seven"; done ;;
         below) OMG_TEST_JOBS=1 side_by_side side_item hangs good ;;
         aside) OMG_TEST_JOBS=2 side_by_side side_item slowly good ;;
+        slips) source "$SIDE_SLIP"; own_mistakes slips ;;
     esac
 }
 # 1 when Ctrl-C (signal 2, bit 1) is ignored. Only Linux tells.
@@ -235,6 +236,14 @@ assert_eq "one that hangs is ended, and the others go on" \
     "$(OMG_TEST_LIMIT=2 OMG_TEST_JOBS=1 side_counts hangs good)"
 assert_eq "what it did is shown" "six yes" \
     "$(sed -n 's/^  [^ ]* \(six\).*/\1/p' "$TMPDIR_TEST/side.out") $(grep -q 'sleep' "$TMPDIR_TEST/side.out" && echo yes)"
+# Bash goes on behind a line that it cannot run, and what that should have tested is missing.
+mkdir -p "$TMPDIR_TEST/tests"
+SIDE_SLIP="$TMPDIR_TEST/tests/slip.sh"
+printf 'pass one\n======\npass two\ncat /nothing/there\n' > "$SIDE_SLIP"
+assert_eq "a line that bash cannot run is a failure of its suite" \
+    '3 tests, 2 passed, 1 failed\n  - bash can run each line of slips' "$(side_counts slips)"
+assert_eq "it is shown, and what a program says is no such line" "1 tests/slip.sh: line 2: ======: command not found" \
+    "$(sed -n 's/^ *\([0-9][0-9]*\) [^ ]*\(tests.*\)/\1 \2/p' "$TMPDIR_TEST/side.out")"
 # Slow ones, all at the same time. `slowly` says something each second for ten.
 mkdir "$TMPDIR_TEST/still-1" "$TMPDIR_TEST/still-2" "$TMPDIR_TEST/still-3"
 (TMPDIR_TEST="$TMPDIR_TEST/still-1"; OMG_TEST_STILL=7 OMG_TEST_TELL=2 OMG_TEST_JOBS=2 side_counts slowly hangs > "$TMPDIR_TEST/said") &
