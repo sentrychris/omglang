@@ -1,0 +1,279 @@
+;;;omg
+
+# tests/debugger/dap_test.omg
+#
+#   dap_test OMG-DEBUG FOLDER [SEED MANY]
+#
+# An editor that talks with `omg-debug --dap`: once as editors do, once with a
+# terminal of its own, then what they should not do, and MANY sessions in which
+# requests come at random. Each has to be answered, once.
+
+import "std/json" as json
+import "std/str" as str
+import "std/path" as path
+import "../../tools/lsp/rpc.omg" as rpc
+import "programs.omg" as programs
+
+alloc PATIENCE := 20000
+alloc bad := 0
+alloc many := 0
+proc check(name: String, is_, should) {
+    many += 1
+    if is_ == should { return none }
+    bad += 1
+    emit f"FAIL {name}\n  should: {json.stringify(should)}\n  is:     {json.stringify(is_)}"
+}
+
+class Editor {
+    proc init(program: String) {
+        self.start := process_start([program, "--dap"], {stdin: "pipe", stdout: "pipe"})
+        self.wire := rpc.Wire(self.start.stdout, self.start.stdin)
+        self.seq := 0
+        self.answers := {}
+        self.events := []
+        self.said := {stdout: "", stderr: "", console: ""}
+        self.terminal := none            # what runs in ours
+        self.takes := true               # do we have one?
+    }
+    proc send(command: String, arguments): Int {
+        self.seq += 1
+        self.wire.send(json.stringify({seq: self.seq, type: "request", command: command, arguments: arguments}))
+        return self.seq
+    }
+    # The answer, or its text when it was refused.
+    proc ask(command: String, arguments) { return self.hear(self.send(command, arguments)) }
+    proc hear(seq: Int) {
+        alloc until := clock_ms() + PATIENCE
+        loop not has_key(self.answers, seq) { self.listen(until) }
+        alloc m := self.answers[seq]
+        dict_delete(self.answers, seq)
+        return m.success ? (has_key(m, "body") ? m.body : none) : m.message
+    }
+    proc listen(until: Int) {
+        if clock_ms() > until or not self.wire.open { raise("NoAnswer", f"nothing came; it said {json.stringify(self.said)}") }
+        self.wire.fill(until - clock_ms())
+        loop true {
+            alloc b := self.wire.next()
+            if b == none { return none }
+            self.take(json.parse(bytes_to_string(b)))
+        }
+    }
+    proc take(m: Dict) {
+        if m.type == "response" {
+            alloc key := m.request_seq
+            check(f"one answer to each request ({m.command})", has_key(self.answers, key), false)
+            self.answers[key] := m
+        } elif m.type == "event" {
+            if m.event == "output" { self.said[m.body.category] += m.body.output } else { append(self.events, m) }
+        } elif m.command == "runInTerminal" {
+            if self.takes {
+                alloc env := {}
+                if has_key(m.arguments, "env") { env := m.arguments.env }
+                self.terminal := process_start(m.arguments.args, {pty: [20, 200], dir: m.arguments.cwd, env: env})
+            }
+            self.wire.send(json.stringify({seq: 0, type: "response", request_seq: m.seq, command: m.command, success: self.takes, message: "no terminal here"}))
+        }
+    }
+    # The next event with one of these names; what came before it is dropped.
+    proc event(names: [String]) {
+        alloc until := clock_ms() + PATIENCE
+        loop true {
+            loop length(self.events) > 0 {
+                alloc e := self.events[0]
+                self.events := self.events[1:]
+                if e.event in names { return has_key(e, "body") ? e.body : none }
+            }
+            self.listen(until)
+        }
+    }
+    # Why and where it has stopped.
+    proc stop(): String {
+        alloc e := self.event(["stopped", "exited"])
+        if has_key(e, "exitCode") { return "exited " + e.exitCode }
+        alloc f := self.ask("stackTrace", {threadId: 1, levels: 1}).stackFrames[0]
+        return f"{e.reason} {f.name}:{f.line}"
+    }
+    proc after(command: String): String {
+        self.ask(command, {threadId: 1})
+        return self.stop()
+    }
+    # The variables of the innermost proc, or what is in one.
+    proc variables(reference): Dict {
+        if reference == none { reference := self.ask("scopes", {frameId: 1}).scopes[0].variablesReference }
+        alloc out := {}
+        for v in self.ask("variables", {variablesReference: reference}).variables { out[v.name] := v }
+        return out
+    }
+    proc value(text: String) {
+        alloc r := self.ask("evaluate", {expression: text, frameId: 1, context: "watch"})
+        return type_of(r) == 6 ? r.result : r
+    }
+    proc end(): Int? {
+        self.ask("disconnect", {})
+        alloc code := process_wait(self.start.process, PATIENCE)
+        if self.terminal != none { process_wait(self.terminal.process, PATIENCE) }
+        for h in [self.start.stdin, self.start.stdout] { tcp_close(h) }
+        return code
+    }
+}
+
+alloc FIRST := {adapterID: "omg", linesStartAt1: true, columnsStartAt1: true, supportsRunInTerminalRequest: true}
+
+proc as_editors_do(debugger: String, program: String) {
+    alloc e := Editor(debugger)
+    check("it says what it can do", e.ask("initialize", FIRST).supportsConditionalBreakpoints, true)
+    check("the program is built and stands", e.ask("launch", {program: program, args: ["x"]}), none)
+    e.event(["initialized"])
+    alloc answer := e.ask("setBreakpoints", {source: {path: program}, breakpoints: [
+        {line: 21, condition: "x == 3 and total > 5"}, {line: 19, logMessage: "x is {x}, total {total}"}, {line: 14}, {line: 12, condition: "1 +"}, {line: 400}]})
+    check("where breakpoints are", [[b.verified, b.line] for b in answer.breakpoints], [[true, 21], [true, 19], [true, 15], [false, 15], [false, 400]])
+    answer := e.ask("setFunctionBreakpoints", {breakpoints: [{name: "speak"}, {name: "nobody"}]})
+    check("breakpoints by name", [b.verified for b in answer.breakpoints], [true, false])
+    e.ask("setExceptionBreakpoints", {filters: ["uncaught"]})
+    e.ask("configurationDone", none)
+    check("the first of them", e.stop(), "breakpoint Dog.speak:7")
+    check("an object", e.value("self"), "Dog {age: 3, name: \"Rex\"}")
+    check("out of a proc", e.after("stepOut"), "step <top-level>:32")
+    check("what it gave back", e.variables(none)["(gave back)"].value, "\"Rex Rex \"")
+    check("the next one", e.after("continue"), "breakpoint walk:16")
+    check("with its condition", e.after("continue"), "breakpoint walk:21")
+    check("what a log says", e.said.console, "x is 1, total 0\nx is 2, total 7\nx is 3, total 21\n")
+    check("what the program says", e.said.stdout, "Rex Rex \n")
+    alloc v := e.variables(none)
+    check("its variables", [f"{k} {x.value} {x.type}" for k, x in v],
+        ["n 7 Int", "items [1, 2, 3, 4] List", "total 42 Int", "half 3.5 Float", "k 2 Int", "x 3 Int", "text \"n42\" String"])
+    check("the items of one", [f"{k} {x.value}" for k, x in e.variables(v.items.variablesReference)], ["0 1", "1 2", "2 3", "3 4"])
+    alloc scopes := e.ask("scopes", {frameId: 1}).scopes
+    check("both scopes", [s.name for s in scopes], ["Variables", "File"])
+    check("those of the file", dict_keys(e.variables(scopes[1].variablesReference)), ["Dog", "walk", "rex", "xs"])
+    check("another value", e.ask("setVariable", {variablesReference: scopes[0].variablesReference, name: "total", value: "total * 2"}).value, "84")
+    check("another item", e.ask("setVariable", {variablesReference: v.items.variablesReference, name: "3", value: "half"}).value, "3.5")
+    check("they are there", e.value("[total, items]"), "[84, [1, 2, 3, 3.5]]")
+    check("what is not there", e.value("nobody + 1"), "there is no nobody here")
+    check("what can be typed", [t.label for t in e.ask("completions", {frameId: 1, text: "rex.s", column: 6}).targets], ["speak"])
+    check("frames", [f"{f.name}:{f.line} {f.source.name}" for f in e.ask("stackTrace", {threadId: 1}).stackFrames], ["walk:21 walk.omg", "<top-level>:34 walk.omg"])
+    check("a frame further out", e.ask("evaluate", {expression: "rex.name", frameId: 2, context: "watch"}).result, "\"Rex\"")
+    e.ask("setBreakpoints", {source: {path: program}, breakpoints: []})
+    check("steps", [e.after("next"), e.after("next"), e.after("next"), e.after("next"), e.after("next")],
+        ["step walk:22", "step walk:19", "step walk:20", "step walk:21", "step walk:25"])
+    check("into a proc in a variable", [e.after("next"), e.after("next"), e.after("stepIn")], ["step walk:26", "step walk:27", "step __anon_1:26"])
+    check("to the end", e.after("continue"), "exited 0")
+    check("all that it said", e.said.stdout, "Rex Rex \n114.5\n")
+    check("and nothing else", e.said.stderr, "")
+    check("it does not know a program any more", e.ask("stackTrace", {threadId: 1}), "no program runs")
+    check("it ends", e.end(), 0)
+}
+
+# An error that nothing catches, input, a terminal, a program that runs on.
+proc others(debugger: String, folder: String, errors: String) {
+    alloc e := Editor(debugger)
+    e.ask("initialize", {**FIRST, linesStartAt1: false})
+    e.ask("launch", {program: errors, stopOnEntry: true, console: "integratedTerminal"})
+    e.event(["initialized"])
+    e.ask("setExceptionBreakpoints", {filters: ["uncaught"]})
+    e.ask("configurationDone", none)
+    check("in a terminal, lines from 0", e.stop(), "entry <top-level>:10")
+    check("the error", e.after("continue"), "exception thrower:3")
+    check("which one", e.ask("exceptionInfo", {threadId: 1}).description, "KeyError: deep")
+    check("it ends by it", e.after("continue"), "exited 1")
+    check("the end", e.end(), 0)
+
+    alloc file := folder + "/echo.omg"
+    save(file, ";;;omg\nloop true {\n    alloc line := stdin_readline()\n    if line == false { break }\n    emit \"<\" + line + \">\"\n}\nemit \"\\u00e4\\u20ac\\U0001f600\"\n")
+    e := Editor(debugger)
+    e.ask("initialize", FIRST)
+    e.ask("launch", {program: file})
+    e.ask("configurationDone", none)
+    e.ask("omg/input", {text: "one\ntwo\n"})
+    alloc until := clock_ms() + PATIENCE
+    loop e.said.stdout != "<one>\n<two>\n" { e.listen(until) }
+    e.ask("setBreakpoints", {source: {path: file}, breakpoints: [{line: 5}]})
+    e.ask("omg/input", {text: "three\n"})
+    check("a breakpoint while it waits", e.stop(), "breakpoint <top-level>:5")
+    e.ask("continue", {threadId: 1})
+    check("not while it runs", e.ask("stackTrace", {threadId: 1}), "the program runs")
+    e.ask("pause", {threadId: 1})
+    check("stopped where it waits", str.starts_with(e.stop(), "pause "), true)
+    e.ask("continue", {threadId: 1})
+    e.ask("omg/input", {end: true})
+    check("no more input", e.event(["exited"]).exitCode, 0)
+    check("characters of every length", e.said.stdout, "<one>\n<two>\n<three>\n\u00e4\u20ac\U0001f600\n")
+    check("the end of it", e.end(), 0)
+
+    e := Editor(debugger)
+    e.takes := false
+    e.ask("initialize", FIRST)
+    check("no terminal", str.index_of(e.ask("launch", {program: file, console: "externalTerminal"}), "no terminal here") >= 0, true)
+    check("and no program", e.ask("threads", none).threads[0].id, 1)
+    e.end()
+
+    save(folder + "/broken.omg", ";;;omg\nemit 1 +\n")
+    for [what, wants, part] in [["no file", {program: "/nowhere.omg"}, "there is no /nowhere.omg"], ["nothing said", {}, "`program` has to say which one"],
+        ["a program with a mistake", {program: folder + "/broken.omg"}, "SyntaxError"], ["no program at all", {program: errors, console: 5, args: 7}, ""]] {
+        e := Editor(debugger)
+        e.ask("initialize", FIRST)
+        alloc said := e.ask("launch", wants)
+        check(what, type_of(said) == 4 and str.index_of(said, part) >= 0 ? "" : said, "")
+        check("a request that needs one", e.ask("stackTrace", {threadId: 1}), "no program runs")
+        check("it ends after " + what, e.end(), 0)
+    }
+}
+
+proc save(name: String, text: String) {
+    alloc h := file_open(name, "w")
+    file_write(h, text)
+    file_close(h)
+}
+
+# --- at random ---
+
+alloc COMMANDS := ["continue", "next", "stepIn", "stepOut", "pause", "stackTrace", "scopes", "variables", "evaluate", "setVariable", "setExpression",
+    "setBreakpoints", "setFunctionBreakpoints", "setExceptionBreakpoints", "completions", "threads", "exceptionInfo", "breakpointLocations",
+    "loadedSources", "omg/input", "configurationDone", "launch", "nothing"]
+alloc TEXTS := ["n", "xs", "xs[0]", "d.k", "1 / 0", "", "(", "a := 5", "[x for x in 3]", "f\"{n}\"", "speak()", "length", "\\", "a.b.c", "{a: 1}", "-", "9223372036854775807 + 1"]
+
+proc at_random(debugger: String, folder: String, seed: Int) {
+    alloc r := programs.Rolls(seed)
+    alloc file := folder + "/random.omg"
+    alloc made := programs.Program(seed)
+    save(file, made.text(false))
+    alloc e := Editor(debugger)
+    e.ask("initialize", FIRST)
+    if r.below(5) > 0 { e.ask("launch", {program: file, stopOnEntry: r.below(2) == 0}) }
+    alloc asked := []
+    for _ in 0..150 {
+        alloc what := r.one_of(COMMANDS)
+        if what in ["launch", "configurationDone"] and r.below(4) > 0 { continue }
+        alloc a := {threadId: 1, frameId: r.below(5), variablesReference: r.below(12), expression: r.one_of(TEXTS), value: r.one_of(TEXTS), name: r.one_of(["a", "0", "xs", ""]),
+            text: r.one_of(TEXTS), column: r.below(5), line: r.below(60) - 3, start: r.below(4), count: r.below(4), filters: [r.one_of(["all", "uncaught", "x"])], program: file}
+        if r.below(3) > 0 { a.source := {path: r.below(8) == 0 ? "/no" : file} }
+        if r.below(6) > 0 { a.breakpoints := [{line: r.below(60), name: "p" + r.below(4), condition: r.below(3) == 0 ? r.one_of(TEXTS) : "", hitCondition: r.one_of(["", "3", ">= 2", "x"])} for _ in 0..r.below(4)] }
+        # Now and then something is missing or is of another kind.
+        if r.below(5) == 0 { dict_delete(a, r.one_of(["frameId", "variablesReference", "expression", "name", "line", "text", "value"])) }
+        if r.below(8) == 0 { a[r.one_of(["frameId", "variablesReference", "expression", "source", "breakpoints", "filters", "line"])] := r.one_of([none, "x", -1, [], {}, 1.5]) }
+        append(asked, e.send(what, r.below(20) == 0 ? none : a))
+        if r.below(3) == 0 { e.hear(list_pop(asked)) }
+    }
+    for n in asked { e.hear(n) }
+    check(f"it ends ({seed})", e.end(), 0)
+}
+
+proc main(): Int {
+    alloc debugger := args[1]
+    alloc folder := args[2]
+    alloc more := args[3:]
+    alloc cases := path.normalize(path.join(current_dir, "tests/debugger/cases"))
+    as_editors_do(debugger, cases + "/walk.omg")
+    others(debugger, folder, cases + "/errors.omg")
+    if length(more) == 2 {
+        for i in 0..int(more[1]) {
+            try { at_random(debugger, folder, int(more[0]) + i) } except err {
+                bad += 1
+                emit f"FAIL number {int(more[0]) + i}: {err}"
+            }
+        }
+    }
+    emit bad == 0 ? f"PASS [dap]: {many} checks" : f"{bad} of {many} wrong"
+    return bad == 0 ? 0 : 1
+}
+exit(main())
