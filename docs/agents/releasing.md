@@ -31,6 +31,10 @@ only when the maintainer has said so for this version.
 extension has its own, in `vscode/package.json`, because it changes at
 its own pace.
 
+In the repository `std/ui` finds the files that it is made of in `tools/`. In a release they lie
+in `bin/tools/`, picked out by `scripts/imports.omg`, with those fonts of `tools/draw/fonts` that
+windows are written in. So `bin/std/ui.omg` is in a release and not in the `bin/` of the repository.
+
 The script builds a clean export of the last commit in a fixed folder,
 so the same commit gives the same bytes on any Linux x86-64 machine with
 the same `tar`, `gzip` and `zip`. Two things are exceptions: the extension, and the
