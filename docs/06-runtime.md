@@ -523,11 +523,10 @@ capture itself: its captures are collected before it exists, and a
 closure that owned a reference to itself would never be freed.
 
 Args are passed inline rather than as an array, so cc -O3 can sibling-call
-optimize tail calls. `OMG_MAX_ARITY = 32`; bump it (everywhere) if you need
-more parameters. The cap *only* applies to the C-AOT path
-(`omg --build foo.omg --target c`); the VM, machine code and the
-JavaScript path have no such limit. Most OMG procs use ≤9 — the headroom is just so the constraint
-stays invisible.
+optimize tail calls. There are 32 of them (`OMG_MAX_ARITY`), and the ones a proc
+does not use are `none`. Most OMG procs use ≤9; for a program with more than 32
+somewhere the C back end writes that many into every such function (`c_width` in
+`native-c.omg`).
 
 ## Exception handling and tracebacks
 
