@@ -12251,6 +12251,18 @@ static Value omg_builtin_ffi_callback_free(Value ptr) {
 /* call_builtin(name, args_list) — dispatch to another builtin by name.
  * Used by the OMG-in-OMG interpreter to evaluate generic OP_BUILTIN
  * instructions without a hard-coded switch. */
+/* co_make() and the others that end in what these two say. */
+static Value omg_no_coroutines_1(Value a) {
+    (void)a;
+    omg_panic("RuntimeError", "coroutines are not here yet in a program built through C");
+    return omg_none();
+}
+
+static Value omg_no_coroutines_2(Value a, Value b) {
+    (void)b;
+    return omg_no_coroutines_1(a);
+}
+
 static Value omg_call_builtin(Value name, Value args) {
     if (name.tag != OMG_STR || args.tag != OMG_LIST) {
         omg_panic("TypeError", "call_builtin() expects a name and argument list");
@@ -12265,6 +12277,11 @@ static Value omg_call_builtin(Value name, Value args) {
 
     if (argc == 1) {
         if (strcmp(n, "bytes_shared") == 0) return omg_builtin_bytes_shared(a[0]);
+        if (strcmp(n, "co_make") == 0) return omg_no_coroutines_1(a[0]);
+        if (strcmp(n, "co_run") == 0) return omg_no_coroutines_1(a[0]);
+        if (strcmp(n, "co_value") == 0) return omg_no_coroutines_1(a[0]);
+        if (strcmp(n, "co_rest") == 0) return omg_no_coroutines_1(a[0]);
+        if (strcmp(n, "co_wait") == 0) return omg_no_coroutines_1(a[0]);
         if (strcmp(n, "shared_make") == 0) return omg_builtin_shared_make(a[0]);
         if (strcmp(n, "shared_open") == 0) return omg_builtin_shared_open(a[0]);
         if (strcmp(n, "shared_remove") == 0) return omg_builtin_shared_remove(a[0]);
@@ -12433,6 +12450,9 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "clipboard_set") == 0) return omg_builtin_clipboard_set(a[0], a[1]);
         if (strcmp(n, "ffi_sym") == 0)       return omg_builtin_ffi_sym(a[0], a[1]);
         if (strcmp(n, "ffi_callback") == 0)  return omg_builtin_ffi_callback(a[0], a[1]);
+        if (strcmp(n, "co_make") == 0) return omg_no_coroutines_2(a[0], a[1]);
+        if (strcmp(n, "co_run") == 0) return omg_no_coroutines_2(a[0], a[1]);
+        if (strcmp(n, "co_fail") == 0) return omg_no_coroutines_2(a[0], a[1]);
     }
     if (argc == 3) {
         if (strcmp(n, "pty_resize") == 0) return omg_builtin_pty_resize(a[0], a[1], a[2]);

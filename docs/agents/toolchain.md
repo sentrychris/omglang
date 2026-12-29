@@ -776,7 +776,8 @@ as C structs, with their sizes checked.
 
 `core.omg` (values, memory, strings, lists, dicts, errors), `float.omg`
 (parsing and printing floats, x87 maths), `builtins.omg` (every
-`bi_*` and `rt_bi_init`), and one system layer, `linux.omg` (with
+`bi_*` and `rt_bi_init`), `coroutines.omg` (procs with a stack of their
+own that can stand still, for generators and tasks), and one system layer, `linux.omg` (with
 `macos.omg` on macOS) or `windows.omg` (`os_*` procs). They are joined and compiled on every
 `--build` (about 0.1 s) in **raw mode**: one untagged 64-bit word per
 value, wrapping arithmetic, UPPER_CASE top-level Int `alloc` as
