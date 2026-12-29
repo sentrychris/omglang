@@ -41,15 +41,30 @@ x := 5                          # a proc's name is a variable like others
 emit x + 1                      # 6
 ```
 
-**[names.once]** At the top level of a file a name is declared once. A second time is a SyntaxError, also in the two branches of an `if`.
+**[names.once]** At the top level of a file a name is declared once. A second time is a SyntaxError, also in a block. Only `alloc` may stand again in another block, if neither of the two is in the other:
+the branches of an `if`, two loops, a `try` and its `except`. It is the same variable, and gets another value.
 
 ```omg
 ;;;omg
 alloc x := 1
-if x == 1 { alloc y := 1 } else { alloc y := 2 }        # SyntaxError
+if x == 1 { alloc y := "one" } else { alloc y := "more" }
+emit y                          # one
+for i in 0..3 { alloc y := i }
+emit y                          # 2
 ```
 
-**[names.again]** In a proc `alloc` may declare a name again. It gives the variable another value; whoever holds the variable from before, a nested proc, keeps that one.
+```omg
+;;;omg
+if 1 in [1] { alloc x := 1 }
+alloc x := 2                    # SyntaxError
+```
+
+```omg
+;;;omg
+if 1 in [1] { proc f() { return 1 } } else { alloc f := 2 }     # SyntaxError
+```
+
+**[names.again]** In a proc `alloc` may declare a name again, in the same block too. It gives the variable another value; whoever holds the variable from before, a nested proc, keeps that one.
 
 ```omg
 ;;;omg

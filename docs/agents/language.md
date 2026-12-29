@@ -202,10 +202,12 @@ facts x > 0             # assertion: AssertionError when false
 Rules:
 
 - At the top level of a file each name is declared once, by `alloc`,
-  `proc`, `class` or `import`. Anything else is a SyntaxError, also in the
-  two branches of an `if`. Put the `if` into the proc, or give the two
-  different names. Inside a proc, `alloc` again just rebinds, and each
-  branch can have a proc of its own.
+  `proc`, `class` or `import`. Anything else is a SyntaxError. Only `alloc`
+  may stand again in a block that is neither around the first one nor in it,
+  as in the two branches of an `if` or in the next loop: it is the same
+  variable. For a proc put the `if` into it, or give the two different
+  names. Inside a proc, `alloc` again just rebinds, and each branch can
+  have a proc of its own.
 - A proc of the top level can be called above the place where it stands, and
   its name can be used as a value there: `alloc table := {add: do_add}` may
   come before `proc do_add`. (Classes and variables are there only below
