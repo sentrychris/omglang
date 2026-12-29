@@ -1,0 +1,202 @@
+;;;omg
+
+# mail: mails in a terminal, and from scripts.
+#
+#   mail                                  the newest in the inbox
+#   mail 1734                             read this one
+#   mail -s "Backup is done" ada@example.org < report.txt
+#   mail -s "The photos" -a cat.jpg -a dog.jpg ada@example.org bob@example.org
+#   mail -F                               look for new ones first
+#   mail -l                               the folders
+#
+# It works on the same mails as the window (omg-mail) and with the same accounts, which are set
+# up there. What is sent waits in the outbox until there is a line, and the postman sends it.
+
+import "../apps/files/kinds.omg" as kinds
+import "../desktop/settings.omg" as settings
+import "../unix/lib/cmd.omg" as cmd
+import "../unix/lib/secret.omg" as secret
+import "lib/accounts.omg" as accounts
+import "lib/message.omg" as message
+import "lib/outbox.omg" as outbox
+import "lib/post.omg" as post
+import "lib/store.omg" as store
+import "lib/write.omg" as write
+import "reading.omg" as reading
+import "words.omg" as words
+import "std/path" as path
+import "std/str" as str
+
+alloc USAGE := "[-A ACCOUNT] [-f FOLDER] [-n COUNT] [-Flu] [NUMBER...]
+       mail -s SUBJECT [-A ACCOUNT] [-c COPY] [-b HIDDEN] [-a FILE]... ADDRESS..."
+
+# What a mail says must not do anything to the terminal, or look like something else.
+proc clean(text) {
+    alloc out := []
+    for c in text {
+        alloc n := ascii(c)
+        if n < 32 and c != "\n" and c != "\t" or n >= 127 and n < 160 or n >= 0x202A and n <= 0x202E or n >= 0x2066 and n <= 0x2069 { continue }
+        append(out, c)
+    }
+    return list_join(out, "")
+}
+proc one_line(text) { return str.replace_all(str.replace_all(clean(text), "\n", " "), "\t", " ") }
+
+proc account(name) {
+    alloc all := []
+    try { all := accounts.all() } except e { cmd.fail(cmd.why(e)) }
+    if all == [] { cmd.fail("no account is set up yet: omg-mail does that") }
+    if name == none { return all[0] }
+    for a in all { if a.id == name or str.to_lower(a.address) == str.to_lower(name) { return a } }
+    return cmd.fail(f"there is no account {name}, only {list_join([a.address for a in all], ", ")}")
+}
+
+proc folder(box, name) {
+    if name == none { return "INBOX" }
+    alloc looks := str.to_lower(name)
+    for f in box.folders() { if f.use != "" and f.use == looks or str.to_lower(f.name) == looks or f.path == name or str.to_lower(words.folder_name(f)) == looks { return f.path } }
+    return cmd.fail(f"there is no folder {name}: mail -l shows them")
+}
+
+# Talks to the postman until until(message) says that it is enough. False when `ms` go by without a word.
+proc wait(t, ms, until) {
+    loop true {
+        if length(tcp_poll([t.h], [], ms)[0]) == 0 { return false }
+        alloc all := t.hear()
+        if all == none { cmd.fail("the program that fetches the mails has ended") }
+        for m in all {
+            if has_key(m, "state") {
+                if m.state == "password" {
+                    if m.why != "" { cmd.warn(f"the server did not take the password: {one_line(m.why)}") }
+                    # who stands at a terminal can say it, and scripts need the keyring
+                    if not cmd.is_terminal(0) { cmd.fail("the password is not in the keyring: say it to omg-mail, which can keep it") }
+                    alloc said := secret.ask("Password: ")
+                    if said == none { cmd.fail("no password, no mails") }
+                    t.say({"do": "password", password: said})
+                }
+                if m.state == "certificate" { cmd.fail(f"{m.host} cannot show that it is the right server: omg-mail shows its certificate") }
+                if m.state == "offline" and m.why != "" { cmd.fail(one_line(m.why)) }
+            }
+            if until(m) { return true }
+        }
+    }
+}
+
+proc send(o, a) {
+    alloc m := {to: [], subject: o.s ?? "", text: "", files: []}
+    for w in o.rest { m.to := m.to + message.addresses(w) }
+    for [letter, value] in o.given {
+        if letter == "a" {
+            alloc at := value
+            try { append(m.files, {name: path.basename(at), kind: kinds.type_of_file(at), data: store.whole(at)}) } except e { cmd.fail(f"{at}: {cmd.why(e)}") }
+        }
+        if letter == "c" { m.cc := (has_key(m, "cc") ? m.cc : []) + message.addresses(value) }
+        if letter == "b" { m.bcc := (has_key(m, "bcc") ? m.bcc : []) + message.addresses(value) }
+    }
+    if m.to == [] { cmd.bad_usage("who should get it?") }
+    if cmd.is_terminal(0) { cmd.to_stderr("Write the mail, and end it with Ctrl+D on a line of its own:\n") }
+    m.text := message.plain(cmd.all_of("-"))
+    alloc box := store.Box(a.id)
+    alloc name := ""
+    try { name := outbox.put(box, a, m, []) } except e { cmd.fail(cmd.why(e)) }
+    box.close()
+    outbox.call(a, args).close()
+    return none
+}
+
+proc main() {
+    alloc o := cmd.options("s:c:b:a:A:f:n:Flu", {subject: "s", copy: "c", hidden: "b", attach: "a", account: "A", folder: "f", number: "n", fetch: "F", folders: "l", unread: "u"})
+    alloc a := account(o.A)
+    alloc writes := o.s != none
+    for w in o.rest { if str.contains(w, "@") { writes := true } }
+    if writes { return send(o, a) }
+    alloc box := store.Box(a.id)
+    try { return read(o, a, box) } finally { box.close() }
+}
+
+proc read(o, a, box) {
+    if o.F > 0 {
+        alloc t := post.call(a.id, args)
+        t.say({"do": "now"})
+        alloc st := {works: false}
+        # he goes to work, and is done when he says that he waits
+        wait(t, 120_000, proc(m) {
+            if has_key(m, "state") and m.state == "works" { st.works := true }
+            return has_key(m, "state") and m.state == "online" and st.works
+        })
+        t.close()
+    }
+    if o.l > 0 {
+        for f in words.in_order(box.folders()) { cmd.line(f"{cmd.pad_left(f"{f.unseen}", 6)} {cmd.pad_left(f"{f.count}", 7)}  {one_line(words.folder_name(f))}") }
+        return none
+    }
+    alloc p := folder(box, o.f)
+    if o.rest != [] {
+        for i, w in o.rest {
+            if i > 0 { cmd.line("") }
+            show(a, box, p, cmd.number(w, "a mail"))
+        }
+        return none
+    }
+    alloc l := box.list(p)
+    alloc most := o.n == none ? 20 : cmd.number(o.n, "count")
+    alloc rows := []
+    for k in l.names() {
+        alloc e := l.get(k)
+        if "\\Deleted" in e.f or o.u > 0 and "\\Seen" in e.f { continue }
+        append(rows, [e.d ?? 0, int(k), e])
+    }
+    rows := cmd.sorted(rows, proc(x, y) { return x[0] < y[0] or x[0] == y[0] and x[1] < y[1] })
+    if rows == [] {
+        if l.names() == [] and box.folders() == [] { cmd.warn("nothing was fetched yet: mail -F does that") }
+        return none
+    }
+    alloc to := box.folder(p) != none and box.folder(p).use in ["sent", "drafts"]
+    alloc wide := cmd.width()
+    alloc hours := settings.read(settings.file()).clock
+    # the newest is the last one, just above the next command
+    for [when, uid, e] in rows[length(rows) > most ? length(rows) - most : 0:] {
+        alloc sign := "\\Seen" in e.f ? " " : "N"
+        alloc who := one_line(words.people(to ? e.t : e.w))
+        alloc line := f"{sign}{"\\Flagged" in e.f ? "*" : " "}{cmd.pad_left(f"{uid}", 6)}  {cmd.pad_right(words.when(when == 0 ? none : when, time_ms(), hours), 12)} {cmd.pad_right(length(who) > 24 ? who[:23] + "…" : who, 24)} {one_line(e.b)}"     # time of day: today's mails show the hour
+        cmd.line(cmd.is_terminal(1) and length(line) > wide ? line[:wide - 1] + "…" : line)
+    }
+    return none
+}
+
+proc show(a, box, p, uid) {
+    alloc b := box.mail(p, uid)
+    if b == none {
+        if box.list(p).get(f"{uid}") == none { cmd.fail(f"there is no mail {uid} in {p}") }
+        alloc t := post.call(a.id, args)
+        t.say({"do": "get", folder: p, uid: uid})
+        alloc st := {why: "it takes too long"}
+        wait(t, 60_000, proc(m) {
+            if not has_key(m, "got") or m.got != [p, uid] { return false }
+            st.why := m.why
+            return true
+        })
+        t.close()
+        b := box.mail(p, uid)
+        if b == none { cmd.fail(f"the mail {uid} could not be fetched: {st.why}") }
+    }
+    alloc m := message.read(b)
+    alloc c := message.content(m)
+    for name in ["From", "To", "Cc"] {
+        alloc list := message.people(m, name)
+        if list != [] { cmd.line(f"{name}: {one_line(list_join([words.long(x) for x in list], ", "))}") }
+    }
+    alloc when := message.moment(m)
+    if when != none { cmd.line(f"Date: {words.at_length(when, settings.read(settings.file()).clock)}") }
+    cmd.line(f"Subject: {one_line(message.said(m, "Subject"))}")
+    for f in c.files { cmd.line(f"File: {one_line(message.name_of(f))} ({words.size(length(message.bytes(f)))})") }
+    cmd.line("")
+    cmd.line(clean(reading.in_words(c)))
+    # read is read, also for the window and the server
+    alloc e := box.list(p).get(f"{uid}")
+    if e != none and not ("\\Seen" in e.f) {
+        box.ask({"do": "mark", folder: p, uids: [uid], flags: ["\\Seen"], on: true})
+        post.call(a.id, args).say({"do": "act"})
+    }
+    return none
+}

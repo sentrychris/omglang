@@ -1,0 +1,933 @@
+;;;omg
+
+# tools/mail/desk.omg
+#
+# The main window: folders at the side, the mails of one of them, and the one that is chosen.
+# It shows what is on the disk (lib/store.omg) and talks to a postman for each account
+# (lib/post.omg), so it never waits for a server.
+#
+#     alloc d := desk.Desk(win, {
+#         args: args, now: proc() { return time_ms() }, hours: "24",
+#         open: proc(win) { },           # another window of this program
+#         call: post.call                # how to get hold of a postman; tests have their own
+#     })
+#     win.show(d.root)
+#     d.begin()
+
+import "../desktop/notify.omg" as notify
+import "../keys/ask.omg" as keys
+import "../lang/errors.omg" as errors
+import "../lang/say.omg" as say
+import "../print/ask.omg" as printing
+import "../ui/core.omg" as core
+import "../ui/ui.omg" as ui
+import "asking.omg" as asking
+import "lib/accounts.omg" as accounts
+import "lib/imap.omg" as imap
+import "lib/leads.omg" as leads
+import "lib/message.omg" as message
+import "lib/sight.omg" as sight
+import "lib/store.omg" as store
+import "list.omg" as list
+import "reading.omg" as reading
+import "setup.omg" as setup
+import "signs.omg" as signs
+import "words.omg" as words
+import "writing.omg" as writing
+import "std/files" as files
+import "std/path" as path
+import "std/str" as str
+
+alloc READ_AFTER := 1000             # ms on show, and it counts as read
+alloc CHOSEN_AFTER := 120            # ms before a mail is shown while somebody runs through the list
+
+class Desk {
+    proc init(win, o) {
+        self.win := win
+        self.o := o
+        self.posts := {}             # id of an account -> {account, box, talk, state, asks}
+        self.order := []             # the ids, as the accounts stand in their file
+        self.places := []            # for each row of the list of folders: {id, path, use, out}
+        self.here := none            # the one that is open
+        self.shown := none           # the mail on show: {id, path, uid}
+        self.waits := none           # the one that is being fetched
+        self.found := none           # {words, uids}: what the server has found
+        self.timers := {}
+        self.asked := 0
+        self.answers := {}           # number of a question to a postman -> proc
+        self.heard_hosts := {}       # where links may lead without another question
+        self.dialog := none
+
+        self.folders := ui.set(ui.List("Folders", [], proc(l) { self.go(l.at) }), {grow: 1, rows_high: 12})
+        self.folders.menu := proc() { return self.folder_menu() }
+        self.folders.takes := {
+            offer: proc(l, load, row, held) { return load.kind == "mails" and self.may_drop(load, row) ? say.fill("Move to {1}", [self.places[row].name]) : "" },
+            take: proc(l, load, row, held) { self.move(load.data, self.places[row].path) },
+            wait: none
+        }
+        self.mails := ui.set(list.Mails(o, proc(t) { self.chosen() }), {grow: 1})
+        self.mails.on_remove := proc() { self.remove() }
+        self.mails.on_open := proc(t) { self.open_it() }
+        self.mails.menu := proc() { return self.mail_menu() }
+        self.mails.loads := proc(t, row) { return self.here == none or self.here.out ? none : {kind: "mails", data: t.keys(), from: self.here, text: say.many(length(t.keys()), "One mail", "{n} mails", []), icon: "mail"} }
+        self.reading := reading.Reading({
+            on_link: proc(address) { self.lead(self.win, address) }, on_status: proc(text) { self.below.set_text(text) },
+            on_file: proc(file, open) { self.take_file(self.win, file, open) }, on_files: proc(all) { self.take_files(self.win, all) },
+            reads: proc() { return self.win.host != none and self.win.host.reader() != 0 }, hours: o.hours
+        })
+        self.search := ui.set(ui.Field("Search", "", proc(f) { self.later("search", 200, proc() { self.look_for() }) }), {hint: "Search", icon: "search", width: 220, on_enter: proc(f) { self.look_far() }})
+        self.below := ui.set(ui.Label(""), {as_is: true, color: "muted", grow: 1})
+        self.state := ui.set(ui.Label(""), {as_is: true, color: "muted", role: "status", news: ""})
+        self.trouble := ui.set(ui.Label(""), {wrap: true, widest: 4000, as_is: true, role: "alert", grow: 1})
+        self.trouble_box := ui.set(ui.Box(ui.set(ui.Row([self.trouble, ui.set(ui.Button("OK", proc() { self.say("") }), {flat: true})]), {gap: 8})), {pad: 8, fill: "raised"})
+        self.trouble_box.show(false)
+
+        alloc button := proc(text, icon, tip, fn) { return ui.set(ui.Button(text, fn), {icon: icon, flat: text == "", tip: tip}) }
+        # say: "Write", "Reply", "Reply to all", "Forward", "Archive", "Delete", "Look for new mails"
+        self.buttons := {
+            write: ui.set(button("Write", "edit", "", proc() { self.write(none) }), {primary: false}), answer: button("Reply", "answer", "", proc() { self.answer("one") }),
+            all: button("Reply to all", "answer_all", "", proc() { self.answer("all") }), on: button("Forward", "send_on", "", proc() { self.answer("on") }),
+            archive: button("Archive", "archive", "", proc() { self.archive() }), remove: button("Delete", "trash", "", proc() { self.remove() }),
+            look: button("", "refresh", "Look for new mails", proc() { self.look() })
+        }
+        self.buttons.look.name := say.of("Look for new mails")
+        alloc b := self.buttons
+        self.bar := ui.MenuBar([["File", proc() { return self.mail_items() }], ["Mail", proc() { return self.mail_menu() }], ["Folder", proc() { return self.folder_menu() }], ["View", proc() { return self.view_menu() }]])
+        self.split := ui.set(ui.Split(self.mails, self.reading), {upright: true, part: 0.4, grow: 1})
+        self.main := ui.set(ui.Split(self.folders, self.split), {part: 0.2, grow: 1})
+        self.root := ui.set(ui.Column([
+            self.bar,
+            ui.set(ui.Row([b.write, b.answer, b.all, b.on, b.archive, b.remove, b.look, ui.Space(), self.search]), {pad: 6, gap: 6}),
+            self.trouble_box, self.main, ui.Line(),
+            ui.set(ui.Row([self.below, self.state]), {pad: 6, gap: 12})
+        ]), {gap: 0})
+        win.shortcut("F5", proc() { self.look() })
+        win.shortcut("Ctrl+Shift+F", proc() { win.set_focus(self.search) })
+    }
+
+    # === accounts ============================================================
+
+    proc begin() {
+        alloc list := []
+        try { list := accounts.all() } except e { self.say(errors.sentence(e)) }
+        self.take_accounts(list)
+        if list == [] { self.set_up(none) } else { self.go_first() }
+        self.win.every(1000, proc() { leads.listen() })
+        return self.recover()
+    }
+    proc take_accounts(list) {
+        alloc now := {}
+        for a in list {
+            alloc p := has_key(self.posts, a.id) ? self.posts[a.id] : {account: a, box: store.Box(a.id), talk: none, state: {state: "works", why: ""}, asks: false, kept: false}
+            now[a.id] := p
+            if p.account != a or p.talk == none {
+                p.account := a
+                self.hang_up(p, true)
+                self.connect(p)
+            }
+        }
+        for id, p in self.posts {
+            if has_key(now, id) { continue }
+            self.hang_up(p, true)
+            p.box.close()
+        }
+        self.posts := now
+        self.order := [a.id for a in list]
+        self.fill_places()
+        return self.show_state()
+    }
+    # `ends`: he is to go, because the account is another one now.
+    proc hang_up(p, ends) {
+        if p.talk == none { return none }
+        if ends { p.talk.say({"do": "end"}) }
+        if p.talk.h != none { self.win.deaf(p.talk.h) }
+        p.talk.close()
+        p.talk := none
+        return none
+    }
+    proc connect(p) {
+        try { p.talk := self.o.call(p.account.id, self.o.args) } except e {
+            p.state := {state: "offline", why: errors.told(e)}
+            return none
+        }
+        alloc h := p.talk.h
+        self.win.hear(h, proc() { return self.hear(p, h) })
+        if self.here != none and self.here.id == p.account.id and not self.here.out { self.tell(p, {"do": "look", folder: self.here.path}) }
+        return none
+    }
+    proc hear(p, h) {
+        if p.talk == none { return self.win.deaf(h) }
+        alloc all := p.talk.hear()
+        for m in all ?? [] { if type_of(m) == type_of({}) { self.heard(p, m) } }
+        if p.talk != none and p.talk.h == none {
+            # he has gone: another one takes his place
+            self.win.deaf(h)
+            p.talk := none
+            self.later(f"call {p.account.id}", 2000, proc() { if p.talk == none and has_key(self.posts, p.account.id) { self.connect(p) } })
+        }
+        return none
+    }
+    proc tell(p, what) {
+        if p.talk == none { self.connect(p) }
+        return p.talk != none and p.talk.say(what)
+    }
+    # Something was written into the store.
+    proc act(id) { return self.tell(self.posts[id], {"do": "act"}) }
+
+    proc heard(p, m) {
+        alloc id := p.account.id
+        if has_key(m, "state") {
+            p.state := m
+            if m.state == "password" { self.ask_password(p) }
+            if m.state == "certificate" { self.ask_trust(p) }
+            if m.state == "online" and self.waits != none and self.waits.id == id { self.tell(p, {"do": "get", folder: self.waits.path, uid: self.waits.uid}) }
+            return self.show_state()
+        }
+        if has_key(m, "changed") {
+            self.later("places", 300, proc() { self.fill_places() })
+            if self.here != none and self.here.id == id and self.here.path == m.changed { self.later("mails", 200, proc() { self.fill_mails() }) }
+        } elif has_key(m, "folders") {
+            self.later("places", 100, proc() { self.fill_places() })
+        } elif has_key(m, "got") {
+            if self.waits != none and self.waits.id == id and [self.waits.path, self.waits.uid] == m.got {
+                self.waits := none
+                self.below.set_text("")
+                if m.why == "" { self.show({id: id, path: m.got[0], uid: m.got[1]}) } else { self.reading.clear(m.why == "gone" ? say.of("This mail is not there any more") : say.fill("This mail could not be fetched: {1}", [m.why])) }
+            }
+        } elif has_key(m, "far") {
+            if self.waits != none and [self.waits.path, self.waits.uid] == m.far and m.of > 0 { self.below.set_text(say.fill("Fetching the mail: {1}", [say.percent(m.have * 100 // m.of)])) }
+        } elif has_key(m, "found") or has_key(m, "folder") {
+            alloc n := f"{has_key(m, "found") ? m.found : m.folder}"
+            if has_key(self.answers, n) {
+                alloc fn := self.answers[n]
+                dict_delete(self.answers, n)
+                fn(m)
+            }
+        } elif has_key(m, "new") {
+            self.announce(p, m.new)
+        } elif has_key(m, "sent") or has_key(m, "out") {
+            self.later("places", 50, proc() { self.fill_places() })
+            if self.here != none and self.here.out { self.later("mails", 50, proc() { self.fill_mails() }) }
+            if has_key(m, "sent") { self.below.set_text(say.of("The mail is sent")) } else { self.look_at_out(p, m.out) }
+        } elif has_key(m, "failed") {
+            self.say(say.fill("The server did not do what was asked for: {1}", [m.why]))
+        }
+        return none
+    }
+
+    # A question to a postman whose answer comes later.
+    proc ask(p, what, fn) {
+        self.asked += 1
+        self.answers[f"{self.asked}"] := fn
+        return self.tell(p, {**what, id: self.asked})
+    }
+
+    # Mails that came in while somebody does something else.
+    proc announce(p, new) {
+        if length(new) == 0 { return none }
+        alloc n := new[0]
+        alloc who := length(n.from) > 0 ? words.people(n.from) : ""
+        alloc text := length(new) == 1 ? (n.subject == "" ? say.of("No subject") : n.subject) : say.many(length(new), "One new mail", "{n} new mails", [])
+        try { notify.send({title: length(new) == 1 and who != "" ? who : p.account.address, text: text, app: "omg-mail"}) } except e { }
+        return none
+    }
+
+    proc show_state() {
+        alloc says := ""
+        # what needs somebody comes first
+        for want in ["certificate", "password", "offline", "works", "online"] {
+            for id in self.order {
+                alloc p := self.posts[id]
+                if says == "" and p.state.state == want { says := length(self.order) > 1 ? say.about(p.account.address, words.state(p.state)) : words.state(p.state) }
+            }
+        }
+        self.state.set_text(says)
+        return none
+    }
+
+    # Something that the user has to know.
+    proc say(text) {
+        self.trouble.set_text(text)
+        return self.trouble_box.show(text != "")
+    }
+
+    # Call fn() once in `ms`, however often this is asked for meanwhile.
+    proc later(name, ms, fn) {
+        if has_key(self.timers, name) { return none }
+        self.timers[name] := self.win.after(ms, proc() {
+            dict_delete(self.timers, name)
+            return fn()
+        })
+        return none
+    }
+
+    # === passwords and certificates ==========================================
+
+    proc ask_password(p) {
+        if p.asks { return none }
+        p.asks := true
+        return asking.password(self.win, p.account, p.state.why, proc(password, keeps) {
+            p.asks := false
+            if password == none { return none }
+            if keeps { keys.put("mail/" + p.account.id, password, say.fill("Mail of {1}", [p.account.address])) } else { keys.drop("mail/" + p.account.id) }
+            return self.tell(p, {"do": "password", password: password})
+        })
+    }
+    proc ask_trust(p) {
+        if p.asks { return none }
+        p.asks := true
+        return asking.trust(self.win, p.state, proc(yes) {
+            p.asks := false
+            return yes ? self.tell(p, {"do": "trust", host: p.state.host, port: p.state.port, sum: p.state.sum}) : none
+        })
+    }
+    # `account` is one to change, or none for another one.
+    proc set_up(account) {
+        return setup.ask(self.win, {account: account, args: self.o.args}, proc(a, password, keeps) {
+            try { accounts.put(a) } except e { return self.say(errors.sentence(e)) }
+            if password != "" {
+                if keeps { keys.put("mail/" + a.id, password, say.fill("Mail of {1}", [a.address])) } else { keys.drop("mail/" + a.id) }
+            }
+            self.take_accounts(accounts.all())
+            if password != "" { self.tell(self.posts[a.id], {"do": "password", password: password}) }
+            if self.here == none { self.go_first() }
+            return none
+        })
+    }
+    proc drop_account(a) {
+        return ui.confirm(self.win, "Remove this account?", say.fill("The mails of {1} stay on the server. What is kept of them on this computer is deleted, also mails that were not sent yet.", [a.address]), "Remove", true, proc() {
+            alloc p := self.posts[a.id]
+            self.hang_up(p, true)
+            accounts.remove(a.id)
+            keys.drop("mail/" + a.id)
+            p.box.close()
+            dict_delete(self.posts, a.id)
+            try { files.remove_tree(path.join(store.place(), a.id)) } except e { self.say(errors.sentence(e)) }
+            if self.here != none and self.here.id == a.id {
+                self.here := none
+                self.shown := none
+                self.reading.clear("")
+            }
+            self.take_accounts(accounts.all())
+            return self.go_first()
+        })
+    }
+
+    # === folders =============================================================
+
+    proc fill_places() {
+        alloc places := []
+        alloc items := []
+        for id in self.order {
+            alloc p := self.posts[id]
+            if length(self.order) > 1 {
+                append(places, {id: id, path: "", use: "", out: false, name: p.account.address, may: false})
+                append(items, {text: p.account.address, icon: "user", note: ""})
+            }
+            for f in words.in_order(p.box.folders()) {
+                if not f.may_open { continue }
+                append(places, {id: id, path: f.path, use: f.use, out: false, name: words.folder_name(f), may: true})
+                # a draft is not something that waits to be read
+                append(items, {text: words.folder_name(f), icon: words.folder_icon(f), note: f.unseen > 0 and f.use != "drafts" and f.use != "sent" and f.use != "trash" ? say.number(f.unseen) : ""})
+            }
+            alloc out := p.box.out()
+            if out != [] {
+                append(places, {id: id, path: "", use: "out", out: true, name: say.of("Waiting to be sent"), may: true})
+                append(items, {text: say.of("Waiting to be sent"), icon: "send", note: say.number(length(out))})
+            }
+        }
+        self.places := places
+        self.folders.set_items(items)
+        alloc at := self.here == none ? -1 : self.row_of(self.here)
+        self.folders.set_at(at)
+        if at < 0 and self.here != none {
+            # the folder is gone, or nothing waits any more
+            self.here := none
+            self.go_first()
+        } elif self.here == none { self.go_first() }
+        return self.show_title()
+    }
+    proc row_of(place) {
+        for i, x in self.places { if x.id == place.id and x.path == place.path and x.out == place.out and x.may { return i } }
+        return -1
+    }
+    proc go_first() {
+        for i, x in self.places {
+            if x.use == "inbox" {
+                self.folders.set_at(i)
+                return self.go(i)
+            }
+        }
+        return none
+    }
+    proc go(row) {
+        if row < 0 or row >= length(self.places) { return none }
+        alloc x := self.places[row]
+        if not x.may {
+            # the name of an account: its inbox
+            for i, y in self.places { if y.id == x.id and y.use == "inbox" { self.folders.set_at(i) return self.go(i) } }
+            return none
+        }
+        if self.here != none and x.id == self.here.id and x.path == self.here.path and x.out == self.here.out { return none }
+        self.here := x
+        self.found := none
+        self.search.set_text("")
+        self.shown := none
+        self.waits := none
+        self.reading.clear("")
+        self.mails.columns[0].title := say.of(self.has_receivers() ? "To" : "From")
+        self.mails.at := -1
+        self.mails.picked := {}
+        self.fill_mails()
+        self.mails.roll_to(0)
+        self.show_title()
+        if not x.out { self.tell(self.posts[x.id], {"do": "look", folder: x.path}) }
+        return none
+    }
+    # Say to whom, and not from whom, because that is always the same.
+    proc has_receivers() { return self.here != none and (self.here.out or self.here.use in ["sent", "drafts"]) }
+    proc show_title() { return self.win.set_title(self.here == none ? say.of("Mail") : f"{self.here.name} – {self.posts[self.here.id].account.address}") }
+    proc box() { return self.posts[self.here.id].box }
+
+    # === the list ============================================================
+
+    proc fill_mails() {
+        if self.here == none { return self.mails.take([]) }
+        alloc rows := []
+        if self.here.out {
+            for o in self.box().out() { append(rows, [list_join(o.to, ", "), self.out_title(o), o.when, o.name, {f: ["\\Seen"], a: false}]) }
+        } else {
+            alloc l := self.box().list(self.here.path)
+            l.look()
+            alloc to := self.has_receivers()
+            alloc looks := str.to_lower(str.trim(self.search.text()))
+            for k in l.names() {
+                alloc e := l.get(k)
+                if "\\Deleted" in e.f { continue }
+                alloc who := words.people(to ? e.t : e.w)
+                if looks != "" and not (str.contains(str.to_lower(who), looks) or str.contains(str.to_lower(e.b), looks) or self.found != none and self.found.words == looks and has_key(self.found.uids, k) or has_address(e, looks)) { continue }
+                append(rows, [who, e.b == "" ? say.of("No subject") : e.b, e.d ?? 0, int(k), e])
+            }
+        }
+        self.mails.empty := say.of(str.trim(self.search.text()) != "" ? "Nothing was found. Enter searches the texts of the mails on the server." : "There are no mails here")
+        self.mails.take(rows)
+        return self.fit_buttons()
+    }
+    # A mail that waits, with what keeps it.
+    proc out_title(o) {
+        alloc title := has_key(o, "subject") and o.subject != "" ? o.subject : say.of("No subject")
+        # say: "{1} (refused: {2})", "{1} (nobody knows whether it was sent)", "{1} (being sent)"
+        if o.state == "refused" { return say.fill("{1} (refused: {2})", [title, o.why]) }
+        if o.state == "unsure" { return say.fill("{1} (nobody knows whether it was sent)", [title]) }
+        return o.state == "goes" ? say.fill("{1} (being sent)", [title]) : title
+    }
+
+    proc fit_buttons() {
+        alloc n := length(self.mails.picks())
+        alloc real := self.here != none and not self.here.out
+        alloc b := self.buttons
+        for k in [b.answer, b.all, b.on] { k.enable(n == 1 and real and self.shown != none) }
+        b.archive.enable(n > 0 and real and self.here.use != "archive" and self.box().used_as("archive") != none)
+        b.remove.enable(n > 0)
+        b.write.enable(length(self.order) > 0)
+        b.look.enable(length(self.order) > 0)
+        return none
+    }
+
+    # Here at once in what everybody sees of a mail; Enter also asks the server for its texts.
+    proc look_for() { return self.fill_mails() }
+    proc look_far() {
+        alloc looks := str.to_lower(str.trim(self.search.text()))
+        if looks == "" or self.here == none or self.here.out { return none }
+        alloc place := self.here
+        self.below.set_text(say.of("The server is searching…"))
+        return self.ask(self.posts[place.id], {"do": "search", folder: place.path, words: str.trim(self.search.text())}, proc(m) {
+            if self.here == none or self.here.id != place.id or self.here.path != place.path { return none }
+            alloc uids := {}
+            for u in m.uids { uids[f"{u}"] := true }
+            self.found := {words: looks, uids: uids}
+            self.below.set_text(m.why != "" ? say.fill("The server could not search: {1}", [m.why]) : say.many(length(m.uids), "The server has found one mail", "The server has found {n} mails", []))
+            return self.fill_mails()
+        })
+    }
+
+    # Somebody has chosen something in the list.
+    proc chosen() {
+        self.fit_buttons()
+        if has_key(self.timers, "show") {
+            self.win.cancel(self.timers["show"])
+            dict_delete(self.timers, "show")
+        }
+        return self.later("show", CHOSEN_AFTER, proc() { self.show_chosen() })
+    }
+    proc show_chosen() {
+        alloc keys := self.mails.keys()
+        if self.here == none { return none }
+        if length(keys) != 1 {
+            self.shown := none
+            self.waits := none
+            self.reading.clear(length(keys) == 0 ? "" : say.many(length(keys), "One mail is chosen", "{n} mails are chosen", []))
+            return self.fit_buttons()
+        }
+        alloc want := {id: self.here.id, path: self.here.path, uid: keys[0]}
+        if self.shown == want { return none }
+        if self.here.out {
+            self.shown := want
+            try { self.reading.show_mail(self.box().out_mail(keys[0], true), keys[0]) } except e { self.reading.clear("") }
+            return self.fit_buttons()
+        }
+        return self.show(want)
+    }
+
+    # Show this mail, as soon as it is here.
+    proc show(want) {
+        alloc p := self.posts[want.id]
+        alloc b := p.box.mail(want.path, want.uid)
+        if b == none {
+            self.shown := none
+            self.waits := want
+            self.reading.clear(p.state.state in ["online", "works"] ? say.of("The mail is being fetched…") : say.of("This mail is not on this computer yet. It is fetched as soon as there is a connection."))
+            self.tell(p, {"do": "get", folder: want.path, uid: want.uid})
+            return self.fit_buttons()
+        }
+        self.waits := none
+        self.shown := want
+        self.reading.show_mail(b, want)
+        self.fit_buttons()
+        self.win.after(READ_AFTER, proc() {
+            if self.shown != want or not has_key(self.posts, want.id) { return none }
+            alloc e := p.box.list(want.path).get(f"{want.uid}")
+            return e == none or "\\Seen" in e.f ? none : self.mark_in(want.id, want.path, [want.uid], "\\Seen", true)
+        })
+        return none
+    }
+
+    # The next mail that nobody has read.
+    proc next_new() {
+        alloc t := self.mails
+        alloc from := t.at >= 0 ? t.place[t.at] + 1 : 0
+        for i in [*t.order[from:], *t.order[:from]] {
+            if t.is_new(i) {
+                t.choose(i, 0)
+                return t.show_row(i)
+            }
+        }
+        self.below.set_text(say.of("Everything here is read"))
+        return none
+    }
+
+    # === doing something with mails ==========================================
+
+    proc mark_in(id, folder, uids, flag, on) {
+        self.posts[id].box.ask({"do": "mark", folder: folder, uids: uids, flags: [flag], on: on})
+        self.act(id)
+        self.later("places", 50, proc() { self.fill_places() })
+        return self.later("mails", 50, proc() { self.fill_mails() })
+    }
+    proc real() { return self.here != none and not self.here.out and length(self.mails.keys()) > 0 }
+    proc mark(flag, on) { return self.real() ? self.mark_in(self.here.id, self.here.path, self.mails.keys(), flag, on) : none }
+    # Is it so for all that are chosen?
+    proc all_have(flag) {
+        for i in self.mails.picks() { if not (flag in self.mails.flags(i)) { return false } }
+        return length(self.mails.picks()) > 0
+    }
+
+    # What is gone from here is not chosen any more, and the one beside it is shown.
+    proc go_on(do_it) {
+        alloc next := self.mails.neighbour()
+        do_it()
+        self.act(self.here.id)
+        self.shown := none
+        self.fill_mails()
+        alloc row := next == none ? -1 : self.mails.row_of(next)
+        if row >= 0 { self.mails.choose(row, 0) } else { self.chosen() }
+        return self.later("places", 50, proc() { self.fill_places() })
+    }
+    proc may_drop(load, row) {
+        if row < 0 or row >= length(self.places) { return false }
+        alloc to := self.places[row]
+        return to.may and not to.out and to.id == load.from.id and to.path != load.from.path
+    }
+    proc move(uids, to) {
+        if uids == [] or to == self.here.path { return none }
+        return self.go_on(proc() { self.box().ask({"do": "move", folder: self.here.path, uids: uids, to: to}) })
+    }
+    proc archive() {
+        alloc a := self.real() ? self.box().used_as("archive") : none
+        return a == none ? none : self.move(self.mails.keys(), a.path)
+    }
+    proc unwanted(yes) {
+        if not self.real() { return none }
+        alloc to := self.box().used_as(yes ? "junk" : "inbox")
+        return to == none ? none : self.move(self.mails.keys(), to.path)
+    }
+    proc remove() {
+        if self.here == none { return none }
+        alloc some := self.mails.keys()
+        if some == [] { return none }
+        if self.here.out {
+            return ui.confirm(self.win, "Do not send this?", say.many(length(some), "The mail is deleted.", "{n} mails are deleted.", []), "Delete", true, proc() {
+                for name in some { if self.box().out_one(name) != none and self.box().out_one(name).state != "goes" { self.box().out_gone(name, true) } }
+                self.shown := none
+                self.reading.clear("")
+                self.fill_places()
+                return self.here == none ? none : self.fill_mails()
+            })
+        }
+        alloc trash := self.box().used_as("trash")
+        if trash != none and self.here.use != "trash" and self.here.use != "junk" { return self.move(some, trash.path) }
+        return ui.confirm(self.win, "Delete for good?", say.many(length(some), "The mail is deleted on the server as well, and cannot be brought back.", "{n} mails are deleted on the server as well, and cannot be brought back.", []), "Delete", true, proc() {
+            return self.go_on(proc() { self.box().ask({"do": "drop", folder: self.here.path, uids: some}) })
+        })
+    }
+
+    # === folders of the server ===============================================
+
+    proc folder_asks(what, says) {
+        return self.ask(self.posts[self.here.id], {"do": "folder", **what}, proc(m) { return m.why == "" ? none : self.say(say.fill(says, [m.why])) })
+    }
+    proc make_folder() {
+        alloc some := self.box().folders()
+        alloc sign := "/"
+        alloc before := ""
+        for f in some { if f.sign != none and f.sign != "" { sign := f.sign } }
+        # some servers have all folders in the inbox
+        for f in some { if f.use != "inbox" and str.starts_with(str.to_upper(f.path), "INBOX" + sign) and before == "" { before := "INBOX" + sign } }
+        return ui.prompt(self.win, "New folder", "Name", "", "Make", proc(name) {
+            alloc t := str.trim(name)
+            return t == "" ? none : self.folder_asks({how: "make", path: imap.to_wire(before + t)}, "The folder could not be made: {1}")
+        })
+    }
+    proc rename_folder() {
+        alloc f := self.box().folder(self.here.path)
+        return ui.prompt(self.win, "Rename the folder", "Name", f.name, "Rename", proc(name) {
+            alloc t := str.trim(name)
+            return t == "" or t == f.name ? none : self.folder_asks({how: "rename", path: f.path, to: imap.to_wire(t)}, "The folder could not be renamed: {1}")
+        })
+    }
+    proc remove_folder() {
+        return ui.confirm(self.win, "Remove this folder?", say.fill("“{1}” and all mails in it are deleted on the server as well, and cannot be brought back.", [self.here.name]), "Remove", true, proc() {
+            return self.folder_asks({how: "remove", path: self.here.path}, "The folder could not be removed: {1}")
+        })
+    }
+    proc empty_folder() {
+        alloc uids := [int(k) for k in self.box().list(self.here.path).names()]
+        if uids == [] { return none }
+        return ui.confirm(self.win, "Delete for good?", say.many(length(uids), "The mail is deleted on the server as well, and cannot be brought back.", "{n} mails are deleted on the server as well, and cannot be brought back.", []), "Delete", true, proc() {
+            return self.go_on(proc() { self.box().ask({"do": "drop", folder: self.here.path, uids: uids}) })
+        })
+    }
+
+    # === menus ===============================================================
+
+    proc mail_items() {
+        alloc out := [ui.item("Write", "Ctrl+N", proc() { self.write(none) }), ui.item("Look for new mails", "F5", proc() { self.look() }), ui.line()]
+        if self.shown != none { out := [*out, ui.item("Save the mail as…", "Ctrl+S", proc() { self.save_mail() }), ui.item("Print…", "Ctrl+P", proc() { self.print() }), ui.line()] }
+        for id in self.order {
+            alloc a := self.posts[id].account
+            append(out, ui.more(a.address, [ui.item("Settings…", "", proc() { self.set_up(a) }), ui.item("Remove…", "", proc() { self.drop_account(a) })]))
+        }
+        return [*out, ui.item("Another account…", "", proc() { self.set_up(none) }), ui.line(), ui.item("Quit", "Ctrl+Q", proc() { self.win.shut_by_user() })]
+    }
+    proc mail_menu() {
+        if self.here != none and self.here.out {
+            return length(self.mails.keys()) == 0 ? [] : [ui.item("Change it…", "", proc() { self.open_it() }), ui.item("Try again", "", proc() { self.try_again() }), ui.item("Delete", "", proc() { self.remove() })]
+        }
+        if not self.real() { return [ui.item("Next one that is not read", "Ctrl+J", proc() { self.next_new() })] }
+        alloc seen := self.all_have("\\Seen")
+        alloc marked := self.all_have("\\Flagged")
+        alloc out := []
+        if self.here.use == "drafts" { append(out, ui.item("Go on writing…", "", proc() { self.open_it() })) }
+        if self.shown != none { out := [*out, ui.item("Reply", "Ctrl+R", proc() { self.answer("one") }), ui.item("Reply to all", "Ctrl+Shift+R", proc() { self.answer("all") }), ui.item("Forward", "Ctrl+L", proc() { self.answer("on") }), ui.line()] }
+        out := [*out,
+            ui.item(seen ? "Mark as not read" : "Mark as read", "Ctrl+M", proc() { self.mark("\\Seen", not seen) }), ui.item(marked ? "Take the star away" : "Give it a star", "Ctrl+D", proc() { self.mark("\\Flagged", not marked) }),
+            ui.item("Next one that is not read", "Ctrl+J", proc() { self.next_new() }), ui.line()]
+        alloc places := [x for x in self.places if x.id == self.here.id and x.may and not x.out and x.path != self.here.path]
+        if places != [] { append(out, ui.more("Move to", [self.move_item(x) for x in places])) }
+        if self.box().used_as("archive") != none and self.here.use != "archive" { append(out, ui.item("Archive", "Ctrl+E", proc() { self.archive() })) }
+        if self.here.use == "junk" { append(out, ui.item("This is no spam", "", proc() { self.unwanted(false) })) } elif self.box().used_as("junk") != none { append(out, ui.item("This is spam", "", proc() { self.unwanted(true) })) }
+        append(out, ui.item("Delete", "", proc() { self.remove() }))
+        alloc others := self.conversation()
+        if others != [] { out := [*out, ui.line(), ui.more("In the same conversation", others)] }
+        return out
+    }
+    proc move_item(x) { return {**ui.item("", "", proc() { self.move(self.mails.keys(), x.path) }), text: x.name} }
+    proc folder_menu() {
+        if self.here == none { return [] }
+        alloc out := [ui.item("New folder…", "", proc() { self.make_folder() })]
+        if self.here.out { return out }
+        if self.here.use == "" { out := [*out, ui.item("Rename…", "", proc() { self.rename_folder() }), ui.item("Remove…", "", proc() { self.remove_folder() })] }
+        if self.here.use in ["trash", "junk"] { append(out, ui.item("Delete all in it…", "", proc() { self.empty_folder() })) }
+        append(out, ui.item("All of them are read", "", proc() {
+            alloc l := self.box().list(self.here.path)
+            alloc some := [int(k) for k in l.names() if not ("\\Seen" in l.get(k).f)]
+            return some == [] ? none : self.mark_in(self.here.id, self.here.path, some, "\\Seen", true)
+        }))
+        return out
+    }
+    proc view_menu() {
+        return [
+            ui.tick("Mails as text", self.reading.as_text, proc() { self.reading.turn(not self.reading.as_text) }),
+            ui.tick("Mails beside the list", not self.split.upright, proc() {
+                self.split.upright := not self.split.upright
+                return self.split.changed()
+            }),
+            ui.tick("Folders", self.folders.shown, proc() { self.folders.show(not self.folders.shown) }),
+            ui.line(),
+            ui.item("The mail as it came…", "Ctrl+U", proc() { self.show_source() }),
+            ui.item("About the safety of this program…", "", proc() { ui.message(self.win, "About the safety of this program", SAFETY, "info") })
+        ]
+    }
+
+    # The others that belong to the same conversation, by what they say that they answer.
+    proc conversation() {
+        if self.shown == none or self.here == none { return [] }
+        alloc l := self.box().list(self.here.path)
+        alloc e := l.get(f"{self.shown.uid}")
+        if e == none { return [] }
+        alloc ids := {}
+        for x in [e.i, *e.r] { if x != "" { ids[x] := true } }
+        alloc some := []
+        for row in self.mails.order {
+            alloc r := self.mails.rows[row]
+            alloc x := r[list.ENTRY]
+            if r[list.KEY] == self.shown.uid or length(some) >= 20 { continue }
+            alloc yes := false
+            for id in [x.i, *x.r] { if has_key(ids, id) { yes := true } }
+            if yes { append(some, r) }
+        }
+        return [self.go_item(r) for r in some]
+    }
+    proc go_item(r) {
+        return {**ui.item("", "", proc() {
+            alloc row := self.mails.row_of(r[list.KEY])
+            if row >= 0 { self.mails.choose(row, 0) }
+            return none
+        }), text: f"{r[list.WHO]}, {words.when(r[list.WHEN] == 0 ? none : r[list.WHEN], self.o.now(), self.o.hours)}"}
+    }
+
+    proc look() {
+        for id in self.order { self.tell(self.posts[id], {"do": "now"}) }
+        return none
+    }
+
+    # === writing =============================================================
+
+    proc accounts() { return [self.posts[id].account for id in self.order] }
+    proc writer(what) {
+        alloc id := has_key(what, "id") ? what.id : self.here != none ? self.here.id : self.order[0]
+        return writing.open({
+            accounts: self.accounts(), account: id, hours: self.o.hours, open: self.o.open, people: proc(text, most) { return self.people(text, most) },
+            box: proc(id) { return self.posts[id].box }, act: proc(id) { return self.act(id) }, args: self.o.args
+        }, what)
+    }
+    # `address`: "mailto:...", or none.
+    proc write(address) {
+        if length(self.order) == 0 { return self.set_up(none) }
+        return self.writer(address == none ? {} : writing.from_link(address))
+    }
+    # `how`: "one", "all", or "on" to somebody else.
+    proc answer(how) {
+        if self.shown == none or self.here == none or self.here.out { return none }
+        alloc place := self.shown
+        alloc own := [str.to_lower(a.address) for a in self.accounts()]
+        alloc what := writing.answer_to(self.reading.m, self.reading.c, self.reading.words(), how, own, self.o.hours)
+        # what follows when it is sent
+        what.then := [{"do": "mark", folder: place.path, uids: [place.uid], flags: [how == "on" ? "$Forwarded" : "\\Answered"], on: true}]
+        return self.writer({**what, id: place.id})
+    }
+    # Two clicks, or Enter: a draft is written on, and what waits is changed.
+    proc open_it() {
+        if self.shown == none or self.here == none { return none }
+        if self.here.out {
+            alloc name := self.shown.uid
+            alloc o := self.box().out_one(name)
+            if o == none or o.state == "goes" { return none }
+            alloc what := {**writing.from_mail(self.reading.m, self.reading.c), then: has_key(o, "then") ? o.then : [], id: self.here.id}
+            self.box().out_gone(name, true)
+            self.shown := none
+            self.writer(what)
+            self.fill_places()
+            return self.here == none ? none : self.fill_mails()
+        }
+        if self.here.use == "drafts" {
+            alloc place := self.shown
+            return self.writer({**writing.from_mail(self.reading.m, self.reading.c), draft: {folder: place.path, uid: place.uid}, id: place.id})
+        }
+        return self.open_apart()
+    }
+    proc try_again() {
+        for name in self.mails.keys() { if self.box().out_claim(name) { self.box().out_state(name, "waits", "") } }
+        self.act(self.here.id)
+        return self.fill_mails()
+    }
+    # A mail that was refused: that must not go by unseen.
+    proc look_at_out(p, name) {
+        alloc o := p.box.out_one(name)
+        if o == none or not (o.state in ["refused", "unsure"]) { return none }
+        alloc title := has_key(o, "subject") and o.subject != "" ? o.subject : say.of("No subject")
+        return self.say(o.state == "refused" ? say.fill("“{1}” was not sent, the server refused it: {2}", [title, o.why]) : say.fill("The connection broke while “{1}” was handed over. Ask those who should get it before you send it again.", [title]))
+    }
+
+    # Whom somebody can mean with these letters: people from mails, those first who were written to.
+    proc people(text, most) {
+        alloc looks := str.to_lower(text)
+        alloc out := []
+        alloc there := {}
+        proc take(p) {
+            alloc key := str.to_lower(p[1])
+            if length(out) >= most or key == "" or has_key(there, key) { return none }
+            if str.contains(key, looks) or str.contains(str.to_lower(p[0]), looks) {
+                there[key] := true
+                append(out, {name: p[0], address: p[1]})
+            }
+            return none
+        }
+        for [use, field] in [["sent", "t"], ["inbox", "w"]] {
+            for id in self.order {
+                alloc f := self.posts[id].box.used_as(use)
+                if f == none { continue }
+                alloc l := self.posts[id].box.list(f.path)
+                alloc names := l.names()
+                # the newest have the highest numbers
+                for k in 0..(length(names) < 3000 ? length(names) : 3000) { for p in l.get(names[length(names) - 1 - k])[field] { take(p) } }
+            }
+        }
+        return out
+    }
+
+    # What was being written when the program or the computer ended.
+    proc recover() {
+        for id in self.order {
+            for what in writing.left_over(self.posts[id].box) { self.writer({**what, id: id}) }
+        }
+        return none
+    }
+
+    # === the mail on show ====================================================
+
+    # The same mail in a window of its own.
+    proc open_apart() {
+        alloc place := self.shown
+        alloc b := self.posts[place.id].box.mail(place.path, place.uid)
+        if b == none { return none }
+        alloc win := ui.Window("Mail", 760, 640)
+        alloc r := reading.Reading({
+            on_link: proc(address) { self.lead(win, address) }, on_status: proc(text) { return none },
+            on_file: proc(file, open) { self.take_file(win, file, open) }, on_files: proc(all) { self.take_files(win, all) },
+            reads: proc() { return win.host != none and win.host.reader() != 0 }, hours: self.o.hours
+        })
+        win.show(r)
+        r.show_mail(b, place)
+        win.set_title(r.subject.text)
+        win.help := "programs/omg-mail"
+        win.shortcut("Escape", proc() { win.shut_by_user() })
+        win.shortcut("Ctrl+W", proc() { win.shut_by_user() })
+        return self.o.open(win)
+    }
+
+    # A link in a mail: where it really leads, before it does.
+    proc lead(win, address) {
+        if str.starts_with(str.to_lower(address), "mailto:") { return self.write(address) }
+        alloc host := leads.host_of(address)
+        if host == "" { return ui.message(win, "This link leads nowhere", say.fill("It cannot be opened: {1}", [address[:300]]), "info") }
+        alloc open := proc() {
+            self.heard_hosts[host] := true
+            try { if leads.open_page(address) { return none } } except e { }
+            return ui.message(win, "The link cannot be opened", "There is no browser on this computer.", "warning")
+        }
+        if has_key(self.heard_hosts, host) { return open() }
+        return ui.confirm(win, "Open this page?", say.fill("The link leads to {1}.", [host]) + "\n\n" + (length(address) > 300 ? address[:300] + "…" : address), "Open", false, open)
+    }
+
+    proc take_file(win, file, open) {
+        alloc name := message.name_of(file)
+        if open {
+            if words.is_program(name) { return ui.message(win, "This file can be a program", say.fill("“{1}” is not opened from here, because it could do anything on this computer. It can be saved, if you know who sent it and why.", [name]), "warning") }
+            if file.kind == "message/rfc822" { return self.show_apart(message.bytes(file)) }
+            alloc good := false
+            try { good := leads.open_file(name, message.bytes(file)) } except e { return self.say(errors.sentence(e)) }
+            return good ? none : ui.message(win, "The file cannot be opened", say.fill("There is no program here for “{1}”. It can be saved.", [name]), "info")
+        }
+        return ui.save_file(win, {title: "Save the file", name: name}, proc(to) {
+            try { files.save(to, message.bytes(file)) } except e { ui.message(win, "The file could not be saved", errors.sentence(e), "error") }
+            return none
+        })
+    }
+    proc show_apart(b) {
+        alloc win := ui.Window("Mail", 760, 640)
+        alloc r := reading.Reading({
+            on_link: proc(address) { self.lead(win, address) }, on_status: proc(text) { return none },
+            on_file: proc(file, open) { self.take_file(win, file, open) }, on_files: proc(all) { self.take_files(win, all) },
+            reads: proc() { return win.host != none and win.host.reader() != 0 }, hours: self.o.hours
+        })
+        win.show(r)
+        r.show_mail(b, none)
+        win.shortcut("Escape", proc() { win.shut_by_user() })
+        return self.o.open(win)
+    }
+    proc take_files(win, all) {
+        return ui.choose_folder(win, {title: "Save all files"}, proc(dir) {
+            alloc bad := ""
+            for f in all {
+                alloc name := message.name_of(f)
+                alloc to := path.join(dir, name)
+                alloc n := 1
+                # nothing that is there already is replaced
+                loop file_exists(to) {
+                    n += 1
+                    alloc at := str.last_index_of(name, ".")
+                    to := path.join(dir, at > 0 ? f"{name[:at]} ({n}){name[at:]}" : f"{name} ({n})")
+                }
+                try { files.save(to, message.bytes(f)) } except e { bad := errors.sentence(e) }
+            }
+            return bad == "" ? none : ui.message(win, "The files could not be saved", bad, "error")
+        })
+    }
+    proc source() { return self.here.out ? self.box().out_mail(self.shown.uid, true) : self.posts[self.shown.id].box.mail(self.shown.path, self.shown.uid) }
+    proc save_mail() {
+        if self.shown == none { return none }
+        alloc b := self.source()
+        alloc title := message.said(self.reading.m, "Subject")
+        return ui.save_file(self.win, {title: "Save the mail", name: message.file_name((title == "" ? "mail" : title) + ".eml")}, proc(to) {
+            try { files.save(to, b) } except e { ui.message(self.win, "The mail could not be saved", errors.sentence(e), "error") }
+            return none
+        })
+    }
+    proc print() {
+        if self.shown == none { return none }
+        if not printing.is_here() { return ui.message(self.win, "Printing", "The program that prints is not installed.", "info") }
+        alloc r := self.reading
+        alloc head := [t for t in [r.subject.text, r.from.text, r.whom.text, r.when.text] if t != ""]
+        try { printing.text(r.subject.text, list_join(head, "\n") + "\n\n" + r.words()) } except e { ui.message(self.win, "Printing", errors.sentence(e), "error") }
+        return none
+    }
+    # As it travelled, with everything that programs have written into it.
+    proc show_source() {
+        if self.shown == none { return none }
+        alloc win := ui.Window("The mail as it came", 760, 600)
+        win.show(ui.set(ui.Area("The mail as it came", message.plain(self.source()[:1_000_000]), none), {readonly: true, kind: "code", wrap: true, framed: false}))
+        win.shortcut("Escape", proc() { win.shut_by_user() })
+        return self.o.open(win)
+    }
+
+    proc end() {
+        for id, p in self.posts {
+            self.hang_up(p, false)
+            p.box.close()
+        }
+        self.posts := {}
+        self.order := []
+        self.reading.sight.quit()
+        sight.end()
+        return leads.end()
+    }
+}
+
+# say: "The connections to your mail servers are encrypted, and nothing is sent when a server cannot show who it is. Mails are shown without running anything in them and without fetching anything from elsewhere. But this program and its encryption were made as part of OMG, and nobody outside of that project has checked them yet. Do not use it for what must stay secret at any price."
+alloc SAFETY := "The connections to your mail servers are encrypted, and nothing is sent when a server cannot show who it is. Mails are shown without running anything in them and without fetching anything from elsewhere. But this program and its encryption were made as part of OMG, and nobody outside of that project has checked them yet. Do not use it for what must stay secret at any price."
+
+proc has_address(e, looks) {
+    for p in [*e.w, *e.t] { if str.contains(str.to_lower(p[1]), looks) { return true } }
+    return false
+}

@@ -1,0 +1,512 @@
+;;;omg
+
+# tools/mail/writing.omg
+#
+# A window to write a mail in. What is written is kept on the disk while it is written, so
+# that it is still there when the computer goes off; it goes away with the window.
+#
+#     writing.open({accounts, account: id, box, act, people, open, hours}, {
+#         to: [{name, address}], cc, bcc, subject, text, files: [{name, kind, data}],
+#         answers: id, references: [ids],      # of the mail that this one answers
+#         then: [...],                         # what the store is asked for when it is sent
+#         draft: {folder, uid}                 # it was one, and is gone when this one is sent or kept
+#     })                                       # all of it can be left out
+
+import "../apps/files/kinds.omg" as kinds
+import "../lang/errors.omg" as errors
+import "../lang/say.omg" as say
+import "../ui/lists.omg" as lists
+import "../ui/ui.omg" as ui
+import "lib/message.omg" as message
+import "lib/outbox.omg" as outbox
+import "lib/store.omg" as store
+import "lib/write.omg" as write
+import "signs.omg" as signs
+import "words.omg" as words
+import "std/files" as files
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "../browser/hosts.omg" as hosts
+
+alloc KEEP_AFTER := 3000             # ms after the last letter
+alloc LARGEST := 100_000_000         # bytes of one file: no mail server takes more
+alloc NAMES := 6                     # so many people are offered
+
+proc has(d, name) { return has_key(d, name) and d[name] != none }
+proc list_in(d, name) { return has(d, name) ? d[name] : [] }
+
+# --- what a window begins with ----------------------------------------------------------------
+
+# "mailto:ada@example.org,bob@example.org?subject=Tea&cc=..." (RFC 6068). Whoever made the
+# link can fill in what everybody sees, and nothing else: no files, no secret copies.
+proc from_link(address) {
+    alloc t := address[length("mailto:"):]
+    alloc at := str.index_of(t, "?")
+    alloc what := {to: people_in(at < 0 ? t : t[:at]), cc: [], subject: "", text: ""}
+    if at < 0 { return what }
+    for part in str.split(t[at + 1:], "&") {
+        alloc eq := str.index_of(part, "=")
+        if eq < 0 { continue }
+        alloc value := bytes_to_string(hosts.unescape_bytes(part[eq + 1:]))
+        match str.to_lower(part[:eq]) {
+            case "to" { what.to := what.to + people_in(part[eq + 1:]) }
+            case "cc" { what.cc := what.cc + people_in(part[eq + 1:]) }
+            case "subject" { what.subject := str.replace_all(value, "\n", " ") }
+            case "body" { what.text := str.replace_all(value, "\r\n", "\n") }
+            else { }
+        }
+    }
+    return what
+}
+proc people_in(t) { return message.addresses(bytes_to_string(hosts.unescape_bytes(t))) }
+
+# One that was written before: a draft, or one that waits.
+proc from_mail(m, c) {
+    alloc texts := []
+    for s in c.shown { if s.plain != none { append(texts, message.text(s.plain)) } }
+    alloc ids := message.ids(message.header(m, "In-Reply-To"))
+    return {
+        to: message.people(m, "To"), cc: message.people(m, "Cc"), bcc: message.people(m, "Bcc"), subject: message.said(m, "Subject"), text: without_last_line(list_join(texts, "\n\n")),
+        files: [file_of(f) for f in c.files], answers: ids == [] ? none : ids[0], references: [x for x in message.ids(message.header(m, "References")) if ids == [] or x != ids[0]]
+    }
+}
+proc without_last_line(t) { return t != "" and t[-1] == "\n" ? t[:-1] : t }
+proc file_of(f) { return {name: message.name_of(f), kind: f.kind, data: message.bytes(f)} }
+
+# `how`: "one" (whoever wants the answer), "all", or "on" to somebody else. `text` is what is in it,
+# `own` the addresses of the user in small letters.
+proc answer_to(m, c, text, how, own, hours) {
+    alloc subject := write.base_subject(message.said(m, "Subject"))
+    alloc from := message.people(m, "From")
+    alloc when := words.at_length(message.moment(m), hours)
+    if how == "on" {
+        # say: "Forwarded mail", "From: {1}", "Date: {1}", "Subject: {1}"
+        alloc head := ["", "", f"---------- {say.of("Forwarded mail")} ----------", say.fill("From: {1}", [list_join([words.long(p) for p in from], ", ")]), say.fill("Date: {1}", [when]),
+            say.fill("Subject: {1}", [message.said(m, "Subject")]), say.fill("To: {1}", [list_join([words.long(p) for p in message.people(m, "To")], ", ")]), "", text]
+        return {subject: "Fwd: " + subject, text: list_join(head, "\n"), files: [file_of(f) for f in c.files]}
+    }
+    alloc mine := length(from) > 0 and str.to_lower(from[0].address) in own
+    alloc to := message.people(m, "Reply-To")
+    if to == [] { to := from }
+    # to those whom one has written to oneself, and not to oneself
+    if mine { to := message.people(m, "To") }
+    to := [p for p in to if p.address != ""]
+    alloc cc := []
+    if how == "all" {
+        alloc there := {}
+        for p in to { there[str.to_lower(p.address)] := true }
+        for p in [*(mine ? [] : message.people(m, "To")), *message.people(m, "Cc")] {
+            alloc key := str.to_lower(p.address)
+            if key == "" or key in own or has_key(there, key) { continue }
+            there[key] := true
+            append(cc, p)
+        }
+    }
+    alloc quoted := [(l == "" or l[:1] == ">" ? ">" : "> ") + l for l in str.split(without_last_line(text), "\n")]
+    alloc ids := message.ids(message.header(m, "Message-ID"))
+    return {
+        to: to, cc: cc, subject: "Re: " + subject, text: "\n\n" + say.fill("On {1}, {2} wrote:", [when, length(from) > 0 ? words.short(from[0]) : "?"]) + "\n" + list_join(quoted, "\n"),
+        answers: ids == [] ? none : ids[0], references: message.ids(message.header(m, "References"))
+    }
+}
+
+# --- kept while it is written -----------------------------------------------------------------
+
+proc desk_of(box) { return path.join(box.dir, "writing") }
+
+# What was being written when the program ended by itself: as open() takes it.
+proc left_over(box) {
+    alloc out := []
+    if not is_dir(desk_of(box)) { return out }
+    for name in read_dir(desk_of(box)) {
+        alloc dir := path.join(desk_of(box), name)
+        try {
+            alloc d := json.parse(read_file(path.join(dir, "text.json")))
+            d.files := [{name: f.name, kind: f.kind, data: store.whole(path.join(dir, f.at))} for f in d.files]
+            d.kept := name
+            append(out, d)
+        } except e { try { files.remove_tree(dir) } except err { } }
+    }
+    return out
+}
+
+# --- the window -------------------------------------------------------------------------------
+
+# Those who are offered: one click takes one, and the arrow keys only go there.
+class Offers extends lists.List {
+    alloc on_take := none
+    proc take_row(i, held) {
+        if i < 0 or i >= length(self.items) { return none }
+        self.set_at(i)
+        return self.on_take()
+    }
+}
+
+# A field for people that offers those it knows.
+class People extends ui.Field {
+    alloc offers := none             # a List below it
+    proc key(name, held) {
+        alloc l := self.offers
+        if l.shown and held == 0 and length(l.items) > 0 {
+            if name == "down" or name == "up" {
+                alloc n := length(l.items)
+                l.set_at(l.at < 0 ? (name == "down" ? 0 : n - 1) : (l.at + (name == "down" ? 1 : n - 1)) % n)
+                return true
+            }
+            if (name == "enter" or name == "tab") and l.at >= 0 {
+                l.on_take()
+                return true
+            }
+            if name == "escape" {
+                l.show(false)
+                return true
+            }
+        }
+        return super.key(name, held)
+    }
+}
+
+class Writer {
+    proc init(win, o, what) {
+        self.win := win
+        self.o := o
+        self.what := what
+        self.name := has(what, "kept") ? what.kept : list_join([f"{x:02x}" for x in random_bytes(8)], "")
+        self.account := o.account
+        self.over := false
+        self.known := []             # who is offered
+        self.files := []             # {name, kind, data, at}
+        self.changed := false
+        self.timer := 0
+
+        alloc names := [words.long({name: a.name, address: a.address}) for a in o.accounts]
+        self.from := ui.set(ui.Choice("From", names, self.number_of(o.account), proc(i) {
+            self.account := o.accounts[i].id
+            self.touch()
+        }), {enter_opens: false})
+        self.to := self.field("To")
+        self.cc := self.field("Copy to")
+        self.bcc := self.field("Hidden copy to")
+        self.subject := ui.Field("Subject", has(what, "subject") ? what.subject : "", proc(f) { self.touch() })
+        self.more := ui.set(ui.Button("Copies…", proc() { self.show_copies(true) }), {flat: true})
+        self.rows := ui.Column([])
+        self.files_row := ui.set(ui.Flow([]), {gap: 6})
+        self.text := ui.set(ui.Area("The mail", "", proc(a) { self.touch() }), {grow: 1, wrap: true})
+        self.text.inks := proc(line, cps) { return length(cps) > 0 and cps[0] == 62 ? [[0, length(cps), "muted"]] : [] }
+        self.text.takes := {
+            offer: proc(a, load, row, held) { return load.kind == "paths" ? "Attach" : "" },
+            take: proc(a, load, row, held) { for p in load.data { self.attach(p) } },
+            wait: none
+        }
+        self.told := ui.set(ui.Label(""), {as_is: true, wrap: true, widest: 4000, grow: 1, role: "alert", color: "danger"})
+        self.send_button := ui.set(ui.Button("Send", proc() { self.send() }), {primary: true, icon: "send"})
+        self.root := ui.set(ui.Column([
+            ui.set(ui.Row([
+                self.send_button, ui.set(ui.Button("Attach a file…", proc() { self.ask_file() }), {icon: "clip"}), ui.set(ui.Button("Keep as a draft", proc() { self.keep_draft() }), {icon: "save"}), ui.Space(), self.more
+            ]), {gap: 8}),
+            self.rows, self.files_row, self.text, self.told
+        ]), {pad: 10, gap: 8})
+        self.told.show(false)
+
+        self.to.set_text(as_text(list_in(what, "to")))
+        self.cc.set_text(as_text(list_in(what, "cc")))
+        self.bcc.set_text(as_text(list_in(what, "bcc")))
+        self.fill_rows(length(list_in(what, "cc")) + length(list_in(what, "bcc")) > 0)
+        for f in list_in(what, "files") { append(self.files, {**f, at: ""}) }
+        self.fill_files()
+        self.text.set_text(self.with_signature(has(what, "text") ? what.text : ""))
+        self.text.edit.go([0, 0], false)
+        self.subject.set_text(self.subject.text())
+
+        win.shortcut("Ctrl+Enter", proc() { self.send() })
+        win.shortcut("Ctrl+S", proc() { self.keep_draft() })
+        win.shortcut("Ctrl+W", proc() { if self.may_go() { win.shut_by_user() } })
+        win.may_close := proc() { return self.may_go() }
+        win.on_close := proc() { self.forget() }
+        if has(what, "kept") { self.changed := true }
+    }
+
+    proc number_of(id) {
+        for i, a in self.o.accounts { if a.id == id { return i } }
+        return 0
+    }
+    proc its_account() { return self.o.accounts[self.number_of(self.account)] }
+
+    proc with_signature(text) {
+        alloc a := self.its_account()
+        # what was begun before has it already
+        if a.signature == "" or has(self.what, "kept") or has(self.what, "draft") or has(self.what, "signed") { return text }
+        return (text == "" ? "\n\n" : "\n\n") + "-- \n" + a.signature + (text == "" ? "" : "\n" + text)
+    }
+
+    proc field(name) {
+        alloc f := People(name, "", proc(f) {
+            f.set_bad("")
+            self.touch()
+            self.offer(f)
+        })
+        f.offers := ui.set(Offers("People", [], none), {rows_high: NAMES, on_take: proc() { return self.take_offer(f) }})
+        f.offers.focusable := false
+        f.offers.show(false)
+        f.leads := f.offers
+        return f
+    }
+    proc fill_rows(copies) {
+        alloc rows := [self.to, *(copies ? [self.cc, self.bcc] : [])]
+        alloc list := length(self.o.accounts) > 1 ? [self.from] : []
+        for f in rows { append(list, f) }
+        append(list, self.subject)
+        self.rows.clear()
+        for k in list {
+            alloc name := ui.set(ui.Label(k.name), {width: 120, color: "muted"})
+            self.rows.add(ui.set(ui.Row([name, ui.set(k, {grow: 1})]), {gap: 8}))
+            if k.id in [f.id for f in rows] { self.rows.add(k.offers) }
+        }
+        self.rows.gap := 6
+        self.more.show(not copies)
+        self.copies := copies
+        return self.rows.changed()
+    }
+    proc show_copies(yes) {
+        self.fill_rows(yes)
+        return self.win.set_focus(self.cc)
+    }
+
+    # === who ===================================================================
+
+    # The one that is being typed: [where it begins, its text].
+    proc last_name(f) {
+        alloc t := f.text()
+        alloc from := 0
+        alloc quoted := false
+        for i, c in t {
+            if c == "\"" { quoted := not quoted }
+            if (c == "," or c == ";") and not quoted { from := i + 1 }
+        }
+        return [from, str.trim(t[from:])]
+    }
+    proc offer(f) {
+        alloc t := self.last_name(f)[1]
+        alloc some := length(t) < 2 or str.contains(t, "<") ? [] : self.o.people(t, NAMES)
+        # nothing to offer when it is there already
+        if length(some) == 1 and str.to_lower(some[0].address) == str.to_lower(t) { some := [] }
+        self.known := some
+        f.offers.set_items([words.long(p) for p in some])
+        f.offers.set_at(-1)
+        return f.offers.show(some != [])
+    }
+    proc take_offer(f) {
+        alloc l := f.offers
+        if l.at < 0 or l.at >= length(self.known) { return none }
+        alloc from := self.last_name(f)[0]
+        alloc before := str.trim(f.text()[:from])
+        f.set_text((before == "" ? "" : before + " ") + as_text([self.known[l.at]]) + ", ")
+        f.edit.go(f.edit.last(), false)
+        l.show(false)
+        self.touch()
+        return self.win.set_focus(f)
+    }
+
+    # The people in a field, or none when one of them cannot be reached: then the field says why.
+    proc people_of(f) {
+        alloc out := []
+        for p in message.addresses(f.text()) {
+            if p.address == "" and str.trim(p.name) == "" { continue }
+            try { append(out, {name: p.name, address: write.plain_address(p.address == "" ? p.name : p.address)}) } except e {
+                f.set_bad(errors.sentence(e))
+                self.tell(errors.sentence(e))
+                self.win.set_focus(f)
+                return none
+            }
+        }
+        return out
+    }
+
+    # === files =================================================================
+
+    proc fill_files() {
+        self.files_row.clear()
+        for i, f in self.files {
+            alloc n := i
+            alloc b := ui.set(ui.Button("", proc() { self.take_away(n) }), {icon: "close", tip: "Take this file away"})
+            b.set_text(f"{f.name}  ({words.size(length(f.data))})")
+            self.files_row.add(b)
+        }
+        self.files_row.show(length(self.files) > 0)
+        return self.root.changed()
+    }
+    proc take_away(n) {
+        self.files := [f for i, f in self.files if i != n]
+        self.fill_files()
+        return self.touch()
+    }
+    proc ask_file() { return ui.open_file(self.win, {title: "Attach a file"}, proc(p) { return self.attach(p) }) }
+    proc attach(p) {
+        try {
+            alloc about := file_info(p, true)
+            if about.kind != "file" { return self.tell(say.fill("“{1}” is no file. A folder can be packed into one first.", [path.basename(p)])) }
+            if about.size > LARGEST { return self.tell(say.fill("“{1}” is too large to be sent by mail.", [path.basename(p)])) }
+            append(self.files, {name: path.basename(p), kind: kinds.type_of_file(p), data: store.whole(p), at: ""})
+        } except e { return self.tell(errors.sentence(e)) }
+        self.fill_files()
+        return self.touch()
+    }
+
+    proc tell(text) {
+        self.told.set_text(text)
+        return self.told.show(text != "")
+    }
+
+    # === keeping it ============================================================
+
+    proc touch() {
+        self.changed := true
+        self.tell("")
+        if self.timer != 0 { self.win.cancel(self.timer) }
+        self.timer := self.win.after(KEEP_AFTER, proc() {
+            self.timer := 0
+            return self.note()
+        })
+        return none
+    }
+    proc dir() { return path.join(desk_of(self.o.box(self.o.account)), self.name) }
+    proc note() {
+        if self.over { return none }
+        try {
+            store.make_all(self.dir())
+            for f in self.files {
+                if f.at != "" { continue }
+                f.at := list_join([f"{x:02x}" for x in random_bytes(6)], "")
+                store.save(path.join(self.dir(), f.at), f.data)
+            }
+            alloc w := self.what
+            alloc d := {
+                to: message.addresses(self.to.text()), cc: message.addresses(self.cc.text()), bcc: message.addresses(self.bcc.text()), subject: self.subject.text(), text: self.text.text(),
+                files: [{name: f.name, kind: f.kind, at: f.at} for f in self.files], answers: has(w, "answers") ? w.answers : none, references: list_in(w, "references"),
+                then: list_in(w, "then"), draft: has(w, "draft") ? w.draft : none
+            }
+            store.save(path.join(self.dir(), "text.json"), json.stringify(d))
+        } except e { self.tell(errors.sentence(e)) }
+        return none
+    }
+    # It is sent or kept, or nobody wants it.
+    proc leave() {
+        self.changed := false
+        return self.win.shut_by_user()
+    }
+    proc forget() {
+        self.over := true
+        if self.timer != 0 { self.win.cancel(self.timer) }
+        if is_dir(self.dir()) { try { files.remove_tree(self.dir()) } except e { } }
+        return none
+    }
+
+    # Closing is asked for: is there something that would be lost?
+    proc may_go() {
+        if self.over or not self.changed { return true }
+        ui.dialog(self.win, "Keep what you have written?", ui.paragraph("It can be kept with your drafts, to go on with it later."), [
+            ["Cancel", none, ""], ["Throw away", proc() { self.leave() return true }, "danger"], ["Keep as a draft", proc() { return self.keep_draft() != false }, "primary"]
+        ], none)
+        return false
+    }
+
+    # What is written, for write.mail(). None when the people in it make no sense.
+    proc written() {
+        alloc to := self.people_of(self.to)
+        alloc cc := to == none ? none : self.people_of(self.cc)
+        alloc bcc := cc == none ? none : self.people_of(self.bcc)
+        if bcc == none { return none }
+        alloc m := {to: to, cc: cc, bcc: bcc, subject: self.subject.text(), text: self.text.text(), files: [{name: f.name, kind: f.kind, data: f.data} for f in self.files]}
+        if cc == [] { dict_delete(m, "cc") }
+        if to == [] { dict_delete(m, "to") }
+        if bcc == [] { dict_delete(m, "bcc") }
+        if has(self.what, "answers") {
+            m.answers := self.what.answers
+            m.references := list_in(self.what, "references")
+        }
+        return m
+    }
+
+    proc keep_draft() {
+        alloc a := self.its_account()
+        alloc box := self.o.box(a.id)
+        alloc place := box.used_as("drafts")
+        if place == none {
+            self.tell(say.fill("{1} has no folder for drafts on its server.", [a.address]))
+            return false
+        }
+        alloc m := self.written()
+        if m == none { return false }
+        try {
+            alloc b := write.mail({**m, from: {name: a.name, address: a.address}, id: write.fresh_id(a.address), moment: time_ms()}, true)     # time of day: when it was written
+            alloc name := f"{self.name}.draft"
+            store.save(path.join(box.dir, "out/" + name), b)
+            box.ask({"do": "put", folder: place.path, file: name, flags: ["\\Draft", "\\Seen"]})
+        } except e {
+            self.tell(errors.sentence(e))
+            return false
+        }
+        self.drop_draft()
+        self.o.act(a.id)
+        self.leave()
+        return true
+    }
+    # The one that it was before.
+    proc drop_draft() {
+        if not has(self.what, "draft") { return none }
+        self.o.box(self.o.account).ask({"do": "drop", folder: self.what.draft.folder, uids: [self.what.draft.uid]})
+        return self.o.act(self.o.account)
+    }
+
+    # === sending ===============================================================
+
+    proc send() {
+        alloc m := self.written()
+        if m == none { return none }
+        if not has_key(m, "to") and not has_key(m, "cc") and not has_key(m, "bcc") {
+            self.to.set_bad("Whom is it for?")
+            self.tell(say.of("Whom is it for?"))
+            return self.win.set_focus(self.to)
+        }
+        if str.trim(m.subject) == "" {
+            return ui.confirm(self.win, "Send it without a subject?", "The subject is what people see first of a mail.", "Send", false, proc() { return self.send_it(m) })
+        }
+        return self.send_it(m)
+    }
+    proc send_it(m) {
+        alloc a := self.its_account()
+        alloc then := list_in(self.what, "then")
+        if has(self.what, "draft") { then := [*then, {"do": "drop", folder: self.what.draft.folder, uids: [self.what.draft.uid]}] }
+        try {
+            # the mails that this is about are in the box of the first account
+            if a.id != self.o.account {
+                for w in then { self.o.box(self.o.account).ask(w) }
+                self.o.act(self.o.account)
+                then := []
+            }
+            outbox.put(self.o.box(a.id), a, m, then)
+        } except e { return self.tell(errors.sentence(e)) }
+        self.o.act(a.id)
+        return self.leave()
+    }
+}
+
+proc as_text(list) { return list_join([write_name(p) for p in list], ", ") }
+# As it can be read again: a name with a comma in it stands in quotes.
+proc write_name(p) {
+    if p.name == "" or p.name == p.address { return p.address }
+    for c in p.name { if str.contains(",;<>()@:\"\\", c) { return f"\"{str.replace_all(str.replace_all(p.name, "\\", ""), "\"", "'")}\" <{p.address}>" } }
+    return f"{p.name} <{p.address}>"
+}
+
+proc open(o, what) {
+    alloc win := ui.Window("Write a mail", 720, 560)
+    alloc w := Writer(win, o, what)
+    win.show(w.root)
+    win.help := "programs/omg-mail"
+    if has(what, "subject") and what.subject != "" { win.set_title(what.subject) }
+    win.set_focus(length(list_in(what, "to")) == 0 ? w.to : has(what, "subject") and what.subject != "" ? w.text : w.subject)
+    o.open(win)
+    return w
+}
