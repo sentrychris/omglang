@@ -22,7 +22,7 @@ alloc DISK_CRYPT       := 7
 alloc DISK_MEMORY      := 8             # all of it is in memory: guest.omg
 
 alloc DISK_MAX         := 32
-alloc DISK_STRIDE      := 192
+alloc DISK_STRIDE      := 256
 alloc DK_KIND          := 0             # 0 when it has been unplugged
 alloc DK_UNIT          := 8             # what the driver knows the disk by, or 0
 alloc DK_PORT          := 16            # or the controller, for NVMe
@@ -42,12 +42,21 @@ alloc DK_LOCK          := 152           # a TaskLock: whoever has it gives the d
 alloc DK_GUEST         := 160           # GUEST_*, once guest_is_stick has looked at it
 
 # What follows belongs to the row, whichever disk has it.
-alloc DK_STAYS         := 168
-alloc DK_OWN_LOCK      := 168           # DK_LOCK, unless it shares its controller with another disk
-alloc DK_WHOLE         := 176           # a page for one large sector, for whoever has the lock
-alloc DK_QUEUE         := 184           # what is to be written to it, or 0: writes.omg
+alloc DK_COUNTS        := 168           # DiskCounts: what it had to do so far
+alloc DK_STAYS         := 232
+alloc DK_OWN_LOCK      := 232           # DK_LOCK, unless it shares its controller with another disk
+alloc DK_WHOLE         := 240           # a page for one large sector, for whoever has the lock
+alloc DK_QUEUE         := 248           # what is to be written to it, or 0: writes.omg
 
 alloc DISK_SHUTDOWN_US := 30_000_000
+
+# How many commands, for how many sectors, and how long they took. The time is that of one
+# command after the other, without any wait for the disk to be free.
+alloc DiskCounts := __layout({
+    reads: 8, read: 8, read_ns: 8,
+    writes: 8, wrote: 8, write_ns: 8,
+    flushes: 8, flush_ns: 8
+})
 
 alloc KERNEL_LBA       := 16            # where build_os.omg puts the kernel
 
@@ -347,12 +356,14 @@ proc disk_io(d, writing, lba, count, buf) {
         }
     }
     if kind == DISK_CRYPT {
-        return crypt_rw(d, writing, lba, count, buf)
+        alloc since := clock_ns()
+        return disk_tally(d, writing, count, since, crypt_rw(d, writing, lba, count, buf))
     }
     alloc lock := __peek64(d + DK_LOCK)
     alloc born := __peek64(d + DK_BORN)
     tl_take(lock)
     alloc ok := 0
+    alloc since := clock_ns()
     if __peek64(d + DK_BORN) != born {
         ok := 0                                 # another disk has the row by now
     } elif __peek64(d + DK_BIG) == 0 {
@@ -360,7 +371,28 @@ proc disk_io(d, writing, lba, count, buf) {
     } else {
         ok := disk_large(d, writing, lba, count, buf, __peek64(d + DK_WHOLE))
     }
+    if __peek64(d + DK_BORN) == born { disk_tally(d, writing, count, since, ok) }
     tl_give(lock)
+    if writing == 0 and ok != 0 { used_here(USED_READ, count * 512) }
+    return ok
+}
+
+# Count a command that began at `since`. Returns `ok`, which says whether it worked.
+proc disk_tally(d, writing, count, since, ok) {
+    if ok == 0 { return ok }
+    alloc c := DiskCounts(d + DK_COUNTS)
+    alloc flags := hal_irq_save()
+    alloc ns := clock_ns() - since
+    if writing != 0 {
+        c.writes += 1
+        c.wrote += count
+        c.write_ns += ns
+    } else {
+        c.reads += 1
+        c.read += count
+        c.read_ns += ns
+    }
+    hal_irq_restore(flags)
     return ok
 }
 
@@ -491,6 +523,7 @@ proc disk_flush_on(d, mark) {
     tl_take(lock)
     alloc ok := 0
     alloc kind := __peek64(d + DK_KIND)
+    alloc since := clock_ns()
     if kind == DISK_AHCI {
         ok := ahci_flush(__peek64(d + DK_UNIT))
     } elif kind == DISK_NVME {
@@ -507,6 +540,9 @@ proc disk_flush_on(d, mark) {
     if disk_mark_on(d) != mark {
         ok := 0
     }
+    alloc c := DiskCounts(d + DK_COUNTS)
+    c.flushes += 1
+    c.flush_ns += clock_ns() - since
     tl_give(lock)
     return ok
 }
