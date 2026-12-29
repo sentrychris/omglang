@@ -31,6 +31,7 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/set`](set.md) | Sets: things without an order that matters, each at most once. |
 | [`std/heap`](heap.md) | Queues in which the most urgent comes first, and the largest few of many. |
 | [`std/math`](math.md) | More to calculate with. |
+| [`std/decimal`](decimal.md) | Exact numbers with digits behind the point, for money and everything else that is counted in tens. |
 | [`std/random`](random.md) | Numbers, choices and words that nobody can foresee. |
 | [`std/regex`](regex.md) | Searching texts for a pattern. |
 | [`std/bytes`](bytes.md) | Bytes as text (hex, Base64), and numbers in files and packets. |
