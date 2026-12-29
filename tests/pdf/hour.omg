@@ -1,0 +1,95 @@
+;;;omg
+
+# tests/pdf/hour.omg
+#
+# A service that confirms the time (RFC 3161), for the tests: the answers alone, and a server that gives
+# them. Its key is made anew each time.
+
+import "std/str" as str
+import "../../tools/browser/ciphers.omg" as ciphers
+import "../../tools/browser/pairs.omg" as pairs
+import "../../tools/lib/asn1.omg" as asn1
+import "../../tools/lib/cms.omg" as cms
+
+alloc AT := [2026, 12, 29, 13, 5, 0]
+
+# {key, cert}: one that nobody else vouches for. `use`: what it is for.
+proc service(use) {
+    alloc key := cms.new_key()
+    alloc name := asn1.seq([asn1.der(0x31, asn1.seq([asn1.id("2.5.4.3"), asn1.utf8_text("Example Hour")]))])
+    alloc method := asn1.seq([asn1.id("1.2.840.10045.4.3.2")])
+    alloc extra := asn1.seq([asn1.id("2.5.29.37"), to_bytes([1, 1, 255]), asn1.octet_string(asn1.seq([asn1.id(use)]))])
+    alloc tbs := asn1.seq([
+        asn1.der(0xA0, asn1.count(2)), asn1.count(77), method, name, asn1.seq([asn1.time([2020, 1, 1, 0, 0, 0]), asn1.time([2040, 1, 1, 0, 0, 0])]), name,
+        pairs.to_spki(key), asn1.der(0xA3, asn1.seq([extra]))
+    ])
+    return {key: key, cert: asn1.seq([tbs, method, asn1.bit_string(cms.sign(key, tbs)[1])])}
+}
+alloc TIMES := "1.3.6.1.5.5.7.3.8"
+alloc MAIL := "1.3.6.1.5.5.7.3.4"
+
+# What it says to the question `q`. how: "" as it should be; "no" it does not want to, "why" and says so; "old" the
+# answer to another question; "other" for another message; "bare" without its certificate.
+proc answer(s, q, how) {
+    if how in ["no", "why"] {
+        return asn1.seq([asn1.seq([asn1.count(2), *(how == "why" ? [asn1.seq([asn1.utf8_text("Come back tomorrow")])] : [])])])
+    }
+    alloc parts := asn1.kids(q, asn1.first(q))
+    alloc sum := asn1.whole(q, parts[1])
+    if how == "other" { sum[length(sum) - 1] := sum[length(sum) - 1] ^ 1 }
+    alloc number := how == "old" ? asn1.count(5) : asn1.whole(q, parts[2])
+    alloc said := asn1.seq([asn1.count(1), asn1.id("1.2.3.4.1"), sum, asn1.count(12), asn1.time(AT), asn1.seq([asn1.count(1)]), number])
+    proc attribute(id, v) { return asn1.seq([asn1.id(id), asn1.set([v])]) }
+    alloc sha256 := asn1.seq([asn1.id("2.16.840.1.101.3.4.2.1")])
+    alloc signed := asn1.set([attribute(cms.KIND, asn1.id(cms.STAMP)), attribute(cms.DIGEST, asn1.octet_string(ciphers.hash("sha256", said)))])
+    alloc [method, sig] := cms.sign(s.key, signed)
+    alloc c := asn1.kids(s.cert, asn1.kids(s.cert, asn1.first(s.cert))[0])
+    alloc by := asn1.seq([
+        asn1.count(1), asn1.seq([asn1.whole(s.cert, c[3]), asn1.whole(s.cert, c[1])]), sha256, asn1.der(0xA0, signed[asn1.first(signed).from:]), method, asn1.octet_string(sig)
+    ])
+    alloc token := asn1.seq([asn1.id(cms.SIGNED), asn1.der(0xA0, asn1.seq([
+        asn1.count(3), asn1.set([sha256]), asn1.seq([asn1.id(cms.STAMP), asn1.der(0xA0, asn1.octet_string(said))]), *(how == "bare" ? [] : [asn1.der(0xA0, s.cert)]), asn1.set([by])
+    ]))])
+    return asn1.seq([asn1.seq([asn1.count(0)]), token])
+}
+
+# Started as "PROGRAM --hour": says at which port it is, and answers until its input is closed. The path of the
+# address is how; "/gone" is not there, "/slow" gets no answer, "/junk" something else.
+proc serve(args) {
+    if length(args) < 2 or args[1] != "--hour" { return false }
+    alloc s := service(TIMES)
+    alloc l := tcp_listen("127.0.0.1", 0)
+    alloc input := file_open("/dev/stdin", "rb")
+    alloc open := []
+    emit str.split(tcp_local(l), ":")[1]
+    loop true {
+        for h in tcp_poll([l, input], [], -1)[0] {
+            if h == input { return true }
+            alloc c := tcp_accept(l)
+            append(open, c)
+            alloc b := to_bytes([])
+            alloc head := -1
+            alloc size := 0
+            alloc text := ""
+            loop head < 0 or length(b) < head + size {
+                alloc more := tcp_read(c, 65536)
+                if length(more) == 0 { break }
+                b := b + more
+                if head >= 0 { continue }
+                for i in 0..length(b) - 3 { if b[i:i + 4] == [13, 10, 13, 10] { head := i + 4  break } }
+                if head < 0 { continue }
+                text := bytes_to_string(b[:head])
+                alloc at := str_find(str.to_lower(text), "content-length: ")
+                size := at < 0 ? 0 : int(str.split(text[at + 16:], "\r")[0])
+            }
+            alloc path := str.split(text, " ")[1][1:]
+            if path == "slow" { continue }
+            alloc right := str_find(text, "POST ") == 0 and str_find(str.to_lower(text), "content-type: application/timestamp-query") > 0
+            alloc body := path == "junk" ? string_bytes("Welcome!") : right ? answer(s, b[head:], path) : to_bytes([])
+            alloc out := string_bytes(f"HTTP/1.1 {path == "gone" ? "404 Not Found" : right ? "200 OK" : "400 Bad"}\r\nContent-Length: {length(body)}\r\nConnection: close\r\n\r\n") + body
+            alloc sent := 0
+            loop sent < length(out) { sent += tcp_write(c, out, sent) }
+            tcp_close(c)
+        }
+    }
+}
