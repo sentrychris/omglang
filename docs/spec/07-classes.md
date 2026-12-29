@@ -23,6 +23,53 @@ class C {
 }
 ```
 
+**[classes.typed-fields]** A field can have a [type](08-types.md), `alloc x: Int := 1`. Everything that is stored into it is tested, wherever that happens: in a method, from outside, by an index, in a copy `{**p, x: e}`, or when a Dict is given its class. What does not fit is a TypeError, and the object keeps what it had.
+
+```omg
+;;;omg
+class Dog { alloc legs: Int := 4 }
+alloc rex := Dog()
+try { rex["legs"] := "four" } except e: TypeError { emit rex.legs }     # 4
+emit {**rex, legs: 3}.legs      # 3
+rex.legs := none                # TypeError
+```
+
+**[classes.typed-empty]** A field with a type may go without a value. It is not there until something is stored.
+
+```omg
+;;;omg
+class Node { alloc next: Node? }
+alloc n := Node()
+emit has_key(n, "next")         # false
+n.next := Node()
+n.next.next                     # KeyError
+```
+
+**[classes.typed-parent]** The type holds for the objects of classes that extend this one. When such a class writes a type for the same field, a value has to fit both.
+
+```omg
+;;;omg
+class A { alloc x: Int | Float := 1 }
+class B extends A { alloc x: Int | String := 2 }
+alloc b := B()
+b.x := 3
+try { b.x := "three" } except e: TypeError { emit b.x }                 # 3
+b.x := 0.5                      # TypeError
+```
+
+**[classes.typed-kept]** An object whose class has types for fields keeps its class: `dict_delete(o, "__class__")` is a TypeError, and `o.__class__ := C` too, unless `C` extends the class that it has.
+
+```omg
+;;;omg
+class Dog { alloc legs: Int := 4 }
+class Puppy extends Dog { }
+class Cat { }
+alloc rex := Dog()
+rex.__class__ := Puppy
+emit rex is Puppy               # true
+rex.__class__ := Cat            # TypeError
+```
+
 **[classes.make]** When an object is made, the values for `init` are worked out first. Then the object gets its fields: for each `alloc` the expression is worked out anew, those of the class that is extended first, each class from top to bottom. Then `init` runs with the values. What `init`
 returns is dropped.
 
