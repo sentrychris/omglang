@@ -151,7 +151,7 @@ emit [0, *xs, *5..7]            # [0, 1, 2, 5, 6]
 emit [*"ab"]                    # TypeError
 ```
 
-**[expressions.dict]** `{key: value}` is a new Dict each time. A key is a name, which stands for its own text, or a String. The same key again gives its entry the later value. `**x` in it puts in the
+**[expressions.dict]** `{key: value}` is a new Dict each time. A key is a name, which stands for its own text, a String, or `[e]`: `e` is worked out before the value, and is the key as in `d[e] := value`. The same key again gives its entry the later value. `**x` in it puts in the
 entries of a Dict; anything else behind `**` is a TypeError.
 
 ```omg
@@ -159,10 +159,11 @@ entries of a Dict; anything else behind `**` is a TypeError.
 alloc name := "x"
 alloc d := {name: 1, "two words": 2}
 emit {**d, name: 3, more: 4}    # {name: 3, two words: 2, more: 4}
+emit {[name]: 1, [name + "y"]: 2, [7]: 3}       # {x: 1, xy: 2, 7: 3}
 ```
 
 **[expressions.comprehension]** `[e for x in y if c]` is a List of `e` for each turn of [`for x in y`](05-statements.md) in which `c` is true, and `{k: v for x in y if c}` a Dict. In each turn `c` comes
-first, then `k` and `v`. `if c` may be left out.
+first, then `k` and `v`. `k` is worked out as it stands: `[k]` there is a List. `if c` may be left out.
 
 ```omg
 ;;;omg
