@@ -205,6 +205,17 @@ n := 4
 emit n
 quit')"
 
+# A proc may use what a later line declares, but a line with only the name of a builtin does nothing.
+assert_eq "the name of a builtin alone, in a proc" "UndefinedIdentError: raise (it is called like a proc: 'raise(\"ValueError\", \"what went wrong\")', or 'raise()' for the same error once more) on line 1 in <repl>
+  1:39 | proc again() { try { f() } except e { raise } }
+       |                                       ^^^^^
+3" \
+    "$(run_repl 'proc again() { try { f() } except e { raise } }
+proc later() { return more() }
+proc more() { return 3 }
+emit later()
+quit')"
+
 # Compile errors don't kill the REPL either.
 assert_contains "syntax error keeps REPL alive" "ok" \
     "$(run_repl 'this is not valid OMG
