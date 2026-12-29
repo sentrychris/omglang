@@ -192,6 +192,84 @@ assert_contains "syntax error keeps REPL alive" "ok" \
 emit "ok"
 quit')"
 
+section "REPL: what was typed before"
+
+# Two procs of one name that are inside others, and two classes.
+assert_eq "nested procs of one name stay apart" "[1, 2]
+[A, B]
+[mk, mk2]" \
+    "$(run_repl 'proc f() { proc h() { return 1 } return h() }
+proc g() { proc h() { return 2 } return h() }
+emit [f(), g()]
+class A { proc hi() { alloc z := proc() { return "A" } return z() } }
+class B { proc hi() { alloc z := proc() { return "B" } return z() } }
+emit [A().hi(), B().hi()]
+proc mk() { class X { proc hi() { return "mk" } } return X() }
+proc mk2() { class X { proc hi() { return "mk2" } } return X() }
+emit [mk().hi(), mk2().hi()]
+quit')"
+
+assert_eq "super is the class above, not the last one typed" "puppy dog animal 4" \
+    "$(run_repl 'class Animal { proc init(n) { self.n := n } proc who() { return "animal " + self.n } }
+class Dog extends Animal { proc init(n) { super.init(n + 1) } proc who() { return "dog " + super.who() } }
+class Puppy extends Dog { proc who() { return "puppy " + super.who() } }
+emit Puppy(3).who()
+quit')"
+
+assert_eq "two modules with procs of one name" "[1, 2]
+true" \
+    "$(run_repl 'import "tests/conformance/modules/only_procs.omg" as one
+import "std/list" as list
+import "std/path" as path
+emit list.sort([2, 1])
+emit list.contains(["a/b"], path.join("a", "b"))
+quit')"
+
+# A proc that is typed later, with other arguments than it is called with.
+assert_eq "a call of a proc that comes later" "UndefinedIdentError: notyet
+[1, 10]
+TypeError: function 'notyet' expects 1 arguments, got 2
+100" \
+    "$(run_repl 'proc now(x) { return notyet(x) }
+now(1)
+proc notyet(x, y := 10) { return [x, y] }
+emit now(1)
+proc notyet(x) { return x * 100 }
+notyet(1, 2)
+emit now(1)
+quit' | grep -v '^Traceback\|^  File')"
+
+# Typed again, it is another one, and who has the old one keeps it.
+assert_eq "a proc that is typed again" "[1, 2]
+[120, 3]
+300000" \
+    "$(run_repl 'proc f() { return 1 }
+alloc old := f
+proc f() { return 2 }
+emit [old(), f()]
+proc fact(n) { return n < 2 ? 1 : n * fact(n - 1) }
+alloc first := fact
+proc fact(a, b) { return a + b }
+emit [first(5), fact(1, 2)]
+proc count(n, k) { if n == 0 { return k } return count(n - 1, k + 1) }
+emit count(300000, 0)
+quit')"
+
+section "REPL: the rest is in the next line"
+
+assert_eq "try and except, a question and its answers" "got ZeroDivisionError
+2" \
+    "$(run_repl 'try { emit 1 / 0 }
+except e { emit "got " + e[:17] }
+emit false ? 1
+: 2
+quit')"
+
+assert_contains "an empty line ends it" "Expected 'except' or 'finally' after 'try' block" \
+    "$(run_repl 'try { emit 5 }
+
+quit')"
+
 section "REPL: termination"
 
 # `exit` ends the session cleanly.
