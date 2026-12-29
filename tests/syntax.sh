@@ -582,8 +582,11 @@ UndefinedIdentError: G on line 4 in FILE
   4:46 | proc p() { class D { alloc e: [E]  alloc g: [G] }
        |                                              ^"
 printf ';;;omg\nalloc limit := 4\nproc over(x) { return x > limt }\n' > "$TMPDIR_TEST/names_module.omg"
+module="$TMPDIR_TEST/names_module.omg"
+# Windows may know the folder by a short name too (RUNNER~1); omg says the long one.
+if [ -n "$OMG_WINDOWS" ] && command -v cygpath >/dev/null 2>&1; then module=$(cygpath -ml "$module"); fi
 names "of a module, and in one" 'import "std/str.omg" as str\nimport "names_module.omg" as m\nemit str.uper("a")\nemit m.ovr + m.other\nemit str.newer ?? 5\n' \
-"UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in $TMPDIR_TEST/names_module.omg
+"UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in $module
   3:27 | proc over(x) { return x > limt }
        |                           ^^^^
 UndefinedIdentError: str.uper (did you mean 'str.upper'?) on line 3 in FILE
