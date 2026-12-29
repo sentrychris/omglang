@@ -72,6 +72,12 @@ case $2 in
         [ "$3" = none ] || (cd BAT0 && echo Battery > type && echo "$3" > status && echo "$4" > capacity &&
             echo 50000000 > energy_full && echo $(($4 * 500000)) > energy_now && echo $(($5 * 1000000)) > power_now)
         mv "$DIR/trouble/power.new" "$DIR/trouble/power" ;;
+    # for light.script: a key of the notebook makes the light that bright, and the rest
+    lamp) echo "$3" > "$DIR/lamp.new" && mv "$DIR/lamp.new" "$DIR/lamp.key" ;;
+    settings) settings <<< "${*:3}" ;;
+    password) : > "$DIR/password"; : > "$DIR/lamp" ;;
+    unlock) : > "$DIR/unlock" ;;
+    dusk) kill "$(cat "$DIR/lamp.pid")" ;;
     # a phone, or a camera, is plugged in: phone PORT NUMBER MAKER MODEL [NAME OF ITS INTERFACE]
     phone)
         at="$DIR/trouble/new"

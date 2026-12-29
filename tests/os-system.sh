@@ -588,6 +588,7 @@ oss_keys volumedown volumedown
 oss_check softer "the volume keys of a USB keyboard change the volume"
 oss_check battery "the battery is in the bar"
 oss_check mails "her mails open with her own password: the command sends one and finds it"
+oss_check brightness "the notebook's keys and the bar change how bright the screen is"
 oss_check joined "she joins a wireless network, and the bar says so"
 oss_check settings "the page about logging in from others opens"
 oss_keys tab spc
