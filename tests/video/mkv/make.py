@@ -255,4 +255,5 @@ def main():
         open(f"{folder}/{seed}.txt", "w", encoding="utf-8", newline="\n").write(want)
 
 
-main()
+if __name__ == "__main__":
+    main()
