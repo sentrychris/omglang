@@ -336,7 +336,7 @@ for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo u
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "39 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "40 files" "$osb_build"
 
 # With one that looks after hardware, for that of osb_part_acpi, and one that leaves
 # something behind for the firmware, for osb_part_uefi.
