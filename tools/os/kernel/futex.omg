@@ -13,14 +13,23 @@
 #
 # Two threads mean the same word if it is at the same place of the same file, for
 # memory that programs share, or at the same address of the same memory.
+#
+# With futex_waitv a thread sleeps at up to 128 words at once. Locks whose owner gets how
+# urgent those are who wait for it are in lending.omg.
 
 alloc FUTEX_WAIT       := 0
 alloc FUTEX_WAKE       := 1
 alloc FUTEX_REQUEUE    := 3
 alloc FUTEX_CMP_MOVE   := 4               # FUTEX_CMP_REQUEUE
 alloc FUTEX_WAKE_OP    := 5
+alloc FUTEX_LOCK       := 6               # FUTEX_LOCK_PI, and so on: lending.omg
+alloc FUTEX_UNLOCK     := 7
+alloc FUTEX_TRY_LOCK   := 8
 alloc FUTEX_WAIT_BITS  := 9
 alloc FUTEX_WAKE_BITS  := 10
+alloc FUTEX_WAIT_MOVED := 11              # FUTEX_WAIT_REQUEUE_PI
+alloc FUTEX_MOVE_LOCK  := 12              # FUTEX_CMP_REQUEUE_PI
+alloc FUTEX_LOCK_2     := 13
 alloc FUTEX_PRIVATE    := 128             # only threads of one program use the word
 alloc FUTEX_REALTIME   := 256
 alloc FUTEX_ALL_BITS   := 0xFFFFFFFF
@@ -29,10 +38,36 @@ alloc FUTEX_HAS_WAITERS := 0x80000000
 alloc FUTEX_OWNER_DIED := 0x40000000
 alloc FUTEX_OWNER      := 0x3FFFFFFF
 
-alloc futex_first      := 0               # the threads that sleep here: the most urgent first
-                                          # (urgent.omg), and others in the order they came
+# The newest calls say with each word how large it is: only 32 bits are known, as on Linux.
+alloc FUTEX2_SIZES     := 3
+alloc FUTEX2_32        := 2
+alloc FUTEX_MANY       := 128             # words that one thread can wait at
+
+# A thread that sleeps at a word. Each has one at P_SLEEPER, and more for futex_waitv.
+alloc Sleeper := __layout({
+    of: 8,                                # the word, as futex_key says it: 0 when somebody
+    at: 8,                                # has woken it, and it is in no list any more
+    bits: 8,
+    next: "Sleeper",                      # in the list of its word
+    who: 8,                               # the thread
+    kind: 8,                              # SLEEPS, or one of lending.omg
+    owner: 8,                             # the rest is explained there
+    beside: "Sleeper",
+    lock_of: 8,
+    lock_at: 8,
+    left: 8
+}, SLEEPER_SIZE)
+alloc SLEEPS           := 0
+
+alloc futex_lists      := 0               # the first sleeper for each value of futex_list: the most
+alloc FUTEX_LISTS      := 512             # urgent ones (urgent.omg), and others as they came
 alloc futex_of         := 0               # results of futex_key, good while interrupts are off:
 alloc futex_at         := 0               # the file or the memory, and the place in it
+
+proc futex_init() {
+    futex_lists := kcalloc(FUTEX_LISTS * 8)
+    return futex_lists
+}
 
 # Which word the address `at` of a program means. 0 when that cannot be told now,
 # because another thread is changing the program's memory. Interrupts are off.
@@ -83,41 +118,84 @@ proc futex_word(space, at, how) {
     return 0
 }
 
-proc futex_join(p) {
-    alloc urgent := urgent_of(__peek64(p + P_SLOT))
-    alloc before := 0
-    alloc next := futex_first
-    loop next != 0 {
-        if urgent != 0 and urgent_of(__peek64(next + P_SLOT)) < urgent { break }
-        before := next
-        next := __peek64(next + P_FUTEX_NEXT)
-    }
-    __poke64(p + P_FUTEX_NEXT, next)
-    if before == 0 {
-        futex_first := p
-        return 0
-    }
-    return __poke64(before + P_FUTEX_NEXT, p)
+# Where the first one is that sleeps at such a word, or at others with the same list.
+proc futex_list(of, at) {
+    return futex_lists + ((__lsr(of, 6) ^ __lsr(at, 2) ^ __lsr(at, 11)) & (FUTEX_LISTS - 1)) * 8
 }
 
-# Take a thread out of the list. It no longer waits then.
-proc futex_leave(p) {
-    if futex_first == p {
-        futex_first := __peek64(p + P_FUTEX_NEXT)
-    } else {
-        alloc at := futex_first
-        loop __peek64(at + P_FUTEX_NEXT) != p {
-            at := __peek64(at + P_FUTEX_NEXT)
-        }
-        __poke64(at + P_FUTEX_NEXT, __peek64(p + P_FUTEX_NEXT))
+# The next one at this word, from `z` on, or 0.
+proc futex_next(z, of, at) {
+    z := Sleeper(z)
+    loop z != 0 {
+        if z.at == at and z.of == of { return z }
+        z := z.next
     }
-    __poke64(p + P_FUTEX_OF, 0)
+    return 0
+}
+
+proc futex_first(of, at) { return futex_next(__peek64(futex_list(of, at)), of, at) }
+
+proc futex_join(z, of, at) {
+    z := Sleeper(z)
+    alloc urgent := urgent_of(__peek64(z.who + P_SLOT))
+    alloc list := futex_list(of, at)
+    alloc before := Sleeper(0)
+    alloc next := Sleeper(__peek64(list))
+    loop next != 0 {
+        if urgent != 0 and urgent_of(__peek64(next.who + P_SLOT)) < urgent { break }
+        before := next
+        next := next.next
+    }
+    z.of := of
+    z.at := at
+    z.next := next
+    if before == 0 { return __poke64(list, z) }
+    before.next := z
+    return 0
+}
+
+# Take one out of its list. It no longer waits there then.
+proc futex_leave(z) {
+    z := Sleeper(z)
+    alloc list := futex_list(z.of, z.at)
+    alloc at := Sleeper(__peek64(list))
+    if at == z {
+        __poke64(list, z.next)
+    } else {
+        loop at.next != z { at := at.next }
+        at.next := z.next
+    }
+    z.of := 0
+    return 0
+}
+
+proc futex_rouse(z) {
+    z := Sleeper(z)
+    futex_leave(z)
+    return sched_wake_slot(__peek64(z.who + P_SLOT))
+}
+
+# The kernel had a fault while it worked for this thread. Interrupts are off.
+proc futex_forget(p) {
+    if Sleeper(p + P_SLEEPER).of != 0 { futex_leave(p + P_SLEEPER) }
+    return locks_leave(p)
+}
+
+# Sleep once. Returns 0 to look again, or why not to go on: the time is over, on clock_ns or
+# with `real` by the time of day, or a signal is there, and then the result is `again`.
+# Interrupts are off.
+proc futex_sleep(p, end_ns, real, again) {
+    alloc end := end_ns
+    if real != 0 and end >= 0 { end := wall_to_mono(end) }          # as long as nobody sets it
+    if end >= 0 and clock_ns() >= end { return 0 - ETIMEDOUT }
+    if called_away(p) != 0 { return again }
+    wait_till(p + P_SLEEPER, end)
     return 0
 }
 
 # Sleep while the word is `value`: until clock_ns is `end_ns`, or the time of day if
 # `real` is not 0, or for ever if that is below 0.
-proc futex_wait(p, at, value, end_ns, bits, real) {
+proc futex_wait(p, at, value, end_ns, bits, real, again) {
     alloc word := futex_word(__peek64(p + P_AS), at, UVM_READ)
     if word == 0 {
         return 0 - EFAULT
@@ -126,52 +204,46 @@ proc futex_wait(p, at, value, end_ns, bits, real) {
         hal_irq_on()
         return 0 - EAGAIN
     }
-    __poke64(p + P_FUTEX_OF, futex_of)
-    __poke64(p + P_FUTEX_AT, futex_at)
-    __poke64(p + P_FUTEX_BITS, bits)
-    futex_join(p)
-    if real == 0 { end_ns := wait_end(p, end_ns) }
+    alloc z := Sleeper(p + P_SLEEPER)
+    z.who := p
+    z.bits := bits
+    z.kind := SLEEPS
+    futex_join(z, futex_of, futex_at)
     alloc r := 0
-    loop __peek64(p + P_FUTEX_OF) != 0 and r == 0 {
-        alloc end := end_ns
-        if real != 0 and end >= 0 { end := wall_to_mono(end) }      # as long as nobody sets it
-        if end >= 0 and clock_ns() >= end {
-            r := 0 - ETIMEDOUT
-        } elif called_away(p) != 0 {
-            r := CALL_AGAIN
-            if end >= 0 { r := CALL_AGAIN_ONLY }
-        } else {
-            wait_till(p + P_FUTEX_OF, end)
-        }
-    }
-    if __peek64(p + P_FUTEX_OF) != 0 { futex_leave(p) } else { r := 0 }
+    loop z.of != 0 and r == 0 { r := futex_sleep(p, end_ns, real, again) }
+    if z.of != 0 { futex_leave(z) } else { r := 0 }
     hal_irq_on()
     return r
 }
 
 # The time of day was set: whoever waits for one has to look again. Interrupts are off.
 proc futex_clock_set() {
-    alloc t := futex_first
-    loop t != 0 {
-        sched_wake_slot(__peek64(t + P_SLOT))
-        t := __peek64(t + P_FUTEX_NEXT)
+    alloc i := 0
+    loop i < FUTEX_LISTS and futex_lists != 0 {         # it is set before programs can begin
+        alloc z := Sleeper(__peek64(futex_lists + i * 8))
+        loop z != 0 {
+            sched_wake_slot(__peek64(z.who + P_SLOT))
+            z := z.next
+        }
+        i += 1
     }
     return 0
 }
 
 # Wake at most n threads that sleep at the word (of, at) and wait for one of `bits`.
-# Returns how many. Interrupts are off.
+# Returns how many, or an error when somebody waits there for a lock that lends. Interrupts
+# are off.
 proc futex_wake_now(of, at, n, bits) {
     alloc woken := 0
-    alloc t := futex_first
-    loop t != 0 and woken < n {
-        alloc next := __peek64(t + P_FUTEX_NEXT)
-        if __peek64(t + P_FUTEX_AT) == at and __peek64(t + P_FUTEX_OF) == of and (__peek64(t + P_FUTEX_BITS) & bits) != 0 {
-            futex_leave(t)
-            sched_wake_slot(__peek64(t + P_SLOT))
+    alloc z := Sleeper(futex_first(of, at))
+    loop z != 0 and woken < n {
+        alloc next := futex_next(z.next, of, at)
+        if z.kind != SLEEPS { return 0 - EINVAL }
+        if (z.bits & bits) != 0 {
+            futex_rouse(z)
             woken += 1
         }
-        t := next
+        z := Sleeper(next)
     }
     return woken
 }
@@ -206,19 +278,27 @@ proc futex_move(p, at, n, more, at2, value) {
     alloc of := futex_of
     alloc place := futex_at
     futex_key(space, at2)
-    alloc count := futex_wake_now(of, place, n, FUTEX_ALL_BITS)
-    alloc t := futex_first
-    alloc moved := 0
-    loop t != 0 and moved < more and count == n {
-        if __peek64(t + P_FUTEX_AT) == place and __peek64(t + P_FUTEX_OF) == of {
-            __poke64(t + P_FUTEX_OF, futex_of)
-            __poke64(t + P_FUTEX_AT, futex_at)
-            moved += 1
+    alloc r := futex_wake_now(of, place, n, FUTEX_ALL_BITS)
+    if r == n {
+        alloc z := Sleeper(futex_first(of, place))
+        alloc moved := 0
+        loop z != 0 and moved < more and r >= 0 {
+            alloc next := futex_next(z.next, of, place)
+            if z.kind != SLEEPS {
+                r := 0 - EINVAL
+            } else {
+                if of != futex_of or place != futex_at {
+                    futex_leave(z)
+                    futex_join(z, futex_of, futex_at)
+                }
+                moved += 1
+                r += 1
+            }
+            z := Sleeper(next)
         }
-        t := __peek64(t + P_FUTEX_NEXT)
     }
     hal_irq_on()
-    return count + moved
+    return r
 }
 
 # Change the word at `at2` in one step, wake `n` threads at `at`, and if the word was
@@ -252,6 +332,10 @@ proc futex_wake_op(p, at, n, n2, at2, what) {
     alloc place := futex_at
     futex_key(space, at)
     alloc count := futex_wake_now(futex_of, futex_at, n, FUTEX_ALL_BITS)
+    if count < 0 {
+        hal_irq_on()
+        return count
+    }
     was := to_int(was)
     alloc yes := was == than
     if cmp == 1 { yes := was != than }
@@ -259,7 +343,10 @@ proc futex_wake_op(p, at, n, n2, at2, what) {
     if cmp == 3 { yes := was <= than }
     if cmp == 4 { yes := was > than }
     if cmp == 5 { yes := was >= than }
-    if yes { count += futex_wake_now(of, place, n2, FUTEX_ALL_BITS) }
+    if yes {
+        alloc others := futex_wake_now(of, place, n2, FUTEX_ALL_BITS)
+        count := others < 0 ? others : count + others
+    }
     hal_irq_on()
     return count
 }
@@ -277,17 +364,35 @@ proc futex_end(p, utime) {
     return time_get(buf)
 }
 
+# Whether a word can be at this address: 0, or an error.
+proc futex_place(at) {
+    if (at & 3) != 0 { return 0 - EINVAL }
+    return __ult(at, USER_END) == 0 ? 0 - EFAULT : 0
+}
+
 proc sys_futex(p, at, what, value, utime, at2, value3) {
     alloc op := what & 127
-    alloc known := op <= 1 or op == FUTEX_REQUEUE or op == FUTEX_CMP_MOVE or op == FUTEX_WAKE_OP or op == FUTEX_WAIT_BITS or op == FUTEX_WAKE_BITS
-    if known == 0 or ((what & FUTEX_REALTIME) != 0 and op != FUTEX_WAIT_BITS and op != FUTEX_WAIT) {
-        return 0 - ENOSYS                       # locks that lend priority
+    if op > FUTEX_LOCK_2 or op == 2 {
+        return 0 - ENOSYS
     }
-    if (at & 3) != 0 {
-        return 0 - EINVAL
+    alloc real := what & FUTEX_REALTIME
+    if real != 0 and op != FUTEX_WAIT_BITS and op != FUTEX_WAIT_MOVED and op != FUTEX_LOCK_2 {
+        return 0 - ENOSYS
     }
-    if __ult(at, USER_END) == 0 {
-        return 0 - EFAULT
+    value := to_int(value)
+    alloc end_ns := 0
+    if op == FUTEX_WAIT {
+        end_ns := wait_deadline(p, utime, 1)
+    } elif op == FUTEX_WAIT_BITS or op == FUTEX_WAIT_MOVED or op == FUTEX_LOCK or op == FUTEX_LOCK_2 {
+        end_ns := futex_end(p, utime)
+    }
+    if end_ns < -1 {
+        return end_ns
+    }
+    if op == FUTEX_UNLOCK { return lock_give(p, at) }
+    alloc r := futex_place(at)
+    if r != 0 {
+        return r
     }
     alloc bits := FUTEX_ALL_BITS
     if op == FUTEX_WAIT_BITS or op == FUTEX_WAKE_BITS {
@@ -296,36 +401,156 @@ proc sys_futex(p, at, what, value, utime, at2, value3) {
             return 0 - EINVAL
         }
     }
-    value := to_int(value)
-    if op == FUTEX_WAIT or op == FUTEX_WAIT_BITS {
-        alloc end_ns := 0
-        alloc real := 0
-        if op == FUTEX_WAIT {
-            end_ns := wait_deadline(p, utime, 1)
-        } else {
-            end_ns := futex_end(p, utime)
-            real := what & FUTEX_REALTIME
-        }
-        if end_ns < -1 {
-            return end_ns
-        }
-        return futex_wait(p, at, value, end_ns, bits, real)
-    }
+    if op == FUTEX_WAIT { return futex_wait(p, at, value, wait_end(p, end_ns), bits, 0, end_ns < 0 ? CALL_AGAIN : CALL_AGAIN_ONLY) }
+    if op == FUTEX_WAIT_BITS { return futex_wait(p, at, value, end_ns, bits, real, end_ns < 0 ? CALL_AGAIN : CALL_AGAIN_ONLY) }
     if op == FUTEX_WAKE or op == FUTEX_WAKE_BITS {
         return futex_wake(p, at, max2(value, 1), bits)
     }
-    if (at2 & 3) != 0 {
-        return 0 - EINVAL
-    }
-    if __ult(at2, USER_END) == 0 {
-        return 0 - EFAULT
+    if op == FUTEX_LOCK { return lock_take(p, at, end_ns, 1, 0) }
+    if op == FUTEX_LOCK_2 { return lock_take(p, at, end_ns, real, 0) }
+    if op == FUTEX_TRY_LOCK { return lock_take(p, at, -1, 0, 1) }
+    r := futex_place(at2)
+    if r != 0 {
+        return r
     }
     if op == FUTEX_WAKE_OP {
         return futex_wake_op(p, at, max2(value, 1), max2(to_int(utime), 1), at2, value3 & 0xFFFFFFFF)
     }
+    if op == FUTEX_WAIT_MOVED { return lock_wait_moved(p, at, value, end_ns, real, at2) }
+    if op == FUTEX_MOVE_LOCK { return lock_move(p, at, value, to_int(utime), at2, value3 & 0xFFFFFFFF) }
     alloc expect := -1
     if op == FUTEX_CMP_MOVE { expect := value3 & 0xFFFFFFFF }
     return futex_move(p, at, value, to_int(utime), at2, expect)
+}
+
+# === Several Words at Once, and the Newest Calls ============================
+
+# A list of words from a program: for each the value, the address, and flags.
+alloc Word := __layout({value: 8, at: 8, flags: 4, rest: 4})
+
+proc futex2_known(flags) {
+    return (flags & ~(FUTEX2_SIZES | FUTEX_PRIVATE)) == 0 and (flags & FUTEX2_SIZES) == FUTEX2_32
+}
+
+# The list of `n` words at `ulist` comes to `to`. Returns 0 or an error.
+proc futex_words(p, ulist, n, to) {
+    alloc i := 0
+    loop i < n {
+        alloc w := Word(to + i * __sizeof(Word))
+        if copy_from_user(__peek64(p + P_AS), w, ulist + i * __sizeof(Word), __sizeof(Word)) == 0 { return 0 - EFAULT }
+        if w.rest != 0 or futex2_known(w.flags) == 0 or __lsr(w.value, 32) != 0 { return 0 - EINVAL }
+        i += 1
+    }
+    return 0
+}
+
+# Until when to wait by one of the two clocks. Returns the time, -1 for ever, or an error below
+# that.
+proc futex2_end(p, utime, clock) {
+    if utime != 0 and clock != 0 and clock != 1 { return 0 - EINVAL }
+    return futex_end(p, utime)
+}
+
+proc sys_futex_waitv(p, ulist, n, flags, utime, clock) {
+    n := n & 0xFFFFFFFF
+    if (flags & 0xFFFFFFFF) != 0 or n == 0 or n > FUTEX_MANY or ulist == 0 {
+        return 0 - EINVAL
+    }
+    alloc end_ns := futex2_end(p, utime, to_int(clock))
+    if end_ns < -1 {
+        return end_ns
+    }
+    alloc words := __peek64(p + P_BUF)
+    alloc r := futex_words(p, ulist, n, words)
+    alloc i := 0
+    loop i < n and r == 0 {
+        r := futex_place(Word(words)[i].at)
+        i += 1
+    }
+    if r != 0 {
+        return r
+    }
+    alloc many := kcalloc(n * __sizeof(Sleeper))
+    if many == 0 {
+        return 0 - ENOMEM
+    }
+    r := futex_wait_many(p, words, many, n, end_ns, to_int(clock) == 0)
+    kfree(many)
+    return r
+}
+
+# Returns which one has been woken.
+proc futex_wait_many(p, words, many, n, end_ns, real) {
+    alloc space := __peek64(p + P_AS)
+    alloc i := 0
+    loop i < n {                                # all of them are there, before any is compared
+        if futex_word(space, Word(words)[i].at, UVM_READ) == 0 { return 0 - EFAULT }
+        hal_irq_on()
+        i += 1
+    }
+    alloc r := 0
+    i := 0
+    loop i < n and r == 0 {
+        alloc word := futex_word(space, Word(words)[i].at, UVM_READ)
+        if word == 0 {
+            r := 0 - EFAULT
+        } elif __peek32(word) != Word(words)[i].value {
+            r := 0 - EAGAIN
+        } else {
+            alloc z := Sleeper(many)[i]
+            z.who := p
+            z.bits := FUTEX_ALL_BITS
+            futex_join(z, futex_of, futex_at)
+            hal_irq_on()
+            i += 1
+        }
+    }
+    n := i
+    hal_irq_off()
+    loop r == 0 and futex_woken(many, n) < 0 { r := futex_sleep(p, end_ns, real, CALL_AGAIN) }
+    alloc woken := futex_woken(many, n)
+    loop i > 0 {
+        i -= 1
+        if Sleeper(many)[i].of != 0 { futex_leave(Sleeper(many)[i]) }
+    }
+    hal_irq_on()
+    return woken >= 0 ? woken : r
+}
+
+# The last one that somebody has woken, or -1.
+proc futex_woken(many, n) {
+    loop n > 0 {
+        n -= 1
+        if Sleeper(many)[n].of == 0 { return n }
+    }
+    return -1
+}
+
+proc sys_futex_wake(p, at, bits, n, flags) {
+    if futex2_known(flags & 0xFFFFFFFF) == 0 or __lsr(bits, 32) != 0 or bits == 0 { return 0 - EINVAL }
+    alloc r := futex_place(at)
+    if r != 0 or to_int(n) == 0 { return r }
+    return futex_wake(p, at, max2(to_int(n), 1), bits)
+}
+
+proc sys_futex_wait(p, at, value, bits, flags, utime, clock) {
+    if futex2_known(flags & 0xFFFFFFFF) == 0 or __lsr(bits, 32) != 0 or __lsr(value, 32) != 0 { return 0 - EINVAL }
+    alloc end_ns := futex2_end(p, utime, to_int(clock))
+    if end_ns < -1 { return end_ns }
+    if bits == 0 { return 0 - EINVAL }
+    alloc r := futex_place(at)
+    if r != 0 { return r }
+    return futex_wait(p, at, value, end_ns, bits, to_int(clock) == 0, CALL_AGAIN)
+}
+
+proc sys_futex_requeue(p, ulist, flags, n, more) {
+    if (flags & 0xFFFFFFFF) != 0 or ulist == 0 { return 0 - EINVAL }
+    alloc words := __peek64(p + P_BUF)
+    alloc r := futex_words(p, ulist, 2, words)
+    if r == 0 { r := futex_place(Word(words)[0].at) }
+    if r == 0 { r := futex_place(Word(words)[1].at) }
+    if r != 0 { return r }
+    return futex_move(p, Word(words)[0].at, to_int(n), to_int(more), Word(words)[1].at, Word(words)[0].value)
 }
 
 # === Locks of Threads That Have Ended =======================================
@@ -364,26 +589,34 @@ proc sys_get_robust_list(p, pid, uhead, usize) {
     return r
 }
 
+# A thread is about to end, or to become another program: it gives back all of its locks.
+proc locks_end(p) {
+    if __peek64(p + P_ROBUST) != 0 { robust_give_back(p) }
+    return locks_leave(p)
+}
+
 proc robust_give_back(p) {
     alloc space := __peek64(p + P_AS)
-    alloc buf := __peek64(p + P_BUF)
     alloc head := __peek64(p + P_ROBUST)
     __poke64(p + P_ROBUST, 0)
-    if copy_from_user(space, buf, head, ROBUST_SIZE) == 0 {
+    # P_BUF is in use: execve has the path there.
+    alloc entry := 0
+    alloc off := 0
+    alloc taking := 0
+    if copy_from_user(space, __addr(entry), head, 8) == 0 or copy_from_user(space, __addr(off), head + 8, 8) == 0 or copy_from_user(space, __addr(taking), head + 16, 8) == 0 {
         return 0
     }
-    alloc entry := __peek64(buf) & (-2)
-    alloc off := __peek64(buf + 8)
-    alloc taking := __peek64(buf + 16) & (-2)
+    entry := entry & (-2)
+    taking := taking & (-2)
     alloc count := 0
     loop entry != head and count < ROBUST_MOST {
         # The next one first: after this lock is given back its memory may be used
         # for something else.
-        alloc ok := copy_from_user(space, buf, entry, 8)
-        alloc next := __peek64(buf) & (-2)
+        alloc next := 0
+        alloc ok := copy_from_user(space, __addr(next), entry, 8)
         if entry != taking { robust_mark(p, entry + off, 0) }
         if ok == 0 { break }
-        entry := next
+        entry := next & (-2)
         count += 1
     }
     if taking != 0 { robust_mark(p, taking + off, 1) }

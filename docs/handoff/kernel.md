@@ -35,6 +35,17 @@ Locks
 - Whoever looks up a program by its number (`proc_find`, `thread_find`) keeps interrupts off until
   done with it, and copies from and to the caller's memory before or after.
 
+Locks of threads
+- Who sleeps at a word (`futex.omg`) is a `Sleeper`: one in each thread, and an array for
+  `futex_waitv`. Whoever wakes it takes it out of its list; it sees that at `of`, which is 0 then.
+- The owner of a lock that lends (`lending.omg`) is known from the word as long as nobody waits, and
+  from then on from those who wait. After any change of who waits, of who has it or of how urgent
+  somebody is comes `lending_look(owner)`. How urgent a thread is itself is `TASK_OWN`, and what
+  counts for its turn, with what is lent, `TASK_URGENT`.
+- `ulend.omg` compares with Linux and has a part at random. In two moments OMG OS is kinder: giving
+  back never says EAGAIN because somebody begins to wait just then, and taking never EINVAL because
+  the owner has just ended.
+
 Waiting
 - A wait asks `called_away(p)` each time it wakes and returns `cut_short(done)`, or signals do not
   get through. What can be polled says so with `poll_wake_at(object)`, or epoll never tells.
@@ -137,9 +148,9 @@ Files of the kernel
 
 - No checks are known to fail. On a very busy computer a check of time still can. Before
   repeating a run, read what it waited for.
-- Not there: io_uring, landlock, extended attributes, SCHED_DEADLINE, futexes with priority
-  inheritance, seccomp filters that ask another program, hardware watchdogs, `reboot` as a call
-  (programs write to `/proc/sysrq-trigger`), `splice`, access times.
+- Not there: io_uring, landlock, extended attributes, SCHED_DEADLINE, seccomp filters that ask
+  another program, hardware watchdogs, `reboot` as a call
+  (programs write to `/proc/sysrq-trigger`), access times.
 - `fallocate` sets no blocks aside (ZFS answers the same way), so a disk can still become full while
   a program writes where it has asked for room.
 - The third number of `/proc/N/statm` (`SHR` in `top`) is 0, `/proc/diskstats` has the counts of
@@ -210,11 +221,11 @@ Files of the kernel
 1. On [the first laptop](disks-and-devices.md#the-first-laptop), which runs it: the last words and
    sleep.
 2. fio and pgbench beside Linux. stress-ng is done (K51).
-3. Calls that are missing (K52). Next: futexes with priority inheritance and 449 (`futex_waitv`),
-   extended attributes, the time of the last access, 303 and 304 (`name_to_handle_at`), `rseq`,
-   landlock, io_uring. Then `clone` with `CLONE_VM` alone, and `/proc/N/pagemap`. Hardly anybody asks
-   for 153 to 156, 163, 167, 168, 171, 216, 236 to 239, 308 and 451. Known small differences:
-   `KCMP_EPOLL_TFD`, `syslog` 6 to 8, and `openat2` say that they are not there.
+3. Calls that are missing (K52). Next: extended attributes, the time of the last access, 303 and
+   304 (`name_to_handle_at`), `rseq`, landlock, io_uring. Then `clone` with `CLONE_VM` alone, and
+   `/proc/N/pagemap`. Hardly anybody asks for 153 to 156, 163, 167, 168, 171, 216, 236 to 239, 308
+   and 451. Known small differences: `KCMP_EPOLL_TFD`, `syslog` 6 to 8, and `openat2` say that they
+   are not there.
 4. `(deleted)` in `/proc/N/exe` and `cwd`; a core file for those who set `ulimit -c` while
    `omg-crash` is the reader; a help page for `omg-crash`.
 5. K48: what [the first laptop](disks-and-devices.md#the-first-laptop) says about the deeper idle
