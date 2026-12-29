@@ -60,6 +60,7 @@ BESIDE=(
     folders
     tools
     http
+    fetch
     zones
     db
     draw
