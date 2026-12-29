@@ -15,7 +15,7 @@ supported.
 | USB sticks in the desktop | [guide](../../tools/os/sticks/README.md), ADR 23 |
 | Backups | [guide](../../tools/backup/README.md), ADR 28 |
 | Beside Windows or Linux, the firmware's start menu | [guide](../../tools/os/firmware/README.md), ADR 29 |
-| Disks of Windows and Linux (NTFS, BitLocker, ext4, btrfs, LUKS, LVM), and writing to NTFS | [guide](../../tools/os/foreign/README.md), ADR 30, ADR 48 |
+| Disks of Windows and Linux (NTFS, BitLocker, ext4, btrfs, XFS, LUKS, LVM), and writing to NTFS | [guide](../../tools/os/foreign/README.md), ADR 30, ADR 48 |
 | FAT, exFAT, FUSE, SATA, NVMe, xHCI, HD Audio, disks with 4096-byte sectors | [tools/os](../../tools/os/README.md) |
 
 Also there, or in the pull requests that are open on 2026-12-26:
@@ -211,6 +211,9 @@ out of memory does not use up those retries.
   wrong is gone. A disk for Windows is a `.vhd` that `diskpart` attaches (`tests/foreign/windows.ps1`).
 - The windows of the kernel's own terminal cannot wait for a program: `mkdir` and `cd` there do
   not work in a directory that `omg-mount` looks after. Tests need a program for that.
+- A disk that the kernel at hand cannot read, such as the older XFS: unpack Ubuntu's packages
+  `linux-image` and `linux-modules`, start that kernel in QEMU with its modules `9p` and `xfs`, mount
+  the files of the computer over 9p, and run `tests/foreign/make.sh xfs-old` in a chroot there.
 - cryptsetup, exfatprogs, dosfstools, mtools, sleuthkit and ntfs-3g judge our disks. Without them
   those checks are skipped.
 
