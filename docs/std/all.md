@@ -267,6 +267,32 @@ Reading and writing files, and folders with everything in them. [More](files.md)
 - [`files.home(): String`](files.md#home): The folder of the user who runs this program.
 - [`files.data_dir(name: String): String`](files.md#data_dir): The folder in which the program `name` keeps what it has to remember, as it is usual on this system.
 
+## std/io
+
+Reading and writing piece by piece. [More](io.md)
+
+- [`io.Reader(source: String | List | Int | Dict, size: Int := 65536)`](io.md#reader): Gives the lines or bytes of a source one after the other.
+- [`read(most: Int := 65536): Bytes`](io.md#readerread): What is there, at most `most` bytes, without waiting for more than some.
+- [`line(most: Int? := none): String?`](io.md#readerline): The next line as a text, without what ends it (`\n` or `\r\n`), or `none` at the end.
+- [`each_line(fn: Proc | Dict)`](io.md#readereach_line): Call `fn` with one line after the other.
+- [`until(mark: Int | String | List, most: Int? := none): Bytes?`](io.md#readeruntil): The bytes up to a mark (a byte, a text or bytes), which is taken as well and is not among them.
+- [`exactly(count: Int): Bytes?`](io.md#readerexactly): So many bytes, for formats where a length comes first.
+- [`peek(count: Int := 1): Bytes`](io.md#readerpeek): The next `count` bytes, which stay there to be read.
+- [`skip(count: Int): Int`](io.md#readerskip): Leave out `count` bytes.
+- [`ended(): Bool`](io.md#readerended): Is nothing left?
+- [`rest(): Bytes`](io.md#readerrest): All that is left, as bytes.
+- [`text(): String`](io.md#readertext): All that is left, as a text.
+- [`close()`](io.md#readerclose): Closes what is read from, too.
+- [`io.Writer(target: String | List | Int | Dict | None := none, mode: String := "w", size: Int := 65536)`](io.md#writer): Collects what is written and passes it on in large pieces.
+- [`write(data: String | List)`](io.md#writerwrite): Write a text (its UTF-8) or bytes.
+- [`line(text: String := "")`](io.md#writerline): Write a text and `\n`.
+- [`flush()`](io.md#writerflush): Pass on all that waits here.
+- [`bytes(): Bytes`](io.md#writerbytes): What was written to memory.
+- [`text(): String`](io.md#writertext): The same as a text.
+- [`close()`](io.md#writerclose): Writes what waits and closes what is written to.
+- [`io.copy(source: String | List | Int | Dict, target: String | List | Int | Dict): Int`](io.md#copy): Everything that is left in `source`, to `target`.
+- [`io.input(): Reader`](io.md#input): The input of this program: what another program sends it, or what somebody types.
+
 ## std/path
 
 Taking paths of files apart and putting them together. [More](path.md)
