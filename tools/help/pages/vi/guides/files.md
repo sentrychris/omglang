@@ -23,7 +23,7 @@ nằm trong `/media`. Trước khi rút ra, hãy bấm nút phải vào tên c�
 một thông báo cho biết khi nào mọi thứ đã được ghi xong.
 
 Các loại thẻ nhớ dùng FAT32 hoặc exFAT, hệ thống đọc và ghi được. Các tệp của Windows (NTFS) và
-Linux (ext4, btrfs) thì chỉ đọc được. Các tệp của Windows thay đổi được sau khi chọn “Cho phép thay
+Linux (ext4, btrfs, XFS) thì chỉ đọc được. Các tệp của Windows thay đổi được sau khi chọn “Cho phép thay
 đổi...” trong cùng trình đơn với “Tháo ra”. Nếu thẻ nhớ đã mã hóa, màn hình nền sẽ hỏi mật khẩu của
 nó.
 

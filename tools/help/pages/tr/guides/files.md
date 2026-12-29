@@ -25,7 +25,7 @@ Bir USB bellek takıldıktan bir an sonra görünür: Dosyalar onu solda göster
 seçin: bir ileti her şeyin ne zaman yazıldığını söyler.
 
 Belleklerde ve bellek kartlarında FAT32 ya da exFAT vardır; bunlar hem okunur hem yazılır. Windows
-(NTFS) ve Linux (ext4, btrfs) dosyaları yalnızca okunabilir. Windows dosyaları, “Çıkar” ile aynı
+(NTFS) ve Linux (ext4, btrfs, XFS) dosyaları yalnızca okunabilir. Windows dosyaları, “Çıkar” ile aynı
 menüdeki “Değişikliklere izin ver...” seçildikten sonra değiştirilebilir. Bellek şifreliyse masaüstü
 parolasını sorar.
 
