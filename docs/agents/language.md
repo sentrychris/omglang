@@ -250,8 +250,9 @@ Rules:
   member) it is a TypeError at run time, and so is a call to a builtin
   with a wrong number of arguments.
 - `module.name` where the module has no such name is an
-  UndefinedIdentError before the program begins, too. `str.newer ?? older`
-  asks whether it has. A wrong number of arguments for a proc of a module
+  UndefinedIdentError before the program begins, too, when the file imports
+  the module at its top level; for an `import` inside of a proc, when the
+  line is reached. `str.newer ?? older` asks whether it has. A wrong number of arguments for a proc of a module
   is found by `omg --check file.omg`, or while the program runs.
 
 ## Expressions and precedence
