@@ -37,14 +37,14 @@ What is being done in each lane, and what to take if nobody has it:
 | Lane | Being done | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
 | L | L37, then L46; L51 to L56 beside them | Nothing: all changes to `src/` go through one thread, which rebuilds `bin/` for the others |
-| K | K52, then K51; disks of Macs (K64); holes that an attack finds (K65) | K63: what is left of checking disks |
+| K | K52, then K51; disks of Macs (K64) | K66, then K63: what is left of checking disks |
 | D | Wi-Fi (K50), Bluetooth (D8) | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
-| G | G49, G54, G62, G63, G64, G66, G67 | G61 and G65: what PDF documents and mail still lack |
+| G | G49, G54, G62, G63, G64, G66, G67, G68 | G61 and G65: what PDF documents and mail still lack |
 | I | | I9 needs a person: no update can be published without a key |
-| T | T29, T30, T31, T38 | |
+| T | T29, T30, T31, T38 | T39 |
 
-**Numbers.** New items take the next free one: L58, K66, D9, G68, I14, T39, P3.
-Those below them that are not in this list are given out. New decisions: 67, or
+**Numbers.** New items take the next free one: L59, K67, D9, G70, I14, T40, P3.
+Those below them that are not in this list are given out. New decisions: 71, or
 the next free one when the pull request goes in.
 
 ## What only a person can do
@@ -72,6 +72,7 @@ the next free one when the pull request goes in.
 | L55 | S | taken | **Errors that say what was probably meant**, for a wrong name of a variable, a proc or a member |
 | L56 | S | taken | **Large programs on macOS**: `omg FILE` interprets a program of more than about 4 MB of machine code without a word, 100 times slower, because omg's own heap fills all the memory that is within reach of its code (`native_place(): no memory within reach`). A repair was tried on a Mac and goes in with the next change to `src/` |
 | L57 | S | open; written | **What `omg-lsp` lacks**: tried on Windows, its help page in the other languages, and the VS Code extension using it in place of the server of its own |
+| L58 | S | open | **`udp_open` for one address only** (`connect`), so that the system keeps others out. `tools/names/real.omg` then uses it |
 | L22 | S | open, put off | **Memory after a caught error, in C builds.** Machine code gives everything back. Through C the variables of the procs that were left stay in memory: 111 to 1,081 bytes for each error. A trial with `__attribute__((cleanup))`, `-fexceptions` and `_Unwind_ForcedUnwind` works with gcc and clang, not with MinGW. It costs 5 µs for an error instead of 0.16, and clang takes 160 s for `omg` instead of 130 |
 | L24 | S | mostly finished | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own. Not measured again since large tables became data |
 | L31 | S | open | **Dead keys in windows of the runtime.** On other X servers `´` and `e` make `e` in a program that uses `window_open`. Windows of the toolkit have them, and so does everything on the desktop of OMG |
@@ -88,7 +89,7 @@ the next free one when the pull request goes in.
 | K48 | M | waits for a notebook | **Longer on the battery.** Deep idle states, the processor's speed and the brightness of the screen are done, with imitated hardware only ([ADR 58](docs/adr/0058-how-deeply-a-processor-sleeps.md), [power](tools/power/README.md)). Left is what a real notebook says: `admin omg-power compare` with the cable out, eight minutes, and whether its keys and its screen do it; then `_DSM` of the device LPS0. [The first laptop](docs/handoff/disks-and-devices.md#the-first-laptop) lost 6% of its battery in 8 minutes in which it did next to nothing |
 | K40 | L | taken; reading (XFS came last), and writing to NTFS and ext4, are finished | **Disks of other systems**: those of Windows (NTFS, BitLocker) and with ext4, ext3 and ext2 can be changed ([ADR 48](docs/adr/0048-writing-to-disks-of-windows.md), [ADR 52](docs/adr/0052-writing-to-disks-of-linux.md)), tried with no disk of a person. btrfs is read as Linux would after a crash, and on several disks (RAID0, 1, 10, 5, 6). Left: writing to btrfs and XFS. Dropped: unlocking BitLocker with the chip in the computer, which gives the key only to the Windows that it was made for |
 | K64 | M | taken | **Disks of Macs**: reading APFS and HFS+ |
-| K65 | M | taken | **An attack on the running system**, as somebody with an account or a program without rights would try it. What it finds is repaired, with a test |
+| K66 | S | open | **What an acknowledgement of TCP costs.** With megabytes on their way and many gaps, `seg_take_sack` and `tcp_find_lost` (`tcp_loss.omg`) look at every segment again. `tcp_find_lost` has nothing to do when nothing new has arrived, and runs of segments that have arrived could be one entry, as in Linux |
 
 ### Drivers
 
@@ -134,3 +135,4 @@ Only I9 is open, and needs a person (above).
 | T30 | S | taken | **Several requests at once.** A page with 50 pictures waits for each |
 | T31 | M | taken | **What else pages ask for**: workers, animations, `BigInt`, HTTP/2 |
 | T38 | M | taken | **Scripts reach into frames of their own site**: `contentDocument`, `frameElement`, an empty frame that a script writes into. Pages of one site then share a process ([ADR 53](docs/adr/0053-a-page-in-a-frame-is-a-page-of-its-own.md)), and the engine needs several global objects |
+| T39 | S | open | **A limit for the memory of a page's process** in the browser: a page can have as much as the computer gives ([browser](docs/handoff/browser.md)) |
