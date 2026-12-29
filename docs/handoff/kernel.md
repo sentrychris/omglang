@@ -65,6 +65,18 @@ What programs have used, and `/proc` (K52)
   otherwise the line is missing. Nothing is there that is not true: no control groups, no namespaces.
 - Who calls `sched_new_pid` gets a number that no program, thread, group or session has.
 
+Terminals
+- `pty_key` does one key after the other in the order of Linux's `n_tty.c`, and `pty_show` one byte of
+  output. `utty.omg` compares both with Linux, to the byte.
+- How a terminal is set has three forms (`termios.omg`). glibc from 2.42 on finds out with `TCGETS2`
+  alone whether something is a terminal: a kernel without it gets no prompt and no colours.
+- What is with the emulator already (`PTY_OUT_THERE`) stays when somebody types Ctrl+C.
+
+Waiting
+- A loop that waits wakes others only when it has news for them. Two that wake each other without any
+  keep the processor and the kernel's lock for ever, for the lock goes from one to the other when both
+  are in the kernel: that was K62.
+
 Ending a program
 - `proc_let_go` takes away everything that still leads to the program: timers, locks of files,
   semaphores, the parent that waits after `vfork`. All three ways to end use it, also the one for a
@@ -167,10 +179,11 @@ Files of the kernel
 1. On [the first laptop](disks-and-devices.md#the-first-laptop), which runs it: the last words and
    sleep.
 2. fio and pgbench beside Linux. stress-ng is done (K51).
-3. Calls that are missing (K52, begun). What stress-ng and 84 programs of Ubuntu ask for: 103, 169,
-   251, 252, 272, 275, 276, 278, 303, 304, 312, 322, 438, 440, 448, 449, seals of `memfd_create`.
-   Hardly anybody asks for 78, 153 to 156, 163, 167, 168, 171, 216, 236 to 239, 308 and 451. Then
-   extended attributes, futexes with priority inheritance, landlock, io_uring.
+3. Calls that are missing (K52). Next: futexes with priority inheritance and 449 (`futex_waitv`),
+   extended attributes, the time of the last access, 303 and 304 (`name_to_handle_at`), `rseq`,
+   landlock, io_uring. Then `clone` with `CLONE_VM` alone, and `/proc/N/pagemap`. Hardly anybody asks
+   for 153 to 156, 163, 167, 168, 171, 216, 236 to 239, 308 and 451. Known small differences:
+   `KCMP_EPOLL_TFD`, `syslog` 6 to 8, and `openat2` say that they are not there.
 4. `(deleted)` in `/proc/N/exe` and `cwd`; a core file for those who set `ulimit -c` while
    `omg-crash` is the reader; a help page for `omg-crash`.
 5. K48: deeper idle states, the processor's frequency, the keys for the brightness.
