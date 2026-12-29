@@ -32,6 +32,14 @@ them are in [language.md](language.md).
   the body: it sees earlier parameters, not later ones and not the body's
   variables.
 
+## Generators
+
+- A call of a proc with a `yield` in it runs nothing yet: `save_all(xs)` as a statement does
+  nothing when there is a `yield` somewhere in `save_all`. `for` or `next()` runs it.
+- One generator is for one loop. `alloc g := lines(p)` and two loops over `g` is a ValueError at the
+  second: call `lines(p)` twice, or keep `[*lines(p)]`.
+- `length(g)` does not count its values: it is an object. `length([*g])`.
+
 ## Builtin names
 
 - **A proc or class named like a builtin takes its place**, in the file
