@@ -44,6 +44,12 @@ How to use it, with all keys, is in [its page of the help](../../help/pages/en/p
   in files that are not open (renaming, replacing everywhere) are written at once.
 - Places in a text are bytes here and UTF-16 units in both protocols; `server.omg` turns them round.
 - Undoing what has changed since the last commit asks first, because nothing brings it back.
+- Opening a folder starts nothing that the folder names. A repository can name programs in its
+  settings (filters, hooks, a monitor, what shows a difference); what the editor asks `git` by
+  itself goes through `Git.ask`, which switches them off. Only what somebody does on purpose, such
+  as a commit, goes with the folder's settings (`Git.run_with`).
+- A text is written beside its file and takes its place when it is whole (`std/files.save`). What the
+  language server wants changed goes in only if the text is still the one that it was asked about.
 
 ## What it does not do
 
