@@ -31,8 +31,8 @@ in different ways, and what was said by a stranger and believed too early.
 ## What was not reached
 
 - Real hardware, and drivers other than those that QEMU has or that are imitated here.
-- Whether two processors that copy the same memory at the same moment can fool a system call, and
-  descriptors that are sent to another program while they are closed.
+- Races between processors, with a test. What happens when a program changes its memory while the
+  kernel reads it, or closes files that are on their way to another program, was only read through.
 - How long the sums of elliptic curves take: measurements on these machines say nothing.
 - The compiler, and the runtime of programs in C and JavaScript.
 - What somebody can do who has the computer in their hands and an unencrypted disk: everything.
