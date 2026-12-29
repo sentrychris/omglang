@@ -108,6 +108,8 @@ read by the built one and back).
   with may import them ([why](../10-video.md#patents)): the film player and the picture
   viewer start `omg-films-hevc` and `omg-pictures-heic` if somebody built these. Suite
   of its own: `h265`.
+- HE-AAC is apart in the same way: `heaac.omg` with `sbr.omg`, `sbrtables.omg` and `ps.omg`. The players start
+  `omg-sound-heaac` (`tools/audio/heaac.omg`) if somebody built it. Suite of its own: `heaac`.
 - Uses byte lists heavily; `bytes_copy` for motion compensation. The loops over
   samples take eight at a time, and they are fast only if the compiler joins the
   eight loads and stores: it does if it is certain that the list is a byte list and

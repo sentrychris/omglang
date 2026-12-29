@@ -10,7 +10,7 @@ State of 29 December 2026. The guides say how things work: [films](../10-video.m
 | Part | Where | Suite |
 | ---- | ----- | ----- |
 | Films: H.264, VP8, VP9, AV1, and H.265 if somebody builds it; MP4, MOV, MKV, WebM; chapters; subtitles, also those of DVD and Blu-ray | `tools/video/`, `tools/apps/films/` | `video`, `films`, `h265` |
-| Sound of films and songs: AAC-LC, AC-3, E-AC-3, MP3, Opus, Vorbis, FLAC, Apple Lossless, WAV, AIFF | `tools/audio/`, `tools/video/aac.omg` | `audio` |
+| Sound of films and songs: AAC-LC, AC-3, E-AC-3, MP3, Opus, Vorbis, FLAC, Apple Lossless, WAV, AIFF, and HE-AAC if somebody builds it | `tools/audio/`, `tools/video/aac.omg`, `heaac.omg` | `audio`, `heaac` |
 | Music player | `tools/apps/music/` | `music` |
 | Sound server | `tools/desktop/sound/` | `sound` |
 | PNG, JPEG, GIF, WebP; a large JPEG at an eighth of its size (`jpeg.eighth`) | `tools/draw/image.omg` and beside it | `draw`, `pictures` |
@@ -47,6 +47,19 @@ More than 20,000 films made at random are the same as from libde265 1.0.15, once
 the standard in eight places, and 555 photos were compared with libheif 1.23.7
 ([tests/video/README.md](../../tests/video/README.md#h265)). Nobody has told the makers of libde265 about the
 eight places. It refuses 4:2:2, 4:4:4, screen content and photos over 50 million pixels.
+
+## HE-AAC
+
+`tools/video/heaac.omg` with `sbr.omg`, `sbrtables.omg` and `ps.omg` makes the high tones of HE-AAC and the two channels of its version 2.
+It is **in no build by default** either, by [decision 69](../adr/0069-the-high-tones-of-he-aac-are-left-out-of-builds.md). The coordinator of the agents decided that
+on 29 December 2026; the owner of OMG has not, and can still choose to include it. The players start `omg-sound-heaac` (`tools/audio/heaac.omg`)
+through `tools/audio/beside.omg` if it is there. The suite `heaac` builds it, and looks that nothing else imports the four files.
+
+- It was compared with ffmpeg 6.1, changed in twelve places, and with Fraunhofer's fdk-aac 2.0.2
+  ([which places, and how to do it again](../../tests/video/README.md#he-aac)). Nobody has told the makers of ffmpeg.
+- It lacks blocks of 960 moments (digital radio), and the "low power" way to do it, which is only a cheaper way to do the same.
+- Files say in three ways that they have an upper half, and one of them is not to say it: then the first packet is looked at
+  (`aac.has_upper`), but only if the rate is 24000 or less.
 
 ## AV1
 
@@ -137,7 +150,7 @@ of their loops finds procs by name alone.
 
 ## What comes next, most useful first
 
-1. The upper half of HE-AAC: such files play, but dull. DTS. Subtitles of television (DVB), with `.ts` files.
+1. Files of camcorders and television: `.mts`, `.m2ts` and `.ts`, H.264 that is interlaced, MPEG-2, subtitles of television (DVB). DTS.
    Matroska files whose chapters are to be played in another order.
 2. Colour profiles of photos in the picture viewer; animated WebP and PNG beyond the first picture.
 3. Ligatures for icon fonts, colour fonts, hinting.
