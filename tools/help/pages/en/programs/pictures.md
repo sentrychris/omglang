@@ -1,6 +1,6 @@
 # Pictures
 
-Shows photos and other pictures: PNG, JPEG, GIF and WebP.
+Shows photos and other pictures: PNG, JPEG, GIF, WebP and AVIF.
 
 - `Left`, `Right`: the one before, the next one in the folder
 - `+`, `-` or the wheel: larger, smaller; `0` all of it, `1` its own size
