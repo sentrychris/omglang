@@ -173,6 +173,8 @@ if n == 23 { emit zz }
 if n == 24 { emit ages.cleo }
 if n == 25 { for x in 5 { emit x } }
 if n == 26 { try { emit ages.adda } except e { panic(e) } }
+if n == 27 { let x := 5 }
+if n == 28 { print(5) }
 EOF
 cat > "$TMPDIR_TEST/meant.expected" <<'EOF'
 UndefinedIdentError: totel (did you mean 'total'?)
@@ -187,10 +189,10 @@ UndefinedIdentError: width (did you mean 'self.width'?)
 UndefinedIdentError: area (did you mean 'self.area'?)
 KeyError: Shape has no field or method 'widht' (did you mean 'width'?)
 KeyError: Shape has no field or method 'aera' (did you mean 'area'?)
-KeyError: "Key 'is_prim' not found" (did you mean 'is_prime'?)
-KeyError: "Key 'adda' not found" (did you mean 'ada'?)
-KeyError: "Key 'bbo' not found" (did you mean 'bob'?)
-KeyError: "Key 'keys' not found" (it is written dict_keys(d))
+KeyError: Key 'is_prim' not found (did you mean 'is_prime'?)
+KeyError: Key 'adda' not found (did you mean 'ada'?)
+KeyError: Key 'bbo' not found (did you mean 'bob'?)
+KeyError: Key 'keys' not found (it is written dict_keys(d))
 TypeError: a List has no field or method 'push' (it is written append(xs, value))
 TypeError: a String has no field or method 'length' (it is written length(s))
 TypeError: a String has no field or method 'nothing'
@@ -198,13 +200,15 @@ UndefinedIdentError: cuont (did you mean 'count'?)
 UndefinedIdentError: limt (did you mean 'limit'?)
 UndefinedIdentError: ovr (did you mean 'over'?)
 UndefinedIdentError: zz
-KeyError: "Key 'cleo' not found"
+KeyError: Key 'cleo' not found
 TypeError: an Int has no length and nothing to go through
-RuntimeError: KeyError: "Key 'adda' not found"
+RuntimeError: KeyError: Key 'adda' not found
+UndefinedIdentError: let (a variable is made with 'alloc name := value')
+TypeError: print() expects a string (emit writes any value)
 EOF
 "$OMG_NATIVE" --compile "$TMPDIR_TEST/meant.omg" "$TMPDIR_TEST/meant.omgb"
 for way in "" --vm; do
-    for meant_i in $(seq 26); do
+    for meant_i in $(seq 28); do
         meant_what=$TMPDIR_TEST/meant.omg
         # In a program that is compiled for later the names have it as well.
         [ $((meant_i % 5)) = 0 ] && meant_what=$TMPDIR_TEST/meant.omgb
@@ -450,6 +454,35 @@ EOF
     assert_eq "Windows does not load it where the file says" "false" "$("$OMG_NATIVE" "$TMPDIR_TEST/where.omg" | tr -d '\r')"
 fi
 
+# A program that lives in its window: Windows opens no terminal for it.
+subsystem() { bytes_at "$1.exe" 156 2; }
+assert_eq "a Windows program is one for the console" "0300" "$(subsystem "$TMPDIR_TEST/fixture-win")"
+"$OMG_NATIVE" --build --window "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-ui" --target windows-x64 >/dev/null 2>&1
+assert_eq "with --window it is one with windows" "0200" "$(subsystem "$TMPDIR_TEST/fixture-ui")"
+"$OMG_NATIVE" --build --window "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-ui" --target linux-x64 >/dev/null 2>&1
+if cmp -s "$TMPDIR_TEST/fixture-lin" "$TMPDIR_TEST/fixture-ui"; then
+    pass "--window changes nothing for Linux"
+else
+    fail "--window changes nothing for Linux"
+fi
+assert_contains "--window is not for the way through C" "not for --target c" \
+    "$("$OMG_NATIVE" --build --window "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-ui" --target c 2>&1)"
+case "$(uname -s)" in MINGW*|MSYS*)
+    # Not in Wine, which has no screen here.
+    printf 'emit "to nobody"\nproc total(rows) {\n    return rows["price"]\n}\nemit total({})\n' > "$TMPDIR_TEST/fails.omg"
+    "$OMG_NATIVE" --build --window "$TMPDIR_TEST/fails.omg" "$TMPDIR_TEST/fails" >/dev/null
+    assert_eq "what it says about an error goes where its errors go" "KeyError: Key 'price' not found" \
+        "$("$TMPDIR_TEST/fails" 2>&1 >/dev/null | tr -d '\r' | tail -n 1)"
+    box=$(cd "$TMPDIR_TEST" && within 60 "$OMG_NATIVE" "$REPO_ROOT/tests/window/box.omg" fails.exe fails.exe 2>&1 | tr -d '\r' | tail -n 3)
+    assert_eq "and into a box when nobody has them" "KeyError: Key 'price' not found
+
+closed" "$box"
+    "$OMG_NATIVE" --build --window tests/window/helper.omg "$TMPDIR_TEST/helper" >/dev/null
+    "$OMG_NATIVE" --build tests/window/helper.omg "$TMPDIR_TEST/plain" >/dev/null
+    assert_eq "a helper whose output it reads gets no terminal" "the helper has no terminal" "$("$TMPDIR_TEST/helper" "$TMPDIR_TEST/plain.exe" | tr -d '\r')"
+    ;;
+esac
+
 # The same input gives the same bytes, wherever --target is written.
 "$OMG_NATIVE" --build --target linux-x64 "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture-lin2" >/dev/null 2>&1
 if [ -s "$TMPDIR_TEST/fixture-lin" ] && cmp -s "$TMPDIR_TEST/fixture-lin" "$TMPDIR_TEST/fixture-lin2"; then
@@ -499,6 +532,7 @@ proc count(what) { append(calls, what) return length(calls) }
 class Box { proc init(v) { self.v := v } proc get() { return self.v } }
 EOF
 cat > "$MANY/first.omg" <<'EOF'
+defer emit label + " ends"
 import "lib/shared.omg" as shared
 alloc label := "first"
 proc main() { return [label, shared.table["two"], shared.count(label), shared.Box(7).get()] }
@@ -536,6 +570,7 @@ many_says() {
 }
 many_wanted='shared begins
 [first, 2, 1, 7, x]
+first ends
 exit 0
 own begins
 shared begins
@@ -557,7 +592,7 @@ assert_eq "each program in it does what it does, and nothing of the others" "$ma
 if [ -z "$OMG_WINDOWS" ] && [ -z "${OMG_NATIVE_WRAPPED:-}" ]; then
     ln -s all "$MANY/first"
     ln -s all "$MANY/second"
-    assert_eq "a link to it is the program whose name that has" "[first, 2, 1, 7, a]" "$("$MANY/first" a | tail -n 1)"
+    assert_eq "a link to it is the program whose name that has" "[first, 2, 1, 7, a]" "$("$MANY/first" a | grep 7)"
     assert_eq "with the arguments it would have" "[second, 1, 1]" "$("$MANY/second" | tail -n 1)"
 fi
 assert_contains "without a name it says which there are" "first, second, third" "$("$MANY/all" 2>&1)"
@@ -955,12 +990,18 @@ try {
     emit e
 } except e: ConfigError | IndexError | Unheard {
     emit e
+} except e: FileError | FileError.NotFond | NetEror.Refused | Data | Dta {
+    emit e
 }
+if false { raise("Data.Lost", "x") }
 EOF
 chk_kinds_out=$("$OMG_NATIVE" --check "$TMPDIR_TEST/chk-kinds.omg" 2>&1 | tr -d '\r') && true
 assert_eq "--check names kinds of errors that are misspelt, and no others" \
     "line 8: nothing raises 'KeyEror': did you mean 'KeyError'?
-line 8: nothing raises 'ConfigEror': did you mean 'ConfigError'?" \
+line 8: nothing raises 'ConfigEror': did you mean 'ConfigError'?
+line 12: nothing raises 'FileError.NotFond': did you mean 'FileError.NotFound'?
+line 12: nothing raises 'NetEror.Refused': did you mean 'NetError.Refused'?
+line 12: nothing raises 'Dta': did you mean 'Data'?" \
     "$(printf '%s\n' "$chk_kinds_out" | sed 's/^File "[^"]*", //')"
 assert_exit_code "--check fails because of them" 1 \
     "$OMG_NATIVE" --check "$TMPDIR_TEST/chk-kinds.omg"

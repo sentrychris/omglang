@@ -1,6 +1,6 @@
 # 82. The same OMG on every system
 
-2026-12-29. Proposed; the parts under *Decision* are built.
+2026-12-29. Accepted; the parts under *Decision* are built.
 
 ## Context
 
@@ -19,8 +19,9 @@ that can be caught. What that means for what programs can see now:
 - *Terminals.* `pty_spawn`, `pty_read`, `pty_write`, `pty_resize`, `pty_close` and `process_start` with
   `pty` work on Windows with its pseudo consoles, which came with Windows 10 1809 (October 2018). The runtime
   asks for them when they are needed, so a program starts on older versions too, and `pty_*` raises
-  the ValueError there that it always did (`SystemError.Unsupported` once kinds have parts). What is read is what Windows makes of the program's output: the same screen,
-  not the same bytes. When the program has ended, the terminal does too, as on Unix.
+  the ValueError there that it always did (`SystemError.Unsupported` once kinds have parts). What is read is
+  what Windows makes of the program's output: the same screen, not the same bytes. When the program has ended,
+  the terminal does too, as on Unix.
 - *Typed letters* are UTF-8 on every system: `stdin_readline`, `stdin_read_key` and what reads handle 0.
 - *Enter* is `"\n"` (10) for `stdin_read_key` in raw mode everywhere. It was `"\r"` (13) on Windows. Programs that
   took both go on working. The other keys with a number of their own are the same everywhere as well: Ctrl-C
@@ -31,6 +32,10 @@ that can be caught. What that means for what programs can see now:
   hand that on.
 - *`executable_path()`* is the file at the end of a link on every system, so a program finds what lies
   beside it when it was started through one.
+- *`omg --build --window`* makes a program that lives in its window. Windows opens a terminal for every other one that
+  is started with a double click. Such a program has no terminal and no output, so what it says when an error ends it
+  comes in a box, and the helpers it starts with streams of their own get no terminal either. Everywhere else it is an
+  ordinary program, so the same line builds it on every system.
 - *`macos-x64`* is a target of `--build` like the other five, and the one that is meant on such a Mac.
 
 **One line installs it.** `scripts/install.sh` and `scripts/install.ps1` take the archive of the newest
@@ -54,6 +59,10 @@ publishes them.
   year; it can still come.
 - **Homebrew's and Debian's own collections.** They build from source and start from a compiler that they
   have. OMG is built with OMG. The way through C (`omg.c`) would do, later.
+
+- **Tell from the program that it has a window** and leave its terminal away without being asked. A program that opens
+  a window only for `--show`, or that says how far it is while the window is open, would lose its output
+  without a word.
 
 ## Consequences
 

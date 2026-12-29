@@ -3264,7 +3264,7 @@ static Value omg_builtin_method_self(Value p) {
 OMG_NORETURN static void omg_no_key(OmgDict *d, const char *key, size_t klen) {
     const char *of = omg_class_name(d);
     if (of) omg_panicf("KeyError", "%s has no field or method '%.*s'", of, (int)klen, key);
-    omg_panicf("KeyError", "\"Key '%.*s' not found\"", (int)klen, key);
+    omg_panicf("KeyError", "Key '%.*s' not found", (int)klen, key);
 }
 
 static Value omg_dict_get_nh(OmgDict *d, const char *key, size_t klen, uint64_t h) {
@@ -3374,6 +3374,23 @@ static Value omg_has_key(Value v, Value k) {
     uint64_t h = omg_str_hash_n(ks, klen);
     r.v.b = (omg_dict_find_nh(v.v.d, ks, klen, h) >= 0 || omg_method_of(v.v.d, ks, klen, h)) ? 1 : 0;
     omg_bytes_done(k, ks);
+    return r;
+}
+
+/* What `??` asks before it looks: false when v[k] would be a KeyError of a dict or an
+ * IndexError. For what cannot be looked into it says true, and looking raises the error. */
+static Value omg_has_item(Value v, Value k) {
+    if (v.tag == OMG_DICT) return omg_has_key(v, k);
+    Value r;
+    r.tag = OMG_BOOL;
+    r.v.b = 1;
+    if (k.tag != OMG_INT) return r;
+    int64_t n;
+    if (v.tag == OMG_LIST) n = v.v.l->len;
+    else if (v.tag == OMG_BYTES) n = v.v.y->len;
+    else if (v.tag == OMG_STR) n = (int64_t)omg_str_char_count(v.v.s);
+    else return r;
+    r.v.b = k.v.i < n && k.v.i >= -n;
     return r;
 }
 
@@ -4380,12 +4397,27 @@ static inline Value omg_add_onto(Value a, Value b, const Value *slot) {
 /* int(x) — truncate float toward zero, parse string, pass-through int. */
 static Value omg_builtin_int(Value v) {
     if (v.tag == OMG_NONE) return omg_int(0);
+    /* A text is the right kind for int(), and not for an operator: what it says is wrong. */
+    if (v.tag == OMG_STR) {
+        int64_t n;
+        if (!omg_parse_int(v.v.s->data, v.v.s->len, &n)) {
+            omg_panicf("ValueError", "cannot make an Int of '%.*s'", (int)v.v.s->len, v.v.s->data);
+        }
+        return omg_int(n);
+    }
     return omg_int(omg_as_int(v));
 }
 
 /* float(x) — widen int, parse string, pass-through float. */
 static Value omg_builtin_float(Value v) {
     if (v.tag == OMG_NONE) return omg_float(0.0);
+    if (v.tag == OMG_STR) {
+        double d;
+        if (!omg_parse_float(v.v.s->data, v.v.s->len, &d)) {
+            omg_panicf("ValueError", "cannot make a Float of '%.*s'", (int)v.v.s->len, v.v.s->data);
+        }
+        return omg_float(d);
+    }
     return omg_float(omg_as_double(v));
 }
 
@@ -5511,7 +5543,7 @@ static Value omg_builtin_stdin_read_bytes(void) {
 
 /* print(s): like emit, but no trailing newline. Used for REPL prompts. */
 static Value omg_builtin_print(Value v) {
-    if (v.tag != OMG_STR) omg_panic("TypeError", "print() expects a string");
+    if (v.tag != OMG_STR) omg_panic("TypeError", "print() expects a string (emit writes any value)");
     if (v.v.s->len > 0) fwrite(v.v.s->data, 1, v.v.s->len, stdout);
     if (fflush(stdout) != 0 || ferror(stdout)) omg_out_failed();
     return omg_none();
@@ -11434,21 +11466,9 @@ static int omg_ffi_call_depth = 0;
 static int omg_ffi_cb_has_err = 0;
 static Value omg_ffi_cb_err = OMG_UNSET_INIT;
 
+/* The kind of the error is in front of its text already. */
 OMG_NORETURN static void omg_ffi_rethrow_full(Value full) {
-    if (full.tag == OMG_STR && full.v.s) {
-        const char *p = full.v.s->data;
-        size_t n = full.v.s->len;
-        for (size_t i = 0; i + 1 < n; i++) {
-            if (p[i] == ':' && p[i + 1] == ' ') {
-                char kind[64];
-                size_t kl = i < sizeof(kind) - 1 ? i : sizeof(kind) - 1;
-                memcpy(kind, p, kl);
-                kind[kl] = '\0';
-                omg_panic_n(kind, p + i + 2, n - i - 2);
-            }
-        }
-        omg_panic_n("RuntimeError", p, n);
-    }
+    if (full.tag == OMG_STR && full.v.s) omg_throw(full.v.s);
     omg_panic("RuntimeError", "callback error");
 }
 
@@ -12525,6 +12545,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "pow") == 0)        return omg_builtin_pow(a[0], a[1]);
         if (strcmp(n, "binary") == 0)     return omg_builtin_binary2(a[0], a[1]);
         if (strcmp(n, "has_key") == 0)    return omg_has_key(a[0], a[1]);
+        if (strcmp(n, "_omg_has") == 0)   return omg_has_item(a[0], a[1]);
         if (strcmp(n, "list_repeat") == 0) return omg_list_repeat(a[0], a[1]);
         if (strcmp(n, "bytes_repeat") == 0) return omg_builtin_bytes_repeat(a[0], a[1]);
         if (strcmp(n, "append") == 0)     return omg_builtin_append(a[0], a[1]);

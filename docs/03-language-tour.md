@@ -183,6 +183,8 @@ emit 9.0 ** 0.5                    # 3.0
 # Ternary conditional (`?:`) & nullish coalescing (`??`)
 alloc label := score >= 70 ? "pass" : "retry"
 alloc port := configured_port ?? 8080   # only `none` triggers fallback (`0`, `false`, `""` kept)
+alloc color := options.color ?? "red"   # also when options has no such key
+alloc folder := args[1] ?? "."          # or the list is too short
 
 # Pipe operator (`|>`): feeds the left value as the first argument on the right
 proc dbl(x) { return x * 2 }
@@ -192,7 +194,10 @@ emit ["a", "b", "c"] |> list_join("-")  # a-b-c
 ```
 
 `??` short-circuits (its right-hand side is evaluated only when the left
-is `none`). `|>` works with procs, builtins, static module calls
+is `none`). A key, a field or an item that is not there counts as `none`, so
+counting is `counts[word] := (counts[word] ?? 0) + 1`. That is only so for the
+last step: `options.window.width ?? 80` raises a KeyError when there is no
+`window`; `(options.window ?? {}).width ?? 80` does not. `|>` works with procs, builtins, static module calls
 (`data |> json.pretty(2)`), closures, anonymous procs, classes, and
 callable objects.
 
@@ -589,6 +594,48 @@ A `finally` block always executes on normal exit, after `except`, before
 re-raising an uncaught error (preserving its exact error kind), and on
 `return`, `break`, or `continue`.
 
+### `defer`
+
+What is opened has to be closed, also when something goes wrong in between.
+`defer` says so in the line behind the opening:
+
+```omg
+proc first_line(path) {
+    alloc f := file_open(path, "r")
+    defer file_close(f)
+    alloc all := file_read(f)
+    return all[:str_find(all, "\n")]
+}
+```
+
+The statement behind `defer`, or a block `defer { ... }`, is carried out when the
+`{ }` around it ends, whichever way: at its end, by `return`, `break` or
+`continue`, or by an error. Of several the last one comes first:
+
+```omg
+proc work() {
+    emit "open"
+    defer emit "close"
+    emit "connect"
+    defer emit "disconnect"
+    emit "read"
+}
+work()          # open, connect, read, disconnect, close
+```
+
+- In a loop it is carried out at the end of each turn, and at the top level of
+  a file when the file ends.
+- It is worked out at the end, with what its variables hold then.
+- It belongs to the block it stands in, not to the whole proc as in Go. In
+  `if f != none { defer file_close(f) }` it would run at once, so that is a
+  SyntaxError. Write `defer { if f != none { file_close(f) } }`.
+- `return`, `break` and `continue` cannot lead out of it.
+
+It does the same as `try { the rest of the block } finally { ... }`, without
+moving the rest one level in.
+
+### Kinds of errors
+
 The error kinds you'll see: `RuntimeError`, `TypeError`, `ValueError`,
 `IndexError`, `KeyError`, `ZeroDivisionError`, `AssertionError`,
 `UndefinedIdentError`, `ModuleImportError`, `FrozenWriteError`, and those
@@ -616,6 +663,10 @@ try {
     emit err                            # ConfigError: the port is not a number
 }
 ```
+
+A kind can have parts, with a dot between them: `raise("ConfigError.Missing", text)`.
+Then `except err: ConfigError` takes it together with every other `ConfigError`, and
+`except err: ConfigError.Missing` that one alone.
 
 **Uncaught** errors print a Python-style traceback to stderr — file,
 line, its text, and the chain of `proc` calls that led to the failure — before

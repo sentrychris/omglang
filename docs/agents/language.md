@@ -31,7 +31,8 @@ For a gentler tour with more prose, see
 - Keywords (cannot be names): `alloc emit if elif else loop for in
   break continue proc return match case try except finally class
   extends super self static is facts import as not and or true false
-  none`.
+  none`. `defer` is a word only in front of a statement, and a name
+  everywhere else.
 
 ## Values
 
@@ -179,6 +180,13 @@ try { emit load(path) } except _: KeyError | IndexError {   # for these kinds on
 }
 try { emit work() } finally { cleanup() }   # `except` is optional when `finally` is present
 
+proc first_line(path) {
+    alloc f := file_open(path, "r")
+    defer file_close(f)          # when the block ends: here after the `return`, or by an error
+    alloc all := file_read(f)
+    return all[:str_find(all, "\n")]
+}
+
 facts x > 0             # assertion: AssertionError when false
 # import "lib/util.omg" as util     # path relative to this file
 # import "std/json" as json         # standard library module (`.omg` optional)
@@ -215,6 +223,18 @@ Rules:
   preserving its exact error kind), or transfers control via `return`,
   `break`, or `continue`. A `return` or error inside `finally` overrides
   any pending return value or error.
+- `defer STATEMENT` or `defer { ... }` is carried out when the block that it
+  stands in ends: at its end, by `return`, `break` or `continue`, or by an
+  error, and only if the program got as far as the `defer`. It is `try { the
+  rest of the block } finally { STATEMENT }`. So the last one comes first, the
+  statement is worked out at the end with what its variables hold then, a
+  value to return is worked out before, and `exit()` carries out none. In a
+  loop it is done at the end of each turn, and at the top level of a file when
+  the file ends. Unlike in Go it belongs to the block, not to the proc: a
+  `defer` with nothing behind it in its block is a SyntaxError (`if f != none
+  { defer file_close(f) }`; write `defer { if f != none { file_close(f) } }`).
+  `return`, `break` and `continue` cannot lead out of it, and `alloc`,
+  `proc`, `class`, `import` and `defer` cannot stand directly behind it.
 - `return` outside a proc is a SyntaxError. Bare `return` (followed by a
   newline, `}`, or EOF) returns `none`.
 - `match` evaluates its subject once, tests comma-separated `case`
@@ -272,7 +292,14 @@ Bool against an Int and raises TypeError.
 - **Nullish coalescing (`a ?? b`)**: evaluates `a` once; if `a == none`,
   evaluates and returns `b`, otherwise returns `a` without evaluating `b`.
   Only `none` triggers the fallback (`false`, `0`, `0.0`, `""`, `[]`,
-  and `{}` are all kept).
+  and `{}` are all kept). **What is not there counts as `none`** when the
+  last step of `a` is `[key]` or `.name`: a key or field that a dict or an
+  object does not have, an index outside a list, a byte list or a text
+  (`d["port"] ?? 8080`, `opts.color ?? "red"`, `args[1] ?? "."`,
+  `counts[w] := (counts[w] ?? 0) + 1`). Everything else is an error as
+  before: a missing step further left (`d.x.y ?? 0` without `d.x`), an error
+  while the key is worked out, `none["x"] ?? 0`, `xs["a"] ?? 0`. In
+  `a ?? b ?? c`, however it is bracketed, all but the last may be missing.
 - **Pipe (`x |> f`, `x |> f(a, b)`)**: feeds `x` as the first argument
   to the right-hand callable. `x |> f` calls `f(x)`, and `x |> f(a, b)`
   calls `f(x, a, b)`. Works with top-level procs, builtins (`"hi" |>
@@ -375,7 +402,8 @@ Bool against an Int and raises TypeError.
   empty value of the same kind.
 - Strings cannot be assigned into (`s[0] := "z"` is a TypeError).
 - Dicts: `d["k"]` and `d.k` are the same. A missing key raises
-  KeyError; test with `has_key(d, "k")`. A non-string index is turned
+  KeyError; test with `has_key(d, "k")`, or give another value for it with
+  `d["k"] ?? 0`. A non-string index is turned
   into text: `d[1]` is `d["1"]`. Remove a key in place with
   `dict_delete(d, "k")`.
 
@@ -690,6 +718,9 @@ OMG ships 21 zero-dependency pure-OMG standard library modules:
 - `raise(kind, msg)` raises an error of that kind, a string: one of the
   kinds below or any other name (`raise("ConfigError", "no port")`). Nothing
   declares a kind. A literal that is no name is a SyntaxError.
+- **A kind can have parts**, with dots between them: `raise("ConfigError.Missing", msg)`.
+  `except e: ConfigError` takes it as well as any other `ConfigError`, and
+  `except e: ConfigError.Missing` only that one and what is below it.
 - `raise()` in an `except` block raises what was caught again with the
   same kind and text. The traceback keeps the original location, also when
   the block has caught other errors in between.
@@ -744,7 +775,7 @@ name of one of its procs.
 | `str_find(s, sub)` / `str_find(s, sub, start)` | code-point index of first occurrence of `sub` in `s` at or after `start` (negative counts from end), or `-1`. NUL-safe |
 | `string_bytes(s)` | UTF-8 bytes of `s` as a byte list |
 | `bytes_to_string(b)` | string from a byte list or list of bytes (UTF-8 not validated) |
-| `int(x)` | Int from a Float (truncates), Bool, or a decimal string. `int("0x10")` and `int(" 12 ")` are TypeError |
+| `int(x)` | Int from a Float (truncates), Bool, or a decimal string. `int("0x10")`, `int(" 12 ")` and a number that does not fit are a ValueError, `int([])` is a TypeError |
 | `float(x)` | Float from an Int or a decimal string: an optional sign, digits with an optional `.`, an optional exponent; or `inf`, `infinity`, `nan` in any case. No blanks, no `_`, no hexadecimal. Too large gives `inf`, too small `0.0` |
 | `hex(n)` | lowercase hex, no prefix; `hex(-255)` is `-ff` |
 | `binary(n)` / `binary(n, w)` | binary digits; with `w`, the low `w` two's-complement bits, zero padded |
