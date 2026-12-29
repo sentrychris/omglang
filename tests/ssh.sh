@@ -236,6 +236,9 @@ kill $SSH_PID
 ssh_again -o "DenyUsers $USER" -o "StrictModes no"
 assert_eq "somebody who is not wanted" "255" "$($T -p "$PORT" 127.0.0.1 true < /dev/null > /dev/null 2>&1; echo $?)"
 kill $SSH_PID
+ssh_again -o "DenyUsers somebody-else" -o "DenyUsers $USER" -o "StrictModes no"
+assert_eq "nor when that is in a second line" "255" "$($T -p "$PORT" 127.0.0.1 true < /dev/null > /dev/null 2>&1; echo $?)"
+kill $SSH_PID
 # Whoever may only do one thing can still write their own list of keys.
 ssh_again -o "ForceCommand echo only this" -o "StrictModes no"
 echo "command=\"echo what I want\" $(cat "$W/one.pub")" > "$W/keys/mine"
