@@ -2264,6 +2264,9 @@ proc raise_again(name: Bool | String, line: Int): List {
 # the `else` raises the error again. X is a variable of the parser, "__err_" and a
 # number, which the program cannot change; `raise()` reads it too. A lone
 # `except err` without one has no need of it.
+#
+# Behind these come, if X is needed, what is written there and whether the block
+# may raise the error again.
 proc parse_excepts(i: Int): List {
     alloc own := "__err_" + i
     alloc line := tok_line(i)
@@ -2304,6 +2307,7 @@ proc parse_excepts(i: Int): List {
     if again == false and length(parts[0][1]) == 0 {
         return [parts[0][0], parts[0][2], j]
     }
+    if length(parts[-1][1]) > 0 { again := true }
     alloc rest := ["block", [["expr_stmt", raise_again(own, line), line]], line]
     alloc k := length(parts) - 1
     loop k >= 0 {
@@ -2322,7 +2326,7 @@ proc parse_excepts(i: Int): List {
         k := k - 1
     }
     alloc last := length(parts[-1][1]) == 0 ? list_pop(parts) : [false, [], false]
-    return [own, rest, j, [last[0], last[2], parts]]
+    return [own, rest, j, [last[0], last[2], parts], again]
 }
 
 proc parse_lvalue(i: Int): List {
@@ -2706,12 +2710,16 @@ proc parse_stmt(i: Int): List {
         alloc eb := false
         alloc fb := false
         alloc written := false
+        alloc again := false
         if tok_kind(j) == "EXCEPT" {
             alloc ebr := parse_excepts(j)
             exc_name := ebr[0]
             eb := ebr[1]
             j := ebr[2]
-            if length(ebr) > 3 { written := ebr[3] }
+            if length(ebr) > 3 {
+                written := ebr[3]
+                again := ebr[4]
+            }
             alloc j_after := skip_newlines(j)
             if tok_kind(j_after) == "FINALLY" {
                 alloc fbr := parse_block(j_after + 1)
@@ -2725,7 +2733,7 @@ proc parse_stmt(i: Int): List {
         } else {
             syntax_error("Expected 'except' or 'finally' after 'try' block", j)
         }
-        alloc node := ["try", tb[0], exc_name, eb, fb, line]
+        alloc node := again ? ["try", tb[0], exc_name, eb, fb, true, line] : ["try", tb[0], exc_name, eb, fb, line]
         if written != false {
             alloc [name, block, some] := written
             append(parse_written, [node, length(some) > 0 ? ["try", tb[0], name, block, fb, some, line] : ["try", tb[0], name, block, fb, line]])
@@ -3154,6 +3162,10 @@ proc cc_raise_kind(name: String): Int {
 # Without a message the text is empty; with more arguments it is a TypeError, as
 # for any other builtin.
 proc compile_raise(name: String, kind: Int, args: [List]): Bool {
+    if kind == EK_AGAIN {
+        cc_emit_reraise(args[0][1])
+        return false
+    }
     if name == "raise" and length(args) == 2 {
         if args[0][0] == "str" {
             if cc_is_kind_name(args[0][1]) == false {
@@ -7687,11 +7699,36 @@ proc cc_compile_finally_copy(fin_body: List, compiled_flag: [Bool], above: Dict)
     cc_skip_top_dup_check := saved_skip
 }
 
+# An error that a handler may raise again keeps the places it came through, in a
+# variable beside the one with its text: the runtimes know only those of the error
+# that was caught last, and until then the program can catch others.
+proc cc_emit_keep_trail(err_var: String) {
+    cc_emit(["BUILTIN", ["error_trail", 0]])
+    cc_declare_local(err_var + "_trail")
+    cc_emit(["STORE_LOCAL", cc_resolve_store(err_var + "_trail")])
+}
+
 # Raise the error again whose text is in this variable, as `except` gave it.
-proc cc_emit_reraise(err_var: String, line: Int) {
-    cc_current_line := line
+proc cc_emit_reraise(err_var: String) {
+    cc_emit(["LOAD", cc_resolve_load(err_var)])
+    cc_emit(["LOAD", cc_resolve_load(err_var + "_trail")])
+    cc_emit(["BUILTIN", ["error_trail_back", 2]])
+    cc_emit_simple("POP")
     cc_emit(["LOAD", cc_resolve_load(err_var)])
     cc_emit(["RAISE", EK_AGAIN])
+}
+
+# The `except` block of a `try`; the error is on the stack.
+proc cc_compile_handler(exc_name: Bool | String, exc_body: List, again: Bool) {
+    if exc_name == false {
+        cc_emit_simple("POP")
+    } else {
+        cc_emit_expect_for(exc_name, ["str", "", 0])
+        cc_declare_local(exc_name)
+        cc_emit(["STORE_LOCAL", cc_resolve_store(exc_name)])
+        if again { cc_emit_keep_trail(exc_name) }
+    }
+    compile_block_node(exc_body)
 }
 
 # === OOP runtime helpers & class lowering ===================================
@@ -8846,7 +8883,8 @@ proc compile_stmt(stmt: List): Bool {
         alloc exc_name := stmt[2]
         alloc exc_body := stmt[3]
         alloc fin_body := stmt[4]
-        alloc try_line := stmt[5]
+        alloc again := length(stmt) > 6
+        alloc try_line := stmt[-1]
         if fin_body == false {
             alloc handler_idx := cc_placeholder("SETUP_EXCEPT")
             # Track open SETUP_EXCEPT so any return/break/tail-call in the
@@ -8859,14 +8897,7 @@ proc compile_stmt(stmt: List): Bool {
             alloc jend := cc_placeholder("JUMP")
             alloc handler_pc := length(cc_code)
             cc_patch(handler_idx, handler_pc)
-            if exc_name == false {
-                cc_emit_simple("POP")
-            } else {
-                cc_emit_expect_for(exc_name, ["str", "", 0])
-                cc_declare_local(exc_name)
-                cc_emit(["STORE_LOCAL", cc_resolve_store(exc_name)])
-            }
-            compile_block_node(exc_body)
+            cc_compile_handler(exc_name, exc_body, again)
             cc_patch(jend, length(cc_code))
             return false
         }
@@ -8889,14 +8920,7 @@ proc compile_stmt(stmt: List): Bool {
             cc_emit_simple("POP_BLOCK")
             alloc j_inner_end := cc_placeholder("JUMP")
             cc_patch(inner_handler_idx, length(cc_code))
-            if exc_name == false {
-                cc_emit_simple("POP")
-            } else {
-                cc_emit_expect_for(exc_name, ["str", "", 0])
-                cc_declare_local(exc_name)
-                cc_emit(["STORE_LOCAL", cc_resolve_store(exc_name)])
-            }
-            compile_block_node(exc_body)
+            cc_compile_handler(exc_name, exc_body, again)
             cc_patch(j_inner_end, length(cc_code))
         }
         cc_try_depth := cc_try_depth - 1
@@ -8909,8 +8933,10 @@ proc compile_stmt(stmt: List): Bool {
         cc_current_line := try_line
         cc_declare_local(fin_err_var)
         cc_emit(["STORE_LOCAL", cc_resolve_store(fin_err_var)])
+        cc_emit_keep_trail(fin_err_var)
         cc_compile_finally_copy(fin_body, compiled_flag, above)
-        cc_emit_reraise(fin_err_var, try_line)
+        cc_current_line := try_line
+        cc_emit_reraise(fin_err_var)
         cc_patch(j_fin_end, length(cc_code))
         cc_declare_all_in(fin_body)
         return false
