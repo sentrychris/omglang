@@ -391,6 +391,31 @@ end_tree() {
     done
 }
 
+# stop_program PID...: tell programs in the background to end, and wait until they have. One that
+# is still there after 20 seconds is ended by force, and that is a failed test. Not on Windows:
+# Git Bash asks a program there to end itself from a thread that it puts into it, and once in many
+# runs that thread never gets done. `kill` and `wait` alone then wait for as long as the suite may take.
+stop_program() {
+    local pid i win
+    kill "$@" 2>/dev/null
+    for pid in "$@"; do
+        for ((i = 0; i < 200; i++)); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        if [ "$i" = 200 ]; then
+            if [ -n "$OMG_WINDOWS" ]; then
+                echo "  (a program that was told to end did not, and was ended by force)"
+                win=$(cat "/proc/$pid/winpid" 2>/dev/null) && taskkill //F //PID "$win" >/dev/null 2>&1
+            else
+                fail "a program ends when it is told to" "$(ps -o args= -p "$pid" 2>/dev/null)"
+            fi
+            kill -9 "$pid" 2>/dev/null
+        fi
+        wait "$pid" 2>/dev/null
+    done
+}
+
 # `within SECONDS COMMAND...`: run a command that has to come to an end.
 # One that takes longer is ended, with what it started; the output says
 # so, and the exit code is 124. (macOS has no `timeout`.)

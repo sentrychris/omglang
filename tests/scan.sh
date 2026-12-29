@@ -421,8 +421,7 @@ show_window() {
     pid=$!
     sleep 2
     assert_eq "the program opens its window and goes on" "running" "$(kill -0 $pid 2> /dev/null && echo running; cat "$W/window.out")"
-    kill $pid 2> /dev/null
-    wait $pid 2> /dev/null
+    stop_program $pid
 }
 with_display show_window
 assert_eq "the window leaves nothing behind" "" "$(ls "$W/tmp")"

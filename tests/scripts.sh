@@ -176,6 +176,23 @@ assert_eq "on Windows, what it started and nothing else" "12 omg a b,20 child,24
     "$(printf '%s\n' '4 0 0 System' '40 12 100 the runner' '44 40 110 its worker' '12 44 500 omg a b' \
         '20 12 510 child' '24 20 520 grandchild' '28 44 530 another' | below "12 99" | tr '\n' ',')"
 
+section "Programs that are told to end (stop_program in tests/lib.sh)"
+
+sleep 100 & sp_one=$!
+sleep 100 & sp_two=$!
+sleep 0.5        # until they are what they will be: a shell that has just been copied for them is deaf
+stop_program $sp_one $sp_two
+assert_eq "both have ended" "" "$(kill -0 $sp_one 2>/dev/null && echo one; kill -0 $sp_two 2>/dev/null && echo two)"
+if [ -z "$OMG_WINDOWS" ]; then
+    # It takes no notice. `sleep` below it ends with it: that has to be gone as well, or the test waits for it.
+    bash -c 'trap "" TERM; while :; do sleep 0.2; done' & sp_one=$!
+    sleep 0.5
+    sp_said=$(fail() { echo "failed: $1"; }; sleep() { [ "$1" != 0.1 ] || command sleep 0.005; }; stop_program $sp_one)
+    wait $sp_one 2> /dev/null
+    assert_eq "one that does not want to is ended, and that is a failure" "failed: a program ends when it is told to, gone" \
+        "$sp_said, $(command sleep 0.2; kill -0 $sp_one 2>/dev/null || echo gone)"
+fi
+
 section "The compiler that does not compile twice (scripts/cc-cache/cc)"
 
 # With a compiler of our own behind it, which writes down that it was

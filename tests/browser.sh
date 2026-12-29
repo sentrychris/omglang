@@ -904,8 +904,7 @@ else
 fi
 
 curl -s -m 5 "$BR_AT/quit" >/dev/null 2>&1
-kill $BR_PID 2>/dev/null
-wait $BR_PID 2>/dev/null
+stop_program $BR_PID
 
 # === TLS =====================================================================
 section "Browser: TLS"
@@ -938,8 +937,7 @@ if [ -z "$OMG_WINDOWS" ] && command -v openssl >/dev/null 2>&1; then
             case "$BR_GOT" in *"could not connect"*) sleep 0.2 ;; *) break ;; esac
             tries=$((tries + 1))
         done
-        kill $pid 2>/dev/null
-        wait $pid 2>/dev/null
+        stop_program $pid
         BR_TLS_PORT=$((BR_TLS_PORT + 1))
     }
 
@@ -1024,8 +1022,7 @@ packed" "$(cat "$BR_W/leads.txt"; ls "$BR_W/safe")"
 safe 0
 safe 0" "$(br_way "")"
     assert_eq "... and believe nothing that the proxy itself says in its name" "" "$(br_way :444 | grep -E 'forged|safe| 0$')"
-    kill $br_pid $br_proxy 2>/dev/null
-    wait $br_pid $br_proxy 2>/dev/null
+    stop_program $br_pid $br_proxy
     BR_TLS_PORT=$((BR_TLS_PORT + 1))
 
     # Two files whose length nobody says. One server says goodbye at the end,
@@ -1051,8 +1048,7 @@ whole" "$(cat "$BR_W/ended.txt"; ls "$BR_W/ended")"
     assert_eq "a server whose certificate nobody vouches for is refused" \
         "failed: the secure connection to 127.0.0.1 failed: its certificate was issued by localhost, which this computer does not know" \
         "$(br fetch "https://127.0.0.1:$BR_TLS_PORT/")"
-    kill $br_pid 2>/dev/null
-    wait $br_pid 2>/dev/null
+    stop_program $br_pid
 
     # --- revoked certificates
     # An authority made on the spot, with an issuer under it. LibreSSL's
@@ -1138,8 +1134,7 @@ $br_no (OMG Issuer) was revoked by OMG Top on $br_day
 $br_no (OMG Issuer) was revoked by OMG Top on $br_day
 200 top.crl []" slow
         curl -s -m 5 "$BR_AT/quit" >/dev/null 2>&1
-        kill $br_pid 2>/dev/null
-        wait $br_pid 2>/dev/null
+        stop_program $br_pid
     else
         echo "  (this openssl cannot send answers about certificates: revoked ones not tested over a line)"
     fi
