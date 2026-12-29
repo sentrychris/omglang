@@ -143,6 +143,7 @@ BESIDE=(
     scripts
     docs
     release
+    install
 )
 
 # Suites that run after those, one at a time: the first two keep every
