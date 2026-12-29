@@ -1,0 +1,751 @@
+;;;omg
+
+# tools/apps/sheets/desk.omg
+#
+# The window of the spreadsheet: what is in it, and how its parts work together. A class that
+# takes the Window, so that tests have all of it without a screen.
+#
+#     alloc win := ui.Window("Spreadsheet", 1100, 720)
+#     alloc d := desk.Desk(win, {state: "", again: none})
+#     d.start(["prices.xlsx"])
+#
+# Everything that changes the book goes through change(): it can be undone, formulas are worked
+# out again piece by piece while the window goes on working, and what is not saved is kept.
+#
+# table.omg has the cells, entry.omg what is typed into them, commands.omg what menus, keys and
+# buttons do, papers.omg files.
+
+import "std/str" as str
+import "../../draw/canvas.omg" as canvas
+import "../../draw/font.omg" as letters
+import "../../lang/errors.omg" as errors
+import "../../lang/say.omg" as say
+import "../../lib/utf8.omg" as utf8
+import "../../sheet/book.omg" as book
+import "../../sheet/calc.omg" as calc
+import "../../sheet/format.omg" as format
+import "../../sheet/formula.omg" as formula
+import "../../sheet/grid.omg" as grid
+import "../../sheet/looks.omg" as looks
+import "../../sheet/sorting.omg" as sorting
+import "../../sheet/values.omg" as values
+import "../../ui/controls.omg" as controls
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../../ui/ui.omg" as ui
+import "bars.omg" as bars
+import "commands.omg" as commands
+import "entry.omg" as entries
+import "explain.omg" as explain
+import "papers.omg" as papers
+import "table.omg" as tables
+import "tabs.omg" as tabs
+
+alloc SLICE := 40                  # ms that formulas are worked out before the window has its turn
+alloc SLOW := 400                  # ms after which it says how far it has come
+alloc REST := 600                  # ms that the pointer rests on a cell before its note is shown
+
+# --- the line at the bottom ----------------------------------------------------------------------------
+
+class Status extends core.Widget {
+    alloc role := "status"
+    alloc fills := [true, false]
+    alloc says := ""
+    alloc color := "text"
+    alloc notes := []
+
+    proc init() {
+        super.init()
+        self.name := say.of("Status")
+    }
+    # `news` is what of it a screen reader says by itself.
+    proc tell(says, color, notes, news) {
+        self.news := news
+        if says != self.says or color != self.color or notes != self.notes {
+            self.says := says
+            self.color := color
+            self.notes := notes
+            self.damage()
+        }
+        return none
+    }
+    proc value() { return list_join([self.says, *self.notes], " | ") }
+    proc wide() { return [theme.px(100), theme.px(400)] }
+    proc tall(w) { return [theme.px(26), theme.px(26)] }
+    proc paint() {
+        alloc c := theme.color
+        canvas.fill(self.x, self.y, self.w, theme.px(1), c.line)
+        alloc right := self.x + self.w - theme.px(10)
+        alloc k := length(self.notes) - 1
+        loop k >= 0 {
+            alloc cps := utf8.cps(self.notes[k])
+            alloc w := core.text_width(cps, "small")
+            if right - w < self.x + self.w * 0.35 { break }
+            core.text_in(cps, "small", right - w, self.y, w, self.h, "start", c.muted)
+            right -= w + theme.px(18)
+            k -= 1
+        }
+        core.text_in(utf8.cps(self.says), "small", self.x + theme.px(10), self.y, right - self.x - theme.px(20), self.h, "start", c[self.color])
+        return none
+    }
+}
+
+# --- the table, and what is over it --------------------------------------------------------------------
+
+# A note, beside the cell that has it.
+class Bubble extends core.Widget {
+    alloc role := "none"
+    alloc shown := false
+    alloc cps := []
+    alloc rows := []
+    proc tell(text, spot, room) {
+        self.damage()
+        self.cps := utf8.cps(text)
+        alloc f := theme.font("small")
+        alloc most := core.least_of(theme.px(280), room[2] - theme.px(20))
+        self.rows := letters.wrap(f, self.cps, 0, length(self.cps), most, 8)[:20]
+        alloc w := 0
+        for l in self.rows { w := core.most_of(w, ceil(letters.measure(f, self.cps, l[0], l[1]))) }
+        w += theme.px(18)
+        alloc h := length(self.rows) * f.line + theme.px(12)
+        alloc x := spot[0] + spot[2] + theme.px(6)
+        if x + w > room[0] + room[2] { x := core.most_of(room[0], spot[0] - w - theme.px(6)) }
+        alloc y := core.most_of(room[1], core.least_of(spot[1], room[1] + room[3] - h - theme.px(4)))
+        self.shown := true
+        self.put(x, y, w, h)
+        self.damage()
+        return none
+    }
+    proc hide() {
+        if self.shown {
+            self.damage()
+            self.shown := false
+        }
+        return none
+    }
+    proc paint() {
+        alloc c := theme.color
+        canvas.over(core.shadow(self.w, self.h, theme.px(5)), self.x, self.y + theme.px(2), c.shadow)
+        canvas.round_rect(self.x, self.y, self.w, self.h, theme.px(5), 0, c.tip)
+        alloc f := theme.font("small")
+        alloc y := self.y + theme.px(6)
+        for l in self.rows {
+            core.text_in(self.cps[l[0]:l[1]], "small", self.x + theme.px(9), y, self.w - theme.px(18), f.line, "start", c.on_tip)
+            y += f.line
+        }
+        return none
+    }
+}
+
+class Stage extends core.Widget {
+    alloc desk := none
+    alloc clips := true
+    proc wide() { return [theme.px(200), theme.px(800)] }
+    proc tall(w) { return [theme.px(120), theme.px(500)] }
+    proc arrange() {
+        self.desk.table.put(self.x, self.y, self.w, self.h)
+        return self.desk.entry.put()
+    }
+}
+
+# --- how much is selected --------------------------------------------------------------------------------
+
+# Adds up what is selected, a piece at a time.
+class Sums {
+    proc init(w, id, areas) {
+        self.id := id
+        self.areas := [w.clipped(id, a) for a in areas]
+        self.hidden := w.about_sheet(id).filtered
+        self.at := [0, self.areas[0][1], self.areas[0][0]]
+        self.full := 0
+        self.numbers := 0
+        self.sum := 0.0
+        self.lost := 0.0               # what adding very different numbers has lost so far
+        self.cells := 0
+        for a in self.areas { self.cells += (a[2] - a[0] + 1) * (a[3] - a[1] + 1) }
+        self.done := false
+    }
+    proc go(ms) {
+        alloc until := clock_ms() + ms
+        alloc some := length(self.hidden) > 0
+        loop not self.done {
+            alloc [i, c, r] := self.at
+            alloc a := self.areas[i]
+            # up to the end of a piece
+            alloc end := core.least_of(r | 127, a[2])
+            alloc piece := grid.piece_at(self.id, r, c)
+            if piece != none {
+                alloc list := piece[0]
+                for k in r..=end {
+                    alloc x := list[k & 127]
+                    if x == none or some and has_key(self.hidden, k) { continue }
+                    self.full += 1
+                    if type_of(x) == 3 {
+                        self.numbers += 1
+                        alloc y := x - self.lost
+                        alloc t := self.sum + y
+                        self.lost := t - self.sum - y
+                        self.sum := t
+                    }
+                }
+            }
+            r := end + 1
+            if r > a[2] {
+                r := a[0]
+                c += 1
+            }
+            if c > a[3] {
+                i += 1
+                if i >= length(self.areas) {
+                    self.done := true
+                    break
+                }
+                c := self.areas[i][1]
+                r := self.areas[i][0]
+            }
+            self.at := [i, c, r]
+            if clock_ms() >= until { break }
+        }
+        return self.done
+    }
+}
+
+# --- the window ------------------------------------------------------------------------------------------
+
+# The box that says which cell it is. Escape leads back to the table.
+class PlaceBox extends ui.Field {
+    alloc desk := none
+    proc key(name, held) {
+        if name == "escape" and held == 0 {
+            self.desk.refresh()
+            self.desk.to_table()
+            return true
+        }
+        return super.key(name, held)
+    }
+}
+
+class Desk {
+    alloc used := [1, 1]           # rows and columns with something in them
+    alloc says := ""               # the last thing that it told, until something else happens
+    alloc color := "text"
+    alloc sums := none
+    alloc sum_timer := 0
+    alloc sum_text := []
+    alloc calc_timer := 0
+    alloc calc_since := 0
+    alloc calc_news := ""
+    alloc over := none             # the cell that the pointer is over
+    alloc over_timer := 0
+    alloc copied := none           # what clip.copy() has given
+    alloc cut := false             # and it goes from there when it is pasted
+    alloc border := ["thin", -1]   # the line that is drawn around cells next
+    alloc ended := false
+    alloc tools_for := ""          # what the tool bar shows is for this
+
+    # `o` has `state`, the folder for what is not saved ("" for none), and `again`, how the program
+    # starts itself once more (none where that does not work).
+    proc init(win, o) {
+        self.win := win
+        self.o := o
+        self.w := book.Work()
+        self.w.first(say.fill("Sheet{1}", [1]))
+        self.table := tables.Table(self)
+        self.entry := entries.Entry(self)
+        self.papers := papers.Papers(self, o)
+        self.build()
+        self.show_book()
+    }
+
+    proc build() {
+        self.menu := ui.MenuBar(commands.menus_of(self))
+        self.tools := bars.Tools(self)
+        self.place := ui.set(PlaceBox("Cell or name", "", none), {width: 116, desk: self})
+        self.place.on_enter := proc(f) { return self.go_to(f.text()) }
+        self.fx := ui.set(ui.Button("fx", proc() { return self.do("functions") }), {flat: true, name: say.of("Insert a function"), tip: say.of("Insert a function"), align: "start"})
+        self.line_row := ui.set(ui.Row([
+            ui.set(self.place, {align: "start"}), self.fx, ui.set(self.entry.line, {grow: 1}),
+            ui.set(ui.Button("", proc() { return self.do("large line") }), {flat: true, icon: "down", tip: say.of("Make the line higher"), align: "start"})
+            ]), {gap: 4})
+        self.bubble := Bubble()
+        self.stage := ui.set(Stage(), {grow: 1, desk: self})
+        self.stage.kids := [self.table, self.entry.inside, self.entry.hint, self.bubble]
+        self.tabs := tabs.SheetTabs(self)
+        self.find := bars.FindBar(self)
+        self.status := Status()
+        self.root := ui.set(ui.Column([
+            self.menu, self.tools.root, ui.set(ui.Box(self.line_row), {pad: 4}), self.papers.notice, self.stage, self.find, self.tabs, self.status
+            ]), {gap: 0})
+        self.root.takes := self.papers.takes()
+        self.win.show(self.root)
+        self.win.shortcut("F6", proc() { return self.next_part(1) })
+        self.win.shortcut("Shift+F6", proc() { return self.next_part(-1) })
+        for key, name in commands.KEYS { self.win.shortcut(key, self.doer(name)) }
+        self.win.on_look := proc() { return self.restyled() }
+        self.restyled()
+        return none
+    }
+    proc doer(name) { return proc() { return self.do(name) } }
+    # Another part of the window has the keyboard: tool bar, line, table, sheets.
+    proc next_part(by) {
+        alloc parts := [self.tools.first(), self.place, self.table, self.tabs]
+        alloc at := 2
+        alloc k := self.win.focused
+        loop k != none {
+            if k.id == self.tools.root.id { at := 0 }
+            if k.id == self.line_row.id { at := 1 }
+            if k.id == self.stage.id { at := 2 }
+            if k.id == self.tabs.id { at := 3 }
+            k := k.up
+        }
+        if not self.finish() { return none }
+        return self.win.set_focus(parts[(at + by + 4) % 4])
+    }
+    proc restyled() {
+        alloc c := theme.color
+        alloc p := self.table.painter
+        p.set_colors(c.surface & 0xFFFFFF, c.text & 0xFFFFFF, (theme.now.strong ? c.edge : c.line) & 0xFFFFFF, c.accent & 0xFFFFFF)
+        self.tools_for := ""
+        self.table.rows.made := none
+        self.table.columns.made := none
+        self.root.changed()
+        return none
+    }
+
+    # --- the book ---
+
+    # Another one, or the first.
+    proc show_book() {
+        self.table.take(self.w)
+        self.sums := none
+        self.copied := none
+        alloc list := self.w.shown_sheets()
+        alloc id := self.w.active
+        if id == none or id not in list { id := list[0] }
+        self.table.sheet := -1
+        self.table.show_sheet(id)
+        self.tabs.renew()
+        self.tools_for := ""
+        self.recalc()
+        self.moved()
+        return none
+    }
+    proc renew_used() {
+        self.w.book.enter()
+        alloc [rows, columns] := self.w.used(self.table.sheet)
+        self.used := [core.most_of(rows, 1), core.most_of(columns, 1)]
+        return none
+    }
+    proc region(r, c) { return sorting.region(self.w, self.table.sheet, r, c) }
+    proc selection() {
+        alloc t := self.table
+        return {sheet: t.sheet, at: t.at, areas: t.areas, from: t.from, to: t.to}
+    }
+    proc show_selection(s) {
+        if s.sheet not in self.w.shown_sheets() { return none }
+        self.show_sheet(s.sheet)
+        alloc t := self.table
+        t.areas := s.areas
+        t.at := s.at
+        t.from := s.from
+        t.to := s.to
+        t.back_to := -1
+        t.see(s.at[0], s.at[1])
+        return t.selected()
+    }
+
+    # Do something that changes the book. False when it could not be done; then it has said why.
+    proc change(fn) {
+        alloc number := self.w.now
+        alloc seen := self.selection()
+        try { fn() } except e: SheetError | FormulaError {
+            self.tell(self.sentence(e), "danger")
+            return false
+        }
+        if self.w.now != number { self.after_step(self.w.done[-1][0], seen) }
+        return true
+    }
+    # What an error of the book is for the user.
+    proc sentence(e) {
+        alloc [says, part] := str.starts_with(e, "FormulaError") ? formula.told(e) : book.told(e)
+        return say.fill(says, [part])
+    }
+    # Something in the book is different, and `step` says what.
+    proc after_step(step, seen) {
+        if seen != none { step["seen"] := seen }
+        alloc w := self.w
+        self.says := ""
+        self.table.heights.touched(step)
+        if self.table.sheet not in w.shown_sheets() {
+            self.table.sheet := -1
+            self.table.show_sheet(w.shown_sheets()[0])
+        }
+        self.renew_used()
+        self.table.renew()
+        self.table.arrange()
+        self.table.damage()
+        self.tabs.renew()
+        self.tools_for := ""
+        self.recalc()
+        self.moved()
+        self.papers.touched()
+        return none
+    }
+    proc undo() { return self.turn(self.w.can_undo(), proc() { self.w.undo() }, self.w.undone, "Undone: {1}") }
+    proc redo() { return self.turn(self.w.can_redo(), proc() { self.w.redo() }, self.w.done, "Done again: {1}") }
+    proc turn(what, fn, list, says) {
+        if what == none { return false }
+        alloc back := says == "Undone: {1}"
+        alloc was := back ? self.w.done[-1][0] : self.w.undone[-1][0]
+        alloc seen := has_key(was, "seen") ? was.seen : none
+        fn()
+        alloc step := (back ? self.w.undone : self.w.done)[-1][0]
+        self.after_step(step, seen)
+        if seen != none { self.show_selection(seen) }
+        self.tell(back ? say.fill("Undone: {1}", [say.of(what)]) : say.fill("Done again: {1}", [say.of(what)]), "text")
+        return true
+    }
+
+    # --- working out ---
+
+    proc recalc() {
+        if self.calc_timer != 0 { self.win.cancel(self.calc_timer) }
+        self.calc_timer := 0
+        self.calc_since := clock_ms()
+        calc.start(self.w.book)
+        return self.go_on()
+    }
+    proc go_on() {
+        self.calc_timer := 0
+        alloc b := self.w.book
+        alloc until := clock_ms() + SLICE
+        alloc first := b.pass
+        alloc done := false
+        loop true {
+            done := calc.step(b, core.most_of(1, until - clock_ms()))
+            if done or clock_ms() >= until { break }
+            if b.run == none { calc.start(b) }
+        }
+        if not done and b.run == none { calc.start(b) }
+        self.table.damage()
+        if done {
+            self.table.heights.worked_out(b, first)
+            self.table.renew()
+            self.calc_news := ""
+            self.sum_soon()
+        } else {
+            if clock_ms() - self.calc_since > SLOW { self.calc_news := say.fill("Working out: {1} %", [floor(calc.part_done(b) * 100)]) }
+            self.calc_timer := self.win.after(1, proc() { return self.go_on() })
+        }
+        return self.refresh_status()
+    }
+    # To the end, for what needs all values.
+    proc all_done() {
+        if self.w.book.run != none or self.w.book.stale { self.w.run() }
+        return none
+    }
+
+    # --- typing ---
+
+    proc is_typing() { return self.entry.on }
+    proc begin(text, mode) { return self.entry.begin(text, mode) }
+    # What is being typed goes into its cell. False when that cannot be, and typing goes on.
+    proc finish() { return self.entry.commit("one") }
+    proc points() { return self.entry.points() }
+    proc point(area, on) {
+        if area != none { self.entry.point(area) }
+        self.win.set_focus(self.entry.place())
+        return none
+    }
+    proc can_change() { return self.table.about().locked == none }
+    proc may_type() {
+        return self.can_change() or looks.has(self.w.look(self.table.sheet, self.table.at[0], self.table.at[1]), "open")
+    }
+    proc refuse_typing() { return self.tell(say.of("This sheet is protected."), "danger") }
+    proc typing_changed() {
+        if not self.entry.on { self.show_line() }
+        self.table.damage()
+        self.tools_for := ""
+        return self.refresh()
+    }
+    # What was typed into a cell: "" when it is there now, or what is wrong with it.
+    proc type(sheet, r, c, text, how, unchanged) {
+        if unchanged { return "" }
+        alloc w := self.w
+        alloc t := self.table
+        alloc number := w.now
+        alloc seen := {**self.selection(), sheet: sheet}
+        try {
+            if how == "all" { w.enter_many(sheet, t.areas, text, [r, c]) } elif how == "array" { w.enter_array(sheet, t.current(), text) } else { w.enter(sheet, r, c, text) }
+        } except e: SheetError | FormulaError { return self.sentence(e) }
+        if w.now != number {
+            alloc step := w.done[-1][0]
+            # the entry shows this sheet again when it ends
+            self.after_step(step, seen)
+        }
+        return ""
+    }
+    proc hold(cps, caret, parts) { return self.entry.hold(cps, caret, parts) }
+    proc held_spot(at) { return self.entry.inside.held_spot(at) }
+    proc functions_first(list, big) { return explain.ordered(list, big) }
+    proc told_function(name) { return explain.told(name) }
+    proc how_called(name, at) { return explain.how_called(name, at, say.decimal() == "," ? ";" : ",") }
+
+    # --- where one is ---
+
+    # Another cell is selected, or others.
+    proc moved() {
+        self.says := ""
+        self.bubble.hide()
+        if self.entry.held_only { self.entry.hold([], 0, []) }
+        self.show_line()
+        self.refresh()
+        return self.sum_soon()
+    }
+    proc show_line() {
+        if self.entry.on { return none }
+        alloc t := self.table
+        alloc line := self.entry.line
+        self.w.book.enter()
+        alloc cps := utf8.cps(self.w.text(t.sheet, t.at[0], t.at[1]))
+        line.readonly := not self.may_type()
+        line.follow_text(cps, 0)
+        line.edit.past := []
+        return none
+    }
+    proc rolled() {
+        self.bubble.hide()
+        return self.entry.put()
+    }
+    proc show_sheet(id) {
+        if id == self.table.sheet { return none }
+        self.table.show_sheet(id)
+        self.w.active := id
+        if self.entry.on { self.entry.put() }
+        self.tabs.renew()
+        return self.moved()
+    }
+    # A sheet that the user has chosen. A formula that is being typed can point at cells there.
+    proc turn_to(id) {
+        if self.entry.on {
+            alloc cps := self.entry.cps()
+            if length(cps) == 0 or cps[0] != 61 { if not self.finish() { return false } }
+        }
+        self.show_sheet(id)
+        if self.entry.on {
+            self.entry.renew()
+            self.win.set_focus(self.entry.place())
+        } else { self.to_table() }
+        return true
+    }
+    proc to_table() { return self.win.set_focus(self.entry.on ? self.entry.place() : self.table) }
+
+    # What somebody has typed into the box: a cell, an area, a name, or a new name for what is selected.
+    proc go_to(text) {
+        text := str.trim(text)
+        if text == "" { return self.to_table() }
+        if not self.finish() { return none }
+        alloc w := self.w
+        alloc there := self.area_of(text)
+        if there != none {
+            self.show_area(there[0], there[1])
+            return self.to_table()
+        }
+        if not formula.is_name(text) {
+            self.place.set_bad(say.of("There is no such cell."))
+            return self.tell(say.fill("There is no cell with the name \"{1}\".", [text]), "danger")
+        }
+        alloc t := self.table
+        alloc a := t.current()
+        if self.change(proc() { w.set_name(text, self.fixed_name(t.sheet, a), none) }) {
+            self.tell(say.fill("{1} is called \"{2}\" now.", [tables.area_name(a), text]), "text")
+            self.to_table()
+        }
+        return none
+    }
+    # "Sheet1!$A$1:$B$7"
+    proc fixed_name(id, a) {
+        proc one(r, c) { return f"${values.column_name(c)}${r + 1}" }
+        alloc s := formula.quoted_name(self.w.about_sheet(id).name, "") + "!" + one(a[0], a[1])
+        return a[0] == a[2] and a[1] == a[3] ? s : s + ":" + one(a[2], a[3])
+    }
+    # The sheet and the area that a text names, or none.
+    proc area_of(text) {
+        alloc w := self.w
+        alloc tree := none
+        alloc t := self.table
+        w.book.enter()
+        try { tree := formula.parse(str.starts_with(text, "=") ? text[1:] : text, t.at[0], t.at[1], w.way()) } except _: FormulaError { return none }
+        if tree[0] == formula.NAMED {
+            alloc name := w.book.named(tree[1], length(tree) > 2 and tree[2] != none ? tree[2] : t.sheet)
+            if name == none or name.tree == none { return none }
+            tree := name.tree
+        }
+        if tree[0] not in [formula.CELL, formula.CELLS] { return none }
+        return self.one_area(tree, [t.sheet, t.at[0], t.at[1]])
+    }
+    # [sheet, [r0, c0, r1, c1]] of a CELL or CELLS that is meant at a place, none for one that is no more.
+    proc one_area(tree, from) {
+        alloc a := calc.area_of(tree, from)
+        return type_of(a) == 5 and a[0] == 1 ? [a[1], a[2:6]] : none
+    }
+    proc show_area(id, a) {
+        if id not in self.w.shown_sheets() {
+            if id not in self.w.book.order { return none }
+            self.change(proc() { self.w.hide_sheet(id, false) })
+        }
+        self.show_sheet(id)
+        self.table.select(self.table.whole(a), [a[0], a[1]])
+        return self.table.see(a[0], a[1])
+    }
+
+    # --- what a cell has ---
+
+    proc shown(r, c) { return self.w.shown(self.table.sheet, r, c, 20) }
+    proc note_at(r, c) {
+        alloc notes := self.table.about().notes
+        return has_key(notes, grid.place(r, c)) ? notes[grid.place(r, c)] : ""
+    }
+    proc link_at(r, c) {
+        alloc links := self.table.about().links
+        return has_key(links, grid.place(r, c)) ? links[grid.place(r, c)] : ""
+    }
+    proc about_cell(r, c) {
+        alloc out := []
+        alloc f := self.w.formula(self.table.sheet, r, c)
+        if f != none { append(out, say.fill("Formula: {1}", [self.w.text(self.table.sheet, r, c)])) }
+        alloc note := self.note_at(r, c)
+        if note != "" { append(out, say.fill("Note: {1}", [note])) }
+        alloc link := self.link_at(r, c)
+        if link != "" { append(out, say.fill("Link: {1}", [link])) }
+        alloc m := self.w.merge_at(self.table.sheet, r, c)
+        if m != none { append(out, say.fill("Merged: {1}", [tables.area_name(m)])) }
+        return out
+    }
+    proc over_cell(p) {
+        if p == self.over { return none }
+        self.over := p
+        if self.over_timer != 0 { self.win.cancel(self.over_timer) }
+        self.over_timer := 0
+        self.bubble.hide()
+        if p == none { return self.refresh_status() }
+        if self.note_at(p[0], p[1]) != "" {
+            self.over_timer := self.win.after(REST, proc() {
+                self.over_timer := 0
+                if self.over != none { self.show_note(self.over[0], self.over[1]) }
+            })
+        }
+        return self.refresh_status()
+    }
+    proc show_note(r, c) {
+        alloc spot := self.table.seen_part(self.w.merge_at(self.table.sheet, r, c) ?? [r, c, r, c])
+        alloc note := self.note_at(r, c)
+        if spot != none and note != "" { self.bubble.tell(note, spot, self.table.view()) }
+        return none
+    }
+    proc follow(link) { return self.do("follow", link) }
+
+    # --- commands ---
+
+    proc do(name, a := none, b := none, c := none) { return commands.go(self, name, a, b, c) }
+    proc menu_here(kind) { return commands.menu_here(self, kind) }
+
+    # --- telling ---
+
+    proc tell(says, color) {
+        self.says := says
+        self.color := color
+        return self.refresh_status()
+    }
+    # The box, the tool bar and the line at the bottom say what is so.
+    proc refresh() {
+        alloc t := self.table
+        if not self.entry.on or self.place.text() == "" {
+            alloc name := self.name_of(t.sheet, t.current())
+            if self.place.text() != name { self.place.set_text(name) }
+        }
+        self.place.set_bad("")
+        alloc key := f"{t.sheet} {t.at} {self.w.now} {self.entry.on}"
+        if key != self.tools_for {
+            self.tools_for := key
+            self.tools.refresh()
+        }
+        self.papers.refresh_title()
+        return self.refresh_status()
+    }
+    proc refresh_status() {
+        alloc says := self.says
+        alloc color := self.color
+        alloc news := says
+        if self.entry.on and self.entry.wrong != "" {
+            says := self.entry.wrong
+            color := "danger"
+            news := ""
+        }
+        if says == "" {
+            color := "text"
+            news := ""
+            alloc p := self.over
+            if p != none and p[0] <= book.DOWN { says := self.link_at(p[0], p[1]) }
+            if says == "" { says := self.calc_news }
+            if says == "" { says := self.w.book.path }
+        }
+        alloc notes := self.entry.on ? [say.of(self.entry.points() ? "Point at cells" : (self.entry.mode == "enter" ? "Typing" : "Changing"))] : self.sum_text
+        alloc zoom := self.table.about().zoom
+        self.status.tell(says, color, [*notes, say.percent(zoom)], news)
+        return none
+    }
+    # What the book calls these cells, or "B2:C7".
+    proc name_of(id, a) {
+        alloc names := self.w.book.names
+        if length(names) > 0 {
+            for key, n in names {
+                if n.hidden or n.tree == none or n.tree[0] not in [formula.CELL, formula.CELLS] or n.sheet != none and n.sheet != id { continue }
+                alloc there := self.one_area(n.tree, [id, 0, 0])
+                if there != none and there[0] == id and there[1] == a { return n.name }
+            }
+        }
+        return tables.area_name(a)
+    }
+
+    # Average, number and sum of what is selected.
+    proc sum_soon() {
+        self.sums := none
+        if not self.table.has_many() {
+            self.sum_text := []
+            return self.refresh_status()
+        }
+        if self.sum_timer == 0 { self.sum_timer := self.win.after(30, proc() { return self.sum_up() }) }
+        return none
+    }
+    proc sum_up() {
+        self.sum_timer := 0
+        if not self.table.has_many() { return none }
+        if self.sums == none { self.sums := Sums(self.w, self.table.sheet, self.table.areas) }
+        if not self.sums.go(15) {
+            self.sum_timer := self.win.after(1, proc() { return self.sum_up() })
+            return none
+        }
+        alloc s := self.sums
+        self.sums := none
+        alloc out := []
+        if s.numbers > 0 {
+            alloc code := self.w.code(self.table.sheet, self.table.at[0], self.table.at[1])
+            if format.kind(code) == "text" { code := "" }
+            append(out, say.fill("Average: {1}", [format.shown(s.sum / s.numbers, code, 14)[0]]))
+            append(out, say.fill("Count: {1}", [s.full]))
+            append(out, say.fill("Sum: {1}", [format.shown(s.sum, code, 14)[0]]))
+        } elif s.full > 0 { append(out, say.fill("Count: {1}", [s.full])) }
+        self.sum_text := out
+        return self.refresh_status()
+    }
+
+    # --- the beginning and the end ---
+
+    proc start(paths) { return self.papers.start(paths) }
+    proc end() {
+        if self.ended { return none }
+        self.ended := true
+        return self.papers.end()
+    }
+}
