@@ -242,6 +242,8 @@ a private one does not
 whoever does not say gets what the server has for that
 and one can go somewhere else instead
 the mouse does as well" "$(br_at_window login direct)"
+    assert_eq "... which is laid out in the mirror for those who write so" "the button that sends it is on the left
+... and beside it the one for whoever does not say" "$(OMG_LANGUAGE=ar br_at_window asking direct)"
     assert_eq "... which goes nowhere but to that server, where it asks" "1
 2
 2 anna:annaworl
@@ -251,7 +253,9 @@ the mouse does as well" "$(br_at_window login direct)"
 5 anna:annaword
 6 anna:annaword
 7 anna:annaword
-7 Digest" "$( (curl -s -m 5 "$BR_AT/heard"; echo) | sed -n 's/^[A-Z]* [a-z0-9:]*\/say\/in\/\([0-9]\)/\1/p' | sed 's/Referer=[^ ]* *//; s/Authorization=//; s/Digest .*/Digest/' | while read -r n way word; do echo "$n${way:+ }$([ "$way" = Basic ] && echo "$word" | openssl base64 -d || echo "$way")"; done)"
+7 Digest
+8
+8 việt:word" "$( (curl -s -m 5 "$BR_AT/heard"; echo) | sed -n 's/^[A-Z]* [a-z0-9:]*\/say\/in\/\([0-9]\)/\1/p' | sed 's/Referer=[^ ]* *//; s/Authorization=//; s/Digest .*/Digest/' | while read -r n way word; do echo "$n${way:+ }$([ "$way" = Basic ] && echo "$word" | openssl base64 -d || echo "$way")"; done)"
     br_programs="$BR_W/user-opening/home/.local/share/applications"
     mkdir -p "$br_programs"
     printf '#!/bin/sh\necho "$1." >> "%s/user-opening/home/shown"\n' "$BR_W" > "$BR_W/viewer"
