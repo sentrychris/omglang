@@ -71,6 +71,9 @@ number that the file system of OMG OS takes by chance.
 3. **Merge** both, and wait until CI has passed on `main`. That takes a minute when the pull
    request was tested with the same files
    ([ADR 57](../adr/0057-files-are-tested-once.md)).
+   Meanwhile, or in the days before, `tests/fuzz/long.sh` runs random programs with the omg that is
+   to be released and counts them. There should be 100,000 since the last change of `src/` that is more
+   than the version, and none that failed.
 4. **Dry run.** Start the Release workflow by hand on `main` (Actions,
    Release, Run workflow). It does everything except publish, shows the
    notes and keeps the files for a week.
