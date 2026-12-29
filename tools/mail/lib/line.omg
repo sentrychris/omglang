@@ -1,0 +1,231 @@
+;;;omg
+
+# tools/mail/lib/line.omg: a connection to a mail server
+#
+#     alloc l := line.Line({host: "mail.example.org", port: 993, secure: "tls"}, {})
+#     l.write("a1 NOOP\r\n")
+#     emit l.words()                  # the next line, without its end, as bytes
+#     emit l.piece(4096)              # just so many bytes
+#     l.close()
+#
+# `secure` is "tls" (from the first byte on), "starttls" (the protocol asks for it, and then
+# somebody calls l.go_secure()) or "plain", which is only for this computer itself: nobody's
+# mails and passwords go over a network for all to read.
+#
+# What goes wrong is raised with one of these kinds:
+#   MailLine         the server cannot be reached, or the line is dead
+#   MailCertificate  the server cannot show that it is the right one; l.strange has the sum of
+#                    its certificate and what is wrong with it. trust() believes it from then on
+#   MailServer       the server says something that makes no sense
+#
+# Nobody outside of this project has reviewed the TLS of OMG yet (tools/browser/tls.omg).
+
+import "message.omg" as message
+import "../../browser/tls.omg" as tls
+import "../../print/lib/trust.omg" as known
+import "../../unix/lib/cmd.omg" as cmd
+import "std/bytes" as bytes
+import "std/str" as str
+
+alloc CONNECT := 20000                  # ms for a server to answer the call,
+alloc ANSWER := 120000                  # and to say something: searching in many mails takes its time
+alloc LONG := 1048576                   # bytes in a line, of which nobody needs more
+
+alloc HERE := ["localhost", "127.0.0.1", "::1"]
+
+# From now on, whoever shows this certificate at that place is believed.
+proc trust(host, port, sum) { return known.change(proc(t) { t[known.name_of(host, port)] := {sha256: sum} }) }
+
+class Line {
+    # options: `wait` ms for an answer, `log` a proc that gets what is said ("> " and "< "
+    # in front), `look` a proc that is called while nothing comes, some times each second;
+    # when it says false, the connection is given up; `strange` a proc that gets
+    # l.strange, for whoever does not come to have the l.
+    proc init(at, options) {
+        self.host := at.host
+        self.port := at.port
+        self.secure := at.secure
+        self.wait := has_key(options, "wait") ? options.wait : ANSWER
+        self.log := has_key(options, "log") ? options.log : none
+        self.look := has_key(options, "look") ? options.look : none
+        self.t := none                  # the TLS on top
+        self.h := none
+        self.b := to_bytes([])          # what came and was not read yet,
+        self.at := 0                    # from here on
+        self.strange := none
+        self.told := has_key(options, "strange") ? options.strange : none
+        if self.secure == "plain" and not (str.to_lower(at.host) in HERE) { raise("MailLine", f"{at.host} is asked without encryption, which is only allowed on this computer itself") }
+        try { self.h := tcp_connect(at.host, at.port, has_key(options, "connect") ? options.connect : CONNECT) } except e { raise("MailLine", f"{at.host} does not answer at port {at.port}: {cmd.why(e)}") }
+        if self.secure == "tls" { self.go_secure() }
+    }
+
+    # TLS from here on. What came before it was for anybody to write, so there must be nothing
+    # left of it that would count as said by the server.
+    proc go_secure() {
+        if self.at < length(self.b) {
+            self.close()
+            raise("MailServer", f"{self.host} said more before the encryption began than it should have")
+        }
+        self.b := to_bytes([])
+        self.at := 0
+        self.t := tls.connect_known(self.h, self.host, proc(der, why) {
+            alloc sum := known.sum_of(der)
+            if known.noted(self.host, self.port) == sum { return "" }
+            self.strange := {sum: sum, why: why, before: known.noted(self.host, self.port)}
+            if self.told != none { self.told(self.strange) }
+            return why
+        })
+        if self.t == false {
+            self.t := none
+            self.close()
+            if self.strange != none { raise("MailCertificate", f"{self.host} cannot show that it is the right one: {self.strange.why}") }
+            raise("MailLine", f"no encrypted connection to {self.host}: {tls.error()}")
+        }
+        return none
+    }
+
+    proc is_secure() { return self.t != none }
+    # "TLS 1.3, AES-128-GCM"
+    proc how() { return self.t == none ? "" : tls.describe(self.t) }
+
+    # Is there something to read, now or within so many ms?
+    proc ready(ms) {
+        if self.at < length(self.b) { return true }
+        return self.more(ms)
+    }
+
+    # Reads what there is, and waits for it so long. false: nothing has come.
+    proc more(ms) {
+        alloc start := clock_ms()
+        loop true {
+            if self.h == none { raise("MailLine", f"the connection to {self.host} is closed") }
+            alloc got := none
+            if self.t != none {
+                got := tls.read_now(self.t)
+                if got == false { raise("MailLine", f"the connection to {self.host} broke: {tls.error()}") }
+            } elif length(tcp_poll([self.h], [], 0)[0]) > 0 {
+                try { got := tcp_read(self.h, 65536) } except e { raise("MailLine", f"the connection to {self.host} broke: {cmd.why(e)}") }
+            }
+            if got != none {
+                if length(got) == 0 {
+                    self.close()
+                    raise("MailLine", f"{self.host} has hung up")
+                }
+                self.b := self.at < length(self.b) ? self.b[self.at:] + got : got
+                self.at := 0
+                return true
+            }
+            if self.look != none and self.look() == false {
+                self.close()
+                raise("MailLine", "it was given up")
+            }
+            alloc left := ms - (clock_ms() - start)
+            if left <= 0 { return false }
+            tcp_poll([self.h], [], left > 200 ? 200 : left)
+        }
+    }
+
+    proc need() {
+        if not self.more(self.wait) {
+            self.close()
+            raise("MailLine", f"{self.host} said nothing for {self.wait // 1000} seconds")
+        }
+    }
+
+    # The next line.
+    proc words() {
+        alloc from := 0                 # looked so far
+        loop true {
+            alloc end := next_line(self.b, self.at + from)
+            if end >= 0 {
+                alloc last := end > self.at and self.b[end - 1] == 13 ? end - 1 : end
+                alloc out := self.b[self.at:last]
+                self.at := end + 1
+                if self.log != none { self.log("< " + shown(out)) }
+                return out
+            }
+            from := length(self.b) - self.at
+            if from > LONG {
+                self.close()
+                raise("MailServer", f"{self.host} sent a line that does not end")
+            }
+            self.need()
+        }
+    }
+
+    # The next n bytes. `tell` is a proc that hears how many there are so far, or none.
+    proc piece(n, tell) {
+        alloc out := []
+        alloc have := 0
+        loop have < n {
+            if self.at >= length(self.b) { self.need() }
+            alloc take := length(self.b) - self.at
+            if take > n - have { take := n - have }
+            append(out, self.b[self.at:self.at + take])
+            self.at += take
+            have += take
+            if tell != none { tell(have) }
+        }
+        if self.log != none { self.log(f"< ({n} bytes)") }
+        return length(out) == 1 ? out[0] : bytes.concat(out)
+    }
+
+    proc write(what) {
+        if self.log != none { self.log("> " + first(what)) }
+        return self.send(what)
+    }
+    # The same for what must stand in no log; `instead` stands there.
+    proc whisper(what, instead) {
+        if self.log != none { self.log("> " + instead) }
+        return self.send(what)
+    }
+    proc send(what) {
+        if self.h == none { raise("MailLine", f"the connection to {self.host} is closed") }
+        alloc b := type_of(what) == type_of("") ? string_bytes(what) : what
+        if self.t != none {
+            if tls.write(self.t, b) == false { raise("MailLine", f"the connection to {self.host} broke: {tls.error()}") }
+            return none
+        }
+        alloc at := 0
+        try { loop at < length(b) { at += tcp_write(self.h, b, at) } } except e { raise("MailLine", f"the connection to {self.host} broke: {cmd.why(e)}") }
+        return none
+    }
+
+    proc close() {
+        if self.h == none { return none }
+        if self.t != none { tls.close(self.t) }
+        try { tcp_close(self.h) } except e { }
+        self.h := none
+        return none
+    }
+}
+
+# Where the next LF is, or -1.
+proc next_line(b: Bytes, from: Int): Int {
+    alloc i: Int := from
+    alloc end: Int := length(b)
+    loop i < end {
+        if b[i] == 10 { return i }
+        i += 1
+    }
+    return -1
+}
+
+# What a server says, as text, whatever it is written in.
+proc text(b) { return message.plain(b) }
+
+# For the log: what is asked, and of mails only how long they are.
+proc first(what) {
+    alloc b := type_of(what) == type_of("") ? string_bytes(what) : what
+    alloc end := next_line(b, 0)
+    if end < 0 or end + 1 >= length(b) { return shown(b) }
+    return f"{shown(b[:end])} (and {length(b) - end - 1} bytes)"
+}
+
+# For the log: without line ends and what would do things to a terminal.
+proc shown(what) {
+    alloc b := type_of(what) == type_of("") ? string_bytes(what) : what
+    alloc out := []
+    for c in length(b) > 2000 ? b[:2000] : b { if c != 13 and c != 10 { append(out, c >= 32 and c < 127 ? chr(c) : "?") } }
+    return list_join(out, "")
+}
