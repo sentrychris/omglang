@@ -39,12 +39,12 @@ What is being done in each lane, and what to take if nobody has it:
 | L | L37, then L46 | One thread at a time, so nothing until those are in |
 | K | K52, then K58; disks of Linux (K40) | The same |
 | D | Wi-Fi (K50), other hardware of laptops | K27 and T9, with a real PC: 2.5 Gbit/s network cards, and saying which machines work |
-| G | G54, G60 | G51: what the PDF documents still lack |
+| G | G54, G60 | G61: what the PDF documents still lack |
 | I | | I9 needs a person: no update can be published without a key |
 | T | T24: a page inside a page, which many logins and all payments use | T30: a page with 50 pictures waits for each |
 
-**Numbers.** New items take the next free one: L51, K63, D8, G61, I14, T36, P2.
-Those below them that are not in this list are given out. New decisions: 52, or
+**Numbers.** New items take the next free one: L51, K63, D8, G62, I14, T36, P2.
+Those below them that are not in this list are given out. New decisions: 53, or
 the next free one when the pull request goes in.
 
 ## What only a person can do
@@ -101,7 +101,7 @@ server, types and clicks, and compares pictures.
 | ---- | ---- | ----- | ------------------------- |
 | G41 | M | open | **What the Game Boy emulators still lack**: the exact timing of the Advance's cartridges (232 of mGBA's checks fail, mGBA itself fails 252), two rare cartridges, infrared ([list](tools/gb/ACCURACY.md)). In the window, status and lists speak English only |
 | G49 | M | open | **The handheld**: sleep with the lid closed; its own kernel as the normal start once it has run for hours; on ARM no `ptrace`, core files, seccomp or USB ([handheld](docs/handoff/handheld.md)) |
-| G51 | S | open | **PDF documents**: notes of one's own, sums and formats that a form works out without scripts, signing |
+| G61 | M | open | **PDF documents, what is left**: turning, moving, removing and joining pages; time stamps for signatures; keys on cards and sticks; what an author locks with a signature (FieldMDP) ([documents](docs/handoff/desktop-and-commands.md)) |
 | G53 | M | taken | **Texts that are English only**: errors of TLS, the browser's dialogs for passwords and files. The Game Boy app, "First try", the notice about full memory, what is wrong with a Wi-Fi network, the password of an encrypted disk, faults while installing, and what printers and scanners answer are done, and the suite `lang` finds new ones ([languages](docs/handoff/languages-and-accessibility.md)) |
 | G54 | M | taken | **Films**: AV1 films made at random; AVIF photos; VP9 with 10 bits; the upper half of HE-AAC; chapters; subtitles that are pictures ([media](docs/handoff/media.md)) |
 | G60 | L | taken | **A mail program**: reading and writing mail over IMAP and SMTP, with TLS, kept apart as the browser's pages are |

@@ -24,7 +24,14 @@ bin/omg --build tools/apps/documents/documents.omg omg-documents
 - **Fill in forms**: text, boxes to tick, lists. Tab goes from field to field,
   Ctrl+Z takes back, the button of a form that clears it does so. Ctrl+S saves
   that in the file, and the window asks before anything is lost. Every other
-  program shows what was filled in, in any script.
+  program shows what was filled in, in any script. Numbers and days are shown as the
+  author wants them, can be typed as people write them, and are added up.
+- **Notes**: mark text (Ctrl+H, underline Ctrl+U, strike out Ctrl+K), put a sheet
+  on a page, write on it, draw. A list of all notes is at the side. They are written
+  into the file as every other program knows them.
+- **Sign** (File), and see who has signed: over the page stands whose signatures
+  there are and whether they are right, behind "Signatures..." when, why, what was
+  changed after them, and the document as it was signed.
 - **Print** (Ctrl+P) with the window of [`tools/print`](../../print/README.md),
   which shows the pages as they will be on paper, with what was filled in.
 - **Presentation** (F5): one page after the other on all of the screen.
@@ -53,6 +60,8 @@ too. One that starts a program or runs a script does nothing.
 | `view.omg` | the pages themselves, the small ones and the chapters |
 | `fields.omg` | what lies over a field of a form while somebody fills it in |
 | `read.omg` | the process that reads and draws, and how the window talks to it |
+| `notes.omg` | notes: their names and colours, the list at the side, lines while they are drawn |
+| `sign.omg`, `signatures.omg` | the dialogs for signing; the user's own signatures and those they know, and what is said about one |
 | `keep.omg` | what is remembered |
 
 The library that understands the documents is
@@ -79,15 +88,33 @@ the widget stays over it. To save, all of the document comes back through the
 pipe. It is written beside the file first and then takes its place, so a full
 disk costs nothing.
 
+### Signatures
+
+One's own are `.p12` files in `~/.local/share/omg/signatures` (`OMG_SIGNATURES` names
+another folder), which only the user can read, each with its certificate beside it. An
+authority can have given one, or it is made here. `known/` in the same folder has the
+certificates of others, one for each that the user has said they know. An administrator or
+the user can put the certificate of an authority there (`.crt`, `.cer`, `.der`, `.pem`): then
+whoever has theirs from it is known, too.
+
+The key stays in the process of the window, which signs what the other one has made ready
+([decision 51](../../../docs/adr/0051-signatures-in-documents.md)). The document is
+written with it at once, together with all that was changed, and read again.
+
+A name in a signature proves nothing, as anybody can write one. The window therefore says
+two things apart: whether the signature is right, and whether the user knows it. It does
+not ask over the network whether a certificate was taken back, and says so.
+
 Without a second process (where the system cannot start one) everything
 works in the same way, a piece at a time.
 
 ## Limits
 
-- It writes no notes, and signs nothing.
-- Forms do not calculate: a document that works out sums with a script says so,
-  and they are filled in by hand. A button that sends a form does nothing. Not
-  filled in are passwords, names of files, and forms that exist only as XFA.
+- Scripts of forms are not run. The usual sums and formats are worked out without
+  them; when a document has others the window says so, and those fields are filled in by hand.
+  A button that sends a form does nothing. Not filled in are passwords, names of files,
+  and forms that exist only as XFA.
+- Keys on cards and sticks cannot be used for signing, and no time stamps are fetched.
 - Text cannot be selected in a column alone when the document does not
   say what its columns are and the library does not see them.
 - What the library cannot read is in [its README](../../pdf/README.md#limits).
