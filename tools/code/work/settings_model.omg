@@ -1,0 +1,534 @@
+;;;omg
+
+# tools/code/work/settings_model.omg
+#
+# What the settings page shows: the settings in their groups, what kind of value each has, and the search. The groups, their order, the names and
+# the ranking are those of VS Code.
+#
+#     alloc m := settings_model.Model(wb.settings)
+#     m.root.kids[1].label                      # "Text Editor"
+#     m.item("editor.fontSize").kind            # "number"
+#     m.find("font size")                       # {items: [...], query: "font size", language: ""}
+#
+# An item: {id, category, label, kind, group, order, how: what define() was given}. The words of a query that begin with @ are filters: @modified,
+# @lang:python, @ext:publisher.name, @feature:terminal, @id:files.*, @tag:accessibility, @stable. Several after one colon stand with commas between.
+
+import "std/str" as str
+import "std/regex" as regex
+import "../base/fuzzy.omg" as fuzzy
+import "../base/glob.omg" as globs
+import "../base/similar.omg" as similar
+import "../base/order.omg" as order
+import "settings.omg" as store
+import "labels.omg" as labels
+
+alloc COMMON := ["editor.fontSize", "editor.formatOnSave", "files.autoSave", "editor.defaultFormatter", "editor.fontFamily", "editor.wordWrap", "files.exclude",
+    "workbench.colorTheme", "editor.tabSize", "editor.mouseWheelZoom", "editor.formatOnPaste"]
+# [id, label, what is in it, groups in it]. The groups inside take theirs first.
+alloc GROUPS := [
+    ["editor", "Text Editor", ["editor.*"], [
+        ["editor/cursor", "Cursor", ["editor.cursor*"]], ["editor/find", "Find", ["editor.find.*"]], ["editor/font", "Font", ["editor.font*"]],
+        ["editor/format", "Formatting", ["editor.format*"]], ["editor/diffEditor", "Diff Editor", ["diffEditor.*"]],
+        ["editor/multiDiffEditor", "Multi-File Diff Editor", ["multiDiffEditor.*"]], ["editor/minimap", "Minimap", ["editor.minimap.*"]],
+        ["editor/suggestions", "Suggestions", ["editor.*suggest*"]], ["editor/files", "Files", ["files.*"]]]],
+    ["workbench", "Workbench", ["workbench.*"], [
+        ["workbench/appearance", "Appearance", ["workbench.activityBar.*", "workbench.*color*", "workbench.fontAliasing", "workbench.iconTheme",
+            "workbench.sidebar.location", "workbench.*.visible", "workbench.tips.enabled", "workbench.tree.*", "workbench.view.*"]],
+        ["workbench/breadcrumbs", "Breadcrumbs", ["breadcrumbs.*"]], ["workbench/editor", "Editor Management", ["workbench.editor.*"]],
+        ["workbench/settings", "Settings Editor", ["workbench.settings.*"]], ["workbench/zenmode", "Zen Mode", ["zenmode.*"]],
+        ["workbench/screencastmode", "Screencast Mode", ["screencastMode.*"]], ["workbench/browser", "Browser", ["workbench.browser.*"]]]],
+    ["window", "Window", ["window.*"], [["window/newWindow", "New Window", ["window.*newwindow*"]]]],
+    ["features", "Features", [], [
+        ["features/accessibilitySignals", "Accessibility Signals", ["accessibility.signal*"]], ["features/accessibility", "Accessibility", ["accessibility.*"]],
+        ["features/explorer", "Explorer", ["explorer.*", "outline.*"]], ["features/search", "Search", ["search.*"]],
+        ["features/debug", "Debug", ["debug.*", "launch"]], ["features/testing", "Testing", ["testing.*"]], ["features/scm", "Source Control", ["scm.*"]],
+        ["features/extensions", "Extensions", ["extensions.*"]], ["features/terminal", "Terminal", ["terminal.*"]], ["features/task", "Task", ["task.*"]],
+        ["features/problems", "Problems", ["problems.*"]], ["features/output", "Output", ["output.*"]], ["features/comments", "Comments", ["comments.*"]],
+        ["features/remote", "Remote", ["remote.*"]], ["features/timeline", "Timeline", ["timeline.*"]],
+        ["features/notebook", "Notebook", ["notebook.*", "interactiveWindow.*"]], ["features/mergeEditor", "Merge Editor", ["mergeEditor.*"]]]],
+    ["application", "Application", [], [
+        ["application/http", "Proxy", ["http.*"]], ["application/keyboard", "Keyboard", ["keyboard.*"]], ["application/update", "Update", ["update.*"]],
+        ["application/telemetry", "Telemetry", ["telemetry.*"]], ["application/settingsSync", "Settings Sync", ["settingsSync.*"]],
+        ["application/network", "Network", ["network.*"]], ["application/experimental", "Experimental", ["application.experimental.*"]],
+        ["application/other", "Other", ["application.*"]]]],
+    ["security", "Security", ["security.*"], [["security/workspace", "Workspace", ["security.workspace.*"]]]],
+]
+# The settings of these are lists of patterns, each with a switch that cannot be seen.
+alloc EXCLUDES := ["files.exclude", "search.exclude", "workbench.localHistory.exclude", "explorer.autoRevealExclude", "files.readonlyExclude", "files.watcherExclude"]
+alloc INCLUDES := ["files.readonlyInclude"]
+alloc PLAIN := ["string", "boolean", "integer", "number"]
+
+# --- kinds of values ---------------------------------------------------------------------------
+
+# "simple", "complex" (in a table, but only its keys can be written there) or "" for one that is not for a table at all.
+proc plainness(schema: Dict): String {
+    alloc t := schema.type ?? none
+    if type_of(t) == 5 {
+        for one in t { if not (one in PLAIN) { return "" } }
+        return "complex"
+    }
+    if type_of(t) == 4 and t in PLAIN { return "simple" }
+    if t == "array" and has_key(schema, "items") {
+        for i in type_of(schema.items) == 5 ? schema.items : [schema.items] {
+            alloc u := type_of(i) == 6 ? i.type ?? none : none
+            if type_of(u) == 5 { return length([x for x in u if not (x in PLAIN)]) > 0 ? "" : "complex" }
+            return type_of(u) == 4 and u in PLAIN ? "simple" : ""
+        }
+    }
+    return ""
+}
+# "choice", "text", "lines", "colour", "patterns", "integer", "number", "integer?" and "number?" (may be null), "switch", "list", "switches" (a list of
+# names, each on or off), "table", "keys" (a table whose values are written in the file), or "file": only settings.json is good enough.
+proc kind_of(id: String, how: Dict): String {
+    alloc t := how.type ?? none
+    if type_of(t) == 5 and length(t) == 0 { t := none }
+    alloc types := type_of(t) == 5 ? t : (t == none ? [] : [t])
+    if has_key(how, "enum") and type_of(how.enum) == 5 and length([x for x in types if not (x in PLAIN or x == "null")]) == 0 { return "choice" }
+    if t == "string" {
+        if (how.editPresentation ?? "") == "multilineText" or (how.format ?? "") == "multiline" { return "lines" }
+        return (how.format ?? "") in ["color-hex", "color"] ? "colour" : "text"
+    }
+    if id in EXCLUDES or id in INCLUDES { return "patterns" }
+    if type_of(t) == 4 and t in ["integer", "number"] { return t }
+    if t == "boolean" { return "switch" }
+    if t == "array" and type_of(how.items ?? none) == 6 {
+        alloc i := how.items
+        if has_key(i, "enum") or type_of(i.type ?? none) == 4 and i.type in ["string", "integer", "number"] { return "list" }
+    }
+    if type_of(t) == 5 and length(t) == 2 and "null" in t { return "integer" in t ? "integer?" : ("number" in t ? "number?" : "file") }
+    if t != "object" { return "file" }
+    alloc own := how.properties ?? none
+    alloc by := how.patternProperties ?? none
+    alloc more := how.additionalProperties ?? none
+    if own == none and by == none and more == none { return "file" }
+    if (more == true or more == none) and not (by != none and has_key(by, ".*")) { return "file" }
+    alloc all := [v for k, v in own ?? {}]
+    for k2, v2 in by ?? {} { append(all, v2) }
+    if type_of(more) == 6 { append(all, more) }
+    alloc worst := "simple"
+    alloc switches := own != none and length(own) > 0 and more == false
+    for schema in all {
+        if type_of(schema) != 6 { return "file" }
+        for one in type_of(schema.anyOf ?? none) == 5 ? schema.anyOf : [schema] {
+            alloc p := plainness(one)
+            if p == "" { return "file" }
+            if p == "complex" { worst := "complex" }
+            if (one.type ?? none) != "boolean" { switches := false }
+        }
+    }
+    return switches ? "switches" : (worst == "simple" ? "table" : "keys")
+}
+
+# What is wrong with a text that was written for a number, or with a text that has a pattern; "" when nothing is.
+proc wrong(how: Dict, kind: String, text: String): String {
+    if kind[:6] == "number" or kind[:7] == "integer" {
+        if str.trim(text) == "" { return kind[-1] == "?" ? "" : "A number is wanted here." }
+        alloc n := number_in(text)
+        if n == none { return "This is not a number." }
+        if kind[:7] == "integer" and n != floor(n) { return "Only a whole number will do." }
+        if (how.exclusiveMinimum ?? none) != none and type_of(how.exclusiveMinimum) != 1 and n <= how.exclusiveMinimum { return f"It has to be more than {how.exclusiveMinimum}." }
+        if (how.exclusiveMaximum ?? none) != none and type_of(how.exclusiveMaximum) != 1 and n >= how.exclusiveMaximum { return f"It has to be less than {how.exclusiveMaximum}." }
+        if (how.minimum ?? none) != none and n < how.minimum { return f"It has to be {how.minimum} or more." }
+        if (how.maximum ?? none) != none and n > how.maximum { return f"It has to be {how.maximum} or less." }
+        if (how.multipleOf ?? none) != none and n / how.multipleOf != floor(n / how.multipleOf) { return f"It has to be a multiple of {how.multipleOf}." }
+        return ""
+    }
+    if (how.minLength ?? none) != none and length(text) < how.minLength { return f"It needs {how.minLength} letters or more." }
+    if (how.maxLength ?? none) != none and length(text) > how.maxLength { return f"It can have {how.maxLength} letters at most." }
+    if type_of(how.pattern ?? none) == 4 and not matches(how.pattern, text) { return how.patternErrorMessage ?? f"It has to look like {how.pattern}" }
+    if (how.format ?? "") == "color-hex" and text != "" and not is_color(text) { return "A colour is #RGB, #RGBA, #RRGGBB or #RRGGBBAA." }
+    return ""
+}
+# A pattern that cannot be read says nothing against a text.
+proc matches(pattern: String, text: String): Bool {
+    try { return regex.is_match(pattern, text) } except { return true }
+}
+proc is_color(text: String): Bool {
+    if text[:1] != "#" or not (length(text) in [4, 5, 7, 9]) { return false }
+    for c in str.lower(text[1:]) { if not (c in "0123456789abcdef") { return false } }
+    return true
+}
+proc number_in(text: String) {
+    text := str.trim(text)
+    try {
+        if str_find(text, ".") < 0 and str_find(str.lower(text), "e") < 0 { return int(text) }
+        alloc f := float(text)
+        return f == floor(f) and f < 1000000000000000.0 and f > -1000000000000000.0 ? int(f) : f
+    } except { return none }
+}
+
+# --- the query ---------------------------------------------------------------------------------
+
+# {tags, extensions, features, ids, language, text, plain: is there no filter in it?}
+proc parse(query: String): Dict {
+    alloc out := {tags: [], extensions: [], features: [], ids: [], language: "", text: "", plain: true}
+    alloc rest := []
+    for word in words_of(query) {
+        alloc low := str.lower(word)
+        alloc colon := str_find(word, ":")
+        alloc name := word[:1] == "@" ? (colon < 0 ? low : low[:colon]) : ""
+        alloc given := colon < 0 ? [] : [v for v in [str.trim(p) for p in str.split(str.replace_all(word[colon + 1:], "\"", ""), ",")] if v != ""]
+        if name in ["@modified", "@stable"] and colon < 0 {
+            append(out.tags, name[1:])
+        } elif name in ["@tag", "@ext", "@feature", "@id", "@lang"] and colon >= 0 {
+            if name == "@lang" { out.language := length(given) > 0 ? given[0] : out.language } else {
+                alloc where := name == "@tag" ? out.tags : (name == "@ext" ? out.extensions : (name == "@feature" ? out.features : out.ids))
+                for g in given { append(where, g) }
+            }
+        } else {
+            append(rest, word)
+            continue
+        }
+        out.plain := false
+    }
+    out.text := str.trim(str.replace_all(str.replace_all(str.replace_all(list_join(rest, " "), "\"", " "), ":", " "), "  ", " "))
+    return out
+}
+# At the spaces, but not at those between quotes.
+proc words_of(query: String): [String] {
+    alloc out := []
+    alloc word := ""
+    alloc quoted := false
+    for c in query {
+        if c == "\"" { quoted := not quoted }
+        if c == " " and not (quoted and word[:1] == "@") {
+            if word != "" { append(out, word) }
+            word := ""
+        } else { word += c }
+    }
+    if word != "" { append(out, word) }
+    return out
+}
+
+# "editor.minimap.maxColumn2" -> "editor minimap max column 2"
+proc spelled(id: String): String {
+    alloc out := []
+    alloc before := ""
+    for c in id {
+        alloc now := c >= "a" and c <= "z" ? "a" : (c >= "A" and c <= "Z" ? "A" : (c >= "0" and c <= "9" ? "0" : " "))
+        if c in ["-", ".", "_"] { c := " " }
+        if before == "a" and now == "A" or (before == "a" or before == "A") and now == "0" or before == "0" and (now == "a" or now == "A") { append(out, " ") }
+        append(out, c)
+        before := now
+    }
+    return str.lower(list_join(out, ""))
+}
+# Letters and digits only, small.
+proc letters(text: String): String {
+    alloc out := []
+    for c in str.lower(text) { if c >= "a" and c <= "z" or c >= "0" and c <= "9" or ascii(c) > 127 { append(out, c) } }
+    return list_join(out, "")
+}
+# Are the letters of `what` in `text`, in this order?
+proc in_order(what: String, text: String): Bool {
+    alloc at := 0
+    for c in what {
+        alloc k := str_find(text[at:], c)
+        if k < 0 { return false }
+        at += k + 1
+    }
+    return true
+}
+
+alloc made := [0]                      # so many items were made
+class Item {
+    alloc order := 0
+    alloc group := ""
+    alloc home := none                 # the group itself
+    proc init(id: String, how: Dict) {
+        made[0] += 1
+        self.serial := made[0]
+        self.id := id
+        self.how := how
+        self.kind := kind_of(id, how)
+        self.spelled := spelled(id)
+        self.letters := letters(id)
+        self.low := ""
+        alloc named := labels.split(id, "")
+        self.category := named[0]
+        self.label := named[1]
+    }
+    proc is_same(other): Bool { return self.serial == other.serial }
+    proc title(): String { return self.category == "" ? self.label : self.category + ": " + self.label }
+    # The text about it: Markdown, with `#other.setting#` for links.
+    proc about(): String {
+        alloc t := self.how.markdownDescription ?? none
+        if type_of(t) != 4 or t == "" { t := self.how.description ?? none }
+        return type_of(t) == 4 ? t : ""
+    }
+    proc words(): String {
+        if self.low == "" { self.low := str.lower(self.about() + "\n" + list_join(["" + k for k in self.how.keywords ?? []], " ")) }
+        return self.low
+    }
+    # 0, 1 for a preview, 2 for an experiment: those stand behind the others.
+    proc rank(): Int {
+        alloc tags := self.how.tags ?? []
+        return "experimental" in tags ? 2 : ("preview" in tags ? 1 : 0)
+    }
+    proc is_old(): Bool { return (self.how.deprecationMessage ?? self.how.markdownDeprecationMessage ?? "") != "" and not (self.how.deprecationMessageShowInSettings ?? false) }
+    proc is_special(): Bool { return "advanced" in (self.how.tags ?? []) }
+    # Can it be another value in "[python]"?
+    proc by_language(): Bool {
+        if has_key(self.how, "scope") and self.how.scope != none { return self.how.scope == "language-overridable" }
+        return self.id[:7] == "editor." or self.id[:11] == "diffEditor."
+    }
+    # What the search says about it: [kind of hit, how many words]; the kinds are bits, more is better.
+    proc hit(q: Dict, value): [Int] {
+        alloc n := 0
+        for w in q.words { if str_find(" " + self.spelled, " " + w) >= 0 { n += 1 } }
+        alloc bits := 0
+        alloc points := 0
+        if n == length(q.words) { bits := 128 } elif n >= 2 {
+            bits := 32
+            points := n
+        }
+        if q.letters != "" and str_find(self.letters, q.letters) >= 0 { bits += 64 }
+        if bits == 0 {
+            n := 0
+            for w2 in q.words { if in_order(w2, self.spelled) and fuzzy.words(w2, self.spelled) != none { n += 1 } }
+            if n >= 2 or n == 1 and length(q.words) == 1 {
+                bits := 16
+                points := n
+            } elif in_order(q.letters, self.letters) { bits := 4 }
+        }
+        if bits < 32 {
+            alloc text := self.words()
+            alloc all := true
+            for w3 in q.words { if str_find(text, w3) < 0 { all := false } }
+            if not all and type_of(self.how.enum ?? none) == 5 {
+                for e in self.how.enum {
+                    if type_of(e) != 4 { continue }
+                    alloc low := str.lower(e)
+                    if length([w for w in q.words if str_find(low, w) < 0]) == 0 { all := true }
+                }
+            } elif not all and type_of(value) == 4 {
+                alloc low2 := str.lower(value)
+                all := length([w for w in q.words if str_find(low2, w) < 0]) == 0
+            }
+            if all and bits != 8 { bits += 8 }
+        }
+        if str.lower(self.id) == q.low { bits := 256 }
+        return [bits, points]
+    }
+}
+
+class Model {
+    proc init(settings) {
+        self.settings := settings
+        self.items := {}
+        self.alike := none
+        self.build()
+    }
+    proc item(id: String) { return self.items[id] ?? none }
+
+    # All groups: {id, label, items, kids, up, depth}
+    proc build() {
+        alloc before := self.items
+        self.items := {}
+        self.alike := none
+        for id, how in self.settings.known {
+            if id[:1] == "[" or (how.included ?? true) == false { continue }
+            # an item stays as it is as long as its definition does
+            alloc was := before[id] ?? none
+            self.items[id] := was != none and was.how == how ? was : Item(id, how)
+        }
+        alloc left := order.sorted(dict_keys(self.items), proc(a, b) {
+            alloc x := self.items[a]
+            alloc y := self.items[b]
+            if x.rank() != y.rank() { return x.rank() - y.rank() }
+            alloc p := x.how.order ?? 1000000
+            alloc q := y.how.order ?? 1000000
+            if p != q { return p < q ? -1 : 1 }
+            alloc u := str.lower(a)
+            alloc v := str.lower(b)
+            return u < v ? -1 : (u == v ? 0 : 1)
+        })
+        alloc taken := {}
+        self.root := {id: "root", label: "", items: [], kids: [], up: none, depth: 0}
+        proc fill(up, g) {
+            alloc here := {id: g[0], label: g[1], items: [], kids: [], up: up, depth: up.depth + 1}
+            for k in length(g) > 3 ? g[3] : [] { fill(here, k) }
+            if length(g[2]) > 0 {
+                alloc fits := [globs_of(p) for p in g[2]]
+                for id in left {
+                    if has_key(taken, id) { continue }
+                    alloc low := str.lower(id)
+                    for f in fits {
+                        if f(low) {
+                            taken[id] := true
+                            append(here.items, self.items[id])
+                            break
+                        }
+                    }
+                }
+            }
+            if length(here.items) + length(here.kids) > 0 { append(up.kids, here) }
+            return none
+        }
+        # what extensions define stands with them, whatever its name is
+        alloc others := {}
+        for id in left {
+            alloc it := self.items[id]
+            if (it.how.from ?? "") == "" { continue }
+            taken[id] := true
+            alloc who := it.how.from
+            if not has_key(others, who) { others[who] := {} }
+            alloc part := it.how.section ?? ""
+            if not has_key(others[who], part) { others[who][part] := [] }
+            append(others[who][part], it)
+        }
+        for g in GROUPS { fill(self.root, g) }
+        # and the parts of this program that VS Code has as extensions
+        for id in left {
+            if has_key(taken, id) { continue }
+            alloc it2 := self.items[id]
+            alloc part2 := it2.how.section ?? ""
+            if part2 == "" { part2 := labels.title_of(str.split(id, ".")[0] + ".x")[:-3] }
+            if not has_key(others, part2) { others[part2] := {} }
+            if not has_key(others[part2], part2) { others[part2][part2] := [] }
+            append(others[part2][part2], it2)
+        }
+        if length(others) > 0 {
+            alloc all := {id: "extensions", label: "Extensions", items: [], kids: [], up: self.root, depth: 1}
+            for who2, parts in others {
+                alloc names := dict_keys(parts)
+                alloc title := length(names) == 1 or (self.titles[who2] ?? "") != "" ? self.titles[who2] ?? names[0] : names[0]
+                alloc one := {id: who2, label: title, items: [], kids: [], up: all, depth: 2}
+                for name in names {
+                    if length(names) == 1 or name == title { one.items := [*one.items, *parts[name]] } else {
+                        append(one.kids, {id: who2 + "/" + name, label: name, items: parts[name], kids: [], up: one, depth: 3})
+                    }
+                }
+                append(all.kids, one)
+            }
+            all.kids := order.sorted(all.kids, proc(a, b) {
+                alloc u := str.lower(a.label)
+                alloc v := str.lower(b.label)
+                return u < v ? -1 : (u == v ? 0 : 1)
+            })
+            append(self.root.kids, all)
+        }
+        alloc common := {id: "commonlyUsed", label: "Commonly Used", items: [self.items[id] for id in COMMON if has_key(self.items, id)], kids: [], up: self.root, depth: 1}
+        if length(common.items) > 0 { self.root.kids := [common, *self.root.kids] }
+        # where each stands, first to last
+        alloc n := 0
+        alloc placed := {}
+        proc number(g) {
+            for i in g.items {
+                if not has_key(placed, i.id) {
+                    placed[i.id] := true
+                    i.order := n
+                    n += 1
+                }
+                if g.id != "commonlyUsed" {
+                    i.group := g.id
+                    i.home := g
+                }
+            }
+            for k in g.kids { number(k) }
+            return none
+        }
+        number(self.root)
+        return none
+    }
+    alloc titles := {}                 # the names of extensions: id -> title
+
+    # Does it pass the filters? What the page shows without a query goes through here too.
+    proc passes(it, q: Dict, layer: String): Bool {
+        # what is out of use or for few is there when it is written, or asked for
+        if (it.is_old() and q.text == "" or it.is_special() and not ("advanced" in q.tags)) and length(q.ids) == 0 and not self.is_modified(it.id, layer, q.language) { return false }
+        if layer != "user" and layer != "default" and self.settings.is_for_folders(it.id) == false { return false }
+        if q.language != "" and not it.by_language() { return false }
+        for t in q.tags {
+            if t == "modified" {
+                if not self.is_modified(it.id, layer, q.language) { return false }
+            } elif t == "stable" {
+                if it.rank() > 0 { return false }
+            } elif not (t in (it.how.tags ?? [])) { return false }
+        }
+        if length(q.extensions) > 0 {
+            alloc who := str.lower(it.how.from ?? "")
+            if who == "" or length([e for e in q.extensions if str.lower(e) == who]) == 0 { return false }
+        }
+        if length(q.ids) > 0 {
+            alloc low := str.lower(it.id)
+            if length([p for p in q.ids if globs_of(str.lower(p))(low)]) == 0 { return false }
+        }
+        if length(q.features) > 0 {
+            alloc g := str.lower(it.group)
+            alloc any := false
+            for f in q.features {
+                f := str.lower(f)
+                if g == "features/" + f or g[:length(f) + 1] == f + "/" or g == f or g[-1 - length(f):] == "/" + f { any := true }
+            }
+            if not any { return false }
+        }
+        return true
+    }
+    proc is_modified(id: String, layer: String, language: String): Bool {
+        return self.settings.own(id, layer, language) != store.MISSING
+    }
+
+    # {query, items: those that fit, the best first, language}
+    proc find(query: String, layer: String := "user"): Dict {
+        alloc q := parse(query)
+        alloc fit := [it for id, it in self.items if self.passes(it, q, layer)]
+        fit := order.sorted(fit, proc(a, b) { return a.order - b.order })
+        if q.text == "" { return {query: q, items: fit} }
+        q.low := str.lower(q.text)
+        q.words := dict_keys({w: true for w in str.split(q.low, " ") if w != ""})
+        q.letters := letters(q.low)
+        alloc hits := []
+        alloc most := 0
+        alloc exact := false
+        for it2 in fit {
+            alloc h := it2.hit(q, (it2.how.enum ?? none) == none ? self.settings.get(it2.id) : none)
+            if h[0] == 0 { continue }
+            append(hits, [it2, h[0], h[1]])
+            alloc name := h[0] == 256 ? 0 : (has_bit(h[0], 8) ? h[0] - 8 : h[0])
+            if name > most { most := name }
+            if h[0] == 256 { exact := true }
+        }
+        # only those that share a kind of hit in the name with the best one count, and those whose description fits
+        alloc tops := [bit for bit in [128, 64, 32, 16, 4] if has_bit(most, bit)]
+        alloc kept := [x for x in hits if x[1] == 256 or has_bit(x[1], 8) or length([t for t in tops if has_bit(x[1], t)]) > 0]
+        kept := order.sorted(kept, proc(a, b) {
+            if a[1] != b[1] { return b[1] - a[1] }
+            if (has_bit(a[1], 16) or has_bit(a[1], 32)) and a[2] != b[2] { return b[2] - a[2] }
+            return a[0].order - b[0].order
+        })
+        alloc out := [x[0] for x in kept]
+        if not exact { for s in self.close_to(q.text, fit) { if not (s.id in [o.id for o in out]) { append(out, s) } } }
+        return {query: q, items: out}
+    }
+    # Up to five whose names and descriptions say much the same.
+    proc close_to(text: String, among: List): List {
+        if self.alike == none {
+            self.near := [it for id, it in self.items]
+            self.alike := similar.Similar([[n, f"Setting Id: {it.id}\nLabel: {it.spelled}\nDescription: {it.about()}\n"] for n, it in self.near])
+        }
+        alloc ok := {}
+        for a in among { ok[a.id] := true }
+        return [self.near[h[0]] for h in self.alike.find(text, 0.7, 5, 50) if has_key(ok, self.near[h[0]].id)]
+    }
+}
+
+proc has_bit(n: Int, bit: Int): Bool { return n // bit % 2 == 1 }
+# A test for "editor.*suggest*": only the star means something, and it means anything. Small letters.
+proc globs_of(pattern: String): Proc {
+    alloc parts := str.split(str.lower(pattern), "*")
+    if length(parts) == 1 { return proc(s) { return s == parts[0] } }
+    alloc first := parts[0]
+    alloc last := parts[-1]
+    if length(parts) == 2 { return proc(s) { return length(s) >= length(first) + length(last) and s[:length(first)] == first and (last == "" or s[0 - length(last):] == last) } }
+    return proc(s) {
+        if s[:length(first)] != first { return false }
+        alloc at := length(first)
+        for p in parts[1:-1] {
+            alloc k := str_find(s[at:], p)
+            if k < 0 { return false }
+            at += k + length(p)
+        }
+        return last == "" or length(s) - at >= length(last) and s[0 - length(last):] == last
+    }
+}

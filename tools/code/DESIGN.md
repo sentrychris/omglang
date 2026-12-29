@@ -51,6 +51,11 @@ The head of each file says how it is used. In short:
 - `settings`: `define(id, {type, default, description, enum, ...})` as in an extension's `contributes.configuration`, `get(id)`,
   `get_for(id, language)`, `set(id, value, layer, language)`, `on_change` with `e.affects(id)`. Define a setting before it is read; read it when it is
   used, or follow `on_change`.
+  All that is defined is in the settings page by itself, in VS Code's groups (`settings_model.omg`): `scope: "application"` for what is not
+  taken from a folder, `"language-overridable"` for what can stand in `"[python]"`, `section` for the group of what VS Code does not have. In a
+  description, `` `#editor.fontSize#` `` is a link. `inspect(id, language)` says which file a value comes from.
+- Widgets for pages: `tool.Tool` (an icon to push), `tool.Push` (a button), `tool.Box` (on or off), `choose.Choose` (one of several, with a
+  description for each), `prose.Prose` (short Markdown with links), `input.Input`. A widget with `copy_text()` is what Copy copies.
 - `menus`: `add(menu, {command, group, when})`, menus named as in VS Code.
 - `views`: `add_container`, `add`, `show(id, focus)`, `badge(container, n, tip)`.
 - `editors` (`work/groups.omg`): `open(uri or Page, {preview, side, selection, focus, group})`, `register(kind, ...)`, `active`, `editor()`, `on_active`.

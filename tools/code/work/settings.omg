@@ -10,6 +10,12 @@
 #     settings.get("editor.fontSize")
 #     settings.get_for("editor.tabSize", model.language)
 #     settings.on_change.on(proc(e) { if e.affects("editor") { ... } })
+#     settings.set("editor.fontSize", 16, "user", "")       # none takes it out of the file. Gives "", or why it cannot be written
+#
+# What define() takes is what a package.json of VS Code has in "contributes.configuration": type (or a list of them), default, description or
+# markdownDescription, enum with enumDescriptions and enumItemLabels, minimum, maximum, pattern, items, properties, additionalProperties, order,
+# tags, deprecationMessage, scope: "application" and "machine" are not taken from a folder's file ("window" and "resource" are, and
+# "language-overridable" says that it can be in "[python]"). Also format: "color-hex", "multiline"; section: the group in the settings page.
 
 import "std/path" as path
 import "../base/event.omg" as event
@@ -20,16 +26,23 @@ class Settings {
     alloc layers := {}                 # "user", "workspace" -> {file, text, value, errors, time}; more ones count more, in the order of ORDER
     alloc made := {}                   # what get() has worked out: id -> value
 
-    proc init() { self.on_change := event.Event() }        # {ids: [...], affects: proc(id) -> Bool}
+    proc init() {
+        self.on_change := event.Event()        # {ids: [...], affects: proc(id) -> Bool}
+        self.on_define := event.Event()        # the id of one that came or went, for the settings page
+        self.on_error := event.Event()         # {layer, text, file}: something could not be written
+    }
 
     proc define(id: String, how: Dict) {
-        self.known[id] := {type: "string", default: none, description: "", **how}
+        self.known[id] := {type: has_key(how, "anyOf") or has_key(how, "enum") ? none : "string", default: none, description: "", **how}
+        if self.known[id].type == none { dict_delete(self.known[id], "type") }
         self.made := {}
+        self.on_define.fire(id)
         return none
     }
     proc forget(id: String) {
         dict_delete(self.known, id)
         self.made := {}
+        self.on_define.fire(id)
         return none
     }
     # Another default than the program's own, for one language when it is not "": what an extension or a language says.
@@ -46,9 +59,10 @@ class Settings {
         return none
     }
 
-    # Which file a layer is in; it is read now.
+    # Which file a layer is in ("" for none); it is read now.
     proc use_file(layer: String, file: String) {
-        self.layers[layer] := {file: file, text: "", value: {}, errors: [], time: -1}
+        alloc was := has_key(self.layers, layer) ? self.layers[layer].value : {}
+        self.layers[layer] := {file: file, text: "", value: was, languages: {}, errors: [], time: -1}
         return self.reload(layer)
     }
     proc drop_file(layer: String) {
@@ -63,12 +77,16 @@ class Settings {
     # Read it again if it has changed.
     proc reload(layer: String) {
         alloc l := self.layers[layer]
-        alloc time := file_exists(l.file) ? file_mtime(l.file) : 0
+        alloc time := l.file != "" and file_exists(l.file) ? file_mtime(l.file) : 0
         if time == l.time { return none }
         l.time := time
         alloc text := ""
         if time > 0 { try { text := read_file(l.file) } except { return none } }
         return self.take(layer, text)
+    }
+    proc reload_all() {
+        for layer in dict_keys(self.layers) { self.reload(layer) }
+        return none
     }
     # The text of a layer, from its file or from an editor that has saved it.
     proc take(layer: String, text: String) {
@@ -76,16 +94,21 @@ class Settings {
         alloc r := jsonc.read(text)
         alloc was := l.value
         l.text := text
-        l.errors := r.errors
+        l.errors := length(string_bytes(text)) == 0 or is_blank(text) ? [] : r.errors
         l.value := type_of(r.value) == 6 ? r.value : {}
+        l.languages := {}
+        for k, v in l.value {
+            if k[:1] == "[" and type_of(v) == 6 { for name in languages_of(k) { l.languages[name] := deep({}, l.languages[name] ?? {}, v) } }
+        }
         self.made := {}
         return self.tell(differing(was, l.value))
     }
+    # e.affects("editor") is true for "editor" and all that is in it.
     proc tell(ids: [String]) {
         if length(ids) == 0 { return none }
         self.on_change.fire({ids: ids, affects: proc(id) {
             alloc n := length(id)
-            for i in ids { if i == id or i[:n + 1] == id + "." or i[:1] == "[" { return true } }
+            for i in ids { if i == id or i[:n + 1] == id + "." or id[:length(i) + 1] == i + "." { return true } }
             return false
         }})
         return none
@@ -106,43 +129,131 @@ class Settings {
     }
     proc look_up(id, language) {
         alloc found := self.known[id] ?? none
-        alloc v := found == none ? none : found.default
-        if has_key(self.others, "") { v := self.others[""][id] ?? v }
-        if language != "" and has_key(self.others, language) { v := self.others[language][id] ?? v }
-        for pass in language == "" ? [""] : ["", f"[{language}]"] {
+        alloc v := self.default_of(id, language)
+        for pass in language == "" ? [""] : ["", language] {
             for layer in ORDER {
-                if not has_key(self.layers, layer) { continue }
-                alloc d := self.layers[layer].value
-                if pass != "" { d := d[pass] ?? {} }
-                if type_of(d) != 6 or not has_key(d, id) { continue }
-                alloc mine := d[id]
+                alloc mine := self.own(id, layer, pass)
+                if mine == MISSING { continue }
                 # objects are put together, all else is replaced
-                v := type_of(v) == 6 and type_of(mine) == 6 ? {**v, **mine} : (fits(found, mine) ? mine : v)
+                v := type_of(v) == 6 and type_of(mine) == 6 ? deep({}, v, mine) : (fits(found, mine) ? mine : v)
             }
         }
         return v
     }
+    # What counts when nobody has chosen anything: the program's, or that of an extension.
+    proc default_of(id: String, language: String) {
+        alloc found := self.known[id] ?? none
+        alloc v := found == none ? none : found.default
+        for pass in language == "" ? [""] : ["", language] {
+            if has_key(self.others, pass) and has_key(self.others[pass], id) {
+                alloc o := self.others[pass][id]
+                v := type_of(v) == 6 and type_of(o) == 6 ? deep({}, v, o) : o
+            }
+        }
+        return v
+    }
+    # What is written in the file of a layer, or MISSING.
+    proc own(id: String, layer: String, language: String) {
+        if not has_key(self.layers, layer) { return MISSING }
+        if layer in ["workspace", "folder"] and not self.is_for_folders(id) { return MISSING }
+        alloc l := self.layers[layer]
+        return written(language == "" ? l.value : (l.languages[language] ?? {}), id)
+    }
+    proc is_for_folders(id: String): Bool { return not has_key(self.known, id) or (self.known[id].scope ?? "window") not in ["application", "machine", "application-machine"] }
     # Where a value comes from: "default", or the layer.
     proc source(id: String): String {
         alloc out := "default"
-        for layer in ORDER { if has_key(self.layers, layer) and has_key(self.layers[layer].value, id) { out := layer } }
+        for layer in ORDER { if self.own(id, layer, "") != MISSING { out := layer } }
+        return out
+    }
+    # All about one: {value, default, user, workspace, folder, memory: only those that are written, languages: [names], source}.
+    proc inspect(id: String, language: String := ""): Dict {
+        alloc out := {value: language == "" ? self.get(id) : self.get_for(id, language), default: self.default_of(id, language), languages: [], source: "default"}
+        for layer in ORDER {
+            alloc mine := self.own(id, layer, language)
+            if mine != MISSING {
+                out[layer] := mine
+                out.source := layer
+            }
+            if has_key(self.layers, layer) { for name, d in self.layers[layer].languages { if written(d, id) != MISSING and name not in out.languages { append(out.languages, name) } } }
+        }
         return out
     }
 
-    # Write a value into a file, or with none take it out. language: "" for all.
-    proc set(id: String, value, layer: String, language: String) {
+    # Write a value into a file, or with none take it out. language: "" for all. Gives "", or what is in the way.
+    proc set(id: String, value, layer: String, language: String): String {
+        if not has_key(self.layers, layer) { return self.fail(layer, "There is no folder open to write settings for.") }
         alloc l := self.layers[layer]
         self.reload(layer)
-        alloc text := jsonc.set(l.text, language == "" ? [id] : [f"[{language}]", id], value)
-        if l.file != "" {
-            make_dir(path.dirname(l.file))
-            alloc h := file_open(l.file + ".new", "w")
-            try { file_write(h, text) } finally { file_close(h) }
-            file_rename(l.file + ".new", l.file)
-            l.time := file_mtime(l.file)
+        if length(l.errors) > 0 { return self.fail(layer, f"The {layer} settings cannot be written because their file has errors. Open it and put them right, then try again.") }
+        if self.guard != none {
+            alloc bad := self.guard(l.file)
+            if bad != "" { return self.fail(layer, bad) }
         }
-        return self.take(layer, text)
+        alloc keys := [id]
+        if language != "" {
+            keys := [f"[{language}]", id]
+            # it may stand in "[a][b]"
+            for k, v in l.value { if k[:1] == "[" and not has_key(l.value, keys[0]) and language in languages_of(k) and type_of(v) == 6 and has_key(v, id) { keys := [k, id] } }
+        }
+        alloc text := jsonc.set(l.text, keys, value)
+        # an empty "[python]" is of no use
+        if value == none and language != "" {
+            alloc left := jsonc.read(text).value
+            if type_of(left) == 6 and type_of(left[keys[0]] ?? none) == 6 and length(left[keys[0]]) == 0 { text := jsonc.set(text, [keys[0]], none) }
+        }
+        if l.file != "" {
+            try {
+                make_dir(path.dirname(l.file))
+                alloc h := file_open(l.file + ".new", "w")
+                try { file_write(h, text) } finally { file_close(h) }
+                file_rename(l.file + ".new", l.file)
+                l.time := file_mtime(l.file)
+            } except err { return self.fail(layer, f"The {layer} settings cannot be written: {err}") }
+        }
+        self.take(layer, text)
+        return ""
     }
+    alloc guard := none                # proc(file) -> "" or why it must not be written now
+    proc fail(layer, says) {
+        self.on_error.fire({layer: layer, text: says, file: has_key(self.layers, layer) ? self.layers[layer].file : ""})
+        return says
+    }
+}
+
+alloc MISSING := {missing: "there is none"}
+# The value with that name in an object: "editor.fontSize", or "fontSize" in "editor".
+proc written(d: Dict, id: String) {
+    if has_key(d, id) { return d[id] }
+    alloc at := str_find(id, ".")
+    loop at > 0 {
+        alloc first := id[:at]
+        if has_key(d, first) and type_of(d[first]) == 6 {
+            alloc inner := written(d[first], id[at + 1:])
+            if inner != MISSING { return inner }
+        }
+        at := str_find(id, ".", at + 1)
+    }
+    return MISSING
+}
+# "[javascript][typescript]" -> ["javascript", "typescript"]
+proc languages_of(key: String): [String] {
+    alloc out := []
+    alloc word := ""
+    for c in key {
+        if c == "[" { word := "" } elif c == "]" { append(out, word) } else { word += c }
+    }
+    return out
+}
+# Objects put together, the last one counts most, also in what is inside of them.
+proc deep(out: Dict, one: Dict, other: Dict): Dict {
+    for k, v in one { out[k] := v }
+    for k2, w in other { out[k2] := type_of(w) == 6 and type_of(out[k2] ?? none) == 6 ? deep({}, out[k2], w) : w }
+    return out
+}
+proc is_blank(text: String): Bool {
+    for b in string_bytes(text) { if b > 32 { return false } }
+    return true
 }
 
 alloc ORDER := ["user", "workspace", "folder", "memory"]      # "memory" is of this window only
@@ -150,18 +261,30 @@ alloc ORDER := ["user", "workspace", "folder", "memory"]      # "memory" is of t
 # Does a value have the kind that the setting wants? What does not is passed over.
 proc fits(how: Dict?, v): Bool {
     if how == none or v == none { return true }
+    alloc ways := how.anyOf ?? how.oneOf ?? none
+    if ways != none {
+        for w in ways { if fits(w, v) { return true } }
+        return false
+    }
+    if not has_key(how, "type") { return not has_key(how, "enum") or v in how.enum }
     alloc types := type_of(how.type) == 5 ? how.type : [how.type]
     alloc k := type_of(v)
     for t in types {
         if t == "boolean" and k == 1 or t in ["number", "integer"] and (k == 2 or k == 3) or t == "string" and k == 4 or t == "array" and k == 5 or t == "object" and k == 6 or t == "null" and k == 0 {
-            if has_key(how, "enum") and k == 4 and not (v in how.enum) { return false }
+            if has_key(how, "enum") and k == 4 and how.enum != none and not (v in how.enum) { return false }
             return true
         }
     }
     return false
 }
+# The names of what is not the same; of what is in "[python]" those in there.
 proc differing(a: Dict, b: Dict): [String] {
-    alloc out := [k for k, v in a if not has_key(b, k) or b[k] != v]
-    for k2, _ in b { if not has_key(a, k2) { append(out, k2) } }
+    alloc out := []
+    proc other(k, v, w) {
+        if k[:1] == "[" { for id in differing(type_of(v) == 6 ? v : {}, type_of(w) == 6 ? w : {}) { append(out, id) } }
+        return append(out, k)
+    }
+    for k, v in a { if not has_key(b, k) or b[k] != v { other(k, v, b[k] ?? none) } }
+    for k2, w2 in b { if not has_key(a, k2) { other(k2, none, w2) } }
     return out
 }
