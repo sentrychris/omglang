@@ -443,8 +443,8 @@ For the ~4,600-line `compiler.omg`:
 
 And for the whole toolchain, `omg --build src/omg.omg`: about 1.4
 seconds (of which `.omg` → `.omgb` takes ~0.1 s after the ~11× speedup
-from the linear-time bytecode writer), against more than two minutes
-through C. Most of the 0.2 s floor of a small build is compiling the
+from the linear-time bytecode writer), against a minute and a half
+through C on four processors. Most of the 0.2 s floor of a small build is compiling the
 runtime's source, which happens every time.
 
 ## Why bytecode at all?
