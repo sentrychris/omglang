@@ -45,7 +45,7 @@ stay as they were, and a formula in a `.csv` file is a text. A link opens after 
 
 ## Consequences
 
-- Charts, pictures, pivot tables and looks that depend on values are lost when a book is saved. That is said, but not
+- Charts, pictures, pivot tables and rules for what can be typed are lost when a book is saved. That is said, but not
   prevented.
 - 497 functions are ours to keep right. A mistake in one of them is a wrong number in somebody's table, so a new one needs
   answers from another program or from mathematics.

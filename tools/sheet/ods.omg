@@ -26,6 +26,8 @@ import "grid.omg" as grid
 import "loading.omg" as loading
 import "looks.omg" as looks
 import "ods_formats.omg" as formats
+import "ods_rules.omg" as ods_rules
+import "rules.omg" as rules
 import "running.omg" as running
 import "strange.omg" as strange
 import "values.omg" as v
@@ -120,6 +122,8 @@ class Reading {
         self.missing := missing              # sheets that formulas want and the file has not
         self.faces := {}
         self.styles := {}                    # "table-cell\nce1" -> {parent, own, code, page, ...}
+        self.called := {}                    # what people see as the name of a style -> its name
+        self.mapped := {}                    # number of a look -> the conditions in its style
         self.formats := {}
         self.usual := {}                     # what cells look like that say nothing
         self.known := {}                     # name of a look of cells -> its number
@@ -158,6 +162,7 @@ class Reading {
                 style.common := common
                 append(new, [style, note(e, "style:data-style-name", none)])
                 self.styles[note(e, "style:family", "") + "\n" + name] := style
+                if has_key(e.notes, "style:display-name") { self.called[e.notes["style:display-name"]] := name }
             }
         }
         # names of formats mean those that stand beside them
@@ -170,11 +175,11 @@ class Reading {
         return none
     }
     proc style(e) {
-        alloc out := {parent: note(e, "style:parent-style-name", none), own: none, code: none, common: false, page: note(e, "style:master-page-name", none), wide: none, high: none, auto: false, breaks: false, notes: {}, maps: false}
+        alloc out := {parent: note(e, "style:parent-style-name", none), own: none, code: none, common: false, page: note(e, "style:master-page-name", none), wide: none, high: none, auto: false, breaks: false, notes: {}, maps: []}
         match note(e, "style:family", "") {
             case "table-cell" {
                 out.own := self.own_look(e)
-                out.maps := length(xml.all(e, "style:map")) > 0
+                out.maps := xml.all(e, "style:map")
             }
             case "text", "paragraph" { out.own := self.own_look(e) }
             case "table-column" {
@@ -289,7 +294,7 @@ class Reading {
         alloc out := s.parent == none ? {**self.usual} : self.merged(s.parent, deep + 1)
         for k, x in s.own { out[k] := x }
         if s.code != none { out.code := s.code }
-        if s.maps { out.maps := true }
+        if length(s.maps) > 0 { out.maps := s.maps }
         if s.common and name != "Default" { out.named := true }
         return out
     }
@@ -299,7 +304,6 @@ class Reading {
         alloc l := self.merged(name)
         proc get(k, other) { return has_key(l, k) and l[k] != none ? l[k] : other }
         if get("named", false) { self.lost("styles") }
-        if get("maps", false) { self.lost("conditions") }
         if get("odd", false) { self.lost("letters") }
         alloc across := get("again", false) ? "fill" : (get("fixed", true) ? get("aligned", none) : none)
         alloc look := looks.with(l, {across: across, turned: get("stacked", false) ? "stacked" : get("turned", 0)})
@@ -307,9 +311,35 @@ class Reading {
         if has_key(look, "size") and look.size == self.w.size { dict_delete(look, "size") }
         # an indent only means something at a side
         if has_key(look, "indent") and not (across in ["left", "right", "spread"]) { dict_delete(look, "indent") }
-        self.known[name] := looks.number(self.b, look)
+        alloc maps := get("maps", none)
+        if maps == none { self.known[name] := looks.number(self.b, look) } else {
+            # a number of its own, by which its cells are found again
+            self.known[name] := length(self.b.looks)
+            append(self.b.looks, look)
+            self.mapped[self.known[name]] := maps
+        }
         return self.known[name]
     }
+    # What a style changes where a condition holds: all that it says, but not what every cell has.
+    proc change(name) {
+        if has_key(self.called, name) { name := self.called[name] }
+        alloc l := {}
+        alloc deep := 0
+        loop name != none and name != "Default" and has_key(self.styles, "table-cell\n" + name) and deep < 50 {
+            alloc s := self.styles["table-cell\n" + name]
+            alloc own := {**s.own}
+            if s.code != none { own.code := s.code }
+            l := {**own, **l}
+            name := s.parent
+            deep += 1
+        }
+        alloc out := {}
+        for k in looks.NAMES { if has_key(l, k) { out[k] := l[k] } }
+        if has_key(l, "again") and l.again { out.across := "fill" } elif has_key(l, "aligned") and (not has_key(l, "fixed") or l.fixed) { out.across := l.aligned }
+        if has_key(l, "stacked") and l.stacked { out.turned := "stacked" }
+        return out
+    }
+    proc color(s) { return s == "" ? none : color_in(s) }
     # The same look with another format.
     proc with_code(look, code) {
         alloc key := f"{look} {code}"
@@ -372,6 +402,7 @@ class Reading {
         alloc deep := r.deep
         about.heights := {}
         about.hidden_rows := {}
+        alloc by_value := none
         loop true {
             alloc k := r.next()
             if r.deep < deep { break }
@@ -412,7 +443,7 @@ class Reading {
                     r.skip()
                 }
                 case "office:forms" { if length(r.tree().kids) > 0 { self.lost("objects") } }
-                case "calcext:conditional-formats" { if length(r.tree().kids) > 0 { self.lost("conditions") } }
+                case "calcext:conditional-formats" { by_value := r.tree() }
                 case "calcext:sparkline-groups" {
                     self.lost("charts")
                     r.skip()
@@ -436,8 +467,39 @@ class Reading {
         }
         self.columns(about, columns)
         self.looks_of(id, about, columns, rows)
+        if by_value != none { about.rules := ods_rules.read(self, by_value) } elif length(self.mapped) > 0 { about.rules := ods_rules.read_maps(self, self.with_maps(columns, rows)) }
         for m in about.merges { self.frame(id, about, m) }
         return none
+    }
+    # The cells whose style has conditions: [[areas, conditions], ...].
+    proc with_maps(columns, rows) {
+        alloc cells := {}
+        proc put(look, a) {
+            if not has_key(self.mapped, look) { return none }
+            alloc key := f"{look}"
+            if not has_key(cells, key) { cells[key] := [] }
+            if a[3] >= RIGHT { a[3] := RIGHT - 1 }
+            alloc list := cells[key]
+            # the same cells in the next row
+            for i in 1..=4 {
+                if i > length(list) { break }
+                alloc last := list[0 - i]
+                if last[2] + 1 == a[0] and last[1] == a[1] and last[3] == a[3] {
+                    last[2] := a[2]
+                    return none
+                }
+            }
+            return append(list, a)
+        }
+        for [row, many, look, runs, _] in rows {
+            alloc at := 0
+            for [from, n, own] in [*runs, [RIGHT, 0, 0]] {
+                if from > at { if look >= 0 { put(look, [row, at, row + many - 1, from - 1]) } else { for [c0, wide, _2, base, _3, _4] in columns { if c0 < from and c0 + wide > at { put(base, [row, c0 > at ? c0 : at, row + many - 1, (c0 + wide < from ? c0 + wide : from) - 1]) } } } }
+                if n > 0 { put(own, [row, from, row + many - 1, from + n - 1]) }
+                at := from + n
+            }
+        }
+        return [[length(cells[key]) > 400 ? cells[key][:400] : rules.joined(cells[key]), self.mapped[int(key)]] for key in dict_keys(cells)]
     }
     # The lines around a merged area are those of its first cell in .ods files, and here, as in
     # .xlsx files, those of the cells along its sides.
