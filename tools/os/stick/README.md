@@ -21,7 +21,7 @@ It has started on [one real computer](../../../docs/handoff/disks-and-devices.md
 | --- | --- |
 | `EFI\BOOT\BOOTX64.EFI` | the kernel and its loader, [`../efi/loader.omg`](../efi/loader.omg) with [`stick.omg`](../efi/stick.omg) |
 | `OMGOS\SYSTEM.BIN` | the disk of the system, packed in pieces of 4 MiB ([`pack.omg`](pack.omg)) |
-| `OMGOS\OPTIONS.TXT` | not there by itself: words for the [kernel's command line](../README.md#kernel-command-line) |
+| `OMGOS\OPTIONS.TXT` | not there by itself: words for the [kernel's command line](../README.md#kernel-command-line), such as `idle=hlt` if the computer stands still now and then |
 | `README.TXT` | for people |
 | `REPORT\NNN\` | one folder for each try |
 
@@ -33,7 +33,7 @@ It has started on [one real computer](../../../docs/handoff/disks-and-devices.md
 2. A log of the try before may still be in memory, if the computer was started again without
    having been switched off. It goes into the folder of that try, as `LAST-LOG.TXT`.
 3. A menu: start; start with as little as possible (`cpus=1 disks=off net=off sound=off
-   selftest=none`); or do not start. After 10 seconds it takes the first, or the second if the
+   idle=hlt selftest=none`); or do not start. After 10 seconds it takes the first, or the second if the
    last try did not get as far as the desktop. After two of those in a row it does not start
    by itself.
 4. `SYSTEM.BIN` is unpacked into memory, and each piece checked.
@@ -54,7 +54,7 @@ the stick a second later:
 | `3-WORKS.TXT` | only when the desktop came up |
 | `4-FOUND.TXT` | what the system knows about the computer ([`found.omg`](found.omg)) |
 | `5-ANSWERS.TXT` | what somebody said in the window. It is there as soon as the window is |
-| `6-LIFE.TXT` | a line a minute, and one for each thing that comes, goes or changes |
+| `6-LIFE.TXT` | a line a minute, one about what the processor did in that minute (how warm, how fast, how much of the time asleep, how many watts, and what the battery gives), and one for each thing that comes, goes or changes |
 | `LOGS\` | what the services said |
 
 There are no serial numbers in it, no license keys, no names of volumes or files on the
