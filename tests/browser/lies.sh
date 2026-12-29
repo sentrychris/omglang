@@ -38,6 +38,7 @@ assert_eq "... not even a page that is one, when it is not a picture or the like
     /^data/s/this file .* of {/scripts have no way to the files of this computer {/' $BR_LIES/files.expected)" "$(br_lies "$BR_W/files.html" | sed "s|$br_c|/etc/passwd|")"
 curl -s -m 5 "$BR_AT/heard" > /dev/null 2>&1
 assert_eq "it hears nothing from another site that this does not want, and cannot ask as somebody else" "$(cat $BR_LIES/others.expected)" "$(br_lies http://one.test/page/lies/others.html)"
+assert_eq "a page in a frame has a say about itself and its own frames, and about nothing else in the window" "$(cat $BR_LIES/frames.expected)" "$(br_lies http://one.test/page/lies/frames.html)"
 assert_eq "it cannot call itself another site, and leads only where a link could" "$(cat $BR_LIES/moves.expected)" "$(br_lies http://one.test/page/lies/moves.html)"
 
 # `br_lie STEPS`: what the browser says first about a page that has just these
@@ -71,7 +72,7 @@ assert_eq "a page that ends itself is loaded again for whoever asked for it, not
 GET one.test/say/x Referer=http://two.test/
 GET one.test/say/x Referer=http://two.test/" "$(curl -s -m 5 "$BR_AT/heard" 2>&1 | tr -d '\r')"
 assert_eq "what looks right but is anything at all does no harm" "said all of it said all of it said all of it" \
-    "$(echo $(for br_c in 1 2 3; do br_lies "http://one.test/say/x?h=$(br_quoted "Content-Type: text/html")&b=$(br_quoted "[[\"any\", $br_c, 1500]]")" | head -n 1; done))"
+    "$(echo $(for br_c in 1 2 3; do br_lies "http://one.test/say/x?h=$(br_quoted "Content-Type: text/html")&b=$(br_quoted "[[\"any\", $br_c, 1500]]")" | grep -m 1 "^said all"; done))"
 
 if declare -F br_at_window > /dev/null; then
     printf '#!/bin/sh\nexec "%s" --profile "%s" --proxy 127.0.0.1:%s "$@"\n' "$BR_W/liar" "$BR_W/lying-kept" "$BR_PORT" > "$BR_W/lying"
@@ -89,5 +90,14 @@ a page cannot lead elsewhere when the user goes somewhere
 http://one.test/page/lies/steps.html
 going back leads to the address that was there before
 and an answer that never comes takes nobody away from there, nor one that leads elsewhere
-a page that ends itself does not take the place of another one in the history" "$(br_at_window lying lying)"
+a page that ends itself does not take the place of another one in the history
+http://one.test/page/lies/steps.html
+a frame that the user has not touched gets no key, no window and no clipboard
+given
+after a click there it does
+when the user has clicked elsewhere it cannot take the keys back
+Finished: 1098x731 at 0,0 front
+http://two.test/say/popup: 1098x731 at 1,28
+Clicked: 1098x731 at 0,0
+it got the click once, although the page around has passed it on three times" "$(br_at_window lying lying)"
 fi
