@@ -1,0 +1,235 @@
+;;;omg
+
+# tests/foreign/ext4_test.omg
+#
+# Changes an ext4, ext3 or ext2 at random (changes.omg), and Linux' own e2fsck says whether the disk
+# is as it should be.
+#
+#     ext4_test random DISK SEED ROUNDS     on a file with such a filesystem, which is changed
+#     ext4_test hurt DISK SEED ROUNDS       changes it ROUNDS times, each time with other bytes in it damaged
+#     ext4_test crash DISK SEED ROUNDS TIMES [keep]
+#                                           makes ROUNDS changes in memory and lets the power fail TIMES times
+#                                           somewhere in them. The files are DISK.1 and so on, and with "keep"
+#                                           DISK.1.was is as the disk was then.
+#     ext4_test tree DISK                   every file with its size and a sum of its contents
+#     ext4_test same DISK PATH DIR          whether what is at PATH on it is as in an ordinary directory
+
+import "../../tools/os/foreign/disk.omg" as disk
+import "../../tools/os/foreign/ext4.omg" as ext4
+import "../../tools/os/foreign/ext4_files.omg" as files
+import "../../tools/os/foreign/ext4_write.omg" as writing
+import "changes.omg" as changes
+import "std/process" as process
+import "std/str" as str
+
+proc opened(path) { return disk.open_both(file_open(path, "rb"), file_open(path, "rb+"), disk.size_of(path)) }
+
+# What e2fsck finds, where there is one: Windows and macOS have none.
+alloc st := {has: none}
+proc wrong_on(path) {
+    if st.has == none { try { st.has := process.run(["e2fsck", "-V"], {}).code == 0 } except e { st.has := false } }
+    if not st.has { return [] }
+    alloc r := process.run(["e2fsck", "-fn", path], {})
+    return r.code == 0 ? [] : [l for l in str.split(r.stdout + r.stderr, "\n") if l != ""]
+}
+
+alloc how := {
+    own: ["lost+found"],
+    open: proc(path, to_write) { return to_write ? writing.open(opened(path)) : ext4.open(disk.open_file(path)) },
+    on: writing.open,
+    make: proc(fs, dir, name, is_dir) { return fs.make(dir, name, is_dir ? files.DIR : files.FILE, is_dir ? 0o755 : 0o644, none, none) },
+    set_time: proc(fs, nr, t) {
+        fs.set(nr, {mtime: t})
+        # The oldest form has only seconds.
+        return fs.inode_size > 128 ? t : t // 1_000_000_000 * 1_000_000_000
+    },
+    twin: proc(fs, names, name) { return name in names ? name : none },
+    begin: wrong_on,
+    check: wrong_on,
+    # The first blocks, and where directories and trees of extents are.
+    places: proc(whole, at) {
+        return at < 65536 or whole[at] == 0x0A and whole[at + 1] == 0xF3 or disk.u16(whole, at + 4) == 12 and whole[at + 8] == 46
+    }
+}
+
+# --- the power fails --------------------------------------------------------------------------------------
+
+# What was written to the disk, in this order: [where, bytes, what was there before], "sync" when all before it
+# has arrived, and "commit" when a commit was over.
+alloc events := []
+
+class Watched extends writing.Writer {
+    proc commit() {
+        super.commit()
+        append(events, "commit")
+        return none
+    }
+}
+
+proc disk_in(b, seen) {
+    alloc d := disk.Disk(proc(at, n) { return b[at:at + n] }, length(b))
+    d.put := proc(at, p) {
+        if seen { append(events, [at, p[:]]) }
+        return bytes_copy(p, 0, b, at, length(p))
+    }
+    d.settle := proc() {
+        if seen { append(events, "sync") }
+        return none
+    }
+    return d
+}
+
+# All that is on a disk, by path.
+proc all_on(fs) {
+    alloc [out, dirs] := [{}, [[fs.root, "/"]]]
+    loop length(dirs) > 0 {
+        alloc [nr, path] := list_pop(dirs)
+        for [name, child, kind] in fs.list(nr) {
+            alloc i := fs.info(child)
+            out[path + name] := {kind: i.kind, size: i.size, links: i.links, mode: i.mode, mtime: i.mtime, data: i.kind == "file" ? fs.read(child, 0, i.size) : none}
+            if i.kind == "dir" { append(dirs, [child, f"{path}{name}/"]) }
+        }
+    }
+    return out
+}
+# What is not as in `want`. Contents only count where they were the same in `other`, because they are written
+# without waiting for anything.
+proc different(has, want, other) {
+    for path in has { if not (path in want) { return f"{path} should not be there" } }
+    for path, w in want {
+        if not (path in has) { return f"{path} is missing" }
+        alloc h := has[path]
+        for key in ["kind", "size", "links", "mode", "mtime"] { if h[key] != w[key] { return f"{path} has {key} {h[key]} and not {w[key]}" } }
+        if h.data != w.data and path in other and other[path].data == w.data { return f"{path} has something else in it" }
+    }
+    return ""
+}
+proc is_one_of(has, a, b) {
+    alloc first := different(has, a, b)
+    if first == "" { return none }
+    alloc second := different(has, b, a)
+    if second != "" { panic(f"neither as before ({first}) nor as after ({second})") }
+    return none
+}
+
+proc e2fsck(path, options) {
+    alloc r := process.run(["e2fsck", *options, path], {})
+    return {code: r.code, text: r.stdout + r.stderr}
+}
+
+proc load(path) {
+    alloc h := file_open(path, "rb")
+    alloc b := file_read(h)
+    file_close(h)
+    return b
+}
+proc save(path, b) {
+    alloc h := file_open(path, "wb")
+    file_write(h, b)
+    return file_close(h)
+}
+
+proc crash(path, seed, rounds, times, keep) {
+    changes.dice.n := seed * 7919 + 1
+    alloc start := load(path)
+    alloc fs := Watched(disk_in(start[:], true))
+    if fs.why_not() != none { panic(f"it cannot be changed: {fs.why_not()}") }
+    # With little room for changes, a large one is on the disk in several steps.
+    if seed % 2 == 1 { fs.most := 40 }
+    alloc has_journal := fs.log != none
+    alloc world := changes.World(how, fs)
+    for i in 0..rounds {
+        world.turn()
+        if changes.roll(6) == 0 { if changes.roll(2) == 0 { fs.keep() } else { fs.settle() } }
+    }
+    fs.settle()
+    # The states that the disk had when a commit was over.
+    alloc [states, now] := [[all_on(ext4.open(disk_in(start, false)))], start[:]]
+    for e in events {
+        if type_of(e) != 4 { bytes_copy(e[1], 0, now, e[0], length(e[1])) } elif e == "commit" { append(states, all_on(ext4.open(disk_in(now, false)))) }
+    }
+    alloc [replayed, orphans, checked, waiting] := [0, 0, 0, []]
+    for i in 1..length(events) { if events[i] == "sync" and type_of(events[i - 1]) != 4 { append(waiting, i) } }
+    for t in 0..times {
+        # Up to event `end`: what was written before the last "sync" is there, and of the rest some.
+        # Half of the time that is right before a "sync", when the most is on its way.
+        alloc end := changes.roll(2) == 0 ? changes.roll(length(events)) : waiting[changes.roll(length(waiting))]
+        alloc [last, done] := [0, 0]
+        for i in 0..end { if type_of(events[i]) == 4 { if events[i] == "sync" { last := i } else { done += 1 } } }
+        alloc [b, likely] := [start[:], changes.roll(5)]
+        for i in 0..end {
+            alloc e := events[i]
+            if type_of(e) == 4 { continue }
+            if i < last {
+                bytes_copy(e[1], 0, b, e[0], length(e[1]))
+                continue
+            }
+            # A disk writes 512 bytes at once, or nothing of them. The first block of ext4 is two times as
+            # large, and nobody who writes one can do more than hope: half of it cannot be used.
+            alloc whole := e[0] == 1024 and length(e[1]) == 1024 or changes.roll(2) == 0
+            if whole and changes.roll(4) >= likely { continue }
+            for k in 0..length(e[1]) // 512 {
+                if whole or changes.roll(4) < likely { bytes_copy(e[1], k * 512, b, e[0] + k * 512, 512) }
+            }
+        }
+        alloc file := f"{path}.{t}"
+        try {
+            save(file, b)
+            if keep { save(file + ".was", b) }
+            alloc [a, z] := [states[done], states[done + 1 < length(states) ? done + 1 : done]]
+            alloc dirty := false
+            if has_journal {
+                # As we find it, and then as Linux does.
+                is_one_of(all_on(ext4.open(disk_in(b[:], false))), a, z)
+                alloc r := e2fsck(file, ["-E", "journal_only", "-y"])
+                if r.code > 1 { panic(r.text) }
+                if str_find(r.text, "recovering journal") >= 0 { replayed += 1 }
+            } else { dirty := b[1024 + 0x3A] & 1 == 0 }
+            alloc r := e2fsck(file, ["-fn"])
+            alloc listed := disk.u32(load(file), 1024 + 0xE8) != 0
+            if r.code != 0 {
+                if not dirty and not listed { panic(r.text) }
+                if listed { orphans += 1 }
+                checked += 1
+                r := e2fsck(file, ["-fy"])
+                r := e2fsck(file, ["-fn"])
+                if r.code != 0 { panic(r.text) }
+            }
+            if has_journal {
+                is_one_of(all_on(ext4.open(disk_in(load(file), false))), a, z)
+                # And we go on with it.
+                alloc new := writing.open(disk_in(b, false))
+                try { new._why_not() } except e {
+                    save(file + ".was", b)
+                    panic(e)
+                }
+                if disk.u32(new.sb, 0xE8) != 0 { orphans += 1 }
+                new.make(new.root, "after that", files.FILE, 0o600, none, none)
+                new.settle()
+                alloc [left, gone] := [all_on(ext4.open(disk_in(b, false))), "/after that"]
+                if not (gone in left) { panic("the new file is not there") }
+                dict_delete(left, gone)
+                is_one_of(left, a, z)
+                save(file, b)
+                r := e2fsck(file, ["-fn"])
+                if r.code != 0 { panic(f"we have repaired it, and: {r.text}") }
+            }
+        } except e {
+            emit f"seed {seed}, power failure {t}, after event {end} of {length(events)}, commit {done}: {e}"
+            exit(1)
+        }
+        file_remove(file)
+    }
+    emit f"{length(events)} events and {length(states)} commits: {times} times without power, {replayed} journals, {orphans} lists of files that go away, {checked} disks to be repaired"
+    return none
+}
+
+alloc what := args[1]
+if what == "random" { changes.random(how, args[2], int(args[3]), int(args[4])) } elif what == "hurt" { changes.hurt(how, args[2], int(args[3]), int(args[4])) } elif what == "crash" { crash(args[2], int(args[3]), int(args[4]), int(args[5]), length(args) > 6) } else {
+    alloc fs := ext4.open(disk.open_file(args[2]))
+    if what == "tree" { changes.tree(fs, fs.root, "/") }
+    if what == "same" {
+        alloc nr := fs.look(fs.root, args[3])
+        changes.said(nr == none ? ["it is not there"] : changes.same(fs, nr, args[4]), "the same")
+    }
+}

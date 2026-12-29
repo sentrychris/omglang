@@ -1,0 +1,740 @@
+;;;omg
+
+# tools/os/foreign/ext4_files.omg
+#
+# Files of ext4, ext3 and ext2 that are changed: where their blocks are, what is in them, and
+# inodes that are made and go away. Below it is ext4_space.omg, and above it ext4_dirs.omg.
+#
+# Where the blocks of a file are is a tree of "extents", pieces that lie together, or in the
+# older way a list of numbers, whose rest is in blocks of their own. Both are changed where
+# something is new, so that a file with many pieces costs no more than one with few.
+
+import "disk.omg" as disk
+import "ext4.omg" as ext4
+import "ext4_space.omg" as space
+
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+alloc put16 := disk.put16
+alloc put32 := disk.put32
+alloc damaged := disk.damaged
+alloc refuse := disk.refuse
+alloc crc := disk.crc32c
+alloc least := space.least
+alloc now := space.now
+
+alloc EPERM := 1
+alloc EACCES := 13
+alloc EISDIR := 21
+alloc EINVAL := 22
+alloc EFBIG := 27
+alloc EOPNOTSUPP := 95
+
+alloc FILE := 0x8000                    # kinds of inodes
+alloc DIR := 0x4000
+alloc LINK := 0xA000
+
+alloc IN_EXTENTS := 0x40
+alloc RO_LARGE_FILE := 0x2
+alloc IS_FIXED := 0x10                  # flags of a file: nobody changes it,
+alloc IS_APPEND := 0x20                 # or only at its end
+alloc IS_VERITY := 0x100000
+# From a directory to what is made in it: written at once, not in backups, no times of reading.
+alloc HANDED_ON := 0x8 | 0x40 | 0x80
+
+alloc ATTRIBUTES := 0xEA02_0000
+alloc RIGHTS := 2                       # attributes with lists of who may do what (ACL)
+alloc RIGHTS_FOR_NEW := 3
+alloc TREE := 0xF30A
+alloc LONGEST := 32768                  # blocks in a piece, and one less in a piece of zeros
+alloc BEHIND_ALL := 0xFFFF_FFFF
+alloc AT_ONCE := 1_048_576              # bytes of a file that are written in one change
+alloc SECOND := ext4.SECOND
+alloc PLACES := {atime: [8, 0x8C], ctime: [0xC, 0x84], mtime: [0x10, 0x88], made: [0x90, 0x94]}
+
+class Files extends space.Space {
+    # --- trees of extents -----------------------------------------------------------------------
+
+    proc _room_in(k) { return k == 0 ? 4 : (self.block - 12) // 12 }
+
+    # The way to block nr of a file, from its inode on: {at, depth, list, i} for each step. `at` is a
+    # block, or 0 for the inode, and `i` the last one in the list that does not begin behind nr, or -1.
+    # At the end the list has pieces, [first, how many, where, whether it is only zeros], and
+    # before that blocks, [first, where].
+    proc _path(node, nr) {
+        alloc [b, at, depth, path] := [node.map, 0, -1, []]
+        loop true {
+            alloc [count, deep] := [u16(b, 2), u16(b, 6)]
+            if u16(b, 0) != TREE or count > u16(b, 4) or 12 + u16(b, 4) * 12 > length(b) or deep > 5 or depth >= 0 and deep != depth { damaged(f"where the blocks of inode {node.nr} are") }
+            if at != 0 and self.sums {
+                alloc tail := 12 + u16(b, 4) * 12
+                if tail + 4 > length(b) or crc(node.seed, b, 0, tail) != u32(b, tail) { damaged(f"where the blocks of inode {node.nr} are") }
+            }
+            alloc [list, i, end] := [[], -1, 0]
+            for k in 0..count {
+                alloc e := 12 + k * 12
+                alloc first := u32(b, e)
+                if k > 0 and first < end { damaged(f"where the blocks of inode {node.nr} are") }
+                if first <= nr { i := k }
+                if deep > 0 {
+                    append(list, [first, u32(b, e + 4) | (u16(b, e + 8) << 32)])
+                    end := first + 1
+                    continue
+                }
+                alloc n := u16(b, e + 4)
+                alloc zeros := n > LONGEST
+                if zeros { n -= LONGEST }
+                if n == 0 { damaged(f"where the blocks of inode {node.nr} are") }
+                append(list, [first, n, u32(b, e + 8) | (u16(b, e + 6) << 32), zeros])
+                end := first + n
+            }
+            append(path, {at: at, depth: deep, list: list, i: i})
+            if deep == 0 { return path }
+            if count == 0 { damaged(f"where the blocks of inode {node.nr} are") }
+            if i < 0 {
+                i := 0
+                path[-1].i := 0
+            }
+            at := list[i][1]
+            b := self.blocks(at, 1)
+            depth := deep - 1
+        }
+    }
+
+    # Writes a list into block `at`, or into the inode.
+    proc _encode(node, at, depth, list) {
+        alloc room := self._room_in(at)
+        alloc b := at == 0 ? bytes_repeat(0, 60) : self.edit(at)
+        put32(b, 8, at == 0 ? u32(node.map, 8) : u32(b, 8))
+        put16(b, 0, TREE)
+        put16(b, 2, length(list))
+        put16(b, 4, room)
+        put16(b, 6, depth)
+        alloc e := 12
+        for x in list {
+            put32(b, e, x[0])
+            if depth > 0 {
+                put32(b, e + 4, x[1])
+                put32(b, e + 8, x[1] >> 32)
+            } else {
+                put16(b, e + 4, x[1] + (x[3] ? LONGEST : 0))
+                put16(b, e + 6, x[2] >> 32)
+                put32(b, e + 8, x[2])
+            }
+            e += 12
+        }
+        if at == 0 { node.map := b } elif self.sums { put32(b, 12 + room * 12, crc(node.seed, b, 0, 12 + room * 12)) }
+        return none
+    }
+
+    # A block that says where others are, or has names.
+    proc new_block(node, goal) {
+        alloc at := self.take(goal, 1)[0]
+        node.blocks += self.block // 512
+        self.empty(at)
+        return at
+    }
+    proc _give(node, at, n) {
+        self.give(at, n)
+        node.blocks := node.blocks - n * (self.block // 512)
+        if node.blocks < 0 { damaged(f"how many blocks inode {node.nr} has") }
+        return none
+    }
+
+    # `list` instead of the one in step k of the way. If it has become too long, half of it goes into
+    # a new block, which the step before gets to know.
+    proc _store(node, path, k, list) {
+        alloc p := path[k]
+        if length(list) <= self._room_in(p.at) {
+            alloc is_first := length(list) > 0 and length(p.list) > 0 and list[0][0] != p.first
+            self._encode(node, p.at, p.depth, list)
+            # What begins earlier now does so on the whole way.
+            loop is_first and k > 0 {
+                k -= 1
+                alloc up := path[k]
+                if up.list[up.i][0] == list[0][0] { break }
+                up.list[up.i][0] := list[0][0]
+                self._encode(node, up.at, up.depth, up.list)
+                if up.i > 0 { break }
+            }
+            return none
+        }
+        alloc goal := p.depth == 0 ? list[-1][2] : list[-1][1]
+        if k == 0 {
+            alloc at := self.new_block(node, goal)
+            self._encode(node, at, p.depth, list)
+            return self._encode(node, 0, p.depth + 1, [[list[0][0], at]])
+        }
+        # A file that grows at its end leaves full blocks behind.
+        alloc cut := list[:-1] == p.was ? length(list) - 1 : length(list) // 2
+        alloc [left, right] := [list[:cut], list[cut:]]
+        alloc at := self.new_block(node, goal)
+        self._encode(node, p.at, p.depth, left)
+        self._encode(node, at, p.depth, right)
+        alloc up := path[k - 1]
+        alloc more := [[x[0], x[1]] for x in up.list]
+        more[up.i][0] := left[0][0]
+        return self._store(node, path, k - 1, [*more[:up.i + 1], [right[0][0], at], *more[up.i + 1:]])
+    }
+
+    # The way to nr, to be changed: what is there now stays known.
+    proc _way(node, nr) {
+        alloc path := self._path(node, nr)
+        for p in path {
+            p.was := p.list[:]
+            p.first := length(p.list) > 0 ? p.list[0][0] : -1
+        }
+        return path
+    }
+
+    # n blocks from `first` on are at `where` now. There was nothing before.
+    proc _add_piece(node, first, n, where) {
+        if node.flags & ext4.IS_EXTENTS == 0 {
+            for i in 0..n { self._put_in_map(node, first + i, where + i) }
+            return none
+        }
+        alloc path := self._way(node, first)
+        alloc leaf := path[-1]
+        alloc [list, i] := [leaf.list, leaf.i]
+        alloc [prev, next] := [i >= 0 ? list[i] : none, i + 1 < length(list) ? list[i + 1] : none]
+        if prev != none and prev[0] + prev[1] > first or next != none and first + n > next[0] { damaged(f"where the blocks of inode {node.nr} are") }
+        if prev != none and not prev[3] and prev[0] + prev[1] == first and prev[2] + prev[1] == where and prev[1] + n <= LONGEST {
+            list[i] := [prev[0], prev[1] + n, prev[2], false]
+            return self._store(node, path, length(path) - 1, list)
+        }
+        if next != none and not next[3] and first + n == next[0] and where + n == next[2] and next[1] + n <= LONGEST {
+            list[i + 1] := [first, next[1] + n, where, false]
+            return self._store(node, path, length(path) - 1, list)
+        }
+        return self._store(node, path, length(path) - 1, [*list[:i + 1], [first, n, where, false], *list[i + 1:]])
+    }
+
+    # n blocks from nr on, in one piece that was only zeros, have something in them now.
+    proc _fill_piece(node, nr, n) {
+        alloc path := self._way(node, nr)
+        alloc leaf := path[-1]
+        alloc [list, i] := [leaf.list, leaf.i]
+        alloc [first, many, where, zeros] := list[i]
+        alloc new := []
+        if nr > first { append(new, [first, nr - first, where, true]) }
+        append(new, [nr, n, where + nr - first, false])
+        if nr + n < first + many { append(new, [nr + n, first + many - nr - n, where + nr + n - first, true]) }
+        # Joined with the one in front, when it goes on there: that is so for a file that is filled bit by bit.
+        if nr == first and i > 0 {
+            alloc prev := list[i - 1]
+            if not prev[3] and prev[0] + prev[1] == nr and prev[2] + prev[1] == where and prev[1] + n <= LONGEST {
+                new[0] := [prev[0], prev[1] + n, prev[2], false]
+                i -= 1
+                return self._store(node, path, length(path) - 1, [*list[:i], *new, *list[i + 2:]])
+            }
+        }
+        return self._store(node, path, length(path) - 1, [*list[:i], *new, *list[i + 1:]])
+    }
+
+    # Where block nr of a file is, and how many are together from there on: [where, how many, whether it is
+    # only zeros], or -1 for blocks that are nowhere.
+    proc _find(node, nr, most) {
+        if node.flags & ext4.IS_EXTENTS == 0 { return [*self.run_of(node, nr, most), false] }
+        alloc path := self._path(node, nr)
+        alloc leaf := path[-1]
+        if leaf.i >= 0 {
+            alloc [first, n, where, zeros] := leaf.list[leaf.i]
+            if nr < first + n { return [where + nr - first, least(most, first + n - nr), zeros] }
+        }
+        for k in 0..length(path) {
+            alloc p := path[length(path) - 1 - k]
+            if p.i + 1 < length(p.list) { return [-1, least(most, p.list[p.i + 1][0] - nr), false] }
+        }
+        return [-1, most, false]
+    }
+
+    # Where a file should go on: behind the block in front of nr.
+    proc _goal(node, nr) {
+        if nr > 0 {
+            alloc at := -1
+            if node.flags & ext4.IS_EXTENTS != 0 {
+                alloc leaf := self._path(node, nr)[-1]
+                if leaf.i >= 0 { at := leaf.list[leaf.i][2] + nr - leaf.list[leaf.i][0] }
+            } else {
+                at := self.run_of(node, nr - 1, 1)[0]
+                if at >= 0 { at += 1 }
+            }
+            if at > 0 { return at }
+        }
+        alloc g := (node.nr - 1) // self.inodes_per_group
+        return g in self.hints ? self.hints[g] : self.first + g * self.per_group
+    }
+
+    # --- the older way ------------------------------------------------------------------------------
+
+    proc _put_in_map(node, nr, where) {
+        if where >> 32 != 0 { refuse(EFBIG) }
+        alloc [each, span] := [self.block // 4, 1]
+        if nr < 12 { return put32(node.map, nr * 4, where) }
+        nr -= 12
+        for level in [1, 2, 3] {
+            span *= each
+            if nr >= span {
+                nr -= span
+                continue
+            }
+            alloc slot := (11 + level) * 4
+            alloc at := u32(node.map, slot)
+            if at == 0 {
+                at := self.new_block(node, where)
+                put32(node.map, slot, at)
+            }
+            loop true {
+                span := span // each
+                alloc i := nr // span
+                nr := nr % span
+                if span == 1 { return put32(self.edit(at), i * 4, where) }
+                alloc next := u32(self.blocks(at, 1), i * 4)
+                if next == 0 {
+                    next := self.new_block(node, where)
+                    put32(self.edit(at), i * 4, next)
+                }
+                at := next
+            }
+        }
+        refuse(EFBIG)
+    }
+
+    # Gives back what lies behind `from` in the branch at block `at`, whose first one is number `base`,
+    # from its end on. Says whether nothing is left of it. After left.n blocks of numbers it stops.
+    proc _cut_branch(node, at, level, base, from, left) {
+        alloc [each, span] := [self.block // 4, 1]
+        for i in 1..level { span *= each }
+        if at < 1 or at >= self.count { damaged(f"where the blocks of inode {node.nr} are") }
+        alloc b := self.edit(at)
+        alloc i := each - 1
+        loop i >= 0 {
+            if base + (i + 1) * span <= from { return false }
+            alloc p := u32(b, i * 4)
+            if p != 0 {
+                if level > 1 {
+                    if not self._cut_branch(node, p, level - 1, base + i * span, from, left) { return false }
+                    put32(b, i * 4, 0)
+                    if left.n <= 0 { return false }
+                } else {
+                    # Those that lie together at once.
+                    alloc n := 1
+                    loop i - n >= 0 and base + i - n >= from and u32(b, (i - n) * 4) == p - n { n += 1 }
+                    self._give(node, p - n + 1, n)
+                    for k in 0..n { put32(b, (i - k) * 4, 0) }
+                    i -= n - 1
+                }
+            }
+            i -= 1
+        }
+        self._give(node, at, 1)
+        left.n -= 1
+        return true
+    }
+    proc _cut_map(node, from) {
+        alloc [left, each] := [{n: 16}, self.block // 4]
+        for [level, base] in [[3, 12 + each + each * each], [2, 12 + each], [1, 12]] {
+            alloc top := u32(node.map, (11 + level) * 4)
+            if top == 0 { continue }
+            alloc gone := self._cut_branch(node, top, level, base, from, left)
+            if gone { put32(node.map, (11 + level) * 4, 0) }
+            if left.n <= 0 { return true }
+            if not gone { return false }
+        }
+        for k in 0..12 {
+            alloc p := u32(node.map, (11 - k) * 4)
+            if 11 - k < from { break }
+            if p != 0 {
+                self._give(node, p, 1)
+                put32(node.map, (11 - k) * 4, 0)
+            }
+        }
+        return false
+    }
+
+    # --- giving back ----------------------------------------------------------------------------------
+
+    # Some blocks from the end of a file, down to block `from`. Says whether there are more.
+    proc _cut_some(node, from) {
+        if node.flags & ext4.IS_EXTENTS == 0 { return self._cut_map(node, from) }
+        alloc path := self._path(node, BEHIND_ALL)
+        alloc k := length(path) - 1
+        alloc list := path[k].list
+        alloc [n, over] := [0, false]
+        loop n < 32 and length(list) > 0 {
+            alloc [first, many, where, zeros] := list[-1]
+            if first + many <= from {
+                over := true
+                break
+            }
+            alloc keep := from > first ? from - first : 0
+            self._give(node, where + keep, many - keep)
+            if keep > 0 { list[-1] := [first, keep, where, zeros] } else { list_pop(list) }
+            n += 1
+        }
+        if length(list) > 0 or k == 0 {
+            if n > 0 { self._encode(node, path[k].at, 0, list) }
+            return not over and length(list) > 0
+        }
+        loop k > 0 and length(path[k].list) == 0 {
+            self._give(node, path[k].at, 1)
+            k -= 1
+            list_pop(path[k].list)
+        }
+        if length(path[k].list) == 0 {
+            self._encode(node, 0, 0, [])
+            return false
+        }
+        self._encode(node, path[k].at, path[k].depth, path[k].list)
+        return true
+    }
+
+    # All blocks from number `from` on. In the middle of that the disk may get what was done until then:
+    # then Linux knows from the list of orphans that there is more to do.
+    proc _cut_from(node, from) {
+        alloc listed := false
+        loop self._cut_some(node, from) {
+            if self._waiting() < self.most // 2 { continue }
+            if not (node.nr in self.orphans) {
+                self.list_orphan(node)
+                listed := true
+            }
+            self.save(node)
+            self.step()
+        }
+        if listed { self.unlist_orphan(node) }
+        return none
+    }
+
+    # The list of files that go away begins in the first block, and each says which is next, where
+    # others have the time at which they went.
+    proc list_orphan(node) {
+        put32(node.raw, 0x14, u32(self.sb, 0xE8))
+        put32(self.sb, 0xE8, node.nr)
+        self.orphans := [node.nr, *self.orphans]
+        return none
+    }
+    proc unlist_orphan(node) {
+        alloc next := u32(node.raw, 0x14)
+        alloc [prev, rest] := [none, []]
+        for nr in self.orphans {
+            if nr == node.nr { break }
+            prev := nr
+        }
+        if prev == none { put32(self.sb, 0xE8, next) } else {
+            alloc p := self.inode(prev)
+            put32(p.raw, 0x14, next)
+            self.save(p)
+        }
+        put32(node.raw, 0x14, 0)
+        self.orphans := [nr for nr in self.orphans if nr != node.nr]
+        return none
+    }
+
+    # --- inodes ---------------------------------------------------------------------------------------
+
+    proc put_time(node, which, t) {
+        alloc [at, more] := PLACES[which]
+        alloc b := node.raw
+        alloc extra := self.inode_size > 128 ? u16(b, 0x80) : 0
+        alloc fine := more + 4 <= 0x80 + extra
+        if at >= 0x80 and not fine { return none }
+        alloc sec := t // SECOND
+        alloc part := t - sec * SECOND
+        alloc last := fine ? 15_032_385_535 : 0x7FFF_FFFF
+        if sec > last { sec := last }
+        if sec < -0x8000_0000 { sec := -0x8000_0000 }
+        alloc low := sec & 0xFFFF_FFFF
+        put32(b, at, low)
+        if fine { put32(b, more, (part << 2) | (((sec - (low < 0x8000_0000 ? low : low - 0x1_0000_0000)) >> 32) & 3)) }
+        if which != "made" { node[which] := fine ? sec * SECOND + part : sec * SECOND }
+        return none
+    }
+    proc _changed(node) {
+        alloc t := space.now()
+        self.put_time(node, "mtime", t)
+        return self.put_time(node, "ctime", t)
+    }
+
+    # A new inode in directory `dir`, for a file, a directory or a link. `who` is whom it belongs to, [uid, gid],
+    # or none: then whoever has the directory.
+    proc new_node(dir, type, mode, who) {
+        alloc nr := self.take_node(dir.nr, type == DIR)
+        alloc b := bytes_repeat(0, self.inode_size)
+        alloc extra := least(32, self.inode_size - 128)
+        if extra > 0 { put16(b, 0x80, extra) }
+        alloc [uid, gid] := who ?? [dir.uid, dir.gid]
+        # Such a list of rights would be handed on by Linux. Here only the owner has any then.
+        if self.has_attribute(dir, RIGHTS_FOR_NEW) { mode := mode & 0o7700 }
+        if dir.mode & 0o2000 != 0 {
+            gid := dir.gid
+            if type == DIR { mode := mode | 0o2000 }
+        }
+        put16(b, 0, type | mode)
+        put16(b, 0x1A, 1)
+        put16(b, 2, uid)
+        put16(b, 0x78, uid >> 16)
+        put16(b, 0x18, gid)
+        put16(b, 0x7A, gid >> 16)
+        bytes_copy(to_bytes(random_bytes(4)), 0, b, 0x64, 4)
+        alloc flags := dir.flags & HANDED_ON
+        if type != LINK and self.has & IN_EXTENTS != 0 {
+            flags := flags | ext4.IS_EXTENTS
+            put16(b, 0x28, TREE)
+            put16(b, 0x2C, 4)
+        }
+        put32(b, 0x20, flags)
+        alloc sums := self.sums
+        # It has no checksum yet.
+        self.sums := false
+        alloc node := none
+        try { node := self._parsed(nr, b) } finally { self.sums := sums }
+        if sums { node.seed := crc(self.seed, space.number(nr) + b[0x64:0x68], 0, 8) }
+        for which in ["atime", "mtime", "ctime", "made"] { self.put_time(node, which, space.now()) }
+        self.nodes.drop(nr)
+        self.nodes.put(nr, node)
+        return node
+    }
+
+    proc _has_blocks(node) { return node.inline == none and (node.kind == "file" or node.kind == "dir" or node.kind == "link" and (node.size >= 60 or node.flags & ext4.IS_EXTENTS != 0)) }
+
+    # A file without a name goes away.
+    proc destroy(node) {
+        node.links := 0
+        if self._has_blocks(node) { self._cut_from(node, 0) }
+        self._give_attributes(node)
+        if node.nr in self.orphans { self.unlist_orphan(node) }
+        node.size := 0
+        put32(node.raw, 0x14, time_us() // 1_000_000)
+        self.save(node)
+        self.nodes.drop(node.nr)
+        return self.give_node(node.nr, node.kind == "dir")
+    }
+
+    # Attributes that did not fit into the inode are in a block, which several files can share.
+    proc _attributes_at(node) { return u32(node.raw, 0x68) | (self.wide ? u16(node.raw, 0x76) << 32 : 0) }
+    # Large values can be in files of their own, which nobody counts here.
+    proc may_go(node) {
+        alloc extra := self.inode_size > 128 ? u16(node.raw, 0x80) : 0
+        alloc at := 0x80 + extra
+        if at + 4 <= self.inode_size and u32(node.raw, at) == ATTRIBUTES { self._look_for_far(node.raw, at + 4) }
+        alloc there := self._attributes_at(node)
+        if there != 0 {
+            alloc b := self.blocks(there, 1)
+            if u32(b, 0) != ATTRIBUTES or u32(b, 4) == 0 or self.sums and self._sum_of_attributes(there, b) != u32(b, 0x10) { damaged(f"the attributes of inode {node.nr}") }
+            self._look_for_far(b, 32)
+        }
+        return none
+    }
+    # Whether something has an attribute of this kind, such as a list of rights.
+    proc has_attribute(node, index) {
+        alloc lists := []
+        alloc at := 0x80 + (self.inode_size > 128 ? u16(node.raw, 0x80) : 0)
+        if self.inode_size > 128 and at + 4 <= self.inode_size and u32(node.raw, at) == ATTRIBUTES { append(lists, [node.raw, at + 4]) }
+        alloc there := self._attributes_at(node)
+        if there != 0 {
+            alloc b := self.blocks(there, 1)
+            if u32(b, 0) != ATTRIBUTES { damaged(f"the attributes of inode {node.nr}") }
+            append(lists, [b, 32])
+        }
+        for [b, at] in lists {
+            loop at + 16 <= length(b) and u32(b, at) != 0 {
+                if b[at + 1] == index { return true }
+                at += 16 + (b[at] + 3) // 4 * 4
+            }
+        }
+        return false
+    }
+    proc _look_for_far(b, at) {
+        loop at + 16 <= length(b) and u32(b, at) != 0 {
+            if u32(b, at + 4) != 0 { refuse(EOPNOTSUPP) }
+            at += 16 + (b[at] + 3) // 4 * 4
+        }
+        return none
+    }
+    proc _sum_of_attributes(at, b) {
+        alloc c := crc(self.seed, space.number(at) + space.number(at >> 32), 0, 8)
+        return crc(crc(crc(c, b, 0, 0x10), space.number(0), 0, 4), b, 0x14, self.block - 0x14)
+    }
+    proc _give_attributes(node) {
+        alloc at := self._attributes_at(node)
+        if at == 0 { return none }
+        alloc n := u32(self.blocks(at, 1), 4)
+        put32(node.raw, 0x68, 0)
+        put16(node.raw, 0x76, 0)
+        if n <= 1 { return self._give(node, at, 1) }
+        node.blocks -= self.block // 512
+        alloc b := self.edit(at)
+        put32(b, 4, n - 1)
+        return self.sums ? put32(b, 0x10, self._sum_of_attributes(at, b)) : none
+    }
+
+    # --- what is in files ------------------------------------------------------------------------------
+
+    proc _file(nr) {
+        alloc node := self.inode(nr)
+        if node.kind == "dir" { refuse(EISDIR) }
+        if node.kind != "file" { refuse(EINVAL) }
+        if node.flags & (IS_FIXED | IS_APPEND | IS_VERITY) != 0 { refuse(EPERM) }
+        if node.flags & ext4.IS_ENCRYPTED != 0 { refuse(EOPNOTSUPP) }
+        return node
+    }
+    proc may_write(nr) {
+        self._file(nr)
+        return none
+    }
+
+    proc _check_size(node, size) {
+        alloc each := self.block // 4
+        alloc most := node.flags & ext4.IS_EXTENTS != 0 ? BEHIND_ALL : 12 + each + each * each + each * each * each
+        if size > most * self.block { refuse(EFBIG) }
+        # The first file of 2 GB changes what a Linux has to know to use this disk.
+        if size > 0x7FFF_FFFF and self.may & RO_LARGE_FILE == 0 {
+            self.may := self.may | RO_LARGE_FILE
+            put32(self.sb, 0x64, self.may)
+        }
+        return none
+    }
+
+    proc _parsed(nr, b) {
+        alloc node := super._parsed(nr, b)
+        # For a reader what is in the inode counts as well.
+        if node.inline != none and node.kind == "file" { node.blocks := node.blocks - (node.size + 511) // 512 }
+        return node
+    }
+    # A small file can be in its inode. Before it changes it gets blocks, as all others.
+    proc _spill(node) {
+        if node.inline == none { return none }
+        alloc b := node.inline[:node.size]
+        self._empty_inline(node)
+        node.size := 0
+        return self.put_bytes(node, 0, b)
+    }
+    proc _empty_inline(node) {
+        self._drop_inline_rest(node.raw)
+        node.inline := none
+        node.flags := node.flags & ~ext4.IS_INLINE
+        node.map := bytes_repeat(0, 60)
+        return self._no_blocks(node)
+    }
+    # So that some can be added.
+    proc _no_blocks(node) {
+        if self.has & IN_EXTENTS == 0 { return none }
+        node.flags := node.flags | ext4.IS_EXTENTS
+        put16(node.map, 0, TREE)
+        return put16(node.map, 4, 4)
+    }
+    # What does not fit into the first 60 bytes is an attribute of the inode. The others stay.
+    proc _drop_inline_rest(b) {
+        alloc from := 0x80 + (self.inode_size > 128 ? u16(b, 0x80) : 0)
+        if from + 4 > self.inode_size or u32(b, from) != ATTRIBUTES { return none }
+        alloc old := b[from:]
+        alloc new := bytes_repeat(0, length(old))
+        alloc [at, to, end] := [4, 4, length(old)]
+        loop at + 16 <= length(old) and u32(old, at) != 0 {
+            alloc size := 16 + (old[at] + 3) // 4 * 4
+            if at + size > length(old) { damaged("the attributes of an inode") }
+            if not (old[at + 1] == 7 and old[at + 16:at + 16 + old[at]] == string_bytes("data")) {
+                bytes_copy(old, at, new, to, size)
+                alloc [value, n] := [4 + u16(old, at + 2), u32(old, at + 8)]
+                if u32(old, at + 4) == 0 and n > 0 {
+                    end -= (n + 3) // 4 * 4
+                    if value + n > length(old) or end < to + size { damaged("the attributes of an inode") }
+                    bytes_copy(old, value, new, end, n)
+                    put16(new, to + 2, end - 4)
+                }
+                to += size
+            }
+            at += size
+        }
+        if to > 4 { put32(new, 0, ATTRIBUTES) }
+        return bytes_copy(new, 0, b, from, length(new))
+    }
+
+    # What was behind the end of a file in its last block must not come to light when it grows.
+    proc _clean_end(node) {
+        alloc skip := node.size % self.block
+        if skip == 0 { return none }
+        alloc [where, n, zeros] := self._find(node, node.size // self.block, 1)
+        if where >= 0 and not zeros { self.d.write(where * self.block + skip, bytes_repeat(0, self.block - skip)) }
+        return none
+    }
+
+    proc write(nr, at, b) {
+        if at < 0 { refuse(EINVAL) }
+        alloc done := 0
+        loop done < length(b) {
+            alloc part := b[done:done + AT_ONCE]
+            self.change(proc() { return self._write(self._file(nr), at + done, part) })
+            done += length(part)
+        }
+        return none
+    }
+    proc _write(node, at, b) {
+        self._check_size(node, at + length(b))
+        self._spill(node)
+        if at > node.size { self._clean_end(node) }
+        self._changed(node)
+        # Whoever changes a program does not get the rights of its owner with it.
+        node.mode := node.mode & (node.mode & 0o10 != 0 ? 0o1777 : 0o3777)
+        return self.put_bytes(node, at, b)
+    }
+
+    # The same for everything that has blocks. The node is saved. What was in the file is only written
+    # over when there is room for all that is new.
+    proc put_bytes(node, at, b) {
+        alloc [done, later] := [0, []]
+        alloc size := self.block
+        loop done < length(b) {
+            alloc nr := (at + done) // size
+            alloc skip := (at + done) % size
+            alloc left := length(b) - done
+            alloc [where, n, zeros] := self._find(node, nr, (skip + left + size - 1) // size)
+            alloc new := where < 0
+            if new {
+                [where, n] := self.take(self._goal(node, nr), n)
+                node.blocks += n * (size // 512)
+                self.hints[(node.nr - 1) // self.inodes_per_group] := where + n
+            }
+            if where < 1 or where + n > self.count { damaged(f"where the blocks of inode {node.nr} are") }
+            alloc many := least(left, n * size - skip)
+            alloc part := done == 0 and many == length(b) ? b : b[done:done + many]
+            if new or zeros {
+                # Nobody gets to see what was there before.
+                if skip > 0 or (skip + many) % size != 0 {
+                    alloc whole := bytes_repeat(0, n * size)
+                    bytes_copy(part, 0, whole, skip, many)
+                    part := whole
+                }
+                self.d.write(where * size, part)
+                if new { self._add_piece(node, nr, n, where) } else { self._fill_piece(node, nr, n) }
+            } else { append(later, [where * size + skip, part]) }
+            done += many
+            if at + done > node.size { node.size := at + done }
+            if self._waiting() >= self.most // 2 {
+                self.save(node)
+                self.step()
+            }
+        }
+        for x in later { self.d.write(x[0], x[1]) }
+        return self.save(node)
+    }
+
+    proc cut(nr, size) {
+        if size < 0 { refuse(EINVAL) }
+        return self.change(proc() {
+            alloc node := self._file(nr)
+            self._check_size(node, size)
+            self._spill(node)
+            self._changed(node)
+            if size > node.size { self._clean_end(node) }
+            alloc less := size < node.size
+            node.size := size
+            if less {
+                self._clean_end(node)
+                self._cut_from(node, (size + self.block - 1) // self.block)
+            }
+            return self.save(node)
+        })
+    }
+}
