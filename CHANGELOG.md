@@ -17,11 +17,19 @@ larger changes are listed; the pull requests have the rest.
 - K50. What reads the frames of strangers in `omg-wifi` is a program of its own. It
   runs as the user `wifi` and has given up all rights
   ([ADR 50](docs/adr/0050-what-strangers-send-has-no-rights.md)).
+- K50. Intel's wireless cards sleep between beacons while the computer runs on its
+  battery; `omg-wifi saving battery|always|never` changes that. Tried with an imitated card
+  only, which gets the same orders from Linux's driver.
 - K40. Files on disks of Windows (NTFS, also inside of BitLocker) can be changed:
   "Allow changes..." in Files, or `omg-mount --write`
   ([ADR 48](docs/adr/0048-writing-to-disks-of-windows.md)). `chkdsk` finds nothing wrong
   with disks that were changed at random, but no disk that somebody works with has
   been tried. Disks with XFS can be read.
+- G59. Films of 3840x2160 with 24 pictures a second are shown whole, on four processors; it
+  was two of three pictures. Large pictures of windows are copied less often
+  ([measured](docs/engineering/2026-12-29-pictures-to-the-screen.md)).
+- G55. Pages, downloads, the caret and the handheld's programs no longer stand still or
+  hurry when the computer's clock is set, by a person or by the network.
 - I13. Programs have their pictures in Software before they are installed: a source
   carries them, and its signature vouches for them.
 - G50. `git` signs commits and tags and checks signatures, with `gpg` or

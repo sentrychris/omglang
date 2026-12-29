@@ -720,12 +720,14 @@ The film player ([`films/`](../../tools/apps/films/README.md)):
 - `engine.omg` keeps pictures, sound and subtitles together and has no window. The
   sound is the clock, so it is written without gaps. A packet is unpacked once and
   never again: what comes out depends on those before it.
-- The pictures come from a process of its own (`decode.omg`), through a pipe that
-  holds 64 KB: once a picture has begun to come it is waited for.
+- The pictures come from a process of its own (`decode.omg`). Those of a megabyte and
+  more lie in shared memory, of which there are six places: whoever takes a picture out
+  of `ready` has to give it back (`give_back`), or the decoder waits for ever. Smaller ones
+  come through a pipe that holds 64 KB: once one has begun to come it is waited for.
 - Its tests have films that say by themselves which picture and which sample belongs
   to a moment, and a clock of their own (`decode.clock`): run `films_test FOLDER
   --engine SEED STEPS` and `--random SEED STEPS` after a change.
-- A new picture goes to the window with `win.show_pixels`. Whatever lies over it has
+- A new picture goes to the window with `win.show_loan`, or `win.show_pixels`. Whatever lies over it has
   to be known: a layer of the toolkit is, a widget is not (`screen.under`).
 - Suites: `tests/run.sh films video`.
 
