@@ -94,6 +94,29 @@ line 3, in inner
 IndexError" "$(tr -d '\r' < "$TMPDIR_TEST/ways.err" | sed -n 's/^  File .*, \(line .*\)/\1/p; s/^\(IndexError\):.*/\1/p')"
 done
 
+# Under each place is the line of the source: without what it is indented by, a
+# tab as a space, cut where it is long but not inside a letter, and the line that
+# is in the file now. A file that is gone has none.
+{
+    printf ';;;omg\r\nproc get(xs) {\r\n\t return xs[7]\t+ 1  # caf\303\251 \r\n}\r\n'
+    printf 'proc wide(xs) { return get(xs) + 1 }   # 1'
+    for ways_i in 1 2 3 4 5 6 7 8 9 10 11 12; do printf '\303\251\342\202\254\360\237\230\200x'; done
+    printf '\nif args[1:] == ["gone"] { file_remove(args[0]) }\nif args[1:] == ["new"] {\n    alloc h := file_open(args[0], "w")\n    file_write(h, "\\n\\n  another line")\n    file_close(h)\n}\nemit wide([1])'
+} > "$TMPDIR_TEST/lines.omg"
+for way in "" --vm; do
+    for ways_what in same new gone; do
+        cp "$TMPDIR_TEST/lines.omg" "$TMPDIR_TEST/lines_now.omg"
+        "$OMG_NATIVE" $way "$TMPDIR_TEST/lines_now.omg" $ways_what 2>&1 >/dev/null | tr -d '\r' | grep -v "^  File\|^Index" > "$TMPDIR_TEST/lines.$ways_what"
+    done
+    assert_eq "omg ${way:-file.omg}: the lines of the source are in it" "Traceback (most recent call last):
+    emit wide([1])
+    proc wide(xs) { return get(xs) + 1 }   # 1é€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀xé€😀 ...
+    return xs[7] + 1  # café" "$(cat "$TMPDIR_TEST/lines.same")"
+    assert_eq "omg ${way:-file.omg}: as they are in the file now" "Traceback (most recent call last):
+    another line" "$(cat "$TMPDIR_TEST/lines.new")"
+    assert_eq "omg ${way:-file.omg}: and none of a file that is gone" "Traceback (most recent call last):" "$(cat "$TMPDIR_TEST/lines.gone")"
+done
+
 # Where omg writes machine code, that is what it runs. The interpreter
 # needs two seconds for this and machine code a hundredth of one, so the
 # limit between them leaves room for a slow computer.

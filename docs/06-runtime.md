@@ -274,8 +274,6 @@ in `args`, `module_file` and `current_dir`.
 - `pow` and the trigonometric functions come from x87 and can differ
   from a C library in the last digit. They are the nearest float almost
   always, `sin`, `cos` and `tan` for angles of any size.
-- A traceback for very deep recursion shows the outermost 1024 frames
-  and the innermost 8.
 - `bytes_to_string` does not check that its input is valid UTF-8.
 - The executable records the full paths of its source files, for
   tracebacks.
@@ -626,6 +624,12 @@ static void omg_panic(const char *prefix, const char *msg) {
 
 If a try block is active, `longjmp` transfers control to the most recent
 `SETUP_EXCEPT`. Otherwise the program emits a traceback and exits 1.
+
+Of more than 40 calls it shows the 20 outermost and the 20 innermost and says how
+many there are between them (`TRACE_ENDS`; the same in the other runtimes, but the
+C runtime records 1,024 frames only and does not know the innermost of more).
+Where `omg` runs a program from its source, `rt_trace_source` adds the line itself
+from the file, as `source_line` in `omg.omg` does for the VM.
 
 Every recoverable error path in the runtime goes through this — division
 by zero, index out of range, type mismatch in arithmetic, etc. So
