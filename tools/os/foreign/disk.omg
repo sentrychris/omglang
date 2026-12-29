@@ -2,9 +2,10 @@
 
 # tools/os/foreign/disk.omg
 #
-# The bytes of a disk that another system has written, for reading only. Whoever made them
-# may have made a mistake, or meant harm: nothing here is believed, and what makes no sense
-# is an error. Pieces that were read a short time ago are kept.
+# The bytes of a disk that another system has written. Whoever made them may have made a
+# mistake, or meant harm: nothing here is believed, and what makes no sense is an error.
+# Pieces that were read a short time ago are kept. A disk can only be written to when it was
+# opened for that.
 
 import "std/str" as str
 import "../../lang/say.omg" as say
@@ -24,6 +25,18 @@ proc too_many() {
 proc damaged(what) {
     panic(f"damaged: {what}")
     return none
+}
+
+# A change that cannot be made. `nr` is the number that the program gets who wants it, one of
+# those in tools/lib/fuse.omg. Nothing has been changed then.
+proc refuse(nr) {
+    panic(f"refused: {nr}")
+    return none
+}
+# The number in such an error, or 0.
+proc refused(e) {
+    alloc at := str_find(e, "refused: ")
+    return at < 0 ? 0 : int(str.split(e[at + 9:], " ")[0])
 }
 
 # What an error means for a person. Where nothing was checked before, a number that is far
@@ -69,6 +82,23 @@ proc u64(b, at) {
 proc s32(b, at) {
     alloc n := u32(b, at)
     return n < 0x8000_0000 ? n : n - 0x1_0000_0000
+}
+
+proc put16(b, at, n) {
+    b[at] := n & 255
+    b[at + 1] := (n >> 8) & 255
+    return none
+}
+proc put32(b, at, n) {
+    b[at] := n & 255
+    b[at + 1] := (n >> 8) & 255
+    b[at + 2] := (n >> 16) & 255
+    b[at + 3] := (n >> 24) & 255
+    return none
+}
+proc put64(b, at, n) {
+    put32(b, at, n)
+    return put32(b, at + 4, n >> 32)
 }
 
 # As journals and networks write them.
@@ -130,8 +160,12 @@ proc crc32c(c, b, at, n) {
 
 # --- the disk ---------------------------------------------------------------------------
 
-# `raw(at, n)` reads from a disk of `size` bytes.
+# `raw(at, n)` reads from a disk of `size` bytes. If it can be changed, `put(at, bytes)` writes
+# to it, and `settle()` waits until it has everything.
 class Disk {
+    alloc put := none
+    alloc settle := none
+
     proc init(raw, size) {
         self.raw := raw
         self.size := size
@@ -177,6 +211,24 @@ class Disk {
         if length(b) != n { panic(say.of("the disk cannot be read")) }
         return b
     }
+
+    proc write(at, b) {
+        alloc n := length(b)
+        if self.put == none { refuse(30) }
+        if at < 0 or at > self.size or n > self.size - at { damaged("something lies behind the end of the disk") }
+        if n == 0 { return none }
+        self.put(at, b)
+        # What is remembered has to change as well.
+        for nr in at // PIECE..(at + n - 1) // PIECE + 1 {
+            if not (nr in self.kept) { continue }
+            alloc start := nr * PIECE
+            alloc low := at > start ? at : start
+            alloc high := at + n < start + PIECE ? at + n : start + PIECE
+            bytes_copy(b, low - at, self.kept[nr], low - start, high - low)
+        }
+        return none
+    }
+    proc sync() { return self.settle == none ? none : self.settle() }
 }
 
 # How large a disk or a partition is that is a device, "/dev/sda3", or a link to one.
@@ -209,10 +261,27 @@ proc open_handle(h, size) {
     }, size)
 }
 
-# A part of another disk.
+# One that can be changed. It is opened twice, because not every system lets a program read and
+# write with the same handle when it was given that by another one.
+proc open_both(h, to, size) {
+    alloc d := open_handle(h, size)
+    d.put := proc(at, b) {
+        file_seek(to, at)
+        return file_write(to, b)
+    }
+    d.settle := proc() { return file_sync(to) }
+    return d
+}
+
+# A part of another disk, which can be changed if that one can.
 proc part_of(disk, first, size) {
     if first < 0 or size < 0 or first + size > disk.size { damaged("a partition ends behind the disk") }
-    return Disk(proc(at, n) { return disk.raw(first + at, n) }, size)
+    alloc d := Disk(proc(at, n) { return disk.raw(first + at, n) }, size)
+    if disk.put != none {
+        d.put := proc(at, b) { return disk.write(first + at, b) }
+        d.settle := disk.settle
+    }
+    return d
 }
 
 # Only so many are kept in all of these: tests want to see what happens when that is little.
@@ -228,6 +297,13 @@ class Names {
         self.order := []
     }
     proc get(key) { return key in self.has ? self.has[key] : none }
+    proc drop(key) {
+        if not (key in self.has) { return none }
+        self.count -= length(self.has[key]) + 1
+        dict_delete(self.has, key)
+        self.order := [k for k in self.order if k != key]
+        return none
+    }
     proc put(key, names) {
         self.count += length(names) + 1
         # The last one stays, however large it is.
@@ -252,12 +328,16 @@ class Memory {
         self.order := []
     }
     proc get(key) { return key in self.has ? self.has[key] : none }
+    proc drop(key) {
+        if key in self.has { dict_delete(self.has, key) }
+        return none
+    }
     proc put(key, value) {
         if not (key in self.has) {
             if length(self.order) >= self.limit {
                 # The older half at once, so that this costs little for each.
                 alloc half := self.limit // 2
-                for k in self.order[:half] { dict_delete(self.has, k) }
+                for k in self.order[:half] { if k in self.has { dict_delete(self.has, k) } }
                 self.order := self.order[half:]
             }
             append(self.order, key)
