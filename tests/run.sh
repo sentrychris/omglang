@@ -267,9 +267,18 @@ echo "  repo:    $REPO_ROOT"
 echo "  tempdir: $TMPDIR_TEST"
 [ -z "$PART" ] || echo "  part:    $PART"
 
+# These put hundreds of programs through the C compiler, which takes most of their time over the -O3
+# that people get. With -O0 it is a third of that. OMG_TEST_C=full keeps -O3: CI does so on
+# Linux with x86-64 and on macOS, and all other suites always do.
+QUICK_C=" conformance builtins ffi regression "
+run_suite() {
+    CHECK_AT=$SECONDS
+    if [ "${OMG_TEST_C:-}" != full ] && [[ "$QUICK_C" == *" $1 "* ]]; then local -x CFLAGS="${CFLAGS:--O0}"; fi
+    source "tests/$1.sh"
+}
+
 # What a suite prints is shown when it has finished, in the order above.
 # A suite on its own, or one of ALONE, prints as it goes.
-run_suite() { CHECK_AT=$SECONDS; source "tests/$1.sh"; }
 if [ ${#BESIDE[@]} -eq 1 ]; then
     run_suite "${BESIDE[0]}"
 elif [ ${#BESIDE[@]} -gt 1 ]; then
