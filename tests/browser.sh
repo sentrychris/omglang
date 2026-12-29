@@ -1035,6 +1035,10 @@ safe 0" "$(br_way "")"
     wait $br_pid $br_proxy 2>/dev/null
     BR_TLS_PORT=$((BR_TLS_PORT + 1))
 
+    # Records as they come, and as they should not.
+    assert_eq "what somebody on the way puts between the records of a server is noticed" \
+        "$(cat tests/browser/want/records.txt)" "$(br records)"
+
     # Two files whose length nobody says. One server says goodbye at the end,
     # the line to the other is cut.
     for br_c in whole cut; do
