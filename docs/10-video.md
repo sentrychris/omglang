@@ -707,8 +707,8 @@ in several layers are refused by name.
 
 There is one thing that the standard leaves open: how exactly the transform is rounded. The film may
 look a little different with every decoder, until the next picture that needs no other. This one
-calculates with so many bits that it gives the same as the formula nearly everywhere, and the same
-as ffmpeg with `-idct faani`.
+calculates with so many bits that about one sample in a thousand is 1 beside the exact formula, and none
+more, which is far better than the standard asks for.
 
 Television loses bits all the time, so a hole in a picture is no error here: it is filled with what was
 there in the picture before, and `mpeg2.fault()` says what was missing. A picture of 1920x1080 takes
@@ -1276,7 +1276,8 @@ reason: colour at more than 4:2:0, more than 8 bits, slice groups, switching sli
 1,200 of them came out as from ffmpeg, and so did 237 interlaced ones of x264. 17 small ones are checked in.
 
 MPEG-2 and MPEG-1 were compared in the same way: 1,000 films [made at random](../tests/video/README.md#mpeg-2-and-mpeg-1)
-have the same pictures as from ffmpeg, whose transform had to be told to calculate more exactly. Of recordings,
+have the same pictures as from an ffmpeg that was repaired in three places and has our transform. With its own transform,
+no sample of 240 films was more than 1 beside; and no sample of 800 pictures of its encoder more than 2, with ffmpeg as it is. Of recordings,
 every packet, its time and the first one after a jump are as ffprobe finds them, and 166 films of the official set
 come out the same when they are put into a `.ts` file. Recordings with lost, wrong and added pieces are read to
 their end, 1,600 of them right before this was checked in.
