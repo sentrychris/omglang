@@ -775,7 +775,14 @@ end:
   and byte-list / homogeneous numeric-list indexing run with zero
   boxing and zero reference-count churn. Functions with `try`/`except`
   or dynamic features fall back to the classic `Value`-stack emitter
-  (`emit_body_classic`, with `volatile` locals around `setjmp`/`longjmp`).
+  (`emit_body_classic`), whose variables are in the proc's row, where a
+  `longjmp` leaves them as they are.
+- **Rows**: in a program with a `try`, what a proc owns is also on a second
+  stack, from which an error gives it back
+  ([what an error gives back](../06-runtime.md#what-an-error-gives-back)).
+  An instruction that can raise calls `hold` in the fast emitter before it
+  writes its C, or stands in `CLASSIC_FAILS`; a store to a variable is followed
+  by `row_copy`. `tests/regression/error_memory.omg` shows what is forgotten.
 - **Runtime parity**: `builtin_c_name` maps builtins to `omg_builtin_*`
   functions in `omg_rt.h`. Strings use length-tracked `OmgStr`
   (preserving embedded NUL bytes across strings, dicts, and I/O), and
