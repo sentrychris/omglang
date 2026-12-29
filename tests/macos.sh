@@ -69,6 +69,28 @@ EOF
     assert_contains "calls in the program still have their callers ($MAC_TARGET)" "caller;busy" "$(cat "$MAC_D/stacks" 2>/dev/null)"
 }
 
+# Windows and sound, with what stands for AppKit, IOSurface and AudioQueue in
+# tests/macos/cocoa.h. It takes what a person does from window.events and writes
+# down what it is asked to show and to play; window.expected and sound.expected
+# have what the program says, and below it that.
+mac_shows() {
+    local name
+    for name in window sound; do
+        if ! mac_build "tests/macos/$name.omg" "$MAC_D/$name" > "$MAC_W/log" 2>&1; then
+            fail "$name.omg builds for $MAC_TARGET" "$(cat "$MAC_W/log")"
+            continue
+        fi
+        rm -f "$MAC_D/shown"
+        MACHRUN_EVENTS=tests/macos/window.events MACHRUN_LOG="$MAC_D/shown" mac "$MAC_D/$name" > "$MAC_D/said" 2>&1
+        assert_eq "$name.omg does what it says ($MAC_TARGET)" "$(cat "tests/macos/$name.expected")" \
+            "$(cat "$MAC_D/said"; echo "=="; cat "$MAC_D/shown" 2>/dev/null)"
+    done
+    assert_contains "no screen is an error ($MAC_TARGET)" "ValueError: window_open: " \
+        "$(MACHRUN_NO_SCREEN=1 mac "$MAC_D/window" 2>&1)"
+    assert_contains "nor is a computer without sound something else ($MAC_TARGET)" "ValueError: audio_open: " \
+        "$(MACHRUN_NO_SOUND=1 mac "$MAC_D/sound" 2>&1)"
+}
+
 for MAC_TARGET in macos-arm64 macos-x64; do
     mac_build examples/hello_world.omg "$MAC_W/hello-$MAC_TARGET" > "$MAC_W/log" 2>&1
     assert_eq "omg writes a program for $MAC_TARGET" "cffaedfe" "$(file_magic "$MAC_W/hello-$MAC_TARGET")"
@@ -162,6 +184,9 @@ mac_all() {
         fi
         rm -rf "$there"
     done
+
+    section "Machine code for $MAC_TARGET, in a stand-in: windows and sound"
+    mac_shows
 
     section "Machine code for $MAC_TARGET, in a stand-in: omg itself"
     mkdir -p "$MAC_D/bin" "$MAC_D/there"
