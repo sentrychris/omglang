@@ -58,6 +58,7 @@ import "typed.omg" as typed
 import "own.omg" as own
 import "pane.omg" as pane
 import "framed.omg" as framed
+import "near.omg" as near
 import "confine.omg" as confine
 import "door.omg" as door
 import "../lib/reads.omg" as reads
@@ -1731,6 +1732,7 @@ proc is_left() { return pending != false or away }
 # Run the scripts of the page on show, and fetch its pictures. That is given up
 # when the user or a script goes elsewhere. When nothing comes of that, as
 # when it is a file to be saved, this goes on where it was (`again`).
+alloc is_past := false               # its scripts had their turn, if it has any
 proc complete(again, scroll_to) {
     if again and unstyled {
         load_styles()
@@ -1742,6 +1744,7 @@ proc complete(again, scroll_to) {
     } elif may_script() and not halt and dom.wants_engine(doc) {
         is_laid_out := js_boot(page_url)
     }
+    is_past := true
     if halt and not is_left() {
         # stopped by the user, perhaps before the page was read to its end
         if js_on {
@@ -2442,6 +2445,11 @@ proc draw_note() {
     return true
 }
 
+# The keyboard is to come to this page, which is in a frame, or from one of its frames.
+proc want_keys() {
+    if elsewhere and (inside != none or with_child != 0) { pane.tell(["mine", 0]) }
+}
+
 proc set_focus(node) {
     alloc old := focus
     alloc same := old != false and node != false and uid_of(old) == uid_of(node)
@@ -2449,9 +2457,7 @@ proc set_focus(node) {
         old.tried := true
         fields_due := true
     }
-    if elsewhere and inside != none and node != false and not framed.is_frame(node) {
-        pane.tell(["mine", 0])
-    }
+    if node != false and not framed.is_frame(node) { want_keys() }
     if js_on and same == false {
         focus := false
         dom.set_focus(false)
@@ -2546,7 +2552,7 @@ proc show_keys() {
 
 # The page hears where the keyboard went even while its pictures are coming.
 proc js_hears() {
-    return js_on and in_script == 0
+    return js_on and (in_script == 0 or is_shift)
 }
 
 # The field that a page wants the keyboard to go to (<input autofocus>), when
@@ -4830,6 +4836,7 @@ proc left(x, y) {
 proc take_keys(has, child, goes_on) {
     alloc had := not elsewhere
     elsewhere := not has
+    with_child := child
     if not has {
         popup := false
         end_find()
@@ -4844,14 +4851,33 @@ proc take_keys(has, child, goes_on) {
     }
 }
 
+alloc with_child := 0               # the frame that has the keys, or has one in it that does
+alloc is_shift := false             # it goes from page to page while a script of one of them runs
+
+# See near.keys_move().
+proc shift_keys(m) {
+    alloc was := is_shift
+    is_shift := true
+    take_keys(m[1], m[2], false)
+    is_shift := was
+}
+
+# A script is about to give the focus to `node`, or to nothing: when another page has the keys, that one hears of it first.
+proc js_claim(node) {
+    if elsewhere and (node == false or not framed.is_frame(node)) and (inside != none or with_child != 0) {
+        pane.tell(["mine", 0])
+        near.keys_move()
+    }
+}
+
 # Scripts hear whether the window has them.
 alloc unsaid := false               # not yet, for they may only pass
 
 proc tell_keys() {
     unsaid := false
-    if js_live() {
+    if js_live() or is_shift and js_on and not js_dead {
         in_script += 1
-        dom.fire_window(elsewhere ? "blur" : "focus", {}, "FocusEvent")
+        dom.fire_window(elsewhere ? "blur" : "focus", {}, "Event")
         in_script -= 1
         js_after()
     }
@@ -5056,6 +5082,7 @@ proc for_all(node, fn) {
 proc show_page(o) {
     showing := true
     inside := has_key(o, "inside") ? o.inside : none      # (not everybody who shows a page knows of frames)
+    near.is_called(has_key(o, "me") ? o.me : 0)
     follow_theme()
     css.set_window(view_w(), view_h())
     zoom := o.zoom
@@ -5097,6 +5124,7 @@ proc show_page(o) {
         stay()
     } elif pending == false and not away {
         if reader != 0 { tell_reader() }
+        turn_is_over()
         pane.tell(["done"])
     }
 }
@@ -5141,6 +5169,7 @@ proc rest(patience) {
         js_pump()
         js_idle()
         pane.pump()
+        reached()
         if away or js_on == false or pane.has_more() {
             break                    # (the browser goes on with it afterwards)
         }
@@ -5176,6 +5205,7 @@ proc rest(patience) {
 # from the network, which is what keeps it alive then.
 proc tick() {
     pane.pump()
+    reached()
     if not seen {
         return true
     }
@@ -5440,6 +5470,7 @@ proc js_restyle() {
 # needed (js_settle), not after every script and every timer. A page
 # that takes a hundred small steps to build itself is laid out once.
 proc js_after() {
+    turn_is_over()
     js_stale := true
     return true
 }
@@ -5470,9 +5501,16 @@ proc js_settle() {
 
 # Start an engine for the page and run the scripts it came with.
 proc js_boot(address) {
+    js_attach(address)
+    return js_scripts()
+}
+
+proc js_attach(address) {
     set_status(say.fill("Running the scripts of {1}", [address]))
     tick()
+    if js_on { return true }                     # (a script of another page has wanted something here just now)
     JS_HOST.learn := learn
+    JS_HOST.still := not may_script()
     JS_HOST.sheets := js_sheets
     alloc how := came
     came := "navigate"
@@ -5485,8 +5523,12 @@ proc js_boot(address) {
     js_on := true
     alloc waited := early
     early := []
-    for one in waited { if type_of(one[0]) == 6 { dom.tell_later(one[0], one[1]) } else { from_far(one) } }
-    return js_scripts()
+    for one in waited {
+        if type_of(one[0]) == 6 {
+            if length(one) == 3 { dom.tell_now(one[0], one[1]) } else { dom.tell_later(one[0], one[1]) }
+        } elif one[0] == "act" { dom.later(one[1]) } else { from_far(one) }
+    }
+    return true
 }
 
 # The page has been read to its end, and has more style sheets than before.
@@ -5572,6 +5614,8 @@ proc js_pump() {
 
 # Nothing of the page's is running now: the moment to free what its scripts no longer reach.
 proc js_collect() {
+    if in_script > 0 { return none }
+    if near.is_crowded() and not js_dead { near.collect_all() }
     alloc freed := dom.collect_if_due()
     if verbose and freed != false {
         note_time(f"collected in {freed[0]} ms: {freed[1]} objects freed, {freed[2]} left")
@@ -5593,7 +5637,6 @@ proc js_hold_load() {
         } elif framed.is_waiting() and not framed.was_calm() {
             # what is in the frames belongs to the page
             pane.wait(20)
-            pane.pump()
             tick()
         } else {
             break
@@ -5885,15 +5928,27 @@ proc js_alert(text) {
 
 proc js_focus(node) {
     if node == false {
+        if with_child != 0 { js_claim(false) }
         set_focus(false)
         return true
     }
     by_key := keys_last
     set_focus(node)
-    if framed.is_frame(node) and framed.number_of(node) != none and not elsewhere {
+    if framed.is_frame(node) and framed.number_of(node) != none and with_child != framed.number_of(node) {
+        if with_child != 0 { pane.tell(["mine", 0]) }
         pane.tell(["enter", framed.number_of(node), 0])
+        near.keys_move()
     }
     return true
+}
+
+# window.focus()
+proc js_window_focus() {
+    if not elsewhere { return none }
+    if with_child != 0 { dom.move_focus(false) } else {
+        pane.tell(["mine", 0])
+        near.keys_move()
+    }
 }
 
 # window.open(). A page can close only a window that was opened for it.
@@ -6070,11 +6125,11 @@ proc js_host() {
     return {open: js_open, close: js_close, fetch: js_fetch, referrer: js_referrer, navigate: js_navigate, fragment: js_fragment, push_state: js_moved_to,
             history: js_history, history_length: js_history_length, name_window: js_name_window, window_name: js_window_name, reflow: js_reflow, sheet_text: js_sheet_text, restyle: js_restyle_host, rect: js_rect,
             view: js_view, scroll: js_scroll, show: show, rolled: js_rolled, roll: js_roll, title: js_set_title, cookie_get: js_cookie_get,
-            cookie_set: js_cookie_set, storage: js_storage, store: js_store, log: js_log, alert: js_alert, focus: js_focus,
+            cookie_set: js_cookie_set, storage: js_storage, store: js_store, log: js_log, alert: js_alert, focus: js_focus, claim: js_claim,
             activate: js_activate, submit: js_submit, complain: complain, hit: js_hit, picture: js_picture, bring: js_bring, hide: js_hide, look: js_look, fonts: js_fonts, held: js_held, state: js_state,
             chosen: chosen.nodes, choose: js_choose, enter: js_enter, chosen_text: js_chosen_text, spots: js_spots, caret_at: js_caret_at,
-            framed: js_framed, far: FAR, target: js_target_of, tell: pane.tell, mine: proc() { if elsewhere { pane.tell(["mine", 0]) } }, origin: own_origin, home: home, apart: is_apart, has_keys: proc() { return not elsewhere or focus != false and framed.is_frame(focus) },
-            step: js_go_step, copy: js_copy, command: js_command, drawn: draw_again}
+            framed: js_framed, far: FAR, target: js_target_of, tell: pane.tell, mine: js_window_focus, origin: own_origin, home: home, apart: is_apart, has_keys: proc() { return not elsewhere or focus != false and framed.is_frame(focus) },
+            stands: proc(address) { page_url := address }, again: proc() { is_anew := inside != none }, step: js_go_step, copy: js_copy, command: js_command, drawn: draw_again}
 }
 
 # --- start --------------------------------------------------------------------------------------
@@ -6096,6 +6151,24 @@ proc js_framed(what, node, name) {
     }
 }
 
+proc happens_now(node, name) {
+    if js_on { return js_do(proc() { return dom.tell_now(node, name) }) }
+    if may_script() { append(early, [node, name, true]) }
+    return none
+}
+
+# A frame is led to a "javascript:" address. `first`: nothing was asked for there before, and it counts as loaded in any case.
+proc runs(no, address, node, first) {
+    alloc code := bytes_to_string(hosts.unescape_bytes(u.trim(address)[11:]))
+    if not may_script() { return none }
+    alloc act := proc() {
+        alloc has_come := csp.may_run("link", code, node) and near.run(no, code)
+        if first and not has_come { dom.tell_now(node, "load") }
+    }
+    if js_on { dom.later(act) } else { append(early, ["act", act]) }
+    return none
+}
+
 proc happens(node, name) {
     if js_on { return dom.tell_later(node, name) }
     if may_script() { append(early, [node, name]) }
@@ -6105,7 +6178,12 @@ proc happens(node, name) {
 # What scripts can do with the windows of other pages, see others.omg.
 alloc FAR := {
     inside: proc() { return inside }, inner: framed.numbers, called: framed.called, node: framed.node_of,
-    ask: proc(message) { return pane.ask(message, none) },
+    ask: proc(message) { return pane.ask(message, none) }, blank: framed.blank, runs: runs, allows: proc(code) { return csp.may_run("link", code, false) },
+    begin: proc() { in_script += 1 }, shift: shift_keys, sync: proc() { pane.ask(["within", 0, none, none], none) },
+    end: proc() {
+        in_script -= 1
+        js_after()
+    },
     leads: proc(no, address) { return lead_to(no, address, ask_for("page", false)) },
     insecure: proc() { return inside != none and length([1 for origin in inside.above if u.starts_with(origin, "http:") and not is_near_by(origin)]) > 0 }
 }
@@ -6120,6 +6198,46 @@ proc is_near_by(origin) {
 proc js_target_of(name) {
     alloc to := target_of(name)
     return to == NEW ? none : to == HERE ? (inside == none ? 0 : inside.no) : to
+}
+
+# Scripts of other pages of this site want something here (near.omg). They get it between two pieces of this page's own work.
+# No script is at work: those of other pages of this site may go on.
+proc turn_is_over() {
+    if in_script > 0 { return none }
+    near.is_done()
+    if is_anew and not near.is_wanted() {
+        is_anew := false
+        pane.tell(["again"])
+    }
+}
+alloc is_anew := false               # a script has written the document, and the page around has not heard of it
+
+alloc is_reached := false
+proc reached() {
+    turn_is_over()
+    if is_reached or not near.is_wanted() or near.is_at_work() or in_after or doc == false { return false }
+    if not js_on {
+        if not scripting or tripped != "" {
+            near.refuse_all()
+            return true
+        }
+        # (while it still loads, its own scripts have their turn where they stand)
+        is_reached := true
+        js_attach(page_url)
+        if is_past { js_scripts() }
+        if whole { dom.finish_load() }
+        is_reached := false
+    }
+    if js_dead { near.refuse_all() } else {
+        near.serve_all(in_script == 0)
+        # the script that wanted something has ended, and what it has promised here comes before anything else
+        dom.settle_promises()
+        turn_is_over()
+        # (what others hold of this page goes when they let go of it, and this one has to let go of theirs)
+        js_collect()
+    }
+    woken := true
+    return true
 }
 
 # Something from another page: scripts hear of it when it is their turn.
@@ -6154,6 +6272,7 @@ proc main() {
     if options.collect_always {
         # for testing: free what scripts no longer reach at every chance
         dom.collect_always()
+        near.collect_always()
     }
     # What needs a file is done now: there are none later. More fonts come
     # from the browser (reads.omg).
@@ -6178,11 +6297,18 @@ proc main() {
     mouse.begin({tell: js_event, live: js_live, view: proc() { return {x: sx, y: sy, top: 0, keys: mods} }})
     css.set_may_count(proc(text, node) { return csp.may_run("attribute", text, node) })
     chosen.set_source(proc() { return [root, *paint.painted(), doc] })
-    framed.begin({ask_for: ask_for, in_page: in_page, said_of: said_of, base: proc() { return base_url }, happens: happens, may_script: may_script, uid_of: uid_of})
+    framed.begin({ask_for: ask_for, in_page: in_page, said_of: said_of, base: proc() { return base_url }, happens: happens, happens_now: happens_now, runs: runs, may_script: may_script, uid_of: uid_of})
     pane.at_once["forgotten"] := proc(m) { return dom.forget_storage() }
     pane.at_once["others"] := proc(m) { return dom.look_again() }
     for name in ["heard", "ported", "unported"] { pane.at_once[name] := from_far }
     pane.at_once["named"] := proc(m) { return framed.renamed(m[1], m[2]) }
+    pane.at_once["reached"] := near.comes
+    pane.set_hurries(near.is_shift)
+    pane.set_waits(reached)
+    pane.at_once["yours"] := proc(m) { return near.is_mine(m[1]) }
+    pane.at_once["freed"] := proc(m) { return near.is_free() }
+    pane.at_once["let"] := proc(m) { return near.let_go(m[1], m[2]) }
+    pane.at_once["over"] := proc(m) { return near.is_over(m[1]) }
     pane.at_once["loaded"] := proc(m) { return framed.loaded(m[1], m[2]) }
     pane.tell(["ready", why])
     loop true {
@@ -6192,6 +6318,8 @@ proc main() {
             alloc ev := pane.poll()
             if ev != false {
                 handle(ev)
+            } elif reached() {
+                # (another page may want more)
             } elif woken and whole {
                 # another page has said something, and the browser waits only for those that have something to do
                 woken := false
