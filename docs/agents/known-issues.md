@@ -82,9 +82,8 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 - A nested proc that uses an enclosing local declared further down is
   a SyntaxError; mutual recursion between nested procs is not
   expressible.
-- A call to a never-defined proc compiles and fails only when reached
-  (use `omg --check` to catch undefined names and static-module
-  export/arity errors without running).
+- A wrong number of arguments for a proc of a module fails only when the
+  line is reached (`omg --check` finds it without running).
 - `subprocess` of a program that cannot be started raises ValueError
   everywhere.
 - Module exports are value snapshots.

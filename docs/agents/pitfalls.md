@@ -13,7 +13,7 @@ them are in [language.md](language.md).
 | `!done` | SyntaxError | `not done` |
 | `'text'` | SyntaxError | `"text"` |
 | `print(x)` for a line | `print` takes a string and adds no newline | `emit x` |
-| `null`, `None`, `nil` | UndefinedIdentError | `none` (lowercase keyword), or `false` |
+| `null`, `None`, `nil` | UndefinedIdentError, the program does not begin | `none` (lowercase keyword), or `false` |
 | `s.length`, `xs.push(v)`, `s.split(",")` | TypeError ("a List has no field or method 'push'"): only dicts have attributes, and values have no methods | `length(s)`, `append(xs, v)`, `str_find`, `list_join`, or a loop |
 | `a if c else b` | SyntaxError | `c ? a : b` |
 | `lambda x: ...` or `x => x + 1` | SyntaxError | `proc(x) { return ... }` (inline anonymous `proc`) |
@@ -171,10 +171,9 @@ them are in [language.md](language.md).
 
 - The caught error is a string `"Kind: message"`. Compare the prefix,
   never the message: wording differs between back ends.
-- A call to an undefined proc compiles, and only fails when reached,
-  so untested code paths can hide typos. Run `bin/omg --check file.omg`
-  to catch undefined names and static-module export or arity errors
-  without running.
+- A name that nothing declares stops the program before it begins, but a
+  wrong field, key or kind of value only fails when the line is reached. Run
+  `bin/omg --check file.omg`, which finds many of these without running.
 
 ## Toolchain traps
 
