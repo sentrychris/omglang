@@ -1,6 +1,6 @@
 # The browser: where this work stands
 
-As of 2026-12-26. It covers
+As of 2026-12-29. It covers
 `tools/browser`, its tests, `tools/lib/keep.omg` and the parts of `tools/draw`
 that were made for it (`svg`, `path`, `layer`, `gradients`, `shadows`,
 `filters`, `round`, `colors`). How it works stands in
@@ -26,21 +26,28 @@ What is missing, in this order:
 
 1. Nobody outside has reviewed any of it: not the cryptography, not the rules
    about sites, not the JavaScript engine.
-2. A page is not locked in. Its scripts run in our own engine, in the same
-   process that holds the user's cookies and can read their files. A mistake in the
-   engine, or in the reader of a font or picture, is enough. Every window is a
-   process ([41](../adr/0041-a-window-is-a-program.md)), but one with all rights of the user.
+2. On Windows a page is not locked in: its process has all rights of the user. On Linux, OMG OS and
+   macOS it has none ([49](../adr/0049-pages-without-rights.md)).
 3. The arithmetic of TLS takes a time that
    [depends on its secrets](../11-browser.md#what-takes-a-time-that-depends-on-secrets).
 4. Passwords are not stored, and nothing warns of a site that imitates another.
 
-Point 2 is the most useful next work: the process that runs pages without
-rights (seccomp, which Linux and OMG OS have),
-and a small one beside it that has the network, cookies and files.
-
 ## What came last, and how far it was checked
 
-The last large pieces were SVG, flex, grid and tables, boxes that scroll, the
+**Pages without rights** (2026-12-29). `browser.omg` was cut in two: what holds the user's things stayed
+there, all that reads what strangers write went to `page.omg`, which runs in a process of its own.
+
+- All suites of `tests/browser.sh` passed with pages locked in, on Linux. In QEMU with OMG OS the
+  scripts with a window ran as well (`windows`, `controls`, `choosing`, `pointing`, `rolling`, `stuck`,
+  `trouble`, `saving`). For Windows it was tried under Wine: 130 pages, and a window with a mouse and keys.
+- 124 pages and their pictures are the same as from the browser before, byte for byte.
+- `tests/browser/liar.omg` takes the page's place and says what it likes. That and two reviews of the
+  whole change found 31 faults, which are repaired, nearly all with a test. The worst: a page that is a file could read any other; four
+  messages ended or stopped the browser; a page could hear what was pasted into the address bar, and take the
+  user elsewhere than where they went; what a page had stored was gone for it after a second.
+- Not tried: a Mac with a window, a real Windows, a page of 4K size on a real screen.
+
+Before that, the last large pieces were SVG, flex, grid and tables, boxes that scroll, the
 standard's HTML parser, modules, fetch and streams, custom elements and shadow
 trees, fonts of pages, forms, and choosing text. The two lines of work (pages, and
 text from right to left with choosing) were joined by hand on the last day.
@@ -89,6 +96,9 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
   Keep that boundary explicit. With a 60 ms timer, two presses 140 ms
   apart produced separate reports even though they made one double click.
   The expected order of the right-click events is Chromium's on Linux.
+- A page's process writes its own error to the browser, which prints it without a window or with `--verbose`: "the page
+  has ended: Traceback…". For a debugger or `strace -f` both processes are the same program; the page's
+  has `--page`.
 - One page: `browser --console --dump --wait 3000 tests/browser/pages/js/NAME.html`, compared
   with `tests/browser/want/js-NAME.txt`. What stands there was printed by Chromium;
   never write our own output there without asking it.
@@ -108,7 +118,7 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 | `letters.js`, `charsets.js` | regular expressions; old encodings |
 
 - Use Liberation Mono at 10 or 20 pixels in pages made to be compared: other fonts have widths in fractions there.
-- When laying out or painting raises an error, `trip()` in `browser.omg` shows a page that
+- When laying out or painting raises an error, `trip()` in `page.omg` shows a page that
   says so, and all later measurements of scripts are 0. A test full of zeros has this cause.
 - Before a commit: `omg --check` on the changed files and `npm test` in `vscode/`, which finds
   calls with too few arguments and writes to imported modules.
@@ -132,7 +142,8 @@ the guide. Dates of scripts are all in UTC; `DateTimeFormat` needs `tools/lib/zo
 
 ## What comes next
 
-1. Lock in the process that runs pages (above). 2. A review of `site.omg`, `net.omg`, `tls.omg`,
-`cookies.omg` by somebody who did not write them. 3. `Intl` with time zones. 4. Several requests at once: a
-page with 50 pictures waits for each. 5. Frames, since many logins and all payment pages use them.
-6. Text in SVG, text in columns, animations.
+1. Frames ([T24](../../BACKLOG.md)), since many logins and all payment pages use them. Each is one more process of
+`pages.omg`, and `page` in `browser.omg` becomes the page with the keyboard among several. 2. A review of `guard.omg`,
+`site.omg`, `net.omg`, `tls.omg`, `cookies.omg` by somebody who did not write them. 3. `Intl` with time zones. 4. Several
+requests at once: a page with 50 pictures waits for each. 5. Rights for a page on Windows: a token without any
+and a job object, which `process_start` cannot give yet. 6. Text in SVG, text in columns, animations.
