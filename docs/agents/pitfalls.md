@@ -138,10 +138,11 @@ them are in [language.md](language.md).
   are preserved everywhere, including C builds.
 - `s := s + piece` (or `s += piece`) in a loop costs what the piece
   costs in machine code and through C, but only in just that form: the
-  sum goes back to the variable, which is an ordinary one (not
-  `d.text`, not one that a closure has captured) and the only holder of
-  the old text. On the VM and wherever else it copies the text each
-  time, which is quadratic: 100,000 one-character appends take 260 ms on
+  sum goes back to the variable, and that is the only holder of the old
+  text. In machine code `d.text := d.text + piece`, `xs[i] += piece` and a
+  variable that a closure has captured are as quick; through C they are
+  not. On the VM and wherever else it copies the text each time, which is
+  quadratic: 100,000 one-character appends take 260 ms on
   the VM. Collect pieces with `append` and join them once with
   `list_join(parts, "")` (linear time; see
   [writing-programs.md](writing-programs.md#building-strings)), or fill
