@@ -1063,23 +1063,33 @@ const _OMG_SURE = 9.2e18;
 function omg_low(a) {
     return typeof a === 'number' ? a | 0 : Number(BigInt.asIntN(32, _omg_big_operand(a, '&')));
 }
-function omg_low_add(a, b) {
+// `taken` is the place of the operator that takes the bits: what is no Int is wrong there.
+function _omg_low_of(r, taken) {
+    if (typeof r === 'number') return r | 0;
+    const before = omg_place;
+    omg_place = taken;
+    const low = omg_low(r);
+    omg_place = before;
+    return low;
+}
+function omg_low_add(a, b, taken) {
     if (typeof a === 'number' && typeof b === 'number') return (a | 0) + (b | 0) | 0;
-    return omg_low(omg_add(a, b));
+    return _omg_low_of(omg_add(a, b), taken);
 }
-function omg_low_sub(a, b) {
+function omg_low_sub(a, b, taken) {
     if (typeof a === 'number' && typeof b === 'number') return (a | 0) - (b | 0) | 0;
-    return omg_low(omg_sub(a, b));
+    return _omg_low_of(omg_sub(a, b), taken);
 }
-function omg_low_mul(a, b) {
+function omg_low_mul(a, b, taken) {
     if (typeof a === 'number' && typeof b === 'number') {
         const r = a * b;
         if (r < _OMG_SURE && r > -_OMG_SURE) return Math.imul(a, b);
     }
-    return omg_low(omg_mul(a, b));
+    return _omg_low_of(omg_mul(a, b), taken);
 }
-// The error of the addition is at `place`.
-function omg_low_mul_add(a, b, c, place) {
+// a * b + X: the place of the addition is `place`. The order is that of the arguments of
+// omg_low_mul with one more behind it.
+function omg_low_mul_add(a, b, place, c, taken) {
     if (typeof a === 'number' && typeof b === 'number' && typeof c === 'number') {
         const r = a * b;
         if (r < _OMG_SURE && r > -_OMG_SURE) return Math.imul(a, b) + (c | 0) | 0;
@@ -1088,18 +1098,18 @@ function omg_low_mul_add(a, b, c, place) {
     omg_place = place;
     const sum = omg_add(r, c);
     omg_place = before;
-    return omg_low(sum);
+    return _omg_low_of(sum, taken);
 }
-function omg_low_shl(a, b) {
+function omg_low_shl(a, b, taken) {
     if (typeof a === 'number' && b >= 0 && b < 32 && typeof b === 'number') return a << b;
-    return omg_low(omg_shl(a, b));
+    return _omg_low_of(omg_shl(a, b), taken);
 }
-function omg_low_shr(a, b) {
+function omg_low_shr(a, b, taken) {
     if (typeof a === 'number' && b >= 0 && b < 32 && typeof b === 'number') {
         if ((a | 0) === a) return a >> b;
         if ((a >>> 0) === a) return a >>> b | 0;
     }
-    return omg_low(omg_shr(a, b));
+    return _omg_low_of(omg_shr(a, b), taken);
 }
 
 // === Indexing / slicing ====================================================
