@@ -4,8 +4,8 @@ Where OMG and OMG OS stand, subsystem by subsystem, and what the rating
 rests on. Last full audit: 2026-12-24, at commit `ab3afbc`, on Linux
 x86-64 and QEMU 8.2 without KVM. How each figure was obtained is in
 [the audit journal](docs/engineering/2026-12-24-audit.md). Rows that
-changed since then rest on the suites they name. Changes since the first
-release, 0.2.0, are listed in [the changelog](CHANGELOG.md#unreleased).
+changed since then rest on the suites they name. What has changed since the first
+release, 0.2.0, is in [the changelog](CHANGELOG.md).
 
 | Level | Name | Means |
 | ----: | ---- | ----- |

@@ -25,7 +25,8 @@ Since then, on `main`:
 - [Starting could damage the disk](handoff/disks-and-devices.md#a-damaged-tree-at-startup),
   rarely and mostly without a warning, and no longer does (K54).
 
-The rest is in [CHANGELOG.md](../CHANGELOG.md) under "Unreleased". What to do next
+The rest is in [CHANGELOG.md](../CHANGELOG.md) under 0.3.0, which is ready to be
+published when the maintainer says so. What to do next
 is at the top of the [backlog](../BACKLOG.md), with who does what now.
 
 ## Start here

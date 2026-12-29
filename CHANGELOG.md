@@ -6,33 +6,35 @@ larger changes are listed; the pull requests have the rest.
 
 ## Unreleased
 
-- K50. Intel's Wi-Fi cards do 802.11n, with up to 150 Mbit/s in the air in place of
-  54, and keep to the limits for the transmitter that the maker of the computer has
-  set. Both were tried with an imitated card only. `omg-wifi` says how fast it sends
-  and hears.
-- G44. Scanners that want a password (Digest, or Basic with a warning when others
-  could hear it) or speak TLS can be used, and "Print…" copies from the scanner to a
-  printer. Printers and scanners sign their certificates themselves: the first one is
-  written down, and another one later is refused until somebody says that it is right.
-  Printers with `ipps://` work that way too.
-- K30. Started from a BIOS, OMG OS has the size that the screen says it has, as it
-  does from UEFI. It was always 1024x768. When the graphics card cannot show that size
-  it is the largest one of the same shape, and the desktop knows how large the screen
-  is in millimetres, for the size of its letters.
-- G55. When the clock is set, as at the start of a computer whose own clock
-  is wrong, programs wait no longer and no shorter for that: messages stay
-  for as long as they should, a program that is asked to end has its time,
-  sound and films go on, and the web server does not close its connections.
-  Only the desktop's windows and its lock did so before.
-  `notify-send -t MS` says how long a message stays.
-- G31. Windows are several times as fast on large screens. A window of
-  3840x2160 whose picture changes as a whole shows 50 pictures a second in
-  place of 7, one of 1920x1080 570 in place of 41. A film in HD with 24 or 30
-  pictures a second now shows all of them on a screen of 3840x2160; it was
-  ten a second ([measured](docs/engineering/2026-12-29-pictures-to-the-screen.md)).
-  Pictures are kept as the screen has them, large ones lie in memory that the
-  program and the window server share (MIT-SHM), and a film's pictures are
-  enlarged on several processors.
+## 0.3.0 (2026-12-29)
+
+**If you use OMG OS 0.2.0, take this version.** The older one can damage the file
+system on its disk while it starts. That is rare, and most of the time nothing says so
+([what happens, and to whom](docs/handoff/disks-and-devices.md#a-damaged-tree-at-startup)).
+A disk that has it already is not mended by this version, so keep a copy of what you need.
+On a computer where OMG OS is installed, "Repair the system on it" from
+[a stick](tools/os/stick/README.md) puts this version beside the old one and leaves what is in
+`/home` and `/etc`. For a virtual machine, take the new image and bring your files over.
+
+**What it was tried on.** The language: Linux on x86-64 and ARM, Windows and macOS on
+Apple's processors, on GitHub's machines. OMG OS: virtual machines (QEMU, and a part of it
+in VirtualBox), one handheld, the Anbernic RG35XXSP, and since this version
+[one laptop](docs/handoff/disks-and-devices.md#the-first-laptop), an Asus X1500E, on whose disk
+it is installed, with its touchpad and its Wi-Fi. No other PC has started it that we know of.
+No real printer, scanner, headset, camera or Braille display was ever used with it, no native
+speaker has read its translations, and nobody outside the project has reviewed its security or
+its cryptography. So do not put it on a computer whose data you need, and do not log in with
+its browser where a stolen password would hurt. [STATUS.md](STATUS.md) says for each part how
+well it works and what that rests on.
+
+**Where to begin.** The language: unpack the archive for your system and run
+`bin/omg examples/hello_world.omg`. OMG OS: `omg-os-0.3.0.zip` has the whole system on one disk
+image, and scripts that start it in QEMU and VirtualBox. `omg-os-kernel-0.3.0.zip` has the kernel
+and its console alone. A stick for a real PC is built from the source
+([how](tools/os/stick/README.md)).
+
+### Repaired
+
 - K54. OMGFS no longer damages its tree while OMG OS starts. `/dev/shm` was
   made without the filesystem's lock while the firewall looked for its rules,
   and once in a great while an item of one got into the tree of the other. The
@@ -40,51 +42,17 @@ larger changes are listed; the pull requests have the rest.
   write a tree that is wrong in memory. A search looks at each key against all
   blocks above it, and cleaning up after a restart keeps its work on the disk
   when it cannot read the tree.
+- K50. Heavy traffic in both directions no longer stops Wi-Fi until its service is
+  started again; that was so in 0.2.0 too. Leaving a network right after choosing it
+  no longer ends the service, and an access point that claims a channel that does not
+  exist is ignored.
+- The screen reader says what a program adds to a line in a terminal once, whenever it
+  looks. It could read all of the line again.
 - I12. The installer carries the keyboard that was chosen over to the first
   start. The menu of two systems says when each was made and which one starts
   by itself. Repairing a disk puts it on the firmware's start list again.
-- I11. Programs for everybody: `omg-pkg install --everybody` and a button in
-  Software ([ADR 46](docs/adr/0046-programs-for-everybody.md)). Root checks what
-  a person has fetched, and a user that nobody is builds it. `omg-pkg` does not
-  follow a source from https to http any more: a source that gives its own key
-  could be led away to one with another key.
-- G48. The settings have pages for what belongs to the computer: the servers
-  that set its clock, the firewall, remote login with SSH, and its name. A
-  computer can be renamed without a restart (`sethostname`).
-- D2. Two fingers on a touchpad also scroll to the sides, and so does a wheel
-  with Shift. The settings have a page for the touchpad: tapping, direction,
-  speed, and whether it is ignored while somebody types, for each user.
-- D3. Disks behind Intel's VMD are found; RAID volumes are left alone. Devices
-  behind hubs of USB 3 work at USB 3's speed. Both were tried with imitated ones
-  only.
-- G54. OMG Films plays AV1 on several processors, two and a half to three times
-  as fast on four, and leaves out pictures that no other one needs when it falls
-  behind.
-- G52. "Planned tasks" is a window for reminders and commands at set times. It shows
-  what `crontab` and `at` have planned too, and how the last time went. The file
-  manager shows at once what other programs change in a folder, also a file that
-  grows. Counting in Disk space and the last step of an archive no longer hold up
-  their windows. `sort`, `tee`, `dd`, `split` and everything that goes to a file with
-  `>` say it when a disk turns out to be full only as the file is closed. An idle
-  terminal wakes 2 to 3 times a second in place of 127.
-- G53. The question for the password of an encrypted disk, the faults of the
-  installer, what printers and scanners report, the Game Boy app, First try, the
-  notice about full memory and the faults of Wi-Fi are shown in the user's language,
-  one of 18 besides English. So are all guides and the pages of all programs in the
-  help. Nobody who speaks them every day has read the texts.
-- L48. A program can give up its rights: after `process_confine()` it uses what it
-  has open, and nothing else ([ADR 45](docs/adr/0045-a-program-gives-up-its-rights.md)).
-  Not on Windows.
-- L47. `shared_make(n)`, `shared_open(number)` and `shared_remove(number)`: memory for
-  programs that were started apart. Not on Windows, not in JavaScript.
-- L49. `Bytes` is a type for byte lists. A loop over the pixels of a picture took
-  18 ms in place of 34 with it.
-- L50. Shared bytes in a circle of objects are let go of. 200 rounds with 33 MB each
-  left 6.6 GB.
-- OMG OS is installed on [the first real PC](docs/handoff/disks-and-devices.md#the-first-laptop),
-  a laptop, with its touchpad and its Wi-Fi.
-- K57. It did not get to its desktop there at first (Asus X1500E, Core
-  i5-1135G7). Five mistakes are repaired:
+- K57. OMG OS did not get to its desktop on the first laptop it was tried on (Asus
+  X1500E, Core i5-1135G7). Five mistakes are repaired:
   - The desktop crashed again and again where the graphics card has its
     memory above 4 GiB.
   - Where the old 8254 timer runs far too slowly, the kernel took the
@@ -99,59 +67,30 @@ larger changes are listed; the pull requests have the rest.
   - On a computer whose clock was years slow, the login gave up on the
     window server at once when the clock was set. It now waits by a
     clock that nobody sets.
-- K27. OMG OS has a driver for the wireless cards Intel Wireless-AC 9461,
-  9462 and 9560 inside of notebooks with an 11th-generation Intel
-  processor, on 2.4 and 5 GHz. It was tested with a card that a program
-  imitates and compared with Linux's driver on the same card. A real 9461
-  has joined the hotspot of a phone and the network of a building. Root
-  can drive other PCI devices from a program too, by `/dev/bus/pci`.
+- G55. When the clock is set, as at the start of a computer whose own clock
+  is wrong, programs wait no longer and no shorter for that: messages stay
+  for as long as they should, a program that is asked to end has its time,
+  sound and films go on, and the web server does not close its connections.
+  Only the desktop's windows and its lock did so before.
+  `notify-send -t MS` says how long a message stays.
 - The screen no longer locks at once when the clock is set forward. The
   window server took the jump for hours without a key pressed. It now
   measures time with a clock that nobody sets, and so do the timers of all
   windows, which stood still when the clock was set back, the restart of
   the program that unlocks the screen, and the wait for windows to close
   when somebody logs out.
-- Num Lock is on when the desktop starts, so the number pad writes digits.
-  It was off, and in a field for a password nobody saw that. Where the
-  number pad moves the pointer it still starts off.
-- Beside the password of a Wi-Fi network stands which keyboard is in use,
-  and another one can be chosen there. The page Network of the settings
-  shows the MAC address of the adapter. The log says of each try to join
-  how far it got, without the name of the network.
 - A Wi-Fi network that hides its name could be joined once and was not
   found again, when the answer to the question for its name was the last
   thing the computer had heard of it.
-- On Windows, `run-vbox.ps1` leaves a VirtualBox machine with the chosen
-  name alone. Start it again in VirtualBox Manager or use `-VmName` to
-  give a new machine a different name. Headless tests pick a fresh name.
-- A shell that asked for its size as soon as it started could see zero
-  rows and zero columns. Terminal and `admin` now set the size before
-  the program starts.
-- G46. When a program crashes, the desktop offers to open its report
-  in Logs. The message names the program. Only the owner sees the
-  offer, and the details stay in the report.
-- K56. The crash service was getting root's user and group numbers
-  even for an ordinary program. It now gets the program's own numbers.
-  Reports reserved for root stay private.
+- Num Lock is on when the desktop starts, so the number pad writes digits.
+  It was off, and in a field for a password nobody saw that. Where the
+  number pad moves the pointer it still starts off.
 - K55. A socket timeout on OMG OS could end early when several timer
   interrupts were late. The kernel now checks the same monotonic clock
   programs use before ending the wait.
-- L44. Programs can catch `ValueError` for malformed JSON, CSV, regular
-  expressions, hex and Base64, `TypeError` for unsupported types, and
-  `IndexError` for a read or write outside a byte buffer. Handlers that
-  caught only `RuntimeError` for those cases need to change. The tools
-  and the formatter now keep the original error when passing it on after
-  cleanup.
-- L45. On macOS, `omg --profile` could end the program if it interrupted
-  a library call. The profiler now counts that time without trying to
-  read OMG's stack inside the library.
-- D2. OMG OS has a driver for the touchpads of newer notebooks, which are
-  on I2C: moving, tapping, dragging, clicking, and scrolling with two
-  fingers. It was tested with controllers and touchpads that programs
-  imitate, one of which Linux's own drivers take for a touchpad of ELAN.
-  A real one, the ELAN1200 of an Asus X1500E, moves, clicks, drags and
-  scrolls. The command `omg-touchpad` says which ones there are. Root can
-  move the mouse from a program by writing to `/dev/input/event1`.
+- K56. The crash service was getting root's user and group numbers
+  even for an ordinary program. It now gets the program's own numbers.
+  Reports reserved for root stay private.
 - A list that folds out where it has no room beside its field lies under
   the pointer at once. A click that took longer than a quarter of a second
   then chose whatever was there. Now only a pull or the next click chooses
@@ -164,19 +103,121 @@ larger changes are listed; the pull requests have the rest.
 - The file manager: a disk that is chosen with the arrow keys stays chosen
   when something is plugged in, and two seconds after the start. On Windows,
   closing a window whose helper is just ending is no error any more.
+- A shell that asked for its size as soon as it started could see zero
+  rows and zero columns. Terminal and `admin` now set the size before
+  the program starts.
+- The file manager and Disk space leave no finished program behind in the
+  list of processes after a copy, a search or a count.
+- On Windows, `run-vbox.ps1` leaves a VirtualBox machine with the chosen
+  name alone. Start it again in VirtualBox Manager or use `-VmName` to
+  give a new machine a different name. Headless tests pick a fresh name.
+
+### New in OMG OS
+
+- OMG OS is installed on [the first real PC](docs/handoff/disks-and-devices.md#the-first-laptop),
+  a laptop, with its touchpad and its Wi-Fi.
+- G31. Windows are several times as fast on large screens. A window of
+  3840x2160 whose picture changes as a whole shows 50 pictures a second in
+  place of 7, one of 1920x1080 570 in place of 41. A film in HD with 24 or 30
+  pictures a second now shows all of them on a screen of 3840x2160; it was
+  ten a second ([measured](docs/engineering/2026-12-29-pictures-to-the-screen.md)).
+  Pictures are kept as the screen has them, large ones lie in memory that the
+  program and the window server share (MIT-SHM), and a film's pictures are
+  enlarged on several processors.
+- G54. OMG Films plays AV1 on several processors, two and a half to three times
+  as fast on four, and leaves out pictures that no other one needs when it falls
+  behind.
+- G52. "Planned tasks" is a window for reminders and commands at set times. It shows
+  what `crontab` and `at` have planned too, and how the last time went. The file
+  manager shows at once what other programs change in a folder, also a file that
+  grows. Counting in Disk space and the last step of an archive no longer hold up
+  their windows. `sort`, `tee`, `dd`, `split` and everything that goes to a file with
+  `>` say it when a disk turns out to be full only as the file is closed. An idle
+  terminal wakes 2 to 3 times a second in place of 127.
+- I11. Programs for everybody: `omg-pkg install --everybody` and a button in
+  Software ([ADR 46](docs/adr/0046-programs-for-everybody.md)). Root checks what
+  a person has fetched, and a user that nobody is builds it. `omg-pkg` does not
+  follow a source from https to http any more: a source that gives its own key
+  could be led away to one with another key.
+- G48. The settings have pages for what belongs to the computer: the servers
+  that set its clock, the firewall, remote login with SSH, and its name. A
+  computer can be renamed without a restart (`sethostname`).
+- G44. Scanners that want a password (Digest, or Basic with a warning when others
+  could hear it) or speak TLS can be used, and "Print…" copies from the scanner to a
+  printer. Printers and scanners sign their certificates themselves: the first one is
+  written down, and another one later is refused until somebody says that it is right.
+  Printers with `ipps://` work that way too.
+- D2. OMG OS has a driver for the touchpads of newer notebooks, which are
+  on I2C: moving, tapping, dragging, clicking, and scrolling with two
+  fingers. It was tested with controllers and touchpads that programs
+  imitate, one of which Linux's own drivers take for a touchpad of ELAN.
+  A real one, the ELAN1200 of an Asus X1500E, moves, clicks, drags and
+  scrolls. The command `omg-touchpad` says which ones there are. Root can
+  move the mouse from a program by writing to `/dev/input/event1`.
+- D2. Two fingers on a touchpad also scroll to the sides, and so does a wheel
+  with Shift. The settings have a page for the touchpad: tapping, direction,
+  speed, and whether it is ignored while somebody types, for each user.
+- D3. Disks behind Intel's VMD are found; RAID volumes are left alone. Devices
+  behind hubs of USB 3 work at USB 3's speed. Both were tried with imitated ones
+  only.
+- K27. OMG OS has a driver for the wireless cards Intel Wireless-AC 9461,
+  9462 and 9560 inside of notebooks with an 11th-generation Intel
+  processor, on 2.4 and 5 GHz. It was tested with a card that a program
+  imitates and compared with Linux's driver on the same card. A real 9461
+  has joined the hotspot of a phone and the network of a building. Root
+  can drive other PCI devices from a program too, by `/dev/bus/pci`.
+- K50. Intel's Wi-Fi cards do 802.11n, with up to 150 Mbit/s in the air in place of
+  54, and keep to the limits for the transmitter that the maker of the computer has
+  set. Both were tried with an imitated card only. `omg-wifi` says how fast it sends
+  and hears.
+- K30. Started from a BIOS, OMG OS has the size that the screen says it has, as it
+  does from UEFI. It was always 1024x768. When the graphics card cannot show that size
+  it is the largest one of the same shape, and the desktop knows how large the screen
+  is in millimetres, for the size of its letters.
+- G53. The question for the password of an encrypted disk, the faults of the
+  installer, what printers and scanners report, the Game Boy app, First try, the
+  notice about full memory and the faults of Wi-Fi are shown in the user's language,
+  one of 18 besides English. So are all guides and the pages of all programs in the
+  help. Nobody who speaks them every day has read the texts.
+- Beside the password of a Wi-Fi network stands which keyboard is in use,
+  and another one can be chosen there. The page Network of the settings
+  shows the MAC address of the adapter. The log says of each try to join
+  how far it got, without the name of the network.
+- G46. When a program crashes, the desktop offers to open its report
+  in Logs. The message names the program. Only the owner sees the
+  offer, and the details stay in the report.
 - OMG OS: the file that MediaTek's chip for Wi-Fi needs comes with the system,
   unchanged and with [its licence](tools/wifi/firmware/README.md), so nobody has
   to look for it. Still nobody has tried a real adapter.
 - The licence of AV1's patents lies
   [beside the decoder](tools/video/AV1-PATENTS.txt) and is on the disk of OMG OS.
-- JavaScript: a proc with some hundreds of tests of one name can be read by
-  browsers with a small stack. The playground stopped with "Maximum call stack
-  size exceeded" in Chrome on Windows.
-- The file manager and Disk space leave no finished program behind in the
-  list of processes after a copy, a search or a count.
 - The desktop offers Sleep beside Switch off. It keeps windows open and
   locks the screen for people with a password. The bar hears of changes
   to the battery and cable from the power service.
+
+### The language
+
+- L44. Programs can catch `ValueError` for malformed JSON, CSV, regular
+  expressions, hex and Base64, `TypeError` for unsupported types, and
+  `IndexError` for a read or write outside a byte buffer. Handlers that
+  caught only `RuntimeError` for those cases need to change. The tools
+  and the formatter now keep the original error when passing it on after
+  cleanup.
+- L48. A program can give up its rights: after `process_confine()` it uses what it
+  has open, and nothing else ([ADR 45](docs/adr/0045-a-program-gives-up-its-rights.md)).
+  Not on Windows.
+- L47. `shared_make(n)`, `shared_open(number)` and `shared_remove(number)`: memory for
+  programs that were started apart. Not on Windows, not in JavaScript.
+- L49. `Bytes` is a type for byte lists. A loop over the pixels of a picture took
+  18 ms in place of 34 with it.
+- L50. Shared bytes in a circle of objects are let go of. 200 rounds with 33 MB each
+  left 6.6 GB.
+- L45. On macOS, `omg --profile` could end the program if it interrupted
+  a library call. The profiler now counts that time without trying to
+  read OMG's stack inside the library.
+- JavaScript: a proc with some hundreds of tests of one name can be read by
+  browsers with a small stack. The playground stopped with "Maximum call stack
+  size exceeded" in Chrome on Windows.
 
 ## 0.2.0 (2026-12-26)
 
