@@ -38,6 +38,7 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/bytes`](bytes.md) | Bytes as text (hex, Base64), and numbers in files and packets. |
 | [`std/text`](text.md) | Working with whole texts: what changed between two, the words of a command line, an order for names with numbers, the word that was probably meant, sizes and times for people. |
 | [`std/unicode`](unicode.md) | Letters of all scripts. |
+| [`std/charset`](charset.md) | Text that is not UTF-8: files of older programs, mails, web pages. |
 
 ## Files, programs and the terminal
 
