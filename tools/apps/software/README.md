@@ -40,6 +40,12 @@ one has fetched, and checks it again
 these programs and can open them. If somebody has a program of their own
 that everybody has, too, the window shows their own.
 
+Programs have their pictures also before they are installed: those that
+their source has ([more](../../../docs/13-packages.md#running-a-source)).
+They are fetched after the lists, when nothing else goes on, and kept.
+One that does not come, or is not what was signed, is left out, and the
+usual box stands there.
+
 F5 reads the lists of the sources again, Ctrl+F goes to the search.
 
 | File | |
@@ -50,5 +56,4 @@ F5 reads the lists of the sources again, Ctrl+F goes to the search.
 | [`everybody.omg`](everybody.omg) | The copy that runs as root, and how the window speaks with it |
 
 `tests/run.sh software` tests it, and `os-system` tries an update for
-everybody on the whole system. Not there yet: pictures of programs before
-they are installed.
+everybody on the whole system.
