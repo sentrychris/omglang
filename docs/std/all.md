@@ -333,6 +333,7 @@ Taking an error apart. [More](errors.md)
 - [`errors.group(err: String): String`](errors.md#group): The first name of the kind.
 - [`errors.text(err: String): String`](errors.md#text): What happened, without the kind in front.
 - [`errors.is_kind(err: String, wanted: String): Bool`](errors.md#is_kind): Would `except _: wanted` take the error?
+- [`errors.again(err: String, doing: String)`](errors.md#again): Raise a caught error once more, with what the program was doing in front of its text.
 
 ## std/test
 

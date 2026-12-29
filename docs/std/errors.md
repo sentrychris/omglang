@@ -29,6 +29,7 @@ kind, to count or to log by kind, to hand it on.
 | [`group`](#group) | The first name of the kind. |
 | [`text`](#text) | What happened, without the kind in front. |
 | [`is_kind`](#is_kind) | Would `except _: wanted` take the error? |
+| [`again`](#again) | Raise a caught error once more, with what the program was doing in front of its text. |
 
 ## kind
 
@@ -82,4 +83,20 @@ alloc err := "FileError.NotFound: there is no 'x'"
 errors.is_kind(err, "FileError")                   # true
 errors.is_kind(err, "FileError.NotFound")          # true
 errors.is_kind(err, "FileError.Full")              # false
+```
+
+## again
+
+```omg
+errors.again(err: String, doing: String)
+```
+
+Raise a caught error once more, with what the program was doing in front of its text. The
+kind stays, so whoever catches it can still tell what happened.
+
+```omg
+proc size_of(path) {
+    try { return int(read_file(path)) } except err { errors.again(err, "the size") }
+}
+size_of("no such file")                            # FileError.NotFound
 ```
