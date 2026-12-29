@@ -115,6 +115,7 @@ EOF
 for name in greeter shell; do
     lg_wrapper "$LG/service" "omg-$name" <<EOF
 n=\$(bash "$LG/next" "$LG/service" $name)
+[ $name\$n = greeter1 ] || [ $name = shell ] || bash "$LG/service/bin/dead" \$PPID >> "$LG/service/dead"
 echo "$name \$n: \$USER \$HOME \$XDG_RUNTIME_DIR \$DISPLAY \$XAUTHORITY \$PWD"
 [ -f "tests/login/$name-\$n.txt" ] || cd "$REPO_ROOT"
 [ -f "tests/login/$name-\$n.txt" ] || { touch "$LG/service/done"; exec sleep 100; }
@@ -124,6 +125,16 @@ EOF
 done
 
 cp "$LG/bin/omg-keys" "$LG/service/bin/"
+# When somebody has logged out, the program with their passwords has ended, and somebody has
+# asked for its exit code.
+cat >> "$LG/service/bin/dead" <<'EOF'
+for i in $(seq 50); do
+    left=$(cat /proc/[0-9]*/stat 2> /dev/null | grep -c "(omg-keys) . $1 ")
+    [ "$left" = 0 ] && break
+    sleep 0.1
+done
+echo "$left"
+EOF
 
 # It is started for somebody who has not said their password, and gets no words of theirs.
 lg_wrapper "$LG/service" omg-sticks <<EOF
@@ -231,6 +242,7 @@ assert_eq "and the files of Windows and Linux on the computer's own disks" \
 8 of them closed again' "$("$LG/bin/users_test" disks 2>&1)"
 assert_eq "it finds the sticks that are plugged in" '[/media/MY STICK, /media/back\slash, /media/LARGE]' "$("$LG/bin/users_test" sticks 2>&1)"
 lg_same service "the service does what it may do, and nothing else"
+assert_eq "what had their passwords is gone when they are" "0" "$(sort -u "$LG/service/dead")"
 assert_eq "and writes the files that it was asked to" "$(printf 'address 10.0.0.5/24\nlayout = "fr"\nlanguage = ""\nlayout = "fr"')" \
     "$(cd "$LG/service/root" && cat etc/network etc/login/omg/desktop.toml home/ada/.config/omg/desktop.toml)"
 assert_eq "what asks for the password of the disk is told the language, once for each" "--language ar
