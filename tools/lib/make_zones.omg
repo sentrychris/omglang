@@ -3,56 +3,207 @@
 # tools/lib/make_zones.omg
 #
 # Writes std/zones.omg from the time zone database of this machine
-# (/usr/share/zoneinfo, the package tzdata). Run it from the root of the
+# (/usr/share/zoneinfo, the packages tzdata and tzdata-legacy). Run it from the root of the
 # repository when a country has changed its clocks:
 #
 #   bin/omg tools/lib/make_zones.omg > /tmp/zones.omg && mv /tmp/zones.omg std/zones.omg
 
-import "std/str" as str
+import "std/dict" as dict
 import "std/list" as list
+import "std/str" as str
+import "std/time" as time
 
 alloc DIR := "/usr/share/zoneinfo/"
+alloc LAST := 2037                      # as far as the files of the system name each change
 
-# The rule for the years to come is the last line of a zone's file.
-proc rule_of(name) {
+# === The Past ================================================================
+#
+# What a clock did since 1970 is written as rules, each from one moment to the next, because
+# "the last Sunday in March and in October" is shorter than all the days. A rule with two
+# days in a year is worth its length when it gives four changes or more. Else each change
+# begins a rule for a clock that stands still.
+
+proc year_at(sec) { return time.date_of(sec // 86400)[0] }
+
+# Both changes that a rule has in a year, in their order: [moment, [offset, name]].
+proc changes(r, year) {
+    alloc a := [time._comes(r.from, year, r.winter[0]), r.summer]
+    alloc b := [time._comes(r.to, year, r.summer[0]), r.winter]
+    return a[0] < b[0] ? [a, b] : [b, a]
+}
+
+# What the clock of a zone showed in 1970, and each change of it, as in `changes`. The rule
+# for the time behind the last one is in `rule`.
+proc history(name) {
     alloc f := file_open(DIR + name, "rb")
     alloc b := file_read(f)
     file_close(f)
     alloc end := length(b) - 1
     alloc from := end - 1
     loop b[from] != 10 { from -= 1 }
-    return bytes_to_string(b[from + 1:end])
+    alloc z := time._tzif(b)
+    alloc all := [[0, time._clock_at(z, 0)]]
+    alloc moments := [sec for sec in z.times if sec > 0]
+    alloc last := length(z.times) == 0 ? 0 : z.times[-1]
+    # Some systems have files in which only the rule says what comes in the next years.
+    if z.rule.summer != none {
+        for year in year_at(last)..=LAST { for [sec, _] in changes(z.rule, year) { if sec > last { append(moments, sec) } } }
+    }
+    for sec in moments {
+        alloc now := time._clock_at(z, sec)
+        if now != all[-1][1] { append(all, [sec, now]) }
+    }
+    return {all: all, rule: bytes_to_string(b[from + 1:end])}
 }
+
+# How many of the changes behind number `k` a rule gives when it begins there, or -1 when
+# it says something else about the time from `k` on.
+proc fits(r, all, k) {
+    if time._by_rule(r, all[k][0]) != all[k][1] { return -1 }
+    if r.summer == none { return 0 }
+    alloc n := k + 1
+    for year in year_at(all[k][0]) - 1..=LAST {
+        for change in changes(r, year) {
+            if change[0] <= all[k][0] { continue }
+            if n == length(all) or change != all[n] {
+                # A change that never was may not come before the next rule begins.
+                return n < length(all) and change[0] < all[n][0] ? n - k - 2 : n - k - 1
+            }
+            n += 1
+        }
+    }
+    return n - k - 1
+}
+
+# The ways in which a rule can say the day of a change, for a clock that is `offset` ahead.
+proc ways(sec, offset) {
+    alloc out := []
+    alloc day := (sec + offset) // 86400
+    alloc at := (sec + offset) % 86400
+    # Midnight can be 24 o'clock of the day before.
+    for [days, hour] in at < 14400 ? [[day, at], [day - 1, at + 86400]] : [[day, at]] {
+        alloc [year, month, d] := time.date_of(days)
+        alloc behind := hour == 7200 ? "" : "/" + short(hour)
+        alloc on := time.weekday_of(days)
+        if d <= 28 { append(out, f"M{month}.{(d + 6) // 7}.{on}{behind}") }
+        if d + 7 > time.days_in(year, month) { append(out, f"M{month}.5.{on}{behind}") }
+        alloc n := days - time.days_of(year, 1, 1) + (month > 2 and time.is_leap(year) ? 0 : 1)
+        if month != 2 or d != 29 { append(out, f"J{n}{behind}") }
+    }
+    return out
+}
+
+# hh[:mm[:ss]]
+proc short(sec) {
+    if sec < 0 { return "-" + short(0 - sec) }
+    alloc out := "" + sec // 3600
+    if sec % 3600 != 0 { out := out + f":{sec // 60 % 60:02}" }
+    return sec % 60 == 0 ? out : out + f":{sec % 60:02}"
+}
+
+proc letters(name) {
+    for c in name { if not (c >= "A" and c <= "Z" or c >= "a" and c <= "z") { return f"<{name}>" } }
+    return name
+}
+
+proc stands(clock) { return letters(clock[1]) + short(0 - clock[0]) }
+
+# The history as [[since, rule], ...]. The last rule is the one that the zone has today.
+proc pieces(h) {
+    alloc all := h.all
+    alloc today := time._rule(h.rule)
+    alloc last := length(all) - 1
+    if fits(today, all, last) != 0 and today.summer == none { raise("ValueError", "a zone does not end with its rule") }
+    loop last > 0 and fits(today, all, last - 1) == length(all) - last { last -= 1 }
+    alloc out := []
+    alloc k := 0
+    loop k < last {
+        alloc best := stands(all[k][1])
+        alloc most := 3
+        for a in [k, k + 1] {
+            if a + 2 >= length(all) or all[a][1] != all[a + 2][1] or all[a][1][0] == all[a + 1][1][0] { continue }
+            alloc ahead := all[a + 1][1][0] > all[a][1][0]
+            alloc winter := all[ahead ? a : a + 1][1]
+            alloc summer := all[ahead ? a + 1 : a][1]
+            alloc begin := stands(winter) + (summer[0] == winter[0] + 3600 ? letters(summer[1]) : stands(summer))
+            for x in ways(all[a + 1][0], all[a][1][0]) {
+                for y in ways(all[a + 2][0], all[a + 1][1][0]) {
+                    alloc rule := begin + "," + (ahead ? x + "," + y : y + "," + x)
+                    alloc n := fits(time._rule(rule), all, k)
+                    if n > most {
+                        most := n
+                        best := rule
+                    }
+                }
+            }
+        }
+        append(out, [all[k][0], best])
+        k += most > 3 ? most + 1 : 1
+        if k > last { k := last }
+    }
+    append(out, [all[last][0], h.rule])
+    return out
+}
+
+# === All Places ==============================================================
 
 alloc names := []
 for l in str.split(read_file(DIR + "zone.tab"), "\n") {
     if l != "" and l[0] != "#" { append(names, str.split(l, "\t")[2]) }
 }
-alloc rules := {}
-for name in list.sort(names) {
-    alloc r := rule_of(name)
-    if not has_key(rules, r) { rules[r] := [] }
-    append(rules[r], name)
+names := list.sort(names)
+alloc past := {}                        # the pieces for each name, and
+alloc places := {}                      # the first place for each such list as a text
+for name in names {
+    past[name] := pieces(history(name))
+    alloc text := f"{past[name]}"
+    if not has_key(places, text) { places[text] := name }
 }
 # Names that a place had before, or has as well (Chrome says Asia/Calcutta), and
 # those of no place (Etc/GMT+5): for each the first place with the same clock, or
-# its rule where there is none. The files of some are missing where a system has
+# its own rules where there is none. The files of some are missing where a system has
 # them in a package of their own.
 alloc lines := str.split(read_file(DIR + "tzdata.zi"), "\n")
 alloc version := str.split(lines[0], " ")[2]
-alloc others := {}
+alloc others := {}                      # a place, or the pieces as a text: names
+alloc own := {}                         # the pieces for such a text
 for l in lines {
     alloc parts := str.split(l, " ")
     if parts[0] != "L" and parts[0] != "Z" { continue }
     alloc name := parts[0] == "L" ? parts[2] : parts[1]
     if name in names or name == "Factory" { continue }
-    alloc same := parts[1]
-    if not (same in names) {
-        same := rule_of(same)
-        if has_key(rules, same) { same := rules[same][0] }
-    }
+    alloc found := pieces(history(file_exists(DIR + name) ? name : parts[1]))
+    alloc same := f"{found}"
+    if has_key(places, same) { same := places[same] } else { own[same] := found }
     if not has_key(others, same) { others[same] := [] }
     append(others[same], name)
+}
+
+# The rules of the past have numbers, those that are there most often the shortest.
+alloc often := {}
+for each in dict.values(past) + dict.values(own) {
+    for [_, rule] in each[:-1] { often[rule] := (has_key(often, rule) ? often[rule] : 0) + 1 }
+}
+alloc numbers := {}
+for rule in list.sort_on(dict_keys(often), proc(rule) { return [0 - often[rule], rule] }) { numbers[rule] := length(numbers) }
+
+proc base36(n) {
+    alloc out := ""
+    loop out == "" or n > 0 {
+        out := "0123456789abcdefghijklmnopqrstuvwxyz"[n % 36] + out
+        n := n // 36
+    }
+    return out
+}
+
+# " 3 1a2b 0 2cd": number of a rule, how long it was so, the next, and so on.
+proc written(all) {
+    alloc out := ""
+    for i in 0..length(all) - 1 {
+        alloc long := all[i + 1][0] - all[i][0]
+        out := out + " " + base36(numbers[all[i][1]]) + " " + (long % 900 == 0 ? base36(long // 900) : "." + base36(long))
+    }
+    return out
 }
 
 emit f";;;omg
@@ -62,63 +213,132 @@ emit f";;;omg
 #     import \"std/zones\" as zones
 #
 # Programs use `std/time`. This is for machines without /usr/share/zoneinfo: the clock of
-# each place as it is now and will be, as a POSIX rule, and not as it was in the past.
+# each place as it is now and will be, as a POSIX rule, and what it was since 1970.
 # Written by tools/lib/make_zones.omg from release {version} of the IANA time zone database,
 # which is in the public domain.
 
 import \"std/list\" as list
+import \"std/str\" as str
 
+# The rule of today, and the places that have it. Behind the name of a place is its past
+# since 1970: the number of a rule in _past_rules, how long it was so, the next rule, and so
+# on up to the one of today. Numbers are to the base of 36, times in quarters of an hour or,
+# with a dot in front, in seconds.
 alloc _RULES := ["
-proc write(names, end) {
+
+# One to a line where there is a past, else as many as there is room for.
+proc write(entries) {
     alloc line := ""
-    for i, name in names {
-        alloc next := f"\"{name}\"{i < length(names) - 1 ? "," : ""}"
-        if length(line) + length(next) > 100 {
+    for i, entry in entries {
+        alloc next := f"\"{entry}\"{i < length(entries) - 1 ? "," : ""}"
+        if line != "" and (" " in entry or " " in line or length(line) + length(next) > 100) {
             emit f"        {line}"
             line := ""
         }
         line := line + (line == "" ? "" : " ") + next
     }
     emit f"        {line}"
-    emit f"    {end}"
 }
-for r in list.sort(dict_keys(rules)) {
-    emit f"    [\"{r}\", ["
-    write(rules[r], "]],")
+alloc now := {}
+for name in names {
+    alloc rule := past[name][-1][1]
+    if not has_key(now, rule) { now[rule] := [] }
+    append(now[rule], name + written(past[name]))
 }
-emit "]
-
-# Names that a place had before, or has as well, and those of no place, behind a
-# name from above or a rule.
-alloc _OTHERS := ["
-for now in list.sort(dict_keys(others)) {
-    emit f"    [\"{now}\", ["
-    write(list.sort(others[now]), "]],")
+for rule in list.sort(dict_keys(now)) {
+    emit f"    [\"{rule}\", ["
+    write(now[rule])
+    emit "    ]],"
 }
 emit "]
 
-alloc _known := {}
+# Names that a place had before, or has as well, behind the name of the place, and those of
+# no place, as above."
+emit "alloc _OTHERS := ["
+for same in list.sort(dict_keys(others)) {
+    alloc its := list.sort(others[same])
+    alloc is_place := not has_key(own, same)
+    emit f"    [\"{is_place ? same : own[same][-1][1]}\", ["
+    write(is_place ? its : [name + written(own[same]) for name in its])
+    emit "    ]],"
+}
+emit "]
+
+alloc _past := none
+
+proc _past_rules() {
+    if _past == none {
+        _past := str.split("
+alloc line := ""
+alloc indent := "            "
+for rule in dict_keys(numbers) {
+    if length(line) + length(rule) > 95 {
+        emit f"{indent}\"{line} \" +"
+        indent := "                "
+        line := ""
+    }
+    line := line + (line == "" ? "" : " ") + rule
+}
+emit f"{indent}\"{line}\", \" \")"
+emit "    }
+    return _past
+}
+
+alloc _known := {}                      # name of a place: its rule today, and its past
+
+proc _places() {
+    if length(_known) == 0 {
+        for [rule, places] in _RULES { for each in places { _known[str.split(each, \" \")[0]] := [rule, each] } }
+    }
+    return _known
+}
+
+# The rule of today and the past as they are written above, or none.
+proc _entry(name) {
+    alloc places := _places()
+    if has_key(places, name) { return places[name] }
+    for [same, others] in _OTHERS {
+        for each in others {
+            if str.split(each, \" \")[0] == name { return has_key(places, same) ? places[same] : [same, each] }
+        }
+    }
+    return none
+}
 
 # The rule for a name, or \"\".
 #
 #     zones.rule_of(\"Europe/Berlin\")             # \"CET-1CEST,M3.5.0,M10.5.0/3\"
 proc rule_of(name) {
-    if length(_known) == 0 {
-        for pair in _RULES {
-            for each in pair[1] { _known[each] := pair[0] }
-        }
+    alloc entry := _entry(name)
+    return entry == none ? \"\" : entry[0]
+}
+
+# For std/time: all rules since 1970, as [[since, rule], ...] with the seconds since then,
+# the one of today last. Empty when there is no such name.
+proc _past_of(name) {
+    alloc entry := _entry(name)
+    if entry == none { return [] }
+    alloc words := str.split(entry[1], \" \")
+    alloc out := []
+    alloc sec := 0
+    alloc i := 1
+    loop i < length(words) {
+        append(out, [sec, _past_rules()[_number(words[i])]])
+        alloc long := words[i + 1]
+        sec += long[0] == \".\" ? _number(long[1:]) : _number(long) * 900
+        i += 2
     }
-    if has_key(_known, name) { return _known[name] }
-    for pair in _OTHERS {
-        if name in pair[1] { return has_key(_known, pair[0]) ? _known[pair[0]] : pair[0] }
-    }
-    return \"\"
+    append(out, [sec, entry[0]])
+    return out
+}
+
+proc _number(text) {
+    alloc n := 0
+    for b in string_bytes(text) { n := n * 36 + (b >= 97 ? b - 87 : b - 48) }
+    return n
 }
 
 # All names, in the order of the alphabet.
 #
 #     zones.names()[0]                           # \"Africa/Abidjan\"
-proc names() {
-    rule_of(\"\")
-    return list.sort(dict_keys(_known))
-}"
+proc names() { return list.sort(dict_keys(_places())) }"

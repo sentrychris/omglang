@@ -1564,8 +1564,8 @@ the last day of February, and a day later it is the same time of day, also
 when the clocks were changed in the night. An hour is always an hour.
 
 The past of a zone is in the files of the system (`/usr/share/zoneinfo`).
-Windows and browsers have none, and there a zone has the rule of today for
-all years. The names of months and days are English.
+Windows and browsers have none, and there the library's own table has it
+since 1970. The names of months and days are English.
 
 ## CLI args
 
