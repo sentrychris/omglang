@@ -177,6 +177,11 @@ for in_chip in x64 arm64; do
     mkdir -p "$IN_W/$in_name/bin"
     cp -R "${OMG_NATIVE%/*}/std" "${OMG_NATIVE%/*}/x64" "$IN_W/$in_name/bin/"
     cp "$OMG_NATIVE" "$IN_W/$in_name/bin/omg"
+    # The programs beside it, which a real archive has too.
+    for in_file in omg-debug omg-lsp omg-pkg; do
+        printf '#!/bin/sh\necho %s\n' "$in_file" > "$IN_W/$in_name/bin/$in_file"
+        chmod +x "$IN_W/$in_name/bin/$in_file"
+    done
     cp -R examples LICENSE CHANGELOG.md "$IN_W/$in_name/"
     [ -n "$OMG_WINDOWS" ] || tar -C "$IN_W" -czf "$in_dist/$in_name.tar.gz" "$in_name"
     rm -r "${IN_W:?}/$in_name"
@@ -224,6 +229,8 @@ if [ "$IN_KIND" = linux-x64 ] && command -v dpkg-deb >/dev/null 2>&1 && command 
     dpkg-deb -x "$in_dist/omglang_${in_version}_amd64.deb" "$IN_W/debian"
     assert_eq ".deb: omg finds its files through its link" "Hello, World!" \
         "$("$IN_W/debian/usr/bin/omg" "$IN_W/debian/usr/share/doc/omglang/examples/hello_world.omg" 2>&1)"
+    assert_eq ".deb: and so do the programs beside it" "omg-debug omg-lsp omg-pkg" \
+        "$(for in_file in omg-debug omg-lsp omg-pkg; do "$IN_W/debian/usr/bin/$in_file"; done 2>&1 | xargs)"
     assert_eq ".deb: it comes before the version itself" "amd64 yes" \
         "$(dpkg-deb -f "$in_dist/omglang_${in_version}_amd64.deb" Architecture) $(dpkg --compare-versions "$(dpkg-deb -f "$in_dist/omglang_${in_version}_amd64.deb" Version)" lt 9.4.0 && echo yes)"
     assert_eq ".deb: nobody may write to it but root" "" "$(dpkg-deb -c "$in_dist/omglang_${in_version}_arm64.deb" | grep -Ev '^(drwxr-xr-x|-rw-r--r--|-rwxr-xr-x|lrwxrwxrwx) root/root')"
