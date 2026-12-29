@@ -89,7 +89,7 @@ import "std/str" as str
 emit str.upper("Grüße")                     # GRÜSSE
 emit str.trim("  much room  ")              # much room
 emit str.replace("one two", "two", "three") # one three
-emit str.split("red,green,blue", ",")       # [red, green, blue]
+emit str.split("red,green,blue", ",")       # ["red", "green", "blue"]
 emit str.starts_with("umbrella", "um")      # true
 ```
 
