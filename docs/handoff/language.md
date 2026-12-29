@@ -127,7 +127,8 @@ hands on what another proc gives.
 
 1. Of the 1,800 `except` blocks in the repository nearly all take every error. Where one means a
    missing key or a missing file, say so.
-2. Fields of classes cannot have types ([ADR 13](../adr/0013-optional-types.md)).
+2. Interfaces and type parameters ([ADR 75](../adr/0075-types-for-whole-programs.md)); tasks and generators, which are made
+   of the coroutines that every back end has now ([ADR 76](../adr/0076-tasks.md)).
 3. Compression, TLS and HTTP are in `tools/lib`, not in `std/`.
 4. Speed: `rt_index` with a dict and a text, `length(self.x)`, `list_pop` and `has_key` in place,
    growing in place for variables that closures share and for fields. Kernels for ARM
@@ -140,6 +141,16 @@ Smaller things that are known and not repaired:
 - JavaScript says `Infinity` where the others say `inf` in the text of an error.
 - `omg FILE` does not give back a text or a byte list of 256 KiB and more that only the program's end
   frees.
+- An object that holds its own coroutine is never given back once that has begun and not ended: about 6 KB for each in
+  machine code. The search for values that hold each other does not look into a stack that stands still.
+- A chain of files that import the next one in both branches of an `if` doubles the program with each file: 126 MB of
+  bytecode for 18 of them (`cc_put_module`, since ADR 108).
+- `omg --test --only TEXT` that fits no test ends with 0. `omg --build a.omg a.omg` writes over the source, `omg --build` to a
+  device sets its mode, and through a link it cannot replace a program that is running.
+- 1,000 comprehensions in one proc take machine code 20 s, 4,000 `defer` in blocks of one proc the compiler 5 s.
+- `co_fail(c, "")` goes on in the interpreter as `co_run` does, and is an error elsewhere.
+- `install.ps1`: an update that is refused when `bin` has moved already leaves no omg; running it again puts it there.
+  `fish_add_path` stays when omg is uninstalled.
 - `pty_write` to a closed terminal raises in machine code and returns -1 through C.
 - `--check` says of `alloc f := b[name]` and `f()` that an Int cannot be called, where `b: {Int}` is an object
   that has such a method.
@@ -159,7 +170,7 @@ Smaller things that are known and not repaired:
   Windows has no Python, so its test is skipped there. Not tried in a debugger from Microsoft
   (it is DWARF, not PDB).
 - Machine code for macOS and for Linux on ARM runs on GitHub's machines and in emulators, nowhere
-  else. There are no windows and no sound on macOS.
+  else. Windows, sound and lldb on macOS were seen on GitHub's Macs with Intel processors, not on one with ARM.
 - Windows itself is GitHub's Windows Server and Wine. No desktop version was tried by a test.
 
 ## How mistakes were found
