@@ -2526,6 +2526,19 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         see: ['length']
     }),
     b({
+        name: 'same',
+        category: 'Reflection',
+        signatures: ['same(a, b)'],
+        params: [{ name: 'a', doc: 'Any value.' }, { name: 'b', doc: 'Any value.' }],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Are these one and the same list, dict, object or proc?',
+        details: '`==` compares what is in two lists or dicts; this asks whether they are one, so that a change of one is seen in the other. Strings, numbers, bools and `none` have no place of their own: they are the same when they are of one kind and equal. The class of an object is not asked for its `__eq__`.',
+        returns: '`true` or `false`.',
+        returnType: 'bool',
+        example: 'alloc a := [1]\nalloc b := a\nemit same(a, b)               # → true\nemit same(a, [1])             # → false\nemit a == [1]                 # → true',
+        see: ['type_of']
+    }),
+    b({
         name: 'call_builtin',
         category: 'Reflection',
         signatures: ['call_builtin(name, args)'],
