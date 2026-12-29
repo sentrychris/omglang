@@ -34,11 +34,12 @@ is neither visited nor removed.
 ## walk
 
 ```omg
-files.walk(dir: String): [String]
+files.walk(dir: String, leave_out: Bool := false): [String]
 ```
 
 The path of everything below the folder `dir`, each folder before what is in it, by
-name.
+name. A folder that this user may not look into is a ValueError. With `true` as
+`leave_out` such a one is there and what is in it is not.
 
 ```omg
 make_dir("trip/photos")
@@ -53,9 +54,9 @@ files.remove_tree(path: String)
 ```
 
 Remove whatever is at `path`: a file, a link, or a folder with everything in it. It does
-not ask, and there is no way back. Nothing there is fine. Below `path` every name is looked up in the folder that is open
-for it, so nobody who puts a link in the way meanwhile can have something elsewhere
-removed.
+not ask, and there is no way back. Nothing there is fine. Below `path` every name is
+looked up in the folder that is open for it, so nobody who puts a link in the way
+meanwhile can have something elsewhere removed.
 
 ```omg
 make_dir("build/objects")
@@ -167,7 +168,8 @@ files.matching(dir: String, pattern: String): [String]
 ```
 
 Everything below the folder `dir` whose name looks like `pattern`: `*` stands for any
-characters, `?` for one, `[a-c]` for one of these.
+characters, `?` for one, `[a-c]` for one of these. Folders that this user may not look
+into are left out.
 
 ```omg
 make_dir("bank/old")

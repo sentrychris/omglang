@@ -134,7 +134,7 @@ term.table(rows: List, options: Dict := {}): String
 
 Rows of values as a text in columns. The first row is the heading. Columns in which all
 is numbers stand on the right. In place of rows a list of dicts will do: its keys are
-the heading then.
+the heading then. An end of a line within a value becomes a blank.
 
 ```omg
 term.use_color(false)
