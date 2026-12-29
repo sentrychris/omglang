@@ -55,6 +55,9 @@ what is in it.
 - `omg --profile hello.omg` says where the time goes
 - `omg --test tests` runs tests: see [omg](../commands/omg.md)
 
+For programs of several files there is [OMG Code](../programs/code.md). It says what is
+wrong while you write, and goes through a program line by line.
+
 ## A program for the desktop
 
 The launcher shows it when there is a file `~/.local/share/applications/hello.desktop`:
